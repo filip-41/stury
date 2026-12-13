@@ -382,7 +382,7 @@ byte_stream_next_dsv_row :: proc(bs: ^Byte_Stream, is_csv: bool, out: ^[dynamic]
 			}
 		}
 		if !byte_stream_fill(bs) {
-			if bs.err != nil { return false, start_line, bs.err }
+			if bs.err != nil || bs.budget_exceeded { return false, start_line, bs.err }
 			rem = byte_stream_unread(bs)
 			if len(rem) == 0 { return false, start_line, nil }
 			if _, aerr := append(out, ..rem); aerr != nil {
@@ -411,7 +411,7 @@ byte_stream_next_raw_line :: proc(bs: ^Byte_Stream, line_out: ^string) -> (has: 
 		}
 		scan_pos = len(rem)
 		if !byte_stream_fill(bs) {
-			if bs.err != nil { return false, false, bs.err }
+			if bs.err != nil || bs.budget_exceeded { return false, false, bs.err }
 			rem = byte_stream_unread(bs)
 			if len(rem) == 0 { return false, false, nil }
 			line_out^ = string(rem)
@@ -493,7 +493,7 @@ byte_stream_next_delim_span :: proc(bs: ^Byte_Stream, delim: u8, span_out: ^[]u8
 			}
 		}
 		if !byte_stream_fill(bs) {
-			if bs.err != nil { return false, false, bs.err }
+			if bs.err != nil || bs.budget_exceeded { return false, false, bs.err }
 			if len(byte_stream_unread(bs)) == 0 { return false, false, nil }
 		}
 	}

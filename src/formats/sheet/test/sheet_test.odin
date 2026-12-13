@@ -4,10 +4,12 @@ import "base:intrinsics"
 import "base:runtime"
 import "core:bytes"
 import "core:compress/deflate"
+import "core:fmt"
 import "core:hash"
 import "core:mem"
 import "core:strings"
 import "core:testing"
+import "core:time"
 import "core:unicode/utf8"
 import "stury:formats/dsv"
 import "stury:formats/json"
@@ -18,6 +20,8 @@ import schema_check "stury:lib/schema/check"
 import "stury:lib/schema/schema"
 import "stury:formats/parquet"
 import "stury:formats/sheet"
+import "stury:formats/toml"
+import "stury:formats/yaml"
 import "stury:testkit"
 
 // Helper to assemble arbitrary raw ZIP archives (STORE or DEFLATE) for crafting synthetic
@@ -152,25 +156,86 @@ build_raw_zip :: proc(entries: []Raw_Zip_Entry, comment := "", allocator := cont
 }
 
 @(private = "file")
-make_xlsx_raw :: proc(ws_xml: []u8, ss_xml: []u8 = nil, comment := "", allocator := context.allocator) -> []u8 {
+Xlsx_Test_Sheet :: struct {
+	name:   string,
+	xml:    string,
+	state:  string, // "", "hidden", "veryHidden"
+	target: string, // optional rel Target override (default: `worksheets/sheetN.xml`)
+}
+
+@(private = "file")
+make_xlsx_book :: proc(
+	sheets: []Xlsx_Test_Sheet,
+	styles_xml := "",
+	ss_xml := "",
+	date_1904 := false,
+	comment := "",
+	deflate_entries := true,
+	allocator := context.allocator,
+) -> []u8 {
 	ct := `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>`
-	wb := `<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>`
-	rels := `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>`
-	if ss_xml != nil {
-		return build_raw_zip({
-			{name = "[Content_Types].xml", data = transmute([]u8)ct},
-			{name = "xl/workbook.xml", data = transmute([]u8)wb},
-			{name = "xl/_rels/workbook.xml.rels", data = transmute([]u8)rels},
-			{name = "xl/sharedStrings.xml", data = ss_xml},
-			{name = "xl/worksheets/sheet1.xml", data = ws_xml},
-		}, comment, allocator)
+	wb := strings.builder_make(allocator)
+	defer strings.builder_destroy(&wb)
+	strings.write_string(&wb, `<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">`)
+	if date_1904 {
+		strings.write_string(&wb, `<workbookPr date1904="1"/>`)
 	}
-	return build_raw_zip({
-		{name = "[Content_Types].xml", data = transmute([]u8)ct},
-		{name = "xl/workbook.xml", data = transmute([]u8)wb},
-		{name = "xl/_rels/workbook.xml.rels", data = transmute([]u8)rels},
-		{name = "xl/worksheets/sheet1.xml", data = ws_xml},
-	}, comment, allocator)
+	strings.write_string(&wb, `<sheets>`)
+	rels := strings.builder_make(allocator)
+	defer strings.builder_destroy(&rels)
+	strings.write_string(&rels, `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">`)
+
+	entries := make([dynamic]Raw_Zip_Entry, allocator)
+	defer delete(entries)
+	ws_names := make([dynamic]string, allocator)
+	defer {
+		for n in ws_names { delete(n, allocator) }
+		delete(ws_names)
+	}
+	for sh, i in sheets {
+		idx := i + 1
+		nm := sh.name if len(sh.name) > 0 else "S"
+		if len(sh.state) > 0 {
+			fmt.sbprintf(&wb, `<sheet name="%s" sheetId="%d" state="%s" r:id="rId%d"/>`, nm, idx, sh.state, idx)
+		} else {
+			fmt.sbprintf(&wb, `<sheet name="%s" sheetId="%d" r:id="rId%d"/>`, nm, idx, idx)
+		}
+		if len(sh.target) > 0 {
+			fmt.sbprintf(&rels, `<Relationship Id="rId%d" Target="%s"/>`, idx, sh.target)
+		} else {
+			fmt.sbprintf(&rels, `<Relationship Id="rId%d" Target="worksheets/sheet%d.xml"/>`, idx, idx)
+		}
+		append(&ws_names, fmt.aprintf("xl/worksheets/sheet%d.xml", idx, allocator = allocator))
+	}
+	strings.write_string(&wb, `</sheets></workbook>`)
+	next_rel := len(sheets) + 1
+	if len(styles_xml) > 0 {
+		fmt.sbprintf(&rels, `<Relationship Id="rId%d" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>`, next_rel)
+		next_rel += 1
+	}
+	if len(ss_xml) > 0 {
+		fmt.sbprintf(&rels, `<Relationship Id="rId%d" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>`, next_rel)
+	}
+	strings.write_string(&rels, `</Relationships>`)
+
+	append(&entries, Raw_Zip_Entry{name = "[Content_Types].xml", data = transmute([]u8)ct, deflate_entry = deflate_entries})
+	append(&entries, Raw_Zip_Entry{name = "xl/workbook.xml", data = transmute([]u8)strings.to_string(wb), deflate_entry = deflate_entries})
+	append(&entries, Raw_Zip_Entry{name = "xl/_rels/workbook.xml.rels", data = transmute([]u8)strings.to_string(rels), deflate_entry = deflate_entries})
+	if len(styles_xml) > 0 {
+		append(&entries, Raw_Zip_Entry{name = "xl/styles.xml", data = transmute([]u8)styles_xml, deflate_entry = deflate_entries})
+	}
+	if len(ss_xml) > 0 {
+		append(&entries, Raw_Zip_Entry{name = "xl/sharedStrings.xml", data = transmute([]u8)ss_xml, deflate_entry = deflate_entries})
+	}
+	for sh, i in sheets {
+		append(&entries, Raw_Zip_Entry{name = ws_names[i], data = transmute([]u8)sh.xml, deflate_entry = deflate_entries})
+	}
+	return build_raw_zip(entries[:], comment, allocator)
+}
+
+@(private = "file")
+make_xlsx_raw :: proc(ws_xml: []u8, ss_xml: []u8 = nil, comment := "", allocator := context.allocator) -> []u8 {
+	return make_xlsx_book({{xml = string(ws_xml)}}, ss_xml = string(ss_xml), comment = comment, deflate_entries = false, allocator = allocator)
 }
 
 @(private = "file")
@@ -183,10 +248,56 @@ make_ods_raw :: proc(content_xml: []u8, comment := "", allocator := context.allo
 }
 
 @(private = "file")
+make_ods_book :: proc(tables_xml: string, auto_styles := "", extra_ns := "", allocator := context.allocator) -> []u8 {
+	sb := strings.builder_make(allocator)
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, `<?xml version="1.0" encoding="UTF-8"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:number="urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0"`)
+	if len(extra_ns) > 0 {
+		strings.write_byte(&sb, ' ')
+		strings.write_string(&sb, extra_ns)
+	}
+	strings.write_byte(&sb, '>')
+	if len(auto_styles) > 0 {
+		strings.write_string(&sb, `<office:automatic-styles>`)
+		strings.write_string(&sb, auto_styles)
+		strings.write_string(&sb, `</office:automatic-styles>`)
+	}
+	strings.write_string(&sb, `<office:body><office:spreadsheet>`)
+	strings.write_string(&sb, tables_xml)
+	strings.write_string(&sb, `</office:spreadsheet></office:body></office:document-content>`)
+	return make_ods_raw(transmute([]u8)strings.to_string(sb), "", allocator)
+}
+
+@(private = "file")
 doc_to_json :: proc(t: ^testing.T, doc: ^tape.Document) -> string {
 	out, _, err := json.write(doc, .Json, {})
 	testing.expectf(t, err == nil, "json.write failed: %v", err)
 	return string(out)
+}
+
+@(private = "file")
+expect_sheet_json :: proc(
+	t: ^testing.T,
+	bin: []u8,
+	sp: sheet.Spec,
+	want: string,
+	sopts := sheet.Sheet_Options{},
+	opts := sheet.Options{},
+	loc := #caller_location,
+) -> tape.Doc_Flags {
+	o := opts
+	if o.format == nil {
+		o.format = sopts
+	}
+	doc, err := sheet.build(bin, sp, o)
+	if !testing.expectf(t, err == nil, "build %v failed: %v", sp, err, loc = loc) {
+		return {}
+	}
+	defer tape.destroy(&doc)
+	got := doc_to_json(t, &doc)
+	defer delete(got)
+	testing.expect_value(t, got, want, loc = loc)
+	return doc.flags
 }
 
 @(test)
@@ -212,13 +323,7 @@ xlsx_and_ods_roundtrip_all_scalar_types :: proc(t: ^testing.T) {
 		testing.expectf(t, verr == nil, "validate %v failed: %v", sp, verr)
 
 		// Build round-trips identically to JSON.
-		doc, berr := sheet.build(bin, sp)
-		testing.expectf(t, berr == nil, "build %v failed: %v", sp, berr)
-		defer tape.destroy(&doc)
-
-		got := doc_to_json(t, &doc)
-		defer delete(got)
-		testing.expect_value(t, got, src_json)
+		expect_sheet_json(t, bin, sp, src_json)
 
 		// write_to produces identical readable bytes.
 		buf: bytes.Buffer
@@ -233,9 +338,6 @@ xlsx_and_ods_roundtrip_all_scalar_types :: proc(t: ^testing.T) {
 @(test)
 xlsx_shared_strings_rich_text_sparse_cols_and_cell_types :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	ct := `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>`
-	wb := `<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/><sheet name="Second" sheetId="2" r:id="rId2"/></sheets></workbook>`
-	rels := `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Target="/xl/worksheets/sheet2.xml"/></Relationships>`
 	ss := `<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
 		`<si><t>a</t></si>` +
 		`<si><r><t>Hello </t></r><r><t>World &amp; &#x2603;</t></r><rPh sb="0" eb="1"><t>IGNORE</t></rPh></si>` +
@@ -255,24 +357,14 @@ xlsx_shared_strings_rich_text_sparse_cols_and_cell_types :: proc(t: ^testing.T) 
 		`<row r="1"><c r="A1" t="inlineStr"><is><t>first</t></is></c><c r="Z1" t="inlineStr"><is><t>colZ</t></is></c><c r="AA1" t="inlineStr"><is><t>colAA</t></is></c></row>` +
 		`</sheetData></worksheet>`
 
-	zip_bytes := build_raw_zip({
-		{name = "[Content_Types].xml", data = transmute([]u8)ct, deflate_entry = true},
-		{name = "xl/workbook.xml", data = transmute([]u8)wb, deflate_entry = true},
-		{name = "xl/_rels/workbook.xml.rels", data = transmute([]u8)rels, deflate_entry = true},
-		{name = "xl/sharedStrings.xml", data = transmute([]u8)ss, deflate_entry = true},
-		{name = "xl/worksheets/sheet1.xml", data = transmute([]u8)s1, deflate_entry = true},
-		{name = "xl/worksheets/sheet2.xml", data = transmute([]u8)s2, deflate_entry = true},
-	})
+	zip_bytes := make_xlsx_book({
+		{name = "Data", xml = s1},
+		{name = "Second", xml = s2, target = "/xl/worksheets/sheet2.xml"},
+	}, ss_xml = ss)
 	defer delete(zip_bytes)
 
-	// Default sheet 0 ("Data").
-	doc, err := sheet.build(zip_bytes, .Xlsx)
-	testing.expectf(t, err == nil, "build failed: %v", err)
-	defer tape.destroy(&doc)
-	got := doc_to_json(t, &doc)
-	defer delete(got)
-	// Column B was empty in header row so it gets column letter "B" and null value.
-	testing.expect_value(t, got, `[{"a":"Hello World & ☃","B":null,"c":true,"d":"#DIV/0!","e":9007199254740993,"f":3.125,"g":"a<b&c"}]`)
+	// Default sheet 0 ("Data"); column B was empty in header row so it gets column letter "B" and null value.
+	expect_sheet_json(t, zip_bytes, .Xlsx, `[{"a":"Hello World & ☃","B":null,"c":true,"d":"#DIV/0!","e":9007199254740993,"f":3.125,"g":"a<b&c"}]`)
 
 	// Select sheet 2 by index ("1") with no_header=true to check A, Z (25), AA (26).
 	doc2, err2 := sheet.build(zip_bytes, .Xlsx, {format = sheet.Sheet_Options{sheet = "1", no_header = true}})
@@ -316,13 +408,7 @@ xlsx_shared_strings_rich_text_sparse_cols_and_cell_types :: proc(t: ^testing.T) 
 @(test)
 ods_types_paragraphs_repeats_and_dos_guards :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	mt := `application/vnd.oasis.opendocument.spreadsheet`
-	content := `<?xml version="1.0" encoding="UTF-8"?>` +
-		`<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" ` +
-		`xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" ` +
-		`xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">` +
-		`<office:body><office:spreadsheet>` +
-		`<table:table table:name="Main">` +
+	tables := `<table:table table:name="Main">` +
 		`<table:table-row>` +
 		`<table:table-cell office:value-type="string"><text:p>txt</text:p></table:table-cell>` +
 		`<table:table-cell office:value-type="string"><text:p>cur</text:p></table:table-cell>` +
@@ -348,42 +434,17 @@ ods_types_paragraphs_repeats_and_dos_guards :: proc(t: ^testing.T) {
 		`</table:table>` +
 		`<table:table table:name="Extra">` +
 		`<table:table-row><table:table-cell office:value-type="float" office:value="7" table:number-columns-repeated="3"/></table:table-row>` +
-		`</table:table>` +
-		`</office:spreadsheet></office:body></office:document-content>`
+		`</table:table>`
 
-	ods_bytes := build_raw_zip({
-		{name = "mimetype", data = transmute([]u8)mt, deflate_entry = false},
-		{name = "content.xml", data = transmute([]u8)content, deflate_entry = true},
-	})
+	ods_bytes := make_ods_book(tables)
 	defer delete(ods_bytes)
 
-	doc, err := sheet.build(ods_bytes, .Ods)
-	testing.expectf(t, err == nil, "ods build failed: %v", err)
-	defer tape.destroy(&doc)
-
-	got := doc_to_json(t, &doc)
-	defer delete(got)
 	EXPECTED_ROW :: `{"txt":"a  b\nc\td","cur":12.5,"pct":0.75,"flag":true,"dt":"2026-12-06","tm":"09:30:00","empty":null}`
-	testing.expect_value(t, got, "[" + EXPECTED_ROW + "," + EXPECTED_ROW + "]")
-
-	// Sheet "Extra" with no_header=true -> [[7,7,7]].
-	doc2, err2 := sheet.build(ods_bytes, .Ods, {format = sheet.Sheet_Options{sheet = "Extra", no_header = true}})
-	testing.expectf(t, err2 == nil, "ods Extra build failed: %v", err2)
-	defer tape.destroy(&doc2)
-	got2 := doc_to_json(t, &doc2)
-	defer delete(got2)
-	testing.expect_value(t, got2, `[[7,7,7]]`)
+	expect_sheet_json(t, ods_bytes, .Ods, "[" + EXPECTED_ROW + "," + EXPECTED_ROW + "]")
+	expect_sheet_json(t, ods_bytes, .Ods, `[[7,7,7]]`, {sheet = "Extra", no_header = true})
 
 	// Non-empty huge row repeat DoS MUST be rejected cleanly with Exceeded!
-	dos_content := `<?xml version="1.0" encoding="UTF-8"?>` +
-		`<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0">` +
-		`<office:body><office:spreadsheet><table:table table:name="Bomb">` +
-		`<table:table-row table:number-rows-repeated="999999999"><table:table-cell office:value-type="float" office:value="1"/></table:table-row>` +
-		`</table:table></office:spreadsheet></office:body></office:document-content>`
-	dos_ods := build_raw_zip({
-		{name = "mimetype", data = transmute([]u8)mt},
-		{name = "content.xml", data = transmute([]u8)dos_content, deflate_entry = true},
-	})
+	dos_ods := make_ods_book(`<table:table table:name="Bomb"><table:table-row table:number-rows-repeated="999999999"><table:table-cell office:value-type="float" office:value="1"/></table:table-row></table:table>`)
 	defer delete(dos_ods)
 	_, dos_err := sheet.build(dos_ods, .Ods)
 	_, is_ex := dos_err.(tape.Exceeded)
@@ -391,15 +452,7 @@ ods_types_paragraphs_repeats_and_dos_guards :: proc(t: ^testing.T) {
 	testing.expect(t, sheet.validate(dos_ods, .Ods) != nil, "validate must also reject ODS row-repeat DoS")
 
 	// Non-empty huge column repeat DoS MUST be rejected cleanly with Exceeded!
-	dos_col_content := `<?xml version="1.0" encoding="UTF-8"?>` +
-		`<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0">` +
-		`<office:body><office:spreadsheet><table:table table:name="Bomb">` +
-		`<table:table-row><table:table-cell office:value-type="float" office:value="1" table:number-columns-repeated="9999999"/></table:table-row>` +
-		`</table:table></office:spreadsheet></office:body></office:document-content>`
-	dos_col_ods := build_raw_zip({
-		{name = "mimetype", data = transmute([]u8)mt},
-		{name = "content.xml", data = transmute([]u8)dos_col_content, deflate_entry = true},
-	})
+	dos_col_ods := make_ods_book(`<table:table table:name="Bomb"><table:table-row><table:table-cell office:value-type="float" office:value="1" table:number-columns-repeated="9999999"/></table:table-row></table:table>`)
 	defer delete(dos_col_ods)
 	_, dos_col_err := sheet.build(dos_col_ods, .Ods)
 	_, is_col_ex := dos_col_err.(tape.Exceeded)
@@ -419,45 +472,11 @@ multi_sheet_all_sheets_and_no_header_roundtrip :: proc(t: ^testing.T) {
 		testing.expectf(t, werr == nil, "multi-sheet write %v failed: %v", sp, werr)
 		defer delete(bin)
 
-		// Default reads first sheet ("Users").
-		d0, e0 := sheet.build(bin, sp)
-		testing.expect(t, e0 == nil, "build default sheet")
-		defer tape.destroy(&d0)
-		g0 := doc_to_json(t, &d0)
-		defer delete(g0)
-		testing.expect_value(t, g0, `[{"id":1,"name":"Ada"},{"id":2,"name":"Bob"}]`)
-
-		// `--sheet Metrics` reads second sheet by name.
-		d1, e1 := sheet.build(bin, sp, {format = sheet.Sheet_Options{sheet = "Metrics"}})
-		testing.expect(t, e1 == nil, "build Metrics sheet")
-		defer tape.destroy(&d1)
-		g1 := doc_to_json(t, &d1)
-		defer delete(g1)
-		testing.expect_value(t, g1, `[{"k":"cpu","v":0.42}]`)
-
-		// `--sheet 1` reads second sheet by index.
-		d1i, e1i := sheet.build(bin, sp, {format = sheet.Sheet_Options{sheet = "1"}})
-		testing.expect(t, e1i == nil, "build sheet 1")
-		defer tape.destroy(&d1i)
-		g1i := doc_to_json(t, &d1i)
-		defer delete(g1i)
-		testing.expect_value(t, g1i, `[{"k":"cpu","v":0.42}]`)
-
-		// `--all-sheets` round-trips exact multi-sheet JSON!
-		dall, eall := sheet.build(bin, sp, {format = sheet.Sheet_Options{all_sheets = true}})
-		testing.expectf(t, eall == nil, "build all_sheets %v failed: %v", sp, eall)
-		defer tape.destroy(&dall)
-		gall := doc_to_json(t, &dall)
-		defer delete(gall)
-		testing.expect_value(t, gall, multi_json)
-
-		// `--no-header` reads raw rows including header row!
-		dnh, enh := sheet.build(bin, sp, {format = sheet.Sheet_Options{no_header = true}})
-		testing.expect(t, enh == nil, "build no_header")
-		defer tape.destroy(&dnh)
-		gnh := doc_to_json(t, &dnh)
-		defer delete(gnh)
-		testing.expect_value(t, gnh, `[["id","name"],[1,"Ada"],[2,"Bob"]]`)
+		expect_sheet_json(t, bin, sp, `[{"id":1,"name":"Ada"},{"id":2,"name":"Bob"}]`)
+		expect_sheet_json(t, bin, sp, `[{"k":"cpu","v":0.42}]`, {sheet = "Metrics"})
+		expect_sheet_json(t, bin, sp, `[{"k":"cpu","v":0.42}]`, {sheet = "1"})
+		expect_sheet_json(t, bin, sp, multi_json, {all_sheets = true})
+		expect_sheet_json(t, bin, sp, `[["id","name"],[1,"Ada"],[2,"Bob"]]`, {no_header = true})
 	}
 }
 
@@ -634,16 +653,17 @@ scan_records_find_typed_schema_commit_and_cross_format :: proc(t: ^testing.T) {
 		defer schema_check.result_destroy(&cres)
 		testing.expectf(t, cres.valid, "schema check %v failed", sp)
 
-		// Commit refuses with .Unsupported.
+		// Commit succeeds surgically on both XLSX and ODS.
 		doc, berr := sheet.build(bin, sp)
 		testing.expect(t, berr == nil, "build for commit")
 		defer tape.destroy(&doc)
 		ov: edit.Overlay
 		testing.expect(t, edit.init(&ov, &doc) == nil, "edit.init")
 		defer edit.destroy(&ov)
-		_, cerr := sheet.commit(&ov, sp)
-		ref, is_ref := cerr.(edit.Refusal)
-		testing.expectf(t, is_ref && ref.kind == .Unsupported, "commit %v must refuse .Unsupported, got %v", sp, cerr)
+		cm_res, cerr := sheet.commit(&ov, sp)
+		defer edit.destroy_commit_result(&cm_res)
+		testing.expectf(t, cerr == nil, "commit %v failed: %v", sp, cerr)
+		testing.expect_value(t, len(cm_res.bytes), len(bin))
 	}
 
 	// Cross-format pipeline: csv -> xlsx -> json -> ods -> parquet -> json.
@@ -692,17 +712,10 @@ scan_records_find_typed_schema_commit_and_cross_format :: proc(t: ^testing.T) {
 @(test)
 duplicate_headers_refused_in_validate_and_build :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	mt := `application/vnd.oasis.opendocument.spreadsheet`
-	dup_hdr := `<?xml version="1.0" encoding="UTF-8"?>` +
-		`<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">` +
-		`<office:body><office:spreadsheet><table:table table:name="S">` +
+	ods_b := make_ods_book(`<table:table table:name="S">` +
 		`<table:table-row><table:table-cell office:value-type="string"><text:p>k</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>k</text:p></table:table-cell></table:table-row>` +
 		`<table:table-row><table:table-cell office:value-type="float" office:value="1"/><table:table-cell office:value-type="float" office:value="2"/></table:table-row>` +
-		`</table:table></office:spreadsheet></office:body></office:document-content>`
-	ods_b := build_raw_zip({
-		{name = "mimetype", data = transmute([]u8)mt},
-		{name = "content.xml", data = transmute([]u8)dup_hdr, deflate_entry = true},
-	})
+		`</table:table>`)
 	defer delete(ods_b)
 
 	testing.expect(t, sheet.validate(ods_b, .Ods, {dups = .Refuse}) != nil, "validate must refuse dup header")
@@ -710,12 +723,7 @@ duplicate_headers_refused_in_validate_and_build :: proc(t: ^testing.T) {
 	testing.expect(t, berr != nil, "build must refuse dup header")
 
 	// Under .Last (default), succeeds and takes second value.
-	doc, ok_err := sheet.build(ods_b, .Ods, {dups = .Last})
-	testing.expect(t, ok_err == nil, "build with .Last succeeds")
-	defer tape.destroy(&doc)
-	got := doc_to_json(t, &doc)
-	defer delete(got)
-	testing.expect_value(t, got, `[{"k":2}]`)
+	expect_sheet_json(t, ods_b, .Ods, `[{"k":2}]`, opts = {dups = .Last})
 }
 
 @(test)
@@ -738,15 +746,14 @@ float_many_dots_rejected_without_overflow :: proc(t: ^testing.T) {
 	_, xbf := xbe.(tape.Fault)
 	testing.expect(t, xbf, "xlsx build 70 dots must fault cleanly")
 
-	ods_xml := strings.concatenate({
-		`<?xml version="1.0" encoding="UTF-8"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">`,
-		`<office:body><office:spreadsheet><table:table table:name="S">`,
+	ods_tbl := strings.concatenate({
+		`<table:table table:name="S">`,
 		`<table:table-row><table:table-cell office:value-type="string"><text:p>v</text:p></table:table-cell></table:table-row>`,
 		`<table:table-row><table:table-cell office:value-type="float" office:value="`, dots, `"/></table:table-row>`,
-		`</table:table></office:spreadsheet></office:body></office:document-content>`,
+		`</table:table>`,
 	})
-	defer delete(ods_xml)
-	ods_b := make_ods_raw(transmute([]u8)ods_xml)
+	defer delete(ods_tbl)
+	ods_b := make_ods_book(ods_tbl)
 	defer delete(ods_b)
 
 	_, of := sheet.validate(ods_b, .Ods).(tape.Fault)
@@ -859,12 +866,10 @@ xml_strictness_controls_entities_dup_attrs_and_hex_case :: proc(t: ^testing.T) {
 	}
 
 	// Unselected ODS table with bogus entity must still be rejected by XML parser.
-	ods_bad_unselected := `<?xml version="1.0"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">` +
-		`<office:body><office:spreadsheet>` +
+	ods_b := make_ods_book(
 		`<table:table table:name="First"><table:table-row><table:table-cell office:value-type="string"><text:p>h</text:p></table:table-cell></table:table-row></table:table>` +
-		`<table:table table:name="Second"><table:table-row><table:table-cell office:value-type="string"><text:p>&bogus;</text:p></table:table-cell></table:table-row></table:table>` +
-		`</office:spreadsheet></office:body></office:document-content>`
-	ods_b := make_ods_raw(transmute([]u8)ods_bad_unselected)
+		`<table:table table:name="Second"><table:table-row><table:table-cell office:value-type="string"><text:p>&bogus;</text:p></table:table-cell></table:table-row></table:table>`,
+	)
 	defer delete(ods_b)
 	testing.expect(t, sheet.validate(ods_b, .Ods) != nil, "bogus entity in unselected ODS table must fail")
 
@@ -872,12 +877,7 @@ xml_strictness_controls_entities_dup_attrs_and_hex_case :: proc(t: ^testing.T) {
 	good_hex := `<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>k</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>&#x41;</t></is></c></row></sheetData></worksheet>`
 	gz := make_xlsx_raw(transmute([]u8)good_hex)
 	defer delete(gz)
-	gdoc, gerr := sheet.build(gz, .Xlsx)
-	testing.expectf(t, gerr == nil, "lowercase hex ref failed: %v", gerr)
-	defer tape.destroy(&gdoc)
-	gj := doc_to_json(t, &gdoc)
-	defer delete(gj)
-	testing.expect_value(t, gj, `[{"k":"A"}]`)
+	expect_sheet_json(t, gz, .Xlsx, `[{"k":"A"}]`)
 
 	// Writer must refuse U+FFFE and U+FFFF non-characters.
 	nonchar_json := `[{"s":"bad` + "\xEF\xBF\xBE" + `"}]`
@@ -924,12 +924,7 @@ wide_integer_roundtrip_and_non_trailing_all_null_rows :: proc(t: ^testing.T) {
 		raw, _, we := sheet.write(&ndoc, sp)
 		testing.expect(t, we == nil)
 		defer delete(raw)
-		doc, be := sheet.build(raw, sp)
-		testing.expectf(t, be == nil, "%v read null row: %v", sp, be)
-		defer tape.destroy(&doc)
-		got := doc_to_json(t, &doc)
-		defer delete(got)
-		testing.expect_value(t, got, null_src)
+		expect_sheet_json(t, raw, sp, null_src)
 	}
 
 	nh_src := `[[],["x"]]`
@@ -940,22 +935,15 @@ wide_integer_roundtrip_and_non_trailing_all_null_rows :: proc(t: ^testing.T) {
 		raw, _, we := sheet.write(&nhdoc, sp)
 		testing.expect(t, we == nil)
 		defer delete(raw)
-		doc, be := sheet.build(raw, sp, {format = sheet.Sheet_Options{no_header = true}})
-		testing.expect(t, be == nil)
-		defer tape.destroy(&doc)
-		got := doc_to_json(t, &doc)
-		defer delete(got)
-		testing.expect_value(t, got, nh_src)
+		expect_sheet_json(t, raw, sp, nh_src, {no_header = true})
 	}
 
 	// 3. ODS huge non-trailing empty row repeat returns Exceeded in O(1), while trailing LibreOffice repeat trims cleanly.
-	ods_huge_mid := `<?xml version="1.0"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">` +
-		`<office:body><office:spreadsheet><table:table table:name="S">` +
+	mid_z := make_ods_book(`<table:table table:name="S">` +
 		`<table:table-row><table:table-cell office:value-type="string"><text:p>k</text:p></table:table-cell></table:table-row>` +
 		`<table:table-row table:number-rows-repeated="999999999"/>` +
 		`<table:table-row><table:table-cell office:value-type="float" office:value="7"/></table:table-row>` +
-		`</table:table></office:spreadsheet></office:body></office:document-content>`
-	mid_z := make_ods_raw(transmute([]u8)ods_huge_mid)
+		`</table:table>`)
 	defer delete(mid_z)
 	_, mid_ex := sheet.validate(mid_z, .Ods).(tape.Exceeded)
 	testing.expect(t, mid_ex, "huge non-trailing empty row repeat must return Exceeded")
@@ -985,12 +973,7 @@ zip_duplicate_entry_fake_eocd_and_flag_mismatch :: proc(t: ^testing.T) {
 	fake_comment := "prefix PK\x05\x06\x00\x00\x00\x00\x01\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
 	comm_zip := make_xlsx_raw(transmute([]u8)ws, nil, fake_comment)
 	defer delete(comm_zip)
-	doc, cerr := sheet.build(comm_zip, .Xlsx)
-	testing.expectf(t, cerr == nil, "ZIP with fake EOCD in comment failed: %v", cerr)
-	defer tape.destroy(&doc)
-	got := doc_to_json(t, &doc)
-	defer delete(got)
-	testing.expect_value(t, got, `[{"k":5}]`)
+	expect_sheet_json(t, comm_zip, .Xlsx, `[{"k":5}]`)
 
 	// 3. Mismatched bit-3 data-descriptor flag between LFH and CDFH is rejected.
 	flag_zip := build_raw_zip({
@@ -1020,11 +1003,7 @@ sparse_wide_row_and_ods_space_expansion_budgets :: proc(t: ^testing.T) {
 	testing.expectf(t, ok_m && ex_m.kind == .Memory, "sparse XLSX mem budget expected .Memory, got %v", e_mem)
 
 	// 2. ODS `<text:s text:c="1000"/>` enforces `budget.expansion`.
-	ods_sp := `<?xml version="1.0"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">` +
-		`<office:body><office:spreadsheet><table:table table:name="S">` +
-		`<table:table-row><table:table-cell office:value-type="string"><text:p>a<text:s text:c="1000"/>b</text:p></table:table-cell></table:table-row>` +
-		`</table:table></office:spreadsheet></office:body></office:document-content>`
-	ods_sp_z := make_ods_raw(transmute([]u8)ods_sp)
+	ods_sp_z := make_ods_book(`<table:table table:name="S"><table:table-row><table:table-cell office:value-type="string"><text:p>a<text:s text:c="1000"/>b</text:p></table:table-cell></table:table-row></table:table>`)
 	defer delete(ods_sp_z)
 	e_exp := sheet.validate(ods_sp_z, .Ods, {budget = {expansion = 100}})
 	ex_e, ok_e := e_exp.(tape.Exceeded)
@@ -1050,19 +1029,15 @@ xlsx_self_closing_bad_cell_type_and_bad_root :: proc(t: ^testing.T) {
 @(test)
 ods_calcext_value_type_prefers_office_prefix :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	ods_calc := `<?xml version="1.0"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:calcext="urn:org:documentfoundation:names:experimental:calc:xmlns:calcext:1.0">` +
-		`<office:body><office:spreadsheet><table:table table:name="S">` +
+	zb := make_ods_book(
+		`<table:table table:name="S">` +
 		`<table:table-row><table:table-cell office:value-type="string"><text:p>n</text:p></table:table-cell></table:table-row>` +
 		`<table:table-row><table:table-cell calcext:value-type="string" office:value-type="float" office:value="42"><text:p>42</text:p></table:table-cell></table:table-row>` +
-		`</table:table></office:spreadsheet></office:body></office:document-content>`
-	zb := make_ods_raw(transmute([]u8)ods_calc)
+		`</table:table>`,
+		extra_ns = `xmlns:calcext="urn:org:documentfoundation:names:experimental:calc:xmlns:calcext:1.0"`,
+	)
 	defer delete(zb)
-	doc, err := sheet.build(zb, .Ods)
-	testing.expectf(t, err == nil, "calcext ods build failed: %v", err)
-	defer tape.destroy(&doc)
-	got := doc_to_json(t, &doc)
-	defer delete(got)
-	testing.expect_value(t, got, `[{"n":42}]`)
+	expect_sheet_json(t, zb, .Ods, `[{"n":42}]`)
 }
 
 @(test)
@@ -1085,12 +1060,7 @@ writer_whitespace_interop_and_marshal_options_check :: proc(t: ^testing.T) {
 		raw, _, we := sheet.write(&jdoc, sp)
 		testing.expectf(t, we == nil, "%v write whitespace: %v", sp, we)
 		defer delete(raw)
-		doc, be := sheet.build(raw, sp)
-		testing.expectf(t, be == nil, "%v read whitespace: %v", sp, be)
-		defer tape.destroy(&doc)
-		got := doc_to_json(t, &doc)
-		defer delete(got)
-		testing.expect_value(t, got, ws_src)
+		expect_sheet_json(t, raw, sp, ws_src)
 	}
 }
 
@@ -1100,21 +1070,19 @@ ods_dense_rectangle_oom_bomb_rejected_under_default_options :: proc(t: ^testing.
 	// Compact ~400-byte ODS bomb: 4,000-column header + 1,000,000 repeated empty rows + 1 cell,
 	// plus the reverse ordering (1-col header + 1,000,000 empty rows + 4,000-col trailing row).
 	cases := [2]string{
-		`<?xml version="1.0"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">` +
-			`<office:body><office:spreadsheet><table:table table:name="S">` +
+		`<table:table table:name="S">` +
 			`<table:table-row><table:table-cell table:number-columns-repeated="4000"/><table:table-cell office:value-type="string"><text:p>h</text:p></table:table-cell></table:table-row>` +
 			`<table:table-row table:number-rows-repeated="1000000"/>` +
 			`<table:table-row><table:table-cell office:value-type="float" office:value="1"/></table:table-row>` +
-			`</table:table></office:spreadsheet></office:body></office:document-content>`,
-		`<?xml version="1.0"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">` +
-			`<office:body><office:spreadsheet><table:table table:name="S">` +
+			`</table:table>`,
+		`<table:table table:name="S">` +
 			`<table:table-row><table:table-cell office:value-type="string"><text:p>h</text:p></table:table-cell></table:table-row>` +
 			`<table:table-row table:number-rows-repeated="1000000"/>` +
 			`<table:table-row><table:table-cell table:number-columns-repeated="4000"/><table:table-cell office:value-type="float" office:value="1"/></table:table-row>` +
-			`</table:table></office:spreadsheet></office:body></office:document-content>`,
+			`</table:table>`,
 	}
-	for xml_s, idx in cases {
-		ods_b := make_ods_raw(transmute([]u8)xml_s)
+	for tbl_s, idx in cases {
+		ods_b := make_ods_book(tbl_s)
 		defer delete(ods_b)
 
 		ve := sheet.validate(ods_b, .Ods)
@@ -1156,14 +1124,7 @@ ods_long_space_run_chunks_cleanly :: proc(t: ^testing.T) {
 	ods_b, _, we := sheet.write(&jdoc, .Ods)
 	testing.expectf(t, we == nil, "ods write long space run: %v", we)
 	defer delete(ods_b)
-
-	doc, be := sheet.build(ods_b, .Ods)
-	testing.expectf(t, be == nil, "ods read long space run: %v", be)
-	defer tape.destroy(&doc)
-
-	got := doc_to_json(t, &doc)
-	defer delete(got)
-	testing.expect_value(t, got, src)
+	expect_sheet_json(t, ods_b, .Ods, src)
 }
 
 @(test)
@@ -1184,15 +1145,14 @@ sheet_numbers_xml_eocd_depth_and_ods_covered :: proc(t: ^testing.T) {
 		_, xf := sheet.validate(zb, .Xlsx).(tape.Fault)
 		testing.expectf(t, xf, "xlsx %q must fault", bad_num)
 
-		ods_xml := strings.concatenate({
-			`<?xml version="1.0"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">`,
-			`<office:body><office:spreadsheet><table:table table:name="S">`,
+		ods_tbl := strings.concatenate({
+			`<table:table table:name="S">`,
 			`<table:table-row><table:table-cell office:value-type="string"><text:p>v</text:p></table:table-cell></table:table-row>`,
 			`<table:table-row><table:table-cell office:value-type="float" office:value="`, bad_num, `"/></table:table-row>`,
-			`</table:table></office:spreadsheet></office:body></office:document-content>`,
+			`</table:table>`,
 		})
-		defer delete(ods_xml)
-		ob := make_ods_raw(transmute([]u8)ods_xml)
+		defer delete(ods_tbl)
+		ob := make_ods_book(ods_tbl)
 		defer delete(ob)
 		_, of := sheet.validate(ob, .Ods).(tape.Fault)
 		testing.expectf(t, of, "ods %q must fault", bad_num)
@@ -1203,12 +1163,7 @@ sheet_numbers_xml_eocd_depth_and_ods_covered :: proc(t: ^testing.T) {
 	fake_eocd_disk := "PK\x05\x06\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
 	comm_z := make_xlsx_raw(transmute([]u8)good_ws, nil, fake_eocd_disk)
 	defer delete(comm_z)
-	doc_comm, err_comm := sheet.build(comm_z, .Xlsx)
-	testing.expectf(t, err_comm == nil, "fake non-zero-disk EOCD in comment failed: %v", err_comm)
-	defer tape.destroy(&doc_comm)
-	got_comm := doc_to_json(t, &doc_comm)
-	defer delete(got_comm)
-	testing.expect_value(t, got_comm, `[{"k":7}]`)
+	expect_sheet_json(t, comm_z, .Xlsx, `[{"k":7}]`)
 
 	// B3: `budget.steps` is enforced during ZIP central directory parsing.
 	step_err := sheet.validate(comm_z, .Xlsx, {budget = {steps = 1}})
@@ -1275,27 +1230,15 @@ sheet_numbers_xml_eocd_depth_and_ods_covered :: proc(t: ^testing.T) {
 		{name = "xl/worksheets/sheet1.xml", data = transmute([]u8)ws_ext},
 	})
 	defer delete(custom_ss_z)
-	doc_ext, err_ext := sheet.build(custom_ss_z, .Xlsx)
-	testing.expectf(t, err_ext == nil, "custom sharedStrings + extLst build failed: %v", err_ext)
-	defer tape.destroy(&doc_ext)
-	got_ext := doc_to_json(t, &doc_ext)
-	defer delete(got_ext)
-	testing.expect_value(t, got_ext, `[{"k":"ok"}]`)
+	expect_sheet_json(t, custom_ss_z, .Xlsx, `[{"k":"ok"}]`)
 
 	// B10: ODS `<table:covered-table-cell>` with cached `<text:p>` must still read as null/empty.
-	ods_cov := `<?xml version="1.0"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">` +
-		`<office:body><office:spreadsheet><table:table table:name="S">` +
+	cov_z := make_ods_book(`<table:table table:name="S">` +
 		`<table:table-row><table:table-cell office:value-type="string"><text:p>a</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>b</text:p></table:table-cell></table:table-row>` +
 		`<table:table-row><table:table-cell office:value-type="float" office:value="1"/><table:covered-table-cell><text:p>hidden</text:p></table:covered-table-cell></table:table-row>` +
-		`</table:table></office:spreadsheet></office:body></office:document-content>`
-	cov_z := make_ods_raw(transmute([]u8)ods_cov)
+		`</table:table>`)
 	defer delete(cov_z)
-	doc_cov, err_cov := sheet.build(cov_z, .Ods)
-	testing.expectf(t, err_cov == nil, "ods covered-table-cell build failed: %v", err_cov)
-	defer tape.destroy(&doc_cov)
-	got_cov := doc_to_json(t, &doc_cov)
-	defer delete(got_cov)
-	testing.expect_value(t, got_cov, `[{"a":1,"b":null}]`)
+	expect_sheet_json(t, cov_z, .Ods, `[{"a":1,"b":null}]`)
 }
 
 @(test)
@@ -1373,46 +1316,21 @@ sheet_nil_allocator_oom_and_atomic_write_to :: proc(t: ^testing.T) {
 @(test)
 ods_annotation_comments_not_mixed_into_cell_values :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	mt := `application/vnd.oasis.opendocument.spreadsheet`
-	content := `<?xml version="1.0" encoding="UTF-8"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:spreadsheet><table:table table:name="S"><table:table-row><table:table-cell office:value-type="string"><text:p>msg</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>empty_noted</text:p></table:table-cell></table:table-row><table:table-row><table:table-cell office:value-type="string"><office:annotation><text:p>Secret note</text:p></office:annotation><text:p>Public</text:p></table:table-cell><table:table-cell><office:annotation><text:p>Only a note</text:p></office:annotation></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>`
-	ods_zip := build_raw_zip({
-		{name = "mimetype", data = transmute([]u8)mt},
-		{name = "content.xml", data = transmute([]u8)content, deflate_entry = true},
-	})
+	ods_zip := make_ods_book(`<table:table table:name="S"><table:table-row><table:table-cell office:value-type="string"><text:p>msg</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>empty_noted</text:p></table:table-cell></table:table-row><table:table-row><table:table-cell office:value-type="string"><office:annotation><text:p>Secret note</text:p></office:annotation><text:p>Public</text:p></table:table-cell><table:table-cell><office:annotation><text:p>Only a note</text:p></office:annotation></table:table-cell></table:table-row></table:table>`)
 	defer delete(ods_zip)
-	doc, err := sheet.build(ods_zip, .Ods)
-	testing.expectf(t, err == nil, "ods build failed: %v", err)
-	defer tape.destroy(&doc)
-	got := doc_to_json(t, &doc)
-	defer delete(got)
-	testing.expect_value(t, got, `[{"msg":"Public","empty_noted":null}]`)
+	expect_sheet_json(t, ods_zip, .Ods, `[{"msg":"Public","empty_noted":null}]`)
 }
 
 @(test)
 xlsx_date_time_styles_formatted_as_iso8601 :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	ct := `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>`
-	wb := `<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>`
-	rels := `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`
 	styles := `<?xml version="1.0" encoding="UTF-8"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="2"><numFmt numFmtId="164" formatCode="yyyy-mm-dd"/><numFmt numFmtId="165" formatCode="yyyy-mm-dd hh:mm:ss"/></numFmts><cellXfs count="5"><xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="164"/><xf numFmtId="165"/><xf numFmtId="20"/></cellXfs></styleSheet>`
 	// 46024 = 2026-01-02; 46024.5 = 2026-01-02T12:00:00; 0.25 = 06:00:00
 	ws := `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>d_builtin</t></is></c><c r="B1" t="inlineStr"><is><t>d_custom</t></is></c><c r="C1" t="inlineStr"><is><t>dt</t></is></c><c r="D1" t="inlineStr"><is><t>tm</t></is></c><c r="E1" t="inlineStr"><is><t>num</t></is></c></row><row r="2"><c r="A2" s="1"><v>46024</v></c><c r="B2" s="2"><v>46024</v></c><c r="C2" s="3"><v>46024.5</v></c><c r="D2" s="4"><v>0.25</v></c><c r="E2" s="0"><v>46024</v></c></row></sheetData></worksheet>`
 
-	xlsx_zip := build_raw_zip({
-		{name = "[Content_Types].xml", data = transmute([]u8)ct, deflate_entry = true},
-		{name = "xl/workbook.xml", data = transmute([]u8)wb, deflate_entry = true},
-		{name = "xl/_rels/workbook.xml.rels", data = transmute([]u8)rels, deflate_entry = true},
-		{name = "xl/styles.xml", data = transmute([]u8)styles, deflate_entry = true},
-		{name = "xl/worksheets/sheet1.xml", data = transmute([]u8)ws, deflate_entry = true},
-	})
+	xlsx_zip := make_xlsx_book({{name = "S1", xml = ws}}, styles_xml = styles)
 	defer delete(xlsx_zip)
-
-	doc, err := sheet.build(xlsx_zip, .Xlsx)
-	testing.expectf(t, err == nil, "xlsx build failed: %v", err)
-	defer tape.destroy(&doc)
-	got := doc_to_json(t, &doc)
-	defer delete(got)
-	testing.expect_value(t, got, `[{"d_builtin":"2026-01-02","d_custom":"2026-01-02","dt":"2026-01-02T12:00:00","tm":"06:00:00","num":46024}]`)
+	expect_sheet_json(t, xlsx_zip, .Xlsx, `[{"d_builtin":"2026-01-02","d_custom":"2026-01-02","dt":"2026-01-02T12:00:00","tm":"06:00:00","num":46024}]`)
 }
 
 @(test)
@@ -1429,23 +1347,14 @@ slurped_multi_sheet_workbook_roundtrip :: proc(t: ^testing.T) {
 		defer delete(bin)
 
 		testing.expectf(t, sheet.validate(bin, sp) == nil, "slurped multi-sheet validate %v failed", sp)
-		doc, berr := sheet.build(bin, sp, {format = sheet.Sheet_Options{all_sheets = true}})
-		testing.expectf(t, berr == nil, "slurped multi-sheet build %v failed: %v", sp, berr)
-		defer tape.destroy(&doc)
-
-		got := doc_to_json(t, &doc)
-		defer delete(got)
-		testing.expect_value(t, got, `{"S1":[{"a":1}],"S2":[{"b":2}]}`)
+		expect_sheet_json(t, bin, sp, `{"S1":[{"a":1}],"S2":[{"b":2}]}`, {all_sheets = true})
 	}
 }
 
 @(test)
 ods_time_duration_normalization_and_fallbacks :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	mt := `application/vnd.oasis.opendocument.spreadsheet`
-	content := `<?xml version="1.0" encoding="UTF-8"?>` +
-		`<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">` +
-		`<office:body><office:spreadsheet><table:table table:name="Times">` +
+	ods_zip := make_ods_book(`<table:table table:name="Times">` +
 		`<table:table-row>` +
 		`<table:table-cell office:value-type="string"><text:p>hm</text:p></table:table-cell>` +
 		`<table:table-cell office:value-type="string"><text:p>zero</text:p></table:table-cell>` +
@@ -1461,20 +1370,1170 @@ ods_time_duration_normalization_and_fallbacks :: proc(t: ^testing.T) {
 		`<table:table-cell office:value-type="time" office:time-value="PT25H30M00S"><text:p>25:30:00</text:p></table:table-cell>` +
 		`<table:table-cell office:value-type="time" office:time-value="-PT01H"><text:p>-01:00</text:p></table:table-cell>` +
 		`<table:table-cell office:value-type="time" office:time-value="P1DT02H00M00S"><text:p>26:00</text:p></table:table-cell>` +
-		`</table:table-row>` +
-		`</table:table></office:spreadsheet></office:body></office:document-content>`
+		`</table:table-row></table:table>`)
+	defer delete(ods_zip)
+	// Elapsed durations (>= 24h) normalize to cumulative `H:MM:SS` text (a plain string, not a
+	// time of day); negative and day-bearing durations keep their raw form as before.
+	expect_sheet_json(t, ods_zip, .Ods, `[{"hm":"12:30:00","zero":"00:00:00","frac":"12:30:05.25","elapsed":"25:30:00","neg":"-PT01H","days":"P1DT02H00M00S"}]`)
+}
 
-	ods_zip := build_raw_zip({
-		{name = "mimetype", data = transmute([]u8)mt, deflate_entry = false},
-		{name = "content.xml", data = transmute([]u8)content, deflate_entry = true},
+// ---- Phase 1: native dates, hidden state, `--header-row`, explicit multi-sheet handling ----
+
+@(private = "file")
+p1_row0 :: proc(t: ^testing.T, doc: ^tape.Document) -> tape.Node_Index {
+	r := tape.Reader{doc = doc}
+	row0, pres := tape.element(r, tape.ROOT, 0)
+	testing.expectf(t, pres == .Found, "row 0 must exist")
+	return row0
+}
+
+@(private = "file")
+p1_member :: proc(t: ^testing.T, doc: ^tape.Document, row: tape.Node_Index, key: string) -> tape.Node_Index {
+	r := tape.Reader{doc = doc}
+	n, pres := tape.member(r, row, key)
+	testing.expectf(t, pres == .Found, "member %q must exist", key)
+	return n
+}
+
+@(private = "file")
+p1_expect_date :: proc(t: ^testing.T, doc: ^tape.Document, row: tape.Node_Index, key, want_text: string, want_kind: tape.Date_Kind) {
+	n := p1_member(t, doc, row, key)
+	tbuf: [128]u8
+	s, ok := tape.node_text(doc, doc.nodes[n], tbuf[:])
+	testing.expect(t, ok, "node text must decode")
+	testing.expect_value(t, s, want_text)
+	testing.expect_value(t, tape.date_kind(doc, n), want_kind)
+}
+
+// XLSX fixture with 1900/1904-selected styles: xf 0 General, 1 builtin date(14), 2 custom time
+// (165 `hh:mm:ss`), 3 custom datetime (166), 4 custom elapsed (167 `[h]:mm:ss`), 5 percent (168),
+// 6 builtin elapsed `[h]:mm:ss` (46).
+@(private = "file")
+make_p1_xlsx :: proc(ws_xml: string, date_1904: bool, allocator := context.allocator) -> []u8 {
+	styles := `<?xml version="1.0" encoding="UTF-8"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
+		`<numFmts count="4"><numFmt numFmtId="165" formatCode="hh:mm:ss"/><numFmt numFmtId="166" formatCode="yyyy-mm-dd hh:mm:ss"/><numFmt numFmtId="167" formatCode="[h]:mm:ss"/><numFmt numFmtId="168" formatCode="0%"/></numFmts>` +
+		`<cellXfs count="7"><xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="165"/><xf numFmtId="166"/><xf numFmtId="167"/><xf numFmtId="168"/><xf numFmtId="46"/></cellXfs></styleSheet>`
+	return make_xlsx_book({{xml = ws_xml}}, styles_xml = styles, date_1904 = date_1904, allocator = allocator)
+}
+
+@(test)
+xlsx_native_date_kinds_elapsed_and_typed_cells :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	ws := `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>` +
+		`<row r="1">` +
+		`<c r="A1" t="inlineStr"><is><t>d</t></is></c><c r="B1" t="inlineStr"><is><t>tm</t></is></c>` +
+		`<c r="C1" t="inlineStr"><is><t>dt</t></is></c><c r="D1" t="inlineStr"><is><t>el</t></is></c>` +
+		`<c r="E1" t="inlineStr"><is><t>ele</t></is></c><c r="F1" t="inlineStr"><is><t>td</t></is></c>` +
+		`<c r="G1" t="inlineStr"><is><t>fic</t></is></c><c r="H1" t="inlineStr"><is><t>pct</t></is></c>` +
+		`</row>` +
+		`<row r="2">` +
+		`<c r="A2" s="1"><v>46024</v></c>` + // 2026-01-02
+		`<c r="B2" s="2"><v>0.375</v></c>` + // 09:00:00
+		`<c r="C2" s="3"><v>46024.5</v></c>` + // 2026-01-02T12:00:00
+		`<c r="D2" s="4"><v>1.5</v></c>` + // elapsed 36:00:00 (plain string, >= 24h)
+		`<c r="E2" s="6"><v>0.25</v></c>` + // builtin [h]:mm:ss -> 06:00:00 (time of day, zero-padded)
+		`<c r="F2" t="d"><v>2026-03-04</v></c>` + // typed ISO date cell
+		`<c r="G2" s="1"><v>60</v></c>` + // fictitious 1900-02-29 (plain string, no date tag)
+		`<c r="H2" s="5"><v>0.25</v></c>` + // percent-styled number stays a number
+		`</row></sheetData></worksheet>`
+	zb := make_p1_xlsx(ws, false)
+	defer delete(zb)
+
+	doc, err := sheet.build(zb, .Xlsx)
+	testing.expectf(t, err == nil, "build failed: %v", err)
+	defer tape.destroy(&doc)
+
+	testing.expect(t, .Dates in doc.flags, "doc must be flagged .Dates")
+	testing.expect(t, .Tag in doc.present, "doc.present must carry .Tag for spelled dates")
+	testing.expect(t, .Styled_Cells in doc.flags, "percent style must be recorded")
+	testing.expect(t, .Formulas not_in doc.flags, "no formulas in fixture")
+
+	row0 := p1_row0(t, &doc)
+	p1_expect_date(t, &doc, row0, "d", "2026-01-02", .Local_Date)
+	p1_expect_date(t, &doc, row0, "tm", "09:00:00", .Local_Time)
+	p1_expect_date(t, &doc, row0, "dt", "2026-01-02T12:00:00", .Local_Datetime)
+	p1_expect_date(t, &doc, row0, "el", "36:00:00", .None)
+	p1_expect_date(t, &doc, row0, "ele", "06:00:00", .Local_Time)
+	p1_expect_date(t, &doc, row0, "td", "2026-03-04", .Local_Date)
+	p1_expect_date(t, &doc, row0, "fic", "1900-02-29", .None)
+	pct_n := p1_member(t, &doc, row0, "pct")
+	testing.expect_value(t, doc.nodes[pct_n].kind, tape.Kind.Number)
+	testing.expect_value(t, tape.date_kind(&doc, pct_n), tape.Date_Kind.None)
+
+	got := doc_to_json(t, &doc)
+	defer delete(got)
+	testing.expect_value(t, got, `[{"d":"2026-01-02","tm":"09:00:00","dt":"2026-01-02T12:00:00","el":"36:00:00","ele":"06:00:00","td":"2026-03-04","fic":"1900-02-29","pct":0.25}]`)
+}
+
+@(test)
+xlsx_native_dates_1904_epoch :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	ws := `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>` +
+		`<row r="1"><c r="A1" t="inlineStr"><is><t>d</t></is></c><c r="B1" t="inlineStr"><is><t>el</t></is></c></row>` +
+		`<row r="2"><c r="A2" s="1"><v>0</v></c><c r="B2" s="6"><v>2.5</v></c></row>` +
+		`</sheetData></worksheet>`
+	zb := make_p1_xlsx(ws, true)
+	defer delete(zb)
+
+	doc, err := sheet.build(zb, .Xlsx)
+	testing.expectf(t, err == nil, "build 1904 failed: %v", err)
+	defer tape.destroy(&doc)
+
+	row0 := p1_row0(t, &doc)
+	p1_expect_date(t, &doc, row0, "d", "1904-01-01", .Local_Date)
+	p1_expect_date(t, &doc, row0, "el", "60:00:00", .None)
+}
+
+@(test)
+ods_native_date_and_time_kinds :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	zb := make_ods_book(`<table:table table:name="D">` +
+		`<table:table-row>` +
+		`<table:table-cell office:value-type="string"><text:p>d</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="string"><text:p>dt</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="string"><text:p>tm</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="string"><text:p>el</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="string"><text:p>disp</text:p></table:table-cell>` +
+		`</table:table-row>` +
+		`<table:table-row>` +
+		`<table:table-cell office:value-type="date" office:date-value="2026-12-06"><text:p>12/06/26</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="date" office:date-value="2026-12-06T09:30:00"><text:p>2026-12-06 09:30</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="time" office:time-value="PT09H30M00S"><text:p>09:30</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="time" office:time-value="PT36H00M00S"><text:p>36:00:00</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="date"><text:p>2026-12-06</text:p></table:table-cell>` +
+		`</table:table-row></table:table>`)
+	defer delete(zb)
+
+	doc, err := sheet.build(zb, .Ods)
+	testing.expectf(t, err == nil, "ods build failed: %v", err)
+	defer tape.destroy(&doc)
+
+	testing.expect(t, .Dates in doc.flags, "ods doc must be flagged .Dates")
+	row0 := p1_row0(t, &doc)
+	p1_expect_date(t, &doc, row0, "d", "2026-12-06", .Local_Date)
+	p1_expect_date(t, &doc, row0, "dt", "2026-12-06T09:30:00", .Local_Datetime)
+	p1_expect_date(t, &doc, row0, "tm", "09:30:00", .Local_Time)
+	p1_expect_date(t, &doc, row0, "el", "36:00:00", .None)
+	// Display-text-only date cells carry no machine value to tag.
+	p1_expect_date(t, &doc, row0, "disp", "2026-12-06", .None)
+}
+
+@(test)
+dates_roundtrip_xlsx_ods_and_cross_format :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	ws := `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>` +
+		`<row r="1"><c r="A1" t="inlineStr"><is><t>d</t></is></c><c r="B1" t="inlineStr"><is><t>tm</t></is></c><c r="C1" t="inlineStr"><is><t>el</t></is></c><c r="D1" t="inlineStr"><is><t>ele</t></is></c></row>` +
+		`<row r="2"><c r="A2" s="1"><v>46024</v></c><c r="B2" s="2"><v>0.375</v></c><c r="C2" s="4"><v>1.5</v></c><c r="D2" s="6"><v>0.25</v></c></row>` +
+		`</sheetData></worksheet>`
+	zb := make_p1_xlsx(ws, false)
+	defer delete(zb)
+	doc, err := sheet.build(zb, .Xlsx)
+	testing.expectf(t, err == nil, "build failed: %v", err)
+	defer tape.destroy(&doc)
+
+	for sp in ([2]sheet.Spec{.Xlsx, .Ods}) {
+		bin, dropped, werr := sheet.write(&doc, sp)
+		testing.expectf(t, werr == nil, "write %v failed: %v", sp, werr)
+		defer delete(bin)
+		testing.expect_value(t, dropped, tape.Facts{})
+		testing.expectf(t, sheet.validate(bin, sp) == nil, "validate written %v", sp)
+
+		back, berr := sheet.build(bin, sp)
+		testing.expectf(t, berr == nil, "rebuild %v failed: %v", sp, berr)
+		defer tape.destroy(&back)
+		testing.expect(t, .Dates in back.flags, "round-tripped doc keeps .Dates")
+		row0 := p1_row0(t, &back)
+		p1_expect_date(t, &back, row0, "d", "2026-01-02", .Local_Date)
+		p1_expect_date(t, &back, row0, "tm", "09:00:00", .Local_Time)
+		p1_expect_date(t, &back, row0, "el", "36:00:00", .None)
+		// Elapsed below 24h zero-pads to HH:MM:SS and round-trips as a native time.
+		p1_expect_date(t, &back, row0, "ele", "06:00:00", .Local_Time)
+	}
+
+	// YAML spells the dates as unquoted timestamps; Parquet keeps the date column typed.
+	yaml_text, _, yerr := yaml.write(&doc, .Yaml_1_2, {indent = 2})
+	testing.expectf(t, yerr == nil, "yaml write failed: %v", yerr)
+	defer delete(yaml_text)
+	testing.expect(t, strings.contains(string(yaml_text), "2026-01-02") && !strings.contains(string(yaml_text), `"2026-01-02"`), string(yaml_text))
+	testing.expect(t, strings.contains(string(yaml_text), "09:00:00"), string(yaml_text))
+
+	// TOML native dates become XLSX date serials that read back with their kinds intact.
+	tdoc, tberr := toml.build(transmute([]u8)string("d = 2026-01-02\nt = 09:00:00\ndt = 2026-01-02T12:00:00\n"))
+	testing.expectf(t, tberr == nil, "toml build failed: %v", tberr)
+	defer tape.destroy(&tdoc)
+	tbin, _, twerr := sheet.write(&tdoc, .Xlsx)
+	testing.expectf(t, twerr == nil, "toml->xlsx write failed: %v", twerr)
+	defer delete(tbin)
+	tback, tberr2 := sheet.build(tbin, .Xlsx)
+	testing.expectf(t, tberr2 == nil, "toml->xlsx rebuild failed: %v", tberr2)
+	defer tape.destroy(&tback)
+	// The TOML root table reads back as a single-row object keyed by the TOML keys.
+	trow := p1_row0(t, &tback)
+	p1_expect_date(t, &tback, trow, "d", "2026-01-02", .Local_Date)
+	p1_expect_date(t, &tback, trow, "t", "09:00:00", .Local_Time)
+	p1_expect_date(t, &tback, trow, "dt", "2026-01-02T12:00:00", .Local_Datetime)
+
+	pq_b, _, pe := parquet.write(&doc)
+	testing.expectf(t, pe == nil, "parquet write failed: %v", pe)
+	defer delete(pq_b)
+	pdoc, pbe := parquet.build(pq_b)
+	testing.expectf(t, pbe == nil, "parquet build failed: %v", pbe)
+	defer tape.destroy(&pdoc)
+	prow0 := p1_row0(t, &pdoc)
+	p1_expect_date(t, &pdoc, prow0, "d", "2026-01-02", .Local_Date)
+}
+
+@(test)
+hidden_sheets_rows_cols_skip_include_and_refuse :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	s1 := `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
+		`<cols><col min="2" max="2" hidden="1"/></cols>` +
+		`<sheetData>` +
+		`<row r="1"><c r="A1" t="inlineStr"><is><t>a</t></is></c><c r="B1" t="inlineStr"><is><t>b</t></is></c><c r="C1" t="inlineStr"><is><t>c</t></is></c></row>` +
+		`<row r="2" hidden="1"><c r="A2"><v>1</v></c><c r="B2"><v>2</v></c><c r="C2"><v>3</v></c></row>` +
+		`<row r="3"><c r="A3"><v>4</v></c><c r="B3"><v>5</v></c><c r="C3"><v>6</v></c></row>` +
+		`</sheetData></worksheet>`
+	s2 := `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>secret</t></is></c></row><row r="2"><c r="A2"><v>9</v></c></row></sheetData></worksheet>`
+	s3 := `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>deep</t></is></c></row></sheetData></worksheet>`
+	zb := make_xlsx_book({
+		{name = "Vis", xml = s1},
+		{name = "Hid", xml = s2, state = "hidden"},
+		{name = "Very", xml = s3, state = "veryHidden"},
 	})
+	defer delete(zb)
+
+	// Default: hidden rows/cols are included (no silent data loss); doc flags the extras.
+	expect_sheet_json(t, zb, .Xlsx, `[{"a":1,"b":2,"c":3},{"a":4,"b":5,"c":6}]`)
+	expect_sheet_json(t, zb, .Xlsx, `{"Vis":[{"a":1,"b":2,"c":3},{"a":4,"b":5,"c":6}],"Hid":[{"secret":9}],"Very":[]}`, {all_sheets = true})
+
+	// Explicit skip filters.
+	expect_sheet_json(t, zb, .Xlsx, `[{"a":4,"b":5,"c":6}]`, {flags = {.Skip_Hidden_Rows}})
+	expect_sheet_json(t, zb, .Xlsx, `[{"a":1,"c":3},{"a":4,"c":6}]`, {flags = {.Skip_Hidden_Cols}})
+	expect_sheet_json(t, zb, .Xlsx, `{"Vis":[{"a":1,"b":2,"c":3},{"a":4,"b":5,"c":6}]}`, {all_sheets = true, flags = {.Skip_Hidden_Sheets}})
+
+	// Explicit selection of a hidden sheet still works by default…
+	expect_sheet_json(t, zb, .Xlsx, `[{"secret":9}]`, {sheet = "Hid"})
+
+	// …but is refused when hidden sheets are being skipped.
+	_, herr := sheet.build(zb, .Xlsx, {format = sheet.Sheet_Options{sheet = "Hid", flags = {.Skip_Hidden_Sheets}}})
+	hf, is_f := herr.(tape.Fault)
+	testing.expectf(t, is_f && hf.rules != nil && int(hf.detail) < len(hf.rules.details) && hf.rules.details[hf.detail].code == "sheet_not_found", "hidden selection with skip must refuse sheet_not_found, got %v", herr)
+
+	// ODS parity: hidden sheet/row/col styles (display=false / visibility=collapse).
+	ozb := make_ods_book(
+		`<table:table table:name="Vis">` +
+		`<table:table-column table:style-name="co_hid"/>` +
+		`<table:table-row><table:table-cell office:value-type="string"><text:p>a</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>b</text:p></table:table-cell></table:table-row>` +
+		`<table:table-row table:style-name="ro_hid"><table:table-cell office:value-type="float" office:value="1"/><table:table-cell office:value-type="float" office:value="2"/></table:table-row>` +
+		`<table:table-row><table:table-cell office:value-type="float" office:value="3"/><table:table-cell office:value-type="float" office:value="4"/></table:table-row>` +
+		`</table:table>` +
+		`<table:table table:name="Hid" table:style-name="ta_hid"><table:table-row><table:table-cell office:value-type="string"><text:p>secret</text:p></table:table-cell></table:table-row></table:table>`,
+		auto_styles =
+			`<style:style style:name="ta_hid" style:family="table"><style:table-properties table:display="false"/></style:style>` +
+			`<style:style style:name="ro_hid" style:family="table-row"><style:table-row-properties table:visibility="collapse"/></style:style>` +
+			`<style:style style:name="co_hid" style:family="table-column"><style:table-column-properties table:visibility="collapse"/></style:style>`,
+	)
+	defer delete(ozb)
+
+	oflags := expect_sheet_json(t, ozb, .Ods, `[{"a":1,"b":2},{"a":3,"b":4}]`)
+	testing.expect(t, .Hidden_Content in oflags, "ods doc must flag hidden content")
+	expect_sheet_json(t, ozb, .Ods, `[{"b":4}]`, {flags = {.Skip_Hidden_Rows, .Skip_Hidden_Cols}})
+}
+
+@(test)
+header_row_sparse_alignment_and_empty_headers :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	ws := `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>` +
+		`<row r="1"><c r="A1" t="inlineStr"><is><t>Quarterly Report</t></is></c></row>` +
+		`<row r="2"/>` +
+		`<row r="4"><c r="A4" t="inlineStr"><is><t>k</t></is></c><c r="B4" t="inlineStr"><is><t>v</t></is></c></row>` +
+		`<row r="5"><c r="A5" t="inlineStr"><is><t>x</t></is></c><c r="B5"><v>1</v></c></row>` +
+		`<row r="9"><c r="A9" t="inlineStr"><is><t>y</t></is></c><c r="B9"><v>2</v></c></row>` +
+		`</sheetData></worksheet>`
+	zb := make_p1_xlsx(ws, false)
+	defer delete(zb)
+
+	expect_sheet_json(t, zb, .Xlsx, `[{"k":"x","v":1},{"k":"y","v":2}]`, {header_row = 4})
+	// An absent header row is a virtual empty header: letter names, data starts after it
+	// (the sheet's real row 4 becomes the first data row).
+	expect_sheet_json(t, zb, .Xlsx, `[{"A":"k","B":"v"},{"A":"x","B":1},{"A":"y","B":2}]`, {header_row = 3})
+	expect_sheet_json(t, zb, .Xlsx, `[]`, {header_row = 99})
+	expect_sheet_json(t, zb, .Xlsx, `[["k","v"],["x",1],["y",2]]`, {no_header = true, header_row = 4})
+
+	// Streaming records honor the same header alignment.
+	{
+		rec := sheet.records_open(zb, .Elements, .Xlsx, {format = sheet.Sheet_Options{header_row = 4}})
+		defer tape.destroy_records(&rec)
+		r_out: [4]tape.Record
+		d_out: [4]tape.Document
+		n := sheet.records_scan(&rec, nil, r_out[:], d_out[:])
+		testing.expect_value(t, n, 2)
+		testing.expect(t, rec.err == nil, "records_scan must be clean")
+		for i in 0 ..< n {
+			j := doc_to_json(t, &d_out[i])
+			defer delete(j)
+			testing.expect_value(t, j, `{"k":"x","v":1}` if i == 0 else `{"k":"y","v":2}`)
+		}
+	}
+
+	// Zero-row sheet and header-only sheet read as empty headed tables, never a fault.
+	ezb := make_p1_xlsx(`<?xml version="1.0"?><worksheet><sheetData></sheetData></worksheet>`, false)
+	defer delete(ezb)
+	expect_sheet_json(t, ezb, .Xlsx, `[]`)
+	expect_sheet_json(t, ezb, .Xlsx, `[]`, {no_header = true})
+
+	hzb := make_p1_xlsx(`<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>only</t></is></c></row></sheetData></worksheet>`, false)
+	defer delete(hzb)
+	expect_sheet_json(t, hzb, .Xlsx, `[]`)
+	expect_sheet_json(t, hzb, .Xlsx, `[["only"]]`, {no_header = true})
+}
+
+@(test)
+write_refusals_and_dropped_workbook_extras :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	ws := `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
+		`<cols><col min="3" max="3" hidden="1"/></cols><sheetData>` +
+		`<row r="1"><c r="A1" t="inlineStr"><is><t>n</t></is></c><c r="B1" t="inlineStr"><is><t>f</t></is></c><c r="C1" t="inlineStr"><is><t>h</t></is></c><c r="D1" t="inlineStr"><is><t>d</t></is></c></row>` +
+		`<row r="2"><c r="A2" s="5"><v>0.25</v></c><c r="B2"><f>1+2</f><v>3</v></c><c r="C2"><v>7</v></c><c r="D2" s="1"><v>46024</v></c></row>` +
+		`</sheetData><mergeCells count="1"><mergeCell ref="A1:B1"/></mergeCells></worksheet>`
+	zb := make_p1_xlsx(ws, false)
+	defer delete(zb)
+
+	doc, err := sheet.build(zb, .Xlsx)
+	testing.expectf(t, err == nil, "build failed: %v", err)
+	defer tape.destroy(&doc)
+	testing.expect(t, .Formulas in doc.flags, "formula flag")
+	testing.expect(t, .Merged_Cells in doc.flags, "merge flag")
+	testing.expect(t, .Styled_Cells in doc.flags, "style flag")
+	testing.expect(t, .Hidden_Content in doc.flags, "hidden flag")
+	testing.expect(t, .Dates in doc.flags, "dates flag")
+
+	for sp in ([2]sheet.Spec{.Xlsx, .Ods}) {
+		bin, dropped, werr := sheet.write(&doc, sp)
+		testing.expectf(t, werr == nil, "write %v failed: %v", sp, werr)
+		defer delete(bin)
+		testing.expectf(t, dropped == {.Formula, .Merge, .Style, .Hidden}, "dropped %v must report workbook extras only", sp)
+	}
+
+	// `all_sheets` is a read selector; writes refuse it.
+	_, _, werr := sheet.write(&doc, .Xlsx, {format = sheet.Sheet_Options{all_sheets = true}})
+	bo, is_bo := werr.(tape.Bad_Option)
+	testing.expectf(t, is_bo && bo.option == "all_sheets", "all_sheets write must refuse, got %v", werr)
+
+	// An explicit sheet name refuses multi-sheet documents (member names win there).
+	multi := `{"A":[{"x":1}],"B":[{"y":2}]}`
+	mdoc, merr := json.build(transmute([]u8)multi)
+	testing.expect(t, merr == nil, "json build")
+	defer tape.destroy(&mdoc)
+	_, _, mwerr := sheet.write(&mdoc, .Xlsx, {format = sheet.Sheet_Options{sheet = "Only"}})
+	mbo, m_is_bo := mwerr.(tape.Bad_Option)
+	testing.expectf(t, m_is_bo && mbo.option == "sheet", "named multi-sheet write must refuse, got %v", mwerr)
+
+	// …and is accepted (as the sheet name) for single-sheet documents.
+	one := `[{"x":1}]`
+	odoc, oerr := json.build(transmute([]u8)one)
+	testing.expect(t, oerr == nil, "json build one")
+	defer tape.destroy(&odoc)
+	bin1, _, owerr := sheet.write(&odoc, .Xlsx, {format = sheet.Sheet_Options{sheet = "Only"}})
+	testing.expectf(t, owerr == nil, "named single-sheet write failed: %v", owerr)
+	defer delete(bin1)
+	back, berr := sheet.build(bin1, .Xlsx, {format = sheet.Sheet_Options{sheet = "Only"}})
+	testing.expectf(t, berr == nil, "named sheet rebuild failed: %v", berr)
+	defer tape.destroy(&back)
+}
+
+@(test)
+invalid_calendar_dates_stay_plain_strings :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Impossible dates must not normalize (2026-02-31 -> Mar 3): they stay plain strings.
+	// Real leap dates and the fictitious 1900-02-29 (Excel serial 60) stay tagged.
+	zb := make_ods_book(`<table:table table:name="D">` +
+		`<table:table-row>` +
+		`<table:table-cell office:value-type="string"><text:p>feb31</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="string"><text:p>feb29</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="string"><text:p>apr31</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="string"><text:p>fic</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="string"><text:p>leap</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="string"><text:p>y2k</text:p></table:table-cell>` +
+		`</table:table-row>` +
+		`<table:table-row>` +
+		`<table:table-cell office:value-type="date" office:date-value="2026-02-31"><text:p>2026-02-31</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="date" office:date-value="2026-02-29"><text:p>2026-02-29</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="date" office:date-value="2026-04-31"><text:p>2026-04-31</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="date" office:date-value="1900-02-29"><text:p>1900-02-29</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="date" office:date-value="2024-02-29"><text:p>2024-02-29</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="date" office:date-value="2000-02-29"><text:p>2000-02-29</text:p></table:table-cell>` +
+		`</table:table-row></table:table>`)
+	defer delete(zb)
+
+	doc, err := sheet.build(zb, .Ods)
+	testing.expectf(t, err == nil, "ods build failed: %v", err)
+	defer tape.destroy(&doc)
+
+	row0 := p1_row0(t, &doc)
+	p1_expect_date(t, &doc, row0, "feb31", "2026-02-31", .None)
+	p1_expect_date(t, &doc, row0, "feb29", "2026-02-29", .None)
+	p1_expect_date(t, &doc, row0, "apr31", "2026-04-31", .None)
+	p1_expect_date(t, &doc, row0, "fic", "1900-02-29", .Local_Date)
+	p1_expect_date(t, &doc, row0, "leap", "2024-02-29", .Local_Date)
+	p1_expect_date(t, &doc, row0, "y2k", "2000-02-29", .Local_Date)
+
+	// Round-trip through XLSX: invalid texts survive verbatim (never rolled to March/May),
+	// the fictitious date serializes to serial 60 as a plain string on the way back.
+	bin, _, werr := sheet.write(&doc, .Xlsx)
+	testing.expectf(t, werr == nil, "xlsx write failed: %v", werr)
+	defer delete(bin)
+	back, berr := sheet.build(bin, .Xlsx)
+	testing.expectf(t, berr == nil, "xlsx rebuild failed: %v", berr)
+	defer tape.destroy(&back)
+	brow0 := p1_row0(t, &back)
+	p1_expect_date(t, &back, brow0, "feb31", "2026-02-31", .None)
+	p1_expect_date(t, &back, brow0, "feb29", "2026-02-29", .None)
+	p1_expect_date(t, &back, brow0, "apr31", "2026-04-31", .None)
+	p1_expect_date(t, &back, brow0, "fic", "1900-02-29", .None)
+	p1_expect_date(t, &back, brow0, "leap", "2024-02-29", .Local_Date)
+}
+
+@(test)
+ods_duration_thousand_hours_falls_back_to_raw :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	ods_zip := make_ods_book(`<table:table table:name="Times">` +
+		`<table:table-row>` +
+		`<table:table-cell office:value-type="string"><text:p>k</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="string"><text:p>max</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="string"><text:p>small</text:p></table:table-cell>` +
+		`</table:table-row>` +
+		`<table:table-row>` +
+		`<table:table-cell office:value-type="time" office:time-value="PT1000H00M00S"><text:p>x</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="time" office:time-value="PT999H00M00S"><text:p>x</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="time" office:time-value="PT6H00M00S"><text:p>x</text:p></table:table-cell>` +
+		`</table:table-row></table:table>`)
 	defer delete(ods_zip)
 
 	doc, err := sheet.build(ods_zip, .Ods)
 	testing.expectf(t, err == nil, "ods build failed: %v", err)
 	defer tape.destroy(&doc)
-
 	got := doc_to_json(t, &doc)
 	defer delete(got)
-	testing.expect_value(t, got, `[{"hm":"12:30:00","zero":"00:00:00","frac":"12:30:05.25","elapsed":"PT25H30M00S","neg":"-PT01H","days":"P1DT02H00M00S"}]`)
+	// >=1000h components keep their raw duration text (no garbage digits); 999h renders
+	// cumulatively; <24h renders zero-padded (and is a native time of day).
+	testing.expect_value(t, got, `[{"k":"PT1000H00M00S","max":"999:00:00","small":"06:00:00"}]`)
+	row0 := p1_row0(t, &doc)
+	p1_expect_date(t, &doc, row0, "small", "06:00:00", .Local_Time)
+	p1_expect_date(t, &doc, row0, "max", "999:00:00", .None)
+}
+
+@(test)
+xlsx_serial_fractional_seconds_emitted :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	ws := `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>` +
+		`<row r="1"><c r="A1" t="inlineStr"><is><t>tm</t></is></c><c r="B1" t="inlineStr"><is><t>dt</t></is></c><c r="C1" t="inlineStr"><is><t>exact</t></is></c></row>` +
+		`<row r="2"><c r="A2" s="2"><v>0.37500578703703703</v></c><c r="B2" s="3"><v>46024.37500578703703703</v></c><c r="C2" s="2"><v>0.375</v></c></row>` +
+		`</sheetData></worksheet>`
+	zb := make_p1_xlsx(ws, false)
+	defer delete(zb)
+
+	doc, err := sheet.build(zb, .Xlsx)
+	testing.expectf(t, err == nil, "build failed: %v", err)
+	defer tape.destroy(&doc)
+
+	row0 := p1_row0(t, &doc)
+	p1_expect_date(t, &doc, row0, "tm", "09:00:00.5", .Local_Time)
+	p1_expect_date(t, &doc, row0, "dt", "2026-01-02T09:00:00.5", .Local_Datetime)
+	p1_expect_date(t, &doc, row0, "exact", "09:00:00", .Local_Time)
+}
+
+@(test)
+hidden_blank_rows_keep_hidden_marking :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Interior blank rows (self-closing and empty-element forms) keep their hidden flag:
+	// default reads keep a null row; `--skip-hidden-rows` drops exactly the hidden one.
+	ws := `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>` +
+		`<row r="1"><c r="A1" t="inlineStr"><is><t>a</t></is></c><c r="B1" t="inlineStr"><is><t>b</t></is></c></row>` +
+		`<row r="2"><c r="A2"><v>1</v></c><c r="B2"><v>2</v></c></row>` +
+		`<row r="3" hidden="1"/>` +
+		`<row r="4"/>` +
+		`<row r="5" hidden="1"></row>` +
+		`<row r="6"><c r="A6"><v>3</v></c><c r="B6"><v>4</v></c></row>` +
+		`</sheetData></worksheet>`
+	zb := make_p1_xlsx(ws, false)
+	defer delete(zb)
+
+	flags := expect_sheet_json(t, zb, .Xlsx, `[{"a":1,"b":2},{"a":null,"b":null},{"a":null,"b":null},{"a":null,"b":null},{"a":3,"b":4}]`)
+	testing.expect(t, .Hidden_Content in flags, "interior hidden blanks must flag hidden content")
+
+	sflags := expect_sheet_json(t, zb, .Xlsx, `[{"a":1,"b":2},{"a":null,"b":null},{"a":3,"b":4}]`, {flags = {.Skip_Hidden_Rows}})
+	testing.expect(t, .Hidden_Content not_in sflags, "skipped hidden rows must not flag hidden content")
+
+	// ODS parity: hidden repeated blank row between data rows.
+	ozb := make_ods_book(
+		`<table:table table:name="S">` +
+		`<table:table-row><table:table-cell office:value-type="string"><text:p>a</text:p></table:table-cell></table:table-row>` +
+		`<table:table-row><table:table-cell office:value-type="float" office:value="1"/></table:table-row>` +
+		`<table:table-row table:style-name="ro_hid"/>` +
+		`<table:table-row><table:table-cell office:value-type="float" office:value="2"/></table:table-row>` +
+		`</table:table>`,
+		auto_styles = `<style:style style:name="ro_hid" style:family="table-row"><style:table-row-properties table:visibility="collapse"/></style:style>`,
+	)
+	defer delete(ozb)
+	expect_sheet_json(t, ozb, .Ods, `[{"a":1},{"a":2}]`, {flags = {.Skip_Hidden_Rows}})
+}
+
+@(test)
+skip_hidden_sheets_default_selector_picks_first_visible :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	s1 := `<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>secret</t></is></c></row><row r="2"><c r="A2"><v>9</v></c></row></sheetData></worksheet>`
+	s2 := `<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>shown</t></is></c></row><row r="2"><c r="A2"><v>7</v></c></row></sheetData></worksheet>`
+	zb := make_xlsx_book({{name = "Hid", xml = s1, state = "hidden"}, {name = "Vis", xml = s2}})
+	defer delete(zb)
+
+	expect_sheet_json(t, zb, .Xlsx, `[{"shown":7}]`, {flags = {.Skip_Hidden_Sheets}})
+
+	_, herr := sheet.build(zb, .Xlsx, {format = sheet.Sheet_Options{sheet = "Hid", flags = {.Skip_Hidden_Sheets}}})
+	testing.expectf(t, herr != nil, "explicit hidden selection with skip must refuse")
+
+	// ODS parity: first table hidden by style, second visible.
+	ozb := make_ods_book(
+		`<table:table table:name="Hid" table:style-name="ta_hid"><table:table-row><table:table-cell office:value-type="string"><text:p>secret</text:p></table:table-cell></table:table-row></table:table>` +
+		`<table:table table:name="Vis"><table:table-row><table:table-cell office:value-type="string"><text:p>shown</text:p></table:table-cell></table:table-row><table:table-row><table:table-cell office:value-type="float" office:value="7"/></table:table-row></table:table>`,
+		auto_styles = `<style:style style:name="ta_hid" style:family="table"><style:table-properties table:display="false"/></style:style>`,
+	)
+	defer delete(ozb)
+	expect_sheet_json(t, ozb, .Ods, `[{"shown":7}]`, {flags = {.Skip_Hidden_Sheets}})
+}
+
+@(test)
+style_accounting_counts_all_cell_types_and_pure_date_xfs :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// xfs: 0 default, 1 date(14), 2 percent(custom 168), 3 font-only, 4 duplicate default.
+	styles := `<?xml version="1.0" encoding="UTF-8"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
+		`<fonts count="2"><font/><font><b/></font></fonts>` +
+		`<numFmts count="1"><numFmt numFmtId="168" formatCode="0%"/></numFmts>` +
+		`<cellXfs count="5">` +
+		`<xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>` +
+		`<xf numFmtId="14" fontId="0" fillId="0" borderId="0"/>` +
+		`<xf numFmtId="168" fontId="0" fillId="0" borderId="0"/>` +
+		`<xf numFmtId="0" fontId="1" fillId="0" borderId="0"/>` +
+		`<xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>` +
+		`</cellXfs></styleSheet>`
+	build_flags :: proc(t: ^testing.T, zb: []u8, sp := sheet.Spec.Xlsx) -> tape.Doc_Flags {
+		doc, err := sheet.build(zb, sp)
+		testing.expectf(t, err == nil, "build failed: %v", err)
+		defer tape.destroy(&doc)
+		return doc.flags
+	}
+
+	// Styled string + styled bool + styled date cell count; date xf alone does not.
+	ws_styled := `<?xml version="1.0"?><worksheet><sheetData>` +
+		`<row r="1"><c r="A1" t="inlineStr"><is><t>s</t></is></c><c r="B1" t="inlineStr"><is><t>b</t></is></c><c r="C1" t="inlineStr"><is><t>d</t></is></c></row>` +
+		`<row r="2"><c r="A2" s="3" t="inlineStr"><is><t>bold</t></is></c><c r="B2" s="2" t="b"><v>1</v></c><c r="C2" s="1"><v>46024</v></c></row>` +
+		`</sheetData></worksheet>`
+	zb1 := make_xlsx_book({{xml = ws_styled}}, styles_xml = styles)
+	defer delete(zb1)
+	testing.expect(t, .Styled_Cells in build_flags(t, zb1), "styled string/bool cells must count as styles")
+
+	// Only a date xf and a duplicate-default xf: no dropped styling.
+	ws_plain := `<?xml version="1.0"?><worksheet><sheetData>` +
+		`<row r="1"><c r="A1" t="inlineStr"><is><t>d</t></is></c><c r="B1" t="inlineStr"><is><t>s</t></is></c></row>` +
+		`<row r="2"><c r="A2" s="1"><v>46024</v></c><c r="B2" s="4" t="inlineStr"><is><t>plain</t></is></c></row>` +
+		`</sheetData></worksheet>`
+	zb2 := make_xlsx_book({{xml = ws_plain}}, styles_xml = styles)
+	defer delete(zb2)
+	testing.expect(t, .Styled_Cells not_in build_flags(t, zb2), "pure date/default xfs must not count as styles")
+
+	// ODS: a pure date cell style does not count; a properties-bearing cell style does.
+	ods_styles := `<number:date-style style:name="N1"><number:year style:long="true"/></number:date-style>` +
+		`<style:style style:name="ce_date" style:family="table-cell" style:data-style-name="N1"/>` +
+		`<style:style style:name="ce_font" style:family="table-cell"><style:text-properties style:font-name="Liberation Sans"/></style:style>`
+	ods_base :: `<table:table table:name="S">` +
+		`<table:table-row><table:table-cell office:value-type="string"><text:p>d</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>x</text:p></table:table-cell></table:table-row>` +
+		`<table:table-row><table:table-cell table:style-name="ce_date" office:value-type="date" office:date-value="2026-01-02"><text:p>2026-01-02</text:p></table:table-cell>`
+	ozb1 := make_ods_book(ods_base + `</table:table-row></table:table>`, auto_styles = ods_styles)
+	defer delete(ozb1)
+	testing.expect(t, .Styled_Cells not_in build_flags(t, ozb1, .Ods), "pure ODS date style must not count as dropped styling")
+
+	ozb2 := make_ods_book(ods_base + `<table:table-cell table:style-name="ce_font" office:value-type="string"><text:p>bad</text:p></table:table-cell></table:table-row></table:table>`, auto_styles = ods_styles)
+	defer delete(ozb2)
+	testing.expect(t, .Styled_Cells in build_flags(t, ozb2, .Ods), "ODS properties-bearing cell style must count")
+}
+
+@(test)
+token_tape_preserves_workbook_extra_flags_for_sheet_write :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	ws := `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
+		`<cols><col min="3" max="3" hidden="1"/></cols><sheetData>` +
+		`<row r="1"><c r="A1" t="inlineStr"><is><t>n</t></is></c><c r="B1" t="inlineStr"><is><t>f</t></is></c><c r="C1" t="inlineStr"><is><t>h</t></is></c></row>` +
+		`<row r="2"><c r="A2" s="5"><v>0.25</v></c><c r="B2"><f>1+2</f><v>3</v></c><c r="C2"><v>7</v></c></row>` +
+		`</sheetData><mergeCells count="1"><mergeCell ref="A1:B1"/></mergeCells></worksheet>`
+	zb := make_p1_xlsx(ws, false)
+	defer delete(zb)
+	doc, err := sheet.build(zb, .Xlsx)
+	testing.expectf(t, err == nil, "build failed: %v", err)
+	defer tape.destroy(&doc)
+
+	tt: ops_write.Token_Tape
+	testing.expect_value(t, ops_write.token_tape_start(&tt, false, 0, context.allocator), nil)
+	defer ops_write.token_tape_drop(&tt)
+	testing.expect_value(t, ops_write.tokens_of(&doc, tape.ROOT, &tt, ops_write.token_tape_take, context.allocator), nil)
+	ops_write.token_tape_absorb_flags(&tt, doc.flags)
+	tdoc, derr := ops_write.token_tape_document(&tt)
+	testing.expectf(t, derr == nil, "token tape document failed: %v", derr)
+	testing.expect(t, .Formulas in tdoc.flags && .Merged_Cells in tdoc.flags && .Styled_Cells in tdoc.flags && .Hidden_Content in tdoc.flags, "tape document must carry workbook-extra flags")
+
+	bin, dropped, werr := sheet.write(&tdoc, .Xlsx)
+	defer delete(bin)
+	testing.expectf(t, werr == nil, "tape sheet write failed: %v", werr)
+	testing.expect_value(t, dropped, tape.Facts{.Formula, .Merge, .Style, .Hidden})
+
+	// Without absorbing, the same tape write reports nothing (the regression being fixed).
+	tt2: ops_write.Token_Tape
+	testing.expect_value(t, ops_write.token_tape_start(&tt2, false, 0, context.allocator), nil)
+	defer ops_write.token_tape_drop(&tt2)
+	testing.expect_value(t, ops_write.tokens_of(&doc, tape.ROOT, &tt2, ops_write.token_tape_take, context.allocator), nil)
+	tdoc2, derr2 := ops_write.token_tape_document(&tt2)
+	testing.expectf(t, derr2 == nil, "plain tape document failed: %v", derr2)
+	bin2, dropped2, werr2 := sheet.write(&tdoc2, .Xlsx)
+	defer delete(bin2)
+	testing.expectf(t, werr2 == nil, "plain tape sheet write failed: %v", werr2)
+	testing.expect_value(t, dropped2, tape.Facts{})
+}
+
+@(test)
+records_streaming_large_sheet_stays_linear :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// Regression for the O(n^2) streaming reader: row geometry/flags are computed once, so
+	// scanning 8k rows is linear. The old per-row rescans took orders of magnitude longer.
+	n_rows := 8_000
+	sb := strings.builder_make()
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>`)
+	strings.write_string(&sb, `<row r="1"><c r="A1" t="inlineStr"><is><t>a</t></is></c><c r="B1" t="inlineStr"><is><t>b</t></is></c></row>`)
+	for i in 2 ..= n_rows {
+		fmt.sbprintf(&sb, `<row r="%d"><c r="A%d"><v>%d</v></c><c r="B%d"><v>%d</v></c></row>`, i, i, i, i, i * 2)
+	}
+	strings.write_string(&sb, `</sheetData></worksheet>`)
+	zb := make_p1_xlsx(strings.to_string(sb), false)
+	defer delete(zb)
+
+	rec := sheet.records_open(zb, .Elements, .Xlsx)
+	defer tape.destroy_records(&rec)
+	r_out: [64]tape.Record
+	d_out: [64]tape.Document
+	count := 0
+	start := time.tick_now()
+	for {
+		n := sheet.records_scan(&rec, nil, r_out[:], d_out[:])
+		testing.expectf(t, rec.err == nil, "records_scan failed: %v", rec.err)
+		if count == 0 && n > 0 {
+			j := doc_to_json(t, &d_out[0])
+			defer delete(j)
+			testing.expect_value(t, j, `{"a":2,"b":4}`)
+		}
+		count += n
+		if n == 0 { break }
+	}
+	elapsed := time.tick_since(start)
+	testing.expect_value(t, count, n_rows - 1)
+	testing.expectf(t, elapsed < 60 * time.Second, "streaming %d rows took %v (per-row rescan regression?)", n_rows, elapsed)
+}
+
+@(test)
+ods_direct_table_visibility_hidden_rows_and_cols :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// ODF 1.2 §19.754: `table:visibility` ("collapse", "filter", "hidden") directly on
+	// `<table:table-column>` and `<table:table-row>`, plus style-property fallback including "filter".
+	ozb := make_ods_book(
+		`<table:table table:name="S">` +
+		`<table:table-column/>` +
+		`<table:table-column table:visibility="collapse"/>` +
+		`<table:table-column table:visibility="filter"/>` +
+		`<table:table-column table:visibility="hidden"/>` +
+		`<table:table-column table:style-name="co_filt"/>` +
+		`<table:table-column table:visibility="visible" table:style-name="co_filt"/>` +
+		`<table:table-row>` +
+		`<table:table-cell office:value-type="string"><text:p>k</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="string"><text:p>c1</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="string"><text:p>c2</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="string"><text:p>c3</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="string"><text:p>c4</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="string"><text:p>v</text:p></table:table-cell>` +
+		`</table:table-row>` +
+		`<table:table-row table:visibility="collapse"><table:table-cell office:value-type="float" office:value="1"/><table:table-cell office:value-type="float" office:value="10"/><table:table-cell office:value-type="float" office:value="20"/><table:table-cell office:value-type="float" office:value="30"/><table:table-cell office:value-type="float" office:value="40"/><table:table-cell office:value-type="float" office:value="50"/></table:table-row>` +
+		`<table:table-row table:visibility="filter"><table:table-cell office:value-type="float" office:value="2"/><table:table-cell office:value-type="float" office:value="11"/><table:table-cell office:value-type="float" office:value="21"/><table:table-cell office:value-type="float" office:value="31"/><table:table-cell office:value-type="float" office:value="41"/><table:table-cell office:value-type="float" office:value="51"/></table:table-row>` +
+		`<table:table-row table:visibility="hidden"><table:table-cell office:value-type="float" office:value="3"/><table:table-cell office:value-type="float" office:value="12"/><table:table-cell office:value-type="float" office:value="22"/><table:table-cell office:value-type="float" office:value="32"/><table:table-cell office:value-type="float" office:value="42"/><table:table-cell office:value-type="float" office:value="52"/></table:table-row>` +
+		`<table:table-row table:style-name="ro_filt"><table:table-cell office:value-type="float" office:value="4"/><table:table-cell office:value-type="float" office:value="13"/><table:table-cell office:value-type="float" office:value="23"/><table:table-cell office:value-type="float" office:value="33"/><table:table-cell office:value-type="float" office:value="43"/><table:table-cell office:value-type="float" office:value="53"/></table:table-row>` +
+		`<table:table-row table:visibility="visible" table:style-name="ro_filt"><table:table-cell office:value-type="float" office:value="5"/><table:table-cell office:value-type="float" office:value="14"/><table:table-cell office:value-type="float" office:value="24"/><table:table-cell office:value-type="float" office:value="34"/><table:table-cell office:value-type="float" office:value="44"/><table:table-cell office:value-type="float" office:value="54"/></table:table-row>` +
+		`</table:table>`,
+		auto_styles =
+			`<style:style style:name="ro_filt" style:family="table-row"><style:table-row-properties table:visibility="filter"/></style:style>` +
+			`<style:style style:name="co_filt" style:family="table-column"><style:table-column-properties table:visibility="filter"/></style:style>`,
+	)
+	defer delete(ozb)
+
+	doc, err := sheet.build(ozb, .Ods)
+	testing.expectf(t, err == nil, "ods build failed: %v", err)
+	defer tape.destroy(&doc)
+	testing.expect(t, .Hidden_Content in doc.flags, "direct table:visibility must flag hidden content")
+
+	sflags := expect_sheet_json(t, ozb, .Ods, `[{"k":5,"v":54}]`, {flags = {.Skip_Hidden_Rows, .Skip_Hidden_Cols}})
+	testing.expect(t, .Hidden_Content not_in sflags, "skipping all hidden rows/cols must clear hidden flag")
+}
+
+@(test)
+deferred_blank_row_queue_mixed_trailing_and_sparse_row_nums :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. XLSX mixed trailing hidden + visible blank rows must NOT emit phantom null rows,
+	//    yet must still flag `.Hidden_Content` unless `.Skip_Hidden_Rows` is set.
+	ws_trail := `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>` +
+		`<row r="1"><c r="A1" t="inlineStr"><is><t>a</t></is></c></row>` +
+		`<row r="2"><c r="A2"><v>1</v></c></row>` +
+		`<row r="3" hidden="1"/>` +
+		`<row r="4"/>` +
+		`<row r="5" hidden="1"></row>` +
+		`<row r="6"></row>` +
+		`</sheetData></worksheet>`
+	zb_trail := make_p1_xlsx(ws_trail, false)
+	defer delete(zb_trail)
+
+	ft := expect_sheet_json(t, zb_trail, .Xlsx, `[{"a":1}]`)
+	testing.expect(t, .Hidden_Content in ft, "trailing hidden blanks must flag hidden content")
+	fts := expect_sheet_json(t, zb_trail, .Xlsx, `[{"a":1}]`, {flags = {.Skip_Hidden_Rows}})
+	testing.expect(t, .Hidden_Content not_in fts, "skipped trailing hidden blanks must not flag hidden content")
+
+	// 2. ODS huge trailing mixed hidden/visible repeat runs stay O(1) without DoS or phantom rows.
+	ozb_trail := make_ods_book(`<table:table table:name="S">` +
+		`<table:table-row><table:table-cell office:value-type="string"><text:p>a</text:p></table:table-cell></table:table-row>` +
+		`<table:table-row><table:table-cell office:value-type="float" office:value="7"/></table:table-row>` +
+		`<table:table-row table:visibility="collapse" table:number-rows-repeated="1000000"/>` +
+		`<table:table-row table:number-rows-repeated="1000000"/>` +
+		`</table:table>`)
+	defer delete(ozb_trail)
+
+	oft := expect_sheet_json(t, ozb_trail, .Ods, `[{"a":7}]`)
+	testing.expect(t, .Hidden_Content in oft, "ods trailing huge hidden blanks must flag hidden content")
+
+	// 3. XLSX sparse non-contiguous empty `<row r>` preserves exact row_num on flush.
+	ws_sparse := `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>` +
+		`<row r="1"><c r="A1" t="inlineStr"><is><t>Banner</t></is></c></row>` +
+		`<row r="2"/>` +
+		`<row r="5"/>` +
+		`<row r="8" hidden="1"/>` +
+		`<row r="10"><c r="A10" t="inlineStr"><is><t>k</t></is></c><c r="B10" t="inlineStr"><is><t>v</t></is></c></row>` +
+		`<row r="11"><c r="A11" t="inlineStr"><is><t>x</t></is></c><c r="B11"><v>9</v></c></row>` +
+		`</sheetData></worksheet>`
+	zb_sparse := make_p1_xlsx(ws_sparse, false)
+	defer delete(zb_sparse)
+
+	// Row 5 exists as an explicit empty row -> header_row=5 finds row 5 (not virtual), with data starting at row 8.
+	expect_sheet_json(t, zb_sparse, .Xlsx, `[{"A":"k","B":"v"},{"A":"x","B":9}]`, {header_row = 5, flags = {.Skip_Hidden_Rows}})
+	// Row 6 is absent (between empty row 5 and hidden row 8) -> virtual header, skipping hidden row 8.
+	expect_sheet_json(t, zb_sparse, .Xlsx, `[{"A":"k","B":"v"},{"A":"x","B":9}]`, {header_row = 6, flags = {.Skip_Hidden_Rows}})
+	// Row 5 without Skip_Hidden_Rows keeps hidden empty row 8 before row 10.
+	expect_sheet_json(t, zb_sparse, .Xlsx, `[{"A":null,"B":null},{"A":"k","B":"v"},{"A":"x","B":9}]`, {header_row = 5})
+	// Headerless with header_row=5 proves row 5 itself kept row_num == 5 (not collapsed to 3).
+	expect_sheet_json(t, zb_sparse, .Xlsx, `[[],[],["k","v"],["x",9]]`, {no_header = true, header_row = 5})
+
+	// 4. Budgeted alternating trailing blanks stay bounded under tight node budget,
+	//    while a following non-empty row surfaces Exceeded{.Nodes}.
+	sb_alt := strings.builder_make()
+	defer strings.builder_destroy(&sb_alt)
+	strings.write_string(&sb_alt, `<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>a</t></is></c></row><row r="2"><c r="A2"><v>1</v></c></row>`)
+	for i in 0 ..< 80 {
+		if i % 2 == 0 {
+			fmt.sbprintf(&sb_alt, `<row r="%d" hidden="1"/>`, 3 + i)
+		} else {
+			fmt.sbprintf(&sb_alt, `<row r="%d"/>`, 3 + i)
+		}
+	}
+	alt_tail := strings.to_string(sb_alt)
+	ws_alt_ok := strings.concatenate({alt_tail, `</sheetData></worksheet>`})
+	defer delete(ws_alt_ok)
+	zb_alt_ok := make_p1_xlsx(ws_alt_ok, false)
+	defer delete(zb_alt_ok)
+	doc_alt, err_alt := sheet.build(zb_alt_ok, .Xlsx, {budget = {nodes = 20}})
+	testing.expectf(t, err_alt == nil, "trailing alternating blanks under tight node budget must succeed, got %v", err_alt)
+	defer tape.destroy(&doc_alt)
+	testing.expect(t, .Hidden_Content in doc_alt.flags, "overflowed trailing hidden blanks still flag hidden content")
+
+	ws_alt_fail := strings.concatenate({alt_tail, `<row r="90"><c r="A90"><v>2</v></c></row></sheetData></worksheet>`})
+	defer delete(ws_alt_fail)
+	zb_alt_fail := make_p1_xlsx(ws_alt_fail, false)
+	defer delete(zb_alt_fail)
+	_, err_alt_fail := sheet.build(zb_alt_fail, .Xlsx, {budget = {nodes = 20}})
+	ex_alt, is_ex_alt := err_alt_fail.(tape.Exceeded)
+	testing.expectf(t, is_ex_alt && ex_alt.kind == .Nodes, "interior blanks past node budget must return Exceeded.Nodes, got %v", err_alt_fail)
+}
+
+@(private = "file")
+Fail_After_Allocator :: struct {
+	backing:   runtime.Allocator,
+	remaining: int,
+	failed:    bool,
+}
+
+@(private = "file")
+fail_after_proc :: proc(
+	data: rawptr,
+	mode: runtime.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	loc := #caller_location,
+) -> ([]byte, runtime.Allocator_Error) {
+	fa := (^Fail_After_Allocator)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed:
+		if fa.remaining <= 0 {
+			fa.failed = true
+			return nil, .Out_Of_Memory
+		}
+		fa.remaining -= 1
+	case .Resize, .Resize_Non_Zeroed:
+		if size > old_size {
+			if fa.remaining <= 0 {
+				fa.failed = true
+				return nil, .Out_Of_Memory
+			}
+			fa.remaining -= 1
+		}
+	}
+	return fa.backing.procedure(fa.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+@(private = "file")
+expect_oom_clean :: proc(t: ^testing.T, label: string, data: []u8, run: proc(data: []u8, alloc: runtime.Allocator) -> bool) {
+	for limit in 0 ..< 512 {
+		ta: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&ta, context.allocator)
+		fa := Fail_After_Allocator{backing = mem.tracking_allocator(&ta), remaining = limit}
+		alloc := runtime.Allocator{fail_after_proc, &fa}
+		done := run(data, alloc)
+		testing.expectf(t, len(ta.bad_free_array) == 0, "%s OOM at limit=%d had %d bad frees", label, limit, len(ta.bad_free_array))
+		testing.expectf(t, len(ta.allocation_map) == 0, "%s OOM at limit=%d leaked %d allocations", label, limit, len(ta.allocation_map))
+		mem.tracking_allocator_destroy(&ta)
+		if done {
+			break
+		}
+	}
+}
+
+@(test)
+oom_cleanup_no_double_free_or_leak :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// ODS fixture with multiple styles (table, row, col, self-closing cell, open cell) and two sheets.
+	ozb := make_ods_book(
+		`<table:table table:name="S1" table:style-name="ta1">` +
+		`<table:table-column table:style-name="co1"/><table:table-column/>` +
+		`<table:table-row><table:table-cell office:value-type="string"><text:p>a</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>b</text:p></table:table-cell></table:table-row>` +
+		`<table:table-row><table:table-cell table:style-name="ce1" office:value-type="float" office:value="1"/><table:table-cell table:style-name="ce2" office:value-type="float" office:value="2"/></table:table-row>` +
+		`</table:table>` +
+		`<table:table table:name="S2" table:style-name="ta2">` +
+		`<table:table-row><table:table-cell office:value-type="string"><text:p>h</text:p></table:table-cell></table:table-row>` +
+		`</table:table>`,
+		auto_styles =
+			`<number:date-style style:name="N1"><number:year style:long="true"/></number:date-style>` +
+			`<style:style style:name="ta1" style:family="table"><style:table-properties table:display="true"/></style:style>` +
+			`<style:style style:name="ta2" style:family="table"><style:table-properties table:display="false"/></style:style>` +
+			`<style:style style:name="ro1" style:family="table-row"><style:table-row-properties table:visibility="collapse"/></style:style>` +
+			`<style:style style:name="co1" style:family="table-column"><style:table-column-properties table:visibility="hidden"/></style:style>` +
+			`<style:style style:name="ce1" style:family="table-cell" style:data-style-name="N1"/>` +
+			`<style:style style:name="ce2" style:family="table-cell" style:data-style-name="N1"><style:text-properties style:font-name="Sans"/></style:style>`,
+	)
+	defer delete(ozb)
+
+	// 1. ODS build with explicit sheet selector (exercises both `ods_collect_table_names` and `ods_parse_content_xml` + `apply_hidden_filters`).
+	expect_oom_clean(t, "ods build", ozb, proc(data: []u8, alloc: runtime.Allocator) -> bool {
+		doc, err := sheet.build(data, .Ods, {format = sheet.Sheet_Options{sheet = "S1", flags = {.Skip_Hidden_Cols}}}, alloc)
+		if err == nil { tape.destroy(&doc) }
+		return err == nil
+	})
+
+	// 2. ODS inspect under incremental OOM.
+	expect_oom_clean(t, "ods inspect", ozb, proc(data: []u8, alloc: runtime.Allocator) -> bool {
+		info, err := sheet.inspect(data, .Ods, {}, alloc)
+		if err == nil { sheet.workbook_info_destroy(&info) }
+		return err == nil
+	})
+
+	// 3. XLSX build with `.Skip_Hidden_Cols` (exercises `apply_hidden_filters` `new_cells` OOM cleanup).
+	ws := `<?xml version="1.0"?><worksheet><cols><col min="2" max="2" hidden="1"/></cols><sheetData>` +
+		`<row r="1"><c r="A1" t="inlineStr"><is><t>a</t></is></c><c r="B1" t="inlineStr"><is><t>b</t></is></c><c r="C1" t="inlineStr"><is><t>c</t></is></c></row>` +
+		`<row r="2"><c r="A2"><v>1</v></c><c r="B2"><v>2</v></c><c r="C2"><v>3</v></c></row>` +
+		`<row r="3"><c r="A3"><v>4</v></c><c r="B3"><v>5</v></c><c r="C3"><v>6</v></c></row>` +
+		`</sheetData></worksheet>`
+	xzb := make_p1_xlsx(ws, false)
+	defer delete(xzb)
+	expect_oom_clean(t, "xlsx skip-cols", xzb, proc(data: []u8, alloc: runtime.Allocator) -> bool {
+		doc, err := sheet.build(data, .Xlsx, {format = sheet.Sheet_Options{flags = {.Skip_Hidden_Cols}}}, alloc)
+		if err == nil { tape.destroy(&doc) }
+		return err == nil
+	})
+}
+
+@(test)
+date_strict_parsing_lotus_tz_and_range_fallbacks :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Malformed offsets, 1-digit hours, display-only ODS `.Time`, and >320 fractional digits.
+	zeros_350 := strings.repeat("0", 350)
+	defer delete(zeros_350)
+	long_dt := strings.concatenate({"2026-01-02T12:00:00.5", zeros_350})
+	defer delete(long_dt)
+
+	ods_edge := strings.concatenate({
+		`<table:table table:name="D">` +
+		`<table:table-row>` +
+		`<table:table-cell office:value-type="string"><text:p>colons</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="string"><text:p>bad99</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="string"><text:p>short_off</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="string"><text:p>one_hr</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="string"><text:p>t_one_hr</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="string"><text:p>t_disp</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="string"><text:p>long_frac</text:p></table:table-cell>` +
+		`</table:table-row>` +
+		`<table:table-row>` +
+		`<table:table-cell office:value-type="date" office:date-value="2026-01-02T12:00:00+:::::"><text:p>x</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="date" office:date-value="2026-01-02T12:00:00+99:99"><text:p>x</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="date" office:date-value="2026-01-02T12:00:00+12:3"><text:p>x</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="date" office:date-value="2026-01-02T6:00:00"><text:p>x</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="time" office:time-value="6:00:00"><text:p>x</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="time"><text:p>09:30:00</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="date" office:date-value="`, long_dt, `"><text:p>x</text:p></table:table-cell>` +
+		`<table:table-cell table:number-columns-repeated="18446744073709551615"/>` +
+		`</table:table-row></table:table>`,
+	})
+	defer delete(ods_edge)
+	ozb := make_ods_book(ods_edge)
+	defer delete(ozb)
+
+	odoc, oerr := sheet.build(ozb, .Ods)
+	testing.expectf(t, oerr == nil, "ods edge date build failed: %v", oerr)
+	defer tape.destroy(&odoc)
+	orow0 := p1_row0(t, &odoc)
+	p1_expect_date(t, &odoc, orow0, "colons", "2026-01-02T12:00:00+:::::", .None)
+	p1_expect_date(t, &odoc, orow0, "bad99", "2026-01-02T12:00:00+99:99", .None)
+	p1_expect_date(t, &odoc, orow0, "short_off", "2026-01-02T12:00:00+12:3", .None)
+	p1_expect_date(t, &odoc, orow0, "one_hr", "2026-01-02T6:00:00", .None)
+	p1_expect_date(t, &odoc, orow0, "t_one_hr", "6:00:00", .None)
+	p1_expect_date(t, &odoc, orow0, "t_disp", "09:30:00", .None)
+	p1_expect_date(t, &odoc, orow0, "long_frac", long_dt, .Local_Datetime)
+
+	// >350 fractional digits must round-trip cleanly through XLSX without NaN corruption.
+	xbin_long, _, xw_err := sheet.write(&odoc, .Xlsx)
+	testing.expectf(t, xw_err == nil, "xlsx write long_frac failed: %v", xw_err)
+	defer delete(xbin_long)
+	xback_long, xb_err := sheet.build(xbin_long, .Xlsx)
+	testing.expectf(t, xb_err == nil, "xlsx rebuild long_frac failed: %v", xb_err)
+	defer tape.destroy(&xback_long)
+	p1_expect_date(t, &xback_long, p1_row0(t, &xback_long), "long_frac", "2026-01-02T12:00:00.5", .Local_Datetime)
+
+	// Display-only ODS `.Time` alone must NOT set `.Dates` on the document.
+	ozb_td := make_ods_book(`<table:table table:name="T"><table:table-row><table:table-cell office:value-type="string"><text:p>tm</text:p></table:table-cell></table:table-row><table:table-row><table:table-cell office:value-type="time"><text:p>09:30:00</text:p></table:table-cell></table:table-row></table:table>`)
+	defer delete(ozb_td)
+	td_doc, td_err := sheet.build(ozb_td, .Ods)
+	testing.expectf(t, td_err == nil, "ods display-only time build failed: %v", td_err)
+	defer tape.destroy(&td_doc)
+	testing.expect(t, .Dates not_in td_doc.flags, "display-only ODS time must not set .Dates")
+
+	// 2. Timezone normalization across the 1900-02-29 Lotus leap-day boundary.
+	lotus_toml := "back = 1900-03-01T00:30:00+02:00\nfwd = 1900-02-28T23:30:00-02:00\n"
+	ltdoc, lterr := toml.build(transmute([]u8)lotus_toml)
+	testing.expectf(t, lterr == nil, "toml lotus build failed: %v", lterr)
+	defer tape.destroy(&ltdoc)
+	lbin, ldrop, lwerr := sheet.write(&ltdoc, .Xlsx)
+	testing.expectf(t, lwerr == nil, "lotus xlsx write failed: %v", lwerr)
+	defer delete(lbin)
+	testing.expect(t, .Tag not_in ldrop, "in-range lotus boundary datetimes must not drop .Tag")
+	lback, lberr := sheet.build(lbin, .Xlsx)
+	testing.expectf(t, lberr == nil, "lotus xlsx rebuild failed: %v", lberr)
+	defer tape.destroy(&lback)
+	lrow0 := p1_row0(t, &lback)
+	p1_expect_date(t, &lback, lrow0, "back", "1900-02-28T22:30:00", .Local_Datetime)
+	p1_expect_date(t, &lback, lrow0, "fwd", "1900-03-01T01:30:00", .Local_Datetime)
+
+	// 3. Out-of-range dates fall back to inline strings on XLSX (never corrupted to numbers) and report dropped `.Tag`.
+	oor_toml := "pre_d = 1899-12-31\npre_dt = 1899-12-31T12:00:00\npre_tz = 1900-01-01T00:30:00+02:00\npost_tz = 9999-12-31T23:30:00-02:00\n"
+	od_toml, od_err := toml.build(transmute([]u8)oor_toml)
+	testing.expectf(t, od_err == nil, "toml out-of-range build failed: %v", od_err)
+	defer tape.destroy(&od_toml)
+	obin, odrop, owerr := sheet.write(&od_toml, .Xlsx)
+	testing.expectf(t, owerr == nil, "out-of-range xlsx write failed: %v", owerr)
+	defer delete(obin)
+	testing.expect(t, .Tag in odrop, "out-of-range dates falling back to string must report dropped .Tag")
+	oback, oberr := sheet.build(obin, .Xlsx)
+	testing.expectf(t, oberr == nil, "out-of-range xlsx rebuild failed: %v", oberr)
+	defer tape.destroy(&oback)
+	orow := p1_row0(t, &oback)
+	p1_expect_date(t, &oback, orow, "pre_d", "1899-12-31", .None)
+	p1_expect_date(t, &oback, orow, "pre_dt", "1899-12-31T12:00:00", .None)
+	p1_expect_date(t, &oback, orow, "pre_tz", "1900-01-01T00:30:00+02:00", .None)
+	p1_expect_date(t, &oback, orow, "post_tz", "9999-12-31T23:30:00-02:00", .None)
+
+	// 4. ODS `office:date-value` normalization ('T', 'Z', `±HH:MM`).
+	ozb_in := make_ods_book(`<table:table table:name="N">` +
+		`<table:table-row>` +
+		`<table:table-cell office:value-type="string"><text:p>sp</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="string"><text:p>lz</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="string"><text:p>hh</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="string"><text:p>hhmm</text:p></table:table-cell>` +
+		`</table:table-row>` +
+		`<table:table-row>` +
+		`<table:table-cell office:value-type="date" office:date-value="2026-01-02 12:30:00"><text:p>x</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="date" office:date-value="2026-01-02t12:30:00z"><text:p>x</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="date" office:date-value="2026-01-02 12:30:00+02"><text:p>x</text:p></table:table-cell>` +
+		`<table:table-cell office:value-type="date" office:date-value="2026-01-02T12:30:00-0530"><text:p>x</text:p></table:table-cell>` +
+		`</table:table-row></table:table>`)
+	defer delete(ozb_in)
+	ndoc, nerr := sheet.build(ozb_in, .Ods)
+	testing.expectf(t, nerr == nil, "ods norm source build failed: %v", nerr)
+	defer tape.destroy(&ndoc)
+	nbin, ndrop, nwerr := sheet.write(&ndoc, .Ods)
+	testing.expectf(t, nwerr == nil, "ods norm write failed: %v", nwerr)
+	defer delete(nbin)
+	testing.expect_value(t, ndrop, tape.Facts{})
+	nback, nberr := sheet.build(nbin, .Ods)
+	testing.expectf(t, nberr == nil, "ods norm rebuild failed: %v", nberr)
+	defer tape.destroy(&nback)
+	nrow0 := p1_row0(t, &nback)
+	p1_expect_date(t, &nback, nrow0, "sp", "2026-01-02T12:30:00", .Local_Datetime)
+	p1_expect_date(t, &nback, nrow0, "lz", "2026-01-02T12:30:00Z", .Datetime)
+	p1_expect_date(t, &nback, nrow0, "hh", "2026-01-02T12:30:00+02:00", .Datetime)
+	p1_expect_date(t, &nback, nrow0, "hhmm", "2026-01-02T12:30:00-05:30", .Datetime)
+}
+
+@(test)
+ods_repeat_cursor_u64_wraparound_safe :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	ozb := make_ods_book(`<table:table table:name="Wrap">` +
+		`<table:table-column/>` +
+		`<table:table-column table:visibility="collapse" table:number-columns-repeated="18446744073709551615"/>` +
+		`<table:table-column/>` +
+		`<table:table-row><table:table-cell office:value-type="string"><text:p>a</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>b</text:p></table:table-cell></table:table-row>` +
+		`<table:table-row><table:table-cell office:value-type="float" office:value="1"/><table:table-cell office:value-type="float" office:value="2"/></table:table-row>` +
+		`<table:table-row table:number-rows-repeated="18446744073709551615"/>` +
+		`</table:table>`)
+	defer delete(ozb)
+	expect_sheet_json(t, ozb, .Ods, `[{"a":1}]`, {flags = {.Skip_Hidden_Cols}})
+}
+
+@(test)
+xlsx_date_xf_with_font_fill_or_border_flags_styled :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// xfs: 0 default, 1 pure date, 2 date+font, 3 date+fill, 4 date+border.
+	styles := `<?xml version="1.0" encoding="UTF-8"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
+		`<fonts count="2"><font/><font><b/></font></fonts>` +
+		`<fills count="2"><fill/><fill><patternFill patternType="solid"/></fill></fills>` +
+		`<borders count="2"><border/><border><left style="thin"/></border></borders>` +
+		`<cellXfs count="5">` +
+		`<xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>` +
+		`<xf numFmtId="14" fontId="0" fillId="0" borderId="0"/>` +
+		`<xf numFmtId="14" fontId="1" fillId="0" borderId="0"/>` +
+		`<xf numFmtId="14" fontId="0" fillId="1" borderId="0"/>` +
+		`<xf numFmtId="14" fontId="0" fillId="0" borderId="1"/>` +
+		`</cellXfs></styleSheet>`
+
+	for s_idx in 1 ..= 4 {
+		ws := fmt.aprintf(`<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>d</t></is></c></row><row r="2"><c r="A2" s="%d"><v>46024</v></c></row></sheetData></worksheet>`, s_idx)
+		defer delete(ws)
+		zb := make_xlsx_book({{xml = ws}}, styles_xml = styles)
+		defer delete(zb)
+		doc, err := sheet.build(zb, .Xlsx)
+		testing.expectf(t, err == nil, "build s=%d failed: %v", s_idx, err)
+		defer tape.destroy(&doc)
+		testing.expect(t, .Dates in doc.flags, "date xf must still set .Dates")
+		want_styled := s_idx > 1
+		testing.expectf(t, (.Styled_Cells in doc.flags) == want_styled, "s=%d styled expected=%v got=%v", s_idx, want_styled, .Styled_Cells in doc.flags)
+		bin, dropped, werr := sheet.write(&doc, .Xlsx)
+		testing.expectf(t, werr == nil, "write s=%d failed: %v", s_idx, werr)
+		defer delete(bin)
+		testing.expectf(t, (.Style in dropped) == want_styled, "s=%d dropped .Style expected=%v got=%v", s_idx, want_styled, .Style in dropped)
+	}
+}
+
+@(test)
+all_sheets_skip_hidden_sheets_prefilters_flags_and_blanks :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// XLSX: visible sheet is completely plain; hidden sheet has formulas, merges, styles, dates, and trailing hidden blanks.
+	styles := `<?xml version="1.0"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cellXfs count="3"><xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="10"/></cellXfs></styleSheet>`
+	s1 := `<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>a</t></is></c></row><row r="2"><c r="A2"><v>1</v></c></row></sheetData></worksheet>`
+	s2 := `<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>d</t></is></c><c r="B1" t="inlineStr"><is><t>f</t></is></c></row><row r="2"><c r="A2" s="1"><v>46024</v></c><c r="B2" s="2"><f>1+1</f><v>2</v></c></row><row r="3" hidden="1"/></sheetData><mergeCells count="1"><mergeCell ref="A1:B1"/></mergeCells></worksheet>`
+	xzb := make_xlsx_book({{name = "Vis", xml = s1}, {name = "Hid", xml = s2, state = "hidden"}}, styles_xml = styles)
+	defer delete(xzb)
+
+	xdoc, xerr := sheet.build(xzb, .Xlsx, {format = sheet.Sheet_Options{all_sheets = true, flags = {.Skip_Hidden_Sheets}}})
+	testing.expectf(t, xerr == nil, "xlsx all_sheets+skip build failed: %v", xerr)
+	defer tape.destroy(&xdoc)
+	testing.expect(t, .Formulas not_in xdoc.flags, "hidden sheet formulas must not leak into doc.flags")
+	testing.expect(t, .Merged_Cells not_in xdoc.flags, "hidden sheet merges must not leak into doc.flags")
+	testing.expect(t, .Styled_Cells not_in xdoc.flags, "hidden sheet styles must not leak into doc.flags")
+	testing.expect(t, .Dates not_in xdoc.flags, "hidden sheet dates must not leak into doc.flags")
+	testing.expect(t, .Hidden_Content not_in xdoc.flags, "hidden sheet blanks must not leak into doc.flags")
+
+	// ODS parity for `all_sheets` + `.Skip_Hidden_Sheets` pre-filter.
+	ozb := make_ods_book(
+		`<table:table table:name="Vis"><table:table-row><table:table-cell office:value-type="string"><text:p>a</text:p></table:table-cell></table:table-row><table:table-row><table:table-cell office:value-type="float" office:value="1"/></table:table-row></table:table>` +
+		`<table:table table:name="Hid" table:style-name="ta_hid">` +
+		`<table:table-row><table:table-cell table:number-columns-spanned="2" office:value-type="string"><text:p>h</text:p></table:table-cell></table:table-row>` +
+		`<table:table-row><table:table-cell table:style-name="ce_bold" table:formula="=1" office:value-type="date" office:date-value="2026-01-02"><text:p>2026-01-02</text:p></table:table-cell></table:table-row>` +
+		`<table:table-row table:visibility="collapse"/>` +
+		`</table:table>`,
+		auto_styles =
+			`<style:style style:name="ta_hid" style:family="table"><style:table-properties table:display="false"/></style:style>` +
+			`<style:style style:name="ce_bold" style:family="table-cell"><style:text-properties style:font-name="Sans"/></style:style>`,
+	)
+	defer delete(ozb)
+
+	odoc, oerr := sheet.build(ozb, .Ods, {format = sheet.Sheet_Options{all_sheets = true, flags = {.Skip_Hidden_Sheets}}})
+	testing.expectf(t, oerr == nil, "ods all_sheets+skip build failed: %v", oerr)
+	defer tape.destroy(&odoc)
+	testing.expect(t, .Formulas not_in odoc.flags, "ods hidden sheet formulas must not leak")
+	testing.expect(t, .Merged_Cells not_in odoc.flags, "ods hidden sheet merges must not leak")
+	testing.expect(t, .Styled_Cells not_in odoc.flags, "ods hidden sheet styles must not leak")
+	testing.expect(t, .Dates not_in odoc.flags, "ods hidden sheet dates must not leak")
+	testing.expect(t, .Hidden_Content not_in odoc.flags, "ods hidden sheet blanks must not leak")
+
+	// All sheets hidden with `.Skip_Hidden_Sheets` + `.Skip_Hidden_Rows` yields `{}` with no `.Hidden_Content`.
+	ozb_ah := make_ods_book(
+		`<table:table table:name="Hid" table:style-name="ta_hid"><table:table-row table:visibility="collapse"/></table:table>`,
+		auto_styles = `<style:style style:name="ta_hid" style:family="table"><style:table-properties table:display="false"/></style:style>`,
+	)
+	defer delete(ozb_ah)
+	ah_flags := expect_sheet_json(t, ozb_ah, .Ods, `{}`, {all_sheets = true, flags = {.Skip_Hidden_Sheets, .Skip_Hidden_Rows}})
+	testing.expect(t, .Hidden_Content not_in ah_flags, "all-hidden skipped must not flag hidden content")
+}
+
+@(test)
+xlsx_col_missing_min_skip_hidden_cols_trim_and_explicit_tag_dropped :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. `<col max="3" hidden="1"/>` (missing `min`) must not underflow or hide columns;
+	//    and `.Skip_Hidden_Cols` trims trailing `.Empty` cells exposed when the rightmost col is hidden.
+	ws := `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
+		`<cols><col max="3" hidden="1"/><col min="3" max="3" hidden="1"/></cols>` +
+		`<sheetData>` +
+		`<row r="1"><c r="A1" t="inlineStr"><is><t>a</t></is></c><c r="C1" t="inlineStr"><is><t>hid</t></is></c></row>` +
+		`<row r="2"><c r="A2"><v>42</v></c><c r="C2"><v>99</v></c></row>` +
+		`</sheetData></worksheet>`
+	zb := make_p1_xlsx(ws, false)
+	defer delete(zb)
+
+	expect_sheet_json(t, zb, .Xlsx, `[{"a":42}]`, {flags = {.Skip_Hidden_Cols}})
+	expect_sheet_json(t, zb, .Xlsx, `[["a"],[42]]`, {no_header = true, flags = {.Skip_Hidden_Cols}})
+
+	// 2. Document with BOTH native `.Dates` AND an explicit non-date `.Tag` fact must keep `.Tag` in `dropped`.
+	yaml_src := "- d: 2026-01-02\n  v: !custom hello\n"
+	ydoc, yerr := yaml.build(transmute([]u8)yaml_src, .Yaml_1_2, {format = yaml.Yaml_Options{dialect = .Yaml_1_1}})
+	testing.expectf(t, yerr == nil, "yaml build failed: %v", yerr)
+	defer tape.destroy(&ydoc)
+	testing.expect(t, .Dates in ydoc.flags && .Tag in ydoc.present, "yaml doc must have both .Dates and .Tag")
+
+	for sp in ([2]sheet.Spec{.Xlsx, .Ods}) {
+		bin, dropped, werr := sheet.write(&ydoc, sp)
+		testing.expectf(t, werr == nil, "sheet.write %v failed: %v", sp, werr)
+		defer delete(bin)
+		testing.expectf(t, .Tag in dropped, "sheet.write %v must preserve .Tag in dropped when explicit non-date tags exist", sp)
+	}
 }

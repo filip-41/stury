@@ -33,9 +33,9 @@ Parser :: struct {
 }
 
 @(private)
-parser_init :: proc(p: ^Parser, src: []u8, v11: bool, max_depth: u64, init_cap: int, tree_allocator: runtime.Allocator) -> bool {
+parser_init :: proc(p: ^Parser, src: []u8, v11: bool, max_depth: u64, max_nodes: u64, init_cap: int, tree_allocator: runtime.Allocator) -> bool {
 	p^ = Parser{src = src, v11 = v11, last = NIL, final = true}
-	if !tree_init(&p.tree, src, u32(min(max_depth, u64(max(u32)))), init_cap, tree_allocator) {
+	if !tree_init(&p.tree, src, u32(min(max_depth, u64(max(u32)))), max_nodes, init_cap, tree_allocator) {
 		return false
 	}
 	err: runtime.Allocator_Error
@@ -84,6 +84,9 @@ refused :: proc "contextless" (p: ^Parser, r: Tree_Refusal, at: int) -> bool {
 	case .Not_Table: return fault(p, at, .Bad_Char, .Not_Table)
 	case .Too_Deep:
 		p.fail = hook.walk_result(u64(at), hook.WALK_TOO_DEEP)
+		return false
+	case .Too_Many_Nodes:
+		p.fail = hook.walk_result(u64(at), hook.WALK_NODES)
 		return false
 	case .No_Memory: return no_memory(p)
 	}

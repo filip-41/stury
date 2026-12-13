@@ -257,11 +257,8 @@ collect_table_rows :: proc(
 					run.err_msg = "unbound external source URI in FROM/JOIN"
 					return .Failed
 				}
-				if run.prog != nil && (run.prog.strict_from || !run.prog.permissive) {
-					run.err_msg = "unknown table in FROM/JOIN"
-					return .Failed
-				}
-				return .Done
+				run.err_msg = "unknown table in FROM/JOIN"
+				return .Failed
 			}
 			return run_table_embed_on_value(run, tbl, av, out)
 		}
@@ -314,11 +311,8 @@ collect_table_rows :: proc(
 				run.err_msg = "unbound external source URI in FROM/JOIN"
 				return .Failed
 			}
-			if run.prog != nil && run.prog.strict_from {
-				run.err_msg = "unknown table in FROM/JOIN"
-				return .Failed
-			}
-			return .Done
+			run.err_msg = "unknown table in FROM/JOIN"
+			return .Failed
 		}
 		if is_sql_null(val) {
 			return .Done
@@ -534,10 +528,8 @@ exec_materialized_stmt :: proc(
 				run.err_msg = "unbound external source URI in FROM/JOIN"
 				return .Failed
 			}
-			if run.prog != nil && run.prog.strict_from {
-				run.err_msg = "unknown table in FROM/JOIN"
-				return .Failed
-			}
+			run.err_msg = "unknown table in FROM/JOIN"
+			return .Failed
 		} else if val.kind == .Array {
 			borrowed_aux_val = query.retain(val)
 			left_slice = query.items_of(borrowed_aux_val)

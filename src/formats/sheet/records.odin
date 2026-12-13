@@ -7,12 +7,22 @@ import ops_build "stury:lib/ops/build"
 // Streaming row reader (`Records`) over XLSX and ODS workbooks.
 
 Records :: struct {
-	using records: tape.Records,
-	spec:          Spec,
-	inited:        bool,
-	wb:            Parsed_Workbook,
-	row_idx:       int,
-	total_rows:    int,
+	using records:      tape.Records,
+	spec:               Spec,
+	inited:             bool,
+	wb:                 Parsed_Workbook,
+	row_idx:            int,
+	total_rows:         int,
+	// Row geometry + workbook flags computed once in `records_ensure_init` (like `total_rows`):
+	// rescanning the sheets/rows for every streamed row made the reader O(n^2) in the row count.
+	hdr_idx:            int, // header row index in the first sheet (headed mode)
+	data_start:         int, // first data row index (headed mode)
+	virtual:            bool, // header row absent: column-letter header names
+	width:              int, // effective headed-table width in columns
+	header_slab_bytes:  u64, // slab bytes the resolved header names occupy per row document
+	no_header_start:    int, // first emitted row index (no-header mode)
+	wb_flags:           tape.Doc_Flags,
+	wb_present:         tape.Facts,
 }
 
 #assert(offset_of(Records, records) == 0)
@@ -71,16 +81,22 @@ records_ensure_init :: proc(r: ^Records, allocator: runtime.Allocator) -> bool {
 		return false
 	}
 	sopts := sheet_opts_of(r.opts)
+	r.wb_flags, r.wb_present = workbook_doc_flags(&r.wb)
 	if sopts.all_sheets {
 		r.total_rows = 1
 	} else if len(r.wb.sheets) == 0 {
 		r.total_rows = 0
 	} else {
 		ps := &r.wb.sheets[0]
+		sort_sheet_facts(ps)
 		if sopts.no_header {
-			r.total_rows = len(ps.rows)
+			r.no_header_start = sheet_no_header_start(ps, sopts.header_row)
+			r.total_rows = max(len(ps.rows) - r.no_header_start, 0)
 		} else {
-			r.total_rows = max(len(ps.rows) - 1, 0)
+			r.hdr_idx, r.data_start, r.virtual = sheet_data_rows(ps, sopts.header_row)
+			r.width = sheet_effective_width(ps, r.hdr_idx) if r.data_start < len(ps.rows) else 0
+			r.header_slab_bytes = sheet_header_slab_bytes(&r.wb, ps, r.hdr_idx, r.virtual, r.width) if r.data_start < len(ps.rows) else 0
+			r.total_rows = max(len(ps.rows) - r.data_start, 0)
 		}
 	}
 	r.row_idx = 0
@@ -150,7 +166,7 @@ records_scan :: proc(
 	sopts := sheet_opts_of(r.opts)
 
 	if sopts.all_sheets {
-		doc, berr := build_from_workbook(&r.wb, f, r.opts, balloc)
+		doc, berr := build_from_workbook(&r.wb, f, r.opts, nil, balloc)
 		if berr != nil {
 			r.err, r.at = berr, .Done
 			return 0
@@ -177,7 +193,7 @@ records_scan :: proc(
 	filled := 0
 	ps := &r.wb.sheets[0]
 	for filled < cap_n && r.row_idx < r.total_rows {
-		doc, berr := build_single_row_doc(&r.wb, ps, r.row_idx, sopts.no_header, f, balloc)
+		doc, berr := build_single_row_doc(&r.wb, ps, r, f, balloc)
 		if berr != nil {
 			r.err, r.at = berr, .Done
 			break
@@ -205,22 +221,29 @@ records_scan :: proc(
 	return filled
 }
 
+// Builds one streamed row document from the geometry cached on `r` by `records_ensure_init`:
+// no workbook/row rescans happen here, so streaming stays O(rows) overall instead of O(rows^2).
 @(private = "file", require_results)
 build_single_row_doc :: proc(
 	wb: ^Parsed_Workbook,
 	ps: ^Parsed_Sheet,
-	row_idx: int,
-	no_header: bool,
+	r: ^Records,
 	f: ^tape.Format,
 	balloc: runtime.Allocator,
 ) -> (doc: tape.Document, err: tape.Error) {
-	if no_header {
-		prow := ps.rows[row_idx]
+	row_idx := r.row_idx
+	has_facts := len(ps.formulas) > 0 || len(ps.comments) > 0 || len(ps.merges) > 0
+	row_present := r.wb_present
+	if sheet_opts_of(r.opts).no_header {
+		prow := ps.rows[r.no_header_start + row_idx]
 		cn := int(prow.cell_n)
 		rcells := ps.cells[prow.cell_lo:][:prow.cell_n]
 		slab_bytes := u64(0)
-		for cell in rcells {
+		for cell, ci in rcells {
 			slab_bytes += cell_slab_bytes(cell)
+			if has_facts {
+				slab_bytes += cell_facts_slab_bytes(ps, prow.row_num, sheet_phys_col(ps, ci))
+			}
 		}
 		total := 1 + cn
 		nodes_raw, nerr := tape.alloc_exact(total * size_of(tape.Node), align_of(tape.Node), balloc)
@@ -238,30 +261,40 @@ build_single_row_doc :: proc(
 		if serr != nil { return {}, serr }
 		slab := slab_raw[:int(slab_bytes)]
 		slab_pos := u64(0)
+		facts_dyn := make([dynamic]tape.Fact, balloc)
 		for ci in 0 ..< cn {
 			nodes[1 + ci] = cell_to_node_slab(wb, rcells[ci], slab, &slab_pos)
+			if has_facts {
+				append_cell_facts(wb, ps, prow.row_num, sheet_phys_col(ps, ci), tape.Node_Index(1 + ci), slab, &slab_pos, &facts_dyn, &row_present) or_return
+			}
 		}
-		flags := tape.Doc_Flags{}
-		if wb.tolerated { flags += {.Tolerated} }
 		return {
-			src        = slab,
+			src        = slab[:int(slab_pos)],
 			nodes      = nodes,
+			facts      = facts_dyn[:],
 			counts     = counts,
 			format     = f,
-			flags      = flags,
+			flags      = r.wb_flags,
+			present    = row_present,
 			root_close = slab_pos,
 			allocator  = balloc,
 		}, nil
 	}
 
-	// Headered row -> `.Object` with `ncols` key-value pairs.
-	ncols := ps.max_cols
-	prow := ps.rows[row_idx + 1]
+	// Headered row -> `.Object` with `ncols` key-value pairs (geometry cached on `r`).
+	hdr_idx, data_start, virtual := r.hdr_idx, r.data_start, r.virtual
+	ncols := r.width
+	prow := ps.rows[data_start + row_idx]
 	rcells := ps.cells[prow.cell_lo:][:prow.cell_n]
-	slab_bytes := sheet_header_slab_bytes(wb, ps)
+	slab_bytes := r.header_slab_bytes
 	limit := min(len(rcells), ncols)
 	for ci in 0 ..< limit {
 		slab_bytes += cell_slab_bytes(rcells[ci])
+	}
+	if has_facts {
+		for ci in 0 ..< ncols {
+			slab_bytes += cell_facts_slab_bytes(ps, prow.row_num, sheet_phys_col(ps, ci))
+		}
 	}
 
 	total := 1 + 2 * ncols
@@ -280,26 +313,45 @@ build_single_row_doc :: proc(
 	if serr != nil { return {}, serr }
 	slab := slab_raw[:int(slab_bytes)]
 	slab_pos := u64(0)
+	facts_dyn := make([dynamic]tape.Fact, balloc)
 
 	hdr_scratch: [64]u8
-	row0 := ps.rows[0]
-	r0_cells := ps.cells[row0.cell_lo:][:row0.cell_n]
-	for ci in 0 ..< ncols {
-		hc := r0_cells[ci] if ci < len(r0_cells) else Cell{kind = .Empty}
-		hname := cell_header_text(wb, hc, ci, hdr_scratch[:])
-		klo := slab_write_bytes(slab, &slab_pos, transmute([]u8)hname)
-		nodes[1 + 2 * ci] = {lo = klo, n = u32(len(hname)), kind = .String, role = .Key, spelling = string_spelling(wb, hname)}
-		vc := rcells[ci] if ci < len(rcells) else Cell{kind = .Empty}
-		nodes[1 + 2 * ci + 1] = cell_to_node_slab(wb, vc, slab, &slab_pos)
+	if virtual {
+		for ci in 0 ..< ncols {
+			hname := col_index_to_letters(ci, hdr_scratch[:])
+			klo := slab_write_bytes(slab, &slab_pos, transmute([]u8)hname)
+			nodes[1 + 2 * ci] = {lo = klo, n = u32(len(hname)), kind = .String, role = .Key, spelling = 0}
+			vc := rcells[ci] if ci < len(rcells) else Cell{kind = .Empty}
+			vnode := tape.Node_Index(1 + 2 * ci + 1)
+			nodes[vnode] = cell_to_node_slab(wb, vc, slab, &slab_pos)
+			if has_facts {
+				append_cell_facts(wb, ps, prow.row_num, sheet_phys_col(ps, ci), vnode, slab, &slab_pos, &facts_dyn, &row_present) or_return
+			}
+		}
+	} else {
+		row0 := ps.rows[hdr_idx]
+		r0_cells := ps.cells[row0.cell_lo:][:row0.cell_n]
+		for ci in 0 ..< ncols {
+			hc := r0_cells[ci] if ci < len(r0_cells) else Cell{kind = .Empty}
+			hname := cell_header_text(wb, hc, ci, hdr_scratch[:])
+			klo := slab_write_bytes(slab, &slab_pos, transmute([]u8)hname)
+			nodes[1 + 2 * ci] = {lo = klo, n = u32(len(hname)), kind = .String, role = .Key, spelling = string_spelling(wb, hname)}
+			vc := rcells[ci] if ci < len(rcells) else Cell{kind = .Empty}
+			vnode := tape.Node_Index(1 + 2 * ci + 1)
+			nodes[vnode] = cell_to_node_slab(wb, vc, slab, &slab_pos)
+			if has_facts {
+				append_cell_facts(wb, ps, prow.row_num, sheet_phys_col(ps, ci), vnode, slab, &slab_pos, &facts_dyn, &row_present) or_return
+			}
+		}
 	}
-	flags := tape.Doc_Flags{}
-	if wb.tolerated { flags += {.Tolerated} }
 	return {
-		src        = slab,
+		src        = slab[:int(slab_pos)],
 		nodes      = nodes,
+		facts      = facts_dyn[:],
 		counts     = counts,
 		format     = f,
-		flags      = flags,
+		flags      = r.wb_flags,
+		present    = row_present,
 		root_close = slab_pos,
 		allocator  = balloc,
 	}, nil

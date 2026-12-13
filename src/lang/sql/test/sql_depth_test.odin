@@ -563,6 +563,40 @@ sql_depth_pivot_and_unpivot :: proc(t: ^testing.T) {
 			`{"dept":"sales","quarter":"q1","rev":80}`,
 		},
 	)
+
+	// Unknown UNPIVOT columns must fail instead of silently dropping the column.
+	eval_depth_expect_end(t, `UNPIVOT _ ON q1, nope`, wide_doc, .Failed)
+	eval_depth_expect_end(t, `SELECT * FROM _ UNPIVOT (rev FOR quarter IN (q1, nope))`, wide_doc, .Failed)
+
+	// The error names the column and states why it is unknown.
+	{
+		prog, cerr := sql.compile(`UNPIVOT _ ON q1, nope`)
+		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+		if cerr.kind == .None {
+			defer sql.destroy_program(prog)
+			h: query.Heap
+			query.heap_init(&h, context.allocator)
+			defer {
+				testing.expect_value(t, query.heap_live(&h), u64(0))
+				query.heap_destroy(&h)
+			}
+			doc, err := json.build(transmute([]u8)wide_doc, .Json)
+			testing.expect(t, err == nil)
+			root, st := query.document_value(&h, doc, true)
+			testing.expect_value(t, st, query.Status.Ok)
+			defer query.release(&h, root)
+			run: sql.Run
+			testing.expect_value(t, sql.run_init(&run, prog, &h), sql.Run_End.Done)
+			defer sql.run_destroy(&run)
+			col := Collected{h = &h, rows = make([dynamic]string), alloc = context.allocator}
+			defer destroy_collected(&col)
+			testing.expect_value(t, sql.run_doc(&run, root, false, collect_cb, &col), sql.Run_End.Done)
+			testing.expect_value(t, sql.run_finish(&run, collect_cb, &col), sql.Run_End.Failed)
+			testing.expect_value(t, sql.run_error_message(&run), "unknown UNPIVOT column: nope (no input row has this column; pass --null-missing-columns with --sql to treat missing columns as NULL)")
+		} else {
+			sql.destroy_compile_error(&cerr)
+		}
+	}
 }
 
 @(test)

@@ -196,6 +196,7 @@ hook_open_next_file :: proc(hc: ^Hook_Ctx) -> bool {
 				continue
 			}
 			hc.json_streamer_open = true
+			hc.js_prev_bytes = 0
 			hc.file_path, hc.line_number, hc.cur_spec, hc.cur_framing, hc.cur_tabular = disp, 0, sp, fr, false
 			return true
 		}
@@ -234,6 +235,7 @@ hook_open_next_file :: proc(hc: ^Hook_Ctx) -> bool {
 		}
 		buf := v.data
 		hc.file_view, hc.file_buf, hc.file_path, hc.line_number, hc.cur_spec, hc.cur_framing, hc.cur_tabular, hc.single_done = v, buf, disp, 0, sp, fr, e.tabular, false
+		out_stream_note_input(hc.osink, u64(len(buf)))
 		hc.file_last_nl = bytes.last_index_byte(buf, '\n')
 		hc.file_scan_pos, hc.file_scan_nl = 0, 0
 		if promoted := promote_single_framing(e, fr); promoted != fr { fr, hc.cur_framing = promoted, promoted }
@@ -376,12 +378,15 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 					raw = hc.pending_raw[:]
 				}
 				v, st := make_sanitized_text_val(h, raw, hc.alloc)
+				out_stream_note_input(hc.osink, u64(len(raw)))
 				clear(&hc.pending_raw)
 				return v, true, st
 			}
 		}
 		if hc.json_streamer_open {
 			ev, has, fatal := json_streamer_next(&hc.json_streamer, h, err_w, hc.osink)
+			out_stream_note_input(hc.osink, hc.json_streamer.bytes_read - hc.js_prev_bytes)
+			hc.js_prev_bytes = hc.json_streamer.bytes_read
 			if fatal {
 				if hc.json_streamer.framing_err {
 					hc.has_open_err = true
@@ -411,6 +416,7 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 			}
 			if !has { hook_ctx_close_file(hc); continue }
 			rec := hc.pipe_buf[:]
+			out_stream_note_input(hc.osink, u64(len(rec)))
 			if has_utf8_bom(rec) {
 				if !hc.quiet_parse_err {
 					if hc.osink != nil { _ = out_stream_flush(hc.osink) }

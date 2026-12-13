@@ -410,6 +410,7 @@ options_with_policy :: proc(o: ^Options, fp: ^File_Policy) -> Options {
 Schema_Cache_Key :: struct {
 	path:          string,
 	ref_dir:       string,
+	table:         string,
 	has_draft:     bool,
 	draft:         schema.Draft,
 	format_assert:   bool,
@@ -418,14 +419,20 @@ Schema_Cache_Key :: struct {
 	yaml_schema_set: bool,
 	yaml_schema:    tape.Yaml_Dialect,
 	yaml_merge:     bool,
+	as_array:     bool, // DDL compiled as an array of rows (tabular validation)
 }
 
 @(private)
 Schema_Cache :: struct {
-	entries:        map[Schema_Cache_Key]^schema.Compiled,
-	ref_indexes:    map[string]^Schema_Ref_Index,
-	stdin_compiled: ^schema.Compiled,
-	alloc:          runtime.Allocator,
+	entries:             map[Schema_Cache_Key]^schema.Compiled,
+	ref_indexes:         map[string]^Schema_Ref_Index,
+	stdin_compiled:      ^schema.Compiled,
+	stdin_array_compiled: ^schema.Compiled,
+	// Bytes of the first stdin read, retained so a mixed-shape run (JSON
+	// plus CSV inputs) compiles the second stdin slot from them instead of
+	// re-reading an exhausted stdin pipe.
+	stdin_bytes:         []u8,
+	alloc:               runtime.Allocator,
 }
 
 @(private)
@@ -441,6 +448,7 @@ schema_cache_destroy :: proc(sc: ^Schema_Cache) {
 	for k, v in sc.entries {
 		delete(k.path, sc.alloc)
 		delete(k.ref_dir, sc.alloc)
+		delete(k.table, sc.alloc)
 		schema.destroy(v)
 	}
 	delete(sc.entries)
@@ -452,6 +460,12 @@ schema_cache_destroy :: proc(sc: ^Schema_Cache) {
 	delete(sc.ref_indexes)
 	if sc.stdin_compiled != nil {
 		schema.destroy(sc.stdin_compiled)
+	}
+	if sc.stdin_array_compiled != nil {
+		schema.destroy(sc.stdin_array_compiled)
+	}
+	if sc.stdin_bytes != nil {
+		delete(sc.stdin_bytes, sc.alloc)
 	}
 	sc^ = {}
 }
@@ -492,18 +506,35 @@ schema_cache_get :: proc(
 ) -> (^schema.Compiled, bool) {
 	if schema_path == "" { return nil, true }
 	if schema_path == "-" {
-		if cache.stdin_compiled != nil {
-			return cache.stdin_compiled, true
+		slot := &cache.stdin_array_compiled if o.schema_as_array else &cache.stdin_compiled
+		if slot^ != nil {
+			return slot^, true
 		}
-		compiled, _, ok := compile_schema_file(o, schema_path, stderr_w, cache.alloc, stdin_override, strict_ddl_checks = strict_ddl_checks, ref_index = schema_cache_ref_index(cache, o, schema_path))
+		// A mixed-shape run needs both slots, but stdin can be read once:
+		// compile the second slot from the bytes retained by the first.
+		eff_override := stdin_override
+		captured: []u8
+		capture: ^[]u8 = nil
+		if _, has_ov := stdin_override.?; !has_ov {
+			if cache.stdin_bytes != nil {
+				eff_override = cache.stdin_bytes
+			} else {
+				capture = &captured
+			}
+		}
+		compiled, _, ok := compile_schema_file(o, schema_path, stderr_w, cache.alloc, eff_override, strict_ddl_checks = strict_ddl_checks, ref_index = schema_cache_ref_index(cache, o, schema_path), stdin_capture = capture)
+		if captured != nil {
+			cache.stdin_bytes = captured
+		}
 		if !ok { return nil, false }
-		cache.stdin_compiled = compiled
+		slot^ = compiled
 		return compiled, true
 	}
 	dr, has_dr := o.schema_draft.?
 	lookup := Schema_Cache_Key{
 		path          = schema_path,
 		ref_dir       = o.schema_ref,
+		table         = o.schema_table,
 		has_draft     = has_dr,
 		draft         = dr if has_dr else .D2020_12,
 		format_assert   = o.format_assert,
@@ -512,6 +543,7 @@ schema_cache_get :: proc(
 		yaml_schema_set = o.yaml_schema_set,
 		yaml_schema   = o.yaml_schema,
 		yaml_merge    = o.has_from && o.from_spec == engine.spec_of_id(.Yaml_Merge),
+		as_array      = o.schema_as_array,
 	}
 	if cached, found := cache.entries[lookup]; found {
 		return cached, true
@@ -520,9 +552,11 @@ schema_cache_get :: proc(
 	if !ok { return nil, false }
 	kp, kperr := strings.clone(schema_path, cache.alloc)
 	kr, krerr := strings.clone(o.schema_ref, cache.alloc)
-	if kperr != nil || krerr != nil {
+	kt, kterr := strings.clone(o.schema_table, cache.alloc)
+	if kperr != nil || krerr != nil || kterr != nil {
 		delete(kp, cache.alloc)
 		delete(kr, cache.alloc)
+		delete(kt, cache.alloc)
 		schema.destroy(compiled)
 		if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
 		return nil, false
@@ -530,15 +564,60 @@ schema_cache_get :: proc(
 	owned_key := lookup
 	owned_key.path = kp
 	owned_key.ref_dir = kr
+	owned_key.table = kt
 	if rerr := reserve(&cache.entries, len(cache.entries) + 1); rerr != nil {
 		delete(kp, cache.alloc)
 		delete(kr, cache.alloc)
+		delete(kt, cache.alloc)
 		schema.destroy(compiled)
 		if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
 		return nil, false
 	}
 	cache.entries[owned_key] = compiled
 	return compiled, true
+}
+
+// Whether `path` names a SQL DDL schema by extension.
+@(private)
+is_ddl_schema_path :: proc (path: string) -> bool {
+	ext := filepath.ext(path)
+	return strings.equal_fold(ext, ".sql") || strings.equal_fold(ext, ".ddl")
+}
+
+// Whether validating `path` under `o` reads a whole table (CSV/TSV/DSV or a
+// sheet), so a SQL DDL schema for it compiles as an array of row objects:
+// each row against the selected table, keys across rows. Single-object
+// inputs keep the row-object schema. A sheet counts only as a single
+// header-row table: `--all-sheets` (a workbook object) and `--no-header`
+// (rows are arrays) do not.
+@(private)
+schema_array_for_file :: proc(o: ^Options, path: string, alloc: runtime.Allocator) -> bool {
+	sp, _ := detect_file_spec(o, path, alloc)
+	e, ok := engine.entry_of_spec(sp)
+	return ok && schema_array_for_entry(o, e)
+}
+
+// After per-file policy resolution: `--table` with no schema for this file
+// (no CLI `--schema`, no config rule supplying one) would be silently
+// ignored, so it is a usage error naming the file. Writes the diagnostic
+// to `stderr_w` and returns true when it fires.
+@(private)
+schema_table_without_schema :: proc(file_o: ^Options, path: string, stderr_w: io.Writer) -> bool {
+	if file_o.schema_table == "" || file_o.schema_file != "" { return false }
+	shown := path if path != "" else "-"
+	if stderr_w.procedure != nil {
+		fmt.wprintf(stderr_w, "stury: %s: --table %q requires a SQL DDL schema, but no schema applies to this file (pass --schema FILE or a config rule with schema)\n", shown, file_o.schema_table)
+	}
+	return true
+}
+
+// `schema_array_for_file` for an already-resolved entry.
+@(private)
+schema_array_for_entry :: proc(o: ^Options, e: engine.Format_Entry) -> bool {
+	if e.family == .Sheet {
+		return !o.sheet_in.all_sheets && !o.dsv_in.no_header && !o.sheet_in.no_header
+	}
+	return e.tabular
 }
 
 // ---- `base_dir` resolution (CLI `--baseline-root` > `config_dir` > `baseline_root_dir`)

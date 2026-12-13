@@ -743,6 +743,58 @@ edit_and_diff_patch_and_merge_patch :: proc(t: ^testing.T) {
 }
 
 @(test)
+edit_diff_patch_multidoc_roundtrips :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	roundtrip := proc(t: ^testing.T, dir: string, a_name, a_src, b_name, b_src, want_stdout: string) {
+		pa := write_tmp_file(t, dir, a_name, transmute([]u8)a_src); defer delete(pa)
+		pb := write_tmp_file(t, dir, b_name, transmute([]u8)b_src); defer delete(pb)
+		dp := invoke({"diff", "--emit-patch", pa, pb}); defer run_out_destroy(&dp)
+		testing.expect_value(t, dp.code, 1)
+		// Per-document paths, never synthetic-array `/<index>/...` paths.
+		testing.expect(t, !strings.contains(dp.stdout, "\"/0/") && !strings.contains(dp.stdout, "\"/1/"), dp.stdout)
+		pf := write_tmp_file(t, dir, "rt_patch.json", transmute([]u8)dp.stdout); defer delete(pf)
+		ra := invoke({"edit", "--patch", pf, pa}); defer run_out_destroy(&ra)
+		testing.expect_value(t, ra.code, 0)
+		testing.expect_value(t, ra.stdout, want_stdout)
+	}
+
+	// 1. Two-document NDJSON.
+	roundtrip(t, dir, "a.ndjson", "{\"a\":1}\n{\"a\":2}\n", "b.ndjson", "{\"a\":10}\n{\"a\":20}\n", "{\"a\":10}\n{\"a\":20}\n")
+
+	// 2. Multi-document YAML.
+	roundtrip(t, dir, "a.yaml", "a: 1\n---\na: 2\n", "b.yaml", "a: 10\n---\na: 20\n", "a: 10\n---\na: 20\n")
+
+	// 3. Concatenated JSON documents.
+	roundtrip(t, dir, "a.json", "{\"a\":1}{\"a\":2}", "b.json", "{\"a\":10}{\"a\":20}", "{\"a\":10}{\"a\":20}")
+
+	// 4. Single-document NDJSON keeps a plain single patch (no `/0` prefix).
+	roundtrip(t, dir, "one.ndjson", "{\"a\":1}\n", "one_b.ndjson", "{\"a\":10}\n", "{\"a\":10}\n")
+
+	// 5. Document-count mismatch is refused instead of emitting an
+	// unapplicable patch.
+	pa := write_tmp_file(t, dir, "mismatch_a.ndjson", transmute([]u8)string("{\"a\":1}\n{\"a\":2}\n")); defer delete(pa)
+	pb := write_tmp_file(t, dir, "mismatch_b.ndjson", transmute([]u8)string("{\"a\":10}\n")); defer delete(pb)
+	rmm := invoke({"diff", "--emit-patch", pa, pb}); defer run_out_destroy(&rmm)
+	testing.expect_value(t, rmm.code, 2)
+	testing.expect(t, strings.contains(rmm.stderr, "same number of documents"), rmm.stderr)
+
+	// 6. A patch file with the wrong number of per-document patches is
+	// refused by `edit --patch`, while a single patch still applies to
+	// every document (legacy behavior).
+	pmulti := write_tmp_file(t, dir, "multi_patch.json", transmute([]u8)string("[{\"op\":\"replace\",\"path\":\"/a\",\"value\":10}]\n[{\"op\":\"replace\",\"path\":\"/a\",\"value\":20}]\n[{\"op\":\"replace\",\"path\":\"/a\",\"value\":30}]\n")); defer delete(pmulti)
+	r_bad := invoke({"edit", "--patch", pmulti, pa}); defer run_out_destroy(&r_bad)
+	testing.expect_value(t, r_bad.code, 5)
+	testing.expect(t, strings.contains(r_bad.stderr, "patch has 3 documents"), r_bad.stderr)
+
+	psingle := write_tmp_file(t, dir, "single_patch.json", transmute([]u8)string(`[{"op":"replace","path":"/a","value":9}]`)); defer delete(psingle)
+	rone := invoke({"edit", "--patch", psingle, pa}); defer run_out_destroy(&rone)
+	testing.expect_value(t, rone.code, 0)
+	testing.expect_value(t, rone.stdout, "{\"a\":9}\n{\"a\":9}\n")
+}
+
+@(test)
 edit_encoding_preservation_and_multirecord :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)

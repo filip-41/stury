@@ -253,6 +253,13 @@ bit_width_for :: proc "contextless" (max_val: u32) -> u8 {
 	return u8(32 - intrinsics.count_leading_zeros(max_val))
 }
 
+// Bit width for `RLE_DICTIONARY` indices. A single-entry dictionary still needs one bit: readers
+// (DuckDB, Arrow) reject a zero-width index stream, which carries no RLE/bit-packed payload.
+@(private, require_results)
+dict_index_bit_width :: proc "contextless" (ndict: int) -> u8 {
+	return max(bit_width_for(u32(max(ndict - 1, 0))), u8(1))
+}
+
 @(private, require_results)
 bit_width_for_u64 :: proc "contextless" (max_val: u64) -> u8 {
 	if max_val == 0 {

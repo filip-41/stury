@@ -73,6 +73,29 @@ stury_schema_free :: proc "c" (s: ^schema_pkg.Compiled) {
 	schema_pkg.destroy(s)
 }
 
+@(private)
+err_from_schema_check_infra :: proc(
+	a: ^Arena,
+	res: ^schema_check.Result,
+	bytes: []u8,
+	id: engine.Format_Id,
+) -> (err: Err, handled: bool) {
+	if res.err.walk_err != nil {
+		return err_from_tape(a, res.err.walk_err, tape_error_src(bytes, id), engine.format_handle_of_id(id)), true
+	}
+	#partial switch res.err.kind {
+	case .No_Memory:
+		return err_static(.No_Memory, "out of memory"), true
+	case .Bad_Option:
+		return {code = .Invalid_Arg, at = tape.NO_BYTE, message = arena_cstring(a, res.err.keyword, "invalid option")}, true
+	case .Unsupported:
+		return {code = .Unsupported, at = tape.NO_BYTE, message = arena_cstring(a, res.err.keyword, "unsupported schema feature")}, true
+	case .Exceeded:
+		return {code = .Budget, at = res.err.at, message = arena_cstring(a, res.err.expected, "budget exceeded")}, true
+	}
+	return {}, false
+}
+
 @(export)
 stury_schema_check :: proc "c" (
 	a: ^Arena,
@@ -97,7 +120,7 @@ stury_schema_check :: proc "c" (
 	heap_alloc := runtime.default_allocator()
 	copts := schema_check.Options {
 		dups   = s.opts.dups,
-		budget = budget_from_c(budget) if budget != nil else s.opts.budget,
+		budget = merge_budget(s.opts.budget, budget_from_c(budget)) if budget != nil else s.opts.budget,
 	}
 	res := stury.check_schema(bytes, engine.spec_of_id(id), s, copts, nil, heap_alloc)
 	defer schema_check.result_destroy(&res)
@@ -108,19 +131,8 @@ stury_schema_check :: proc "c" (
 		}
 		return err_ok()
 	}
-	if res.err.walk_err != nil {
-		return err_from_tape(a, res.err.walk_err, tape_error_src(bytes, id), engine.format_handle_of_id(id))
-	}
-	#partial switch res.err.kind {
-	case .No_Memory:
-		return err_static(.No_Memory, "out of memory")
-	case .Bad_Option:
-		return {code = .Invalid_Arg, at = tape.NO_BYTE, message = arena_cstring(a, res.err.keyword, "invalid option")}
-	case .Unsupported:
-		return {code = .Unsupported, at = tape.NO_BYTE, message = arena_cstring(a, res.err.keyword, "unsupported schema feature")}
-	case .Exceeded:
-		at := res.err.at if res.err.at != 0 else tape.NO_BYTE
-		return {code = .Budget, at = at, message = arena_cstring(a, res.err.expected, "budget exceeded")}
+	if ierr, handled := err_from_schema_check_infra(a, &res, bytes, id); handled {
+		return ierr
 	}
 	return {code = .Schema_Invalid, at = res.err.at, message = schema_check_error_cstring(a, res.err, heap_alloc)}
 }
@@ -196,13 +208,13 @@ stury_jq_free :: proc "c" (prog: ^stury.Jq_Program) {
 	stury.jq_destroy(prog)
 }
 
-@(private = "file")
+@(private)
 Emit_Bridge :: struct {
 	fn:  Emit_Fn,
 	ctx: rawptr,
 }
 
-@(private = "file")
+@(private)
 c_emit_bridge :: proc(data: rawptr, bytes: []u8) -> bool {
 	b := (^Emit_Bridge)(data)
 	if b.fn == nil {
@@ -221,7 +233,7 @@ query_compile_err :: proc(a: ^Arena, code: Err_Code, offset: int, msg: string, f
 	return {code = code, at = at, message = arena_cstring(a, msg, fb)}
 }
 
-@(private = "file")
+@(private)
 err_from_query :: proc(
 	a: ^Arena,
 	err: stury.Query_Error,
@@ -230,17 +242,20 @@ err_from_query :: proc(
 	bytes: []u8,
 	id: engine.Format_Id,
 	halt_fallback, runtime_fallback: cstring,
+	has_primary := true,
 ) -> Err {
+	err_src := tape_error_src(bytes, id) if has_primary else nil
+	err_fmt := engine.format_handle_of_id(id) if has_primary else nil
 	switch err {
 	case .None:
 		return err_ok()
 	case .Stopped:
 		return err_static(.Stopped, "stopped by callback")
 	case .Read_Error:
-		return err_from_tape(a, read_err, tape_error_src(bytes, id), engine.format_handle_of_id(id))
+		return err_from_tape(a, read_err, err_src, err_fmt)
 	case .Exceeded:
 		if read_err != nil {
-			return err_from_tape(a, read_err, tape_error_src(bytes, id), engine.format_handle_of_id(id))
+			return err_from_tape(a, read_err, err_src, err_fmt)
 		}
 		return {code = .Budget, at = tape.NO_BYTE, message = arena_cstring(a, msg, "budget exceeded")}
 	case .No_Memory:
@@ -268,27 +283,11 @@ stury_jq_eval :: proc "c" (
 	emit: Emit_Fn,
 	emit_ctx: rawptr,
 ) -> Err {
-	context = runtime.default_context()
-	if prog == nil {
-		return err_static(.Invalid_Arg, "null jq program")
+	if budget != nil {
+		eopts := Eval_Opts{struct_size = u32(size_of(Eval_Opts)), budget = budget^}
+		return stury_jq_eval_ex(a, prog, src, n, fmt_id, &eopts, emit, emit_ctx)
 	}
-	bytes, id, arg_err := parse_input_and_format(src, n, fmt_id)
-	if arg_err.code != .Ok {
-		return arg_err
-	}
-	bridge := Emit_Bridge{fn = emit, ctx = emit_ctx}
-	res := stury.jq_run(
-		prog,
-		bytes,
-		engine.spec_of_id(id),
-		c_emit_bridge,
-		&bridge,
-		{budget = budget_from_c(budget)},
-		runtime.default_allocator(),
-	)
-	defer stury.jq_run_result_destroy(&res)
-
-	return err_from_query(a, res.err, res.read_err, res.message, bytes, id, "jq program halted", "jq runtime error")
+	return stury_jq_eval_ex(a, prog, src, n, fmt_id, nil, emit, emit_ctx)
 }
 
 // ---- RFC 9535 JSONPath compile and callback evaluation
@@ -480,27 +479,11 @@ stury_sql_eval :: proc "c" (
 	emit: Emit_Fn,
 	emit_ctx: rawptr,
 ) -> Err {
-	context = runtime.default_context()
-	if prog == nil {
-		return err_static(.Invalid_Arg, "null SQL program")
+	if budget != nil {
+		eopts := Eval_Opts{struct_size = u32(size_of(Eval_Opts)), budget = budget^}
+		return stury_sql_eval_ex(a, prog, src, n, fmt_id, &eopts, emit, emit_ctx)
 	}
-	bytes, id, arg_err := parse_input_and_format(src, n, fmt_id)
-	if arg_err.code != .Ok {
-		return arg_err
-	}
-	bridge := Emit_Bridge{fn = emit, ctx = emit_ctx}
-	res := stury.sql_eval(
-		prog,
-		bytes,
-		engine.spec_of_id(id),
-		c_emit_bridge,
-		&bridge,
-		{budget = budget_from_c(budget)},
-		runtime.default_allocator(),
-	)
-	defer stury.sql_eval_result_destroy(&res)
-
-	return err_from_query(a, res.err, res.read_err, res.message, bytes, id, "SQL evaluation halted", "SQL runtime error")
+	return stury_sql_eval_ex(a, prog, src, n, fmt_id, nil, emit, emit_ctx)
 }
 
 // ---- W3C XPath 1.0 compile and callback evaluation

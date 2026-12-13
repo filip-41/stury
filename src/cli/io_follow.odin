@@ -267,7 +267,7 @@ follow_flush_outputs :: proc(worker: ^Query_Worker, osink: ^Out_Stream, stderr_w
 }
 
 @(private)
-follow_try_read_chunk :: proc(fs: ^Follow_Source, buf: ^[dynamic]u8, chunk: []u8) -> (got: bool, eof: bool, status: Follow_Fill_Status) {
+follow_try_read_chunk :: proc(fs: ^Follow_Source, buf: ^[dynamic]u8, chunk: []u8, osink: ^Out_Stream = nil) -> (got: bool, eof: bool, status: Follow_Fill_Status) {
 	for {
 		n, err := os.read(fs.file, chunk)
 		if n > 0 {
@@ -276,6 +276,7 @@ follow_try_read_chunk :: proc(fs: ^Follow_Source, buf: ^[dynamic]u8, chunk: []u8
 				fs.err = aerr
 				return false, false, .Out_Of_Memory
 			}
+			out_stream_note_input(osink, u64(n))
 			return true, false, .Got_Bytes
 		}
 		if err == nil || err == io.Error.EOF || err == os.General_Error.Broken_Pipe {
@@ -304,7 +305,7 @@ follow_source_fill :: proc(
 ) -> (Follow_Fill_Status, int) {
 	read_buf := chunk[:fs.max_chunk] if (fs.max_chunk > 0 && fs.max_chunk < len(chunk)) else chunk[:]
 	if fs.is_regular {
-		got, eof, st := follow_try_read_chunk(fs, buf, read_buf)
+		got, eof, st := follow_try_read_chunk(fs, buf, read_buf, osink)
 		if got { return .Got_Bytes, EXIT_OK }
 		if !eof { return st, EXIT_OK }
 
@@ -327,7 +328,7 @@ follow_source_fill :: proc(
 				cur_id := follow_path_identity(fs.path, alloc)
 				if cur_id.valid && (cur_id.dev != fs.id.dev || cur_id.ino != fs.id.ino) {
 					// Drain any final bytes written to the old inode before switching.
-					dgot, deof, dst := follow_try_read_chunk(fs, buf, read_buf)
+					dgot, deof, dst := follow_try_read_chunk(fs, buf, read_buf, osink)
 					if dgot { return .Got_Bytes, EXIT_OK }
 					if !deof { return dst, EXIT_OK }
 					if nf, nerr := open_input_path(fs.path, alloc); nerr == nil {
@@ -357,7 +358,7 @@ follow_source_fill :: proc(
 			if follow_is_stopped() {
 				return .Stopped, EXIT_OK
 			}
-			got, eof, st = follow_try_read_chunk(fs, buf, read_buf)
+			got, eof, st = follow_try_read_chunk(fs, buf, read_buf, osink)
 			if got { return .Got_Bytes, EXIT_OK }
 			if !eof { return st, EXIT_OK }
 		}
@@ -386,7 +387,7 @@ follow_source_fill :: proc(
 				continue
 			}
 		}
-		got, eof, st := follow_try_read_chunk(fs, buf, read_buf)
+		got, eof, st := follow_try_read_chunk(fs, buf, read_buf, osink)
 		if got { return .Got_Bytes, EXIT_OK }
 		if !eof { return st, EXIT_OK }
 		// Non-FIFO stream (anonymous pipe, socket) reached permanent EOF: stop instead of spinning.

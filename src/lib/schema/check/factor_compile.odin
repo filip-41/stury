@@ -262,10 +262,12 @@ factor_of :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, 
 						refuse_plan(b, .No_Memory)
 						return nil
 					}
+					want_mask: u64
 					for wnm, j in dep.required {
 						wants[j] = name_to_idx[wnm]
+						if len(names) <= 64 { want_mask |= u64(1) << uint(wants[j]) }
 					}
-					fb_append(&fb, &dep_req_list, Factor_Dep_Required{trigger = name_to_idx[dep.name], wants = wants, parts = bit, keyword = kw})
+					fb_append(&fb, &dep_req_list, Factor_Dep_Required{trigger = name_to_idx[dep.name], wants = wants, parts = bit, keyword = kw, want_mask = want_mask})
 				}
 			}
 		}
@@ -274,6 +276,20 @@ factor_of :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, 
 	for mask, idx in req_masks {
 		if mask != 0 {
 			fb_append(&fb, &req_list, Factor_Required{member = i32(idx), parts = mask})
+		}
+	}
+	if len(names) <= 64 {
+		for mask, idx in req_masks {
+			if mask != 0 { f.required_mask |= u64(1) << uint(idx) }
+		}
+		if f.required_mask != 0 {
+			rp, rperr := make([]u64, len(names), arena)
+			if rperr != nil {
+				refuse_plan(b, .No_Memory)
+				return nil
+			}
+			copy(rp, req_masks)
+			f.req_parts = rp
 		}
 	}
 	for &fk in keys_list {
@@ -302,6 +318,19 @@ factor_of :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, 
 			pres[i] = {member = name_to_idx[pr.name], part = pr.part}
 		}
 		f.presence = pres
+		if len(names) <= 64 {
+			pp, pperr := make([]u64, len(names), arena)
+			if pperr != nil {
+				refuse_plan(b, .No_Memory)
+				return nil
+			}
+			for pr in fb.presence {
+				idx := name_to_idx[pr.name]
+				pp[idx] |= u64(1) << pr.part
+				f.presence_mask |= u64(1) << uint(idx)
+			}
+			f.pres_parts = pp
+		}
 	}
 
 	mi, mi_ok := build_member_index(&fb, name_to_idx, len(names))

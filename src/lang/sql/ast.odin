@@ -19,11 +19,9 @@ Compile_Options :: struct {
 	embed:           ^query.Embed_Registry,
 	embed_depth:     u8,
 	max_embed_depth: u8,
-	// When true, unknown bare table names in `FROM`/`JOIN` fail instead of aliasing main input.
-	strict_from:       bool,
-	// When true alongside `strict_from`, unknown bare table names resolve as `.Aux` for runtime dynamic bindings.
+	// When true, unknown bare table names resolve as `.Aux` for runtime dynamic bindings.
 	dynamic_aux:       bool,
-	// When true, missing columns evaluate to NULL (JSON absent-key semantics) and unknown FROM/JOIN names do not fail closed.
+	// When true, missing columns evaluate to NULL (JSON absent-key semantics); unknown FROM/JOIN names still fail.
 	permissive:        bool,
 	// Additional table names that alias the main input document (e.g. DDL table name during `check --filter`).
 	allow_main_tables: []string,
@@ -547,7 +545,6 @@ Program :: struct {
 	uses_where:      bool,
 	uses_facts:      bool,
 	reads_main:      bool, // true iff any table, CTE, subquery, join, or embed reads primary main input
-	strict_from:     bool, // true iff unbound `.Aux` tables must fail at runtime
 	permissive:      bool, // true iff missing columns evaluate to NULL instead of erroring
 }
 

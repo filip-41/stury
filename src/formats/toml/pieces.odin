@@ -184,7 +184,7 @@ piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs,
 			return 0, nil, false
 		}
 		tree_allocator := hook.scratch(opts, lists, &s.tree_budget)
-		if !parser_init(&s.parser, text, S == .Toml_1_1, tape.read_depth(opts), 0, tree_allocator) {
+		if !parser_init(&s.parser, text, S == .Toml_1_1, tape.read_depth(opts), u64(opts.budget.nodes), 0, tree_allocator) {
 			return 0, hook.memory_budget_error(&s.tree_budget, runtime.Allocator_Error.Out_Of_Memory), false
 		}
 		s.begun = true

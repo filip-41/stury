@@ -267,7 +267,7 @@ facts_computed_paths_demands_and_write_seam :: proc(t: ^testing.T) {
 
 		_, e4, m4, _ := eval_doc(t, `.a.@anchor = 123`, doc)
 		testing.expect_value(t, e4, jq.Run_End.Failed)
-		testing.expect(t, strings.contains(m4, "a tag, an anchor, an alias or a style"))
+		testing.expect(t, strings.contains(m4, "a tag, an anchor, an alias, a style or a formula"))
 
 		// Valid write and delete dispatch cleanly through the Overlay hook seam.
 		rec: Write_Record

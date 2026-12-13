@@ -279,13 +279,13 @@ cli_parallel_localtime_where_depth_and_plan_pinning :: proc(t: ^testing.T) {
 		testing.expect_value(t, rd4.code, 5)
 	}
 
-	// 3. `--dups all` deduplicates consistently across JSON and `--to yaml` query output while `fmt` preserves all keys.
+	// 3. `--dups last` deduplicates JSON query output; YAML writes the source members; `fmt --dups all` preserves all keys.
 	{
-		r_dot := invoke_str({"--dups", "all", "-c", `.`}, `{"a":1,"a":2}`)
+		r_dot := invoke_str({"--dups", "last", "-c", `.`}, `{"a":1,"a":2}`)
 		defer run_out_destroy(&r_dot)
-		r_pipe := invoke_str({"--dups", "all", "-c", `. | .`}, `{"a":1,"a":2}`)
+		r_pipe := invoke_str({"--dups", "last", "-c", `. | .`}, `{"a":1,"a":2}`)
 		defer run_out_destroy(&r_pipe)
-		r_yaml := invoke_str({"--dups", "all", "--to", "yaml", `.`}, `{"a":1,"a":2}`)
+		r_yaml := invoke_str({"--dups", "last", "--to", "yaml", `.`}, `{"a":1,"a":2}`)
 		defer run_out_destroy(&r_yaml)
 		r_fmt := invoke_str({"fmt", "--dups", "all", "-c"}, `{"a":1,"a":2}`)
 		defer run_out_destroy(&r_fmt)
@@ -295,7 +295,7 @@ cli_parallel_localtime_where_depth_and_plan_pinning :: proc(t: ^testing.T) {
 		testing.expect_value(t, r_fmt.code, 0)
 		testing.expect_value(t, r_dot.stdout, "{\"a\":2}\n")
 		testing.expect_value(t, r_dot.stdout, r_pipe.stdout)
-		testing.expect_value(t, r_yaml.stdout, "a: 2\n")
+		testing.expect_value(t, r_yaml.stdout, "a: 1\na: 2\n")
 		testing.expect_value(t, r_fmt.stdout, "{\"a\":1,\"a\":2}\n")
 	}
 

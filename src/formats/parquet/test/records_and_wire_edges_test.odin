@@ -487,3 +487,83 @@ parquet_range_filter_count_and_flat_rg :: proc(t: ^testing.T) {
 	testing.expect_value(t, r3.err, nil)
 	testing.expect_value(t, total_flat, 60)
 }
+
+// A corrupt footer claiming 1B rows must fail inside `records_load_rg`'s decomp/node limit
+// rather than allocating a 1 GB `row_mask_buf` upfront in `agg_scan_rgs`.
+@(test)
+parquet_agg_scan_huge_bogus_num_rows :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	pq := make_raw_single_col_parquet(1, "x", false, nil, 1_000_000_000)
+	defer delete(pq)
+
+	sink_cb :: proc(_: rawptr, _: ^tape.Column_Batch) -> bool {
+		return true
+	}
+	preds := []parquet.Stat_Pred{{column = "x", op = .Gt, value = i64(0)}}
+	flt := parquet.Stat_Filter{preds = preds, filter_rows = true}
+	cols := []tape.Batch_Col{{name = "x"}}
+	handled, aerr := parquet.agg_scan_rgs(pq, 0, 1, &flt, .Parquet, {}, cols, sink_cb, nil)
+	testing.expect(t, handled)
+	ex, is_ex := aerr.(tape.Exceeded)
+	testing.expectf(t, is_ex && ex.kind == .Memory, "expected memory limit exceeded for 1B bogus rows, got %v", aerr)
+}
+
+// Under `--tolerate invalid-utf8` (SPELLING_LAX), ordering predicates (`<`/`>`) must compare
+// U+FFFD-replaced UTF-8 text (e.g. raw 0xFF -> U+FFFD "\xef\xbf\xbd" < "\xf0"), not raw bytes.
+@(test)
+parquet_lax_utf8_string_ordering_pred :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	page := make([dynamic]u8)
+	defer delete(page)
+	pl := i16(0)
+	tw_i32(&page, &pl, 1, 0) // DATA_PAGE
+	tw_i32(&page, &pl, 2, 5) // uncompressed: 4B len + 1B payload
+	tw_i32(&page, &pl, 3, 5) // compressed
+	tw_fh(&page, &pl, 5, 12) // DataPageHeader
+	dpl := i16(0)
+	tw_i32(&page, &dpl, 1, 1) // num_values = 1
+	tw_i32(&page, &dpl, 2, 0) // PLAIN
+	tw_i32(&page, &dpl, 3, 3) // RLE
+	tw_i32(&page, &dpl, 4, 3) // RLE
+	append(&page, 0)
+	append(&page, 0)
+	lraw: [4]u8
+	intrinsics.unaligned_store((^u32le)(&lraw[0]), u32le(1))
+	append(&page, ..lraw[:])
+	append(&page, 0xFF) // invalid UTF-8 byte -> decodes to U+FFFD (0xEF 0xBF 0xBD)
+
+	pq := make_raw_single_col_parquet(6, "s", true, page[:], 1)
+	defer delete(pq)
+
+	Count_Sink :: struct {
+		matched: int,
+	}
+	count_cb :: proc(ctx: rawptr, batch: ^tape.Column_Batch) -> bool {
+		cs := (^Count_Sink)(ctx)
+		for r in 0 ..< batch.nrows {
+			if batch.row_mask == nil || batch.row_mask[r] {
+				cs.matched += 1
+			}
+		}
+		return true
+	}
+
+	// Decoded U+FFFD ("\xef\xbf\xbd") < "\xf0" must match.
+	lt_preds := []parquet.Stat_Pred{{column = "s", op = .Lt, value = "\xf0"}}
+	lt_flt := parquet.Stat_Filter{preds = lt_preds, filter_rows = true}
+	cols := []tape.Batch_Col{{name = "s"}}
+	cs_lt: Count_Sink
+	h_lt, e_lt := parquet.agg_scan_rgs(pq, 0, 1, &lt_flt, .Parquet, {tolerate = {.Invalid_Utf8}}, cols, count_cb, &cs_lt)
+	testing.expect_value(t, e_lt, nil)
+	testing.expect(t, h_lt)
+	testing.expect_value(t, cs_lt.matched, 1)
+
+	// Decoded U+FFFD ("\xef\xbf\xbd") > "\xf0" must NOT match.
+	gt_preds := []parquet.Stat_Pred{{column = "s", op = .Gt, value = "\xf0"}}
+	gt_flt := parquet.Stat_Filter{preds = gt_preds, filter_rows = true}
+	cs_gt: Count_Sink
+	h_gt, e_gt := parquet.agg_scan_rgs(pq, 0, 1, &gt_flt, .Parquet, {tolerate = {.Invalid_Utf8}}, cols, count_cb, &cs_gt)
+	testing.expect_value(t, e_gt, nil)
+	testing.expect(t, h_gt)
+	testing.expect_value(t, cs_gt.matched, 0)
+}

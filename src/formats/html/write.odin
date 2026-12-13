@@ -77,6 +77,14 @@ frame_name :: #force_inline proc "contextless" (fr: ^Write_Frame) -> string {
 OPEN_INLINE :: 64
 #assert(OPEN_INLINE > 0)
 
+// An `@name` object member dematerialized as an HTML attribute. `name_lo`/`name_n` index `Writing.attr_names`.
+@(private)
+Html_Pair :: struct {
+	name_lo: u32,
+	name_n:  u32,
+	node:    tape.Node_Index,
+}
+
 @(private)
 Writing :: struct {
 	out:        ^ops_write.Out,
@@ -86,9 +94,11 @@ Writing :: struct {
 	stack_n:    int,
 	stack_held: int,
 	attr_buf:   [dynamic]u8,
+	attr_names: [dynamic]u8,
+	attr_pairs: [dynamic]Html_Pair,
 	width:      int,
 	fill:       u64,
-	html, has_lead_misc, has_foot_misc, has_inline_comment, has_doctype, escape_attrs, is_doc, wrote, pretty, ascii, line_end, glued, foot_line, tail_elem: bool,
+	html, has_lead_misc, has_foot_misc, has_inline_comment, has_doctype, synth_doctype, may_have_pairs, escape_attrs, is_doc, wrote, pretty, ascii, line_end, glued, foot_line, tail_elem: bool,
 	start_ns:   Namespace,
 	allocator:  runtime.Allocator,
 }
@@ -107,9 +117,9 @@ write_out :: proc(out: ^ops_write.Out, doc: ^tape.Document, spec: u8, opts: Writ
 	}
 	defer if out.sink.procedure != nil { ops_write.out_drop(&buf_out) }
 
-	dropped, err := serialize_into(dst, doc, opts, allocator)
+	dropped, err := serialize_into(dst, doc, opts, allocator, Spec(spec))
 	if err != nil { return {}, err }
-	if rerr := read_back(dst.buf[:dst.cursor], doc, opts.node, opts, allocator); rerr != nil { return {}, rerr }
+	if rerr := read_back(dst.buf[:dst.cursor], doc, opts.node, opts, allocator, Spec(spec)); rerr != nil { return {}, rerr }
 	if out.sink.procedure != nil {
 		ops_write.put(out, buf_out.buf[:buf_out.cursor])
 		return dropped, out.err
@@ -123,21 +133,30 @@ write_check :: proc "contextless" (spec: u8, opts: Write_Options) -> Write_Error
 }
 
 @(private)
-write_unverified :: proc(doc: ^tape.Document, opts: Write_Options, allocator: runtime.Allocator, escape_attrs := false, start_ns := Namespace.Html) -> (text: []u8, err: Write_Error) {
+write_unverified :: proc(doc: ^tape.Document, opts: Write_Options, allocator: runtime.Allocator, want := Spec.Fragment, escape_attrs := false, start_ns := Namespace.Html) -> (text: []u8, err: Write_Error) {
 	out: ops_write.Out
 	if e := ops_write.out_start(&out, allocator, {}, ops_write.size_hint(doc, opts)); e != nil { return nil, e }
-	_, err = serialize_into(&out, doc, opts, allocator, escape_attrs, start_ns)
+	_, err = serialize_into(&out, doc, opts, allocator, want, escape_attrs, start_ns)
 	if err != nil { ops_write.out_drop(&out); return nil, err }
 	return ops_write.out_finish(&out)
 }
 
 @(private = "file")
-serialize_into :: proc(out: ^ops_write.Out, doc: ^tape.Document, opts: Write_Options, allocator: runtime.Allocator, escape_attrs := false, start_ns := Namespace.Html) -> (tape.Facts, Write_Error) {
+serialize_into :: proc(out: ^ops_write.Out, doc: ^tape.Document, opts: Write_Options, allocator: runtime.Allocator, want := Spec.Fragment, escape_attrs := false, start_ns := Namespace.Html) -> (tape.Facts, Write_Error) {
 	w: ops_write.Tree
 	frames: ops_write.Tree_Frames = ---
 	is_own := doc.format == &FORMATS[.Html] || doc.format == &FORMATS[.Fragment]
 	if e := ops_write.tree_start(&w, doc, opts, HELD_HTML, allocator, frames[:]); e != nil { return {}, e }
 	inline_stack: [OPEN_INLINE]Write_Frame = ---
+	facts, tables := ops_write.tree_facts(&w), ops_write.tree_tables(&w)
+	is_doc := is_document_root(doc, opts.node)
+	has_doctype := .Doctype in doc.present
+	// A root document written as `.Html` carries a canonical doctype even when the
+	// source document had none, so the text passes strict full-document `check`.
+	synth_doctype := want == .Html && !has_doctype && (opts.node == tape.ROOT || is_doc)
+	// An unmaterialized HTML document spells attributes as facts (or borrows source directly without
+	// `materialize_attrs`, which sets `.Owns_Src`); tabular documents store row cells rather than key/value pairs.
+	may_have_pairs := (!is_own || (.Attribute not_in doc.present && doc.flags & {.Owns_Src, .Borrowed} != {})) && !tables
 	s := Writing {
 		out = out, w = &w, doc = doc,
 		stack = &inline_stack[0], stack_held = OPEN_INLINE,
@@ -147,21 +166,26 @@ serialize_into :: proc(out: ^ops_write.Out, doc: ^tape.Document, opts: Write_Opt
 		has_lead_misc = doc.present & {.Comment, .Instruction} != {},
 		has_foot_misc = doc.present & {.Comment_Foot, .Instruction_Foot} != {},
 		has_inline_comment = .Comment_Inline in doc.present,
-		has_doctype = .Doctype in doc.present,
-		escape_attrs = escape_attrs, is_doc = is_document_root(doc, opts.node), pretty = !ops_write.compact(opts), ascii = opts.ascii, start_ns = start_ns, allocator = allocator,
+		has_doctype = has_doctype, synth_doctype = synth_doctype, may_have_pairs = may_have_pairs,
+		escape_attrs = escape_attrs, is_doc = is_doc, pretty = !ops_write.compact(opts), ascii = opts.ascii, start_ns = start_ns, allocator = allocator,
 	}
 	s.attr_buf.allocator = allocator
+	s.attr_names.allocator = allocator
+	s.attr_pairs.allocator = allocator
 	defer {
 		for &fr in s.stack[:s.stack_n] { if fr.name_owned { delete(fr.name_str, allocator) } }
 		hook.free_stack(s.stack, s.stack_held, OPEN_INLINE, allocator)
 		delete(s.attr_buf)
+		delete(s.attr_names)
+		delete(s.attr_pairs)
 	}
-	facts, tables := ops_write.tree_facts(&w), ops_write.tree_tables(&w)
 	switch {
-	case facts && tables: write_steps(&s, true, true)
-	case facts:           write_steps(&s, true, false)
-	case tables:          write_steps(&s, false, true)
-	case:                 write_steps(&s, false, false)
+	case facts && tables:          write_steps(&s, true, true, false)
+	case tables:                   write_steps(&s, false, true, false)
+	case facts && may_have_pairs:  write_steps(&s, true, false, true)
+	case may_have_pairs:           write_steps(&s, false, false, true)
+	case facts:                    write_steps(&s, true, false, false)
+	case:                          write_steps(&s, false, false, false)
 	}
 	dropped := ops_write.tree_end(&w)
 	if w.err == nil { w.err = out.err }
@@ -207,7 +231,7 @@ drop_facts_mask :: #force_no_inline proc "contextless" (w: ^ops_write.Tree, fact
 }
 
 @(private = "file")
-write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
+write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PAIRS: bool) {
 	w, out, doc := s.w, s.out, s.doc
 	buf: [ops_write.NUMBER_ROOM]u8 = ---
 	name_scratch: [64]u8 = ---
@@ -263,13 +287,22 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 				if top.closing && !glued { begin_line(s, top.level, top.pretty) }
 				put_wrapped(out, "</", frame_name(top), ">")
 			}
-			when FACTS { if s.has_inline_comment && len(step.facts) != 0 { _ = write_misc(s, step.facts, {.Comment_Inline}, 0, false, false) } }
+			when FACTS {
+				if top.void && s.has_foot_misc && len(step.facts) != 0 { drop_facts_mask(w, step.facts, {.Comment_Foot, .Instruction_Foot}) }
+				if s.has_inline_comment && len(step.facts) != 0 { _ = write_misc(s, step.facts, {.Comment_Inline}, 0, false, false) }
+			}
 			s.foot_line, s.tail_elem = false, true
 			if top.name_owned { delete(top.name_str, s.allocator) }
 			continue
 		}
 
 		if s.stack_n == 0 {
+			if s.synth_doctype {
+				s.synth_doctype = false
+				begin_line(s, 0, s.pretty)
+				ops_write.put(out, transmute([]u8)string("<!DOCTYPE html>"))
+				s.tail_elem = false
+			}
 			when FACTS {
 				if len(step.facts) != 0 {
 					drop_facts_mask(w, step.facts, {.Attribute})
@@ -340,6 +373,13 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 			s.wrote, s.tail_elem = true, false
 			continue
 		}
+		when PAIRS {
+			if len(name_raw) > 0 && name_raw[0] == '@' && step.key != tape.NO_NODE && !is_cell && !parent.array {
+				// `@attr` members were dematerialized into the parent start tag by `collect_pairs`.
+				if parent.root { fail_node(w, step.node); return }
+				continue
+			}
+		}
 
 		name := name_raw
 		open_name: string
@@ -377,30 +417,98 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 			}
 		}
 
-		begin_line(s, level, parent.pretty && !parent.keeps)
-		when FACTS {
-			if len(step.facts) != 0 {
+		// Collect `@attr` pairs of an object element before its start tag; the lookahead
+		// uses the tree scratch, so `name` above is already copied out of it. Void elements
+		// always scan (their content check needs it); other elements take a cheap raw
+		// pre-check first so ordinary documents skip the decoded member scan.
+		when PAIRS {
+			void := !parent.in_foreign && is_void_name(name)
+			pair_name_mark := len(s.attr_names)
+			pair_mark := len(s.attr_pairs)
+			has_non_attr := false
+			if step.kind == .Open && (void || obj_might_have_at_pairs(s, step.node)) {
+				if !collect_pairs(s, step.node, &has_non_attr) {
+					if name_owned { delete(open_name, s.allocator) }
+					return
+				}
+			}
+			pairs := s.attr_pairs[pair_mark:]
+
+			begin_line(s, level, parent.pretty && !parent.keeps)
+			open_facts := false
+			when FACTS { open_facts = len(step.facts) != 0 }
+			if len(pairs) > 0 || open_facts {
 				put_wrapped(out, "<", name, "")
-				if !put_attributes(s, step.facts, elem_foreign) {
+				when FACTS {
+					if open_facts && !put_attributes(s, step.facts, elem_foreign) {
+						if name_owned { delete(open_name, s.allocator) }
+						fail_node(w, step.node)
+						return
+					}
+				}
+				if len(pairs) > 0 && !put_pairs(s, pairs, s.attr_names[:], step.facts, elem_foreign) {
 					if name_owned { delete(open_name, s.allocator) }
 					fail_node(w, step.node)
 					return
 				}
+				(^runtime.Raw_Dynamic_Array)(&s.attr_names).len = pair_name_mark
+				(^runtime.Raw_Dynamic_Array)(&s.attr_pairs).len = pair_mark
 				ops_write.put_byte(out, '>')
 			} else {
 				put_wrapped(out, "<", name, ">")
 			}
 		} else {
-			put_wrapped(out, "<", name, ">")
+			begin_line(s, level, parent.pretty && !parent.keeps)
+			open_facts := false
+			when FACTS { open_facts = len(step.facts) != 0 }
+			if open_facts {
+				put_wrapped(out, "<", name, "")
+				when FACTS {
+					if !put_attributes(s, step.facts, elem_foreign) {
+						if name_owned { delete(open_name, s.allocator) }
+						fail_node(w, step.node)
+						return
+					}
+				}
+				ops_write.put_byte(out, '>')
+			} else {
+				put_wrapped(out, "<", name, ">")
+			}
 		}
 		s.wrote, s.tail_elem = true, false
 
-		void := !parent.in_foreign && is_void_name(name)
 		if step.kind == .Open {
-			if void {
-				if name_owned { delete(open_name, s.allocator) }
-				fail_node(w, step.node)
-				return
+			when PAIRS {
+				if void {
+					// A void element spelled from an object (materialized `@attr` members) holds
+					// attributes only; any content member has no HTML spelling. Its `@` members
+					// are consumed by a marked frame whose close emits no end tag.
+					if has_non_attr {
+						if name_owned { delete(open_name, s.allocator) }
+						fail_node(w, step.node)
+						return
+					}
+					if !push_write_frame(s, Write_Frame{name = name_node, level = level, void = true}) {
+						if name_owned { delete(open_name, s.allocator) }
+						return
+					}
+					if name_owned { delete(open_name, s.allocator) }
+					continue
+				}
+			} else {
+				if !parent.in_foreign && is_void_name(name) {
+					if tape.child_count(doc, step.node, w.nodes[step.node]) != 0 {
+						if name_owned { delete(open_name, s.allocator) }
+						fail_node(w, step.node)
+						return
+					}
+					if !push_write_frame(s, Write_Frame{name = name_node, level = level, void = true}) {
+						if name_owned { delete(open_name, s.allocator) }
+						return
+					}
+					if name_owned { delete(open_name, s.allocator) }
+					continue
+				}
 			}
 			has_txt := false
 			if parent.pretty || (FACTS && (s.has_lead_misc || s.has_foot_misc)) {
@@ -442,8 +550,9 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 			continue
 		}
 
+		is_void := void when PAIRS else (!parent.in_foreign && is_void_name(name))
 		if w.nodes[step.node].kind != .Null {
-			if void {
+			if is_void {
 				if name_owned { delete(open_name, s.allocator) }
 				fail_node(w, step.node)
 				return
@@ -468,7 +577,7 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES: bool) {
 		} else if parent.ending == .Chain && is_last && name == "body" {
 			s.glued = true
 		}
-		if !void {
+		if !is_void {
 			when FACTS { if s.has_foot_misc && len(step.facts) != 0 { _ = write_misc(s, step.facts, {.Comment_Foot, .Instruction_Foot}, 0, false, false) } }
 			put_wrapped(out, "</", name, ">")
 		} else {
@@ -529,6 +638,100 @@ put_attributes :: #force_inline proc(s: ^Writing, facts: []tape.Fact, is_foreign
 		return true
 	}
 	return put_attributes_slow(s, facts, is_foreign)
+}
+
+// Whether object `obj` might hold `@name` members, by raw key bytes. Held documents and
+// decode-spelled keys (whose decoded form may differ from the raw span) report true so the
+// caller falls back to the decoded `collect_pairs` scan.
+@(private = "file")
+obj_might_have_at_pairs :: proc(s: ^Writing, obj: tape.Node_Index) -> bool #no_bounds_check {
+	doc := s.doc
+	if .Held in doc.flags { return true }
+	end := tape.node_after(doc, obj)
+	for k := obj + 1; k < end; {
+		kn := doc.nodes[k]
+		val := tape.node_after(doc, k)
+		if kn.n > 0 && !tape.is_text_key(kn) {
+			if kn.spelling & tape.SPELLING_DECODE != 0 { return true }
+			if kn.lo < u64(len(doc.src)) && doc.src[kn.lo] == '@' { return true }
+		}
+		k = tape.node_after(doc, val)
+	}
+	return false
+}
+
+// Collects the `@name` members of object `obj` into the writing pools, preserving source order.
+// Sets `has_non_attr` when any other member is present. The caller truncates both pools after the
+// start tag is written.
+@(private = "file")
+collect_pairs :: proc(s: ^Writing, obj: tape.Node_Index, has_non_attr: ^bool) -> bool #no_bounds_check {
+	w, doc := s.w, s.doc
+	start := len(s.attr_pairs)
+	end := tape.node_after(doc, obj)
+	for k := obj + 1; k < end; {
+		val := tape.node_after(doc, k)
+		name, tok := ops_write.text_of(w, k)
+		if !tok {
+			if w.err == nil { fail_node(w, k) }
+			return false
+		}
+		if len(name) == 0 || name[0] != '@' {
+			has_non_attr^ = true
+		} else {
+			aname := name[1:]
+			for prev in s.attr_pairs[start:] {
+				if string(s.attr_names[prev.name_lo:][:prev.name_n]) == aname {
+					fail_node(w, val)
+					return false
+				}
+			}
+			if u64(len(s.attr_names)) > u64(max(u32)) || u64(len(aname)) > u64(max(u32)) {
+				w.err = .Out_Of_Memory
+				return false
+			}
+			lo := len(s.attr_names)
+			if _, aerr := append(&s.attr_names, ..transmute([]u8)aname); aerr != nil { w.err = aerr; return false }
+			if _, aerr := append(&s.attr_pairs, Html_Pair{name_lo = u32(lo), name_n = u32(len(aname)), node = val}); aerr != nil { w.err = aerr; return false }
+		}
+		k = tape.node_after(doc, val)
+	}
+	return true
+}
+
+// Writes collected `@attr` pairs as attributes. A repeat of a fact attribute is refused, as are
+// non-scalar values (`.Null` spells an empty value, mirroring the XML writer).
+@(private = "file", cold)
+put_pairs :: #force_no_inline proc(s: ^Writing, pairs: []Html_Pair, names: []u8, facts: []tape.Fact, is_foreign: bool) -> bool #no_bounds_check {
+	out, doc, w := s.out, s.doc, s.w
+	buf: [ops_write.NUMBER_ROOM]u8 = ---
+	for p in pairs {
+		aname := string(names[p.name_lo:][:p.name_n])
+		valid_name := (s.html && !s.escape_attrs) || is_attr_name(aname, is_foreign)
+		if !valid_name { return false }
+		for &f in facts {
+			if f.kind != .Attribute { continue }
+			kt, _ := tape.attribute(doc, f)
+			name_buf: [64]u8 = ---
+			fname, fname_own, nst := tape.decode_text(doc, kt, name_buf[:], w.allocator)
+			if nst == .Out_Of_Memory { w.err = .Out_Of_Memory; return false }
+			dup := fname == aname
+			delete(fname_own, w.allocator)
+			if dup { return false }
+		}
+		ops_write.put_byte(out, ' ')
+		ops_write.put(out, transmute([]u8)aname)
+		ops_write.put(out, transmute([]u8)string(`="`))
+		#partial switch doc.nodes[p.node].kind {
+		case .Null:
+		case .String, .Plain, .Number, .True, .False:
+			text, ok := ops_write.scalar_text(w, p.node, &buf)
+			if !ok || !put_escaped_slow(out, text, 0, true, s.ascii) { return false }
+		case:
+			return false
+		}
+		ops_write.put_byte(out, '"')
+	}
+	return true
 }
 
 @(private = "file", cold)

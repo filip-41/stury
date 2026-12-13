@@ -81,6 +81,9 @@ finalize_shared_status :: proc(o: ^Options, sh: ^Shared_Query_State, osink: ^Out
 
 @(private)
 handle_shared_result :: proc(o: ^Options, sh: ^Shared_Query_State, res: engine.Exec_Result, file: string, src: []u8, sp: engine.Spec, stderr_w: io.Writer, alloc: runtime.Allocator) -> int {
+	if sh.osink != nil && sh.osink.output_exceeded {
+		return report_out_stream_error(sh.osink, stderr_w)
+	}
 	switch res.err {
 	case .None, .Stopped:
 		return finalize_shared_status(o, sh, sh.osink, stderr_w)
@@ -203,6 +206,33 @@ build_render_config :: proc(o: ^Options, allow_color: bool, stderr_w: io.Writer,
 	return cfg
 }
 
+// Upfront-known query input size for the output amplification cap: the stdin override's
+// length plus regular input file sizes. Streaming/pipe inputs start at 0 and grow the
+// limit via `out_stream_note_input` as records are consumed.
+@(private = "file")
+query_preloaded_input :: proc(o: ^Options, stdin_override: Maybe([]u8), alloc: runtime.Allocator) -> u64 {
+	total := u64(0)
+	if !o.null_input {
+		if ov, has_ov := stdin_override.?; has_ov {
+			total += u64(len(ov))
+		}
+	}
+	for p in o.files {
+		if p == "-" || p == "" {
+			continue
+		}
+		fi, ferr := os.stat(p, alloc)
+		if ferr != nil {
+			continue
+		}
+		if fi.type == .Regular && fi.size > 0 {
+			total += u64(fi.size)
+		}
+		os.file_info_delete(fi, alloc)
+	}
+	return total
+}
+
 run_query :: proc(
 	o: ^Options,
 	stdin_override: Maybe([]u8),
@@ -217,6 +247,11 @@ run_query :: proc(
 
 	real_osink: Out_Stream
 	out_stream_init(&real_osink, stdout_w, o.unbuffered, cfg.color, rctx_wrote_ptr(rctx))
+	// Query-output amplification cap (analogous to the `fmt` cap): a small deeply nested
+	// document must not produce unbounded pretty-printed stdout. The limit grows with
+	// input bytes noted as they are consumed (see `out_stream_note_input` call sites).
+	preloaded_input := query_preloaded_input(o, stdin_override, alloc)
+	out_stream_query_cap_init(&real_osink, o.budget.memory, preloaded_input)
 	stage_one_doc := cfg.one_doc && !o.follow
 	one_doc_guard: Locked_Allocator
 	one_doc_alloc := alloc
@@ -231,6 +266,7 @@ run_query :: proc(
 		init_cap := int(min(u64(256), o.budget.memory)) if o.budget.memory > 0 else 256
 		bytes.buffer_init_allocator(&one_doc_buf, 0, init_cap, one_doc_alloc)
 		out_stream_init(&one_doc_osink, bytes.buffer_to_stream(&one_doc_buf), false, cfg.color)
+		out_stream_query_cap_init(&one_doc_osink, o.budget.memory, preloaded_input)
 		one_doc_osink.budget_exceeded = &one_doc_guard.exceeded if o.budget.memory > 0 else nil
 		target_osink = &one_doc_osink
 	}
@@ -242,6 +278,10 @@ run_query :: proc(
 			if !out_stream_flush(&one_doc_osink) {
 				return report_out_stream_error(&one_doc_osink, stderr_w)
 			}
+			// The staging sink may have raised its limit from noted input bytes; mirror
+			// that on the real sink so the final copy is judged by the same limit.
+			real_osink.input_bytes, real_osink.input_preloaded = one_doc_osink.input_bytes, one_doc_osink.input_preloaded
+			real_osink.output_limit, real_osink.output_from_mem = one_doc_osink.output_limit, one_doc_osink.output_from_mem
 			if bytes.buffer_length(&one_doc_buf) > 0 && !out_stream_bytes(&real_osink, bytes.buffer_to_bytes(&one_doc_buf)) {
 				return report_out_stream_error(&real_osink, stderr_w)
 			}

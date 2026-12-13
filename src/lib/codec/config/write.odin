@@ -184,10 +184,17 @@ HEX_LOWER := "0123456789abcdef"
 
 // Writes `s` as a double-quoted string into `out` using SIMD bulk copies for clean ASCII runs.
 // When `ascii` is true, non-ASCII code points are escaped as `\uXXXX` (or UTF-16 surrogate pairs).
-// When `escape_hcl_templates` is true, `${` is escaped as `$${`, `%{` as `%%{`, and `\b`/`\f` use `\u0008`/`\u000c`
-// (strict HCL2 does not recognize `\b` or `\f`). Control byte `0x7F` (DEL) always escapes as `\u007f`.
+// When `escape_hcl_templates` is true, `\b`/`\f` use `\u0008`/`\u000c` (strict HCL2) and `${`/`%{`
+// are escaped as `$${`/`%%{`. Control byte `0x7F` (DEL) always escapes as `\u007f`.
 write_double_quoted :: proc(out: ^write.Out, s: string, ascii: bool, escape_hcl_templates := false) #no_bounds_check {
 	write.put_byte(out, '"')
+	write_double_quoted_body(out, s, ascii, escape_hcl_templates, escape_hcl_templates)
+	write.put_byte(out, '"')
+}
+
+// Writes the escaped interior of a double-quoted string (without surrounding quotes) into `out`.
+// When `hcl_ctrl` is true, `\b`/`\f` use `\u0008`/`\u000c` (HCL2); when `escape_hcl_templates` is true, `${`/`%{` double to `$${`/`%%{`.
+write_double_quoted_body :: proc(out: ^write.Out, s: string, ascii: bool, escape_hcl_templates := false, hcl_ctrl := false) #no_bounds_check {
 	raw := transmute([]u8)s
 	n := len(raw)
 	i := 0
@@ -238,83 +245,34 @@ write_double_quoted :: proc(out: ^write.Out, s: string, ascii: bool, escape_hcl_
 		case '\n': put_str(out, `\n`)
 		case '\r': put_str(out, `\r`)
 		case '\t': put_str(out, `\t`)
-		case '\b': put_str(out, `\u0008` if escape_hcl_templates else `\b`)
-		case '\f': put_str(out, `\u000c` if escape_hcl_templates else `\f`)
+		case '\b': put_str(out, `\u0008` if hcl_ctrl else `\b`)
+		case '\f': put_str(out, `\u000c` if hcl_ctrl else `\f`)
 		case:
 			esc := [6]u8{'\\', 'u', '0', '0', HEX_LOWER[b >> 4], HEX_LOWER[b & 0x0F]}
 			write.put(out, esc[:])
 		}
 		i += 1
 	}
-	write.put_byte(out, '"')
 }
 
-// Appends `s` as a double-quoted string into dynamic byte buffer `out` (used by editors without allocating `write.Out`).
+// Appends `s` as a double-quoted string into dynamic byte buffer `out` (cold editor path).
 append_double_quoted :: proc(out: ^[dynamic]u8, s: string, ascii: bool, escape_hcl_templates := false) -> runtime.Allocator_Error {
-	append(out, '"') or_return
-	raw := transmute([]u8)s
-	n := len(raw)
-	i := 0
-	for i < n {
-		run := clean_hcl_quoted_ascii(raw[i:]) if escape_hcl_templates else clean_quoted_ascii(raw[i:])
-		if run > 0 {
-			append(out, s[i : i + run]) or_return
-			i += run
-			if i >= n {
-				break
-			}
+	alloc := out.allocator if out.allocator.procedure != nil else context.allocator
+	tmp: write.Out
+	write.out_start(&tmp, alloc, {}, len(s) + 16) or_return
+	defer write.out_drop(&tmp)
+	write_double_quoted(&tmp, s, ascii, escape_hcl_templates)
+	if tmp.err != nil {
+		if aerr, ok := tmp.err.(runtime.Allocator_Error); ok {
+			return aerr
 		}
-		b := raw[i]
-		if b >= 0x80 {
-			if !ascii {
-				start := i
-				i += 1
-				for i < n && raw[i] >= 0x80 {
-					i += 1
-				}
-				append(out, s[start:i]) or_return
-				continue
-			}
-			r, rlen := utf8.decode_rune_in_string(s[i:])
-			if rlen <= 0 {
-				rlen = 1
-			}
-			esc_buf: [12]u8 = ---
-			append(out, ..unicode_escape_bytes(r, &esc_buf)) or_return
-			i += rlen
-			continue
-		}
-		if escape_hcl_templates && (b == '$' || b == '%') {
-			if i + 1 < n && raw[i + 1] == '{' {
-				append(out, b) or_return
-				append(out, b) or_return
-				append(out, '{') or_return
-				i += 2
-				continue
-			}
-			append(out, b) or_return
-			i += 1
-			continue
-		}
-		switch b {
-		case '"':  append(out, `\"`) or_return
-		case '\\': append(out, `\\`) or_return
-		case '\n': append(out, `\n`) or_return
-		case '\r': append(out, `\r`) or_return
-		case '\t': append(out, `\t`) or_return
-		case '\b': append(out, `\u0008` if escape_hcl_templates else `\b`) or_return
-		case '\f': append(out, `\u000c` if escape_hcl_templates else `\f`) or_return
-		case:
-			esc := [6]u8{'\\', 'u', '0', '0', HEX_LOWER[b >> 4], HEX_LOWER[b & 0x0F]}
-			append(out, ..esc[:]) or_return
-		}
-		i += 1
+		return .Out_Of_Memory
 	}
-	append(out, '"') or_return
+	append(out, ..tmp.buf[:tmp.cursor]) or_return
 	return nil
 }
 
-@(private = "file")
+// Formats rune `r` as `\uXXXX` (or UTF-16 surrogate pair `\uXXXX\uYYYY`) into `buf`.
 unicode_escape_bytes :: proc "contextless" (r: rune, buf: ^[12]u8) -> []u8 #no_bounds_check {
 	cp := u32(r)
 	if cp <= 0xFFFF {

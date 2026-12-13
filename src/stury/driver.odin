@@ -85,6 +85,9 @@ session_make_exec_opts :: proc(
 			eopts.workers.merge = session_worker_hook_merge
 		}
 		eopts.eval = session_eval_sql_doc
+		if plan != nil && plan.hints.column_agg.active {
+			eopts.agg_batch = session_agg_batch_sql
+		}
 		eopts.eval_each = session_eval_sql_each if has_each else nil
 		eopts.eval_each_ctx = worker if has_each else nil
 		eopts.pred_eval = session_eval_sql_pred if has_pred else nil

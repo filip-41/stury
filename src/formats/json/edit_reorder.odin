@@ -145,6 +145,19 @@ emit_json_reflow :: proc(cx: ^Json_Compose_Cx, h: Handle, n: ^edit.Edit_Node, ba
 	return nil
 }
 
+@(private = "file")
+json_item_has_line_inline_comment :: proc(cx: ^Json_Compose_Cx, it: Json_Item) -> bool {
+	for f in tape.facts_of(cx.doc, it.val_node) {
+		if f.kind != .Comment_Inline || f.n < 2 || f.lo + 1 >= u64(len(cx.src)) {
+			continue
+		}
+		if cx.src[f.lo] == '/' && cx.src[f.lo + 1] == '/' {
+			return true
+		}
+	}
+	return false
+}
+
 @(private)
 emit_json_reorder :: proc(cx: ^Json_Compose_Cx, base_c: tape.Node_Index, c_hi: u64, items: []Json_Item, order: []u32, ins_texts: [][]u8, layout: Json_Layout) -> (ok: bool, err: Edit_Error) {
 	n := len(items)
@@ -188,6 +201,14 @@ emit_json_reorder :: proc(cx: ^Json_Compose_Cx, base_c: tape.Node_Index, c_hi: u
 		if pos > 0 {
 			if layout.multiline {
 				append(&moves, edit.Move{text = ml_sep, written = true}) or_return
+			} else if k < n && items[k].head_lo < items[k].lo {
+				// A head comment after `, ` on one line reattaches to the preceding item as
+				// inline; starting the chunk on its own line keeps it this item's head comment.
+				edit.push_move_str(&moves, cx.eol if len(cx.eol) > 0 else "\n", cx.allocator) or_return
+			} else if pos > 0 && int(order[pos - 1]) < n && json_item_has_line_inline_comment(cx, items[int(order[pos - 1])]) {
+				// A moved item may end in a `//` comment; a space or comma after it would stay
+				// inside that comment and swallow the following item.
+				edit.push_move_str(&moves, cx.eol if len(cx.eol) > 0 else "\n", cx.allocator) or_return
 			} else {
 				edit.push_move_str(&moves, flow_after_comma, cx.allocator) or_return
 			}
@@ -225,6 +246,14 @@ emit_json_reorder :: proc(cx: ^Json_Compose_Cx, base_c: tape.Node_Index, c_hi: u
 	span_hi := item_hi[n - 1]
 	if tc := scan_for_comma(cx.src, span_hi, c_hi - 1, json5); tc >= 0 {
 		span_hi = u64(tc) + 1
+	}
+	if len(order) > 0 {
+		last := int(order[len(order) - 1])
+		if last < n && json_item_has_line_inline_comment(cx, items[last]) && span_hi < u64(len(cx.src)) && cx.src[span_hi] != '\n' && cx.src[span_hi] != '\r' {
+			// A trailing `//` chunk must end the line before the preserved suffix, or the
+			// closing bracket is inside the comment and the commit faults.
+			edit.push_move_str(&moves, cx.eol if len(cx.eol) > 0 else "\n", cx.allocator) or_return
+		}
 	}
 	edit.push_splice(cx.splices, item_lo[0], span_hi, base_node = base_c, moves = moves[:]) or_return
 	return true, nil

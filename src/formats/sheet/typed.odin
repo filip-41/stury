@@ -4,13 +4,12 @@ import "base:runtime"
 import "core:io"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
-import "stury:lib/ops/edit"
 import "stury:lib/ops/typed"
 import ops_write "stury:lib/ops/write"
 import schema_check "stury:lib/schema/check"
 
-// Schema validation (`check`), rewrite-only edit refusal (`commit`/`commit_document`),
-// and typed struct `unmarshal`/`marshal`/`marshal_to` over XLSX and ODS spreadsheets.
+// Schema validation (`check`), and typed struct `unmarshal`/`marshal`/`marshal_to`
+// over XLSX and ODS spreadsheets.
 
 @(private)
 TAG :: "sheet"
@@ -30,10 +29,10 @@ check :: proc(
 		return {valid = false, err = {kind = .Bad_Option, keyword = "spec"}}
 	}
 	read_opts := Options{dups = opts.dups, budget = opts.budget, scratch = opts.scratch}
-	if sheet_opts.sheet != "" || sheet_opts.no_header || sheet_opts.all_sheets {
+	if sheet_opts.sheet != "" || sheet_opts.no_header || sheet_opts.all_sheets || sheet_opts.header_row != 0 || sheet_opts.flags != {} || sheet_opts.selector != .Sheet {
 		read_opts.format = sheet_opts
 	}
-	doc, berr := build(src, spec, read_opts, allocator)
+	doc, berr := build_internal(src, spec, read_opts, allocator, attach_map = false)
 	if berr != nil {
 		_, is_ex := berr.(tape.Exceeded)
 		_, is_oom := berr.(runtime.Allocator_Error)
@@ -42,38 +41,6 @@ check :: proc(
 	}
 	defer tape.destroy(&doc)
 	return schema_check.check_document(&doc, plan, opts, sink, allocator)
-}
-
-@(private = "file")
-COMMIT_UNSUPPORTED_MSG :: "XLSX/ODS is a rewrite-only binary container format; lossless edit is unsupported"
-
-// Lossless byte-preserving edit is unsupported on ZIP-compressed spreadsheets; callers must rewrite via `write`.
-@(require_results)
-commit :: proc(
-	ov: ^edit.Overlay,
-	spec := Spec.Xlsx,
-	opts := edit.Options{},
-	allocator := context.allocator,
-) -> (edit.Commit_Result, edit.Error) {
-	_, _, _ = ov, opts, allocator
-	if spec > max(Spec) {
-		return {}, tape.Bad_Option{"spec"}
-	}
-	return {}, edit.refuse(.Unsupported, COMMIT_UNSUPPORTED_MSG)
-}
-
-@(require_results)
-commit_document :: proc(
-	ov: ^edit.Overlay,
-	spec := Spec.Xlsx,
-	opts := edit.Options{},
-	allocator := context.allocator,
-) -> (tape.Document, edit.Commit_Result, edit.Error) {
-	_, _, _ = ov, opts, allocator
-	if spec > max(Spec) {
-		return {}, {}, tape.Bad_Option{"spec"}
-	}
-	return {}, {}, edit.refuse(.Unsupported, COMMIT_UNSUPPORTED_MSG)
 }
 
 // Unmarshals an XLSX or ODS spreadsheet into an Odin target value (typically `[]Row_Struct` or `[dynamic]Row_Struct`).
@@ -134,7 +101,7 @@ unmarshal_spec :: proc(
 		ctx: ^runtime.Context,
 	) -> (u64, tape.Error, bool) {
 		context = ctx^
-		doc, berr := build(src, S, opts, a)
+		doc, berr := build_internal(src, S, opts, a, attach_map = false)
 		if berr != nil {
 			return 0, berr, false
 		}

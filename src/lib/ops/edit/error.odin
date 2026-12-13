@@ -19,6 +19,7 @@ Refusal_Group :: enum u8 {
 	Format_Impossible,
 	Layout_Conflict,
 	Alias_Unshare,
+	Formula_Protected,
 }
 
 Refusal_Kind :: enum u8 {
@@ -46,6 +47,8 @@ Refusal_Kind :: enum u8 {
 	Layout_Reflow_Needed,
 	// Group 3: Alias_Unshare (accepted under `Options.reflow = true`, or `Options.edit_anchors = true` for anchor definitions).
 	Alias_Edit_Requires_Reflow,
+	// Group 4: Formula_Protected (accepted under `Options.overwrite_formulas = true`).
+	Formula_Cell,
 }
 
 // Structured edit refusal with its detail message, optional source byte offset, optional base node, kind, and group.
@@ -79,6 +82,8 @@ refusal_group :: proc "contextless" (kind: Refusal_Kind) -> Refusal_Group {
 		return .Layout_Conflict
 	case .Alias_Edit_Requires_Reflow:
 		return .Alias_Unshare
+	case .Formula_Cell:
+		return .Formula_Protected
 	}
 	return .Format_Impossible
 }
@@ -110,6 +115,9 @@ Options :: struct {
 	// `<<: *alias` referencing it follows the change. Default behavior refuses edits on live-aliased anchors;
 	// `reflow` alone unshares them so aliases keep the original value.
 	edit_anchors: bool,
+	// Opt-in flag (`--overwrite-formulas`): allow overwriting spreadsheet formula cells (stripping `<f>` and
+	// writing a literal value). Shared-formula masters remain refused to prevent orphaning slave cells.
+	overwrite_formulas: bool,
 	// Use tabs instead of spaces when no neighbour shows indentation.
 	tab:     bool,
 	// When true, `commit_document` / `splice_document` marks the returned document `.Owns_Src`, takes ownership of

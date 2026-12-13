@@ -171,22 +171,22 @@ eval_value_scalar_leaf :: proc(h: ^Checker, l: ^rules.Leaf, v: rules.Value) -> (
 	switch x in v {
 	case nil, rules.Null:
 		if .Null not_in l.kinds { fails += {.Wrong_Kind} }
-		if l.has_enum && !rules.enum_has(l, .Null, "", h.scratch) { fails += {.Not_A_Member} }
+		if .Has_Enum in l.flags && !rules.enum_has(l, .Null, "", h.scratch) { fails += {.Not_A_Member} }
 	case bool:
 		if .Bool not_in l.kinds { fails += {.Wrong_Kind} }
-		if l.has_enum && !rules.enum_has(l, .True if x else .False, "", h.scratch) { fails += {.Not_A_Member} }
+		if .Has_Enum in l.flags && !rules.enum_has(l, .True if x else .False, "", h.scratch) { fails += {.Not_A_Member} }
 	case i64:
 		want_num, want_int := .Number in l.kinds, .Integer in l.kinds
 		if !want_num && !want_int {
 			fails += {.Wrong_Kind}
-			if l.has_enum {
+			if .Has_Enum in l.flags {
 				buf: [32]u8 = ---
 				txt := strconv.write_int(buf[:], x, 10)
 				if !rules.enum_has(l, .Number, txt, h.scratch) { fails += {.Not_A_Member} }
 			}
 			return
 		}
-		if l.fast {
+		if .Fast in l.flags {
 			if l.minimum.set && (x < l.minimum.int || (x == l.minimum.int && l.minimum.exclusive)) { fails += {.Below_Minimum} }
 			if l.maximum.set && (x > l.maximum.int || (x == l.maximum.int && l.maximum.exclusive)) { fails += {.Above_Maximum} }
 			return
@@ -194,12 +194,12 @@ eval_value_scalar_leaf :: proc(h: ^Checker, l: ^rules.Leaf, v: rules.Value) -> (
 		buf: [32]u8 = ---
 		txt := strconv.write_int(buf[:], x, 10)
 		fails += rules.judge_number(l, txt, x)
-		if l.has_enum && !rules.enum_has(l, .Number, txt, h.scratch) { fails += {.Not_A_Member} }
+		if .Has_Enum in l.flags && !rules.enum_has(l, .Number, txt, h.scratch) { fails += {.Not_A_Member} }
 	case u64:
 		want_num, want_int := .Number in l.kinds, .Integer in l.kinds
 		if !want_num && !want_int {
 			fails += {.Wrong_Kind}
-			if l.has_enum {
+			if .Has_Enum in l.flags {
 				buf: [32]u8 = ---
 				txt := strconv.write_uint(buf[:], x, 10)
 				if !rules.enum_has(l, .Number, txt, h.scratch) { fails += {.Not_A_Member} }
@@ -211,12 +211,12 @@ eval_value_scalar_leaf :: proc(h: ^Checker, l: ^rules.Leaf, v: rules.Value) -> (
 		buf: [32]u8 = ---
 		txt := strconv.write_uint(buf[:], x, 10)
 		fails += rules.judge_number(l, txt, small)
-		if l.has_enum && !rules.enum_has(l, .Number, txt, h.scratch) { fails += {.Not_A_Member} }
+		if .Has_Enum in l.flags && !rules.enum_has(l, .Number, txt, h.scratch) { fails += {.Not_A_Member} }
 	case f64:
 		want_num, want_int := .Number in l.kinds, .Integer in l.kinds
 		if !want_num && !want_int {
 			fails += {.Wrong_Kind}
-			if l.has_enum {
+			if .Has_Enum in l.flags {
 				if math.is_nan(x) || math.is_inf(x, 0) {
 					fails += {.Not_A_Member}
 				} else {
@@ -232,20 +232,20 @@ eval_value_scalar_leaf :: proc(h: ^Checker, l: ^rules.Leaf, v: rules.Value) -> (
 			if l.minimum.set && !math.is_inf(x, 1) { fails += {.Below_Minimum} }
 			if l.maximum.set && !math.is_inf(x, -1) { fails += {.Above_Maximum} }
 			if l.multiple_of.set { fails += {.Not_Multiple} }
-			if l.has_enum { fails += {.Not_A_Member} }
+			if .Has_Enum in l.flags { fails += {.Not_A_Member} }
 			return
 		}
 		buf: [64]u8 = ---
 		txt := strconv.write_float(buf[:], x, 'g', -1, 64, {})
-		is_int := !l.integer_spelled && rules.integral(rules.decimal_of(txt))
+		is_int := .Integer_Spelled not_in l.flags && rules.integral(rules.decimal_of(txt))
 		if !want_num && !is_int { fails += {.Wrong_Kind} }
 		fails += rules.judge_number(l, txt, nil)
-		if l.has_enum && !rules.enum_has(l, .Number, txt, h.scratch) { fails += {.Not_A_Member} }
+		if .Has_Enum in l.flags && !rules.enum_has(l, .Number, txt, h.scratch) { fails += {.Not_A_Member} }
 	case rules.Number_Text:
 		want_num, want_int := .Number in l.kinds, .Integer in l.kinds
 		if !want_num && !want_int {
 			fails += {.Wrong_Kind}
-			if l.has_enum {
+			if .Has_Enum in l.flags {
 				num_buf: [64]u8 = ---
 				txt, owned := x.text, false
 				if !rules.valid_decimal_text(txt) {
@@ -272,7 +272,7 @@ eval_value_scalar_leaf :: proc(h: ^Checker, l: ^rules.Leaf, v: rules.Value) -> (
 				if l.minimum.set { fails += {.Below_Minimum} }
 				if l.maximum.set { fails += {.Above_Maximum} }
 				if l.multiple_of.set { fails += {.Not_Multiple} }
-				if l.has_enum { fails += {.Not_A_Member} }
+				if .Has_Enum in l.flags { fails += {.Not_A_Member} }
 				return
 			}
 			txt, owned = nt, nown
@@ -290,11 +290,11 @@ eval_value_scalar_leaf :: proc(h: ^Checker, l: ^rules.Leaf, v: rules.Value) -> (
 				}
 			}
 		} else {
-			is_int = !l.integer_spelled && rules.integral(rules.decimal_of(txt))
+			is_int = .Integer_Spelled not_in l.flags && rules.integral(rules.decimal_of(txt))
 		}
 		if !want_num && !is_int { fails += {.Wrong_Kind} }
 		fails += rules.judge_number(l, txt, small)
-		if l.has_enum && !rules.enum_has(l, .Number, txt, h.scratch) { fails += {.Not_A_Member} }
+		if .Has_Enum in l.flags && !rules.enum_has(l, .Number, txt, h.scratch) { fails += {.Not_A_Member} }
 	case string:
 		if .String not_in l.kinds {
 			fails += {.Wrong_Kind}
@@ -303,14 +303,14 @@ eval_value_scalar_leaf :: proc(h: ^Checker, l: ^rules.Leaf, v: rules.Value) -> (
 			if !sok { return }
 			fails += sf
 		}
-		if l.has_enum && !rules.enum_has(l, .String, x, h.scratch) { fails += {.Not_A_Member} }
+		if .Has_Enum in l.flags && !rules.enum_has(l, .String, x, h.scratch) { fails += {.Not_A_Member} }
 	case rules.Bytes:
 		if .Bytes not_in l.kinds {
 			fails += {.Wrong_Kind}
 		} else {
 			fails += rules.judge_bytes(l, ([]u8)(x))
 		}
-		if l.has_enum && !rules.enum_has(l, .Bytes, string(([]u8)(x)), h.scratch) { fails += {.Not_A_Member} }
+		if .Has_Enum in l.flags && !rules.enum_has(l, .Bytes, string(([]u8)(x)), h.scratch) { fails += {.Not_A_Member} }
 	case []rules.Value, []rules.Member_Value, rules.Node_Ref:
 	}
 	return

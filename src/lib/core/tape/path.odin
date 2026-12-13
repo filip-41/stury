@@ -179,9 +179,10 @@ Node_Path_Seg :: struct {
 
 // Reusable buffer holding a reconstructed root-to-node structural path.
 Node_Path :: struct {
-	segs:      [dynamic]Node_Path_Seg,
-	text:      [dynamic]u8,
-	allocator: runtime.Allocator,
+	segs:              [dynamic]Node_Path_Seg,
+	text:              [dynamic]u8,
+	same_keys_grouped: bool, // repeated keys read as arrays (`.Group`), so a positional index selects one
+	allocator:         runtime.Allocator,
 }
 
 // Releases buffers owned by `p` and resets it to zero.
@@ -236,7 +237,7 @@ append_token_key_text :: proc(doc: ^Document, t: Token, text: ^[dynamic]u8, allo
 // Handles full and partial containers, tabular rows/tables, markup `#text` keys, and optional repeated-key sibling counts.
 // Returns `ok = false` when `target` is out of bounds or unreachable from `ROOT`.
 @(require_results)
-node_path :: proc(doc: ^Document, target: Node_Index, out: ^Node_Path, allocator := context.allocator, count_siblings := false) -> (ok: bool, err: runtime.Allocator_Error) {
+node_path :: proc(doc: ^Document, target: Node_Index, out: ^Node_Path, allocator := context.allocator, count_siblings := false, group_same_keys := false) -> (ok: bool, err: runtime.Allocator_Error) {
 	if out == nil {
 		return false, nil
 	}
@@ -248,6 +249,7 @@ node_path :: proc(doc: ^Document, target: Node_Index, out: ^Node_Path, allocator
 	}
 	clear(&out.segs)
 	clear(&out.text)
+	out.same_keys_grouped = group_same_keys
 	if doc == nil || uint(target) >= uint(len(doc.nodes)) {
 		return false, nil
 	}

@@ -461,6 +461,33 @@ inspect_sheet_json :: proc(
 	jb_u64(b, u64(len(src))) or_return
 	jb_key(b, &first, "date_1904") or_return
 	jb_bool(b, info.date_1904) or_return
+	jb_key(b, &first, "has_macros") or_return
+	jb_bool(b, info.has_macros) or_return
+	jb_key(b, &first, "has_calc_chain") or_return
+	jb_bool(b, info.has_calc_chain) or_return
+	jb_key(b, &first, "pivot_cache_count") or_return
+	jb_i64(b, i64(info.pivot_cache_count)) or_return
+	jb_key(b, &first, "full_calc_on_load") or_return
+	jb_bool(b, info.full_calc_on_load) or_return
+	if len(info.defined_names) > 0 {
+		jb_key(b, &first, "defined_names") or_return
+		jb_byte(b, '[') or_return
+		for dn, di in info.defined_names {
+			if di > 0 { jb_byte(b, ',') or_return }
+			jb_byte(b, '{') or_return
+			df := true
+			jb_key(b, &df, "name") or_return
+			jb_json_string(b, dn.name) or_return
+			jb_key(b, &df, "value") or_return
+			jb_json_string(b, dn.value) or_return
+			if dn.local_sheet_id >= 0 {
+				jb_key(b, &df, "local_sheet_id") or_return
+				jb_i64(b, i64(dn.local_sheet_id)) or_return
+			}
+			jb_byte(b, '}') or_return
+		}
+		jb_byte(b, ']') or_return
+	}
 
 	jb_key(b, &first, "sheets") or_return
 	jb_byte(b, '[') or_return
@@ -480,6 +507,10 @@ inspect_sheet_json :: proc(
 		jb_i64(b, i64(sh.row_count)) or_return
 		jb_key(b, &sf, "col_count") or_return
 		jb_i64(b, i64(sh.col_count)) or_return
+		jb_key(b, &sf, "hidden_row_count") or_return
+		jb_i64(b, i64(sh.hidden_row_count)) or_return
+		jb_key(b, &sf, "hidden_col_count") or_return
+		jb_i64(b, i64(sh.hidden_col_count)) or_return
 		jb_key(b, &sf, "headers") or_return
 		jb_byte(b, '[') or_return
 		for h, hi in sh.headers {
@@ -491,6 +522,50 @@ inspect_sheet_json :: proc(
 		jb_bool(b, sh.has_formulas) or_return
 		jb_key(b, &sf, "missing_cached_formulas") or_return
 		jb_i64(b, i64(sh.missing_cached_formulas)) or_return
+		jb_key(b, &sf, "error_cell_count") or_return
+		jb_i64(b, i64(sh.error_cell_count)) or_return
+		jb_key(b, &sf, "merge_count") or_return
+		jb_i64(b, i64(sh.merge_count)) or_return
+		jb_key(b, &sf, "comment_count") or_return
+		jb_i64(b, i64(sh.comment_count)) or_return
+		jb_key(b, &sf, "data_validation_count") or_return
+		jb_i64(b, i64(sh.data_validation_count)) or_return
+		jb_key(b, &sf, "has_auto_filter") or_return
+		jb_bool(b, sh.has_auto_filter) or_return
+		if len(sh.auto_filter_ref) > 0 {
+			jb_key(b, &sf, "auto_filter_ref") or_return
+			jb_json_string(b, sh.auto_filter_ref) or_return
+		}
+		if len(sh.tables) > 0 {
+			jb_key(b, &sf, "tables") or_return
+			jb_byte(b, '[') or_return
+			for tbl, ti in sh.tables {
+				if ti > 0 { jb_byte(b, ',') or_return }
+				jb_byte(b, '{') or_return
+				tf := true
+				jb_key(b, &tf, "name") or_return
+				jb_json_string(b, tbl.name) or_return
+				if len(tbl.display_name) > 0 && tbl.display_name != tbl.name {
+					jb_key(b, &tf, "display_name") or_return
+					jb_json_string(b, tbl.display_name) or_return
+				}
+				jb_key(b, &tf, "ref") or_return
+				jb_json_string(b, tbl.ref) or_return
+				jb_key(b, &tf, "header_row_count") or_return
+				jb_i64(b, i64(tbl.header_row_count)) or_return
+				jb_key(b, &tf, "totals_row_count") or_return
+				jb_i64(b, i64(tbl.totals_row_count)) or_return
+				jb_key(b, &tf, "columns") or_return
+				jb_byte(b, '[') or_return
+				for col_s, ci in tbl.columns {
+					if ci > 0 { jb_byte(b, ',') or_return }
+					jb_json_string(b, col_s) or_return
+				}
+				jb_byte(b, ']') or_return
+				jb_byte(b, '}') or_return
+			}
+			jb_byte(b, ']') or_return
+		}
 		jb_byte(b, '}') or_return
 	}
 	jb_byte(b, ']') or_return

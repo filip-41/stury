@@ -48,6 +48,7 @@ flag_value_hint :: proc "contextless" (f: Comp_Flag) -> string {
 		case "key":        return "<[path=]k>"
 		case "package":    return "<name>"
 		case "root":       return "<name>"
+		case "xml-mixed":  return "<reject|allow>"
 		case "xpath-ns":   return "<p=uri>"
 		case "edit-docs":  return "<spec>"
 		case "no-format":  return "<fmt,...>"
@@ -189,18 +190,18 @@ root_flag_group :: proc "contextless" (f: Comp_Flag) -> Root_Help_Group {
 	     "glob", "files-from", "no-ignore",
 	     "xml-arrays", "with-attrs", "xinclude", "xinclude-base",
 	     "yaml-schema", "delimiter", "comment", "no-header",
-	     "sheet", "all-sheets", "infer":
+	     "sheet", "all-sheets", "header-row", "skip-hidden-sheets", "skip-hidden-rows", "skip-hidden-cols", "infer":
 		return .Input
 	case "encoding-lossy", "non-finite", "unread-entities", "ragged", "lazy-quotes":
 		return .Tolerances
 	case "to", "compact-output", "indent", "tab", "sort-keys", "ascii-output",
 	     "color-output", "monochrome-output", "raw-output", "join-output",
 	     "raw-output0", "unbuffered",
-	     "compress", "compress-level", "root", "facts",
+	     "compress", "compress-level", "root", "xml-mixed", "facts",
 	     "out-delimiter", "out-comment", "out-no-header", "crlf", "grow-header":
 		return .Output
 	case "from-file", "library-path", "arg", "argjson", "rawfile", "slurpfile",
-	     "with", "args", "jsonargs", "jsonpath", "sql", "permissive",
+	     "with", "args", "jsonargs", "jsonpath", "sql", "null-missing-columns",
 	     "xpath", "xpath-ns", "css", "exit-status", "stream", "stream-errors",
 	     "follow", "repl", "sample", "each", "no-filename", "where", "path-out",
 	     "explain", "explain-analyze", "no-file-refs", "seed":
@@ -210,9 +211,9 @@ root_flag_group :: proc "contextless" (f: Comp_Flag) -> Root_Help_Group {
 		return .Budgets
 	case "schema", "schema-ref", "schema-draft", "format-assert", "no-format", "config", "no-config",
 	     "report", "redact", "baseline", "update-baseline", "no-baseline", "baseline-root",
-	     "max-errors", "old-schema", "new-schema", "explain-config":
+	     "max-errors", "old-schema", "new-schema", "table", "explain-config":
 		return .Checks_CI
-	case "in-place", "recursive", "yes", "check", "diff", "range", "reflow", "edit-anchors", "edit-docs",
+	case "in-place", "recursive", "yes", "check", "diff", "range", "reflow", "edit-anchors", "overwrite-formulas", "edit-docs",
 	     "patch", "merge-patch", "emit-patch", "emit-merge-patch", "json",
 	     "set", "position", "key", "shape", "compat", "ranges", "filter",
 	     "count", "invalid", "comments", "package":
@@ -311,7 +312,7 @@ topic_flag_relevant :: proc "contextless" (topic: Help_Topic, long: string) -> b
 		}
 	case .Xml:
 		switch long {
-		case "xml-arrays", "with-attrs", "xinclude", "xinclude-base", "unread-entities", "infer", "root", "encoding-lossy", "compact-output", "indent", "tab", "sort-keys", "ascii-output", "facts", "where", "path-out":
+		case "xml-arrays", "with-attrs", "xinclude", "xinclude-base", "unread-entities", "infer", "root", "xml-mixed", "encoding-lossy", "compact-output", "indent", "tab", "sort-keys", "ascii-output", "facts", "where", "path-out":
 			return true
 		}
 	case .Html:
@@ -331,7 +332,7 @@ topic_flag_relevant :: proc "contextless" (topic: Help_Topic, long: string) -> b
 		}
 	case .Sheet:
 		switch long {
-		case "sheet", "all-sheets", "no-header", "out-no-header":
+		case "sheet", "all-sheets", "header-row", "skip-hidden-sheets", "skip-hidden-rows", "skip-hidden-cols", "no-header", "out-no-header":
 			return true
 		}
 	case .None, .Sql, .Jsonpath, .Xpath, .Css:
@@ -618,7 +619,7 @@ Tables & bindings:
   --with NAME=PATH  Bind a named table for JOINs and CTEs
 
 Key options:
-  --permissive      Treat unknown column names as NULL instead of an error
+  --null-missing-columns  Treat missing SQL columns as NULL instead of an error
   --infer           Infer numeric/boolean/null types in CSV/TSV/XML/HTML
   --to <fmt>        Output as json, ndjson, csv, tsv, table, markdown, parquet
   --where           Annotate each row with source location (record fallback)

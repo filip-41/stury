@@ -20,6 +20,8 @@ Run_Ctx :: struct {
 	fast_exit:           bool,
 	stdout_wrote:        bool,
 	repl_input_override: Maybe([]u8),
+	// Test-only sink-kind injection (see `Out_Stream.force_regular_file`).
+	force_regular_stdout: bool,
 }
 
 @(private)
@@ -33,6 +35,11 @@ rctx_wrote_ptr :: #force_inline proc "contextless" (rctx: ^Run_Ctx) -> ^bool {
 }
 
 @(private)
+rctx_force_regular :: #force_inline proc "contextless" (rctx: ^Run_Ctx) -> bool {
+	return rctx != nil && rctx.force_regular_stdout
+}
+
+@(private)
 auto_pool_workers :: proc(opts_threads: int, input_bytes: i64) -> int {
 	if opts_threads > 0 || input_bytes <= 0 || input_bytes >= 24 << 20 {
 		return opts_threads
@@ -43,6 +50,54 @@ auto_pool_workers :: proc(opts_threads: int, input_bytes: i64) -> int {
 	}
 	want := int(input_bytes / (1 << 20)) + 3
 	return clamp(want, 2, cores)
+}
+
+@(private = "file")
+same_file_path :: proc(a, b: string, alloc: runtime.Allocator) -> bool {
+	if a == "" || b == "" { return false }
+	if ida, idb := follow_path_identity(a, alloc), follow_path_identity(b, alloc); ida.valid && idb.valid {
+		return ida.dev == idb.dev && ida.ino == idb.ino
+	}
+	paths_equal :: proc(x, y: string) -> bool {
+		when ODIN_OS == .Windows {
+			return strings.equal_fold(x, y)
+		} else {
+			return x == y
+		}
+	}
+	ca, oka := canonical_path_of(a, alloc)
+	cb, okb := canonical_path_of(b, alloc)
+	if oka && okb {
+		defer delete(ca, alloc)
+		defer delete(cb, alloc)
+		return paths_equal(ca, cb)
+	}
+	if oka { delete(ca, alloc) }
+	if okb { delete(cb, alloc) }
+	aa, ea := os.get_absolute_path(a, alloc)
+	bb, eb := os.get_absolute_path(b, alloc)
+	if ea == nil && eb == nil {
+		defer delete(aa, alloc)
+		defer delete(bb, alloc)
+		return paths_equal(aa, bb)
+	}
+	if ea == nil { delete(aa, alloc) }
+	if eb == nil { delete(bb, alloc) }
+	return paths_equal(a, b)
+}
+
+// An auxiliary output (`--quarantine`, `--plan-out`) must never point at an input:
+// the output is opened before the input is read, so a same-path typo destroys the source.
+@(private = "file")
+auxiliary_output_conflict :: proc(o: ^Options, path, flag: string, alloc: runtime.Allocator) -> string {
+	if path == "" || path == "-" || path == "/dev/stdout" || path == "/dev/stderr" { return "" }
+	for p in o.files {
+		if p == "-" { continue }
+		if same_file_path(p, path, alloc) {
+			return fmt.aprintf("%s would overwrite input file %s", flag, p, allocator = alloc)
+		}
+	}
+	return ""
 }
 
 @(private = "file")
@@ -316,6 +371,13 @@ run_with_options :: proc(
 			}
 		}
 	}
+	for aux in ([?]struct{path, flag: string}{{eff.quarantine, "--quarantine"}, {eff.plan_out, "--plan-out"}}) {
+		if msg := auxiliary_output_conflict(&eff, aux.path, aux.flag, alloc); msg != "" {
+			fmt.wprintf(stderr_w, "stury: error: %s\n", msg)
+			delete(msg, alloc)
+			return EXIT_USAGE
+		}
+	}
 
 	pool: host.Pool
 	pool_ready := false
@@ -400,6 +462,7 @@ run_cli :: proc(
 	env_config: Maybe(string) = nil,
 	stderr_is_tty := false,
 	repl_input_override: Maybe([]u8) = nil,
+	force_regular_stdout := false,
 ) -> int {
 	opts, perr := parse_args(args, alloc)
 	defer options_destroy(&opts)
@@ -411,8 +474,9 @@ run_cli :: proc(
 	stdin_kind := Stdin_Kind.Tty if stdin_is_tty else (Stdin_Kind.Null if stdin_is_null else Stdin_Kind.Stream)
 	rctx: Run_Ctx
 	rctx_ptr: ^Run_Ctx = nil
-	if repl_input_override != nil {
+	if repl_input_override != nil || force_regular_stdout {
 		rctx.repl_input_override = repl_input_override
+		rctx.force_regular_stdout = force_regular_stdout
 		rctx_ptr = &rctx
 	}
 	return run_with_options(&opts, stdin_override, stdout_w, stderr_w, stdout_is_tty, stdin_kind, discover_config, alloc, rctx_ptr, config_cwd, env_config, stderr_is_tty)

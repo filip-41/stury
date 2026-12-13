@@ -230,8 +230,10 @@ stream_seq_chunk_boundary_and_error_modes :: proc(t: ^testing.T) {
 	testing.expect_value(t, rs_bad.code, 2)
 	testing.expect_value(t, rs_bad.stdout, "")
 
+	// The abandoned (non-RS) text yields only an error event and no valid
+	// stream event, so the `--stream-errors` all-corrupt contract exits 5.
 	rse := invoke({"--seq", "--stream-errors", "-c", ".", nd_file}); defer run_out_destroy(&rse)
-	testing.expect_value(t, rse.code, 0)
+	testing.expect_value(t, rse.code, 5)
 	testing.expect(t, strings.contains(rse.stdout, "Unfinished abandoned text"), rse.stdout)
 
 	// `--seq` rejects non-JSON `--to` formats at argument validation time (exit 2), while allowing `--to json` / `--to json-seq`.
@@ -252,6 +254,100 @@ stream_seq_chunk_boundary_and_error_modes :: proc(t: ^testing.T) {
 	r_jseq := invoke_str({"--seq", "--to", "json-seq", "-c", "."}, "\x1e{\"a\":1}\n"); defer run_out_destroy(&r_jseq)
 	testing.expect_value(t, r_jseq.code, 0)
 	testing.expect_value(t, r_jseq.stdout, "\x1e{\"a\":1}\n")
+}
+
+@(test)
+seq_prefix_recovery_stdin_file :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// 1. Good record + abandoned text in the same RS span: the good record is emitted and the bad
+	// tail reported (exit 0), identically for stdin override (records), a real stdin pipe
+	// (delimited spans), and a file.
+	good_bad := "\x1e{\"a\":1}\nnot a record\n"
+	r_str := invoke_str({"--seq", "-c", "."}, good_bad); defer run_out_destroy(&r_str)
+	testing.expect_value(t, r_str.code, 0)
+	testing.expect_value(t, r_str.stdout, "\x1e{\"a\":1}\n")
+	testing.expect(t, strings.contains(r_str.stderr, "ignoring parse error"), r_str.stderr)
+
+	r_pipe := invoke_pipe_stdin(t, {"--seq", "-c", "."}, transmute([]u8)string(good_bad)); defer run_out_destroy(&r_pipe)
+	testing.expect_value(t, r_pipe.code, 0)
+	testing.expect_value(t, r_pipe.stdout, "\x1e{\"a\":1}\n")
+	testing.expect(t, strings.contains(r_pipe.stderr, "ignoring parse error"), r_pipe.stderr)
+	testing.expect(t, strings.contains(r_pipe.stderr, "Invalid literal"), r_pipe.stderr)
+	testing.expect(t, strings.contains(r_pipe.stderr, "<stdin>:2:"), r_pipe.stderr)
+
+	good_bad_file := write_tmp_file(t, dir, "good-bad.seq", transmute([]u8)string(good_bad)); defer delete(good_bad_file)
+	r_file := invoke({"--seq", "-c", ".", good_bad_file}); defer run_out_destroy(&r_file)
+	testing.expect_value(t, r_file.code, 0)
+	testing.expect_value(t, r_file.stdout, "\x1e{\"a\":1}\n")
+	testing.expect(t, strings.contains(r_file.stderr, "ignoring parse error"), r_file.stderr)
+
+	// The good tail after a following RS is still reached.
+	r_next := invoke_str({"--seq", "-c", "."}, "\x1e{\"a\":1}\nnot a record\n\x1e{\"b\":2}\n"); defer run_out_destroy(&r_next)
+	testing.expect_value(t, r_next.code, 0)
+	testing.expect_value(t, r_next.stdout, "\x1e{\"a\":1}\n\x1e{\"b\":2}\n")
+
+	// `--skip-bad` still counts the bad tail as one bad record (exit 5) while emitting the prefix.
+	r_skip := invoke_pipe_stdin(t, {"--seq", "--skip-bad", "-c", "."}, transmute([]u8)string(good_bad)); defer run_out_destroy(&r_skip)
+	testing.expect_value(t, r_skip.code, 5)
+	testing.expect_value(t, r_skip.stdout, "\x1e{\"a\":1}\n")
+	testing.expect(t, strings.contains(r_skip.stderr, "1 bad record skipped"), r_skip.stderr)
+
+	// 2. Multiple complete values with no RS between them are each emitted, with no error.
+	for src_case in ([]string{"\x1e{\"a\":1}{\"b\":2}\n", "\x1e{\"a\":1} {\"b\":2}\n"}) {
+		r_multi_str := invoke_str({"--seq", "-c", "."}, src_case); defer run_out_destroy(&r_multi_str)
+		testing.expect_value(t, r_multi_str.code, 0)
+		testing.expect_value(t, r_multi_str.stdout, "\x1e{\"a\":1}\n\x1e{\"b\":2}\n")
+		testing.expect_value(t, r_multi_str.stderr, "")
+
+		r_multi_pipe := invoke_pipe_stdin(t, {"--seq", "-c", "."}, transmute([]u8)string(src_case)); defer run_out_destroy(&r_multi_pipe)
+		testing.expect_value(t, r_multi_pipe.code, 0)
+		testing.expect_value(t, r_multi_pipe.stdout, "\x1e{\"a\":1}\n\x1e{\"b\":2}\n")
+		testing.expect_value(t, r_multi_pipe.stderr, "")
+	}
+	r_nums := invoke_str({"--seq", "-c", "."}, "\x1e1 2\n"); defer run_out_destroy(&r_nums)
+	testing.expect_value(t, r_nums.code, 0)
+	testing.expect_value(t, r_nums.stdout, "\x1e1\n\x1e2\n")
+	r_nums_pipe := invoke_pipe_stdin(t, {"--seq", "-c", "."}, transmute([]u8)string("\x1e1 2\n")); defer run_out_destroy(&r_nums_pipe)
+	testing.expect_value(t, r_nums_pipe.code, 0)
+	testing.expect_value(t, r_nums_pipe.stdout, "\x1e1\n\x1e2\n")
+
+	// Maximal-munch scalars are not split into two values.
+	r_tf := invoke_str({"--seq", "-c", "."}, "\x1etruefalse\n"); defer run_out_destroy(&r_tf)
+	testing.expect_value(t, r_tf.code, 0)
+	testing.expect_value(t, r_tf.stdout, "")
+
+	// 3. Truncated final record: earlier records are emitted, the truncated tail is reported.
+	for trunc_case in ([]string{"\x1e{\"a\":1}\n\x1e{\"b\":", "\x1e{\"a\":1} {\"b\":"}) {
+		r_trunc_str := invoke_str({"--seq", "-c", "."}, trunc_case); defer run_out_destroy(&r_trunc_str)
+		testing.expect_value(t, r_trunc_str.code, 0)
+		testing.expect_value(t, r_trunc_str.stdout, "\x1e{\"a\":1}\n")
+		testing.expect(t, strings.contains(r_trunc_str.stderr, "ignoring parse error"), r_trunc_str.stderr)
+
+		r_trunc_pipe := invoke_pipe_stdin(t, {"--seq", "-c", "."}, transmute([]u8)string(trunc_case)); defer run_out_destroy(&r_trunc_pipe)
+		testing.expect_value(t, r_trunc_pipe.code, 0)
+		testing.expect_value(t, r_trunc_pipe.stdout, "\x1e{\"a\":1}\n")
+	}
+	trunc_file := write_tmp_file(t, dir, "trunc.seq", transmute([]u8)string("\x1e{\"a\":1}\n\x1e{\"b\":")); defer delete(trunc_file)
+	r_trunc_file := invoke({"--seq", "-c", ".", trunc_file}); defer run_out_destroy(&r_trunc_file)
+	testing.expect_value(t, r_trunc_file.code, 0)
+	testing.expect_value(t, r_trunc_file.stdout, "\x1e{\"a\":1}\n")
+
+	// 4. Normal multi-record `--seq` is unchanged, and the phantom `--stream` fix holds: a
+	// container cut at EOF fabricates no leaf event for its unfinished final value.
+	r_ok := invoke_str({"--seq", "-c", "."}, "\x1e{\"a\":1}\n\x1e{\"b\":2}\n"); defer run_out_destroy(&r_ok)
+	testing.expect_value(t, r_ok.code, 0)
+	testing.expect_value(t, r_ok.stdout, "\x1e{\"a\":1}\n\x1e{\"b\":2}\n")
+	testing.expect_value(t, r_ok.stderr, "")
+
+	r_phantom := invoke_str({"--seq", "--stream", "-c", "."}, "\x1e{\"a\":1"); defer run_out_destroy(&r_phantom)
+	testing.expect_value(t, r_phantom.code, 0)
+	testing.expect_value(t, r_phantom.stdout, "")
+
+	r_phantom2 := invoke_str({"--stream", "-c", "."}, "{\"a\":1"); defer run_out_destroy(&r_phantom2)
+	testing.expect_value(t, r_phantom2.code, 5)
+	testing.expect_value(t, r_phantom2.stdout, "")
 }
 
 @(test)
@@ -570,4 +666,76 @@ stream_dups_refuse_and_stream_errors :: proc(t: ^testing.T) {
 	testing.expect_value(t, r3.code, 0)
 	testing.expect(t, strings.contains(r3.stdout, "Duplicate key"), r3.stdout)
 	testing.expect(t, strings.contains(r3.stdout, `[["b"],3]`), r3.stdout)
+}
+
+@(test)
+stream_errors_all_corrupt_exit_status :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. All-corrupt input emits only error events and exits 5 (standalone
+	// `--stream-errors` implies `--stream` on non-framed input).
+	for args in ([2][]string{
+		{"--stream-errors", "-c", "."},
+		{"--stream", "--stream-errors", "-c", "."},
+	}) {
+		r := invoke_str(args, "x"); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 5)
+		testing.expect(t, strings.contains(r.stdout, "Invalid numeric literal"), r.stdout)
+	}
+
+	// 2. Slurped all-corrupt input also exits 5.
+	rslurp := invoke_str({"--stream-errors", "-s", "-c", "."}, "x"); defer run_out_destroy(&rslurp)
+	testing.expect_value(t, rslurp.code, 5)
+	testing.expect(t, strings.contains(rslurp.stdout, "Invalid numeric literal"), rslurp.stdout)
+
+	// 3. Mixed valid + error input keeps the jq-compatible exit 0.
+	rmix := invoke_str({"--stream-errors", "-c", "."}, "[1,x]"); defer run_out_destroy(&rmix)
+	testing.expect_value(t, rmix.code, 0)
+	testing.expect(t, strings.contains(rmix.stdout, `[[0],1]`), rmix.stdout)
+	testing.expect(t, strings.contains(rmix.stdout, "Invalid numeric literal"), rmix.stdout)
+
+	// 4. Empty input is not an error.
+	rempty := invoke_str({"--stream-errors", "-c", "."}, ""); defer run_out_destroy(&rempty)
+	testing.expect_value(t, rempty.code, 0)
+	testing.expect_value(t, rempty.stdout, "")
+
+	// 5. Single-document YAML with only a duplicate-key error exits 5.
+	ryaml := invoke_str({"--from", "yaml", "--stream-errors", "--dups", "refuse", "-c", "."}, "a: 1\na: 2\n"); defer run_out_destroy(&ryaml)
+	testing.expect_value(t, ryaml.code, 5)
+	testing.expect(t, strings.contains(ryaml.stdout, "Duplicate key"), ryaml.stdout)
+
+	// 6. Standalone `--stream-errors --skip-bad` on framed NDJSON keeps its
+	// exit-5-on-any-bad-record in-band contract.
+	rnd := invoke_str({"--from", "ndjson", "--stream-errors", "-c", "."}, "{\"a\":1}\nxx\n{\"a\":2}\n"); defer run_out_destroy(&rnd)
+	testing.expect_value(t, rnd.code, 5)
+	testing.expect(t, strings.contains(rnd.stdout, "\"record\":2"), rnd.stdout)
+
+	// 7. `--stream --stream-errors --skip-bad` remains a usage conflict.
+	rconf := invoke_str({"--stream", "--stream-errors", "--skip-bad", "-c", "."}, "x"); defer run_out_destroy(&rconf)
+	testing.expect_value(t, rconf.code, 2)
+	testing.expect(t, strings.contains(rconf.stderr, "cannot be combined with --skip-bad"), rconf.stderr)
+
+	// 8. `--seq --stream-errors` with a valid record before abandoned text
+	// keeps exit 0 (at least one valid stream event was seen).
+	rseq := invoke_str({"--seq", "--stream-errors", "-c", "."}, "\x1e{\"a\":1}\n{\"a\":2}\n"); defer run_out_destroy(&rseq)
+	testing.expect_value(t, rseq.code, 0)
+	testing.expect(t, strings.contains(rseq.stdout, `[["a"],1]`), rseq.stdout)
+}
+
+@(test)
+cli_seq_pipe_prefix_recovery_tail_offset_and_rec_no :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Record 1 has a valid leading value `{"a":1}` followed by a malformed tail `{bad` on line 2,
+	// followed by a second clean RS record `{"a":2}`. Prefix recovery with `--skip-bad --stream-errors`
+	// must emit `1`, report the tail fault at line 2 (not line 1) with record=2, and then emit `2`.
+	in_bytes := transmute([]u8)string("\x1e{\"a\":1}\n{bad\x1e{\"a\":2}\n")
+	r := invoke_pipe_stdin_async(t, {"--seq", "--skip-bad", "--stream-errors", "-c", ".a"}, in_bytes)
+	defer run_out_destroy(&r)
+	testing.expect_value(t, r.code, 5)
+	testing.expect(t, strings.contains(r.stdout, "\x1e1\n"), r.stdout)
+	testing.expect(t, strings.contains(r.stdout, "\x1e2\n"), r.stdout)
+	testing.expect(t, strings.contains(r.stdout, `"record":2`), r.stdout)
+	testing.expect(t, strings.contains(r.stdout, `<stdin>:2:`), r.stdout)
+	testing.expect(t, strings.contains(r.stderr, `<stdin>:2:`), r.stderr)
 }

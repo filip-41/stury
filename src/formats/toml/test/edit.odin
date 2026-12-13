@@ -3,6 +3,7 @@ package toml_tests
 import "base:runtime"
 import "core:strings"
 import "core:testing"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 import "stury:testkit"
@@ -1958,4 +1959,113 @@ toml_edit_comment_fact_parity :: proc(t: ^testing.T) {
 		defer edit.destroy_commit_result(&res)
 		testing.expect_value(t, string(res.bytes), "# keep top\na = 1 # keep a\n\nb = 2\n")
 	}
+}
+
+@(test)
+toml_edit_keeps_integral_floats_float :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+	src := transmute([]u8)string("f = 1.5\ng = 1.5\ni = 1\n")
+
+	doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+	testing.expect_value(t, err, nil)
+	defer tape.destroy_document(&doc)
+
+	ov: toml.Overlay
+	testing.expect_value(t, toml.edit_init(&ov, &doc, alloc), nil)
+	defer toml.edit_destroy(&ov)
+
+	// jq normalizes `2.0` and `2.5e3` to integers before the edit value is built.
+	_, e1 := edit.set_path(&ov, {tape.Name("f")}, edit.val_int(2))
+	_, e2 := edit.set_path(&ov, {tape.Name("g")}, edit.val_int(2500))
+	_, e3 := edit.set_path(&ov, {tape.Name("i")}, edit.val_int(2))
+	testing.expect(t, e1 == nil && e2 == nil && e3 == nil)
+
+	res, cerr := toml.commit(&ov, .Toml_1_0, {}, alloc)
+	testing.expectf(t, cerr == nil, "float preservation failed: %v", cerr)
+	defer edit.destroy_commit_result(&res)
+
+	got := string(res.bytes)
+	testing.expect(t, strings.contains(got, "f = 2.0\n"), got)
+	testing.expect(t, strings.contains(got, "g = 2500.0\n"), got)
+	testing.expect(t, strings.contains(got, "i = 2\n"), got)
+
+	chk, berr := toml.build(res.bytes, .Toml_1_0, {}, alloc)
+	testing.expect_value(t, berr, nil)
+	defer tape.destroy_document(&chk)
+	r := tape.Reader{doc = &chk}
+	for c in ([?]struct {
+		name: string,
+		kind: spell.Number_Kind,
+	}{{"f", .Float}, {"g", .Float}, {"i", .Int}}) {
+		ni, p := tape.member(r, tape.ROOT, c.name)
+		testing.expect_value(t, p, tape.Presence.Found)
+		num, ok := tape.node_number(&chk, ni)
+		testing.expect(t, ok)
+		testing.expect_value(t, num.kind, c.kind)
+	}
+	}
+
+// AB-12/W0-5 audit guard: array-of-tables reorder carries each element's head and inline
+// comments with it when no foot comment is involved (the foot-comment case is unfixed).
+@(test)
+toml_aot_reorder_trivia_audit_guard :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+	src := transmute([]u8)string("# first\n[[items]]\nname = \"a\" # ia\nv = 0\n# second\n[[items]]\nname = \"b\" # ib\nv = 1\n# third\n[[items]]\nname = \"c\" # ic\nv = 2\n")
+	doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+	testing.expect_value(t, err, nil)
+	defer tape.destroy_document(&doc)
+	ov: toml.Overlay
+	testing.expect_value(t, toml.edit_init(&ov, &doc, alloc), nil)
+	defer toml.edit_destroy(&ov)
+	items_n, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "items")
+	ih, herr := edit.handle_for_base(&ov, items_n)
+	testing.expect_value(t, herr, nil)
+	testing.expect_value(t, edit.reorder(&ov, ih, {2, 0, 1}), nil)
+	res, cerr := toml.commit(&ov, .Toml_1_0, {}, alloc)
+	testing.expectf(t, cerr == nil, "aot reorder failed: %v", cerr)
+	defer edit.destroy_commit_result(&res)
+	testing.expect_value(t, string(res.bytes), "# third\n[[items]]\nname = \"c\" # ic\nv = 2\n# first\n[[items]]\nname = \"a\" # ia\nv = 0\n# second\n[[items]]\nname = \"b\" # ib\nv = 1\n")
+}
+
+@(test)
+toml_edit_float_coercion_skips_radix_and_large_ints :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+	src := transmute([]u8)string("h = 1.5\no = 2.5\nb = 3.5\nbig = 4.5\nneg = 5.5\nsmall = 6.5\n")
+	doc, err := toml.build(src, .Toml_1_0, {}, alloc)
+	testing.expect_value(t, err, nil)
+	defer tape.destroy_document(&doc)
+
+	ov: toml.Overlay
+	testing.expect_value(t, toml.edit_init(&ov, &doc, alloc), nil)
+	defer toml.edit_destroy(&ov)
+
+	hh, e1 := edit.set_path(&ov, {tape.Name("h")}, edit.val_int(255))
+	testing.expect_value(t, e1, nil)
+	testing.expect_value(t, edit.set_style(&ov, hh, .Hex), nil)
+
+	oh, e2 := edit.set_path(&ov, {tape.Name("o")}, edit.val_int(63))
+	testing.expect_value(t, e2, nil)
+	testing.expect_value(t, edit.set_style(&ov, oh, .Octal), nil)
+
+	bh, e3 := edit.set_path(&ov, {tape.Name("b")}, edit.val_int(5))
+	testing.expect_value(t, e3, nil)
+	testing.expect_value(t, edit.set_style(&ov, bh, .Binary), nil)
+
+	big_val := i64(1 << 53) + 1
+	neg_val := -i64(1 << 53) - 1
+	_, e4 := edit.set_path(&ov, {tape.Name("big")}, edit.val_int(big_val))
+	testing.expect_value(t, e4, nil)
+	_, e5 := edit.set_path(&ov, {tape.Name("neg")}, edit.val_int(neg_val))
+	testing.expect_value(t, e5, nil)
+	_, e6 := edit.set_path(&ov, {tape.Name("small")}, edit.val_int(42))
+	testing.expect_value(t, e6, nil)
+
+	res, cerr := toml.commit(&ov, .Toml_1_0, {}, alloc)
+	testing.expectf(t, cerr == nil, "commit failed: %v", cerr)
+	defer edit.destroy_commit_result(&res)
+	want := "h = 0xff\no = 0o77\nb = 0b101\nbig = 9007199254740993\nneg = -9007199254740993\nsmall = 42.0\n"
+	testing.expect_value(t, string(res.bytes), want)
 }

@@ -341,9 +341,9 @@ fast_json_node_and_render_scratch_parity :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(rt.stdout, want_40t), "expected 40-tab bulk indent")
 	}
 
-	// `--dups all` disables fast raw-tape JSON bypass so object rendering deduplicates keys identically to jq.
+	// `--dups last` keeps jq-compatible last-wins object rendering.
 	{
-		rd := invoke_str({"--dups", "all", "-c", `select(true) | .a`}, `{"a":{"x":1,"x":2}}`)
+		rd := invoke_str({"--dups", "last", "-c", `select(true) | .a`}, `{"a":{"x":1,"x":2}}`)
 		defer run_out_destroy(&rd)
 		testing.expect_value(t, rd.code, 0)
 		testing.expect_value(t, rd.stdout, "{\"x\":2}\n")

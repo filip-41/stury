@@ -327,10 +327,17 @@ parse_references_clause :: proc(p: ^Parser, cname: string, cols: []string) -> (f
 		if p.err.kind != .None {
 			return {}, false
 		}
+		if len(ref_cols) > 0 && len(ref_cols) != len(cols) {
+			p_fail(p, .Syntax, "foreign key column count mismatch: REFERENCES lists a different number of columns than the local columns", p.cur, column = cols[0] if len(cols) > 0 else "")
+			return {}, false
+		}
 	}
+	match_full := false
 	for p.err.kind == .None {
 		if p_eat_kw(p, "MATCH") {
-			if p.cur.kind == .Ident {
+			if p_eat_kw(p, "FULL") {
+				match_full = true
+			} else if p.cur.kind == .Ident {
 				p_advance(p)
 			}
 			continue
@@ -350,7 +357,7 @@ parse_references_clause :: proc(p: ^Parser, cname: string, cols: []string) -> (f
 		break
 	}
 	consume_deferrable(p)
-	return Foreign_Key{name = cname, columns = cols, ref_table = full_ref, ref_columns = ref_cols}, true
+	return Foreign_Key{name = cname, columns = cols, ref_table = full_ref, ref_columns = ref_cols, match_full = match_full}, true
 }
 
 @(private = "file")

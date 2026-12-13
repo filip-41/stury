@@ -978,7 +978,7 @@ leaf_merge_compile_judge_enum_and_oom :: proc(t: ^testing.T) {
 
 	triv_node := rules.Node{kinds = rules.EVERY_KIND, array = -1, object = -1}
 	triv_leaf, triv_ref, _ := rules.leaf_of(&triv_node, {}, alloc)
-	testing.expect(t, triv_ref == "" && rules.trivial(&triv_leaf) && triv_leaf.fast)
+	testing.expect(t, triv_ref == "" && rules.trivial(&triv_leaf) && .Fast in triv_leaf.flags)
 
 	min_s := strings.clone("0.5")
 	max_s := strings.clone("10.25")
@@ -988,7 +988,7 @@ leaf_merge_compile_judge_enum_and_oom :: proc(t: ^testing.T) {
 	delete(min_s)
 	delete(max_s)
 	delete(mul_s)
-	testing.expect(t, bref == "" && !rules.trivial(&bleaf) && !bleaf.fast)
+	testing.expect(t, bref == "" && !rules.trivial(&bleaf) && .Fast not_in bleaf.flags)
 	testing.expect_value(t, rules.judge_number(&bleaf, "1.25", nil), rules.Failures{})
 	testing.expect(t, .Below_Minimum in rules.judge_number(&bleaf, "0.25", nil))
 	testing.expect(t, .Above_Maximum in rules.judge_number(&bleaf, "11", nil))
@@ -1002,7 +1002,7 @@ leaf_merge_compile_judge_enum_and_oom :: proc(t: ^testing.T) {
 		object = -1,
 	}
 	fleaf, fref, _ := rules.leaf_of(&fast_node, {}, alloc)
-	testing.expect(t, fref == "" && fleaf.fast)
+	testing.expect(t, fref == "" && .Fast in fleaf.flags)
 	testing.expect_value(t, rules.judge_number(&fleaf, "15", i64(15)), rules.Failures{})
 	testing.expect(t, .Below_Minimum in rules.judge_number(&fleaf, "10", i64(10)))
 	testing.expect(t, .Above_Maximum in rules.judge_number(&fleaf, "20", i64(20)))
@@ -1124,10 +1124,10 @@ leaf_merge_compile_judge_enum_and_oom :: proc(t: ^testing.T) {
 	sc_vals := [2]rules.Value{i64(1), i64(2)}
 	n_cm := rules.Node{kinds = rules.EVERY_KIND, const_of = i64(1), has_enum = true, enum_of = sc_vals[:], array = -1, object = -1}
 	lcm, rcm, _ := rules.leaf_of(&n_cm, {}, alloc)
-	testing.expect(t, rcm == "" && lcm.constant && rules.enum_has(&lcm, .Number, "1") && !rules.enum_has(&lcm, .Number, "2"))
+	testing.expect(t, rcm == "" && .Constant in lcm.flags && rules.enum_has(&lcm, .Number, "1") && !rules.enum_has(&lcm, .Number, "2"))
 	n_cd := rules.Node{kinds = rules.EVERY_KIND, const_of = i64(9), has_enum = true, enum_of = sc_vals[:], array = -1, object = -1}
 	lcd, rcd, _ := rules.leaf_of(&n_cd, {}, alloc)
-	testing.expect(t, rcd == "" && !lcd.constant && lcd.plain == {} && !rules.enum_has(&lcd, .Number, "9"))
+	testing.expect(t, rcd == "" && .Constant not_in lcd.flags && lcd.plain == {} && !rules.enum_has(&lcd, .Number, "9"))
 
 	// OOM sweeps on leaf_of (both arena backing and scratch)
 	full_vals := [3]rules.Value{"alpha", i64(42), long_s}

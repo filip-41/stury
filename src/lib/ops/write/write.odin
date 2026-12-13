@@ -527,3 +527,62 @@ flush_slice :: proc(out: ^Out, data: []u8) {
 		left = left[wrote:]
 	}
 }
+
+// Collects the row-object nodes of a table-shaped root (an array of objects,
+// or one object as a single row), refusing partial and non-object values.
+// Shared by the streaming Parquet and Arrow writers for schema inference and
+// object-row writes.
+@(require_results)
+collect_table_rows :: proc(doc: ^tape.Document, root: tape.Node_Index, allocator: runtime.Allocator) -> (rows: [dynamic]tape.Node_Index, err: Error) {
+	rn := doc.nodes[root]
+	out := make([dynamic]tape.Node_Index, 0, 64, allocator) or_return
+	defer if err != nil { delete(out) }
+	if rn.kind == .Array {
+		if .Held not_in doc.flags && rn.spelling & tape.CONTAINER_PARTIAL == 0 {
+			nodes_p := raw_data(doc.nodes)
+			cur := root + 1
+			arr_end := root + tape.Node_Index(rn.n)
+			for cur < arr_end {
+				cn := nodes_p[cur]
+				if cn.role != .Value {
+					cur = tape.node_after(doc, cur)
+					continue
+				}
+				if cn.kind != .Object {
+					return nil, Refused{cur, .Not_A_Table}
+				}
+				append(&out, cur) or_return
+				cur += tape.Node_Index(cn.n)
+			}
+		} else {
+			r := tape.Reader{doc = doc}
+			c, p, cerr := tape.children(r, root, allocator)
+			if cerr != nil {
+				return nil, cerr
+			}
+			if p != .Found {
+				return nil, Refused{root, .Partial}
+			}
+			defer tape.destroy_children(&c)
+			for {
+				_, val, cp := tape.next_child(r, &c)
+				if cp == .Missing { break }
+				if cp != .Found {
+					return nil, Refused{root, .Partial}
+				}
+				if doc.nodes[val].kind != .Object {
+					return nil, Refused{val, .Not_A_Table}
+				}
+				append(&out, val) or_return
+			}
+		}
+	} else if rn.kind == .Object {
+		if rn.spelling & tape.CONTAINER_PARTIAL != 0 {
+			return nil, Refused{root, .Partial}
+		}
+		append(&out, root) or_return
+	} else {
+		return nil, Refused{root, .Not_A_Table}
+	}
+	return out, nil
+}

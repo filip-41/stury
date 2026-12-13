@@ -132,9 +132,95 @@ is_attr_name :: proc "contextless" (s: ^Writing, name: string) -> bool {
 	return false
 }
 
+@(private = "file")
+put_attr_value :: proc(s: ^Writing, node: tape.Node_Index, ascii: bool, forbid_empty := false) -> bool {
+	if node == tape.NO_NODE || uint(node) >= uint(len(s.doc.nodes)) {
+		return false
+	}
+	switch s.doc.nodes[node].kind {
+	case .String, .Plain:
+		text, ok := write.text_of(s.w, node)
+		if !ok || (forbid_empty && len(text) == 0) {
+			return false
+		}
+		return put_xml_escaped(s.out, text, true, '"', ascii)
+	case .Number:
+		buf: [write.NUMBER_ROOM]u8 = ---
+		text, ok := write.number_text(s.w, node, &buf)
+		if !ok || (forbid_empty && len(text) == 0) {
+			return false
+		}
+		return put_xml_escaped(s.out, text, true, '"', ascii)
+	case .True:
+		return put_xml_escaped(s.out, "true", true, '"', ascii)
+	case .False:
+		return put_xml_escaped(s.out, "false", true, '"', ascii)
+	case .Null:
+		return !forbid_empty
+	case .Bytes, .Array, .Object, .End:
+		return false
+	}
+	return false
+}
+
+@(private = "file")
+attr_already_emitted :: proc "contextless" (s: ^Writing, name: string) -> bool #no_bounds_check {
+	bytes := s.emitted_bytes[:]
+	for sp in s.emitted_spans {
+		if string(bytes[sp[0]:][:sp[1]]) == name {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+record_emitted_attr :: proc(s: ^Writing, name: string) -> bool {
+	if attr_already_emitted(s, name) {
+		return false
+	}
+	if u64(len(s.emitted_bytes)) > u64(max(u32)) || u64(len(name)) > u64(max(u32)) {
+		s.w.err = .Out_Of_Memory
+		return false
+	}
+	lo := u32(len(s.emitted_bytes))
+	if _, aerr := append(&s.emitted_bytes, ..transmute([]u8)name); aerr != nil {
+		s.w.err = aerr
+		return false
+	}
+	if _, aerr := append(&s.emitted_spans, [2]u32{lo, u32(len(name))}); aerr != nil {
+		s.w.err = aerr
+		return false
+	}
+	return true
+}
+
 @(private, cold)
-put_open_and_attrs_escaped :: #force_no_inline proc(s: ^Writing, attr_buf: ^[dynamic]u8, name: string, facts: []tape.Fact, self_close, ascii: bool, allow_prolog := false) -> bool {
+put_open_and_attrs_escaped :: #force_no_inline proc(
+	s: ^Writing,
+	attr_buf: ^[dynamic]u8,
+	name: string,
+	facts: []tape.Fact,
+	pairs: []Xml_Attr,
+	attr_names: []u8,
+	self_close, ascii: bool,
+	allow_prolog := false,
+) -> bool {
 	out, doc := s.out, s.doc
+	local_attr_buf: [dynamic]u8
+	buf := attr_buf
+	if buf == nil {
+		local_attr_buf.allocator = s.w.allocator
+		buf = &local_attr_buf
+	}
+	defer delete(local_attr_buf)
+	// Skip duplicate-attribute tracking when `facts` is empty (`pairs` are already mutually unique) or on
+	// native XML without `@attr` pairs (valid XML facts are already unique and `xmlns` checks `!has_xmlns`).
+	track_dups := len(facts) > 0 && (!s.xml || len(pairs) > 0)
+	if track_dups {
+		clear(&s.emitted_bytes)
+		clear(&s.emitted_spans)
+	}
 	write.put_byte(out, '<')
 	put_str(out, name)
 	has_xmlns := false
@@ -170,7 +256,7 @@ put_open_and_attrs_escaped :: #force_no_inline proc(s: ^Writing, attr_buf: ^[dyn
 			}
 			return false
 		}
-		aval, vst := tape.decode_text_into(doc, vt, attr_buf)
+		aval, vst := tape.decode_text_into(doc, vt, buf)
 		if vst != .Ok {
 			delete(aname_own, s.w.allocator)
 			if vst == .Out_Of_Memory {
@@ -179,6 +265,10 @@ put_open_and_attrs_escaped :: #force_no_inline proc(s: ^Writing, attr_buf: ^[dyn
 			return false
 		}
 		if !s.xml && (!is_attr_name(s, aname) || (len(aname) > 6 && aname[:6] == "xmlns:" && len(aval) == 0)) {
+			delete(aname_own, s.w.allocator)
+			return false
+		}
+		if track_dups && !record_emitted_attr(s, aname) {
 			delete(aname_own, s.w.allocator)
 			return false
 		}
@@ -203,12 +293,29 @@ put_open_and_attrs_escaped :: #force_no_inline proc(s: ^Writing, attr_buf: ^[dyn
 	}
 	if has_ns {
 		if !has_xmlns {
+			if track_dups && len(pairs) > 0 && !record_emitted_attr(s, "xmlns") {
+				return false
+			}
 			put_str(out, ` xmlns="`)
 			put_str(out, tape.KNOWN_NAMESPACES[ns_val])
 			write.put_byte(out, '"')
 		} else if kn, ok := xmlns_known.?; !ok || kn != ns_val {
 			s.w.dropped += {.Namespace}
 		}
+	}
+	for a in pairs {
+		aname := attr_name(attr_names, a)
+		if !is_attr_name(s, aname) || (track_dups && attr_already_emitted(s, aname)) {
+			return false
+		}
+		write.put_byte(out, ' ')
+		put_str(out, aname)
+		put_str(out, `="`)
+		forbid_empty := len(aname) > 6 && aname[:6] == "xmlns:"
+		if !put_attr_value(s, a.node, ascii, forbid_empty) {
+			return false
+		}
+		write.put_byte(out, '"')
 	}
 	if self_close {
 		put_str(out, "/>")

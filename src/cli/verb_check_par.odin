@@ -370,8 +370,9 @@ check_files_parallel :: proc(
 		delete(slots, lalloc)
 	}
 
+	schema_shape_dep := !has_rules && o.schema_file != "" && (is_ddl_schema_path(o.schema_file) || o.schema_file == "-" || o.schema_table != "")
 	base_sc: ^schema.Compiled
-	if !has_rules && o.schema_file != "" {
+	if !has_rules && o.schema_file != "" && !schema_shape_dep {
 		sc_ok: bool
 		base_sc, sc_ok = schema_cache_get(sc_cache, o, o.schema_file, stderr_w, stdin_override)
 		if !sc_ok { return EXIT_USAGE, false, EXIT_OK, EXIT_OK, 0, true, true }
@@ -447,7 +448,13 @@ check_files_parallel :: proc(
 					}
 				}
 				s.sc = nil
+				if schema_table_without_schema(&s.file_o, p, usage_w) {
+					run_n = k
+					usage_failed = true
+					break
+				}
 				if s.file_o.schema_file != "" {
+					s.file_o.schema_as_array = schema_array_for_file(&s.file_o, p, alloc)
 					sc_ok: bool
 					s.sc, sc_ok = schema_cache_get(sc_cache, &s.file_o, s.file_o.schema_file, usage_w, stdin_override)
 					if !sc_ok {
@@ -455,6 +462,17 @@ check_files_parallel :: proc(
 						usage_failed = true
 						break
 					}
+				}
+			} else if schema_shape_dep {
+				// A DDL schema (including one sniffed from `--schema -`) compiles per input
+				// shape (row vs array of rows), so the shared row variant cannot serve tabular files here.
+				s.file_o.schema_as_array = schema_array_for_file(&s.file_o, p, alloc)
+				sc_ok: bool
+				s.sc, sc_ok = schema_cache_get(sc_cache, &s.file_o, s.file_o.schema_file, usage_w, stdin_override)
+				if !sc_ok {
+					run_n = k
+					usage_failed = true
+					break
 				}
 			} else if s.file_o.xml_arrays == .Schema && s.file_o.schema_file == "" {
 				fsp, _ := detect_file_spec(&s.file_o, p, alloc)

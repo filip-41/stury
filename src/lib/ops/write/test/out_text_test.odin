@@ -924,3 +924,67 @@ check_options_rejects_invalid_framing :: proc(t: ^testing.T) {
 	testing.expect_value(t, write.check_options(0, 0, {framing = .Lines, indent = 2}, {.Framing, .Indent}), write.Error(tape.Bad_Option{"framing"}))
 	testing.expect_value(t, write.check_options(0, 0, {framing = .Lines}, {.Framing}), nil)
 }
+
+@(private = "file")
+expect_collect_table_rows :: proc(t: ^testing.T, build_doc: proc(b: ^Doc_Builder) -> write.Error, loc := #caller_location) {
+	b: Doc_Builder
+	db_init(&b)
+	defer db_destroy(&b)
+	want_err := build_doc(&b)
+	doc := db_doc(&b)
+
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	rows, err := write.collect_table_rows(&doc, tape.ROOT, mem.tracking_allocator(&track))
+	testing.expect_value(t, err, want_err, loc = loc)
+	if want_err != nil {
+		testing.expect(t, rows == nil, loc = loc)
+	} else {
+		testing.expect_value(t, len(rows), 1, loc = loc)
+		testing.expect_value(t, rows[0], tape.ROOT, loc = loc)
+		delete(rows)
+	}
+	testing.expect_value(t, len(track.allocation_map), 0, loc = loc)
+	testing.expect_value(t, len(track.bad_free_array), 0, loc = loc)
+}
+
+@(test)
+collect_table_rows_no_leak_and_partial_object_refused :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Non-table scalar root returns `.Not_A_Table` with zero leaks.
+	expect_collect_table_rows(t, proc(b: ^Doc_Builder) -> write.Error {
+		db_scalar(b, .Number, "42")
+		return write.Refused{tape.ROOT, .Not_A_Table}
+	})
+	// 2. Array with a non-object element returns `.Not_A_Table` pointing at that element with zero leaks.
+	expect_collect_table_rows(t, proc(b: ^Doc_Builder) -> write.Error {
+		arr := db_open(b, .Array)
+		o := db_open(b, .Object)
+		db_close(b, o, 0)
+		bad_elem := db_scalar(b, .Number, "1")
+		db_close(b, arr, 2)
+		return write.Refused{bad_elem, .Not_A_Table}
+	})
+	// 3. Partial array root with unloaded elements returns `.Partial` with zero leaks.
+	expect_collect_table_rows(t, proc(b: ^Doc_Builder) -> write.Error {
+		arr := db_open(b, .Array, extra_spelling = tape.CONTAINER_PARTIAL)
+		db_close(b, arr, 1)
+		return write.Refused{tape.ROOT, .Partial}
+	})
+	// 4. Partial single-object root returns `.Partial` with zero leaks.
+	expect_collect_table_rows(t, proc(b: ^Doc_Builder) -> write.Error {
+		obj := db_open(b, .Object, extra_spelling = tape.CONTAINER_PARTIAL)
+		db_close(b, obj, 0)
+		return write.Refused{tape.ROOT, .Partial}
+	})
+	// 5. Valid single-object root returns `[ROOT]` and frees cleanly.
+	expect_collect_table_rows(t, proc(b: ^Doc_Builder) -> write.Error {
+		obj := db_open(b, .Object)
+		db_scalar(b, .String, "k", .Key)
+		db_scalar(b, .Number, "1")
+		db_close(b, obj, 1)
+		return nil
+	})
+}

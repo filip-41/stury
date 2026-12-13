@@ -1,6 +1,7 @@
 package sql
 
 import "base:runtime"
+import "core:fmt"
 import "core:strconv"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
@@ -728,6 +729,54 @@ eval_unpivot_table :: proc(
 	}
 	if cend := collect_table_rows(run, spec.input^, ctes, &src_rows, depth); cend != .Done {
 		return cend
+	}
+
+	// A column named in UNPIVOT must exist in at least one input row; otherwise a
+	// typo silently drops a metric (missing keys otherwise read as NULL).
+	if len(src_rows) > 0 && !run.ec.permissive {
+		for uc in spec.cols {
+			found := false
+			for row in src_rows {
+				if !tick_step(&run.ec) {
+					return run.ec.end
+				}
+				rt := query.type_of(row)
+				if h.tainted {
+					return .Tainted
+				}
+				if rt != .Object {
+					continue
+				}
+				mv, mst := query.member(h, row, uc.col)
+				if h.tainted {
+					query.release(h, mv)
+					return .Tainted
+				}
+				if mst != .Ok {
+					query.release(h, mv)
+					return map_heap_end(h)
+				}
+				if mv.kind != .Absent {
+					found = true
+				}
+				query.release(h, mv)
+				if found {
+					break
+				}
+			}
+			if !found {
+				eval_ctx_destroy_err(&run.ec)
+				run.ec.end = .Failed
+				msg := fmt.aprintf("unknown UNPIVOT column: %s (no input row has this column; pass --null-missing-columns with --sql to treat missing columns as NULL)", uc.col, allocator = alloc)
+				if len(msg) > 0 {
+					run.ec.err_msg = msg
+					run.ec.err_msg_owned = true
+				} else {
+					run.ec.err_msg = "unknown UNPIVOT column"
+				}
+				return .Failed
+			}
+		}
 	}
 
 	for row in src_rows {

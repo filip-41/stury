@@ -76,8 +76,8 @@ remap_facts :: proc(doc: ^tape.Document, root, root_end: tape.Node_Index, old_to
 			facts = out
 		}
 	}
-	if root != tape.ROOT && doc.flags & {.Styles, .Dates} != {} {
-		want := doc.present & {.Style, .Tag}
+	if root != tape.ROOT && doc.flags & tape.SPELLED_FLAGS != {} {
+		want := doc.present & tape.SPELLED_FACTS
 		for at := root; at < root_end && want - present != {}; at += 1 {
 			if old_to_new[at - root] != tape.NO_NODE {
 				present += tape.spelled_facts(doc, at) & want

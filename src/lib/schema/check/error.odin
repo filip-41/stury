@@ -81,6 +81,32 @@ sink_clear :: proc(s: ^Sink) {
 	s.oom = false
 }
 
+// Appends `e` to `s`, cloning its strings and steps into the sink arena so
+// the entry lives as long as the sink. Separate validation passes that run
+// beside the checker (its entry strings die with the arena) report through
+// here. False when allocation failed (`s.oom` is then set).
+sink_push_error :: proc(s: ^Sink, e: Check_Error) -> bool {
+	if s == nil { return false }
+	arena := sink_ensure(s, context.allocator)
+	entry := e
+	p_err, kp_err, il_err, kl_err, kw_err, ex_err: runtime.Allocator_Error
+	entry.path, p_err = clone_steps(e.path, arena)
+	entry.keyword_path, kp_err = clone_steps(e.keyword_path, arena)
+	entry.instance_location, il_err = strings.clone(e.instance_location, arena)
+	entry.keyword_location, kl_err = strings.clone(e.keyword_location, arena)
+	entry.keyword, kw_err = strings.clone(e.keyword, arena)
+	entry.expected, ex_err = strings.clone(e.expected, arena)
+	if p_err != nil || kp_err != nil || il_err != nil || kl_err != nil || kw_err != nil || ex_err != nil {
+		s.oom = true
+		return false
+	}
+	if _, err := append(&s.entries, entry); err != nil {
+		s.oom = true
+		return false
+	}
+	return true
+}
+
 @(private)
 sink_ensure :: proc(s: ^Sink, fallback: runtime.Allocator) -> runtime.Allocator {
 	if s.allocator.procedure == nil {
@@ -142,11 +168,12 @@ keyword_of_kind :: proc "contextless" (kind: Error_Kind, l: ^rules.Leaf, members
 	case .Too_Few:           return "minProperties" if members else "minItems"
 	case .Too_Many:          return "maxProperties" if members else "maxItems"
 	case .Not_Unique:        return "uniqueItems"
-	case .Not_A_Member:      return "const" if l != nil && l.constant else "enum"
+	case .Not_A_Member:      return "const" if l != nil && .Constant in l.flags else "enum"
 	case .Missing_Field:     return "required"
 	case .No_Arm:            return "anyOf"
 	case .Many_Arms:         return "oneOf"
 	case .Duplicate_Key:     return "duplicateKey"
+	case .Foreign_Key:       return "foreignKey"
 	}
 	return ""
 }

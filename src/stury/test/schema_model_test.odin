@@ -5,6 +5,7 @@ import "core:strings"
 import "core:testing"
 import "stury:formats/json"
 import "stury:lib/core/tape"
+import schema_check "stury:lib/schema/check"
 import "stury:lib/schema/rules"
 import "stury:stury"
 import "stury:testkit"
@@ -38,7 +39,7 @@ ddl_compile_with_table_meta :: proc(t: ^testing.T) {
 	if len(meta.primary_key) == 1 {
 		testing.expect_value(t, meta.primary_key[0], "id")
 	}
-	testing.expect_value(t, len(meta.unique_columns), 2) // PRIMARY KEY (id) + UNIQUE (code)
+	testing.expect_value(t, len(meta.unique_columns), 1) // UNIQUE (code) only; PRIMARY KEY (id) is in primary_key
 	testing.expect_value(t, len(meta.foreign_keys), 1)
 	testing.expect_value(t, meta.uncompiled_checks, 0)
 
@@ -244,4 +245,93 @@ model_migrations_compat_and_named_schema_validators :: proc(t: ^testing.T) {
 	bad_load_err := stury.model_load_document(&mp, &bad_acc, &acc_out)
 	testing.expect(t, bad_load_err != nil)
 	stury.destroy(bad_load_err)
+}
+
+@(test)
+ddl_self_fk_wide_dups_and_nil_sink :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 10-column self-FK table (exceeds initial map cap 8) plus extra non-FK columns.
+	wide_ddl := transmute([]u8)string(`
+		CREATE TABLE wide (
+			id INT NOT NULL PRIMARY KEY,
+			p1 INT REFERENCES wide(id),
+			p2 INT REFERENCES wide(id),
+			p3 INT REFERENCES wide(id),
+			p4 INT REFERENCES wide(id),
+			p5 INT REFERENCES wide(id),
+			p6 INT REFERENCES wide(id),
+			p7 INT REFERENCES wide(id),
+			p8 INT REFERENCES wide(id),
+			p9 INT REFERENCES wide(id),
+			extra1 TEXT,
+			extra2 TEXT,
+			extra3 TEXT
+		);
+	`)
+	wide_sc, werr := stury.schema_compile_ddl(wide_ddl, {as_array = true})
+	testing.expect_value(t, werr.kind, .None)
+	testing.expect(t, wide_sc != nil)
+	defer stury.destroy(wide_sc)
+
+	wide_json := transmute([]u8)string(`[
+		{"id":1,"p1":1,"p2":1,"p3":1,"p4":1,"p5":1,"p6":1,"p7":1,"p8":1,"p9":1,"extra1":"a","extra2":"b","extra3":"c"},
+		{"id":2,"p1":1,"p2":1,"p3":1,"p4":1,"p5":1,"p6":1,"p7":1,"p8":1,"p9":999,"extra1":"x","extra2":"y","extra3":"z"}
+	]`)
+	wide_doc, wd_err := stury.build(wide_json, json.Spec.Json)
+	testing.expect_value(t, wd_err, stury.Error(nil))
+	defer stury.destroy(&wide_doc)
+
+	// Zero-initialized sink (exercises sink_push_error fallback allocator) and map growth past cap 8.
+	sink: schema_check.Sink
+	defer schema_check.sink_destroy(&sink)
+	n_viol, oom := stury.check_ddl_foreign_keys(&wide_doc, wide_sc.description, &sink, context.allocator)
+	testing.expect(t, !oom)
+	testing.expect_value(t, n_viol, 1)
+	testing.expect_value(t, len(sink.entries), 1)
+	if len(sink.entries) == 1 {
+		testing.expect_value(t, sink.entries[0].kind, rules.Error_Kind.Foreign_Key)
+		testing.expect_value(t, sink.entries[0].instance_location, "/1/p9")
+	}
+
+	// nil sink must count violations cleanly without misreporting OOM.
+	n_nil, oom_nil := stury.check_ddl_foreign_keys(&wide_doc, wide_sc.description, nil, context.allocator)
+	testing.expect(t, !oom_nil)
+	testing.expect_value(t, n_nil, 1)
+
+	// Duplicate keys and case-distinct duplicate keys: last wins, deterministic, leak-free.
+	emp_ddl := transmute([]u8)string(`
+		CREATE TABLE emps (
+			id INT NOT NULL PRIMARY KEY,
+			manager_id INT REFERENCES emps(id)
+		);
+	`)
+	emp_sc, eerr := stury.schema_compile_ddl(emp_ddl, {as_array = true})
+	testing.expect_value(t, eerr.kind, .None)
+	testing.expect(t, emp_sc != nil)
+	defer stury.destroy(emp_sc)
+
+	case_ok_doc, cok_err := stury.build(transmute([]u8)string(`[{"id":1},{"id":2,"MANAGER_ID":999,"manager_id":1}]`), json.Spec.Json)
+	testing.expect_value(t, cok_err, stury.Error(nil))
+	defer stury.destroy(&case_ok_doc)
+	v_ok, o_ok := stury.check_ddl_foreign_keys(&case_ok_doc, emp_sc.description, nil, context.allocator)
+	testing.expect(t, !o_ok && v_ok == 0)
+
+	case_bad_doc, cbad_err := stury.build(transmute([]u8)string(`[{"id":1},{"id":2,"manager_id":1,"MANAGER_ID":999}]`), json.Spec.Json)
+	testing.expect_value(t, cbad_err, stury.Error(nil))
+	defer stury.destroy(&case_bad_doc)
+	v_bad, o_bad := stury.check_ddl_foreign_keys(&case_bad_doc, emp_sc.description, nil, context.allocator)
+	testing.expect(t, !o_bad && v_bad == 1)
+
+	case_null_doc, cnull_err := stury.build(transmute([]u8)string(`[{"id":1},{"id":2,"manager_id":999,"MANAGER_ID":null}]`), json.Spec.Json)
+	testing.expect_value(t, cnull_err, stury.Error(nil))
+	defer stury.destroy(&case_null_doc)
+	v_null, o_null := stury.check_ddl_foreign_keys(&case_null_doc, emp_sc.description, nil, context.allocator)
+	testing.expect(t, !o_null && v_null == 0)
+
+	dup_doc, dup_err := stury.build(transmute([]u8)string(`[{"id":1},{"id":2,"manager_id":999,"manager_id":1}]`), json.Spec.Json, {dups = .All})
+	testing.expect_value(t, dup_err, stury.Error(nil))
+	defer stury.destroy(&dup_doc)
+	v_dup, o_dup := stury.check_ddl_foreign_keys(&dup_doc, emp_sc.description, nil, context.allocator)
+	testing.expect(t, !o_dup && v_dup == 0)
 }

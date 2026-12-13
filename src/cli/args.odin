@@ -61,6 +61,8 @@ COMPAT_CHOICES := [?]string{"backward", "forward", "full"}
 @(private, rodata)
 XML_ARRAYS_CHOICES := [?]string{"auto", "always", "schema"}
 @(private, rodata)
+XML_MIXED_CHOICES := [?]string{"reject", "allow"}
+@(private, rodata)
 YAML_SCHEMA_CHOICES := [?]string{"core", "json", "failsafe", "1.1"}
 @(private, rodata)
 DUPS_CHOICES := [?]string{"default", "last", "first", "all", "refuse"}
@@ -124,7 +126,9 @@ Cli_Flag :: enum u8 {
 	Expansion_Limit,
 	Yaml_Schema,
 	Xml_Arrays,
+	Xml_Mixed,
 	With_Attrs,
+	Null_Missing_Columns,
 	Unread_Entities,
 	Non_Finite,
 	Infer,
@@ -140,11 +144,17 @@ Cli_Flag :: enum u8 {
 	Grow_Header,
 	Sheet,
 	All_Sheets,
+	Header_Row,
+	Skip_Hidden_Sheets,
+	Skip_Hidden_Rows,
+	Skip_Hidden_Cols,
 	Xinclude,
 	Compress,
 	Decompress,
 	Zstd_Dict,
 	Encoding,
+	Table,
+	Sheet_Range,
 }
 
 Schema_Ref_Map :: struct {
@@ -201,6 +211,7 @@ Options :: struct {
 	check:             bool,
 	reflow:            bool,
 	edit_anchors:      bool,
+	overwrite_formulas: bool,
 	edit_docs_mode:    Edit_Docs_Mode,
 	edit_docs_ranges:  [dynamic]Edit_Doc_Range,
 	diff_preview:      bool,
@@ -240,7 +251,7 @@ Options :: struct {
 	no_config:            bool,
 	no_baseline:          bool,
 	no_file_refs:         bool,
-	permissive:           bool,
+	null_missing_columns: bool,
 	config_affected:      bool,
 	stderr_is_tty:        bool,
 	serve_allow_files:    bool,
@@ -279,6 +290,8 @@ Options :: struct {
 	plan_out:          string,
 	plan_file:         string,
 	schema_file:       string,
+	schema_table:      string, // `--table NAME`: SQL DDL table to compile (empty = first table)
+	schema_as_array:   bool, // internal: compile a DDL schema as an array of rows (tabular validation)
 	schema_ref:        string,
 	schema_ref_maps:   [dynamic]Schema_Ref_Map,
 	schema_package:    string,
@@ -299,6 +312,7 @@ Options :: struct {
 	json_tolerate:     tape.Tolerances,
 	xml_arrays:        tape.Xml_Arrays,
 	xml_arrays_set:    bool,
+	xml_mixed_allow:   bool,
 	yaml_schema:       tape.Yaml_Dialect,
 	yaml_schema_set:   bool,
 	redact_paths:      [dynamic]string,

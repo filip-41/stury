@@ -3,6 +3,7 @@ package sql_tests
 import "base:runtime"
 import "core:strings"
 import "core:testing"
+import "stury:formats/arrow"
 import "stury:formats/cbor"
 import "stury:engine"
 import "stury:formats/json"
@@ -10,6 +11,7 @@ import "stury:lib/core/tape"
 import "stury:lib/schema/ddl"
 import "stury:lib/schema/schema"
 import "stury:formats/msgpack"
+import "stury:formats/parquet"
 import "stury:lang/sql"
 import "stury:stury"
 import "stury:testkit"
@@ -263,6 +265,180 @@ static_check_sql_against_json_schema_and_ddl :: proc(t: ^testing.T) {
 			testing.expect(t, merr == nil)
 			defer delete(msg)
 			testing.expect(t, strings.contains(msg, `did you mean "email"?`), msg)
+		}
+	}
+}
+
+@(test)
+sql_columnar_agg_ci_errors_float_exact_and_unpivot_budget :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	Col_Case :: struct {
+		data: []u8,
+		spec: engine.Spec,
+	}
+
+	// 1. Case-insensitive grouped SQL agg over Arrow and Parquet (fused columnar agg path).
+	{
+		src := `[{"Dept":"eng","Amount":10},{"Dept":"eng","Amount":20},{"Dept":"ops","Amount":5}]`
+		jdoc, jerr := json.build(transmute([]u8)src)
+		testing.expect_value(t, jerr, nil)
+		defer tape.destroy(&jdoc)
+
+		ipc, _, awerr := arrow.write(&jdoc, .File, {}, {batch_rows = 2})
+		testing.expect_value(t, awerr, nil)
+		defer delete(ipc)
+		pq, _, pwerr := parquet.write(&jdoc, .Parquet, {}, {row_group_rows = 2, codec = .Uncompressed})
+		testing.expect_value(t, pwerr, nil)
+		defer delete(pq)
+
+		prog, cerr := stury.sql_compile(`SELECT dept, SUM(amount) AS total FROM _ GROUP BY dept ORDER BY dept`)
+		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+		defer stury.sql_destroy(prog)
+
+		want := [?]string{
+			`{"dept":"eng","total":30}`,
+			`{"dept":"ops","total":5}`,
+		}
+		for item in ([2]Col_Case{{ipc, engine.spec_of_id(.Arrow)}, {pq, engine.spec_of_id(.Parquet)}}) {
+			buf := Str_Buf{rows = make([dynamic]string), alloc = context.allocator}
+			defer destroy_str_buf(&buf)
+			res := stury.sql_eval(prog, item.data, item.spec, str_buf_emit, &buf, {framing = .Elements})
+			defer stury.sql_eval_result_destroy(&res)
+			testing.expect_value(t, res.err, stury.Query_Error.None)
+			testing.expect_value(t, len(buf.rows), len(want))
+			for w, i in want {
+				if i < len(buf.rows) {
+					testing.expect_value(t, buf.rows[i], w)
+				}
+			}
+		}
+	}
+
+	// 2. Worker error message propagation from `session_agg_batch_sql` (SUM on string column).
+	{
+		src := `[{"Dept":"eng","Amount":"oops"},{"Dept":"ops","Amount":"bad"}]`
+		jdoc, jerr := json.build(transmute([]u8)src)
+		testing.expect_value(t, jerr, nil)
+		defer tape.destroy(&jdoc)
+
+		ipc, _, awerr := arrow.write(&jdoc, .File, {}, {batch_rows = 1})
+		testing.expect_value(t, awerr, nil)
+		defer delete(ipc)
+		pq, _, pwerr := parquet.write(&jdoc, .Parquet, {}, {row_group_rows = 1, codec = .Uncompressed})
+		testing.expect_value(t, pwerr, nil)
+		defer delete(pq)
+
+		prog, cerr := stury.sql_compile(`SELECT Dept, SUM(Amount) AS total FROM _ GROUP BY Dept`)
+		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+		defer stury.sql_destroy(prog)
+
+		for item in ([2]Col_Case{{ipc, engine.spec_of_id(.Arrow)}, {pq, engine.spec_of_id(.Parquet)}}) {
+			buf := Str_Buf{rows = make([dynamic]string), alloc = context.allocator}
+			defer destroy_str_buf(&buf)
+			res := stury.sql_eval(prog, item.data, item.spec, str_buf_emit, &buf, {framing = .Elements})
+			defer stury.sql_eval_result_destroy(&res)
+			testing.expect_value(t, res.err, stury.Query_Error.Failed)
+			testing.expectf(t, strings.contains(res.message, "SUM/AVG requires numeric values"), "got message %q", res.message)
+		}
+	}
+
+	// 3. Float/Double vs 2^53 + 1 exact WHERE predicate over Arrow and Parquet.
+	{
+		src := `[{"id":1,"x":9007199254740992.0},{"id":2,"x":1.5}]`
+		jdoc, jerr := json.build(transmute([]u8)src)
+		testing.expect_value(t, jerr, nil)
+		defer tape.destroy(&jdoc)
+
+		ipc, _, awerr := arrow.write(&jdoc, .File)
+		testing.expect_value(t, awerr, nil)
+		defer delete(ipc)
+		pq, _, pwerr := parquet.write(&jdoc, .Parquet, {}, {codec = .Uncompressed})
+		testing.expect_value(t, pwerr, nil)
+		defer delete(pq)
+
+		prog_eq, cerr_eq := stury.sql_compile(`SELECT id FROM _ WHERE x = 9007199254740993`)
+		testing.expect_value(t, cerr_eq.kind, sql.Error_Kind.None)
+		defer stury.sql_destroy(prog_eq)
+
+		prog_lt, cerr_lt := stury.sql_compile(`SELECT id FROM _ WHERE x < 9007199254740993 ORDER BY id`)
+		testing.expect_value(t, cerr_lt.kind, sql.Error_Kind.None)
+		defer stury.sql_destroy(prog_lt)
+
+		for item in ([2]Col_Case{{ipc, engine.spec_of_id(.Arrow)}, {pq, engine.spec_of_id(.Parquet)}}) {
+			buf_eq := Str_Buf{rows = make([dynamic]string), alloc = context.allocator}
+			defer destroy_str_buf(&buf_eq)
+			res_eq := stury.sql_eval(prog_eq, item.data, item.spec, str_buf_emit, &buf_eq, {framing = .Elements})
+			defer stury.sql_eval_result_destroy(&res_eq)
+			testing.expect_value(t, res_eq.err, stury.Query_Error.None)
+			testing.expect_value(t, len(buf_eq.rows), 0)
+
+			buf_lt := Str_Buf{rows = make([dynamic]string), alloc = context.allocator}
+			defer destroy_str_buf(&buf_lt)
+			res_lt := stury.sql_eval(prog_lt, item.data, item.spec, str_buf_emit, &buf_lt, {framing = .Elements})
+			defer stury.sql_eval_result_destroy(&res_lt)
+			testing.expect_value(t, res_lt.err, stury.Query_Error.None)
+			testing.expect_value(t, len(buf_lt.rows), 2)
+		}
+	}
+
+	// 4. UNPIVOT unknown-column pre-scan honors step budget.
+	{
+		src := `[{"a":1},{"a":2},{"a":3},{"a":4},{"a":5},{"a":6},{"a":7},{"a":8},{"a":9},{"a":10}]`
+		prog, cerr := stury.sql_compile(`UNPIVOT _ ON a, missing1, missing2, missing3`)
+		testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+		defer stury.sql_destroy(prog)
+
+		buf := Str_Buf{rows = make([dynamic]string), alloc = context.allocator}
+		defer destroy_str_buf(&buf)
+		res := stury.sql_eval(prog, transmute([]u8)src, engine.spec_of_id(.Json), str_buf_emit, &buf, {budget = {steps = 5}})
+		defer stury.sql_eval_result_destroy(&res)
+		testing.expect_value(t, res.err, stury.Query_Error.Exceeded)
+	}
+
+	// 5. Fused columnar GROUP BY when `group_idx[i] != i` (duplicate/reordered group keys).
+	{
+		src := `[{"a":"x","b":1,"v":10},{"a":"x","b":2,"v":20},{"a":"y","b":1,"v":5},{"a":"x","b":1,"v":7}]`
+		jdoc, jerr := json.build(transmute([]u8)src)
+		testing.expect_value(t, jerr, nil)
+		defer tape.destroy(&jdoc)
+
+		ipc, _, awerr := arrow.write(&jdoc, .File, {}, {batch_rows = 2})
+		testing.expect_value(t, awerr, nil)
+		defer delete(ipc)
+		pq, _, pwerr := parquet.write(&jdoc, .Parquet, {}, {row_group_rows = 2, codec = .Uncompressed})
+		testing.expect_value(t, pwerr, nil)
+		defer delete(pq)
+
+		queries := [?]string{
+			`SELECT a, a, COUNT(*) FROM _ GROUP BY a, a ORDER BY 1`,
+			`SELECT b, a, SUM(v) FROM _ GROUP BY b, a ORDER BY b, a`,
+		}
+		for q in queries {
+			prog, cerr := stury.sql_compile(q)
+			testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+			defer stury.sql_destroy(prog)
+
+			want_buf := Str_Buf{rows = make([dynamic]string), alloc = context.allocator}
+			defer destroy_str_buf(&want_buf)
+			jres := stury.sql_eval(prog, transmute([]u8)src, engine.spec_of_id(.Json), str_buf_emit, &want_buf)
+			defer stury.sql_eval_result_destroy(&jres)
+			testing.expect_value(t, jres.err, stury.Query_Error.None)
+			testing.expect(t, len(want_buf.rows) >= 2)
+
+			for item in ([2]Col_Case{{ipc, engine.spec_of_id(.Arrow)}, {pq, engine.spec_of_id(.Parquet)}}) {
+				got_buf := Str_Buf{rows = make([dynamic]string), alloc = context.allocator}
+				defer destroy_str_buf(&got_buf)
+				res := stury.sql_eval(prog, item.data, item.spec, str_buf_emit, &got_buf, {framing = .Elements})
+				defer stury.sql_eval_result_destroy(&res)
+				testing.expect_value(t, res.err, stury.Query_Error.None)
+				testing.expect_value(t, len(got_buf.rows), len(want_buf.rows))
+				for w, i in want_buf.rows {
+					if i < len(got_buf.rows) {
+						testing.expect_value(t, got_buf.rows[i], w)
+					}
+				}
+			}
 		}
 	}
 }

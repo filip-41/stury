@@ -35,7 +35,7 @@ filter_rg_rows :: proc(
 				if pred.op != .Is_Null { match = false; break }
 				continue
 			}
-			if !row_cell_matches_pred(slab, drg.cols[pci][r], pred) {
+			if !tape.col_cell_matches_pred(slab, drg.cols[pci][r], pred, number_value) {
 				match = false
 				break
 			}

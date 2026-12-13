@@ -202,12 +202,12 @@ judge_scalar_core :: proc(h: ^Checker, l: ^rules.Leaf, token_kind: tape.Kind, te
 					if !rules.valid_decimal_text(num_text) {
 						non_finite = true
 					} else {
-						is_int = !l.integer_spelled && rules.integral(rules.decimal_of(num_text))
+						is_int = .Integer_Spelled not_in l.flags && rules.integral(rules.decimal_of(num_text))
 					}
 				}
 			} else if !h.is_binary && t.spelling != 0 && (t.spelling & ~u16(0x1F0)) == 0 {
 				is_int = true
-				if !(l.minimum.set || l.maximum.set || l.multiple_of.set || l.has_enum) { return fails }
+				if !(l.minimum.set || l.maximum.set || l.multiple_of.set || .Has_Enum in l.flags) { return fails }
 				if ((t.spelling >> 4) & 31) <= 18 && len(num_text) > 0 {
 					p := raw_data(num_text)
 					neg := p[0] == '-'
@@ -216,7 +216,7 @@ judge_scalar_core :: proc(h: ^Checker, l: ^rules.Leaf, token_kind: tape.Kind, te
 						v = v * 10 + i64(p[i] - '0')
 					}
 					if neg { v = -v }
-					if l.fast {
+					if .Fast in l.flags {
 						if l.minimum.set && (v < l.minimum.int || (v == l.minimum.int && l.minimum.exclusive)) {
 							fails += {.Below_Minimum}
 						}
@@ -229,15 +229,15 @@ judge_scalar_core :: proc(h: ^Checker, l: ^rules.Leaf, token_kind: tape.Kind, te
 				}
 			} else if (t.spelling != 0 || h.is_binary) && h.format != nil && h.format.number != nil {
 				num := h.format.number(h.src, tape.Node(t))
-				need_text := l.minimum.set || l.maximum.set || l.multiple_of.set || l.has_enum
+				need_text := l.minimum.set || l.maximum.set || l.multiple_of.set || .Has_Enum in l.flags
 				switch num.kind {
 				case .Int:
 					small, is_int = i64(num.bits), true
-					if need_text && !l.fast { num_text = strconv.write_int(num_buf[:], i64(num.bits), 10) }
+					if need_text && .Fast not_in l.flags { num_text = strconv.write_int(num_buf[:], i64(num.bits), 10) }
 				case .Uint:
 					if num.bits <= u64(max(i64)) { small = i64(num.bits) }
 					is_int = true
-					if need_text && !(l.fast && small != nil) {
+					if need_text && !(.Fast in l.flags && small != nil) {
 						num_text = strconv.write_uint(num_buf[:], num.bits, 10)
 					}
 				case .Float:
@@ -247,14 +247,14 @@ judge_scalar_core :: proc(h: ^Checker, l: ^rules.Leaf, token_kind: tape.Kind, te
 					} else if h.is_binary {
 						if !want_num || need_text {
 							num_text = strconv.write_float(num_buf[:], f, 'g', -1, 64, {})
-							is_int = !l.integer_spelled && rules.integral(rules.decimal_of(num_text))
+							is_int = .Integer_Spelled not_in l.flags && rules.integral(rules.decimal_of(num_text))
 						}
 					} else if nt, nown, nst := rules.normalize_decimal_text(num_text, num_buf[:], h.scratch); nst != .Ok {
 						if nst == .Out_Of_Memory { h.fatal = .No_Memory; return {} }
 						non_finite = true
 					} else {
 						num_text, num_owned = nt, nown
-						is_int = !l.integer_spelled && rules.integral(rules.decimal_of(num_text))
+						is_int = .Integer_Spelled not_in l.flags && rules.integral(rules.decimal_of(num_text))
 					}
 				case .Wide:
 					if len(num_text) == 0 {
@@ -264,7 +264,7 @@ judge_scalar_core :: proc(h: ^Checker, l: ^rules.Leaf, token_kind: tape.Kind, te
 						unspellable = true
 					} else {
 						num_text, num_owned = nt, nown
-						is_int = !l.integer_spelled && rules.integral(rules.decimal_of(num_text))
+						is_int = .Integer_Spelled not_in l.flags && rules.integral(rules.decimal_of(num_text))
 					}
 				}
 			} else {
@@ -278,7 +278,7 @@ judge_scalar_core :: proc(h: ^Checker, l: ^rules.Leaf, token_kind: tape.Kind, te
 						}
 					}
 				} else if rules.valid_decimal_text(num_text) {
-					is_int = !l.integer_spelled && rules.integral(rules.decimal_of(num_text))
+					is_int = .Integer_Spelled not_in l.flags && rules.integral(rules.decimal_of(num_text))
 				} else {
 					non_finite = true
 				}
@@ -290,12 +290,12 @@ judge_scalar_core :: proc(h: ^Checker, l: ^rules.Leaf, token_kind: tape.Kind, te
 				if l.minimum.set && !(num.kind == .Float && math.is_inf(fv, 1)) { fails += {.Below_Minimum} }
 				if l.maximum.set && !(num.kind == .Float && math.is_inf(fv, -1)) { fails += {.Above_Maximum} }
 				if l.multiple_of.set { fails += {.Not_Multiple} }
-				if l.has_enum { fails += {.Not_A_Member} }
+				if .Has_Enum in l.flags { fails += {.Not_A_Member} }
 				return fails
 			}
 			if unspellable {
 				if !want_num { fails += {.Wrong_Kind} }
-				if l.minimum.set || l.maximum.set || l.multiple_of.set || l.has_enum {
+				if l.minimum.set || l.maximum.set || l.multiple_of.set || .Has_Enum in l.flags {
 					h.fatal = .Unsupported
 				}
 				return fails
@@ -304,7 +304,7 @@ judge_scalar_core :: proc(h: ^Checker, l: ^rules.Leaf, token_kind: tape.Kind, te
 				fails += {.Wrong_Kind}
 			}
 			fails += rules.judge_number(l, num_text, small)
-			if l.has_enum {
+			if .Has_Enum in l.flags {
 				if !rules.enum_has(l, kind, num_text, h.scratch) {
 					fails += {.Not_A_Member}
 				}
@@ -322,7 +322,7 @@ judge_scalar_core :: proc(h: ^Checker, l: ^rules.Leaf, token_kind: tape.Kind, te
 	case .Bytes:
 		fails += judge_scalar_bytes(l, text)
 	}
-	if l.has_enum && !rules.enum_has(l, kind, text, h.scratch) {
+	if .Has_Enum in l.flags && !rules.enum_has(l, kind, text, h.scratch) {
 		fails += {.Not_A_Member}
 	}
 	return fails
@@ -341,7 +341,7 @@ key_fails_leaf :: proc(h: ^Checker, l: ^rules.Leaf, text: string) -> rules.Failu
 		}
 		fails += sf
 	}
-	if l.has_enum && !rules.enum_has(l, .String, text, h.scratch) {
+	if .Has_Enum in l.flags && !rules.enum_has(l, .String, text, h.scratch) {
 		fails += {.Not_A_Member}
 	}
 	return fails

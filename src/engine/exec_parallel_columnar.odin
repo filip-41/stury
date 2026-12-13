@@ -21,12 +21,19 @@ MAX_COL_PREDS :: 16
 ARROW_FLAT_CHUNK_ROWS :: 1024
 
 @(private = "file")
-to_parquet_preds :: proc "contextless" (preds: []query.Column_Pred, out: []parquet.Stat_Pred) -> int {
+to_col_preds :: proc "contextless" (preds: []query.Column_Pred, out: []tape.Col_Pred, allow_strict_ci := false) -> (res: []tape.Col_Pred, all_ok: bool) {
 	n := 0
+	all_ok = true
 	for p in preds {
-		if n >= len(out) { break }
-		if p.strict_columns || p.ci { continue }
-		op: parquet.Stat_Op
+		if n >= len(out) {
+			all_ok = false
+			break
+		}
+		if !allow_strict_ci && (p.strict_columns || p.ci) {
+			all_ok = false
+			continue
+		}
+		op: tape.Col_Op
 		#partial switch p.op {
 		case .Eq: op = .Eq
 		case .Ne: op = .Ne
@@ -34,52 +41,61 @@ to_parquet_preds :: proc "contextless" (preds: []query.Column_Pred, out: []parqu
 		case .Le: op = .Le
 		case .Gt: op = .Gt
 		case .Ge: op = .Ge
-		case:     continue
+		case:
+			all_ok = false
+			continue
 		}
-		val: parquet.Stat_Value
+		val: tape.Col_Value
 		#partial switch p.literal.kind {
 		case .Int:    val = p.literal.i
 		case .Double: val = p.literal.f
 		case .True:   val = true
 		case .False:  val = false
 		case .String: val = query.text_of(p.literal)
-		case:         continue
+		case:
+			all_ok = false
+			continue
 		}
 		out[n] = {column = p.column, op = op, value = val}
 		n += 1
+	}
+	return out[:n], all_ok
+}
+
+@(private = "file")
+count_batch_rows :: #force_inline proc "contextless" (batch: ^tape.Column_Batch) -> u64 {
+	if batch.row_mask == nil {
+		return u64(batch.nrows)
+	}
+	n := u64(0)
+	for m in batch.row_mask {
+		if m {
+			n += 1
+		}
 	}
 	return n
 }
 
 @(private = "file")
-to_arrow_preds :: proc "contextless" (preds: []query.Column_Pred, out: []arrow.Col_Pred) -> int {
-	n := 0
-	for p in preds {
-		if n >= len(out) { break }
-		if p.strict_columns || p.ci { continue }
-		op: arrow.Col_Op
-		#partial switch p.op {
-		case .Eq: op = .Eq
-		case .Ne: op = .Ne
-		case .Lt: op = .Lt
-		case .Le: op = .Le
-		case .Gt: op = .Gt
-		case .Ge: op = .Ge
-		case:     continue
-		}
-		val: arrow.Col_Value
-		#partial switch p.literal.kind {
-		case .Int:    val = p.literal.i
-		case .Double: val = p.literal.f
-		case .True:   val = true
-		case .False:  val = false
-		case .String: val = query.text_of(p.literal)
-		case:         continue
-		}
-		out[n] = {column = p.column, op = op, value = val}
-		n += 1
+run_columnar_agg_range :: proc(
+	src: []u8,
+	spec: Spec,
+	lo, hi: int,
+	filter: ^tape.Col_Filter,
+	ro: tape.Options,
+	cols: []tape.Batch_Col,
+	sink: tape.Agg_Sink_Proc,
+	sink_ctx: rawptr,
+	alloc: runtime.Allocator,
+	scan_stats: ^tape.Agg_Scan_Stats,
+) -> (handled: bool, err: tape.Error) {
+	#partial switch s in spec {
+	case parquet.Spec:
+		return parquet.agg_scan_rgs(src, lo, hi, filter, s, ro, cols, sink, sink_ctx, alloc, scan_stats)
+	case arrow.Spec:
+		return arrow.agg_scan_batches(src, lo, hi, filter, s, ro, cols, sink, sink_ctx, alloc, scan_stats)
 	}
-	return n
+	return false, nil
 }
 
 @(private = "file")
@@ -653,6 +669,7 @@ serial_blocks_pred_pushdown :: proc "contextless" (why: []string) -> bool {
 	return false
 }
 
+
 // Parallel and/or predicate-pushed `.Records_Parallel` / `.Records_Serial` execution for Parquet & Arrow.
 @(private)
 exec_columnar_records :: proc(
@@ -679,29 +696,20 @@ exec_columnar_records :: proc(
 		return {}, true, false
 	}
 
-	p_preds_buf: [MAX_COL_PREDS]parquet.Stat_Pred
-	a_preds_buf: [MAX_COL_PREDS]arrow.Col_Pred
-	p_filter: parquet.Stat_Filter
-	a_filter: arrow.Col_Filter
-	p_filter_ptr: ^parquet.Stat_Filter
-	a_filter_ptr: ^arrow.Col_Filter
+	preds_buf: [MAX_COL_PREDS]tape.Col_Pred
+	col_filter: tape.Col_Filter
+	col_filter_ptr: ^tape.Col_Filter
+	// Fused agg filter: unlike the generic pushdown above, strict/ci preds are
+	// included; the agg scan falls back unless every pred resolves exactly.
+	agg_preds_buf: [MAX_COL_PREDS]tape.Col_Pred
+	agg_filter: tape.Col_Filter
+	agg_filter_ptr: ^tape.Col_Filter
 	has_preds := false
 	if plan != nil && len(plan.hints.column_preds) > 0 && !serial_blocks_pred_pushdown(plan.serial_why) {
-		#partial switch _ in dec.spec {
-		case parquet.Spec:
-			np := to_parquet_preds(plan.hints.column_preds, p_preds_buf[:])
-			if np > 0 {
-				p_filter = {preds = p_preds_buf[:np], filter_rows = true}
-				p_filter_ptr = &p_filter
-				has_preds = true
-			}
-		case arrow.Spec:
-			na := to_arrow_preds(plan.hints.column_preds, a_preds_buf[:])
-			if na > 0 {
-				a_filter = {preds = a_preds_buf[:na], filter_rows = true}
-				a_filter_ptr = &a_filter
-				has_preds = true
-			}
+		if cpreds, _ := to_col_preds(plan.hints.column_preds, preds_buf[:]); len(cpreds) > 0 {
+			col_filter = {preds = cpreds, filter_rows = true}
+			col_filter_ptr = &col_filter
+			has_preds = true
 		}
 	}
 
@@ -712,6 +720,105 @@ exec_columnar_records :: proc(
 		opts.eval != nil &&
 		(plan == nil || len(plan.serial_why) == 0) &&
 		can_parallel_eval(opts.workers.init != nil, opts.eval_ctx, true, opts.eval_ctx_thread_safe)
+
+	// Fused column-batch aggregation (Parquet and Arrow): hint-active single-table
+	// grouped queries feed decoded RowGroups / RecordBatches to `opts.agg_batch`
+	// instead of per-row documents. Resolution failures fall back to the generic path.
+	batch_cols_dyn: [dynamic]tape.Batch_Col
+	defer delete(batch_cols_dyn)
+	batch_cols_req: []tape.Batch_Col
+	use_agg := false
+	if opts.agg_batch != nil && plan != nil && plan.hints.column_agg.active && ro.budget.nodes == 0 {
+		#partial switch _ in dec.spec {
+		case parquet.Spec, arrow.Spec:
+			hint := &plan.hints.column_agg
+			if cols_buf, cerr := make([dynamic]tape.Batch_Col, 0, len(hint.group_cols) + len(hint.aggs), opts.allocator); cerr == nil {
+				batch_cols_dyn = cols_buf
+				add_batch_col :: proc(cols: ^[dynamic]tape.Batch_Col, name: string, ci: bool) {
+					for &c in cols^ {
+						if c.name == name && c.ci == ci {
+							return
+						}
+					}
+					append(cols, tape.Batch_Col{name = name, ci = ci})
+				}
+				for gc in hint.group_cols {
+					add_batch_col(&batch_cols_dyn, gc.name, gc.ci)
+				}
+				for asp in hint.aggs {
+					if asp.column != "" {
+						add_batch_col(&batch_cols_dyn, asp.column, asp.ci)
+					}
+				}
+				batch_cols_req = batch_cols_dyn[:]
+				// When `batch_cols_req` is empty with `len(hint.aggs) > 0`, every agg is COUNT(*);
+				// with predicates, the fused mask count still beats per-row documents.
+				use_agg = len(batch_cols_req) > 0 || (len(hint.aggs) > 0 && len(plan.hints.column_preds) > 0)
+			}
+			if use_agg {
+				apreds, ok_p := to_col_preds(plan.hints.column_preds, agg_preds_buf[:], allow_strict_ci = true)
+				if !ok_p || len(apreds) < len(plan.hints.column_preds) {
+					// Fused filtering must serve every predicate exactly.
+					use_agg = false
+				} else if len(apreds) > 0 {
+					agg_filter = {preds = apreds, filter_rows = true}
+					agg_filter_ptr = &agg_filter
+				}
+			}
+		}
+	}
+	// Fused feed mutates the worker's SQL run state, so parallel tasks need
+	// per-worker contexts (`workers.init`), never a shared parent context.
+	// `workers.merge` is required: the hint is a subset of the parallel
+	// algebraic-group eligibility that makes sessions set it (`driver.odin`),
+	// and without it per-task groups would be silently dropped.
+	agg_par_ok := use_agg &&
+		unit_count >= 2 &&
+		ro.runner != nil &&
+		ro.runner.threads > 0 &&
+		opts.workers.init != nil &&
+		opts.workers.merge != nil &&
+		(plan == nil || len(plan.serial_why) == 0)
+
+	if use_agg && (!agg_par_ok || !can_par) {
+		Agg_Sink_Ctx :: struct {
+			batch_proc: Agg_Batch_Proc,
+			ctx:        rawptr,
+			err:        Exec_Error,
+			records:    u64,
+		}
+		agg_sink :: proc(c: rawptr, batch: ^tape.Column_Batch) -> bool {
+			sc := (^Agg_Sink_Ctx)(c)
+			sc.records += count_batch_rows(batch)
+			sc.err = sc.batch_proc(sc.ctx, batch)
+			return sc.err == .None
+		}
+		actx := Agg_Sink_Ctx{batch_proc = opts.agg_batch, ctx = opts.eval_ctx}
+		agg_scan_stats: tape.Agg_Scan_Stats
+		agg_handled, aerr := run_columnar_agg_range(src, dec.spec, 0, unit_count, agg_filter_ptr, ro, batch_cols_req, agg_sink, &actx, opts.allocator, &agg_scan_stats)
+		if agg_handled {
+			// The fused path builds no per-row documents, so the generic
+			// scan accounting never runs; feed --explain-analyze from
+			// the scan stats (nodes_built stays 0 by construction).
+			if opts.stats != nil {
+				scanned := agg_scan_stats.total_rows if agg_scan_stats.total_rows > 0 else actx.records
+				pruned := scanned - actx.records if scanned >= actx.records else 0
+				stats_add_records(opts.stats, scanned, actx.records, pruned)
+				opts.stats.bytes_scanned = u64(len(src)) - min(agg_scan_stats.bytes_pruned, u64(len(src)))
+			}
+			if actx.err == .Tainted {
+				return {}, false, true
+			}
+			if actx.err != .None {
+				return {err = actx.err}, true, false
+			}
+			if aerr != nil {
+				return {err = .No_Memory if is_alloc_err(aerr) else .Read_Error, read_err = aerr}, true, false
+			}
+			res.records = actx.records
+			return res, true, false
+		}
+	}
 
 	if !can_par && !has_preds {
 		return {}, false, false
@@ -796,7 +903,7 @@ exec_columnar_records :: proc(
 
 		#partial switch s in dec.spec {
 		case parquet.Spec:
-			lr := parquet.records_open_range(src, 0, unit_count, p_filter_ptr, .Elements, s, sro)
+			lr := parquet.records_open_range(src, 0, unit_count, col_filter_ptr, .Elements, s, sro)
 			defer tape.destroy_records(&lr)
 			if lr.err != nil {
 				return {err = .No_Memory if is_alloc_err(lr.err) else .Read_Error, read_err = lr.err}, true, false
@@ -819,7 +926,7 @@ exec_columnar_records :: proc(
 				res.read_err = lr.records.err
 			}
 		case arrow.Spec:
-			lr := arrow.records_open_range(src, 0, unit_count, a_filter_ptr, .Elements, s, sro)
+			lr := arrow.records_open_range(src, 0, unit_count, col_filter_ptr, .Elements, s, sro)
 			defer tape.destroy_records(&lr)
 			if lr.err != nil {
 				return {err = .No_Memory if is_alloc_err(lr.err) else .Read_Error, read_err = lr.err}, true, false
@@ -835,6 +942,9 @@ exec_columnar_records :: proc(
 				total_rows := arrow.records_total_rows(&lr)
 				pruned := total_rows - res.records if total_rows >= res.records else 0
 				stats_add_records(opts.stats, total_rows if total_rows > 0 else res.records, res.records, pruned)
+				// Arrow batches are never zone-map pruned (bytes_pruned stays
+				// 0), but bytes_scanned is still set, matching Parquet.
+				opts.stats.bytes_scanned = u64(len(src))
 			}
 			if lr.records.err != nil {
 				res.err = .No_Memory if is_alloc_err(lr.records.err) else .Read_Error
@@ -882,10 +992,13 @@ exec_columnar_records :: proc(
 		ro:             tape.Options,
 		scan_dem:       ^tape.Demand,
 		clear_partial:  bool,
-		p_filter:       ^parquet.Stat_Filter,
-		a_filter:       ^arrow.Col_Filter,
+		col_filter:     ^tape.Col_Filter,
 		eval:           Eval_Doc_Proc,
 		eval_ctx:       rawptr,
+		agg_batch:      Agg_Batch_Proc,
+		batch_cols_req: []tape.Batch_Col,
+		agg_filter:     ^tape.Col_Filter,
+		use_agg:        bool,
 		workers:        Worker_Hooks,
 		coalesce_emit:  bool,
 		file_index:     int,
@@ -905,10 +1018,13 @@ exec_columnar_records :: proc(
 		ro            = ro,
 		scan_dem      = scan_dem,
 		clear_partial = clear_partial,
-		p_filter      = p_filter_ptr,
-		a_filter      = a_filter_ptr,
+		col_filter    = col_filter_ptr,
+		agg_filter    = agg_filter_ptr,
 		eval          = opts.eval,
 		eval_ctx      = opts.eval_ctx,
+		agg_batch     = opts.agg_batch,
+		batch_cols_req = batch_cols_req,
+		use_agg       = use_agg && agg_par_ok,
 		workers       = opts.workers,
 		coalesce_emit = opts.coalesce_emit,
 		file_index    = opts.file_index,
@@ -979,9 +1095,64 @@ exec_columnar_records :: proc(
 			j.task_stats[k].nodes_built = local_nodes
 		}
 
+		Agg_Task_Ctx :: struct {
+			job:      ^Col_Rec_Job,
+			k:        int,
+			wctx:     rawptr,
+			has_wctx: bool,
+			err:      Exec_Error,
+			records:  u64,
+		}
+		agg_task_sink :: proc(c: rawptr, batch: ^tape.Column_Batch) -> bool {
+			sc := (^Agg_Task_Ctx)(c)
+			if !sc.has_wctx {
+				if sc.job.workers.init != nil {
+					sc.wctx = sc.job.workers.init(sc.job.eval_ctx, sc.k, hook.locked_allocator(&sc.job.alloc_wrap))
+					if sc.wctx == nil {
+						sc.err = .No_Memory
+						return false
+					}
+				}
+				sc.has_wctx = true
+			}
+			sc.records += count_batch_rows(batch)
+			sc.err = sc.job.agg_batch(sc.wctx, batch)
+			return sc.err == .None
+		}
+
+		if j.use_agg {
+			actx := Agg_Task_Ctx{job = j, k = k}
+			agg_scan_stats: tape.Agg_Scan_Stats
+			handled, aerr := run_columnar_agg_range(j.src, j.spec, lo, hi, j.agg_filter, chunk_ro, j.batch_cols_req, agg_task_sink, &actx, lalloc, &agg_scan_stats)
+			if handled {
+				wctx = actx.wctx
+				has_wctx = actx.has_wctx
+				slot.records = actx.records
+				if track_stats {
+					scanned := agg_scan_stats.total_rows if agg_scan_stats.total_rows > 0 else actx.records
+					j.task_stats[k].scanned = scanned
+					j.task_stats[k].matched = actx.records
+					j.task_stats[k].pruned = scanned - actx.records if scanned >= actx.records else 0
+					j.task_stats[k].bytes_pruned = agg_scan_stats.bytes_pruned
+				}
+				if actx.err == .Tainted {
+					slot.err, slot.tainted = .Tainted, true
+				} else if actx.err != .None {
+					slot.err = actx.err
+				} else if aerr != nil {
+					slot.err = .No_Memory if is_alloc_err(aerr) else .Read_Error
+					slot.read_err = aerr
+				}
+				return
+			}
+			// Resolution failed before any batch was fed: generic loop below.
+			has_wctx = false
+			wctx = j.eval_ctx
+		}
+
 		#partial switch s in j.spec {
 		case parquet.Spec:
-			lr := parquet.records_open_range(j.src, lo, hi, j.p_filter, .Elements, s, chunk_ro)
+			lr := parquet.records_open_range(j.src, lo, hi, j.col_filter, .Elements, s, chunk_ro)
 			defer tape.destroy_records(&lr)
 			if lr.err != nil {
 				slot.err = .No_Memory if is_alloc_err(lr.err) else .Read_Error
@@ -1042,7 +1213,7 @@ exec_columnar_records :: proc(
 			}
 
 		case arrow.Spec:
-			lr := arrow.records_open_range(j.src, lo, hi, j.a_filter, .Elements, s, chunk_ro)
+			lr := arrow.records_open_range(j.src, lo, hi, j.col_filter, .Elements, s, chunk_ro)
 			defer tape.destroy_records(&lr)
 			if lr.err != nil {
 				slot.err = .No_Memory if is_alloc_err(lr.err) else .Read_Error
@@ -1114,9 +1285,7 @@ exec_columnar_records :: proc(
 			tot_bytes_pruned += ts.bytes_pruned
 		}
 		stats_flush(opts.stats, tot_nodes, tot_scanned, tot_matched, tot_pruned)
-		if tot_bytes_pruned > 0 {
-			opts.stats.bytes_scanned = u64(len(src)) - min(tot_bytes_pruned, u64(len(src)))
-		}
+		opts.stats.bytes_scanned = u64(len(src)) - min(tot_bytes_pruned, u64(len(src)))
 	}
 
 	// If any worker tainted on partial demand before any output was emitted, rerun cleanly with whole row docs.

@@ -48,7 +48,8 @@ config_escape_decode_dotenv :: proc(t: ^testing.T) {
 
 	// Tab-indented `<<-EOF` heredoc inside `${...}` template closes cleanly.
 	hd_tpl := transmute([]u8)string("${<<-EOF\n  hi\n\tEOF\n}$${y}")
-	end_tpl := config.skip_hcl_template_span(hd_tpl, 0)
+	end_tpl, ok_tpl := config.skip_hcl_template_span(hd_tpl, 0)
+	testing.expect(t, ok_tpl)
 	testing.expect_value(t, string(hd_tpl[end_tpl:]), "$${y}")
 }
 

@@ -100,14 +100,14 @@ value_origin_path :: proc(h: ^Heap, v: Value, out: ^tape.Node_Path, count_siblin
 	}
 	alloc := out.allocator if out.allocator.procedure != nil else (h.allocator if h != nil else context.allocator)
 	if d, at, from_doc := value_doc_origin(v); from_doc {
-		return tape.node_path(&d.doc, at, out, alloc, count_siblings = count_siblings)
+		return tape.node_path(&d.doc, at, out, alloc, count_siblings = count_siblings, group_same_keys = d.flags & BLOCK_GROUPS_NAMES != 0)
 	}
 	if d, fi, from_fact := value_fact_origin(v); from_fact {
 		if u64(fi) >= u64(len(d.doc.facts)) {
 			return false, nil
 		}
 		f := d.doc.facts[fi]
-		pok := tape.node_path(&d.doc, f.node, out, alloc, count_siblings = count_siblings) or_return
+		pok := tape.node_path(&d.doc, f.node, out, alloc, count_siblings = count_siblings, group_same_keys = d.flags & BLOCK_GROUPS_NAMES != 0) or_return
 		if !pok {
 			return false, nil
 		}

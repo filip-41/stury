@@ -50,6 +50,11 @@ comparison_destroy :: proc(c: ^Comparison) {
 	c^ = {}
 }
 
+@(private = "file", require_results)
+is_key_change_keyword :: proc "contextless" (keyword: string) -> bool {
+	return keyword == "primaryKey" || keyword == "uniqueKeys" || keyword == "foreignKey"
+}
+
 @(private = "file")
 MAX_JUDGES :: 64
 
@@ -115,6 +120,34 @@ compare_noted :: proc(old, new: ^rules.Description, opts: Compare_Options, alloc
 	r.old_in_new = inclusion(&a, &b, out_alloc, &work, inner) or_return
 	r.new_in_old = inclusion(&b, &a, out_alloc, &work, inner) or_return
 	r.changes, r.truncated = changes_of(&a, &b, out_alloc, mem.dynamic_arena_allocator(&work), inner)
+	// Key facts (primaryKey/uniqueKeys/foreignKey) constrain whole datasets,
+	// while the inclusion proofs above judge single rows, so a key-only
+	// change leaves both verdicts at Yes. No single-row witness can prove
+	// the contradicted direction false at the dataset level either (the
+	// added key may be redundant, e.g. UNIQUE on the primary-key column),
+	// so that direction is downgraded to Unknown, never No: Narrows/Both/
+	// Unknown against backward (old_in_new), Widens/Both/Unknown against
+	// forward (new_in_old), at the key keyword, so `--compat` fails closed
+	// on it. The other direction keeps its Yes: it is provable there,
+	// because purely adding key groups only shrinks the valid datasets
+	// (so new still fits old) and purely removing them only grows them
+	// (so old still fits new); see `sql_set_effect`.
+	if r.old_in_new.verdict == .Yes {
+		for ch in r.changes {
+			if is_key_change_keyword(ch.keyword) && (ch.effect == .Narrows || ch.effect == .Both || ch.effect == .Unknown) {
+				r.old_in_new = {verdict = .Unknown, reason = ch.keyword}
+				break
+			}
+		}
+	}
+	if r.new_in_old.verdict == .Yes {
+		for ch in r.changes {
+			if is_key_change_keyword(ch.keyword) && (ch.effect == .Widens || ch.effect == .Both || ch.effect == .Unknown) {
+				r.new_in_old = {verdict = .Unknown, reason = ch.keyword}
+				break
+			}
+		}
+	}
 	return
 }
 

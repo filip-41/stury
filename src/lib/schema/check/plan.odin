@@ -544,12 +544,12 @@ plan_finish :: proc(b: ^Builder, tables_arena: ^mem.Dynamic_Arena, tables_alive:
 			} else {
 				l := &p.leaves[r.rule_set - 1]
 				r.leaf_kinds = l.kinds
-				if !l.has_enum {
+				if .Has_Enum not_in l.flags {
 					ff += {.Pure_Scalar}
-					if l.min_length == 0 && l.max_length == max(u64) && l.pattern == nil && l.formats == {} {
+					if l.min_length == 0 && l.max_length == max(u64) && l.pattern == nil && l.formats == {} && .Xsd_Calendar not_in l.flags {
 						ff += {.Pure_String}
 					}
-					if !l.minimum.set && !l.maximum.set && !l.multiple_of.set && !l.integer_spelled {
+					if !l.minimum.set && !l.maximum.set && !l.multiple_of.set && .Integer_Spelled not_in l.flags {
 						ff += {.Pure_Number}
 					}
 					if l.min_items == 0 && l.max_items == max(u64) {
@@ -606,7 +606,7 @@ name_bit :: #force_inline proc "contextless" (name: string) -> u64 #no_bounds_ch
 }
 
 @(private)
-member_hash :: #force_inline proc "contextless" (name: string) -> u32 #no_bounds_check {
+member_hash64 :: #force_inline proc "contextless" (name: string) -> u64 #no_bounds_check {
 	p, n := raw_data(name), len(name)
 	h := u64(0x9E3779B97F4A7C15) ~ u64(n)
 	if n >= 8 {
@@ -615,26 +615,32 @@ member_hash :: #force_inline proc "contextless" (name: string) -> u32 #no_bounds
 			b := intrinsics.unaligned_load((^u64)(p[n - 8:]))
 			h = (h ~ a) * 0xBF58476D1CE4E5B9
 			h = (h ~ b) * 0x94D049BB133111EB
-			return u32(h ~ (h >> 32))
+			return h
 		}
 		i := 0
 		for ; i + 8 <= n; i += 8 {
 			h = (h ~ intrinsics.unaligned_load((^u64)(p[i:]))) * 0xBF58476D1CE4E5B9
 		}
 		if i < n { h = (h ~ intrinsics.unaligned_load((^u64)(p[n - 8:]))) * 0x94D049BB133111EB }
-		return u32(h ~ (h >> 32))
+		return h
 	}
 	if n >= 4 {
 		a := u64(intrinsics.unaligned_load((^u32)(p)))
 		b := u64(intrinsics.unaligned_load((^u32)(p[n - 4:])))
 		h = (h ~ a ~ (b << 32)) * 0xBF58476D1CE4E5B9
-		return u32(h ~ (h >> 32))
+		return h
 	}
 	tail := u64(0)
 	for j in 0 ..< n {
 		tail |= u64(p[j]) << (8 * uint(j))
 	}
 	h = (h ~ tail) * 0xBF58476D1CE4E5B9
+	return h
+}
+
+@(private)
+member_hash :: #force_inline proc "contextless" (name: string) -> u32 #no_bounds_check {
+	h := member_hash64(name)
 	return u32(h ~ (h >> 32))
 }
 

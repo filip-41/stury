@@ -316,7 +316,7 @@ records_scan_flat_fast_impl :: #force_inline proc(
 			continue
 		}
 		when USE_FILTER {
-			if r.row_in_rg == 0 && len(active_preds) > 0 && !resolved_rg_may_match(rg, &r.tree, active_preds) {
+			if r.row_in_rg == 0 && len(active_preds) > 0 && !resolved_rg_may_match(rg, &r.tree, active_preds, .Invalid_Utf8 in r.opts.tolerate) {
 				r.bytes_pruned += u64(max(rg.total_compressed_size, 0))
 				r.rg_idx += 1
 				continue
@@ -426,7 +426,7 @@ records_scan_flat_fast_impl :: #force_inline proc(
 				#no_bounds_check for row < rg_rows && m_cnt < want {
 					ok_row := true
 					for rp in active_preds {
-						if !row_cell_matches_pred(slab, r.cur_flat_cols[rp.col_idx][row], rp.pred) {
+						if !tape.col_cell_matches_pred(slab, r.cur_flat_cols[rp.col_idx][row], rp.pred, number_value) {
 							ok_row = false
 							break
 						}
@@ -570,7 +570,7 @@ records_next_flat_rg :: proc(
 			r.rg_idx += 1
 			continue
 		}
-		if n_preds > 0 && !resolved_rg_may_match(rg, &r.tree, active_preds) {
+		if n_preds > 0 && !resolved_rg_may_match(rg, &r.tree, active_preds, .Invalid_Utf8 in r.opts.tolerate) {
 			r.bytes_pruned += u64(max(rg.total_compressed_size, 0))
 			r.rg_idx += 1
 			continue

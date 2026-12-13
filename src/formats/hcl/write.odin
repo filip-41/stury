@@ -3,7 +3,10 @@ package hcl
 import "base:runtime"
 import "core:io"
 import "core:slice"
+import "core:strings"
+import "core:unicode/utf8"
 import "stury:lib/base/kernel"
+import "stury:lib/base/spell"
 import "stury:lib/codec/config"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
@@ -644,8 +647,411 @@ write_block_open :: proc(t: ^Writing, node: tape.Node_Index, depth: int, label_l
 	return t.out.err == nil
 }
 
+// Trims ASCII spaces and tabs from both ends of `s` without a context or allocation.
 @(private = "file")
-write_scalar :: proc(t: ^Writing, node: tape.Node_Index) -> (ends_heredoc: bool, ok: bool) #no_bounds_check {
+heredoc_trim_hws :: proc "contextless" (s: string) -> string #no_bounds_check {
+	i, j := 0, len(s)
+	for i < j && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r') {
+		i += 1
+	}
+	for j > i && (s[j - 1] == ' ' || s[j - 1] == '\t' || s[j - 1] == '\r') {
+		j -= 1
+	}
+	return s[i:j]
+}
+
+// Reports whether `s` has a line whose only non-space text is `marker`, which would close a heredoc early.
+@(private = "file")
+heredoc_marker_used :: proc "contextless" (s, marker: string) -> bool #no_bounds_check {
+	start := 0
+	for start <= len(s) {
+		end := strings.index_byte(s[start:], '\n')
+		line := s[start:] if end < 0 else s[start:start+end]
+		if heredoc_trim_hws(line) == marker {
+			return true
+		}
+		if end < 0 {
+			break
+		}
+		start += end + 1
+	}
+	return false
+}
+
+// Writes heredoc body text, doubling `${` / `%{` when the value is literal rather than a live template.
+@(private = "file")
+write_heredoc_text :: proc(out: ^write.Out, s: string, escape_templates: bool) {
+	if !escape_templates {
+		put_str(out, s)
+		return
+	}
+	i := 0
+	for i < len(s) {
+		c := s[i]
+		if (c == '$' || c == '%') && i + 1 < len(s) && s[i + 1] == '{' {
+			write.put_byte(out, c)
+			write.put_byte(out, c)
+			write.put_byte(out, '{')
+			i += 2
+			continue
+		}
+		write.put_byte(out, c)
+		i += 1
+	}
+}
+
+// Writes `s` as an HCL heredoc at `depth`, preserving the native marker when the document came from HCL. False when
+// `s` cannot be spelled as a heredoc (no trailing newline), so the caller can fall back to a quoted string.
+@(private)
+write_heredoc :: proc(
+	out: ^write.Out,
+	doc: ^tape.Document,
+	opts: Write_Options,
+	node: tape.Node_Index,
+	s: string,
+	depth: int,
+	style: tape.Style,
+	is_hcl, native_clean: bool,
+) -> bool #no_bounds_check {
+	if len(s) == 0 || s[len(s) - 1] != '\n' {
+		return false
+	}
+	vn := doc.nodes[node]
+	indented := style == .Literal
+	marker := ""
+	if is_hcl && .Held not_in doc.flags && vn.spelling & SPELLING_HEREDOC_MASK != 0 {
+		indented = vn.spelling & SPELLING_HEREDOC_INDENT != 0
+		raw := doc.src[vn.lo:][:vn.n]
+		if nl := strings.index_byte(string(raw), '\n'); nl > 2 {
+			m := raw[2:nl]
+			if len(m) > 0 && m[len(m) - 1] == '\r' {
+				m = m[:len(m) - 1]
+			}
+			if len(m) > 0 && m[0] == '-' {
+				m = m[1:]
+			}
+			if len(m) > 0 && is_hcl_ident(string(m)) {
+				marker = string(m)
+			}
+		}
+	}
+	marker_buf: [32]u8 = ---
+	if marker == "" {
+		marker = "EOT"
+		if heredoc_marker_used(s, marker) {
+			marker_buf[0], marker_buf[1], marker_buf[2] = 'E', 'O', 'T'
+			for i in 1 ..< 1000 {
+				n := 3 + spell.put_i64(&marker_buf[3], i64(i))
+				candidate := string(marker_buf[:n])
+				if !heredoc_marker_used(s, candidate) {
+					marker = candidate
+					break
+				}
+			}
+		}
+	}
+	// A preserved native marker can still collide with a body line, and the generated search can exhaust
+	// EOT..EOT999; refuse the heredoc (quoted-string fallback) before anything is written.
+	if heredoc_marker_used(s, marker) {
+		return false
+	}
+
+	escape_templates := !tape.template_syntax(doc, node)
+	use_raw_body := false
+	raw_body: []u8
+	raw_min_indent := 0
+	if !escape_templates && native_clean && .Held not_in doc.flags && vn.spelling & SPELLING_HEREDOC_MASK != 0 && vn.lo <= u64(len(doc.src)) && u64(vn.n) <= u64(len(doc.src)) - vn.lo {
+		if rb, rmin, rok := heredoc_body_and_indent(doc.src[vn.lo:][:vn.n], (vn.spelling & SPELLING_HEREDOC_INDENT) != 0); rok && len(rb) > 0 {
+			use_raw_body, raw_body, raw_min_indent = true, rb, rmin
+		}
+	}
+
+	if indented {
+		// HCL2 `<<-` only strips ASCII spaces (never tabs) and skips all-space lines when computing min indent.
+		if opts.tab {
+			return false
+		}
+		has_non_space := false
+		for i in 0 ..< len(s) {
+			c := s[i]
+			if c != ' ' && c != '\r' && c != '\n' {
+				has_non_space = true
+				break
+			}
+		}
+		if !has_non_space {
+			return false
+		}
+	}
+
+	put_str(out, "<<-" if indented else "<<")
+	put_str(out, marker)
+	write.put_byte(out, '\n')
+
+	if use_raw_body {
+		start := 0
+		for start < len(raw_body) {
+			end := start
+			for end < len(raw_body) && raw_body[end] != '\n' {
+				end += 1
+			}
+			line_hi := end - 1 if (end > start && raw_body[end - 1] == '\r') else end
+			line_lo := start
+			strip := 0
+			for strip < raw_min_indent && line_lo + strip < line_hi && raw_body[line_lo + strip] == ' ' {
+				strip += 1
+			}
+			line := string(raw_body[line_lo + strip : line_hi])
+			if indented && len(line) > 0 {
+				config.write_indent(out, depth + 1, opts)
+			}
+			if len(line) > 0 {
+				put_str(out, line)
+			}
+			write.put_byte(out, '\n')
+			if end >= len(raw_body) {
+				break
+			}
+			start = end + 1
+		}
+		if indented {
+			config.write_indent(out, depth, opts)
+		}
+	} else if indented {
+		start := 0
+		for start < len(s) {
+			end := strings.index_byte(s[start:], '\n')
+			line := s[start:] if end < 0 else s[start:start + end]
+			if len(line) > 0 {
+				config.write_indent(out, depth + 1, opts)
+				write_heredoc_text(out, line, escape_templates)
+			}
+			write.put_byte(out, '\n')
+			if end < 0 {
+				break
+			}
+			start += end + 1
+		}
+		config.write_indent(out, depth, opts)
+	} else {
+		write_heredoc_text(out, s, escape_templates)
+	}
+	put_str(out, marker)
+	return out.err == nil
+}
+
+@(private = "file")
+can_copy_raw_hcl_quoted :: proc "contextless" (t: ^Writing, node: tape.Node_Index) -> bool #no_bounds_check {
+	doc := t.w.doc
+	if !t.native_clean || .Held in doc.flags || t.opts.ascii {
+		return false
+	}
+	nd := doc.nodes[node]
+	if nd.kind != .String || (nd.spelling & tape.SPELLING_QUOTED) == 0 || (nd.spelling & SPELLING_HEREDOC_MASK) != 0 {
+		return false
+	}
+	if (nd.spelling & tape.SPELLING_TEMPLATE) == 0 {
+		return false
+	}
+	return nd.lo <= u64(len(doc.src)) && u64(nd.n) <= u64(len(doc.src)) - nd.lo
+}
+
+// Writes a balanced `${...}` / `%{...}` live template span, escaping non-ASCII code points inside nested
+// string literals when `ascii` is true while preserving comments and nested heredocs intact.
+@(private = "file")
+write_hcl_template_span :: proc(out: ^write.Out, span: string, ascii: bool) #no_bounds_check {
+	if !ascii || is_ascii_str(span) {
+		put_str(out, span)
+		return
+	}
+	raw := transmute([]u8)span
+	n := len(raw)
+	STACK_CAP :: 4096
+	stack: [STACK_CAP / 64]u64
+	sp := 1
+	put_str(out, span[:2])
+	i := 2
+	for i < n && sp > 0 {
+		top := sp - 1
+		in_str := (stack[top >> 6] & (u64(1) << uint(top & 63))) != 0
+		c := raw[i]
+		if in_str {
+			if c >= 0x80 {
+				r, rlen := utf8.decode_rune_in_string(span[i:])
+				if rlen <= 0 {
+					rlen = 1
+				}
+				esc_buf: [12]u8 = ---
+				write.put(out, config.unicode_escape_bytes(r, &esc_buf))
+				i += rlen
+				continue
+			}
+			if c == '\\' {
+				step := 2 if i + 1 < n else 1
+				put_str(out, span[i : i + step])
+				i += step
+				continue
+			}
+			if c == '"' {
+				sp -= 1
+				write.put_byte(out, '"')
+				i += 1
+				continue
+			}
+			if (c == '$' || c == '%') && i + 2 < n && raw[i + 1] == c && raw[i + 2] == '{' {
+				put_str(out, span[i : i + 3])
+				i += 3
+				continue
+			}
+			if (c == '$' || c == '%') && i + 1 < n && raw[i + 1] == '{' && sp < STACK_CAP {
+				stack[sp >> 6] &~= u64(1) << uint(sp & 63)
+				sp += 1
+				put_str(out, span[i : i + 2])
+				i += 2
+				continue
+			}
+			write.put_byte(out, c)
+			i += 1
+			continue
+		}
+		switch c {
+		case '"':
+			if sp < STACK_CAP {
+				stack[sp >> 6] |= u64(1) << uint(sp & 63)
+				sp += 1
+			}
+			write.put_byte(out, '"')
+			i += 1
+		case '{':
+			if sp < STACK_CAP {
+				stack[sp >> 6] &~= u64(1) << uint(sp & 63)
+				sp += 1
+			}
+			write.put_byte(out, '{')
+			i += 1
+		case '}':
+			sp -= 1
+			write.put_byte(out, '}')
+			i += 1
+		case '#':
+			start := i
+			i += 1
+			for i < n && raw[i] != '\n' {
+				i += 1
+			}
+			put_str(out, span[start:i])
+		case '/':
+			if i + 1 < n && raw[i + 1] == '/' {
+				start := i
+				i += 2
+				for i < n && raw[i] != '\n' {
+					i += 1
+				}
+				put_str(out, span[start:i])
+			} else if i + 1 < n && raw[i + 1] == '*' {
+				start := i
+				i += 2
+				for i + 1 < n && !(raw[i] == '*' && raw[i + 1] == '/') {
+					i += 1
+				}
+				i = min(i + 2, n)
+				put_str(out, span[start:i])
+			} else {
+				write.put_byte(out, c)
+				i += 1
+			}
+		case '<':
+			if i + 1 < n && raw[i + 1] == '<' {
+				next_i, _ := config.skip_hcl_heredoc(raw, i, true)
+				put_str(out, span[i:next_i])
+				i = next_i
+			} else {
+				write.put_byte(out, c)
+				i += 1
+			}
+		case:
+			write.put_byte(out, c)
+			i += 1
+		}
+	}
+	if i < n {
+		put_str(out, span[i:])
+	}
+}
+
+// Writes `s` as an HCL double-quoted string; when `template` is true, balanced `${...}` / `%{...}`
+// expressions and `$${` / `%%{` escapes pass through without double-escaping inner quotes or backslashes.
+@(private = "file")
+write_hcl_quoted :: proc(out: ^write.Out, s: string, ascii: bool, template: bool) #no_bounds_check {
+	if !template {
+		config.write_double_quoted(out, s, ascii, escape_hcl_templates = true)
+		return
+	}
+	write.put_byte(out, '"')
+	raw := transmute([]u8)s
+	seg, i, n := 0, 0, len(raw)
+	for i < n {
+		b := raw[i]
+		if b == '$' || b == '%' {
+			if i + 2 < n && raw[i + 1] == b && raw[i + 2] == '{' {
+				config.write_double_quoted_body(out, s[seg:i], ascii, false, true)
+				put_str(out, s[i : i + 3])
+				i += 3
+				seg = i
+				continue
+			}
+			if i + 1 < n && raw[i + 1] == '{' {
+				if end, ok := config.skip_hcl_template_span(raw, i); ok {
+					config.write_double_quoted_body(out, s[seg:i], ascii, false, true)
+					write_hcl_template_span(out, s[i:end], ascii)
+					i = end
+					seg = i
+					continue
+				}
+			}
+		}
+		i += 1
+	}
+	config.write_double_quoted_body(out, s[seg:], ascii, false, true)
+	write.put_byte(out, '"')
+}
+
+@(private)
+append_hcl_quoted :: proc(out: ^[dynamic]u8, s: string, ascii: bool, template: bool) -> runtime.Allocator_Error {
+	if !template {
+		return config.append_double_quoted(out, s, ascii, escape_hcl_templates = true)
+	}
+	alloc := out.allocator if out.allocator.procedure != nil else context.allocator
+	tmp: write.Out
+	write.out_start(&tmp, alloc, {}, len(s) + 16) or_return
+	defer write.out_drop(&tmp)
+	write_hcl_quoted(&tmp, s, ascii, true)
+	if tmp.err != nil {
+		if aerr, ok := tmp.err.(runtime.Allocator_Error); ok {
+			return aerr
+		}
+		return .Out_Of_Memory
+	}
+	append(out, ..tmp.buf[:tmp.cursor]) or_return
+	return nil
+}
+
+@(private = "file")
+write_quoted_node :: proc(t: ^Writing, node: tape.Node_Index, s: string) #no_bounds_check {
+	doc := t.w.doc
+	template := t.is_hcl && tape.template_syntax(doc, node)
+	if template && can_copy_raw_hcl_quoted(t, node) {
+		nd := doc.nodes[node]
+		write.put_byte(t.out, '"')
+		put_str(t.out, string(doc.src[nd.lo:][:nd.n]))
+		write.put_byte(t.out, '"')
+		return
+	}
+	write_hcl_quoted(t.out, s, t.opts.ascii, template)
+}
+
+@(private = "file")
+write_scalar :: proc(t: ^Writing, node: tape.Node_Index, depth: int) -> (ends_heredoc: bool, ok: bool) #no_bounds_check {
 	doc := t.w.doc
 	nd := doc.nodes[node]
 	switch nd.kind {
@@ -677,12 +1083,18 @@ write_scalar :: proc(t: ^Writing, node: tape.Node_Index) -> (ends_heredoc: bool,
 			}
 			return false, false
 		}
+		style := node_style(t, node)
 		// Honor explicit `.Style = .Plain` on HCL documents (e.g. `.@style = "plain"`) when `s` is a valid HCL expression.
-		if t.is_hcl && node_style(t, node) == .Plain && (!t.opts.ascii || is_ascii_str(s)) && is_valid_plain_expr(s, t.w.allocator) {
+		if t.is_hcl && style == .Plain && (!t.opts.ascii || is_ascii_str(s)) && is_valid_plain_expr(s, t.w.allocator) {
 			ends_heredoc = plain_ends_with_heredoc(s)
 			put_str(t.out, s)
+		} else if t.is_hcl && (style == .Literal || style == .Multiline_Single) && (!t.opts.ascii || is_ascii_str(s)) && write_heredoc(t.out, doc, t.opts, node, s, depth, style, t.is_hcl, t.native_clean) {
+			ends_heredoc = true
 		} else {
-			config.write_double_quoted(t.out, s, t.opts.ascii, escape_hcl_templates = true)
+			if t.w.err != nil || t.out.err != nil {
+				return false, false
+			}
+			write_quoted_node(t, node, s)
 		}
 	case .Plain:
 		s, sok := write.text_of(&t.w, node)
@@ -736,6 +1148,7 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 		doc.format == &FORMATS[.Hcl] &&
 		.Tolerated not_in doc.flags &&
 		.Held not_in doc.flags &&
+		.Templates not_in doc.flags &&
 		.Styles in doc.flags &&
 		len(doc.facts) == 0 &&
 		(doc.present & tape.COMMENTS) == {} &&
@@ -964,13 +1377,13 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 			if cur_kind == .Body || (is_hcl_ident(kstr) && (!opts.ascii || is_ascii_str(kstr))) {
 				put_str(out, kstr)
 			} else {
-				config.write_double_quoted(out, kstr, opts.ascii, escape_hcl_templates = true)
+				write_quoted_node(&t, m.key, kstr)
 			}
 			put_str(out, " = ")
 		}
 
 		if vnd.kind <= .Plain {
-			ends_hd, sok := write_scalar(&t, m.value)
+			ends_hd, sok := write_scalar(&t, m.value, cur_depth)
 			if !sok {
 				break
 			}

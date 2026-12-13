@@ -21,8 +21,8 @@ Spec :: enum u8 {
 // element with a child element, and the document) and `expansion`, which the entity references of a text count
 // against. `format` takes `tape.Xml_Options`, and a read refuses another format's. Of `tolerate` XML takes
 // `.Unread_Entity`, and refuses `.Invalid_Utf8` as `Bad_Option{"tolerate"}`, as it reads no ill-formed UTF-8. The
-// others name rules of tokens XML has none of, so they change nothing. A runner builds a long text with no document
-// type declaration on its threads.
+// others name rules of tokens XML has none of, so they change nothing. A runner builds or validates a long text
+// with no document type declaration (or an external-only one) on its threads.
 Options :: tape.Options
 
 CAPS :: tape.Caps{}
@@ -47,7 +47,8 @@ as :: proc "contextless" (spec: Spec) -> ^tape.Format {
 }
 
 // Returns the error in `src`, or nil when `src` is one well-formed XML document. Only a text nesting past
-// `WALK_LEVELS`, a DTD and a namespace declaration whose URI needs decoding allocate.
+// `WALK_LEVELS`, a DTD and a namespace declaration whose URI needs decoding allocate. A long text with no
+// document type declaration (or an external-only one) is validated on the threads of `opts.runner`, as a build reads it.
 @(require_results)
 validate :: #force_inline proc(src: []u8, spec := Spec.Xml, opts := Options{}, allocator := context.allocator) -> tape.Error {
 	hook.probe_stack(READ_STACK)
@@ -58,6 +59,9 @@ validate :: #force_inline proc(src: []u8, spec := Spec.Xml, opts := Options{}, a
 	case .Xml:
 		if opts.pieces != nil {
 			return validate_pieces(src, .Xml, opts, allocator)
+		}
+		if opts.runner != nil && opts.runner.threads > 0 && len(src) >= tape.PARALLEL_FROM && opts.budget.steps == 0 && opts.budget.nodes == 0 && tape.options_refused(&FORMATS[spec], opts) == nil && tape.validate_dups(&FORMATS[spec], opts) {
+			return validate_parallel(src, opts, allocator)
 		}
 		if tape.read_lax(opts) {
 			return validate_as(src, .Xml, true, opts, allocator)

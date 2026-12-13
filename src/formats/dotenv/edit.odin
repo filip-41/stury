@@ -108,6 +108,46 @@ DOTENV_COMMENT_SPEC :: edit.Line_Comment_Spec{
 	indent_head = false,
 }
 
+@(private = "file")
+dotenv_base_key :: proc "contextless" (doc: ^tape.Document, kn: tape.Node_Index) -> string #no_bounds_check {
+	t := doc.nodes[kn]
+	return string(tape.span_bytes(doc, t.lo, t.n))
+}
+
+@(private = "file")
+Dotenv_Base_Member :: struct {
+	kn, vn: tape.Node_Index,
+}
+
+@(private = "file")
+collect_dotenv_base_members :: proc(
+	doc: ^tape.Document,
+	container: tape.Node_Index,
+	scratch: runtime.Allocator,
+) -> (list: [dynamic]Dotenv_Base_Member, err: edit.Error) {
+	list.allocator = scratch
+	r := tape.Reader{doc = doc}
+	c, p, cerr := tape.children(r, container, scratch, .Group)
+	if cerr != nil {
+		return nil, cerr
+	}
+	if p != .Found {
+		return list, nil
+	}
+	defer tape.destroy_children(&c)
+	for {
+		kn, vn, np := tape.next_child(r, &c, .Group)
+		if np != .Found {
+			break
+		}
+		if _, aerr := append(&list, Dotenv_Base_Member{kn = kn, vn = vn}); aerr != nil {
+			delete(list)
+			return nil, aerr
+		}
+	}
+	return list, nil
+}
+
 @(private = "file", require_results)
 commit_flat :: proc(ov: ^Overlay, spec: Spec, opts: Edit_Options, allocator: runtime.Allocator) -> (res: Commit_Result, err: Edit_Error) {
 	cx := Edit_Cx{spec = spec, opts = opts}
@@ -126,26 +166,68 @@ commit_flat :: proc(ov: ^Overlay, spec: Spec, opts: Edit_Options, allocator: run
 		return full_rewalk_commit(doc, ov, &cx, scratch, allocator)
 	}
 
-	reader := tape.Reader{doc = doc}
-	c_check, _, cc_err := tape.children(reader, tape.ROOT, scratch)
-	if cc_err != nil {
-		return {}, cc_err
-	}
-	has_dups := !c_check.once
-	tape.destroy_children(&c_check)
-	if has_dups {
-		return full_rewalk_commit(doc, ov, &cx, scratch, allocator)
-	}
-
 	members, owned_keys := edit.effective_members(ov, ov.root, scratch) or_return
 	defer edit.destroy_effective_members(members, owned_keys, scratch)
 
-	n_base, _, lerr := tape.length(reader, tape.ROOT, scratch)
-	if lerr != nil {
-		return {}, lerr
-	}
-	survived := make([]bool, n_base, scratch)
+	base_list := collect_dotenv_base_members(doc, tape.ROOT, scratch) or_return
+	defer delete(base_list)
+	survived := make([]bool, len(base_list), scratch) or_return
 	defer delete(survived, scratch)
+
+	// Keep every occurrence of a key that is still present. A deleted key loses all its occurrences; a rename keeps
+	// only the targeted (last) occurrence, which the key splice rewrites, and deletes earlier duplicates; a value
+	// edit splices the targeted occurrence and leaves earlier duplicates untouched.
+	use_maps := len(base_list) > 32
+	val_to_idx: map[tape.Node_Index]int
+	surviving_keys: map[string]struct{}
+	defer {
+		delete(val_to_idx)
+		delete(surviving_keys)
+	}
+	if use_maps {
+		val_to_idx = make(map[tape.Node_Index]int, len(base_list), scratch) or_return
+		surviving_keys = make(map[string]struct{}, max(len(members), 1), scratch) or_return
+		for bm, idx in base_list {
+			val_to_idx[bm.vn] = idx
+		}
+		for m in members {
+			if m.is_inserted {
+				continue
+			}
+			if m.renamed {
+				if idx, ok := val_to_idx[m.base_val]; ok {
+					survived[idx] = true
+				}
+			} else {
+				surviving_keys[m.key] = {}
+			}
+		}
+		for bm, idx in base_list {
+			if dotenv_base_key(doc, bm.kn) in surviving_keys {
+				survived[idx] = true
+			}
+		}
+	} else {
+		for m in members {
+			if m.is_inserted {
+				continue
+			}
+			if m.renamed {
+				for bm, idx in base_list {
+					if bm.vn == m.base_val {
+						survived[idx] = true
+						break
+					}
+				}
+				continue
+			}
+			for bm, idx in base_list {
+				if dotenv_base_key(doc, bm.kn) == m.key {
+					survived[idx] = true
+				}
+			}
+		}
+	}
 
 	splices := make([dynamic]edit.Splice, scratch)
 	owned_bufs := make([dynamic][dynamic]u8, scratch)
@@ -178,22 +260,39 @@ commit_flat :: proc(ov: ^Overlay, spec: Spec, opts: Edit_Options, allocator: run
 			append(&insert_buf, eol) or_return
 			continue
 		}
-		if saw_insert || m.base_idx < prev_base_idx {
+		bm_idx := m.base_idx
+		if m.base_val != tape.NO_NODE {
+			if use_maps {
+				if idx, ok := val_to_idx[m.base_val]; ok {
+					bm_idx = idx
+				}
+			} else {
+				for bm, i in base_list {
+					if bm.vn == m.base_val {
+						bm_idx = i
+						break
+					}
+				}
+			}
+		}
+		if bm_idx < 0 || bm_idx >= len(base_list) {
 			return full_rewalk_commit(doc, ov, &cx, scratch, allocator)
 		}
-		prev_base_idx = m.base_idx
-		if m.base_idx >= 0 && m.base_idx < len(survived) {
-			survived[m.base_idx] = true
+		if saw_insert || bm_idx < prev_base_idx {
+			return full_rewalk_commit(doc, ov, &cx, scratch, allocator)
 		}
+		prev_base_idx = bm_idx
+		survived[bm_idx] = true
 
 		if m.renamed {
 			kbuf := make([dynamic]u8, scratch)
 			pushed := false
 			defer if !pushed { delete(kbuf) }
 			dotenv_spell_key(m.key, &kbuf) or_return
-			kt := doc.nodes[m.base_key]
+			rename_kn := base_list[bm_idx].kn
+			kt := doc.nodes[rename_kn]
 			k_lo, k_hi := dotenv_value_span(doc.src, kt)
-			append(&splices, edit.Splice{lo = k_lo, hi = k_hi, text = kbuf[:], seq = len(splices), base_node = m.base_key}) or_return
+			append(&splices, edit.Splice{lo = k_lo, hi = k_hi, text = kbuf[:], seq = len(splices), base_node = rename_kn}) or_return
 			append(&owned_bufs, kbuf) or_return
 			pushed = true
 		}
@@ -204,10 +303,10 @@ commit_flat :: proc(ov: ^Overlay, spec: Spec, opts: Edit_Options, allocator: run
 					if !edit.facts_only_comments(child.facts[:], true) {
 						return full_rewalk_commit(doc, ov, &cx, scratch, allocator)
 					}
-					kt := doc.nodes[m.base_key]
-					vt := doc.nodes[m.base_val]
+					kt := doc.nodes[base_list[bm_idx].kn]
+					vt := doc.nodes[base_list[bm_idx].vn]
 					_, val_hi := dotenv_value_span(doc.src, vt)
-					edit.emit_line_comment_splices(doc, m.base_val, child.facts[:], kt.lo, val_hi, false, eol, DOTENV_COMMENT_SPEC, &splices, &owned_bufs, scratch) or_return
+					edit.emit_line_comment_splices(doc, base_list[bm_idx].vn, child.facts[:], kt.lo, val_hi, false, eol, DOTENV_COMMENT_SPEC, &splices, &owned_bufs, scratch) or_return
 				}
 				if child.state == .Replaced || (child.has_edits && len(child.facts) == 0) {
 					vbuf := make([dynamic]u8, scratch)
@@ -237,29 +336,17 @@ commit_flat :: proc(ov: ^Overlay, spec: Spec, opts: Edit_Options, allocator: run
 		}
 	}
 
-	// Emit line deletions for any base member removed from the overlay.
-	if n_base > 0 {
-		c, _, cerr := tape.children(reader, tape.ROOT, scratch)
-		if cerr != nil {
-			return {}, cerr
+	// Emit line deletions for every base occurrence of a key removed from the overlay.
+	for bm, idx in base_list {
+		if survived[idx] {
+			continue
 		}
-		defer tape.destroy_children(&c)
-		idx := 0
-		for {
-			kn, vn, p := tape.next_child(reader, &c)
-			if p != .Found {
-				break
-			}
-			if idx < len(survived) && !survived[idx] {
-				kt := doc.nodes[kn]
-				vt := doc.nodes[vn]
-				_, val_hi := dotenv_value_span(doc.src, vt)
-				l_lo := line_start(doc.src, kt.lo)
-				l_hi := next_line(doc.src, val_hi)
-				append(&splices, edit.Splice{lo = l_lo, hi = l_hi, seq = len(splices), base_node = vn}) or_return
-			}
-			idx += 1
-		}
+		kt := doc.nodes[bm.kn]
+		vt := doc.nodes[bm.vn]
+		_, val_hi := dotenv_value_span(doc.src, vt)
+		l_lo := line_start(doc.src, kt.lo)
+		l_hi := next_line(doc.src, val_hi)
+		append(&splices, edit.Splice{lo = l_lo, hi = l_hi, seq = len(splices), base_node = bm.vn}) or_return
 	}
 
 	if len(insert_buf) > 0 {

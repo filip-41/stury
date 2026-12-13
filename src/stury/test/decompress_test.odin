@@ -11,6 +11,8 @@ import "stury:engine"
 import "stury:formats/json"
 import "stury:lib/core/tape"
 import "stury:formats/msgpack"
+import "stury:formats/sheet"
+import "stury:lib/ops/edit"
 import "stury:stury"
 import "stury:testkit"
 import "stury:formats/yaml"
@@ -328,4 +330,49 @@ stury_decompress_negative_and_unmarshal_safety :: proc(t: ^testing.T) {
 	exp_err := stury.validate(big_gz, json.Spec.Json, {budget = {expansion = 512}})
 	exp_ex, is_exp_ex := exp_err.(tape.Exceeded)
 	testing.expectf(t, is_exp_ex && exp_ex.kind == .Memory, "expected Exceeded on budget.expansion, got %v", exp_err)
+}
+
+@(test)
+stury_xlsx_gz_surgical_edit_no_leak :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Build a clean `.xlsx` via `stury.write_value` (or `sheet.write`), gzip-wrap it,
+	// build via `stury.build` (retaining decompressed archive on `doc.ext.sheet.archive` with `heap_archive = true`),
+	// edit a cell, commit surgically, and verify zero leaks!
+	src_json := `[{"name":"alice","score":42},{"name":"bob","score":10}]`
+	jdoc, jerr := stury.build(transmute([]u8)src_json, json.Spec.Json)
+	testing.expect_value(t, jerr, nil)
+	defer tape.destroy(&jdoc)
+
+	xlsx_bytes, _, werr := sheet.write(&jdoc, .Xlsx)
+	testing.expect_value(t, werr, nil)
+	defer delete(xlsx_bytes)
+
+	gz := make_gzip(xlsx_bytes)
+	defer delete(gz)
+
+	xdoc, xerr := stury.build(gz, sheet.Spec.Xlsx)
+	testing.expect_value(t, xerr, nil)
+	defer tape.destroy(&xdoc)
+
+	testing.expect(t, xdoc.ext != nil && xdoc.ext.sheet.archive_mode == .Heap, "xlsx.gz must retain heap archive")
+
+	ov: edit.Overlay
+	testing.expect_value(t, edit.init(&ov, &xdoc), nil)
+	defer edit.destroy(&ov)
+	_, se := edit.set_path(&ov, {tape.Index(0), tape.Name("score")}, {kind = .Int, i = 99})
+	testing.expect_value(t, se, nil)
+
+	cres, cerr := stury.commit(&ov, sheet.Spec.Xlsx)
+	testing.expect_value(t, cerr, nil)
+	defer edit.destroy_commit_result(&cres)
+
+	xdoc2, xerr2 := stury.build(cres.bytes, sheet.Spec.Xlsx)
+	testing.expect_value(t, xerr2, nil)
+	defer tape.destroy(&xdoc2)
+	r := tape.Reader{doc = &xdoc2}
+	row0, _ := tape.element(r, tape.ROOT, 0)
+	sc_n, _ := tape.member(r, row0, "score")
+	nv, nok := tape.node_number(&xdoc2, sc_n)
+	testing.expect(t, nok && i64(nv.bits) == 99)
 }

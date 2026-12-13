@@ -288,6 +288,44 @@ patch_one_doc :: proc(
 	return ser, EXIT_OK
 }
 
+// Parses a patch file into one or more patch documents. A single RFC 6902
+// patch document keeps the legacy meaning (the same patch applies to every
+// input document); several concatenated patch documents (as emitted by
+// `diff --emit-patch` for multi-document inputs) apply positionally, one
+// per input document. Merge patches are never split: they stay a single
+// document applied to every input document.
+@(private = "file")
+collect_patch_docs :: proc(src: []u8, sp: engine.Spec, ro: tape.Options, is_merge, no_snip: bool, alloc: runtime.Allocator) -> (docs: [dynamic]tape.Document, err: tape.Error, ok: bool) {
+	single, serr := engine.build(src, sp, ro, alloc)
+	if serr == nil {
+		docs.allocator = alloc
+		if _, aerr := append(&docs, single); aerr != nil {
+			tape.destroy_document(&single)
+			delete(docs)
+			return {}, aerr, false
+		}
+		return docs, nil, true
+	}
+	e, _ := engine.entry_of_spec(sp)
+	if is_merge || e.family != .Json { return {}, serr, false }
+	cdocs, cok := collect_record_docs(src, sp, .Concatenated, ro, alloc, no_snippet = no_snip)
+	if !cok || len(cdocs) <= 1 {
+		for &d in cdocs { tape.destroy_document(&d) }
+		delete(cdocs)
+		return {}, serr, false
+	}
+	return cdocs, nil, true
+}
+
+@(private = "file")
+check_patch_doc_count :: proc(patch_n, doc_n: int, ci_ptr: ^CI_Report, stderr_w: io.Writer, disp: string, alloc: runtime.Allocator) -> bool {
+	if patch_n == 1 || patch_n == doc_n { return true }
+	msg := fmt.aprintf("patch has %d documents but input has %d %s", patch_n, doc_n, "document" if doc_n == 1 else "documents", allocator = alloc)
+	edit_fail_msg(ci_ptr, stderr_w, disp, "stury: edit", msg)
+	delete(msg, alloc)
+	return false
+}
+
 @(private)
 run_edit_patch :: proc(
 	o: ^Options,
@@ -321,12 +359,15 @@ run_edit_patch :: proc(
 
 	no_snip := len(o.redact_paths) > 0
 	patch_disp := "<stdin>" if patch_path == "-" else patch_path
-	patch_doc, pberr := engine.build(pv.data, patch_sp, read_opts_of(&patch_o, patch_sp, nil, xml_transcoded = pv.transcoded), alloc)
-	if pberr != nil {
+	patch_docs, pberr, pok := collect_patch_docs(pv.data, patch_sp, read_opts_of(&patch_o, patch_sp, nil, xml_transcoded = pv.transcoded), is_merge, no_snip, alloc)
+	if !pok {
 		_ = print_tape_error(stderr_w, patch_disp, pberr, pv.data, patch_sp, no_snippet = no_snip)
 		return EXIT_RUNTIME
 	}
-	defer if !fast_exit { tape.destroy_document(&patch_doc) }
+	defer if !fast_exit {
+		for &d in patch_docs { tape.destroy_document(&d) }
+		delete(patch_docs)
+	}
 
 	has_open_err, any_out, last_falsy := false, false, false
 	worst := EXIT_OK
@@ -360,7 +401,7 @@ run_edit_patch :: proc(
 			file_o = options_with_policy(o, &fp)
 		}
 		defer file_policy_destroy(&fp)
-		file_eopts := engine.Edit_Options{budget = file_o.budget, reflow = file_o.reflow, edit_anchors = file_o.edit_anchors, indent = 0 if file_o.compact else u8(max(file_o.indent, 0)), tab = file_o.tab && !file_o.compact}
+		file_eopts := engine.Edit_Options{budget = file_o.budget, reflow = file_o.reflow, edit_anchors = file_o.edit_anchors, overwrite_formulas = file_o.overwrite_formulas, indent = 0 if file_o.compact else u8(max(file_o.indent, 0)), tab = file_o.tab && !file_o.compact}
 		file_yopts := tape.Yaml_Options{dialect = file_o.yaml_schema} if file_o.yaml_schema_set else {}
 		disp := "<stdin>" if p == "-" else p
 		explicit_spec := file_spec_is_explicit(&file_o, p, alloc)
@@ -398,13 +439,17 @@ run_edit_patch :: proc(
 				worst = max(worst, EXIT_RUNTIME)
 				continue
 			}
+			if !check_patch_doc_count(len(patch_docs), 1, ci_ptr, stderr_w, disp, alloc) {
+				worst = max(worst, EXIT_RUNTIME)
+				continue
+			}
 			fm_ro := read_opts_of(&file_o, fm_sp, runner, xml_transcoded = v.transcoded)
 			fm_src := src[fm.fm_lo:fm.fm_hi]
 			fm_same_fmt := !file_o.has_to || (file_o.to_render == .None && file_o.to_spec == fm_sp && file_o.to_framing == .Single)
 			fm_dropped: tape.Facts
 			fm_unshared := make([dynamic]engine.Edit_Unshare_Event, alloc)
 			defer if !skip_rel { edit_destroy_unshared(&fm_unshared, alloc) }
-			edited_fm, pcode := patch_one_doc(o, &file_o, fm_src, fm_sp, fm_ro, patch_doc, is_merge, fm_same_fmt, file_eopts, file_yopts, disp, stderr_w, ci_ptr, &any_out, &last_falsy, alloc, src, u64(fm.fm_lo), &fm_dropped, &fm_unshared)
+			edited_fm, pcode := patch_one_doc(o, &file_o, fm_src, fm_sp, fm_ro, patch_docs[0], is_merge, fm_same_fmt, file_eopts, file_yopts, disp, stderr_w, ci_ptr, &any_out, &last_falsy, alloc, src, u64(fm.fm_lo), &fm_dropped, &fm_unshared)
 			if pcode != EXIT_OK {
 				worst = max(worst, pcode)
 				continue
@@ -508,6 +553,10 @@ run_edit_patch :: proc(
 				worst = max(worst, EXIT_RUNTIME)
 				continue
 			}
+			if !check_patch_doc_count(len(patch_docs), len(recs), ci_ptr, stderr_w, disp, alloc) {
+				worst = max(worst, EXIT_RUNTIME)
+				continue
+			}
 			if is_rec_stream || len(recs) > 1 {
 				need_single_doc = false
 				out_e := e
@@ -535,8 +584,9 @@ run_edit_patch :: proc(
 							}
 							any_out = true
 						} else {
+							pd := patch_docs[0] if len(patch_docs) == 1 else patch_docs[doc_idx]
 							pcode: int
-							pb, pcode = patch_one_doc(o, &file_o, rec, sp, ro, patch_doc, is_merge, same_fmt, file_eopts, file_yopts, disp, stderr_w, ci_ptr, &any_out, &last_falsy, alloc, src, spn.lo, &file_dropped, &unshared)
+							pb, pcode = patch_one_doc(o, &file_o, rec, sp, ro, pd, is_merge, same_fmt, file_eopts, file_yopts, disp, stderr_w, ci_ptr, &any_out, &last_falsy, alloc, src, spn.lo, &file_dropped, &unshared)
 							if pcode != EXIT_OK {
 								doc_failed = true
 								worst = max(worst, pcode)
@@ -583,7 +633,8 @@ run_edit_patch :: proc(
 							}
 							continue
 						}
-						pb, pcode := patch_one_doc(o, &file_o, rec, sp, ro, patch_doc, is_merge, same_fmt, file_eopts, file_yopts, disp, stderr_w, ci_ptr, &any_out, &last_falsy, alloc, src, spn.lo, &file_dropped, &unshared)
+						pd := patch_docs[0] if len(patch_docs) == 1 else patch_docs[doc_idx]
+						pb, pcode := patch_one_doc(o, &file_o, rec, sp, ro, pd, is_merge, same_fmt, file_eopts, file_yopts, disp, stderr_w, ci_ptr, &any_out, &last_falsy, alloc, src, spn.lo, &file_dropped, &unshared)
 						if pcode != EXIT_OK {
 							doc_failed = true
 							worst = max(worst, pcode)
@@ -617,7 +668,11 @@ run_edit_patch :: proc(
 				worst = max(worst, EXIT_RUNTIME)
 				continue
 			}
-			ed, pcode := patch_one_doc(o, &file_o, src, sp, ro, patch_doc, is_merge, same_fmt, file_eopts, file_yopts, disp, stderr_w, ci_ptr, &any_out, &last_falsy, alloc, dropped_out = &file_dropped, unshared_out = &unshared)
+			if !check_patch_doc_count(len(patch_docs), 1, ci_ptr, stderr_w, disp, alloc) {
+				worst = max(worst, EXIT_RUNTIME)
+				continue
+			}
+			ed, pcode := patch_one_doc(o, &file_o, src, sp, ro, patch_docs[0], is_merge, same_fmt, file_eopts, file_yopts, disp, stderr_w, ci_ptr, &any_out, &last_falsy, alloc, dropped_out = &file_dropped, unshared_out = &unshared)
 			if pcode != EXIT_OK {
 				worst = max(worst, pcode)
 				continue

@@ -1457,7 +1457,7 @@ sql_ambiguity_hints_budget_division_and_distinct :: proc(t: ^testing.T) {
 			col := Collected{h = &h, rows = make([dynamic]string), alloc = context.allocator}
 			defer destroy_collected(&col)
 			testing.expect_value(t, sql.run_doc(&run, v, false, collect_cb, &col), sql.Run_End.Failed)
-			testing.expect_value(t, sql.run_error_message(&run), "unknown column: nope (pass --permissive to treat missing fields as NULL)")
+			testing.expect_value(t, sql.run_error_message(&run), "unknown column: nope (pass --null-missing-columns to treat missing fields as NULL)")
 		}
 
 		// JOIN ... USING (id) is allowed (including FULL JOIN coalescing non-null right key when left is null)

@@ -47,6 +47,7 @@ Json_Streamer :: struct {
 	tok_buf:       [dynamic]u8,
 	line:            i64, // 1-based physical line number
 	col:             i64, // 1-based column on current line
+	bytes_read:      u64, // total input bytes consumed (feeds the query-output cap)
 	line_buf:        [256]u8, // bounded ring buffer holding the last <=256 bytes of the current line
 	line_head:       int,
 	line_len:        int,
@@ -59,6 +60,7 @@ Json_Streamer :: struct {
 	pending_byte:  u8,
 	eof:           bool,
 	had_err:       bool,
+	last_was_error: bool,
 	framing_err:   bool,
 	err_msg:       string,
 	err_line:      i64,
@@ -206,6 +208,7 @@ js_next_byte :: proc(js: ^Json_Streamer) -> (b: u8, ok: bool) {
 	}
 	b = s[0]
 	byte_stream_consume(&js.bs, 1)
+	js.bytes_read += 1
 	if b == '\n' {
 		js.line += 1
 		js.col = 0
@@ -377,6 +380,7 @@ js_fail :: proc(js: ^Json_Streamer, h: ^query.Heap, raw_msg: string, stderr_w: i
 		full_msg = fmt.aprintf("%s at line %d, column %d%s", raw_msg, l, c, suffix, allocator = js.alloc)
 	}
 	if js.stream_errors {
+		js.last_was_error = true
 		res, st := js_make_error_event(js, h, full_msg)
 		delete(full_msg, js.alloc)
 		json_streamer_clear_stack(js)
@@ -468,6 +472,7 @@ js_read_string :: proc(js: ^Json_Streamer) -> (err_msg: string, at_eof: bool) {
 				if i < len(rem) && rem[i] == '"' {
 					span := rem[:i + 1]
 					byte_stream_consume(&js.bs, i + 1)
+					js.bytes_read += u64(i + 1)
 					js.col += i64(i + 1)
 					js_record_line_span(js, span)
 					return "", false
@@ -475,6 +480,7 @@ js_read_string :: proc(js: ^Json_Streamer) -> (err_msg: string, at_eof: bool) {
 				if i > 0 {
 					span := rem[:i]
 					byte_stream_consume(&js.bs, i)
+					js.bytes_read += u64(i)
 					js.col += i64(i)
 					js_record_line_span(js, span)
 				}

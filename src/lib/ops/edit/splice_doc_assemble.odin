@@ -140,8 +140,8 @@ assemble_spliced_document :: proc(
 		allocator  = allocator,
 	}
 	// The kinds surviving nodes spell, so removing the last carrier clears the kind.
-	if flags & {.Styles, .Dates} != {} {
-		for i := 0; i < len(new_nodes) && (base.present & {.Style, .Tag}) - out_doc.present != {}; i += 1 {
+	if flags & tape.SPELLED_FLAGS != {} {
+		for i := 0; i < len(new_nodes) && (base.present & tape.SPELLED_FACTS) - out_doc.present != {}; i += 1 {
 			out_doc.present += tape.spelled_facts(&out_doc, tape.Node_Index(i)) & base.present
 		}
 	}

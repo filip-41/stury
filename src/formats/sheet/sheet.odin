@@ -14,6 +14,9 @@ Spec :: enum u8 {
 
 Options :: tape.Options
 Sheet_Options :: tape.Sheet_Options
+Sheet_Flag :: tape.Sheet_Flag
+Sheet_Flags :: tape.Sheet_Flags
+Sheet_Selector :: tape.Sheet_Selector
 
 // Binary numeric kinds packed into `tape.Node.spelling & tape.NUMBER_KIND` (4 bits).
 @(private) NUM_I64 :: u16(0)
@@ -80,6 +83,7 @@ FORMATS := [Spec]tape.Format{
 		name      = "xlsx",
 		id        = ID + 0,
 		caps      = CAPS,
+		facts     = {.Tag}, // native dates (see `tape.date_kind`)
 		options   = .Sheet,
 		dups      = .Last,
 		bounds    = bounds,
@@ -94,6 +98,7 @@ FORMATS := [Spec]tape.Format{
 		name      = "ods",
 		id        = ID + 1,
 		caps      = CAPS,
+		facts     = {.Tag}, // native dates (see `tape.date_kind`)
 		options   = .Sheet,
 		dups      = .Last,
 		bounds    = bounds,

@@ -240,7 +240,39 @@ record_first :: #force_inline proc(r: ^Records, w: ^Walk($S, $H, $LAX, $C), lo, 
 		if r.framing == .Seq && r.seq_unframed {
 			return hook.walk_result(lo, u8(tape.Fault_Kind.Bad_Char), u8(Detail.Unframed)), cut, false, true
 		}
+		when S == .Json && LAX {
+			left := w.steps[0]
+		}
 		res = record_walk(r, w, lo, base[min(n, cut + RECORD_AHEAD):], tape.read_depth(r.opts), h, regs, allocator, ctx, false, on, r.opts.budget.nodes)
+		when S == .Json {
+			// RFC 7464 prefix recovery: a complete leading value in an RS span is its own record even when
+			// abandoned text (or a further value with no RS) follows it in the same span, as jq emits it
+			// before reporting the bad tail. Rewinding `pos` to the value's end reframes the remainder of
+			// the span as the next record (same `cut`), whose walk then faults or yields the next value.
+			// Strict JSON only: other specs may judge comments past the value as the record's tail.
+			// `concat_runs_on` keeps maximal-munch scalars (`truefalse`, `1x`) a single bad record.
+			if r.framing == .Seq && r.opts.pieces == nil && (u8(res) == 0 || u8(res) == hook.WALK_STOPPED) {
+				end := res
+				if u8(res) == hook.WALK_STOPPED {
+					tol := w.tolerated
+					when LAX {
+						w.steps[0] = left
+					}
+					plain := (^Walk(S, hook.No_Hooks, LAX, hook.NO_HOOKS_CAPS))(w)
+					none: hook.No_Hooks
+					none_regs: hook.Regs
+					end = record_walk(r, plain, lo, base[min(n, cut + RECORD_AHEAD):], tape.read_depth(r.opts), &none, &none_regs, allocator, ctx, false, hook.no_hook, 0)
+					w.tolerated = tol
+				}
+				if u8(end) == 0 {
+					hi_val := u64(end) >> 16
+					if hi_val > lo && hi_val < cut && !line_read(r.src, end, cut, true) && !concat_runs_on(r.src, lo, hi_val, S) {
+						r.pos = hi_val
+						return res, hi_val, false, true
+					}
+				}
+			}
+		}
 		return res, cut, !line_read(r.src, res, cut, r.framing == .Seq), true
 	}
 	when LAX {

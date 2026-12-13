@@ -275,7 +275,7 @@ mat_emit_one :: proc(cx: ^Mat_Cx, h: Handle, bn: tape.Node_Index, role: tape.Rol
 		}
 	}
 
-	if has_orig || extra_style != .None || len(base.facts) > 0 || base.flags & {.Styles, .Dates} != {} {
+	if has_orig || extra_style != .None || len(base.facts) > 0 || base.flags & tape.SPELLED_FLAGS != {} {
 		mat_emit_facts(cx, orig_n, has_orig, eff_bn, out_idx, extra_style, is_root_val, replaced_val) or_return
 	}
 

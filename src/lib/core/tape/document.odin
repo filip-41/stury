@@ -66,6 +66,9 @@ destroy_document :: proc(doc: ^Document) {
 		free(p, a)
 	}
 	if doc.ext != nil {
+		if doc.ext.sheet.archive_mode == .Heap && raw_data(doc.ext.sheet.archive) != nil {
+			delete(doc.ext.sheet.archive, a)
+		}
 		free(doc.ext, a)
 	}
 	if .Owns_Src in doc.flags && raw_data(doc.src) != nil {
@@ -104,7 +107,13 @@ clone_document :: proc(doc: ^Document, allocator := context.allocator) -> (c: Do
 			out.src = clone_list(doc.src, allocator) or_return
 		}
 		if doc.ext != nil {
-			out.ext = ext_make(doc.ext^, allocator) or_return
+			cloned_ext := doc.ext^
+			if len(cloned_ext.sheet.archive) > 0 && (cloned_ext.sheet.archive_mode == .Inline || cloned_ext.sheet.archive_mode == .Heap) {
+				cloned_ext.sheet.archive_mode = .Inline
+			} else {
+				cloned_ext.sheet.archive_mode = .Borrowed
+			}
+			out.ext = ext_make(cloned_ext, allocator) or_return
 		}
 	}
 	if x := doc.partial; x != nil {
@@ -214,7 +223,206 @@ ext_lists :: proc "contextless" (base: [^]u8, ext: ^Doc_Ext) -> int {
 		f.ends, f.texts, f.pieces = ext_list(&size, base, f.ends), ext_list(&size, base, f.texts), ext_list(&size, base, f.pieces)
 	case nil:
 	}
+	ext_sheet_lists(&size, base, &ext.sheet)
 	return size
+}
+
+// Places a `Sheet_Map`'s packed `meta` slice (and `archive` when `.Inline`) inside `base`, or only advances `size^` when `base == nil`.
+@(private)
+ext_sheet_lists :: proc "contextless" (size: ^int, base: [^]u8, sm: ^Sheet_Map) {
+	if sm == nil {
+		return
+	}
+	if base == nil {
+		_ = ext_list(size, nil, sm.meta)
+		if sm.archive_mode == .Inline {
+			_ = ext_list(size, nil, sm.archive)
+		}
+		return
+	}
+	sm.meta = ext_list(size, base, sm.meta)
+	if sm.archive_mode == .Inline {
+		sm.archive = ext_list(size, base, sm.archive)
+	}
+}
+
+// Transfers ownership of heap-allocated `buf` (allocated with `doc.allocator`) to `doc` when
+// `doc.src` or `doc.ext.sheet.archive` borrows `buf`. Returns true if ownership was transferred.
+adopt_src :: proc "contextless" (doc: ^Document, buf: []u8) -> bool {
+	if doc == nil || len(buf) == 0 {
+		return false
+	}
+	if .Owns_Src not_in doc.flags && raw_data(doc.src) == raw_data(buf) && len(doc.src) == len(buf) {
+		doc.flags -= {.Borrowed}
+		doc.flags += {.Owns_Src}
+		return true
+	}
+	if doc.ext != nil {
+		sm := &doc.ext.sheet
+		if sm.archive_mode == .Borrowed && raw_data(sm.archive) == raw_data(buf) && len(sm.archive) == len(buf) {
+			sm.archive_mode = .Heap
+			return true
+		}
+	}
+	return false
+}
+
+// Reverses a prior `adopt_src(doc, buf)` call on error rollback before destroying `doc`.
+unadopt_src :: proc "contextless" (doc: ^Document, buf: []u8) {
+	if doc == nil || len(buf) == 0 {
+		return
+	}
+	if .Owns_Src in doc.flags && raw_data(doc.src) == raw_data(buf) && len(doc.src) == len(buf) {
+		doc.flags -= {.Owns_Src}
+		return
+	}
+	if doc.ext != nil {
+		sm := &doc.ext.sheet
+		if sm.archive_mode == .Heap && raw_data(sm.archive) == raw_data(buf) && len(sm.archive) == len(buf) {
+			sm.archive_mode = .Borrowed
+		}
+	}
+}
+
+// Clears a borrowed `Sheet_Map.archive` slice when it aliases `buf` (or unconditionally when `buf == nil`),
+// preventing a dangling pointer when the caller frees `buf` instead of adopting it.
+clear_borrowed_archive :: proc "contextless" (doc: ^Document, buf: []u8 = nil) {
+	if doc == nil || doc.ext == nil {
+		return
+	}
+	sm := &doc.ext.sheet
+	if sm.archive_mode != .Borrowed {
+		return
+	}
+	if buf == nil || raw_data(sm.archive) == raw_data(buf) {
+		sm.archive = nil
+	}
+}
+
+// Packs `view` into a 4-byte-aligned `[]u32` metadata blob suitable for `Sheet_Map.meta`.
+@(require_results)
+sheet_map_pack :: proc(view: Sheet_Map_View, allocator: runtime.Allocator) -> (meta: []u32, err: runtime.Allocator_Error) {
+	#assert(size_of(Sheet_Map_Header) % 4 == 0 && align_of(Sheet_Map_Header) == 4)
+	#assert(size_of(Sheet_Map_Entry) % 4 == 0 && align_of(Sheet_Map_Entry) == 4)
+	#assert(size_of(Sheet_Formula) % 4 == 0 && align_of(Sheet_Formula) == 4)
+	#assert(size_of(Sheet_Merge) % 4 == 0 && align_of(Sheet_Merge) == 4)
+	#assert(size_of(Sheet_Header) % 4 == 0 && align_of(Sheet_Header) == 4)
+
+	words := u64(size_of(Sheet_Map_Header) / 4)
+	w_sheets := u64(len(view.sheets)) * (size_of(Sheet_Map_Entry) / 4)
+	w_rows := u64(len(view.row_nums))
+	w_cols := u64(len(view.col_map))
+	w_forms := u64(len(view.formulas)) * (size_of(Sheet_Formula) / 4)
+	w_merges := u64(len(view.merges)) * (size_of(Sheet_Merge) / 4)
+	w_hdrs := u64(len(view.headers)) * (size_of(Sheet_Header) / 4)
+	w_bytes := (u64(len(view.bytes)) + 3) / 4
+	total := words + w_sheets + w_rows + w_cols + w_forms + w_merges + w_hdrs + w_bytes
+	if total > u64(max(int) / 4) {
+		return nil, .Out_Of_Memory
+	}
+	meta = make([]u32, int(total), allocator) or_return
+
+	hdr := (^Sheet_Map_Header)(raw_data(meta))
+	hdr^ = {
+		sheets_n    = u32(len(view.sheets)),
+		row_nums_n  = u32(len(view.row_nums)),
+		col_map_n   = u32(len(view.col_map)),
+		formulas_n  = u32(len(view.formulas)),
+		merges_n    = u32(len(view.merges)),
+		headers_n   = u32(len(view.headers)),
+		bytes_n     = u32(len(view.bytes)),
+		selector_lo = view.selector_lo,
+		selector_n  = view.selector_n,
+		header_row  = view.header_row,
+		selector    = view.selector,
+		flags       = view.flags,
+	}
+	pos := size_of(Sheet_Map_Header) / 4
+	if len(view.sheets) > 0 {
+		dst := ([^]Sheet_Map_Entry)(raw_data(meta[pos:]))[:len(view.sheets)]
+		copy(dst, view.sheets)
+		pos += int(w_sheets)
+	}
+	if len(view.row_nums) > 0 {
+		copy(meta[pos:][:len(view.row_nums)], view.row_nums)
+		pos += int(w_rows)
+	}
+	if len(view.col_map) > 0 {
+		copy(meta[pos:][:len(view.col_map)], view.col_map)
+		pos += int(w_cols)
+	}
+	if len(view.formulas) > 0 {
+		dst := ([^]Sheet_Formula)(raw_data(meta[pos:]))[:len(view.formulas)]
+		copy(dst, view.formulas)
+		pos += int(w_forms)
+	}
+	if len(view.merges) > 0 {
+		dst := ([^]Sheet_Merge)(raw_data(meta[pos:]))[:len(view.merges)]
+		copy(dst, view.merges)
+		pos += int(w_merges)
+	}
+	if len(view.headers) > 0 {
+		dst := ([^]Sheet_Header)(raw_data(meta[pos:]))[:len(view.headers)]
+		copy(dst, view.headers)
+		pos += int(w_hdrs)
+	}
+	if len(view.bytes) > 0 {
+		dst := ([^]u8)(raw_data(meta[pos:]))[:len(view.bytes)]
+		copy(dst, view.bytes)
+	}
+	return meta, nil
+}
+
+// Decodes zero-copy typed views out of `sm.meta`.
+sheet_map_view :: proc "contextless" (sm: ^Sheet_Map) -> (v: Sheet_Map_View, ok: bool) {
+	if sm == nil || len(sm.meta) < size_of(Sheet_Map_Header) / 4 {
+		return {}, false
+	}
+	hdr := (^Sheet_Map_Header)(raw_data(sm.meta))^
+	pos := size_of(Sheet_Map_Header) / 4
+	w_sheets := int(hdr.sheets_n) * (size_of(Sheet_Map_Entry) / 4)
+	w_rows := int(hdr.row_nums_n)
+	w_cols := int(hdr.col_map_n)
+	w_forms := int(hdr.formulas_n) * (size_of(Sheet_Formula) / 4)
+	w_merges := int(hdr.merges_n) * (size_of(Sheet_Merge) / 4)
+	w_hdrs := int(hdr.headers_n) * (size_of(Sheet_Header) / 4)
+	w_bytes := (int(hdr.bytes_n) + 3) / 4
+	if pos + w_sheets + w_rows + w_cols + w_forms + w_merges + w_hdrs + w_bytes > len(sm.meta) {
+		return {}, false
+	}
+	if hdr.sheets_n > 0 {
+		v.sheets = ([^]Sheet_Map_Entry)(raw_data(sm.meta[pos:]))[:hdr.sheets_n]
+		pos += w_sheets
+	}
+	if hdr.row_nums_n > 0 {
+		v.row_nums = sm.meta[pos:][:hdr.row_nums_n]
+		pos += w_rows
+	}
+	if hdr.col_map_n > 0 {
+		v.col_map = sm.meta[pos:][:hdr.col_map_n]
+		pos += w_cols
+	}
+	if hdr.formulas_n > 0 {
+		v.formulas = ([^]Sheet_Formula)(raw_data(sm.meta[pos:]))[:hdr.formulas_n]
+		pos += w_forms
+	}
+	if hdr.merges_n > 0 {
+		v.merges = ([^]Sheet_Merge)(raw_data(sm.meta[pos:]))[:hdr.merges_n]
+		pos += w_merges
+	}
+	if hdr.headers_n > 0 {
+		v.headers = ([^]Sheet_Header)(raw_data(sm.meta[pos:]))[:hdr.headers_n]
+		pos += w_hdrs
+	}
+	if hdr.bytes_n > 0 {
+		v.bytes = ([^]u8)(raw_data(sm.meta[pos:]))[:hdr.bytes_n]
+	}
+	v.selector_lo = hdr.selector_lo
+	v.selector_n = hdr.selector_n
+	v.selector = hdr.selector
+	v.header_row = hdr.header_row
+	v.flags = hdr.flags
+	return v, true
 }
 
 // Places a copy of `list` in `base`, aligned for its entries, or only advances `size^` when `base == nil`.
@@ -256,8 +464,15 @@ Doc_Flag :: enum u8 {
 	Borrowed,
 	// `nodes` was reserved directly from OS virtual memory (`nodes_reserve`) and is freed via `nodes_unmap`.
 	Mapped_Nodes,
-	Styles, // each node's spelling holds its `Style` (see `style`)
-	Dates,  // a string value's spelling holds the `Date_Kind` it is (see `date_kind`)
+	Styles,    // each node's spelling holds its `Style` (see `style`)
+	Dates,     // a string value's spelling holds the `Date_Kind` it is (see `date_kind`)
+	Templates, // a string value's spelling holds `SPELLING_TEMPLATE` (see `template_syntax`)
+	// The next four flags record workbook extras a spreadsheet read kept as values only, so a
+	// spreadsheet write can report them as dropped (`Formula`, `Merge`, `Style`, `Hidden` facts).
+	Formulas,        // source spreadsheet cells carried formulas; only cached values survive
+	Merged_Cells,    // source spreadsheet had merged cell ranges
+	Styled_Cells,    // source spreadsheet cells carried non-date styles (fonts, fills, number formats)
+	Hidden_Content,  // source spreadsheet had hidden sheets, rows, or columns that were read in
 }
 
 Doc_Flags :: bit_set[Doc_Flag; u16]
@@ -270,6 +485,105 @@ Doc_Ext :: struct {
 	tag_numbers: []spell.Number,
 	origin:      Origin,
 	format:      Format_Ext,
+	// Compact spreadsheet archive & packed OOXML coordinate map (XLSX/XLSM surgical editing); zero for other formats.
+	sheet:       Sheet_Map,
+}
+
+Sheet_Archive_Mode :: enum u8 {
+	Borrowed, // borrows caller's input bytes
+	Inline,   // copied inside the `Doc_Ext` allocation block
+	Heap,     // separate heap slice freed by `destroy_document`
+}
+
+Sheet_Map_Flag :: enum u8 {
+	All_Sheets,
+	No_Header,
+	Date_1904,
+	Skip_Hidden_Sheets,
+	Skip_Hidden_Rows,
+	Skip_Hidden_Cols,
+}
+
+Sheet_Map_Flags :: bit_set[Sheet_Map_Flag; u8]
+
+Sheet_Header :: struct {
+	lo, n: u32,
+}
+
+Sheet_Formula_Flag :: enum u8 {
+	Shared_Master,
+	Shared_Slave,
+	Array_Master,
+	Array_Slave,
+}
+
+Sheet_Formula_Flags :: bit_set[Sheet_Formula_Flag; u8]
+
+Sheet_Formula :: struct {
+	row_num: u32,
+	col:     u32,
+	flags:   Sheet_Formula_Flags,
+}
+
+Sheet_Merge :: struct {
+	row_lo: u32,
+	row_hi: u32,
+	col_lo: u32,
+	col_hi: u32,
+}
+
+Sheet_Map_Entry :: struct {
+	name_lo, name_n:                 u32, // into `Sheet_Map.bytes`
+	target_lo, target_n:             u32, // ZIP path e.g. `"xl/worksheets/sheet1.xml"`
+	table_target_lo, table_target_n: u32, // ZIP path e.g. `"xl/tables/table1.xml"` (0 if none)
+	row_lo, row_n:                   u32, // slice into `Sheet_Map.row_nums` (tape data row idx -> 1-based OOXML row)
+	col_lo, col_n:                   u32, // slice into `Sheet_Map.col_map` (logical col idx -> 0-based OOXML col)
+	formula_lo, formula_n:           u32, // slice into `Sheet_Map.formulas` (sorted by `(row_num, col)`)
+	merge_lo, merge_n:               u32, // slice into `Sheet_Map.merges`
+	header_lo, header_n:             u32, // slice into `Sheet_Map.headers` (resolved column header names)
+	header_row_num:                  u32, // 1-based physical row of header (0 if virtual/no_header)
+	col_offset:                      u32, // 0-based physical col offset (from `--table` / `--range`)
+	col_limit:                       u32, // 0 = unbounded, else width of slice
+	row_lo_bound:                    u32, // 0 = unbounded, else 1-based physical row floor
+	row_hi_bound:                    u32, // 0 = unbounded, else 1-based physical row ceiling
+	table_totals_rows:               u16,
+}
+
+// Compact 40-byte handle stored on `Doc_Ext` with only POD slices (`archive` + packed 4-byte-aligned `meta`).
+Sheet_Map :: struct {
+	archive:      []u8,
+	meta:         []u32,
+	archive_mode: Sheet_Archive_Mode,
+}
+
+Sheet_Map_Header :: struct {
+	sheets_n:    u32,
+	row_nums_n:  u32,
+	col_map_n:   u32,
+	formulas_n:  u32,
+	merges_n:    u32,
+	headers_n:   u32,
+	bytes_n:     u32,
+	selector_lo: u32,
+	selector_n:  u32,
+	header_row:  u16,
+	selector:    Sheet_Selector,
+	flags:       Sheet_Map_Flags,
+}
+
+Sheet_Map_View :: struct {
+	sheets:      []Sheet_Map_Entry,
+	row_nums:    []u32,
+	col_map:     []u32,
+	formulas:    []Sheet_Formula,
+	merges:      []Sheet_Merge,
+	headers:     []Sheet_Header,
+	bytes:       []u8,
+	selector_lo: u32,
+	selector_n:  u32,
+	selector:    Sheet_Selector,
+	header_row:  u16,
+	flags:       Sheet_Map_Flags,
 }
 
 // Per-format data beside the nodes, nil for formats that store none.

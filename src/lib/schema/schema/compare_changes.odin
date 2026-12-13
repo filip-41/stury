@@ -73,6 +73,7 @@ changes_of :: proc(old, new: ^Side, allocator, scratch, backing: runtime.Allocat
 		prover_destroy(&w.forward)
 		prover_destroy(&w.backward)
 	}
+	sql_ext_changed(&w)
 	append(&w.ops, Walk_Op{kind = .Visit, x = old.d.root, y = new.d.root})
 	for len(w.ops) > 0 {
 		op := pop(&w.ops)
@@ -186,6 +187,153 @@ walk_attr_op :: #force_no_inline proc(w: ^Walk, op: Walk_Op) {
 		}
 		if n.required { emit(w, "required", "", "required", .Narrows) }
 		pop(&w.path)
+	}
+}
+
+// The SQL DDL key facts of `d`, when it carries them. A missing extension
+// reads as no keys, so DDL-vs-other comparisons report keys added/removed.
+@(private = "file")
+desc_sql_ext :: proc "contextless" (d: ^rules.Description) -> (rules.Sql_Table_Ext, bool) {
+	if d == nil { return {}, false }
+	ext, is_sql := d.ext.(rules.Sql_Table_Ext)
+	return ext, is_sql
+}
+
+@(private = "file")
+desc_has_sql_ext :: proc "contextless" (d: ^rules.Description) -> bool {
+	_, is_sql := desc_sql_ext(d)
+	return is_sql
+}
+
+// Lower-case ASCII copy of `s` in `a`, so SQL identifier spelling case alone
+// is not a schema change.
+@(private = "file")
+sql_fold_ident :: proc(s: string, a: runtime.Allocator) -> string {
+	out, err := strings.clone(s, a)
+	if err != nil || len(out) < len(s) { return s }
+	b := transmute([]u8)out
+	for i in 0 ..< len(b) {
+		if b[i] >= 'A' && b[i] <= 'Z' { b[i] += 32 }
+	}
+	return out
+}
+
+@(private = "file")
+sql_cols_text :: proc(w: ^Walk, cols: []string) -> string {
+	parts := make([dynamic]string, w.scratch)
+	for c in cols {
+		append(&parts, sql_fold_ident(c, w.scratch))
+	}
+	return strings.join(parts[:], ",", w.scratch)
+}
+
+@(private = "file")
+sql_group_texts :: proc(w: ^Walk, groups: [][]string) -> []string {
+	parts := make([dynamic]string, w.scratch)
+	for grp in groups {
+		append(&parts, sql_cols_text(w, grp))
+	}
+	return parts[:]
+}
+
+@(private = "file")
+sql_sorted_join :: proc(w: ^Walk, texts: []string) -> string {
+	if len(texts) == 0 { return "" }
+	sorted, _ := slice.clone(texts, w.scratch)
+	slice.sort(sorted)
+	n := 0
+	for s in sorted {
+		if n == 0 || s != sorted[n - 1] {
+			sorted[n] = s
+			n += 1
+		}
+	}
+	return strings.join(sorted[:n], ";", w.scratch)
+}
+
+@(private = "file")
+sql_fk_texts :: proc(w: ^Walk, fks: []rules.Sql_Foreign_Key) -> []string {
+	parts := make([dynamic]string, w.scratch)
+	for fk in fks {
+		suffix := " MATCH FULL" if fk.match_full else ""
+		text := strings.concatenate({
+			sql_cols_text(w, fk.columns), "->", sql_fold_ident(fk.ref_table, w.scratch), "(",
+			sql_cols_text(w, fk.ref_columns), ")", suffix,
+		}, w.scratch)
+		append(&parts, text)
+	}
+	return parts[:]
+}
+
+@(private = "file")
+sql_key_effect :: proc(old_empty, new_empty: bool) -> Effect {
+	if old_empty {
+		return .Narrows
+	}
+	if new_empty {
+		return .Widens
+	}
+	return .Both
+}
+
+@(private = "file")
+sql_texts_subset :: proc "contextless" (a, b: []string) -> bool {
+	for x in a {
+		found := false
+		for y in b {
+			if x == y {
+				found = true
+				break
+			}
+		}
+		if !found { return false }
+	}
+	return true
+}
+
+// The effect of a key-group set change, by set inclusion (group order and
+// identifier case already folded away in the texts): a pure addition of
+// groups only narrows the datasets the table takes, a pure removal only
+// widens them, and incomparable sets do both. This monotonicity is what
+// lets `compare` keep the provable direction at `Yes`; see there.
+@(private = "file")
+sql_set_effect :: proc(old_texts, new_texts: []string) -> Effect {
+	if sql_texts_subset(old_texts, new_texts) {
+		return .Narrows
+	}
+	if sql_texts_subset(new_texts, old_texts) {
+		return .Widens
+	}
+	return .Both
+}
+
+// Primary-key, UNIQUE, and foreign-key changes between two SQL DDL tables.
+// A single row's validity carries only the required-ness these imply, so
+// the walk alone would call a key-only change "no change"; report it here
+// once, at the root. Constraint names are not part of the text.
+@(private = "file")
+sql_ext_changed :: proc(w: ^Walk) {
+	old_ext, old_sql := desc_sql_ext(w.old.d)
+	new_ext, new_sql := desc_sql_ext(w.new.d)
+	if !old_sql && !new_sql { return }
+	old_pk := strings.join(old_ext.primary_key, ",", w.scratch) if len(old_ext.primary_key) > 0 else ""
+	new_pk := strings.join(new_ext.primary_key, ",", w.scratch) if len(new_ext.primary_key) > 0 else ""
+	if sql_cols_text(w, old_ext.primary_key) != sql_cols_text(w, new_ext.primary_key) {
+		emit(w, "primaryKey", old_pk, new_pk, sql_key_effect(old_pk == "", new_pk == ""))
+	}
+	old_uq_texts := sql_group_texts(w, old_ext.unique_columns)
+	new_uq_texts := sql_group_texts(w, new_ext.unique_columns)
+	old_uq := sql_sorted_join(w, old_uq_texts)
+	new_uq := sql_sorted_join(w, new_uq_texts)
+	if old_uq != new_uq {
+		emit(w, "uniqueKeys", old_uq, new_uq, sql_set_effect(old_uq_texts, new_uq_texts))
+	}
+	old_fk_texts := sql_fk_texts(w, old_ext.foreign_keys)
+	new_fk_texts := sql_fk_texts(w, new_ext.foreign_keys)
+	old_fk := sql_sorted_join(w, old_fk_texts)
+	new_fk := sql_sorted_join(w, new_fk_texts)
+	if old_fk != new_fk {
+		emit(w, "foreignKey", old_fk, new_fk, sql_set_effect(old_fk_texts, new_fk_texts))
 	}
 }
 
@@ -495,7 +643,9 @@ array_changed :: proc(w: ^Walk, x, y: i32) {
 	}
 	count_changed(w, "minContains", a.min_contains.? or_else 1, b.min_contains.? or_else 1)
 	limit_changed(w, "maxContains", a.max_contains, b.max_contains)
-	if len(a.keys) + len(b.keys) > 0 {
+	// SQL DDL keys are reported in full by `sql_ext_changed`; the count-only
+	// line below would only repeat it for array-of-rows tables.
+	if len(a.keys) + len(b.keys) > 0 && !desc_has_sql_ext(w.old.d) && !desc_has_sql_ext(w.new.d) {
 		same_keys := len(a.keys) == len(b.keys)
 		if same_keys {
 			for ka, i in a.keys {

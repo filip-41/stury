@@ -191,6 +191,7 @@ conjoin_node :: proc(b: ^Builder, d: ^rules.Description, arena, tables: runtime.
 	for pid in parts {
 		pn := &d.nodes[pid]
 		merged.integer_spelled ||= pn.integer_spelled
+		merged.xsd_calendar ||= pn.xsd_calendar
 		r, clash := rules.merged(&merged, pn.rules)
 		if clash != "" { return refuse_conjoin(b, ck) }
 		merged.rules = r

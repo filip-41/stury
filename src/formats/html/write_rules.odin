@@ -12,12 +12,15 @@ import ops_write "stury:lib/ops/write"
 // and HTML5 element/attribute/comment/doctype validation predicates.
 
 @(private)
-read_back :: proc(text: []u8, orig_doc: ^tape.Document, orig_root: tape.Node_Index, opts: Write_Options, allocator: runtime.Allocator) -> Write_Error {
+read_back :: proc(text: []u8, orig_doc: ^tape.Document, orig_root: tape.Node_Index, opts: Write_Options, allocator: runtime.Allocator, want := Spec.Fragment) -> Write_Error {
 	spec := Spec.Html if is_document_root(orig_doc, orig_root) else .Fragment
 	depth_need := u32(min(u64(len(orig_doc.nodes)) + 16, u64(max(u32))))
 	build_opts := Options{budget = {depth = max(u32(tape.DEFAULT_DEPTH), depth_need)}}
 
-	if orig_doc.format == &FORMATS[.Html] || orig_doc.format == &FORMATS[.Fragment] {
+	// A synthesized doctype or materialized `@attr` members change the tape shape, so the
+	// same-spec streaming verifiers cannot match; skip straight to the rebuild-equality check.
+	synth := want == .Html && .Doctype not_in orig_doc.present && (orig_root == tape.ROOT || spec == .Html)
+	if !synth && want == spec && (orig_doc.format == &FORMATS[.Html] || orig_doc.format == &FORMATS[.Fragment]) && !doc_has_at_keys(orig_doc) {
 		if fast_verify_html_tree(text, orig_doc, orig_root, spec) { return nil }
 		same, verr := stream_verify_html_tree(text, orig_doc, orig_root, spec, build_opts, allocator)
 		if verr != nil {
@@ -36,10 +39,26 @@ read_back :: proc(text: []u8, orig_doc: ^tape.Document, orig_root: tape.Node_Ind
 
 	rb_opts := opts
 	rb_opts.node = tape.ROOT
-	again, aerr := write_unverified(&rebuilt, rb_opts, allocator)
+	// Re-emit with synthesis only when the main write synthesized: a present-but-dropped
+	// doctype (e.g. an XML subset doctype) must not gain one on the rebuilt document.
+	fb_want := want if synth else Spec.Fragment
+	again, aerr := write_unverified(&rebuilt, rb_opts, allocator, fb_want)
 	if aerr != nil { return aerr }
 	defer delete(again, allocator)
 	return nil if string(again) == string(text) else Refused{orig_root, .No_Spelling}
+}
+
+// Whether any key node begins with `@` (a materialized attribute member). Held documents may
+// reference transformed source bytes, so they report false and keep the streaming verifiers;
+// an unmaterialized HTML document (attributes still present as facts, or borrowed directly
+// without `materialize_attrs`) cannot hold `@` members.
+@(private = "file")
+doc_has_at_keys :: proc(doc: ^tape.Document) -> bool #no_bounds_check {
+	if .Held in doc.flags || .Attribute in doc.present || doc.flags & {.Owns_Src, .Borrowed} == {} { return false }
+	for n in doc.nodes {
+		if n.role == .Key && n.n > 0 && n.lo < u64(len(doc.src)) && doc.src[n.lo] == '@' { return true }
+	}
+	return false
 }
 
 @(private)

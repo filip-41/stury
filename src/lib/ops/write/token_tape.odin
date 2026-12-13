@@ -38,6 +38,10 @@ Token_Tape :: struct {
 	open_inline:     [OPEN_INLINE]Open_Container,
 	ext:             ^tape.Doc_Ext, // the numbers of the `.Wide` tag numbers, made by `token_tape_document`
 	allow_nonfinite: bool,
+	// Workbook-extra flags absorbed from source documents (`token_tape_absorb_flags`), carried
+	// into the built document so a spreadsheet write still reports formulas/merges/styles/hidden
+	// dropped when the tokens passed through this tape. Empty for ordinary token streams.
+	flags:           tape.Doc_Flags,
 }
 
 // Starts `t`; under `framed`, accepts any number of root values wrapped in a synthetic root array.
@@ -188,7 +192,7 @@ token_tape_fact :: proc(t: ^Token_Tape, kind: tape.Fact_Kind, text: string) -> E
 	}
 	f := tape.Fact{lo = u64(texts_len), node = tape.Node_Index(len(t.nodes)), n = u32(len(text)), kind = kind}
 	switch kind {
-	case .Style, .Name, .Namespace, .Content, .Absent, .Attribute:
+	case .Style, .Template_Syntax, .Name, .Namespace, .Content, .Absent, .Attribute, .Hidden:
 		return tape.Bad_Option{"fact"}
 	case .Tag_Number:
 		num, ok := spell.number_strict(transmute([]u8)text, 0, u64(len(text)))
@@ -196,7 +200,7 @@ token_tape_fact :: proc(t: ^Token_Tape, kind: tape.Fact_Kind, text: string) -> E
 			return tape.Bad_Option{"fact"}
 		}
 		f.value_at, f.marks = tape.tag_number_marks(num)
-	case .Comment, .Comment_Inline, .Comment_Foot, .Tag, .Anchor, .Alias, .Instruction, .Instruction_Foot, .Doctype, .Directive:
+	case .Comment, .Comment_Inline, .Comment_Foot, .Tag, .Anchor, .Alias, .Instruction, .Instruction_Foot, .Doctype, .Directive, .Formula, .Merge:
 	}
 	if len(text) > 0 {
 		if cap(t.texts) - texts_len < len(text) {
@@ -302,6 +306,13 @@ is_nonfinite_text :: #force_no_inline proc "contextless" (text: string) -> bool 
 	return false
 }
 
+// Absorbs the workbook-extra flags of a source document into `t` (spreadsheet formulas, merged
+// cells, styled cells, hidden content), so `token_tape_document` preserves them and a later
+// spreadsheet write reports those extras as dropped instead of losing the warning in the tape.
+token_tape_absorb_flags :: proc(t: ^Token_Tape, flags: tape.Doc_Flags) {
+	t.flags += flags & {.Formulas, .Merged_Cells, .Styled_Cells, .Hidden_Content}
+}
+
 // Resets a framed `t` for reuse, retaining its backing capacity. Precondition: `t.seq.framed && cap(t.nodes) >= 1`.
 token_tape_reset :: proc(t: ^Token_Tape) {
 	assert(t.seq.framed && t.open_held >= 1 && cap(t.nodes) >= 1)
@@ -312,6 +323,7 @@ token_tape_reset :: proc(t: ^Token_Tape) {
 	free(t.ext, t.seq.allocator)
 	t.ext = nil
 	t.present = {}
+	t.flags = {}
 	t.open_depth = 1
 	t.open[0] = Open_Container{at = 0}
 	t.seq.depth, t.seq.has_root, t.seq.taken = 0, false, 0
@@ -370,7 +382,7 @@ token_tape_document :: proc(t: ^Token_Tape) -> (doc: tape.Document, err: runtime
 	if .Tag_Number in t.present {
 		docbuf.resolve_wide_tags(t.texts[:], fmt, t.facts[:], &t.ext, t.seq.allocator) or_return
 	}
-	return {src = t.texts[:], nodes = t.nodes[:], counts = t.counts[:], facts = t.facts[:], present = t.present, format = fmt, ext = t.ext, allocator = t.nodes.allocator}, nil
+	return {src = t.texts[:], nodes = t.nodes[:], counts = t.counts[:], facts = t.facts[:], present = t.present, format = fmt, flags = t.flags, ext = t.ext, allocator = t.nodes.allocator}, nil
 }
 
 // Moves `t`'s buffers into an owning `tape.Document`, freed by `tape.destroy_document`, and drops `t`. On error `t` is

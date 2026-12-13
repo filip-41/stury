@@ -62,10 +62,8 @@ adopt_decompressed_src :: proc(doc: ^Document, eff: []u8, owned: bool, allocator
 	if !owned {
 		return
 	}
-	if len(eff) > 0 && .Owns_Src not_in doc.flags && raw_data(doc.src) == raw_data(eff) {
-		doc.flags -= {.Borrowed}
-		doc.flags += {.Owns_Src}
-	} else {
+	if !tape.adopt_src(doc, eff) {
+		tape.clear_borrowed_archive(doc, eff)
 		delete(eff, allocator)
 	}
 }

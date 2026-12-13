@@ -31,7 +31,7 @@ Include where possible:
   - `--max-memory N`: per-worker heap memory budget in bytes (`mmap`-backed input files do not count toward the heap budget; transparent input decompression defaults to a 256 MiB output cap and a 128 MiB max Zstd window).
   - `--max-nodes N`: maximum document tape node count.
   - `--max-steps N`: maximum query VM execution steps.
-  - `--expansion-limit N`: caps total expanded bytes from YAML aliases and internal XML DTD entities (default `max(8 MiB, 100 * input_bytes)`).
+  - `--expansion-limit N`: caps total expanded bytes from YAML aliases and internal XML DTD entities (default `max(1 MiB, 100 * input_bytes)`).
   - `--no-file-refs`: disables SQL `FROM 'path'` file URI table loads.
 - **Local socket server (`stury serve`):** Binds owner-only (`0600`), refuses to clobber non-sockets or active listeners, enforces `--max-request-bytes` (default 16 MiB), `--conn-timeout`, and `--max-conns`, and denies all file I/O unless `--allow-files` is passed (and always rejects SQL file URI sources).
 
@@ -40,5 +40,5 @@ Include where possible:
 GitHub Release archives and Linux packages ship with `.sha256` checksums and GitHub Artifact Attestations:
 
 ```sh
-gh attestation verify stury-0.4.3-linux-amd64-musl.tar.gz --repo filip-41/stury
+gh attestation verify stury-0.4.4-linux-amd64-musl.tar.gz --repo filip-41/stury
 ```

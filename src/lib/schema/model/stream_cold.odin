@@ -423,7 +423,7 @@ stream_number_leaf_cold :: #force_no_inline proc "contextless" (h: ^Stream_Loade
 @(private, cold)
 stream_f64_leaf_cold :: #force_no_inline proc "contextless" (h: ^Stream_Loader, s: hook.Regs, t: tape.Token, sf: ^Stream_Field, fv: f64) -> (hook.Regs, hook.Action) {
 	context = h.ctx; leaf := &h.plan.leaves[sf.rule_idx - 1]
-	if leaf.fast && leaf.minimum.int >= -F64_EXACT_INT_MAX && leaf.minimum.int <= F64_EXACT_INT_MAX && leaf.maximum.int >= -F64_EXACT_INT_MAX && leaf.maximum.int <= F64_EXACT_INT_MAX {
+	if .Fast in leaf.flags && leaf.minimum.int >= -F64_EXACT_INT_MAX && leaf.minimum.int <= F64_EXACT_INT_MAX && leaf.maximum.int >= -F64_EXACT_INT_MAX && leaf.maximum.int <= F64_EXACT_INT_MAX {
 		if !(leaf.minimum.set && fv == f64(leaf.minimum.int)) && !(leaf.maximum.set && fv == f64(leaf.maximum.int)) {
 			fails: rules.Failures
 			if leaf.minimum.set && fv < f64(leaf.minimum.int) { fails += {.Below_Minimum} }

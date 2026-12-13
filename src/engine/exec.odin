@@ -48,6 +48,7 @@ emit_bytes :: #force_inline proc(e: Emitter, bytes: []u8) -> bool {
 }
 
 Eval_Doc_Proc :: #type proc(ctx: rawptr, doc: ^tape.Document, meta: Record_Meta, emit: Emitter) -> Exec_Error
+Agg_Batch_Proc :: #type proc(ctx: rawptr, batch: ^tape.Column_Batch) -> Exec_Error
 Pred_Doc_Proc :: #type proc(ctx: rawptr, doc: ^tape.Document, meta: Record_Meta) -> (matched: bool, err: Exec_Error)
 Count_Doc_Proc :: #type proc(ctx: rawptr, doc: ^tape.Document, meta: Record_Meta) -> (count: u64, err: Exec_Error)
 Emit_Total_Proc :: #type proc(ctx: rawptr, total: u64, emit: Emitter) -> Exec_Error
@@ -99,6 +100,7 @@ Exec_Options :: struct {
 	direct_tabular_cond:     bool,
 	spine_collect:           Spine_Collect_Proc,
 	spine_reduce:            Spine_Reduce_Proc,
+	agg_batch:               Agg_Batch_Proc,
 	on_bad_record:           Bad_Record_Proc,
 	bad_ctx:                 rawptr,
 	workers:                 Worker_Hooks,

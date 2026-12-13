@@ -953,6 +953,52 @@ records_seq_rfc7464_semantics :: proc(t: ^testing.T) {
 }
 
 @(test)
+records_seq_prefix_recovery :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// A complete leading value in an RS span is its own record even when abandoned text or a further
+	// RS-less value follows in the same span; the remainder is the next record (bad, or the next
+	// value), and later RS spans still follow.
+	src := "\x1e{\"a\":1}\nnot a record\n\x1e{\"b\":2}{\"c\":3}\n\x1e{\"d\":4} {\"e\":"
+	r := json.records_open(transmute([]u8)src, .Seq, .Json)
+	defer tape.destroy_records(&r)
+	out: [16]tape.Record
+	ans: [16]tape.Span_Answer
+	n := json.records_find(&r, nil, out[:], ans[:])
+	testing.expectf(t, n == 6 && r.err == nil && r.index == 6, "seq prefix: n=%d err=%v idx=%d", n, r.err, r.index)
+	testing.expectf(t, out[0].err == nil && string(src[out[0].lo:out[0].hi]) == `{"a":1}`, "seq prefix rec0: %v %q", out[0], src[out[0].lo:out[0].hi])
+	testing.expectf(t, out[1].err != nil && string(src[out[1].lo:out[1].hi]) == "not a record\n", "seq prefix rec1 (bad tail): %v %q", out[1], src[out[1].lo:out[1].hi])
+	testing.expectf(t, out[2].err == nil && string(src[out[2].lo:out[2].hi]) == `{"b":2}`, "seq prefix rec2: %v", out[2])
+	testing.expectf(t, out[3].err == nil && string(src[out[3].lo:out[3].hi]) == "{\"c\":3}\n", "seq prefix rec3: %v %q", out[3], src[out[3].lo:out[3].hi])
+	testing.expectf(t, out[4].err == nil && string(src[out[4].lo:out[4].hi]) == `{"d":4}`, "seq prefix rec4: %v", out[4])
+	testing.expectf(t, out[5].err != nil && string(src[out[5].lo:out[5].hi]) == `{"e":`, "seq prefix rec5 (truncated): %v %q", out[5], src[out[5].lo:out[5].hi])
+
+	// Validate keeps only the bad tail and the truncated final record.
+	rv := json.records_open(transmute([]u8)src, .Seq, .Json)
+	defer tape.destroy_records(&rv)
+	bad: [8]tape.Record
+	nv := json.records_validate(&rv, bad[:])
+	testing.expectf(t, nv == 2 && rv.index == 6 && rv.err == nil, "seq prefix validate: nv=%d idx=%d err=%v", nv, rv.index, rv.err)
+	testing.expectf(t, bad[0] == out[1], "seq prefix validate bad0 mismatch")
+
+	// Maximal-munch scalars stay one bad record; whitespace-separated numbers split.
+	rt := json.records_open(transmute([]u8)string("\x1etruefalse\n"), .Seq, .Json)
+	defer tape.destroy_records(&rt)
+	tout: [4]tape.Record
+	tans: [4]tape.Span_Answer
+	nt := json.records_find(&rt, nil, tout[:], tans[:])
+	testing.expectf(t, nt == 1 && tout[0].err != nil, "seq truefalse: nt=%d %v", nt, tout[0])
+
+	srcn := "\x1e1 2\n"
+	rn := json.records_open(transmute([]u8)srcn, .Seq, .Json)
+	defer tape.destroy_records(&rn)
+	nout: [4]tape.Record
+	nans: [4]tape.Span_Answer
+	nn := json.records_find(&rn, nil, nout[:], nans[:])
+	testing.expectf(t, nn == 2 && nout[0].err == nil && nout[1].err == nil, "seq numbers: nn=%d %v %v", nn, nout[0], nout[1])
+	testing.expectf(t, string(srcn[nout[0].lo:nout[0].hi]) == "1" && string(srcn[nout[1].lo:nout[1].hi]) == "2\n", "seq numbers slices: %q %q", srcn[nout[0].lo:nout[0].hi], srcn[nout[1].lo:nout[1].hi])
+}
+
+@(test)
 records_concatenated_and_skip_quarantine :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	// Concatenated values: self-delimiting + whitespace separated + comments in JSONC.
@@ -1379,4 +1425,108 @@ records_open_checks_options_before_path_and_frame_init :: proc(t: ^testing.T) {
 	r := json.records_open(transmute([]u8)string(`{}`), .Elements, .Json, {format = tape.Dsv_Options{}}, long_path[:])
 	defer tape.destroy_records(&r)
 	testing.expect_value(t, r.err, tape.Error(tape.Bad_Option{"format"}))
+}
+
+@(test)
+records_seq_walk_stopped_and_parallel_prefix_recovery :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	path := [?]tape.Step{tape.Name("a")}
+	demand, derr := tape.demand_of({path[:]})
+	testing.expect_value(t, derr, nil)
+	defer tape.destroy_demand(&demand)
+
+	// 1. `WALK_STOPPED` (`stop_early = true`) on `.Seq` must still recover trailing values and bad tails in the same RS span.
+	{
+		src := transmute([]u8)string("\x1e{\"a\":1,\"b\":2}{\"a\":3,\"b\":4}\x1e{\"a\":5,\"b\":6}\n")
+		for stop in ([?]bool{false, true}) {
+			r := json.records_open(src, .Seq, .Json)
+			defer tape.destroy_records(&r)
+			out: [8]tape.Record
+			ans: [8]tape.Span_Answer
+			n := json.records_find(&r, path[:], out[:], ans[:], {stop_early = stop})
+			testing.expectf(t, n == 3 && r.err == nil, "stop=%v find n=%d err=%v", stop, n, r.err)
+			if n == 3 {
+				testing.expect_value(t, string(src[ans[0].lo:ans[0].hi]), "1")
+				testing.expect_value(t, string(src[ans[1].lo:ans[1].hi]), "3")
+				testing.expect_value(t, string(src[ans[2].lo:ans[2].hi]), "5")
+			}
+
+			rs := json.records_open(src, .Seq, .Json)
+			defer tape.destroy_records(&rs)
+			sout: [8]tape.Record
+			docs: [8]tape.Document
+			sn := json.records_scan(&rs, &demand, sout[:], docs[:], {stop_early = stop})
+			defer for i in 0 ..< sn { tape.destroy(&docs[i]) }
+			testing.expectf(t, sn == 3 && rs.err == nil, "stop=%v scan sn=%d err=%v", stop, sn, rs.err)
+		}
+
+		bad_tail := transmute([]u8)string("\x1e{\"a\":1,\"b\":2} garbage\x1e{\"a\":3}\n")
+		r := json.records_open(bad_tail, .Seq, .Json)
+		defer tape.destroy_records(&r)
+		out: [8]tape.Record
+		ans: [8]tape.Span_Answer
+		n := json.records_find(&r, path[:], out[:], ans[:], {stop_early = true})
+		testing.expectf(t, n == 3 && r.err == nil, "bad tail stop_early: n=%d err=%v", n, r.err)
+		if n == 3 {
+			testing.expect(t, out[0].err == nil && ans[0].outcome == .Found && string(bad_tail[ans[0].lo:ans[0].hi]) == "1")
+			testing.expect(t, out[1].err != nil)
+			testing.expect(t, out[2].err == nil && ans[2].outcome == .Found && string(bad_tail[ans[2].lo:ans[2].hi]) == "3")
+		}
+	}
+
+	// 2. Parallel `.Seq` parity when prefix recovery fills a chunk's limit right on an RS byte with unread spans remaining before `chunk.hi`.
+	{
+		b := strings.builder_make(context.temp_allocator)
+		pad := strings.repeat("x", 180, context.temp_allocator)
+		// >300 KiB so parallel chunking runs; span 0 and periodic spans hold two objects in one RS span.
+		total_want := 0
+		for i in 0 ..< 1600 {
+			if i % 200 == 0 {
+				fmt.sbprintf(&b, "\x1e{{\"a\":%d,\"pad\":\"%s\"}}{{\"a\":%d,\"pad\":\"%s\"}}\n", total_want, pad, total_want + 1, pad)
+				total_want += 2
+			} else {
+				fmt.sbprintf(&b, "\x1e{{\"a\":%d,\"pad\":\"%s\"}}\n", total_want, pad)
+				total_want += 1
+			}
+		}
+		src := transmute([]u8)strings.to_string(b)
+
+		pool: host.Pool
+		testing.expect_value(t, host.pool_init(&pool, 4), nil)
+		defer host.pool_destroy(&pool)
+
+		for stop in ([?]bool{false, true}) {
+			rs := json.records_open(src, .Seq, .Json)
+			rp := json.records_open(src, .Seq, .Json, {runner = &pool.runner})
+			defer tape.destroy_records(&rs)
+			defer tape.destroy_records(&rp)
+
+			out_s := make([]tape.Record, total_want + 16, context.temp_allocator)
+			ans_s := make([]tape.Span_Answer, total_want + 16, context.temp_allocator)
+			out_p := make([]tape.Record, total_want + 16, context.temp_allocator)
+			ans_p := make([]tape.Span_Answer, total_want + 16, context.temp_allocator)
+
+			ns := json.records_find(&rs, path[:], out_s, ans_s, {stop_early = stop})
+			np := json.records_find(&rp, path[:], out_p, ans_p, {stop_early = stop})
+			testing.expectf(t, ns == total_want && np == total_want && rs.err == nil && rp.err == nil, "stop=%v find par parity: ns=%d np=%d want=%d errs=%v/%v", stop, ns, np, total_want, rs.err, rp.err)
+			for i in 0 ..< min(ns, np) {
+				testing.expect_value(t, out_p[i], out_s[i])
+				testing.expect_value(t, ans_p[i], ans_s[i])
+			}
+
+			rss := json.records_open(src, .Seq, .Json)
+			rsp := json.records_open(src, .Seq, .Json, {runner = &pool.runner})
+			defer tape.destroy_records(&rss)
+			defer tape.destroy_records(&rsp)
+			docs_s := make([]tape.Document, total_want + 16, context.temp_allocator)
+			docs_p := make([]tape.Document, total_want + 16, context.temp_allocator)
+			sns := json.records_scan(&rss, &demand, out_s, docs_s, {stop_early = stop})
+			snp := json.records_scan(&rsp, &demand, out_p, docs_p, {stop_early = stop})
+			defer for i in 0 ..< sns { tape.destroy(&docs_s[i]) }
+			defer for i in 0 ..< snp { tape.destroy(&docs_p[i]) }
+			testing.expectf(t, sns == total_want && snp == total_want && rss.err == nil && rsp.err == nil, "stop=%v scan par parity: sns=%d snp=%d want=%d errs=%v/%v", stop, sns, snp, total_want, rss.err, rsp.err)
+		}
+	}
 }

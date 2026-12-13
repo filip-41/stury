@@ -198,7 +198,7 @@ infer_merge_number_kind :: #force_inline proc(
 	return nil
 }
 
-@(private = "file", require_results)
+@(private, require_results)
 infer_cell :: #force_inline proc(
 	doc: ^tape.Document,
 	src: []u8,
@@ -238,11 +238,16 @@ infer_cell :: #force_inline proc(
 			}
 		} else if col.phys != .Byte_Array || !col.is_utf8 {
 			return ops_write.Refused{val, .No_Spelling}
-		} else if col.date_kind != .None && .Dates in doc.flags {
-			dk, tu, dok := infer_node_date_kind(doc, val, text_scratch)
-			if !dok || dk != col.date_kind || (dk == .Local_Time && tu != col.time_utc) {
+		} else if col.date_kind != .None {
+			if .Dates not_in doc.flags {
 				col.date_kind = .None
 				col.time_utc = false
+			} else {
+				dk, tu, dok := infer_node_date_kind(doc, val, text_scratch)
+				if !dok || dk != col.date_kind || (dk == .Local_Time && tu != col.time_utc) {
+					col.date_kind = .None
+					col.time_utc = false
+				}
 			}
 		}
 	case .Bytes:
@@ -277,6 +282,105 @@ read_key_into :: #force_inline proc(
 		return "", runtime.Allocator_Error.Out_Of_Memory
 	}
 	return "", ops_write.Refused{key if key != tape.NO_NODE else 0, .No_Spelling}
+}
+
+// Infers/merges column types across general object rows into `cols` (shared by whole-table and streaming prescan).
+@(private, require_results)
+infer_object_rows :: proc(
+	doc: ^tape.Document,
+	rows: []tape.Node_Index,
+	cols: ^[dynamic]Col_Infer,
+	row_vals: ^[dynamic]tape.Node_Index,
+	rows_seen: ^u64,
+	text_scratch: ^[dynamic]u8,
+	a: runtime.Allocator,
+) -> (has_nested: bool, err: Write_Error) {
+	fast_text_num := .Held not_in doc.flags && tape.is_standard_decimal_format(doc.format)
+	// Gather the policy-selected value per column first (`.First`/`.Group` keep the first
+	// duplicate, everything else last wins, mirroring `tape.member`) and infer only that
+	// occurrence so a dropped duplicate never widens the written schema.
+	dups_policy := tape.read_dups(doc.format, .Default) if doc.format != nil else .Last
+	keep_first_dup := dups_policy == .First || dups_policy == .Group
+	r := tape.Reader{doc = doc}
+	for row_at in rows {
+		if doc.nodes[row_at].kind != .Object {
+			return false, ops_write.Refused{row_at, .Not_A_Table}
+		}
+		c, p, cerr := tape.children(r, row_at, a)
+		if cerr != nil { return false, cerr }
+		if p != .Found {
+			tape.destroy_children(&c)
+			return false, ops_write.Refused{row_at, .Partial}
+		}
+		if rerr := resize(row_vals, len(cols^)); rerr != nil {
+			tape.destroy_children(&c)
+			return false, rerr
+		}
+		for &v in row_vals^ { v = tape.NO_NODE }
+
+		hint := 0
+		for {
+			key, val, cp := tape.next_child(r, &c)
+			if cp == .Missing { break }
+			if cp != .Found {
+				tape.destroy_children(&c)
+				return false, ops_write.Refused{row_at, .Partial}
+			}
+			kname, kerr := read_key_into(doc, r, c, key, text_scratch)
+			if kerr != nil {
+				tape.destroy_children(&c)
+				return false, kerr
+			}
+
+			ci := -1
+			if hint < len(cols^) && cols[hint].name == kname {
+				ci = hint
+				hint += 1
+			} else {
+				for &existing, j in cols^ {
+					if existing.name == kname {
+						ci = j
+						hint = j + 1
+						break
+					}
+				}
+			}
+			if ci < 0 {
+				name_cp, nerr := strings.clone(kname, a)
+				if nerr != nil {
+					tape.destroy_children(&c)
+					return false, nerr
+				}
+				if _, aerr := append(cols, Col_Infer{name = name_cp, nullable = rows_seen^ > 0}); aerr != nil {
+					delete(name_cp, a)
+					tape.destroy_children(&c)
+					return false, aerr
+				}
+				if _, verr := append(row_vals, tape.NO_NODE); verr != nil {
+					tape.destroy_children(&c)
+					return false, verr
+				}
+				ci = len(cols^) - 1
+				hint = len(cols^)
+			}
+
+			if !keep_first_dup || row_vals[ci] == tape.NO_NODE {
+				row_vals[ci] = val
+			}
+		}
+		tape.destroy_children(&c)
+		for &col, ci in cols^ {
+			val := row_vals[ci]
+			if val == tape.NO_NODE {
+				col.nullable = true
+				continue
+			}
+			infer_cell(doc, doc.src, fast_text_num, val, doc.nodes[val], &col, text_scratch, &has_nested) or_return
+			if has_nested { return true, nil }
+		}
+		rows_seen^ += 1
+	}
+	return false, nil
 }
 
 @(private, require_results)
@@ -340,67 +444,11 @@ infer_parquet_columns :: proc(
 			resize(&list, max_cells)
 		}
 	} else {
-		seen_row := make([dynamic]bool, a)
-		defer delete(seen_row)
-
-		r := tape.Reader{doc = doc}
-		for row_at, ri in rows {
-			if doc.nodes[row_at].kind != .Object {
-				return nil, false, ops_write.Refused{row_at, .Not_A_Table}
-			}
-			c, p, cerr := tape.children(r, row_at, a)
-			if cerr != nil { return nil, false, cerr }
-			if p != .Found { return nil, false, ops_write.Refused{row_at, .Partial} }
-			defer tape.destroy_children(&c)
-
-			prev_cols := len(list)
-			if prev_cols > cap(seen_row) {
-				if rerr := reserve(&seen_row, max(cap(seen_row) * 2, prev_cols, 16)); rerr != nil {
-					return nil, false, rerr
-				}
-			}
-			if rerr := resize(&seen_row, prev_cols); rerr != nil { return nil, false, rerr }
-			for j in 0 ..< prev_cols { seen_row[j] = false }
-
-			hint := 0
-			for {
-				key, val, cp := tape.next_child(r, &c)
-				if cp == .Missing { break }
-				if cp != .Found { return nil, false, ops_write.Refused{row_at, .Partial} }
-				kname := read_key_into(doc, r, c, key, text_scratch) or_return
-
-				ci := -1
-				if hint < len(list) && list[hint].name == kname {
-					ci = hint
-					hint += 1
-				} else {
-					for existing, j in list {
-						if existing.name == kname {
-							ci = j
-							hint = j + 1
-							break
-						}
-					}
-				}
-				if ci < 0 {
-					name_cp := strings.clone(kname, a) or_return
-					if _, aerr := append(&list, Col_Infer{name = name_cp, nullable = ri > 0}); aerr != nil {
-						delete(name_cp, a)
-						return nil, false, aerr
-					}
-					ci = len(list) - 1
-					hint = len(list)
-				} else if ci < len(seen_row) {
-					seen_row[ci] = true
-				}
-
-				infer_cell(doc, doc.src, fast_text_num, val, doc.nodes[val], &list[ci], text_scratch, &has_nested) or_return
-				if has_nested { return nil, true, nil }
-			}
-			for seen, j in seen_row {
-				if !seen { list[j].nullable = true }
-			}
-		}
+		row_vals := make([dynamic]tape.Node_Index, a)
+		defer delete(row_vals)
+		rows_seen := u64(0)
+		has_nested = infer_object_rows(doc, rows, &list, &row_vals, &rows_seen, text_scratch, a) or_return
+		if has_nested { return nil, true, nil }
 	}
 
 	// Columns that saw only nulls default to optional `INT32` (Parquet has no physical null type).

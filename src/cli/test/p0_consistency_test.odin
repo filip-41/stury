@@ -410,19 +410,19 @@ p0_10_csv_dsv_shape_dups_ragged_grow_header_matrix :: proc(t: ^testing.T) {
 		}
 	}
 
-	// 3. `--dups all` on CSV files vs stdin produces consistent per-row objects across jq, JSONPath, and SQL.
+	// 3. `--dups last` on CSV files vs stdin produces consistent per-row objects across jq, JSONPath, and SQL.
 	{
 		dup_csv := "a,b,a\n1,2,3\n"
 		fp := write_tmp_file(t, dir, "dups_all.csv", transmute([]u8)dup_csv); defer delete(fp)
-		rq_file := invoke({"--dups", "all", "-c", ".", fp}); defer run_out_destroy(&rq_file)
-		rq_stdin := invoke_str({"--from", "csv", "--dups", "all", "-c", "."}, dup_csv); defer run_out_destroy(&rq_stdin)
-		rjp_file := invoke({"--dups", "all", "--jsonpath", "$", "-c", fp}); defer run_out_destroy(&rjp_file)
-		rsql_file := invoke({"--dups", "all", "--sql", "SELECT * FROM input", "-c", fp}); defer run_out_destroy(&rsql_file)
+		rq_file := invoke({"--dups", "last", "-c", ".", fp}); defer run_out_destroy(&rq_file)
+		rq_stdin := invoke_str({"--from", "csv", "--dups", "last", "-c", "."}, dup_csv); defer run_out_destroy(&rq_stdin)
+		rjp_file := invoke({"--dups", "last", "--jsonpath", "$", "-c", fp}); defer run_out_destroy(&rjp_file)
+		rsql_file := invoke({"--dups", "last", "--sql", "SELECT * FROM input", "-c", fp}); defer run_out_destroy(&rsql_file)
 		testing.expect_value(t, rq_file.code, 0)
 		testing.expect_value(t, rq_stdin.code, 0)
 		testing.expect_value(t, rjp_file.code, 0)
 		testing.expect_value(t, rsql_file.code, 0)
-		testing.expect_value(t, rq_file.stdout, "{\"a\":\"3\",\"b\":\"2\"}\n")
+		testing.expect_value(t, rq_file.stdout, "{\"b\":\"2\",\"a\":\"3\"}\n")
 		testing.expect_value(t, rq_stdin.stdout, rq_file.stdout)
 		testing.expect_value(t, rjp_file.stdout, rq_file.stdout)
 		testing.expect_value(t, rsql_file.stdout, rq_file.stdout)

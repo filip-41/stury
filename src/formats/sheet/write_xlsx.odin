@@ -14,6 +14,7 @@ write_xlsx_zip :: proc(
 	doc: ^tape.Document,
 	sheets: []Write_Sheet,
 	no_header: bool,
+	dropped_date_tag: ^bool,
 	allocator: runtime.Allocator,
 ) -> Write_Error {
 	check_write_sheet_caps(sheets, no_header) or_return
@@ -21,6 +22,10 @@ write_xlsx_zip :: proc(
 	scratch, scerr := make([dynamic]u8, 0, 256, allocator)
 	if scerr != nil { return scerr }
 	defer delete(scratch)
+
+	// Native date cells spell as Excel serials under three fixed styles (date `s=1`, time `s=2`,
+	// datetime `s=3`); emit `xl/styles.xml` whenever the document carries dates at all.
+	emit_styles := .Dates in doc.flags
 
 	// For multi-sheet workbooks, validate any tabular sheets upfront so `write_to` emits 0 bytes on error.
 	// Single-sheet workbooks encode `sheet1.xml` first into `sheet1_buf` so validation + encoding happen in one pass.
@@ -34,7 +39,7 @@ write_xlsx_zip :: proc(
 		b, berr := make([dynamic]u8, 0, init_cap, allocator)
 		if berr != nil { return berr }
 		sheet1_buf = b
-		xlsx_encode_worksheet(&sheet1_buf, doc, ws0, no_header, &scratch, allocator) or_return
+		xlsx_encode_worksheet(&sheet1_buf, doc, ws0, no_header, &scratch, dropped_date_tag, allocator) or_return
 		has_preencoded_sheet1 = true
 	} else {
 		for &ws in sheets {
@@ -62,6 +67,9 @@ write_xlsx_zip :: proc(
 		`<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
 		`<Default Extension="xml" ContentType="application/xml"/>` +
 		`<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>`) or_return
+	if emit_styles {
+		append_str(&xml_buf, `<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>`) or_return
+	}
 	for i in 0 ..< len(sheets) {
 		append_str(&xml_buf, `<Override PartName="/xl/worksheets/sheet`) or_return
 		append_int(&xml_buf, i + 1) or_return
@@ -105,8 +113,30 @@ write_xlsx_zip :: proc(
 		append_int(&xml_buf, i + 1) or_return
 		append_str(&xml_buf, `.xml"/>`) or_return
 	}
+	if emit_styles {
+		append_str(&xml_buf, `<Relationship Id="rId`) or_return
+		append_int(&xml_buf, len(sheets) + 1) or_return
+		append_str(&xml_buf, `" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>`) or_return
+	}
 	append_str(&xml_buf, `</Relationships>`) or_return
 	zip_writer_add(&zw, "xl/_rels/workbook.xml.rels", xml_buf[:], true) or_return
+
+	// 4b. `xl/styles.xml` (only when a dated document needs date number formats).
+	if emit_styles {
+		XLSX_STYLES :: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+			`<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
+			`<fonts count="1"><font/></fonts>` +
+			`<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>` +
+			`<borders count="1"><border/></borders>` +
+			`<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>` +
+			`<cellXfs count="4">` +
+			`<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>` +
+			`<xf numFmtId="14" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>` +
+			`<xf numFmtId="21" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>` +
+			`<xf numFmtId="22" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>` +
+			`</cellXfs></styleSheet>`
+		zip_writer_add(&zw, "xl/styles.xml", transmute([]u8)string(XLSX_STYLES), true) or_return
+	}
 
 	// 5. `xl/worksheets/sheetN.xml` (entry names stay alive until `zip_writer_finish` writes central directory).
 	if has_preencoded_sheet1 {
@@ -123,7 +153,7 @@ write_xlsx_zip :: proc(
 
 	for &ws, si in sheets {
 		clear(&xml_buf)
-		xlsx_encode_worksheet(&xml_buf, doc, &ws, no_header, &scratch, allocator) or_return
+		xlsx_encode_worksheet(&xml_buf, doc, &ws, no_header, &scratch, dropped_date_tag, allocator) or_return
 
 		clear(&name_buf)
 		append_str(&name_buf, "xl/worksheets/sheet") or_return
@@ -147,6 +177,7 @@ xlsx_encode_worksheet :: proc(
 	ws: ^Write_Sheet,
 	no_header: bool,
 	scratch: ^[dynamic]u8,
+	dropped_date_tag: ^bool,
 	allocator: runtime.Allocator,
 ) -> Write_Error {
 	append_str(dst, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
@@ -181,7 +212,7 @@ xlsx_encode_worksheet :: proc(
 				if doc.nodes[vn].kind == .Null {
 					continue
 				}
-				xlsx_append_node_cell(dst, doc, ci, row_num, vn, scratch) or_return
+				xlsx_append_node_cell(dst, doc, ci, row_num, vn, scratch, dropped_date_tag) or_return
 			}
 			append_str(dst, `</row>`) or_return
 			row_num += 1
@@ -212,7 +243,7 @@ xlsx_encode_worksheet :: proc(
 				if vn == tape.NO_NODE || doc.nodes[vn].kind == .Null {
 					continue
 				}
-				xlsx_append_node_cell(dst, doc, ci, row_num, vn, scratch) or_return
+				xlsx_append_node_cell(dst, doc, ci, row_num, vn, scratch, dropped_date_tag) or_return
 			}
 			append_str(dst, `</row>`) or_return
 			row_num += 1
@@ -231,7 +262,7 @@ xlsx_encode_worksheet :: proc(
 				if cp == .Missing { break }
 				if cp != .Found { return ops_write.Refused{row_at, .Partial} }
 				if doc.nodes[val_n].kind != .Null {
-					xlsx_append_node_cell(dst, doc, ci, row_num, val_n, scratch) or_return
+					xlsx_append_node_cell(dst, doc, ci, row_num, val_n, scratch, dropped_date_tag) or_return
 				}
 				ci += 1
 			}
@@ -290,11 +321,47 @@ xlsx_append_node_cell :: proc(
 	col, row: int,
 	node: tape.Node_Index,
 	scratch: ^[dynamic]u8,
+	dropped_date_tag: ^bool,
 ) -> Write_Error {
 	t := doc.nodes[node]
 	#partial switch t.kind {
 	case .String:
 		s := decode_node_text_temp(doc, node, scratch) or_return
+		// Native dates spell as styled serials (styles `s=1` date, `s=2` time, `s=3` datetime);
+		// a tagged text that is not a valid in-range ISO date/time falls back to a plain string cell.
+		if dk := tape.date_kind(doc, node); dk != .None {
+			if serial, ok := excel_serial_from_iso(s, dk); ok {
+				in_range := (serial >= 0 && serial < 1.0) if dk == .Local_Time else (serial >= 1.0 && serial < 2958466.0)
+				if in_range {
+					style_idx := 3
+					if dk == .Local_Date {
+						style_idx = 1
+					} else if dk == .Local_Time {
+						style_idx = 2
+					}
+					nbuf: [48]u8
+					ntext := ""
+					if serial == f64(i64(serial)) {
+						k := spell.put_i64(raw_data(nbuf[:]), i64(serial))
+						ntext = string(nbuf[:k])
+					} else if fs, fok := spell.float64_text(serial, nbuf[:]); fok {
+						ntext = fs
+					}
+					if len(ntext) > 0 {
+						hdr: [32]u8
+						hk := xlsx_fmt_cell_prefix(&hdr, col, row)
+						append(dst, ..hdr[:hk]) or_return
+						append_str(dst, `" s="`) or_return
+						append_int(dst, style_idx) or_return
+						append_str(dst, `"><v>`) or_return
+						append_str(dst, ntext) or_return
+						append_str(dst, `</v></c>`) or_return
+						return nil
+					}
+				}
+			}
+			dropped_date_tag^ = true
+		}
 		xlsx_append_str_cell(dst, col, row, s) or_return
 		return nil
 	case .True, .False:

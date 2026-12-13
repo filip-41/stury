@@ -318,56 +318,9 @@ group_table_feed :: proc(run: ^Run, s: ^Select_Stmt, gt: ^Group_Table, tuple: []
 		return .Tainted
 	}
 
-	gi := -1
-	if len(gt.buckets) > 0 {
-		mask := len(gt.buckets) - 1
-		for at := int(kh) & mask; ; at = (at + 1) & mask {
-			slot := gt.buckets[at]
-			if slot == 0 {
-				break
-			}
-			cand := int(slot - 1)
-			if gt.entries[cand].hash == kh {
-				eq, est := keys_equal(h, gt.entries[cand].keys, keys)
-				if est != .Ok {
-					return map_heap_end(h)
-				}
-				if eq {
-					gi = cand
-					break
-				}
-			}
-		}
-	}
-
-	if gi < 0 {
-		// Construct the new group entry (including detaching `sample_rows`) before mutating `gt`.
-		entry, eend := make_group_entry(h, s, kh, keys, tuple)
-		if eend != .Done {
-			if eend == .Exceeded {
-				run.err_msg = "memory budget exceeded"
-			}
-			return eend
-		}
-		if (len(gt.entries) + 1) * 2 > len(gt.buckets) {
-			if group_table_rehash(gt, max(16, len(gt.buckets) * 2)) != .Ok {
-				destroy_one_group_entry(h, &entry)
-				run.err_msg = "memory budget exceeded"
-				return .Exceeded
-			}
-		}
-		gi = len(gt.entries)
-		if _, aerr := append(&gt.entries, entry); aerr != nil {
-			destroy_one_group_entry(h, &entry)
-			run.err_msg = "memory budget exceeded"
-			return .Exceeded
-		}
-		mask := len(gt.buckets) - 1
-		at := int(kh) & mask
-		for gt.buckets[at] != 0 {
-			at = (at + 1) & mask
-		}
-		gt.buckets[at] = i32(gi + 1)
+	gi, gend := group_locate_or_create(run, s, gt, kh, keys, tuple)
+	if gend != .Done {
+		return gend
 	}
 
 	entry := &gt.entries[gi]
@@ -377,6 +330,94 @@ group_table_feed :: proc(run: ^Run, s: ^Select_Stmt, gt: ^Group_Table, tuple: []
 		}
 	}
 	return .Done
+}
+
+// Returns the index of the group for `kh`/`keys`, or -1 when absent.
+@(private, require_results)
+group_find :: proc(run: ^Run, gt: ^Group_Table, kh: u64, keys: []query.Value) -> (gi: int, end: Run_End) {
+	if len(gt.buckets) == 0 {
+		return -1, .Done
+	}
+	h := run.h
+	mask := len(gt.buckets) - 1
+	for at := int(kh) & mask; ; at = (at + 1) & mask {
+		slot := gt.buckets[at]
+		if slot == 0 {
+			return -1, .Done
+		}
+		cand := int(slot - 1)
+		if gt.entries[cand].hash == kh {
+			eq, est := keys_equal(h, gt.entries[cand].keys, keys)
+			if est != .Ok {
+				return -1, map_heap_end(h)
+			}
+			if eq {
+				return cand, .Done
+			}
+		}
+	}
+}
+
+// Creates a new group entry for `kh`/`keys` (known absent) and inserts it into `gt`.
+@(private, require_results)
+group_create :: proc(
+	run: ^Run,
+	s: ^Select_Stmt,
+	gt: ^Group_Table,
+	kh: u64,
+	keys: []query.Value,
+	tuple: []query.Value,
+) -> (gi: int, end: Run_End) {
+	h := run.h
+	// Construct the new group entry (including detaching `sample_rows`) before mutating `gt`.
+	entry, eend := make_group_entry(h, s, kh, keys, tuple)
+	if eend != .Done {
+		if eend == .Exceeded {
+			run.err_msg = "memory budget exceeded"
+		}
+		return -1, eend
+	}
+	if (len(gt.entries) + 1) * 2 > len(gt.buckets) {
+		if group_table_rehash(gt, max(16, len(gt.buckets) * 2)) != .Ok {
+			destroy_one_group_entry(h, &entry)
+			run.err_msg = "memory budget exceeded"
+			return -1, .Exceeded
+		}
+	}
+	gi = len(gt.entries)
+	if _, aerr := append(&gt.entries, entry); aerr != nil {
+		destroy_one_group_entry(h, &entry)
+		run.err_msg = "memory budget exceeded"
+		return -1, .Exceeded
+	}
+	mask := len(gt.buckets) - 1
+	at := int(kh) & mask
+	for gt.buckets[at] != 0 {
+		at = (at + 1) & mask
+	}
+	gt.buckets[at] = i32(gi + 1)
+	return gi, .Done
+}
+
+// Finds the group for `kh`/`keys` or creates it (detaching `tuple` as the
+// sample row) before any accumulator is mutated.
+@(private, require_results)
+group_locate_or_create :: proc(
+	run: ^Run,
+	s: ^Select_Stmt,
+	gt: ^Group_Table,
+	kh: u64,
+	keys: []query.Value,
+	tuple: []query.Value,
+) -> (gi: int, end: Run_End) {
+	found_gi, fend := group_find(run, gt, kh, keys)
+	if fend != .Done {
+		return -1, fend
+	}
+	if found_gi >= 0 {
+		return found_gi, .Done
+	}
+	return group_create(run, s, gt, kh, keys, tuple)
 }
 
 @(private)

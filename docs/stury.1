@@ -26,6 +26,8 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .IR format ]
 [\-\-root
 .IR name ]
+[\-\-xml\-mixed
+.IR reject|allow ]
 [\-\-with\-attrs]
 [\-\-xinclude [\-\-xinclude\-base
 .IR dir ]]
@@ -42,6 +44,8 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 [\-\-encoding\-lossy]
 [\-\-dups
 .IR policy ]
+[\-\-dups\-as
+.IR mode ]
 [\-\-where] [\-\-path\-out
 .IR dialect ]
 [\-\-with
@@ -71,6 +75,8 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .IR policy ]
 [\-\-schema
 .IR file
+[\-\-table
+.IR name ]
 [\-\-schema\-ref
 .IR dir ]
 [\-\-schema\-draft
@@ -126,7 +132,9 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 [\-\-xml\-arrays auto|always|schema] [\-\-with\-attrs] [\-\-dups
 .IR policy ]
 [\-\-schema
-.IR file ]
+.IR file
+[\-\-table
+.IR name ]]
 [\-\-no\-format
 .IR name[,...] ]...
 [\-\-range
@@ -184,6 +192,8 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .B stury schema diff
 [\-\-compat backward|forward|full]
 [\-\-report lines|json|sarif|github|gitlab|junit]
+[\-\-table
+.IR name ]
 [\-\-schema\-ref
 .IR dir ]
 [\-\-schema\-draft
@@ -200,6 +210,8 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .I file
 [\-\-compat backward|forward|full]
 [\-\-report lines|json|sarif|github|gitlab|junit]
+[\-\-table
+.IR name ]
 [\-\-schema\-ref
 .IR dir ]
 [\-\-schema\-draft
@@ -211,6 +223,8 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .B stury diff
 \-\-old\-schema
 .I file
+[\-\-table
+.IR name ]
 [\-\-schema\-ref
 .IR dir ]
 [\-\-schema\-draft
@@ -223,6 +237,8 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .I data
 \-\-new\-schema
 .I file
+[\-\-table
+.IR name ]
 [\-\-schema\-ref
 .IR dir ]
 [\-\-schema\-draft
@@ -277,7 +293,8 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .IR n ]
 [\-\-seed
 .IR n ]
-[\-\-invalid] [\-\-comments] [\-\-format\-assert] [\-\-no\-format
+[\-\-invalid] [\-\-comments] [\-\-table
+.IR name ] [\-\-format\-assert] [\-\-no\-format
 .IR name[,...] ]...
 [\-\-schema\-ref
 .IR dir ]
@@ -292,6 +309,8 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 [\-\-from
 .IR format ]
 [\-\-package
+.IR name ]
+[\-\-table
 .IR name ]
 [\-\-format\-assert] [\-\-no\-format
 .IR name[,...] ]...
@@ -390,7 +409,15 @@ SQL DDL (\fB.sql\fR/\fB.ddl\fR), W3C XML Schema 1.0/1.1 subset (\fB.xsd\fR or
 \fB.xml\fR/stdin with an internal \fB<!DOCTYPE [...]>\fR subset).
 \fB\-\-schema\-ref\fR \fIdir\fR indexes \fB$id\fR/\fB$anchor\fR declarations
 across \fIdir\fR for offline \fB$ref\fR resolution (reporting the full
-resolution chain on failure), \fBanyOf\fR/\fBoneOf\fR failures report the
+resolution chain on failure), \fB\-\-table\fR \fIname\fR selects one table
+(case\-insensitively, optionally schema\-qualified) from a multi\-table SQL
+DDL schema instead of the first table, a CSV/TSV table is then validated as
+an array of row objects against it (header cells map to columns, primary\-key
+and \fBUNIQUE\fR constraints hold across rows of that one file (per\-file scope,
+like foreign keys), and self\-referencing foreign
+keys are enforced in a separate pass with NULL components passing; foreign
+keys to other tables are skipped when their rows are not in the input),
+\fBanyOf\fR/\fBoneOf\fR failures report the
 closest failing branch (\fBbest_match\fR), and repeatable
 \fB\-\-no\-format\fR \fIname[,...]\fR exempts listed JSON Schema formats.
 XML validation against XSD/DTD enforces typed XML attributes, child\-element
@@ -461,17 +488,35 @@ or \fB\-\-edit\-anchors\fR to edit YAML anchor definitions in place so
 referencing aliases follow.
 \fB\-\-to\fR is supported with \fB\-\-patch\fR and \fB\-\-merge\-patch\fR
 (for jq filter edits, each file is written in its own format).
+A single \fB\-\-patch\fR document applies to every input document, while
+several concatenated RFC 6902 arrays apply positionally, one per input
+document (and must match its document count).
 .TP
 .B diff
 Compares two documents structurally (exiting 0 if identical, 1 if
 different).
 \fB\-\-emit\-patch\fR emits an RFC 6902 JSON Patch array.
-\fB\-\-emit\-merge\-patch\fR emits an RFC 7396 JSON Merge Patch object.
+For multi\-document streams (NDJSON/\fB\-\-seq\fR records, multi\-document
+YAML, concatenated JSON) whose two sides have the same number of documents,
+it instead emits one compact RFC 6902 array per document, one per line in
+document order, with paths relative to each document; \fBstury edit
+\-\-patch\fR applies such a sequence positionally (a single patch applies
+to every document), so a multi\-document patch round\-trips through
+\fBedit\fR. A document\-count mismatch is refused with exit 2.
+\fB\-\-emit\-merge\-patch\fR emits an RFC 7396 JSON Merge Patch object;
+for multi\-document inputs this remains a single merge patch for the
+synthetic document array and does not round\-trip through
+\fBedit \-\-merge\-patch\fR (use \fB\-\-emit\-patch\fR there).
 \fB\-\-shape\fR infers schemas from both files and compares their structure.
 \fBschema diff\fR \fIold new\fR (or \fBdiff \-\-old\-schema\fR/\fB\-\-new\-schema\fR)
 compares two schemas for backward/forward inclusion with counterexample
 witnesses; \fB\-\-compat backward|forward|full\fR selects the exit
-condition.
+condition. Keys constrain whole datasets, not single rows, so a key
+change contradicting the requested direction (for example a
+primary\-key tightening under \fBbackward\fR) downgrades that direction
+to \fBUnknown\fR and exits 1, while the provable direction is kept:
+purely adding key groups leaves \fBforward\fR proven and purely
+removing them leaves \fBbackward\fR proven.
 \fB\-\-old\-schema\fR \fIschema data\fR (or \fIdata\fR
 \fB\-\-new\-schema\fR \fIschema\fR) validates data and reports properties
 present in the data that are not described by the schema.
@@ -612,7 +657,7 @@ with ASCII RS (0x1E) after optional UTF\-8 BOM/whitespace (exits 2 unless
 .TP
 .BI \-\-dups " policy"
 Duplicate object/map key handling: \fBdefault\fR, \fBlast\fR, \fBfirst\fR,
-\fBall\fR, or \fBrefuse\fR.
+\fBall\fR, or \fBrefuse\fR. Ordinary query mode rejects \fBall\fR.
 .PP
 Format boundaries: \fBparquet\fR, \fBarrow\fR, \fBarrow:stream\fR,
 \fBxlsx\fR, and \fBods\fR are read, convert, and rewrite\-only (not
@@ -654,9 +699,10 @@ Cannot combine with \fB\-\-jsonpath\fR, \fB\-\-xpath\fR, \fB\-\-css\fR, \fB\-\-s
 \fB\-\-raw\-input\fR, \fB\-\-each\fR, or non\-query subcommands other than
 \fBcheck \-\-filter\fR.
 .TP
-.B \-\-permissive
-Under \fB\-\-sql\fR, treat unknown column or table references as \fBNULL\fR
-instead of failing (unknown columns/tables error by default).
+.B \-\-null\-missing\-columns
+Under \fB\-\-sql\fR, treat a missing column as \fBNULL\fR instead of failing.
+Unknown tables always error; bind them with \fB_\fR/\fBinput\fR or
+\fB\-\-with\fR.
 .TP
 .B \-\-no\-file\-refs
 Disable SQL quoted file URI table loads (\fBFROM 'file.json'\fR) in direct
@@ -781,9 +827,13 @@ Cannot combine with \fB\-\-stream \-\-stream\-errors\fR (standalone
 Without \fB\-\-stream\fR, combines with \fB\-\-skip\-bad\fR,
 \fB\-\-follow\fR, \fB\-\-sample\fR, \fB\-\-quarantine\fR, and framed
 NDJSON/\fB\-\-seq\fR inputs to emit in\-band structured
-\fB{record, at, text, problem}\fR envelopes on stdout for bad records.
-With \fB\-\-stream\fR, emits jq\-compatible error events (and conflicts with
-\fB\-\-skip\-bad\fR/\fB\-\-quarantine\fR).
+\fB{record, at, text, problem}\fR envelopes on stdout for bad records
+(exit 5 if any record was bad, as with \fB\-\-skip\-bad\fR).
+With \fB\-\-stream\fR (which standalone \fB\-\-stream\-errors\fR implies on
+non\-framed input), emits jq\-compatible error events (and conflicts with
+\fB\-\-skip\-bad\fR/\fB\-\-quarantine\fR); such a run exits 5 when error
+events were emitted and no valid stream event was seen, while a run with
+at least one valid event (e.g. \fB[1,x]\fR) keeps exit 0.
 .TP
 .BI \-\-quarantine " file"
 Implies \fB\-\-skip\-bad\fR.
@@ -826,15 +876,17 @@ legacy octal, \fB0b\fR binary, numeric underscores, timestamps,
 and automatic \fB<<\fR merge keys, skipping sexagesimal). Explicit
 \fB<<\fR merge key expansion is selected with \fB\-\-from yaml:merge\fR.
 .TP
-\fB\-\-xml\-arrays\fR \fIauto|always|schema\fR, \fB\-\-with\-attrs\fR, \fB\-\-root\fR \fIname\fR, \fB\-\-xinclude\fR, \fB\-\-xinclude\-base\fR \fIdir\fR, \fB\-\-unread\-entities\fR
+\fB\-\-xml\-arrays\fR \fIauto|always|schema\fR, \fB\-\-with\-attrs\fR, \fB\-\-root\fR \fIname\fR, \fB\-\-xml\-mixed\fR \fIreject|allow\fR, \fB\-\-xinclude\fR, \fB\-\-xinclude\-base\fR \fIdir\fR, \fB\-\-unread\-entities\fR
 XML/HTML options: repeated\-element array normalization (\fBschema\fR
 requires \fB\-\-schema\fR), \fB\-\-with\-attrs\fR (query and \fBfmt\fR) to
 materialize XML/HTML attributes as \fB@attr\fR keys (and \fB#text\fR for
 attributed scalar elements) without drop warnings, \fB\-\-root\fR
 \fIname\fR wrapping XML output in \fB<\fIname\fB>...</\fIname\fB>\fR,
-sandboxed W3C XInclude 1.0 expansion (\fB\-\-xinclude\fR, anchored to the
-input directory or \fB\-\-xinclude\-base\fR; URI schemes and symlink
-escapes are forbidden without fallback), and undeclared entity handling.
+\fB\-\-xml\-mixed\fR controlling the lossy plain\-JSON mixed\-content
+projection (refused by default), sandboxed W3C XInclude 1.0 expansion
+(\fB\-\-xinclude\fR, anchored to the input directory or
+\fB\-\-xinclude\-base\fR; URI schemes and symlink escapes are forbidden
+without fallback), and undeclared entity handling.
 .TP
 .B \-\-non\-finite
 Tolerate \fBNaN\fR, \fBInfinity\fR, and \fB\-Infinity\fR tokens in JSON and
@@ -867,6 +919,17 @@ on single\-sheet \fB\-\-to xlsx\fR / \fB\-\-to ods\fR output), or read all
 worksheets as a single object \fB{sheet_name: [rows...]}\fR for XLSX and
 ODS workbooks.
 Mutually exclusive; \fB\-\-no\-header\fR also applies to XLSX and ODS.
+.TP
+\fB\-\-header\-row\fR \fIn\fR
+Use 1\-based worksheet row \fIn\fR as the header row for XLSX/ODS input
+(rows above it are skipped; an absent row is an empty header with
+column\-letter keys). With \fB\-\-no\-header\fR, rows before \fIn\fR are dropped.
+.TP
+\fB\-\-skip\-hidden\-sheets\fR, \fB\-\-skip\-hidden\-rows\fR, \fB\-\-skip\-hidden\-cols\fR
+Omit hidden/veryHidden sheets, hidden rows, or hidden columns on XLSX/ODS
+reads. Hidden content is included by default; \fBinspect\fR reports it.
+Spreadsheet output is value\-only: writes warn on stderr when a source
+workbook's formulas, merges, styles, or hidden state are dropped.
 .SS Editing, Formatting, Diff, and Schema Options
 .TP
 .B \-i\fR, \fB\-\-in\-place\fR, \fB\-\-recursive\fR, \fB\-\-yes
@@ -933,8 +996,9 @@ runs; \fB\-\-threads 1\fR disables worker threads.
 \fB\-\-max\-depth\fR \fIn\fR, \fB\-\-max\-memory\fR \fIn\fR, \fB\-\-max\-steps\fR \fIn\fR, \fB\-\-max\-nodes\fR \fIn\fR
 Resource budgets for container nesting depth (default 10000), evaluation
 heap bytes (allocator budget, not hard process RSS; decompression defaults
-to 256 MiB, and \fBfmt\fR guards output amplification at max(64 MiB, 100x
-input)), evaluator steps, and visited document nodes including flat array
+to 256 MiB, and \fBfmt\fR and query output guard amplification at
+max(64 MiB, 100x input), with the 64 MiB floor lowered to the memory limit when smaller), evaluator
+steps, and visited document nodes including flat array
 elements (all three unlimited by default).
 In parallel runs, \fB\-\-max\-memory\fR applies per worker, and
 memory\-mapped (\fBmmap\fR) input files do not count toward the heap
@@ -978,8 +1042,10 @@ jq, JSONPath, SQL, XPath, or CSS compile error.
 No output produced under \fB\-e\fR.
 .TP
 .B 5
-Parse error, runtime filter error, edit refusal, budget exceeded, or
-skipped bad records under \fB\-\-skip\-bad\fR.
+Parse error, runtime filter error, edit refusal, budget exceeded,
+skipped bad records under \fB\-\-skip\-bad\fR, or a
+\fB\-\-stream \-\-stream\-errors\fR run that emitted error events but no
+valid stream event.
 .TP
 .B 141
 Terminated by \fBSIGPIPE\fR (broken output pipe), matching jq.

@@ -110,6 +110,7 @@ MESSAGES := [check.Error_Kind]Message {
 	.No_Memory         = {"out of memory", "", .None},
 	.Bad_Option        = {"invalid option", "", .None},
 	.Unsupported       = {"unsupported schema feature", "", .None},
+	.Foreign_Key       = {"foreign key constraint failed", "", .None},
 }
 
 @(private = "file", require_results)
@@ -129,6 +130,15 @@ error_message_parts :: proc "contextless" (e: check.Check_Error) -> (prefix, det
 	}
 	if e.kind == .Not_Allowed && e.keyword == "check" && e.expected != "" {
 		return "check constraint failed: ", e.expected, false
+	}
+	if e.kind == .Foreign_Key && e.expected != "" {
+		return "foreign key constraint failed: ", e.expected, false
+	}
+	if e.kind == .Not_Unique && e.keyword == "primaryKey" {
+		return "duplicate primary key value", "", false
+	}
+	if e.kind == .Not_Unique && e.keyword == "uniqueKeys" {
+		return "duplicate unique key value", "", false
 	}
 	if e.kind == .Not_Allowed && e.keyword == "false" {
 		if len(e.keyword_path) > 0 {

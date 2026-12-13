@@ -20,6 +20,10 @@ Xml_Token_Kind :: enum u8 {
 Xml_Attr :: struct {
 	name:      string,
 	raw_val:   string,
+	lo:        int,
+	hi:        int,
+	val_lo:    int,
+	val_hi:    int,
 	local_off: u16,
 	has_amp:   bool,
 	has_cr:    bool,
@@ -33,6 +37,8 @@ Xml_Token :: struct {
 	has_amp:      bool,
 	has_cr:       bool,
 	local_off:    u16,
+	lo:           int,
+	hi:           int,
 	name:         string,
 	text:         string,
 }
@@ -44,6 +50,7 @@ Xml_Token :: struct {
 @(private)
 Xml_Reader :: struct {
 	src:            []u8,
+	bom:            int,
 	pos:            int,
 	max_depth:      int,
 	depth:          int,
@@ -98,6 +105,7 @@ xml_reader_init :: proc(
 		cap_d = 10_000
 	}
 	r.src = body
+	r.bom = bom
 	r.pos = 0
 	r.max_depth = cap_d
 	r.depth = 0
@@ -284,11 +292,12 @@ xml_skip_doctype :: proc "contextless" (src: []u8, pos: ^int) -> bool #no_bounds
 	return true
 }
 
-// Parses `= "value"` (or `'value'`) starting at `q^`, validates entities, and pushes the attribute onto `r`.
+// Parses `= "value"` (or `'value'`) starting at `q_in`, validates entities, and pushes the attribute onto `r`.
 @(private, require_results)
 xml_read_attr_rhs :: #force_inline proc(
 	r: ^Xml_Reader,
 	q_in: int,
+	attr_lo: int,
 	aname: string,
 	aloc: u16,
 ) -> (q_out: int, err: tape.Error) #no_bounds_check {
@@ -326,12 +335,23 @@ xml_read_attr_rhs :: #force_inline proc(
 	if q >= n {
 		return 0, fault_at(u64(vstart), .Truncated)
 	}
-	raw_val := string(src[vstart:q])
+	vend := q
+	raw_val := string(src[vstart:vend])
 	if has_amp {
 		xml_validate_entities(raw_val, vstart) or_return
 	}
 	q += 1
-	xml_attr_push(r, Xml_Attr{name = aname, raw_val = raw_val, local_off = aloc, has_amp = has_amp, has_cr = has_cr_v}) or_return
+	xml_attr_push(r, Xml_Attr{
+		name      = aname,
+		raw_val   = raw_val,
+		lo        = attr_lo,
+		hi        = q,
+		val_lo    = vstart,
+		val_hi    = vend,
+		local_off = aloc,
+		has_amp   = has_amp,
+		has_cr    = has_cr_v,
+	}) or_return
 	return q, nil
 }
 
@@ -386,7 +406,7 @@ xml_next :: proc(r: ^Xml_Reader) -> (tok: Xml_Token, err: tape.Error) #no_bounds
 			if has_amp {
 				xml_validate_entities(raw, start) or_return
 			}
-			return {kind = .Text, text = raw, has_amp = has_amp, has_cr = has_cr_v}, nil
+			return {kind = .Text, text = raw, lo = start, hi = p, has_amp = has_amp, has_cr = has_cr_v}, nil
 		}
 
 		// Starts with '<'.
@@ -415,7 +435,7 @@ xml_next :: proc(r: ^Xml_Reader) -> (tok: Xml_Token, err: tape.Error) #no_bounds
 			if r.depth == 0 {
 				r.closed_root = true
 			}
-			return {kind = .End_Elem, name = name, local_off = loc_off}, nil
+			return {kind = .End_Elem, name = name, local_off = loc_off, lo = lt, hi = q + 1}, nil
 		}
 
 		// Processing instruction or XML declaration `<?target ...?>`.
@@ -474,7 +494,7 @@ xml_next :: proc(r: ^Xml_Reader) -> (tok: Xml_Token, err: tape.Error) #no_bounds
 				for q + 2 < n {
 					if src[q] == ']' && src[q + 1] == ']' && src[q + 2] == '>' {
 						r.pos = q + 3
-						return {kind = .Text, text = string(src[start:q]), is_cdata = true, has_cr = has_cr_v}, nil
+						return {kind = .Text, text = string(src[start:q]), lo = lt, hi = q + 3, is_cdata = true, has_cr = has_cr_v}, nil
 					}
 					if src[q] == '\r' {
 						has_cr_v = true
@@ -552,7 +572,7 @@ xml_next :: proc(r: ^Xml_Reader) -> (tok: Xml_Token, err: tape.Error) #no_bounds
 				}
 			}
 
-			q = xml_read_attr_rhs(r, q, aname, aloc) or_return
+			q = xml_read_attr_rhs(r, q, attr_pos, aname, aloc) or_return
 		}
 
 		r.pos = q
@@ -564,11 +584,11 @@ xml_next :: proc(r: ^Xml_Reader) -> (tok: Xml_Token, err: tape.Error) #no_bounds
 		} else if r.depth == 0 {
 			r.closed_root = true
 		}
-		return {kind = .Start_Elem, name = name, local_off = loc_off, self_closing = self_closing}, nil
+		return {kind = .Start_Elem, name = name, local_off = loc_off, lo = lt, hi = q, self_closing = self_closing}, nil
 	}
 
 	if !r.saw_root || r.depth != 0 {
 		return {}, fault_at(u64(r.pos), .Truncated)
 	}
-	return {kind = .Eof}, nil
+	return {kind = .Eof, lo = r.pos, hi = r.pos}, nil
 }

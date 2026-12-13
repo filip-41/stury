@@ -1438,3 +1438,106 @@ dotenv_bom_root_comment_and_utf8_validation :: proc(t: ^testing.T) {
 		testing.expectf(t, rok && ref.kind == .Fact_No_Place, "expected Fact_No_Place for invalid UTF-8 comment, got %v", cerr)
 	}
 }
+
+@(test)
+test_edit_duplicate_key_value_add_and_delete_preserve_export :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := "# top\nexport A=1\nA=2\nB=\"x\" # inline\n"
+
+	// A value edit targets the last duplicate and leaves the earlier `export A=1` untouched.
+	{
+		doc, err := dotenv.build(transmute([]u8)src)
+		defer dotenv.destroy(&doc)
+		testing.expect_value(t, err, nil)
+
+		ov: dotenv.Overlay
+		testing.expect_value(t, dotenv.edit_init(&ov, &doc), nil)
+		defer dotenv.edit_destroy(&ov)
+		_, serr := edit.set_path(&ov, {dotenv.Name("A")}, edit.val_int(3))
+		testing.expect_value(t, serr, nil)
+
+		res, cerr := dotenv.commit(&ov)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, cerr, nil)
+		testing.expect_value(t, string(res.bytes), "# top\nexport A=1\nA=3\nB=\"x\" # inline\n")
+	}
+
+	// Adding a key keeps all duplicates and the leading comment.
+	{
+		doc, err := dotenv.build(transmute([]u8)src)
+		defer dotenv.destroy(&doc)
+		testing.expect_value(t, err, nil)
+
+		ov: dotenv.Overlay
+		testing.expect_value(t, dotenv.edit_init(&ov, &doc), nil)
+		defer dotenv.edit_destroy(&ov)
+		_, serr := edit.set_path(&ov, {dotenv.Name("C")}, edit.val_int(3))
+		testing.expect_value(t, serr, nil)
+
+		res, cerr := dotenv.commit(&ov)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, cerr, nil)
+		testing.expect_value(t, string(res.bytes), "# top\nexport A=1\nA=2\nB=\"x\" # inline\nC=3\n")
+	}
+
+	// Deleting a duplicate key removes every occurrence, not just the last.
+	{
+		doc, err := dotenv.build(transmute([]u8)src)
+		defer dotenv.destroy(&doc)
+		testing.expect_value(t, err, nil)
+
+		ov: dotenv.Overlay
+		testing.expect_value(t, dotenv.edit_init(&ov, &doc), nil)
+		defer dotenv.edit_destroy(&ov)
+		testing.expect_value(t, edit.del_path(&ov, {dotenv.Name("A")}), nil)
+
+		res, cerr := dotenv.commit(&ov)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, cerr, nil)
+		testing.expect_value(t, string(res.bytes), "# top\nB=\"x\" # inline\n")
+	}
+
+	// Positional insert before an existing key falls back to full rewalk so order is preserved.
+	{
+		doc, err := dotenv.build(transmute([]u8)string("A=1\nB=2\n"))
+		defer dotenv.destroy(&doc)
+		testing.expect_value(t, err, nil)
+
+		ov: dotenv.Overlay
+		testing.expect_value(t, dotenv.edit_init(&ov, &doc), nil)
+		defer dotenv.edit_destroy(&ov)
+		rh, herr := edit.ensure_root(&ov)
+		testing.expect_value(t, herr, nil)
+		_, ierr := edit.insert_member(&ov, rh, 0, "FIRST", edit.val_int(0))
+		testing.expect_value(t, ierr, nil)
+
+		res, cerr := dotenv.commit(&ov)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, cerr, nil)
+		testing.expect_value(t, string(res.bytes), "FIRST=0\nA=1\nB=2\n")
+	}
+
+	// Comment fact edit on a duplicated key attaches to the targeted (last) occurrence, not the first.
+	{
+		dup_src := "A=1\nB=2\nA=3\n"
+		doc, err := dotenv.build(transmute([]u8)dup_src)
+		defer dotenv.destroy(&doc)
+		testing.expect_value(t, err, nil)
+
+		ov: dotenv.Overlay
+		testing.expect_value(t, dotenv.edit_init(&ov, &doc), nil)
+		defer dotenv.edit_destroy(&ov)
+		_, rerr := edit.ensure_root(&ov)
+		testing.expect_value(t, rerr, nil)
+		a_at, a_p := tape.member({doc = &doc}, tape.ROOT, "A")
+		testing.expect_value(t, a_p, tape.Presence.Found)
+		ah, aerr := edit.handle_for_base(&ov, a_at)
+		testing.expect_value(t, aerr, nil)
+		testing.expect_value(t, edit.set_fact(&ov, ah, .Comment, {"for last A"}), nil)
+
+		res, cerr := dotenv.commit(&ov)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, cerr, nil)
+		testing.expect_value(t, string(res.bytes), "A=1\nB=2\n# for last A\nA=3\n")
+	}
+}

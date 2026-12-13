@@ -260,6 +260,7 @@ build_builtin_node :: proc "contextless" (bt: Builtin_Type, assert_format: bool)
 	n = {
 		kinds            = sp.kinds,
 		scalar           = sp.scalar,
+		xsd_calendar     = sp.scalar.kind == .Date || sp.scalar.kind == .Timestamp,
 		content_encoding = sp.content_encoding,
 		array            = -1,
 		object           = -1,

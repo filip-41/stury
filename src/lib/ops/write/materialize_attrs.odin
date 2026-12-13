@@ -93,7 +93,12 @@ materialize_attrs :: proc(doc: ^tape.Document, allocator := context.allocator) -
 		if len(s) == 0 {
 			return nil
 		}
-		docbuf.grow_for(dst, len(s)) or_return
+		// `grow_for` doubles capacity, so it must only run when the string does not fit:
+		// calling it unconditionally per attribute pair made `new_src` capacity explode
+		// exponentially (2x per push) and OOM once an element carried ~19 attributes.
+		if cap(dst^) - len(dst^) < len(s) {
+			docbuf.grow_for(dst, len(s)) or_return
+		}
 		append(dst, s)
 		return nil
 	}

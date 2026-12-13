@@ -5,6 +5,7 @@ import "core:fmt"
 import "core:io"
 import "core:os"
 import "core:path/filepath"
+import "core:slice"
 import "core:strings"
 import "core:sync"
 import "stury:engine"
@@ -241,7 +242,19 @@ schema_vfs_resolve_uri :: proc(rc: ^Ref_Ctx, uri: string, alloc: runtime.Allocat
 			if len(m.prefix) > 0 && m.prefix[len(m.prefix) - 1] != '/' && len(rel) > 0 && rel[0] == '/' {
 				rel = rel[1:]
 			}
-			j, je := filepath.join({m.dir, rel}, alloc)
+			// Anchor the mount directory at the process cwd so `URL_PREFIX=DIR` resolves
+			// identically for relative and absolute DIR (the containment base is
+			// canonicalized from `m.dir` by the caller).
+			mount_dir := m.dir
+			mount_dir_owned := false
+			if !filepath.is_abs(mount_dir) {
+				ad, aerr := os.get_absolute_path(mount_dir, alloc)
+				if aerr != nil { return "", "", false, false }
+				mount_dir = ad
+				mount_dir_owned = true
+			}
+			defer if mount_dir_owned { delete(mount_dir, alloc) }
+			j, je := filepath.join({mount_dir, rel}, alloc)
 			if je != nil { return "", "", false, false }
 			return j, m.dir, true, true
 		}
@@ -289,9 +302,11 @@ schema_vfs_resolve_uri :: proc(rc: ^Ref_Ctx, uri: string, alloc: runtime.Allocat
 			delete(lex_cand, alloc)
 			return hit, rc.dir, true, true
 		}
-		if is_file_uri && rc.index.root_dir != "" {
+		if is_file_uri {
+			if rc.index_lock != nil { sync.mutex_lock(rc.index_lock) }
 			prefix := rc.index.root_dir
-			if path_is_within(prefix, lex_cand) && len(lex_cand) > len(prefix) + 1 {
+			if rc.index_lock != nil { sync.mutex_unlock(rc.index_lock) }
+			if prefix != "" && path_is_within(prefix, lex_cand) && len(lex_cand) > len(prefix) + 1 {
 				rel_id := strings.trim_left(lex_cand[len(prefix):], "/\\")
 				if rel_id != "" {
 					if hit, hok := schema_ref_index_lookup(rc.index, rc.index_lock, rc.dir, rel_id, rc.dups, rc.budget, rc.yaml_schema, rc.yaml_schema_set, alloc); hok {
@@ -306,7 +321,7 @@ schema_vfs_resolve_uri :: proc(rc: ^Ref_Ctx, uri: string, alloc: runtime.Allocat
 }
 
 @(private)
-schema_vfs_read_contained :: proc(rc: ^Ref_Ctx, uri: string, alloc: runtime.Allocator, budget_exceeded: ^bool = nil) -> (raw: []u8, ok: bool) {
+schema_vfs_read_contained :: proc(rc: ^Ref_Ctx, uri: string, alloc: runtime.Allocator, budget_exceeded: ^bool = nil, stat_only := false) -> (raw: []u8, ok: bool) {
 	meta_alloc := rc.alloc if rc.alloc.procedure != nil else alloc
 	cand, contain_dir, cand_owned, rok := schema_vfs_resolve_uri(rc, uri, meta_alloc)
 	if !rok { return nil, false }
@@ -364,7 +379,22 @@ schema_vfs_read_contained :: proc(rc: ^Ref_Ctx, uri: string, alloc: runtime.Allo
 		if budget_exceeded != nil { budget_exceeded^ = true }
 		return nil, false
 	}
+	if stat_only {
+		return nil, true
+	}
 	return read_open_file_heap(tf, open_path, int(tfi.size), {}, alloc, rc.budget.memory, budget_exceeded)
+}
+
+@(private = "file")
+ref_compile_error :: proc(msg: string, alloc: runtime.Allocator) -> schema.Error {
+	if msg == "" { return {} }
+	return schema.Error{
+		kind      = .Compile,
+		keyword   = strings.clone("$ref", alloc),
+		message   = msg,
+		owned     = true,
+		allocator = alloc,
+	}
 }
 
 @(private)
@@ -373,16 +403,43 @@ schema_vfs_load_doc :: proc(data: rawptr, uri: string, alloc: runtime.Allocator)
 	meta_alloc := rc.alloc if rc.alloc.procedure != nil else alloc
 	path, _, path_owned, rok := schema_vfs_resolve_uri(rc, uri, meta_alloc)
 	if !rok {
+		if rc.index != nil {
+			if rc.index_lock != nil { sync.mutex_lock(rc.index_lock) }
+			truncated := schema_ref_index_truncated(rc.index)
+			parts_buf: [256]u8
+			parts := schema_ref_truncation_parts(parts_buf[:], rc.index) if truncated else ""
+			if rc.index_lock != nil { sync.mutex_unlock(rc.index_lock) }
+			if truncated {
+				// The `$id` index was truncated by a cap: report the budget failure instead of
+				// letting the lookup miss decay into a generic unresolvable-$ref error.
+				msg := fmt.aprintf("budget exceeded: --schema-ref index truncated (%s); $ref %q may lie beyond the cap", parts, uri, allocator = alloc)
+				return {}, false, false, ref_compile_error(msg, alloc)
+			}
+		}
 		return {}, false, false, {}
 	}
 	defer if path_owned { delete(path, meta_alloc) }
 	dsp, _, has_fmt := detect_path_format(path)
 	te, has_te := engine.entry_of_spec(dsp)
-	if !has_fmt || !has_te || (te.id == rc.default_id && !(te.family == .Yaml && rc.yaml_schema_set)) {
+	use_load_bytes := !has_fmt || !has_te || (te.id == rc.default_id && !(te.family == .Yaml && rc.yaml_schema_set))
+	if use_load_bytes {
+		if rc.budget.memory > 0 {
+			budget_exceeded := false
+			_, _ = schema_vfs_read_contained(rc, uri, alloc, &budget_exceeded, stat_only = true)
+			if budget_exceeded {
+				msg := fmt.aprintf("budget exceeded: $ref %q exceeds the memory limit (--max-memory)", uri, allocator = alloc)
+				return {}, false, false, ref_compile_error(msg, alloc)
+			}
+		}
 		return {}, false, false, {}
 	}
-	raw, rd_ok := schema_vfs_read_contained(rc, uri, alloc)
+	budget_exceeded := false
+	raw, rd_ok := schema_vfs_read_contained(rc, uri, alloc, &budget_exceeded)
 	if !rd_ok {
+		if budget_exceeded {
+			msg := fmt.aprintf("budget exceeded: $ref %q exceeds the memory limit (--max-memory)", uri, allocator = alloc)
+			return {}, false, false, ref_compile_error(msg, alloc)
+		}
 		return {}, false, false, {}
 	}
 	bo := tape.Options{budget = rc.budget, dups = rc.dups}
@@ -407,9 +464,8 @@ schema_vfs_load_doc :: proc(data: rawptr, uri: string, alloc: runtime.Allocator)
 			allocator = alloc,
 		}
 	}
-	if raw_data(built.src) == raw_data(raw) && .Owns_Src not_in built.flags {
-		built.flags += {.Owns_Src}
-	} else {
+	if !tape.adopt_src(&built, raw) {
+		tape.clear_borrowed_archive(&built, raw)
 		delete(raw, alloc)
 	}
 	return built, true, true, {}
@@ -521,7 +577,7 @@ sniff_xml_schema_kind :: proc(data: []u8) -> (is_xsd, is_dtd: bool) {
 }
 
 @(private)
-compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, alloc: runtime.Allocator, stdin_override: Maybe([]u8) = nil, ddl_table_out: ^string = nil, strict_ddl_checks := true, ref_index: ^Schema_Ref_Index = nil) -> (^schema.Compiled, Ref_Ctx, bool) {
+compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, alloc: runtime.Allocator, stdin_override: Maybe([]u8) = nil, ddl_table_out: ^string = nil, strict_ddl_checks := true, ref_index: ^Schema_Ref_Index = nil, stdin_capture: ^[]u8 = nil) -> (^schema.Compiled, Ref_Ctx, bool) {
 	if o.schema_ref != "" && !os.is_dir(o.schema_ref) {
 		fmt.wprintf(stderr_w, "stury: error: --schema-ref %s is not a directory\n", o.schema_ref)
 		return nil, {}, false
@@ -536,12 +592,11 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 	rok: bool
 	if path == "-" {
 		if ov, has_ov := stdin_override.?; has_ov {
-			cp, aerr := make([]u8, len(ov), alloc)
+			cp, aerr := slice.clone(ov, alloc)
 			if aerr != nil {
 				fmt.wprintln(stderr_w, "stury: error: out of memory")
 				return nil, {}, false
 			}
-			copy(cp, ov)
 			data, rok = cp, true
 		} else {
 			data, rok = read_path_or_stdin(path, true, stderr_w, alloc)
@@ -550,6 +605,15 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 		data, rok = read_path_or_stdin(path, false, stderr_w, alloc)
 	}
 	if !rok { return nil, {}, false }
+	if stdin_capture != nil && stdin_capture^ == nil && path == "-" {
+		cp, cerr := slice.clone(data, alloc)
+		if cerr != nil {
+			fmt.wprintln(stderr_w, "stury: error: out of memory")
+			delete(data, alloc)
+			return nil, {}, false
+		}
+		stdin_capture^ = cp
+	}
 	given := false // the schema document took `data`, whose bytes its values view
 	defer if !given { delete(data, alloc) }
 
@@ -610,19 +674,30 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 	}
 	ext := filepath.ext(path)
 	is_ddl := strings.equal_fold(ext, ".sql") || strings.equal_fold(ext, ".ddl")
+	if !is_ddl && path == "-" {
+		// No extension on stdin: detect DDL by content, so `--table` with a
+		// stdin DDL schema works instead of the misleading "not -" error.
+		is_ddl = ddl.looks_like_ddl(data)
+	}
 	is_xsd := strings.equal_fold(ext, ".xsd")
 	is_dtd := strings.equal_fold(ext, ".dtd")
 	if !is_ddl && !is_xsd && !is_dtd && (strings.equal_fold(ext, ".xml") || ext == "" || path == "-") {
 		is_xsd, is_dtd = sniff_xml_schema_kind(data)
+	}
+	if o.schema_table != "" && !is_ddl {
+		fmt.wprintf(stderr_w, "stury: error: --table %q applies only to SQL DDL schemas, not %s\n", o.schema_table, path)
+		return nil, {}, false
 	}
 	if is_ddl || is_xsd || is_dtd {
 		d: engine.Schema_Description
 		if is_ddl {
 			derr: ddl.Error
 			tmeta: ddl.Table_Meta
-			d, derr = ddl.compile_description(data, {}, alloc, &tmeta)
+			d, derr = ddl.compile_description(data, {table_name = o.schema_table, as_array = o.schema_as_array}, alloc, &tmeta)
 			if derr.kind != .None {
-				if derr.line > 0 {
+				if derr.kind == .No_Table && derr.table != "" {
+					fmt.wprintf(stderr_w, "stury: error: schema %s: table %q not found in SQL DDL\n", path, derr.table)
+				} else if derr.line > 0 {
 					fmt.wprintf(stderr_w, "stury: error: schema %s:%d:%d: %s\n", path, derr.line, derr.col, derr.message)
 				} else {
 					fmt.wprintf(stderr_w, "stury: error: schema %s: %s\n", path, derr.message)
@@ -641,8 +716,8 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 					fmt.wprintf(stderr_w, "stury: warning: schema %s has %d unsupported CHECK constraint(s) ignored\n", path, tmeta.uncompiled_checks)
 				}
 			}
-			if tmeta.table_count > 1 && stderr_w.procedure != nil {
-				fmt.wprintf(stderr_w, "stury: warning: schema %s defines %d tables; using first table %q\n", path, tmeta.table_count, tmeta.table_name)
+			if tmeta.table_count > 1 && o.schema_table == "" && stderr_w.procedure != nil {
+				fmt.wprintf(stderr_w, "stury: warning: schema %s defines %d tables; using first table %q (use --table NAME to select another)\n", path, tmeta.table_count, tmeta.table_name)
 			}
 			if ddl_table_out != nil && tmeta.table_name != "" {
 				ddl_table_out^ = strings.clone(tmeta.table_name, alloc)
@@ -700,6 +775,7 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 			return nil, {}, false
 		}
 		c.owns_description = true
+		schema_ref_index_maybe_warn(use_index, stderr_w, dir)
 		out_rc := rc
 		out_rc.index = ref_index
 		return c, out_rc, true
@@ -725,11 +801,13 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 			_ = print_tape_error(stderr_w, path, berr, data, sp)
 			return nil, {}, false
 		}
-		views_data := raw_data(doc.src) == raw_data(data) && .Owns_Src not_in doc.flags
 		c, cerr = schema.compile_owned_document(doc, tape.ROOT, sopts, alloc)
-		if c != nil && views_data {
-			c.doc.flags += {.Owns_Src}
-			given = true
+		if c != nil {
+			if tape.adopt_src(&c.doc, data) {
+				given = true
+			} else {
+				tape.clear_borrowed_archive(&c.doc, data)
+			}
 		}
 	}
 	if cerr.kind != .None {
@@ -782,6 +860,7 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 		fmt.wprintf(stderr_w, "stury: error: schema %s: object contains no recognized JSON Schema keywords (use an empty object or true for an accept-all schema)\n", path)
 		return nil, {}, false
 	}
+	schema_ref_index_maybe_warn(use_index, stderr_w, dir)
 	out_rc := rc
 	out_rc.index = ref_index
 	return c, out_rc, true

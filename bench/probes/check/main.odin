@@ -404,6 +404,130 @@ synth_small :: proc() -> ^Synth {
 	return synth_finish(&b, root, texts)
 }
 
+// One large streamed instance with a single-byte spoiling at its end: `bad_end` flips `good_byte` to
+// `bad_byte` at `bad_at` for the check and restores it, so valid and invalid-at-end share one buffer.
+Large_Stream :: struct {
+	plan:      check.Plan,
+	text:      []u8,
+	bad_at:    int,
+	good_byte: u8,
+	bad_byte:  u8,
+	bytes:     int,
+}
+
+large_valid :: proc(s: ^Large_Stream) -> u64 {
+	r := mock.check_text(string(s.text), &s.plan)
+	n := u64(r.valid) + u64(r.err.kind) << 8
+	check.result_destroy(&r)
+	return n
+}
+
+large_bad_end :: proc(s: ^Large_Stream) -> u64 {
+	s.text[s.bad_at] = s.bad_byte
+	r := mock.check_text(string(s.text), &s.plan)
+	s.text[s.bad_at] = s.good_byte
+	n := u64(r.valid) + u64(r.err.kind) << 8
+	check.result_destroy(&r)
+	return n
+}
+
+large_finish :: proc(b: ^mock.Desc_Builder, root: rules.Node_Index, text: []u8, bad_at: int, bad_byte: u8) -> ^Large_Stream {
+	b.d.root = root
+	s := new(Large_Stream)
+	err: check.Compile_Error
+	s.plan, err = check.compile(&b.d)
+	if err.kind != .None { fail("large compile failed: %v %s", err.kind, err.keyword) }
+	s.text, s.bad_at, s.bad_byte = text, bad_at, bad_byte
+	s.good_byte, s.bytes = text[bad_at], len(text)
+	if s.good_byte == bad_byte { fail("large spoiling at %d is a no-op", bad_at) }
+	if large_valid(s) != 1 { fail("large instance is not valid") }
+	if large_bad_end(s) == 1 { fail("large spoiled instance at %d still passes", bad_at) }
+	s.text[s.bad_at] = s.good_byte
+	return s
+}
+
+// An array of `n` 10-digit integers from 1_000_000_000 up, under `items` bounds whose maximum the
+// bad-end spoiling (first digit of the last element, `1` -> `9`) exceeds.
+synth_large_stream :: proc(n: int) -> ^Large_Stream {
+	b := mock.db_init()
+	item := mock.db_node(&b, mock.make_node({.Integer}, {minimum = "0", maximum = "2000000000"}))
+	arr := mock.make_node({.Array})
+	arr.array = mock.db_arr(&b, {items = item})
+	text := make([]u8, 11 * n + 1)
+	text[0] = '['
+	for i in 0 ..< n {
+		base := 1 + i * 11
+		v := 1_000_000_000 + i
+		for pos := 9; pos >= 0; pos -= 1 {
+			text[base + pos] = 48 + u8(v % 10)
+			v /= 10
+		}
+		if i + 1 < n { text[base + 10] = ',' }
+	}
+	text[11 * n] = ']'
+	return large_finish(&b, mock.db_node(&b, arr), text, 1 + (n - 1) * 11, '9')
+}
+
+write_uint :: proc(dst: []u8, pos: int, v: int) -> int {
+	end := pos
+	if v == 0 {
+		dst[pos] = '0'
+		return pos + 1
+	}
+	for tmp := v; tmp > 0; tmp /= 10 { end += 1 }
+	for p, tmp := end, v; tmp > 0; tmp /= 10 {
+		p -= 1
+		dst[p] = 48 + u8(tmp % 10)
+	}
+	return end
+}
+
+// One object of `N` members (`NAMED` declared, the rest under `additionalProperties` integers bounded
+// by `N`); the bad-end spoiling turns the last value's first digit into `9`, past that bound.
+synth_large_object_stream :: proc() -> ^Large_Stream {
+	N :: 600_000
+	NAMED :: 64
+	b := mock.db_init()
+	int_n := mock.db_node(&b, mock.make_node({.Integer}))
+	add_n := mock.db_node(&b, mock.make_node({.Integer}, {maximum = "600000"}))
+	members := make([]rules.Member, NAMED)
+	for i in 0 ..< NAMED { members[i] = {name = fmt.aprintf("p%d", i), node = int_n, required = i % 8 == 0} }
+	n := mock.make_node({.Object}, {max_members = 1_000_000})
+	n.object = mock.db_obj(&b, rules.Object{members = members, additional = add_n, keys = rules.NONE})
+	root := mock.db_node(&b, n)
+	text := make([]u8, N * 24 + 64)
+	text[0] = '{'
+	pos := 1
+	bad_at := 0
+	for i in 0 ..< N {
+		if i > 0 {
+			text[pos] = ','
+			pos += 1
+		}
+		text[pos] = '"'
+		pos += 1
+		if i < NAMED {
+			text[pos] = 'p'
+			pos += 1
+		} else {
+			for c in ([5]u8{'e', 'x', 't', 'r', 'a'}) {
+				text[pos] = c
+				pos += 1
+			}
+		}
+		pos = write_uint(text, pos, i)
+		text[pos] = '"'
+		pos += 1
+		text[pos] = ':'
+		pos += 1
+		if i == N - 1 { bad_at = pos }
+		pos = write_uint(text, pos, i)
+	}
+	text[pos] = '}'
+	pos += 1
+	return large_finish(&b, root, text[:pos], bad_at, '9')
+}
+
 Compile_Data :: struct {
 	ir:    mock.Loaded,
 	first: string, // the lane's first instance
@@ -462,7 +586,18 @@ main :: proc() {
 		{"synth_small", synth_small},
 	}
 	for s in synths {
+		if !bench.selected(s.name) { continue }
 		data := s.make()
 		bench.run_with(s.name, data.bytes, data, synth_run)
+	}
+	if bench.selected("synth_large_stream", "synth_large_stream_bad_end") {
+		big := synth_large_stream(6_000_000)
+		bench.run_with("synth_large_stream", big.bytes, big, large_valid)
+		bench.run_with("synth_large_stream_bad_end", big.bytes, big, large_bad_end)
+	}
+	if bench.selected("synth_large_object_stream", "synth_large_object_stream_bad_end") {
+		obj := synth_large_object_stream()
+		bench.run_with("synth_large_object_stream", obj.bytes, obj, large_valid)
+		bench.run_with("synth_large_object_stream_bad_end", obj.bytes, obj, large_bad_end)
 	}
 }

@@ -391,7 +391,7 @@ records_scan_fast_flat :: proc(
 				}
 				k := 0
 				for k < scan_n && m_cnt < want {
-					if arrow_cell_matches_pred(backing, pred_nodes[k], p0.pred) {
+					if tape.col_cell_matches_pred(backing, pred_nodes[k], p0.pred, number_value) {
 						ok_rest := true
 						for rp in active_preds[1:] {
 							fld := &r.info.schema.fields[rp.col_idx]
@@ -401,7 +401,7 @@ records_scan_fast_flat :: proc(
 								r.err, r.at = cerr, .Done
 								return filled
 							}
-							if !arrow_cell_matches_pred(backing, cell, rp.pred) {
+							if !tape.col_cell_matches_pred(backing, cell, rp.pred, number_value) {
 								ok_rest = false
 								break
 							}
@@ -590,8 +590,9 @@ pred_matches_field :: proc "contextless" (fld: ^Field, pred: Col_Pred) -> bool {
 		}
 	case .Floating_Point:
 		#partial switch v in pred.value {
-		case i64, u64: return true
-		case f64:      return !math.is_nan(v)
+		case i64: return v > -(i64(1) << 53) && v < (i64(1) << 53)
+		case u64: return v < (u64(1) << 53)
+		case f64: return !math.is_nan(v)
 		}
 	case .Bool:
 		_, ok := pred.value.(bool)
@@ -636,85 +637,6 @@ resolve_col_preds :: proc "contextless" (
 		}
 	}
 	return n, false
-}
-
-@(private = "file", require_results)
-arrow_cmp_ord :: #force_inline proc "contextless" (a, b: $T, op: Col_Op) -> bool {
-	#partial switch op {
-	case .Eq: return a == b
-	case .Ne: return a != b
-	case .Lt: return a < b
-	case .Le: return a <= b
-	case .Gt: return a > b
-	case .Ge: return a >= b
-	}
-	return false
-}
-
-@(private, require_results)
-arrow_cell_matches_pred :: proc "contextless" (backing: []u8, cell: tape.Node, pred: Col_Pred) -> bool #no_bounds_check {
-	if pred.op == .Is_Null { return cell.kind == .Null }
-	if pred.op == .Is_Not_Null { return cell.kind != .Null }
-	if cell.kind == .Null { return false }
-
-	#partial switch cell.kind {
-	case .True, .False:
-		bv, ok := pred.value.(bool)
-		if !ok { return false }
-		a := cell.kind == .True
-		#partial switch pred.op {
-		case .Eq: return a == bv
-		case .Ne: return a != bv
-		case .Lt: return !a && bv
-		case .Le: return !a || bv
-		case .Gt: return a && !bv
-		case .Ge: return a || !bv
-		}
-	case .Number:
-		num := number_value(backing, cell)
-		switch num.kind {
-		case .Int:
-			ai := i64(num.bits)
-			#partial switch pv in pred.value {
-			case i64: return arrow_cmp_ord(ai, pv, pred.op)
-			case u64:
-				if ai < 0 { return pred.op == .Ne || pred.op == .Lt || pred.op == .Le }
-				return arrow_cmp_ord(u64(ai), pv, pred.op)
-			case f64: return arrow_cmp_ord(f64(ai), pv, pred.op)
-			}
-		case .Uint:
-			au := num.bits
-			#partial switch pv in pred.value {
-			case u64: return arrow_cmp_ord(au, pv, pred.op)
-			case i64:
-				if pv < 0 { return pred.op == .Ne || pred.op == .Gt || pred.op == .Ge }
-				return arrow_cmp_ord(au, u64(pv), pred.op)
-			case f64: return arrow_cmp_ord(f64(au), pv, pred.op)
-			}
-		case .Float:
-			af := transmute(f64)num.bits
-			pf: f64
-			#partial switch pv in pred.value {
-			case f64: pf = pv
-			case i64: pf = f64(pv)
-			case u64: pf = f64(pv)
-			case:     return false
-			}
-			return arrow_cmp_ord(af, pf, pred.op)
-		case .Wide:
-			return false
-		}
-	case .String, .Bytes:
-		sv, ok := pred.value.(string)
-		if !ok { return false }
-		if cell.spelling & tape.SPELLING_LAX != 0 && (pred.op == .Eq || pred.op == .Ne) {
-			ptok := tape.Token{lo = 0, n = u32(len(sv)), kind = .String}
-			eq := same_text(backing, cell, transmute([]u8)sv, ptok)
-			return eq if pred.op == .Eq else !eq
-		}
-		return arrow_cmp_ord(string(backing[cell.lo:][:cell.n]), sv, pred.op)
-	}
-	return false
 }
 
 // Column-major flat batch chunk view borrowed from `Records` until the next call or `tape.destroy_records`.

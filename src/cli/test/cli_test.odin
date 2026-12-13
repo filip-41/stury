@@ -2562,11 +2562,12 @@ jq_parity_raw_pretty_inputs_flags_and_routes :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(ry.stderr, "route: records_serial") && !strings.contains(ry.stderr, "route: records_parallel"), ry.stderr)
 
 		rcsv_all := invoke_str({"--explain", "--from", "csv", "--dups", "all", "-c", `.`}, "x,x\n1,2\n"); defer run_out_destroy(&rcsv_all)
-		testing.expect_value(t, rcsv_all.code, 0)
-		testing.expect(t, strings.contains(rcsv_all.stderr, "route: whole"), rcsv_all.stderr)
+		testing.expect_value(t, rcsv_all.code, 2)
+		testing.expect(t, strings.contains(rcsv_all.stderr, "--dups all"), rcsv_all.stderr)
 
 		rcsv_proj := invoke_str({"--explain", "--from", "csv", "--dups", "all", `{a: .x}`}, "x,x\n1,2\n"); defer run_out_destroy(&rcsv_proj)
-		testing.expect(t, strings.contains(rcsv_proj.stderr, "route: whole") && !strings.contains(rcsv_proj.stderr, "route: records_serial"), rcsv_proj.stderr)
+		testing.expect_value(t, rcsv_proj.code, 2)
+		testing.expect(t, strings.contains(rcsv_proj.stderr, "--dups all"), rcsv_proj.stderr)
 
 		cbor_two := [?]u8{0xA1, 0x61, 'a', 0x01, 0xA1, 0x61, 'a', 0x02}
 		rc := invoke_str({"--from", "cbor", "-c", ".a"}, string(cbor_two[:])); defer run_out_destroy(&rc)

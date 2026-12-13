@@ -117,6 +117,13 @@ write_doc_to_out :: proc(
 	if so, ok := opts.format.(Sheet_Options); ok {
 		sopts = so
 	}
+	if sopts.all_sheets {
+		// `all_sheets` selects sheets on reads; a write spells the workbook it is given as-is.
+		return {}, tape.Bad_Option{"all_sheets"}
+	}
+	if sopts.selector != .Sheet {
+		return {}, tape.Bad_Option{"sheet"}
+	}
 	default_name := sopts.sheet if sopts.sheet != "" else "Sheet1"
 	if xml_has_illegal_ctrl(default_name) {
 		return {}, ops_write.Refused{root, .No_Spelling}
@@ -131,17 +138,54 @@ write_doc_to_out :: proc(
 	}
 
 	collect_write_sheets(doc, root, default_name, opts.sort_keys, &sheets, allocator) or_return
+	if sopts.sheet != "" && len(sheets) > 1 {
+		// An explicit sheet name can only name a single-sheet output; multi-sheet documents keep
+		// their member names (select one sheet by writing its subtree instead).
+		return {}, tape.Bad_Option{"sheet"}
+	}
 
+	dropped_date_tag := false
 	switch spec {
 	case .Xlsx:
-		write_xlsx_zip(out, doc, sheets[:], sopts.no_header, allocator) or_return
+		write_xlsx_zip(out, doc, sheets[:], sopts.no_header, &dropped_date_tag, allocator) or_return
 	case .Ods:
-		write_ods_zip(out, doc, sheets[:], sopts.no_header, allocator) or_return
+		write_ods_zip(out, doc, sheets[:], sopts.no_header, &dropped_date_tag, allocator) or_return
 	}
 	if out.err != nil {
 		return {}, out.err
 	}
-	return doc.present, nil
+	// Report what the value-only spreadsheet spelling dropped: every fact kind present on the
+	// document except native dates that were spelled (serials / ODF date values), plus the
+	// workbook extras a spreadsheet read recorded in the document flags (formulas, merges, styles, hidden).
+	drop := doc.present
+	if .Dates in doc.flags && !dropped_date_tag {
+		has_explicit_tag := false
+		for f in doc.facts {
+			if f.kind == .Tag {
+				has_explicit_tag = true
+				break
+			}
+		}
+		if !has_explicit_tag {
+			drop -= {.Tag}
+		}
+	}
+	// A generic `.Style` present bit (e.g. a text format's quoting style) is not workbook styling;
+	// only spreadsheet cell styles recorded in `Styled_Cells` count as styles this write drops.
+	drop -= {.Style}
+	if .Formulas in doc.flags {
+		drop += {.Formula}
+	}
+	if .Merged_Cells in doc.flags {
+		drop += {.Merge}
+	}
+	if .Styled_Cells in doc.flags {
+		drop += {.Style}
+	}
+	if .Hidden_Content in doc.flags {
+		drop += {.Hidden}
+	}
+	return drop, nil
 }
 
 @(private, require_results)
@@ -257,7 +301,9 @@ check_write_sheet_caps :: proc(sheets: []Write_Sheet, no_header: bool) -> Write_
 make_col_map :: proc(headers: []string, allocator: runtime.Allocator) -> (col_map: map[string]int, err: runtime.Allocator_Error) {
 	col_map = make(map[string]int, max(len(headers), 1), allocator) or_return
 	for h, ci in headers {
-		col_map[h] = ci
+		if !(h in col_map) {
+			col_map[h] = ci
+		}
 	}
 	return col_map, nil
 }

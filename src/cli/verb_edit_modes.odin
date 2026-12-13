@@ -259,7 +259,7 @@ edit_tabular_file :: proc(
 		}
 	}
 
-	eopts := engine.Edit_Options{budget = o.budget, reflow = o.reflow, edit_anchors = o.edit_anchors, indent = 0 if o.compact else u8(max(o.indent, 0)), tab = o.tab && !o.compact}
+	eopts := engine.Edit_Options{budget = o.budget, reflow = o.reflow, edit_anchors = o.edit_anchors, overwrite_formulas = o.overwrite_formulas, indent = 0 if o.compact else u8(max(o.indent, 0)), tab = o.tab && !o.compact}
 	cres, cerr := engine.reconcile_edit(h, ov, result_val, sp, eopts, alloc)
 	if cerr != nil {
 		engine.destroy_commit_result(&cres)
@@ -497,6 +497,13 @@ edit_slurp_records :: proc(
 		}
 	}
 
+	if e.family == .Sheet && len(out_elems) != 1 {
+		msg := fmt.aprintf("spreadsheet edit under -s must emit exactly 1 workbook document, got %d", len(out_elems), allocator = alloc)
+		edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", msg)
+		delete(msg, alloc)
+		return nil, false, EXIT_RUNTIME
+	}
+
 	parts := make([dynamic]Slurp_Part, 0, len(out_elems), alloc)
 	defer {
 		for pt in parts {
@@ -505,7 +512,7 @@ edit_slurp_records :: proc(
 		delete(parts)
 	}
 
-	eopts := engine.Edit_Options{budget = o.budget, reflow = o.reflow, edit_anchors = o.edit_anchors, indent = 0 if o.compact else u8(max(o.indent, 0)), tab = o.tab && !o.compact}
+	eopts := engine.Edit_Options{budget = o.budget, reflow = o.reflow, edit_anchors = o.edit_anchors, overwrite_formulas = o.overwrite_formulas, indent = 0 if o.compact else u8(max(o.indent, 0)), tab = o.tab && !o.compact}
 	yopts := tape.Yaml_Options{dialect = o.yaml_schema} if o.yaml_schema_set else {}
 	wopts := make_write_opts(o, sp, 0 if (o.compact || (!o.indent_set && (fr == .Lines || fr == .Seq))) else o.indent)
 	wopts.framing = .None

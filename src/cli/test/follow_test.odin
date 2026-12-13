@@ -437,10 +437,10 @@ follow_csv_header_multiline_comments_and_dups :: proc(t: ^testing.T) {
 	testing.expect_value(t, ccode, 0)
 	testing.expect_value(t, cout, "[\"a\"]\n[\"b\"]\n[\"c\"]\n")
 
-	// 3. CSV with `--dups all` and split header (exercises `need_rebuild && fe.tabular` header capture),
+	// 3. CSV with `--dups last` and split header (exercises `need_rebuild && fe.tabular` header capture),
 	// plus `--dups first` confirming duplicate-header policy.
 	dpath := write_tmp_file(t, dir, "dups.csv", transmute([]u8)string("a,a")); defer delete(dpath)
-	dcode, dout, derr := run_follow_live(t, {"--follow", "-c", "--from", "csv", "--dups", "all", ".", dpath}, dpath, proc(c: ^Follow_Driver_Ctx) {
+	dcode, dout, derr := run_follow_live(t, {"--follow", "-c", "--from", "csv", "--dups", "last", ".", dpath}, dpath, proc(c: ^Follow_Driver_Ctx) {
 		time.sleep(60 * time.Millisecond)
 		if !append_bytes(c.path, transmute([]u8)string("\n")) { driver_fail(c, "append hdr nl failed"); return }
 		time.sleep(60 * time.Millisecond)

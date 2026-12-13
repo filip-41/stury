@@ -120,13 +120,12 @@ select_projection_aliases_and_from_forms :: proc(t: ^testing.T) {
 		},
 	)
 
-	// SELECT * and qualified table.* plus computed column (permissive allows arbitrary FROM alias).
+	// SELECT * and qualified table.* plus computed column over the main input alias.
 	eval_json_sql(
 		t,
-		`SELECT t.*, t.id * 10 AS scaled FROM data t WHERE t.id = 2`,
+		`SELECT t.*, t.id * 10 AS scaled FROM _ t WHERE t.id = 2`,
 		data,
 		{`{"id":2,"name":"grace","meta":{"city":"nyc"},"tags":["x"],"scaled":20}`},
-		permissive = true,
 	)
 
 	// Omitted FROM on a single framed row.
@@ -588,7 +587,7 @@ order_by_limit_topk_ties_offset_and_error_parity :: proc(t: ^testing.T) {
 }
 
 @(test)
-sql_param_limit_offset_and_strict_from :: proc(t: ^testing.T) {
+sql_param_limit_offset_and_unknown_from :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	// 1. Parameterized LIMIT / OFFSET on simple and compound UNION queries.
@@ -636,9 +635,9 @@ sql_param_limit_offset_and_strict_from :: proc(t: ^testing.T) {
 		}
 	}
 
-	// 2. `strict_from` rejects unknown table names in FROM instead of aliasing main input.
+	// 2. Unknown table names in FROM fail instead of aliasing main input.
 	{
-		p_bad, cerr := sql.compile(`SELECT id FROM nope`, {strict_from = true})
+		p_bad, cerr := sql.compile(`SELECT id FROM nope`)
 		testing.expect_value(t, cerr.kind, sql.Error_Kind.Semantic)
 		sql.destroy_compile_error(&cerr)
 		if p_bad != nil { sql.destroy_program(p_bad) }

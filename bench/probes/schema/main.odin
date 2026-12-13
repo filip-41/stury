@@ -27,6 +27,8 @@ import "stury:testkit/mock"
 //                    sample as JSON text.
 //   compare_same_<lane> and compare_narrowed_<lane>: `schema.compare` of the description with itself, and with a copy
 //                    whose first object type has `maxProperties` added (built by editing the schema text).
+//   compare_refute_*: synthetic schema pairs built in-probe (complement absorption, disjoint `not`, wide `anyOf`,
+//                    patternProperties, large unchanged); parity is both verdicts plus a witness-validity bit.
 //   report_<lane>    `write_basic_report` of the check errors of `REPORTS` spoiled instances, to a document. v1 writes
 //                    JSON text.
 // A result that fails its sanity test ends the probe, and the parity text of a row is the fact both sides must agree on.
@@ -329,6 +331,115 @@ verdicts :: proc(old, new: ^rules.Description) -> string {
 	return fmt.aprintf("%v/%v", r.old_in_new.verdict, r.new_in_old.verdict)
 }
 
+// ---------------------------------------------------------------------------
+// Synthetic compare cases (AB-01): pairs built from generated schema text.
+// Parity is both verdicts plus, per direction, a witness-validity bit: 1 when a
+// `.No` witness is taken by the `from` plan and refused by the `to` plan (both
+// checks judged, neither undecided), 0 when it is not, 2 when there is no `.No`.
+// ---------------------------------------------------------------------------
+
+Syn_Case :: struct {
+	parity:  string,
+	from:    ^rules.Description,
+	to:      ^rules.Description,
+	from_c:  ^schema.Compiled,
+	to_c:    ^schema.Compiled,
+	from_doc: tape.Document,
+	to_doc:   tape.Document,
+}
+
+syn_parity :: proc(c: ^Syn_Case) -> string { return c.parity }
+
+bench_compare_syn :: proc(c: ^Syn_Case) -> u64 { return compare_run(c.from, c.to) }
+
+// Whether a check error kind is a judged answer rather than a failure to judge (mirrors compare's own set).
+err_judged :: proc "contextless" (kind: check.Error_Kind) -> bool {
+	#partial switch kind {
+	case .Pattern_Undecided, .Exceeded, .Walk, .No_Memory, .Bad_Option, .Unsupported:
+		return false
+	case:
+		return true
+	}
+}
+
+witness_bit :: proc(inc: ^schema.Inclusion, taken_by, refused_by: ^schema.Compiled) -> int {
+	if inc.verdict != .No { return 2 }
+	if len(inc.witness.nodes) == 0 { return 0 }
+	ra := check.check_document(&inc.witness, &taken_by.plan, {}, nil, context.temp_allocator)
+	rb := check.check_document(&inc.witness, &refused_by.plan, {}, nil, context.temp_allocator)
+	bit := 1 if (ra.valid && err_judged(ra.err.kind) && !rb.valid && err_judged(rb.err.kind)) else 0
+	check.result_destroy(&ra)
+	check.result_destroy(&rb)
+	return bit
+}
+
+syn_verdicts :: proc(from_c, to_c: ^schema.Compiled) -> string {
+	r, _ := schema.compare(from_c.description, to_c.description)
+	defer schema.comparison_destroy(&r)
+	return fmt.aprintf("%v/%v wv=%d/%d", r.old_in_new.verdict, r.new_in_old.verdict,
+		witness_bit(&r.old_in_new, from_c, to_c), witness_bit(&r.new_in_old, to_c, from_c))
+}
+
+syn_add :: proc(name, from_text, to_text: string) {
+	if !bench.selected(name) { return }
+	c := new(Syn_Case)
+	from_doc, ferr := mock.build_text(from_text)
+	if ferr != nil { fail("%s from build: %v", name, ferr) }
+	to_doc, terr := mock.build_text(to_text)
+	if terr != nil { fail("%s to build: %v", name, terr) }
+	c.from_doc, c.to_doc = from_doc, to_doc
+	c.from_c = compiled(name, &c.from_doc)
+	c.to_c = compiled(name, &c.to_doc)
+	c.from, c.to = c.from_c.description, c.to_c.description
+	c.parity = syn_verdicts(c.from_c, c.to_c)
+	bench.run_with(name, len(from_text) + len(to_text), c, bench_compare_syn, syn_parity)
+}
+
+syn_obj :: proc(n: int, val: proc(b: ^strings.Builder, i: int)) -> string {
+	b: strings.Builder
+	strings.builder_init(&b, context.allocator)
+	strings.write_string(&b, `{"type":"object","properties":{`)
+	for i in 0 ..< n {
+		if i > 0 { strings.write_string(&b, ",") }
+		strings.write_string(&b, fmt.tprintf(`"p%d":`, i))
+		val(&b, i)
+	}
+	strings.write_string(&b, `},"required":[`)
+	for i in 0 ..< n {
+		if i > 0 { strings.write_string(&b, ",") }
+		strings.write_string(&b, fmt.tprintf(`"p%d"`, i))
+	}
+	strings.write_string(&b, `]}`)
+	return strings.to_string(b)
+}
+
+syn_str_obj :: proc(n: int) -> string {
+	return syn_obj(n, proc(b: ^strings.Builder, i: int) {
+		strings.write_string(b, `{"type":"string","minLength":1,"maxLength":32}`)
+	})
+}
+
+// An empty schema: `allOf[S, not S]` with `S` shared by reference.
+syn_empty :: proc(n: int) -> string {
+	return strings.concatenate({`{"$defs":{"s":`, syn_str_obj(n), `},"allOf":[{"$ref":"#/$defs/s"},{"not":{"$ref":"#/$defs/s"}}]}`})
+}
+
+syn_setup :: proc() {
+	narrow := `{"type":"object","maxProperties":3,"properties":{"p0":{"type":"string","minLength":5}}}`
+	syn_add("compare_refute_absorb", syn_empty(12), narrow)
+	syn_add("compare_refute_absorb_both", syn_empty(12), syn_empty(20))
+	syn_add("compare_refute_not", syn_obj(8, proc(b: ^strings.Builder, i: int) {
+		strings.write_string(b, strings.concatenate({`{"type":"string","pattern":"^a`, fmt.tprintf("%d", i), `.*$","minLength":2}`}))
+	}), syn_obj(8, proc(b: ^strings.Builder, i: int) {
+		strings.write_string(b, `{"allOf":[{"type":"string","minLength":2},{"not":{"type":"string","pattern":"^b.*$"}}]}`)
+	}))
+	syn_add("compare_refute_notlen", syn_obj(8, proc(b: ^strings.Builder, i: int) {
+		strings.write_string(b, `{"type":"string","minLength":10,"maxLength":12}`)
+	}), syn_obj(8, proc(b: ^strings.Builder, i: int) {
+		strings.write_string(b, `{"allOf":[{"type":"string","minLength":1},{"not":{"type":"string","maxLength":3}}]}`)
+	}))
+}
+
 LANES := [?]string{"openapi", "ui5-manifest", "cmake-presets", "geojson", "draft-04", "ansible-meta", "helm-chart-lock", "cspell", "pulumi", "aws-cdk"}
 
 // A row whose result a lane's schema refuses is left out with a note instead of ending the probe.
@@ -381,4 +492,5 @@ main :: proc() {
 		}
 		lane_destroy(l)
 	}
+	syn_setup()
 }

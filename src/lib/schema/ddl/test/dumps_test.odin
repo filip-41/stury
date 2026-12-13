@@ -189,7 +189,7 @@ ALTER TABLE public.users ADD CONSTRAINT users_email_check CHECK (((email)::text 
 	testing.expect_value(t, c.meta.table_name, "users")
 	testing.expect_value(t, len(c.meta.primary_key), 1)
 	testing.expect_value(t, len(c.meta.foreign_keys), 1)
-	testing.expect_value(t, len(c.meta.unique_columns), 2)
+	testing.expect_value(t, len(c.meta.unique_columns), 1) // ALTER-added UNIQUE (email); the ALTER-added PK is separate
 	expect_row(t, c, `{"email": "a@b.c", "note": "n"}`, true)
 	expect_row(t, c, `{"email": "a@b.c"}`, false)
 	expect_row(t, c, `{"email": "", "note": "n"}`, false)

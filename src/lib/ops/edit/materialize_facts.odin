@@ -11,7 +11,7 @@ import "stury:lib/core/tape"
 @(private, rodata)
 MATERIALIZED_FORMAT := tape.Format {
 	name      = "materialized",
-	facts     = tape.COMMENTS + MAT_TEXT_FACTS + {.Tag, .Tag_Number, .Style, .Attribute, .Namespace},
+	facts     = tape.COMMENTS + MAT_TEXT_FACTS + {.Tag, .Tag_Number, .Style, .Attribute, .Namespace, .Template_Syntax},
 	dups      = .All,
 	number    = docbuf.extended_number,
 	same_text = docbuf.plain_same_text,
@@ -20,7 +20,7 @@ MATERIALIZED_FORMAT := tape.Format {
 
 // The fact kinds past comments a materialized document keeps as their text.
 @(private = "file")
-MAT_TEXT_FACTS :: tape.Facts{.Anchor, .Alias, .Instruction, .Instruction_Foot, .Doctype, .Directive}
+MAT_TEXT_FACTS :: tape.Facts{.Anchor, .Alias, .Instruction, .Instruction_Foot, .Doctype, .Directive, .Formula}
 
 @(private)
 format_mat_float :: proc "contextless" (f: f64, buf: ^[64]u8) -> string {
@@ -140,6 +140,10 @@ mat_emit_facts :: proc(cx: ^Mat_Cx, n: ^Edit_Node, has_n: bool, bn, out_node: ta
 				docbuf.append_style(&cx.buf, out_node, st) or_return
 			}
 		}
+		if .Template_Syntax not_in override_kinds && tape.template_syntax(base, bn) && ((!replaced_val && base.nodes[bn].kind == .String) || (replaced_val && (has_n && n.val.kind == .String))) {
+			append(&cx.facts, tape.Fact{node = out_node, kind = .Template_Syntax, value_at = 1}) or_return
+			cx.present += {.Template_Syntax}
+		}
 		if !emitted_tag && .Tag not_in override_kinds && !(is_root_val && .Skip_Root_Tags in opts.flags) {
 			if date := tape.date_kind(base, bn); date != .None {
 				if !replaced_val {
@@ -196,9 +200,15 @@ mat_emit_facts :: proc(cx: ^Mat_Cx, n: ^Edit_Node, has_n: bool, bn, out_node: ta
 					append(&cx.facts, tape.Fact{node = out_node, lo = flo, n = u32(u64(len(cx.src)) - flo), kind = fo.kind}) or_return
 					cx.present += {fo.kind}
 				}
-			case .Anchor, .Alias, .Instruction, .Instruction_Foot, .Doctype, .Directive:
+			case .Anchor, .Alias, .Instruction, .Instruction_Foot, .Doctype, .Directive, .Formula:
 				if len(fo.values) > 0 {
 					docbuf.append_fact(&cx.buf, out_node, fo.kind, transmute([]u8)fo.values[0]) or_return
+				}
+			case .Template_Syntax:
+				tgt_is_str := (has_n && replaced_val && n.val.kind == .String) || (!replaced_val && bn != tape.NO_NODE && uint(bn) < uint(len(base.nodes)) && base.nodes[bn].kind == .String)
+				if tgt_is_str && len(fo.values) > 0 && fo.values[0] == "true" {
+					append(&cx.facts, tape.Fact{node = out_node, kind = .Template_Syntax, value_at = 1}) or_return
+					cx.present += {.Template_Syntax}
 				}
 			case .Style:
 				if fo.style != .None && extra_style == .None {

@@ -197,9 +197,8 @@ decode_hook :: proc(_: rawptr, h: ^query.Heap, fmt_name: string, input: query.Va
 		tape.destroy(&doc)
 		return query.NULL, fail_tape_err(h, fmt_name, derr, raw_in)
 	}
-	if raw_data(doc.src) == raw_data(src_copy) && .Owns_Src not_in doc.flags {
-		doc.flags += {.Owns_Src}
-	} else {
+	if !tape.adopt_src(&doc, src_copy) {
+		tape.clear_borrowed_archive(&doc, src_copy)
 		delete(src_copy, alloc)
 	}
 	val, vst := query.document_value(h, doc, owned = true, synthetic = true)

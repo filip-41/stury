@@ -149,6 +149,25 @@ session_eval_sql_doc :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Reco
 	return eval_sql_with((^Query_Worker)(ctx), false, doc, meta, emit)
 }
 
+
+// Fused column-batch feed: updates the worker's grouped SQL run from one
+// decoded columnar batch. Emits nothing (groups finalize at pipeline end);
+// a `.Tainted` result resets the run via `finish_sql_run_end` so the engine
+// can rerun the generic whole path.
+@(private)
+session_agg_batch_sql :: proc(ctx: rawptr, batch: ^tape.Column_Batch) -> engine.Exec_Error {
+	cur_w := (^Query_Worker)(ctx)
+	if cur_w == nil || cur_w.session == nil || cur_w.session.sql_prog == nil {
+		return .Unsupported
+	}
+	end := sql.feed_column_batch(&cur_w.sql_run, batch)
+	ee := finish_sql_run_end(cur_w, end, .None)
+	if ee != .None && ee != .Tainted {
+		session_merge_outcome(cur_w.session, cur_w, {file_idx = max(int), lo = max(u64), rec_idx = max(u64)}, ee, false)
+	}
+	return ee
+}
+
 @(private)
 session_eval_sql_each :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
 	return eval_sql_with((^Query_Worker)(ctx), true, doc, meta, emit)

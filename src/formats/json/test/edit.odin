@@ -1809,3 +1809,162 @@ json5_edit_hex_case_preserved_across_repeated_edits :: proc(t: ^testing.T) {
 		testing.expect_value(t, string(res.bytes), "{a: 0xff, b: 0xaa}\n")
 	}
 }
+
+@(private)
+permute_jsonc_case :: proc(t: ^testing.T, alloc: runtime.Allocator, src: string, path: string, order: []u32, want: string) {
+	doc, err := json.build(transmute([]u8)src, .Jsonc, {}, alloc)
+	testing.expectf(t, err == nil, "build %q: %v", src, err)
+	defer tape.destroy_document(&doc)
+	ov: json.Overlay
+	testing.expectf(t, json.edit_init(&ov, &doc, alloc) == nil, "init %q", src)
+	defer json.edit_destroy(&ov)
+	target := tape.ROOT
+	if path != "" {
+		target, _ = tape.member(tape.Reader{doc = &doc}, tape.ROOT, path)
+	}
+	h, herr := edit.handle_for_base(&ov, target)
+	testing.expect(t, herr == nil)
+	testing.expectf(t, edit.reorder(&ov, h, order) == nil, "reorder %q", src)
+	res, cerr := json.commit(&ov, .Jsonc, {}, alloc)
+	testing.expectf(t, cerr == nil, "commit %q: %v", src, cerr)
+	defer edit.destroy_commit_result(&res)
+	testing.expect_value(t, string(res.bytes), want)
+	chk, berr := json.build(res.bytes, .Jsonc, {}, alloc)
+	testing.expectf(t, berr == nil, "rebuild %q: %v", string(res.bytes), berr)
+	defer tape.destroy_document(&chk)
+}
+
+// AB-12/W0-5 audit: a same-line block comment before the first item is that item's `.Comment`
+// head fact. When the item moves off the first slot in a single-line container, emitting the
+// chunk after `, ` would reattach the comment to the preceding item as `.Comment_Inline` on
+// reparse; the reorder must put the head comment on its own line so it stays the item's head.
+@(test)
+json_edit_permute_singleline_first_head_comment :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+
+	permute_jsonc_case(t, alloc, "[/*c0*/ 0, /*c1*/ 1, /*c2*/ 2]", "", {2, 1, 0}, "[2, 1, /*c2*/\n/*c0*/ 0 /*c1*/]")
+	permute_jsonc_case(t, alloc, "[/*c0*/ 0, /*c1*/ 1, /*c2*/ 2]", "", {1, 2, 0}, "[1, /*c2*/ 2,\n/*c0*/ 0 /*c1*/]")
+	permute_jsonc_case(t, alloc, "[/*c0*/ 0, /*c1*/ 1, /*c2*/ 2]", "", {2, 0, 1}, "[2,\n/*c0*/ 0, /*c1*/ 1 /*c2*/]")
+	permute_jsonc_case(t, alloc, "{/*ca*/ \"a\": 0, /*cb*/ \"b\": 1, /*cc*/ \"c\": 2}", "", {2, 1, 0}, "{\"c\": 2, \"b\": 1, /*cc*/\n/*ca*/ \"a\": 0 /*cb*/}")
+	// Item stays first: no newline is introduced.
+	permute_jsonc_case(t, alloc, "[/*c0*/ 0, /*c1*/ 1, /*c2*/ 2]", "", {0, 2, 1}, "[/*c0*/ 0, /*c1*/ 2, 1 /*c2*/]")
+	// Nested container: bytes outside the permuted array are untouched.
+	permute_jsonc_case(t, alloc, "{\"arr\": [/*c0*/ 0, /*c1*/ 1], \"tail\": 9}", "arr", {1, 0}, "{\"arr\": [1,\n/*c0*/ 0 /*c1*/], \"tail\": 9}")
+	// A moved item ending in a `//` comment must be followed by a line break, or the
+	// comment swallows the next item and the closing bracket.
+	permute_jsonc_case(t, alloc, "[0, 1, 2 // inline2\n]", "", {2, 0, 1}, "[2, // inline2\n0, 1\n]")
+	permute_jsonc_case(t, alloc, "[0, // inline0\n1, 2]", "", {1, 2, 0}, "[1, 2, 0 // inline0\n]")
+
+	// Reparse attachment for the reverse case: `/*c0*/` is `.Comment` of `0`.
+	{
+		src := transmute([]u8)string("[/*c0*/ 0, /*c1*/ 1, /*c2*/ 2]")
+		doc, err := json.build(src, .Jsonc, {}, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+		ov: json.Overlay
+		testing.expect(t, json.edit_init(&ov, &doc, alloc) == nil)
+		defer json.edit_destroy(&ov)
+		root_h, _ := edit.ensure_root(&ov)
+		testing.expect(t, edit.reorder(&ov, root_h, {2, 1, 0}) == nil)
+		res, cerr := json.commit(&ov, .Jsonc, {}, alloc)
+		testing.expect(t, cerr == nil)
+		defer edit.destroy_commit_result(&res)
+		chk, berr := json.build(res.bytes, .Jsonc, {}, alloc)
+		testing.expect(t, berr == nil)
+		defer tape.destroy_document(&chk)
+		v0, _ := tape.element(tape.Reader{doc = &chk}, tape.ROOT, 2)
+		testing.expect_value(t, string(tape.span_bytes(&chk, chk.nodes[v0].lo, chk.nodes[v0].n)), "0")
+		found_head := false
+		for f in tape.facts_of(&chk, v0) {
+			if f.kind == .Comment && string(chk.src[f.lo:f.lo+u64(f.n)]) == "/*c0*/" {
+				found_head = true
+			}
+		}
+		testing.expect(t, found_head)
+	}
+
+	// Fanout 64, single-line: reverse keeps `/*c0*/` as the head of `0` (last slot, own line).
+	{
+		b := strings.builder_make(context.temp_allocator)
+		strings.write_byte(&b, '[')
+		for i in 0 ..< 64 {
+			if i > 0 {
+				strings.write_string(&b, ", ")
+			}
+			fmt.sbprintf(&b, "/*c%d*/ %d", i, i)
+		}
+		strings.write_string(&b, "]")
+		doc, err := json.build(transmute([]u8)strings.to_string(b), .Jsonc, {}, alloc)
+		testing.expect(t, err == nil)
+		defer tape.destroy_document(&doc)
+		ov: json.Overlay
+		testing.expect(t, json.edit_init(&ov, &doc, alloc) == nil)
+		defer json.edit_destroy(&ov)
+		root_h, _ := edit.ensure_root(&ov)
+		order := make([]u32, 64, context.temp_allocator)
+		for i in 0 ..< 64 {
+			order[i] = u32(63 - i)
+		}
+		testing.expect(t, edit.reorder(&ov, root_h, order) == nil)
+		res, cerr := json.commit(&ov, .Jsonc, {}, alloc)
+		testing.expectf(t, cerr == nil, "fanout64 commit: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		got := string(res.bytes)
+		testing.expect(t, strings.has_suffix(got, "\n/*c0*/ 0 /*c1*/]"))
+		testing.expect(t, strings.count(got, "/*c0*/") == 1)
+		chk, berr := json.build(res.bytes, .Jsonc, {}, alloc)
+		testing.expect(t, berr == nil)
+		defer tape.destroy_document(&chk)
+		v0, _ := tape.element(tape.Reader{doc = &chk}, tape.ROOT, 63)
+		testing.expect_value(t, string(tape.span_bytes(&chk, chk.nodes[v0].lo, chk.nodes[v0].n)), "0")
+		found_head := false
+		for f in tape.facts_of(&chk, v0) {
+			if f.kind == .Comment && string(chk.src[f.lo:f.lo+u64(f.n)]) == "/*c0*/" {
+				found_head = true
+			}
+		}
+		testing.expect(t, found_head)
+	}
+}
+
+// AB-12/W0-5 guard: multiline JSONC reorder (fanout 16) already keeps head and inline
+// comments with their items byte-for-byte; the single-line fix above must not disturb it.
+@(test)
+json_edit_permute_multiline_corpus_guard :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+	N :: 16
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, "[\n")
+	for i in 0 ..< N {
+		fmt.sbprintf(&b, "  // head%d\n  %d, // inline%d\n", i, i, i)
+	}
+	strings.write_string(&b, "]\n")
+	doc, err := json.build(transmute([]u8)strings.to_string(b), .Jsonc, {}, alloc)
+	testing.expect(t, err == nil)
+	defer tape.destroy_document(&doc)
+	ov: json.Overlay
+	testing.expect(t, json.edit_init(&ov, &doc, alloc) == nil)
+	defer json.edit_destroy(&ov)
+	root_h, _ := edit.ensure_root(&ov)
+	order := make([]u32, N, context.temp_allocator)
+	for i in 0 ..< N {
+		order[i] = u32(N - 1 - i)
+	}
+	testing.expect(t, edit.reorder(&ov, root_h, order) == nil)
+	res, cerr := json.commit(&ov, .Jsonc, {}, alloc)
+	testing.expect(t, cerr == nil)
+	defer edit.destroy_commit_result(&res)
+	want := strings.builder_make(context.temp_allocator)
+	strings.write_string(&want, "[\n")
+	for i := N - 1; i >= 0; i -= 1 {
+		if i == 0 {
+			fmt.sbprintf(&want, "  // head%d\n  %d // inline%d\n", i, i, i)
+		} else {
+			fmt.sbprintf(&want, "  // head%d\n  %d, // inline%d\n", i, i, i)
+		}
+	}
+	strings.write_string(&want, "]\n")
+	testing.expect_value(t, string(res.bytes), strings.to_string(want))
+}

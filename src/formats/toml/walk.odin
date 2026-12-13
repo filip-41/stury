@@ -190,12 +190,18 @@ walk_tree :: proc(src: []u8, v11: bool, $LAX: bool, opts: Options, h: ^$H, regs:
 	defer parser_destroy(&p)
 	whole := reads_whole_text(h, LAX, C)
 	init_cap := VALIDATE_INIT_NODES when VALIDATE else (0 if whole else SMALL_INIT_NODES)
-	if !parser_init(&p, src, v11, tape.read_depth(opts), init_cap, tree_allocator) {
+	if !parser_init(&p, src, v11, tape.read_depth(opts), u64(opts.budget.nodes), init_cap, tree_allocator) {
 		return hook.walk_result(0, hook.WALK_NO_MEMORY)
 	}
 	p.pos = text_start(src, 0)
 	when VALIDATE {
-		if !parse_rest(&p, true) {
+		if opts.budget.nodes == 0 {
+			if !parse_rest(&p, true) {
+				return p.fail
+			}
+			return 0
+		}
+		if !parse_rest(&p, false) {
 			return p.fail
 		}
 		return 0

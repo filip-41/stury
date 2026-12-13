@@ -68,6 +68,10 @@ STURY_FACT_STYLE            :: u32(1) << 13
 STURY_FACT_NAME             :: u32(1) << 14
 STURY_FACT_CONTENT          :: u32(1) << 15
 STURY_FACT_ABSENT           :: u32(1) << 16
+STURY_FACT_TEMPLATE_SYNTAX  :: u32(1) << 17
+STURY_FACT_FORMULA          :: u32(1) << 18
+STURY_FACT_MERGE            :: u32(1) << 19
+STURY_FACT_HIDDEN           :: u32(1) << 20
 STURY_FACTS_COMMENTS        :: STURY_FACT_COMMENT | STURY_FACT_COMMENT_INLINE | STURY_FACT_COMMENT_FOOT
 
 Err_Code :: enum u32 {
@@ -109,7 +113,7 @@ Jsonpath_Emit_Fn :: #type proc "c" (ctx: rawptr, bytes: [^]u8, n: c.size_t, norm
 
 #assert(len(engine.Format_Id) == 27)
 #assert(len(tape.Cap) == 6)
-#assert(len(tape.Fact_Kind) == 17)
+#assert(len(tape.Fact_Kind) == 21)
 #assert(tape.COMMENTS == {.Comment, .Comment_Inline, .Comment_Foot})
 #assert(STURY_FACTS_COMMENTS == (STURY_FACT_COMMENT | STURY_FACT_COMMENT_INLINE | STURY_FACT_COMMENT_FOOT))
 
@@ -234,6 +238,10 @@ facts_to_u32 :: proc "contextless" (f: tape.Facts) -> (mask: u32) {
 	if .Name             in f { mask |= STURY_FACT_NAME }
 	if .Content          in f { mask |= STURY_FACT_CONTENT }
 	if .Absent           in f { mask |= STURY_FACT_ABSENT }
+	if .Template_Syntax  in f { mask |= STURY_FACT_TEMPLATE_SYNTAX }
+	if .Formula          in f { mask |= STURY_FACT_FORMULA }
+	if .Merge            in f { mask |= STURY_FACT_MERGE }
+	if .Hidden           in f { mask |= STURY_FACT_HIDDEN }
 	return mask
 }
 
@@ -297,6 +305,17 @@ budget_from_c :: proc "contextless" (b: ^Budget) -> tape.Budget {
 		steps     = b.steps,
 		expansion = b.expansion,
 	}
+}
+
+@(private)
+merge_budget :: proc "contextless" (base, override: tape.Budget) -> tape.Budget {
+	b := base
+	if override.depth != 0     { b.depth = override.depth }
+	if override.nodes != 0     { b.nodes = override.nodes }
+	if override.memory != 0    { b.memory = override.memory }
+	if override.steps != 0     { b.steps = override.steps }
+	if override.expansion != 0 { b.expansion = override.expansion }
+	return b
 }
 
 @(private = "file")

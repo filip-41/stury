@@ -87,6 +87,8 @@ finish_stream_status :: proc(
 	stderr_w: io.Writer,
 	bad_cnt: i64,
 	had_bad, has_open_err, halted: bool,
+	stream_had_err := false,
+	stream_valid_events: i64 = 0,
 ) -> int {
 	if bad_cnt > 0 && o.skip_bad && stderr_w.procedure != nil {
 		_ = out_stream_flush(osink)
@@ -95,6 +97,11 @@ finish_stream_status :: proc(
 	if halted { return finalize_shared_status(o, sh, osink, stderr_w) }
 	if has_open_err { return EXIT_USAGE }
 	if had_bad && o.skip_bad { return EXIT_RUNTIME }
+	// `--stream --stream-errors` (and standalone `--stream-errors`, which implies
+	// `--stream` on non-framed input) stays jq-compatible (exit 0) when at least
+	// one valid event preceded the errors; with zero valid events it is a plain
+	// parse failure (exit 5) rather than a successful empty stream.
+	if stream_had_err && stream_valid_events == 0 { return EXIT_RUNTIME }
 	return finalize_shared_status(o, sh, osink, stderr_w)
 }
 
@@ -199,6 +206,7 @@ run_jq_special :: proc(
 					has_open_err = true
 					continue
 				}
+				out_stream_note_input(osink, u64(len(v.data)))
 				last_disp = "<stdin>" if p == "-" else p
 				last_fidx = i64(base_file_idx + pi)
 				last_nl = count_newlines(v.data)
@@ -247,6 +255,8 @@ run_jq_special :: proc(
 
 	serr_mode := o.stream && o.stream_errors
 	has_open_err, had_bad := false, false
+	serr_had_err := false
+	serr_valid_events := i64(0)
 	bad_cnt := i64(0)
 	last_disp := "<stdin>" if (len(paths) == 0 || paths[0] == "-") else paths[0]
 	last_fidx := i64(base_file_idx)
@@ -272,16 +282,19 @@ run_jq_special :: proc(
 		o: ^Options, cfg: ^Render_Config, sh: ^Shared_Query_State, w: ^Query_Worker, srun: ^jq.Run,
 		osink: ^Out_Stream, emit: engine.Emitter, stderr_w: io.Writer,
 		dv: query.Value, disp: string, line_no: i64, collect_slurp: bool, arr: ^query.Value, ev_idx: ^u64,
+		valid_events: ^i64 = nil,
 	) -> (stop: bool, code: int) {
 		SBridge2 :: struct {
 			o: ^Options, cfg: ^Render_Config, sh: ^Shared_Query_State, w: ^Query_Worker,
 			osink: ^Out_Stream, emit: engine.Emitter, stderr_w: io.Writer,
 			disp: string, line_no: i64, collect_slurp: bool, arr: ^query.Value, ev_idx: ^u64,
+			valid_events: ^i64,
 			stop: bool, code: int,
 		}
-		sb := SBridge2{o, cfg, sh, w, osink, emit, stderr_w, disp, line_no, collect_slurp, arr, ev_idx, false, EXIT_OK}
+		sb := SBridge2{o, cfg, sh, w, osink, emit, stderr_w, disp, line_no, collect_slurp, arr, ev_idx, valid_events, false, EXIT_OK}
 		_ = jq.run_value(srun, dv, proc(d: rawptr, v: query.Value, _: ^query.Heap) -> bool {
 			b := (^SBridge2)(d)
+			if b.valid_events != nil { b.valid_events^ += 1 }
 			st, cd := dispatch_stream_event(b.o, b.cfg, b.sh, b.w, b.osink, b.emit, b.stderr_w, v, b.disp, b.line_no, b.collect_slurp, b.arr, b.ev_idx)
 			if st { b.stop, b.code = true, cd; return false }
 			return true
@@ -327,12 +340,16 @@ run_jq_special :: proc(
 			}
 			defer json_streamer_destroy(&js)
 			last_disp = disp
+			js_prev_bytes := u64(0)
 			for {
 				ev, has, fatal := json_streamer_next(&js, &w.h, stderr_w, osink)
+				out_stream_note_input(osink, js.bytes_read - js_prev_bytes)
+				js_prev_bytes = js.bytes_read
 				if fatal {
 					return EXIT_USAGE if js.framing_err else EXIT_RUNTIME
 				}
 				if !has { break }
+				if js.last_was_error { serr_had_err = true } else { serr_valid_events += 1 }
 				last_nl = js.line
 				stop, scode := dispatch_stream_event(o, cfg, sh, w, osink, emit, stderr_w, ev, disp, js.line, collect_slurp, &arr, &ev_idx)
 				if stop { return scode }
@@ -351,6 +368,7 @@ run_jq_special :: proc(
 			continue
 		}
 		b := v.data
+		out_stream_note_input(osink, u64(len(b)))
 		if !explicit_spec {
 			sp, fr, _ = resolve_input_spec(&file_o, p, b, alloc)
 			e, _ = engine.entry_of_spec(sp)
@@ -394,6 +412,7 @@ run_jq_special :: proc(
 			dv, berr, dok := build_doc_val(&w.h, b, sp, ro, alloc, owns_src = owned, xml_arrays = file_o.xml_arrays, xml_desc = file_xml_desc, src_taken = &src_taken, with_attrs = file_o.with_attrs)
 			if berr != nil || !dok {
 				if serr_mode && berr != nil {
+					serr_had_err = true
 					emit_stream_err(w, berr, disp, b, e.format, emit, cfg, &arr if collect_slurp else nil)
 					input_view_release(&v)
 					continue
@@ -412,7 +431,7 @@ run_jq_special :: proc(
 						query.release(&w.h, ck)
 						row_i += 1
 						if o.stream {
-							stop, scode := stream_doc_via_tostream(o, cfg, sh, w, &srun, osink, emit, stderr_w, item, disp, row_i, collect_slurp, &arr, &ev_idx)
+							stop, scode := stream_doc_via_tostream(o, cfg, sh, w, &srun, osink, emit, stderr_w, item, disp, row_i, collect_slurp, &arr, &ev_idx, &serr_valid_events)
 							if stop { query.cursor_close(&c); query.release(&w.h, dv); return scode }
 						} else {
 							_ = query.append_owned(&w.h, &arr, item)
@@ -422,7 +441,7 @@ run_jq_special :: proc(
 				}
 				query.release(&w.h, dv)
 			} else if o.stream {
-				stop, scode := stream_doc_via_tostream(o, cfg, sh, w, &srun, osink, emit, stderr_w, dv, disp, last_nl, collect_slurp, &arr, &ev_idx)
+				stop, scode := stream_doc_via_tostream(o, cfg, sh, w, &srun, osink, emit, stderr_w, dv, disp, last_nl, collect_slurp, &arr, &ev_idx, &serr_valid_events)
 				if stop { return scode }
 			} else {
 				_ = query.append_owned(&w.h, &arr, dv)
@@ -482,7 +501,7 @@ run_jq_special :: proc(
 
 		it, iok := rec_loop_open(b, sp, eff_fr, ro, file_o.skip_bad || (eff_fr == .Seq && !serr_mode), disp, io.Writer{} if serr_mode else stderr_w, alloc)
 		if !iok {
-			if serr_mode { emit_stream_err(w, it.open_err, disp, b, e.format, emit, cfg, &arr if collect_slurp else nil); input_view_release(&v); continue }
+			if serr_mode { serr_had_err = true; emit_stream_err(w, it.open_err, disp, b, e.format, emit, cfg, &arr if collect_slurp else nil); input_view_release(&v); continue }
 			input_view_release(&v)
 			return EXIT_RUNTIME
 		}
@@ -493,7 +512,7 @@ run_jq_special :: proc(
 		for rec, rinfo, rerr in rec_loop_next(&it) {
 			rec_idx += 1
 			if rerr != nil {
-				if serr_mode { had_bad = true; emit_stream_err(w, rerr, disp, b, e.format, emit, cfg, &arr if collect_slurp else nil); continue }
+				if serr_mode { had_bad = true; serr_had_err = true; emit_stream_err(w, rerr, disp, b, e.format, emit, cfg, &arr if collect_slurp else nil); continue }
 				if file_o.skip_bad || eff_fr == .Seq {
 					if file_o.skip_bad { had_bad = true; bad_cnt += 1 }
 					_ = out_stream_flush(osink)
@@ -512,7 +531,7 @@ run_jq_special :: proc(
 			if berr != nil || !bok {
 				delete(rec_copy, alloc)
 				if serr_mode && berr != nil {
-					had_bad = true
+					had_bad = true; serr_had_err = true
 					emit_stream_err(w, berr, disp, rec, e.format, emit, cfg, &arr if collect_slurp else nil)
 					continue
 				}
@@ -523,7 +542,7 @@ run_jq_special :: proc(
 			}
 			rec_line := compute_input_line_number(b, rinfo.hi, file_last_nl, &scan_pos, &scan_nl)
 			if !o.stream { _ = query.append_owned(&w.h, &arr, dv); continue }
-			stop, scode := stream_doc_via_tostream(o, cfg, sh, w, &srun, osink, emit, stderr_w, dv, disp, rec_line, collect_slurp, &arr, &ev_idx)
+			stop, scode := stream_doc_via_tostream(o, cfg, sh, w, &srun, osink, emit, stderr_w, dv, disp, rec_line, collect_slurp, &arr, &ev_idx, &serr_valid_events)
 			if stop {
 				rec_loop_close(&it)
 				input_view_release(&v)
@@ -534,6 +553,7 @@ run_jq_special :: proc(
 		rec_loop_close(&it)
 		if tail_err != nil {
 			if serr_mode {
+				serr_had_err = true
 				emit_stream_err(w, tail_err, disp, b, e.format, emit, cfg, &arr if collect_slurp else nil)
 			} else {
 				input_view_release(&v)
@@ -567,5 +587,5 @@ run_jq_special :: proc(
 			halted = ee == .Halted
 		}
 	}
-	return finish_stream_status(o, sh, osink, stderr_w, bad_cnt, had_bad, has_open_err, halted)
+	return finish_stream_status(o, sh, osink, stderr_w, bad_cnt, had_bad, has_open_err, halted, serr_had_err, serr_valid_events)
 }

@@ -200,6 +200,37 @@ capi_build_write_convert_and_dropped_facts :: proc(t: ^testing.T) {
 	h_out_n: c.size_t
 	testing.expect_value(t, capi.stury_convert(a, hp, hn, u32(engine.Format_Id.Html), u32(engine.Format_Id.Json), nil, &h_out_p, &h_out_n, nil).code, capi.Err_Code.Ok)
 	testing.expect(t, strings.contains(string(h_out_p[:h_out_n]), `"ada"`))
+
+	// Extended fact bits: `STURY_FACT_TEMPLATE_SYNTAX` (HCL template -> JSON) and
+	// `STURY_FACT_FORMULA`, `STURY_FACT_MERGE`, `STURY_FACT_HIDDEN` (workbook extras -> XLSX).
+	hcl_src := `msg = "hi ${name}"` + "\n"
+	hcl_p, hcl_n := c_slice(hcl_src)
+	hcl_doc: ^tape.Document
+	testing.expect_value(t, capi.stury_build(a, hcl_p, hcl_n, capi.STURY_FORMAT_HCL, nil, &hcl_doc).code, capi.Err_Code.Ok)
+	testing.expect(t, capi.stury_doc_facts(hcl_doc) & capi.STURY_FACT_TEMPLATE_SYNTAX != 0)
+	capi.stury_doc_free(hcl_doc)
+	hcl_drop: u32
+	testing.expect_value(t, capi.stury_convert(a, hcl_p, hcl_n, capi.STURY_FORMAT_HCL, capi.STURY_FORMAT_JSON, nil, &out_p, &out_n, &hcl_drop).code, capi.Err_Code.Ok)
+	testing.expect(t, hcl_drop & capi.STURY_FACT_TEMPLATE_SYNTAX != 0)
+
+	rows_p, rows_n := c_slice(`[{"a":1}]`)
+	xl_doc: ^tape.Document
+	testing.expect_value(t, capi.stury_build(a, rows_p, rows_n, capi.STURY_FORMAT_JSON, nil, &xl_doc).code, capi.Err_Code.Ok)
+	xl_doc.flags += {.Formulas, .Merged_Cells, .Hidden_Content}
+	xl_out_p: [^]u8
+	xl_out_n: c.size_t
+	xl_drop: u32
+	testing.expect_value(t, capi.stury_write(a, xl_doc, capi.STURY_FORMAT_XLSX, &xl_out_p, &xl_out_n, &xl_drop).code, capi.Err_Code.Ok)
+	testing.expect(t, xl_drop & capi.STURY_FACT_FORMULA != 0)
+	testing.expect(t, xl_drop & capi.STURY_FACT_MERGE != 0)
+	testing.expect(t, xl_drop & capi.STURY_FACT_HIDDEN != 0)
+	xl_doc.present += {.Formula, .Merge, .Hidden, .Template_Syntax}
+	xl_mask := capi.stury_doc_facts(xl_doc)
+	testing.expect(t, xl_mask & capi.STURY_FACT_FORMULA != 0)
+	testing.expect(t, xl_mask & capi.STURY_FACT_MERGE != 0)
+	testing.expect(t, xl_mask & capi.STURY_FACT_HIDDEN != 0)
+	testing.expect(t, xl_mask & capi.STURY_FACT_TEMPLATE_SYNTAX != 0)
+	capi.stury_doc_free(xl_doc)
 }
 
 @(test)

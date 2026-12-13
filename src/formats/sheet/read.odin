@@ -47,14 +47,174 @@ detect :: proc(src: []u8, allocator := context.allocator) -> (spec: Spec, ok: bo
 @(private, require_results)
 parse_workbook :: proc(src: []u8, spec: Spec, opts: Options, wb: ^Parsed_Workbook, allocator: runtime.Allocator) -> tape.Error {
 	sopts := sheet_opts_of(opts)
-	if sopts.all_sheets && sopts.sheet != "" {
+	if sopts.all_sheets && (sopts.sheet != "" || sopts.selector != .Sheet) {
+		return tape.Bad_Option{"sheet"}
+	}
+	if spec == .Ods && sopts.selector != .Sheet {
 		return tape.Bad_Option{"sheet"}
 	}
 	switch spec {
-	case .Xlsx: return xlsx_parse(src, opts, wb, allocator)
-	case .Ods:  return ods_parse(src, opts, wb, allocator)
+	case .Xlsx: xlsx_parse(src, opts, wb, allocator) or_return
+	case .Ods:  ods_parse(src, opts, wb, allocator) or_return
+	case: return tape.Bad_Option{"spec"}
 	}
-	return tape.Bad_Option{"spec"}
+	apply_hidden_filters(wb, sopts) or_return
+	// An explicit single-sheet read whose only sheet was skipped as hidden is refused, not emptied.
+	if !sopts.all_sheets && len(wb.sheets) == 0 {
+		return fault_at(0, .Sheet_Not_Found)
+	}
+	return nil
+}
+
+// Applies the read-only `Skip_Hidden_*` sheet options to a freshly parsed workbook in place:
+// hidden sheets, rows, and columns are removed (column cells are compacted left) so every later
+// stage (footprint, tape build, records) sees exactly the visible workbook the caller asked for.
+@(private, require_results)
+apply_hidden_filters :: proc(wb: ^Parsed_Workbook, sopts: Sheet_Options) -> (err: tape.Error) {
+	if sopts.flags == {} {
+		return nil
+	}
+	a := wb.allocator
+	if .Skip_Hidden_Sheets in sopts.flags {
+		w := 0
+		for r_i in 0 ..< len(wb.sheets) {
+			if wb.sheets[r_i].state != .Visible {
+				parsed_sheet_destroy(&wb.sheets[r_i])
+				continue
+			}
+			if w != r_i {
+				wb.sheets[w] = wb.sheets[r_i]
+			}
+			w += 1
+		}
+		resize(&wb.sheets, w) or_return
+	}
+	if .Skip_Hidden_Rows in sopts.flags {
+		wb.has_hidden_blanks = false // unmaterialized hidden blanks are skipped with the rows
+	}
+	for &ps in wb.sheets {
+		if .Skip_Hidden_Rows in sopts.flags && ps.has_hidden_rows {
+			w := 0
+			for r_i in 0 ..< len(ps.rows) {
+				if ps.rows[r_i].hidden {
+					continue
+				}
+				if w != r_i {
+					ps.rows[w] = ps.rows[r_i]
+				}
+				w += 1
+			}
+			resize(&ps.rows, w) or_return
+			ps.has_hidden_rows = false
+		}
+		if .Skip_Hidden_Cols in sopts.flags && len(ps.hidden_cols) > 0 {
+			new_cells := make([dynamic]Cell, a)
+			defer if err != nil {
+				delete(new_cells)
+			}
+			// Build logical->physical column map before clearing `ps.hidden_cols`.
+			clear(&ps.col_map)
+			full_w := max(ps.max_cols, int(ps.col_limit))
+			hi_map := 0
+			hidden_slice := ps.hidden_cols[:]
+			for orig_ci in 0 ..< full_w {
+				for hi_map < len(hidden_slice) && hidden_slice[hi_map] < u32(orig_ci) {
+					hi_map += 1
+				}
+				if hi_map < len(hidden_slice) && hidden_slice[hi_map] == u32(orig_ci) {
+					continue
+				}
+				append(&ps.col_map, ps.col_offset + u32(orig_ci)) or_return
+			}
+
+			new_max := 0
+			for &row in ps.rows {
+				cells := ps.cells[row.cell_lo:][:row.cell_n]
+				new_lo := u32(len(new_cells))
+				hi := 0
+				hidden := ps.hidden_cols[:]
+				for ci in 0 ..< len(cells) {
+					for hi < len(hidden) && hidden[hi] < u32(ci) {
+						hi += 1
+					}
+					if hi < len(hidden) && hidden[hi] == u32(ci) {
+						continue
+					}
+					append(&new_cells, cells[ci]) or_return
+				}
+				for len(new_cells) > int(new_lo) && new_cells[len(new_cells) - 1].kind == .Empty {
+					pop(&new_cells)
+				}
+				row.cell_lo = new_lo
+				row.cell_n = u32(len(new_cells)) - new_lo
+				if int(row.cell_n) > new_max {
+					new_max = int(row.cell_n)
+				}
+			}
+			delete(ps.cells)
+			ps.cells = new_cells
+			ps.max_cols = new_max
+			clear(&ps.hidden_cols)
+		}
+	}
+	return nil
+}
+
+// Resolves the header row of a sheet: the row index holding the header (or, when `header_row`
+// names an absent worksheet row, the first row after it with `virtual` set — an empty header
+// whose names are column letters), and the index of the first data row.
+@(private)
+sheet_data_rows :: proc "contextless" (ps: ^Parsed_Sheet, header_row: u16) -> (hdr_idx: int, data_start: int, virtual: bool) {
+	if header_row == 0 {
+		return 0, 1, false
+	}
+	want := u32(header_row)
+	for row, i in ps.rows {
+		if row.row_num == want {
+			return i, i + 1, false
+		}
+		if row.row_num > want {
+			return i, i, true
+		}
+	}
+	return len(ps.rows), len(ps.rows), true
+}
+
+// First row index a headerless read emits: rows before a requested `--header-row` are dropped.
+@(private)
+sheet_no_header_start :: proc "contextless" (ps: ^Parsed_Sheet, header_row: u16) -> int {
+	if header_row == 0 {
+		return 0
+	}
+	hdr_idx, _, _ := sheet_data_rows(ps, header_row)
+	return hdr_idx
+}
+
+// Widest row (in cells) at or after `from_idx`; the effective headed-table width.
+@(private)
+sheet_effective_width :: proc "contextless" (ps: ^Parsed_Sheet, from_idx: int) -> int {
+	width := 0
+	start := max(from_idx, 0)
+	for i in start ..< len(ps.rows) {
+		if int(ps.rows[i].cell_n) > width {
+			width = int(ps.rows[i].cell_n)
+		}
+	}
+	return width
+}
+
+// Whether any sheet still carries hidden sheets, rows, or columns (after `Skip_Hidden_*` filters).
+@(private)
+workbook_has_hidden :: proc "contextless" (wb: ^Parsed_Workbook) -> bool {
+	if wb.has_hidden_blanks {
+		return true
+	}
+	for &ps in wb.sheets {
+		if ps.state != .Visible || len(ps.hidden_cols) > 0 || ps.has_hidden_rows {
+			return true
+		}
+	}
+	return false
 }
 
 @(private)
@@ -69,15 +229,20 @@ string_spelling :: #force_inline proc "contextless" (wb: ^Parsed_Workbook, s: st
 check_sheet_dup_headers :: proc(
 	wb: ^Parsed_Workbook,
 	ps: ^Parsed_Sheet,
+	header_row: u16,
 	steps: ^u64,
 	step_limit: u64,
 	allocator: runtime.Allocator,
 ) -> tape.Error {
-	if len(ps.rows) == 0 || ps.max_cols <= 1 {
+	hdr_idx, _, virtual := sheet_data_rows(ps, header_row)
+	if virtual || hdr_idx >= len(ps.rows) {
 		return nil
 	}
-	ncols := ps.max_cols
-	row0 := ps.rows[0]
+	ncols := sheet_effective_width(ps, hdr_idx)
+	if ncols <= 1 {
+		return nil
+	}
+	row0 := ps.rows[hdr_idx]
 	r0_cells := ps.cells[row0.cell_lo:][:row0.cell_n]
 	hdr_scratch: [64]u8
 
@@ -127,13 +292,22 @@ cell_slab_bytes :: #force_inline proc "contextless" (c: Cell) -> u64 {
 	return 0
 }
 
+// Slab bytes the resolved header names occupy: real header-row texts, or column letters for a
+// virtual (absent) header row.
 @(private)
-sheet_header_slab_bytes :: proc "contextless" (wb: ^Parsed_Workbook, ps: ^Parsed_Sheet) -> u64 {
+sheet_header_slab_bytes :: proc "contextless" (wb: ^Parsed_Workbook, ps: ^Parsed_Sheet, hdr_idx: int, virtual: bool, width: int) -> u64 {
 	hdr_scratch: [64]u8
-	row0 := ps.rows[0]
-	r0_cells := ps.cells[row0.cell_lo:][:row0.cell_n]
 	total := u64(0)
-	for ci in 0 ..< ps.max_cols {
+	if virtual {
+		col_buf: [8]u8
+		for ci in 0 ..< width {
+			total += u64(len(col_index_to_letters(ci, col_buf[:])))
+		}
+		return total
+	}
+	row0 := ps.rows[hdr_idx]
+	r0_cells := ps.cells[row0.cell_lo:][:row0.cell_n]
+	for ci in 0 ..< width {
 		c := r0_cells[ci] if ci < len(r0_cells) else Cell{kind = .Empty}
 		h := cell_header_text(wb, c, ci, hdr_scratch[:])
 		total += u64(len(h))
@@ -146,26 +320,39 @@ estimate_document_footprint :: proc "contextless" (wb: ^Parsed_Workbook, sopts: 
 	if sopts.all_sheets {
 		total_nodes = 1
 		for &ps in wb.sheets {
+			has_facts := len(ps.formulas) > 0 || len(ps.comments) > 0 || len(ps.merges) > 0
 			total_nodes += 2 // sheet key + sheet array
 			total_slab += u64(ps.name_n)
 			if sopts.no_header {
-				for r in ps.rows {
+				start := sheet_no_header_start(&ps, sopts.header_row)
+				for r in ps.rows[start:] {
 					total_nodes += 1 + u64(r.cell_n)
 					rcells := ps.cells[r.cell_lo:][:r.cell_n]
-					for c in rcells {
+					for c, ci in rcells {
 						total_slab += cell_slab_bytes(c)
+						if has_facts {
+							total_slab += cell_facts_slab_bytes(&ps, r.row_num, sheet_phys_col(&ps, ci))
+						}
 					}
 				}
-			} else if len(ps.rows) > 1 {
-				nrows := u64(len(ps.rows) - 1)
-				ncols := u64(ps.max_cols)
-				total_nodes += nrows * (1 + 2 * ncols)
-				total_slab += sheet_header_slab_bytes(wb, &ps)
-				for r in ps.rows[1:] {
-					rcells := ps.cells[r.cell_lo:][:r.cell_n]
-					limit := min(len(rcells), ps.max_cols)
-					for ci in 0 ..< limit {
-						total_slab += cell_slab_bytes(rcells[ci])
+			} else {
+				hdr_idx, data_start, virtual := sheet_data_rows(&ps, sopts.header_row)
+				if data_start < len(ps.rows) {
+					ncols := sheet_effective_width(&ps, hdr_idx)
+					nrows := u64(len(ps.rows) - data_start)
+					total_nodes += nrows * (1 + 2 * u64(ncols))
+					total_slab += sheet_header_slab_bytes(wb, &ps, hdr_idx, virtual, ncols)
+					for r in ps.rows[data_start:] {
+						rcells := ps.cells[r.cell_lo:][:r.cell_n]
+						limit := min(len(rcells), ncols)
+						for ci in 0 ..< limit {
+							total_slab += cell_slab_bytes(rcells[ci])
+						}
+						if has_facts {
+							for ci in 0 ..< ncols {
+								total_slab += cell_facts_slab_bytes(&ps, r.row_num, sheet_phys_col(&ps, ci))
+							}
+						}
 					}
 				}
 			}
@@ -176,29 +363,40 @@ estimate_document_footprint :: proc "contextless" (wb: ^Parsed_Workbook, sopts: 
 		return 1, 0
 	}
 	ps := &wb.sheets[0]
+	has_facts := len(ps.formulas) > 0 || len(ps.comments) > 0 || len(ps.merges) > 0
 	if sopts.no_header {
 		total_nodes = 1
-		for r in ps.rows {
+		start := sheet_no_header_start(ps, sopts.header_row)
+		for r in ps.rows[start:] {
 			total_nodes += 1 + u64(r.cell_n)
 			rcells := ps.cells[r.cell_lo:][:r.cell_n]
-			for c in rcells {
+			for c, ci in rcells {
 				total_slab += cell_slab_bytes(c)
+				if has_facts {
+					total_slab += cell_facts_slab_bytes(ps, r.row_num, sheet_phys_col(ps, ci))
+				}
 			}
 		}
 		return total_nodes, total_slab
 	}
-	if len(ps.rows) <= 1 {
+	hdr_idx, data_start, virtual := sheet_data_rows(ps, sopts.header_row)
+	if data_start >= len(ps.rows) {
 		return 1, 0
 	}
-	nrows := u64(len(ps.rows) - 1)
-	ncols := u64(ps.max_cols)
-	total_nodes = 1 + nrows * (1 + ncols)
-	total_slab = sheet_header_slab_bytes(wb, ps)
-	for r in ps.rows[1:] {
+	ncols := sheet_effective_width(ps, hdr_idx)
+	nrows := u64(len(ps.rows) - data_start)
+	total_nodes = 1 + nrows * (1 + u64(ncols))
+	total_slab = sheet_header_slab_bytes(wb, ps, hdr_idx, virtual, ncols)
+	for r in ps.rows[data_start:] {
 		rcells := ps.cells[r.cell_lo:][:r.cell_n]
-		limit := min(len(rcells), ps.max_cols)
+		limit := min(len(rcells), ncols)
 		for ci in 0 ..< limit {
 			total_slab += cell_slab_bytes(rcells[ci])
+		}
+		if has_facts {
+			for ci in 0 ..< ncols {
+				total_slab += cell_facts_slab_bytes(ps, r.row_num, sheet_phys_col(ps, ci))
+			}
 		}
 	}
 	return total_nodes, total_slab
@@ -238,9 +436,14 @@ validate_workbook_constraints :: proc(
 		}
 		if !sopts.no_header {
 			for &ps in wb.sheets {
-				check_sheet_dup_headers(wb, &ps, &steps, step_limit, allocator) or_return
+				check_sheet_dup_headers(wb, &ps, sopts.header_row, &steps, step_limit, allocator) or_return
 			}
 		}
+	}
+
+	// Sort/dedupe per-sheet facts before exact footprint estimation.
+	for &ps in wb.sheets {
+		sort_sheet_facts(&ps)
 	}
 
 	// Check node-count and slab memory budgets.
@@ -278,9 +481,8 @@ validate :: proc(src: []u8, spec := Spec.Xlsx, opts := Options{}, allocator := c
 	return err
 }
 
-// Builds a `tape.Document` from an XLSX or ODS workbook.
-@(require_results)
-build :: proc(src: []u8, spec := Spec.Xlsx, opts := Options{}, allocator := context.allocator) -> (doc: tape.Document, err: tape.Error) {
+@(private, require_results)
+build_internal :: proc(src: []u8, spec := Spec.Xlsx, opts := Options{}, allocator := context.allocator, attach_map := true) -> (doc: tape.Document, err: tape.Error) {
 	if spec > max(Spec) { return {}, tape.Bad_Option{"spec"} }
 	f := &FORMATS[spec]
 	if e := tape.options_refused(f, opts); e != nil { return {}, e }
@@ -291,7 +493,13 @@ build :: proc(src: []u8, spec := Spec.Xlsx, opts := Options{}, allocator := cont
 	defer workbook_destroy(&wb)
 
 	parse_workbook(src, spec, opts, &wb, allocator) or_return
-	return build_from_workbook(&wb, f, opts, allocator)
+	return build_from_workbook(&wb, f, opts, src if attach_map else nil, allocator)
+}
+
+// Builds a `tape.Document` from an XLSX or ODS workbook.
+@(require_results)
+build :: proc(src: []u8, spec := Spec.Xlsx, opts := Options{}, allocator := context.allocator) -> (doc: tape.Document, err: tape.Error) {
+	return build_internal(src, spec, opts, allocator, attach_map = true)
 }
 
 // Demand-driven scan returning a `tape.Document` with `Partial` answers.
@@ -342,7 +550,7 @@ find :: proc(
 	if !tape.path_dups(f, opts) { return {}, tape.Bad_Option{"dups"} }
 	if opts.pieces != nil { return {}, tape.Bad_Option{"pieces"} }
 
-	doc := build(src, spec, opts, allocator) or_return
+	doc := build_internal(src, spec, opts, allocator, attach_map = false) or_return
 	defer tape.destroy(&doc)
 
 	if len(path) == 0 {

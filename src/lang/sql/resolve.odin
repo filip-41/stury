@@ -169,17 +169,7 @@ resolve_table_ref :: proc(a: ^Analyzer, tbl: ^Table_Ref, ctes: []Cte, is_join: b
 		tbl.cte_idx = -1
 		return
 	}
-	if !a.opts.permissive || a.opts.strict_from {
-		a_fail(a, .Semantic, tbl.offset, "unknown table in FROM/JOIN (use _ or input for the input document, or --with for auxiliary tables)")
-		return
-	}
-	if is_join {
-		tbl.source = .Aux
-		tbl.cte_idx = -1
-		return
-	}
-	tbl.source = .Main
-	tbl.cte_idx = -1
+	a_fail(a, .Semantic, tbl.offset, "unknown table in FROM/JOIN (use _ or input for the input document, or --with for auxiliary tables)")
 }
 
 @(private)
@@ -454,7 +444,7 @@ analyze_and_plan :: proc(prog: ^Program, opts: Compile_Options) -> Compile_Error
 		prog.referenced_vars = rv_slice
 	}
 
-	prog.strict_from = !opts.permissive || opts.strict_from
+	// Unknown tables always fail; `permissive` only relaxes missing columns to NULL.
 	prog.permissive = opts.permissive
 	classify_program(prog)
 	if berr := build_plans(prog); berr != nil {

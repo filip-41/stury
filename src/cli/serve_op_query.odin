@@ -113,6 +113,10 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 				serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
 				return
 			}
+			if dv == .All {
+				serve_write_error(w, id_raw, "INVALID_REQUEST", `"dups": "all" is not supported in query mode (duplicates would be lost)`, alloc = alloc)
+				return
+			}
 			dups = dv
 		}
 	}
@@ -293,6 +297,10 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		return
 	}
 
+	// Query-output amplification cap from the request input size (`data`/`file`
+	// bytes in `raw_data`) and the effective per-request budget, mirroring the CLI.
+	out_limit, out_from_mem := query_output_limit_for(eff_budget.memory, u64(len(raw_data)))
+
 	em_state := Serve_Query_Emit{
 		w          = w,
 		id_raw     = id_raw,
@@ -305,6 +313,8 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		bguard     = &bguard,
 		item_sb    = strings.builder_make(0, 256 if stream else 0, alloc),
 		alloc      = alloc,
+		output_limit    = out_limit,
+		output_from_mem = out_from_mem,
 	}
 	em_state.items_buf.allocator = balloc
 	defer {
@@ -398,6 +408,10 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	if em_state.write_failed {
 		return
 	}
+	if em_state.output_exceeded {
+		serve_write_error(w, id_raw, "BUDGET_EXCEEDED", query_output_cap_msg(em_state.output_from_mem), alloc = alloc)
+		return
+	}
 	if em_state.fmt_err_msg != "" {
 		serve_write_error(w, id_raw, "RUNTIME_ERROR", em_state.fmt_err_msg, alloc = alloc)
 		return
@@ -412,7 +426,7 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		return
 	}
 	cancelled := sync.atomic_load(&srv.cancel) != 0 || (req_cancel != nil && sync.atomic_load(req_cancel) != 0)
-	if qerr != .None && !(qerr == .Stopped && !cancelled && !em_state.write_failed && !em_state.oom) {
+	if qerr != .None && !(qerr == .Stopped && !cancelled) {
 		switch qerr {
 		case .Exceeded:
 			serve_write_error(w, id_raw, "BUDGET_EXCEEDED", err_text if err_text != "" else "execution budget exceeded", alloc = alloc)
@@ -479,11 +493,13 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	defer tape.destroy_document(&out_doc)
 
 	target_node := tape.Node_Index(1) if em_state.count == 1 else tape.ROOT
-	rendered := make([dynamic]u8, 0, 256, balloc)
+	rendered := make([dynamic]u8, 0, 256 if eff_budget.memory == 0 else 0, balloc)
 	defer delete(rendered)
+	cap_w := Cap_Writer{dst = dyn_bytes_writer(&rendered), limit = em_state.output_limit, armed = em_state.output_limit > 0}
+	out_w := cap_writer(&cap_w)
 	werr: engine.Write_Error
 	if to_render != .None {
-		werr = write_doc_render_to(dyn_bytes_writer(&rendered), &out_doc, to_render, {node = target_node}, balloc)
+		werr = write_doc_render_to(out_w, &out_doc, to_render, {node = target_node}, balloc)
 	} else {
 		te, _ := engine.entry_of_spec(to_spec)
 		no_indent := to_framing == .Lines || te.family == .Toml || te.family == .Dotenv || te.family == .Ini || te.family == .Dsv
@@ -492,7 +508,11 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 			node    = target_node,
 			framing = write_framing_of(to_framing),
 		}
-		_, werr = engine.write_to(dyn_bytes_writer(&rendered), &out_doc, to_spec, wopts, balloc)
+		_, werr = engine.write_to(out_w, &out_doc, to_spec, wopts, balloc)
+	}
+	if cap_w.exceeded {
+		serve_write_error(w, id_raw, "BUDGET_EXCEEDED", query_output_cap_msg(em_state.output_from_mem), alloc = alloc)
+		return
 	}
 	if werr != nil || sync.atomic_load(&bguard.exceeded) != 0 {
 		if sync.atomic_load(&bguard.exceeded) != 0 {

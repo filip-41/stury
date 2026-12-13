@@ -380,7 +380,7 @@ cli_parquet_arrow_streaming_write_and_record_roundtrip :: proc(t: ^testing.T) {
 		testing.expect_value(t, r_sqlm_strict.code, 5)
 		testing.expect(t, strings.contains(r_sqlm_strict.stderr, "unknown column: missing"), r_sqlm_strict.stderr)
 
-		r_sqlm := invoke({"-c", "--sql", "--permissive", "SELECT city, missing FROM _", pq_f}); defer run_out_destroy(&r_sqlm)
+		r_sqlm := invoke({"-c", "--sql", "--null-missing-columns", "SELECT city, missing FROM _", pq_f}); defer run_out_destroy(&r_sqlm)
 		testing.expectf(t, r_sqlm.code == 0, "parquet sql absent col failed: %s", r_sqlm.stderr)
 		testing.expect_value(t, r_sqlm.stdout, "{\"city\":\"Prague\",\"missing\":null}\n{\"city\":\"Oslo\",\"missing\":null}\n{\"city\":\"Rome\",\"missing\":null}\n")
 	}
@@ -424,7 +424,7 @@ cli_parquet_arrow_streaming_write_and_record_roundtrip :: proc(t: ^testing.T) {
 		testing.expect_value(t, r_sqlm_strict.code, 5)
 		testing.expect(t, strings.contains(r_sqlm_strict.stderr, "unknown column: missing"), r_sqlm_strict.stderr)
 
-		r_sqlm := invoke({"-c", "--sql", "--permissive", "SELECT city, missing FROM _", af}); defer run_out_destroy(&r_sqlm)
+		r_sqlm := invoke({"-c", "--sql", "--null-missing-columns", "SELECT city, missing FROM _", af}); defer run_out_destroy(&r_sqlm)
 		testing.expectf(t, r_sqlm.code == 0, "%s sql absent col failed: %s", target.fmt_name, r_sqlm.stderr)
 		testing.expect_value(t, r_sqlm.stdout, "{\"city\":\"Prague\",\"missing\":null}\n{\"city\":\"Oslo\",\"missing\":null}\n{\"city\":\"Rome\",\"missing\":null}\n")
 	}
@@ -564,5 +564,174 @@ cli_parquet_arrow_nonfinite_and_binary_bytes_roundtrip :: proc(t: ^testing.T) {
 		rjs := invoke({"--from", target, "-c", ".bin"}, transmute([]u8)rw.stdout); defer run_out_destroy(&rjs)
 		testing.expect_value(t, rjs.code, 0)
 		testing.expect_value(t, rjs.stdout, "\"3q2+7wD/\"\n")
+	}
+}
+
+@(test)
+cli_sql_parquet_fused_agg :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	src := `[
+		{"service":"api","status":200,"latency_ms":10,"code":"aa"},
+		{"service":"web","status":500,"latency_ms":20,"code":"bb"},
+		{"service":"api","status":503,"latency_ms":30,"code":"aa"},
+		{"service":"web","status":404,"latency_ms":40,"code":"cc"},
+		{"service":"api","status":500,"latency_ms":50,"code":"bb"}
+	]`
+	json_f := write_tmp_file(t, dir, "agg.json", transmute([]u8)src); defer delete(json_f)
+	rpq := invoke({"fmt", "--from", "json", "--to", "parquet", json_f}); defer run_out_destroy(&rpq)
+	testing.expect_value(t, rpq.code, 0)
+	pq_f := write_tmp_file(t, dir, "agg.parquet", transmute([]u8)rpq.stdout); defer delete(pq_f)
+
+	run_q :: proc(t: ^testing.T, pq_f: string, threads: bool, q: string, want: string) {
+		args := make([dynamic]string, 0, 9)
+		defer delete(args)
+		if threads {
+			append(&args, "--threads", "1")
+		}
+		append(&args, "--from", "parquet", "--sql", "-c", q, pq_f)
+		r := invoke(args[:]); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, want)
+	}
+
+	for threads in ([2]bool{false, true}) {
+		run_q(t, pq_f, threads, "SELECT service, COUNT(*) AS n, SUM(latency_ms) AS t FROM _ GROUP BY service ORDER BY service",
+			"{\"service\":\"api\",\"n\":3,\"t\":90}\n{\"service\":\"web\",\"n\":2,\"t\":60}\n")
+		run_q(t, pq_f, threads, "SELECT service, COUNT(*) AS n FROM _ WHERE status >= 500 GROUP BY service ORDER BY service",
+			"{\"service\":\"api\",\"n\":2}\n{\"service\":\"web\",\"n\":1}\n")
+		run_q(t, pq_f, threads, "SELECT service, MIN(code) AS lo, MAX(code) AS hi FROM _ GROUP BY service ORDER BY service",
+			"{\"service\":\"api\",\"lo\":\"aa\",\"hi\":\"bb\"}\n{\"service\":\"web\",\"lo\":\"bb\",\"hi\":\"cc\"}\n")
+	}
+
+	// Strict missing-column WHERE must still error (fused path falls back).
+	r4 := invoke({"--from", "parquet", "--sql", "-c", "SELECT service, COUNT(*) AS n FROM _ WHERE nosuchcol >= 500 GROUP BY service", pq_f}); defer run_out_destroy(&r4)
+	testing.expect_value(t, r4.code, 5)
+	testing.expect(t, strings.contains(r4.stderr, "unknown column: nosuchcol"), r4.stderr)
+}
+
+// Fused-vs-generic parity: the same SQL over the JSON source (generic
+// per-row path) and over the Parquet conversion (fused column-batch path,
+// serial and parallel) must produce byte-identical output. Covers grouped
+// COUNT/SUM/AVG/MIN/MAX, COUNT(*) with WHERE only, NULL/absent group keys
+// and values, duplicate keys, wide u64 aggregates, and --threads 1/4.
+@(test)
+cli_sql_parquet_fused_agg_parity :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// 8 rows: duplicate "a"/"b" keys, a null cat, an absent cat, a null v,
+	// an absent v, and wide u64 values (> i64 max) in `big`.
+	src := `[
+		{"cat":"a","v":10,"big":9223372036854775808,"code":"m"},
+		{"cat":"b","v":20,"big":18446744073709551615,"code":"a"},
+		{"cat":"a","v":30,"big":5,"code":"z"},
+		{"cat":null,"v":40,"big":7,"code":"q"},
+		{"v":50,"big":9,"code":"p"},
+		{"cat":"b","v":null,"big":11,"code":"b"},
+		{"cat":"a","big":13,"code":"c"},
+		{"cat":"b","v":60.5,"big":15,"code":"d"}
+	]`
+	json_f := write_tmp_file(t, dir, "parity.json", transmute([]u8)src); defer delete(json_f)
+	rpq := invoke({"fmt", "--from", "json", "--to", "parquet", json_f}); defer run_out_destroy(&rpq)
+	testing.expect_value(t, rpq.code, 0)
+	pq_f := write_tmp_file(t, dir, "parity.parquet", transmute([]u8)rpq.stdout); defer delete(pq_f)
+
+	run_sql :: proc(t: ^testing.T, from: string, path: string, threads: string, q: string) -> string {
+		args := make([dynamic]string, 0, 10)
+		defer delete(args)
+		// Absent JSON fields are strict errors by default; parquet columns
+		// materialize them as NULL, so opt the generic lane into the same
+		// missing-as-NULL semantics for a like-for-like comparison.
+		append(&args, "--threads", threads, "--null-missing-columns", "--from", from, "--sql", "-c", q, path)
+		r := invoke(args[:]); defer run_out_destroy(&r)
+		testing.expectf(t, r.code == 0, "from=%s threads=%s q=%s stderr=%s", from, threads, q, r.stderr)
+		out := make([]u8, len(r.stdout))
+		copy(out, transmute([]u8)r.stdout)
+		return string(out)
+	}
+
+	queries := [?]string{
+		"SELECT cat, COUNT(*) AS n, COUNT(v) AS nv, SUM(v) AS s, AVG(v) AS a, MIN(v) AS lo, MAX(v) AS hi FROM _ GROUP BY cat ORDER BY cat",
+		"SELECT cat, COUNT(big) AS n, MIN(big) AS lo, MAX(big) AS hi, SUM(big) AS s FROM _ GROUP BY cat ORDER BY cat",
+		"SELECT cat, MIN(code) AS lo, MAX(code) AS hi FROM _ GROUP BY cat ORDER BY cat",
+		"SELECT COUNT(*) AS n FROM _ WHERE v > 15",
+		"SELECT cat, COUNT(*) AS n FROM _ WHERE v >= 20 GROUP BY cat ORDER BY cat",
+		"SELECT COUNT(*) AS n, SUM(v) AS s FROM _",
+	}
+	for q in queries {
+		want := run_sql(t, "json", json_f, "1", q); defer delete(transmute([]u8)want)
+		for th in ([?]string{"1", "4"}) {
+			got := run_sql(t, "parquet", pq_f, th, q); defer delete(transmute([]u8)got)
+			testing.expectf(t, got == want, "fused parity threads=%s q=%s\n got=%s\nwant=%s", th, q, got, want)
+		}
+	}
+
+	// --explain-analyze on the fused lane reports scan accounting
+	// (records_scanned covers all 8 source rows even though no per-row
+	// documents were built).
+	ra := invoke({"--threads", "1", "--explain-analyze", "--null-missing-columns", "--from", "parquet", "--sql", "-c", queries[0], pq_f}); defer run_out_destroy(&ra)
+	testing.expect_value(t, ra.code, 0)
+	testing.expectf(t, strings.contains(ra.stderr, "records_scanned=8"), "explain-analyze stderr=%s", ra.stderr)
+}
+
+// fmt columnar shapes beyond plain NDJSON: tabular CSV with --infer,
+// RFC 7464 Seq framing, --range refusal parity, and empty-input errors.
+// (The streamed-to-file lane shares the prescan writers covered by the
+// parquet/arrow unit parity tests; these pin the CLI shapes and errors.)
+@(test)
+cli_fmt_columnar_csv_seq_range_empty :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	readback :: proc(t: ^testing.T, dir: string, to: string, blob: []u8) -> string {
+		name := "shape.parquet" if to == "parquet" else "shape.arrow"
+		f := write_tmp_file(t, dir, name, blob); defer delete(f)
+		r := invoke({"--from", to, "-c", ".", f}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		out := make([]u8, len(r.stdout))
+		copy(out, transmute([]u8)r.stdout)
+		return string(out)
+	}
+
+	csv_src := "a,b\n1,x\n2,y\n"
+	csv_f := write_tmp_file(t, dir, "t.csv", transmute([]u8)csv_src); defer delete(csv_f)
+	for to in ([?]string{"parquet", "arrow"}) {
+		r := invoke({"fmt", "--from", "csv", "--infer", "--to", to, csv_f}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		got := readback(t, dir, to, transmute([]u8)r.stdout); defer delete(transmute([]u8)got)
+		testing.expectf(t, got == "{\"a\":1,\"b\":\"x\"}\n{\"a\":2,\"b\":\"y\"}\n", "%s csv readback=%s", to, got)
+	}
+
+	seq_src := "\x1e{\"a\":1}\n\x1e{\"a\":2}\n"
+	seq_f := write_tmp_file(t, dir, "t.seq", transmute([]u8)seq_src); defer delete(seq_f)
+	for to in ([?]string{"parquet", "arrow"}) {
+		r := invoke({"fmt", "--from", "json-seq", "--to", to, seq_f}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		got := readback(t, dir, to, transmute([]u8)r.stdout); defer delete(transmute([]u8)got)
+		testing.expectf(t, got == "{\"a\":1}\n{\"a\":2}\n", "%s seq readback=%s", to, got)
+	}
+
+	nd_src := "{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n"
+	nd_f := write_tmp_file(t, dir, "r.ndjson", transmute([]u8)nd_src); defer delete(nd_f)
+	for to in ([?]string{"parquet", "arrow"}) {
+		r := invoke({"fmt", "--from", "ndjson", "--to", to, "--range", "1:1-2:8", nd_f}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 2)
+		testing.expect(t, strings.contains(r.stderr, "--range cannot be combined"), r.stderr)
+	}
+
+	empty_src := ""
+	empty_arr := "[]"
+	header_src := "a,b\n"
+	empty_nd := write_tmp_file(t, dir, "empty.ndjson", transmute([]u8)empty_src); defer delete(empty_nd)
+	empty_json := write_tmp_file(t, dir, "empty.json", transmute([]u8)empty_arr); defer delete(empty_json)
+	header_csv := write_tmp_file(t, dir, "header.csv", transmute([]u8)header_src); defer delete(header_csv)
+	for path in ([?]string{empty_nd, empty_json, header_csv}) {
+		for to in ([?]string{"parquet", "arrow"}) {
+			r := invoke({"fmt", "--to", to, path}); defer run_out_destroy(&r)
+			testing.expect_value(t, r.code, 5)
+			testing.expectf(t, strings.contains(r.stderr, "requires at least one column"), "%s to %s stderr=%s", path, to, r.stderr)
+		}
 	}
 }

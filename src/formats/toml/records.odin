@@ -171,7 +171,7 @@ members_open :: proc(r: ^Records, $S: Spec) -> bool {
 		return false
 	}
 	r.held = p
-	if !parser_init(p, r.src, S == .Toml_1_1, tape.read_depth(r.opts), 0, tree_allocator) {
+	if !parser_init(p, r.src, S == .Toml_1_1, tape.read_depth(r.opts), u64(r.opts.budget.nodes), 0, tree_allocator) {
 		r.err, r.at = hook.memory_budget_error(&r.tree_budget, runtime.Allocator_Error.Out_Of_Memory), .Done
 		return false
 	}

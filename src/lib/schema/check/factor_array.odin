@@ -204,11 +204,10 @@ factored_arr_open :: proc(h: ^Checker, fo: ^Factored_Open) -> bool {
 	f := fo.factor
 	fa := f.arr
 	needs_state := len(fa.contains) > 0 || f.uneval_false || len(f.closings) > 0
-	if fa.need_unique && !h.arr_uniq_in_use {
-		h.arr_uniq_in_use = true
+	if fa.need_unique && !arr_uniq_active(h) {
 		fo.using_inline_uniq = true
 		runtime.mem_zero(&h.arr_uniq_slots[0], size_of(h.arr_uniq_slots))
-		h.arr_uniq_n = 0
+		h.arr_uniq_n = ARR_UNIQ_IN_USE
 		return !needs_state || ensure_arr_state(h, fo) != nil
 	}
 	return !(needs_state || fa.need_unique) || ensure_arr_state(h, fo) != nil
@@ -274,7 +273,7 @@ spill_inline_unique :: proc(h: ^Checker, fo: ^Factored_Open) -> ^Arr_Open_State 
 	if st == nil || st.spilled_uniq { return st }
 	st.spilled_uniq = true
 	if fo.using_inline_uniq {
-		for i in 0 ..< int(h.arr_uniq_n) {
+		for i in 0 ..< int(h.arr_uniq_n & ~ARR_UNIQ_IN_USE) {
 			s := h.arr_uniq_strs[i]
 			hv, herr := rules.value_hash(rules.Value(s), h.dups, h.scratch)
 			if herr != nil {
@@ -285,7 +284,8 @@ spill_inline_unique :: proc(h: ^Checker, fo: ^Factored_Open) -> ^Arr_Open_State 
 			tok := tape.Token{lo = lo, n = u32(len(s)), kind = .String, role = .Value, spelling = h.arr_uniq_spells[i]}
 			if !uniq_bucket_add(h, st, hv, {is_scalar = true, tok = tok}) { return nil }
 		}
-		h.arr_uniq_in_use, fo.using_inline_uniq = false, false
+		h.arr_uniq_n &= ~ARR_UNIQ_IN_USE
+		fo.using_inline_uniq = false
 	}
 	return st
 }
@@ -341,13 +341,13 @@ uniq_bucket_check :: proc(h: ^Checker, st: ^Arr_Open_State, val: rules.Value) ->
 
 @(private = "file")
 check_arr_unique_scalar :: proc(h: ^Checker, fo: ^Factored_Open, t: tape.Token) -> bool #no_bounds_check {
-	if fo.using_inline_uniq && (t.kind == .String && (t.spelling & tape.SPELLING_DECODE == 0)) && int(h.arr_uniq_n) < INLINE_UNIQUE_STRINGS {
+	if fo.using_inline_uniq && (t.kind == .String && (t.spelling & tape.SPELLING_DECODE == 0)) && int(h.arr_uniq_n & ~ARR_UNIQ_IN_USE) < INLINE_UNIQUE_STRINGS {
 		s := string(h.src[t.lo:][:t.n])
 		hv := member_hash(s) & (INLINE_UNIQUE_SLOTS - 1)
 		for {
 			slot := h.arr_uniq_slots[hv]
 			if slot == 0 {
-				idx := h.arr_uniq_n
+				idx := h.arr_uniq_n & ~ARR_UNIQ_IN_USE
 				h.arr_uniq_slots[hv] = idx + 1
 				h.arr_uniq_spells[idx] = t.spelling
 				h.arr_uniq_strs[idx] = s

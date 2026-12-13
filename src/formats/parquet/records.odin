@@ -520,7 +520,7 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 			r.row_in_rg = 0
 			continue
 		}
-		if r.row_in_rg == 0 && n_preds > 0 && !resolved_rg_may_match(rg, &r.tree, active_preds) {
+		if r.row_in_rg == 0 && n_preds > 0 && !resolved_rg_may_match(rg, &r.tree, active_preds, .Invalid_Utf8 in r.opts.tolerate) {
 			r.bytes_pruned += u64(max(rg.total_compressed_size, 0))
 			r.rg_idx += 1
 			continue
@@ -535,7 +535,7 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 			matched := true
 			if r.tree.is_flat {
 				for rp in active_preds {
-					if !row_cell_matches_pred(r.cur_slab, r.cur_flat_cols[rp.col_idx][r.row_in_rg], rp.pred) {
+					if !tape.col_cell_matches_pred(r.cur_slab, r.cur_flat_cols[rp.col_idx][r.row_in_rg], rp.pred, number_value) {
 						matched = false
 						break
 					}
@@ -543,7 +543,7 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 			} else {
 				for rp in active_preds {
 					ls := &r.cur_streams[rp.leaf_idx]
-					if ls.cursor >= len(ls.vals) || !row_cell_matches_pred(r.cur_slab, ls.vals[ls.cursor], rp.pred) {
+					if ls.cursor >= len(ls.vals) || !tape.col_cell_matches_pred(r.cur_slab, ls.vals[ls.cursor], rp.pred, number_value) {
 						matched = false
 						break
 					}

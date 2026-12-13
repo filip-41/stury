@@ -73,6 +73,69 @@ json_objects_write_as_xml :: proc(t: ^testing.T) {
 }
 
 @(test)
+json_attribute_and_text_members_write_as_xml :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	Case :: struct {
+		json, xml: string,
+	}
+	cases := [?]Case{
+		{`{"a":{"@id":"1","b":"x","#text":"t"}}`, `<a id="1"><b>x</b>t</a>`},
+		{`{"a":{"@id":"1","#text":"t"}}`, `<a id="1">t</a>`},
+		{`{"a":{"@id":"1"}}`, `<a id="1"/>`},
+		{`{"a":{"@n":42,"@b":true,"@z":null}}`, `<a n="42" b="true" z=""/>`},
+		{`{"a":{"@x":"a&b<c\"d"}}`, `<a x="a&amp;b&lt;c&quot;d"/>`},
+		{`{"a":{"@id":"1","b":[1,2]}}`, `<a id="1"><b>1</b><b>2</b></a>`},
+	}
+	for c, k in cases {
+		doc, jerr := json.build(transmute([]u8)c.json)
+		defer json.destroy(&doc)
+		testing.expectf(t, jerr == nil, "%d build: %v", k, jerr)
+		text, _, err := xml.write(&doc)
+		defer delete(text)
+		testing.expectf(t, err == nil && string(text) == c.xml, "%d: %v\n%s", k, err, text)
+		testing.expectf(t, xml.validate(text) == nil, "%d: %s", k, text)
+	}
+
+	for bad in ([?]string{
+		`{"a":{"@1bad":"x"}}`,
+		`{"a":{"@x":{"b":1}}}`,
+		`{"a":{"@x":[1]}}`,
+	}) {
+		doc, jerr := json.build(transmute([]u8)bad)
+		defer json.destroy(&doc)
+		testing.expectf(t, jerr == nil, "build %q: %v", bad, jerr)
+		_, _, err := xml.write(&doc)
+		ref, ok := err.(write.Refused)
+		testing.expectf(t, ok && ref.why == .No_Spelling, "%q: %v", bad, err)
+	}
+
+	// `--root` carries `@` members as attributes on the synthetic wrapper.
+	root_doc, rerr := json.build(transmute([]u8)string(`{"@id":"1","b":"x"}`))
+	defer json.destroy(&root_doc)
+	testing.expect_value(t, rerr, nil)
+	root_out, _, root_werr := xml.write(&root_doc, .Xml, {format = tape.Xml_Options{root = "wrap"}})
+	defer delete(root_out)
+	testing.expectf(t, root_werr == nil && string(root_out) == `<wrap id="1"><b>x</b></wrap>`, "root: %v %s", root_werr, root_out)
+}
+
+@(test)
+plain_json_mixed_content_refuses_unless_allowed :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	doc, jerr := json.build(transmute([]u8)string(`{"a":{"#text":["before "," after"],"b":"x"}}`))
+	defer json.destroy(&doc)
+	testing.expect_value(t, jerr, nil)
+
+	_, _, err := xml.write(&doc)
+	ref, ok := err.(write.Refused)
+	testing.expectf(t, ok && ref.why == .No_Spelling, "expected mixed-content refusal, got %v", err)
+
+	out, _, werr := xml.write(&doc, .Xml, {format = tape.Xml_Options{allow_mixed = true}})
+	defer delete(out)
+	testing.expectf(t, werr == nil && string(out) == `<a>before  after<b>x</b></a>`, "allow: %v %s", werr, out)
+	testing.expect_value(t, xml.validate(out), nil)
+}
+
+@(test)
 values_with_no_element_are_refused :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	for src in ([?]string{`{"a":[]}`, `{"a":[[1]]}`, `{"a":1,"b":2}`, `[1]`, `{"a b":1}`, `{"1a":1}`, `{"a":"\u0001"}`, `{"a":[1],"#text":2}`, `{"a":{"b":{"#text":{"c":1}}}}`}) {

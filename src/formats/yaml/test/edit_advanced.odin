@@ -1220,3 +1220,40 @@ yaml_edit_ancestor_style_set_reset_and_validation :: proc(t: ^testing.T) {
 		testing.expect_value(t, yaml.validate(res.bytes), nil)
 	}
 }
+
+// AB-12/W0-5 audit guard: an end-of-line comment after several items on one flow line is not
+// one-item-per-line trivia, so lossless reorder refuses it without reflow; reflow rewrites
+// the container as a block sequence and the comment travels with its item (`v1`).
+@(test)
+yaml_flow_multiperline_eol_comment_reorder_audit :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	src := transmute([]u8)string("f: [v0, v1, # line0\n  v2, v3]\ntail: ok\n")
+	{
+		doc, berr := yaml.build(src)
+		testing.expect_value(t, berr, nil)
+		defer yaml.destroy(&doc)
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc), nil)
+		defer yaml.edit_destroy(&ov)
+		fh, _ := edit.handle_for_base(&ov, base_at(&doc, "f"))
+		testing.expect_value(t, edit.reorder(&ov, fh, {3, 2, 1, 0}), nil)
+		_, cerr := yaml.commit(&ov, .Yaml_1_2, {reflow = false})
+		ref, is_ref := cerr.(edit.Refusal)
+		testing.expectf(t, is_ref && ref.kind == .Layout_Reflow_Needed, "flow eol comment refusal: %v", cerr)
+	}
+	{
+		doc, berr := yaml.build(src)
+		testing.expect_value(t, berr, nil)
+		defer yaml.destroy(&doc)
+		ov: yaml.Overlay
+		testing.expect_value(t, yaml.edit_init(&ov, &doc), nil)
+		defer yaml.edit_destroy(&ov)
+		fh, _ := edit.handle_for_base(&ov, base_at(&doc, "f"))
+		testing.expect_value(t, edit.reorder(&ov, fh, {3, 2, 1, 0}), nil)
+		res, cerr := yaml.commit(&ov, .Yaml_1_2, {reflow = true})
+		testing.expect_value(t, cerr, nil)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "f:\n  - v3\n  - v2\n  - v1 # line0\n  - v0\ntail: ok\n")
+	}
+}

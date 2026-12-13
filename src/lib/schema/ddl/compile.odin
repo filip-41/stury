@@ -19,6 +19,15 @@ Compile_Options :: struct {
 	strict_checks:    Maybe(bool),
 }
 
+// Table facts for the selected table, cloned from the description's
+// `rules.Sql_Table_Ext`, the one derivation of the key facts: in both
+// shapes `primary_key` is carried separately and `unique_columns` lists
+// only the non-primary UNIQUE groups (canonical column-name spellings;
+// groups naming an unknown column are dropped). An empty foreign-key
+// `ref_columns` is resolved against the referenced table's primary key
+// when that table is declared in the same DDL file; it stays empty when
+// the referenced table (or its key) is not in the file, and foreign-key
+// checking then skips that key.
 Table_Meta :: struct {
 	schema_name:       string,
 	table_name:        string,
@@ -410,8 +419,8 @@ compile_table_description :: proc(
 	add_node := c_scalar(&c, rules.Node{kinds = {}}) if c.strict_columns else rules.NONE
 	members_owned = false
 	obj_idx := c_add_object(&c, rules.Object{members = members, additional = add_node, keys = rules.NONE})
-	if c.oom {
-		return {}, oom_error(allocator)
+	if c_failed(&c) {
+		return {}, c_final_error(&c)
 	}
 
 	row_node := rules.Node{kinds = {.Object}, array = -1, object = obj_idx, title = c_keep(&c, tbl.name)}
@@ -424,6 +433,8 @@ compile_table_description :: proc(
 		}
 	}
 	row_idx := c_add_node(&c, row_node)
+	epk: []string
+	euniq: [][]string
 	if !c.oom {
 		if _, merr := map_insert(&d.names, row_idx, row_node.title); merr != nil {
 			c.oom = true
@@ -437,18 +448,23 @@ compile_table_description :: proc(
 				checks_out = cs
 			}
 		}
+		efks: []rules.Sql_Foreign_Key
+		epk, euniq, efks = ext_keys_and_fks(&c, members)
 		d.ext = rules.Sql_Table_Ext{
-			schema_name = c_keep(&c, tbl.schema_name),
-			table_name  = row_node.title,
-			checks      = checks_out,
+			schema_name    = c_keep(&c, tbl.schema_name),
+			table_name     = row_node.title,
+			checks         = checks_out,
+			primary_key    = epk,
+			unique_columns = euniq,
+			foreign_keys   = efks,
 		}
 	}
-	if c.oom {
-		return {}, oom_error(allocator)
+	if c_failed(&c) {
+		return {}, c_final_error(&c)
 	}
 
 	if opts.as_array {
-		keys_slice := build_array_keys(&c, members)
+		keys_slice := build_array_keys(&c, epk, euniq)
 		if c.oom {
 			return {}, oom_error(allocator)
 		}
@@ -470,70 +486,39 @@ compile_table_description :: proc(
 }
 
 @(private = "file")
-build_array_keys :: proc(c: ^Compiler, members: []rules.Member) -> []rules.Key_Constraint {
-	keys_dyn := make([dynamic]rules.Key_Constraint, c.scratch)
-	push_key :: proc(c: ^Compiler, out: ^[dynamic]rules.Key_Constraint, cols: []string, primary: bool) {
-		if c.oom || len(cols) == 0 {
-			return
-		}
-		if _, err := append(out, rules.Key_Constraint{members = cols, primary = primary}); err != nil {
-			delete(cols, c.allocator)
-			c.oom = true
-		}
-	}
-	for col, i in c.tbl.columns {
-		if col.primary_key || col.unique {
-			cols, cerr := make([]string, 1, c.allocator)
-			if cerr != nil || len(cols) < 1 {
-				c.oom = true
-				break
-			}
-			cols[0] = members[i].name
-			push_key(c, &keys_dyn, cols, col.primary_key)
-		}
-	}
-	for u in c.tbl.uniques {
-		if c.oom || len(u.columns) == 0 {
-			continue
-		}
-		cols, cerr := make([]string, len(u.columns), c.allocator)
-		if cerr != nil || len(cols) < len(u.columns) {
-			c.oom = true
-			break
-		}
-		all_valid := true
-		for name, k in u.columns {
-			ci := c_find_col(c, name)
-			if ci < 0 {
-				all_valid = false
-				break
-			}
-			cols[k] = members[ci].name
-		}
-		if !all_valid {
-			delete(cols, c.allocator)
-			continue
-		}
-		push_key(c, &keys_dyn, cols, u.primary)
-	}
-	keys_slice: []rules.Key_Constraint
-	if !c.oom && len(keys_dyn) > 0 {
-		ks, kerr := slice.clone(keys_dyn[:], c.allocator)
-		if kerr != nil || len(ks) < len(keys_dyn) {
-			delete(ks, c.allocator)
-			c.oom = true
-		} else {
-			keys_slice = ks
-		}
-	}
-	if c.oom {
-		for k in keys_dyn {
-			delete(k.members, c.allocator)
-		}
-		delete(keys_slice, c.allocator)
+build_array_keys :: proc(c: ^Compiler, pk: []string, uniq: [][]string) -> []rules.Key_Constraint {
+	n := (1 if len(pk) > 0 else 0) + len(uniq)
+	if n == 0 { return nil }
+	out, err := make([]rules.Key_Constraint, n, c.allocator)
+	if err != nil || len(out) < n {
+		delete(out, c.allocator)
+		c.oom = true
 		return nil
 	}
-	return keys_slice
+	at := 0
+	clone_group :: proc(c: ^Compiler, out: []rules.Key_Constraint, at: ^int, cols: []string, primary: bool) -> bool {
+		cl, cerr := slice.clone(cols, c.allocator)
+		if cerr != nil || len(cl) < len(cols) {
+			delete(cl, c.allocator)
+			c.oom = true
+			return false
+		}
+		out[at^] = {members = cl, primary = primary}
+		at^ += 1
+		return true
+	}
+	if len(pk) > 0 && !clone_group(c, out, &at, pk, true) {
+		delete(out, c.allocator)
+		return nil
+	}
+	for g in uniq {
+		if !clone_group(c, out, &at, g, false) {
+			for k in out[:at] { delete(k.members, c.allocator) }
+			delete(out, c.allocator)
+			return nil
+		}
+	}
+	return out
 }
 
 @(private)

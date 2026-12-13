@@ -266,7 +266,7 @@ edit_run_doc :: proc(
 			return parts, false, false, EXIT_RUNTIME
 		}
 	}
-	eopts := engine.Edit_Options{budget = o.budget, reflow = o.reflow, edit_anchors = o.edit_anchors, indent = 0 if o.compact else u8(max(o.indent, 0)), tab = o.tab && !o.compact}
+	eopts := engine.Edit_Options{budget = o.budget, reflow = o.reflow, edit_anchors = o.edit_anchors, overwrite_formulas = o.overwrite_formulas, indent = 0 if o.compact else u8(max(o.indent, 0)), tab = o.tab && !o.compact}
 	for v, i in outs {
 		vt := query.type_of(v)
 		last_falsy = (vt == .Null || vt == .False)
@@ -703,13 +703,14 @@ edit_one_file :: proc(
 	out_doc_count := 1
 
 	need_single_doc := false
-	if o.raw_input || e.tabular || o.slurp {
+	use_tabular_edit := e.tabular || (e.family == .Sheet && !o.sheet_in.all_sheets)
+	if o.raw_input || use_tabular_edit || o.slurp {
 		ed: []u8
 		hlt: bool
 		ec: int
 		if o.raw_input {
 			ed, hlt, ec = edit_raw_file(o, sh, worker, src, disp, stderr_w, any_out, last_falsy, alloc, ci_rep, file_idx = file_idx)
-		} else if e.tabular {
+		} else if use_tabular_edit {
 			ed, hlt, ec = edit_tabular_file(o, sh, worker, src, sp, ro, disp, stderr_w, any_out, last_falsy, alloc, ci_rep, file_idx = file_idx)
 		} else {
 			ed, hlt, ec = edit_slurp_records(o, sh, worker, src, sp, fr, ro, disp, stderr_w, any_out, last_falsy, alloc, ci_rep, &unshared, &in_doc_count, &out_doc_count, file_idx = file_idx)
@@ -1007,6 +1008,7 @@ edit_error_text :: proc(err: engine.Edit_Error, alloc: runtime.Allocator) -> str
 			}
 			return fmt.aprintf("%s (re-run with --reflow; unshares this path only)", e.detail, allocator = alloc)
 		}
+		if e.group == .Formula_Protected { return fmt.aprintf("%s (re-run with --overwrite-formulas)", e.detail, allocator = alloc) }
 		return strings.clone(e.detail if e.detail != "" else "edit refused", alloc)
 	case tape.Exceeded:
 		return fmt.aprintf("budget exceeded: %s", exceeded_message(e.kind), allocator = alloc)

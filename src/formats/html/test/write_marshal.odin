@@ -33,7 +33,7 @@ write_reads_back_as_written :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	cases := [?]Write_Case {
 		{src = "<!DOCTYPE html><title>T</title><!--c--><p id=a class=\"x y\">hello &amp; <b>bold</b> tail<p>two<br>", want = "<!DOCTYPE html><html><head><title>T</title><!--c--></head><body><p id=a class=\"x y\">hello &amp; <b>bold</b> tail</p><p>two<br></p></body></html>"},
-		{src = "<table><td>1<td>2</table><script>if (a<b) x()</script>", want = "<html><head></head><body><table><tbody><tr><td>1</td><td>2</td></tr></tbody></table><script>if (a<b) x()</script></body></html>"},
+		{src = "<table><td>1<td>2</table><script>if (a<b) x()</script>", want = "<!DOCTYPE html><html><head></head><body><table><tbody><tr><td>1</td><td>2</td></tr></tbody></table><script>if (a<b) x()</script></body></html>"},
 		{src = "<pre>\n\nx</pre><textarea>a&lt;b</textarea>", at = {"html", "body"}, want = "<pre>\n\nx</pre><textarea>a&lt;b</textarea>"},
 		{src = "<ul><li>a<li><b>b</b></ul>", at = {"html", "body"}, pretty = true, want = "<ul>\n  <li>a</li>\n  <li>\n    <b>b</b>\n  </li>\n</ul>"},
 		{src = "<r><!--n--><p k='1&amp;\"'>a&lt;b\u00A0c</p><img src='x'/><svg><circle r='1'/></svg></r>", xml = true, at = {"r"}, want = "<!--n--><p k=\"1&amp;&quot;\">a&lt;b&nbsp;c</p><img src=\"x\"><svg><circle r=\"1\"></circle></svg>"},
@@ -49,7 +49,7 @@ write_reads_back_as_written :: proc(t: ^testing.T) {
 		{src = "<a href=1><table><a href=2>x</table>", kind = .No_Spelling},
 		{src = "<plaintext>a</p>", kind = .No_Spelling},
 		{src = "x<!--", kind = .No_Spelling},
-		{src = "<table>text<tr><td>a</table>", want = "<html><head></head><body>text<table><tbody><tr><td>a</td></tr></tbody></table></body></html>"},
+		{src = "<table>text<tr><td>a</table>", want = "<!DOCTYPE html><html><head></head><body>text<table><tbody><tr><td>a</td></tr></tbody></table></body></html>"},
 	}
 	for c in cases {
 		doc: tape.Document
@@ -150,7 +150,7 @@ pretty_write_formats_and_round_trips_trailing_newline :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, nil)
 	written, _, werr := html.write(&doc, .Html, {indent = 2}, context.temp_allocator)
 	testing.expect_value(t, werr, nil)
-	testing.expect_value(t, string(written), "<html>\n  <head></head>\n  <body>\n    <div>\n      <p>1</p>\n      <!-- n -->\n    </div>\n    <pre><b>x</b><!-- z --></pre>\n  </body>\n</html>")
+	testing.expect_value(t, string(written), "<!DOCTYPE html>\n<html>\n  <head></head>\n  <body>\n    <div>\n      <p>1</p>\n      <!-- n -->\n    </div>\n    <pre><b>x</b><!-- z --></pre>\n  </body>\n</html>")
 
 	// Trailing `\n` after `</html>` preserves via `s.line_end` / `s.glued` and re-formats idempotently.
 	lined, lerr := html.build(transmute([]u8)string("<!DOCTYPE html><html><head></head><body><p>a</p>tail</body></html>\n"), .Html, {}, context.temp_allocator)
@@ -297,7 +297,7 @@ token_writer_and_refusals :: proc(t: ^testing.T) {
 	text, werr := html.writer_end(&w)
 	defer delete(text)
 	testing.expect_value(t, werr, nil)
-	testing.expect_value(t, string(text), "<ul>\n  <li>1</li>\n  <li>a&lt;b</li>\n  <li></li>\n</ul>")
+	testing.expect_value(t, string(text), "<!DOCTYPE html>\n<ul>\n  <li>1</li>\n  <li>a&lt;b</li>\n  <li></li>\n</ul>")
 
 	// Comments on grouped array runs and JSON empty-array refusal.
 	src := `{"r": {"ul": {"li": /* l */ [1, 2] // t` + "\n}}}"
@@ -1027,7 +1027,7 @@ html_xml_conversion_ascii_and_json_grouping :: proc(t: ^testing.T) {
 		htxt, _, werr := html.write(&hdoc, .Html, {ascii = true})
 		defer delete(htxt)
 		testing.expect_value(t, werr, nil)
-		testing.expect_value(t, string(htxt), `<html><head></head><body><p title="caf&#xe9;">x&#xe9;</p><svg viewBox="0 0 1 1"></svg></body></html>`)
+		testing.expect_value(t, string(htxt), `<!DOCTYPE html><html><head></head><body><p title="caf&#xe9;">x&#xe9;</p><svg viewBox="0 0 1 1"></svg></body></html>`)
 		for c in htxt {
 			testing.expect(t, c < 0x80)
 		}
@@ -1207,7 +1207,7 @@ stream_verify_pretty_sink_edges_and_refusals :: proc(t: ^testing.T) {
 		doc, berr := html.build(transmute([]u8)c.src, c.spec, {}, context.temp_allocator)
 		testing.expectf(t, berr == nil, "build %q: %v", c.src, berr)
 		if berr != nil { continue }
-		want_shape := markup_shape(&doc)
+		want_shape := markup_shape_no_doctype(&doc)
 		for opts in opt_sets {
 			buf_out, buf_drop, werr := html.write(&doc, c.spec, opts, context.temp_allocator)
 			testing.expectf(t, werr == nil, "write %q opts=%v: %v", c.src, opts, werr)
@@ -1223,7 +1223,7 @@ stream_verify_pretty_sink_edges_and_refusals :: proc(t: ^testing.T) {
 			rebuilt, rerr := html.build(buf_out, c.spec, {}, context.temp_allocator)
 			testing.expectf(t, rerr == nil, "rebuild %q opts=%v: %v", c.src, opts, rerr)
 			if rerr == nil {
-				testing.expectf(t, markup_shape(&rebuilt) == want_shape, "shape mismatch %q opts=%v:\n  out=%q\n  got=%s\n want=%s", c.src, opts, string(buf_out), markup_shape(&rebuilt), want_shape)
+				testing.expectf(t, markup_shape_no_doctype(&rebuilt) == want_shape, "shape mismatch %q opts=%v:\n  out=%q\n  got=%s\n want=%s", c.src, opts, string(buf_out), markup_shape_no_doctype(&rebuilt), want_shape)
 			}
 		}
 	}
@@ -1644,7 +1644,7 @@ random_html_write_pretty_and_sink_roundtrip :: proc(t: ^testing.T) {
 		doc, berr := html.build(src, .Html, {}, context.temp_allocator)
 		testing.expect_value(t, berr, nil)
 		if berr != nil { continue }
-		want := markup_shape(&doc)
+		want := markup_shape_no_doctype(&doc)
 		for opts in opt_sets {
 			out, dropped, werr := html.write(&doc, .Html, opts, context.temp_allocator)
 			testing.expectf(t, werr == nil, "round %d opts=%v err=%v src=%q", round, opts, werr, string(src))
@@ -1657,9 +1657,90 @@ random_html_write_pretty_and_sink_roundtrip :: proc(t: ^testing.T) {
 				rebuilt, rerr := html.build(out, .Html, {}, context.temp_allocator)
 				testing.expect_value(t, rerr, nil)
 				if rerr == nil {
-					testing.expectf(t, markup_shape(&rebuilt) == want, "round %d opts=%v shape mismatch\nsrc=%q\nout=%q", round, opts, string(src), string(out))
+					testing.expectf(t, markup_shape_no_doctype(&rebuilt) == want, "round %d opts=%v shape mismatch\nsrc=%q\nout=%q", round, opts, string(src), string(out))
 				}
 			}
 		}
+	}
+}
+
+@(test)
+write_full_document_doctype_and_materialized_attrs :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// A full document written as `.Html` carries a canonical doctype it did not parse with;
+	// the same document written as `.Fragment` does not gain one.
+	doc, err := html.build(transmute([]u8)string("<p>x</p>"), .Html, {}, context.temp_allocator)
+	testing.expect_value(t, err, nil)
+	full, _, werr := html.write(&doc, .Html, {}, context.temp_allocator)
+	testing.expect_value(t, werr, nil)
+	testing.expect_value(t, string(full), "<!DOCTYPE html><html><head></head><body><p>x</p></body></html>")
+	testing.expect_value(t, html.validate(full, .Html), nil)
+	frag, _, ferr := html.write(&doc, .Fragment, {}, context.temp_allocator)
+	testing.expect_value(t, ferr, nil)
+	testing.expect_value(t, string(frag), "<html><head></head><body><p>x</p></body></html>")
+
+	// Materialized `@attr` members (including attribute-only void siblings under one array)
+	// spell back with every attribute preserved and validate as a full document.
+	mdoc, merr := html.build(transmute([]u8)string(`<html><head><meta charset="utf-8"><meta name="x" content="y"></head><body><p class="a">1</p><img src="i.png"></body></html>`), .Html, {}, context.temp_allocator)
+	testing.expect_value(t, merr, nil)
+	testing.expect_value(t, write.materialize_attrs(&mdoc, context.temp_allocator), nil)
+	mout, _, mwerr := html.write(&mdoc, .Html, {indent = 2}, context.temp_allocator)
+	testing.expect_value(t, mwerr, nil)
+	testing.expect_value(t, string(mout), "<!DOCTYPE html>\n<html>\n  <head>\n    <meta charset=\"utf-8\">\n    <meta name=\"x\" content=\"y\">\n  </head>\n  <body>\n    <p class=\"a\">1</p>\n    <img src=\"i.png\">\n  </body>\n</html>")
+	testing.expect_value(t, html.validate(mout, .Html), nil)
+
+	// Fragment and non-`html` root documents written as `.Html` synthesize `<!DOCTYPE html>` without inserting `\n\n` after comments.
+	{
+		fdoc, ferr2 := html.build(transmute([]u8)string("<!-- lead --><p>x</p>"), .Fragment, {}, context.temp_allocator)
+		testing.expect_value(t, ferr2, nil)
+		fout, _, fwerr := html.write(&fdoc, .Html, {}, context.temp_allocator)
+		testing.expect_value(t, fwerr, nil)
+		testing.expect_value(t, string(fout), "<!DOCTYPE html><!-- lead --><p>x</p>")
+		testing.expect_value(t, html.validate(fout, .Html), nil)
+
+		jdoc, jerr := json.build(transmute([]u8)string(`{"p":"x"}`), .Json, {}, context.temp_allocator)
+		testing.expect_value(t, jerr, nil)
+		jout, _, jwerr := html.write(&jdoc, .Html, {}, context.temp_allocator)
+		testing.expect_value(t, jwerr, nil)
+		testing.expect_value(t, string(jout), "<!DOCTYPE html><p>x</p>")
+		testing.expect_value(t, html.validate(jout, .Html), nil)
+	}
+
+	// Tabular rows opened as child elements (`TABLES == true`) must not walk cells as alternating key/value pairs.
+	{
+		ddoc, derr := dsv.build(transmute([]u8)string("p\nhello\n"), .Csv, {}, context.temp_allocator)
+		testing.expect_value(t, derr, nil)
+		tab_ext := ddoc.ext.format.(tape.Tabular_Ext)
+		wsrc := strings.concatenate({string(ddoc.src), "div"}, context.temp_allocator)
+		wnodes := make([]tape.Node, 2 + len(ddoc.nodes), context.temp_allocator)
+		wnodes[0] = tape.Node{kind = .Object, role = .Value, n = u32(len(wnodes)), spelling = 1}
+		wnodes[1] = tape.Node{kind = .String, role = .Key, lo = u64(len(ddoc.src)), n = 3, spelling = tape.SPELLING_ASCII}
+		copy(wnodes[2:], ddoc.nodes)
+		wtables := make([]tape.Table, len(tab_ext.tables), context.temp_allocator)
+		copy(wtables, tab_ext.tables)
+		for &tb in wtables {
+			tb.node += 2
+			tb.first_row += 2
+		}
+		wext := tape.Doc_Ext{
+			format = tape.Tabular_Ext{
+				tables  = wtables,
+				keys    = tab_ext.keys,
+				slots   = tab_ext.slots,
+				dups    = tab_ext.dups,
+				options = tab_ext.options,
+			},
+		}
+		wdoc := tape.Document{
+			src    = transmute([]u8)wsrc,
+			nodes  = wnodes,
+			format = ddoc.format,
+			ext    = &wext,
+		}
+		wout, _, wwerr := html.write(&wdoc, .Fragment, {}, context.temp_allocator)
+		testing.expect_value(t, wwerr, nil)
+		testing.expect_value(t, string(wout), "<div><p>hello</p></div>")
 	}
 }

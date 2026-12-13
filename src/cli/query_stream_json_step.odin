@@ -101,6 +101,7 @@ json_streamer_next :: proc(
 	stderr_w: io.Writer,
 	osink: ^Out_Stream,
 ) -> (ev: query.Value, has: bool, fatal: bool) {
+	js.last_was_error = false
 	if js.eof { return query.ABSENT, false, false }
 	if !js.started {
 		js.started = true
@@ -447,6 +448,16 @@ json_streamer_next :: proc(
 				if ef { js.eof = true; return query.NULL, false, true }
 				if eh { return e, true, false }
 				continue
+			}
+			if hit_eof && len(js.stack) > 0 {
+				// A container cut at EOF has no complete final value. jq suppresses the pending leaf; emitting it
+				// fabricates a value that was never valid (e.g. `[1,2` -> `[[1],2]`, `{"a":1` -> `[["a"],1]`).
+				query.release(h, val)
+				js.eof = true
+				e, eh, ef := js_fail(js, h, "Unfinished JSON term", stderr_w, osink, true)
+				if ef { return query.NULL, false, true }
+				if eh { return e, true, false }
+				return query.ABSENT, false, false
 			}
 			if len(js.stack) > 0 && ended_ws {
 				// Inside a container, verify the next non-whitespace byte is a valid delimiter before emitting,

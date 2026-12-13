@@ -21,6 +21,14 @@ add_node :: proc(t: ^Table_Tree, parent: u32, part: ^Part, value: tape.Token, me
 			t.reclaim_len -= 1
 		}
 	}
+	when !VALIDATE {
+		if intrinsics.expect(t.max_nodes != 0, false) {
+			need := u64(2 if part != nil else 1)
+			if u64(len(t.nodes)) + u64(t.keyed) + need > t.max_nodes {
+				return NIL, .Too_Many_Nodes
+			}
+		}
+	}
 	id = u32(len(t.nodes))
 	if len(t.nodes) == cap(t.nodes) && !grow_nodes(t) {
 		return NIL, .No_Memory

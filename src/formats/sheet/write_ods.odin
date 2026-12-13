@@ -1,7 +1,6 @@
 package sheet
 
 import "base:runtime"
-import "core:strings"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
 
@@ -13,6 +12,7 @@ write_ods_zip :: proc(
 	doc: ^tape.Document,
 	sheets: []Write_Sheet,
 	no_header: bool,
+	dropped_date_tag: ^bool,
 	allocator: runtime.Allocator,
 ) -> Write_Error {
 	check_write_sheet_caps(sheets, no_header) or_return
@@ -38,7 +38,7 @@ write_ods_zip :: proc(
 		`office:version="1.2"><office:body><office:spreadsheet>`) or_return
 
 	for &ws in sheets {
-		ods_encode_table(&xml_buf, doc, &ws, no_header, &scratch, allocator) or_return
+		ods_encode_table(&xml_buf, doc, &ws, no_header, &scratch, dropped_date_tag, allocator) or_return
 	}
 	append_str(&xml_buf, `</office:spreadsheet></office:body></office:document-content>`) or_return
 
@@ -69,6 +69,7 @@ ods_encode_table :: proc(
 	ws: ^Write_Sheet,
 	no_header: bool,
 	scratch: ^[dynamic]u8,
+	dropped_date_tag: ^bool,
 	allocator: runtime.Allocator,
 ) -> Write_Error {
 	append_str(dst, `<table:table table:name="`) or_return
@@ -101,7 +102,7 @@ ods_encode_table :: proc(
 				if doc.nodes[vn].kind == .Null {
 					append_str(dst, `<table:table-cell/>`) or_return
 				} else {
-					ods_append_node_cell(dst, doc, vn, scratch) or_return
+					ods_append_node_cell(dst, doc, vn, scratch, dropped_date_tag) or_return
 				}
 			}
 			append_str(dst, `</table:table-row>`) or_return
@@ -130,7 +131,7 @@ ods_encode_table :: proc(
 				if vn == tape.NO_NODE || doc.nodes[vn].kind == .Null {
 					append_str(dst, `<table:table-cell/>`) or_return
 				} else {
-					ods_append_node_cell(dst, doc, vn, scratch) or_return
+					ods_append_node_cell(dst, doc, vn, scratch, dropped_date_tag) or_return
 				}
 			}
 			append_str(dst, `</table:table-row>`) or_return
@@ -150,7 +151,7 @@ ods_encode_table :: proc(
 				if doc.nodes[val_n].kind == .Null {
 					append_str(dst, `<table:table-cell/>`) or_return
 				} else {
-					ods_append_node_cell(dst, doc, val_n, scratch) or_return
+					ods_append_node_cell(dst, doc, val_n, scratch, dropped_date_tag) or_return
 				}
 			}
 			append_str(dst, `</table:table-row>`) or_return
@@ -161,7 +162,7 @@ ods_encode_table :: proc(
 	return nil
 }
 
-@(private = "file", require_results)
+@(private, require_results)
 ods_append_text_line :: proc(dst: ^[dynamic]u8, line: string) -> runtime.Allocator_Error {
 	n := len(line)
 	i := 0
@@ -206,19 +207,24 @@ ods_append_text_line :: proc(dst: ^[dynamic]u8, line: string) -> runtime.Allocat
 @(private = "file", require_results)
 ods_append_str_cell :: proc(dst: ^[dynamic]u8, text: string) -> runtime.Allocator_Error {
 	append_str(dst, `<table:table-cell office:value-type="string">`) or_return
-	rem := text
-	for {
-		nl := strings.index_byte(rem, '\n')
-		line := rem[:nl] if nl >= 0 else rem
-		append_str(dst, `<text:p>`) or_return
-		ods_append_text_line(dst, line) or_return
-		append_str(dst, `</text:p>`) or_return
-		if nl < 0 {
-			break
-		}
-		rem = rem[nl + 1:]
-	}
+	ods_append_p_lines(dst, text) or_return
 	return append_str(dst, `</table:table-cell>`)
+}
+
+// Emits one typed date/time cell: `office:value-type="date"|"time"` with the machine
+// `office:date-value`/`office:time-value` attribute and the ISO text as display content.
+@(private = "file", require_results)
+ods_append_typed_date_cell :: proc(dst: ^[dynamic]u8, vtype: string, value_attr: string, text: string) -> runtime.Allocator_Error {
+	value_name := "office:date-value" if vtype == "date" else "office:time-value"
+	append_str(dst, `<table:table-cell office:value-type="`) or_return
+	append_str(dst, vtype) or_return
+	append_str(dst, `" `) or_return
+	append_str(dst, value_name) or_return
+	append_str(dst, `="`) or_return
+	xml_append_escaped(dst, value_attr) or_return
+	append_str(dst, `"><text:p>`) or_return
+	ods_append_text_line(dst, text) or_return
+	return append_str(dst, `</text:p></table:table-cell>`)
 }
 
 @(private = "file", require_results)
@@ -227,11 +233,35 @@ ods_append_node_cell :: proc(
 	doc: ^tape.Document,
 	node: tape.Node_Index,
 	scratch: ^[dynamic]u8,
+	dropped_date_tag: ^bool,
 ) -> Write_Error {
 	t := doc.nodes[node]
 	#partial switch t.kind {
 	case .String:
 		s := decode_node_text_temp(doc, node, scratch) or_return
+		// Native dates spell as typed ODF date/time cells; an invalid tagged text falls back to string.
+		if dk := tape.date_kind(doc, node); dk != .None {
+			#partial switch dk {
+			case .Local_Date:
+				if _, _, _, dok := parse_iso_date_parts(s); dok && len(s) == 10 {
+					ods_append_typed_date_cell(dst, "date", s, s) or_return
+					return nil
+				}
+			case .Local_Datetime, .Datetime:
+				dbuf: [64]u8
+				if dv, dok := ods_date_value_from_iso(s, dk, &dbuf); dok {
+					ods_append_typed_date_cell(dst, "date", dv, s) or_return
+					return nil
+				}
+			case .Local_Time:
+				tbuf: [32]u8
+				if tv, tok := ods_time_value_from_iso(s, &tbuf); tok {
+					ods_append_typed_date_cell(dst, "time", tv, s) or_return
+					return nil
+				}
+			}
+			dropped_date_tag^ = true
+		}
 		ods_append_str_cell(dst, s) or_return
 		return nil
 	case .True:

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Builds libstury as a native shared library under build/capi/ and verifies C99, C11, C++11,
-Clang ASan cross-language FFI safety, and the Python ctypes smoke test.
+"""Builds libstury as a native shared and static library under build/capi/ and verifies
+C99, C11, C++11, static-archive symbol parity, Clang ASan cross-language FFI safety,
+and the Python ctypes smoke test.
 
 Cleans up all temporary build artifacts on exit.
 """
@@ -9,6 +10,7 @@ import argparse
 import os
 import pathlib
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -18,6 +20,7 @@ import tempfile
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC_ROOT = REPO_ROOT / "src"
 CAPI_DIR = SRC_ROOT / "capi"
+HEADER_PATH = CAPI_DIR / "stury.h"
 SMOKE_DIR = REPO_ROOT / "tools" / "capi_smoke"
 C_TEST_SRC = SMOKE_DIR / "c_consumer_test.c"
 PY_SMOKE = SMOKE_DIR / "test_pystury.py"
@@ -61,8 +64,38 @@ def shared_linker_flags(tmp: pathlib.Path, soname_id: str, *, hide_internal: boo
     return []
 
 
-def verify_shared_library(lib_path: pathlib.Path, soname_id: str) -> int:
-    """Verifies SONAME/install_name and that libstury exports ONLY stury_* symbols."""
+def static_name() -> str:
+    """Returns the static library filename for libstury on the host OS."""
+    if platform.system() == "Windows":
+        return "stury.lib"
+    return "libstury.a"
+
+
+def static_link_libs() -> list[str]:
+    """Returns system link libraries required when linking libstury.a / stury.lib."""
+    sys_name = platform.system()
+    if sys_name == "Darwin":
+        return ["-pthread"]
+    if sys_name == "Linux":
+        return ["-pthread", "-lm", "-ldl"]
+    if sys_name == "Windows":
+        return ["-lkernel32", "-lbcrypt", "-lsynchronization", "-ladvapi32", "-lshell32", "-luser32"]
+    return []
+
+
+def header_declared_symbols(header_path: pathlib.Path) -> set[str]:
+    """Extracts all `stury_*` function declarations from src/capi/stury.h."""
+    src = header_path.read_text(encoding="utf-8")
+    src = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
+    src = re.sub(r"//.*", "", src)
+    syms = set(re.findall(r"(?<!\(\*)\b(stury_[a-z0-9_]+)\s*\(", src))
+    if not syms:
+        raise SystemExit(f"FAILED: no stury_* declarations parsed from {header_path}")
+    return syms
+
+
+def verify_shared_library(lib_path: pathlib.Path, soname_id: str, header_syms: set[str]) -> set[str]:
+    """Verifies SONAME/install_name and that libstury exports ONLY stury_* symbols matching stury.h."""
     sys_name = platform.system()
     if sys_name == "Darwin":
         otool = shutil.which("otool")
@@ -86,8 +119,13 @@ def verify_shared_library(lib_path: pathlib.Path, soname_id: str) -> int:
         bad = [s for s in exported if not s.startswith("stury_")]
         if not exported or bad:
             raise SystemExit(f"FAILED: unexpected exported symbols in {lib_path.name}: {bad[:10]} (total={len(exported)})")
-        print(f"== verified {lib_path.name}: {len(exported)} exported symbols (all stury_*), install_name={soname_id}")
-        return len(exported)
+        exp_set = set(exported)
+        if exp_set != header_syms:
+            missing = sorted(header_syms - exp_set)
+            extra = sorted(exp_set - header_syms)
+            raise SystemExit(f"FAILED: shared symbol mismatch vs stury.h: missing={missing}, extra={extra}")
+        print(f"== verified {lib_path.name}: {len(exp_set)} exported symbols (all stury_*), install_name={soname_id}")
+        return exp_set
     if sys_name == "Linux":
         readelf = shutil.which("readelf")
         if readelf:
@@ -108,9 +146,82 @@ def verify_shared_library(lib_path: pathlib.Path, soname_id: str) -> int:
         bad = [s for s in exported if not s.startswith("stury_")]
         if not exported or bad:
             raise SystemExit(f"FAILED: unexpected exported symbols in {lib_path.name}: {bad[:10]} (total={len(exported)})")
-        print(f"== verified {lib_path.name}: {len(exported)} exported symbols (all stury_*), SONAME={soname_id}")
-        return len(exported)
-    return 0
+        exp_set = set(exported)
+        if exp_set != header_syms:
+            missing = sorted(header_syms - exp_set)
+            extra = sorted(exp_set - header_syms)
+            raise SystemExit(f"FAILED: shared symbol mismatch vs stury.h: missing={missing}, extra={extra}")
+        print(f"== verified {lib_path.name}: {len(exp_set)} exported symbols (all stury_*), SONAME={soname_id}")
+        return exp_set
+    return set()
+
+
+def verify_static_library(lib_path: pathlib.Path, expected_shared: set[str], header_syms: set[str]) -> int:
+    """Verifies archive integrity, absence of main/_main, and exact stury_* parity with shared lib & stury.h."""
+    if not lib_path.is_file() or lib_path.stat().st_size == 0:
+        raise SystemExit(f"FAILED: static library missing or empty: {lib_path}")
+    sys_name = platform.system()
+
+    ar = shutil.which("ar") or shutil.which("llvm-ar")
+    members: list[str] = []
+    if sys_name in ("Darwin", "Linux"):
+        if not ar:
+            raise SystemExit("FAILED: ar not found to inspect static library")
+        ar_res = subprocess.run([ar, "t", str(lib_path)], capture_output=True, text=True, check=True)
+        members = [ln.strip() for ln in ar_res.stdout.splitlines() if ln.strip()]
+        if not members:
+            raise SystemExit(f"FAILED: static archive {lib_path.name} has no members")
+    elif ar:
+        ar_res = subprocess.run([ar, "t", str(lib_path)], capture_output=True, text=True)
+        if ar_res.returncode == 0:
+            members = [ln.strip() for ln in ar_res.stdout.splitlines() if ln.strip()]
+            if not members:
+                raise SystemExit(f"FAILED: static archive {lib_path.name} has no members")
+
+    nm = shutil.which("nm") or shutil.which("llvm-nm")
+    if not nm:
+        if sys_name in ("Darwin", "Linux"):
+            raise SystemExit("FAILED: nm not found to verify static library symbols")
+        print(f"== verified {lib_path.name}: {lib_path.stat().st_size} bytes (nm/llvm-nm unavailable; skipped symbol scan)")
+        return 0
+
+    nm_cmd = [nm, "-gU", str(lib_path)] if sys_name == "Darwin" else [nm, "-g", "--defined-only", str(lib_path)]
+    nm_res = subprocess.run(nm_cmd, capture_output=True, text=True, check=True)
+    defined_stury: set[str] = set()
+    for line in nm_res.stdout.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.endswith(":"):
+            continue
+        parts = stripped.split()
+        if len(parts) < 3:
+            continue
+        sym_type = parts[-2]
+        if sym_type in ("U", "u"):
+            continue
+        sym = parts[-1].split("@", 1)[0]
+        if sys_name == "Darwin" and sym.startswith("_"):
+            name = sym[1:]
+        elif sys_name == "Windows" and sym.startswith("_stury_"):
+            name = sym[1:]
+        else:
+            name = sym
+        if sym in ("main", "_main") or name == "main":
+            raise SystemExit(f"FAILED: static archive {lib_path.name} defines entry point symbol {sym!r}")
+        if name.startswith("stury_"):
+            defined_stury.add(name)
+
+    if defined_stury != header_syms:
+        missing = sorted(header_syms - defined_stury)
+        extra = sorted(defined_stury - header_syms)
+        raise SystemExit(f"FAILED: static archive {lib_path.name} stury_* mismatch vs stury.h: missing={missing}, extra={extra}")
+    if expected_shared and defined_stury != expected_shared:
+        missing = sorted(expected_shared - defined_stury)
+        extra = sorted(defined_stury - expected_shared)
+        raise SystemExit(f"FAILED: static archive {lib_path.name} stury_* mismatch vs shared lib: missing={missing}, extra={extra}")
+
+    member_desc = f"{len(members)} member(s), " if members else ""
+    print(f"== verified {lib_path.name}: {member_desc}{len(defined_stury)} stury_* globals (exact parity, no main)")
+    return len(defined_stury)
 
 
 def probe_lsan_supported(asan_cc: str, env: dict[str, str], tmp: pathlib.Path) -> bool:
@@ -167,6 +278,7 @@ def default_odin() -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description="End-to-end native C/C++/ASan/Python C API test runner.")
     parser.add_argument("--odin", default=default_odin(), help="Path to odin compiler (defaults to $ODIN or odin)")
+    parser.add_argument("--skip-static", action="store_true", help="Skip static library build/verify/link checks")
     parser.add_argument("--skip-asan", action="store_true", help="Skip ASan build/run")
     args = parser.parse_args()
 
@@ -189,6 +301,8 @@ def main() -> int:
         lib_link = tmp / link_file
         link_flags = shared_linker_flags(tmp, soname_id)
 
+        header_syms = header_declared_symbols(HEADER_PATH)
+
         # 1. Build plain libstury shared library with restricted stury_* visibility and SONAME/install_name
         run(
             [
@@ -206,7 +320,7 @@ def main() -> int:
         )
         if lib_link != lib_plain:
             lib_link.symlink_to(lib_plain.name)
-        verify_shared_library(lib_plain, soname_id)
+        shared_syms = verify_shared_library(lib_plain, soname_id, header_syms)
 
         # 2. C99 compile + link + run
         bin_c99 = tmp / "c_consumer_c99"
@@ -279,7 +393,68 @@ def main() -> int:
             label="run test_pystury.py (Python ctypes)",
         )
 
-        # 6. Clang ASan (+ LSan where supported) cross-language FFI memory safety test
+        # 6. Static library build, symbol parity check, and C99 / C++11 direct static linking
+        if not args.skip_static:
+            lib_static = tmp / static_name()
+            run(
+                [
+                    odin,
+                    "build",
+                    str(CAPI_DIR),
+                    "-build-mode:static",
+                    "-no-entry-point",
+                    collection,
+                    "-o:minimal",
+                    "-strict-style",
+                    "-warnings-as-errors",
+                    f"-out:{lib_static}",
+                ],
+                label=f"build {lib_static.name} (static)",
+            )
+            verify_static_library(lib_static, shared_syms, header_syms)
+
+            bin_static_c99 = tmp / "c_consumer_static_c99"
+            run(
+                [
+                    cc,
+                    "-std=c99",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-pedantic",
+                    str(C_TEST_SRC),
+                    str(lib_static),
+                    *static_link_libs(),
+                    "-o",
+                    str(bin_static_c99),
+                ],
+                label=f"compile c_consumer_test.c against {lib_static.name} (C99 -Wall -Wextra -Werror -pedantic)",
+            )
+            run([str(bin_static_c99)], label="run c_consumer_test (static C99)")
+
+            bin_static_cxx11 = tmp / "c_consumer_static_cxx11"
+            run(
+                [
+                    cxx,
+                    "-x",
+                    "c++",
+                    "-std=c++11",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    str(C_TEST_SRC),
+                    "-x",
+                    "none",
+                    str(lib_static),
+                    *static_link_libs(),
+                    "-o",
+                    str(bin_static_cxx11),
+                ],
+                label=f"compile stury.h + consumer against {lib_static.name} (C++11 -Wall -Wextra -Werror)",
+            )
+            run([str(bin_static_cxx11)], label="run c_consumer_test (static C++11)")
+
+        # 7. Clang ASan (+ LSan where supported) cross-language FFI memory safety test
         if not args.skip_asan:
             asan_cc, asan_bin_dir = find_asan_clang()
             if not asan_cc:
@@ -341,7 +516,7 @@ def main() -> int:
             )
             run([str(bin_asan)], env=asan_env, label="run c_consumer_test (Clang ASan)")
 
-    print("test_capi: ALL CHECKS PASSED (C99, C11, C++11, Python ctypes, Clang ASan)")
+    print("test_capi: ALL CHECKS PASSED (C99, C11, C++11, static archive, Python ctypes, Clang ASan)")
     return 0
 
 

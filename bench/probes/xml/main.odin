@@ -102,7 +102,7 @@ parity_validate :: proc(c: ^Validate_Case) -> string {
 run_validate_group :: proc(fixtures: string, runner: ^tape.Runner) {
 	if !bench.selected(
 		"validate_logs", "validate_logs_par",
-		"validate_nasa", "validate_osm",
+		"validate_nasa", "validate_osm", "validate_osm_par",
 	) {
 		return
 	}
@@ -120,11 +120,13 @@ run_validate_group :: proc(fixtures: string, runner: ^tape.Runner) {
 		c := Validate_Case{src = src}
 		bench.run_with("validate_nasa", len(src), &c, bench_validate, parity_validate)
 	}
-	if bench.selected("validate_osm") {
+	if bench.selected("validate_osm", "validate_osm_par") {
 		src := read_fixture(fixtures, "natural/osm-beatty.xml")
 		defer delete(src)
 		c := Validate_Case{src = src}
 		bench.run_with("validate_osm", len(src), &c, bench_validate, parity_validate)
+		c_par := Validate_Case{src = src, opts = {runner = runner}}
+		bench.run_with("validate_osm_par", len(src), &c_par, bench_validate, parity_validate)
 	}
 }
 
@@ -932,7 +934,7 @@ main :: proc() {
 
 	pool: host.Pool
 	runner: ^tape.Runner
-	if bench.selected("validate_logs_par", "build_logs_par", "build_nasa_par", "build_osm_par", "records_validate_logs_par") {
+	if bench.selected("validate_logs_par", "validate_osm_par", "build_logs_par", "build_nasa_par", "build_osm_par", "records_validate_logs_par") {
 		if perr := host.pool_init(&pool, PAR_THREADS); perr != nil {
 			probe_fail("xml probe: pool_init failed: %v", perr)
 		}

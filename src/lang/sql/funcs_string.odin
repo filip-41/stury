@@ -335,16 +335,30 @@ eval_string_func :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 		txt := query.text_of(sv)
 		total := i64(utf8.rune_count_in_string(txt))
 		n := query.trunc_i64(nv)
-		if n <= 0 {
-			return query.text_borrowed(""), true
-		}
 		lo_r, hi_r: int
-		if e.func_kind == .Left_Str {
-			lo_r = 0
-			hi_r = int(min(n, total))
+		if n >= 0 {
+			keep := int(min(n, total))
+			if e.func_kind == .Left_Str {
+				lo_r = 0
+				hi_r = keep
+			} else {
+				hi_r = int(total)
+				lo_r = int(total) - keep
+			}
 		} else {
-			hi_r = int(total)
-			lo_r = int(total - min(n, total))
+			// Negative length: drop `|n|` runes from the opposite end
+			// (LEFT keeps all but the last, RIGHT keeps all but the first).
+			drop := int(total)
+			if n >= -total {
+				drop = int(-n)
+			}
+			if e.func_kind == .Left_Str {
+				lo_r = 0
+				hi_r = int(total) - drop
+			} else {
+				lo_r = drop
+				hi_r = int(total)
+			}
 		}
 		lo_b, hi_b := rune_byte_range(txt, lo_r, hi_r)
 		out, st := query.text_value(h, txt[lo_b:hi_b])

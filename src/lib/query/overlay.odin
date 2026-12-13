@@ -138,6 +138,42 @@ overlay_from_doc :: proc(h: ^Heap, doc: tape.Document, doc_owned: bool) -> (val:
 	return v, ov_ptr, .Ok
 }
 
+// Clones an existing `edit.Overlay` into a heap-owned `.Overlay` value backed by a borrowed `Doc_Block`
+// copy of `ov.base^`. Returns `base_doc = &db.doc` so callers can match base-document provenance during
+// `reconcile_overlay`.
+@(require_results)
+overlay_from_existing :: proc(h: ^Heap, ov: ^edit.Overlay) -> (val: Value, base_doc: ^tape.Document, status: Status) {
+	if ov == nil || ov.base == nil {
+		return NULL, nil, fail_fact_msg(h, "overlay has no document")
+	}
+	alloc := heap_allocator(h)
+	db := (^Doc_Block)(alloc_block(h, size_of(Doc_Block)) or_return)
+	init_doc_block(h, db, ov.base^, false)
+	cloned, cerr := edit.clone_overlay(ov, nil, alloc)
+	if cerr != nil {
+		free_one(h, .Node, db)
+		return NULL, nil, overlay_fail_edit(h, cerr)
+	}
+	cloned.base = &db.doc
+	cloned.index = &db.index
+	ov_ptr, aerr := new(edit.Overlay, alloc)
+	if aerr != nil {
+		edit.destroy(&cloned)
+		free_one(h, .Node, db)
+		return NULL, nil, fail_memory(h)
+	}
+	ov_ptr^ = cloned
+	v, vs := overlay_value(h, ov_ptr, db, owned = true)
+	if vs != .Ok {
+		edit.destroy(ov_ptr)
+		free(ov_ptr, alloc)
+		free_one(h, .Node, db)
+		return NULL, nil, vs
+	}
+	db.rc -= 1
+	return v, &db.doc, .Ok
+}
+
 // Wraps a document-origin value `v` (taking ownership) in a fresh Overlay over `d.doc` pointing at `at`.
 @(private, cold, require_results)
 overlay_from_doc_origin :: #force_no_inline proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index, v: Value) -> (res: Value, status: Status) {

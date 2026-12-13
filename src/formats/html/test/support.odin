@@ -56,12 +56,20 @@ nth_member :: proc(doc: ^tape.Document, container: tape.Node_Index, name: string
 // Structural canonical shape string for markup documents (objects, keys, attributes, comments, instructions, doctype).
 markup_shape :: proc(doc: ^tape.Document) -> string {
 	b := strings.builder_make(context.temp_allocator)
-	shape_node(&b, doc, tape.ROOT)
+	shape_node(&b, doc, tape.ROOT, false)
+	return strings.to_string(b)
+}
+
+// `markup_shape` without doctype entries, for write round-trips where a full-document
+// write synthesizes `<!DOCTYPE html>` the source document did not hold.
+markup_shape_no_doctype :: proc(doc: ^tape.Document) -> string {
+	b := strings.builder_make(context.temp_allocator)
+	shape_node(&b, doc, tape.ROOT, true)
 	return strings.to_string(b)
 }
 
 @(private = "file")
-shape_node :: proc(b: ^strings.Builder, doc: ^tape.Document, at: tape.Node_Index) {
+shape_node :: proc(b: ^strings.Builder, doc: ^tape.Document, at: tape.Node_Index, skip_doctype: bool) {
 	facts := strings.builder_make(context.temp_allocator)
 	for f in tape.facts_of(doc, at) {
 		if f.kind == .Attribute {
@@ -80,7 +88,7 @@ shape_node :: proc(b: ^strings.Builder, doc: ^tape.Document, at: tape.Node_Index
 		case .Instruction, .Instruction_Foot:
 			fmt.sbprintf(&facts, "<?%s?> ", string(body))
 		case .Doctype:
-			fmt.sbprintf(&facts, "<!%s> ", string(body))
+			if !skip_doctype { fmt.sbprintf(&facts, "<!%s> ", string(body)) }
 		}
 	}
 	nd := doc.nodes[at]
@@ -115,7 +123,7 @@ shape_node :: proc(b: ^strings.Builder, doc: ^tape.Document, at: tape.Node_Index
 		}
 		first = false
 		fmt.sbprintf(b, "%q: ", testkit.scalar_text(doc, kn))
-		shape_node(b, doc, vn)
+		shape_node(b, doc, vn, skip_doctype)
 	}
 	strings.write_byte(b, '}')
 }

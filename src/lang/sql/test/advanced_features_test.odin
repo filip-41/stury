@@ -455,6 +455,12 @@ aggregates_scalar_date_json_functions_and_params :: proc(t: ^testing.T) {
 	)
 	eval_sql_ext(
 		t,
+		`SELECT LEFT('abcdef', 0) AS l0, RIGHT('abcdef', 0) AS r0, LEFT('abcdef', -2) AS ln, RIGHT('abcdef', -2) AS rn, LEFT('abc', -5) AS lb, RIGHT('abc', -5) AS rb`,
+		`null`,
+		{`{"l0":"","r0":"","ln":"abcd","rn":"cdef","lb":"","rb":""}`},
+	)
+	eval_sql_ext(
+		t,
 		`SELECT POWER(2, 10) AS p, SQRT(9) AS sq, SIGN(-5) AS sg, MOD(10, 3) AS m, GREATEST(3, 9, 5) AS gr, LEAST(3, 9, 5) AS le, TYPEOF(42) AS ti, TYPEOF('hi') AS ts, JSON_KEYS(obj) AS ks, ARRAY_CONTAINS(arr, 2) AS ac FROM input`,
 		`[{"obj":{"b":1,"a":2},"arr":[1,2,3]}]`,
 		{`{"p":1024,"sq":3,"sg":-1,"m":1,"gr":9,"le":3,"ti":"integer","ts":"text","ks":["b","a"],"ac":true}`},

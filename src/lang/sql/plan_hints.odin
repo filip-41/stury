@@ -92,6 +92,217 @@ step_ci_uniform :: proc "contextless" (e: ^Expr) -> (ci: bool, ok: bool) {
 	return first, true
 }
 
+@(private, require_results)
+plain_col_ref :: proc(e: ^Expr) -> (name: string, ci: bool, ok: bool) {
+	if e == nil || e.kind != .Path || e.alias_ref >= 0 || e.whole_row || e.is_outer || e.table_idx > 0 || len(e.steps) != 1 {
+		return "", false, false
+	}
+	nm, is_name := e.steps[0].(tape.Name)
+	if !is_name {
+		return "", false, false
+	}
+	return string(nm), len(e.step_ci) > 0 && e.step_ci[0], true
+}
+
+@(private, require_results)
+col_agg_where_leaf_count :: proc(e: ^Expr, depth := 0) -> int {
+	if e == nil || depth > 32 {
+		return -1
+	}
+	if e.kind == .Binary && e.binary_op == .And {
+		la := col_agg_where_leaf_count(e.a, depth + 1)
+		lb := col_agg_where_leaf_count(e.b, depth + 1)
+		if la < 0 || lb < 0 {
+			return -1
+		}
+		return la + lb
+	}
+	if e.kind != .Binary {
+		return -1
+	}
+	#partial switch e.binary_op {
+	case .Eq, .Ne, .Lt, .Le, .Gt, .Ge:
+	case:
+		return -1
+	}
+	path_ok := proc(x: ^Expr) -> bool {
+		if x == nil || x.kind != .Path || x.is_outer || x.table_idx > 0 || len(x.steps) != 1 {
+			return false
+		}
+		_, is_name := x.steps[0].(tape.Name)
+		return is_name
+	}
+	lit_ok := proc(x: ^Expr) -> bool {
+		if x == nil || x.kind != .Literal || x.lit_num_raw != "" {
+			return false
+		}
+		lt := query.type_of(x.literal)
+		return lt == .Number || lt == .String || lt == .True || lt == .False
+	}
+	if (path_ok(e.a) && lit_ok(e.b)) || (path_ok(e.b) && lit_ok(e.a)) {
+		return 1
+	}
+	return -1
+}
+
+@(private, require_results)
+col_agg_expr_ok :: proc(e: ^Expr, group_cols: []tape.Batch_Col, n_aggs: int, allow_alias: bool, depth := 0) -> bool {
+	if e == nil {
+		return true
+	}
+	if depth > 64 {
+		return false
+	}
+	#partial switch e.kind {
+	case .Literal, .Param:
+		return true
+	case .Path:
+		if e.alias_ref >= 0 {
+			return allow_alias
+		}
+		name, ci, ok := plain_col_ref(e)
+		if !ok {
+			return false
+		}
+		for gc in group_cols {
+			if gc.name == name || ((gc.ci || ci) && ascii_eq_fold(gc.name, name)) {
+				return true
+			}
+		}
+		return false
+	case .Call:
+		if e.over != nil {
+			return false
+		}
+		if is_agg_func(e.func_kind) {
+			return e.agg_idx >= 0 && e.agg_idx < n_aggs
+		}
+		for a in e.list {
+			if !col_agg_expr_ok(a, group_cols, n_aggs, allow_alias, depth + 1) {
+				return false
+			}
+		}
+		return true
+	case .Unary, .Is_Null, .Is_Bool, .Cast:
+		return col_agg_expr_ok(e.a, group_cols, n_aggs, allow_alias, depth + 1)
+	case .Binary, .Like:
+		return col_agg_expr_ok(e.a, group_cols, n_aggs, allow_alias, depth + 1) &&
+			col_agg_expr_ok(e.b, group_cols, n_aggs, allow_alias, depth + 1)
+	case .Between:
+		return col_agg_expr_ok(e.a, group_cols, n_aggs, allow_alias, depth + 1) &&
+			col_agg_expr_ok(e.b, group_cols, n_aggs, allow_alias, depth + 1) &&
+			col_agg_expr_ok(e.c, group_cols, n_aggs, allow_alias, depth + 1)
+	case .In_List:
+		if !col_agg_expr_ok(e.a, group_cols, n_aggs, allow_alias, depth + 1) {
+			return false
+		}
+		for a in e.list {
+			if !col_agg_expr_ok(a, group_cols, n_aggs, allow_alias, depth + 1) {
+				return false
+			}
+		}
+		return true
+	case:
+		return false
+	}
+}
+
+// Marks `plan.hints.column_agg` when the statement is a single-table grouped
+// query over plain top-level columns with supported aggregates, no joins,
+// windows, CTEs, or set operations, and a WHERE clause fully covered by the
+// collected column predicates (or absent). Anything else keeps the generic
+// per-row path.
+@(private, require_results)
+extract_column_agg_hint :: proc(prog: ^Program, plan: ^query.Plan, out_alloc: runtime.Allocator) -> runtime.Allocator_Error {
+	s := prog.stmt
+	if prog.exec_mode != .Pipeline || prog.uses_facts || stmt_is_deferred(prog) {
+		return nil
+	}
+	if s.from.source != .Main || len(s.from.path) > 0 || len(s.joins) > 0 || len(s.ctes) > 0 ||
+	   len(s.set_branches) > 0 || s.is_distinct || s.has_windows || len(s.named_windows) > 0 ||
+	   len(s.windows) > 0 || s.has_expr_subquery {
+		return nil
+	}
+	if !(s.has_aggregates || len(s.group_by) > 0) {
+		return nil
+	}
+	group_cols := make([]tape.Batch_Col, len(s.group_by), out_alloc) or_return
+	for ge, i in s.group_by {
+		name, ci, ok := plain_col_ref(ge)
+		if !ok {
+			delete(group_cols, out_alloc)
+			return nil
+		}
+		group_cols[i] = {name = name, ci = ci}
+	}
+	aggs := make([]query.Column_Agg_Spec, len(s.aggregates), out_alloc) or_return
+	for spec, i in s.aggregates {
+		if spec.is_distinct {
+			delete(group_cols, out_alloc)
+			delete(aggs, out_alloc)
+			return nil
+		}
+		kind: query.Column_Agg_Kind
+		switch spec.kind {
+		case .Count_Star: kind = .Count_Star
+		case .Count:      kind = .Count
+		case .Sum:        kind = .Sum
+		case .Avg:        kind = .Avg
+		case .Min:        kind = .Min
+		case .Max:        kind = .Max
+		case .Array_Agg, .String_Agg, .Median:
+			delete(group_cols, out_alloc)
+			delete(aggs, out_alloc)
+			return nil
+		}
+		if spec.kind == .Count_Star {
+			if spec.arg != nil {
+				delete(group_cols, out_alloc)
+				delete(aggs, out_alloc)
+				return nil
+			}
+			aggs[i] = {kind = kind}
+			continue
+		}
+		name, ci, ok := plain_col_ref(spec.arg)
+		if !ok {
+			delete(group_cols, out_alloc)
+			delete(aggs, out_alloc)
+			return nil
+		}
+		aggs[i] = {kind = kind, column = name, ci = ci}
+	}
+	if s.where_expr != nil {
+		n_leaves := col_agg_where_leaf_count(s.where_expr)
+		if n_leaves <= 0 || n_leaves > 16 || n_leaves != len(plan.hints.column_preds) {
+			delete(group_cols, out_alloc)
+			delete(aggs, out_alloc)
+			return nil
+		}
+	}
+	for item in s.items {
+		if item.kind != .Expr || !col_agg_expr_ok(item.expr, group_cols, len(aggs), false) {
+			delete(group_cols, out_alloc)
+			delete(aggs, out_alloc)
+			return nil
+		}
+	}
+	if !col_agg_expr_ok(s.having, group_cols, len(aggs), true) {
+		delete(group_cols, out_alloc)
+		delete(aggs, out_alloc)
+		return nil
+	}
+	for oi in s.order_by {
+		if oi.ordinal == 0 && !col_agg_expr_ok(oi.expr, group_cols, len(aggs), true) {
+			delete(group_cols, out_alloc)
+			delete(aggs, out_alloc)
+			return nil
+		}
+	}
+	plan.hints.column_agg = {active = true, group_cols = group_cols, aggs = aggs}
+	return nil
+}
+
 @(private)
 extract_record_hints :: proc(prog: ^Program, plan: ^query.Plan, scratch, out_alloc: runtime.Allocator) -> runtime.Allocator_Error {
 	s := prog.stmt
@@ -104,6 +315,7 @@ extract_record_hints :: proc(prog: ^Program, plan: ^query.Plan, scratch, out_all
 			plan.hints.column_preds = cloned
 		}
 	}
+	extract_column_agg_hint(prog, plan, out_alloc) or_return
 	if prog.exec_mode != .Row_Stream || s.from.source != .Main || len(s.from.path) > 0 || len(s.joins) > 0 {
 		return nil
 	}
@@ -444,7 +656,7 @@ collect_static_expr :: proc(
 	if e == nil || len(out^) >= MAX_PLAN_RAW_PATHS || depth > DEFAULT_MAX_DEPTH {
 		return nil
 	}
-	switch e.kind {
+	#partial switch e.kind {
 	case .Literal, .Param:
 	case .Path:
 		if e.alias_ref >= 0 || len(e.steps) == 0 || e.whole_row || e.is_outer {

@@ -199,7 +199,7 @@ leaf_bytes :: proc(out: ^[dynamic]u8, l: rules.Leaf) -> bool {
 		return put(out, [3]bool{b.set, b.exclusive, b.whole}) && put(out, b.int) && decimal(out, b.exact)
 	}
 	clear(out)
-	ok := put(out, [4]bool{l.integer_spelled, l.has_enum, l.constant, l.fast}) && put(out, [2]rules.Kinds{l.kinds, l.plain})
+	ok := put(out, l.flags) && put(out, [2]rules.Kinds{l.kinds, l.plain})
 	ok = ok && put(out, l.formats) && put(out, l.pattern) && put(out, [6]u64{l.min_length, l.max_length, l.min_items, l.max_items, l.min_members, l.max_members})
 	ok = ok && bound(out, l.minimum) && bound(out, l.maximum) && put(out, l.multiple_of.set)
 	if ok && l.multiple_of.set { ok = put(out, l.multiple_of.whole) && decimal(out, l.multiple_of.exact) }
@@ -306,7 +306,7 @@ Nothing_Frame :: struct {
 @(private = "file")
 local_judges_nothing :: proc "contextless" (d: ^rules.Description, node: rules.Node_Index) -> (ok: bool, has_children: bool) {
 	n := &d.nodes[node]
-	if n.kinds != rules.EVERY_KIND || n.has_enum || n.const_of != nil || n.not != nil || len(n.one_of) > 0 || n.attributes > 0 {
+	if n.kinds != rules.EVERY_KIND || n.xsd_calendar || n.has_enum || n.const_of != nil || n.not != nil || len(n.one_of) > 0 || n.attributes > 0 {
 		return false, false
 	}
 	r := n.rules

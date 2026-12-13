@@ -27,91 +27,143 @@ diff_doc_destroy :: proc(d: ^Diff_Doc) {
 	if d.using_tt { engine.token_tape_drop(&d.tt) } else { tape.destroy_document(&d.doc) }
 }
 
+@(private = "file")
+build_diff_array_doc :: proc(
+	src: []u8, display: string, sp: engine.Spec, fr: engine.Framing, ro: tape.Options,
+	max_depth: int, stderr_w: io.Writer, alloc: runtime.Allocator, no_snip: bool, min_docs := 0,
+) -> (Diff_Doc, bool) {
+	it, iok := rec_loop_open(src, sp, fr, ro, false, display, stderr_w, alloc, no_snippet = no_snip)
+	if !iok { return {}, false }
+	defer rec_loop_close(&it)
+	out: Diff_Doc
+	if engine.token_tape_start(&out.tt, false, max_depth, alloc) != nil { return {}, false }
+	keep := false
+	defer if !keep { engine.token_tape_drop(&out.tt) }
+	if engine.token_tape_take(&out.tt, .Array, "") != nil { return {}, false }
+	cnt := 0
+	for rec, rinfo, err in rec_loop_next(&it) {
+		if err != nil {
+			if stderr_w.procedure != nil { _ = print_tape_error(stderr_w, display, err, src, sp, no_snippet = no_snip) }
+			return {}, false
+		}
+		rdoc, berr := engine.build(rec, sp, ro, alloc)
+		if berr != nil {
+			if stderr_w.procedure != nil { _ = print_tape_error(stderr_w, display, berr, rec, sp, false, src, rinfo.lo, no_snippet = no_snip) }
+			return {}, false
+		}
+		werr := engine.tokens_of(&rdoc, tape.ROOT, &out.tt, engine.token_tape_take, alloc)
+		tape.destroy_document(&rdoc)
+		if werr != nil { return {}, false }
+		cnt += 1
+	}
+	if it.tail_err != nil || cnt < min_docs || engine.token_tape_take(&out.tt, .Close, "") != nil { return {}, false }
+	tdoc, derr := engine.token_tape_document(&out.tt)
+	if derr != nil { return {}, false }
+	out.doc, out.using_tt, keep = tdoc, true, true
+	return out, true
+}
+
 @(private)
 build_diff_document :: proc(o: ^Options, src: []u8, display: string, sp: engine.Spec, fr: engine.Framing, ro: tape.Options, stderr_w: io.Writer, alloc: runtime.Allocator, force_array := false) -> (res: Diff_Doc, ok: bool) {
 	no_snip := len(o.redact_paths) > 0
 	e, _ := engine.entry_of_spec(sp)
 	if !e.tabular && (fr == .Lines || fr == .Seq) {
-		it, iok := rec_loop_open(src, sp, fr, ro, false, display, stderr_w, alloc, no_snippet = no_snip)
-		if !iok { return {}, false }
-		defer rec_loop_close(&it)
-		if engine.token_tape_start(&res.tt, false, int(o.budget.depth), alloc) != nil { return {}, false }
-		keep := false
-		defer if !keep { engine.token_tape_drop(&res.tt) }
-		if engine.token_tape_take(&res.tt, .Array, "") != nil { return {}, false }
-		for rec, rinfo, err in rec_loop_next(&it) {
-			if err != nil { _ = print_tape_error(stderr_w, display, err, src, sp, no_snippet = no_snip); return {}, false }
-			rdoc, berr := engine.build(rec, sp, ro, alloc)
-			if berr != nil { _ = print_tape_error(stderr_w, display, berr, rec, sp, false, src, rinfo.lo, no_snippet = no_snip); return {}, false }
-			werr := engine.tokens_of(&rdoc, tape.ROOT, &res.tt, engine.token_tape_take, alloc)
-			tape.destroy_document(&rdoc)
-			if werr != nil { return {}, false }
-		}
-		if it.tail_err != nil || engine.token_tape_take(&res.tt, .Close, "") != nil { return {}, false }
-		tdoc, derr := engine.token_tape_document(&res.tt)
-		if derr != nil { return {}, false }
-		res.doc, res.using_tt, keep = tdoc, true, true
-		return res, true
+		return build_diff_array_doc(src, display, sp, fr, ro, int(o.budget.depth), stderr_w, alloc, no_snip)
 	}
-	if !force_array {
-		bdoc, berr := engine.build(src, sp, ro, alloc)
-		if berr == nil {
-			return {doc = bdoc}, true
-		}
-		// Multi-doc YAML, multi-item CBOR, or concatenated JSON fallback for diff.
-		if promote_single_framing(e, fr) == .Concatenated || (fr == .Single && e.family == .Json) {
-			it, iok := rec_loop_open(src, sp, .Concatenated, ro, false, display, io.Writer{}, alloc, no_snippet = no_snip)
-			if iok {
-				defer rec_loop_close(&it)
-				if engine.token_tape_start(&res.tt, false, int(o.budget.depth), alloc) == nil {
-					keep := false
-					defer if !keep { engine.token_tape_drop(&res.tt) }
-					if engine.token_tape_take(&res.tt, .Array, "") == nil {
-						cnt := 0
-						all_ok := true
-						for rec, _, err in rec_loop_next(&it) {
-							if err != nil { all_ok = false; break }
-							rdoc, rberr := engine.build(rec, sp, ro, alloc)
-							if rberr != nil { all_ok = false; break }
-							werr := engine.tokens_of(&rdoc, tape.ROOT, &res.tt, engine.token_tape_take, alloc)
-							tape.destroy_document(&rdoc)
-							if werr != nil { all_ok = false; break }
-							cnt += 1
-						}
-						if all_ok && it.tail_err == nil && cnt > 1 && engine.token_tape_take(&res.tt, .Close, "") == nil {
-							if tdoc, derr := engine.token_tape_document(&res.tt); derr == nil {
-								res.doc, res.using_tt, keep = tdoc, true, true
-								return res, true
-							}
-						}
-					}
-				}
-			}
-		}
-		_ = print_tape_error(stderr_w, display, berr, src, sp, no_snippet = no_snip)
-		return {}, false
+	if force_array {
+		return build_diff_array_doc(src, display, sp, .Concatenated, ro, int(o.budget.depth), stderr_w, alloc, no_snip)
 	}
-	// Multi-document stream array builder (handles 0, 1, or N documents uniformly for diff).
-	it, iok := rec_loop_open(src, sp, .Concatenated, ro, false, display, stderr_w, alloc, no_snippet = no_snip)
-	if !iok { return {}, false }
+	bdoc, berr := engine.build(src, sp, ro, alloc)
+	if berr == nil {
+		return {doc = bdoc}, true
+	}
+	// Multi-doc YAML, multi-item CBOR, or concatenated JSON fallback for diff.
+	if promote_single_framing(e, fr) == .Concatenated || (fr == .Single && e.family == .Json) {
+		if arr, aok := build_diff_array_doc(src, display, sp, .Concatenated, ro, int(o.budget.depth), io.Writer{}, alloc, no_snip, min_docs = 2); aok {
+			return arr, true
+		}
+	}
+	_ = print_tape_error(stderr_w, display, berr, src, sp, no_snippet = no_snip)
+	return {}, false
+}
+
+// Parses a multi-document stream into per-document `tape.Document`s in document order.
+// Shared by `diff --emit-patch` and `edit --patch`.
+@(private)
+collect_record_docs :: proc(
+	src: []u8,
+	sp: engine.Spec,
+	fr: engine.Framing,
+	ro: tape.Options,
+	alloc: runtime.Allocator,
+	display := "",
+	stderr_w: io.Writer = {},
+	no_snippet := false,
+) -> (docs: [dynamic]tape.Document, ok: bool) {
+	docs.allocator = alloc
+	it, iok := rec_loop_open(src, sp, fr, ro, false, display, stderr_w, alloc, no_snippet = no_snippet)
+	if !iok { delete(docs); return {}, false }
 	defer rec_loop_close(&it)
-	if engine.token_tape_start(&res.tt, false, int(o.budget.depth), alloc) != nil { return {}, false }
-	keep := false
-	defer if !keep { engine.token_tape_drop(&res.tt) }
-	if engine.token_tape_take(&res.tt, .Array, "") != nil { return {}, false }
+	good := true
 	for rec, rinfo, err in rec_loop_next(&it) {
-		if err != nil { _ = print_tape_error(stderr_w, display, err, src, sp, no_snippet = no_snip); return {}, false }
+		if err != nil {
+			if stderr_w.procedure != nil { _ = print_tape_error(stderr_w, display, err, src, sp, no_snippet = no_snippet) }
+			good = false
+			break
+		}
 		rdoc, berr := engine.build(rec, sp, ro, alloc)
-		if berr != nil { _ = print_tape_error(stderr_w, display, berr, rec, sp, false, src, rinfo.lo, no_snippet = no_snip); return {}, false }
-		werr := engine.tokens_of(&rdoc, tape.ROOT, &res.tt, engine.token_tape_take, alloc)
-		tape.destroy_document(&rdoc)
-		if werr != nil { return {}, false }
+		if berr != nil {
+			if stderr_w.procedure != nil { _ = print_tape_error(stderr_w, display, berr, rec, sp, false, src, rinfo.lo, no_snippet = no_snippet) }
+			good = false
+			break
+		}
+		if _, aerr := append(&docs, rdoc); aerr != nil {
+			tape.destroy_document(&rdoc)
+			good = false
+			break
+		}
 	}
-	if it.tail_err != nil || engine.token_tape_take(&res.tt, .Close, "") != nil { return {}, false }
-	tdoc, derr := engine.token_tape_document(&res.tt)
-	if derr != nil { return {}, false }
-	res.doc, res.using_tt, keep = tdoc, true, true
-	return res, true
+	if good && it.tail_err == nil { return docs, true }
+	for &d in docs { tape.destroy_document(&d) }
+	delete(docs)
+	return {}, false
+}
+
+@(private = "file")
+collect_diff_patch_docs :: proc(
+	o: ^Options,
+	src: []u8,
+	display: string,
+	sp: engine.Spec,
+	fr: engine.Framing,
+	ro: tape.Options,
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+) -> (docs: [dynamic]tape.Document, ok: bool) {
+	no_snip := len(o.redact_paths) > 0
+	e, _ := engine.entry_of_spec(sp)
+	if !e.tabular && (fr == .Lines || fr == .Seq) {
+		return collect_record_docs(src, sp, fr, ro, alloc, display, stderr_w, no_snip)
+	}
+	bdoc, berr := engine.build(src, sp, ro, alloc)
+	if berr == nil {
+		docs.allocator = alloc
+		if _, aerr := append(&docs, bdoc); aerr != nil {
+			tape.destroy_document(&bdoc)
+			delete(docs)
+			return {}, false
+		}
+		return docs, true
+	}
+	if promote_single_framing(e, fr) == .Concatenated || (fr == .Single && e.family == .Json) {
+		if cdocs, cok := collect_record_docs(src, sp, .Concatenated, ro, alloc, no_snippet = no_snip); cok {
+			if len(cdocs) > 1 { return cdocs, true }
+			for &d in cdocs { tape.destroy_document(&d) }
+			delete(cdocs)
+		}
+	}
+	_ = print_tape_error(stderr_w, display, berr, src, sp, no_snippet = no_snip)
+	return {}, false
 }
 
 run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io.Writer, runner: ^tape.Runner, alloc: runtime.Allocator, rctx: ^Run_Ctx = nil) -> int {
@@ -135,10 +187,6 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	has_rules := o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
 
 	if (o.old_schema != "" || o.new_schema != "") && len(o.files) == 1 {
-		sp_file := o.old_schema if o.old_schema != "" else o.new_schema
-		sc, _, ok := compile_schema_file(o, sp_file, stderr_w, alloc, stdin_override, strict_ddl_checks = false)
-		defer if !fast_exit { schema.destroy(sc) }
-		if !ok { return EXIT_USAGE }
 		fp: File_Policy
 		file_o := o^
 		if has_rules {
@@ -146,6 +194,12 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 			file_o = options_with_policy(o, &fp)
 		}
 		defer file_policy_destroy(&fp)
+		sp_file := o.old_schema if o.old_schema != "" else o.new_schema
+		sc_o := file_o
+		sc_o.schema_as_array = schema_array_for_file(&sc_o, o.files[0], alloc)
+		sc, _, ok := compile_schema_file(&sc_o, sp_file, stderr_w, alloc, stdin_override, strict_ddl_checks = false)
+		defer if !fast_exit { schema.destroy(sc) }
+		if !ok { return EXIT_USAGE }
 		sp, _ := detect_file_spec(&file_o, o.files[0], alloc)
 		e_f, _ := engine.entry_of_spec(sp)
 		v, rok := read_input_view(o.files[0], stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(e_f), opts = &file_o, spec_hint = sp)
@@ -237,13 +291,6 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 		eb, _ = engine.entry_of_spec(sp_b)
 	}
 
-	da, build_a := build_diff_document(&file_oa, src_a, "<stdin>" if o.files[0] == "-" else o.files[0], sp_a, fr_a, read_opts_of(&file_oa, sp_a, runner, xml_transcoded = va.transcoded), stderr_w, alloc)
-	if !build_a { return EXIT_RUNTIME }
-	defer if !fast_exit { diff_doc_destroy(&da) }
-	db, build_b := build_diff_document(&file_ob, src_b, "<stdin>" if o.files[1] == "-" else o.files[1], sp_b, fr_b, read_opts_of(&file_ob, sp_b, runner, xml_transcoded = vb.transcoded), stderr_w, alloc)
-	if !build_b { return EXIT_RUNTIME }
-	defer if !fast_exit { diff_doc_destroy(&db) }
-
 	markup_attrs := ea.family == .Html || ea.family == .Xml || eb.family == .Html || eb.family == .Xml
 	dopts := engine.Diff_Options{
 		arrays     = o.diff_arrays,
@@ -253,15 +300,52 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 		max_depth  = int(o.budget.depth),
 	}
 	if o.emit_patch {
-		patch, perr := engine.diff_to_patch(&da.doc, &db.doc, dopts, alloc)
-		if perr != nil { return EXIT_RUNTIME }
-		defer if !fast_exit { engine.destroy_diff_patch(&patch) }
-		if patch.too_deep { fmt.wprintln(stderr_w, "stury: budget exceeded: value nests past --max-depth"); return EXIT_RUNTIME }
-		pcode := print_rfc6902_patch(&osink, &patch, stderr_w, alloc)
-		if pcode != EXIT_OK { return pcode }
+		// Parse per-document directly so multi-document streams never build a
+		// synthetic wrapping array only to discard and re-parse it.
+		ads, ok_da := collect_diff_patch_docs(&file_oa, src_a, "<stdin>" if o.files[0] == "-" else o.files[0], sp_a, fr_a, read_opts_of(&file_oa, sp_a, runner, xml_transcoded = va.transcoded), stderr_w, alloc)
+		if !ok_da { return EXIT_RUNTIME }
+		defer if !fast_exit {
+			for &d in ads { tape.destroy_document(&d) }
+			delete(ads)
+		}
+		bds, ok_db := collect_diff_patch_docs(&file_ob, src_b, "<stdin>" if o.files[1] == "-" else o.files[1], sp_b, fr_b, read_opts_of(&file_ob, sp_b, runner, xml_transcoded = vb.transcoded), stderr_w, alloc)
+		if !ok_db { return EXIT_RUNTIME }
+		defer if !fast_exit {
+			for &d in bds { tape.destroy_document(&d) }
+			delete(bds)
+		}
+		if len(ads) != len(bds) {
+			fmt.wprintf(stderr_w, "stury: --emit-patch requires both inputs to have the same number of documents (OLD has %d, NEW has %d)\n", len(ads), len(bds))
+			return EXIT_USAGE
+		}
+		if len(ads) == 0 {
+			if !out_stream_bytes_nl(&osink, transmute([]u8)string("[]")) || !out_stream_flush(&osink) { return report_stdout_error(stderr_w, osink.io_err) }
+			return EXIT_OK
+		}
+		any_ops := false
+		for i in 0 ..< len(ads) {
+			patch, perr := engine.diff_to_patch(&ads[i], &bds[i], dopts, alloc)
+			if perr != nil { return EXIT_RUNTIME }
+			if patch.too_deep {
+				if !fast_exit { engine.destroy_diff_patch(&patch) }
+				fmt.wprintln(stderr_w, "stury: budget exceeded: value nests past --max-depth")
+				return EXIT_RUNTIME
+			}
+			if len(patch.ops) > 0 { any_ops = true }
+			pcode := print_rfc6902_patch(&osink, &patch, stderr_w, alloc, compact = len(ads) > 1)
+			if !fast_exit { engine.destroy_diff_patch(&patch) }
+			if pcode != EXIT_OK { return pcode }
+		}
 		if !out_stream_flush(&osink) { return report_stdout_error(stderr_w, osink.io_err) }
-		return EXIT_FALSY if len(patch.ops) > 0 else EXIT_OK
+		return EXIT_FALSY if any_ops else EXIT_OK
 	}
+
+	da, build_a := build_diff_document(&file_oa, src_a, "<stdin>" if o.files[0] == "-" else o.files[0], sp_a, fr_a, read_opts_of(&file_oa, sp_a, runner, xml_transcoded = va.transcoded), stderr_w, alloc)
+	if !build_a { return EXIT_RUNTIME }
+	defer if !fast_exit { diff_doc_destroy(&da) }
+	db, build_b := build_diff_document(&file_ob, src_b, "<stdin>" if o.files[1] == "-" else o.files[1], sp_b, fr_b, read_opts_of(&file_ob, sp_b, runner, xml_transcoded = vb.transcoded), stderr_w, alloc)
+	if !build_b { return EXIT_RUNTIME }
+	defer if !fast_exit { diff_doc_destroy(&db) }
 	if o.emit_merge_patch {
 		h: query.Heap
 		query.heap_init(&h, alloc, memory_limit = o.budget.memory, depth = int(o.budget.depth))
@@ -323,7 +407,7 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 }
 
 @(private = "file")
-print_rfc6902_patch :: proc(osink: ^Out_Stream, patch: ^engine.Diff_Patch, stderr_w: io.Writer, alloc: runtime.Allocator) -> int {
+print_rfc6902_patch :: proc(osink: ^Out_Stream, patch: ^engine.Diff_Patch, stderr_w: io.Writer, alloc: runtime.Allocator, compact := false) -> int {
 	tt: engine.Write_Token_Tape
 	if engine.token_tape_start(&tt, false, 0, alloc) != nil { return EXIT_RUNTIME }
 	defer engine.token_tape_drop(&tt)
@@ -351,7 +435,7 @@ print_rfc6902_patch :: proc(osink: ^Out_Stream, patch: ^engine.Diff_Patch, stder
 	if engine.token_tape_take(&tt, .Close, "") != nil { return EXIT_RUNTIME }
 	doc, derr := engine.token_tape_document(&tt)
 	if derr != nil { return EXIT_RUNTIME }
-	txt, _, werr := engine.write(&doc, engine.spec_of_id(.Json), {indent = 2}, alloc)
+	txt, _, werr := engine.write(&doc, engine.spec_of_id(.Json), {indent = 0 if compact else 2}, alloc)
 	if werr != nil {
 		emsg := write_error_string(werr, alloc)
 		fmt.wprintf(stderr_w, "stury: error: %s\n", emsg)

@@ -239,3 +239,47 @@ repl_slurpfile_ndjson_and_output_memory_budget :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(r.stderr, "memory limit"), r.stderr)
 	}
 }
+
+@(test)
+repl_query_output_amplification_cap :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Deeply nested document (3400 deep): pretty-printing with a wide indent blows
+	// past the 64 MiB / 100x amplification cap from a ~7 KiB cached input.
+	nest_sb := strings.builder_make(); defer strings.builder_destroy(&nest_sb)
+	for _ in 0 ..< 3400 { strings.write_byte(&nest_sb, '[') }
+	for _ in 0 ..< 3400 { strings.write_byte(&nest_sb, ']') }
+	nest := strings.to_string(nest_sb)
+	data_sb := strings.builder_make(); defer strings.builder_destroy(&data_sb)
+	strings.write_string(&data_sb, `{"a":1,"n":`)
+	strings.write_string(&data_sb, nest)
+	strings.write_string(&data_sb, "}")
+	data := strings.to_string(data_sb)
+
+	// A normal filter succeeds, an amplifying filter fails with the budget
+	// diagnostic (no partial preview/stdout committed), and `:q` still emits
+	// the last successful filter's output.
+	r := invoke_repl({"--repl", "--indent", "7"}, transmute([]u8)data, ".a\n.\n:q\n")
+	defer run_out_destroy(&r)
+	testing.expect_value(t, r.code, 0)
+	testing.expect_value(t, r.stdout, "1\n")
+	testing.expect(t, strings.contains(r.stderr, "budget exceeded"), r.stderr)
+	testing.expect(t, strings.contains(r.stderr, "amplification limit"), r.stderr)
+	testing.expectf(t, len(r.stderr) < 65536, "failed preview leaked to stderr: %d bytes", len(r.stderr))
+
+	// `--max-memory` interaction: with a small memory budget the 64 MiB floor
+	// drops to the remaining budget; the amplifying filter fails with a
+	// budget/memory diagnostic naming `--max-memory` and commits no stdout.
+	// (In the buffered REPL the budgeted allocator may trip before the cap
+	// flush, so either budget diagnostic is accepted here.)
+	small_sb := strings.builder_make(); defer strings.builder_destroy(&small_sb)
+	for _ in 0 ..< 200 { strings.write_byte(&small_sb, '[') }
+	for _ in 0 ..< 200 { strings.write_byte(&small_sb, ']') }
+	small_nest := strings.to_string(small_sb)
+	rm := invoke_repl({"--repl", "--max-memory", "131072", "--indent", "7"}, transmute([]u8)small_nest, ".\n:q\n")
+	defer run_out_destroy(&rm)
+	testing.expect_value(t, rm.code, 0)
+	testing.expect_value(t, rm.stdout, "")
+	testing.expect(t, strings.contains(rm.stderr, "--max-memory"), rm.stderr)
+	testing.expect(t, strings.contains(rm.stderr, "memory limit") || strings.contains(rm.stderr, "budget exceeded"), rm.stderr)
+}

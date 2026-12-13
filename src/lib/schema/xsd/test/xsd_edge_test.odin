@@ -5,8 +5,10 @@ import "core:testing"
 import "stury:formats/xml"
 import "stury:lib/core/tape"
 import "stury:lib/schema/check"
+import "stury:lib/schema/rules"
 import "stury:lib/schema/schema"
 import "stury:lib/schema/xsd"
+import "stury:testkit/mock"
 import "stury:testkit/util"
 
 // Empty XML elements (`<e/>`, `<e></e>`), `nillable` on enums/unions/simpleContent,
@@ -931,6 +933,17 @@ xsd_simple_types_lists_temporals_and_facets :: proc(t: ^testing.T) {
 	expect_json(t, c_temp, `{"r":{"d":"2026-04-01Z","dt":"2026-04-01T12:00:00","dts":"2026-04-01T12:00:00+02:00","t":"08:30:00","dur":"-P1Y2D","b64":"SGVs\nbG8="}}`, true)
 	expect_json(t, c_temp, `{"r":{"d":"2026-04-01+02:00","dur":"PT1.5S"}}`, true)
 	expect_json(t, c_temp, `{"r":{"d":"2026-13-01"}}`, false)
+	// Leap days: the lexical pattern admits 02-29, the scalar calendar check rejects non-leap years.
+	expect_json(t, c_temp, `{"r":{"d":"2024-02-29"}}`, true)
+	expect_json(t, c_temp, `{"r":{"d":"2000-02-29Z"}}`, true)
+	expect_json(t, c_temp, `{"r":{"d":"-0004-02-29"}}`, true)
+	expect_json(t, c_temp, `{"r":{"d":"2025-02-29"}}`, false)
+	expect_json(t, c_temp, `{"r":{"d":"1900-02-29"}}`, false)
+	expect_json(t, c_temp, `{"r":{"d":"2026-04-31"}}`, false)
+	expect_json(t, c_temp, `{"r":{"dt":"2024-02-29T12:00:00Z"}}`, true)
+	expect_json(t, c_temp, `{"r":{"dt":"2025-02-29T12:00:00Z"}}`, false)
+	expect_json(t, c_temp, `{"r":{"dts":"2024-02-29T12:00:00+02:00"}}`, true)
+	expect_json(t, c_temp, `{"r":{"dts":"2025-02-29T12:00:00+02:00"}}`, false)
 	expect_json(t, c_temp, `{"r":{"dts":"2026-04-01T12:00:00"}}`, false)
 	expect_json(t, c_temp, `{"r":{"dur":"P1W"}}`, false)
 	expect_json(t, c_temp, `{"r":{"dur":"P"}}`, false)
@@ -1339,5 +1352,107 @@ xsd_sample_emits_valid_xml_with_ns_and_attrs :: proc(t: ^testing.T) {
 		testing.expectf(t, strings.contains(xml_str, `sku="`), "missing required item attr sku in %s", xml_str)
 		testing.expectf(t, strings.contains(xml_str, `qty="`), "missing required item attr qty in %s", xml_str)
 		expect_xml(t, c, xml_str, true)
+	}
+}
+
+@(test)
+xsd_calendar_dedup_value_and_bare_leaf :: proc(t: ^testing.T) {
+	util.deadline(t)
+
+	// 1. Two sibling properties with the exact same regex pattern (sharing one compiled
+	// `b.programs` pointer) where one has `xsd_calendar = true` and one `false` must NOT
+	// be deduplicated into a single leaf in `plan_resolve.leaf_bytes` (in either order).
+	for date_first in ([2]bool{false, true}) {
+		b := mock.db_init()
+		pat := `^[0-9]{4}-[0-9]{2}-[0-9]{2}$`
+		raw_n := mock.make_node({.String}, {pattern = pat})
+		cal_n := mock.make_node({.String}, {pattern = pat})
+		cal_n.xsd_calendar = true
+		raw_id := mock.db_node(&b, raw_n)
+		cal_id := mock.db_node(&b, cal_n)
+		members := [2]rules.Member{
+			{name = "real_date", node = cal_id, required = true},
+			{name = "raw_pat", node = raw_id, required = true},
+		} if date_first else [2]rules.Member{
+			{name = "raw_pat", node = raw_id, required = true},
+			{name = "real_date", node = cal_id, required = true},
+		}
+		b.d.root = mock.db_node(&b, mock.db_object(&b, {members = members[:], additional = rules.NONE, keys = rules.NONE}))
+		plan := mock.db_compile(t, &b)
+		defer check.plan_destroy(&plan)
+
+		r_ok := mock.check_text(`{"raw_pat":"2023-02-29","real_date":"2024-02-29"}`, &plan)
+		defer check.result_destroy(&r_ok)
+		testing.expectf(t, r_ok.valid, "date_first=%v: expected raw_pat=2023-02-29 + real_date=2024-02-29 to pass, got %v", date_first, r_ok.err.kind)
+
+		r_bad := mock.check_text(`{"raw_pat":"2024-02-29","real_date":"2023-02-29"}`, &plan)
+		defer check.result_destroy(&r_bad)
+		testing.expectf(t, !r_bad.valid, "date_first=%v: expected real_date=2023-02-29 to fail", date_first)
+	}
+
+	// 2. XSD `xs:date` enforces calendar leap years across XML, JSON, and `check.check_value`.
+	{
+		c := must_compile_xsd(t, `
+		<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+			<xs:element name="r">
+				<xs:complexType>
+					<xs:sequence>
+						<xs:element name="raw_pat">
+							<xs:simpleType>
+								<xs:restriction base="xs:string">
+									<xs:pattern value="[0-9]{4}-[0-9]{2}-[0-9]{2}"/>
+								</xs:restriction>
+							</xs:simpleType>
+						</xs:element>
+						<xs:element name="real_date" type="xs:date"/>
+					</xs:sequence>
+				</xs:complexType>
+			</xs:element>
+		</xs:schema>`)
+		defer destroy(c)
+		expect_json(t, c, `{"r":{"raw_pat":"2023-02-29","real_date":"2024-02-29"}}`, true)
+		expect_json(t, c, `{"r":{"raw_pat":"2024-02-29","real_date":"2023-02-29"}}`, false)
+		expect_xml(t, c, `<r><raw_pat>2023-02-29</raw_pat><real_date>2024-02-29</real_date></r>`, true)
+		expect_xml(t, c, `<r><raw_pat>2024-02-29</raw_pat><real_date>2023-02-29</real_date></r>`, false)
+
+		good_inner := [2]rules.Member_Value{
+			{key = "raw_pat", value = rules.Value(string("2023-02-29"))},
+			{key = "real_date", value = rules.Value(string("2024-02-29"))},
+		}
+		good_root := [1]rules.Member_Value{{key = "r", value = rules.Value(good_inner[:])}}
+		rg := check.check_value(rules.Value(good_root[:]), &c.plan)
+		defer check.result_destroy(&rg)
+		testing.expect(t, rg.valid)
+
+		bad_inner := [2]rules.Member_Value{
+			{key = "raw_pat", value = rules.Value(string("2024-02-29"))},
+			{key = "real_date", value = rules.Value(string("2023-02-29"))},
+		}
+		bad_root := [1]rules.Member_Value{{key = "r", value = rules.Value(bad_inner[:])}}
+		rb := check.check_value(rules.Value(bad_root[:]), &c.plan)
+		defer check.result_destroy(&rb)
+		testing.expect(t, !rb.valid)
+	}
+
+	// 3. Bare `xsd_calendar` node without pattern must not hit Pure_String / ASCII fast-path / trivial shortcuts.
+	{
+		b := mock.db_init()
+		n := mock.make_node({.String})
+		n.xsd_calendar = true
+		b.d.root = mock.db_node(&b, n)
+		plan := mock.db_compile(t, &b)
+		defer check.plan_destroy(&plan)
+
+		ok_r := mock.check_text(`"2024-02-29"`, &plan)
+		defer check.result_destroy(&ok_r)
+		testing.expect(t, ok_r.valid)
+
+		bad_r := mock.check_text(`"2023-02-29"`, &plan)
+		defer check.result_destroy(&bad_r)
+		testing.expect(t, !bad_r.valid)
+
+		bad_v := check.check_value(rules.Value(string("2023-02-29")), &plan)
+		defer check.result_destroy(&bad_v)
+		testing.expect(t, !bad_v.valid)
 	}
 }

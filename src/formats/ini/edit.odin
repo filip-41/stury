@@ -115,6 +115,67 @@ ini_spell_key :: proc(key: string, out: ^[dynamic]u8) -> edit.Error {
 	return nil
 }
 
+// Spells a newly inserted `[section]` block from overlay handle `h` into `out`, leaving every existing byte untouched.
+@(private = "file")
+ini_spell_section :: proc(
+	ov: ^Overlay,
+	h: Handle,
+	key: string,
+	spec: Spec,
+	eol: string,
+	ascii: bool,
+	scratch: runtime.Allocator,
+	out: ^[dynamic]u8,
+) -> edit.Error {
+	if !is_valid_ini_key(key) {
+		return edit.refuse(.Bad_Name, "invalid INI section name")
+	}
+	tmp_doc := edit.materialize_subtree(ov, h, tape.NO_NODE, {wrap_key = key}, scratch) or_return
+	defer tape.destroy_document(&tmp_doc)
+	encoded, _, werr := write(&tmp_doc, spec, {ascii = ascii}, scratch)
+	if werr != nil {
+		return edit.convert_write_error(werr, ops_write.Refused, "value cannot be spelled in INI", "INI write failed")
+	}
+	defer delete(encoded, scratch)
+	if eol == "\n" {
+		append(out, ..encoded) or_return
+	} else {
+		start := 0
+		for i in 0 ..< len(encoded) {
+			if encoded[i] == '\n' {
+				append(out, ..encoded[start:i]) or_return
+				append(out, eol) or_return
+				start = i + 1
+			}
+		}
+		if start < len(encoded) {
+			append(out, ..encoded[start:]) or_return
+		}
+	}
+	return nil
+}
+
+@(private = "file")
+ends_with_blank_line :: proc "contextless" (src: []u8, bom_len: u64) -> bool #no_bounds_check {
+	n := len(src)
+	lo := int(bom_len)
+	if n <= lo {
+		return false
+	}
+	i := n
+	if src[i - 1] == '\n' {
+		i -= 1
+		if i > lo && src[i - 1] == '\r' {
+			i -= 1
+		}
+	} else if src[i - 1] == '\r' {
+		i -= 1
+	} else {
+		return false
+	}
+	return i > lo && (src[i - 1] == '\n' || src[i - 1] == '\r')
+}
+
 // Spells a scalar value from overlay handle `h` into `out` using INI minimal quoting rules.
 // Returns `is_scalar = false` when the value is a container or null (caller falls back or refuses).
 @(private = "file")
@@ -388,6 +449,49 @@ doc_has_nonmonotonic_lo :: proc(doc: ^tape.Document) -> bool #no_bounds_check {
 	return false
 }
 
+// Returns the earliest line start among `kind` comment facts on `node`, clamped by `cur`.
+@(private = "file")
+earliest_comment_line :: proc "contextless" (doc: ^tape.Document, node: tape.Node_Index, kind: tape.Fact_Kind, cur: u64) -> u64 #no_bounds_check {
+	if kind not_in doc.present || node == tape.NO_NODE {
+		return cur
+	}
+	lo := cur
+	for f in tape.facts_of(doc, node) {
+		if f.kind == kind {
+			cl := ini_line_start(doc.src, f.lo)
+			if cl < lo {
+				lo = cl
+			}
+		}
+	}
+	return lo
+}
+
+// Reports whether `doc.src` contains reopened `[section]` blocks (interleaved `[a]..[b]..[a]` or consecutive `[a]..[a]`).
+@(private = "file")
+doc_has_reopened_sections :: proc(doc: ^tape.Document, base_list: []Base_Member, bom_len: u64) -> bool #no_bounds_check {
+	sec_count := 0
+	for bm in base_list {
+		if bm.is_obj {
+			sec_count += 1
+		}
+	}
+	hdr_count := 0
+	src := doc.src
+	n := u64(len(src))
+	for p := bom_len; p < n; {
+		q := p
+		for q < n && config.is_hws(src[q]) {
+			q += 1
+		}
+		if q < n && src[q] == '[' {
+			hdr_count += 1
+		}
+		p = ini_next_line(src, q)
+	}
+	return hdr_count != sec_count || doc_has_nonmonotonic_lo(doc)
+}
+
 @(private = "file")
 INI_COMMENT_SPEC :: edit.Line_Comment_Spec{
 	prefix      = "#",
@@ -422,8 +526,12 @@ emit_container_splices :: proc(
 	survived := make([]bool, len(base_list), scratch)
 	defer delete(survived, scratch)
 
+	// Root scalars splice at ins_pos; new sections splice at EOF. Keeping them in separate buffers
+	// prevents a root scalar inserted together with a new section from landing inside a section.
 	insert_buf := make([dynamic]u8, scratch)
 	defer delete(insert_buf)
+	section_buf := make([dynamic]u8, scratch)
+	defer delete(section_buf)
 
 	bom_len := u64(spell.bom_length(doc.src))
 
@@ -459,21 +567,8 @@ emit_container_splices :: proc(
 		if has_global {
 			ins_pos = last_global_hi
 		} else if has_sec {
-			ins_pos = first_sec_lo
+			ins_pos = max(earliest_comment_line(doc, first_sec_node, .Comment, first_sec_lo), bom_len)
 			ins_before_section = true
-			if .Comment in doc.present && first_sec_node != tape.NO_NODE {
-				for f in tape.facts_of(doc, first_sec_node) {
-					if f.kind == .Comment {
-						cl := ini_line_start(doc.src, f.lo)
-						if cl < ins_pos {
-							ins_pos = cl
-						}
-					}
-				}
-			}
-			if ins_pos < bom_len {
-				ins_pos = bom_len
-			}
 		}
 	} else {
 		// Section inserts go right after the last base entry of this section, or after its `[section]` header line.
@@ -495,19 +590,31 @@ emit_container_splices :: proc(
 		}
 	}
 
+	reopened_checked, reopened := false, false
 	prev_base_idx := -1
-	saw_insert := false
+	saw_scalar_insert := false
+	saw_section_insert := false
 	for m in members {
 		if m.is_inserted {
-			saw_insert = true
 			// Check for fact edits on inserted node.
 			if cn, cok := edit.get_node(ov, m.handle); cok && len(cn.facts) > 0 {
 				return true, nil
 			}
-			// New section or non-scalar value -> full spell (or refusal via write).
+			// A new section is spliced at EOF; existing sections and their bytes stay untouched.
 			if edit.node_kind(ov, m.handle) >= .Array {
-				return true, nil
+				if !is_root {
+					return true, nil
+				}
+				saw_section_insert = true
+				if len(section_buf) > 0 {
+					append(&section_buf, eol) or_return
+				} else if len(doc.src) > int(bom_len) && !ends_with_blank_line(doc.src, bom_len) {
+					append(&section_buf, eol) or_return
+				}
+				ini_spell_section(ov, m.handle, m.key, spec, eol, ascii, scratch, &section_buf) or_return
+				continue
 			}
+			saw_scalar_insert = true
 			vbuf := make([dynamic]u8, scratch)
 			defer delete(vbuf)
 			is_sc := ini_spell_scalar(ov, m.handle, spec, budget, &vbuf, ascii, scratch) or_return
@@ -534,14 +641,38 @@ emit_container_splices :: proc(
 		prev_base_idx = m.base_idx
 		survived[m.base_idx] = true
 		bm := base_list[m.base_idx]
-		if saw_insert && (!is_root || !bm.is_obj) {
+		if bm.is_obj {
+			if saw_section_insert {
+				return true, nil
+			}
+		} else if saw_scalar_insert || saw_section_insert {
 			return true, nil
 		}
 
 		if bm.is_obj {
-			// Section member under root: rename/replace/fact-edit falls back to full spell; nested edits splice in-place!
+			// Section member under root: rename splices the header key; replace/fact edits (or reopened sections) fall back to full spell.
 			if m.renamed {
-				return true, nil
+				if !reopened_checked {
+					reopened = doc_has_reopened_sections(doc, base_list[:], bom_len)
+					reopened_checked = true
+				}
+				if reopened {
+					return true, nil
+				}
+				kbuf := make([dynamic]u8, scratch)
+				pushed := false
+				defer if !pushed { delete(kbuf) }
+				ini_spell_key(m.key, &kbuf) or_return
+				kt := doc.nodes[bm.kn]
+				append(splices, edit.Splice{
+					lo        = kt.lo,
+					hi        = kt.lo + u64(kt.n),
+					text      = kbuf[:],
+					seq       = len(splices),
+					base_node = bm.kn,
+				}) or_return
+				append(owned_bufs, kbuf) or_return
+				pushed = true
 			}
 			if m.handle == edit.NO_HANDLE {
 				continue
@@ -647,13 +778,45 @@ emit_container_splices :: proc(
 		}
 	}
 
-	// Emit line deletions for removed base scalar members; any removed section falls back to full spell.
+	// Emit line deletions for removed base scalar members and whole-section splices for removed sections.
 	for bm, idx in base_list {
 		if survived[idx] {
 			continue
 		}
 		if bm.is_obj {
-			return true, nil
+			if !reopened_checked {
+				reopened = doc_has_reopened_sections(doc, base_list[:], bom_len)
+				reopened_checked = true
+			}
+			if reopened {
+				return true, nil
+			}
+			sec_lo := max(ini_line_start(doc.src, doc.nodes[bm.kn].lo), bom_len)
+			sec_hi := u64(len(doc.src))
+			next_sec_node := tape.NO_NODE
+			// Non-reopened sections are monotonic in `base_list`, so the first later section is the immediate successor.
+			for j := idx + 1; j < len(base_list); j += 1 {
+				if base_list[j].is_obj {
+					sec_hi = ini_line_start(doc.src, doc.nodes[base_list[j].kn].lo)
+					next_sec_node = base_list[j].vn
+					break
+				}
+			}
+			if next_sec_node != tape.NO_NODE {
+				sec_hi = earliest_comment_line(doc, next_sec_node, .Comment, sec_hi)
+			} else {
+				sec_hi = earliest_comment_line(doc, tape.ROOT, .Comment_Foot, sec_hi)
+			}
+			if sec_hi < sec_lo {
+				return true, nil
+			}
+			append(splices, edit.Splice{
+				lo        = sec_lo,
+				hi        = sec_hi,
+				seq       = len(splices),
+				base_node = bm.vn,
+			}) or_return
+			continue
 		}
 		kt := doc.nodes[bm.kn]
 		_, val_hi := ini_value_span(doc.src, doc.nodes[bm.vn])
@@ -667,6 +830,9 @@ emit_container_splices :: proc(
 		}) or_return
 	}
 
+	// Scalars splice at ins_pos; sections splice at EOF. When both are present and ins_pos is EOF the two
+	// zero-length splices share EOF: apply_splices orders equal-lo inserts by seq, so scalars (appended first)
+	// land before the new section header.
 	if len(insert_buf) > 0 {
 		full_ins := make([dynamic]u8, scratch)
 		pushed := false
@@ -698,6 +864,42 @@ emit_container_splices :: proc(
 			flags = flags,
 		}) or_return
 		append(owned_bufs, full_ins) or_return
+		pushed = true
+	}
+	if len(section_buf) > 0 {
+		eof := u64(len(doc.src))
+		full_sec := make([dynamic]u8, scratch)
+		pushed := false
+		defer if !pushed { delete(full_sec) }
+		scalar_at_eof := len(insert_buf) > 0 && ins_pos == eof && !ins_before_section
+		if scalar_at_eof {
+			// Scalar text ends with eol; add a blank separator unless section_buf already starts with one.
+			if !(len(section_buf) > 0 && (section_buf[0] == '\n' || section_buf[0] == '\r')) {
+				append(&full_sec, eol) or_return
+			}
+		} else if eof > bom_len && doc.src[eof - 1] != '\n' && doc.src[eof - 1] != '\r' {
+			covered_by_del := false
+			for sp in splices {
+				if sp.hi == eof && len(sp.text) == 0 && sp.lo < sp.hi {
+					if sp.lo <= bom_len || doc.src[sp.lo - 1] == '\n' || doc.src[sp.lo - 1] == '\r' {
+						covered_by_del = true
+					}
+					break
+				}
+			}
+			if !covered_by_del {
+				append(&full_sec, eol) or_return
+			}
+		}
+		append(&full_sec, ..section_buf[:]) or_return
+		append(splices, edit.Splice{
+			lo    = eof,
+			hi    = eof,
+			text  = full_sec[:],
+			seq   = len(splices),
+			flags = {.End_Insert},
+		}) or_return
+		append(owned_bufs, full_sec) or_return
 		pushed = true
 	}
 

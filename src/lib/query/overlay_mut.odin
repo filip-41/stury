@@ -54,7 +54,12 @@ overlay_fact_read :: #force_no_inline proc(h: ^Heap, v: Value, kind: tape.Fact_K
 		}
 	}
 	if fo, fok := edit.find_fact_override(ob.ov, eh, kind); fok {
-		if fo.deleted { return NULL, .Ok }
+		if fo.deleted {
+			if kind == .Template_Syntax && edit.node_kind(ob.ov, eh) == .String {
+				return FALSE, .Ok
+			}
+			return NULL, .Ok
+		}
 		#partial switch kind {
 		case .Comment, .Comment_Inline, .Comment_Foot:
 			if len(fo.values) == 0 { return NULL, .Ok }
@@ -67,9 +72,12 @@ overlay_fact_read :: #force_no_inline proc(h: ^Heap, v: Value, kind: tape.Fact_K
 		case .Style:
 			if fo.style == .None { return NULL, .Ok }
 			return text_value(h, tape.STYLE_NAMES[fo.style])
-		case .Tag, .Anchor, .Alias:
+		case .Tag, .Anchor, .Alias, .Formula:
 			if len(fo.values) > 0 { return text_value(h, fo.values[0]) }
 			return NULL, .Ok
+		case .Template_Syntax:
+			if edit.node_kind(ob.ov, eh) != .String { return NULL, .Ok }
+			return TRUE if len(fo.values) > 0 && fo.values[0] == "true" else FALSE, .Ok
 		}
 	}
 	if bn != tape.NO_NODE { return read_base_node_fact(h, ob.doc_block, bn, kind, attr, is_attr) }
@@ -77,6 +85,18 @@ overlay_fact_read :: #force_no_inline proc(h: ^Heap, v: Value, kind: tape.Fact_K
 		if st := edit.inherited_style(ob.ov, n); st != .None {
 			return text_value(h, tape.STYLE_NAMES[st])
 		}
+	}
+	if kind == .Template_Syntax && n.state == .Replaced && n.val.kind == .String {
+		if n.base != tape.NO_NODE && ob.ov.base != nil {
+			if ob.ov.base.partial != nil && !ob.ov.base.partial.facts {
+				h.tainted = true
+				return NULL, .Ok
+			}
+			if tape.template_syntax(ob.ov.base, n.base) {
+				return TRUE, .Ok
+			}
+		}
+		return FALSE, .Ok
 	}
 	return NULL, .Ok
 }
@@ -150,6 +170,9 @@ overlay_write_fact :: #force_no_inline proc(h: ^Heap, v: Value, kind: tape.Fact_
 		vals := [1]string{text_of(nv)}
 		edit_err = edit.set_fact(ob.ov, eh, .Tag, vals[:])
 		if edit_err == nil { edit_err = edit.del_fact(ob.ov, eh, .Tag_Number) }
+	case kind == .Template_Syntax:
+		vals := [1]string{"true" if nt == .True else "false"}
+		edit_err = edit.set_fact(ob.ov, eh, kind, vals[:])
 	case kind == .Style:
 		style, sok := style_named(text_of(nv))
 		if !sok { return NULL, fail_fact_msg(h, "unknown style, the styles are " + STYLE_LIST) }
@@ -278,7 +301,7 @@ copy_base_node_facts :: proc(h: ^Heap, ov: ^edit.Overlay, dst: edit.Handle, d: ^
 			if num, ok := tape.fact_number(doc, f); ok && (num.kind == .Int || (num.kind == .Uint && num.bits <= u64(max(i64)))) {
 				edit.set_tag_number(ov, dst, i64(num.bits)) or_return
 			}
-		case .Tag, .Anchor, .Alias:
+		case .Tag, .Anchor, .Alias, .Formula:
 			vals := [1]string{string(tape.fact_body(doc, f))}
 			edit.set_fact(ov, dst, f.kind, vals[:]) or_return
 		}

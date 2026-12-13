@@ -168,11 +168,37 @@ Column_Pred :: struct {
 	literal:        Value,  // borrowed scalar constant from the program
 }
 
+// Single-table grouped/aggregate query over plain top-level columns, eligible
+// for fused columnar batch execution (Parquet RowGroups) instead of per-row
+// documents. Names are borrowed from the program; `ci` marks an unquoted
+// case-insensitive column reference.
+Column_Agg_Kind :: enum u8 {
+	Count_Star,
+	Count,
+	Sum,
+	Avg,
+	Min,
+	Max,
+}
+
+Column_Agg_Spec :: struct {
+	kind:   Column_Agg_Kind,
+	column: string, // empty for Count_Star
+	ci:     bool,
+}
+
+Column_Agg :: struct {
+	active:     bool,
+	group_cols: []tape.Batch_Col,
+	aggs:       []Column_Agg_Spec,
+}
+
 Hints :: struct {
 	split:        Per_Element_Split,
 	projection:   Projection_Template,
 	conditional:  Conditional_Whole,
 	column_preds: []Column_Pred,
+	column_agg:   Column_Agg,
 }
 
 // What a program reads of one named auxiliary input source.
@@ -370,6 +396,8 @@ destroy_plan :: proc(p: ^Plan) {
 	}
 	delete(p.hints.conditional.pred_ops, p.allocator)
 	delete(p.hints.column_preds, p.allocator)
+	delete(p.hints.column_agg.group_cols, p.allocator)
+	delete(p.hints.column_agg.aggs, p.allocator)
 	p^ = {}
 }
 

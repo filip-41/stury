@@ -326,7 +326,7 @@ Every format below supports strict `validate`, DOM `build`, `write`, and typed O
 | MessagePack (`stury:formats/msgpack`) | `msgpack`, `msgpack:compact` | Ext tags (`tag`, `tag_number`) | Lossless (multi-doc) | Partial scan; multi-doc | ✓ |
 | Arrow IPC (`stury:formats/arrow`) | `arrow` (file), `arrow:stream` | None | Rewrite only | Column-pruned scan | ✓ |
 | Parquet (`stury:formats/parquet`) | `parquet` | None | Rewrite only | Column-pruned scan; parallel RowGroups | ✓ |
-| Spreadsheets (`stury:formats/sheet`) | `xlsx`, `ods` (`--sheet`, `--all-sheets`) | None | Rewrite only | Row scan | ✓ |
+| Spreadsheets (`stury:formats/sheet`) | `xlsx`, `ods` (`--sheet`, `--all-sheets`, `--header-row`, `--skip-hidden-*`) | None | Rewrite only | Row scan | ✓ |
 
 - **Output-only renderers:** `--to table` (aligned text table) and `--to markdown` (Markdown pipe table).
 - **Compression & encoding:** `.gz`, `.zst` (with optional `--zstd-dict`), `.zlib`, `.lz4`, `.bz2`, and `.xz` inputs decompress automatically for all formats (128 MiB max Zstd window, bounded by `--max-memory` / 256 MiB default); `--compress gz|zst|lz4|auto` compresses output, and `--encoding` transcodes UTF-16/UTF-32/Latin-1/Windows-1252.
@@ -410,7 +410,7 @@ main :: proc() {
 `src/capi/stury.h` provides a C99/C11/C\+\+11 ABI with caller-owned arenas and no mutable global state — covering multi-format validation/conversion, lossless overlays, JSON Schema, jq/JSONPath/SQL/XPath queries, streaming HTML rewriting (`lol_html`-style), and Zstandard dictionary/frame compression & decompression (`make test-capi`; see [docs/capi.md](docs/capi.md)):
 
 ```c
-#include "src/capi/stury.h"
+#include "capi/stury.h"
 #include <stdio.h>
 #include <string.h>
 

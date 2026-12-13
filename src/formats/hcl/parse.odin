@@ -23,6 +23,7 @@ Parser :: struct {
 	labels:    [dynamic]Key_Span,
 	fail:      Verdict,
 	done:      bool,
+	templates: bool, // a quoted string or heredoc held a live `${...}` / `%{...}` template
 }
 
 @(private)
@@ -365,6 +366,7 @@ scan_quoted_string :: proc(p: ^Parser, depth: int) -> (tok: tape.Token, ok: bool
 	}
 
 	has_decode := false
+	has_template := false
 	is_ascii := true
 	base := raw_data(p.src)
 	end_ptr := base[n:]
@@ -384,6 +386,9 @@ scan_quoted_string :: proc(p: ^Parser, depth: int) -> (tok: tape.Token, ok: bool
 				sp |= tape.SPELLING_DECODE
 			} else if is_ascii {
 				sp |= tape.SPELLING_ASCII
+			}
+			if has_template {
+				sp |= tape.SPELLING_TEMPLATE
 			}
 			return {lo = u64(body_lo), n = u32(body_len), kind = .String, spelling = sp}, true
 		case '\\':
@@ -406,6 +411,8 @@ scan_quoted_string :: proc(p: ^Parser, depth: int) -> (tok: tape.Token, ok: bool
 				if !scan_template_braces(p, depth + 1, &tpl_ascii) {
 					return {}, false
 				}
+				has_template = true
+				p.templates = true
 				if !tpl_ascii {
 					is_ascii = false
 				}
@@ -605,6 +612,7 @@ scan_heredoc :: proc(p: ^Parser, depth: int) -> (tok: tape.Token, ok: bool) #no_
 		}
 		if line_hi - chk == len(marker) && string(p.src[chk:line_hi]) == string(marker) {
 			// Validate `${...}` and `%{...}` templates inside the heredoc body `[body_lo, line_lo)`.
+			has_template := false
 			cur := body_lo
 			for cur < line_lo {
 				ch := p.src[cur]
@@ -623,6 +631,8 @@ scan_heredoc :: proc(p: ^Parser, depth: int) -> (tok: tape.Token, ok: bool) #no_
 						if !tok_ok {
 							return {}, false
 						}
+						has_template = true
+						p.templates = true
 						cur = p.pos
 						continue
 					}
@@ -632,6 +642,9 @@ scan_heredoc :: proc(p: ^Parser, depth: int) -> (tok: tape.Token, ok: bool) #no_
 			// Leave `p.pos` at `line_hi` (just before `\r\n`, `\n`, or EOF) so the enclosing statement sees the EOL.
 			p.pos = line_hi
 			sp := tape.SPELLING_DECODE | tape.text_style_bits(.Literal) | (SPELLING_HEREDOC_INDENT if indented else SPELLING_HEREDOC)
+			if has_template {
+				sp |= tape.SPELLING_TEMPLATE
+			}
 			return {lo = u64(start), n = u32(line_hi - start), kind = .String, spelling = sp}, true
 		}
 		if !is_line_break(p.src, p.pos) {

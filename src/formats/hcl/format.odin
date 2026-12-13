@@ -136,7 +136,7 @@ text_decoded :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, ext: ^ta
 
 // Extracts the body slice (between opening marker's `\n` and closing marker's preceding `\n`)
 // and computes the minimum leading ASCII space indentation for `<<-` heredocs.
-@(private = "file", require_results)
+@(private, require_results)
 heredoc_body_and_indent :: proc "contextless" (raw: []u8, indented: bool) -> (body: []u8, min_indent: int, ok: bool) #no_bounds_check {
 	n := len(raw)
 	first_nl := -1
@@ -324,7 +324,7 @@ hcl_stream_next :: proc "contextless" (r: ^Hcl_Stream) -> (piece: []u8, ok: bool
 			return r.lit[:2], true
 		}
 		if (ch == '$' || ch == '%') && i + 1 < n && body[i + 1] == '{' {
-			r.tpl_end = config.skip_hcl_template_span(body, i)
+			r.tpl_end, _ = config.skip_hcl_template_span(body, i)
 			continue
 		}
 		seg := i
@@ -497,7 +497,7 @@ skip_quoted_raw :: proc "contextless" (src: []u8, pos: int) -> int #no_bounds_ch
 			continue
 		}
 		if (c == '$' || c == '%') && p + 1 < n && src[p + 1] == '{' {
-			p = config.skip_hcl_template_span(src, p)
+			p, _ = config.skip_hcl_template_span(src, p)
 			continue
 		}
 		p += 1
@@ -513,5 +513,12 @@ spelled_present :: proc "contextless" (doc: tape.Document, err: tape.Error) -> (
 	}
 	doc.flags += {.Styles}
 	doc.present += {.Style}
+	for n in doc.nodes {
+		if n.kind == .String && n.spelling & tape.SPELLING_TEMPLATE != 0 {
+			doc.flags += {.Templates}
+			doc.present += {.Template_Syntax}
+			break
+		}
+	}
 	return doc, nil
 }

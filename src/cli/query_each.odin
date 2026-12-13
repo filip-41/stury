@@ -296,6 +296,7 @@ run_jq_each_files_parallel :: proc(
 		bytes.buffer_init_allocator(&s.out_buf, 0, 0, lalloc)
 		s.err_sb = strings.builder_make(lalloc)
 		out_stream_init(&s.osink, bytes.buffer_to_stream(&s.out_buf), false, cfg.color)
+		out_stream_query_cap_init(&s.osink, o.budget.memory, 0)
 		slot_sh := shared_query_init_jq_borrowed(sh, &s.file_o, &s.cfg, jq_plan, &s.osink, strings.to_writer(&s.err_sb), lalloc)
 		if slot_sh == nil || slot_sh.init_oom {
 			if slot_sh != nil { shared_query_destroy(slot_sh) }
@@ -361,6 +362,8 @@ run_jq_each_files_parallel :: proc(
 			bytes.buffer_reset(&s.out_buf)
 			strings.builder_reset(&s.err_sb)
 			s.osink.failed, s.osink.io_err, s.osink.cursor, s.osink.total_written, s.osink.open_line, s.osink.last_byte = false, .None, 0, 0, false, 0
+			s.osink.output_exceeded, s.osink.reported = false, false
+			out_stream_query_cap_init(&s.osink, o.budget.memory, 0)
 			s.path = paths[base + k]
 			s.file_idx = base + k
 			s.fcode, s.open_err, s.halted, s.io_fatal = EXIT_OK, false, false, false
@@ -377,6 +380,9 @@ run_jq_each_files_parallel :: proc(
 			}
 			if strings.builder_len(s.err_sb) > 0 && stderr_w.procedure != nil {
 				_, _ = io.write_string(stderr_w, strings.to_string(s.err_sb))
+			}
+			if s.osink.output_exceeded {
+				return report_out_stream_error(&s.osink, stderr_w), true
 			}
 			if s.io_fatal || osink.failed {
 				return report_out_stream_error(osink, stderr_w), true

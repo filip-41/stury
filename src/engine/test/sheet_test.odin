@@ -17,6 +17,7 @@ sheet_registry_path_and_magic_detection :: proc(t: ^testing.T) {
 
 	for pair in ([?]struct{name: string, id: engine.Format_Id}{
 		{"xlsx",         .Xlsx},
+		{"xlsm",         .Xlsx},
 		{"excel",        .Xlsx},
 		{"ods",          .Ods},
 		{"opendocument", .Ods},
@@ -29,6 +30,8 @@ sheet_registry_path_and_magic_detection :: proc(t: ^testing.T) {
 	for pair in ([?]struct{path: string, id: engine.Format_Id}{
 		{"report.xlsx",    .Xlsx},
 		{"report.xlsx.gz", .Xlsx},
+		{"macro.xlsm",     .Xlsx},
+		{"macro.xlsm.gz",  .Xlsx},
 		{"calc.ods",       .Ods},
 		{"calc.ods.zst",   .Ods},
 	}) {
@@ -104,14 +107,55 @@ sheet_universal_ops_convert_diff_check_scan_and_edit_refusal :: proc(t: ^testing
 	s0, _ := tape.node_text(&sdoc, sdoc.nodes[n0], tbuf[:])
 	testing.expect_value(t, s0, "Prague")
 
-	// Same-family edit_commit refuses with .Unsupported.
+	// Same-family edit_commit succeeds surgically on both XLSX and ODS.
 	doc, berr := engine.build(xlsx_b, sheet.Spec.Xlsx)
 	testing.expect(t, berr == nil, "build xlsx")
 	defer tape.destroy(&doc)
 	ov: edit.Overlay
 	testing.expect(t, edit.init(&ov, &doc) == nil, "edit.init")
 	defer edit.destroy(&ov)
-	_, ec := engine.edit_commit(&ov, sheet.Spec.Xlsx)
-	ref, is_ref := ec.(edit.Refusal)
-	testing.expectf(t, is_ref && ref.kind == .Unsupported, "edit_commit xlsx must refuse .Unsupported, got %v", ec)
+	cres, ec := engine.edit_commit(&ov, sheet.Spec.Xlsx)
+	testing.expectf(t, ec == nil, "edit_commit xlsx failed: %v", ec)
+	defer edit.destroy_commit_result(&cres)
+	testing.expect_value(t, len(cres.bytes), len(xlsx_b))
+
+	odoc, oberr := engine.build(ods_b, sheet.Spec.Ods)
+	testing.expect(t, oberr == nil, "build ods")
+	defer tape.destroy(&odoc)
+	oov: edit.Overlay
+	testing.expect(t, edit.init(&oov, &odoc) == nil, "edit.init ods")
+	defer edit.destroy(&oov)
+	ocres, oec := engine.edit_commit(&oov, sheet.Spec.Ods)
+	testing.expectf(t, oec == nil, "edit_commit ods failed: %v", oec)
+	defer edit.destroy_commit_result(&ocres)
+	testing.expect_value(t, len(ocres.bytes), len(ods_b))
+}
+
+@(test)
+non_sheet_formula_same_family_refuses_and_cross_format_drops :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	src := transmute([]u8)string(`{"a":1}`)
+	doc, berr := engine.build(src, json.Spec.Json)
+	testing.expect_value(t, berr, nil)
+	defer tape.destroy(&doc)
+
+	ov: edit.Overlay
+	testing.expect_value(t, edit.init(&ov, &doc), nil)
+	defer edit.destroy(&ov)
+
+	an, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "a", .Last)
+	ah, _ := edit.handle_for_base(&ov, an)
+	testing.expect_value(t, edit.set_fact(&ov, ah, .Formula, {"=1+1"}), nil)
+
+	// Same-family non-sheet commit cleanly refuses `.Fact_No_Place`.
+	_, cerr := engine.edit_commit(&ov, json.Spec.Json)
+	ref, ok := cerr.(edit.Refusal)
+	testing.expectf(t, ok && ref.kind == .Fact_No_Place, "expected .Fact_No_Place on json same-family formula commit, got %v", cerr)
+
+	// Cross-format commit succeeds and reports `.Formula` in `dropped`.
+	yres, yerr := engine.edit_commit(&ov, engine.spec_of_id(.Yaml))
+	testing.expectf(t, yerr == nil, "cross-format json->yaml with formula fact failed: %v", yerr)
+	defer edit.destroy_commit_result(&yres)
+	testing.expect(t, .Formula in yres.dropped, "cross-format commit must report .Formula in dropped")
 }

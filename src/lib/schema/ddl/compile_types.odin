@@ -2,6 +2,7 @@
 package ddl
 
 import "base:runtime"
+import "core:slice"
 import "core:strings"
 import "stury:lib/schema/rules"
 
@@ -40,68 +41,87 @@ clone_fk :: proc(fk: Foreign_Key, a: runtime.Allocator) -> (out: Foreign_Key, ok
 	out.ref_table, ok2 = clone_s(fk.ref_table, a)
 	out.columns, ok3 = clone_ss(fk.columns, a)
 	out.ref_columns, ok4 = clone_ss(fk.ref_columns, a)
+	out.match_full = fk.match_full
 	return out, ok1 && ok2 && ok3 && ok4
 }
 
+// The primary-key columns of the table `ref` names in this DDL file, when
+// that table is declared here (an empty ref schema, or a table declared
+// without one, matches any spelling). The slice is allocated with `a`
+// (borrowed names); nil when the referenced table or its key is unknown here.
+@(private)
+ref_pk_columns :: proc(parsed: ^Parsed, ref: string, a: runtime.Allocator) -> []string {
+	rs, rt := fk_ref_parts(ref)
+	best, loose: ^Table_Def
+	for &t in parsed.tables {
+		if !ascii_eq_fold(t.name, rt) { continue }
+		if rs == "" || ascii_eq_fold(t.schema_name, rs) {
+			best = &t
+			break
+		}
+		if t.schema_name == "" && loose == nil { loose = &t }
+	}
+	tbl := best if best != nil else loose
+	if tbl == nil { return nil }
+	if len(tbl.primary_key) > 0 {
+		out, err := slice.clone(tbl.primary_key, a)
+		if err != nil || len(out) < len(tbl.primary_key) {
+			delete(out, a)
+			return nil
+		}
+		return out
+	}
+	dyn := make([dynamic]string, a)
+	for col in tbl.columns {
+		if col.primary_key {
+			if _, err := append(&dyn, col.name); err != nil {
+				delete(dyn)
+				return nil
+			}
+		}
+	}
+	if len(dyn) == 0 {
+		delete(dyn)
+		return nil
+	}
+	return dyn[:]
+}
+
+// `Table_Meta` clones the ext's key facts, so meta and ext cannot drift:
+// same primary key, same non-primary unique groups, same resolved and
+// de-duplicated foreign keys.
 @(private)
 populate_meta :: proc(c: ^Compiler, meta: ^Table_Meta, a: runtime.Allocator) -> bool {
-	ok1, ok2: bool
-	meta.schema_name, ok1 = clone_s(c.tbl.schema_name, a)
-	meta.table_name, ok2 = clone_s(c.tbl.name, a)
-	if !ok1 || !ok2 {
+	ext, is_sql := c.d.ext.(rules.Sql_Table_Ext)
+	if !is_sql {
+		return false
+	}
+	ok1, ok2, ok3: bool
+	meta.schema_name, ok1 = clone_s(ext.schema_name, a)
+	meta.table_name, ok2 = clone_s(ext.table_name, a)
+	meta.primary_key, ok3 = clone_ss(ext.primary_key, a)
+	if !ok1 || !ok2 || !ok3 {
 		return false
 	}
 	meta.uncompiled_checks = c.uncompiled
 	meta.table_count = len(c.parsed.tables)
 
-	if len(c.tbl.primary_key) > 0 {
-		pk, ok := clone_ss(c.tbl.primary_key, a)
-		if !ok {
-			return false
-		}
-		meta.primary_key = pk
-	} else {
-		pk_list := make([dynamic]string, a)
-		for col in c.tbl.columns {
-			if col.primary_key {
-				cp, ok := clone_s(col.name, a)
-				if !ok {
-					return false
-				}
-				if _, err := append(&pk_list, cp); err != nil {
-					return false
-				}
-			}
-		}
-		meta.primary_key = pk_list[:]
-	}
-
-	ug := make([dynamic][]string, a)
-	for col in c.tbl.columns {
-		if col.primary_key || col.unique {
-			one, ok := clone_ss({col.name}, a)
+	if len(ext.unique_columns) > 0 {
+		ug := make([dynamic][]string, a)
+		for grp in ext.unique_columns {
+			cloned, ok := clone_ss(grp, a)
 			if !ok {
 				return false
 			}
-			if _, err := append(&ug, one); err != nil {
+			if _, err := append(&ug, cloned); err != nil {
 				return false
 			}
 		}
+		meta.unique_columns = ug[:]
 	}
-	for u in c.tbl.uniques {
-		grp, ok := clone_ss(u.columns, a)
-		if !ok {
-			return false
-		}
-		if _, err := append(&ug, grp); err != nil {
-			return false
-		}
-	}
-	meta.unique_columns = ug[:]
-
-	fks := make([dynamic]Foreign_Key, a)
-	for col in c.tbl.columns {
-		if fk, has := col.references.?; has {
+	if len(ext.foreign_keys) > 0 {
+		fks := make([dynamic]Foreign_Key, a)
+		for fk in ext.foreign_keys {
 			cp, ok := clone_fk(fk, a)
 			if !ok {
 				return false
@@ -110,18 +130,199 @@ populate_meta :: proc(c: ^Compiler, meta: ^Table_Meta, a: runtime.Allocator) -> 
 				return false
 			}
 		}
+		meta.foreign_keys = fks[:]
+	}
+	return true
+}
+
+// The ext key/FK slices for `c.tbl`, with names the members spell. Strings
+// are kept in the description (`c_keep`), slices allocated plainly; a group
+// naming an unknown column is dropped (matching `build_array_keys`). On OOM
+// the completed slices return with `c.oom` set for the caller to assign and
+// free through the description.
+@(private)
+ext_keys_and_fks :: proc(c: ^Compiler, members: []rules.Member) -> (pk: []string, uniq: [][]string, fks: []rules.Sql_Foreign_Key) {
+	canon :: proc(c: ^Compiler, members: []rules.Member, name: string) -> (string, bool) {
+		idx := c_find_col(c, name)
+		if idx >= 0 {
+			return members[idx].name, true
+		}
+		return name, false
+	}
+	keep_cols :: proc(c: ^Compiler, names: []string) -> []string {
+		out, err := make([]string, len(names), c.allocator)
+		if err != nil || len(out) < len(names) {
+			c.oom = true
+			return nil
+		}
+		for n, i in names {
+			out[i] = c_keep(c, n)
+			if c.oom {
+				delete(out, c.allocator)
+				return nil
+			}
+		}
+		return out
+	}
+	canon_cols :: proc(c: ^Compiler, members: []rules.Member, names: []string, drop_unknown: bool) -> ([]string, bool) {
+		out, err := make([]string, len(names), c.allocator)
+		if err != nil || len(out) < len(names) {
+			c.oom = true
+			return nil, false
+		}
+		for n, i in names {
+			name, found := canon(c, members, n)
+			if !found && drop_unknown {
+				delete(out, c.allocator)
+				return nil, false
+			}
+			out[i] = c_keep(c, name)
+			if c.oom {
+				delete(out, c.allocator)
+				return nil, false
+			}
+		}
+		return out, true
+	}
+
+	// Primary key: the table-level list when present, else the column-level
+	// marks in declaration order.
+	if len(c.tbl.primary_key) > 0 {
+		pk, _ = canon_cols(c, members, c.tbl.primary_key, true)
+	} else {
+		names_dyn := make([dynamic]string, c.scratch)
+		for col, i in c.tbl.columns {
+			if col.primary_key {
+				_ = c_push(c, &names_dyn, members[i].name)
+			}
+		}
+		if len(names_dyn) > 0 && !c.oom {
+			pk, _ = canon_cols(c, members, names_dyn[:], false)
+		}
+	}
+	if c.oom { return }
+
+	uniq_dyn := make([dynamic][]string, c.scratch)
+	push_unique :: proc(c: ^Compiler, out: ^[dynamic][]string, g: []string) {
+		for prev in out^ {
+			if fk_cols_eq_fold(prev, g) {
+				delete(g, c.allocator)
+				return
+			}
+		}
+		if !c_push(c, out, g) { delete(g, c.allocator) }
+	}
+	for col, i in c.tbl.columns {
+		if c.oom { break }
+		if col.unique && !col.primary_key {
+			if g, ok := canon_cols(c, members, {members[i].name}, false); ok {
+				push_unique(c, &uniq_dyn, g)
+			}
+		}
+	}
+	for u in c.tbl.uniques {
+		if c.oom || u.primary || len(u.columns) == 0 { continue }
+		if g, ok := canon_cols(c, members, u.columns, true); ok {
+			push_unique(c, &uniq_dyn, g)
+		}
+	}
+	if !c.oom && len(uniq_dyn) > 0 {
+		if sl, serr := slice.clone(uniq_dyn[:], c.allocator); serr != nil || len(sl) < len(uniq_dyn) {
+			delete(sl, c.allocator)
+			for g in uniq_dyn { delete(g, c.allocator) }
+			c.oom = true
+		} else {
+			uniq = sl
+		}
+	} else if c.oom {
+		for g in uniq_dyn { delete(g, c.allocator) }
+	}
+
+	fk_dyn := make([dynamic]rules.Sql_Foreign_Key, c.scratch)
+	push_fk :: proc(c: ^Compiler, out: ^[dynamic]rules.Sql_Foreign_Key, fk: Foreign_Key, members: []rules.Member) {
+		if c_failed(c) { return }
+		cols, ok := canon_cols(c, members, fk.columns, false)
+		if !ok { return }
+		ref_source := fk.ref_columns
+		resolved_ref: []string
+		if len(ref_source) == 0 {
+			resolved_ref = ref_pk_columns(c.parsed, fk.ref_table, c.scratch)
+			if len(resolved_ref) > 0 {
+				if len(resolved_ref) != len(fk.columns) {
+					delete(resolved_ref, c.scratch)
+					delete(cols, c.allocator)
+					if c.err.kind == .None {
+						c.err = make_error(
+							.Syntax,
+							"foreign key column count mismatch: referenced table primary key has a different number of columns than the local columns",
+							c.allocator,
+							table = c.tbl.name,
+							column = fk.columns[0] if len(fk.columns) > 0 else "",
+						)
+					}
+					return
+				}
+				ref_source = resolved_ref
+			}
+		}
+		rcols := keep_cols(c, ref_source)
+		if len(resolved_ref) > 0 { delete(resolved_ref, c.scratch) }
+		if c.oom {
+			delete(cols, c.allocator)
+			return
+		}
+		entry := rules.Sql_Foreign_Key{
+			name        = c_keep(c, fk.name),
+			columns     = cols,
+			ref_table   = c_keep(c, fk.ref_table),
+			ref_columns = rcols,
+			match_full  = fk.match_full,
+		}
+		if c.oom {
+			delete(cols, c.allocator)
+			delete(rcols, c.allocator)
+			return
+		}
+		for prev in out^ {
+			if prev.match_full == entry.match_full && ascii_eq_fold(prev.ref_table, entry.ref_table) && fk_cols_eq_fold(prev.columns, entry.columns) && fk_cols_eq_fold(prev.ref_columns, entry.ref_columns) {
+				delete(cols, c.allocator)
+				delete(rcols, c.allocator)
+				return
+			}
+		}
+		if !c_push(c, out, entry) {
+			delete(cols, c.allocator)
+			delete(rcols, c.allocator)
+		}
+	}
+	for col in c.tbl.columns {
+		if c_failed(c) { break }
+		if ref, has := col.references.?; has {
+			push_fk(c, &fk_dyn, ref, members)
+		}
 	}
 	for fk in c.tbl.foreign_keys {
-		cp, ok := clone_fk(fk, a)
-		if !ok {
-			return false
+		if c_failed(c) { break }
+		push_fk(c, &fk_dyn, fk, members)
+	}
+	if !c_failed(c) && len(fk_dyn) > 0 {
+		if sl, serr := slice.clone(fk_dyn[:], c.allocator); serr != nil || len(sl) < len(fk_dyn) {
+			delete(sl, c.allocator)
+			for fk in fk_dyn {
+				delete(fk.columns, c.allocator)
+				delete(fk.ref_columns, c.allocator)
+			}
+			c.oom = true
+		} else {
+			fks = sl
 		}
-		if _, err := append(&fks, cp); err != nil {
-			return false
+	} else if c_failed(c) {
+		for fk in fk_dyn {
+			delete(fk.columns, c.allocator)
+			delete(fk.ref_columns, c.allocator)
 		}
 	}
-	meta.foreign_keys = fks[:]
-	return true
+	return
 }
 
 @(private)

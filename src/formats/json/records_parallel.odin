@@ -52,6 +52,28 @@ chunk_records_prepare :: #force_inline proc(lr: ^Records, ctx: Chunk_Context, ch
 	return false
 }
 
+// A `.Seq` prefix-recovery split can leave a worker mid-span (`pos` rewound to a value's end, not just
+// past an RS) or stopped on an RS boundary before `chunk.hi` when the chunk's output slots fill early.
+// The delim-based chunk count then no longer matches the records in the chunk, so the batch must go astray
+// and finish serially.
+@(private = "file")
+seq_chunk_pending :: #force_inline proc "contextless" (lr: ^Records, chunk: ^tape.Record_Chunk) -> bool #no_bounds_check {
+	if lr.framing != .Seq || lr.err != nil || lr.pos <= chunk.lo || lr.pos >= chunk.hi || lr.pos > u64(len(lr.src)) {
+		return false
+	}
+	if lr.src[lr.pos - 1] != 0x1e {
+		return true
+	}
+	if u64(chunk.limit) == chunk.count {
+		for c in lr.src[lr.pos:chunk.hi] {
+			if c != 0x1e && c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 @(private = "file")
 sync_seq_rs :: #force_inline proc "contextless" (r: ^Records) {
 	if r.framing == .Seq && r.pos > 0 && r.src[r.pos - 1] == 0x1e {
@@ -180,6 +202,7 @@ records_find_parallel :: #force_no_inline proc(r: ^Records, path: []tape.Step, o
 			chunk_records_prepare(&lr, d.ctx, chunk, k, &inited, S, LAX, w.scratch)
 			chunk.done = records_find_one(&lr, d.path, d.out[chunk.offset:][:chunk.limit], d.answers[chunk.offset:][:chunk.limit], S, LAX, d.read, w.alloc)
 			chunk.end_pos, chunk.fatal = lr.pos, lr.err
+			if chunk.done == chunk.limit && seq_chunk_pending(&lr, chunk) { chunk.astray = true }
 		}
 	}
 	delim := u8('\n') if r.framing == .Lines else 0x1e
@@ -230,6 +253,7 @@ records_scan_parallel :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand
 			}
 			chunk.done = records_scan_one(&lr, d.demand, d.out[chunk.offset:][:chunk.limit], d.docs[chunk.offset:][:chunk.limit], S, LAX, d.read, block.backing, w.batch_alloc, true, &lent)
 			chunk.end_pos, chunk.fatal = lr.pos, lr.err
+			if chunk.done == chunk.limit && seq_chunk_pending(&lr, chunk) { chunk.astray = true }
 		}
 		if inited {
 			block^ = lr.block

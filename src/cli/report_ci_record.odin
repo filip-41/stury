@@ -39,6 +39,7 @@ ci_schema_rule :: proc(kind: model.Error_Kind, keyword: string) -> (code, rule_n
 		return "schema.union", "Value matches no union arm"
 	case .Many_Arms:         return "schema.one_of_many", "Value matches more than one union arm"
 	case .Duplicate_Key:     return "parse.duplicate_key", "Duplicate key"
+	case .Foreign_Key:       return "schema.foreign_key", "Foreign key value is not present in the referenced table"
 	case .Non_Finite:        return "schema.number", "Number is not finite"
 	}
 	return "schema.check_failed", "Schema validation failed"

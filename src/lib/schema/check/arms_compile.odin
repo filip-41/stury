@@ -303,7 +303,7 @@ checked_applies :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Alloc
 
 @(private = "file")
 has_own_keywords :: proc(b: ^Builder, d: ^rules.Description, n: ^rules.Node) -> bool {
-	if n.kinds != rules.EVERY_KIND || n.integer_spelled || (!arm_operands(n) && (n.has_enum || n.const_of != nil)) {
+	if n.kinds != rules.EVERY_KIND || n.integer_spelled || n.xsd_calendar || (!arm_operands(n) && (n.has_enum || n.const_of != nil)) {
 		return true
 	}
 	r := n.rules

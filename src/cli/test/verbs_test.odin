@@ -1,6 +1,7 @@
 package cli_tests
 
 import "core:os"
+import "core:path/filepath"
 import "core:strings"
 import "core:testing"
 import "stury:engine"
@@ -734,6 +735,39 @@ check_schema_csv_tsv_quarantine_and_refs :: proc(t: ^testing.T) {
 		testing.expect_value(t, r_pass.code, 0)
 		r_fail := invoke_str({"check", "--schema", sf, "--schema-ref", mount}, `2`); defer run_out_destroy(&r_fail)
 		testing.expect_value(t, r_fail.code, 1)
+
+		// A relative `URL_PREFIX=DIR` mount must resolve exactly like the absolute form.
+		cwd, cwd_err := os.get_working_directory(context.allocator)
+		defer if cwd_err == nil { delete(cwd) }
+		testing.expect(t, cwd_err == nil, "get working directory")
+		if cwd_err == nil {
+			depth :: proc "contextless" (p: string) -> int {
+				n := 0
+				for c in p { if c == '/' || c == '\\' { n += 1 } }
+				return n
+			}
+			// `mount + rel(cwd, mount)` lexically cancels back to `mount` whenever `mount`
+			// is not deeper than `cwd`, hiding the bug; nest until it is deeper.
+			mount_probe := rem_dir
+			mount_probe_owned := false
+			defer if mount_probe_owned { delete(mount_probe) }
+			for depth(mount_probe) <= depth(cwd) {
+				next := join_path(t, mount_probe, "nested")
+				if mount_probe_owned { delete(mount_probe) }
+				mount_probe, mount_probe_owned = next, true
+				testing.expect(t, os.make_directory(mount_probe) == nil, "make nested mount directory")
+			}
+			rel_target := write_tmp_file(t, mount_probe, "rel_int.json", transmute([]u8)string(`{"type":"integer","minimum":5}`)); defer delete(rel_target)
+			rel_sf := write_tmp_file(t, dir, "remote_ref_rel.json", transmute([]u8)string(`{"$schema":"https://json-schema.org/draft/2020-12/schema","$ref":"http://localhost:1234/rel_int.json"}`)); defer delete(rel_sf)
+			if rel_dir, rel_err := filepath.rel(cwd, mount_probe, context.allocator); rel_err == filepath.Relative_Error.None {
+				defer delete(rel_dir)
+				rel_mount := strings.concatenate({"http://localhost:1234/=", rel_dir}); defer delete(rel_mount)
+				r_rel_pass := invoke_str({"check", "--schema", rel_sf, "--schema-ref", rel_mount}, `10`); defer run_out_destroy(&r_rel_pass)
+				testing.expectf(t, r_rel_pass.code == 0, "relative mount pass: code=%d stderr=%q", r_rel_pass.code, r_rel_pass.stderr)
+				r_rel_fail := invoke_str({"check", "--schema", rel_sf, "--schema-ref", rel_mount}, `2`); defer run_out_destroy(&r_rel_fail)
+				testing.expectf(t, r_rel_fail.code == 1, "relative mount fail: code=%d stderr=%q", r_rel_fail.code, r_rel_fail.stderr)
+			}
+		}
 		r_vocab := invoke_str({"check", "--schema", sm}, `"not-an-email"`); defer run_out_destroy(&r_vocab)
 		testing.expect_value(t, r_vocab.code, 1)
 	}

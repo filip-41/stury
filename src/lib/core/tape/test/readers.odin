@@ -461,6 +461,36 @@ styles_and_dates_read_without_format :: proc(t: ^testing.T) {
 	testing.expect(t, tape.style(&doc, 2) == .Literal && tape.style(&doc, 1) == .None)
 }
 
+@(test)
+template_syntax_ignores_numbers_and_containers :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	num_4 := tape.number_spelling(0, 4, 0)
+	testing.expect(t, num_4 & tape.SPELLING_TEMPLATE != 0)
+	nodes := [?]tape.Node{
+		{kind = .Object, n = 9, spelling = 4},
+		{kind = .String, role = .Key},
+		{kind = .Number, spelling = num_4},
+		{kind = .String, role = .Key},
+		{kind = .Array, n = 1, spelling = 64},
+		{kind = .String, role = .Key},
+		{kind = .String, spelling = tape.SPELLING_TEMPLATE},
+		{kind = .String, role = .Key},
+		{kind = .String},
+	}
+	doc := tape.Document{nodes = nodes[:], flags = {.Templates}}
+	testing.expect(t, !tape.template_syntax(&doc, 0))
+	testing.expect(t, !tape.template_syntax(&doc, 2), "4-digit number must not report template syntax")
+	testing.expect(t, !tape.template_syntax(&doc, 4), "64-element array must not report template syntax")
+	testing.expect(t, tape.template_syntax(&doc, 6), "string with SPELLING_TEMPLATE must report template syntax")
+	testing.expect(t, !tape.template_syntax(&doc, 8), "plain string must not report template syntax")
+	testing.expect(t, tape.spelled_facts(&doc, 2) == {})
+	testing.expect(t, tape.spelled_facts(&doc, 4) == {})
+	testing.expect(t, tape.spelled_facts(&doc, 6) == {.Template_Syntax})
+	testing.expect(t, tape.spelled_facts(&doc, 8) == {})
+	testing.expect(t, .Templates in tape.SPELLED_FLAGS)
+	testing.expect(t, .Template_Syntax in tape.SPELLED_FACTS)
+}
+
 GROUP_ELEMENTS :: 2_000
 
 Group_Reader :: struct {

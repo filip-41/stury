@@ -241,6 +241,18 @@ toml_spell_value :: proc(
 			if n.val.kind == .Uint && n.val.u > u64(max(i64)) {
 				return edit.refuse(.Unspellable_Value, "TOML integer exceeds max(i64)", ref_base)
 			}
+			// jq normalizes integral floats (`2.0` -> `2`, `2.5e3` -> `2500`), so an integer-valued
+			// replacement onto an existing float node keeps the node a float when exact in f64 and
+			// not explicitly styled in a non-decimal integer radix.
+			i := n.val.i if n.val.kind == .Int else i64(n.val.u)
+			if ref_base != tape.NO_NODE && eff_style != .Hex && eff_style != .Octal && eff_style != .Binary && i <= (1 << 53) && i >= -(1 << 53) {
+				if num, ok := tape.node_number(ov.base, ref_base); ok && num.kind == .Float {
+					if fn, fok := spell.put_f64(&nbuf[0], f64(i)); fok {
+						append(out, ..nbuf[:fn]) or_return
+						return nil
+					}
+				}
+			}
 			hex_upper := false
 			if eff_style == .Hex {
 				_, hex_upper = edit.base_hex_case(ov.base, n.base)

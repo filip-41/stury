@@ -117,7 +117,8 @@ fast_put_quoted_key :: #force_inline proc(
 		p[1 + klen] = '"'
 		return buf, p[klen + 2:], limit, true
 	}
-	return fast_put_string_slow(doc, out, oom, key, buf, p, allocator)
+	buf, p, limit, _, ok = fast_put_string_slow(doc, out, oom, key, false, 0, {}, buf, p, allocator)
+	return buf, p, limit, ok
 }
 
 @(private = "file", cold)
@@ -126,9 +127,12 @@ fast_put_string_slow :: #force_no_inline proc(
 	out: ^write.Out,
 	oom: [^]u8,
 	node: tape.Node_Index,
+	allow_heredoc: bool,
+	depth: int,
+	opts: Write_Options,
 	buf0, p0: [^]u8,
 	allocator: runtime.Allocator,
-) -> (buf, p, limit: [^]u8, ok: bool) #no_bounds_check {
+) -> (buf, p, limit: [^]u8, ends_hd: bool, ok: bool) #no_bounds_check {
 	config.fast_buf_sync(out, buf0, p0)
 	room := tape.text_room(doc, node)
 	stack_buf: [512]u8 = ---
@@ -142,18 +146,27 @@ fast_put_string_slow :: #force_no_inline proc(
 		heap_buf, err := make([]u8, room, allocator)
 		if err != nil {
 			out.err = err
-			return oom, oom, oom, false
+			return oom, oom, oom, false, false
 		}
 		defer delete(heap_buf, allocator)
 		s, tok_ok = tape.node_text(doc, node, heap_buf)
 	}
 	if !tok_ok {
 		out.err = write.Refused{node, .No_Spelling}
-		return oom, oom, oom, false
+		return oom, oom, oom, false, false
+	}
+	if allow_heredoc && (doc.nodes[node].spelling & SPELLING_HEREDOC_MASK) != 0 {
+		if write_heredoc(out, doc, opts, node, s, depth, .Literal, true, true) {
+			buf, p, limit = config.fast_buf_reload(out, oom)
+			return buf, p, limit, true, out.err == nil
+		}
+		if out.err != nil {
+			return oom, oom, oom, false, false
+		}
 	}
 	config.write_double_quoted(out, s, false, escape_hcl_templates = true)
 	buf, p, limit = config.fast_buf_reload(out, oom)
-	return buf, p, limit, out.err == nil
+	return buf, p, limit, false, out.err == nil
 }
 
 @(private = "file")
@@ -246,6 +259,8 @@ fast_put_scalar :: #force_inline proc(
 	nodes: [^]tape.Node,
 	src: [^]u8,
 	val: tape.Node_Index,
+	depth: int,
+	opts: Write_Options,
 	buf0, p0, limit0: [^]u8,
 	allocator: runtime.Allocator,
 ) -> (buf, p, limit: [^]u8, ends_hd: bool, ok: bool) #no_bounds_check {
@@ -264,8 +279,7 @@ fast_put_scalar :: #force_inline proc(
 			intrinsics.mem_copy_non_overlapping(p, src[vn.lo - 1:], slen)
 			return buf, p[slen:], limit, false, true
 		}
-		buf, p, limit, ok = fast_put_string_slow(doc, out, oom, val, buf, p, allocator)
-		return buf, p, limit, false, ok
+		return fast_put_string_slow(doc, out, oom, val, true, depth, opts, buf, p, allocator)
 	case .Number:
 		if intrinsics.expect(vn.n <= 64, true) {
 			nlen := int(vn.n)
@@ -651,7 +665,7 @@ write_hcl_fast :: proc(out: ^write.Out, doc: ^tape.Document, opts: Write_Options
 
 		if intrinsics.expect(vn.kind <= .Plain, true) {
 			ends_hd: bool
-			buf, p, limit, ends_hd, ok = fast_put_scalar(doc, out, oom, nodes, src, val, buf, p, limit, allocator)
+			buf, p, limit, ends_hd, ok = fast_put_scalar(doc, out, oom, nodes, src, val, cur_depth, opts, buf, p, limit, allocator)
 			if !ok {
 				break
 			}

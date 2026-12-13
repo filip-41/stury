@@ -279,7 +279,7 @@ factored_cleanup_slow :: #force_no_inline proc(h: ^Checker, fo: ^Factored_Open) 
 		close_tracker(h)
 		fo.unk_tracker = -1
 	}
-	if fo.using_inline_uniq { h.arr_uniq_in_use, fo.using_inline_uniq = false, false }
+	if fo.using_inline_uniq { h.arr_uniq_n &= ~ARR_UNIQ_IN_USE; fo.using_inline_uniq = false }
 	if fo.arr_state != nil {
 		free_arr_state(h, fo.arr_state)
 		fo.arr_state = nil
@@ -352,6 +352,27 @@ factored_close :: proc(h: ^Checker) -> (owner: ^Record, open_at: u64, final_fail
 			if fo.seen_count < cnt.min_n || fo.seen_count > cnt.max_n { failed |= cnt.parts }
 		}
 		spine_fail = fa.spine_unique && fo.arr_unique_failed
+	} else if f.members <= 64 {
+		// The masks hold exactly the members the loops below would test, so iterating the
+		// missing bits ORs the same part masks into `failed` as the per-entry loops.
+		if missing := f.required_mask & ~fo.seen_mask; missing != 0 {
+			for m := missing; m != 0; m &= m - 1 {
+				failed |= f.req_parts[intrinsics.count_trailing_zeros(m)]
+			}
+		}
+		for dr in f.dep_required {
+			if (fo.seen_mask & (u64(1) << uint(dr.trigger))) != 0 && (dr.want_mask & ~fo.seen_mask) != 0 {
+				failed |= dr.parts
+			}
+		}
+		if missing := f.presence_mask & ~fo.seen_mask; missing != 0 {
+			for m := missing; m != 0; m &= m - 1 {
+				failed |= f.pres_parts[intrinsics.count_trailing_zeros(m)]
+			}
+		}
+		for cnt in f.counts {
+			if fo.seen_count < cnt.min_n || fo.seen_count > cnt.max_n { failed |= cnt.parts }
+		}
 	} else {
 		for req in f.required {
 			if !factored_is_seen(fo, req.member) { failed |= req.parts }

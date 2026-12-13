@@ -65,6 +65,7 @@ Part_Plan :: struct {
 	memory:      []u8, // `PART_MEMORY` for each part
 	limit:       u64,
 	ext_doctype: bool,
+	allocator:   runtime.Allocator,
 }
 
 @(private)
@@ -81,39 +82,53 @@ build_parallel :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Alloc
 	return build_as(src, S, false, one, caller)
 }
 
-// Builds `src` in parts and returns its document and error, or `built` false for a text built on one thread.
+// Frees what a planned `plan` holds. `plan.seams` keeps its made length, as the guesses past the parts are stale.
+@(private = "file")
+plan_destroy :: proc(plan: ^Part_Plan) {
+	if plan.allocator.procedure == nil {
+		return
+	}
+	a := plan.allocator
+	delete(plan.seams, a)
+	delete(plan.scans, a)
+	delete(plan.locals, a)
+	delete(plan.memory, a)
+	delete(plan.opens)
+	delete(plan.kinds)
+	plan^ = {}
+}
+
+// Plans the parts of `src` for a read on the threads of `opts.runner`, allocating from `allocator`, or `planned`
+// false for a text read on one thread. The caller frees a planned plan with `plan_destroy` and `parts` with
+// `allocator`, after the read's part walks.
 @(private)
-build_parts :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocator) -> (doc: tape.Document, err: tape.Error, built: bool) {
+plan_parts_par :: proc(src: []u8, opts: Options, allocator: runtime.Allocator) -> (plan: Part_Plan, parts: []build.Part, planned: bool) {
+	defer if !planned {
+		plan_destroy(&plan)
+		delete(parts, allocator)
+		parts = nil
+	}
 	if opts.budget.steps != 0 {
-		return {}, nil, false
+		return
 	}
 	want := tape.chunk_count(opts.runner, len(src))
 	dt := prolog_doctype_kind(src)
 	if want < 2 || dt == .Full || .Unread_Entity in opts.tolerate {
-		return {}, nil, false
+		return
 	}
-	m: hook.Read_Budget
-	allocator := hook.read_budget(&m, opts, caller)
-	plan := Part_Plan {
+	plan = Part_Plan {
 		src         = src,
 		limit       = tape.read_depth(opts),
 		opens       = make([dynamic]Part_Open, allocator),
 		kinds       = make([dynamic]tape.Kind, allocator),
 		ext_doctype = dt == .External_Only,
+		allocator   = allocator,
 	}
 	seams, serr := make([]int, want + 1, allocator)
 	if serr != nil {
-		return {}, nil, false
+		return
 	}
 	plan.seams = seams
-	defer {
-		delete(seams, allocator)
-		delete(plan.scans, allocator)
-		delete(plan.locals, allocator)
-		delete(plan.memory, allocator)
-		delete(plan.opens)
-		delete(plan.kinds)
-	}
 	merr: runtime.Allocator_Error
 	plan.seams[want] = len(src)
 	guess :: proc(arg: rawptr, k: int) {
@@ -131,27 +146,42 @@ build_parts :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocato
 	}
 	parts_n := n - 1
 	if parts_n < 2 || plan.seams[parts_n] != len(src) {
-		return {}, nil, false
+		return
 	}
-	plan.seams = plan.seams[:n]
 	if plan.scans, merr = make([]Part_Scan, parts_n, allocator); merr != nil {
-		return {}, nil, false
+		return
 	}
 	if plan.locals, merr = non_zero_make([]Part_Open, parts_n * PART_LEVELS, allocator); merr != nil {
-		return {}, nil, false
+		return
 	}
 	scan :: proc(arg: rawptr, k: int) {
 		j := (^Part_Plan)(arg)
 		j.scans[k] = part_scan(j.src, j.seams[k], j.seams[k + 1], k == len(j.scans) - 1, j.locals[k * PART_LEVELS:][:PART_LEVELS])
 	}
 	tape.fan_each(opts.runner, parts_n, scan, &plan)
-	parts := make([]build.Part, parts_n, allocator)
-	defer delete(parts, allocator)
+	parts = make([]build.Part, parts_n, allocator)
 	if raw_data(parts) == nil || !plan_opens(&plan, parts) {
-		return {}, nil, false
+		return
 	}
 	if plan.memory, merr = non_zero_make([]u8, parts_n * PART_MEMORY, allocator); merr != nil {
+		return
+	}
+	planned = true
+	return
+}
+
+// Builds `src` in parts and returns its document and error, or `built` false for a text built on one thread.
+@(private)
+build_parts :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocator) -> (doc: tape.Document, err: tape.Error, built: bool) {
+	m: hook.Read_Budget
+	allocator := hook.read_budget(&m, opts, caller)
+	plan, parts, planned := plan_parts_par(src, opts, allocator)
+	if !planned {
 		return {}, nil, false
+	}
+	defer {
+		plan_destroy(&plan)
+		delete(parts, allocator)
 	}
 	walk :: proc(src: []u8, parts: []build.Part, k: int, s: ^build.Segment, opts: Options, data: rawptr) {
 		walk_part(src, parts, k, s, opts, (^Part_Plan)(data))
@@ -161,6 +191,36 @@ build_parts :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocato
 		return keep_scopes(doc, true)
 	}
 	return build.parts_build(src, &FORMATS[S], &RULES, parts, opts, 0, allocator, caller, walk, finish, &plan)
+}
+
+// Validates `src` on the threads of `opts.runner`, over the plan a build of it makes.
+@(private)
+validate_parallel :: proc(src: []u8, opts: Options, caller: runtime.Allocator) -> tape.Error {
+	if err, done := validate_parts(src, opts, caller); done {
+		return err
+	}
+	one := opts
+	one.runner = nil
+	return validate_as(src, .Xml, false, one, caller)
+}
+
+// Validates `src` in parts on `opts.runner`'s threads, returning `done` false to fall back to one thread.
+@(private = "file")
+validate_parts :: proc(src: []u8, opts: Options, caller: runtime.Allocator) -> (err: tape.Error, done: bool) {
+	m: hook.Read_Budget
+	allocator := hook.read_budget(&m, opts, caller)
+	plan, parts, planned := plan_parts_par(src, opts, allocator)
+	if !planned {
+		return nil, false
+	}
+	defer {
+		plan_destroy(&plan)
+		delete(parts, allocator)
+	}
+	walk :: proc(src: []u8, parts: []build.Part, k: int, opts: Options, data: rawptr) {
+		walk_validate_part(src, parts, k, opts, (^Part_Plan)(data))
+	}
+	return build.parts_validate(src, parts, opts, &plan, walk)
 }
 
 // The seam after byte `from` of `src` when `from` lies in content: the byte past the first `</` and the `>` after it,
@@ -298,13 +358,15 @@ part_scan :: proc "contextless" (src: []u8, lo, hi: int, last: bool, locals: []P
 }
 
 // Carries the open elements of the plan's scans from part to part and plans `parts` from them. False when a scan
-// failed, a part closes more elements than its seam has open, or a seam lies outside the root.
+// failed, a part closes more elements than its seam has open, a seam lies outside the root, or a seam opens more
+// elements than a part walk's frames hold: `seam_frames` writes them with no bound, past which the walk itself
+// grows its stack by `deepen` as a walk on one thread does, but a seam's frames are installed before it runs.
 @(private = "file")
 plan_opens :: proc(plan: ^Part_Plan, parts: []build.Part) -> bool {
 	stack := make([dynamic]Part_Open, plan.opens.allocator)
 	defer delete(stack)
 	for &s, k in plan.scans {
-		if !s.ok {
+		if !s.ok || len(stack) > WALK_LEVELS {
 			return false
 		}
 		s.opens_at, s.opens_n = len(plan.opens), len(stack)
@@ -400,6 +462,79 @@ walk_part :: proc(src: []u8, parts: []build.Part, k: int, s: ^build.Segment, opt
 		f, is_fault := p.err.(tape.Fault)
 		p.astray = p.err == nil || is_fault && f.kind == .Truncated
 	}
+}
+
+// Walks part `k` of `parts` to validate it, from its seam's open elements, and settles the part's error as
+// `walk_part` does, with no hook to give tokens to.
+@(private = "file")
+walk_validate_part :: proc(src: []u8, parts: []build.Part, k: int, opts: Options, plan: ^Part_Plan) {
+	p := &parts[k]
+	last := k == len(parts) - 1
+	arena: mem.Arena
+	mem.arena_init(&arena, plan.memory[k * PART_MEMORY:][:PART_MEMORY])
+	ctx := context
+	ctx.allocator = mem.arena_allocator(&arena)
+	frames: [WALK_LEVELS]Frame = ---
+	pause := Pause {
+		end   = raw_data(src)[p.to:],
+		more  = true,
+		units = {at = u64(p.to), whole = u64(p.to)},
+	}
+	h: hook.No_Hooks
+	regs: hook.Regs
+	w: Walk(hook.No_Hooks, true)
+	walk_init(&w, opts, plan.limit, max(u64), raw_data(frames[:]))
+	walk_bind(&w, raw_data(src), &h, &regs, &ctx)
+	w.pause, w.allocator = nil if last else &pause, ctx.allocator
+	w.depth = hook.held_depth(&h, &regs, min(w.limit, WALK_LEVELS))
+	text, end := src[:p.to], raw_data(src)[p.to:]
+	r: u64
+	if k == 0 {
+		r = prolog(&w, text, 0, regs.a, regs.b, regs.c, hook.no_hook)
+		if w.xml_11 ||
+			(w.ascii_encoding && !bytes_all_ascii(end, raw_data(src)[len(src):])) ||
+			(w.declared_encoding && !kernel.utf8_valid(src[p.to:])) {
+			p.astray = true
+			return
+		}
+	} else {
+		sc := plan.scans[k]
+		d := u64(sc.opens_n)
+		if !seam_frames(&w, plan.opens[sc.opens_at:][:sc.opens_n], u64(p.from)) {
+			p.astray = true
+			return
+		}
+		r = enter_state(.Content, raw_data(src)[p.from:], end, d, &w, regs.a, regs.b, regs.c, hook.no_hook)
+	}
+	if !last && u8(r) == hook.WALK_MORE {
+		next := plan.scans[k + 1]
+		p.close, p.astray = u64(p.to), !seam_proved_validate(&w, &pause, plan.opens[next.opens_at:][:next.opens_n], u64(p.to))
+		return
+	}
+	p.close, p.err, _ = hook.walk_error(hook.Walk_Result(r), &RULES)
+	if plan.ext_doctype && k > 0 && p.err != nil {
+		p.astray = true
+	} else if !last {
+		f, is_fault := p.err.(tape.Fault)
+		p.astray = p.err == nil || is_fault && f.kind == .Truncated
+	}
+}
+
+// Whether walk `w` stands at seam `at` with the elements `opens` open: in content at `at`, with their tags and
+// the top one's text from `at`, as `seam_frames` sets them. Their flags are not compared: a walk with no hook
+// never sets `.Prev` and reads no flag `seam_frames` does not give the next part's walk itself.
+@(private = "file")
+seam_proved_validate :: proc "contextless" (w: ^Walk(hook.No_Hooks, true), pause: ^Pause, opens: []Part_Open, at: u64) -> bool {
+	if pause.place != .Content || pause.at != at || pause.depth != u64(len(opens)) || len(opens) == 0 {
+		return false
+	}
+	for o, i in opens {
+		f := w.stack[i]
+		if f.tag != w.base[o.lo:] || f.tag_n != o.tag_n {
+			return false
+		}
+	}
+	return w.stack[len(opens) - 1].text_lo == at
 }
 
 // Sets the frames of walk `w` for the elements `opens` open at seam `at`, each with its `Object` given and a child

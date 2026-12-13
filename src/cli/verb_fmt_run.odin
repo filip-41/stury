@@ -19,8 +19,15 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 	sc_cache: Schema_Cache
 	schema_cache_init(&sc_cache, lalloc)
 	defer if !fast_exit { schema_cache_destroy(&sc_cache) }
+	if o.schema_table != "" && o.schema_file == "" &&
+	   !(o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0) {
+		fmt.wprintln(stderr_w, "stury: --table requires --schema <file> with a SQL DDL schema")
+		return EXIT_USAGE
+	}
 	if o.schema_file != "" {
-		if _, ok := schema_cache_get(&sc_cache, o, o.schema_file, stderr_w, stdin_override, strict_ddl_checks = .Schema in o.cli_set); !ok {
+		pre_o := o^
+		pre_o.schema_as_array = schema_array_for_file(&pre_o, o.files[0] if len(o.files) > 0 else "-", alloc)
+		if _, ok := schema_cache_get(&sc_cache, &pre_o, o.schema_file, stderr_w, stdin_override, strict_ddl_checks = .Schema in o.cli_set); !ok {
 			return EXIT_USAGE
 		}
 	}
@@ -51,18 +58,30 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 	}
 
 	osink: Out_Stream
-	out_stream_init(&osink, stdout_w, o.unbuffered, false, rctx_wrote_ptr(rctx))
+	out_stream_init(&osink, stdout_w, o.unbuffered, false, rctx_wrote_ptr(rctx), rctx_force_regular(rctx))
 	one_doc_buf: bytes.Buffer
 	one_doc_osink: Out_Stream
 	target_osink := &osink
-	if to_one_doc {
+	// Streaming columnar output (Parquet/Arrow) to a regular file bypasses
+	// the one-doc buffer; fmt_file re-checks eligibility against the real
+	// sink.
+	fb := [1]string{"-"}
+	paths := o.files[:] if (len(o.files) > 0 || o.walked) else fb[:]
+	// Single-input runs may bypass the one-doc buffer for streaming; with
+	// several inputs the buffer preserves all-or-nothing output and the
+	// second-text error ordering.
+	stream_to_file := false
+	if to_one_doc && len(paths) == 1 && o.compress == .None {
+		if te, ok := engine.entry_of_spec(o.to_spec); ok && (te.family == .Parquet || te.family == .Arrow) && out_stream_is_regular_file(&osink, alloc) {
+			stream_to_file = true
+		}
+	}
+	if to_one_doc && !stream_to_file {
 		bytes.buffer_init_allocator(&one_doc_buf, 0, 256, alloc)
 		out_stream_init(&one_doc_osink, bytes.buffer_to_stream(&one_doc_buf), false, false)
 		target_osink = &one_doc_osink
 	}
-	defer if to_one_doc && !fast_exit { bytes.buffer_destroy(&one_doc_buf) }
-	fb := [1]string{"-"}
-	paths := o.files[:] if (len(o.files) > 0 || o.walked) else fb[:]
+	defer if to_one_doc && !stream_to_file && !fast_exit { bytes.buffer_destroy(&one_doc_buf) }
 	has_open_err, worst := false, EXIT_OK
 	docs_written, changed_count := 0, 0
 	has_rules := o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
@@ -101,6 +120,9 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 			file_o = options_with_policy(o, &fp)
 		}
 		defer file_policy_destroy(&fp)
+		if schema_table_without_schema(&file_o, p, stderr_w) {
+			return EXIT_USAGE
+		}
 		sc: ^schema.Compiled
 		cli_schema := .Schema in o.cli_set
 		need_xml_schema := false
@@ -116,6 +138,7 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 			}
 		}
 		if file_o.schema_file != "" && (cli_schema || need_xml_schema) {
+			file_o.schema_as_array = schema_array_for_file(&file_o, p, alloc)
 			sc_ok: bool
 			sc, sc_ok = schema_cache_get(&sc_cache, &file_o, file_o.schema_file, stderr_w, stdin_override, strict_ddl_checks = cli_schema)
 			if !sc_ok { return EXIT_USAGE }
@@ -134,7 +157,7 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 		if to_one_doc && code != EXIT_OK { break }
 	}
 	}
-	if to_one_doc {
+	if to_one_doc && !stream_to_file {
 		if worst == EXIT_OK && !has_open_err {
 			if !out_stream_flush(&one_doc_osink) { return report_stdout_error(stderr_w, one_doc_osink.io_err) }
 			if bytes.buffer_length(&one_doc_buf) > 0 && !out_stream_bytes(&osink, bytes.buffer_to_bytes(&one_doc_buf)) {
@@ -233,8 +256,9 @@ fmt_files_parallel :: proc(
 	}
 
 	cli_schema := .Schema in o.cli_set
+	schema_shape_dep := !has_rules && cli_schema && o.schema_file != "" && (is_ddl_schema_path(o.schema_file) || o.schema_file == "-" || o.schema_table != "")
 	base_sc: ^schema.Compiled
-	if !has_rules && o.schema_file != "" && cli_schema {
+	if !has_rules && o.schema_file != "" && cli_schema && !schema_shape_dep {
 		sc_ok: bool
 		base_sc, sc_ok = schema_cache_get(sc_cache, o, o.schema_file, stderr_w, stdin_override)
 		if !sc_ok { return EXIT_USAGE, false, EXIT_OK, 0, true, true }
@@ -302,6 +326,11 @@ fmt_files_parallel :: proc(
 				s.has_fp = true
 				s.file_o = options_with_policy(o, &s.fp)
 				s.sc = nil
+				if schema_table_without_schema(&s.file_o, p, usage_w) {
+					run_n = k
+					usage_failed = true
+					break
+				}
 			}
 			need_xml_schema := false
 			if s.file_o.xml_arrays == .Schema {
@@ -318,6 +347,7 @@ fmt_files_parallel :: proc(
 				}
 			}
 			if s.file_o.schema_file != "" && (cli_schema || need_xml_schema) && s.sc == nil {
+				s.file_o.schema_as_array = schema_array_for_file(&s.file_o, p, alloc)
 				sc_ok: bool
 				s.sc, sc_ok = schema_cache_get(sc_cache, &s.file_o, s.file_o.schema_file, usage_w, stdin_override, strict_ddl_checks = cli_schema)
 				if !sc_ok {

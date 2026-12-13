@@ -100,19 +100,19 @@ build_doc_val :: proc(
 			return query.NULL, aerr, true
 		}
 	}
-	transferred := false
-	if owns_src && .Owns_Src not_in doc.flags && raw_data(doc.src) == raw_data(bytes) && len(bytes) > 0 {
-		doc.flags += {.Owns_Src}
-		transferred = true
+	transferred := owns_src && tape.adopt_src(&doc, bytes)
+	if owns_src && !transferred && src_taken == nil {
+		tape.clear_borrowed_archive(&doc, bytes)
 	}
 	dv, ds := query.document_value(h, doc, owned = true)
 	if ds != .Ok {
-		if transferred { doc.flags -= {.Owns_Src} }
+		if transferred { tape.unadopt_src(&doc, bytes) }
 		tape.destroy_document(&doc)
 		return query.NULL, nil, false
 	}
 	if src_taken != nil {
 		src_taken^ = transferred
+		if !transferred { tape.clear_borrowed_archive(&doc, bytes) }
 	} else if owns_src && !transferred {
 		delete(bytes, alloc)
 	}

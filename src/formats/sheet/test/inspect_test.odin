@@ -524,3 +524,151 @@ sheet_inspect_sparse_xlsx_row_count :: proc(t: ^testing.T) {
 	testing.expect_value(t, info.sheets[2].row_count, 50)
 	testing.expect_value(t, info.sheets[2].col_count, 1)
 }
+
+@(test)
+sheet_inspect_hidden_rows_and_cols_counts :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	xlsx := make_store_zip({
+		{name = "[Content_Types].xml", data = `<?xml version="1.0"?><Types/>`},
+		{name = "xl/workbook.xml", data = `<?xml version="1.0"?><workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>`},
+		{name = "xl/_rels/workbook.xml.rels", data = `<?xml version="1.0"?><Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`},
+		{
+			name = "xl/worksheets/sheet1.xml",
+			data = `<?xml version="1.0"?><worksheet><cols><col min="2" max="3" hidden="1"/></cols><sheetData>` +
+				`<row r="1"><c r="A1" t="inlineStr"><is><t>a</t></is></c><c r="B1" t="inlineStr"><is><t>b</t></is></c><c r="C1" t="inlineStr"><is><t>c</t></is></c></row>` +
+				`<row r="2" hidden="1"><c r="A2"><v>1</v></c></row>` +
+				`<row r="3"><c r="A3"><v>2</v></c></row>` +
+				`<row r="4" hidden="1"/>` +
+				`<row r="5" hidden="1"></row>` +
+				`<row r="6"><c r="A6"><v>3</v></c></row>` +
+				`</sheetData></worksheet>`,
+		},
+	})
+	defer delete(xlsx)
+	info, ierr := sheet.inspect(xlsx, .Xlsx)
+	testing.expect_value(t, ierr, nil)
+	defer sheet.workbook_info_destroy(&info)
+	testing.expect_value(t, len(info.sheets), 1)
+	// Hidden count includes the cell-less hidden rows 4 (self-closing) and 5 (empty element).
+	testing.expect_value(t, info.sheets[0].hidden_row_count, 3)
+	testing.expect_value(t, info.sheets[0].hidden_col_count, 2)
+	testing.expect_value(t, info.sheets[0].row_count, 6)
+	testing.expect_value(t, info.sheets[0].col_count, 3)
+
+	ods := make_store_zip({
+		{name = "mimetype", data = "application/vnd.oasis.opendocument.spreadsheet"},
+		{
+			name = "content.xml",
+			data = `<?xml version="1.0" encoding="UTF-8"?>` +
+				`<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">` +
+				`<office:automatic-styles>` +
+				`<style:style style:name="ro_hid" style:family="table-row"><style:table-row-properties table:visibility="collapse"/></style:style>` +
+				`<style:style style:name="co_hid" style:family="table-column"><style:table-column-properties table:visibility="collapse"/></style:style>` +
+				`</office:automatic-styles>` +
+				`<office:body><office:spreadsheet>` +
+				`<table:table table:name="S">` +
+				`<table:table-column/>` +
+				`<table:table-column table:style-name="co_hid"/>` +
+				`<table:table-row><table:table-cell office:value-type="string"><text:p>a</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>b</text:p></table:table-cell></table:table-row>` +
+				`<table:table-row table:style-name="ro_hid"><table:table-cell office:value-type="float" office:value="1"/></table:table-row>` +
+				`<table:table-row><table:table-cell office:value-type="float" office:value="2"/></table:table-row>` +
+				`<table:table-row table:style-name="ro_hid" table:number-rows-repeated="2"/>` +
+				`<table:table-row table:style-name="ro_hid"></table:table-row>` +
+				`<table:table-row><table:table-cell office:value-type="float" office:value="3"/></table:table-row>` +
+				`</table:table></office:spreadsheet></office:body></office:document-content>`,
+		},
+	})
+	defer delete(ods)
+	oinfo, oerr := sheet.inspect(ods, .Ods)
+	testing.expect_value(t, oerr, nil)
+	defer sheet.workbook_info_destroy(&oinfo)
+	testing.expect_value(t, len(oinfo.sheets), 1)
+	// Hidden count includes the repeated self-closing blank (x2) and the empty hidden row.
+	testing.expect_value(t, oinfo.sheets[0].hidden_row_count, 4)
+	testing.expect_value(t, oinfo.sheets[0].hidden_col_count, 1)
+	testing.expect_value(t, oinfo.sheets[0].row_count, 7)
+}
+
+@(test)
+sheet_inspect_ods_direct_visibility_and_u64_wraparound :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// ODF 1.2 §19.754: `table:visibility` directly on `<table:table-column>` and `<table:table-row>`,
+	// treating "collapse", "filter", and "hidden" as hidden while keeping style fallback.
+	ods := make_store_zip({
+		{name = "mimetype", data = "application/vnd.oasis.opendocument.spreadsheet"},
+		{
+			name = "content.xml",
+			data = `<?xml version="1.0" encoding="UTF-8"?>` +
+				`<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">` +
+				`<office:automatic-styles>` +
+				`<style:style style:name="co_filt" style:family="table-column"><style:table-column-properties table:visibility="filter"/></style:style>` +
+				`<style:style style:name="ro_hid" style:family="table-row"><style:table-row-properties table:visibility="hidden"/></style:style>` +
+				`</office:automatic-styles>` +
+				`<office:body><office:spreadsheet>` +
+				`<table:table table:name="DirectVis">` +
+				`<table:table-column/>` +
+				`<table:table-column table:visibility="collapse"/>` +
+				`<table:table-column table:visibility="filter" table:number-columns-repeated="2"/>` +
+				`<table:table-column table:visibility="hidden"/>` +
+				`<table:table-column table:style-name="co_filt"/>` +
+				`<table:table-column table:visibility="visible" table:style-name="co_filt"/>` +
+				`<table:table-row><table:table-cell office:value-type="string"><text:p>h</text:p></table:table-cell></table:table-row>` +
+				`<table:table-row table:visibility="collapse"><table:table-cell office:value-type="float" office:value="1"/></table:table-row>` +
+				`<table:table-row table:visibility="filter"><table:table-cell office:value-type="float" office:value="2"/></table:table-row>` +
+				`<table:table-row table:visibility="hidden"/>` +
+				`<table:table-row table:style-name="ro_hid"><table:table-cell office:value-type="float" office:value="3"/></table:table-row>` +
+				`<table:table-row table:visibility="visible" table:style-name="ro_hid"><table:table-cell office:value-type="float" office:value="4"/></table:table-row>` +
+				`</table:table>` +
+				`<table:table table:name="WrapCol">` +
+				`<table:table-column/>` +
+				`<table:table-column table:visibility="collapse" table:number-columns-repeated="18446744073709551615"/>` +
+				`<table:table-row><table:table-cell office:value-type="string"><text:p>k</text:p></table:table-cell></table:table-row>` +
+				`</table:table>` +
+				`</office:spreadsheet></office:body></office:document-content>`,
+		},
+	})
+	defer delete(ods)
+
+	info, err := sheet.inspect(ods, .Ods)
+	testing.expect_value(t, err, nil)
+	defer sheet.workbook_info_destroy(&info)
+	testing.expect_value(t, len(info.sheets), 2)
+
+	// DirectVis: hidden cols = 1 (collapse) + 2 (filter x2) + 1 (hidden) + 1 (style filter) = 5; visible override does not count.
+	testing.expect_value(t, info.sheets[0].hidden_col_count, 5)
+	// DirectVis: hidden rows = 1 (collapse) + 1 (filter) + 1 (hidden self-closing) + 1 (style hidden) = 4.
+	testing.expect_value(t, info.sheets[0].hidden_row_count, 4)
+
+	// WrapCol: max(u64) repeat saturates cleanly without unsigned wraparound.
+	testing.expect_value(t, info.sheets[1].hidden_col_count, 16_384)
+	testing.expect_value(t, info.sheets[1].row_count, 1)
+}
+
+@(test)
+sheet_inspect_xlsx_col_missing_min_does_not_underflow :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	xlsx := make_store_zip({
+		{name = "[Content_Types].xml", data = `<?xml version="1.0"?><Types/>`},
+		{name = "xl/workbook.xml", data = `<?xml version="1.0"?><workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>`},
+		{name = "xl/_rels/workbook.xml.rels", data = `<?xml version="1.0"?><Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`},
+		{
+			name = "xl/worksheets/sheet1.xml",
+			data = `<?xml version="1.0"?><worksheet><cols>` +
+				`<col max="3" hidden="1"/>` +
+				`<col min="2" max="2" hidden="1"/>` +
+				`</cols><sheetData>` +
+				`<row r="1"><c r="A1" t="inlineStr"><is><t>a</t></is></c><c r="B1" t="inlineStr"><is><t>b</t></is></c></row>` +
+				`</sheetData></worksheet>`,
+		},
+	})
+	defer delete(xlsx)
+
+	info, err := sheet.inspect(xlsx, .Xlsx)
+	testing.expect_value(t, err, nil)
+	defer sheet.workbook_info_destroy(&info)
+	testing.expect_value(t, len(info.sheets), 1)
+	testing.expect_value(t, info.sheets[0].hidden_col_count, 1)
+}

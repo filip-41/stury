@@ -340,3 +340,38 @@ find_respells_all_toml_number_forms :: proc(t: ^testing.T) {
 		testing.expectf(t, ok && num.kind == .Float, "respell float %s: got %v", k, num)
 	}
 }
+
+@(test)
+validate_and_build_agree_on_budget_nodes :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+	for text in ([]string{
+		"",
+		"a = 1\n",
+		"a = [1, 2, 3, 4, 5]\n",
+		"[[a]]\nx = 1\n[[a]]\nx = 2\n[[a]]\nx = 3\n",
+		"a = [{x = 1}, {x = 2}, {x = 3}]\n",
+	}) {
+		src := transmute([]u8)text
+		full, ferr := toml.build(src)
+		expect_nil(t, ferr)
+		exact := u32(len(full.nodes))
+		toml.destroy(&full)
+
+		// At exact node count, both `validate` and `build` succeed.
+		expect_nil(t, toml.validate(src, opts = {budget = {nodes = exact}}))
+		ok_doc, ok_err := toml.build(src, opts = {budget = {nodes = exact}})
+		expect_nil(t, ok_err)
+		toml.destroy(&ok_doc)
+
+		// One node below exact (when > 1), both `validate` and `build` fail with `Exceeded{.Nodes}`.
+		if exact > 1 {
+			verr := toml.validate(src, opts = {budget = {nodes = exact - 1}})
+			_, berr := toml.build(src, opts = {budget = {nodes = exact - 1}})
+			ve, vok := verr.(toml.Exceeded)
+			be, bok := berr.(toml.Exceeded)
+			testing.expectf(t, vok && ve.kind == .Nodes, "%q validate budget=%d: got %v", text, exact - 1, verr)
+			testing.expectf(t, bok && be.kind == .Nodes, "%q build budget=%d: got %v", text, exact - 1, berr)
+		}
+	}
+}

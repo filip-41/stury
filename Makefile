@@ -18,7 +18,7 @@ TEST_ARGS ?=
 RUNNER_FLAGS := $(if $(J),-j $(J),) $(if $(FORCE),--force,) $(if $(LIST),--list,) $(TEST_ARGS)
 
 .DEFAULT_GOAL := check
-.PHONY: help check lint gen test-runner test-packages test test-one test-wasm test-asan test-tsan test-deep gate bench-ab bench-fixtures bench-peer fuzz-smoke build-cli build-cli-minimal build-cli-wasi playground playground-page test-capi test-gates release-check clean clean-stamps clean-all
+.PHONY: help check lint gen test-runner test-packages test test-one test-wasm test-asan test-tsan test-deep gate bench-ab bench-fixtures bench-peer fuzz-smoke build-cli build-cli-minimal build-cli-wasi build-capi-static playground playground-page test-capi test-gates release-check clean clean-stamps clean-all
 
 help:
 	@echo "make check [P=pkg]                fast edit loop (layers, due host tests, due cross-checks)"
@@ -38,7 +38,9 @@ help:
 	@echo "make build-cli                    build optimized CLI binary at build/stury (OPT=$(OPT))"
 	@echo "make build-cli-minimal            build fast-compile CLI binary at build/stury-minimal (-o:minimal)"
 	@echo "make build-cli-wasi               build the CLI as a WASI Wasm module at build/stury.wasm"
+	@echo "make build-capi-static            build static C ABI archive at build/capi/libstury.a"
 	@echo "make playground                   build the browser playground site at build/playground (runs build-cli-wasi)"
+	@echo "make build-capi-static            build static C ABI archive at build/capi/libstury.a"
 	@echo "make playground-page              reassemble build/playground around an existing build/stury.wasm"
 	@echo "make test-capi                    build libstury and run C/C++/Python/ASan C-API smoke tests"
 	@echo "make test-gates                   run bounded-RSS, 100k-deep, and oracle invariant gate tests"
@@ -166,6 +168,11 @@ playground-page:
 			-e "s|srcset=\"header.png\"|srcset=\"$$sum/header.png\"|" \
 			-e "s|src=\"header-light.png\"|src=\"$$sum/header-light.png\"|" \
 			playground/index.html > build/playground/index.html
+
+build-capi-static:
+	@mkdir -p build/capi
+	@rm -f build/capi/libstury.a
+	@$(ODIN_BIN) build src/capi -collection:stury=src -build-mode:static -no-entry-point -out:build/capi/libstury.a $(OPT) $(TARGET_FLAGS) -define:STURY_VERSION=$(STURY_VERSION) -strict-style -warnings-as-errors
 
 test-capi:
 	@python3 tools/test_capi.py

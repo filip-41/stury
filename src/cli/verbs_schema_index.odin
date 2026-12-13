@@ -1,6 +1,8 @@
 package cli
 
 import "base:runtime"
+import "core:fmt"
+import "core:io"
 import "core:os"
 import "core:path/filepath"
 import "core:slice"
@@ -22,11 +24,64 @@ SCHEMA_REF_INDEX_MAX_BYTES :: u64(16 * 1024 * 1024) // 16 MiB total
 SCHEMA_REF_INDEX_MAX_DEPTH :: 32
 
 @(private)
+Schema_Ref_Trunc :: enum u8 {
+	Files,
+	Bytes,
+	Depth,
+	Budget,
+}
+
+@(private)
 Schema_Ref_Index :: struct {
 	root_dir: string,            // canonical root directory (owned)
 	by_id:    map[string]string, // normalized `$id` (without `#fragment`) -> canonical file path (both owned)
 	scanned:  bool,
 	alloc:    runtime.Allocator,
+	// Caps hit during the scan (truncation must be diagnosable, never silent).
+	trunc:    bit_set[Schema_Ref_Trunc],
+	warned:   bool,
+}
+
+@(private)
+schema_ref_index_truncated :: proc(idx: ^Schema_Ref_Index) -> bool {
+	return idx != nil && idx.trunc != {}
+}
+
+@(private = "file", rodata)
+SCHEMA_REF_TRUNC_LABELS := [Schema_Ref_Trunc]string{
+	.Files  = "512-file limit",
+	.Bytes  = "16 MiB limit",
+	.Depth  = "depth limit",
+	.Budget = "--max-memory limit",
+}
+
+// Comma-joined names of the caps the scan hit, written into `buf` ("" when none).
+@(private)
+schema_ref_truncation_parts :: proc(buf: []u8, idx: ^Schema_Ref_Index) -> string {
+	sb := strings.builder_from_bytes(buf)
+	for kind in Schema_Ref_Trunc {
+		if kind in idx.trunc {
+			if strings.builder_len(sb) > 0 {
+				strings.write_string(&sb, ", ")
+			}
+			strings.write_string(&sb, SCHEMA_REF_TRUNC_LABELS[kind])
+		}
+	}
+	return strings.to_string(sb)
+}
+
+// Warns once (per index) when a scan was truncated by a cap, so a successful compile is
+// never silently missing `$id` entries beyond the cap.
+@(private)
+schema_ref_index_maybe_warn :: proc(idx: ^Schema_Ref_Index, stderr_w: io.Writer, dir: string) {
+	if idx == nil || idx.warned || !schema_ref_index_truncated(idx) {
+		return
+	}
+	idx.warned = true
+	if stderr_w.procedure != nil {
+		buf: [256]u8
+		fmt.wprintf(stderr_w, "stury: warning: --schema-ref %s index truncated (%s); some $id entries may be missing\n", dir, schema_ref_truncation_parts(buf[:], idx))
+	}
 }
 
 @(private)
@@ -165,10 +220,19 @@ is_indexable_schema_format :: proc(path: string) -> (engine.Format_Entry, bool) 
 }
 
 @(private = "file")
+scan_at_cap :: proc(st: ^Ref_Scan_State) -> bool {
+	if st.files_scanned >= SCHEMA_REF_INDEX_MAX_FILES { st.idx.trunc += {.Files}; return true }
+	if st.bytes_scanned >= SCHEMA_REF_INDEX_MAX_BYTES { st.idx.trunc += {.Bytes}; return true }
+	return false
+}
+
+@(private = "file")
 scan_schema_dir :: proc(st: ^Ref_Scan_State, cur_dir: string, depth: int) {
-	if depth > SCHEMA_REF_INDEX_MAX_DEPTH || st.files_scanned >= SCHEMA_REF_INDEX_MAX_FILES || st.bytes_scanned >= SCHEMA_REF_INDEX_MAX_BYTES {
+	if depth > SCHEMA_REF_INDEX_MAX_DEPTH {
+		st.idx.trunc += {.Depth}
 		return
 	}
+	if scan_at_cap(st) { return }
 	a := st.alloc
 	real_dir, rok := canonical_path_of(cur_dir, a)
 	if !rok || real_dir == "" {
@@ -198,9 +262,7 @@ scan_schema_dir :: proc(st: ^Ref_Scan_State, cur_dir: string, depth: int) {
 	})
 
 	for e in entries {
-		if st.files_scanned >= SCHEMA_REF_INDEX_MAX_FILES || st.bytes_scanned >= SCHEMA_REF_INDEX_MAX_BYTES {
-			return
-		}
+		if scan_at_cap(st) { return }
 		if e.name == "" || e.name == "." || e.name == ".." {
 			continue
 		}
@@ -239,9 +301,7 @@ scan_schema_dir :: proc(st: ^Ref_Scan_State, cur_dir: string, depth: int) {
 
 @(private = "file")
 scan_schema_file :: proc(st: ^Ref_Scan_State, path: string) {
-	if st.files_scanned >= SCHEMA_REF_INDEX_MAX_FILES || st.bytes_scanned >= SCHEMA_REF_INDEX_MAX_BYTES {
-		return
-	}
+	if scan_at_cap(st) { return }
 	if is_unc_or_device_path(path) && ODIN_OS != .Windows {
 		return
 	}
@@ -278,7 +338,11 @@ scan_schema_file :: proc(st: ^Ref_Scan_State, path: string) {
 		return
 	}
 	rem_bytes := SCHEMA_REF_INDEX_MAX_BYTES - st.bytes_scanned
-	if tfi.size <= 0 || u64(tfi.size) > rem_bytes {
+	if tfi.size <= 0 {
+		return
+	}
+	if u64(tfi.size) > rem_bytes {
+		st.idx.trunc += {.Bytes}
 		return
 	}
 	max_mem := rem_bytes
@@ -286,6 +350,7 @@ scan_schema_file :: proc(st: ^Ref_Scan_State, path: string) {
 		max_mem = st.budget.memory
 	}
 	if u64(tfi.size) > max_mem {
+		st.idx.trunc += {.Budget}
 		return
 	}
 

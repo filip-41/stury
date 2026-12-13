@@ -3,6 +3,7 @@ package ddl
 
 import "base:runtime"
 import "core:mem"
+import "stury:lib/schema/rules"
 
 MAX_EXPR_DEPTH :: 128
 
@@ -75,12 +76,9 @@ Expr :: struct {
 	offset:      u64,
 }
 
-Foreign_Key :: struct {
-	name:        string,
-	columns:     []string,
-	ref_table:   string,
-	ref_columns: []string,
-}
+// One foreign key; the shape lives in `rules` so a compiled table's
+// `Sql_Table_Ext` can carry it into schema comparison.
+Foreign_Key :: rules.Sql_Foreign_Key
 
 @(private)
 Unique_Constraint :: struct {

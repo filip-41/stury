@@ -378,6 +378,29 @@ Serve_Query_Emit :: struct {
 	oom:           bool,
 	fmt_err_msg:   string,
 	alloc:         runtime.Allocator,
+	// Query-output amplification cap for this request (see `query_output_limit_for`):
+	// `output_bytes` counts logical output bytes only (JSON values / rendered output),
+	// never NDJSON envelope overhead, and never both compact and rendered forms.
+	output_limit:     u64,
+	output_from_mem:  bool,
+	output_exceeded:  bool,
+	output_bytes:     u64,
+}
+
+// Counts `n` logical output bytes against the request cap; on exceed flags the
+// request and returns false so the caller stops emission without sending more.
+@(private)
+serve_output_note :: proc(em: ^Serve_Query_Emit, n: u64) -> bool {
+	if em.output_limit == 0 || n == 0 {
+		return true
+	}
+	room := em.output_limit - min(em.output_bytes, em.output_limit)
+	if n > room {
+		em.output_exceeded = true
+		return false
+	}
+	em.output_bytes += n
+	return true
 }
 
 @(private)
@@ -390,10 +413,13 @@ write_framing_of :: proc "contextless" (fr: engine.Framing) -> engine.Write_Reco
 @(private)
 serve_query_emit_cb :: proc(ctx: rawptr, json_bytes: []u8) -> bool {
 	em := (^Serve_Query_Emit)(ctx)
-	if em.write_failed || em.oom || em.fmt_err_msg != "" {
+	if em.write_failed || em.oom || em.output_exceeded || em.fmt_err_msg != "" {
 		return false
 	}
 	if em.stream {
+		if em.to_is_json && !serve_output_note(em, u64(len(json_bytes))) {
+			return false
+		}
 		strings.builder_reset(&em.item_sb)
 		strings.write_byte(&em.item_sb, '{')
 		serve_write_id_prefix(&em.item_sb, em.id_raw)
@@ -417,9 +443,16 @@ serve_query_emit_cb :: proc(ctx: rawptr, json_bytes: []u8) -> bool {
 			no_indent := em.to_framing == .Lines || te.family == .Toml || te.family == .Dotenv || te.family == .Ini || te.family == .Dsv
 			eff_indent := u8(0) if no_indent else u8(2)
 			wopts := engine.Write_Options{indent = eff_indent, framing = write_framing_of(em.to_framing)}
-			out, _, werr := engine.write(&doc, em.to_spec, wopts, em.balloc)
+			rem_limit := em.output_limit - min(em.output_bytes, em.output_limit) if em.output_limit > 0 else u64(0)
+			out_buf := make([dynamic]u8, 0, 256 if em.budget.memory == 0 else 0, em.balloc)
+			defer delete(out_buf)
+			cap_w := Cap_Writer{dst = dyn_bytes_writer(&out_buf), limit = rem_limit, armed = em.output_limit > 0}
+			_, werr := engine.write_to(cap_writer(&cap_w), &doc, em.to_spec, wopts, em.balloc)
+			if cap_w.exceeded {
+				em.output_exceeded = true
+				return false
+			}
 			if werr != nil {
-				delete(out, em.balloc)
 				if em.bguard != nil && sync.atomic_load(&em.bguard.exceeded) != 0 {
 					em.oom = true
 				} else if _, is_a := werr.(runtime.Allocator_Error); is_a {
@@ -429,9 +462,11 @@ serve_query_emit_cb :: proc(ctx: rawptr, json_bytes: []u8) -> bool {
 				}
 				return false
 			}
-			defer delete(out, em.balloc)
+			if !serve_output_note(em, u64(len(out_buf))) {
+				return false
+			}
 			strings.write_string(&em.item_sb, `"event":"item","output":`)
-			write_json_escaped_string(&em.item_sb, string(out))
+			write_json_escaped_string(&em.item_sb, string(out_buf[:]))
 		}
 		strings.write_string(&em.item_sb, "}\n")
 		if !serve_writer_send(em.w, transmute([]u8)strings.to_string(em.item_sb)) {
@@ -442,6 +477,12 @@ serve_query_emit_cb :: proc(ctx: rawptr, json_bytes: []u8) -> bool {
 		return true
 	}
 
+	// Count before appending so an over-cap request never buffers partial results.
+	// For non-JSON `--to` this compact count is only a collection guard; the final
+	// rendered output is judged separately (rendered bytes alone, no double count).
+	if !serve_output_note(em, u64(len(json_bytes)) + (1 if em.count > 0 else 0)) {
+		return false
+	}
 	if em.count > 0 {
 		if _, err := append(&em.items_buf, ','); err != nil {
 			em.oom = true

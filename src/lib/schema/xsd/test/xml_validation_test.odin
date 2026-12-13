@@ -422,6 +422,8 @@ xsd_xml_typed_attributes_all_datatypes_and_facets :: proc(t: ^testing.T) {
 		expect_xml(t, c, `<rec i32="2147483647" dec=".5" dbl="5." flt="+0.25" ok="1" d="2026-12-04Z" dt="2026-12-04T10:20:30+02:00" s="123" score="100" tier="+20" code="ZZ-0" ver="+42" enabled="1"/>`, true)
 		expect_xml(t, c, `<rec ok="0" dec="5."/>`, true)
 		expect_xml(t, c, `<rec ok="false"/>`, true)
+		expect_xml(t, c, `<rec d="2024-02-29" dt="2024-02-29T10:20:30Z"/>`, true)
+		expect_xml(t, c, `<rec d="2000-02-29Z" dt="2000-02-29T10:20:30+02:00"/>`, true)
 
 		// Invalid lexical values, out-of-range bounds, enum/pattern/fixed mismatches.
 		expect_xml(t, c, `<rec i32="2147483648"/>`, false)
@@ -433,6 +435,10 @@ xsd_xml_typed_attributes_all_datatypes_and_facets :: proc(t: ^testing.T) {
 		expect_xml(t, c, `<rec ok="2"/>`, false)
 		expect_xml(t, c, `<rec ok="TRUE"/>`, false)
 		expect_xml(t, c, `<rec d="2026-13-45"/>`, false)
+		expect_xml(t, c, `<rec d="2025-02-29"/>`, false)
+		expect_xml(t, c, `<rec d="1900-02-29"/>`, false)
+		expect_xml(t, c, `<rec d="2026-04-31"/>`, false)
+		expect_xml(t, c, `<rec dt="2025-02-29T10:20:30Z"/>`, false)
 		expect_xml(t, c, `<rec d="not-a-date"/>`, false)
 		expect_xml(t, c, `<rec dt="2026-12-04"/>`, false)
 		expect_xml(t, c, `<rec score="0"/>`, false)

@@ -94,8 +94,8 @@ shift_fragment_tape :: proc(
 		}
 	}
 	// Keep the kinds kept nodes spell without leaking stripped wrapper facts.
-	if d.flags & {.Styles, .Dates} != {} {
-		for i := 0; i < len(sub) && (d.present & {.Style, .Tag}) - present != {}; i += 1 {
+	if d.flags & tape.SPELLED_FLAGS != {} {
+		for i := 0; i < len(sub) && (d.present & tape.SPELLED_FACTS) - present != {}; i += 1 {
 			present += tape.spelled_facts(d, tape.Node_Index(strip_nodes + i)) & d.present
 		}
 	}

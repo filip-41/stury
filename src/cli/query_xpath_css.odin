@@ -478,6 +478,7 @@ run_xpath_css_query :: proc(
 			continue
 		}
 		defer input_view_release(&v)
+		out_stream_note_input(osink, u64(len(v.data)))
 
 		sp := detect_markup_query_spec(&file_o, p, v.data, alloc)
 		ro := read_opts_of(&file_o, sp, runner, xml_transcoded = v.transcoded)
@@ -598,7 +599,8 @@ run_xpath_css_query :: proc(
 		ectx.h = nil
 
 		if !file_failed && !ectx.failed && ectx.dropped != {} {
-			maybe_write_dropped_facts(&file_o, nil, stderr_w, disp, ectx.dropped)
+			to_sp: engine.Spec = cfg.to_spec if file_o.has_to else nil
+			maybe_write_dropped_facts(&file_o, nil, stderr_w, disp, ectx.dropped, to_sp)
 		}
 
 		if o.each {

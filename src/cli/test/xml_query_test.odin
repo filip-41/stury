@@ -62,6 +62,48 @@ cli_xml_root_wrapping :: proc(t: ^testing.T) {
 }
 
 @(test)
+cli_xml_duplicate_attrs_and_xmlns_pairs :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// Duplicate `@attr` keys must not emit invalid XML when duplicates are preserved (fmt --dups all).
+	dir_src := `{"a":{"@x":"1","@x":"2"}}`
+	df := write_tmp_file(t, dir, "d.json", transmute([]u8)string(dir_src)); defer delete(df)
+	rf := invoke({"fmt", "--to", "xml", "--dups", "all", df}); defer run_out_destroy(&rf)
+	testing.expect_value(t, rf.code, 5)
+	testing.expect(t, !strings.contains(rf.stdout, `x="1" x="2"`), rf.stdout)
+	// Default query dups policy is last-wins, so only one attribute survives.
+	rd := invoke_str({"-c", "--to", "xml", "."}, dir_src); defer run_out_destroy(&rd)
+	testing.expect_value(t, rd.code, 0)
+	testing.expect_value(t, rd.stdout, "<a x=\"2\"/>\n")
+	// --dups all rejected for check --filter as well as query runs.
+	sch := write_tmp_file(t, dir, "s.json", transmute([]u8)string(`{}`)); defer delete(sch)
+	rcf := invoke({"check", "--filter", ".a", "--schema", sch, "--dups", "all"}); defer run_out_destroy(&rcf)
+	testing.expect_value(t, rcf.code, 2)
+	testing.expect(t, strings.contains(rcf.stderr, "--dups all"), rcf.stderr)
+
+	// `@xmlns:p` members bind prefixes: same element, child of a declaring element, and --root wrapper.
+	r1 := invoke_str({"--from", "json", "--to", "xml", "-c", "."}, `{"a":{"@xmlns:p":"u","@p:x":"1"}}`); defer run_out_destroy(&r1)
+	testing.expect_value(t, r1.code, 0)
+	testing.expect_value(t, r1.stdout, "<a xmlns:p=\"u\" p:x=\"1\"/>\n")
+	r2 := invoke_str({"-c", "--to", "xml", "--root", "wrap", "."}, `{"@xmlns:p":"u","p:b":{}}`); defer run_out_destroy(&r2)
+	testing.expect_value(t, r2.code, 0)
+	testing.expect_value(t, r2.stdout, "<wrap xmlns:p=\"u\"><p:b/></wrap>\n")
+	r3 := invoke_str({"--from", "json", "--to", "xml", "-c", "."}, `{"p:a":{"@xmlns:p":"urn:x","@p:id":"1","#text":"v"}}`); defer run_out_destroy(&r3)
+	testing.expect_value(t, r3.code, 0)
+	testing.expect_value(t, r3.stdout, "<p:a xmlns:p=\"urn:x\" p:id=\"1\">v</p:a>\n")
+
+	// Full XML -> JSON --with-attrs -> XML round trip of a prefixed document.
+	xf := write_tmp_file(t, dir, "t.xml", transmute([]u8)string(`<p:a xmlns:p="urn:x" p:id="1">v</p:a>`)); defer delete(xf)
+	rj := invoke({"--from", "xml", "--with-attrs", "-c", ".", xf}); defer run_out_destroy(&rj)
+	testing.expect_value(t, rj.code, 0)
+	testing.expect(t, strings.contains(rj.stdout, `"@xmlns:p"`), rj.stdout)
+	rx := invoke_str({"--from", "json", "--to", "xml", "-c", "."}, rj.stdout); defer run_out_destroy(&rx)
+	testing.expect_value(t, rx.code, 0)
+	testing.expect_value(t, rx.stdout, "<p:a xmlns:p=\"urn:x\" p:id=\"1\">v</p:a>\n")
+}
+
+@(test)
 cli_xpath_and_css :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
@@ -309,4 +351,34 @@ cli_query_dropped_facts_and_xpath_nonfinite :: proc(t: ^testing.T) {
 	r_yaml := invoke_str({"--xpath", "--to", "yaml", "-1 div 0"}, `<r/>`); defer run_out_destroy(&r_yaml)
 	testing.expect_value(t, r_yaml.code, 0)
 	testing.expect(t, strings.contains(r_yaml.stdout, "-.inf"), r_yaml.stdout)
+}
+
+@(test)
+cli_xml_attribute_write_and_mixed_policy :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// `@name` members become attributes and `#text` members become text.
+	r := invoke_str({"--from", "json", "--to", "xml", "."}, `{"r":{"@a":"1","b":"x","#text":"tail"}}`)
+	defer run_out_destroy(&r)
+	testing.expect_value(t, r.code, 0)
+	testing.expect_value(t, r.stdout, "<r a=\"1\"><b>x</b>tail</r>\n")
+
+	// Plain-JSON mixed content is refused by default because the `#text` run order is lost.
+	mixed := `{"r":{"@a":"1","#text":["before "," after"],"b":"x"}}`
+	rm := invoke_str({"--from", "json", "--to", "xml", "."}, mixed)
+	defer run_out_destroy(&rm)
+	testing.expect_value(t, rm.code, 5)
+	testing.expect(t, strings.contains(rm.stderr, "value cannot be spelled"), rm.stderr)
+
+	// The explicit lossy opt-in keeps the old projection.
+	ra := invoke_str({"--from", "json", "--to", "xml", "--xml-mixed", "allow", "."}, mixed)
+	defer run_out_destroy(&ra)
+	testing.expect_value(t, ra.code, 0)
+	testing.expect_value(t, ra.stdout, "<r a=\"1\">before  after<b>x</b></r>\n")
+
+	// Invalid policy values are usage errors.
+	rb := invoke_str({"--from", "json", "--to", "xml", "--xml-mixed", "maybe", "."}, mixed)
+	defer run_out_destroy(&rb)
+	testing.expect_value(t, rb.code, 2)
+	testing.expect(t, strings.contains(rb.stderr, "--xml-mixed"), rb.stderr)
 }

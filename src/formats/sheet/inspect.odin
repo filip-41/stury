@@ -1,6 +1,7 @@
 package sheet
 
 import "base:runtime"
+import "core:slice"
 import "core:strings"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
@@ -14,6 +15,23 @@ Sheet_State :: enum u8 {
 	Very_Hidden,
 }
 
+Table_Info :: struct {
+	name:             string,
+	display_name:     string,
+	ref:              string,
+	header_row_count: int,
+	totals_row_count: int,
+	columns:          []string,
+}
+
+Defined_Name_Info :: struct {
+	name:           string,
+	value:          string,
+	local_sheet_id: int, // -1 for workbook scope
+}
+
+// Field order is append-only for positional-literal compatibility: fields added after the
+// original layout (`headers` was last) go at the end, never before `headers`.
 Sheet_Info :: struct {
 	name:                    string,
 	index:                   int,
@@ -22,15 +40,29 @@ Sheet_Info :: struct {
 	row_count:               int,
 	col_count:               int,
 	headers:                 []string,
+	hidden_row_count:        int,
+	hidden_col_count:        int,
 	has_formulas:            bool,
 	missing_cached_formulas: int,
+	error_cell_count:        int,
+	merge_count:             int,
+	comment_count:           int,
+	data_validation_count:   int,
+	has_auto_filter:         bool,
+	auto_filter_ref:         string,
+	tables:                  []Table_Info,
 }
 
 Workbook_Info :: struct {
-	spec:      Spec,
-	date_1904: bool,
-	sheets:    []Sheet_Info,
-	allocator: runtime.Allocator,
+	spec:              Spec,
+	date_1904:         bool,
+	sheets:            []Sheet_Info,
+	allocator:         runtime.Allocator,
+	has_macros:        bool,
+	has_calc_chain:    bool,
+	pivot_cache_count: int,
+	full_calc_on_load: bool,
+	defined_names:     []Defined_Name_Info,
 }
 
 @(private = "file")
@@ -48,8 +80,24 @@ workbook_info_destroy :: proc(info: ^Workbook_Info) {
 			delete(h, a)
 		}
 		delete(s.headers, a)
+		delete(s.auto_filter_ref, a)
+		for tbl in s.tables {
+			delete(tbl.name, a)
+			delete(tbl.display_name, a)
+			delete(tbl.ref, a)
+			for c in tbl.columns {
+				delete(c, a)
+			}
+			delete(tbl.columns, a)
+		}
+		delete(s.tables, a)
 	}
 	delete(info.sheets, a)
+	for dn in info.defined_names {
+		delete(dn.name, a)
+		delete(dn.value, a)
+	}
+	delete(info.defined_names, a)
 	info^ = {}
 }
 
@@ -185,9 +233,13 @@ xlsx_inspect :: proc(
 		}
 		delete(refs)
 	}
+	wb_meta: Xlsx_Workbook_Meta
+	xlsx_workbook_meta_init(&wb_meta, allocator)
+	defer xlsx_workbook_meta_destroy(&wb_meta)
 	date_1904 := false
-	_ = xlsx_parse_workbook_xml(wb_bytes, &refs, &date_1904, max_depth, lax_utf8, &steps, step_limit, allocator) or_return
+	_ = xlsx_parse_workbook_xml(wb_bytes, &refs, &date_1904, max_depth, lax_utf8, &steps, step_limit, allocator, &wb_meta) or_return
 	info.date_1904 = date_1904
+	info.full_calc_on_load = wb_meta.full_calc_on_load
 
 	rels_bytes := zip_extract(&z, rels_entry, &entry_buf, opts.budget, &inflated_total, allocator) or_return
 	rels := make([dynamic]Xlsx_Rel, allocator)
@@ -218,6 +270,25 @@ xlsx_inspect :: proc(
 			} else if ae, is_ae := rerr.(runtime.Allocator_Error); is_ae {
 				return ae
 			}
+		}
+		if rel.is_vba_project {
+			info.has_macros = true
+		}
+		if rel.is_calc_chain {
+			info.has_calc_chain = true
+		}
+		if rel.is_pivot_cache_def {
+			info.pivot_cache_count += 1
+		}
+	}
+	if !info.has_macros {
+		if _, has_vba := zip_find(&z, "xl/vbaProject.bin"); has_vba {
+			info.has_macros = true
+		}
+	}
+	if !info.has_calc_chain {
+		if _, has_cc := zip_find(&z, "xl/calcChain.xml"); has_cc {
+			info.has_calc_chain = true
 		}
 	}
 
@@ -257,6 +328,7 @@ xlsx_inspect :: proc(
 
 	styles := Xlsx_Styles{
 		xf_kinds  = make([dynamic]Xlsx_Date_Kind, allocator),
+		xf_styled = make([dynamic]bool, allocator),
 		date_1904 = date_1904,
 	}
 	defer xlsx_styles_destroy(&styles)
@@ -273,11 +345,23 @@ xlsx_inspect :: proc(
 		_ = xlsx_parse_styles_xml(st_bytes, &styles, max_depth, lax_utf8, &steps, step_limit, allocator) or_return
 	}
 
+	mem_limit := opts.budget.memory if opts.budget.memory > 0 else DEFAULT_MAX_INFLATE
+	meta_mem := u64(0)
+	if len(wb_meta.defined_names) > 0 {
+		sheet_charge_mem(&meta_mem, u64(len(wb_meta.defined_names)) * size_of(Defined_Name_Info), mem_limit) or_return
+		dns := make([]Defined_Name_Info, len(wb_meta.defined_names), allocator) or_return
+		info.defined_names = dns
+		for dn, di in wb_meta.defined_names {
+			dns[di] = {
+				name           = sheet_clone_budgeted(dn.name, &meta_mem, mem_limit, allocator) or_return,
+				value          = sheet_clone_budgeted(dn.value, &meta_mem, mem_limit, allocator) or_return,
+				local_sheet_id = dn.local_sheet_id,
+			}
+		}
+	}
 	if len(refs) == 0 {
 		return nil
 	}
-	mem_limit := opts.budget.memory if opts.budget.memory > 0 else DEFAULT_MAX_INFLATE
-	meta_mem := u64(0)
 	sheet_charge_mem(&meta_mem, u64(len(refs)) * size_of(Sheet_Info), mem_limit) or_return
 	sheets := make([]Sheet_Info, len(refs), allocator) or_return
 	info.sheets = sheets
@@ -296,6 +380,93 @@ xlsx_inspect :: proc(
 		si.hidden = ref.state != .Visible
 
 		xlsx_inspect_worksheet(ws_bytes, &ss, &styles, si, &meta_mem, mem_limit, max_depth, lax_utf8, &steps, step_limit, allocator) or_return
+
+		// Inspect per-sheet linked parts (Excel Tables + legacy/threaded comments).
+		srels_path := xlsx_rels_path_for(ref.target, allocator) or_return
+		defer delete(srels_path, allocator)
+		if srels_entry, has_srels := zip_find(&z, srels_path); has_srels {
+			srels_bytes := zip_extract(&z, srels_entry, &entry_buf, opts.budget, &inflated_total, allocator) or_return
+			srels := make([dynamic]Xlsx_Sheet_Rel, allocator)
+			defer {
+				for sr in srels {
+					delete(sr.id, allocator)
+					delete(sr.target, allocator)
+				}
+				delete(srels)
+			}
+			_ = xlsx_parse_sheet_rels_xml(srels_bytes, xlsx_dir_of(ref.target), &srels, max_depth, lax_utf8, &steps, step_limit, allocator) or_return
+
+			tbl_list := make([dynamic]Table_Info, allocator)
+			defer {
+				for tb in tbl_list {
+					delete(tb.name, allocator)
+					delete(tb.display_name, allocator)
+					delete(tb.ref, allocator)
+					for c in tb.columns { delete(c, allocator) }
+					delete(tb.columns, allocator)
+				}
+				delete(tbl_list)
+			}
+			for sr in srels {
+				#partial switch sr.kind {
+				case .Table:
+					te, has_te := zip_find(&z, sr.target)
+					if !has_te { continue }
+					tbytes := zip_extract(&z, te, &entry_buf, opts.budget, &inflated_total, allocator) or_return
+					td, tok := xlsx_parse_table_xml(tbytes, sr.target, max_depth, lax_utf8, &steps, step_limit, allocator) or_return
+					if !tok { continue }
+					defer xlsx_table_def_destroy(&td)
+					cols_bytes := u64(len(td.columns)) * size_of(string)
+					if mem_limit > 0 && (cols_bytes > mem_limit || meta_mem > mem_limit - cols_bytes) {
+						return tape.Exceeded{at = 0, kind = .Memory}
+					}
+					meta_mem += cols_bytes
+					cols := make([]string, len(td.columns), allocator) or_return
+					ti := Table_Info{
+						header_row_count = td.header_row_count,
+						totals_row_count = td.totals_row_count,
+						columns          = cols,
+					}
+					ti_kept := false
+					defer if !ti_kept {
+						delete(ti.name, allocator)
+						delete(ti.display_name, allocator)
+						delete(ti.ref, allocator)
+						for c in ti.columns { delete(c, allocator) }
+						delete(ti.columns, allocator)
+					}
+					ti.name = sheet_clone_budgeted(td.name, &meta_mem, mem_limit, allocator) or_return
+					ti.display_name = sheet_clone_budgeted(td.display_name, &meta_mem, mem_limit, allocator) or_return
+					ti.ref = sheet_clone_budgeted(td.ref, &meta_mem, mem_limit, allocator) or_return
+					for col_s, ci in td.columns {
+						cols[ci] = sheet_clone_budgeted(col_s, &meta_mem, mem_limit, allocator) or_return
+					}
+					append(&tbl_list, ti) or_return
+					ti_kept = true
+				case .Comments, .Threaded_Comments:
+					ce, has_ce := zip_find(&z, sr.target)
+					if !has_ce { continue }
+					cbytes := zip_extract(&z, ce, &entry_buf, opts.budget, &inflated_total, allocator) or_return
+					items := make([dynamic]Xlsx_Comment_Item, allocator)
+					defer {
+						for it in items { delete(it.text, allocator) }
+						delete(items)
+					}
+					if sr.kind == .Comments {
+						_ = xlsx_parse_comments_xml(cbytes, &items, opts.budget, max_depth, lax_utf8, &steps, step_limit, allocator) or_return
+					} else {
+						_ = xlsx_parse_threaded_comments_xml(cbytes, &items, opts.budget, max_depth, lax_utf8, &steps, step_limit, allocator) or_return
+					}
+					si.comment_count += len(items)
+				}
+			}
+			if len(tbl_list) > 0 {
+				sheet_charge_mem(&meta_mem, u64(len(tbl_list)) * size_of(Table_Info), mem_limit) or_return
+				si.tables = make([]Table_Info, len(tbl_list), allocator) or_return
+				copy(si.tables, tbl_list[:])
+				clear(&tbl_list) // ownership moved into `si.tables`
+			}
+		}
 	}
 	return nil
 }
@@ -328,7 +499,7 @@ xlsx_format_header_cell :: proc(
 			if dk != .None {
 				serial := f64(c.val.i) if c.kind == .Int else c.val.f
 				dbuf: [64]u8
-				if iso, dok := xlsx_format_serial_date(serial, dk, styles.date_1904, &dbuf); dok {
+				if iso, _, dok := xlsx_format_serial_date(serial, dk, styles.date_1904, &dbuf); dok {
 					cl := sheet_clone_budgeted(iso, meta_mem, mem_limit, a) or_return
 					return cl, true, nil
 				}
@@ -454,6 +625,7 @@ xlsx_inspect_worksheet :: proc(
 	next_row_num := u64(1)
 	cur_row_num := u64(0)
 	cur_row_has_r := false
+	cur_hidden := false
 	max_used_row := u64(0)
 	row_max_col := 0
 	captured_headers := false
@@ -461,6 +633,8 @@ xlsx_inspect_worksheet :: proc(
 	next_col := 0
 	cell_type := Xlsx_Cell_Type.Number
 	cell_style := -1
+	hidden_cols_seen := make([dynamic]u32, allocator)
+	defer delete(hidden_cols_seen)
 
 	for {
 		tok := xml_next(&xr) or_return
@@ -483,10 +657,63 @@ xlsx_inspect_worksheet :: proc(
 				continue
 			}
 			if !in_sheet_data {
-				if loc == "sheetData" && !tok.self_closing && xr.depth == 2 {
-					in_sheet_data = true
-					sheet_data_depth = xr.depth
-					next_row_num = 1
+				if loc == "sheetData" && (xr.depth + (1 if tok.self_closing else 0)) == 2 {
+					slice.sort(hidden_cols_seen[:])
+					seen_n := 0
+					for ci in 0 ..< len(hidden_cols_seen) {
+						if seen_n == 0 || hidden_cols_seen[seen_n - 1] != hidden_cols_seen[ci] {
+							hidden_cols_seen[seen_n] = hidden_cols_seen[ci]
+							seen_n += 1
+						}
+					}
+					si.hidden_col_count = seen_n
+					if !tok.self_closing {
+						in_sheet_data = true
+						sheet_data_depth = xr.depth
+						next_row_num = 1
+					}
+				} else if loc == "col" && xr.depth <= 3 {
+					cmin, cmax := u64(0), u64(0)
+					chidden := false
+					for a in xml_attrs(&xr) {
+						if a.name == "min" || a.name == "max" {
+							av := xml_attr_value(a, &scratch) or_return
+							if parsed, pok := parse_uint_range(av, 1, u64(MAX_SHEET_COLS)); pok {
+								if a.name == "min" {
+									cmin = parsed
+								} else {
+									cmax = parsed
+								}
+							}
+						} else if a.name == "hidden" {
+							hv := xml_attr_value(a, &scratch) or_return
+							chidden = xml_bool_true(hv)
+						}
+					}
+					if chidden && cmin >= 1 && cmax >= cmin {
+						for cidx in (cmin - 1) ..< cmax {
+							if len(hidden_cols_seen) >= MAX_SHEET_COLS {
+								break
+							}
+							append(&hidden_cols_seen, u32(cidx)) or_return
+						}
+					}
+				} else if loc == "mergeCell" {
+					if si.merge_count < max(int) {
+						si.merge_count += 1
+					}
+				} else if loc == "dataValidation" {
+					if si.data_validation_count < max(int) {
+						si.data_validation_count += 1
+					}
+				} else if loc == "autoFilter" && (xr.depth + (1 if tok.self_closing else 0)) == 2 {
+					si.has_auto_filter = true
+					if ref_a, has_ref := xml_find_attr(xml_attrs(&xr), "ref"); has_ref {
+						rv := xml_attr_value(ref_a, &scratch) or_return
+						if len(rv) > 0 && len(si.auto_filter_ref) == 0 {
+							si.auto_filter_ref = sheet_clone_budgeted(rv, meta_mem, mem_limit, allocator) or_return
+						}
+					}
 				}
 				continue
 			}
@@ -495,8 +722,12 @@ xlsx_inspect_worksheet :: proc(
 				if loc == "row" && cur_depth == sheet_data_depth + 1 {
 					row_num := next_row_num
 					row_has_r := false
+					row_hidden := false
 					for a in xml_attrs(&xr) {
-						if a.name == "r" {
+						if a.name == "hidden" {
+							hv := xml_attr_value(a, &scratch) or_return
+							row_hidden = xml_bool_true(hv)
+						} else if a.name == "r" {
 							rs := xml_attr_value(a, &scratch) or_return
 							if rv, rok := parse_uint_range(rs, 1, max(u64)); rok {
 								row_num = rv
@@ -518,11 +749,17 @@ xlsx_inspect_worksheet :: proc(
 						}
 					}
 					next_row_num = row_num + 1 if row_num < max(u64) else max(u64)
-					if !tok.self_closing {
+					if tok.self_closing {
+						// A hidden blank row counts as hidden even though it extends no used row.
+						if row_hidden && si.hidden_row_count < max(int) {
+							si.hidden_row_count += 1
+						}
+					} else {
 						in_row = true
 						row_depth = xr.depth
 						cur_row_num = row_num
 						cur_row_has_r = row_has_r
+						cur_hidden = row_hidden
 						row_max_col = 0
 						next_col = 0
 						if !captured_headers {
@@ -670,6 +907,9 @@ xlsx_inspect_worksheet :: proc(
 							si.missing_cached_formulas += 1
 						}
 					}
+					if cell_type == .Err && has_val && si.error_cell_count < max(int) {
+						si.error_cell_count += 1
+					}
 					if has_val || saw_f {
 						if cell_col >= MAX_SHEET_COLS {
 							return tape.Exceeded{at = 0, kind = .Memory}
@@ -700,6 +940,9 @@ xlsx_inspect_worksheet :: proc(
 			} else if in_row && xr.depth < row_depth {
 				in_row = false
 				if row_max_col > 0 {
+					if cur_hidden && si.hidden_row_count < max(int) {
+						si.hidden_row_count += 1
+					}
 					if cur_row_num > u64(MAX_SHEET_ROWS) {
 						return tape.Exceeded{at = 0, kind = .Nodes}
 					}
@@ -714,6 +957,9 @@ xlsx_inspect_worksheet :: proc(
 						captured_headers = true
 						finalize_inspect_headers(si, row_max_col, hdr_vals[:], hdr_set[:], meta_mem, mem_limit, allocator) or_return
 					}
+				} else if cur_hidden && si.hidden_row_count < max(int) {
+					// Hidden rows with no cells count as hidden (without extending used rows).
+					si.hidden_row_count += 1
 				}
 			} else if in_sheet_data && xr.depth < sheet_data_depth {
 				in_sheet_data = false
@@ -771,6 +1017,7 @@ Ods_Inspect_Row :: struct {
 	col_cursor:       u64,
 	max_col:          int,
 	has_formula:      bool,
+	hidden:           bool,
 	missing_formulas: u64,
 	captured_headers: bool,
 	hdr_vals:         ^[dynamic]string,
@@ -860,24 +1107,14 @@ finish_ods_inspect_cell :: proc(
 	return nil
 }
 
-@(private = "file", require_results)
-ods_append_text_byte :: proc(
-	text_raw: ^string,
-	text_has_raw: ^bool,
-	text_buf: ^[dynamic]u8,
-	b: u8,
-	mem_limit: u64,
-) -> tape.Error {
-	cur_len := u64(len(text_raw^)) if text_has_raw^ else u64(len(text_buf))
-	if cur_len >= mem_limit {
-		return tape.Exceeded{at = 0, kind = .Memory}
+@(private = "file")
+ods_saturate_add_int :: #force_inline proc "contextless" (dst: ^int, add: u64) {
+	a := min(add, u64(max(int)))
+	if a > u64(max(int)) - u64(dst^) {
+		dst^ = max(int)
+	} else {
+		dst^ += int(a)
 	}
-	if text_has_raw^ {
-		append(text_buf, ..transmute([]u8)text_raw^) or_return
-		text_raw^, text_has_raw^ = "", false
-	}
-	append(text_buf, b) or_return
-	return nil
 }
 
 @(private = "file", require_results)
@@ -897,16 +1134,18 @@ ods_inspect_content_xml :: proc(
 
 	scratch := make([dynamic]u8, allocator)
 	defer delete(scratch)
-	text_buf := make([dynamic]u8, allocator)
-	defer delete(text_buf)
+	cell_text := Ods_Cell_Text{buf = make([dynamic]u8, allocator)}
+	defer delete(cell_text.buf)
 	val_attr_buf := make([dynamic]u8, allocator)
 	defer delete(val_attr_buf)
 
-	hidden_styles := make(map[string]struct{}, 8, allocator)
-	defer {
-		for k in hidden_styles { delete(k, allocator) }
-		delete(hidden_styles)
-	}
+	mem_limit := budget.memory if budget.memory > 0 else DEFAULT_MAX_INFLATE
+	meta_mem := u64(0)
+	text_expanded := u64(0)
+
+	styles: Ods_Style_State
+	ods_style_init(&styles, true, false, allocator, &meta_mem, mem_limit)
+	defer ods_style_destroy(&styles)
 
 	sheets_dyn := make([dynamic]Sheet_Info, allocator)
 	defer if len(sheets_dyn) > 0 {
@@ -925,15 +1164,6 @@ ods_inspect_content_xml :: proc(
 		delete(hdr_vals)
 		delete(hdr_set)
 	}
-
-	mem_limit := budget.memory if budget.memory > 0 else DEFAULT_MAX_INFLATE
-	meta_mem := u64(0)
-	text_expanded := u64(0)
-
-	in_table_style := false
-	style_depth := 0
-	cur_style_name := ""
-	defer delete(cur_style_name, allocator)
 
 	saw_spreadsheet := false
 	in_spreadsheet := false
@@ -964,11 +1194,6 @@ ods_inspect_content_xml :: proc(
 	cell_has_formula := false
 	val_attr_raw := ""
 	has_val_attr := false
-	text_raw := ""
-	text_has_raw := false
-	p_count := 0
-	in_p := false
-	p_depth := 0
 
 	for {
 		tok := xml_next(&xr) or_return
@@ -986,38 +1211,16 @@ ods_inspect_content_xml :: proc(
 		case .Start_Elem:
 			loc := xml_tok_local(tok)
 
-			// Capture hidden table styles inside `<office:automatic-styles>` / `<office:styles>`.
+			// Capture hidden table/row/column styles inside `<office:automatic-styles>` / `<office:styles>`.
 			if !in_spreadsheet {
-				if !in_table_style && loc == "style" && !tok.self_closing {
-					attrs := xml_attrs(&xr)
-					if fam_a, has_fam := ods_find_attr(attrs, "style:family", "family"); has_fam {
-						fam := xml_attr_value(fam_a, &scratch) or_return
-						if fam == "table" {
-							if nm_a, has_nm := ods_find_attr(attrs, "style:name", "name"); has_nm {
-								nm := xml_attr_value(nm_a, &scratch) or_return
-								delete(cur_style_name, allocator)
-								cur_style_name = strings.clone(nm, allocator) or_return
-								in_table_style = true
-								style_depth = xr.depth
-							}
-						}
-					}
-				} else if in_table_style && loc == "table-properties" {
-					if disp_a, has_disp := ods_find_attr(xml_attrs(&xr), "table:display", "display"); has_disp {
-						dv := xml_attr_value(disp_a, &scratch) or_return
-						if (dv == "false" || dv == "0") && len(cur_style_name) > 0 && !(cur_style_name in hidden_styles) {
-							sheet_charge_mem(&meta_mem, u64(len(cur_style_name)) + size_of(string), mem_limit) or_return
-							reserve(&hidden_styles, len(hidden_styles) + 1) or_return
-							k := strings.clone(cur_style_name, allocator) or_return
-							hidden_styles[k] = {}
-						}
-					}
-				} else if loc == "spreadsheet" {
+				if loc == "spreadsheet" {
 					saw_spreadsheet = true
 					if !tok.self_closing {
 						in_spreadsheet = true
 						ss_depth = xr.depth
 					}
+				} else {
+					ods_style_start(&styles, &xr, tok, loc, &scratch) or_return
 				}
 				continue
 			}
@@ -1040,7 +1243,7 @@ ods_inspect_content_xml :: proc(
 					is_hidden := false
 					if sa, ok := ods_find_attr(attrs, "table:style-name", "style-name"); ok {
 						sn := xml_attr_value(sa, &scratch) or_return
-						if sn in hidden_styles {
+						if sn in styles.hidden_sheets {
 							is_hidden = true
 						}
 					}
@@ -1080,17 +1283,26 @@ ods_inspect_content_xml :: proc(
 			}
 
 			if !in_row {
-				if loc == "table-row" {
-					rep := u64(1)
-					if a, ok := ods_find_attr(xml_attrs(&xr), "table:number-rows-repeated", "number-rows-repeated"); ok {
-						rs := xml_attr_value(a, &scratch) or_return
-						r_u64, rok := parse_uint_range(rs, 1, max(u64))
-						if !rok {
-							return fault_at(0, .Bad_Attribute)
+				if loc == "table-column" {
+					crep, chidden := ods_parse_col_attrs(xml_attrs(&xr), &styles.hidden_cols, &scratch) or_return
+					if chidden && cur_sheet_idx >= 0 {
+						si2 := &sheets_dyn[cur_sheet_idx]
+						add := min(crep, u64(MAX_SHEET_COLS))
+						if u64(si2.hidden_col_count) + add > u64(MAX_SHEET_COLS) {
+							si2.hidden_col_count = MAX_SHEET_COLS
+						} else {
+							si2.hidden_col_count += int(add)
 						}
-						rep = r_u64
 					}
+					continue
+				}
+				if loc == "table-row" {
+					rep, rhidden := ods_parse_row_attrs(xml_attrs(&xr), &styles.hidden_rows, &scratch) or_return
 					if tok.self_closing {
+						if rhidden && cur_sheet_idx >= 0 {
+							// Hidden blank rows count as hidden regardless of cell content.
+							ods_saturate_add_int(&sheets_dyn[cur_sheet_idx].hidden_row_count, rep)
+						}
 						if sheets_dyn[cur_sheet_idx].row_count > 0 {
 							ods_saturate_add_empty_rows(&pending_empty_rows, rep)
 						}
@@ -1098,6 +1310,7 @@ ods_inspect_content_xml :: proc(
 						in_row = true
 						row_depth = xr.depth
 						row_rep = rep
+						row_st.hidden = rhidden
 						row_st.col_cursor = 0
 						row_st.max_col = 0
 						row_st.has_formula = false
@@ -1115,17 +1328,12 @@ ods_inspect_content_xml :: proc(
 			if !in_cell {
 				is_cov := loc == "covered-table-cell"
 				if loc == "table-cell" || is_cov {
-					attrs := xml_attrs(&xr)
-					ca := ods_read_cell_attrs(attrs, is_cov, &scratch, &val_attr_buf) or_return
-					has_f := false
-					if !is_cov {
-						_, has_f = ods_find_attr(attrs, "table:formula", "formula")
-					}
+					ca := ods_read_cell_attrs(xml_attrs(&xr), is_cov, &scratch, &val_attr_buf) or_return
 					if tok.self_closing {
 						finish_ods_inspect_cell(
 							&row_st,
 							is_cov,
-							has_f,
+							ca.has_formula,
 							ca.vtype,
 							ca.val_attr_raw,
 							ca.has_val_attr,
@@ -1140,54 +1348,32 @@ ods_inspect_content_xml :: proc(
 						cell_depth = xr.depth
 						cell_rep = ca.rep
 						cell_vtype = ca.vtype
-						cell_has_formula = has_f
+						cell_has_formula = ca.has_formula
 						val_attr_raw = ca.val_attr_raw
 						has_val_attr = ca.has_val_attr
-						clear(&text_buf)
-						text_raw, text_has_raw = "", false
-						p_count = 0
-						in_p = false
+						ods_cell_text_reset(&cell_text)
 					}
 				}
 				continue
 			}
 
 			if !cell_is_covered && !has_val_attr {
-				if !in_p {
-					cur_depth := xr.depth + (1 if tok.self_closing else 0)
-					if cur_depth == cell_depth + 1 && (loc == "p" || loc == "h") {
-						if p_count > 0 {
-							ods_append_text_byte(&text_raw, &text_has_raw, &text_buf, '\n', mem_limit) or_return
-						}
-						p_count += 1
-						if !tok.self_closing {
-							in_p = true
-							p_depth = xr.depth
-						}
-					}
-				} else if loc == "s" {
-					ods_append_space_run(xml_attrs(&xr), &text_raw, &text_has_raw, &text_buf, &scratch, &text_expanded, mem_limit, budget) or_return
-				} else if loc == "tab" || loc == "line-break" {
-					ods_append_text_byte(&text_raw, &text_has_raw, &text_buf, '\t' if loc == "tab" else '\n', mem_limit) or_return
-				}
+				ods_cell_text_start(&cell_text, &xr, tok, loc, cell_depth, &scratch, &text_expanded, mem_limit, budget) or_return
 			}
 
 		case .End_Elem:
-			if in_table_style && xr.depth < style_depth {
-				in_table_style = false
-			}
+			ods_style_end(&styles, xr.depth) or_return
 			if nested_table_depth > 0 {
 				if xml_tok_local(tok) == "table" {
 					nested_table_depth -= 1
 				}
 				continue
 			}
-			if in_p && xr.depth < p_depth {
-				in_p = false
+			if cell_text.in_p && xr.depth < cell_text.p_depth {
+				cell_text.in_p = false
 			}
 			if in_cell && xr.depth < cell_depth {
 				in_cell = false
-				text_val := text_raw if text_has_raw else string(text_buf[:])
 				finish_ods_inspect_cell(
 					&row_st,
 					cell_is_covered,
@@ -1195,8 +1381,8 @@ ods_inspect_content_xml :: proc(
 					cell_vtype,
 					val_attr_raw,
 					has_val_attr,
-					text_val,
-					p_count > 0,
+					ods_cell_text_str(&cell_text),
+					cell_text.p_count > 0,
 					cell_rep,
 					allocator,
 				) or_return
@@ -1205,6 +1391,10 @@ ods_inspect_content_xml :: proc(
 				in_row = false
 				si := &sheets_dyn[cur_sheet_idx]
 				if row_st.max_col == 0 {
+					if row_st.hidden {
+						// Hidden rows with no cells count as hidden (without extending used rows).
+						ods_saturate_add_int(&si.hidden_row_count, row_rep)
+					}
 					if si.row_count > 0 {
 						ods_saturate_add_empty_rows(&pending_empty_rows, row_rep)
 					}
@@ -1217,6 +1407,9 @@ ods_inspect_content_xml :: proc(
 						return tape.Exceeded{at = 0, kind = .Nodes}
 					}
 					si.row_count += int(total_add)
+					if row_st.hidden {
+						ods_saturate_add_int(&si.hidden_row_count, row_rep)
+					}
 					pending_empty_rows = 0
 					if row_st.max_col > si.col_count {
 						si.col_count = row_st.max_col
@@ -1224,14 +1417,7 @@ ods_inspect_content_xml :: proc(
 					if row_st.has_formula {
 						si.has_formulas = true
 						if row_st.missing_formulas > 0 {
-							prod := row_st.missing_formulas * row_rep
-							cur := u64(si.missing_cached_formulas)
-							max_i := u64(max(int))
-							if prod > max_i - cur {
-								si.missing_cached_formulas = max(int)
-							} else {
-								si.missing_cached_formulas = int(cur + prod)
-							}
+							ods_saturate_add_int(&si.missing_cached_formulas, row_st.missing_formulas * row_rep)
 						}
 					}
 					if !row_st.captured_headers {
@@ -1249,8 +1435,8 @@ ods_inspect_content_xml :: proc(
 			}
 
 		case .Text:
-			if nested_table_depth == 0 && in_cell && in_p && !cell_is_covered && !has_val_attr {
-				text_accum_push(&text_raw, &text_has_raw, &text_buf, tok, mem_limit) or_return
+			if nested_table_depth == 0 && in_cell && cell_text.in_p && !cell_is_covered && !has_val_attr {
+				text_accum_push(&cell_text.raw, &cell_text.has_raw, &cell_text.buf, tok, mem_limit) or_return
 			}
 		}
 	}

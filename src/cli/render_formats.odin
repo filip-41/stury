@@ -322,9 +322,9 @@ render_table_writer_end :: proc(rtw: ^Render_Table_Writer) -> (err: engine.Write
 	return werr, ""
 }
 
-// Unified streaming collector for `--to parquet`, `--to arrow`, and `--to arrow:stream`.
+// Unified buffered collector for `--to parquet`, `--to arrow`, `--to arrow:stream`, and sheet formats.
 // Buffers emitted values into a single array tape (unwrapping a single top-level array without double-wrapping)
-// and emits the columnar file once on finish so errors never leak partial binary bytes to stdout.
+// and emits the output file once on finish so errors never leak partial binary bytes to stdout.
 Columnar_Writer :: struct {
 	to_spec:         engine.Spec,
 	write_opts:      engine.Write_Options,
@@ -332,6 +332,7 @@ Columnar_Writer :: struct {
 	count:           u64,
 	allow_raw_bytes: bool,
 	allow_dates:     bool,
+	is_binary:       bool,
 	has_dates:       bool,
 	failed:          bool,
 	err:             engine.Write_Error,
@@ -341,14 +342,23 @@ Columnar_Writer :: struct {
 
 columnar_writer_start :: proc(cw: ^Columnar_Writer, to_spec: engine.Spec, wopts: engine.Write_Options, max_depth: int, sink_w: io.Writer, alloc: runtime.Allocator) -> bool {
 	cw^ = {to_spec = to_spec, write_opts = wopts, sink = sink_w, allocator = alloc}
+	if te, tok := engine.entry_of_spec(to_spec); tok {
+		cw.is_binary = te.binary
+		if te.family == .Parquet || te.family == .Arrow {
+			cw.allow_raw_bytes = true
+			cw.allow_dates = true
+		} else if te.family == .Sheet {
+			// Dates must survive the tape as dated spellings so the sheet writer spells serials /
+			// ODF date values instead of plain strings (as Parquet/Arrow already restore `.Dates`).
+			cw.allow_dates = true
+		}
+	}
 	if err := engine.token_tape_start(&cw.tokens, true, max_depth, alloc); err != nil {
 		cw.err = err
 		return false
 	}
-	if te, tok := engine.entry_of_spec(to_spec); tok && (te.family == .Parquet || te.family == .Arrow) {
+	if cw.allow_raw_bytes {
 		cw.tokens.allow_nonfinite = true
-		cw.allow_raw_bytes = true
-		cw.allow_dates = true
 	}
 	return true
 }
@@ -395,7 +405,7 @@ columnar_writer_end :: proc(cw: ^Columnar_Writer) -> (err: engine.Write_Error, m
 		}
 		return werr, ""
 	}
-	if te, tok := engine.entry_of_spec(cw.to_spec); tok && !te.binary && wopts.indent == 0 && !wopts.tab {
+	if !cw.is_binary && wopts.indent == 0 && !wopts.tab {
 		nl := [1]u8{'\n'}
 		if !write_all_to(cw.sink, nl[:]) {
 			return io.Error.Short_Write, ""
@@ -455,13 +465,25 @@ watch_facts_for :: proc "contextless" (o: ^Options, cfg: ^Render_Config, sp: eng
 	if o.with_attrs {
 		src_facts -= {.Attribute}
 	}
+	// Spreadsheet targets drop workbook extras that no format spells as facts (they live in
+	// the source document's flags): always watch that subset for sheet targets so the loud
+	// value-only warning fires on query/render writes too. `doc_subtree_dropped_facts`
+	// filters by the actual source flags, so non-spreadsheet sources never report it.
+	sheet_subset: tape.Facts
+	if o.has_to && cfg.to_spec != nil {
+		if te, ok := engine.entry_of_spec(cfg.to_spec); ok && te.family == .Sheet {
+			sheet_subset = {.Formula, .Merge, .Style, .Hidden} - tf
+		}
+	}
 	if o.diff_facts {
-		return src_facts - tf
+		return (src_facts - tf) + sheet_subset
 	}
 	if o.raw || o.join || o.raw0 || .Attribute in tf {
-		return {}
+		return sheet_subset
 	}
-	return {.Attribute} if .Attribute in src_facts else {}
+	watch: tape.Facts = sheet_subset
+	if .Attribute in src_facts { watch += {.Attribute} }
+	return watch
 }
 
 @(private)
@@ -479,17 +501,28 @@ take_dropped_facts :: #force_inline proc "contextless" (cfg: ^Render_Config) -> 
 @(private)
 flush_dropped_facts :: proc(o: ^Options, cfg: ^Render_Config, stderr_w: io.Writer, disp: string) {
 	if dr := take_dropped_facts(cfg); dr != {} {
-		maybe_write_dropped_facts(o, nil, stderr_w, disp, dr)
+		to_sp: engine.Spec = cfg.to_spec if cfg != nil && o.has_to else nil
+		maybe_write_dropped_facts(o, nil, stderr_w, disp, dr, to_sp)
 	}
 }
 
-@(private = "file")
+@(private)
 doc_subtree_dropped_facts :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index, target_facts: tape.Facts) -> (dropped: tape.Facts) {
 	if doc == nil { return {} }
+	// Flag-derived workbook extras (formulas/merges/styles/hidden) are never stored as facts,
+	// so token-mediated writes (which rebuild documents with empty flags) would lose them.
+	// Surface the subset recorded in the source document's flags here, source-side, whenever
+	// the target does not spell those kinds. Callers gate this by watch/target facts, so
+	// non-sheet targets stay silent outside `--facts`.
+	flag_drop: tape.Facts
+	if .Formulas in doc.flags && .Formula not_in target_facts { flag_drop += {.Formula} }
+	if .Merged_Cells in doc.flags && .Merge not_in target_facts { flag_drop += {.Merge} }
+	if .Styled_Cells in doc.flags && .Style not_in target_facts { flag_drop += {.Style} }
+	if .Hidden_Content in doc.flags && .Hidden not_in target_facts { flag_drop += {.Hidden} }
 	cand := doc.present - target_facts
-	if cand == {} { return {} }
-	if at == tape.ROOT { return cand }
-	if int(at) >= len(doc.nodes) || len(doc.facts) == 0 { return {} }
+	if cand == {} { return flag_drop }
+	if at == tape.ROOT { return cand + flag_drop }
+	if int(at) >= len(doc.nodes) || len(doc.facts) == 0 { return flag_drop }
 	end := tape.node_after(doc, at)
 	lo, hi := 0, len(doc.facts)
 	for lo < hi {
@@ -508,7 +541,7 @@ doc_subtree_dropped_facts :: proc "contextless" (doc: ^tape.Document, at: tape.N
 			if dropped == cand { break }
 		}
 	}
-	return dropped
+	return dropped + flag_drop
 }
 
 @(private)
@@ -749,109 +782,18 @@ node_pointer_path :: proc(doc: ^tape.Document, target: tape.Node_Index, alloc: r
 	return strings.to_string(sb), true, depth
 }
 
-NON_FINITE_JSON_MSG :: "non-finite number cannot be spelled in JSON"
+NON_FINITE_JSON_MSG :: engine.NON_FINITE_JSON_MSG
 
 @(private)
 format_non_finite_json_error :: proc(ptr: string, alloc: runtime.Allocator) -> string {
 	return fmt.aprintf("%s at %s", NON_FINITE_JSON_MSG, ptr if ptr != "" else "/", allocator = alloc)
 }
 
-@(private = "file")
-refusal_reason_text :: proc(e: engine.Write_Refused, doc: ^tape.Document, to: engine.Spec, root := tape.ROOT, depth := 0) -> string {
-	msgs := [engine.Write_Refusal]string{
-		.No_Spelling = "value cannot be spelled in target format",
-		.Not_A_Table = "target format requires an array of table rows",
-		.Row_Keys    = "row keys do not match table header",
-		.Partial     = "cannot write partial value",
-		.Malformed   = "malformed output sequence",
-	}
-	has_node := doc != nil && e.node != tape.NO_NODE && int(e.node) < len(doc.nodes)
-	if e.why == .Not_A_Table && has_node {
-		nk := doc.nodes[e.node].kind
-		if depth >= 2 && (nk == .Array || nk == .Object) {
-			return "nested array or object cannot be spelled as a table cell"
-		}
-		return msgs[e.why]
-	}
-	if e.why != .No_Spelling || !has_node || to == nil {
-		return msgs[e.why]
-	}
-	te, ok := engine.entry_of_spec(to)
-	if !ok { return msgs[e.why] }
-	nk := doc.nodes[e.node].kind
-	switch te.family {
-	case .Toml:
-		if e.node == root && nk != .Object { return "TOML root must be an object" }
-		if nk == .Null { return "TOML does not support null values" }
-		if nk == .Number { return "number cannot be represented in TOML" }
-		if nk == .String { return "string cannot be represented in TOML" }
-	case .Xml:
-		if e.node == root { return "XML requires a single-key root object (or pass --root NAME)" }
-		if nk == .Null { return "null cannot be spelled in XML" }
-		if nk == .String {
-			if doc.nodes[e.node].role == .Key {
-				kbuf: [256]u8 = ---
-				if ktext, kok := tape.node_text(doc, e.node, kbuf[:]); kok {
-					if colon := strings.index_byte(ktext, ':'); colon > 0 && colon + 1 < len(ktext) {
-						pfx := ktext[:colon]
-						if pfx != "xml" && pfx != "xmlns" {
-							return "XML namespace prefix has no xmlns binding (namespace declarations are lost when converting through non-XML formats)"
-						}
-					}
-				}
-			}
-			return "invalid XML name or character"
-		}
-	case .Html:
-		if e.node == root && nk != .Object { return "HTML requires a root object" }
-	case .Json:
-		if nk == .Number { return NON_FINITE_JSON_MSG }
-		if nk == .String { return "invalid UTF-8 string cannot be spelled in JSON" }
-	case .Yaml:
-		if nk == .Number { return "number cannot be spelled in target YAML dialect" }
-		if nk == .True || nk == .False || nk == .Null { return "non-string scalar cannot be spelled in target YAML dialect" }
-	case .Dsv:
-		if nk == .Null { return "lone null cell cannot be spelled in delimited format" }
-		if nk == .String { return "cell contains characters unspellable in target delimited format" }
-	case .Sheet:
-		if depth >= 2 && (nk == .Array || nk == .Object) {
-			return "nested array or object cannot be spelled as a table cell"
-		}
-	case .Parquet:
-		if e.node == root && (nk == .Array || nk == .Object) {
-			return "Parquet requires at least one column (cannot infer schema from empty input)"
-		}
-	case .Arrow:
-		if e.node == root && (nk == .Array || nk == .Object) {
-			return "Arrow requires at least one column (cannot infer schema from empty input)"
-		}
-	case .Dotenv:
-		if e.node == root && nk != .Object { return "dotenv root must be an object" }
-		if e.node != root && (nk == .Array || nk == .Object) { return "dotenv supports flat scalar key-value pairs only" }
-		if ((nk == .String || nk == .Plain) && doc.nodes[e.node].role == .Key) || (e.node == root && nk == .Object) {
-			return "invalid dotenv variable name"
-		}
-		if nk == .Number { return "non-finite number cannot be represented in dotenv" }
-	case .Ini:
-		if e.node == root && nk != .Object { return "INI root must be an object" }
-		if e.node != root && nk == .Object { return "INI sections cannot contain nested objects" }
-		if nk == .Array || nk == .Null { return "INI does not support arrays or null values" }
-		if nk == .String || nk == .Plain { return "invalid INI key, section name, or UTF-8 string" }
-		if nk == .Number { return "non-finite number cannot be represented in INI" }
-	case .Hcl:
-		if e.node == root && nk != .Object { return "HCL root must be an object" }
-		if (nk == .String || nk == .Plain) && doc.nodes[e.node].role == .Key { return "invalid or duplicate HCL key" }
-		if nk == .Number { return "non-finite number cannot be represented in HCL" }
-	case .Cbor, .Msgpack:
-	}
-	return msgs[e.why]
-}
-
 write_error_string_ctx :: proc(werr: engine.Write_Error, doc: ^tape.Document, to: engine.Spec, alloc: runtime.Allocator, root := tape.ROOT) -> string {
 	#partial switch e in werr {
 	case engine.Write_Refused:
 		path, pown, depth := node_pointer_path(doc, e.node, alloc, root)
-		reason := refusal_reason_text(e, doc, to, root, depth)
+		reason := engine.write_refusal_message(e, doc, to, root, depth)
 		if path != "" {
 			defer if pown { delete(path, alloc) }
 			return fmt.aprintf("%s at %s", reason, path, allocator = alloc)

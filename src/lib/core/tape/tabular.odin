@@ -408,6 +408,7 @@ make_tabular_ext :: proc(
 	dups: Duplicates,
 	nrows: int,
 	allocator: runtime.Allocator,
+	sheet: ^Sheet_Map = nil,
 ) -> (ext: ^Doc_Ext, err: runtime.Allocator_Error) {
 	ncols := len(keys)
 	if u64(ncols) > u64(max(u32)) {
@@ -433,10 +434,22 @@ make_tabular_ext :: proc(
 		return nil, .Out_Of_Memory
 	}
 	size := slots_at + slots_len * size_of(u32)
+	sheet_start := size
+	if sheet != nil {
+		ext_sheet_lists(&size, nil, sheet)
+		if size < 0 {
+			return nil, .Out_Of_Memory
+		}
+	}
 	raw := alloc_exact(size, align, allocator) or_return
 	base := raw_data(raw)
 	ext = (^Doc_Ext)(base)
 	ext^ = {}
+	if sheet != nil {
+		ext.sheet = sheet^
+		spos := sheet_start
+		ext_sheet_lists(&spos, base, &ext.sheet)
+	}
 	placed_keys: []Node
 	if ncols > 0 {
 		placed_keys = ([^]Node)(base[keys_at:])[:ncols]

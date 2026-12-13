@@ -93,7 +93,7 @@ is_digit :: #force_inline proc "contextless" (c: u8) -> bool {
 	return c >= '0' && c <= '9'
 }
 
-@(private = "file")
+@(private)
 is_ws :: #force_inline proc "contextless" (c: u8) -> bool {
 	return c == ' ' || (c >= '\t' && c <= '\r')
 }

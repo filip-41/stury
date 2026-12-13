@@ -29,6 +29,7 @@ FACT_CATALOG := [?]Fact_Info {
 	{"tag",            .Tag,            false, .Property},
 	{"anchor",         .Anchor,         false, .Property},
 	{"alias",          .Alias,          false, .Property},
+	{"template_syntax", .Template_Syntax, false, .Property},
 	{"style",          .Style,          false, .Property},
 	{"name",           .Name,           true,  .Property},
 	{"namespace",      .Namespace,      true,  .Property},
@@ -37,9 +38,11 @@ FACT_CATALOG := [?]Fact_Info {
 	{"doctype",        .Doctype,        true,  .Markup},
 	{"directives",     .Directive,      true,  .Markup},
 	{"attrs",          .Attribute,      false, .Markup},
+	{"formula",        .Formula,        false, .Property},
+	{"merge",          .Merge,          true,  .Property},
 }
 
-FACT_LIST :: "comment, comment_inline, comment_foot, tag, anchor, alias, style, name, namespace, content, pi, doctype, directives, attrs, comment_head, head_comment, inline_comment, foot_comment"
+FACT_LIST :: "comment, comment_inline, comment_foot, tag, anchor, alias, template_syntax, style, name, namespace, content, pi, doctype, directives, attrs, formula, merge, comment_head, head_comment, inline_comment, foot_comment"
 
 @(private = "file")
 catalog_kind :: proc "contextless" (name: string) -> (tape.Fact_Kind, bool) {
@@ -283,13 +286,13 @@ value_may_have_facts :: #force_inline proc "contextless" (v: Value) -> bool {
 				return true
 			}
 			if ob.ov.base != nil {
-				return ob.ov.base.present != {} || (ob.ov.base.flags & {.Styles, .Dates}) != {}
+				return ob.ov.base.present != {} || (ob.ov.base.flags & tape.SPELLED_FLAGS) != {}
 			}
 		}
 		return false
 	}
 	if d, _, from_doc := value_doc_origin(v, allow_synthetic = true); from_doc && d != nil {
-		return d.doc.present != {} || (d.doc.flags & {.Styles, .Dates}) != {}
+		return d.doc.present != {} || (d.doc.flags & tape.SPELLED_FLAGS) != {}
 	}
 	return false
 }
@@ -324,7 +327,7 @@ read_base_node_fact :: proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index, kind: 
 		return read_fact_array(h, doc, at, {kind}, trim_comment = true)
 	case .Tag:
 		return read_tag(h, doc, at)
-	case .Anchor, .Alias, .Doctype:
+	case .Anchor, .Alias, .Doctype, .Formula, .Merge:
 		if kind in doc.present {
 			for f in tape.facts_of(doc, at) {
 				if f.kind == kind {
@@ -332,6 +335,14 @@ read_base_node_fact :: proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index, kind: 
 				}
 			}
 		}
+	case .Template_Syntax:
+		if tape.template_syntax(doc, at) {
+			return TRUE, .Ok
+		}
+		if uint(at) < uint(len(doc.nodes)) && doc.nodes[at].kind == .String {
+			return FALSE, .Ok
+		}
+		return NULL, .Ok
 	case .Style:
 		if style := tape.style(doc, at); style != .None {
 			return text_value(h, tape.STYLE_NAMES[style])
@@ -382,11 +393,18 @@ fact_write :: proc(h: ^Heap, v: Value, kind: tape.Fact_Kind, attr: string, is_at
 			err_msg = "a comment is a string, an array of strings, or null"
 		}
 	case info.read_only || info.class != .Property:
-		err_msg = "A markup name, namespace, content, instruction, doctype or document marker cannot be written"
+		err_msg = "A markup name, namespace, content, instruction, doctype, document marker or merge cannot be written"
+	case kind == .Template_Syntax:
+		t := type_of(nv)
+		if t != .True && t != .False && t != .Null && t != .Absent {
+			err_msg = "template_syntax is a boolean or null"
+		} else if (t == .True || t == .False) && type_of(v) != .String {
+			err_msg = "template_syntax applies only to strings"
+		}
 	case:
 		t := type_of(nv)
 		if t != .String && t != .Null && t != .Absent && !(kind == .Tag && t == .Number) {
-			err_msg = "a tag, an anchor, an alias or a style is a string or null, and a tag may be a number"
+			err_msg = "a tag, an anchor, an alias, a style or a formula is a string or null, and a tag may be a number"
 		}
 	}
 	if err_msg == "" {

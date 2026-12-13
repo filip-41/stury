@@ -267,6 +267,21 @@ explicit_style :: proc "contextless" (n: ^Edit_Node) -> (style: tape.Style, expl
 	return
 }
 
+// Returns any explicit `.Template_Syntax` override on `n` (`explicit = true`; `on` is false when deleted or false).
+@(require_results)
+explicit_template_syntax :: proc "contextless" (n: ^Edit_Node) -> (on: bool, explicit: bool) {
+	if n == nil {
+		return false, false
+	}
+	for f in n.facts {
+		if f.kind == .Template_Syntax {
+			explicit = true
+			on = !f.deleted && len(f.values) > 0 && f.values[0] == "true"
+		}
+	}
+	return
+}
+
 // Base spelling style inherited by replaced overlay node `n` when no explicit `.Style` override or deletion exists
 // and `n.val` is compatible with the base node's style.
 @(require_results)

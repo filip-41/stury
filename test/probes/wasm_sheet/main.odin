@@ -14,7 +14,7 @@ Row :: struct {
 
 // Freestanding WebAssembly runtime probe exercising `sheet` (XLSX and ODS) across
 // `marshal`, `detect`, `validate`, `build`, `find`, `scan`, `records_scan`, `unmarshal`,
-// and rewrite-only `commit` refusal.
+// and surgical `commit`.
 // Returns 0 on pass or a non-zero code identifying the first failure.
 @(export)
 run :: proc "c" () -> i32 {
@@ -22,7 +22,8 @@ run :: proc "c" () -> i32 {
 		check_xlsx_roundtrip,
 		check_ods_roundtrip,
 		check_sheet_scan_and_records,
-		check_sheet_commit_refusal,
+		check_xlsx_surgical_commit,
+		check_ods_surgical_commit,
 	)
 }
 
@@ -137,30 +138,69 @@ check_sheet_scan_and_records :: proc() -> i32 {
 }
 
 @(private = "file")
-check_sheet_commit_refusal :: proc() -> i32 {
-	rows := [1]Row{{id = 7, name = "z", ok = true}}
+check_spec_surgical_commit :: proc(spec: sheet.Spec, base: i32) -> i32 {
+	rows := [2]Row{
+		{id = 7, name = "z", ok = true},
+		{id = 8, name = "y", ok = false},
+	}
 	s := rows[:]
-	bin, merr := sheet.marshal(&s, .Xlsx)
+
+	bin, merr := sheet.marshal(&s, spec)
 	if merr != nil {
-		return 50
+		return base + 0
 	}
 	defer delete(bin)
 
-	doc, berr := sheet.build(bin, .Xlsx)
+	doc, berr := sheet.build(bin, spec)
 	if berr != nil {
-		return 51
+		return base + 1
 	}
 	defer tape.destroy(&doc)
 
 	ov: edit.Overlay
 	if edit.init(&ov, &doc) != nil {
-		return 52
+		return base + 2
 	}
 	defer edit.destroy(&ov)
-	_, cerr := sheet.commit(&ov, .Xlsx)
-	ref, ok := cerr.(edit.Refusal)
-	if !ok || ref.kind != .Unsupported {
-		return 53
+
+	r0_n, p0 := tape.element(tape.Reader{doc = &doc}, tape.ROOT, 0)
+	if p0 != .Found {
+		return base + 3
+	}
+	id_n, p1 := tape.member(tape.Reader{doc = &doc}, r0_n, "id", .Last)
+	if p1 != .Found {
+		return base + 4
+	}
+	id_h, herr := edit.handle_for_base(&ov, id_n)
+	if herr != nil {
+		return base + 5
+	}
+	if edit.set(&ov, id_h, edit.val_int(77)) != nil {
+		return base + 6
+	}
+
+	doc2, cres, cerr := sheet.commit_document(&ov, spec)
+	if cerr != nil {
+		return base + 7
+	}
+	defer edit.destroy_commit_result(&cres)
+	defer tape.destroy(&doc2)
+
+	if !wu.path_int_eq(&doc2, 77, tape.Index(0), tape.Name("id")) {
+		return base + 8
+	}
+	if !wu.path_int_eq(&doc2, 8, tape.Index(1), tape.Name("id")) {
+		return base + 9
 	}
 	return 0
+}
+
+@(private = "file")
+check_xlsx_surgical_commit :: proc() -> i32 {
+	return check_spec_surgical_commit(.Xlsx, 50)
+}
+
+@(private = "file")
+check_ods_surgical_commit :: proc() -> i32 {
+	return check_spec_surgical_commit(.Ods, 60)
 }

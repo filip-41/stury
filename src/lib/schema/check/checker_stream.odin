@@ -59,6 +59,7 @@ check_stream :: proc(
 			checker_cleanup(chk)
 		}
 		regs := checker_start(chk, plan, src, format, opts, sink, &memo, allocator, scratch, mem_b, &ctx)
+		chk.hash_track = build_last != nil || chk.dups == .First
 		start_regs := regs
 		verdict_memo_start(chk, &verdicts, t_opts.budget)
 		switch mode {

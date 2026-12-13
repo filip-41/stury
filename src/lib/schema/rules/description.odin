@@ -73,6 +73,7 @@ Node :: struct {
 	has_enum:               bool,
 	deprecated:             bool,
 	scalar:                 Scalar_Type,
+	xsd_calendar:           bool, // XSD date/dateTime/dateTimeStamp: check the calendar day beyond the lexical pattern
 }
 
 // Returns the raw index into `Description.objects` for `n`'s XML attribute object block, if present.
@@ -146,10 +147,34 @@ Sql_Check :: struct {
 	op:  Sql_Cmp_Op,
 }
 
+// A foreign key declared by a SQL DDL table: local `columns` referencing
+// `ref_columns` of `ref_table` (schema-qualified when the DDL spells it so).
+// An empty `ref_columns` names the referenced table's primary key implicitly.
+Sql_Foreign_Key :: struct {
+	name:        string,
+	columns:     []string,
+	ref_table:   string,
+	ref_columns: []string,
+	match_full:  bool,
+}
+
 Sql_Table_Ext :: struct {
 	schema_name: string,
 	table_name:  string,
 	checks:      []Sql_Check,
+	// Canonical column names of the table's primary key (empty when none),
+	// its non-primary UNIQUE column groups, and its foreign keys. These ride
+	// along so schema comparison can report key changes a single row's
+	// validity cannot show; strings live in `Description.texts`. The primary
+	// key is not repeated in `unique_columns` here (nor in
+	// `ddl.Table_Meta.unique_columns`, which clones these groups). An empty
+	// `ref_columns` on a foreign key means the referenced table's primary
+	// key could not be resolved from the declaring file (a same-file
+	// table's key is filled in at compile time); such a key is skipped by
+	// foreign-key checking.
+	primary_key:    []string,
+	unique_columns: [][]string,
+	foreign_keys:   []Sql_Foreign_Key,
 }
 
 Xml_Ns_Rule :: enum u8 {
@@ -376,6 +401,18 @@ description_destroy :: proc(d: ^Description) {
 	#partial switch ext in d.ext {
 	case Sql_Table_Ext:
 		if raw_data(ext.checks) != nil { delete(ext.checks, a) }
+		if raw_data(ext.primary_key) != nil { delete(ext.primary_key, a) }
+		if raw_data(ext.unique_columns) != nil {
+			for grp in ext.unique_columns { if raw_data(grp) != nil { delete(grp, a) } }
+			delete(ext.unique_columns, a)
+		}
+		if raw_data(ext.foreign_keys) != nil {
+			for fk in ext.foreign_keys {
+				if raw_data(fk.columns) != nil { delete(fk.columns, a) }
+				if raw_data(fk.ref_columns) != nil { delete(fk.ref_columns, a) }
+			}
+			delete(ext.foreign_keys, a)
+		}
 	case Xml_Schema_Ext:
 		for cm in ext.content_models {
 			for pt in cm.particles {

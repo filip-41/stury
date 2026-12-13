@@ -88,6 +88,7 @@ static void test_abi_layout(void) {
     CHECK(stury_version() != NULL);
     CHECK(strcmp(stury_version(), STURY_VERSION_STRING) == 0);
 
+#if SIZE_MAX > 0xFFFFFFFFu
     CHECK_EQ_U64(sizeof(stury_err_t), 24);
     CHECK_EQ_U64(offsetof(stury_err_t, code), 0);
     CHECK_EQ_U64(offsetof(stury_err_t, at), 8);
@@ -107,6 +108,20 @@ static void test_abi_layout(void) {
     CHECK_EQ_U64(offsetof(stury_fmt_opts_t, sort_keys), 3);
     CHECK_EQ_U64(offsetof(stury_fmt_opts_t, ascii), 4);
     CHECK_EQ_U64(offsetof(stury_fmt_opts_t, budget), 8);
+
+    CHECK_EQ_U64(sizeof(stury_write_opts_t), 48);
+    CHECK_EQ_U64(offsetof(stury_write_opts_t, struct_size), 0);
+    CHECK_EQ_U64(offsetof(stury_write_opts_t, flags), 4);
+    CHECK_EQ_U64(offsetof(stury_write_opts_t, indent), 8);
+    CHECK_EQ_U64(offsetof(stury_write_opts_t, framing), 9);
+    CHECK_EQ_U64(offsetof(stury_write_opts_t, delim), 10);
+    CHECK_EQ_U64(offsetof(stury_write_opts_t, yaml_dialect), 11);
+    CHECK_EQ_U64(offsetof(stury_write_opts_t, _reserved), 12);
+    CHECK_EQ_U64(offsetof(stury_write_opts_t, xml_root), 16);
+    CHECK_EQ_U64(offsetof(stury_write_opts_t, xml_root_len), 24);
+    CHECK_EQ_U64(offsetof(stury_write_opts_t, sheet_name), 32);
+    CHECK_EQ_U64(offsetof(stury_write_opts_t, sheet_name_len), 40);
+#endif
 
     CHECK_EQ_U64(sizeof(stury_format_t), 4);
     CHECK_EQ_U64(sizeof(stury_caps_t), 4);
@@ -130,6 +145,10 @@ static void test_abi_layout(void) {
     CHECK_EQ_U64(STURY_FACT_NAME,             1u << 14);
     CHECK_EQ_U64(STURY_FACT_CONTENT,          1u << 15);
     CHECK_EQ_U64(STURY_FACT_ABSENT,           1u << 16);
+    CHECK_EQ_U64(STURY_FACT_TEMPLATE_SYNTAX,  1u << 17);
+    CHECK_EQ_U64(STURY_FACT_FORMULA,          1u << 18);
+    CHECK_EQ_U64(STURY_FACT_MERGE,            1u << 19);
+    CHECK_EQ_U64(STURY_FACT_HIDDEN,           1u << 20);
 
     CHECK_EQ_U64(STURY_NO_BYTE, UINT64_MAX);
 }
@@ -1592,6 +1611,479 @@ static void test_fmt_range(void) {
     stury_arena_free(a);
 }
 
+typedef struct {
+    char *buf;
+    size_t len;
+    size_t cap;
+} hub_buf_t;
+
+static bool hub_emit_collect(void *ctx, const uint8_t *bytes, size_t len) {
+    hub_buf_t *b = (hub_buf_t *)ctx;
+    if (b->len + len + 2 > b->cap) {
+        size_t new_cap = (b->cap == 0 ? 256 : b->cap * 2) + len + 2;
+        char *nb = (char *)realloc(b->buf, new_cap);
+        if (!nb) return false;
+        b->buf = nb;
+        b->cap = new_cap;
+    }
+    if (b->len > 0) b->buf[b->len++] = '\n';
+    memcpy(b->buf + b->len, bytes, len);
+    b->len += len;
+    b->buf[b->len] = '\0';
+    return true;
+}
+
+typedef struct {
+    const char *users_csv;
+    const char *orders_csv;
+} hub_resolve_ctx_t;
+
+static bool hub_resolve_cb(
+    void *ctx,
+    const char *name,
+    size_t name_len,
+    const uint8_t **out_bytes,
+    size_t *out_len,
+    stury_format_t *out_fmt,
+    stury_build_opts_t *out_build_opts
+) {
+    hub_resolve_ctx_t *r = (hub_resolve_ctx_t *)ctx;
+    if (name_len == 9 && memcmp(name, "users.csv", 9) == 0) {
+        *out_bytes = u8_ptr(r->users_csv);
+        *out_len = strlen(r->users_csv);
+        *out_fmt = STURY_FORMAT_CSV;
+        out_build_opts->flags = STURY_BUILD_INFER_TYPES;
+        return true;
+    }
+    if (name_len == 10 && memcmp(name, "orders.csv", 10) == 0) {
+        *out_bytes = u8_ptr(r->orders_csv);
+        *out_len = strlen(r->orders_csv);
+        *out_fmt = STURY_FORMAT_CSV;
+        out_build_opts->flags = STURY_BUILD_INFER_TYPES;
+        return true;
+    }
+    return false;
+}
+
+static void test_hub_extensions(void) {
+    stury_arena_t *a = stury_arena_new();
+    uint8_t *out = NULL;
+    size_t out_len = 0;
+    stury_err_t err;
+
+    CHECK(a != NULL);
+#if SIZE_MAX > 0xFFFFFFFFu
+    CHECK_EQ_U64(sizeof(stury_build_opts_t), 72);
+    CHECK_EQ_U64(offsetof(stury_build_opts_t, struct_size), 0);
+    CHECK_EQ_U64(offsetof(stury_build_opts_t, flags), 4);
+    CHECK_EQ_U64(offsetof(stury_build_opts_t, budget), 8);
+    CHECK_EQ_U64(offsetof(stury_build_opts_t, sheet_selector), 40);
+    CHECK_EQ_U64(offsetof(stury_build_opts_t, header_row), 44);
+    CHECK_EQ_U64(offsetof(stury_build_opts_t, csv_delim), 48);
+    CHECK_EQ_U64(offsetof(stury_build_opts_t, dups_policy), 49);
+    CHECK_EQ_U64(offsetof(stury_build_opts_t, sheet_name), 56);
+    CHECK_EQ_U64(offsetof(stury_build_opts_t, sheet_name_len), 64);
+
+    CHECK_EQ_U64(sizeof(stury_eval_opts_t), 64);
+    CHECK_EQ_U64(offsetof(stury_eval_opts_t, struct_size), 0);
+    CHECK_EQ_U64(offsetof(stury_eval_opts_t, flags), 4);
+    CHECK_EQ_U64(offsetof(stury_eval_opts_t, budget), 8);
+    CHECK_EQ_U64(offsetof(stury_eval_opts_t, resolve), 40);
+    CHECK_EQ_U64(offsetof(stury_eval_opts_t, resolve_ctx), 48);
+    CHECK_EQ_U64(offsetof(stury_eval_opts_t, primary_opts), 56);
+#endif
+
+    /* Defensive NULL and invalid-options checks on all hub exports */
+    {
+        stury_build_opts_t bad_opts;
+        stury_doc_t *bad_doc = NULL;
+        const char *csv = "a,b\n1,2\n";
+
+        memset(&bad_opts, 0, sizeof(bad_opts));
+        bad_opts.struct_size = 123;
+        CHECK_EQ_U64(stury_build_ex(a, u8_ptr(csv), strlen(csv), STURY_FORMAT_CSV, &bad_opts, &bad_doc).code, STURY_ERR_INVALID_ARG);
+
+        memset(&bad_opts, 0, sizeof(bad_opts));
+        bad_opts.flags = 1u << 30;
+        CHECK_EQ_U64(stury_build_ex(a, u8_ptr(csv), strlen(csv), STURY_FORMAT_CSV, &bad_opts, &bad_doc).code, STURY_ERR_INVALID_ARG);
+
+        memset(&bad_opts, 0, sizeof(bad_opts));
+        bad_opts._reserved[0] = 1;
+        CHECK_EQ_U64(stury_build_ex(a, u8_ptr(csv), strlen(csv), STURY_FORMAT_CSV, &bad_opts, &bad_doc).code, STURY_ERR_INVALID_ARG);
+
+        memset(&bad_opts, 0, sizeof(bad_opts));
+        bad_opts.sheet_selector = STURY_SHEET_SELECTOR_TABLE;
+        CHECK_EQ_U64(stury_build_ex(a, u8_ptr(csv), strlen(csv), STURY_FORMAT_XLSX, &bad_opts, &bad_doc).code, STURY_ERR_INVALID_ARG);
+
+        CHECK_EQ_U64(stury_doc_page_json(a, NULL, 0, 10, 0, &out, &out_len, NULL).code, STURY_ERR_INVALID_ARG);
+        CHECK_EQ_U64(stury_schema_infer(a, NULL, STURY_SCHEMA_JSON, &out, &out_len).code, STURY_ERR_INVALID_ARG);
+        CHECK_EQ_U64(stury_schema_diff(a, NULL, NULL, &out, &out_len).code, STURY_ERR_INVALID_ARG);
+        CHECK_EQ_U64(stury_diff(a, NULL, NULL, STURY_DIFF_VALUE, &out, &out_len).code, STURY_ERR_INVALID_ARG);
+        CHECK_EQ_U64(stury_overlay_apply_jq(a, NULL, NULL, NULL).code, STURY_ERR_INVALID_ARG);
+        CHECK_EQ_U64(stury_overlay_commit_ex(a, NULL, STURY_FORMAT_UNKNOWN, 0, &out, &out_len, NULL).code, STURY_ERR_INVALID_ARG);
+    }
+
+    /* 1. stury_inspect + stury_build_ex + stury_doc_page_json */
+    {
+        const char *csv = "id,name\n1,alice\n2,bob\n3,carol\n";
+        stury_build_opts_t bopts;
+        stury_doc_t *doc = NULL;
+        uint64_t total_rows = 0;
+
+        err = stury_inspect(a, u8_ptr(csv), strlen(csv), STURY_FORMAT_CSV, NULL, &out, &out_len);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        CHECK(bytes_contains(out, out_len, "\"num_rows\":3"));
+
+        memset(&bopts, 0, sizeof(bopts));
+        bopts.struct_size = (uint32_t)sizeof(bopts);
+        bopts.flags = STURY_BUILD_INFER_TYPES;
+        err = stury_build_ex(a, u8_ptr(csv), strlen(csv), STURY_FORMAT_CSV, &bopts, &doc);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        CHECK(doc != NULL);
+
+        err = stury_doc_page_json(a, doc, 1, 1, 0, &out, &out_len, &total_rows);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        CHECK_EQ_U64(total_rows, 3);
+        CHECK(bytes_contains(out, out_len, "\"bob\""));
+        CHECK(!bytes_contains(out, out_len, "\"alice\""));
+
+        /* 2. stury_schema_infer (JSON Schema & SQL DDL) */
+        err = stury_schema_infer(a, doc, STURY_SCHEMA_JSON, &out, &out_len);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        CHECK(bytes_contains(out, out_len, "\"properties\""));
+
+        err = stury_schema_infer(a, doc, STURY_SCHEMA_DDL, &out, &out_len);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        CHECK(bytes_contains(out, out_len, "CREATE TABLE"));
+
+        stury_doc_free(doc);
+    }
+
+    /* 3. stury_schema_compile_ex (JSON & DDL) + stury_schema_check_errors + stury_schema_diff */
+    {
+        const char *s1 = "{\"type\":\"object\",\"required\":[\"a\"],\"properties\":{\"a\":{\"type\":\"integer\"}}}";
+        const char *s2 = "{\"type\":\"object\",\"required\":[\"a\",\"b\"],\"properties\":{\"a\":{\"type\":\"integer\"},\"b\":{\"type\":\"string\"}}}";
+        const char *bad = "{\"a\":\"wrong\"}";
+        stury_schema_t *sc1 = NULL;
+        stury_schema_t *sc2 = NULL;
+        bool valid = true;
+
+        err = stury_schema_compile_ex(a, u8_ptr(s1), strlen(s1), STURY_SCHEMA_JSON, &sc1);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        err = stury_schema_compile_ex(a, u8_ptr(s2), strlen(s2), STURY_SCHEMA_JSON, &sc2);
+        CHECK_EQ_U64(err.code, STURY_OK);
+
+        err = stury_schema_check_errors(a, sc1, u8_ptr(bad), strlen(bad), STURY_FORMAT_JSON, NULL, 10, &valid, &out, &out_len);
+        CHECK_EQ_U64(err.code, STURY_ERR_SCHEMA_INVALID);
+        CHECK(!valid);
+        CHECK(bytes_contains(out, out_len, "\"keyword\":\"type\""));
+
+        err = stury_schema_diff(a, sc1, sc2, &out, &out_len);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        CHECK(bytes_contains(out, out_len, "\"backward\":\"no\""));
+        CHECK(bytes_contains(out, out_len, "\"forward\":\"yes\""));
+
+        stury_schema_free(sc1);
+        stury_schema_free(sc2);
+    }
+
+    /* 4. Cross-file stury_sql_eval_ex (src == NULL) + stury_jq_eval_ex */
+    {
+        const char *sql_q = "SELECT u.name, o.total FROM 'users.csv' AS u JOIN 'orders.csv' AS o ON u.id = o.uid ORDER BY o.total";
+        stury_sql_t *sp = NULL;
+        hub_resolve_ctx_t rctx;
+        stury_eval_opts_t eopts;
+        hub_buf_t hbuf;
+
+        rctx.users_csv = "id,name\n1,alice\n2,bob\n";
+        rctx.orders_csv = "oid,uid,total\n10,1,42\n11,2,99\n";
+        memset(&eopts, 0, sizeof(eopts));
+        eopts.struct_size = (uint32_t)sizeof(eopts);
+        eopts.resolve = hub_resolve_cb;
+        eopts.resolve_ctx = &rctx;
+        memset(&hbuf, 0, sizeof(hbuf));
+
+        err = stury_sql_compile(a, sql_q, strlen(sql_q), &sp);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        err = stury_sql_eval_ex(a, sp, NULL, 0, STURY_FORMAT_UNKNOWN, &eopts, hub_emit_collect, &hbuf);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        CHECK(hbuf.buf != NULL && strstr(hbuf.buf, "\"alice\"") != NULL && strstr(hbuf.buf, "99") != NULL);
+        free(hbuf.buf);
+        stury_sql_free(sp);
+    }
+
+    /* 5. stury_overlay_apply_jq + stury_overlay_commit_ex + stury_diff */
+    {
+        const char *yaml = "# keep me\nport: 7420\n";
+        const char *upd = ".port = 8080";
+        stury_doc_t *d1 = NULL;
+        stury_doc_t *d2 = NULL;
+        stury_overlay_t *ov = NULL;
+        stury_jq_t *jp = NULL;
+        stury_facts_t dropped = 0;
+
+        err = stury_build(a, u8_ptr(yaml), strlen(yaml), STURY_FORMAT_YAML, NULL, &d1);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        err = stury_overlay_new(a, d1, &ov);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        err = stury_jq_compile(a, upd, strlen(upd), &jp);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        err = stury_overlay_apply_jq(a, ov, jp, NULL);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        err = stury_overlay_commit_ex(a, ov, STURY_FORMAT_UNKNOWN, STURY_COMMIT_REFLOW | STURY_COMMIT_OVERWRITE_FORMULAS, &out, &out_len, &dropped);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        CHECK(bytes_contains(out, out_len, "# keep me"));
+        CHECK(bytes_contains(out, out_len, "port: 8080"));
+
+        err = stury_build(a, out, out_len, STURY_FORMAT_YAML, NULL, &d2);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        err = stury_diff(a, d1, d2, STURY_DIFF_JSON_PATCH, &out, &out_len);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        CHECK(bytes_contains(out, out_len, "\"op\":\"replace\""));
+        CHECK(bytes_contains(out, out_len, "\"/port\""));
+
+        stury_jq_free(jp);
+        stury_overlay_free(ov);
+        stury_doc_free(d2);
+        stury_doc_free(d1);
+    }
+
+    /* 6. STURY_EVAL_WHERE provenance envelopes (JSON, YAML, XLSX, SQL SELECT vs GROUP BY) */
+    {
+        const char *jdata = "[\n  {\"name\":\"ada\",\"dept\":\"eng\"},\n  {\"name\":\"bob\",\"dept\":\"ops\"}\n]\n";
+        const char *ydata = "service:\n  port: 7420\n";
+        stury_eval_opts_t wopts;
+        stury_jq_t *jprog = NULL;
+        stury_sql_t *sprog = NULL;
+        hub_buf_t hbuf;
+        uint8_t *xlsx_out = NULL;
+        size_t xlsx_len = 0;
+
+        CHECK_EQ_U64(STURY_EVAL_WHERE, 1u << 0);
+        memset(&wopts, 0, sizeof(wopts));
+        wopts.struct_size = (uint32_t)sizeof(wopts);
+        wopts.flags = STURY_EVAL_WHERE;
+
+        /* JSON jq -> path + line/col/at */
+        memset(&hbuf, 0, sizeof(hbuf));
+        err = stury_jq_compile(a, ".[1].name", 9, &jprog);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        err = stury_jq_eval_ex(a, jprog, u8_ptr(jdata), strlen(jdata), STURY_FORMAT_JSON, &wopts, hub_emit_collect, &hbuf);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        CHECK(hbuf.buf != NULL && strstr(hbuf.buf, "\"value\":\"bob\"") != NULL);
+        CHECK(hbuf.buf != NULL && strstr(hbuf.buf, "\"path\":\"/1/name\"") != NULL);
+        CHECK(hbuf.buf != NULL && strstr(hbuf.buf, "\"line\":3,") != NULL);
+        CHECK(hbuf.buf != NULL && strstr(hbuf.buf, "\"col\":") != NULL);
+        CHECK(hbuf.buf != NULL && strstr(hbuf.buf, "\"at\":") != NULL);
+        free(hbuf.buf);
+        stury_jq_free(jprog);
+
+        /* YAML jq -> path + line/col/at */
+        memset(&hbuf, 0, sizeof(hbuf));
+        err = stury_jq_compile(a, ".service.port", 13, &jprog);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        err = stury_jq_eval_ex(a, jprog, u8_ptr(ydata), strlen(ydata), STURY_FORMAT_YAML, &wopts, hub_emit_collect, &hbuf);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        CHECK(hbuf.buf != NULL && strstr(hbuf.buf, "\"value\":7420") != NULL);
+        CHECK(hbuf.buf != NULL && strstr(hbuf.buf, "\"path\":\"/service/port\"") != NULL);
+        CHECK(hbuf.buf != NULL && strstr(hbuf.buf, "\"line\":2,") != NULL);
+        free(hbuf.buf);
+        stury_jq_free(jprog);
+
+        /* XLSX jq -> path only (binary format omits line/col/at) */
+        err = stury_convert(a, u8_ptr(jdata), strlen(jdata), STURY_FORMAT_JSON, STURY_FORMAT_XLSX, NULL, &xlsx_out, &xlsx_len, NULL);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        memset(&hbuf, 0, sizeof(hbuf));
+        err = stury_jq_compile(a, ".[0].name", 9, &jprog);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        err = stury_jq_eval_ex(a, jprog, xlsx_out, xlsx_len, STURY_FORMAT_XLSX, &wopts, hub_emit_collect, &hbuf);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        CHECK(hbuf.buf != NULL && strstr(hbuf.buf, "\"value\":\"ada\",\"path\":\"/0/name\"}") != NULL);
+        CHECK(hbuf.buf != NULL && strstr(hbuf.buf, "\"line\":") == NULL);
+        free(hbuf.buf);
+        stury_jq_free(jprog);
+
+        /* SQL SELECT projected row -> path + line/col/at; SQL GROUP BY -> value only */
+        memset(&hbuf, 0, sizeof(hbuf));
+        err = stury_sql_compile(a, "SELECT name FROM _ WHERE dept = 'ops'", 37, &sprog);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        err = stury_sql_eval_ex(a, sprog, u8_ptr(jdata), strlen(jdata), STURY_FORMAT_JSON, &wopts, hub_emit_collect, &hbuf);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        CHECK(hbuf.buf != NULL && strstr(hbuf.buf, "\"value\":{\"name\":\"bob\"}") != NULL);
+        CHECK(hbuf.buf != NULL && strstr(hbuf.buf, "\"path\":\"/1\"") != NULL);
+        CHECK(hbuf.buf != NULL && strstr(hbuf.buf, "\"line\":3,") != NULL);
+        free(hbuf.buf);
+        stury_sql_free(sprog);
+
+        memset(&hbuf, 0, sizeof(hbuf));
+        err = stury_sql_compile(a, "SELECT dept, COUNT(*) AS n FROM _ GROUP BY dept ORDER BY dept", 61, &sprog);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        err = stury_sql_eval_ex(a, sprog, u8_ptr(jdata), strlen(jdata), STURY_FORMAT_JSON, &wopts, hub_emit_collect, &hbuf);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        CHECK(hbuf.buf != NULL && strstr(hbuf.buf, "{\"value\":{\"dept\":\"eng\",\"n\":1}}") != NULL);
+        CHECK(hbuf.buf != NULL && strstr(hbuf.buf, "\"path\":") == NULL);
+        CHECK(hbuf.buf != NULL && strstr(hbuf.buf, "\"line\":") == NULL);
+        free(hbuf.buf);
+        stury_sql_free(sprog);
+    }
+
+    /* 6. stury_write_ex: pretty block YAML, refusal messages, plain '|' DSV, XML root, NDJSON */
+    {
+        const char *yaml_src = "# web servers\nreplicas: 3 # scaled by hand\nimage: web:1.4\n";
+        stury_doc_t *ydoc = NULL;
+        stury_write_opts_t wopts;
+
+        err = stury_build(a, u8_ptr(yaml_src), strlen(yaml_src), STURY_FORMAT_YAML, NULL, &ydoc);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        memset(&wopts, 0, sizeof(wopts));
+        wopts.struct_size = (uint32_t)sizeof(wopts);
+        wopts.indent = 2;
+        err = stury_write_ex(a, ydoc, STURY_FORMAT_YAML, &wopts, &out, &out_len, NULL);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        CHECK(!bytes_contains(out, out_len, "{"));
+        CHECK(bytes_contains(out, out_len, "# web servers"));
+        CHECK(bytes_contains(out, out_len, "replicas: 3"));
+        stury_doc_free(ydoc);
+    }
+
+    {
+        const char *csv_src = "city,pop\nParis,2161000\nTokyo,13960000\n";
+        stury_build_opts_t bopts;
+        stury_doc_t *cdoc = NULL;
+        stury_write_opts_t wopts;
+
+        memset(&bopts, 0, sizeof(bopts));
+        bopts.struct_size = (uint32_t)sizeof(bopts);
+        bopts.flags = STURY_BUILD_INFER_TYPES;
+        err = stury_build_ex(a, u8_ptr(csv_src), strlen(csv_src), STURY_FORMAT_CSV, &bopts, &cdoc);
+        CHECK_EQ_U64(err.code, STURY_OK);
+
+        /* CSV -> TOML returns actionable refusal reason */
+        err = stury_write_ex(a, cdoc, STURY_FORMAT_TOML_1_1, NULL, &out, &out_len, NULL);
+        CHECK_EQ_U64(err.code, STURY_ERR_UNSPELLABLE);
+        CHECK(err.message != NULL && strstr(err.message, "TOML root must be an object") != NULL);
+
+        /* CSV -> plain DSV with '|' delimiter */
+        memset(&wopts, 0, sizeof(wopts));
+        wopts.struct_size = (uint32_t)sizeof(wopts);
+        wopts.delim = '|';
+        err = stury_write_ex(a, cdoc, STURY_FORMAT_PLAIN, &wopts, &out, &out_len, NULL);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        CHECK(bytes_contains(out, out_len, "city|pop\nParis|2161000\n"));
+
+        /* CSV -> XML with xml_root = "rows" */
+        memset(&wopts, 0, sizeof(wopts));
+        wopts.struct_size = (uint32_t)sizeof(wopts);
+        wopts.indent = 2;
+        wopts.xml_root = "rows";
+        wopts.xml_root_len = 4;
+        err = stury_write_ex(a, cdoc, STURY_FORMAT_XML, &wopts, &out, &out_len, NULL);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        CHECK(bytes_contains(out, out_len, "<rows>"));
+        CHECK(bytes_contains(out, out_len, "</rows>"));
+
+        /* CSV -> NDJSON via STURY_FRAMING_LINES */
+        memset(&wopts, 0, sizeof(wopts));
+        wopts.struct_size = (uint32_t)sizeof(wopts);
+        wopts.framing = STURY_FRAMING_LINES;
+        err = stury_write_ex(a, cdoc, STURY_FORMAT_JSON, &wopts, &out, &out_len, NULL);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        CHECK(bytes_contains(out, out_len, "{\"city\":\"Paris\",\"pop\":2161000}\n"));
+        CHECK(bytes_contains(out, out_len, "{\"city\":\"Tokyo\",\"pop\":13960000}\n"));
+
+        stury_doc_free(cdoc);
+    }
+
+    /* stury_overlay_set_json: CSV row append (/3 object & /- array), nested JSON/YAML/TOML, invalid JSON */
+    {
+        const char *csv_src =
+            "city,country,population\n"
+            "Oslo,NO,709000\n"
+            "Bergen,NO,289000\n"
+            "Tromso,NO,78000\n";
+        stury_doc_t *cdoc = NULL;
+        stury_overlay_t *cov = NULL;
+        const char *obj_row = "{\"city\":\"Trondheim\",\"country\":\"NO\",\"population\":212000}";
+        const char *arr_row = "[\"Stavanger\",\"NO\",146000]";
+
+        CHECK_EQ_U64(stury_build(a, u8_ptr(csv_src), strlen(csv_src), STURY_FORMAT_CSV, NULL, &cdoc).code, STURY_OK);
+        CHECK_EQ_U64(stury_overlay_new(a, cdoc, &cov).code, STURY_OK);
+        CHECK_EQ_U64(stury_overlay_set_json(a, cov, "/3", 2, u8_ptr(obj_row), strlen(obj_row)).code, STURY_OK);
+        CHECK_EQ_U64(stury_overlay_set_json(a, cov, "/-", 2, u8_ptr(arr_row), strlen(arr_row)).code, STURY_OK);
+        CHECK_EQ_U64(stury_overlay_commit_ex(a, cov, STURY_FORMAT_UNKNOWN, STURY_COMMIT_REFLOW, &out, &out_len, NULL).code, STURY_OK);
+        CHECK(bytes_eq(
+            out, out_len,
+            "city,country,population\n"
+            "Oslo,NO,709000\n"
+            "Bergen,NO,289000\n"
+            "Tromso,NO,78000\n"
+            "Trondheim,NO,212000\n"
+            "Stavanger,NO,146000\n"
+        ));
+
+        /* Invalid JSON returns STURY_ERR_SYNTAX without leaking */
+        {
+            const char *bad = "{invalid";
+            stury_err_t e = stury_overlay_set_json(a, cov, "/0/city", 7, u8_ptr(bad), strlen(bad));
+            CHECK_EQ_U64(e.code, STURY_ERR_SYNTAX);
+            CHECK(e.message != NULL && e.message[0] != '\0');
+        }
+        CHECK_EQ_U64(stury_overlay_set_json(a, cov, "/0/city", 7, NULL, 0).code, STURY_ERR_INVALID_ARG);
+
+        stury_overlay_free(cov);
+        stury_doc_free(cdoc);
+    }
+    {
+        const char *json_src = "{\"a\":1}";
+        const char *nested = "{\"b\":true,\"f\":2.5,\"n\":null,\"s\":\"hi\\n\\\"q\\\"\",\"arr\":[1,false]}";
+        stury_doc_t *jdoc = NULL;
+        stury_overlay_t *jov = NULL;
+
+        CHECK_EQ_U64(stury_build(a, u8_ptr(json_src), strlen(json_src), STURY_FORMAT_JSON, NULL, &jdoc).code, STURY_OK);
+        CHECK_EQ_U64(stury_overlay_new(a, jdoc, &jov).code, STURY_OK);
+        CHECK_EQ_U64(stury_overlay_set_json(a, jov, "/x", 2, u8_ptr(nested), strlen(nested)).code, STURY_OK);
+        CHECK_EQ_U64(stury_overlay_commit(a, jov, STURY_FORMAT_UNKNOWN, false, &out, &out_len, NULL).code, STURY_OK);
+        CHECK_EQ_U64(stury_validate(a, out, out_len, STURY_FORMAT_JSON, NULL).code, STURY_OK);
+        CHECK(bytes_contains(out, out_len, "\"b\":true"));
+        CHECK(bytes_contains(out, out_len, "\"f\":2.5"));
+        CHECK(bytes_contains(out, out_len, "\"n\":null"));
+        CHECK(bytes_contains(out, out_len, "\"hi\\n\\\"q\\\"\""));
+        stury_overlay_free(jov);
+        stury_doc_free(jdoc);
+    }
+
+    /* 7. STURY_FORMAT_PLAIN build opts (csv_delim='|', INFER_TYPES) & deploy.yaml -> xlsx refusal */
+    {
+        const char *plain_src = "city|pop\nParis|2161000\n";
+        stury_build_opts_t bopts;
+        stury_doc_t *pdoc = NULL;
+
+        memset(&bopts, 0, sizeof(bopts));
+        bopts.struct_size = (uint32_t)sizeof(bopts);
+        bopts.flags = STURY_BUILD_INFER_TYPES;
+        bopts.csv_delim = '|';
+        err = stury_build_ex(a, u8_ptr(plain_src), strlen(plain_src), STURY_FORMAT_PLAIN, &bopts, &pdoc);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        err = stury_write(a, pdoc, STURY_FORMAT_JSON, &out, &out_len, NULL);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        CHECK(bytes_contains(out, out_len, "\"city\":\"Paris\",\"pop\":2161000"));
+        stury_doc_free(pdoc);
+    }
+    {
+        const char *deploy_yaml = "service: api\ndatabase:\n  host: db.internal\n  port: 5432\n";
+        stury_doc_t *ddoc = NULL;
+
+        err = stury_build(a, u8_ptr(deploy_yaml), strlen(deploy_yaml), STURY_FORMAT_YAML, NULL, &ddoc);
+        CHECK_EQ_U64(err.code, STURY_OK);
+        err = stury_write_ex(a, ddoc, STURY_FORMAT_XLSX, NULL, &out, &out_len, NULL);
+        CHECK_EQ_U64(err.code, STURY_ERR_UNSPELLABLE);
+        CHECK(err.message != NULL && strstr(err.message, "nested array or object cannot be spelled as a table cell") != NULL);
+        stury_doc_free(ddoc);
+    }
+
+    stury_arena_free(a);
+}
+
 int main(void) {
     test_abi_layout();
     test_arena_and_formats();
@@ -1605,6 +2097,7 @@ int main(void) {
     test_xpath_and_html_rewriter();
     test_zstd_capi();
     test_fmt_range();
+    test_hub_extensions();
 
     if (g_failures > 0) {
         fprintf(stderr, "c_consumer_test: %d/%d checks FAILED\n", g_failures, g_checks);

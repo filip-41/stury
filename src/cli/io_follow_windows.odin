@@ -3,6 +3,7 @@ package cli
 
 import "base:runtime"
 import "core:os"
+import "core:strings"
 import "core:sync"
 import "core:sys/windows"
 import "core:time"
@@ -86,7 +87,7 @@ follow_fd_identity :: proc(f: ^os.File) -> Follow_File_Id {
 
 @(private)
 follow_path_identity :: proc(path: string, alloc: runtime.Allocator) -> Follow_File_Id {
-	if path == "" {
+	if path == "" || strings.index_byte(path, 0) >= 0 {
 		return {}
 	}
 	wbuf := windows.utf8_to_utf16_alloc(path, alloc)

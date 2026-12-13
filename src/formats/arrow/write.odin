@@ -23,7 +23,7 @@ DEFAULT_ENCODE_OPTIONS :: Encode_Options{
 	compression = .LZ4_Frame,
 }
 
-@(private = "file")
+@(private)
 DEFAULT_BATCH_ROWS :: 65_536
 @(private)
 MAX_WRITE_DEPTH :: 128
@@ -94,33 +94,222 @@ write_to :: proc(
 	return dropped, err
 }
 
-@(private = "file", require_results)
-validate_write_fields :: proc(fields: []Field, depth: int) -> bool {
-	if depth > MAX_WRITE_DEPTH { return false }
+@(private)
+Field_Check :: enum u8 {
+	Ok,
+	Bad,
+	Excluded, // valid Arrow kind unsupported by flat streaming writer
+}
+
+@(private, require_results)
+validate_write_fields :: proc(fields: []Field, depth: int, allow_nested := true) -> Field_Check {
+	if depth > MAX_WRITE_DEPTH { return .Bad }
 	for &f in fields {
 		#partial switch f.kind {
 		case .Null, .Bool, .Utf8, .Binary:
-			if len(f.children) != 0 { return false }
+			if len(f.children) != 0 { return .Bad }
 		case .Int:
 			if len(f.children) != 0 || (f.bit_width != 8 && f.bit_width != 16 && f.bit_width != 32 && f.bit_width != 64) {
-				return false
+				return .Bad
 			}
 		case .Floating_Point:
-			if len(f.children) != 0 || f.precision < .Half || f.precision > .Double { return false }
+			if len(f.children) != 0 || f.precision < .Half || f.precision > .Double { return .Bad }
 		case .Fixed_Size_Bin:
-			if len(f.children) != 0 || f.bit_width < 0 { return false }
+			if len(f.children) != 0 || f.bit_width < 0 { return .Bad }
 		case .List:
-			if len(f.children) != 1 || !validate_write_fields(f.children, depth + 1) { return false }
+			if !allow_nested { return .Excluded }
+			if len(f.children) != 1 || validate_write_fields(f.children, depth + 1, true) != .Ok { return .Bad }
 		case .Struct:
-			if !validate_write_fields(f.children, depth + 1) { return false }
+			if !allow_nested { return .Excluded }
+			if validate_write_fields(f.children, depth + 1, true) != .Ok { return .Bad }
+		case .Date, .Time, .Timestamp, .Decimal, .Interval, .Duration, .Union, .Map, .Fixed_Size_List, .Large_List:
+			return .Excluded if !allow_nested else .Bad
 		case:
-			return false
+			return .Bad
 		}
 	}
-	return true
+	return .Ok
 }
 
-@(private = "file")
+@(private, require_results)
+write_ipc_header_and_schema :: proc(
+	out: ^ops_write.Out,
+	spec: Spec,
+	fbb: ^Fb_Builder,
+	schema: ^Schema,
+	written_offset: ^i64,
+	allocator: runtime.Allocator,
+) -> Write_Error {
+	if spec == .File {
+		magic_hdr := [FILE_HEADER_LEN]u8{'A', 'R', 'R', 'O', 'W', '1', 0, 0}
+		ops_write.put(out, magic_hdr[:])
+		written_offset^ += FILE_HEADER_LEN
+	}
+	fbb_init(fbb, 512, allocator) or_return
+	encode_schema_message(fbb, schema, allocator) or_return
+	sm_len, _ := write_encapsulated_message(out, fbb_bytes(fbb), nil)
+	written_offset^ += i64(sm_len)
+	return out.err
+}
+
+@(private, require_results)
+append_object_rows_to_builders :: proc(
+	doc: ^tape.Document,
+	r: tape.Reader,
+	rows: []tape.Node_Index,
+	builders: []Col_Builder,
+	row_vals: []tape.Node_Index,
+	text_scratch: ^[dynamic]u8,
+	keep_first_dup: bool,
+	refuse_unknown: bool,
+	a: runtime.Allocator,
+) -> Write_Error {
+	ncols := len(builders)
+	for row_at in rows {
+		for ci in 0 ..< ncols {
+			row_vals[ci] = tape.NO_NODE
+		}
+		c, p, cerr := tape.children(r, row_at, a)
+		if cerr != nil { return cerr }
+		if p != .Found {
+			tape.destroy_children(&c)
+			return ops_write.Refused{row_at, .Partial}
+		}
+		hint := 0
+		for {
+			key, val, cp := tape.next_child(r, &c)
+			if cp == .Missing { break }
+			if cp != .Found {
+				tape.destroy_children(&c)
+				return ops_write.Refused{row_at, .Partial}
+			}
+			kname, kerr := read_key_into(doc, r, c, key, text_scratch)
+			if kerr != nil {
+				tape.destroy_children(&c)
+				return kerr
+			}
+			ci := -1
+			if hint < ncols && builders[hint].field.name == kname {
+				ci = hint
+				hint += 1
+			} else {
+				for &cb, j in builders {
+					if cb.field.name == kname {
+						ci = j
+						hint = j + 1
+						break
+					}
+				}
+			}
+			if ci < 0 {
+				if refuse_unknown {
+					tape.destroy_children(&c)
+					return ops_write.Refused{key if key != tape.NO_NODE else row_at, .No_Spelling}
+				}
+				continue
+			}
+			if !keep_first_dup || row_vals[ci] == tape.NO_NODE {
+				row_vals[ci] = val
+			}
+		}
+		tape.destroy_children(&c)
+		for &cb, ci in builders {
+			col_append_node(&cb, doc, row_vals[ci], text_scratch, a) or_return
+		}
+	}
+	return nil
+}
+
+@(private, require_results)
+flush_record_batch :: proc(
+	out: ^ops_write.Out,
+	spec: Spec,
+	compression: Compression_Codec,
+	batch_rows: int,
+	builders: []Col_Builder,
+	fbb: ^Fb_Builder,
+	fnodes: ^[dynamic]Field_Node,
+	fbufs: ^[dynamic]Buffer_Desc,
+	body: ^[dynamic]u8,
+	comp_buf: ^[dynamic]u8,
+	blocks: ^[dynamic]Block_Desc,
+	written_offset: ^i64,
+	a: runtime.Allocator,
+) -> Write_Error {
+	clear(fnodes)
+	clear(fbufs)
+	blk_off := written_offset^
+	mlen: i32
+	blen: i64
+	if compression == .None {
+		// Zero-copy uncompressed RecordBatch streaming: plan 8-byte aligned offsets, write header, then stream columns directly.
+		body_len := i64(0)
+		for &cb in builders {
+			plan_builder_buffers(&cb, fnodes, fbufs, &body_len) or_return
+		}
+		bpad := int((-body_len) & 7)
+		body_len += i64(bpad)
+		fbb_reset(fbb)
+		encode_record_batch_message(fbb, i64(batch_rows), fnodes[:], fbufs[:], body_len, .None) or_return
+		mlen, _ = write_encapsulated_message(out, fbb_bytes(fbb), nil)
+		stream_off := i64(0)
+		for &cb in builders {
+			stream_builder_buffers(out, &cb, &stream_off)
+		}
+		if bpad > 0 {
+			zeros: [8]u8
+			ops_write.put(out, zeros[:bpad])
+		}
+		blen = body_len
+	} else {
+		clear(body)
+		for &cb in builders {
+			collect_builder_buffers(&cb, fnodes, fbufs, body, comp_buf, compression, a) or_return
+		}
+		if bpad := (-len(body^)) & 7; bpad > 0 {
+			zeros: [8]u8
+			append(body, ..zeros[:bpad]) or_return
+		}
+		fbb_reset(fbb)
+		encode_record_batch_message(fbb, i64(batch_rows), fnodes[:], fbufs[:], i64(len(body^)), compression) or_return
+		mlen, blen = write_encapsulated_message(out, fbb_bytes(fbb), body[:])
+	}
+	written_offset^ += i64(mlen) + blen
+	if spec == .File {
+		append(blocks, Block_Desc{offset = blk_off, meta_length = mlen, body_length = blen}) or_return
+	}
+	return out.err
+}
+
+@(private, require_results)
+write_ipc_footer :: proc(
+	out: ^ops_write.Out,
+	spec: Spec,
+	fbb: ^Fb_Builder,
+	schema: ^Schema,
+	blocks: []Block_Desc,
+	written_offset: ^i64,
+	a: runtime.Allocator,
+) -> Write_Error {
+	// Write EOS marker (8 bytes: 0xFFFFFFFF 0x00000000).
+	eos: [8]u8
+	intrinsics.unaligned_store((^u32le)(&eos[0]), u32le(CONTINUATION))
+	ops_write.put(out, eos[:])
+	written_offset^ += 8
+	if spec == .File {
+		fbb_reset(fbb)
+		encode_footer(fbb, schema, blocks, a) or_return
+		fbytes := fbb_bytes(fbb)
+		ops_write.put(out, fbytes)
+		flen_raw: [4]u8 = ---
+		intrinsics.unaligned_store((^i32le)(&flen_raw[0]), i32le(i32(len(fbytes))))
+		ops_write.put(out, flen_raw[:])
+		ops_write.put(out, transmute([]u8)string(MAGIC))
+	}
+	return out.err
+}
+
+@(private)
 write_encapsulated_message :: proc(out: ^ops_write.Out, fb_bytes: []u8, body: []u8) -> (meta_total: i32, body_padded: i64) {
 	pad_meta := (-len(fb_bytes)) & 7
 	meta_size := i32(len(fb_bytes) + pad_meta)
@@ -256,7 +445,7 @@ write_doc_to_out :: proc(
 	if schema == nil {
 		inferred = infer_table_schema(doc, rows[:], total_rows if uniform_all else 0, opts.sort_keys, tab_tbl, tab_keys, &text_scratch, allocator) or_return
 		schema = &inferred
-	} else if schema.big_endian || !validate_write_fields(schema.fields, 0) {
+	} else if schema.big_endian || validate_write_fields(schema.fields, 0, true) != .Ok {
 		return {}, tape.Bad_Option{"schema"}
 	}
 	defer if enc.schema == nil {
@@ -267,22 +456,9 @@ write_doc_to_out :: proc(
 	}
 
 	written_offset := i64(0)
-	if spec == .File {
-		magic_hdr := [FILE_HEADER_LEN]u8{'A', 'R', 'R', 'O', 'W', '1', 0, 0}
-		ops_write.put(out, magic_hdr[:])
-		written_offset += FILE_HEADER_LEN
-	}
-
-	// Write Schema Message.
 	fbb: Fb_Builder
-	fbb_init(&fbb, 512, allocator) or_return
 	defer fbb_destroy(&fbb)
-	encode_schema_message(&fbb, schema, allocator) or_return
-	sm_len, _ := write_encapsulated_message(out, fbb_bytes(&fbb), nil)
-	written_offset += i64(sm_len)
-	if out.err != nil {
-		return {}, out.err
-	}
+	write_ipc_header_and_schema(out, spec, &fbb, schema, &written_offset, allocator) or_return
 
 	batch_size := enc.batch_rows if enc.batch_rows > 0 else DEFAULT_BATCH_ROWS
 	nbatches := (total_rows + batch_size - 1) / batch_size if total_rows > 0 else 0
@@ -327,6 +503,16 @@ write_doc_to_out :: proc(
 		}
 	}
 	defer delete(tab_col_map, allocator)
+	if uniform_all && !has_tab {
+		reserve(&rows, total_rows) or_return
+		at := tab_tbl.first_row
+		stride := tape.Node_Index(tab_tbl.width + 1)
+		for _ in 0 ..< total_rows {
+			append(&rows, at) or_return
+			at += stride
+		}
+		uniform_all = false
+	}
 
 	// Allocate reusable per-batch builders and scratch buffers once outside the batch loop.
 	first_batch_rows := min(batch_size, total_rows)
@@ -360,7 +546,6 @@ write_doc_to_out :: proc(
 	defer delete(row_vals, allocator)
 
 	tab_stride := tape.Node_Index(tab_tbl.width + 1) if has_tab else 0
-	ncols := len(builders)
 
 	for start := 0; start < total_rows; start += batch_size {
 		end := min(start + batch_size, total_rows)
@@ -421,107 +606,14 @@ write_doc_to_out :: proc(
 				}
 			}
 		} else {
-			// Single-pass child walk per row object with positional key hint.
-			for ri in start ..< end {
-				row_at := tab_tbl.first_row + tape.Node_Index(ri) * tab_stride if uniform_all else rows[ri]
-				for ci in 0 ..< ncols {
-					row_vals[ci] = tape.NO_NODE
-				}
-				c, p, cerr := tape.children(r, row_at, allocator)
-				if cerr != nil { return {}, cerr }
-				if p != .Found { return {}, ops_write.Refused{row_at, .Partial} }
-				defer tape.destroy_children(&c)
-				hint := 0
-				for {
-					key, val, cp := tape.next_child(r, &c)
-					if cp == .Missing { break }
-					if cp != .Found { return {}, ops_write.Refused{row_at, .Partial} }
-					kname := read_key_into(doc, r, c, key, &text_scratch) or_return
-					if hint < ncols && builders[hint].field.name == kname {
-						row_vals[hint] = val
-						hint += 1
-					} else {
-						for &cb, ci in builders {
-							if cb.field.name == kname {
-								row_vals[ci] = val
-								hint = ci + 1
-								break
-							}
-						}
-					}
-				}
-				for &cb, ci in builders {
-					col_append_node(&cb, doc, row_vals[ci], &text_scratch, allocator) or_return
-				}
-			}
+			dups_policy := tape.read_dups(doc.format, .Default) if doc.format != nil else .Last
+			keep_first_dup := dups_policy == .First || dups_policy == .Group
+			append_object_rows_to_builders(doc, r, rows[start:end], builders, row_vals, &text_scratch, keep_first_dup, false, allocator) or_return
 		}
 
-		clear(&fnodes)
-		clear(&fbufs)
-		blk_off := written_offset
-		mlen: i32
-		blen: i64
-		if enc.compression == .None {
-			// Zero-copy uncompressed RecordBatch streaming: plan 8-byte aligned offsets, write header, then stream columns directly.
-			body_len := i64(0)
-			for &cb in builders {
-				plan_builder_buffers(&cb, &fnodes, &fbufs, &body_len) or_return
-			}
-			bpad := int((-body_len) & 7)
-			body_len += i64(bpad)
-			fbb_reset(&fbb)
-			encode_record_batch_message(&fbb, i64(batch_rows), fnodes[:], fbufs[:], body_len, .None) or_return
-			mlen, _ = write_encapsulated_message(out, fbb_bytes(&fbb), nil)
-			stream_off := i64(0)
-			for &cb in builders {
-				stream_builder_buffers(out, &cb, &stream_off)
-			}
-			if bpad > 0 {
-				zeros: [8]u8
-				ops_write.put(out, zeros[:bpad])
-			}
-			blen = body_len
-		} else {
-			clear(&body)
-			for &cb in builders {
-				collect_builder_buffers(&cb, &fnodes, &fbufs, &body, &comp_buf, enc.compression, allocator) or_return
-			}
-			if bpad := (-len(body)) & 7; bpad > 0 {
-				zeros: [8]u8
-				append(&body, ..zeros[:bpad]) or_return
-			}
-			fbb_reset(&fbb)
-			encode_record_batch_message(&fbb, i64(batch_rows), fnodes[:], fbufs[:], i64(len(body)), enc.compression) or_return
-			mlen, blen = write_encapsulated_message(out, fbb_bytes(&fbb), body[:])
-		}
-		written_offset += i64(mlen) + blen
-		if spec == .File {
-			append(&blocks, Block_Desc{offset = blk_off, meta_length = mlen, body_length = blen}) or_return
-		}
-		if out.err != nil {
-			return {}, out.err
-		}
+		flush_record_batch(out, spec, enc.compression, batch_rows, builders, &fbb, &fnodes, &fbufs, &body, &comp_buf, &blocks, &written_offset, allocator) or_return
 	}
 
-	// Write EOS marker (8 bytes: 0xFFFFFFFF 0x00000000).
-	eos: [8]u8
-	intrinsics.unaligned_store((^u32le)(&eos[0]), u32le(CONTINUATION))
-	ops_write.put(out, eos[:])
-	written_offset += 8
-
-	if spec == .File {
-		fbb_reset(&fbb)
-		encode_footer(&fbb, schema, blocks[:], allocator) or_return
-		fbytes := fbb_bytes(&fbb)
-		ops_write.put(out, fbytes)
-		flen_raw: [4]u8 = ---
-		intrinsics.unaligned_store((^i32le)(&flen_raw[0]), i32le(i32(len(fbytes))))
-		ops_write.put(out, flen_raw[:])
-		ops_write.put(out, transmute([]u8)string(MAGIC))
-	}
-
-	if out.err != nil {
-		return {}, out.err
-	}
+	write_ipc_footer(out, spec, &fbb, schema, blocks[:], &written_offset, allocator) or_return
 	return doc.present, nil
 }

@@ -69,8 +69,8 @@ opt_arity :: proc(flag: string, cmd := Command.Run, schema_verb := Schema_Verb.N
 	     "-g", "--glob", "--files-from", "--config", "--baseline-root",
 	     "--schema", "--schema-ref", "--schema-draft", "--no-format", "--max-errors", "--report", "--baseline", "--update-baseline", "--package", "--redact",
 	     "--filter", "--seed", "--count", "--sample", "--old-schema", "--new-schema", "--compat", "--key", "--with",
-	     "--delimiter", "--comment", "--out-delimiter", "--out-comment", "--xml-arrays", "--yaml-schema", "--sheet",
-	     "--root", "--xpath-ns", "--xinclude-base", "--compress", "--compress-level", "--decompress", "--zstd-dict", "--encoding", "--patch", "--merge-patch", "--edit-docs", "--range",
+	     "--delimiter", "--comment", "--out-delimiter", "--out-comment", "--xml-arrays", "--xml-mixed", "--yaml-schema", "--sheet", "--header-row",
+	     "--root", "--xpath-ns", "--xinclude-base", "--compress", "--compress-level", "--decompress", "--zstd-dict", "--encoding", "--patch", "--merge-patch", "--edit-docs", "--range", "--table",
 	     "--socket", "--max-cache", "--max-request-bytes", "--idle-timeout", "--conn-timeout", "--request-timeout", "--max-conns":
 		return 1
 	case "--arg", "--argjson", "--rawfile", "--slurpfile":
@@ -167,6 +167,9 @@ suggest_flag_from_list :: proc(name: string, cands: []string) -> string {
 
 @(private = "file")
 suggest_long_flag :: proc(name: string, cmd: Command, sv: Schema_Verb) -> string {
+	// Tombstone: `--permissive` was removed; `--null-missing-columns` (with
+	// `--sql`) replaces it, not a fuzzy near-match.
+	if strings.equal_fold(name, "permissive") { return "null-missing-columns" }
 	scope := comp_scope_of(cmd, sv)
 	scoped_buf: [len(COMP_FLAGS)]string = ---
 	scoped_n := 0
@@ -510,7 +513,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	case "no-config":           o.no_config = true
 	case "no-baseline":         o.no_baseline = true
 	case "no-file-refs":        o.no_file_refs = true
-	case "permissive":          o.permissive = true
+	case "null-missing-columns": o.null_missing_columns = true; o.cli_set += {.Null_Missing_Columns}
 	case "baseline-root":
 		if val == "" { return strings.clone("--baseline-root takes a directory path", a) }
 		o.baseline_root = val
@@ -616,6 +619,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	case "check":               o.check = true
 	case "reflow":              o.reflow = true
 	case "edit-anchors":        o.edit_anchors = true
+	case "overwrite-formulas":  o.overwrite_formulas = true
 	case "edit-docs":
 		o.edit_docs_ranges.allocator = a
 		mode, dok := parse_edit_docs_spec(val, &o.edit_docs_ranges)
@@ -624,12 +628,19 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		}
 		o.edit_docs_mode = mode
 	case "range":
-		rs, rok := parse_fmt_range_spec(val)
-		if !rok {
-			return fmt.aprintf("invalid --range %q (expected 1-based L:C-L:C with start <= end, e.g. \"2:1-4:10\")", val, allocator = a)
+		if rs, rok := parse_fmt_range_spec(val); rok {
+			o.has_range = true
+			o.range_spec = rs
+		} else if is_a1_range_syntax(val) {
+			if o.sheet_in.selector != .Range && o.sheet_in.sheet != "" {
+				return strings.clone("--range cannot be combined with --sheet or --table", a)
+			}
+			o.sheet_in.sheet = val
+			o.sheet_in.selector = .Range
+			o.cli_set += {.Sheet_Range}
+		} else {
+			return fmt.aprintf("invalid --range %q (expected 1-based L:C-L:C for fmt or A1 range like \"A1:D10\" for spreadsheets)", val, allocator = a)
 		}
-		o.has_range = true
-		o.range_spec = rs
 	case "diff":                o.diff_preview = true
 	case "follow":              o.follow = true
 	case "repl":
@@ -663,8 +674,20 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	case "no-header":           o.dsv_in.no_header, o.dsv_in_set = true, true; o.cli_set += {.No_Header}
 	case "sheet":
 		if val == "" { return strings.clone("--sheet takes a sheet name or 0-based index", a) }
-		o.sheet_in.sheet = val; o.cli_set += {.Sheet}
+		if o.sheet_in.selector != .Sheet && o.sheet_in.sheet != "" {
+			return strings.clone("--sheet cannot be combined with --table or --range", a)
+		}
+		o.sheet_in.sheet = val; o.sheet_in.selector = .Sheet; o.cli_set += {.Sheet}
 	case "all-sheets":          o.sheet_in.all_sheets = true; o.cli_set += {.All_Sheets}
+	case "header-row":
+		if n, ok := strconv.parse_u64_of_base(val, 10); !ok || n < 1 || n > u64(max(u16)) {
+			return strings.clone("--header-row takes a 1-based worksheet row number (1..65535)", a)
+		} else {
+			o.sheet_in.header_row = u16(n); o.cli_set += {.Header_Row}
+		}
+	case "skip-hidden-sheets":  o.sheet_in.flags += {.Skip_Hidden_Sheets}; o.cli_set += {.Skip_Hidden_Sheets}
+	case "skip-hidden-rows":    o.sheet_in.flags += {.Skip_Hidden_Rows}; o.cli_set += {.Skip_Hidden_Rows}
+	case "skip-hidden-cols":    o.sheet_in.flags += {.Skip_Hidden_Cols}; o.cli_set += {.Skip_Hidden_Cols}
 	case "infer":               o.infer, o.dsv_in.infer = true, true; o.cli_set += {.Infer}
 	case "ragged":              o.dsv_tolerate += {.Ragged}; o.dsv_in_set = true; o.cli_set += {.Ragged}
 	case "lazy-quotes":         o.dsv_tolerate += {.Bare_Quote}; o.dsv_in_set = true; o.cli_set += {.Lazy_Quotes}
@@ -733,6 +756,9 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	case "shape":               o.diff_shape = true
 	case "old-schema":          o.old_schema = val
 	case "new-schema":          o.new_schema = val
+	case "table":
+		if val == "" { return strings.clone("--table takes a table name", a) }
+		o.schema_table = val; o.cli_set += {.Table}
 	case "key":                 append(&o.diff_keys_raw, val)
 	case "plan-out", "plan-file":
 		if val == "" {
@@ -744,6 +770,13 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		if !ok { return invalid_choice_err("invalid --xml-arrays", val, "auto, always, schema", XML_ARRAYS_CHOICES[:], a) }
 		o.xml_arrays, o.xml_arrays_set = tape.Xml_Arrays(idx), true
 		o.cli_set += {.Xml_Arrays}
+	case "xml-mixed":
+		switch val {
+		case "allow":  o.xml_mixed_allow = true
+		case "reject": o.xml_mixed_allow = false
+		case:          return invalid_choice_err("invalid --xml-mixed", val, "reject, allow", XML_MIXED_CHOICES[:], a)
+		}
+		o.cli_set += {.Xml_Mixed}
 	case "yaml-schema":
 		idx, ok := choice_idx(val, YAML_SCHEMA_CHOICES[:])
 		if !ok { return invalid_choice_err("invalid --yaml-schema", val, "core, json, failsafe, 1.1", YAML_SCHEMA_CHOICES[:], a) }
@@ -901,6 +934,9 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	case:
 		hint := usage_help_hint(o.command, o.schema_verb)
 		if cand := suggest_long_flag(name, o.command, o.schema_verb); cand != "" {
+			if strings.equal_fold(name, "permissive") {
+				return fmt.aprintf("Unknown option %s; did you mean --%s with --sql?\n%s", flag, cand, hint, allocator = a)
+			}
 			return fmt.aprintf("Unknown option %s; did you mean --%s?\n%s", flag, cand, hint, allocator = a)
 		}
 		return fmt.aprintf("Unknown option %s\n%s", flag, hint, allocator = a)
@@ -963,4 +999,70 @@ parse_short :: proc(o: ^Options, args: []string, idx: ^int) -> string {
 		}
 	}
 	return ""
+}
+
+// Checks whether `s` has Excel A1 range syntax (`[Sheet!|'Sheet'!] [$]?[A-Za-z]{1,3}[$]?[0-9]+ ( : ... )?`).
+@(private = "file")
+is_a1_ref_syntax :: proc "contextless" (s: string) -> bool {
+	n := len(s)
+	if n < 2 { return false }
+	i := 0
+	if s[i] == '$' { i += 1 }
+	cs := i
+	for i < n && ((s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= 'a' && s[i] <= 'z')) {
+		i += 1
+	}
+	if i - cs < 1 || i - cs > 3 || i >= n { return false }
+	if s[i] == '$' { i += 1 }
+	if i >= n { return false }
+	nz := false
+	for i < n {
+		if s[i] < '0' || s[i] > '9' { return false }
+		if s[i] != '0' { nz = true }
+		i += 1
+	}
+	return nz
+}
+
+@(private = "file")
+is_a1_range_syntax :: proc "contextless" (raw: string) -> bool {
+	s := raw
+	if len(s) == 0 { return false }
+	rest := s
+	if s[0] == '\'' {
+		i := 1
+		found := false
+		for i < len(s) {
+			if s[i] == '\'' {
+				if i + 1 < len(s) && s[i + 1] == '\'' {
+					i += 2
+					continue
+				}
+				found = true
+				break
+			}
+			i += 1
+		}
+		if !found || i + 1 >= len(s) || s[i + 1] != '!' { return false }
+		rest = s[i + 2:]
+	} else {
+		for k in 0 ..< len(s) {
+			if s[k] == '!' {
+				if k == 0 { return false }
+				rest = s[k + 1:]
+				break
+			}
+		}
+	}
+	colon := -1
+	for k in 0 ..< len(rest) {
+		if rest[k] == ':' {
+			colon = k
+			break
+		}
+	}
+	if colon < 0 {
+		return is_a1_ref_syntax(rest)
+	}
+	return is_a1_ref_syntax(rest[:colon]) && is_a1_ref_syntax(rest[colon + 1:])
 }

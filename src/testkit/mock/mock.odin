@@ -554,6 +554,14 @@ check_text :: proc(text: string, plan: ^check.Plan, format: ^tape.Format = nil, 
 	return check.check_stream(src, plan, f, opts, walk_opts, sink, allocator, check.Checker, walk_checker, last)
 }
 
+// Streams `text` with no `build_last`, so a duplicate-triggered re-read has no document to adjudicate with.
+check_text_nil_build :: proc(text: string, plan: ^check.Plan, format: ^tape.Format = nil, opts := check.Options{}, sink: ^check.Sink = nil, allocator := context.allocator) -> check.Result {
+	src := transmute([]u8)text
+	f := format if format != nil else &FMT
+	walk_opts := tape.Options{dups = opts.dups, budget = opts.budget, scratch = opts.scratch}
+	return check.check_stream(src, plan, f, opts, walk_opts, sink, allocator, check.Checker, walk_checker)
+}
+
 // ---------------------------------------------------------------------------
 // Descriptions
 // ---------------------------------------------------------------------------

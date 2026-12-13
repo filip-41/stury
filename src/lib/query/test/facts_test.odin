@@ -424,10 +424,12 @@ fact_writes_refuse_what_a_fact_cannot_hold_with_a_reason :: proc(t: ^testing.T) 
 		{.Attribute, "id", true, query.int_value(1), "an attribute is a string or null"},
 		{.Comment, "", false, query.int_value(1), "a comment is a string, an array of strings, or null"},
 		{.Comment, "", false, list, "a comment is a string, an array of strings, or null"},
-		{.Name, "", false, query.text_borrowed("n"), "A markup name, namespace, content, instruction, doctype or document marker cannot be written"},
-		{.Doctype, "", false, query.text_borrowed("n"), "A markup name, namespace, content, instruction, doctype or document marker cannot be written"},
-		{.Anchor, "", false, query.int_value(1), "a tag, an anchor, an alias or a style is a string or null, and a tag may be a number"},
-		{.Tag, "", false, query.TRUE, "a tag, an anchor, an alias or a style is a string or null, and a tag may be a number"},
+		{.Name, "", false, query.text_borrowed("n"), "A markup name, namespace, content, instruction, doctype, document marker or merge cannot be written"},
+		{.Doctype, "", false, query.text_borrowed("n"), "A markup name, namespace, content, instruction, doctype, document marker or merge cannot be written"},
+		{.Merge, "", false, query.text_borrowed("A1:B1"), "A markup name, namespace, content, instruction, doctype, document marker or merge cannot be written"},
+		{.Anchor, "", false, query.int_value(1), "a tag, an anchor, an alias, a style or a formula is a string or null, and a tag may be a number"},
+		{.Tag, "", false, query.TRUE, "a tag, an anchor, an alias, a style or a formula is a string or null, and a tag may be a number"},
+		{.Formula, "", false, query.int_value(42), "a tag, an anchor, an alias, a style or a formula is a string or null, and a tag may be a number"},
 	}) {
 		m, _ := query.member(h, root, "a")
 		_, s := query.fact_write(h, m, c.kind, c.attr, c.is_attr, query.retain(c.nv))
@@ -438,12 +440,50 @@ fact_writes_refuse_what_a_fact_cannot_hold_with_a_reason :: proc(t: ^testing.T) 
 		query.destroy_error(h, &e)
 	}
 
+	// `.Formula` is writable on an overlay and reads back via `fact_read`.
+	m_f, _ := query.member(h, root, "a")
+	m_f2, fs1 := query.fact_write(h, m_f, .Formula, "", false, query.text_borrowed("=SUM(A1:A2)"))
+	testing.expect_value(t, fs1, query.Status.Ok)
+	defer query.release(h, m_f2)
+	got_f, fs2 := query.fact_read(h, m_f2, .Formula)
+	testing.expect_value(t, fs2, query.Status.Ok)
+	defer query.release(h, got_f)
+	testing.expect_value(t, query.text_of(got_f), "=SUM(A1:A2)")
+
 	built, _ := query.make_object(h, 0)
 	_, s := query.fact_write(h, built, .Tag, "", false, query.text_borrowed("t"))
 	testing.expect_value(t, s, query.Status.Error)
 	e := query.take_error(h)
 	testing.expect_value(t, query.text_of(e.a), "cannot write fact on a value with no overlay node")
 	query.destroy_error(h, &e)
+}
+
+@(test)
+fact_write_template_syntax_only_on_strings :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+	doc, err := build_text(`{"n": 1, "s": "x", "o": {}}`, &MOCK_MARKUP, allocator = h.allocator)
+	testing.expect(t, err == nil)
+	root, _, st := query.overlay_from_doc(h, doc, doc_owned = true)
+	testing.expect_value(t, st, query.Status.Ok)
+	defer query.release(h, root)
+
+	for name in ([]string{"n", "o"}) {
+		m, _ := query.member(h, root, name)
+		_, s := query.fact_write(h, m, .Template_Syntax, "", false, query.retain(query.TRUE))
+		testing.expect_value(t, s, query.Status.Error)
+		e := query.take_error(h)
+		testing.expect_value(t, query.text_of(e.a), "template_syntax applies only to strings")
+		query.destroy_error(h, &e)
+	}
+
+	ms, _ := query.member(h, root, "s")
+	res, s := query.fact_write(h, ms, .Template_Syntax, "", false, query.retain(query.TRUE))
+	testing.expect_value(t, s, query.Status.Ok)
+	query.release(h, res)
 }
 
 @(test)
@@ -627,4 +667,105 @@ fact_write_comment_propagates_oom_as_memory_error :: proc(t: ^testing.T) {
 	testing.expect_value(t, ws, query.Status.Error)
 	testing.expect_value(t, h.err.kind, query.Error_Kind.Memory)
 	query.clear_error(h)
+}
+
+@(test)
+overlay_template_syntax_read_write_and_delete :: proc(t: ^testing.T) {
+	util.deadline(t)
+	x: Test_Heap
+	heap_start(&x)
+	defer heap_done(t, &x)
+	h := &x.h
+
+	doc, err := build_text(`{"s": "plain", "t": "${var.x}", "n": 8080}`, allocator = h.allocator)
+	testing.expect(t, err == nil)
+	t_at, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "t")
+	n_at, _ := tape.member(tape.Reader{doc = &doc}, tape.ROOT, "n")
+	doc.flags += {.Templates}
+	doc.nodes[t_at].spelling |= tape.SPELLING_TEMPLATE
+	doc.nodes[n_at].spelling = tape.number_spelling(0, 4, 0)
+
+	// `.Templates` alone (without `doc.present`) still marks the value as possibly having facts.
+	doc_v, ds := query.document_value(h, doc, true)
+	testing.expect_value(t, ds, query.Status.Ok)
+	testing.expect(t, query.value_may_have_facts(doc_v))
+	{
+		n_v := member_of(h, doc_v, "n")
+		defer query.release(h, n_v)
+		testing.expect_value(t, fact_json(t, h, n_v, .Template_Syntax), "null")
+	}
+	query.release(h, doc_v)
+
+	doc2, err2 := build_text(`{"s": "plain", "t": "${var.x}", "n": 8080}`, allocator = h.allocator)
+	testing.expect(t, err2 == nil)
+	t2_at, _ := tape.member(tape.Reader{doc = &doc2}, tape.ROOT, "t")
+	n2_at, _ := tape.member(tape.Reader{doc = &doc2}, tape.ROOT, "n")
+	doc2.flags += {.Templates}
+	doc2.present += {.Template_Syntax}
+	doc2.nodes[t2_at].spelling |= tape.SPELLING_TEMPLATE
+	doc2.nodes[n2_at].spelling = tape.number_spelling(0, 4, 0)
+
+	root, _, st := query.overlay_from_doc(h, doc2, doc_owned = true)
+	testing.expect_value(t, st, query.Status.Ok)
+	defer query.release(h, root)
+	testing.expect(t, query.value_may_have_facts(root))
+
+	// Base reads through overlay: plain string -> false, template string -> true, 4-digit number -> null.
+	{
+		s_v, t_v, n_v := member_of(h, root, "s"), member_of(h, root, "t"), member_of(h, root, "n")
+		defer query.release(h, s_v)
+		defer query.release(h, t_v)
+		defer query.release(h, n_v)
+		testing.expect_value(t, fact_json(t, h, s_v, .Template_Syntax), "false")
+		testing.expect_value(t, fact_json(t, h, t_v, .Template_Syntax), "true")
+		testing.expect_value(t, fact_json(t, h, n_v, .Template_Syntax), "null")
+	}
+
+	// Write true -> read true -> write false -> read false -> delete (null) -> read false on string.
+	s_true, s1 := write_fact(h, root, "s", .Template_Syntax, query.retain(query.TRUE))
+	testing.expect_value(t, s1, query.Status.Ok)
+	testing.expect_value(t, fact_json(t, h, s_true, .Template_Syntax), "true")
+	s_false, s2 := query.fact_write(h, s_true, .Template_Syntax, "", false, query.retain(query.FALSE))
+	testing.expect_value(t, s2, query.Status.Ok)
+	testing.expect_value(t, fact_json(t, h, s_false, .Template_Syntax), "false")
+	s_del, s3 := query.fact_write(h, s_false, .Template_Syntax, "", false, query.NULL)
+	testing.expect_value(t, s3, query.Status.Ok)
+	testing.expect_value(t, fact_json(t, h, s_del, .Template_Syntax), "false")
+	query.release(h, s_del)
+
+	// Override a template string to false and delete (null): both read back as false.
+	t_false, t1 := write_fact(h, root, "t", .Template_Syntax, query.retain(query.FALSE))
+	testing.expect_value(t, t1, query.Status.Ok)
+	testing.expect_value(t, fact_json(t, h, t_false, .Template_Syntax), "false")
+	query.release(h, t_false)
+
+	t_del, t2 := write_fact(h, root, "t", .Template_Syntax, query.NULL)
+	testing.expect_value(t, t2, query.Status.Ok)
+	testing.expect_value(t, fact_json(t, h, t_del, .Template_Syntax), "false")
+	query.release(h, t_del)
+
+	// Replaced template string inherits true; newly added string reads false until explicitly set true.
+	p_t := read_text(t, h, `["t"]`)
+	defer query.release(h, p_t)
+	r1, rs1 := query.set_path(h, query.retain(root), p_t, query.text_borrowed("${var.y}"))
+	testing.expect_value(t, rs1, query.Status.Ok)
+	{
+		tv := member_of(h, r1, "t")
+		defer query.release(h, tv)
+		testing.expect_value(t, fact_json(t, h, tv, .Template_Syntax), "true")
+	}
+	p_add := read_text(t, h, `["added"]`)
+	defer query.release(h, p_add)
+	r2, rs2 := query.set_path(h, r1, p_add, query.text_borrowed("hello"))
+	testing.expect_value(t, rs2, query.Status.Ok)
+	defer query.release(h, r2)
+	{
+		av := member_of(h, r2, "added")
+		defer query.release(h, av)
+		testing.expect_value(t, fact_json(t, h, av, .Template_Syntax), "false")
+	}
+	a_true, as1 := write_fact(h, r2, "added", .Template_Syntax, query.retain(query.TRUE))
+	testing.expect_value(t, as1, query.Status.Ok)
+	testing.expect_value(t, fact_json(t, h, a_true, .Template_Syntax), "true")
+	query.release(h, a_true)
 }

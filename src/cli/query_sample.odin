@@ -5,6 +5,7 @@ import "core:bytes"
 import "core:fmt"
 import "core:io"
 import "core:math"
+import "core:os"
 import "core:slice"
 import "stury:engine"
 import "stury:lib/core/tape"
@@ -276,49 +277,18 @@ strip_trailing_cr :: #force_inline proc "contextless" (b: []u8) -> []u8 {
 	return b
 }
 
-// Fast SIMD line-skipping scanner for raw lines (`-R`), NDJSON, and simple unquoted CSV/TSV.
-// Uses ASCII-only blank checks (preserving strict RFC 8259 handling of non-ASCII whitespace)
-// and tight `bytes.index_byte` skip loops when `r.skip > 0`.
+// Fast SIMD line-skipping scanner for raw lines (`-R`), using tight `bytes.index_byte`
+// skip loops when `r.skip > 0`.
 @(private = "file")
-sample_scan_lines :: proc(
-	r: ^Reservoir,
-	data: []u8,
-	kind: Sample_Slot_Kind,
-	is_ndjson: bool,
-	is_dsv: bool,
-	header: []u8,
-	start_line: i64,
-	fidx: int,
-	disp: string,
-	sp: engine.Spec,
-	ro: tape.Options,
-) -> bool {
+sample_scan_lines :: proc(r: ^Reservoir, data: []u8, fidx: int, disp: string, sp: engine.Spec) -> bool {
 	rem := data
-	line_no := start_line
+	line_no := i64(1)
 	for len(rem) > 0 {
 		// Tight skip fast-path when reservoir is full and `r.skip > 0`.
 		if len(r.slots) == r.k && r.skip > 0 {
 			for r.skip > 0 && len(rem) > 0 {
 				nl := bytes.index_byte(rem, '\n')
-				line: []u8
-				if nl < 0 {
-					line = rem
-					rem = nil
-				} else {
-					line = rem[:nl]
-					rem = rem[nl + 1:]
-				}
-				if is_ndjson {
-					if is_ascii_blank(line) {
-						line_no += 1
-						continue
-					}
-				} else if is_dsv {
-					if len(strip_trailing_cr(line)) == 0 {
-						line_no += 1
-						continue
-					}
-				}
+				rem = nil if nl < 0 else rem[nl + 1:]
 				r.seen += 1
 				r.skip -= 1
 				line_no += 1
@@ -337,26 +307,13 @@ sample_scan_lines :: proc(
 			line = rem[:nl]
 			rem = rem[nl + 1:]
 		}
-		if kind == .Raw_Line {
-			line = strip_trailing_cr(line)
-		} else if is_ndjson {
-			if is_ascii_blank(line) {
-				line_no += 1
-				continue
-			}
-		} else if is_dsv {
-			line = strip_trailing_cr(line)
-			if len(line) == 0 {
-				line_no += 1
-				continue
-			}
-		}
+		line = strip_trailing_cr(line)
 		take, slot, seq, dok := reservoir_decide(r)
 		if !dok {
 			return false
 		}
 		if take {
-			if !reservoir_put_raw(r, slot, kind, seq, line_no, fidx, disp, sp, line, header, ro, nil, .Auto) {
+			if !reservoir_put_raw(r, slot, .Raw_Line, seq, line_no, fidx, disp, sp, line, nil, {}, nil, .Auto) {
 				return false
 			}
 		}
@@ -365,148 +322,381 @@ sample_scan_lines :: proc(
 	return true
 }
 
-// Streaming O(k)-memory stdin sampler for piped `-R` and NDJSON.
 @(private = "file")
-sample_scan_piped_lines :: proc(
-	r: ^Reservoir,
+Sample_Pipe_Mode :: enum u8 {
+	Raw_Lines,
+	Ndjson,
+	Dsv,
+	Seq,
+	Json_Values,
+}
+
+@(private = "file")
+Sample_Pipe_Ctx :: struct {
+	r:           ^Reservoir,
+	o:           ^Options,
+	sp:          engine.Spec,
+	ro:          tape.Options,
+	fidx:        int,
+	seq_out:     bool,
+	qw:          ^Quarantine_Writer,
+	skipped_bad: ^i64,
+	osink:       ^Out_Stream,
+	stderr_w:    io.Writer,
+	alloc:       runtime.Allocator,
+}
+
+@(private = "file")
+sample_open_stdin_stream :: proc(
 	o: ^Options,
 	sp: engine.Spec,
-	is_raw: bool,
-	is_ndjson: bool,
-	is_dsv: bool,
-	no_header: bool,
-	seq_out: bool,
-	ro: tape.Options,
-	qw: ^Quarantine_Writer,
-	skipped_bad: ^i64,
+	strip_bom: bool,
 	osink: ^Out_Stream,
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
-) -> (handled: bool, ok: bool, data_err: bool) {
-	bs, bok := byte_stream_open("-", nil, stderr_w, alloc)
-	if !bok {
-		return true, false, false
+) -> (bs: Byte_Stream, ok: bool, data_err: bool) {
+	bs, ok = byte_stream_open("-", nil, stderr_w, alloc)
+	if !ok {
+		return {}, false, false
 	}
-	defer byte_stream_close(&bs)
 	bs.flush_before_read = osink
+	if o.budget.memory > 0 { bs.max_buf = o.budget.memory }
 	dok, cerr := byte_stream_decompress_if_needed(&bs, "<stdin>", o.budget.memory, stderr_w, false, "-", opts = o, spec_hint = sp)
 	if !dok {
-		return true, false, cerr
+		byte_stream_close(&bs)
+		return {}, false, cerr
 	}
-	if !is_raw {
+	if strip_bom {
 		_ = byte_stream_strip_leading_bom(&bs)
 	}
+	return bs, true, false
+}
 
-	line_buf := make([dynamic]u8, 0, 256, alloc)
-	defer delete(line_buf)
-	hdr: []u8
-	defer if len(hdr) > 0 { delete(hdr, alloc) }
-	need_hdr := is_dsv && !no_header
-	line_no := i64(1)
+@(private = "file")
+sample_check_read_err :: proc(bs: ^Byte_Stream, rerr: os.Error, stderr_w: io.Writer) -> (ok: bool, data_err: bool) {
+	if rerr != nil {
+		if _, is_oom := rerr.(runtime.Allocator_Error); is_oom {
+			fmt.wprintln(stderr_w, "stury: error: out of memory")
+			return false, true
+		}
+		fmt.wprintf(stderr_w, "stury: error: reading stdin: %s\n", format_os_error(rerr))
+		return false, false
+	}
+	if bs.budget_exceeded {
+		fmt.wprintln(stderr_w, "stury: budget exceeded (<stdin>): input exceeds memory limit (--max-memory)")
+		return false, true
+	}
+	return true, false
+}
+
+@(private = "file")
+sample_report_bad :: proc(
+	p: ^Sample_Pipe_Ctx,
+	rec_no: i64,
+	err: tape.Error,
+	rec: []u8,
+	line_offset: i64,
+	ignoring: bool,
+	seq: bool,
+	located_msg := "",
+	located_off: u64 = 0,
+	err_src: []u8 = nil,
+	err_line_offset_override: Maybe(i64) = nil,
+) {
+	report_stream_bad_record(
+		p.o, p.osink, p.qw, p.stderr_w, "<stdin>", rec_no, err, rec, p.sp, p.alloc,
+		ignoring = ignoring, seq_out = seq, line_offset = line_offset,
+		located_msg = located_msg, located_off = located_off,
+		err_src = err_src, err_line_offset_override = err_line_offset_override,
+	)
+	if p.o.skip_bad && p.skipped_bad != nil {
+		p.skipped_bad^ += 1
+	}
+}
+
+@(private = "file")
+sample_admit_raw :: proc(
+	r: ^Reservoir,
+	kind: Sample_Slot_Kind,
+	line_no: i64,
+	fidx: int,
+	disp: string,
+	sp: engine.Spec,
+	raw, hdr: []u8,
+	ro: tape.Options,
+	stderr_w: io.Writer,
+	xml_desc: ^engine.Schema_Description = nil,
+	xml_arr: tape.Xml_Arrays = .Auto,
+) -> bool {
+	take, slot, seq, dok := reservoir_decide(r)
+	if !dok || (take && !reservoir_put_raw(r, slot, kind, seq, line_no, fidx, disp, sp, raw, hdr, ro, xml_desc, xml_arr)) {
+		fmt.wprintln(stderr_w, "stury: error: out of memory")
+		return false
+	}
+	return true
+}
+
+@(private = "file")
+sample_validate_json_record :: proc(span: []u8, sp: engine.Spec, ro: tape.Options, alloc: runtime.Allocator) -> tape.Error {
+	if has_utf8_bom(span) {
+		return tape.Fault{at = 0, kind = .Bad_Char}
+	}
+	if ro.dups == .Refuse {
+		doc, berr := engine.build(span, sp, ro, alloc)
+		if berr == nil { tape.destroy_document(&doc) }
+		return berr
+	}
+	return engine.validate(span, sp, ro, alloc)
+}
+
+@(private = "file")
+sample_piped_json_record :: proc(p: ^Sample_Pipe_Ctx, span: []u8, line_no, rec_no: i64, always_skip := false) -> (ok: bool, data_err: bool) {
+	if err := sample_validate_json_record(span, p.sp, p.ro, p.alloc); err != nil {
+		sample_report_bad(p, rec_no, err, span, line_no - 1, ignoring = always_skip || p.o.skip_bad, seq = always_skip || p.seq_out)
+		if always_skip || p.o.skip_bad {
+			return true, false
+		}
+		return false, true
+	}
+	if !sample_admit_raw(p.r, .Raw_Record, line_no, p.fidx, "<stdin>", p.sp, span, nil, p.ro, p.stderr_w) {
+		return false, true
+	}
+	return true, false
+}
+
+// Streaming O(k)-memory stdin sampler for `-R`, NDJSON, DSV rows, RFC 7464 `--seq`, and
+// top-level JSON values. Stdin is consumed record-by-record into the reservoir instead of
+// draining whole; for `.Json_Values` a probed non-JSON format hands the drained bytes back
+// via `fallback_view` (`handled = false, ok = true`).
+@(private = "file")
+sample_scan_piped_stdin :: proc(
+	p: ^Sample_Pipe_Ctx,
+	mode: Sample_Pipe_Mode,
+	fallback_view: ^Input_View,
+) -> (handled: bool, ok: bool, data_err: bool) {
+	bs, bok, oerr := sample_open_stdin_stream(p.o, p.sp, mode != .Raw_Lines, p.osink, p.stderr_w, p.alloc)
+	if !bok {
+		return true, false, oerr
+	}
+	defer byte_stream_close(&bs)
+
+	buf := make([dynamic]u8, 0, 256 if (mode == .Raw_Lines || mode == .Ndjson) else 1024, p.alloc)
+	defer delete(buf)
 	rec_no := i64(0)
-	kind := Sample_Slot_Kind.Raw_Line if is_raw else .Raw_Record
 
-	for {
-		clear(&line_buf)
-		got_line := false
+	switch mode {
+	case .Raw_Lines, .Ndjson:
+		line_no := i64(1)
 		for {
-			rem := byte_stream_unread(&bs)
-			if len(rem) == 0 {
-				if bs.eof { break }
-				if !byte_stream_fill(&bs) { break }
-				rem = byte_stream_unread(&bs)
-				if len(rem) == 0 { break }
+			line: []u8
+			has, _, rerr := byte_stream_next_delim_span(&bs, '\n', &line, &buf, false)
+			if rok, derr := sample_check_read_err(&bs, rerr, p.stderr_w); !rok {
+				return true, false, derr
 			}
-			got_line = true
-			if nl := bytes.index_byte(rem, '\n'); nl >= 0 {
-				if _, aerr := append(&line_buf, ..rem[:nl]); aerr != nil {
-					fmt.wprintln(stderr_w, "stury: error: out of memory")
+			if !has { break }
+			if mode == .Raw_Lines {
+				line = strip_trailing_cr(line)
+				out_stream_note_input(p.osink, u64(len(line)))
+				if !sample_admit_raw(p.r, .Raw_Line, line_no, p.fidx, "<stdin>", p.sp, line, nil, p.ro, p.stderr_w) {
 					return true, false, true
 				}
-				byte_stream_consume(&bs, nl + 1)
-				break
+			} else if !is_ascii_blank(line) {
+				rec_no += 1
+				out_stream_note_input(p.osink, u64(len(line)))
+				if jok, jderr := sample_piped_json_record(p, line, line_no, rec_no); !jok {
+					return true, false, jderr
+				}
 			}
-			if _, aerr := append(&line_buf, ..rem); aerr != nil {
-				fmt.wprintln(stderr_w, "stury: error: out of memory")
-				return true, false, true
-			}
-			byte_stream_consume(&bs, len(rem))
+			line_no += 1
 		}
-		if !got_line {
-			break
-		}
-		line := line_buf[:]
-		if is_raw {
-			line = strip_trailing_cr(line)
-		} else if is_ndjson {
-			if is_ascii_blank(line) {
-				line_no += 1
-				continue
+
+	case .Dsv:
+		fe, _ := engine.entry_of_spec(p.sp)
+		is_csv := fe.id == .Csv
+		comb_buf := make([dynamic]u8, 0, 1024, p.alloc)
+		defer delete(comb_buf)
+		hdr: []u8
+		defer if len(hdr) > 0 { delete(hdr, p.alloc) }
+		need_hdr := !p.o.dsv_in.no_header
+		lines_before := i64(0)
+		for {
+			has, start_line, rerr := byte_stream_next_dsv_row(&bs, is_csv, &buf, &lines_before)
+			if rok, derr := sample_check_read_err(&bs, rerr, p.stderr_w); !rok {
+				return true, false, derr
 			}
-			rec_no += 1
-			err: tape.Error
-			if has_utf8_bom(line) {
-				err = tape.Fault{at = 0, kind = .Bad_Char}
-			} else if ro.dups == .Refuse {
-				doc, berr := engine.build(line, sp, ro, alloc)
-				err = berr
-				if berr == nil { tape.destroy_document(&doc) }
-			} else {
-				err = engine.validate(line, sp, ro, alloc)
-			}
-			if err != nil {
-				_ = out_stream_flush(osink)
-				_ = print_tape_error(stderr_w, "<stdin>", err, line, sp, ignoring = o.skip_bad, line_offset = line_no - 1)
-				if qw != nil && qw.active {
-					_ = quarantine_write_bad(qw, rec_no, "<stdin>", err, line, sp, alloc, line_offset = line_no - 1)
-				}
-				if inband_stream_errors(o) {
-					_ = stream_error_write_bad(osink, rec_no, "<stdin>", err, line, sp, alloc, redact = len(o.redact_paths) > 0, seq = seq_out, line_offset = line_no - 1)
-				}
-				if o.skip_bad {
-					if skipped_bad != nil { skipped_bad^ += 1 }
-					line_no += 1
-					continue
-				}
-				return true, false, true
-			}
-		} else if is_dsv {
-			line = strip_trailing_cr(line)
-			if len(line) == 0 {
-				line_no += 1
-				continue
-			}
+			if !has { break }
+			out_stream_note_input(p.osink, u64(len(buf)))
+			if len(bytes.trim_space(buf[:])) == 0 { continue }
+			if p.o.dsv_in.comment != 0 && len(buf) > 0 && buf[0] == p.o.dsv_in.comment { continue }
 			if need_hdr {
-				hc, herr := slice.clone(line, alloc)
+				if p.ro.dups == .Refuse {
+					if hdoc, hberr := engine.build(buf[:], p.sp, p.ro, p.alloc); hberr != nil {
+						_ = out_stream_flush(p.osink)
+						_ = print_tape_error(p.stderr_w, "<stdin>", hberr, buf[:], p.sp, line_offset = start_line)
+						return true, false, true
+					} else {
+						tape.destroy_document(&hdoc)
+					}
+				}
+				hc, herr := slice.clone(buf[:], p.alloc)
 				if herr != nil {
-					fmt.wprintln(stderr_w, "stury: error: out of memory")
+					fmt.wprintln(p.stderr_w, "stury: error: out of memory")
 					return true, false, true
 				}
 				hdr = hc
 				need_hdr = false
-				line_no += 1
 				continue
 			}
-		}
-		take, slot, seq, rdok := reservoir_decide(r)
-		if !rdok {
-			fmt.wprintln(stderr_w, "stury: error: out of memory")
-			return true, false, true
-		}
-		if take {
-			if !reservoir_put_raw(r, slot, kind, seq, line_no, 0, "<stdin>", sp, line, hdr, ro, nil, .Auto) {
-				fmt.wprintln(stderr_w, "stury: error: out of memory")
+			rec_no += 1
+			clear(&comb_buf)
+			if len(hdr) > 0 {
+				if _, aerr := append(&comb_buf, ..hdr); aerr != nil {
+					fmt.wprintln(p.stderr_w, "stury: error: out of memory")
+					return true, false, true
+				}
+			}
+			if _, aerr := append(&comb_buf, ..buf[:]); aerr != nil {
+				fmt.wprintln(p.stderr_w, "stury: error: out of memory")
+				return true, false, true
+			}
+			doc, berr := engine.build(comb_buf[:], p.sp, p.ro, p.alloc)
+			if berr != nil {
+				adj_err, in_row := adjust_dsv_hdr_err(berr, u64(len(hdr)))
+				sample_report_bad(p, rec_no, adj_err, buf[:], start_line, ignoring = false, seq = false, err_src = buf[:] if in_row else hdr, err_line_offset_override = start_line if in_row else i64(0))
+				if p.o.skip_bad { continue }
+				return true, false, true
+			}
+			tape.destroy_document(&doc)
+			if !sample_admit_raw(p.r, .Raw_Record, start_line + 1, p.fidx, "<stdin>", p.sp, buf[:], hdr, p.ro, p.stderr_w) {
 				return true, false, true
 			}
 		}
-		line_no += 1
+
+	case .Seq:
+		seen_first := false
+		cur_line := i64(1)
+		for {
+			span: []u8
+			has, had_delim, rerr := byte_stream_next_delim_span(&bs, 0x1e, &span, &buf, false)
+			if rok, derr := sample_check_read_err(&bs, rerr, p.stderr_w); !rok {
+				return true, false, derr
+			}
+			if !has { break }
+			out_stream_note_input(p.osink, u64(len(span)))
+			if !seen_first {
+				seen_first = true
+				if !had_delim && !p.o.skip_bad {
+					_ = out_stream_flush(p.osink)
+					_ = report_seq_missing_rs(p.stderr_w, "<stdin>")
+					return true, false, false
+				}
+			}
+			line_no := cur_line
+			cur_line += count_newlines(span)
+			if len(bytes.trim_space(span)) == 0 { continue }
+			rec_no += 1
+			if seq_is_cut_number(span, p.sp, p.ro, p.alloc) {
+				f := tape.Fault{at = u64(len(span)), kind = .Bad_Number}
+				sample_report_bad(p, rec_no, f, span, line_no - 1, ignoring = true, seq = true, located_msg = "Number in a text sequence has no whitespace after it", located_off = u64(len(span)))
+				continue
+			}
+			if jok, jderr := sample_piped_json_record(p, span, line_no, rec_no, always_skip = true); !jok {
+				return true, false, jderr
+			}
+		}
+
+	case .Json_Values:
+		if !file_spec_is_explicit(p.o, "-", p.alloc) {
+			pe, _, was_probed, perr := byte_stream_probe_format(&bs, p.alloc)
+			if rok, derr := sample_check_read_err(&bs, perr, p.stderr_w); !rok {
+				return true, false, derr
+			}
+			if was_probed && pe.id != .Json {
+				data, dok2, derr2 := byte_stream_take_drained(&bs, "<stdin>", p.o.budget.memory, p.stderr_w, p.alloc)
+				if !dok2 {
+					return true, false, derr2
+				}
+				fallback_view^ = {
+					data       = data,
+					backing    = .Heap,
+					alloc      = p.alloc,
+					transcoded = bs.transcoded,
+				}
+				return false, true, false
+			}
+		}
+
+		pending: []u8
+		defer if len(pending) > 0 { delete(pending, p.alloc) }
+		pending_line := i64(0)
+		have_pending := false
+		lines_before, col_before := i64(0), i64(0)
+		seen_any := false
+		for {
+			span: []u8
+			start_line := i64(0)
+			own_span := false
+			if have_pending {
+				have_pending, span, pending, start_line, own_span = false, pending, nil, pending_line, true
+			} else {
+				has, sl, _, rerr := byte_stream_next_json_value(&bs, &buf, &lines_before, &col_before)
+				if rok, derr := sample_check_read_err(&bs, rerr, p.stderr_w); !rok {
+					return true, false, derr
+				}
+				if !has { break }
+				span, start_line = buf[:], sl
+			}
+			defer if own_span { delete(span, p.alloc) }
+			out_stream_note_input(p.osink, u64(len(span)))
+
+			if !seen_any {
+				seen_any = true
+				if len(span) > 0 && span[0] == '[' {
+					// Peek the next value: a lone array samples its elements (single-doc
+					// semantics); further values make this a framed record instead. Clone
+					// first: the peek reuses `buf`, which `span` currently aliases.
+					fc, fcerr := slice.clone(span, p.alloc)
+					if fcerr != nil {
+						fmt.wprintln(p.stderr_w, "stury: error: out of memory")
+						return true, false, true
+					}
+					span, own_span = fc, true
+					has2, sl2, _, rerr2 := byte_stream_next_json_value(&bs, &buf, &lines_before, &col_before)
+					if rok, derr := sample_check_read_err(&bs, rerr2, p.stderr_w); !rok {
+						return true, false, derr
+					}
+					if !has2 {
+						doc, berr := engine.build(span, p.sp, p.ro, p.alloc)
+						if berr != nil {
+							_ = print_tape_error(p.stderr_w, "<stdin>", berr, span, p.sp, line_offset = start_line)
+							return true, false, true
+						}
+						sok, doc_taken := sample_scan_document(p.r, &doc, nil, p.fidx, "<stdin>", p.sp, p.r.h)
+						if !doc_taken { tape.destroy_document(&doc) }
+						if !sok {
+							fmt.wprintln(p.stderr_w, "stury: error: out of memory")
+							return true, false, true
+						}
+						break
+					}
+					pc, pcerr := slice.clone(buf[:], p.alloc)
+					if pcerr != nil {
+						fmt.wprintln(p.stderr_w, "stury: error: out of memory")
+						return true, false, true
+					}
+					pending, pending_line, have_pending = pc, sl2, true
+				}
+			}
+
+			rec_no += 1
+			if jok, jderr := sample_piped_json_record(p, span, start_line + 1, rec_no); !jok {
+				return true, false, jderr
+			}
+		}
 	}
-	if bs.budget_exceeded {
-		fmt.wprintln(stderr_w, "stury: budget exceeded (<stdin>): input exceeds memory limit (--max-memory)")
-		return true, false, true
-	}
+
 	if bs.err != nil {
-		fmt.wprintf(stderr_w, "stury: error: reading stdin: %s\n", format_os_error(bs.err))
+		fmt.wprintf(p.stderr_w, "stury: error: reading stdin: %s\n", format_os_error(bs.err))
 		return true, false, false
 	}
 	return true, true, false
@@ -568,56 +758,30 @@ sample_scan_framed_records :: proc(
 		}
 		rec_no += 1
 		if nerr != nil {
-			if osink != nil { _ = out_stream_flush(osink) }
-			_ = print_tape_error(stderr_w, disp, nerr, data, sp, ignoring = eff_skip)
-			if qw != nil && qw.active {
-				_ = quarantine_write_bad(qw, rec_no, disp, nerr, rec, sp, alloc, data)
-			}
-			if inband_stream_errors(o) {
-				_ = stream_error_write_bad(osink, rec_no, disp, nerr, rec, sp, alloc, redact = len(o.redact_paths) > 0, seq = seq_out, place_src = data)
-			}
+			report_stream_bad_record(o, osink, qw, stderr_w, disp, rec_no, nerr, rec, sp, alloc, ignoring = eff_skip, seq_out = seq_out, place_src = data, err_src = data)
 			if skip_bad {
 				if skipped_bad != nil { skipped_bad^ += 1 }
 				continue
 			}
-			if fr == .Seq {
-				continue
-			}
+			if fr == .Seq { continue }
 			return false, true
 		}
 		if ro.dups == .Refuse && !is_tabular {
 			if doc, berr := engine.build(rec, sp, ro, alloc); berr != nil {
-				if osink != nil { _ = out_stream_flush(osink) }
-				_ = print_tape_error(stderr_w, disp, berr, rec, sp, ignoring = eff_skip, place_src = data, place_off = rinfo.lo)
-				if qw != nil && qw.active {
-					_ = quarantine_write_bad(qw, rec_no, disp, berr, rec, sp, alloc, data, rinfo.lo)
-				}
-				if inband_stream_errors(o) {
-					_ = stream_error_write_bad(osink, rec_no, disp, berr, rec, sp, alloc, redact = len(o.redact_paths) > 0, seq = seq_out, place_src = data, place_off = rinfo.lo)
-				}
+				report_stream_bad_record(o, osink, qw, stderr_w, disp, rec_no, berr, rec, sp, alloc, ignoring = eff_skip, seq_out = seq_out, place_src = data, place_off = rinfo.lo)
 				if skip_bad {
 					if skipped_bad != nil { skipped_bad^ += 1 }
 					continue
 				}
-				if fr == .Seq {
-					continue
-				}
+				if fr == .Seq { continue }
 				return false, true
 			} else {
 				tape.destroy_document(&doc)
 			}
 		}
 		line_no := compute_input_line_number(data, rinfo.hi, file_last_nl, &scan_pos, &scan_nl)
-		take, slot, seq, dok := reservoir_decide(r)
-		if !dok {
-			fmt.wprintln(stderr_w, "stury: error: out of memory")
+		if !sample_admit_raw(r, .Raw_Record, line_no, fidx, disp, sp, rec, hdr, ro, stderr_w, xml_desc, xml_arr) {
 			return false, true
-		}
-		if take {
-			if !reservoir_put_raw(r, slot, .Raw_Record, seq, line_no, fidx, disp, sp, rec, hdr, ro, xml_desc, xml_arr) {
-				fmt.wprintln(stderr_w, "stury: error: out of memory")
-				return false, true
-			}
 		}
 	}
 	if rl.tail_err != nil {
@@ -639,19 +803,19 @@ sample_ensure_owned_doc :: proc(
 	if dv.kind != .Absent {
 		return true
 	}
+	if view != nil && view.backing == .Heap && view.alloc == doc.allocator && tape.adopt_src(doc, view.data) {
+		view.backing = .Borrowed
+		view.data = nil
+	} else {
+		tape.clear_borrowed_archive(doc)
+	}
 	if .Owns_Src not_in doc.flags && len(doc.src) > 0 {
-		if view != nil && view.backing == .Heap && raw_data(doc.src) == raw_data(view.data) && len(doc.src) == len(view.data) && view.alloc == doc.allocator {
-			doc.flags += {.Owns_Src}
-			view.backing = .Borrowed
-			view.data = nil
-		} else {
-			cloned, cerr := slice.clone(doc.src, doc.allocator)
-			if cerr != nil {
-				return false
-			}
-			doc.src = cloned
-			doc.flags += {.Owns_Src}
+		cloned, cerr := slice.clone(doc.src, doc.allocator)
+		if cerr != nil {
+			return false
 		}
+		doc.src = cloned
+		doc.flags += {.Owns_Src}
 	}
 	v, st := query.document_value(h, doc^, owned = true)
 	if st != .Ok {
@@ -796,22 +960,24 @@ build_slot_value :: proc(
 
 		// Transfer `src` ownership to `doc` when borrowed so `dv` stays an owned `.Node`
 		// (preserving format provenance for non-finite guards without deep-copy detachment).
-		if .Owns_Src not_in doc.flags && len(src) > 0 && raw_data(doc.src) == raw_data(src) && len(doc.src) == len(src) {
-			doc.flags += {.Owns_Src}
+		if tape.adopt_src(&doc, src) {
 			if len(joined) > 0 {
 				joined = nil
 			} else {
 				slot.raw = nil
 			}
-		} else if .Owns_Src not_in doc.flags && len(doc.src) > 0 {
-			cloned, cerr := slice.clone(doc.src, doc.allocator)
-			if cerr != nil {
-				tape.destroy_document(&doc)
-				fmt.wprintln(stderr_w, "stury: error: out of memory")
-				return query.ABSENT, false
+		} else {
+			tape.clear_borrowed_archive(&doc, src)
+			if .Owns_Src not_in doc.flags && len(doc.src) > 0 {
+				cloned, cerr := slice.clone(doc.src, doc.allocator)
+				if cerr != nil {
+					tape.destroy_document(&doc)
+					fmt.wprintln(stderr_w, "stury: error: out of memory")
+					return query.ABSENT, false
+				}
+				doc.src = cloned
+				doc.flags += {.Owns_Src}
 			}
-			doc.src = cloned
-			doc.flags += {.Owns_Src}
 		}
 		is_arr := len(doc.nodes) > 0 && doc.nodes[tape.ROOT].kind == .Array
 		dv, dst := query.document_value(h, doc, owned = true)
@@ -896,28 +1062,70 @@ run_sampled_query :: proc(
 		sp, fr := detect_file_spec(&file_o, p, alloc)
 		fe, _ := engine.entry_of_spec(sp)
 
-		// O(k)-memory streaming path for piped stdin on line-framed inputs (`-R`, NDJSON).
-		if p == "-" && stdin_override == nil && !stdin_is_regular(alloc) && (o.raw_input || (fe.id == .Json && fr == .Lines)) {
-			if want_csv_hint && !csv_hint_emitted^ {
-				maybe_emit_csv_infer_hint(&file_o, sp, true, csv_hint_emitted, stderr_w)
-			}
-			ro := read_opts_of(&file_o, sp, nil)
-			if handled, sok, derr := sample_scan_piped_lines(&resv, &file_o, sp, o.raw_input, fe.id == .Json && fr == .Lines, false, false, cfg.seq, ro, qw, &skipped_bad, osink, stderr_w, alloc); handled {
-				if !sok {
-					return EXIT_RUNTIME if derr else EXIT_USAGE
+		// O(k)-memory streaming path for stdin (pipe or redirected file) on record-framed
+		// inputs (`-R`, NDJSON, DSV rows, `--seq`, top-level JSON values): stdin is consumed
+		// record-by-record into the reservoir and never drained whole. Single-document
+		// formats (TOML/XML/HTML, JSON arrays) keep the build-based path below.
+		v: Input_View
+		has_preloaded := false
+		if p == "-" && stdin_override == nil {
+			mode: Sample_Pipe_Mode
+			use_pipe := true
+			if o.raw_input {
+				mode = .Raw_Lines
+			} else if fe.id == .Json && fr == .Lines {
+				mode = .Ndjson
+			} else if fe.tabular && fr == .Lines {
+				if want_csv_hint && !csv_hint_emitted^ {
+					maybe_emit_csv_infer_hint(&file_o, sp, true, csv_hint_emitted, stderr_w)
 				}
-				continue
+				mode = .Dsv
+			} else if fr == .Seq {
+				mode = .Seq
+			} else if fe.id == .Json && fr == .Single {
+				mode = .Json_Values
+			} else {
+				use_pipe = false
+			}
+			if use_pipe {
+				pctx := Sample_Pipe_Ctx{
+					r           = &resv,
+					o           = &file_o,
+					sp          = engine.spec_of_id(.Json) if mode == .Json_Values else sp,
+					ro          = read_opts_of(&file_o, sp, nil),
+					fidx        = fidx,
+					seq_out     = cfg.seq,
+					qw          = qw,
+					skipped_bad = &skipped_bad,
+					osink       = osink,
+					stderr_w    = stderr_w,
+					alloc       = alloc,
+				}
+				handled, sok, derr := sample_scan_piped_stdin(&pctx, mode, &v)
+				if handled {
+					if !sok {
+						return EXIT_RUNTIME if derr else EXIT_USAGE
+					}
+					continue
+				}
+				if sok {
+					has_preloaded = true
+				}
 			}
 		}
 
-		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(fe), opts = &file_o, spec_hint = sp if explicit_spec else nil)
-		if !rok {
-			if v.data_err {
-				return EXIT_RUNTIME
+		if !has_preloaded {
+			rok: bool
+			v, rok = read_input_view(p, stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(fe), opts = &file_o, spec_hint = sp if explicit_spec else nil)
+			if !rok {
+				if v.data_err {
+					return EXIT_RUNTIME
+				}
+				has_open_err = true
+				continue
 			}
-			has_open_err = true
-			continue
 		}
+		out_stream_note_input(osink, u64(len(v.data)))
 		if !explicit_spec && !o.raw_input {
 			sp, fr, _ = resolve_input_spec(&file_o, p, v.data, alloc)
 			fe, _ = engine.entry_of_spec(sp)
@@ -927,7 +1135,7 @@ run_sampled_query :: proc(
 		}
 
 		if o.raw_input {
-			ok := sample_scan_lines(&resv, v.data, .Raw_Line, false, false, nil, 1, fidx, disp, sp, {})
+			ok := sample_scan_lines(&resv, v.data, fidx, disp, sp)
 			input_view_release(&v)
 			if !ok {
 				fmt.wprintln(stderr_w, "stury: error: out of memory")
@@ -995,8 +1203,9 @@ run_sampled_query :: proc(
 			}
 		}
 		if wdf := watch_facts_for(&file_o, cfg, sp, aux_set_source_facts(sh)); wdf != {} {
-			if doc_dr := doc.present - cfg.target_facts; (doc_dr & wdf) != {} {
-				maybe_write_dropped_facts(&file_o, nil, stderr_w, disp, doc_dr)
+			if doc_dr := doc_subtree_dropped_facts(&doc, tape.ROOT, cfg.target_facts); (doc_dr & wdf) != {} {
+				to_sp: engine.Spec = cfg.to_spec if file_o.has_to else nil
+				maybe_write_dropped_facts(&file_o, nil, stderr_w, disp, doc_dr, to_sp)
 			}
 		}
 		sok, doc_taken := sample_scan_document(&resv, &doc, &v, fidx, disp, sp, &worker.h)

@@ -1469,3 +1469,130 @@ serve_default_safety_ceilings :: proc(t: ^testing.T) {
 	)
 	testing.expect_value(t, code, 0)
 }
+
+@(test)
+serve_query_output_amplification_cap :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+	sock_path, tmp_owned := make_test_sock_path(t, dir)
+	defer {
+		if tmp_owned {
+			cstr, _ := strings.clone_to_cstring(sock_path)
+			_ = posix.unlink(cstr)
+			delete(cstr)
+		}
+		delete(sock_path)
+	}
+
+	code := run_serve_live(t, {"serve", "--socket", sock_path}, sock_path, dir, proc(ctx: ^Serve_Driver_Ctx) {
+		fd := unix_connect(ctx.sock_path)
+		if fd < 0 { serve_fail(ctx, "connect failed"); return }
+		defer posix.close(fd)
+		rbuf := make([dynamic]u8, ctx.alloc)
+		defer delete(rbuf)
+
+		// 1. Normal output succeeds.
+		r1, ok1 := sock_rpc(fd, &rbuf, `{"id":1,"op":"query","lang":"jq","filter":".a","data":{"a":1}}`, ctx.alloc)
+		defer delete(r1, ctx.alloc)
+		if !ok1 || !strings.contains(r1, `"ok":true`) || !strings.contains(r1, `"results":[1]`) {
+			serve_fail(ctx, fmt.aprintf("normal query failed: %s", r1, allocator = ctx.alloc)); return
+		}
+
+		// 2. Moderate streaming still succeeds (items + done terminator).
+		if !sock_send_all(fd, transmute([]u8)string(`{"id":"s1","op":"query","lang":"jq","filter":".[]","data":[10,20,30],"stream":true}` + "\n")) {
+			serve_fail(ctx, "send stream failed"); return
+		}
+		for want in ([?]string{
+			`{"id":"s1","event":"item","value":10}`,
+			`{"id":"s1","event":"item","value":20}`,
+			`{"id":"s1","event":"item","value":30}`,
+		}) {
+			line, okl := sock_read_line(fd, &rbuf, 4000, ctx.alloc); defer delete(line, ctx.alloc)
+			if !okl || line != want {
+				serve_fail(ctx, fmt.aprintf("bad stream item: %q want %q", line, want, allocator = ctx.alloc)); return
+			}
+		}
+		done, okd := sock_read_line(fd, &rbuf, 4000, ctx.alloc); defer delete(done, ctx.alloc)
+		if !okd || !strings.contains(done, `"ok":true,"done":true,"count":3`) {
+			serve_fail(ctx, fmt.aprintf("bad stream done: %s", done, allocator = ctx.alloc)); return
+		}
+
+		// 3. Legitimate large output from a large input is not rejected: the cap
+		// scales with input bytes (100x), so echoing a ~600 KiB array succeeds.
+		{
+			sb := strings.builder_make(0, 700000, ctx.alloc)
+			defer strings.builder_destroy(&sb)
+			strings.write_string(&sb, `{"id":3,"op":"query","lang":"jq","filter":".","data":[`)
+			for i in 0 ..< 100000 {
+				if i > 0 { strings.write_byte(&sb, ',') }
+				fmt.sbprintf(&sb, "%d", i)
+			}
+			strings.write_string(&sb, `]}`)
+			resp, ok3 := sock_rpc(fd, &rbuf, strings.to_string(sb), ctx.alloc)
+			defer delete(resp, ctx.alloc)
+			if !ok3 || !strings.contains(resp, `"ok":true`) || !strings.contains(resp, `99999]`) {
+				serve_fail(ctx, fmt.aprintf("large-input echo failed: %.200s", resp, allocator = ctx.alloc)); return
+			}
+		}
+
+		// 4. Amplification: a 70 MB string generated from `null` input exceeds the
+		// default 64 MiB floor and returns only the BUDGET_EXCEEDED envelope.
+		r4, ok4 := sock_rpc(fd, &rbuf, `{"id":4,"op":"query","lang":"jq","filter":"\"x\" * 70000000","data":null}`, ctx.alloc)
+		defer delete(r4, ctx.alloc)
+		if !ok4 || !strings.contains(r4, `"code":"BUDGET_EXCEEDED"`) || !strings.contains(r4, "amplification limit") || strings.contains(r4, `"ok":true`) {
+			serve_fail(ctx, fmt.aprintf("amplification case failed: %.200s", r4, allocator = ctx.alloc)); return
+		}
+
+		// 5. Streaming + `--max-memory` interaction: per-request max_memory of
+		// 4 MiB lowers the floor, cumulative streamed output past 4 MiB stops
+		// emission with a BUDGET_EXCEEDED envelope (no success terminator).
+		if !sock_send_all(fd, transmute([]u8)string(`{"id":"s5","op":"query","lang":"jq","filter":"range(100000) | \"x\" * 1000","data":null,"stream":true,"budget":{"max_memory":4194304}}` + "\n")) {
+			serve_fail(ctx, "send streaming cap failed"); return
+		}
+		saw_budget := false
+		for n := 0; n < 100000; n += 1 {
+			line, okl := sock_read_line(fd, &rbuf, 20000, ctx.alloc)
+			if !okl {
+				break
+			}
+			is_budget := strings.contains(line, `"code":"BUDGET_EXCEEDED"`) && strings.contains(line, "--max-memory")
+			is_done_ok := strings.contains(line, `"done":true`)
+			delete(line, ctx.alloc)
+			if is_done_ok {
+				serve_fail(ctx, "streaming cap unexpectedly succeeded"); return
+			}
+			if is_budget {
+				saw_budget = true
+				break
+			}
+		}
+		if !saw_budget {
+			serve_fail(ctx, "streaming cap never returned BUDGET_EXCEEDED"); return
+		}
+
+		// 6. `"dups": "all"` is rejected on `op: "query"` with `INVALID_REQUEST`.
+		r_dups, ok_dups := sock_rpc(fd, &rbuf, `{"id":55,"op":"query","lang":"jq","filter":".","dups":"all","data":{"a":1}}`, ctx.alloc)
+		defer delete(r_dups, ctx.alloc)
+		if !ok_dups || !strings.contains(r_dups, `"code":"INVALID_REQUEST"`) {
+			serve_fail(ctx, fmt.aprintf("dups=all not rejected: %s", r_dups, allocator = ctx.alloc)); return
+		}
+
+		// 7. Non-JSON output (`to: "yaml"`) enforces streaming output cap during rendering
+		// (both buffered and `stream: true`) via the capped writer.
+		r_yaml_cap, ok_yc := sock_rpc(fd, &rbuf, `{"id":56,"op":"query","lang":"jq","filter":"\"x\" * 100000","to":"yaml","data":null,"budget":{"max_memory":32768}}`, ctx.alloc)
+		defer delete(r_yaml_cap, ctx.alloc)
+		if !ok_yc || !strings.contains(r_yaml_cap, `"code":"BUDGET_EXCEEDED"`) {
+			serve_fail(ctx, fmt.aprintf("non-json buffered cap failed: %.200s", r_yaml_cap, allocator = ctx.alloc)); return
+		}
+
+		// 8. Connection/server stays healthy afterwards.
+		r6, ok6 := sock_rpc(fd, &rbuf, `{"id":6,"op":"query","lang":"jq","filter":".a + 1","data":{"a":41}}`, ctx.alloc)
+		defer delete(r6, ctx.alloc)
+		if !ok6 || !strings.contains(r6, `"results":[42]`) {
+			serve_fail(ctx, fmt.aprintf("post-cap query failed: %s", r6, allocator = ctx.alloc)); return
+		}
+
+		cli.serve_request_stop()
+	})
+	testing.expect_value(t, code, 0)
+}

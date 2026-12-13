@@ -102,6 +102,45 @@ full_dates_follow_rfc_3339 :: proc(t: ^testing.T) {
 	expect_pred(t, spell.is_full_date, good, bad)
 }
 
+// XSD dates allow any year length, negative years, and time/timezone suffixes, but leap days still follow
+// the proleptic Gregorian rule (including the 100/400 century exceptions).
+@(test)
+xsd_calendar_dates_follow_gregorian_leap_years :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	good := []string{
+		"2024-02-29",
+		"2000-02-29",
+		"0000-02-29",
+		"-0004-02-29",
+		"2024-02-29Z",
+		"2024-02-29+14:00",
+		"2024-02-29T23:59:59Z",
+		"2024-12-31T00:00:00-14:00",
+		"12024-02-29",
+		"2026-01-31",
+	}
+	bad := []string{
+		"",
+		"-",
+		"2025-02-29",
+		"1900-02-29",
+		"2100-02-29",
+		"12025-02-29",
+		"2026-04-31",
+		"2026-06-31",
+		"2026-13-01",
+		"2026-00-10",
+		"2026-01-00",
+		"2026-01-32",
+		"202-02-29",
+		"2024-2-29",
+		"2024-02-2",
+		"2024/02/29",
+		"x2024-02-29",
+	}
+	expect_pred(t, spell.is_xsd_calendar_date, good, bad)
+}
+
 // `date_time_nsec` converts UTC offsets, sub-nanosecond truncation, leap seconds, and >64-byte space-separated inputs.
 @(test)
 date_time_nsec_converts_valid_instants :: proc(t: ^testing.T) {

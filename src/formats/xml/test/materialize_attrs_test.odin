@@ -1,7 +1,10 @@
 package xml_tests
 
+import "core:fmt"
 import "core:mem"
+import "core:strings"
 import "core:testing"
+import "stury:formats/dsv"
 import "stury:formats/json"
 import "stury:formats/xml"
 import "stury:lib/core/tape"
@@ -58,6 +61,27 @@ materialize_attrs_xml_shapes_comments_and_oom :: proc(t: ^testing.T) {
 		testing.expect_value(t, string(out), `{"r":{"@a":"1","#text":"hi"}}`)
 	}
 
+	// Regression: an element carrying many attributes must materialize cleanly. `push_str`
+	// used to call `grow_for` unconditionally per attribute piece, and `grow_for` doubles
+	// capacity on every call, so `new_src` capacity exploded exponentially (~19 attributes
+	// were enough to demand a multi-GiB reservation and fail with Out_Of_Memory).
+	{
+		sb := strings.builder_make(); defer strings.builder_destroy(&sb)
+		strings.write_string(&sb, "<r")
+		for j in 0 ..< 100 {
+			fmt.sbprintf(&sb, " a%d=\"v%d\"", j, j)
+		}
+		strings.write_string(&sb, ">text</r>")
+		doc, berr := xml.build(transmute([]u8)strings.to_string(sb))
+		testing.expect_value(t, berr, tape.Error(nil))
+		defer xml.destroy(&doc)
+		testing.expect_value(t, write.materialize_attrs(&doc), tape.Error(nil))
+		out, _, werr := json.write(&doc, .Json)
+		testing.expect_value(t, werr, json.Write_Error(nil))
+		defer delete(out)
+		testing.expect(t, strings.contains(string(out), `"@a0":"v0"`) && strings.contains(string(out), `"@a99":"v99"`) && strings.contains(string(out), `"#text":"text"`), string(out))
+	}
+
 	// OOM under `mem.nil_allocator()` leaves `doc` untouched with zero leaks.
 	{
 		src := `<r a="1"><c>hi</c></r>`
@@ -72,5 +96,66 @@ materialize_attrs_xml_shapes_comments_and_oom :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(doc.nodes), orig_nodes)
 		testing.expect_value(t, len(doc.facts), orig_facts)
 		testing.expect(t, .Attribute in doc.present)
+	}
+}
+
+@(test)
+xml_write_at_attr_guards_ns_and_facts :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Non-dematerialized `@` members must be refused (no stack underflow, no silent data loss).
+	for bad in ([?]string{
+		`{"@a":{"x":1}}`,
+		`{"@a":"1"}`,
+		`{"r":{"@":{"x":1}}}`,
+		`{"r":{"@":"1"}}`,
+		`{"r":{"@xmlns:p":""}}`,
+		`{"r":{"@xmlns:p":null}}`,
+	}) {
+		jdoc, jerr := json.build(transmute([]u8)bad)
+		testing.expectf(t, jerr == nil, "build %q: %v", bad, jerr)
+		defer json.destroy(&jdoc)
+		out, _, werr := xml.write(&jdoc)
+		defer delete(out)
+		r, is_ref := werr.(xml.Refused)
+		testing.expectf(t, is_ref && r.why == .No_Spelling, "%q: got err=%v out=%q", bad, werr, string(out))
+	}
+
+	// 2. Tabular CSV column starting with `@` is not dematerialized and must be refused.
+	{
+		cdoc, cerr := dsv.build(transmute([]u8)string("@a,b\n1,2\n"), .Csv)
+		testing.expect_value(t, cerr, tape.Error(nil))
+		defer dsv.destroy(&cdoc)
+		out, _, werr := xml.write(&cdoc, .Xml, {format = tape.Xml_Options{root = "rows"}})
+		defer delete(out)
+		r, is_ref := werr.(xml.Refused)
+		testing.expectf(t, is_ref && r.why == .No_Spelling, "csv @a: got err=%v out=%q", werr, string(out))
+	}
+
+	// 3. Comments attached to a dematerialized `@attr` member are reported in `dropped`.
+	{
+		jdoc, jerr := json.build(transmute([]u8)string(`{"r":{/* attr note */ "@a":"1","b":"2"}}`), .Jsonc)
+		testing.expect_value(t, jerr, tape.Error(nil))
+		defer json.destroy(&jdoc)
+		out, dropped, werr := xml.write(&jdoc)
+		defer delete(out)
+		testing.expect_value(t, werr, xml.Write_Error(nil))
+		testing.expect_value(t, string(out), `<r a="1"><b>2</b></r>`)
+		testing.expect(t, .Comment in dropped, "comment on dematerialized @attr must be recorded in dropped")
+	}
+
+	// 4. Materialized XML documents with `@xmlns:p` + `@p:a` re-bind prefixes even with `s.xml == true`.
+	{
+		src := `<r xmlns:p="urn:x" p:a="1"><p:c p:b="2">hi</p:c></r>`
+		xdoc, xerr := xml.build(transmute([]u8)src)
+		testing.expect_value(t, xerr, tape.Error(nil))
+		defer xml.destroy(&xdoc)
+		testing.expect_value(t, write.materialize_attrs(&xdoc), tape.Error(nil))
+		out, dropped, werr := xml.write(&xdoc)
+		defer delete(out)
+		testing.expect_value(t, werr, xml.Write_Error(nil))
+		testing.expect_value(t, dropped, tape.Facts{})
+		testing.expect_value(t, string(out), src)
+		testing.expect_value(t, xml.validate(out), tape.Error(nil))
 	}
 }

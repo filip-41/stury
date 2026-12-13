@@ -71,7 +71,7 @@ scalar_check_string :: proc(e: ^Scalar_Env, rule_idx: i32, s: string, at: u64) -
 scalar_check_number :: proc(e: ^Scalar_Env, rule_idx: i32, text: string, small: Maybe(i64), at: u64) -> bool {
 	if rule_idx <= 0 { return true }
 	leaf := &e.plan.leaves[rule_idx - 1]
-	if v, is_small := small.?; is_small && leaf.fast {
+	if v, is_small := small.?; is_small && .Fast in leaf.flags {
 		if (!leaf.minimum.set || (v > leaf.minimum.int if leaf.minimum.exclusive else v >= leaf.minimum.int)) &&
 		   (!leaf.maximum.set || (v < leaf.maximum.int if leaf.maximum.exclusive else v <= leaf.maximum.int)) {
 			return true

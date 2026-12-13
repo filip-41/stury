@@ -34,12 +34,30 @@ Out_Stream :: struct {
 	os_err:        os.Error,
 	wrote_flag:      ^bool,
 	budget_exceeded: ^i32,
+	// Query-output amplification cap (0 = unlimited; only `run_query` arms it). Mirrors the
+	// `fmt` cap: at most `max(100x input bytes, 64 MiB)` of pretty-printed output, with the
+	// 64 MiB floor lowered to `--max-memory` when that is smaller (so a small document is
+	// also bounded by the memory budget, while streaming output can still grow with input,
+	// as in `fmt`'s per-record reset). `input_bytes` grows via `out_stream_note_input` as
+	// input is consumed; `input_preloaded` is the upfront-known total (file sizes / stdin
+	// override), so the effective input is `max(input_bytes, input_preloaded)`.
+	output_limit:     u64,
+	output_mem_cap:  u64,
+	output_from_mem: bool,
+	output_exceeded: bool,
+	input_bytes:     u64,
+	input_preloaded: u64,
 	file_label:      string,
 	color_label:     bool,
 	open_line:       bool,
+	// Test injection: pretend the sink is stdout redirected to a regular
+	// file so the streaming columnar lane engages against a captured
+	// buffer. Production (`run_process`) never sets this; the real sink
+	// kind comes from `fstat(os.stdout)` in `out_stream_is_regular_file`.
+	force_regular_file: bool,
 }
 
-out_stream_init :: proc(s: ^Out_Stream, w: io.Writer, unbuffered := false, color_label := false, wrote_flag: ^bool = nil) {
+out_stream_init :: proc(s: ^Out_Stream, w: io.Writer, unbuffered := false, color_label := false, wrote_flag: ^bool = nil, force_regular_file := false) {
 	s^ = {
 		w           = w,
 		no_io_flush = (w.data == rawptr(os.stdout) || w.data == rawptr(os.stderr)),
@@ -47,7 +65,28 @@ out_stream_init :: proc(s: ^Out_Stream, w: io.Writer, unbuffered := false, color
 		unbuffered  = unbuffered,
 		wrote_flag  = wrote_flag,
 		color_label = color_label,
+		force_regular_file = force_regular_file,
 	}
+}
+
+// True when the sink is stdout redirected to a regular file, where a
+// streaming writer may leave a partial file behind on a late error.
+out_stream_is_regular_file :: proc(s: ^Out_Stream, alloc: runtime.Allocator) -> bool {
+	if s == nil {
+		return false
+	}
+	if s.force_regular_file {
+		return true
+	}
+	if !s.is_stdout {
+		return false
+	}
+	fi, ferr := os.fstat(os.stdout, alloc)
+	if ferr != nil {
+		return false
+	}
+	defer os.file_info_delete(fi, alloc)
+	return fi.type == .Regular
 }
 
 @(private = "file")
@@ -105,7 +144,107 @@ out_stream_flush :: proc(s: ^Out_Stream) -> bool {
 	return true
 }
 
+@(private)
+Cap_Writer :: struct {
+	dst:      io.Writer,
+	written:  u64,
+	limit:    u64,
+	armed:    bool,
+	exceeded: bool,
+}
+
+@(private)
+cap_writer :: proc(cw: ^Cap_Writer) -> io.Writer {
+	stream_proc :: proc(data: rawptr, mode: io.Stream_Mode, p: []u8, _: i64, _: io.Seek_From) -> (i64, io.Error) {
+		c := (^Cap_Writer)(data)
+		#partial switch mode {
+		case .Query:
+			return io.query_utility({.Write})
+		case .Write:
+			if c.exceeded || (c.armed && len(p) > 0 && u64(len(p)) > c.limit - min(c.written, c.limit)) {
+				c.exceeded = true
+				return 0, .Short_Write
+			}
+			for left := p; len(left) > 0; {
+				wrote, err := io.write(c.dst, left)
+				if err != .None { return 0, err }
+				if wrote <= 0 { return 0, .Short_Write }
+				c.written += u64(wrote)
+				left = left[wrote:]
+			}
+			return i64(len(p)), .None
+		}
+		return 0, .Empty
+	}
+	return {procedure = stream_proc, data = cw}
+}
+
+@(private)
+query_output_cap_msg :: proc "contextless" (from_mem: bool) -> string {
+	return "query output exceeds memory limit (--max-memory)" if from_mem else "query output exceeds amplification limit"
+}
+
+// The query-output limit for `input_bytes` of consumed input, analogous to `fmt_output_cap`.
+query_output_limit_for :: proc "contextless" (mem_cap, input_bytes: u64) -> (limit: u64, from_mem: bool) {
+	amp := input_bytes * FMT_AMPLIFY_FACTOR if input_bytes <= max(u64) / FMT_AMPLIFY_FACTOR else max(u64)
+	mem_floor := FMT_AMPLIFY_FLOOR
+	if mem_cap > 0 && mem_cap < mem_floor {
+		mem_floor = mem_cap
+	}
+	limit = max(amp, mem_floor)
+	from_mem = mem_cap > 0 && limit == mem_cap
+	return limit, from_mem
+}
+
+// Arms the query-output amplification cap on `s` (see `Out_Stream.output_limit`).
+out_stream_query_cap_init :: proc(s: ^Out_Stream, mem_cap, preloaded_input: u64) {
+	s.output_mem_cap = mem_cap
+	s.input_bytes = 0
+	s.input_preloaded = preloaded_input
+	s.output_limit, s.output_from_mem = query_output_limit_for(mem_cap, preloaded_input)
+}
+
+// Records `n` more bytes of query input so the output limit can grow with the input actually
+// consumed (streaming stdin, `--sample`, hook-driven `inputs`, ...). No-op when unarmed.
+out_stream_note_input :: proc(s: ^Out_Stream, n: u64) {
+	if s == nil || s.output_limit == 0 || n == 0 {
+		return
+	}
+	s.input_bytes = max(u64) if n > max(u64) - s.input_bytes else s.input_bytes + n
+	s.output_limit, s.output_from_mem = query_output_limit_for(s.output_mem_cap, max(s.input_bytes, s.input_preloaded))
+}
+
 out_stream_write_raw :: proc(s: ^Out_Stream, p: []u8) -> bool {
+	if s.failed {
+		return false
+	}
+	if s.output_limit > 0 {
+		room := s.output_limit - min(s.total_written, s.output_limit)
+		if u64(len(p)) > room {
+			// Emit only up to the limit, then fail the stream: unbounded pretty-printed
+			// output from a small input is stopped here instead of flooding stdout. Flag
+			// the exceed before the partial emit so a failed flush (e.g. a buffered
+			// sink hitting its own budget) still reports the cap, not a write error.
+			s.output_exceeded = true
+			if room > 0 {
+				if !out_stream_write_raw_inner(s, p[:int(room)]) {
+					return false
+				}
+				if !out_stream_flush(s) {
+					return false
+				}
+			}
+			s.failed = true
+			if s.io_err == .None {
+				s.io_err = .Short_Write
+			}
+			return false
+		}
+	}
+	return out_stream_write_raw_inner(s, p)
+}
+
+out_stream_write_raw_inner :: proc(s: ^Out_Stream, p: []u8) -> bool {
 	if s.failed {
 		return false
 	}
@@ -225,6 +364,15 @@ report_stdout_error :: proc(stderr_w: io.Writer, err: io.Error) -> int {
 }
 
 report_out_stream_error :: proc(osink: ^Out_Stream, stderr_w: io.Writer) -> int {
+	if osink != nil && osink.output_exceeded {
+		if !osink.reported {
+			osink.reported = true
+			if stderr_w.procedure != nil {
+				fmt.wprintf(stderr_w, "stury: budget exceeded: %s\n", query_output_cap_msg(osink.output_from_mem))
+			}
+		}
+		return EXIT_RUNTIME
+	}
 	if osink != nil && osink.budget_exceeded != nil && sync.atomic_load(osink.budget_exceeded) != 0 {
 		if !osink.reported {
 			osink.reported = true
@@ -392,7 +540,7 @@ read_opts_of :: proc(o: ^Options, sp: engine.Spec, runner: ^tape.Runner, xml_tra
 	case .Sheet:
 		so := o.sheet_in
 		so.no_header = o.dsv_in.no_header
-		if so.sheet != "" || so.no_header || so.all_sheets { ro.format = so }
+		if so.sheet != "" || so.no_header || so.all_sheets || so.header_row != 0 || so.flags != {} || so.selector != .Sheet { ro.format = so }
 	}
 	return ro
 }

@@ -23,7 +23,7 @@ sub_checker_begin :: proc(
 	at_bias: u64,
 ) {
 	_ = checker_start(sub, h.plan, src, format, {dups = h.dups, arm_errors = h.choice_mode == .All_Arms, best_match = h.choice_mode == .Best_Match, skip_formats = h.skip_formats, budget = h.budget, scratch = h.scratch}, sink, memo, h.allocator, h.scratch, h.mem_budget, ctx)
-	sub.xml_ext, sub.judge_dups, sub.in_doc_group = xml_ext, h.judge_dups, h.in_doc_group
+	sub.xml_ext, sub.judge_dups, sub.in_doc_group, sub.hash_track = xml_ext, h.judge_dups, h.in_doc_group, h.hash_track
 	sub.steps_used, sub.nodes_seen = h.steps_used, h.nodes_seen
 	sub.quiet, sub.no_factor = quiet, no_factor
 	sub.buffering_choice, sub.choice_sink_fo = h.buffering_choice, -1
@@ -603,7 +603,7 @@ check_document_node :: proc(doc: ^tape.Document, node: tape.Node_Index, plan: ^P
 	memo: hook.Expected_Memo = ---
 	ctx := context
 	_ = checker_start(&h, plan, doc.src, doc.format, opts, sink, &memo, allocator, scratch, mem_b, &ctx)
-	h.xml_ext = doc.ext
+	h.xml_ext, h.hash_track = doc.ext, true
 	verdicts := Verdict_Memo{input = doc.src}
 	defer verdict_memo_end(&verdicts, scratch)
 	verdict_memo_start(&h, &verdicts, opts.budget)

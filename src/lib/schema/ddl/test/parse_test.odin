@@ -50,7 +50,7 @@ test_dialects_and_table_selection :: proc(t: ^testing.T) {
 	testing.expect_value(t, users.meta.table_name, "users")
 	testing.expect_value(t, len(users.meta.primary_key), 1)
 	testing.expect_value(t, users.meta.primary_key[0], "user_id")
-	testing.expect_value(t, len(users.meta.unique_columns), 3)
+	testing.expect_value(t, len(users.meta.unique_columns), 2) // inline UNIQUE (email) + UNIQUE (email, status); the PK is separate
 	testing.expect_value(t, len(users.meta.foreign_keys), 1)
 	testing.expect_value(t, users.meta.foreign_keys[0].ref_table, "public.users")
 

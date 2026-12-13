@@ -354,7 +354,7 @@ compile_sql_cmd :: proc(
 		max_depth         = int(o.budget.depth),
 		aux_names         = aux_names,
 		visible_vars      = vis_vars,
-		permissive        = o.permissive,
+		permissive        = o.null_missing_columns,
 		allow_main_tables = allow_main_tables,
 	}, alloc)
 	defer stury.sql_destroy_compile_error(&cerr)

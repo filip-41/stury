@@ -139,7 +139,7 @@ scan_nested :: proc(
 		defer delete(sel_rgs)
 		rgs_skipped := 0
 		for &rg, rgi in meta.row_groups {
-			if has_filter && !nested_rg_may_match(&rg, tree, filter, dups) {
+			if has_filter && !nested_rg_may_match(&rg, tree, filter, dups, .Invalid_Utf8 in opts.tolerate) {
 				rgs_skipped += 1
 				continue
 			}

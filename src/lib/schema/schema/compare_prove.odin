@@ -7,6 +7,7 @@ import "base:runtime"
 import "core:mem"
 import "core:slice"
 import "core:strings"
+import "core:unicode/utf8"
 import "stury:lib/base/regex"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
@@ -208,6 +209,9 @@ branch_included :: proc(p: ^Prover, a, b: []rules.Node_Index, ab, bb: [dynamic]r
 	if ka == {} { // a branch whose types contradict takes nothing
 		return true
 	}
+	if branch_contradicts(p, ab[:]) { // a branch holding a node and its complement also takes nothing
+		return true
+	}
 	for list in ([2][]^rules.Node{an, bn}) {
 		for n in list {
 			if n.has_enum || n.const_of != nil {
@@ -247,7 +251,10 @@ branch_included :: proc(p: ^Prover, a, b: []rules.Node_Index, ab, bb: [dynamic]r
 @(private = "file")
 applicators_hold :: proc(p: ^Prover, ab: []rules.Node_Index, ka: rules.Kinds, n: ^rules.Node, depth: int) -> bool {
 	if negated, has := n.not.?; has && ka & rules.kinds_of(p.to.d, {negated}) != {} {
-		return prover_refuse(p, "not")
+		// A `not` whose facets no `from` value can meet is already kept; otherwise it could not be proved here.
+		if !facets_disjoint(p.from.d, ab, p.to.d, negated) {
+			return prover_refuse(p, "not")
+		}
 	}
 	// A failed arm is not the reason of the verdict.
 	why := p.why
@@ -569,4 +576,156 @@ nodes_or_none :: proc(n: rules.Node_Index, scratch: runtime.Allocator) -> []rule
 	if err != nil { return nil }
 	out[0] = n
 	return out
+}
+
+// Whether the `from` branch `ab` takes nothing because a node's `not` target is itself required by the
+// branch: the same node after references (complement absorption, `allOf[S, not S]`). Only that shape is
+// proved here; facet disjointness from the negated node would prove the opposite inclusion direction.
+@(private = "file")
+branch_contradicts :: proc(p: ^Prover, ab: []rules.Node_Index) -> bool {
+	if len(ab) < 2 { return false }
+	for id in ab {
+		neg, has := p.from.d.nodes[id].not.?
+		if !has {
+			continue
+		}
+		neg_end, _ := rules.ref_end(p.from.d, neg)
+		if neg_end != rules.NONE {
+			for m in ab {
+				if m == id {
+					continue
+				}
+				if m_end, _ := rules.ref_end(p.from.d, m); m_end == neg_end {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// Whether no value satisfies both the conjunction `ab` (in `d_have`) and the single node `neg` (in `d_neg`):
+// disjoint kinds, or — only when every kind both sides take is one the layer governs — disjoint string
+// lengths, numeric bounds, or anchored-literal pattern prefixes. A facet layer proves nothing about values
+// of other kinds (a number ignores `pattern`, a string ignores `minimum`), so each layer is kind-guarded
+// by the computed overlap. Only a facet contradiction proves it; everything else answers false.
+@(private = "file")
+facets_disjoint :: proc(d_have: ^rules.Description, ab: []rules.Node_Index, d_neg: ^rules.Description, neg: rules.Node_Index) -> bool {
+	if neg == rules.NONE || int(neg) >= len(d_neg.nodes) {
+		return false
+	}
+	overlap := rules.kinds_of(d_have, ab) & rules.kinds_of(d_neg, {neg})
+	if overlap == {} {
+		return true
+	}
+	len_ok := overlap - {.String, .Bytes} == {}
+	num_ok := overlap - {.Integer, .Number} == {}
+	pat_ok := overlap - {.String} == {}
+	nr := &d_neg.nodes[neg].rules
+	if len_ok || num_ok {
+		have: rules.Rules
+		merged_ok := true
+		for id in ab {
+			edge := d_have.nodes[id].rules
+			edge.multiple_of, edge.pattern = "", ""
+			tmp := rules.Node{rules = have}
+			refused: string
+			if have, refused = rules.merged(&tmp, edge); refused != "" {
+				merged_ok = false
+				break
+			}
+		}
+		if merged_ok {
+			if len_ok {
+				if max_len, has := nr.max_length.?; has && have.min_length > max_len {
+					return true
+				}
+				if have_max, has := have.max_length.?; has && nr.min_length > have_max {
+					return true
+				}
+			}
+			if num_ok {
+				if have.minimum != "" && nr.maximum != "" && rules.valid_decimal_text(have.minimum) && rules.valid_decimal_text(nr.maximum) {
+					c := rules.decimal_compare(rules.decimal_of(have.minimum), rules.decimal_of(nr.maximum))
+					if c > 0 || (c == 0 && (have.exclusive_minimum || nr.exclusive_maximum)) {
+						return true
+					}
+				}
+				if have.maximum != "" && nr.minimum != "" && rules.valid_decimal_text(have.maximum) && rules.valid_decimal_text(nr.minimum) {
+					c := rules.decimal_compare(rules.decimal_of(have.maximum), rules.decimal_of(nr.minimum))
+					if c < 0 || (c == 0 && (have.exclusive_maximum || nr.exclusive_minimum)) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	if pat_ok {
+		if np := literal_prefix(nr.pattern); np != "" {
+			for id in ab {
+				if ap := literal_prefix(d_have.nodes[id].rules.pattern); ap != "" && !strings.has_prefix(np, ap) && !strings.has_prefix(ap, np) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// Whether `pattern` has a top-level unescaped alternation outside a character class. Any such `|`
+// makes the anchored pattern's leading literal non-guaranteed, even if a stopper comes first.
+@(private = "file")
+pattern_has_top_alternation :: proc "contextless" (pattern: string) -> bool {
+	in_class := false
+	depth := 0
+	for i := 0; i < len(pattern); {
+		c := pattern[i]
+		if c == '\\' {
+			i += 2
+			continue
+		}
+		switch c {
+		case '[':
+			in_class = true
+		case ']':
+			in_class = false
+		case '(':
+			if !in_class { depth += 1 }
+		case ')':
+			if !in_class && depth > 0 { depth -= 1 }
+		case '|':
+			if !in_class && depth == 0 { return true }
+		}
+		i += 1
+	}
+	return false
+}
+
+// The literal string every match of an anchored `pattern` starts with, or "" when it has none that is
+// guaranteed: a missing `^`, or any top-level `|`, gives no prefix. Scanning
+// stops before the first non-literal atom, and before an atom a quantifier (`*`, `?`, `+`, `{`) makes
+// optional or repeated — stopping before any quantifier is the conservative choice (`+` keeps at least
+// one occurrence, but excluding the atom outright is still sound and simpler). Runes, not bytes, so a
+// multi-byte literal prefix stays intact.
+@(private = "file")
+literal_prefix :: proc "contextless" (pattern: string) -> string {
+	if len(pattern) == 0 || pattern[0] != '^' || pattern_has_top_alternation(pattern) {
+		return ""
+	}
+	prev := 1 // byte index of the last literal atom seen
+	i := 1
+	for i < len(pattern) {
+		r, size := utf8.decode_rune_in_string(pattern[i:])
+		switch r {
+		case '|':
+			return ""
+		case '*', '?', '+', '{':
+			return pattern[1:prev]
+		case '\\', '.', '[', ']', '}', '(', ')', '$', '^':
+			return pattern[1:i]
+		}
+		prev = i
+		i += size
+	}
+	return pattern[1:i]
 }

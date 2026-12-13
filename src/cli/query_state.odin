@@ -160,6 +160,7 @@ Hook_Ctx :: struct {
 	open_err_msg:       string,
 	json_streamer:      Json_Streamer,
 	json_streamer_open: bool,
+	js_prev_bytes:      u64,
 	osink:              ^Out_Stream,
 	file_buf:           []u8,
 	file_view:          Input_View,

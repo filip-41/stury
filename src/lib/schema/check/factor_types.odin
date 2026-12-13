@@ -199,10 +199,11 @@ Uneval_Fail :: struct {
 
 @(private)
 Factor_Dep_Required :: struct {
-	trigger: i32,
-	wants:   []i32,
-	parts:   u64,
-	keyword: string,
+	trigger:   i32,
+	wants:     []i32,
+	parts:     u64,
+	keyword:   string,
+	want_mask: u64, // member bits of `wants`, set only when the factor has at most 64 members
 }
 
 @(private)
@@ -247,7 +248,11 @@ Factor :: struct {
 	eval_all:            u64,
 	no_emit_mask:        u64,
 	replay_parts:        u64,
-	attrs:               i32, // 1 + record index of compiled XML attribute object block, 0 for none
+	required_mask:       u64,   // union of required member bits, set only when `members <= 64`
+	presence_mask:       u64,   // union of presence member bits, set only when `members <= 64`
+	req_parts:           []u64, // per-member required part masks indexed by member, nil unless `members <= 64`
+	pres_parts:          []u64, // per-member presence part masks indexed by member, nil unless `members <= 64`
+	attrs:               i32,   // 1 + record index of compiled XML attribute object block, 0 for none
 	cm:                  i32, // 1 + content model index into `Plan.content_models`, 0 for none
 	arr:                 ^Factor_Array,
 }

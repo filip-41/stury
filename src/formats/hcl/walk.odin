@@ -178,6 +178,10 @@ spelled_into :: #force_inline proc "contextless" (w: ^Walk($H, $LAX, $C)) {
 		if len(w.hooks.doc.nodes) > 0 {
 			w.hooks.doc.present += {.Style}
 		}
+		if w.p.templates {
+			w.hooks.doc.flags += {.Templates}
+			w.hooks.doc.present += {.Template_Syntax}
+		}
 	}
 }
 

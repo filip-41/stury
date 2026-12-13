@@ -143,7 +143,7 @@ options_refused :: #force_inline proc "contextless" (f: ^Format, opts: Options) 
 			return nil
 		}
 	case Sheet_Options:
-		if f.options == .Sheet {
+		if f.options == .Sheet && o.selector <= max(Sheet_Selector) {
 			return nil
 		}
 	}
@@ -180,6 +180,9 @@ Xml_Options :: struct {
 	arrays:     Xml_Arrays,
 	// Read-only: set when the caller already transcoded the input from its declared non-UTF-8 encoding into UTF-8.
 	transcoded: bool,
+	// Write-only: allow the lossy plain-JSON projection of mixed content (multiple `#text` runs around child
+	// elements). The default refuses it because the run order cannot be recovered from the object model.
+	allow_mixed: bool,
 }
 
 // Which YAML standard schema resolves untagged plain scalars and validates explicit schema tags:
@@ -213,11 +216,39 @@ Yaml_Options :: struct {
 	no_merge: bool,
 }
 
+// Read-only visibility filters for spreadsheet workbooks (XLSX / ODS). Hidden sheets, rows, and
+// columns are included by default; setting a flag omits that class of hidden content on reads.
+Sheet_Flag :: enum u8 {
+	// Omit `hidden`/`veryHidden` sheets. In all-sheets mode they are simply left out; an
+	// explicit selection of a hidden sheet is refused (`sheet_not_found`), while the empty
+	// (default) selector picks the first *visible* sheet.
+	Skip_Hidden_Sheets,
+	Skip_Hidden_Rows,   // omit rows marked hidden
+	Skip_Hidden_Cols,   // omit columns marked hidden
+}
+
+Sheet_Flags :: bit_set[Sheet_Flag; u8]
+
+// How `Sheet_Options.sheet` addresses cells on spreadsheet reads.
+Sheet_Selector :: enum u8 {
+	Sheet,        // worksheet name or 0-based index (default)
+	Table,        // Excel Table name / displayName (`xl/tables/table*.xml`)
+	Range,        // A1 cell range (`A1:D10` or `Sheet2!B2:E20`)
+	Defined_Name, // workbook or sheet defined name (`<definedName>`)
+}
+
 // The options of a spreadsheet workbook (XLSX / ODS).
 Sheet_Options :: struct {
-	sheet:      string, // target sheet name or 0-based index ("" = first sheet)
-	no_header:  bool,   // read/write rows as arrays rather than header-keyed objects
-	all_sheets: bool,   // read all sheets as an object `{sheet_name: [rows...]}`
+	sheet:      string,         // target selector string (sheet name/index, table name, A1 range, or defined name); write-only: name of a single-sheet output
+	header_row: u16,            // 1-based worksheet row that holds the header (0 = first row); with `no_header`, rows before it are dropped. Read-only (ignored on writes); capped at 65535 by the `u16` type — the CLI refuses larger values
+	no_header:  bool,           // read/write rows as arrays rather than header-keyed objects
+	all_sheets: bool,           // read all sheets as an object `{sheet_name: [rows...]}` (read-only; refused on writes)
+	flags:      Sheet_Flags,    // read-only hidden-content filters (see `Sheet_Flag`); ignored on writes
+	selector:   Sheet_Selector, // how `sheet` is interpreted on reads (0 = `.Sheet`)
+}
+
+when size_of(rawptr) == 8 {
+	#assert(size_of(Sheet_Options) == 24 && offset_of(Sheet_Options, header_row) == 16 && offset_of(Sheet_Options, flags) == 20 && offset_of(Sheet_Options, selector) == 21)
 }
 
 // Static descriptor for one format specification (e.g. JSON, JSONC, JSON5), stored in rodata.

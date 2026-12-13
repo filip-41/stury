@@ -36,6 +36,44 @@ expect_member_str :: proc(t: ^testing.T, doc: ^tape.Document, parent: tape.Node_
 	testing.expectf(t, got == want, "member %q: got %q, want %q", key, got, want, loc = loc)
 }
 
+@(private = "file")
+ini_edit_expect :: proc(t: ^testing.T, src: string, mutate: proc(t: ^testing.T, ov: ^ini.Overlay), want: string, loc := #caller_location) {
+	doc, err := ini.build(transmute([]u8)src)
+	defer ini.destroy(&doc)
+	testing.expect_value(t, err, nil, loc = loc)
+	ov: ini.Overlay
+	testing.expect_value(t, ini.edit_init(&ov, &doc), nil, loc = loc)
+	defer ini.edit_destroy(&ov)
+	mutate(t, &ov)
+	res, cerr := ini.commit(&ov)
+	defer edit.destroy_commit_result(&res)
+	testing.expect_value(t, cerr, nil, loc = loc)
+	testing.expect_value(t, string(res.bytes), want, loc = loc)
+}
+
+@(private = "file")
+ini_expect_keys :: proc(t: ^testing.T, doc: ^tape.Document, parent: tape.Node_Index, want: []string, loc := #caller_location) {
+	r := ini.Reader{doc = doc}
+	ch, _, cherr := ini.children(r, parent, context.allocator)
+	testing.expect_value(t, cherr, nil, loc = loc)
+	defer tape.destroy_children(&ch)
+	keys: [dynamic]string
+	defer delete(keys)
+	for {
+		kn, _, np := ini.next_child(r, &ch)
+		if np != .Found {
+			break
+		}
+		append(&keys, read_str(doc, kn))
+	}
+	testing.expect_value(t, len(keys), len(want), loc = loc)
+	for w, i in want {
+		if i < len(keys) {
+			testing.expect_value(t, keys[i], w, loc = loc)
+		}
+	}
+}
+
 @(test)
 validate_and_basic_build :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -502,85 +540,38 @@ writer_comments_quoting_and_refusals :: proc(t: ^testing.T) {
 	defer delete(wbytes)
 	testing.expect_value(t, string(wbytes), "greet = \"caf\\u00e9\"\n\n[sec]\nn = 7\n")
 
-	// Refusals: non-object root, nested object depth > 2, array, null, invalid key, duplicate key.
-	{
+	// Refusals: non-object root, nested object depth > 2, array, null, invalid key, duplicate section/key collision.
+	Tok :: struct {
+		kind: ini.Token_Kind,
+		text: string,
+	}
+	for seq in ([?][]Tok{
+		{{.Array, ""}, {.Close, ""}},                                                                                                         // non-object root
+		{{.Object, ""}, {.Key, "a"}, {.Object, ""}, {.Key, "b"}, {.Object, ""}, {.Close, ""}, {.Close, ""}, {.Close, ""}},                    // depth > 2
+		{{.Object, ""}, {.Key, "k"}, {.Null, ""}, {.Close, ""}},                                                                              // null refused
+		{{.Object, ""}, {.Key, "s"}, {.Number, "1"}, {.Key, "s"}, {.Object, ""}, {.Close, ""}, {.Close, ""}},                                 // section colliding with global
+		{{.Object, ""}, {.Key, "a=b"}, {.Number, "1"}, {.Close, ""}},                                                                         // invalid key
+	}) {
 		wr: ini.Writer
 		testing.expect_value(t, ini.writer_start(&wr), nil)
-		testing.expect_value(t, ini.token(&wr, .Array), nil)
-		testing.expect_value(t, ini.token(&wr, .Close), nil)
+		for tk in seq {
+			testing.expect_value(t, ini.token(&wr, tk.kind, tk.text), nil)
+		}
 		_, rerr := ini.writer_end(&wr)
 		ref, ok := rerr.(ops_write.Refused)
 		testing.expect(t, ok && ref.why == .No_Spelling)
 	}
+	// Duplicate scalar keys round-trip cleanly (last-wins on read, matching default INI grammar).
 	{
-		// Depth > 2 refused
 		wr: ini.Writer
 		testing.expect_value(t, ini.writer_start(&wr), nil)
-		testing.expect_value(t, ini.token(&wr, .Object), nil)
-		testing.expect_value(t, ini.token(&wr, .Key, "a"), nil)
-		testing.expect_value(t, ini.token(&wr, .Object), nil)
-		testing.expect_value(t, ini.token(&wr, .Key, "b"), nil)
-		testing.expect_value(t, ini.token(&wr, .Object), nil)
-		testing.expect_value(t, ini.token(&wr, .Close), nil)
-		testing.expect_value(t, ini.token(&wr, .Close), nil)
-		testing.expect_value(t, ini.token(&wr, .Close), nil)
-		_, rerr := ini.writer_end(&wr)
-		ref, ok := rerr.(ops_write.Refused)
-		testing.expect(t, ok && ref.why == .No_Spelling)
-	}
-	{
-		// Null refused
-		wr: ini.Writer
-		testing.expect_value(t, ini.writer_start(&wr), nil)
-		testing.expect_value(t, ini.token(&wr, .Object), nil)
-		testing.expect_value(t, ini.token(&wr, .Key, "k"), nil)
-		testing.expect_value(t, ini.token(&wr, .Null), nil)
-		testing.expect_value(t, ini.token(&wr, .Close), nil)
-		_, rerr := ini.writer_end(&wr)
-		ref, ok := rerr.(ops_write.Refused)
-		testing.expect(t, ok && ref.why == .No_Spelling)
-	}
-	{
-		// Duplicate scalar keys round-trip cleanly (last-wins on read, matching default INI grammar).
-		wr: ini.Writer
-		testing.expect_value(t, ini.writer_start(&wr), nil)
-		testing.expect_value(t, ini.token(&wr, .Object), nil)
-		testing.expect_value(t, ini.token(&wr, .Key, "k"), nil)
-		testing.expect_value(t, ini.token(&wr, .Number, "1"), nil)
-		testing.expect_value(t, ini.token(&wr, .Key, "k"), nil)
-		testing.expect_value(t, ini.token(&wr, .Number, "2"), nil)
-		testing.expect_value(t, ini.token(&wr, .Close), nil)
-		bytes, rerr := ini.writer_end(&wr)
+		for tk in ([?]Tok{{.Object, ""}, {.Key, "k"}, {.Number, "1"}, {.Key, "k"}, {.Number, "2"}, {.Close, ""}}) {
+			testing.expect_value(t, ini.token(&wr, tk.kind, tk.text), nil)
+		}
+		wout, rerr := ini.writer_end(&wr)
 		testing.expect_value(t, rerr, nil)
-		defer delete(bytes)
-		testing.expect_value(t, string(bytes), "k = 1\nk = 2\n")
-	}
-	{
-		// Duplicate section name colliding with a global key is refused.
-		wr: ini.Writer
-		testing.expect_value(t, ini.writer_start(&wr), nil)
-		testing.expect_value(t, ini.token(&wr, .Object), nil)
-		testing.expect_value(t, ini.token(&wr, .Key, "s"), nil)
-		testing.expect_value(t, ini.token(&wr, .Number, "1"), nil)
-		testing.expect_value(t, ini.token(&wr, .Key, "s"), nil)
-		testing.expect_value(t, ini.token(&wr, .Object), nil)
-		testing.expect_value(t, ini.token(&wr, .Close), nil)
-		testing.expect_value(t, ini.token(&wr, .Close), nil)
-		_, rerr := ini.writer_end(&wr)
-		ref, ok := rerr.(ops_write.Refused)
-		testing.expect(t, ok && ref.why == .No_Spelling)
-	}
-	{
-		// Invalid key (`a=b`) refused
-		wr: ini.Writer
-		testing.expect_value(t, ini.writer_start(&wr), nil)
-		testing.expect_value(t, ini.token(&wr, .Object), nil)
-		testing.expect_value(t, ini.token(&wr, .Key, "a=b"), nil)
-		testing.expect_value(t, ini.token(&wr, .Number, "1"), nil)
-		testing.expect_value(t, ini.token(&wr, .Close), nil)
-		_, rerr := ini.writer_end(&wr)
-		ref, ok := rerr.(ops_write.Refused)
-		testing.expect(t, ok && ref.why == .No_Spelling)
+		defer delete(wout)
+		testing.expect_value(t, string(wout), "k = 1\nk = 2\n")
 	}
 }
 
@@ -701,22 +692,12 @@ edit_lossless_inplace_and_reflow :: proc(t: ^testing.T) {
 	}
 
 	// 5. Replacing an empty value `k =\n` with a non-empty value inserts a separating space cleanly.
-	{
-		empty_val_doc, eerr := ini.build(transmute([]u8)string("k =\n[s]\nx =\n"))
-		testing.expect_value(t, eerr, nil)
-		defer ini.destroy(&empty_val_doc)
-		ov: ini.Overlay
-		testing.expect_value(t, ini.edit_init(&ov, &empty_val_doc), nil)
-		defer ini.edit_destroy(&ov)
-		_, e1 := edit.set_path(&ov, {tape.Name("k")}, edit.val_string("filled"))
-		testing.expect_value(t, e1, nil)
-		_, e2 := edit.set_path(&ov, {tape.Name("s"), tape.Name("x")}, edit.val_number_text("42.5"))
-		testing.expect_value(t, e2, nil)
-		res, cerr := ini.commit(&ov)
-		testing.expect_value(t, cerr, nil)
-		defer edit.destroy_commit_result(&res)
-		testing.expect_value(t, string(res.bytes), "k = filled\n[s]\nx = 42.5\n")
-	}
+	ini_edit_expect(t, "k =\n[s]\nx =\n", proc(tt: ^testing.T, ov: ^ini.Overlay) {
+		_, e1 := edit.set_path(ov, {tape.Name("k")}, edit.val_string("filled"))
+		testing.expect_value(tt, e1, nil)
+		_, e2 := edit.set_path(ov, {tape.Name("s"), tape.Name("x")}, edit.val_number_text("42.5"))
+		testing.expect_value(tt, e2, nil)
+	}, "k = filled\n[s]\nx = 42.5\n")
 }
 
 @(test)
@@ -1594,24 +1575,7 @@ regression_round2_edit_and_budget_parity :: proc(t: ^testing.T) {
 			defer ini.destroy(&ndoc)
 			defer edit.destroy_commit_result(&res)
 
-			r := ini.Reader{doc = &ndoc}
-			ch, _, cherr := ini.children(r, tape.ROOT, context.allocator)
-			testing.expect_value(t, cherr, nil)
-			defer tape.destroy_children(&ch)
-			keys: [dynamic]string
-			defer delete(keys)
-			for {
-				kn, _, np := ini.next_child(r, &ch)
-				if np != .Found {
-					break
-				}
-				append(&keys, read_str(&ndoc, kn))
-			}
-			testing.expect_value(t, len(keys), 4)
-			testing.expect_value(t, keys[0], "g0")
-			testing.expect_value(t, keys[1], "g1")
-			testing.expect_value(t, keys[2], "g2")
-			testing.expect_value(t, keys[3], "s")
+			ini_expect_keys(t, &ndoc, tape.ROOT, {"g0", "g1", "g2", "s"})
 		}
 
 		// Positional insert at index 0 inside `[s]`.
@@ -1631,23 +1595,7 @@ regression_round2_edit_and_budget_parity :: proc(t: ^testing.T) {
 			defer edit.destroy_commit_result(&res)
 
 			s_at, _ := ini.member({doc = &ndoc}, tape.ROOT, "s")
-			r := ini.Reader{doc = &ndoc}
-			ch, _, cherr := ini.children(r, s_at, context.allocator)
-			testing.expect_value(t, cherr, nil)
-			defer tape.destroy_children(&ch)
-			keys: [dynamic]string
-			defer delete(keys)
-			for {
-				kn, _, np := ini.next_child(r, &ch)
-				if np != .Found {
-					break
-				}
-				append(&keys, read_str(&ndoc, kn))
-			}
-			testing.expect_value(t, len(keys), 3)
-			testing.expect_value(t, keys[0], "w")
-			testing.expect_value(t, keys[1], "x")
-			testing.expect_value(t, keys[2], "y")
+			ini_expect_keys(t, &ndoc, s_at, {"w", "x", "y"})
 		}
 	}
 
@@ -1757,38 +1705,14 @@ regression_round3_fixes :: proc(t: ^testing.T) {
 	}
 
 	// 4. BOM preserved when deleting line 1; no spurious blank line on delete-at-EOF + insert.
-	{
-		bom_src := transmute([]u8)string("\xEF\xBB\xBFa = 1\nb = 2\n")
-		doc, err := ini.build(bom_src)
-		testing.expect_value(t, err, nil)
-		defer ini.destroy(&doc)
-
-		ov: ini.Overlay
-		testing.expect_value(t, ini.edit_init(&ov, &doc), nil)
-		defer ini.edit_destroy(&ov)
-		testing.expect_value(t, edit.del_path(&ov, {tape.Name("a")}), nil)
-		res, cerr := ini.commit(&ov)
-		testing.expect_value(t, cerr, nil)
-		defer edit.destroy_commit_result(&res)
-		testing.expect_value(t, string(res.bytes), "\xEF\xBB\xBFb = 2\n")
-	}
-	{
-		eof_src := transmute([]u8)string("a = 1\nb = 2")
-		doc, err := ini.build(eof_src)
-		testing.expect_value(t, err, nil)
-		defer ini.destroy(&doc)
-
-		ov: ini.Overlay
-		testing.expect_value(t, ini.edit_init(&ov, &doc), nil)
-		defer ini.edit_destroy(&ov)
-		testing.expect_value(t, edit.del_path(&ov, {tape.Name("b")}), nil)
-		_, serr := edit.set_path(&ov, {tape.Name("c")}, edit.val_int(3))
-		testing.expect_value(t, serr, nil)
-		res, cerr := ini.commit(&ov)
-		testing.expect_value(t, cerr, nil)
-		defer edit.destroy_commit_result(&res)
-		testing.expect_value(t, string(res.bytes), "a = 1\nc = 3\n")
-	}
+	ini_edit_expect(t, "\xEF\xBB\xBFa = 1\nb = 2\n", proc(tt: ^testing.T, ov: ^ini.Overlay) {
+		testing.expect_value(tt, edit.del_path(ov, {tape.Name("a")}), nil)
+	}, "\xEF\xBB\xBFb = 2\n")
+	ini_edit_expect(t, "a = 1\nb = 2", proc(tt: ^testing.T, ov: ^ini.Overlay) {
+		testing.expect_value(tt, edit.del_path(ov, {tape.Name("b")}), nil)
+		_, serr := edit.set_path(ov, {tape.Name("c")}, edit.val_int(3))
+		testing.expect_value(tt, serr, nil)
+	}, "a = 1\nc = 3\n")
 
 	// 5. `.Concatenated` record `lo` skips leading UTF-8 BOM.
 	{
@@ -1817,21 +1741,181 @@ regression_round3_fixes :: proc(t: ^testing.T) {
 	}
 
 	// 7. Root `.Comment` inserts AFTER leading UTF-8 BOM (never before `\xEF\xBB\xBF`).
+	ini_edit_expect(t, "\xEF\xBB\xBF[sec]\na = 1\n", proc(tt: ^testing.T, ov: ^ini.Overlay) {
+		rh, herr := edit.handle_for_base(ov, tape.ROOT)
+		testing.expect_value(tt, herr, nil)
+		testing.expect_value(tt, edit.set_fact(ov, rh, .Comment, {"header"}), nil)
+	}, "\xEF\xBB\xBF# header\n[sec]\na = 1\n")
+}
+
+@(test)
+test_edit_section_insert_and_delete_preserve_surrounding_bytes :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := "; top\n[sec]\nkey = 1 ; inline\n; foot\n\n[other]\nx: 2\n"
+
+	// A new section is appended at EOF; every existing byte, including `;` comments and `:` separators, stays put.
+	ini_edit_expect(t, src, proc(tt: ^testing.T, ov: ^ini.Overlay) {
+		rh, herr := edit.ensure_root(ov)
+		testing.expect_value(tt, herr, nil)
+		nh, nerr := edit.insert_member(ov, rh, -1, "newsec", edit.val_object())
+		testing.expect_value(tt, nerr, nil)
+		_, aerr := edit.insert_member(ov, nh, -1, "a", edit.val_int(1))
+		testing.expect_value(tt, aerr, nil)
+	}, "; top\n[sec]\nkey = 1 ; inline\n; foot\n\n[other]\nx: 2\n\n[newsec]\na = 1\n")
+
+	// Deleting a section removes its block; `; foot` precedes `[other]` as a `.Comment` fact and stays preserved.
+	ini_edit_expect(t, src, proc(tt: ^testing.T, ov: ^ini.Overlay) {
+		testing.expect_value(tt, edit.del_path(ov, {ini.Name("sec")}), nil)
+	}, "; top\n; foot\n\n[other]\nx: 2\n")
+}
+
+@(test)
+test_edit_root_scalar_and_new_section_any_order :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := "[sec]\na=1\n"
+	want := "topkey = 9\n\n[sec]\na=1\n\n[newsec]\nb = 2\n"
+
+	// Scalar inserted before the new section: the scalar is a root key, before [sec].
+	ini_edit_expect(t, src, proc(tt: ^testing.T, ov: ^ini.Overlay) {
+		rh, herr := edit.ensure_root(ov)
+		testing.expect_value(tt, herr, nil)
+		_, e1 := edit.insert_member(ov, rh, -1, "topkey", edit.val_int(9))
+		testing.expect_value(tt, e1, nil)
+		nh, e2 := edit.insert_member(ov, rh, -1, "newsec", edit.val_object())
+		testing.expect_value(tt, e2, nil)
+		_, e3 := edit.insert_member(ov, nh, -1, "b", edit.val_int(2))
+		testing.expect_value(tt, e3, nil)
+	}, want)
+
+	// Section inserted before the scalar: same placement (scalar stays in the root, not in [newsec]).
+	ini_edit_expect(t, src, proc(tt: ^testing.T, ov: ^ini.Overlay) {
+		rh, herr := edit.ensure_root(ov)
+		testing.expect_value(tt, herr, nil)
+		nh, e1 := edit.insert_member(ov, rh, -1, "newsec", edit.val_object())
+		testing.expect_value(tt, e1, nil)
+		_, e2 := edit.insert_member(ov, nh, -1, "b", edit.val_int(2))
+		testing.expect_value(tt, e2, nil)
+		_, e3 := edit.insert_member(ov, rh, -1, "topkey", edit.val_int(9))
+		testing.expect_value(tt, e3, nil)
+	}, want)
+}
+
+@(test)
+test_edit_delete_first_section_preserves_bom :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	del_sec :: proc(tt: ^testing.T, ov: ^ini.Overlay) {
+		testing.expect_value(tt, edit.del_path(ov, {ini.Name("sec")}), nil)
+	}
+	ini_edit_expect(t, "\xEF\xBB\xBF[sec]\na = 1\n[other]\nb = 2\n", del_sec, "\xEF\xBB\xBF[other]\nb = 2\n")
+	ini_edit_expect(t, "\xEF\xBB\xBF[sec]\na = 1\n", del_sec, "\xEF\xBB\xBF")
+}
+
+@(test)
+test_edit_ini_reopened_comments_crlf_and_positional_section :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Interleaved reopened sections: deleting `[a]` removes both blocks, deleting `[b]` keeps both `[a]` blocks.
 	{
-		bom_src := transmute([]u8)string("\xEF\xBB\xBF[sec]\na = 1\n")
-		doc, err := ini.build(bom_src)
-		testing.expect_value(t, err, nil)
+		src := "[a]\nx = 1\n[b]\ny = 2\n[a]\nz = 3\n"
+		doc, err := ini.build(transmute([]u8)src)
 		defer ini.destroy(&doc)
+		testing.expect_value(t, err, nil)
+
+		ov1: ini.Overlay
+		testing.expect_value(t, ini.edit_init(&ov1, &doc), nil)
+		defer ini.edit_destroy(&ov1)
+		testing.expect_value(t, edit.del_path(&ov1, {ini.Name("a")}), nil)
+		new_doc1, res1, cerr1 := ini.commit_document(&ov1)
+		defer ini.destroy(&new_doc1)
+		defer edit.destroy_commit_result(&res1)
+		testing.expect_value(t, cerr1, nil)
+		_, pa := tape.member({doc = &new_doc1}, tape.ROOT, "a")
+		testing.expect_value(t, pa, tape.Presence.Missing)
+		b_at, pb := tape.member({doc = &new_doc1}, tape.ROOT, "b")
+		testing.expect_value(t, pb, tape.Presence.Found)
+		expect_member_str(t, &new_doc1, b_at, "y", "2")
+
+		ov2: ini.Overlay
+		testing.expect_value(t, ini.edit_init(&ov2, &doc), nil)
+		defer ini.edit_destroy(&ov2)
+		testing.expect_value(t, edit.del_path(&ov2, {ini.Name("b")}), nil)
+		new_doc2, res2, cerr2 := ini.commit_document(&ov2)
+		defer ini.destroy(&new_doc2)
+		defer edit.destroy_commit_result(&res2)
+		testing.expect_value(t, cerr2, nil)
+		a_at, pa2 := tape.member({doc = &new_doc2}, tape.ROOT, "a")
+		testing.expect_value(t, pa2, tape.Presence.Found)
+		expect_member_str(t, &new_doc2, a_at, "x", "1")
+		expect_member_str(t, &new_doc2, a_at, "z", "3")
+	}
+
+	// 2. Consecutive reopened sections `[a]\n...\n[a]\n`: renaming `[a]` renames all entries together without leaving a second `[a]`.
+	{
+		src := "[a]\nx = 1\n[a]\nz = 3\n"
+		doc, err := ini.build(transmute([]u8)src)
+		defer ini.destroy(&doc)
+		testing.expect_value(t, err, nil)
 
 		ov: ini.Overlay
 		testing.expect_value(t, ini.edit_init(&ov, &doc), nil)
 		defer ini.edit_destroy(&ov)
-		rh, herr := edit.handle_for_base(&ov, tape.ROOT)
+		rh, herr := edit.ensure_root(&ov)
 		testing.expect_value(t, herr, nil)
-		testing.expect_value(t, edit.set_fact(&ov, rh, .Comment, {"header"}), nil)
-		res, cerr := ini.commit(&ov)
-		testing.expect_value(t, cerr, nil)
+		testing.expect_value(t, edit.rename_member(&ov, rh, "a", "a2"), nil)
+		new_doc, res, cerr := ini.commit_document(&ov)
+		defer ini.destroy(&new_doc)
 		defer edit.destroy_commit_result(&res)
-		testing.expect_value(t, string(res.bytes), "\xEF\xBB\xBF# header\n[sec]\na = 1\n")
+		testing.expect_value(t, cerr, nil)
+		_, pa := tape.member({doc = &new_doc}, tape.ROOT, "a")
+		testing.expect_value(t, pa, tape.Presence.Missing)
+		a2_at, pa2 := tape.member({doc = &new_doc}, tape.ROOT, "a2")
+		testing.expect_value(t, pa2, tape.Presence.Found)
+		expect_member_str(t, &new_doc, a2_at, "x", "1")
+		expect_member_str(t, &new_doc, a2_at, "z", "3")
+	}
+
+	// 3. Deleting the last section preserves trailing root `.Comment_Foot`.
+	ini_edit_expect(t, "[a]\nx = 1\n\n[b]\ny = 2\n# root foot\n", proc(tt: ^testing.T, ov: ^ini.Overlay) {
+		testing.expect_value(tt, edit.del_path(ov, {ini.Name("b")}), nil)
+	}, "[a]\nx = 1\n\n# root foot\n")
+
+	// 4. CRLF blank-line detection and CRLF spelling for newly inserted sections; BOM-only has no spurious blank line.
+	ini_edit_expect(t, "a = 1\r\n", proc(tt: ^testing.T, ov: ^ini.Overlay) {
+		rh, herr := edit.ensure_root(ov)
+		testing.expect_value(tt, herr, nil)
+		nh, nerr := edit.insert_member(ov, rh, -1, "sec", edit.val_object())
+		testing.expect_value(tt, nerr, nil)
+		_, aerr := edit.insert_member(ov, nh, -1, "k", edit.val_int(2))
+		testing.expect_value(tt, aerr, nil)
+	}, "a = 1\r\n\r\n[sec]\r\nk = 2\r\n")
+	ini_edit_expect(t, "\xEF\xBB\xBF", proc(tt: ^testing.T, ov: ^ini.Overlay) {
+		rh, herr := edit.ensure_root(ov)
+		testing.expect_value(tt, herr, nil)
+		nh, nerr := edit.insert_member(ov, rh, -1, "sec", edit.val_object())
+		testing.expect_value(tt, nerr, nil)
+		_, aerr := edit.insert_member(ov, nh, -1, "k", edit.val_int(1))
+		testing.expect_value(tt, aerr, nil)
+	}, "\xEF\xBB\xBF[sec]\nk = 1\n")
+
+	// 5. Inserting a section before an existing surviving section preserves the requested order.
+	{
+		doc, err := ini.build(transmute([]u8)string("[second]\na = 1\n"))
+		defer ini.destroy(&doc)
+		testing.expect_value(t, err, nil)
+		ov: ini.Overlay
+		testing.expect_value(t, ini.edit_init(&ov, &doc), nil)
+		defer ini.edit_destroy(&ov)
+		rh, herr := edit.ensure_root(&ov)
+		testing.expect_value(t, herr, nil)
+		nh, nerr := edit.insert_member(&ov, rh, 0, "first", edit.val_object())
+		testing.expect_value(t, nerr, nil)
+		_, aerr := edit.insert_member(&ov, nh, -1, "b", edit.val_int(2))
+		testing.expect_value(t, aerr, nil)
+		res, cerr := ini.commit(&ov)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, cerr, nil)
+		i_first := strings.index(string(res.bytes), "[first]")
+		i_second := strings.index(string(res.bytes), "[second]")
+		testing.expectf(t, i_first >= 0 && i_second > i_first, "expected [first] before [second], got %q", string(res.bytes))
 	}
 }

@@ -351,3 +351,29 @@ help_topics_hidden_flags_and_flag_migrations :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(rg2.stderr, "no positional files"), rg2.stderr)
 	}
 }
+
+@(test)
+completion_format_words_are_unique :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	r := invoke({"completions", "zsh"}); defer run_out_destroy(&r)
+	testing.expect_value(t, r.code, 0)
+
+	arrays := 0
+	it := r.stdout
+	for raw in strings.split_lines_iterator(&it) {
+		line := strings.trim_space(raw)
+		if !strings.has_prefix(line, "local -a fmts=(") { continue }
+		arrays += 1
+		body := line[len("local -a fmts=("):]
+		if strings.has_suffix(body, ")") { body = body[:len(body) - 1] }
+		seen := make(map[string]bool, 64)
+		defer delete(seen)
+		for w in strings.split_iterator(&body, " ") {
+			if w == "" { continue }
+			testing.expectf(t, w not_in seen, "duplicate completion format word %q", w)
+			seen[w] = true
+		}
+	}
+	testing.expect_value(t, arrays, 2)
+}

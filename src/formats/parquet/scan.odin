@@ -244,7 +244,7 @@ scan_filtered :: proc(
 		rg_starts[rgi] = cur_row
 		rg_end := cur_row + rg.num_rows
 		in_range := rg_end > plan.row_lo && cur_row < plan.row_hi
-		if in_range && row_group_may_match(&rg, cols, filter, dups) {
+		if in_range && row_group_may_match(&rg, cols, filter, dups, .Invalid_Utf8 in opts.tolerate) {
 			if _, aerr := append(&sel_rg_indices, rgi); aerr != nil { return {}, aerr }
 		} else {
 			rgs_skipped += 1

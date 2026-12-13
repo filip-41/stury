@@ -89,6 +89,9 @@ follow_fd_identity :: proc(f: ^os.File) -> Follow_File_Id {
 
 @(private)
 follow_path_identity :: proc(path: string, alloc: runtime.Allocator) -> Follow_File_Id {
+	if path == "" || strings.index_byte(path, 0) >= 0 {
+		return {}
+	}
 	cpath, cerr := strings.clone_to_cstring(path, alloc)
 	if cerr != nil {
 		return {}

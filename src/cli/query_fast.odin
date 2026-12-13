@@ -451,6 +451,7 @@ exec_query_on_bytes :: proc(
 	xml_transcoded := false,
 	probed := false,
 ) -> (res: engine.Exec_Result, pin_code: int) {
+	out_stream_note_input(osink, u64(len(b)))
 	ro := read_opts_of(o, sp, runner, xml_transcoded = xml_transcoded)
 	if o.budget.memory > 0 { ro.scratch = sh.budget_alloc }
 	cfg.target_facts = target_facts_of(o, cfg)

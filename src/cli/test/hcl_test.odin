@@ -48,3 +48,31 @@ cli_hcl_query_fmt_edit_and_autodetect :: proc(t: ^testing.T) {
 	testing.expect_value(t, r_comp.code, 0)
 	testing.expect(t, strings.contains(r_comp.stdout, "hcl"), "completions missing hcl")
 }
+
+@(test)
+cli_hcl_template_syntax_fact_and_roundtrip :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	src := "a = \"${var.x}\"\nb = \"$${literal}\"\nc = <<-EOT\n  hi ${var.y}\nEOT\n"
+
+	r := invoke_str({"--from", "hcl", "-c", "[.a.@template_syntax, .b.@template_syntax, .c.@template_syntax]"}, src)
+	defer run_out_destroy(&r)
+	testing.expect_value(t, r.code, 0)
+	testing.expect_value(t, r.stdout, "[true,false,true]\n")
+
+	r2 := invoke_str({"--from", "hcl", "--to", "hcl", "."}, src)
+	defer run_out_destroy(&r2)
+	testing.expect_value(t, r2.code, 0)
+	testing.expect_value(t, r2.stdout, src)
+
+	r3 := invoke_str({"--from", "hcl", "--to", "hcl", `.a = "${var.z}"`}, src)
+	defer run_out_destroy(&r3)
+	testing.expect_value(t, r3.code, 0)
+	testing.expect(t, strings.contains(r3.stdout, `a = "${var.z}"`), r3.stdout)
+	testing.expect(t, !strings.contains(r3.stdout, `a = "$${var.z}"`), r3.stdout)
+
+	r4 := invoke_str({"--from", "hcl", "--to", "json", "--facts", "."}, src)
+	defer run_out_destroy(&r4)
+	testing.expect_value(t, r4.code, 0)
+	testing.expect(t, strings.contains(r4.stderr, "template syntax"), r4.stderr)
+}

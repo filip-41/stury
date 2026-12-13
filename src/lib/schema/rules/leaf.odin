@@ -10,7 +10,7 @@ Error_Kind :: enum u8 {
 	None, Wrong_Kind, Not_Allowed, Below_Minimum, Above_Maximum, Not_Multiple,
 	Too_Short, Too_Long, No_Match, Pattern_Undecided, Bad_Format,
 	Too_Few, Too_Many, Not_Unique, Not_A_Member, Missing_Field,
-	No_Arm, Many_Arms, Duplicate_Key, Exceeded, Walk, No_Memory, Bad_Option, Unsupported,
+	No_Arm, Many_Arms, Duplicate_Key, Foreign_Key, Exceeded, Walk, No_Memory, Bad_Option, Unsupported,
 }
 
 Failures :: bit_set[Error_Kind; u64]
@@ -31,26 +31,35 @@ Bound :: struct {
 // Compiled scalar/container leaf rules. `minimum.exact`, `maximum.exact`, and `multiple_of` hold interior slices
 // into cloned strings in `allocator` alongside `pattern` and `enum_keys`; callers supply a plan arena (there is no
 // `leaf_destroy`).
-// `fast` invariant: `!multiple_of.set && !has_enum && (!minimum.set || minimum.whole) && (!maximum.set || maximum.whole)`,
+// `.Fast` invariant: `!multiple_of.set && .Has_Enum not_in flags && .Xsd_Calendar not_in flags && (!minimum.set || minimum.whole) && (!maximum.set || maximum.whole)`,
 // allowing callers to evaluate `i64` bounds without formatting or parsing decimal text.
+Leaf_Flag :: enum u8 {
+	Integer_Spelled,
+	Has_Enum,
+	Constant,
+	Fast,
+	Xsd_Calendar,
+}
+
+Leaf_Flags :: bit_set[Leaf_Flag; u8]
+
 Leaf :: struct {
-	kinds, plain:              Kinds,
-	integer_spelled, has_enum: bool,
-	formats:                   bit_set[String_Format; u32],
-	pattern:                   ^regex.Regex,
-	min_length, max_length:    u64,
-	enum_keys:                 []string,
-	constant, fast:            bool,
-	min_items, max_items:      u64,
-	min_members, max_members:  u64,
-	minimum, maximum:          Bound,
-	multiple_of:               Divisor,
+	kinds, plain:             Kinds,
+	flags:                    Leaf_Flags,
+	formats:                  bit_set[String_Format; u32],
+	pattern:                  ^regex.Regex,
+	min_length, max_length:   u64,
+	enum_keys:                []string,
+	min_items, max_items:     u64,
+	min_members, max_members: u64,
+	minimum, maximum:         Bound,
+	multiple_of:              Divisor,
 }
 
 when size_of(int) == 8 {
 	#assert(size_of(Bound) == 96)
-	#assert(size_of(Leaf) == 384)
-	#assert(offset_of(Leaf, fast) < 64)
+	#assert(size_of(Leaf) == 368)
+	#assert(offset_of(Leaf, flags) < 64)
 	#assert(offset_of(Leaf, enum_keys) + size_of(Leaf{}.enum_keys) <= 64)
 }
 
@@ -151,10 +160,12 @@ leaf_of :: proc(n: ^Node, edge := Rules{}, allocator := context.allocator, progr
 		if clash != "" { return {}, clash, nil }
 	}
 	l, refused, err = kept_leaf(r, n.kinds, allocator, programs, scratch, automaton)
-	l.integer_spelled = n.integer_spelled
-	l.has_enum, l.constant = n.const_of != nil || n.has_enum, n.const_of != nil
-	l.fast &&= !l.has_enum
-	if !l.has_enum || refused != "" || err != nil { return }
+	if n.integer_spelled { l.flags += {.Integer_Spelled} }
+	if n.xsd_calendar { l.flags += {.Xsd_Calendar} }
+	if n.const_of != nil || n.has_enum { l.flags += {.Has_Enum} }
+	if n.const_of != nil { l.flags += {.Constant} }
+	if l.flags & {.Has_Enum, .Xsd_Calendar} != {} { l.flags -= {.Fast} }
+	if .Has_Enum not_in l.flags || refused != "" || err != nil { return }
 	if c, has := n.const_of.?; has {
 		if ck := value_kind(c); ck == .Object || ck == .Array { return l, "const", nil }
 	}
@@ -172,7 +183,7 @@ leaf_of :: proc(n: ^Node, edge := Rules{}, allocator := context.allocator, progr
 			if st != .Ok || !matched {
 				delete(ckey, allocator)
 				if st != .Ok { return l, refusal(st, "enum") }
-				l.constant = false
+				l.flags -= {.Constant}
 				l.plain = {}
 				return
 			}
@@ -226,7 +237,9 @@ kept_leaf :: proc(r: Rules, kinds: Kinds, allocator: runtime.Allocator, programs
 		l.multiple_of = {exact = decimal_of(cloned), set = true}
 		if whole, ok := decimal_i64(l.multiple_of.exact); ok && whole > 0 { l.multiple_of.whole = whole }
 	}
-	l.fast = !l.multiple_of.set && (!l.minimum.set || l.minimum.whole) && (!l.maximum.set || l.maximum.whole)
+	if !l.multiple_of.set && (!l.minimum.set || l.minimum.whole) && (!l.maximum.set || l.maximum.whole) {
+		l.flags += {.Fast}
+	}
 	l.min_length, l.max_length = r.min_length, r.max_length.? or_else max(u64)
 	l.min_items, l.max_items = r.min_items, r.max_items.? or_else max(u64)
 	l.min_members, l.max_members = r.min_members, r.max_members.? or_else max(u64)
@@ -242,7 +255,7 @@ kept_leaf :: proc(r: Rules, kinds: Kinds, allocator: runtime.Allocator, programs
 @(require_results)
 trivial :: proc "contextless" (l: ^Leaf) -> bool {
 	return l.kinds == EVERY_KIND &&
-		!l.has_enum &&
+		l.flags & {.Has_Enum, .Xsd_Calendar} == {} &&
 		!l.minimum.set &&
 		!l.maximum.set &&
 		!l.multiple_of.set &&
@@ -267,6 +280,10 @@ judge_string_core :: #force_inline proc(l: ^Leaf, text: string, scratch: ^regex.
 		found: bool
 		found, regex_err = regex.search(l.pattern, text, 0, nil, scratch, steps)
 		if regex_err.kind != .None { fails += {.Pattern_Undecided} } else if !found { fails += {.No_Match} }
+	}
+	// XSD date/dateTime/dateTimeStamp patterns cannot prove leap years, so check the calendar day too.
+	if .Xsd_Calendar in l.flags && .No_Match not_in fails && !spell.is_xsd_calendar_date(text) {
+		fails += {.No_Match}
 	}
 	return
 }
@@ -319,7 +336,7 @@ judge_bytes :: proc "contextless" (l: ^Leaf, data: []u8) -> (fails: Failures) {
 judge_container :: #force_inline proc "contextless" (l: ^Leaf, want: Kind) -> (fails: Failures) {
 	if l.kinds == {} { return {.Not_Allowed} }
 	if want not_in l.kinds { fails += {.Wrong_Kind} }
-	if l.has_enum { fails += {.Not_A_Member} }
+	if .Has_Enum in l.flags { fails += {.Not_A_Member} }
 	return
 }
 

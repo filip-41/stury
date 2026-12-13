@@ -19,43 +19,15 @@ Scan_Stats :: struct {
 	uncompressed_bytes_decoded: u64,
 }
 
-// Predicate pushdown operators evaluated against Parquet `RowGroup` `ColumnMetaData.statistics`.
-Stat_Op :: enum u8 {
-	Eq,
-	Ne,
-	Lt,
-	Le,
-	Gt,
-	Ge,
-	Is_Null,
-	Is_Not_Null,
-}
-
-Stat_Value :: union {
-	i64,
-	u64,
-	f64,
-	bool,
-	string,
-}
-
-Stat_Pred :: struct {
-	column: string,
-	op:     Stat_Op,
-	value:  Stat_Value,
-}
-
-// Conjunctive (`AND`) predicate filter for `scan_filtered`.
-// When `filter_rows` is true, individual rows inside surviving row groups are also filtered exactly;
-// when false, pure zone-map row-group pruning returns all rows of every non-disjoint row group.
-Stat_Filter :: struct {
-	preds:       []Stat_Pred,
-	filter_rows: bool,
-}
+// Predicate pushdown types evaluated against Parquet `RowGroup` `ColumnMetaData.statistics` and decoded cells.
+Stat_Op :: tape.Col_Op
+Stat_Value :: tape.Col_Value
+Stat_Pred :: tape.Col_Pred
+Stat_Filter :: tape.Col_Filter
 
 // Returns false iff `rg`'s column statistics prove no row in `rg` can satisfy `filter`.
 @(require_results)
-row_group_may_match :: proc "contextless" (rg: ^Row_Group, cols: []Schema_Element, filter: ^Stat_Filter, dups := tape.Duplicates.First) -> bool {
+row_group_may_match :: proc "contextless" (rg: ^Row_Group, cols: []Schema_Element, filter: ^Stat_Filter, dups := tape.Duplicates.First, lax_utf8 := false) -> bool {
 	if filter == nil || len(filter.preds) == 0 {
 		return true
 	}
@@ -80,7 +52,7 @@ row_group_may_match :: proc "contextless" (rg: ^Row_Group, cols: []Schema_Elemen
 		if !cc.has_meta || !cc.meta_data.has_statistics {
 			continue
 		}
-		if !column_stats_may_match(&cols[ci], &cc.meta_data.statistics, rg.num_rows, pred) {
+		if !column_stats_may_match(&cols[ci], &cc.meta_data.statistics, rg.num_rows, pred, lax_utf8) {
 			return false
 		}
 	}
@@ -88,7 +60,7 @@ row_group_may_match :: proc "contextless" (rg: ^Row_Group, cols: []Schema_Elemen
 }
 
 @(private, require_results)
-column_stats_may_match :: proc "contextless" (se: ^Schema_Element, st: ^Statistics, num_rows: i64, pred: Stat_Pred) -> bool {
+column_stats_may_match :: proc "contextless" (se: ^Schema_Element, st: ^Statistics, num_rows: i64, pred: Stat_Pred, lax_utf8 := false) -> bool {
 	all_null := st.has_null_count && st.null_count >= num_rows
 	no_nulls := st.has_null_count && st.null_count == 0
 	if pred.op == .Is_Null {
@@ -153,7 +125,7 @@ column_stats_may_match :: proc "contextless" (se: ^Schema_Element, st: ^Statisti
 		}
 		return true
 	case .Byte_Array:
-		if st.is_legacy { return true }
+		if st.is_legacy || (lax_utf8 && schema_element_is_utf8(se)) { return true }
 		sv, ok := pred.value.(string)
 		if !ok { return true }
 		return eval_range_ord(string(st.min_value), string(st.max_value), sv, no_nulls, pred.op)
@@ -188,6 +160,9 @@ eval_range_i64 :: proc "contextless" (mn, mx: i64, no_nulls: bool, op: Stat_Op, 
 		}
 		v = i64(x)
 	case f64:
+		if math.is_nan(x) || math.abs(x) >= 9_007_199_254_740_992.0 || mn <= -(i64(1) << 53) || mx >= (i64(1) << 53) {
+			return true
+		}
 		return eval_range_f64(f64(mn), f64(mx), no_nulls, op, val)
 	case:
 		return true
@@ -209,6 +184,9 @@ eval_range_u64 :: proc "contextless" (mn, mx: u64, no_nulls: bool, op: Stat_Op, 
 		}
 		v = u64(x)
 	case f64:
+		if math.is_nan(x) || math.abs(x) >= 9_007_199_254_740_992.0 || mx >= (u64(1) << 53) {
+			return true
+		}
 		return eval_range_f64(f64(mn), f64(mx), no_nulls, op, val)
 	case:
 		return true
@@ -225,8 +203,16 @@ eval_range_f64 :: proc "contextless" (mn, mx: f64, no_nulls: bool, op: Stat_Op, 
 	v: f64
 	#partial switch x in val {
 	case f64: v = x
-	case i64: v = f64(x)
-	case u64: v = f64(x)
+	case i64:
+		if x <= -(i64(1) << 53) || x >= (i64(1) << 53) {
+			return true
+		}
+		v = f64(x)
+	case u64:
+		if x >= (u64(1) << 53) {
+			return true
+		}
+		v = f64(x)
 	case:     return true
 	}
 	if math.is_nan(v) {
@@ -238,91 +224,13 @@ eval_range_f64 :: proc "contextless" (mn, mx: f64, no_nulls: bool, op: Stat_Op, 
 	return eval_range_ord(mn, mx, v, false, op)
 }
 
-@(private = "file", require_results)
-cmp_ord :: #force_inline proc "contextless" (a, b: $T, op: Stat_Op) -> bool {
-	#partial switch op {
-	case .Eq: return a == b
-	case .Ne: return a != b
-	case .Lt: return a < b
-	case .Le: return a <= b
-	case .Gt: return a > b
-	case .Ge: return a >= b
-	}
-	return false
-}
-
-@(private, require_results)
-row_cell_matches_pred :: proc "contextless" (slab: []u8, cell: tape.Node, pred: Stat_Pred) -> bool {
-	if pred.op == .Is_Null { return cell.kind == .Null }
-	if pred.op == .Is_Not_Null { return cell.kind != .Null }
-	if cell.kind == .Null { return false }
-
-	#partial switch cell.kind {
-	case .True, .False:
-		bv, ok := pred.value.(bool)
-		if !ok { return false }
-		a := cell.kind == .True
-		#partial switch pred.op {
-		case .Eq: return a == bv
-		case .Ne: return a != bv
-		case .Lt: return !a && bv
-		case .Le: return !a || bv
-		case .Gt: return a && !bv
-		case .Ge: return a || !bv
-		}
-	case .Number:
-		num := number_value(slab, cell)
-		switch num.kind {
-		case .Int:
-			ai := i64(num.bits)
-			#partial switch pv in pred.value {
-			case i64: return cmp_ord(ai, pv, pred.op)
-			case u64:
-				if ai < 0 { return pred.op == .Ne || pred.op == .Lt || pred.op == .Le }
-				return cmp_ord(u64(ai), pv, pred.op)
-			case f64: return cmp_ord(f64(ai), pv, pred.op)
-			}
-		case .Uint:
-			au := num.bits
-			#partial switch pv in pred.value {
-			case u64: return cmp_ord(au, pv, pred.op)
-			case i64:
-				if pv < 0 { return pred.op == .Ne || pred.op == .Gt || pred.op == .Ge }
-				return cmp_ord(au, u64(pv), pred.op)
-			case f64: return cmp_ord(f64(au), pv, pred.op)
-			}
-		case .Float:
-			af := transmute(f64)num.bits
-			pf: f64
-			#partial switch pv in pred.value {
-			case f64: pf = pv
-			case i64: pf = f64(pv)
-			case u64: pf = f64(pv)
-			case:     return false
-			}
-			return cmp_ord(af, pf, pred.op)
-		case .Wide:
-			return false
-		}
-	case .String, .Bytes:
-		sv, ok := pred.value.(string)
-		if !ok { return false }
-		if cell.spelling & tape.SPELLING_LAX != 0 && (pred.op == .Eq || pred.op == .Ne) {
-			ptok := tape.Token{lo = 0, n = u32(len(sv)), kind = .String}
-			eq := same_text(slab, cell, transmute([]u8)sv, ptok)
-			return eq if pred.op == .Eq else !eq
-		}
-		return cmp_ord(string(slab[cell.lo:][:cell.n]), sv, pred.op)
-	}
-	return false
-}
-
 @(private, require_results)
 nested_rg_may_match :: proc(
 	rg: ^Row_Group,
 	tree: ^Schema_Tree,
 	filter: ^Stat_Filter,
 	dups: tape.Duplicates,
+	lax_utf8 := false,
 ) -> bool {
 	if filter == nil || len(filter.preds) == 0 {
 		return true
@@ -352,7 +260,7 @@ nested_rg_may_match :: proc(
 		if li < 0 || li >= len(rg.columns) { continue }
 		cc := &rg.columns[li]
 		if !cc.has_meta || !cc.meta_data.has_statistics { continue }
-		if !column_stats_may_match(tree.leaves[li].elem, &cc.meta_data.statistics, rg.num_rows, pred) {
+		if !column_stats_may_match(tree.leaves[li].elem, &cc.meta_data.statistics, rg.num_rows, pred, lax_utf8) {
 			return false
 		}
 	}
@@ -398,7 +306,7 @@ nested_row_matches_filter :: proc "contextless" (
 			if pred.op != .Is_Null { return false }
 			continue
 		}
-		if !row_cell_matches_pred(slab, row_nodes[matched_val], pred) {
+		if !tape.col_cell_matches_pred(slab, row_nodes[matched_val], pred, number_value) {
 			return false
 		}
 	}
@@ -437,8 +345,9 @@ pred_matches_schema_elem :: proc "contextless" (se: ^Schema_Element, pred: Stat_
 		}
 	case .Float, .Double:
 		#partial switch v in pred.value {
-		case i64, u64: return true
-		case f64:      return !math.is_nan(v)
+		case i64: return v > -(i64(1) << 53) && v < (i64(1) << 53)
+		case u64: return v < (u64(1) << 53)
+		case f64: return !math.is_nan(v)
 		}
 	case .Boolean:
 		_, ok := pred.value.(bool)
@@ -500,7 +409,7 @@ resolve_stat_preds :: #force_no_inline proc "contextless" (
 
 // Returns false iff `rg`'s column statistics prove no row in `rg` can satisfy `preds`.
 @(private, require_results)
-resolved_rg_may_match :: proc "contextless" (rg: ^Row_Group, tree: ^Schema_Tree, preds: []Resolved_Pred) -> bool {
+resolved_rg_may_match :: proc "contextless" (rg: ^Row_Group, tree: ^Schema_Tree, preds: []Resolved_Pred, lax_utf8 := false) -> bool {
 	if len(preds) == 0 {
 		return true
 	}
@@ -515,7 +424,7 @@ resolved_rg_may_match :: proc "contextless" (rg: ^Row_Group, tree: ^Schema_Tree,
 		if !cc.has_meta || !cc.meta_data.has_statistics {
 			continue
 		}
-		if !column_stats_may_match(tree.leaves[rp.leaf_idx].elem, &cc.meta_data.statistics, rg.num_rows, rp.pred) {
+		if !column_stats_may_match(tree.leaves[rp.leaf_idx].elem, &cc.meta_data.statistics, rg.num_rows, rp.pred, lax_utf8) {
 			return false
 		}
 	}

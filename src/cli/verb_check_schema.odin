@@ -7,6 +7,7 @@ import "core:strings"
 import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:lib/schema/schema"
+import "stury:stury"
 
 @(private)
 check_bytes_schema :: proc(
@@ -52,7 +53,11 @@ check_bytes_schema :: proc(
 	e, _ := engine.entry_of_spec(sp)
 	opt_fam := e.format.options if e.format != nil else .None
 	is_xml := .Xml_Arrays in e.caps
-	use_doc := (opt_fam == .Dsv && o.dsv_tolerate != {}) || (is_xml && (o.xml_tolerate != {} || o.xml_arrays != .Auto)) || (e.family == .Json && o.json_tolerate != {})
+	// A SQL DDL table checked as an array of rows (tabular input) also runs
+	// the foreign-key pass below when it self-references: the main checker
+	// judges rows alone, so only a built document can see the whole table.
+	fk_self := stury.ddl_has_self_fk(sc.description)
+	use_doc := (opt_fam == .Dsv && o.dsv_tolerate != {}) || (is_xml && (o.xml_tolerate != {} || o.xml_arrays != .Auto)) || (e.family == .Json && o.json_tolerate != {}) || (fk_self && schema_array_for_entry(o, e))
 	res: engine.Check_Result
 	if use_doc {
 		doc, berr := engine.build(src, sp, read_opts_of(o, sp, nil, xml_transcoded = xml_transcoded), alloc)
@@ -65,11 +70,19 @@ check_bytes_schema :: proc(
 		}
 		check_dups := tape.Duplicates.All if (is_xml && o.xml_arrays != .Auto && (o.dups == .Default || o.dups == .Group)) else o.dups
 		res = engine.check_document(&doc, &sc.plan, {dups = check_dups, best_match = true, skip_formats = o.no_formats, budget = o.budget}, &sink, alloc)
+		if fk_self && res.err.walk_err == nil && res.err.kind != .No_Memory && res.err.kind != .Exceeded {
+			n_fk, fk_oom := stury.check_ddl_foreign_keys(&doc, sc.description, &sink, alloc)
+			if n_fk > 0 { res.valid = false }
+			if fk_oom {
+				res.valid = false
+				if res.err.kind == .None { res.err = {kind = .No_Memory} }
+			}
+		}
 	} else {
 		dopts := o.dsv_in if (opt_fam == .Dsv && (o.dsv_in_set || o.infer)) else {}
 		yopts := tape.Yaml_Options{dialect = o.yaml_schema} if (opt_fam == .Yaml && o.yaml_schema_set) else {}
 		xopts := tape.Xml_Options{infer = o.infer, transcoded = xml_transcoded} if (opt_fam == .Xml && (o.infer || xml_transcoded)) else {}
-		sopts := tape.Sheet_Options{sheet = o.sheet_in.sheet, no_header = o.dsv_in.no_header, all_sheets = o.sheet_in.all_sheets} if opt_fam == .Sheet else {}
+		sopts := tape.Sheet_Options{sheet = o.sheet_in.sheet, no_header = o.dsv_in.no_header, all_sheets = o.sheet_in.all_sheets, header_row = o.sheet_in.header_row, flags = o.sheet_in.flags, selector = o.sheet_in.selector} if opt_fam == .Sheet else {}
 		res = engine.check_schema(src, sp, &sc.plan, {dups = o.dups, best_match = true, skip_formats = o.no_formats, budget = o.budget}, &sink, alloc, dopts, yopts, xopts, sopts)
 	}
 	defer engine.check_result_destroy(&res)

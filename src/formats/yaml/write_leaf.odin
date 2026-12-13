@@ -147,7 +147,9 @@ put_cell_key :: #force_no_inline proc(l: ^Layout, flow: bool) -> (explicit, ok: 
 
 @(private)
 kept_flow :: proc(l: ^Layout, node: tape.Node_Index) -> bool {
-	if l.own { return is_flow(l.w.doc, l.w.nodes[node]) }
+	if l.own {
+		return is_flow(l.w.doc, l.w.nodes[node]) && !holds_inner_fact(l.w.doc, node)
+	}
 	if l.styled && tape.style(l.w.doc, node) == .Flow {
 		return !holds_inner_fact(l.w.doc, node)
 	}
@@ -156,7 +158,7 @@ kept_flow :: proc(l: ^Layout, node: tape.Node_Index) -> bool {
 
 @(private = "file")
 holds_inner_fact :: proc "contextless" (doc: ^tape.Document, node: tape.Node_Index) -> bool #no_bounds_check {
-	if len(doc.facts) == 0 { return false }
+	if doc.present & tape.COMMENTS == {} || len(doc.facts) == 0 { return false }
 	end := tape.node_after(doc, node)
 	lo, hi := 0, len(doc.facts)
 	for lo < hi {

@@ -5,10 +5,12 @@
  * - Zero global mutable state. Every operation is thread-safe when operating on
  *   distinct arenas/overlays.
  * - `stury_arena_t` is caller-owned. Output byte buffers (`stury_write`,
- *   `stury_convert`, `stury_fmt_range`, `stury_overlay_commit`,
- *   `stury_zstd_decompress`, `stury_zstd_compress`) and formatted error messages
- *   (`stury_err_t.message`) allocated in an arena remain valid until
- *   `stury_arena_reset` or `stury_arena_free`.
+ *   `stury_write_ex`, `stury_convert`, `stury_fmt_range`, `stury_overlay_commit`,
+ *   `stury_overlay_commit_ex`, `stury_inspect`, `stury_doc_page_json`,
+ *   `stury_schema_check_errors`, `stury_schema_infer`, `stury_schema_diff`,
+ *   `stury_diff`, `stury_zstd_decompress`, `stury_zstd_compress`) and formatted
+ *   error messages (`stury_err_t.message`) allocated in an arena remain valid
+ *   until `stury_arena_reset` or `stury_arena_free`.
  * - Independent handles (`stury_doc_t`, `stury_overlay_t`, `stury_schema_t`,
  *   `stury_jq_t`, `stury_jsonpath_t`, `stury_sql_t`, `stury_xpath_t`,
  *   `stury_html_rewriter_t`, `stury_zstd_dict_t`) own their internal storage
@@ -22,10 +24,12 @@
  *   programs, Zstandard dictionaries, and built documents are immutable and
  *   safe to share concurrently across threads.
  * - Wherever `stury_arena_t *a` is used only for error messages (i.e. all calls
- *   except `stury_write`, `stury_convert`, `stury_fmt_range`,
- *   `stury_overlay_commit`, `stury_zstd_decompress`, and `stury_zstd_compress`,
- *   which allocate output buffers in `a`), passing `a == NULL` is allowed and
- *   falls back to static NUL-terminated error strings.
+ *   except `stury_write`, `stury_write_ex`, `stury_convert`, `stury_fmt_range`,
+ *   `stury_overlay_commit`, `stury_overlay_commit_ex`, `stury_inspect`,
+ *   `stury_doc_page_json`, `stury_schema_check_errors`, `stury_schema_infer`,
+ *   `stury_schema_diff`, `stury_diff`, `stury_zstd_decompress`, and
+ *   `stury_zstd_compress`, which allocate output buffers in `a`), passing
+ *   `a == NULL` is allowed and falls back to static NUL-terminated error strings.
  * - Callback slices (`bytes`, `norm_path`) delivered to `stury_emit_fn` and
  *   `stury_jsonpath_emit_fn` are borrowed only for the duration of the callback
  *   invocation and are NOT guaranteed to be NUL-terminated; callers that keep
@@ -132,6 +136,10 @@ enum {
     STURY_FACT_NAME             = 1u << 14,
     STURY_FACT_CONTENT          = 1u << 15,
     STURY_FACT_ABSENT           = 1u << 16,
+    STURY_FACT_TEMPLATE_SYNTAX  = 1u << 17,
+    STURY_FACT_FORMULA          = 1u << 18,
+    STURY_FACT_MERGE            = 1u << 19,
+    STURY_FACT_HIDDEN           = 1u << 20,
     STURY_FACTS_COMMENTS        = STURY_FACT_COMMENT | STURY_FACT_COMMENT_INLINE | STURY_FACT_COMMENT_FOOT
 };
 
@@ -257,6 +265,58 @@ stury_err_t stury_write(
     stury_facts_t     *dropped
 );
 
+/* Flags for `stury_write_opts_t.flags`. */
+enum {
+    STURY_WRITE_TAB         = 1u << 0,
+    STURY_WRITE_SORT_KEYS   = 1u << 1,
+    STURY_WRITE_ASCII       = 1u << 2,
+    STURY_WRITE_NO_HEADER   = 1u << 3,
+    STURY_WRITE_CRLF        = 1u << 4,
+    STURY_WRITE_GROW_HEADER = 1u << 5,
+    STURY_WRITE_ALLOW_MIXED = 1u << 6
+};
+
+/* Record framing for `stury_write_opts_t.framing` (JSON family). */
+enum {
+    STURY_FRAMING_NONE  = 0,
+    STURY_FRAMING_LINES = 1, /* NDJSON */
+    STURY_FRAMING_SEQ   = 2  /* RFC 7464 JSON-seq */
+};
+
+/* YAML dialect for `stury_write_opts_t.yaml_dialect`. */
+enum {
+    STURY_YAML_CORE     = 0,
+    STURY_YAML_JSON     = 1,
+    STURY_YAML_FAILSAFE = 2,
+    STURY_YAML_1_1      = 3
+};
+
+/* Extended write options for `stury_write_ex` (NULL or zero-initialized = compact defaults). */
+typedef struct stury_write_opts {
+    uint32_t    struct_size;    /* sizeof(stury_write_opts_t), or 0 for default */
+    uint32_t    flags;          /* STURY_WRITE_* bitmask */
+    uint8_t     indent;         /* Spaces per level; 0 + !TAB = compact */
+    uint8_t     framing;        /* STURY_FRAMING_* */
+    uint8_t     delim;          /* DSV delimiter byte (0 = spec default) */
+    uint8_t     yaml_dialect;   /* STURY_YAML_* */
+    uint8_t     _reserved[4];   /* Must be zero */
+    const char *xml_root;       /* Nullable: XML wrapper element name */
+    size_t      xml_root_len;
+    const char *sheet_name;     /* Nullable: XLSX/ODS output sheet name */
+    size_t      sheet_name_len;
+} stury_write_opts_t;
+
+/* Requires non-NULL `a` (output buffer is allocated in `a`); `opts` and `dropped` are optional. */
+stury_err_t stury_write_ex(
+    stury_arena_t            *a,
+    const stury_doc_t        *doc,
+    stury_format_t            to,
+    const stury_write_opts_t *opts,
+    uint8_t                 **out,
+    size_t                   *out_len,
+    stury_facts_t            *dropped
+);
+
 /* Requires non-NULL `a` (output buffer is allocated in `a`); `budget` and `dropped` are optional. */
 stury_err_t stury_convert(
     stury_arena_t        *a,
@@ -362,6 +422,16 @@ stury_err_t stury_overlay_set_int(
     const char      *pointer,
     size_t           pointer_len,
     int64_t          val
+);
+
+/* Parses a single strict RFC 8259 JSON value and assigns it structurally at `pointer`. */
+stury_err_t stury_overlay_set_json(
+    stury_arena_t   *a,
+    stury_overlay_t *ov,
+    const char      *pointer,
+    size_t           pointer_len,
+    const uint8_t   *json,
+    size_t           json_len
 );
 
 /* Deleting a missing path is an idempotent no-op and returns STURY_OK. */
@@ -622,6 +692,307 @@ stury_err_t stury_zstd_compress(
     const stury_zstd_dict_t *dict,
     uint8_t                **out,
     size_t                  *out_len
+);
+
+/* -------------------------------------------------------------------------
+ * Extended document build options, inspection, and paginated JSON view
+ * ------------------------------------------------------------------------- */
+
+/* Flags for `stury_build_opts_t.flags`. */
+enum {
+    STURY_BUILD_NO_HEADER          = 1u << 0,
+    STURY_BUILD_ALL_SHEETS         = 1u << 1,
+    STURY_BUILD_SKIP_HIDDEN_ROWS   = 1u << 2,
+    STURY_BUILD_SKIP_HIDDEN_COLS   = 1u << 3,
+    STURY_BUILD_INFER_TYPES        = 1u << 4,
+    STURY_BUILD_SKIP_HIDDEN_SHEETS = 1u << 5
+};
+
+/* Duplicate-key policy for `stury_build_opts_t.dups_policy`. */
+enum {
+    STURY_DUPS_DEFAULT = 0,
+    STURY_DUPS_LAST    = 1,
+    STURY_DUPS_FIRST   = 2,
+    STURY_DUPS_ALL     = 3,
+    STURY_DUPS_REFUSE  = 4,
+    STURY_DUPS_GROUP   = 5
+};
+
+/* Spreadsheet selector mode for `stury_build_opts_t.sheet_selector`. */
+enum {
+    STURY_SHEET_SELECTOR_SHEET        = 0, /* Worksheet name or 0-based index (default) */
+    STURY_SHEET_SELECTOR_TABLE        = 1, /* Excel Table name / displayName */
+    STURY_SHEET_SELECTOR_RANGE        = 2, /* A1 cell range (e.g. "A1:D10" or "Sheet2!B2:E20") */
+    STURY_SHEET_SELECTOR_DEFINED_NAME = 3  /* Workbook or sheet defined name */
+};
+
+/* Flags for `stury_doc_page_json`. */
+enum {
+    STURY_PAGE_INCLUDE_FACTS = 1u << 0 /* Include per-cell formulas/comments/merges in `cell_facts` */
+};
+
+/* Extended build/read options (NULL or zero-initialized = defaults). */
+typedef struct stury_build_opts {
+    uint32_t       struct_size;    /* sizeof(stury_build_opts_t), or 0 for default */
+    uint32_t       flags;          /* STURY_BUILD_* bitmask */
+    stury_budget_t budget;         /* Resource limits (0 fields = default/unlimited) */
+    int32_t        sheet_selector; /* STURY_SHEET_SELECTOR_* (0=Sheet, 1=Table, 2=Range, 3=Defined_Name) */
+    uint32_t       header_row;     /* 1-based worksheet header row (0 = default/first) */
+    uint8_t        csv_delim;      /* Delimiter byte for CSV/TSV/plain DSV (0 = format default) */
+    uint8_t        dups_policy;    /* STURY_DUPS_* policy (0 = format default) */
+    uint8_t        _reserved[6];   /* Must be zero */
+    const char    *sheet_name;     /* Target selector string (sheet/table/range/defined name) */
+    size_t         sheet_name_len; /* Byte length of sheet_name */
+} stury_build_opts_t;
+
+/*
+ * Inspects `src` in format `fmt` and writes a compact UTF-8 JSON metadata summary
+ * (format, size, sheets/columns/row counts, facts, etc.) into `a`.
+ * Requires non-NULL `a`; `budget` is optional.
+ */
+stury_err_t stury_inspect(
+    stury_arena_t        *a,
+    const uint8_t        *src,
+    size_t                len,
+    stury_format_t        fmt,
+    const stury_budget_t *budget,
+    uint8_t             **out_json,
+    size_t               *out_json_len
+);
+
+/*
+ * Builds an independent `stury_doc_t` (freed by `stury_doc_free`) with extended
+ * format options (`opts` is optional).
+ */
+stury_err_t stury_build_ex(
+    stury_arena_t            *a,
+    const uint8_t            *src,
+    size_t                    len,
+    stury_format_t            fmt,
+    const stury_build_opts_t *opts,
+    stury_doc_t             **out_doc
+);
+
+/*
+ * Serializes a paginated JSON view of `doc` into `a`:
+ * `{ "total_rows": N, "offset": O, "limit": L, "headers": [...], "rows": [...], "cell_facts"?: {...} }`.
+ * Passing `limit == 0` defaults to 100 rows.
+ * For root arrays, pages array elements; for non-array roots, treats the root as 1 row.
+ * Requires non-NULL `a`; `out_total_rows` is optional; pass `STURY_PAGE_INCLUDE_FACTS` in `flags`
+ * to include per-cell formulas, comments, and merges keyed by RFC 6901 JSON Pointer.
+ */
+stury_err_t stury_doc_page_json(
+    stury_arena_t     *a,
+    const stury_doc_t *doc,
+    uint64_t           offset,
+    uint64_t           limit,
+    uint32_t           flags,
+    uint8_t          **out_json,
+    size_t            *out_json_len,
+    uint64_t          *out_total_rows
+);
+
+/* -------------------------------------------------------------------------
+ * Schema suite (JSON Schema, SQL DDL, XSD, DTD), detailed errors, infer, diff
+ * ------------------------------------------------------------------------- */
+
+typedef uint32_t stury_schema_lang_t;
+enum {
+    STURY_SCHEMA_JSON = 0,
+    STURY_SCHEMA_DDL  = 1,
+    STURY_SCHEMA_XSD  = 2,
+    STURY_SCHEMA_DTD  = 3
+};
+
+/*
+ * Compiles a schema in `lang` (`STURY_SCHEMA_JSON`, `STURY_SCHEMA_DDL`,
+ * `STURY_SCHEMA_XSD`, or `STURY_SCHEMA_DTD`).
+ * For `STURY_SCHEMA_DDL`, compiles with `as_array = true` so the resulting schema
+ * validates whole tabular documents (arrays of row objects) directly.
+ * `a` is optional (used only for formatted error messages).
+ */
+stury_err_t stury_schema_compile_ex(
+    stury_arena_t       *a,
+    const uint8_t       *schema_src,
+    size_t               schema_len,
+    stury_schema_lang_t  lang,
+    stury_schema_t     **out
+);
+
+/*
+ * Validates `src` against `schema` and collects up to `max_errors` (0 = unlimited)
+ * structured diagnostics as a UTF-8 JSON array in `a`:
+ * `[{"path": "...", "line": N, "col": M, "at": U, "keyword": "...", "message": "..."}]`.
+ * Requires non-NULL `a`; `build_opts` and `out_valid` are optional.
+ * On schema validation failure, sets `*out_valid = false`, populates `out_errors_json`,
+ * and returns `STURY_ERR_SCHEMA_INVALID`.
+ */
+stury_err_t stury_schema_check_errors(
+    stury_arena_t            *a,
+    const stury_schema_t     *schema,
+    const uint8_t            *src,
+    size_t                    len,
+    stury_format_t            fmt,
+    const stury_build_opts_t *build_opts,
+    uint32_t                  max_errors,
+    bool                     *out_valid,
+    uint8_t                 **out_errors_json,
+    size_t                   *out_errors_json_len
+);
+
+/*
+ * Infers a schema from `doc` in `target_lang` (STURY_SCHEMA_JSON or STURY_SCHEMA_DDL)
+ * and writes UTF-8 text into `a`. Returns STURY_ERR_UNSUPPORTED for unsupported languages.
+ */
+stury_err_t stury_schema_infer(
+    stury_arena_t       *a,
+    const stury_doc_t   *doc,
+    stury_schema_lang_t  target_lang,
+    uint8_t            **out,
+    size_t              *out_len
+);
+
+/*
+ * Compares `old_schema` against `new_schema` for backward/forward compatibility and
+ * writes UTF-8 JSON `{ "backward", "forward", "changes", "witness_backward"?, "witness_forward"? }`
+ * into `a`.
+ */
+stury_err_t stury_schema_diff(
+    stury_arena_t        *a,
+    const stury_schema_t *old_schema,
+    const stury_schema_t *new_schema,
+    uint8_t             **out_json,
+    size_t               *out_json_len
+);
+
+/* -------------------------------------------------------------------------
+ * Sandboxed cross-file query evaluation (SQL and jq)
+ * ------------------------------------------------------------------------- */
+
+/*
+ * Host-provided callback resolving a referenced external source name (such as SQL
+ * `FROM 'file.csv'` / `JOIN 'file.csv'` or named aux binding) to an in-memory byte
+ * slice owned by the host for the duration of the eval call.
+ * Set `*out_fmt = STURY_FORMAT_UNKNOWN` to auto-detect from `name` or bytes.
+ * `out_build_opts` is pre-zeroed by stury with `out_build_opts->struct_size`
+ * pre-populated to the callee's `sizeof(stury_build_opts_t)` capacity; hosts
+ * should check `out_build_opts->struct_size` before writing fields added in
+ * newer ABI revisions and leave `struct_size` unchanged (or set to 0 /
+ * `sizeof(stury_build_opts_t)`). Return false to refuse or signal not-found.
+ */
+typedef bool (*stury_source_resolve_fn)(
+    void               *ctx,
+    const char         *name,
+    size_t              name_len,
+    const uint8_t     **out_bytes,
+    size_t             *out_len,
+    stury_format_t     *out_fmt,
+    stury_build_opts_t *out_build_opts
+);
+
+/* Flags for `stury_eval_opts_t.flags`. */
+enum {
+    STURY_EVAL_WHERE = 1u << 0 /* Emit provenance envelope {"value":<v>,"path"?:...,"line"?:N,"col"?:M,"at"?:B} */
+};
+
+typedef struct stury_eval_opts {
+    uint32_t                  struct_size;  /* sizeof(stury_eval_opts_t), or 0 for default */
+    uint32_t                  flags;        /* STURY_EVAL_* bitmask (0 = default) */
+    stury_budget_t            budget;       /* Resource limits (0 fields = default/unlimited) */
+    stury_source_resolve_fn   resolve;      /* Optional sandboxed external source resolver */
+    void                     *resolve_ctx;  /* Opaque context passed to `resolve` */
+    const stury_build_opts_t *primary_opts; /* Optional build/parse options for primary `src` */
+} stury_eval_opts_t;
+
+/*
+ * Evaluates compiled SQL `prog` with optional primary input (`src == NULL` and `len == 0`
+ * is permitted when the query reads exclusively from resolved external sources) and
+ * sandboxed external source resolution via `opts->resolve`.
+ */
+stury_err_t stury_sql_eval_ex(
+    stury_arena_t           *a,
+    const stury_sql_t       *prog,
+    const uint8_t           *src,
+    size_t                   len,
+    stury_format_t           fmt,
+    const stury_eval_opts_t *opts,
+    stury_emit_fn            emit,
+    void                    *emit_ctx
+);
+
+/*
+ * Evaluates compiled jq `prog` with optional primary format options and sandboxed
+ * external source resolution via `opts->resolve`.
+ */
+stury_err_t stury_jq_eval_ex(
+    stury_arena_t           *a,
+    const stury_jq_t        *prog,
+    const uint8_t           *src,
+    size_t                   len,
+    stury_format_t           fmt,
+    const stury_eval_opts_t *opts,
+    stury_emit_fn            emit,
+    void                    *emit_ctx
+);
+
+/* -------------------------------------------------------------------------
+ * Extended surgical overlay commit, jq overlay update, and document diff
+ * ------------------------------------------------------------------------- */
+
+/* Flags for `stury_overlay_commit_ex`. */
+enum {
+    STURY_COMMIT_REFLOW             = 1u << 0,
+    STURY_COMMIT_EDIT_ANCHORS       = 1u << 1,
+    STURY_COMMIT_OVERWRITE_FORMULAS = 1u << 2
+};
+
+/*
+ * Commits edits in `ov` to bytes allocated in `a` with extended commit flags.
+ * Pass `target == STURY_FORMAT_UNKNOWN` to commit in the base document's own format.
+ * `dropped` is optional.
+ */
+stury_err_t stury_overlay_commit_ex(
+    stury_arena_t   *a,
+    stury_overlay_t *ov,
+    stury_format_t   target,
+    uint32_t         flags,
+    uint8_t        **out,
+    size_t          *out_len,
+    stury_facts_t   *dropped
+);
+
+/*
+ * Applies a compiled jq update filter `prog` onto `ov` in place (reconciling the
+ * single output value back onto `ov` while preserving document-origin formatting).
+ * `a` and `budget` are optional.
+ */
+stury_err_t stury_overlay_apply_jq(
+    stury_arena_t        *a,
+    stury_overlay_t      *ov,
+    const stury_jq_t     *prog,
+    const stury_budget_t *budget
+);
+
+typedef uint32_t stury_diff_mode_t;
+enum {
+    STURY_DIFF_VALUE      = 0,
+    STURY_DIFF_SHAPE      = 1,
+    STURY_DIFF_JSON_PATCH = 2
+};
+
+/*
+ * Diffs two parsed documents according to `mode` and writes UTF-8 JSON into `a`:
+ * - STURY_DIFF_VALUE: JSON array of structural changes `[{path, op, old?, new?}]`
+ * - STURY_DIFF_SHAPE: JSON schema comparison `{backward, forward, changes, witness_backward?, witness_forward?}`
+ * - STURY_DIFF_JSON_PATCH: RFC 6902 JSON Patch array `[{op, path, value?}]`
+ */
+stury_err_t stury_diff(
+    stury_arena_t     *a,
+    const stury_doc_t *old_doc,
+    const stury_doc_t *new_doc,
+    stury_diff_mode_t  mode,
+    uint8_t          **out_json,
+    size_t            *out_json_len
 );
 
 #ifdef __cplusplus

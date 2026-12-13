@@ -35,10 +35,11 @@ Cell_Payload :: struct #raw_union {
 
 @(private)
 Cell :: struct {
-	val:  Cell_Payload,
-	kind: Cell_Kind,
+	val:       Cell_Payload,
+	kind:      Cell_Kind,
+	date_kind: tape.Date_Kind, // `.None` unless `kind == .String` and the text is a native date/time
 }
-#assert(size_of(Cell) == 16)
+#assert(size_of(Cell) == 16 && offset_of(Cell, date_kind) == 9)
 
 @(private)
 cell_bool :: #force_inline proc "contextless" (v: bool) -> Cell {
@@ -61,26 +62,87 @@ cell_str :: #force_inline proc "contextless" (lo, n: u32) -> Cell {
 }
 
 @(private)
+cell_date_str :: #force_inline proc "contextless" (lo, n: u32, dk: tape.Date_Kind) -> Cell {
+	return {val = {str = {lo = lo, n = n}}, kind = .String, date_kind = dk}
+}
+
+@(private)
 Parsed_Row :: struct {
 	cell_lo: u32,
 	cell_n:  u32,
+	row_num: u32, // 1-based worksheet row coordinate (for `--header-row` alignment on sparse sheets)
+	hidden:  bool,
+}
+
+@(private)
+Parsed_Formula :: struct {
+	row_num:          u32,
+	col:              u32, // 0-based physical OOXML column index
+	text_lo:          u32,
+	text_n:           u32,
+	is_shared_master: bool,
+	is_shared_slave:  bool,
+	is_array_master:  bool,
+	is_array_slave:   bool,
+}
+
+@(private)
+Parsed_Comment :: struct {
+	row_num: u32,
+	col:     u32, // 0-based physical OOXML column index
+	text_lo: u32,
+	text_n:  u32,
+}
+
+@(private)
+Parsed_Merge :: struct {
+	row_lo: u32,
+	row_hi: u32,
+	col_lo: u32,
+	col_hi: u32,
+	ref_lo: u32,
+	ref_n:  u32,
 }
 
 @(private)
 Parsed_Sheet :: struct {
-	name_lo:  u32,
-	name_n:   u32,
-	rows:     [dynamic]Parsed_Row,
-	cells:    [dynamic]Cell,
-	max_cols: int,
+	name_lo:                u32,
+	name_n:                 u32,
+	target_lo:              u32,
+	target_n:               u32,
+	table_target_lo:        u32,
+	table_target_n:         u32,
+	table_totals_row_count: int,
+	col_offset:             u32, // 0-based physical OOXML column offset (from --table / --range)
+	col_limit:              u32, // 0 = unbounded, else max logical columns in slice
+	row_lo_bound:           u32, // 0 = unbounded, else 1-based physical row floor
+	row_hi_bound:           u32, // 0 = unbounded, else 1-based physical row ceiling
+	rows:                   [dynamic]Parsed_Row,
+	cells:                  [dynamic]Cell,
+	hidden_cols:            [dynamic]u32, // sorted 0-based indices of hidden columns (empty when none)
+	col_map:                [dynamic]u32, // logical col index -> 0-based physical OOXML col index (empty = identity + col_offset)
+	formulas:               [dynamic]Parsed_Formula,
+	comments:               [dynamic]Parsed_Comment,
+	merges:                 [dynamic]Parsed_Merge,
+	max_cols:               int,
+	state:                  Sheet_State,
+	has_hidden_rows:        bool,
 }
 
 @(private)
 Parsed_Workbook :: struct {
-	sheets:    [dynamic]Parsed_Sheet,
-	strings:   [dynamic]u8,
-	tolerated: bool,
-	allocator: runtime.Allocator,
+	sheets:            [dynamic]Parsed_Sheet,
+	strings:           [dynamic]u8,
+	tolerated:         bool,
+	date_1904:         bool,
+	has_dates:         bool, // a parsed cell carries a native date kind
+	has_formulas:      bool, // a parsed cell carried a formula
+	has_merges:        bool, // a parsed sheet declared merged cell ranges
+	has_styles:        bool, // a parsed cell carried a non-date style
+	// A hidden blank row was seen but never materialized (leading blanks before the header in
+	// headed mode, or trailing blanks dropped at sheet end); still counts as hidden content.
+	has_hidden_blanks: bool,
+	allocator:         runtime.Allocator,
 }
 
 @(private)
@@ -93,13 +155,33 @@ workbook_init :: proc(wb: ^Parsed_Workbook, allocator: runtime.Allocator) {
 }
 
 @(private)
+parsed_sheet_destroy :: proc(s: ^Parsed_Sheet) {
+	delete(s.rows)
+	delete(s.cells)
+	delete(s.hidden_cols)
+	delete(s.col_map)
+	delete(s.formulas)
+	delete(s.comments)
+	delete(s.merges)
+	s^ = {}
+}
+
+// Maps logical (visible, sliced) 0-based column index `ci` to 0-based physical OOXML column index.
+@(private)
+sheet_phys_col :: #force_inline proc "contextless" (ps: ^Parsed_Sheet, ci: int) -> u32 #no_bounds_check {
+	if ci >= 0 && ci < len(ps.col_map) {
+		return ps.col_map[ci]
+	}
+	return ps.col_offset + u32(ci)
+}
+
+@(private)
 workbook_destroy :: proc(wb: ^Parsed_Workbook) {
 	if wb == nil {
 		return
 	}
 	for &s in wb.sheets {
-		delete(s.rows)
-		delete(s.cells)
+		parsed_sheet_destroy(&s)
 	}
 	delete(wb.sheets)
 	delete(wb.strings)
@@ -384,12 +466,127 @@ bump_steps :: #force_inline proc "contextless" (steps: ^u64, limit: u64, delta: 
 	return nil
 }
 
-// Materializes deferred non-trailing empty rows into `ps` under node, memory, and step budgets.
-// Trailing blank rows stay O(1) while interior blanks preserve row order.
+@(private)
+Pending_Blank_Run :: struct {
+	start:  u64,
+	count:  u64,
+	hidden: bool,
+}
+
+@(private)
+Pending_Blank_Queue :: struct {
+	runs:       [dynamic]Pending_Blank_Run,
+	total:      u64,
+	any_hidden: bool,
+	overflow:   tape.Error,
+}
+
+@(private)
+pending_blanks_make :: proc(allocator: runtime.Allocator) -> Pending_Blank_Queue {
+	return {runs = make([dynamic]Pending_Blank_Run, allocator)}
+}
+
+@(private)
+pending_blanks_destroy :: proc(q: ^Pending_Blank_Queue) {
+	delete(q.runs)
+	q^ = {}
+}
+
+@(private)
+pending_blanks_clear :: proc(q: ^Pending_Blank_Queue) {
+	clear(&q.runs)
+	q.total = 0
+	q.any_hidden = false
+	q.overflow = nil
+}
+
+@(private = "file", require_results)
+blank_rows_budget_err :: proc "contextless" (
+	existing_rows: u64,
+	pending_rows: u64,
+	eff_cols: u64,
+	node_cell_cap: u64,
+	total_cells: u64,
+	budget: tape.Budget,
+) -> tape.Error {
+	if pending_rows > u64(MAX_SHEET_ROWS) || existing_rows + pending_rows >= u64(MAX_SHEET_ROWS) {
+		return tape.Exceeded{at = 0, kind = .Nodes}
+	}
+	if total_cells > node_cell_cap || pending_rows > (node_cell_cap - total_cells) / eff_cols {
+		return tape.Exceeded{at = 0, kind = .Nodes}
+	}
+	if budget.nodes > 0 && (pending_rows > u64(budget.nodes) + 1 || existing_rows + pending_rows > u64(budget.nodes) + 1) {
+		return tape.Exceeded{at = 0, kind = .Nodes}
+	}
+	mem_limit := budget.memory if budget.memory > 0 else DEFAULT_MAX_INFLATE
+	if (existing_rows + pending_rows) * size_of(Parsed_Row) > mem_limit {
+		return tape.Exceeded{at = 0, kind = .Memory}
+	}
+	return nil
+}
+
+// Enqueues deferred blank rows without materializing them. Adjacent contiguous runs with the same
+// hidden flag coalesce; runs exceeding row/node/memory budgets collapse into `q.overflow` so
+// trailing blank runs stay bounded and discard cleanly at sheet end, while any subsequent non-empty
+// row surfaces the budget error on flush.
 @(private, require_results)
-flush_pending_empty_rows :: proc(
+pending_blanks_push :: proc(
+	q: ^Pending_Blank_Queue,
+	existing_rows: u64,
+	start: u64,
+	count: u64,
+	hidden: bool,
+	ps_max_cols: int,
+	no_header: bool,
+	node_cell_cap: u64,
+	total_cells: u64,
+	budget: tape.Budget,
+) -> tape.Error {
+	if count == 0 {
+		return nil
+	}
+	if hidden {
+		q.any_hidden = true
+	}
+	if q.overflow != nil {
+		return nil
+	}
+	cap_rows := u64(MAX_SHEET_ROWS) + 1
+	add := min(count, cap_rows)
+	new_total := cap_rows if q.total > cap_rows - add else q.total + add
+
+	min_eff_cols := u64(1) if no_header else max(u64(ps_max_cols), u64(1))
+	if berr := blank_rows_budget_err(existing_rows, new_total, min_eff_cols, node_cell_cap, total_cells, budget); berr != nil {
+		q.total = new_total
+		q.overflow = berr
+		clear(&q.runs)
+		return nil
+	}
+
+	q.total = new_total
+	if len(q.runs) > 0 {
+		last := &q.runs[len(q.runs) - 1]
+		if last.hidden == hidden && last.count <= max(u64) - last.start && last.start + last.count == start {
+			last.count += count
+			return nil
+		}
+	}
+	mem_limit := budget.memory if budget.memory > 0 else DEFAULT_MAX_INFLATE
+	if (u64(len(q.runs)) + 1) * size_of(Pending_Blank_Run) > mem_limit {
+		q.overflow = tape.Exceeded{at = 0, kind = .Memory}
+		clear(&q.runs)
+		return nil
+	}
+	append(&q.runs, Pending_Blank_Run{start = start, count = count, hidden = hidden}) or_return
+	return nil
+}
+
+// Materializes deferred non-trailing empty rows into `ps` under node, memory, and step budgets.
+// Trailing blank rows stay O(1) while interior blanks preserve row coordinates and hidden flags.
+@(private, require_results)
+flush_pending_blank_runs :: proc(
 	ps: ^Parsed_Sheet,
-	pending_empty_rows: ^u64,
+	q: ^Pending_Blank_Queue,
 	trim_n: int,
 	no_header: bool,
 	node_cell_cap: u64,
@@ -398,36 +595,35 @@ flush_pending_empty_rows :: proc(
 	steps: ^u64,
 	step_limit: u64,
 ) -> tape.Error {
-	pend := pending_empty_rows^
+	if q.overflow != nil {
+		return q.overflow
+	}
+	pend := q.total
 	if pend == 0 {
 		return nil
 	}
-	if pend > u64(MAX_SHEET_ROWS) || u64(len(ps.rows)) + pend >= u64(MAX_SHEET_ROWS) {
-		return tape.Exceeded{at = 0, kind = .Nodes}
-	}
 	eff_cols := u64(1) if no_header else max(u64(ps.max_cols), u64(trim_n), u64(1))
-	if total_cells^ > node_cell_cap || pend > (node_cell_cap - total_cells^) / eff_cols {
-		return tape.Exceeded{at = 0, kind = .Nodes}
-	}
-	if budget.nodes > 0 && (pend > u64(budget.nodes) + 1 || u64(len(ps.rows)) + pend > u64(budget.nodes) + 1) {
-		return tape.Exceeded{at = 0, kind = .Nodes}
-	}
-	mem_limit := budget.memory if budget.memory > 0 else DEFAULT_MAX_INFLATE
-	if (u64(len(ps.rows)) + pend) * size_of(Parsed_Row) > mem_limit {
-		return tape.Exceeded{at = 0, kind = .Memory}
-	}
+	blank_rows_budget_err(u64(len(ps.rows)), pend, eff_cols, node_cell_cap, total_cells^, budget) or_return
 	if step_limit > 0 {
 		bump_steps(steps, step_limit, pend) or_return
 	}
 	old_n := len(ps.rows)
 	new_n := old_n + int(pend)
 	non_zero_resize(&ps.rows, new_n) or_return
-	empty_row := Parsed_Row{cell_lo = u32(len(ps.cells)), cell_n = 0}
-	for k in old_n ..< new_n {
-		ps.rows[k] = empty_row
+	empty_lo := u32(len(ps.cells))
+	dst_i := old_n
+	for run in q.runs {
+		for k in u64(0) ..< run.count {
+			num := run.start + k if k <= max(u64) - run.start else max(u64)
+			ps.rows[dst_i] = {cell_lo = empty_lo, cell_n = 0, row_num = u32(min(num, u64(max(u32)))), hidden = run.hidden}
+			dst_i += 1
+		}
+	}
+	if q.any_hidden {
+		ps.has_hidden_rows = true
 	}
 	total_cells^ += pend * eff_cols
-	pending_empty_rows^ = 0
+	pending_blanks_clear(q)
 	return nil
 }
 

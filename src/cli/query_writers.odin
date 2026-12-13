@@ -103,6 +103,7 @@ report_writer_end_err :: proc(err: engine.Write_Error, osink: ^Out_Stream, stder
 	if ioe, is_io := err.(io.Error); is_io {
 		if preformatted != "" { delete(preformatted, msg_alloc if msg_alloc.procedure != nil else alloc) }
 		osink.failed, osink.io_err = true, ioe
+		if osink.output_exceeded { return report_out_stream_error(osink, stderr_w) }
 		return report_stdout_error(stderr_w, ioe)
 	}
 	if preformatted != "" {
@@ -339,6 +340,7 @@ try_run_files_parallel :: proc(
 		delete(fviews, alloc)
 		delete(finputs, alloc)
 	}
+	for fi in finputs { out_stream_note_input(osink, u64(len(fi.src))) }
 	runner := ensure_lazy_pool(base_runner, lazy_pool, has_lazy_pool, o)
 	fdec: engine.Decision
 	defer_pin_write := o.explain_analyze && pin != nil && pin.out_path != ""

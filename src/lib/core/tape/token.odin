@@ -157,6 +157,12 @@ BINARY_NUM_TEXT :: u16(1 << 4)
 SPELLING_SHARED :: u16(0x001F) // bits 0..4 reserved across formats; bits 5..10 free reserve; bits 11..15 format-defined
 #assert((SPELLING_DECODE | SPELLING_QUOTED | SPELLING_LAX | SPELLING_PLACED | SPELLING_ASCII) == SPELLING_SHARED)
 
+// Set on a `.String` scalar whose text contains live template/interpolation syntax (`${...}` / `%{...}`), not the
+// escaped literal spelling (`$${...}` / `%%{...}`). A document that reads it sets `.Templates` and exposes the fact as
+// `@template_syntax`; a format that does not spell the bit may carry a `.Template_Syntax` fact instead.
+SPELLING_TEMPLATE :: u16(1 << 6)
+#assert(SPELLING_TEMPLATE & SPELLING_SHARED == 0)
+
 // Synthetic member key for character data between child elements in markup formats (`#` cannot start a markup name).
 TEXT_KEY :: "#text"
 

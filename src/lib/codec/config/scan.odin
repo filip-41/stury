@@ -315,12 +315,12 @@ decode_escape :: #force_inline proc "contextless" (e: [^]u8, room: int, mode: Es
 // Iteratively skips a balanced HCL `${...}` or `%{...}` template starting at `start` (pointing at `$` or `%`).
 // Handles nested double-quoted strings containing nested `${...}`/`%{...}`, `$${`/`%%{` escapes,
 // `#`/`//`/`/* */` comments, and nested heredocs `<<EOF` / `<<-EOF` without recursion or allocation.
-// Returns the byte offset immediately after the matching `}`, or `len(raw)` if unbalanced.
+// Returns `(end, true)` with `end` immediately after the matching `}` when balanced, or `(len(raw), false)` / `(start, false)` if unbalanced.
 @(require_results)
-skip_hcl_template_span :: proc "contextless" (raw: []u8, start: int) -> int #no_bounds_check {
+skip_hcl_template_span :: proc "contextless" (raw: []u8, start: int) -> (end: int, ok: bool) #no_bounds_check {
 	n := len(raw)
 	if start + 1 >= n || (raw[start] != '$' && raw[start] != '%') || raw[start + 1] != '{' {
-		return start
+		return start, false
 	}
 	// Packed bitset: bit = 0 inside `${...}`/`%{...}`/`{...}` braces, 1 inside `"..."` string (4,096 levels).
 	STACK_CAP :: 4096
@@ -347,7 +347,7 @@ skip_hcl_template_span :: proc "contextless" (raw: []u8, start: int) -> int #no_
 			}
 			if (c == '$' || c == '%') && i + 1 < n && raw[i + 1] == '{' {
 				if sp >= STACK_CAP {
-					return n
+					return n, false
 				}
 				stack[sp >> 6] &~= u64(1) << uint(sp & 63)
 				sp += 1
@@ -362,14 +362,14 @@ skip_hcl_template_span :: proc "contextless" (raw: []u8, start: int) -> int #no_
 		switch c {
 		case '"':
 			if sp >= STACK_CAP {
-				return n
+				return n, false
 			}
 			stack[sp >> 6] |= u64(1) << uint(sp & 63)
 			sp += 1
 			i += 1
 		case '{':
 			if sp >= STACK_CAP {
-				return n
+				return n, false
 			}
 			stack[sp >> 6] &~= u64(1) << uint(sp & 63)
 			sp += 1
@@ -393,17 +393,17 @@ skip_hcl_template_span :: proc "contextless" (raw: []u8, start: int) -> int #no_
 				for i + 1 < n && !(raw[i] == '*' && raw[i + 1] == '/') {
 					i += 1
 				}
-				i = min(i + 2, n)
+				if i + 1 >= n {
+					return n, false
+				}
+				i += 2
 			} else {
 				i += 1
 			}
 		case '<':
 			if i + 1 < n && raw[i + 1] == '<' {
-				if next_i, ok := skip_hcl_heredoc(raw, i, true); ok {
-					i = next_i
-				} else {
-					i = next_i
-				}
+				next_i, _ := skip_hcl_heredoc(raw, i, true)
+				i = next_i
 			} else {
 				i += 1
 			}
@@ -411,7 +411,7 @@ skip_hcl_template_span :: proc "contextless" (raw: []u8, start: int) -> int #no_
 			i += 1
 		}
 	}
-	return i
+	return i, sp == 0
 }
 
 // Skips an HCL `<<EOF` / `<<-EOF` heredoc starting at `start` (pointing at `<<`).
@@ -510,7 +510,7 @@ decode_quoted_into :: proc "contextless" (raw: []u8, buf: []u8, mode: Escape_Mod
 			continue
 		}
 		if mode == .Hcl && (c == '$' || c == '%') && i + 1 < n && raw[i + 1] == '{' {
-			end := skip_hcl_template_span(raw, i)
+			end, _ := skip_hcl_template_span(raw, i)
 			seg_len := end - i
 			if w + seg_len > len(buf) {
 				return "", false
@@ -596,7 +596,7 @@ quoted_stream_next :: proc "contextless" (r: ^Quoted_Stream) -> (piece: []u8, ok
 		return r.utf[:2], true
 	}
 	if r.mode == .Hcl && (c == '$' || c == '%') && i + 1 < n && raw[i + 1] == '{' {
-		end := skip_hcl_template_span(raw, i)
+		end, _ := skip_hcl_template_span(raw, i)
 		r.pos = end
 		return raw[i:end], true
 	}

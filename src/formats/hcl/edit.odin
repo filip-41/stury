@@ -1706,7 +1706,13 @@ hcl_spell_value :: proc(
 			if !utf8.valid_string(n.val.text) {
 				return false, edit.refuse(.Unspellable_Value, "HCL string must be valid UTF-8", ref_base)
 			}
-			config.append_double_quoted(out, n.val.text, false, escape_hcl_templates = true) or_return
+			template := false
+			if on, explicit := edit.explicit_template_syntax(n); explicit {
+				template = on
+			} else if ref_base != tape.NO_NODE && uint(ref_base) < uint(len(ov.base.nodes)) {
+				template = tape.template_syntax(ov.base, ref_base)
+			}
+			append_hcl_quoted(out, n.val.text, false, template) or_return
 			return true, nil
 		case .Raw:
 			raw_ok := validate_hcl_raw_value(n.val.text, spec, scratch, ref_base, same_line_tail) or_return

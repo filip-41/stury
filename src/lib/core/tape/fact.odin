@@ -59,8 +59,20 @@ Fact_Kind :: enum u8 {
 	Style,     // no span: how a node is written, read by `style`
 	Name,      // no span: describes an element's shape
 	Content,   // no span: describes an element's shape
+	// Spreadsheet formula text (e.g. `=SUM(A2:A10)`), spanned in `doc.src` when stored as a fact.
+	// Read-only in queries (`.@formula`) and reported dropped by value-only spreadsheet writes.
+	Formula,
+	// Spreadsheet merged-cell range in A1 notation (e.g. `"A1:C1"`), spanned in `doc.src` when stored
+	// as a fact. Read-only in queries (`.@merge`) and reported dropped by value-only writes.
+	Merge,
+	// Never stored on a document: used by writers to report spreadsheet hidden sheets, rows, or
+	// columns whose hidden state a value-only write does not spell.
+	Hidden,
 	// Never stored on a document: used by writers to report missing tabular keys written as empty cells.
 	Absent,
+	// No span: a string value contains live template/interpolation syntax. A `.Templates` document keeps it in
+	// `SPELLING_TEMPLATE`; another document keeps it as a fact with a nonzero `value_at`.
+	Template_Syntax,
 }
 
 // Packs the opening (`lead`) and closing (`tail`) delimiter byte lengths of a fact span (e.g. `<!--` and `-->`).
@@ -399,10 +411,36 @@ date_kind :: proc "contextless" (doc: ^Document, at: Node_Index) -> Date_Kind #n
 	return Date_Kind(u16(Date_Kind.Datetime) + (t.spelling >> DATE_SHIFT))
 }
 
+// Reports whether string value `at` of `doc` contains live template/interpolation syntax. A `.Templates` document
+// spells it in `SPELLING_TEMPLATE`; another document may carry a `.Template_Syntax` fact with a nonzero `value_at`.
+@(require_results)
+template_syntax :: proc "contextless" (doc: ^Document, at: Node_Index) -> bool #no_bounds_check {
+	if uint(at) >= uint(len(doc.nodes)) {
+		return false
+	}
+	if .Templates in doc.flags && doc.nodes[at].kind == .String && doc.nodes[at].spelling & SPELLING_TEMPLATE != 0 {
+		return true
+	}
+	if .Template_Syntax in doc.present {
+		for f in facts_of(doc, at) {
+			if f.kind == .Template_Syntax {
+				return f.value_at != 0
+			}
+		}
+	}
+	return false
+}
+
+// Document flags whose facts live in `Token.spelling` rather than `Document.facts`.
+SPELLED_FLAGS :: Doc_Flags{.Styles, .Dates, .Templates}
+
+// Fact kinds a document may spell in `Token.spelling` rather than `Document.facts`.
+SPELLED_FACTS :: Facts{.Style, .Tag, .Template_Syntax}
+
 // The kinds of fact node `at` of `doc` holds in its spelling rather than in `doc.facts`.
 @(require_results)
 spelled_facts :: proc "contextless" (doc: ^Document, at: Node_Index) -> (kinds: Facts) #no_bounds_check {
-	if doc.flags & {.Styles, .Dates} == {} || uint(at) >= uint(len(doc.nodes)) {
+	if doc.flags & SPELLED_FLAGS == {} || uint(at) >= uint(len(doc.nodes)) {
 		return {}
 	}
 	if .Styles in doc.flags {
@@ -412,6 +450,12 @@ spelled_facts :: proc "contextless" (doc: ^Document, at: Node_Index) -> (kinds: 
 		t := doc.nodes[at]
 		if t.kind == .String && t.role == .Value && t.spelling & TEXT_STYLE == STYLE_DATED {
 			kinds += {.Tag}
+		}
+	}
+	if .Templates in doc.flags {
+		t := doc.nodes[at]
+		if t.kind == .String && t.spelling & SPELLING_TEMPLATE != 0 {
+			kinds += {.Template_Syntax}
 		}
 	}
 	return

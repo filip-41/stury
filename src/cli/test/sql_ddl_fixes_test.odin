@@ -25,14 +25,14 @@ cli_sql_and_ddl_bugfix_regressions :: proc(t: ^testing.T) {
 		testing.expect_value(t, strings.trim_space(r_ok.stdout), `{"x":42}`)
 	}
 
-	// 2. `--permissive` on framed NDJSON + unqualified column existing only in right joined table.
+	// 2. `--null-missing-columns` on framed NDJSON + unqualified column existing only in right joined table.
 	{
-		r1 := invoke_str({"--from", "ndjson", "--sql", "--permissive", "-c", `SELECT a`}, "{\"a\":1}\n{\"b\":2}\n")
+		r1 := invoke_str({"--from", "ndjson", "--sql", "--null-missing-columns", "-c", `SELECT a`}, "{\"a\":1}\n{\"b\":2}\n")
 		defer run_out_destroy(&r1)
 		testing.expectf(t, r1.code == 0, "permissive ndjson failed: %s", r1.stderr)
 		testing.expect_value(t, r1.stdout, "{\"a\":1}\n{\"a\":null}\n")
 
-		r2 := invoke_str({"--from", "ndjson", "--sql", "--permissive", "-c", `SELECT a`}, "{\"a\":1}\n{\"A\":2}\n")
+		r2 := invoke_str({"--from", "ndjson", "--sql", "--null-missing-columns", "-c", `SELECT a`}, "{\"a\":1}\n{\"A\":2}\n")
 		defer run_out_destroy(&r2)
 		testing.expectf(t, r2.code == 0, "permissive ndjson ci failed: %s", r2.stderr)
 		testing.expect_value(t, r2.stdout, "{\"a\":1}\n{\"a\":2}\n")

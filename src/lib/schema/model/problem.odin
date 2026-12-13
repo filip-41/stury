@@ -14,7 +14,7 @@ Error_Kind :: enum u8 {
 	None, Wrong_Kind, Not_Allowed, Below_Minimum, Above_Maximum, Not_Multiple,
 	Too_Short, Too_Long, No_Match, Pattern_Undecided, Bad_Format,
 	Too_Few, Too_Many, Not_Unique, Not_A_Member, Missing_Field,
-	No_Arm, Many_Arms, Duplicate_Key, Non_Finite, Bad_Tag, Custom,
+	No_Arm, Many_Arms, Duplicate_Key, Foreign_Key, Non_Finite, Bad_Tag, Custom,
 	Check_Failed, Exceeded, Walk, No_Memory, Bad_Option, Unsupported,
 	Missing_Validator, Missing_Version, Unknown_Version, Downgrade_Not_Allowed,
 	Cyclic_Migration, Duplicate_Migration, Migration_Failed, Incompatible_Schema,
@@ -133,9 +133,9 @@ RULES_KIND_MAP := [rules.Error_Kind]Error_Kind{
 	.Bad_Format = .Bad_Format, .Too_Few = .Too_Few, .Too_Many = .Too_Many, .Not_Unique = .Not_Unique, .Not_A_Member = .Not_A_Member,
 	.Missing_Field = .Missing_Field, .No_Arm = .No_Arm, .Many_Arms = .Many_Arms, .Duplicate_Key = .Duplicate_Key,
 	.Exceeded = .Exceeded, .Walk = .Walk, .No_Memory = .No_Memory, .Bad_Option = .Bad_Option, .Unsupported = .Unsupported,
+	.Foreign_Key = .Foreign_Key,
 }
 
-@(private)
 map_rules_kind :: proc "contextless" (k: rules.Error_Kind) -> Error_Kind { return RULES_KIND_MAP[k] if k <= max(rules.Error_Kind) else .Wrong_Kind }
 
 @(private, rodata)
@@ -162,6 +162,7 @@ ERROR_META := [Error_Kind]struct { code, msg: string }{
 	.Duplicate_Migration = {"duplicate_migration", "Duplicate migration step registered"},
 	.Migration_Failed = {"migration_failed", "Migration step failed"},
 	.Incompatible_Schema = {"incompatible_schema", "Schemas are not compatible without a migration"},
+	.Foreign_Key = {"foreign_key", "Foreign key value is not present in the referenced table"},
 }
 
 error_code :: proc "contextless" (kind: Error_Kind) -> string { return ERROR_META[kind].code if kind <= max(Error_Kind) else "unknown" }

@@ -372,7 +372,7 @@ make_problem_entries :: proc(entries: []engine.Check_Error, alloc: runtime.Alloc
 		return nil, nil, false
 	}
 	for ce, i in entries {
-		mk := model.Error_Kind(int(ce.kind)) if int(ce.kind) <= int(model.Error_Kind.Duplicate_Key) else .Check_Failed
+		mk := model.map_rules_kind(ce.kind)
 		ptr := ce.instance_location
 		if mk == .Missing_Field && ce.expected != "" {
 			if joined, jok := append_json_pointer_token(ce.instance_location, ce.expected, alloc); jok {

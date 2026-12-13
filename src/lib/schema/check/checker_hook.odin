@@ -388,10 +388,10 @@ on_value_impl :: #force_inline proc "contextless" ($XML: bool, h: ^Checker, s: h
 @(private = "file")
 on_value_scalar_slow :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t: tape.Token, r: ^Record) -> (hook.Regs, hook.Action) #no_bounds_check {
 	l := &h.plan.leaves[r.rule_set - 1]
-	if t.kind == .String && (t.spelling & tape.SPELLING_ASCII != 0) && (t.spelling & tape.SPELLING_DECODE == 0) && .String in l.kinds && l.pattern == nil && l.formats == {} && !l.has_enum {
+	if t.kind == .String && (t.spelling & tape.SPELLING_ASCII != 0) && (t.spelling & tape.SPELLING_DECODE == 0) && .String in l.kinds && l.pattern == nil && l.formats == {} && l.flags & {.Has_Enum, .Xsd_Calendar} == {} {
 		if u64(t.n) >= l.min_length && u64(t.n) <= l.max_length { return after_value(h, s), .Next }
 	}
-	if t.kind == .Number && !h.is_binary && l.fast && t.spelling != 0 && (t.spelling & ~u16(0x1F0)) == 0 && (.Number in l.kinds || .Integer in l.kinds) {
+	if t.kind == .Number && !h.is_binary && .Fast in l.flags && t.spelling != 0 && (t.spelling & ~u16(0x1F0)) == 0 && (.Number in l.kinds || .Integer in l.kinds) {
 		if ((t.spelling >> 4) & 31) <= 18 && t.n > 0 {
 			p := h.src[t.lo:][:t.n]
 			neg := p[0] == '-'
@@ -451,7 +451,7 @@ open_container_impl :: #force_inline proc "contextless" ($XML: bool, h: ^Checker
 	want := rules.Kind.Object if is_obj else rules.Kind.Array
 	if (want not_in r.leaf_kinds || .Pure_Scalar not_in r.fast_flags) && r.rule_set > 0 {
 		l := &h.plan.leaves[r.rule_set - 1]
-		if want not_in l.kinds || l.has_enum {
+		if want not_in l.kinds || .Has_Enum in l.flags {
 			if out, act, handled := open_container_type_err(h, s, t, r, l, is_obj, is_choice, count_keys); handled {
 				when XML {
 					if act == .Skip || act == .Stop { xml_pop_ns_ctx(h) }

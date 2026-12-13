@@ -260,7 +260,7 @@ compile_member_constraints :: proc(fb: ^Factor_Build, fm: ^Factor_Member, cons: 
 			if b.err.kind != .None { return nil, false }
 			if leaf_id == 0 { continue }
 			l := &b.leaves[leaf_id - 1]
-			is_disc := l.has_enum && !l.minimum.set && !l.maximum.set && !l.multiple_of.set && l.pattern == nil && l.formats == {} && l.min_length == 0 && l.max_length == max(u64) && l.min_items == 0 && l.max_items == max(u64) && l.min_members == 0 && l.max_members == max(u64) && !l.integer_spelled && (disc_parts & bit) == 0 && enum_keys_fit_kinds(l)
+			is_disc := l.flags & {.Has_Enum, .Xsd_Calendar, .Integer_Spelled} == {.Has_Enum} && !l.minimum.set && !l.maximum.set && !l.multiple_of.set && l.pattern == nil && l.formats == {} && l.min_length == 0 && l.max_length == max(u64) && l.min_items == 0 && l.max_items == max(u64) && l.min_members == 0 && l.max_members == max(u64) && (disc_parts & bit) == 0 && enum_keys_fit_kinds(l)
 			if is_disc && len(l.enum_keys) > 0 {
 				disc_parts |= bit
 				for k in l.enum_keys {

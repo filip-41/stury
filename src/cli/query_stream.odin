@@ -194,6 +194,7 @@ stream_stdin_dsv :: proc(
 				return true, false, EXIT_USAGE
 			}
 			if !has { return true, false, EXIT_OK }
+			out_stream_note_input(osink, u64(len(row_buf)))
 			if o.dsv_in.comment != 0 && len(row_buf) > 0 && row_buf[0] == o.dsv_in.comment {
 				continue
 			}
@@ -225,6 +226,7 @@ stream_stdin_dsv :: proc(
 			return true, false, EXIT_USAGE
 		}
 		if !has { break }
+		out_stream_note_input(osink, u64(len(row_buf)))
 		if len(bytes.trim_space(row_buf[:])) == 0 { continue }
 		if o.dsv_in.comment != 0 && row_buf[0] == o.dsv_in.comment { continue }
 
@@ -266,6 +268,146 @@ stream_stdin_dsv :: proc(
 		}
 	}
 	return true, false, EXIT_RUNTIME if had_runtime_err else EXIT_OK
+}
+
+// One complete leading value recovered from a `--seq` pipe span, as offsets into the span.
+@(private = "file")
+Seq_Pipe_Val :: struct {
+	lo, hi: int,
+}
+
+// Reports whether `span` ends with a bare number token (no trailing whitespace),
+// which RFC 7464 treats as a possibly truncated number.
+@(private)
+seq_is_cut_number :: proc(span: []u8, sp: engine.Spec, ro: tape.Options, alloc: runtime.Allocator, already_valid := false) -> bool {
+	if len(span) == 0 { return false }
+	last_b := span[len(span) - 1]
+	if last_b == ' ' || last_b == '\t' || last_b == '\r' || last_b == '\n' { return false }
+	trimmed := bytes.trim_left_space(span)
+	if len(trimmed) == 0 { return false }
+	if already_valid {
+		s := string(trimmed)
+		if s == "Infinity" || s == "+Infinity" || s == "-Infinity" || s == "NaN" || s == "+NaN" || s == "-NaN" {
+			return true
+		}
+		first := trimmed[0]
+		if first != '-' && first != '+' && (first < '0' || first > '9') { return false }
+		for c in trimmed {
+			switch c {
+			case '0' ..= '9', '-', '+', '.', 'e', 'E', 'a' ..= 'f', 'A' ..= 'F', 'x', 'X':
+			case:
+				return false
+			}
+		}
+		return true
+	}
+	first := trimmed[0]
+	if first != '-' && (first < '0' || first > '9') { return false }
+	return engine.validate(span, sp, ro, alloc) == nil
+}
+
+// Collects the complete leading values of a `--seq` span via concatenated records, stopping at the first
+// fault, so a good prefix can be emitted before the bad tail is reported (jq's `--seq` behavior).
+// A final cut number is dropped into the bad tail, matching the records path. Caller owns `vals`.
+@(private = "file")
+seq_pipe_leading_values :: proc(span: []u8, sp: engine.Spec, ro: tape.Options, alloc: runtime.Allocator) -> (vals: [dynamic]Seq_Pipe_Val, remainder_bad: bool) {
+	vals = make([dynamic]Seq_Pipe_Val, 0, 4, alloc)
+	it, ok := rec_loop_open(span, sp, .Concatenated, ro, false, "", io.Writer{}, alloc, allow_bom = false)
+	if !ok { return vals, true }
+	defer rec_loop_close(&it)
+	for _, rinfo, err in rec_loop_next(&it) {
+		if err != nil {
+			remainder_bad = true
+			break
+		}
+		if _, aerr := append(&vals, Seq_Pipe_Val{int(rinfo.lo), int(rinfo.hi)}); aerr != nil {
+			remainder_bad = true
+			break
+		}
+	}
+	if it.tail_err != nil { remainder_bad = true }
+	if len(vals) > 0 {
+		last := vals[len(vals) - 1]
+		if last.hi == len(span) && seq_is_cut_number(span[last.lo:last.hi], sp, ro, alloc, already_valid = true) {
+			_ = pop(&vals)
+			remainder_bad = true
+		}
+	}
+	return
+}
+
+@(private)
+report_stream_bad_record :: proc(
+	o: ^Options,
+	osink: ^Out_Stream,
+	qw: ^Quarantine_Writer,
+	stderr_w: io.Writer,
+	disp: string,
+	rec_no: i64,
+	err: tape.Error,
+	rec: []u8,
+	sp: engine.Spec,
+	alloc: runtime.Allocator,
+	ignoring := false,
+	seq_out := false,
+	place_src: []u8 = nil,
+	place_off: u64 = 0,
+	line_offset: i64 = 0,
+	col_offset: i64 = 0,
+	located_msg := "",
+	located_off: u64 = 0,
+	err_src: []u8 = nil,
+	err_line_offset_override: Maybe(i64) = nil,
+) {
+	if osink != nil { _ = out_stream_flush(osink) }
+	psrc_print := err_src if len(err_src) > 0 else rec
+	pl_line := err_line_offset_override.? or_else line_offset
+	if located_msg != "" {
+		prefix := "stury: ignoring parse error" if ignoring else "stury: parse error"
+		print_located_error(stderr_w, prefix, disp, psrc_print, located_off, located_msg, line_offset = pl_line, col_offset = col_offset)
+	} else {
+		_ = print_tape_error(stderr_w, disp, err, psrc_print, sp, ignoring = ignoring, place_src = place_src, place_off = place_off, line_offset = pl_line, col_offset = col_offset)
+	}
+	if qw != nil && qw.active {
+		_ = quarantine_write_bad(qw, rec_no, disp, err, rec, sp, alloc, place_src = place_src, place_off = place_off, line_offset = line_offset, col_offset = col_offset)
+	}
+	if inband_stream_errors(o) {
+		_ = stream_error_write_bad(osink, rec_no, disp, err, rec, sp, alloc, redact = len(o.redact_paths) > 0, seq = seq_out, place_src = place_src, place_off = place_off, line_offset = line_offset, col_offset = col_offset)
+	}
+}
+
+@(private = "file")
+handle_stream_exec_outcome :: proc(
+	o: ^Options,
+	sh: ^Shared_Query_State,
+	worker: ^Query_Worker,
+	osink: ^Out_Stream,
+	ee: engine.Exec_Error,
+	rec: []u8,
+	sp: engine.Spec,
+	last_had_err: ^bool,
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+) -> (stop: bool, exit_code: int) {
+	if ee == .Halted { return true, emit_halt_outcome(sh, worker, osink, stderr_w) }
+	if osink.failed { return true, report_out_stream_error(osink, stderr_w) }
+	if ee == .Stopped { return true, EXIT_OK }
+	if ee != .None {
+		_ = out_stream_flush(osink)
+		_ = handle_shared_result(o, sh, {err = ee}, "<stdin>", rec, sp, stderr_w, alloc)
+		if ee == .Write_Error || ee == .No_Memory {
+			return true, EXIT_RUNTIME
+		}
+		// On runtime error on record N, print error, clear merge error, continue to record N+1.
+		last_had_err^ = true
+		sync.mutex_lock(&sh.merge_lock)
+		sh.merge.has_err = false
+		if sh.merge.err_msg != "" { delete(sh.merge.err_msg, sh.locked_alloc); sh.merge.err_msg = "" }
+		sync.mutex_unlock(&sh.merge_lock)
+	} else {
+		last_had_err^ = false
+	}
+	return false, EXIT_OK
 }
 
 @(private = "file")
@@ -558,26 +700,20 @@ stream_stdin_delim :: proc(
 		err_line_off := start_line if is_json_pipe else (line_base - 1)
 		err_col_off := start_col if is_json_pipe else i64(0)
 		if fr == .Seq && !had_delim {
-			_ = out_stream_flush(osink)
 			if !o.skip_bad {
+				_ = out_stream_flush(osink)
 				_ = report_seq_missing_rs(stderr_w, "<stdin>")
 				return true, bad_cnt > 0, EXIT_USAGE
 			}
 			f := tape.Fault{at = 0, kind = .Bad_Char}
-			print_located_error(stderr_w, "stury: ignoring parse error", "<stdin>", span, 0, "Text before the first record separator", line_offset = err_line_off)
-			if qw != nil && qw.active { _ = quarantine_write_bad(qw, rec_no, "<stdin>", f, span, sp, alloc, line_offset = err_line_off) }
-			if inband_stream_errors(o) { _ = stream_error_write_bad(osink, rec_no, "<stdin>", f, span, sp, alloc, redact = len(o.redact_paths) > 0, seq = cfg.seq, line_offset = err_line_off) }
+			report_stream_bad_record(o, osink, qw, stderr_w, "<stdin>", rec_no, f, span, sp, alloc, ignoring = true, seq_out = cfg.seq, line_offset = err_line_off, located_msg = "Text before the first record separator")
 			bad_cnt += 1
 			line_base += count_newlines(span)
 			continue
 		}
 		if has_utf8_bom(span) {
-			_ = out_stream_flush(osink)
 			f := tape.Fault{at = 0, kind = .Bad_Char}
-			prefix := "stury: ignoring parse error" if (fr == .Seq || o.skip_bad) else "stury: parse error"
-			print_located_error(stderr_w, prefix, "<stdin>", span, 0, "Expected a value", line_offset = err_line_off, col_offset = err_col_off)
-			if qw != nil && qw.active { _ = quarantine_write_bad(qw, rec_no, "<stdin>", f, span, sp, alloc, line_offset = err_line_off, col_offset = err_col_off) }
-			if inband_stream_errors(o) { _ = stream_error_write_bad(osink, rec_no, "<stdin>", f, span, sp, alloc, redact = len(o.redact_paths) > 0, seq = cfg.seq, line_offset = err_line_off, col_offset = err_col_off) }
+			report_stream_bad_record(o, osink, qw, stderr_w, "<stdin>", rec_no, f, span, sp, alloc, ignoring = (fr == .Seq || o.skip_bad), seq_out = cfg.seq, line_offset = err_line_off, col_offset = err_col_off, located_msg = "Expected a value")
 			if o.skip_bad { bad_cnt += 1; line_base += count_newlines(span) + nl_inc; continue }
 			if fr == .Seq { line_base += count_newlines(span); continue }
 			return true, bad_cnt > 0, EXIT_RUNTIME
@@ -596,28 +732,19 @@ stream_stdin_delim :: proc(
 		wex.has_pipe_line = true
 		wex.file_name, wex.hook_ctx.file_path, wex.hook_ctx.line_number = "<stdin>", "<stdin>", cur_line
 
-		if fr == .Seq && len(span) > 0 {
-			last_b := span[len(span) - 1]
-			if last_b != ' ' && last_b != '\t' && last_b != '\r' && last_b != '\n' {
-				trimmed := bytes.trim_left_space(span)
-				if len(trimmed) > 0 && (trimmed[0] == '-' || (trimmed[0] >= '0' && trimmed[0] <= '9')) &&
-				   engine.validate(span, sp, read_opts_of(o, sp, nil, xml_transcoded = bs.transcoded), alloc) == nil {
-					_ = out_stream_flush(osink)
-					f := tape.Fault{at = u64(len(span)), kind = .Bad_Number}
-					print_located_error(stderr_w, "stury: ignoring parse error", "<stdin>", span, u64(len(span)), "Number in a text sequence has no whitespace after it", line_offset = err_line_off, col_offset = err_col_off)
-					if qw != nil && qw.active { _ = quarantine_write_bad(qw, rec_no, "<stdin>", f, span, sp, alloc, line_offset = err_line_off) }
-					if inband_stream_errors(o) { _ = stream_error_write_bad(osink, rec_no, "<stdin>", f, span, sp, alloc, redact = len(o.redact_paths) > 0, seq = cfg.seq, line_offset = err_line_off) }
-					if o.skip_bad { bad_cnt += 1 }
-					line_base += count_newlines(span)
-					continue
-				}
-			}
+		if fr == .Seq && seq_is_cut_number(span, sp, read_opts_of(o, sp, nil, xml_transcoded = bs.transcoded), alloc) {
+			f := tape.Fault{at = u64(len(span)), kind = .Bad_Number}
+			report_stream_bad_record(o, osink, qw, stderr_w, "<stdin>", rec_no, f, span, sp, alloc, ignoring = true, seq_out = cfg.seq, line_offset = err_line_off, col_offset = err_col_off, located_msg = "Number in a text sequence has no whitespace after it", located_off = u64(len(span)))
+			if o.skip_bad { bad_cnt += 1 }
+			line_base += count_newlines(span)
+			continue
 		}
 
 		dem_ptr := &plan.main.demand if use_partial else nil
 		eval_cb :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
 			return stury.session_eval_doc((^Query_Worker)(ctx), doc, meta, emit)
 		}
+		out_stream_note_input(osink, u64(len(span)))
 		if stream_stats_ptr != nil {
 			stream_stats_ptr.bytes_in += u64(len(span))
 			stream_stats_ptr.bytes_scanned += u64(len(span))
@@ -633,30 +760,84 @@ stream_stdin_delim :: proc(
 				fmt.wprintln(stderr_w, "stury: error: out of memory")
 				return true, bad_cnt > 0, EXIT_RUNTIME
 			}
-			_ = print_tape_error(stderr_w, "<stdin>", read_err, span, sp, ignoring = (fr == .Seq || o.skip_bad), line_offset = err_line_off, col_offset = err_col_off)
-			if qw != nil && qw.active { _ = quarantine_write_bad(qw, rec_no, "<stdin>", read_err, span, sp, alloc, line_offset = err_line_off, col_offset = err_col_off) }
-			if inband_stream_errors(o) { _ = stream_error_write_bad(osink, rec_no, "<stdin>", read_err, span, sp, alloc, redact = len(o.redact_paths) > 0, seq = cfg.seq, line_offset = err_line_off, col_offset = err_col_off) }
+			if fr == .Seq && e.id == .Json {
+				// Prefix recovery: emit every complete leading value of the span (jq `--seq` behavior),
+				// then report the bad tail below span as one ignored record. No leading value: fall
+				// through to the whole-span error handling.
+				ro_v := read_opts_of(o, sp, nil, xml_transcoded = bs.transcoded)
+				vals, remainder_bad := seq_pipe_leading_values(span, sp, ro_v, alloc)
+				if len(vals) > 0 {
+					exit_now := false
+					rec_exit := EXIT_OK
+					seq_vals: for vi in 0 ..< len(vals) {
+						v := vals[vi]
+						if vi > 0 { rec_no += 1 }
+						sub := span[v.lo:v.hi]
+						sub_line_off := err_line_off + count_newlines(span[:v.lo])
+						meta_v := meta
+						meta_v.record_index = u64(rec_no - 1)
+						meta_v.raw_bytes = sub
+						wex.hook_ctx.line_number = cur_line + count_newlines(span[:v.lo])
+						if stream_stats_ptr != nil && vi > 0 { stream_stats_ptr.records_scanned += 1 }
+						ee_v, rerr_v := exec_record_staged(sub, sp, dem_ptr, ro_v, meta_v, eval_cb, worker, emit, &stage_buf, alloc, origin_line = u64(max(sub_line_off, 0)), set_origin = needs_provenance(o), stats = stream_stats_ptr)
+						if rerr_v != nil {
+							if ee_v == .No_Memory {
+								fmt.wprintln(stderr_w, "stury: error: out of memory")
+								exit_now, rec_exit = true, EXIT_RUNTIME
+								break seq_vals
+							}
+							_ = out_stream_flush(osink)
+							_ = print_tape_error(stderr_w, "<stdin>", rerr_v, sub, sp, ignoring = true, line_offset = sub_line_off, col_offset = err_col_off)
+							if o.skip_bad { bad_cnt += 1 }
+							continue
+						}
+						if stream_stats_ptr != nil && worker.out_count > 0 { stream_stats_ptr.records_matched += 1 }
+						if stop, scode := handle_stream_exec_outcome(o, sh, worker, osink, ee_v, sub, sp, &last_had_err, stderr_w, alloc); stop {
+							exit_now, rec_exit = true, scode
+							break seq_vals
+						}
+					}
+					rem_lo := vals[len(vals) - 1].hi
+					delete(vals)
+					if exit_now { return true, bad_cnt > 0, rec_exit }
+					if remainder_bad {
+						_ = out_stream_flush(osink)
+						rec_no += 1
+						qlo := rem_lo
+						for qlo < len(span) && (span[qlo] == ' ' || span[qlo] == '\t' || span[qlo] == '\r' || span[qlo] == '\n') { qlo += 1 }
+						tail := span[qlo:]
+						tail_err: tape.Error
+						if ro_v.dups == .Refuse {
+							if tdoc, tberr := engine.build(tail, sp, ro_v, alloc); tberr != nil {
+								tail_err = tberr
+							} else {
+								tape.destroy_document(&tdoc)
+							}
+						} else {
+							tail_err = engine.validate(tail, sp, ro_v, alloc)
+						}
+						if tail_err == nil && seq_is_cut_number(tail, sp, ro_v, alloc, already_valid = true) {
+							tail_err = tape.Fault{at = u64(len(tail)), kind = .Bad_Number}
+						}
+						if tail_err != nil {
+							report_stream_bad_record(o, osink, qw, stderr_w, "<stdin>", rec_no, tail_err, tail, sp, alloc, ignoring = true, seq_out = cfg.seq, place_src = span, place_off = u64(qlo), line_offset = err_line_off, col_offset = err_col_off)
+						} else {
+							report_stream_bad_record(o, osink, qw, stderr_w, "<stdin>", rec_no, read_err, tail, sp, alloc, ignoring = true, seq_out = cfg.seq, place_src = span, line_offset = err_line_off, col_offset = err_col_off, err_src = span)
+						}
+						if o.skip_bad { bad_cnt += 1 }
+					}
+					line_base += count_newlines(span)
+					continue
+				}
+				delete(vals)
+			}
+			report_stream_bad_record(o, osink, qw, stderr_w, "<stdin>", rec_no, read_err, span, sp, alloc, ignoring = (fr == .Seq || o.skip_bad), seq_out = cfg.seq, line_offset = err_line_off, col_offset = err_col_off)
 			if o.skip_bad { bad_cnt += 1; line_base += count_newlines(span) + nl_inc; continue }
 			if fr == .Seq { line_base += count_newlines(span); continue }
 			return true, bad_cnt > 0, EXIT_RUNTIME
 		}
-		if ee == .Halted { return true, bad_cnt > 0, emit_halt_outcome(sh, worker, osink, stderr_w) }
-		if osink.failed { return true, bad_cnt > 0, report_out_stream_error(osink, stderr_w) }
-		if ee == .Stopped { return true, bad_cnt > 0, EXIT_OK }
-		if ee != .None {
-			_ = out_stream_flush(osink)
-			_ = handle_shared_result(o, sh, {err = ee}, "<stdin>", span, sp, stderr_w, alloc)
-			if ee == .Write_Error || ee == .No_Memory {
-				return true, bad_cnt > 0, EXIT_RUNTIME
-			}
-			// On runtime error on record N, print error, clear merge error, continue to record N+1.
-			last_had_err = true
-			sync.mutex_lock(&sh.merge_lock)
-			sh.merge.has_err = false
-			if sh.merge.err_msg != "" { delete(sh.merge.err_msg, sh.locked_alloc); sh.merge.err_msg = "" }
-			sync.mutex_unlock(&sh.merge_lock)
-		} else {
-			last_had_err = false
+		if stop, scode := handle_stream_exec_outcome(o, sh, worker, osink, ee, span, sp, &last_had_err, stderr_w, alloc); stop {
+			return true, bad_cnt > 0, scode
 		}
 		line_base += count_newlines(span) + nl_inc
 	}

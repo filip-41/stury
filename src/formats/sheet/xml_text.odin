@@ -360,6 +360,37 @@ xml_append_escaped :: proc(dst: ^[dynamic]u8, s: string) -> runtime.Allocator_Er
 	return nil
 }
 
+// Escapes XML attribute values including `\n` and `\t` so XML 1.0 §3.3.3 attribute-value
+// normalization does not collapse them to ASCII space.
+@(private, require_results)
+xml_append_attr_escaped :: proc(dst: ^[dynamic]u8, s: string) -> runtime.Allocator_Error {
+	b := transmute([]u8)s
+	start := 0
+	for i := 0; i < len(b); i += 1 {
+		esc: string
+		switch b[i] {
+		case '&':  esc = "&amp;"
+		case '<':  esc = "&lt;"
+		case '>':  esc = "&gt;"
+		case '"':  esc = "&quot;"
+		case '\'': esc = "&apos;"
+		case '\r': esc = "&#13;"
+		case '\n': esc = "&#10;"
+		case '\t': esc = "&#9;"
+		case:      continue
+		}
+		if i > start {
+			append(dst, ..b[start:i]) or_return
+		}
+		append(dst, ..transmute([]u8)esc) or_return
+		start = i + 1
+	}
+	if start < len(b) {
+		append(dst, ..b[start:]) or_return
+	}
+	return nil
+}
+
 // Cold path for elements with >32 attributes: validates remaining attributes using an O(1) hash set
 // to prevent quadratic duplicate-attribute DoS without burdening the hot <32-attribute stack frame.
 @(private, require_results)
@@ -396,7 +427,7 @@ xml_read_many_attrs :: #force_no_inline proc(
 		}
 		seen[aname] = {}
 
-		q = xml_read_attr_rhs(r, q, aname, aloc) or_return
+		q = xml_read_attr_rhs(r, q, attr_pos, aname, aloc) or_return
 
 		ws_start := q
 		xml_skip_ws(src, &q)

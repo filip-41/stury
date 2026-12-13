@@ -140,6 +140,7 @@ Table_Tree :: struct {
 	keyed:       int,          // the nodes with a key
 	inlines:     int,          // the comments set on a value's line, which may replace one another
 	max_depth:   u32,
+	max_nodes:   u64,
 	deepest:     u32,          // the depth of the deepest container node, 0 for the root alone
 	extended:    u32,          // the array of tables a header last added an element to, `NIL` once the walk took it
 	last_aot:    u32,          // 1-entry cache of the last root-level `[[header]]` array node (`NIL` if none)
@@ -158,17 +159,24 @@ Tree_Refusal :: enum u8 {
 	Static,    // a header into an array no header created
 	Not_Table, // a header through a value that is no table
 	Too_Deep,
+	Too_Many_Nodes,
 	No_Memory,
 }
 
 @(private)
-tree_init :: proc(t: ^Table_Tree, src: []u8, max_depth: u32, init_cap: int, allocator: runtime.Allocator) -> bool {
+tree_init :: proc(t: ^Table_Tree, src: []u8, max_depth: u32, max_nodes: u64, init_cap: int, allocator: runtime.Allocator) -> bool {
 	t.allocator = allocator
 	t.src = src
 	t.max_depth = max_depth
+	t.max_nodes = max_nodes
 	t.extended = NIL
 	t.last_aot = NIL
 	cap_nodes := init_cap if init_cap > 0 else min(len(src) / NODE_BYTES, MAX_RESERVED_NODES) + 16
+	// A finite node budget also bounds the initial reservation: without this a small --max-nodes on a large
+	// input still reserves up to MAX_RESERVED_NODES nodes (tens of MiB) before the limit is ever checked.
+	if max_nodes > 0 {
+		cap_nodes = min(cap_nodes, int(max_nodes) + 16 if max_nodes <= u64(max(int)) - 16 else cap_nodes)
+	}
 	// A node is written whole when it is appended, so the reservation is not zeroed.
 	err: runtime.Allocator_Error
 	t.nodes, err = runtime.non_zero_make_dynamic_array_len_cap([dynamic]Table_Node, 0, cap_nodes, allocator)

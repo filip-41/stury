@@ -142,8 +142,8 @@ tree_start :: proc(w: ^Tree, doc: ^tape.Document, opts: Options, holds: tape.Fac
 		for k := w.fact; k < len(doc.facts) && doc.facts[k].node < w.end; k += 1 {
 			seen += {doc.facts[k].kind}
 		}
-		if doc.flags & {.Styles, .Dates} != {} {
-			for at := opts.node; at < w.end && (doc.present & {.Style, .Tag}) - holds - seen != {}; at += 1 {
+		if doc.flags & tape.SPELLED_FLAGS != {} {
+			for at := opts.node; at < w.end && (doc.present & tape.SPELLED_FACTS) - holds - seen != {}; at += 1 {
 				seen += tape.spelled_facts(doc, at) & doc.present
 			}
 		}

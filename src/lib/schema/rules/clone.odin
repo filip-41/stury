@@ -431,10 +431,74 @@ graft_meta :: proc(into, from: ^Description, nb: Node_Index, ob: i32, own: bool)
 			if serr != nil { delete(checks, a); return serr }
 			tname, terr := keep_text(into, e.table_name, own)
 			if terr != nil { delete(checks, a); return terr }
+			// Key/FK slices clone like `checks`: on failure everything built
+			// here is freed and the texts cloned so far stay in `into.texts`.
+			clone_cols :: proc(into: ^Description, xs: []string, own: bool, a: runtime.Allocator) -> ([]string, runtime.Allocator_Error) {
+				if len(xs) == 0 { return nil, nil }
+				out, err := desc_make(string, len(xs), a)
+				if err != nil { return nil, err }
+				for x, i in xs {
+					v, kerr := keep_text(into, x, own)
+					if kerr != nil { delete(out, a); return nil, kerr }
+					out[i] = v
+				}
+				return out, nil
+			}
+			pk, pkerr := clone_cols(into, e.primary_key, own, a)
+			if pkerr != nil { delete(checks, a); return pkerr }
+			uniq: [][]string
+			if len(e.unique_columns) > 0 {
+				uerr: runtime.Allocator_Error
+				uniq, uerr = desc_make([]string, len(e.unique_columns), a)
+				if uerr != nil { delete(pk, a); delete(checks, a); return uerr }
+				for grp, gi in e.unique_columns {
+					g, gerr := clone_cols(into, grp, own, a)
+					if gerr != nil {
+						for done in uniq[:gi] { delete(done, a) }
+						delete(uniq, a); delete(pk, a); delete(checks, a)
+						return gerr
+					}
+					uniq[gi] = g
+				}
+			}
+			fks: []Sql_Foreign_Key
+			if len(e.foreign_keys) > 0 {
+				free_uniq := proc(uniq: [][]string, a: runtime.Allocator) {
+					for done in uniq { delete(done, a) }
+					delete(uniq, a)
+				}
+				ferr2: runtime.Allocator_Error
+				fks, ferr2 = desc_make(Sql_Foreign_Key, len(e.foreign_keys), a)
+				if ferr2 != nil {
+					free_uniq(uniq, a); delete(pk, a); delete(checks, a)
+					return ferr2
+				}
+				free_fks := proc(fks: []Sql_Foreign_Key, upto: int, a: runtime.Allocator) {
+					for fk in fks[:upto] {
+						delete(fk.columns, a)
+						delete(fk.ref_columns, a)
+					}
+					delete(fks, a)
+				}
+				for fk, fi in e.foreign_keys {
+					fname, ferr := keep_text(into, fk.name, own)
+					if ferr != nil { free_fks(fks, fi, a); free_uniq(uniq, a); delete(pk, a); delete(checks, a); return ferr }
+					fcols, fcerr := clone_cols(into, fk.columns, own, a)
+					if fcerr != nil { free_fks(fks, fi, a); free_uniq(uniq, a); delete(pk, a); delete(checks, a); return fcerr }
+					fref, frerr := clone_cols(into, fk.ref_columns, own, a)
+					if frerr != nil { delete(fcols, a); free_fks(fks, fi, a); free_uniq(uniq, a); delete(pk, a); delete(checks, a); return frerr }
+					ftbl, fterr := keep_text(into, fk.ref_table, own)
+					if fterr != nil { delete(fcols, a); delete(fref, a); free_fks(fks, fi, a); free_uniq(uniq, a); delete(pk, a); delete(checks, a); return fterr }
+					fks[fi] = {name = fname, columns = fcols, ref_table = ftbl, ref_columns = fref, match_full = fk.match_full}
+				}
+			}
 			into.ext = Sql_Table_Ext{
-				schema_name = sname,
-				table_name  = tname,
-				checks      = checks,
+				schema_name    = sname,
+				table_name     = tname,
+				checks         = checks,
+				primary_key    = pk,
+				unique_columns = uniq,
+				foreign_keys   = fks,
 			}
 		case Xml_Schema_Ext:
 			tns := keep_text(into, e.target_namespace, own) or_return

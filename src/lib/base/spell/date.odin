@@ -454,6 +454,27 @@ days_in_month :: #force_inline proc "contextless" (y, m: int) -> int #no_bounds_
 	return int(MONTH_DAYS[m - 1])
 }
 
+// Validates the calendar date at the front of an XSD `date`/`dateTime`/`dateTimeStamp` lexical value:
+// `-?YYYY-MM-DD` with any year length. Time and timezone suffixes are left to the XSD pattern.
+// Rejects impossible days (e.g. `2025-02-29`, `1900-02-29`, `2026-04-31`), accepting negative years.
+@(require_results)
+is_xsd_calendar_date :: proc "contextless" (s: string) -> bool {
+	i := 0
+	if len(s) > 0 && s[0] == '-' { i = 1 }
+	year_start := i
+	year_mod := 0 // Only leap-year divisibility (4, 100, 400) matters, so keep the year modulo 400.
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		year_mod = (year_mod * 10 + int(s[i] - '0')) % 400
+		i += 1
+	}
+	if i - year_start < 4 || i + 6 > len(s) || s[i] != '-' { return false }
+	if s[i + 1] < '0' || s[i + 1] > '9' || s[i + 2] < '0' || s[i + 2] > '9' || s[i + 3] != '-' { return false }
+	if s[i + 4] < '0' || s[i + 4] > '9' || s[i + 5] < '0' || s[i + 5] > '9' { return false }
+	m := int(s[i + 1] - '0') * 10 + int(s[i + 2] - '0')
+	d := int(s[i + 4] - '0') * 10 + int(s[i + 5] - '0')
+	return m >= 1 && m <= 12 && d >= 1 && d <= days_in_month(year_mod, m)
+}
+
 // Validates a YAML 1.1 timestamp and, when `dst != nil`, writes it in canonical RFC 3339 form.
 @(require_results)
 normalize_yaml_timestamp :: proc "contextless" (dst: []u8, s: string) -> (n: int, has_time, has_offset, ok: bool) #no_bounds_check {

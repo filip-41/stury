@@ -9,36 +9,11 @@ import "stury:lib/ops/build"
 // Decodes at most one `RecordBatch` into memory at a time, yielding row `tape.Document`s allocated
 // in `r.block` (reused across batch calls, bounded peak memory).
 
-// Predicate pushdown operators for Arrow `Records` row pre-filtering.
-Col_Op :: enum u8 {
-	Eq,
-	Ne,
-	Lt,
-	Le,
-	Gt,
-	Ge,
-	Is_Null,
-	Is_Not_Null,
-}
-
-Col_Value :: union {
-	i64,
-	u64,
-	f64,
-	bool,
-	string,
-}
-
-Col_Pred :: struct {
-	column: string,
-	op:     Col_Op,
-	value:  Col_Value,
-}
-
-Col_Filter :: struct {
-	preds:       []Col_Pred,
-	filter_rows: bool,
-}
+// Predicate pushdown types for Arrow `Records` row pre-filtering.
+Col_Op :: tape.Col_Op
+Col_Value :: tape.Col_Value
+Col_Pred :: tape.Col_Pred
+Col_Filter :: tape.Col_Filter
 
 Records :: struct {
 	using records:      tape.Records,
@@ -626,7 +601,7 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 					r.err, r.at = cerr, .Done
 					return filled
 				}
-				if !arrow_cell_matches_pred(r.cur_backing, cell, rp.pred) {
+				if !tape.col_cell_matches_pred(r.cur_backing, cell, rp.pred, number_value) {
 					matched = false
 					break
 				}

@@ -670,7 +670,7 @@ cli_sql_strictness_and_duckdb_parity :: proc(t: ^testing.T) {
 
 	emp_f := write_tmp_file(t, dir, "emp.csv", transmute([]u8)string("id,name,salary\n1,Ada,100\n2,Bob,200\n")); defer delete(emp_f)
 
-	// 1. Unknown column & unknown table fail closed by default; `--permissive` restores JSON absent-key NULL.
+	// 1. Unknown column & unknown table fail closed by default; `--null-missing-columns` restores JSON absent-key NULL.
 	{
 		r := invoke({"--sql", "SELECT nope FROM _", emp_f}); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 5)
@@ -692,9 +692,22 @@ cli_sql_strictness_and_duckdb_parity :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(r.stderr, "unknown table"), r.stderr)
 	}
 	{
-		r := invoke_str({"--sql", "--permissive", "-c", "SELECT nope FROM _"}, `{"id":1}`); defer run_out_destroy(&r)
+		r := invoke_str({"--sql", "--null-missing-columns", "-c", "SELECT nope FROM _"}, `{"id":1}`); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect_value(t, r.stdout, "{\"nope\":null}\n")
+	}
+	{
+		// The column-only opt-in must never make an unknown table read the main input.
+		r := invoke_str({"--sql", "--null-missing-columns", "-c", "SELECT * FROM ghost"}, `{"id":1}`); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 3)
+		testing.expect(t, strings.contains(r.stderr, "unknown table"), r.stderr)
+	}
+
+	{
+		// Removed `--permissive` suggests its replacement (with `--sql`), not a fuzzy near-match.
+		r := invoke_str({"--sql", "--permissive", "-c", "SELECT nope FROM _"}, `{"id":1}`); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 2)
+		testing.expect(t, strings.contains(r.stderr, "Unknown option --permissive; did you mean --null-missing-columns with --sql?"), r.stderr)
 	}
 
 	// 2. Case-insensitive unquoted identifiers, alias visibility in WHERE, NULLS LAST default, round-on-cast.
@@ -760,7 +773,7 @@ cli_sql_strictness_and_duckdb_parity :: proc(t: ^testing.T) {
 	}
 
 	// 4. Long (>126B) duplicate aliases, LEFT JOIN NULL row unqualified lookup, NDJSON duplicate aliases,
-	//    mixed quoted/unquoted nested path, TO_TIMESTAMP truncation, `--permissive` without `--sql`, and `--no-file-refs`.
+	//    mixed quoted/unquoted nested path, TO_TIMESTAMP truncation, `--null-missing-columns` without `--sql`, and `--no-file-refs`.
 	{
 		long_k := strings.repeat("k", 130); defer delete(long_k)
 		q := strings.concatenate({"SELECT 1 AS ", long_k, ", 2 AS ", long_k}); defer delete(q)
@@ -790,7 +803,7 @@ cli_sql_strictness_and_duckdb_parity :: proc(t: ^testing.T) {
 		testing.expect_value(t, r.stdout, "{\"meta\":{\"CITY\":\"nyc\"}}\n")
 	}
 	{
-		r := invoke_str({"--sql", "--permissive", "--from", "ndjson", "-c", `SELECT * FROM _ WHERE meta."CITY" = 'nyc'`}, "{\"meta\":{\"city\":\"nyc\"}}\n{\"meta\":{\"CITY\":\"nyc\"}}\n")
+		r := invoke_str({"--sql", "--null-missing-columns", "--from", "ndjson", "-c", `SELECT * FROM _ WHERE meta."CITY" = 'nyc'`}, "{\"meta\":{\"city\":\"nyc\"}}\n{\"meta\":{\"CITY\":\"nyc\"}}\n")
 		defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect_value(t, r.stdout, "{\"meta\":{\"CITY\":\"nyc\"}}\n")
@@ -801,9 +814,9 @@ cli_sql_strictness_and_duckdb_parity :: proc(t: ^testing.T) {
 		testing.expect_value(t, r.stdout, "{\"ts\":\"1970-01-01T00:00:00Z\"}\n")
 	}
 	{
-		r := invoke_str({"--permissive", "."}, `{}`); defer run_out_destroy(&r)
+		r := invoke_str({"--null-missing-columns", "."}, `{}`); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 2)
-		testing.expect(t, strings.contains(r.stderr, "--permissive requires --sql"), r.stderr)
+		testing.expect(t, strings.contains(r.stderr, "--null-missing-columns requires --sql"), r.stderr)
 	}
 	{
 		// `--no-file-refs` disables SQL quoted file URI loading (direct SQL and jq `~sql(...)`).
@@ -934,4 +947,25 @@ cli_balanced_embeds_and_jq_embed_host :: proc(t: ^testing.T) {
 	defer run_out_destroy(&r3)
 	testing.expectf(t, r3.code == 0, "jq ~sql#{} embed_host failed: %s", r3.stderr)
 	testing.expect_value(t, r3.stdout, "{\"ok\":true,\"p\":\"C:\\\\\"}\n")
+}
+
+@(test)
+cli_sql_group_dup_keys_last_wins :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+	dup_src := "{\"a\":1,\"b\":2}\n" + "{\"a\":1,\"b\":2,\"a\":3}\n"
+	f := write_tmp_file(t, dir, "dup.ndjson", transmute([]u8)dup_src); defer delete(f)
+	// Last duplicate wins (query-mode default policy; `--dups all` is
+	// rejected in query mode on this branch), exercised serial and parallel.
+	for threads in ([2]bool{false, true}) {
+		args := make([dynamic]string, 0, 9)
+		defer delete(args)
+		if threads {
+			append(&args, "--threads", "1")
+		}
+		append(&args, "--sql", "-c", "SELECT a, COUNT(*) AS n, SUM(a) AS s FROM _ GROUP BY a ORDER BY a", f)
+		r := invoke(args[:]); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "{\"a\":1,\"n\":1,\"s\":1}\n{\"a\":3,\"n\":1,\"s\":3}\n")
+	}
 }

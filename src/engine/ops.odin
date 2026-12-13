@@ -63,6 +63,7 @@ token_tape_take :: ops_write.token_tape_take
 token_tape_bytes :: ops_write.token_tape_bytes
 token_tape_done :: ops_write.token_tape_done
 token_tape_document :: ops_write.token_tape_document
+token_tape_absorb_flags :: ops_write.token_tape_absorb_flags
 token_tape_drop :: ops_write.token_tape_drop
 tokens_of :: ops_write.tokens_of
 
@@ -256,6 +257,171 @@ write_to :: proc(sink: io.Writer, doc: ^tape.Document, to: Spec, opts := ops_wri
 	case nil:
 	}
 	return {}, tape.Bad_Option{"to"}
+}
+
+// Streaming columnar writer (Parquet/Arrow): the schema is frozen before
+// the first chunk via a whole-input prescan (`Stream_Prescan` ->
+// `Stream_Preschema`), then later chunks append RowGroups/RecordBatches
+// straight to the sink.
+Stream_Writer :: struct {
+	spec:   Spec,
+	pq:     parquet.Stream_Writer,
+	ar:     arrow.Stream_Writer,
+	active: bool,
+}
+
+// Whole-input schema prescan for the streaming columnar writer, behind the
+// facade so callers never import the format packages directly.
+Stream_Prescan :: struct {
+	spec: Spec,
+	pq:   parquet.Schema_Accum,
+	ar:   arrow.Schema_Accum,
+}
+
+// Finished prescan schema. On `stream_writer_begin_preschema` returning
+// `ok == true`, ownership transfers to `sw` (zeroing `sc^`); on `ok == false`
+// or error, `sc` stays owned by the caller so `defer preschema_destroy(&sc)`
+// is always safe.
+Stream_Preschema :: struct {
+	spec: Spec,
+	pq:   parquet.Stream_Schema,
+	ar:   arrow.Schema,
+}
+
+prescan_init :: proc(ps: ^Stream_Prescan, spec: Spec, allocator: runtime.Allocator) -> bool {
+	if ps == nil {
+		return false
+	}
+	ps^ = {}
+	#partial switch _ in spec {
+	case parquet.Spec:
+		parquet.schema_accum_init(&ps.pq, allocator)
+		ps.spec = spec
+		return true
+	case arrow.Spec:
+		arrow.schema_accum_init(&ps.ar, allocator)
+		ps.spec = spec
+		return true
+	}
+	return false
+}
+
+prescan_add :: proc(ps: ^Stream_Prescan, doc: ^tape.Document, root: tape.Node_Index) -> bool {
+	if ps == nil {
+		return false
+	}
+	#partial switch _ in ps.spec {
+	case parquet.Spec: return parquet.schema_accum_add(&ps.pq, doc, root)
+	case arrow.Spec:   return arrow.schema_accum_add(&ps.ar, doc, root)
+	}
+	return false
+}
+
+prescan_add_docs :: proc(ps: ^Stream_Prescan, docs: []tape.Document) -> bool {
+	if ps == nil {
+		return false
+	}
+	#partial switch _ in ps.spec {
+	case parquet.Spec: return parquet.schema_accum_add_docs(&ps.pq, docs)
+	case arrow.Spec:   return arrow.schema_accum_add_docs(&ps.ar, docs)
+	}
+	return false
+}
+
+prescan_finish :: proc(ps: ^Stream_Prescan) -> Stream_Preschema {
+	if ps == nil {
+		return {}
+	}
+	spec := ps.spec
+	ps.spec = nil
+	#partial switch _ in spec {
+	case parquet.Spec: return {spec = spec, pq = parquet.schema_accum_finish(&ps.pq)}
+	case arrow.Spec:   return {spec = spec, ar = arrow.schema_accum_finish(&ps.ar)}
+	}
+	return {}
+}
+
+prescan_destroy :: proc(ps: ^Stream_Prescan) {
+	if ps == nil {
+		return
+	}
+	parquet.schema_accum_destroy(&ps.pq)
+	arrow.schema_accum_destroy(&ps.ar)
+	ps^ = {}
+}
+
+preschema_destroy :: proc(sc: ^Stream_Preschema) {
+	if sc == nil {
+		return
+	}
+	parquet.destroy_stream_schema(&sc.pq)
+	arrow.destroy_schema(&sc.ar)
+	sc^ = {}
+}
+
+stream_writer_begin_preschema :: proc(
+	sw: ^Stream_Writer,
+	sc: ^Stream_Preschema,
+	sink: io.Writer,
+	opts: Write_Options,
+	allocator: runtime.Allocator,
+) -> (ok: bool, err: Write_Error) {
+	if sw == nil || sc == nil {
+		return false, nil
+	}
+	#partial switch target in sc.spec {
+	case parquet.Spec:
+		enc := parquet.DEFAULT_ENCODE_OPTIONS
+		enc.runner = nil
+		ok, err = parquet.stream_writer_begin_inferred(&sw.pq, sink, opts, enc, &sc.pq, allocator)
+	case arrow.Spec:
+		ok, err = arrow.stream_writer_begin_schema(&sw.ar, sink, target, opts, arrow.DEFAULT_ENCODE_OPTIONS, &sc.ar, allocator)
+	case:
+		return false, nil
+	}
+	if err != nil || !ok {
+		stream_writer_destroy(sw)
+		return false, err
+	}
+	sw.spec = sc.spec
+	sw.active = true
+	sc^ = {}
+	return true, nil
+}
+
+stream_writer_write_doc :: proc(sw: ^Stream_Writer, doc: ^tape.Document, root: tape.Node_Index) -> ops_write.Error {
+	if !sw.active {
+		return tape.Bad_Option{"stream_writer"}
+	}
+	#partial switch _ in sw.spec {
+	case parquet.Spec:
+		return parquet.stream_writer_write_doc(&sw.pq, doc, root)
+	case arrow.Spec:
+		return arrow.stream_writer_write_doc(&sw.ar, doc, root)
+	}
+	return tape.Bad_Option{"stream_writer"}
+}
+
+stream_writer_finish :: proc(sw: ^Stream_Writer) -> ops_write.Error {
+	if !sw.active {
+		return tape.Bad_Option{"stream_writer"}
+	}
+	#partial switch _ in sw.spec {
+	case parquet.Spec:
+		return parquet.stream_writer_finish(&sw.pq)
+	case arrow.Spec:
+		return arrow.stream_writer_finish(&sw.ar)
+	}
+	return tape.Bad_Option{"stream_writer"}
+}
+
+stream_writer_destroy :: proc(sw: ^Stream_Writer) {
+	if sw == nil {
+		return
+	}
+	parquet.stream_writer_destroy(&sw.pq)
+	arrow.stream_writer_destroy(&sw.ar)
+	sw^ = {}
 }
 
 // Writes every top-level element of an array document as NDJSON/JSON-seq records using one shared sink buffer.
@@ -588,7 +754,26 @@ overlay_has_raw :: proc "contextless" (ov: ^edit.Overlay) -> bool {
 }
 
 @(private = "file")
+overlay_has_formula_override :: proc "contextless" (ov: ^edit.Overlay) -> bool {
+	if ov == nil || !ov.dirty || !ov.has_structural {
+		return false
+	}
+	it := handle_map.dynamic_iterator_make(&ov.nodes)
+	for n in edit.dynamic_iter_next(&it) {
+		for f in n.facts {
+			if f.kind == .Formula {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@(private = "file")
 commit_same_family :: proc(ov: ^edit.Overlay, resolved: Spec, eff_opts: edit.Options, allocator: runtime.Allocator, yaml_opts: tape.Yaml_Options) -> (res: edit.Commit_Result, err: edit.Error) {
+	if _, is_sheet := resolved.(sheet.Spec); !is_sheet && overlay_has_formula_override(ov) {
+		return {}, edit.refuse(.Fact_No_Place, "target format does not support formula facts")
+	}
 	switch s in resolved {
 	case json.Spec:    return json.commit(ov, s, eff_opts, allocator)
 	case toml.Spec:    return toml.commit(ov, s, eff_opts, allocator)
@@ -611,6 +796,9 @@ commit_same_family :: proc(ov: ^edit.Overlay, resolved: Spec, eff_opts: edit.Opt
 
 @(private = "file")
 commit_same_family_document :: proc(ov: ^edit.Overlay, resolved: Spec, eff_opts: edit.Options, allocator: runtime.Allocator, yaml_opts: tape.Yaml_Options) -> (doc: tape.Document, res: edit.Commit_Result, err: edit.Error) {
+	if _, is_sheet := resolved.(sheet.Spec); !is_sheet && overlay_has_formula_override(ov) {
+		return {}, {}, edit.refuse(.Fact_No_Place, "target format does not support formula facts")
+	}
 	switch s in resolved {
 	case json.Spec:    return json.commit_document(ov, s, eff_opts, allocator)
 	case toml.Spec:    return toml.commit_document(ov, s, eff_opts, allocator)
@@ -651,14 +839,15 @@ commit_cross_format :: proc(ov: ^edit.Overlay, base_spec: Spec, has_base: bool, 
 		src_doc = ov.base
 	} else {
 		target_fmt := format_of(resolved)
-		use_mat := !has_base || (!overlay_has_raw(ov) && ov.base.format != nil && target_fmt != nil && (ov.present - ov.base.format.facts) & target_fmt.facts != {})
+		_, base_is_sheet := base_spec.(sheet.Spec)
+		use_mat := !has_base || (!overlay_has_raw(ov) && ((ov.base.format != nil && target_fmt != nil && (ov.present - ov.base.format.facts) & target_fmt.facts != {}) || (!base_is_sheet && overlay_has_formula_override(ov))))
 		if use_mat {
 			root_h := edit.ensure_root(ov) or_return
 			mat_doc = edit.materialize_subtree(ov, root_h, tape.ROOT, {flags = {.Attributes, .Include_Root_Comments, .Include_Root_Foot}}, allocator) or_return
 			has_mat = true
 			src_doc = &mat_doc
 		} else {
-			base_opts := edit.Options{budget = eff_opts.budget, target = ov.base.format, reflow = true, edit_anchors = eff_opts.edit_anchors}
+			base_opts := edit.Options{budget = eff_opts.budget, target = ov.base.format, reflow = true, edit_anchors = eff_opts.edit_anchors, overwrite_formulas = eff_opts.overwrite_formulas}
 			base_doc, base_res = commit_same_family_document(ov, base_spec, base_opts, allocator, yaml_opts) or_return
 			has_base_doc = true
 			base_dropped = base_res.dropped
@@ -728,13 +917,15 @@ edit_commit_document :: proc(ov: ^edit.Overlay, target: Spec = nil, opts := edit
 		return {}, {}, edit.convert_tape_error(berr)
 	}
 	if eff_opts.own_src {
-		if raw_data(d.src) == raw_data(res.bytes) && len(res.bytes) > 0 {
-			d.flags += {.Owns_Src}
+		if tape.adopt_src(&d, res.bytes) {
 			res.bytes = nil
 		} else {
+			tape.clear_borrowed_archive(&d, res.bytes)
 			delete(res.bytes, res.allocator)
 			res.bytes = nil
 		}
+	} else {
+		tape.clear_borrowed_archive(&d, res.bytes)
 	}
 	return d, res, nil
 }

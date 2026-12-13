@@ -160,8 +160,9 @@ path_out_unit_formatting_all_dialects :: proc(t: ^testing.T) {
 		}
 		return np
 	}
-	check_case :: proc(t: ^testing.T, label: string, specs: []Seg_Spec, has_origin: bool, want_jq, want_jp, want_xp, want_css: string) {
+	check_case :: proc(t: ^testing.T, label: string, specs: []Seg_Spec, has_origin: bool, want_jq, want_jp, want_xp, want_css: string, grouped := false) {
 		np := build_np(specs); defer tape.destroy_node_path(&np)
+		np.same_keys_grouped = grouped
 		sb := strings.builder_make(); defer strings.builder_destroy(&sb)
 
 		cli.format_path_out(&sb, .Jq, &np, has_origin)
@@ -210,11 +211,16 @@ path_out_unit_formatting_all_dialects :: proc(t: ^testing.T) {
 		{kind = .Key, key = "a"},
 		{kind = .Attribute, key = "href"},
 	}, true,
-		".html.body.p.a.&href",
-		"$.html.body.p.a['@href']",
+		".html.body.p[1].a.&href",
+		"$.html.body.p[1].a['@href']",
 		"/html/body/p[2]/a/@href",
 		"html > body > p:nth-of-type(2) > a[href]",
+		true,
 	)
+	// JSON keeps the last duplicate key under `.Last`, so jq/JSONPath must not index it.
+	check_case(t, "ungrouped-dup-key", {
+		{kind = .Key, key = "a", same_idx = 2, same_tot = 2},
+	}, true, ".a", "$.a", "/a[2]", "a:nth-of-type(2)")
 	check_case(t, "xml-text-node", {
 		{kind = .Key, key = "root"},
 		{kind = .Key, key = "item"},
@@ -341,7 +347,20 @@ path_out_cli_dialects_formats_and_validation :: proc(t: ^testing.T) {
 		testing.expect_value(t, rcsv.stdout, ".score\n.score\n")
 	}
 
-	// 5. Validation rejections and help documentation.
+	// 5. A jq path generated for a repeated XML element indexes it, so feeding it back into edit keeps siblings.
+	{
+		xml_src := `<r><i id="a">1</i><i id="b">2</i></r>`
+		rp := invoke_str({"--from", "xml", "--path-out", "jq", `.r.i[1].&id`}, xml_src); defer run_out_destroy(&rp)
+		testing.expect_value(t, rp.code, 0)
+		testing.expect_value(t, rp.stdout, ".r.i[1].&id\n")
+
+		filter := fmt.aprintf(`%s = "z"`, strings.trim_space(rp.stdout)); defer delete(filter)
+		re := invoke_str({"--from", "xml", "edit", filter}, xml_src); defer run_out_destroy(&re)
+		testing.expect_value(t, re.code, 0)
+		testing.expect_value(t, re.stdout, `<r><i id="a">1</i><i id="z">2</i></r>`)
+	}
+
+	// 6. Validation rejections and help documentation.
 	{
 		bad_cases := [?][]string{
 			{"--path-out", "bogus", "."},

@@ -24,7 +24,7 @@ Inferred_Field :: struct {
 	children:    [dynamic]^Inferred_Field,
 }
 
-@(private = "file")
+@(private)
 destroy_inferred_field :: proc(f: ^Inferred_Field, a: runtime.Allocator) {
 	if f == nil { return }
 	delete(f.name, a)
@@ -36,7 +36,7 @@ destroy_inferred_field :: proc(f: ^Inferred_Field, a: runtime.Allocator) {
 	free(f, a)
 }
 
-@(private = "file", require_results)
+@(private, require_results)
 alloc_inferred_field :: proc(name: string, nullable: bool, a: runtime.Allocator) -> (^Inferred_Field, runtime.Allocator_Error) {
 	nf, aerr := new(Inferred_Field, a)
 	if aerr != nil || nf == nil {
@@ -329,7 +329,7 @@ sort_inferred_children :: proc(fields: []^Inferred_Field) {
 	}
 }
 
-@(private = "file", require_results)
+@(private, require_results)
 materialize_inferred_field :: proc(inf: ^Inferred_Field, a: runtime.Allocator) -> (out: Field, err: runtime.Allocator_Error) {
 	f: Field
 	if len(inf.name) > 0 {
@@ -362,6 +362,109 @@ materialize_inferred_field :: proc(inf: ^Inferred_Field, a: runtime.Allocator) -
 		}
 	}
 	return f, nil
+}
+
+// Infers/merges column types across general object rows into `cols` (shared by whole-table and streaming prescan).
+@(private, require_results)
+infer_object_rows :: proc(
+	doc: ^tape.Document,
+	rows: []tape.Node_Index,
+	cols: ^[dynamic]^Inferred_Field,
+	row_vals: ^[dynamic]tape.Node_Index,
+	rows_seen: ^u64,
+	allow_nested: bool,
+	key_scratch: ^[dynamic]u8,
+	a: runtime.Allocator,
+) -> Write_Error {
+	fast_text_num := .Held not_in doc.flags && tape.is_standard_decimal_format(doc.format)
+	// Gather the policy-selected value per column first (`.First`/`.Group` keep the
+	// first duplicate, everything else last wins, mirroring `tape.member`) and infer
+	// only that occurrence so a dropped duplicate never widens the written schema.
+	dups_policy := tape.read_dups(doc.format, .Default) if doc.format != nil else .Last
+	keep_first_dup := dups_policy == .First || dups_policy == .Group
+	r := tape.Reader{doc = doc}
+	for row_at in rows {
+		if doc.nodes[row_at].kind != .Object {
+			return ops_write.Refused{row_at, .Not_A_Table}
+		}
+		c, p, cherr := tape.children(r, row_at, a)
+		if cherr != nil { return cherr }
+		if p != .Found {
+			tape.destroy_children(&c)
+			return ops_write.Refused{row_at, .Partial}
+		}
+		if rerr := resize(row_vals, len(cols^)); rerr != nil {
+			tape.destroy_children(&c)
+			return rerr
+		}
+		for &v in row_vals^ { v = tape.NO_NODE }
+
+		hint := 0
+		for {
+			key, val, cp := tape.next_child(r, &c)
+			if cp == .Missing { break }
+			if cp != .Found {
+				tape.destroy_children(&c)
+				return ops_write.Refused{row_at, .Partial}
+			}
+			kname, kerr := read_key_into(doc, r, c, key, key_scratch)
+			if kerr != nil {
+				tape.destroy_children(&c)
+				return kerr
+			}
+			ci := -1
+			if hint < len(cols^) && cols[hint].name == kname {
+				ci = hint
+				hint += 1
+			} else {
+				for existing, j in cols^ {
+					if existing.name == kname {
+						ci = j
+						hint = j + 1
+						break
+					}
+				}
+			}
+			if ci < 0 {
+				nf, aerr := alloc_inferred_field(kname, rows_seen^ > 0, a)
+				if aerr != nil {
+					tape.destroy_children(&c)
+					return aerr
+				}
+				if _, perr := append(cols, nf); perr != nil {
+					destroy_inferred_field(nf, a)
+					tape.destroy_children(&c)
+					return perr
+				}
+				if _, verr := append(row_vals, tape.NO_NODE); verr != nil {
+					tape.destroy_children(&c)
+					return verr
+				}
+				ci = len(cols^) - 1
+				hint = len(cols^)
+			}
+			if !keep_first_dup || row_vals[ci] == tape.NO_NODE {
+				row_vals[ci] = val
+			}
+		}
+		tape.destroy_children(&c)
+		for col, ci in cols^ {
+			val := row_vals[ci]
+			if val == tape.NO_NODE {
+				col.nullable = true
+				continue
+			}
+			if !allow_nested {
+				vk := doc.nodes[val].kind
+				if vk == .Array || vk == .Object {
+					return ops_write.Refused{val, .No_Spelling}
+				}
+			}
+			infer_merge_value(doc, val, col, fast_text_num, key_scratch, a) or_return
+		}
+		rows_seen^ += 1
+	}
+	return nil
 }
 
 @(private, require_results)
@@ -492,71 +595,10 @@ infer_table_schema :: proc(
 			resize(&cols, max_cells)
 		}
 	} else {
-		seen_in_row := make([dynamic]bool, a)
-		defer delete(seen_in_row)
-
-		r := tape.Reader{doc = doc}
-		for row_at, ri in rows {
-			if doc.nodes[row_at].kind != .Object {
-				return {}, ops_write.Refused{row_at, .Not_A_Table}
-			}
-			c, p, cherr := tape.children(r, row_at, a)
-			if cherr != nil { return {}, cherr }
-			if p != .Found { return {}, ops_write.Refused{row_at, .Partial} }
-			defer tape.destroy_children(&c)
-
-			prev_cols := len(cols)
-			if prev_cols > cap(seen_in_row) {
-				if rerr := reserve(&seen_in_row, max(cap(seen_in_row) * 2, prev_cols, 16)); rerr != nil {
-					return {}, rerr
-				}
-			}
-			if rerr := resize(&seen_in_row, prev_cols); rerr != nil {
-				return {}, rerr
-			}
-			for j in 0 ..< prev_cols {
-				seen_in_row[j] = false
-			}
-
-			hint := 0
-			for {
-				key, val, cp := tape.next_child(r, &c)
-				if cp == .Missing { break }
-				if cp != .Found { return {}, ops_write.Refused{row_at, .Partial} }
-				kname := read_key_into(doc, r, c, key, key_scratch) or_return
-				ci := -1
-				if hint < len(cols) && cols[hint].name == kname {
-					ci = hint
-					hint += 1
-				} else {
-					for existing, j in cols {
-						if existing.name == kname {
-							ci = j
-							hint = j + 1
-							break
-						}
-					}
-				}
-				if ci < 0 {
-					nf, aerr := alloc_inferred_field(kname, ri > 0, a)
-					if aerr != nil { return {}, aerr }
-					if _, perr := append(&cols, nf); perr != nil {
-						destroy_inferred_field(nf, a)
-						return {}, perr
-					}
-					ci = len(cols) - 1
-					hint = len(cols)
-				} else if ci < prev_cols {
-					seen_in_row[ci] = true
-				}
-				infer_merge_value(doc, val, cols[ci], fast_text_num, key_scratch, a) or_return
-			}
-			for j in 0 ..< prev_cols {
-				if !seen_in_row[j] {
-					cols[j].nullable = true
-				}
-			}
-		}
+		row_vals := make([dynamic]tape.Node_Index, a)
+		defer delete(row_vals)
+		rows_seen := u64(0)
+		infer_object_rows(doc, rows, &cols, &row_vals, &rows_seen, true, key_scratch, a) or_return
 	}
 
 	if sort_keys && len(cols) > 0 {

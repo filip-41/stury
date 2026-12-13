@@ -1,9 +1,369 @@
 package sheet
 
+import "base:runtime"
+import "core:strings"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
-// OpenDocument Spreadsheet (`.ods`) cell attribute decoding, value parsing,
-// space-repeat expansion, and bounded row/column repeat flushing.
+// OpenDocument Spreadsheet (`.ods`) style tracking, attribute decoding, cell text/value
+// parsing, space-repeat expansion, and bounded row/column repeat flushing.
+
+@(private)
+Ods_Cell_Style :: struct {
+	data_name: string,
+	has_props: bool,
+}
+
+@(private)
+Ods_Style_Family :: enum u8 {
+	None,
+	Table,
+	Row,
+	Col,
+	Cell,
+}
+
+// Shared `<office:automatic-styles>`/`<office:styles>` state used by `ods_collect_table_names`,
+// `ods_parse_content_xml`, and `ods_inspect_content_xml`.
+// Limitation: styles defined in a separate `styles.xml` entry are never scanned, so a
+// sheet/row/column hidden only by a `styles.xml` style reads as visible (cell-style accounting
+// has the same limitation). `content.xml` automatic styles — what LibreOffice/Excel emit — are covered.
+@(private)
+Ods_Style_State :: struct {
+	hidden_sheets:     map[string]struct{},
+	hidden_rows:       map[string]struct{},
+	hidden_cols:       map[string]struct{},
+	date_data:         map[string]struct{},
+	cell_styles:       map[string]Ods_Cell_Style,
+	track_row_col:     bool,
+	track_cell_styles: bool,
+	cur_family:        Ods_Style_Family,
+	depth:             int,
+	cur_name:          string,
+	cur_data:          string,
+	cur_props:         bool,
+	meta_mem:          ^u64,
+	mem_limit:         u64,
+	allocator:         runtime.Allocator,
+}
+
+@(private)
+ods_style_init :: proc(
+	st: ^Ods_Style_State,
+	track_row_col: bool,
+	track_cell_styles: bool,
+	allocator: runtime.Allocator,
+	meta_mem: ^u64 = nil,
+	mem_limit: u64 = 0,
+) {
+	st^ = {
+		hidden_sheets     = make(map[string]struct{}, 8, allocator),
+		track_row_col     = track_row_col,
+		track_cell_styles = track_cell_styles,
+		meta_mem          = meta_mem,
+		mem_limit         = mem_limit,
+		allocator         = allocator,
+	}
+	if track_row_col {
+		st.hidden_rows = make(map[string]struct{}, 8, allocator)
+		st.hidden_cols = make(map[string]struct{}, 8, allocator)
+	}
+	if track_cell_styles {
+		st.date_data = make(map[string]struct{}, 8, allocator)
+		st.cell_styles = make(map[string]Ods_Cell_Style, 8, allocator)
+	}
+}
+
+@(private)
+ods_style_destroy :: proc(st: ^Ods_Style_State) {
+	a := st.allocator
+	for k in st.hidden_sheets { delete(k, a) }
+	for k in st.hidden_rows { delete(k, a) }
+	for k in st.hidden_cols { delete(k, a) }
+	for k in st.date_data { delete(k, a) }
+	for k, v in st.cell_styles {
+		delete(k, a)
+		delete(v.data_name, a)
+	}
+	delete(st.hidden_sheets)
+	delete(st.hidden_rows)
+	delete(st.hidden_cols)
+	delete(st.date_data)
+	delete(st.cell_styles)
+	delete(st.cur_name, a)
+	delete(st.cur_data, a)
+	st^ = {}
+}
+
+@(private = "file", require_results)
+ods_add_style_name :: proc(
+	m: ^map[string]struct{},
+	name: string,
+	meta_mem: ^u64,
+	mem_limit: u64,
+	allocator: runtime.Allocator,
+) -> tape.Error {
+	if len(name) == 0 || name in m^ {
+		return nil
+	}
+	if meta_mem != nil {
+		add := u64(len(name)) + size_of(string)
+		if add > max(u64) - meta_mem^ || meta_mem^ + add > mem_limit {
+			return tape.Exceeded{at = 0, kind = .Memory}
+		}
+		meta_mem^ += add
+	}
+	reserve(m, len(m^) + 1) or_return
+	m^[strings.clone(name, allocator) or_return] = {}
+	return nil
+}
+
+@(private = "file", require_results)
+ods_record_cell_style :: proc(st: ^Ods_Style_State, name, data_name: string, has_props: bool) -> runtime.Allocator_Error {
+	if len(name) == 0 || name in st.cell_styles {
+		return nil
+	}
+	reserve(&st.cell_styles, len(st.cell_styles) + 1) or_return
+	k := strings.clone(name, st.allocator) or_return
+	v, verr := strings.clone(data_name, st.allocator)
+	if verr != nil {
+		delete(k, st.allocator)
+		return verr
+	}
+	st.cell_styles[k] = {data_name = v, has_props = has_props}
+	return nil
+}
+
+@(private, require_results)
+ods_style_start :: proc(
+	st: ^Ods_Style_State,
+	xr: ^Xml_Reader,
+	tok: Xml_Token,
+	loc: string,
+	scratch: ^[dynamic]u8,
+) -> tape.Error {
+	if st.track_cell_styles && (loc == "date-style" || loc == "time-style" || loc == "duration-style") {
+		if na, ok := ods_find_attr(xml_attrs(xr), "style:name", "name"); ok {
+			nm := xml_attr_value(na, scratch) or_return
+			ods_add_style_name(&st.date_data, nm, nil, 0, st.allocator) or_return
+		}
+		return nil
+	}
+	if st.cur_family == .None {
+		if loc != "style" {
+			return nil
+		}
+		attrs := xml_attrs(xr)
+		fam := ""
+		if fa, ok := ods_find_attr(attrs, "style:family", "family"); ok {
+			fam = xml_attr_value(fa, scratch) or_return
+		}
+		if fam == "table-cell" {
+			if !st.track_cell_styles {
+				return nil
+			}
+			na, has_name := ods_find_attr(attrs, "style:name", "name")
+			if !has_name {
+				return nil
+			}
+			nm := xml_attr_value(na, scratch) or_return
+			delete(st.cur_name, st.allocator)
+			st.cur_name = ""
+			delete(st.cur_data, st.allocator)
+			st.cur_data = ""
+			st.cur_name = strings.clone(nm, st.allocator) or_return
+			dv := ""
+			if da, ok2 := ods_find_attr(attrs, "style:data-style-name", "data-style-name"); ok2 {
+				dv = xml_attr_value(da, scratch) or_return
+			}
+			if tok.self_closing {
+				ods_record_cell_style(st, st.cur_name, dv, false) or_return
+			} else {
+				st.cur_data = strings.clone(dv, st.allocator) or_return
+				st.cur_props = false
+				st.cur_family = .Cell
+				st.depth = xr.depth
+			}
+			return nil
+		}
+		if tok.self_closing {
+			return nil
+		}
+		new_fam := Ods_Style_Family.None
+		if fam == "table" {
+			new_fam = .Table
+		} else if st.track_row_col && fam == "table-row" {
+			new_fam = .Row
+		} else if st.track_row_col && fam == "table-column" {
+			new_fam = .Col
+		}
+		if new_fam != .None {
+			if na, ok := ods_find_attr(attrs, "style:name", "name"); ok {
+				nm := xml_attr_value(na, scratch) or_return
+				delete(st.cur_name, st.allocator)
+				st.cur_name = ""
+				st.cur_name = strings.clone(nm, st.allocator) or_return
+				st.cur_family = new_fam
+				st.depth = xr.depth
+			}
+		}
+		return nil
+	}
+	if st.cur_family == .Cell {
+		if strings.has_suffix(loc, "-properties") {
+			st.cur_props = true
+		}
+		return nil
+	}
+	if loc == "table-properties" && st.cur_family == .Table {
+		if da, ok := ods_find_attr(xml_attrs(xr), "table:display", "display"); ok {
+			dv := xml_attr_value(da, scratch) or_return
+			if dv == "false" || dv == "0" {
+				ods_add_style_name(&st.hidden_sheets, st.cur_name, st.meta_mem, st.mem_limit, st.allocator) or_return
+			}
+		}
+	} else if st.track_row_col && ((loc == "table-row-properties" && st.cur_family == .Row) || (loc == "table-column-properties" && st.cur_family == .Col)) {
+		if va, ok := ods_find_attr(xml_attrs(xr), "table:visibility", "visibility"); ok {
+			vv := xml_attr_value(va, scratch) or_return
+			if ods_visibility_is_hidden(vv) {
+				target := &st.hidden_rows if st.cur_family == .Row else &st.hidden_cols
+				ods_add_style_name(target, st.cur_name, st.meta_mem, st.mem_limit, st.allocator) or_return
+			}
+		}
+	}
+	return nil
+}
+
+@(private, require_results)
+ods_style_end :: proc(st: ^Ods_Style_State, depth: int) -> tape.Error {
+	if st.cur_family != .None && depth < st.depth {
+		was_cell := st.cur_family == .Cell
+		st.cur_family = .None
+		if was_cell {
+			ods_record_cell_style(st, st.cur_name, st.cur_data, st.cur_props) or_return
+		}
+	}
+	return nil
+}
+
+@(private = "file", require_results)
+ods_parse_repeat_hidden_attrs :: proc(
+	attrs: []Xml_Attr,
+	rep_exact, rep_local: string,
+	hidden_styles: ^map[string]struct{},
+	scratch: ^[dynamic]u8,
+) -> (rep: u64, hidden: bool, err: tape.Error) {
+	rep = 1
+	if a, ok := ods_find_attr(attrs, rep_exact, rep_local); ok {
+		rs := xml_attr_value(a, scratch) or_return
+		r_u64, rok := parse_uint_range(rs, 1, max(u64))
+		if !rok {
+			return 0, false, fault_at(0, .Bad_Attribute)
+		}
+		rep = r_u64
+	}
+	if va, vok := ods_find_attr(attrs, "table:visibility", "visibility"); vok {
+		vv := xml_attr_value(va, scratch) or_return
+		hidden = ods_visibility_is_hidden(vv)
+	} else if sa, sok := ods_find_attr(attrs, "table:style-name", "style-name"); sok {
+		sn := xml_attr_value(sa, scratch) or_return
+		hidden = sn in hidden_styles^
+	}
+	return rep, hidden, nil
+}
+
+@(private, require_results)
+ods_parse_col_attrs :: proc(attrs: []Xml_Attr, hidden_styles: ^map[string]struct{}, scratch: ^[dynamic]u8) -> (rep: u64, hidden: bool, err: tape.Error) {
+	return ods_parse_repeat_hidden_attrs(attrs, "table:number-columns-repeated", "number-columns-repeated", hidden_styles, scratch)
+}
+
+@(private, require_results)
+ods_parse_row_attrs :: proc(attrs: []Xml_Attr, hidden_styles: ^map[string]struct{}, scratch: ^[dynamic]u8) -> (rep: u64, hidden: bool, err: tape.Error) {
+	return ods_parse_repeat_hidden_attrs(attrs, "table:number-rows-repeated", "number-rows-repeated", hidden_styles, scratch)
+}
+
+// Strips an optional OpenFormula (`of:`) or legacy OpenOffice (`oooc:`) namespace prefix.
+@(private)
+strip_ods_formula_ns :: proc "contextless" (raw: string) -> string {
+	if len(raw) >= 3 && raw[0] == 'o' && raw[1] == 'f' && raw[2] == ':' {
+		return raw[3:]
+	}
+	if len(raw) >= 5 && raw[0] == 'o' && raw[1] == 'o' && raw[2] == 'o' && raw[3] == 'c' && raw[4] == ':' {
+		return raw[5:]
+	}
+	return raw
+}
+
+@(private)
+Ods_Cell_Text :: struct {
+	buf:     [dynamic]u8,
+	raw:     string,
+	has_raw: bool,
+	p_count: int,
+	in_p:    bool,
+	p_depth: int,
+}
+
+@(private)
+ods_cell_text_reset :: #force_inline proc(t: ^Ods_Cell_Text) {
+	clear(&t.buf)
+	t.raw = ""
+	t.has_raw = false
+	t.p_count = 0
+	t.in_p = false
+	t.p_depth = 0
+}
+
+@(private)
+ods_cell_text_str :: #force_inline proc "contextless" (t: ^Ods_Cell_Text) -> string {
+	return t.raw if t.has_raw else string(t.buf[:])
+}
+
+@(private = "file", require_results)
+ods_append_text_byte :: proc(t: ^Ods_Cell_Text, b: u8, mem_limit: u64) -> tape.Error {
+	cur_len := u64(len(t.raw)) if t.has_raw else u64(len(t.buf))
+	if cur_len >= mem_limit {
+		return tape.Exceeded{at = 0, kind = .Memory}
+	}
+	if t.has_raw {
+		append(&t.buf, ..transmute([]u8)t.raw) or_return
+		t.raw, t.has_raw = "", false
+	}
+	append(&t.buf, b) or_return
+	return nil
+}
+
+@(private, require_results)
+ods_cell_text_start :: proc(
+	t: ^Ods_Cell_Text,
+	xr: ^Xml_Reader,
+	tok: Xml_Token,
+	loc: string,
+	cell_depth: int,
+	scratch: ^[dynamic]u8,
+	text_expanded: ^u64,
+	mem_limit: u64,
+	budget: tape.Budget,
+) -> tape.Error {
+	if !t.in_p {
+		cur_depth := xr.depth + (1 if tok.self_closing else 0)
+		if cur_depth == cell_depth + 1 && (loc == "p" || loc == "h") {
+			if t.p_count > 0 {
+				ods_append_text_byte(t, '\n', mem_limit) or_return
+			}
+			t.p_count += 1
+			if !tok.self_closing {
+				t.in_p = true
+				t.p_depth = xr.depth
+			}
+		}
+	} else if loc == "s" {
+		ods_append_space_run(xml_attrs(xr), &t.raw, &t.has_raw, &t.buf, scratch, text_expanded, mem_limit, budget) or_return
+	} else if loc == "tab" || loc == "line-break" {
+		ods_append_text_byte(t, '\t' if loc == "tab" else '\n', mem_limit) or_return
+	}
+	return nil
+}
 
 @(private)
 Ods_Value_Type :: enum u8 {
@@ -35,6 +395,11 @@ ods_parse_value_type :: proc "contextless" (s: string) -> (vt: Ods_Value_Type, o
 }
 
 @(private)
+ods_visibility_is_hidden :: #force_inline proc "contextless" (v: string) -> bool {
+	return v == "collapse" || v == "filter" || v == "hidden"
+}
+
+@(private)
 ods_find_attr :: proc "contextless" (attrs: []Xml_Attr, exact: string, local: string) -> (Xml_Attr, bool) {
 	if a, ok := xml_find_attr(attrs, exact); ok {
 		return a, true
@@ -53,6 +418,36 @@ Ods_Cell_Attrs :: struct {
 	vtype:        Ods_Value_Type,
 	val_attr_raw: string,
 	has_val_attr: bool,
+	has_formula:  bool,   // `table:formula` present
+	formula_raw:  string, // decoded `table:formula` text
+	has_style:    bool,   // `table:style-name` present (non-date styling is dropped)
+	style_name:   string, // decoded `table:style-name` (valid until the caller's next `xml_attr_value`)
+	col_span:     u64,    // `table:number-columns-spanned` (1 = unmerged)
+	row_span:     u64,    // `table:number-rows-spanned` (1 = unmerged)
+}
+
+@(private)
+Ods_Row_Formula :: struct {
+	col_lo:  u32,
+	rep:     u64,
+	text_lo: u32,
+	text_n:  u32,
+}
+
+@(private)
+Ods_Row_Comment :: struct {
+	col_lo:  u32,
+	rep:     u64,
+	text_lo: u32,
+	text_n:  u32,
+}
+
+@(private)
+Ods_Row_Merge :: struct {
+	col_lo:   u32,
+	rep:      u64,
+	col_span: u64,
+	row_span: u64,
 }
 
 // Single-pass scan of `<table:table-cell>` attributes (preferring exact `office:` prefix over `calcext:`/other prefixes).
@@ -62,29 +457,85 @@ ods_read_cell_attrs :: proc(
 	is_covered: bool,
 	scratch: ^[dynamic]u8,
 	val_attr_buf: ^[dynamic]u8,
+	formula_buf: ^[dynamic]u8 = nil,
 ) -> (res: Ods_Cell_Attrs, err: tape.Error) {
 	res.rep = 1
+	res.col_span = 1
+	res.row_span = 1
 	rep_attr: Xml_Attr
 	rep_rank := 0 // 0=none, 1=local, 2=exact
 	vt_attr: Xml_Attr
 	vt_rank := 0
+	col_span_attr: Xml_Attr
+	row_span_attr: Xml_Attr
+	has_col_span, has_row_span := false, false
+	style_attr: Xml_Attr
+	has_style_attr := false
+	formula_attr: Xml_Attr
+	formula_rank := 0
 
 	for a in attrs {
-		if a.name == "table:number-columns-repeated" {
-			rep_attr = a
-			rep_rank = 2
-		} else if rep_rank < 2 && xml_attr_local(a) == "number-columns-repeated" {
-			rep_attr = a
-			rep_rank = 1
-		}
-		if !is_covered {
-			if a.name == "office:value-type" {
-				vt_attr = a
-				vt_rank = 2
-			} else if vt_rank < 2 && xml_attr_local(a) == "value-type" {
-				vt_attr = a
-				vt_rank = 1
+		loc := xml_attr_local(a)
+		if loc == "number-columns-repeated" {
+			if a.name == "table:number-columns-repeated" {
+				rep_attr = a
+				rep_rank = 2
+			} else if rep_rank < 2 {
+				rep_attr = a
+				rep_rank = 1
 			}
+		} else if loc == "number-columns-spanned" {
+			col_span_attr = a
+			has_col_span = true
+		} else if loc == "number-rows-spanned" {
+			row_span_attr = a
+			has_row_span = true
+		} else if !is_covered {
+			if loc == "value-type" {
+				if a.name == "office:value-type" {
+					vt_attr = a
+					vt_rank = 2
+				} else if vt_rank < 2 {
+					vt_attr = a
+					vt_rank = 1
+				}
+			} else if loc == "formula" {
+				res.has_formula = true
+				if a.name == "table:formula" {
+					formula_attr = a
+					formula_rank = 2
+				} else if formula_rank < 2 {
+					formula_attr = a
+					formula_rank = 1
+				}
+			} else if loc == "style-name" {
+				res.has_style = true
+				style_attr = a
+				has_style_attr = true
+			}
+		}
+	}
+	if formula_rank > 0 && formula_buf != nil {
+		if !formula_attr.has_amp && !formula_attr.has_cr {
+			res.formula_raw = formula_attr.raw_val
+		} else {
+			clear(formula_buf)
+			xml_unescape_append(formula_buf, formula_attr.raw_val, false, formula_attr.has_amp) or_return
+			res.formula_raw = string(formula_buf[:])
+		}
+	}
+	// Span attributes only feed merge detection here (covered cells arrive as their own
+	// elements), so an invalid span tolerates to 1 instead of failing the whole read.
+	if has_col_span {
+		cs := xml_attr_value(col_span_attr, scratch) or_return
+		if cv, cok := parse_uint_range(cs, 1, max(u64)); cok {
+			res.col_span = cv
+		}
+	}
+	if has_row_span {
+		rs := xml_attr_value(row_span_attr, scratch) or_return
+		if rv, rok := parse_uint_range(rs, 1, max(u64)); rok {
+			res.row_span = rv
 		}
 	}
 
@@ -97,6 +548,9 @@ ods_read_cell_attrs :: proc(
 		res.rep = c_u64
 	}
 	if is_covered || vt_rank == 0 {
+		if has_style_attr && !is_covered {
+			res.style_name = xml_attr_value(style_attr, scratch) or_return
+		}
 		return res, nil
 	}
 
@@ -131,6 +585,9 @@ ods_read_cell_attrs :: proc(
 			}
 			res.has_val_attr = true
 		}
+	}
+	if has_style_attr {
+		res.style_name = xml_attr_value(style_attr, scratch) or_return
 	}
 	return res, nil
 }
@@ -192,7 +649,7 @@ ods_flush_row :: proc(
 	ps: ^Parsed_Sheet,
 	row_cells: []Cell,
 	row_rep: u64,
-	pending_empty_rows: ^u64,
+	pending_blanks: ^Pending_Blank_Queue,
 	no_header: bool,
 	node_cell_cap: u64,
 	mem_limit: u64,
@@ -200,26 +657,53 @@ ods_flush_row :: proc(
 	budget: tape.Budget,
 	steps: ^u64,
 	step_limit: u64,
+	cur_num: u64,
+	row_hidden: bool,
+	wb: ^Parsed_Workbook,
+	row_formulas: []Ods_Row_Formula = nil,
+	row_comments: []Ods_Row_Comment = nil,
+	row_merges: []Ods_Row_Merge = nil,
 ) -> tape.Error {
 	trim_n := len(row_cells)
 	for trim_n > 0 && row_cells[trim_n - 1].kind == .Empty {
 		trim_n -= 1
 	}
-	if trim_n == 0 {
+	has_facts := len(row_formulas) > 0 || len(row_comments) > 0 || len(row_merges) > 0
+	if trim_n == 0 && !has_facts {
 		if len(ps.rows) > 0 || no_header {
-			ods_saturate_add_empty_rows(pending_empty_rows, row_rep)
+			pending_blanks_push(pending_blanks, u64(len(ps.rows)), cur_num, row_rep, row_hidden, ps.max_cols, no_header, node_cell_cap, total_cells^, budget) or_return
+		} else if row_hidden {
+			wb.has_hidden_blanks = true
 		}
 		return nil
 	}
-	flush_pending_empty_rows(ps, pending_empty_rows, trim_n, no_header, node_cell_cap, total_cells, budget, steps, step_limit) or_return
+	// If a row carries uncached formula(s) or comment(s) with no non-empty values, preserve the row
+	// (and in headerless mode keep cells up to the furthest fact column so `.@formula`/`.@comment` attach).
+	fact_cols := 0
+	if has_facts {
+		for rf in row_formulas {
+			end_c := int(min(u64(rf.col_lo) + min(rf.rep, u64(MAX_SHEET_COLS)), u64(MAX_SHEET_COLS)))
+			if end_c > fact_cols { fact_cols = end_c }
+		}
+		for rc in row_comments {
+			end_c := int(min(u64(rc.col_lo) + min(rc.rep, u64(MAX_SHEET_COLS)), u64(MAX_SHEET_COLS)))
+			if end_c > fact_cols { fact_cols = end_c }
+		}
+	}
+	eff_trim := trim_n
+	if no_header && fact_cols > eff_trim {
+		eff_trim = fact_cols
+	}
+
+	flush_pending_blank_runs(ps, pending_blanks, max(eff_trim, 1), no_header, node_cell_cap, total_cells, budget, steps, step_limit) or_return
 	if row_rep > u64(MAX_SHEET_ROWS) || u64(len(ps.rows)) + row_rep > u64(MAX_SHEET_ROWS) {
 		return tape.Exceeded{at = 0, kind = .Nodes}
 	}
-	if total_cells^ > node_cell_cap || row_rep > (node_cell_cap - total_cells^) / u64(trim_n) {
+	if eff_trim > 0 && (total_cells^ > node_cell_cap || row_rep > (node_cell_cap - total_cells^) / u64(eff_trim)) {
 		return tape.Exceeded{at = 0, kind = .Nodes}
 	}
 	new_rows := u64(len(ps.rows)) + row_rep
-	new_cells := u64(len(ps.cells)) + row_rep * u64(trim_n)
+	new_cells := u64(len(ps.cells)) + row_rep * u64(eff_trim)
 	if new_rows * size_of(Parsed_Row) > mem_limit || new_cells * size_of(Cell) > mem_limit - new_rows * size_of(Parsed_Row) {
 		return tape.Exceeded{at = 0, kind = .Memory}
 	}
@@ -230,14 +714,89 @@ ods_flush_row :: proc(
 		reserve(&ps.cells, int(new_cells)) or_return
 		reserve(&ps.rows, int(new_rows)) or_return
 	}
-	for _ in 0 ..< int(row_rep) {
+	for rep_i in 0 ..< int(row_rep) {
 		cell_lo := u32(len(ps.cells))
-		append(&ps.cells, ..row_cells[:trim_n]) or_return
-		append(&ps.rows, Parsed_Row{cell_lo = cell_lo, cell_n = u32(trim_n)}) or_return
-		total_cells^ += u64(trim_n)
+		if trim_n > 0 {
+			append(&ps.cells, ..row_cells[:trim_n]) or_return
+		}
+		for _ in trim_n ..< eff_trim {
+			append(&ps.cells, Cell{kind = .Empty}) or_return
+		}
+		num := cur_num + u64(rep_i)
+		rnum := u32(min(num, u64(max(u32))))
+		append(&ps.rows, Parsed_Row{cell_lo = cell_lo, cell_n = u32(eff_trim), row_num = rnum, hidden = row_hidden}) or_return
+		total_cells^ += u64(eff_trim)
+
+		if has_facts && num <= u64(MAX_SHEET_ROWS) {
+			for rf in row_formulas {
+				if u64(rf.col_lo) >= u64(MAX_SHEET_COLS) { continue }
+				end_c := u64(rf.col_lo) + min(rf.rep, u64(MAX_SHEET_COLS) - u64(rf.col_lo))
+				if u64(len(ps.formulas)) + (end_c - u64(rf.col_lo)) > mem_limit / size_of(Parsed_Formula) {
+					return tape.Exceeded{at = 0, kind = .Memory}
+				}
+				for cc in u64(rf.col_lo) ..< end_c {
+					append(&ps.formulas, Parsed_Formula{
+						row_num = rnum,
+						col     = u32(cc),
+						text_lo = rf.text_lo,
+						text_n  = rf.text_n,
+					}) or_return
+				}
+			}
+			for rc in row_comments {
+				if u64(rc.col_lo) >= u64(MAX_SHEET_COLS) { continue }
+				end_c := u64(rc.col_lo) + min(rc.rep, u64(MAX_SHEET_COLS) - u64(rc.col_lo))
+				if u64(len(ps.comments)) + (end_c - u64(rc.col_lo)) > mem_limit / size_of(Parsed_Comment) {
+					return tape.Exceeded{at = 0, kind = .Memory}
+				}
+				for cc in u64(rc.col_lo) ..< end_c {
+					append(&ps.comments, Parsed_Comment{
+						row_num = rnum,
+						col     = u32(cc),
+						text_lo = rc.text_lo,
+						text_n  = rc.text_n,
+					}) or_return
+				}
+			}
+			for rm in row_merges {
+				if u64(rm.col_lo) >= u64(MAX_SHEET_COLS) { continue }
+				end_c := u64(rm.col_lo) + min(rm.rep, u64(MAX_SHEET_COLS) - u64(rm.col_lo))
+				if u64(len(ps.merges)) + (end_c - u64(rm.col_lo)) > mem_limit / size_of(Parsed_Merge) {
+					return tape.Exceeded{at = 0, kind = .Memory}
+				}
+				r_add := min(rm.row_span - 1 if rm.row_span > 1 else u64(0), u64(MAX_SHEET_ROWS) - num)
+				r_hi := u32(num + r_add)
+				c_span_m1 := rm.col_span - 1 if rm.col_span > 1 else u64(0)
+				for cc in u64(rm.col_lo) ..< end_c {
+					c_add := min(c_span_m1, u64(MAX_SHEET_COLS - 1) - cc)
+					c_hi := u32(cc + c_add)
+					rbuf: [64]u8
+					l1 := col_index_to_letters(int(cc), rbuf[:8])
+					k := len(l1)
+					k += spell.put_i64(raw_data(rbuf[k:]), i64(rnum))
+					rbuf[k] = ':'
+					k += 1
+					l2 := col_index_to_letters(int(c_hi), rbuf[k:k + 8])
+					k += len(l2)
+					k += spell.put_i64(raw_data(rbuf[k:]), i64(r_hi))
+					ref_lo, ref_n := wb_intern(wb, string(rbuf[:k]), budget) or_return
+					append(&ps.merges, Parsed_Merge{
+						row_lo = rnum,
+						row_hi = r_hi,
+						col_lo = u32(cc),
+						col_hi = c_hi,
+						ref_lo = ref_lo,
+						ref_n  = ref_n,
+					}) or_return
+				}
+			}
+		}
 	}
-	if trim_n > ps.max_cols {
-		ps.max_cols = trim_n
+	if row_hidden {
+		ps.has_hidden_rows = true
+	}
+	if eff_trim > ps.max_cols {
+		ps.max_cols = eff_trim
 	}
 	return nil
 }
@@ -253,10 +812,12 @@ ods_append_cell :: proc(
 	budget: tape.Budget,
 ) -> tape.Error {
 	if cell.kind == .Empty {
-		if pending_empty^ > u64(MAX_SHEET_COLS) + 1 - min(rep, u64(MAX_SHEET_COLS) + 1) {
-			pending_empty^ = u64(MAX_SHEET_COLS) + 1
+		cap_cols := u64(MAX_SHEET_COLS) + 1
+		add := min(rep, cap_cols)
+		if pending_empty^ > cap_cols - add {
+			pending_empty^ = cap_cols
 		} else {
-			pending_empty^ += rep
+			pending_empty^ += add
 		}
 		return nil
 	}
@@ -340,6 +901,13 @@ ods_finish_cell :: proc(
 			return {kind = .Empty}, nil
 		}
 		lo, n := wb_intern(wb, raw, budget) or_return
+		// Only the machine `office:date-value` is trustworthy ISO text; display text stays a plain string.
+		if has_val_attr {
+			if dk := iso_date_kind_of(raw); dk != .None {
+				wb.has_dates = true
+				return cell_date_str(lo, n, dk), nil
+			}
+		}
 		return cell_str(lo, n), nil
 
 	case .Time:
@@ -347,10 +915,18 @@ ods_finish_cell :: proc(
 		if len(raw) == 0 && !has_val_attr && !has_p {
 			return {kind = .Empty}, nil
 		}
-		tbuf: [64]u8 = ---
-		norm, ok := ods_format_time_value(raw, &tbuf)
-		out_str := norm if ok else raw
-		lo, n := wb_intern(wb, out_str, budget) or_return
+		if has_val_attr {
+			tbuf: [64]u8 = ---
+			norm, tod, ok := ods_format_time_value(raw, &tbuf)
+			out_str := norm if ok else raw
+			lo, n := wb_intern(wb, out_str, budget) or_return
+			if tod || is_iso_time_of_day(out_str) {
+				wb.has_dates = true
+				return cell_date_str(lo, n, .Local_Time), nil
+			}
+			return cell_str(lo, n), nil
+		}
+		lo, n := wb_intern(wb, raw, budget) or_return
 		return cell_str(lo, n), nil
 
 	case .String:
@@ -362,105 +938,4 @@ ods_finish_cell :: proc(
 		return cell_str(lo, n), nil
 	}
 	return {}, fault_at(0, .Bad_Cell)
-}
-
-// Normalizes an ODF ISO-8601 time-of-day duration `PT[H]H[M]M[S[.frac]]S` (with `0 <= H <= 23`,
-// `0 <= M <= 59`, `0 <= S <= 59`) to `HH:MM:SS` or `HH:MM:SS.frac` (trimming trailing fractional zeros).
-// Returns `false` for negative, day-bearing, elapsed (>= 24h), or non-duration values so callers fall back to raw.
-@(private = "file", require_results)
-ods_format_time_value :: proc "contextless" (raw: string, buf: ^[64]u8) -> (string, bool) #no_bounds_check {
-	n := len(raw)
-	if n < 4 || raw[0] != 'P' || raw[1] != 'T' {
-		return "", false
-	}
-	p := 2
-	h, mi, sec := 0, 0, 0
-	seen_h, seen_m, seen_s := false, false, false
-	has_any := false
-	frac_lo, frac_hi := 0, 0
-
-	for p < n {
-		d_start := p
-		val := 0
-		for p < n && raw[p] >= '0' && raw[p] <= '9' {
-			if val > 999 {
-				return "", false
-			}
-			val = val * 10 + int(raw[p] - '0')
-			p += 1
-		}
-		if p == d_start || p >= n {
-			return "", false
-		}
-		if raw[p] == '.' {
-			if seen_s {
-				return "", false
-			}
-			p += 1
-			frac_lo = p
-			for p < n && raw[p] >= '0' && raw[p] <= '9' {
-				p += 1
-			}
-			frac_hi = p
-			if frac_hi == frac_lo || p >= n || raw[p] != 'S' || p + 1 != n {
-				return "", false
-			}
-			sec = val
-			seen_s = true
-			has_any = true
-			p += 1
-			break
-		}
-		switch raw[p] {
-		case 'H':
-			if seen_h || seen_m || seen_s {
-				return "", false
-			}
-			h = val
-			seen_h = true
-			has_any = true
-		case 'M':
-			if seen_m || seen_s {
-				return "", false
-			}
-			mi = val
-			seen_m = true
-			has_any = true
-		case 'S':
-			if seen_s {
-				return "", false
-			}
-			sec = val
-			seen_s = true
-			has_any = true
-		case:
-			return "", false
-		}
-		p += 1
-	}
-
-	if !has_any || p != n || h < 0 || h > 23 || mi < 0 || mi > 59 || sec < 0 || sec > 59 {
-		return "", false
-	}
-	for frac_hi > frac_lo && raw[frac_hi - 1] == '0' {
-		frac_hi -= 1
-	}
-	frac_len := frac_hi - frac_lo
-	need := 8 + (1 + frac_len if frac_len > 0 else 0)
-	if need > len(buf^) {
-		return "", false
-	}
-	buf[0] = '0' + u8(h / 10)
-	buf[1] = '0' + u8(h % 10)
-	buf[2] = ':'
-	buf[3] = '0' + u8(mi / 10)
-	buf[4] = '0' + u8(mi % 10)
-	buf[5] = ':'
-	buf[6] = '0' + u8(sec / 10)
-	buf[7] = '0' + u8(sec % 10)
-	if frac_len > 0 {
-		buf[8] = '.'
-		copy(buf[9:], raw[frac_lo:frac_hi])
-	}
-	return string(buf[:need]), true
 }

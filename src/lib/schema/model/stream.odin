@@ -473,7 +473,7 @@ stream_loader_hook :: #force_inline proc "contextless" (
 			v := i64(n.bits); (^i64)(dest)^ = v
 			if sf.rule_idx > 0 {
 				leaf := &h.plan.leaves[sf.rule_idx - 1]
-				if !leaf.fast { return stream_number_leaf_cold(h, s, t, sf, v) }
+				if .Fast not_in leaf.flags { return stream_number_leaf_cold(h, s, t, sf, v) }
 				if (leaf.minimum.set && (v < leaf.minimum.int || (v == leaf.minimum.int && leaf.minimum.exclusive))) ||
 				   (leaf.maximum.set && (v > leaf.maximum.int || (v == leaf.maximum.int && leaf.maximum.exclusive))) { return stream_number_fail(h, s, t, sf, v) }
 			}
@@ -483,7 +483,7 @@ stream_loader_hook :: #force_inline proc "contextless" (
 			(^f64)(dest)^ = fv
 			if sf.rule_idx > 0 {
 				leaf := &h.plan.leaves[sf.rule_idx - 1]
-				if !(leaf.fast && leaf.minimum.int >= -F64_EXACT_INT_MAX && leaf.minimum.int <= F64_EXACT_INT_MAX && leaf.maximum.int >= -F64_EXACT_INT_MAX && leaf.maximum.int <= F64_EXACT_INT_MAX) ||
+				if !(.Fast in leaf.flags && leaf.minimum.int >= -F64_EXACT_INT_MAX && leaf.minimum.int <= F64_EXACT_INT_MAX && leaf.maximum.int >= -F64_EXACT_INT_MAX && leaf.maximum.int <= F64_EXACT_INT_MAX) ||
 				   (leaf.minimum.set && fv <= f64(leaf.minimum.int)) || (leaf.maximum.set && fv >= f64(leaf.maximum.int)) {
 					return stream_f64_leaf_cold(h, s, t, sf, fv)
 				}
@@ -494,7 +494,7 @@ stream_loader_hook :: #force_inline proc "contextless" (
 			stream_store_int(dest, n.bits, (u8(sf.kind) - u8(Type_Kind.I8)) & 3)
 			if sf.rule_idx > 0 {
 				leaf := &h.plan.leaves[sf.rule_idx - 1]
-				if !leaf.fast { return stream_number_leaf_cold(h, s, t, sf, v) }
+				if .Fast not_in leaf.flags { return stream_number_leaf_cold(h, s, t, sf, v) }
 				if (leaf.minimum.set && (v < leaf.minimum.int || (v == leaf.minimum.int && leaf.minimum.exclusive))) ||
 				   (leaf.maximum.set && (v > leaf.maximum.int || (v == leaf.maximum.int && leaf.maximum.exclusive))) { return stream_number_fail(h, s, t, sf, v) }
 			}

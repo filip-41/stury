@@ -47,10 +47,12 @@ write_array_records_to :: proc(sink: io.Writer, doc: ^tape.Document, spec := Spe
 		return {}, tape.Bad_Option{"spec"}
 	}
 	row_opts := opts
-	row_opts.indent = 0
-	row_opts.tab = false
 	if row_opts.framing == .None {
 		row_opts.framing = .Lines
+	}
+	if row_opts.framing == .Lines {
+		row_opts.indent = 0
+		row_opts.tab = false
 	}
 	if cerr := check_write_opts(row_opts); cerr != nil {
 		return {}, cerr

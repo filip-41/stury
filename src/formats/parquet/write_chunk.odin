@@ -292,7 +292,7 @@ try_build_dictionary :: proc(
 		if ndict == 0 || ndict >= nvals {
 			return 0, false, nil
 		}
-		bw := bit_width_for(u32(max(ndict - 1, 0)))
+		bw := dict_index_bit_width(ndict)
 		est := u64(len(ds.buf)) + 1 + ((u64(nvals) * u64(bw) + 7) >> 3)
 		if est >= plain_bytes {
 			return 0, false, nil
@@ -373,7 +373,7 @@ try_build_dictionary :: proc(
 			return 0, false, nil
 		}
 		plain_bytes := u64(nvals) * u64(width)
-		bw := bit_width_for(u32(max(ndict - 1, 0)))
+		bw := dict_index_bit_width(ndict)
 		est := u64(len(ds.buf)) + 1 + ((u64(nvals) * u64(bw) + 7) >> 3)
 		if est >= plain_bytes {
 			return 0, false, nil
@@ -693,7 +693,7 @@ write_leaf_chunk :: proc(
 				total_uncomp += i64(len(tw.buf)) + i64(len(ds.buf))
 				total_comp += i64(len(tw.buf)) + i64(len(dict_comp))
 
-				bw := bit_width_for(u32(max(ndict - 1, 0)))
+				bw := dict_index_bit_width(ndict)
 				append(page_buf, bw) or_return
 				rle_encode(page_buf, ds.indices[:], bw) or_return
 				data_enc = .Rle_Dictionary

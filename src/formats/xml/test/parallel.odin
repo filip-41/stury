@@ -280,3 +280,190 @@ parts_reject_non_ascii_under_iso8859_1 :: proc(t: ^testing.T) {
 	}
 	free_all(context.temp_allocator)
 }
+
+// Whether two validate errors of one text are the same fault, as `threads_agree` judges a build's.
+@(private = "file")
+validate_same :: proc(a, b: tape.Error) -> bool {
+	af, aok := a.(tape.Fault)
+	bf, bok := b.(tape.Fault)
+	if aok || bok {
+		return aok && bok && af.at == bf.at && af.kind == bf.kind && af.detail == bf.detail
+	}
+	return a == b
+}
+
+// A validate on a runner's threads gives the error a validate on one thread gives, on valid texts, on
+// mutations of them, and on a text whose last element is ill-formed, at many chunkings.
+@(test)
+parts_validate_what_one_thread_validates :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	state: rand.Default_Random_State
+	context.random_generator = testkit.seeded(t, &state, 0x9a11d)
+	valid := seam_document(3000)
+	bad_last_b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&bad_last_b, `<r xmlns:p="urn:q">`)
+	for i in 0 ..< 4000 {
+		fmt.sbprintf(&bad_last_b, `<p:item id="%d" xmlns:p="urn:r%d">t</p:item>`, i, i % 7)
+	}
+	strings.write_string(&bad_last_b, `<p:item></wrong></r>`)
+	texts := [3][]u8{valid, testkit.mutate(valid, XML_MUTATE_ALPHABET), bad_last_b.buf[:]}
+	for text, ti in texts {
+		for opts, oi in ([?]tape.Options{{}, {budget = {depth = 3}}}) {
+			if ti != 0 && oi != 0 {
+				continue
+			}
+			want := xml.validate(text, .Xml, opts, context.allocator)
+			for threads in ([?]int{2, 4, 8, 64}) {
+				r := testkit.serial_runner(threads)
+				wide := opts
+				wide.runner = &r
+				got := xml.validate(text, .Xml, wide, context.allocator)
+				testing.expectf(t, validate_same(got, want), "text %d on %d threads: %v, one thread %v", ti, threads, got, want)
+			}
+		}
+	}
+	pool: host.Pool
+	host.pool_init(&pool, 4)
+	defer host.pool_destroy(&pool)
+	big := seam_document(12000)
+	want := xml.validate(big, .Xml, {}, context.allocator)
+	got := xml.validate(big, .Xml, {runner = &pool.runner}, context.allocator)
+	testing.expectf(t, validate_same(got, want), "pool: %v, one thread %v", got, want)
+	free_all(context.temp_allocator)
+}
+
+// The parallel gate must preserve the serial refusal of duplicate policies the format cannot
+// validate (XML has no `.Names_Ahead`, so `.Refuse` is a bad option).
+@(test)
+parts_validate_refuses_dups_like_one_thread :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	text := seam_document(12000)
+	r := testkit.serial_runner(4)
+	opts := tape.Options{dups = .Refuse}
+	want := xml.validate(text, .Xml, opts, context.allocator)
+	wide := opts
+	wide.runner = &r
+	got := xml.validate(text, .Xml, wide, context.allocator)
+	testing.expectf(t, validate_same(got, want), "dups refuse: %v, one thread %v", got, want)
+	free_all(context.temp_allocator)
+}
+
+// Whether a validate of `text` on `runner` gives the error a validate on one thread gives, returning that error.
+@(private = "file")
+expect_validate_agrees :: proc(t: ^testing.T, text: []u8, opts: tape.Options, runner: ^tape.Runner, name: string, loc := #caller_location) -> tape.Error {
+	want := xml.validate(text, .Xml, opts, context.allocator)
+	wide := opts
+	wide.runner = runner
+	got := xml.validate(text, .Xml, wide, context.allocator)
+	testing.expectf(t, validate_same(got, want), "%s: %v, one thread %v", name, got, want, loc = loc)
+	return want
+}
+
+// A text whose depth grows by 29 per block, past the 512 frames a part walk holds its stack in, over a text
+// long enough to cut into parts at every runner above: a plan whose seam opens more elements than that is
+// refused and the text is read on one thread, as `seam_frames` would write past the frames without the refusal.
+@(test)
+parts_deep_seams_read_on_one_thread :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, "<r>")
+	depth := 1
+	for _ in 0 ..< 40 {
+		for _ in 0 ..< 30 {
+			strings.write_string(&b, "<n>")
+			depth += 1
+		}
+		for _ in 0 ..< 16384 {
+			strings.write_byte(&b, 'x')
+		}
+		strings.write_string(&b, "</n>")
+		depth -= 1
+	}
+	for depth > 1 {
+		strings.write_string(&b, "</n>")
+		depth -= 1
+	}
+	strings.write_string(&b, "</r>")
+	src := b.buf[:]
+	testing.expectf(t, len(src) >= tape.PARALLEL_FROM, "%d bytes", len(src))
+	for threads in ([?]int{2, 4, 8, 64}) {
+		r := testkit.serial_runner(threads)
+		if ok, _ := testkit.threads_agree(t, xml.reads(.Xml), xml.as(.Xml), src, {}, &r, "deep-seams"); !ok {
+			return
+		}
+		want := expect_validate_agrees(t, src, {}, &r, "deep-seams")
+		testing.expect_value(t, want, nil)
+	}
+	pool: host.Pool
+	host.pool_init(&pool, 4)
+	defer host.pool_destroy(&pool)
+	if ok, _ := testkit.threads_agree(t, xml.reads(.Xml), xml.as(.Xml), src, {}, &pool.runner, "deep-seams-pool"); !ok {
+		return
+	}
+	testing.expect_value(t, expect_validate_agrees(t, src, {}, &pool.runner, "deep-seams-pool"), nil)
+	free_all(context.temp_allocator)
+}
+
+// Validates of external-only `<!DOCTYPE ... SYSTEM>` documents on a runner agree with one thread, including an
+// unread external entity in a later part, as `parts_build_external_only_doctype` checks for builds.
+@(test)
+parts_validate_external_only_doctype :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	make_doc :: proc(bad: bool) -> []u8 {
+		b := strings.builder_make(context.temp_allocator)
+		strings.write_string(&b, `<?xml version="1.0" encoding="UTF-8"?>` + "\n" + `<!DOCTYPE root SYSTEM "schema.dtd">` + "\n<root>")
+		for i in 0 ..< 2000 {
+			if bad && i == 1500 {
+				strings.write_string(&b, "<bad>&ext_ent;</bad>")
+			}
+			fmt.sbprintf(&b, `<item id="%d"><name>n-%d</name><val>%d</val></item>`, i, i, i * 3)
+		}
+		strings.write_string(&b, "</root>\n")
+		return b.buf[:]
+	}
+	texts := [2][]u8{make_doc(false), make_doc(true)}
+	for text, ti in texts {
+		for threads in ([?]int{2, 4, 8}) {
+			r := testkit.serial_runner(threads)
+			want := expect_validate_agrees(t, text, {}, &r, fmt.tprintf("ext-doctype %d", ti))
+			testing.expectf(t, (want == nil) == (ti == 0), "text %d: %v", ti, want)
+		}
+	}
+	pool: host.Pool
+	host.pool_init(&pool, 4)
+	defer host.pool_destroy(&pool)
+	for text, ti in texts {
+		want := expect_validate_agrees(t, text, {}, &pool.runner, fmt.tprintf("ext-doctype-pool %d", ti))
+		testing.expectf(t, (want == nil) == (ti == 0), "pool text %d: %v", ti, want)
+	}
+	free_all(context.temp_allocator)
+}
+
+// Validates of texts declaring an encoding, on a runner, give the error one thread gives: a raw Latin-1 byte
+// and a non-ASCII byte under `US-ASCII` in a later part refuse with `.Encoding`, and transcoded UTF-8 under
+// `ISO-8859-1` validates, as `parts_reject_non_ascii_under_iso8859_1` checks for builds.
+@(test)
+parts_validate_declared_encodings :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	make_doc :: proc(header, tail: string) -> []u8 {
+		b := strings.builder_make(context.temp_allocator)
+		strings.write_string(&b, header)
+		for i in 0 ..< 2000 {
+			fmt.sbprintf(&b, `<item id="%d">ascii-payload-padding-%04d</item>`, i, i)
+		}
+		strings.write_string(&b, tail)
+		strings.write_string(&b, "</root>")
+		return b.buf[:]
+	}
+	r := testkit.serial_runner(4)
+	latin1 := make_doc(`<?xml version="1.0" encoding="ISO-8859-1"?><root>`, "<tail>caf\xe9</tail>")
+	want := expect_validate_agrees(t, latin1, {}, &r, "iso8859-1-raw-latin1")
+	testing.expect_value(t, testkit.code_of(want), "encoding")
+	ascii := make_doc(`<?xml version="1.0" encoding="US-ASCII"?><root>`, `<tail>café</tail>`)
+	want = expect_validate_agrees(t, ascii, {}, &r, "us-ascii-non-ascii")
+	testing.expect_value(t, testkit.code_of(want), "encoding")
+	transcoded := make_doc(`<?xml version="1.0" encoding="ISO-8859-1"?><root>`, `<tail>café</tail>`)
+	topts := xml.Options{format = xml.Xml_Options{transcoded = true}}
+	testing.expect_value(t, expect_validate_agrees(t, transcoded, topts, &r, "iso8859-1-utf8"), nil)
+	free_all(context.temp_allocator)
+}

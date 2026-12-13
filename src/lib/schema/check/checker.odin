@@ -1,6 +1,7 @@
 // Core schema `Checker` state, lifecycle, regex/budget helpers, frame/tracker stack, and scalar leaf evaluation.
 package check
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:mem"
 import "core:strings"
@@ -70,8 +71,10 @@ flag_if :: #force_inline proc "contextless" (cond: bool, flag: Frame_Flag) -> Fr
 
 @(private = "file")
 Key_Tracker :: struct {
-	small_n: int,
-	small:   [16]string,
+	small_n:    int,
+	hash_shift: int,
+	small:      [16]string,
+	hashes:     []u64,
 	names:   [dynamic]string,
 	owned:   [dynamic]string,
 	table:   map[string]int,
@@ -86,6 +89,9 @@ Choice_Mode :: enum u8 {
 
 // No padding between fields: Odin zeroes a `Checker = ---` local whose fields leave a gap. The fields the hook reads per
 // token come first.
+@(private)
+ARR_UNIQ_IN_USE :: u8(64) // Bit 6 of `arr_uniq_n` (the inline-unique count never exceeds 32); packing it there keeps the run gapless.
+
 Checker :: struct {
 	plan:              ^Plan,
 	frames:            []Frame,
@@ -97,6 +103,7 @@ Checker :: struct {
 	failed:            bool,
 	is_binary:         bool,
 	judge_dups:        bool,
+	hash_track:        bool,
 	dups:              tape.Duplicates,
 	fatal:             Error_Kind,
 	quiet:             bool,
@@ -112,7 +119,6 @@ Checker :: struct {
 	frames_heap:       bool,
 	owns_pool:         bool,
 	tracker0_used:     bool,
-	arr_uniq_in_use:   bool,
 	arr_uniq_n:        u8,
 	choice_sink_fo:    i8,
 	choice_mode:       Choice_Mode,
@@ -211,7 +217,7 @@ checker_start :: #force_inline proc(h: ^Checker, plan: ^Plan, src: []u8, format:
 	h.steps_used, h.nodes_seen = 0, 0
 	dups := opts.dups if opts.dups != .Default else (format.dups if format != nil else .Last)
 	h.dups = .Last if dups == .All else dups
-	h.judge_dups, h.in_doc_group, h.on_doc, h.no_factor, h.quiet, h.failed = false, false, false, false, false, false
+	h.judge_dups, h.hash_track, h.in_doc_group, h.on_doc, h.no_factor, h.quiet, h.failed = false, false, false, false, false, false, false
 	h.fatal, h.need_reread, h.reread_runs = .None, false, false
 	choice_mode := Choice_Mode.Default
 	if opts.arm_errors {
@@ -226,7 +232,7 @@ checker_start :: #force_inline proc(h: ^Checker, plan: ^Plan, src: []u8, format:
 	h.pool, h.owns_pool, h.nf, h.choice_depth, h.skip_end, h.capture_depth = nil, false, 0, 0, false, 0
 	h.trackers = {}
 	h.trackers.allocator = scratch
-	h.tracked, h.tracker0_used, h.arr_uniq_in_use = 0, false, false
+	h.tracked, h.tracker0_used, h.arr_uniq_n = 0, false, 0
 	h.parent, h.parent_owner, h.parent_inst_owner, h.parent_extra = nil, nil, nil, nil
 	h.nest_depth, h.sub_level, h.at_bias, h.subwalk_fn, h.ctx, h.verdicts, h.repeat_probe = 0, 0, 0, nil, ctx, nil, nil
 	return {b = u64(uintptr(plan.root))}
@@ -234,7 +240,7 @@ checker_start :: #force_inline proc(h: ^Checker, plan: ^Plan, src: []u8, format:
 
 @(private)
 checker_cleanup :: #force_inline proc(h: ^Checker) {
-	if h.capture_depth == 0 && h.sp == 0 && h.nf == 0 && !h.arr_uniq_in_use && !h.frames_heap && !h.tracker0_used && len(h.trackers) == 0 && !h.owns_pool && !h.xml_ext_owned && h.first_arena == nil && h.xml_state == nil && h.sql_state == nil {
+	if h.capture_depth == 0 && h.sp == 0 && h.nf == 0 && !arr_uniq_active(h) && !h.frames_heap && !h.tracker0_used && len(h.trackers) == 0 && !h.owns_pool && !h.xml_ext_owned && h.first_arena == nil && h.xml_state == nil && h.sql_state == nil {
 		return
 	}
 	checker_cleanup_slow(h)
@@ -248,6 +254,7 @@ destroy_tracker :: proc(tr: ^Key_Tracker, scratch: runtime.Allocator) {
 	delete(tr.owned)
 	delete(tr.names)
 	delete(tr.table)
+	delete(tr.hashes, scratch)
 }
 
 @(private = "file", cold)
@@ -261,7 +268,7 @@ checker_cleanup_slow :: #force_no_inline proc(h: ^Checker) {
 		h.nf -= 1
 		factored_cleanup(h, factored_at(h, h.nf))
 	}
-	h.arr_uniq_in_use = false
+	h.arr_uniq_n = 0
 	for i in 0 ..< h.sp {
 		if .Key_Owned in h.frames[i].flags {
 			delete(h.frames[i].key_name, h.scratch)
@@ -452,12 +459,17 @@ tracker_at :: #force_inline proc "contextless" (h: ^Checker, idx: int) -> ^Key_T
 @(private = "file")
 reset_tracker :: proc(tr: ^Key_Tracker, scratch: runtime.Allocator) {
 	tr.small_n = 0
+	tr.hash_shift = 0
 	for nm in tr.owned {
 		delete(nm, scratch)
 	}
 	clear(&tr.owned)
 	clear(&tr.names)
 	clear(&tr.table)
+	if len(tr.hashes) > 256 {
+		delete(tr.hashes, scratch)
+		tr.hashes = nil
+	}
 }
 
 @(private)
@@ -491,19 +503,108 @@ close_tracker :: proc(h: ^Checker) {
 }
 
 @(private)
+arr_uniq_active :: #force_inline proc "contextless" (h: ^Checker) -> bool {
+	return h.arr_uniq_n & ARR_UNIQ_IN_USE != 0
+}
+
+// Fibonacci hashing indexes the table (`hash_shift` tracks the table size): the top bits of the product
+// depend on every hash bit through the carries, where the low bits ignore keys differing only in late
+// bytes (`extra599999`) and would cluster every probe.
+@(private = "file")
+tracker_hash_at :: #force_inline proc "contextless" (stored: u64, shift: int) -> u64 {
+	return (stored * 0x9E3779B97F4A7C15) >> uint(shift)
+}
+
+@(private)
 tracker_has :: proc(tr: ^Key_Tracker, name: string) -> bool #no_bounds_check {
-	if len(tr.names) == 0 {
-		for i in 0 ..< tr.small_n {
-			if tr.small[i] == name { return true }
-		}
-		return false
+	if len(tr.names) > 0 {
+		_, ok := tr.table[name]
+		return ok
 	}
-	_, ok := tr.table[name]
-	return ok
+	if tr.hash_shift != 0 {
+		hv := member_hash64(name)
+		stored := hv if hv != 0 else 1
+		mask := u64(len(tr.hashes) - 1)
+		at := tracker_hash_at(stored, tr.hash_shift)
+		for {
+			slot := tr.hashes[at]
+			if slot == 0 { return false }
+			if slot == stored { return true }
+			at = (at + 1) & mask
+		}
+	}
+	for i in 0 ..< tr.small_n {
+		if tr.small[i] == name { return true }
+	}
+	return false
+}
+
+// Past the inline strings a tracker keeps only 64-bit key hashes in an open-addressed table (`small_n`
+// counts them) when `hash_track` is set and `judge_dups` is not; otherwise it keeps the exact names.
+// Hash tracking is enabled only where a duplicate hit is adjudicated exactly afterwards (a `build_last`
+// document or the `.First` re-read), because a hash hit on distinct keys is indistinguishable from a
+// repeat until then — without such a path the exact names stay, so a hit means a true duplicate.
+@(private = "file")
+tracker_hash_spill :: proc(h: ^Checker, tr: ^Key_Tracker) -> bool #no_bounds_check {
+	context = h.ctx^
+	table := tr.hashes
+	if len(table) > 0 {
+		runtime.mem_zero(raw_data(table), len(table) * size_of(u64))
+		tr.hash_shift = 64 - int(intrinsics.count_trailing_zeros(uint(len(table))))
+	} else {
+		err: runtime.Allocator_Error
+		table, err = make([]u64, 64, h.scratch)
+		if err != nil { return false }
+		tr.hashes = table
+		tr.hash_shift = 58
+	}
+	mask := u64(len(table) - 1)
+	for name in tr.small[:tr.small_n] {
+		hv := member_hash64(name)
+		stored := hv if hv != 0 else 1
+		at := tracker_hash_at(stored, tr.hash_shift)
+		for table[at] != 0 { at = (at + 1) & mask }
+		table[at] = stored
+	}
+	for nm in tr.owned { delete(nm, h.scratch) }
+	clear(&tr.owned)
+	return true
+}
+
+@(private = "file")
+tracker_hash_add :: proc(h: ^Checker, tr: ^Key_Tracker, hv: u64) -> bool #no_bounds_check {
+	context = h.ctx^
+	if (tr.small_n + 1) * 4 > len(tr.hashes) * 3 {
+		grown, err := make([]u64, len(tr.hashes) * 2, h.scratch)
+		if err != nil { return false }
+		mask := u64(len(grown) - 1)
+		shift := tr.hash_shift - 1
+		for slot in tr.hashes {
+			if slot == 0 { continue }
+			at := tracker_hash_at(slot, shift)
+			for grown[at] != 0 { at = (at + 1) & mask }
+			grown[at] = slot
+		}
+		delete(tr.hashes, h.scratch)
+		tr.hashes = grown
+		tr.hash_shift = shift
+	}
+	stored := hv if hv != 0 else 1
+	mask := u64(len(tr.hashes) - 1)
+	at := tracker_hash_at(stored, tr.hash_shift)
+	for tr.hashes[at] != 0 { at = (at + 1) & mask }
+	tr.hashes[at] = stored
+	tr.small_n += 1
+	return true
 }
 
 @(private)
 tracker_add :: proc(h: ^Checker, tr: ^Key_Tracker, name: string, need_clone: bool) -> bool #no_bounds_check {
+	if tr.hash_shift != 0 { return tracker_hash_add(h, tr, member_hash64(name)) }
+	if len(tr.names) == 0 && tr.small_n == len(tr.small) && !h.judge_dups && h.hash_track {
+		if !tracker_hash_spill(h, tr) { return false }
+		return tracker_hash_add(h, tr, member_hash64(name))
+	}
 	stored := name
 	if need_clone {
 		cp, err := strings.clone(name, h.scratch)

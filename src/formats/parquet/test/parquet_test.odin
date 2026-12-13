@@ -1,7 +1,10 @@
 package parquet_tests
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:bytes"
+import "core:io"
+import "core:mem"
 import "core:testing"
 import "stury:formats/arrow"
 import "stury:formats/cbor"
@@ -782,6 +785,184 @@ parquet_nil_allocator_oom_safety :: proc(t: ^testing.T) {
 }
 
 @(private = "file")
+skip_compact_uvarint :: proc(buf: []u8, pos: ^int) -> bool {
+	for {
+		if pos^ >= len(buf) { return false }
+		b := buf[pos^]
+		pos^ += 1
+		if b & 0x80 == 0 { return true }
+	}
+}
+
+@(private = "file")
+read_compact_uvarint :: proc(buf: []u8, pos: ^int) -> (v: int, ok: bool) {
+	shift := uint(0)
+	for {
+		if pos^ >= len(buf) || shift > 28 { return 0, false }
+		b := buf[pos^]
+		pos^ += 1
+		v |= int(b & 0x7F) << shift
+		if b & 0x80 == 0 { return v, true }
+		shift += 7
+	}
+}
+
+// Advances `pos` past one Thrift compact-protocol value (used to locate a page's payload).
+@(private = "file")
+skip_compact_value :: proc(buf: []u8, pos: ^int, typ: u8) -> bool {
+	switch typ {
+	case 1, 2: // BOOLEAN: the value lives in the field header
+		return true
+	case 3: // BYTE
+		pos^ += 1
+	case 4, 5, 6: // I16, I32, I64
+		if !skip_compact_uvarint(buf, pos) { return false }
+	case 7: // DOUBLE
+		pos^ += 8
+	case 8: // BINARY
+		n, ok := read_compact_uvarint(buf, pos)
+		if !ok { return false }
+		pos^ += n
+	case 9, 10: // LIST, SET
+		if pos^ >= len(buf) { return false }
+		hdr := buf[pos^]
+		pos^ += 1
+		n := int(hdr >> 4)
+		if n == 15 {
+			m, ok := read_compact_uvarint(buf, pos)
+			if !ok { return false }
+			n = m
+		}
+		for _ in 0 ..< n {
+			if !skip_compact_value(buf, pos, hdr & 0x0F) { return false }
+		}
+	case 11: // MAP
+		n, ok := read_compact_uvarint(buf, pos)
+		if !ok { return false }
+		if n == 0 { return true }
+		if pos^ >= len(buf) { return false }
+		kv := buf[pos^]
+		pos^ += 1
+		for _ in 0 ..< n {
+			if !skip_compact_value(buf, pos, kv >> 4) { return false }
+			if !skip_compact_value(buf, pos, kv & 0x0F) { return false }
+		}
+	case 12: // STRUCT
+		for {
+			if pos^ >= len(buf) { return false }
+			b := buf[pos^]
+			pos^ += 1
+			if b == 0 { return true }
+			if b >> 4 == 0 && !skip_compact_uvarint(buf, pos) { return false }
+			if !skip_compact_value(buf, pos, b & 0x0F) { return false }
+		}
+	case:
+		return false
+	}
+	return pos^ <= len(buf)
+}
+
+// A one-entry dictionary must still encode its indices with bit width >= 1: DuckDB and Arrow reject a
+// zero-width RLE_DICTIONARY stream, which carries no RLE/bit-packed payload at all. Our own reader
+// tolerates it, so inspect the data page directly instead of only round-tripping.
+@(test)
+parquet_constant_column_dictionary_stream_is_non_empty :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	for src in ([?]string{
+		`[{"s":"z"},{"s":"z"}]`, // constant non-empty string
+		`[{"s":""},{"s":""}]`,   // constant empty string
+		`[{"n":7},{"n":7}]`,     // constant number
+	}) {
+		jdoc, jerr := json.build(transmute([]u8)src)
+		testing.expectf(t, jerr == nil, "src=%s jerr=%v", src, jerr)
+		defer tape.destroy(&jdoc)
+
+		pq, _, werr := parquet.write(&jdoc, .Parquet, {}, {codec = .Uncompressed, use_dictionary = true})
+		testing.expectf(t, werr == nil, "src=%s werr=%v", src, werr)
+		defer delete(pq)
+
+		pdoc, berr := parquet.build(pq)
+		testing.expectf(t, berr == nil, "src=%s berr=%v", src, berr)
+		defer tape.destroy(&pdoc)
+
+		info, ierr := parquet.inspect(pq)
+		testing.expectf(t, ierr == nil, "src=%s ierr=%v", src, ierr)
+		defer parquet.inspect_destroy(&info)
+		testing.expect_value(t, len(info.row_groups), 1)
+		col := info.row_groups[0].columns[0]
+
+		pos := int(col.data_page_offset)
+		testing.expect(t, skip_compact_value(pq, &pos, 12)) // PageHeader struct
+		// Skip the v1 repetition/definition levels, which precede the encoded values.
+		for max_level in ([?]u32{info.columns[0].max_rep, info.columns[0].max_def}) {
+			if max_level == 0 { continue }
+			testing.expect(t, pos + 4 <= len(pq))
+			n := int(intrinsics.unaligned_load((^u32le)(&pq[pos])))
+			pos += 4 + n
+		}
+		testing.expect(t, pos + 1 <= len(pq))
+
+		footer_len := int(intrinsics.unaligned_load((^u32le)(&pq[len(pq) - 8])))
+		footer_start := len(pq) - 8 - footer_len
+		bw := pq[pos]
+		testing.expectf(t, bw >= 1, "src=%s dictionary index bit width = %d", src, bw)
+		testing.expectf(t, pos + 1 < footer_start, "src=%s dictionary index stream is empty", src)
+	}
+}
+
+// Sink state for the agg-scan stats test below.
+Agg_Scan_Sink :: struct {
+	rows:    int,
+	batches: int,
+}
+
+agg_scan_sink :: proc(ctx: rawptr, batch: ^tape.Column_Batch) -> bool {
+	sc := (^Agg_Scan_Sink)(ctx)
+	sc.rows += batch.nrows
+	sc.batches += 1
+	return true
+}
+
+// The fused scan reports stats covering every delivered row.
+@(test)
+parquet_agg_scan_stats :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	buf: [dynamic]u8
+	append(&buf, '[')
+	for i in 0 ..< 90 {
+		if i > 0 { append(&buf, ',') }
+		cat := "alpha" if i % 3 == 0 else ("beta" if i % 3 == 1 else "gamma")
+		pre := `{"cat":"`
+		mid := `","v":`
+		append(&buf, ..transmute([]u8)pre)
+		append(&buf, ..transmute([]u8)cat)
+		append(&buf, ..transmute([]u8)mid)
+		append_int(&buf, i)
+		append(&buf, '}')
+	}
+	append(&buf, ']')
+	defer delete(buf)
+	jdoc, jerr := json.build(buf[:])
+	testing.expect_value(t, jerr, nil)
+	defer tape.destroy(&jdoc)
+
+	pq, _, werr := parquet.write(&jdoc, .Parquet, {}, {row_group_rows = 30, codec = .Uncompressed, use_dictionary = true})
+	testing.expect_value(t, werr, nil)
+	defer delete(pq)
+
+	sc: Agg_Scan_Sink
+	stats: parquet.Agg_Scan_Stats
+	cols := []tape.Batch_Col{{name = "cat"}, {name = "v"}}
+	handled, aerr := parquet.agg_scan_rgs(pq, 0, 3, nil, .Parquet, {}, cols, agg_scan_sink, &sc, context.allocator, &stats)
+	testing.expect_value(t, aerr, nil)
+	testing.expect(t, handled, "agg scan must handle a flat dict-encoded file")
+	testing.expect_value(t, sc.rows, 90)
+	testing.expect_value(t, sc.batches, 3)
+	testing.expect_value(t, stats.total_rows, u64(90))
+	testing.expect_value(t, stats.bytes_pruned, u64(0))
+}
+
+@(private = "file")
 append_int :: proc(buf: ^[dynamic]u8, v: int) {
 	digits: [20]u8
 	k := len(digits)
@@ -793,4 +974,497 @@ append_int :: proc(buf: ^[dynamic]u8, v: int) {
 		if x == 0 { break }
 	}
 	append(buf, ..digits[k:])
+}
+
+@(private = "file")
+pq_readback_json :: proc(t: ^testing.T, pq: []u8) -> string {
+	testing.expect_value(t, parquet.validate(pq), nil)
+	pdoc, berr := parquet.build(pq)
+	testing.expectf(t, berr == nil, "parquet rebuild failed: %v", berr)
+	defer tape.destroy(&pdoc)
+	out_json, _, jwerr := json.write(&pdoc)
+	testing.expect_value(t, jwerr, nil)
+	defer delete(out_json)
+	out := make([]u8, len(out_json))
+	copy(out, out_json)
+	return string(out)
+}
+
+// Buffered-vs-streamed parity through the prescan stream writer: widening,
+// neg+u64 promotion, late/gone columns, and all-null columns must read back
+// byte-identically to the buffered whole-table writer.
+@(test)
+parquet_prescan_streamed_vs_buffered_parity :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	Case :: struct {
+		name:     string,
+		chunk1:   string,
+		chunk2:   string,
+		combined: string,
+	}
+	cases := [?]Case{
+		{name = "widening", chunk1 = `[{"v":1},{"v":2}]`, chunk2 = `[{"v":1.5}]`, combined = `[{"v":1},{"v":2},{"v":1.5}]`},
+		{name = "neg_u64", chunk1 = `[{"v":-1}]`, chunk2 = `[{"v":18446744073709551615}]`, combined = `[{"v":-1},{"v":18446744073709551615}]`},
+		{name = "u64", chunk1 = `[{"v":9223372036854775808}]`, chunk2 = `[{"v":5}]`, combined = `[{"v":9223372036854775808},{"v":5}]`},
+		{name = "late_gone", chunk1 = `[{"a":1,"b":"x"},{"a":2,"b":"y"}]`, chunk2 = `[{"a":3,"c":true}]`, combined = `[{"a":1,"b":"x"},{"a":2,"b":"y"},{"a":3,"c":true}]`},
+		{name = "all_null", chunk1 = `[{"a":1,"n":null}]`, chunk2 = `[{"a":2,"n":null}]`, combined = `[{"a":1,"n":null},{"a":2,"n":null}]`},
+		{name = "nulls", chunk1 = `[{"a":1,"b":10},{"a":null,"b":20}]`, chunk2 = `[{"a":3,"b":null}]`, combined = `[{"a":1,"b":10},{"a":null,"b":20},{"a":3,"b":null}]`},
+	}
+	for c in cases {
+		d1, e1 := json.build(transmute([]u8)c.chunk1)
+		testing.expect_value(t, e1, nil)
+		defer tape.destroy(&d1)
+		d2, e2 := json.build(transmute([]u8)c.chunk2)
+		testing.expect_value(t, e2, nil)
+		defer tape.destroy(&d2)
+		dall, e3 := json.build(transmute([]u8)c.combined)
+		testing.expect_value(t, e3, nil)
+		defer tape.destroy(&dall)
+
+		bpq, _, bwerr := parquet.write(&dall, .Parquet, {}, parquet.DEFAULT_ENCODE_OPTIONS)
+		testing.expectf(t, bwerr == nil, "%s buffered write: %v", c.name, bwerr)
+		defer delete(bpq)
+		want := pq_readback_json(t, bpq)
+		defer delete(transmute([]u8)want)
+
+		acc: parquet.Schema_Accum
+		parquet.schema_accum_init(&acc, context.allocator)
+		testing.expectf(t, parquet.schema_accum_add(&acc, &d1, tape.ROOT), "%s prescan chunk1", c.name)
+		testing.expectf(t, parquet.schema_accum_add(&acc, &d2, tape.ROOT), "%s prescan chunk2", c.name)
+		inferred := parquet.schema_accum_finish(&acc)
+		defer parquet.destroy_stream_schema(&inferred)
+
+		buf: bytes.Buffer
+		bytes.buffer_init_allocator(&buf, 0, 1024, context.allocator)
+		defer bytes.buffer_destroy(&buf)
+		sw: parquet.Stream_Writer
+		enc := parquet.DEFAULT_ENCODE_OPTIONS
+		enc.row_group_rows = 2
+		ok, werr := parquet.stream_writer_begin_inferred(&sw, bytes.buffer_to_stream(&buf), {}, enc, &inferred, context.allocator)
+		testing.expectf(t, ok && werr == nil, "%s stream begin ok=%v err=%v", c.name, ok, werr)
+		defer parquet.stream_writer_destroy(&sw)
+		testing.expect_value(t, parquet.stream_writer_write_doc(&sw, &d1, tape.ROOT), nil)
+		testing.expect_value(t, parquet.stream_writer_write_doc(&sw, &d2, tape.ROOT), nil)
+		testing.expect_value(t, parquet.stream_writer_finish(&sw), nil)
+		got := pq_readback_json(t, bytes.buffer_to_bytes(&buf))
+		defer delete(transmute([]u8)got)
+		testing.expectf(t, got == want, "%s streamed=%s buffered=%s", c.name, got, want)
+	}
+
+	// Duplicate keys under each build policy must resolve identically in
+	// the buffered writer and the streamed prescan gather.
+	dup_src := `[{"a":1,"a":3},{"a":2,"a":4}]`
+	for pol in ([?]tape.Duplicates{.First, .Last, .Group, .All}) {
+		d1, e1 := json.build(transmute([]u8)dup_src, .Json, {dups = pol})
+		testing.expect_value(t, e1, nil)
+		defer tape.destroy(&d1)
+		bpq, _, bwerr := parquet.write(&d1, .Parquet, {}, parquet.DEFAULT_ENCODE_OPTIONS)
+		testing.expectf(t, bwerr == nil, "dups=%v buffered write: %v", pol, bwerr)
+		defer delete(bpq)
+		want := pq_readback_json(t, bpq)
+		defer delete(transmute([]u8)want)
+
+		acc: parquet.Schema_Accum
+		parquet.schema_accum_init(&acc, context.allocator)
+		testing.expect(t, parquet.schema_accum_add(&acc, &d1, tape.ROOT))
+		inferred := parquet.schema_accum_finish(&acc)
+		defer parquet.destroy_stream_schema(&inferred)
+		buf: bytes.Buffer
+		bytes.buffer_init_allocator(&buf, 0, 1024, context.allocator)
+		defer bytes.buffer_destroy(&buf)
+		sw: parquet.Stream_Writer
+		ok, werr := parquet.stream_writer_begin_inferred(&sw, bytes.buffer_to_stream(&buf), {}, parquet.DEFAULT_ENCODE_OPTIONS, &inferred, context.allocator)
+		testing.expectf(t, ok && werr == nil, "dups=%v stream begin ok=%v err=%v", pol, ok, werr)
+		defer parquet.stream_writer_destroy(&sw)
+		testing.expect_value(t, parquet.stream_writer_write_doc(&sw, &d1, tape.ROOT), nil)
+		testing.expect_value(t, parquet.stream_writer_finish(&sw), nil)
+		got := pq_readback_json(t, bytes.buffer_to_bytes(&buf))
+		defer delete(transmute([]u8)got)
+		testing.expectf(t, got == want, "dups=%v streamed=%s buffered=%s", pol, got, want)
+	}
+
+	// Tabular (CSV) document through the prescan stream writer.
+	csv_src := "a,b\n1,x\n2,y\n"
+	cdoc, cerr := dsv.build(transmute([]u8)csv_src, .Csv, {format = tape.Dsv_Options{infer = true}})
+	testing.expect_value(t, cerr, nil)
+	defer tape.destroy(&cdoc)
+	bpq2, _, bwerr2 := parquet.write(&cdoc, .Parquet, {}, parquet.DEFAULT_ENCODE_OPTIONS)
+	testing.expect_value(t, bwerr2, nil)
+	defer delete(bpq2)
+	want2 := pq_readback_json(t, bpq2)
+	defer delete(transmute([]u8)want2)
+	acc2: parquet.Schema_Accum
+	parquet.schema_accum_init(&acc2, context.allocator)
+	testing.expect(t, parquet.schema_accum_add(&acc2, &cdoc, tape.ROOT), "csv prescan")
+	inferred2 := parquet.schema_accum_finish(&acc2)
+	defer parquet.destroy_stream_schema(&inferred2)
+	buf2: bytes.Buffer
+	bytes.buffer_init_allocator(&buf2, 0, 1024, context.allocator)
+	defer bytes.buffer_destroy(&buf2)
+	sw2: parquet.Stream_Writer
+	ok2, werr2 := parquet.stream_writer_begin_inferred(&sw2, bytes.buffer_to_stream(&buf2), {}, parquet.DEFAULT_ENCODE_OPTIONS, &inferred2, context.allocator)
+	testing.expectf(t, ok2 && werr2 == nil, "csv stream begin ok=%v err=%v", ok2, werr2)
+	defer parquet.stream_writer_destroy(&sw2)
+	testing.expect_value(t, parquet.stream_writer_write_doc(&sw2, &cdoc, tape.ROOT), nil)
+	testing.expect_value(t, parquet.stream_writer_finish(&sw2), nil)
+	got2 := pq_readback_json(t, bytes.buffer_to_bytes(&buf2))
+	defer delete(transmute([]u8)got2)
+	testing.expectf(t, got2 == want2, "csv streamed=%s buffered=%s", got2, want2)
+}
+
+// Mixed-type duplicate values: only the policy-selected occurrence may
+// widen the schema (int+float, neg+u64) in both the prescan and the
+// buffered writer; streamed and buffered readbacks must agree.
+@(test)
+parquet_prescan_dup_mixed_type_parity :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	Case :: struct {
+		name: string,
+		src:  string,
+	}
+	cases := [?]Case{
+		{name = "int_float", src = `[{"a":1,"a":2.5},{"a":3,"a":4.5}]`},
+		{name = "float_int", src = `[{"a":2.5,"a":1},{"a":4.5,"a":3}]`},
+		{name = "neg_u64", src = `[{"a":-1,"a":18446744073709551615},{"a":-2,"a":9223372036854775808}]`},
+		{name = "u64_neg", src = `[{"a":18446744073709551615,"a":-1},{"a":9223372036854775808,"a":-2}]`},
+	}
+	for pol in ([?]tape.Duplicates{.First, .Group, .Last}) {
+		for c in cases {
+			d1, e1 := json.build(transmute([]u8)c.src, .Json, {dups = pol})
+			testing.expect_value(t, e1, nil)
+			defer tape.destroy(&d1)
+
+			bpq, _, bwerr := parquet.write(&d1, .Parquet, {}, parquet.DEFAULT_ENCODE_OPTIONS)
+			testing.expectf(t, bwerr == nil, "%s dups=%v buffered write: %v", c.name, pol, bwerr)
+			defer delete(bpq)
+			want := pq_readback_json(t, bpq)
+			defer delete(transmute([]u8)want)
+
+			acc: parquet.Schema_Accum
+			parquet.schema_accum_init(&acc, context.allocator)
+			testing.expectf(t, parquet.schema_accum_add(&acc, &d1, tape.ROOT), "%s dups=%v prescan", c.name, pol)
+			inferred := parquet.schema_accum_finish(&acc)
+			defer parquet.destroy_stream_schema(&inferred)
+			buf: bytes.Buffer
+			bytes.buffer_init_allocator(&buf, 0, 1024, context.allocator)
+			defer bytes.buffer_destroy(&buf)
+			sw: parquet.Stream_Writer
+			ok, werr := parquet.stream_writer_begin_inferred(&sw, bytes.buffer_to_stream(&buf), {}, parquet.DEFAULT_ENCODE_OPTIONS, &inferred, context.allocator)
+			testing.expectf(t, ok && werr == nil, "%s dups=%v stream begin ok=%v err=%v", c.name, pol, ok, werr)
+			defer parquet.stream_writer_destroy(&sw)
+			testing.expect_value(t, parquet.stream_writer_write_doc(&sw, &d1, tape.ROOT), nil)
+			testing.expect_value(t, parquet.stream_writer_finish(&sw), nil)
+			got := pq_readback_json(t, bytes.buffer_to_bytes(&buf))
+			defer delete(transmute([]u8)got)
+			testing.expectf(t, got == want, "%s dups=%v streamed=%s buffered=%s", c.name, pol, got, want)
+		}
+	}
+}
+
+@(test)
+parquet_stream_writer_tracking_allocator_and_edges :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Distinct Tracking_Allocator (not context.allocator) catches wrong-allocator delete() and schema_accum_finish shrink/empty leak.
+	{
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, context.allocator)
+		defer mem.tracking_allocator_destroy(&track)
+		talloc := mem.tracking_allocator(&track)
+
+		// Empty accumulator must free backing buffer and refuse begin cleanly.
+		empty_acc: parquet.Schema_Accum
+		parquet.schema_accum_init(&empty_acc, talloc)
+		empty_cols := parquet.schema_accum_finish(&empty_acc)
+		ebuf: bytes.Buffer
+		bytes.buffer_init_allocator(&ebuf, 0, 64, talloc)
+		esw: parquet.Stream_Writer
+		eok, eerr := parquet.stream_writer_begin_inferred(&esw, bytes.buffer_to_stream(&ebuf), {}, parquet.DEFAULT_ENCODE_OPTIONS, &empty_cols, talloc)
+		testing.expect(t, !eok && eerr == nil)
+		parquet.destroy_stream_schema(&empty_cols)
+		bytes.buffer_destroy(&ebuf)
+
+		// Non-empty object-row stream (exercises stream_write_object_rows with distinct allocator).
+		d1, e1 := json.build(transmute([]u8)string(`[{"a":1,"b":"x"},{"a":2,"b":null}]`), .Json, {}, talloc)
+		testing.expect_value(t, e1, nil)
+		acc: parquet.Schema_Accum
+		parquet.schema_accum_init(&acc, talloc)
+		testing.expect(t, parquet.schema_accum_add(&acc, &d1, tape.ROOT))
+		inferred := parquet.schema_accum_finish(&acc)
+
+		buf: bytes.Buffer
+		bytes.buffer_init_allocator(&buf, 0, 256, talloc)
+		sw: parquet.Stream_Writer
+		ok, werr := parquet.stream_writer_begin_inferred(&sw, bytes.buffer_to_stream(&buf), {}, parquet.DEFAULT_ENCODE_OPTIONS, &inferred, talloc)
+		testing.expectf(t, ok && werr == nil, "begin ok=%v err=%v", ok, werr)
+		parquet.destroy_stream_schema(&inferred)
+		testing.expect_value(t, parquet.stream_writer_write_doc(&sw, &d1, tape.ROOT), nil)
+		testing.expect_value(t, parquet.stream_writer_finish(&sw), nil)
+		got := pq_readback_json(t, bytes.buffer_to_bytes(&buf))
+		testing.expect_value(t, got, `[{"a":1,"b":"x"},{"a":2,"b":null}]`)
+		delete(transmute([]u8)got)
+		parquet.stream_writer_destroy(&sw)
+		bytes.buffer_destroy(&buf)
+		tape.destroy(&d1)
+
+		testing.expectf(t, len(track.allocation_map) == 0 && len(track.bad_free_array) == 0,
+			"parquet stream distinct allocator leaked: allocs=%d bad_frees=%d", len(track.allocation_map), len(track.bad_free_array))
+	}
+
+	// 2. `.Plain` strings from YAML through Parquet stream writer.
+	{
+		ydoc, yerr := yaml.build(transmute([]u8)string("- k: hello\n- k: world\n"), .Yaml_1_2)
+		testing.expect_value(t, yerr, nil)
+		defer tape.destroy(&ydoc)
+		acc: parquet.Schema_Accum
+		parquet.schema_accum_init(&acc, context.allocator)
+		testing.expect(t, parquet.schema_accum_add(&acc, &ydoc, tape.ROOT))
+		inferred := parquet.schema_accum_finish(&acc)
+		defer parquet.destroy_stream_schema(&inferred)
+		buf: bytes.Buffer
+		bytes.buffer_init_allocator(&buf, 0, 256, context.allocator)
+		defer bytes.buffer_destroy(&buf)
+		sw: parquet.Stream_Writer
+		ok, werr := parquet.stream_writer_begin_inferred(&sw, bytes.buffer_to_stream(&buf), {}, parquet.DEFAULT_ENCODE_OPTIONS, &inferred, context.allocator)
+		testing.expectf(t, ok && werr == nil, "yaml plain begin ok=%v err=%v", ok, werr)
+		defer parquet.stream_writer_destroy(&sw)
+		testing.expect_value(t, parquet.stream_writer_write_doc(&sw, &ydoc, tape.ROOT), nil)
+		testing.expect_value(t, parquet.stream_writer_finish(&sw), nil)
+		got := pq_readback_json(t, bytes.buffer_to_bytes(&buf))
+		defer delete(transmute([]u8)got)
+		testing.expect_value(t, got, `[{"k":"hello"},{"k":"world"}]`)
+	}
+
+	// 3. Cross-chunk date + plain JSON string demotion.
+	{
+		ydoc, yerr := yaml.build(transmute([]u8)string("- d: 2026-01-15\n"), .Yaml_1_2, {format = tape.Yaml_Options{dialect = .Yaml_1_1}})
+		testing.expect_value(t, yerr, nil)
+		defer tape.destroy(&ydoc)
+		testing.expect(t, .Dates in ydoc.flags)
+		jdoc, jerr := json.build(transmute([]u8)string(`[{"d":"not-a-date"}]`))
+		testing.expect_value(t, jerr, nil)
+		defer tape.destroy(&jdoc)
+
+		acc: parquet.Schema_Accum
+		parquet.schema_accum_init(&acc, context.allocator)
+		testing.expect(t, parquet.schema_accum_add(&acc, &ydoc, tape.ROOT))
+		testing.expect(t, parquet.schema_accum_add(&acc, &jdoc, tape.ROOT))
+		inferred := parquet.schema_accum_finish(&acc)
+		defer parquet.destroy_stream_schema(&inferred)
+		buf: bytes.Buffer
+		bytes.buffer_init_allocator(&buf, 0, 256, context.allocator)
+		defer bytes.buffer_destroy(&buf)
+		sw: parquet.Stream_Writer
+		ok, werr := parquet.stream_writer_begin_inferred(&sw, bytes.buffer_to_stream(&buf), {}, parquet.DEFAULT_ENCODE_OPTIONS, &inferred, context.allocator)
+		testing.expectf(t, ok && werr == nil, "demote begin ok=%v err=%v", ok, werr)
+		defer parquet.stream_writer_destroy(&sw)
+		testing.expect_value(t, parquet.stream_writer_write_doc(&sw, &ydoc, tape.ROOT), nil)
+		testing.expect_value(t, parquet.stream_writer_write_doc(&sw, &jdoc, tape.ROOT), nil)
+		testing.expect_value(t, parquet.stream_writer_finish(&sw), nil)
+		elems, serr := parquet.extract_schema(bytes.buffer_to_bytes(&buf))
+		testing.expect_value(t, serr, nil)
+		defer parquet.destroy_schema_elements(elems)
+		testing.expect_value(t, len(elems), 2)
+		if len(elems) == 2 {
+			testing.expect_value(t, elems[1].phys_type, parquet.Physical_Type.Byte_Array)
+			testing.expect_value(t, elems[1].logical.kind, parquet.Logical_Kind.String)
+		}
+		got := pq_readback_json(t, bytes.buffer_to_bytes(&buf))
+		defer delete(transmute([]u8)got)
+		testing.expect_value(t, got, `[{"d":"2026-01-15"},{"d":"not-a-date"}]`)
+	}
+
+	// 4. Subset-column tabular chunks (missing optional column in chunk 2).
+	{
+		c1, e1 := dsv.build(transmute([]u8)string("a,b\n1,x\n"), .Csv, {format = tape.Dsv_Options{infer = true}})
+		testing.expect_value(t, e1, nil)
+		defer tape.destroy(&c1)
+		c2, e2 := dsv.build(transmute([]u8)string("a\n2\n"), .Csv, {format = tape.Dsv_Options{infer = true}})
+		testing.expect_value(t, e2, nil)
+		defer tape.destroy(&c2)
+
+		acc: parquet.Schema_Accum
+		parquet.schema_accum_init(&acc, context.allocator)
+		testing.expect(t, parquet.schema_accum_add(&acc, &c1, tape.ROOT))
+		testing.expect(t, parquet.schema_accum_add(&acc, &c2, tape.ROOT))
+		inferred := parquet.schema_accum_finish(&acc)
+		defer parquet.destroy_stream_schema(&inferred)
+		buf: bytes.Buffer
+		bytes.buffer_init_allocator(&buf, 0, 256, context.allocator)
+		defer bytes.buffer_destroy(&buf)
+		sw: parquet.Stream_Writer
+		ok, werr := parquet.stream_writer_begin_inferred(&sw, bytes.buffer_to_stream(&buf), {}, parquet.DEFAULT_ENCODE_OPTIONS, &inferred, context.allocator)
+		testing.expectf(t, ok && werr == nil, "subset csv begin ok=%v err=%v", ok, werr)
+		defer parquet.stream_writer_destroy(&sw)
+		testing.expect_value(t, parquet.stream_writer_write_doc(&sw, &c1, tape.ROOT), nil)
+		testing.expect_value(t, parquet.stream_writer_write_doc(&sw, &c2, tape.ROOT), nil)
+		testing.expect_value(t, parquet.stream_writer_finish(&sw), nil)
+		got := pq_readback_json(t, bytes.buffer_to_bytes(&buf))
+		defer delete(transmute([]u8)got)
+		testing.expect_value(t, got, `[{"a":1,"b":"x"},{"a":2,"b":null}]`)
+	}
+
+	// 5. Escaped date strings in stream_value_fits (valid accepted, invalid refused).
+	{
+		ydoc, yerr := yaml.build(transmute([]u8)string("- d: 2026-01-15\n"), .Yaml_1_2, {format = tape.Yaml_Options{dialect = .Yaml_1_1}})
+		testing.expect_value(t, yerr, nil)
+		defer tape.destroy(&ydoc)
+		esc_ok, eok := json.build(transmute([]u8)string(`[{"d":"2026-\u00301-16"}]`))
+		testing.expect_value(t, eok, nil)
+		defer tape.destroy(&esc_ok)
+		esc_bad, ebad := json.build(transmute([]u8)string(`[{"d":"not-\u0061-date"}]`))
+		testing.expect_value(t, ebad, nil)
+		defer tape.destroy(&esc_bad)
+
+		acc: parquet.Schema_Accum
+		parquet.schema_accum_init(&acc, context.allocator)
+		testing.expect(t, parquet.schema_accum_add(&acc, &ydoc, tape.ROOT))
+		inferred := parquet.schema_accum_finish(&acc)
+		defer parquet.destroy_stream_schema(&inferred)
+		buf: bytes.Buffer
+		bytes.buffer_init_allocator(&buf, 0, 256, context.allocator)
+		defer bytes.buffer_destroy(&buf)
+		sw: parquet.Stream_Writer
+		ok, werr := parquet.stream_writer_begin_inferred(&sw, bytes.buffer_to_stream(&buf), {}, parquet.DEFAULT_ENCODE_OPTIONS, &inferred, context.allocator)
+		testing.expectf(t, ok && werr == nil, "esc date begin ok=%v err=%v", ok, werr)
+		defer parquet.stream_writer_destroy(&sw)
+		testing.expect_value(t, parquet.stream_writer_write_doc(&sw, &esc_ok, tape.ROOT), nil)
+		_, is_ref := parquet.stream_writer_write_doc(&sw, &esc_bad, tape.ROOT).(ops_write.Refused)
+		testing.expect(t, is_ref, "invalid escaped date must be refused")
+	}
+
+	// 6. Int32 overflow in stream_value_fits + nil sink + nil doc guard.
+	{
+		dnull, en := json.build(transmute([]u8)string(`[{"n":null}]`))
+		testing.expect_value(t, en, nil)
+		defer tape.destroy(&dnull)
+		dbig, eb := json.build(transmute([]u8)string(`[{"n":3000000000}]`))
+		testing.expect_value(t, eb, nil)
+		defer tape.destroy(&dbig)
+		dfit, ef := json.build(transmute([]u8)string(`[{"n":42}]`))
+		testing.expect_value(t, ef, nil)
+		defer tape.destroy(&dfit)
+
+		// Nil sink rejected (schema stays caller-owned on failure).
+		acc_nil: parquet.Schema_Accum
+		parquet.schema_accum_init(&acc_nil, context.allocator)
+		testing.expect(t, parquet.schema_accum_add(&acc_nil, &dnull, tape.ROOT))
+		sc_nil := parquet.schema_accum_finish(&acc_nil)
+		defer parquet.destroy_stream_schema(&sc_nil)
+		sw_nil: parquet.Stream_Writer
+		ok_nil, err_nil := parquet.stream_writer_begin_inferred(&sw_nil, io.Writer{}, {}, parquet.DEFAULT_ENCODE_OPTIONS, &sc_nil, context.allocator)
+		parquet.stream_writer_destroy(&sw_nil)
+		testing.expect(t, !ok_nil)
+		testing.expect_value(t, err_nil, parquet.Write_Error(tape.Bad_Option{"sink"}))
+
+		// Int32 overflow refused, in-range i32 accepted, nil/OOB/nil-format doc refused.
+		acc: parquet.Schema_Accum
+		parquet.schema_accum_init(&acc, context.allocator)
+		testing.expect(t, parquet.schema_accum_add(&acc, &dnull, tape.ROOT))
+		sc := parquet.schema_accum_finish(&acc)
+		defer parquet.destroy_stream_schema(&sc)
+		buf: bytes.Buffer
+		bytes.buffer_init_allocator(&buf, 0, 256, context.allocator)
+		defer bytes.buffer_destroy(&buf)
+		sw: parquet.Stream_Writer
+		ok, werr := parquet.stream_writer_begin_inferred(&sw, bytes.buffer_to_stream(&buf), {}, parquet.DEFAULT_ENCODE_OPTIONS, &sc, context.allocator)
+		testing.expectf(t, ok && werr == nil, "int32 begin ok=%v err=%v", ok, werr)
+		defer parquet.stream_writer_destroy(&sw)
+		_, is_ref_ovf := parquet.stream_writer_write_doc(&sw, &dbig, tape.ROOT).(ops_write.Refused)
+		testing.expect(t, is_ref_ovf, "Int32 overflow must be refused")
+		_, is_ref_nil := parquet.stream_writer_write_doc(&sw, nil, tape.ROOT).(ops_write.Refused)
+		testing.expect(t, is_ref_nil, "nil doc must be refused")
+		_, is_ref_oob := parquet.stream_writer_write_doc(&sw, &dfit, tape.Node_Index(9999)).(ops_write.Refused)
+		testing.expect(t, is_ref_oob, "OOB root must be refused")
+		nofmt := dfit
+		nofmt.format = nil
+		_, is_ref_fmt := parquet.stream_writer_write_doc(&sw, &nofmt, tape.ROOT).(ops_write.Refused)
+		testing.expect(t, is_ref_fmt, "nil doc.format must be refused")
+		testing.expect_value(t, parquet.stream_writer_write_doc(&sw, &dfit, tape.ROOT), nil)
+		testing.expect_value(t, parquet.stream_writer_finish(&sw), nil)
+	}
+}
+
+@(test)
+parquet_agg_scan_ci_names_float_pred_and_budget :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	// 1. Canonical schema names when cols use ci = true.
+	{
+		jdoc, jerr := json.build(transmute([]u8)string(`[{"Dept":"eng","Val":10},{"Dept":"ops","Val":20}]`))
+		testing.expect_value(t, jerr, nil)
+		defer tape.destroy(&jdoc)
+		pq, _, werr := parquet.write(&jdoc, .Parquet, {}, {codec = .Uncompressed})
+		testing.expect_value(t, werr, nil)
+		defer delete(pq)
+
+		Name_Sink :: struct {
+			t:    ^testing.T,
+			seen: int,
+		}
+		name_cb :: proc(ctx: rawptr, batch: ^tape.Column_Batch) -> bool {
+			s := (^Name_Sink)(ctx)
+			s.seen += batch.nrows
+			testing.expect_value(s.t, len(batch.names), 2)
+			if len(batch.names) == 2 {
+				testing.expect_value(s.t, batch.names[0], "Dept")
+				testing.expect_value(s.t, batch.names[1], "Val")
+			}
+			return true
+		}
+		ns := Name_Sink{t = t}
+		cols := []tape.Batch_Col{{name = "dept", ci = true}, {name = "val", ci = true}}
+		handled, aerr := parquet.agg_scan_rgs(pq, 0, 1, nil, .Parquet, {}, cols, name_cb, &ns)
+		testing.expect_value(t, aerr, nil)
+		testing.expect(t, handled)
+		testing.expect_value(t, ns.seen, 2)
+	}
+
+	// 2. Float/Double vs 2^53 + 1 must decline pushdown in agg_scan_rgs.
+	{
+		fdoc, ferr := json.build(transmute([]u8)string(`[{"x":9007199254740992.0},{"x":1.5}]`))
+		testing.expect_value(t, ferr, nil)
+		defer tape.destroy(&fdoc)
+		fpq, _, fwerr := parquet.write(&fdoc, .Parquet, {}, {codec = .Uncompressed})
+		testing.expect_value(t, fwerr, nil)
+		defer delete(fpq)
+
+		preds := []parquet.Stat_Pred{{column = "x", op = .Eq, value = (i64(1) << 53) + 1}}
+		flt := parquet.Stat_Filter{preds = preds, filter_rows = true}
+		sc: Agg_Scan_Sink
+		cols := []tape.Batch_Col{{name = "x"}}
+		handled, aerr := parquet.agg_scan_rgs(fpq, 0, 1, &flt, .Parquet, {}, cols, agg_scan_sink, &sc)
+		testing.expect_value(t, aerr, nil)
+		testing.expect(t, !handled, "Float/Double vs 2^53+1 must decline pushdown")
+		testing.expect_value(t, sc.batches, 0)
+	}
+
+	// 3. Tight memory budget on agg_scan_rgs with filter_rows=true fails cleanly with Exceeded (.Memory).
+	{
+		buf: [dynamic]u8
+		defer delete(buf)
+		append(&buf, '[')
+		for i in 0 ..< 4096 {
+			if i > 0 { append(&buf, ',') }
+			pre := `{"v":`
+			append(&buf, ..transmute([]u8)pre)
+			append_int(&buf, i)
+			append(&buf, '}')
+		}
+		append(&buf, ']')
+		jdoc, jerr := json.build(buf[:])
+		testing.expect_value(t, jerr, nil)
+		defer tape.destroy(&jdoc)
+		pq, _, werr := parquet.write(&jdoc, .Parquet, {}, {row_group_rows = 4096, codec = .Uncompressed})
+		testing.expect_value(t, werr, nil)
+		defer delete(pq)
+
+		preds := []parquet.Stat_Pred{{column = "v", op = .Ge, value = i64(0)}}
+		flt := parquet.Stat_Filter{preds = preds, filter_rows = true}
+		sc: Agg_Scan_Sink
+		cols := []tape.Batch_Col{{name = "v"}}
+		handled, aerr := parquet.agg_scan_rgs(pq, 0, 1, &flt, .Parquet, {budget = {memory = 4096}}, cols, agg_scan_sink, &sc)
+		testing.expect(t, handled)
+		ex, is_ex := aerr.(tape.Exceeded)
+		testing.expectf(t, is_ex && ex.kind == .Memory, "expected memory budget exceeded, got %v", aerr)
+	}
 }

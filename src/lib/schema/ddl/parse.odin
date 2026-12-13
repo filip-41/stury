@@ -225,6 +225,44 @@ p_unsupported :: proc(p: ^Parser, tok: Token) -> Expr_Index {
 	return p_expr(p, tok, Expr{kind = .Unsupported})
 }
 
+// Whether `data` looks like SQL DDL (for extensionless stdin sniffing): skips a UTF-8 BOM, whitespace, and SQL
+// comments, rejects JSON/XML/YAML shapes, and detects top-level `CREATE [modifiers] TABLE|TYPE` via `Lexer`.
+@(require_results)
+looks_like_ddl :: proc "contextless" (data: []u8) -> bool {
+	if u64(len(data)) > u64(max(u32)) { return false }
+	lex: Lexer
+	lexer_init(&lex, data)
+	for lex.pos < len(data) && is_ws(data[lex.pos]) { lex.pos += 1 }
+	if lex.pos + 2 < len(data) && data[lex.pos] == '-' && data[lex.pos + 1] == '-' && data[lex.pos + 2] == '-' &&
+		(lex.pos + 3 == len(data) || is_ws(data[lex.pos + 3])) {
+		return false
+	}
+	if skip_ws_and_comments(&lex) >= 0 || lex.pos >= len(data) { return false }
+	if first := data[lex.pos]; first == '{' || first == '[' || first == '<' || first == '#' || first == '"' {
+		return false
+	}
+	depth := 0
+	after_create := false
+	for {
+		tok := lexer_next(&lex)
+		if tok.kind == .Eof || tok.kind == .Error { return false }
+		if tok.kind == .LParen { depth += 1; after_create = false; continue }
+		if tok.kind == .RParen { if depth > 0 { depth -= 1 }; after_create = false; continue }
+		if depth == 0 {
+			if tok.kind == .Op {
+				ch := data[tok.lo]
+				if ch == '{' || (ch == ':' && (int(tok.hi) >= len(data) || is_ws(data[tok.hi]))) { return false }
+			}
+			if token_is_kw(data, tok, "CREATE") { after_create = true; continue }
+			if after_create {
+				if token_is_any_kw(data, tok, "TABLE", "TYPE") { return true }
+				if token_is_any_kw(data, tok, "OR", "REPLACE", "GLOBAL", "LOCAL", "TEMPORARY", "TEMP", "UNLOGGED") { continue }
+			}
+		}
+		after_create = false
+	}
+}
+
 // Parses `src` into `out`, in place, as its lists and maps keep the address of its arena.
 @(private, require_results)
 parse_ddl :: proc(out: ^Parsed, src: []u8, allocator: runtime.Allocator) -> Error {
@@ -268,6 +306,28 @@ parse_ddl :: proc(out: ^Parsed, src: []u8, allocator: runtime.Allocator) -> Erro
 			skip_copy(&p)
 		} else {
 			skip_statement(&p)
+		}
+	}
+
+	// One primary key per table: inline marks, a table-level PRIMARY KEY, and
+	// ALTER-added keys all count, so the three key derivations (meta, ext,
+	// array checker) cannot disagree over two inline marks.
+	for &tbl in p.tables {
+		if p.err.kind != .None { break }
+		pk_defs := 0
+		for u in tbl.uniques {
+			if u.primary { pk_defs += 1 }
+		}
+		for &col in tbl.columns {
+			if !col.primary_key { continue }
+			pk_defs += 1
+			if pk_defs > 1 {
+				p_fail(&p, .Syntax, "multiple primary keys defined for table", Token{lo = u32(col.offset)}, tbl.name, col.name)
+				break
+			}
+		}
+		if p.err.kind == .None && pk_defs > 1 {
+			p_fail(&p, .Syntax, "multiple primary keys defined for table", Token{lo = u32(tbl.offset)}, tbl.name)
 		}
 	}
 

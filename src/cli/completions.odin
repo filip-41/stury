@@ -133,7 +133,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"jsonargs",        "",  "Remaining arguments as JSON array", .None, {.Root, .Edit}, false, false},
 	{"jsonpath",        "",  "Evaluate filter as RFC 9535 JSONPath", .None, {.Root, .Check}, false, false},
 	{"sql",             "",  "Evaluate filter as stateless SQL", .None, {.Root, .Check}, false, false},
-	{"permissive",      "",  "Treat unknown SQL column names as NULL instead of errors", .None, {.Root, .Check}, false, false},
+	{"null-missing-columns", "", "Treat missing SQL columns as NULL instead of errors", .None, {.Root, .Check}, false, false},
 	{"xpath",           "",  "Evaluate filter as W3C XPath 1.0", .None, {.Root}, false, false},
 	{"xpath-ns",        "",  "Bind XML namespace prefix=uri for --xpath", .Any, {.Root}, true, false},
 	{"css",             "",  "Evaluate filter as CSS selector with optional display function", .None, {.Root}, false, false},
@@ -185,6 +185,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"xml-arrays",      "",  "XML repeated-element array policy (auto, always, schema)", .Xml_Arrays, {.Root, .Check, .Fmt, .Diff}, false, false},
 	{"with-attrs",      "",  "Materialize XML/HTML attributes as @attr object keys", .None, {.Root, .Fmt}, false, false},
 	{"root",            "",  "Wrap XML output in synthetic <NAME> root element", .Any, {.Root, .Fmt, .Edit, .Sample}, false, false},
+	{"xml-mixed",       "",  "Allow lossy mixed-content projection (reject, allow)", .Any, {.Root, .Fmt}, false, false},
 	{"xinclude",        "",  "Expand W3C XInclude 1.0 directives in XML input", .None, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer}, false, false},
 	{"xinclude-base",   "",  "Sandbox root directory for --xinclude resolution", .Dir, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer}, false, false},
 	{"unread-entities", "",  "Tolerate unknown XML entities", .None, {.Root, .Check, .Fmt, .Edit}, false, false},
@@ -192,8 +193,12 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"delimiter",       "",  "Input DSV field delimiter", .Any, SC_DSV_IN, false, false},
 	{"comment",         "",  "Input DSV comment character", .Any, SC_DSV_IN, false, false},
 	{"no-header",       "",  "Treat CSV/TSV/XLSX/ODS input as headerless", .None, SC_DSV_IN, false, false},
-	{"sheet",           "",  "Select worksheet by name or 0-based index (XLSX/ODS)", .Any, {.Root, .Check, .Fmt, .Diff, .Infer}, false, false},
-	{"all-sheets",      "",  "Read all worksheets as an object (XLSX/ODS)", .None, {.Root, .Check, .Fmt, .Diff, .Infer}, false, false},
+	{"sheet",           "",  "Select worksheet by name or 0-based index (XLSX/ODS)", .Any, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer}, false, false},
+	{"all-sheets",      "",  "Read all worksheets as an object (XLSX/ODS)", .None, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer}, false, false},
+	{"header-row",      "",  "1-based worksheet row holding the header (XLSX/ODS)", .Any, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer}, false, false},
+	{"skip-hidden-sheets", "", "Omit hidden/veryHidden sheets on XLSX/ODS reads", .None, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer}, false, false},
+	{"skip-hidden-rows", "", "Omit hidden rows on XLSX/ODS reads", .None, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer}, false, false},
+	{"skip-hidden-cols", "", "Omit hidden columns on XLSX/ODS reads", .None, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer}, false, false},
 	{"infer",           "",  "Infer scalar types in CSV/TSV/XML/HTML", .None, SC_DSV_IN, false, false},
 	{"ragged",          "",  "Tolerate ragged CSV/TSV rows", .None, SC_DSV_IN, false, false},
 	{"lazy-quotes",     "",  "Tolerate bare quotes in CSV/TSV", .None, SC_DSV_IN, false, false},
@@ -207,6 +212,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"schema",          "",  "Schema file (JSON Schema, SQL DDL, XSD, DTD)", .File, {.Root, .Check, .Fmt}, false, false},
 	{"old-schema",      "",  "Old schema file for comparison", .File, {.Diff, .Schema_Diff}, false, false},
 	{"new-schema",      "",  "New schema file for comparison", .File, {.Diff, .Schema_Diff}, false, false},
+	{"table",           "",  "Select SQL DDL schema table or Excel Table name", .Any, {.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Sample, .Odin}, false, false},
 	{"schema-ref",      "",  "Base directory for external schema references", .Dir, SC_SCHEMA_OPTS + {.Serve}, false, false},
 	{"schema-draft",    "",  "JSON Schema draft version (4, 6, 7, 2019-09, 2020-12)", .Schema_Draft, SC_SCHEMA_OPTS + {.Serve}, false, false},
 	{"format-assert",   "",  "Enforce JSON Schema format assertions", .None, SC_SCHEMA_OPTS + {.Serve}, false, false},
@@ -225,9 +231,10 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"check",           "",  "Exit 1 if any file would change", .None, {.Fmt, .Edit}, false, false},
 	{"check",           "",  "Validate the active config", .None, {.Config}, false, false},
 	{"diff",            "d", "Preview changes without modifying files", .None, {.Fmt, .Edit}, false, false},
-	{"range",           "",  "Format only the 1-based line:col range L:C-L:C (half-open end)", .Any, {.Fmt}, false, false},
+	{"range",           "",  "Format 1-based L:C-L:C range (fmt) or select Excel A1 range (XLSX)", .Any, {.Root, .Fmt, .Edit, .Check, .Diff, .Infer}, false, false},
 	{"reflow",          "",  "Reflow layout on edit conflicts or alias unshare", .None, {.Edit}, false, false},
 	{"edit-anchors",    "",  "Edit YAML anchor definitions in place so aliases follow", .None, {.Edit}, false, false},
+	{"overwrite-formulas", "", "Allow overwriting spreadsheet formula cells with literal values", .None, {.Edit}, false, false},
 	{"edit-docs",       "",  "Select multi-doc targets (all, N, or A-B,C); 'all' permits doc-count changes", .Any, {.Edit}, false, false},
 	{"patch",           "",  "Apply RFC 6902 JSON Patch file", .File, {.Edit}, false, false},
 	{"merge-patch",     "",  "Apply RFC 7396 JSON Merge Patch file", .File, {.Edit}, false, false},
@@ -273,27 +280,31 @@ COMP_FLAGS := [?]Comp_Flag{
 @(private = "file")
 build_format_words :: proc(include_renderers: bool, alloc: runtime.Allocator) -> string {
 	sb := strings.builder_make(0, 256, alloc)
-	add_word :: proc(sb: ^strings.Builder, w: string) {
+	seen := make(map[string]bool, 64, alloc)
+	defer delete(seen)
+	add_word :: proc(sb: ^strings.Builder, seen: ^map[string]bool, w: string) {
+		if w in seen^ { return }
+		seen^[w] = true
 		if strings.builder_len(sb^) > 0 { strings.write_byte(sb, ' ') }
 		strings.write_string(sb, w)
 	}
 	for id in engine.Format_Id {
 		e, ok := engine.entry_of_id(id)
 		if !ok || e.name == "" { continue }
-		add_word(&sb, e.name)
-		for a in e.aliases { add_word(&sb, a) }
+		add_word(&sb, &seen, e.name)
+		for a in e.aliases { add_word(&sb, &seen, a) }
 		if id == .Json {
-			add_word(&sb, "ndjson")
-			add_word(&sb, "jsonl")
-			add_word(&sb, "jsonseq")
+			add_word(&sb, &seen, "ndjson")
+			add_word(&sb, &seen, "jsonl")
+			add_word(&sb, &seen, "jsonseq")
 		} else if id == .Plain {
-			add_word(&sb, "dsv")
+			add_word(&sb, &seen, "dsv")
 		}
 	}
 	if include_renderers {
-		add_word(&sb, "table")
-		add_word(&sb, "markdown")
-		add_word(&sb, "md")
+		add_word(&sb, &seen, "table")
+		add_word(&sb, &seen, "markdown")
+		add_word(&sb, &seen, "md")
 	}
 	return strings.to_string(sb)
 }

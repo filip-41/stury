@@ -338,7 +338,7 @@ follow_tracked_read_and_eval :: proc(
 				break
 			}
 		}
-		got, eof, st := follow_try_read_chunk(&ft.fs, &ft.buf, read_buf)
+		got, eof, st := follow_try_read_chunk(&ft.fs, &ft.buf, read_buf, osink)
 		if got {
 			did_work = true
 			emitted, stp, scode := false, false, EXIT_OK

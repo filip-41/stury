@@ -46,9 +46,14 @@ destroy :: proc(b: ^Buffer) {
 }
 
 // Doubles `buf` to hold at least `extra` more elements (minimum 64) without zeroing the tail. Kept cold/out-of-line for hot append loops.
+// No-op when `extra` already fits in the spare capacity: the doubling below must never run
+// for a buffer that has room, or repeated calls would grow capacity exponentially.
 @(cold, require_results)
 grow_for :: #force_no_inline proc(buf: ^[dynamic]$T, extra: int) -> runtime.Allocator_Error {
 	if extra <= 0 {
+		return nil
+	}
+	if cap(buf^) - len(buf^) >= extra {
 		return nil
 	}
 	if extra > max(int) - len(buf) {

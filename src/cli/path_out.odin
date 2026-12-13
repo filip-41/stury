@@ -178,6 +178,10 @@ format_path_out :: proc(b: ^strings.Builder, dialect: Path_Out_Dialect, path: ^t
 					write_quoted_escaped(b, k, '"')
 					strings.write_string(b, `"]`)
 				}
+				// Repeated keys read as arrays under `.Group`: jq indexes them from 0.
+				if path.same_keys_grouped && seg.same_key_total > 1 {
+					fmt.sbprintf(b, "[%d]", max(seg.same_key_index - 1, 0))
+				}
 				started = true
 			case .Index:
 				if !started { strings.write_byte(b, '.') }
@@ -214,6 +218,10 @@ format_path_out :: proc(b: ^strings.Builder, dialect: Path_Out_Dialect, path: ^t
 					strings.write_string(b, "['")
 					write_quoted_escaped(b, k, '\'')
 					strings.write_string(b, "']")
+				}
+				// Repeated keys read as arrays under `.Group`: JSONPath indexes them from 0.
+				if path.same_keys_grouped && seg.same_key_total > 1 {
+					fmt.sbprintf(b, "[%d]", max(seg.same_key_index - 1, 0))
 				}
 			case .Index:
 				fmt.sbprintf(b, "[%d]", seg.index)
@@ -316,7 +324,8 @@ format_path_out :: proc(b: ^strings.Builder, dialect: Path_Out_Dialect, path: ^t
 
 @(private)
 path_out_needs_siblings :: #force_inline proc "contextless" (dialect: Path_Out_Dialect) -> bool {
-	return dialect == .Xpath || dialect == .Css
+	// xpath/css always carry positions; jq/jsonpath need them for repeated keys read as arrays.
+	return dialect != .None
 }
 
 @(private = "file")

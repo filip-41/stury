@@ -10,7 +10,7 @@ ec_fail_unknown_col :: #force_no_inline proc(ec: ^Eval_Ctx, col: string) -> (que
 	if ec.end == .Done {
 		eval_ctx_destroy_err(ec)
 		ec.end = .Failed
-		msg := fmt.aprintf("unknown column: %s (pass --permissive to treat missing fields as NULL)", col, allocator = query.heap_allocator(ec.h))
+		msg := fmt.aprintf("unknown column: %s (pass --null-missing-columns to treat missing fields as NULL)", col, allocator = query.heap_allocator(ec.h))
 		if len(msg) > 0 {
 			ec.err_msg = msg
 			ec.err_msg_owned = true

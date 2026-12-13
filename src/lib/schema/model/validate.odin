@@ -424,7 +424,7 @@ leaf_passes :: #force_inline proc(w: ^Walk_State, kind: Type_Kind, rule_idx: i32
 		if rule_idx <= 0 { return true }
 		leaf := &w.plan.leaves[rule_idx - 1]; small: Maybe(i64); text: string
 		if kind <= .I64 { small = read_signed_int(ptr, kind) } else if uv := read_unsigned_int(ptr, kind); uv <= u64(max(i64)) { small = i64(uv) }
-		if v, is_small := small.?; is_small && leaf.fast {
+		if v, is_small := small.?; is_small && .Fast in leaf.flags {
 			return (!leaf.minimum.set || (v > leaf.minimum.int if leaf.minimum.exclusive else v >= leaf.minimum.int)) &&
 			       (!leaf.maximum.set || (v < leaf.maximum.int if leaf.maximum.exclusive else v <= leaf.maximum.int))
 		}
@@ -435,7 +435,7 @@ leaf_passes :: #force_inline proc(w: ^Walk_State, kind: Type_Kind, rule_idx: i32
 		if math.is_nan(x) || math.is_inf(x, 0) { return false }
 		if rule_idx <= 0 { return true }
 		leaf := &w.plan.leaves[rule_idx - 1]
-		if leaf.fast && (!leaf.minimum.set || (leaf.minimum.int >= -F64_EXACT_INT_MAX && leaf.minimum.int <= F64_EXACT_INT_MAX)) &&
+		if .Fast in leaf.flags && (!leaf.minimum.set || (leaf.minimum.int >= -F64_EXACT_INT_MAX && leaf.minimum.int <= F64_EXACT_INT_MAX)) &&
 		   (!leaf.maximum.set || (leaf.maximum.int >= -F64_EXACT_INT_MAX && leaf.maximum.int <= F64_EXACT_INT_MAX)) {
 			return (!leaf.minimum.set || (x > f64(leaf.minimum.int) if leaf.minimum.exclusive else x >= f64(leaf.minimum.int))) &&
 			       (!leaf.maximum.set || (x < f64(leaf.maximum.int) if leaf.maximum.exclusive else x <= f64(leaf.maximum.int)))
@@ -527,7 +527,7 @@ walk_scalar :: proc(w: ^Walk_State, tt: ^write.Token_Tape, node_idx: i32, tn: ^T
 		// A fast leaf judges a small integer by its value alone, so its text is never spelled.
 		small: Maybe(i64); text: string
 		if tn.kind <= .I64 { small = read_signed_int(ptr, tn.kind) } else if uv := read_unsigned_int(ptr, tn.kind); uv <= u64(max(i64)) { small = i64(uv) }
-		if is_emit || rule_idx > 0 && !(small != nil && w.plan.leaves[rule_idx - 1].fast) {
+		if is_emit || rule_idx > 0 && !(small != nil && .Fast in w.plan.leaves[rule_idx - 1].flags) {
 			text = string(buf[:spell.put_i64(&buf[0], small.?)]) if small != nil else string(buf[:spell.put_u64(&buf[0], read_unsigned_int(ptr, tn.kind))])
 		}
 		leaf_ok = check_n(w, tt, rule_idx, text, small)

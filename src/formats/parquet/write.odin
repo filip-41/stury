@@ -104,6 +104,178 @@ write_to :: proc(
 }
 
 @(private, require_results)
+find_tabular_table :: proc "contextless" (doc: ^tape.Document, root: tape.Node_Index) -> (tbl_val: tape.Table, tab_keys: []tape.Node, ok: bool) {
+	if doc.ext == nil {
+		return {}, nil, false
+	}
+	if tab_ext, is_tab := &doc.ext.format.(tape.Tabular_Ext); is_tab {
+		for tbl in tab_ext.tables {
+			if tbl.node == root && tbl.width > 0 && tbl.keys_n == tbl.width && bool(tbl.unique_keys) &&
+			   int(tbl.keys_lo) + int(tbl.keys_n) <= len(tab_ext.keys) {
+				return tbl, tab_ext.keys[tbl.keys_lo:][:tbl.keys_n], true
+			}
+		}
+	}
+	return {}, nil, false
+}
+
+@(private, require_results)
+build_tab_col_map :: proc(
+	doc: ^tape.Document,
+	tab_keys: []tape.Node,
+	inferred: []Col_Infer,
+	text_scratch: ^[dynamic]u8,
+	a: runtime.Allocator,
+) -> (tmap: []int, matched: int, ok: bool, err: Write_Error) {
+	merr: runtime.Allocator_Error
+	tmap, merr = make([]int, len(inferred), a)
+	if merr != nil {
+		return nil, 0, false, merr
+	}
+	for &inf, ci in inferred {
+		tmap[ci] = -1
+		for htok, hi in tab_keys {
+			hname, st := tape.decode_text_into(doc, htok, text_scratch)
+			if st == .Out_Of_Memory {
+				delete(tmap, a)
+				return nil, 0, false, runtime.Allocator_Error.Out_Of_Memory
+			}
+			if st != .Ok {
+				delete(tmap, a)
+				return nil, 0, false, nil
+			}
+			if hname == inf.name {
+				tmap[ci] = hi
+				matched += 1
+				break
+			}
+		}
+	}
+	return tmap, matched, true, nil
+}
+
+@(private, require_results)
+build_flat_schema :: proc(inferred: []Col_Infer, a: runtime.Allocator) -> (schema: []Schema_Element, path_names: []string, err: runtime.Allocator_Error) {
+	ncols := len(inferred)
+	schema = make([]Schema_Element, 1 + ncols, a) or_return
+	path_names, err = make([]string, ncols, a)
+	if err != nil {
+		delete(schema, a)
+		return nil, nil, err
+	}
+	schema[0] = {
+		name         = "schema",
+		repetition   = .None,
+		converted    = .None,
+		num_children = i32(ncols),
+		has_children = true,
+	}
+	for &inf, ci in inferred {
+		path_names[ci] = inf.name
+		se := Schema_Element{
+			name       = inf.name,
+			has_type   = true,
+			phys_type  = inf.phys,
+			repetition = .Optional if inf.nullable else .Required,
+			converted  = .None,
+		}
+		if inf.date_kind != .None {
+			apply_date_kind_to_schema_element(&se, inf.date_kind, inf.time_utc)
+		} else if inf.phys == .Byte_Array && inf.is_utf8 {
+			se.converted = .Utf8
+			se.logical = {kind = .String}
+		} else if inf.phys == .Int64 && inf.unsigned {
+			se.converted = .Uint_64
+			se.logical = {kind = .Integer, bit_width = 64, is_signed = false}
+		}
+		schema[1 + ci] = se
+	}
+	return schema, path_names, nil
+}
+
+@(private, require_results)
+write_flat_row_groups :: proc(
+	out: ^ops_write.Out,
+	file_pos: ^i64,
+	row_groups: ^[dynamic]Row_Group,
+	doc: ^tape.Document,
+	rows: []tape.Node_Index,
+	rg_size: int,
+	schema: []Schema_Element,
+	inferred: []Col_Infer,
+	path_names: []string,
+	enc: Encode_Options,
+	has_tab: bool,
+	tab_tbl: ^tape.Table,
+	tab_col_map: []int,
+	tab_stride: tape.Node_Index,
+	force_uniform: bool,
+	vals_scratch: ^[dynamic]tape.Node_Index,
+	dict_scratch: ^Dict_Scratch,
+	text_scratch: ^[dynamic]u8,
+	tw: ^Thrift_Writer,
+	page_buf: ^[dynamic]u8,
+	comp_scratch: ^[dynamic]u8,
+	def_levels: ^[dynamic]u32,
+	def_rle: ^[dynamic]u8,
+	a: runtime.Allocator,
+) -> Write_Error {
+	r := tape.Reader{doc = doc}
+	ncols := len(inferred)
+	for start := 0; start < len(rows); {
+		rg_rows := min(rg_size, len(rows) - start)
+		end := start + rg_rows
+		chunks := make([]Column_Chunk, ncols, a) or_return
+		rg := Row_Group{
+			columns     = chunks,
+			num_rows    = i64(rg_rows),
+			file_offset = file_pos^,
+		}
+		if _, aerr := append(row_groups, rg); aerr != nil {
+			delete(chunks, a)
+			return aerr
+		}
+		cur_rg := &row_groups[len(row_groups) - 1]
+		uniform_tab := force_uniform || is_uniform_tab_rg(doc, rows, start, end, has_tab, tab_tbl, tab_stride)
+		for &inf, ci in inferred {
+			se := &schema[1 + ci]
+			tci := tab_col_map[ci] if has_tab else -1
+			cc := write_column_chunk(
+				out,
+				file_pos,
+				doc,
+				r,
+				rows[start:end],
+				se,
+				inf,
+				path_names[ci:ci + 1],
+				enc.codec,
+				enc.use_dictionary,
+				enc.use_delta,
+				uniform_tab,
+				tci,
+				tab_stride,
+				vals_scratch,
+				dict_scratch,
+				text_scratch,
+				tw,
+				page_buf,
+				comp_scratch,
+				def_levels,
+				def_rle,
+				a,
+			) or_return
+			cur_rg.columns[ci] = cc
+			cur_rg.total_byte_size += cc.meta_data.total_uncompressed_size
+			cur_rg.total_compressed_size += cc.meta_data.total_compressed_size
+			if out.err != nil { return out.err }
+		}
+		start = end
+	}
+	return nil
+}
+
+@(private, require_results)
 is_uniform_tab_rg :: proc "contextless" (
 	doc: ^tape.Document,
 	rows: []tape.Node_Index,
@@ -179,22 +351,8 @@ write_doc_to_out :: proc(
 	}
 
 	// Detect `Tabular_Ext` once upfront for row pre-sizing, schema inference, and positional column access.
-	tab_tbl_val: tape.Table
-	tab_tbl: ^tape.Table
-	tab_keys: []tape.Node
-	if doc.ext != nil {
-		if tab_ext, is_tab := &doc.ext.format.(tape.Tabular_Ext); is_tab {
-			for tbl in tab_ext.tables {
-				if tbl.node == root && tbl.width > 0 && tbl.keys_n == tbl.width && bool(tbl.unique_keys) &&
-					int(tbl.keys_lo) + int(tbl.keys_n) <= len(tab_ext.keys) {
-					tab_tbl_val = tbl
-					tab_tbl = &tab_tbl_val
-					tab_keys = tab_ext.keys[tbl.keys_lo:][:tbl.keys_n]
-					break
-				}
-			}
-		}
-	}
+	tab_tbl_val, tab_keys, has_tab_tbl := find_tabular_table(doc, root)
+	tab_tbl := &tab_tbl_val if has_tab_tbl else nil
 
 	rows_hint := 1
 	if rn.kind == .Array {
@@ -291,70 +449,15 @@ write_doc_to_out :: proc(
 	if ncols == 0 {
 		return {}, ops_write.Refused{root, .No_Spelling}
 	}
-	schema := make([]Schema_Element, 1 + ncols, a) or_return
+	schema, path_names := build_flat_schema(inferred, a) or_return
 	defer delete(schema, a)
-	path_names := make([]string, ncols, a) or_return
 	defer delete(path_names, a)
-	schema[0] = {
-		name         = "schema",
-		repetition   = .None,
-		converted    = .None,
-		num_children = i32(ncols),
-		has_children = true,
-	}
-	for &inf, ci in inferred {
-		path_names[ci] = inf.name
-		se := Schema_Element{
-			name       = inf.name,
-			has_type   = true,
-			phys_type  = inf.phys,
-			repetition = .Optional if inf.nullable else .Required,
-			converted  = .None,
-		}
-		if inf.date_kind != .None {
-			apply_date_kind_to_schema_element(&se, inf.date_kind, inf.time_utc)
-		} else if inf.phys == .Byte_Array && inf.is_utf8 {
-			se.converted = .Utf8
-			se.logical = {kind = .String}
-		} else if inf.phys == .Int64 && inf.unsigned {
-			se.converted = .Uint_64
-			se.logical = {kind = .Integer, bit_width = 64, is_signed = false}
-		}
-		schema[1 + ci] = se
-	}
 
 	// Build O(1) column index map into tabular rows when available.
 	tab_col_map: []int
 	has_tab := false
 	if tab_tbl != nil && ncols > 0 {
-		tmap, tmerr := make([]int, ncols, a)
-		if tmerr != nil { return {}, tmerr }
-		all_fit := true
-		for &inf, ci in inferred {
-			tmap[ci] = -1
-			for htok, hi in tab_keys {
-				hname, st := tape.decode_text_into(doc, htok, &text_scratch)
-				if st == .Out_Of_Memory {
-					delete(tmap, a)
-					return {}, runtime.Allocator_Error.Out_Of_Memory
-				}
-				if st != .Ok {
-					all_fit = false
-					break
-				}
-				if hname == inf.name {
-					tmap[ci] = hi
-					break
-				}
-			}
-			if !all_fit { break }
-		}
-		if all_fit {
-			tab_col_map = tmap
-			has_tab = true
-		} else {
-			delete(tmap, a)
-		}
+		tab_col_map, _, has_tab = build_tab_col_map(doc, tab_keys, inferred, &text_scratch, a) or_return
 	}
 	defer delete(tab_col_map, a)
 
@@ -420,59 +523,32 @@ write_doc_to_out :: proc(
 	dict_scratch_init(&dict_scratch, a)
 	defer dict_scratch_destroy(&dict_scratch)
 
-	for start := 0; start < len(rows); {
-		rg_rows := min(rg_size, len(rows) - start)
-		end := start + rg_rows
-		rg_start_off := file_pos
-
-		chunks := make([]Column_Chunk, ncols, a) or_return
-		rg := Row_Group{
-			columns     = chunks,
-			num_rows    = i64(rg_rows),
-			file_offset = rg_start_off,
-		}
-		if _, aerr := append(&row_groups, rg); aerr != nil {
-			delete(chunks, a)
-			return {}, aerr
-		}
-		cur_rg := &row_groups[len(row_groups) - 1]
-		uniform_tab := is_uniform_tab_rg(doc, rows[:], start, end, has_tab, tab_tbl, tab_stride)
-
-		for &inf, ci in inferred {
-			se := &schema[1 + ci]
-			tci := tab_col_map[ci] if has_tab else -1
-			cc := write_column_chunk(
-				out,
-				&file_pos,
-				doc,
-				r,
-				rows[start:end],
-				se,
-				inf,
-				path_names[ci:ci + 1],
-				enc.codec,
-				enc.use_dictionary,
-				enc.use_delta,
-				uniform_tab,
-				tci,
-				tab_stride,
-				&vals_scratch,
-				&dict_scratch,
-				&text_scratch,
-				&tw,
-				&page_buf,
-				&comp_scratch,
-				&def_levels,
-				&def_rle,
-				a,
-			) or_return
-			cur_rg.columns[ci] = cc
-			cur_rg.total_byte_size += cc.meta_data.total_uncompressed_size
-			cur_rg.total_compressed_size += cc.meta_data.total_compressed_size
-			if out.err != nil { return {}, out.err }
-		}
-		start = end
-	}
+	write_flat_row_groups(
+		out,
+		&file_pos,
+		&row_groups,
+		doc,
+		rows[:],
+		rg_size,
+		schema,
+		inferred,
+		path_names,
+		enc,
+		has_tab,
+		tab_tbl,
+		tab_col_map,
+		tab_stride,
+		false,
+		&vals_scratch,
+		&dict_scratch,
+		&text_scratch,
+		&tw,
+		&page_buf,
+		&comp_scratch,
+		&def_levels,
+		&def_rle,
+		a,
+	) or_return
 
 	write_parquet_footer(out, &tw, schema, i64(len(rows)), row_groups[:]) or_return
 	return doc.present, nil

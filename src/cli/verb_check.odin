@@ -487,8 +487,15 @@ run_check :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: 
 	sc_cache: Schema_Cache
 	schema_cache_init(&sc_cache, lalloc)
 	defer if !fast_exit { schema_cache_destroy(&sc_cache) }
+	if o.schema_table != "" && o.schema_file == "" &&
+	   !(o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0) {
+		fmt.wprintln(stderr_w, "stury: --table requires --schema <file> with a SQL DDL schema")
+		return EXIT_USAGE
+	}
 	if o.schema_file != "" {
-		if _, ok := schema_cache_get(&sc_cache, o, o.schema_file, stderr_w, stdin_override); !ok {
+		pre_o := o^
+		pre_o.schema_as_array = schema_array_for_file(&pre_o, paths[0] if len(paths) > 0 else "-", alloc)
+		if _, ok := schema_cache_get(&sc_cache, &pre_o, o.schema_file, stderr_w, stdin_override); !ok {
 			return EXIT_USAGE
 		}
 	}
@@ -611,7 +618,11 @@ run_check :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: 
 			}
 		}
 		defer file_policy_destroy(&fp)
+		if schema_table_without_schema(&file_o, p, stderr_w) {
+			return EXIT_USAGE
+		}
 		if file_o.schema_file != "" {
+			file_o.schema_as_array = schema_array_for_file(&file_o, p, alloc)
 			sc_ok: bool
 			sc, sc_ok = schema_cache_get(&sc_cache, &file_o, file_o.schema_file, stderr_w, stdin_override)
 			if !sc_ok { return EXIT_USAGE }

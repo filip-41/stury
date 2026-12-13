@@ -190,12 +190,15 @@ repl_flush_writer :: proc(w: io.Writer) {
 
 @(private = "file")
 Repl_Emit_Collector :: struct {
-	items_buf:   [dynamic]u8,
-	count:       u64,
-	last_falsy:  bool,
-	oom:         bool,
-	bguard:      ^Locked_Allocator,
-	balloc:      runtime.Allocator,
+	items_buf:       [dynamic]u8,
+	count:           u64,
+	last_falsy:      bool,
+	oom:             bool,
+	output_limit:    u64,
+	output_from_mem: bool,
+	output_exceeded: bool,
+	bguard:          ^Locked_Allocator,
+	balloc:          runtime.Allocator,
 }
 
 @(private = "file")
@@ -207,9 +210,17 @@ repl_json_is_falsy :: proc(b: []u8) -> bool {
 @(private = "file")
 repl_emit_collect_cb :: proc(ctx: rawptr, json_bytes: []u8) -> bool {
 	c := (^Repl_Emit_Collector)(ctx)
-	if c.oom || (c.bguard != nil && sync.atomic_load(&c.bguard.exceeded) != 0) {
-		c.oom = true
+	if c.oom || c.output_exceeded || (c.bguard != nil && sync.atomic_load(&c.bguard.exceeded) != 0) {
+		if !c.output_exceeded { c.oom = true }
 		return false
+	}
+	if c.output_limit > 0 {
+		add := u64(len(json_bytes)) + (1 if c.count > 0 else 0)
+		cur := u64(len(c.items_buf))
+		if add > c.output_limit - min(cur, c.output_limit) {
+			c.output_exceeded = true
+			return false
+		}
 	}
 	if c.count > 0 {
 		if _, err := append(&c.items_buf, ','); err != nil {
@@ -231,6 +242,13 @@ repl_jp_emit_cb :: proc(ctx: rawptr, json_bytes: []u8, _: string) -> bool {
 	return repl_emit_collect_cb(ctx, json_bytes)
 }
 
+// Budget diagnostic for a query-output amplification-cap exceed in preview/final
+// rendering (mirrors the CLI `report_out_stream_error` wording).
+@(private = "file")
+repl_query_output_cap_msg :: proc(from_mem: bool, alloc: runtime.Allocator) -> string {
+	return fmt.aprintf("budget exceeded: %s", query_output_cap_msg(from_mem), allocator = alloc)
+}
+
 // Formats a parsed array document of emitted values (`doc`) according to `cfg` into `out_buf`.
 @(private = "file")
 repl_render_doc :: proc(
@@ -242,6 +260,7 @@ repl_render_doc :: proc(
 	eval_budget: tape.Budget,
 	bguard: ^Locked_Allocator,
 	balloc: runtime.Allocator,
+	input_bytes: u64,
 	alloc: runtime.Allocator,
 ) -> (err_msg: string) {
 	clear(out_buf)
@@ -252,7 +271,9 @@ repl_render_doc :: proc(
 	// Table / Markdown or non-JSON `--to` formats.
 	if o.has_to && (o.to_render != .None || cfg.to_non_json || cfg.to_tabular || cfg.to_columnar) {
 		target_node := tape.Node_Index(1) if count == 1 else tape.ROOT
-		w := dyn_bytes_writer(out_buf)
+		out_limit, from_mem := query_output_limit_for(eval_budget.memory, input_bytes)
+		cap_w := Cap_Writer{dst = dyn_bytes_writer(out_buf), limit = out_limit, armed = out_limit > 0}
+		w := cap_writer(&cap_w)
 		werr: engine.Write_Error
 		if o.to_render != .None {
 			werr = write_doc_render_to(w, doc, o.to_render, {node = target_node, sort_keys = o.sort_keys, compact = o.compact, no_header = o.dsv_out.no_header}, balloc)
@@ -260,6 +281,9 @@ repl_render_doc :: proc(
 			wopts := cfg.write_opts
 			wopts.node = target_node
 			_, werr = engine.write_to(w, doc, o.to_spec, wopts, balloc)
+		}
+		if cap_w.exceeded {
+			return repl_query_output_cap_msg(from_mem, alloc)
 		}
 		if bguard != nil && sync.atomic_load(&bguard.exceeded) != 0 {
 			return strings.clone("memory limit exceeded (--max-memory)", alloc)
@@ -291,6 +315,7 @@ repl_render_doc :: proc(
 
 	osink: Out_Stream
 	out_stream_init(&osink, dyn_bytes_writer(out_buf), false, cfg.color)
+	out_stream_query_cap_init(&osink, eval_budget.memory, input_bytes)
 	emit := engine.Emitter{data = &osink, fn = out_sink_emit}
 	init_scratch := 0 if eval_budget.memory > 0 else 256
 	scratch, serr := make([dynamic]u8, 0, init_scratch, balloc)
@@ -302,6 +327,16 @@ repl_render_doc :: proc(
 	render_scratch_init(&rs, balloc)
 	rs.err_alloc = alloc
 	defer render_scratch_destroy(&rs)
+
+	repl_stream_fail :: proc(s: ^Out_Stream, bg: ^Locked_Allocator, a: runtime.Allocator) -> string {
+		if s.output_exceeded {
+			return repl_query_output_cap_msg(s.output_from_mem, a)
+		}
+		if bg != nil && sync.atomic_load(&bg.exceeded) != 0 {
+			return strings.clone("memory limit exceeded (--max-memory)", a)
+		}
+		return strings.clone("failed to format output value", a)
+	}
 
 	for {
 		_, item, more, ns := query.cursor_next(&h, &cur)
@@ -318,8 +353,8 @@ repl_render_doc :: proc(
 		rst, _ := render_value_to_emitter(&h, item, cfg, nil, &scratch, emit, false, &nul_err, &rs)
 		query.release(&h, item)
 		if rst != .Ok {
-			if bguard != nil && sync.atomic_load(&bguard.exceeded) != 0 {
-				return strings.clone("memory limit exceeded (--max-memory)", alloc)
+			if osink.output_exceeded || (bguard != nil && sync.atomic_load(&bguard.exceeded) != 0) {
+				return repl_stream_fail(&osink, bguard, alloc)
 			}
 			if rs.nf_err != "" {
 				err := rs.nf_err
@@ -332,17 +367,11 @@ repl_render_doc :: proc(
 			return strings.clone("failed to format output value", alloc)
 		}
 		if osink.failed {
-			if bguard != nil && sync.atomic_load(&bguard.exceeded) != 0 {
-				return strings.clone("memory limit exceeded (--max-memory)", alloc)
-			}
-			return strings.clone("failed to format output value", alloc)
+			return repl_stream_fail(&osink, bguard, alloc)
 		}
 	}
 	if !out_stream_flush(&osink) || (bguard != nil && sync.atomic_load(&bguard.exceeded) != 0) {
-		if bguard != nil && sync.atomic_load(&bguard.exceeded) != 0 {
-			return strings.clone("memory limit exceeded (--max-memory)", alloc)
-		}
-		return strings.clone("failed to format output value", alloc)
+		return repl_stream_fail(&osink, bguard, alloc)
 	}
 	return ""
 }
@@ -358,6 +387,7 @@ repl_render_outputs :: proc(
 	eval_budget: tape.Budget,
 	bguard: ^Locked_Allocator,
 	balloc: runtime.Allocator,
+	input_bytes: u64,
 	alloc: runtime.Allocator,
 ) -> (err_msg: string) {
 	clear(preview_buf)
@@ -386,11 +416,11 @@ repl_render_outputs :: proc(
 	}
 	defer tape.destroy_document(&doc)
 
-	if perr := repl_render_doc(o, preview_cfg, &doc, count, preview_buf, eval_budget, bguard, balloc, alloc); perr != "" {
+	if perr := repl_render_doc(o, preview_cfg, &doc, count, preview_buf, eval_budget, bguard, balloc, input_bytes, alloc); perr != "" {
 		return perr
 	}
 	if preview_cfg.color != stdout_cfg.color {
-		if serr := repl_render_doc(o, stdout_cfg, &doc, count, next_stdout, eval_budget, bguard, balloc, alloc); serr != "" {
+		if serr := repl_render_doc(o, stdout_cfg, &doc, count, next_stdout, eval_budget, bguard, balloc, input_bytes, alloc); serr != "" {
 			return serr
 		}
 	}
@@ -697,6 +727,10 @@ repl_eval_cached_entry :: proc(
 			return gctx.nf_err
 		}
 
+		if col.output_exceeded {
+			if msg_owned { delete(msg, alloc) }
+			return repl_query_output_cap_msg(col.output_from_mem, alloc)
+		}
 		if col.oom || (bguard != nil && sync.atomic_load(&bguard.exceeded) != 0) {
 			if msg_owned { delete(msg, alloc) }
 			return strings.clone("memory limit exceeded (--max-memory)", alloc)
@@ -813,6 +847,12 @@ run_repl :: proc(
 	}
 	if load_code != EXIT_OK {
 		return load_code
+	}
+	// Inputs are loaded/cached whole, so their total size preloads the query-output
+	// amplification cap for every evaluation (no streaming growth to note).
+	repl_input_bytes: u64
+	for inp in inputs {
+		repl_input_bytes += u64(len(inp.raw))
 	}
 
 	// Prepare CLI variable bindings (`--arg`, `--argjson`, `--rawfile`, `--slurpfile`) via shared preloader.
@@ -986,7 +1026,13 @@ run_repl :: proc(
 			eval_alloc = locked_allocator_of(&eval_guard, alloc, rem_mem)
 			eval_guard_ptr = &eval_guard
 		}
-		col := Repl_Emit_Collector{bguard = eval_guard_ptr, balloc = eval_alloc}
+		out_limit, out_from_mem := query_output_limit_for(eval_budget.memory, repl_input_bytes)
+		col := Repl_Emit_Collector{
+			output_limit    = out_limit,
+			output_from_mem = out_from_mem,
+			bguard          = eval_guard_ptr,
+			balloc          = eval_alloc,
+		}
 		col.items_buf.allocator = eval_alloc
 
 		eval_err := repl_eval_cached_entry(o, entry, inputs[:], var_sh.cli_vars, &col, eval_budget, eval_guard_ptr, eval_alloc, alloc)
@@ -1005,7 +1051,7 @@ run_repl :: proc(
 
 		preview_buf := make([dynamic]u8, 0, 0 if eval_budget.memory > 0 else 1024, eval_alloc)
 		next_stdout := make([dynamic]u8, 0, 0 if eval_budget.memory > 0 else 1024, eval_alloc)
-		rerr := repl_render_outputs(o, &preview_cfg, &stdout_cfg, col.items_buf[:], col.count, &preview_buf, &next_stdout, eval_budget, eval_guard_ptr, eval_alloc, alloc)
+		rerr := repl_render_outputs(o, &preview_cfg, &stdout_cfg, col.items_buf[:], col.count, &preview_buf, &next_stdout, eval_budget, eval_guard_ptr, eval_alloc, repl_input_bytes, alloc)
 		if rerr != "" {
 			delete(preview_buf)
 			delete(next_stdout)
@@ -1071,6 +1117,7 @@ run_repl :: proc(
 	if has_last_ok && len(last_stdout) > 0 {
 		osink: Out_Stream
 		out_stream_init(&osink, stdout_w, o.unbuffered, stdout_cfg.color, rctx_wrote_ptr(rctx))
+		out_stream_query_cap_init(&osink, o.budget.memory, repl_input_bytes)
 		if !out_stream_bytes(&osink, last_stdout[:]) || !out_stream_flush(&osink) {
 			return report_out_stream_error(&osink, stderr_w)
 		}
