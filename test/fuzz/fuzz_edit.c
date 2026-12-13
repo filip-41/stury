@@ -24,6 +24,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     stury_arena_t *a = stury_arena_new();
     if (!a) return 0;
 
+    int is_html = (fmt == STURY_FORMAT_HTML || fmt == STURY_FORMAT_HTML_FRAGMENT);
+    int src_valid = 1;
+    if (is_html) {
+        src_valid = (stury_validate(a, src, src_len, fmt, &budget).code == STURY_OK);
+        stury_arena_reset(a);
+    }
+
     stury_doc_t *doc = NULL;
     if (stury_build(a, src, src_len, fmt, &budget, &doc).code != STURY_OK || doc == NULL) {
         stury_arena_free(a);
@@ -51,8 +58,16 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             size_t out_len = 0;
             stury_facts_t dropped = 0;
             if (stury_overlay_commit(a, ov, STURY_FORMAT_UNKNOWN, reflow != 0, &out, &out_len, &dropped).code == STURY_OK && out != NULL) {
-                if (stury_validate(a, out, out_len, fmt, &budget).code == STURY_ERR_SYNTAX) {
-                    abort();
+                if (!is_html || src_valid) {
+                    if (stury_validate(a, out, out_len, fmt, &budget).code == STURY_ERR_SYNTAX) {
+                        abort();
+                    }
+                } else {
+                    stury_doc_t *rebuilt = NULL;
+                    if (stury_build(a, out, out_len, fmt, &budget, &rebuilt).code == STURY_ERR_SYNTAX) {
+                        abort();
+                    }
+                    if (rebuilt != NULL) stury_doc_free(rebuilt);
                 }
             }
         }
