@@ -152,17 +152,25 @@ SANCOV_OPTS = (
     "--sanitizer-coverage-trace-compares",
 )
 
-LLC_BASE_FLAGS = (
+LLC_BASE_FLAGS: tuple[str, ...] = (
     "-filetype=obj",
     "-relocation-model=pic",
     "--frame-pointer=non-leaf",
     "-function-sections",
     "-data-sections",
+    *(("-mcpu=x86-64-v2",) if platform.machine().lower() in ("x86_64", "amd64") else ()),
 )
 
 COV_RE = re.compile(r"\bcov:\s*(\d+)\b")
 VER_SUFFIX_RE = re.compile(r"(-\d+)$")
-_DEFINE_RE = re.compile(r"^(define\b[^\n]*?)((?:\s+![A-Za-z_][A-Za-z0-9_.-]*\s+![0-9]+)*)\s*\{$", re.M)
+# Match LLVM `define` header before trailing section/partition/comdat/align/gc/personality/metadata clauses
+# so `sanitize_address` lands in the function-attribute position on ELF, Mach-O, and COFF.
+_DEFINE_RE = re.compile(
+    r"^(define\b[^\n]*?)"
+    r"((?:\s+(?:section\s+\"[^\"]*\"|partition\s+\"[^\"]*\"|comdat(?:\([^)]*\))?|align\s+\d+|gc\s+\"[^\"]*\"|personality\s+\S+\s+\S+|![A-Za-z_][A-Za-z0-9_.-]*\s+![0-9]+))*)"
+    r"\s*\{$",
+    re.M,
+)
 # Functions marked `@(no_sanitize_address)` in src/ (hook/levels.odin:probe_stack,
 # formats/json/walk.odin:call_state, formats/xml/walk.odin:call_state) or compiler
 # startup/cleanup hooks must NOT receive `sanitize_address`.
@@ -330,7 +338,7 @@ def _compile_ir_module(
         passes = "sancov-module" if sancov else ""
     llc_opt = "-O2" if opt_level == "speed" else "-O1"
     sancov_sig = " ".join(SANCOV_OPTS) if sancov else "none"
-    h.update(f"|passes={passes}|sancov={sancov_sig}|llc={llc_opt}|tools={tool_sig}|v3".encode())
+    h.update(f"|passes={passes}|sancov={sancov_sig}|llc={llc_opt}|llc_flags={' '.join(LLC_BASE_FLAGS)}|tools={tool_sig}|v4".encode())
     digest = h.hexdigest()[:24]
     obj_path = cache_dir / f"{ll_path.stem}-{digest}.o"
     if obj_path.is_file() and obj_path.stat().st_size > 0:
