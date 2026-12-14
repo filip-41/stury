@@ -712,49 +712,21 @@ walk_each_exit_status_hint_and_parallel :: proc(t: ^testing.T) {
 	bad_dir := make_tmp_dir(t); defer drop_tmp_dir(bad_dir)
 	walk_put_file(t, bad_dir, "a.json", `{"v":1}`)
 	walk_put_file(t, bad_dir, "b.json", `{broken`)
-	// Failing plain run on dir -> hint on stderr, never stdout.
-	{
-		r := invoke({".v", bad_dir}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 5)
-		testing.expect(t, strings.contains(r.stderr, HINT), r.stderr)
-		testing.expect(t, !strings.contains(r.stdout, HINT), r.stdout)
-	}
-	// Failing plain run on dir WITH --each -> NO hint.
-	{
-		r := invoke({"--each", ".v", bad_dir}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 5)
-		testing.expect(t, !strings.contains(r.stderr, HINT), r.stderr)
-	}
-	// Succeeding plain run on dir -> NO hint.
-	{
-		r := invoke({".v", dir}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect(t, !strings.contains(r.stderr, HINT), r.stderr)
-	}
-	// -e falsy (exit 1) on dir -> NO hint.
-	{
-		r := invoke({"-e", "false", one_dir}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 1)
-		testing.expect(t, !strings.contains(r.stderr, HINT), r.stderr)
-	}
-	// Compile error (exit 3) on dir -> NO hint.
-	{
-		r := invoke({"[", one_dir}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 3)
-		testing.expect(t, !strings.contains(r.stderr, HINT), r.stderr)
-	}
-	// Named file without dir failing -> NO hint.
 	bad_file := join_path(t, bad_dir, "b.json"); defer delete(bad_file)
-	{
-		r := invoke({".v", bad_file}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 5)
-		testing.expect(t, !strings.contains(r.stderr, HINT), r.stderr)
-	}
-	// Subcommand (check) failing on dir -> NO hint.
-	{
-		r := invoke({"check", bad_dir}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 5)
-		testing.expect(t, !strings.contains(r.stderr, HINT), r.stderr)
+	Hint_Case :: struct { args: []string, want_code: int, want_hint: bool }
+	for hc in ([?]Hint_Case{
+		{{".v", bad_dir}, 5, true},
+		{{"--each", ".v", bad_dir}, 5, false},
+		{{".v", dir}, 0, false},
+		{{"-e", "false", one_dir}, 1, false},
+		{{"[", one_dir}, 3, false},
+		{{".v", bad_file}, 5, false},
+		{{"check", bad_dir}, 5, false},
+	}) {
+		r := invoke(hc.args); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, hc.want_code)
+		testing.expect_value(t, strings.contains(r.stderr, HINT), hc.want_hint)
+		testing.expect(t, !strings.contains(r.stdout, HINT), r.stdout)
 	}
 
 	// Parallel multi-file run on walked directory: --threads 1 vs --threads 4 match exactly.
@@ -763,12 +735,8 @@ walk_each_exit_status_hint_and_parallel :: proc(t: ^testing.T) {
 	walk_put_file(t, pdir, "02.json", `{"v":2}`)
 	walk_put_file(t, pdir, "03.json", `{"v":3}`)
 	walk_put_file(t, pdir, "04.json", `{"v":4}`)
-	r1 := invoke({"--threads", "1", "-c", ".v", pdir}); defer run_out_destroy(&r1)
-	r4 := invoke({"--threads", "4", "-c", ".v", pdir}); defer run_out_destroy(&r4)
-	testing.expect_value(t, r1.code, 0)
-	testing.expect_value(t, r4.code, 0)
-	testing.expect_value(t, r1.stdout, "1\n2\n3\n4\n")
-	testing.expect_value(t, r4.stdout, r1.stdout)
+	rp := expect_parallel_parity(t, {"-c", ".v", pdir}, want_code = 0); defer run_out_destroy(&rp)
+	testing.expect_value(t, rp.stdout, "1\n2\n3\n4\n")
 
 	// Direct walk_paths API returns clean Walk_Result with zero leaks on destroy.
 	wr := cli.walk_paths({pdir}, nil, false, engine.Spec{}, .Single, true, context.allocator)
@@ -842,20 +810,13 @@ walk_seq_in_place_gz_jsonc_dir_glob_and_depth_cap :: proc(t: ^testing.T) {
 	walk_put_file(t, ddir, "configs/sub/b.yaml", "k: cfg_b\n")
 	walk_put_file(t, ddir, "configs/README.txt", "ignore me")
 	walk_put_file(t, ddir, "nested/configs/c.json", `{"k":"nested_c"}`)
-	{
-		r := invoke({"-r", "-g", "configs/", ".k", ddir}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "cfg_a\ncfg_b\nnested_c\n")
-	}
-	{
-		r := invoke({"-r", "-g", "/configs/", ".k", ddir}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "cfg_a\ncfg_b\n")
-	}
-	{
-		r := invoke({"-r", "-g", "configs/", "-g", "!*.yaml", ".k", ddir}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "cfg_a\nnested_c\n")
+	Glob_Case :: struct { args: []string, want: string }
+	for gc in ([?]Glob_Case{
+		{{"-r", "-g", "configs/", ".k", ddir}, "cfg_a\ncfg_b\nnested_c\n"},
+		{{"-r", "-g", "/configs/", ".k", ddir}, "cfg_a\ncfg_b\n"},
+		{{"-r", "-g", "configs/", "-g", "!*.yaml", ".k", ddir}, "cfg_a\nnested_c\n"},
+	}) {
+		expect_cli(t, gc.args, want_stdout = gc.want)
 	}
 
 	// 5. Recursion depth cap (`MAX_WALK_DEPTH`) stops cleanly without overflowing stack.
@@ -880,22 +841,14 @@ walk_recursive_yes_validation_and_ignore_files :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	// 1. `--recursive` requires `--in-place`; `--yes` requires `--in-place --recursive`.
-	{
-		r1 := invoke_str({"fmt", "--recursive"}, `{"a":1}`); defer run_out_destroy(&r1)
-		testing.expect_value(t, r1.code, 2)
-		testing.expect(t, strings.contains(r1.stderr, "--recursive requires --in-place"), r1.stderr)
-
-		r2 := invoke_str({"edit", "--recursive", "."}, `{"a":1}`); defer run_out_destroy(&r2)
-		testing.expect_value(t, r2.code, 2)
-		testing.expect(t, strings.contains(r2.stderr, "--recursive requires --in-place"), r2.stderr)
-
-		r3 := invoke_str({"fmt", "--yes"}, `{"a":1}`); defer run_out_destroy(&r3)
-		testing.expect_value(t, r3.code, 2)
-		testing.expect(t, strings.contains(r3.stderr, "--yes requires --in-place --recursive"), r3.stderr)
-
-		r4 := invoke_str({"fmt", "-i", "--yes", "x.json"}, `{"a":1}`); defer run_out_destroy(&r4)
-		testing.expect_value(t, r4.code, 2)
-		testing.expect(t, strings.contains(r4.stderr, "--yes requires --in-place --recursive"), r4.stderr)
+	Val_Case :: struct { args: []string, want_err: string }
+	for vc in ([?]Val_Case{
+		{{"fmt", "--recursive"}, "--recursive requires --in-place"},
+		{{"edit", "--recursive", "."}, "--recursive requires --in-place"},
+		{{"fmt", "--yes"}, "--yes requires --in-place --recursive"},
+		{{"fmt", "-i", "--yes", "x.json"}, "--yes requires --in-place --recursive"},
+	}) {
+		expect_cli(t, vc.args, stdin_text = `{"a":1}`, want_code = 2, stderr_contains = vc.want_err)
 	}
 
 	// 2. `.ignore` and `.sturyignore` inside a git repo follow `.gitignore` < `.ignore` < `.sturyignore` precedence.

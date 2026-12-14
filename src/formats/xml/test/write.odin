@@ -52,47 +52,38 @@ xml_texts_write_as_themselves :: proc(t: ^testing.T) {
 }
 
 @(test)
-json_objects_write_as_xml :: proc(t: ^testing.T) {
+json_to_xml_values_attrs_options_and_refusals :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	Case :: struct {
-		json, xml: string,
+		src, want: string,
+		jspec:     json.Spec,
+		opts:      xml.Write_Options,
 	}
-	cases := [?]Case{
-		{`{"a":{"b":[1,2],"c":null,"#text":"t<","d":{"e":true}}}`, `<a><b>1</b><b>2</b><c/>t&lt;<d><e>true</e></d></a>`},
-		{`{"a":"x"}`, `<a>x</a>`},
-		{`{"a":{"b":[{"c":1},{"c":2}]}}`, `<a><b><c>1</c></b><b><c>2</c></b></a>`},
-	}
-	for c, k in cases {
-		doc, _ := json.build(transmute([]u8)c.json)
-		defer json.destroy(&doc)
-		text, _, err := xml.write(&doc)
-		defer delete(text)
-		testing.expectf(t, err == nil && string(text) == c.xml, "%d: %v\n%s", k, err, text)
-		testing.expectf(t, xml.validate(text) == nil, "%d: %s", k, text)
-	}
-}
-
-@(test)
-json_attribute_and_text_members_write_as_xml :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	Case :: struct {
-		json, xml: string,
-	}
-	cases := [?]Case{
-		{`{"a":{"@id":"1","b":"x","#text":"t"}}`, `<a id="1"><b>x</b>t</a>`},
-		{`{"a":{"@id":"1","#text":"t"}}`, `<a id="1">t</a>`},
-		{`{"a":{"@id":"1"}}`, `<a id="1"/>`},
-		{`{"a":{"@n":42,"@b":true,"@z":null}}`, `<a n="42" b="true" z=""/>`},
-		{`{"a":{"@x":"a&b<c\"d"}}`, `<a x="a&amp;b&lt;c&quot;d"/>`},
-		{`{"a":{"@id":"1","b":[1,2]}}`, `<a id="1"><b>1</b><b>2</b></a>`},
-	}
-	for c, k in cases {
-		doc, jerr := json.build(transmute([]u8)c.json)
+	for c, k in ([?]Case{
+		{src = `{"a":{"b":[1,2],"c":null,"#text":"t<","d":{"e":true}}}`, want = `<a><b>1</b><b>2</b><c/>t&lt;<d><e>true</e></d></a>`},
+		{src = `{"a":"x"}`, want = `<a>x</a>`},
+		{src = `{"a":{"b":[{"c":1},{"c":2}]}}`, want = `<a><b><c>1</c></b><b><c>2</c></b></a>`},
+		{src = `{"a":{"@id":"1","b":"x","#text":"t"}}`, want = `<a id="1"><b>x</b>t</a>`},
+		{src = `{"a":{"@id":"1","#text":"t"}}`, want = `<a id="1">t</a>`},
+		{src = `{"a":{"@id":"1"}}`, want = `<a id="1"/>`},
+		{src = `{"a":{"@n":42,"@b":true,"@z":null}}`, want = `<a n="42" b="true" z=""/>`},
+		{src = `{"a":{"@x":"a&b<c\"d"}}`, want = `<a x="a&amp;b&lt;c&quot;d"/>`},
+		{src = `{"a":{"@id":"1","b":[1,2]}}`, want = `<a id="1"><b>1</b><b>2</b></a>`},
+		{src = `{"@id":"1","b":"x"}`, want = `<wrap id="1"><b>x</b></wrap>`, opts = {format = tape.Xml_Options{root = "wrap"}}},
+		{src = `{"a":{"#text":["before "," after"],"b":"x"}}`, want = `<a>before  after<b>x</b></a>`, opts = {format = tape.Xml_Options{allow_mixed = true}}},
+		{
+			src = `{"r":{"a":1,"b":["x","y"],"c":{"d":true},"e":null}}`,
+			want = "<r>\n  <a>1</a>\n  <b>x</b>\n  <b>y</b>\n  <c>\n    <d>true</d>\n  </c>\n  <e/>\n</r>\n",
+			opts = {indent = 2},
+		},
+		{src = `{"r":{"a":1, /* a tail */ "b":2}}`, want = "<r><a>1</a><!-- a tail --><b>2</b></r>", jspec = .Jsonc},
+	}) {
+		doc, jerr := json.build(transmute([]u8)c.src, c.jspec)
 		defer json.destroy(&doc)
 		testing.expectf(t, jerr == nil, "%d build: %v", k, jerr)
-		text, _, err := xml.write(&doc)
+		text, dropped, err := xml.write(&doc, .Xml, c.opts)
 		defer delete(text)
-		testing.expectf(t, err == nil && string(text) == c.xml, "%d: %v\n%s", k, err, text)
+		testing.expectf(t, err == nil && dropped == {} && string(text) == c.want, "%d: err=%v dropped=%v\n%s", k, err, dropped, text)
 		testing.expectf(t, xml.validate(text) == nil, "%d: %s", k, text)
 	}
 
@@ -100,51 +91,24 @@ json_attribute_and_text_members_write_as_xml :: proc(t: ^testing.T) {
 		`{"a":{"@1bad":"x"}}`,
 		`{"a":{"@x":{"b":1}}}`,
 		`{"a":{"@x":[1]}}`,
+		`{"a":{"#text":["before "," after"],"b":"x"}}`,
+		`{"a":[]}`,
+		`{"a":[[1]]}`,
+		`{"a":1,"b":2}`,
+		`[1]`,
+		`{"a b":1}`,
+		`{"1a":1}`,
+		`{"a":"\u0001"}`,
+		`{"a":[1],"#text":2}`,
+		`{"a":{"b":{"#text":{"c":1}}}}`,
 	}) {
 		doc, jerr := json.build(transmute([]u8)bad)
 		defer json.destroy(&doc)
 		testing.expectf(t, jerr == nil, "build %q: %v", bad, jerr)
-		_, _, err := xml.write(&doc)
-		ref, ok := err.(write.Refused)
-		testing.expectf(t, ok && ref.why == .No_Spelling, "%q: %v", bad, err)
-	}
-
-	// `--root` carries `@` members as attributes on the synthetic wrapper.
-	root_doc, rerr := json.build(transmute([]u8)string(`{"@id":"1","b":"x"}`))
-	defer json.destroy(&root_doc)
-	testing.expect_value(t, rerr, nil)
-	root_out, _, root_werr := xml.write(&root_doc, .Xml, {format = tape.Xml_Options{root = "wrap"}})
-	defer delete(root_out)
-	testing.expectf(t, root_werr == nil && string(root_out) == `<wrap id="1"><b>x</b></wrap>`, "root: %v %s", root_werr, root_out)
-}
-
-@(test)
-plain_json_mixed_content_refuses_unless_allowed :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	doc, jerr := json.build(transmute([]u8)string(`{"a":{"#text":["before "," after"],"b":"x"}}`))
-	defer json.destroy(&doc)
-	testing.expect_value(t, jerr, nil)
-
-	_, _, err := xml.write(&doc)
-	ref, ok := err.(write.Refused)
-	testing.expectf(t, ok && ref.why == .No_Spelling, "expected mixed-content refusal, got %v", err)
-
-	out, _, werr := xml.write(&doc, .Xml, {format = tape.Xml_Options{allow_mixed = true}})
-	defer delete(out)
-	testing.expectf(t, werr == nil && string(out) == `<a>before  after<b>x</b></a>`, "allow: %v %s", werr, out)
-	testing.expect_value(t, xml.validate(out), nil)
-}
-
-@(test)
-values_with_no_element_are_refused :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	for src in ([?]string{`{"a":[]}`, `{"a":[[1]]}`, `{"a":1,"b":2}`, `[1]`, `{"a b":1}`, `{"1a":1}`, `{"a":"\u0001"}`, `{"a":[1],"#text":2}`, `{"a":{"b":{"#text":{"c":1}}}}`}) {
-		doc, _ := json.build(transmute([]u8)src)
-		defer json.destroy(&doc)
 		text, _, err := xml.write(&doc)
 		defer delete(text)
-		refused, ok := err.(write.Refused)
-		testing.expectf(t, ok && refused.why == .No_Spelling, "%s: %v %s", src, err, text)
+		ref, ok := err.(write.Refused)
+		testing.expectf(t, ok && ref.why == .No_Spelling, "%s: %v %s", bad, err, text)
 	}
 	doc, _ := json.build(transmute([]u8)string(`{"a":1}`))
 	defer json.destroy(&doc)
@@ -253,18 +217,6 @@ xml_write_hardening_and_consistency :: proc(t: ^testing.T) {
 	testing.expectf(t, rwerr == nil && string(rout) == raw_src && xml.validate(rout) == nil, "raw > consistency: %v\n%s", rwerr, rout)
 }
 
-@(test)
-xml_indent_two_is_v1s_text :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	doc, err := json.build(transmute([]u8)string(`{"r":{"a":1,"b":["x","y"],"c":{"d":true},"e":null}}`))
-	defer json.destroy(&doc)
-	testing.expect(t, err == nil)
-	text, _, werr := xml.write(&doc, .Xml, {indent = 2})
-	defer delete(text)
-	want := "<r>\n  <a>1</a>\n  <b>x</b>\n  <b>y</b>\n  <c>\n    <d>true</d>\n  </c>\n  <e/>\n</r>\n"
-	testing.expectf(t, werr == nil && string(text) == want, "%v\n%s", werr, text)
-}
-
 @(private = "file")
 FACT_TEXTS := [?]string{
 	`<?xml version="1.0"?><!DOCTYPE r><!-- c1 --><r a="1"><!-- c2 --><x>1</x><!-- c3 --><y/>text<?pi z?><!-- c4 --></r><!-- end -->`,
@@ -325,17 +277,6 @@ indented_text_reads_back_as_the_same_values :: proc(t: ^testing.T) {
 	defer delete(want_facts)
 	defer delete(got_facts)
 	testing.expectf(t, want_facts == got_facts && len(doc.nodes) == len(back.nodes), "facts differ\n%s\n%s", want_facts, got_facts)
-}
-
-@(test)
-comments_of_other_formats_are_written :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	doc, err := json.build(transmute([]u8)string(`{"r":{"a":1, /* a tail */ "b":2}}`), .Jsonc)
-	defer json.destroy(&doc)
-	testing.expect(t, err == nil)
-	text, dropped, werr := xml.write(&doc)
-	defer delete(text)
-	testing.expectf(t, werr == nil && dropped == {} && string(text) == "<r><a>1</a><!-- a tail --><b>2</b></r>", "%v %v\n%s", werr, dropped, text)
 }
 
 // What the writer reads back: the facts the writer holds.

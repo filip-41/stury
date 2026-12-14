@@ -32,9 +32,16 @@ xlsx_parse_cell_type :: #force_inline proc "contextless" (t: string) -> (kind: X
 	return .Number, false
 }
 
-@(private = "file")
+@(private)
 text_accum_str :: #force_inline proc "contextless" (raw: string, has_raw: bool, buf: []u8) -> string {
 	return raw if has_raw else string(buf)
+}
+
+@(private)
+Xlsx_Shared_Master :: struct {
+	col:  int,
+	row:  u32,
+	text: string,
 }
 
 // OOXML boolean attribute spellings (`ST_Boolean`).
@@ -78,12 +85,7 @@ xlsx_parse_worksheet :: proc(
 	row_cells := make([dynamic]Cell, allocator)
 	defer delete(row_cells)
 
-	Shared_Master :: struct {
-		col:  int,
-		row:  u32,
-		text: string,
-	}
-	shared_masters := make(map[u32]Shared_Master, 0, allocator)
+	shared_masters := make(map[u32]Xlsx_Shared_Master, 0, allocator)
 	defer {
 		for _, sm in shared_masters {
 			delete(sm.text, allocator)
@@ -267,6 +269,49 @@ xlsx_parse_worksheet :: proc(
 						}
 					} else {
 						wb.has_merges = true
+					}
+				} else if loc == "hyperlink" {
+					if ref_a, has_ref := xml_find_attr(xml_attrs(&xr), "ref"); has_ref {
+						rv := xml_attr_value(ref_a, &scratch) or_return
+						_, has_sh, hclo, hchi, hrlo, hrhi, hok := parse_a1_range(rv)
+						if hok && !has_sh {
+							in_bounds := true
+							if has_row_bounds && (hrhi < ps.row_lo_bound || (ps.row_hi_bound > 0 && hrlo > ps.row_hi_bound)) {
+								in_bounds = false
+							}
+							if has_col_bounds && (hchi < col_lo_i || hclo > col_hi_i) {
+								in_bounds = false
+							}
+							if in_bounds {
+								rel_lo, rel_n := u32(0), u32(0)
+								loc_lo, loc_n := u32(0), u32(0)
+								for a in xml_attrs(&xr) {
+									if a.name == "r:id" || a.name == "id" {
+										idv := xml_attr_value(a, &scratch) or_return
+										if len(idv) > 0 {
+											rel_lo, rel_n = wb_intern(wb, idv, budget) or_return
+										}
+									} else if a.name == "location" {
+										lv := xml_attr_value(a, &scratch) or_return
+										if len(lv) > 0 {
+											loc_lo, loc_n = wb_intern(wb, lv, budget) or_return
+										}
+									}
+								}
+								if rel_n > 0 || loc_n > 0 {
+									append(&ps.raw_hyperlinks, Raw_Hyperlink{
+										row_lo = hrlo,
+										row_hi = hrhi,
+										col_lo = u32(hclo),
+										col_hi = u32(hchi),
+										rel_lo = rel_lo,
+										rel_n  = rel_n,
+										loc_lo = loc_lo,
+										loc_n  = loc_n,
+									}) or_return
+								}
+							}
+						}
 					}
 				}
 				continue
@@ -509,7 +554,7 @@ xlsx_parse_worksheet :: proc(
 								delete(fc, allocator)
 								return false, rerr
 							}
-							shared_masters[f_si] = Shared_Master{col = cell_col, row = u32(cur_row_num), text = fc}
+							shared_masters[f_si] = Xlsx_Shared_Master{col = cell_col, row = u32(cur_row_num), text = fc}
 						}
 						if row_in_range && col_in_range && cur_row_num <= u64(MAX_SHEET_ROWS) {
 							wb.has_formulas = true
@@ -679,7 +724,7 @@ xlsx_parse_worksheet :: proc(
 	}
 }
 
-@(private = "file", require_results)
+@(private, require_results)
 xlsx_finish_cell :: proc(
 	wb: ^Parsed_Workbook,
 	ss: ^Shared_Strings,

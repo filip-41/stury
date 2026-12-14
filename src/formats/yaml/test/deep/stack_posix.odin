@@ -1,4 +1,3 @@
-#+build darwin, linux, freebsd, openbsd, netbsd
 package yaml_deep
 
 import "core:strings"

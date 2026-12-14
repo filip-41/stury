@@ -883,6 +883,7 @@ cli_sql_csv_hint_uri_single_obj_and_error_filename :: proc(t: ^testing.T) {
 	r_in := invoke_str({"--from", "csv", "--sql", "-c", "SELECT count(*) n FROM input WHERE pop > 500"}, cities_csv); defer run_out_destroy(&r_in)
 	testing.expect_value(t, r_in.code, 0)
 	testing.expect(t, strings.contains(r_in.stderr, "pass --infer"), r_in.stderr)
+	testing.expect_value(t, strings.count(r_in.stderr, "pass --infer"), 1)
 
 	r_in_inf := invoke_str({"--from", "csv", "--infer", "--sql", "-c", "SELECT count(*) n FROM input WHERE pop > 500"}, cities_csv); defer run_out_destroy(&r_in_inf)
 	testing.expect_value(t, r_in_inf.code, 0)
@@ -893,6 +894,7 @@ cli_sql_csv_hint_uri_single_obj_and_error_filename :: proc(t: ^testing.T) {
 	r_uri := invoke({"--sql", "-c", q_cities}); defer run_out_destroy(&r_uri)
 	testing.expect_value(t, r_uri.code, 0)
 	testing.expect(t, strings.contains(r_uri.stderr, "pass --infer"), r_uri.stderr)
+	testing.expect_value(t, strings.count(r_uri.stderr, "pass --infer"), 1)
 
 	r_uri_inf := invoke({"--infer", "--sql", "-c", q_cities}); defer run_out_destroy(&r_uri_inf)
 	testing.expect_value(t, r_uri_inf.code, 0)

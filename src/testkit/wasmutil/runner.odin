@@ -14,23 +14,43 @@ _heap_buf: [4 * 1024 * 1024]u8
 @(private = "file")
 _temp_buf: [1 * 1024 * 1024]u8
 
+@(private = "file")
+_heap_arena: mem.Arena
+
+@(private = "file")
+_temp_arena: mem.Arena
+
+// Resets both freestanding linear-memory arenas initialized by `run_probe` or `run_checks`.
+reset :: proc() {
+	mem.arena_free_all(&_heap_arena)
+	mem.arena_free_all(&_temp_arena)
+}
+
+// Initializes freestanding linear-memory arenas for `context.allocator` and `context.temp_allocator`
+// and runs `body`, returning its result code. Call `reset()` between independent phases.
+run_probe :: proc "contextless" (body: Check_Proc) -> i32 {
+	context = runtime.default_context()
+	mem.arena_init(&_heap_arena, _heap_buf[:])
+	mem.arena_init(&_temp_arena, _temp_buf[:])
+	context.allocator = mem.arena_allocator(&_heap_arena)
+	context.temp_allocator = mem.arena_allocator(&_temp_arena)
+	return body()
+}
+
 // Initializes freestanding linear-memory arenas for `context.allocator` and `context.temp_allocator`,
 // runs each check in order, and resets both arenas between checks. Returns 0 on pass or the first non-zero code.
 run_checks :: proc "contextless" (checks: ..Check_Proc) -> i32 {
 	context = runtime.default_context()
-	heap_arena: mem.Arena
-	temp_arena: mem.Arena
-	mem.arena_init(&heap_arena, _heap_buf[:])
-	mem.arena_init(&temp_arena, _temp_buf[:])
-	context.allocator = mem.arena_allocator(&heap_arena)
-	context.temp_allocator = mem.arena_allocator(&temp_arena)
+	mem.arena_init(&_heap_arena, _heap_buf[:])
+	mem.arena_init(&_temp_arena, _temp_buf[:])
+	context.allocator = mem.arena_allocator(&_heap_arena)
+	context.temp_allocator = mem.arena_allocator(&_temp_arena)
 
 	for check in checks {
 		if rc := check(); rc != 0 {
 			return rc
 		}
-		mem.arena_free_all(&heap_arena)
-		mem.arena_free_all(&temp_arena)
+		reset()
 	}
 	return 0
 }
@@ -48,6 +68,15 @@ run_contextless :: proc "contextless" (checks: ..Contextless_Check_Proc) -> i32 
 // Reinterprets a string as a byte slice without copying.
 bytes :: proc "contextless" (s: string) -> []u8 {
 	return transmute([]u8)s
+}
+
+// Writes `prefix`, a single raw byte `mid`, and `suffix` into `dst`, returning the filled slice.
+bytes_with_byte :: proc "contextless" (dst: []u8, prefix: string, mid: u8, suffix: string) -> []u8 {
+	n := copy(dst, prefix)
+	dst[n] = mid
+	n += 1
+	n += copy(dst[n:], suffix)
+	return dst[:n]
 }
 
 bytes_eq :: proc "contextless" (a, b: []u8) -> bool {

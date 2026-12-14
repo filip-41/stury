@@ -73,6 +73,9 @@ Fact_Kind :: enum u8 {
 	// No span: a string value contains live template/interpolation syntax. A `.Templates` document keeps it in
 	// `SPELLING_TEMPLATE`; another document keeps it as a fact with a nonzero `value_at`.
 	Template_Syntax,
+	// Spreadsheet hyperlink URL or internal sheet target (e.g. `https://example.com` or `#Sheet2!A1`),
+	// spanned in `doc.src` when stored as a fact. Readable/writable via `.@link`.
+	Link,
 }
 
 // Packs the opening (`lead`) and closing (`tail`) delimiter byte lengths of a fact span (e.g. `<!--` and `-->`).

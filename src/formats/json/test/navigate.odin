@@ -234,6 +234,22 @@ navigate_reads_a_stopped_scan :: proc(t: ^testing.T) {
 		{{I(1)}, .Default, `[3] #1 [3]`, `Not_Loaded`},
 		{{I(2)}, .Default, `Missing`, `Not_Loaded`},
 	})
+	// A stopped scan's array holds an unknown count: its walk yields the kept child then `.Not_Loaded`.
+	demand, _ := tape.demand_of([][]tape.Step{{tape.Index(0)}}, allocator = context.temp_allocator)
+	doc, err := json.scan(transmute([]u8)string(`[1,2,3]`), &demand, .Json, {stop_early = true}, {}, context.temp_allocator)
+	if testing.expect_value(t, err != nil, false) {
+		defer tape.destroy(&doc)
+		r := tape.Reader{doc = &doc}
+		root, rp := tape.root(r)
+		c, p, cerr := tape.children(r, root, context.temp_allocator)
+		if testing.expect_value(t, rp, .Found) && testing.expect_value(t, p, .Found) && testing.expect_value(t, cerr != nil, false) {
+			_, _, cp := tape.next_child(r, &c)
+			if testing.expect_value(t, cp, .Found) {
+				_, _, cp = tape.next_child(r, &c)
+				testing.expect_value(t, cp, .Not_Loaded)
+			}
+		}
+	}
 }
 
 // JSONC and JSON5 texts, with keys that need decoding.
@@ -472,19 +488,11 @@ navigate_reads_grains :: proc(t: ^testing.T) {
 		{{N("a"), N("b")}, .First, `1`, `1`},
 		{{N("a"), N("c")}, .Last, `[2] #1 [2]`, `~[] #Not_Loaded [Not_Loaded]`},
 	}, grains = {.Keys})
-}
-
-// A `.Keys` grain keeps each member, so a scalar member reads as in the whole document and a container member reads as
-// a node whose children were not kept.
-@(test)
-navigate_reads_members_a_keys_grain_kept :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	N :: proc(s: string) -> tape.Step {return tape.Name(s)}
-	I :: proc(i: int) -> tape.Step {return tape.Index(i)}
-	src := `{"a":{"x":1,"y":[1,2],"z":"s","w":{"q":0}},"b":2}`
+	// A `.Keys` grain keeps each member (scalar readable, container children not loaded), with and without stop_early.
+	ksrc := `{"a":{"x":1,"y":[1,2],"z":"s","w":{"q":0}},"b":2}`
 	for read in ([]tape.Read_Options{{}, {stop_early = true}}) {
 		dups := tape.Duplicates.First if read.stop_early else .Default
-		expect_reads(t, src, {{N("a")}}, read, {
+		expect_reads(t, ksrc, {{N("a")}}, read, {
 			{{N("a"), N("x")}, .First, `1`, `1`},
 			{{N("a"), N("z")}, .First, `"s"`, `"s"`},
 			{{N("a"), N("y")}, .First, `[1,2] #2 [1,2]`, `~[] #Not_Loaded [Not_Loaded]`},
@@ -653,32 +661,6 @@ navigate_index_fills_per_container :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(index.entries), 2)
 	k, kp := tape.member(r, o, "k5")
 	testing.expect(t, kp == .Found && string(doc.src[doc.nodes[k].lo:][:doc.nodes[k].n]) == "35")
-}
-
-// A stopped scan's array holds an unknown count: its walk names the child it kept and then, for every place
-// past it, a child the scan did not keep, and only a caller that knows the count ends the walk.
-@(test)
-navigate_walks_a_stopped_scan_partial_array :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	demand, _ := tape.demand_of([][]tape.Step{{tape.Index(0)}}, allocator = context.temp_allocator)
-	src := transmute([]u8)string(`[1,2,3]`)
-	doc, err := json.scan(src, &demand, .Json, {stop_early = true}, {}, context.temp_allocator)
-	if !testing.expect_value(t, err != nil, false) {
-		return
-	}
-	defer tape.destroy(&doc)
-	r := tape.Reader{doc = &doc}
-	root, rp := tape.root(r)
-	c, p, cerr := tape.children(r, root, context.temp_allocator)
-	if !testing.expect_value(t, rp, .Found) || !testing.expect_value(t, p, .Found) || !testing.expect_value(t, cerr != nil, false) {
-		return
-	}
-	_, _, cp := tape.next_child(r, &c)
-	if !testing.expect_value(t, cp, .Found) {
-		return
-	}
-	_, _, cp = tape.next_child(r, &c)
-	testing.expect_value(t, cp, .Not_Loaded)
 }
 
 // A zero index, with no allocator, reads as no index: its tables are refused and the readers walk, answering the same.

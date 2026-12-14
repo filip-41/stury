@@ -205,9 +205,9 @@ stream_value_fits :: proc(
 		}
 		#partial switch num.kind {
 		case .Int:
-			return !(inf.unsigned && i64(num.bits) < 0), nil
+			return !(inf.num == .Uint && i64(num.bits) < 0), nil
 		case .Uint:
-			return inf.unsigned || num.bits <= u64(max(i64)), nil
+			return inf.num == .Uint || num.bits <= u64(max(i64)), nil
 		}
 		return false, nil
 	case .Double:

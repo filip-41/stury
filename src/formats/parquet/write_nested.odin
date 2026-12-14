@@ -1,9 +1,9 @@
 package parquet
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:slice"
 import "core:strings"
-import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
@@ -27,8 +27,7 @@ Inferred_Kind :: enum u8 {
 Inferred_Node :: struct {
 	name:           string,
 	kind:           Inferred_Kind,
-	unsigned:       bool,
-	has_neg_int:    bool,
+	num:            tape.Number_Domain,
 	nullable:       bool,
 	seen:           bool,
 	date_kind:      tape.Date_Kind,
@@ -87,49 +86,6 @@ alloc_inferred_node :: proc(name: string, nullable: bool, a: runtime.Allocator) 
 	return nf, nil
 }
 
-@(private = "file", require_results)
-infer_nested_merge_number :: #force_inline proc(
-	at: tape.Node_Index,
-	nk: spell.Number_Kind,
-	is_neg: bool,
-	dst: ^Inferred_Node,
-) -> Write_Error {
-	#partial switch nk {
-	case .Int:
-		if is_neg { dst.has_neg_int = true }
-		if !dst.seen || dst.kind == .Null {
-			dst.kind, dst.unsigned, dst.seen = .Int64, false, true
-		} else if dst.kind == .Int64 && dst.unsigned {
-			if is_neg {
-				dst.kind, dst.unsigned = .Double, false
-			}
-		} else if dst.kind != .Int64 && dst.kind != .Double {
-			return ops_write.Refused{at, .No_Spelling}
-		}
-	case .Uint:
-		if !dst.seen || dst.kind == .Null {
-			dst.kind, dst.unsigned, dst.seen = .Int64, true, true
-		} else if dst.kind == .Int64 && !dst.unsigned {
-			if dst.has_neg_int {
-				dst.kind, dst.unsigned = .Double, false
-			} else {
-				dst.unsigned = true
-			}
-		} else if dst.kind != .Int64 && dst.kind != .Double {
-			return ops_write.Refused{at, .No_Spelling}
-		}
-	case .Float:
-		if !dst.seen || dst.kind == .Null || dst.kind == .Int64 {
-			dst.kind, dst.unsigned, dst.seen = .Double, false, true
-		} else if dst.kind != .Double {
-			return ops_write.Refused{at, .No_Spelling}
-		}
-	case .Wide:
-		return ops_write.Refused{at, .No_Spelling}
-	}
-	return nil
-}
-
 @(private = "file")
 Infer_Frame :: struct {
 	dst:       ^Inferred_Node,
@@ -169,16 +125,20 @@ infer_push_value :: proc(
 		}
 		return nil
 	case .Number:
-		if fast_text_num {
-			if nk, is_neg, ok := classify_short_text_number(doc.src, t); ok {
-				return infer_nested_merge_number(at, nk, is_neg, dst)
-			}
-		}
-		num, ok := tape.node_number(doc, at)
-		if !ok || num.kind == .Wide {
+		cur := dst.num
+		if intrinsics.expect(cur == .None && dst.seen, false) {
 			return ops_write.Refused{at, .No_Spelling}
 		}
-		return infer_nested_merge_number(at, num.kind, num.kind == .Int && i64(num.bits) < 0, dst)
+		next, ok := tape.widen_number_node(cur, doc, doc.src, at, t, fast_text_num)
+		if intrinsics.expect(!ok, false) {
+			return ops_write.Refused{at, .No_Spelling}
+		}
+		if intrinsics.expect(next != cur, false) {
+			dst.num = next
+			dst.kind = .Double if next == .Float else .Int64
+			dst.seen = true
+		}
+		return nil
 	case .String, .Plain:
 		if !dst.seen || dst.kind == .Null {
 			dst.kind, dst.seen = .Utf8, true
@@ -402,7 +362,7 @@ materialize_inferred_children :: proc(
 				repetition = rep,
 				converted  = .None,
 			}
-			if n.unsigned {
+			if n.num == .Uint {
 				se.converted = .Uint_64
 				se.logical = {kind = .Integer, bit_width = 64, is_signed = false}
 			}
@@ -503,7 +463,7 @@ infer_nested_parquet_schema :: proc(
 	key_scratch: ^[dynamic]u8,
 	a: runtime.Allocator,
 ) -> (schema: []Schema_Element, err: Write_Error) {
-	fast_text_num := .Held not_in doc.flags && tape.is_standard_decimal_format(doc.format)
+	fast_text_num := tape.has_fast_text_numbers(doc)
 	root, rerr := alloc_inferred_node("schema", false, a)
 	if rerr != nil { return nil, rerr }
 	root.kind = .Struct

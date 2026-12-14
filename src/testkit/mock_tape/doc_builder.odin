@@ -1,6 +1,7 @@
 package mock_tape
 
 import "base:runtime"
+import "core:testing"
 import "stury:lib/core/tape"
 
 // Synthetic `tape.Document` builder shared by test packages (zero format-package imports).
@@ -253,4 +254,27 @@ build_table :: proc(b: ^Doc_Builder, headers: []string, rows: [][]string, opts :
 	ext, err := tape.ext_make({format = tape.Tabular_Ext{tables = tables[:], keys = keys, dups = opts.dups}}, a)
 	assert(err == nil)
 	b.ext = ext
+}
+
+// Asserts that two `tape.Document`s match node-for-node, fact-for-fact, count-for-count, and `root_close`.
+docs_semantically_equal :: proc(t: ^testing.T, a, b: ^tape.Document, label: string, loc := #caller_location) {
+	testing.expectf(t, len(a.nodes) == len(b.nodes), "%s: node count mismatch: spliced=%d fresh=%d", label, len(a.nodes), len(b.nodes), loc = loc)
+	if len(a.nodes) != len(b.nodes) {
+		return
+	}
+	for i in 0 ..< len(a.nodes) {
+		na, nb := a.nodes[i], b.nodes[i]
+		testing.expectf(t, na.kind == nb.kind && na.role == nb.role && na.lo == nb.lo && na.n == nb.n && na.spelling == nb.spelling,
+			"%s: node[%d] mismatch: spliced=%v fresh=%v", label, i, na, nb, loc = loc)
+	}
+	testing.expectf(t, len(a.facts) == len(b.facts), "%s: fact count mismatch: spliced=%d fresh=%d", label, len(a.facts), len(b.facts), loc = loc)
+	for i in 0 ..< min(len(a.facts), len(b.facts)) {
+		fa, fb := a.facts[i], b.facts[i]
+		testing.expectf(t, fa == fb, "%s: fact[%d] mismatch: spliced=%v fresh=%v", label, i, fa, fb, loc = loc)
+	}
+	testing.expectf(t, len(a.counts) == len(b.counts), "%s: count len mismatch: spliced=%d fresh=%d", label, len(a.counts), len(b.counts), loc = loc)
+	for i in 0 ..< min(len(a.counts), len(b.counts)) {
+		testing.expectf(t, a.counts[i] == b.counts[i], "%s: count[%d] mismatch: spliced=%v fresh=%v", label, i, a.counts[i], b.counts[i], loc = loc)
+	}
+	testing.expectf(t, a.root_close == b.root_close, "%s: root_close mismatch: spliced=%d fresh=%d", label, a.root_close, b.root_close, loc = loc)
 }

@@ -21,6 +21,7 @@ is_empty_after_bom :: proc(src: []u8) -> bool {
 // Streaming byte source for a single path or stdin.
 // Slices returned by `byte_stream_next_raw_line` view `buf` directly and stay valid until the next
 // `byte_stream_next_*` call or `byte_stream_close`, because compaction happens only before scanning/refilling.
+@(private)
 Byte_Stream :: struct {
 	file:              ^os.File,
 	close_file:        bool,

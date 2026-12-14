@@ -1,4 +1,3 @@
-#+build darwin, linux, freebsd, openbsd, netbsd
 package toml_deep
 
 import "core:fmt"

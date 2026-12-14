@@ -615,3 +615,221 @@ model_expect_spill_zero_temp :: proc(
 	}
 	testing.expect_value(t, len(out_track.allocation_map), 0, loc = loc)
 }
+
+// Verifies `.Refuse` rejects `dup_src`, while `.Last` (and optionally `.First`) succeed and match caller checks.
+model_expect_dup_policies :: proc(
+	t: ^testing.T,
+	m: ^model.Model($T),
+	dup_src: []u8,
+	load_fn: proc(m: ^model.Model(T), src: []u8, out: ^T, opts: model.Load_Opts, a: runtime.Allocator) -> model.Error,
+	check_last: proc(t: ^testing.T, v: ^T, loc: runtime.Source_Code_Location),
+	check_first: proc(t: ^testing.T, v: ^T, loc: runtime.Source_Code_Location) = nil,
+	loc := #caller_location,
+) {
+	out_ref: T
+	defer model.free_value(&out_ref, type_info_of(T), context.allocator)
+	rerr := load_fn(m, dup_src, &out_ref, {dups = .Refuse}, context.allocator)
+	testing.expectf(t, rerr != nil, "dup .Refuse should fail", loc = loc)
+	model.error_destroy(rerr)
+
+	out_last: T
+	defer model.free_value(&out_last, type_info_of(T), context.allocator)
+	lerr := load_fn(m, dup_src, &out_last, {dups = .Last}, context.allocator)
+	testing.expect_value(t, lerr, nil, loc = loc)
+	model.error_destroy(lerr)
+	if check_last != nil && lerr == nil {
+		check_last(t, &out_last, loc)
+	}
+
+	if check_first != nil {
+		out_first: T
+		defer model.free_value(&out_first, type_info_of(T), context.allocator)
+		ferr := load_fn(m, dup_src, &out_first, {dups = .First}, context.allocator)
+		testing.expect_value(t, ferr, nil, loc = loc)
+		model.error_destroy(ferr)
+		if ferr == nil {
+			check_first(t, &out_first, loc)
+		}
+	}
+}
+
+// Exercises `Short_Resize_Alloc` OOM bailout on a format dump/marshal callback.
+model_expect_short_resize_oom :: proc(
+	t: ^testing.T,
+	label: string,
+	ctx: rawptr,
+	run: proc(ctx: rawptr, a: runtime.Allocator) -> ([]u8, model.Error),
+	loc := #caller_location,
+) {
+	sra := Short_Resize_Alloc{backing = context.allocator, fail_after = 0}
+	sa := short_resize_allocator(&sra)
+	out, aerr := run(ctx, sa)
+	if aerr == nil {
+		delete(out, sa)
+	} else {
+		model.error_destroy(aerr, sa)
+	}
+	_, is_oom := aerr.(runtime.Allocator_Error)
+	if !is_oom {
+		if we, is_we := aerr.(write.Error); is_we {
+			_, is_oom = we.(runtime.Allocator_Error)
+		}
+	}
+	testing.expectf(t, is_oom && sra.resizes > 0, "short-resize %s: %v (resizes=%d)", label, aerr, sra.resizes, loc = loc)
+}
+
+// Fixtures and callbacks for `model_expect_load_dump_errors_and_oom`.
+Model_Error_Suite :: struct($T: typeid) {
+	name:           string,
+	m:              ^model.Model(T),
+	ok_val:         ^T,
+	bad_check_val:  ^T, // optional: checked dump (`{check = true}`) -> `.Check_Failed` + non-empty sink
+	nan_val:        ^T, // optional: NaN dump -> `.Non_Finite`
+	sample_src:     []u8,
+	bad_wopts:      []write.Options,
+	load_fn:        proc(m: ^model.Model(T), src: []u8, dst: ^T, a: runtime.Allocator) -> model.Error,
+	dump_fn:        proc(m: ^model.Model(T), v: ^T, opts: model.Dump_Opts, wopts: write.Options, sink: ^model.Sink, a: runtime.Allocator) -> ([]u8, model.Error),
+	dump_to_fn:     proc(w: io.Writer, m: ^model.Model(T), v: ^T, wopts: write.Options) -> model.Error,
+	bad_spec_check: proc(t: ^testing.T, m: ^model.Model(T), src: []u8, ok_val: ^T, loc: runtime.Source_Code_Location),
+	sweep_load:     bool,
+	sweep_dump:     bool,
+}
+
+// Verifies standard model load/dump refusal paths and allocation-failure sweeps:
+// checked dump refusal + sink, NaN `.Non_Finite`, nil model/dst/val, bad specs/wopts,
+// empty & `eof_sink` writers, nil/zero allocators, and `sweep_failures` on `load` and `dump`.
+model_expect_load_dump_errors_and_oom :: proc(
+	t: ^testing.T,
+	s: Model_Error_Suite($T),
+	loc := #caller_location,
+) {
+	// 1. Checked dump refusal + sink diagnostics.
+	if s.bad_check_val != nil {
+		chk_sink: model.Sink
+		defer model.destroy(&chk_sink)
+		out_chk, cerr_chk := s.dump_fn(s.m, s.bad_check_val, {check = true}, {}, &chk_sink, context.allocator)
+		delete(out_chk)
+		me_chk, is_me_chk := cerr_chk.(model.Model_Error)
+		testing.expectf(t, is_me_chk && me_chk.kind == .Check_Failed && len(chk_sink.entries) > 0, "%s check dump: %v", s.name, cerr_chk, loc = loc)
+		model.error_destroy(cerr_chk)
+	}
+
+	// 2. Non-finite float refusal.
+	if s.nan_val != nil {
+		out_nan, nerr := s.dump_fn(s.m, s.nan_val, {}, {}, nil, context.allocator)
+		delete(out_nan)
+		me_nan, is_me_nan := nerr.(model.Model_Error)
+		testing.expectf(t, is_me_nan && me_nan.kind == .Non_Finite, "%s nan dump: %v", s.name, nerr, loc = loc)
+		model.error_destroy(nerr)
+	}
+
+	// Dump `ok_val` once for valid bytes used in nil-arg checks and load OOM sweep.
+	dumped_ok, dok_err := s.dump_fn(s.m, s.ok_val, {}, {}, nil, context.allocator)
+	testing.expectf(t, dok_err == nil, "%s dump ok_val: %v", s.name, dok_err, loc = loc)
+	defer delete(dumped_ok)
+	src := s.sample_src if len(s.sample_src) > 0 else dumped_ok
+
+	// 3. Invalid arguments to `load`, `dump`, and `dump_to`.
+	if s.load_fn != nil {
+		out: T
+		defer model.free_value(&out, type_info_of(T), context.allocator)
+		e1 := s.load_fn((^model.Model(T))(nil), src, &out, context.allocator)
+		testing.expectf(t, e1 != nil, "%s load nil model", s.name, loc = loc)
+		model.error_destroy(e1)
+		e2 := s.load_fn(s.m, src, (^T)(nil), context.allocator)
+		testing.expectf(t, e2 != nil, "%s load nil dst", s.name, loc = loc)
+		model.error_destroy(e2)
+	}
+
+	out_d1, d1 := s.dump_fn((^model.Model(T))(nil), s.ok_val, {}, {}, nil, context.allocator)
+	delete(out_d1)
+	testing.expectf(t, d1 != nil, "%s dump nil model", s.name, loc = loc)
+	model.error_destroy(d1)
+
+	out_d2, d2 := s.dump_fn(s.m, (^T)(nil), {}, {}, nil, context.allocator)
+	delete(out_d2)
+	testing.expectf(t, d2 != nil, "%s dump nil val", s.name, loc = loc)
+	model.error_destroy(d2)
+
+	for bw in s.bad_wopts {
+		out_bw, berr := s.dump_fn(s.m, s.ok_val, {}, bw, nil, context.allocator)
+		delete(out_bw)
+		testing.expectf(t, berr != nil, "%s dump bad wopts %v", s.name, bw, loc = loc)
+		model.error_destroy(berr)
+	}
+
+	if s.dump_to_fn != nil {
+		fail_sink := eof_sink()
+		e_empty := s.dump_to_fn({}, s.m, s.ok_val, {})
+		testing.expectf(t, e_empty != nil, "%s dump_to empty writer", s.name, loc = loc)
+		model.error_destroy(e_empty)
+
+		e_eof := s.dump_to_fn(fail_sink, s.m, s.ok_val, {})
+		testing.expectf(t, e_eof != nil, "%s dump_to eof_sink", s.name, loc = loc)
+		model.error_destroy(e_eof)
+
+		e_nm := s.dump_to_fn(fail_sink, (^model.Model(T))(nil), s.ok_val, {})
+		testing.expectf(t, e_nm != nil, "%s dump_to nil model", s.name, loc = loc)
+		model.error_destroy(e_nm)
+
+		e_nv := s.dump_to_fn(fail_sink, s.m, (^T)(nil), {})
+		testing.expectf(t, e_nv != nil, "%s dump_to nil val", s.name, loc = loc)
+		model.error_destroy(e_nv)
+
+		for bw in s.bad_wopts {
+			e_bw := s.dump_to_fn(fail_sink, s.m, s.ok_val, bw)
+			testing.expectf(t, e_bw != nil, "%s dump_to bad wopts %v", s.name, bw, loc = loc)
+			model.error_destroy(e_bw)
+		}
+	}
+
+	if s.bad_spec_check != nil {
+		s.bad_spec_check(t, s.m, src, s.ok_val, loc)
+	}
+
+	// 4. Nil and zero allocators return `runtime.Allocator_Error`.
+	for bad_alloc in ([?]runtime.Allocator{mem.nil_allocator(), {}}) {
+		_, aerr := s.dump_fn(s.m, s.ok_val, {}, {}, nil, bad_alloc)
+		_, is_oom := aerr.(runtime.Allocator_Error)
+		testing.expectf(t, is_oom, "%s nil/zero alloc: %v", s.name, aerr, loc = loc)
+	}
+
+	// 5. Allocation-failure sweeps on `load` and `dump`.
+	if s.sweep_load && s.load_fn != nil && dok_err == nil {
+		Sweep_Load :: struct {
+			m:       ^model.Model(T),
+			src:     []u8,
+			load_fn: proc(m: ^model.Model(T), src: []u8, dst: ^T, a: runtime.Allocator) -> model.Error,
+		}
+		ctx := Sweep_Load{s.m, dumped_ok, s.load_fn}
+		swl := sweep_failures(proc(data: rawptr, a: runtime.Allocator) {
+			c := (^Sweep_Load)(data)
+			dst: T
+			if err := c.load_fn(c.m, c.src, &dst, a); err == nil {
+				model.free_value(&dst, type_info_of(T), a)
+			} else {
+				model.error_destroy(err, a)
+			}
+		}, &ctx)
+		testing.expectf(t, swl.bad == 0 && swl.refused >= 1, "%s load OOM sweep: %v", s.name, swl, loc = loc)
+	}
+
+	if s.sweep_dump {
+		Sweep_Dump :: struct {
+			m:       ^model.Model(T),
+			v:       ^T,
+			dump_fn: proc(m: ^model.Model(T), v: ^T, opts: model.Dump_Opts, wopts: write.Options, sink: ^model.Sink, a: runtime.Allocator) -> ([]u8, model.Error),
+		}
+		ctx := Sweep_Dump{s.m, s.ok_val, s.dump_fn}
+		swd := sweep_failures(proc(data: rawptr, a: runtime.Allocator) {
+			c := (^Sweep_Dump)(data)
+			out_b, err := c.dump_fn(c.m, c.v, {}, {}, nil, a)
+			if err == nil {
+				delete(out_b, a)
+			} else {
+				model.error_destroy(err, a)
+			}
+		}, &ctx)
+		testing.expectf(t, swd.bad == 0 && swd.refused >= 1, "%s dump OOM sweep: %v", s.name, swd, loc = loc)
+	}
+}

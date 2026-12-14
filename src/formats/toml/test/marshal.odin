@@ -9,6 +9,7 @@ import "core:strings"
 import "core:testing"
 import "core:time"
 import "stury:lib/ops/typed"
+import "stury:lib/ops/write"
 import "stury:testkit"
 import "stury:formats/toml"
 
@@ -321,37 +322,24 @@ direct_marshal_zero_temp_allocs_and_oom :: proc(t: ^testing.T) {
 	}
 	testing.expectf(t, temp_track.total_allocation_count == 0, "expected 0 temp_allocator allocs, got %d", temp_track.total_allocation_count)
 
-	// OOM sweep across direct marshal (precompiled plan + one-shot plan, unsorted + sorted).
+	// OOM sweep across direct marshal (precompiled plan + one-shot plan, unsorted + sorted) and failing sink.
 	Sweep_Ctx :: struct {
 		v:      ^Direct_Doc,
 		plan:   ^toml.Plan,
 		sort_k: bool,
 	}
-	run_sweep :: proc(data: rawptr, a: runtime.Allocator) {
+	marshal_cb :: proc(data: rawptr, a: runtime.Allocator) -> ([]u8, write.Error) {
 		s := (^Sweep_Ctx)(data)
-		saved := context.allocator
-		context.allocator = a
-		defer context.allocator = saved
-		out, err := toml.marshal(s.v, .Toml_1_0, {sort_keys = s.sort_k}, s.plan, a)
-		if err == nil {
-			delete(out, a)
-		} else {
-			_ = err.(runtime.Allocator_Error)
-		}
+		return toml.marshal(s.v, .Toml_1_0, {sort_keys = s.sort_k}, s.plan, a)
 	}
 	for sort_k in ([?]bool{false, true}) {
-		sw1 := testkit.sweep_failures(run_sweep, &Sweep_Ctx{&doc_val, &plan, sort_k})
-		testing.expectf(t, sw1.bad == 0 && sw1.refused >= 1, "marshal plan sort=%v OOM sweep: %v", sort_k, sw1)
-		sw2 := testkit.sweep_failures(run_sweep, &Sweep_Ctx{&doc_val, nil, sort_k})
-		testing.expectf(t, sw2.bad == 0 && sw2.refused >= 1, "marshal nil-plan sort=%v OOM sweep: %v", sort_k, sw2)
+		c1 := Sweep_Ctx{&doc_val, &plan, sort_k}
+		testkit.marshal_expect_oom_sweep(t, "toml plan", &c1, marshal_cb)
+		c2 := Sweep_Ctx{&doc_val, nil, sort_k}
+		testkit.marshal_expect_oom_sweep(t, "toml nil-plan", &c2, marshal_cb)
 	}
 
-	// Failing sink returns `io.Error` cleanly without OOB.
-	fail_sink := io.Writer {
-		procedure = proc(data: rawptr, mode: io.Stream_Mode, p: []u8, offset: i64, whence: io.Seek_From) -> (i64, io.Error) {
-			return 0, .EOF
-		},
-	}
+	// Failing sink returns `io.Error.EOF` cleanly without OOB.
 	big_logs := make([]Direct_Log, 200, heap)
 	defer delete(big_logs, heap)
 	for i in 0 ..< len(big_logs) {
@@ -359,9 +347,17 @@ direct_marshal_zero_temp_allocs_and_oom :: proc(t: ^testing.T) {
 	}
 	big_doc := doc_val
 	big_doc.logs = big_logs
-	serr := toml.marshal_to(fail_sink, &big_doc, .Toml_1_0, {}, &plan, heap)
-	io_err, is_io := serr.(io.Error)
-	testing.expectf(t, is_io && io_err == .EOF, "failing sink: %v", serr)
+	bc := Sweep_Ctx{&big_doc, &plan, false}
+	testkit.marshal_expect_oom_and_sink_suite(t, {
+		label          = "toml big",
+		ctx            = &bc,
+		heap_alloc     = heap,
+		marshal_to_fn  = proc(data: rawptr, w: io.Writer, a: runtime.Allocator) -> write.Error {
+			s := (^Sweep_Ctx)(data)
+			return toml.marshal_to(w, s.v, .Toml_1_0, {}, s.plan, a)
+		},
+		check_eof_sink = true,
+	})
 }
 
 @(test)

@@ -138,15 +138,12 @@ parts_build_what_one_thread_builds :: proc(t: ^testing.T) {
 			src := seam_text(spec, 4 + rand.int_max(30), width, o.comment != 0, .Ragged in opts.tolerate || rand.int_max(4) == 0)
 			texts := [?][]u8{src, testkit.mutate(src, DSV_MUTATE_ALPHABET)}
 			for text, i in texts {
-				for threads in threads_of(len(text)) {
-					r := testkit.serial_runner(threads)
-					builds += 1
-					ok, built := agree(t, spec, text, opts, &r, fmt.tprintf("round %d text %d", round, i))
-					valid += int(built)
-					if !ok {
-						log.infof("%q", string(text))
-						return
-					}
+				ok, built, runs := testkit.parallel_threads_matrix(t, dsv.reads(spec), dsv.as(spec), text, opts, threads_of(len(text)), fmt.tprintf("round %d text %d", round, i))
+				builds += runs
+				valid += runs if built else 0
+				if !ok {
+					log.infof("%q", string(text))
+					return
 				}
 			}
 		}
@@ -246,21 +243,11 @@ parts_allocate_on_the_calling_thread :: proc(t: ^testing.T) {
 	pool: host.Pool
 	host.pool_init(&pool, 4)
 	defer host.pool_destroy(&pool)
-	c: testkit.Caller_Only
-	only := testkit.caller_only(&c, context.allocator)
 	for spec in dsv.Spec {
-		src := seam_text(spec, 300, 3, true, false)
-		opts := dsv.Options{format = dsv.Dsv_Options{comment = '#'}, runner = &pool.runner}
-		doc, err := dsv.build(src, spec, opts, only)
-		testing.expectf(t, err == nil && len(doc.nodes) > 300, "%v %v %d", spec, err, len(doc.nodes))
-		dsv.destroy(&doc)
-		for memory in ([]u64{1, 4096, u64(len(src)), u64(len(src)) * 4, u64(len(src)) * 64}) {
-			if ok, _ := agree(t, spec, src, {budget = {memory = memory}}, &pool.runner, "memory"); !ok {
-				return
-			}
+		if !testkit.parallel_expect_caller_only(t, dsv.reads(spec), dsv.as(spec), seam_text(spec, 300, 3, true, false), {format = dsv.Dsv_Options{comment = '#'}}, &pool.runner, 300) {
+			return
 		}
 	}
-	testing.expect_value(t, c.strays, 0)
 	free_all(context.temp_allocator)
 }
 

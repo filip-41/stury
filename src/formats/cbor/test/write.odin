@@ -52,24 +52,23 @@ json_documents_write_as_cbor_that_reads_back :: proc(t: ^testing.T) {
 @(test)
 known_items_are_written_as_the_standard_spells_them :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	Case :: struct {
-		json: string,
-		hex:  []u8,
-	}
-	cases := [?]Case{
-		{`0`, {0x00}},
-		{`[1,-1,23,24,255,256,65535,65536]`, {0x88, 0x01, 0x20, 0x17, 0x18, 0x18, 0x18, 0xFF, 0x19, 0x01, 0x00, 0x19, 0xFF, 0xFF, 0x1A, 0x00, 0x01, 0x00, 0x00}},
-		{`[1.5,1.1,100000.0,0.0]`, {0x84, 0xF9, 0x3E, 0x00, 0xFB, 0x3F, 0xF1, 0x99, 0x99, 0x99, 0x99, 0x99, 0x9A, 0xFA, 0x47, 0xC3, 0x50, 0x00, 0xF9, 0x00, 0x00}},
-		{`{"b":1,"aa":2,"a":3}`, {0xA3, 0x61, 'a', 0x03, 0x61, 'b', 0x01, 0x62, 'a', 'a', 0x02}},
-		{`123456789012345678901234567890`, {0xC2, 0x4D, 0x01, 0x8E, 0xE9, 0x0F, 0xF6, 0xC3, 0x73, 0xE0, 0xEE, 0x4E, 0x3F, 0x0A, 0xD2}},
-		{`-18446744073709551617`, {0xC3, 0x49, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
-	}
-	for c, k in cases {
-		doc, _ := json.build(transmute([]u8)c.json)
+	for c, k in ([?]struct { json, hex: string, spec: cbor.Spec }{
+		{`0`, "00", .Deterministic},
+		{`[1,-1,23,24,255,256,65535,65536]`, "88 01 20 17 1818 18ff 190100 19ffff 1a00010000", .Deterministic},
+		{`[1.5,1.1,100000.0,0.0]`, "84 f93e00 fb3ff199999999999a fa47c35000 f90000", .Deterministic},
+		{`{"b":1,"aa":2,"a":3}`, "a3 6161 03 6162 01 626161 02", .Deterministic},
+		{`123456789012345678901234567890`, "c2 4d 018ee90ff6c373e0ee4e3f0ad2", .Deterministic},
+		{`-18446744073709551617`, "c3 49 010000000000000000", .Deterministic},
+		// v1 compatibility items (`stury --to cbor .`).
+		{`{"a":[1,-1,24,256,65536,4294967296,1.5,1e300],"b":"é","c":[true,false,null]}`, "a3 6161 88 01 20 1818 190100 1a00010000 1b0000000100000000 f93e00 fb7e37e43c8800759c 6162 62c3a9 6163 83f5f4f6", .Cbor},
+		{`[{"a":1,"b":"x,y"},{"a":2.5,"b":"q\"r"},{"a":true,"b":null}]`, "83 a2 6161 01 6162 63782c79 a2 6161 f94100 6162 63712272 a2 6161 f5 6162 f6", .Cbor},
+	}) {
+		doc, err := json.build(transmute([]u8)c.json)
 		defer json.destroy(&doc)
-		item, _, err := cbor.write(&doc, .Deterministic)
+		testing.expect(t, err == nil)
+		item, _, werr := cbor.write(&doc, c.spec)
 		defer delete(item)
-		testing.expectf(t, err == nil && string(item) == string(c.hex), "case %d: %v % x", k, err, item)
+		testing.expectf(t, werr == nil && string(item) == string(testkit.hex(c.hex)), "case %d: %v % x", k, werr, item)
 	}
 }
 
@@ -423,27 +422,6 @@ fixture_items_write_and_read_back :: proc(t: ^testing.T) {
 @(private = "file")
 FIXTURES :: #directory + "../../../../bench/fixtures/"
 
-// The items v1 writes of `{"a":[1,-1,24,256,65536,4294967296,1.5,1e300],"b":"é","c":[true,false,null]}` and of an array
-// of three objects, which `stury --to cbor .` of v1 gives.
-@(test)
-the_items_are_v1s :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	cases := [?]struct {
-		json, hex: string,
-	}{
-		{`{"a":[1,-1,24,256,65536,4294967296,1.5,1e300],"b":"é","c":[true,false,null]}`, "a3 6161 88 01 20 1818 190100 1a00010000 1b0000000100000000 f93e00 fb7e37e43c8800759c 6162 62c3a9 6163 83f5f4f6"},
-		{`[{"a":1,"b":"x,y"},{"a":2.5,"b":"q\"r"},{"a":true,"b":null}]`, "83 a2 6161 01 6162 63782c79 a2 6161 f94100 6162 63712272 a2 6161 f5 6162 f6"},
-	}
-	for c, k in cases {
-		doc, err := json.build(transmute([]u8)c.json)
-		defer json.destroy(&doc)
-		testing.expect(t, err == nil)
-		item, _, werr := cbor.write(&doc)
-		defer delete(item)
-		testing.expectf(t, werr == nil && string(item) == string(testkit.hex(c.hex)), "%d: %v % x", k, werr, item)
-	}
-}
-
 // A write into a sink that takes a few bytes at a time is the item a buffer holds, for any size of piece.
 @(test)
 a_write_in_pieces_is_the_same_item :: proc(t: ^testing.T) {
@@ -708,32 +686,19 @@ negative_zero_encodes_as_float_not_corrupted_bignum :: proc(t: ^testing.T) {
 @(test)
 cbor_write_preserves_raw_byte_string_map_keys :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	// Definite `{ h'0102': 1 }`: non-verbatim `.Preferred` write goes through `write_preorder_plain`.
-	def_src := []u8{0xA1, 0x42, 0x01, 0x02, 0x01}
-	doc, err := cbor.build(def_src, .Cbor)
-	defer cbor.destroy(&doc)
-	testing.expect_value(t, err, nil)
-	out, _, werr := cbor.write(&doc, .Preferred)
-	defer delete(out)
-	testing.expectf(t, werr == nil && string(out) == string(def_src), "def bstr key: err=%v got=% x want=% x", werr, out, def_src)
-
-	// Indefinite byte-string key `{ (_ h'01', h'02'): 1 }` written as `.Preferred` must coalesce raw chunks to `h'0102'`.
-	indef_src := []u8{0xA1, 0x5F, 0x41, 0x01, 0x41, 0x02, 0xFF, 0x01}
-	idoc, ierr := cbor.build(indef_src, .Cbor)
-	defer cbor.destroy(&idoc)
-	testing.expect_value(t, ierr, nil)
-	iout, _, iwerr := cbor.write(&idoc, .Preferred)
-	defer delete(iout)
-	testing.expectf(t, iwerr == nil && string(iout) == string(def_src), "indef bstr key: err=%v got=% x want=% x", iwerr, iout, def_src)
-
-	// Also exercise `write_steps` (`put_scalar`) via a tagged document with a byte-string key: `{ h'0102': 32("x") }`.
-	tagged_src := []u8{0xA1, 0x42, 0x01, 0x02, 0xD8, 0x20, 0x61, 'x'}
-	tdoc, terr := cbor.build(tagged_src, .Cbor)
-	defer cbor.destroy(&tdoc)
-	testing.expect_value(t, terr, nil)
-	tout, _, twerr := cbor.write(&tdoc, .Preferred)
-	defer delete(tout)
-	testing.expectf(t, twerr == nil && string(tout) == string(tagged_src), "tagged bstr key: err=%v got=% x want=% x", twerr, tout, tagged_src)
+	for c in ([?]struct { label: string, src, want: []u8 }{
+		// Definite `{ h'0102': 1 }`, indefinite `{ (_ h'01', h'02'): 1 }`, and tagged `{ h'0102': 32("x") }`.
+		{"def", {0xA1, 0x42, 0x01, 0x02, 0x01}, {0xA1, 0x42, 0x01, 0x02, 0x01}},
+		{"indef", {0xA1, 0x5F, 0x41, 0x01, 0x41, 0x02, 0xFF, 0x01}, {0xA1, 0x42, 0x01, 0x02, 0x01}},
+		{"tagged", {0xA1, 0x42, 0x01, 0x02, 0xD8, 0x20, 0x61, 'x'}, {0xA1, 0x42, 0x01, 0x02, 0xD8, 0x20, 0x61, 'x'}},
+	}) {
+		doc, err := cbor.build(c.src, .Cbor)
+		defer cbor.destroy(&doc)
+		testing.expect_value(t, err, nil)
+		out, _, werr := cbor.write(&doc, .Preferred)
+		defer delete(out)
+		testing.expectf(t, werr == nil && string(out) == string(c.want), "%s bstr key: err=%v got=% x want=% x", c.label, werr, out, c.want)
+	}
 }
 
 // Writing a fact-free `cbor.scan` document containing a folded bignum/decimal under `.Cbor` must still emit its tag.
@@ -760,9 +725,9 @@ scan_without_facts_writes_folded_number_with_tag :: proc(t: ^testing.T) {
 	testing.expectf(t, werr == nil && string(out) == string(want), "scan bignum write: err=%v got=% x want=% x", werr, out, want)
 }
 
-// `write_sorted_plain` handles `nil_allocator` gracefully without crashing when pushing nested object pairs.
+// `write_sorted_plain` handles OOM gracefully without crashing when pushing nested object pairs, and `writer_drop` cleans up.
 @(test)
-sorted_plain_write_oom_safe_under_nil_allocator :: proc(t: ^testing.T) {
+sorted_plain_write_oom_and_writer_drop :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	// Nested object forces `pair_buf` allocation in `write_sorted_plain`.
 	src := []u8{0xA1, 0x61, 'a', 0xA1, 0x61, 'b', 0x01}
@@ -770,32 +735,11 @@ sorted_plain_write_oom_safe_under_nil_allocator :: proc(t: ^testing.T) {
 	defer cbor.destroy(&doc)
 	testing.expect_value(t, err, nil)
 
-	// Custom allocator that grants the initial output buffer (1st alloc) and then returns `(nil, nil)` like `nil_allocator`.
-	Ctx :: struct {
-		backing: runtime.Allocator,
-		granted: int,
-	}
-	fail_after_one :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
-		c := (^Ctx)(data)
-		if mode == .Free || mode == .Free_All {
-			return c.backing.procedure(c.backing.data, mode, size, alignment, old_memory, old_size, loc)
-		}
-		if c.granted > 0 {
-			return nil, nil
-		}
-		c.granted += 1
-		return c.backing.procedure(c.backing.data, mode, size, alignment, old_memory, old_size, loc)
-	}
-	ctx := Ctx{backing = context.allocator}
-	alloc := runtime.Allocator{procedure = fail_after_one, data = &ctx}
-	_, _, werr := cbor.write(&doc, .Deterministic, {}, alloc)
+	fail := testkit.Failing{backing = context.allocator, fail_at = 1, sticky = true}
+	_, _, werr := cbor.write(&doc, .Deterministic, {}, testkit.failing_allocator(&fail))
 	testing.expect_value(t, werr, cbor.Write_Error(runtime.Allocator_Error.Out_Of_Memory))
-}
 
-// Direct coverage of `cbor.writer_drop` mid-stream with zero leaks under tracking allocator.
-@(test)
-writer_drop_aborts_mid_stream_cleanly :: proc(t: ^testing.T) {
-	testkit.deadline(t)
+	// Direct coverage of `cbor.writer_drop` mid-stream and `nil_allocator` rejection in `writer_start`.
 	w: cbor.Writer
 	testing.expect_value(t, cbor.writer_start(&w), nil)
 	testing.expect_value(t, cbor.token(&w, .Object), nil)
@@ -803,7 +747,6 @@ writer_drop_aborts_mid_stream_cleanly :: proc(t: ^testing.T) {
 	testing.expect_value(t, cbor.token(&w, .Key, "k"), nil)
 	cbor.writer_drop(&w)
 	testing.expect_value(t, w.held, 0)
-	// Also test `nil_allocator` rejection in `writer_start`.
 	w2: cbor.Writer
 	testing.expect_value(t, cbor.writer_start(&w2, {}, {}, mem.nil_allocator()), cbor.Write_Error(runtime.Allocator_Error.Out_Of_Memory))
 }

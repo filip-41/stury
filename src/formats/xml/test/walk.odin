@@ -10,107 +10,55 @@ import "stury:testkit"
 import "stury:formats/xml"
 
 @(test)
-a_text_only_element_is_its_text :: proc(t: ^testing.T) {
+walk_tokens_and_controls :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	got, hi, err := tokens_of("<a>hi</a>")
-	testing.expect_value(t, err, nil)
-	testing.expect_value(t, hi, 9)
-	testing.expect_value(t, got, "Object Key:a String:hi End")
-}
-
-@(test)
-an_empty_element_is_null :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	got, _, _ := tokens_of("<a/>")
-	testing.expect_value(t, got, "Object Key:a Null End")
-	got, _, _ = tokens_of("<a></a>")
-	testing.expect_value(t, got, "Object Key:a Null End")
-}
-
-@(test)
-attributes_are_facts_after_the_key :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	got, _, _ := tokens_of(`<a x="1" y='2'>t</a>`)
-	testing.expect_value(t, got, `Object Key:a Attribute:x="1" Attribute:y='2' String:t End`)
-}
-
-@(test)
-an_element_with_children_is_an_object :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	got, _, _ := tokens_of("<r><a>1</a><b/></r>")
-	testing.expect_value(t, got, "Object Key:r Object:<r> Key:a String:1 Key:b Null End:</r> End")
-}
-
-@(test)
-text_between_children_is_a_text_member :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	got, _, _ := tokens_of("<r>x<a/>y</r>")
-	testing.expect_value(t, got, "Object Key:r Object:<r> Key String:x Key:a Null Key String:y End:</r> End")
-}
-
-@(test)
-whitespace_between_children_is_not_text :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	got, _, _ := tokens_of("<r>\n  <a/>\n  <b/>\n</r>")
-	testing.expect_value(t, got, "Object Key:r Object:<r> Key:a Null Key:b Null End:</r> End")
-}
-
-@(test)
-references_and_cdata_mark_the_run_for_decoding :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	got, _, _ := tokens_of("<a>x&amp;y</a>")
-	testing.expect_value(t, got, "Object Key:a String*:x&amp;y End")
-	got, _, _ = tokens_of("<a><![CDATA[<b>]]></a>")
-	testing.expect_value(t, got, "Object Key:a String*:<![CDATA[<b>]]> End")
-	got, _, _ = tokens_of("<a>x\r\ny</a>")
-	testing.expect_value(t, got, "Object Key:a String*:x\r\ny End")
-}
-
-@(test)
-comments_follow_the_position_rule :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	got, _, _ := tokens_of("<!--p--><r><!--a--><x/> <!--i-->\n<!--n--><y/>\n<!--f--></r><!--e-->")
-	testing.expect_value(
-		t,
-		got,
-		"Object Comment:<!--p--> Key:r Object:<r> Comment:<!--a--> Key:x Null Inline:<!--i--> Comment:<!--n--> Key:y Null Foot:<!--f--> End:</r> Inline:<!--e--> End",
-	)
-}
-
-// A comment before an element's first child is the child's, one in an element with no child element is the element's
-// foot, and the prolog's comments are the document's up to the last blank line and the root element's past it.
-@(test)
-comments_belong_to_the_first_child_and_the_empty_element :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	got, _, _ := tokens_of("<!--a-->\n\n<!--b-->\n<r><!--c--><x>1</x><e><!--z--></e><t>v<!--w--></t></r>")
-	testing.expect_value(
-		t,
-		got,
-		"Comment:<!--a--> Object Comment:<!--b--> Key:r Object:<r> Comment:<!--c--> Key:x String:1 Key:e Foot:<!--z--> Null:<!--z--> Key:t Foot:<!--w--> String*:v<!--w--> End:</r> End",
-	)
-}
-
-@(test)
-the_declaration_instructions_and_the_doctype_stand_before_the_document :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	got, _, _ := tokens_of(`<?xml version="1.0"?><?pi data?><!DOCTYPE r SYSTEM "r.dtd"><r/>`)
-	testing.expect_value(t, got, "Directive:<?xml version=\"1.0\"?> Instruction:<?pi data?> Doctype:<!DOCTYPE r SYSTEM \"r.dtd\"> Object Key:r Null End")
-}
-
-// A hook skips a container, not a key, so the skip is answered at the object of the member it names.
-@(test)
-a_skip_hides_the_value_and_its_end :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	got, _, err := tokens_of("<r><a><b>1</b></a><c>2</c></r>", skip = "a")
-	testing.expect_value(t, err, nil)
-	testing.expect_value(t, got, "Object Key:r Object:<r> Key:a Object:<a> End:</a> Key:c String:2 End:</r> End")
-}
-
-@(test)
-a_stop_ends_the_walk_with_no_fault :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	_, _, err := tokens_of("<r><a>1</a>", stop = 3)
-	testing.expect_value(t, err, nil)
+	Token_Case :: struct {
+		text, want: string,
+		want_hi:    u64,
+		skip:       string,
+		stop:       int,
+	}
+	for c in ([?]Token_Case{
+		{"<a>hi</a>", "Object Key:a String:hi End", 9, "", 0},
+		{"<a/>", "Object Key:a Null End", 0, "", 0},
+		{"<a></a>", "Object Key:a Null End", 0, "", 0},
+		{`<a x="1" y='2'>t</a>`, `Object Key:a Attribute:x="1" Attribute:y='2' String:t End`, 0, "", 0},
+		{"<r><a>1</a><b/></r>", "Object Key:r Object:<r> Key:a String:1 Key:b Null End:</r> End", 0, "", 0},
+		{"<r>x<a/>y</r>", "Object Key:r Object:<r> Key String:x Key:a Null Key String:y End:</r> End", 0, "", 0},
+		{"<r>\n  <a/>\n  <b/>\n</r>", "Object Key:r Object:<r> Key:a Null Key:b Null End:</r> End", 0, "", 0},
+		{"<a>x&amp;y</a>", "Object Key:a String*:x&amp;y End", 0, "", 0},
+		{"<a><![CDATA[<b>]]></a>", "Object Key:a String*:<![CDATA[<b>]]> End", 0, "", 0},
+		{"<a>x\r\ny</a>", "Object Key:a String*:x\r\ny End", 0, "", 0},
+		{
+			"<!--p--><r><!--a--><x/> <!--i-->\n<!--n--><y/>\n<!--f--></r><!--e-->",
+			"Object Comment:<!--p--> Key:r Object:<r> Comment:<!--a--> Key:x Null Inline:<!--i--> Comment:<!--n--> Key:y Null Foot:<!--f--> End:</r> Inline:<!--e--> End",
+			0, "", 0,
+		},
+		// A comment before an element's first child is the child's, one in an element with no child element is the element's
+		// foot, and the prolog's comments are the document's up to the last blank line and the root element's past it.
+		{
+			"<!--a-->\n\n<!--b-->\n<r><!--c--><x>1</x><e><!--z--></e><t>v<!--w--></t></r>",
+			"Comment:<!--a--> Object Comment:<!--b--> Key:r Object:<r> Comment:<!--c--> Key:x String:1 Key:e Foot:<!--z--> Null:<!--z--> Key:t Foot:<!--w--> String*:v<!--w--> End:</r> End",
+			0, "", 0,
+		},
+		{
+			`<?xml version="1.0"?><?pi data?><!DOCTYPE r SYSTEM "r.dtd"><r/>`,
+			`Directive:<?xml version="1.0"?> Instruction:<?pi data?> Doctype:<!DOCTYPE r SYSTEM "r.dtd"> Object Key:r Null End`,
+			0, "", 0,
+		},
+		// A hook skips a container, not a key, so the skip is answered at the object of the member it names.
+		{"<r><a><b>1</b></a><c>2</c></r>", "Object Key:r Object:<r> Key:a Object:<a> End:</a> Key:c String:2 End:</r> End", 0, "a", 0},
+		{"<r><a>1</a>", "", 0, "", 3},
+	}) {
+		got, hi, err := tokens_of(c.text, skip = c.skip, stop = c.stop)
+		testing.expect_value(t, err, nil)
+		if c.want_hi != 0 {
+			testing.expect_value(t, hi, c.want_hi)
+		}
+		if c.stop == 0 {
+			testing.expect_value(t, got, c.want)
+		}
+	}
 }
 
 @(test)
@@ -138,45 +86,39 @@ well_formed_texts_are_accepted :: proc(t: ^testing.T) {
 @(test)
 ill_formed_texts_are_refused_at_their_byte :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	Case :: struct {
-		text:  string,
-		fault: string,
-	}
-	for c in ([]Case {
-			{"", "truncated@0"},
-			{"   ", "truncated@3"},
-			{"<a>", "truncated@3"},
-			{"<a", "truncated@2"},
-			{"<a></b>", "mismatched_tag@5"},
-			{"<a></ab>", "mismatched_tag@6"},
-			{"<a/><b/>", "junk_after_root@4"},
-			{"<a/>x", "junk_after_root@4"},
-			{"x<a/>", "prolog@0"},
-			{"<a b='1' b='2'/>", "duplicate_attribute@9"},
-			{"<a b=1/>", "quote@5"},
-			{"<a b/>", "equals@4"},
-			{"<a b='<'/>", "attribute_lt@6"},
-			{"<a>]]></a>", "cdata_end@3"},
-			{"<a>&nbsp;</a>", "undeclared_entity@3"},
-			{"<a>&#0;</a>", "char_reference@3"},
-			{"<a>&#xD800;</a>", "char_reference@3"},
-			{"<a>& </a>", "reference@3"},
-			{"<a>\x01</a>", "control_char@3"},
-			{"<a>\xff</a>", "invalid_utf8@3"},
-			{"<a>\xef\xbf\xbe</a>", "non_char@3"},
-			{"<a><!-- -- --></a>", "comment_dashes@8"},
-			{"<a><!-- a ---></a>", "comment_dashes@10"},
-			{"<a><?xml x?></a>", "reserved_target@5"},
-			{"<a><?1 x?></a>", "instruction@5"},
-			{"<?xml version='2.0'?><a/>", "declaration@5"},
-			{"<?xml version='1.0' encoding='shift_jis'?><a/>", "encoding@19"},
-			{"<a/><?xml version='1.0'?>", "reserved_target@6"},
-			{"<a x='1'y='2'/>", "space@8"},
-			{"<1/>", "name@1"},
-			{"<a><!x></a>", "markup@3"},
-		}) {
-		testing.expect_value(t, refusal(c.text), c.fault)
-	}
+	expect_refusals(t, []Refusal_Case{
+		{"", "truncated@0"},
+		{"   ", "truncated@3"},
+		{"<a>", "truncated@3"},
+		{"<a", "truncated@2"},
+		{"<a></b>", "mismatched_tag@5"},
+		{"<a></ab>", "mismatched_tag@6"},
+		{"<a/><b/>", "junk_after_root@4"},
+		{"<a/>x", "junk_after_root@4"},
+		{"x<a/>", "prolog@0"},
+		{"<a b='1' b='2'/>", "duplicate_attribute@9"},
+		{"<a b=1/>", "quote@5"},
+		{"<a b/>", "equals@4"},
+		{"<a b='<'/>", "attribute_lt@6"},
+		{"<a>]]></a>", "cdata_end@3"},
+		{"<a>&nbsp;</a>", "undeclared_entity@3"},
+		{"<a>&#0;</a>", "char_reference@3"},
+		{"<a>&#xD800;</a>", "char_reference@3"},
+		{"<a>& </a>", "reference@3"},
+		{"<a>\x01</a>", "control_char@3"},
+		{"<a>\xff</a>", "invalid_utf8@3"},
+		{"<a>\xef\xbf\xbe</a>", "non_char@3"},
+		{"<a><!-- -- --></a>", "comment_dashes@8"},
+		{"<a><!-- a ---></a>", "comment_dashes@10"},
+		{"<a><?xml x?></a>", "reserved_target@5"},
+		{"<a><?1 x?></a>", "instruction@5"},
+		{"<?xml version='2.0'?><a/>", "declaration@5"},
+		{"<?xml version='1.0' encoding='shift_jis'?><a/>", "encoding@19"},
+		{"<a/><?xml version='1.0'?>", "reserved_target@6"},
+		{"<a x='1'y='2'/>", "space@8"},
+		{"<1/>", "name@1"},
+		{"<a><!x></a>", "markup@3"},
+	})
 }
 
 @(test)
@@ -190,62 +132,43 @@ nesting_past_the_limit_is_refused :: proc(t: ^testing.T) {
 }
 
 @(test)
-a_declared_prefix_is_accepted_wherever_its_scope_reaches :: proc(t: ^testing.T) {
+namespace_declaration_and_expansion_rules :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	for text in ([]string {
-			`<p:a xmlns:p="u"/>`,
-			`<a xmlns:p="u"><p:b p:c="1"/></a>`,
-			`<p:a p:b="1" xmlns:p="u"/>`,
-			`<a xmlns:p="u"><b xmlns:p="v"><p:c/></b><p:d/></a>`,
-			`<a xmlns="u"><b xmlns=""><c/></b></a>`,
-			`<xml:a xml:lang="en"/>`,
-			`<a xmlns:xml="http://www.w3.org/XML/1998/namespace"/>`,
-			`<a xmlns:p="u" xmlns:q="u" p:x="1" y="2"/>`,
-			`<a xmlns:p="u" xmlns:q="v" p:x="1" q:x="2"/>`,
-			`<r><a xmlns:p="u&#32;v"><p:b/></a><a xmlns:p="w"><p:b/></a></r>`,
-		}) {
-		testing.expect_value(t, refusal(text), "")
-	}
-}
-
-@(test)
-a_prefix_with_no_declaration_in_scope_is_refused :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	testing.expect_value(t, refusal(`<p:a/>`), "unbound_prefix@0")
-	testing.expect_value(t, refusal(`<a p:b="1"/>`), "unbound_prefix@0")
-	testing.expect_value(t, refusal(`<a><b xmlns:p="u"/><p:c/></a>`), "unbound_prefix@19")
-	testing.expect_value(t, refusal(`<a xmlns:p="u"><b xmlns:p="v"/><p:c p:d="1" q:e="2"/></a>`), "unbound_prefix@31")
-}
-
-@(test)
-a_name_that_is_no_qualified_name_is_refused :: proc(t: ^testing.T) {
-	testkit.deadline(t)
+	expect_refusals(t, []Refusal_Case{
+		// Declared prefixes in scope.
+		{`<p:a xmlns:p="u"/>`, ""},
+		{`<a xmlns:p="u"><p:b p:c="1"/></a>`, ""},
+		{`<p:a p:b="1" xmlns:p="u"/>`, ""},
+		{`<a xmlns:p="u"><b xmlns:p="v"><p:c/></b><p:d/></a>`, ""},
+		{`<a xmlns="u"><b xmlns=""><c/></b></a>`, ""},
+		{`<xml:a xml:lang="en"/>`, ""},
+		{`<a xmlns:xml="http://www.w3.org/XML/1998/namespace"/>`, ""},
+		{`<a xmlns:p="u" xmlns:q="u" p:x="1" y="2"/>`, ""},
+		{`<a xmlns:p="u" xmlns:q="v" p:x="1" q:x="2"/>`, ""},
+		{`<r><a xmlns:p="u&#32;v"><p:b/></a><a xmlns:p="w"><p:b/></a></r>`, ""},
+		// Unbound prefixes.
+		{`<p:a/>`, "unbound_prefix@0"},
+		{`<a p:b="1"/>`, "unbound_prefix@0"},
+		{`<a><b xmlns:p="u"/><p:c/></a>`, "unbound_prefix@19"},
+		{`<a xmlns:p="u"><b xmlns:p="v"/><p:c p:d="1" q:e="2"/></a>`, "unbound_prefix@31"},
+		// Reserved prefixes, URIs, and QName in PI target.
+		{`<?a:b c?><a/>`, "qualified_name@2"},
+		{`<a xmlns:xmlns="u"/>`, "reserved_prefix@3"},
+		{`<a xmlns:xml="u"/>`, "reserved_prefix@3"},
+		{`<xmlns:a/>`, "reserved_prefix@0"},
+		{`<a xmlns:p="http://www.w3.org/XML/1998/namespace"/>`, "reserved_namespace@3"},
+		{`<a xmlns="http://www.w3.org/2000/xmlns/"/>`, "reserved_namespace@3"},
+		{`<a xmlns:p=""/>`, "empty_binding@3"},
+		// Duplicate expanded attribute names.
+		{`<a xmlns:p="u" xmlns:q="u" p:x="1" q:x="2"/>`, "duplicate_expanded@0"},
+		{`<a xmlns:p="u" p:x="1" p:x="2"/>`, "duplicate_attribute@23"},
+		{`<a xmlns:p="u v" xmlns:q="u&#32;v"><b p:x="1" q:x="2"/></a>`, "duplicate_expanded@35"},
+		{`<a xmlns:p="u v" xmlns:q="u&#9;v"><b p:x="1" q:x="2"/></a>`, ""},
+		{`<!DOCTYPE a [<!ATTLIST a xmlns:q NMTOKEN #IMPLIED>]><a xmlns:p="u" xmlns:q=" u "><b p:x="1" q:x="2"/></a>`, "duplicate_expanded@81"},
+	})
 	for text in ([]string{`<:a/>`, `<a:/>`, `<a:b:c xmlns:a="u"/>`, `<a:1 xmlns:a="u"/>`, `<a xmlns:p="u" p:/>`, `<a xmlns:p:q="u"/>`, `<a xmlns:="u"/>`}) {
 		testing.expect(t, refusal(text) != "", text)
 	}
-	testing.expect_value(t, refusal(`<?a:b c?><a/>`), "qualified_name@2")
-}
-
-@(test)
-the_reserved_prefixes_and_uris_are_kept :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	testing.expect_value(t, refusal(`<a xmlns:xmlns="u"/>`), "reserved_prefix@3")
-	testing.expect_value(t, refusal(`<a xmlns:xml="u"/>`), "reserved_prefix@3")
-	testing.expect_value(t, refusal(`<xmlns:a/>`), "reserved_prefix@0")
-	testing.expect_value(t, refusal(`<a xmlns:p="http://www.w3.org/XML/1998/namespace"/>`), "reserved_namespace@3")
-	testing.expect_value(t, refusal(`<a xmlns="http://www.w3.org/2000/xmlns/"/>`), "reserved_namespace@3")
-	testing.expect_value(t, refusal(`<a xmlns:p=""/>`), "empty_binding@3")
-}
-
-@(test)
-two_attributes_of_one_expanded_name_are_refused :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	testing.expect_value(t, refusal(`<a xmlns:p="u" xmlns:q="u" p:x="1" q:x="2"/>`), "duplicate_expanded@0")
-	testing.expect_value(t, refusal(`<a xmlns:p="u" p:x="1" p:x="2"/>`), "duplicate_attribute@23")
-	testing.expect_value(t, refusal(`<a xmlns:p="u v" xmlns:q="u&#32;v"><b p:x="1" q:x="2"/></a>`), "duplicate_expanded@35")
-	testing.expect_value(t, refusal(`<a xmlns:p="u v" xmlns:q="u&#9;v"><b p:x="1" q:x="2"/></a>`), "")
-	tokenized := `<!DOCTYPE a [<!ATTLIST a xmlns:q NMTOKEN #IMPLIED>]><a xmlns:p="u" xmlns:q=" u "><b p:x="1" q:x="2"/></a>`
-	testing.expect_value(t, refusal(tokenized), "duplicate_expanded@81")
 }
 
 @(test)

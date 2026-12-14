@@ -71,6 +71,7 @@ emit_writer_io :: proc(ew: ^Emit_Writer) -> io.Writer {
 	return io.Writer{procedure = stream_proc, data = ew}
 }
 
+@(private)
 build_doc_val :: proc(
 	h: ^query.Heap,
 	bytes: []u8,
@@ -310,7 +311,7 @@ cli_value_emit :: proc(
 	ex := cw_extra(w)
 	if allow_tabular && cfg.to_tabular {
 		if cfg.watch_dropped_facts != {} {
-			record_dropped_facts(cfg, value_dropped_facts(&w.h, v, cfg.target_facts, sh.o.diff_facts))
+			record_dropped_facts(cfg, value_dropped_facts(&w.h, v, cfg.target_facts, sh.o.facts))
 		}
 		if sh != nil && sh.static_tab_active {
 			return emit_static_tabular_row(w, sh, v, emit)
@@ -361,7 +362,7 @@ cli_value_emit :: proc(
 	}
 	if allow_tabular && cfg.to_render != .None {
 		if cfg.watch_dropped_facts != {} {
-			record_dropped_facts(cfg, value_dropped_facts(&w.h, v, cfg.target_facts, sh.o.diff_facts))
+			record_dropped_facts(cfg, value_dropped_facts(&w.h, v, cfg.target_facts, sh.o.facts))
 		}
 		if ex.rtw == nil {
 			if sh == nil || w != sh.serial_worker || w.alloc.procedure == nil {
@@ -387,7 +388,7 @@ cli_value_emit :: proc(
 	}
 	if allow_tabular && cfg.to_columnar {
 		if cfg.watch_dropped_facts != {} {
-			record_dropped_facts(cfg, value_dropped_facts(&w.h, v, cfg.target_facts, sh.o.diff_facts))
+			record_dropped_facts(cfg, value_dropped_facts(&w.h, v, cfg.target_facts, sh.o.facts))
 		}
 		if ex.cw == nil {
 			if sh == nil || w != sh.serial_worker || w.alloc.procedure == nil {
@@ -421,7 +422,7 @@ cli_value_emit :: proc(
 		ew := Emit_Writer{emit = emit}
 		val_dropped: tape.Facts
 		if e.family == .Yaml && sync.atomic_load(&cfg.docs_emitted) >= 1 {
-			ok, emsg := write_value_as_format(&w.h, v, cfg.to_spec, cfg.write_opts, &w.buf, {}, int(sh.budget.depth), w.alloc, no_doc_bypass = cfg.dedup_all, dropped_out = &val_dropped)
+			ok, emsg := write_value_as_format(&w.h, v, cfg.to_spec, cfg.write_opts, &w.buf, {}, int(sh.budget.depth), w.alloc, no_doc_bypass = cfg.dedup_all, dropped_out = &val_dropped, to_render = cfg.to_render, render_opts = cfg.render_opts)
 			if !ok {
 				if w.h.tainted { delete(emsg, w.alloc); return .Tainted }
 				w.err_msg = emsg
@@ -435,7 +436,7 @@ cli_value_emit :: proc(
 				if _, werr := io.write(emit_writer_io(&ew), w.buf[:]); werr != .None { return .Stopped }
 			}
 		} else {
-			ok, emsg := write_value_as_format(&w.h, v, cfg.to_spec, cfg.write_opts, &w.buf, emit_writer_io(&ew), int(sh.budget.depth), w.alloc, no_doc_bypass = cfg.dedup_all, dropped_out = &val_dropped)
+			ok, emsg := write_value_as_format(&w.h, v, cfg.to_spec, cfg.write_opts, &w.buf, emit_writer_io(&ew), int(sh.budget.depth), w.alloc, no_doc_bypass = cfg.dedup_all, dropped_out = &val_dropped, to_render = cfg.to_render, render_opts = cfg.render_opts)
 			if !ok {
 				if w.h.tainted { delete(emsg, w.alloc); return .Tainted }
 				if ew.stopped { delete(emsg, w.alloc); return .Stopped }
@@ -443,7 +444,7 @@ cli_value_emit :: proc(
 				return .Write_Error
 			}
 		}
-		if val_dropped != {} && (sh.o.diff_facts || query.type_of(v) == .Object || query.type_of(v) == .Array) {
+		if val_dropped != {} && (sh.o.facts || query.type_of(v) == .Object || query.type_of(v) == .Array) {
 			record_dropped_facts(cfg, val_dropped)
 		}
 		if !e.binary && (!ew.wrote_any || ew.last_byte != '\n') {
@@ -463,22 +464,34 @@ cli_value_emit :: proc(
 	if (sh.o.where_mode || sh.each_join_label != "") && allow_tabular {
 		wfile := meta.file_path if meta.file_path != "" else ex.file_name
 		fb_pl: tape.Place
+		fb_sheet := ""
 		if sh.o.where_mode {
 			if sh.lang == .Sql && !w.sql_run.finished && len(w.sql_run.ec.rows) > 0 {
-				if rpl, rok := query.value_place(&w.h, w.sql_run.ec.rows[0]); rok {
+				if ex.sql_sheet_sb.buf.allocator.procedure == nil {
+					ex.sql_sheet_sb.buf.allocator = w.alloc
+				}
+				if rsc, rscok := value_sheet_coord(&w.h, w.sql_run.ec.rows[0], &ex.sql_sheet_sb); rscok {
+					fb_sheet = rsc
+				} else if rpl, rok := query.value_place(&w.h, w.sql_run.ec.rows[0]); rok {
 					fb_pl = rpl
 				}
 			}
-			if !fb_pl.ok {
-				fb_pl = ex.first_rec_place if meta.lo == max(u64) else ex.rec_place
+			if !fb_pl.ok && fb_sheet == "" {
+				if meta.lo == max(u64) {
+					fb_pl = ex.first_rec_place
+					fb_sheet = strings.to_string(ex.first_rec_sheet_sb)
+				} else {
+					fb_pl = ex.rec_place
+					fb_sheet = strings.to_string(ex.rec_sheet_sb)
+				}
 			}
 		}
 		oom: bool
-		prefix, oom = build_provenance_prefix(&w.h, v, sh.o, cfg, sh.each_join_label, wfile, norm_path, fb_pl, ex.rec_index, ex.rec_is_framed, &ex.where_sb, &ex.path_sb, &ex.path_scratch, &sh.where_used_fallback)
+		prefix, oom = build_provenance_prefix(&w.h, v, sh.o, cfg, sh.each_join_label, wfile, norm_path, fb_pl, ex.rec_index, ex.rec_is_framed, &ex.where_sb, &ex.path_sb, &ex.path_scratch, &sh.where_used_fallback, fb_sheet)
 		if oom { return .No_Memory }
 	}
 	if allow_tabular && cfg.watch_dropped_facts != {} {
-		record_dropped_facts(cfg, value_dropped_facts(&w.h, v, cfg.target_facts, sh.o.diff_facts))
+		record_dropped_facts(cfg, value_dropped_facts(&w.h, v, cfg.target_facts, sh.o.facts))
 	}
 	st, stopped := render_value_to_emitter(&w.h, v, cfg, prefix, &w.buf, emit, allow_tabular, &w.nul_err, &ex.render_scratch)
 	if stopped {
@@ -561,6 +574,18 @@ cli_worker_prep :: proc(ctx: rawptr, cur_w: ^Query_Worker, doc: ^tape.Document, 
 	ex.hook_ctx.cur_file_index = 0 if ex.has_pipe_line else i64(meta.file_index)
 	if needs_provenance(sh.o) {
 		ex.rec_place = {}
+		if ex.rec_sheet_sb.buf.allocator.procedure == nil {
+			ex.rec_sheet_sb.buf.allocator = cur_w.alloc
+		}
+		strings.builder_reset(&ex.rec_sheet_sb)
+		if sc, scok := doc_node_sheet_coord(doc, tape.ROOT, &ex.rec_sheet_sb); scok {
+			if len(ex.first_rec_sheet_sb.buf) == 0 {
+				if ex.first_rec_sheet_sb.buf.allocator.procedure == nil {
+					ex.first_rec_sheet_sb.buf.allocator = cur_w.alloc
+				}
+				strings.write_string(&ex.first_rec_sheet_sb, sc)
+			}
+		}
 		ex.rec_index = meta.record_index
 		full_src := ex.cur_src
 		if len(full_src) == 0 && sh.serial_worker != nil {

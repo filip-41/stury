@@ -27,6 +27,7 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	dups := srv.o.dups
 	data_node, vars_node, budget_node := tape.NO_NODE, tape.NO_NODE, tape.NO_NODE
 	seen: u32
+	sheet_opts: Serve_Sheet_Opts
 
 	defer {
 		delete(lang_str, alloc)
@@ -35,6 +36,7 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		delete(file_path, alloc)
 		delete(from_str, alloc)
 		delete(to_str, alloc)
+		serve_sheet_opts_destroy(&sheet_opts, alloc)
 	}
 
 	for {
@@ -60,6 +62,10 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		case "key":    bit = 1 << 12
 		case "null_missing_columns": bit = 1 << 13
 		case:
+			if sm, sok := serve_try_parse_sheet_field(&sheet_opts, doc, k, cv, w, id_raw, alloc); sm {
+				if !sok { return }
+				continue
+			}
 			msg := fmt.aprintf("unknown field %q", k, allocator = alloc)
 			defer delete(msg, alloc)
 			serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
@@ -148,49 +154,25 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		serve_write_error(w, id_raw, "INVALID_REQUEST", `"null_missing_columns" only applies to lang "sql"`, alloc = alloc)
 		return
 	}
+	if has_key && (seen & (1 << 13)) != 0 {
+		serve_write_error(w, id_raw, "INVALID_REQUEST", `"null_missing_columns" cannot be combined with "key"`, alloc = alloc)
+		return
+	}
 
 	eff_budget, bok := serve_resolve_budget(srv, doc, has_budget, budget_node, w, id_raw, alloc)
 	if !bok { return }
 
-	from_spec := engine.spec_of_id(.Json)
-	from_framing := engine.Framing.Single
-	if has_from {
-		sp, fr, ok := parse_format(from_str)
-		if !ok {
-			msg := fmt.aprintf("unsupported input format %q", from_str, allocator = alloc)
-			defer delete(msg, alloc)
-			serve_write_error(w, id_raw, "UNSUPPORTED_FORMAT", msg, alloc = alloc)
-			return
-		}
-		from_spec, from_framing = sp, fr
-	}
-	from_spec, from_framing = serve_infer_from_file(has_file, file_path, has_from, from_spec, from_framing)
+	from_spec, from_framing, from_ok := serve_resolve_from_spec(has_from, from_str, has_file, file_path, true, "query", w, id_raw, alloc)
+	if !from_ok { return }
 
 	to_spec := engine.spec_of_id(.Json)
 	to_framing := engine.Framing.Single
 	to_render := Output_Render.None
 	to_is_json := true
 	if has_to {
-		if rk, is_r := parse_output_render(to_str); is_r {
-			to_spec, to_framing, to_render, to_is_json = nil, .Single, rk, false
-		} else {
-			sp, fr, ok := parse_format(to_str)
-			if !ok {
-				msg := fmt.aprintf("unsupported output format %q", to_str, allocator = alloc)
-				defer delete(msg, alloc)
-				serve_write_error(w, id_raw, "UNSUPPORTED_FORMAT", msg, alloc = alloc)
-				return
-			}
-			te, _ := engine.entry_of_spec(sp)
-			if te.binary {
-				msg := fmt.aprintf("binary output format %q is not supported over NDJSON", to_str, allocator = alloc)
-				defer delete(msg, alloc)
-				serve_write_error(w, id_raw, "UNSUPPORTED_FORMAT", msg, alloc = alloc)
-				return
-			}
-			to_spec, to_framing = sp, fr
-			to_is_json = te.id == .Json && fr == .Single
-		}
+		to_ok: bool
+		to_spec, to_framing, to_render, to_is_json, to_ok = serve_resolve_to_spec(to_str, w, id_raw, alloc)
+		if !to_ok { return }
 	}
 	if stream && !to_is_json {
 		if to_render != .None {
@@ -366,6 +348,7 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	if eff_budget.memory > 0 {
 		read_opts.scratch = balloc
 	}
+	if !serve_apply_sheet_opts(&sheet_opts, from_spec, &from_framing, &read_opts, w, id_raw, alloc) { return }
 
 	qerr := stury.Query_Error.None
 	halt_code := 0

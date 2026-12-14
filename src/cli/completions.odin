@@ -197,11 +197,18 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"comment",         "",  "Input DSV comment character", .Any, SC_DSV_IN, false, false},
 	{"no-header",       "",  "Treat CSV/TSV/XLSX/ODS input as headerless", .None, SC_DSV_IN, false, false},
 	{"sheet",           "",  "Select worksheet by name or 0-based index (XLSX/ODS)", .Any, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer}, false, false},
+	{"defined-name",    "",  "Select workbook defined name / named range (XLSX/ODS)", .Any, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer}, false, false},
+	{"out-sheet",       "",  "Worksheet name for single-sheet XLSX/ODS output", .Any, {.Root, .Fmt}, false, false},
 	{"all-sheets",      "",  "Read all worksheets as an object (XLSX/ODS)", .None, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer}, false, false},
 	{"header-row",      "",  "1-based worksheet row holding the header (XLSX/ODS)", .Any, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer}, false, false},
 	{"skip-hidden-sheets", "", "Omit hidden/veryHidden sheets on XLSX/ODS reads", .None, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer}, false, false},
 	{"skip-hidden-rows", "", "Omit hidden rows on XLSX/ODS reads", .None, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer}, false, false},
 	{"skip-hidden-cols", "", "Omit hidden columns on XLSX/ODS reads", .None, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer}, false, false},
+	{"fill-merged",     "",  "Fill covered merged cells with top-left value (XLSX/ODS)", .None, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer}, false, false},
+	{"xlsx-freeze-header", "", "Freeze row 1 header pane on XLSX output", .None, {.Root, .Fmt}, false, false},
+	{"xlsx-autofilter", "",  "Add Excel autoFilter covering written table on XLSX output", .None, {.Root, .Fmt}, false, false},
+	{"xlsx-auto-width", "",  "Auto-size column widths on XLSX output", .None, {.Root, .Fmt}, false, false},
+	{"xlsx-shared-strings", "", "Deduplicate strings via xl/sharedStrings.xml on XLSX output", .None, {.Root, .Fmt}, false, false},
 	{"infer",           "",  "Infer scalar types in CSV/TSV/XML/HTML", .None, SC_DSV_IN, false, false},
 	{"ragged",          "",  "Tolerate ragged CSV/TSV rows", .None, SC_DSV_IN, false, false},
 	{"lazy-quotes",     "",  "Tolerate bare quotes in CSV/TSV", .None, SC_DSV_IN, false, false},
@@ -282,34 +289,49 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"help",            "h", "Show help", .None, SC_ALL + {.Config, .Serve}, false, false},
 }
 
-@(private = "file")
-build_format_words :: proc(include_renderers: bool, alloc: runtime.Allocator) -> string {
-	sb := strings.builder_make(0, 256, alloc)
-	seen := make(map[string]bool, 64, alloc)
-	defer delete(seen)
-	add_word :: proc(sb: ^strings.Builder, seen: ^map[string]bool, w: string) {
-		if w in seen^ { return }
-		seen^[w] = true
-		if strings.builder_len(sb^) > 0 { strings.write_byte(sb, ' ') }
-		strings.write_string(sb, w)
+// Collects deduplicated format (and optional renderer) names into `out`, returning the count written.
+@(private)
+collect_format_names :: proc "contextless" (out: []string, include_renderers: bool) -> int {
+	n := 0
+	add :: proc "contextless" (buf: []string, n: ^int, w: string) {
+		for k in 0 ..< n^ {
+			if buf[k] == w { return }
+		}
+		if n^ < len(buf) {
+			buf[n^] = w
+			n^ += 1
+		}
 	}
 	for id in engine.Format_Id {
 		e, ok := engine.entry_of_id(id)
 		if !ok || e.name == "" { continue }
-		add_word(&sb, &seen, e.name)
-		for a in e.aliases { add_word(&sb, &seen, a) }
+		add(out, &n, e.name)
+		for a in e.aliases { add(out, &n, a) }
 		if id == .Json {
-			add_word(&sb, &seen, "ndjson")
-			add_word(&sb, &seen, "jsonl")
-			add_word(&sb, &seen, "jsonseq")
+			add(out, &n, "ndjson")
+			add(out, &n, "jsonl")
+			add(out, &n, "json-seq")
+			add(out, &n, "jsonseq")
 		} else if id == .Plain {
-			add_word(&sb, &seen, "dsv")
+			add(out, &n, "dsv")
 		}
 	}
 	if include_renderers {
-		add_word(&sb, &seen, "table")
-		add_word(&sb, &seen, "markdown")
-		add_word(&sb, &seen, "md")
+		add(out, &n, "table")
+		add(out, &n, "markdown")
+		add(out, &n, "md")
+	}
+	return n
+}
+
+@(private = "file")
+build_format_words :: proc(include_renderers: bool, alloc: runtime.Allocator) -> string {
+	names: [128]string = ---
+	n := collect_format_names(names[:], include_renderers)
+	sb := strings.builder_make(0, 256, alloc)
+	for w, i in names[:n] {
+		if i > 0 { strings.write_byte(&sb, ' ') }
+		strings.write_string(&sb, w)
 	}
 	return strings.to_string(sb)
 }
@@ -426,7 +448,7 @@ run_completions :: proc(o: ^Options, stdout_w, stderr_w: io.Writer, alloc: runti
 	}
 
 	osink: Out_Stream
-	out_stream_init(&osink, stdout_w, o.unbuffered, false, rctx_wrote_ptr(rctx))
+	out_stream_init_stdout(&osink, stdout_w, o, rctx)
 	ok := false
 	switch shell {
 	case "bash": ok = write_completions_bash(&osink, dom, alloc)

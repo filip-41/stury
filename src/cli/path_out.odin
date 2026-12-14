@@ -384,6 +384,175 @@ emit_path_only_value :: proc(
 	return false, false
 }
 
+@(private = "file")
+sheet_name_needs_quotes :: proc "contextless" (s: string) -> bool {
+	if len(s) == 0 { return true }
+	for i in 0 ..< len(s) {
+		c := s[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.') {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
+format_sheet_coord :: proc(sh_name: string, row_num: u32, phys_col: int, has_col: bool, sb: ^strings.Builder) -> (string, bool) {
+	strings.builder_reset(sb)
+	if sheet_name_needs_quotes(sh_name) {
+		strings.write_byte(sb, '\'')
+		for i in 0 ..< len(sh_name) {
+			if sh_name[i] == '\'' { strings.write_byte(sb, '\'') }
+			strings.write_byte(sb, sh_name[i])
+		}
+		strings.write_byte(sb, '\'')
+	} else {
+		strings.write_string(sb, sh_name)
+	}
+	if row_num > 0 {
+		strings.write_byte(sb, '!')
+		if has_col && phys_col >= 0 {
+			cbuf: [8]u8
+			strings.write_string(sb, engine.sheet_col_letters(phys_col, cbuf[:]))
+		}
+		fmt.sbprintf(sb, "%d", row_num)
+	}
+	s := strings.to_string(sb^)
+	return s, len(s) > 0
+}
+
+// Resolves a node inside a spreadsheet `tape.Document` (full workbook or streamed single row)
+// to a spreadsheet coordinate such as `Sheet1!B3`, `Sheet1!3`, or `'My Sheet'!A2`.
+@(private)
+doc_node_sheet_coord :: proc(doc: ^tape.Document, at: tape.Node_Index, sb: ^strings.Builder) -> (string, bool) {
+	if doc == nil || doc.ext == nil || len(doc.ext.sheet.meta) == 0 {
+		return "", false
+	}
+	v, ok := tape.sheet_map_view(&doc.ext.sheet)
+	if !ok || len(v.sheets) == 0 || int(at) >= len(doc.nodes) {
+		return "", false
+	}
+
+	resolve_row_cell :: proc(
+		doc: ^tape.Document,
+		v: ^tape.Sheet_Map_View,
+		entry: tape.Sheet_Map_Entry,
+		row_node: tape.Node_Index,
+		row_num: u32,
+		at: tape.Node_Index,
+		sb: ^strings.Builder,
+	) -> (string, bool) {
+		sh_name := string(v.bytes[entry.name_lo:][:entry.name_n])
+		if at == row_node {
+			return format_sheet_coord(sh_name, row_num, -1, false, sb)
+		}
+		// Locate logical column index `ci` inside `row_node`.
+		rk := doc.nodes[row_node].kind
+		ci := -1
+		cur := row_node + 1
+		end := tape.node_after(doc, row_node)
+		if rk == .Object && cur < end && doc.nodes[cur].role == .Key {
+			idx := 0
+			for cur < end {
+				// Inline key token followed by value token.
+				val_n := tape.node_after(doc, cur)
+				if val_n >= end { break }
+				nxt := tape.node_after(doc, val_n)
+				if at >= cur && at < nxt {
+					ci = idx
+					break
+				}
+				cur = nxt
+				idx += 1
+			}
+		} else if rk == .Array || rk == .Object {
+			// `.Array` rows or tabular `.Object` rows (value-only children; keys live in `Tabular_Ext`).
+			idx := 0
+			for cur < end {
+				nxt := tape.node_after(doc, cur)
+				if at >= cur && at < nxt {
+					ci = idx
+					break
+				}
+				cur = nxt
+				idx += 1
+			}
+		}
+		if ci < 0 {
+			return format_sheet_coord(sh_name, row_num, -1, false, sb)
+		}
+		phys_col := int(v.col_map[entry.col_lo + u32(ci)]) if (entry.col_n > 0 && u32(ci) < entry.col_n) else int(entry.col_offset) + ci
+		return format_sheet_coord(sh_name, row_num, phys_col, true, sb)
+	}
+
+	resolve_sheet_arr :: proc(
+		doc: ^tape.Document,
+		v: ^tape.Sheet_Map_View,
+		entry: tape.Sheet_Map_Entry,
+		arr_node: tape.Node_Index,
+		at: tape.Node_Index,
+		sb: ^strings.Builder,
+	) -> (string, bool) {
+		sh_name := string(v.bytes[entry.name_lo:][:entry.name_n])
+		if at == arr_node {
+			return format_sheet_coord(sh_name, 0, -1, false, sb)
+		}
+		cur := arr_node + 1
+		end := tape.node_after(doc, arr_node)
+		ri := u32(0)
+		for cur < end && ri < entry.row_n {
+			nxt := tape.node_after(doc, cur)
+			if at >= cur && at < nxt {
+				return resolve_row_cell(doc, v, entry, cur, v.row_nums[entry.row_lo + ri], at, sb)
+			}
+			cur = nxt
+			ri += 1
+		}
+		return format_sheet_coord(sh_name, 0, -1, false, sb)
+	}
+
+	if .Single_Row in v.flags {
+		entry := v.sheets[0]
+		rnum := v.row_nums[entry.row_lo] if entry.row_n > 0 else u32(0)
+		return resolve_row_cell(doc, &v, entry, tape.ROOT, rnum, at, sb)
+	}
+	if .All_Sheets not_in v.flags {
+		return resolve_sheet_arr(doc, &v, v.sheets[0], tape.ROOT, at, sb)
+	}
+	// `--all-sheets`: `ROOT` is an object `{sheetName: [rows...]}`.
+	if at == tape.ROOT {
+		return "", false
+	}
+	cur := tape.Node_Index(tape.ROOT) + 1
+	end := tape.node_after(doc, tape.ROOT)
+	si := 0
+	for cur < end && si < len(v.sheets) {
+		val_n := tape.node_after(doc, cur)
+		if val_n >= end { break }
+		nxt := tape.node_after(doc, val_n)
+		if at >= cur && at < nxt {
+			if at < val_n {
+				sh_name := string(v.bytes[v.sheets[si].name_lo:][:v.sheets[si].name_n])
+				return format_sheet_coord(sh_name, 0, -1, false, sb)
+			}
+			return resolve_sheet_arr(doc, &v, v.sheets[si], val_n, at, sb)
+		}
+		cur = nxt
+		si += 1
+	}
+	return "", false
+}
+
+@(private)
+value_sheet_coord :: proc(h: ^query.Heap, v: query.Value, sb: ^strings.Builder) -> (string, bool) {
+	_ = h
+	d, at, ok := query.value_origin_doc(v)
+	if !ok || d == nil {
+		return "", false
+	}
+	return doc_node_sheet_coord(d, at, sb)
+}
+
 @(private)
 build_provenance_prefix :: proc(
 	h: ^query.Heap,
@@ -397,13 +566,32 @@ build_provenance_prefix :: proc(
 	prefix_sb, path_sb: ^strings.Builder,
 	path_scratch: ^tape.Node_Path,
 	used_fallback: ^i32 = nil,
+	fb_sheet_coord := "",
 ) -> (prefix: []u8, oom: bool) {
 	strings.builder_reset(prefix_sb)
 	append_each_join_label(prefix_sb, each_join, cfg.color)
 	if o.where_mode {
 		disp_file := "" if (o.each && o.no_filename) else file
-		if pl, pok := query.value_place(h, v); pok {
+		val_coord_sb: strings.Builder
+		val_coord_sb.buf.allocator = h.allocator
+		defer strings.builder_destroy(&val_coord_sb)
+		if coord, cok := value_sheet_coord(h, v, &val_coord_sb); cok {
+			if disp_file != "" {
+				fmt.sbprintf(prefix_sb, "%s:%s: ", disp_file, coord)
+			} else {
+				fmt.sbprintf(prefix_sb, "%s: ", coord)
+			}
+		} else if pl, pok := query.value_place(h, v); pok {
 			where_prefix(prefix_sb, disp_file, pl)
+		} else if fb_sheet_coord != "" {
+			if disp_file != "" {
+				fmt.sbprintf(prefix_sb, "%s:%s: ", disp_file, fb_sheet_coord)
+			} else {
+				fmt.sbprintf(prefix_sb, "%s: ", fb_sheet_coord)
+			}
+			if used_fallback != nil {
+				sync.atomic_store(used_fallback, 1)
+			}
 		} else {
 			where_computed_prefix(prefix_sb, disp_file, fb_pl, rec_index, rec_is_framed)
 			if used_fallback != nil {

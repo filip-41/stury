@@ -42,34 +42,25 @@ arrow_inspect_file_and_stream_flat_and_nested :: proc(t: ^testing.T) {
 			testing.expect_value(t, info.batches[1].num_rows, i64(2))
 
 			testing.expect_value(t, len(info.columns), 6)
-			testing.expect_value(t, info.columns[0].name, "id")
-			testing.expect_value(t, info.columns[0].type_name, "int64")
-			testing.expect_value(t, info.columns[0].nullable, false)
-			testing.expect_value(t, info.columns[0].null_count, i64(0))
-			testing.expect_value(t, info.columns[0].child_count, 0)
-
-			testing.expect_value(t, info.columns[1].name, "name")
-			testing.expect_value(t, info.columns[1].type_name, "utf8")
-			testing.expect_value(t, info.columns[1].nullable, true)
-			testing.expect_value(t, info.columns[1].null_count, i64(1))
-
-			testing.expect_value(t, info.columns[2].name, "score")
-			testing.expect_value(t, info.columns[2].type_name, "float64")
-			testing.expect_value(t, info.columns[2].null_count, i64(1))
-
-			testing.expect_value(t, info.columns[3].name, "ok")
-			testing.expect_value(t, info.columns[3].type_name, "bool")
-			testing.expect_value(t, info.columns[3].null_count, i64(1))
-
-			testing.expect_value(t, info.columns[4].name, "tags")
-			testing.expect_value(t, info.columns[4].type_name, "list<utf8>")
-			testing.expect_value(t, info.columns[4].null_count, i64(1))
-			testing.expect_value(t, info.columns[4].child_count, 1)
-
-			testing.expect_value(t, info.columns[5].name, "meta")
-			testing.expect_value(t, info.columns[5].type_name, "struct<x: int64, y: utf8>")
-			testing.expect_value(t, info.columns[5].null_count, i64(1))
-			testing.expect_value(t, info.columns[5].child_count, 2)
+			for cc, ci in ([?]struct {
+				name, type_name: string,
+				nullable:        bool,
+				nulls:           i64,
+				children:        int,
+			}{
+				{"id", "int64", false, 0, 0},
+				{"name", "utf8", true, 1, 0},
+				{"score", "float64", true, 1, 0},
+				{"ok", "bool", true, 1, 0},
+				{"tags", "list<utf8>", true, 1, 1},
+				{"meta", "struct<x: int64, y: utf8>", true, 1, 2},
+			}) {
+				testing.expect_value(t, info.columns[ci].name, cc.name)
+				testing.expect_value(t, info.columns[ci].type_name, cc.type_name)
+				testing.expect_value(t, info.columns[ci].nullable, cc.nullable)
+				testing.expect_value(t, info.columns[ci].null_count, cc.nulls)
+				testing.expect_value(t, info.columns[ci].child_count, cc.children)
+			}
 		}
 	}
 }

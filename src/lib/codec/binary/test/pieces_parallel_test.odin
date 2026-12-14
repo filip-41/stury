@@ -4,7 +4,6 @@ import "base:intrinsics"
 import "base:runtime"
 import "core:mem"
 import "core:testing"
-import "core:thread"
 import "stury:lib/codec/binary"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
@@ -24,63 +23,8 @@ import testkit "stury:testkit/util"
 //   0x06 <hi:u8> <lo:u8> : Object of `u16_be` pairs
 //   0x07                 : Tag wrapper (1 child item; exercises `FLAG_TAG`)
 
-@(private = "file")
-MAX_MOCK_WORKERS :: 4
-
-@(private = "file")
-Mock_Runner :: struct {
-	threads:  [MAX_MOCK_WORKERS]^thread.Thread,
-	active:   int,
-	starts:   int,
-	finishes: int,
-	task:     proc(arg: rawptr),
-	arg:      rawptr,
-}
-
-@(private = "file")
-mock_runner_entry :: proc(th: ^thread.Thread) {
-	r := (^Mock_Runner)(th.data)
-	r.task(r.arg)
-}
-
-@(private = "file")
-mock_runner_start :: proc(data: rawptr, n: int, task: proc(arg: rawptr), arg: rawptr) {
-	r := (^Mock_Runner)(data)
-	r.starts += 1
-	r.task = task
-	r.arg = arg
-	k := min(n, MAX_MOCK_WORKERS)
-	r.active = k
-	for i in 0 ..< k {
-		th := thread.create(mock_runner_entry)
-		th.data = r
-		r.threads[i] = th
-		thread.start(th)
-	}
-}
-
-@(private = "file")
-mock_runner_finish :: proc(data: rawptr) {
-	r := (^Mock_Runner)(data)
-	for i in 0 ..< r.active {
-		thread.join(r.threads[i])
-		thread.destroy(r.threads[i])
-		r.threads[i] = nil
-	}
-	r.active = 0
-	r.finishes += 1
-}
-
-@(private = "file")
-mock_runner_init :: proc(mr: ^Mock_Runner, threads: int) -> tape.Runner {
-	mr^ = {}
-	return {
-		data    = mr,
-		threads = threads,
-		start   = mock_runner_start,
-		finish  = mock_runner_finish,
-	}
-}
+Mock_Runner      :: mt.Mock_Runner
+mock_runner_init :: mt.mock_runner_init
 
 @(private = "file")
 piece_window_copy :: proc(full: []u8, from, end: u64, buf: ^[dynamic]u8) -> []u8 {

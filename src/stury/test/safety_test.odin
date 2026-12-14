@@ -12,32 +12,6 @@ import "stury:stury"
 import "stury:testkit"
 
 @(private = "file")
-Fail_After_Alloc :: struct {
-	backing: runtime.Allocator,
-	rem:     int,
-}
-
-@(private = "file")
-fail_after_alloc_proc :: proc(
-	allocator_data: rawptr,
-	mode: runtime.Allocator_Mode,
-	size, alignment: int,
-	old_memory: rawptr,
-	old_size: int,
-	location := #caller_location,
-) -> ([]byte, runtime.Allocator_Error) {
-	fa := (^Fail_After_Alloc)(allocator_data)
-	#partial switch mode {
-	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
-		if fa.rem <= 0 {
-			return nil, .Out_Of_Memory
-		}
-		fa.rem -= 1
-	}
-	return fa.backing.procedure(fa.backing.data, mode, size, alignment, old_memory, old_size, location)
-}
-
-@(private = "file")
 Fail_On_Size_Alloc :: struct {
 	backing:   runtime.Allocator,
 	fail_size: int,
@@ -109,9 +83,8 @@ nil_and_failing_allocator_safety :: proc(t: ^testing.T) {
 		testing.expect(t, derr.kind != .None)
 
 		for limit in 0 ..< 32 {
-			fa := Fail_After_Alloc{backing = context.allocator, rem = limit}
-			falloc := runtime.Allocator{procedure = fail_after_alloc_proc, data = &fa}
-			sc, meta, err := stury.schema_compile_ddl_with_meta(ddl_src, {}, falloc)
+			fa := testkit.Failing{backing = context.allocator, fail_at = limit, sticky = true}
+			sc, meta, err := stury.schema_compile_ddl_with_meta(ddl_src, {}, testkit.failing_allocator(&fa))
 			if err.kind == .None {
 				stury.destroy(sc)
 				stury.destroy(&meta)
@@ -161,10 +134,9 @@ nil_and_failing_allocator_safety :: proc(t: ^testing.T) {
 
 		// Tight failing heap allocator propagates OOM rather than returning partial `$ARGS` / `$JQ_BUILD_CONFIGURATION`.
 		for limit in 0 ..< 24 {
-			fa := Fail_After_Alloc{backing = context.allocator, rem = limit}
-			falloc := runtime.Allocator{procedure = fail_after_alloc_proc, data = &fa}
+			fa := testkit.Failing{backing = context.allocator, fail_at = limit, sticky = true}
 			h: query.Heap
-			query.heap_init(&h, falloc)
+			query.heap_init(&h, testkit.failing_allocator(&fa))
 			globs, gok := stury.session_build_globals(&h, inner, &s, context.allocator)
 			if gok {
 				for g in globs { query.release(&h, g) }

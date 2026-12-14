@@ -105,6 +105,11 @@ sort_sheet_facts :: proc(ps: ^Parsed_Sheet) {
 			return a.row_lo < b.row_lo || (a.row_lo == b.row_lo && a.col_lo < b.col_lo)
 		})
 	}
+	if len(ps.links) > 1 {
+		slice.sort_by(ps.links[:], proc(a, b: Parsed_Link) -> bool {
+			return a.row_num < b.row_num || (a.row_num == b.row_num && a.col < b.col)
+		})
+	}
 }
 
 @(private)
@@ -155,6 +160,21 @@ cell_facts_slab_bytes :: proc "contextless" (ps: ^Parsed_Sheet, row_num, phys_co
 			bytes += u64(ps.merges[lo].ref_n)
 		}
 	}
+	if len(ps.links) > 0 {
+		lo, hi := 0, len(ps.links)
+		for lo < hi {
+			mid := lo + (hi - lo) / 2
+			l := ps.links[mid]
+			if l.row_num < row_num || (l.row_num == row_num && l.col < phys_col) {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo < len(ps.links) && ps.links[lo].row_num == row_num && ps.links[lo].col == phys_col {
+			bytes += u64(ps.links[lo].text_n)
+		}
+	}
 	return bytes
 }
 
@@ -170,7 +190,7 @@ append_cell_facts :: proc(
 	facts: ^[dynamic]tape.Fact,
 	present: ^tape.Facts,
 ) -> runtime.Allocator_Error {
-	if len(ps.formulas) == 0 && len(ps.comments) == 0 && len(ps.merges) == 0 {
+	if len(ps.formulas) == 0 && len(ps.comments) == 0 && len(ps.merges) == 0 && len(ps.links) == 0 {
 		return nil
 	}
 	if len(ps.formulas) > 0 {
@@ -234,6 +254,27 @@ append_cell_facts :: proc(
 				mlo := slab_write_bytes(slab, slab_pos, transmute([]u8)txt)
 				append(facts, tape.Fact{lo = mlo, node = cell_node, n = m.ref_n, kind = .Merge}) or_return
 				present^ += {.Merge}
+			}
+		}
+	}
+	if len(ps.links) > 0 {
+		lo, hi := 0, len(ps.links)
+		for lo < hi {
+			mid := lo + (hi - lo) / 2
+			l := ps.links[mid]
+			if l.row_num < row_num || (l.row_num == row_num && l.col < phys_col) {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo < len(ps.links) && ps.links[lo].row_num == row_num && ps.links[lo].col == phys_col {
+			l := ps.links[lo]
+			if l.text_n > 0 {
+				txt := wb_str(wb, l.text_lo, l.text_n)
+				llo := slab_write_bytes(slab, slab_pos, transmute([]u8)txt)
+				append(facts, tape.Fact{lo = llo, node = cell_node, n = l.text_n, kind = .Link}) or_return
+				present^ += {.Link}
 			}
 		}
 	}
@@ -328,7 +369,7 @@ build_sheet_map_tmp :: proc(
 			ncols := sheet_effective_width(&ps, hdr_idx)
 			if virtual {
 				for ci in 0 ..< ncols {
-					hname := col_index_to_letters(ci, hdr_scratch[:])
+					hname := sheet_virtual_header_text(wb, &ps, ci, hdr_scratch[:])
 					hlo, hn := append_sm_str(&str_bytes, hname) or_return
 					append(&headers, tape.Sheet_Header{lo = hlo, n = hn}) or_return
 				}
@@ -531,15 +572,15 @@ build_single_headed_table :: proc(
 
 	facts_dyn := make([dynamic]tape.Fact, allocator)
 	defer delete(facts_dyn)
-	has_facts := len(ps.formulas) > 0 || len(ps.comments) > 0 || len(ps.merges) > 0
+	has_facts := len(ps.formulas) > 0 || len(ps.comments) > 0 || len(ps.merges) > 0 || len(ps.links) > 0
 
 	slab_pos := u64(0)
 	hdr_scratch: [64]u8
 	if virtual {
 		for ci in 0 ..< ncols {
-			hname := col_index_to_letters(ci, hdr_scratch[:])
+			hname := sheet_virtual_header_text(wb, ps, ci, hdr_scratch[:])
 			lo := slab_write_bytes(owned_src, &slab_pos, transmute([]u8)hname)
-			key_nodes[ci] = {lo = lo, n = u32(len(hname)), kind = .String, role = .Key, spelling = 0}
+			key_nodes[ci] = {lo = lo, n = u32(len(hname)), kind = .String, role = .Key, spelling = string_spelling(wb, hname)}
 		}
 	} else {
 		row0 := ps.rows[hdr_idx]
@@ -700,7 +741,7 @@ emit_sheet_array :: proc(
 	allocator: runtime.Allocator,
 ) -> tape.Error {
 	arr_idx := node_pos^
-	has_facts := len(ps.formulas) > 0 || len(ps.comments) > 0 || len(ps.merges) > 0
+	has_facts := len(ps.formulas) > 0 || len(ps.comments) > 0 || len(ps.merges) > 0 || len(ps.links) > 0
 	if no_header {
 		start := sheet_no_header_start(ps, header_row)
 		nrows := len(ps.rows) - start
@@ -753,9 +794,9 @@ emit_sheet_array :: proc(
 	hdr_scratch: [64]u8
 	if virtual {
 		for ci in 0 ..< ncols {
-			hname := col_index_to_letters(ci, hdr_scratch[:])
+			hname := sheet_virtual_header_text(wb, ps, ci, hdr_scratch[:])
 			lo := slab_write_bytes(slab, slab_pos, transmute([]u8)hname)
-			key_nodes[ci] = {lo = lo, n = u32(len(hname)), kind = .String, role = .Key, spelling = 0}
+			key_nodes[ci] = {lo = lo, n = u32(len(hname)), kind = .String, role = .Key, spelling = string_spelling(wb, hname)}
 		}
 	} else {
 		row0 := ps.rows[hdr_idx]

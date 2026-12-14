@@ -28,6 +28,15 @@ Model_Doc :: struct {
 }
 
 @(private = "file")
+YAML_PARITY_FMT :: testkit.Model_Parity_Format{
+	name        = "yaml",
+	exact_bytes = true,
+	write_doc   = proc(_: rawptr, doc: ^tape.Document, wo: write.Options, a: runtime.Allocator) -> ([]u8, tape.Facts, write.Error) {
+		return yaml.write(doc, .Yaml_1_2, wo, a)
+	},
+}
+
+@(private = "file")
 expect_yaml_dump_parity :: proc(
 	t: ^testing.T,
 	m: ^model.Model($T),
@@ -36,20 +45,16 @@ expect_yaml_dump_parity :: proc(
 	wopts := yaml.Write_Options{},
 	loc := #caller_location,
 ) {
-	fmt_ops := testkit.Model_Parity_Format{
-		name        = "yaml",
-		exact_bytes = true,
-		write_doc   = proc(_: rawptr, doc: ^tape.Document, wo: write.Options, a: runtime.Allocator) -> ([]u8, tape.Facts, write.Error) {
-			return yaml.write(doc, .Yaml_1_2, wo, a)
+	testkit.model_expect_dump_parity(
+		t, YAML_PARITY_FMT, m, v,
+		proc(_: rawptr, m: ^model.Model(T), v: ^T, o: model.Dump_Opts, wo: write.Options, a: runtime.Allocator) -> ([]u8, model.Error) {
+			return yaml.dump(m, v, o, wo, nil, a)
 		},
-	}
-	dump_fn :: proc(_: rawptr, m: ^model.Model(T), v: ^T, o: model.Dump_Opts, wo: write.Options, a: runtime.Allocator) -> ([]u8, model.Error) {
-		return yaml.dump(m, v, o, wo, nil, a)
-	}
-	dump_to_fn :: proc(_: rawptr, w: io.Writer, m: ^model.Model(T), v: ^T, o: model.Dump_Opts, wo: write.Options, a: runtime.Allocator) -> model.Error {
-		return yaml.dump_to(w, m, v, o, wo, nil, a)
-	}
-	testkit.model_expect_dump_parity(t, fmt_ops, m, v, dump_fn, dump_to_fn, opts, wopts, loc)
+		proc(_: rawptr, w: io.Writer, m: ^model.Model(T), v: ^T, o: model.Dump_Opts, wo: write.Options, a: runtime.Allocator) -> model.Error {
+			return yaml.dump_to(w, m, v, o, wo, nil, a)
+		},
+		opts, wopts, loc,
+	)
 }
 
 @(test)
@@ -121,33 +126,47 @@ test_model_dump_spill_and_errors :: proc(t: ^testing.T) {
 	defer delete(out)
 	testing.expect(t, len(out) > 4096)
 
-	// Non-finite float is refused with .Non_Finite.
-	bad := Model_Doc{service = "bad", items = {{name = "x", ratio = math.nan_f64()}}}
-	_, nerr := yaml.dump(&m, &bad, wopts = {indent = 2})
-	me, is_me := nerr.(model.Model_Error)
-	testing.expect(t, is_me && me.kind == .Non_Finite)
-	if is_me {
-		model.error_destroy(me)
-	}
+	// Refuse duplicate keys on streaming load; `.Last` picks the last value.
+	dup_src := transmute([]u8)string("service: a\nservice: b\nnote: ok\ntags: []\nitems: []\nmeta: {}\n")
+	testkit.model_expect_dup_policies(
+		t, &m, dup_src,
+		proc(m: ^model.Model(Model_Doc), src: []u8, out: ^Model_Doc, opts: model.Load_Opts, a: runtime.Allocator) -> model.Error {
+			return yaml.load(m, src, out, opts = opts, allocator = a)
+		},
+		proc(t: ^testing.T, v: ^Model_Doc, loc: runtime.Source_Code_Location) {
+			testing.expect_value(t, v.service, "b", loc = loc)
+		},
+	)
 
-	// Refuse duplicate keys on streaming load.
-	dup_src := transmute([]u8)string("service: a\nservice: b\n")
-	got: Model_Doc
-	derr := yaml.load(&m, dup_src, &got, opts = {dups = .Refuse})
-	testing.expect(t, derr != nil)
-	delete(got.service)
-	if de, ok := derr.(model.Model_Error); ok {
-		model.error_destroy(de)
-	}
-
-	// Bad options are rejected cleanly.
-	_, berr := yaml.dump(&m, &big, wopts = {framing = .Lines})
-	_, is_bad := berr.(yaml.Write_Error)
-	testing.expect(t, is_bad)
-
-	// Under `nil_allocator`, `yaml.dump` returns OOM cleanly without dangling `oom_scratch`.
-	_, oom_err := yaml.dump(&m, &big, wopts = {indent = 2}, allocator = runtime.nil_allocator())
-	testing.expect(t, oom_err != nil)
+	// Non-finite float, invalid args, bad options, failing sink, nil/zero allocators, and OOM sweeps.
+	ok_small := Model_Doc{service = "svc", tags = {"a"}, items = {{name = "x", count = 1, ratio = 1.5, ok = true}}}
+	bad_nan := Model_Doc{service = "bad", items = {{name = "x", ratio = math.nan_f64()}}}
+	testkit.model_expect_load_dump_errors_and_oom(t, testkit.Model_Error_Suite(Model_Doc){
+		name      = "yaml",
+		m         = &m,
+		ok_val    = &ok_small,
+		nan_val   = &bad_nan,
+		bad_wopts = {{framing = .Lines}},
+		load_fn   = proc(m: ^model.Model(Model_Doc), src: []u8, dst: ^Model_Doc, a: runtime.Allocator) -> model.Error {
+			return yaml.load(m, src, dst, allocator = a)
+		},
+		dump_fn = proc(m: ^model.Model(Model_Doc), v: ^Model_Doc, opts: model.Dump_Opts, wopts: write.Options, sink: ^model.Sink, a: runtime.Allocator) -> ([]u8, model.Error) {
+			wo := wopts
+			if wo.framing == .None && wo.indent == 0 {
+				wo = {indent = 2}
+			}
+			return yaml.dump(m, v, opts, wo, sink, a)
+		},
+		dump_to_fn = proc(w: io.Writer, m: ^model.Model(Model_Doc), v: ^Model_Doc, wopts: write.Options) -> model.Error {
+			wo := wopts
+			if wo.framing == .None && wo.indent == 0 {
+				wo = {indent = 2}
+			}
+			return yaml.dump_to(w, m, v, {}, wo)
+		},
+		sweep_load = true,
+		sweep_dump = true,
+	})
 
 	// Shared cycle-depth refusal check.
 	testkit.model_expect_cycle_depth(t, proc(m: ^model.Model(testkit.Model_Cycle), v: ^testkit.Model_Cycle) -> ([]u8, model.Error) {

@@ -114,6 +114,37 @@ unescape_json :: proc "contextless" (raw: []u8, buf: []u8, allow_bmp := true) ->
 	return string(buf[:w]), true
 }
 
+// Formats a `SPELLING_PLACED` synthetic column index as `<prefix><decimal>` in `buf`.
+decode_placed_prefixed :: proc "contextless" (v: u64, prefix: u8, buf: []u8) -> (string, bool) {
+	if len(buf) < 24 {
+		return "", false
+	}
+	buf[0] = prefix
+	n := spell.put_u64(&buf[1], v)
+	return string(buf[:1 + n]), true
+}
+
+// Room callback that reserves 24 bytes for `SPELLING_PLACED` synthetic keys and `int(t.n)` otherwise.
+room_placed :: proc "contextless" (_: []u8, t: tape.Node, _: ^tape.Format_Ext) -> int {
+	if t.spelling & tape.SPELLING_PLACED != 0 {
+		return 24
+	}
+	return int(t.n)
+}
+
+// Parses special floats plus optional leading `+` followed by strict decimal (`spell.number_strict`), else `.Wide`.
+number_signed_special :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number {
+	raw := src[t.lo:][:t.n]
+	if num, ok := parse_special_float(string(raw)); ok {
+		return num
+	}
+	lo := t.lo + 1 if len(raw) > 0 && raw[0] == '+' else t.lo
+	if n, ok := spell.number_strict(src, lo, t.lo + u64(t.n)); ok {
+		return n
+	}
+	return {kind = .Wide}
+}
+
 // Formats a `SPELLING_PLACED` synthetic column index as a right-aligned decimal string in `buf`.
 decode_placed_decimal :: proc "contextless" (v_in: u64, buf: []u8) -> (string, bool) {
 	if len(buf) < 24 {

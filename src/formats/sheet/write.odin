@@ -147,7 +147,7 @@ write_doc_to_out :: proc(
 	dropped_date_tag := false
 	switch spec {
 	case .Xlsx:
-		write_xlsx_zip(out, doc, sheets[:], sopts.no_header, &dropped_date_tag, allocator) or_return
+		write_xlsx_zip(out, doc, sheets[:], sopts.no_header, sopts.flags, &dropped_date_tag, allocator) or_return
 	case .Ods:
 		write_ods_zip(out, doc, sheets[:], sopts.no_header, &dropped_date_tag, allocator) or_return
 	}
@@ -172,8 +172,11 @@ write_doc_to_out :: proc(
 	}
 	// A generic `.Style` present bit (e.g. a text format's quoting style) is not workbook styling;
 	// only spreadsheet cell styles recorded in `Styled_Cells` count as styles this write drops.
-	drop -= {.Style}
-	if .Formulas in doc.flags {
+	// Formulas and cell comments attached as facts are spelled natively by both XLSX and ODS;
+	// if a value-only query pipeline stripped `.Formula` facts while preserving `.Formulas` in
+	// `doc.flags`, report `.Formula` dropped.
+	drop -= {.Style, .Formula, .Comment, .Link}
+	if .Formulas in doc.flags && .Formula not_in doc.present {
 		drop += {.Formula}
 	}
 	if .Merged_Cells in doc.flags {
@@ -186,6 +189,50 @@ write_doc_to_out :: proc(
 		drop += {.Hidden}
 	}
 	return drop, nil
+}
+
+// Extracts optional `.Formula`, `.Comment`, and `.Link` facts attached to `node`.
+// Fast-paths to zero work when the document carries no facts.
+@(private, require_results)
+node_cell_facts :: proc(
+	doc: ^tape.Document,
+	node: tape.Node_Index,
+	f_scratch, c_scratch: ^[dynamic]u8,
+) -> (formula, comment, link: string, has_f, has_c, has_l: bool, err: Write_Error) {
+	_, _ = f_scratch, c_scratch
+	if len(doc.facts) == 0 {
+		return "", "", "", false, false, false, nil
+	}
+	facts := tape.facts_of(doc, node)
+	if len(facts) == 0 {
+		return "", "", "", false, false, false, nil
+	}
+	for f in facts {
+		if (f.kind == .Formula && !has_f) || f.kind == .Comment || (f.kind == .Link && !has_l) {
+			raw := tape.span_bytes(doc, f.lo, f.n)
+			lead := tape.fact_lead(f.spelling)
+			tail := tape.fact_tail(f.spelling)
+			if lead + tail > u64(len(raw)) {
+				continue
+			}
+			s := string(raw[lead:u64(len(raw)) - tail])
+			if len(s) == 0 {
+				continue
+			}
+			if xml_has_illegal_ctrl(s) {
+				return "", "", "", false, false, false, ops_write.Refused{node, .No_Spelling}
+			}
+			switch f.kind {
+			case .Formula: formula, has_f = s, true
+			case .Comment: comment, has_c = s, true
+			case .Link:    link, has_l = s, true
+			case .Comment_Inline, .Comment_Foot, .Tag, .Tag_Number, .Anchor, .Alias,
+			     .Instruction, .Instruction_Foot, .Doctype, .Directive, .Attribute,
+			     .Namespace, .Style, .Name, .Content, .Merge, .Hidden, .Absent, .Template_Syntax:
+			}
+		}
+	}
+	return formula, comment, link, has_f, has_c, has_l, nil
 }
 
 @(private, require_results)

@@ -70,6 +70,7 @@ run_serve_stdio :: proc(
 
 	srv: Serve_State
 	serve_state_init(&srv, o, alloc)
+	srv.ignore_global_stop = has_override
 	defer serve_state_destroy(&srv)
 
 	Stdio_Ctx :: struct {
@@ -79,8 +80,10 @@ run_serve_stdio :: proc(
 		c := (^Stdio_Ctx)(ctx)
 		if c == nil || c.w.procedure == nil { return false }
 		if !write_all_to(c.w, data) { return false }
-		if f, has_f := io.to_flusher(c.w); has_f {
-			if io.flush(f) != .None { return false }
+		if c.w.data != rawptr(os.stdout) && c.w.data != rawptr(os.stderr) {
+			if f, has_f := io.to_flusher(c.w); has_f {
+				if io.flush(f) != .None { return false }
+			}
 		}
 		return true
 	}
@@ -524,15 +527,17 @@ resolve_input_data :: proc(
 	string_is_raw_when_no_from: bool,
 	budget: tape.Budget,
 	read_alloc, err_alloc: runtime.Allocator,
+	data_field := "data",
+	file_field := "file",
 ) -> (
 	raw: []u8,
 	err_code, err_msg: string,
 ) {
 	if has_data && has_file {
-		return nil, "INVALID_REQUEST", strings.clone(`"data" and "file" are mutually exclusive`, err_alloc)
+		return nil, "INVALID_REQUEST", fmt.aprintf("%q and %q are mutually exclusive", data_field, file_field, allocator = err_alloc)
 	}
 	if !has_data && !has_file {
-		return nil, "INVALID_REQUEST", strings.clone(`missing required "data" field`, err_alloc)
+		return nil, "INVALID_REQUEST", fmt.aprintf("missing required %q field", data_field, allocator = err_alloc)
 	}
 	if has_file {
 		fbytes, fcode, fmsg := serve_read_contained_file(srv, file_path, budget, read_alloc, err_alloc)
@@ -564,29 +569,29 @@ resolve_input_data :: proc(
 
 	fe, _ := engine.entry_of_spec(from_spec)
 	if fe.binary {
-		return nil, "UNSUPPORTED_FORMAT", strings.clone(`binary input format requires --allow-files and "file"`, err_alloc)
+		return nil, "UNSUPPORTED_FORMAT", fmt.aprintf("binary input format requires --allow-files and %q", file_field, allocator = err_alloc)
 	}
 	dk := doc.nodes[data_node].kind
 	if dk == .String {
 		if has_from || string_is_raw_when_no_from {
 			s, sok := decode_node_str(doc, data_node, read_alloc)
 			if !sok {
-				return nil, "BUDGET_EXCEEDED" if budget.memory > 0 else "INVALID_REQUEST", strings.clone(`failed to decode "data" string`, err_alloc)
+				return nil, "BUDGET_EXCEEDED" if budget.memory > 0 else "INVALID_REQUEST", fmt.aprintf("failed to decode %q string", data_field, allocator = err_alloc)
 			}
 			return transmute([]u8)s, "", ""
 		}
 		b, bok := encode_node_json(doc, data_node, read_alloc)
 		if !bok {
-			return nil, "BUDGET_EXCEEDED" if budget.memory > 0 else "INTERNAL_ERROR", strings.clone(`failed to encode "data"`, err_alloc)
+			return nil, "BUDGET_EXCEEDED" if budget.memory > 0 else "INTERNAL_ERROR", fmt.aprintf("failed to encode %q", data_field, allocator = err_alloc)
 		}
 		return b, "", ""
 	}
 	if has_from && fe.id != .Json {
-		return nil, "INVALID_REQUEST", fmt.aprintf(`"data" must be a string when "from" is %q`, fe.name, allocator = err_alloc)
+		return nil, "INVALID_REQUEST", fmt.aprintf(`%q must be a string when "from" is %q`, data_field, fe.name, allocator = err_alloc)
 	}
 	b, bok := encode_node_json(doc, data_node, read_alloc)
 	if !bok {
-		return nil, "BUDGET_EXCEEDED" if budget.memory > 0 else "INTERNAL_ERROR", strings.clone(`failed to encode inline "data"`, err_alloc)
+		return nil, "BUDGET_EXCEEDED" if budget.memory > 0 else "INTERNAL_ERROR", fmt.aprintf("failed to encode inline %q", data_field, allocator = err_alloc)
 	}
 	return b, "", ""
 }
@@ -629,8 +634,8 @@ serve_handle_request :: proc(srv: ^Serve_State, line: []u8, w: ^Serve_Writer, re
 
 	// Parse outer NDJSON frame with `.All` so inline `data` preserves duplicate keys if requested.
 	parse_budget := tape.Budget{
-		depth  = max(srv.o.budget.depth, 128) if srv.o.budget.depth > 0 else 0,
-		memory = srv.o.budget.memory,
+		depth  = max(srv.budget.depth, 128) if srv.budget.depth > 0 else 0,
+		memory = srv.budget.memory,
 	}
 	doc, berr := engine.build(line, engine.spec_of_id(.Json), {dups = .All, budget = parse_budget}, alloc)
 	if berr != nil {
@@ -789,8 +794,8 @@ serve_field_dups :: proc(doc: ^tape.Document, cv: tape.Node_Index, w: ^Serve_Wri
 
 @(private)
 serve_resolve_budget :: proc(srv: ^Serve_State, doc: ^tape.Document, has_budget: bool, budget_node: tape.Node_Index, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) -> (tape.Budget, bool) {
-	if !has_budget { return srv.o.budget, true }
-	b, berr := parse_budget_obj(doc, budget_node, srv.o.budget, alloc)
+	if !has_budget { return srv.budget, true }
+	b, berr := parse_budget_obj(doc, budget_node, srv.budget, alloc)
 	if berr != "" {
 		defer delete(berr, alloc)
 		serve_write_error(w, id_raw, "INVALID_REQUEST", berr, alloc = alloc)
@@ -973,7 +978,7 @@ serve_conn_feed_chunk :: proc(slot: ^Serve_Conn_Slot, buf: ^[dynamic]u8, chunk: 
 		} else {
 			clear(buf)
 		}
-		if serve_is_stopped() || sync.atomic_load(&srv.cancel) != 0 {
+		if (!srv.ignore_global_stop && serve_is_stopped()) || sync.atomic_load(&srv.cancel) != 0 {
 			return false
 		}
 	}

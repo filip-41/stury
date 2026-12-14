@@ -9,32 +9,17 @@ cli_xsd_and_dtd_end_to_end :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
 
-	xsd_v1 :: `
-	<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
-		<xs:element name="order">
-			<xs:complexType>
-				<xs:sequence>
-					<xs:element name="id" type="xs:positiveInteger"/>
-					<xs:element name="customer" type="xs:string"/>
-					<xs:element name="item" type="xs:string" minOccurs="1" maxOccurs="unbounded"/>
-				</xs:sequence>
-			</xs:complexType>
-		</xs:element>
-	</xs:schema>`
-
-	xsd_v2 :: `
-	<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
-		<xs:element name="order">
-			<xs:complexType>
-				<xs:sequence>
-					<xs:element name="id" type="xs:positiveInteger"/>
-					<xs:element name="customer" type="xs:string"/>
-					<xs:element name="item" type="xs:string" minOccurs="1" maxOccurs="unbounded"/>
-					<xs:element name="note" type="xs:string" minOccurs="0"/>
-				</xs:sequence>
-			</xs:complexType>
-		</xs:element>
-	</xs:schema>`
+	order_xsd :: proc(extra: string) -> string {
+		return strings.concatenate({
+			`<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="order"><xs:complexType><xs:sequence>` +
+			`<xs:element name="id" type="xs:positiveInteger"/><xs:element name="customer" type="xs:string"/>` +
+			`<xs:element name="item" type="xs:string" minOccurs="1" maxOccurs="unbounded"/>`,
+			extra,
+			`</xs:sequence></xs:complexType></xs:element></xs:schema>`,
+		}, context.temp_allocator)
+	}
+	xsd_v1 := order_xsd("")
+	xsd_v2 := order_xsd(`<xs:element name="note" type="xs:string" minOccurs="0"/>`)
 
 	dtd_v1 :: `
 	<!ELEMENT catalog (title, book+)>

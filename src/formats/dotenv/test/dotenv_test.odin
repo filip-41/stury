@@ -15,6 +15,21 @@ import "stury:lib/schema/rules"
 import "stury:testkit"
 
 @(private = "file")
+dotenv_ops :: proc() -> testkit.Edit_Ops {
+	return {
+		build = proc(_: rawptr, src: []u8, a: mem.Allocator) -> (tape.Document, tape.Error) {
+			return dotenv.build(src, .Dotenv, {}, a)
+		},
+		commit = proc(_: rawptr, ov: ^edit.Overlay, opts: edit.Options, a: mem.Allocator) -> (edit.Commit_Result, edit.Error) {
+			return dotenv.commit(ov, .Dotenv, opts, a)
+		},
+		commit_document = proc(_: rawptr, ov: ^edit.Overlay, opts: edit.Options, a: mem.Allocator) -> (tape.Document, edit.Commit_Result, edit.Error) {
+			return dotenv.commit_document(ov, .Dotenv, opts, a)
+		},
+	}
+}
+
+@(private = "file")
 read_member :: proc(t: ^testing.T, doc: ^dotenv.Document, key: string, loc := #caller_location) -> string {
 	r := dotenv.Reader{doc = doc}
 	node, pres := dotenv.member(r, dotenv.ROOT, key)
@@ -27,6 +42,13 @@ read_member :: proc(t: ^testing.T, doc: ^dotenv.Document, key: string, loc := #c
 	s, ok := dotenv.node_text(doc, node, buf)
 	testing.expect(t, ok, loc = loc)
 	return s
+}
+
+@(private = "file")
+expect_members :: proc(t: ^testing.T, doc: ^dotenv.Document, pairs: [][2]string, loc := #caller_location) {
+	for kv in pairs {
+		testing.expect_value(t, read_member(t, doc, kv[0], loc), kv[1], loc = loc)
+	}
 }
 
 @(test)
@@ -96,35 +118,35 @@ test_build_grammar_quotes_escapes_comments_bom_crlf :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, nil)
 	defer dotenv.destroy(&doc)
 
-	testing.expect_value(t, read_member(t, &doc, "DB_HOST"), "localhost")
-	testing.expect_value(t, read_member(t, &doc, "PORT"), "5432")
-	testing.expect_value(t, read_member(t, &doc, "export"), "literal_export_key")
-	testing.expect_value(t, read_member(t, &doc, "exported"), "literal_exported_key")
-	testing.expect_value(t, read_member(t, &doc, "_PRIVATE"), "secret")
-	testing.expect_value(t, read_member(t, &doc, "app.service-name"), "billing")
-	testing.expect_value(t, read_member(t, &doc, "EMPTY"), "")
-	testing.expect_value(t, read_member(t, &doc, "EMPTY_WITH_COMMENT"), "")
-	testing.expect_value(t, read_member(t, &doc, "COLOR"), "#ff0000")
-	testing.expect_value(t, read_member(t, &doc, "COLOR_CMT"), "#00ff00")
-	testing.expect_value(t, read_member(t, &doc, "DOUBLE"), "line1\nline2\r\t\\\"$\x00\b\f\vA\U0001F600")
-	testing.expect_value(t, read_member(t, &doc, "DOUBLE_ML"), "hello\nworld")
-	testing.expect_value(t, read_member(t, &doc, "SINGLE"), "literal \\n \\t $VAR\nsecond line")
-	testing.expect_value(t, read_member(t, &doc, "BACKTICK"), "say \"hi\" and 'bye'\nnext")
-	testing.expect_value(t, read_member(t, &doc, "BOOL_STR"), "true")
-	testing.expect_value(t, read_member(t, &doc, "NUM_STR"), "8080")
+	expect_members(t, &doc, {
+		{"DB_HOST", "localhost"},
+		{"PORT", "5432"},
+		{"export", "literal_export_key"},
+		{"exported", "literal_exported_key"},
+		{"_PRIVATE", "secret"},
+		{"app.service-name", "billing"},
+		{"EMPTY", ""},
+		{"EMPTY_WITH_COMMENT", ""},
+		{"COLOR", "#ff0000"},
+		{"COLOR_CMT", "#00ff00"},
+		{"DOUBLE", "line1\nline2\r\t\\\"$\x00\b\f\vA\U0001F600"},
+		{"DOUBLE_ML", "hello\nworld"},
+		{"SINGLE", "literal \\n \\t $VAR\nsecond line"},
+		{"BACKTICK", "say \"hi\" and 'bye'\nnext"},
+		{"BOOL_STR", "true"},
+		{"NUM_STR", "8080"},
+	})
 
 	// Verify all values are `.String` and styles are preserved.
 	r := dotenv.Reader{doc = &doc}
-	n_num, _ := dotenv.member(r, dotenv.ROOT, "NUM_STR")
-	testing.expect_value(t, doc.nodes[n_num].kind, dotenv.Kind.String)
-	testing.expect_value(t, dotenv.style(&doc, n_num), dotenv.Style.Plain)
-
-	n_dbl, _ := dotenv.member(r, dotenv.ROOT, "DOUBLE")
-	testing.expect_value(t, dotenv.style(&doc, n_dbl), dotenv.Style.Double)
-	n_sgl, _ := dotenv.member(r, dotenv.ROOT, "SINGLE")
-	testing.expect_value(t, dotenv.style(&doc, n_sgl), dotenv.Style.Single)
-	n_bt, _ := dotenv.member(r, dotenv.ROOT, "BACKTICK")
-	testing.expect_value(t, dotenv.style(&doc, n_bt), dotenv.Style.Literal)
+	for sc in ([?]struct {
+		key:   string,
+		style: dotenv.Style,
+	}{{"NUM_STR", .Plain}, {"DOUBLE", .Double}, {"SINGLE", .Single}, {"BACKTICK", .Literal}}) {
+		n, _ := dotenv.member(r, dotenv.ROOT, sc.key)
+		testing.expect_value(t, doc.nodes[n].kind, dotenv.Kind.String)
+		testing.expect_value(t, dotenv.style(&doc, n), sc.style)
+	}
 
 	// Verify comments (.Comment, .Comment_Inline, .Comment_Foot) were captured.
 	testing.expect(t, .Comment in doc.present)
@@ -256,8 +278,7 @@ test_scan_subset_and_facts :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, nil)
 	defer dotenv.destroy(&doc)
 
-	testing.expect_value(t, read_member(t, &doc, "A"), "1")
-	testing.expect_value(t, read_member(t, &doc, "C"), "3\n4")
+	expect_members(t, &doc, {{"A", "1"}, {"C", "3\n4"}})
 	_, b_pres := dotenv.member(dotenv.Reader{doc = &doc}, dotenv.ROOT, "B")
 	testing.expect_value(t, b_pres, dotenv.Presence.Not_Loaded)
 	testing.expect(t, .Comment in doc.present)
@@ -270,9 +291,7 @@ test_scan_subset_and_facts :: proc(t: ^testing.T) {
 	doc_root, rerr := dotenv.scan(src, &d_root)
 	testing.expect_value(t, rerr, nil)
 	defer dotenv.destroy(&doc_root)
-	testing.expect_value(t, read_member(t, &doc_root, "A"), "1")
-	testing.expect_value(t, read_member(t, &doc_root, "B"), "2")
-	testing.expect_value(t, read_member(t, &doc_root, "C"), "3\n4")
+	expect_members(t, &doc_root, {{"A", "1"}, {"B", "2"}, {"C", "3\n4"}})
 }
 
 @(test)
@@ -392,56 +411,50 @@ test_write_write_to_writer_and_refusals :: proc(t: ^testing.T) {
 test_edit_commit_and_commit_document :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	src := transmute([]u8)string(
-		"# App config\n" +
+	src := "# App config\n" +
 		"export APP_ENV=development # local\n" +
 		"\n" +
 		"SECRET='old_secret'\n" +
 		"DROP_ME=bye\n" +
-		"OLD_NAME=keep_val\n",
-	)
-	doc, berr := dotenv.build(src)
-	testing.expect_value(t, berr, nil)
-	defer dotenv.destroy(&doc)
-
-	ov: dotenv.Overlay
-	testing.expect_value(t, dotenv.edit_init(&ov, &doc), nil)
-	defer dotenv.edit_destroy(&ov)
+		"OLD_NAME=keep_val\n"
 
 	// In-place replace preserving `export ` + inline comment, single-quote preservation, delete, rename, EOF insert.
-	_, e1 := edit.set_path(&ov, {dotenv.Name("APP_ENV")}, edit.val_string("production"))
-	testing.expect_value(t, e1, nil)
-	_, e2 := edit.set_path(&ov, {dotenv.Name("SECRET")}, edit.val_string("new_secret"))
-	testing.expect_value(t, e2, nil)
-	testing.expect_value(t, edit.del_path(&ov, {dotenv.Name("DROP_ME")}), nil)
-	testing.expect_value(t, edit.rename_member(&ov, ov.root, "OLD_NAME", "NEW_NAME"), nil)
-	_, e5 := edit.set_path(&ov, {dotenv.Name("ADDED")}, edit.val_string("hello world"))
-	testing.expect_value(t, e5, nil)
+	mutate :: proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, e1 := edit.set_path(ov, {dotenv.Name("APP_ENV")}, edit.val_string("production"))
+		testing.expect_value(tt, e1, nil)
+		_, e2 := edit.set_path(ov, {dotenv.Name("SECRET")}, edit.val_string("new_secret"))
+		testing.expect_value(tt, e2, nil)
+		testing.expect_value(tt, edit.del_path(ov, {dotenv.Name("DROP_ME")}), nil)
+		testing.expect_value(tt, edit.rename_member(ov, ov.root, "OLD_NAME", "NEW_NAME"), nil)
+		_, e5 := edit.set_path(ov, {dotenv.Name("ADDED")}, edit.val_string("hello world"))
+		testing.expect_value(tt, e5, nil)
+	}
 
-	new_doc, res, cerr := dotenv.commit_document(&ov)
-	testing.expect_value(t, cerr, nil)
+	new_doc, res, ok := testkit.run_edit_doc(t, dotenv_ops(), src, mutate)
+	if !ok {
+		return
+	}
 	defer dotenv.destroy(&new_doc)
 	defer edit.destroy_commit_result(&res)
 
 	got := string(res.bytes)
-	testing.expect(t, strings.contains(got, "# App config\n"))
-	testing.expect(t, strings.contains(got, "export APP_ENV=production # local\n\n"))
-	testing.expect(t, strings.contains(got, "SECRET='new_secret'\n"))
+	for want_sub in ([?]string{
+		"# App config\n",
+		"export APP_ENV=production # local\n\n",
+		"SECRET='new_secret'\n",
+		"NEW_NAME=keep_val\n",
+		"ADDED=hello world\n",
+	}) {
+		testing.expect(t, strings.contains(got, want_sub))
+	}
 	testing.expect(t, !strings.contains(got, "DROP_ME"))
-	testing.expect(t, strings.contains(got, "NEW_NAME=keep_val\n"))
-	testing.expect(t, strings.contains(got, "ADDED=hello world\n"))
-
-	// `commit_document` returns a valid document reflecting every edit.
-	testing.expect_value(t, read_member(t, &new_doc, "APP_ENV"), "production")
-	testing.expect_value(t, read_member(t, &new_doc, "SECRET"), "new_secret")
-	testing.expect_value(t, read_member(t, &new_doc, "NEW_NAME"), "keep_val")
-	testing.expect_value(t, read_member(t, &new_doc, "ADDED"), "hello world")
+	expect_members(t, &new_doc, {{"APP_ENV", "production"}, {"SECRET", "new_secret"}, {"NEW_NAME", "keep_val"}, {"ADDED", "hello world"}})
 
 	// Reflow mode produces clean rewritten dotenv.
-	res_reflow, rerr := dotenv.commit(&ov, .Dotenv, {reflow = true})
-	testing.expect_value(t, rerr, nil)
-	defer edit.destroy_commit_result(&res_reflow)
-	testing.expect_value(t, dotenv.validate(res_reflow.bytes), nil)
+	if res_reflow, rok := testkit.run_edit(t, dotenv_ops(), src, mutate, {reflow = true}); rok {
+		defer edit.destroy_commit_result(&res_reflow)
+		testing.expect_value(t, dotenv.validate(res_reflow.bytes), nil)
+	}
 }
 
 @(test)
@@ -517,21 +530,20 @@ test_schema_check_and_model :: proc(t: ^testing.T) {
 	testing.expect_value(t, cerr.kind, check.Error_Kind.None)
 	defer check.plan_destroy(&plan)
 
-	ok_res := dotenv.check(transmute([]u8)string("HOST=example.com\n"), &plan)
-	defer check.result_destroy(&ok_res)
-	testing.expect(t, ok_res.valid)
-
-	empty_res := dotenv.check(transmute([]u8)string("HOST=\n"), &plan)
-	defer check.result_destroy(&empty_res)
-	testing.expect(t, !empty_res.valid)
-
-	extra_res := dotenv.check(transmute([]u8)string("HOST=ok\nEXTRA=1\n"), &plan)
-	defer check.result_destroy(&extra_res)
-	testing.expect(t, !extra_res.valid)
-
-	dup_res := dotenv.check(transmute([]u8)string("HOST=a\nHOST=b\n"), &plan, .Dotenv, {dups = .Refuse})
-	defer check.result_destroy(&dup_res)
-	testing.expect(t, !dup_res.valid)
+	for cc in ([?]struct {
+		src:   string,
+		opts:  check.Options,
+		valid: bool,
+	}{
+		{"HOST=example.com\n", {}, true},
+		{"HOST=\n", {}, false},
+		{"HOST=ok\nEXTRA=1\n", {}, false},
+		{"HOST=a\nHOST=b\n", {dups = .Refuse}, false},
+	}) {
+		res := dotenv.check(transmute([]u8)cc.src, &plan, .Dotenv, cc.opts)
+		testing.expect_value(t, res.valid, cc.valid)
+		check.result_destroy(&res)
+	}
 
 	// Model `load` / `dump` / `dump_to`.
 	App_Model :: struct {
@@ -600,10 +612,7 @@ test_budgets_and_invalid_utf8 :: proc(t: ^testing.T) {
 	testing.expect_value(t, err_lax, nil)
 	defer dotenv.destroy(&doc_lax)
 	testing.expect(t, .Tolerated in doc_lax.flags)
-	testing.expect_value(t, read_member(t, &doc_lax, "BARE"), "a\uFFFDb")
-	testing.expect_value(t, read_member(t, &doc_lax, "SQ"), "x\uFFFDy")
-	testing.expect_value(t, read_member(t, &doc_lax, "BT"), "p\uFFFDq")
-	testing.expect_value(t, read_member(t, &doc_lax, "DQ"), "m\n\uFFFDz")
+	expect_members(t, &doc_lax, {{"BARE", "a\uFFFDb"}, {"SQ", "x\uFFFDy"}, {"BT", "p\uFFFDq"}, {"DQ", "m\n\uFFFDz"}})
 }
 
 @(test)
@@ -633,9 +642,7 @@ test_wide_5000_keys :: proc(t: ^testing.T) {
 	cnt, _, lerr := dotenv.length(dotenv.Reader{doc = &doc}, dotenv.ROOT, context.allocator)
 	testing.expect_value(t, lerr, nil)
 	testing.expect_value(t, cnt, N)
-	testing.expect_value(t, read_member(t, &doc, "KEY_0000"), "value_0")
-	testing.expect_value(t, read_member(t, &doc, "KEY_2500"), "value_2500")
-	testing.expect_value(t, read_member(t, &doc, "KEY_4999"), "value_4999")
+	expect_members(t, &doc, {{"KEY_0000", "value_0"}, {"KEY_2500", "value_2500"}, {"KEY_4999", "value_4999"}})
 
 	// Find early key with `stop_early`.
 	ans, ferr := dotenv.find(raw, {dotenv.Name("KEY_0010")}, .Dotenv, {stop_early = true}, {dups = .First})
@@ -700,28 +707,16 @@ test_edge_cases_reads_and_edit_details :: proc(t: ^testing.T) {
 	testing.expect_value(t, root_ans.kind, dotenv.Kind.Object)
 
 	// Editing an empty value followed by an inline comment keeps the space before `#`.
-	inline_src := transmute([]u8)string("KEY= # keep me\n")
-	idoc, ierr := dotenv.build(inline_src)
-	testing.expect_value(t, ierr, nil)
-	defer dotenv.destroy(&idoc)
-	iov: dotenv.Overlay
-	testing.expect_value(t, dotenv.edit_init(&iov, &idoc), nil)
-	defer dotenv.edit_destroy(&iov)
-	_, e_set := edit.set_path(&iov, {dotenv.Name("KEY")}, edit.val_string("filled"))
-	testing.expect_value(t, e_set, nil)
-	ires, icerr := dotenv.commit(&iov)
-	testing.expect_value(t, icerr, nil)
-	defer edit.destroy_commit_result(&ires)
-	testing.expect_value(t, string(ires.bytes), "KEY=filled # keep me\n")
+	testkit.expect_edit(t, dotenv_ops(), "KEY= # keep me\n", "KEY=filled # keep me\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, e := edit.set_path(ov, {dotenv.Name("KEY")}, edit.val_string("filled"))
+		testing.expect_value(tt, e, nil)
+	})
 
-	// Refusal of invalid key rename and nested array value in edit.
-	iov2: dotenv.Overlay
-	testing.expect_value(t, dotenv.edit_init(&iov2, &idoc), nil)
-	defer dotenv.edit_destroy(&iov2)
-	_, e_arr := edit.set_path(&iov2, {dotenv.Name("KEY")}, edit.val_array())
-	testing.expect_value(t, e_arr, nil)
-	_, arr_cerr := dotenv.commit(&iov2)
-	testing.expect(t, arr_cerr != nil)
+	// Refusal of nested array value in edit.
+	testkit.expect_edit_refusal(t, dotenv_ops(), "KEY= # keep me\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, e := edit.set_path(ov, {dotenv.Name("KEY")}, edit.val_array())
+		testing.expect_value(tt, e, nil)
+	}, .Format_Impossible)
 
 	// Sub-object write (`opts.node != ROOT`) from a nested JSON document.
 	jdoc, jerr := json.build(transmute([]u8)string(`{"env":{"FOO":"bar","NUM":7}}`))
@@ -767,27 +762,17 @@ test_export_as_key_and_hash_del_quoting :: proc(t: ^testing.T) {
 	testing.expect_value(t, read_member(t, &doc_tab, "export"), "2")
 
 	// Editing `KEY = old` to `"#ff0000"` must quote it so it does not turn into empty value + inline comment.
-	edit_src := transmute([]u8)string("KEY = old\nSINGLE='keep'\n")
-	edoc, eerr := dotenv.build(edit_src)
-	testing.expect_value(t, eerr, nil)
-	defer dotenv.destroy(&edoc)
-
-	ov: dotenv.Overlay
-	testing.expect_value(t, dotenv.edit_init(&ov, &edoc), nil)
-	defer dotenv.edit_destroy(&ov)
-	_, s1 := edit.set_path(&ov, {dotenv.Name("KEY")}, edit.val_string("#ff0000"))
-	testing.expect_value(t, s1, nil)
-	_, s2 := edit.set_path(&ov, {dotenv.Name("SINGLE")}, edit.val_string("a\x7fb"))
-	testing.expect_value(t, s2, nil)
-
-	ndoc, res, cerr := dotenv.commit_document(&ov)
-	testing.expect_value(t, cerr, nil)
-	defer dotenv.destroy(&ndoc)
-	defer edit.destroy_commit_result(&res)
-
-	testing.expect_value(t, string(res.bytes), "KEY = \"#ff0000\"\nSINGLE=\"a\\u007fb\"\n")
-	testing.expect_value(t, read_member(t, &ndoc, "KEY"), "#ff0000")
-	testing.expect_value(t, read_member(t, &ndoc, "SINGLE"), "a\x7fb")
+	if ndoc, res, ok := testkit.run_edit_doc(t, dotenv_ops(), "KEY = old\nSINGLE='keep'\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, s1 := edit.set_path(ov, {dotenv.Name("KEY")}, edit.val_string("#ff0000"))
+		testing.expect_value(tt, s1, nil)
+		_, s2 := edit.set_path(ov, {dotenv.Name("SINGLE")}, edit.val_string("a\x7fb"))
+		testing.expect_value(tt, s2, nil)
+	}); ok {
+		defer dotenv.destroy(&ndoc)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "KEY = \"#ff0000\"\nSINGLE=\"a\\u007fb\"\n")
+		expect_members(t, &ndoc, {{"KEY", "#ff0000"}, {"SINGLE", "a\x7fb"}})
+	}
 
 	// Cross-format JSON -> dotenv also quotes leading `#` and escapes `0x7F` (DEL).
 	jdoc, jerr := json.build(transmute([]u8)string(`{"COLOR":"#ff0000","DEL":"x\u007fy"}`))
@@ -802,68 +787,43 @@ test_export_as_key_and_hash_del_quoting :: proc(t: ^testing.T) {
 @(test)
 test_edit_positional_insert_facts_and_raw_hardening :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	ops := dotenv_ops()
+	src := "A=1\nB=2\n"
 
 	// Positional insert at index 0 preserves order via `commit_document`.
-	src := transmute([]u8)string("A=1\nB=2\n")
-	doc, err := dotenv.build(src)
-	testing.expect_value(t, err, nil)
-	defer dotenv.destroy(&doc)
-
-	ov: dotenv.Overlay
-	testing.expect_value(t, dotenv.edit_init(&ov, &doc), nil)
-	defer dotenv.edit_destroy(&ov)
-
-	rh, root_err := edit.ensure_root(&ov)
-	testing.expect_value(t, root_err, nil)
-	ins_h, ierr := edit.insert_member(&ov, rh, 0, "FIRST", edit.val_string("0"))
-	testing.expect_value(t, ierr, nil)
-	testing.expect_value(t, edit.set_fact(&ov, ins_h, .Comment, {"inserted lead"}), nil)
-	testing.expect_value(t, edit.set_fact(&ov, ins_h, .Comment_Inline, {"inserted inline"}), nil)
-
-	ndoc, res, cerr := dotenv.commit_document(&ov)
-	testing.expect_value(t, cerr, nil)
-	defer dotenv.destroy(&ndoc)
-	defer edit.destroy_commit_result(&res)
-
-	got := string(res.bytes)
-	testing.expect_value(t, got, "# inserted lead\nFIRST=0 # inserted inline\nA=1\nB=2\n")
-	testing.expect_value(t, read_member(t, &ndoc, "FIRST"), "0")
-	testing.expect_value(t, read_member(t, &ndoc, "A"), "1")
-	testing.expect_value(t, read_member(t, &ndoc, "B"), "2")
-	testing.expect(t, .Comment in ndoc.present)
-	testing.expect(t, .Comment_Inline in ndoc.present)
+	if ndoc, res, ok := testkit.run_edit_doc(t, ops, src, proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, root_err := edit.ensure_root(ov)
+		testing.expect_value(tt, root_err, nil)
+		ins_h, ierr := edit.insert_member(ov, rh, 0, "FIRST", edit.val_string("0"))
+		testing.expect_value(tt, ierr, nil)
+		testing.expect_value(tt, edit.set_fact(ov, ins_h, .Comment, {"inserted lead"}), nil)
+		testing.expect_value(tt, edit.set_fact(ov, ins_h, .Comment_Inline, {"inserted inline"}), nil)
+	}); ok {
+		defer dotenv.destroy(&ndoc)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "# inserted lead\nFIRST=0 # inserted inline\nA=1\nB=2\n")
+		expect_members(t, &ndoc, {{"FIRST", "0"}, {"A", "1"}, {"B", "2"}})
+		testing.expect(t, .Comment in ndoc.present && .Comment_Inline in ndoc.present)
+	}
 
 	// `set_raw` refuses comment, newline, leading `#`, and trailing-garbage injections.
-	bad_raws := [?]string{
-		"#injected",
-		" #injected",
-		"val # injected comment",
-		"val\nEVIL=1",
-		"val\n",
-		"val   ",
-		"\"ok\" # injected",
-	}
-	for br in bad_raws {
-		ov_bad: dotenv.Overlay
-		testing.expect_value(t, dotenv.edit_init(&ov_bad, &doc), nil)
-		_, serr := edit.set_path(&ov_bad, {dotenv.Name("A")}, edit.val_raw(br))
-		testing.expect_value(t, serr, nil)
-		_, rerr := dotenv.commit(&ov_bad)
-		dotenv.edit_destroy(&ov_bad)
-		testing.expectf(t, rerr != nil, "expected raw value %q to be refused", br)
+	for raw in ([?]string{"#injected", " #injected", "val # injected comment", "val\nEVIL=1", "val\n", "val   ", "\"ok\" # injected"}) {
+		br := raw
+		testkit.expect_edit_refusal(t, ops, src, &br, proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document, p: rawptr) {
+			_, serr := edit.set_path(ov, {dotenv.Name("A")}, edit.val_raw((^string)(p)^))
+			testing.expect_value(tt, serr, nil)
+		}, .Format_Impossible)
 	}
 
 	// Valid raw fragments succeed.
-	ov_ok: dotenv.Overlay
-	testing.expect_value(t, dotenv.edit_init(&ov_ok, &doc), nil)
-	defer dotenv.edit_destroy(&ov_ok)
-	_, sok := edit.set_path(&ov_ok, {dotenv.Name("A")}, edit.val_raw(`"quoted\nval"`))
-	testing.expect_value(t, sok, nil)
-	ok_doc, ok_res, ok_err := dotenv.commit_document(&ov_ok)
-	testing.expect_value(t, ok_err, nil)
-	defer dotenv.destroy(&ok_doc)
-	defer edit.destroy_commit_result(&ok_res)
-	testing.expect_value(t, read_member(t, &ok_doc, "A"), "quoted\nval")
+	if ok_doc, ok_res, ok := testkit.run_edit_doc(t, ops, src, proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, sok := edit.set_path(ov, {dotenv.Name("A")}, edit.val_raw(`"quoted\nval"`))
+		testing.expect_value(tt, sok, nil)
+	}); ok {
+		defer dotenv.destroy(&ok_doc)
+		defer edit.destroy_commit_result(&ok_res)
+		testing.expect_value(t, read_member(t, &ok_doc, "A"), "quoted\nval")
+	}
 }
 
 @(test)
@@ -1175,26 +1135,21 @@ test_edit_inline_comment_dups_and_cross_format :: proc(t: ^testing.T) {
 
 	// Helper verifying `commit` and `commit_document` agree 100% with fresh `dotenv.build(res.bytes)` and preserve `# comment`.
 	check_edit_case :: proc(t: ^testing.T, base_src: string, val: edit.Edit_Value, want_val: string, loc := #caller_location) {
-		doc, berr := dotenv.build(transmute([]u8)base_src)
-		testing.expect_value(t, berr, nil, loc = loc)
-		defer dotenv.destroy(&doc)
-
-		ov1: dotenv.Overlay
-		testing.expect_value(t, dotenv.edit_init(&ov1, &doc), nil, loc = loc)
-		defer dotenv.edit_destroy(&ov1)
-		_, s1 := edit.set_path(&ov1, {dotenv.Name("KEY")}, val)
-		testing.expect_value(t, s1, nil, loc = loc)
-		res_c, cerr := dotenv.commit(&ov1)
-		testing.expect_value(t, cerr, nil, loc = loc)
+		ops := dotenv_ops()
+		v := val
+		set_key :: proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document, p: rawptr) {
+			_, s := edit.set_path(ov, {dotenv.Name("KEY")}, (^edit.Edit_Value)(p)^)
+			testing.expect_value(tt, s, nil)
+		}
+		res_c, ok1 := testkit.run_edit(t, ops, base_src, &v, set_key, loc = loc)
+		if !ok1 {
+			return
+		}
 		defer edit.destroy_commit_result(&res_c)
-
-		ov2: dotenv.Overlay
-		testing.expect_value(t, dotenv.edit_init(&ov2, &doc), nil, loc = loc)
-		defer dotenv.edit_destroy(&ov2)
-		_, s2 := edit.set_path(&ov2, {dotenv.Name("KEY")}, val)
-		testing.expect_value(t, s2, nil, loc = loc)
-		cdoc, res_cd, cderr := dotenv.commit_document(&ov2)
-		testing.expect_value(t, cderr, nil, loc = loc)
+		cdoc, res_cd, ok2 := testkit.run_edit_doc(t, ops, base_src, &v, set_key, loc = loc)
+		if !ok2 {
+			return
+		}
 		defer dotenv.destroy(&cdoc)
 		defer edit.destroy_commit_result(&res_cd)
 
@@ -1212,8 +1167,7 @@ test_edit_inline_comment_dups_and_cross_format :: proc(t: ^testing.T) {
 		testing.expect_value(t, dotenv.style(&cdoc, nc), dotenv.style(&rebuilt, nr), loc = loc)
 
 		// `# comment` inline comment must be preserved on BOTH `commit_document` and rebuilt doc.
-		c_facts := dotenv.facts_of(&cdoc, nc)
-		r_facts := dotenv.facts_of(&rebuilt, nr)
+		c_facts, r_facts := dotenv.facts_of(&cdoc, nc), dotenv.facts_of(&rebuilt, nr)
 		testing.expect_value(t, len(c_facts), 1, loc = loc)
 		testing.expect_value(t, len(r_facts), 1, loc = loc)
 		if len(c_facts) == 1 && len(r_facts) == 1 {
@@ -1225,73 +1179,70 @@ test_edit_inline_comment_dups_and_cross_format :: proc(t: ^testing.T) {
 	}
 
 	// `KEY="old"# comment\n` edited to 42, "", null, and "it's", plus `KEY='old'# comment\n` edited to "it's" (falls back to bare).
-	check_edit_case(t, "KEY=\"old\"# comment\n", edit.val_int(42), "42")
-	check_edit_case(t, "KEY=\"old\"# comment\n", edit.val_string(""), "")
-	check_edit_case(t, "KEY=\"old\"# comment\n", edit.val_null(), "")
-	check_edit_case(t, "KEY=\"old\"# comment\n", edit.val_string("it's"), "it's")
-	check_edit_case(t, "KEY='old'# comment\n", edit.val_string("it's"), "it's")
+	for ec in ([?]struct {
+		src:  string,
+		val:  edit.Edit_Value,
+		want: string,
+	}{
+		{"KEY=\"old\"# comment\n", edit.val_int(42), "42"},
+		{"KEY=\"old\"# comment\n", edit.val_string(""), ""},
+		{"KEY=\"old\"# comment\n", edit.val_null(), ""},
+		{"KEY=\"old\"# comment\n", edit.val_string("it's"), "it's"},
+		{"KEY='old'# comment\n", edit.val_string("it's"), "it's"},
+	}) {
+		check_edit_case(t, ec.src, ec.val, ec.want)
+	}
+
+	ops := dotenv_ops()
+	dup_src := "A=1\nB=2\nA=3\n"
 
 	// Deleting a duplicate key in `A=1\nB=2\nA=3\n` must NOT resurrect `A=1` and must preserve `B=2`.
-	dup_src := transmute([]u8)string("A=1\nB=2\nA=3\n")
-	dup_doc, derr := dotenv.build(dup_src)
-	testing.expect_value(t, derr, nil)
-	defer dotenv.destroy(&dup_doc)
-
-	ov_del: dotenv.Overlay
-	testing.expect_value(t, dotenv.edit_init(&ov_del, &dup_doc), nil)
-	defer dotenv.edit_destroy(&ov_del)
-	testing.expect_value(t, edit.del_path(&ov_del, {dotenv.Name("A")}), nil)
-
-	del_doc, del_res, del_err := dotenv.commit_document(&ov_del)
-	testing.expect_value(t, del_err, nil)
-	defer dotenv.destroy(&del_doc)
-	defer edit.destroy_commit_result(&del_res)
-	testing.expect_value(t, string(del_res.bytes), "B=2\n")
-	_, a_del_pres := dotenv.member(dotenv.Reader{doc = &del_doc}, dotenv.ROOT, "A")
-	testing.expect_value(t, a_del_pres, dotenv.Presence.Missing)
-	testing.expect_value(t, read_member(t, &del_doc, "B"), "2")
+	if del_doc, del_res, ok := testkit.run_edit_doc(t, ops, dup_src, proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		testing.expect_value(tt, edit.del_path(ov, {dotenv.Name("A")}), nil)
+	}); ok {
+		defer dotenv.destroy(&del_doc)
+		defer edit.destroy_commit_result(&del_res)
+		testing.expect_value(t, string(del_res.bytes), "B=2\n")
+		_, a_del_pres := dotenv.member(dotenv.Reader{doc = &del_doc}, dotenv.ROOT, "A")
+		testing.expect_value(t, a_del_pres, dotenv.Presence.Missing)
+		testing.expect_value(t, read_member(t, &del_doc, "B"), "2")
+	}
 
 	// Renaming a duplicate key in `A=1\nB=2\nA=3\n` must NOT resurrect `A=1` and must preserve `B=2` and `C=3`.
-	ov_ren: dotenv.Overlay
-	testing.expect_value(t, dotenv.edit_init(&ov_ren, &dup_doc), nil)
-	defer dotenv.edit_destroy(&ov_ren)
-	ren_root, rroot_err := edit.ensure_root(&ov_ren)
-	testing.expect_value(t, rroot_err, nil)
-	testing.expect_value(t, edit.rename_member(&ov_ren, ren_root, "A", "C"), nil)
-
-	ren_c, renc_err := dotenv.commit(&ov_ren)
-	testing.expect_value(t, renc_err, nil)
-	defer edit.destroy_commit_result(&ren_c)
-
-	ren_doc, ren_res, ren_err := dotenv.commit_document(&ov_ren)
-	testing.expect_value(t, ren_err, nil)
-	defer dotenv.destroy(&ren_doc)
-	defer edit.destroy_commit_result(&ren_res)
-	testing.expect_value(t, string(ren_res.bytes), string(ren_c.bytes))
-	_, a_ren_pres := dotenv.member(dotenv.Reader{doc = &ren_doc}, dotenv.ROOT, "A")
-	testing.expect_value(t, a_ren_pres, dotenv.Presence.Missing)
-	testing.expect_value(t, read_member(t, &ren_doc, "B"), "2")
-	testing.expect_value(t, read_member(t, &ren_doc, "C"), "3")
+	ren_mutate :: proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		ren_root, rroot_err := edit.ensure_root(ov)
+		testing.expect_value(tt, rroot_err, nil)
+		testing.expect_value(tt, edit.rename_member(ov, ren_root, "A", "C"), nil)
+	}
+	if ren_c, ok1 := testkit.run_edit(t, ops, dup_src, ren_mutate); ok1 {
+		defer edit.destroy_commit_result(&ren_c)
+		if ren_doc, ren_res, ok2 := testkit.run_edit_doc(t, ops, dup_src, ren_mutate); ok2 {
+			defer dotenv.destroy(&ren_doc)
+			defer edit.destroy_commit_result(&ren_res)
+			testing.expect_value(t, string(ren_res.bytes), string(ren_c.bytes))
+			_, a_ren_pres := dotenv.member(dotenv.Reader{doc = &ren_doc}, dotenv.ROOT, "A")
+			testing.expect_value(t, a_ren_pres, dotenv.Presence.Missing)
+			expect_members(t, &ren_doc, {{"B", "2"}, {"C", "3"}})
+		}
+	}
 
 	// Cross-format `dotenv.commit` on a JSON base document falls back cleanly to valid dotenv (never splices into JSON).
-	jdoc, jerr := json.build(transmute([]u8)string(`{"HOST":"localhost","PORT":8080}`))
-	testing.expect_value(t, jerr, nil)
-	defer json.destroy(&jdoc)
-
-	ov_json: dotenv.Overlay
-	testing.expect_value(t, dotenv.edit_init(&ov_json, &jdoc), nil)
-	defer dotenv.edit_destroy(&ov_json)
-	_, jset_err := edit.set_path(&ov_json, {dotenv.Name("HOST")}, edit.val_string("db.internal"))
-	testing.expect_value(t, jset_err, nil)
-
-	j_cdoc, j_res, j_cerr := dotenv.commit_document(&ov_json)
-	testing.expect_value(t, j_cerr, nil)
-	defer dotenv.destroy(&j_cdoc)
-	defer edit.destroy_commit_result(&j_res)
-	testing.expect_value(t, dotenv.validate(j_res.bytes), nil)
-	testing.expect_value(t, string(j_res.bytes), "HOST=db.internal\nPORT=8080\n")
-	testing.expect_value(t, read_member(t, &j_cdoc, "HOST"), "db.internal")
-	testing.expect_value(t, read_member(t, &j_cdoc, "PORT"), "8080")
+	json_to_dotenv := testkit.Edit_Ops{
+		build = proc(_: rawptr, src: []u8, a: mem.Allocator) -> (tape.Document, tape.Error) {
+			return json.build(src, .Json, {}, a)
+		},
+		commit_document = ops.commit_document,
+	}
+	if j_cdoc, j_res, ok := testkit.run_edit_doc(t, json_to_dotenv, `{"HOST":"localhost","PORT":8080}`, proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, jset_err := edit.set_path(ov, {dotenv.Name("HOST")}, edit.val_string("db.internal"))
+		testing.expect_value(tt, jset_err, nil)
+	}); ok {
+		defer dotenv.destroy(&j_cdoc)
+		defer edit.destroy_commit_result(&j_res)
+		testing.expect_value(t, dotenv.validate(j_res.bytes), nil)
+		testing.expect_value(t, string(j_res.bytes), "HOST=db.internal\nPORT=8080\n")
+		expect_members(t, &j_cdoc, {{"HOST", "db.internal"}, {"PORT", "8080"}})
+	}
 }
 
 @(test)
@@ -1331,22 +1282,28 @@ test_write_fast_slow_parity_and_key_comment_drops :: proc(t: ^testing.T) {
 
 		testing.expect_value(t, string(fast_b), string(slow_b))
 		// Verify control/DEL escaping happened on bare/double and DEL on single/backtick.
-		testing.expect(t, strings.contains(string(fast_b), "A_BARE_TAB=\"x\\ty\"\n"))
-		testing.expect(t, strings.contains(string(fast_b), "C_BARE_DEL=\"x\\u007fy\"\n"))
-		testing.expect(t, strings.contains(string(fast_b), "D_DBL_TAB=\"x\\ty\"\n"))
-		testing.expect(t, strings.contains(string(fast_b), "F_DBL_DEL=\"x\\u007fy\"\n"))
-		testing.expect(t, strings.contains(string(fast_b), "G_SGL_TAB='x\ty'\n"))
-		testing.expect(t, strings.contains(string(fast_b), "H_SGL_DEL=\"x\\u007fy\"\n"))
-		testing.expect(t, strings.contains(string(fast_b), "J_BT_DEL=\"x\\u007fy\"\n"))
+		for sub in ([?]string{
+			"A_BARE_TAB=\"x\\ty\"\n",
+			"C_BARE_DEL=\"x\\u007fy\"\n",
+			"D_DBL_TAB=\"x\\ty\"\n",
+			"F_DBL_DEL=\"x\\u007fy\"\n",
+			"G_SGL_TAB='x\ty'\n",
+			"H_SGL_DEL=\"x\\u007fy\"\n",
+			"J_BT_DEL=\"x\\u007fy\"\n",
+		}) {
+			testing.expect(t, strings.contains(string(fast_b), sub))
+		}
 
 		// Verify round-trip parses back identically.
 		rt, rterr := dotenv.build(fast_b)
 		testing.expect_value(t, rterr, nil)
-		testing.expect_value(t, read_member(t, &rt, "A_BARE_TAB"), "x\ty")
-		testing.expect_value(t, read_member(t, &rt, "C_BARE_DEL"), "x\x7fy")
-		testing.expect_value(t, read_member(t, &rt, "F_DBL_DEL"), "x\x7fy")
-		testing.expect_value(t, read_member(t, &rt, "G_SGL_TAB"), "x\ty")
-		testing.expect_value(t, read_member(t, &rt, "H_SGL_DEL"), "x\x7fy")
+		expect_members(t, &rt, {
+			{"A_BARE_TAB", "x\ty"},
+			{"C_BARE_DEL", "x\x7fy"},
+			{"F_DBL_DEL", "x\x7fy"},
+			{"G_SGL_TAB", "x\ty"},
+			{"H_SGL_DEL", "x\x7fy"},
+		})
 		dotenv.destroy(&rt)
 	}
 
@@ -1397,147 +1354,67 @@ test_write_fast_slow_parity_and_key_comment_drops :: proc(t: ^testing.T) {
 dotenv_bom_root_comment_and_utf8_validation :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
+	ops := dotenv_ops()
 
 	// 1. Root `.Comment` inserts AFTER leading UTF-8 BOM (never before `\xEF\xBB\xBF`).
-	{
-		src := transmute([]u8)string("\xEF\xBB\xBFA=1\nB=2\n")
-		doc, err := dotenv.build(src)
-		testing.expect_value(t, err, nil)
-		defer dotenv.destroy(&doc)
-
-		ov: dotenv.Overlay
-		testing.expect_value(t, dotenv.edit_init(&ov, &doc), nil)
-		defer dotenv.edit_destroy(&ov)
-
-		rh, herr := edit.handle_for_base(&ov, tape.ROOT)
-		testing.expect_value(t, herr, nil)
-		testing.expect_value(t, edit.set_fact(&ov, rh, .Comment, {"header"}), nil)
-		res, cerr := dotenv.commit(&ov)
-		testing.expect_value(t, cerr, nil)
-		defer edit.destroy_commit_result(&res)
-		testing.expect_value(t, string(res.bytes), "\xEF\xBB\xBF# header\nA=1\nB=2\n")
-	}
+	testkit.expect_edit(t, ops, "\xEF\xBB\xBFA=1\nB=2\n", "\xEF\xBB\xBF# header\nA=1\nB=2\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, herr := edit.handle_for_base(ov, tape.ROOT)
+		testing.expect_value(tt, herr, nil)
+		testing.expect_value(tt, edit.set_fact(ov, rh, .Comment, {"header"}), nil)
+	})
 
 	// 2. Invalid UTF-8 in comment text is rejected cleanly with `.Fact_No_Place`.
-	{
-		src := transmute([]u8)string("A=1\n")
-		doc, err := dotenv.build(src)
-		testing.expect_value(t, err, nil)
-		defer dotenv.destroy(&doc)
-
-		ov: dotenv.Overlay
-		testing.expect_value(t, dotenv.edit_init(&ov, &doc), nil)
-		defer dotenv.edit_destroy(&ov)
-
+	testkit.expect_edit_refusal(t, ops, "A=1\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
 		bad := [2]u8{0xFF, 0xFE}
-		rh, herr := edit.handle_for_base(&ov, tape.ROOT)
-		testing.expect_value(t, herr, nil)
-		testing.expect_value(t, edit.set_fact(&ov, rh, .Comment, {string(bad[:])}), nil)
-		_, cerr := dotenv.commit(&ov)
-		ref, rok := cerr.(edit.Refusal)
-		testing.expectf(t, rok && ref.kind == .Fact_No_Place, "expected Fact_No_Place for invalid UTF-8 comment, got %v", cerr)
-	}
+		rh, herr := edit.handle_for_base(ov, tape.ROOT)
+		testing.expect_value(tt, herr, nil)
+		testing.expect_value(tt, edit.set_fact(ov, rh, .Comment, {string(bad[:])}), nil)
+	}, .Format_Impossible, .Fact_No_Place)
 }
 
 @(test)
 test_edit_duplicate_key_value_add_and_delete_preserve_export :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	ops := dotenv_ops()
 	src := "# top\nexport A=1\nA=2\nB=\"x\" # inline\n"
 
-	// A value edit targets the last duplicate and leaves the earlier `export A=1` untouched.
-	{
-		doc, err := dotenv.build(transmute([]u8)src)
-		defer dotenv.destroy(&doc)
-		testing.expect_value(t, err, nil)
-
-		ov: dotenv.Overlay
-		testing.expect_value(t, dotenv.edit_init(&ov, &doc), nil)
-		defer dotenv.edit_destroy(&ov)
-		_, serr := edit.set_path(&ov, {dotenv.Name("A")}, edit.val_int(3))
-		testing.expect_value(t, serr, nil)
-
-		res, cerr := dotenv.commit(&ov)
-		defer edit.destroy_commit_result(&res)
-		testing.expect_value(t, cerr, nil)
-		testing.expect_value(t, string(res.bytes), "# top\nexport A=1\nA=3\nB=\"x\" # inline\n")
+	Edit_Case :: struct {
+		src, want: string,
+		mutate:    testkit.Edit_Mutate_Proc,
 	}
-
-	// Adding a key keeps all duplicates and the leading comment.
-	{
-		doc, err := dotenv.build(transmute([]u8)src)
-		defer dotenv.destroy(&doc)
-		testing.expect_value(t, err, nil)
-
-		ov: dotenv.Overlay
-		testing.expect_value(t, dotenv.edit_init(&ov, &doc), nil)
-		defer dotenv.edit_destroy(&ov)
-		_, serr := edit.set_path(&ov, {dotenv.Name("C")}, edit.val_int(3))
-		testing.expect_value(t, serr, nil)
-
-		res, cerr := dotenv.commit(&ov)
-		defer edit.destroy_commit_result(&res)
-		testing.expect_value(t, cerr, nil)
-		testing.expect_value(t, string(res.bytes), "# top\nexport A=1\nA=2\nB=\"x\" # inline\nC=3\n")
-	}
-
-	// Deleting a duplicate key removes every occurrence, not just the last.
-	{
-		doc, err := dotenv.build(transmute([]u8)src)
-		defer dotenv.destroy(&doc)
-		testing.expect_value(t, err, nil)
-
-		ov: dotenv.Overlay
-		testing.expect_value(t, dotenv.edit_init(&ov, &doc), nil)
-		defer dotenv.edit_destroy(&ov)
-		testing.expect_value(t, edit.del_path(&ov, {dotenv.Name("A")}), nil)
-
-		res, cerr := dotenv.commit(&ov)
-		defer edit.destroy_commit_result(&res)
-		testing.expect_value(t, cerr, nil)
-		testing.expect_value(t, string(res.bytes), "# top\nB=\"x\" # inline\n")
-	}
-
-	// Positional insert before an existing key falls back to full rewalk so order is preserved.
-	{
-		doc, err := dotenv.build(transmute([]u8)string("A=1\nB=2\n"))
-		defer dotenv.destroy(&doc)
-		testing.expect_value(t, err, nil)
-
-		ov: dotenv.Overlay
-		testing.expect_value(t, dotenv.edit_init(&ov, &doc), nil)
-		defer dotenv.edit_destroy(&ov)
-		rh, herr := edit.ensure_root(&ov)
-		testing.expect_value(t, herr, nil)
-		_, ierr := edit.insert_member(&ov, rh, 0, "FIRST", edit.val_int(0))
-		testing.expect_value(t, ierr, nil)
-
-		res, cerr := dotenv.commit(&ov)
-		defer edit.destroy_commit_result(&res)
-		testing.expect_value(t, cerr, nil)
-		testing.expect_value(t, string(res.bytes), "FIRST=0\nA=1\nB=2\n")
-	}
-
-	// Comment fact edit on a duplicated key attaches to the targeted (last) occurrence, not the first.
-	{
-		dup_src := "A=1\nB=2\nA=3\n"
-		doc, err := dotenv.build(transmute([]u8)dup_src)
-		defer dotenv.destroy(&doc)
-		testing.expect_value(t, err, nil)
-
-		ov: dotenv.Overlay
-		testing.expect_value(t, dotenv.edit_init(&ov, &doc), nil)
-		defer dotenv.edit_destroy(&ov)
-		_, rerr := edit.ensure_root(&ov)
-		testing.expect_value(t, rerr, nil)
-		a_at, a_p := tape.member({doc = &doc}, tape.ROOT, "A")
-		testing.expect_value(t, a_p, tape.Presence.Found)
-		ah, aerr := edit.handle_for_base(&ov, a_at)
-		testing.expect_value(t, aerr, nil)
-		testing.expect_value(t, edit.set_fact(&ov, ah, .Comment, {"for last A"}), nil)
-
-		res, cerr := dotenv.commit(&ov)
-		defer edit.destroy_commit_result(&res)
-		testing.expect_value(t, cerr, nil)
-		testing.expect_value(t, string(res.bytes), "A=1\nB=2\n# for last A\nA=3\n")
+	for tc in ([?]Edit_Case{
+		// A value edit targets the last duplicate and leaves the earlier `export A=1` untouched.
+		{src, "# top\nexport A=1\nA=3\nB=\"x\" # inline\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+			_, serr := edit.set_path(ov, {dotenv.Name("A")}, edit.val_int(3))
+			testing.expect_value(tt, serr, nil)
+		}},
+		// Adding a key keeps all duplicates and the leading comment.
+		{src, "# top\nexport A=1\nA=2\nB=\"x\" # inline\nC=3\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+			_, serr := edit.set_path(ov, {dotenv.Name("C")}, edit.val_int(3))
+			testing.expect_value(tt, serr, nil)
+		}},
+		// Deleting a duplicate key removes every occurrence, not just the last.
+		{src, "# top\nB=\"x\" # inline\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+			testing.expect_value(tt, edit.del_path(ov, {dotenv.Name("A")}), nil)
+		}},
+		// Positional insert before an existing key falls back to full rewalk so order is preserved.
+		{"A=1\nB=2\n", "FIRST=0\nA=1\nB=2\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+			rh, herr := edit.ensure_root(ov)
+			testing.expect_value(tt, herr, nil)
+			_, ierr := edit.insert_member(ov, rh, 0, "FIRST", edit.val_int(0))
+			testing.expect_value(tt, ierr, nil)
+		}},
+		// Comment fact edit on a duplicated key attaches to the targeted (last) occurrence, not the first.
+		{"A=1\nB=2\nA=3\n", "A=1\nB=2\n# for last A\nA=3\n", proc(tt: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+			_, rerr := edit.ensure_root(ov)
+			testing.expect_value(tt, rerr, nil)
+			a_at, a_p := tape.member({doc = doc}, tape.ROOT, "A")
+			testing.expect_value(tt, a_p, tape.Presence.Found)
+			ah, aerr := edit.handle_for_base(ov, a_at)
+			testing.expect_value(tt, aerr, nil)
+			testing.expect_value(tt, edit.set_fact(ov, ah, .Comment, {"for last A"}), nil)
+		}},
+	}) {
+		testkit.expect_edit(t, ops, tc.src, tc.want, tc.mutate)
 	}
 }

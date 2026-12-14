@@ -43,6 +43,16 @@ value_doc_origin :: #force_inline proc "contextless" (v: Value, allow_synthetic 
 	return nil, tape.NO_NODE, false
 }
 
+// Returns the backing `^tape.Document` and `Node_Index` of a document-backed value `v`
+// (for provenance callers such as spreadsheet `--where` coordinate formatting).
+@(require_results)
+value_origin_doc :: #force_inline proc "contextless" (v: Value) -> (doc: ^tape.Document, at: tape.Node_Index, ok: bool) {
+	if d, idx, has := value_doc_origin(v); has && d != nil {
+		return &d.doc, idx, true
+	}
+	return nil, tape.NO_NODE, false
+}
+
 @(private = "file")
 value_fact_origin :: #force_inline proc "contextless" (v: Value) -> (d: ^Doc_Block, fact_idx: u32, ok: bool) {
 	if (v.kind == .String || v.kind == .Bytes) && v.held {

@@ -1,4 +1,3 @@
-#+build darwin, linux, freebsd, openbsd, netbsd
 package json_deep
 
 import "core:fmt"

@@ -77,34 +77,16 @@ grow_stack_oom_nil_short_and_no_resize :: proc(t: ^testing.T) {
 	testing.expect_value(t, m.held, u64(0))
 
 	// Short-returning allocator frees the short slice and reports .Out_Of_Memory.
-	Short_State :: struct {
-		backing: runtime.Allocator,
-	}
-	short_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
-		st := (^Short_State)(data)
-		#partial switch mode {
-		case .Alloc, .Alloc_Non_Zeroed:
-			res, err := st.backing.procedure(st.backing.data, mode, max(size - 1, 1), alignment, old_memory, old_size, loc)
-			return res, err
-		}
-		return st.backing.procedure(st.backing.data, mode, size, alignment, old_memory, old_size, loc)
-	}
-	ss := Short_State{backing = context.allocator}
-	short_alloc := runtime.Allocator{short_proc, &ss}
+	ss := testkit.Short_Resize_Alloc{backing = context.allocator, mode = .One_Short, sticky = true}
+	short_alloc := testkit.short_resize_allocator(&ss)
 	s = raw_data(buf[:])
 	held = len(buf)
 	testing.expect_value(t, hook.grow_stack(&s, &held, len(buf), short_alloc), runtime.Allocator_Error.Out_Of_Memory)
 	testing.expect(t, s == raw_data(buf[:]) && held == 4)
 
 	// Allocator without Resize_Non_Zeroed falls back cleanly to alloc + copy + free.
-	no_resize_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
-		if mode == .Resize || mode == .Resize_Non_Zeroed {
-			return nil, .Mode_Not_Implemented
-		}
-		st := (^Short_State)(data)
-		return st.backing.procedure(st.backing.data, mode, size, alignment, old_memory, old_size, loc)
-	}
-	no_resize_alloc := runtime.Allocator{no_resize_proc, &ss}
+	nr := testkit.Sized_Alloc{backing = context.allocator, no_resize = true}
+	no_resize_alloc := testkit.sized_allocator(&nr)
 	s = raw_data(buf[:])
 	held = len(buf)
 	testing.expect_value(t, hook.grow_stack(&s, &held, len(buf), no_resize_alloc), nil)

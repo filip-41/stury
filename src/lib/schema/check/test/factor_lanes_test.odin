@@ -12,39 +12,6 @@ import "stury:lib/schema/rules"
 import "stury:testkit/mock"
 import "stury:testkit/util"
 
-@(private = "file")
-obj_node :: proc(
-	b: ^mock.Desc_Builder,
-	members: []rules.Member = nil,
-	patterns: []rules.Pattern = nil,
-	additional := rules.Node_Index(rules.NONE),
-	keys := rules.Node_Index(rules.NONE),
-	dependents: []rules.Dependent = nil,
-	r := rules.Rules{},
-	kinds := rules.Kinds{.Object},
-) -> rules.Node_Index {
-	return mock.db_node(b, mock.db_object(b, {members = members, patterns = patterns, additional = additional, keys = keys, dependents = dependents}, r = r, kinds = kinds))
-}
-
-@(private = "file")
-arr_node :: proc(
-	b: ^mock.Desc_Builder,
-	prefix: []rules.Node_Index = nil,
-	items := rules.Node_Index(rules.NONE),
-	r := rules.Rules{},
-	kinds := rules.Kinds{.Array},
-) -> rules.Node_Index {
-	n := mock.make_node(kinds, r)
-	n.array = mock.db_arr(b, {prefix = prefix, items = items})
-	return mock.db_node(b, n)
-}
-
-@(private = "file")
-compile_root :: proc(t: ^testing.T, b: ^mock.Desc_Builder, root: rules.Node_Index, loc := #caller_location) -> check.Plan {
-	b.d.root = root
-	return mock.db_compile(t, b, loc = loc)
-}
-
 // Compares a factored plan against an unfactored oracle plan across stream/doc, verdict/sink, and `arm_errors`.
 @(private = "file")
 expect_factored_oracle_parity :: proc(

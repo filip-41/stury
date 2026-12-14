@@ -566,28 +566,8 @@ token_fact_and_read_edges :: proc(t: ^testing.T) {
 	testing.expect(t, !hn_ok)
 
 	// `shrink_string` fallback under a sized non-resizing allocator frees exact bytes allocated.
-	No_Resize :: struct {
-		backing: runtime.Allocator,
-		held:    int,
-	}
-	nr := No_Resize{backing = alloc}
-	nr_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
-		st := (^No_Resize)(data)
-		if mode == .Resize || mode == .Resize_Non_Zeroed {
-			return nil, .Mode_Not_Implemented
-		}
-		res, err := st.backing.procedure(st.backing.data, mode, size, alignment, old_memory, old_size, loc)
-		if err == nil {
-			#partial switch mode {
-			case .Alloc, .Alloc_Non_Zeroed:
-				st.held += len(res)
-			case .Free:
-				st.held -= old_size
-			}
-		}
-		return res, err
-	}
-	nr_alloc := runtime.Allocator{nr_proc, &nr}
+	nr := testkit.Sized_Alloc{backing = alloc, no_resize = true}
+	nr_alloc := testkit.sized_allocator(&nr)
 	mc_nr, mc_nr_ok := tape.markup_content(&bin_doc, 0, nr_alloc)
 	testing.expect(t, mc_nr_ok && mc_nr == "42")
 	delete(mc_nr, nr_alloc)

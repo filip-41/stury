@@ -3,10 +3,7 @@ package cli_tests
 import "core:fmt"
 import "core:os"
 import "core:strings"
-import "core:sync"
 import "core:testing"
-import "core:thread"
-import "stury:cli"
 import "stury:engine"
 import "stury:testkit"
 
@@ -74,6 +71,14 @@ cli_perf_fast_json_and_coarse_parallel_parity :: proc(t: ^testing.T) {
 			testing.expect_value(t, r_gen_p.code, 0)
 			testing.expect_value(t, r_fast_p.stdout, r_gen_p.stdout)
 		}
+
+		// Deep nesting (40 levels, exceeding 64-byte bulk indent chunk) with spaces and `--tab`, plus `--dups last`.
+		deep := make_deep_json(40, `{"x":`, "}", "1"); defer delete(deep)
+		want_80 := strings.repeat(" ", 80); defer delete(want_80)
+		want_40t := strings.repeat("\t", 40); defer delete(want_40t)
+		expect_cli(t, {"."}, stdin_text = deep, stdout_contains = want_80)
+		expect_cli(t, {"--tab", "."}, stdin_text = deep, stdout_contains = want_40t)
+		expect_cli(t, {"--dups", "last", "-c", `select(true) | .a`}, stdin_text = `{"a":{"x":1,"x":2}}`, want_stdout = "{\"x\":2}\n")
 	}
 
 	// 2. Coarse parallel NDJSON (`.`, `.id` Projection_Direct) `--threads 4` == `--threads 1`.
@@ -94,22 +99,8 @@ cli_perf_fast_json_and_coarse_parallel_parity :: proc(t: ^testing.T) {
 			{"--from", "ndjson", "-c", `.`},
 			{"--from", "ndjson", "-c", `.id`},
 		}) {
-			a1 := make([dynamic]string, 0, len(args) + 2)
-			defer delete(a1)
-			append(&a1, "--threads", "1")
-			append(&a1, ..args)
-			r1 := invoke_str(a1[:], nd)
-			defer run_out_destroy(&r1)
-			testing.expect_value(t, r1.code, 0)
-
-			a4 := make([dynamic]string, 0, len(args) + 2)
-			defer delete(a4)
-			append(&a4, "--threads", "4")
-			append(&a4, ..args)
-			r4 := invoke_str(a4[:], nd)
-			defer run_out_destroy(&r4)
-			testing.expect_value(t, r4.code, 0)
-			testing.expect_value(t, r4.stdout, r1.stdout)
+			r := expect_parallel_parity(t, args, stdin_bytes = transmute([]u8)nd, want_code = 0)
+			run_out_destroy(&r)
 		}
 	}
 
@@ -141,8 +132,8 @@ cli_perf_fast_json_and_coarse_parallel_parity :: proc(t: ^testing.T) {
 		strings.write_string(&sb, `","arr":[9,8,7]}]}`)
 		doc := strings.to_string(sb)
 
-		for pair in ([?][2]string{
-			{"", `.logs[]`},
+		for args in ([?][]string{
+			{`.logs[]`},
 			{"-c", `.logs | map({id, ms: .duration_ms})`},
 			{"-c", `.logs | group_by(.service) | map([.[0].service, length])`},
 			{"-r", `.logs[].msg | gsub("\\b(?<w>[a-z])"; "\(.w | ascii_upcase)")`},
@@ -150,30 +141,8 @@ cli_perf_fast_json_and_coarse_parallel_parity :: proc(t: ^testing.T) {
 			{"-c", `[.logs[].arr[]] | length`},
 			{"-c", `.logs[].arr | arrays | .[-1]`},
 		}) {
-			a1: [dynamic]string
-			defer delete(a1)
-			append(&a1, "--threads", "1")
-			if pair[0] != "" {
-				append(&a1, pair[0])
-			}
-			append(&a1, pair[1])
-
-			a4: [dynamic]string
-			defer delete(a4)
-			append(&a4, "--threads", "4")
-			if pair[0] != "" {
-				append(&a4, pair[0])
-			}
-			append(&a4, pair[1])
-
-			r1 := invoke_str(a1[:], doc)
-			defer run_out_destroy(&r1)
-			testing.expectf(t, r1.code == 0, "t=1 %s failed: %s", pair[1], r1.stderr)
-
-			r4 := invoke_str(a4[:], doc)
-			defer run_out_destroy(&r4)
-			testing.expectf(t, r4.code == 0, "t=4 %s failed: %s", pair[1], r4.stderr)
-			testing.expectf(t, r4.stdout == r1.stdout, "parity mismatch on %s", pair[1])
+			r := expect_parallel_parity(t, args, stdin_bytes = transmute([]u8)doc, want_code = 0)
+			run_out_destroy(&r)
 		}
 	}
 }
@@ -205,14 +174,8 @@ cli_parallel_localtime_where_depth_and_plan_pinning :: proc(t: ^testing.T) {
 			}
 		}
 		ts_nd := strings.to_string(sb)
-		r1 := invoke_str({"--threads", "1", "--from", "ndjson", "-c", `strflocaltime("%Y-%m-%d %Z %z")`}, ts_nd)
-		defer run_out_destroy(&r1)
-		testing.expect_value(t, r1.code, 0)
-
-		r4 := invoke_str({"--threads", "4", "--from", "ndjson", "-c", `strflocaltime("%Y-%m-%d %Z %z")`}, ts_nd)
-		defer run_out_destroy(&r4)
-		testing.expect_value(t, r4.code, 0)
-		testing.expect_value(t, r4.stdout, r1.stdout)
+		r := expect_parallel_parity(t, {"--from", "ndjson", "-c", `strflocaltime("%Y-%m-%d %Z %z")`}, stdin_bytes = transmute([]u8)ts_nd, want_code = 0)
+		run_out_destroy(&r)
 	}
 
 	// 2. `--where '.logs[] | .a'` real source offsets, `input_line_number` sequential ordering, and `--max-depth 4` on deep spine element.
@@ -232,15 +195,9 @@ cli_parallel_localtime_where_depth_and_plan_pinning :: proc(t: ^testing.T) {
 		p_where := write_tmp_file(t, dir, "where_spine.json", transmute([]u8)strings.to_string(sb))
 		defer delete(p_where)
 
-		rw1 := invoke({"--threads", "1", "--where", "-c", `.logs[] | .a`, p_where})
-		defer run_out_destroy(&rw1)
-		testing.expect_value(t, rw1.code, 0)
-
-		rw4 := invoke({"--threads", "4", "--where", "-c", `.logs[] | .a`, p_where})
-		defer run_out_destroy(&rw4)
-		testing.expect_value(t, rw4.code, 0)
-		testing.expect_value(t, rw4.stdout, rw1.stdout)
-		testing.expect(t, strings.contains(rw4.stdout, ":3:10: "), rw4.stdout)
+		rw := expect_parallel_parity(t, {"--where", "-c", `.logs[] | .a`, p_where}, want_code = 0)
+		defer run_out_destroy(&rw)
+		testing.expect(t, strings.contains(rw.stdout, ":3:10: "), rw.stdout)
 
 		// Sequential `input_line_number` across coarse parallel NDJSON and single-doc spine.
 		nd_sb := strings.builder_make()
@@ -250,12 +207,8 @@ cli_parallel_localtime_where_depth_and_plan_pinning :: proc(t: ^testing.T) {
 			fmt.sbprintf(&nd_sb, "{{\"k\":%d,\"msg\":\"nd_line_num_pad_%d_0123456789\"}}\n", n_lines, n_lines)
 			n_lines += 1
 		}
-		r_ln1 := invoke_str({"--threads", "1", "--from", "ndjson", "-c", `input_line_number`}, strings.to_string(nd_sb))
-		defer run_out_destroy(&r_ln1)
-		r_ln4 := invoke_str({"--threads", "4", "--from", "ndjson", "-c", `input_line_number`}, strings.to_string(nd_sb))
-		defer run_out_destroy(&r_ln4)
-		testing.expect_value(t, r_ln1.code, 0)
-		testing.expect_value(t, r_ln4.stdout, r_ln1.stdout)
+		r_ln := expect_parallel_parity(t, {"--from", "ndjson", "-c", `input_line_number`}, stdin_bytes = transmute([]u8)strings.to_string(nd_sb), want_code = 0)
+		run_out_destroy(&r_ln)
 
 		r_spln := invoke({"--threads", "4", "-c", `.logs[] | input_line_number`, p_where})
 		defer run_out_destroy(&r_spln)
@@ -270,13 +223,9 @@ cli_parallel_localtime_where_depth_and_plan_pinning :: proc(t: ^testing.T) {
 		}
 		strings.write_string(&deep_sb, `]}`)
 		deep_doc := strings.to_string(deep_sb)
-
-		rd1 := invoke_str({"--threads", "1", "--max-depth", "4", "-c", `.logs[].id`}, deep_doc)
-		defer run_out_destroy(&rd1)
-		rd4 := invoke_str({"--threads", "4", "--max-depth", "4", "-c", `.logs[].id`}, deep_doc)
-		defer run_out_destroy(&rd4)
-		testing.expect_value(t, rd1.code, 5)
-		testing.expect_value(t, rd4.code, 5)
+		for th in ([2]string{"1", "4"}) {
+			expect_cli(t, {"--threads", th, "--max-depth", "4", "-c", `.logs[].id`}, stdin_text = deep_doc, want_code = 5)
+		}
 	}
 
 	// 3. `--dups last` deduplicates JSON query output; YAML writes the source members; `fmt --dups all` preserves all keys.
@@ -393,14 +342,8 @@ cli_perf_jsonc_coarse_spine_parity_and_errors :: proc(t: ^testing.T) {
 			{"-c", `[.logs[].id]`},
 			{"-c", `[.logs[].id] | length`},
 		}) {
-			r1 := invoke_str({"--threads", "1", "--from", "jsonc", pair[0], pair[1]}, doc)
-			defer run_out_destroy(&r1)
-			testing.expectf(t, r1.code == 0, "jsonc t=1 %s failed: %s", pair[1], r1.stderr)
-
-			r4 := invoke_str({"--threads", "4", "--from", "jsonc", pair[0], pair[1]}, doc)
-			defer run_out_destroy(&r4)
-			testing.expectf(t, r4.code == 0, "jsonc t=4 %s failed: %s", pair[1], r4.stderr)
-			testing.expectf(t, r4.stdout == r1.stdout, "jsonc parity mismatch on %s", pair[1])
+			r := expect_parallel_parity(t, {"--from", "jsonc", pair[0], pair[1]}, stdin_bytes = transmute([]u8)doc, want_code = 0)
+			run_out_destroy(&r)
 		}
 	}
 
@@ -425,13 +368,8 @@ cli_perf_jsonc_coarse_spine_parity_and_errors :: proc(t: ^testing.T) {
 		strings.write_string(&sb, `",},/*end*/]}`)
 		doc := strings.to_string(sb)
 
-		r1 := invoke_str({"--threads", "1", "--from", "jsonc", "-c", `.logs[].id`}, doc)
-		defer run_out_destroy(&r1)
-		r4 := invoke_str({"--threads", "4", "--from", "jsonc", "-c", `.logs[].id`}, doc)
-		defer run_out_destroy(&r4)
-		testing.expect_value(t, r1.code, 0)
-		testing.expect_value(t, r4.code, 0)
-		testing.expect_value(t, r4.stdout, r1.stdout)
+		r := expect_parallel_parity(t, {"--from", "jsonc", "-c", `.logs[].id`}, stdin_bytes = transmute([]u8)doc, want_code = 0)
+		run_out_destroy(&r)
 	}
 
 	// 3. Invalid JSONC (double comma, unclosed block comment, stray slash) fails cleanly under `--threads 4`.
@@ -453,12 +391,9 @@ cli_perf_jsonc_coarse_spine_parity_and_errors :: proc(t: ^testing.T) {
 		}) {
 			bad := make_bad_jsonc(tail, min_bytes)
 			defer delete(bad)
-			r1 := invoke_str({"--threads", "1", "--from", "jsonc", "-c", `.logs[].id`}, bad)
-			defer run_out_destroy(&r1)
-			r4 := invoke_str({"--threads", "4", "--from", "jsonc", "-c", `.logs[].id`}, bad)
-			defer run_out_destroy(&r4)
-			testing.expect_value(t, r1.code, 5)
-			testing.expect_value(t, r4.code, 5)
+			for th in ([2]string{"1", "4"}) {
+				expect_cli(t, {"--threads", th, "--from", "jsonc", "-c", `.logs[].id`}, stdin_text = bad, want_code = 5)
+			}
 		}
 	}
 }
@@ -571,12 +506,8 @@ cli_parallel_csv_parity_and_explain :: proc(t: ^testing.T) {
 		cf := write_tmp_file(t, dir, "scores.csv", transmute([]u8)strings.to_string(csb))
 		defer delete(cf)
 
-		r_1t := invoke({"--infer", "--threads", "1", "-c", "select(.score > 995)", cf})
-		r_par := invoke({"--infer", "--threads", "4", "-c", "select(.score > 995)", cf})
-		defer { run_out_destroy(&r_1t); run_out_destroy(&r_par) }
-		testing.expect_value(t, r_1t.code, 0)
-		testing.expect_value(t, r_par.code, 0)
-		testing.expect_value(t, r_1t.stdout, r_par.stdout)
+		rp := expect_parallel_parity(t, {"--infer", "-c", "select(.score > 995)", cf}, want_code = 0)
+		run_out_destroy(&rp)
 
 		r_q := invoke({"--from", "csv", "--to", "ndjson", ".", cf})
 		r_f := invoke({"fmt", "--from", "csv", "--to", "ndjson", cf})
@@ -823,53 +754,6 @@ cli_perf_mmap_prefix_release :: proc(t: ^testing.T) {
 	}
 }
 
-@(private)
-invoke_pipe_stdin_async :: proc(t: ^testing.T, args: []string, input: []u8) -> Run_Out {
-	Pipe_Feed :: struct {
-		w:    ^os.File,
-		data: []u8,
-	}
-	feed_proc :: proc(th: ^thread.Thread) {
-		pf := (^Pipe_Feed)(th.data)
-		for off := 0; off < len(pf.data); {
-			end := min(off + 64 * 1024, len(pf.data))
-			n, werr := os.write(pf.w, pf.data[off:end])
-			if werr != nil || n <= 0 { break }
-			off += n
-		}
-		_ = os.close(pf.w)
-	}
-
-	sync.mutex_guard(&pipe_stdin_lock)
-	r, w, perr := os.pipe()
-	testing.expectf(t, perr == nil && r != nil && w != nil, "os.pipe failed: %v", perr)
-	if perr != nil || r == nil || w == nil {
-		return {}
-	}
-	pf := Pipe_Feed{w = w, data = input}
-	th := thread.create(feed_proc)
-	th.data = &pf
-	thread.start(th)
-
-	prev_stdin := os.stdin
-	os.stdin = r
-	ob := strings.builder_make(context.allocator)
-	eb := strings.builder_make(context.allocator)
-	code := cli.run_cli(args, nil, strings.to_writer(&ob), strings.to_writer(&eb), false, false, context.allocator)
-	os.stdin = prev_stdin
-
-	// Drain unread pipe bytes so the writer thread exits cleanly without triggering SIGPIPE.
-	drain_buf: [8192]u8
-	for {
-		n, derr := os.read(r, drain_buf[:])
-		if derr != nil || n <= 0 { break }
-	}
-	_ = os.close(r)
-	thread.join(th)
-	thread.destroy(th)
-	return {code = code, stdout = strings.to_string(ob), stderr = strings.to_string(eb)}
-}
-
 @(test)
 cli_perf_piped_ndjson_parallel_batching :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -900,17 +784,17 @@ cli_perf_piped_ndjson_parallel_batching :: proc(t: ^testing.T) {
 		defer run_out_destroy(&rf)
 		testing.expect_value(t, rf.code, 0)
 
-		rp1 := invoke_pipe_stdin_async(t, {"--threads", "1", "--from", "ndjson", "-c", filter}, big_bytes)
+		rp1 := invoke_pipe_stdin(t, {"--threads", "1", "--from", "ndjson", "-c", filter}, big_bytes)
 		defer run_out_destroy(&rp1)
 		testing.expect_value(t, rp1.code, 0)
 		testing.expect_value(t, rp1.stdout, rf.stdout)
 
-		rp4 := invoke_pipe_stdin_async(t, {"--threads", "4", "--from", "ndjson", "-c", filter}, big_bytes)
+		rp4 := invoke_pipe_stdin(t, {"--threads", "4", "--from", "ndjson", "-c", filter}, big_bytes)
 		defer run_out_destroy(&rp4)
 		testing.expect_value(t, rp4.code, 0)
 		testing.expect_value(t, rp4.stdout, rf.stdout)
 
-		rpa := invoke_pipe_stdin_async(t, {"--from", "ndjson", "-c", filter}, big_bytes)
+		rpa := invoke_pipe_stdin(t, {"--from", "ndjson", "-c", filter}, big_bytes)
 		defer run_out_destroy(&rpa)
 		testing.expect_value(t, rpa.code, 0)
 		testing.expect_value(t, rpa.stdout, rf.stdout)
@@ -919,7 +803,7 @@ cli_perf_piped_ndjson_parallel_batching :: proc(t: ^testing.T) {
 	// 2. Small pipe (< 64 KiB) falls straight through to line-by-line cleanly.
 	{
 		small := "{\"id\":1}\n{\"id\":2}\n"
-		rs := invoke_pipe_stdin_async(t, {"--threads", "4", "--from", "ndjson", "-c", `.id`}, transmute([]u8)small)
+		rs := invoke_pipe_stdin(t, {"--threads", "4", "--from", "ndjson", "-c", `.id`}, transmute([]u8)small)
 		defer run_out_destroy(&rs)
 		testing.expect_value(t, rs.code, 0)
 		testing.expect_value(t, rs.stdout, "1\n2\n")
@@ -939,7 +823,7 @@ cli_perf_piped_ndjson_parallel_batching :: proc(t: ^testing.T) {
 		for i in 0 ..< 1000 {
 			fmt.sbprintf(&bad_sb, "{{\"id\":%d,\"msg\":\"trailing suffix 0123456789abcdef0123456789abcdef\"}}\n", ok_lines + i)
 		}
-		rb := invoke_pipe_stdin_async(t, {"--threads", "4", "--from", "ndjson", "-c", `.id`}, transmute([]u8)strings.to_string(bad_sb))
+		rb := invoke_pipe_stdin(t, {"--threads", "4", "--from", "ndjson", "-c", `.id`}, transmute([]u8)strings.to_string(bad_sb))
 		defer run_out_destroy(&rb)
 		testing.expect_value(t, rb.code, 5)
 		want_loc := fmt.aprintf("<stdin>:%d:", bad_line_no)
@@ -949,12 +833,12 @@ cli_perf_piped_ndjson_parallel_batching :: proc(t: ^testing.T) {
 
 	// 4. `halt_error(7)` and `halt` stop cleanly in large piped NDJSON.
 	{
-		rh := invoke_pipe_stdin_async(t, {"--threads", "4", "--from", "ndjson", "-c", `if .id == 5 then halt_error(7) else .id end`}, big_bytes)
+		rh := invoke_pipe_stdin(t, {"--threads", "4", "--from", "ndjson", "-c", `if .id == 5 then halt_error(7) else .id end`}, big_bytes)
 		defer run_out_destroy(&rh)
 		testing.expect_value(t, rh.code, 7)
 		testing.expect_value(t, rh.stdout, "0\n1\n2\n3\n4\n")
 
-		rh0 := invoke_pipe_stdin_async(t, {"--threads", "4", "--from", "ndjson", "-c", `if .id == 5 then halt else .id end`}, big_bytes)
+		rh0 := invoke_pipe_stdin(t, {"--threads", "4", "--from", "ndjson", "-c", `if .id == 5 then halt else .id end`}, big_bytes)
 		defer run_out_destroy(&rh0)
 		testing.expect_value(t, rh0.code, 0)
 		testing.expect_value(t, rh0.stdout, "0\n1\n2\n3\n4\n")
@@ -962,15 +846,15 @@ cli_perf_piped_ndjson_parallel_batching :: proc(t: ^testing.T) {
 
 	// 5. `-e` exit status on large piped NDJSON (falsy last -> 1, truthy last -> 0, empty stdin -> 4).
 	{
-		re_false := invoke_pipe_stdin_async(t, {"--threads", "4", "--from", "ndjson", "-ec", `.ok`}, big_bytes)
+		re_false := invoke_pipe_stdin(t, {"--threads", "4", "--from", "ndjson", "-ec", `.ok`}, big_bytes)
 		defer run_out_destroy(&re_false)
 		testing.expect_value(t, re_false.code, 1)
 
-		re_true := invoke_pipe_stdin_async(t, {"--threads", "4", "--from", "ndjson", "-ec", `.ok | not`}, big_bytes)
+		re_true := invoke_pipe_stdin(t, {"--threads", "4", "--from", "ndjson", "-ec", `.ok | not`}, big_bytes)
 		defer run_out_destroy(&re_true)
 		testing.expect_value(t, re_true.code, 0)
 
-		re_empty := invoke_pipe_stdin_async(t, {"--threads", "4", "--from", "ndjson", "-ec", `.id`}, nil)
+		re_empty := invoke_pipe_stdin(t, {"--threads", "4", "--from", "ndjson", "-ec", `.id`}, nil)
 		defer run_out_destroy(&re_empty)
 		testing.expect_value(t, re_empty.code, 4)
 		testing.expect_value(t, re_empty.stdout, "")
@@ -978,7 +862,7 @@ cli_perf_piped_ndjson_parallel_batching :: proc(t: ^testing.T) {
 
 	// 6. Empty stdin without `-e` exits 0 with empty stdout.
 	{
-		r0 := invoke_pipe_stdin_async(t, {"--threads", "4", "--from", "ndjson", "-c", `.id`}, nil)
+		r0 := invoke_pipe_stdin(t, {"--threads", "4", "--from", "ndjson", "-c", `.id`}, nil)
 		defer run_out_destroy(&r0)
 		testing.expect_value(t, r0.code, 0)
 		testing.expect_value(t, r0.stdout, "")
@@ -1119,15 +1003,15 @@ cli_check_and_fmt_piped_stdin_streaming :: proc(t: ^testing.T) {
 	// 1. Valid multi-batch NDJSON streams through `check` and `fmt` (both `--from ndjson` and plain pipe).
 	{
 		valid_bytes := transmute([]u8)strings.to_string(sb)
-		r1 := invoke_pipe_stdin_async(t, {"check", "--from", "ndjson"}, valid_bytes)
+		r1 := invoke_pipe_stdin(t, {"check", "--from", "ndjson"}, valid_bytes)
 		defer run_out_destroy(&r1)
 		testing.expect_value(t, r1.code, 0)
 
-		r2 := invoke_pipe_stdin_async(t, {"check"}, valid_bytes)
+		r2 := invoke_pipe_stdin(t, {"check"}, valid_bytes)
 		defer run_out_destroy(&r2)
 		testing.expect_value(t, r2.code, 0)
 
-		rf := invoke_pipe_stdin_async(t, {"fmt", "--from", "ndjson"}, valid_bytes[:1024 * len(good_line)])
+		rf := invoke_pipe_stdin(t, {"fmt", "--from", "ndjson"}, valid_bytes[:1024 * len(good_line)])
 		defer run_out_destroy(&rf)
 		testing.expect_value(t, rf.code, 0)
 		testing.expect_value(t, len(rf.stdout), 1024 * len(good_line))
@@ -1145,14 +1029,14 @@ cli_check_and_fmt_piped_stdin_streaming :: proc(t: ^testing.T) {
 			{"fmt", "--from", "ndjson"},
 			{"fmt"},
 		}) {
-			r := invoke_pipe_stdin_async(t, args, bad_parse)
+			r := invoke_pipe_stdin(t, args, bad_parse)
 			defer run_out_destroy(&r)
 			testing.expect_value(t, r.code, 5)
 			testing.expectf(t, strings.contains(r.stderr, expected_line), "args=%v expected %s in %s", args, expected_line, r.stderr)
 		}
 
 		// `--skip-bad` continues past the bad line in streaming mode.
-		rskip := invoke_pipe_stdin_async(t, {"check", "--from", "ndjson", "--skip-bad"}, bad_parse)
+		rskip := invoke_pipe_stdin(t, {"check", "--from", "ndjson", "--skip-bad"}, bad_parse)
 		defer run_out_destroy(&rskip)
 		testing.expect_value(t, rskip.code, 5)
 		testing.expect(t, strings.contains(rskip.stderr, expected_line), rskip.stderr)
@@ -1169,7 +1053,7 @@ cli_check_and_fmt_piped_stdin_streaming :: proc(t: ^testing.T) {
 			{"check", "--schema", sch},
 			{"fmt", "--from", "ndjson", "--schema", sch},
 		}) {
-			r := invoke_pipe_stdin_async(t, args, bad_sch)
+			r := invoke_pipe_stdin(t, args, bad_sch)
 			defer run_out_destroy(&r)
 			testing.expect_value(t, r.code, 1)
 			testing.expectf(t, strings.contains(r.stderr, expected_line), "args=%v expected %s in %s", args, expected_line, r.stderr)
@@ -1178,7 +1062,7 @@ cli_check_and_fmt_piped_stdin_streaming :: proc(t: ^testing.T) {
 		resize(&sb.buf, pre_len)
 		strings.write_string(&sb, "{\"a\":1,\"a\":2}\n")
 		bad_dup := transmute([]u8)strings.to_string(sb)
-		rdup := invoke_pipe_stdin_async(t, {"check", "--from", "ndjson", "--dups=refuse"}, bad_dup)
+		rdup := invoke_pipe_stdin(t, {"check", "--from", "ndjson", "--dups=refuse"}, bad_dup)
 		defer run_out_destroy(&rdup)
 		testing.expect_value(t, rdup.code, 5)
 		testing.expect(t, strings.contains(rdup.stderr, expected_line), rdup.stderr)
@@ -1186,100 +1070,56 @@ cli_check_and_fmt_piped_stdin_streaming :: proc(t: ^testing.T) {
 
 	// 4. Leading BOM, mid-stream BOM, empty stdin, `--seq`, multi-line pretty JSON, `--to yaml`/`toml`, and `--max-memory`.
 	{
-		bom_ok := transmute([]u8)string("\xEF\xBB\xBF{\"a\":1}\n{\"a\":2}\n")
-		rc_bom := invoke_pipe_stdin_async(t, {"check", "--from", "ndjson"}, bom_ok)
-		defer run_out_destroy(&rc_bom)
-		testing.expect_value(t, rc_bom.code, 0)
+		bom_ok := "\xEF\xBB\xBF{\"a\":1}\n{\"a\":2}\n"
+		bom_mid := "{\"a\":1}\n\xEF\xBB\xBF{\"a\":2}\n"
+		seq_in := "\x1e{\"a\": 1}\n\x1e{\"a\": 2}\n"
+		pretty_in := "{\n  \"a\": 1\n}\n{\n  \"a\": 2\n}\n"
+		nd_in := "{\"a\":1}\n{\"a\":2}\n"
+		nd_ab := "{\"a\":1}\n{\"b\":2}\n"
 
-		rf_bom := invoke_pipe_stdin_async(t, {"fmt", "--from", "ndjson"}, bom_ok)
-		defer run_out_destroy(&rf_bom)
-		testing.expect_value(t, rf_bom.code, 0)
-		testing.expect_value(t, rf_bom.stdout, "{\"a\":1}\n{\"a\":2}\n")
-
-		bom_mid := transmute([]u8)string("{\"a\":1}\n\xEF\xBB\xBF{\"a\":2}\n")
-		rc_mid := invoke_pipe_stdin_async(t, {"check", "--from", "ndjson"}, bom_mid)
-		defer run_out_destroy(&rc_mid)
-		testing.expect_value(t, rc_mid.code, 5)
-
-		rc_emp := invoke_pipe_stdin_async(t, {"check"}, nil)
-		defer run_out_destroy(&rc_emp)
-		testing.expect_value(t, rc_emp.code, 5)
-
-		rf_emp := invoke_pipe_stdin_async(t, {"fmt"}, nil)
-		defer run_out_destroy(&rf_emp)
-		testing.expect_value(t, rf_emp.code, 5)
-
-		rf_emp_nd := invoke_pipe_stdin_async(t, {"fmt", "--from", "ndjson"}, nil)
-		defer run_out_destroy(&rf_emp_nd)
-		testing.expect_value(t, rf_emp_nd.code, 0)
-
-		seq_in := transmute([]u8)string("\x1e{\"a\": 1}\n\x1e{\"a\": 2}\n")
-		rc_seq := invoke_pipe_stdin_async(t, {"check", "--seq"}, seq_in)
-		defer run_out_destroy(&rc_seq)
-		testing.expect_value(t, rc_seq.code, 0)
-
-		rf_seq := invoke_pipe_stdin_async(t, {"fmt", "--seq"}, seq_in)
-		defer run_out_destroy(&rf_seq)
-		testing.expect_value(t, rf_seq.code, 0)
-		testing.expect_value(t, rf_seq.stdout, "\x1e{\n  \"a\": 1\n}\n\x1e{\n  \"a\": 2\n}\n")
-
-		pretty_in := transmute([]u8)string("{\n  \"a\": 1\n}\n{\n  \"a\": 2\n}\n")
-		rf_pretty := invoke_pipe_stdin_async(t, {"fmt", "-c"}, pretty_in)
-		defer run_out_destroy(&rf_pretty)
-		testing.expect_value(t, rf_pretty.code, 0)
-		testing.expect_value(t, rf_pretty.stdout, "{\"a\":1}\n{\"a\":2}\n")
-
-		rf_yaml := invoke_pipe_stdin_async(t, {"fmt", "--from", "ndjson", "--to", "yaml"}, transmute([]u8)string("{\"a\":1}\n{\"b\":2}\n"))
-		defer run_out_destroy(&rf_yaml)
-		testing.expect_value(t, rf_yaml.code, 0)
-		testing.expect_value(t, rf_yaml.stdout, "a: 1\n---\nb: 2\n")
-
-		rf_toml := invoke_pipe_stdin_async(t, {"fmt", "--from", "ndjson", "--to", "toml"}, transmute([]u8)string("{\"a\":1}\n{\"b\":2}\n"))
-		defer run_out_destroy(&rf_toml)
-		testing.expect_value(t, rf_toml.code, 5)
-
-		// `--from json-seq --to yaml` emits YAML `---` without raw `0x1e` prefix, while `--seq --to yaml` is rejected.
-		rf_seq_yaml := invoke_pipe_stdin_async(t, {"fmt", "--from", "json-seq", "--to", "yaml"}, seq_in)
-		defer run_out_destroy(&rf_seq_yaml)
-		testing.expect_value(t, rf_seq_yaml.code, 0)
-		testing.expect_value(t, rf_seq_yaml.stdout, "a: 1\n---\na: 2\n")
-
-		rf_seq_yaml_rej := invoke_pipe_stdin_async(t, {"fmt", "--seq", "--to", "yaml"}, seq_in)
-		defer run_out_destroy(&rf_seq_yaml_rej)
-		testing.expect_value(t, rf_seq_yaml_rej.code, 2)
-
-		// Piped `--seq` rejects non-RS NDJSON input with exit 2 across query, check, and fmt.
-		nd_in := transmute([]u8)string("{\"a\":1}\n{\"a\":2}\n")
-		rq_seq_bad := invoke_pipe_stdin_async(t, {"--seq", "-c", "."}, nd_in)
-		defer run_out_destroy(&rq_seq_bad)
-		testing.expect_value(t, rq_seq_bad.code, 2)
-		testing.expect_value(t, rq_seq_bad.stdout, "")
-
-		rc_seq_bad := invoke_pipe_stdin_async(t, {"check", "--seq"}, nd_in)
-		defer run_out_destroy(&rc_seq_bad)
-		testing.expect_value(t, rc_seq_bad.code, 2)
-
-		rf_seq_bad := invoke_pipe_stdin_async(t, {"fmt", "--seq"}, nd_in)
-		defer run_out_destroy(&rf_seq_bad)
-		testing.expect_value(t, rf_seq_bad.code, 2)
-		testing.expect_value(t, rf_seq_bad.stdout, "")
-
-		// Scalar followed by `,` (`1,2`) must NOT emit `1\n` before failing on piped `fmt`.
-		rf_comma := invoke_pipe_stdin_async(t, {"fmt"}, transmute([]u8)string("1,2\n"))
-		defer run_out_destroy(&rf_comma)
-		testing.expect_value(t, rf_comma.code, 5)
-		testing.expect_value(t, rf_comma.stdout, "")
+		Pipe_Case :: struct {
+			args:        []string,
+			input:       string,
+			want_code:   int,
+			want_stdout: Maybe(string),
+		}
+		for pc in ([?]Pipe_Case{
+			{{"check", "--from", "ndjson"}, bom_ok, 0, nil},
+			{{"fmt", "--from", "ndjson"}, bom_ok, 0, "{\"a\":1}\n{\"a\":2}\n"},
+			{{"check", "--from", "ndjson"}, bom_mid, 5, nil},
+			{{"check"}, "", 5, nil},
+			{{"fmt"}, "", 5, nil},
+			{{"fmt", "--from", "ndjson"}, "", 0, nil},
+			{{"check", "--seq"}, seq_in, 0, nil},
+			{{"fmt", "--seq"}, seq_in, 0, "\x1e{\n  \"a\": 1\n}\n\x1e{\n  \"a\": 2\n}\n"},
+			{{"fmt", "-c"}, pretty_in, 0, "{\"a\":1}\n{\"a\":2}\n"},
+			{{"fmt", "--from", "ndjson", "--to", "yaml"}, nd_ab, 0, "a: 1\n---\nb: 2\n"},
+			{{"fmt", "--from", "ndjson", "--to", "toml"}, nd_ab, 5, nil},
+			{{"fmt", "--from", "json-seq", "--to", "yaml"}, seq_in, 0, "a: 1\n---\na: 2\n"},
+			{{"fmt", "--seq", "--to", "yaml"}, seq_in, 2, nil},
+			{{"--seq", "-c", "."}, nd_in, 2, ""},
+			{{"check", "--seq"}, nd_in, 2, nil},
+			{{"fmt", "--seq"}, nd_in, 2, ""},
+			{{"fmt"}, "1,2\n", 5, ""},
+		}) {
+			raw: []u8 = transmute([]u8)pc.input if len(pc.input) > 0 else nil
+			r := invoke_pipe_stdin(t, pc.args, raw); defer run_out_destroy(&r)
+			testing.expectf(t, r.code == pc.want_code, "pipe args=%v code=%d want=%d stderr=%q", pc.args, r.code, pc.want_code, r.stderr)
+			if ws, ok := pc.want_stdout.?; ok {
+				testing.expectf(t, r.stdout == ws, "pipe args=%v stdout=%q want=%q", pc.args, r.stdout, ws)
+			}
+		}
 
 		// Multi-record NDJSON larger than `--max-memory` succeeds when each record fits, while a single >limit line fails.
 		multi_small := strings.builder_make(0, 4096, context.allocator)
 		defer strings.builder_destroy(&multi_small)
 		for _ in 0 ..< 80 { strings.write_string(&multi_small, "{\"k\":1234567890}\n") }
 		multi_bytes := transmute([]u8)strings.to_string(multi_small)
-		rc_mem_ok := invoke_pipe_stdin_async(t, {"check", "--from", "ndjson", "--max-memory", "512"}, multi_bytes)
+		rc_mem_ok := invoke_pipe_stdin(t, {"check", "--from", "ndjson", "--max-memory", "512"}, multi_bytes)
 		defer run_out_destroy(&rc_mem_ok)
 		testing.expectf(t, rc_mem_ok.code == 0, "multi-record --max-memory failed: %s", rc_mem_ok.stderr)
 
-		rf_mem_ok := invoke_pipe_stdin_async(t, {"fmt", "--from", "ndjson", "--max-memory", "512"}, multi_bytes)
+		rf_mem_ok := invoke_pipe_stdin(t, {"fmt", "--from", "ndjson", "--max-memory", "512"}, multi_bytes)
 		defer run_out_destroy(&rf_mem_ok)
 		testing.expectf(t, rf_mem_ok.code == 0, "fmt multi-record --max-memory failed: %s", rf_mem_ok.stderr)
 		testing.expect_value(t, len(rf_mem_ok.stdout), len(multi_bytes))
@@ -1290,7 +1130,7 @@ cli_check_and_fmt_piped_stdin_streaming :: proc(t: ^testing.T) {
 		for i in 1 ..< len(oversized) - 2 { oversized[i] = 'a' }
 		oversized[len(oversized) - 2] = '"'
 		oversized[len(oversized) - 1] = '\n'
-		rc_mem := invoke_pipe_stdin_async(t, {"check", "--from", "ndjson", "--max-memory", "1024"}, oversized)
+		rc_mem := invoke_pipe_stdin(t, {"check", "--from", "ndjson", "--max-memory", "1024"}, oversized)
 		defer run_out_destroy(&rc_mem)
 		testing.expect_value(t, rc_mem.code, 5)
 		testing.expect(t, strings.contains(rc_mem.stderr, "memory limit"), rc_mem.stderr)

@@ -2,26 +2,7 @@ package cli_tests
 
 import "core:strings"
 import "core:testing"
-import "stury:cli"
 import "stury:testkit"
-
-@(private = "file")
-invoke_repl :: proc(args: []string, data_in: Maybe([]u8), repl_cmds: string, alloc := context.allocator) -> Run_Out {
-	out_sb := strings.builder_make(alloc)
-	err_sb := strings.builder_make(alloc)
-	code := cli.run_cli(
-		args,
-		data_in,
-		strings.to_writer(&out_sb),
-		strings.to_writer(&err_sb),
-		stdout_is_tty = false,
-		stdin_is_tty = false,
-		alloc = alloc,
-		stderr_is_tty = false,
-		repl_input_override = transmute([]u8)repl_cmds,
-	)
-	return {code = code, stdout = strings.to_string(out_sb), stderr = strings.to_string(err_sb)}
-}
 
 @(test)
 repl_rejects_non_tty_and_invalid_flag_combinations :: proc(t: ^testing.T) {
@@ -107,7 +88,7 @@ repl_interactive_session_cache_recovery_and_pipeline_stdout :: proc(t: ^testing.
 	})
 	defer delete(cmds)
 
-	r := invoke_repl({"--repl", "-c"}, transmute([]u8)sample_data, cmds)
+	r := invoke_str({"--repl", "-c"}, sample_data, repl_input = cmds)
 	defer run_out_destroy(&r)
 
 	testing.expect_value(t, r.code, 0)
@@ -132,7 +113,7 @@ repl_eof_file_modes_languages_and_memory_budget :: proc(t: ^testing.T) {
 	// 1. EOF (Ctrl-D without :quit) with file input and `-r` raw output emits final result cleanly.
 	{
 		jpath := write_tmp_file(t, dir, "users.json", transmute([]u8)string(`{"user":"ada","role":"eng"}`)); defer delete(jpath)
-		r := invoke_repl({"--repl", "-r", jpath}, nil, ".role\n.user\n")
+		r := invoke({"--repl", "-r", jpath}, repl_input = ".role\n.user\n")
 		defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect_value(t, r.stdout, "ada\n")
@@ -141,7 +122,7 @@ repl_eof_file_modes_languages_and_memory_budget :: proc(t: ^testing.T) {
 
 	// 2. Empty session (`:q` immediately) emits nothing to stdout and exits 0.
 	{
-		r := invoke_repl({"--repl", "-c"}, transmute([]u8)string(`{"a":1}`), ":q\n")
+		r := invoke_str({"--repl", "-c"}, `{"a":1}`, repl_input = ":q\n")
 		defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect_value(t, r.stdout, "")
@@ -149,7 +130,7 @@ repl_eof_file_modes_languages_and_memory_budget :: proc(t: ^testing.T) {
 
 	// 3. `-n` null input + `--arg` variable binding works in `--repl`.
 	{
-		r := invoke_repl({"--repl", "-n", "-c", "--arg", "who", "stury"}, nil, "$who\n{greeting: $who}\n:q\n")
+		r := invoke({"--repl", "-n", "-c", "--arg", "who", "stury"}, repl_input = "$who\n{greeting: $who}\n:q\n")
 		defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect_value(t, r.stdout, "{\"greeting\":\"stury\"}\n")
@@ -158,7 +139,7 @@ repl_eof_file_modes_languages_and_memory_budget :: proc(t: ^testing.T) {
 	// 4. `--slurp` NDJSON input and `--to yaml` output.
 	{
 		nd := "{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n"
-		r := invoke_repl({"--repl", "-s", "--to", "yaml"}, transmute([]u8)nd, "map(.n) | {total: add}\n:q\n")
+		r := invoke_str({"--repl", "-s", "--to", "yaml"}, nd, repl_input = "map(.n) | {total: add}\n:q\n")
 		defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect_value(t, r.stdout, "total: 6\n")
@@ -167,13 +148,13 @@ repl_eof_file_modes_languages_and_memory_budget :: proc(t: ^testing.T) {
 	// 5. `--jsonpath` and `--sql` modes work in `--repl` using `serve`'s compile cache.
 	{
 		data := `[{"id":1,"v":10},{"id":2,"v":25}]`
-		rjp := invoke_repl({"--repl", "-c", "--jsonpath"}, transmute([]u8)data, "$[?@.v > 15].id\n$[?@.v > 15].id\n:cache\n:q\n")
+		rjp := invoke_str({"--repl", "-c", "--jsonpath"}, data, repl_input = "$[?@.v > 15].id\n$[?@.v > 15].id\n:cache\n:q\n")
 		defer run_out_destroy(&rjp)
 		testing.expect_value(t, rjp.code, 0)
 		testing.expect_value(t, rjp.stdout, "2\n")
 		testing.expect(t, strings.contains(rjp.stderr, "cache: hits=1 misses=1 entries=1"), rjp.stderr)
 
-		rsql := invoke_repl({"--repl", "-c", "--sql"}, transmute([]u8)data, "SELECT id FROM _ WHERE v > 15\n:q\n")
+		rsql := invoke_str({"--repl", "-c", "--sql"}, data, repl_input = "SELECT id FROM _ WHERE v > 15\n:q\n")
 		defer run_out_destroy(&rsql)
 		testing.expect_value(t, rsql.code, 0)
 		testing.expect_value(t, rsql.stdout, "{\"id\":2}\n")
@@ -185,7 +166,7 @@ repl_eof_file_modes_languages_and_memory_budget :: proc(t: ^testing.T) {
 		big_payload := strings.concatenate({"{\"s\":\"", pad, "\"}"}); defer delete(big_payload)
 		big_f2 := write_tmp_file(t, dir, "big2.json", transmute([]u8)big_payload); defer delete(big_f2)
 
-		rm := invoke_repl({"--repl", "--max-memory", "2048", big_f2}, nil, ".\n:q\n")
+		rm := invoke({"--repl", "--max-memory", "2048", big_f2}, repl_input = ".\n:q\n")
 		defer run_out_destroy(&rm)
 		testing.expect_value(t, rm.code, 5)
 		testing.expect(t, strings.contains(rm.stderr, "memory limit"), rm.stderr)
@@ -203,7 +184,7 @@ repl_slurpfile_ndjson_and_output_memory_budget :: proc(t: ^testing.T) {
 		nd_path := write_tmp_file(t, dir, "data.ndjson", transmute([]u8)string("{\"k\":\"alpha\",\"n\":10}\n{\"k\":\"beta\",\"n\":20}\n{\"k\":\"gamma\",\"n\":30}\n"))
 		defer delete(nd_path)
 		cmds := "$x | length\n$x | map(.k) | join(\"-\")\n{names: ($x | map(.k)), sum: ($x | map(.n) | add), base: .base}\n:q\n"
-		r := invoke_repl({"--repl", "-c", "--slurpfile", "x", nd_path}, transmute([]u8)string(`{"base":5}`), cmds)
+		r := invoke_str({"--repl", "-c", "--slurpfile", "x", nd_path}, `{"base":5}`, repl_input = cmds)
 		defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect_value(t, r.stdout, "{\"names\":[\"alpha\",\"beta\",\"gamma\"],\"sum\":60,\"base\":5}\n")
@@ -219,7 +200,7 @@ repl_slurpfile_ndjson_and_output_memory_budget :: proc(t: ^testing.T) {
 		payload := strings.concatenate({"{\"s\":\"", pad, "\",\"ok\":42}"}); defer delete(payload)
 		// 256 KiB budget: fits 32 KiB input + small `.ok` output, but rejects repeating `.s` 8x (256 KiB+).
 		cmds := ".ok\n[range(8) | .s] | join(\"\")\n:q\n"
-		r := invoke_repl({"--repl", "-c", "--max-memory", "262144"}, transmute([]u8)payload, cmds)
+		r := invoke_str({"--repl", "-c", "--max-memory", "262144"}, payload, repl_input = cmds)
 		defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect_value(t, r.stdout, "42\n")
@@ -232,7 +213,7 @@ repl_slurpfile_ndjson_and_output_memory_budget :: proc(t: ^testing.T) {
 	{
 		pad := strings.repeat("y", 163840); defer delete(pad)
 		payload := strings.concatenate({"{\"s\":\"", pad, "\"}"}); defer delete(payload)
-		r := invoke_repl({"--repl", "-c", "--max-memory", "262144"}, transmute([]u8)payload, ".s\n:q\n")
+		r := invoke_str({"--repl", "-c", "--max-memory", "262144"}, payload, repl_input = ".s\n:q\n")
 		defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect_value(t, r.stdout, "")
@@ -246,20 +227,13 @@ repl_query_output_amplification_cap :: proc(t: ^testing.T) {
 
 	// Deeply nested document (3400 deep): pretty-printing with a wide indent blows
 	// past the 64 MiB / 100x amplification cap from a ~7 KiB cached input.
-	nest_sb := strings.builder_make(); defer strings.builder_destroy(&nest_sb)
-	for _ in 0 ..< 3400 { strings.write_byte(&nest_sb, '[') }
-	for _ in 0 ..< 3400 { strings.write_byte(&nest_sb, ']') }
-	nest := strings.to_string(nest_sb)
-	data_sb := strings.builder_make(); defer strings.builder_destroy(&data_sb)
-	strings.write_string(&data_sb, `{"a":1,"n":`)
-	strings.write_string(&data_sb, nest)
-	strings.write_string(&data_sb, "}")
-	data := strings.to_string(data_sb)
+	nest := make_deep_json(3400, "[", "]", ""); defer delete(nest)
+	data := strings.concatenate({`{"a":1,"n":`, nest, "}"}); defer delete(data)
 
 	// A normal filter succeeds, an amplifying filter fails with the budget
 	// diagnostic (no partial preview/stdout committed), and `:q` still emits
 	// the last successful filter's output.
-	r := invoke_repl({"--repl", "--indent", "7"}, transmute([]u8)data, ".a\n.\n:q\n")
+	r := invoke_str({"--repl", "--indent", "7"}, data, repl_input = ".a\n.\n:q\n")
 	defer run_out_destroy(&r)
 	testing.expect_value(t, r.code, 0)
 	testing.expect_value(t, r.stdout, "1\n")
@@ -272,11 +246,8 @@ repl_query_output_amplification_cap :: proc(t: ^testing.T) {
 	// budget/memory diagnostic naming `--max-memory` and commits no stdout.
 	// (In the buffered REPL the budgeted allocator may trip before the cap
 	// flush, so either budget diagnostic is accepted here.)
-	small_sb := strings.builder_make(); defer strings.builder_destroy(&small_sb)
-	for _ in 0 ..< 200 { strings.write_byte(&small_sb, '[') }
-	for _ in 0 ..< 200 { strings.write_byte(&small_sb, ']') }
-	small_nest := strings.to_string(small_sb)
-	rm := invoke_repl({"--repl", "--max-memory", "131072", "--indent", "7"}, transmute([]u8)small_nest, ".\n:q\n")
+	small_nest := make_deep_json(200, "[", "]", ""); defer delete(small_nest)
+	rm := invoke_str({"--repl", "--max-memory", "131072", "--indent", "7"}, small_nest, repl_input = ".\n:q\n")
 	defer run_out_destroy(&rm)
 	testing.expect_value(t, rm.code, 0)
 	testing.expect_value(t, rm.stdout, "")

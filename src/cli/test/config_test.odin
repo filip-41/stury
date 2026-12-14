@@ -10,43 +10,6 @@ import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:testkit"
 
-@(private = "file")
-invoke_cfg :: proc(
-	args: []string,
-	cwd: string,
-	stdin_bytes: Maybe([]u8) = nil,
-	stdout_tty := false,
-	stdin_tty := false,
-	stdin_null := false,
-	env_config: Maybe(string) = nil,
-	discover := true,
-	alloc := context.allocator,
-) -> Run_Out {
-	ob := strings.builder_make(alloc)
-	eb := strings.builder_make(alloc)
-	code := cli.run_cli(
-		args,
-		stdin_bytes,
-		strings.to_writer(&ob),
-		strings.to_writer(&eb),
-		stdout_is_tty   = stdout_tty,
-		stdin_is_tty    = stdin_tty,
-		alloc           = alloc,
-		discover_config = discover,
-		stdin_is_null   = stdin_null,
-		config_cwd      = cwd,
-		env_config      = env_config,
-	)
-	return {code = code, stdout = strings.to_string(ob), stderr = strings.to_string(eb)}
-}
-
-@(private = "file")
-make_subdir :: proc(t: ^testing.T, base, rel: string, alloc := context.allocator) -> string {
-	p := join_path(t, base, rel, alloc)
-	err := os.make_directory_all(p)
-	testing.expectf(t, err == nil, "make_directory_all %s failed: %v", p, err)
-	return p
-}
 
 @(test)
 config_discovery_precedence_and_conflicts :: proc(t: ^testing.T) {
@@ -60,7 +23,7 @@ config_discovery_precedence_and_conflicts :: proc(t: ^testing.T) {
 	cfg_path := write_tmp_file(t, repo, "stury.toml", transmute([]u8)string("version = 1\n[defaults]\ndups = \"refuse\"\n")); defer delete(cfg_path)
 
 	{
-		r := invoke_cfg({"config"}, sub); defer run_out_destroy(&r)
+		r := invoke({"config"}, discover_config = true, config_cwd = sub); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect(t, strings.contains(r.stdout, "stury.toml"), r.stdout)
 		testing.expect(t, strings.contains(r.stdout, "defaults.dups: refuse"), r.stdout)
@@ -71,7 +34,7 @@ config_discovery_precedence_and_conflicts :: proc(t: ^testing.T) {
 	dot_sub := make_subdir(t, dot_repo, "sub"); defer delete(dot_sub)
 	dot_cfg := write_tmp_file(t, dot_repo, ".stury.toml", transmute([]u8)string("[defaults]\nthreads = 2\n")); defer delete(dot_cfg)
 	{
-		r := invoke_cfg({"config"}, dot_sub); defer run_out_destroy(&r)
+		r := invoke({"config"}, discover_config = true, config_cwd = dot_sub); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect(t, strings.contains(r.stdout, ".stury.toml"), r.stdout)
 		testing.expect(t, strings.contains(r.stdout, "defaults.threads: 2"), r.stdout)
@@ -84,7 +47,7 @@ config_discovery_precedence_and_conflicts :: proc(t: ^testing.T) {
 	inner_git := write_tmp_file(t, inner, ".git", transmute([]u8)string("gitdir: /nowhere\n")); defer delete(inner_git)
 	inner_sub := make_subdir(t, inner, "nested"); defer delete(inner_sub)
 	{
-		r := invoke_cfg({"config"}, inner_sub); defer run_out_destroy(&r)
+		r := invoke({"config"}, discover_config = true, config_cwd = inner_sub); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect_value(t, r.stdout, "config: none\n")
 	}
@@ -95,7 +58,7 @@ config_discovery_precedence_and_conflicts :: proc(t: ^testing.T) {
 	pkg := make_subdir(t, mono, "services/billing"); defer delete(pkg)
 	pkg_cfg := write_tmp_file(t, pkg, "stury.toml", transmute([]u8)string("[defaults]\nthreads = 3\n")); defer delete(pkg_cfg)
 	{
-		r := invoke_cfg({"config"}, pkg); defer run_out_destroy(&r)
+		r := invoke({"config"}, discover_config = true, config_cwd = pkg); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect(t, strings.contains(r.stdout, "billing/stury.toml"), r.stdout)
 		testing.expect(t, strings.contains(r.stdout, "defaults.threads: 3"), r.stdout)
@@ -107,7 +70,7 @@ config_discovery_precedence_and_conflicts :: proc(t: ^testing.T) {
 	plain_both := write_tmp_file(t, both, "stury.toml", transmute([]u8)string("version = 1\n")); defer delete(plain_both)
 	dot_both := write_tmp_file(t, both, ".stury.toml", transmute([]u8)string("version = 1\n")); defer delete(dot_both)
 	{
-		r := invoke_cfg({"config"}, both); defer run_out_destroy(&r)
+		r := invoke({"config"}, discover_config = true, config_cwd = both); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 2)
 		testing.expect(t, strings.contains(r.stderr, "both stury.toml and .stury.toml exist"), r.stderr)
 	}
@@ -115,32 +78,32 @@ config_discovery_precedence_and_conflicts :: proc(t: ^testing.T) {
 	// 6. Precedence: `--no-config` > `--config PATH` > `STURY_CONFIG` > upward discovery.
 	{
 		// STURY_CONFIG overrides upward discovery.
-		r := invoke_cfg({"config"}, sub, env_config = dot_cfg); defer run_out_destroy(&r)
+		r := invoke({"config"}, env_config = dot_cfg, discover_config = true, config_cwd = sub); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect(t, strings.contains(r.stdout, ".stury.toml"), r.stdout)
 	}
 	{
 		// --config overrides STURY_CONFIG.
-		r := invoke_cfg({"config", "--config", cfg_path}, sub, env_config = dot_cfg); defer run_out_destroy(&r)
+		r := invoke({"config", "--config", cfg_path}, env_config = dot_cfg, discover_config = true, config_cwd = sub); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect(t, strings.contains(r.stdout, "repo/stury.toml"), r.stdout)
 	}
 	{
 		// --no-config disables both discovery and STURY_CONFIG.
-		r := invoke_cfg({"config", "--no-config"}, sub, env_config = dot_cfg); defer run_out_destroy(&r)
+		r := invoke({"config", "--no-config"}, env_config = dot_cfg, discover_config = true, config_cwd = sub); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect_value(t, r.stdout, "config: none\n")
 	}
 	{
 		// --config and --no-config are mutually exclusive.
-		r := invoke_cfg({"config", "--config", cfg_path, "--no-config"}, sub); defer run_out_destroy(&r)
+		r := invoke({"config", "--config", cfg_path, "--no-config"}, discover_config = true, config_cwd = sub); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 2)
 		testing.expect(t, strings.contains(r.stderr, "mutually exclusive"), r.stderr)
 	}
 	{
 		// Missing explicit --config exits 2.
 		missing := join_path(t, root, "does-not-exist.toml"); defer delete(missing)
-		r := invoke_cfg({"config", "--config", missing}, sub); defer run_out_destroy(&r)
+		r := invoke({"config", "--config", missing}, discover_config = true, config_cwd = sub); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 2)
 		testing.expect(t, strings.contains(r.stderr, "Could not open"), r.stderr)
 	}
@@ -183,7 +146,7 @@ config_validation_unknown_keys_and_semantics :: proc(t: ^testing.T) {
 	for bc in bad_cases {
 		err := os.write_entire_file(cfg_file, transmute([]u8)bc.toml)
 		testing.expectf(t, err == nil, "%s: write failed", bc.name)
-		r := invoke_cfg({"config", "--check"}, dir); defer run_out_destroy(&r)
+		r := invoke({"config", "--check"}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r)
 		testing.expectf(t, r.code == 2, "%s: expected exit 2, got %d (stderr=%q)", bc.name, r.code, r.stderr)
 		testing.expectf(t, strings.contains(r.stderr, bc.want_in), "%s: expected %q in stderr=%q", bc.name, bc.want_in, r.stderr)
 	}
@@ -191,7 +154,7 @@ config_validation_unknown_keys_and_semantics :: proc(t: ^testing.T) {
 	// Valid TOML 1.1 compact 1-line inline table array syntax parses and validates cleanly.
 	compact_toml := "version = 1\nrules = [\n  { files = [\"*.json\"], schema = \"s.json\", dups = \"refuse\" },\n  { files = [\".eslintrc\"], format = \"jsonc\" },\n]\n"
 	testing.expect_value(t, os.write_entire_file(cfg_file, transmute([]u8)compact_toml), nil)
-	r := invoke_cfg({"config", "--check"}, dir); defer run_out_destroy(&r)
+	r := invoke({"config", "--check"}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r)
 	testing.expectf(t, r.code == 0, "compact TOML 1.1 config failed: %q", r.stderr)
 }
 
@@ -243,7 +206,7 @@ format = "jsonc"
 	// 1. Walking repo skips `vendor/broken.json`, skips schema on `fixtures/` and `relaxed.yaml`, validates `.eslintrc` as jsonc,
 	//    and catches missing `replicas` on `k8s/prod/deploy.yaml` via rule #2 override.
 	{
-		r := invoke_cfg({"check", repo}, repo); defer run_out_destroy(&r)
+		r := invoke({"check", repo}, discover_config = true, config_cwd = repo); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 1)
 		testing.expect(t, strings.contains(r.stderr, "deploy.yaml"), r.stderr)
 		testing.expect(t, strings.contains(r.stderr, "replicas"), r.stderr)
@@ -256,7 +219,7 @@ format = "jsonc"
 	// 2. Fix prod file; verify rule #2 inherits `dups = "refuse"` from rule #1.
 	testing.expect_value(t, os.write_entire_file(f_prod_bad, transmute([]u8)string("kind: Deployment\nreplicas: 2\nreplicas: 3\n")), nil)
 	{
-		r := invoke_cfg({"check", f_prod_bad}, repo); defer run_out_destroy(&r)
+		r := invoke({"check", f_prod_bad}, discover_config = true, config_cwd = repo); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 1)
 		testing.expect(t, strings.contains(r.stderr, "duplicate") || strings.contains(r.stderr, "Duplicate"), r.stderr)
 	}
@@ -264,7 +227,7 @@ format = "jsonc"
 	// 3. Fix duplicate key -> whole repo passes cleanly, including extensionless `.eslintrc`!
 	testing.expect_value(t, os.write_entire_file(f_prod_bad, transmute([]u8)string("kind: Deployment\nreplicas: 2\n")), nil)
 	{
-		r := invoke_cfg({"check", "--explain-config", repo}, repo); defer run_out_destroy(&r)
+		r := invoke({"check", "--explain-config", repo}, discover_config = true, config_cwd = repo); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect(t, strings.contains(r.stderr, ".eslintrc: format=jsonc"), r.stderr)
 		testing.expect(t, strings.contains(r.stderr, "(rules #1, #2)"), r.stderr)
@@ -272,7 +235,7 @@ format = "jsonc"
 
 	// 4. Explicitly named excluded file (`vendor/broken.json`) is still checked (not skipped by `[files].exclude`).
 	{
-		r := invoke_cfg({"check", f_vendor_bad}, repo); defer run_out_destroy(&r)
+		r := invoke({"check", f_vendor_bad}, discover_config = true, config_cwd = repo); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 5)
 	}
 
@@ -281,9 +244,9 @@ format = "jsonc"
 	ext_file := write_tmp_file(t, ext_dir, "other.yaml", transmute([]u8)string("no_kind: 1\n")); defer delete(ext_file)
 	unanchored_cfg := write_tmp_file(t, repo, "shared.toml", transmute([]u8)string("[[rules]]\nfiles = [\"*.yaml\"]\nschema = \"schemas/base.json\"\n")); defer delete(unanchored_cfg)
 	{
-		r1 := invoke_cfg({"check", ext_file}, repo); defer run_out_destroy(&r1)
+		r1 := invoke({"check", ext_file}, discover_config = true, config_cwd = repo); defer run_out_destroy(&r1)
 		testing.expect_value(t, r1.code, 0)
-		r2 := invoke_cfg({"check", "--config", unanchored_cfg, ext_file}, ext_dir); defer run_out_destroy(&r2)
+		r2 := invoke({"check", "--config", unanchored_cfg, ext_file}, discover_config = true, config_cwd = ext_dir); defer run_out_destroy(&r2)
 		testing.expect_value(t, r2.code, 1)
 		testing.expect(t, strings.contains(r2.stderr, "kind"), r2.stderr)
 	}
@@ -322,13 +285,12 @@ schema = "s.json"
 redact = ["/token"]
 `
 	cfg := write_tmp_file(t, dir, "stury.toml", transmute([]u8)cfg_toml); defer delete(cfg)
-	data := write_tmp_file(t, dir, "data.json", transmute([]u8)string("{\"b\":1,\"a\":2,\"a\":3}\n")); defer delete(data)
 	plain := write_tmp_file(t, dir, "plain.json", transmute([]u8)string("{\"b\":1,\"a\":2}\n")); defer delete(plain)
 	red_file := write_tmp_file(t, dir, "data.json", transmute([]u8)string("{\"secret\":\"TOPSECRET\",\"token\":\"TOKVAL\"}\n")); defer delete(red_file)
 
 	// 1. Redact unions `[check].redact` + `[[rules]].redact`.
 	{
-		r := invoke_cfg({"check", "--report", "problem", red_file}, dir); defer run_out_destroy(&r)
+		r := invoke({"check", "--report", "problem", red_file}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 1)
 		testing.expect(t, !strings.contains(r.stdout, "TOPSECRET"), r.stdout)
 		testing.expect(t, !strings.contains(r.stdout, "TOKVAL"), r.stdout)
@@ -336,45 +298,42 @@ redact = ["/token"]
 
 	// 2. CLI `--schema` overrides rule `schema`.
 	{
-		r := invoke_cfg({"check", "--schema", cli_sch, red_file}, dir); defer run_out_destroy(&r)
+		r := invoke({"check", "--schema", cli_sch, red_file}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 	}
 
 	// 3. CLI `--dups last` overrides `[defaults].dups = "refuse"`.
 	dup_file := write_tmp_file(t, dir, "dup.json", transmute([]u8)string("{\"a\":1,\"a\":2}\n")); defer delete(dup_file)
 	{
-		r_cfg := invoke_cfg({"check", dup_file}, dir); defer run_out_destroy(&r_cfg)
+		r_cfg := invoke({"check", dup_file}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_cfg)
 		testing.expect_value(t, r_cfg.code, 5)
-		r_cli := invoke_cfg({"check", "--dups", "last", dup_file}, dir); defer run_out_destroy(&r_cli)
+		r_cli := invoke({"check", "--dups", "last", dup_file}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_cli)
 		testing.expect_value(t, r_cli.code, 0)
 	}
 
 	// 4. `[fmt]` indent=4 + sort_keys=true applies to `stury fmt`, does NOT affect plain `stury '.'`, and CLI `-c` / `--tab` / `--indent 2` override `[fmt]`.
 	{
-		r_fmt := invoke_cfg({"fmt", plain}, dir); defer run_out_destroy(&r_fmt)
+		r_fmt := invoke({"fmt", plain}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_fmt)
 		testing.expect_value(t, r_fmt.code, 0)
 		testing.expect_value(t, r_fmt.stdout, "{\n    \"a\": 2,\n    \"b\": 1\n}\n")
 
-		r_cli_c := invoke_cfg({"fmt", "-c", plain}, dir); defer run_out_destroy(&r_cli_c)
+		r_cli_c := invoke({"fmt", "-c", plain}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_cli_c)
 		testing.expect_value(t, r_cli_c.code, 0)
 		testing.expect_value(t, r_cli_c.stdout, "{\"a\":2,\"b\":1}\n")
 
-		r_cli_tab := invoke_cfg({"fmt", "--tab", plain}, dir); defer run_out_destroy(&r_cli_tab)
+		r_cli_tab := invoke({"fmt", "--tab", plain}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_cli_tab)
 		testing.expect_value(t, r_cli_tab.code, 0)
 		testing.expect_value(t, r_cli_tab.stdout, "{\n\t\"a\": 2,\n\t\"b\": 1\n}\n")
 
 		// Plain query keeps standard jq indent=2 & original key order (`b` before `a`).
-		r_q := invoke_cfg({"'.'", plain}, dir); defer run_out_destroy(&r_q)
-		// Note: `'.'` as filter with quotes would be invalid jq; pass `.` directly.
-		_ = r_q
-		r_q2 := invoke_cfg({".", plain}, dir); defer run_out_destroy(&r_q2)
-		testing.expect_value(t, r_q2.code, 0)
-		testing.expect_value(t, r_q2.stdout, "{\n  \"b\": 1,\n  \"a\": 2\n}\n")
+		r_q := invoke({".", plain}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_q)
+		testing.expect_value(t, r_q.code, 0)
+		testing.expect_value(t, r_q.stdout, "{\n  \"b\": 1,\n  \"a\": 2\n}\n")
 	}
 
 	// 5. `[defaults].lib_dirs` loads jq module relative to `config_dir`.
 	{
-		r := invoke_cfg({"-n", `include "helpers"; 21 | twice`}, dir); defer run_out_destroy(&r)
+		r := invoke({"-n", `include "helpers"; 21 | twice`}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect_value(t, r.stdout, "42\n")
 	}
@@ -427,7 +386,7 @@ lang = "jsonpath"
 
 	// 1. `--update-baseline` records BOTH data-file and `[[filters]]` findings anchored to `config_dir` (NOT `.ci/`).
 	{
-		r := invoke_cfg({"check", "--update-baseline", bl_path, repo}, repo); defer run_out_destroy(&r)
+		r := invoke({"check", "--update-baseline", bl_path, repo}, discover_config = true, config_cwd = repo); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect(t, strings.contains(r.stderr, "2 entries"), r.stderr)
 
@@ -442,14 +401,14 @@ lang = "jsonpath"
 
 	// 2. Subsequent `stury check` uses `[check].baseline` and suppresses both baselined findings -> exit 0.
 	{
-		r := invoke_cfg({"check", repo}, repo); defer run_out_destroy(&r)
+		r := invoke({"check", repo}, discover_config = true, config_cwd = repo); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect(t, strings.contains(r.stderr, "2 baselined, 0 new"), r.stderr)
 	}
 
 	// 3. `--no-baseline` bypasses `[check].baseline` while keeping `[[rules]]` and `[[filters]]` active -> exit 1!
 	{
-		r := invoke_cfg({"check", "--no-baseline", "--report", "sarif", repo}, repo); defer run_out_destroy(&r)
+		r := invoke({"check", "--no-baseline", "--report", "sarif", repo}, discover_config = true, config_cwd = repo); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 1)
 		testing.expect(t, strings.contains(r.stdout, `"sub/data/ev.json"`), r.stdout)
 		testing.expect(t, strings.contains(r.stdout, `"queries/bad.jq"`), r.stdout)
@@ -457,20 +416,20 @@ lang = "jsonpath"
 
 	// 4. Running SARIF from subdirectory still anchors URI to `config_dir` (`sub/data/ev.json`).
 	{
-		r := invoke_cfg({"check", "--no-baseline", "--report", "sarif", bad_data}, data_dir); defer run_out_destroy(&r)
+		r := invoke({"check", "--no-baseline", "--report", "sarif", bad_data}, discover_config = true, config_cwd = data_dir); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 1)
 		testing.expect(t, strings.contains(r.stdout, `"sub/data/ev.json"`), r.stdout)
 	}
 
 	// 5. `--baseline-root` explicitly overrides `base_dir` outside config.
 	{
-		r := invoke_cfg({"check", "--no-config", "--schema", sch, "--baseline-root", repo, "--report", "sarif", bad_data}, data_dir); defer run_out_destroy(&r)
+		r := invoke({"check", "--no-config", "--schema", sch, "--baseline-root", repo, "--report", "sarif", bad_data}, discover_config = true, config_cwd = data_dir); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 1)
 		testing.expect(t, strings.contains(r.stdout, `"sub/data/ev.json"`), r.stdout)
 	}
 	{
 		bad_root := join_path(t, repo, "no-such-dir"); defer delete(bad_root)
-		r := invoke_cfg({"check", "--no-config", "--baseline-root", bad_root, bad_data}, data_dir); defer run_out_destroy(&r)
+		r := invoke({"check", "--no-config", "--baseline-root", bad_root, bad_data}, discover_config = true, config_cwd = data_dir); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 2)
 		testing.expect(t, strings.contains(r.stderr, "is not a directory"), r.stderr)
 	}
@@ -486,49 +445,49 @@ config_no_arg_walk_stdin_and_fmt_safety :: proc(t: ^testing.T) {
 
 	// 1. Config loaded + stdin TTY (even when stdout is redirected, i.e. stdout_tty=false!) -> auto-walks `.`.
 	{
-		r := invoke_cfg({"check", "--report", "json"}, dir, stdout_tty = false, stdin_tty = true); defer run_out_destroy(&r)
+		r := invoke({"check", "--report", "json"}, stdout_tty = false, stdin_tty = true, discover_config = true, config_cwd = dir); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect(t, strings.contains(r.stdout, `"diagnostics": []`), r.stdout)
 	}
 
 	// 2. Config loaded + stdin `/dev/null` (CI runners) -> auto-walks `.` for `check`, `fmt --check`, and `fmt --diff`.
 	{
-		r_chk := invoke_cfg({"check"}, dir, stdin_null = true); defer run_out_destroy(&r_chk)
+		r_chk := invoke({"check"}, stdin_null = true, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_chk)
 		testing.expect_value(t, r_chk.code, 0)
 
-		r_fmt_chk := invoke_cfg({"fmt", "--check"}, dir, stdin_null = true); defer run_out_destroy(&r_fmt_chk)
+		r_fmt_chk := invoke({"fmt", "--check"}, stdin_null = true, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_fmt_chk)
 		testing.expect_value(t, r_fmt_chk.code, 1)
 		testing.expect(t, strings.contains(r_fmt_chk.stderr, "a.json"), r_fmt_chk.stderr)
 
-		r_fmt_diff := invoke_cfg({"fmt", "--diff"}, dir, stdin_null = true); defer run_out_destroy(&r_fmt_diff)
+		r_fmt_diff := invoke({"fmt", "--diff"}, stdin_null = true, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_fmt_diff)
 		testing.expect_value(t, r_fmt_diff.code, 0)
 		testing.expect(t, strings.contains(r_fmt_diff.stdout, "--- "), r_fmt_diff.stdout)
 	}
 
 	// 3. Config loaded + piped stdin (`Stdin_Kind.Stream`) -> still validates stdin!
 	{
-		r_ok := invoke_cfg({"check"}, dir, stdin_bytes = transmute([]u8)string(`{"x":1}`)); defer run_out_destroy(&r_ok)
+		r_ok := invoke({"check"}, stdin_bytes = transmute([]u8)string(`{"x":1}`), discover_config = true, config_cwd = dir); defer run_out_destroy(&r_ok)
 		testing.expect_value(t, r_ok.code, 0)
 
-		r_empty := invoke_cfg({"check"}, dir, stdin_bytes = transmute([]u8)string("")); defer run_out_destroy(&r_empty)
+		r_empty := invoke({"check"}, stdin_bytes = transmute([]u8)string(""), discover_config = true, config_cwd = dir); defer run_out_destroy(&r_empty)
 		testing.expect_value(t, r_empty.code, 5)
 		testing.expect(t, strings.contains(r_empty.stderr, "hint: pass '.'"), r_empty.stderr)
 	}
 
 	// 4. `stury fmt -i` with no args MUST still exit 2 for safety even with config + TTY/null stdin.
 	{
-		r1 := invoke_cfg({"fmt", "-i"}, dir, stdin_tty = true); defer run_out_destroy(&r1)
+		r1 := invoke({"fmt", "-i"}, stdin_tty = true, discover_config = true, config_cwd = dir); defer run_out_destroy(&r1)
 		testing.expect_value(t, r1.code, 2)
 		testing.expect(t, strings.contains(r1.stderr, "--in-place requires at least one file"), r1.stderr)
 
-		r2 := invoke_cfg({"fmt", "-i"}, dir, stdin_null = true); defer run_out_destroy(&r2)
+		r2 := invoke({"fmt", "-i"}, stdin_null = true, discover_config = true, config_cwd = dir); defer run_out_destroy(&r2)
 		testing.expect_value(t, r2.code, 2)
 	}
 
 	// 5. Without config + TTY stdin & stdout -> `stury fmt --check` prints help and exits 2.
 	no_cfg_dir := make_tmp_dir(t); defer drop_tmp_dir(no_cfg_dir)
 	{
-		r := invoke_cfg({"fmt", "--check"}, no_cfg_dir, stdout_tty = true, stdin_tty = true); defer run_out_destroy(&r)
+		r := invoke({"fmt", "--check"}, stdout_tty = true, stdin_tty = true, discover_config = true, config_cwd = no_cfg_dir); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 2)
 		testing.expect(t, strings.contains(r.stderr, "Usage: stury fmt"), r.stderr)
 	}
@@ -544,7 +503,7 @@ config_subcommand_explain_and_schema_parity :: proc(t: ^testing.T) {
 
 	// 1. `stury config --json` emits valid JSON with expected fields.
 	{
-		r := invoke_cfg({"config", "--json"}, dir); defer run_out_destroy(&r)
+		r := invoke({"config", "--json"}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		doc, berr := engine.build(transmute([]u8)r.stdout, engine.spec_of_id(.Json), {}, context.allocator)
 		testing.expect_value(t, berr, nil)
@@ -554,32 +513,32 @@ config_subcommand_explain_and_schema_parity :: proc(t: ^testing.T) {
 
 	// 2. `stury config --check` returns 0 on valid config, 2 when no config, and 2 on invalid flags/args.
 	{
-		r_ok := invoke_cfg({"config", "--check"}, dir); defer run_out_destroy(&r_ok)
+		r_ok := invoke({"config", "--check"}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_ok)
 		testing.expect_value(t, r_ok.code, 0)
 
-		r_none := invoke_cfg({"config", "--check", "--no-config"}, dir); defer run_out_destroy(&r_none)
+		r_none := invoke({"config", "--check", "--no-config"}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_none)
 		testing.expect_value(t, r_none.code, 2)
 
-		r_bad_arg := invoke_cfg({"config", "extra.toml"}, dir); defer run_out_destroy(&r_bad_arg)
+		r_bad_arg := invoke({"config", "extra.toml"}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_bad_arg)
 		testing.expect_value(t, r_bad_arg.code, 2)
 
-		r_bad_flag := invoke_cfg({"config", "-c"}, dir); defer run_out_destroy(&r_bad_flag)
+		r_bad_flag := invoke({"config", "-c"}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_bad_flag)
 		testing.expect_value(t, r_bad_flag.code, 2)
 	}
 
 	// 3. `stury fmt --explain-config` and `stury --explain` print config header when active.
 	{
-		r_fmt := invoke_cfg({"fmt", "--explain-config", f}, dir); defer run_out_destroy(&r_fmt)
+		r_fmt := invoke({"fmt", "--explain-config", f}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_fmt)
 		testing.expect_value(t, r_fmt.code, 0)
 		testing.expect(t, strings.contains(r_fmt.stderr, "config: "), r_fmt.stderr)
 		testing.expect(t, strings.contains(r_fmt.stderr, "indent=4"), r_fmt.stderr)
 		testing.expect(t, strings.contains(r_fmt.stderr, "(rules #1)"), r_fmt.stderr)
 
-		r_q := invoke_cfg({"--explain", ".", f}, dir); defer run_out_destroy(&r_q)
+		r_q := invoke({"--explain", ".", f}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_q)
 		testing.expect_value(t, r_q.code, 0)
 		testing.expect(t, strings.contains(r_q.stderr, "config: "), r_q.stderr)
 
-		r_q_nocfg := invoke_cfg({"--explain", "--no-config", ".", f}, dir); defer run_out_destroy(&r_q_nocfg)
+		r_q_nocfg := invoke({"--explain", "--no-config", ".", f}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_q_nocfg)
 		testing.expect_value(t, r_q_nocfg.code, 0)
 		testing.expect(t, !strings.contains(r_q_nocfg.stderr, "config: "), r_q_nocfg.stderr)
 	}
@@ -630,13 +589,13 @@ config_defaults_families_and_anchored_exclude :: proc(t: ^testing.T) {
 
 	// 1. YAML/XML/DSV [defaults] must not fail a JSON-only directory walk, and anchored `vendor/**` skips top-level `vendor/`.
 	{
-		r := invoke_cfg({"check", dir}, dir); defer run_out_destroy(&r)
+		r := invoke({"check", dir}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 	}
 
 	// 2. Explicit CLI `--yaml-schema` on a JSON-only directory walk still fails with exit 2.
 	{
-		r := invoke_cfg({"check", "--yaml-schema", "1.1", dir}, dir); defer run_out_destroy(&r)
+		r := invoke({"check", "--yaml-schema", "1.1", dir}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 2)
 		testing.expect(t, strings.contains(r.stderr, "--yaml-schema applies to YAML input"), r.stderr)
 	}
@@ -644,7 +603,7 @@ config_defaults_families_and_anchored_exclude :: proc(t: ^testing.T) {
 	// 3. Anchored `[files].exclude = ["vendor/**"]` must NOT skip nested `sub/vendor/bad.json`.
 	sv_bad := write_tmp_file(t, sub_vendor, "bad.json", transmute([]u8)string("{broken")); defer delete(sv_bad)
 	{
-		r := invoke_cfg({"check", dir}, dir); defer run_out_destroy(&r)
+		r := invoke({"check", dir}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 5)
 		testing.expect(t, strings.contains(r.stderr, "sub"), r.stderr)
 		testing.expect(t, !strings.contains(r.stderr, v_bad), r.stderr)
@@ -662,10 +621,10 @@ config_schema_check_non_json_and_stdin_schema_reuse :: proc(t: ^testing.T) {
 
 	// 1. `stury schema check --from yaml` must not override the JSON schema's format.
 	{
-		r_ok := invoke_cfg({"schema", "check", "--no-config", "--from", "yaml", "--schema", sch, y_ok}, dir); defer run_out_destroy(&r_ok)
+		r_ok := invoke({"schema", "check", "--no-config", "--from", "yaml", "--schema", sch, y_ok}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_ok)
 		testing.expect_value(t, r_ok.code, 0)
 
-		r_bad := invoke_cfg({"schema", "check", "--no-config", "--from", "yaml", "--schema", sch, y_bad}, dir); defer run_out_destroy(&r_bad)
+		r_bad := invoke({"schema", "check", "--no-config", "--from", "yaml", "--schema", sch, y_bad}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_bad)
 		testing.expect_value(t, r_bad.code, 1)
 	}
 
@@ -680,7 +639,7 @@ config_schema_check_non_json_and_stdin_schema_reuse :: proc(t: ^testing.T) {
 	f_b := write_tmp_file(t, dir, "b.json", transmute([]u8)string(`{"id":"bad"}`)); defer delete(f_b)
 	{
 		stdin_sch := `{"type":"object","required":["id"],"properties":{"id":{"type":"integer"}}}`
-		r := invoke_cfg({"check", "--schema", "-", f_a, f_b}, dir, stdin_bytes = transmute([]u8)stdin_sch); defer run_out_destroy(&r)
+		r := invoke({"check", "--schema", "-", f_a, f_b}, stdin_bytes = transmute([]u8)stdin_sch, discover_config = true, config_cwd = dir); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 1)
 		testing.expect(t, strings.contains(r.stderr, "b.json"), r.stderr)
 		testing.expect(t, !strings.contains(r.stderr, "a.json"), r.stderr)
@@ -694,7 +653,7 @@ config_schema_check_non_json_and_stdin_schema_reuse :: proc(t: ^testing.T) {
 		"schema = \"SCHEMASTORE:package.json\"\n",
 	)); defer delete(bad_cfg)
 	{
-		r := invoke_cfg({"config", "--check", "--config", bad_cfg}, dir); defer run_out_destroy(&r)
+		r := invoke({"config", "--check", "--config", bad_cfg}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 2)
 		testing.expect(t, strings.contains(r.stderr, "remote/catalog schemas are not enabled"), r.stderr)
 	}
@@ -726,27 +685,27 @@ config_dsv_defaults_and_filter_precedence :: proc(t: ^testing.T) {
 
 	// 1. DSV [defaults] do not force JSON `check --filter` into tabular `cells` mode.
 	{
-		r_ok := invoke_cfg({"check", "--filter", ".alpha", "--schema", sch_a}, dir); defer run_out_destroy(&r_ok)
+		r_ok := invoke({"check", "--filter", ".alpha", "--schema", sch_a}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_ok)
 		testing.expect_value(t, r_ok.code, 0)
 
-		r_bad := invoke_cfg({"check", "--filter", ".typo", "--schema", sch_a}, dir); defer run_out_destroy(&r_bad)
+		r_bad := invoke({"check", "--filter", ".typo", "--schema", sch_a}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_bad)
 		testing.expect_value(t, r_bad.code, 1)
 	}
 
 	// 2. Walked `[[filters]]` skips recognized `.json` data files (no double-processing) and uses last-match-wins (`b.json`).
 	{
-		r := invoke_cfg({"check", dir}, dir); defer run_out_destroy(&r)
+		r := invoke({"check", dir}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 	}
 	{
-		r_exp := invoke_cfg({"check", "--explain-config", dir}, dir); defer run_out_destroy(&r_exp)
+		r_exp := invoke({"check", "--explain-config", dir}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_exp)
 		testing.expect_value(t, r_exp.code, 0)
 		testing.expect(t, strings.contains(r_exp.stderr, "filter lang="), r_exp.stderr)
 	}
 
 	// 3. Explicit CLI `--schema` overrides `[[filters]].schema` during `check`.
 	{
-		r := invoke_cfg({"check", "--schema", sch_a, flt_f}, dir); defer run_out_destroy(&r)
+		r := invoke({"check", "--schema", sch_a, flt_f}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 1)
 		testing.expect(t, strings.contains(r.stderr, "beta"), r.stderr)
 	}
@@ -754,10 +713,10 @@ config_dsv_defaults_and_filter_precedence :: proc(t: ^testing.T) {
 	// 4. Explicit CLI `-s` (slurp) overrides `[[filters]]` input mode.
 	arr_flt := write_tmp_file(t, dir, "slurp.jq", transmute([]u8)string(".[0].beta\n")); defer delete(arr_flt)
 	{
-		r_no_s := invoke_cfg({"check", arr_flt}, dir); defer run_out_destroy(&r_no_s)
+		r_no_s := invoke({"check", arr_flt}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_no_s)
 		testing.expect_value(t, r_no_s.code, 1)
 
-		r_s := invoke_cfg({"check", "-s", arr_flt}, dir); defer run_out_destroy(&r_s)
+		r_s := invoke({"check", "-s", arr_flt}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_s)
 		testing.expect_value(t, r_s.code, 0)
 	}
 }
@@ -794,14 +753,14 @@ config_xml_schema_query_and_fmt_behavior :: proc(t: ^testing.T) {
 
 	// 1. `stury` query honors `[[rules]]` `xml_arrays = "schema"` + `schema`.
 	{
-		r := invoke_cfg({"-c", ".root.item | type", xml_f}, dir); defer run_out_destroy(&r)
+		r := invoke({"-c", ".root.item | type", xml_f}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect_value(t, r.stdout, "\"array\"\n")
 	}
 
 	// 2. `stury fmt` uses `[[rules]].schema` for XML `xml_arrays = "schema"` conversion.
 	{
-		r := invoke_cfg({"fmt", "--to", "json", "-c", xml_f}, dir); defer run_out_destroy(&r)
+		r := invoke({"fmt", "--to", "json", "-c", xml_f}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect_value(t, r.stdout, "{\"root\":{\"item\":[\"one\"]}}\n")
 	}
@@ -809,14 +768,14 @@ config_xml_schema_query_and_fmt_behavior :: proc(t: ^testing.T) {
 	// 3. `stury fmt --check` does NOT enforce `[[rules]].schema` unless CLI `--schema` is passed,
 	//    and `tab = false` in a later rule overrides `tab = true` back to 2 spaces.
 	{
-		r_chk := invoke_cfg({"fmt", "--check", bad_json}, dir); defer run_out_destroy(&r_chk)
+		r_chk := invoke({"fmt", "--check", bad_json}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_chk)
 		testing.expect_value(t, r_chk.code, 0)
 
-		r_fmt := invoke_cfg({"fmt", bad_json}, dir); defer run_out_destroy(&r_fmt)
+		r_fmt := invoke({"fmt", bad_json}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_fmt)
 		testing.expect_value(t, r_fmt.code, 0)
 		testing.expect_value(t, r_fmt.stdout, "{\n  \"other\": 1\n}\n")
 
-		r_cli_sch := invoke_cfg({"fmt", "--check", "--schema", strict_sch, bad_json}, dir); defer run_out_destroy(&r_cli_sch)
+		r_cli_sch := invoke({"fmt", "--check", "--schema", strict_sch, bad_json}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_cli_sch)
 		testing.expect_value(t, r_cli_sch.code, 1)
 	}
 }
@@ -851,11 +810,11 @@ config_skip_bad_edit_patch_and_cli_surface :: proc(t: ^testing.T) {
 
 	// 1. Per-rule `skip_bad = true` prints skipped count in both `check` and query mode.
 	{
-		r_chk := invoke_cfg({"check", nd}, dir); defer run_out_destroy(&r_chk)
+		r_chk := invoke({"check", nd}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_chk)
 		testing.expect_value(t, r_chk.code, 5)
 		testing.expect(t, strings.contains(r_chk.stderr, "1 bad record skipped"), r_chk.stderr)
 
-		r_q := invoke_cfg({"-c", ".id", nd}, dir); defer run_out_destroy(&r_q)
+		r_q := invoke({"-c", ".id", nd}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_q)
 		testing.expect_value(t, r_q.code, 5)
 		testing.expect_value(t, r_q.stdout, "1\n2\n")
 		testing.expect(t, strings.contains(r_q.stderr, "1 bad record skipped"), r_q.stderr)
@@ -863,14 +822,14 @@ config_skip_bad_edit_patch_and_cli_surface :: proc(t: ^testing.T) {
 
 	// 2. `stury edit --merge-patch --to json` propagates per-file rule `indent = 4` into `serialize_patched_value`.
 	{
-		r := invoke_cfg({"edit", "--merge-patch", patch, "--to", "json", tgt}, dir); defer run_out_destroy(&r)
+		r := invoke({"edit", "--merge-patch", patch, "--to", "json", tgt}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect(t, strings.contains(r.stdout, "\n    \"a\": 1"), r.stdout)
 	}
 
 	// 3. `stury config --json` includes defaults/check/fmt, text includes DSV fields, and `--check --json` is refused.
 	{
-		r_json := invoke_cfg({"config", "--json"}, dir); defer run_out_destroy(&r_json)
+		r_json := invoke({"config", "--json"}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_json)
 		testing.expect_value(t, r_json.code, 0)
 		doc, berr := engine.build(transmute([]u8)r_json.stdout, engine.spec_of_id(.Json), {}, context.allocator)
 		testing.expect_value(t, berr, nil)
@@ -879,14 +838,14 @@ config_skip_bad_edit_patch_and_cli_surface :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(r_json.stdout, `"check":`), r_json.stdout)
 		testing.expect(t, strings.contains(r_json.stdout, `"fmt":`), r_json.stdout)
 
-		r_txt := invoke_cfg({"config"}, dir); defer run_out_destroy(&r_txt)
+		r_txt := invoke({"config"}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_txt)
 		testing.expect_value(t, r_txt.code, 0)
 		testing.expect(t, strings.contains(r_txt.stdout, "defaults.delimiter: ;"), r_txt.stdout)
 		testing.expect(t, strings.contains(r_txt.stdout, "defaults.no_header: true"), r_txt.stdout)
 		testing.expect(t, strings.contains(r_txt.stdout, "fmt.out_delimiter: |"), r_txt.stdout)
 		testing.expect(t, strings.contains(r_txt.stdout, "fmt.crlf: true"), r_txt.stdout)
 
-		r_both := invoke_cfg({"config", "--check", "--json"}, dir); defer run_out_destroy(&r_both)
+		r_both := invoke({"config", "--check", "--json"}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_both)
 		testing.expect_value(t, r_both.code, 2)
 		testing.expect(t, strings.contains(r_both.stderr, "mutually exclusive"), r_both.stderr)
 	}
@@ -900,7 +859,7 @@ config_skip_bad_edit_patch_and_cli_surface :: proc(t: ^testing.T) {
 		{"schema", "diff", "--help"},
 	}
 	for hc in help_cases {
-		r := invoke_cfg(hc, dir); defer run_out_destroy(&r)
+		r := invoke(hc, discover_config = true, config_cwd = dir); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect(t, strings.contains(r.stdout, "--config"), r.stdout)
 		testing.expect(t, strings.contains(r.stdout, "--no-config"), r.stdout)
@@ -930,10 +889,10 @@ config_rules_everywhere_include_negation_and_sql_filters :: proc(t: ^testing.T) 
 		)); defer delete(cfg)
 
 		// `skip.json` is excluded by `!skip.json`, and `good.sql` passes SQL filter check.
-		r_chk := invoke_cfg({"check", dir}, dir); defer run_out_destroy(&r_chk)
+		r_chk := invoke({"check", dir}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_chk)
 		testing.expect_value(t, r_chk.code, 0)
 
-		r_cfg := invoke_cfg({"config", "--json"}, dir); defer run_out_destroy(&r_cfg)
+		r_cfg := invoke({"config", "--json"}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_cfg)
 		testing.expect_value(t, r_cfg.code, 0)
 		testing.expect(t, strings.contains(r_cfg.stdout, `"lang": "sql"`), r_cfg.stdout)
 
@@ -945,7 +904,7 @@ config_rules_everywhere_include_negation_and_sql_filters :: proc(t: ^testing.T) 
 			"schema = \"s.json\"\n" +
 			"lang = \"sql\"\n",
 		)); defer delete(cfg_bad_sql)
-		r_bads := invoke_cfg({"check", "--config", cfg_bad_sql, sql_bad}, dir); defer run_out_destroy(&r_bads)
+		r_bads := invoke({"check", "--config", cfg_bad_sql, sql_bad}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_bads)
 		testing.expect_value(t, r_bads.code, 1)
 		testing.expect(t, strings.contains(r_bads.stderr, "did you mean \"name\""), r_bads.stderr)
 
@@ -953,14 +912,14 @@ config_rules_everywhere_include_negation_and_sql_filters :: proc(t: ^testing.T) 
 		cfg_jp_slurp := write_tmp_file(t, dir, "jp_slurp.toml", transmute([]u8)string(
 			"version = 1\n[[filters]]\nfiles = [\"good.sql\"]\nschema = \"s.json\"\nlang = \"jsonpath\"\nslurp = true\n",
 		)); defer delete(cfg_jp_slurp)
-		r_jps := invoke_cfg({"config", "--check", "--config", cfg_jp_slurp}, dir); defer run_out_destroy(&r_jps)
+		r_jps := invoke({"config", "--check", "--config", cfg_jp_slurp}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_jps)
 		testing.expect_value(t, r_jps.code, 2)
 		testing.expect(t, strings.contains(r_jps.stderr, "slurp cannot be combined with lang = \"jsonpath\""), r_jps.stderr)
 
 		cfg_sql_raw := write_tmp_file(t, dir, "sql_raw.toml", transmute([]u8)string(
 			"version = 1\n[[filters]]\nfiles = [\"good.sql\"]\nschema = \"s.json\"\nlang = \"sql\"\nraw_input = true\n",
 		)); defer delete(cfg_sql_raw)
-		r_sr := invoke_cfg({"config", "--check", "--config", cfg_sql_raw}, dir); defer run_out_destroy(&r_sr)
+		r_sr := invoke({"config", "--check", "--config", cfg_sql_raw}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_sr)
 		testing.expect_value(t, r_sr.code, 2)
 		testing.expect(t, strings.contains(r_sr.stderr, "raw_input cannot be combined with lang = \"sql\""), r_sr.stderr)
 	}
@@ -972,7 +931,7 @@ config_rules_everywhere_include_negation_and_sql_filters :: proc(t: ^testing.T) 
 		x := write_tmp_file(t, dir, "a.xml", transmute([]u8)string(`<r><item>1</item></r>`)); defer delete(x)
 		j := write_tmp_file(t, dir, "a.json", transmute([]u8)string(`{"a":1}` + "\n")); defer delete(j)
 
-		r_j := invoke_cfg({"check", j}, dir); defer run_out_destroy(&r_j)
+		r_j := invoke({"check", j}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_j)
 		testing.expect_value(t, r_j.code, 0)
 
 		for args in ([?][]string{
@@ -984,7 +943,7 @@ config_rules_everywhere_include_negation_and_sql_filters :: proc(t: ^testing.T) 
 			{"-n", "[inputs]", x},
 			{"schema", "infer", x},
 		}) {
-			r := invoke_cfg(args, dir); defer run_out_destroy(&r)
+			r := invoke(args, discover_config = true, config_cwd = dir); defer run_out_destroy(&r)
 			testing.expectf(t, r.code == 2 && strings.contains(r.stderr, "xml_arrays=schema requires a schema binding"), "args=%v code=%d stderr=%s", args, r.code, r.stderr)
 		}
 	}
@@ -1007,35 +966,35 @@ config_rules_everywhere_include_negation_and_sql_filters :: proc(t: ^testing.T) 
 		strict_dup := write_tmp_file(t, dir, "strict_dup.json", transmute([]u8)string(`{"k":1,"k":2}` + "\n")); defer delete(strict_dup)
 
 		// `--each` infers `n` as number (`42 | type == "number"`).
-		r_each := invoke_cfg({"--each", "--no-filename", "-c", ".n | type", csv_a, csv_b}, dir); defer run_out_destroy(&r_each)
+		r_each := invoke({"--each", "--no-filename", "-c", ".n | type", csv_a, csv_b}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_each)
 		testing.expect_value(t, r_each.code, 0)
 		testing.expect_value(t, r_each.stdout, "\"number\"\n\"number\"\n")
 
 		// `-s` infers `n` as number.
-		r_slurp := invoke_cfg({"-s", "-c", ".[0].n | type", csv_a}, dir); defer run_out_destroy(&r_slurp)
+		r_slurp := invoke({"-s", "-c", ".[0].n | type", csv_a}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_slurp)
 		testing.expect_value(t, r_slurp.code, 0)
 		testing.expect_value(t, r_slurp.stdout, "\"number\"\n")
 
 		// `-n` + `[inputs]` infers `n` as number.
-		r_null := invoke_cfg({"-n", "-c", "[inputs][0].n | type", csv_a}, dir); defer run_out_destroy(&r_null)
+		r_null := invoke({"-n", "-c", "[inputs][0].n | type", csv_a}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_null)
 		testing.expect_value(t, r_null.code, 0)
 		testing.expect_value(t, r_null.stdout, "\"number\"\n")
 
 		// `input` hook honors `dups = "refuse"` on `strict_dup.json`.
-		r_inp := invoke_cfg({"[., input]", json_a, strict_dup}, dir); defer run_out_destroy(&r_inp)
+		r_inp := invoke({"[., input]", json_a, strict_dup}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_inp)
 		testing.expect(t, r_inp.code != 0, "expected strict_dup.json to fail dups=refuse under input")
 
 		// `diff` honors `infer = true` on `a.csv` vs `a.json` (both have integer 42 -> 0 diff!).
-		r_diff := invoke_cfg({"diff", csv_a, json_a}, dir); defer run_out_destroy(&r_diff)
+		r_diff := invoke({"diff", csv_a, json_a}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_diff)
 		testing.expect_value(t, r_diff.code, 0)
 		testing.expect_value(t, r_diff.stdout, "")
 
 		// `diff` honors `dups = "refuse"` on `strict_dup.json`.
-		r_diff_dup := invoke_cfg({"diff", strict_dup, json_a}, dir); defer run_out_destroy(&r_diff_dup)
+		r_diff_dup := invoke({"diff", strict_dup, json_a}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_diff_dup)
 		testing.expect(t, r_diff_dup.code != 0, "expected diff to honor dups=refuse rule")
 
 		// `schema infer` honors `infer = true` on `a.csv` (infers `"integer"` instead of `"string"`).
-		r_inf := invoke_cfg({"schema", "infer", csv_a}, dir); defer run_out_destroy(&r_inf)
+		r_inf := invoke({"schema", "infer", csv_a}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r_inf)
 		testing.expect_value(t, r_inf.code, 0)
 		testing.expect(t, strings.contains(r_inf.stdout, `"type": "integer"`), r_inf.stdout)
 	}
@@ -1057,14 +1016,14 @@ config_no_ignore_preserves_exclude :: proc(t: ^testing.T) {
 
 	// Default walk honors both `.gitignore` and `[files].exclude`.
 	{
-		r := invoke_cfg({"check", repo}, repo); defer run_out_destroy(&r)
+		r := invoke({"check", repo}, discover_config = true, config_cwd = repo); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect_value(t, r.stderr, "")
 	}
 
 	// `--no-ignore` disables `.gitignore` (catches `gitignored.json`) while still honoring `[files].exclude` (skips `vendor/`).
 	{
-		r := invoke_cfg({"check", "--no-ignore", repo}, repo); defer run_out_destroy(&r)
+		r := invoke({"check", "--no-ignore", repo}, discover_config = true, config_cwd = repo); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 5)
 		testing.expect(t, strings.contains(r.stderr, "gitignored.json"), r.stderr)
 		testing.expect(t, !strings.contains(r.stderr, "vendored.json"), r.stderr)
@@ -1073,14 +1032,14 @@ config_no_ignore_preserves_exclude :: proc(t: ^testing.T) {
 	// Fixing `gitignored.json` makes `check --no-ignore` pass cleanly because `vendor/` stays excluded by `stury.toml`.
 	testing.expect_value(t, os.write_entire_file(gi_f, transmute([]u8)string(`{"ok":true}`)), nil)
 	{
-		r := invoke_cfg({"check", "--no-ignore", repo}, repo); defer run_out_destroy(&r)
+		r := invoke({"check", "--no-ignore", repo}, discover_config = true, config_cwd = repo); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect_value(t, r.stderr, "")
 	}
 
 	// `--no-ignore --no-config` disables both gitignore and `stury.toml`, so `vendor/vendored.json` is checked.
 	{
-		r := invoke_cfg({"check", "--no-ignore", "--no-config", repo}, repo); defer run_out_destroy(&r)
+		r := invoke({"check", "--no-ignore", "--no-config", repo}, discover_config = true, config_cwd = repo); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 5)
 		testing.expect(t, strings.contains(r.stderr, "vendored.json"), r.stderr)
 	}

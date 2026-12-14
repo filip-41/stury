@@ -431,6 +431,41 @@ load_config_rules :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), ra
 		if model.was_set(m, Config_Rule, r.set, "crlf") { cr.has_crlf, cr.crlf = true, r.crlf }
 		if model.was_set(m, Config_Rule, r.set, "grow_header") { cr.has_grow_header, cr.grow_header = true, r.grow_header }
 
+		sel_cnt := 0
+		if model.was_set(m, Config_Rule, r.set, "sheet") {
+			if r.sheet == "" { print_config_error_field(lc, base_ptr, "sheet", "sheet must not be empty"); return false }
+			cr.has_sheet, cr.sheet, cr.sheet_selector = true, r.sheet, .Sheet
+			sel_cnt += 1
+		}
+		if model.was_set(m, Config_Rule, r.set, "table") {
+			if r.table == "" { print_config_error_field(lc, base_ptr, "table", "table must not be empty"); return false }
+			cr.has_sheet, cr.sheet, cr.sheet_selector = true, r.table, .Table
+			sel_cnt += 1
+		}
+		if model.was_set(m, Config_Rule, r.set, "range") {
+			if !engine.is_valid_a1_range(r.range) { print_config_error_field(lc, base_ptr, "range", "invalid A1 range syntax"); return false }
+			cr.has_sheet, cr.sheet, cr.sheet_selector = true, r.range, .Range
+			sel_cnt += 1
+		}
+		if model.was_set(m, Config_Rule, r.set, "defined_name") {
+			if r.defined_name == "" { print_config_error_field(lc, base_ptr, "defined_name", "defined_name must not be empty"); return false }
+			cr.has_sheet, cr.sheet, cr.sheet_selector = true, r.defined_name, .Defined_Name
+			sel_cnt += 1
+		}
+		if model.was_set(m, Config_Rule, r.set, "all_sheets") {
+			cr.has_all_sheets, cr.all_sheets = true, r.all_sheets
+			if r.all_sheets { sel_cnt += 1 }
+		}
+		if sel_cnt > 1 {
+			print_config_error_field(lc, base_ptr, "sheet", "sheet, table, range, defined_name, and all_sheets = true are mutually exclusive")
+			return false
+		}
+		if model.was_set(m, Config_Rule, r.set, "header_row") { cr.has_header_row, cr.header_row = true, r.header_row }
+		if model.was_set(m, Config_Rule, r.set, "skip_hidden_sheets") { cr.has_skip_hidden_sheets, cr.skip_hidden_sheets = true, r.skip_hidden_sheets }
+		if model.was_set(m, Config_Rule, r.set, "skip_hidden_rows") { cr.has_skip_hidden_rows, cr.skip_hidden_rows = true, r.skip_hidden_rows }
+		if model.was_set(m, Config_Rule, r.set, "skip_hidden_cols") { cr.has_skip_hidden_cols, cr.skip_hidden_cols = true, r.skip_hidden_cols }
+		if model.was_set(m, Config_Rule, r.set, "fill_merged") { cr.has_fill_merged, cr.fill_merged = true, r.fill_merged }
+
 		if cr.has_format {
 			if fe, fe_ok := engine.entry_of_spec(cr.spec); fe_ok {
 				if fe.family != .Yaml && cr.has_yaml_schema {
@@ -457,6 +492,13 @@ load_config_rules :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), ra
 				has_sheet_dsv := cr.has_no_header || cr.has_out_no_header
 				if !fe.tabular && (has_dsv_only || (has_sheet_dsv && fe.family != .Sheet)) {
 					msg := fmt.aprintf("DSV options apply only to CSV/TSV/Plain format, not format %q", cr.format_name, allocator = lc.alloc)
+					print_config_error_field(lc, base_ptr, "format", msg)
+					delete(msg, lc.alloc)
+					return false
+				}
+				has_sheet_only := cr.has_sheet || cr.has_all_sheets || cr.has_header_row || cr.has_skip_hidden_sheets || cr.has_skip_hidden_rows || cr.has_skip_hidden_cols || cr.has_fill_merged
+				if fe.family != .Sheet && has_sheet_only {
+					msg := fmt.aprintf("spreadsheet options apply only to XLSX/ODS format, not format %q", cr.format_name, allocator = lc.alloc)
 					print_config_error_field(lc, base_ptr, "format", msg)
 					delete(msg, lc.alloc)
 					return false

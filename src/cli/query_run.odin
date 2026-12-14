@@ -189,6 +189,7 @@ build_render_config :: proc(o: ^Options, allow_color: bool, stderr_w: io.Writer,
 		one_doc          = o.has_to && to_ok && .Single_Doc_Write in to_e.caps && !is_xml_root,
 		grow_header      = o.grow_header,
 		write_opts       = make_write_opts(o, o.to_spec, o.indent),
+		render_opts      = cli_render_opts(o),
 		dsv_out          = o.dsv_out,
 		guard_non_finite = .Non_Finite not_in o.json_tolerate,
 	}
@@ -221,7 +222,8 @@ query_preloaded_input :: proc(o: ^Options, stdin_override: Maybe([]u8), alloc: r
 		if p == "-" || p == "" {
 			continue
 		}
-		fi, ferr := os.stat(p, alloc)
+		open_p, _, _ := resolve_file_sheet_fragment(o, p)
+		fi, ferr := os.stat(open_p, alloc)
 		if ferr != nil {
 			continue
 		}
@@ -233,6 +235,7 @@ query_preloaded_input :: proc(o: ^Options, stdin_override: Maybe([]u8), alloc: r
 	return total
 }
 
+@(private)
 run_query :: proc(
 	o: ^Options,
 	stdin_override: Maybe([]u8),
@@ -246,19 +249,16 @@ run_query :: proc(
 	defer if !fast_exit { render_config_destroy(&cfg, alloc) }
 
 	real_osink: Out_Stream
-	out_stream_init(&real_osink, stdout_w, o.unbuffered, cfg.color, rctx_wrote_ptr(rctx))
+	out_stream_init_stdout(&real_osink, stdout_w, o, rctx, cfg.color)
 	// Query-output amplification cap (analogous to the `fmt` cap): a small deeply nested
 	// document must not produce unbounded pretty-printed stdout. The limit grows with
 	// input bytes noted as they are consumed (see `out_stream_note_input` call sites).
 	preloaded_input := query_preloaded_input(o, stdin_override, alloc)
 	out_stream_query_cap_init(&real_osink, o.budget.memory, preloaded_input)
 	stage_one_doc := cfg.one_doc && !o.follow
-	one_doc_guard: Locked_Allocator
-	one_doc_alloc := alloc
-	if stage_one_doc && o.budget.memory > 0 {
-		one_doc_alloc = locked_allocator_of(&one_doc_guard, alloc, o.budget.memory)
-	}
-	defer if stage_one_doc && o.budget.memory > 0 && !fast_exit { locked_allocator_destroy(&one_doc_guard) }
+	one_doc_budget: Verb_Budget
+	one_doc_alloc := verb_budget_init(&one_doc_budget, alloc, o.budget.memory if stage_one_doc else 0)
+	defer verb_budget_destroy(&one_doc_budget, fast_exit)
 	one_doc_buf: bytes.Buffer
 	one_doc_osink: Out_Stream
 	target_osink := &real_osink
@@ -267,7 +267,7 @@ run_query :: proc(
 		bytes.buffer_init_allocator(&one_doc_buf, 0, init_cap, one_doc_alloc)
 		out_stream_init(&one_doc_osink, bytes.buffer_to_stream(&one_doc_buf), false, cfg.color)
 		out_stream_query_cap_init(&one_doc_osink, o.budget.memory, preloaded_input)
-		one_doc_osink.budget_exceeded = &one_doc_guard.exceeded if o.budget.memory > 0 else nil
+		one_doc_osink.budget_exceeded = &one_doc_budget.guard.exceeded if one_doc_budget.active else nil
 		target_osink = &one_doc_osink
 	}
 	defer if stage_one_doc && !fast_exit { bytes.buffer_destroy(&one_doc_buf) }
@@ -424,8 +424,7 @@ run_query_into :: proc(
 	if (!o.jsonpath || o.follow) && o.quarantine != "" && !quarantine_open(&qw, o.quarantine, stderr_w, alloc, len(o.redact_paths) > 0) { return EXIT_USAGE }
 	defer quarantine_close(&qw, stderr_w)
 
-	fb := [1]string{"-"}
-	paths := o.files[:] if (len(o.files) > 0 || o.walked) else fb[:]
+	paths := input_paths_or_stdin(o)
 	runner := ensure_lazy_pool(base_runner, &lazy_pool, &has_lazy_pool, o) if (parallel_allowed && (base_runner != nil || (o.threads > 1 && (o.explain || o.plan_out != "" || o.plan_file != "")))) else nil
 	emit := engine.Emitter{fn = out_sink_emit, data = osink}
 
@@ -509,7 +508,7 @@ run_query_into :: proc(
 		return final_code
 	}
 
-	has_cfg_rules := o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
+	has_cfg_rules := has_project_rules(o)
 	want_tty_hint := should_emit_tty_field_hint(o) && stderr_w.procedure != nil && !o.jsonpath && !o.sql && len(jq_plan.contract.main.paths) > 0
 	if want_tty_hint {
 		sh.track_exit_status = true
@@ -539,7 +538,7 @@ run_query_into :: proc(
 	if !o.jsonpath && !o.sql {
 		if o.null_input {
 			has_in_files := len(o.files) > 0 || o.walked || (.Inputs in jq_plan.serial) || (.Position in jq_plan.serial)
-			hpaths := paths if (has_in_files && (len(o.files) > 0 || o.walked)) else (fb[:] if (.Inputs in jq_plan.serial) else nil)
+			hpaths := paths if (has_in_files && (len(o.files) > 0 || o.walked)) else (STDIN_FALLBACK_PATHS[:] if (.Inputs in jq_plan.serial) else nil)
 			_ = take_dropped_facts(cfg)
 			null_extra := aux_set_source_facts(sh)
 			if !o.raw_input && len(hpaths) > 0 {
@@ -708,18 +707,15 @@ run_query_into :: proc(
 		if hint_missing != "" { delete(hint_missing, alloc) }
 		if hint_suggest != "" { delete(hint_suggest, alloc) }
 	}
-	for p, fidx in paths {
-		if walk_report_unlisted(o, p, stderr_w) {
+	for raw_p, fidx in paths {
+		p, frag_o, _ := resolve_file_sheet_fragment(o, raw_p)
+		if walk_report_unlisted(&frag_o, p, stderr_w) {
 			has_open_err = true
 			continue
 		}
-		fp: File_Policy
-		file_o := o^
-		if has_cfg_rules {
-			fp = resolve_file_policy(o, p, alloc)
-			file_o = options_with_policy(o, &fp)
-		}
-		defer file_policy_destroy(&fp)
+		fpc := file_policy_ctx_init(&frag_o, p, alloc)
+		defer file_policy_ctx_destroy(&fpc)
+		file_o := fpc.opts
 		disp := "<stdin>" if p == "-" else p
 		last_disp = disp
 		explicit_spec := file_spec_is_explicit(&file_o, p, alloc)
@@ -750,19 +746,12 @@ run_query_into :: proc(
 				return flush_and_teardown(worker, osink, stderr_w, alloc, EXIT_USAGE, false)
 			}
 		}
-		sh.xml_schema_desc = nil
-		if file_o.xml_arrays == .Schema && file_o.schema_file != "" {
-			if !has_cfg_rules && file_o.schema_file == o.schema_file && base_xml_sc != nil {
-				sh.xml_schema_desc = base_xml_sc.description
-			} else if .Xml_Arrays in fe.caps {
-				fsc, fsc_ok := schema_cache_get(&xml_sc_cache, &file_o, file_o.schema_file, stderr_w, stdin_override, strict_ddl_checks = false)
-				if !fsc_ok {
-					input_view_release(&v)
-					return flush_and_teardown(worker, osink, stderr_w, alloc, EXIT_USAGE, false)
-				}
-				sh.xml_schema_desc = fsc.description
-			}
+		xml_desc, xml_ok := resolve_file_xml_schema_desc(&file_o, o, fe.caps, base_xml_sc.description if base_xml_sc != nil else nil, &xml_sc_cache, stdin_override, stderr_w)
+		if !xml_ok {
+			input_view_release(&v)
+			return flush_and_teardown(worker, osink, stderr_w, alloc, EXIT_USAGE, false)
 		}
+		sh.xml_schema_desc = xml_desc
 		if fr == .Seq && !file_o.skip_bad && !file_o.stream_errors && !seq_has_valid_leading_rs(b) {
 			_ = out_stream_flush(osink)
 			_ = report_seq_missing_rs(stderr_w, disp)

@@ -184,7 +184,7 @@ build_flat_schema :: proc(inferred: []Col_Infer, a: runtime.Allocator) -> (schem
 		} else if inf.phys == .Byte_Array && inf.is_utf8 {
 			se.converted = .Utf8
 			se.logical = {kind = .String}
-		} else if inf.phys == .Int64 && inf.unsigned {
+		} else if inf.phys == .Int64 && inf.num == .Uint {
 			se.converted = .Uint_64
 			se.logical = {kind = .Integer, bit_width = 64, is_signed = false}
 		}

@@ -2,6 +2,7 @@ package json_tests
 
 import "base:runtime"
 import "core:fmt"
+import "core:mem"
 import "core:strings"
 import "core:testing"
 import "stury:formats/json"
@@ -263,11 +264,14 @@ root_tail_comments :: proc(t: ^testing.T) {
 		tape.destroy(&doc)
 	}
 	for left := 0; ; left += 1 {
-		f := Failing{backing = context.allocator, left = left}
-		doc, err := json.build(transmute([]u8)src, .Jsonc, allocator = failing_allocator(&f))
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, context.allocator)
+		defer mem.tracking_allocator_destroy(&track)
+		f := testkit.Failing{backing = mem.tracking_allocator(&track), fail_at = left, sticky = true}
+		doc, err := json.build(transmute([]u8)src, .Jsonc, allocator = testkit.failing_allocator(&f))
 		facts := len(doc.facts)
 		tape.destroy(&doc)
-		testing.expectf(t, f.live == 0, "%d allocations: %d live", left, f.live)
+		testing.expectf(t, len(track.allocation_map) == 0 && len(track.bad_free_array) == 0, "%d allocations: %d live", left, len(track.allocation_map))
 		if err == nil {
 			testing.expect(t, left > 0 && facts == 2)
 			break

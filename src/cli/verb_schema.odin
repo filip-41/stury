@@ -27,9 +27,9 @@ report_schema_compare :: proc(o: ^Options, old, new: ^engine.Schema_Description,
 
 	as_json := o.report == .Ndjson
 	if is_ci_report(o.report) {
-		bguard: Locked_Allocator
-		balloc := locked_allocator_of(&bguard, alloc, o.budget.memory) if o.budget.memory > 0 else alloc
-		defer if o.budget.memory > 0 { locked_allocator_destroy(&bguard) }
+		vb: Verb_Budget
+		balloc := verb_budget_init(&vb, alloc, o.budget.memory)
+		defer verb_budget_destroy(&vb)
 
 		ci_rep: CI_Report
 		ci_report_init(&ci_rep, balloc, "stury diff --compat")
@@ -145,15 +145,10 @@ infer_one_desc :: proc(o: ^Options, path: string, stdin_override: Maybe([]u8), r
 }
 
 @(private = "file")
-infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, path: string, stdin_override: Maybe([]u8), runner: ^tape.Runner, stderr_w: io.Writer, alloc: runtime.Allocator, xml_desc: ^engine.Schema_Description = nil, loaded_src: Maybe([]u8) = nil, xml_transcoded := false) -> int {
-	has_rules := o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
-	fp: File_Policy
-	file_o := o^
-	if has_rules {
-		fp = resolve_file_policy(o, path, alloc)
-		file_o = options_with_policy(o, &fp)
-	}
-	defer file_policy_destroy(&fp)
+infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, raw_path: string, stdin_override: Maybe([]u8), runner: ^tape.Runner, stderr_w: io.Writer, alloc: runtime.Allocator, xml_desc: ^engine.Schema_Description = nil, loaded_src: Maybe([]u8) = nil, xml_transcoded := false) -> int {
+	path, fpc := file_policy_ctx_resolve(o, raw_path, alloc)
+	defer file_policy_ctx_destroy(&fpc)
+	file_o := fpc.opts
 
 	display := "<stdin>" if path == "-" else path
 	explicit_spec := file_spec_is_explicit(&file_o, path, alloc)
@@ -251,10 +246,11 @@ emit_schema_doc :: proc(osink: ^Out_Stream, doc: ^tape.Document, o: ^Options, js
 	return true, out_stream_bytes_nl(osink, ft)
 }
 
+@(private)
 run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io.Writer, runner: ^tape.Runner, alloc: runtime.Allocator, rctx: ^Run_Ctx = nil) -> int {
 	fast_exit := rctx_fast_exit(rctx)
 	osink: Out_Stream
-	out_stream_init(&osink, stdout_w, o.unbuffered, false, rctx_wrote_ptr(rctx))
+	out_stream_init_stdout(&osink, stdout_w, o, rctx)
 	switch o.schema_verb {
 	case .None:
 		fmt.wprintln(stderr_w, "stury: schema takes infer, sample, odin, check, or diff")
@@ -269,8 +265,7 @@ run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w:
 	case .Infer:
 		inf := schema.Inferred{ranges = o.ranges}
 		defer if !fast_exit { schema.inferred_destroy(&inf) }
-		fb := [1]string{"-"}
-		paths := o.files[:] if (len(o.files) > 0 || o.walked) else fb[:]
+		paths := input_paths_or_stdin(o)
 		has_open_err, has_fault := false, false
 		for p in paths {
 			if walk_report_unlisted(o, p, stderr_w) {

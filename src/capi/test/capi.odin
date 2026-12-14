@@ -1,10 +1,7 @@
 package capi_test
 
-import "base:intrinsics"
 import "base:runtime"
 import "core:c"
-import "core:encoding/endian"
-import "core:hash"
 import "core:strings"
 import "core:testing"
 import "core:thread"
@@ -16,7 +13,7 @@ import schema_pkg "stury:lib/schema/schema"
 import "stury:stury"
 import "stury:testkit"
 
-@(private = "file")
+@(private = "package")
 c_slice :: #force_inline proc "contextless" (s: string) -> ([^]u8, c.size_t) {
 	return raw_data(s), c.size_t(len(s))
 }
@@ -34,77 +31,103 @@ capi_arena_format_lookup_detect_and_caps :: proc(t: ^testing.T) {
 	a := capi.stury_arena_new()
 	testing.expect(t, a != nil)
 	capi.stury_arena_reset(a)
-	capi.stury_arena_free(a)
+	defer capi.stury_arena_free(a)
 
 	// Format by name.
-	p, n := c_slice("json")
-	testing.expect_value(t, capi.stury_format_by_name(p, n), u32(engine.Format_Id.Json))
-	p, n = c_slice("TOML")
-	testing.expect_value(t, capi.stury_format_by_name(p, n), u32(engine.Format_Id.Toml_1_1))
-	p, n = c_slice("xml")
-	testing.expect_value(t, capi.stury_format_by_name(p, n), u32(engine.Format_Id.Xml))
-	p, n = c_slice("csv")
-	testing.expect_value(t, capi.stury_format_by_name(p, n), u32(engine.Format_Id.Csv))
-	p, n = c_slice("cbor")
-	testing.expect_value(t, capi.stury_format_by_name(p, n), u32(engine.Format_Id.Cbor))
-	p, n = c_slice("yaml")
-	testing.expect_value(t, capi.stury_format_by_name(p, n), u32(engine.Format_Id.Yaml))
-	p, n = c_slice("yaml:merge")
-	testing.expect_value(t, capi.stury_format_by_name(p, n), u32(engine.Format_Id.Yaml_Merge))
-	p, n = c_slice("html")
-	testing.expect_value(t, capi.stury_format_by_name(p, n), u32(engine.Format_Id.Html))
-	p, n = c_slice("html:fragment")
-	testing.expect_value(t, capi.stury_format_by_name(p, n), u32(engine.Format_Id.Html_Fragment))
-	p, n = c_slice("msgpack")
-	testing.expect_value(t, capi.stury_format_by_name(p, n), u32(engine.Format_Id.Msgpack))
-	p, n = c_slice("msgpack:compact")
-	testing.expect_value(t, capi.stury_format_by_name(p, n), u32(engine.Format_Id.Msgpack_Compact))
-	p, n = c_slice("nope")
-	testing.expect_value(t, capi.stury_format_by_name(p, n), capi.FORMAT_UNKNOWN)
+	Str_Fmt :: struct { s: string, want: u32 }
+	for tc in ([?]Str_Fmt{
+		{"json", u32(engine.Format_Id.Json)},
+		{"TOML", u32(engine.Format_Id.Toml_1_1)},
+		{"xml", u32(engine.Format_Id.Xml)},
+		{"csv", u32(engine.Format_Id.Csv)},
+		{"cbor", u32(engine.Format_Id.Cbor)},
+		{"yaml", u32(engine.Format_Id.Yaml)},
+		{"yaml:merge", u32(engine.Format_Id.Yaml_Merge)},
+		{"html", u32(engine.Format_Id.Html)},
+		{"html:fragment", u32(engine.Format_Id.Html_Fragment)},
+		{"msgpack", u32(engine.Format_Id.Msgpack)},
+		{"msgpack:compact", u32(engine.Format_Id.Msgpack_Compact)},
+		{"dotenv", u32(engine.Format_Id.Dotenv)},
+		{"env", u32(engine.Format_Id.Dotenv)},
+		{"hcl", u32(engine.Format_Id.Hcl)},
+		{"tf", u32(engine.Format_Id.Hcl)},
+		{"tfvars", u32(engine.Format_Id.Hcl)},
+		{"hcl2", u32(engine.Format_Id.Hcl)},
+		{"ini", u32(engine.Format_Id.Ini)},
+		{"cfg", u32(engine.Format_Id.Ini)},
+		{"nope", capi.FORMAT_UNKNOWN},
+	}) {
+		p, n := c_slice(tc.s)
+		testing.expect_value(t, capi.stury_format_by_name(p, n), tc.want)
+	}
 
 	// Format of path.
-	p, n = c_slice("dir/file.json.gz")
-	testing.expect_value(t, capi.stury_format_of_path(p, n), u32(engine.Format_Id.Json))
-	p, n = c_slice("data.cbor")
-	testing.expect_value(t, capi.stury_format_of_path(p, n), u32(engine.Format_Id.Cbor))
-	p, n = c_slice("config.yml")
-	testing.expect_value(t, capi.stury_format_of_path(p, n), u32(engine.Format_Id.Yaml))
-	p, n = c_slice("index.html")
-	testing.expect_value(t, capi.stury_format_of_path(p, n), u32(engine.Format_Id.Html))
-	p, n = c_slice("data.mpk")
-	testing.expect_value(t, capi.stury_format_of_path(p, n), u32(engine.Format_Id.Msgpack))
-	p, n = c_slice("noext")
-	testing.expect_value(t, capi.stury_format_of_path(p, n), capi.FORMAT_UNKNOWN)
+	for tc in ([?]Str_Fmt{
+		{"dir/file.json.gz", u32(engine.Format_Id.Json)},
+		{"data.cbor", u32(engine.Format_Id.Cbor)},
+		{"config.yml", u32(engine.Format_Id.Yaml)},
+		{"index.html", u32(engine.Format_Id.Html)},
+		{"data.mpk", u32(engine.Format_Id.Msgpack)},
+		{".env", u32(engine.Format_Id.Dotenv)},
+		{".env.local", u32(engine.Format_Id.Dotenv)},
+		{".env.production.gz", u32(engine.Format_Id.Dotenv)},
+		{"main.tf", u32(engine.Format_Id.Hcl)},
+		{"prod.tfvars", u32(engine.Format_Id.Hcl)},
+		{"nomad.hcl", u32(engine.Format_Id.Hcl)},
+		{"main.tf.zst", u32(engine.Format_Id.Hcl)},
+		{"app.ini", u32(engine.Format_Id.Ini)},
+		{"service.cfg.gz", u32(engine.Format_Id.Ini)},
+		{"noext", capi.FORMAT_UNKNOWN},
+	}) {
+		p, n := c_slice(tc.s)
+		testing.expect_value(t, capi.stury_format_of_path(p, n), tc.want)
+	}
 
-	// Format detection.
-	p, n = c_slice(`{"hello":1}`)
-	testing.expect_value(t, capi.stury_format_detect(p, n), u32(engine.Format_Id.Json))
-	p, n = c_slice(`<r><a/></r>`)
-	testing.expect_value(t, capi.stury_format_detect(p, n), u32(engine.Format_Id.Xml))
+	// Format detection (text + binary samples).
+	for tc in ([?]Str_Fmt{
+		{`{"hello":1}`, u32(engine.Format_Id.Json)},
+		{`<r><a/></r>`, u32(engine.Format_Id.Xml)},
+		{"---\nname: ada\n", u32(engine.Format_Id.Yaml)},
+		{"<!DOCTYPE html><html><body><p>ok</p></body></html>", u32(engine.Format_Id.Html)},
+	}) {
+		p, n := c_slice(tc.s)
+		testing.expect_value(t, capi.stury_format_detect(p, n), tc.want)
+	}
 	cbor_bytes := [?]u8{0xA1, 0x61, 'k', 0x05}
 	testing.expect_value(t, capi.stury_format_detect(&cbor_bytes[0], len(cbor_bytes)), u32(engine.Format_Id.Cbor))
-	p, n = c_slice("---\nname: ada\n")
-	testing.expect_value(t, capi.stury_format_detect(p, n), u32(engine.Format_Id.Yaml))
-	p, n = c_slice("<!DOCTYPE html><html><body><p>ok</p></body></html>")
-	testing.expect_value(t, capi.stury_format_detect(p, n), u32(engine.Format_Id.Html))
 	mp_sample := [?]u8{0x81, 0xA1, 'k', 0x05}
 	testing.expect_value(t, capi.stury_format_detect(&mp_sample[0], len(mp_sample)), u32(engine.Format_Id.Msgpack))
 
+	// Dotenv, HCL, INI: ABI constant parity + detect + validate + build.
+	Config_Fmt :: struct { c_id: u32, id: engine.Format_Id, src: string }
+	for tc in ([?]Config_Fmt{
+		{capi.STURY_FORMAT_DOTENV, .Dotenv, "export APP_ENV=prod\nPORT=8080\n"},
+		{capi.STURY_FORMAT_HCL, .Hcl, "resource \"aws_instance\" \"web\" {\n  ami = \"ami-123\"\n}\n"},
+		{capi.STURY_FORMAT_INI, .Ini, "; header\n[server]\nport = 8080\n"},
+	}) {
+		testing.expect_value(t, tc.c_id, u32(tc.id))
+		p, n := c_slice(tc.src)
+		testing.expect_value(t, capi.stury_format_detect(p, n), u32(tc.id))
+		testing.expect_value(t, capi.stury_validate(a, p, n, u32(tc.id), nil).code, capi.Err_Code.Ok)
+		doc: ^tape.Document
+		testing.expect_value(t, capi.stury_build(a, p, n, u32(tc.id), nil, &doc).code, capi.Err_Code.Ok)
+		testing.expect(t, doc != nil && capi.stury_doc_node_count(doc) >= 3)
+		capi.stury_doc_free(doc)
+	}
+
 	// Capabilities & 32-bit facts bitmasks.
-	cbor_caps := capi.stury_format_caps(u32(engine.Format_Id.Cbor))
-	testing.expect(t, cbor_caps & capi.STURY_CAP_BINARY != 0)
-	testing.expect(t, capi.stury_format_caps(u32(engine.Format_Id.Msgpack)) & capi.STURY_CAP_BINARY != 0)
-	testing.expect(t, capi.stury_format_facts(u32(engine.Format_Id.Cbor)) & capi.STURY_FACT_TAG_NUMBER != 0)
-	testing.expect(t, capi.stury_format_facts(u32(engine.Format_Id.Msgpack)) & capi.STURY_FACT_TAG_NUMBER != 0)
-	xml_facts := capi.stury_format_facts(u32(engine.Format_Id.Xml))
-	testing.expect(t, xml_facts & capi.STURY_FACT_ATTRIBUTE != 0)
-	testing.expect(t, xml_facts & capi.STURY_FACT_NAMESPACE != 0)
-	html_facts := capi.stury_format_facts(u32(engine.Format_Id.Html))
-	testing.expect(t, html_facts & capi.STURY_FACT_ATTRIBUTE != 0)
-	testing.expect(t, html_facts & capi.STURY_FACT_NAMESPACE != 0)
-	testing.expect(t, capi.stury_format_facts(u32(engine.Format_Id.Yaml)) & capi.STURY_FACT_COMMENT != 0)
-	json_facts := capi.stury_format_facts(u32(engine.Format_Id.Json))
-	testing.expect_value(t, json_facts, u32(0))
+	Mask_Case :: struct { id: u32, caps_req: u32, facts_req: u32 }
+	for tc in ([?]Mask_Case{
+		{u32(engine.Format_Id.Cbor), capi.STURY_CAP_BINARY, capi.STURY_FACT_TAG_NUMBER},
+		{u32(engine.Format_Id.Msgpack), capi.STURY_CAP_BINARY, capi.STURY_FACT_TAG_NUMBER},
+		{u32(engine.Format_Id.Xml), 0, capi.STURY_FACT_ATTRIBUTE | capi.STURY_FACT_NAMESPACE},
+		{u32(engine.Format_Id.Html), 0, capi.STURY_FACT_ATTRIBUTE | capi.STURY_FACT_NAMESPACE},
+		{u32(engine.Format_Id.Yaml), 0, capi.STURY_FACT_COMMENT},
+	}) {
+		testing.expect_value(t, capi.stury_format_caps(tc.id) & tc.caps_req, tc.caps_req)
+		testing.expect_value(t, capi.stury_format_facts(tc.id) & tc.facts_req, tc.facts_req)
+	}
+	testing.expect_value(t, capi.stury_format_facts(u32(engine.Format_Id.Json)), u32(0))
 	testing.expect_value(t, capi.stury_format_caps(capi.FORMAT_UNKNOWN), u32(0))
 	testing.expect_value(t, capi.stury_format_facts(capi.FORMAT_UNKNOWN), u32(0))
 }
@@ -139,67 +162,38 @@ capi_build_write_convert_and_dropped_facts :: proc(t: ^testing.T) {
 	testing.expect(t, dropped & capi.STURY_FACT_COMMENT != 0)
 	capi.stury_doc_free(doc)
 
-	// Reset arena and convert TOML (with comments) -> JSON (reports dropped comments) and JSON -> CBOR -> JSON.
+	// Convert + binary round-trips + dropped facts table.
 	capi.stury_arena_reset(a)
-	toml_txt := "# top\na = 10\nb = \"hi\"\n"
-	tp, tn := c_slice(toml_txt)
-	cerr := capi.stury_convert(a, tp, tn, u32(engine.Format_Id.Toml_1_0), u32(engine.Format_Id.Json), nil, &out_p, &out_n, &dropped)
-	testing.expect_value(t, cerr.code, capi.Err_Code.Ok)
-	testing.expect_value(t, string(out_p[:out_n]), `{"a":10,"b":"hi"}`)
-	testing.expect(t, dropped & capi.STURY_FACT_COMMENT != 0)
-
-	cbor_p: [^]u8
-	cbor_n: c.size_t
-	cerr2 := capi.stury_convert(a, out_p, out_n, u32(engine.Format_Id.Json), u32(engine.Format_Id.Cbor), nil, &cbor_p, &cbor_n, nil)
-	testing.expect_value(t, cerr2.code, capi.Err_Code.Ok)
-	testing.expect(t, cbor_n > 0)
-
-	back_p: [^]u8
-	back_n: c.size_t
-	cerr3 := capi.stury_convert(a, cbor_p, cbor_n, u32(engine.Format_Id.Cbor), u32(engine.Format_Id.Json), nil, &back_p, &back_n, nil)
-	testing.expect_value(t, cerr3.code, capi.Err_Code.Ok)
-	testing.expect_value(t, string(back_p[:back_n]), `{"a":10,"b":"hi"}`)
-
-	// Sparse JSON rows written to CSV report bit 16 (`STURY_FACT_ABSENT`) in 32-bit `dropped`.
-	sparse := `[{"a":1,"b":2},{"a":3}]`
-	spp, spn := c_slice(sparse)
-	csv_p: [^]u8
-	csv_n: c.size_t
-	csv_drop: u32
-	testing.expect_value(t, capi.stury_convert(a, spp, spn, u32(engine.Format_Id.Json), u32(engine.Format_Id.Csv), nil, &csv_p, &csv_n, &csv_drop).code, capi.Err_Code.Ok)
-	testing.expect(t, csv_drop & capi.STURY_FACT_ABSENT != 0)
+	Conv_Case :: struct { src: string, from, to: u32, want_exact, want_sub: string, drop_req: u32, bin_fmt, bin_val_fmt: u32 }
+	for tc in ([?]Conv_Case{
+		{"# top\na = 10\nb = \"hi\"\n", u32(engine.Format_Id.Toml_1_0), u32(engine.Format_Id.Json), `{"a":10,"b":"hi"}`, "", capi.STURY_FACT_COMMENT, u32(engine.Format_Id.Cbor), 0},
+		{`[{"a":1,"b":2},{"a":3}]`, u32(engine.Format_Id.Json), u32(engine.Format_Id.Csv), "", "", capi.STURY_FACT_ABSENT, 0, 0},
+		{"# hdr\nname: ada\nage: 36\n", u32(engine.Format_Id.Yaml), u32(engine.Format_Id.Json), `{"name":"ada","age":36}`, "", capi.STURY_FACT_COMMENT, u32(engine.Format_Id.Msgpack_Compact), u32(engine.Format_Id.Msgpack)},
+		{`<!DOCTYPE html><html><body><p>ada</p></body></html>`, u32(engine.Format_Id.Html), u32(engine.Format_Id.Json), "", `"ada"`, 0, 0, 0},
+	}) {
+		sp, sn := c_slice(tc.src)
+		testing.expect_value(t, capi.stury_validate(a, sp, sn, tc.from, nil).code, capi.Err_Code.Ok)
+		testing.expect_value(t, capi.stury_convert(a, sp, sn, tc.from, tc.to, nil, &out_p, &out_n, &dropped).code, capi.Err_Code.Ok)
+		if tc.want_exact != "" { testing.expect_value(t, string(out_p[:out_n]), tc.want_exact) }
+		if tc.want_sub != "" { testing.expect(t, strings.contains(string(out_p[:out_n]), tc.want_sub)) }
+		testing.expect_value(t, dropped & tc.drop_req, tc.drop_req)
+		if tc.bin_fmt != 0 {
+			bp: [^]u8; bn: c.size_t
+			testing.expect_value(t, capi.stury_convert(a, out_p, out_n, tc.to, tc.bin_fmt, nil, &bp, &bn, nil).code, capi.Err_Code.Ok)
+			testing.expect(t, bn > 0)
+			testing.expect_value(t, capi.stury_validate(a, bp, bn, tc.bin_fmt, nil).code, capi.Err_Code.Ok)
+			read_fmt := tc.bin_val_fmt if tc.bin_val_fmt != 0 else tc.bin_fmt
+			back_p: [^]u8; back_n: c.size_t
+			testing.expect_value(t, capi.stury_convert(a, bp, bn, read_fmt, tc.to, nil, &back_p, &back_n, nil).code, capi.Err_Code.Ok)
+			testing.expect_value(t, string(back_p[:back_n]), tc.want_exact)
+		}
+	}
 
 	// Syntax error produces `.Syntax` + exact offset + non-null arena message.
-	bad := `{"a": }`
-	bp, bn := c_slice(bad)
+	bp, bn := c_slice(`{"a": }`)
 	serr := capi.stury_validate(a, bp, bn, u32(engine.Format_Id.Json), nil)
 	testing.expect_value(t, serr.code, capi.Err_Code.Syntax)
-	testing.expect(t, serr.at != tape.NO_BYTE)
-	testing.expect(t, serr.message != nil && len(serr.message) > 0)
-
-	// YAML validate + convert -> JSON (dropped `.Comment`) -> MessagePack_Compact -> JSON, and HTML validate + convert -> JSON.
-	yml := "# hdr\nname: ada\nage: 36\n"
-	yp, yn := c_slice(yml)
-	testing.expect_value(t, capi.stury_validate(a, yp, yn, u32(engine.Format_Id.Yaml), nil).code, capi.Err_Code.Ok)
-	testing.expect_value(t, capi.stury_convert(a, yp, yn, u32(engine.Format_Id.Yaml), u32(engine.Format_Id.Json), nil, &out_p, &out_n, &dropped).code, capi.Err_Code.Ok)
-	testing.expect_value(t, string(out_p[:out_n]), `{"name":"ada","age":36}`)
-	testing.expect(t, dropped & capi.STURY_FACT_COMMENT != 0)
-
-	mp_p: [^]u8
-	mp_n: c.size_t
-	testing.expect_value(t, capi.stury_convert(a, out_p, out_n, u32(engine.Format_Id.Json), u32(engine.Format_Id.Msgpack_Compact), nil, &mp_p, &mp_n, nil).code, capi.Err_Code.Ok)
-	testing.expect(t, mp_n > 0)
-	testing.expect_value(t, capi.stury_validate(a, mp_p, mp_n, u32(engine.Format_Id.Msgpack_Compact), nil).code, capi.Err_Code.Ok)
-	testing.expect_value(t, capi.stury_convert(a, mp_p, mp_n, u32(engine.Format_Id.Msgpack), u32(engine.Format_Id.Json), nil, &back_p, &back_n, nil).code, capi.Err_Code.Ok)
-	testing.expect_value(t, string(back_p[:back_n]), `{"name":"ada","age":36}`)
-
-	html_src := `<!DOCTYPE html><html><body><p>ada</p></body></html>`
-	hp, hn := c_slice(html_src)
-	testing.expect_value(t, capi.stury_validate(a, hp, hn, u32(engine.Format_Id.Html), nil).code, capi.Err_Code.Ok)
-	h_out_p: [^]u8
-	h_out_n: c.size_t
-	testing.expect_value(t, capi.stury_convert(a, hp, hn, u32(engine.Format_Id.Html), u32(engine.Format_Id.Json), nil, &h_out_p, &h_out_n, nil).code, capi.Err_Code.Ok)
-	testing.expect(t, strings.contains(string(h_out_p[:h_out_n]), `"ada"`))
+	testing.expect(t, serr.at != tape.NO_BYTE && serr.message != nil && len(serr.message) > 0)
 
 	// Extended fact bits: `STURY_FACT_TEMPLATE_SYNTAX` (HCL template -> JSON) and
 	// `STURY_FACT_FORMULA`, `STURY_FACT_MERGE`, `STURY_FACT_HIDDEN` (workbook extras -> XLSX).
@@ -250,40 +244,25 @@ capi_schema_compile_and_streaming_check :: proc(t: ^testing.T) {
 	defer capi.stury_schema_free(sc)
 
 	valid: bool
-	jp, jn := c_slice(`{"name":"ada","age":36}`)
-	e1 := capi.stury_schema_check(a, sc, jp, jn, u32(engine.Format_Id.Json), nil, &valid)
-	testing.expect_value(t, e1.code, capi.Err_Code.Ok)
-	testing.expect(t, valid)
-
-	tp, tn := c_slice("name = \"ada\"\nage = 36\n")
-	e2 := capi.stury_schema_check(a, sc, tp, tn, u32(engine.Format_Id.Toml_1_0), nil, &valid)
-	testing.expect_value(t, e2.code, capi.Err_Code.Ok)
-	testing.expect(t, valid)
-
 	cbor_ok := [?]u8{0xA2, 0x64, 'n', 'a', 'm', 'e', 0x63, 'a', 'd', 'a', 0x63, 'a', 'g', 'e', 0x18, 36}
-	e3 := capi.stury_schema_check(a, sc, &cbor_ok[0], len(cbor_ok), u32(engine.Format_Id.Cbor), nil, &valid)
-	testing.expect_value(t, e3.code, capi.Err_Code.Ok)
-	testing.expect(t, valid)
-
-	// Invalid against schema -> `.Schema_Invalid` with instance path + keyword + detail.
-	bad_p, bad_n := c_slice(`{"name":"ada","age":-5}`)
-	e4 := capi.stury_schema_check(a, sc, bad_p, bad_n, u32(engine.Format_Id.Json), nil, &valid)
-	testing.expect_value(t, e4.code, capi.Err_Code.Schema_Invalid)
-	testing.expect(t, !valid)
-	testing.expect(t, e4.message != nil)
-	if e4.message != nil {
-		msg4 := string(e4.message)
-		testing.expectf(t, strings.contains(msg4, "/age") && strings.contains(msg4, "minimum") && strings.contains(msg4, "at least 0"), "got %q", msg4)
-	}
-
-	// Missing required property includes root path + `required` keyword + property name detail.
-	miss_p, miss_n := c_slice(`{"name":"ada"}`)
-	e4m := capi.stury_schema_check(a, sc, miss_p, miss_n, u32(engine.Format_Id.Json), nil, &valid)
-	testing.expect_value(t, e4m.code, capi.Err_Code.Schema_Invalid)
-	testing.expect(t, !valid && e4m.message != nil)
-	if e4m.message != nil {
-		msg4m := string(e4m.message)
-		testing.expectf(t, strings.contains(msg4m, "/") && strings.contains(msg4m, "required") && strings.contains(msg4m, "age"), "got %q", msg4m)
+	Schema_Case :: struct { data: []u8, fmt: u32, code: capi.Err_Code, valid: bool, sub1, sub2, sub3: string }
+	for tc in ([?]Schema_Case{
+		{transmute([]u8)string(`{"name":"ada","age":36}`), u32(engine.Format_Id.Json), .Ok, true, "", "", ""},
+		{transmute([]u8)string("name = \"ada\"\nage = 36\n"), u32(engine.Format_Id.Toml_1_0), .Ok, true, "", "", ""},
+		{cbor_ok[:], u32(engine.Format_Id.Cbor), .Ok, true, "", "", ""},
+		{transmute([]u8)string(`{"name":"ada","age":-5}`), u32(engine.Format_Id.Json), .Schema_Invalid, false, "/age", "minimum", "at least 0"},
+		{transmute([]u8)string(`{"name":"ada"}`), u32(engine.Format_Id.Json), .Schema_Invalid, false, "/", "required", "age"},
+	}) {
+		e := capi.stury_schema_check(a, sc, raw_data(tc.data), c.size_t(len(tc.data)), tc.fmt, nil, &valid)
+		testing.expect_value(t, e.code, tc.code)
+		testing.expect_value(t, valid, tc.valid)
+		if tc.sub1 != "" {
+			testing.expect(t, e.message != nil)
+			if e.message != nil {
+				msg := string(e.message)
+				testing.expectf(t, strings.contains(msg, tc.sub1) && strings.contains(msg, tc.sub2) && strings.contains(msg, tc.sub3), "got %q", msg)
+			}
+		}
 	}
 
 	// Malformed schema fails cleanly without leaks.
@@ -396,7 +375,7 @@ capi_overlay_edit_and_commit :: proc(t: ^testing.T) {
 	testing.expect_value(t, capi.stury_overlay_set_int(a, ov, bad_p, bad_n, 1).code, capi.Err_Code.Invalid_Arg)
 }
 
-@(private = "file")
+@(private = "package")
 C_Emit_Collector :: struct {
 	ctx:    runtime.Context,
 	values: [dynamic]string,
@@ -404,16 +383,22 @@ C_Emit_Collector :: struct {
 	limit:  int,
 }
 
-@(private = "file")
+@(private = "package")
 c_jq_cb :: proc "c" (ctx: rawptr, b: [^]u8, n: c.size_t) -> bool {
+	if ctx == nil || n == 0 {
+		return true
+	}
 	col := (^C_Emit_Collector)(ctx)
 	context = col.ctx
 	append(&col.values, strings.clone(string(b[:int(n)])))
 	return col.limit <= 0 || len(col.values) < col.limit
 }
 
-@(private = "file")
+@(private = "package")
 c_jp_cb :: proc "c" (ctx: rawptr, b: [^]u8, n: c.size_t, np: [^]u8, np_n: c.size_t) -> bool {
+	if ctx == nil || n == 0 {
+		return true
+	}
 	col := (^C_Emit_Collector)(ctx)
 	context = col.ctx
 	append(&col.values, strings.clone(string(b[:int(n)])))
@@ -423,15 +408,22 @@ c_jp_cb :: proc "c" (ctx: rawptr, b: [^]u8, n: c.size_t, np: [^]u8, np_n: c.size
 	return col.limit <= 0 || len(col.values) < col.limit
 }
 
-@(private = "file")
-free_c_collector :: proc(col: ^C_Emit_Collector) {
+@(private = "package")
+clear_c_collector :: proc(col: ^C_Emit_Collector) {
 	for v in col.values {
 		delete(v)
 	}
-	delete(col.values)
+	clear(&col.values)
 	for p in col.paths {
 		delete(p)
 	}
+	clear(&col.paths)
+}
+
+@(private = "package")
+free_c_collector :: proc(col: ^C_Emit_Collector) {
+	clear_c_collector(col)
+	delete(col.values)
 	delete(col.paths)
 }
 
@@ -943,45 +935,6 @@ capi_concurrent_shared_handles_across_four_threads :: proc(t: ^testing.T) {
 	testing.expect_value(t, total_failures, 0)
 }
 
-@(private = "file")
-capi_make_gzip :: proc(raw: []u8, alloc := context.allocator) -> []u8 {
-	out := make([dynamic]u8, 0, len(raw) + 32, alloc)
-	append(&out, 0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff)
-	pos := 0
-	for {
-		rem := len(raw) - pos
-		chunk := min(rem, 65535)
-		is_last := pos + chunk == len(raw)
-		append(&out, u8(1 if is_last else 0))
-		len16 := u16(chunk)
-		hdr: [4]u8
-		endian.unchecked_put_u16le(hdr[0:2], len16)
-		endian.unchecked_put_u16le(hdr[2:4], ~len16)
-		append(&out, ..hdr[:])
-		if chunk > 0 { append(&out, ..raw[pos:pos + chunk]) }
-		pos += chunk
-		if is_last { break }
-	}
-	trl: [8]u8
-	endian.unchecked_put_u32le(trl[0:4], hash.crc32(raw))
-	endian.unchecked_put_u32le(trl[4:8], u32(len(raw)))
-	append(&out, ..trl[:])
-	return out[:]
-}
-
-@(private = "file")
-capi_make_zstd :: proc(raw: []u8, alloc := context.allocator) -> []u8 {
-	out := make([dynamic]u8, alloc)
-	append(&out, 0x28, 0xB5, 0x2F, 0xFD, 0xA0)
-	fcs: [4]u8
-	intrinsics.unaligned_store((^u32le)(&fcs[0]), u32le(u32(len(raw))))
-	append(&out, ..fcs[:])
-	bh := u32(1) | (u32(len(raw)) << 3)
-	append(&out, u8(bh & 0xFF), u8((bh >> 8) & 0xFF), u8((bh >> 16) & 0xFF))
-	append(&out, ..raw)
-	return out[:]
-}
-
 @(test)
 capi_transparent_gzip_and_zstd_decompression :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -991,9 +944,11 @@ capi_transparent_gzip_and_zstd_decompression :: proc(t: ^testing.T) {
 	defer capi.stury_arena_free(a)
 
 	plain := `{"name":"bob","n":7}`
-	gz := capi_make_gzip(transmute([]u8)plain)
+	gz, gz_err := engine.compress_bytes(.Gzip, transmute([]u8)plain)
+	testing.expect_value(t, gz_err, engine.Compress_Error(nil))
 	defer delete(gz)
-	zs := capi_make_zstd(transmute([]u8)plain)
+	zs, zs_err := engine.compress_bytes(.Zstd, transmute([]u8)plain)
+	testing.expect_value(t, zs_err, engine.Compress_Error(nil))
 	defer delete(zs)
 
 	sp, sn := c_slice(`{"type":"object","required":["name","n"],"properties":{"name":{"type":"string"},"n":{"type":"integer"}}}`)
@@ -1010,20 +965,6 @@ capi_transparent_gzip_and_zstd_decompression :: proc(t: ^testing.T) {
 	path_src, path_n := c_slice(`$.n`)
 	testing.expect_value(t, capi.stury_jsonpath_compile(a, path_src, path_n, &jpp).code, capi.Err_Code.Ok)
 	defer capi.stury_jsonpath_free(jpp)
-
-	Cap :: struct {
-		sb: strings.Builder,
-	}
-	jq_cb :: proc "c" (ctx: rawptr, b: [^]u8, n: c.size_t) -> bool {
-		context = runtime.default_context()
-		strings.write_bytes(&(^Cap)(ctx).sb, b[:n])
-		return true
-	}
-	jp_cb :: proc "c" (ctx: rawptr, b: [^]u8, n: c.size_t, _: [^]u8, _: c.size_t) -> bool {
-		context = runtime.default_context()
-		strings.write_bytes(&(^Cap)(ctx).sb, b[:n])
-		return true
-	}
 
 	payloads := [2][]u8{gz, zs}
 	for data in payloads {
@@ -1046,26 +987,27 @@ capi_transparent_gzip_and_zstd_decompression :: proc(t: ^testing.T) {
 		testing.expect_value(t, capi.stury_schema_check(a, schema, p, n, capi.STURY_FORMAT_JSON, nil, &valid).code, capi.Err_Code.Ok)
 		testing.expect(t, valid)
 
-		c1 := Cap{sb = strings.builder_make()}
-		defer strings.builder_destroy(&c1.sb)
-		testing.expect_value(t, capi.stury_jq_eval(a, jqp, p, n, capi.STURY_FORMAT_JSON, nil, jq_cb, &c1).code, capi.Err_Code.Ok)
-		testing.expect_value(t, strings.to_string(c1.sb), `"bob"`)
+		c1 := C_Emit_Collector{ctx = context}
+		defer free_c_collector(&c1)
+		testing.expect_value(t, capi.stury_jq_eval(a, jqp, p, n, capi.STURY_FORMAT_JSON, nil, c_jq_cb, &c1).code, capi.Err_Code.Ok)
+		testing.expect(t, len(c1.values) == 1 && c1.values[0] == `"bob"`)
 
-		c2 := Cap{sb = strings.builder_make()}
-		defer strings.builder_destroy(&c2.sb)
-		testing.expect_value(t, capi.stury_jsonpath_eval(a, jpp, p, n, capi.STURY_FORMAT_JSON, nil, false, jp_cb, &c2).code, capi.Err_Code.Ok)
-		testing.expect_value(t, strings.to_string(c2.sb), "7")
+		c2 := C_Emit_Collector{ctx = context}
+		defer free_c_collector(&c2)
+		testing.expect_value(t, capi.stury_jsonpath_eval(a, jpp, p, n, capi.STURY_FORMAT_JSON, nil, false, c_jp_cb, &c2).code, capi.Err_Code.Ok)
+		testing.expect(t, len(c2.values) == 1 && c2.values[0] == "7")
 
 		// Budget limit enforced on decompression.
 		tight := capi.Budget{memory = 8}
 		testing.expect_value(t, capi.stury_validate(a, p, n, capi.STURY_FORMAT_JSON, &tight).code, capi.Err_Code.Budget)
-		testing.expect_value(t, capi.stury_jq_eval(a, jqp, p, n, capi.STURY_FORMAT_JSON, &tight, jq_cb, &c1).code, capi.Err_Code.Budget)
+		testing.expect_value(t, capi.stury_jq_eval(a, jqp, p, n, capi.STURY_FORMAT_JSON, &tight, c_jq_cb, &c1).code, capi.Err_Code.Budget)
 	}
 
 	// Corrupt compressed input and compressed invalid JSON report syntax errors cleanly without corrupt snippets.
-	bad_gz := capi_make_gzip(transmute([]u8)string(`{"bad":`))
+	bad_gz, bgz_err := engine.compress_bytes(.Gzip, transmute([]u8)string(`{"bad":`))
+	testing.expect_value(t, bgz_err, engine.Compress_Error(nil))
 	defer delete(bad_gz)
-	ebad := capi.stury_jq_eval(a, jqp, raw_data(bad_gz), c.size_t(len(bad_gz)), capi.STURY_FORMAT_JSON, nil, jq_cb, nil)
+	ebad := capi.stury_jq_eval(a, jqp, raw_data(bad_gz), c.size_t(len(bad_gz)), capi.STURY_FORMAT_JSON, nil, c_jq_cb, nil)
 	testing.expect_value(t, ebad.code, capi.Err_Code.Syntax)
 	testing.expect(t, ebad.message != nil)
 
@@ -1112,9 +1054,11 @@ capi_sql_compile_eval_compression_errors_and_concurrency :: proc(t: ^testing.T) 
 		testing.expect_value(t, len(stop_col.values), 1)
 
 		// Transparent gzip and zstd decompression.
-		gz := capi_make_gzip(transmute([]u8)rows_json)
+		gz, gz_err := engine.compress_bytes(.Gzip, transmute([]u8)rows_json)
+		testing.expect_value(t, gz_err, engine.Compress_Error(nil))
 		defer delete(gz)
-		zs := capi_make_zstd(transmute([]u8)rows_json)
+		zs, zs_err := engine.compress_bytes(.Zstd, transmute([]u8)rows_json)
+		testing.expect_value(t, zs_err, engine.Compress_Error(nil))
 		defer delete(zs)
 		for payload in ([2][]u8{gz, zs}) {
 			zcol := C_Emit_Collector{ctx = context}
@@ -1132,7 +1076,8 @@ capi_sql_compile_eval_compression_errors_and_concurrency :: proc(t: ^testing.T) 
 		}
 
 		// Compressed invalid JSON returns `.Syntax` cleanly.
-		bad_gz := capi_make_gzip(transmute([]u8)string(`[{"bad":`))
+		bad_gz, bgz_err := engine.compress_bytes(.Gzip, transmute([]u8)string(`[{"bad":`))
+		testing.expect_value(t, bgz_err, engine.Compress_Error(nil))
 		defer delete(bad_gz)
 		ebad := capi.stury_sql_eval(a, prog, raw_data(bad_gz), c.size_t(len(bad_gz)), capi.STURY_FORMAT_JSON, nil, nil, nil)
 		testing.expect_value(t, ebad.code, capi.Err_Code.Syntax)

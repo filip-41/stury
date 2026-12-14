@@ -79,23 +79,6 @@ emit_inspect_json :: proc(
 }
 
 @(private)
-inspect_detect_spec_and_framing :: proc(o: ^Options, path: string, data: []u8, alloc: runtime.Allocator) -> (engine.Spec, engine.Framing) {
-	if o.has_from {
-		return o.from_spec, o.from_framing
-	}
-	if path != "-" {
-		if e, fr, ok := engine.format_of_path(path); ok {
-			return e.spec, fr
-		}
-	}
-	if e, fr, ok := engine.detect_format(data, alloc); ok {
-		return e.spec, fr
-	}
-	sp, fr := detect_file_spec(o, path, alloc)
-	return sp, fr
-}
-
-@(private)
 run_inspect :: proc(
 	o: ^Options,
 	stdin_override: Maybe([]u8),
@@ -105,10 +88,9 @@ run_inspect :: proc(
 	rctx: ^Run_Ctx = nil,
 ) -> int {
 	osink: Out_Stream
-	out_stream_init(&osink, stdout_w, o.unbuffered, false, rctx_wrote_ptr(rctx))
+	out_stream_init_stdout(&osink, stdout_w, o, rctx)
 
-	fb := [1]string{"-"}
-	paths := o.files[:] if (len(o.files) > 0 || o.walked) else fb[:]
+	paths := input_paths_or_stdin(o)
 	multi := len(paths) > 1
 	if multi && o.has_to && o.to_render == .None {
 		if to_e, tok := engine.entry_of_spec(o.to_spec); tok && (.Single_Doc_Write in to_e.caps || .Columnar_Buffered_Write in to_e.caps) {
@@ -116,7 +98,6 @@ run_inspect :: proc(
 			return EXIT_USAGE
 		}
 	}
-	has_cfg_rules := o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
 
 	has_open_err := false
 	has_exec_err := false
@@ -126,30 +107,15 @@ run_inspect :: proc(
 			has_open_err = true
 			continue
 		}
-		fp: File_Policy
-		file_o := o^
-		if has_cfg_rules {
-			fp = resolve_file_policy(o, p, alloc)
-			file_o = options_with_policy(o, &fp)
-		}
-		defer file_policy_destroy(&fp)
+		fpc := file_policy_ctx_init(o, p, alloc)
+		defer file_policy_ctx_destroy(&fpc)
+		file_o := fpc.opts
 
 		disp := "<stdin>" if p == "-" else p
-		spec_hint: engine.Spec = nil
-		if file_o.has_from {
-			spec_hint = file_o.from_spec
-		} else if p != "-" {
-			if pe, _, pok := engine.format_of_path(p); pok {
-				spec_hint = pe.spec
-			}
-		}
-		is_bin_skip := false
-		if spec_hint != nil {
-			if he, ok := engine.entry_of_spec(spec_hint); ok {
-				is_bin_skip = entry_skips_magic_decomp(he)
-			}
-		}
-		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = is_bin_skip, opts = &file_o, spec_hint = spec_hint)
+		explicit_spec := file_spec_is_explicit(&file_o, p, alloc)
+		sp, fr := detect_file_spec(&file_o, p, alloc)
+		fe, _ := engine.entry_of_spec(sp)
+		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(fe), opts = &file_o, spec_hint = sp if explicit_spec else nil)
 		if !rok {
 			if v.data_err {
 				has_exec_err = true
@@ -160,7 +126,13 @@ run_inspect :: proc(
 		}
 		defer input_view_release(&v)
 
-		sp, fr := inspect_detect_spec_and_framing(&file_o, p, v.data, alloc)
+		if !explicit_spec {
+			if de, dfr, dok := engine.detect_format(v.data, alloc); dok {
+				sp, fr = de.spec, dfr
+			} else {
+				sp, fr, _ = resolve_input_spec(&file_o, p, v.data, alloc)
+			}
+		}
 		ro := read_opts_of(&file_o, sp, runner, xml_transcoded = v.transcoded)
 		label := disp if multi else ""
 		json_bytes, ierr := engine.inspect_to_json(v.data, sp, ro, label, alloc, allow_generic = true, framing = fr)

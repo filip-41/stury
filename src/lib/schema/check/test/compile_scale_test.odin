@@ -44,55 +44,35 @@ expect_compile_scales :: proc(t: ^testing.T, make: proc(n: int) -> Shape, n: int
 	plan, err := check.compile(&large.b.d)
 	defer check.plan_destroy(&plan)
 	if err.kind != .None { return }
-	expect_verdict(t, &plan, large.valid, true, loc)
-	expect_verdict(t, &plan, large.invalid, false, loc)
+	expect_verdict(t, &plan, large.valid, true, loc = loc)
+	expect_verdict(t, &plan, large.invalid, false, loc = loc)
 }
 
 GROWTH_LIMIT      :: 8
 WALL_GROWTH_LIMIT :: 12
 
 @(test)
-test_compile_many_dependent_required_is_fast :: proc(t: ^testing.T) {
+test_compile_scales :: proc(t: ^testing.T) {
 	util.deadline(t)
-	expect_compile_scales(t, shape_dependent_required, 16000)
-}
 
-@(test)
-test_compile_many_anchors_is_fast :: proc(t: ^testing.T) {
-	util.deadline(t)
-	expect_compile_scales(t, shape_anchors, 600)
-}
+	Scale_Case :: struct {
+		make: proc(n: int) -> Shape,
+		n:    int,
+	}
+	for sc in ([?]Scale_Case{
+		{shape_dependent_required, 16000},
+		{shape_anchors, 600},
+		{proc(n: int) -> Shape { return shape_ref_chain(n, 700) }, 700},
+		{proc(n: int) -> Shape { return shape_ref_chain(700, n) }, 700},
+		{shape_one_of_refs, 40},
+		{proc(n: int) -> Shape { return shape_all_of_chain(n, inputs = false) }, 800},
+		{proc(n: int) -> Shape { return shape_all_of_chain(n, clash = true, inputs = false) }, 2000},
+		{shape_unevaluated_chain, 3000},
+	}) {
+		expect_compile_scales(t, sc.make, sc.n)
+	}
 
-@(test)
-test_compile_many_members_of_a_ref_chain_is_fast :: proc(t: ^testing.T) {
-	util.deadline(t)
-	expect_compile_scales(t, proc(n: int) -> Shape { return shape_ref_chain(n, 700) }, 700)
-}
-
-@(test)
-test_compile_long_ref_chains_is_fast :: proc(t: ^testing.T) {
-	util.deadline(t)
-	expect_compile_scales(t, proc(n: int) -> Shape { return shape_ref_chain(700, n) }, 700)
-}
-
-@(test)
-test_compile_one_of_over_many_refs_is_fast :: proc(t: ^testing.T) {
-	util.deadline(t)
-	expect_compile_scales(t, shape_one_of_refs, 40)
-}
-
-@(test)
-test_compile_all_of_chain_with_members_is_fast :: proc(t: ^testing.T) {
-	util.deadline(t)
-	expect_compile_scales(t, proc(n: int) -> Shape { return shape_all_of_chain(n, inputs = false) }, 800)
-}
-
-// Verifies that the merged `shape_all_of_chain` plan gives the exact same verdicts as unmerged evaluation.
-// Compile scaling of `shape_all_of_chain` is already gated by `test_compile_all_of_chain_with_members_is_fast` at n=800
-// (above the glibc mmap / L3-cache cliff that makes n=37 vs n=150 noisy on virtualized hosts without instruction counters).
-@(test)
-test_compile_all_of_chain_answers_as_unmerged :: proc(t: ^testing.T) {
-	util.deadline(t)
+	// Verifies that the merged `shape_all_of_chain` plan gives the exact same verdicts as unmerged evaluation.
 	s := shape_all_of_chain(150)
 	defer shape_destroy(&s)
 	plan, err := check.compile(&s.b.d)
@@ -102,16 +82,4 @@ test_compile_all_of_chain_answers_as_unmerged :: proc(t: ^testing.T) {
 		expect_verdict(t, &plan, s.valid, true)
 		expect_verdict(t, &plan, s.invalid, false)
 	}
-}
-
-@(test)
-test_compile_all_of_chain_with_a_clash_is_fast :: proc(t: ^testing.T) {
-	util.deadline(t)
-	expect_compile_scales(t, proc(n: int) -> Shape { return shape_all_of_chain(n, clash = true, inputs = false) }, 2000)
-}
-
-@(test)
-test_compile_unevaluated_chain_is_fast :: proc(t: ^testing.T) {
-	util.deadline(t)
-	expect_compile_scales(t, shape_unevaluated_chain, 3000)
 }

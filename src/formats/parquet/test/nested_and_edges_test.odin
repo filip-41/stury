@@ -15,75 +15,8 @@ import "stury:formats/parquet"
 import "stury:testkit"
 
 // ============================================================================
-// Minimal Pure-Odin Parquet Fixture Builders (ZSTD, Snappy, V2, Delta, Nested)
+// Minimal Pure-Odin Parquet Page Builders (ZSTD, Snappy, V2, Delta, Nested)
 // ============================================================================
-
-tw_uvarint :: proc(buf: ^[dynamic]u8, v: u64) {
-	u := v
-	for {
-		b := u8(u & 0x7F)
-		u >>= 7
-		if u != 0 {
-			append(buf, b | 0x80)
-		} else {
-			append(buf, b)
-			return
-		}
-	}
-}
-
-tw_zz32 :: proc(buf: ^[dynamic]u8, v: i32) {
-	tw_uvarint(buf, u64(u32(v << 1) ~ u32(v >> 31)))
-}
-
-tw_zz64 :: proc(buf: ^[dynamic]u8, v: i64) {
-	tw_uvarint(buf, u64(v << 1) ~ u64(v >> 63))
-}
-
-tw_fh :: proc(buf: ^[dynamic]u8, last: ^i16, fid: i16, ft: u8) {
-	d := fid - last^
-	if d > 0 && d <= 15 {
-		append(buf, (u8(d) << 4) | (ft & 0x0F))
-	} else {
-		append(buf, ft & 0x0F)
-		tw_zz32(buf, i32(fid))
-	}
-	last^ = fid
-}
-
-tw_list :: proc(buf: ^[dynamic]u8, et: u8, n: int) {
-	if n < 15 {
-		append(buf, (u8(n) << 4) | (et & 0x0F))
-	} else {
-		append(buf, 0xF0 | (et & 0x0F))
-		tw_uvarint(buf, u64(n))
-	}
-}
-
-tw_str :: proc(buf: ^[dynamic]u8, s: string) {
-	tw_uvarint(buf, u64(len(s)))
-	append(buf, ..transmute([]u8)s)
-}
-
-tw_i32 :: proc(buf: ^[dynamic]u8, last: ^i16, fid: i16, v: i32) {
-	tw_fh(buf, last, fid, 5)
-	tw_zz32(buf, v)
-}
-
-tw_i64 :: proc(buf: ^[dynamic]u8, last: ^i16, fid: i16, v: i64) {
-	tw_fh(buf, last, fid, 6)
-	tw_zz64(buf, v)
-}
-
-tw_fstr :: proc(buf: ^[dynamic]u8, last: ^i16, fid: i16, s: string) {
-	tw_fh(buf, last, fid, 8)
-	tw_str(buf, s)
-}
-
-@(private)
-tw_bool :: proc(buf: ^[dynamic]u8, last: ^i16, fid: i16, v: bool) {
-	tw_fh(buf, last, fid, 1 if v else 2)
-}
 
 // Encodes `raw` as a valid single-frame RFC 8878 Zstandard stream (Raw_Block + optional RLE_Block).
 @(private = "file")
@@ -167,104 +100,6 @@ make_rle_u32 :: proc(vals: []u32, bw: u8, alloc := context.allocator) -> []u8 {
 		}
 	}
 	return out[:]
-}
-
-@(private = "file")
-append_u32le :: proc(buf: ^[dynamic]u8, v: u32) {
-	b: [4]u8
-	intrinsics.unaligned_store((^u32le)(&b[0]), u32le(v))
-	append(buf, ..b[:])
-}
-
-@(private = "file")
-append_i32le :: proc(buf: ^[dynamic]u8, v: i32) {
-	b: [4]u8
-	intrinsics.unaligned_store((^i32le)(&b[0]), i32le(v))
-	append(buf, ..b[:])
-}
-
-@(private = "file")
-append_i64le :: proc(buf: ^[dynamic]u8, v: i64) {
-	b: [8]u8
-	intrinsics.unaligned_store((^i64le)(&b[0]), i64le(v))
-	append(buf, ..b[:])
-}
-
-@(private = "file")
-append_f32le :: proc(buf: ^[dynamic]u8, v: f32) {
-	append_u32le(buf, transmute(u32)v)
-}
-
-@(private)
-Raw_Column_Spec :: struct {
-	elem:       parquet.Schema_Element,
-	path:       []string,
-	codec:      parquet.Compression_Codec,
-	num_values: i64,
-	pages:      []u8, // already framed with PageHeaders
-	has_dict:   bool,
-	dict_rel:   i64,  // relative offset of dictionary page inside `pages`
-	data_rel:   i64,  // relative offset of first data page inside `pages`
-}
-
-@(private = "file")
-encode_schema_el :: proc(buf: ^[dynamic]u8, se: parquet.Schema_Element) {
-	last := i16(0)
-	if se.has_type { tw_i32(buf, &last, 1, i32(se.phys_type)) }
-	if se.type_length > 0 { tw_i32(buf, &last, 2, se.type_length) }
-	if se.repetition != .None { tw_i32(buf, &last, 3, i32(se.repetition)) }
-	tw_fstr(buf, &last, 4, se.name)
-	if se.has_children { tw_i32(buf, &last, 5, se.num_children) }
-	if se.converted != .None { tw_i32(buf, &last, 6, i32(se.converted)) }
-	if se.scale != 0 { tw_i32(buf, &last, 7, se.scale) }
-	if se.precision != 0 { tw_i32(buf, &last, 8, se.precision) }
-	if se.logical.kind != .None {
-		tw_fh(buf, &last, 10, 12)
-		ll := i16(0)
-		#partial switch se.logical.kind {
-		case .String:
-			tw_fh(buf, &ll, 1, 12); append(buf, 0)
-		case .Map:
-			tw_fh(buf, &ll, 2, 12); append(buf, 0)
-		case .List:
-			tw_fh(buf, &ll, 3, 12); append(buf, 0)
-		case .Decimal:
-			tw_fh(buf, &ll, 5, 12)
-			dl := i16(0)
-			tw_i32(buf, &dl, 1, se.logical.scale)
-			tw_i32(buf, &dl, 2, se.logical.precision)
-			append(buf, 0)
-		case .Date:
-			tw_fh(buf, &ll, 6, 12); append(buf, 0)
-		case .Time, .Timestamp:
-			tw_fh(buf, &ll, 7 if se.logical.kind == .Time else 8, 12)
-			tl := i16(0)
-			tw_bool(buf, &tl, 1, se.logical.is_utc)
-			tw_fh(buf, &tl, 2, 12)
-			ul := i16(0)
-			ufid := i16(1)
-			switch se.logical.time_unit {
-			case .Millis: ufid = 1
-			case .Micros: ufid = 2
-			case .Nanos:  ufid = 3
-			}
-			tw_fh(buf, &ul, ufid, 12); append(buf, 0)
-			append(buf, 0)
-			append(buf, 0)
-		case .Integer:
-			tw_fh(buf, &ll, 10, 12)
-			il := i16(0)
-			tw_fh(buf, &il, 1, 3); append(buf, u8(se.logical.bit_width))
-			tw_bool(buf, &il, 2, se.logical.is_signed)
-			append(buf, 0)
-		case .Null:
-			tw_fh(buf, &ll, 11, 12); append(buf, 0)
-		case .Uuid:
-			tw_fh(buf, &ll, 14, 12); append(buf, 0)
-		}
-		append(buf, 0)
-	}
-	append(buf, 0)
 }
 
 @(private = "file")
@@ -387,72 +222,6 @@ make_dict_page :: proc(payload: []u8, codec: parquet.Compression_Codec, num_valu
 	tw_i32(&out, &dl, 2, i32(parquet.Encoding.Plain))
 	append(&out, 0, 0)
 	append(&out, ..comp)
-	return out[:]
-}
-
-@(private)
-assemble_parquet_file :: proc(
-	schema: []parquet.Schema_Element,
-	num_rows: i64,
-	chunks: []Raw_Column_Spec,
-	alloc := context.allocator,
-) -> []u8 {
-	out := make([dynamic]u8, alloc)
-	append(&out, 'P', 'A', 'R', '1')
-
-	offsets := make([]i64, len(chunks), alloc)
-	defer delete(offsets, alloc)
-	for c, i in chunks {
-		offsets[i] = i64(len(out))
-		append(&out, ..c.pages)
-	}
-
-	footer := make([dynamic]u8, alloc)
-	defer delete(footer)
-	last := i16(0)
-	tw_i32(&footer, &last, 1, 2)
-	tw_fh(&footer, &last, 2, 9)
-	tw_list(&footer, 12, len(schema))
-	for se in schema { encode_schema_el(&footer, se) }
-	tw_i64(&footer, &last, 3, num_rows)
-
-	// Single RowGroup
-	tw_fh(&footer, &last, 4, 9)
-	tw_list(&footer, 12, 1)
-	rgl := i16(0)
-	tw_fh(&footer, &rgl, 1, 9)
-	tw_list(&footer, 12, len(chunks))
-	total_sz := i64(0)
-	for c, i in chunks {
-		total_sz += i64(len(c.pages))
-		ccl := i16(0)
-		tw_i64(&footer, &ccl, 2, offsets[i])
-		tw_fh(&footer, &ccl, 3, 12)
-		cml := i16(0)
-		tw_i32(&footer, &cml, 1, i32(c.elem.phys_type))
-		tw_fh(&footer, &cml, 2, 9)
-		tw_list(&footer, 5, 1)
-		tw_zz32(&footer, i32(parquet.Encoding.Plain))
-		tw_fh(&footer, &cml, 3, 9)
-		tw_list(&footer, 8, len(c.path))
-		for p in c.path { tw_str(&footer, p) }
-		tw_i32(&footer, &cml, 4, i32(c.codec))
-		tw_i64(&footer, &cml, 5, c.num_values)
-		tw_i64(&footer, &cml, 6, i64(len(c.pages)))
-		tw_i64(&footer, &cml, 7, i64(len(c.pages)))
-		tw_i64(&footer, &cml, 9, offsets[i] + c.data_rel)
-		if c.has_dict {
-			tw_i64(&footer, &cml, 11, offsets[i] + c.dict_rel)
-		}
-		append(&footer, 0, 0)
-	}
-	tw_i64(&footer, &rgl, 2, total_sz)
-	tw_i64(&footer, &rgl, 3, num_rows)
-	append(&footer, 0, 0)
-
-	append(&out, ..footer[:])
-	append_u32le(&out, u32(len(footer)))
-	append(&out, 'P', 'A', 'R', '1')
 	return out[:]
 }
 
@@ -834,11 +603,11 @@ parquet_parallel_build_and_scan_parity :: proc(t: ^testing.T) {
 	for r in 0 ..< 400 {
 		if r > 0 { append(&jbuf, ',') }
 		append(&jbuf, ..transmute([]u8)string(`{"id":`))
-		append_int_p(&jbuf, r)
+		append_int(&jbuf, r)
 		append(&jbuf, ..transmute([]u8)string(`,"tag":"t`))
-		append_int_p(&jbuf, r % 11)
+		append_int(&jbuf, r % 11)
 		append(&jbuf, ..transmute([]u8)string(`","val":`))
-		append_int_p(&jbuf, r * 7)
+		append_int(&jbuf, r * 7)
 		append(&jbuf, ..transmute([]u8)string(`,"flag":`))
 		append(&jbuf, ..transmute([]u8)string("true" if r % 2 == 0 else "false"))
 		append(&jbuf, '}')
@@ -1269,11 +1038,11 @@ parquet_safety_filter_stats_and_schema_regressions :: proc(t: ^testing.T) {
 			if i > 0 { strings.write_byte(&sb, ',') }
 			strings.write_string(&sb, `{"a":`)
 			tmp: [dynamic]u8; defer delete(tmp)
-			append_int_p(&tmp, i * 10)
+			append_int(&tmp, i * 10)
 			strings.write_bytes(&sb, tmp[:])
 			strings.write_string(&sb, `,"b":`)
 			clear(&tmp)
-			append_int_p(&tmp, i * 100 + 7)
+			append_int(&tmp, i * 100 + 7)
 			strings.write_bytes(&sb, tmp[:])
 			strings.write_byte(&sb, '}')
 		}
@@ -1363,23 +1132,30 @@ parquet_safety_filter_stats_and_schema_regressions :: proc(t: ^testing.T) {
 		testing.expect_value(t, string(out), `[{"flag":true}]`)
 	}
 
-	// 9. UINT64 column mixing `0` and `max(u64)` stays UINT64 across write + build (no float demotion),
+	// 9. UINT64 column mixing `0`/`-0` and `max(u64)` stays UINT64 across write + build (no float demotion),
 	//    and long (>256B) escaped JSON keys roundtrip cleanly.
 	{
-		u_src := `[{"u":0},{"u":18446744073709551615}]`
-		jdoc, jerr := json.build(transmute([]u8)u_src)
-		testing.expect_value(t, jerr, nil)
-		defer tape.destroy(&jdoc)
-		pq, _, werr := parquet.write(&jdoc)
-		testing.expect_value(t, werr, nil)
-		defer delete(pq)
-		pdoc, perr := parquet.build(pq)
-		testing.expect_value(t, perr, nil)
-		defer tape.destroy(&pdoc)
-		out, _, oerr := json.write(&pdoc)
-		testing.expect_value(t, oerr, nil)
-		defer delete(out)
-		testing.expect_value(t, string(out), u_src)
+		Pair :: struct { src, want: string }
+		for pair in ([4]Pair{
+			{`[{"u":0},{"u":18446744073709551615}]`, `[{"u":0},{"u":18446744073709551615}]`},
+			{`[{"u":18446744073709551615},{"u":0}]`, `[{"u":18446744073709551615},{"u":0}]`},
+			{`[{"u":-0},{"u":18446744073709551615}]`, `[{"u":0},{"u":18446744073709551615}]`},
+			{`[{"u":18446744073709551615},{"u":-0}]`, `[{"u":18446744073709551615},{"u":0}]`},
+		}) {
+			jdoc, jerr := json.build(transmute([]u8)pair.src)
+			testing.expect_value(t, jerr, nil)
+			defer tape.destroy(&jdoc)
+			pq, _, werr := parquet.write(&jdoc)
+			testing.expect_value(t, werr, nil)
+			defer delete(pq)
+			pdoc, perr := parquet.build(pq)
+			testing.expect_value(t, perr, nil)
+			defer tape.destroy(&pdoc)
+			out, _, oerr := json.write(&pdoc)
+			testing.expect_value(t, oerr, nil)
+			defer delete(out)
+			testing.expect_value(t, string(out), pair.want)
+		}
 
 		sb: strings.Builder
 		strings.builder_init(&sb)
@@ -1486,7 +1262,7 @@ parquet_budget_partial_and_utf8_edges :: proc(t: ^testing.T) {
 		for i in 0 ..< ncols {
 			tmp: [dynamic]u8; defer delete(tmp)
 			append(&tmp, 'c')
-			append_int_p(&tmp, i)
+			append_int(&tmp, i)
 			names[i] = strings.clone(string(tmp[:]))
 			schema[1 + i] = {name = names[i], has_type = true, phys_type = .Int32, repetition = .Optional, converted = .None}
 			paths[i] = {names[i]}
@@ -1725,7 +1501,7 @@ parquet_budget_partial_and_utf8_edges :: proc(t: ^testing.T) {
 			} else {
 				tmp: [dynamic]u8; defer delete(tmp)
 				append(&tmp, 'c')
-				append_int_p(&tmp, i)
+				append_int(&tmp, i)
 				names64[i] = strings.clone(string(tmp[:]))
 			}
 			sch64[1 + i] = {name = names64[i], has_type = true, phys_type = .Int32, repetition = .Required, converted = .None}
@@ -2426,104 +2202,6 @@ parquet_byte_stream_split_v1_v2_and_corrupt :: proc(t: ^testing.T) {
 // ============================================================================
 
 @(private = "file")
-Raw_RG_Spec :: struct {
-	num_rows: i64,
-	chunks:   []Raw_Column_Spec,
-	min_i32:  []i32,  // optional per-chunk min_value for INT32 statistics (len == 0 if unused)
-	max_i32:  []i32,  // optional per-chunk max_value for INT32 statistics
-	has_stat: []bool, // optional per-chunk statistics toggle
-}
-
-@(private = "file")
-assemble_multi_rg_parquet_file :: proc(
-	schema: []parquet.Schema_Element,
-	rgs: []Raw_RG_Spec,
-	alloc := context.allocator,
-) -> []u8 {
-	out := make([dynamic]u8, alloc)
-	append(&out, 'P', 'A', 'R', '1')
-
-	rg_offsets := make([][]i64, len(rgs), alloc)
-	defer {
-		for o in rg_offsets { delete(o, alloc) }
-		delete(rg_offsets, alloc)
-	}
-	total_rows := i64(0)
-	for rg, rgi in rgs {
-		total_rows += rg.num_rows
-		offs := make([]i64, len(rg.chunks), alloc)
-		for c, ci in rg.chunks {
-			offs[ci] = i64(len(out))
-			append(&out, ..c.pages)
-		}
-		rg_offsets[rgi] = offs
-	}
-
-	footer := make([dynamic]u8, alloc)
-	defer delete(footer)
-	last := i16(0)
-	tw_i32(&footer, &last, 1, 2)
-	tw_fh(&footer, &last, 2, 9)
-	tw_list(&footer, 12, len(schema))
-	for se in schema { encode_schema_el(&footer, se) }
-	tw_i64(&footer, &last, 3, total_rows)
-
-	tw_fh(&footer, &last, 4, 9)
-	tw_list(&footer, 12, len(rgs))
-	for rg, rgi in rgs {
-		rgl := i16(0)
-		tw_fh(&footer, &rgl, 1, 9)
-		tw_list(&footer, 12, len(rg.chunks))
-		total_sz := i64(0)
-		for c, ci in rg.chunks {
-			off := rg_offsets[rgi][ci]
-			total_sz += i64(len(c.pages))
-			ccl := i16(0)
-			tw_i64(&footer, &ccl, 2, off)
-			tw_fh(&footer, &ccl, 3, 12)
-			cml := i16(0)
-			tw_i32(&footer, &cml, 1, i32(c.elem.phys_type))
-			tw_fh(&footer, &cml, 2, 9)
-			tw_list(&footer, 5, 1)
-			tw_zz32(&footer, i32(parquet.Encoding.Plain))
-			tw_fh(&footer, &cml, 3, 9)
-			tw_list(&footer, 8, len(c.path))
-			for p in c.path { tw_str(&footer, p) }
-			tw_i32(&footer, &cml, 4, i32(c.codec))
-			tw_i64(&footer, &cml, 5, c.num_values)
-			tw_i64(&footer, &cml, 6, i64(len(c.pages)))
-			tw_i64(&footer, &cml, 7, i64(len(c.pages)))
-			tw_i64(&footer, &cml, 9, off + c.data_rel)
-			if c.has_dict {
-				tw_i64(&footer, &cml, 11, off + c.dict_rel)
-			}
-			if len(rg.has_stat) > ci && rg.has_stat[ci] {
-				tw_fh(&footer, &cml, 12, 12) // Statistics
-				stl := i16(0)
-				tw_i64(&footer, &stl, 3, 0) // null_count = 0
-				mx_b: [4]u8
-				mn_b: [4]u8
-				intrinsics.unaligned_store((^i32le)(&mx_b[0]), i32le(rg.max_i32[ci]))
-				intrinsics.unaligned_store((^i32le)(&mn_b[0]), i32le(rg.min_i32[ci]))
-				tw_fstr(&footer, &stl, 5, string(mx_b[:])) // max_value
-				tw_fstr(&footer, &stl, 6, string(mn_b[:])) // min_value
-				append(&footer, 0)
-			}
-			append(&footer, 0, 0)
-		}
-		tw_i64(&footer, &rgl, 2, total_sz)
-		tw_i64(&footer, &rgl, 3, rg.num_rows)
-		append(&footer, 0)
-	}
-	append(&footer, 0)
-
-	append(&out, ..footer[:])
-	append_u32le(&out, u32(len(footer)))
-	append(&out, 'P', 'A', 'R', '1')
-	return out[:]
-}
-
-@(private = "file")
 build_multi_rg_nested_fixture :: proc(
 	corrupt_rg1 := false,
 	corrupt_rg2 := false,
@@ -2679,9 +2357,9 @@ parquet_parallel_validate_parity_and_earliest_error :: proc(t: ^testing.T) {
 	for r in 0 ..< 240 {
 		if r > 0 { append(&jbuf, ',') }
 		append(&jbuf, ..transmute([]u8)string(`{"id":`))
-		append_int_p(&jbuf, r)
+		append_int(&jbuf, r)
 		append(&jbuf, ..transmute([]u8)string(`,"cat":"c`))
-		append_int_p(&jbuf, r % 7)
+		append_int(&jbuf, r % 7)
 		append(&jbuf, ..transmute([]u8)string(`"}`))
 	}
 	append(&jbuf, ']')
@@ -2947,11 +2625,11 @@ parquet_parallel_write_byte_for_byte_parity :: proc(t: ^testing.T) {
 	for r in 0 ..< 400 {
 		if r > 0 { append(&jbuf, ',') }
 		append(&jbuf, ..transmute([]u8)string(`{"id":`))
-		append_int_p(&jbuf, r)
+		append_int(&jbuf, r)
 		append(&jbuf, ..transmute([]u8)string(`,"tag":"t`))
-		append_int_p(&jbuf, r % 13)
+		append_int(&jbuf, r % 13)
 		append(&jbuf, ..transmute([]u8)string(`","score":`))
-		append_int_p(&jbuf, r * 3)
+		append_int(&jbuf, r * 3)
 		append(&jbuf, ..transmute([]u8)string(`.5,"ok":`))
 		append(&jbuf, ..transmute([]u8)string("true" if r % 3 == 0 else "false"))
 		append(&jbuf, ..transmute([]u8)string(`,"note":`))
@@ -2959,7 +2637,7 @@ parquet_parallel_write_byte_for_byte_parity :: proc(t: ^testing.T) {
 			append(&jbuf, ..transmute([]u8)string(`null`))
 		} else {
 			append(&jbuf, ..transmute([]u8)string(`"row_`))
-			append_int_p(&jbuf, r)
+			append_int(&jbuf, r)
 			append(&jbuf, '"')
 		}
 		append(&jbuf, '}')
@@ -3066,18 +2744,4 @@ parquet_decimal128_and_decimal256_exact_json_and_query_write :: proc(t: ^testing
 	testing.expect_value(t, rt[1].phys_type, parquet.Physical_Type.Int64) // p=17 <= 18 -> Int64
 	testing.expect_value(t, rt[2].phys_type, parquet.Physical_Type.Fixed_Len_Byte_Array)
 	testing.expect_value(t, rt[2].type_length, i32(32)) // p=45 > 38 -> FLBA(32)
-}
-
-@(private = "file")
-append_int_p :: proc(buf: ^[dynamic]u8, v: int) {
-	digits: [20]u8
-	k := len(digits)
-	x := v
-	for {
-		k -= 1
-		digits[k] = u8('0' + x % 10)
-		x /= 10
-		if x == 0 { break }
-	}
-	append(buf, ..digits[k:])
 }

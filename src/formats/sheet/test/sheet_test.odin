@@ -1,11 +1,8 @@
 package sheet_tests
 
-import "base:intrinsics"
 import "base:runtime"
 import "core:bytes"
-import "core:compress/deflate"
 import "core:fmt"
-import "core:hash"
 import "core:mem"
 import "core:strings"
 import "core:testing"
@@ -23,250 +20,6 @@ import "stury:formats/sheet"
 import "stury:formats/toml"
 import "stury:formats/yaml"
 import "stury:testkit"
-
-// Helper to assemble arbitrary raw ZIP archives (STORE or DEFLATE) for crafting synthetic
-// XLSX/ODS fixtures and adversarial malformed/ZIP-bomb inputs.
-@(private = "file")
-Raw_Zip_Entry :: struct {
-	name:            string,
-	data:            []u8,
-	deflate_entry:   bool,
-	corrupt_crc:     bool,
-	override_uncomp: u32,
-	override_method: u16,
-	truncate_comp:   int,
-	lfh_flags:       u16,
-	cd_flags:        u16,
-}
-
-@(private = "file")
-put16 :: proc(buf: ^[dynamic]u8, v: u16) {
-	b: [2]u8
-	intrinsics.unaligned_store((^u16le)(&b[0]), u16le(v))
-	append(buf, ..b[:])
-}
-
-@(private = "file")
-put32 :: proc(buf: ^[dynamic]u8, v: u32) {
-	b: [4]u8
-	intrinsics.unaligned_store((^u32le)(&b[0]), u32le(v))
-	append(buf, ..b[:])
-}
-
-@(private = "file")
-build_raw_zip :: proc(entries: []Raw_Zip_Entry, comment := "", allocator := context.allocator) -> []u8 {
-	out := make([dynamic]u8, allocator)
-	Rec :: struct {
-		name:      string,
-		method:    u16,
-		cd_flags:  u16,
-		crc:       u32,
-		comp_sz:   u32,
-		uncomp_sz: u32,
-		loc_off:   u32,
-	}
-	recs := make([dynamic]Rec, allocator)
-	defer delete(recs)
-	comp_tmp := make([dynamic]u8, allocator)
-	defer delete(comp_tmp)
-
-	for e in entries {
-		method := u16(0)
-		body := e.data
-		if e.deflate_entry {
-			clear(&comp_tmp)
-			_ = deflate.compress_raw_to_dynamic(&comp_tmp, e.data, allocator = allocator)
-			method = 8
-			body = comp_tmp[:]
-		}
-		if e.truncate_comp > 0 && e.truncate_comp < len(body) {
-			body = body[:len(body) - e.truncate_comp]
-		}
-		if e.override_method != 0 {
-			method = e.override_method
-		}
-		crc := hash.crc32(e.data)
-		if e.corrupt_crc {
-			crc ~= 0x0000_0001
-		}
-		uncomp := e.override_uncomp if e.override_uncomp != 0 else u32(len(e.data))
-		loc_off := u32(len(out))
-
-		put32(&out, 0x04034b50)
-		put16(&out, 20)
-		put16(&out, e.lfh_flags)
-		put16(&out, method)
-		put16(&out, 0)
-		put16(&out, 0)
-		put32(&out, crc)
-		put32(&out, u32(len(body)))
-		put32(&out, uncomp)
-		put16(&out, u16(len(e.name)))
-		put16(&out, 0)
-		append(&out, ..transmute([]u8)e.name)
-		append(&out, ..body)
-
-		append(&recs, Rec{
-			name      = e.name,
-			method    = method,
-			cd_flags  = e.cd_flags,
-			crc       = crc,
-			comp_sz   = u32(len(body)),
-			uncomp_sz = uncomp,
-			loc_off   = loc_off,
-		})
-	}
-
-	cd_start := u32(len(out))
-	for r in recs {
-		put32(&out, 0x02014b50)
-		put16(&out, 20)
-		put16(&out, 20)
-		put16(&out, r.cd_flags)
-		put16(&out, r.method)
-		put16(&out, 0)
-		put16(&out, 0)
-		put32(&out, r.crc)
-		put32(&out, r.comp_sz)
-		put32(&out, r.uncomp_sz)
-		put16(&out, u16(len(r.name)))
-		put16(&out, 0)
-		put16(&out, 0)
-		put16(&out, 0)
-		put16(&out, 0)
-		put32(&out, 0)
-		put32(&out, r.loc_off)
-		append(&out, ..transmute([]u8)r.name)
-	}
-	cd_size := u32(len(out)) - cd_start
-
-	put32(&out, 0x06054b50)
-	put16(&out, 0)
-	put16(&out, 0)
-	put16(&out, u16(len(recs)))
-	put16(&out, u16(len(recs)))
-	put32(&out, cd_size)
-	put32(&out, cd_start)
-	put16(&out, u16(len(comment)))
-	if len(comment) > 0 {
-		append(&out, ..transmute([]u8)comment)
-	}
-
-	return out[:]
-}
-
-@(private = "file")
-Xlsx_Test_Sheet :: struct {
-	name:   string,
-	xml:    string,
-	state:  string, // "", "hidden", "veryHidden"
-	target: string, // optional rel Target override (default: `worksheets/sheetN.xml`)
-}
-
-@(private = "file")
-make_xlsx_book :: proc(
-	sheets: []Xlsx_Test_Sheet,
-	styles_xml := "",
-	ss_xml := "",
-	date_1904 := false,
-	comment := "",
-	deflate_entries := true,
-	allocator := context.allocator,
-) -> []u8 {
-	ct := `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>`
-	wb := strings.builder_make(allocator)
-	defer strings.builder_destroy(&wb)
-	strings.write_string(&wb, `<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">`)
-	if date_1904 {
-		strings.write_string(&wb, `<workbookPr date1904="1"/>`)
-	}
-	strings.write_string(&wb, `<sheets>`)
-	rels := strings.builder_make(allocator)
-	defer strings.builder_destroy(&rels)
-	strings.write_string(&rels, `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">`)
-
-	entries := make([dynamic]Raw_Zip_Entry, allocator)
-	defer delete(entries)
-	ws_names := make([dynamic]string, allocator)
-	defer {
-		for n in ws_names { delete(n, allocator) }
-		delete(ws_names)
-	}
-	for sh, i in sheets {
-		idx := i + 1
-		nm := sh.name if len(sh.name) > 0 else "S"
-		if len(sh.state) > 0 {
-			fmt.sbprintf(&wb, `<sheet name="%s" sheetId="%d" state="%s" r:id="rId%d"/>`, nm, idx, sh.state, idx)
-		} else {
-			fmt.sbprintf(&wb, `<sheet name="%s" sheetId="%d" r:id="rId%d"/>`, nm, idx, idx)
-		}
-		if len(sh.target) > 0 {
-			fmt.sbprintf(&rels, `<Relationship Id="rId%d" Target="%s"/>`, idx, sh.target)
-		} else {
-			fmt.sbprintf(&rels, `<Relationship Id="rId%d" Target="worksheets/sheet%d.xml"/>`, idx, idx)
-		}
-		append(&ws_names, fmt.aprintf("xl/worksheets/sheet%d.xml", idx, allocator = allocator))
-	}
-	strings.write_string(&wb, `</sheets></workbook>`)
-	next_rel := len(sheets) + 1
-	if len(styles_xml) > 0 {
-		fmt.sbprintf(&rels, `<Relationship Id="rId%d" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>`, next_rel)
-		next_rel += 1
-	}
-	if len(ss_xml) > 0 {
-		fmt.sbprintf(&rels, `<Relationship Id="rId%d" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>`, next_rel)
-	}
-	strings.write_string(&rels, `</Relationships>`)
-
-	append(&entries, Raw_Zip_Entry{name = "[Content_Types].xml", data = transmute([]u8)ct, deflate_entry = deflate_entries})
-	append(&entries, Raw_Zip_Entry{name = "xl/workbook.xml", data = transmute([]u8)strings.to_string(wb), deflate_entry = deflate_entries})
-	append(&entries, Raw_Zip_Entry{name = "xl/_rels/workbook.xml.rels", data = transmute([]u8)strings.to_string(rels), deflate_entry = deflate_entries})
-	if len(styles_xml) > 0 {
-		append(&entries, Raw_Zip_Entry{name = "xl/styles.xml", data = transmute([]u8)styles_xml, deflate_entry = deflate_entries})
-	}
-	if len(ss_xml) > 0 {
-		append(&entries, Raw_Zip_Entry{name = "xl/sharedStrings.xml", data = transmute([]u8)ss_xml, deflate_entry = deflate_entries})
-	}
-	for sh, i in sheets {
-		append(&entries, Raw_Zip_Entry{name = ws_names[i], data = transmute([]u8)sh.xml, deflate_entry = deflate_entries})
-	}
-	return build_raw_zip(entries[:], comment, allocator)
-}
-
-@(private = "file")
-make_xlsx_raw :: proc(ws_xml: []u8, ss_xml: []u8 = nil, comment := "", allocator := context.allocator) -> []u8 {
-	return make_xlsx_book({{xml = string(ws_xml)}}, ss_xml = string(ss_xml), comment = comment, deflate_entries = false, allocator = allocator)
-}
-
-@(private = "file")
-make_ods_raw :: proc(content_xml: []u8, comment := "", allocator := context.allocator) -> []u8 {
-	mt := `application/vnd.oasis.opendocument.spreadsheet`
-	return build_raw_zip({
-		{name = "mimetype", data = transmute([]u8)mt},
-		{name = "content.xml", data = content_xml, deflate_entry = true},
-	}, comment, allocator)
-}
-
-@(private = "file")
-make_ods_book :: proc(tables_xml: string, auto_styles := "", extra_ns := "", allocator := context.allocator) -> []u8 {
-	sb := strings.builder_make(allocator)
-	defer strings.builder_destroy(&sb)
-	strings.write_string(&sb, `<?xml version="1.0" encoding="UTF-8"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:number="urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0"`)
-	if len(extra_ns) > 0 {
-		strings.write_byte(&sb, ' ')
-		strings.write_string(&sb, extra_ns)
-	}
-	strings.write_byte(&sb, '>')
-	if len(auto_styles) > 0 {
-		strings.write_string(&sb, `<office:automatic-styles>`)
-		strings.write_string(&sb, auto_styles)
-		strings.write_string(&sb, `</office:automatic-styles>`)
-	}
-	strings.write_string(&sb, `<office:body><office:spreadsheet>`)
-	strings.write_string(&sb, tables_xml)
-	strings.write_string(&sb, `</office:spreadsheet></office:body></office:document-content>`)
-	return make_ods_raw(transmute([]u8)strings.to_string(sb), "", allocator)
-}
 
 @(private = "file")
 doc_to_json :: proc(t: ^testing.T, doc: ^tape.Document) -> string {
@@ -1712,7 +1465,11 @@ write_refusals_and_dropped_workbook_extras :: proc(t: ^testing.T) {
 		bin, dropped, werr := sheet.write(&doc, sp)
 		testing.expectf(t, werr == nil, "write %v failed: %v", sp, werr)
 		defer delete(bin)
-		testing.expectf(t, dropped == {.Formula, .Merge, .Style, .Hidden}, "dropped %v must report workbook extras only", sp)
+		testing.expectf(t, dropped == {.Merge, .Style, .Hidden}, "dropped %v must report unspelled workbook extras only (got %v)", sp, dropped)
+		rt, rerr := sheet.build(bin, sp)
+		testing.expectf(t, rerr == nil, "round-trip build %v failed: %v", sp, rerr)
+		defer tape.destroy(&rt)
+		testing.expect(t, .Formula in rt.present, "formula fact must survive write round-trip")
 	}
 
 	// `all_sheets` is a read selector; writes refuse it.
@@ -2166,49 +1923,12 @@ deferred_blank_row_queue_mixed_trailing_and_sparse_row_nums :: proc(t: ^testing.
 }
 
 @(private = "file")
-Fail_After_Allocator :: struct {
-	backing:   runtime.Allocator,
-	remaining: int,
-	failed:    bool,
-}
-
-@(private = "file")
-fail_after_proc :: proc(
-	data: rawptr,
-	mode: runtime.Allocator_Mode,
-	size, alignment: int,
-	old_memory: rawptr,
-	old_size: int,
-	loc := #caller_location,
-) -> ([]byte, runtime.Allocator_Error) {
-	fa := (^Fail_After_Allocator)(data)
-	#partial switch mode {
-	case .Alloc, .Alloc_Non_Zeroed:
-		if fa.remaining <= 0 {
-			fa.failed = true
-			return nil, .Out_Of_Memory
-		}
-		fa.remaining -= 1
-	case .Resize, .Resize_Non_Zeroed:
-		if size > old_size {
-			if fa.remaining <= 0 {
-				fa.failed = true
-				return nil, .Out_Of_Memory
-			}
-			fa.remaining -= 1
-		}
-	}
-	return fa.backing.procedure(fa.backing.data, mode, size, alignment, old_memory, old_size, loc)
-}
-
-@(private = "file")
 expect_oom_clean :: proc(t: ^testing.T, label: string, data: []u8, run: proc(data: []u8, alloc: runtime.Allocator) -> bool) {
 	for limit in 0 ..< 512 {
 		ta: mem.Tracking_Allocator
 		mem.tracking_allocator_init(&ta, context.allocator)
-		fa := Fail_After_Allocator{backing = mem.tracking_allocator(&ta), remaining = limit}
-		alloc := runtime.Allocator{fail_after_proc, &fa}
-		done := run(data, alloc)
+		fa := testkit.Failing{backing = mem.tracking_allocator(&ta), fail_at = limit, sticky = true}
+		done := run(data, testkit.failing_allocator(&fa))
 		testing.expectf(t, len(ta.bad_free_array) == 0, "%s OOM at limit=%d had %d bad frees", label, limit, len(ta.bad_free_array))
 		testing.expectf(t, len(ta.allocation_map) == 0, "%s OOM at limit=%d leaked %d allocations", label, limit, len(ta.allocation_map))
 		mem.tracking_allocator_destroy(&ta)

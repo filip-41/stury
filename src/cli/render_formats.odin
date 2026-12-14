@@ -49,6 +49,7 @@ value_date_kind :: proc(h: ^query.Heap, v: query.Value) -> tape.Date_Kind {
 }
 
 // Unified iterative walker emitting tokens from `root` to `sink`.
+@(private)
 value_emit_tokens :: proc(
 	h: ^query.Heap,
 	root: query.Value,
@@ -199,6 +200,7 @@ table_writer_sink :: proc(sink: rawptr, kind: engine.Write_Token_Kind, text: str
 	return err
 }
 
+@(private)
 write_table_row :: proc(h: ^query.Heap, v: query.Value, tw: ^engine.Dsv_Writer, rs: ^Render_Scratch = nil) -> (bool, engine.Write_Error) {
 	s := Tab_Sink{tw = tw}
 	ok := value_emit_tokens(h, v, &s, table_writer_sink, rs)
@@ -206,6 +208,7 @@ write_table_row :: proc(h: ^query.Heap, v: query.Value, tw: ^engine.Dsv_Writer, 
 }
 
 // Unified streaming collector for `--to table` and `--to markdown`.
+@(private)
 Render_Table_Writer :: struct {
 	kind:      Output_Render,
 	sort_keys: bool,
@@ -221,6 +224,7 @@ Render_Table_Writer :: struct {
 	allocator: runtime.Allocator,
 }
 
+@(private)
 render_table_writer_start :: proc(rtw: ^Render_Table_Writer, kind: Output_Render, o: ^Options, sink_w: io.Writer, alloc: runtime.Allocator) -> bool {
 	ro := cli_render_opts(o)
 	rtw^ = {kind = kind, sort_keys = ro.sort_keys, compact = ro.compact, no_header = ro.no_header, max_width = ro.max_width, color = ro.color, sink = sink_w, allocator = alloc}
@@ -296,16 +300,19 @@ token_tape_emit_value :: proc(
 	return true
 }
 
+@(private)
 render_table_writer_value :: proc(rtw: ^Render_Table_Writer, h: ^query.Heap, v: query.Value, rs: ^Render_Scratch = nil) -> bool {
 	return token_tape_emit_value(&rtw.tokens, &rtw.err, &rtw.failed, &rtw.count, h, v, rs)
 }
 
+@(private)
 render_table_writer_drop :: proc(rtw: ^Render_Table_Writer) {
 	if rtw == nil { return }
 	engine.token_tape_drop(&rtw.tokens)
 	rtw^ = {}
 }
 
+@(private)
 render_table_writer_end :: proc(rtw: ^Render_Table_Writer) -> (err: engine.Write_Error, msg: string) {
 	if rtw == nil { return nil, "" }
 	defer render_table_writer_drop(rtw)
@@ -328,6 +335,7 @@ render_table_writer_end :: proc(rtw: ^Render_Table_Writer) -> (err: engine.Write
 // Unified buffered collector for `--to parquet`, `--to arrow`, `--to arrow:stream`, and sheet formats.
 // Buffers emitted values into a single array tape (unwrapping a single top-level array without double-wrapping)
 // and emits the output file once on finish so errors never leak partial binary bytes to stdout.
+@(private)
 Columnar_Writer :: struct {
 	to_spec:         engine.Spec,
 	write_opts:      engine.Write_Options,
@@ -343,6 +351,7 @@ Columnar_Writer :: struct {
 	allocator:       runtime.Allocator,
 }
 
+@(private)
 columnar_writer_start :: proc(cw: ^Columnar_Writer, to_spec: engine.Spec, wopts: engine.Write_Options, max_depth: int, sink_w: io.Writer, alloc: runtime.Allocator) -> bool {
 	cw^ = {to_spec = to_spec, write_opts = wopts, sink = sink_w, allocator = alloc}
 	if te, tok := engine.entry_of_spec(to_spec); tok {
@@ -366,6 +375,7 @@ columnar_writer_start :: proc(cw: ^Columnar_Writer, to_spec: engine.Spec, wopts:
 	return true
 }
 
+@(private)
 columnar_writer_value :: proc(cw: ^Columnar_Writer, h: ^query.Heap, v: query.Value, rs: ^Render_Scratch = nil) -> bool {
 	return token_tape_emit_value(
 		&cw.tokens,
@@ -381,12 +391,14 @@ columnar_writer_value :: proc(cw: ^Columnar_Writer, h: ^query.Heap, v: query.Val
 	)
 }
 
+@(private)
 columnar_writer_drop :: proc(cw: ^Columnar_Writer) {
 	if cw == nil { return }
 	engine.token_tape_drop(&cw.tokens)
 	cw^ = {}
 }
 
+@(private)
 columnar_writer_end :: proc(cw: ^Columnar_Writer) -> (err: engine.Write_Error, msg: string) {
 	if cw == nil { return nil, "" }
 	defer columnar_writer_drop(cw)
@@ -475,10 +487,11 @@ watch_facts_for :: proc "contextless" (o: ^Options, cfg: ^Render_Config, sp: eng
 	sheet_subset: tape.Facts
 	if o.has_to && cfg.to_spec != nil {
 		if te, ok := engine.entry_of_spec(cfg.to_spec); ok && te.family == .Sheet {
-			sheet_subset = {.Formula, .Merge, .Style, .Hidden} - tf
+			// Token-mediated query writes emit cell values only (stripping formulas, merges, styles, hidden).
+			sheet_subset = {.Formula, .Merge, .Style, .Hidden}
 		}
 	}
-	if o.diff_facts {
+	if o.facts {
 		return (src_facts - tf) + sheet_subset
 	}
 	if o.raw || o.join || o.raw0 || .Attribute in tf {
@@ -518,7 +531,7 @@ doc_subtree_dropped_facts :: proc "contextless" (doc: ^tape.Document, at: tape.N
 	// the target does not spell those kinds. Callers gate this by watch/target facts, so
 	// non-sheet targets stay silent outside `--facts`.
 	flag_drop: tape.Facts
-	if .Formulas in doc.flags && .Formula not_in target_facts { flag_drop += {.Formula} }
+	if .Formulas in doc.flags { flag_drop += {.Formula} }
 	if .Merged_Cells in doc.flags && .Merge not_in target_facts { flag_drop += {.Merge} }
 	if .Styled_Cells in doc.flags && .Style not_in target_facts { flag_drop += {.Style} }
 	if .Hidden_Content in doc.flags && .Hidden not_in target_facts { flag_drop += {.Hidden} }
@@ -616,6 +629,7 @@ emit_doc_direct :: proc(doc: ^tape.Document, to: engine.Spec, wopts: engine.Writ
 	return true, false, dr, ""
 }
 
+@(private)
 write_value_as_format :: proc(
 	h: ^query.Heap,
 	v: query.Value,
@@ -627,11 +641,10 @@ write_value_as_format :: proc(
 	alloc: runtime.Allocator,
 	no_doc_bypass := false,
 	dropped_out: ^tape.Facts = nil,
+	to_render := Output_Render.None,
+	render_opts := engine.Render_Options{},
 ) -> (bool, string) {
-	rkind := Output_Render.None
-	if to == nil && len(wopts.header) == 1 {
-		rkind = .Table if wopts.header[0] == "table" else .Markdown if wopts.header[0] == "markdown" else .None
-	}
+	rkind := to_render
 	if rkind == .None && !no_doc_bypass {
 		entry, found := engine.entry_of_spec(to)
 		if found && !entry.tabular {
@@ -681,7 +694,7 @@ write_value_as_format :: proc(
 	wdr: tape.Facts
 	werr: engine.Write_Error
 	if rkind != .None {
-		werr = write_doc_render_to(dst, &doc, rkind, {sort_keys = wopts.sort_keys, compact = wopts.indent == 0, no_header = wopts.grow_header}, alloc)
+		werr = write_doc_render_to(dst, &doc, rkind, render_opts, alloc)
 		if werr == nil { wdr = doc_fact_kinds(&doc) }
 	} else {
 		wdr, werr = engine.write_to(dst, &doc, to, wopts, alloc)
@@ -691,6 +704,7 @@ write_value_as_format :: proc(
 	return true, ""
 }
 
+@(private)
 write_all_to :: proc(w: io.Writer, b: []u8) -> bool {
 	for left := b; len(left) > 0; {
 		wrote, err := io.write(w, left)
@@ -785,6 +799,7 @@ node_pointer_path :: proc(doc: ^tape.Document, target: tape.Node_Index, alloc: r
 	return strings.to_string(sb), true, depth
 }
 
+@(private)
 NON_FINITE_JSON_MSG :: engine.NON_FINITE_JSON_MSG
 
 @(private)
@@ -792,6 +807,7 @@ format_non_finite_json_error :: proc(ptr: string, alloc: runtime.Allocator) -> s
 	return fmt.aprintf("%s at %s", NON_FINITE_JSON_MSG, ptr if ptr != "" else "/", allocator = alloc)
 }
 
+@(private)
 write_error_string_ctx :: proc(werr: engine.Write_Error, doc: ^tape.Document, to: engine.Spec, alloc: runtime.Allocator, root := tape.ROOT) -> string {
 	#partial switch e in werr {
 	case engine.Write_Refused:
@@ -812,6 +828,7 @@ write_error_string_ctx :: proc(werr: engine.Write_Error, doc: ^tape.Document, to
 	return strings.clone("write failed", alloc)
 }
 
+@(private)
 write_error_string :: proc(werr: engine.Write_Error, alloc: runtime.Allocator) -> string {
 	return write_error_string_ctx(werr, nil, nil, alloc)
 }

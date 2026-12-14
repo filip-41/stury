@@ -1,9 +1,9 @@
 package arrow
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:slice"
 import "core:strings"
-import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
 
@@ -11,17 +11,14 @@ import ops_write "stury:lib/ops/write"
 
 @(private)
 Inferred_Field :: struct {
-	name:        string,
-	kind:        Type_Kind,
-	bit_width:   i32,
-	is_signed:   bool,
-	has_neg_int: bool,
-	precision:   Float_Precision,
-	nullable:    bool,
-	seen:        bool,
+	name:     string,
+	kind:     Type_Kind,
+	num:      tape.Number_Domain,
+	nullable: bool,
+	seen:     bool,
 	// For List (1 elem) or Struct (named subfields):
-	elem:        ^Inferred_Field,
-	children:    [dynamic]^Inferred_Field,
+	elem:     ^Inferred_Field,
+	children: [dynamic]^Inferred_Field,
 }
 
 @(private)
@@ -59,113 +56,27 @@ alloc_inferred_field :: proc(name: string, nullable: bool, a: runtime.Allocator)
 	return nf, nil
 }
 
-// Fast classification of short unheld ASCII decimal numbers (`1..18` bytes) during schema inference,
-// avoiding full float/int parsing when only `.Int`/`.Float` and sign matter.
-@(private, require_results)
-classify_short_text_number :: #force_inline proc "contextless" (src: []u8, t: tape.Node) -> (kind: spell.Number_Kind, is_neg: bool, ok: bool) #no_bounds_check {
-	sp := t.spelling
-	if sp & (tape.NUMBER_KIND | tape.SPELLING_DECODE) != 0 {
-		return {}, false, false
-	}
-	if sp & (tape.NUMBER_EXP | tape.NUMBER_POINT) == 0 {
-		idig, fdig := tape.number_digits(sp)
-		if idig > 0 && idig < 31 && fdig < 31 {
-			if fdig == 0 && idig <= 18 {
-				neg := int(t.n) > idig && (t.n != 2 || src[t.lo + 1] != '0')
-				return .Int, neg, true
-			}
-			if fdig > 0 && idig + fdig <= 18 {
-				return .Float, false, true
-			}
-		}
-	}
-	n := int(t.n)
-	if n == 0 || n > 18 {
-		return {}, false, false
-	}
-	b := src[t.lo:][:n]
-	i := 0
-	neg := false
-	if b[0] == '-' {
-		if n < 2 {
-			return {}, false, false
-		}
-		neg = true
-		i = 1
-	}
-	first := b[i]
-	if first - '0' > 9 {
-		return {}, false, false
-	}
-	i += 1
-	if first == '0' {
-		if i == n {
-			// `"0"` or `"-0"` -> Int, non-negative (`i64(0) < 0` is false).
-			return .Int, false, true
-		}
-		if b[i] != '.' {
-			return {}, false, false
-		}
-	}
-	has_dot := false
-	for ; i < n; i += 1 {
-		c := b[i]
-		if c - '0' <= 9 {
-			continue
-		}
-		if c == '.' && !has_dot && i + 1 < n {
-			has_dot = true
-			continue
-		}
-		return {}, false, false
-	}
-	if has_dot {
-		return .Float, neg, true
-	}
-	return .Int, neg, true
-}
-
 @(private = "file", require_results)
-infer_merge_number_kind :: #force_inline proc(
+infer_merge_number :: #force_inline proc(
+	doc: ^tape.Document,
+	src: []u8,
 	at: tape.Node_Index,
-	nk: spell.Number_Kind,
-	is_neg: bool,
+	t: tape.Node,
+	fast_text_num: bool,
 	dst: ^Inferred_Field,
 ) -> Write_Error {
-	switch nk {
-	case .Int:
-		if is_neg {
-			dst.has_neg_int = true
-		}
-		if !dst.seen || dst.kind == .Null {
-			dst.kind, dst.bit_width, dst.is_signed, dst.seen = .Int, 64, true, true
-		} else if dst.kind == .Int && !dst.is_signed {
-			if is_neg {
-				dst.kind, dst.precision = .Floating_Point, .Double
-			}
-		} else if dst.kind != .Int && dst.kind != .Floating_Point {
-			return ops_write.Refused{at, .No_Spelling}
-		}
-	case .Uint:
-		if !dst.seen || dst.kind == .Null {
-			dst.kind, dst.bit_width, dst.is_signed, dst.seen = .Int, 64, false, true
-		} else if dst.kind == .Int && dst.is_signed {
-			if !dst.has_neg_int {
-				dst.is_signed = false
-			} else {
-				dst.kind, dst.precision = .Floating_Point, .Double
-			}
-		} else if dst.kind != .Int && dst.kind != .Floating_Point {
-			return ops_write.Refused{at, .No_Spelling}
-		}
-	case .Float:
-		if !dst.seen || dst.kind == .Null || dst.kind == .Int {
-			dst.kind, dst.precision, dst.seen = .Floating_Point, .Double, true
-		} else if dst.kind != .Floating_Point {
-			return ops_write.Refused{at, .No_Spelling}
-		}
-	case .Wide:
+	cur := dst.num
+	if intrinsics.expect(cur == .None && dst.seen, false) {
 		return ops_write.Refused{at, .No_Spelling}
+	}
+	next, ok := tape.widen_number_node(cur, doc, src, at, t, fast_text_num)
+	if intrinsics.expect(!ok, false) {
+		return ops_write.Refused{at, .No_Spelling}
+	}
+	if intrinsics.expect(next != cur, false) {
+		dst.num = next
+		dst.kind = .Floating_Point if next == .Float else .Int
+		dst.seen = true
 	}
 	return nil
 }
@@ -196,16 +107,7 @@ infer_merge_value :: proc(
 		}
 		return nil
 	case .Number:
-		if fast_text_num {
-			if nk, is_neg, ok := classify_short_text_number(doc.src, t); ok {
-				return infer_merge_number_kind(at, nk, is_neg, dst)
-			}
-		}
-		num, ok := tape.node_number(doc, at)
-		if !ok {
-			return ops_write.Refused{at, .No_Spelling}
-		}
-		return infer_merge_number_kind(at, num.kind, num.kind == .Int && i64(num.bits) < 0, dst)
+		return infer_merge_number(doc, doc.src, at, t, fast_text_num, dst)
 	case .String, .Plain:
 		if !dst.seen || dst.kind == .Null {
 			dst.kind, dst.seen = .Utf8, true
@@ -343,9 +245,15 @@ materialize_inferred_field :: proc(inf: ^Inferred_Field, a: runtime.Allocator) -
 	}
 	f.kind = inf.kind if inf.seen else .Null
 	f.nullable = inf.nullable || f.kind == .Null
-	f.bit_width = inf.bit_width
-	f.is_signed = inf.is_signed
-	f.precision = inf.precision
+	switch inf.num {
+	case .None:
+	case .Int_Non_Neg, .Int_Signed:
+		f.bit_width, f.is_signed = 64, true
+	case .Uint:
+		f.bit_width, f.is_signed = 64, false
+	case .Float:
+		f.precision = .Double
+	}
 	defer if err != nil {
 		if f.name_owned { delete(f.name, a) }
 		destroy_fields(f.children, a)
@@ -376,7 +284,7 @@ infer_object_rows :: proc(
 	key_scratch: ^[dynamic]u8,
 	a: runtime.Allocator,
 ) -> Write_Error {
-	fast_text_num := .Held not_in doc.flags && tape.is_standard_decimal_format(doc.format)
+	fast_text_num := tape.has_fast_text_numbers(doc)
 	// Gather the policy-selected value per column first (`.First`/`.Group` keep the
 	// first duplicate, everything else last wins, mirroring `tape.member`) and infer
 	// only that occurrence so a dropped duplicate never widens the written schema.
@@ -479,7 +387,7 @@ infer_table_schema :: proc(
 	a: runtime.Allocator,
 ) -> (schema: Schema, err: Write_Error) {
 	schema.allocator = a
-	fast_text_num := .Held not_in doc.flags && tape.is_standard_decimal_format(doc.format)
+	fast_text_num := tape.has_fast_text_numbers(doc)
 
 	cols, cerr := make([dynamic]^Inferred_Field, 0, len(tab_keys) if tab_tbl != nil else 16, a)
 	if cerr != nil { return {}, cerr }
@@ -557,17 +465,7 @@ infer_table_schema :: proc(
 						return {}, ops_write.Refused{cell_at, .No_Spelling}
 					}
 				case .Number:
-					if fast_text_num {
-						if nk, is_neg, ok := classify_short_text_number(src, t); ok {
-							infer_merge_number_kind(cell_at, nk, is_neg, dst) or_return
-							continue
-						}
-					}
-					num, ok := tape.node_number(doc, cell_at)
-					if !ok {
-						return {}, ops_write.Refused{cell_at, .No_Spelling}
-					}
-					infer_merge_number_kind(cell_at, num.kind, num.kind == .Int && i64(num.bits) < 0, dst) or_return
+					infer_merge_number(doc, src, cell_at, t, fast_text_num, dst) or_return
 				case .String, .Plain:
 					if !dst.seen || dst.kind == .Null {
 						dst.kind, dst.seen = .Utf8, true

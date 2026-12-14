@@ -12,40 +12,13 @@ import "stury:formats/yaml"
 @(test)
 yaml_check_matches_document_check :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	d: rules.Description
-	d.allocator = context.allocator
-	defer rules.description_destroy(&d)
-
-	name_n := rules.Node_Index(len(d.nodes))
-	append(&d.nodes, rules.Node{kinds = {.String}, rules = {min_length = 2}, array = -1, object = -1})
-	port_n := rules.Node_Index(len(d.nodes))
-	append(&d.nodes, rules.Node{kinds = {.Integer}, rules = {minimum = "1", maximum = "65535"}, array = -1, object = -1})
-	ratio_n := rules.Node_Index(len(d.nodes))
-	append(&d.nodes, rules.Node{kinds = {.Number}, array = -1, object = -1})
-	item_n := rules.Node_Index(len(d.nodes))
-	append(&d.nodes, rules.Node{kinds = {.String}, array = -1, object = -1})
-	append(&d.arrays, rules.Array{items = item_n})
-	tags_n := rules.Node_Index(len(d.nodes))
-	append(&d.nodes, rules.Node{kinds = {.Array}, rules = {unique = true}, array = 0, object = -1})
-	home_n := rules.Node_Index(len(d.nodes))
-	append(&d.nodes, rules.Node{kinds = {.String, .Null}, array = -1, object = -1})
-	false_n := rules.Node_Index(len(d.nodes))
-	append(&d.nodes, rules.Node{kinds = {}, array = -1, object = -1})
-
-	members := make([]rules.Member, 5)
-	members[0] = {name = "name", node = name_n, required = true}
-	members[1] = {name = "port", node = port_n, required = true}
-	members[2] = {name = "ratio", node = ratio_n}
-	members[3] = {name = "tags", node = tags_n}
-	members[4] = {name = "home", node = home_n}
-	append(&d.objects, rules.Object{members = members, additional = false_n, keys = rules.NONE})
-
-	root := rules.Node_Index(len(d.nodes))
-	append(&d.nodes, rules.Node{kinds = {.Object}, array = -1, object = 0})
-	d.root = root
-
-	plan, cerr := check.compile(&d)
-	testing.expect_value(t, cerr.kind, check.Error_Kind.None)
+	plan := testkit.rules_compile_object_plan(t, {
+		{name = "name", kinds = {.String}, rules = {min_length = 2}, required = true},
+		{name = "port", kinds = {.Integer}, rules = {minimum = "1", maximum = "65535"}, required = true},
+		{name = "ratio", kinds = {.Number}},
+		{name = "tags", item_kinds = {.String}, unique = true},
+		{name = "home", kinds = {.String, .Null}},
+	})
 	defer check.plan_destroy(&plan)
 
 	Case :: struct {
@@ -96,21 +69,9 @@ yaml_check_matches_document_check :: proc(t: ^testing.T) {
 	d2: rules.Description
 	d2.allocator = context.allocator
 	defer rules.description_destroy(&d2)
-	any_n := rules.Node_Index(len(d2.nodes))
-	append(&d2.nodes, rules.Node{kinds = rules.EVERY_KIND, array = -1, object = -1})
-	base_n := rules.Node_Index(len(d2.nodes))
-	m2 := make([]rules.Member, 2)
-	m2[0] = {name = "name", node = any_n, required = true}
-	m2[1] = {name = "port", node = any_n, required = true}
-	append(&d2.objects, rules.Object{members = m2, additional = any_n, keys = rules.NONE})
-	append(&d2.nodes, rules.Node{kinds = {.Object}, array = -1, object = 0})
-	mr := make([]rules.Member, 2)
-	mr[0] = {name = "def", node = any_n}
-	mr[1] = {name = "base", node = base_n, required = true}
-	append(&d2.objects, rules.Object{members = mr, additional = any_n, keys = rules.NONE})
-	r2 := rules.Node_Index(len(d2.nodes))
-	append(&d2.nodes, rules.Node{kinds = {.Object}, array = -1, object = 1})
-	d2.root = r2
+	any_n := testkit.rules_add_scalar(&d2, rules.EVERY_KIND)
+	base_n := testkit.rules_add_object(&d2, {{name = "name", node = any_n, required = true}, {name = "port", node = any_n, required = true}}, any_n)
+	d2.root = testkit.rules_add_object(&d2, {{name = "def", node = any_n}, {name = "base", node = base_n, required = true}}, any_n)
 	plan2, _ := check.compile(&d2)
 	defer check.plan_destroy(&plan2)
 

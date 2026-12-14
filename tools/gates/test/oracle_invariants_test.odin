@@ -459,6 +459,71 @@ verify_html_corrupted_agreement :: proc(t: ^testing.T, base: []u8, spec: stury.S
 	testing.expectf(t, (vb == nil) == (bb == nil), "%s budget: validate=%v build=%v", label, vb, bb)
 }
 
+@(private = "file")
+Oracle_Format :: struct {
+	label:       string,
+	spec:        stury.Spec,
+	gen:         proc(depth: int) -> []u8,
+	inv_path:    []tape.Step,
+	edit_path:   []tape.Step,
+	edit_str:    bool,
+	is_html:     bool,
+	derived_bin: bool,
+}
+
+@(private = "file")
+P_ALPHA := [1]tape.Step{tape.Name("alpha")}
+@(private = "file")
+P_ID := [1]tape.Step{tape.Name("id")}
+@(private = "file")
+P_XML_INV := [2]tape.Step{tape.Name("root"), tape.Name("alpha")}
+@(private = "file")
+P_XML_EDIT := [2]tape.Step{tape.Name("root"), tape.Name("beta")}
+@(private = "file")
+P_DSV_INV := [2]tape.Step{tape.Index(0), tape.Name("name")}
+@(private = "file")
+P_DSV_EDIT := [2]tape.Step{tape.Index(0), tape.Name("score")}
+@(private = "file")
+P_HTML_DOC_INV := [4]tape.Step{tape.Name("html"), tape.Name("body"), tape.Name("div"), tape.Name("p")}
+@(private = "file")
+P_HTML_DOC_EDIT := [4]tape.Step{tape.Name("html"), tape.Name("body"), tape.Name("div"), tape.Name("span")}
+@(private = "file")
+P_HTML_FRAG_INV := [2]tape.Step{tape.Name("div"), tape.Name("p")}
+@(private = "file")
+P_HTML_FRAG_EDIT := [2]tape.Step{tape.Name("div"), tape.Name("span")}
+
+@(private = "file")
+ORACLE_FORMATS := [?]Oracle_Format{
+	{"json", json.Spec.Json, proc(d: int) -> []u8 { return gen_json_object(d, true, false, false) }, P_ALPHA[:], P_ALPHA[:], false, false, true},
+	{"jsonc", json.Spec.Jsonc, proc(d: int) -> []u8 { return gen_json_object(d, true, true, false) }, P_ALPHA[:], P_ALPHA[:], true, false, false},
+	{"json5", json.Spec.Json5, proc(d: int) -> []u8 { return gen_json_object(d, true, false, true) }, P_ALPHA[:], P_ALPHA[:], true, false, false},
+	{"toml", toml.Spec.Toml_1_0, proc(_: int) -> []u8 { return gen_toml_doc() }, P_ID[:], P_ID[:], false, false, false},
+	{"dotenv", dotenv.Spec.Dotenv, proc(_: int) -> []u8 { return gen_dotenv_doc() }, P_ID[:], P_ID[:], true, false, false},
+	{"ini", ini.Spec.Ini, proc(_: int) -> []u8 { return gen_ini_doc() }, P_ID[:], P_ID[:], false, false, false},
+	{"hcl", hcl.Spec.Hcl, proc(_: int) -> []u8 { return gen_hcl_doc() }, P_ID[:], P_ID[:], false, false, false},
+	{"xml", xml.Spec.Xml, proc(_: int) -> []u8 { return gen_xml_doc() }, P_XML_INV[:], P_XML_EDIT[:], true, false, false},
+	{"csv", dsv.Spec.Csv, proc(_: int) -> []u8 { return gen_dsv_doc(false) }, P_DSV_INV[:], P_DSV_EDIT[:], true, false, false},
+	{"tsv", dsv.Spec.Tsv, proc(_: int) -> []u8 { return gen_dsv_doc(true) }, P_DSV_INV[:], nil, false, false, false},
+	{"yaml", yaml.Spec.Yaml_1_2, proc(_: int) -> []u8 { return gen_yaml_doc() }, P_ID[:], P_ID[:], false, false, false},
+	{"html", html.Spec.Html, proc(_: int) -> []u8 { return gen_html_doc() }, P_HTML_DOC_INV[:], P_HTML_DOC_EDIT[:], true, true, false},
+	{"html:fragment", html.Spec.Fragment, proc(_: int) -> []u8 { return gen_html_fragment() }, P_HTML_FRAG_INV[:], P_HTML_FRAG_EDIT[:], true, true, false},
+}
+
+@(private = "file")
+Oracle_Bin_Format :: struct {
+	label:      string,
+	write_spec: stury.Spec,
+	read_spec:  stury.Spec,
+	alt_spec:   stury.Spec,
+	alt_label:  string,
+}
+
+@(private = "file")
+ORACLE_BIN_FORMATS := [?]Oracle_Bin_Format{
+	{"cbor", cbor.Spec.Cbor, cbor.Spec.Cbor, nil, ""},
+	{"msgpack", msgpack.Spec.Compact, msgpack.Spec.Msgpack, msgpack.Spec.Compact, "msgpack:compact"},
+}
+
 @(test)
 oracle_validate_build_scan_find_and_roundtrip :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -466,132 +531,45 @@ oracle_validate_build_scan_find_and_roundtrip :: proc(t: ^testing.T) {
 	context.random_generator = testkit.seeded(t, &rng, 401)
 
 	rounds := testkit.rounds(12)
-	p_alpha := [1]tape.Step{tape.Name("alpha")}
-	p_id := [1]tape.Step{tape.Name("id")}
-	p_xml := [2]tape.Step{tape.Name("root"), tape.Name("alpha")}
-	p_dsv := [2]tape.Step{tape.Index(0), tape.Name("name")}
-	p_html_doc := [4]tape.Step{tape.Name("html"), tape.Name("body"), tape.Name("div"), tape.Name("p")}
-	p_html_frag := [2]tape.Step{tape.Name("div"), tape.Name("p")}
-
 	for _ in 0 ..< rounds {
-		// JSON
-		j := gen_json_object(2, true, false, false)
-		verify_format_invariants(t, j, json.Spec.Json, p_alpha[:], "json")
-		verify_corrupted_agreement(t, j, json.Spec.Json, "json")
-
-		// CBOR & MessagePack (encoded from valid JSON)
-		jdoc, jerr := stury.build(j, json.Spec.Json)
-		testing.expect_value(t, jerr, stury.Error(nil))
-		if jerr == nil {
-			cb, _, cerr := stury.write(&jdoc, cbor.Spec.Cbor)
-			testing.expect_value(t, cerr, stury.Write_Error(nil))
-			if cerr == nil {
-				verify_format_invariants(t, cb, cbor.Spec.Cbor, p_alpha[:], "cbor")
-				verify_corrupted_agreement(t, cb, cbor.Spec.Cbor, "cbor")
-				// Cross-format CBOR -> JSON -> diff == 0
-				back_j, _, bjerr := stury.format(cb, cbor.Spec.Cbor, json.Spec.Json)
-				testing.expect_value(t, bjerr, stury.Format_Error(nil))
-				if bjerr == nil {
-					dres, derr := stury.diff(j, json.Spec.Json, back_j, json.Spec.Json)
-					testing.expect_value(t, derr, stury.Diff_Error(nil))
-					testing.expect_value(t, len(dres.changes), 0)
-					stury.destroy_diff(&dres)
-					delete(back_j)
-				}
-				delete(cb)
+		for f in ORACLE_FORMATS {
+			src := f.gen(2)
+			verify_format_invariants(t, src, f.spec, f.inv_path, f.label)
+			if f.is_html {
+				verify_html_corrupted_agreement(t, src, f.spec, f.inv_path, f.label)
+			} else {
+				verify_corrupted_agreement(t, src, f.spec, f.label)
 			}
-
-			mp, _, mperr := stury.write(&jdoc, msgpack.Spec.Compact)
-			testing.expect_value(t, mperr, stury.Write_Error(nil))
-			if mperr == nil {
-				verify_format_invariants(t, mp, msgpack.Spec.Msgpack, p_alpha[:], "msgpack")
-				verify_format_invariants(t, mp, msgpack.Spec.Compact, p_alpha[:], "msgpack:compact")
-				verify_corrupted_agreement(t, mp, msgpack.Spec.Msgpack, "msgpack")
-				// Cross-format MessagePack -> JSON -> diff == 0
-				back_mj, _, bmjerr := stury.format(mp, msgpack.Spec.Msgpack, json.Spec.Json)
-				testing.expect_value(t, bmjerr, stury.Format_Error(nil))
-				if bmjerr == nil {
-					dres, derr := stury.diff(j, json.Spec.Json, back_mj, json.Spec.Json)
-					testing.expect_value(t, derr, stury.Diff_Error(nil))
-					testing.expect_value(t, len(dres.changes), 0)
-					stury.destroy_diff(&dres)
-					delete(back_mj)
+			if f.derived_bin {
+				jdoc, jerr := stury.build(src, f.spec)
+				testing.expect_value(t, jerr, stury.Error(nil))
+				if jerr == nil {
+					for bf in ORACLE_BIN_FORMATS {
+						bin, _, berr := stury.write(&jdoc, bf.write_spec)
+						testing.expect_value(t, berr, stury.Write_Error(nil))
+						if berr == nil {
+							verify_format_invariants(t, bin, bf.read_spec, f.inv_path, bf.label)
+							if bf.alt_spec != nil {
+								verify_format_invariants(t, bin, bf.alt_spec, f.inv_path, bf.alt_label)
+							}
+							verify_corrupted_agreement(t, bin, bf.read_spec, bf.label)
+							back_j, _, bjerr := stury.format(bin, bf.read_spec, f.spec)
+							testing.expect_value(t, bjerr, stury.Format_Error(nil))
+							if bjerr == nil {
+								dres, derr := stury.diff(src, f.spec, back_j, f.spec)
+								testing.expect_value(t, derr, stury.Diff_Error(nil))
+								testing.expect_value(t, len(dres.changes), 0)
+								stury.destroy_diff(&dres)
+								delete(back_j)
+							}
+							delete(bin)
+						}
+					}
+					stury.destroy(&jdoc)
 				}
-				delete(mp)
 			}
-			stury.destroy(&jdoc)
+			delete(src)
 		}
-		delete(j)
-
-		// JSONC
-		jc := gen_json_object(2, true, true, false)
-		verify_format_invariants(t, jc, json.Spec.Jsonc, p_alpha[:], "jsonc")
-		verify_corrupted_agreement(t, jc, json.Spec.Jsonc, "jsonc")
-		delete(jc)
-
-		// JSON5
-		j5 := gen_json_object(2, true, false, true)
-		verify_format_invariants(t, j5, json.Spec.Json5, p_alpha[:], "json5")
-		verify_corrupted_agreement(t, j5, json.Spec.Json5, "json5")
-		delete(j5)
-
-		// TOML
-		tm := gen_toml_doc()
-		verify_format_invariants(t, tm, toml.Spec.Toml_1_0, p_id[:], "toml")
-		verify_corrupted_agreement(t, tm, toml.Spec.Toml_1_0, "toml")
-		delete(tm)
-
-		// dotenv
-		env := gen_dotenv_doc()
-		verify_format_invariants(t, env, dotenv.Spec.Dotenv, p_id[:], "dotenv")
-		verify_corrupted_agreement(t, env, dotenv.Spec.Dotenv, "dotenv")
-		delete(env)
-
-		// INI
-		inid := gen_ini_doc()
-		verify_format_invariants(t, inid, ini.Spec.Ini, p_id[:], "ini")
-		verify_corrupted_agreement(t, inid, ini.Spec.Ini, "ini")
-		delete(inid)
-
-		// HCL
-		hcld := gen_hcl_doc()
-		verify_format_invariants(t, hcld, hcl.Spec.Hcl, p_id[:], "hcl")
-		verify_corrupted_agreement(t, hcld, hcl.Spec.Hcl, "hcl")
-		delete(hcld)
-
-		// XML
-		xm := gen_xml_doc()
-		verify_format_invariants(t, xm, xml.Spec.Xml, p_xml[:], "xml")
-		verify_corrupted_agreement(t, xm, xml.Spec.Xml, "xml")
-		delete(xm)
-
-		// CSV & TSV
-		csv_src := gen_dsv_doc(false)
-		verify_format_invariants(t, csv_src, dsv.Spec.Csv, p_dsv[:], "csv")
-		verify_corrupted_agreement(t, csv_src, dsv.Spec.Csv, "csv")
-		delete(csv_src)
-
-		tsv_src := gen_dsv_doc(true)
-		verify_format_invariants(t, tsv_src, dsv.Spec.Tsv, p_dsv[:], "tsv")
-		verify_corrupted_agreement(t, tsv_src, dsv.Spec.Tsv, "tsv")
-		delete(tsv_src)
-
-		// YAML
-		ym := gen_yaml_doc()
-		verify_format_invariants(t, ym, yaml.Spec.Yaml_1_2, p_id[:], "yaml")
-		verify_corrupted_agreement(t, ym, yaml.Spec.Yaml_1_2, "yaml")
-		delete(ym)
-
-		// HTML (document & fragment)
-		hm := gen_html_doc()
-		verify_format_invariants(t, hm, html.Spec.Html, p_html_doc[:], "html")
-		verify_html_corrupted_agreement(t, hm, html.Spec.Html, p_html_doc[:], "html")
-		delete(hm)
-
-		hf := gen_html_fragment()
-		verify_format_invariants(t, hf, html.Spec.Fragment, p_html_frag[:], "html:fragment")
-		verify_html_corrupted_agreement(t, hf, html.Spec.Fragment, p_html_frag[:], "html:fragment")
-		delete(hf)
 	}
 }
 
@@ -651,92 +629,32 @@ oracle_edit_noop_and_random_mutations :: proc(t: ^testing.T) {
 	context.random_generator = testkit.seeded(t, &rng, 402)
 
 	rounds := testkit.rounds(10)
-	p_alpha := [1]tape.Step{tape.Name("alpha")}
-	p_id := [1]tape.Step{tape.Name("id")}
-	p_xml := [2]tape.Step{tape.Name("root"), tape.Name("beta")}
-	p_dsv := [2]tape.Step{tape.Index(0), tape.Name("score")}
-	p_html_doc := [4]tape.Step{tape.Name("html"), tape.Name("body"), tape.Name("div"), tape.Name("span")}
-	p_html_frag := [2]tape.Step{tape.Name("div"), tape.Name("span")}
-
 	for _ in 0 ..< rounds {
 		v_int := stury.val_int(i64(rand.int_max(10_000)))
 		v_str := stury.val_string(ORACLE_STRS[rand.int_max(len(ORACLE_STRS))])
 
-		// JSON
-		j := gen_json_object(1, true, false, false)
-		verify_edit_noop_and_mutate(t, j, json.Spec.Json, p_alpha[:], v_int, "json")
-
-		// CBOR (encoded from JSON)
-		cb, _, cerr := stury.format(j, json.Spec.Json, cbor.Spec.Cbor)
-		testing.expect_value(t, cerr, stury.Format_Error(nil))
-		if cerr == nil {
-			verify_edit_noop_and_mutate(t, cb, cbor.Spec.Cbor, p_alpha[:], v_int, "cbor")
-			delete(cb)
+		for f in ORACLE_FORMATS {
+			if f.edit_path == nil {
+				continue
+			}
+			src := f.gen(1)
+			val := v_str if f.edit_str else v_int
+			verify_edit_noop_and_mutate(t, src, f.spec, f.edit_path, val, f.label)
+			if f.derived_bin {
+				for bf in ORACLE_BIN_FORMATS {
+					bin, _, berr := stury.format(src, f.spec, bf.write_spec)
+					testing.expect_value(t, berr, stury.Format_Error(nil))
+					if berr == nil {
+						verify_edit_noop_and_mutate(t, bin, bf.read_spec, f.edit_path, val, bf.label)
+						if bf.alt_spec != nil {
+							verify_edit_noop_and_mutate(t, bin, bf.alt_spec, f.edit_path, val, bf.alt_label)
+						}
+						delete(bin)
+					}
+				}
+			}
+			delete(src)
 		}
-
-		// MessagePack (encoded from JSON)
-		mp, _, mperr := stury.format(j, json.Spec.Json, msgpack.Spec.Compact)
-		testing.expect_value(t, mperr, stury.Format_Error(nil))
-		if mperr == nil {
-			verify_edit_noop_and_mutate(t, mp, msgpack.Spec.Msgpack, p_alpha[:], v_int, "msgpack")
-			verify_edit_noop_and_mutate(t, mp, msgpack.Spec.Compact, p_alpha[:], v_int, "msgpack:compact")
-			delete(mp)
-		}
-		delete(j)
-
-		// JSONC
-		jc := gen_json_object(1, true, true, false)
-		verify_edit_noop_and_mutate(t, jc, json.Spec.Jsonc, p_alpha[:], v_str, "jsonc")
-		delete(jc)
-
-		// JSON5
-		j5 := gen_json_object(1, true, false, true)
-		verify_edit_noop_and_mutate(t, j5, json.Spec.Json5, p_alpha[:], v_str, "json5")
-		delete(j5)
-
-		// TOML
-		tm := gen_toml_doc()
-		verify_edit_noop_and_mutate(t, tm, toml.Spec.Toml_1_0, p_id[:], v_int, "toml")
-		delete(tm)
-
-		// dotenv
-		env := gen_dotenv_doc()
-		verify_edit_noop_and_mutate(t, env, dotenv.Spec.Dotenv, p_id[:], v_str, "dotenv")
-		delete(env)
-
-		// INI
-		inid := gen_ini_doc()
-		verify_edit_noop_and_mutate(t, inid, ini.Spec.Ini, p_id[:], v_int, "ini")
-		delete(inid)
-
-		// HCL
-		hcld := gen_hcl_doc()
-		verify_edit_noop_and_mutate(t, hcld, hcl.Spec.Hcl, p_id[:], v_int, "hcl")
-		delete(hcld)
-
-		// XML
-		xm := gen_xml_doc()
-		verify_edit_noop_and_mutate(t, xm, xml.Spec.Xml, p_xml[:], v_str, "xml")
-		delete(xm)
-
-		// CSV
-		csv_src := gen_dsv_doc(false)
-		verify_edit_noop_and_mutate(t, csv_src, dsv.Spec.Csv, p_dsv[:], v_str, "csv")
-		delete(csv_src)
-
-		// YAML
-		ym := gen_yaml_doc()
-		verify_edit_noop_and_mutate(t, ym, yaml.Spec.Yaml_1_2, p_id[:], v_int, "yaml")
-		delete(ym)
-
-		// HTML (document & fragment)
-		hm := gen_html_doc()
-		verify_edit_noop_and_mutate(t, hm, html.Spec.Html, p_html_doc[:], v_str, "html")
-		delete(hm)
-
-		hf := gen_html_fragment()
-		verify_edit_noop_and_mutate(t, hf, html.Spec.Fragment, p_html_frag[:], v_str, "html:fragment")
-		delete(hf)
 	}
 }
 

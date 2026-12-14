@@ -68,18 +68,19 @@ Row_Append_Patch :: struct {
 
 @(private)
 Sheet_Patch_Plan :: struct {
-	name:           string,
-	target:         string,
-	table_target:   string,
-	is_table_slice: bool,
-	table_col_lo:   u32,
-	table_col_hi:   u32,
-	formulas:       []tape.Sheet_Formula,
-	merges:         []tape.Sheet_Merge,
-	cell_edits:     [dynamic]Cell_Patch,
-	deleted_rows:   [dynamic]u32,
-	appended_rows:  [dynamic]Row_Append_Patch,
-	table_new_rhi:  u32,
+	name:                 string,
+	target:               string,
+	table_target:         string,
+	is_table_slice:       bool,
+	compact_deleted_rows: bool,
+	table_col_lo:         u32,
+	table_col_hi:         u32,
+	formulas:             []tape.Sheet_Formula,
+	merges:               []tape.Sheet_Merge,
+	cell_edits:           [dynamic]Cell_Patch,
+	deleted_rows:         [dynamic]u32,
+	appended_rows:        [dynamic]Row_Append_Patch,
+	table_new_rhi:        u32,
 }
 
 @(private)
@@ -307,7 +308,7 @@ ss_patcher_intern :: proc(p: ^Ss_Patcher, text: string) -> (idx: int, err: runti
 	return idx, nil
 }
 
-@(private = "file")
+@(private)
 needs_xml_space_preserve :: #force_inline proc "contextless" (s: string) -> bool {
 	if len(s) == 0 {
 		return false
@@ -406,7 +407,7 @@ ss_patcher_apply :: proc(p: ^Ss_Patcher, allocator: runtime.Allocator) -> (out: 
 	return patched, true, nil
 }
 
-@(private = "file")
+@(private)
 format_a1_ref :: proc "contextless" (col: u32, row_num: u32, buf: ^[32]u8) -> string {
 	letters := col_index_to_letters(int(col), buf[:8])
 	k := len(letters)
@@ -443,7 +444,7 @@ date_style_matches :: proc "contextless" (xf_kind: Xlsx_Date_Kind, dk: tape.Date
 
 // Formats a replacement `<c ...>...</c>` (or empty slice when clearing an unstyled cell unless `preserve_slot`).
 // Returns `used_date_style` (>= 0 when serialized as a numeric Excel date serial using that `s` index, else -1).
-@(private = "file", require_results)
+@(private, require_results)
 format_patched_cell :: proc(
 	dst: ^[dynamic]u8,
 	col: u32,
@@ -1534,6 +1535,11 @@ xlsx_patch_worksheet_xml :: proc(
 				max_surv = rs.row_num
 			}
 		}
+		for ri in row_ins {
+			if ri.row_num > max_surv {
+				max_surv = ri.row_num
+			}
+		}
 		if max_surv > 0 && max_surv < new_rhi {
 			new_rhi = max(max_surv, new_rlo)
 			dim_dirty = true
@@ -1666,134 +1672,6 @@ xlsx_patch_workbook_xml :: proc(
 	return patched, true, nil
 }
 
-// Splices out `/calcChain` `<Relationship>` element(s) from `xl/_rels/workbook.xml.rels`.
-@(private, require_results)
-xlsx_patch_workbook_rels_xml :: proc(
-	rels_bytes: []u8,
-	allocator: runtime.Allocator,
-) -> (out: []u8, changed: bool, err: edit.Error) {
-	xr: Xml_Reader
-	if rerr := xml_reader_init(&xr, rels_bytes, 64, true, nil, 0, allocator); rerr != nil {
-		return nil, false, edit.refuse(.Invalid_Result, "malformed workbook.xml.rels")
-	}
-	defer xml_reader_destroy(&xr)
-	bom := xr.bom
-
-	scratch := make([dynamic]u8, allocator)
-	defer delete(scratch)
-	splices := make([dynamic]edit.Splice, allocator)
-	defer delete(splices)
-
-	in_cc_rel := false
-	cc_rel_depth := 0
-	cc_rel_lo := 0
-
-	for {
-		tok, terr := xml_next(&xr)
-		if terr != nil {
-			return nil, false, edit.refuse(.Invalid_Result, "malformed workbook.xml.rels")
-		}
-		if tok.kind == .Eof {
-			break
-		}
-		#partial switch tok.kind {
-		case .Start_Elem:
-			if xml_tok_local(tok) == "Relationship" {
-				if ta, has_t := xml_find_attr(xml_attrs(&xr), "Type"); has_t {
-					if tv, verr := xml_attr_value(ta, &scratch); verr == nil && strings.has_suffix(tv, "/calcChain") {
-						if tok.self_closing {
-							append(&splices, edit.Splice{lo = u64(bom + tok.lo), hi = u64(bom + tok.hi)}) or_return
-						} else {
-							in_cc_rel = true
-							cc_rel_depth = xr.depth
-							cc_rel_lo = tok.lo
-						}
-					}
-				}
-			}
-		case .End_Elem:
-			if in_cc_rel && xr.depth < cc_rel_depth {
-				append(&splices, edit.Splice{lo = u64(bom + cc_rel_lo), hi = u64(bom + tok.hi)}) or_return
-				in_cc_rel = false
-			}
-		}
-	}
-
-	if len(splices) == 0 {
-		return nil, false, nil
-	}
-	patched, recs, rew := edit.apply_splices(rels_bytes, splices[:], allocator) or_return
-	delete(recs, allocator)
-	delete(rew, allocator)
-	return patched, true, nil
-}
-
-// Splices out `<Override>` entry matching `calc_chain_target` (e.g. `"xl/calcChain.xml"`) from `[Content_Types].xml`.
-@(private, require_results)
-xlsx_patch_content_types_xml :: proc(
-	ct_bytes: []u8,
-	calc_chain_target: string,
-	allocator: runtime.Allocator,
-) -> (out: []u8, changed: bool, err: edit.Error) {
-	xr: Xml_Reader
-	if rerr := xml_reader_init(&xr, ct_bytes, 64, true, nil, 0, allocator); rerr != nil {
-		return nil, false, edit.refuse(.Invalid_Result, "malformed [Content_Types].xml")
-	}
-	defer xml_reader_destroy(&xr)
-	bom := xr.bom
-
-	scratch := make([dynamic]u8, allocator)
-	defer delete(scratch)
-	splices := make([dynamic]edit.Splice, allocator)
-	defer delete(splices)
-
-	in_ov := false
-	ov_depth := 0
-	ov_lo := 0
-
-	for {
-		tok, terr := xml_next(&xr)
-		if terr != nil {
-			return nil, false, edit.refuse(.Invalid_Result, "malformed [Content_Types].xml")
-		}
-		if tok.kind == .Eof {
-			break
-		}
-		#partial switch tok.kind {
-		case .Start_Elem:
-			if xml_tok_local(tok) == "Override" {
-				if pa, has_p := xml_find_attr(xml_attrs(&xr), "PartName"); has_p {
-					if pv, verr := xml_attr_value(pa, &scratch); verr == nil {
-						norm := pv[1:] if len(pv) > 0 && pv[0] == '/' else pv
-						if spell.ascii_eq_fold(norm, calc_chain_target) {
-							if tok.self_closing {
-								append(&splices, edit.Splice{lo = u64(bom + tok.lo), hi = u64(bom + tok.hi)}) or_return
-							} else {
-								in_ov = true
-								ov_depth = xr.depth
-								ov_lo = tok.lo
-							}
-						}
-					}
-				}
-			}
-		case .End_Elem:
-			if in_ov && xr.depth < ov_depth {
-				append(&splices, edit.Splice{lo = u64(bom + ov_lo), hi = u64(bom + tok.hi)}) or_return
-				in_ov = false
-			}
-		}
-	}
-
-	if len(splices) == 0 {
-		return nil, false, nil
-	}
-	patched, recs, rew := edit.apply_splices(ct_bytes, splices[:], allocator) or_return
-	delete(recs, allocator)
-	delete(rew, allocator)
-	return patched, true, nil
-}
-
 // Splices `refreshOnLoad="1"` onto root `<pivotCacheDefinition>`.
 @(private, require_results)
 xlsx_patch_pivot_cache_xml :: proc(
@@ -1917,15 +1795,16 @@ Comment_Coord :: struct {
 	col:     u32,
 }
 
-// Surgically updates or deletes existing legacy cell notes in `xl/commentsN.xml`.
-// Updating splices only `<text>` (touching zero VML); deleting splices out `<comment>` and appends
-// its `(row_num, col)` to `deleted_out` so the caller can splice out the matching VML `<v:shape>`.
-// Refuses brand-new XLSX comment inserts (`comment_kind == .Set` with no existing `<comment>`).
+// Surgically updates, inserts, or deletes legacy cell notes in `xl/commentsN.xml`.
+// Updating splices only `<text>` (touching zero VML); inserting appends `<comment>` into `<commentList>`;
+// deleting splices out `<comment>` and appends its `(row_num, col)` to `deleted_out` so the caller can
+// splice out the matching VML `<v:shape>`.
 @(private, require_results)
 xlsx_patch_comments_xml :: proc(
 	xml_bytes: []u8,
 	edits: []Cell_Patch,
 	deleted_out: ^[dynamic]Comment_Coord,
+	inserted_out: ^[dynamic]Comment_Coord,
 	allocator: runtime.Allocator,
 ) -> (out: []u8, changed: bool, err: edit.Error) {
 	if len(edits) == 0 {
@@ -1960,6 +1839,19 @@ xlsx_patch_comments_xml :: proc(
 	}
 	repl := make([dynamic]u8, allocator)
 	defer delete(repl)
+
+	has_authors := false
+	authors_self := false
+	authors_open_hi := 0
+	authors_close_lo := -1
+	in_authors := false
+	authors_depth := 0
+	author_count := 0
+
+	has_clist := false
+	clist_self := false
+	clist_open_hi := 0
+	clist_close_lo := -1
 
 	in_comment := false
 	comment_depth := 0
@@ -1997,8 +1889,23 @@ xlsx_patch_comments_xml :: proc(
 		#partial switch tok.kind {
 		case .Start_Elem:
 			loc := xml_tok_local(tok)
+			cur_d := xr.depth + (1 if tok.self_closing else 0)
 			if !in_comment {
-				if loc == "comment" {
+				if loc == "authors" && cur_d == 2 {
+					has_authors = true
+					authors_self = tok.self_closing
+					authors_open_hi = tok.hi
+					if !tok.self_closing {
+						in_authors = true
+						authors_depth = xr.depth
+					}
+				} else if in_authors && loc == "author" && cur_d == authors_depth + 1 {
+					author_count += 1
+				} else if loc == "commentList" && cur_d == 2 {
+					has_clist = true
+					clist_self = tok.self_closing
+					clist_open_hi = tok.hi
+				} else if loc == "comment" {
 					c_row := u32(0)
 					c_col := u32(0)
 					c_valid := false
@@ -2043,7 +1950,6 @@ xlsx_patch_comments_xml :: proc(
 					}
 				}
 			} else if !in_text && !has_text {
-				cur_d := xr.depth + (1 if tok.self_closing else 0)
 				if loc == "text" && cur_d == comment_depth + 1 {
 					has_text = true
 					text_lo = tok.lo
@@ -2082,15 +1988,59 @@ xlsx_patch_comments_xml :: proc(
 					}
 					_ = comment_open_hi
 				}
+			} else if in_authors && xr.depth < authors_depth {
+				in_authors = false
+				authors_close_lo = tok.lo
+			} else if has_clist && !clist_self && xr.depth == 1 && xml_tok_local(tok) == "commentList" {
+				clist_close_lo = tok.lo
 			}
 		}
 	}
 
+	// Insert brand-new legacy comments (`comment_kind == .Set` with no existing `<comment>`).
+	has_new_comments := false
 	for ce, ei in edits {
 		if !matched[ei] && ce.comment_kind == .Set {
-			return nil, false, edit.refuse(.Fact_No_Place, "inserting new comments in XLSX is unsupported")
+			has_new_comments = true
+			break
 		}
 	}
+	if has_new_comments {
+		if !has_clist || (!clist_self && clist_close_lo < 0) {
+			return nil, false, edit.refuse(.Invalid_Result, "malformed comments XML: missing commentList")
+		}
+		if has_authors && author_count == 0 {
+			if authors_self {
+				push_splice_copy(&splices, &bufs, bom + authors_open_hi - 2, bom + authors_open_hi, transmute([]u8)string(`><author/></authors>`), allocator) or_return
+			} else if authors_close_lo >= 0 {
+				push_splice_copy(&splices, &bufs, bom + authors_close_lo, bom + authors_close_lo, transmute([]u8)string(`<author/>`), allocator) or_return
+			}
+		}
+		clear(&repl)
+		if clist_self {
+			append(&repl, '>') or_return
+		}
+		for ce, ei in edits {
+			if matched[ei] || ce.comment_kind != .Set {
+				continue
+			}
+			rbuf: [32]u8
+			ref := format_a1_ref(ce.col, ce.row_num, &rbuf)
+			append(&repl, ..transmute([]u8)string(`<comment ref="`)) or_return
+			append(&repl, ..transmute([]u8)ref) or_return
+			append(&repl, ..transmute([]u8)string(`" authorId="0">`)) or_return
+			emit_comment_text(&repl, ce.comment_text) or_return
+			append(&repl, ..transmute([]u8)string(`</comment>`)) or_return
+			append(inserted_out, Comment_Coord{row_num = ce.row_num, col = ce.col}) or_return
+		}
+		if clist_self {
+			append(&repl, ..transmute([]u8)string(`</commentList>`)) or_return
+			push_splice_copy(&splices, &bufs, bom + clist_open_hi - 2, bom + clist_open_hi, repl[:], allocator) or_return
+		} else {
+			push_splice_copy(&splices, &bufs, bom + clist_close_lo, bom + clist_close_lo, repl[:], allocator) or_return
+		}
+	}
+
 	if len(splices) == 0 {
 		return nil, false, nil
 	}
@@ -2101,15 +2051,17 @@ xlsx_patch_comments_xml :: proc(
 }
 
 // Splices out `<v:shape>` elements in `xl/drawings/vmlDrawingN.vml` whose `<x:ClientData>` carries
-// `<x:Row>` == `row_num - 1` and `<x:Column>` == `col` for any deleted legacy comment.
+// `<x:Row>` == `row_num - 1` and `<x:Column>` == `col` for any deleted legacy comment, and appends
+// minimal note `<v:shape>` elements before `</xml>` for any newly inserted legacy comments.
 // Refuses cleanly if the VML drawing XML is malformed.
 @(private, require_results)
 xlsx_patch_vml_drawing_xml :: proc(
 	vml_bytes: []u8,
 	deleted: []Comment_Coord,
+	inserted: []Comment_Coord,
 	allocator: runtime.Allocator,
 ) -> (out: []u8, changed: bool, err: edit.Error) {
-	if len(deleted) == 0 {
+	if len(deleted) == 0 && len(inserted) == 0 {
 		return nil, false, nil
 	}
 
@@ -2133,10 +2085,17 @@ xlsx_patch_vml_drawing_xml :: proc(
 
 	splices := make([dynamic]edit.Splice, allocator)
 	defer delete(splices)
+	bufs := make([dynamic][]u8, allocator)
+	defer {
+		for b in bufs { delete(b, allocator) }
+		delete(bufs)
+	}
 	row_buf := make([dynamic]u8, allocator)
 	defer delete(row_buf)
 	col_buf := make([dynamic]u8, allocator)
 	defer delete(col_buf)
+	attr_scratch := make([dynamic]u8, allocator)
+	defer delete(attr_scratch)
 
 	in_shape := false
 	shape_depth := 0
@@ -2151,6 +2110,9 @@ xlsx_patch_vml_drawing_xml :: proc(
 	has_col := false
 	vml_row := u64(0)
 	vml_col := u64(0)
+	xml_close_lo := -1
+	has_note_type := false
+	max_shape_id := u64(1024)
 
 	for {
 		tok, terr := xml_next(&xr)
@@ -2163,7 +2125,23 @@ xlsx_patch_vml_drawing_xml :: proc(
 		#partial switch tok.kind {
 		case .Start_Elem:
 			loc := xml_tok_local(tok)
+			if loc == "shapetype" {
+				if id_a, has_id := xml_find_attr(xml_attrs(&xr), "id"); has_id {
+					if idv, iderr := xml_attr_value(id_a, &attr_scratch); iderr == nil && idv == "_x0000_t202" {
+						has_note_type = true
+					}
+				}
+			}
 			if !in_shape {
+				if loc == "shape" {
+					if id_a, has_id := xml_find_attr(xml_attrs(&xr), "id"); has_id {
+						if idv, iderr := xml_attr_value(id_a, &attr_scratch); iderr == nil && strings.has_prefix(idv, "_x0000_s") {
+							if sid, ok := parse_uint_range(idv[8:], 1, max(u64)); ok && sid > max_shape_id {
+								max_shape_id = sid
+							}
+						}
+					}
+				}
 				if loc == "shape" && !tok.self_closing {
 					in_shape = true
 					shape_depth = xr.depth
@@ -2215,6 +2193,9 @@ xlsx_patch_vml_drawing_xml :: proc(
 				}
 			}
 		case .End_Elem:
+			if xr.depth == 0 && xml_tok_local(tok) == "xml" {
+				xml_close_lo = tok.lo
+			}
 			if in_shape {
 				if in_row && xr.depth < row_depth {
 					in_row = false
@@ -2244,6 +2225,42 @@ xlsx_patch_vml_drawing_xml :: proc(
 					}
 				}
 			}
+		}
+	}
+
+	if len(inserted) > 0 && xml_close_lo >= 0 {
+		ins_xml := make([dynamic]u8, 0, 512, allocator)
+		defer delete(ins_xml)
+		if !has_note_type {
+			append(&ins_xml, ..transmute([]u8)string(
+				`<v:shapetype id="_x0000_t202" coordsize="21600,21600" o:spt="202" path="m,l,21600r21600,l21600,xe">` +
+				`<v:stroke joinstyle="miter"/><v:path gradientshapeok="t" o:connecttype="rect"/></v:shapetype>`,
+			)) or_return
+		}
+		for ic in inserted {
+			if ic.row_num == 0 {
+				continue
+			}
+			max_shape_id += 1
+			nbuf: [24]u8
+			append(&ins_xml, ..transmute([]u8)string(`<v:shape id="_x0000_s`)) or_return
+			sk := spell.put_u64(raw_data(nbuf[:]), max_shape_id)
+			append(&ins_xml, ..nbuf[:sk]) or_return
+			append(&ins_xml, ..transmute([]u8)string(
+				`" type="#_x0000_t202" style="position:absolute;visibility:hidden" fillcolor="#ffffe1" o:insetmode="auto">` +
+				`<v:fill color2="#ffffe1"/><v:shadow color="black" obscured="t"/><v:path o:connecttype="none"/>` +
+				`<v:textbox style="mso-direction-alt:auto"><div style="text-align:left"/></v:textbox>` +
+				`<x:ClientData ObjectType="Note"><x:MoveWithCells/><x:SizeWithCells/><x:AutoFill>False</x:AutoFill><x:Row>`,
+			)) or_return
+			rk := spell.put_u64(raw_data(nbuf[:]), u64(ic.row_num - 1))
+			append(&ins_xml, ..nbuf[:rk]) or_return
+			append(&ins_xml, ..transmute([]u8)string(`</x:Row><x:Column>`)) or_return
+			ck := spell.put_u64(raw_data(nbuf[:]), u64(ic.col))
+			append(&ins_xml, ..nbuf[:ck]) or_return
+			append(&ins_xml, ..transmute([]u8)string(`</x:Column></x:ClientData></v:shape>`)) or_return
+		}
+		if len(ins_xml) > 0 {
+			push_splice_copy(&splices, &bufs, bom + xml_close_lo, bom + xml_close_lo, ins_xml[:], allocator) or_return
 		}
 	}
 

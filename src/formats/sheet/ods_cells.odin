@@ -24,10 +24,7 @@ Ods_Style_Family :: enum u8 {
 }
 
 // Shared `<office:automatic-styles>`/`<office:styles>` state used by `ods_collect_table_names`,
-// `ods_parse_content_xml`, and `ods_inspect_content_xml`.
-// Limitation: styles defined in a separate `styles.xml` entry are never scanned, so a
-// sheet/row/column hidden only by a `styles.xml` style reads as visible (cell-style accounting
-// has the same limitation). `content.xml` automatic styles — what LibreOffice/Excel emit — are covered.
+// `ods_parse_content_xml`, and `ods_inspect_content_xml`, pre-populated from `styles.xml` when present.
 @(private)
 Ods_Style_State :: struct {
 	hidden_sheets:     map[string]struct{},
@@ -246,6 +243,40 @@ ods_style_end :: proc(st: ^Ods_Style_State, depth: int) -> tape.Error {
 	return nil
 }
 
+// Scans an optional `styles.xml` archive entry into `st` so named/hidden styles defined
+// outside `content.xml` are honored during read and inspect.
+@(private, require_results)
+ods_style_parse_xml :: #force_no_inline proc(
+	st: ^Ods_Style_State,
+	xml_bytes: []u8,
+	max_depth: u64,
+	lax_utf8: bool,
+	steps: ^u64,
+	step_limit: u64,
+	allocator: runtime.Allocator,
+) -> (tolerated: bool, err: tape.Error) {
+	if len(xml_bytes) == 0 {
+		return false, nil
+	}
+	xr: Xml_Reader
+	xml_reader_init(&xr, xml_bytes, max_depth, lax_utf8, steps, step_limit, allocator) or_return
+	defer xml_reader_destroy(&xr)
+	scratch := make([dynamic]u8, allocator)
+	defer delete(scratch)
+	for {
+		tok := xml_next(&xr) or_return
+		if tok.kind == .Eof {
+			return xr.tolerated, nil
+		}
+		#partial switch tok.kind {
+		case .Start_Elem:
+			ods_style_start(st, &xr, tok, xml_tok_local(tok), &scratch) or_return
+		case .End_Elem:
+			ods_style_end(st, xr.depth) or_return
+		}
+	}
+}
+
 @(private = "file", require_results)
 ods_parse_repeat_hidden_attrs :: proc(
 	attrs: []Xml_Attr,
@@ -278,7 +309,7 @@ ods_parse_col_attrs :: proc(attrs: []Xml_Attr, hidden_styles: ^map[string]struct
 }
 
 @(private, require_results)
-ods_parse_row_attrs :: proc(attrs: []Xml_Attr, hidden_styles: ^map[string]struct{}, scratch: ^[dynamic]u8) -> (rep: u64, hidden: bool, err: tape.Error) {
+ods_parse_row_attrs :: #force_inline proc(attrs: []Xml_Attr, hidden_styles: ^map[string]struct{}, scratch: ^[dynamic]u8) -> (rep: u64, hidden: bool, err: tape.Error) {
 	return ods_parse_repeat_hidden_attrs(attrs, "table:number-rows-repeated", "number-rows-repeated", hidden_styles, scratch)
 }
 
@@ -448,6 +479,14 @@ Ods_Row_Merge :: struct {
 	rep:      u64,
 	col_span: u64,
 	row_span: u64,
+}
+
+@(private)
+Ods_Row_Link :: struct {
+	col_lo:  u32,
+	rep:     u64,
+	text_lo: u32,
+	text_n:  u32,
 }
 
 // Single-pass scan of `<table:table-cell>` attributes (preferring exact `office:` prefix over `calcext:`/other prefixes).
@@ -644,6 +683,156 @@ ods_append_space_run :: proc(
 	return nil
 }
 
+@(private = "file")
+ods_row_facts_bounds :: #force_no_inline proc(
+	col_lo_u, col_hi_excl: u64,
+	row_formulas: []Ods_Row_Formula,
+	row_comments: []Ods_Row_Comment,
+	row_merges: []Ods_Row_Merge,
+	row_links: []Ods_Row_Link,
+) -> (has_facts: bool, fact_cols: int) {
+	for rf in row_formulas {
+		if u64(rf.col_lo) >= u64(MAX_SHEET_COLS) { continue }
+		end_c := min(u64(rf.col_lo) + min(rf.rep, u64(MAX_SHEET_COLS) - u64(rf.col_lo)), col_hi_excl)
+		start_c := max(u64(rf.col_lo), col_lo_u)
+		if start_c < end_c {
+			has_facts = true
+			rel_end := int(end_c - col_lo_u)
+			if rel_end > fact_cols { fact_cols = rel_end }
+		}
+	}
+	for rc in row_comments {
+		if u64(rc.col_lo) >= u64(MAX_SHEET_COLS) { continue }
+		end_c := min(u64(rc.col_lo) + min(rc.rep, u64(MAX_SHEET_COLS) - u64(rc.col_lo)), col_hi_excl)
+		start_c := max(u64(rc.col_lo), col_lo_u)
+		if start_c < end_c {
+			has_facts = true
+			rel_end := int(end_c - col_lo_u)
+			if rel_end > fact_cols { fact_cols = rel_end }
+		}
+	}
+	for rm in row_merges {
+		if u64(rm.col_lo) >= u64(MAX_SHEET_COLS) { continue }
+		end_c := min(u64(rm.col_lo) + min(rm.rep, u64(MAX_SHEET_COLS) - u64(rm.col_lo)), col_hi_excl)
+		start_c := max(u64(rm.col_lo), col_lo_u)
+		if start_c < end_c {
+			has_facts = true
+		}
+	}
+	for rl in row_links {
+		if u64(rl.col_lo) >= u64(MAX_SHEET_COLS) { continue }
+		end_c := min(u64(rl.col_lo) + min(rl.rep, u64(MAX_SHEET_COLS) - u64(rl.col_lo)), col_hi_excl)
+		start_c := max(u64(rl.col_lo), col_lo_u)
+		if start_c < end_c {
+			has_facts = true
+			rel_end := int(end_c - col_lo_u)
+			if rel_end > fact_cols { fact_cols = rel_end }
+		}
+	}
+	return has_facts, fact_cols
+}
+
+@(private = "file", require_results)
+ods_append_row_facts :: #force_no_inline proc(
+	ps: ^Parsed_Sheet,
+	wb: ^Parsed_Workbook,
+	num: u64,
+	rnum: u32,
+	col_lo_u, col_hi_excl, mem_limit: u64,
+	budget: tape.Budget,
+	row_formulas: []Ods_Row_Formula,
+	row_comments: []Ods_Row_Comment,
+	row_merges: []Ods_Row_Merge,
+	row_links: []Ods_Row_Link,
+) -> tape.Error {
+	for rf in row_formulas {
+		if u64(rf.col_lo) >= u64(MAX_SHEET_COLS) { continue }
+		start_c := max(u64(rf.col_lo), col_lo_u)
+		end_c := min(u64(rf.col_lo) + min(rf.rep, u64(MAX_SHEET_COLS) - u64(rf.col_lo)), col_hi_excl)
+		if start_c >= end_c { continue }
+		if u64(len(ps.formulas)) + (end_c - start_c) > mem_limit / size_of(Parsed_Formula) {
+			return tape.Exceeded{at = 0, kind = .Memory}
+		}
+		for cc in start_c ..< end_c {
+			append(&ps.formulas, Parsed_Formula{
+				row_num = rnum,
+				col     = u32(cc),
+				text_lo = rf.text_lo,
+				text_n  = rf.text_n,
+			}) or_return
+		}
+	}
+	for rc in row_comments {
+		if u64(rc.col_lo) >= u64(MAX_SHEET_COLS) { continue }
+		start_c := max(u64(rc.col_lo), col_lo_u)
+		end_c := min(u64(rc.col_lo) + min(rc.rep, u64(MAX_SHEET_COLS) - u64(rc.col_lo)), col_hi_excl)
+		if start_c >= end_c { continue }
+		if u64(len(ps.comments)) + (end_c - start_c) > mem_limit / size_of(Parsed_Comment) {
+			return tape.Exceeded{at = 0, kind = .Memory}
+		}
+		for cc in start_c ..< end_c {
+			append(&ps.comments, Parsed_Comment{
+				row_num = rnum,
+				col     = u32(cc),
+				text_lo = rc.text_lo,
+				text_n  = rc.text_n,
+			}) or_return
+		}
+	}
+	for rm in row_merges {
+		if u64(rm.col_lo) >= u64(MAX_SHEET_COLS) { continue }
+		start_c := max(u64(rm.col_lo), col_lo_u)
+		end_c := min(u64(rm.col_lo) + min(rm.rep, u64(MAX_SHEET_COLS) - u64(rm.col_lo)), col_hi_excl)
+		if start_c >= end_c { continue }
+		if u64(len(ps.merges)) + (end_c - start_c) > mem_limit / size_of(Parsed_Merge) {
+			return tape.Exceeded{at = 0, kind = .Memory}
+		}
+		r_add := min(rm.row_span - 1 if rm.row_span > 1 else u64(0), u64(MAX_SHEET_ROWS) - num)
+		r_hi := u32(num + r_add)
+		c_span_m1 := rm.col_span - 1 if rm.col_span > 1 else u64(0)
+		for cc in start_c ..< end_c {
+			c_add := min(c_span_m1, u64(MAX_SHEET_COLS - 1) - cc)
+			c_hi := u32(cc + c_add)
+			rbuf: [64]u8
+			l1 := col_index_to_letters(int(cc), rbuf[:8])
+			k := len(l1)
+			k += spell.put_i64(raw_data(rbuf[k:]), i64(rnum))
+			rbuf[k] = ':'
+			k += 1
+			l2 := col_index_to_letters(int(c_hi), rbuf[k:k + 8])
+			k += len(l2)
+			k += spell.put_i64(raw_data(rbuf[k:]), i64(r_hi))
+			ref_lo, ref_n := wb_intern(wb, string(rbuf[:k]), budget) or_return
+			append(&ps.merges, Parsed_Merge{
+				row_lo = rnum,
+				row_hi = r_hi,
+				col_lo = u32(cc),
+				col_hi = c_hi,
+				ref_lo = ref_lo,
+				ref_n  = ref_n,
+			}) or_return
+		}
+	}
+	for rl in row_links {
+		if u64(rl.col_lo) >= u64(MAX_SHEET_COLS) { continue }
+		start_c := max(u64(rl.col_lo), col_lo_u)
+		end_c := min(u64(rl.col_lo) + min(rl.rep, u64(MAX_SHEET_COLS) - u64(rl.col_lo)), col_hi_excl)
+		if start_c >= end_c { continue }
+		if u64(len(ps.links)) + (end_c - start_c) > mem_limit / size_of(Parsed_Link) {
+			return tape.Exceeded{at = 0, kind = .Memory}
+		}
+		for cc in start_c ..< end_c {
+			append(&ps.links, Parsed_Link{
+				row_num = rnum,
+				col     = u32(cc),
+				text_lo = rl.text_lo,
+				text_n  = rl.text_n,
+			}) or_return
+		}
+	}
+	return nil
+}
+
 @(private, require_results)
 ods_flush_row :: proc(
 	ps: ^Parsed_Sheet,
@@ -663,12 +852,27 @@ ods_flush_row :: proc(
 	row_formulas: []Ods_Row_Formula = nil,
 	row_comments: []Ods_Row_Comment = nil,
 	row_merges: []Ods_Row_Merge = nil,
+	row_links: []Ods_Row_Link = nil,
 ) -> tape.Error {
-	trim_n := len(row_cells)
-	for trim_n > 0 && row_cells[trim_n - 1].kind == .Empty {
+	has_col_bounds := ps.col_offset > 0 || ps.col_limit > 0
+	col_lo_u := u64(ps.col_offset)
+	col_hi_excl := min(col_lo_u + u64(ps.col_limit), u64(MAX_SHEET_COLS)) if ps.col_limit > 0 else u64(MAX_SHEET_COLS)
+	cells_slice := row_cells
+	if has_col_bounds {
+		lo_i := min(int(col_lo_u), len(row_cells))
+		hi_i := min(int(col_hi_excl), len(row_cells))
+		cells_slice = row_cells[lo_i:hi_i]
+	}
+
+	trim_n := len(cells_slice)
+	for trim_n > 0 && cells_slice[trim_n - 1].kind == .Empty {
 		trim_n -= 1
 	}
-	has_facts := len(row_formulas) > 0 || len(row_comments) > 0 || len(row_merges) > 0
+	has_facts := false
+	fact_cols := 0
+	if len(row_formulas) > 0 || len(row_comments) > 0 || len(row_merges) > 0 || len(row_links) > 0 {
+		has_facts, fact_cols = ods_row_facts_bounds(col_lo_u, col_hi_excl, row_formulas, row_comments, row_merges, row_links)
+	}
 	if trim_n == 0 && !has_facts {
 		if len(ps.rows) > 0 || no_header {
 			pending_blanks_push(pending_blanks, u64(len(ps.rows)), cur_num, row_rep, row_hidden, ps.max_cols, no_header, node_cell_cap, total_cells^, budget) or_return
@@ -679,17 +883,6 @@ ods_flush_row :: proc(
 	}
 	// If a row carries uncached formula(s) or comment(s) with no non-empty values, preserve the row
 	// (and in headerless mode keep cells up to the furthest fact column so `.@formula`/`.@comment` attach).
-	fact_cols := 0
-	if has_facts {
-		for rf in row_formulas {
-			end_c := int(min(u64(rf.col_lo) + min(rf.rep, u64(MAX_SHEET_COLS)), u64(MAX_SHEET_COLS)))
-			if end_c > fact_cols { fact_cols = end_c }
-		}
-		for rc in row_comments {
-			end_c := int(min(u64(rc.col_lo) + min(rc.rep, u64(MAX_SHEET_COLS)), u64(MAX_SHEET_COLS)))
-			if end_c > fact_cols { fact_cols = end_c }
-		}
-	}
 	eff_trim := trim_n
 	if no_header && fact_cols > eff_trim {
 		eff_trim = fact_cols
@@ -717,7 +910,7 @@ ods_flush_row :: proc(
 	for rep_i in 0 ..< int(row_rep) {
 		cell_lo := u32(len(ps.cells))
 		if trim_n > 0 {
-			append(&ps.cells, ..row_cells[:trim_n]) or_return
+			append(&ps.cells, ..cells_slice[:trim_n]) or_return
 		}
 		for _ in trim_n ..< eff_trim {
 			append(&ps.cells, Cell{kind = .Empty}) or_return
@@ -728,68 +921,7 @@ ods_flush_row :: proc(
 		total_cells^ += u64(eff_trim)
 
 		if has_facts && num <= u64(MAX_SHEET_ROWS) {
-			for rf in row_formulas {
-				if u64(rf.col_lo) >= u64(MAX_SHEET_COLS) { continue }
-				end_c := u64(rf.col_lo) + min(rf.rep, u64(MAX_SHEET_COLS) - u64(rf.col_lo))
-				if u64(len(ps.formulas)) + (end_c - u64(rf.col_lo)) > mem_limit / size_of(Parsed_Formula) {
-					return tape.Exceeded{at = 0, kind = .Memory}
-				}
-				for cc in u64(rf.col_lo) ..< end_c {
-					append(&ps.formulas, Parsed_Formula{
-						row_num = rnum,
-						col     = u32(cc),
-						text_lo = rf.text_lo,
-						text_n  = rf.text_n,
-					}) or_return
-				}
-			}
-			for rc in row_comments {
-				if u64(rc.col_lo) >= u64(MAX_SHEET_COLS) { continue }
-				end_c := u64(rc.col_lo) + min(rc.rep, u64(MAX_SHEET_COLS) - u64(rc.col_lo))
-				if u64(len(ps.comments)) + (end_c - u64(rc.col_lo)) > mem_limit / size_of(Parsed_Comment) {
-					return tape.Exceeded{at = 0, kind = .Memory}
-				}
-				for cc in u64(rc.col_lo) ..< end_c {
-					append(&ps.comments, Parsed_Comment{
-						row_num = rnum,
-						col     = u32(cc),
-						text_lo = rc.text_lo,
-						text_n  = rc.text_n,
-					}) or_return
-				}
-			}
-			for rm in row_merges {
-				if u64(rm.col_lo) >= u64(MAX_SHEET_COLS) { continue }
-				end_c := u64(rm.col_lo) + min(rm.rep, u64(MAX_SHEET_COLS) - u64(rm.col_lo))
-				if u64(len(ps.merges)) + (end_c - u64(rm.col_lo)) > mem_limit / size_of(Parsed_Merge) {
-					return tape.Exceeded{at = 0, kind = .Memory}
-				}
-				r_add := min(rm.row_span - 1 if rm.row_span > 1 else u64(0), u64(MAX_SHEET_ROWS) - num)
-				r_hi := u32(num + r_add)
-				c_span_m1 := rm.col_span - 1 if rm.col_span > 1 else u64(0)
-				for cc in u64(rm.col_lo) ..< end_c {
-					c_add := min(c_span_m1, u64(MAX_SHEET_COLS - 1) - cc)
-					c_hi := u32(cc + c_add)
-					rbuf: [64]u8
-					l1 := col_index_to_letters(int(cc), rbuf[:8])
-					k := len(l1)
-					k += spell.put_i64(raw_data(rbuf[k:]), i64(rnum))
-					rbuf[k] = ':'
-					k += 1
-					l2 := col_index_to_letters(int(c_hi), rbuf[k:k + 8])
-					k += len(l2)
-					k += spell.put_i64(raw_data(rbuf[k:]), i64(r_hi))
-					ref_lo, ref_n := wb_intern(wb, string(rbuf[:k]), budget) or_return
-					append(&ps.merges, Parsed_Merge{
-						row_lo = rnum,
-						row_hi = r_hi,
-						col_lo = u32(cc),
-						col_hi = c_hi,
-						ref_lo = ref_lo,
-						ref_n  = ref_n,
-					}) or_return
-				}
-			}
+			ods_append_row_facts(ps, wb, num, rnum, col_lo_u, col_hi_excl, mem_limit, budget, row_formulas, row_comments, row_merges, row_links) or_return
 		}
 	}
 	if row_hidden {

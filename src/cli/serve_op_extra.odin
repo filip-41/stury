@@ -99,20 +99,8 @@ handle_inspect :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 	eff_budget, bok := serve_resolve_budget(srv, doc, has_budget, budget_node, w, id_raw, alloc)
 	if !bok { return }
 
-	from_spec := engine.spec_of_id(.Json)
-	from_framing := engine.Framing.Single
-	if has_from {
-		sp, fr, ok := parse_format(from_str)
-		if !ok {
-			msg := fmt.aprintf("unsupported input format %q", from_str, allocator = alloc)
-			defer delete(msg, alloc)
-			serve_write_error(w, id_raw, "UNSUPPORTED_FORMAT", msg, alloc = alloc)
-			return
-		}
-		from_spec, from_framing = sp, fr
-	} else {
-		from_spec, from_framing = serve_infer_from_file(has_file, file_path, has_from, from_spec, from_framing)
-	}
+	from_spec, from_framing, from_ok := serve_resolve_from_spec(has_from, from_str, has_file, file_path, true, "inspect", w, id_raw, alloc)
+	if !from_ok { return }
 
 	bguard: Locked_Allocator
 	balloc := locked_allocator_of(&bguard, alloc, eff_budget.memory)
@@ -178,6 +166,7 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 	arrays_mode := engine.Diff_Arrays.Sequence
 	dups := srv.o.dups
 	ignore_paths := make([dynamic]string, alloc)
+	sheet_opts: Serve_Sheet_Opts
 	seen: u32
 	defer {
 		delete(old_file, alloc)
@@ -187,6 +176,7 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 		delete(new_from_str, alloc)
 		for p in ignore_paths { delete(p, alloc) }
 		delete(ignore_paths)
+		serve_sheet_opts_destroy(&sheet_opts, alloc)
 	}
 
 	for {
@@ -214,6 +204,10 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 		case "dups":             bit = 1 << 14
 		case "budget":           bit = 1 << 15
 		case:
+			if sm, sok := serve_try_parse_sheet_field(&sheet_opts, doc, k, cv, w, id_raw, alloc); sm {
+				if !sok { return }
+				continue
+			}
 			msg := fmt.aprintf("unknown field %q", k, allocator = alloc)
 			defer delete(msg, alloc)
 			serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
@@ -323,53 +317,26 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 		serve_write_error(w, id_raw, "INVALID_REQUEST", `"facts" cannot be combined with "emit_patch" or "emit_merge_patch"`, alloc = alloc)
 		return
 	}
+	if (emit_patch || emit_merge_patch) && arrays_mode != .Sequence {
+		serve_write_error(w, id_raw, "INVALID_REQUEST", `"arrays" mode "set" or "position" cannot be combined with "emit_patch" or "emit_merge_patch"`, alloc = alloc)
+		return
+	}
 
 	eff_budget, bok := serve_resolve_budget(srv, doc, has_budget, budget_node, w, id_raw, alloc)
 	if !bok { return }
 
-	def_spec := engine.spec_of_id(.Json)
-	if has_from {
-		sp, _, ok := parse_format(from_str)
-		if !ok {
-			msg := fmt.aprintf("unsupported input format %q", from_str, allocator = alloc)
-			defer delete(msg, alloc)
-			serve_write_error(w, id_raw, "UNSUPPORTED_FORMAT", msg, alloc = alloc)
-			return
-		}
-		def_spec = sp
-	}
-	old_spec := def_spec
-	if has_old_from {
-		sp, _, ok := parse_format(old_from_str)
-		if !ok {
-			msg := fmt.aprintf("unsupported old_from format %q", old_from_str, allocator = alloc)
-			defer delete(msg, alloc)
-			serve_write_error(w, id_raw, "UNSUPPORTED_FORMAT", msg, alloc = alloc)
-			return
-		}
-		old_spec = sp
-	} else if !has_from {
-		old_spec, _ = serve_infer_from_file(has_old_file, old_file, false, old_spec, .Single)
-	}
-	new_spec := def_spec
-	if has_new_from {
-		sp, _, ok := parse_format(new_from_str)
-		if !ok {
-			msg := fmt.aprintf("unsupported new_from format %q", new_from_str, allocator = alloc)
-			defer delete(msg, alloc)
-			serve_write_error(w, id_raw, "UNSUPPORTED_FORMAT", msg, alloc = alloc)
-			return
-		}
-		new_spec = sp
-	} else if !has_from {
-		new_spec, _ = serve_infer_from_file(has_new_file, new_file, false, new_spec, .Single)
-	}
+	def_spec, _, def_ok := serve_resolve_from_spec(has_from, from_str, false, "", true, "diff", w, id_raw, alloc)
+	if !def_ok { return }
+	old_spec, _, old_ok := serve_resolve_from_spec(has_old_from, old_from_str, has_old_file && !has_from, old_file, true, "diff", w, id_raw, alloc, def_spec, "old_from")
+	if !old_ok { return }
+	new_spec, _, new_ok := serve_resolve_from_spec(has_new_from, new_from_str, has_new_file && !has_from, new_file, true, "diff", w, id_raw, alloc, def_spec, "new_from")
+	if !new_ok { return }
 
 	bguard: Locked_Allocator
 	balloc := locked_allocator_of(&bguard, alloc, eff_budget.memory)
 	defer locked_allocator_destroy(&bguard)
 
-	old_raw, oc, om := resolve_input_data(srv, doc, has_old, old_node, has_old_file, old_file, has_from || has_old_from, old_spec, false, eff_budget, balloc, alloc)
+	old_raw, oc, om := resolve_input_data(srv, doc, has_old, old_node, has_old_file, old_file, has_from || has_old_from, old_spec, false, eff_budget, balloc, alloc, "old", "old_file")
 	if oc != "" {
 		defer delete(om, alloc)
 		serve_write_error(w, id_raw, oc, om, alloc = alloc)
@@ -377,7 +344,7 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 	}
 	defer delete(old_raw, balloc)
 
-	new_raw, nc, nm := resolve_input_data(srv, doc, has_new, new_node, has_new_file, new_file, has_from || has_new_from, new_spec, false, eff_budget, balloc, alloc)
+	new_raw, nc, nm := resolve_input_data(srv, doc, has_new, new_node, has_new_file, new_file, has_from || has_new_from, new_spec, false, eff_budget, balloc, alloc, "new", "new_file")
 	if nc != "" {
 		defer delete(nm, alloc)
 		serve_write_error(w, id_raw, nc, nm, alloc = alloc)
@@ -385,33 +352,45 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 	}
 	defer delete(new_raw, balloc)
 
-	ro := tape.Options{budget = eff_budget, dups = dups}
-	if eff_budget.memory > 0 { ro.scratch = balloc }
-
-	da, berr_a := engine.build(old_raw, old_spec, ro, balloc)
-	if berr_a != nil {
-		if sync.atomic_load(&bguard.exceeded) != 0 {
-			serve_write_error(w, id_raw, "BUDGET_EXCEEDED", "memory budget exceeded", alloc = alloc)
+	ro_a := tape.Options{budget = eff_budget, dups = dups}
+	if eff_budget.memory > 0 { ro_a.scratch = balloc }
+	ro_b := ro_a
+	ea, has_ea := engine.entry_of_spec(old_spec)
+	eb, has_eb := engine.entry_of_spec(new_spec)
+	a_sheet := has_ea && ea.family == .Sheet
+	b_sheet := has_eb && eb.family == .Sheet
+	if sheet_opts.any_set {
+		if sheet_opts.sel_cnt > 1 {
+			serve_write_error(w, id_raw, "INVALID_REQUEST", `"sheet", "table", "range", "defined_name", and "all_sheets" are mutually exclusive`, alloc = alloc)
 			return
 		}
-		tc, tm, tl, tcol := format_tape_err_for_serve(old_raw, berr_a, old_spec, alloc)
-		defer delete(tm, alloc)
-		serve_write_error(w, id_raw, tc, tm, tl, tcol, alloc)
-		return
+		if a_sheet { ro_a.format = sheet_opts.so }
+		if b_sheet { ro_b.format = sheet_opts.so }
+		if !a_sheet && !b_sheet {
+			a_tab := has_ea && ea.tabular
+			b_tab := has_eb && eb.tabular
+			if sheet_opts.has_no_header && !sheet_opts.has_sheet_only && (a_tab || b_tab) {
+				if a_tab { ro_a.format = tape.Dsv_Options{no_header = sheet_opts.so.no_header} }
+				if b_tab { ro_b.format = tape.Dsv_Options{no_header = sheet_opts.so.no_header} }
+			} else {
+				serve_write_error(w, id_raw, "INVALID_REQUEST", "spreadsheet options apply only to XLSX/ODS input", alloc = alloc)
+				return
+			}
+		}
 	}
+	if a_sheet && b_sheet && sheet_opts.so.sheet == "" && !sheet_opts.so.all_sheets {
+		so := sheet_opts.so
+		so.all_sheets = true
+		ro_a.format = so
+		ro_b.format = so
+	}
+
+	da, dok_a := serve_build_doc(old_raw, old_spec, ro_a, &bguard, w, id_raw, balloc, alloc)
+	if !dok_a { return }
 	defer tape.destroy_document(&da)
 
-	db, berr_b := engine.build(new_raw, new_spec, ro, balloc)
-	if berr_b != nil {
-		if sync.atomic_load(&bguard.exceeded) != 0 {
-			serve_write_error(w, id_raw, "BUDGET_EXCEEDED", "memory budget exceeded", alloc = alloc)
-			return
-		}
-		tc, tm, tl, tcol := format_tape_err_for_serve(new_raw, berr_b, new_spec, alloc)
-		defer delete(tm, alloc)
-		serve_write_error(w, id_raw, tc, tm, tl, tcol, alloc)
-		return
-	}
+	db, dok_b := serve_build_doc(new_raw, new_spec, ro_b, &bguard, w, id_raw, balloc, alloc)
+	if !dok_b { return }
 	defer tape.destroy_document(&db)
 
 	dopts := engine.Diff_Options{
@@ -449,47 +428,25 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 	}
 
 	if emit_merge_patch {
-		h: query.Heap
-		query.heap_init(&h, balloc, memory_limit = eff_budget.memory, depth = int(eff_budget.depth))
-		defer query.heap_destroy(&h)
-		va, sa := query.document_value(&h, da, owned = false)
-		vb, sb_st := query.document_value(&h, db, owned = false)
-		if sa != .Ok || sb_st != .Ok {
-			query.release(&h, va)
-			query.release(&h, vb)
+		mp_bytes, eq, emsg, is_oom := build_merge_patch_bytes(da, db, eff_budget, {indent = 0}, balloc)
+		if is_oom || sync.atomic_load(&bguard.exceeded) != 0 {
+			delete(emsg, balloc)
+			delete(mp_bytes, balloc)
 			serve_write_error(w, id_raw, "BUDGET_EXCEEDED" if sync.atomic_load(&bguard.exceeded) != 0 else "INTERNAL_ERROR", "out of memory", alloc = alloc)
 			return
 		}
-		defer query.release(&h, va)
-		defer query.release(&h, vb)
-		mp, mps := query.diff_merge_patch(&h, va, vb)
-		if mps != .Ok {
-			qe := query.take_error(&h)
-			msg := qe.detail if qe.detail != "" else "cannot compute merge patch"
-			serve_write_error(w, id_raw, "RUNTIME_ERROR", msg, alloc = alloc)
-			query.destroy_error(&h, &qe)
-			return
-		}
-		defer query.release(&h, mp)
-		eq, eqs := query.equal(&h, va, vb)
-		if eqs != .Ok {
-			serve_write_error(w, id_raw, "RUNTIME_ERROR", "diff comparison failed", alloc = alloc)
-			return
-		}
-		buf := make([dynamic]u8, 0, 128, balloc)
-		defer delete(buf)
-		ok_w, emsg := write_value_as_format(&h, mp, engine.spec_of_id(.Json), {indent = 0}, &buf, {}, int(eff_budget.depth), balloc)
-		if !ok_w {
+		if emsg != "" {
 			defer delete(emsg, balloc)
 			serve_write_error(w, id_raw, "RUNTIME_ERROR", emsg, alloc = alloc)
 			return
 		}
-		sb := strings.builder_make(0, 96 + len(buf), alloc)
+		defer delete(mp_bytes, balloc)
+		sb := strings.builder_make(0, 96 + len(mp_bytes), alloc)
 		defer strings.builder_destroy(&sb)
 		strings.write_byte(&sb, '{')
 		serve_write_id_prefix(&sb, id_raw)
 		fmt.sbprintf(&sb, `"ok":true,"equal":%s,"merge_patch":`, "true" if eq else "false")
-		strings.write_bytes(&sb, buf[:])
+		strings.write_bytes(&sb, mp_bytes)
 		strings.write_string(&sb, "}\n")
 		_ = serve_writer_send(w, transmute([]u8)strings.to_string(sb))
 		return
@@ -529,22 +486,7 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 			if ow { delete(ot, balloc) }
 			if nw { delete(nt, balloc) }
 		}
-		strings.write_string(&items_sb, `{"path":`)
-		write_steps(&items_sb, c.path, true)
-		fmt.sbprintf(&items_sb, `,"op":"%s"`, DIFF_OP_NAMES[c.op])
-		if c.op == .Fact {
-			jname := FACT_JSON_NAMES[c.fact_kind]
-			fmt.sbprintf(&items_sb, `,"fact":"%s"`, jname if jname != "" else "fact")
-		}
-		if c.op != .Added {
-			strings.write_string(&items_sb, `,"old":`)
-			if c.op == .Fact { write_json_escaped_string(&items_sb, ot) } else { strings.write_string(&items_sb, ot if ot != "" else "null") }
-		}
-		if c.op != .Removed {
-			strings.write_string(&items_sb, `,"new":`)
-			if c.op == .Fact { write_json_escaped_string(&items_sb, nt) } else { strings.write_string(&items_sb, nt if nt != "" else "null") }
-		}
-		strings.write_byte(&items_sb, '}')
+		write_diff_change_json(&items_sb, &da, &db, c, ot, nt)
 	}
 
 	sb := strings.builder_make(0, 96 + strings.builder_len(items_sb), alloc)
@@ -670,24 +612,13 @@ handle_edit :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 	eff_budget, bok := serve_resolve_budget(srv, doc, has_budget, budget_node, w, id_raw, alloc)
 	if !bok { return }
 
-	from_spec := engine.spec_of_id(.Json)
-	if has_from {
-		sp, fr, ok := parse_format(from_str)
-		if !ok {
-			msg := fmt.aprintf("unsupported input format %q", from_str, allocator = alloc)
-			defer delete(msg, alloc)
-			serve_write_error(w, id_raw, "UNSUPPORTED_FORMAT", msg, alloc = alloc)
-			return
-		}
-		if fr != .Single {
-			msg := fmt.aprintf("framed input format %q is not supported for edit", from_str, allocator = alloc)
-			defer delete(msg, alloc)
-			serve_write_error(w, id_raw, "UNSUPPORTED_FORMAT", msg, alloc = alloc)
-			return
-		}
-		from_spec = sp
-	} else {
-		from_spec, _ = serve_infer_from_file(has_file, file_path, has_from, from_spec, .Single)
+	from_spec, from_fr, from_ok := serve_resolve_from_spec(has_from, from_str, has_file, file_path, true, "edit", w, id_raw, alloc)
+	if !from_ok { return }
+	if has_from && from_fr != .Single {
+		msg := fmt.aprintf("framed input format %q is not supported for edit", from_str, allocator = alloc)
+		defer delete(msg, alloc)
+		serve_write_error(w, id_raw, "UNSUPPORTED_FORMAT", msg, alloc = alloc)
+		return
 	}
 	fe, _ := engine.entry_of_spec(from_spec)
 	if fe.binary {
@@ -711,17 +642,14 @@ handle_edit :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 
 	ro := tape.Options{budget = eff_budget, dups = dups}
 	if eff_budget.memory > 0 { ro.scratch = balloc }
-	in_doc, berr := engine.build(raw_data, from_spec, ro, balloc)
-	if berr != nil {
-		if sync.atomic_load(&bguard.exceeded) != 0 {
-			serve_write_error(w, id_raw, "BUDGET_EXCEEDED", "memory budget exceeded", alloc = alloc)
-			return
-		}
-		tc, tm, tl, tcol := format_tape_err_for_serve(raw_data, berr, from_spec, alloc)
-		defer delete(tm, alloc)
-		serve_write_error(w, id_raw, tc, tm, tl, tcol, alloc)
-		return
-	}
+	in_doc, dok := serve_build_doc(raw_data, from_spec, ro, &bguard, w, id_raw, balloc, alloc)
+	if !dok { return }
+
+	patch_bytes: []u8
+	defer delete(patch_bytes, balloc)
+	pdoc: tape.Document
+	has_pdoc := false
+	defer if has_pdoc { tape.destroy_document(&pdoc) }
 
 	h: query.Heap
 	query.heap_init(&h, balloc, memory_limit = eff_budget.memory, depth = int(eff_budget.depth))
@@ -736,6 +664,9 @@ handle_edit :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 	defer query.release(&h, inp)
 	doc_inp, _ := query.overlay_base_root(inp)
 	defer query.release(&h, doc_inp)
+
+	pval := query.ABSENT
+	defer if pval.kind != .Absent { query.release(&h, pval) }
 
 	out_val := query.ABSENT
 	defer if out_val.kind != .Absent { query.release(&h, out_val) }
@@ -767,13 +698,20 @@ handle_edit :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 		}
 		defer serve_cache_entry_release(entry)
 
+		if plan_has_uri_aux(&entry.jq_prog.plan.contract) {
+			serve_write_error(w, id_raw, "FORBIDDEN_IO", "SQL file URI sources are not supported in stury serve", alloc = alloc)
+			return
+		}
 		if strings.contains(entry.opts_key, ":v=") {
 			serve_write_error(w, id_raw, "INVALID_REQUEST", "edit filter cannot reference unbound external variables", alloc = alloc)
 			return
 		}
 		cancel_ptr := req_cancel if req_cancel != nil else &srv.cancel
+		ehost: query.Embed_Host
+		jhooks: jq.Hooks
+		serve_jq_hooks_init(&ehost, &jhooks, nil)
 		jrun: jq.Run
-		jq.run_init(&jrun, entry.jq_prog.prog, &h, nil, nil, steps = int(min(eff_budget.steps, u64(max(int)))), cancel = cancel_ptr, keep_origins = true)
+		jq.run_init(&jrun, entry.jq_prog.prog, &h, nil, &jhooks, steps = int(min(eff_budget.steps, u64(max(int)))), cancel = cancel_ptr, keep_origins = true)
 		defer jq.run_destroy(&jrun)
 
 		Edit_Outs :: struct { vals: [dynamic]query.Value, oom: bool }
@@ -795,6 +733,10 @@ handle_edit :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 		}, rawptr(&eouts))
 		if eouts.oom || sync.atomic_load(&bguard.exceeded) != 0 {
 			serve_write_error(w, id_raw, "BUDGET_EXCEEDED", "memory budget exceeded", alloc = alloc)
+			return
+		}
+		if req_timed_out != nil && sync.atomic_load(req_timed_out) != 0 && end != .Done {
+			serve_write_error(w, id_raw, "TIMEOUT", "edit execution deadline exceeded", alloc = alloc)
 			return
 		}
 		if end == .Halted {
@@ -819,9 +761,9 @@ handle_edit :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 		out_val = eouts.vals[0]
 		_ = query.retain(out_val)
 	} else {
-		// Patch or merge_patch: accept inline JSON value or JSON-encoded string.
-		patch_bytes: []u8
-		if doc.nodes[patch_node].kind == .String {
+		// RFC 6902 patch accepts an inline JSON array or a JSON-encoded string;
+		// RFC 7396 merge_patch always encodes the JSON value directly (strings are valid replacement values).
+		if !has_merge_patch && doc.nodes[patch_node].kind == .String {
 			ps, pok := decode_node_str(doc, patch_node, balloc)
 			if !pok {
 				serve_write_error(w, id_raw, "INVALID_REQUEST", "failed to decode patch string", alloc = alloc)
@@ -836,23 +778,23 @@ handle_edit :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 			}
 			patch_bytes = pb
 		}
-		defer delete(patch_bytes, balloc)
 
-		pdoc, pberr := engine.build(patch_bytes, engine.spec_of_id(.Json), {budget = eff_budget}, balloc)
+		pberr: tape.Error
+		pdoc, pberr = engine.build(patch_bytes, engine.spec_of_id(.Json), {budget = eff_budget}, balloc)
 		if pberr != nil {
 			tc, tm, tl, tcol := format_tape_err_for_serve(patch_bytes, pberr, engine.spec_of_id(.Json), alloc)
 			defer delete(tm, alloc)
 			serve_write_error(w, id_raw, tc, tm, tl, tcol, alloc)
 			return
 		}
-		defer tape.destroy_document(&pdoc)
+		has_pdoc = true
 
-		pval, pvst := query.document_value(&h, pdoc, owned = false)
+		pvst: query.Status
+		pval, pvst = query.document_value(&h, pdoc, owned = false)
 		if pvst != .Ok {
 			serve_write_error(w, id_raw, "BUDGET_EXCEEDED" if sync.atomic_load(&bguard.exceeded) != 0 else "INTERNAL_ERROR", "out of memory", alloc = alloc)
 			return
 		}
-		defer query.release(&h, pval)
 
 		pst: query.Status
 		if has_merge_patch {

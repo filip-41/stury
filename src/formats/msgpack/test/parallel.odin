@@ -1,7 +1,6 @@
 package msgpack_tests
 
 import "core:math/rand"
-import "core:mem"
 import "core:mem/virtual"
 import "core:testing"
 import "stury:host"
@@ -21,15 +20,11 @@ memory_budget_builds_on_the_runner :: proc(t: ^testing.T) {
 		append(&items, 0x82, 0xa1, 'a', u8(k % 20), 0xa1, 'a', 0x01)
 		append(&items, 0xd6, 0xff, 0x00, 0x01, 0x02, 0x03)
 	}
-	for opts in ([]msgpack.Options{{budget = {memory = 1 << 20}}, {budget = {memory = 1 << 20}, dups = .First}, {budget = {memory = 1 << 20}, dups = .All}}) {
-		calls := 0
-		runner := testkit.counting_runner(3, &calls)
-		wide := opts
-		wide.runner = &runner
-		doc, err := msgpack.build(items[:], .Msgpack, wide)
-		defer msgpack.destroy(&doc)
-		testing.expectf(t, err == nil && calls > 0, "%v: %v, %d runner calls", opts.dups, err, calls)
-	}
+	testkit.parallel_expect_memory_budget_dispatches(t, msgpack.reads(.Msgpack), msgpack.as(.Msgpack), items[:], {
+		{budget = {memory = 1 << 20}},
+		{budget = {memory = 1 << 20}, dups = .First},
+		{budget = {memory = 1 << 20}, dups = .All},
+	})
 }
 
 @(private = "file")
@@ -58,30 +53,12 @@ builds_on_threads_agree :: proc(t: ^testing.T) {
 			append(&texts, src, testkit.mutate(src))
 		}
 	}
-	for text in texts {
-		for spec in msgpack.Spec {
-			for opts in THREAD_OPTIONS {
-				want, werr := msgpack.build(text, spec, opts)
-				defer msgpack.destroy(&want)
-				for threads in THREADS {
-					r := testkit.serial_runner(threads)
-					if !testkit.threads_agree_against(t, msgpack.reads(spec), msgpack.as(spec), text, opts, &r, want, werr, "text") {
-						return
-					}
-				}
-			}
-			for opts in MEMORY_OPTIONS {
-				free := opts
-				free.budget.memory = 0
-				want, werr := msgpack.build(text, spec, free)
-				defer msgpack.destroy(&want)
-				for threads in THREADS {
-					r := testkit.serial_runner(threads)
-					if !testkit.threads_fit_against(t, msgpack.reads(spec), msgpack.as(spec), text, opts, &r, want, werr, "memory") {
-						return
-					}
-				}
-			}
+	threads := THREADS
+	topts := THREAD_OPTIONS
+	mopts := MEMORY_OPTIONS
+	for spec in msgpack.Spec {
+		if !testkit.parallel_contract_suite(t, {msgpack.reads(spec), msgpack.as(spec), texts[:], threads[:], topts[:], mopts[:]}) {
+			return
 		}
 	}
 }
@@ -96,13 +73,8 @@ builds_on_long_texts_and_pools_agree :: proc(t: ^testing.T) {
 		src := long_text(kind, testkit.rounds(800))
 		defer delete(src)
 		for spec in msgpack.Spec {
-			want, werr := msgpack.build(src, spec)
-			defer msgpack.destroy(&want)
-			for threads in ([]int{2, 3, 5}) {
-				r := testkit.serial_runner(threads)
-				if !testkit.threads_agree_against(t, msgpack.reads(spec), msgpack.as(spec), src, {}, &r, want, werr, "long text") {
-					return
-				}
+			if ok, _, _ := testkit.parallel_threads_matrix(t, msgpack.reads(spec), msgpack.as(spec), src, {}, {2, 3, 5}, "long text"); !ok {
+				return
 			}
 		}
 	}
@@ -172,20 +144,7 @@ builds_on_long_texts_and_pools_agree :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(doc.nodes), int(count) + 1)
 
 	// Measure memory does not double by falling back when parallel plan succeeds.
-	track_one, track_par: mem.Tracking_Allocator
-	mem.tracking_allocator_init(&track_one, context.allocator)
-	defer mem.tracking_allocator_destroy(&track_one)
-	d1, e1 := msgpack.build(big[:], .Compact, {}, mem.tracking_allocator(&track_one))
-	msgpack.destroy(&d1)
-	testing.expect_value(t, e1, nil)
-
-	mem.tracking_allocator_init(&track_par, context.allocator)
-	defer mem.tracking_allocator_destroy(&track_par)
-	r := testkit.serial_runner(3)
-	dp, ep := msgpack.build(big[:], .Compact, {runner = &r}, mem.tracking_allocator(&track_par))
-	msgpack.destroy(&dp)
-	testing.expect_value(t, ep, nil)
-	testing.expect(t, track_par.total_memory_allocated > 0 && track_par.total_memory_allocated * 10 < track_one.total_memory_allocated * 18)
+	testkit.parallel_expect_no_fallback_alloc(t, msgpack.reads(.Compact), msgpack.as(.Compact), big[:], 3, 18, "msgpack")
 
 	// Single-pass parallel `validate` agrees with serial across valid, straddling-map, compact, depth-budget,
 	// tolerated invalid UTF-8, and fault-mutated >256 KiB payloads.

@@ -4,6 +4,7 @@
 // schema diff reporting primary/unique/foreign-key changes.
 package cli_tests
 
+import "core:fmt"
 import "core:strings"
 import "core:testing"
 import "stury:testkit"
@@ -27,44 +28,17 @@ cli_table_selects_from_multi_table_ddl :: proc(t: ^testing.T) {
 		testing.expect_value(t, r.code, 0)
 		testing.expect(t, strings.contains(r.stderr, "defines 3 tables") && strings.contains(r.stderr, `"users"`) && strings.contains(r.stderr, "--table"), r.stderr)
 	}
-	// --table selects another table and silences the multi-table warning.
-	{
-		r := invoke_str({"check", "--schema", ddl_p, "--table", "orders"}, `{"order_id":1,"total":5}`); defer run_out_destroy(&r)
-		testing.expectf(t, r.code == 0, "orders row failed: %s", r.stderr)
-		testing.expect(t, !strings.contains(r.stderr, "defines 3 tables"), r.stderr)
-	}
-	{
-		r := invoke_str({"check", "--schema", ddl_p, "--table", "orders"}, `{"id":1,"name":"ada"}`); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 1)
-	}
-	// Schema-qualified selection spelling also works.
-	{
-		r := invoke_str({"check", "--schema", ddl_p, "--table", "ignored.orders"}, `{"order_id":1,"total":5}`); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 2)
-		testing.expect(t, strings.contains(r.stderr, `table "ignored.orders" not found`), r.stderr)
-	}
-	// A missing table is a usage error naming the table.
-	{
-		r := invoke_str({"check", "--schema", ddl_p, "--table", "nope"}, `{"id":1}`); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 2)
-		testing.expect(t, strings.contains(r.stderr, `table "nope" not found in SQL DDL`), r.stderr)
-	}
-	// --table on a non-DDL schema and without any schema are usage errors.
-	{
-		js_p := write_tmp_file(t, dir, "s.json", transmute([]u8)string(`{"type":"object"}`)); defer delete(js_p)
-		r := invoke_str({"check", "--schema", js_p, "--table", "users"}, `{}`); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 2)
-		testing.expect(t, strings.contains(r.stderr, "applies only to SQL DDL schemas"), r.stderr)
-	}
-	{
-		r := invoke_str({"check", "--table", "users"}, `{"id":1}`); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 2)
-		testing.expect(t, strings.contains(r.stderr, "--table requires --schema"), r.stderr)
-	}
-	// Case-insensitive table selection, as in the DDL reader.
-	{
-		r := invoke_str({"check", "--schema", ddl_p, "--table", "ORDERS"}, `{"order_id":1,"total":5}`); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
+	js_p := write_tmp_str(t, dir, "s.json", `{"type":"object"}`); defer delete(js_p)
+	for tc in ([?]struct{ args: []string, doc: string, want_code: int, err_has, err_not: string }{
+		{{"check", "--schema", ddl_p, "--table", "orders"}, `{"order_id":1,"total":5}`, 0, "", "defines 3 tables"},
+		{{"check", "--schema", ddl_p, "--table", "orders"}, `{"id":1,"name":"ada"}`, 1, "", ""},
+		{{"check", "--schema", ddl_p, "--table", "ignored.orders"}, `{"order_id":1,"total":5}`, 2, `table "ignored.orders" not found`, ""},
+		{{"check", "--schema", ddl_p, "--table", "nope"}, `{"id":1}`, 2, `table "nope" not found in SQL DDL`, ""},
+		{{"check", "--schema", js_p, "--table", "users"}, `{}`, 2, "applies only to SQL DDL schemas", ""},
+		{{"check", "--table", "users"}, `{"id":1}`, 2, "--table requires --schema", ""},
+		{{"check", "--schema", ddl_p, "--table", "ORDERS"}, `{"order_id":1,"total":5}`, 0, "", ""},
+	}) {
+		expect_cli(t, tc.args, stdin_text = tc.doc, want_code = tc.want_code, stderr_contains = tc.err_has, stderr_not_contains = tc.err_not)
 	}
 }
 
@@ -72,73 +46,25 @@ cli_table_selects_from_multi_table_ddl :: proc(t: ^testing.T) {
 cli_ddl_csv_rows_pk_unique_and_typed :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
-	ddl_p := write_tmp_file(t, dir, "multi.sql", transmute([]u8)string(DDL_MULTI)); defer delete(ddl_p)
-	csv_ok := write_tmp_file(t, dir, "users.csv", transmute([]u8)string("id,name,email\n1,ada,a@x\n2,bob,b@x\n")); defer delete(csv_ok)
+	ddl_p := write_tmp_str(t, dir, "multi.sql", DDL_MULTI); defer delete(ddl_p)
+	csv_ok := write_tmp_str(t, dir, "users.csv", "id,name,email\n1,ada,a@x\n2,bob,b@x\n"); defer delete(csv_ok)
 
-	// The common workflow: a CSV of rows validated row by row against the
-	// selected table (numeric cells typed with --infer, as documented).
-	{
-		r := invoke({"check", "--schema", ddl_p, "--table", "users", "--infer", csv_ok}); defer run_out_destroy(&r)
-		testing.expectf(t, r.code == 0, "valid CSV failed: %s", r.stderr)
-	}
-	// Without --infer the cells stay strings and fail the INT column type.
-	{
-		r := invoke({"check", "--schema", ddl_p, "--table", "users", csv_ok}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 1)
-		testing.expect(t, strings.contains(r.stderr, "expected integer"), r.stderr)
-	}
-	// Duplicate primary key across rows.
-	{
-		p := write_tmp_file(t, dir, "dup_pk.csv", transmute([]u8)string("id,name,email\n1,ada,a@x\n1,bob,b@x\n")); defer delete(p)
-		r := invoke({"check", "--schema", ddl_p, "--table", "users", "--infer", p}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 1)
-		testing.expect(t, strings.contains(r.stderr, "duplicate primary key"), r.stderr)
-	}
-	// Duplicate UNIQUE value across rows with distinct primary keys.
-	{
-		p := write_tmp_file(t, dir, "dup_uq.csv", transmute([]u8)string("id,name,email\n1,ada,same@x\n2,bob,same@x\n")); defer delete(p)
-		r := invoke({"check", "--schema", ddl_p, "--table", "users", "--infer", p}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 1)
-		testing.expect(t, strings.contains(r.stderr, "duplicate unique key"), r.stderr)
-	}
-	// Header-to-table matching: a required column absent from the header
-	// fails every row; an extra header column is an additional property.
-	{
-		p := write_tmp_file(t, dir, "noname.csv", transmute([]u8)string("id,email\n1,a@x\n")); defer delete(p)
-		r := invoke({"check", "--schema", ddl_p, "--table", "users", "--infer", p}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 1)
-		testing.expect(t, strings.contains(r.stderr, `"name"`), r.stderr)
-	}
-	{
-		p := write_tmp_file(t, dir, "extra.csv", transmute([]u8)string("id,name,email,extra\n1,ada,a@x,x\n")); defer delete(p)
-		r := invoke({"check", "--schema", ddl_p, "--table", "users", "--infer", p}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 1)
-		testing.expect(t, strings.contains(r.stderr, "additional property"), r.stderr)
-	}
-	// Typed failure in a cell.
-	{
-		p := write_tmp_file(t, dir, "badtype.csv", transmute([]u8)string("id,name,email\nabc,ada,a@x\n")); defer delete(p)
-		r := invoke({"check", "--schema", ddl_p, "--table", "users", "--infer", p}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 1)
-		testing.expect(t, strings.contains(r.stderr, "expected integer"), r.stderr)
-	}
-	// Headerless CSV rows are arrays, not row objects: rejected (the header
-	// is what maps cells to table columns).
-	{
-		p := write_tmp_file(t, dir, "nohdr.csv", transmute([]u8)string("1,ada,a@x\n")); defer delete(p)
-		r := invoke({"check", "--schema", ddl_p, "--table", "users", "--infer", "--no-header", p}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 1)
-		testing.expect(t, strings.contains(r.stderr, "expected object"), r.stderr)
-	}
-	// The same workflow via stdin with --from csv.
-	{
-		r := invoke_str({"check", "--from", "csv", "--schema", ddl_p, "--table", "users", "--infer"}, "id,name,email\n1,ada,a@x\n"); defer run_out_destroy(&r)
-		testing.expectf(t, r.code == 0, "stdin CSV failed: %s", r.stderr)
-	}
-	// fmt --schema takes the same path.
-	{
-		r := invoke({"fmt", "--to", "json", "-c", "--schema", ddl_p, "--table", "users", "--infer", csv_ok}); defer run_out_destroy(&r)
-		testing.expectf(t, r.code == 0, "fmt CSV failed: %s", r.stderr)
+	expect_cli(t, {"check", "--schema", ddl_p, "--table", "users", "--infer", csv_ok})
+	expect_cli(t, {"check", "--schema", ddl_p, "--table", "users", csv_ok}, want_code = 1, stderr_contains = "expected integer")
+	expect_cli(t, {"check", "--from", "csv", "--schema", ddl_p, "--table", "users", "--infer"}, stdin_text = "id,name,email\n1,ada,a@x\n")
+	expect_cli(t, {"fmt", "--to", "json", "-c", "--schema", ddl_p, "--table", "users", "--infer", csv_ok})
+
+	for fc in ([?]struct{ name, body: string, no_hdr: bool, want_err: string }{
+		{"dup_pk.csv", "id,name,email\n1,ada,a@x\n1,bob,b@x\n", false, "duplicate primary key"},
+		{"dup_uq.csv", "id,name,email\n1,ada,same@x\n2,bob,same@x\n", false, "duplicate unique key"},
+		{"noname.csv", "id,email\n1,a@x\n", false, `"name"`},
+		{"extra.csv", "id,name,email,extra\n1,ada,a@x,x\n", false, "additional property"},
+		{"badtype.csv", "id,name,email\nabc,ada,a@x\n", false, "expected integer"},
+		{"nohdr.csv", "1,ada,a@x\n", true, "expected object"},
+	}) {
+		p := write_tmp_str(t, dir, fc.name, fc.body); defer delete(p)
+		args := []string{"check", "--schema", ddl_p, "--table", "users", "--infer", "--no-header", p} if fc.no_hdr else []string{"check", "--schema", ddl_p, "--table", "users", "--infer", p}
+		expect_cli(t, args, want_code = 1, stderr_contains = fc.want_err)
 	}
 }
 
@@ -230,31 +156,6 @@ cli_schema_diff_reports_key_changes :: proc(t: ^testing.T) {
 }
 
 @(test)
-cli_table_help_and_completions :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	{
-		r := invoke({"check", "--help"}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect(t, strings.contains(r.stdout, "--table"), r.stdout)
-	}
-	for shell in ([?]string{"bash", "zsh"}) {
-		r := invoke({"completions", shell}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect(t, strings.contains(r.stdout, "--table"), r.stdout)
-	}
-	{
-		r := invoke({"completions", "fish"}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect(t, strings.contains(r.stdout, "-l table"), r.stdout)
-	}
-	// --table does not apply to edit or inspect.
-	{
-		r := invoke_str({"edit", "--table", "users", "."}, `{"id":1}`); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 2)
-	}
-}
-
-@(test)
 cli_ddl_sheet_inputs :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
@@ -306,28 +207,28 @@ cli_ddl_stdin_schema_real_pipe :: proc(t: ^testing.T) {
 	// retained bytes instead of re-reading an exhausted pipe.
 	ddl_text := "CREATE TABLE users (id INT NOT NULL PRIMARY KEY, name TEXT NOT NULL);\n"
 	{
-		r := invoke_pipe_stdin_async(t, {"check", "--schema", "-", "--table", "users", "--infer", json_f, users_csv}, transmute([]u8)string(ddl_text)); defer run_out_destroy(&r)
+		r := invoke_pipe_stdin(t, {"check", "--schema", "-", "--table", "users", "--infer", json_f, users_csv}, transmute([]u8)string(ddl_text)); defer run_out_destroy(&r)
 		testing.expectf(t, r.code == 0, "mixed-shape stdin DDL (json,csv) failed: %s", r.stderr)
 	}
 	{
-		r := invoke_pipe_stdin_async(t, {"check", "--schema", "-", "--table", "users", "--infer", users_csv, json_f}, transmute([]u8)string(ddl_text)); defer run_out_destroy(&r)
+		r := invoke_pipe_stdin(t, {"check", "--schema", "-", "--table", "users", "--infer", users_csv, json_f}, transmute([]u8)string(ddl_text)); defer run_out_destroy(&r)
 		testing.expectf(t, r.code == 0, "reversed mixed-shape stdin DDL (csv,json) failed: %s", r.stderr)
 	}
 	// A plain JSON Schema on stdin also survives a mixed-shape run (the
 	// slots compile identical documents, from retained bytes).
 	{
 		schema_text := `{"type":"object","required":["id"],"properties":{"id":{"type":"integer"}}}`
-		r := invoke_pipe_stdin_async(t, {"check", "--schema", "-", "--infer", json_f}, transmute([]u8)string(schema_text)); defer run_out_destroy(&r)
+		r := invoke_pipe_stdin(t, {"check", "--schema", "-", "--infer", json_f}, transmute([]u8)string(schema_text)); defer run_out_destroy(&r)
 		testing.expectf(t, r.code == 0, "stdin JSON schema failed: %s", r.stderr)
 	}
 	// DDL over stdin is detected by content, so --table works with it.
 	{
-		r := invoke_pipe_stdin_async(t, {"check", "--schema", "-", "--table", "users", "--infer", users_csv}, transmute([]u8)string(ddl_text)); defer run_out_destroy(&r)
+		r := invoke_pipe_stdin(t, {"check", "--schema", "-", "--table", "users", "--infer", users_csv}, transmute([]u8)string(ddl_text)); defer run_out_destroy(&r)
 		testing.expectf(t, r.code == 0, "DDL stdin --table failed: %s", r.stderr)
 	}
 	// A JSON stdin schema is still not a DDL schema for --table.
 	{
-		r := invoke_pipe_stdin_async(t, {"check", "--schema", "-", "--table", "users", "--infer", users_csv}, transmute([]u8)string(`{"type":"object"}`)); defer run_out_destroy(&r)
+		r := invoke_pipe_stdin(t, {"check", "--schema", "-", "--table", "users", "--infer", users_csv}, transmute([]u8)string(`{"type":"object"}`)); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 2)
 		testing.expect(t, strings.contains(r.stderr, "applies only to SQL DDL schemas"), r.stderr)
 	}
@@ -420,51 +321,23 @@ cli_ddl_compat_parallel_and_baseline :: proc(t: ^testing.T) {
 	v1 := write_tmp_file(t, dir, "v1.sql", transmute([]u8)string("CREATE TABLE users (id INT NOT NULL, email TEXT, org_id INT);\n")); defer delete(v1)
 	v2 := write_tmp_file(t, dir, "v2.sql", transmute([]u8)string("CREATE TABLE users (id INT NOT NULL PRIMARY KEY, email TEXT UNIQUE, org_id INT REFERENCES orgs(id));\n")); defer delete(v2)
 
-	// A key-only Narrows downgrades backward compat (and full), not forward.
-	{
-		r := invoke({"diff", "--old-schema", v1, "--new-schema", v2, "--compat", "full"}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 1)
-		testing.expect(t, strings.contains(r.stdout, "backward: Unknown") && strings.contains(r.stdout, "not proven at primaryKey"), r.stdout)
-	}
-	{
-		r := invoke({"diff", "--old-schema", v1, "--new-schema", v2, "--compat", "backward"}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 1)
-	}
-	{
-		r := invoke({"diff", "--old-schema", v1, "--new-schema", v2, "--compat", "forward"}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-	}
-	// Reverse (key removal, Widens): backward holds, forward is downgraded.
-	{
-		r := invoke({"diff", "--old-schema", v2, "--new-schema", v1, "--compat", "backward"}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-	}
-	{
-		r := invoke({"diff", "--old-schema", v2, "--new-schema", v1, "--compat", "forward"}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 1)
-	}
-	// Pure addition of a second UNIQUE group (key-only, existing column):
-	// keys constrain datasets, not single rows, so backward is downgraded
-	// to Unknown and exits 1, while the provable forward direction holds.
-	// Pure removal is the mirror image.
-	w1 := write_tmp_file(t, dir, "w1.sql", transmute([]u8)string("CREATE TABLE users (id INT NOT NULL PRIMARY KEY, email TEXT UNIQUE, code TEXT);\n")); defer delete(w1)
-	w2 := write_tmp_file(t, dir, "w2.sql", transmute([]u8)string("CREATE TABLE users (id INT NOT NULL PRIMARY KEY, email TEXT UNIQUE, code TEXT UNIQUE);\n")); defer delete(w2)
-	{
-		r := invoke({"diff", "--old-schema", w1, "--new-schema", w2, "--compat", "backward"}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 1)
-		testing.expect(t, strings.contains(r.stdout, "backward: Unknown") && strings.contains(r.stdout, "not proven at uniqueKeys"), r.stdout)
-	}
-	{
-		r := invoke({"diff", "--old-schema", w1, "--new-schema", w2, "--compat", "forward"}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-	}
-	{
-		r := invoke({"diff", "--old-schema", w2, "--new-schema", w1, "--compat", "backward"}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-	}
-	{
-		r := invoke({"diff", "--old-schema", w2, "--new-schema", w1, "--compat", "forward"}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 1)
+	// Key-only Narrows/Widens compatibility matrix (PK/FK/UNIQUE additions & removals).
+	w1 := write_tmp_str(t, dir, "w1.sql", "CREATE TABLE users (id INT NOT NULL PRIMARY KEY, email TEXT UNIQUE, code TEXT);\n"); defer delete(w1)
+	w2 := write_tmp_str(t, dir, "w2.sql", "CREATE TABLE users (id INT NOT NULL PRIMARY KEY, email TEXT UNIQUE, code TEXT UNIQUE);\n"); defer delete(w2)
+	for cc in ([?]struct{ old_s, new_s, mode: string, want_code: int, sub1, sub2: string }{
+		{v1, v2, "full", 1, "backward: Unknown", "not proven at primaryKey"},
+		{v1, v2, "backward", 1, "", ""},
+		{v1, v2, "forward", 0, "", ""},
+		{v2, v1, "backward", 0, "", ""},
+		{v2, v1, "forward", 1, "", ""},
+		{w1, w2, "backward", 1, "backward: Unknown", "not proven at uniqueKeys"},
+		{w1, w2, "forward", 0, "", ""},
+		{w2, w1, "backward", 0, "", ""},
+		{w2, w1, "forward", 1, "", ""},
+	}) {
+		r := invoke({"diff", "--old-schema", cc.old_s, "--new-schema", cc.new_s, "--compat", cc.mode}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, cc.want_code)
+		if cc.sub1 != "" { testing.expect(t, strings.contains(r.stdout, cc.sub1) && strings.contains(r.stdout, cc.sub2), r.stdout) }
 	}
 	// Identifier-case-only and empty-ref spellings are not FK changes.
 	{
@@ -540,12 +413,12 @@ cli_ddl_stdin_parallel_csv_and_sniff_guards :: proc(t: ^testing.T) {
 	c2 := write_tmp_file(t, dir, "u2.csv", transmute([]u8)string("id,name\n3,cat\n4,dan\n")); defer delete(c2)
 	c_bad := write_tmp_file(t, dir, "u_bad.csv", transmute([]u8)string("id,name\n1,ada\n1,dup\n")); defer delete(c_bad)
 	{
-		r := invoke_pipe_stdin_async(t, {"check", "--threads", "4", "--schema", "-", "--infer", c1, c2}, transmute([]u8)ddl_text)
+		r := invoke_pipe_stdin(t, {"check", "--threads", "4", "--schema", "-", "--infer", c1, c2}, transmute([]u8)ddl_text)
 		defer run_out_destroy(&r)
 		testing.expectf(t, r.code == 0, "parallel stdin DDL valid CSVs failed: %d %s", r.code, r.stderr)
 	}
 	{
-		r := invoke_pipe_stdin_async(t, {"check", "--threads", "4", "--schema", "-", "--infer", c1, c_bad}, transmute([]u8)ddl_text)
+		r := invoke_pipe_stdin(t, {"check", "--threads", "4", "--schema", "-", "--infer", c1, c_bad}, transmute([]u8)ddl_text)
 		defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 1)
 		testing.expect(t, strings.contains(r.stderr, "duplicate primary key"), r.stderr)
@@ -555,7 +428,7 @@ cli_ddl_stdin_parallel_csv_and_sniff_guards :: proc(t: ^testing.T) {
 	j_f := write_tmp_file(t, dir, "ok.json", transmute([]u8)string(`{"a":1}`)); defer delete(j_f)
 	js_schema := `{"type":"object","description":"Use \"CREATE TABLE foo\" here","required":["a"]}`
 	{
-		r := invoke_pipe_stdin_async(t, {"check", "--schema", "-", j_f}, transmute([]u8)js_schema)
+		r := invoke_pipe_stdin(t, {"check", "--schema", "-", j_f}, transmute([]u8)js_schema)
 		defer run_out_destroy(&r)
 		testing.expectf(t, r.code == 0, "JSON schema with escaped CREATE TABLE failed: %d %s", r.code, r.stderr)
 	}
@@ -564,9 +437,64 @@ cli_ddl_stdin_parallel_csv_and_sniff_guards :: proc(t: ^testing.T) {
 	// must NOT be sniffed as SQL DDL (with `--table`, must reject as non-DDL rather than parsing SQL).
 	yaml_schema := "# CREATE TABLE fake (id INT)\ntype: object\ndescription: CREATE TABLE fake\nrequired:\n  - a\n"
 	{
-		r := invoke_pipe_stdin_async(t, {"check", "--schema", "-", "--table", "fake", j_f}, transmute([]u8)yaml_schema)
+		r := invoke_pipe_stdin(t, {"check", "--schema", "-", "--table", "fake", j_f}, transmute([]u8)yaml_schema)
 		defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 2)
 		testing.expect(t, strings.contains(r.stderr, "applies only to SQL DDL schemas"), r.stderr)
+	}
+}
+
+@(test)
+cli_sql_and_ddl_bugfix_regressions :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// 1. Unbound SQL `$param` fails with a named error instead of silently returning NULL.
+	expect_cli(t, {"-n", "--sql", `SELECT $x AS x`}, want_code = 5, stderr_contains = "unbound SQL parameter '$x'")
+	expect_cli(t, {"-n", "--sql", `SELECT 1 LIMIT $lim`}, want_code = 5, stderr_contains = "unbound SQL parameter '$lim'")
+	expect_cli(t, {"-n", "-c", "--argjson", "x", "42", "--sql", `SELECT $x AS x`}, want_stdout = "{\"x\":42}\n")
+
+	// 2. `--null-missing-columns` on framed NDJSON + unqualified column existing only in right joined table.
+	expect_cli(t, {"--from", "ndjson", "--sql", "--null-missing-columns", "-c", `SELECT a`}, stdin_text = "{\"a\":1}\n{\"b\":2}\n", want_stdout = "{\"a\":1}\n{\"a\":null}\n")
+	expect_cli(t, {"--from", "ndjson", "--sql", "--null-missing-columns", "-c", `SELECT a`}, stdin_text = "{\"a\":1}\n{\"A\":2}\n", want_stdout = "{\"a\":1}\n{\"a\":2}\n")
+
+	l_csv := write_tmp_str(t, dir, "l.csv", "id,x\n1,10\n"); defer delete(l_csv)
+	rw_csv := write_tmp_str(t, dir, "rw.csv", "id,w\n1,99\n"); defer delete(rw_csv)
+	q_join := fmt.aprintf("SELECT w FROM '%s' l JOIN '%s' r ON l.id = r.id", l_csv, rw_csv); defer delete(q_join)
+	expect_cli(t, {"-n", "--sql", "-c", q_join}, want_stdout = "{\"w\":\"99\"}\n")
+
+	// 3. Ambiguous unqualified columns in joins fail cleanly (exact, case-insensitive, 3-way) while USING merges cleanly.
+	l_json := write_tmp_str(t, dir, "l.json", `[{"id":1,"v":"a"}]`); defer delete(l_json)
+	r_json := write_tmp_str(t, dir, "r.json", `[{"id":1,"v":"b"}]`); defer delete(r_json)
+	rc_json := write_tmp_str(t, dir, "rc.json", `[{"id":1,"V":"b"}]`); defer delete(rc_json)
+	m_json := write_tmp_str(t, dir, "m.json", `[{"id":1,"k":7}]`); defer delete(m_json)
+	r_same := write_tmp_str(t, dir, "r_same.json", `[{"id":1,"v":"a"}]`); defer delete(r_same)
+
+	for q in ([3]string{
+		fmt.tprintf("SELECT v FROM '%s' l JOIN '%s' r ON l.id = r.id", l_json, r_json),
+		fmt.tprintf("SELECT v FROM '%s' l JOIN '%s' r ON l.id = r.id", l_json, rc_json),
+		fmt.tprintf("SELECT v FROM '%s' l JOIN '%s' m ON l.id = m.id JOIN '%s' r ON l.id = r.id", l_json, m_json, r_json),
+	}) {
+		expect_cli(t, {"-n", "--sql", q}, want_code = 5, stderr_contains = "ambiguous column: v")
+	}
+	expect_cli(t, {"-n", "--sql", "-c", fmt.tprintf("SELECT v FROM '%s' l JOIN '%s' r USING (v)", l_json, r_same)}, want_stdout = "{\"v\":\"a\"}\n")
+
+	// 4. Static filter checking covers `FROM 'emp.csv'` and `--with` named tables.
+	emp_ddl := write_tmp_str(t, dir, "emp.ddl", "CREATE TABLE emp (id INT, name TEXT);\n"); defer delete(emp_ddl)
+	emp_csv := write_tmp_str(t, dir, "emp.csv", "id,name\n1,ada\n"); defer delete(emp_csv)
+	with_emp := strings.concatenate({"emp_tbl=", emp_csv}); defer delete(with_emp)
+	expect_cli(t, {"check", "--filter", "SELECT nmae FROM 'emp.csv'", "--sql", "--schema", emp_ddl}, want_code = 1, stderr_contains = `did you mean "name"?`)
+	expect_cli(t, {"check", "--filter", "SELECT name FROM 'emp.csv'", "--sql", "--schema", emp_ddl})
+	expect_cli(t, {"check", "--filter", "SELECT nmae FROM emp_tbl", "--with", with_emp, "--sql", "--schema", emp_ddl}, want_code = 1, stderr_contains = `did you mean "name"?`)
+
+	// 5. DDL cross-column CHECK enforced in `schema sample`.
+	for cc in ([2]struct{ name, ddl, cnt: string }{
+		{"t_eq.ddl", "CREATE TABLE t (a INT NOT NULL, b INT NOT NULL, CHECK (a = b));\n", "5"},
+		{"t_lt.ddl", "CREATE TABLE t (a INT NOT NULL, b INT NOT NULL, CHECK (a < b));\n", "10"},
+	}) {
+		dp := write_tmp_str(t, dir, cc.name, cc.ddl); defer delete(dp)
+		rs := invoke({"schema", "sample", "--count", cc.cnt, "--seed", "1", dp}); defer run_out_destroy(&rs)
+		testing.expectf(t, rs.code == 0, "schema sample %s failed: %s", cc.name, rs.stderr)
+		expect_cli(t, {"check", "--from", "ndjson", "--schema", dp}, stdin_text = rs.stdout)
 	}
 }

@@ -5,6 +5,7 @@ package xml
 import "base:intrinsics"
 import "core:simd"
 import "stury:lib/base/kernel"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
@@ -239,7 +240,7 @@ put_text :: proc(s: ^Writing, at: tape.Node_Index) -> bool {
 		}
 		c := b[clean]
 		if c == 0xef {
-			if non_char(raw_data(b[clean:]), intrinsics.ptr_offset(raw_data(b), len(b))) {
+			if spell.xml_non_char(raw_data(b[clean:]), intrinsics.ptr_offset(raw_data(b), len(b))) {
 				return false
 			}
 			write.put_byte(out, c)

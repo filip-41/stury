@@ -7,7 +7,6 @@ import "base:runtime"
 import "core:bytes"
 import "core:io"
 import "core:math"
-import "core:mem"
 import "core:testing"
 import "core:time"
 import "stury:lib/core/tape"
@@ -178,70 +177,34 @@ toml_model_diagnostics_errors_and_oom :: proc(t: ^testing.T) {
 	out_b: Simple
 	testing.expect(t, toml.load(&m, nested_src, &out_b, .Toml_1_1, nil, {budget = {steps = 1}}) != nil)
 
-	// Checked dump refusal, non-finite float, invalid args, failing sink, nil/zero allocators.
+	// Checked dump refusal, non-finite float, invalid args, failing sink, nil/zero allocators, and OOM sweeps.
 	bad_v := Simple{name = "x"}
-	chk_sink: model.Sink
-	defer model.destroy(&chk_sink)
-	_, cerr_chk := toml.dump(&m, &bad_v, .Toml_1_1, {check = true}, {}, &chk_sink)
-	me_chk, is_me_chk := cerr_chk.(model.Model_Error)
-	testing.expectf(t, is_me_chk && me_chk.kind == .Check_Failed && len(chk_sink.entries) > 0, "check dump: %v", cerr_chk)
-
 	nan_v := Simple{name = "abc", flt = math.nan_f64()}
-	_, nerr := toml.dump(&m, &nan_v)
-	me_nan, is_me_nan := nerr.(model.Model_Error)
-	testing.expectf(t, is_me_nan && me_nan.kind == .Non_Finite, "nan dump: %v", nerr)
-
 	ok_v := Simple{name = "alice", age = 30, tags = []string{"a", "b"}}
-	testing.expect(t, toml.load((^model.Model(Simple))(nil), nested_src, &out_b) != nil)
-	testing.expect(t, toml.load(&m, nested_src, (^Simple)(nil)) != nil)
-	testing.expect(t, toml.load(&m, nested_src, &out_b, toml.Spec(99)) != nil)
-
-	_, d1 := toml.dump((^model.Model(Simple))(nil), &ok_v)
-	testing.expect(t, d1 != nil)
-	_, d2 := toml.dump(&m, (^Simple)(nil))
-	testing.expect(t, d2 != nil)
-	_, d3 := toml.dump(&m, &ok_v, toml.Spec(99))
-	testing.expect(t, d3 != nil)
-	_, d4 := toml.dump(&m, &ok_v, .Toml_1_1, {}, {framing = .Lines})
-	testing.expect(t, d4 != nil)
-	_, d5 := toml.dump(&m, &ok_v, .Toml_1_1, {}, {format = tape.Dsv_Options{}})
-	testing.expect(t, d5 != nil)
-
-	testing.expect(t, toml.dump_to({}, &m, &ok_v) != nil)
-	testing.expect(t, toml.dump_to(testkit.eof_sink(), &m, &ok_v) != nil)
-
-	for bad_alloc in ([?]runtime.Allocator{mem.nil_allocator(), {}}) {
-		_, aerr := toml.dump(&m, &ok_v, .Toml_1_1, {}, {}, nil, bad_alloc)
-		_, is_oom := aerr.(runtime.Allocator_Error)
-		testing.expectf(t, is_oom, "nil/zero alloc: %v", aerr)
-	}
-
-	// OOM sweep on `toml.load` and `toml.dump`.
-	dumped_ok, dok_err := toml.dump(&m, &ok_v)
-	testing.expect_value(t, dok_err, nil)
-	defer delete(dumped_ok)
-
-	Sweep_Load :: struct { m: ^model.Model(Simple), src: []u8 }
-	swl := testkit.sweep_failures(proc(data: rawptr, a: runtime.Allocator) {
-		s := (^Sweep_Load)(data)
-		dst: Simple
-		if err := toml.load(s.m, s.src, &dst, .Toml_1_1, nil, {}, a); err == nil {
-			model.free_value(&dst, type_info_of(Simple), a)
-		} else {
-			model.error_destroy(err, a)
-		}
-	}, &Sweep_Load{&m, dumped_ok})
-	testing.expectf(t, swl.bad == 0 && swl.refused >= 1, "toml.load OOM sweep: %v", swl)
-
-	Sweep_Dump :: struct { m: ^model.Model(Simple), v: ^Simple }
-	swd := testkit.sweep_failures(proc(data: rawptr, a: runtime.Allocator) {
-		s := (^Sweep_Dump)(data)
-		out_b, err := toml.dump(s.m, s.v, .Toml_1_1, {}, {}, nil, a)
-		if err == nil {
-			delete(out_b, a)
-		} else {
-			model.error_destroy(err, a)
-		}
-	}, &Sweep_Dump{&m, &ok_v})
-	testing.expectf(t, swd.bad == 0 && swd.refused >= 1, "toml.dump OOM sweep: %v", swd)
+	testkit.model_expect_load_dump_errors_and_oom(t, testkit.Model_Error_Suite(Simple){
+		name          = "toml",
+		m             = &m,
+		ok_val        = &ok_v,
+		bad_check_val = &bad_v,
+		nan_val       = &nan_v,
+		sample_src    = nested_src,
+		bad_wopts     = {{framing = .Lines}, {format = tape.Dsv_Options{}}},
+		load_fn       = proc(m: ^model.Model(Simple), src: []u8, dst: ^Simple, a: runtime.Allocator) -> model.Error {
+			return toml.load(m, src, dst, .Toml_1_1, nil, {}, a)
+		},
+		dump_fn = proc(m: ^model.Model(Simple), v: ^Simple, opts: model.Dump_Opts, wopts: write.Options, sink: ^model.Sink, a: runtime.Allocator) -> ([]u8, model.Error) {
+			return toml.dump(m, v, .Toml_1_1, opts, wopts, sink, a)
+		},
+		dump_to_fn = proc(w: io.Writer, m: ^model.Model(Simple), v: ^Simple, wopts: write.Options) -> model.Error {
+			return toml.dump_to(w, m, v, .Toml_1_1, {}, wopts)
+		},
+		bad_spec_check = proc(t: ^testing.T, m: ^model.Model(Simple), src: []u8, ok_val: ^Simple, loc: runtime.Source_Code_Location) {
+			out: Simple
+			testing.expect(t, toml.load(m, src, &out, toml.Spec(99)) != nil, loc = loc)
+			_, d3 := toml.dump(m, ok_val, toml.Spec(99))
+			testing.expect(t, d3 != nil, loc = loc)
+		},
+		sweep_load = true,
+		sweep_dump = true,
+	})
 }

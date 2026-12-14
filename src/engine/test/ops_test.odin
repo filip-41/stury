@@ -5,10 +5,14 @@ import "core:math"
 import "core:mem"
 import "core:strings"
 import "core:testing"
+import "stury:formats/arrow"
 import "stury:formats/cbor"
+import "stury:formats/dotenv"
 import "stury:formats/dsv"
 import "stury:engine"
+import "stury:formats/hcl"
 import "stury:formats/html"
+import "stury:formats/ini"
 import "stury:lang/jq"
 import "stury:formats/json"
 import "stury:lib/core/tape"
@@ -19,6 +23,8 @@ import "stury:lib/query"
 import "stury:lib/schema/check"
 import "stury:lib/schema/schema"
 import "stury:formats/msgpack"
+import "stury:formats/parquet"
+import "stury:formats/sheet"
 import "stury:testkit"
 import "stury:formats/toml"
 import "stury:formats/xml"
@@ -258,48 +264,47 @@ ops_check_schema_and_document :: proc(t: ^testing.T) {
 	bad_json := transmute([]u8)string(`{"name":"","count":0}`)
 	valid_toml := transmute([]u8)string("name = \"ada\"\ncount = 3\n")
 	valid_cbor := []u8{0xA2, 0x64, 'n', 'a', 'm', 'e', 0x63, 'a', 'd', 'a', 0x65, 'c', 'o', 'u', 'n', 't', 0x03}
+	valid_yaml := transmute([]u8)string("name: ada\ncount: 3\n")
+	valid_mp, _, mp_ferr := engine.format(valid_json, json.Spec.Json, msgpack.Spec.Compact)
+	testing.expect_value(t, mp_ferr, engine.Format_Error(nil))
+	defer delete(valid_mp)
 
-	rj := engine.check_schema(valid_json, json.Spec.Json, &sc.plan)
-	defer check.result_destroy(&rj)
-	testing.expect(t, rj.valid)
-
-	rt := engine.check_schema(valid_toml, toml.Spec.Toml_1_0, &sc.plan)
-	defer check.result_destroy(&rt)
-	testing.expect(t, rt.valid)
-
-	rc := engine.check_schema(valid_cbor, cbor.Spec.Cbor, &sc.plan)
-	defer check.result_destroy(&rc)
-	testing.expect(t, rc.valid)
+	Check_Case :: struct { data: []u8, spec: engine.Spec, yaml_opts: tape.Yaml_Options, want: bool }
+	for tc in ([?]Check_Case{
+		{valid_json, json.Spec.Json, {}, true},
+		{valid_toml, toml.Spec.Toml_1_0, {}, true},
+		{valid_cbor, cbor.Spec.Cbor, {}, true},
+		{valid_yaml, yaml.Spec.Yaml_1_2, {}, true},
+		{valid_yaml, yaml.Spec.Yaml_1_2, {dialect = .Failsafe}, false},
+		{valid_mp, msgpack.Spec.Msgpack, {}, true},
+	}) {
+		r := engine.check_schema(tc.data, tc.spec, &sc.plan, yaml_opts = tc.yaml_opts)
+		defer check.result_destroy(&r)
+		testing.expect_value(t, r.valid, tc.want)
+	}
 
 	sink: check.Sink
 	check.sink_init(&sink)
 	defer check.sink_destroy(&sink)
 	rbad := engine.check_schema(bad_json, json.Spec.Json, &sc.plan, {}, &sink)
 	defer check.result_destroy(&rbad)
-	testing.expect(t, !rbad.valid)
-	testing.expect(t, len(sink.entries) > 0)
+	testing.expect(t, !rbad.valid && len(sink.entries) > 0)
 
-	// XML & CSV (`dsv_opts = {infer = true}`) schema checks + `check_document`.
-	csv_schema := `{"type": "array", "items": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]}}`
-	csv_sc, csv_sc_err := schema.compile_text(transmute([]u8)csv_schema, {reader = engine.schema_reader(.Json)})
-	testing.expect_value(t, csv_sc_err.kind, schema.Error_Kind.None)
-	defer schema.destroy(csv_sc)
-
-	rdsv_ok := engine.check_schema(transmute([]u8)string("id\n10\n20\n"), dsv.Spec.Csv, &csv_sc.plan, dsv_opts = {infer = true})
-	defer check.result_destroy(&rdsv_ok)
-	testing.expect(t, rdsv_ok.valid)
-
-	rdsv_bad := engine.check_schema(transmute([]u8)string("id\nnope\n"), dsv.Spec.Csv, &csv_sc.plan, dsv_opts = {infer = true})
-	defer check.result_destroy(&rdsv_bad)
-	testing.expect(t, !rdsv_bad.valid)
-
-	xml_schema := `{"type": "object", "required": ["root"]}`
-	xml_sc, xml_sc_err := schema.compile_text(transmute([]u8)xml_schema, {reader = engine.schema_reader(.Json)})
-	testing.expect_value(t, xml_sc_err.kind, schema.Error_Kind.None)
-	defer schema.destroy(xml_sc)
-	rxml := engine.check_schema(transmute([]u8)string(`<root><item>x</item></root>`), xml.Spec.Xml, &xml_sc.plan)
-	defer check.result_destroy(&rxml)
-	testing.expect(t, rxml.valid)
+	// Per-format schema checks (CSV infer, XML, HTML) + `check_document`.
+	Per_Schema_Case :: struct { schema_src, data: string, spec: engine.Spec, dsv_opts: tape.Dsv_Options, want: bool }
+	for tc in ([?]Per_Schema_Case{
+		{`{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}}`, "id\n10\n20\n", dsv.Spec.Csv, {infer = true}, true},
+		{`{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}}`, "id\nnope\n", dsv.Spec.Csv, {infer = true}, false},
+		{`{"type":"object","required":["root"]}`, `<root><item>x</item></root>`, xml.Spec.Xml, {}, true},
+		{`{"type":"object","required":["html"]}`, `<!DOCTYPE html><html><body><p>hello</p></body></html>`, html.Spec.Html, {}, true},
+	}) {
+		psc, psc_err := schema.compile_text(transmute([]u8)tc.schema_src, {reader = engine.schema_reader(.Json)})
+		testing.expect_value(t, psc_err.kind, schema.Error_Kind.None)
+		defer schema.destroy(psc)
+		r := engine.check_schema(transmute([]u8)tc.data, tc.spec, &psc.plan, dsv_opts = tc.dsv_opts)
+		defer check.result_destroy(&r)
+		testing.expect_value(t, r.valid, tc.want)
+	}
 
 	doc, berr := engine.build(valid_json, json.Spec.Json)
 	testing.expect_value(t, berr, tape.Error(nil))
@@ -307,30 +312,6 @@ ops_check_schema_and_document :: proc(t: ^testing.T) {
 	rdoc := engine.check_document(&doc, &sc.plan)
 	defer check.result_destroy(&rdoc)
 	testing.expect(t, rdoc.valid)
-
-	// Streaming `check_schema` on YAML (Core + `.Failsafe` dialect), MessagePack, and HTML.
-	valid_yaml := transmute([]u8)string("name: ada\ncount: 3\n")
-	ry := engine.check_schema(valid_yaml, yaml.Spec.Yaml_1_2, &sc.plan)
-	defer check.result_destroy(&ry)
-	testing.expect(t, ry.valid)
-
-	ry_fs := engine.check_schema(valid_yaml, yaml.Spec.Yaml_1_2, &sc.plan, yaml_opts = {dialect = .Failsafe})
-	defer check.result_destroy(&ry_fs)
-	testing.expect(t, !ry_fs.valid)
-
-	valid_mp, _, mp_ferr := engine.format(valid_json, json.Spec.Json, msgpack.Spec.Compact)
-	testing.expect_value(t, mp_ferr, engine.Format_Error(nil))
-	defer delete(valid_mp)
-	rmp := engine.check_schema(valid_mp, msgpack.Spec.Msgpack, &sc.plan)
-	defer check.result_destroy(&rmp)
-	testing.expect(t, rmp.valid)
-
-	html_sc, hscerr := schema.compile_text(transmute([]u8)string(`{"type":"object","required":["html"]}`), {reader = engine.schema_reader(.Json)})
-	testing.expect_value(t, hscerr.kind, schema.Error_Kind.None)
-	defer schema.destroy(html_sc)
-	rhtml := engine.check_schema(transmute([]u8)string(`<!DOCTYPE html><html><body><p>hello</p></body></html>`), html.Spec.Html, &html_sc.plan)
-	defer check.result_destroy(&rhtml)
-	testing.expect(t, rhtml.valid)
 }
 
 @(test)
@@ -556,102 +537,265 @@ ops_edit_reconcile_jq :: proc(t: ^testing.T) {
 }
 
 @(test)
-ops_edit_commit_toml_xml_cbor :: proc(t: ^testing.T) {
+ops_edit_commit_all_formats :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// 4. TOML + XML + CBOR `edit_commit` dispatch via engine.
-	t_doc, _ := engine.build(transmute([]u8)string("a = 1\nb = 2\n"), toml.Spec.Toml_1_0)
-	defer tape.destroy(&t_doc)
-	t_ov: edit.Overlay
-	_ = edit.init(&t_ov, &t_doc)
-	defer edit.destroy(&t_ov)
-	t_root, _ := edit.ensure_root(&t_ov)
-	_, _ = edit.set_member(&t_ov, t_root, "b", edit.val_int(42))
-	tc, tc_err := engine.edit_commit(&t_ov)
-	testing.expect(t, tc_err == nil)
-	defer edit.destroy_commit_result(&tc)
-	testing.expect_value(t, string(tc.bytes), "a = 1\nb = 42\n")
-
-	x_doc, _ := engine.build(transmute([]u8)string(`<r><a>1</a></r>`), xml.Spec.Xml)
-	defer tape.destroy(&x_doc)
-	x_ov: edit.Overlay
-	_ = edit.init(&x_ov, &x_doc)
-	defer edit.destroy(&x_ov)
-	x_rn, x_rpres := tape.member(tape.Reader{doc = &x_doc}, tape.ROOT, "r")
-	testing.expect_value(t, x_rpres, tape.Presence.Found)
-	x_rh, _ := edit.handle_for_base(&x_ov, x_rn)
-	_, _ = edit.set_member(&x_ov, x_rh, "a", edit.val_string("2"))
-	xc, xc_err := engine.edit_commit(&x_ov)
-	testing.expect(t, xc_err == nil)
-	defer edit.destroy_commit_result(&xc)
-	testing.expect_value(t, string(xc.bytes), `<r><a>2</a></r>`)
-
-	c_doc, _ := engine.build([]u8{0xA1, 0x61, 'a', 0x01}, cbor.Spec.Cbor)
-	defer tape.destroy(&c_doc)
-	c_ov: edit.Overlay
-	_ = edit.init(&c_ov, &c_doc)
-	defer edit.destroy(&c_ov)
-	c_root, _ := edit.ensure_root(&c_ov)
-	_, _ = edit.set_member(&c_ov, c_root, "a", edit.val_int(9))
-	cc, cc_err := engine.edit_commit(&c_ov)
-	testing.expect(t, cc_err == nil)
-	defer edit.destroy_commit_result(&cc)
-	testing.expect(t, bytes.equal(cc.bytes, []u8{0xA1, 0x61, 'a', 0x09}))
-
-	// 5. YAML, HTML, and MessagePack `edit_commit_document` dispatch via engine.
-	{
-		ydoc, yerr := engine.build(transmute([]u8)string("# keep\na: 1\nb: old\n"), yaml.Spec.Yaml_1_2)
-		testing.expect_value(t, yerr, tape.Error(nil))
-		defer tape.destroy(&ydoc)
-		ov: edit.Overlay
-		testing.expect_value(t, engine.edit_init(&ov, &ydoc), edit.Error(nil))
-		defer edit.destroy(&ov)
-		st := [?]tape.Step{tape.Name("b")}
-		_, serr := edit.set_path(&ov, st[:], edit.val_string("new"))
-		testing.expect_value(t, serr, edit.Error(nil))
-		sdoc, cres, cerr := engine.edit_commit_document(&ov)
-		testing.expect_value(t, cerr, edit.Error(nil))
-		defer tape.destroy(&sdoc)
-		defer edit.destroy_commit_result(&cres)
-		testing.expect(t, strings.contains(string(cres.bytes), "# keep") && strings.contains(string(cres.bytes), "new"))
+	// 1. Lossless `edit_commit` dispatch across TOML, XML, CBOR, Dotenv, HCL, and INI.
+	Edit_Case :: struct {
+		src:      []u8,
+		spec:     engine.Spec,
+		path:     []tape.Step,
+		val:      edit.Edit_Value,
+		want:     []u8,
+		use_sdoc: bool,
+		target:   engine.Spec,
+		want_sub: []string,
+		want_j:   string,
 	}
-	{
-		hdoc, herr := engine.build(transmute([]u8)string(`<html><body><p>old</p></body></html>`), html.Spec.Html)
-		testing.expect_value(t, herr, tape.Error(nil))
-		defer tape.destroy(&hdoc)
+	j_mp, _, jmp_err := engine.format(transmute([]u8)string(`{"a":1,"b":"hi"}`), json.Spec.Json, msgpack.Spec.Compact)
+	testing.expect_value(t, jmp_err, engine.Format_Error(nil))
+	defer delete(j_mp)
+
+	p_b := [1]tape.Step{tape.Name("b")}
+	p_ra := [2]tape.Step{tape.Name("r"), tape.Name("a")}
+	p_a := [1]tape.Step{tape.Name("a")}
+	p_api := [1]tape.Step{tape.Name("API_KEY")}
+	p_hcl := [4]tape.Step{tape.Name("resource"), tape.Name("aws_instance"), tape.Name("web"), tape.Name("count")}
+	p_ini := [2]tape.Step{tape.Name("server"), tape.Name("port")}
+	p_html := [3]tape.Step{tape.Name("html"), tape.Name("body"), tape.Name("p")}
+
+	for tc in ([?]Edit_Case{
+		{transmute([]u8)string("a = 1\nb = 2\n"), toml.Spec.Toml_1_0, p_b[:], edit.val_int(42), transmute([]u8)string("a = 1\nb = 42\n"), false, nil, nil, ""},
+		{transmute([]u8)string(`<r><a>1</a></r>`), xml.Spec.Xml, p_ra[:], edit.val_string("2"), transmute([]u8)string(`<r><a>2</a></r>`), false, nil, nil, ""},
+		{[]u8{0xA1, 0x61, 'a', 0x01}, cbor.Spec.Cbor, p_a[:], edit.val_int(9), []u8{0xA1, 0x61, 'a', 0x09}, false, nil, nil, ""},
+		{transmute([]u8)string("# secrets\nexport API_KEY=\"old\"\nPORT=8080 # keep\n"), dotenv.Spec.Dotenv, p_api[:], edit.val_string("new-secret"), transmute([]u8)string("# secrets\nexport API_KEY=\"new-secret\"\nPORT=8080 # keep\n"), false, dotenv.Spec.Dotenv, nil, ""},
+		{transmute([]u8)string("# web tier\nresource \"aws_instance\" \"web\" {\n  ami = \"ami-111\"\n  count = 2\n}\n"), hcl.Spec.Hcl, p_hcl[:], edit.val_int(5), transmute([]u8)string("# web tier\nresource \"aws_instance\" \"web\" {\n  ami = \"ami-111\"\n  count = 5\n}\n"), false, hcl.Spec.Hcl, nil, ""},
+		{transmute([]u8)string("; header\n[server]\nhost = localhost\nport = 8080 # default\n\n[db]\nurl = pg://local\n"), ini.Spec.Ini, p_ini[:], edit.val_int(9090), transmute([]u8)string("; header\n[server]\nhost = localhost\nport = 9090 # default\n\n[db]\nurl = pg://local\n"), false, ini.Spec.Ini, nil, ""},
+		{transmute([]u8)string("# keep\na: 1\nb: old\n"), yaml.Spec.Yaml_1_2, p_b[:], edit.val_string("new"), nil, true, nil, {"# keep", "new"}, ""},
+		{transmute([]u8)string(`<html><body><p>old</p></body></html>`), html.Spec.Html, p_html[:], edit.val_string("updated"), nil, true, html.Spec.Html, {"<p>updated</p>"}, ""},
+		{j_mp, msgpack.Spec.Msgpack, p_a[:], edit.val_int(99), nil, true, msgpack.Spec.Compact, nil, `{"a":99,"b":"hi"}`},
+	}) {
+		doc, berr := engine.build(tc.src, tc.spec)
+		testing.expect_value(t, berr, tape.Error(nil))
+		defer tape.destroy(&doc)
 		ov: edit.Overlay
-		testing.expect_value(t, engine.edit_init(&ov, &hdoc), edit.Error(nil))
+		testing.expect_value(t, engine.edit_init(&ov, &doc), edit.Error(nil))
 		defer edit.destroy(&ov)
-		st := [?]tape.Step{tape.Name("html"), tape.Name("body"), tape.Name("p")}
-		_, serr := edit.set_path(&ov, st[:], edit.val_string("updated"))
+		_, serr := edit.set_path(&ov, tc.path, tc.val)
 		testing.expect_value(t, serr, edit.Error(nil))
-		sdoc, cres, cerr := engine.edit_commit_document(&ov, html.Spec.Html)
-		testing.expect_value(t, cerr, edit.Error(nil))
-		defer tape.destroy(&sdoc)
-		defer edit.destroy_commit_result(&cres)
-		testing.expect(t, strings.contains(string(cres.bytes), "<p>updated</p>"))
+		if tc.use_sdoc {
+			sdoc, cres, cerr := engine.edit_commit_document(&ov, tc.target)
+			testing.expect_value(t, cerr, edit.Error(nil))
+			defer tape.destroy(&sdoc)
+			defer edit.destroy_commit_result(&cres)
+			for sub in tc.want_sub {
+				testing.expect(t, strings.contains(string(cres.bytes), sub), string(cres.bytes))
+			}
+			if tc.want_j != "" {
+				as_json, _, ferr := engine.write(&sdoc, json.Spec.Json)
+				testing.expect_value(t, ferr, write.Error(nil))
+				defer delete(as_json)
+				testing.expect_value(t, string(as_json), tc.want_j)
+			}
+		} else {
+			cres, cerr := engine.edit_commit(&ov, tc.target)
+			testing.expect_value(t, cerr, edit.Error(nil))
+			defer edit.destroy_commit_result(&cres)
+			testing.expect(t, bytes.equal(cres.bytes, tc.want))
+		}
 	}
+
+	// 2. Config cross-format comment preservation (dotenv/ini/hcl <-> toml/yaml/json) + INI tabular CSV row write.
 	{
-		j_mp, _, jmp_err := engine.format(transmute([]u8)string(`{"a":1,"b":"hi"}`), json.Spec.Json, msgpack.Spec.Compact)
-		testing.expect_value(t, jmp_err, engine.Format_Error(nil))
-		defer delete(j_mp)
-		mdoc, merr := engine.build(j_mp, msgpack.Spec.Msgpack)
-		testing.expect_value(t, merr, tape.Error(nil))
-		defer tape.destroy(&mdoc)
-		ov: edit.Overlay
-		testing.expect_value(t, engine.edit_init(&ov, &mdoc), edit.Error(nil))
-		defer edit.destroy(&ov)
-		st := [?]tape.Step{tape.Name("a")}
-		_, serr := edit.set_path(&ov, st[:], edit.val_int(99))
-		testing.expect_value(t, serr, edit.Error(nil))
-		sdoc, cres, cerr := engine.edit_commit_document(&ov, msgpack.Spec.Compact)
-		testing.expect_value(t, cerr, edit.Error(nil))
-		defer tape.destroy(&sdoc)
-		defer edit.destroy_commit_result(&cres)
-		as_json, _, ferr := engine.write(&sdoc, json.Spec.Json)
-		testing.expect_value(t, ferr, write.Error(nil))
-		defer delete(as_json)
-		testing.expect_value(t, string(as_json), `{"a":99,"b":"hi"}`)
+		env_in := transmute([]u8)string("# database settings\nexport DB_HOST=localhost # local\nDB_PORT=5432\n")
+		j_out, _, j_err := engine.format(env_in, dotenv.Spec.Dotenv, json.Spec.Json)
+		defer delete(j_out)
+		testing.expect_value(t, j_err, nil)
+		testing.expect_value(t, string(j_out), `{"DB_HOST":"localhost","DB_PORT":"5432"}`)
+		for dst in ([2]engine.Spec{toml.Spec.Toml_1_1, yaml.Spec.Yaml_1_2}) {
+			out, _, err := engine.format(env_in, dotenv.Spec.Dotenv, dst)
+			defer delete(out)
+			testing.expect_value(t, err, nil)
+			testing.expect(t, strings.contains(string(out), "# database settings"), string(out))
+			if dst == toml.Spec.Toml_1_1 {
+				back, _, berr := engine.format(out, toml.Spec.Toml_1_1, dotenv.Spec.Dotenv)
+				defer delete(back)
+				testing.expect_value(t, berr, nil)
+				testing.expect(t, strings.contains(string(back), "# database settings") && engine.validate(back, dotenv.Spec.Dotenv) == nil)
+			}
+		}
+
+		ini_in := transmute([]u8)string("# app config\n[server]\n# listen port\nport = 8080\nhost = localhost\n")
+		for dst in ([3]engine.Spec{toml.Spec.Toml_1_1, yaml.Spec.Yaml_1_2, hcl.Spec.Hcl}) {
+			out, _, err := engine.format(ini_in, ini.Spec.Ini, dst)
+			defer delete(out)
+			testing.expect_value(t, err, nil)
+			testing.expect(t, strings.contains(string(out), "# app config"), string(out))
+			if dst == toml.Spec.Toml_1_1 {
+				back, _, berr := engine.format(out, toml.Spec.Toml_1_1, ini.Spec.Ini)
+				defer delete(back)
+				testing.expect_value(t, berr, nil)
+				testing.expect(t, strings.contains(string(back), "# app config") && engine.validate(back, ini.Spec.Ini) == nil)
+			} else if dst == hcl.Spec.Hcl {
+				testing.expect(t, strings.contains(string(out), "# listen port") && engine.validate(out, hcl.Spec.Hcl) == nil)
+				hj, _, hjerr := engine.format(out, hcl.Spec.Hcl, json.Spec.Json)
+				defer delete(hj)
+				testing.expect_value(t, hjerr, nil)
+				testing.expect_value(t, string(hj), `{"server":{"port":8080,"host":"localhost"}}`)
+			}
+		}
+		ij, _, ijerr := engine.format(ini_in, ini.Spec.Ini, json.Spec.Json)
+		defer delete(ij)
+		testing.expect_value(t, ijerr, nil)
+		testing.expect_value(t, string(ij), `{"server":{"port":8080,"host":"localhost"}}`)
+
+		// INI write from tabular CSV row.
+		cdoc, cerr := engine.build(transmute([]u8)string("host,port\nlocalhost,8080\n"), dsv.Spec.Csv)
+		defer tape.destroy(&cdoc)
+		testing.expect_value(t, cerr, nil)
+		row0, rp := tape.element({doc = &cdoc}, tape.ROOT, 0)
+		testing.expect_value(t, rp, tape.Presence.Found)
+		ini_row, _, iwerr := ini.write(&cdoc, .Ini, {node = row0})
+		defer delete(ini_row)
+		testing.expect_value(t, iwerr, nil)
+		testing.expect_value(t, string(ini_row), "host = localhost\nport = \"8080\"\n")
+
+		// DSV conversion edge shapes: `no_header`, semicolon delimiter inherit vs TSV reset, `.Ragged`, `dups = .All`.
+		csv_no_hdr := transmute([]u8)string("1,x\n2,y\n")
+		nh_j, _, nh_jerr := engine.format(csv_no_hdr, dsv.Spec.Csv, json.Spec.Json, {format = tape.Dsv_Options{no_header = true}})
+		defer delete(nh_j)
+		testing.expectf(t, nh_jerr == nil && string(nh_j) == `[["1","x"],["2","y"]]`, "no_header to json: %v %q", nh_jerr, nh_j)
+		nh_c, _, nh_cerr := engine.format(nh_j, json.Spec.Json, dsv.Spec.Csv, {}, {format = tape.Dsv_Options{no_header = true}})
+		defer delete(nh_c)
+		testing.expectf(t, nh_cerr == nil && string(nh_c) == "1,x\n2,y\n", "no_header back: %v %q", nh_cerr, nh_c)
+
+		semi := transmute([]u8)string("a;b\n1;\"x;y\"\n")
+		semi_csv, _, scerr := engine.format(semi, dsv.Spec.Csv, dsv.Spec.Csv, {format = tape.Dsv_Options{delimiter = ';'}})
+		defer delete(semi_csv)
+		testing.expectf(t, scerr == nil && string(semi_csv) == "a;b\n1;\"x;y\"\n", "delimiter inherit: %v %q", scerr, semi_csv)
+		semi_tsv, _, sterr := engine.format(semi, dsv.Spec.Csv, dsv.Spec.Tsv, {format = tape.Dsv_Options{delimiter = ';'}})
+		defer delete(semi_tsv)
+		testing.expectf(t, sterr == nil && string(semi_tsv) == "a\tb\n1\tx;y\n", "delimiter reset for tsv: %v %q", sterr, semi_tsv)
+
+		ragged := transmute([]u8)string("id,name\n1,x\n2\n")
+		_, _, rstrict := engine.format(ragged, dsv.Spec.Csv, json.Spec.Json)
+		testing.expect(t, rstrict != nil)
+		rag_json, _, rerr := engine.format(ragged, dsv.Spec.Csv, json.Spec.Json, {tolerate = {.Ragged}})
+		defer delete(rag_json)
+		testing.expectf(t, rerr == nil && string(rag_json) == `[{"id":"1","name":"x"},{"id":"2"}]`, "ragged: %v %q", rerr, rag_json)
+
+		dups := transmute([]u8)string("id,id\n1,2\n")
+		dup_j, _, djerr := engine.format(dups, dsv.Spec.Csv, json.Spec.Json, {dups = .All})
+		defer delete(dup_j)
+		testing.expectf(t, djerr == nil && string(dup_j) == `[{"id":"1","id":"2"}]`, "dups .All: %v %q", djerr, dup_j)
+		dup_c, _, dcerr := engine.format(dups, dsv.Spec.Csv, dsv.Spec.Csv, {dups = .All})
+		defer delete(dup_c)
+		testing.expectf(t, dcerr == nil && string(dup_c) == "id,id\n1,2\n", "dups .All csv: %v %q", dcerr, dup_c)
+	}
+
+	// 3. Sheet (XLSX/ODS) + Arrow/Parquet universal ops: roundtrip, cross-format diff, schema check, scan, edit, and refusals.
+	{
+		rows_json := transmute([]u8)string(`[{"id":10,"city":"Prague","temp":18.5},{"id":20,"city":"Oslo","temp":7.25}]`)
+		pq_b, _, e1 := engine.format(rows_json, json.Spec.Json, parquet.Spec.Parquet)
+		testing.expect_value(t, e1, nil); defer delete(pq_b)
+		af_b, _, e2 := engine.format(pq_b, parquet.Spec.Parquet, arrow.Spec.File)
+		testing.expect_value(t, e2, nil); defer delete(af_b)
+		as_b, _, e3 := engine.format(af_b, arrow.Spec.File, arrow.Spec.Stream)
+		testing.expect_value(t, e3, nil); defer delete(as_b)
+		j_back, _, e4 := engine.format(as_b, arrow.Spec.Stream, json.Spec.Json)
+		testing.expect_value(t, e4, nil); defer delete(j_back)
+		testing.expect_value(t, string(j_back), string(rows_json))
+
+		csv_kv := transmute([]u8)string("k,v\na,1\nb,2\n")
+		pq_csv, _, ec1 := engine.format(csv_kv, dsv.Spec.Csv, parquet.Spec.Parquet)
+		testing.expect_value(t, ec1, nil); defer delete(pq_csv)
+		csv_out, _, ec2 := engine.format(pq_csv, parquet.Spec.Parquet, dsv.Spec.Csv)
+		testing.expect_value(t, ec2, nil); defer delete(csv_out)
+		testing.expect_value(t, string(csv_out), string(csv_kv))
+
+		csv_sh := transmute([]u8)string("id,city\n1,Prague\n2,Oslo\n")
+		xlsx_b, _, sx1 := engine.format(csv_sh, dsv.Spec.Csv, sheet.Spec.Xlsx, {format = tape.Dsv_Options{infer = true}})
+		testing.expect_value(t, sx1, nil); defer delete(xlsx_b)
+		ods_b, _, sx2 := engine.format(xlsx_b, sheet.Spec.Xlsx, sheet.Spec.Ods)
+		testing.expect_value(t, sx2, nil); defer delete(ods_b)
+		pq_sh, _, sx3 := engine.format(ods_b, sheet.Spec.Ods, parquet.Spec.Parquet)
+		testing.expect_value(t, sx3, nil); defer delete(pq_sh)
+
+		// Cross-format diffs -> zero changes.
+		for dp in ([2]struct{ a: []u8, sa: engine.Spec, b: []u8, sb: engine.Spec }{
+			{pq_b, parquet.Spec.Parquet, af_b, arrow.Spec.File},
+			{xlsx_b, sheet.Spec.Xlsx, pq_sh, parquet.Spec.Parquet},
+		}) {
+			dres, derr := engine.diff_bytes(dp.a, dp.sa, dp.b, dp.sb)
+			testing.expectf(t, derr == nil && len(dres.changes) == 0, "diff err=%v changes=%d", derr, len(dres.changes))
+			engine.destroy_diff_result(&dres)
+		}
+
+		// Schema checks on Parquet, Arrow, XLSX, ODS.
+		sc_col, scerr := schema.compile_text(transmute([]u8)string(`{"type":"array","items":{"type":"object","required":["id","city"],"properties":{"id":{"type":"integer"},"city":{"type":"string"}}}}`), {reader = engine.schema_reader(.Json)})
+		testing.expect_value(t, scerr.kind, schema.Error_Kind.None)
+		defer schema.destroy(sc_col)
+		for cp in ([4]struct{ data: []u8, spec: engine.Spec }{
+			{pq_b, parquet.Spec.Parquet}, {af_b, arrow.Spec.File}, {xlsx_b, sheet.Spec.Xlsx}, {ods_b, sheet.Spec.Ods},
+		}) {
+			cr := engine.check_schema(cp.data, cp.spec, &sc_col.plan)
+			defer engine.check_result_destroy(&cr)
+			testing.expect(t, cr.valid)
+		}
+
+		// Demand scan on Parquet, Arrow, XLSX.
+		dem, _ := tape.demand_of({{tape.All{}, tape.Name("city")}})
+		defer tape.destroy(&dem)
+		for sp in ([3]struct{ data: []u8, spec: engine.Spec, idx: int, want: string }{
+			{pq_b, parquet.Spec.Parquet, 0, "Prague"},
+			{af_b, arrow.Spec.File, 1, "Oslo"},
+			{xlsx_b, sheet.Spec.Xlsx, 0, "Prague"},
+		}) {
+			sdoc, serr := engine.scan(sp.data, &dem, sp.spec)
+			testing.expect_value(t, serr, nil); defer tape.destroy(&sdoc)
+			an, ap, aok := tape.answer({doc = &sdoc}, 0, sp.idx)
+			testing.expect(t, aok && ap == .Found)
+			tbuf: [32]u8
+			st, _ := tape.node_text(&sdoc, an, tbuf[:])
+			testing.expect_value(t, st, sp.want)
+		}
+
+		// Same-family surgical edit_commit succeeds on XLSX/ODS; Arrow/Parquet refuse with `.Unsupported`.
+		for ep in ([4]struct{ data: []u8, spec: engine.Spec, refuse: bool }{
+			{xlsx_b, sheet.Spec.Xlsx, false},
+			{ods_b, sheet.Spec.Ods, false},
+			{pq_b, parquet.Spec.Parquet, true},
+			{af_b, arrow.Spec.File, true},
+		}) {
+			edoc, eberr := engine.build(ep.data, ep.spec)
+			testing.expect_value(t, eberr, nil); defer tape.destroy(&edoc)
+			ov: edit.Overlay
+			testing.expect_value(t, edit.init(&ov, &edoc), nil); defer edit.destroy(&ov)
+			cres, ec := engine.edit_commit(&ov, ep.spec)
+			if ep.refuse {
+				ref, is_ref := ec.(engine.Edit_Refusal)
+				testing.expect(t, is_ref && ref.kind == .Unsupported)
+			} else {
+				testing.expect_value(t, ec, nil)
+				defer edit.destroy_commit_result(&cres)
+				testing.expect_value(t, len(cres.bytes), len(ep.data))
+			}
+		}
+
+		// Non-sheet `.Formula` fact: same-family refuses `.Fact_No_Place`, cross-format drops `.Formula`.
+		fdoc, fberr := engine.build(transmute([]u8)string(`{"a":1}`), json.Spec.Json)
+		testing.expect_value(t, fberr, nil); defer tape.destroy(&fdoc)
+		fov: edit.Overlay
+		testing.expect_value(t, edit.init(&fov, &fdoc), nil); defer edit.destroy(&fov)
+		an, _ := tape.member(tape.Reader{doc = &fdoc}, tape.ROOT, "a", .Last)
+		ah, _ := edit.handle_for_base(&fov, an)
+		testing.expect_value(t, edit.set_fact(&fov, ah, .Formula, {"=1+1"}), nil)
+		_, fcerr := engine.edit_commit(&fov, json.Spec.Json)
+		fref, is_fref := fcerr.(edit.Refusal)
+		testing.expectf(t, is_fref && fref.kind == .Fact_No_Place, "expected .Fact_No_Place, got %v", fcerr)
+		yres, yerr := engine.edit_commit(&fov, engine.spec_of_id(.Yaml))
+		testing.expect_value(t, yerr, nil); defer edit.destroy_commit_result(&yres)
+		testing.expect(t, .Formula in yres.dropped)
 	}
 }
 
@@ -710,35 +854,22 @@ ops_bytes_roundtrip_cbor_msgpack_and_text :: proc(t: ^testing.T) {
 	testing.expect_value(t, qst, query.Status.Ok)
 	defer query.release(&h, qv)
 
-	// Write `query.Value` back to CBOR and verify native `.Bytes`.
-	cbor_vdoc, cverr := engine.value_to_document(&h, qv, preserve_bytes = engine.is_binary_spec(cbor.Spec.Cbor))
-	testing.expect_value(t, cverr, write.Error(nil))
-	defer tape.destroy(&cbor_vdoc)
-	cbor_out, _, cwerr := engine.write(&cbor_vdoc, cbor.Spec.Cbor)
-	testing.expect_value(t, cwerr, write.Error(nil))
-	defer delete(cbor_out)
-	cdoc, cberr := engine.build(cbor_out, cbor.Spec.Cbor)
-	testing.expect_value(t, cberr, tape.Error(nil))
-	defer tape.destroy(&cdoc)
-	cp, cpres := tape.member(tape.Reader{doc = &cdoc}, tape.ROOT, "payload")
-	testing.expect_value(t, cpres, tape.Presence.Found)
-	testing.expect_value(t, cdoc.nodes[cp].kind, tape.Kind.Bytes)
-	testing.expect(t, bytes.equal(tape.span_bytes(&cdoc, cdoc.nodes[cp].lo, cdoc.nodes[cp].n), raw_want[:]))
-
-	// Write `query.Value` back to MessagePack and verify native `.Bytes`.
-	mp_vdoc, mverr := engine.value_to_document(&h, qv, preserve_bytes = engine.is_binary_spec(msgpack.Spec.Compact))
-	testing.expect_value(t, mverr, write.Error(nil))
-	defer tape.destroy(&mp_vdoc)
-	mp_out, _, mwerr := engine.write(&mp_vdoc, msgpack.Spec.Compact)
-	testing.expect_value(t, mwerr, write.Error(nil))
-	defer delete(mp_out)
-	mdoc2, mberr2 := engine.build(mp_out, msgpack.Spec.Msgpack)
-	testing.expect_value(t, mberr2, tape.Error(nil))
-	defer tape.destroy(&mdoc2)
-	mp2, mpres2 := tape.member(tape.Reader{doc = &mdoc2}, tape.ROOT, "payload")
-	testing.expect_value(t, mpres2, tape.Presence.Found)
-	testing.expect_value(t, mdoc2.nodes[mp2].kind, tape.Kind.Bytes)
-	testing.expect(t, bytes.equal(tape.span_bytes(&mdoc2, mdoc2.nodes[mp2].lo, mdoc2.nodes[mp2].n), raw_want[:]))
+	// Write `query.Value` back to CBOR and MessagePack and verify native `.Bytes`.
+	for bp in ([2]struct{ w, r: engine.Spec }{{cbor.Spec.Cbor, cbor.Spec.Cbor}, {msgpack.Spec.Compact, msgpack.Spec.Msgpack}}) {
+		vdoc, verr := engine.value_to_document(&h, qv, preserve_bytes = engine.is_binary_spec(bp.w))
+		testing.expect_value(t, verr, write.Error(nil))
+		defer tape.destroy(&vdoc)
+		out, _, werr := engine.write(&vdoc, bp.w)
+		testing.expect_value(t, werr, write.Error(nil))
+		defer delete(out)
+		bdoc, berr := engine.build(out, bp.r)
+		testing.expect_value(t, berr, tape.Error(nil))
+		defer tape.destroy(&bdoc)
+		p, pres := tape.member(tape.Reader{doc = &bdoc}, tape.ROOT, "payload")
+		testing.expect_value(t, pres, tape.Presence.Found)
+		testing.expect_value(t, bdoc.nodes[p].kind, tape.Kind.Bytes)
+		testing.expect(t, bytes.equal(tape.span_bytes(&bdoc, bdoc.nodes[p].lo, bdoc.nodes[p].n), raw_want[:]))
+	}
 
 	// Text targets emit RFC 4648 base64 (`"3q2+7w=="`).
 	for text_spec in ([?]engine.Spec{json.Spec.Json, yaml.Spec.Yaml_1_2, toml.Spec.Toml_1_0}) {

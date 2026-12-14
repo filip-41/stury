@@ -1,0 +1,174 @@
+package cli_tests
+
+import "core:strings"
+import "core:testing"
+import "stury:testkit"
+
+@(test)
+cli_dotenv_ini_hcl_matrix :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	Fmt_Case :: struct {
+		from_alias:   string,
+		from_name:    string,
+		src:          string,
+		query_flag:   string,
+		query_expr:   string,
+		query_want:   string,
+		fmt_contains: string,
+		edit_expr:    string,
+		edit_want:    string,
+		f1_name:      string,
+		f1_body:      string,
+		f2_name:      string,
+		f2_body:      string,
+		f1_query:     string,
+		f1_want:      string,
+		f1_edit:      string,
+		f1_comment:   string,
+		f1_edited:    string,
+		diff_needle:  string,
+		auto_name:    string,
+		auto_body:    string,
+		auto_query:   string,
+		auto_want:    string,
+		bad_to_json:  string,
+		bad_to_err:   string,
+	}
+
+	cases := [?]Fmt_Case{
+		{
+			from_alias   = "env",
+			from_name    = "dotenv",
+			src          = "# env\nexport DB_URL=\"postgres://localhost/app\"\nPORT=3000\n",
+			query_flag   = "-r",
+			query_expr   = ".DB_URL",
+			query_want   = "postgres://localhost/app\n",
+			fmt_contains = "DB_URL=",
+			edit_expr    = `.PORT = "4000"`,
+			edit_want    = "# env\nexport DB_URL=\"postgres://localhost/app\"\nPORT=4000\n",
+			f1_name      = "app.env",
+			f1_body      = "# header comment\nPORT=8080\nHOST=localhost\n",
+			f2_name      = "app2.env",
+			f2_body      = "# header comment\nPORT=9090\nHOST=localhost\n",
+			f1_query     = ".PORT",
+			f1_want      = "8080\n",
+			f1_edit      = `.PORT = "9090"`,
+			f1_comment   = "# header comment",
+			f1_edited    = "PORT=9090",
+			diff_needle  = "PORT",
+			auto_name    = ".env.local",
+			auto_body    = "API_HOST=api.local\n",
+			auto_query   = ".API_HOST",
+			auto_want    = "api.local\n",
+			bad_to_json  = `{"nested":{"a":1}}`,
+			bad_to_err   = "dotenv supports flat scalar key-value pairs only",
+		},
+		{
+			from_alias   = "ini",
+			from_name    = "ini",
+			src          = "; keep\n[server]\nport = 8080 # note\n",
+			query_flag   = "-c",
+			query_expr   = ".server.port + 1",
+			query_want   = "8081\n",
+			fmt_contains = "[server]",
+			edit_expr    = `.server.port = 9000`,
+			edit_want    = "; keep\n[server]\nport = 9000 # note\n",
+			f1_name      = "srv.ini",
+			f1_body      = "; keep comment\n[server]\nport = 8080\n",
+			f2_name      = "srv2.ini",
+			f2_body      = "; keep comment\n[server]\nport = 9090\n",
+			f1_query     = ".server.port",
+			f1_want      = "8080\n",
+			f1_edit      = `.server.port = "9090"`,
+			f1_comment   = "; keep comment",
+			f1_edited    = "9090",
+			diff_needle  = "port",
+			auto_name    = "app.ini",
+			auto_body    = "[app]\nname = stury\n",
+			auto_query   = ".app.name",
+			auto_want    = "stury\n",
+			bad_to_json  = `{"a":{"b":{"c":1}}}`,
+			bad_to_err   = "INI sections cannot contain nested objects",
+		},
+		{
+			from_alias   = "tf",
+			from_name    = "hcl",
+			src          = "# prod\nresource \"aws_instance\" \"web\" {\n  ami   = \"ami-123\"\n  count = 2\n}\n",
+			query_flag   = "-r",
+			query_expr   = ".resource.aws_instance.web.ami",
+			query_want   = "ami-123\n",
+			fmt_contains = "resource \"aws_instance\" \"web\" {",
+			edit_expr    = ".resource.aws_instance.web.count = 4",
+			edit_want    = "# prod\nresource \"aws_instance\" \"web\" {\n  ami   = \"ami-123\"\n  count = 4\n}\n",
+			f1_name      = "main.tf",
+			f1_body      = "# infra comment\nresource \"aws_instance\" \"web\" {\n  ami = \"ami-111\"\n}\n",
+			f2_name      = "main2.tf",
+			f2_body      = "# infra comment\nresource \"aws_instance\" \"web\" {\n  ami = \"ami-222\"\n}\n",
+			f1_query     = ".resource.aws_instance.web.ami",
+			f1_want      = "ami-111\n",
+			f1_edit      = `.resource.aws_instance.web.ami = "ami-222"`,
+			f1_comment   = "# infra comment",
+			f1_edited    = "ami-222",
+			diff_needle  = "ami",
+			auto_name    = "locals.tf",
+			auto_body    = "locals {\n  env = \"prod\"\n}\n",
+			auto_query   = ".locals.env",
+			auto_want    = "prod\n",
+		},
+	}
+
+	for c in cases {
+		// Stdin alias query, fmt, and exact comment-preserving edit.
+		expect_cli(t, {"--from", c.from_alias, c.query_flag, c.query_expr}, stdin_text = c.src, want_stdout = c.query_want)
+		expect_cli(t, {"--from", c.from_name, "fmt"}, stdin_text = c.src, stdout_contains = c.fmt_contains)
+		expect_cli(t, {"--from", c.from_name, "edit", c.edit_expr}, stdin_text = c.src, want_stdout = c.edit_want)
+
+		// File autodetect, check, comment-preserving edit, diff, fmt -i.
+		f1 := write_tmp_str(t, dir, c.f1_name, c.f1_body); defer delete(f1)
+		f2 := write_tmp_str(t, dir, c.f2_name, c.f2_body); defer delete(f2)
+		fa := write_tmp_str(t, dir, c.auto_name, c.auto_body); defer delete(fa)
+
+		expect_cli(t, {"-r", c.f1_query, f1}, want_stdout = c.f1_want)
+		expect_cli(t, {"check", f1})
+		re := invoke({"edit", c.f1_edit, f1}); defer run_out_destroy(&re)
+		testing.expectf(t, re.code == 0 && strings.contains(re.stdout, c.f1_comment) && strings.contains(re.stdout, c.f1_edited), "%s edit: %s %s", c.from_name, re.stdout, re.stderr)
+		expect_cli(t, {"diff", f1, f2}, want_code = 1, stdout_contains = c.diff_needle)
+		expect_cli(t, {"fmt", "-i", f1})
+		expect_cli(t, {"-r", c.auto_query, fa}, want_stdout = c.auto_want)
+
+		// Helpful write refusal for unsupported nested shapes.
+		if c.bad_to_json != "" {
+			r_bad := invoke_str({"--to", c.from_name, "."}, c.bad_to_json); defer run_out_destroy(&r_bad)
+			testing.expectf(t, r_bad.code != 0 && strings.contains(r_bad.stderr, c.bad_to_err), "%s bad write: code=%d stderr=%s", c.from_name, r_bad.code, r_bad.stderr)
+		}
+	}
+
+	// HCL-specific surgical sibling block insertion + float arithmetic.
+	tf_src := "# prod\nresource \"aws_instance\" \"web\" {\n  ami   = \"ami-123\"\n  count = 2\n}\n"
+	r_add := invoke_str({"--from", "hcl", "edit", `.resource.aws_instance.db = {"ami": "ami-999"}`}, tf_src)
+	defer run_out_destroy(&r_add)
+	testing.expect_value(t, r_add.code, 0)
+	testing.expect(t, strings.contains(r_add.stdout, "# prod\nresource \"aws_instance\" \"web\" {\n  ami   = \"ami-123\"\n  count = 2\n}"), r_add.stdout)
+	testing.expect(t, strings.contains(r_add.stdout, "resource \"aws_instance\" \"db\" {\n  ami = \"ami-999\"\n}"), r_add.stdout)
+
+	expect_cli(t, {"--from", "hcl", "-c", ".a + .b"}, stdin_text = "a = 1.5\nb = 2.25\n", want_stdout = "3.75\n")
+}
+
+@(test)
+cli_hcl_template_syntax_fact_and_roundtrip :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	src := "a = \"${var.x}\"\nb = \"$${literal}\"\nc = <<-EOT\n  hi ${var.y}\nEOT\n"
+
+	expect_cli(t, {"--from", "hcl", "-c", "[.a.@template_syntax, .b.@template_syntax, .c.@template_syntax]"}, stdin_text = src, want_stdout = "[true,false,true]\n")
+	expect_cli(t, {"--from", "hcl", "--to", "hcl", "."}, stdin_text = src, want_stdout = src)
+
+	r3 := invoke_str({"--from", "hcl", "--to", "hcl", `.a = "${var.z}"`}, src); defer run_out_destroy(&r3)
+	testing.expect_value(t, r3.code, 0)
+	testing.expect(t, strings.contains(r3.stdout, `a = "${var.z}"`), r3.stdout)
+	testing.expect(t, !strings.contains(r3.stdout, `a = "$${var.z}"`), r3.stdout)
+
+	expect_cli(t, {"--from", "hcl", "--to", "json", "--facts", "."}, stdin_text = src, stderr_contains = "template syntax")
+}

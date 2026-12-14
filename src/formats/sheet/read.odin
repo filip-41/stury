@@ -1,6 +1,7 @@
 package sheet
 
 import "base:runtime"
+import "core:strings"
 import "core:unicode/utf8"
 import "stury:lib/core/tape"
 import ops_build "stury:lib/ops/build"
@@ -44,13 +45,54 @@ detect :: proc(src: []u8, allocator := context.allocator) -> (spec: Spec, ok: bo
 	return {}, false
 }
 
+// Inspects a spreadsheet archive's ZIP central directory to detect VBA macros or
+// workbook extras (drawings, charts, pivots, tables, external links, threaded comments,
+// media, or ODS scripts/embedded objects) that a full rewrite (`fmt -i`) would strip.
+lossy_extras :: proc(src: []u8, spec: Spec, allocator := context.allocator) -> (has_vba, has_extras: bool) {
+	if len(src) < 22 || src[0] != 'P' || src[1] != 'K' {
+		return false, false
+	}
+	z, zerr := zip_open(src, {}, allocator)
+	if zerr != nil {
+		return false, false
+	}
+	defer zip_destroy(&z)
+
+	for &entry in z.entries {
+		name := entry.name
+		switch spec {
+		case .Xlsx:
+			if name == "xl/vbaProject.bin" {
+				has_vba = true
+				has_extras = true
+			} else if strings.has_prefix(name, "xl/drawings/") ||
+				strings.has_prefix(name, "xl/charts/") ||
+				strings.has_prefix(name, "xl/pivotTables/") ||
+				strings.has_prefix(name, "xl/tables/") ||
+				strings.has_prefix(name, "xl/externalLinks/") ||
+				strings.has_prefix(name, "xl/threadedComments/") ||
+				strings.has_prefix(name, "xl/media/") {
+				has_extras = true
+			}
+		case .Ods:
+			if strings.has_prefix(name, "Basic/") ||
+				strings.has_prefix(name, "Pictures/") ||
+				strings.has_prefix(name, "Object ") {
+				has_extras = true
+			}
+		}
+		if has_vba && has_extras { break }
+	}
+	return has_vba, has_extras
+}
+
 @(private, require_results)
 parse_workbook :: proc(src: []u8, spec: Spec, opts: Options, wb: ^Parsed_Workbook, allocator: runtime.Allocator) -> tape.Error {
 	sopts := sheet_opts_of(opts)
 	if sopts.all_sheets && (sopts.sheet != "" || sopts.selector != .Sheet) {
 		return tape.Bad_Option{"sheet"}
 	}
-	if spec == .Ods && sopts.selector != .Sheet {
+	if spec == .Ods && sopts.selector == .Table {
 		return tape.Bad_Option{"sheet"}
 	}
 	switch spec {
@@ -58,10 +100,136 @@ parse_workbook :: proc(src: []u8, spec: Spec, opts: Options, wb: ^Parsed_Workboo
 	case .Ods:  ods_parse(src, opts, wb, allocator) or_return
 	case: return tape.Bad_Option{"spec"}
 	}
+	apply_fill_merged(wb, sopts, opts.budget) or_return
 	apply_hidden_filters(wb, sopts) or_return
 	// An explicit single-sheet read whose only sheet was skipped as hidden is refused, not emptied.
 	if !sopts.all_sheets && len(wb.sheets) == 0 {
 		return fault_at(0, .Sheet_Not_Found)
+	}
+	return nil
+}
+
+// Propagates the top-left cell value of each merged range into empty covered cells when
+// `.Fill_Merged` is set. Runs before hidden-row/column filtering so physical coordinates match.
+@(private, require_results)
+apply_fill_merged :: proc(wb: ^Parsed_Workbook, sopts: Sheet_Options, budget: tape.Budget) -> (err: tape.Error) {
+	if .Fill_Merged not_in sopts.flags {
+		return nil
+	}
+	node_cell_cap := DEFAULT_MAX_CELLS
+	if budget.nodes > 0 {
+		node_cell_cap = min(node_cell_cap, u64(budget.nodes))
+	}
+	mem_limit := budget.memory if budget.memory > 0 else DEFAULT_MAX_INFLATE
+	total_cells := u64(0)
+	a := wb.allocator
+	for &ps in wb.sheets {
+		if len(ps.merges) == 0 || len(ps.rows) == 0 {
+			continue
+		}
+		Merge_Val :: struct {
+			m:    Parsed_Merge,
+			cell: Cell,
+		}
+		active := make([dynamic]Merge_Val, 0, len(ps.merges), a)
+		defer delete(active)
+
+		find_row_idx :: proc "contextless" (rows: []Parsed_Row, row_num: u32) -> (idx: int, ok: bool) {
+			lo, hi := 0, len(rows)
+			for lo < hi {
+				mid := lo + (hi - lo) / 2
+				if rows[mid].row_num < row_num {
+					lo = mid + 1
+				} else {
+					hi = mid
+				}
+			}
+			if lo < len(rows) && rows[lo].row_num == row_num {
+				return lo, true
+			}
+			return -1, false
+		}
+
+		for m in ps.merges {
+			if m.row_lo == m.row_hi && m.col_lo == m.col_hi { continue }
+			ri, rok := find_row_idx(ps.rows[:], m.row_lo)
+			if !rok { continue }
+			if m.col_lo < ps.col_offset { continue }
+			c0 := int(m.col_lo - ps.col_offset)
+			r0 := ps.rows[ri]
+			if c0 >= int(r0.cell_n) { continue }
+			tc := ps.cells[r0.cell_lo + u32(c0)]
+			if tc.kind == .Empty { continue }
+			append(&active, Merge_Val{m = m, cell = tc}) or_return
+		}
+		if len(active) == 0 {
+			continue
+		}
+
+		new_cells := make([dynamic]Cell, 0, len(ps.cells), a)
+		defer if err != nil { delete(new_cells) }
+		row_buf := make([dynamic]Cell, a)
+		defer delete(row_buf)
+
+		new_max := 0
+		for &row in ps.rows {
+			clear(&row_buf)
+			orig := ps.cells[row.cell_lo:][:row.cell_n]
+			append(&row_buf, ..orig) or_return
+			for mv in active {
+				if row.row_num < mv.m.row_lo || row.row_num > mv.m.row_hi { continue }
+				c_lo := int(mv.m.col_lo) - int(ps.col_offset)
+				c_hi := int(mv.m.col_hi) - int(ps.col_offset)
+				if c_hi < 0 { continue }
+				if c_lo < 0 { c_lo = 0 }
+				if ps.col_limit > 0 && c_hi >= int(ps.col_limit) {
+					c_hi = int(ps.col_limit) - 1
+				}
+				if c_hi >= MAX_SHEET_COLS {
+					c_hi = MAX_SHEET_COLS - 1
+				}
+				if c_hi < c_lo { continue }
+				if c_hi + 1 > len(row_buf) {
+					need := u64(c_hi + 1)
+					if need > node_cell_cap || need > mem_limit / size_of(Cell) {
+						return tape.Exceeded{at = 0, kind = .Memory if need > mem_limit / size_of(Cell) else .Nodes}
+					}
+					old_n := len(row_buf)
+					resize(&row_buf, c_hi + 1) or_return
+					for k in old_n ..< len(row_buf) {
+						row_buf[k] = {kind = .Empty}
+					}
+				}
+				for ci in c_lo ..= c_hi {
+					if row_buf[ci].kind == .Empty {
+						row_buf[ci] = mv.cell
+					}
+				}
+			}
+			for len(row_buf) > 0 && row_buf[len(row_buf) - 1].kind == .Empty {
+				pop(&row_buf)
+			}
+			new_lo := u32(len(new_cells))
+			if len(row_buf) > 0 {
+				rn := u64(len(row_buf))
+				if rn > node_cell_cap || total_cells > node_cell_cap - rn {
+					return tape.Exceeded{at = 0, kind = .Nodes}
+				}
+				if (u64(len(new_cells)) + rn) * size_of(Cell) > mem_limit {
+					return tape.Exceeded{at = 0, kind = .Memory}
+				}
+				append(&new_cells, ..row_buf[:]) or_return
+				total_cells += rn
+			}
+			row.cell_lo = new_lo
+			row.cell_n = u32(len(row_buf))
+			if int(row.cell_n) > new_max {
+				new_max = int(row.cell_n)
+			}
+		}
+		delete(ps.cells)
+		ps.cells = new_cells
+		ps.max_cols = new_max
 	}
 	return nil
 }
@@ -166,6 +334,9 @@ apply_hidden_filters :: proc(wb: ^Parsed_Workbook, sopts: Sheet_Options) -> (err
 @(private)
 sheet_data_rows :: proc "contextless" (ps: ^Parsed_Sheet, header_row: u16) -> (hdr_idx: int, data_start: int, virtual: bool) {
 	if header_row == 0 {
+		if ps.table_no_header_row {
+			return 0, 0, true
+		}
 		return 0, 1, false
 	}
 	want := u32(header_row)
@@ -299,9 +470,9 @@ sheet_header_slab_bytes :: proc "contextless" (wb: ^Parsed_Workbook, ps: ^Parsed
 	hdr_scratch: [64]u8
 	total := u64(0)
 	if virtual {
-		col_buf: [8]u8
+		col_buf: [64]u8
 		for ci in 0 ..< width {
-			total += u64(len(col_index_to_letters(ci, col_buf[:])))
+			total += u64(len(sheet_virtual_header_text(wb, ps, ci, col_buf[:])))
 		}
 		return total
 	}
@@ -320,7 +491,7 @@ estimate_document_footprint :: proc "contextless" (wb: ^Parsed_Workbook, sopts: 
 	if sopts.all_sheets {
 		total_nodes = 1
 		for &ps in wb.sheets {
-			has_facts := len(ps.formulas) > 0 || len(ps.comments) > 0 || len(ps.merges) > 0
+			has_facts := len(ps.formulas) > 0 || len(ps.comments) > 0 || len(ps.merges) > 0 || len(ps.links) > 0
 			total_nodes += 2 // sheet key + sheet array
 			total_slab += u64(ps.name_n)
 			if sopts.no_header {
@@ -363,7 +534,7 @@ estimate_document_footprint :: proc "contextless" (wb: ^Parsed_Workbook, sopts: 
 		return 1, 0
 	}
 	ps := &wb.sheets[0]
-	has_facts := len(ps.formulas) > 0 || len(ps.comments) > 0 || len(ps.merges) > 0
+	has_facts := len(ps.formulas) > 0 || len(ps.comments) > 0 || len(ps.merges) > 0 || len(ps.links) > 0
 	if sopts.no_header {
 		total_nodes = 1
 		start := sheet_no_header_start(ps, sopts.header_row)

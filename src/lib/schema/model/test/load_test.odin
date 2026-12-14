@@ -1182,12 +1182,10 @@ refuse_finds_a_repeated_key_inside_an_unknown_member :: proc(t: ^testing.T) {
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
-	Case :: struct { text, pointer: string }
-	cases := []Case{
+	for c in ([]struct { text, pointer: string }{
 		{`{"k":1,"extra":{"p":1,"q":{"r":1,"r":2}}}`, "/extra/q/r"},
 		{`{"k":1,"extra":[{"p":1},{"p":1,"p":2}]}`, "/extra/1/p"},
-	}
-	for c in cases {
+	}) {
 		// A document built keeping repeats meets the refusal in the load, the load's own build in its walk.
 		doc := built(t, c.text, opts = {dups = .All})
 		defer tape.destroy(&doc)
@@ -1198,14 +1196,25 @@ refuse_finds_a_repeated_key_inside_an_unknown_member :: proc(t: ^testing.T) {
 		testing.expect_value(t, me.pointer, c.pointer)
 		model.error_destroy(err)
 
-		err = doc_load(&m, c.text, &out)
-		me, _ = err.(model.Model_Error)
-		testing.expect_value(t, me.kind, model.Error_Kind.Duplicate_Key)
-		model.error_destroy(err)
-
-		testing.expect_value(t, doc_load(&m, c.text, &out, opts = {dups = .Last}), nil)
+		expect_dup_refused(t, &m, c.text, with_sink = false)
+		testing.expect_value(t, both_load(t, &m, c.text, &out, opts = {dups = .Last}), nil)
 		testing.expect_value(t, out.k, 1)
 	}
+
+	// A type the streaming walk cannot stream falls back to a built document and still refuses repeats in unknown members.
+	Unstreamed_Rec :: struct {
+		x: i64 `model:"optional"`,
+		u: union { i64, string } `model:"optional"`,
+	}
+	um, ucerr := model.compile(nil, Unstreamed_Rec)
+	defer model.destroy(&um)
+	testing.expect_value(t, ucerr, nil)
+	for bad in ([]string{`{"zz":{"q":1,"q":2},"x":1}`, `{"zz":[{"q":1,"q":2}],"x":1}`}) {
+		expect_dup_refused(t, &um, bad, with_sink = false)
+	}
+	uok: Unstreamed_Rec
+	testing.expect_value(t, both_load(t, &um, `{"zz":{"q":1},"x":1}`, &uok, opts = {dups = .Refuse}), nil)
+	testing.expect_value(t, uok.x, i64(1))
 }
 
 @(test)
@@ -1255,10 +1264,10 @@ consistent_duplicate_policy_across_all_entrypoints :: proc(t: ^testing.T) {
 	defer model.destroy(&sink)
 
 	// The default policy refuses a repeated key at every entry point.
-	for path in Load_Path {
-		model.sink_clear(&sink)
-		err := load_by(path, &m, dup_text, &v, &sink)
-		testing.expect(t, err != nil && len(sink.entries) == 1 && sink.entries[0].kind == .Duplicate_Key)
+	expect_dup_refused(t, &m, dup_text)
+
+	expect_sink_dup :: proc(t: ^testing.T, sink: ^model.Sink, err: model.Error, loc := #caller_location) {
+		testing.expect(t, err != nil && len(sink.entries) == 1 && sink.entries[0].kind == .Duplicate_Key, loc = loc)
 		model.error_destroy(err)
 	}
 
@@ -1266,21 +1275,15 @@ consistent_duplicate_policy_across_all_entrypoints :: proc(t: ^testing.T) {
 	defer tape.destroy(&doc)
 	testing.expect_value(t, berr, nil)
 	model.sink_clear(&sink)
-	err := model.load_document(&m, &doc, &v, &sink)
-	testing.expect(t, err != nil && len(sink.entries) == 1 && sink.entries[0].kind == .Duplicate_Key)
-	model.error_destroy(err)
+	expect_sink_dup(t, &sink, model.load_document(&m, &doc, &v, &sink))
 
 	mv := []rules.Member_Value{{"n", i64(1)}, {"n", i64(2)}}
 	model.sink_clear(&sink)
-	err = model.load_value(&m, mv, &v, &sink)
-	testing.expect(t, err != nil && len(sink.entries) == 1 && sink.entries[0].kind == .Duplicate_Key)
-	model.error_destroy(err)
+	expect_sink_dup(t, &sink, model.load_value(&m, mv, &v, &sink))
 
 	existing := Item{n = 10}
 	model.sink_clear(&sink)
-	err = model.patch(&m, &existing, dup_src, &mock.FMT, &mock.READS, &sink)
-	testing.expect(t, err != nil && len(sink.entries) == 1 && sink.entries[0].kind == .Duplicate_Key)
-	model.error_destroy(err)
+	expect_sink_dup(t, &sink, model.patch(&m, &existing, dup_src, &mock.FMT, &mock.READS, &sink))
 	testing.expect_value(t, existing.n, 10)
 
 	v = {}
@@ -1292,8 +1295,7 @@ consistent_duplicate_policy_across_all_entrypoints :: proc(t: ^testing.T) {
 	testing.expect_value(t, v.n, 7)
 
 	bad := model.load(&m, dup_src, &mock.FMT, &mock.READS, &v, nil, {dups = .All})
-	me, ok := bad.(model.Model_Error)
-	testing.expect(t, ok && me.kind == .Bad_Option)
+	expect_kind(t, bad, .Bad_Option)
 	model.error_destroy(bad)
 }
 

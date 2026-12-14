@@ -199,9 +199,9 @@ eval_apply :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, owne
 		}
 		return ok
 	case .Unique:
-		return true if k != .Array else check_unique_items(h, doc, node, owner, at)
+		return true if k != .Array else check_unique_items(h, rules.Node_Ref{doc, node}, owner, at)
 	case .Keys:
-		return true if k != .Array else check_key_constraints(h, doc, node, ap.extra.keys, owner, at, emit)
+		return true if k != .Array else check_key_constraints(h, rules.Node_Ref{doc, node}, ap.extra.keys, owner, at, emit)
 	case .Const, .Enum:
 		val := rules.Value(rules.Node_Ref{doc = doc, node = node})
 		for op_v in ap.extra.operands {
@@ -218,7 +218,7 @@ eval_apply :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, owne
 	case .Unevaluated_Properties:
 		return true if k != .Object else eval_unevaluated_properties(h, doc, node, owner, ap, emit)
 	case .Unevaluated_Items:
-		return true if k != .Array else eval_unevaluated_items(h, doc, node, owner, ap, emit)
+		return true if k != .Array else eval_unevaluated_items(h, rules.Node_Ref{doc, node}, owner, ap, emit)
 	}
 	return true
 }
@@ -336,58 +336,63 @@ object_has_key :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, 
 	return p == .Found
 }
 
-@(private = "file")
-check_unique_items :: #force_no_inline proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, owner: ^Record, at: u64) -> bool #no_bounds_check {
-	r := tape.Reader{doc = doc}
-	// Stack-backed fast path for <= 32 plain unescaped strings.
-	if h.budget.steps == 0 && doc.format != nil && .Binary not_in doc.format.caps {
-		it0, p0, cerr0 := tape.children(r, node, h.scratch)
-		if cerr0 != nil {
+@(private)
+check_unique_items :: #force_no_inline proc(h: ^Checker, src: $S, owner: ^Record, at: u64) -> bool #no_bounds_check {
+	IS_DOC :: S == rules.Node_Ref
+	when IS_DOC {
+		doc, node := src.doc, src.node
+		r := tape.Reader{doc = doc}
+		// Stack-backed fast path for <= 32 plain unescaped strings.
+		if h.budget.steps == 0 && doc.format != nil && .Binary not_in doc.format.caps {
+			it0, p0, cerr0 := tape.children(r, node, h.scratch)
+			if cerr0 != nil {
+				h.fatal = .No_Memory
+				return false
+			}
+			if p0 != .Found {
+				tape.destroy_children(&it0)
+				return true
+			}
+			slots: [64]u32
+			items: [32]string = ---
+			n := 0
+			fast_ok := true
+			for {
+				_, ch, cp := tape.next_child(r, &it0)
+				if cp != .Found { break }
+				tok := doc.nodes[ch]
+				if tok.kind != .String || (tok.spelling & tape.SPELLING_DECODE != 0) || n >= 32 {
+					fast_ok = false
+					break
+				}
+				s := string(doc.src[tok.lo:][:tok.n])
+				hv := member_hash(s) & 63
+				for {
+					slot := slots[hv]
+					if slot == 0 {
+						slots[hv] = u32(n + 1)
+						items[n] = s
+						n += 1
+						break
+					}
+					if items[slot - 1] == s {
+						tape.destroy_children(&it0)
+						emit_or_first(h, .Not_Unique, at, "uniqueItems", "", owner)
+						return false
+					}
+					hv = (hv + 1) & 63
+				}
+			}
+			tape.destroy_children(&it0)
+			if fast_ok { return true }
+		}
+		cnt, _, lerr := tape.length(r, node, h.scratch)
+		if lerr != nil {
 			h.fatal = .No_Memory
 			return false
 		}
-		if p0 != .Found {
-			tape.destroy_children(&it0)
-			return true
-		}
-		slots: [64]u32
-		items: [32]string = ---
-		n := 0
-		fast_ok := true
-		for {
-			_, ch, cp := tape.next_child(r, &it0)
-			if cp != .Found { break }
-			tok := doc.nodes[ch]
-			if tok.kind != .String || (tok.spelling & tape.SPELLING_DECODE != 0) || n >= 32 {
-				fast_ok = false
-				break
-			}
-			s := string(doc.src[tok.lo:][:tok.n])
-			hv := member_hash(s) & 63
-			for {
-				slot := slots[hv]
-				if slot == 0 {
-					slots[hv] = u32(n + 1)
-					items[n] = s
-					n += 1
-					break
-				}
-				if items[slot - 1] == s {
-					tape.destroy_children(&it0)
-					emit_or_first(h, .Not_Unique, at, "uniqueItems", "", owner)
-					return false
-				}
-				hv = (hv + 1) & 63
-			}
-		}
-		tape.destroy_children(&it0)
-		if fast_ok { return true }
-	}
-
-	cnt, _, lerr := tape.length(r, node, h.scratch)
-	if lerr != nil {
-		h.fatal = .No_Memory
-		return false
+	} else {
+		cnt := len(src)
 	}
 	if cnt <= 1 { return true }
 	// `heads` maps a value hash to the newest item with it, and each item links to the previous one with the same hash.
@@ -407,18 +412,27 @@ check_unique_items :: #force_no_inline proc(h: ^Checker, doc: ^tape.Document, no
 		return false
 	}
 	defer delete(heads)
-	it, p, cerr := tape.children(r, node, h.scratch)
-	if cerr != nil {
-		h.fatal = .No_Memory
-		return false
+	when IS_DOC {
+		it, p, cerr := tape.children(r, node, h.scratch)
+		if cerr != nil {
+			h.fatal = .No_Memory
+			return false
+		}
+		defer tape.destroy_children(&it)
+		if p != .Found { return true }
 	}
-	defer tape.destroy_children(&it)
-	if p != .Found { return true }
 	for n := 0; n < cnt; n += 1 {
-		_, ch, cp := tape.next_child(r, &it)
-		if cp != .Found { break }
+		ch: tape.Node_Index
+		val: rules.Value
+		when IS_DOC {
+			cp: tape.Presence
+			_, ch, cp = tape.next_child(r, &it)
+			if cp != .Found { break }
+			val = rules.Node_Ref{doc = doc, node = ch}
+		} else {
+			val = src[n]
+		}
 		if !charge_step_one(h) { return false }
-		val := rules.Value(rules.Node_Ref{doc = doc, node = ch})
 		hv, verr := rules.value_hash(val, h.dups, h.scratch)
 		if verr != nil {
 			h.fatal = .No_Memory
@@ -427,7 +441,12 @@ check_unique_items :: #force_no_inline proc(h: ^Checker, doc: ^tape.Document, no
 		head := heads[hv]
 		for i := head; i > 0; i = items[i - 1].prev {
 			if !charge_step_one(h) { return false }
-			eq, eerr := rules.value_equal(val, rules.Value(rules.Node_Ref{doc = doc, node = items[i - 1].node}), h.dups, h.scratch)
+			when IS_DOC {
+				prev_val := rules.Value(rules.Node_Ref{doc = doc, node = items[i - 1].node})
+			} else {
+				prev_val := src[i - 1]
+			}
+			eq, eerr := rules.value_equal(val, prev_val, h.dups, h.scratch)
 			if eerr != nil {
 				h.fatal = .No_Memory
 				return false
@@ -446,49 +465,61 @@ check_unique_items :: #force_no_inline proc(h: ^Checker, doc: ^tape.Document, no
 	return true
 }
 
-@(private = "file", cold)
-check_key_constraints :: #force_no_inline proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, keys: []rules.Key_Constraint, owner: ^Record, at: u64, emit: bool) -> bool #no_bounds_check {
-	r := tape.Reader{doc = doc}
-	cnt, _, lerr := tape.length(r, node, h.scratch)
-	if lerr != nil {
-		h.fatal = .No_Memory
-		return false
-	}
-	if cnt <= 1 || len(keys) == 0 { return true }
-
-	elems, eerr := make([]tape.Node_Index, cnt, h.scratch)
-	if eerr != nil {
-		h.fatal = .No_Memory
-		return false
-	}
-	defer delete(elems, h.scratch)
-	it, p, cerr := tape.children(r, node, h.scratch)
-	if cerr != nil {
-		h.fatal = .No_Memory
-		return false
-	}
-	n_elems := 0
-	if p == .Found {
-		for n_elems < cnt {
-			_, ch, cp := tape.next_child(r, &it)
-			if cp != .Found { break }
-			elems[n_elems] = ch
-			n_elems += 1
+@(private, cold)
+check_key_constraints :: #force_no_inline proc(h: ^Checker, src: $S, keys: []rules.Key_Constraint, owner: ^Record, at: u64, emit: bool) -> bool #no_bounds_check {
+	IS_DOC :: S == rules.Node_Ref
+	when IS_DOC {
+		doc, node := src.doc, src.node
+		r := tape.Reader{doc = doc}
+		cnt, _, lerr := tape.length(r, node, h.scratch)
+		if lerr != nil {
+			h.fatal = .No_Memory
+			return false
 		}
+		if cnt <= 1 || len(keys) == 0 { return true }
+
+		elems, eerr := make([]tape.Node_Index, cnt, h.scratch)
+		if eerr != nil {
+			h.fatal = .No_Memory
+			return false
+		}
+		defer delete(elems, h.scratch)
+		it, p, cerr := tape.children(r, node, h.scratch)
+		if cerr != nil {
+			h.fatal = .No_Memory
+			return false
+		}
+		n_elems := 0
+		if p == .Found {
+			for n_elems < cnt {
+				_, ch, cp := tape.next_child(r, &it)
+				if cp != .Found { break }
+				elems[n_elems] = ch
+				n_elems += 1
+			}
+		}
+		tape.destroy_children(&it)
+		if n_elems <= 1 { return true }
+	} else {
+		elems := src
+		n_elems := len(elems)
+		if n_elems <= 1 || len(keys) == 0 { return true }
 	}
-	tape.destroy_children(&it)
-	if n_elems <= 1 { return true }
 
 	Entry :: struct {
 		row:  int,
 		prev: int,
+	}
+	Val_Slot :: tape.Node_Index when IS_DOC else rules.Value
+	slot_value :: #force_inline proc(src: S, slot: Val_Slot) -> rules.Value {
+		when IS_DOC { return rules.Node_Ref{doc = src.doc, node = slot} } else { return slot }
 	}
 
 	all_ok := true
 	for kc in keys {
 		klen := len(kc.members)
 		if klen == 0 { continue }
-		row_vals, rverr := make([]tape.Node_Index, n_elems * klen, h.scratch)
+		row_vals, rverr := make([]Val_Slot, n_elems * klen, h.scratch)
 		if rverr != nil {
 			h.fatal = .No_Memory
 			return false
@@ -512,25 +543,36 @@ check_key_constraints :: #force_no_inline proc(h: ^Checker, doc: ^tape.Document,
 		for row_idx in 0 ..< n_elems {
 			if h.fatal != .None { break }
 			if !charge_step_one(h) { break }
-			row_node := elems[row_idx]
-			if doc.nodes[row_node].kind != .Object { continue }
+			row := elems[row_idx]
+			when IS_DOC {
+				if doc.nodes[row].kind != .Object { continue }
+			} else {
+				if rules.value_kind(row) != .Object { continue }
+			}
 
 			base := row_idx * klen
 			found_all := true
 			for mname, j in kc.members {
-				val_node, mp := tape.member(r, row_node, mname, h.dups)
-				if mp != .Found || doc.nodes[val_node].kind == .Null {
-					found_all = false
-					break
+				when IS_DOC {
+					val_slot, mp := tape.member(r, row, mname, h.dups)
+					if mp != .Found || doc.nodes[val_slot].kind == .Null {
+						found_all = false
+						break
+					}
+				} else {
+					val_slot, has := lookup_val_member(row, mname, h.dups)
+					if !has || rules.value_kind(val_slot) == .Null {
+						found_all = false
+						break
+					}
 				}
-				row_vals[base + j] = val_node
+				row_vals[base + j] = val_slot
 			}
 			if !found_all { continue }
 
 			hv := u64(0x9E3779B97F4A7C15)
 			for j in 0 ..< klen {
-				v := rules.Value(rules.Node_Ref{doc = doc, node = row_vals[base + j]})
-				vh, verr := rules.value_hash(v, h.dups, h.scratch)
+				vh, verr := rules.value_hash(slot_value(src, row_vals[base + j]), h.dups, h.scratch)
 				if verr != nil {
 					h.fatal = .No_Memory
 					break
@@ -546,9 +588,7 @@ check_key_constraints :: #force_no_inline proc(h: ^Checker, doc: ^tape.Document,
 				prev_base := entries[cur - 1].row * klen
 				same := true
 				for j in 0 ..< klen {
-					va := rules.Value(rules.Node_Ref{doc = doc, node = row_vals[base + j]})
-					vb := rules.Value(rules.Node_Ref{doc = doc, node = row_vals[prev_base + j]})
-					eq, eq_err := rules.value_equal(va, vb, h.dups, h.scratch)
+					eq, eq_err := rules.value_equal(slot_value(src, row_vals[base + j]), slot_value(src, row_vals[prev_base + j]), h.dups, h.scratch)
 					if eq_err != nil {
 						h.fatal = .No_Memory
 						same = false

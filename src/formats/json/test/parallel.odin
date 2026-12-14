@@ -127,17 +127,12 @@ parts_build_what_one_thread_builds :: proc(t: ^testing.T) {
 			case 4:
 				opts.tolerate = {.Invalid_Utf8, .Non_Finite, .Lone_Surrogate}
 			}
-			want, werr := json.build(text, spec, opts)
-			defer tape.destroy(&want)
-			built := werr == nil
-			for threads in cuts_of(len(text)) {
-				r := testkit.serial_runner(threads)
-				builds += 1
-				if !testkit.threads_agree_against(t, json.reads(spec), json.as(spec), text, opts, &r, want, werr, fmt.tprintf("round %d text %d", round, i)) {
-					log.infof("%s", string(text))
-					return
-				}
-				valid += int(built)
+			ok, built, runs := testkit.parallel_threads_matrix(t, json.reads(spec), json.as(spec), text, opts, cuts_of(len(text))[:], fmt.tprintf("round %d text %d", round, i))
+			builds += runs
+			valid += runs if built else 0
+			if !ok {
+				log.infof("%s", string(text))
+				return
 			}
 		}
 		free_all(context.temp_allocator)
@@ -157,18 +152,11 @@ parts_build_the_suites :: proc(t: ^testing.T) {
 		if len(cuts) == 0 {
 			continue
 		}
-		want_strict, err_strict := json.build(f.data, f.spec)
-		defer tape.destroy(&want_strict)
-		want_tol, err_tol := json.build(f.data, f.spec, tolerant)
-		defer tape.destroy(&want_tol)
-		for threads in cuts {
-			r := testkit.serial_runner(threads)
-			if !testkit.threads_agree_against(t, json.reads(f.spec), json.as(f.spec), f.data, {}, &r, want_strict, err_strict, f.name) {
-				return
-			}
-			if !testkit.threads_agree_against(t, json.reads(f.spec), json.as(f.spec), f.data, tolerant, &r, want_tol, err_tol, f.name) {
-				return
-			}
+		if ok, _, _ := testkit.parallel_threads_matrix(t, json.reads(f.spec), json.as(f.spec), f.data, {}, cuts[:], f.name); !ok {
+			return
+		}
+		if ok, _, _ := testkit.parallel_threads_matrix(t, json.reads(f.spec), json.as(f.spec), f.data, tolerant, cuts[:], f.name); !ok {
+			return
 		}
 		free_all(context.temp_allocator)
 	}
@@ -180,13 +168,8 @@ parts_spell_ascii_texts_as_one_thread :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	for spec in json.Spec {
 		text := transmute([]u8)ascii_text(spec)
-		want, werr := json.build(text, spec)
-		defer tape.destroy(&want)
-		for threads in cuts_of(len(text)) {
-			r := testkit.serial_runner(threads)
-			if !testkit.threads_agree_against(t, json.reads(spec), json.as(spec), text, {}, &r, want, werr, "ascii") {
-				return
-			}
+		if ok, _, _ := testkit.parallel_threads_matrix(t, json.reads(spec), json.as(spec), text, {}, cuts_of(len(text))[:], "ascii"); !ok {
+			return
 		}
 		free_all(context.temp_allocator)
 	}
@@ -255,22 +238,11 @@ parts_allocate_on_the_calling_thread :: proc(t: ^testing.T) {
 	pool: host.Pool
 	host.pool_init(&pool, 4)
 	defer host.pool_destroy(&pool)
-	c: testkit.Caller_Only
-	only := testkit.caller_only(&c, context.allocator)
 	for spec in json.Spec {
-		src := seam_text(spec, int(spec), 300)
-		doc, err := json.build(src, spec, {runner = &pool.runner}, only)
-		testing.expectf(t, err == nil && len(doc.nodes) > 300, "%v %v %d", spec, err, len(doc.nodes))
-		tape.destroy(&doc)
-		want, werr := json.build(src, spec)
-		defer tape.destroy(&want)
-		for memory in ([]u64{1, 4096, u64(len(src)), u64(len(src)) * 4, u64(len(src)) * 64}) {
-			if !testkit.threads_fit_against(t, json.reads(spec), json.as(spec), src, {budget = {memory = memory}}, &pool.runner, want, werr, "memory") {
-				return
-			}
+		if !testkit.parallel_expect_caller_only(t, json.reads(spec), json.as(spec), seam_text(spec, int(spec), 300), {}, &pool.runner, 300) {
+			return
 		}
 	}
-	testing.expect_value(t, c.strays, 0)
 	free_all(context.temp_allocator)
 }
 
@@ -681,16 +653,6 @@ parallel_json_records_equal_serial :: proc(t: ^testing.T) {
 	}
 }
 
-// Custom allocator that returns `.Mode_Not_Implemented` for `.Query_Features` while forwarding allocations (must safely fall back to serial).
-@(private = "file")
-unknown_alloc_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
-	if mode == .Query_Features {
-		return nil, .Mode_Not_Implemented
-	}
-	backing := (^runtime.Allocator)(data)^
-	return backing.procedure(backing.data, mode, size, alignment, old_memory, old_size, loc)
-}
-
 @(test)
 parallel_json_typed_root_and_spine :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -767,14 +729,17 @@ parallel_json_typed_root_and_spine :: proc(t: ^testing.T) {
 		testing.expectf(t, len(track.allocation_map) == 0 && len(track.bad_free_array) == 0, "tracking leaks=%d bad_frees=%d", len(track.allocation_map), len(track.bad_free_array))
 	}
 
-	// Unknown allocator (must fall back safely to serial)
+	// Unknown allocator (`testkit.Guarded` returns `.Mode_Not_Implemented` on `.Query_Features`, falling back safely to serial)
 	{
-		backing := runtime.heap_allocator()
-		ua := runtime.Allocator{unknown_alloc_proc, &backing}
+		g: testkit.Guarded
+		testkit.guarded_init(&g, runtime.heap_allocator())
+		defer testkit.guarded_destroy(&g)
+		ua := testkit.guarded_allocator(&g)
 		env: Log_Envelope
 		err := json.unmarshal(src, &env, .Json, {borrow_strings = true}, {runner = &pool.runner}, ua)
 		testing.expectf(t, err == nil && len(env.items) == 5500, "unknown alloc err=%v", err)
 		free_items(env.items, true, ua)
+		testing.expect(t, testkit.guarded_check(&g))
 	}
 
 	// temp_allocator (`.Blocks` class)

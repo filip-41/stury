@@ -198,6 +198,17 @@ pieces_agree_fixture_twitter_json5 :: proc(t: ^testing.T) {
 	check_fixture_pieces(t, FIXTURES[2], .Json5, 0x91ece8)
 }
 
+@(private = "file")
+all_single_cuts :: proc(n: int) -> [][]int {
+	singles := make([]int, n + 1, context.temp_allocator)
+	cuts := make([][]int, n + 1, context.temp_allocator)
+	for k in 0 ..= n {
+		singles[k] = k
+		cuts[k] = singles[k:k + 1]
+	}
+	return cuts
+}
+
 // Split at every byte, a read whose paths a limit settles judges the text past them as a read of the whole text does,
 // and a scan keeps the same nodes.
 @(test)
@@ -207,12 +218,7 @@ pieces_judge_the_text_past_a_limit :: proc(t: ^testing.T) {
 	whole := []string{`[1,2,3]`, `[1,[2,3],{"a":4}]`, `{"a":[1,[2]],"b":[3]}`, "[1, /* c */ 2, x", "[1,2] // c", `{"a":[1 /* c */]} /* d */`}
 	for texts in ([][]string{LIMITED_TEXTS, whole}) {
 		for src in texts {
-			singles := make([]int, len(src) + 1, context.temp_allocator)
-			cuts_list := make([][]int, len(src) + 1, context.temp_allocator)
-			for cut in 0 ..= len(src) {
-				singles[cut] = cut
-				cuts_list[cut] = singles[cut:cut + 1]
-			}
+			cuts_list := all_single_cuts(len(src))
 			for spec in ([]json.Spec{.Json, .Jsonc}) {
 				if !testkit.pieces_agree_cuts(t, json.reads(spec), json.as(spec), transmute([]u8)src, {}, cuts_list, limited_paths, "limited", limited_limits) {
 					return
@@ -231,9 +237,7 @@ pieces_read_short_escaped_keys_as_whole_reads :: proc(t: ^testing.T) {
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_byte(&b, '[')
 	for i in 0 ..< 12 {
-		if i > 0 {
-			strings.write_byte(&b, ',')
-		}
+		if i > 0 { strings.write_byte(&b, ',') }
 		strings.write_string(&b, `{"n\u0061me":"v\u0061l","\u0069d":1,"t\u0061gs":["\n","x"],"\u00e9":{"k\u0061":null}}`)
 	}
 	strings.write_byte(&b, ']')
@@ -241,14 +245,7 @@ pieces_read_short_escaped_keys_as_whole_reads :: proc(t: ^testing.T) {
 	doc, err := json.build(src)
 	defer tape.destroy(&doc)
 	testing.expect_value(t, err, nil)
-	paths := paths_into(&doc)
-	singles := make([]int, len(src) + 1, context.temp_allocator)
-	cuts_list := make([][]int, len(src) + 1, context.temp_allocator)
-	for k in 0 ..= len(src) {
-		singles[k] = k
-		cuts_list[k] = singles[k:k + 1]
-	}
-	testkit.pieces_agree_cuts(t, json.reads(.Json), json.as(.Json), src, {}, cuts_list, paths, "escaped keys")
+	testkit.pieces_agree_cuts(t, json.reads(.Json), json.as(.Json), src, {}, all_single_cuts(len(src)), paths_into(&doc), "escaped keys")
 }
 
 // A text of ASCII and other strings and keys split anywhere gives the spellings of the whole read.
@@ -467,9 +464,9 @@ pieces_hold_one_memory_budget :: proc(t: ^testing.T) {
 	free_all(context.temp_allocator)
 }
 
-// A window must hold the bytes from the read's `keep` to where the last one ended.
+// A window must hold the bytes from the read's `keep` to where the last one ended, and `mem.nil_allocator()` fails cleanly.
 @(test)
-pieces_refuse_a_window_with_a_gap :: proc(t: ^testing.T) {
+pieces_gap_and_nil_allocator :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	src := transmute([]u8)string(`{"a": [1, 2, 3], "b": "x"}`)
 	p := tape.Pieces{allocator = context.allocator}
@@ -478,15 +475,23 @@ pieces_refuse_a_window_with_a_gap :: proc(t: ^testing.T) {
 	testing.expect(t, err == nil && p.more && p.at == 10)
 	keep := p.keep
 	p.from = keep + 1
-	err = json.validate(src[keep + 1:], .Json, {pieces = &p})
-	_, gap := err.(tape.Piece_Gap)
-	testing.expectf(t, gap, "a window past keep: %v", err)
+	_, gap := json.validate(src[keep + 1:], .Json, {pieces = &p}).(tape.Piece_Gap)
+	testing.expect(t, gap)
 	p.from = keep
-	err = json.validate(src[keep:9], .Json, {pieces = &p})
-	_, gap = err.(tape.Piece_Gap)
-	testing.expectf(t, gap, "a window short of at: %v", err)
+	_, gap = json.validate(src[keep:9], .Json, {pieces = &p}).(tape.Piece_Gap)
+	testing.expect(t, gap)
 	p.from, p.last = keep, true
 	testing.expect(t, json.validate(src[keep:], .Json, {pieces = &p}) == nil && !p.more)
+
+	// `Pieces{allocator = mem.nil_allocator()}` hits `piece_open_grow` and JSONC comment-run append cleanly.
+	p1 := tape.Pieces{allocator = mem.nil_allocator(), more = true}
+	defer tape.destroy(&p1)
+	testing.expect(t, json.validate(transmute([]u8)string(`[1, 2`), .Json, {pieces = &p1}, mem.nil_allocator()) == runtime.Allocator_Error.Out_Of_Memory)
+	p2 := tape.Pieces{allocator = mem.nil_allocator(), more = true}
+	defer tape.destroy(&p2)
+	doc2, err2 := json.build(transmute([]u8)string(`/* c1 */ /* c2`), .Jsonc, {pieces = &p2})
+	defer tape.destroy(&doc2)
+	testing.expect(t, err2 == runtime.Allocator_Error.Out_Of_Memory)
 }
 
 // A token far longer than a window is read on in each window from where the last stopped. A validate whose windows
@@ -637,88 +642,58 @@ pieces_read_a_long_json5_identifier_once :: proc(t: ^testing.T) {
 	delete(src)
 }
 
-// Runs of comments far longer than a window where a value, a key and a colon must start, past a value, with the run's
-// comma in it and before it, in empty containers and before and past the root, with block and line comments that hold
-// brackets and quotes and every kind of line end. The run past the first member's value is `LONG`, and the rest a 64th
-// of it.
+@(private = "file")
+check_long_filler_run :: proc(t: ^testing.T, spec: json.Spec, body: string, split_colon: bool, name: string) {
+	short := comment_run_text(body, LONG / 64)
+	long := comment_run_text(body, LONG / 2)
+	defer delete(short)
+	defer delete(long)
+	parts := []string{"{", `"a"`, ":", "1", ",", `"b"`, ": [", "2", "],", `"c": {`, `}, "d": [3,`, `4], "e": [`, "]}"}
+	b := strings.builder_make(0, 2 * len(long) + (len(parts) + 1) * (len(short) + 16))
+	defer strings.builder_destroy(&b)
+	for part, i in parts {
+		if i == 4 {
+			fmt.sbprintf(&b, "%s,%s", long, long)
+		} else if split_colon && i == 6 {
+			fmt.sbprintf(&b, "%s:%s[", short, short)
+		} else if !split_colon && i == 5 {
+			fmt.sbprintf(&b, "%s\"b\": [", short)
+		} else if !split_colon && i == 6 {
+			continue
+		} else {
+			fmt.sbprintf(&b, "%s%s", short, part)
+		}
+	}
+	strings.write_string(&b, short)
+	paths := [][]tape.Step{
+		{tape.Name("a")},
+		{tape.Name("b"), tape.Index(0)},
+		{tape.Name("c")},
+		{tape.Name("d"), tape.Index(1)},
+		{tape.Name("e")},
+	}
+	long_token_agrees(t, transmute([]u8)strings.to_string(b), spec, paths, 0x01, name)
+}
+
+// Runs of comments and white space far longer than a window across every token boundary and line-end form.
 @(test)
 pieces_read_long_comment_runs_once :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	// Each comment holds a run of text, so that the run's comments are few to its bytes.
 	X :: "0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz"
 	JSONC :: "/* a { [ \"x' é " + X + " */ // } ] \" ' , { " + X + "\n\t/* \r\n" + X + " */\r" +
 		"// \"q\" [" + X + "\r\n/**/ // " + X + "\r"
 	JSON5 :: JSONC + "\v\f\u00a0\ufeff\u2028// } " + X + "\u2029/* \u2028 " + X + " */\u2029 "
-	for spec in ([]json.Spec{.Jsonc, .Json5}) {
-		body := JSONC if spec == .Jsonc else JSON5
-		short := comment_run_text(body, LONG / 64)
-		long := comment_run_text(body, LONG / 2)
-		parts := []string{"{", `"a"`, ":", "1", ",", `"b": [`, "2", "],", `"c": {`, `}, "d": [3,`, `4], "e": [`, "]}"}
-		b := strings.builder_make(0, 2 * len(long) + (len(parts) + 1) * (len(short) + 16))
-		for part, i in parts {
-			// Past the first value the run holds its comma.
-			if i == 4 {
-				fmt.sbprintf(&b, "%s,%s", long, long)
-				continue
-			}
-			fmt.sbprintf(&b, "%s%s", short, part)
-		}
-		strings.write_string(&b, short)
-		delete(short)
-		delete(long)
-		src := transmute([]u8)strings.to_string(b)
-		paths := [][]tape.Step{
-			{tape.Name("a")},
-			{tape.Name("b"), tape.Index(0)},
-			{tape.Name("c")},
-			{tape.Name("d"), tape.Index(1)},
-			{tape.Name("e")},
-		}
-		long_token_agrees(t, src, spec, paths, 0x01, "comments")
-		strings.builder_destroy(&b)
-	}
+	check_long_filler_run(t, .Jsonc, JSONC, false, "comments")
+	check_long_filler_run(t, .Json5, JSON5, false, "comments")
 }
 
-// Runs of white space far longer than a window where a value, a key and a colon must start, past a value, with the
-// run's comma in it, past a key with its colon in it, in empty containers and before and past the root, with every
-// kind of line end, runs of spaces with none, and in JSON5 runs of its own white space, whose characters windows cut.
-// The run past the first member's value is `LONG`, and the rest a 64th of it.
 @(test)
 pieces_read_long_white_space_runs_once :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	bodies := []string{" \t\r\n  \n\r\n\t", "    ", "\u00a0 \u3000\ufeff\v ", "\u00a0\u2028 \u3000"}
 	for spec in ([]json.Spec{.Json, .Jsonc, .Json5}) {
-		// Past the first two, JSON5's own white space, of odd length so that windows cut its characters, with and
-		// without a line end.
-		bodies := []string{" \t\r\n  \n\r\n\t", "    ", "\u00a0 \u3000\ufeff\v ", "\u00a0\u2028 \u3000"}
 		for body in bodies[:4 if spec == .Json5 else 2] {
-			short := comment_run_text(body, LONG / 64)
-			long := comment_run_text(body, LONG / 2)
-			parts := []string{"{", `"a"`, ":", "1", ",", `"b"`, ": [", "2", "],", `"c": {`, `}, "d": [3,`, `4], "e": [`, "]}"}
-			b := strings.builder_make(0, 2 * len(long) + (len(parts) + 1) * (len(short) + 16))
-			for part, i in parts {
-				// Past the first value the run holds its comma, and past the second key its colon.
-				switch i {
-				case 4:
-					fmt.sbprintf(&b, "%s,%s", long, long)
-				case 6:
-					fmt.sbprintf(&b, "%s:%s[", short, short)
-				case:
-					fmt.sbprintf(&b, "%s%s", short, part)
-				}
-			}
-			strings.write_string(&b, short)
-			delete(short)
-			delete(long)
-			src := transmute([]u8)strings.to_string(b)
-			paths := [][]tape.Step{
-				{tape.Name("a")},
-				{tape.Name("b"), tape.Index(0)},
-				{tape.Name("c")},
-				{tape.Name("d"), tape.Index(1)},
-				{tape.Name("e")},
-			}
-			long_token_agrees(t, src, spec, paths, 0x01, "white space")
-			strings.builder_destroy(&b)
+			check_long_filler_run(t, spec, body, true, "white space")
 		}
 	}
 }
@@ -872,11 +847,7 @@ records_in_pieces_agree_with_whole_records :: proc(t: ^testing.T) {
 		src := transmute([]u8)c.text
 		reads, f := json.reads(c.spec), json.as(c.spec)
 		cuts_list := make([dynamic][]int, 0, len(src) + 8, context.temp_allocator)
-		singles := make([]int, len(src) + 1, context.temp_allocator)
-		for k in 0 ..= len(src) {
-			singles[k] = k
-			append(&cuts_list, singles[k:k + 1])
-		}
+		append(&cuts_list, ..all_single_cuts(len(src)))
 		for size in ([]int{1, 2, 3, 7, 64, 100, 300}) {
 			append(&cuts_list, testkit.cuts_by(len(src), size))
 		}
@@ -904,9 +875,7 @@ records_in_pieces_read_a_window_at_a_time :: proc(t: ^testing.T) {
 		for a in answers[:n] {
 			append(&got, string(src[a.lo:a.hi]) if a.outcome == .Found else "missing")
 		}
-		if !p.more {
-			break
-		}
+		if !p.more { break }
 		append(&keeps, p.keep)
 		p.from = p.keep
 		end := min(p.at + 100, u64(len(src)))
@@ -915,26 +884,4 @@ records_in_pieces_read_a_window_at_a_time :: proc(t: ^testing.T) {
 	}
 	testing.expectf(t, r.err == nil && slice.equal(got[:], []string{"1", "[2]", "missing"}), "%v %q", r.err, got[:])
 	testing.expectf(t, len(keeps) > 2 && keeps[len(keeps) - 1] >= 600, "keeps %v", keeps[:])
-}
-
-@(test)
-pieces_nil_allocator_no_crash :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-
-	// 1. Opening a container with `Pieces{allocator = mem.nil_allocator()}` hits `piece_open_grow`.
-	{
-		p := tape.Pieces{allocator = mem.nil_allocator(), more = true}
-		defer tape.destroy(&p)
-		err := json.validate(transmute([]u8)string(`[1, 2`), .Json, {pieces = &p}, mem.nil_allocator())
-		testing.expect(t, err == runtime.Allocator_Error.Out_Of_Memory)
-	}
-
-	// 2. JSONC comment run cut across a piece boundary with `mem.nil_allocator()` hits `s.comments` append.
-	{
-		p := tape.Pieces{allocator = mem.nil_allocator(), more = true}
-		defer tape.destroy(&p)
-		doc, err := json.build(transmute([]u8)string(`/* c1 */ /* c2`), .Jsonc, {pieces = &p})
-		defer tape.destroy(&doc)
-		testing.expect(t, err == runtime.Allocator_Error.Out_Of_Memory)
-	}
 }

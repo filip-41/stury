@@ -7,7 +7,9 @@ import "core:strings"
 import "core:sync"
 import "core:time"
 import "stury:engine"
+import "stury:lang/jq"
 import "stury:lib/core/tape"
+import "stury:lib/query"
 import "stury:stury"
 
 // Request operation handlers (`ping`, `stats`, `compile`, `query`, `check`, `convert`/`fmt`) for `stury serve`.
@@ -313,7 +315,7 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 				obit: u32
 				switch ok_name {
 				case "schema_format": obit = 1 << 0
-				case "draft":         obit = 1 << 1
+				case "draft", "schema_draft": obit = 1 << 1
 				case "format_assert": obit = 1 << 2
 				case "dups":          obit = 1 << 3
 				case:
@@ -342,7 +344,7 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 						return
 					}
 					sfmt = sf
-				case "draft":
+				case "draft", "schema_draft":
 					s, sok := serve_field_str(doc, ocv, "opts.draft", w, id_raw, alloc)
 					if !sok { return }
 					defer delete(s, alloc)
@@ -382,7 +384,7 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 		}
 		defer delete(src_str, alloc)
 
-		entry, cached, ec, em, el, ecol = serve_compile_or_get_schema(srv, src_str, sfmt, draft, format_assert, dups, srv.o.budget, alloc)
+		entry, cached, ec, em, el, ecol = serve_compile_or_get_schema(srv, src_str, sfmt, draft, format_assert, dups, srv.budget, alloc)
 
 	case:
 		msg := fmt.aprintf(`invalid compile kind %q (expected jq, jsonpath, sql, or schema)`, kind_str, allocator = alloc)
@@ -552,22 +554,282 @@ serve_jp_emit_cb :: proc(ctx: rawptr, json_bytes: []u8, _: string) -> bool {
 }
 
 @(private)
-serve_jq_worker_setup :: proc(_: rawptr, w: ^stury.Query_Worker) -> bool {
-	w.embed_host = {
-		data       = w,
+serve_jq_hooks_init :: proc(embed_host: ^query.Embed_Host, hooks: ^jq.Hooks, data: rawptr) {
+	embed_host^ = {
+		data       = data,
 		now        = proc(_: rawptr) -> f64 { return f64(time.time_to_unix_nano(time.now())) / 1e9 },
 		random     = proc(_: rawptr, b: []u8) { runtime.rand_bytes(b) },
 		parse_json = engine.parse_json_hook,
 		decode     = engine.decode_hook,
 		encode     = engine.encode_hook,
 	}
-	w.hooks = {
-		data       = w,
+	hooks^ = {
+		data       = data,
 		markup     = engine.markup_hook,
-		parse_json = w.embed_host.parse_json,
-		now        = w.embed_host.now,
-		random     = w.embed_host.random,
-		embed_host = &w.embed_host,
+		parse_json = embed_host.parse_json,
+		now        = embed_host.now,
+		random     = embed_host.random,
+		embed_host = embed_host,
+	}
+}
+
+@(private)
+serve_jq_worker_setup :: proc(_: rawptr, w: ^stury.Query_Worker) -> bool {
+	serve_jq_hooks_init(&w.embed_host, &w.hooks, w)
+	return true
+}
+
+@(private)
+Serve_Sheet_Opts :: struct {
+	so:             tape.Sheet_Options,
+	sel_cnt:        int,
+	seen:           u32,
+	owned:          string,
+	any_set:        bool,
+	has_sheet_only: bool,
+	has_no_header:  bool,
+}
+
+@(private)
+serve_sheet_opts_destroy :: proc(ss: ^Serve_Sheet_Opts, alloc: runtime.Allocator) {
+	delete(ss.owned, alloc)
+	ss^ = {}
+}
+
+// Parses optional spreadsheet request fields shared across `query`, `check`, and `convert`.
+// Returns `(matched, ok)`: when `matched && !ok`, an error response was already sent.
+@(private)
+serve_try_parse_sheet_field :: proc(
+	ss: ^Serve_Sheet_Opts,
+	doc: ^tape.Document,
+	k: string,
+	cv: tape.Node_Index,
+	w: ^Serve_Writer,
+	id_raw: string,
+	alloc: runtime.Allocator,
+) -> (matched: bool, ok: bool) {
+	bit: u32
+	switch k {
+	case "sheet":              bit = 1 << 0
+	case "all_sheets":         bit = 1 << 1
+	case "header_row":         bit = 1 << 2
+	case "table":              bit = 1 << 3
+	case "range":              bit = 1 << 4
+	case "defined_name":       bit = 1 << 5
+	case "skip_hidden_sheets": bit = 1 << 6
+	case "skip_hidden_rows":   bit = 1 << 7
+	case "skip_hidden_cols":   bit = 1 << 8
+	case "fill_merged":        bit = 1 << 9
+	case "no_header":          bit = 1 << 10
+	case:
+		return false, true
+	}
+	if (ss.seen & bit) != 0 {
+		msg := fmt.aprintf("duplicate field %q", k, allocator = alloc)
+		defer delete(msg, alloc)
+		serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
+		return true, false
+	}
+	ss.seen |= bit
+	ss.any_set = true
+	if k == "no_header" {
+		ss.has_no_header = true
+	} else {
+		ss.has_sheet_only = true
+	}
+	switch k {
+	case "sheet", "table", "range", "defined_name":
+		s, sok := serve_field_str(doc, cv, k, w, id_raw, alloc)
+		if !sok { return true, false }
+		if len(s) == 0 {
+			delete(s, alloc)
+			msg := fmt.aprintf("%q must be a non-empty string", k, allocator = alloc)
+			defer delete(msg, alloc)
+			serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
+			return true, false
+		}
+		if k == "range" && !engine.is_valid_a1_range(s) {
+			delete(s, alloc)
+			serve_write_error(w, id_raw, "INVALID_REQUEST", `invalid "range" A1 syntax`, alloc = alloc)
+			return true, false
+		}
+		delete(ss.owned, alloc)
+		ss.owned = s
+		ss.so.sheet = s
+		switch k {
+		case "sheet":        ss.so.selector = .Sheet
+		case "table":        ss.so.selector = .Table
+		case "range":        ss.so.selector = .Range
+		case "defined_name": ss.so.selector = .Defined_Name
+		}
+		ss.sel_cnt += 1
+	case "all_sheets":
+		b, bok := serve_field_bool(doc, cv, k, w, id_raw, alloc)
+		if !bok { return true, false }
+		ss.so.all_sheets = b
+		if b { ss.sel_cnt += 1 }
+	case "header_row":
+		v, vok := decode_node_i64(doc, cv)
+		if !vok || v < 1 || v > i64(max(u16)) {
+			serve_write_error(w, id_raw, "INVALID_REQUEST", `"header_row" must be an integer in 1..65535`, alloc = alloc)
+			return true, false
+		}
+		ss.so.header_row = u16(v)
+	case "skip_hidden_sheets":
+		b, bok := serve_field_bool(doc, cv, k, w, id_raw, alloc)
+		if !bok { return true, false }
+		if b { ss.so.flags += {.Skip_Hidden_Sheets} }
+	case "skip_hidden_rows":
+		b, bok := serve_field_bool(doc, cv, k, w, id_raw, alloc)
+		if !bok { return true, false }
+		if b { ss.so.flags += {.Skip_Hidden_Rows} }
+	case "skip_hidden_cols":
+		b, bok := serve_field_bool(doc, cv, k, w, id_raw, alloc)
+		if !bok { return true, false }
+		if b { ss.so.flags += {.Skip_Hidden_Cols} }
+	case "fill_merged":
+		b, bok := serve_field_bool(doc, cv, k, w, id_raw, alloc)
+		if !bok { return true, false }
+		if b { ss.so.flags += {.Fill_Merged} }
+	case "no_header":
+		b, bok := serve_field_bool(doc, cv, k, w, id_raw, alloc)
+		if !bok { return true, false }
+		ss.so.no_header = b
+	}
+	return true, true
+}
+
+@(private)
+serve_apply_sheet_opts :: proc(
+	ss: ^Serve_Sheet_Opts,
+	sp: engine.Spec,
+	fr: ^engine.Framing,
+	ro: ^tape.Options,
+	w: ^Serve_Writer,
+	id_raw: string,
+	alloc: runtime.Allocator,
+) -> bool {
+	if !ss.any_set { return true }
+	if ss.sel_cnt > 1 {
+		serve_write_error(w, id_raw, "INVALID_REQUEST", `"sheet", "table", "range", "defined_name", and "all_sheets" are mutually exclusive`, alloc = alloc)
+		return false
+	}
+	if fe, ok := engine.entry_of_spec(sp); ok {
+		if fe.family == .Sheet {
+			ro.format = ss.so
+			if ss.so.all_sheets && fr != nil {
+				fr^ = .Single
+			}
+			return true
+		}
+		if fe.tabular && ss.has_no_header && !ss.has_sheet_only {
+			if d, is_dsv := ro.format.(tape.Dsv_Options); is_dsv {
+				d.no_header = ss.so.no_header
+				ro.format = d
+			} else {
+				ro.format = tape.Dsv_Options{no_header = ss.so.no_header}
+			}
+			return true
+		}
+		msg := fmt.aprintf("spreadsheet options apply only to XLSX/ODS input, not %s", fe.name, allocator = alloc)
+		defer delete(msg, alloc)
+		serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
+		return false
 	}
 	return true
+}
+
+// Resolves an optional `"from"` format string plus filename inference for `serve` ops.
+// When `allow_framed` is false, rejects non-single framing unless tabular or columnar-buffered.
+@(private)
+serve_resolve_from_spec :: proc(
+	has_from: bool,
+	from_str: string,
+	has_file: bool,
+	file_path: string,
+	allow_framed: bool,
+	op_name: string,
+	w: ^Serve_Writer,
+	id_raw: string,
+	alloc: runtime.Allocator,
+	default_spec: engine.Spec = nil,
+	field_label := "input",
+) -> (sp: engine.Spec, fr: engine.Framing, ok: bool) {
+	sp = default_spec if default_spec != nil else engine.spec_of_id(.Json)
+	fr = .Single
+	if has_from {
+		psp, pfr, pok := parse_format(from_str)
+		if !pok {
+			msg := fmt.aprintf("unsupported %s format %q", field_label, from_str, allocator = alloc)
+			defer delete(msg, alloc)
+			serve_write_error(w, id_raw, "UNSUPPORTED_FORMAT", msg, alloc = alloc)
+			return nil, .Single, false
+		}
+		if !allow_framed && pfr != .Single {
+			fe, _ := engine.entry_of_spec(psp)
+			if !fe.tabular && .Columnar_Buffered_Write not_in fe.caps {
+				msg := fmt.aprintf("framed input format %q is not supported for %s", from_str, op_name, allocator = alloc)
+				defer delete(msg, alloc)
+				serve_write_error(w, id_raw, "UNSUPPORTED_FORMAT", msg, alloc = alloc)
+				return nil, .Single, false
+			}
+		}
+		sp, fr = psp, pfr
+	}
+	sp, fr = serve_infer_from_file(has_file, file_path, has_from, sp, fr)
+	return sp, fr, true
+}
+
+// Resolves a `"to"` format/renderer string for `serve` ops, refusing binary outputs over NDJSON.
+@(private)
+serve_resolve_to_spec :: proc(
+	to_str: string,
+	w: ^Serve_Writer,
+	id_raw: string,
+	alloc: runtime.Allocator,
+) -> (sp: engine.Spec, fr: engine.Framing, rend: Output_Render, is_json: bool, ok: bool) {
+	if rk, is_r := parse_output_render(to_str); is_r {
+		return nil, .Single, rk, false, true
+	}
+	psp, pfr, pok := parse_format(to_str)
+	if !pok {
+		msg := fmt.aprintf("unsupported output format %q", to_str, allocator = alloc)
+		defer delete(msg, alloc)
+		serve_write_error(w, id_raw, "UNSUPPORTED_FORMAT", msg, alloc = alloc)
+		return nil, .Single, .None, false, false
+	}
+	te, _ := engine.entry_of_spec(psp)
+	if te.binary {
+		msg := fmt.aprintf("binary output format %q is not supported over NDJSON", to_str, allocator = alloc)
+		defer delete(msg, alloc)
+		serve_write_error(w, id_raw, "UNSUPPORTED_FORMAT", msg, alloc = alloc)
+		return nil, .Single, .None, false, false
+	}
+	return psp, pfr, .None, te.id == .Json && pfr == .Single, true
+}
+
+// Builds a tape document for a `serve` request and reports memory/parse errors directly to `w`.
+@(private)
+serve_build_doc :: proc(
+	raw: []u8,
+	sp: engine.Spec,
+	ro: tape.Options,
+	bguard: ^Locked_Allocator,
+	w: ^Serve_Writer,
+	id_raw: string,
+	balloc, alloc: runtime.Allocator,
+) -> (doc: tape.Document, ok: bool) {
+	berr: tape.Error
+	doc, berr = engine.build(raw, sp, ro, balloc)
+	if berr != nil {
+		if bguard != nil && sync.atomic_load(&bguard.exceeded) != 0 {
+			serve_write_error(w, id_raw, "BUDGET_EXCEEDED", "memory budget exceeded", alloc = alloc)
+			return {}, false
+		}
+		tc, tm, tl, tcol := format_tape_err_for_serve(raw, berr, sp, alloc)
+		defer delete(tm, alloc)
+		serve_write_error(w, id_raw, tc, tm, tl, tcol, alloc)
+		return {}, false
+	}
+	return doc, true
 }

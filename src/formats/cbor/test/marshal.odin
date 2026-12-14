@@ -253,19 +253,12 @@ cbor_marshal_order_edges_errors_and_oom :: proc(t: ^testing.T) {
 		spec: cbor.Spec,
 		sort: bool,
 	}
-	sweep_cbor :: proc(data: rawptr, a: runtime.Allocator) {
-		cs := (^Cbor_Sweep)(data)
-		out, err := cbor.marshal(cs.mf, cs.spec, {sort_keys = cs.sort}, nil, a)
-		if err == nil {
-			delete(out, a)
-		} else {
-			_ = err.(runtime.Allocator_Error)
-		}
-	}
 	for spec in ([?]cbor.Spec{.Cbor, .Preferred, .Deterministic, .Length_First}) {
 		cs := Cbor_Sweep{&mf, spec, spec >= .Deterministic}
-		sw := testkit.sweep_failures(sweep_cbor, &cs)
-		testing.expectf(t, sw.bad == 0 && sw.refused >= 1, "cbor sweep %v: %v", spec, sw)
+		testkit.marshal_expect_oom_sweep(t, "cbor", &cs, proc(data: rawptr, a: runtime.Allocator) -> ([]u8, write.Error) {
+			c := (^Cbor_Sweep)(data)
+			return cbor.marshal(c.mf, c.spec, {sort_keys = c.sort}, nil, a)
+		})
 	}
 }
 
@@ -342,46 +335,39 @@ cbor_marshal_cyclic_and_long_key_edges :: proc(t: ^testing.T) {
 		}
 	}
 
-	// 4. `mem.nil_allocator()` and zero `runtime.Allocator{}` on `Many_Fields` (> 128 meta) and > 2048 B keys must return `.Out_Of_Memory`, not crash.
+	// 4. `mem.nil_allocator()` and zero `runtime.Allocator{}` on `Many_Fields` (> 128 meta) must return `.Out_Of_Memory`.
 	mplan, mperr := cbor.plan_make(Many_Fields, {}, heap_alloc)
 	testing.expect(t, mperr == nil)
 	defer cbor.plan_destroy(&mplan)
 	mf := Many_Fields{f00 = 1, f69 = "hello"}
-	for bad_alloc in ([?]runtime.Allocator{mem.nil_allocator(), {}}) {
-		for spec in ([?]cbor.Spec{.Deterministic, .Length_First}) {
-			_, aerr := cbor.marshal(&mf, spec, {}, &mplan, bad_alloc)
-			ae, is_ae := aerr.(runtime.Allocator_Error)
-			testing.expectf(t, is_ae && ae == .Out_Of_Memory, "nil/zero alloc Many_Fields %v: %v", spec, aerr)
-		}
+	MF_Ctx :: struct {
+		mf:   ^Many_Fields,
+		plan: ^cbor.Plan,
+		spec: cbor.Spec,
 	}
-	// Also test `marshal_to` with `nil_allocator` / zero allocator directly.
-	nop_sink := io.Writer{
-		procedure = proc(data: rawptr, mode: io.Stream_Mode, p: []u8, offset: i64, whence: io.Seek_From) -> (i64, io.Error) {
-			return i64(len(p)), .None
-		},
-	}
-	for bad_alloc in ([?]runtime.Allocator{mem.nil_allocator(), {}}) {
-		err := cbor.marshal_to(nop_sink, &mf, .Deterministic, {}, &mplan, bad_alloc)
-		ae, is_ae := err.(runtime.Allocator_Error)
-		testing.expectf(t, is_ae && ae == .Out_Of_Memory, "nil/zero alloc marshal_to: %v", err)
+	for spec in ([?]cbor.Spec{.Deterministic, .Length_First}) {
+		mc := MF_Ctx{&mf, &mplan, spec}
+		testkit.marshal_expect_oom_and_sink_suite(t, {
+			label             = "cbor Many_Fields",
+			ctx               = &mc,
+			heap_alloc        = heap_alloc,
+			marshal_fn        = proc(p: rawptr, a: runtime.Allocator) -> ([]u8, write.Error) {
+				c := (^MF_Ctx)(p)
+				return cbor.marshal(c.mf, c.spec, {}, c.plan, a)
+			},
+			marshal_to_fn     = proc(p: rawptr, w: io.Writer, a: runtime.Allocator) -> write.Error {
+				c := (^MF_Ctx)(p)
+				return cbor.marshal_to(w, c.mf, c.spec, {}, c.plan, a)
+			},
+			check_nil_zero    = true,
+			check_nil_zero_to = spec == .Deterministic,
+		})
 	}
 
-	// 5. `map[Long_Enum]string` + failing sink (`out.err != nil`) exercises `put_string_sync` without heap OOB.
-	Long_Enum :: enum i64 {
-		Short                                          = 1,
-		Very_Long_Enum_Key_Name_Over_Thirty_Two_Bytes_ = 2,
-	}
-	lem := make(map[Long_Enum]string)
-	lem[.Short] = strings.repeat("x", write.SINK_BYTES + 256)
-	lem[.Very_Long_Enum_Key_Name_Over_Thirty_Two_Bytes_] = "tail"
-	fail_sink := io.Writer{
-		procedure = proc(data: rawptr, mode: io.Stream_Mode, p: []u8, offset: i64, whence: io.Seek_From) -> (i64, io.Error) {
-			return 0, .EOF
-		},
-	}
-	fserr := cbor.marshal_to(fail_sink, &lem, .Preferred)
-	io_err, is_io := fserr.(io.Error)
-	testing.expectf(t, is_io && io_err == .EOF, "failing sink enum map: %v", fserr)
+	// 5. `map[Marshal_Long_Enum]string` + failing sink exercises `put_string_sync` without heap OOB.
+	testkit.marshal_expect_long_enum_eof_sink(t, proc(w: io.Writer, m: ^map[testkit.Marshal_Long_Enum]string) -> write.Error {
+		return cbor.marshal_to(w, m, .Preferred)
+	})
 
 	// 6. Non-zero `opts.node` reports `Bad_Option{"node"}` matching `msgpack.marshal`.
 	nval := i64(1)

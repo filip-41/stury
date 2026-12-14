@@ -9,9 +9,6 @@ import "stury:lib/query"
 import "stury:stury"
 import "stury:testkit"
 
-@(private = "file")
-noop_emit_join :: proc(_: rawptr, _: []u8) -> bool { return true }
-
 @(test)
 native_multi_source_joins_and_hash_joins :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -21,29 +18,13 @@ native_multi_source_joins_and_hash_joins :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(jerrs), 0)
 	defer stury.destroy(jprog)
 
-	Capture :: struct {
-		out: [dynamic]string,
-	}
-	cap := Capture{}
-	defer {
-		for s in cap.out {
-			delete(s)
-		}
-		delete(cap.out)
-	}
-	cap_emit :: proc(ctx: rawptr, bytes: []u8) -> bool {
-		c := (^Capture)(ctx)
-		append(&c.out, strings.clone(string(bytes)))
-		return true
-	}
+	col: Test_Collect
+	defer test_collect_destroy(&col)
 	orders := transmute([]u8)string(`[{"oid":10,"uid":1},{"oid":11,"uid":99},{"oid":12,"uid":2}]`)
-	jres := stury.jq_run(jprog, orders, json.Spec.Json, cap_emit, &cap)
+	jres := stury.jq_run(jprog, orders, json.Spec.Json, test_emit, &col)
 	defer stury.destroy(&jres)
 	testing.expect_value(t, jres.err, stury.Query_Error.None)
-	testing.expect_value(t, len(cap.out), 1)
-	if len(cap.out) == 1 {
-		testing.expect_value(t, cap.out[0], `[{"order":10,"user":"Ada"},{"order":12,"user":"Bob"}]`)
-	}
+	assert_items_equal(t, col.items[:], {`[{"order":10,"user":"Ada"},{"order":12,"user":"Bob"}]`})
 
 	// 2. `load_aux_sources` + `aux_binding_for` + `aux_binding_hash_index` + `jq_join_hash_eval` + `hash_join_fields`.
 	users_csv := transmute([]u8)string("id,name\n1,Ada\n2,Bob\n")
@@ -177,7 +158,7 @@ native_multi_source_joins_and_hash_joins :: proc(t: ^testing.T) {
 	exec_res, load_res := stury.execute_with_sources(nil, ndjson_orders, json.Spec.Json, .Lines, aux_sources[:], {
 		aux_eval = aux_eval_cb,
 		aux_ctx  = &jctx,
-		exec     = {emit = {fn = noop_emit_join}},
+		exec     = {emit = {fn = test_noop_emit}},
 	})
 	testing.expect_value(t, load_res.err, engine.Exec_Error.None)
 	testing.expect_value(t, exec_res.err, engine.Exec_Error.None)

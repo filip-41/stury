@@ -1152,9 +1152,9 @@ token_tape_fact_range_oom_and_wide_tag_guard :: proc(t: ^testing.T) {
 	testing.expect_value(t, tt2.present, tape.Facts{})
 
 	// 3. Framed `token_tape_start` with short nil-slice allocator returns `.Out_Of_Memory` cleanly.
-	sa := Short_Allocator{backing = context.allocator, allow_first = 0, mode = .Nil_Slice}
+	sa := testkit.Short_Resize_Alloc{backing = context.allocator, mode = .Nil_Slice, sticky = true, include_resize = true}
 	tt3: write.Token_Tape
-	testing.expect_value(t, write.token_tape_start(&tt3, true, 0, short_allocator(&sa)), runtime.Allocator_Error.Out_Of_Memory)
+	testing.expect_value(t, write.token_tape_start(&tt3, true, 0, testkit.short_resize_allocator(&sa)), runtime.Allocator_Error.Out_Of_Memory)
 
 	// 4. `tokens_of` ignores a `.Tag_Number` whose resolved `spell.Number` is `.Wide` (neither `.Int` nor `.Uint`).
 	b: Doc_Builder
@@ -1214,7 +1214,7 @@ group_members_scalar_root_and_short_allocator :: proc(t: ^testing.T) {
 	testing.expect_value(t, res.new_to_old[0], tape.ROOT)
 
 	// 2. Short nil-slice scratch allocator fails cleanly with `.Out_Of_Memory`.
-	sa := Short_Allocator{backing = context.allocator, allow_first = 0, mode = .Nil_Slice}
-	_, serr := write.group_members(&doc, {root = tape.ROOT}, context.allocator, short_allocator(&sa))
+	sa := testkit.Short_Resize_Alloc{backing = context.allocator, mode = .Nil_Slice, sticky = true, include_resize = true}
+	_, serr := write.group_members(&doc, {root = tape.ROOT}, context.allocator, testkit.short_resize_allocator(&sa))
 	testing.expect_value(t, serr, tape.Error(runtime.Allocator_Error.Out_Of_Memory))
 }

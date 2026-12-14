@@ -4,37 +4,16 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:testing"
-import "stury:cli"
 import "stury:engine"
 import "stury:testkit"
 
 // Streaming columnar `fmt` lane coverage. In-process `invoke` captures
 // stdout to a buffer, so the regular-file streaming lane never engages
-// there; `invoke_regular` injects the regular-file sink kind instead
+// there; `force_regular_stdout = true` injects the regular-file sink kind
 // (see `Out_Stream.force_regular_file`), which deterministically
 // exercises the prescan + `columnar_writer_doc`/flush glue in the gate.
 // The subprocess test at the bottom additionally covers the real
 // `fstat(os.stdout)` path when a built binary is available.
-
-invoke_regular :: proc(args: []string, stdin_bytes: Maybe([]u8) = nil, alloc := context.allocator) -> Run_Out {
-	ob := strings.builder_make(alloc)
-	eb := strings.builder_make(alloc)
-	code := cli.run_cli(args, stdin_bytes, strings.to_writer(&ob), strings.to_writer(&eb), false, false, alloc, force_regular_stdout = true)
-	return {code = code, stdout = strings.to_string(ob), stderr = strings.to_string(eb)}
-}
-
-@(private = "file")
-stream_readback :: proc(t: ^testing.T, dir: string, to: string, blob: []u8) -> string {
-	name := "shape.parquet" if to == "parquet" else "shape.arrow"
-	f := write_tmp_file(t, dir, name, blob)
-	defer delete(f)
-	r := invoke({"--from", to, "-c", ".", f})
-	defer run_out_destroy(&r)
-	testing.expectf(t, r.code == 0, "readback %s failed: %s", to, r.stderr)
-	out := make([]u8, len(r.stdout))
-	copy(out, transmute([]u8)r.stdout)
-	return string(out)
-}
 
 @(test)
 cli_fmt_stream_regular_file_parity :: proc(t: ^testing.T) {
@@ -72,14 +51,14 @@ cli_fmt_stream_regular_file_parity :: proc(t: ^testing.T) {
 			rb := invoke(args[:])
 			defer run_out_destroy(&rb)
 			testing.expectf(t, rb.code == 0, "%s to %s buffered failed: %s", shape.name, to, rb.stderr)
-			want := stream_readback(t, dir, to, transmute([]u8)rb.stdout)
+			want := columnar_readback(t, dir, to, transmute([]u8)rb.stdout)
 			defer delete(transmute([]u8)want)
 			testing.expectf(t, want == shape.want, "%s to %s buffered readback=%s", shape.name, to, want)
 
-			rs := invoke_regular(args[:])
+			rs := invoke(args[:], force_regular_stdout = true)
 			defer run_out_destroy(&rs)
 			testing.expectf(t, rs.code == 0, "%s to %s streamed failed: %s", shape.name, to, rs.stderr)
-			got := stream_readback(t, dir, to, transmute([]u8)rs.stdout)
+			got := columnar_readback(t, dir, to, transmute([]u8)rs.stdout)
 			defer delete(transmute([]u8)got)
 			testing.expectf(t, got == want, "%s to %s streamed=%s buffered=%s", shape.name, to, got, want)
 		}
@@ -99,12 +78,12 @@ cli_fmt_stream_regular_file_parity :: proc(t: ^testing.T) {
 		rb := invoke(args[:])
 		defer run_out_destroy(&rb)
 		testing.expectf(t, rb.code == 0, "large to %s buffered failed: %s", to, rb.stderr)
-		want := stream_readback(t, dir, to, transmute([]u8)rb.stdout)
+		want := columnar_readback(t, dir, to, transmute([]u8)rb.stdout)
 		defer delete(transmute([]u8)want)
-		rs := invoke_regular(args[:])
+		rs := invoke(args[:], force_regular_stdout = true)
 		defer run_out_destroy(&rs)
 		testing.expectf(t, rs.code == 0, "large to %s streamed failed: %s", to, rs.stderr)
-		got := stream_readback(t, dir, to, transmute([]u8)rs.stdout)
+		got := columnar_readback(t, dir, to, transmute([]u8)rs.stdout)
 		defer delete(transmute([]u8)got)
 		testing.expectf(t, got == want, "large to %s streamed readback (%d bytes) != buffered (%d bytes)", to, len(got), len(want))
 	}
@@ -122,7 +101,7 @@ cli_fmt_compress_regular_file_stays_buffered :: proc(t: ^testing.T) {
 	nd_f := write_tmp_file(t, dir, "r.ndjson", transmute([]u8)string("{\"a\":1,\"b\":\"x\"}\n{\"a\":2,\"b\":\"y\"}\n"))
 	defer delete(nd_f)
 	for to in ([?]string{"parquet", "arrow"}) {
-		r := invoke_regular({"fmt", "--compress", "gz", "--to", to, nd_f})
+		r := invoke({"fmt", "--compress", "gz", "--to", to, nd_f}, force_regular_stdout = true)
 		defer run_out_destroy(&r)
 		testing.expectf(t, r.code == 0, "compress to %s failed: %s", to, r.stderr)
 		testing.expect(t, len(r.stdout) > 0, "compress must emit a gzip stream")
@@ -130,7 +109,7 @@ cli_fmt_compress_regular_file_stays_buffered :: proc(t: ^testing.T) {
 		testing.expect_value(t, derr, engine.Decompress_Error.None)
 		testing.expect_value(t, kind, engine.Compression_Kind.Gzip)
 		defer if owned { delete(dec) }
-		got := stream_readback(t, dir, to, dec)
+		got := columnar_readback(t, dir, to, dec)
 		defer delete(transmute([]u8)got)
 		testing.expect_value(t, got, "{\"a\":1,\"b\":\"x\"}\n{\"a\":2,\"b\":\"y\"}\n")
 	}
@@ -138,7 +117,7 @@ cli_fmt_compress_regular_file_stays_buffered :: proc(t: ^testing.T) {
 	bad_f := write_tmp_file(t, dir, "bad.ndjson", transmute([]u8)string("{\"a\":1}\n{\"a\":\"x\"}\n"))
 	defer delete(bad_f)
 	for to in ([?]string{"parquet", "arrow"}) {
-		r := invoke_regular({"fmt", "--compress", "gz", "--to", to, bad_f})
+		r := invoke({"fmt", "--compress", "gz", "--to", to, bad_f}, force_regular_stdout = true)
 		defer run_out_destroy(&r)
 		testing.expectf(t, r.code != 0, "compress to %s conflicting input must fail", to)
 		testing.expectf(t, len(r.stdout) == 0, "compress to %s must write nothing on failure (got %d bytes)", to, len(r.stdout))
@@ -228,7 +207,7 @@ cli_fmt_stream_regular_file_subprocess :: proc(t: ^testing.T) {
 			append(&args, "--to", to, f)
 			blob := run_sub(t, dir, bin, args[:])
 			defer delete(blob)
-			got := stream_readback(t, dir, to, blob)
+			got := columnar_readback(t, dir, to, blob)
 			defer delete(transmute([]u8)got)
 			testing.expectf(t, got == shape.want, "%s to %s subprocess readback=%s want=%s", shape.name, to, got, shape.want)
 		}
@@ -240,29 +219,42 @@ cli_fmt_stream_tabular_prescan_fallback_and_dropped_facts :: proc(t: ^testing.T)
 	testkit.deadline(t)
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
 
-	// Header-only CSV fails streaming prescan (0 rows / 0 inferred columns) and must fall back
-	// to the single-document path cleanly (matching buffered exit code and stderr), never feeding
-	// headerless rows into the non-tabular record loop.
-	hdr_only := write_tmp_file(t, dir, "empty_rows.csv", transmute([]u8)string("a,b\n")); defer delete(hdr_only)
+	// Header-only CSV / empty NDJSON / empty JSON array fail cleanly with "requires at least one column",
+	// and streaming prescan fallback matches buffered exit code & stderr.
+	hdr_only := write_tmp_str(t, dir, "empty_rows.csv", "a,b\n"); defer delete(hdr_only)
+	empty_nd := write_tmp_str(t, dir, "empty.ndjson", ""); defer delete(empty_nd)
+	empty_json := write_tmp_str(t, dir, "empty.json", "[]"); defer delete(empty_json)
+	for path in ([?]string{empty_nd, empty_json, hdr_only}) {
+		for to in ([?]string{"parquet", "arrow"}) {
+			rb := invoke({"fmt", "--to", to, path}); defer run_out_destroy(&rb)
+			testing.expect_value(t, rb.code, 5)
+			testing.expectf(t, strings.contains(rb.stderr, "requires at least one column"), "%s to %s stderr=%s", path, to, rb.stderr)
+			if path == hdr_only {
+				rs := invoke({"fmt", "--from", "csv", "--to", to, hdr_only}, force_regular_stdout = true); defer run_out_destroy(&rs)
+				testing.expect_value(t, rs.code, rb.code)
+				testing.expect_value(t, rs.stderr, rb.stderr)
+			}
+		}
+	}
+
+	// `--range` refusal on columnar targets.
+	rng_nd := write_tmp_str(t, dir, "r.ndjson", "{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n"); defer delete(rng_nd)
 	for to in ([?]string{"parquet", "arrow"}) {
-		rb := invoke({"fmt", "--from", "csv", "--to", to, hdr_only}); defer run_out_destroy(&rb)
-		rs := invoke_regular({"fmt", "--from", "csv", "--to", to, hdr_only}); defer run_out_destroy(&rs)
-		testing.expect_value(t, rs.code, rb.code)
-		testing.expect_value(t, rs.stderr, rb.stderr)
+		expect_cli(t, {"fmt", "--from", "ndjson", "--to", to, "--range", "1:1-2:8", rng_nd}, want_code = 2, stderr_contains = "--range cannot be combined")
 	}
 
 	// Malformed CSV (unclosed quote) must also fail consistently when streaming prescan rejects it.
 	bad_csv := write_tmp_file(t, dir, "bad.csv", transmute([]u8)string("a,b\n1,\"unterminated\n")); defer delete(bad_csv)
 	for to in ([?]string{"parquet", "arrow"}) {
 		rb := invoke({"fmt", "--from", "csv", "--to", to, bad_csv}); defer run_out_destroy(&rb)
-		rs := invoke_regular({"fmt", "--from", "csv", "--to", to, bad_csv}); defer run_out_destroy(&rs)
+		rs := invoke({"fmt", "--from", "csv", "--to", to, bad_csv}, force_regular_stdout = true); defer run_out_destroy(&rs)
 		testing.expect_value(t, rb.code, 5)
 		testing.expect_value(t, rs.code, 5)
 	}
 
 	// Streaming columnar `fmt --facts` records source dropped facts (e.g. YAML comments -> Parquet).
 	yml_f := write_tmp_file(t, dir, "c.yaml", transmute([]u8)string("# hdr\na: 1\n---\na: 2\n")); defer delete(yml_f)
-	rf := invoke_regular({"fmt", "--facts", "--to", "parquet", yml_f}); defer run_out_destroy(&rf)
+	rf := invoke({"fmt", "--facts", "--to", "parquet", yml_f}, force_regular_stdout = true); defer run_out_destroy(&rf)
 	testing.expectf(t, rf.code == 0, "yaml->parquet stream failed: %s", rf.stderr)
 	testing.expect(t, strings.contains(rf.stderr, "dropped comments"), rf.stderr)
 

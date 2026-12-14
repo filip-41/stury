@@ -449,28 +449,6 @@ write_oom_short_resize_and_token_rollback :: proc(t: ^testing.T) {
 	defer tape.destroy(&doc)
 	testing.expect_value(t, berr, nil)
 
-	// Helper allocator: lets initial `out_start` and small auxiliary arrays succeed, then short-resizes `write.Out` grows.
-	Short_Alloc :: struct {
-		backing: runtime.Allocator,
-		resizes: int,
-	}
-	short_alloc :: proc(s: ^Short_Alloc) -> runtime.Allocator {
-		return {
-			data = s,
-			procedure = proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
-				s := (^Short_Alloc)(data)
-				if (mode == .Resize || mode == .Resize_Non_Zeroed) && old_size >= write.ROOM_MAX {
-					s.resizes += 1
-					if old_memory != nil {
-						runtime.mem_free_with_size(old_memory, old_size, s.backing, loc)
-					}
-					return runtime.mem_alloc(64, max(alignment, 1), s.backing, loc)
-				}
-				return s.backing.procedure(s.backing.data, mode, size, alignment, old_memory, old_size, loc)
-			},
-		}
-	}
-
 	// `write_rows` + `write_tree` (`sort_keys`, `ascii`, deep `indent = 64`).
 	for opts in ([?]json.Write_Options{
 		{ascii = true},
@@ -479,20 +457,15 @@ write_oom_short_resize_and_token_rollback :: proc(t: ^testing.T) {
 		{sort_keys = true, ascii = true},
 		{sort_keys = true, indent = 64},
 	}) {
-		sa := Short_Alloc{backing = context.allocator}
-		out, _, werr := json.write(&doc, .Json, opts, short_alloc(&sa))
+		sa := testkit.Short_Resize_Alloc{backing = context.allocator, fail_after = 1 if opts.sort_keys else 0}
+		out, _, werr := json.write(&doc, .Json, opts, testkit.short_resize_allocator(&sa))
 		defer delete(out)
 		ae, is_ae := werr.(runtime.Allocator_Error)
 		testing.expectf(t, is_ae && ae == .Out_Of_Memory && sa.resizes > 0, "short-resize opts=%v: %v (resizes=%d)", opts, werr, sa.resizes)
 	}
 
 	// `write_dense` with a failing sink after first flush (triggers early `out.err != nil` break).
-	fail_sink := io.Writer{
-		procedure = proc(data: rawptr, mode: io.Stream_Mode, p: []u8, offset: i64, whence: io.Seek_From) -> (i64, io.Error) {
-			return 0, .EOF
-		},
-	}
-	_, derr := json.write_to(fail_sink, &doc, .Json, {})
+	_, derr := json.write_to(testkit.eof_sink(), &doc, .Json, {})
 	ioe, is_ioe := derr.(io.Error)
 	testing.expectf(t, is_ioe && ioe == .EOF, "write_dense failing sink: %v", derr)
 
@@ -516,8 +489,8 @@ write_oom_short_resize_and_token_rollback :: proc(t: ^testing.T) {
 	defer tape.destroy(&doc5)
 	testing.expect_value(t, b5err, nil)
 	for spec in ([?]json.Spec{.Json, .Jsonc}) {
-		sa := Short_Alloc{backing = context.allocator}
-		out5, _, w5err := json.write(&doc5, spec, {ascii = true}, short_alloc(&sa))
+		sa := testkit.Short_Resize_Alloc{backing = context.allocator}
+		out5, _, w5err := json.write(&doc5, spec, {ascii = true}, testkit.short_resize_allocator(&sa))
 		defer delete(out5)
 		ae, is_ae := w5err.(runtime.Allocator_Error)
 		testing.expectf(t, is_ae && ae == .Out_Of_Memory && sa.resizes > 0, "json5->%v short-resize: %v (resizes=%d)", spec, w5err, sa.resizes)

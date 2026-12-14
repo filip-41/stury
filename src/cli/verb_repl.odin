@@ -37,9 +37,11 @@ Repl_Input :: struct {
 	fr:         engine.Framing,
 	transcoded: bool,
 	view:       Input_View,
-	has_view:   bool,
-	owned_raw:  bool,
-	raw_alloc:  runtime.Allocator,
+	has_view:     bool,
+	owned_raw:    bool,
+	raw_alloc:    runtime.Allocator,
+	sheet_in:     tape.Sheet_Options,
+	has_sheet_in: bool,
 }
 
 @(private = "file")
@@ -537,18 +539,15 @@ repl_load_inputs :: proc(
 		paths = paths_buf[:]
 	}
 
-	has_cfg_rules := o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
-	for p in paths {
-		if walk_report_unlisted(o, p, stderr_w) {
+	has_cfg_rules := has_project_rules(o)
+	for raw_p in paths {
+		p, frag_o, has_frag := resolve_file_sheet_fragment(o, raw_p)
+		if walk_report_unlisted(&frag_o, p, stderr_w) {
 			return inputs, EXIT_USAGE
 		}
-		fp: File_Policy
-		file_o := o^
-		if has_cfg_rules {
-			fp = resolve_file_policy(o, p, alloc)
-			file_o = options_with_policy(o, &fp)
-		}
-		defer file_policy_destroy(&fp)
+		fpc := file_policy_ctx_init(&frag_o, p, alloc)
+		defer file_policy_ctx_destroy(&fpc)
+		file_o := fpc.opts
 
 		explicit_spec := file_spec_is_explicit(&file_o, p, alloc)
 		sp, fr := detect_file_spec(&file_o, p, alloc)
@@ -589,13 +588,15 @@ repl_load_inputs :: proc(
 			fe, _ = engine.entry_of_spec(sp)
 		}
 		append(&inputs, Repl_Input{
-			disp       = disp,
-			raw        = view.data,
-			sp         = sp,
-			fr         = promote_single_framing(fe, fr),
-			transcoded = view.transcoded,
-			view       = view,
-			has_view   = true,
+			disp         = disp,
+			raw          = view.data,
+			sp           = sp,
+			fr           = promote_single_framing(fe, fr),
+			transcoded   = view.transcoded,
+			view         = view,
+			has_view     = true,
+			sheet_in     = file_o.sheet_in,
+			has_sheet_in = has_frag || has_cfg_rules,
 		})
 	}
 
@@ -613,7 +614,9 @@ repl_load_inputs :: proc(
 		}
 
 		for &inp in inputs {
-			ro := read_opts_of(o, inp.sp, nil)
+			inp_o := o^
+			if inp.has_sheet_in { inp_o.sheet_in = inp.sheet_in }
+			ro := read_opts_of(&inp_o, inp.sp, nil)
 			if o.budget.memory > 0 {
 				ro.scratch = load_alloc
 			}
@@ -730,11 +733,14 @@ repl_eval_cached_entry :: proc(
 		err_alloc = alloc,
 	}
 	for &inp in inputs {
-		ro := read_opts_of(o, inp.sp, nil, xml_transcoded = inp.transcoded)
+		inp_o := o^
+		if inp.has_sheet_in { inp_o.sheet_in = inp.sheet_in }
+		ro := read_opts_of(&inp_o, inp.sp, nil, xml_transcoded = inp.transcoded)
 		if eval_budget.memory > 0 {
 			ro.scratch = balloc
 		}
 		qerr := stury.Query_Error.None
+		halt_code := 0
 		read_err: tape.Error
 		msg := ""
 		msg_owned := false
@@ -754,6 +760,7 @@ repl_eval_cached_entry :: proc(
 			}, balloc)
 			defer stury.jq_run_result_destroy(&jres)
 			qerr = jres.err
+			halt_code = jres.halt_code
 			read_err = jres.read_err
 			if jres.message != "" {
 				msg = strings.clone(jres.message, alloc)
@@ -803,7 +810,7 @@ repl_eval_cached_entry :: proc(
 			if msg_owned { delete(msg, alloc) }
 			return strings.clone("memory limit exceeded (--max-memory)", alloc)
 		}
-		if qerr != .None && qerr != .Stopped {
+		if qerr != .None && qerr != .Stopped && !(qerr == .Halted && halt_code == 0) {
 			if qerr == .Read_Error {
 				if msg_owned { delete(msg, alloc) }
 				_, tm, tl, tcol := format_tape_err_for_serve(inp.raw, read_err, inp.sp, alloc)
@@ -989,31 +996,12 @@ run_repl :: proc(
 			}
 			return EXIT_USAGE
 		}
-		sp := ws.spec if ws.has_fmt else engine.spec_of_id(.Json)
-		fr := ws.framing if ws.has_fmt else engine.Framing.Single
-		explicit_aux := ws.has_fmt
-		if !ws.has_fmt {
-			if asp, afr, aok := detect_path_format(ws.path); aok {
-				sp, fr, explicit_aux = asp, afr, true
-			}
-		}
-		ae, _ := engine.entry_of_spec(sp)
-		av, aok := read_input_view(ws.path, nil, stderr_w, load_alloc, allow_mmap = false, max_memory = o.budget.memory, allow_compressed = true, is_binary = entry_skips_magic_decomp(ae), opts = o, spec_hint = sp if explicit_aux else nil)
-		if !aok {
-			return EXIT_RUNTIME if av.data_err else EXIT_USAGE
-		}
-		if !explicit_aux {
-			sp, fr, _ = resolve_input_spec(o, ws.path, av.data, alloc)
-			ae, _ = engine.entry_of_spec(sp)
+		av, aux, acode := load_one_aux_source(o, ws.name, ws.path, ws.has_fmt, ws.spec, ws.framing, nil, false, stderr_w, load_alloc, alloc)
+		if acode != EXIT_OK {
+			return acode
 		}
 		append(&aux_views, av)
-		append(&aux_sources, engine.Aux_Source{
-			name    = ws.name,
-			src     = av.data,
-			spec    = sp,
-			framing = fr,
-			opts    = read_opts_of(o, sp, nil, xml_transcoded = av.transcoded),
-		})
+		append(&aux_sources, aux)
 		repl_input_bytes += u64(len(av.data))
 	}
 
@@ -1037,13 +1025,8 @@ run_repl :: proc(
 	slice.sort(var_names[:])
 
 	// Initialize `Serve_State` to reuse its thread-safe LRU compile cache for jq/JSONPath/SQL filters.
-	orig_budget := o.budget
-	orig_allow := o.serve_allow_files
-	o.serve_allow_files = true
 	srv: Serve_State
-	serve_state_init(&srv, o, alloc)
-	o.budget = orig_budget
-	o.serve_allow_files = orig_allow
+	serve_state_init(&srv, o, alloc, allow_files_override = true, budget_override = o.budget)
 	defer serve_state_destroy(&srv)
 
 	eff_o := o^
@@ -1442,10 +1425,12 @@ run_repl :: proc(
 		// Retain full preview bytes for `:more` when interactive preview truncation may apply.
 		delete(last_preview, load_alloc)
 		last_preview = nil
-		if len(preview_buf) > 0 && eff_o.budget.memory == 0 {
+		if len(preview_buf) > 0 && (eff_o.budget.memory == 0 || u64(len(preview_buf)) <= eff_o.budget.memory) {
 			if np, nperr := make([]u8, len(preview_buf), load_alloc); nperr == nil {
 				copy(np, preview_buf[:])
 				last_preview = np
+			} else if eff_o.budget.memory > 0 {
+				sync.atomic_store(&load_guard.exceeded, 0)
 			}
 		}
 
@@ -1471,7 +1456,7 @@ run_repl :: proc(
 	// On clean exit, emit the final evaluated value(s) of the last successful filter to stdout.
 	if has_last_ok && len(last_stdout) > 0 {
 		osink: Out_Stream
-		out_stream_init(&osink, stdout_w, eff_o.unbuffered, stdout_cfg.color, rctx_wrote_ptr(rctx))
+		out_stream_init_stdout(&osink, stdout_w, &eff_o, rctx, stdout_cfg.color)
 		out_stream_query_cap_init(&osink, eff_o.budget.memory, repl_input_bytes)
 		if !out_stream_bytes(&osink, last_stdout[:]) || !out_stream_flush(&osink) {
 			return report_out_stream_error(&osink, stderr_w)

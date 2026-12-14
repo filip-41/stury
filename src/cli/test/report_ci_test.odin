@@ -104,6 +104,46 @@ expect_sarif_envelope :: proc(t: ^testing.T, doc: ^tape.Document, want_rules, wa
 }
 
 @(private = "file")
+emit_ci_report_str :: proc(t: ^testing.T, rep: ^cli.CI_Report, fmt_name: string, loc := #caller_location) -> string {
+	sb := strings.builder_make()
+	sink: cli.Out_Stream
+	cli.out_stream_init(&sink, strings.to_writer(&sb))
+	ok: bool
+	switch fmt_name {
+	case "github": ok = cli.ci_report_emit(rep, .Github, &sink, context.allocator)
+	case "json":   ok = cli.ci_report_emit(rep, .Json,   &sink, context.allocator)
+	case "sarif":  ok = cli.ci_report_emit(rep, .Sarif,  &sink, context.allocator)
+	case "gitlab": ok = cli.ci_report_emit(rep, .Gitlab, &sink, context.allocator)
+	case "junit":  ok = cli.ci_report_emit(rep, .Junit,  &sink, context.allocator)
+	case:          testing.fail_now(t, "unknown report format", loc = loc)
+	}
+	testing.expect(t, ok, loc = loc)
+	testing.expect(t, cli.out_stream_flush(&sink), loc = loc)
+	return strings.to_string(sb)
+}
+
+@(private = "file")
+sarif_result_str :: proc(t: ^testing.T, doc: ^tape.Document, idx: int, tail: []tape.Step, loc := #caller_location) -> string {
+	steps := make([dynamic]tape.Step, 0, len(tail) + 4, context.temp_allocator)
+	append(&steps, tape.Name("runs"), tape.Index(0), tape.Name("results"), tape.Index(idx))
+	append(&steps, ..tail)
+	return json_str_at(t, doc, steps[:], loc = loc)
+}
+
+@(private = "file")
+sarif_result_int :: proc(t: ^testing.T, doc: ^tape.Document, idx: int, tail: []tape.Step, loc := #caller_location) -> i64 {
+	steps := make([dynamic]tape.Step, 0, len(tail) + 4, context.temp_allocator)
+	append(&steps, tape.Name("runs"), tape.Index(0), tape.Name("results"), tape.Index(idx))
+	append(&steps, ..tail)
+	return json_int_at(t, doc, steps[:], loc = loc)
+}
+
+@(private = "file")
+sarif_result_uri :: proc(t: ^testing.T, doc: ^tape.Document, idx: int, loc := #caller_location) -> string {
+	return sarif_result_str(t, doc, idx, {tape.Name("locations"), tape.Index(0), tape.Name("physicalLocation"), tape.Name("artifactLocation"), tape.Name("uri")}, loc = loc)
+}
+
+@(private = "file")
 is_sha256_hex :: proc(s: string) -> bool {
 	if len(s) != 64 { return false }
 	for i in 0 ..< len(s) {
@@ -204,13 +244,7 @@ ci_report_sarif_github_gitlab_units_and_escaping :: proc(t: ^testing.T) {
 		}))
 
 		// Emit GitHub
-		gh_sb := strings.builder_make()
-		defer strings.builder_destroy(&gh_sb)
-		gh_sink: cli.Out_Stream
-		cli.out_stream_init(&gh_sink, strings.to_writer(&gh_sb))
-		testing.expect(t, cli.ci_report_emit(&rep, .Github, &gh_sink, context.allocator))
-		testing.expect(t, cli.out_stream_flush(&gh_sink))
-		gh_out := strings.to_string(gh_sb)
+		gh_out := emit_ci_report_str(t, &rep, "github"); defer delete(gh_out)
 		lines := strings.split_lines(strings.trim_right(gh_out, "\n"), context.allocator)
 		defer delete(lines)
 		testing.expect_value(t, len(lines), 3)
@@ -219,14 +253,8 @@ ci_report_sarif_github_gitlab_units_and_escaping :: proc(t: ^testing.T) {
 		testing.expect_value(t, lines[2], "::notice file=plain.json,title=custom.note::file-level notice")
 
 		// Emit JSON
-		js_sb := strings.builder_make()
-		defer strings.builder_destroy(&js_sb)
-		js_sink: cli.Out_Stream
-		cli.out_stream_init(&js_sink, strings.to_writer(&js_sb))
-		testing.expect(t, cli.ci_report_emit(&rep, .Json, &js_sink, context.allocator))
-		testing.expect(t, cli.out_stream_flush(&js_sink))
-		jdoc := parse_json_doc(t, strings.to_string(js_sb))
-		defer tape.destroy_document(&jdoc)
+		js_out := emit_ci_report_str(t, &rep, "json"); defer delete(js_out)
+		jdoc := parse_json_doc(t, js_out); defer tape.destroy_document(&jdoc)
 		testing.expect_value(t, json_int_at(t, &jdoc, {tape.Name("version")}), 1)
 		testing.expect_value(t, json_int_at(t, &jdoc, {tape.Name("summary"), tape.Name("total")}), 3)
 		testing.expect_value(t, json_int_at(t, &jdoc, {tape.Name("summary"), tape.Name("errors")}), 1)
@@ -240,68 +268,44 @@ ci_report_sarif_github_gitlab_units_and_escaping :: proc(t: ^testing.T) {
 		testing.expect_value(t, jsp0, "/properties/a/type")
 
 		// Emit SARIF (2 deduplicated rules for 3 results, URI escaping, partialFingerprints, properties, omitted locations/region)
-		sf_sb := strings.builder_make()
-		defer strings.builder_destroy(&sf_sb)
-		sf_sink: cli.Out_Stream
-		cli.out_stream_init(&sf_sink, strings.to_writer(&sf_sb))
-		testing.expect(t, cli.ci_report_emit(&rep, .Sarif, &sf_sink, context.allocator))
-		testing.expect(t, cli.out_stream_flush(&sf_sink))
-		doc := parse_json_doc(t, strings.to_string(sf_sb))
-		defer tape.destroy_document(&doc)
+		sf_out := emit_ci_report_str(t, &rep, "sarif"); defer delete(sf_out)
+		doc := parse_json_doc(t, sf_out); defer tape.destroy_document(&doc)
 		expect_sarif_envelope(t, &doc, 2, 3)
 
-		u0 := json_str_at(t, &doc, {tape.Name("runs"), tape.Index(0), tape.Name("results"), tape.Index(0), tape.Name("locations"), tape.Index(0), tape.Name("physicalLocation"), tape.Name("artifactLocation"), tape.Name("uri")})
-		defer delete(u0)
+		u0 := sarif_result_uri(t, &doc, 0); defer delete(u0)
 		testing.expect_value(t, u0, "dir/a:b,c%251.json")
-		testing.expect_value(t, json_int_at(t, &doc, {tape.Name("runs"), tape.Index(0), tape.Name("results"), tape.Index(0), tape.Name("ruleIndex")}), 0)
-		testing.expect_value(t, json_int_at(t, &doc, {tape.Name("runs"), tape.Index(0), tape.Name("results"), tape.Index(1), tape.Name("ruleIndex")}), 0)
-		testing.expect_value(t, json_int_at(t, &doc, {tape.Name("runs"), tape.Index(0), tape.Name("results"), tape.Index(2), tape.Name("ruleIndex")}), 1)
-		sfp0 := json_str_at(t, &doc, {tape.Name("runs"), tape.Index(0), tape.Name("results"), tape.Index(0), tape.Name("partialFingerprints"), tape.Name("primaryLocationLineHash")}); defer delete(sfp0)
+		testing.expect_value(t, sarif_result_int(t, &doc, 0, {tape.Name("ruleIndex")}), 0)
+		testing.expect_value(t, sarif_result_int(t, &doc, 1, {tape.Name("ruleIndex")}), 0)
+		testing.expect_value(t, sarif_result_int(t, &doc, 2, {tape.Name("ruleIndex")}), 1)
+		sfp0 := sarif_result_str(t, &doc, 0, {tape.Name("partialFingerprints"), tape.Name("primaryLocationLineHash")}); defer delete(sfp0)
 		testing.expect_value(t, sfp0, jfp0)
-		// Stdin result omits `locations`.
 		_, has_loc1 := json_at(&doc, {tape.Name("runs"), tape.Index(0), tape.Name("results"), tape.Index(1), tape.Name("locations")})
 		testing.expect(t, !has_loc1, "stdin SARIF result must omit locations")
-		// File-level result with line == 0 omits `region`.
 		_, has_reg2 := json_at(&doc, {tape.Name("runs"), tape.Index(0), tape.Name("results"), tape.Index(2), tape.Name("locations"), tape.Index(0), tape.Name("physicalLocation"), tape.Name("region")})
 		testing.expect(t, !has_reg2, "line==0 SARIF result must omit region")
-		// Properties on result 0.
-		p0 := json_str_at(t, &doc, {tape.Name("runs"), tape.Index(0), tape.Name("results"), tape.Index(0), tape.Name("properties"), tape.Name("pointer")}); defer delete(p0)
-		sp0 := json_str_at(t, &doc, {tape.Name("runs"), tape.Index(0), tape.Name("results"), tape.Index(0), tape.Name("properties"), tape.Name("schemaPath")}); defer delete(sp0)
-		s0 := json_str_at(t, &doc, {tape.Name("runs"), tape.Index(0), tape.Name("results"), tape.Index(0), tape.Name("properties"), tape.Name("suggestion")}); defer delete(s0)
+		p0 := sarif_result_str(t, &doc, 0, {tape.Name("properties"), tape.Name("pointer")}); defer delete(p0)
+		sp0 := sarif_result_str(t, &doc, 0, {tape.Name("properties"), tape.Name("schemaPath")}); defer delete(sp0)
+		s0 := sarif_result_str(t, &doc, 0, {tape.Name("properties"), tape.Name("suggestion")}); defer delete(s0)
 		testing.expect_value(t, p0, "/a")
 		testing.expect_value(t, sp0, "/properties/a/type")
 		testing.expect_value(t, s0, "fix")
 
 		// Emit GitLab (major / minor / info, <stdin> fallback, line >= 1 fallback, exact fingerprint match).
-		gl_sb := strings.builder_make()
-		defer strings.builder_destroy(&gl_sb)
-		gl_sink: cli.Out_Stream
-		cli.out_stream_init(&gl_sink, strings.to_writer(&gl_sb))
-		testing.expect(t, cli.ci_report_emit(&rep, .Gitlab, &gl_sink, context.allocator))
-		testing.expect(t, cli.out_stream_flush(&gl_sink))
-		gdoc := parse_json_doc(t, strings.to_string(gl_sb))
-		defer tape.destroy_document(&gdoc)
+		gl_out := emit_ci_report_str(t, &rep, "gitlab"); defer delete(gl_out)
+		gdoc := parse_json_doc(t, gl_out); defer tape.destroy_document(&gdoc)
 		testing.expect_value(t, json_len_at(t, &gdoc, nil), 3)
 		glfp0 := json_str_at(t, &gdoc, {tape.Index(0), tape.Name("fingerprint")}); defer delete(glfp0)
 		testing.expect_value(t, glfp0, jfp0)
-		sev0 := json_str_at(t, &gdoc, {tape.Index(0), tape.Name("severity")}); defer delete(sev0)
-		sev1 := json_str_at(t, &gdoc, {tape.Index(1), tape.Name("severity")}); defer delete(sev1)
-		sev2 := json_str_at(t, &gdoc, {tape.Index(2), tape.Name("severity")}); defer delete(sev2)
-		testing.expect_value(t, sev0, "major")
-		testing.expect_value(t, sev1, "minor")
-		testing.expect_value(t, sev2, "info")
+		for want_sev, idx in ([3]string{"major", "minor", "info"}) {
+			sev := json_str_at(t, &gdoc, {tape.Index(idx), tape.Name("severity")}); defer delete(sev)
+			testing.expect_value(t, sev, want_sev)
+		}
 		path1 := json_str_at(t, &gdoc, {tape.Index(1), tape.Name("location"), tape.Name("path")}); defer delete(path1)
 		testing.expect_value(t, path1, "<stdin>")
 		testing.expect_value(t, json_int_at(t, &gdoc, {tape.Index(2), tape.Name("location"), tape.Name("lines"), tape.Name("begin")}), 1)
 
 		// Emit JUnit XML: valid XML 1.0, proper XML escaping, 4 tests (1 passing clean.json + 3 failing).
-		ju_sb := strings.builder_make()
-		defer strings.builder_destroy(&ju_sb)
-		ju_sink: cli.Out_Stream
-		cli.out_stream_init(&ju_sink, strings.to_writer(&ju_sb))
-		testing.expect(t, cli.ci_report_emit(&rep, .Junit, &ju_sink, context.allocator))
-		testing.expect(t, cli.out_stream_flush(&ju_sink))
-		ju_xml := strings.to_string(ju_sb)
+		ju_xml := emit_ci_report_str(t, &rep, "junit"); defer delete(ju_xml)
 		xerr := engine.validate(transmute([]u8)ju_xml, engine.spec_of_id(.Xml), {})
 		testing.expectf(t, xerr == nil, "invalid JUnit XML (%v):\n%s", xerr, ju_xml)
 		testing.expect(t, strings.contains(ju_xml, `tests="4" failures="3" errors="0"`), ju_xml)
@@ -332,37 +336,26 @@ ci_report_check_syntax_dups_schema_and_redact :: proc(t: ^testing.T) {
 	dup_f := write_tmp_file(t, dir, "dup.json", transmute([]u8)string("{\"a\":1,\"a\":2}\n")); defer delete(dup_f)
 
 	// 1. Passing check emits valid empty JSON, SARIF, GitHub, GitLab, and passing JUnit XML.
-	{
-		rj := invoke({"check", "--schema", sch, "--report", "json", ok_f}); defer run_out_destroy(&rj)
-		testing.expect_value(t, rj.code, 0)
-		testing.expect_value(t, rj.stderr, "")
-		jdoc := parse_json_doc(t, rj.stdout); defer tape.destroy_document(&jdoc)
-		testing.expect_value(t, json_int_at(t, &jdoc, {tape.Name("summary"), tape.Name("total")}), 0)
-		testing.expect_value(t, json_len_at(t, &jdoc, {tape.Name("diagnostics")}), 0)
-
-		rs := invoke({"check", "--schema", sch, "--report", "sarif", ok_f}); defer run_out_destroy(&rs)
-		testing.expect_value(t, rs.code, 0)
-		testing.expect_value(t, rs.stderr, "")
-		doc := parse_json_doc(t, rs.stdout); defer tape.destroy_document(&doc)
-		expect_sarif_envelope(t, &doc, 0, 0)
-
-		rg := invoke({"check", "--schema", sch, "--report", "github", ok_f}); defer run_out_destroy(&rg)
-		testing.expect_value(t, rg.code, 0)
-		testing.expect_value(t, rg.stdout, "")
-		testing.expect_value(t, rg.stderr, "")
-
-		rl := invoke({"check", "--schema", sch, "--report", "gitlab", ok_f}); defer run_out_destroy(&rl)
-		testing.expect_value(t, rl.code, 0)
-		testing.expect_value(t, rl.stdout, "[]\n")
-		testing.expect_value(t, rl.stderr, "")
-
-		rju := invoke({"check", "--schema", sch, "--report", "junit", ok_f}); defer run_out_destroy(&rju)
-		testing.expect_value(t, rju.code, 0)
-		testing.expect_value(t, rju.stderr, "")
-		testing.expect(t, engine.validate(transmute([]u8)rju.stdout, engine.spec_of_id(.Xml), {}) == nil, rju.stdout)
-		testing.expect(t, strings.contains(rju.stdout, `tests="1" failures="0"`), rju.stdout)
-		testing.expect(t, strings.contains(rju.stdout, "<testcase "), rju.stdout)
-		testing.expect(t, !strings.contains(rju.stdout, "<failure "), rju.stdout)
+	for rep in ([5]string{"json", "sarif", "github", "gitlab", "junit"}) {
+		r := invoke({"check", "--schema", sch, "--report", rep, ok_f}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stderr, "")
+		switch rep {
+		case "json":
+			jdoc := parse_json_doc(t, r.stdout); defer tape.destroy_document(&jdoc)
+			testing.expect_value(t, json_int_at(t, &jdoc, {tape.Name("summary"), tape.Name("total")}), 0)
+			testing.expect_value(t, json_len_at(t, &jdoc, {tape.Name("diagnostics")}), 0)
+		case "sarif":
+			doc := parse_json_doc(t, r.stdout); defer tape.destroy_document(&doc)
+			expect_sarif_envelope(t, &doc, 0, 0)
+		case "github":
+			testing.expect_value(t, r.stdout, "")
+		case "gitlab":
+			testing.expect_value(t, r.stdout, "[]\n")
+		case "junit":
+			testing.expect(t, engine.validate(transmute([]u8)r.stdout, engine.spec_of_id(.Xml), {}) == nil, r.stdout)
+			testing.expect(t, strings.contains(r.stdout, `tests="1" failures="0"`) && strings.contains(r.stdout, "<testcase ") && !strings.contains(r.stdout, "<failure "), r.stdout)
+		}
 	}
 
 	// 2. Syntax error (file + stdin + empty JSON) -> exit 5.
@@ -372,27 +365,24 @@ ci_report_check_syntax_dups_schema_and_redact :: proc(t: ^testing.T) {
 		testing.expect_value(t, rs.stderr, "")
 		doc := parse_json_doc(t, rs.stdout); defer tape.destroy_document(&doc)
 		expect_sarif_envelope(t, &doc, 1, 1)
-		rid := json_str_at(t, &doc, {tape.Name("runs"), tape.Index(0), tape.Name("results"), tape.Index(0), tape.Name("ruleId")}); defer delete(rid)
+		rid := sarif_result_str(t, &doc, 0, {tape.Name("ruleId")}); defer delete(rid)
 		testing.expect(t, strings.has_prefix(rid, "parse."), rid)
-		testing.expect_value(t, json_int_at(t, &doc, {tape.Name("runs"), tape.Index(0), tape.Name("results"), tape.Index(0), tape.Name("locations"), tape.Index(0), tape.Name("physicalLocation"), tape.Name("region"), tape.Name("startLine")}), 2)
+		testing.expect_value(t, sarif_result_int(t, &doc, 0, {tape.Name("locations"), tape.Index(0), tape.Name("physicalLocation"), tape.Name("region"), tape.Name("startLine")}), 2)
 
 		rg := invoke({"check", "--report", "github", bad_syn_f}); defer run_out_destroy(&rg)
 		testing.expect_value(t, rg.code, 5)
 		testing.expect_value(t, rg.stderr, "")
-		testing.expect(t, strings.has_prefix(rg.stdout, "::error file="), rg.stdout)
-		testing.expect(t, strings.contains(rg.stdout, ",line=2,col="), rg.stdout)
+		testing.expect(t, strings.has_prefix(rg.stdout, "::error file=") && strings.contains(rg.stdout, ",line=2,col="), rg.stdout)
 
-		// Stdin syntax error omits file/line/col in GitHub and locations in SARIF.
 		r_stdin_gh := invoke_str({"check", "--report", "github"}, `{"a":}`); defer run_out_destroy(&r_stdin_gh)
 		testing.expect_value(t, r_stdin_gh.code, 5)
-		testing.expect(t, strings.has_prefix(r_stdin_gh.stdout, "::error title=parse."), r_stdin_gh.stdout)
-		testing.expect(t, !strings.contains(r_stdin_gh.stdout, "file="), r_stdin_gh.stdout)
+		testing.expect(t, strings.has_prefix(r_stdin_gh.stdout, "::error title=parse.") && !strings.contains(r_stdin_gh.stdout, "file="), r_stdin_gh.stdout)
 
 		r_empty := invoke_str({"check", "--report", "sarif"}, "   \n"); defer run_out_destroy(&r_empty)
 		testing.expect_value(t, r_empty.code, 5)
 		edoc := parse_json_doc(t, r_empty.stdout); defer tape.destroy_document(&edoc)
 		expect_sarif_envelope(t, &edoc, 1, 1)
-		erid := json_str_at(t, &edoc, {tape.Name("runs"), tape.Index(0), tape.Name("results"), tape.Index(0), tape.Name("ruleId")}); defer delete(erid)
+		erid := sarif_result_str(t, &edoc, 0, {tape.Name("ruleId")}); defer delete(erid)
 		testing.expect_value(t, erid, "parse.empty_input")
 	}
 
@@ -403,17 +393,16 @@ ci_report_check_syntax_dups_schema_and_redact :: proc(t: ^testing.T) {
 		testing.expect_value(t, rd.stderr, "")
 		doc := parse_json_doc(t, rd.stdout); defer tape.destroy_document(&doc)
 		expect_sarif_envelope(t, &doc, 1, 1)
-		rid := json_str_at(t, &doc, {tape.Name("runs"), tape.Index(0), tape.Name("results"), tape.Index(0), tape.Name("ruleId")}); defer delete(rid)
+		rid := sarif_result_str(t, &doc, 0, {tape.Name("ruleId")}); defer delete(rid)
 		testing.expect_value(t, rid, "parse.duplicate_key")
 	}
 
-	// 4. Schema validation + `--redact /secret` across json, sarif, github, gitlab, junit -> exit 1, plus line-shift fingerprint stability.
+	// 4. Schema validation + `--redact /secret` across all 5 CI formats + line-shift fingerprint stability.
 	{
 		rj := invoke({"check", "--schema", sch, "--report", "json", "--redact", "/secret", bad_schema_f}); defer run_out_destroy(&rj)
 		testing.expect_value(t, rj.code, 1)
 		testing.expect_value(t, rj.stderr, "")
-		testing.expect(t, !strings.contains(rj.stdout, "s3cr3t!"), rj.stdout)
-		testing.expect(t, strings.contains(rj.stdout, "[REDACTED]"), rj.stdout)
+		testing.expect(t, !strings.contains(rj.stdout, "s3cr3t!") && strings.contains(rj.stdout, "[REDACTED]"), rj.stdout)
 		jdoc := parse_json_doc(t, rj.stdout); defer tape.destroy_document(&jdoc)
 		testing.expect_value(t, json_int_at(t, &jdoc, {tape.Name("summary"), tape.Name("total")}), 3)
 		testing.expect_value(t, json_int_at(t, &jdoc, {tape.Name("summary"), tape.Name("errors")}), 3)
@@ -421,9 +410,8 @@ ci_report_check_syntax_dups_schema_and_redact :: proc(t: ^testing.T) {
 		testing.expect(t, is_sha256_hex(fp_orig), fp_orig)
 		testing.expect_value(t, json_int_at(t, &jdoc, {tape.Name("diagnostics"), tape.Index(0), tape.Name("line")}), 2)
 
-		// Inserting blank lines above the error shifts `line` from 2 to 5, yet fingerprint stays IDENTICAL.
-		shifted_err := os.write_entire_file(bad_schema_f, transmute([]u8)string("\n\n\n{\n  \"id\": 0,\n  \"secret\": \"s3cr3t!\",\n  \"extra\": true\n}\n"))
-		testing.expect(t, shifted_err == nil, "rewrite shifted bad_schema_f")
+		// Inserting blank lines shifts `line` from 2 to 5, yet fingerprint stays IDENTICAL.
+		testing.expect(t, os.write_entire_file(bad_schema_f, transmute([]u8)string("\n\n\n{\n  \"id\": 0,\n  \"secret\": \"s3cr3t!\",\n  \"extra\": true\n}\n")) == nil)
 		rj_shift := invoke({"check", "--schema", sch, "--report", "json", "--redact", "/secret", bad_schema_f}); defer run_out_destroy(&rj_shift)
 		testing.expect_value(t, rj_shift.code, 1)
 		jsdoc := parse_json_doc(t, rj_shift.stdout); defer tape.destroy_document(&jsdoc)
@@ -431,40 +419,29 @@ ci_report_check_syntax_dups_schema_and_redact :: proc(t: ^testing.T) {
 		testing.expect_value(t, json_int_at(t, &jsdoc, {tape.Name("diagnostics"), tape.Index(0), tape.Name("line")}), 5)
 		testing.expect_value(t, fp_shift, fp_orig)
 
-		rs := invoke({"check", "--schema", sch, "--report", "sarif", "--redact", "/secret", bad_schema_f}); defer run_out_destroy(&rs)
-		testing.expect_value(t, rs.code, 1)
-		testing.expect_value(t, rs.stderr, "")
-		testing.expect(t, !strings.contains(rs.stdout, "s3cr3t!"), rs.stdout)
-		testing.expect(t, strings.contains(rs.stdout, "[REDACTED]"), rs.stdout)
-		doc := parse_json_doc(t, rs.stdout); defer tape.destroy_document(&doc)
-		expect_sarif_envelope(t, &doc, 3, 3)
-		sfp0 := json_str_at(t, &doc, {tape.Name("runs"), tape.Index(0), tape.Name("results"), tape.Index(0), tape.Name("partialFingerprints"), tape.Name("primaryLocationLineHash")}); defer delete(sfp0)
-		testing.expect_value(t, sfp0, fp_orig)
-
-		rg := invoke({"check", "--schema", sch, "--report", "github", "--redact", "/secret", bad_schema_f}); defer run_out_destroy(&rg)
-		testing.expect_value(t, rg.code, 1)
-		testing.expect_value(t, rg.stderr, "")
-		testing.expect(t, !strings.contains(rg.stdout, "s3cr3t!"), rg.stdout)
-		testing.expect(t, strings.contains(rg.stdout, "[REDACTED]"), rg.stdout)
-		testing.expect(t, strings.contains(rg.stdout, "title=schema."), rg.stdout)
-
-		rl := invoke({"check", "--schema", sch, "--report", "gitlab", "--redact", "/secret", bad_schema_f}); defer run_out_destroy(&rl)
-		testing.expect_value(t, rl.code, 1)
-		testing.expect_value(t, rl.stderr, "")
-		testing.expect(t, !strings.contains(rl.stdout, "s3cr3t!"), rl.stdout)
-		testing.expect(t, strings.contains(rl.stdout, "[REDACTED]"), rl.stdout)
-		gdoc := parse_json_doc(t, rl.stdout); defer tape.destroy_document(&gdoc)
-		testing.expect_value(t, json_len_at(t, &gdoc, nil), 3)
-		fp0 := json_str_at(t, &gdoc, {tape.Index(0), tape.Name("fingerprint")}); defer delete(fp0)
-		testing.expect_value(t, fp0, fp_orig)
-
-		rju := invoke({"check", "--schema", sch, "--report", "junit", "--redact", "/secret", bad_schema_f}); defer run_out_destroy(&rju)
-		testing.expect_value(t, rju.code, 1)
-		testing.expect_value(t, rju.stderr, "")
-		testing.expect(t, !strings.contains(rju.stdout, "s3cr3t!"), rju.stdout)
-		testing.expect(t, strings.contains(rju.stdout, "[REDACTED]"), rju.stdout)
-		testing.expect(t, engine.validate(transmute([]u8)rju.stdout, engine.spec_of_id(.Xml), {}) == nil, rju.stdout)
-		testing.expect(t, strings.contains(rju.stdout, `tests="1" failures="1"`), rju.stdout)
+		for rep in ([4]string{"sarif", "github", "gitlab", "junit"}) {
+			r := invoke({"check", "--schema", sch, "--report", rep, "--redact", "/secret", bad_schema_f}); defer run_out_destroy(&r)
+			testing.expect_value(t, r.code, 1)
+			testing.expect_value(t, r.stderr, "")
+			testing.expect(t, !strings.contains(r.stdout, "s3cr3t!") && strings.contains(r.stdout, "[REDACTED]"), r.stdout)
+			switch rep {
+			case "sarif":
+				doc := parse_json_doc(t, r.stdout); defer tape.destroy_document(&doc)
+				expect_sarif_envelope(t, &doc, 3, 3)
+				sfp0 := sarif_result_str(t, &doc, 0, {tape.Name("partialFingerprints"), tape.Name("primaryLocationLineHash")}); defer delete(sfp0)
+				testing.expect_value(t, sfp0, fp_orig)
+			case "github":
+				testing.expect(t, strings.contains(r.stdout, "title=schema."), r.stdout)
+			case "gitlab":
+				gdoc := parse_json_doc(t, r.stdout); defer tape.destroy_document(&gdoc)
+				testing.expect_value(t, json_len_at(t, &gdoc, nil), 3)
+				fp0 := json_str_at(t, &gdoc, {tape.Index(0), tape.Name("fingerprint")}); defer delete(fp0)
+				testing.expect_value(t, fp0, fp_orig)
+			case "junit":
+				testing.expect(t, engine.validate(transmute([]u8)r.stdout, engine.spec_of_id(.Xml), {}) == nil, r.stdout)
+				testing.expect(t, strings.contains(r.stdout, `tests="1" failures="1"`), r.stdout)
+			}
+		}
 	}
 }
 
@@ -527,13 +504,9 @@ ci_report_check_multifile_walk_and_parallel_parity :: proc(t: ^testing.T) {
 		nd_p := write_tmp_file(t, dir, "big.ndjson", transmute([]u8)strings.to_string(inv_sb)); defer delete(nd_p)
 
 		for rep in ([5]string{"json", "sarif", "github", "gitlab", "junit"}) {
-			r1 := invoke({"check", "--threads", "1", "--schema", sch, "--report", rep, nd_p}); defer run_out_destroy(&r1)
-			r4 := invoke({"check", "--threads", "4", "--schema", sch, "--report", rep, nd_p}); defer run_out_destroy(&r4)
-			testing.expect_value(t, r1.code, 1)
-			testing.expect_value(t, r4.code, 1)
-			testing.expect_value(t, r4.stdout, r1.stdout)
-			testing.expect_value(t, r4.stderr, "")
+			r1 := expect_parallel_parity(t, {"check", "--schema", sch, "--report", rep, nd_p}, want_code = 1)
 			testing.expect_value(t, r1.stderr, "")
+			run_out_destroy(&r1)
 		}
 	}
 }
@@ -580,60 +553,51 @@ ci_report_check_filter_jq_and_jsonpath :: proc(t: ^testing.T) {
 		testing.expect_value(t, rl.stdout, "[]\n")
 	}
 
-	// Failing inline filter includes suggestion + pointer, omits `file=` on GitHub and `locations` on SARIF.
-	{
-		rs := invoke({"check", "--filter", ".user.nmae", "--schema", sch, "--report", "sarif"}); defer run_out_destroy(&rs)
-		testing.expect_value(t, rs.code, 1)
-		testing.expect_value(t, rs.stderr, "")
-		doc := parse_json_doc(t, rs.stdout); defer tape.destroy_document(&doc)
-		expect_sarif_envelope(t, &doc, 1, 1)
-		rid := json_str_at(t, &doc, {tape.Name("runs"), tape.Index(0), tape.Name("results"), tape.Index(0), tape.Name("ruleId")}); defer delete(rid)
-		sug := json_str_at(t, &doc, {tape.Name("runs"), tape.Index(0), tape.Name("results"), tape.Index(0), tape.Name("properties"), tape.Name("suggestion")}); defer delete(sug)
-		ptr := json_str_at(t, &doc, {tape.Name("runs"), tape.Index(0), tape.Name("results"), tape.Index(0), tape.Name("properties"), tape.Name("pointer")}); defer delete(ptr)
-		testing.expect_value(t, rid, "filter.unknown_property")
-		testing.expect_value(t, sug, "name")
-		testing.expect_value(t, ptr, ".user.nmae")
-
-		rg := invoke({"check", "--filter", ".user.nmae", "--schema", sch, "--report", "github"}); defer run_out_destroy(&rg)
-		testing.expect_value(t, rg.code, 1)
-		testing.expect(t, strings.has_prefix(rg.stdout, "::error title=filter.unknown_property::"), rg.stdout)
-		testing.expect(t, strings.contains(rg.stdout, `did you mean "name"?`), rg.stdout)
-
-		rl := invoke({"check", "--filter", ".user.nmae", "--schema", sch, "--report", "gitlab"}); defer run_out_destroy(&rl)
-		testing.expect_value(t, rl.code, 1)
-		gdoc := parse_json_doc(t, rl.stdout); defer tape.destroy_document(&gdoc)
-		testing.expect_value(t, json_len_at(t, &gdoc, nil), 1)
-
-		rj := invoke({"check", "--filter", ".user.nmae", "--schema", sch, "--report", "json"}); defer run_out_destroy(&rj)
-		testing.expect_value(t, rj.code, 1)
-		jdoc := parse_json_doc(t, rj.stdout); defer tape.destroy_document(&jdoc)
-		jsug := json_str_at(t, &jdoc, {tape.Name("diagnostics"), tape.Index(0), tape.Name("suggestion")}); defer delete(jsug)
-		testing.expect_value(t, jsug, "name")
-
-		rju := invoke({"check", "--filter", ".user.nmae", "--schema", sch, "--report", "junit"}); defer run_out_destroy(&rju)
-		testing.expect_value(t, rju.code, 1)
-		testing.expect(t, engine.validate(transmute([]u8)rju.stdout, engine.spec_of_id(.Xml), {}) == nil, rju.stdout)
-		testing.expect(t, strings.contains(rju.stdout, `type="filter.unknown_property"`), rju.stdout)
+	// Failing inline filter includes suggestion + pointer across all 5 CI formats.
+	for rep in ([5]string{"sarif", "github", "gitlab", "json", "junit"}) {
+		r := invoke({"check", "--filter", ".user.nmae", "--schema", sch, "--report", rep}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 1)
+		switch rep {
+		case "sarif":
+			testing.expect_value(t, r.stderr, "")
+			doc := parse_json_doc(t, r.stdout); defer tape.destroy_document(&doc)
+			expect_sarif_envelope(t, &doc, 1, 1)
+			rid := sarif_result_str(t, &doc, 0, {tape.Name("ruleId")}); defer delete(rid)
+			sug := sarif_result_str(t, &doc, 0, {tape.Name("properties"), tape.Name("suggestion")}); defer delete(sug)
+			ptr := sarif_result_str(t, &doc, 0, {tape.Name("properties"), tape.Name("pointer")}); defer delete(ptr)
+			testing.expect_value(t, rid, "filter.unknown_property")
+			testing.expect_value(t, sug, "name")
+			testing.expect_value(t, ptr, ".user.nmae")
+		case "github":
+			testing.expect(t, strings.has_prefix(r.stdout, "::error title=filter.unknown_property::") && strings.contains(r.stdout, `did you mean "name"?`), r.stdout)
+		case "gitlab":
+			gdoc := parse_json_doc(t, r.stdout); defer tape.destroy_document(&gdoc)
+			testing.expect_value(t, json_len_at(t, &gdoc, nil), 1)
+		case "json":
+			jdoc := parse_json_doc(t, r.stdout); defer tape.destroy_document(&jdoc)
+			jsug := json_str_at(t, &jdoc, {tape.Name("diagnostics"), tape.Index(0), tape.Name("suggestion")}); defer delete(jsug)
+			testing.expect_value(t, jsug, "name")
+		case "junit":
+			testing.expect(t, engine.validate(transmute([]u8)r.stdout, engine.spec_of_id(.Xml), {}) == nil, r.stdout)
+			testing.expect(t, strings.contains(r.stdout, `type="filter.unknown_property"`), r.stdout)
+		}
 	}
 
-	// `-f query.jq` sets `file` location in SARIF/GitHub/GitLab, and `schema check --jsonpath --filter` works.
+	// `-f query.jq` sets `file` location in GitHub, `schema check --jsonpath --filter` works, syntax error exits 3.
 	{
-		jq_f := write_tmp_file(t, dir, "query.jq", transmute([]u8)string(".user.nmae\n")); defer delete(jq_f)
+		jq_f := write_tmp_str(t, dir, "query.jq", ".user.nmae\n"); defer delete(jq_f)
 		rf := invoke({"check", "-f", "--filter", jq_f, "--schema", sch, "--report", "github"}); defer run_out_destroy(&rf)
 		testing.expect_value(t, rf.code, 1)
-		testing.expect(t, strings.contains(rf.stdout, "file="), rf.stdout)
-		testing.expect(t, strings.contains(rf.stdout, "query.jq"), rf.stdout)
+		testing.expect(t, strings.contains(rf.stdout, "file=") && strings.contains(rf.stdout, "query.jq"), rf.stdout)
 
 		rjp := invoke({"schema", "check", "--jsonpath", "--filter", "$.items[*].suk", "--schema", sch, "--report", "sarif"}); defer run_out_destroy(&rjp)
 		testing.expect_value(t, rjp.code, 1)
 		doc := parse_json_doc(t, rjp.stdout); defer tape.destroy_document(&doc)
 		expect_sarif_envelope(t, &doc, 1, 1)
-		sug := json_str_at(t, &doc, {tape.Name("runs"), tape.Index(0), tape.Name("results"), tape.Index(0), tape.Name("properties"), tape.Name("suggestion")}); defer delete(sug)
+		sug := sarif_result_str(t, &doc, 0, {tape.Name("properties"), tape.Name("suggestion")}); defer delete(sug)
 		testing.expect_value(t, sug, "sku")
 
-		// Filter syntax error preserves exit 3.
-		rsyn := invoke({"check", "--filter", ".[", "--schema", sch, "--report", "sarif"}); defer run_out_destroy(&rsyn)
-		testing.expect_value(t, rsyn.code, 3)
+		expect_cli(t, {"check", "--filter", ".[", "--schema", sch, "--report", "sarif"}, want_code = 3)
 	}
 }
 
@@ -829,56 +793,19 @@ ci_report_xsd_dtd_and_xml_attributes :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
 
-	xsd_v1 := write_tmp_file(t, dir, "inv_v1.xsd", transmute([]u8)string(`<?xml version="1.0"?>
-<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
-  <xs:simpleType name="Currency">
-    <xs:restriction base="xs:string">
-      <xs:enumeration value="USD"/>
-      <xs:enumeration value="EUR"/>
-    </xs:restriction>
-  </xs:simpleType>
-  <xs:element name="invoice">
-    <xs:complexType>
-      <xs:sequence>
-        <xs:element name="price">
-          <xs:complexType>
-            <xs:simpleContent>
-              <xs:extension base="xs:decimal">
-                <xs:attribute name="currency" type="Currency" use="required"/>
-              </xs:extension>
-            </xs:simpleContent>
-          </xs:complexType>
-        </xs:element>
-      </xs:sequence>
-    </xs:complexType>
-  </xs:element>
-</xs:schema>
-`)); defer delete(xsd_v1)
-
-	xsd_v2 := write_tmp_file(t, dir, "inv_v2.xsd", transmute([]u8)string(`<?xml version="1.0"?>
-<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
-  <xs:simpleType name="Currency">
-    <xs:restriction base="xs:string">
-      <xs:enumeration value="USD"/>
-    </xs:restriction>
-  </xs:simpleType>
-  <xs:element name="invoice">
-    <xs:complexType>
-      <xs:sequence>
-        <xs:element name="price">
-          <xs:complexType>
-            <xs:simpleContent>
-              <xs:extension base="xs:decimal">
-                <xs:attribute name="currency" type="Currency" use="required"/>
-              </xs:extension>
-            </xs:simpleContent>
-          </xs:complexType>
-        </xs:element>
-      </xs:sequence>
-    </xs:complexType>
-  </xs:element>
-</xs:schema>
-`)); defer delete(xsd_v2)
+	invoice_xsd :: proc(extra_enum: string) -> string {
+		return strings.concatenate({
+			`<?xml version="1.0"?><xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">` +
+			`<xs:simpleType name="Currency"><xs:restriction base="xs:string"><xs:enumeration value="USD"/>`,
+			extra_enum,
+			`</xs:restriction></xs:simpleType>` +
+			`<xs:element name="invoice"><xs:complexType><xs:sequence><xs:element name="price"><xs:complexType>` +
+			`<xs:simpleContent><xs:extension base="xs:decimal"><xs:attribute name="currency" type="Currency" use="required"/></xs:extension></xs:simpleContent>` +
+			`</xs:complexType></xs:element></xs:sequence></xs:complexType></xs:element></xs:schema>`,
+		}, context.temp_allocator)
+	}
+	xsd_v1 := write_tmp_str(t, dir, "inv_v1.xsd", invoice_xsd(`<xs:enumeration value="EUR"/>`)); defer delete(xsd_v1)
+	xsd_v2 := write_tmp_str(t, dir, "inv_v2.xsd", invoice_xsd("")); defer delete(xsd_v2)
 
 	dtd_f := write_tmp_file(t, dir, "note.dtd", transmute([]u8)string(`<!ELEMENT note (to, body)>
 <!ELEMENT to (#PCDATA)>
@@ -998,9 +925,9 @@ ci_report_uri_junit_edit_and_caps :: proc(t: ^testing.T) {
 		testing.expect(t, cli.ci_report_emit(&rep, .Sarif, &sink, context.allocator))
 		testing.expect(t, cli.out_stream_flush(&sink))
 		doc := parse_json_doc(t, strings.to_string(sb)); defer tape.destroy_document(&doc)
-		u0 := json_str_at(t, &doc, {tape.Name("runs"), tape.Index(0), tape.Name("results"), tape.Index(0), tape.Name("locations"), tape.Index(0), tape.Name("physicalLocation"), tape.Name("artifactLocation"), tape.Name("uri")}); defer delete(u0)
-		u1 := json_str_at(t, &doc, {tape.Name("runs"), tape.Index(0), tape.Name("results"), tape.Index(1), tape.Name("locations"), tape.Index(0), tape.Name("physicalLocation"), tape.Name("artifactLocation"), tape.Name("uri")}); defer delete(u1)
-		u2 := json_str_at(t, &doc, {tape.Name("runs"), tape.Index(0), tape.Name("results"), tape.Index(2), tape.Name("locations"), tape.Index(0), tape.Name("physicalLocation"), tape.Name("artifactLocation"), tape.Name("uri")}); defer delete(u2)
+		u0 := sarif_result_uri(t, &doc, 0); defer delete(u0)
+		u1 := sarif_result_uri(t, &doc, 1); defer delete(u1)
+		u2 := sarif_result_uri(t, &doc, 2); defer delete(u2)
 		testing.expect_value(t, u0, "file:///C:/repo/app%201.json")
 		testing.expect_value(t, u1, "a%3Ab.json")
 		testing.expect_value(t, u2, "caf%C3%A9.json")

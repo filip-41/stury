@@ -9,29 +9,14 @@ import "stury:testkit"
 // Enforcement of MessagePack wire rules, `.Compact` canonical shortest-encoding rules,
 // UTF-8 validation and tolerance, map key restrictions, resource budgets, and OOM handling.
 
-Case :: struct {
-	hex:  string,
-	code: string,
-}
+Case :: testkit.Binary_Case
 
 expect_refused :: proc(t: ^testing.T, c: Case, spec := msgpack.Spec.Msgpack, opts := msgpack.Options{}, loc := #caller_location) {
-	src := testkit.hex(c.hex)
-	err := msgpack.validate(src, spec, opts)
-	if !testing.expectf(t, err != nil, "%s was accepted under %v", c.hex, spec, loc = loc) {
-		return
-	}
-	if c.code != "" {
-		testing.expectf(t, testkit.code_of(err) == c.code, "%s under %v: want %s, got %s", c.hex, spec, c.code, testkit.code_of(err), loc = loc)
-	}
-	_, berr := msgpack.build(src, spec, opts, context.temp_allocator)
-	testing.expectf(t, testkit.same_refusal(berr, err), "%s: build %v vs validate %v", c.hex, berr, err, loc = loc)
-	_, ferr := msgpack.find(src, {tape.Name("zz")}, spec, {}, opts, context.temp_allocator)
-	testing.expectf(t, testkit.same_refusal(ferr, err), "%s: find %v vs validate %v", c.hex, ferr, err, loc = loc)
+	testkit.binary_expect_refused(t, msgpack.reads(spec), msgpack.as(spec), c, opts, loc)
 }
 
 expect_read :: proc(t: ^testing.T, text: string, spec := msgpack.Spec.Msgpack, opts := msgpack.Options{}, loc := #caller_location) {
-	err := msgpack.validate(testkit.hex(text), spec, opts)
-	testing.expectf(t, err == nil, "%s under %v: %v", text, spec, err, loc = loc)
+	testkit.binary_expect_read(t, msgpack.reads(spec), msgpack.as(spec), text, opts, loc)
 }
 
 MALFORMED := [?]Case {
@@ -76,62 +61,25 @@ malformed_items_are_refused :: proc(t: ^testing.T) {
 @(test)
 compact_rules_are_enforced :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	non_compact := [?]string {
+	for s in ([?]string{
 		// Non-minimal unsigned ints
 		"cc 00", "cc 7f", "cd 00 ff", "ce 00 00 ff ff", "cf 00 00 00 00 ff ff ff ff",
 		// Non-minimal signed ints (and non-negative in signed encoding)
 		"d0 00", "d0 7f", "d0 e0", "d0 ff", "d1 ff 80", "d1 00 01", "d2 ff ff 80 00", "d3 ff ff ff ff 80 00 00 00", "d3 00 00 00 00 00 00 00 01",
-		// Non-minimal str
-		"d9 00", "d9 1f 61 61 61", "da 00 20 61", "da 00 00", "db 00 00 ff ff",
-		// Non-minimal bin
-		"c5 00 00", "c5 00 ff", "c6 00 00 ff ff",
-		// Non-minimal containers
-		"dc 00 00", "dc 00 0f", "dd 00 00 ff ff", "de 00 00", "de 00 0f", "df 00 00 ff ff",
+		// Non-minimal str, bin, and containers (complete payloads)
+		"d9 00", "da 00 00", "d9 03 616263", "da 00 03 616263", "da 00 05 68656c6c6f", "db 00 00 00 03 616263",
+		"c5 00 00", "c5 00 02 0102", "c6 00 00 00 02 0102",
+		"dc 00 00", "dc 00 01 01", "dd 00 00 00 01 01", "de 00 00", "de 00 01 01 02", "df 00 00 00 01 01 02",
 		// Non-minimal ext heads (should use fixext 1/2/4/8/16 or ext 8/16)
 		"c7 01 05 aa", "c7 02 05 aabb", "c7 04 05 aabbccdd", "c7 08 05 0011223344556677", "c7 10 05 000102030405060708090a0b0c0d0e0f",
 		"c8 00 03 05 010203", "c9 00 00 00 03 05 010203",
-		// Binary64 fitting losslessly in binary32
-		"cb 3ff8000000000000", // 1.5
-		"cb 8000000000000000", // -0.0
-		"cb 7ff0000000000000", // +Inf
-		"cb fff0000000000000", // -Inf
-		"cb 7ff8000000000000", // canonical qNaN
-		// Non-compact Timestamps
-		"d7 ff 00000000 00000000", // TS64 with nsec=0 & 32-bit sec -> should be TS32
-		"c7 0c ff 00000000 0000000000000001", // TS96 fitting TS32
-		"c7 0c ff 00000001 0000000000000001", // TS96 fitting TS64
-	}
-	// Note `da 00 20` above would need 32 payload bytes; test shorter non-compact str length 5 with da:
-	valid_in_msgpack_only := [?]string {
-		"da 00 05 68656c6c6f",
-	}
-	for s in valid_in_msgpack_only {
+		// Binary64 fitting losslessly in binary32 (1.5, -0.0, +Inf, -Inf, canonical qNaN)
+		"cb 3ff8000000000000", "cb 8000000000000000", "cb 7ff0000000000000", "cb fff0000000000000", "cb 7ff8000000000000",
+		// Non-compact Timestamps (TS64/TS96 fitting TS32/TS64)
+		"d7 ff 00000000 00000000", "c7 0c ff 00000000 0000000000000001", "c7 0c ff 00000001 0000000000000001",
+	}) {
 		expect_read(t, s, .Msgpack)
 		expect_refused(t, {s, "not_preferred"}, .Compact)
-	}
-	for s in non_compact {
-		if s == "da 00 20 61" || s == "d9 1f 61 61 61" || s == "db 00 00 ff ff" || s == "c5 00 ff" || s == "c6 00 00 ff ff" || s == "dc 00 0f" || s == "dd 00 00 ff ff" || s == "de 00 0f" || s == "df 00 00 ff ff" {
-			// Skip incomplete sample payloads handled separately with exact length payloads below.
-			continue
-		}
-		expect_read(t, s, .Msgpack)
-		expect_refused(t, {s, "not_preferred"}, .Compact)
-	}
-	// Complete payload non-compact containers/strings/bins
-	exact_non_compact := [?]Case {
-		{"d9 03 616263", "not_preferred"},
-		{"da 00 03 616263", "not_preferred"},
-		{"db 00 00 00 03 616263", "not_preferred"},
-		{"c5 00 02 0102", "not_preferred"},
-		{"c6 00 00 00 02 0102", "not_preferred"},
-		{"dc 00 01 01", "not_preferred"},
-		{"dd 00 00 00 01 01", "not_preferred"},
-		{"de 00 01 01 02", "not_preferred"},
-		{"df 00 00 00 01 01 02", "not_preferred"},
-	}
-	for c in exact_non_compact {
-		expect_read(t, c.hex, .Msgpack)
-		expect_refused(t, c, .Compact)
 	}
 }
 

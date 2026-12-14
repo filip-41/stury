@@ -105,7 +105,7 @@ serialize_patched_value :: proc(
 		fmt.wprintln(stderr_w, "stury: error: out of memory")
 		return nil, false
 	}
-	wok, emsg := write_value_as_format(h, val, to_sp, wopts, &buf, {}, int(o.budget.depth), alloc)
+	wok, emsg := write_value_as_format(h, val, to_sp, wopts, &buf, {}, int(o.budget.depth), alloc, to_render = o.to_render, render_opts = cli_render_opts(o))
 	if !wok {
 		delete(buf)
 		edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", emsg)
@@ -338,8 +338,7 @@ run_edit_patch :: proc(
 ) -> int {
 	patch_path := o.patch_file if o.patch_file != "" else o.merge_patch_file
 	is_merge := o.merge_patch_file != ""
-	fb := [1]string{"-"}
-	paths := o.files[:] if (len(o.files) > 0 || o.walked) else fb[:]
+	paths := input_paths_or_stdin(o)
 	if patch_path == "-" {
 		for p in paths {
 			if p == "-" {
@@ -373,34 +372,21 @@ run_edit_patch :: proc(
 	worst := EXIT_OK
 	changed_count := 0
 	multi_files := len(paths) > 1
-	bguard: Locked_Allocator
-	balloc := locked_allocator_of(&bguard, alloc, o.budget.memory) if o.budget.memory > 0 else alloc
-	defer if o.budget.memory > 0 && !fast_exit { locked_allocator_destroy(&bguard) }
+	vci: Verb_CI_Ctx
+	ci_ptr, vci_ok := verb_ci_ctx_init(&vci, o, o.check && is_ci_report(o.report), "stury edit --check", stderr_w, alloc)
+	if !vci_ok { return EXIT_USAGE }
+	defer verb_ci_ctx_destroy(&vci, fast_exit)
 
-	report_base_dir, bd_ok := resolve_report_base_dir(o, "", stderr_w, alloc)
-	if !bd_ok { return EXIT_USAGE }
-	defer if report_base_dir != "" && !fast_exit { delete(report_base_dir, alloc) }
-
-	use_ci := o.check && is_ci_report(o.report)
-	ci_rep: CI_Report
-	if use_ci { ci_report_init(&ci_rep, balloc, "stury edit --check", report_base_dir) }
-	defer if use_ci && !fast_exit { ci_report_destroy(&ci_rep) }
-	ci_ptr := &ci_rep if use_ci else nil
-	has_rules := o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
-
-	for p, pidx in paths {
+	for raw_p, pidx in paths {
 		if ci_ptr != nil && ci_ptr.oom { break }
-		if walk_report_unlisted(o, p, stderr_w) {
+		p, frag_o, _ := resolve_file_sheet_fragment(o, raw_p)
+		if walk_report_unlisted(&frag_o, p, stderr_w) {
 			has_open_err = true
 			continue
 		}
-		fp: File_Policy
-		file_o := o^
-		if has_rules {
-			fp = resolve_file_policy(o, p, alloc)
-			file_o = options_with_policy(o, &fp)
-		}
-		defer file_policy_destroy(&fp)
+		fpc := file_policy_ctx_init(&frag_o, p, alloc)
+		defer file_policy_ctx_destroy(&fpc)
+		file_o := fpc.opts
 		file_eopts := engine.Edit_Options{budget = file_o.budget, reflow = file_o.reflow, edit_anchors = file_o.edit_anchors, overwrite_formulas = file_o.overwrite_formulas, indent = 0 if file_o.compact else u8(max(file_o.indent, 0)), tab = file_o.tab && !file_o.compact}
 		file_yopts := tape.Yaml_Options{dialect = file_o.yaml_schema} if file_o.yaml_schema_set else {}
 		disp := "<stdin>" if p == "-" else p
@@ -708,30 +694,12 @@ run_edit_patch :: proc(
 		edit_emit_unshare_notes(unshared[:], disp, stderr_w, ci_ptr, alloc)
 
 		if file_o.diff_preview {
-			if !edit_emit_unshare_diff(unshared[:], osink, alloc) {
-				return report_stdout_error(stderr_w, osink.io_err)
-			}
-			if file_o.to_render != .None {
-				if !write_unified_diff(osink, disp, src, edited, e.binary, alloc, o.budget.memory, color = o.color_mode == .Always) {
-					if osink.failed { return report_stdout_error(stderr_w, osink.io_err) }
-					fmt.wprintln(stderr_w, "stury: error: out of memory")
-					return EXIT_RUNTIME
-				}
-			} else {
-				out_sp := sp if same_fmt else file_o.to_spec
-				out_fr := fr if same_fmt else file_o.to_framing
-				da, ok_da := build_diff_document(&file_o, src, disp, sp, fr, ro, stderr_w, alloc)
-				defer if ok_da { diff_doc_destroy(&da) }
-				db, ok_db := build_diff_document(&file_o, edited, disp, out_sp, out_fr, read_opts_of(&file_o, out_sp, runner), stderr_w, alloc)
-				defer if ok_db { diff_doc_destroy(&db) }
-				if ok_da && ok_db {
-					if dr, derr := engine.diff_documents(&da.doc, &db.doc, {facts = same_fmt, max_depth = int(o.budget.depth)}, alloc); derr == nil {
-						defer engine.destroy_diff_result(&dr)
-						if !print_diff_changes(osink, &da.doc, &db.doc, dr.changes, false, disp if multi_files else "", alloc, color = o.color_mode == .Always) {
-							return report_stdout_error(stderr_w, osink.io_err)
-						}
-					}
-				}
+			out_sp := sp if same_fmt else file_o.to_spec
+			out_fr := fr if same_fmt else file_o.to_framing
+			if !edit_emit_diff_preview(&file_o, src, edited, disp, sp, fr, out_sp, out_fr, ro, runner, unshared[:], multi_files, file_o.to_render != .None, e.binary, same_fmt, false, 1, 1, osink, stderr_w, alloc) {
+				if osink.failed { return report_stdout_error(stderr_w, osink.io_err) }
+				fmt.wprintln(stderr_w, "stury: error: out of memory")
+				return EXIT_RUNTIME
 			}
 		}
 
@@ -748,17 +716,5 @@ run_edit_patch :: proc(
 		worst = max(worst, out_code)
 	}
 
-	if use_ci && !has_open_err {
-		if ecode, eok := ci_report_finish_emit(&ci_rep, o.report, osink, stderr_w, alloc); !eok { return ecode }
-	}
-	if !out_stream_flush(osink) { return report_stdout_error(stderr_w, osink.io_err) }
-	if !use_ci && (o.check || o.in_place) && len(paths) > 1 && stderr_w.procedure != nil {
-		fmt.wprintf(stderr_w, "stury: %d of %d files %s\n", changed_count, len(paths), "would change" if o.check else "changed")
-	}
-	if has_open_err { return EXIT_USAGE }
-	if worst == EXIT_OK && o.exit_status {
-		if !any_out { return EXIT_NO_OUTPUT }
-		if last_falsy { return EXIT_FALSY }
-	}
-	return worst
+	return edit_finish_verb(o, vci.use_ci, &vci.ci, len(paths), changed_count, has_open_err, any_out, last_falsy, worst, osink, stderr_w, alloc)
 }

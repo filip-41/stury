@@ -151,20 +151,6 @@ a_number_text_past_binary64_keeps_its_text :: proc(t: ^testing.T) {
 }
 
 @(private = "file")
-Failing :: struct { calls, fail_at: int }
-
-@(private = "file")
-failing_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
-	f := (^Failing)(data)
-	#partial switch mode {
-	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
-		f.calls += 1
-		if f.calls == f.fail_at { return nil, .Out_Of_Memory }
-	}
-	return runtime.heap_allocator_proc(nil, mode, size, alignment, old, old_size, loc)
-}
-
-@(private = "file")
 Patched :: struct {
 	name:  string,
 	extra: map[string]string `stury:",unknown"`,
@@ -179,9 +165,9 @@ a_patch_that_runs_out_of_memory_gives_one_error :: proc(t: ^testing.T) {
 	defer model.destroy(&m)
 	testing.expect_value(t, err, nil)
 	for budget in ([]u64{0, 1 << 30}) {
-		for at in 1 ..= 60 {
-			f := Failing{fail_at = at}
-			a := runtime.Allocator{failing_proc, &f}
+		for at in 0 ..< 60 {
+			f := util.Failing{backing = runtime.heap_allocator(), fail_at = at}
+			a := util.failing_allocator(&f)
 			p: Patched
 			perr := model.patch(&m, &p, transmute([]u8)string(`{"name":"ada","a":"1","b":"2"}`), &mock.FMT, &mock.READS, opts = {budget = {memory = budget}}, allocator = a)
 			testing.expectf(t, perr == nil || perr == runtime.Allocator_Error.Out_Of_Memory, "budget %v, fail %d: %v", budget, at, perr)

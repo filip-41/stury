@@ -10,7 +10,7 @@ import "stury:lib/schema/rules"
 // Schema branch expansion, Damerau-Levenshtein typo suggestions, and error formatting.
 
 @(private = "file")
-EDIT_DIST_MAX_LEN :: 64
+EDIT_DIST_MAX_LEN :: 96
 
 // Expands `ids`, keeps satisfiable branches, and appends into `out` up to `fc.max_branches`.
 // Returns `(added_any, became_open)`.
@@ -238,7 +238,7 @@ ascii_lower :: #force_inline proc "contextless" (c: u8) -> u8 {
 	return c + ('a' - 'A') if (c >= 'A' && c <= 'Z') else c
 }
 
-@(private = "file")
+// Bounded Damerau-Levenshtein edit distance (transpositions cost 1); returns `> 96` when either input exceeds 96 bytes.
 damerau_levenshtein :: proc "contextless" (a, b: string, fold_case: bool) -> int {
 	na, nb := len(a), len(b)
 	if na == 0 { return nb }

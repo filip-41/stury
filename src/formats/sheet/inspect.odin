@@ -1003,13 +1003,20 @@ ods_inspect :: proc(
 		}
 	}
 
+	styles_buf := make([dynamic]u8, allocator)
+	defer delete(styles_buf)
+	styles_bytes: []u8
+	if st_entry, has_st := zip_find(&z, "styles.xml"); has_st {
+		styles_bytes = zip_extract(&z, st_entry, &styles_buf, opts.budget, &inflated_total, allocator) or_return
+	}
+
 	content_entry, has_content := zip_find(&z, "content.xml")
 	if !has_content {
 		return fault_at(0, .Bad_Workbook)
 	}
 	content_bytes := zip_extract(&z, content_entry, &entry_buf, opts.budget, &inflated_total, allocator) or_return
 
-	return ods_inspect_content_xml(content_bytes, info, opts.budget, max_depth, lax_utf8, &steps, step_limit, allocator)
+	return ods_inspect_content_xml(content_bytes, styles_bytes, info, opts.budget, max_depth, lax_utf8, &steps, step_limit, allocator)
 }
 
 @(private = "file")
@@ -1019,11 +1026,28 @@ Ods_Inspect_Row :: struct {
 	has_formula:      bool,
 	hidden:           bool,
 	missing_formulas: u64,
+	merges:           u64,
+	comments:         u64,
+	errors:           u64,
 	captured_headers: bool,
 	hdr_vals:         ^[dynamic]string,
 	hdr_set:          ^[dynamic]bool,
 	meta_mem:         ^u64,
 	mem_limit:        u64,
+}
+
+@(private = "file")
+ods_is_error_text :: proc "contextless" (s: string) -> bool {
+	if len(s) >= 4 && s[0] == 'E' && s[1] == 'r' && s[2] == 'r' && s[3] == ':' {
+		return true
+	}
+	if len(s) >= 2 && s[0] == '#' {
+		switch s {
+		case "#DIV/0!", "#REF!", "#NAME?", "#VALUE!", "#N/A", "#NUM!", "#NULL!":
+			return true
+		}
+	}
+	return false
 }
 
 @(private = "file", require_results)
@@ -1086,6 +1110,8 @@ finish_ods_inspect_cell :: proc(
 		row.has_formula = true
 		if !has_val && u64(end_col) > start_col {
 			row.missing_formulas += u64(end_col) - start_col
+		} else if has_val && ods_is_error_text(cell_text) && u64(end_col) > start_col {
+			row.errors += u64(end_col) - start_col
 		}
 	}
 	if end_col > row.max_col {
@@ -1120,6 +1146,7 @@ ods_saturate_add_int :: #force_inline proc "contextless" (dst: ^int, add: u64) {
 @(private = "file", require_results)
 ods_inspect_content_xml :: proc(
 	xml_bytes: []u8,
+	styles_bytes: []u8,
 	info: ^Workbook_Info,
 	budget: tape.Budget,
 	max_depth: u64,
@@ -1146,15 +1173,27 @@ ods_inspect_content_xml :: proc(
 	styles: Ods_Style_State
 	ods_style_init(&styles, true, false, allocator, &meta_mem, mem_limit)
 	defer ods_style_destroy(&styles)
+	if len(styles_bytes) > 0 {
+		_ = ods_style_parse_xml(&styles, styles_bytes, max_depth, lax_utf8, steps, step_limit, allocator) or_return
+	}
 
 	sheets_dyn := make([dynamic]Sheet_Info, allocator)
 	defer if len(sheets_dyn) > 0 {
 		for s in sheets_dyn {
 			delete(s.name, allocator)
+			delete(s.auto_filter_ref, allocator)
 			for h in s.headers { delete(h, allocator) }
 			delete(s.headers, allocator)
 		}
 		delete(sheets_dyn)
+	}
+	dnames_dyn := make([dynamic]Defined_Name_Info, allocator)
+	defer if len(dnames_dyn) > 0 {
+		for dn in dnames_dyn {
+			delete(dn.name, allocator)
+			delete(dn.value, allocator)
+		}
+		delete(dnames_dyn)
 	}
 
 	hdr_vals := make([dynamic]string, allocator)
@@ -1194,6 +1233,8 @@ ods_inspect_content_xml :: proc(
 	cell_has_formula := false
 	val_attr_raw := ""
 	has_val_attr := false
+	in_annot := false
+	annot_depth := 0
 
 	for {
 		tok := xml_next(&xr) or_return
@@ -1204,6 +1245,11 @@ ods_inspect_content_xml :: proc(
 			shrink(&sheets_dyn)
 			info.sheets = sheets_dyn[:]
 			sheets_dyn = {}
+			if len(dnames_dyn) > 0 {
+				shrink(&dnames_dyn)
+				info.defined_names = dnames_dyn[:]
+				dnames_dyn = {}
+			}
 			return nil
 		}
 
@@ -1232,6 +1278,57 @@ ods_inspect_content_xml :: proc(
 						dv := xml_attr_value(dv_a, &scratch) or_return
 						if dv == "1904-01-01" {
 							info.date_1904 = true
+						}
+					}
+				} else if loc == "named-range" || loc == "named-expression" {
+					attrs := xml_attrs(&xr)
+					nm_a, has_nm := ods_find_attr(attrs, "table:name", "name")
+					val_a, has_val := ods_find_attr(attrs, "table:cell-range-address", "cell-range-address")
+					if !has_val {
+						val_a, has_val = ods_find_attr(attrs, "table:expression", "expression")
+					}
+					if has_nm && has_val {
+						nm_s := xml_attr_value(nm_a, &scratch) or_return
+						nm_cp := sheet_clone_budgeted(nm_s, &meta_mem, mem_limit, allocator) or_return
+						val_s, verr := xml_attr_value(val_a, &scratch)
+						if verr != nil {
+							delete(nm_cp, allocator)
+							return verr
+						}
+						val_cp, vcerr := sheet_clone_budgeted(val_s, &meta_mem, mem_limit, allocator)
+						if vcerr != nil {
+							delete(nm_cp, allocator)
+							return vcerr
+						}
+						sheet_charge_mem(&meta_mem, size_of(Defined_Name_Info), mem_limit) or_return
+						if _, aerr := append(&dnames_dyn, Defined_Name_Info{name = nm_cp, value = val_cp, local_sheet_id = -1}); aerr != nil {
+							delete(nm_cp, allocator)
+							delete(val_cp, allocator)
+							return aerr
+						}
+					}
+				} else if loc == "database-range" {
+					attrs := xml_attrs(&xr)
+					if df_a, has_df := ods_find_attr(attrs, "table:display-filter-buttons", "display-filter-buttons"); has_df {
+						df_s := xml_attr_value(df_a, &scratch) or_return
+						if df_s == "true" || df_s == "1" {
+							if tr_a, has_tr := ods_find_attr(attrs, "table:target-range-address", "target-range-address"); has_tr {
+								tr_s := xml_attr_value(tr_a, &scratch) or_return
+								sh_buf := make([dynamic]u8, allocator)
+								defer delete(sh_buf)
+								sh_part, has_sh, _, _, _, _, rok := parse_ods_cell_range(tr_s, &sh_buf)
+								if !rok || !has_sh {
+									dot := strings.index_byte(tr_s, '.')
+									sh_part = strings.trim(tr_s[:dot] if dot > 0 else "", "'$")
+								}
+								for &sh in sheets_dyn {
+									if sh.name == sh_part && !sh.has_auto_filter {
+										sh.has_auto_filter = true
+										sh.auto_filter_ref = sheet_clone_budgeted(tr_s, &meta_mem, mem_limit, allocator) or_return
+										break
+									}
+								}
+							}
 						}
 					}
 				} else if loc == "table" && cur_depth == ss_depth + 1 {
@@ -1315,6 +1412,9 @@ ods_inspect_content_xml :: proc(
 						row_st.max_col = 0
 						row_st.has_formula = false
 						row_st.missing_formulas = 0
+						row_st.merges = 0
+						row_st.comments = 0
+						row_st.errors = 0
 						if !row_st.captured_headers {
 							for s in hdr_vals { delete(s, allocator) }
 							clear(&hdr_vals)
@@ -1329,6 +1429,9 @@ ods_inspect_content_xml :: proc(
 				is_cov := loc == "covered-table-cell"
 				if loc == "table-cell" || is_cov {
 					ca := ods_read_cell_attrs(xml_attrs(&xr), is_cov, &scratch, &val_attr_buf) or_return
+					if !is_cov && (ca.col_span > 1 || ca.row_span > 1) {
+						row_st.merges += 1
+					}
 					if tok.self_closing {
 						finish_ods_inspect_cell(
 							&row_st,
@@ -1351,13 +1454,23 @@ ods_inspect_content_xml :: proc(
 						cell_has_formula = ca.has_formula
 						val_attr_raw = ca.val_attr_raw
 						has_val_attr = ca.has_val_attr
+						in_annot = false
 						ods_cell_text_reset(&cell_text)
 					}
 				}
 				continue
 			}
 
-			if !cell_is_covered && !has_val_attr {
+			if !in_annot && loc == "annotation" && (xr.depth + (1 if tok.self_closing else 0)) == cell_depth + 1 {
+				row_st.comments += 1
+				if !tok.self_closing {
+					in_annot = true
+					annot_depth = xr.depth
+				}
+				continue
+			}
+
+			if !in_annot && !cell_is_covered && !has_val_attr {
 				ods_cell_text_start(&cell_text, &xr, tok, loc, cell_depth, &scratch, &text_expanded, mem_limit, budget) or_return
 			}
 
@@ -1367,6 +1480,10 @@ ods_inspect_content_xml :: proc(
 				if xml_tok_local(tok) == "table" {
 					nested_table_depth -= 1
 				}
+				continue
+			}
+			if in_annot && xr.depth < annot_depth {
+				in_annot = false
 				continue
 			}
 			if cell_text.in_p && xr.depth < cell_text.p_depth {
@@ -1419,6 +1536,15 @@ ods_inspect_content_xml :: proc(
 						if row_st.missing_formulas > 0 {
 							ods_saturate_add_int(&si.missing_cached_formulas, row_st.missing_formulas * row_rep)
 						}
+						if row_st.errors > 0 {
+							ods_saturate_add_int(&si.error_cell_count, row_st.errors * row_rep)
+						}
+					}
+					if row_st.merges > 0 {
+						ods_saturate_add_int(&si.merge_count, row_st.merges * row_rep)
+					}
+					if row_st.comments > 0 {
+						ods_saturate_add_int(&si.comment_count, row_st.comments * row_rep)
 					}
 					if !row_st.captured_headers {
 						row_st.captured_headers = true
@@ -1435,7 +1561,7 @@ ods_inspect_content_xml :: proc(
 			}
 
 		case .Text:
-			if nested_table_depth == 0 && in_cell && cell_text.in_p && !cell_is_covered && !has_val_attr {
+			if nested_table_depth == 0 && !in_annot && in_cell && cell_text.in_p && !cell_is_covered && !has_val_attr {
 				text_accum_push(&cell_text.raw, &cell_text.has_raw, &cell_text.buf, tok, mem_limit) or_return
 			}
 		}

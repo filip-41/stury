@@ -37,6 +37,7 @@ baseline_create_suppress_line_shift_and_prune :: proc(t: ^testing.T) {
 		raw, rerr := os.read_entire_file(bl, context.allocator)
 		testing.expect_value(t, rerr, nil)
 		defer delete(raw)
+		testing.expect(t, !strings.contains(string(raw), `"snippet"`), string(raw))
 		doc, berr := engine.build(raw, engine.spec_of_id(.Json), {}, context.allocator)
 		testing.expect_value(t, berr, nil)
 		defer tape.destroy_document(&doc)
@@ -83,15 +84,19 @@ baseline_create_suppress_line_shift_and_prune :: proc(t: ^testing.T) {
 		testing.expect_value(t, rc.code, 1)
 		testing.expect(t, strings.contains(rc.stderr, "stury: 3 baselined, 1 new\n"), rc.stderr)
 		testing.expect(t, strings.contains(rc.stderr, "/id"), rc.stderr)
+		testing.expect(t, strings.contains(rc.stderr, `  "id": "bad"`), rc.stderr)
+		testing.expect(t, strings.contains(rc.stderr, "^\n"), rc.stderr)
 		testing.expect(t, !strings.contains(rc.stderr, "/extra"), rc.stderr)
 	}
 
-	// 5. Introducing a new syntax error exits 5 while preserving baselined schema errors.
+	// 5. Introducing a new syntax error exits 5 while preserving baselined schema errors and printing snippet + caret.
 	{
 		testing.expect(t, os.write_entire_file(fb, transmute([]u8)string("{\"id\": 01}\n")) == nil, "rewrite bad syntax b.json")
 		rc := invoke({"check", "--schema", sch, "--baseline", bl, fa, fb}); defer run_out_destroy(&rc)
 		testing.expect_value(t, rc.code, 5)
 		testing.expect(t, strings.contains(rc.stderr, "stury: 2 baselined, 1 new\n"), rc.stderr)
+		testing.expect(t, strings.contains(rc.stderr, "  {\"id\": 01}\n"), rc.stderr)
+		testing.expect(t, strings.contains(rc.stderr, "^\n"), rc.stderr)
 	}
 
 	// 6. Fixing `b.json` and re-running `--update-baseline` prunes the resolved entry.

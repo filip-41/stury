@@ -4,7 +4,6 @@ import "core:fmt"
 import "core:os"
 import "core:slice"
 import "core:strings"
-import "core:testing"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:testkit"
@@ -75,10 +74,7 @@ read_suite_file :: proc(dir, name: string, allocator := context.allocator) -> (d
 	return data, err == nil
 }
 
-@(private)
-expect_nil :: proc(t: ^testing.T, err: tape.Error, loc := #caller_location) -> bool {
-	return testing.expectf(t, err == nil, "error %v", err, loc = loc)
-}
+expect_nil :: testkit.expect_nil
 
 @(private)
 faults_with :: proc(err: tape.Error, detail: yaml.Detail) -> bool {
@@ -88,14 +84,7 @@ faults_with :: proc(err: tape.Error, detail: yaml.Detail) -> bool {
 
 @(private)
 tokens_of :: proc(text: string, spec := yaml.Spec.Yaml_1_2, opts := yaml.Options{}, skip := "", stop := 0) -> (tokens: string, hi: u64, err: tape.Error) {
-	r := testkit.Token_Log {
-		text = transmute([]u8)text,
-		skip = skip,
-		stop = stop,
-		mode = .Yaml,
-		ctx  = context,
-	}
-	strings.builder_init(&r.out, context.temp_allocator)
+	r := testkit.token_log_make(text, .Yaml, skip, stop)
 	regs: hook.Regs
 	switch spec {
 	case .Yaml_1_2:

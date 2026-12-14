@@ -503,30 +503,17 @@ marshal_sort_keys_fast_paths_and_edges :: proc(t: ^testing.T) {
 	// Failing-allocator OOM sweep for `sort_keys = true` (covers both combined output+scratch and scratch-only failures).
 	context.allocator = heap_alloc
 	Sort_Sweep :: struct {
-		d:          ^Sorted_Doc,
-		opts:       json.Write_Options,
-		out_alloc:  runtime.Allocator,
-		split_mode: bool,
+		d:    ^Sorted_Doc,
+		opts: json.Write_Options,
 	}
-	sweep_sorted :: proc(data: rawptr, a: runtime.Allocator) {
+	sweep_sorted :: proc(data: rawptr, out_a: runtime.Allocator) -> ([]u8, write.Error) {
 		ss := (^Sort_Sweep)(data)
-		context.allocator = a
-		out_a := ss.out_alloc if ss.split_mode else a
-		out, err := json.marshal(ss.d, ss.opts, nil, out_a)
-		if err == nil {
-			delete(out, out_a)
-		} else {
-			_ = err.(runtime.Allocator_Error)
-		}
+		return json.marshal(ss.d, ss.opts, nil, out_a)
 	}
 	for opts in ([?]json.Write_Options{{sort_keys = true}, {sort_keys = true, indent = 2}}) {
-		ss_both := Sort_Sweep{d = &sd, opts = opts}
-		sw_both := testkit.sweep_failures(sweep_sorted, &ss_both)
-		testing.expectf(t, sw_both.bad == 0 && sw_both.refused >= 1, "sort_keys sweep %v: %v", opts, sw_both)
-
-		ss_scratch := Sort_Sweep{d = &sd, opts = opts, out_alloc = heap_alloc, split_mode = true}
-		sw_scratch := testkit.sweep_failures(sweep_sorted, &ss_scratch)
-		testing.expectf(t, sw_scratch.bad == 0 && sw_scratch.refused >= 1, "sort_keys scratch sweep %v: %v", opts, sw_scratch)
+		ss := Sort_Sweep{d = &sd, opts = opts}
+		testkit.marshal_expect_oom_sweep(t, "sort_keys", &ss, sweep_sorted)
+		testkit.marshal_expect_oom_sweep(t, "sort_keys scratch", &ss, sweep_sorted, heap_alloc)
 	}
 }
 
@@ -622,11 +609,21 @@ json_marshal_cyclic_omitempty_and_option_edges :: proc(t: ^testing.T) {
 	testing.expect(t, pperr == nil)
 	defer json.plan_destroy(&pplan)
 	in_v := testkit.Marshal_Inner{a = 1, b = "x"}
-	for bad_alloc in ([?]runtime.Allocator{mem.nil_allocator(), {}}) {
-		_, aerr := json.marshal(&in_v, {sort_keys = true}, &pplan, bad_alloc)
-		ae, is_ae := aerr.(runtime.Allocator_Error)
-		testing.expectf(t, is_ae && ae == .Out_Of_Memory, "nil/zero alloc: %v", aerr)
+	Inner_Ctx :: struct {
+		v:    ^testkit.Marshal_Inner,
+		plan: ^json.Plan,
 	}
+	ic := Inner_Ctx{&in_v, &pplan}
+	testkit.marshal_expect_oom_and_sink_suite(t, {
+		label          = "json Inner",
+		ctx            = &ic,
+		heap_alloc     = heap_alloc,
+		marshal_fn     = proc(p: rawptr, a: runtime.Allocator) -> ([]u8, write.Error) {
+			c := (^Inner_Ctx)(p)
+			return json.marshal(c.v, {sort_keys = true}, c.plan, a)
+		},
+		check_nil_zero = true,
+	})
 
 	// 6. Short-returning resize allocator forces `write.room` to drop `out.buf` to `nil`; must return `.Out_Of_Memory` without NULL deref.
 	rows := testkit.marshal_make_rows(
@@ -639,11 +636,17 @@ json_marshal_cyclic_omitempty_and_option_edges :: proc(t: ^testing.T) {
 	rplan, rperr := json.plan_make([]testkit.Marshal_Row, {}, heap_alloc)
 	testing.expect(t, rperr == nil)
 	defer json.plan_destroy(&rplan)
+	Row_Ctx :: struct {
+		rows: ^[]testkit.Marshal_Row,
+		opts: json.Write_Options,
+		plan: ^json.Plan,
+	}
 	for opts in ([?]json.Write_Options{{}, {indent = 2}, {ascii = true}, {indent = 2, ascii = true}, {sort_keys = true}}) {
-		sa := testkit.Short_Resize_Alloc{backing = heap_alloc}
-		_, aerr := json.marshal(&rows, opts, &rplan, testkit.short_resize_allocator(&sa))
-		ae, is_ae := aerr.(runtime.Allocator_Error)
-		testing.expectf(t, is_ae && ae == .Out_Of_Memory && sa.resizes > 0, "short-resize marshal opts=%v: %v (resizes=%d)", opts, aerr, sa.resizes)
+		rc := Row_Ctx{&rows, opts, &rplan}
+		testkit.marshal_expect_short_resize(t, "json", heap_alloc, &rc, proc(p: rawptr, a: runtime.Allocator) -> ([]u8, write.Error) {
+			c := (^Row_Ctx)(p)
+			return json.marshal(c.rows, c.opts, c.plan, a)
+		})
 	}
 }
 
@@ -727,30 +730,12 @@ marshal_scratch_allocator_and_sorted_edges :: proc(t: ^testing.T) {
 	testing.expectf(t, is_io && io_err == .EOF, "sorted flat map failing sink: %v", serr)
 
 	// OOM sweep on the large spilled-struct + large-map document (both scratch-only and combined).
-	Big_Sweep :: struct {
-		bs:         ^testkit.Marshal_Big_Sorted,
-		plan:       ^json.Plan,
-		out_alloc:  runtime.Allocator,
-		split_mode: bool,
+	sweep_big :: proc(data: rawptr, out_a: runtime.Allocator) -> ([]u8, write.Error) {
+		s := (^Run_Ctx)(data)
+		return json.marshal(s.bs, {sort_keys = true}, s.plan, out_a)
 	}
-	sweep_big :: proc(data: rawptr, a: runtime.Allocator) {
-		s := (^Big_Sweep)(data)
-		context.allocator = a
-		out_a := s.out_alloc if s.split_mode else a
-		out, err := json.marshal(s.bs, {sort_keys = true}, s.plan, out_a)
-		if err == nil {
-			delete(out, out_a)
-		} else {
-			_ = err.(runtime.Allocator_Error)
-		}
-	}
-	b_both := Big_Sweep{bs = &bs, plan = &plan}
-	sw_both := testkit.sweep_failures(sweep_big, &b_both)
-	testing.expectf(t, sw_both.bad == 0 && sw_both.refused >= 1, "big sorted sweep: %v", sw_both)
-
-	b_scratch := Big_Sweep{bs = &bs, plan = &plan, out_alloc = heap_alloc, split_mode = true}
-	sw_scratch := testkit.sweep_failures(sweep_big, &b_scratch)
-	testing.expectf(t, sw_scratch.bad == 0 && sw_scratch.refused >= 1, "big sorted scratch sweep: %v", sw_scratch)
+	testkit.marshal_expect_oom_sweep(t, "big sorted", &fb_ctx, sweep_big)
+	testkit.marshal_expect_oom_sweep(t, "big sorted scratch", &fb_ctx, sweep_big, heap_alloc)
 }
 
 @(test)

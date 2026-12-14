@@ -6,7 +6,6 @@ import "base:runtime"
 import "core:bytes"
 import "core:io"
 import "core:math"
-import "core:mem"
 import "core:testing"
 import "stury:formats/dsv"
 import "stury:lib/core/tape"
@@ -166,20 +165,18 @@ dsv_model_dups_diagnostics_errors_and_oom :: proc(t: ^testing.T) {
 
 	// Duplicate header policy: default `.Refuse` rejects, `.Last` and `.First` pick accordingly.
 	dup_csv := transmute([]u8)string("a,a,b\n1,2,ok\n")
-	out: []Item
-	defer model.free_value(&out, type_info_of([]Item), context.allocator)
-	derr := dsv.load(&m, dup_csv, &out)
-	testing.expect(t, derr != nil)
-
-	out_last: []Item
-	defer model.free_value(&out_last, type_info_of([]Item), context.allocator)
-	testing.expect_value(t, dsv.load(&m, dup_csv, &out_last, .Csv, nil, {dups = .Last}), nil)
-	testing.expect(t, len(out_last) == 1 && out_last[0].a == 2 && out_last[0].b == "ok")
-
-	out_first: []Item
-	defer model.free_value(&out_first, type_info_of([]Item), context.allocator)
-	testing.expect_value(t, dsv.load(&m, dup_csv, &out_first, .Csv, nil, {dups = .First}), nil)
-	testing.expect(t, len(out_first) == 1 && out_first[0].a == 1 && out_first[0].b == "ok")
+	testkit.model_expect_dup_policies(
+		t, &m, dup_csv,
+		proc(m: ^model.Model([]Item), src: []u8, out: ^[]Item, opts: model.Load_Opts, a: runtime.Allocator) -> model.Error {
+			return dsv.load(m, src, out, .Csv, nil, opts, a)
+		},
+		proc(t: ^testing.T, v: ^[]Item, loc: runtime.Source_Code_Location) {
+			testing.expect(t, len(v^) == 1 && v^[0].a == 2 && v^[0].b == "ok", loc = loc)
+		},
+		proc(t: ^testing.T, v: ^[]Item, loc: runtime.Source_Code_Location) {
+			testing.expect(t, len(v^) == 1 && v^[0].a == 1 && v^[0].b == "ok", loc = loc)
+		},
+	)
 
 	// Diagnostics collected into `model.Sink`.
 	bad_csv := transmute([]u8)string("a,b\n-5,x\n")
@@ -190,70 +187,34 @@ dsv_model_dups_diagnostics_errors_and_oom :: proc(t: ^testing.T) {
 	lerr := dsv.load(&m, bad_csv, &out_bad, .Csv, &sink)
 	testing.expect(t, lerr != nil && len(sink.entries) >= 2)
 
-	// Checked dump refusal, non-finite float, invalid args, failing sink, nil/zero allocators.
+	// Checked dump refusal, non-finite float, invalid args, failing sink, nil/zero allocators, and OOM sweeps.
 	bad_rows := []Item{{a = -1, b = "x"}}
-	chk_sink: model.Sink
-	defer model.destroy(&chk_sink)
-	_, cerr_chk := dsv.dump(&m, &bad_rows, .Csv, {check = true}, {}, &chk_sink)
-	me_chk, is_me_chk := cerr_chk.(model.Model_Error)
-	testing.expectf(t, is_me_chk && me_chk.kind == .Check_Failed && len(chk_sink.entries) > 0, "check dump: %v", cerr_chk)
-
 	nan_rows := []Item{{a = 1, b = "ok", flt = math.nan_f64()}}
-	_, nerr := dsv.dump(&m, &nan_rows)
-	me_nan, is_me_nan := nerr.(model.Model_Error)
-	testing.expectf(t, is_me_nan && me_nan.kind == .Non_Finite, "nan dump: %v", nerr)
-
 	ok_rows := []Item{{a = 1, b = "ok"}}
-	testing.expect(t, dsv.load((^model.Model([]Item))(nil), dup_csv, &out) != nil)
-	testing.expect(t, dsv.load(&m, dup_csv, (^[]Item)(nil)) != nil)
-	testing.expect(t, dsv.load(&m, dup_csv, &out, dsv.Spec(99)) != nil)
-
-	_, d1 := dsv.dump((^model.Model([]Item))(nil), &ok_rows)
-	testing.expect(t, d1 != nil)
-	_, d2 := dsv.dump(&m, (^[]Item)(nil))
-	testing.expect(t, d2 != nil)
-	_, d3 := dsv.dump(&m, &ok_rows, dsv.Spec(99))
-	testing.expect(t, d3 != nil)
-	_, d4 := dsv.dump(&m, &ok_rows, .Csv, {}, {indent = 2})
-	testing.expect(t, d4 != nil)
-	_, d5 := dsv.dump(&m, &ok_rows, .Csv, {}, {format = tape.Yaml_Options{}})
-	testing.expect(t, d5 != nil)
-
-	testing.expect(t, dsv.dump_to({}, &m, &ok_rows) != nil)
-	testing.expect(t, dsv.dump_to(testkit.eof_sink(), &m, &ok_rows) != nil)
-
-	for bad_alloc in ([?]runtime.Allocator{mem.nil_allocator(), {}}) {
-		_, aerr := dsv.dump(&m, &ok_rows, .Csv, {}, {}, nil, bad_alloc)
-		_, is_oom := aerr.(runtime.Allocator_Error)
-		testing.expectf(t, is_oom, "nil/zero alloc: %v", aerr)
-	}
-
-	// OOM sweep on `dsv.load` and `dsv.dump`.
-	dumped_ok, dok_err := dsv.dump(&m, &ok_rows)
-	testing.expect_value(t, dok_err, nil)
-	defer delete(dumped_ok)
-
-	Sweep_Load :: struct { m: ^model.Model([]Item), src: []u8 }
-	swl := testkit.sweep_failures(proc(data: rawptr, a: runtime.Allocator) {
-		s := (^Sweep_Load)(data)
-		dst: []Item
-		if err := dsv.load(s.m, s.src, &dst, .Csv, nil, {}, a); err == nil {
-			model.free_value(&dst, type_info_of([]Item), a)
-		} else {
-			model.error_destroy(err, a)
-		}
-	}, &Sweep_Load{&m, dumped_ok})
-	testing.expectf(t, swl.bad == 0 && swl.refused >= 1, "dsv.load OOM sweep: %v", swl)
-
-	Sweep_Dump :: struct { m: ^model.Model([]Item), v: ^[]Item }
-	swd := testkit.sweep_failures(proc(data: rawptr, a: runtime.Allocator) {
-		s := (^Sweep_Dump)(data)
-		out_b, err := dsv.dump(s.m, s.v, .Csv, {}, {}, nil, a)
-		if err == nil {
-			delete(out_b, a)
-		} else {
-			model.error_destroy(err, a)
-		}
-	}, &Sweep_Dump{&m, &ok_rows})
-	testing.expectf(t, swd.bad == 0 && swd.refused >= 1, "dsv.dump OOM sweep: %v", swd)
+	testkit.model_expect_load_dump_errors_and_oom(t, testkit.Model_Error_Suite([]Item){
+		name          = "dsv",
+		m             = &m,
+		ok_val        = &ok_rows,
+		bad_check_val = &bad_rows,
+		nan_val       = &nan_rows,
+		sample_src    = dup_csv,
+		bad_wopts     = {{indent = 2}, {format = tape.Yaml_Options{}}},
+		load_fn       = proc(m: ^model.Model([]Item), src: []u8, dst: ^[]Item, a: runtime.Allocator) -> model.Error {
+			return dsv.load(m, src, dst, .Csv, nil, {}, a)
+		},
+		dump_fn = proc(m: ^model.Model([]Item), v: ^[]Item, opts: model.Dump_Opts, wopts: write.Options, sink: ^model.Sink, a: runtime.Allocator) -> ([]u8, model.Error) {
+			return dsv.dump(m, v, .Csv, opts, wopts, sink, a)
+		},
+		dump_to_fn = proc(w: io.Writer, m: ^model.Model([]Item), v: ^[]Item, wopts: write.Options) -> model.Error {
+			return dsv.dump_to(w, m, v, .Csv, {}, wopts)
+		},
+		bad_spec_check = proc(t: ^testing.T, m: ^model.Model([]Item), src: []u8, ok_val: ^[]Item, loc: runtime.Source_Code_Location) {
+			out: []Item
+			testing.expect(t, dsv.load(m, src, &out, dsv.Spec(99)) != nil, loc = loc)
+			_, d3 := dsv.dump(m, ok_val, dsv.Spec(99))
+			testing.expect(t, d3 != nil, loc = loc)
+		},
+		sweep_load = true,
+		sweep_dump = true,
+	})
 }

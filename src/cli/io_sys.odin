@@ -10,11 +10,17 @@ import "core:sync"
 import "stury:engine"
 import "stury:lib/core/tape"
 
+@(private)
 EXIT_OK :: 0
+@(private)
 EXIT_FALSY :: 1
+@(private)
 EXIT_USAGE :: 2
+@(private)
 EXIT_COMPILE :: 3
+@(private)
 EXIT_NO_OUTPUT :: 4
+@(private)
 EXIT_RUNTIME :: 5
 
 // Buffered streaming sink writing in fixed 64 KiB (`engine.WRITE_SINK_BYTES`) chunks with `--unbuffered`,
@@ -69,8 +75,14 @@ out_stream_init :: proc(s: ^Out_Stream, w: io.Writer, unbuffered := false, color
 	}
 }
 
+@(private)
+out_stream_init_stdout :: proc(s: ^Out_Stream, stdout_w: io.Writer, o: ^Options, rctx: ^Run_Ctx, color_label := false) {
+	out_stream_init(s, stdout_w, o.unbuffered if o != nil else false, color_label, rctx_wrote_ptr(rctx), rctx_force_regular(rctx))
+}
+
 // True when the sink is stdout redirected to a regular file, where a
 // streaming writer may leave a partial file behind on a late error.
+@(private)
 out_stream_is_regular_file :: proc(s: ^Out_Stream, alloc: runtime.Allocator) -> bool {
 	if s == nil {
 		return false
@@ -185,6 +197,7 @@ query_output_cap_msg :: proc "contextless" (from_mem: bool) -> string {
 }
 
 // The query-output limit for `input_bytes` of consumed input, analogous to `fmt_output_cap`.
+@(private)
 query_output_limit_for :: proc "contextless" (mem_cap, input_bytes: u64) -> (limit: u64, from_mem: bool) {
 	amp := input_bytes * FMT_AMPLIFY_FACTOR if input_bytes <= max(u64) / FMT_AMPLIFY_FACTOR else max(u64)
 	mem_floor := FMT_AMPLIFY_FLOOR
@@ -197,6 +210,7 @@ query_output_limit_for :: proc "contextless" (mem_cap, input_bytes: u64) -> (lim
 }
 
 // Arms the query-output amplification cap on `s` (see `Out_Stream.output_limit`).
+@(private)
 out_stream_query_cap_init :: proc(s: ^Out_Stream, mem_cap, preloaded_input: u64) {
 	s.output_mem_cap = mem_cap
 	s.input_bytes = 0
@@ -206,6 +220,7 @@ out_stream_query_cap_init :: proc(s: ^Out_Stream, mem_cap, preloaded_input: u64)
 
 // Records `n` more bytes of query input so the output limit can grow with the input actually
 // consumed (streaming stdin, `--sample`, hook-driven `inputs`, ...). No-op when unarmed.
+@(private)
 out_stream_note_input :: proc(s: ^Out_Stream, n: u64) {
 	if s == nil || s.output_limit == 0 || n == 0 {
 		return
@@ -214,6 +229,7 @@ out_stream_note_input :: proc(s: ^Out_Stream, n: u64) {
 	s.output_limit, s.output_from_mem = query_output_limit_for(s.output_mem_cap, max(s.input_bytes, s.input_preloaded))
 }
 
+@(private)
 out_stream_write_raw :: proc(s: ^Out_Stream, p: []u8) -> bool {
 	if s.failed {
 		return false
@@ -244,6 +260,7 @@ out_stream_write_raw :: proc(s: ^Out_Stream, p: []u8) -> bool {
 	return out_stream_write_raw_inner(s, p)
 }
 
+@(private)
 out_stream_write_raw_inner :: proc(s: ^Out_Stream, p: []u8) -> bool {
 	if s.failed {
 		return false
@@ -287,6 +304,7 @@ out_stream_write_label :: proc(s: ^Out_Stream) -> bool {
 		out_stream_write_raw(s, transmute([]u8)string(":"))
 }
 
+@(private)
 out_stream_write :: proc(s: ^Out_Stream, b: []u8) -> bool {
 	if s.failed {
 		return false
@@ -308,11 +326,13 @@ out_stream_write :: proc(s: ^Out_Stream, b: []u8) -> bool {
 	return len(b) <= from || out_stream_write_raw(s, b[from:])
 }
 
+@(private)
 out_sink_emit :: proc(d: rawptr, b: []u8) -> bool {
 	s := (^Out_Stream)(d)
 	return out_stream_bytes(s, b)
 }
 
+@(private)
 out_stream_writer :: proc(s: ^Out_Stream) -> io.Writer {
 	stream_proc :: proc(data: rawptr, mode: io.Stream_Mode, p: []u8, _: i64, _: io.Seek_From) -> (i64, io.Error) {
 		st := (^Out_Stream)(data)
@@ -335,10 +355,12 @@ out_stream_writer :: proc(s: ^Out_Stream) -> io.Writer {
 	return io.Writer{procedure = stream_proc, data = s}
 }
 
+@(private)
 out_stream_bytes :: proc(s: ^Out_Stream, data: []u8) -> bool {
 	return out_stream_write(s, data) && (!s.unbuffered || out_stream_flush(s))
 }
 
+@(private)
 out_stream_bytes_nl :: proc(s: ^Out_Stream, data: []u8) -> bool {
 	if !out_stream_write(s, data) {
 		return false
@@ -352,6 +374,7 @@ out_stream_bytes_nl :: proc(s: ^Out_Stream, data: []u8) -> bool {
 	return !s.unbuffered || out_stream_flush(s)
 }
 
+@(private)
 report_stdout_error :: proc(stderr_w: io.Writer, err: io.Error) -> int {
 	if stderr_w.procedure != nil {
 		if err != .None {
@@ -363,6 +386,7 @@ report_stdout_error :: proc(stderr_w: io.Writer, err: io.Error) -> int {
 	return EXIT_USAGE
 }
 
+@(private)
 report_out_stream_error :: proc(osink: ^Out_Stream, stderr_w: io.Writer) -> int {
 	if osink != nil && osink.output_exceeded {
 		if !osink.reported {
@@ -392,6 +416,7 @@ report_out_stream_error :: proc(osink: ^Out_Stream, stderr_w: io.Writer) -> int 
 	return EXIT_USAGE
 }
 
+@(private)
 report_stdout_os_error :: proc(stderr_w: io.Writer, err: os.Error) -> int {
 	if stderr_w.procedure != nil {
 		if err != nil {
@@ -401,6 +426,107 @@ report_stdout_os_error :: proc(stderr_w: io.Writer, err: os.Error) -> int {
 		}
 	}
 	return EXIT_USAGE
+}
+
+@(private)
+is_pure_ascii_digits :: proc "contextless" (s: string) -> bool {
+	if len(s) == 0 { return false }
+	for i in 0 ..< len(s) {
+		if s[i] < '0' || s[i] > '9' { return false }
+	}
+	return true
+}
+
+// Splits a per-source spreadsheet address such as `book.xlsx#Orders`, `book.xlsx#A1:D10`,
+// `book.xlsx#table:Sales`, or `book.ods#name:Totals` into `(file_path, frag, true)`.
+// Never triggers when a literal file named `raw` already exists on disk, or when the base path
+// is not a spreadsheet extension (unless `allow_any_ext` is set by an explicit `--from`/`--with`).
+@(private)
+split_sheet_fragment :: proc(raw: string, allow_any_ext := false) -> (file_path, frag: string, ok: bool) {
+	if raw == "" || raw == "-" { return raw, "", false }
+	if os.exists(raw) {
+		return raw, "", false
+	}
+	// Scan `#` right-to-left so sheet names containing `#` (e.g. `book.xlsx#Item #1`)
+	// still resolve to the spreadsheet base path.
+	for i := len(raw) - 1; i > 0; i -= 1 {
+		if raw[i] != '#' || i + 1 >= len(raw) { continue }
+		base := raw[:i]
+		if fe, _, fok := engine.format_of_path(base); fok && fe.family == .Sheet {
+			return base, raw[i + 1:], true
+		}
+		if allow_any_ext && os.exists(base) && !os.is_dir(base) {
+			return base, raw[i + 1:], true
+		}
+	}
+	return raw, "", false
+}
+
+// Converts the fragment part of `path#<frag>` into `tape.Sheet_Options`.
+// Supports explicit prefixes `table:NAME`, `name:NAME`, `range:REF`, `sheet:NAME`,
+// bare multi-cell / sheet-qualified A1 range syntax (`A1:D10`, `A:D`, `2:100`, `A2:D`, `Sheet1!A1`),
+// or bare sheet name/index (including sheet names like `Q1` or `FY2025`).
+@(private)
+sheet_opts_from_fragment :: proc(frag: string) -> tape.Sheet_Options {
+	if len(frag) > 6 && frag[:6] == "table:" {
+		return {sheet = frag[6:], selector = .Table}
+	}
+	if len(frag) > 5 && frag[:5] == "name:" {
+		return {sheet = frag[5:], selector = .Defined_Name}
+	}
+	if len(frag) > 13 && frag[:13] == "defined_name:" {
+		return {sheet = frag[13:], selector = .Defined_Name}
+	}
+	if len(frag) > 6 && frag[:6] == "range:" {
+		return {sheet = frag[6:], selector = .Range}
+	}
+	if len(frag) > 6 && frag[:6] == "sheet:" {
+		return {sheet = frag[6:], selector = .Sheet}
+	}
+	if (strings.index_byte(frag, ':') >= 0 || strings.index_byte(frag, '!') >= 0) && engine.is_valid_a1_range(frag) {
+		return {sheet = frag, selector = .Range}
+	}
+	return {sheet = frag, selector = .Sheet}
+}
+
+@(private)
+cli_flag_for_sheet_selector :: proc "contextless" (sel: tape.Sheet_Selector) -> Cli_Flag {
+	switch sel {
+	case .Table:        return .Table
+	case .Range:        return .Sheet_Range
+	case .Defined_Name: return .Defined_Name
+	case .Sheet:        return .Sheet
+	}
+	return .Sheet
+}
+
+// Resolves an optional per-file `path#fragment` spreadsheet address into `(open_path, eff_o, has_frag)`.
+// When `has_frag` is true, `eff_o` carries the fragment's sheet selector and marks the matching
+// `cli_set` bit so `stury.toml` rules cannot override an explicit CLI fragment.
+@(private)
+split_sheet_fragment_for_spec :: proc(raw: string, has_spec: bool, spec: engine.Spec) -> (file_path, frag: string, ok: bool) {
+	allow_any := false
+	if has_spec {
+		if fe, fok := engine.entry_of_spec(spec); fok && fe.family == .Sheet {
+			allow_any = true
+		}
+	}
+	return split_sheet_fragment(raw, allow_any)
+}
+
+@(private)
+resolve_file_sheet_fragment :: proc(o: ^Options, raw_path: string) -> (open_path: string, eff_o: Options, has_frag: bool) {
+	eff_o = o^
+	fp, frag, ok := split_sheet_fragment_for_spec(raw_path, o.has_from, o.from_spec)
+	if !ok {
+		return raw_path, eff_o, false
+	}
+	fso := sheet_opts_from_fragment(frag)
+	eff_o.sheet_in.sheet = fso.sheet
+	eff_o.sheet_in.selector = fso.selector
+	eff_o.sheet_in.all_sheets = false
+	eff_o.cli_set += {cli_flag_for_sheet_selector(fso.selector)}
+	return fp, eff_o, true
 }
 
 @(private)
@@ -425,6 +551,7 @@ promote_single_framing :: proc "contextless" (e: engine.Format_Entry, fr: engine
 }
 
 // Promotes `.Yaml` to `.Yaml_Merge` when `--yaml-schema 1.1` is active or the resolved from-spec is `yaml:merge` (covers data and schema files).
+@(private)
 promote_yaml_spec :: #force_inline proc "contextless" (o: ^Options, sp: engine.Spec) -> engine.Spec {
 	if ((o.yaml_schema_set && o.yaml_schema == .Yaml_1_1) || (o.has_from && o.from_spec == engine.spec_of_id(.Yaml_Merge))) && sp == engine.spec_of_id(.Yaml) {
 		return engine.spec_of_id(.Yaml_Merge)
@@ -433,6 +560,7 @@ promote_yaml_spec :: #force_inline proc "contextless" (o: ^Options, sp: engine.S
 }
 
 // Resolves input `(spec, framing)` without sniffing invalid JSON as CSV/JSON5.
+@(private)
 detect_file_spec :: proc(o: ^Options, path: string, alloc := context.allocator) -> (engine.Spec, engine.Framing) {
 	sp, fr := engine.spec_of_id(.Json), engine.Framing.Single
 	if o.has_from {
@@ -465,6 +593,7 @@ detect_file_spec :: proc(o: ^Options, path: string, alloc := context.allocator) 
 
 // Reports whether `path` has an explicit format via `--from`, `--seq`, a project-config rule,
 // or a recognized file extension.
+@(private)
 file_spec_is_explicit :: proc(o: ^Options, path: string, alloc := context.allocator) -> bool {
 	if o.has_from || o.seq {
 		return true
@@ -484,6 +613,7 @@ file_spec_is_explicit :: proc(o: ^Options, path: string, alloc := context.alloca
 
 // Resolves input `(spec, framing)` with bounded content probing (first `<= 8 KiB` after BOM)
 // when no explicit `--from`, `--seq`, project-config rule, or recognized extension applies.
+@(private)
 resolve_input_spec :: proc(o: ^Options, path: string, data: []u8, alloc := context.allocator) -> (sp: engine.Spec, fr: engine.Framing, probed: bool) {
 	sp, fr = detect_file_spec(o, path, alloc)
 	if !file_spec_is_explicit(o, path, alloc) && len(data) > 0 {
@@ -491,6 +621,9 @@ resolve_input_spec :: proc(o: ^Options, path: string, data: []u8, alloc := conte
 			sp = promote_yaml_spec(o, pe.spec)
 			fr = pfr
 			probed = true
+			if o.sheet_in.all_sheets && pe.family == .Sheet {
+				fr = .Single
+			}
 		}
 	}
 	return sp, fr, probed
@@ -498,6 +631,7 @@ resolve_input_spec :: proc(o: ^Options, path: string, data: []u8, alloc := conte
 
 // Reports whether `sp` is a text format whose scalar types are inferred by `--infer`
 // (CSV/TSV/DSV, XML, HTML) rather than guaranteed native format types.
+@(private)
 format_supports_infer :: proc "contextless" (sp: engine.Spec) -> bool {
 	if fe, ok := engine.entry_of_spec(sp); ok {
 		return fe.tabular || fe.family == .Xml || fe.family == .Html
@@ -507,8 +641,9 @@ format_supports_infer :: proc "contextless" (sp: engine.Spec) -> bool {
 
 // Emits a `--facts` note when `--infer` is active on a text format so inferred scalar types are
 // clearly labeled as inferred (not guaranteed native format types).
+@(private)
 maybe_write_inferred_facts_note :: proc(o: ^Options, ci_rep: ^CI_Report, stderr_w: io.Writer, disp: string, sp: engine.Spec) {
-	if o == nil || !o.infer || !o.diff_facts || ci_rep != nil || stderr_w.procedure == nil {
+	if o == nil || !o.infer || !o.facts || ci_rep != nil || stderr_w.procedure == nil {
 		return
 	}
 	if format_supports_infer(sp) {
@@ -517,6 +652,7 @@ maybe_write_inferred_facts_note :: proc(o: ^Options, ci_rep: ^CI_Report, stderr_
 }
 
 // Attaches format-specific read options only to matching format families.
+@(private)
 read_opts_of :: proc(o: ^Options, sp: engine.Spec, runner: ^tape.Runner, xml_transcoded := false) -> tape.Options {
 	ro := tape.Options{budget = o.budget, dups = o.dups, runner = runner}
 	e, ok := engine.entry_of_spec(sp)
@@ -593,6 +729,7 @@ budget_flag_hint :: proc(b: tape.Budget, msg: string) -> string {
 	return ""
 }
 
+@(private)
 print_located_error :: proc(stderr_w: io.Writer, prefix, file: string, src: []u8, off: u64, msg: string, binary := false, line_offset: i64 = 0, col_offset: i64 = 0, no_snippet := false, lidx: ^tape.Line_Index = nil) {
 	if stderr_w.procedure == nil {
 		return
@@ -611,6 +748,7 @@ print_located_error :: proc(stderr_w: io.Writer, prefix, file: string, src: []u8
 	fmt.wprintf(stderr_w, "%s: %s:%d:%d: %s\n", prefix, file, line, col, msg)
 }
 
+@(private)
 tape_error_parts :: proc(src: []u8, err: tape.Error, sp: engine.Spec, err_buf: ^[512]u8, note_buf: ^[1024]u8) -> (at: u64, msg, note: string, has_place: bool) {
 	e, _ := engine.entry_of_spec(sp)
 	at = tape.NO_BYTE
@@ -699,6 +837,7 @@ tape_error_hint :: proc "contextless" (err: tape.Error, src: []u8, sp: engine.Sp
 	return ""
 }
 
+@(private)
 print_tape_error :: proc(
 	stderr_w: io.Writer,
 	file: string,
@@ -744,6 +883,7 @@ print_tape_error :: proc(
 	return EXIT_RUNTIME
 }
 
+@(private)
 count_newlines :: proc "contextless" (b: []u8) -> i64 {
 	n := i64(0)
 	for rem := b; len(rem) > 0; {

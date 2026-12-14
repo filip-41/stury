@@ -39,12 +39,14 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	format_assert := srv.o.format_assert
 	max_errors := 0
 	seen: u32
+	sheet_opts: Serve_Sheet_Opts
 
 	defer {
 		delete(schema_file, alloc)
 		delete(key_str, alloc)
 		delete(file_path, alloc)
 		delete(from_str, alloc)
+		serve_sheet_opts_destroy(&sheet_opts, alloc)
 	}
 
 	for {
@@ -66,10 +68,14 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		case "from":          bit = 1 << 7
 		case "dups":          bit = 1 << 8
 		case "max_errors":    bit = 1 << 9
-		case "draft":         bit = 1 << 10
+		case "draft", "schema_draft": bit = 1 << 10
 		case "format_assert": bit = 1 << 11
 		case "budget":        bit = 1 << 12
 		case:
+			if sm, sok := serve_try_parse_sheet_field(&sheet_opts, doc, k, cv, w, id_raw, alloc); sm {
+				if !sok { return }
+				continue
+			}
 			msg := fmt.aprintf("unknown field %q", k, allocator = alloc)
 			defer delete(msg, alloc)
 			serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
@@ -131,8 +137,8 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 				return
 			}
 			max_errors, has_max_errors = int(v), true
-		case "draft":
-			s, sok := serve_field_str(doc, cv, "draft", w, id_raw, alloc)
+		case "draft", "schema_draft":
+			s, sok := serve_field_str(doc, cv, k, w, id_raw, alloc)
 			if !sok { return }
 			defer delete(s, alloc)
 			dv, dok := parse_draft_str(s)
@@ -184,26 +190,8 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	eff_budget, bok := serve_resolve_budget(srv, doc, has_budget, budget_node, w, id_raw, alloc)
 	if !bok { return }
 
-	from_spec := engine.spec_of_id(.Json)
-	if has_from {
-		sp, fr, ok := parse_format(from_str)
-		if !ok {
-			msg := fmt.aprintf("unsupported input format %q", from_str, allocator = alloc)
-			defer delete(msg, alloc)
-			serve_write_error(w, id_raw, "UNSUPPORTED_FORMAT", msg, alloc = alloc)
-			return
-		}
-		fe, _ := engine.entry_of_spec(sp)
-		if fr != .Single && .Columnar_Buffered_Write not_in fe.caps {
-			msg := fmt.aprintf("framed input format %q is not supported for check", from_str, allocator = alloc)
-			defer delete(msg, alloc)
-			serve_write_error(w, id_raw, "UNSUPPORTED_FORMAT", msg, alloc = alloc)
-			return
-		}
-		from_spec = sp
-	} else {
-		from_spec, _ = serve_infer_from_file(has_file, file_path, has_from, from_spec, .Single)
-	}
+	from_spec, _, from_ok := serve_resolve_from_spec(has_from, from_str, has_file, file_path, false, "check", w, id_raw, alloc)
+	if !from_ok { return }
 
 	bguard: Locked_Allocator
 	balloc := locked_allocator_of(&bguard, alloc, eff_budget.memory)
@@ -220,6 +208,7 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	if !has_schema && !has_schema_file && !has_key {
 		ro := tape.Options{budget = eff_budget, dups = dups}
 		if eff_budget.memory > 0 { ro.scratch = balloc }
+		if !serve_apply_sheet_opts(&sheet_opts, from_spec, nil, &ro, w, id_raw, alloc) { return }
 		vdoc, berr := stury.build(raw_data, from_spec, ro, balloc)
 		if berr != nil {
 			if sync.atomic_load(&bguard.exceeded) != 0 {
@@ -293,13 +282,17 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	engine.check_sink_init(&sink, balloc)
 	defer engine.check_sink_destroy(&sink)
 
-	res := stury.check_schema(raw_data, from_spec, entry.schema_prog, {
+	chk_ro := tape.Options{budget = eff_budget, dups = dups}
+	if !serve_apply_sheet_opts(&sheet_opts, from_spec, nil, &chk_ro, w, id_raw, alloc) { return }
+	chk_sheet_opts, _ := chk_ro.format.(tape.Sheet_Options)
+	chk_dsv_opts, _ := chk_ro.format.(tape.Dsv_Options)
+	res := engine.check_schema(raw_data, from_spec, &entry.schema_prog.plan, {
 		dups         = dups,
 		best_match   = true,
 		skip_formats = srv.o.no_formats,
 		budget       = eff_budget,
 		scratch      = balloc if eff_budget.memory > 0 else {},
-	}, &sink, balloc)
+	}, &sink, balloc, dsv_opts = chk_dsv_opts, sheet_opts = chk_sheet_opts)
 	defer stury.destroy_check_result(&res)
 
 	if sync.atomic_load(&bguard.exceeded) != 0 || res.err.kind == .No_Memory || res.err.kind == .Exceeded {

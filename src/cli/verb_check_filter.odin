@@ -95,9 +95,9 @@ run_check_filter :: proc(
 	defer if !fast_exit { stury.filter_check_result_destroy(&res) }
 
 	if is_ci_report(o.report) || bl_mode {
-		bguard: Locked_Allocator
-		balloc := locked_allocator_of(&bguard, alloc, o.budget.memory) if o.budget.memory > 0 else alloc
-		defer if o.budget.memory > 0 && !fast_exit { locked_allocator_destroy(&bguard) }
+		vb: Verb_Budget
+		balloc := verb_budget_init(&vb, alloc, o.budget.memory)
+		defer verb_budget_destroy(&vb, fast_exit)
 
 		ci_rep: CI_Report
 		ci_report_init(&ci_rep, balloc, "stury check --filter", report_base_dir)
@@ -111,7 +111,7 @@ run_check_filter :: proc(
 			}
 		}
 		osink: Out_Stream
-		out_stream_init(&osink, stdout_w, o.unbuffered, false, rctx_wrote_ptr(rctx))
+		out_stream_init_stdout(&osink, stdout_w, o, rctx)
 		if bl_mode {
 			return baseline_finish_check(o, &ci_rep, &bl, bl_existed, true, res.truncated, EXIT_OK, &osink, stderr_w, alloc)
 		}
@@ -129,7 +129,7 @@ run_check_filter :: proc(
 		ci_report_init(&ci_rep, alloc)
 		defer ci_report_destroy(&ci_rep)
 		osink: Out_Stream
-		out_stream_init(&osink, stdout_w, o.unbuffered, false, rctx_wrote_ptr(rctx))
+		out_stream_init_stdout(&osink, stdout_w, o, rctx)
 		if !ci_record_filter_errors(&ci_rep, "", res.errors, alloc) ||
 		   !emit_problem_object(&osink, "", ci_rep.findings[:], res.truncated, true, alloc) ||
 		   !out_stream_flush(&osink) {
@@ -335,7 +335,7 @@ check_config_filter_file :: proc(
 		delete(msg, alloc)
 	}
 	if res.truncated && o.max_errors > 0 && len(res.errors) >= o.max_errors && stderr_w.procedure != nil {
-		fmt.wprintf(stderr_w, "%s: more filter errors past --max-errors %d\n", hit.path, o.max_errors)
+		fmt.wprintf(stderr_w, "stury: %s: more filter errors past --max-errors %d\n", hit.path, o.max_errors)
 	}
 	return EXIT_FALSY, false
 }

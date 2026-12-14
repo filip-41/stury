@@ -110,7 +110,8 @@ Duplicates :: enum u8 {
 
 // Extra options specific to path reads (`find` and `scan`).
 Read_Options :: struct {
-	stop_early: bool, // stop walking once the answer is settled, without validating remaining bytes
+	stop_early:   bool, // stop walking once the answer is settled, without validating remaining bytes
+	keep_origins: bool, // retain per-record coordinate metadata (e.g. spreadsheet Sheet_Map for `--where`)
 }
 
 // Result of a document-free `find` query: the matched value's source span, or why no value was reached.

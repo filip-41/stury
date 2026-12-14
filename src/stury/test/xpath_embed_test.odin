@@ -13,19 +13,6 @@ import "stury:formats/xml"
 xpath_embed_in_jq_and_sql_and_facade :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	Collect :: struct {
-		items: [dynamic]string,
-	}
-	emit_cb :: proc(ctx: rawptr, out_json: []u8) -> bool {
-		c := (^Collect)(ctx)
-		append(&c.items, strings.clone(string(out_json)))
-		return true
-	}
-	free_items :: proc(items: ^[dynamic]string) {
-		for s in items { delete(s) }
-		delete(items^)
-	}
-
 	doc := `<catalog><book id="1"><title>Dune</title><price>15</price></book><book id="2"><title>Neuromancer</title><price>25</price></book></catalog>`
 
 	// 1. Direct `stury.xpath_compile` + `stury.xpath_eval`.
@@ -34,15 +21,12 @@ xpath_embed_in_jq_and_sql_and_facade :: proc(t: ^testing.T) {
 		testing.expect_value(t, xerr.kind, stury.Xpath_Compile_Error{}.kind)
 		defer stury.xpath_destroy(xp)
 
-		col: Collect
-		defer free_items(&col.items)
-		res := stury.xpath_eval(xp, transmute([]u8)doc, xml.Spec.Xml, emit_cb, &col)
+		col: Test_Collect
+		defer test_collect_destroy(&col)
+		res := stury.xpath_eval(xp, transmute([]u8)doc, xml.Spec.Xml, test_emit, &col)
 		defer stury.xpath_eval_result_destroy(&res)
 		testing.expect_value(t, res.err, stury.Query_Error.None)
-		testing.expect_value(t, len(col.items), 1)
-		if len(col.items) == 1 {
-			testing.expect_value(t, col.items[0], `"Neuromancer"`)
-		}
+		assert_items_equal(t, col.items[:], {`"Neuromancer"`})
 	}
 
 	// 2. `~xpath(...)` embedded inside `jq`.
@@ -51,15 +35,12 @@ xpath_embed_in_jq_and_sql_and_facade :: proc(t: ^testing.T) {
 		testing.expectf(t, jp != nil && len(errs) == 0, "jq compile: %v", errs)
 		defer stury.jq_destroy(jp)
 
-		col: Collect
-		defer free_items(&col.items)
-		res := stury.jq_run(jp, transmute([]u8)doc, xml.Spec.Xml, emit_cb, &col)
+		col: Test_Collect
+		defer test_collect_destroy(&col)
+		res := stury.jq_run(jp, transmute([]u8)doc, xml.Spec.Xml, test_emit, &col)
 		defer stury.jq_run_result_destroy(&res)
 		testing.expectf(t, res.err == .None, "jq run: %v %q", res.err, res.message)
-		testing.expect_value(t, len(col.items), 1)
-		if len(col.items) == 1 {
-			testing.expect_value(t, col.items[0], `["Dune","Neuromancer"]`)
-		}
+		assert_items_equal(t, col.items[:], {`["Dune","Neuromancer"]`})
 	}
 
 	// 3. `~xpath(...)` on sub-element piped from `~css(...)` inside `jq` (relative + parent navigation).
@@ -68,16 +49,12 @@ xpath_embed_in_jq_and_sql_and_facade :: proc(t: ^testing.T) {
 		testing.expectf(t, jp != nil && len(errs) == 0, "jq compile: %v", errs)
 		defer stury.jq_destroy(jp)
 
-		col: Collect
-		defer free_items(&col.items)
-		res := stury.jq_run(jp, transmute([]u8)doc, xml.Spec.Xml, emit_cb, &col)
+		col: Test_Collect
+		defer test_collect_destroy(&col)
+		res := stury.jq_run(jp, transmute([]u8)doc, xml.Spec.Xml, test_emit, &col)
 		defer stury.jq_run_result_destroy(&res)
 		testing.expectf(t, res.err == .None, "jq run: %v %q", res.err, res.message)
-		testing.expect_value(t, len(col.items), 2)
-		if len(col.items) == 2 {
-			testing.expect_value(t, col.items[0], `{"id":"1","title":"Dune"}`)
-			testing.expect_value(t, col.items[1], `{"id":"2","title":"Neuromancer"}`)
-		}
+		assert_items_equal(t, col.items[:], {`{"id":"1","title":"Dune"}`, `{"id":"2","title":"Neuromancer"}`})
 	}
 
 	// 4. `~xpath(...)` embedded inside `sql` (`FROM ~xpath(...)`).
@@ -86,16 +63,12 @@ xpath_embed_in_jq_and_sql_and_facade :: proc(t: ^testing.T) {
 		testing.expectf(t, sp != nil && serr.kind == .None, "sql compile: %v", serr)
 		defer stury.sql_destroy(sp)
 
-		col: Collect
-		defer free_items(&col.items)
-		res := stury.sql_eval(sp, transmute([]u8)doc, xml.Spec.Xml, emit_cb, &col)
+		col: Test_Collect
+		defer test_collect_destroy(&col)
+		res := stury.sql_eval(sp, transmute([]u8)doc, xml.Spec.Xml, test_emit, &col)
 		defer stury.sql_eval_result_destroy(&res)
 		testing.expectf(t, res.err == .None, "sql eval: %v %q", res.err, res.message)
-		testing.expect_value(t, len(col.items), 2)
-		if len(col.items) == 2 {
-			testing.expect_value(t, col.items[0], `{"title":"Dune","price":"15"}`)
-			testing.expect_value(t, col.items[1], `{"title":"Neuromancer","price":"25"}`)
-		}
+		assert_items_equal(t, col.items[:], {`{"title":"Dune","price":"15"}`, `{"title":"Neuromancer","price":"25"}`})
 	}
 
 	// 5. HTML case-folding via `stury.xpath_eval`.
@@ -104,16 +77,13 @@ xpath_embed_in_jq_and_sql_and_facade :: proc(t: ^testing.T) {
 		testing.expect(t, xerr.kind == .None)
 		defer stury.xpath_destroy(xp)
 
-		col: Collect
-		defer free_items(&col.items)
+		col: Test_Collect
+		defer test_collect_destroy(&col)
 		hdoc := `<ul><LI>a</LI><LI>b</LI></ul>`
-		res := stury.xpath_eval(xp, transmute([]u8)hdoc, html.Spec.Html, emit_cb, &col)
+		res := stury.xpath_eval(xp, transmute([]u8)hdoc, html.Spec.Html, test_emit, &col)
 		defer stury.xpath_eval_result_destroy(&res)
 		testing.expect_value(t, res.err, stury.Query_Error.None)
-		testing.expect_value(t, len(col.items), 1)
-		if len(col.items) == 1 {
-			testing.expect_value(t, col.items[0], `2`)
-		}
+		assert_items_equal(t, col.items[:], {`2`})
 	}
 
 	// 6. XInclude `xpointer(...)` wired via `stury.xinclude_xpointer_xpath`.
@@ -158,8 +128,7 @@ xpath_eval_budget_and_oom_classification :: proc(t: ^testing.T) {
 	for _ in 0 ..< 4096 { strings.write_byte(&b, 'x') }
 	strings.write_string(&b, "</item></root>")
 
-	noop :: proc(_: rawptr, _: []u8) -> bool { return true }
-	res_mem := stury.xpath_eval(xp, b.buf[:], xml.Spec.Xml, noop, nil, {budget = {memory = 256}})
+	res_mem := stury.xpath_eval(xp, b.buf[:], xml.Spec.Xml, test_noop_emit, nil, {budget = {memory = 256}})
 	defer stury.xpath_eval_result_destroy(&res_mem)
 	testing.expect_value(t, res_mem.err, stury.Query_Error.Exceeded)
 
@@ -167,7 +136,7 @@ xpath_eval_budget_and_oom_classification :: proc(t: ^testing.T) {
 	xp_steps, serr := stury.xpath_compile(`//item`)
 	testing.expect_value(t, serr.kind, stury.Xpath_Compile_Error{}.kind)
 	defer stury.xpath_destroy(xp_steps)
-	res_steps := stury.xpath_eval(xp_steps, b.buf[:], xml.Spec.Xml, noop, nil, {budget = {steps = 1}})
+	res_steps := stury.xpath_eval(xp_steps, b.buf[:], xml.Spec.Xml, test_noop_emit, nil, {budget = {steps = 1}})
 	defer stury.xpath_eval_result_destroy(&res_steps)
 	testing.expect_value(t, res_steps.err, stury.Query_Error.Exceeded)
 
@@ -175,7 +144,7 @@ xpath_eval_budget_and_oom_classification :: proc(t: ^testing.T) {
 	doc_msg := `<root><item>alpha</item><item>beta</item></root>`
 	saw_exc_msg := false
 	for mem in ([]u64{1024, 2048, 3072, 4096}) {
-		r := stury.xpath_eval(xp, transmute([]u8)doc_msg, xml.Spec.Xml, noop, nil, {budget = {memory = mem}})
+		r := stury.xpath_eval(xp, transmute([]u8)doc_msg, xml.Spec.Xml, test_noop_emit, nil, {budget = {memory = mem}})
 		defer stury.xpath_eval_result_destroy(&r)
 		if r.err == .Exceeded && len(r.message) > 0 {
 			saw_exc_msg = true
@@ -185,33 +154,11 @@ xpath_eval_budget_and_oom_classification :: proc(t: ^testing.T) {
 	testing.expect(t, saw_exc_msg)
 
 	// 4. Unbounded raw OOM (`budget.memory == 0`) reports `.No_Memory`, not `.Exceeded`.
-	Fail_Alloc :: struct {
-		parent: runtime.Allocator,
-		left:   int,
-	}
-	fail_proc :: proc(
-		data: rawptr,
-		mode: runtime.Allocator_Mode,
-		size, alignment: int,
-		old_memory: rawptr,
-		old_size: int,
-		loc := #caller_location,
-	) -> ([]u8, runtime.Allocator_Error) {
-		fa := (^Fail_Alloc)(data)
-		if mode == .Alloc || mode == .Alloc_Non_Zeroed || mode == .Resize || mode == .Resize_Non_Zeroed {
-			if fa.left <= 0 {
-				return nil, .Out_Of_Memory
-			}
-			fa.left -= 1
-		}
-		return fa.parent.procedure(fa.parent.data, mode, size, alignment, old_memory, old_size, loc)
-	}
 	doc_small := `<root><item>hello</item><item>world</item></root>`
 	saw_no_mem := false
 	for limit in 0 ..< 40 {
-		fa := Fail_Alloc{parent = context.allocator, left = limit}
-		alloc := runtime.Allocator{procedure = fail_proc, data = &fa}
-		r := stury.xpath_eval(xp, transmute([]u8)doc_small, xml.Spec.Xml, noop, nil, {}, alloc)
+		fa := testkit.Failing{backing = context.allocator, fail_at = limit, sticky = true}
+		r := stury.xpath_eval(xp, transmute([]u8)doc_small, xml.Spec.Xml, test_noop_emit, nil, {}, testkit.failing_allocator(&fa))
 		defer stury.xpath_eval_result_destroy(&r)
 		if r.err == .None {
 			break
@@ -239,10 +186,9 @@ xpath_eval_budget_and_oom_classification :: proc(t: ^testing.T) {
 		saw_doc_oom := false
 		reached_ok := false
 		for limit in 0 ..< 80 {
-			fa := Fail_Alloc{parent = context.allocator, left = limit}
-			alloc := runtime.Allocator{procedure = fail_proc, data = &fa}
+			fa := testkit.Failing{backing = context.allocator, fail_at = limit, sticky = true}
 			h: query.Heap
-			query.heap_init(&h, alloc)
+			query.heap_init(&h, testkit.failing_allocator(&fa))
 			defer query.heap_destroy(&h)
 			derr, dmsg := stury.xpath_eval_doc(xp_cmp, &h, &doc_ok, nil, emit_rel, &h)
 			if derr == .None {

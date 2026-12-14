@@ -1,6 +1,5 @@
 package build_test
 
-import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
 import "core:mem"
@@ -9,6 +8,7 @@ import "core:testing"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
+import mw "stury:testkit/mock_walk"
 import testkit "stury:testkit/util"
 
 // Synthetic streaming piece-by-piece walker for testing `piece_reads.odin` and `hold.odin`
@@ -52,7 +52,6 @@ stream_emit :: proc "contextless" (
 	t: tape.Token,
 	$on: proc "contextless" (h: ^H, regs: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
 ) -> (ok: bool, res: hook.Walk_Result) {
-	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
 	opens := t.role == .Value && (t.kind == .Array || t.kind == .Object)
 
 	// Track `Piece_State.opened` for `Pieces.open`.
@@ -67,158 +66,11 @@ stream_emit :: proc "contextless" (
 		}
 	}
 
-	if s.nest != .None {
-		if s.nest == .Rest {
-			return true, 0
-		}
-		if s.nest == .Pass {
-			if t.role > .Key {
-				if s.nest_open == 0 {
-					act: hook.Action
-					regs^, act = on(h, regs^, t)
-					if act == .Stop {
-						s.stopped = true
-						return false, hook.walk_result(t.lo, hook.WALK_STOPPED)
-					}
-				}
-				return true, 0
-			}
-			if t.kind == .End {
-				s.nest_open -= 1
-			} else if opens {
-				s.nest_open += 1
-			}
-			if s.nest_open == 0 {
-				s.nest = .None
-			}
-			return true, 0
-		}
-		if t.kind == .End {
-			if s.nest_open == 0 {
-				when .Keeps in C {
-					prev := s.nest
-					s.nest = .None
-					if prev == .Keep || prev == .Keep_Stubs {
-						if !stream_keep_emit(h, regs, t, prev == .Keep_Stubs) {
-							s.stopped = true
-							return false, hook.walk_result(t.lo, hook.WALK_STOPPED)
-						}
-					}
-				} else {
-					s.nest = .None
-				}
-				act: hook.Action
-				regs^, act = on(h, regs^, t)
-				if act == .Stop {
-					s.stopped = true
-					return false, hook.walk_result(t.lo, hook.WALK_STOPPED)
-				}
-				return true, 0
-			}
-			s.nest_open -= 1
-		} else if opens {
-			s.nest_open += 1
-		}
-		when .Keeps in C {
-			if s.nest == .Keep || s.nest == .Keep_Stubs {
-				if !stream_keep_emit(h, regs, t, s.nest == .Keep_Stubs) {
-					s.stopped = true
-					return false, hook.walk_result(t.lo, hook.WALK_STOPPED)
-				}
-			}
-		}
-		return true, 0
-	}
-
-	when .Levels in C {
-		if opens && int(regs.c) >= hook.levels_held(h) {
-			if !hook.levels_grow(h, int(regs.c) + 1, regs, t.lo) {
-				s.stopped = true
-				return false, hook.walk_result(t.lo, hook.WALK_STOPPED)
-			}
-		}
-	}
-	when .Rooms in C {
-		if t.role <= .Key && t.kind != .End && uintptr(regs.a) >= hook.rooms_end(h) {
-			if !hook.rooms_grow(h, regs, t.lo) {
-				s.stopped = true
-				return false, hook.walk_result(t.lo, hook.WALK_STOPPED)
-			}
-		}
-	}
-
-	act: hook.Action
-	regs^, act = on(h, regs^, t)
-	switch act {
-	case .Next, .Grow:
-		return true, 0
-	case .Stop:
+	ok, res = mw.emit(nil, h, regs, &s.nest, &s.nest_open, t, on)
+	if !ok {
 		s.stopped = true
-		return false, hook.walk_result(t.lo, hook.WALK_STOPPED)
-	case .Skip:
-		when .Skips in C {
-			if opens {
-				s.nest = .Skip
-				s.nest_open = 0
-			} else if t.role == .Key {
-				s.nest = .Pass
-				s.nest_open = 0
-			}
-		}
-		return true, 0
-	case .Rest:
-		when .Skips in C {
-			if opens {
-				s.nest = .Rest
-				s.nest_open = 0
-			}
-		}
-		return true, 0
-	case .Keep, .Keep_Stubs:
-		when .Keeps in C {
-			if opens {
-				stubs := act == .Keep_Stubs
-				s.nest = .Keep_Stubs if stubs else .Keep
-				s.nest_open = 0
-				if !stream_keep_emit(h, regs, t, stubs) {
-					s.stopped = true
-					return false, hook.walk_result(t.lo, hook.WALK_STOPPED)
-				}
-			}
-		}
-		return true, 0
 	}
-	return true, 0
-}
-
-@(private = "file")
-stream_keep_emit :: proc "contextless" (h: ^$H, regs: ^hook.Regs, t: tape.Token, stubs: bool) -> bool {
-	K :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 3)
-	Inner :: intrinsics.type_polymorphic_record_parameter_value(K, 0)
-	IC :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(Inner, hook.PROTOCOL_FIELD), 0)
-	inner := (^Inner)(hook.keeps_inner(h))
-	opens := t.role == .Value && (t.kind == .Array || t.kind == .Object)
-	when .Levels in IC {
-		if opens && int(regs.c) >= hook.levels_held(inner) {
-			if !hook.levels_grow(inner, int(regs.c) + 1, regs, t.lo) {
-				return false
-			}
-		}
-	}
-	when .Rooms in IC {
-		if t.role <= .Key && t.kind != .End && uintptr(regs.a) >= hook.rooms_end(inner) {
-			if !hook.rooms_grow(inner, regs, t.lo) {
-				return false
-			}
-		}
-	}
-	act: hook.Action
-	if stubs {
-		regs^, act = hook.keeps_give(h, regs^, t, true)
-	} else {
-		regs^, act = hook.keeps_give(h, regs^, t, false)
-	}
-	return act != .Stop
+	return
 }
 
 @(private = "file")

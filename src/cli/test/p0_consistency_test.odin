@@ -2,7 +2,6 @@ package cli_tests
 
 import "core:strings"
 import "core:testing"
-import "stury:cli"
 import "stury:testkit"
 
 @(test)
@@ -193,37 +192,8 @@ p0_4_json5_yaml_non_finite_guard_in_query_mode :: proc(t: ^testing.T) {
 		testing.expect_value(t, rsmp_ok.stdout, "{\"a\":1.7976931348623157e+308,\"b\":null}\n")
 
 		// `--repl` refuses document-origin non-finite without `--non-finite` and allows with `--non-finite`.
-		{
-			ob := strings.builder_make(); defer strings.builder_destroy(&ob)
-			eb := strings.builder_make(); defer strings.builder_destroy(&eb)
-			code := cli.run_cli(
-				{"--repl", "--from", "json5", "-c"},
-				transmute([]u8)j5_src,
-				strings.to_writer(&ob),
-				strings.to_writer(&eb),
-				false, false, context.allocator,
-				stderr_is_tty = false,
-				repl_input_override = transmute([]u8)string(".\n:q\n"),
-			)
-			testing.expect_value(t, code, 0)
-			testing.expect_value(t, strings.to_string(ob), "")
-			testing.expect(t, strings.contains(strings.to_string(eb), "non-finite number cannot be spelled in JSON at /a"), strings.to_string(eb))
-		}
-		{
-			ob := strings.builder_make(); defer strings.builder_destroy(&ob)
-			eb := strings.builder_make(); defer strings.builder_destroy(&eb)
-			code := cli.run_cli(
-				{"--repl", "--from", "json5", "--non-finite", "-c"},
-				transmute([]u8)j5_src,
-				strings.to_writer(&ob),
-				strings.to_writer(&eb),
-				false, false, context.allocator,
-				stderr_is_tty = false,
-				repl_input_override = transmute([]u8)string(".\n:q\n"),
-			)
-			testing.expect_value(t, code, 0)
-			testing.expect_value(t, strings.to_string(ob), "{\"a\":1.7976931348623157e+308,\"b\":null}\n")
-		}
+		expect_cli(t, {"--repl", "--from", "json5", "-c"}, stdin_text = j5_src, want_stdout = "", stderr_contains = "non-finite number cannot be spelled in JSON at /a", repl_input = ".\n:q\n")
+		expect_cli(t, {"--repl", "--from", "json5", "--non-finite", "-c"}, stdin_text = j5_src, want_stdout = "{\"a\":1.7976931348623157e+308,\"b\":null}\n", repl_input = ".\n:q\n")
 
 		rs := invoke_str({"--from", "json5", "-s", "-c", "."}, j5_src); defer run_out_destroy(&rs)
 		testing.expect_value(t, rs.code, 5)

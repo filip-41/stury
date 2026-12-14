@@ -115,69 +115,119 @@ jb_key :: proc(b: ^[dynamic]u8, first: ^bool, key: string) -> runtime.Allocator_
 }
 
 @(private = "file")
-parquet_phys_name :: proc "contextless" (pt: parquet.Physical_Type) -> string {
-	switch pt {
-	case .Boolean:              return "BOOLEAN"
-	case .Int32:                return "INT32"
-	case .Int64:                return "INT64"
-	case .Int96:                return "INT96"
-	case .Float:                return "FLOAT"
-	case .Double:               return "DOUBLE"
-	case .Byte_Array:           return "BYTE_ARRAY"
-	case .Fixed_Len_Byte_Array: return "FIXED_LEN_BYTE_ARRAY"
+jb_field_str :: proc(b: ^[dynamic]u8, first: ^bool, key, val: string) -> runtime.Allocator_Error {
+	jb_key(b, first, key) or_return
+	return jb_json_string(b, val)
+}
+
+@(private = "file")
+jb_field_opt_str :: proc(b: ^[dynamic]u8, first: ^bool, key: string, has: bool, val: string) -> runtime.Allocator_Error {
+	jb_key(b, first, key) or_return
+	return jb_json_string(b, val) if has else jb_str(b, "null")
+}
+
+@(private = "file")
+jb_field_i64 :: proc(b: ^[dynamic]u8, first: ^bool, key: string, val: i64) -> runtime.Allocator_Error {
+	jb_key(b, first, key) or_return
+	return jb_i64(b, val)
+}
+
+@(private = "file")
+jb_field_opt_i64 :: proc(b: ^[dynamic]u8, first: ^bool, key: string, has: bool, val: i64) -> runtime.Allocator_Error {
+	jb_key(b, first, key) or_return
+	return jb_i64(b, val) if has else jb_str(b, "null")
+}
+
+@(private = "file")
+jb_field_u64 :: proc(b: ^[dynamic]u8, first: ^bool, key: string, val: u64) -> runtime.Allocator_Error {
+	jb_key(b, first, key) or_return
+	return jb_u64(b, val)
+}
+
+@(private = "file")
+jb_field_bool :: proc(b: ^[dynamic]u8, first: ^bool, key: string, val: bool) -> runtime.Allocator_Error {
+	jb_key(b, first, key) or_return
+	return jb_bool(b, val)
+}
+
+@(private = "file")
+jb_field_str_array :: proc(b: ^[dynamic]u8, first: ^bool, key: string, items: []string) -> runtime.Allocator_Error {
+	jb_key(b, first, key) or_return
+	jb_byte(b, '[') or_return
+	for s, i in items {
+		if i > 0 { jb_byte(b, ',') or_return }
+		jb_json_string(b, s) or_return
 	}
-	return "UNKNOWN"
+	return jb_byte(b, ']')
+}
+
+@(private = "file")
+jb_open_inspect :: proc(b: ^[dynamic]u8, first: ^bool, file_label, fmt_name: string, size_bytes: int) -> runtime.Allocator_Error {
+	jb_byte(b, '{') or_return
+	first^ = true
+	if len(file_label) > 0 {
+		jb_field_str(b, first, "file", file_label) or_return
+	}
+	jb_field_str(b, first, "format", fmt_name) or_return
+	return jb_field_u64(b, first, "size_bytes", u64(size_bytes))
+}
+
+@(private = "file", rodata)
+PARQUET_PHYS_NAMES := [parquet.Physical_Type]string {
+	.Boolean = "BOOLEAN", .Int32 = "INT32", .Int64 = "INT64", .Int96 = "INT96",
+	.Float = "FLOAT", .Double = "DOUBLE", .Byte_Array = "BYTE_ARRAY", .Fixed_Len_Byte_Array = "FIXED_LEN_BYTE_ARRAY",
+}
+
+@(private = "file", rodata)
+PARQUET_ENC_NAMES := #sparse[parquet.Encoding]string {
+	.Plain = "PLAIN", .Plain_Dictionary = "PLAIN_DICTIONARY", .Rle = "RLE", .Bit_Packed = "BIT_PACKED",
+	.Delta_Binary_Packed = "DELTA_BINARY_PACKED", .Delta_Length_Byte_Array = "DELTA_LENGTH_BYTE_ARRAY",
+	.Delta_Byte_Array = "DELTA_BYTE_ARRAY", .Rle_Dictionary = "RLE_DICTIONARY", .Byte_Stream_Split = "BYTE_STREAM_SPLIT",
+}
+
+@(private = "file", rodata)
+PARQUET_CODEC_NAMES := [parquet.Compression_Codec]string {
+	.Uncompressed = "UNCOMPRESSED", .Snappy = "SNAPPY", .Gzip = "GZIP", .Lzo = "LZO",
+	.Brotli = "BROTLI", .Lz4 = "LZ4", .Zstd = "ZSTD", .Lz4_Raw = "LZ4_RAW",
+}
+
+@(private = "file", rodata)
+ARROW_CODEC_NAMES := [arrow.Compression_Codec]string {
+	.None = "none", .LZ4_Frame = "lz4_frame", .Zstd = "zstd",
+}
+
+@(private = "file", rodata)
+SHEET_STATE_NAMES := [sheet.Sheet_State]string {
+	.Visible = "visible", .Hidden = "hidden", .Very_Hidden = "very_hidden",
+}
+
+@(private = "file")
+enum_name :: proc "contextless" (tbl: ^[$E]string, v: E, fallback: string) -> string {
+	idx := int(v)
+	if idx >= 0 && idx < len(tbl) {
+		if s := tbl[v]; len(s) > 0 { return s }
+	}
+	return fallback
 }
 
 @(private = "file")
 parquet_enc_name :: proc "contextless" (enc: parquet.Encoding) -> string {
-	switch enc {
-	case .Plain:                   return "PLAIN"
-	case .Plain_Dictionary:        return "PLAIN_DICTIONARY"
-	case .Rle:                     return "RLE"
-	case .Bit_Packed:              return "BIT_PACKED"
-	case .Delta_Binary_Packed:     return "DELTA_BINARY_PACKED"
-	case .Delta_Length_Byte_Array: return "DELTA_LENGTH_BYTE_ARRAY"
-	case .Delta_Byte_Array:        return "DELTA_BYTE_ARRAY"
-	case .Rle_Dictionary:          return "RLE_DICTIONARY"
-	case .Byte_Stream_Split:       return "BYTE_STREAM_SPLIT"
+	idx := int(enc)
+	if idx >= 0 && idx < len(PARQUET_ENC_NAMES) {
+		if s := PARQUET_ENC_NAMES[enc]; len(s) > 0 { return s }
 	}
 	return "UNKNOWN"
 }
 
 @(private = "file")
-parquet_codec_name :: proc "contextless" (c: parquet.Compression_Codec) -> string {
-	switch c {
-	case .Uncompressed: return "UNCOMPRESSED"
-	case .Snappy:       return "SNAPPY"
-	case .Gzip:         return "GZIP"
-	case .Lzo:          return "LZO"
-	case .Brotli:       return "BROTLI"
-	case .Lz4:          return "LZ4"
-	case .Zstd:         return "ZSTD"
-	case .Lz4_Raw:      return "LZ4_RAW"
+jb_parquet_encodings :: proc(b: ^[dynamic]u8, first: ^bool, encs: []parquet.Encoding) -> runtime.Allocator_Error {
+	jb_key(b, first, "encodings") or_return
+	jb_byte(b, '[') or_return
+	for enc, ei in encs {
+		if ei > 0 { jb_byte(b, ',') or_return }
+		jb_json_string(b, parquet_enc_name(enc)) or_return
 	}
-	return "UNKNOWN"
-}
-
-@(private = "file")
-arrow_codec_name :: proc "contextless" (c: arrow.Compression_Codec) -> string {
-	switch c {
-	case .None:      return "none"
-	case .LZ4_Frame: return "lz4_frame"
-	case .Zstd:      return "zstd"
-	}
-	return "unknown"
-}
-
-@(private = "file")
-sheet_state_name :: proc "contextless" (st: sheet.Sheet_State) -> string {
-	switch st {
-	case .Visible:     return "visible"
-	case .Hidden:      return "hidden"
-	case .Very_Hidden: return "very_hidden"
-	}
-	return "visible"
+	return jb_byte(b, ']')
 }
 
 @(private = "file")
@@ -194,32 +244,14 @@ inspect_parquet_json :: proc(
 	}
 	defer parquet.inspect_destroy(&info)
 
-	jb_byte(b, '{') or_return
-	first := true
-	if len(file_label) > 0 {
-		jb_key(b, &first, "file") or_return
-		jb_json_string(b, file_label) or_return
-	}
-	jb_key(b, &first, "format") or_return
-	jb_json_string(b, "parquet") or_return
-	jb_key(b, &first, "size_bytes") or_return
-	jb_u64(b, u64(len(src))) or_return
-	jb_key(b, &first, "format_version") or_return
-	jb_i64(b, i64(info.format_version)) or_return
-	jb_key(b, &first, "created_by") or_return
-	if len(info.created_by) > 0 {
-		jb_json_string(b, info.created_by) or_return
-	} else {
-		jb_str(b, "null") or_return
-	}
-	jb_key(b, &first, "num_rows") or_return
-	jb_i64(b, info.num_rows) or_return
-	jb_key(b, &first, "num_row_groups") or_return
-	jb_i64(b, i64(info.num_row_groups)) or_return
-	jb_key(b, &first, "total_compressed_bytes") or_return
-	jb_i64(b, info.total_compressed_bytes) or_return
-	jb_key(b, &first, "total_uncompressed_bytes") or_return
-	jb_i64(b, info.total_uncompressed_bytes) or_return
+	first: bool
+	jb_open_inspect(b, &first, file_label, "parquet", len(src)) or_return
+	jb_field_i64(b, &first, "format_version", i64(info.format_version)) or_return
+	jb_field_opt_str(b, &first, "created_by", len(info.created_by) > 0, info.created_by) or_return
+	jb_field_i64(b, &first, "num_rows", info.num_rows) or_return
+	jb_field_i64(b, &first, "num_row_groups", i64(info.num_row_groups)) or_return
+	jb_field_i64(b, &first, "total_compressed_bytes", info.total_compressed_bytes) or_return
+	jb_field_i64(b, &first, "total_uncompressed_bytes", info.total_uncompressed_bytes) or_return
 
 	jb_key(b, &first, "columns") or_return
 	jb_byte(b, '[') or_return
@@ -227,53 +259,19 @@ inspect_parquet_json :: proc(
 		if ci > 0 { jb_byte(b, ',') or_return }
 		jb_byte(b, '{') or_return
 		cf := true
-		jb_key(b, &cf, "path") or_return
-		jb_json_string(b, c.path) or_return
-		jb_key(b, &cf, "physical_type") or_return
-		jb_json_string(b, parquet_phys_name(c.phys_type)) or_return
-		jb_key(b, &cf, "logical_type") or_return
-		if len(c.logical_type) > 0 {
-			jb_json_string(b, c.logical_type) or_return
-		} else {
-			jb_str(b, "null") or_return
-		}
-		jb_key(b, &cf, "nullable") or_return
-		jb_bool(b, c.nullable) or_return
-		jb_key(b, &cf, "repeated") or_return
-		jb_bool(b, c.repeated) or_return
-		jb_key(b, &cf, "num_values") or_return
-		jb_i64(b, c.num_values) or_return
-		jb_key(b, &cf, "null_count") or_return
-		if c.has_null_count {
-			jb_i64(b, c.null_count) or_return
-		} else {
-			jb_str(b, "null") or_return
-		}
-		jb_key(b, &cf, "compressed_bytes") or_return
-		jb_i64(b, c.total_compressed_bytes) or_return
-		jb_key(b, &cf, "uncompressed_bytes") or_return
-		jb_i64(b, c.total_uncompressed_bytes) or_return
-		jb_key(b, &cf, "encodings") or_return
-		jb_byte(b, '[') or_return
-		for enc, ei in c.encodings {
-			if ei > 0 { jb_byte(b, ',') or_return }
-			jb_json_string(b, parquet_enc_name(enc)) or_return
-		}
-		jb_byte(b, ']') or_return
-		jb_key(b, &cf, "codec") or_return
-		jb_json_string(b, parquet_codec_name(c.codec)) or_return
-		jb_key(b, &cf, "min") or_return
-		if c.has_min {
-			jb_json_string(b, c.min_value) or_return
-		} else {
-			jb_str(b, "null") or_return
-		}
-		jb_key(b, &cf, "max") or_return
-		if c.has_max {
-			jb_json_string(b, c.max_value) or_return
-		} else {
-			jb_str(b, "null") or_return
-		}
+		jb_field_str(b, &cf, "path", c.path) or_return
+		jb_field_str(b, &cf, "physical_type", enum_name(&PARQUET_PHYS_NAMES, c.phys_type, "UNKNOWN")) or_return
+		jb_field_opt_str(b, &cf, "logical_type", len(c.logical_type) > 0, c.logical_type) or_return
+		jb_field_bool(b, &cf, "nullable", c.nullable) or_return
+		jb_field_bool(b, &cf, "repeated", c.repeated) or_return
+		jb_field_i64(b, &cf, "num_values", c.num_values) or_return
+		jb_field_opt_i64(b, &cf, "null_count", c.has_null_count, c.null_count) or_return
+		jb_field_i64(b, &cf, "compressed_bytes", c.total_compressed_bytes) or_return
+		jb_field_i64(b, &cf, "uncompressed_bytes", c.total_uncompressed_bytes) or_return
+		jb_parquet_encodings(b, &cf, c.encodings) or_return
+		jb_field_str(b, &cf, "codec", enum_name(&PARQUET_CODEC_NAMES, c.codec, "UNKNOWN")) or_return
+		jb_field_opt_str(b, &cf, "min", c.has_min, c.min_value) or_return
+		jb_field_opt_str(b, &cf, "max", c.has_max, c.max_value) or_return
 		jb_byte(b, '}') or_return
 	}
 	jb_byte(b, ']') or_return
@@ -284,65 +282,28 @@ inspect_parquet_json :: proc(
 		if rgi > 0 { jb_byte(b, ',') or_return }
 		jb_byte(b, '{') or_return
 		rf := true
-		jb_key(b, &rf, "index") or_return
-		jb_i64(b, i64(rg.index)) or_return
-		jb_key(b, &rf, "num_rows") or_return
-		jb_i64(b, rg.num_rows) or_return
-		jb_key(b, &rf, "compressed_bytes") or_return
-		jb_i64(b, rg.compressed_size) or_return
-		jb_key(b, &rf, "uncompressed_bytes") or_return
-		jb_i64(b, rg.total_byte_size) or_return
+		jb_field_i64(b, &rf, "index", i64(rg.index)) or_return
+		jb_field_i64(b, &rf, "num_rows", rg.num_rows) or_return
+		jb_field_i64(b, &rf, "compressed_bytes", rg.compressed_size) or_return
+		jb_field_i64(b, &rf, "uncompressed_bytes", rg.total_byte_size) or_return
 		jb_key(b, &rf, "columns") or_return
 		jb_byte(b, '[') or_return
 		for &cc, cci in rg.columns {
 			if cci > 0 { jb_byte(b, ',') or_return }
 			jb_byte(b, '{') or_return
 			ccf := true
-			jb_key(b, &ccf, "path") or_return
-			jb_json_string(b, cc.path) or_return
-			jb_key(b, &ccf, "physical_type") or_return
-			jb_json_string(b, parquet_phys_name(cc.phys_type)) or_return
-			jb_key(b, &ccf, "codec") or_return
-			jb_json_string(b, parquet_codec_name(cc.codec)) or_return
-			jb_key(b, &ccf, "encodings") or_return
-			jb_byte(b, '[') or_return
-			for enc, ei in cc.encodings {
-				if ei > 0 { jb_byte(b, ',') or_return }
-				jb_json_string(b, parquet_enc_name(enc)) or_return
-			}
-			jb_byte(b, ']') or_return
-			jb_key(b, &ccf, "num_values") or_return
-			jb_i64(b, cc.num_values) or_return
-			jb_key(b, &ccf, "null_count") or_return
-			if cc.has_null_count {
-				jb_i64(b, cc.null_count) or_return
-			} else {
-				jb_str(b, "null") or_return
-			}
-			jb_key(b, &ccf, "compressed_bytes") or_return
-			jb_i64(b, cc.compressed_size) or_return
-			jb_key(b, &ccf, "uncompressed_bytes") or_return
-			jb_i64(b, cc.uncompressed_size) or_return
-			jb_key(b, &ccf, "data_page_offset") or_return
-			jb_i64(b, cc.data_page_offset) or_return
-			jb_key(b, &ccf, "dictionary_page_offset") or_return
-			if cc.has_dictionary_page {
-				jb_i64(b, cc.dictionary_page_offset) or_return
-			} else {
-				jb_str(b, "null") or_return
-			}
-			jb_key(b, &ccf, "min") or_return
-			if cc.has_min {
-				jb_json_string(b, cc.min_value) or_return
-			} else {
-				jb_str(b, "null") or_return
-			}
-			jb_key(b, &ccf, "max") or_return
-			if cc.has_max {
-				jb_json_string(b, cc.max_value) or_return
-			} else {
-				jb_str(b, "null") or_return
-			}
+			jb_field_str(b, &ccf, "path", cc.path) or_return
+			jb_field_str(b, &ccf, "physical_type", enum_name(&PARQUET_PHYS_NAMES, cc.phys_type, "UNKNOWN")) or_return
+			jb_field_str(b, &ccf, "codec", enum_name(&PARQUET_CODEC_NAMES, cc.codec, "UNKNOWN")) or_return
+			jb_parquet_encodings(b, &ccf, cc.encodings) or_return
+			jb_field_i64(b, &ccf, "num_values", cc.num_values) or_return
+			jb_field_opt_i64(b, &ccf, "null_count", cc.has_null_count, cc.null_count) or_return
+			jb_field_i64(b, &ccf, "compressed_bytes", cc.compressed_size) or_return
+			jb_field_i64(b, &ccf, "uncompressed_bytes", cc.uncompressed_size) or_return
+			jb_field_i64(b, &ccf, "data_page_offset", cc.data_page_offset) or_return
+			jb_field_opt_i64(b, &ccf, "dictionary_page_offset", cc.has_dictionary_page, cc.dictionary_page_offset) or_return
+			jb_field_opt_str(b, &ccf, "min", cc.has_min, cc.min_value) or_return
+			jb_field_opt_str(b, &ccf, "max", cc.has_max, cc.max_value) or_return
 			jb_byte(b, '}') or_return
 		}
 		jb_byte(b, ']') or_return
@@ -354,8 +315,7 @@ inspect_parquet_json :: proc(
 	jb_byte(b, '{') or_return
 	kvf := true
 	for kv in info.key_value_metadata {
-		jb_key(b, &kvf, kv.key) or_return
-		jb_json_string(b, kv.value) or_return
+		jb_field_str(b, &kvf, kv.key, kv.value) or_return
 	}
 	jb_byte(b, '}') or_return
 	jb_byte(b, '}') or_return
@@ -376,22 +336,11 @@ inspect_arrow_json :: proc(
 	}
 	defer arrow.inspect_destroy(&info)
 
-	jb_byte(b, '{') or_return
-	first := true
-	if len(file_label) > 0 {
-		jb_key(b, &first, "file") or_return
-		jb_json_string(b, file_label) or_return
-	}
-	jb_key(b, &first, "format") or_return
-	jb_json_string(b, "arrow" if info.is_file else "arrow:stream") or_return
-	jb_key(b, &first, "size_bytes") or_return
-	jb_u64(b, u64(len(src))) or_return
-	jb_key(b, &first, "is_file") or_return
-	jb_bool(b, info.is_file) or_return
-	jb_key(b, &first, "num_rows") or_return
-	jb_i64(b, info.num_rows) or_return
-	jb_key(b, &first, "num_batches") or_return
-	jb_i64(b, i64(info.num_batches)) or_return
+	first: bool
+	jb_open_inspect(b, &first, file_label, "arrow" if info.is_file else "arrow:stream", len(src)) or_return
+	jb_field_bool(b, &first, "is_file", info.is_file) or_return
+	jb_field_i64(b, &first, "num_rows", info.num_rows) or_return
+	jb_field_i64(b, &first, "num_batches", i64(info.num_batches)) or_return
 
 	jb_key(b, &first, "columns") or_return
 	jb_byte(b, '[') or_return
@@ -399,16 +348,11 @@ inspect_arrow_json :: proc(
 		if ci > 0 { jb_byte(b, ',') or_return }
 		jb_byte(b, '{') or_return
 		cf := true
-		jb_key(b, &cf, "name") or_return
-		jb_json_string(b, c.name) or_return
-		jb_key(b, &cf, "type") or_return
-		jb_json_string(b, c.type_name) or_return
-		jb_key(b, &cf, "nullable") or_return
-		jb_bool(b, c.nullable) or_return
-		jb_key(b, &cf, "null_count") or_return
-		jb_i64(b, c.null_count) or_return
-		jb_key(b, &cf, "children") or_return
-		jb_i64(b, i64(c.child_count)) or_return
+		jb_field_str(b, &cf, "name", c.name) or_return
+		jb_field_str(b, &cf, "type", c.type_name) or_return
+		jb_field_bool(b, &cf, "nullable", c.nullable) or_return
+		jb_field_i64(b, &cf, "null_count", c.null_count) or_return
+		jb_field_i64(b, &cf, "children", i64(c.child_count)) or_return
 		jb_byte(b, '}') or_return
 	}
 	jb_byte(b, ']') or_return
@@ -419,14 +363,10 @@ inspect_arrow_json :: proc(
 		if bi > 0 { jb_byte(b, ',') or_return }
 		jb_byte(b, '{') or_return
 		bf := true
-		jb_key(b, &bf, "index") or_return
-		jb_i64(b, i64(rb.index)) or_return
-		jb_key(b, &bf, "num_rows") or_return
-		jb_i64(b, rb.num_rows) or_return
-		jb_key(b, &bf, "body_length") or_return
-		jb_u64(b, rb.body_length) or_return
-		jb_key(b, &bf, "compression") or_return
-		jb_json_string(b, arrow_codec_name(rb.compression)) or_return
+		jb_field_i64(b, &bf, "index", i64(rb.index)) or_return
+		jb_field_i64(b, &bf, "num_rows", rb.num_rows) or_return
+		jb_field_u64(b, &bf, "body_length", rb.body_length) or_return
+		jb_field_str(b, &bf, "compression", enum_name(&ARROW_CODEC_NAMES, rb.compression, "unknown")) or_return
 		jb_byte(b, '}') or_return
 	}
 	jb_byte(b, ']') or_return
@@ -449,26 +389,13 @@ inspect_sheet_json :: proc(
 	}
 	defer sheet.workbook_info_destroy(&info)
 
-	jb_byte(b, '{') or_return
-	first := true
-	if len(file_label) > 0 {
-		jb_key(b, &first, "file") or_return
-		jb_json_string(b, file_label) or_return
-	}
-	jb_key(b, &first, "format") or_return
-	jb_json_string(b, "xlsx" if sp == .Xlsx else "ods") or_return
-	jb_key(b, &first, "size_bytes") or_return
-	jb_u64(b, u64(len(src))) or_return
-	jb_key(b, &first, "date_1904") or_return
-	jb_bool(b, info.date_1904) or_return
-	jb_key(b, &first, "has_macros") or_return
-	jb_bool(b, info.has_macros) or_return
-	jb_key(b, &first, "has_calc_chain") or_return
-	jb_bool(b, info.has_calc_chain) or_return
-	jb_key(b, &first, "pivot_cache_count") or_return
-	jb_i64(b, i64(info.pivot_cache_count)) or_return
-	jb_key(b, &first, "full_calc_on_load") or_return
-	jb_bool(b, info.full_calc_on_load) or_return
+	first: bool
+	jb_open_inspect(b, &first, file_label, "xlsx" if sp == .Xlsx else "ods", len(src)) or_return
+	jb_field_bool(b, &first, "date_1904", info.date_1904) or_return
+	jb_field_bool(b, &first, "has_macros", info.has_macros) or_return
+	jb_field_bool(b, &first, "has_calc_chain", info.has_calc_chain) or_return
+	jb_field_i64(b, &first, "pivot_cache_count", i64(info.pivot_cache_count)) or_return
+	jb_field_bool(b, &first, "full_calc_on_load", info.full_calc_on_load) or_return
 	if len(info.defined_names) > 0 {
 		jb_key(b, &first, "defined_names") or_return
 		jb_byte(b, '[') or_return
@@ -476,13 +403,10 @@ inspect_sheet_json :: proc(
 			if di > 0 { jb_byte(b, ',') or_return }
 			jb_byte(b, '{') or_return
 			df := true
-			jb_key(b, &df, "name") or_return
-			jb_json_string(b, dn.name) or_return
-			jb_key(b, &df, "value") or_return
-			jb_json_string(b, dn.value) or_return
+			jb_field_str(b, &df, "name", dn.name) or_return
+			jb_field_str(b, &df, "value", dn.value) or_return
 			if dn.local_sheet_id >= 0 {
-				jb_key(b, &df, "local_sheet_id") or_return
-				jb_i64(b, i64(dn.local_sheet_id)) or_return
+				jb_field_i64(b, &df, "local_sheet_id", i64(dn.local_sheet_id)) or_return
 			}
 			jb_byte(b, '}') or_return
 		}
@@ -495,46 +419,24 @@ inspect_sheet_json :: proc(
 		if si > 0 { jb_byte(b, ',') or_return }
 		jb_byte(b, '{') or_return
 		sf := true
-		jb_key(b, &sf, "name") or_return
-		jb_json_string(b, sh.name) or_return
-		jb_key(b, &sf, "index") or_return
-		jb_i64(b, i64(sh.index)) or_return
-		jb_key(b, &sf, "state") or_return
-		jb_json_string(b, sheet_state_name(sh.state)) or_return
-		jb_key(b, &sf, "hidden") or_return
-		jb_bool(b, sh.hidden) or_return
-		jb_key(b, &sf, "row_count") or_return
-		jb_i64(b, i64(sh.row_count)) or_return
-		jb_key(b, &sf, "col_count") or_return
-		jb_i64(b, i64(sh.col_count)) or_return
-		jb_key(b, &sf, "hidden_row_count") or_return
-		jb_i64(b, i64(sh.hidden_row_count)) or_return
-		jb_key(b, &sf, "hidden_col_count") or_return
-		jb_i64(b, i64(sh.hidden_col_count)) or_return
-		jb_key(b, &sf, "headers") or_return
-		jb_byte(b, '[') or_return
-		for h, hi in sh.headers {
-			if hi > 0 { jb_byte(b, ',') or_return }
-			jb_json_string(b, h) or_return
-		}
-		jb_byte(b, ']') or_return
-		jb_key(b, &sf, "has_formulas") or_return
-		jb_bool(b, sh.has_formulas) or_return
-		jb_key(b, &sf, "missing_cached_formulas") or_return
-		jb_i64(b, i64(sh.missing_cached_formulas)) or_return
-		jb_key(b, &sf, "error_cell_count") or_return
-		jb_i64(b, i64(sh.error_cell_count)) or_return
-		jb_key(b, &sf, "merge_count") or_return
-		jb_i64(b, i64(sh.merge_count)) or_return
-		jb_key(b, &sf, "comment_count") or_return
-		jb_i64(b, i64(sh.comment_count)) or_return
-		jb_key(b, &sf, "data_validation_count") or_return
-		jb_i64(b, i64(sh.data_validation_count)) or_return
-		jb_key(b, &sf, "has_auto_filter") or_return
-		jb_bool(b, sh.has_auto_filter) or_return
+		jb_field_str(b, &sf, "name", sh.name) or_return
+		jb_field_i64(b, &sf, "index", i64(sh.index)) or_return
+		jb_field_str(b, &sf, "state", enum_name(&SHEET_STATE_NAMES, sh.state, "visible")) or_return
+		jb_field_bool(b, &sf, "hidden", sh.hidden) or_return
+		jb_field_i64(b, &sf, "row_count", i64(sh.row_count)) or_return
+		jb_field_i64(b, &sf, "col_count", i64(sh.col_count)) or_return
+		jb_field_i64(b, &sf, "hidden_row_count", i64(sh.hidden_row_count)) or_return
+		jb_field_i64(b, &sf, "hidden_col_count", i64(sh.hidden_col_count)) or_return
+		jb_field_str_array(b, &sf, "headers", sh.headers) or_return
+		jb_field_bool(b, &sf, "has_formulas", sh.has_formulas) or_return
+		jb_field_i64(b, &sf, "missing_cached_formulas", i64(sh.missing_cached_formulas)) or_return
+		jb_field_i64(b, &sf, "error_cell_count", i64(sh.error_cell_count)) or_return
+		jb_field_i64(b, &sf, "merge_count", i64(sh.merge_count)) or_return
+		jb_field_i64(b, &sf, "comment_count", i64(sh.comment_count)) or_return
+		jb_field_i64(b, &sf, "data_validation_count", i64(sh.data_validation_count)) or_return
+		jb_field_bool(b, &sf, "has_auto_filter", sh.has_auto_filter) or_return
 		if len(sh.auto_filter_ref) > 0 {
-			jb_key(b, &sf, "auto_filter_ref") or_return
-			jb_json_string(b, sh.auto_filter_ref) or_return
+			jb_field_str(b, &sf, "auto_filter_ref", sh.auto_filter_ref) or_return
 		}
 		if len(sh.tables) > 0 {
 			jb_key(b, &sf, "tables") or_return
@@ -543,25 +445,14 @@ inspect_sheet_json :: proc(
 				if ti > 0 { jb_byte(b, ',') or_return }
 				jb_byte(b, '{') or_return
 				tf := true
-				jb_key(b, &tf, "name") or_return
-				jb_json_string(b, tbl.name) or_return
+				jb_field_str(b, &tf, "name", tbl.name) or_return
 				if len(tbl.display_name) > 0 && tbl.display_name != tbl.name {
-					jb_key(b, &tf, "display_name") or_return
-					jb_json_string(b, tbl.display_name) or_return
+					jb_field_str(b, &tf, "display_name", tbl.display_name) or_return
 				}
-				jb_key(b, &tf, "ref") or_return
-				jb_json_string(b, tbl.ref) or_return
-				jb_key(b, &tf, "header_row_count") or_return
-				jb_i64(b, i64(tbl.header_row_count)) or_return
-				jb_key(b, &tf, "totals_row_count") or_return
-				jb_i64(b, i64(tbl.totals_row_count)) or_return
-				jb_key(b, &tf, "columns") or_return
-				jb_byte(b, '[') or_return
-				for col_s, ci in tbl.columns {
-					if ci > 0 { jb_byte(b, ',') or_return }
-					jb_json_string(b, col_s) or_return
-				}
-				jb_byte(b, ']') or_return
+				jb_field_str(b, &tf, "ref", tbl.ref) or_return
+				jb_field_i64(b, &tf, "header_row_count", i64(tbl.header_row_count)) or_return
+				jb_field_i64(b, &tf, "totals_row_count", i64(tbl.totals_row_count)) or_return
+				jb_field_str_array(b, &tf, "columns", tbl.columns) or_return
 				jb_byte(b, '}') or_return
 			}
 			jb_byte(b, ']') or_return
@@ -686,31 +577,13 @@ inspect_dsv_json :: proc(
 	fmt_name := "csv" if sp == .Csv else ("tsv" if sp == .Tsv else "dsv")
 	delim_bytes := [1]u8{delim}
 
-	jb_byte(b, '{') or_return
-	first := true
-	if len(file_label) > 0 {
-		jb_key(b, &first, "file") or_return
-		jb_json_string(b, file_label) or_return
-	}
-	jb_key(b, &first, "format") or_return
-	jb_json_string(b, fmt_name) or_return
-	jb_key(b, &first, "size_bytes") or_return
-	jb_u64(b, u64(len(src))) or_return
-	jb_key(b, &first, "delimiter") or_return
-	jb_json_string(b, string(delim_bytes[:])) or_return
-	jb_key(b, &first, "has_header") or_return
-	jb_bool(b, has_header) or_return
-	jb_key(b, &first, "num_rows") or_return
-	jb_i64(b, num_rows) or_return
-	jb_key(b, &first, "num_columns") or_return
-	jb_i64(b, i64(num_cols)) or_return
-	jb_key(b, &first, "columns") or_return
-	jb_byte(b, '[') or_return
-	for h, hi in headers {
-		if hi > 0 { jb_byte(b, ',') or_return }
-		jb_json_string(b, h) or_return
-	}
-	jb_byte(b, ']') or_return
+	first: bool
+	jb_open_inspect(b, &first, file_label, fmt_name, len(src)) or_return
+	jb_field_str(b, &first, "delimiter", string(delim_bytes[:])) or_return
+	jb_field_bool(b, &first, "has_header", has_header) or_return
+	jb_field_i64(b, &first, "num_rows", num_rows) or_return
+	jb_field_i64(b, &first, "num_columns", i64(num_cols)) or_return
+	jb_field_str_array(b, &first, "columns", headers[:]) or_return
 	jb_byte(b, '}') or_return
 	return nil
 }
@@ -738,21 +611,13 @@ INSPECT_FACT_NAMES := [tape.Fact_Kind]string{
 	.Formula          = "formula",
 	.Merge            = "merge",
 	.Hidden           = "hidden",
+	.Link             = "link",
 }
 
-@(private = "file")
-inspect_kind_name :: proc "contextless" (k: tape.Kind) -> string {
-	#partial switch k {
-	case .Null:         return "null"
-	case .False, .True: return "boolean"
-	case .Number:       return "number"
-	case .String:       return "string"
-	case .Plain:        return "plain"
-	case .Bytes:        return "bytes"
-	case .Array:        return "array"
-	case .Object:       return "object"
-	}
-	return "unknown"
+@(private = "file", rodata)
+INSPECT_KIND_NAMES := [tape.Kind]string {
+	.Null = "null", .False = "boolean", .True = "boolean", .Number = "number",
+	.Bytes = "bytes", .String = "string", .Plain = "plain", .Array = "array", .Object = "object", .End = "unknown",
 }
 
 @(private = "file")
@@ -793,6 +658,26 @@ inspect_root_meta_destroy :: proc(m: ^Inspect_Root_Meta, alloc: runtime.Allocato
 }
 
 @(private = "file")
+inspect_collect_obj_keys :: proc(dst: ^[dynamic]string, r: tape.Reader, obj: tape.Node_Index, scratch: ^[dynamic]u8, alloc: runtime.Allocator) -> runtime.Allocator_Error {
+	it, _, cerr := tape.children(r, obj, alloc)
+	if cerr != nil { return cerr }
+	defer tape.destroy_children(&it)
+	for _ in 0 ..< 128 {
+		k, _, np := tape.next_child(r, &it, .All)
+		if np != .Found { break }
+		ktok := r.doc.nodes[k] if k != tape.NO_NODE else tape.cell_key(r, it)
+		ks, st := tape.decode_text_into(r.doc, ktok, scratch)
+		if st == .Out_Of_Memory { return .Out_Of_Memory }
+		cloned := strings.clone(ks if st == .Ok else "", alloc) or_return
+		if _, perr := append(dst, cloned); perr != nil {
+			delete(cloned, alloc)
+			return perr
+		}
+	}
+	return nil
+}
+
+@(private = "file")
 inspect_collect_root_meta :: proc(m: ^Inspect_Root_Meta, doc: ^tape.Document, alloc: runtime.Allocator) -> runtime.Allocator_Error {
 	m.has_doc = true
 	if len(doc.nodes) == 0 {
@@ -809,37 +694,10 @@ inspect_collect_root_meta :: proc(m: ^Inspect_Root_Meta, doc: ^tape.Document, al
 		m.has_rows = true
 		m.num_rows = u64(cnt)
 		if elem0, ep := tape.element(r, tape.ROOT, 0); ep == .Found && doc.nodes[elem0].kind == .Object {
-			it, _, cerr := tape.children(r, elem0, alloc)
-			if cerr != nil { return cerr }
-			defer tape.destroy_children(&it)
-			for ci := 0; ci < 128; ci += 1 {
-				k, _, np := tape.next_child(r, &it, .All)
-				if np != .Found { break }
-				ktok := doc.nodes[k] if k != tape.NO_NODE else tape.cell_key(r, it)
-				ks, st := tape.decode_text_into(doc, ktok, &decode_scratch)
-				if st == .Out_Of_Memory { return .Out_Of_Memory }
-				cloned := strings.clone(ks if st == .Ok else "", alloc) or_return
-				if _, perr := append(&m.columns, cloned); perr != nil {
-					delete(cloned, alloc)
-					return perr
-				}
-			}
+			return inspect_collect_obj_keys(&m.columns, r, elem0, &decode_scratch, alloc)
 		}
 	} else if m.root_kind == .Object {
-		it, _, cerr := tape.children(r, tape.ROOT, alloc)
-		if cerr != nil { return cerr }
-		defer tape.destroy_children(&it)
-		for ki := 0; ki < 128; ki += 1 {
-			k, _, np := tape.next_child(r, &it, .All)
-			if np != .Found { break }
-			ks, st := tape.decode_text_into(doc, k, &decode_scratch)
-			if st == .Out_Of_Memory { return .Out_Of_Memory }
-			cloned := strings.clone(ks if st == .Ok else "", alloc) or_return
-			if _, perr := append(&m.keys, cloned); perr != nil {
-				delete(cloned, alloc)
-				return perr
-			}
-		}
+		return inspect_collect_obj_keys(&m.keys, r, tape.ROOT, &decode_scratch, alloc)
 	}
 	return nil
 }
@@ -928,44 +786,19 @@ inspect_generic_json :: proc(
 		max_depth = dd
 	}
 
-	jb_byte(b, '{') or_return
-	first := true
-	if len(file_label) > 0 {
-		jb_key(b, &first, "file") or_return
-		jb_json_string(b, file_label) or_return
-	}
-	jb_key(b, &first, "format") or_return
-	jb_json_string(b, fmt_name) or_return
-	jb_key(b, &first, "size_bytes") or_return
-	jb_u64(b, u64(len(src))) or_return
-	jb_key(b, &first, "num_documents") or_return
-	jb_u64(b, num_docs) or_return
-	jb_key(b, &first, "root_kind") or_return
-	jb_json_string(b, inspect_kind_name(meta.root_kind) if meta.has_doc else "empty") or_return
-	jb_key(b, &first, "node_count") or_return
-	jb_u64(b, total_nodes) or_return
-	jb_key(b, &first, "max_depth") or_return
-	jb_u64(b, u64(max_depth)) or_return
+	first: bool
+	jb_open_inspect(b, &first, file_label, fmt_name, len(src)) or_return
+	jb_field_u64(b, &first, "num_documents", num_docs) or_return
+	jb_field_str(b, &first, "root_kind", enum_name(&INSPECT_KIND_NAMES, meta.root_kind, "unknown") if meta.has_doc else "empty") or_return
+	jb_field_u64(b, &first, "node_count", total_nodes) or_return
+	jb_field_u64(b, &first, "max_depth", u64(max_depth)) or_return
 	if meta.has_rows {
-		jb_key(b, &first, "num_rows") or_return
-		jb_u64(b, meta.num_rows) or_return
+		jb_field_u64(b, &first, "num_rows", meta.num_rows) or_return
 		if len(meta.columns) > 0 {
-			jb_key(b, &first, "columns") or_return
-			jb_byte(b, '[') or_return
-			for c, ci in meta.columns {
-				if ci > 0 { jb_byte(b, ',') or_return }
-				jb_json_string(b, c) or_return
-			}
-			jb_byte(b, ']') or_return
+			jb_field_str_array(b, &first, "columns", meta.columns[:]) or_return
 		}
 	} else if meta.has_doc && meta.root_kind == .Object {
-		jb_key(b, &first, "keys") or_return
-		jb_byte(b, '[') or_return
-		for k, ki in meta.keys {
-			if ki > 0 { jb_byte(b, ',') or_return }
-			jb_json_string(b, k) or_return
-		}
-		jb_byte(b, ']') or_return
+		jb_field_str_array(b, &first, "keys", meta.keys[:]) or_return
 	}
 	jb_key(b, &first, "facts") or_return
 	jb_byte(b, '[') or_return

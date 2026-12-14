@@ -15,6 +15,15 @@ import "stury:lib/schema/rules"
 import "stury:testkit"
 
 @(private = "file")
+JSON_PARITY_FMT :: testkit.Model_Parity_Format{
+	name        = "json",
+	exact_bytes = true,
+	write_doc   = proc(_: rawptr, doc: ^tape.Document, wo: write.Options, a: runtime.Allocator) -> ([]u8, tape.Facts, write.Error) {
+		return json.write(doc, .Json, wo, a)
+	},
+}
+
+@(private = "file")
 expect_dump_parity :: proc(
 	t: ^testing.T,
 	m: ^model.Model($T),
@@ -23,20 +32,16 @@ expect_dump_parity :: proc(
 	wopts := json.Write_Options{},
 	loc := #caller_location,
 ) {
-	fmt_ops := testkit.Model_Parity_Format{
-		name        = "json",
-		exact_bytes = true,
-		write_doc   = proc(_: rawptr, doc: ^tape.Document, wo: write.Options, a: runtime.Allocator) -> ([]u8, tape.Facts, write.Error) {
-			return json.write(doc, .Json, wo, a)
+	testkit.model_expect_dump_parity(
+		t, JSON_PARITY_FMT, m, v,
+		proc(_: rawptr, m: ^model.Model(T), v: ^T, o: model.Dump_Opts, wo: write.Options, a: runtime.Allocator) -> ([]u8, model.Error) {
+			return json.dump(m, v, o, wo, nil, a)
 		},
-	}
-	dump_fn :: proc(_: rawptr, m: ^model.Model(T), v: ^T, o: model.Dump_Opts, wo: write.Options, a: runtime.Allocator) -> ([]u8, model.Error) {
-		return json.dump(m, v, o, wo, nil, a)
-	}
-	dump_to_fn :: proc(_: rawptr, w: io.Writer, m: ^model.Model(T), v: ^T, o: model.Dump_Opts, wo: write.Options, a: runtime.Allocator) -> model.Error {
-		return json.dump_to(w, m, v, o, wo, nil, a)
-	}
-	testkit.model_expect_dump_parity(t, fmt_ops, m, v, dump_fn, dump_to_fn, opts, wopts, loc)
+		proc(_: rawptr, w: io.Writer, m: ^model.Model(T), v: ^T, o: model.Dump_Opts, wo: write.Options, a: runtime.Allocator) -> model.Error {
+			return json.dump_to(w, m, v, o, wo, nil, a)
+		},
+		opts, wopts, loc,
+	)
 }
 
 @(test)
@@ -126,11 +131,13 @@ json_dump_deep_nesting_refusals_and_oom :: proc(t: ^testing.T) {
 		},
 	)
 
+	SR_Ctx :: struct { fix: ^testkit.Model_Big_Fixture, wopts: json.Write_Options }
 	for wopts in ([?]json.Write_Options{{}, {indent = 2}, {ascii = true}}) {
-		sra := testkit.Short_Resize_Alloc{backing = context.allocator, fail_after = 0}
-		_, aerr := json.dump(&big_fix.m, &big_fix.big, {}, wopts, nil, testkit.short_resize_allocator(&sra))
-		_, is_oom := aerr.(runtime.Allocator_Error)
-		testing.expectf(t, is_oom && sra.resizes > 0, "short-resize dump wopts=%v: %v (resizes=%d)", wopts, aerr, sra.resizes)
+		ctx := SR_Ctx{&big_fix, wopts}
+		testkit.model_expect_short_resize_oom(t, "json.dump", &ctx, proc(p: rawptr, a: runtime.Allocator) -> ([]u8, model.Error) {
+			c := (^SR_Ctx)(p)
+			return json.dump(&c.fix.m, &c.fix.big, {}, c.wopts, nil, a)
+		})
 	}
 }
 

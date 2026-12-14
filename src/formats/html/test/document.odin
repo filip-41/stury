@@ -33,34 +33,61 @@ markup_builds_the_shape_xml_builds :: proc(t: ^testing.T) {
 }
 
 @(test)
-a_document_is_its_root_element_with_the_implied_ones :: proc(t: ^testing.T) {
+document_shapes_names_and_merged_text :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-	testing.expect_value(t, shape(t, "<p>x", .Html), `{"html": {"head": null, "body": {"p": "x"}}}`)
-	testing.expect_value(t, shape(t, "<!DOCTYPE html><!--pre--><html lang=en><title>T</title><p>x</html><!--post-->", .Html), `{<!<!DOCTYPE html>> "html": {<!--pre--> @lang="en" <!--post-->^ "head": {"title": "T"}, "body": {"p": "x"}}}`)
-	testing.expect_value(t, shape(t, "<table><tr><td>1</table>", .Fragment), `{"table": {"tbody": {"tr": {"td": "1"}}}}`)
-	testing.expect_value(t, shape(t, "text only", .Fragment), `{"#text": "text only"}`)
-	testing.expect_value(t, shape(t, "", .Fragment), `{}`)
-	testing.expect_value(t, shape_fragment(t, "<td>1<td>2", {context_name = "tr"}), `{"td": "1", "td": "2"}`)
-}
+	Shape_Case :: struct {
+		src, want: string,
+		spec:      html.Spec,
+		fopts:     html.Fragment_Options,
+	}
+	for c in ([?]Shape_Case{
+		// Implied elements, fragments, and context_name.
+		{src = "<p>x", want = `{"html": {"head": null, "body": {"p": "x"}}}`, spec = .Html},
+		{src = "<!DOCTYPE html><!--pre--><html lang=en><title>T</title><p>x</html><!--post-->", want = `{<!<!DOCTYPE html>> "html": {<!--pre--> @lang="en" <!--post-->^ "head": {"title": "T"}, "body": {"p": "x"}}}`, spec = .Html},
+		{src = "<table><tr><td>1</table>", want = `{"table": {"tbody": {"tr": {"td": "1"}}}}`, spec = .Fragment},
+		{src = "text only", want = `{"#text": "text only"}`, spec = .Fragment},
+		{src = "", want = `{}`, spec = .Fragment},
+		{src = "<td>1<td>2", want = `{"td": "1", "td": "2"}`, spec = .Fragment, fopts = {context_name = "tr"}},
+		// Standard tag/attr folding, SVG/MathML case adjustment, `<image>` -> `img`, NUL -> U+FFFD.
+		{src = `<DIV ID=a Data-X="1"><Custom-El>x</CUSTOM-EL></DIV>`, want = `{"div": {@id="a" @data-x="1" "custom-el": "x"}}`, spec = .Fragment},
+		{src = `<svg VIEWBOX="0 0 1 1"><foreignobject><p>x</p></foreignobject><clippath/></svg>`, want = `{"svg": {@viewBox="0 0 1 1" "foreignObject": {"p": "x"}, "clipPath": null}}`, spec = .Fragment},
+		{src = `<math definitionurl=u><mi>x</mi></math>`, want = `{"math": {@definitionURL="u" "mi": "x"}}`, spec = .Fragment},
+		{src = `<svg><a XLINK:HREF=u>1</a></svg>`, want = `{"svg": {"a": (@xlink:href="u" "1")}}`, spec = .Fragment},
+		{src = `<IMAGE src=x>`, want = `{"img": (@src="x" null)}`, spec = .Fragment},
+		{src = "<a\x00b>x</a\x00b>", want = "{\"a\uFFFDb\": \"x\"}", spec = .Fragment},
+		// Moved / merged text, adoption agency, template.
+		{src = "<table>a<tr><td>1</td></tr>b&amp;c</table>", want = `{"#text": "ab&c", "table": {"tbody": {"tr": {"td": "1"}}}}`, spec = .Fragment},
+		{src = "<p>one<!--x--> two &amp;<!--y--> three</p>", want = `{"p": (<!--x-->$ <!--y-->$ "one two & three")}`, spec = .Fragment},
+		{src = "<b>1<p>2</b>3</p>", want = `{"b": "1", "p": {"b": "2", "#text": "3"}}`, spec = .Fragment},
+		{src = "<template><li>1</li><li>2</li></template>", want = `{"template": {"li": "1", "li": "2"}}`, spec = .Fragment},
+	}) {
+		got := shape_fragment(t, c.src, c.fopts) if c.fopts.context_name != "" else shape(t, c.src, c.spec)
+		testing.expect_value(t, got, c.want)
+	}
 
-@(test)
-names_read_as_the_standard_reads_them :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	defer free_all(context.temp_allocator)
-	testing.expect_value(t, shape(t, `<DIV ID=a Data-X="1"><Custom-El>x</CUSTOM-EL></DIV>`), `{"div": {@id="a" @data-x="1" "custom-el": "x"}}`)
-	testing.expect_value(t, shape(t, `<svg VIEWBOX="0 0 1 1"><foreignobject><p>x</p></foreignobject><clippath/></svg>`), `{"svg": {@viewBox="0 0 1 1" "foreignObject": {"p": "x"}, "clipPath": null}}`)
-	testing.expect_value(t, shape(t, `<math definitionurl=u><mi>x</mi></math>`), `{"math": {@definitionURL="u" "mi": "x"}}`)
-	testing.expect_value(t, shape(t, `<svg><a XLINK:HREF=u>1</a></svg>`), `{"svg": {"a": (@xlink:href="u" "1")}}`)
-	// `<image>` in HTML renames to `img` and matches `.img`.
-	testing.expect_value(t, shape(t, `<IMAGE src=x>`), `{"img": (@src="x" null)}`)
-	doc, ok := built(t, `<image src=x>`, .Fragment)
-	if ok {
+	// `<image>` in HTML matches `.img`.
+	if doc, ok := built(t, `<image src=x>`, .Fragment); ok {
 		_, found := testkit.member_at(&doc, {"img"})
 		testing.expect(t, found)
 	}
-	// A name with U+0000 reads it as U+FFFD.
-	testing.expect_value(t, shape(t, "<a\x00b>x</a\x00b>"), "{\"a\uFFFDb\": \"x\"}")
+	// Cloned document retains moved/merged `#text`.
+	if doc, ok := built(t, "<table>a<tr><td>1</td></tr>b</table>", .Fragment); ok {
+		clone, cerr := tape.clone_document(&doc, context.temp_allocator)
+		testing.expect_value(t, cerr, nil)
+		txt, found := html.member(reader(&clone), html.ROOT, "#text")
+		testing.expect_value(t, found, tape.Presence.Found)
+		testing.expect_value(t, testkit.scalar_text(&clone, txt), "ab")
+	}
+	// Element close_end and span_bytes.
+	if doc, ok := built(t, "<div id=a><p>x</p><p>y</div><span>z</span>", .Fragment); ok {
+		div, _ := testkit.member_at(&doc, {"div"})
+		end, has_end := doc.format.close_end(&doc, div)
+		testing.expect(t, has_end)
+		testing.expect_value(t, string(doc.src[doc.nodes[div].lo:end]), "<div id=a><p>x</p><p>y</div>")
+		p, _ := testkit.member_at(&doc, {"div", "p"})
+		testing.expect_value(t, string(html.span_bytes(&doc, doc.nodes[p].lo, doc.nodes[p].n)), "x")
+	}
 }
 
 @(test)
@@ -145,24 +172,6 @@ text_reads_as_the_tokenizer_read_it :: proc(t: ^testing.T) {
 }
 
 @(test)
-moved_and_merged_text_reads_whole :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	defer free_all(context.temp_allocator)
-	testing.expect_value(t, shape(t, "<table>a<tr><td>1</td></tr>b&amp;c</table>"), `{"#text": "ab&c", "table": {"tbody": {"tr": {"td": "1"}}}}`)
-	testing.expect_value(t, shape(t, "<p>one<!--x--> two &amp;<!--y--> three</p>"), `{"p": (<!--x-->$ <!--y-->$ "one two & three")}`)
-	testing.expect_value(t, shape(t, "<b>1<p>2</b>3</p>"), `{"b": "1", "p": {"b": "2", "#text": "3"}}`)
-	doc, ok := built(t, "<table>a<tr><td>1</td></tr>b</table>", .Fragment)
-	if !ok {
-		return
-	}
-	clone, cerr := tape.clone_document(&doc, context.temp_allocator)
-	testing.expect_value(t, cerr, nil)
-	txt, found := html.member(reader(&clone), html.ROOT, "#text")
-	testing.expect_value(t, found, tape.Presence.Found)
-	testing.expect_value(t, testkit.scalar_text(&clone, txt), "ab")
-}
-
-@(test)
 inference_types_a_text_value_only_when_asked :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
@@ -219,25 +228,6 @@ an_element_names_its_namespace_and_content :: proc(t: ^testing.T) {
 
 	_, root_has_ns := tape.namespace(&doc, html.ROOT)
 	testing.expect_value(t, root_has_ns, tape.Presence.Missing)
-}
-
-@(test)
-a_template_and_element_spans :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	defer free_all(context.temp_allocator)
-	testing.expect_value(t, shape(t, "<template><li>1</li><li>2</li></template>"), `{"template": {"li": "1", "li": "2"}}`)
-
-	text := "<div id=a><p>x</p><p>y</div><span>z</span>"
-	doc, ok := built(t, text, .Fragment)
-	if !ok {
-		return
-	}
-	div, _ := testkit.member_at(&doc, {"div"})
-	end, has_end := doc.format.close_end(&doc, div)
-	testing.expect(t, has_end)
-	testing.expect_value(t, string(doc.src[doc.nodes[div].lo:end]), "<div id=a><p>x</p><p>y</div>")
-	p, _ := testkit.member_at(&doc, {"div", "p"})
-	testing.expect_value(t, string(html.span_bytes(&doc, doc.nodes[p].lo, doc.nodes[p].n)), "x")
 }
 
 @(test)
@@ -377,51 +367,43 @@ sparse_namespace_facts_preserve_html_svg_math_and_xmlns :: proc(t: ^testing.T) {
 	// Sparse: html (root), div (xmlns override), foo:bar (prefixed), svg (transition), span (transition back to html), math (transition).
 	testing.expectf(t, ns_count == 6, "expected 6 sparse .Namespace facts, got %d", ns_count)
 
-	expect_ns :: proc(t: ^testing.T, doc: ^tape.Document, path: []string, want: string, loc := #caller_location) {
-		node, found := testkit.member_at(doc, path)
-		testing.expectf(t, found, "missing %v", path, loc = loc)
-		if found {
-			ns, p := tape.namespace(doc, node)
-			testing.expect_value(t, p, tape.Presence.Found, loc = loc)
-			testing.expect_value(t, ns, want, loc = loc)
-		}
-	}
-
 	HTML_NS :: "http://www.w3.org/1999/xhtml"
 	SVG_NS :: "http://www.w3.org/2000/svg"
 	MATH_NS :: "http://www.w3.org/1998/Math/MathML"
-	expect_ns(t, &doc, {"html"}, HTML_NS)
-	expect_ns(t, &doc, {"html", "body", "div"}, HTML_NS)
-	expect_ns(t, &doc, {"html", "body", "div", "p"}, HTML_NS)
-	expect_ns(t, &doc, {"html", "body", "div", "foo:bar"}, HTML_NS)
-	expect_ns(t, &doc, {"html", "body", "div", "svg"}, SVG_NS)
-	expect_ns(t, &doc, {"html", "body", "div", "svg", "rect"}, SVG_NS)
-	expect_ns(t, &doc, {"html", "body", "div", "svg", "foreignObject"}, SVG_NS)
-	expect_ns(t, &doc, {"html", "body", "div", "svg", "foreignObject", "span"}, HTML_NS)
-	expect_ns(t, &doc, {"html", "body", "div", "math"}, MATH_NS)
-	expect_ns(t, &doc, {"html", "body", "div", "math", "mi"}, MATH_NS)
+	for c in ([?]struct { path: []string, want: string }{
+		{{"html"}, HTML_NS},
+		{{"html", "body", "div"}, HTML_NS},
+		{{"html", "body", "div", "p"}, HTML_NS},
+		{{"html", "body", "div", "foo:bar"}, HTML_NS},
+		{{"html", "body", "div", "svg"}, SVG_NS},
+		{{"html", "body", "div", "svg", "rect"}, SVG_NS},
+		{{"html", "body", "div", "svg", "foreignObject"}, SVG_NS},
+		{{"html", "body", "div", "svg", "foreignObject", "span"}, HTML_NS},
+		{{"html", "body", "div", "math"}, MATH_NS},
+		{{"html", "body", "div", "math", "mi"}, MATH_NS},
+	}) {
+		node, found := testkit.member_at(&doc, c.path)
+		testing.expectf(t, found, "missing %v", c.path)
+		if found {
+			ns, p := tape.namespace(&doc, node)
+			testing.expect_value(t, p, tape.Presence.Found)
+			testing.expect_value(t, ns, c.want)
+		}
+	}
 
 	// Real HTML + SVG/MathML CSS selector folding & enumerated HTML attribute tests (S3-31).
-	{
-		hdoc, hok := built(t, `<!DOCTYPE html><html><body><ol type="A"><li>x</li></ol><svg viewBox="0 0 10 10"><linearGradient/></svg></body></html>`, .Html)
-		if hok {
-			check_count :: proc(t: ^testing.T, d: ^tape.Document, sel_str: string, want: int, loc := #caller_location) {
-				sel, cerr := html.compile(sel_str)
-				testing.expectf(t, cerr == nil, "compile %q: %v", sel_str, cerr, loc = loc)
-				defer html.destroy_selector(&sel)
-				found, err := html.select(d, &sel)
-				testing.expectf(t, err == nil, "select %q: %v", sel_str, err, loc = loc)
-				defer html.destroy_found(&found)
-				testing.expectf(t, len(found.matches) == want, "%q: got %d matches, want %d", sel_str, len(found.matches), want, loc = loc)
-			}
-			check_count(t, &hdoc, `[viewBox]`, 1)
-			check_count(t, &hdoc, `[viewbox]`, 0)
-			check_count(t, &hdoc, `linearGradient`, 1)
-			check_count(t, &hdoc, `lineargradient`, 0)
-			check_count(t, &hdoc, `svg|linearGradient`, 1)
-			check_count(t, &hdoc, `[type="a"]`, 1)
-			check_count(t, &hdoc, `[type="a" s]`, 0)
-			check_count(t, &hdoc, `[type="A" s]`, 1)
+	if hdoc, hok := built(t, `<!DOCTYPE html><html><body><ol type="A"><li>x</li></ol><svg viewBox="0 0 10 10"><linearGradient/></svg></body></html>`, .Html); hok {
+		for sc in ([?]struct { sel: string, want: int }{
+			{`[viewBox]`, 1}, {`[viewbox]`, 0}, {`linearGradient`, 1}, {`lineargradient`, 0},
+			{`svg|linearGradient`, 1}, {`[type="a"]`, 1}, {`[type="a" s]`, 0}, {`[type="A" s]`, 1},
+		}) {
+			sel, cerr := html.compile(sc.sel)
+			testing.expectf(t, cerr == nil, "compile %q: %v", sc.sel, cerr)
+			defer html.destroy_selector(&sel)
+			found, err := html.select(&hdoc, &sel)
+			testing.expectf(t, err == nil, "select %q: %v", sc.sel, err)
+			defer html.destroy_found(&found)
+			testing.expectf(t, len(found.matches) == sc.want, "%q: got %d matches, want %d", sc.sel, len(found.matches), sc.want)
 		}
 	}
 }

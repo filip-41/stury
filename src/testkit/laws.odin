@@ -431,3 +431,141 @@ steps_budget_agree :: proc(
 		testing.expectf(t, over == (exceeded && x.kind == .Steps), "validate, %d steps: %v", steps, verr, loc = loc)
 	}
 }
+
+// Verifies `reads.validate` on `runner` returns the same result/fault as on one thread, returning the serial result.
+threads_validate_agree :: proc(
+	t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: []u8, opts: tape.Options, runner: ^tape.Runner,
+	name: string, loc := #caller_location,
+) -> tape.Error {
+	want := reads.validate(f, src, opts, context.allocator)
+	wide := opts
+	wide.runner = runner
+	got := reads.validate(f, src, wide, context.allocator)
+	testing.expectf(t, same_refusal(got, want), "%s %v on %d threads validate: %v, one thread %v", name, f.name, runner.threads, got, want, loc = loc)
+	return want
+}
+
+// Runs `reads.build` on one thread once, then verifies every thread count in `thread_counts` via `serial_runner`
+// agrees (or fits under a memory budget when `opts.budget.memory != 0`). Returns `(ok, built, builds_run)`.
+parallel_threads_matrix :: proc(
+	t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: []u8, opts: tape.Options,
+	thread_counts: []int, name: string, loc := #caller_location,
+) -> (ok: bool, built: bool, runs: int) {
+	if opts.budget.memory != 0 {
+		free := opts
+		free.budget.memory = 0
+		want, werr := reads.build(f, src, free, context.allocator)
+		defer tape.destroy(&want)
+		for threads in thread_counts {
+			r := serial_runner(threads)
+			runs += 1
+			if !threads_fit_against(t, reads, f, src, opts, &r, want, werr, name, loc) {
+				return false, false, runs
+			}
+		}
+		return true, false, runs
+	}
+	want, werr := reads.build(f, src, opts, context.allocator)
+	defer tape.destroy(&want)
+	built = werr == nil
+	for threads in thread_counts {
+		r := serial_runner(threads)
+		runs += 1
+		if !threads_agree_against(t, reads, f, src, opts, &r, want, werr, name, loc) {
+			return false, built, runs
+		}
+	}
+	return true, built, runs
+}
+
+// Verifies a parallel build over `src` on `runner` calls `allocator` only on the calling thread (`Caller_Only`),
+// builds at least `min_nodes` nodes, and satisfies `threads_fit` across standard memory budgets (`1`, `4096`, `1x`, `4x`, `64x`).
+parallel_expect_caller_only :: proc(
+	t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: []u8, base_opts: tape.Options,
+	runner: ^tape.Runner, min_nodes: int, loc := #caller_location,
+) -> bool {
+	c: Caller_Only
+	only := caller_only(&c, context.allocator)
+	wide := base_opts
+	wide.runner = runner
+	doc, err := reads.build(f, src, wide, only)
+	ok := testing.expectf(t, err == nil && len(doc.nodes) > min_nodes, "%v caller_only: %v (%d nodes)", f.name, err, len(doc.nodes), loc = loc)
+	tape.destroy(&doc)
+	if !ok {
+		return false
+	}
+	testing.expect_value(t, c.strays, 0, loc = loc)
+
+	want, werr := reads.build(f, src, base_opts, context.allocator)
+	defer tape.destroy(&want)
+	for memory in ([?]u64{1, 4096, u64(len(src)), u64(len(src)) * 4, u64(len(src)) * 64}) {
+		mopts := base_opts
+		mopts.budget.memory = memory
+		if !threads_fit_against(t, reads, f, src, mopts, runner, want, werr, "memory", loc) {
+			return false
+		}
+	}
+	return true
+}
+
+// Verifies a build under `Budget.memory` still dispatches to `runner` (`calls > 0`) for each `opts` in `options`.
+parallel_expect_memory_budget_dispatches :: proc(
+	t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: []u8,
+	options: []tape.Options, threads := 3, loc := #caller_location,
+) {
+	for opts in options {
+		calls := 0
+		runner := counting_runner(threads, &calls)
+		wide := opts
+		wide.runner = &runner
+		doc, err := reads.build(f, src, wide, context.allocator)
+		defer tape.destroy(&doc)
+		testing.expectf(t, err == nil && calls > 0, "%v %v: %v, %d runner calls", f.name, opts.dups, err, calls, loc = loc)
+	}
+}
+
+// Verifies a parallel build on `serial_runner(threads)` does not silently fall back and double total allocated bytes.
+parallel_expect_no_fallback_alloc :: proc(
+	t: ^testing.T, reads: ^tape.Reads, f: ^tape.Format, src: []u8,
+	threads := 3, max_ratio_tenths := u64(15), label := "no-fallback", loc := #caller_location,
+) {
+	bytes_of :: proc(reads: ^tape.Reads, f: ^tape.Format, src: []u8, runner: ^tape.Runner) -> u64 {
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, context.allocator)
+		defer mem.tracking_allocator_destroy(&track)
+		doc, err := reads.build(f, src, {runner = runner}, mem.tracking_allocator(&track))
+		tape.destroy(&doc)
+		return u64(track.total_memory_allocated) if err == nil else 0
+	}
+	r := serial_runner(threads)
+	one, many := bytes_of(reads, f, src, nil), bytes_of(reads, f, src, &r)
+	testing.expectf(t, one > 0 && many > 0 && many * 10 < one * max_ratio_tenths, "%s: %d bytes on one thread, %d on a runner", label, one, many, loc = loc)
+}
+
+// Configuration for `parallel_contract_suite`.
+Parallel_Contract :: struct {
+	reads:          ^tape.Reads,
+	format:         ^tape.Format,
+	texts:          [][]u8,
+	thread_counts:  []int,
+	thread_options: []tape.Options,
+	memory_options: []tape.Options,
+}
+
+// Runs the shared parallel build contract over `c.texts`: every `thread_options` entry agrees across `thread_counts`,
+// and every `memory_options` entry fits across `thread_counts`.
+parallel_contract_suite :: proc(t: ^testing.T, c: Parallel_Contract, loc := #caller_location) -> bool {
+	for text in c.texts {
+		for opts in c.thread_options {
+			if ok, _, _ := parallel_threads_matrix(t, c.reads, c.format, text, opts, c.thread_counts, "text", loc); !ok {
+				return false
+			}
+		}
+		for opts in c.memory_options {
+			if ok, _, _ := parallel_threads_matrix(t, c.reads, c.format, text, opts, c.thread_counts, "memory", loc); !ok {
+				return false
+			}
+		}
+	}
+	return true
+}

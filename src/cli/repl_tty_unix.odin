@@ -16,10 +16,15 @@ repl_tty_redraw :: proc(out_w: io.Writer, prompt: string, buf: []u8, cursor: int
 	_, _ = io.write_string(out_w, prompt)
 	if len(buf) > 0 { _, _ = io.write(out_w, buf) }
 	_, _ = io.write_string(out_w, "\x1b[K")
-	tail := len(buf) - cursor
-	if tail > 0 {
+	tail_chars := 0
+	for b in buf[cursor:] {
+		if (b & 0xC0) != 0x80 {
+			tail_chars += 1
+		}
+	}
+	if tail_chars > 0 {
 		move_buf: [32]u8
-		_, _ = io.write_string(out_w, fmt.bprintf(move_buf[:], "\x1b[%dD", tail))
+		_, _ = io.write_string(out_w, fmt.bprintf(move_buf[:], "\x1b[%dD", tail_chars))
 	}
 	repl_flush_writer(out_w)
 }
@@ -90,7 +95,11 @@ repl_read_line_tty :: proc(
 				return "", .Eof, true
 			}
 			if cursor < len(line_buf^) {
-				ordered_remove(line_buf, cursor)
+				del_hi := cursor + 1
+				for del_hi < len(line_buf^) && (line_buf^[del_hi] & 0xC0) == 0x80 {
+					del_hi += 1
+				}
+				remove_range(line_buf, cursor, del_hi)
 				repl_tty_redraw(out_w, prompt, line_buf^[:], cursor)
 			}
 		case 0x01: // Ctrl-A: Home
@@ -120,11 +129,28 @@ repl_read_line_tty :: proc(
 		case 0x1b: // Escape sequence (CSI arrows / Home / End / Delete)
 			b1, ok1 := repl_tty_read_byte(f)
 			if !ok1 || b1 != '[' { continue }
-			b2, ok2 := repl_tty_read_byte(f)
-			if !ok2 { continue }
-			switch b2 {
-			case 'A': // Up: older history
-				if hist_idx > 0 {
+			// Drain CSI parameter/intermediate bytes (`0x20..0x3F`) until the final byte (`0x40..0x7E`).
+			params: [16]u8
+			plen := 0
+			final_b := u8(0)
+			for {
+				bx, okx := repl_tty_read_byte(f)
+				if !okx { break }
+				if bx >= 0x40 && bx <= 0x7E {
+					final_b = bx
+					break
+				}
+				if bx < 0x20 || bx > 0x3F { break }
+				if plen < len(params) {
+					params[plen] = bx
+					plen += 1
+				}
+			}
+			if final_b == 0 { continue }
+			pstr := string(params[:plen])
+			switch final_b {
+			case 'A': // Up: older history (unmodified)
+				if plen == 0 && hist_idx > 0 {
 					hist_idx -= 1
 					clear(line_buf)
 					if _, aerr := append(line_buf, ..transmute([]u8)history[hist_idx]); aerr != nil {
@@ -134,8 +160,8 @@ repl_read_line_tty :: proc(
 					cursor = len(line_buf^)
 					repl_tty_redraw(out_w, prompt, line_buf^[:], cursor)
 				}
-			case 'B': // Down: newer history
-				if hist_idx < len(history) {
+			case 'B': // Down: newer history (unmodified)
+				if plen == 0 && hist_idx < len(history) {
 					hist_idx += 1
 					clear(line_buf)
 					if hist_idx < len(history) {
@@ -147,16 +173,16 @@ repl_read_line_tty :: proc(
 					cursor = len(line_buf^)
 					repl_tty_redraw(out_w, prompt, line_buf^[:], cursor)
 				}
-			case 'C': // Right
-				if cursor < len(line_buf^) {
+			case 'C': // Right (unmodified)
+				if plen == 0 && cursor < len(line_buf^) {
 					cursor += 1
 					for cursor < len(line_buf^) && (line_buf^[cursor] & 0xC0) == 0x80 {
 						cursor += 1
 					}
 					repl_tty_redraw(out_w, prompt, line_buf^[:], cursor)
 				}
-			case 'D': // Left
-				if cursor > 0 {
+			case 'D': // Left (unmodified)
+				if plen == 0 && cursor > 0 {
 					cursor -= 1
 					for cursor > 0 && (line_buf^[cursor] & 0xC0) == 0x80 {
 						cursor -= 1
@@ -164,20 +190,32 @@ repl_read_line_tty :: proc(
 					repl_tty_redraw(out_w, prompt, line_buf^[:], cursor)
 				}
 			case 'H': // Home
-				cursor = 0
-				repl_tty_redraw(out_w, prompt, line_buf^[:], cursor)
-			case 'F': // End
-				cursor = len(line_buf^)
-				repl_tty_redraw(out_w, prompt, line_buf^[:], cursor)
-			case '3': // Delete (`ESC [ 3 ~`)
-				b3, ok3 := repl_tty_read_byte(f)
-				if ok3 && b3 == '~' && cursor < len(line_buf^) {
-					del_hi := cursor + 1
-					for del_hi < len(line_buf^) && (line_buf^[del_hi] & 0xC0) == 0x80 {
-						del_hi += 1
-					}
-					remove_range(line_buf, cursor, del_hi)
+				if plen == 0 {
+					cursor = 0
 					repl_tty_redraw(out_w, prompt, line_buf^[:], cursor)
+				}
+			case 'F': // End
+				if plen == 0 {
+					cursor = len(line_buf^)
+					repl_tty_redraw(out_w, prompt, line_buf^[:], cursor)
+				}
+			case '~': // VT sequence (`1~`/`7~` Home, `4~`/`8~` End, `3~` Delete)
+				switch pstr {
+				case "1", "7":
+					cursor = 0
+					repl_tty_redraw(out_w, prompt, line_buf^[:], cursor)
+				case "4", "8":
+					cursor = len(line_buf^)
+					repl_tty_redraw(out_w, prompt, line_buf^[:], cursor)
+				case "3":
+					if cursor < len(line_buf^) {
+						del_hi := cursor + 1
+						for del_hi < len(line_buf^) && (line_buf^[del_hi] & 0xC0) == 0x80 {
+							del_hi += 1
+						}
+						remove_range(line_buf, cursor, del_hi)
+						repl_tty_redraw(out_w, prompt, line_buf^[:], cursor)
+					}
 				}
 			}
 		case:

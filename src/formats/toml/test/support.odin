@@ -5,7 +5,6 @@ package toml_tests
 import "base:runtime"
 import "core:fmt"
 import "core:strings"
-import "core:testing"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:testkit"
@@ -74,14 +73,7 @@ case_data :: proc(name: string) -> (data: []u8, ok: bool) {
 // The tokens a walk of `text` gives, written one after another, where the walk ended and its error.
 @(private)
 tokens_of :: proc(text: string, spec := toml.Spec.Toml_1_1, skip := "", stop := 0, opts := toml.Options{}) -> (tokens: string, hi: u64, err: tape.Error) {
-	r := testkit.Token_Log {
-		text = transmute([]u8)text,
-		skip = skip,
-		stop = stop,
-		mode = .Toml,
-		ctx  = context,
-	}
-	strings.builder_init(&r.out, context.temp_allocator)
+	r := testkit.token_log_make(text, .Toml, skip, stop)
 	regs: hook.Regs
 	switch spec {
 	case .Toml_1_0:
@@ -93,10 +85,7 @@ tokens_of :: proc(text: string, spec := toml.Spec.Toml_1_1, skip := "", stop := 
 }
 
 // Whether `err` is nil, reporting it at the caller when it is not.
-@(private)
-expect_nil :: proc(t: ^testing.T, err: tape.Error, loc := #caller_location) -> bool {
-	return testing.expectf(t, err == nil, "error %v", err, loc = loc)
-}
+expect_nil :: testkit.expect_nil
 
 // Writes node `i` of `doc` and returns the node after it: strings and keys quoted, numbers as their value, a
 // date-time as `dt:` and its text.

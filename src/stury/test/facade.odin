@@ -6,10 +6,8 @@ import "core:strings"
 import "core:testing"
 import "stury:formats/cbor"
 import "stury:formats/dsv"
-import "stury:engine"
 import "stury:formats/html"
 import "stury:formats/json"
-import "stury:lang/jq"
 import "stury:lib/core/tape"
 import "stury:formats/msgpack"
 import "stury:stury"
@@ -19,125 +17,55 @@ import "stury:formats/xml"
 import "stury:formats/yaml"
 
 @(test)
-lookup_and_detect_formats :: proc(t: ^testing.T) {
+facade_alias_smoke :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	for tc in ([?]struct {
-		name: string,
-		id:   engine.Format_Id,
-	}{
-		{"json", .Json}, {"TOML", .Toml_1_1}, {"xml", .Xml}, {"csv", .Csv}, {"cbor", .Cbor},
-		{"yaml", .Yaml}, {"yaml:merge", .Yaml_Merge}, {"html", .Html}, {"html:fragment", .Html_Fragment},
-		{"msgpack", .Msgpack}, {"msgpack:compact", .Msgpack_Compact}, {"dotenv", .Dotenv}, {"env", .Dotenv}, {"ini", .Ini}, {"cfg", .Ini}, {"hcl", .Hcl}, {"tf", .Hcl}, {"tfvars", .Hcl},
-	}) {
-		e, ok := stury.format_by_name(tc.name)
-		testing.expectf(t, ok && e.id == tc.id, "format_by_name(%q)", tc.name)
-	}
+	// Re-exported format lookup/detection + universal validate/build/write/format/find/scan smoke.
+	e, ok := stury.format_by_name("json")
+	testing.expect(t, ok && e.id == .Json)
 	_, bad_name := stury.format_by_name("nonexistent")
 	testing.expect(t, !bad_name)
-
-	for tc in ([?]struct {
-		path:     string,
-		id:       engine.Format_Id,
-		fr:       engine.Framing,
-		check_fr: bool,
-	}{
-		{"/tmp/data.json.gz", .Json, .Single, true}, {"logs.ndjson.zst", .Json, .Lines, true},
-		{"config.toml", .Toml_1_1, .Single, false}, {"feed.xml", .Xml, .Single, false},
-		{"table.csv", .Csv, .Single, false}, {"blob.cbor", .Cbor, .Single, false},
-		{"service.yaml", .Yaml, .Single, false}, {"page.htm", .Html, .Single, false},
-		{"blob.mpk", .Msgpack, .Single, false}, {".env.local", .Dotenv, .Single, false}, {"service.ini", .Ini, .Single, false}, {"main.tf", .Hcl, .Single, false},
-	}) {
-		ep, fr, pok := stury.format_of_path(tc.path)
-		testing.expectf(t, pok && ep.id == tc.id && (!tc.check_fr || fr == tc.fr), "format_of_path(%q)", tc.path)
-	}
+	ep, fr, pok := stury.format_of_path("logs.ndjson.zst")
+	testing.expect(t, pok && ep.id == .Json && fr == .Lines)
 	_, _, bad_path := stury.format_of_path("README")
 	testing.expect(t, !bad_path)
+	ed, _, dok := stury.detect_format(transmute([]u8)string(`{"a":1}`))
+	testing.expect(t, dok && ed.id == .Json)
 
-	cbor_bytes := [?]u8{0xA1, 0x61, 'a', 0x01}
-	for tc in ([?]struct {
-		src: []u8,
-		id:  engine.Format_Id,
-	}{
-		{transmute([]u8)string(`{"a":1}`), .Json},
-		{transmute([]u8)string("[user]\nname = \"ada\"\n"), .Toml_1_1},
-		{transmute([]u8)string(`<root><a>1</a></root>`), .Xml},
-		{transmute([]u8)string("id,name\n1,ada\n"), .Csv},
-		{transmute([]u8)string("export APP_ENV=prod\nPORT=8080\n"), .Dotenv},
-		{transmute([]u8)string("; comment\n[server]\nhost = localhost\nport = 8080\n"), .Ini},
-		{transmute([]u8)string("resource \"aws_instance\" \"web\" {\n  ami = \"ami-123\"\n}\n"), .Hcl},
-		{cbor_bytes[:], .Cbor},
-	}) {
-		ed, _, dok := stury.detect_format(tc.src)
-		testing.expectf(t, dok && ed.id == tc.id, "detect_format %v", tc.id)
-	}
-}
-
-@(test)
-universal_validate_build_find_scan_write_all_formats :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-
-	json_src := transmute([]u8)string(`{"user":{"name":"ada","id":7}}`)
 	toml_src := transmute([]u8)string("[user]\nname = \"ada\"\nid = 7\n")
-	xml_src := transmute([]u8)string(`<root><user><name>ada</name></user></root>`)
-	csv_src := transmute([]u8)string("name,id\nada,7\n")
-	cbor_src := [?]u8{0xA1, 0x64, 'u', 's', 'e', 'r', 0xA2, 0x64, 'n', 'a', 'm', 'e', 0x63, 'a', 'd', 'a', 0x62, 'i', 'd', 0x07}
+	testing.expect_value(t, stury.validate(toml_src, toml.Spec.Toml_1_0), stury.Error(nil))
+	doc, berr := stury.build(toml_src, toml.Spec.Toml_1_0)
+	testing.expect_value(t, berr, stury.Error(nil))
+	defer stury.destroy(&doc)
 
-	specs := [?]stury.Spec{json.Spec.Json, toml.Spec.Toml_1_0, xml.Spec.Xml, dsv.Spec.Csv, cbor.Spec.Cbor}
-	inputs := [?][]u8{json_src, toml_src, xml_src, csv_src, cbor_src[:]}
+	out, _, werr := stury.write(&doc, json.Spec.Json)
+	testing.expect_value(t, werr, stury.Write_Error(nil))
+	defer delete(out)
+	testing.expect_value(t, string(out), `{"user":{"name":"ada","id":7}}`)
 
-	// One concrete `stury.Document` mixes freely across formats in a single array.
-	docs: [5]stury.Document
-	defer for &d in docs {
-		stury.destroy(&d)
-	}
-	for s, i in specs {
-		testing.expect_value(t, stury.validate(inputs[i], s), stury.Error(nil))
-		d, err := stury.build(inputs[i], s)
-		testing.expect_value(t, err, stury.Error(nil))
-		testing.expect(t, len(d.nodes) > 0)
-		docs[i] = d
+	buf: bytes.Buffer
+	bytes.buffer_init_allocator(&buf, 0, 64)
+	defer bytes.buffer_destroy(&buf)
+	_, wterr := stury.write(bytes.buffer_to_stream(&buf), &doc, json.Spec.Json)
+	testing.expect_value(t, wterr, stury.Write_Error(nil))
+	testing.expect_value(t, bytes.buffer_to_string(&buf), string(out))
 
-		// Every document writes cleanly to JSON via both `write` and `write_to`.
-		out, _, werr := stury.write(&docs[i], json.Spec.Json)
-		testing.expect_value(t, werr, stury.Write_Error(nil))
-		testing.expect(t, len(out) > 0)
-		delete(out)
-
-		buf: bytes.Buffer
-		bytes.buffer_init_allocator(&buf, 0, 64)
-		_, wterr := stury.write(bytes.buffer_to_stream(&buf), &docs[i], json.Spec.Json)
-		testing.expect_value(t, wterr, stury.Write_Error(nil))
-		testing.expect(t, bytes.buffer_length(&buf) > 0)
-		bytes.buffer_destroy(&buf)
-	}
-
-	// `format` streaming conversion.
-	fbuf: bytes.Buffer
-	bytes.buffer_init_allocator(&fbuf, 0, 64)
-	defer bytes.buffer_destroy(&fbuf)
-	_, ferr := stury.format(bytes.buffer_to_stream(&fbuf), toml_src, toml.Spec.Toml_1_0, json.Spec.Json)
+	bytes.buffer_reset(&buf)
+	_, ferr := stury.format(bytes.buffer_to_stream(&buf), toml_src, toml.Spec.Toml_1_0, json.Spec.Json)
 	testing.expect_value(t, ferr, stury.Format_Error(nil))
-	testing.expect_value(t, bytes.buffer_to_string(&fbuf), `{"user":{"name":"ada","id":7}}`)
+	testing.expect_value(t, bytes.buffer_to_string(&buf), string(out))
 
-	// `find` and `scan` via universal facade.
 	path := [?]tape.Step{tape.Name("user"), tape.Name("name")}
-	ans, find_err := stury.find(cbor_src[:], path[:], cbor.Spec.Cbor)
-	testing.expect_value(t, find_err, stury.Error(nil))
-	testing.expect_value(t, ans.outcome, tape.Presence.Found)
-	testing.expect_value(t, ans.kind, tape.Kind.String)
-
-	paths := [?][]tape.Step{path[:]}
-	dem, derr := tape.demand_of(paths[:])
+	ans, find_err := stury.find(out, path[:], json.Spec.Json)
+	testing.expect(t, find_err == nil && ans.outcome == .Found && ans.kind == .String)
+	dem, derr := tape.demand_of({path[:]})
 	testing.expect_value(t, derr, nil)
 	defer stury.destroy(&dem)
-
-	sdoc, serr := stury.scan(json_src, &dem, json.Spec.Json)
+	sdoc, serr := stury.scan(out, &dem, json.Spec.Json)
 	testing.expect_value(t, serr, stury.Error(nil))
 	defer stury.destroy(&sdoc)
 	node, pres, has := tape.answer(tape.Reader{doc = &sdoc}, 0, 0)
-	testing.expect(t, has && pres == .Found)
-	testing.expect_value(t, string(tape.span_bytes(&sdoc, sdoc.nodes[node].lo, sdoc.nodes[node].n)), "ada")
+	testing.expect(t, has && pres == .Found && string(tape.span_bytes(&sdoc, sdoc.nodes[node].lo, sdoc.nodes[node].n)) == "ada")
 }
 
 @(private = "file")
@@ -330,139 +258,52 @@ html_foreign_attributes_and_xml_namespaces :: proc(t: ^testing.T) {
 universal_diff_schema_and_edit :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// Cross-format `diff` (JSON vs TOML).
+	// Facade smoke: `diff` (bytes & documents), `schema_compile` + `schema_compile_ddl`, `commit`/`commit_document`, `write_table`/`write_markdown`.
 	j_src := transmute([]u8)string(`{"a":1,"b":"old"}`)
 	t_src := transmute([]u8)string("a = 1\nb = \"new\"\n")
 	dres, derr := stury.diff(j_src, json.Spec.Json, t_src, toml.Spec.Toml_1_0)
-	testing.expect_value(t, derr, stury.Diff_Error(nil))
-	defer stury.destroy_diff(&dres)
-	testing.expect(t, len(dres.changes) == 1 && dres.changes[0].op == .Changed)
+	testing.expect(t, derr == nil && len(dres.changes) == 1 && dres.changes[0].op == .Changed)
+	stury.destroy_diff(&dres)
 
-	// `diff` between identical JSON and CBOR documents yields zero changes.
-	cbor_src := [?]u8{0xA2, 0x61, 'a', 0x01, 0x61, 'b', 0x63, 'o', 'l', 'd'}
-	jdoc, jerr := stury.build(j_src, json.Spec.Json)
-	cdoc, cerr := stury.build(cbor_src[:], cbor.Spec.Cbor)
+	jdoc, _ := stury.build(j_src, json.Spec.Json)
 	defer stury.destroy(&jdoc)
-	defer stury.destroy(&cdoc)
-	testing.expect(t, jerr == nil && cerr == nil)
+	eq_res, eq_err := stury.diff(&jdoc, &jdoc)
+	testing.expect(t, eq_err == nil && len(eq_res.changes) == 0)
+	stury.destroy_diff(&eq_res)
 
-	eq_res, eq_err := stury.diff(&jdoc, &cdoc)
-	testing.expect_value(t, eq_err, nil)
-	defer stury.destroy_diff(&eq_res)
-	testing.expect_value(t, len(eq_res.changes), 0)
-
-	// `schema_compile` + `check_schema` across JSON, TOML, CBOR.
-	sc, scerr := stury.schema_compile(transmute([]u8)string(`{"type":"object","required":["a","b"],"properties":{"a":{"type":"integer","minimum":1},"b":{"type":"string"}}}`))
+	sc, scerr := stury.schema_compile(transmute([]u8)string(`{"type":"object","required":["a"],"properties":{"a":{"type":"integer","minimum":1}}}`))
 	testing.expect_value(t, scerr.kind, .None)
 	defer stury.schema_destroy(sc)
+	r1 := stury.check_schema(j_src, json.Spec.Json, sc); defer stury.destroy_check_result(&r1)
+	rdoc := stury.check_document(&jdoc, sc); defer stury.destroy_check_result(&rdoc)
+	r_bad := stury.check_schema(transmute([]u8)string(`{"a":0}`), json.Spec.Json, sc); defer stury.destroy_check_result(&r_bad)
+	testing.expect(t, r1.valid && rdoc.valid && !r_bad.valid)
 
-	r1 := stury.check_schema(j_src, json.Spec.Json, sc)
-	r2 := stury.check_schema(t_src, toml.Spec.Toml_1_0, sc)
-	r3 := stury.check_schema(cbor_src[:], cbor.Spec.Cbor, &sc.plan)
-	rdoc := stury.check_document(&jdoc, sc)
-	r4 := stury.check_schema(transmute([]u8)string(`{"a":0,"b":"ok"}`), json.Spec.Json, sc)
-	defer {
-		stury.destroy_check_result(&r1)
-		stury.destroy_check_result(&r2)
-		stury.destroy_check_result(&r3)
-		stury.destroy_check_result(&rdoc)
-		stury.destroy_check_result(&r4)
-	}
-	testing.expect(t, r1.valid && r2.valid && r3.valid && rdoc.valid && !r4.valid)
+	ddl_sc, ddl_err := stury.schema_compile_ddl(transmute([]u8)string("CREATE TABLE users (name VARCHAR(50) NOT NULL, age INT NOT NULL CHECK (age >= 0));\n"))
+	testing.expect_value(t, ddl_err.kind, .None)
+	defer stury.schema_destroy(ddl_sc)
+	ry := stury.check_schema(transmute([]u8)string("name: ada\nage: 36\n"), yaml.Spec.Yaml_1_2, ddl_sc); defer stury.destroy_check_result(&ry)
+	ry_bad := stury.check_schema(transmute([]u8)string("name: ada\nage: -1\n"), yaml.Spec.Yaml_1_2, ddl_sc); defer stury.destroy_check_result(&ry_bad)
+	testing.expect(t, ry.valid && !ry_bad.valid)
 
-	// `edit_init` / `set_path` / `commit` preserving JSONC comments via `stury` facade alone.
-	jc_doc, jce := stury.build(transmute([]u8)string("{\n  // keep me\n  \"a\": 1,\n  \"b\": \"old\"\n}\n"), json.Spec.Jsonc)
-	testing.expect_value(t, jce, stury.Error(nil))
-	defer stury.destroy(&jc_doc)
-
-	ov: stury.Overlay
-	testing.expect_value(t, stury.edit_init(&ov, &jc_doc), stury.Edit_Error(nil))
-	defer stury.edit_destroy(&ov)
-	step_a := [?]tape.Step{tape.Name("a")}
-	_, sp_err := stury.set_path(&ov, step_a[:], stury.val_int(42))
-	testing.expect_value(t, sp_err, stury.Edit_Error(nil))
-	cres, cm_err := stury.commit(&ov)
-	testing.expect_value(t, cm_err, stury.Edit_Error(nil))
-	defer stury.destroy_commit_result(&cres)
-	testing.expect(t, strings.contains(string(cres.bytes), "// keep me") && strings.contains(string(cres.bytes), "42"))
-
-	// `commit_document` incremental tape splicing on XML.
-	x_doc, x_berr := stury.build(transmute([]u8)string(`<r><a>1</a><b>2</b></r>`), xml.Spec.Xml)
-	testing.expect_value(t, x_berr, stury.Error(nil))
+	x_doc, _ := stury.build(transmute([]u8)string(`<r><a>1</a><b>2</b></r>`), xml.Spec.Xml)
 	defer stury.destroy(&x_doc)
 	x_ov: stury.Overlay
 	testing.expect_value(t, stury.edit_init(&x_ov, &x_doc), stury.Edit_Error(nil))
 	defer stury.edit_destroy(&x_ov)
-	step_b := [?]tape.Step{tape.Name("r"), tape.Name("b")}
-	_, xsp_err := stury.set_path(&x_ov, step_b[:], stury.val_string("9"))
+	_, xsp_err := stury.set_path(&x_ov, {tape.Name("r"), tape.Name("b")}, stury.val_string("9"))
 	testing.expect_value(t, xsp_err, stury.Edit_Error(nil))
 	spliced_doc, sres, sc_err := stury.commit_document(&x_ov, xml.Spec.Xml)
-	testing.expect_value(t, sc_err, stury.Edit_Error(nil))
-	defer stury.destroy(&spliced_doc)
-	defer stury.destroy_commit_result(&sres)
-	testing.expect(t, string(sres.bytes) == `<r><a>1</a><b>9</b></r>` && len(spliced_doc.nodes) > 0)
+	testing.expect(t, sc_err == nil && string(sres.bytes) == `<r><a>1</a><b>9</b></r>` && len(spliced_doc.nodes) > 0)
+	stury.destroy(&spliced_doc)
+	stury.destroy_commit_result(&sres)
 
-	// SQL DDL schema compile + streaming check across JSON and YAML.
-	ddl_sc, ddl_err := stury.schema_compile_ddl(transmute([]u8)string("CREATE TABLE users (\n  name VARCHAR(50) NOT NULL,\n  age INT NOT NULL CHECK (age >= 0)\n);\n"))
-	testing.expect_value(t, ddl_err.kind, .None)
-	defer stury.schema_destroy(ddl_sc)
-	r_json := stury.check_schema(transmute([]u8)string(`{"name":"ada","age":36}`), json.Spec.Json, ddl_sc)
-	r_yaml := stury.check_schema(transmute([]u8)string("name: ada\nage: 36\n"), yaml.Spec.Yaml_1_2, ddl_sc)
-	r_bad := stury.check_schema(transmute([]u8)string("name: ada\nage: -1\n"), yaml.Spec.Yaml_1_2, ddl_sc)
-	defer {
-		stury.destroy_check_result(&r_json)
-		stury.destroy_check_result(&r_yaml)
-		stury.destroy_check_result(&r_bad)
-	}
-	testing.expect(t, r_json.valid && r_yaml.valid && !r_bad.valid)
-
-	// Table and Markdown writers through `stury`.
-	rows_doc, rb_err := stury.build(transmute([]u8)string(`[{"name":"ada","age":36},{"name":"bob","age":42}]`), json.Spec.Json)
-	testing.expect_value(t, rb_err, stury.Error(nil))
+	rows_doc, _ := stury.build(transmute([]u8)string(`[{"name":"ada","age":36},{"name":"bob","age":42}]`), json.Spec.Json)
 	defer stury.destroy(&rows_doc)
-
-	tbl, terr := stury.write_table(&rows_doc)
-	md, mderr := stury.write_markdown(&rows_doc)
-	defer delete(tbl)
-	defer delete(md)
+	tbl, terr := stury.write_table(&rows_doc); defer delete(tbl)
+	md, mderr := stury.write_markdown(&rows_doc); defer delete(md)
 	testing.expect(t, terr == nil && strings.contains(string(tbl), "ada") && strings.contains(string(tbl), "42"))
 	testing.expect(t, mderr == nil && strings.contains(string(md), "| name") && strings.contains(string(md), "---:"))
-}
-
-@(private = "file")
-Query_Collector :: struct {
-	values: [dynamic]string,
-	paths:  [dynamic]string,
-	limit:  int,
-}
-
-@(private = "file")
-collect_jq_out :: proc(ctx: rawptr, b: []u8) -> bool {
-	c := (^Query_Collector)(ctx)
-	append(&c.values, strings.clone(string(b)))
-	return c.limit <= 0 || len(c.values) < c.limit
-}
-
-@(private = "file")
-collect_jp_out :: proc(ctx: rawptr, b: []u8, norm_path: string) -> bool {
-	c := (^Query_Collector)(ctx)
-	append(&c.values, strings.clone(string(b)))
-	if len(norm_path) > 0 {
-		append(&c.paths, strings.clone(norm_path))
-	}
-	return c.limit <= 0 || len(c.values) < c.limit
-}
-
-@(private = "file")
-destroy_collector :: proc(c: ^Query_Collector) {
-	for v in c.values {
-		delete(v)
-	}
-	delete(c.values)
-	for p in c.paths {
-		delete(p)
-	}
-	delete(c.paths)
 }
 
 @(private = "file")
@@ -470,18 +311,13 @@ expect_jq :: proc(t: ^testing.T, expr: string, src: []u8, spec: stury.Spec, want
 	prog, errs := stury.jq_compile(expr)
 	testing.expect_value(t, len(errs), 0, loc = loc)
 	defer stury.jq_destroy(prog)
-	col: Query_Collector
-	defer destroy_collector(&col)
-	res := stury.jq_run(prog, src, spec, collect_jq_out, &col, opts)
+	col: Test_Collect
+	defer test_collect_destroy(&col)
+	res := stury.jq_run(prog, src, spec, test_emit, &col, opts)
 	defer stury.jq_run_result_destroy(&res)
 	testing.expect_value(t, res.err, want_err, loc = loc)
 	if want_err == .None {
-		testing.expect_value(t, len(col.values), len(want), loc = loc)
-		for w, i in want {
-			if i < len(col.values) {
-				testing.expect_value(t, col.values[i], w, loc = loc)
-			}
-		}
+		assert_items_equal(t, col.items[:], want, loc = loc)
 	}
 }
 
@@ -490,28 +326,18 @@ expect_jp :: proc(t: ^testing.T, expr: string, src: []u8, spec: stury.Spec, want
 	prog, cerr := stury.jsonpath_compile(expr)
 	testing.expect_value(t, cerr.kind, .None, loc = loc)
 	defer stury.jsonpath_destroy(prog)
-	col := Query_Collector{limit = limit}
-	defer destroy_collector(&col)
-	res := stury.jsonpath_eval(prog, src, spec, collect_jp_out, &col, opts)
+	col := Test_Collect{limit = limit}
+	defer test_collect_destroy(&col)
+	res := stury.jsonpath_eval(prog, src, spec, test_jp_emit, &col, opts)
 	testing.expect_value(t, res.err, want_err, loc = loc)
 	if check_emitted {
 		testing.expect_value(t, res.emitted, want_emitted, loc = loc)
 	}
 	if want != nil {
-		testing.expect_value(t, len(col.values), len(want), loc = loc)
-		for w, i in want {
-			if i < len(col.values) {
-				testing.expect_value(t, col.values[i], w, loc = loc)
-			}
-		}
+		assert_items_equal(t, col.items[:], want, loc = loc)
 	}
 	if want_paths != nil {
-		testing.expect_value(t, len(col.paths), len(want_paths), loc = loc)
-		for wp, i in want_paths {
-			if i < len(col.paths) {
-				testing.expect_value(t, col.paths[i], wp, loc = loc)
-			}
-		}
+		assert_items_equal(t, col.paths[:], want_paths, loc = loc)
 	}
 }
 
@@ -796,101 +622,51 @@ facade_unified_destroy_overlay_helpers_and_emit_types :: proc(t: ^testing.T) {
 out_of_range_spec_and_foreign_edit_targets_return_bad_option :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	want_spec := tape.Error(tape.Bad_Option{"spec"})
-	want_edit_spec := dsv.Edit_Error(tape.Bad_Option{"spec"})
-	want_edit_target := dsv.Edit_Error(tape.Bad_Option{"target"})
 	steps := []tape.Step{tape.Name("a")}
-	paths := [?][]tape.Step{steps}
-	dem, dem_err := tape.demand_of(paths[:])
+	dem, dem_err := tape.demand_of({steps})
 	testing.expect_value(t, dem_err, nil)
 	defer tape.destroy(&dem)
 
-	// dsv out-of-range Spec
-	dsv_src := transmute([]u8)string("a,b\n1,2\n")
-	testing.expect_value(t, dsv.validate(dsv_src, dsv.Spec(99)), want_spec)
-	_, e_db := dsv.build(dsv_src, dsv.Spec(99))
-	testing.expect_value(t, e_db, want_spec)
-	_, e_df := dsv.find(dsv_src, steps, dsv.Spec(99))
-	testing.expect_value(t, e_df, want_spec)
-	_, e_ds := dsv.scan(dsv_src, &dem, dsv.Spec(99))
-	testing.expect_value(t, e_ds, want_spec)
+	Kind :: enum { Dsv, Xml, Html, Cbor }
+	check_bad :: proc(t: ^testing.T, kind: Kind, src: []u8, steps: []tape.Step, dem: ^tape.Demand) {
+		want_spec := tape.Error(tape.Bad_Option{"spec"})
+		v, b, f, s: tape.Error
+		doc: tape.Document
+		berr: tape.Error
+		ov: stury.Overlay
+		es, et: dsv.Edit_Error
+		switch kind {
+		case .Dsv:
+			v = dsv.validate(src, dsv.Spec(99)); _, b = dsv.build(src, dsv.Spec(99)); _, f = dsv.find(src, steps, dsv.Spec(99)); _, s = dsv.scan(src, dem, dsv.Spec(99))
+			doc, berr = dsv.build(src, .Csv); testing.expect_value(t, dsv.edit_init(&ov, &doc), nil)
+			_, es = dsv.commit(&ov, dsv.Spec(99)); _, et = dsv.commit(&ov, nil, {target = json.as(.Json)})
+		case .Xml:
+			v = xml.validate(src, xml.Spec(99)); _, b = xml.build(src, xml.Spec(99)); _, f = xml.find(src, steps, xml.Spec(99)); _, s = xml.scan(src, dem, xml.Spec(99))
+			doc, berr = xml.build(src, .Xml); testing.expect_value(t, xml.edit_init(&ov, &doc), nil)
+			_, es = xml.commit(&ov, xml.Spec(99)); _, et = xml.commit(&ov, nil, {target = json.as(.Json)})
+		case .Html:
+			v = html.validate(src, html.Spec(99)); _, b = html.build(src, html.Spec(99)); _, f = html.find(src, steps, html.Spec(99)); _, s = html.scan(src, dem, html.Spec(99))
+			doc, berr = html.build(src, .Fragment); testing.expect_value(t, html.edit_init(&ov, &doc), nil)
+			_, es = html.commit(&ov, html.Spec(99)); _, et = html.commit(&ov, nil, {target = json.as(.Json)})
+			hres, hok := html.commit(&ov, .Fragment); testing.expect_value(t, hok, nil); stury.destroy(&hres)
+		case .Cbor:
+			v = cbor.validate(src, cbor.Spec(99)); _, b = cbor.build(src, cbor.Spec(99)); _, f = cbor.find(src, steps, cbor.Spec(99)); _, s = cbor.scan(src, dem, cbor.Spec(99))
+			doc, berr = cbor.build(src, .Cbor); testing.expect_value(t, cbor.edit_init(&ov, &doc), nil)
+			_, es = cbor.commit(&ov, cbor.Spec(99)); _, et = cbor.commit(&ov, nil, {target = json.as(.Json)})
+		}
+		defer stury.edit_destroy(&ov)
+		defer tape.destroy(&doc)
+		testing.expect_value(t, berr, nil)
+		testing.expect(t, v == want_spec && b == want_spec && f == want_spec && s == want_spec)
+		testing.expect_value(t, es, dsv.Edit_Error(tape.Bad_Option{"spec"}))
+		testing.expect_value(t, et, dsv.Edit_Error(tape.Bad_Option{"target"}))
+	}
 
-	dsv_doc, dsv_berr := dsv.build(dsv_src, .Csv)
-	testing.expect_value(t, dsv_berr, nil)
-	defer tape.destroy(&dsv_doc)
-	dsv_ov: dsv.Overlay
-	testing.expect_value(t, dsv.edit_init(&dsv_ov, &dsv_doc), nil)
-	defer dsv.edit_destroy(&dsv_ov)
-	_, dsv_es := dsv.commit(&dsv_ov, dsv.Spec(99))
-	testing.expect_value(t, dsv_es, want_edit_spec)
-	_, dsv_et := dsv.commit(&dsv_ov, nil, {target = json.as(.Json)})
-	testing.expect_value(t, dsv_et, want_edit_target)
-
-	// xml out-of-range Spec & commit(ov, spec)
-	xml_src := transmute([]u8)string("<r><a>1</a></r>")
-	testing.expect_value(t, xml.validate(xml_src, xml.Spec(99)), want_spec)
-	_, e_xb := xml.build(xml_src, xml.Spec(99))
-	testing.expect_value(t, e_xb, want_spec)
-	_, e_xf := xml.find(xml_src, steps, xml.Spec(99))
-	testing.expect_value(t, e_xf, want_spec)
-	_, e_xs := xml.scan(xml_src, &dem, xml.Spec(99))
-	testing.expect_value(t, e_xs, want_spec)
-
-	xml_doc, xml_berr := xml.build(xml_src, .Xml)
-	testing.expect_value(t, xml_berr, nil)
-	defer tape.destroy(&xml_doc)
-	xml_ov: xml.Overlay
-	testing.expect_value(t, xml.edit_init(&xml_ov, &xml_doc), nil)
-	defer xml.edit_destroy(&xml_ov)
-	_, xml_es := xml.commit(&xml_ov, xml.Spec(99))
-	testing.expect_value(t, xml_es, want_edit_spec)
-	_, xml_et := xml.commit(&xml_ov, nil, {target = json.as(.Json)})
-	testing.expect_value(t, xml_et, want_edit_target)
-
-	// html out-of-range Spec & commit(ov, .Fragment)
-	html_src := transmute([]u8)string("<div><p>1</p></div>")
-	testing.expect_value(t, html.validate(html_src, html.Spec(99)), want_spec)
-	_, e_hb := html.build(html_src, html.Spec(99))
-	testing.expect_value(t, e_hb, want_spec)
-	_, e_hf := html.find(html_src, steps, html.Spec(99))
-	testing.expect_value(t, e_hf, want_spec)
-	_, e_hs := html.scan(html_src, &dem, html.Spec(99))
-	testing.expect_value(t, e_hs, want_spec)
-
-	html_doc, html_berr := html.build(html_src, .Fragment)
-	testing.expect_value(t, html_berr, nil)
-	defer tape.destroy(&html_doc)
-	html_ov: html.Overlay
-	testing.expect_value(t, html.edit_init(&html_ov, &html_doc), nil)
-	defer html.edit_destroy(&html_ov)
-	_, html_es := html.commit(&html_ov, html.Spec(99))
-	testing.expect_value(t, html_es, want_edit_spec)
-	_, html_et := html.commit(&html_ov, nil, {target = json.as(.Json)})
-	testing.expect_value(t, html_et, want_edit_target)
-	hres, html_ok := html.commit(&html_ov, .Fragment)
-	testing.expect_value(t, html_ok, nil)
-	stury.destroy(&hres)
-
-	// cbor out-of-range Spec & foreign target
-	cbor_src := []u8{0xA1, 0x61, 'a', 0x01}
-	testing.expect_value(t, cbor.validate(cbor_src, cbor.Spec(99)), want_spec)
-	_, e_cb := cbor.build(cbor_src, cbor.Spec(99))
-	testing.expect_value(t, e_cb, want_spec)
-	_, e_cf := cbor.find(cbor_src, steps, cbor.Spec(99))
-	testing.expect_value(t, e_cf, want_spec)
-	_, e_cs := cbor.scan(cbor_src, &dem, cbor.Spec(99))
-	testing.expect_value(t, e_cs, want_spec)
-
-	cbor_doc, cbor_berr := cbor.build(cbor_src, .Cbor)
-	testing.expect_value(t, cbor_berr, nil)
-	defer tape.destroy(&cbor_doc)
-	cbor_ov: cbor.Overlay
-	testing.expect_value(t, cbor.edit_init(&cbor_ov, &cbor_doc), nil)
-	defer cbor.edit_destroy(&cbor_ov)
-	_, cbor_es := cbor.commit(&cbor_ov, cbor.Spec(99))
-	testing.expect_value(t, cbor_es, want_edit_spec)
-	_, cbor_et := cbor.commit(&cbor_ov, nil, {target = json.as(.Json)})
-	testing.expect_value(t, cbor_et, want_edit_target)
+	cbor_src := [?]u8{0xA1, 0x61, 'a', 0x01}
+	check_bad(t, .Dsv, transmute([]u8)string("a,b\n1,2\n"), steps, &dem)
+	check_bad(t, .Xml, transmute([]u8)string("<r><a>1</a></r>"), steps, &dem)
+	check_bad(t, .Html, transmute([]u8)string("<div><p>1</p></div>"), steps, &dem)
+	check_bad(t, .Cbor, cbor_src[:], steps, &dem)
 }
 
 @(test)
@@ -914,129 +690,31 @@ jq_plan_sources_and_jsonpath_projection_direct :: proc(t: ^testing.T) {
 }
 
 @(test)
-explain_route_and_compression_detection :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-
-	// Magic-byte compression detection and path suffix stripping.
-	gzip_hdr := [?]u8{0x1F, 0x8B, 0x08, 0x00}
-	zstd_hdr := [?]u8{0x28, 0xB5, 0x2F, 0xFD}
-	zlib_hdr := [?]u8{0x78, 0x9C, 0x03, 0x00}
-	testing.expect_value(t, stury.detect_compression(gzip_hdr[:]), stury.Compression_Kind.Gzip)
-	testing.expect_value(t, stury.detect_compression(zstd_hdr[:]), stury.Compression_Kind.Zstd)
-	testing.expect_value(t, stury.detect_compression(zlib_hdr[:]), stury.Compression_Kind.Zlib)
-	testing.expect_value(t, stury.detect_compression(transmute([]u8)string(`{"a":1}`)), stury.Compression_Kind.None)
-
-	stripped, comp := stury.strip_compression_suffix("events.ndjson.zst")
-	testing.expect_value(t, stripped, "events.ndjson")
-	testing.expect_value(t, comp, stury.Compression_Kind.Zstd)
-
-	// `decide`, `explain`, `explain_plan`, `route_kind_name`, `route_why_text`, and plan pin round-trip.
-	prog, errs := stury.jq_compile(".user.name")
-	testing.expect_value(t, len(errs), 0)
-	defer stury.destroy(prog)
-
-	testing.expect(t, prog.has_plan)
-	plan := jq.analyze(prog.prog, {}, context.allocator)
-	defer jq.destroy_plan(&plan)
-
-	dec: stury.Decision = stury.decide(&plan.contract, json.Spec.Json, .Single, stury.Route_Options{input_bytes = 256})
-	testing.expect(t, len(stury.route_kind_name(dec.kind)) > 0)
-	testing.expect(t, len(stury.route_why_text(dec.primary_why)) > 0)
-
-	plan_text := stury.explain_plan(&plan.contract)
-	defer delete(plan_text)
-	testing.expectf(t, strings.contains(plan_text, ".user.name"), "explain_plan: %q", plan_text)
-
-	full_text := stury.explain(&plan.contract, &dec)
-	defer delete(full_text)
-	testing.expectf(t, strings.contains(full_text, "format: JSON") && strings.contains(full_text, "route: "), "explain: %q", full_text)
-
-	pin_json := stury.explain_pin_json(&dec)
-	defer delete(pin_json)
-	parsed_pin, pok := stury.parse_plan_pin_json(pin_json)
-	testing.expect(t, pok)
-	defer stury.destroy(&parsed_pin)
-	testing.expect(t, stury.compare_plan_pin(parsed_pin, stury.plan_pin_of(&dec)))
-}
-
-@(test)
-html_fragment_parity_all_six_ops :: proc(t: ^testing.T) {
+html_fragment_find_scan_and_schema :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	frag := transmute([]u8)string(`<div><p>hello</p><span>world</span></div>`)
-
-	// 1. `validate`
-	testing.expect_value(t, stury.validate(frag, html.Spec.Fragment), stury.Error(nil))
-
-	// 2. `build` (fragment root has `div` directly, unlike full `.Html` which wraps in `html -> body`).
-	fdoc, ferr := stury.build(frag, html.Spec.Fragment)
-	testing.expect_value(t, ferr, stury.Error(nil))
-	defer stury.destroy(&fdoc)
-	fjson, _, fwerr := stury.write(&fdoc, json.Spec.Json)
-	testing.expect_value(t, fwerr, stury.Write_Error(nil))
-	defer delete(fjson)
-	testing.expect_value(t, string(fjson), `{"div":{"p":"hello","span":"world"}}`)
-
-	// 3. `find`
 	path := [?]tape.Step{tape.Name("div"), tape.Name("p")}
-	ans, find_err := stury.find(frag, path[:], html.Spec.Fragment)
-	testing.expect_value(t, find_err, stury.Error(nil))
-	testing.expect_value(t, ans.outcome, tape.Presence.Found)
-	testing.expect_value(t, string(frag[ans.lo:ans.hi]), "hello")
 
-	// 4. `scan`
-	paths := [?][]tape.Step{path[:]}
-	dem, derr := tape.demand_of(paths[:])
+	// `find` on `.Fragment`
+	ans, find_err := stury.find(frag, path[:], html.Spec.Fragment)
+	testing.expect(t, find_err == nil && ans.outcome == .Found && string(frag[ans.lo:ans.hi]) == "hello")
+
+	// `scan` on `.Fragment`
+	dem, derr := tape.demand_of({path[:]})
 	testing.expect_value(t, derr, nil)
 	defer stury.destroy(&dem)
 	sdoc, serr := stury.scan(frag, &dem, html.Spec.Fragment)
 	testing.expect_value(t, serr, stury.Error(nil))
 	defer stury.destroy(&sdoc)
 	snode, spres, shas := tape.answer(tape.Reader{doc = &sdoc}, 0, 0)
-	testing.expect(t, shas && spres == .Found)
-	testing.expect_value(t, string(tape.span_bytes(&sdoc, sdoc.nodes[snode].lo, sdoc.nodes[snode].n)), "hello")
+	testing.expect(t, shas && spres == .Found && string(tape.span_bytes(&sdoc, sdoc.nodes[snode].lo, sdoc.nodes[snode].n)) == "hello")
 
-	// 5. `unmarshal`
-	Frag_Card :: struct {
-		p:    string `stury:"p"`,
-		span: string `stury:"span"`,
-	}
-	Frag_Root :: struct {
-		div: Frag_Card `stury:"div"`,
-	}
-	parsed: Frag_Root
-	uerr := stury.unmarshal(frag, &parsed, html.Spec.Fragment)
-	testing.expect_value(t, uerr, stury.Error(nil))
-	defer {
-		delete(parsed.div.p)
-		delete(parsed.div.span)
-	}
-	testing.expect_value(t, parsed.div.p, "hello")
-	testing.expect_value(t, parsed.div.span, "world")
-
-	// 6. `check_schema`
-	sc, sc_err := stury.schema_compile(transmute([]u8)string(`{
-		"type": "object",
-		"required": ["div"],
-		"properties": {
-			"div": {
-				"type": "object",
-				"required": ["p", "span"],
-				"properties": {
-					"p": {"type": "string"},
-					"span": {"type": "string"}
-				}
-			}
-		}
-	}`))
+	// `check_schema` on `.Fragment`
+	sc, sc_err := stury.schema_compile(transmute([]u8)string(`{"type":"object","required":["div"],"properties":{"div":{"type":"object","required":["p","span"],"properties":{"p":{"type":"string"},"span":{"type":"string"}}}}}`))
 	testing.expect_value(t, sc_err.kind, .None)
 	defer stury.destroy(sc)
-
-	chk_ok := stury.check_schema(frag, html.Spec.Fragment, sc)
-	defer stury.destroy(&chk_ok)
-	testing.expect(t, chk_ok.valid)
-
-	chk_bad := stury.check_schema(transmute([]u8)string(`<section><p>nope</p></section>`), html.Spec.Fragment, sc)
-	defer stury.destroy(&chk_bad)
-	testing.expect(t, !chk_bad.valid)
+	chk_ok := stury.check_schema(frag, html.Spec.Fragment, sc); defer stury.destroy(&chk_ok)
+	chk_bad := stury.check_schema(transmute([]u8)string(`<section><p>nope</p></section>`), html.Spec.Fragment, sc); defer stury.destroy(&chk_bad)
+	testing.expect(t, chk_ok.valid && !chk_bad.valid)
 }

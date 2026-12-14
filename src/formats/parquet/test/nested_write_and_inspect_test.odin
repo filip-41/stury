@@ -242,9 +242,9 @@ parquet_write_dictionary_all_types_and_plain_fallback :: proc(t: ^testing.T) {
 		strings.write_string(&sb, `,"rate":`)
 		strings.write_string(&sb, rates[i % 3])
 		strings.write_string(&sb, `,"uniq_str":"row_`)
-		append_test_int(&sb, i)
+		append_int(&sb, i)
 		strings.write_string(&sb, `","uniq_id":`)
-		append_test_int(&sb, i + 1000)
+		append_int(&sb, i + 1000)
 		strings.write_byte(&sb, '}')
 	}
 	strings.write_byte(&sb, ']')
@@ -293,16 +293,16 @@ parquet_write_delta_binary_packed_roundtrip :: proc(t: ^testing.T) {
 	for i in 0 ..< 300 {
 		if i > 0 { strings.write_byte(&sb, ',') }
 		strings.write_string(&sb, `{"seq":`)
-		append_test_int(&sb, 1_700_000_000 + i * 7)
+		append_int(&sb, 1_700_000_000 + i * 7)
 		strings.write_string(&sb, `,"osc":`)
 		if i % 11 == 0 {
 			strings.write_string(&sb, "null")
 		} else {
 			v := (i * 13) if (i % 2 == 0) else -(i * 5)
-			append_test_int(&sb, v)
+			append_int(&sb, v)
 		}
 		strings.write_string(&sb, `,"i32":`)
-		append_test_int(&sb, i - 150)
+		append_int(&sb, i - 150)
 		strings.write_byte(&sb, '}')
 	}
 	strings.write_byte(&sb, ']')
@@ -497,7 +497,11 @@ parquet_inspect_footer_only_and_kv_metadata :: proc(t: ^testing.T) {
 	testing.expect_value(t, info.row_groups[1].columns[0].min_value, "30")
 
 	// 2. Verify `key_value_metadata` decoding on a Parquet file with footer KV pairs.
-	kv_pq := make_parquet_with_kv_metadata()
+	kv_schema := [2]parquet.Schema_Element{
+		{name = "schema", num_children = 1, has_children = true},
+		{name = "x", has_type = true, phys_type = .Int64, repetition = .Required},
+	}
+	kv_pq := assemble_multi_rg_parquet_file(kv_schema[:], nil, context.allocator, {{"ARROW:schema", "dummy_b64"}, {"author", "stury"}}, "stury-test")
 	defer delete(kv_pq)
 	kv_info, kverr := parquet.inspect(kv_pq)
 	testing.expect_value(t, kverr, nil)
@@ -511,139 +515,6 @@ parquet_inspect_footer_only_and_kv_metadata :: proc(t: ^testing.T) {
 	// 3. Invalid input returns fault cleanly.
 	_, bad_err := parquet.inspect(transmute([]u8)string("NOT_PARQUET"))
 	testing.expect(t, bad_err != nil)
-}
-
-@(private = "file")
-kv_uvarint :: proc(buf: ^[dynamic]u8, v: u64) {
-	u := v
-	for {
-		b := u8(u & 0x7F)
-		u >>= 7
-		if u != 0 {
-			append(buf, b | 0x80)
-		} else {
-			append(buf, b)
-			return
-		}
-	}
-}
-
-@(private = "file")
-kv_fh :: proc(buf: ^[dynamic]u8, last: ^i16, fid: i16, ft: u8) {
-	d := fid - last^
-	if d > 0 && d <= 15 {
-		append(buf, (u8(d) << 4) | (ft & 0x0F))
-	} else {
-		append(buf, ft & 0x0F)
-		kv_uvarint(buf, u64(u32(i32(fid) << 1) ~ u32(i32(fid) >> 31)))
-	}
-	last^ = fid
-}
-
-@(private = "file")
-kv_i32 :: proc(buf: ^[dynamic]u8, last: ^i16, fid: i16, v: i32) {
-	kv_fh(buf, last, fid, 5)
-	kv_uvarint(buf, u64(u32(v << 1) ~ u32(v >> 31)))
-}
-
-@(private = "file")
-kv_i64 :: proc(buf: ^[dynamic]u8, last: ^i16, fid: i16, v: i64) {
-	kv_fh(buf, last, fid, 6)
-	kv_uvarint(buf, u64(v << 1) ~ u64(v >> 63))
-}
-
-@(private = "file")
-kv_fstr :: proc(buf: ^[dynamic]u8, last: ^i16, fid: i16, s: string) {
-	kv_fh(buf, last, fid, 8)
-	kv_uvarint(buf, u64(len(s)))
-	append(buf, ..transmute([]u8)s)
-}
-
-@(private = "file")
-make_parquet_with_kv_metadata :: proc() -> []u8 {
-	file := make([dynamic]u8)
-	append(&file, 'P', 'A', 'R', '1')
-
-	fmd := make([dynamic]u8)
-	defer delete(fmd)
-	last := i16(0)
-	kv_i32(&fmd, &last, 1, 2) // version = 2
-	// 2: schema [root, leaf]
-	kv_fh(&fmd, &last, 2, 9)
-	append(&fmd, (2 << 4) | 12)
-	rl := i16(0)
-	kv_fstr(&fmd, &rl, 4, "schema")
-	kv_i32(&fmd, &rl, 5, 1)
-	append(&fmd, 0)
-	ll := i16(0)
-	kv_i32(&fmd, &ll, 1, 2) // INT64
-	kv_i32(&fmd, &ll, 3, 0) // REQUIRED
-	kv_fstr(&fmd, &ll, 4, "x")
-	append(&fmd, 0)
-	// 3: num_rows = 0
-	kv_i64(&fmd, &last, 3, 0)
-	// 4: row_groups = []
-	kv_fh(&fmd, &last, 4, 9)
-	append(&fmd, 12)
-	// 5: key_value_metadata
-	kv_fh(&fmd, &last, 5, 9)
-	append(&fmd, (2 << 4) | 12)
-	k1 := i16(0)
-	kv_fstr(&fmd, &k1, 1, "ARROW:schema")
-	kv_fstr(&fmd, &k1, 2, "dummy_b64")
-	append(&fmd, 0)
-	k2 := i16(0)
-	kv_fstr(&fmd, &k2, 1, "author")
-	kv_fstr(&fmd, &k2, 2, "stury")
-	append(&fmd, 0)
-	// 6: created_by
-	kv_fstr(&fmd, &last, 6, "stury-test")
-	append(&fmd, 0)
-
-	append(&file, ..fmd[:])
-	flen: [4]u8
-	intrinsics.unaligned_store((^u32le)(&flen[0]), u32le(u32(len(fmd))))
-	append(&file, ..flen[:])
-	append(&file, 'P', 'A', 'R', '1')
-	return file[:]
-}
-
-@(private = "file")
-append_test_int :: proc(sb: ^strings.Builder, v: int) {
-	if v < 0 {
-		strings.write_byte(sb, '-')
-		append_test_int(sb, -v)
-		return
-	}
-	digits: [20]u8
-	k := len(digits)
-	x := v
-	for {
-		k -= 1
-		digits[k] = u8('0' + x % 10)
-		x /= 10
-		if x == 0 { break }
-	}
-	strings.write_bytes(sb, digits[k:])
-}
-
-@(private = "file")
-kv_fbytes :: proc(buf: ^[dynamic]u8, last: ^i16, fid: i16, b: []u8) {
-	kv_fh(buf, last, fid, 8)
-	kv_uvarint(buf, u64(len(b)))
-	append(buf, ..b)
-}
-
-@(private = "file")
-wrap_thrift_footer :: proc(fmd: []u8) -> []u8 {
-	file := make([dynamic]u8, 0, len(fmd) + 12)
-	append(&file, 'P', 'A', 'R', '1')
-	append(&file, ..fmd)
-	flen: [4]u8
-	intrinsics.unaligned_store((^u32le)(&flen[0]), u32le(u32(len(fmd))))
-	append(&file, ..flen[:])
-	append(&file, 'P', 'A', 'R', '1')
-	return file[:]
 }
 
 @(test)
@@ -730,9 +601,9 @@ parquet_write_nested_schema_and_bounds_regressions :: proc(t: ^testing.T) {
 		if i < 23 { strings.write_byte(&wide_sb, ',') }
 		strings.write_string(&wide_sb, `"k`)
 		if i < 10 { strings.write_byte(&wide_sb, '0') }
-		append_test_int(&wide_sb, i)
+		append_int(&wide_sb, i)
 		strings.write_string(&wide_sb, `":`)
-		append_test_int(&wide_sb, i)
+		append_int(&wide_sb, i)
 	}
 	strings.write_string(&wide_sb, `}}]`)
 	wide_doc, wjerr := json.build(transmute([]u8)strings.to_string(wide_sb))
@@ -824,15 +695,15 @@ parquet_inspect_security_and_stats_regressions :: proc(t: ^testing.T) {
 		fmd := make([dynamic]u8)
 		defer delete(fmd)
 		last := i16(0)
-		kv_i32(&fmd, &last, 1, 2)
-		kv_fh(&fmd, &last, 2, 9)
+		tw_i32(&fmd, &last, 1, 2)
+		tw_fh(&fmd, &last, 2, 9)
 		append(&fmd, (2 << 4) | 12)
-		rl := i16(0); kv_fstr(&fmd, &rl, 4, "schema"); kv_i32(&fmd, &rl, 5, 1); append(&fmd, 0)
-		ll := i16(0); kv_i32(&fmd, &ll, 1, 2); kv_i32(&fmd, &ll, 3, 0); kv_fstr(&fmd, &ll, 4, "x"); append(&fmd, 0)
-		kv_i64(&fmd, &last, 3, 0)
-		kv_fh(&fmd, &last, 4, 9); append(&fmd, 12)
-		kv_fh(&fmd, &last, 5, 9); append(&fmd, (1 << 4) | 12)
-		k1 := i16(0); kv_fstr(&fmd, &k1, 2, "val_without_key"); append(&fmd, 0)
+		rl := i16(0); tw_fstr(&fmd, &rl, 4, "schema"); tw_i32(&fmd, &rl, 5, 1); append(&fmd, 0)
+		ll := i16(0); tw_i32(&fmd, &ll, 1, 2); tw_i32(&fmd, &ll, 3, 0); tw_fstr(&fmd, &ll, 4, "x"); append(&fmd, 0)
+		tw_i64(&fmd, &last, 3, 0)
+		tw_fh(&fmd, &last, 4, 9); append(&fmd, 12)
+		tw_fh(&fmd, &last, 5, 9); append(&fmd, (1 << 4) | 12)
+		k1 := i16(0); tw_fstr(&fmd, &k1, 2, "val_without_key"); append(&fmd, 0)
 		append(&fmd, 0)
 		bad_kv := wrap_thrift_footer(fmd[:])
 		defer delete(bad_kv)
@@ -843,78 +714,25 @@ parquet_inspect_security_and_stats_regressions :: proc(t: ^testing.T) {
 	// 4. Multi-RG partial `null_count` and partial `min`/`max` do not fabricate file-level summaries,
 	//    and single-RG legacy `min`/`max` on unsafe `DOUBLE` is suppressed.
 	{
-		fmd := make([dynamic]u8)
-		defer delete(fmd)
-		last := i16(0)
-		kv_i32(&fmd, &last, 1, 2)
-		// schema: root -> [x: OPT INT64, y: OPT DOUBLE]
-		kv_fh(&fmd, &last, 2, 9); append(&fmd, (3 << 4) | 12)
-		rl := i16(0); kv_fstr(&fmd, &rl, 4, "schema"); kv_i32(&fmd, &rl, 5, 2); append(&fmd, 0)
-		l0 := i16(0); kv_i32(&fmd, &l0, 1, 2); kv_i32(&fmd, &l0, 3, 1); kv_fstr(&fmd, &l0, 4, "x"); append(&fmd, 0)
-		l1 := i16(0); kv_i32(&fmd, &l1, 1, 5); kv_i32(&fmd, &l1, 3, 1); kv_fstr(&fmd, &l1, 4, "y"); append(&fmd, 0)
-		kv_i64(&fmd, &last, 3, 4) // 4 rows total across 2 RGs
-		// row_groups: 2 RGs
-		kv_fh(&fmd, &last, 4, 9); append(&fmd, (2 << 4) | 12)
-		// RG0: x has stats (null_count=1, min=10, max=20); y has legacy min/max (fields 1/2)
-		rg0 := i16(0)
-		kv_fh(&fmd, &rg0, 1, 9); append(&fmd, (2 << 4) | 12)
-		// RG0 col 0 (x)
-		c0 := i16(0); kv_fh(&fmd, &c0, 3, 12)
-		m0 := i16(0)
-		kv_i32(&fmd, &m0, 1, 2)
-		kv_fh(&fmd, &m0, 2, 9); append(&fmd, (1 << 4) | 5); kv_uvarint(&fmd, 0)
-		kv_i32(&fmd, &m0, 4, 0)
-		kv_i64(&fmd, &m0, 5, 2)
-		kv_i64(&fmd, &m0, 6, 16)
-		kv_i64(&fmd, &m0, 7, 16)
-		kv_fh(&fmd, &m0, 12, 12)
-		s0 := i16(0)
-		kv_i64(&fmd, &s0, 3, 1)
-		b20, b10: [8]u8
+		sch := [3]parquet.Schema_Element{
+			{name = "schema", num_children = 2, has_children = true},
+			{name = "x", has_type = true, phys_type = .Int64, repetition = .Optional},
+			{name = "y", has_type = true, phys_type = .Double, repetition = .Optional},
+		}
+		b20, b10, dmax, dmin: [8]u8
 		intrinsics.unaligned_store((^i64le)(&b20[0]), 20)
 		intrinsics.unaligned_store((^i64le)(&b10[0]), 10)
-		kv_fbytes(&fmd, &s0, 5, b20[:])
-		kv_fbytes(&fmd, &s0, 6, b10[:])
-		append(&fmd, 0) // end stats
-		append(&fmd, 0) // end meta
-		append(&fmd, 0) // end chunk 0
-		// RG0 col 1 (y: legacy min/max)
-		c1 := i16(0); kv_fh(&fmd, &c1, 3, 12)
-		m1 := i16(0)
-		kv_i32(&fmd, &m1, 1, 5)
-		kv_i32(&fmd, &m1, 4, 0)
-		kv_i64(&fmd, &m1, 5, 2)
-		kv_i64(&fmd, &m1, 6, 16)
-		kv_i64(&fmd, &m1, 7, 16)
-		kv_fh(&fmd, &m1, 12, 12)
-		s1 := i16(0)
-		dmax, dmin: [8]u8
 		intrinsics.unaligned_store((^u64le)(&dmax[0]), u64le(transmute(u64)f64(5.0)))
 		intrinsics.unaligned_store((^u64le)(&dmin[0]), u64le(transmute(u64)f64(1.0)))
-		kv_fbytes(&fmd, &s1, 1, dmax[:]) // legacy max
-		kv_fbytes(&fmd, &s1, 2, dmin[:]) // legacy min
-		kv_i64(&fmd, &s1, 3, 0)
-		append(&fmd, 0); append(&fmd, 0); append(&fmd, 0)
-		kv_i64(&fmd, &rg0, 2, 32)
-		kv_i64(&fmd, &rg0, 3, 2)
-		append(&fmd, 0) // end RG0
-
-		// RG1: x has NO statistics at all (2 non-null/unknown values); y is all-null
-		rg1 := i16(0)
-		kv_fh(&fmd, &rg1, 1, 9); append(&fmd, (2 << 4) | 12)
-		c2 := i16(0); kv_fh(&fmd, &c2, 3, 12)
-		m2 := i16(0); kv_i32(&fmd, &m2, 1, 2); kv_i32(&fmd, &m2, 4, 0); kv_i64(&fmd, &m2, 5, 2); kv_i64(&fmd, &m2, 6, 16); kv_i64(&fmd, &m2, 7, 16)
-		append(&fmd, 0); append(&fmd, 0)
-		c3 := i16(0); kv_fh(&fmd, &c3, 3, 12)
-		m3 := i16(0); kv_i32(&fmd, &m3, 1, 5); kv_i32(&fmd, &m3, 4, 0); kv_i64(&fmd, &m3, 5, 2); kv_i64(&fmd, &m3, 6, 16); kv_i64(&fmd, &m3, 7, 16)
-		kv_fh(&fmd, &m3, 12, 12); s3 := i16(0); kv_i64(&fmd, &s3, 3, 2); append(&fmd, 0)
-		append(&fmd, 0); append(&fmd, 0)
-		kv_i64(&fmd, &rg1, 2, 32)
-		kv_i64(&fmd, &rg1, 3, 2)
-		append(&fmd, 0) // end RG1
-		append(&fmd, 0) // end FileMetaData
-
-		pq_mix := wrap_thrift_footer(fmd[:])
+		rg0 := [2]Raw_Column_Spec{
+			{elem = sch[1], path = {"x"}, num_values = 2, stats = {present = true, null_count = 1, min_bytes = b10[:], max_bytes = b20[:]}},
+			{elem = sch[2], path = {"y"}, num_values = 2, stats = {present = true, null_count = 0, min_bytes = dmin[:], max_bytes = dmax[:], legacy = true}},
+		}
+		rg1 := [2]Raw_Column_Spec{
+			{elem = sch[1], path = {"x"}, num_values = 2},
+			{elem = sch[2], path = {"y"}, num_values = 2, stats = {present = true, null_count = 2}},
+		}
+		pq_mix := assemble_multi_rg_parquet_file(sch[:], {{num_rows = 2, chunks = rg0[:]}, {num_rows = 2, chunks = rg1[:]}})
 		defer delete(pq_mix)
 		minfo, mierr := parquet.inspect(pq_mix)
 		testing.expect_value(t, mierr, nil)
@@ -930,24 +748,11 @@ parquet_inspect_security_and_stats_regressions :: proc(t: ^testing.T) {
 
 	// 5. Negative `null_count` rejected in footer decoding.
 	{
-		fmd := make([dynamic]u8)
-		defer delete(fmd)
-		last := i16(0)
-		kv_i32(&fmd, &last, 1, 2)
-		kv_fh(&fmd, &last, 2, 9); append(&fmd, (2 << 4) | 12)
-		rl := i16(0); kv_fstr(&fmd, &rl, 4, "schema"); kv_i32(&fmd, &rl, 5, 1); append(&fmd, 0)
-		l0 := i16(0); kv_i32(&fmd, &l0, 1, 2); kv_i32(&fmd, &l0, 3, 1); kv_fstr(&fmd, &l0, 4, "x"); append(&fmd, 0)
-		kv_i64(&fmd, &last, 3, 1)
-		kv_fh(&fmd, &last, 4, 9); append(&fmd, (1 << 4) | 12)
-		rg := i16(0)
-		kv_fh(&fmd, &rg, 1, 9); append(&fmd, (1 << 4) | 12)
-		cc := i16(0); kv_fh(&fmd, &cc, 3, 12)
-		cm := i16(0); kv_i32(&fmd, &cm, 1, 2); kv_i32(&fmd, &cm, 4, 0); kv_i64(&fmd, &cm, 5, 1); kv_i64(&fmd, &cm, 6, 8); kv_i64(&fmd, &cm, 7, 8)
-		kv_fh(&fmd, &cm, 12, 12); st := i16(0); kv_i64(&fmd, &st, 3, -5); append(&fmd, 0)
-		append(&fmd, 0); append(&fmd, 0)
-		kv_i64(&fmd, &rg, 2, 8); kv_i64(&fmd, &rg, 3, 1); append(&fmd, 0)
-		append(&fmd, 0)
-		bad_neg := wrap_thrift_footer(fmd[:])
+		sch := [2]parquet.Schema_Element{
+			{name = "schema", num_children = 1, has_children = true},
+			{name = "x", has_type = true, phys_type = .Int64, repetition = .Optional},
+		}
+		bad_neg := assemble_parquet_file(sch[:], 1, {{elem = sch[1], path = {"x"}, num_values = 1, stats = {present = true, null_count = -5}}})
 		defer delete(bad_neg)
 		_, nerr := parquet.inspect(bad_neg)
 		testing.expect(t, nerr != nil)
@@ -1024,44 +829,18 @@ parquet_nested_depth_and_row_group_stat_filters :: proc(t: ^testing.T) {
 
 	// 3. Per-row-group column chunk statistics reject NaN float bounds and wrong-length FLBA bounds, matching file-level columns.
 	{
-		fmd := make([dynamic]u8)
-		defer delete(fmd)
-		last := i16(0)
-		kv_i32(&fmd, &last, 1, 2) // version = 2
-		// schema: root + Double `f` + Fixed_Len_Byte_Array(4) `b`
-		kv_fh(&fmd, &last, 2, 9); append(&fmd, (3 << 4) | 12)
-		rl := i16(0); kv_fstr(&fmd, &rl, 4, "schema"); kv_i32(&fmd, &rl, 5, 2); append(&fmd, 0)
-		l0 := i16(0); kv_i32(&fmd, &l0, 1, 5); kv_i32(&fmd, &l0, 3, 1); kv_fstr(&fmd, &l0, 4, "f"); append(&fmd, 0) // DOUBLE (5)
-		l1 := i16(0); kv_i32(&fmd, &l1, 1, 7); kv_i32(&fmd, &l1, 2, 4); kv_i32(&fmd, &l1, 3, 1); kv_fstr(&fmd, &l1, 4, "b"); append(&fmd, 0) // FLBA (7), type_length = 4
-		kv_i64(&fmd, &last, 3, 1) // num_rows = 1
-		kv_fh(&fmd, &last, 4, 9); append(&fmd, (1 << 4) | 12) // 1 RowGroup
-		rg := i16(0)
-		kv_fh(&fmd, &rg, 1, 9); append(&fmd, (2 << 4) | 12) // 2 ColumnChunks
-		// Chunk 0: Double with NaN min_value & max_value (fields 5 & 6)
-		c0 := i16(0); kv_fh(&fmd, &c0, 3, 12)
-		m0 := i16(0); kv_i32(&fmd, &m0, 1, 5); kv_i32(&fmd, &m0, 4, 0); kv_i64(&fmd, &m0, 5, 1); kv_i64(&fmd, &m0, 6, 8); kv_i64(&fmd, &m0, 7, 8)
-		kv_fh(&fmd, &m0, 12, 12)
-		s0 := i16(0)
-		kv_i64(&fmd, &s0, 3, 0)
+		sch := [3]parquet.Schema_Element{
+			{name = "schema", num_children = 2, has_children = true},
+			{name = "f", has_type = true, phys_type = .Double, repetition = .Optional},
+			{name = "b", has_type = true, phys_type = .Fixed_Len_Byte_Array, type_length = 4, repetition = .Optional},
+		}
 		nan_b: [8]u8
 		intrinsics.unaligned_store((^u64le)(&nan_b[0]), u64le(0x7ff8_0000_0000_0000))
-		kv_fbytes(&fmd, &s0, 5, nan_b[:])
-		kv_fbytes(&fmd, &s0, 6, nan_b[:])
-		append(&fmd, 0); append(&fmd, 0); append(&fmd, 0)
-		// Chunk 1: FLBA(4) with wrong-length 2-byte min_value & max_value
-		c1 := i16(0); kv_fh(&fmd, &c1, 3, 12)
-		m1 := i16(0); kv_i32(&fmd, &m1, 1, 7); kv_i32(&fmd, &m1, 4, 0); kv_i64(&fmd, &m1, 5, 1); kv_i64(&fmd, &m1, 6, 4); kv_i64(&fmd, &m1, 7, 4)
-		kv_fh(&fmd, &m1, 12, 12)
-		s1 := i16(0)
-		kv_i64(&fmd, &s1, 3, 0)
 		short_b := [2]u8{0xAA, 0xBB}
-		kv_fbytes(&fmd, &s1, 5, short_b[:])
-		kv_fbytes(&fmd, &s1, 6, short_b[:])
-		append(&fmd, 0); append(&fmd, 0); append(&fmd, 0)
-		kv_i64(&fmd, &rg, 2, 12); kv_i64(&fmd, &rg, 3, 1); append(&fmd, 0)
-		append(&fmd, 0)
-
-		pq_bad_stats := wrap_thrift_footer(fmd[:])
+		pq_bad_stats := assemble_parquet_file(sch[:], 1, {
+			{elem = sch[1], path = {"f"}, num_values = 1, stats = {present = true, min_bytes = nan_b[:], max_bytes = nan_b[:]}},
+			{elem = sch[2], path = {"b"}, num_values = 1, stats = {present = true, min_bytes = short_b[:], max_bytes = short_b[:]}},
+		})
 		defer delete(pq_bad_stats)
 		sinfo, sierr := parquet.inspect(pq_bad_stats)
 		testing.expect_value(t, sierr, nil)

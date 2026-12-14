@@ -1205,12 +1205,12 @@ diff_position_facts_nan_and_reordered_attrs :: proc(t: ^testing.T) {
 		p_nil, ep_nil := diff.diff_to_patch(&ea.doc, &eb.doc, {}, mem.nil_allocator())
 		testing.expect(t, ep_nil == .Out_Of_Memory && p_nil.arena == nil)
 
-		// `Short_Alloc` returning `(nil, nil)` on allocation 0 fails cleanly with zero leaks.
+		// `Short_Resize_Alloc` returning `(nil, nil)` on allocation 0 fails cleanly with zero leaks.
 		track: mem.Tracking_Allocator
 		mem.tracking_allocator_init(&track, alloc)
 		defer mem.tracking_allocator_destroy(&track)
-		sa := Short_Alloc{backing = mem.tracking_allocator(&track), short_at = 0}
-		r_sh, e_sh := diff.diff_documents(&ea.doc, &eb.doc, {}, short_allocator(&sa))
+		sa := util.Short_Resize_Alloc{backing = mem.tracking_allocator(&track), short_at = 0, mode = .Nil_Slice}
+		r_sh, e_sh := diff.diff_documents(&ea.doc, &eb.doc, {}, util.short_resize_allocator(&sa))
 		testing.expect(t, e_sh == .Out_Of_Memory && r_sh.arena == nil)
 		testing.expect_value(t, len(track.allocation_map), 0)
 		testing.expect_value(t, len(track.bad_free_array), 0)

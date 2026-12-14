@@ -6,6 +6,7 @@ import "core:os"
 import "core:strconv"
 import "core:strings"
 
+@(private)
 write_version :: proc(w: io.Writer) -> bool {
 	_, err := io.write_string(w, VERSION_LINE)
 	return err == .None
@@ -191,7 +192,7 @@ root_flag_group :: proc "contextless" (f: Comp_Flag) -> Root_Help_Group {
 	     "glob", "files-from", "no-ignore",
 	     "xml-arrays", "with-attrs", "xinclude", "xinclude-base",
 	     "yaml-schema", "delimiter", "comment", "no-header",
-	     "sheet", "all-sheets", "header-row", "skip-hidden-sheets", "skip-hidden-rows", "skip-hidden-cols", "infer":
+	     "sheet", "defined-name", "all-sheets", "header-row", "skip-hidden-sheets", "skip-hidden-rows", "skip-hidden-cols", "fill-merged", "infer":
 		return .Input
 	case "encoding-lossy", "non-finite", "unread-entities", "ragged", "lazy-quotes":
 		return .Tolerances
@@ -199,7 +200,7 @@ root_flag_group :: proc "contextless" (f: Comp_Flag) -> Root_Help_Group {
 	     "color-output", "monochrome-output", "max-width", "raw-output", "join-output",
 	     "raw-output0", "unbuffered",
 	     "compress", "compress-level", "root", "xml-mixed", "facts",
-	     "out-delimiter", "out-comment", "out-no-header", "crlf", "grow-header":
+	     "out-delimiter", "out-comment", "out-no-header", "out-sheet", "xlsx-freeze-header", "xlsx-autofilter", "xlsx-auto-width", "xlsx-shared-strings", "crlf", "grow-header":
 		return .Output
 	case "from-file", "library-path", "arg", "argjson", "rawfile", "slurpfile",
 	     "with", "args", "jsonargs", "jsonpath", "sql", "null-missing-columns",
@@ -343,7 +344,7 @@ topic_flag_relevant :: proc "contextless" (topic: Help_Topic, long: string) -> b
 		}
 	case .Sheet:
 		switch long {
-		case "sheet", "all-sheets", "header-row", "table", "range", "overwrite-formulas", "skip-hidden-sheets", "skip-hidden-rows", "skip-hidden-cols", "no-header", "out-no-header":
+		case "sheet", "defined-name", "out-sheet", "all-sheets", "header-row", "table", "range", "overwrite-formulas", "skip-hidden-sheets", "skip-hidden-rows", "skip-hidden-cols", "fill-merged", "xlsx-freeze-header", "xlsx-autofilter", "xlsx-auto-width", "xlsx-shared-strings", "no-header", "out-no-header":
 			return true
 		}
 	case .None, .Sql, .Jsonpath, .Xpath, .Css:

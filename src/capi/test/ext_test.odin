@@ -13,28 +13,6 @@ import schema_pkg "stury:lib/schema/schema"
 import "stury:stury"
 import "stury:testkit"
 
-@(private = "file")
-ext_c_slice :: proc(s: string) -> ([^]u8, c.size_t) {
-	return raw_data(s), c.size_t(len(s))
-}
-
-@(private = "file")
-Ext_Collect :: struct {
-	sb: strings.Builder,
-}
-
-@(private = "file")
-ext_collect_emit :: proc "c" (ctx: rawptr, bytes: [^]u8, n: c.size_t) -> bool {
-	if ctx == nil || n == 0 { return true }
-	context = runtime.default_context()
-	col := (^Ext_Collect)(ctx)
-	if len(col.sb.buf) > 0 {
-		strings.write_byte(&col.sb, '\n')
-	}
-	strings.write_bytes(&col.sb, bytes[:int(n)])
-	return true
-}
-
 @(test)
 capi_ext_inspect_build_ex_and_page_json :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -44,7 +22,7 @@ capi_ext_inspect_build_ex_and_page_json :: proc(t: ^testing.T) {
 
 	// 1. stury_inspect on CSV (tabular engine.inspect_to_json) and JSON (generic doc inspect)
 	csv_src := "name,age,active\nalice,30,true\nbob,25,false\ncarol,41,true\n"
-	cp, cn := ext_c_slice(csv_src)
+	cp, cn := c_slice(csv_src)
 	out_p: [^]u8
 	out_n: c.size_t
 	err := capi.stury_inspect(a, cp, cn, capi.STURY_FORMAT_CSV, nil, &out_p, &out_n)
@@ -55,7 +33,7 @@ capi_ext_inspect_build_ex_and_page_json :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(insp_csv, `"name"`))
 
 	json_src := `{"service":"app","port":7420,"tags":["a","b"]}`
-	jp, jn := ext_c_slice(json_src)
+	jp, jn := c_slice(json_src)
 	err = capi.stury_inspect(a, jp, jn, capi.STURY_FORMAT_JSON, nil, &out_p, &out_n)
 	testing.expect_value(t, err.code, capi.Err_Code.Ok)
 	insp_json := string(out_p[:out_n])
@@ -104,14 +82,14 @@ capi_ext_schema_suite :: proc(t: ^testing.T) {
 
 	// 1. JSON Schema compile_ex + check_errors
 	sc_src := `{"type":"object","required":["id","name"],"properties":{"id":{"type":"integer"},"name":{"type":"string"}}}`
-	sp, sn := ext_c_slice(sc_src)
+	sp, sn := c_slice(sc_src)
 	sc: ^schema_pkg.Compiled
 	err := capi.stury_schema_compile_ex(a, sp, sn, capi.STURY_SCHEMA_JSON, &sc)
 	testing.expect_value(t, err.code, capi.Err_Code.Ok)
 	defer capi.stury_schema_free(sc)
 
 	bad_json := "{\n  \"id\": \"oops\"\n}"
-	bp, bn := ext_c_slice(bad_json)
+	bp, bn := c_slice(bad_json)
 	valid := true
 	err_p: [^]u8
 	err_n: c.size_t
@@ -124,14 +102,14 @@ capi_ext_schema_suite :: proc(t: ^testing.T) {
 
 	// 2. SQL DDL compile_ex + check_errors against CSV with INFER_TYPES
 	ddl_src := `CREATE TABLE users (id INTEGER NOT NULL, name TEXT NOT NULL);`
-	dp, dn := ext_c_slice(ddl_src)
+	dp, dn := c_slice(ddl_src)
 	ddl_sc: ^schema_pkg.Compiled
 	err = capi.stury_schema_compile_ex(a, dp, dn, capi.STURY_SCHEMA_DDL, &ddl_sc)
 	testing.expect_value(t, err.code, capi.Err_Code.Ok)
 	defer capi.stury_schema_free(ddl_sc)
 
 	good_csv := "id,name\n1,alice\n2,bob\n"
-	gp, gn := ext_c_slice(good_csv)
+	gp, gn := c_slice(good_csv)
 	csv_opts := capi.Build_Opts{struct_size = u32(size_of(capi.Build_Opts)), flags = capi.STURY_BUILD_INFER_TYPES}
 	err = capi.stury_schema_check_errors(a, ddl_sc, gp, gn, capi.STURY_FORMAT_CSV, &csv_opts, 10, &valid, &err_p, &err_n)
 	testing.expect_value(t, err.code, capi.Err_Code.Ok)
@@ -161,7 +139,7 @@ capi_ext_schema_suite :: proc(t: ^testing.T) {
 
 	// 4. stury_schema_diff
 	sc2_src := `{"type":"object","required":["id","name","email"],"properties":{"id":{"type":"integer"},"name":{"type":"string"},"email":{"type":"string"}}}`
-	s2p, s2n := ext_c_slice(sc2_src)
+	s2p, s2n := c_slice(sc2_src)
 	sc2: ^schema_pkg.Compiled
 	err = capi.stury_schema_compile_ex(a, s2p, s2n, capi.STURY_SCHEMA_JSON, &sc2)
 	testing.expect_value(t, err.code, capi.Err_Code.Ok)
@@ -224,45 +202,45 @@ capi_ext_cross_file_sql_jq_overlay_and_diff :: proc(t: ^testing.T) {
 
 	// 1. Cross-file SQL join with src == NULL
 	sql_src := `SELECT u.name, o.total FROM 'users.csv' AS u JOIN 'orders.csv' AS o ON u.id = o.uid ORDER BY o.total`
-	qp, qn := ext_c_slice(sql_src)
+	qp, qn := c_slice(sql_src)
 	sprog: ^stury.Sql_Program
 	err := capi.stury_sql_compile(a, qp, qn, &sprog)
 	testing.expect_value(t, err.code, capi.Err_Code.Ok)
 	defer capi.stury_sql_free(sprog)
 
-	col: Ext_Collect
-	strings.builder_init(&col.sb)
-	defer strings.builder_destroy(&col.sb)
+	col := C_Emit_Collector{ctx = context}
+	defer free_c_collector(&col)
 
 	eopts := capi.Eval_Opts{
 		struct_size = u32(size_of(capi.Eval_Opts)),
 		resolve     = ext_mock_resolve,
 		resolve_ctx = &ws,
 	}
-	err = capi.stury_sql_eval_ex(a, sprog, nil, 0, capi.FORMAT_UNKNOWN, &eopts, ext_collect_emit, &col)
+	err = capi.stury_sql_eval_ex(a, sprog, nil, 0, capi.FORMAT_UNKNOWN, &eopts, c_jq_cb, &col)
 	testing.expect_value(t, err.code, capi.Err_Code.Ok)
-	sql_out := strings.to_string(col.sb)
+	sql_out := strings.join(col.values[:], "\n")
+	defer delete(sql_out)
 	testing.expect(t, strings.contains(sql_out, `"name":"alice"`))
 	testing.expect(t, strings.contains(sql_out, `"total":99`))
 
 	// 2. Cross-file jq with embedded ~sql
 	jq_src := `~sql("SELECT u.name FROM 'users.csv' AS u WHERE u.id = 2")`
-	jqp, jqn := ext_c_slice(jq_src)
+	jqp, jqn := c_slice(jq_src)
 	jprog: ^stury.Jq_Program
 	err = capi.stury_jq_compile(a, jqp, jqn, &jprog)
 	testing.expect_value(t, err.code, capi.Err_Code.Ok)
 	defer capi.stury_jq_free(jprog)
 
-	strings.builder_reset(&col.sb)
+	clear_c_collector(&col)
 	empty_obj := `{}`
-	ep, en := ext_c_slice(empty_obj)
-	err = capi.stury_jq_eval_ex(a, jprog, ep, en, capi.STURY_FORMAT_JSON, &eopts, ext_collect_emit, &col)
+	ep, en := c_slice(empty_obj)
+	err = capi.stury_jq_eval_ex(a, jprog, ep, en, capi.STURY_FORMAT_JSON, &eopts, c_jq_cb, &col)
 	testing.expect_value(t, err.code, capi.Err_Code.Ok)
-	testing.expect(t, strings.contains(strings.to_string(col.sb), `"bob"`))
+	testing.expect(t, len(col.values) > 0 && strings.contains(col.values[0], `"bob"`))
 
 	// 3. stury_overlay_apply_jq + stury_overlay_commit_ex preserving comments
 	yaml_src := "# header comment\nservice: app\nport: 7420\n"
-	yp, yn := ext_c_slice(yaml_src)
+	yp, yn := c_slice(yaml_src)
 	ydoc: ^tape.Document
 	err = capi.stury_build(a, yp, yn, capi.STURY_FORMAT_YAML, nil, &ydoc)
 	testing.expect_value(t, err.code, capi.Err_Code.Ok)
@@ -274,7 +252,7 @@ capi_ext_cross_file_sql_jq_overlay_and_diff :: proc(t: ^testing.T) {
 	defer capi.stury_overlay_free(ov)
 
 	upd_src := `.port = 8080`
-	up, un := ext_c_slice(upd_src)
+	up, un := c_slice(upd_src)
 	uprog: ^stury.Jq_Program
 	err = capi.stury_jq_compile(a, up, un, &uprog)
 	testing.expect_value(t, err.code, capi.Err_Code.Ok)
@@ -295,8 +273,8 @@ capi_ext_cross_file_sql_jq_overlay_and_diff :: proc(t: ^testing.T) {
 	// 4. stury_diff (VALUE, SHAPE, JSON_PATCH)
 	doc_a_src := `{"a":1,"b":"old"}`
 	doc_b_src := `{"a":1,"b":"new","c":true}`
-	ap, an := ext_c_slice(doc_a_src)
-	bp2, bn2 := ext_c_slice(doc_b_src)
+	ap, an := c_slice(doc_a_src)
+	bp2, bn2 := c_slice(doc_b_src)
 	da, db: ^tape.Document
 	testing.expect_value(t, capi.stury_build(a, ap, an, capi.STURY_FORMAT_JSON, nil, &da).code, capi.Err_Code.Ok)
 	defer capi.stury_doc_free(da)
@@ -319,12 +297,12 @@ capi_ext_cross_file_sql_jq_overlay_and_diff :: proc(t: ^testing.T) {
 
 	// 5. .xlsm path recognition + sheet_selector validation + STURY_PAGE_INCLUDE_FACTS
 	xlsm_path := "budget.xlsm"
-	xp, xn := ext_c_slice(xlsm_path)
+	xp, xn := c_slice(xlsm_path)
 	testing.expect_value(t, capi.stury_format_of_path(xp, xn), capi.STURY_FORMAT_XLSX)
 
 	// Convert JSON rows -> XLSX, then build with STURY_SHEET_SELECTOR_RANGE and page with STURY_PAGE_INCLUDE_FACTS
 	rows_json := `[{"item":"A","qty":2},{"item":"B","qty":5}]`
-	rp, rn := ext_c_slice(rows_json)
+	rp, rn := c_slice(rows_json)
 	xlsx_p: [^]u8
 	xlsx_n: c.size_t
 	testing.expect_value(t, capi.stury_convert(a, rp, rn, capi.STURY_FORMAT_JSON, capi.STURY_FORMAT_XLSX, nil, &xlsx_p, &xlsx_n, nil).code, capi.Err_Code.Ok)
@@ -348,16 +326,10 @@ capi_ext_cross_file_sql_jq_overlay_and_diff :: proc(t: ^testing.T) {
 }
 
 @(private = "file")
-build_stored_zip_xlsx :: proc(alloc: runtime.Allocator) -> []u8 {
-	Zip_Entry :: struct { name: string, data: string }
-	entries := [?]Zip_Entry{
-		{"[Content_Types].xml", `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>`},
-		{"_rels/.rels", `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`},
-		{"xl/workbook.xml", `<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sales" sheetId="1" r:id="rId1"/></sheets></workbook>`},
-		{"xl/_rels/workbook.xml.rels", `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`},
-		{"xl/worksheets/sheet1.xml", `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>item</t></is></c><c r="B1" t="inlineStr"><is><t>qty</t></is></c><c r="C1" t="inlineStr"><is><t>price</t></is></c><c r="D1" t="inlineStr"><is><t>total</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>Widget</t></is></c><c r="B2"><v>4</v></c><c r="C2"><v>10</v></c><c r="D2"><f>B2*C2</f><v>40</v></c></row></sheetData></worksheet>`},
-	}
+Stored_Zip_Entry :: struct { name: string, data: string }
 
+@(private = "file")
+build_stored_zip_entries :: proc(entries: []Stored_Zip_Entry, alloc: runtime.Allocator) -> []u8 {
 	put_u16 :: proc(buf: ^[dynamic]u8, v: u16) {
 		tmp: [2]u8
 		endian.put_u16(tmp[:], .Little, v)
@@ -424,6 +396,18 @@ build_stored_zip_xlsx :: proc(alloc: runtime.Allocator) -> []u8 {
 	return buf[:]
 }
 
+@(private = "file")
+build_stored_zip_xlsx :: proc(alloc: runtime.Allocator) -> []u8 {
+	entries := [?]Stored_Zip_Entry{
+		{"[Content_Types].xml", `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>`},
+		{"_rels/.rels", `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`},
+		{"xl/workbook.xml", `<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sales" sheetId="1" r:id="rId1"/></sheets></workbook>`},
+		{"xl/_rels/workbook.xml.rels", `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`},
+		{"xl/worksheets/sheet1.xml", `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>item</t></is></c><c r="B1" t="inlineStr"><is><t>qty</t></is></c><c r="C1" t="inlineStr"><is><t>price</t></is></c><c r="D1" t="inlineStr"><is><t>total</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>Widget</t></is></c><c r="B2"><v>4</v></c><c r="C2"><v>10</v></c><c r="D2"><f>B2*C2</f><v>40</v></c></row></sheetData></worksheet>`},
+	}
+	return build_stored_zip_entries(entries[:], alloc)
+}
+
 @(test)
 capi_ext_overlay_apply_jq_xlsx_formula_provenance :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -445,7 +429,7 @@ capi_ext_overlay_apply_jq_xlsx_formula_provenance :: proc(t: ^testing.T) {
 	defer capi.stury_overlay_free(ov)
 
 	upd_qty := `.[0].qty = 9`
-	up, un := ext_c_slice(upd_qty)
+	up, un := c_slice(upd_qty)
 	uprog: ^stury.Jq_Program
 	testing.expect_value(t, capi.stury_jq_compile(a, up, un, &uprog).code, capi.Err_Code.Ok)
 	defer capi.stury_jq_free(uprog)
@@ -495,7 +479,7 @@ capi_ext_overlay_apply_jq_xlsx_formula_provenance :: proc(t: ^testing.T) {
 		orders_csv = "oid,uid,total\n10,1,42\n11,2,99\n",
 	}
 	sql_src := `SELECT u.name FROM 'users.csv' AS u`
-	qp, qn := ext_c_slice(sql_src)
+	qp, qn := c_slice(sql_src)
 	sprog: ^stury.Sql_Program
 	testing.expect_value(t, capi.stury_sql_compile(a, qp, qn, &sprog).code, capi.Err_Code.Ok)
 	defer capi.stury_sql_free(sprog)
@@ -523,21 +507,19 @@ capi_ext_eval_where_json_yaml_xlsx_and_sql :: proc(t: ^testing.T) {
 
 	// 1. jq over multiline JSON: placed values carry `path`, `line`, `col`, `at`.
 	json_src := "{\n  \"items\": [\n    {\"name\": \"ada\", \"score\": 40},\n    {\"name\": \"bob\", \"score\": 90}\n  ]\n}\n"
-	jp, jn := ext_c_slice(json_src)
+	jp, jn := c_slice(json_src)
 	{
 		q := ".items[].name"
-		qp, qn := ext_c_slice(q)
+		qp, qn := c_slice(q)
 		prog: ^stury.Jq_Program
 		testing.expect_value(t, capi.stury_jq_compile(a, qp, qn, &prog).code, capi.Err_Code.Ok)
 		defer capi.stury_jq_free(prog)
 
-		col: Ext_Collect
-		strings.builder_init(&col.sb)
-		defer strings.builder_destroy(&col.sb)
-		err := capi.stury_jq_eval_ex(a, prog, jp, jn, capi.STURY_FORMAT_JSON, &eopts_where, ext_collect_emit, &col)
+		col := C_Emit_Collector{ctx = context}
+		defer free_c_collector(&col)
+		err := capi.stury_jq_eval_ex(a, prog, jp, jn, capi.STURY_FORMAT_JSON, &eopts_where, c_jq_cb, &col)
 		testing.expect_value(t, err.code, capi.Err_Code.Ok)
-		lines := strings.split_lines(strings.to_string(col.sb))
-		defer delete(lines)
+		lines := col.values[:]
 		testing.expect_value(t, len(lines), 2)
 		testing.expect(t, strings.contains(lines[0], `"value":"ada"`), lines[0])
 		testing.expect(t, strings.contains(lines[0], `"path":"/items/0/name"`), lines[0])
@@ -552,35 +534,33 @@ capi_ext_eval_where_json_yaml_xlsx_and_sql :: proc(t: ^testing.T) {
 	// 2. jq constructed value omits `path`, `line`, `col`, `at`.
 	{
 		q := ".items | length"
-		qp, qn := ext_c_slice(q)
+		qp, qn := c_slice(q)
 		prog: ^stury.Jq_Program
 		testing.expect_value(t, capi.stury_jq_compile(a, qp, qn, &prog).code, capi.Err_Code.Ok)
 		defer capi.stury_jq_free(prog)
 
-		col: Ext_Collect
-		strings.builder_init(&col.sb)
-		defer strings.builder_destroy(&col.sb)
-		err := capi.stury_jq_eval_ex(a, prog, jp, jn, capi.STURY_FORMAT_JSON, &eopts_where, ext_collect_emit, &col)
+		col := C_Emit_Collector{ctx = context}
+		defer free_c_collector(&col)
+		err := capi.stury_jq_eval_ex(a, prog, jp, jn, capi.STURY_FORMAT_JSON, &eopts_where, c_jq_cb, &col)
 		testing.expect_value(t, err.code, capi.Err_Code.Ok)
-		testing.expect_value(t, strings.to_string(col.sb), `{"value":2}`)
+		testing.expect(t, len(col.values) == 1 && col.values[0] == `{"value":2}`)
 	}
 
 	// 3. jq over YAML carries `path`, `line`, `col`, `at`.
 	{
 		yaml_src := "service:\n  port: 7420\n"
-		yp, yn := ext_c_slice(yaml_src)
+		yp, yn := c_slice(yaml_src)
 		q := ".service.port"
-		qp, qn := ext_c_slice(q)
+		qp, qn := c_slice(q)
 		prog: ^stury.Jq_Program
 		testing.expect_value(t, capi.stury_jq_compile(a, qp, qn, &prog).code, capi.Err_Code.Ok)
 		defer capi.stury_jq_free(prog)
 
-		col: Ext_Collect
-		strings.builder_init(&col.sb)
-		defer strings.builder_destroy(&col.sb)
-		err := capi.stury_jq_eval_ex(a, prog, yp, yn, capi.STURY_FORMAT_YAML, &eopts_where, ext_collect_emit, &col)
+		col := C_Emit_Collector{ctx = context}
+		defer free_c_collector(&col)
+		err := capi.stury_jq_eval_ex(a, prog, yp, yn, capi.STURY_FORMAT_YAML, &eopts_where, c_jq_cb, &col)
 		testing.expect_value(t, err.code, capi.Err_Code.Ok)
-		out_s := strings.to_string(col.sb)
+		out_s := col.values[0] if len(col.values) > 0 else ""
 		testing.expect(t, strings.contains(out_s, `"value":7420`), out_s)
 		testing.expect(t, strings.contains(out_s, `"path":"/service/port"`), out_s)
 		testing.expect(t, strings.contains(out_s, `"line":2,`), out_s)
@@ -591,36 +571,33 @@ capi_ext_eval_where_json_yaml_xlsx_and_sql :: proc(t: ^testing.T) {
 		xlsx_bytes := build_stored_zip_xlsx(context.allocator)
 		defer delete(xlsx_bytes)
 		q := ".[0].item"
-		qp, qn := ext_c_slice(q)
+		qp, qn := c_slice(q)
 		prog: ^stury.Jq_Program
 		testing.expect_value(t, capi.stury_jq_compile(a, qp, qn, &prog).code, capi.Err_Code.Ok)
 		defer capi.stury_jq_free(prog)
 
-		col: Ext_Collect
-		strings.builder_init(&col.sb)
-		defer strings.builder_destroy(&col.sb)
-		err := capi.stury_jq_eval_ex(a, prog, raw_data(xlsx_bytes), c.size_t(len(xlsx_bytes)), capi.STURY_FORMAT_XLSX, &eopts_where, ext_collect_emit, &col)
+		col := C_Emit_Collector{ctx = context}
+		defer free_c_collector(&col)
+		err := capi.stury_jq_eval_ex(a, prog, raw_data(xlsx_bytes), c.size_t(len(xlsx_bytes)), capi.STURY_FORMAT_XLSX, &eopts_where, c_jq_cb, &col)
 		testing.expect_value(t, err.code, capi.Err_Code.Ok)
-		testing.expect_value(t, strings.to_string(col.sb), `{"value":"Widget","path":"/0/item"}`)
+		testing.expect(t, len(col.values) == 1 && col.values[0] == `{"value":"Widget","path":"/0/item"}`)
 	}
 
 	// 5. SQL `SELECT` (projected row fallback) vs `GROUP BY` (aggregated: no path/line/col/at).
 	rows_json := "[\n  {\"name\":\"ada\",\"dept\":\"eng\",\"score\":40},\n  {\"name\":\"bob\",\"dept\":\"eng\",\"score\":90},\n  {\"name\":\"cy\",\"dept\":\"ops\",\"score\":75}\n]\n"
-	rp, rn := ext_c_slice(rows_json)
+	rp, rn := c_slice(rows_json)
 	{
 		sq := "SELECT name FROM _ WHERE score > 50"
-		sqp, sqn := ext_c_slice(sq)
+		sqp, sqn := c_slice(sq)
 		sprog: ^stury.Sql_Program
 		testing.expect_value(t, capi.stury_sql_compile(a, sqp, sqn, &sprog).code, capi.Err_Code.Ok)
 		defer capi.stury_sql_free(sprog)
 
-		col: Ext_Collect
-		strings.builder_init(&col.sb)
-		defer strings.builder_destroy(&col.sb)
-		err := capi.stury_sql_eval_ex(a, sprog, rp, rn, capi.STURY_FORMAT_JSON, &eopts_where, ext_collect_emit, &col)
+		col := C_Emit_Collector{ctx = context}
+		defer free_c_collector(&col)
+		err := capi.stury_sql_eval_ex(a, sprog, rp, rn, capi.STURY_FORMAT_JSON, &eopts_where, c_jq_cb, &col)
 		testing.expect_value(t, err.code, capi.Err_Code.Ok)
-		lines := strings.split_lines(strings.to_string(col.sb))
-		defer delete(lines)
+		lines := col.values[:]
 		testing.expect_value(t, len(lines), 2)
 		testing.expect(t, strings.contains(lines[0], `"value":{"name":"bob"}`), lines[0])
 		testing.expect(t, strings.contains(lines[0], `"path":"/1"`), lines[0])
@@ -631,18 +608,16 @@ capi_ext_eval_where_json_yaml_xlsx_and_sql :: proc(t: ^testing.T) {
 	}
 	{
 		sq := "SELECT dept, COUNT(*) AS n FROM _ GROUP BY dept ORDER BY dept"
-		sqp, sqn := ext_c_slice(sq)
+		sqp, sqn := c_slice(sq)
 		sprog: ^stury.Sql_Program
 		testing.expect_value(t, capi.stury_sql_compile(a, sqp, sqn, &sprog).code, capi.Err_Code.Ok)
 		defer capi.stury_sql_free(sprog)
 
-		col: Ext_Collect
-		strings.builder_init(&col.sb)
-		defer strings.builder_destroy(&col.sb)
-		err := capi.stury_sql_eval_ex(a, sprog, rp, rn, capi.STURY_FORMAT_JSON, &eopts_where, ext_collect_emit, &col)
+		col := C_Emit_Collector{ctx = context}
+		defer free_c_collector(&col)
+		err := capi.stury_sql_eval_ex(a, sprog, rp, rn, capi.STURY_FORMAT_JSON, &eopts_where, c_jq_cb, &col)
 		testing.expect_value(t, err.code, capi.Err_Code.Ok)
-		lines := strings.split_lines(strings.to_string(col.sb))
-		defer delete(lines)
+		lines := col.values[:]
 		testing.expect_value(t, len(lines), 2)
 		testing.expect_value(t, lines[0], `{"value":{"dept":"eng","n":2}}`)
 		testing.expect_value(t, lines[1], `{"value":{"dept":"ops","n":1}}`)
@@ -651,19 +626,18 @@ capi_ext_eval_where_json_yaml_xlsx_and_sql :: proc(t: ^testing.T) {
 	// 6. Partial-demand jq projection routes with `where_mode = true` so origins survive on multi-key JSON.
 	{
 		multi_json := "{\n  \"a\": {\n    \"b\": 42,\n    \"c\": 1\n  },\n  \"z\": 9\n}\n"
-		mp, mn := ext_c_slice(multi_json)
+		mp, mn := c_slice(multi_json)
 		q := ".a.b"
-		qp, qn := ext_c_slice(q)
+		qp, qn := c_slice(q)
 		prog: ^stury.Jq_Program
 		testing.expect_value(t, capi.stury_jq_compile(a, qp, qn, &prog).code, capi.Err_Code.Ok)
 		defer capi.stury_jq_free(prog)
 
-		col: Ext_Collect
-		strings.builder_init(&col.sb)
-		defer strings.builder_destroy(&col.sb)
-		err := capi.stury_jq_eval_ex(a, prog, mp, mn, capi.STURY_FORMAT_JSON, &eopts_where, ext_collect_emit, &col)
+		col := C_Emit_Collector{ctx = context}
+		defer free_c_collector(&col)
+		err := capi.stury_jq_eval_ex(a, prog, mp, mn, capi.STURY_FORMAT_JSON, &eopts_where, c_jq_cb, &col)
 		testing.expect_value(t, err.code, capi.Err_Code.Ok)
-		out_s := strings.to_string(col.sb)
+		out_s := col.values[0] if len(col.values) > 0 else ""
 		testing.expect(t, strings.contains(out_s, `"value":42`), out_s)
 		testing.expect(t, strings.contains(out_s, `"path":"/a/b"`), out_s)
 		testing.expect(t, strings.contains(out_s, `"line":3,`), out_s)
@@ -682,10 +656,10 @@ capi_ext_eval_where_json_yaml_xlsx_and_sql :: proc(t: ^testing.T) {
 		}
 		strings.write_string(&big_sb, `"}`)
 		big_json := strings.to_string(big_sb)
-		bp, bn := ext_c_slice(big_json)
+		bp, bn := c_slice(big_json)
 
 		q := ".s"
-		qp, qn := ext_c_slice(q)
+		qp, qn := c_slice(q)
 		prog: ^stury.Jq_Program
 		testing.expect_value(t, capi.stury_jq_compile(a, qp, qn, &prog).code, capi.Err_Code.Ok)
 		defer capi.stury_jq_free(prog)
@@ -698,10 +672,9 @@ capi_ext_eval_where_json_yaml_xlsx_and_sql :: proc(t: ^testing.T) {
 				flags       = capi.STURY_EVAL_WHERE,
 				budget      = {memory = lim},
 			}
-			col: Ext_Collect
-			strings.builder_init(&col.sb)
-			defer strings.builder_destroy(&col.sb)
-			err := capi.stury_jq_eval_ex(a, prog, bp, bn, capi.STURY_FORMAT_JSON, &tight_opts, ext_collect_emit, &col)
+			col := C_Emit_Collector{ctx = context}
+			defer free_c_collector(&col)
+			err := capi.stury_jq_eval_ex(a, prog, bp, bn, capi.STURY_FORMAT_JSON, &tight_opts, c_jq_cb, &col)
 			testing.expect_value(t, err.code, capi.Err_Code.Budget)
 		}
 	}
@@ -709,7 +682,7 @@ capi_ext_eval_where_json_yaml_xlsx_and_sql :: proc(t: ^testing.T) {
 	// 8. Unknown eval flags bit still returns `.Invalid_Arg`.
 	{
 		q := "."
-		qp, qn := ext_c_slice(q)
+		qp, qn := c_slice(q)
 		prog: ^stury.Jq_Program
 		testing.expect_value(t, capi.stury_jq_compile(a, qp, qn, &prog).code, capi.Err_Code.Ok)
 		defer capi.stury_jq_free(prog)
@@ -729,7 +702,7 @@ capi_write_ex_and_refusal_messages :: proc(t: ^testing.T) {
 	// 1. Pretty block YAML preserves comments without compact flow braces.
 	{
 		yaml_src := "# web servers\nreplicas: 3 # scaled by hand\nimage: web:1.4\n"
-		yp, yn := ext_c_slice(yaml_src)
+		yp, yn := c_slice(yaml_src)
 		doc: ^tape.Document
 		testing.expect_value(t, capi.stury_build(a, yp, yn, capi.STURY_FORMAT_YAML, nil, &doc).code, capi.Err_Code.Ok)
 		defer capi.stury_doc_free(doc)
@@ -753,7 +726,7 @@ capi_write_ex_and_refusal_messages :: proc(t: ^testing.T) {
 	// 2. Actionable write refusal messages (TOML root, XML root, HTML root, nested cell).
 	{
 		csv_src := "city,pop\nParis,2161000\nTokyo,13960000\n"
-		cp, cn := ext_c_slice(csv_src)
+		cp, cn := c_slice(csv_src)
 		bopts := capi.Build_Opts{struct_size = u32(size_of(capi.Build_Opts)), flags = capi.STURY_BUILD_INFER_TYPES}
 		doc: ^tape.Document
 		testing.expect_value(t, capi.stury_build_ex(a, cp, cn, capi.STURY_FORMAT_CSV, &bopts, &doc).code, capi.Err_Code.Ok)
@@ -775,7 +748,7 @@ capi_write_ex_and_refusal_messages :: proc(t: ^testing.T) {
 
 		// 3. XML with xml_root = "rows" succeeds and wraps output in <rows>...</rows>.
 		root_name := "rows"
-		rp, rn := ext_c_slice(root_name)
+		rp, rn := c_slice(root_name)
 		xml_opts := capi.Write_Opts{
 			struct_size  = u32(size_of(capi.Write_Opts)),
 			indent       = 2,
@@ -821,7 +794,7 @@ capi_write_ex_and_refusal_messages :: proc(t: ^testing.T) {
 
 		// 6. XLSX with custom sheet_name.
 		sh_name := "Cities"
-		sp, sn := ext_c_slice(sh_name)
+		sp, sn := c_slice(sh_name)
 		sh_opts := capi.Write_Opts{
 			struct_size    = u32(size_of(capi.Write_Opts)),
 			sheet_name     = sp,
@@ -839,7 +812,7 @@ capi_write_ex_and_refusal_messages :: proc(t: ^testing.T) {
 	// 7. Nested object cell refusal + grow_header support.
 	{
 		nested_json := `[{"a":1,"b":{"x":2}}]`
-		np, nn := ext_c_slice(nested_json)
+		np, nn := c_slice(nested_json)
 		doc: ^tape.Document
 		testing.expect_value(t, capi.stury_build(a, np, nn, capi.STURY_FORMAT_JSON, nil, &doc).code, capi.Err_Code.Ok)
 		defer capi.stury_doc_free(doc)
@@ -853,7 +826,7 @@ capi_write_ex_and_refusal_messages :: proc(t: ^testing.T) {
 
 	{
 		ragged_json := `[{"a":1},{"a":2,"b":3}]`
-		rp, rn := ext_c_slice(ragged_json)
+		rp, rn := c_slice(ragged_json)
 		doc: ^tape.Document
 		testing.expect_value(t, capi.stury_build(a, rp, rn, capi.STURY_FORMAT_JSON, nil, &doc).code, capi.Err_Code.Ok)
 		defer capi.stury_doc_free(doc)
@@ -872,7 +845,7 @@ capi_write_ex_and_refusal_messages :: proc(t: ^testing.T) {
 
 		// Nested cell refusal with STURY_WRITE_GROW_HEADER must still report nested-cell message.
 		nested_json := `[{"a":1},{"a":2,"b":{"x":3}}]`
-		np, nn := ext_c_slice(nested_json)
+		np, nn := c_slice(nested_json)
 		ndoc: ^tape.Document
 		testing.expect_value(t, capi.stury_build(a, np, nn, capi.STURY_FORMAT_JSON, nil, &ndoc).code, capi.Err_Code.Ok)
 		defer capi.stury_doc_free(ndoc)
@@ -884,7 +857,7 @@ capi_write_ex_and_refusal_messages :: proc(t: ^testing.T) {
 	// 8. Strict validation of invalid stury_write_opts_t fields.
 	{
 		src := `{"a":1}`
-		sp, sn := ext_c_slice(src)
+		sp, sn := c_slice(src)
 		doc: ^tape.Document
 		testing.expect_value(t, capi.stury_build(a, sp, sn, capi.STURY_FORMAT_JSON, nil, &doc).code, capi.Err_Code.Ok)
 		defer capi.stury_doc_free(doc)
@@ -922,7 +895,7 @@ capi_ext_overlay_set_json :: proc(t: ^testing.T) {
 	// 1. CSV: set /3 with object row and set /- with array row -> commits cleanly preserving existing rows
 	{
 		csv_src := "city,country,population\nOslo,NO,709000\nBergen,NO,289000\nTromso,NO,78000\n"
-		cp, cn := ext_c_slice(csv_src)
+		cp, cn := c_slice(csv_src)
 		doc: ^tape.Document
 		testing.expect_value(t, capi.stury_build(a, cp, cn, capi.STURY_FORMAT_CSV, nil, &doc).code, capi.Err_Code.Ok)
 		defer capi.stury_doc_free(doc)
@@ -931,14 +904,14 @@ capi_ext_overlay_set_json :: proc(t: ^testing.T) {
 		testing.expect_value(t, capi.stury_overlay_new(a, doc, &ov).code, capi.Err_Code.Ok)
 		defer capi.stury_overlay_free(ov)
 
-		p3, p3n := ext_c_slice("/3")
+		p3, p3n := c_slice("/3")
 		row_obj := `{"city":"Trondheim","country":"NO","population":212000}`
-		r3p, r3n := ext_c_slice(row_obj)
+		r3p, r3n := c_slice(row_obj)
 		testing.expect_value(t, capi.stury_overlay_set_json(a, ov, p3, p3n, r3p, r3n).code, capi.Err_Code.Ok)
 
-		pm, pmn := ext_c_slice("/-")
+		pm, pmn := c_slice("/-")
 		row_arr := `["Stavanger","NO",146000]`
-		rmp, rmn := ext_c_slice(row_arr)
+		rmp, rmn := c_slice(row_arr)
 		testing.expect_value(t, capi.stury_overlay_set_json(a, ov, pm, pmn, rmp, rmn).code, capi.Err_Code.Ok)
 
 		out_p: [^]u8
@@ -953,7 +926,7 @@ capi_ext_overlay_set_json :: proc(t: ^testing.T) {
 	// 2. JSON, YAML, TOML: nested object/array/bool/float/null/escaped-string via stury_overlay_set_json
 	{
 		json_src := `{"meta":{"v":1}}`
-		jp, jn := ext_c_slice(json_src)
+		jp, jn := c_slice(json_src)
 		doc: ^tape.Document
 		testing.expect_value(t, capi.stury_build(a, jp, jn, capi.STURY_FORMAT_JSON, nil, &doc).code, capi.Err_Code.Ok)
 		defer capi.stury_doc_free(doc)
@@ -962,9 +935,9 @@ capi_ext_overlay_set_json :: proc(t: ^testing.T) {
 		testing.expect_value(t, capi.stury_overlay_new(a, doc, &ov).code, capi.Err_Code.Ok)
 		defer capi.stury_overlay_free(ov)
 
-		ptr, ptr_n := ext_c_slice("/payload")
+		ptr, ptr_n := c_slice("/payload")
 		payload := `{"flag":true,"off":false,"pi":3.14159,"none":null,"msg":"line1\n\"quoted\"\t\\ok","arr":[1,2.5,"hi\nbye",{"k\n1":"v"}]}`
-		vp, vn := ext_c_slice(payload)
+		vp, vn := c_slice(payload)
 		testing.expect_value(t, capi.stury_overlay_set_json(a, ov, ptr, ptr_n, vp, vn).code, capi.Err_Code.Ok)
 
 		out_p: [^]u8
@@ -980,7 +953,7 @@ capi_ext_overlay_set_json :: proc(t: ^testing.T) {
 
 	{
 		yaml_src := "# header\nservice: app\n"
-		yp, yn := ext_c_slice(yaml_src)
+		yp, yn := c_slice(yaml_src)
 		doc: ^tape.Document
 		testing.expect_value(t, capi.stury_build(a, yp, yn, capi.STURY_FORMAT_YAML, nil, &doc).code, capi.Err_Code.Ok)
 		defer capi.stury_doc_free(doc)
@@ -989,9 +962,9 @@ capi_ext_overlay_set_json :: proc(t: ^testing.T) {
 		testing.expect_value(t, capi.stury_overlay_new(a, doc, &ov).code, capi.Err_Code.Ok)
 		defer capi.stury_overlay_free(ov)
 
-		ptr, ptr_n := ext_c_slice("/limits")
+		ptr, ptr_n := c_slice("/limits")
 		payload := `{"enabled":true,"ratio":0.75,"empty":null,"tags":["a","b"],"note":"hi\nthere"}`
-		vp, vn := ext_c_slice(payload)
+		vp, vn := c_slice(payload)
 		testing.expect_value(t, capi.stury_overlay_set_json(a, ov, ptr, ptr_n, vp, vn).code, capi.Err_Code.Ok)
 
 		out_p: [^]u8
@@ -1006,7 +979,7 @@ capi_ext_overlay_set_json :: proc(t: ^testing.T) {
 
 	{
 		toml_src := "# cfg\nname = \"app\"\n"
-		tp, tn := ext_c_slice(toml_src)
+		tp, tn := c_slice(toml_src)
 		doc: ^tape.Document
 		testing.expect_value(t, capi.stury_build(a, tp, tn, capi.STURY_FORMAT_TOML_1_1, nil, &doc).code, capi.Err_Code.Ok)
 		defer capi.stury_doc_free(doc)
@@ -1015,9 +988,9 @@ capi_ext_overlay_set_json :: proc(t: ^testing.T) {
 		testing.expect_value(t, capi.stury_overlay_new(a, doc, &ov).code, capi.Err_Code.Ok)
 		defer capi.stury_overlay_free(ov)
 
-		ptr, ptr_n := ext_c_slice("/server")
+		ptr, ptr_n := c_slice("/server")
 		payload := `{"tls":true,"rate":1.5,"hosts":["localhost","127.0.0.1"],"banner":"hi \"tom\""}`
-		vp, vn := ext_c_slice(payload)
+		vp, vn := c_slice(payload)
 		testing.expect_value(t, capi.stury_overlay_set_json(a, ov, ptr, ptr_n, vp, vn).code, capi.Err_Code.Ok)
 
 		out_p: [^]u8
@@ -1033,7 +1006,7 @@ capi_ext_overlay_set_json :: proc(t: ^testing.T) {
 	// 3. Invalid JSON & NULL/invalid arg safety (zero leaks)
 	{
 		json_src := `{"a":1}`
-		jp, jn := ext_c_slice(json_src)
+		jp, jn := c_slice(json_src)
 		doc: ^tape.Document
 		testing.expect_value(t, capi.stury_build(a, jp, jn, capi.STURY_FORMAT_JSON, nil, &doc).code, capi.Err_Code.Ok)
 		defer capi.stury_doc_free(doc)
@@ -1042,16 +1015,16 @@ capi_ext_overlay_set_json :: proc(t: ^testing.T) {
 		testing.expect_value(t, capi.stury_overlay_new(a, doc, &ov).code, capi.Err_Code.Ok)
 		defer capi.stury_overlay_free(ov)
 
-		ptr, ptr_n := ext_c_slice("/a")
-		bad1, bad1_n := ext_c_slice("{not json")
+		ptr, ptr_n := c_slice("/a")
+		bad1, bad1_n := c_slice("{not json")
 		e1 := capi.stury_overlay_set_json(a, ov, ptr, ptr_n, bad1, bad1_n)
 		testing.expect_value(t, e1.code, capi.Err_Code.Syntax)
 		testing.expect(t, e1.message != nil)
 
-		bad2, bad2_n := ext_c_slice("1 2")
+		bad2, bad2_n := c_slice("1 2")
 		testing.expect_value(t, capi.stury_overlay_set_json(a, ov, ptr, ptr_n, bad2, bad2_n).code, capi.Err_Code.Syntax)
 
-		non_nil_empty, _ := ext_c_slice(" ")
+		non_nil_empty, _ := c_slice(" ")
 		testing.expect_value(t, capi.stury_overlay_set_json(a, ov, ptr, ptr_n, non_nil_empty, 0).code, capi.Err_Code.Syntax)
 		testing.expect_value(t, capi.stury_overlay_set_json(a, ov, ptr, ptr_n, non_nil_empty, 1).code, capi.Err_Code.Syntax)
 
@@ -1063,7 +1036,7 @@ capi_ext_overlay_set_json :: proc(t: ^testing.T) {
 	// 4. Deep-nesting iterative conversion (2,000-deep JSON array) + exact u64 > max(i64)
 	{
 		json_src := `{"deep":null,"big":0}`
-		jp, jn := ext_c_slice(json_src)
+		jp, jn := c_slice(json_src)
 		doc: ^tape.Document
 		testing.expect_value(t, capi.stury_build(a, jp, jn, capi.STURY_FORMAT_JSON, nil, &doc).code, capi.Err_Code.Ok)
 		defer capi.stury_doc_free(doc)
@@ -1079,12 +1052,12 @@ capi_ext_overlay_set_json :: proc(t: ^testing.T) {
 		append(&deep_buf, '1')
 		for _ in 0 ..< DEPTH { append(&deep_buf, ']') }
 
-		dptr, dptr_n := ext_c_slice("/deep")
+		dptr, dptr_n := c_slice("/deep")
 		testing.expect_value(t, capi.stury_overlay_set_json(a, ov, dptr, dptr_n, raw_data(deep_buf), c.size_t(len(deep_buf))).code, capi.Err_Code.Ok)
 
-		bptr, bptr_n := ext_c_slice("/big")
+		bptr, bptr_n := c_slice("/big")
 		big_u64 := "18446744073709551615"
-		bp, bn := ext_c_slice(big_u64)
+		bp, bn := c_slice(big_u64)
 		testing.expect_value(t, capi.stury_overlay_set_json(a, ov, bptr, bptr_n, bp, bn).code, capi.Err_Code.Ok)
 
 		out_p: [^]u8
@@ -1107,7 +1080,7 @@ capi_review_regressions :: proc(t: ^testing.T) {
 	// 1. deploy.yaml-shaped single-object root -> XLSX / ODS gives nested-cell refusal (not generic).
 	{
 		deploy_yaml := "service: api\nreplicas: 3\ndatabase:\n  host: db.internal\n  port: 5432\n"
-		yp, yn := ext_c_slice(deploy_yaml)
+		yp, yn := c_slice(deploy_yaml)
 		doc: ^tape.Document
 		testing.expect_value(t, capi.stury_build(a, yp, yn, capi.STURY_FORMAT_YAML, nil, &doc).code, capi.Err_Code.Ok)
 		defer capi.stury_doc_free(doc)
@@ -1126,7 +1099,7 @@ capi_review_regressions :: proc(t: ^testing.T) {
 	// 2. Heterogeneous column array -> Parquet & Arrow give column-type-conflict refusal; empty -> empty-input refusal.
 	{
 		het_json := `[{"a":1},{"a":"two"}]`
-		hp, hn := ext_c_slice(het_json)
+		hp, hn := c_slice(het_json)
 		doc: ^tape.Document
 		testing.expect_value(t, capi.stury_build(a, hp, hn, capi.STURY_FORMAT_JSON, nil, &doc).code, capi.Err_Code.Ok)
 		defer capi.stury_doc_free(doc)
@@ -1142,7 +1115,7 @@ capi_review_regressions :: proc(t: ^testing.T) {
 		testing.expect(t, err_ar.message != nil && strings.contains(string(err_ar.message), "incompatible types for Arrow"), string(err_ar.message))
 
 		empty_json := `[{}]`
-		ep, en := ext_c_slice(empty_json)
+		ep, en := c_slice(empty_json)
 		edoc: ^tape.Document
 		testing.expect_value(t, capi.stury_build(a, ep, en, capi.STURY_FORMAT_JSON, nil, &edoc).code, capi.Err_Code.Ok)
 		defer capi.stury_doc_free(edoc)
@@ -1155,7 +1128,7 @@ capi_review_regressions :: proc(t: ^testing.T) {
 	// 3. STURY_FORMAT_PLAIN build options with csv_delim='|' and STURY_BUILD_INFER_TYPES.
 	{
 		plain_src := "city|pop|active\nParis|2161000|true\nTokyo|13960000|false\n"
-		pp, pn := ext_c_slice(plain_src)
+		pp, pn := c_slice(plain_src)
 		bopts := capi.Build_Opts{
 			struct_size = u32(size_of(capi.Build_Opts)),
 			flags       = capi.STURY_BUILD_INFER_TYPES,
@@ -1176,7 +1149,7 @@ capi_review_regressions :: proc(t: ^testing.T) {
 	// 4. STURY_FRAMING_SEQ with indent=2 preserves indentation for array roots.
 	{
 		arr_json := `[{"a":1},{"a":2}]`
-		ap, an := ext_c_slice(arr_json)
+		ap, an := c_slice(arr_json)
 		doc: ^tape.Document
 		testing.expect_value(t, capi.stury_build(a, ap, an, capi.STURY_FORMAT_JSON, nil, &doc).code, capi.Err_Code.Ok)
 		defer capi.stury_doc_free(doc)
@@ -1197,7 +1170,7 @@ capi_review_regressions :: proc(t: ^testing.T) {
 	// 5. Non-array root `stury_doc_page_json` honors STURY_PAGE_INCLUDE_FACTS and handles non-finite floats without turning the object into null.
 	{
 		yaml_src := "host: db # primary\nratio: .nan\n"
-		yp, yn := ext_c_slice(yaml_src)
+		yp, yn := c_slice(yaml_src)
 		doc: ^tape.Document
 		testing.expect_value(t, capi.stury_build(a, yp, yn, capi.STURY_FORMAT_YAML, nil, &doc).code, capi.Err_Code.Ok)
 		defer capi.stury_doc_free(doc)
@@ -1238,7 +1211,7 @@ capi_review_regressions :: proc(t: ^testing.T) {
 			return true
 		}
 		sql_q := "SELECT a FROM 't.csv'"
-		qp, qn := ext_c_slice(sql_q)
+		qp, qn := c_slice(sql_q)
 		prog: ^stury.Sql_Program
 		testing.expect_value(t, capi.stury_sql_compile(a, qp, qn, &prog).code, capi.Err_Code.Ok)
 		defer capi.stury_sql_free(prog)
@@ -1251,5 +1224,29 @@ capi_review_regressions :: proc(t: ^testing.T) {
 		}
 		testing.expect_value(t, capi.stury_sql_eval_ex(a, prog, nil, 0, capi.FORMAT_UNKNOWN, &eopts, nil, nil).code, capi.Err_Code.Ok)
 		testing.expect_value(t, rctx.saw_size, u32(size_of(capi.Build_Opts)))
+	}
+
+	// 7. `stury_doc_page_json` with `STURY_PAGE_INCLUDE_FACTS` emits `"link"` for cell hyperlinks.
+	{
+		entries := [?]Stored_Zip_Entry{
+			{"[Content_Types].xml", `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>`},
+			{"_rels/.rels", `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`},
+			{"xl/workbook.xml", `<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>`},
+			{"xl/_rels/workbook.xml.rels", `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`},
+			{"xl/worksheets/sheet1.xml", `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>site</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>Home</t></is></c></row></sheetData><hyperlinks><hyperlink ref="A2" r:id="rIdH1"/></hyperlinks></worksheet>`},
+			{"xl/worksheets/_rels/sheet1.xml.rels", `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdH1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com" TargetMode="External"/></Relationships>`},
+		}
+		xlsx_bytes := build_stored_zip_entries(entries[:], context.allocator)
+		defer delete(xlsx_bytes)
+
+		doc: ^tape.Document
+		testing.expect_value(t, capi.stury_build(a, raw_data(xlsx_bytes), c.size_t(len(xlsx_bytes)), capi.STURY_FORMAT_XLSX, nil, &doc).code, capi.Err_Code.Ok)
+		defer capi.stury_doc_free(doc)
+
+		out_p: [^]u8
+		out_n: c.size_t
+		testing.expect_value(t, capi.stury_doc_page_json(a, doc, 0, 10, capi.STURY_PAGE_INCLUDE_FACTS, &out_p, &out_n, nil).code, capi.Err_Code.Ok)
+		got := string(out_p[:out_n])
+		testing.expect(t, strings.contains(got, `"/0/site":{"link":"https://example.com"}`), got)
 	}
 }

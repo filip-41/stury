@@ -68,29 +68,11 @@ pointer_split_holds_no_allocation_on_failure :: proc(t: ^testing.T) {
 	mem.tracking_allocator_init(&track, context.allocator)
 	defer mem.tracking_allocator_destroy(&track)
 	// The first allocation succeeds and the second is refused with a short result.
-	fail := Second_Refused{backing = mem.tracking_allocator(&track)}
-	p, err := spell.pointer_split("/plain/es~1c", {second_refused, &fail})
+	fail := testkit.Short_Resize_Alloc{backing = mem.tracking_allocator(&track), short_at = 1, mode = .Nil_Slice}
+	p, err := spell.pointer_split("/plain/es~1c", testkit.short_resize_allocator(&fail))
 	testing.expect(t, err == .Out_Of_Memory && p.tokens == nil)
 	testing.expect_value(t, len(track.allocation_map), 0)
 	testing.expect_value(t, len(track.bad_free_array), 0)
-}
-
-@(private = "file")
-Second_Refused :: struct {
-	backing: runtime.Allocator,
-	calls:   int,
-}
-
-@(private = "file")
-second_refused :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
-	s := (^Second_Refused)(data)
-	if mode == .Alloc || mode == .Alloc_Non_Zeroed {
-		s.calls += 1
-		if s.calls == 2 {
-			return nil, nil
-		}
-	}
-	return s.backing.procedure(s.backing.data, mode, size, alignment, old_memory, old_size, loc)
 }
 
 @(test)

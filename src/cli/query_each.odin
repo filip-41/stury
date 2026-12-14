@@ -60,20 +60,27 @@ run_null_input :: proc(
 
 @(private = "file")
 Each_File_Slot :: struct {
-	file_o:   Options,
-	cfg:      Render_Config,
-	path:     string,
-	file_idx: int,
-	out_buf:  bytes.Buffer,
-	err_sb:   strings.Builder,
-	osink:    Out_Stream,
-	sh:       ^Shared_Query_State,
-	worker:   ^Query_Worker,
-	dummy_qw: Quarantine_Writer,
-	fcode:    int,
-	open_err: bool,
-	halted:   bool,
-	io_fatal: bool,
+	using base: Par_File_Slot,
+	file_o:     Options,
+	cfg:        Render_Config,
+	file_idx:   int,
+	osink:      Out_Stream,
+	sh:         ^Shared_Query_State,
+	worker:     ^Query_Worker,
+	dummy_qw:   Quarantine_Writer,
+	halted:     bool,
+	io_fatal:   bool,
+}
+
+@(private = "file")
+Each_Wave_Ctx :: struct {
+	o:              ^Options,
+	cfg:            ^Render_Config,
+	plan:           ^query.Plan,
+	jq_plan:        ^jq.Plan,
+	sh:             ^Shared_Query_State,
+	stdin_override: Maybe([]u8),
+	show_labels:    bool,
 }
 
 @(private = "file")
@@ -112,7 +119,8 @@ run_jq_each_one_file :: proc(
 		osink.file_label, osink.open_line = p if each_label else "", false
 	}
 	_ = take_dropped_facts(cfg)
-	each_sp, _ := detect_file_spec(o, p, alloc)
+	each_open_p, each_frag_o, _ := resolve_file_sheet_fragment(o, p)
+	each_sp, _ := detect_file_spec(&each_frag_o, each_open_p, alloc)
 	cfg.target_facts = target_facts_of(o, cfg)
 	cfg.watch_dropped_facts = watch_facts_for(o, cfg, nil if o.raw_input else each_sp, aux_set_source_facts(sh))
 
@@ -153,39 +161,36 @@ run_jq_each_one_file :: proc(
 		}
 		if fcode == EXIT_USAGE { file_open_err = true }
 	} else if o.raw_input || o.slurp || o.stream {
-		fcode = run_jq_special(o, cfg, plan, sh, worker, osink, emit, qw, pin, single_path[:], stdin_override, runner, stderr_w, alloc, xml_sc_cache, base_file_idx = file_idx)
+		spec_plan := &sh.sql_prog.doc_plan if (sh.lang == .Sql && o.slurp && sh.sql_prog != nil) else plan
+		fcode = run_jq_special(o, cfg, spec_plan, sh, worker, osink, emit, qw, pin, single_path[:], stdin_override, runner, stderr_w, alloc, xml_sc_cache, base_file_idx = file_idx)
 		if sh.merge.has_err && sh.merge.err_kind == .Halted {
 			_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = (fcode == EXIT_OK))
 			return fcode, false, true, false
 		}
 		if fcode == EXIT_USAGE { file_open_err = true }
 	} else {
-		if walk_report_unlisted(o, p, stderr_w) {
+		open_p, frag_o, _ := resolve_file_sheet_fragment(o, p)
+		if walk_report_unlisted(&frag_o, open_p, stderr_w) {
 			_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = false)
 			return EXIT_OK, true, false, false
 		}
-		has_cfg_rules := o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
-		fp: File_Policy
 		wex := cw_extra(worker)
-		wex.each_file_o = o^
-		if has_cfg_rules {
-			fp = resolve_file_policy(o, p, alloc)
-			wex.each_file_o = options_with_policy(o, &fp)
-		}
+		fpc := file_policy_ctx_init(&frag_o, open_p, alloc)
+		wex.each_file_o = fpc.opts
 		defer {
 			wex.each_file_o = {}
-			file_policy_destroy(&fp)
+			file_policy_ctx_destroy(&fpc)
 		}
 		file_o := &wex.each_file_o
-		disp := "<stdin>" if p == "-" else p
-		explicit_spec := file_spec_is_explicit(file_o, p, alloc)
-		sp, fr := detect_file_spec(file_o, p, alloc)
+		disp := "<stdin>" if open_p == "-" else open_p
+		explicit_spec := file_spec_is_explicit(file_o, open_p, alloc)
+		sp, fr := detect_file_spec(file_o, open_p, alloc)
 		fe, _ := engine.entry_of_spec(sp)
-		if explicit_spec && !check_xml_arrays_schema_binding(file_o, sp, p, stderr_w) {
+		if explicit_spec && !check_xml_arrays_schema_binding(file_o, sp, open_p, stderr_w) {
 			_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = false)
 			return EXIT_USAGE, true, false, false
 		}
-		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(fe), opts = file_o, spec_hint = sp if explicit_spec else nil)
+		v, rok := read_input_view(open_p, stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(fe), opts = file_o, spec_hint = sp if explicit_spec else nil)
 		if !rok {
 			_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = false)
 			return EXIT_RUNTIME if v.data_err else EXIT_OK, !v.data_err, false, false
@@ -193,9 +198,9 @@ run_jq_each_one_file :: proc(
 		b := v.data
 		probed := false
 		if !explicit_spec {
-			sp, fr, probed = resolve_input_spec(file_o, p, b, alloc)
+			sp, fr, probed = resolve_input_spec(file_o, open_p, b, alloc)
 			fe, _ = engine.entry_of_spec(sp)
-			if !check_xml_arrays_schema_binding(file_o, sp, p, stderr_w) {
+			if !check_xml_arrays_schema_binding(file_o, sp, open_p, stderr_w) {
 				input_view_release(&v)
 				_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = false)
 				return EXIT_USAGE, true, false, false
@@ -203,20 +208,13 @@ run_jq_each_one_file :: proc(
 		}
 		saved_xml_desc := sh.xml_schema_desc
 		defer sh.xml_schema_desc = saved_xml_desc
-		sh.xml_schema_desc = nil
-		if file_o.xml_arrays == .Schema && file_o.schema_file != "" {
-			if !has_cfg_rules && file_o.schema_file == o.schema_file && saved_xml_desc != nil {
-				sh.xml_schema_desc = saved_xml_desc
-			} else if .Xml_Arrays in fe.caps && xml_sc_cache != nil {
-				fsc, fsc_ok := schema_cache_get(xml_sc_cache, file_o, file_o.schema_file, stderr_w, stdin_override, strict_ddl_checks = false)
-				if !fsc_ok {
-					input_view_release(&v)
-					_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = false)
-					return EXIT_USAGE, true, false, false
-				}
-				sh.xml_schema_desc = fsc.description
-			}
+		xml_desc, xml_ok := resolve_file_xml_schema_desc(file_o, o, fe.caps, saved_xml_desc, xml_sc_cache, stdin_override, stderr_w)
+		if !xml_ok {
+			input_view_release(&v)
+			_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = false)
+			return EXIT_USAGE, true, false, false
 		}
+		sh.xml_schema_desc = xml_desc
 		if fr == .Seq && !file_o.skip_bad && !file_o.stream_errors && !seq_has_valid_leading_rs(b) {
 			_ = out_stream_flush(osink)
 			_ = report_seq_missing_rs(stderr_w, disp)
@@ -284,135 +282,67 @@ run_jq_each_files_parallel :: proc(
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
 ) -> (code: int, handled: bool) {
-	wave_cap := min(len(paths), (runner.threads + 1) * 4)
-	if wave_cap < 2 { return EXIT_OK, false }
+	if par_file_wave_cap(len(paths), runner) < 2 { return EXIT_OK, false }
 
 	guard: Locked_Allocator
 	lalloc := locked_allocator_of(&guard, alloc)
 	defer locked_allocator_destroy(&guard)
 
-	slots, serr := make([]Each_File_Slot, wave_cap, lalloc)
-	if serr != nil { return EXIT_OK, false }
-	inited := 0
-	cleanup_slots :: proc(slots: []Each_File_Slot, count: int, lalloc: runtime.Allocator) {
-		for i in 0 ..< count {
-			s := &slots[i]
+	w := Par_Wave_State{osink = osink, stderr_w = stderr_w, alloc = alloc, lalloc = lalloc, use_out_err = true}
+	wctx := Each_Wave_Ctx{o = o, cfg = cfg, plan = plan, jq_plan = jq_plan, sh = sh, stdin_override = stdin_override, show_labels = show_labels}
+	ops := Par_File_Wave_Ops(Each_File_Slot, Each_Wave_Ctx){
+		init_slot = proc(w: ^Par_Wave_State, c: ^Each_Wave_Ctx, s: ^Each_File_Slot) -> bool {
+			s.file_o, s.cfg = c.o^, c.cfg^
+			s.file_o.threads = 1
+			s.cfg.colors_owned, s.cfg.dropped_facts_bits = {}, 0
+			out_stream_init(&s.osink, bytes.buffer_to_stream(&s.bufs.out_buf), false, c.cfg.color)
+			out_stream_query_cap_init(&s.osink, c.o.budget.memory, 0)
+			slot_sh := shared_query_init_jq_borrowed(c.sh, &s.file_o, &s.cfg, c.jq_plan, &s.osink, strings.to_writer(&s.bufs.err_sb), w.lalloc)
+			if slot_sh == nil || slot_sh.init_oom {
+				if slot_sh != nil { shared_query_destroy(slot_sh) }
+				return false
+			}
+			slot_w, wok := new_query_worker(slot_sh, slot_sh.locked_alloc, true)
+			if !wok || slot_w == nil {
+				shared_query_destroy(slot_sh)
+				return false
+			}
+			slot_sh.serial_worker, s.sh, s.worker = slot_w, slot_sh, slot_w
+			return true
+		},
+		destroy_slot = proc(_: ^Each_Wave_Ctx, s: ^Each_File_Slot) {
 			if s.worker != nil { free_query_worker(s.worker) }
 			if s.sh != nil { shared_query_destroy(s.sh) }
-			bytes.buffer_destroy(&s.out_buf)
-			strings.builder_destroy(&s.err_sb)
-		}
-		delete(slots, lalloc)
-	}
-	for k in 0 ..< wave_cap {
-		s := &slots[k]
-		s.file_o = o^
-		s.file_o.threads = 1
-		s.cfg = cfg^
-		s.cfg.colors_owned = {}
-		s.cfg.dropped_facts_bits = 0
-		bytes.buffer_init_allocator(&s.out_buf, 0, 0, lalloc)
-		s.err_sb = strings.builder_make(lalloc)
-		out_stream_init(&s.osink, bytes.buffer_to_stream(&s.out_buf), false, cfg.color)
-		out_stream_query_cap_init(&s.osink, o.budget.memory, 0)
-		slot_sh := shared_query_init_jq_borrowed(sh, &s.file_o, &s.cfg, jq_plan, &s.osink, strings.to_writer(&s.err_sb), lalloc)
-		if slot_sh == nil || slot_sh.init_oom {
-			if slot_sh != nil { shared_query_destroy(slot_sh) }
-			bytes.buffer_destroy(&s.out_buf)
-			strings.builder_destroy(&s.err_sb)
-			cleanup_slots(slots, inited, lalloc)
-			return EXIT_OK, false
-		}
-		slot_w, wok := new_query_worker(slot_sh, slot_sh.locked_alloc, true)
-		if !wok || slot_w == nil {
-			shared_query_destroy(slot_sh)
-			bytes.buffer_destroy(&s.out_buf)
-			strings.builder_destroy(&s.err_sb)
-			cleanup_slots(slots, inited, lalloc)
-			return EXIT_OK, false
-		}
-		slot_sh.serial_worker = slot_w
-		s.sh = slot_sh
-		s.worker = slot_w
-		inited += 1
-	}
-	defer cleanup_slots(slots, inited, lalloc)
-
-	Each_Files_Job :: struct {
-		cfg:            ^Render_Config,
-		plan:           ^query.Plan,
-		slots:          []Each_File_Slot,
-		stdin_override: Maybe([]u8),
-		show_labels:    bool,
-		lalloc:         runtime.Allocator,
-	}
-
-	run_slot :: proc(arg: rawptr, k: int) {
-		j := (^Each_Files_Job)(arg)
-		s := &j.slots[k]
-		err_w := strings.to_writer(&s.err_sb)
-		emit := engine.Emitter{fn = out_sink_emit, data = &s.osink}
-		dummy_pin: Plan_Pin_State
-		s.fcode, s.open_err, s.halted, _ = run_jq_each_one_file(
-			&s.file_o, &s.cfg, j.plan, s.sh, s.worker, &s.osink, emit, &s.dummy_qw, &dummy_pin,
-			s.path, j.show_labels, j.stdin_override, nil, nil, nil, nil, false, 0, false, err_w, j.lalloc,
-			file_idx = s.file_idx,
-		)
-		if !out_stream_flush(&s.osink) || s.osink.failed {
-			s.io_fatal = true
-		}
-	}
-
-	job := Each_Files_Job{
-		cfg            = cfg,
-		plan           = plan,
-		slots          = slots,
-		stdin_override = stdin_override,
-		show_labels    = show_labels,
-		lalloc         = lalloc,
-	}
-
-	has_open_err, worst := false, EXIT_OK
-	for base := 0; base < len(paths); base += wave_cap {
-		wave_n := min(len(paths) - base, wave_cap)
-		for k in 0 ..< wave_n {
-			s := &slots[k]
-			bytes.buffer_reset(&s.out_buf)
-			strings.builder_reset(&s.err_sb)
+		},
+		prepare_slot = proc(_: ^Par_Wave_State, c: ^Each_Wave_Ctx, s: ^Each_File_Slot, path: string, file_idx: int, _: io.Writer) -> bool {
 			s.osink.failed, s.osink.io_err, s.osink.cursor, s.osink.total_written, s.osink.open_line, s.osink.last_byte = false, .None, 0, 0, false, 0
 			s.osink.output_exceeded, s.osink.reported = false, false
-			out_stream_query_cap_init(&s.osink, o.budget.memory, 0)
-			s.path = paths[base + k]
-			s.file_idx = base + k
-			s.fcode, s.open_err, s.halted, s.io_fatal = EXIT_OK, false, false, false
-		}
-
-		tape.fan_each(runner, wave_n, run_slot, &job)
-
-		for k in 0 ..< wave_n {
-			s := &slots[k]
-			if bytes.buffer_length(&s.out_buf) > 0 {
-				if !out_stream_write(osink, bytes.buffer_to_bytes(&s.out_buf)) {
-					return report_out_stream_error(osink, stderr_w), true
-				}
-			}
-			if strings.builder_len(s.err_sb) > 0 && stderr_w.procedure != nil {
-				_, _ = io.write_string(stderr_w, strings.to_string(s.err_sb))
-			}
-			if s.osink.output_exceeded {
-				return report_out_stream_error(&s.osink, stderr_w), true
-			}
-			if s.io_fatal || osink.failed {
-				return report_out_stream_error(osink, stderr_w), true
-			}
-			if s.halted {
-				return s.fcode, true
-			}
-			if s.open_err { has_open_err = true }
-			worst = max(worst, s.fcode)
-		}
+			out_stream_query_cap_init(&s.osink, c.o.budget.memory, 0)
+			s.path, s.file_idx, s.halted, s.io_fatal = path, file_idx, false, false
+			return true
+		},
+		run_slot = proc(w: ^Par_Wave_State, c: ^Each_Wave_Ctx, s: ^Each_File_Slot) {
+			emit := engine.Emitter{fn = out_sink_emit, data = &s.osink}
+			dummy_pin: Plan_Pin_State
+			s.code, s.open_err, s.halted, _ = run_jq_each_one_file(
+				&s.file_o, &s.cfg, c.plan, s.sh, s.worker, &s.osink, emit, &s.dummy_qw, &dummy_pin,
+				s.path, c.show_labels, c.stdin_override, nil, nil, nil, nil, false, 0, false, strings.to_writer(&s.bufs.err_sb), w.lalloc,
+				file_idx = s.file_idx,
+			)
+			if !out_stream_flush(&s.osink) || s.osink.failed { s.io_fatal = true }
+		},
+		on_drain = proc(w: ^Par_Wave_State, _: ^Each_Wave_Ctx, s: ^Each_File_Slot) -> bool {
+			if s.osink.output_exceeded { w.fatal_code = report_out_stream_error(&s.osink, w.stderr_w); return false }
+			if s.io_fatal || w.osink.failed { w.fatal_code = report_out_stream_error(w.osink, w.stderr_w); return false }
+			if s.halted { w.fatal_code = s.code; return false }
+			return true
+		},
 	}
-	return EXIT_USAGE if has_open_err else worst, true
+
+	par_file_wave_run(Each_File_Slot, paths, runner, &w, &wctx, ops)
+	if !w.handled { return EXIT_OK, false }
+	if w.fatal_ret { return w.fatal_code, true }
+	return EXIT_USAGE if w.has_open_err else w.worst, true
 }
 
 @(private)
@@ -439,7 +369,7 @@ run_jq_each_files :: proc(
 	xml_sc_cache: ^Schema_Cache = nil,
 ) -> int {
 	show_labels := !o.no_filename
-	has_cfg_rules := o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
+	has_cfg_rules := has_project_rules(o)
 	to_e, has_to_e := engine.entry_of_spec(cfg.to_spec)
 	is_yaml_out := has_to_e && to_e.family == .Yaml
 	can_par_each := jq_plan != nil && len(paths) >= 2 && o.threads != 1 &&

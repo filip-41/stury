@@ -23,9 +23,19 @@ unknown_allocator :: proc() -> runtime.Allocator {
 	return {unknown_alloc_proc, nil}
 }
 
+// An allocator that refuses every call with `.Out_Of_Memory`.
+refusing_allocator :: proc() -> runtime.Allocator {
+	return {refusing_alloc_proc, nil}
+}
+
 @(private = "file")
 unknown_alloc_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
 	return nil, .Mode_Not_Implemented
+}
+
+@(private = "file")
+refusing_alloc_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
+	return nil, .Out_Of_Memory
 }
 
 @(private = "file")
@@ -103,4 +113,91 @@ poisoning_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignme
 		if old_memory != nil { mem.set(old_memory, POISON, old_size) }
 	}
 	return p.backing.procedure(p.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+Short_Mode :: enum u8 {
+	Nil_Slice,   // returns `(nil, nil)`
+	One_Short,   // allocates `max(size - 1, 1)` bytes
+	Half_Capped, // frees `old_memory` on resize, allocates `min(max(size / 2, 1), cap_bytes > 0 ? cap_bytes : 64)`
+	Capped,      // frees `old_memory` on resize, allocates `min(max(size - 1, cap_bytes), cap_bytes)`
+}
+
+// An allocator over `backing` that returns a short slice on its `short_at`th allocation (0-indexed; sticky when
+// `sticky` is true, or only on `short_at` when false). Includes `.Resize`/`.Resize_Non_Zeroed` when `include_resize`.
+Short_Resize_Alloc :: struct {
+	backing:        runtime.Allocator,
+	short_at:       int,
+	count:          int,
+	mode:           Short_Mode,
+	cap_bytes:      int,
+	sticky:         bool,
+	include_resize: bool,
+}
+
+short_resize_allocator :: proc(s: ^Short_Resize_Alloc) -> runtime.Allocator {
+	return {short_resize_proc, s}
+}
+
+@(private = "file")
+short_resize_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
+	s := (^Short_Resize_Alloc)(data)
+	is_alloc := mode == .Alloc || mode == .Alloc_Non_Zeroed
+	is_resize := mode == .Resize || mode == .Resize_Non_Zeroed
+	if is_alloc || (s.include_resize && is_resize) {
+		idx := s.count
+		s.count += 1
+		hit := idx >= s.short_at if s.sticky else idx == s.short_at
+		if hit {
+			switch s.mode {
+			case .Nil_Slice:
+				return nil, nil
+			case .One_Short:
+				return s.backing.procedure(s.backing.data, mode, max(size - 1, 1), alignment, old_memory, old_size, loc)
+			case .Half_Capped:
+				lim := s.cap_bytes if s.cap_bytes > 0 else 64
+				tiny := min(max(size / 2, 1), lim)
+				if is_resize {
+					_, _ = s.backing.procedure(s.backing.data, .Free, 0, alignment, old_memory, old_size, loc)
+				}
+				return s.backing.procedure(s.backing.data, .Alloc_Non_Zeroed, tiny, alignment, nil, 0, loc)
+			case .Capped:
+				kept := min(max(size - 1, s.cap_bytes), s.cap_bytes)
+				if is_resize {
+					_, _ = s.backing.procedure(s.backing.data, .Free, 0, alignment, old_memory, old_size, loc)
+				}
+				return s.backing.procedure(s.backing.data, .Alloc_Non_Zeroed, kept, alignment, nil, 0, loc)
+			}
+		}
+	}
+	return s.backing.procedure(s.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// An allocator over `backing` that tracks net live bytes via `held` (`+len(res)` on alloc, `-old_size` on free)
+// and optionally refuses `.Resize`/`.Resize_Non_Zeroed` with `.Mode_Not_Implemented` when `no_resize` is true.
+Sized_Alloc :: struct {
+	backing:   runtime.Allocator,
+	held:      int,
+	no_resize: bool,
+}
+
+sized_allocator :: proc(s: ^Sized_Alloc) -> runtime.Allocator {
+	return {sized_alloc_proc, s}
+}
+
+@(private = "file")
+sized_alloc_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
+	s := (^Sized_Alloc)(data)
+	if s.no_resize && (mode == .Resize || mode == .Resize_Non_Zeroed) {
+		return nil, .Mode_Not_Implemented
+	}
+	res, err := s.backing.procedure(s.backing.data, mode, size, alignment, old_memory, old_size, loc)
+	if err == nil {
+		#partial switch mode {
+		case .Alloc, .Alloc_Non_Zeroed:
+			s.held += len(res)
+		case .Free:
+			s.held -= old_size
+		}
+	}
+	return res, err
 }

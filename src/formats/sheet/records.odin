@@ -10,6 +10,8 @@ Records :: struct {
 	using records:      tape.Records,
 	spec:               Spec,
 	inited:             bool,
+	stream_tried:       bool,
+	stream:             ^Xlsx_Stream,
 	wb:                 Parsed_Workbook,
 	row_idx:            int,
 	total_rows:         int,
@@ -30,8 +32,13 @@ Records :: struct {
 @(private = "file")
 records_release :: proc(base: ^tape.Records) {
 	r := container_of(base, Records, "records")
+	if r.stream != nil {
+		xlsx_stream_destroy(r.stream)
+		r.stream = nil
+	}
 	workbook_destroy(&r.wb)
 	r.inited = false
+	r.stream_tried = false
 }
 
 // Opens a framed record reader over an XLSX or ODS buffer.
@@ -145,13 +152,67 @@ records_scan :: proc(
 	read := tape.Read_Options{},
 	allocator := context.allocator,
 ) -> int {
-	_ = read
-	if !records_ensure_init(r, allocator) {
+	if r.at == .Done {
 		return 0
 	}
 	f := &FORMATS[r.spec]
 	if demand != nil && !tape.path_dups(f, r.opts) {
 		r.err, r.at = tape.Bad_Option{"dups"}, .Done
+		return 0
+	}
+
+	if !r.inited && !r.stream_tried && r.spec == .Xlsx {
+		r.stream_tried = true
+		st, opened, serr := xlsx_stream_try_open(r.src, r.opts, allocator)
+		if serr != nil {
+			r.err, r.at = serr, .Done
+			return 0
+		}
+		if opened {
+			r.stream = st
+			r.inited = true
+			r.at = .Open
+		}
+	}
+
+	if r.stream != nil {
+		cap_n := min(len(out), len(docs))
+		if cap_n == 0 {
+			return 0
+		}
+		balloc := tape.record_block_batch(&r.block, allocator)
+		filled := 0
+		for filled < cap_n {
+			doc, ok, berr := xlsx_stream_next_doc(r.stream, f, read.keep_origins, balloc)
+			if berr != nil {
+				r.err, r.at = berr, .Done
+				break
+			}
+			if !ok {
+				r.at = .Done
+				break
+			}
+			if demand != nil && len(demand.paths) > 0 {
+				qdoc, qerr := ops_build.query(tape.Reader{doc = &doc}, demand, r.opts, balloc)
+				if qerr != nil {
+					r.err, r.at = qerr, .Done
+					break
+				}
+				doc.partial = qdoc.partial
+				qdoc.partial = nil
+			}
+			doc.flags += {.Borrowed}
+			doc.flags -= {.Owns_Src}
+			out[filled] = {lo = 0, hi = u64(len(r.src))}
+			docs[filled] = doc
+			r.index += 1
+			r.row_idx += 1
+			filled += 1
+		}
+		return filled
+	}
+
+	if !records_ensure_init(r, allocator) {
 		return 0
 	}
 	if r.row_idx >= r.total_rows {
@@ -193,7 +254,7 @@ records_scan :: proc(
 	filled := 0
 	ps := &r.wb.sheets[0]
 	for filled < cap_n && r.row_idx < r.total_rows {
-		doc, berr := build_single_row_doc(&r.wb, ps, r, f, balloc)
+		doc, berr := build_single_row_doc(&r.wb, ps, r, f, read.keep_origins, balloc)
 		if berr != nil {
 			r.err, r.at = berr, .Done
 			break
@@ -221,6 +282,59 @@ records_scan :: proc(
 	return filled
 }
 
+@(private, require_results)
+make_single_row_sheet_ext_raw :: proc(
+	sh_name: string,
+	row_num: u32,
+	col_map: []u32,
+	col_offset: u32,
+	col_limit: u32,
+	no_header: bool,
+	balloc: runtime.Allocator,
+) -> (ext: ^tape.Doc_Ext, err: runtime.Allocator_Error) {
+	entries := [1]tape.Sheet_Map_Entry{{
+		name_lo    = 0,
+		name_n     = u32(len(sh_name)),
+		row_lo     = 0,
+		row_n      = 1,
+		col_lo     = 0,
+		col_n      = u32(len(col_map)),
+		col_offset = col_offset,
+		col_limit  = col_limit,
+	}}
+	rnums := [1]u32{row_num}
+	flags: tape.Sheet_Map_Flags = {.Single_Row}
+	if no_header { flags += {.No_Header} }
+	view := tape.Sheet_Map_View{
+		sheets   = entries[:],
+		row_nums = rnums[:],
+		col_map  = col_map,
+		bytes    = transmute([]u8)sh_name,
+		flags    = flags,
+	}
+	meta := tape.sheet_map_pack(view, balloc) or_return
+	return tape.ext_make(tape.Doc_Ext{sheet = tape.Sheet_Map{meta = meta}}, balloc)
+}
+
+@(private = "file", require_results)
+make_single_row_sheet_ext :: proc(
+	wb: ^Parsed_Workbook,
+	ps: ^Parsed_Sheet,
+	row_num: u32,
+	no_header: bool,
+	balloc: runtime.Allocator,
+) -> (ext: ^tape.Doc_Ext, err: runtime.Allocator_Error) {
+	return make_single_row_sheet_ext_raw(
+		wb_str(wb, ps.name_lo, ps.name_n),
+		row_num,
+		ps.col_map[:],
+		ps.col_offset,
+		ps.col_limit,
+		no_header,
+		balloc,
+	)
+}
+
 // Builds one streamed row document from the geometry cached on `r` by `records_ensure_init`:
 // no workbook/row rescans happen here, so streaming stays O(rows) overall instead of O(rows^2).
 @(private = "file", require_results)
@@ -229,10 +343,11 @@ build_single_row_doc :: proc(
 	ps: ^Parsed_Sheet,
 	r: ^Records,
 	f: ^tape.Format,
+	keep_origins: bool,
 	balloc: runtime.Allocator,
 ) -> (doc: tape.Document, err: tape.Error) {
 	row_idx := r.row_idx
-	has_facts := len(ps.formulas) > 0 || len(ps.comments) > 0 || len(ps.merges) > 0
+	has_facts := len(ps.formulas) > 0 || len(ps.comments) > 0 || len(ps.merges) > 0 || len(ps.links) > 0
 	row_present := r.wb_present
 	if sheet_opts_of(r.opts).no_header {
 		prow := ps.rows[r.no_header_start + row_idx]
@@ -268,6 +383,10 @@ build_single_row_doc :: proc(
 				append_cell_facts(wb, ps, prow.row_num, sheet_phys_col(ps, ci), tape.Node_Index(1 + ci), slab, &slab_pos, &facts_dyn, &row_present) or_return
 			}
 		}
+		row_ext: ^tape.Doc_Ext
+		if keep_origins {
+			row_ext = make_single_row_sheet_ext(wb, ps, prow.row_num, true, balloc) or_return
+		}
 		return {
 			src        = slab[:int(slab_pos)],
 			nodes      = nodes,
@@ -277,6 +396,7 @@ build_single_row_doc :: proc(
 			flags      = r.wb_flags,
 			present    = row_present,
 			root_close = slab_pos,
+			ext        = row_ext,
 			allocator  = balloc,
 		}, nil
 	}
@@ -318,9 +438,9 @@ build_single_row_doc :: proc(
 	hdr_scratch: [64]u8
 	if virtual {
 		for ci in 0 ..< ncols {
-			hname := col_index_to_letters(ci, hdr_scratch[:])
+			hname := sheet_virtual_header_text(wb, ps, ci, hdr_scratch[:])
 			klo := slab_write_bytes(slab, &slab_pos, transmute([]u8)hname)
-			nodes[1 + 2 * ci] = {lo = klo, n = u32(len(hname)), kind = .String, role = .Key, spelling = 0}
+			nodes[1 + 2 * ci] = {lo = klo, n = u32(len(hname)), kind = .String, role = .Key, spelling = string_spelling(wb, hname)}
 			vc := rcells[ci] if ci < len(rcells) else Cell{kind = .Empty}
 			vnode := tape.Node_Index(1 + 2 * ci + 1)
 			nodes[vnode] = cell_to_node_slab(wb, vc, slab, &slab_pos)
@@ -344,6 +464,10 @@ build_single_row_doc :: proc(
 			}
 		}
 	}
+	row_ext: ^tape.Doc_Ext
+	if keep_origins {
+		row_ext = make_single_row_sheet_ext(wb, ps, prow.row_num, false, balloc) or_return
+	}
 	return {
 		src        = slab[:int(slab_pos)],
 		nodes      = nodes,
@@ -353,6 +477,7 @@ build_single_row_doc :: proc(
 		flags      = r.wb_flags,
 		present    = row_present,
 		root_close = slab_pos,
+		ext        = row_ext,
 		allocator  = balloc,
 	}, nil
 }

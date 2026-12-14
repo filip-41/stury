@@ -40,9 +40,10 @@ FACT_CATALOG := [?]Fact_Info {
 	{"attrs",          .Attribute,      false, .Markup},
 	{"formula",        .Formula,        false, .Property},
 	{"merge",          .Merge,          true,  .Property},
+	{"link",           .Link,           false, .Property},
 }
 
-FACT_LIST :: "comment, comment_inline, comment_foot, tag, anchor, alias, template_syntax, style, name, namespace, content, pi, doctype, directives, attrs, formula, merge, comment_head, head_comment, inline_comment, foot_comment"
+FACT_LIST :: "comment, comment_inline, comment_foot, tag, anchor, alias, template_syntax, style, name, namespace, content, pi, doctype, directives, attrs, formula, merge, link, comment_head, head_comment, inline_comment, foot_comment"
 
 @(private = "file")
 catalog_kind :: proc "contextless" (name: string) -> (tape.Fact_Kind, bool) {
@@ -327,7 +328,7 @@ read_base_node_fact :: proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index, kind: 
 		return read_fact_array(h, doc, at, {kind}, trim_comment = true)
 	case .Tag:
 		return read_tag(h, doc, at)
-	case .Anchor, .Alias, .Doctype, .Formula, .Merge:
+	case .Anchor, .Alias, .Doctype, .Formula, .Merge, .Link:
 		if kind in doc.present {
 			for f in tape.facts_of(doc, at) {
 				if f.kind == kind {

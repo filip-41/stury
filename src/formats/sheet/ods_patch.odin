@@ -12,7 +12,7 @@ import "stury:lib/ops/edit"
 // insert/update/delete for `.@formula` (splicing `xmlns:of` onto `<office:document-content>`
 // when absent) and `.@comment` (`<office:annotation>`, preserving `<dc:creator>`/`<dc:date>`).
 
-@(private = "file")
+@(private)
 ODS_OF_NS_DECL :: ` xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2"`
 
 @(private = "file")
@@ -485,7 +485,7 @@ ods_format_patched_cell :: proc(
 }
 
 // Formats a brand-new `<table:table-row>...</table:table-row>` for `cells` (sorted ascending by col).
-@(private = "file", require_results)
+@(private, require_results)
 ods_format_new_row :: proc(
 	dst: ^[dynamic]u8,
 	cells: []Cell_Patch,
@@ -994,6 +994,7 @@ ods_patch_content_xml :: proc(
 				cur_d := xr.depth + (1 if tok.self_closing else 0)
 				if cur_d == cell_depth + 1 {
 					if loc == "annotation" && !tok.self_closing {
+						tscans[cur_tscan_idx].rows[cur_row_idx].has_data = true
 						in_annot = true
 						annot_depth = xr.depth
 					} else if (loc == "p" || loc == "h") && !tok.self_closing {
@@ -1217,7 +1218,7 @@ ods_patch_content_xml :: proc(
 						ods_emit_with_repeat(&repl, elem_bytes, rs.open_lo, rs.open_hi, rs.self_closing, rs.has_rep_attr, rs.rep_attr_lo, rs.rep_attr_hi, rs.rep_attr_nm, r_u64 - cur) or_return
 					}
 					if op.deleted {
-						if has_surviving && r_u64 < max_surviving_row {
+						if has_surviving && r_u64 < max_surviving_row && !pl.compact_deleted_rows {
 							pending_ph += 1
 						} else {
 							flush_empty_rows(&repl, &pending_ph) or_return

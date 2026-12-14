@@ -963,31 +963,66 @@ parquet_agg_scan_stats :: proc(t: ^testing.T) {
 }
 
 @(private = "file")
-append_int :: proc(buf: ^[dynamic]u8, v: int) {
-	digits: [20]u8
-	k := len(digits)
-	x := v
-	for {
-		k -= 1
-		digits[k] = u8('0' + x % 10)
-		x /= 10
-		if x == 0 { break }
-	}
-	append(buf, ..digits[k:])
-}
-
-@(private = "file")
-pq_readback_json :: proc(t: ^testing.T, pq: []u8) -> string {
-	testing.expect_value(t, parquet.validate(pq), nil)
+pq_readback_json :: proc(t: ^testing.T, pq: []u8, loc := #caller_location) -> string {
+	testing.expect_value(t, parquet.validate(pq), nil, loc = loc)
 	pdoc, berr := parquet.build(pq)
-	testing.expectf(t, berr == nil, "parquet rebuild failed: %v", berr)
+	testing.expectf(t, berr == nil, "parquet rebuild failed: %v", berr, loc = loc)
 	defer tape.destroy(&pdoc)
 	out_json, _, jwerr := json.write(&pdoc)
-	testing.expect_value(t, jwerr, nil)
+	testing.expect_value(t, jwerr, nil, loc = loc)
 	defer delete(out_json)
 	out := make([]u8, len(out_json))
 	copy(out, out_json)
 	return string(out)
+}
+
+@(private = "file")
+pq_infer_schema :: proc(t: ^testing.T, docs: []^tape.Document, label := "", alloc := context.allocator, loc := #caller_location) -> parquet.Stream_Schema {
+	acc: parquet.Schema_Accum
+	parquet.schema_accum_init(&acc, alloc)
+	for d, i in docs {
+		testing.expectf(t, parquet.schema_accum_add(&acc, d, tape.ROOT), "%s prescan chunk %d", label, i, loc = loc)
+	}
+	return parquet.schema_accum_finish(&acc)
+}
+
+@(private = "file")
+pq_stream_write_docs :: proc(
+	t: ^testing.T,
+	docs: []^tape.Document,
+	enc := parquet.DEFAULT_ENCODE_OPTIONS,
+	label := "",
+	alloc := context.allocator,
+	loc := #caller_location,
+) -> bytes.Buffer {
+	inferred := pq_infer_schema(t, docs, label, alloc, loc)
+	defer parquet.destroy_stream_schema(&inferred)
+
+	buf: bytes.Buffer
+	bytes.buffer_init_allocator(&buf, 0, 1024, alloc)
+	sw: parquet.Stream_Writer
+	ok, werr := parquet.stream_writer_begin_inferred(&sw, bytes.buffer_to_stream(&buf), {}, enc, &inferred, alloc)
+	testing.expectf(t, ok && werr == nil, "%s stream begin ok=%v err=%v", label, ok, werr, loc = loc)
+	defer parquet.stream_writer_destroy(&sw)
+	for d in docs {
+		testing.expect_value(t, parquet.stream_writer_write_doc(&sw, d, tape.ROOT), nil, loc = loc)
+	}
+	testing.expect_value(t, parquet.stream_writer_finish(&sw), nil, loc = loc)
+	return buf
+}
+
+@(private = "file")
+pq_stream_roundtrip_json :: proc(
+	t: ^testing.T,
+	docs: []^tape.Document,
+	enc := parquet.DEFAULT_ENCODE_OPTIONS,
+	label := "",
+	alloc := context.allocator,
+	loc := #caller_location,
+) -> string {
+	buf := pq_stream_write_docs(t, docs, enc, label, alloc, loc)
+	defer bytes.buffer_destroy(&buf)
+	return pq_readback_json(t, bytes.buffer_to_bytes(&buf), loc)
 }
 
 // Buffered-vs-streamed parity through the prescan stream writer: widening,
@@ -996,20 +1031,18 @@ pq_readback_json :: proc(t: ^testing.T, pq: []u8) -> string {
 @(test)
 parquet_prescan_streamed_vs_buffered_parity :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	Case :: struct {
-		name:     string,
-		chunk1:   string,
-		chunk2:   string,
-		combined: string,
+	cases := [?]struct {
+		name, chunk1, chunk2, combined: string,
+	}{
+		{"widening", `[{"v":1},{"v":2}]`, `[{"v":1.5}]`, `[{"v":1},{"v":2},{"v":1.5}]`},
+		{"neg_u64", `[{"v":-1}]`, `[{"v":18446744073709551615}]`, `[{"v":-1},{"v":18446744073709551615}]`},
+		{"u64", `[{"v":9223372036854775808}]`, `[{"v":5}]`, `[{"v":9223372036854775808},{"v":5}]`},
+		{"late_gone", `[{"a":1,"b":"x"},{"a":2,"b":"y"}]`, `[{"a":3,"c":true}]`, `[{"a":1,"b":"x"},{"a":2,"b":"y"},{"a":3,"c":true}]`},
+		{"all_null", `[{"a":1,"n":null}]`, `[{"a":2,"n":null}]`, `[{"a":1,"n":null},{"a":2,"n":null}]`},
+		{"nulls", `[{"a":1,"b":10},{"a":null,"b":20}]`, `[{"a":3,"b":null}]`, `[{"a":1,"b":10},{"a":null,"b":20},{"a":3,"b":null}]`},
 	}
-	cases := [?]Case{
-		{name = "widening", chunk1 = `[{"v":1},{"v":2}]`, chunk2 = `[{"v":1.5}]`, combined = `[{"v":1},{"v":2},{"v":1.5}]`},
-		{name = "neg_u64", chunk1 = `[{"v":-1}]`, chunk2 = `[{"v":18446744073709551615}]`, combined = `[{"v":-1},{"v":18446744073709551615}]`},
-		{name = "u64", chunk1 = `[{"v":9223372036854775808}]`, chunk2 = `[{"v":5}]`, combined = `[{"v":9223372036854775808},{"v":5}]`},
-		{name = "late_gone", chunk1 = `[{"a":1,"b":"x"},{"a":2,"b":"y"}]`, chunk2 = `[{"a":3,"c":true}]`, combined = `[{"a":1,"b":"x"},{"a":2,"b":"y"},{"a":3,"c":true}]`},
-		{name = "all_null", chunk1 = `[{"a":1,"n":null}]`, chunk2 = `[{"a":2,"n":null}]`, combined = `[{"a":1,"n":null},{"a":2,"n":null}]`},
-		{name = "nulls", chunk1 = `[{"a":1,"b":10},{"a":null,"b":20}]`, chunk2 = `[{"a":3,"b":null}]`, combined = `[{"a":1,"b":10},{"a":null,"b":20},{"a":3,"b":null}]`},
-	}
+	enc2 := parquet.DEFAULT_ENCODE_OPTIONS
+	enc2.row_group_rows = 2
 	for c in cases {
 		d1, e1 := json.build(transmute([]u8)c.chunk1)
 		testing.expect_value(t, e1, nil)
@@ -1027,26 +1060,7 @@ parquet_prescan_streamed_vs_buffered_parity :: proc(t: ^testing.T) {
 		want := pq_readback_json(t, bpq)
 		defer delete(transmute([]u8)want)
 
-		acc: parquet.Schema_Accum
-		parquet.schema_accum_init(&acc, context.allocator)
-		testing.expectf(t, parquet.schema_accum_add(&acc, &d1, tape.ROOT), "%s prescan chunk1", c.name)
-		testing.expectf(t, parquet.schema_accum_add(&acc, &d2, tape.ROOT), "%s prescan chunk2", c.name)
-		inferred := parquet.schema_accum_finish(&acc)
-		defer parquet.destroy_stream_schema(&inferred)
-
-		buf: bytes.Buffer
-		bytes.buffer_init_allocator(&buf, 0, 1024, context.allocator)
-		defer bytes.buffer_destroy(&buf)
-		sw: parquet.Stream_Writer
-		enc := parquet.DEFAULT_ENCODE_OPTIONS
-		enc.row_group_rows = 2
-		ok, werr := parquet.stream_writer_begin_inferred(&sw, bytes.buffer_to_stream(&buf), {}, enc, &inferred, context.allocator)
-		testing.expectf(t, ok && werr == nil, "%s stream begin ok=%v err=%v", c.name, ok, werr)
-		defer parquet.stream_writer_destroy(&sw)
-		testing.expect_value(t, parquet.stream_writer_write_doc(&sw, &d1, tape.ROOT), nil)
-		testing.expect_value(t, parquet.stream_writer_write_doc(&sw, &d2, tape.ROOT), nil)
-		testing.expect_value(t, parquet.stream_writer_finish(&sw), nil)
-		got := pq_readback_json(t, bytes.buffer_to_bytes(&buf))
+		got := pq_stream_roundtrip_json(t, {&d1, &d2}, enc2, c.name)
 		defer delete(transmute([]u8)got)
 		testing.expectf(t, got == want, "%s streamed=%s buffered=%s", c.name, got, want)
 	}
@@ -1064,28 +1078,13 @@ parquet_prescan_streamed_vs_buffered_parity :: proc(t: ^testing.T) {
 		want := pq_readback_json(t, bpq)
 		defer delete(transmute([]u8)want)
 
-		acc: parquet.Schema_Accum
-		parquet.schema_accum_init(&acc, context.allocator)
-		testing.expect(t, parquet.schema_accum_add(&acc, &d1, tape.ROOT))
-		inferred := parquet.schema_accum_finish(&acc)
-		defer parquet.destroy_stream_schema(&inferred)
-		buf: bytes.Buffer
-		bytes.buffer_init_allocator(&buf, 0, 1024, context.allocator)
-		defer bytes.buffer_destroy(&buf)
-		sw: parquet.Stream_Writer
-		ok, werr := parquet.stream_writer_begin_inferred(&sw, bytes.buffer_to_stream(&buf), {}, parquet.DEFAULT_ENCODE_OPTIONS, &inferred, context.allocator)
-		testing.expectf(t, ok && werr == nil, "dups=%v stream begin ok=%v err=%v", pol, ok, werr)
-		defer parquet.stream_writer_destroy(&sw)
-		testing.expect_value(t, parquet.stream_writer_write_doc(&sw, &d1, tape.ROOT), nil)
-		testing.expect_value(t, parquet.stream_writer_finish(&sw), nil)
-		got := pq_readback_json(t, bytes.buffer_to_bytes(&buf))
+		got := pq_stream_roundtrip_json(t, {&d1}, parquet.DEFAULT_ENCODE_OPTIONS, "dups")
 		defer delete(transmute([]u8)got)
 		testing.expectf(t, got == want, "dups=%v streamed=%s buffered=%s", pol, got, want)
 	}
 
 	// Tabular (CSV) document through the prescan stream writer.
-	csv_src := "a,b\n1,x\n2,y\n"
-	cdoc, cerr := dsv.build(transmute([]u8)csv_src, .Csv, {format = tape.Dsv_Options{infer = true}})
+	cdoc, cerr := dsv.build(transmute([]u8)string("a,b\n1,x\n2,y\n"), .Csv, {format = tape.Dsv_Options{infer = true}})
 	testing.expect_value(t, cerr, nil)
 	defer tape.destroy(&cdoc)
 	bpq2, _, bwerr2 := parquet.write(&cdoc, .Parquet, {}, parquet.DEFAULT_ENCODE_OPTIONS)
@@ -1093,21 +1092,7 @@ parquet_prescan_streamed_vs_buffered_parity :: proc(t: ^testing.T) {
 	defer delete(bpq2)
 	want2 := pq_readback_json(t, bpq2)
 	defer delete(transmute([]u8)want2)
-	acc2: parquet.Schema_Accum
-	parquet.schema_accum_init(&acc2, context.allocator)
-	testing.expect(t, parquet.schema_accum_add(&acc2, &cdoc, tape.ROOT), "csv prescan")
-	inferred2 := parquet.schema_accum_finish(&acc2)
-	defer parquet.destroy_stream_schema(&inferred2)
-	buf2: bytes.Buffer
-	bytes.buffer_init_allocator(&buf2, 0, 1024, context.allocator)
-	defer bytes.buffer_destroy(&buf2)
-	sw2: parquet.Stream_Writer
-	ok2, werr2 := parquet.stream_writer_begin_inferred(&sw2, bytes.buffer_to_stream(&buf2), {}, parquet.DEFAULT_ENCODE_OPTIONS, &inferred2, context.allocator)
-	testing.expectf(t, ok2 && werr2 == nil, "csv stream begin ok=%v err=%v", ok2, werr2)
-	defer parquet.stream_writer_destroy(&sw2)
-	testing.expect_value(t, parquet.stream_writer_write_doc(&sw2, &cdoc, tape.ROOT), nil)
-	testing.expect_value(t, parquet.stream_writer_finish(&sw2), nil)
-	got2 := pq_readback_json(t, bytes.buffer_to_bytes(&buf2))
+	got2 := pq_stream_roundtrip_json(t, {&cdoc}, parquet.DEFAULT_ENCODE_OPTIONS, "csv")
 	defer delete(transmute([]u8)got2)
 	testing.expectf(t, got2 == want2, "csv streamed=%s buffered=%s", got2, want2)
 }
@@ -1118,15 +1103,13 @@ parquet_prescan_streamed_vs_buffered_parity :: proc(t: ^testing.T) {
 @(test)
 parquet_prescan_dup_mixed_type_parity :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	Case :: struct {
-		name: string,
-		src:  string,
-	}
-	cases := [?]Case{
-		{name = "int_float", src = `[{"a":1,"a":2.5},{"a":3,"a":4.5}]`},
-		{name = "float_int", src = `[{"a":2.5,"a":1},{"a":4.5,"a":3}]`},
-		{name = "neg_u64", src = `[{"a":-1,"a":18446744073709551615},{"a":-2,"a":9223372036854775808}]`},
-		{name = "u64_neg", src = `[{"a":18446744073709551615,"a":-1},{"a":9223372036854775808,"a":-2}]`},
+	cases := [?]struct {
+		name, src: string,
+	}{
+		{"int_float", `[{"a":1,"a":2.5},{"a":3,"a":4.5}]`},
+		{"float_int", `[{"a":2.5,"a":1},{"a":4.5,"a":3}]`},
+		{"neg_u64", `[{"a":-1,"a":18446744073709551615},{"a":-2,"a":9223372036854775808}]`},
+		{"u64_neg", `[{"a":18446744073709551615,"a":-1},{"a":9223372036854775808,"a":-2}]`},
 	}
 	for pol in ([?]tape.Duplicates{.First, .Group, .Last}) {
 		for c in cases {
@@ -1140,21 +1123,7 @@ parquet_prescan_dup_mixed_type_parity :: proc(t: ^testing.T) {
 			want := pq_readback_json(t, bpq)
 			defer delete(transmute([]u8)want)
 
-			acc: parquet.Schema_Accum
-			parquet.schema_accum_init(&acc, context.allocator)
-			testing.expectf(t, parquet.schema_accum_add(&acc, &d1, tape.ROOT), "%s dups=%v prescan", c.name, pol)
-			inferred := parquet.schema_accum_finish(&acc)
-			defer parquet.destroy_stream_schema(&inferred)
-			buf: bytes.Buffer
-			bytes.buffer_init_allocator(&buf, 0, 1024, context.allocator)
-			defer bytes.buffer_destroy(&buf)
-			sw: parquet.Stream_Writer
-			ok, werr := parquet.stream_writer_begin_inferred(&sw, bytes.buffer_to_stream(&buf), {}, parquet.DEFAULT_ENCODE_OPTIONS, &inferred, context.allocator)
-			testing.expectf(t, ok && werr == nil, "%s dups=%v stream begin ok=%v err=%v", c.name, pol, ok, werr)
-			defer parquet.stream_writer_destroy(&sw)
-			testing.expect_value(t, parquet.stream_writer_write_doc(&sw, &d1, tape.ROOT), nil)
-			testing.expect_value(t, parquet.stream_writer_finish(&sw), nil)
-			got := pq_readback_json(t, bytes.buffer_to_bytes(&buf))
+			got := pq_stream_roundtrip_json(t, {&d1}, parquet.DEFAULT_ENCODE_OPTIONS, c.name)
 			defer delete(transmute([]u8)got)
 			testing.expectf(t, got == want, "%s dups=%v streamed=%s buffered=%s", c.name, pol, got, want)
 		}
@@ -1187,24 +1156,9 @@ parquet_stream_writer_tracking_allocator_and_edges :: proc(t: ^testing.T) {
 		// Non-empty object-row stream (exercises stream_write_object_rows with distinct allocator).
 		d1, e1 := json.build(transmute([]u8)string(`[{"a":1,"b":"x"},{"a":2,"b":null}]`), .Json, {}, talloc)
 		testing.expect_value(t, e1, nil)
-		acc: parquet.Schema_Accum
-		parquet.schema_accum_init(&acc, talloc)
-		testing.expect(t, parquet.schema_accum_add(&acc, &d1, tape.ROOT))
-		inferred := parquet.schema_accum_finish(&acc)
-
-		buf: bytes.Buffer
-		bytes.buffer_init_allocator(&buf, 0, 256, talloc)
-		sw: parquet.Stream_Writer
-		ok, werr := parquet.stream_writer_begin_inferred(&sw, bytes.buffer_to_stream(&buf), {}, parquet.DEFAULT_ENCODE_OPTIONS, &inferred, talloc)
-		testing.expectf(t, ok && werr == nil, "begin ok=%v err=%v", ok, werr)
-		parquet.destroy_stream_schema(&inferred)
-		testing.expect_value(t, parquet.stream_writer_write_doc(&sw, &d1, tape.ROOT), nil)
-		testing.expect_value(t, parquet.stream_writer_finish(&sw), nil)
-		got := pq_readback_json(t, bytes.buffer_to_bytes(&buf))
+		got := pq_stream_roundtrip_json(t, {&d1}, parquet.DEFAULT_ENCODE_OPTIONS, "track", talloc)
 		testing.expect_value(t, got, `[{"a":1,"b":"x"},{"a":2,"b":null}]`)
 		delete(transmute([]u8)got)
-		parquet.stream_writer_destroy(&sw)
-		bytes.buffer_destroy(&buf)
 		tape.destroy(&d1)
 
 		testing.expectf(t, len(track.allocation_map) == 0 && len(track.bad_free_array) == 0,
@@ -1216,21 +1170,7 @@ parquet_stream_writer_tracking_allocator_and_edges :: proc(t: ^testing.T) {
 		ydoc, yerr := yaml.build(transmute([]u8)string("- k: hello\n- k: world\n"), .Yaml_1_2)
 		testing.expect_value(t, yerr, nil)
 		defer tape.destroy(&ydoc)
-		acc: parquet.Schema_Accum
-		parquet.schema_accum_init(&acc, context.allocator)
-		testing.expect(t, parquet.schema_accum_add(&acc, &ydoc, tape.ROOT))
-		inferred := parquet.schema_accum_finish(&acc)
-		defer parquet.destroy_stream_schema(&inferred)
-		buf: bytes.Buffer
-		bytes.buffer_init_allocator(&buf, 0, 256, context.allocator)
-		defer bytes.buffer_destroy(&buf)
-		sw: parquet.Stream_Writer
-		ok, werr := parquet.stream_writer_begin_inferred(&sw, bytes.buffer_to_stream(&buf), {}, parquet.DEFAULT_ENCODE_OPTIONS, &inferred, context.allocator)
-		testing.expectf(t, ok && werr == nil, "yaml plain begin ok=%v err=%v", ok, werr)
-		defer parquet.stream_writer_destroy(&sw)
-		testing.expect_value(t, parquet.stream_writer_write_doc(&sw, &ydoc, tape.ROOT), nil)
-		testing.expect_value(t, parquet.stream_writer_finish(&sw), nil)
-		got := pq_readback_json(t, bytes.buffer_to_bytes(&buf))
+		got := pq_stream_roundtrip_json(t, {&ydoc}, parquet.DEFAULT_ENCODE_OPTIONS, "yaml_plain")
 		defer delete(transmute([]u8)got)
 		testing.expect_value(t, got, `[{"k":"hello"},{"k":"world"}]`)
 	}
@@ -1245,22 +1185,8 @@ parquet_stream_writer_tracking_allocator_and_edges :: proc(t: ^testing.T) {
 		testing.expect_value(t, jerr, nil)
 		defer tape.destroy(&jdoc)
 
-		acc: parquet.Schema_Accum
-		parquet.schema_accum_init(&acc, context.allocator)
-		testing.expect(t, parquet.schema_accum_add(&acc, &ydoc, tape.ROOT))
-		testing.expect(t, parquet.schema_accum_add(&acc, &jdoc, tape.ROOT))
-		inferred := parquet.schema_accum_finish(&acc)
-		defer parquet.destroy_stream_schema(&inferred)
-		buf: bytes.Buffer
-		bytes.buffer_init_allocator(&buf, 0, 256, context.allocator)
+		buf := pq_stream_write_docs(t, {&ydoc, &jdoc}, parquet.DEFAULT_ENCODE_OPTIONS, "demote")
 		defer bytes.buffer_destroy(&buf)
-		sw: parquet.Stream_Writer
-		ok, werr := parquet.stream_writer_begin_inferred(&sw, bytes.buffer_to_stream(&buf), {}, parquet.DEFAULT_ENCODE_OPTIONS, &inferred, context.allocator)
-		testing.expectf(t, ok && werr == nil, "demote begin ok=%v err=%v", ok, werr)
-		defer parquet.stream_writer_destroy(&sw)
-		testing.expect_value(t, parquet.stream_writer_write_doc(&sw, &ydoc, tape.ROOT), nil)
-		testing.expect_value(t, parquet.stream_writer_write_doc(&sw, &jdoc, tape.ROOT), nil)
-		testing.expect_value(t, parquet.stream_writer_finish(&sw), nil)
 		elems, serr := parquet.extract_schema(bytes.buffer_to_bytes(&buf))
 		testing.expect_value(t, serr, nil)
 		defer parquet.destroy_schema_elements(elems)
@@ -1283,23 +1209,7 @@ parquet_stream_writer_tracking_allocator_and_edges :: proc(t: ^testing.T) {
 		testing.expect_value(t, e2, nil)
 		defer tape.destroy(&c2)
 
-		acc: parquet.Schema_Accum
-		parquet.schema_accum_init(&acc, context.allocator)
-		testing.expect(t, parquet.schema_accum_add(&acc, &c1, tape.ROOT))
-		testing.expect(t, parquet.schema_accum_add(&acc, &c2, tape.ROOT))
-		inferred := parquet.schema_accum_finish(&acc)
-		defer parquet.destroy_stream_schema(&inferred)
-		buf: bytes.Buffer
-		bytes.buffer_init_allocator(&buf, 0, 256, context.allocator)
-		defer bytes.buffer_destroy(&buf)
-		sw: parquet.Stream_Writer
-		ok, werr := parquet.stream_writer_begin_inferred(&sw, bytes.buffer_to_stream(&buf), {}, parquet.DEFAULT_ENCODE_OPTIONS, &inferred, context.allocator)
-		testing.expectf(t, ok && werr == nil, "subset csv begin ok=%v err=%v", ok, werr)
-		defer parquet.stream_writer_destroy(&sw)
-		testing.expect_value(t, parquet.stream_writer_write_doc(&sw, &c1, tape.ROOT), nil)
-		testing.expect_value(t, parquet.stream_writer_write_doc(&sw, &c2, tape.ROOT), nil)
-		testing.expect_value(t, parquet.stream_writer_finish(&sw), nil)
-		got := pq_readback_json(t, bytes.buffer_to_bytes(&buf))
+		got := pq_stream_roundtrip_json(t, {&c1, &c2}, parquet.DEFAULT_ENCODE_OPTIONS, "subset_csv")
 		defer delete(transmute([]u8)got)
 		testing.expect_value(t, got, `[{"a":1,"b":"x"},{"a":2,"b":null}]`)
 	}
@@ -1316,10 +1226,7 @@ parquet_stream_writer_tracking_allocator_and_edges :: proc(t: ^testing.T) {
 		testing.expect_value(t, ebad, nil)
 		defer tape.destroy(&esc_bad)
 
-		acc: parquet.Schema_Accum
-		parquet.schema_accum_init(&acc, context.allocator)
-		testing.expect(t, parquet.schema_accum_add(&acc, &ydoc, tape.ROOT))
-		inferred := parquet.schema_accum_finish(&acc)
+		inferred := pq_infer_schema(t, {&ydoc}, "esc_date")
 		defer parquet.destroy_stream_schema(&inferred)
 		buf: bytes.Buffer
 		bytes.buffer_init_allocator(&buf, 0, 256, context.allocator)
@@ -1345,24 +1252,15 @@ parquet_stream_writer_tracking_allocator_and_edges :: proc(t: ^testing.T) {
 		testing.expect_value(t, ef, nil)
 		defer tape.destroy(&dfit)
 
-		// Nil sink rejected (schema stays caller-owned on failure).
-		acc_nil: parquet.Schema_Accum
-		parquet.schema_accum_init(&acc_nil, context.allocator)
-		testing.expect(t, parquet.schema_accum_add(&acc_nil, &dnull, tape.ROOT))
-		sc_nil := parquet.schema_accum_finish(&acc_nil)
-		defer parquet.destroy_stream_schema(&sc_nil)
+		// Nil sink rejected (schema stays caller-owned on failure), then Int32 overflow & guard checks.
+		sc := pq_infer_schema(t, {&dnull}, "int32")
+		defer parquet.destroy_stream_schema(&sc)
 		sw_nil: parquet.Stream_Writer
-		ok_nil, err_nil := parquet.stream_writer_begin_inferred(&sw_nil, io.Writer{}, {}, parquet.DEFAULT_ENCODE_OPTIONS, &sc_nil, context.allocator)
+		ok_nil, err_nil := parquet.stream_writer_begin_inferred(&sw_nil, io.Writer{}, {}, parquet.DEFAULT_ENCODE_OPTIONS, &sc, context.allocator)
 		parquet.stream_writer_destroy(&sw_nil)
 		testing.expect(t, !ok_nil)
 		testing.expect_value(t, err_nil, parquet.Write_Error(tape.Bad_Option{"sink"}))
 
-		// Int32 overflow refused, in-range i32 accepted, nil/OOB/nil-format doc refused.
-		acc: parquet.Schema_Accum
-		parquet.schema_accum_init(&acc, context.allocator)
-		testing.expect(t, parquet.schema_accum_add(&acc, &dnull, tape.ROOT))
-		sc := parquet.schema_accum_finish(&acc)
-		defer parquet.destroy_stream_schema(&sc)
 		buf: bytes.Buffer
 		bytes.buffer_init_allocator(&buf, 0, 256, context.allocator)
 		defer bytes.buffer_destroy(&buf)

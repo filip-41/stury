@@ -208,6 +208,11 @@ zip_open :: proc(
 	allocator: runtime.Allocator,
 	steps: ^u64 = nil,
 ) -> (z: Zip_Archive, err: tape.Error) {
+	if len(src) >= 8 &&
+	   src[0] == 0xD0 && src[1] == 0xCF && src[2] == 0x11 && src[3] == 0xE0 &&
+	   src[4] == 0xA1 && src[5] == 0xB1 && src[6] == 0x1A && src[7] == 0xE1 {
+		return {}, fault_at(0, .Encrypted_Or_Legacy)
+	}
 	if len(src) < 22 {
 		return {}, fault_at(0, .Truncated)
 	}

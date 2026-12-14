@@ -111,15 +111,12 @@ parts_build_what_one_thread_builds :: proc(t: ^testing.T) {
 			case 3:
 				opts.budget.nodes = u32(rand.int_max(200))
 			}
-			for threads in thread_counts(len(text)) {
-				r := testkit.serial_runner(threads)
-				builds += 1
-				ok, built := testkit.threads_agree(t, xml.reads(.Xml), xml.as(.Xml), text, opts, &r, fmt.tprintf("round %d text %d", round, i))
-				valid += int(built)
-				if !ok {
-					log.infof("%q", string(text))
-					return
-				}
+			ok, built, runs := testkit.parallel_threads_matrix(t, xml.reads(.Xml), xml.as(.Xml), text, opts, thread_counts(len(text)), fmt.tprintf("round %d text %d", round, i))
+			builds += runs
+			valid += runs if built else 0
+			if !ok {
+				log.infof("%q", string(text))
+				return
 			}
 		}
 		free_all(context.temp_allocator)
@@ -144,11 +141,8 @@ parts_build_the_piece_texts :: proc(t: ^testing.T) {
 	}
 	for text in texts {
 		src := transmute([]u8)text
-		for threads in thread_counts(len(src)) {
-			r := testkit.serial_runner(threads)
-			if ok, _ := testkit.threads_agree(t, xml.reads(.Xml), xml.as(.Xml), src, {}, &r, text); !ok {
-				return
-			}
+		if ok, _, _ := testkit.parallel_threads_matrix(t, xml.reads(.Xml), xml.as(.Xml), src, {}, thread_counts(len(src)), text); !ok {
+			return
 		}
 	}
 }
@@ -163,21 +157,11 @@ parts_allocate_on_the_calling_thread :: proc(t: ^testing.T) {
 	pool: host.Pool
 	host.pool_init(&pool, 4)
 	defer host.pool_destroy(&pool)
-	c: testkit.Caller_Only
-	only := testkit.caller_only(&c, context.allocator)
 	src := seam_document(400)
 	if ok, _ := testkit.threads_agree(t, xml.reads(.Xml), xml.as(.Xml), src, {}, &pool.runner, "pool"); !ok {
 		return
 	}
-	doc, err := xml.build(src, .Xml, {runner = &pool.runner}, only)
-	testing.expectf(t, err == nil && len(doc.nodes) > 400, "%v %d", err, len(doc.nodes))
-	tape.destroy(&doc)
-	for memory in ([]u64{1, 4096, u64(len(src)), u64(len(src)) * 4, u64(len(src)) * 64}) {
-		if !testkit.threads_fit(t, xml.reads(.Xml), xml.as(.Xml), src, {budget = {memory = memory}}, &pool.runner, "memory") {
-			return
-		}
-	}
-	testing.expect_value(t, c.strays, 0)
+	testkit.parallel_expect_caller_only(t, xml.reads(.Xml), xml.as(.Xml), src, {}, &pool.runner, 400)
 	free_all(context.temp_allocator)
 }
 
@@ -281,15 +265,10 @@ parts_reject_non_ascii_under_iso8859_1 :: proc(t: ^testing.T) {
 	free_all(context.temp_allocator)
 }
 
-// Whether two validate errors of one text are the same fault, as `threads_agree` judges a build's.
+// Whether a validate of `text` on `runner` gives the error a validate on one thread gives, returning that error.
 @(private = "file")
-validate_same :: proc(a, b: tape.Error) -> bool {
-	af, aok := a.(tape.Fault)
-	bf, bok := b.(tape.Fault)
-	if aok || bok {
-		return aok && bok && af.at == bf.at && af.kind == bf.kind && af.detail == bf.detail
-	}
-	return a == b
+expect_validate_agrees :: proc(t: ^testing.T, text: []u8, opts: tape.Options, runner: ^tape.Runner, name: string, loc := #caller_location) -> tape.Error {
+	return testkit.threads_validate_agree(t, xml.reads(.Xml), xml.as(.Xml), text, opts, runner, name, loc)
 }
 
 // A validate on a runner's threads gives the error a validate on one thread gives, on valid texts, on
@@ -312,23 +291,16 @@ parts_validate_what_one_thread_validates :: proc(t: ^testing.T) {
 			if ti != 0 && oi != 0 {
 				continue
 			}
-			want := xml.validate(text, .Xml, opts, context.allocator)
 			for threads in ([?]int{2, 4, 8, 64}) {
 				r := testkit.serial_runner(threads)
-				wide := opts
-				wide.runner = &r
-				got := xml.validate(text, .Xml, wide, context.allocator)
-				testing.expectf(t, validate_same(got, want), "text %d on %d threads: %v, one thread %v", ti, threads, got, want)
+				expect_validate_agrees(t, text, opts, &r, fmt.tprintf("text %d", ti))
 			}
 		}
 	}
 	pool: host.Pool
 	host.pool_init(&pool, 4)
 	defer host.pool_destroy(&pool)
-	big := seam_document(12000)
-	want := xml.validate(big, .Xml, {}, context.allocator)
-	got := xml.validate(big, .Xml, {runner = &pool.runner}, context.allocator)
-	testing.expectf(t, validate_same(got, want), "pool: %v, one thread %v", got, want)
+	expect_validate_agrees(t, seam_document(12000), {}, &pool.runner, "pool")
 	free_all(context.temp_allocator)
 }
 
@@ -337,26 +309,9 @@ parts_validate_what_one_thread_validates :: proc(t: ^testing.T) {
 @(test)
 parts_validate_refuses_dups_like_one_thread :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	text := seam_document(12000)
 	r := testkit.serial_runner(4)
-	opts := tape.Options{dups = .Refuse}
-	want := xml.validate(text, .Xml, opts, context.allocator)
-	wide := opts
-	wide.runner = &r
-	got := xml.validate(text, .Xml, wide, context.allocator)
-	testing.expectf(t, validate_same(got, want), "dups refuse: %v, one thread %v", got, want)
+	expect_validate_agrees(t, seam_document(12000), {dups = .Refuse}, &r, "dups refuse")
 	free_all(context.temp_allocator)
-}
-
-// Whether a validate of `text` on `runner` gives the error a validate on one thread gives, returning that error.
-@(private = "file")
-expect_validate_agrees :: proc(t: ^testing.T, text: []u8, opts: tape.Options, runner: ^tape.Runner, name: string, loc := #caller_location) -> tape.Error {
-	want := xml.validate(text, .Xml, opts, context.allocator)
-	wide := opts
-	wide.runner = runner
-	got := xml.validate(text, .Xml, wide, context.allocator)
-	testing.expectf(t, validate_same(got, want), "%s: %v, one thread %v", name, got, want, loc = loc)
-	return want
 }
 
 // A text whose depth grows by 29 per block, past the 512 frames a part walk holds its stack in, over a text

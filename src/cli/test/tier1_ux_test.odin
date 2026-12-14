@@ -3,7 +3,6 @@ package cli_tests
 import "core:os"
 import "core:strings"
 import "core:testing"
-import "stury:cli"
 import "stury:testkit"
 
 @(test)
@@ -27,16 +26,8 @@ tier1_output_flag_atomic_and_inference :: proc(t: ^testing.T) {
 	// 2. -o infers gzip compression and works even when stdout is a TTY.
 	out_gz := strings.concatenate({dir, "/out.json.gz"}); defer delete(out_gz)
 	{
-		sb_out := strings.builder_make(); defer strings.builder_destroy(&sb_out)
-		sb_err := strings.builder_make(); defer strings.builder_destroy(&sb_err)
-		code := cli.run_cli(
-			{"fmt", "-c", "-o", out_gz, in_json},
-			nil,
-			strings.to_writer(&sb_out),
-			strings.to_writer(&sb_err),
-			stdout_is_tty = true,
-		)
-		testing.expectf(t, code == 0, "-o .json.gz on TTY failed: %s", strings.to_string(sb_err))
+		rgz := invoke({"fmt", "-c", "-o", out_gz, in_json}, stdout_tty = true); defer run_out_destroy(&rgz)
+		testing.expectf(t, rgz.code == 0, "-o .json.gz on TTY failed: %s", rgz.stderr)
 		// Verify round-trip by reading back via stury.
 		r_rt := invoke({"-c", "length", out_gz}); defer run_out_destroy(&r_rt)
 		testing.expectf(t, r_rt.code == 0 && r_rt.stdout == "2\n", "gzip round-trip: %d %q %s", r_rt.code, r_rt.stdout, r_rt.stderr)
@@ -45,16 +36,8 @@ tier1_output_flag_atomic_and_inference :: proc(t: ^testing.T) {
 	// 3. -o infers binary Parquet output even when stdout is a TTY.
 	out_pq := strings.concatenate({dir, "/out.parquet"}); defer delete(out_pq)
 	{
-		sb_out := strings.builder_make(); defer strings.builder_destroy(&sb_out)
-		sb_err := strings.builder_make(); defer strings.builder_destroy(&sb_err)
-		code := cli.run_cli(
-			{"fmt", "-o", out_pq, in_json},
-			nil,
-			strings.to_writer(&sb_out),
-			strings.to_writer(&sb_err),
-			stdout_is_tty = true,
-		)
-		testing.expectf(t, code == 0, "-o .parquet on TTY failed: %s", strings.to_string(sb_err))
+		rpq := invoke({"fmt", "-o", out_pq, in_json}, stdout_tty = true); defer run_out_destroy(&rpq)
+		testing.expectf(t, rpq.code == 0, "-o .parquet on TTY failed: %s", rpq.stderr)
 		r_insp := invoke({"inspect", "-c", out_pq}); defer run_out_destroy(&r_insp)
 		testing.expectf(t, r_insp.code == 0, "inspect parquet failed: %s", r_insp.stderr)
 		testing.expect(t, strings.contains(r_insp.stdout, `"format":"parquet"`), r_insp.stdout)
@@ -87,56 +70,6 @@ tier1_output_flag_atomic_and_inference :: proc(t: ^testing.T) {
 }
 
 @(test)
-tier1_generic_inspect_all_formats :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
-
-	obj_f := write_tmp_file(t, dir, "cfg.json", transmute([]u8)string(`{"host":"localhost","nested":{"ports":[80,443]}}`))
-	defer delete(obj_f)
-	r_obj := invoke({"inspect", "-c", obj_f}); defer run_out_destroy(&r_obj)
-	testing.expectf(t, r_obj.code == 0, "inspect json obj failed: %s", r_obj.stderr)
-	testing.expect(t, strings.contains(r_obj.stdout, `"format":"json"`), r_obj.stdout)
-	testing.expect(t, strings.contains(r_obj.stdout, `"root_kind":"object"`), r_obj.stdout)
-	testing.expect(t, strings.contains(r_obj.stdout, `"max_depth":3`), r_obj.stdout)
-	testing.expect(t, strings.contains(r_obj.stdout, `"keys":["host","nested"]`), r_obj.stdout)
-
-	nd_f := write_tmp_file(t, dir, "events.ndjson", transmute([]u8)string("{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n"))
-	defer delete(nd_f)
-	r_nd := invoke({"inspect", "-c", nd_f}); defer run_out_destroy(&r_nd)
-	testing.expectf(t, r_nd.code == 0, "inspect ndjson failed: %s", r_nd.stderr)
-	testing.expect(t, strings.contains(r_nd.stdout, `"format":"ndjson"`), r_nd.stdout)
-	testing.expect(t, strings.contains(r_nd.stdout, `"num_documents":3`), r_nd.stdout)
-
-	yaml_f := write_tmp_file(t, dir, "multi.yaml", transmute([]u8)string("# header comment\na: 1\n---\nb: 2\n"))
-	defer delete(yaml_f)
-	r_y := invoke({"inspect", "-c", yaml_f}); defer run_out_destroy(&r_y)
-	testing.expectf(t, r_y.code == 0, "inspect yaml failed: %s", r_y.stderr)
-	testing.expect(t, strings.contains(r_y.stdout, `"format":"yaml"`), r_y.stdout)
-	testing.expect(t, strings.contains(r_y.stdout, `"num_documents":2`), r_y.stdout)
-	testing.expect(t, strings.contains(r_y.stdout, `"comment"`), r_y.stdout)
-
-	xml_f := write_tmp_file(t, dir, "doc.xml", transmute([]u8)string(`<root id="1"><item>x</item></root>`))
-	defer delete(xml_f)
-	r_x := invoke({"inspect", "-c", xml_f}); defer run_out_destroy(&r_x)
-	testing.expectf(t, r_x.code == 0, "inspect xml failed: %s", r_x.stderr)
-	testing.expect(t, strings.contains(r_x.stdout, `"format":"xml"`), r_x.stdout)
-	testing.expect(t, strings.contains(r_x.stdout, `"attribute"`), r_x.stdout)
-
-	toml_f := write_tmp_file(t, dir, "app.toml", transmute([]u8)string("name = \"demo\"\n[db]\nport = 5432\n"))
-	defer delete(toml_f)
-	r_t := invoke({"inspect", "-c", toml_f}); defer run_out_destroy(&r_t)
-	testing.expectf(t, r_t.code == 0, "inspect toml failed: %s", r_t.stderr)
-	testing.expect(t, strings.contains(r_t.stdout, `"format":"toml"`), r_t.stdout)
-	testing.expect(t, strings.contains(r_t.stdout, `"keys":["name","db"]`), r_t.stdout)
-
-	env_f := write_tmp_file(t, dir, "app.env", transmute([]u8)string("PORT=8080\nDEBUG=true\n"))
-	defer delete(env_f)
-	r_e := invoke({"inspect", "-c", env_f}); defer run_out_destroy(&r_e)
-	testing.expectf(t, r_e.code == 0, "inspect dotenv failed: %s", r_e.stderr)
-	testing.expect(t, strings.contains(r_e.stdout, `"format":"dotenv"`), r_e.stdout)
-}
-
-@(test)
 tier1_config_schema_init_and_introspection :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
@@ -154,19 +87,13 @@ tier1_config_schema_init_and_introspection :: proc(t: ^testing.T) {
 
 	// 2. `stury config init` writes starter stury.toml, refuses overwrite, and validates cleanly.
 	{
-		sb_out := strings.builder_make(); defer strings.builder_destroy(&sb_out)
-		sb_err := strings.builder_make(); defer strings.builder_destroy(&sb_err)
-		code := cli.run_cli({"config", "init"}, nil, strings.to_writer(&sb_out), strings.to_writer(&sb_err), config_cwd = dir)
-		testing.expectf(t, code == 0, "config init failed: %s", strings.to_string(sb_err))
+		ri := invoke({"config", "init"}, config_cwd = dir); defer run_out_destroy(&ri)
+		testing.expectf(t, ri.code == 0, "config init failed: %s", ri.stderr)
 		toml_path := strings.concatenate({dir, "/stury.toml"}); defer delete(toml_path)
 		testing.expect(t, os.exists(toml_path))
 
 		// Second init refuses overwrite.
-		sb_out2 := strings.builder_make(); defer strings.builder_destroy(&sb_out2)
-		sb_err2 := strings.builder_make(); defer strings.builder_destroy(&sb_err2)
-		code2 := cli.run_cli({"config", "init"}, nil, strings.to_writer(&sb_out2), strings.to_writer(&sb_err2), config_cwd = dir)
-		testing.expect_value(t, code2, 2)
-		testing.expect(t, strings.contains(strings.to_string(sb_err2), "already exists"), strings.to_string(sb_err2))
+		expect_cli(t, {"config", "init"}, want_code = 2, stderr_contains = "already exists", config_cwd = dir)
 
 		// Generated file validates with `stury config --check`.
 		r_ck := invoke({"config", "--check", "--config", toml_path}); defer run_out_destroy(&r_ck)
@@ -349,24 +276,14 @@ tier1_repl_upgrades :: proc(t: ^testing.T) {
 	})
 	defer delete(cmds)
 
-	sb_out := strings.builder_make(); defer strings.builder_destroy(&sb_out)
-	sb_err := strings.builder_make(); defer strings.builder_destroy(&sb_err)
-	code := cli.run_cli(
-		{"--repl", "--with", with_arg, extless_yaml},
-		nil,
-		strings.to_writer(&sb_out),
-		strings.to_writer(&sb_err),
-		repl_input_override = transmute([]u8)cmds,
-	)
-	out_s := strings.to_string(sb_out)
-	err_s := strings.to_string(sb_err)
-	testing.expectf(t, code == 0, "repl upgrades failed: %s", err_s)
-	testing.expect_value(t, out_s, "alice\n")
-	testing.expect(t, strings.contains(err_s, `"role": "admin"`), err_s)
-	testing.expect(t, strings.contains(err_s, "mode: jsonpath"), err_s)
-	testing.expect(t, strings.contains(err_s, "raw: on"), err_s)
-	testing.expect(t, strings.contains(err_s, "saved 6 bytes"), err_s)
-	testing.expect(t, strings.contains(err_s, "  1  "), err_s)
+	r := invoke({"--repl", "--with", with_arg, extless_yaml}, repl_input = cmds); defer run_out_destroy(&r)
+	testing.expectf(t, r.code == 0, "repl upgrades failed: %s", r.stderr)
+	testing.expect_value(t, r.stdout, "alice\n")
+	testing.expect(t, strings.contains(r.stderr, `"role": "admin"`), r.stderr)
+	testing.expect(t, strings.contains(r.stderr, "mode: jsonpath"), r.stderr)
+	testing.expect(t, strings.contains(r.stderr, "raw: on"), r.stderr)
+	testing.expect(t, strings.contains(r.stderr, "saved 6 bytes"), r.stderr)
+	testing.expect(t, strings.contains(r.stderr, "  1  "), r.stderr)
 
 	saved_bytes, serr := os.read_entire_file_from_path(saved_path, context.allocator)
 	testing.expectf(t, serr == nil, "read :save file failed: %v", serr)
@@ -374,19 +291,5 @@ tier1_repl_upgrades :: proc(t: ^testing.T) {
 	testing.expect_value(t, string(saved_bytes), "alice\n")
 
 	// 2. Multi-output `--to yaml` in REPL emits `---` document separators rather than a synthetic JSON array.
-	{
-		sb_out2 := strings.builder_make(); defer strings.builder_destroy(&sb_out2)
-		sb_err2 := strings.builder_make(); defer strings.builder_destroy(&sb_err2)
-		in_arr := `[{"a":1},{"a":2}]`
-		repl_in := ".[]\n:quit\n"
-		code2 := cli.run_cli(
-			{"--repl", "--to", "yaml"},
-			transmute([]u8)in_arr,
-			strings.to_writer(&sb_out2),
-			strings.to_writer(&sb_err2),
-			repl_input_override = transmute([]u8)repl_in,
-		)
-		testing.expectf(t, code2 == 0, "repl --to yaml failed: %s", strings.to_string(sb_err2))
-		testing.expect_value(t, strings.to_string(sb_out2), "a: 1\n---\na: 2\n")
-	}
+	expect_cli(t, {"--repl", "--to", "yaml"}, stdin_text = `[{"a":1},{"a":2}]`, want_stdout = "a: 1\n---\na: 2\n", repl_input = ".[]\n:quit\n")
 }

@@ -16,38 +16,21 @@ check_syntax_dups_and_schema :: proc(t: ^testing.T) {
 	bad_p := write_tmp_file(t, dir, "bad.json", transmute([]u8)string(`{"a":1,"b":99,"extra":true}`)); defer delete(bad_p)
 	sch_p := write_tmp_file(t, dir, "schema.json", transmute([]u8)string(`{"type":"object","required":["a"],"properties":{"a":{"type":"integer"},"b":{"type":"string"}},"additionalProperties":false}`)); defer delete(sch_p)
 
-	{
-		r := invoke({"check", ok_p}); defer run_out_destroy(&r); testing.expect_value(t, r.code, 0)
-	}
-	{
-		r := invoke_str({"check"}, "   \n"); defer run_out_destroy(&r); testing.expect_value(t, r.code, 5)
-	}
-	{
-		r := invoke_str({"check", "--dups", "refuse"}, `{"a":1,"a":2}`); defer run_out_destroy(&r); testing.expect_value(t, r.code, 5)
-	}
-	{
-		r := invoke({"check", "--schema", sch_p, ok_p}); defer run_out_destroy(&r); testing.expect_value(t, r.code, 0)
-	}
-	{
-		r := invoke({"check", "--schema", sch_p, "--max-errors", "1", "--report", "lines", bad_p}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 1)
-		testing.expect(t, strings.contains(r.stderr, ":1:"), r.stderr)
-	}
-	{
-		r := invoke({"check", "--schema", sch_p, "--report", "basic", bad_p}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 1)
-		testing.expect(t, strings.contains(r.stdout, `"valid"`), r.stdout)
-	}
-	{
-		r := invoke({"check", "--schema", sch_p, "--report", "problem", bad_p}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 1)
-		testing.expect(t, strings.contains(r.stdout, `"status":422`), r.stdout)
-	}
-	{
-		ref_p := write_tmp_file(t, dir, "num.json", transmute([]u8)string(`{"type":"integer","minimum":5}`)); defer delete(ref_p)
-		top_p := write_tmp_file(t, dir, "top.json", transmute([]u8)string(`{"properties":{"x":{"$ref":"num.json"}}}`)); defer delete(top_p)
-		ro := invoke_str({"check", "--schema", top_p, "--schema-ref", dir}, `{"x":7}`); defer run_out_destroy(&ro); testing.expect_value(t, ro.code, 0)
-		rx := invoke_str({"check", "--schema", top_p, "--schema-ref", dir}, `{"x":2}`); defer run_out_destroy(&rx); testing.expect_value(t, rx.code, 1)
+	ref_p := write_tmp_str(t, dir, "num.json", `{"type":"integer","minimum":5}`); defer delete(ref_p)
+	top_p := write_tmp_str(t, dir, "top.json", `{"properties":{"x":{"$ref":"num.json"}}}`); defer delete(top_p)
+
+	for tc in ([?]struct{ args: []string, stdin_text: Maybe(string), want_code: int, out_sub, err_sub: string }{
+		{{"check", ok_p}, nil, 0, "", ""},
+		{{"check"}, "   \n", 5, "", ""},
+		{{"check", "--dups", "refuse"}, `{"a":1,"a":2}`, 5, "", ""},
+		{{"check", "--schema", sch_p, ok_p}, nil, 0, "", ""},
+		{{"check", "--schema", sch_p, "--max-errors", "1", "--report", "lines", bad_p}, nil, 1, "", ":1:"},
+		{{"check", "--schema", sch_p, "--report", "basic", bad_p}, nil, 1, `"valid"`, ""},
+		{{"check", "--schema", sch_p, "--report", "problem", bad_p}, nil, 1, `"status":422`, ""},
+		{{"check", "--schema", top_p, "--schema-ref", dir}, `{"x":7}`, 0, "", ""},
+		{{"check", "--schema", top_p, "--schema-ref", dir}, `{"x":2}`, 1, "", ""},
+	}) {
+		expect_cli(t, tc.args, stdin_text = tc.stdin_text, want_code = tc.want_code, stdout_contains = tc.out_sub, stderr_contains = tc.err_sub)
 	}
 	{
 		qp := join_path(t, dir, "quar.ndjson"); defer delete(qp)
@@ -446,6 +429,7 @@ schema_ref_symlink_escape_and_non_json_refs :: proc(t: ^testing.T) {
 			top_esc := write_tmp_file(t, sub, "top_esc.json", transmute([]u8)string(`{"properties":{"x":{"$ref":"escape.json"}}}`)); defer delete(top_esc)
 			resc := invoke_str({"check", "--schema", top_esc, "--schema-ref", sub}, `{"x":20}`); defer run_out_destroy(&resc)
 			testing.expect_value(t, resc.code, 2)
+			testing.expect(t, strings.contains(resc.stderr, "escape.json"), resc.stderr)
 		}
 
 		dir_escape := join_path(t, sub, "dir_escape"); defer delete(dir_escape)
@@ -631,50 +615,28 @@ check_schema_csv_tsv_quarantine_and_refs :: proc(t: ^testing.T) {
 	testing.expect_value(t, rinf.code, 0)
 	sch := write_tmp_file(t, dir, "cities.schema.json", transmute([]u8)rinf.stdout); defer delete(sch)
 
-	rok := invoke({"check", "--infer", "--schema", sch, cities}); defer run_out_destroy(&rok)
-	testing.expect_value(t, rok.code, 0)
+	nh_sch := write_tmp_str(t, dir, "nh.schema.json", `{"type":"array","items":{"type":"array","prefixItems":[{"type":"string"},{"type":"integer"}]}}`); defer delete(nh_sch)
+	obj_sch := write_tmp_str(t, dir, "obj.schema.json", `{"type":"object","required":["city"]}`); defer delete(obj_sch)
+	f_dup := write_tmp_str(t, dir, "dup.csv", "a,a,b\n1,2,3\n"); defer delete(f_dup)
 
-	rbad1 := invoke({"check", "--schema", sch, bad_csv}); defer run_out_destroy(&rbad1)
-	testing.expect_value(t, rbad1.code, 1)
-	testing.expect(t, strings.contains(rbad1.stderr, "/0/population"), rbad1.stderr)
-
-	rbad2 := invoke({"check", "--infer", "--schema", sch, bad_csv}); defer run_out_destroy(&rbad2)
-	testing.expect_value(t, rbad2.code, 1)
-	testing.expect(t, strings.contains(rbad2.stderr, "/0/population"), rbad2.stderr)
-
-	rstdin_ok := invoke_str({"check", "--from", "csv", "--infer", "--schema", sch}, "city,country,population\nOslo,NO,700000\n"); defer run_out_destroy(&rstdin_ok)
-	testing.expect_value(t, rstdin_ok.code, 0)
-	rstdin_bad := invoke_str({"check", "--from", "csv", "--infer", "--schema", sch}, "city,country,population\nOslo,NO,abc\n"); defer run_out_destroy(&rstdin_bad)
-	testing.expect_value(t, rstdin_bad.code, 1)
-
-	nh_sch := write_tmp_file(t, dir, "nh.schema.json", transmute([]u8)string(`{"type":"array","items":{"type":"array","prefixItems":[{"type":"string"},{"type":"integer"}]}}`)); defer delete(nh_sch)
-	rnh_ok := invoke_str({"check", "--from", "csv", "--no-header", "--infer", "--schema", nh_sch}, "Oslo,700000\n"); defer run_out_destroy(&rnh_ok)
-	testing.expect_value(t, rnh_ok.code, 0)
-	rnh_bad := invoke_str({"check", "--from", "csv", "--no-header", "--infer", "--schema", nh_sch}, "Oslo,abc\n"); defer run_out_destroy(&rnh_bad)
-	testing.expect_value(t, rnh_bad.code, 1)
-
-	obj_sch := write_tmp_file(t, dir, "obj.schema.json", transmute([]u8)string(`{"type":"object","required":["city"]}`)); defer delete(obj_sch)
-	robj := invoke({"check", "--schema", obj_sch, cities}); defer run_out_destroy(&robj)
-	testing.expect_value(t, robj.code, 1)
-
-	rtsv_ok := invoke_str({"check", "--from", "tsv", "--infer", "--schema", sch}, "city\tcountry\tpopulation\nOslo\tNO\t700000\n"); defer run_out_destroy(&rtsv_ok)
-	testing.expect_value(t, rtsv_ok.code, 0)
-	rtsv_bad := invoke_str({"check", "--from", "tsv", "--infer", "--schema", sch}, "city\tcountry\tpopulation\nOslo\tNO\tabc\n"); defer run_out_destroy(&rtsv_bad)
-	testing.expect_value(t, rtsv_bad.code, 1)
-
-	// 3. CSV duplicate headers refused by default, allowed with `--dups last`/`first`.
-	f_dup := write_tmp_file(t, dir, "dup.csv", transmute([]u8)string("a,a,b\n1,2,3\n")); defer delete(f_dup)
-	{
-		rq := invoke({"-c", ".", f_dup}); defer run_out_destroy(&rq)
-		testing.expect_value(t, rq.code, 5)
-		rc := invoke({"check", f_dup}); defer run_out_destroy(&rc)
-		testing.expect_value(t, rc.code, 5)
-		rl := invoke({"--dups", "last", "-c", ".", f_dup}); defer run_out_destroy(&rl)
-		testing.expect_value(t, rl.code, 0)
-		testing.expect_value(t, rl.stdout, "{\"a\":\"2\",\"b\":\"3\"}\n")
-		rf := invoke({"--dups", "first", "-c", ".", f_dup}); defer run_out_destroy(&rf)
-		testing.expect_value(t, rf.code, 0)
-		testing.expect_value(t, rf.stdout, "{\"a\":\"1\",\"b\":\"3\"}\n")
+	for tc in ([?]struct{ args: []string, stdin_text: Maybe(string), want_code: int, want_out: Maybe(string), err_sub: string }{
+		{{"check", "--infer", "--schema", sch, cities}, nil, 0, nil, ""},
+		{{"check", "--schema", sch, bad_csv}, nil, 1, nil, "/0/population"},
+		{{"check", "--infer", "--schema", sch, bad_csv}, nil, 1, nil, "/0/population"},
+		{{"check", "--from", "csv", "--infer", "--schema", sch}, "city,country,population\nOslo,NO,700000\n", 0, nil, ""},
+		{{"check", "--from", "csv", "--infer", "--schema", sch}, "city,country,population\nOslo,NO,abc\n", 1, nil, ""},
+		{{"check", "--from", "csv", "--no-header", "--infer", "--schema", nh_sch}, "Oslo,700000\n", 0, nil, ""},
+		{{"check", "--from", "csv", "--no-header", "--infer", "--schema", nh_sch}, "Oslo,abc\n", 1, nil, ""},
+		{{"check", "--schema", obj_sch, cities}, nil, 1, nil, ""},
+		{{"check", "--from", "tsv", "--infer", "--schema", sch}, "city\tcountry\tpopulation\nOslo\tNO\t700000\n", 0, nil, ""},
+		{{"check", "--from", "tsv", "--infer", "--schema", sch}, "city\tcountry\tpopulation\nOslo\tNO\tabc\n", 1, nil, ""},
+		// 3. CSV duplicate headers refused by default, allowed with `--dups last`/`first`.
+		{{"-c", ".", f_dup}, nil, 5, nil, ""},
+		{{"check", f_dup}, nil, 5, nil, ""},
+		{{"--dups", "last", "-c", ".", f_dup}, nil, 0, "{\"a\":\"2\",\"b\":\"3\"}\n", ""},
+		{{"--dups", "first", "-c", ".", f_dup}, nil, 0, "{\"a\":\"1\",\"b\":\"3\"}\n", ""},
+	}) {
+		expect_cli(t, tc.args, stdin_text = tc.stdin_text, want_code = tc.want_code, want_stdout = tc.want_out, stderr_contains = tc.err_sub)
 	}
 
 	// 4. `stury check` on interactive TTY exits 2 with usage, and `check --seq --report basic` passes on empty input.
@@ -811,82 +773,45 @@ fmt_and_check_dups_conversion_diff_and_schema_details :: proc(t: ^testing.T) {
 
 	// 2. `fmt --to csv|tsv` and `fmt` CSV/TSV -> YAML and NDJSON.
 	{
-		rows_json := write_tmp_file(t, dir, "rows.json", transmute([]u8)string(`[{"a":1,"b":"x"},{"a":2,"b":"y"}]`)); defer delete(rows_json)
-		rows_nd := write_tmp_file(t, dir, "rows.ndjson", transmute([]u8)string("{\"a\":1,\"b\":\"x\"}\n{\"a\":2,\"b\":\"y\"}\n")); defer delete(rows_nd)
+		rows_json := write_tmp_str(t, dir, "rows.json", `[{"a":1,"b":"x"},{"a":2,"b":"y"}]`); defer delete(rows_json)
+		rows_nd := write_tmp_str(t, dir, "rows.ndjson", "{\"a\":1,\"b\":\"x\"}\n{\"a\":2,\"b\":\"y\"}\n"); defer delete(rows_nd)
+		csv_f := write_tmp_str(t, dir, "x.csv", "a,b\n1,2\n3,4\n"); defer delete(csv_f)
+		tsv_f := write_tmp_str(t, dir, "x.tsv", "a\tb\n1\t2\n3\t4\n"); defer delete(tsv_f)
+		empty_csv := write_tmp_str(t, dir, "empty.csv", "a,b\n"); defer delete(empty_csv)
 
-		rjc := invoke({"fmt", "--to", "csv", rows_json}); defer run_out_destroy(&rjc)
-		testing.expect_value(t, rjc.code, 0); testing.expect_value(t, rjc.stdout, "a,b\n1,x\n2,y\n")
-
-		rjt := invoke({"fmt", "--to", "tsv", rows_json}); defer run_out_destroy(&rjt)
-		testing.expect_value(t, rjt.code, 0); testing.expect_value(t, rjt.stdout, "a\tb\n1\tx\n2\ty\n")
-
-		rnc := invoke({"fmt", "--to", "csv", rows_nd}); defer run_out_destroy(&rnc)
-		testing.expect_value(t, rnc.code, 0); testing.expect_value(t, rnc.stdout, "a,b\n1,x\n2,y\n")
-
-		rnt := invoke({"fmt", "--to", "tsv", rows_nd}); defer run_out_destroy(&rnt)
-		testing.expect_value(t, rnt.code, 0); testing.expect_value(t, rnt.stdout, "a\tb\n1\tx\n2\ty\n")
-
-		raa := invoke_str({"fmt", "--from", "json", "--to", "csv"}, `[[1,2],[3,4]]`); defer run_out_destroy(&raa)
-		testing.expect_value(t, raa.code, 0); testing.expect_value(t, raa.stdout, "1,2\n3,4\n")
-
-		rna := invoke_str({"fmt", "--from", "ndjson", "--to", "csv"}, "[1,2]\n[3,4]\n"); defer run_out_destroy(&rna)
-		testing.expect_value(t, rna.code, 0); testing.expect_value(t, rna.stdout, "1,2\n3,4\n")
-
-		ryc := invoke_str({"fmt", "--from", "yaml", "--to", "csv"}, "- a: 1\n  b: x\n- a: 2\n  b: y\n"); defer run_out_destroy(&ryc)
-		testing.expect_value(t, ryc.code, 0); testing.expect_value(t, ryc.stdout, "a,b\n1,x\n2,y\n")
-
-		rempty := invoke_str({"fmt", "--from", "json", "--to", "csv"}, `[]`); defer run_out_destroy(&rempty)
-		testing.expect_value(t, rempty.code, 0); testing.expect_value(t, rempty.stdout, "")
-
-		rgrow := invoke_str({"fmt", "--from", "ndjson", "--to", "csv", "--grow-header"}, "{\"a\":1}\n{\"a\":2,\"b\":\"y\"}\n"); defer run_out_destroy(&rgrow)
-		testing.expect_value(t, rgrow.code, 0); testing.expect_value(t, rgrow.stdout, "a,b\n1,\n2,y\n")
-
-		csv_f := write_tmp_file(t, dir, "x.csv", transmute([]u8)string("a,b\n1,2\n3,4\n")); defer delete(csv_f)
-		tsv_f := write_tmp_file(t, dir, "x.tsv", transmute([]u8)string("a\tb\n1\t2\n3\t4\n")); defer delete(tsv_f)
-		empty_csv := write_tmp_file(t, dir, "empty.csv", transmute([]u8)string("a,b\n")); defer delete(empty_csv)
-
-		ry := invoke({"fmt", "--to", "yaml", csv_f}); defer run_out_destroy(&ry)
-		testing.expectf(t, ry.code == 0, "fmt csv->yaml failed: code=%d stderr=%q", ry.code, ry.stderr)
-		ry_back := invoke_str({"--from", "yaml", "-c", "."}, ry.stdout); defer run_out_destroy(&ry_back)
-		testing.expect_value(t, ry_back.code, 0)
-		testing.expect_value(t, ry_back.stdout, "[{\"a\":\"1\",\"b\":\"2\"},{\"a\":\"3\",\"b\":\"4\"}]\n")
-
-		rty := invoke({"fmt", "--to", "yaml", tsv_f}); defer run_out_destroy(&rty)
-		testing.expectf(t, rty.code == 0, "fmt tsv->yaml failed: code=%d stderr=%q", rty.code, rty.stderr)
-		rty_back := invoke_str({"--from", "yaml", "-c", "."}, rty.stdout); defer run_out_destroy(&rty_back)
-		testing.expect_value(t, rty_back.code, 0)
-		testing.expect_value(t, rty_back.stdout, "[{\"a\":\"1\",\"b\":\"2\"},{\"a\":\"3\",\"b\":\"4\"}]\n")
-
-		rnd := invoke({"fmt", "--to", "ndjson", csv_f}); defer run_out_destroy(&rnd)
-		testing.expect_value(t, rnd.code, 0)
-		testing.expect_value(t, rnd.stdout, "{\"a\":\"1\",\"b\":\"2\"}\n{\"a\":\"3\",\"b\":\"4\"}\n")
-
-		rtnd := invoke({"fmt", "--to", "ndjson", tsv_f}); defer run_out_destroy(&rtnd)
-		testing.expect_value(t, rtnd.code, 0)
-		testing.expect_value(t, rtnd.stdout, "{\"a\":\"1\",\"b\":\"2\"}\n{\"a\":\"3\",\"b\":\"4\"}\n")
-
-		rempty_nd := invoke({"fmt", "--to", "ndjson", empty_csv}); defer run_out_destroy(&rempty_nd)
-		testing.expect_value(t, rempty_nd.code, 0)
-		testing.expect_value(t, rempty_nd.stdout, "")
+		for tc in ([?]struct{ args: []string, stdin_text: Maybe(string), want: string }{
+			{{"fmt", "--to", "csv", rows_json}, nil, "a,b\n1,x\n2,y\n"},
+			{{"fmt", "--to", "tsv", rows_json}, nil, "a\tb\n1\tx\n2\ty\n"},
+			{{"fmt", "--to", "csv", rows_nd}, nil, "a,b\n1,x\n2,y\n"},
+			{{"fmt", "--to", "tsv", rows_nd}, nil, "a\tb\n1\tx\n2\ty\n"},
+			{{"fmt", "--from", "json", "--to", "csv"}, `[[1,2],[3,4]]`, "1,2\n3,4\n"},
+			{{"fmt", "--from", "ndjson", "--to", "csv"}, "[1,2]\n[3,4]\n", "1,2\n3,4\n"},
+			{{"fmt", "--from", "yaml", "--to", "csv"}, "- a: 1\n  b: x\n- a: 2\n  b: y\n", "a,b\n1,x\n2,y\n"},
+			{{"fmt", "--from", "json", "--to", "csv"}, `[]`, ""},
+			{{"fmt", "--from", "ndjson", "--to", "csv", "--grow-header"}, "{\"a\":1}\n{\"a\":2,\"b\":\"y\"}\n", "a,b\n1,\n2,y\n"},
+			{{"fmt", "--to", "ndjson", csv_f}, nil, "{\"a\":\"1\",\"b\":\"2\"}\n{\"a\":\"3\",\"b\":\"4\"}\n"},
+			{{"fmt", "--to", "ndjson", tsv_f}, nil, "{\"a\":\"1\",\"b\":\"2\"}\n{\"a\":\"3\",\"b\":\"4\"}\n"},
+			{{"fmt", "--to", "ndjson", empty_csv}, nil, ""},
+		}) {
+			expect_cli(t, tc.args, stdin_text = tc.stdin_text, want_stdout = tc.want)
+		}
+		for f in ([2]string{csv_f, tsv_f}) {
+			ry := invoke({"fmt", "--to", "yaml", f}); defer run_out_destroy(&ry)
+			testing.expectf(t, ry.code == 0, "fmt %s->yaml failed: code=%d stderr=%q", f, ry.code, ry.stderr)
+			expect_cli(t, {"--from", "yaml", "-c", "."}, stdin_text = ry.stdout, want_stdout = "[{\"a\":\"1\",\"b\":\"2\"},{\"a\":\"3\",\"b\":\"4\"}]\n")
+		}
 	}
 
 	// 3. TOML `fmt` indentation, JSON `fmt --indent 0`, `fmt --facts`, JSONC trailing comment -> YAML, and writer refusal paths.
 	{
-		rt0 := invoke_str({"fmt", "--from", "toml"}, "[server]\nhost = \"a\"\nport = 8080\n"); defer run_out_destroy(&rt0)
-		testing.expect_value(t, rt0.code, 0)
-		testing.expect_value(t, rt0.stdout, "[server]\nhost = \"a\"\nport = 8080\n")
-
-		rt2 := invoke_str({"fmt", "--from", "toml", "--indent", "2"}, "[server]\nhost = \"a\"\nport = 8080\n"); defer run_out_destroy(&rt2)
-		testing.expect_value(t, rt2.code, 0)
-		testing.expect_value(t, rt2.stdout, "[server]\n  host = \"a\"\n  port = 8080\n")
-
-		rtt := invoke_str({"fmt", "--from", "toml", "--tab"}, "[server]\nhost = \"a\"\n"); defer run_out_destroy(&rtt)
-		testing.expect_value(t, rtt.code, 0)
-		testing.expect_value(t, rtt.stdout, "[server]\n\thost = \"a\"\n")
-
-		ri0 := invoke_str({"fmt", "--indent", "0"}, `[1,{"a":[]}]`); defer run_out_destroy(&ri0)
-		testing.expect_value(t, ri0.code, 0)
-		testing.expect_value(t, ri0.stdout, "[\n1,\n{\n\"a\": []\n}\n]\n")
+		for tc in ([?]struct{ args: []string, input, want: string }{
+			{{"fmt", "--from", "toml"}, "[server]\nhost = \"a\"\nport = 8080\n", "[server]\nhost = \"a\"\nport = 8080\n"},
+			{{"fmt", "--from", "toml", "--indent", "2"}, "[server]\nhost = \"a\"\nport = 8080\n", "[server]\n  host = \"a\"\n  port = 8080\n"},
+			{{"fmt", "--from", "toml", "--tab"}, "[server]\nhost = \"a\"\n", "[server]\n\thost = \"a\"\n"},
+			{{"fmt", "--indent", "0"}, `[1,{"a":[]}]`, "[\n1,\n{\n\"a\": []\n}\n]\n"},
+		}) {
+			expect_cli(t, tc.args, stdin_text = tc.input, want_stdout = tc.want)
+		}
 
 		rf := invoke_str({"fmt", "--from", "jsonc", "--to", "json", "--facts"}, "// hi\n{\"a\":1}\n"); defer run_out_destroy(&rf)
 		testing.expect_value(t, rf.code, 0)
@@ -897,26 +822,19 @@ fmt_and_check_dups_conversion_diff_and_schema_details :: proc(t: ^testing.T) {
 		r1 := invoke_str({"fmt", "--from", "jsonc", "--to", "yaml"}, `{"a":1} // foot` + "\n"); defer run_out_destroy(&r1)
 		testing.expect_value(t, r1.code, 0)
 		testing.expect(t, strings.contains(r1.stdout, "foot"), r1.stdout)
-		r2 := invoke_str({"--from", "yaml", "-s", "-c", "."}, r1.stdout); defer run_out_destroy(&r2)
-		testing.expect_value(t, r2.code, 0)
-		testing.expect_value(t, r2.stdout, "[{\"a\":1}]\n")
-
-		r3 := invoke_str({"fmt", "-c", "--facts", "--from", "jsonc", "--to", "yaml"}, "123 // foot\n"); defer run_out_destroy(&r3)
-		testing.expect_value(t, r3.code, 0)
-		testing.expect(t, strings.contains(r3.stdout, "foot"), r3.stdout)
+		expect_cli(t, {"--from", "yaml", "-s", "-c", "."}, stdin_text = r1.stdout, want_stdout = "[{\"a\":1}]\n")
+		expect_cli(t, {"fmt", "-c", "--facts", "--from", "jsonc", "--to", "yaml"}, stdin_text = "123 // foot\n", stdout_contains = "foot")
 
 		// Writer refusal reports specific reason and JSON pointer path.
-		wt1 := invoke_str({"--to", "toml", "."}, `{"a":{"b":null}}`); defer run_out_destroy(&wt1)
-		testing.expect_value(t, wt1.code, 5)
-		testing.expect(t, strings.contains(wt1.stderr, "null") && strings.contains(wt1.stderr, "/a/b"), wt1.stderr)
-
-		wt2 := invoke_str({"fmt", "--from", "json", "--to", "toml"}, `{"a":{"b":null}}`); defer run_out_destroy(&wt2)
-		testing.expect_value(t, wt2.code, 5)
-		testing.expect(t, strings.contains(wt2.stderr, "null") && strings.contains(wt2.stderr, "/a/b"), wt2.stderr)
-
-		wt3 := invoke_str({"--to", "toml", "."}, `[1,2]`); defer run_out_destroy(&wt3)
-		testing.expect_value(t, wt3.code, 5)
-		testing.expect(t, strings.contains(wt3.stderr, "object") && strings.contains(wt3.stderr, "/"), wt3.stderr)
+		for wc in ([3]struct{ args: []string, input, e1, e2: string }{
+			{{"--to", "toml", "."}, `{"a":{"b":null}}`, "null", "/a/b"},
+			{{"fmt", "--from", "json", "--to", "toml"}, `{"a":{"b":null}}`, "null", "/a/b"},
+			{{"--to", "toml", "."}, `[1,2]`, "object", "/"},
+		}) {
+			r := invoke_str(wc.args, wc.input); defer run_out_destroy(&r)
+			testing.expect_value(t, r.code, 5)
+			testing.expect(t, strings.contains(r.stderr, wc.e1) && strings.contains(r.stderr, wc.e2), r.stderr)
+		}
 	}
 
 	// 4. `schema diff --report ndjson` escaping, `schema sample --from yaml`, `diff --old-schema -`, and `diff --key nope`.
@@ -1022,10 +940,11 @@ cli_inspect_verb :: proc(t: ^testing.T) {
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
 
 	src := `[{"id":1,"city":"Prague","temp":18.5},{"id":2,"city":"Oslo","temp":7.0}]`
-	json_f := write_tmp_file(t, dir, "cities.json", transmute([]u8)src); defer delete(json_f)
-	csv_f := write_tmp_file(t, dir, "cities.csv", transmute([]u8)string("id,city,temp\n1,Prague,18.5\n2,Oslo,7.0\n")); defer delete(csv_f)
-	csv2_f := write_tmp_file(t, dir, "two.csv", transmute([]u8)string("x,y\n3,4\n")); defer delete(csv2_f)
+	json_f := write_tmp_str(t, dir, "cities.json", src); defer delete(json_f)
+	csv_f := write_tmp_str(t, dir, "cities.csv", "id,city,temp\n1,Prague,18.5\n2,Oslo,7.0\n"); defer delete(csv_f)
+	csv2_f := write_tmp_str(t, dir, "two.csv", "x,y\n3,4\n"); defer delete(csv2_f)
 
+	// Convert to binary/spreadsheet formats for inspect.
 	rpq := invoke({"fmt", "--to", "parquet", json_f}); defer run_out_destroy(&rpq)
 	testing.expect_value(t, rpq.code, 0)
 	pq_f := write_tmp_file(t, dir, "cities.parquet", transmute([]u8)rpq.stdout); defer delete(pq_f)
@@ -1042,76 +961,55 @@ cli_inspect_verb :: proc(t: ^testing.T) {
 	testing.expect_value(t, rods.code, 0)
 	ods_f := write_tmp_file(t, dir, "cities.ods", transmute([]u8)rods.stdout); defer delete(ods_f)
 
-	// Parquet inspect (file, stdin auto-detect, and `--encoding-lossy` on piped binary stdin)
-	ipq := invoke({"inspect", "-c", pq_f}); defer run_out_destroy(&ipq)
-	testing.expect_value(t, ipq.code, 0)
-	testing.expect(t, strings.contains(ipq.stdout, `"format":"parquet"`), ipq.stdout)
-	testing.expect(t, strings.contains(ipq.stdout, `"num_rows":2`), ipq.stdout)
-	testing.expect(t, strings.contains(ipq.stdout, `"path":"city"`), ipq.stdout)
+	// Table-driven inspect across binary, spreadsheet, tabular, and generic text formats.
+	Inspect_Case :: struct {
+		path:  string,
+		wants: []string,
+	}
+	obj_f  := write_tmp_str(t, dir, "cfg.json", `{"host":"localhost","nested":{"ports":[80,443]}}`); defer delete(obj_f)
+	nd_f   := write_tmp_str(t, dir, "events.ndjson", "{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n"); defer delete(nd_f)
+	yaml_f := write_tmp_str(t, dir, "multi.yaml", "# header comment\na: 1\n---\nb: 2\n"); defer delete(yaml_f)
+	xml_f  := write_tmp_str(t, dir, "doc.xml", `<root id="1"><item>x</item></root>`); defer delete(xml_f)
+	toml_f := write_tmp_str(t, dir, "app.toml", "name = \"demo\"\n[db]\nport = 5432\n"); defer delete(toml_f)
+	env_f  := write_tmp_str(t, dir, "app.env", "PORT=8080\nDEBUG=true\n"); defer delete(env_f)
 
-	ipq_stdin := invoke({"inspect", "-c"}, transmute([]u8)rpq.stdout); defer run_out_destroy(&ipq_stdin)
-	testing.expect_value(t, ipq_stdin.code, 0)
-	testing.expect(t, strings.contains(ipq_stdin.stdout, `"format":"parquet"`), ipq_stdin.stdout)
+	for tc in ([?]Inspect_Case{
+		{pq_f,   {`"format":"parquet"`, `"num_rows":2`, `"path":"city"`}},
+		{af_f,   {`"format":"arrow"`, `"is_file":true`, `"num_batches":1`}},
+		{xlsx_f, {`"format":"xlsx"`, `"headers":["id","city","temp"]`}},
+		{ods_f,  {`"format":"ods"`, `"row_count":`}},
+		{csv_f,  {`"format":"csv"`, `"num_rows":2`, `"columns":["id","city","temp"]`}},
+		{json_f, {`"format":"json"`, `"num_documents":1`, `"root_kind":"array"`, `"num_rows":2`, `"columns":["id","city","temp"]`}},
+		{obj_f,  {`"format":"json"`, `"root_kind":"object"`, `"max_depth":3`, `"keys":["host","nested"]`}},
+		{nd_f,   {`"format":"ndjson"`, `"num_documents":3`}},
+		{yaml_f, {`"format":"yaml"`, `"num_documents":2`, `"comment"`}},
+		{xml_f,  {`"format":"xml"`, `"attribute"`}},
+		{toml_f, {`"format":"toml"`, `"keys":["name","db"]`}},
+		{env_f,  {`"format":"dotenv"`}},
+	}) {
+		r := invoke({"inspect", "-c", tc.path}); defer run_out_destroy(&r)
+		testing.expectf(t, r.code == 0, "inspect %s failed: %s", tc.path, r.stderr)
+		for w in tc.wants {
+			testing.expectf(t, strings.contains(r.stdout, w), "inspect %s missing %q in %s", tc.path, w, r.stdout)
+		}
+	}
 
-	ipq_lossy := invoke({"inspect", "-c", "--encoding-lossy"}, transmute([]u8)rpq.stdout); defer run_out_destroy(&ipq_lossy)
-	testing.expectf(t, ipq_lossy.code == 0, "inspect --encoding-lossy on Parquet stdin failed: %s", ipq_lossy.stderr)
-	testing.expect(t, strings.contains(ipq_lossy.stdout, `"format":"parquet"`), ipq_lossy.stdout)
+	// Parquet stdin auto-detect + `--encoding-lossy` on piped binary stdin.
+	for args in ([2][]string{{"inspect", "-c"}, {"inspect", "-c", "--encoding-lossy"}}) {
+		r := invoke(args, transmute([]u8)rpq.stdout); defer run_out_destroy(&r)
+		testing.expectf(t, r.code == 0 && strings.contains(r.stdout, `"format":"parquet"`), "%v: code=%d out=%s err=%s", args, r.code, r.stdout, r.stderr)
+	}
 
-	// Arrow inspect
-	iaf := invoke({"inspect", "-c", af_f}); defer run_out_destroy(&iaf)
-	testing.expect_value(t, iaf.code, 0)
-	testing.expect(t, strings.contains(iaf.stdout, `"format":"arrow"`), iaf.stdout)
-	testing.expect(t, strings.contains(iaf.stdout, `"is_file":true`), iaf.stdout)
-	testing.expect(t, strings.contains(iaf.stdout, `"num_batches":1`), iaf.stdout)
-
-	// XLSX & ODS inspect
-	ixlsx := invoke({"inspect", "-c", xlsx_f}); defer run_out_destroy(&ixlsx)
-	testing.expect_value(t, ixlsx.code, 0)
-	testing.expect(t, strings.contains(ixlsx.stdout, `"format":"xlsx"`), ixlsx.stdout)
-	testing.expect(t, strings.contains(ixlsx.stdout, `"headers":["id","city","temp"]`), ixlsx.stdout)
-
-	iods := invoke({"inspect", "-c", ods_f}); defer run_out_destroy(&iods)
-	testing.expect_value(t, iods.code, 0)
-	testing.expect(t, strings.contains(iods.stdout, `"format":"ods"`), iods.stdout)
-	testing.expect(t, strings.contains(iods.stdout, `"row_count":`), iods.stdout)
-
-	// CSV inspect + `--to yaml` / `--to xml --root` / multi-file framing & `--to toml` refusal
-	icsv := invoke({"inspect", "-c", csv_f}); defer run_out_destroy(&icsv)
-	testing.expect_value(t, icsv.code, 0)
-	testing.expect(t, strings.contains(icsv.stdout, `"format":"csv"`), icsv.stdout)
-	testing.expect(t, strings.contains(icsv.stdout, `"num_rows":2`), icsv.stdout)
-	testing.expect(t, strings.contains(icsv.stdout, `"columns":["id","city","temp"]`), icsv.stdout)
-
-	iyaml := invoke({"inspect", "--to", "yaml", csv_f}); defer run_out_destroy(&iyaml)
-	testing.expect_value(t, iyaml.code, 0)
-	testing.expect(t, strings.contains(iyaml.stdout, "format: csv"), iyaml.stdout)
-
-	iyaml_multi := invoke({"inspect", "--to", "yaml", csv_f, csv2_f}); defer run_out_destroy(&iyaml_multi)
-	testing.expectf(t, iyaml_multi.code == 0, "inspect --to yaml multi-file failed: %s", iyaml_multi.stderr)
-	testing.expect(t, strings.contains(iyaml_multi.stdout, "---\n"), iyaml_multi.stdout)
-
-	itoml_multi := invoke({"inspect", "--to", "toml", csv_f, csv2_f}); defer run_out_destroy(&itoml_multi)
-	testing.expect(t, itoml_multi.code != 0, "expected inspect --to toml multi-file to fail")
-
+	// Output formats (`--to yaml`, `--to xml --root`, multi-file `--to yaml`/`--to toml` refusal, multi-file `"file"`).
+	expect_cli(t, {"inspect", "--to", "yaml", csv_f}, stdout_contains = "format: csv")
+	expect_cli(t, {"inspect", "--to", "yaml", csv_f, csv2_f}, stdout_contains = "---\n")
+	expect_cli(t, {"inspect", "--to", "toml", csv_f, csv2_f}, want_code = 2, want_stdout = "")
 	ixml := invoke({"inspect", "--to", "xml", "--root", "meta", csv_f}); defer run_out_destroy(&ixml)
-	testing.expectf(t, ixml.code == 0, "inspect --to xml --root failed: %s", ixml.stderr)
-	testing.expect(t, strings.contains(ixml.stdout, "<meta>") && strings.contains(ixml.stdout, "</meta>"), ixml.stdout)
+	testing.expectf(t, ixml.code == 0 && strings.contains(ixml.stdout, "<meta>") && strings.contains(ixml.stdout, "</meta>"), "inspect xml: %s %s", ixml.stdout, ixml.stderr)
 
-	// Multi-file inspect includes `"file"`
 	imulti := invoke({"inspect", "-c", pq_f, csv_f}); defer run_out_destroy(&imulti)
 	testing.expect_value(t, imulti.code, 0)
-	testing.expect(t, strings.contains(imulti.stdout, `"file":"`), imulti.stdout)
-	testing.expect(t, strings.contains(imulti.stdout, `"format":"parquet"`), imulti.stdout)
-	testing.expect(t, strings.contains(imulti.stdout, `"format":"csv"`), imulti.stdout)
-
-	// Generic JSON inspect returns structural metadata
-	ijson := invoke({"inspect", "-c", json_f}); defer run_out_destroy(&ijson)
-	testing.expectf(t, ijson.code == 0, "inspect JSON failed: %s", ijson.stderr)
-	testing.expect(t, strings.contains(ijson.stdout, `"format":"json"`), ijson.stdout)
-	testing.expect(t, strings.contains(ijson.stdout, `"num_documents":1`), ijson.stdout)
-	testing.expect(t, strings.contains(ijson.stdout, `"root_kind":"array"`), ijson.stdout)
-	testing.expect(t, strings.contains(ijson.stdout, `"num_rows":2`), ijson.stdout)
-	testing.expect(t, strings.contains(ijson.stdout, `"columns":["id","city","temp"]`), ijson.stdout)
+	testing.expect(t, strings.contains(imulti.stdout, `"file":"`) && strings.contains(imulti.stdout, `"format":"parquet"`) && strings.contains(imulti.stdout, `"format":"csv"`), imulti.stdout)
 }
 
 @(test)
@@ -1127,6 +1025,7 @@ cli_schema_warnings_ddl_checks_yaml11_and_empty_inputs :: proc(t: ^testing.T) {
 
 		r_fail := invoke_str({"check", "--schema", ddl_ok}, `{"a":5,"b":1}`); defer run_out_destroy(&r_fail)
 		testing.expect_value(t, r_fail.code, 1)
+		testing.expect(t, strings.contains(r_fail.stderr, "check constraint failed: a < b"), r_fail.stderr)
 
 		ddl_bad := write_tmp_file(t, dir, "complex.sql", transmute([]u8)string("CREATE TABLE t (a INT, b INT, CHECK (a + b > 10));\n")); defer delete(ddl_bad)
 		r_unsup := invoke_str({"check", "--schema", ddl_bad}, `{"a":1,"b":2}`); defer run_out_destroy(&r_unsup)
@@ -1184,28 +1083,14 @@ cli_schema_warnings_ddl_checks_yaml11_and_empty_inputs :: proc(t: ^testing.T) {
 	// 6. BOM-only JSON exits 5 across check, fmt, edit; empty NDJSON exits 0 consistently.
 	{
 		bom_only := []u8{0xEF, 0xBB, 0xBF}
-		rc := invoke({"check"}, bom_only); defer run_out_destroy(&rc)
-		testing.expect_value(t, rc.code, 5)
-		testing.expect(t, strings.contains(rc.stderr, "empty input"), rc.stderr)
-
-		rf := invoke({"fmt"}, bom_only); defer run_out_destroy(&rf)
-		testing.expect_value(t, rf.code, 5)
-		testing.expect(t, strings.contains(rf.stderr, "empty input"), rf.stderr)
-
-		re := invoke({"edit", "."}, bom_only); defer run_out_destroy(&re)
-		testing.expect_value(t, re.code, 5)
-		testing.expect(t, strings.contains(re.stderr, "empty input"), re.stderr)
-
-		rc_nd := invoke_str({"check", "--from", "ndjson"}, ""); defer run_out_destroy(&rc_nd)
-		testing.expect_value(t, rc_nd.code, 0)
-
-		rf_nd := invoke_str({"fmt", "--from", "ndjson"}, ""); defer run_out_destroy(&rf_nd)
-		testing.expect_value(t, rf_nd.code, 0)
-		testing.expect_value(t, rf_nd.stdout, "")
-
-		re_nd := invoke_str({"edit", "--from", "ndjson", "."}, ""); defer run_out_destroy(&re_nd)
-		testing.expect_value(t, re_nd.code, 0)
-		testing.expect_value(t, re_nd.stdout, "")
+		for args in ([3][]string{{"check"}, {"fmt"}, {"edit", "."}}) {
+			r := invoke(args, bom_only); defer run_out_destroy(&r)
+			testing.expect_value(t, r.code, 5)
+			testing.expect(t, strings.contains(r.stderr, "empty input"), r.stderr)
+		}
+		for args in ([3][]string{{"check", "--from", "ndjson"}, {"fmt", "--from", "ndjson"}, {"edit", "--from", "ndjson", "."}}) {
+			expect_cli(t, args, stdin_text = "", want_stdout = "")
+		}
 	}
 }
 
@@ -1273,4 +1158,38 @@ check_quarantine_no_schema_slicing_and_cap :: proc(t: ^testing.T) {
 	qbs := string(qbbytes)
 	testing.expect(t, strings.contains(qbs, `"truncated":true`), qbs[:min(len(qbs), 512)])
 	testing.expectf(t, len(qbbytes) < 70 * 1024, "expected capped quarantine entry <70 KiB, got %d bytes", len(qbbytes))
+}
+
+@(test)
+auxiliary_output_same_path_and_fmt_yaml_separator :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+	original := "{\"a\":1}\n{\"a\":2}\n"
+	input := write_tmp_str(t, dir, "in.ndjson", original); defer delete(input)
+	schema := write_tmp_str(t, dir, "s.json", `{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}`); defer delete(schema)
+
+	for args in ([?][]string{
+		{"--quarantine", input, "-c", ".a", input},
+		{"--plan-out", input, "-c", ".a", input},
+		{"--follow", "--quarantine", input, "-c", ".a", input},
+		{"--follow", "--plan-out", input, "-c", ".a", input},
+		{"check", "--schema", schema, "--quarantine", input, input},
+	}) {
+		expect_cli(t, args, want_code = 2, stderr_contains = "would overwrite input file")
+		data, err := os.read_entire_file_from_path(input, context.allocator); defer delete(data)
+		testing.expect(t, err == nil && string(data) == original, "input remains intact")
+	}
+
+	// Symlink alias pointing to the input must also be refused via file identity.
+	sym := join_path(t, dir, "alias.ndjson"); defer delete(sym)
+	if os.symlink(input, sym) == nil {
+		expect_cli(t, {"--follow", "--quarantine", sym, "-c", ".a", input}, want_code = 2, stderr_contains = "would overwrite input file")
+		data, err := os.read_entire_file_from_path(input, context.allocator); defer delete(data)
+		testing.expect(t, err == nil && string(data) == original, "input remains intact after symlink refusal")
+	}
+
+	// `fmt --to yaml` separates documents across files.
+	f1 := write_tmp_str(t, dir, "a.json", `{"a":1}`); defer delete(f1)
+	f2 := write_tmp_str(t, dir, "b.json", `{"a":2}`); defer delete(f2)
+	expect_cli(t, {"fmt", "--to", "yaml", f1, f2}, stdout_contains = "a: 1\n---\na: 2\n")
 }

@@ -1,6 +1,5 @@
 package engine_tests
 
-import "base:runtime"
 import "core:fmt"
 import "core:strings"
 import "core:testing"
@@ -11,80 +10,7 @@ import "stury:host"
 import "stury:lang/jq"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
-import "stury:lib/query"
 import "stury:testkit"
-
-@(private = "file")
-Byte_Sink :: struct {
-	buf:   [dynamic]u8,
-	alloc: runtime.Allocator,
-}
-
-@(private = "file")
-byte_sink_emit :: proc(data: rawptr, bytes: []u8) -> bool {
-	s := (^Byte_Sink)(data)
-	if s.buf.allocator.procedure == nil {
-		s.buf.allocator = s.alloc
-	}
-	append(&s.buf, ..bytes)
-	return true
-}
-
-@(private = "file")
-eval_doc_jq_compact :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
-	_ = meta
-	prog := (^jq.Program)(ctx)
-	h: query.Heap
-	query.heap_init(&h, context.allocator)
-	defer query.heap_destroy(&h)
-	v, s := query.document_value(&h, doc^, owned = false)
-	if s != .Ok {
-		return .Failed
-	}
-	if prog == nil {
-		defer query.release(&h, v)
-		buf := make([dynamic]u8, context.allocator)
-		defer delete(buf)
-		if query.write_json(&h, &buf, v) != .Ok {
-			return .Write_Error
-		}
-		append(&buf, '\n')
-		return .None if engine.emit_bytes(emit, buf[:]) else .Stopped
-	}
-	run: jq.Run
-	jq.run_init(&run, prog, &h, nil)
-	defer jq.run_destroy(&run)
-	Ctx :: struct {
-		emit:    engine.Emitter,
-		stopped: bool,
-	}
-	cx := Ctx{emit = emit}
-	on_val :: proc(data: rawptr, out: query.Value, hp: ^query.Heap) -> bool {
-		c := (^Ctx)(data)
-		defer query.release(hp, out)
-		buf := make([dynamic]u8, context.allocator)
-		defer delete(buf)
-		if query.write_json(hp, &buf, out) != .Ok {
-			return false
-		}
-		append(&buf, '\n')
-		if !engine.emit_bytes(c.emit, buf[:]) {
-			c.stopped = true
-			return false
-		}
-		return true
-	}
-	end := jq.run_value(&run, v, on_val, &cx)
-	if cx.stopped {
-		return .Stopped
-	}
-	#partial switch end {
-	case .Done:    return .None
-	case .Tainted: return .Tainted
-	case .Halted:  return .Halted
-	}
-	return .Failed
-}
 
 // `.Projection_Direct` deferred CSV header, `tape.Index` headers,
 // JSON5 / `.Non_Finite` normalization & refusal, and TSV `\0` NUL escaping.
@@ -700,21 +626,16 @@ dsv_projection_direct_repeated_wide_column_does_not_overflow :: proc(t: ^testing
 	dec := engine.decide(&plan.contract, dsv.Spec.Csv, .Lines, {input_bytes = len(csv_bytes)})
 	testing.expect_value(t, dec.kind, engine.Route_Kind.Projection_Direct)
 
-	out_buf := make([dynamic]u8)
-	defer delete(out_buf)
-	append_emit :: proc(ctx: rawptr, b: []u8) -> bool {
-		dst := (^[dynamic]u8)(ctx)
-		append(dst, ..b)
-		return true
-	}
+	out := Byte_Sink{alloc = context.allocator}
+	defer delete(out.buf)
 	res := engine.execute(&plan.contract, &dec, csv_bytes, {
 		direct_out       = .Csv,
 		direct_append_nl = true,
 		coalesce_emit    = true,
-		emit             = {fn = append_emit, data = &out_buf},
+		emit             = {fn = byte_sink_emit, data = &out},
 	})
 	testing.expect_value(t, res.err, engine.Exec_Error.None)
 	testing.expect_value(t, res.emitted, u64(25))
 	expected_row_len := 4 * 5000 + 3 + 1
-	testing.expect_value(t, len(out_buf), 25 * expected_row_len)
+	testing.expect_value(t, len(out.buf), 25 * expected_row_len)
 }

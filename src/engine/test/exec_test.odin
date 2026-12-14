@@ -664,32 +664,16 @@ exec_conditional_whole_hint3_parity :: proc(t: ^testing.T) {
 		st_s: Jq_Eval_State
 		eval_state_init(&st_s, prog)
 		defer eval_state_destroy(&st_s)
-		out_1t := make([dynamic]u8); defer delete(out_1t)
-		out_4t_fast := make([dynamic]u8); defer delete(out_4t_fast)
-		out_4t_eval := make([dynamic]u8); defer delete(out_4t_eval)
-		buf_emit :: proc(data: rawptr, b: []u8) -> bool {
-			append((^[dynamic]u8)(data), ..b)
-			return true
-		}
-		eval_nl :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
-			nl_emit :: proc(d: rawptr, b: []u8) -> bool {
-				inner := (^engine.Emitter)(d)^
-				tmp: [256]u8 = ---
-				copy(tmp[:len(b)], b)
-				tmp[len(b)] = '\n'
-				return engine.emit_bytes(inner, tmp[:len(b) + 1])
-			}
-			em := emit
-			return jq_doc_eval(ctx, doc, meta, {fn = nl_emit, data = &em})
-		}
+		out_1t, out_4t_fast, out_4t_eval: Byte_Sink
+		defer { delete(out_1t.buf); delete(out_4t_fast.buf); delete(out_4t_eval.buf) }
 
 		res_1t := engine.execute(&plan.contract, &dec_1t, big, {
-			eval          = eval_nl,
+			eval          = jq_doc_eval_nl,
 			eval_ctx      = &st_s,
 			fast_json     = .None,
 			coalesce_emit = true,
 			skip_bad      = true,
-			emit          = {fn = buf_emit, data = &out_1t},
+			emit          = {fn = byte_sink_emit, data = &out_1t},
 		})
 		testing.expect_value(t, res_1t.err, engine.Exec_Error.None)
 		testing.expect_value(t, res_1t.bad_records, u64(2))
@@ -709,36 +693,36 @@ exec_conditional_whole_hint3_parity :: proc(t: ^testing.T) {
 		}
 
 		res_4t_fast := engine.execute(&plan.contract, &dec_4t, big, {
-			eval          = eval_nl,
+			eval          = jq_doc_eval_nl,
 			eval_ctx      = prog,
 			workers       = workers,
 			runner        = runner,
 			fast_json     = .Compact,
 			coalesce_emit = true,
 			skip_bad      = true,
-			emit          = {fn = buf_emit, data = &out_4t_fast},
+			emit          = {fn = byte_sink_emit, data = &out_4t_fast},
 		})
 		testing.expect_value(t, res_4t_fast.err, engine.Exec_Error.None)
 		testing.expect_value(t, res_4t_fast.bad_records, res_1t.bad_records)
 		testing.expect_value(t, res_4t_fast.records, res_1t.records)
 		testing.expect_value(t, res_4t_fast.emitted, res_1t.emitted)
-		testing.expect_value(t, string(out_4t_fast[:]), string(out_1t[:]))
+		testing.expect_value(t, string(out_4t_fast.buf[:]), string(out_1t.buf[:]))
 
 		res_4t_eval := engine.execute(&plan.contract, &dec_4t, big, {
-			eval          = eval_nl,
+			eval          = jq_doc_eval_nl,
 			eval_ctx      = prog,
 			workers       = workers,
 			runner        = runner,
 			fast_json     = .None,
 			coalesce_emit = true,
 			skip_bad      = true,
-			emit          = {fn = buf_emit, data = &out_4t_eval},
+			emit          = {fn = byte_sink_emit, data = &out_4t_eval},
 		})
 		testing.expect_value(t, res_4t_eval.err, engine.Exec_Error.None)
 		testing.expect_value(t, res_4t_eval.bad_records, res_1t.bad_records)
 		testing.expect_value(t, res_4t_eval.records, res_1t.records)
 		testing.expect_value(t, res_4t_eval.emitted, res_1t.emitted)
-		testing.expect_value(t, string(out_4t_eval[:]), string(out_1t[:]))
+		testing.expect_value(t, string(out_4t_eval.buf[:]), string(out_1t.buf[:]))
 	}
 }
 
@@ -1296,15 +1280,6 @@ exec_coarse_parallel_paths_parity :: proc(t: ^testing.T) {
 	defer host.pool_destroy(&pool)
 	runner := &pool.runner
 
-	Raw_Accum :: struct {
-		sb: strings.Builder,
-	}
-	raw_emit :: proc(data: rawptr, bytes: []u8) -> bool {
-		a := (^Raw_Accum)(data)
-		strings.write_bytes(&a.sb, bytes)
-		return true
-	}
-
 	min_bytes := max(int(engine.RECORDS_PARALLEL_FROM), int(engine.SPINE_PARALLEL_FROM), 32 * 1024)
 
 	// 1. `exec_direct_coarse_parallel` on large NDJSON (`.Emit_Slice`, `.Wrong_Kind` fallback via `null`, and error parity).
@@ -1389,8 +1364,8 @@ exec_coarse_parallel_paths_parity :: proc(t: ^testing.T) {
 		dec_par := engine.decide(&plan.contract, json.Spec.Json, .Lines, {runner = runner, input_bytes = len(nd)})
 		testing.expect_value(t, dec_par.kind, engine.Route_Kind.Records_Parallel)
 
-		acc_par := Raw_Accum{sb = strings.builder_make()}
-		defer strings.builder_destroy(&acc_par.sb)
+		acc_par := strings.builder_make()
+		defer strings.builder_destroy(&acc_par)
 		res_par := engine.execute(&plan.contract, &dec_par, nd, {
 			eval          = jq_doc_eval_nl,
 			eval_ctx      = &st,
@@ -1398,20 +1373,20 @@ exec_coarse_parallel_paths_parity :: proc(t: ^testing.T) {
 			runner        = runner,
 			fast_json     = .Compact,
 			coalesce_emit = true,
-			emit          = {fn = raw_emit, data = &acc_par},
+			emit          = {fn = sb_emit, data = &acc_par},
 		})
 		testing.expect_value(t, res_par.err, engine.Exec_Error.None)
 
 		dec_ser := engine.decide(&plan.contract, json.Spec.Json, .Lines)
-		acc_ser := Raw_Accum{sb = strings.builder_make()}
-		defer strings.builder_destroy(&acc_ser.sb)
+		acc_ser := strings.builder_make()
+		defer strings.builder_destroy(&acc_ser)
 		res_ser := engine.execute(&plan.contract, &dec_ser, nd, {
 			eval     = jq_doc_eval_nl,
 			eval_ctx = &st,
-			emit     = {fn = raw_emit, data = &acc_ser},
+			emit     = {fn = sb_emit, data = &acc_ser},
 		})
 		testing.expect_value(t, res_ser.err, engine.Exec_Error.None)
-		testing.expect_value(t, strings.to_string(acc_par.sb), strings.to_string(acc_ser.sb))
+		testing.expect_value(t, strings.to_string(acc_par), strings.to_string(acc_ser))
 	}
 
 	// 3. `exec_spine_coarse_parallel`: `.Stream` (quoted string crossing chunk boundary + `.Pretty2`), `.Collect` compact, and `.Length` with `eval_each_count`.
@@ -1451,8 +1426,8 @@ exec_coarse_parallel_paths_parity :: proc(t: ^testing.T) {
 			dec := engine.decide(&pl.contract, json.Spec.Json, .Single, {runner = runner, input_bytes = len(doc_bytes)})
 			testing.expect_value(t, dec.kind, engine.Route_Kind.Spine_Parallel)
 
-			acc_s := Raw_Accum{sb = strings.builder_make()}
-			defer strings.builder_destroy(&acc_s.sb)
+			acc_s := strings.builder_make()
+			defer strings.builder_destroy(&acc_s)
 			r_s := engine.execute(&pl.contract, &dec, doc_bytes, {
 				eval           = jq_doc_eval_nl,
 				eval_ctx       = &st_full,
@@ -1462,7 +1437,7 @@ exec_coarse_parallel_paths_parity :: proc(t: ^testing.T) {
 				runner         = runner,
 				fast_json_each = .Compact,
 				coalesce_emit  = true,
-				emit           = {fn = raw_emit, data = &acc_s},
+				emit           = {fn = sb_emit, data = &acc_s},
 			})
 			testing.expect_value(t, r_s.err, engine.Exec_Error.None)
 
@@ -1470,7 +1445,7 @@ exec_coarse_parallel_paths_parity :: proc(t: ^testing.T) {
 			defer destroy_lines(&l_w)
 			want_s := make_joined_lines(l_w.lines[:])
 			defer delete(want_s)
-			testing.expect_value(t, strings.to_string(acc_s.sb), want_s)
+			testing.expect_value(t, strings.to_string(acc_s), want_s)
 		}
 
 		// 3b. `.Collect` compact (`[.items[] | {id}]` -> `spine_collect_compact = true`)
@@ -1492,8 +1467,8 @@ exec_coarse_parallel_paths_parity :: proc(t: ^testing.T) {
 			dec := engine.decide(&pl.contract, json.Spec.Json, .Single, {runner = runner, input_bytes = len(doc_bytes)})
 			testing.expect_value(t, dec.kind, engine.Route_Kind.Spine_Parallel)
 
-			acc_c := Raw_Accum{sb = strings.builder_make()}
-			defer strings.builder_destroy(&acc_c.sb)
+			acc_c := strings.builder_make()
+			defer strings.builder_destroy(&acc_c)
 			r_c := engine.execute(&pl.contract, &dec, doc_bytes, {
 				eval                  = jq_doc_eval_nl,
 				eval_ctx              = &st_full,
@@ -1502,7 +1477,7 @@ exec_coarse_parallel_paths_parity :: proc(t: ^testing.T) {
 				workers               = {init = worker_eval_init, fini = worker_eval_fini},
 				runner                = runner,
 				spine_collect_compact = true,
-				emit                  = {fn = raw_emit, data = &acc_c},
+				emit                  = {fn = sb_emit, data = &acc_c},
 			})
 			testing.expect_value(t, r_c.err, engine.Exec_Error.None)
 
@@ -1510,7 +1485,7 @@ exec_coarse_parallel_paths_parity :: proc(t: ^testing.T) {
 			defer destroy_lines(&l_w)
 			want := fmt.aprintf("%s\n", l_w.lines[0])
 			defer delete(want)
-			testing.expect_value(t, strings.to_string(acc_c.sb), want)
+			testing.expect_value(t, strings.to_string(acc_c), want)
 		}
 
 		// 3c. `.Length` with `eval_each_count` + `emit_spine_length`
@@ -1550,13 +1525,6 @@ exec_coarse_parallel_paths_parity :: proc(t: ^testing.T) {
 				}
 				return c, .None
 			}
-			emit_total :: proc(ctx: rawptr, total: u64, emit: engine.Emitter) -> engine.Exec_Error {
-				_ = ctx
-				buf: [32]u8
-				s := fmt.bprintf(buf[:], "%d", total)
-				return .None if engine.emit_bytes(emit, transmute([]u8)s) else .Stopped
-			}
-
 			lb_cnt := Lines_Buf{alloc = context.allocator}
 			defer destroy_lines(&lb_cnt)
 			r_cnt := engine.execute(&pl.contract, &dec, doc_bytes, {
@@ -1565,7 +1533,7 @@ exec_coarse_parallel_paths_parity :: proc(t: ^testing.T) {
 				eval_each         = jq_doc_eval,
 				eval_each_ctx     = &st_each,
 				eval_each_count   = count_each,
-				emit_spine_length = emit_total,
+				emit_spine_length = emit_spine_total,
 				workers           = {init = worker_eval_init, fini = worker_eval_fini},
 				runner            = runner,
 				emit              = {fn = lines_emit, data = &lb_cnt},
@@ -1655,14 +1623,10 @@ exec_direct_raw_simd_waves_and_zero_copy_spine :: proc(t: ^testing.T) {
 		testing.expect_value(t, dec_s.kind, engine.Route_Kind.Projection_Direct)
 		out_s := strings.builder_make()
 		defer strings.builder_destroy(&out_s)
-		raw_emit :: proc(d: rawptr, b: []u8) -> bool {
-			strings.write_bytes((^strings.Builder)(d), b)
-			return true
-		}
 		rs := engine.execute(&pl.contract, &dec_s, nd, {
 			direct_out       = .Raw,
 			direct_append_nl = true,
-			emit             = {fn = raw_emit, data = &out_s},
+			emit             = {fn = sb_emit, data = &out_s},
 		})
 		testing.expect_value(t, rs.err, engine.Exec_Error.None)
 		testing.expect_value(t, rs.records, u64(1600))
@@ -1679,7 +1643,7 @@ exec_direct_raw_simd_waves_and_zero_copy_spine :: proc(t: ^testing.T) {
 			direct_out       = .Raw,
 			direct_append_nl = true,
 			coalesce_emit    = true,
-			emit             = {fn = raw_emit, data = &out_p},
+			emit             = {fn = sb_emit, data = &out_p},
 		})
 		testing.expect_value(t, rp.err, engine.Exec_Error.None)
 		testing.expect_value(t, rp.records, u64(1600))
@@ -1700,7 +1664,7 @@ exec_direct_raw_simd_waves_and_zero_copy_spine :: proc(t: ^testing.T) {
 			direct_csv_header = true,
 			direct_append_nl  = true,
 			coalesce_emit     = true,
-			emit              = {fn = raw_emit, data = &out_csv},
+			emit              = {fn = sb_emit, data = &out_csv},
 		})
 		testing.expect_value(t, rcsv.err, engine.Exec_Error.None)
 		testing.expect_value(t, rcsv.records, u64(1600))
@@ -1714,7 +1678,7 @@ exec_direct_raw_simd_waves_and_zero_copy_spine :: proc(t: ^testing.T) {
 			direct_out       = .Tsv,
 			direct_append_nl = true,
 			coalesce_emit    = true,
-			emit             = {fn = raw_emit, data = &out_tsv},
+			emit             = {fn = sb_emit, data = &out_tsv},
 		})
 		testing.expect_value(t, rtsv.err, engine.Exec_Error.None)
 		testing.expect(t, strings.contains(strings.to_string(out_tsv), "\\t"))
@@ -1878,16 +1842,12 @@ exec_direct_raw_simd_waves_and_zero_copy_spine :: proc(t: ^testing.T) {
 			testing.expect(t, dec.parallel)
 			out := strings.builder_make()
 			defer strings.builder_destroy(&out)
-			raw_emit :: proc(d: rawptr, b: []u8) -> bool {
-				strings.write_bytes((^strings.Builder)(d), b)
-				return true
-			}
 			r := engine.execute(&pl.contract, &dec, nd_big, {
 				runner           = runner,
 				direct_out       = .Raw,
 				direct_append_nl = true,
 				coalesce_emit    = true,
-				emit             = {fn = raw_emit, data = &out},
+				emit             = {fn = sb_emit, data = &out},
 			})
 			testing.expect_value(t, r.err, engine.Exec_Error.None)
 			testing.expect_value(t, r.records, u64(n_recs))
@@ -2000,15 +1960,6 @@ exec_dsv_coarse_parallel_parity :: proc(t: ^testing.T) {
 	}
 	csv_bytes := transmute([]u8)strings.to_string(sb)
 
-	Byte_Sink :: struct {
-		buf: [dynamic]u8,
-	}
-	byte_emit :: proc(ctx: rawptr, b: []u8) -> bool {
-		s := (^Byte_Sink)(ctx)
-		append(&s.buf, ..b)
-		return true
-	}
-
 	// 1. Parallel `Projection_Direct` CSV -> CSV (`{id, quote}`) == serial.
 	{
 		prog, errs := jq.compile(`{id, quote}`)
@@ -2030,7 +1981,7 @@ exec_dsv_coarse_parallel_parity :: proc(t: ^testing.T) {
 			direct_csv_header = true,
 			direct_append_nl  = true,
 			coalesce_emit     = true,
-			emit              = {fn = byte_emit, data = &out_s},
+			emit              = {fn = byte_sink_emit, data = &out_s},
 		})
 		rp := engine.execute(&plan.contract, &dec_p, csv_bytes, {
 			runner            = runner,
@@ -2038,7 +1989,7 @@ exec_dsv_coarse_parallel_parity :: proc(t: ^testing.T) {
 			direct_csv_header = true,
 			direct_append_nl  = true,
 			coalesce_emit     = true,
-			emit              = {fn = byte_emit, data = &out_p},
+			emit              = {fn = byte_sink_emit, data = &out_p},
 		})
 		testing.expect_value(t, rs.err, engine.Exec_Error.None)
 		testing.expect_value(t, rp.err, engine.Exec_Error.None)
@@ -2080,7 +2031,7 @@ exec_dsv_coarse_parallel_parity :: proc(t: ^testing.T) {
 			runner        = runner,
 			fast_json     = .Compact,
 			coalesce_emit = true,
-			emit          = {fn = byte_emit, data = &out_p},
+			emit          = {fn = byte_sink_emit, data = &out_p},
 		})
 		testing.expect_value(t, rs.err, engine.Exec_Error.None)
 		testing.expect_value(t, rp.err, engine.Exec_Error.None)
@@ -2119,7 +2070,7 @@ exec_dsv_coarse_parallel_parity :: proc(t: ^testing.T) {
 			direct_tabular_cond = true,
 			coalesce_emit       = true,
 			direct_num_pred     = {active = true, field = "qty", op = .Ge, rhs_i64 = 9500, rhs_f64 = 9500, rhs_is_int = true},
-			emit                = {fn = byte_emit, data = &out_hit},
+			emit                = {fn = byte_sink_emit, data = &out_hit},
 		})
 		testing.expect_value(t, r_hit.err, engine.Exec_Error.None)
 		testing.expect_value(t, r_hit.records, u64(n_rows))
@@ -2133,7 +2084,7 @@ exec_dsv_coarse_parallel_parity :: proc(t: ^testing.T) {
 			direct_tabular_cond = true,
 			coalesce_emit       = true,
 			direct_num_pred     = {active = true, field = "qty", op = .Ge, rhs_i64 = 999999, rhs_f64 = 999999, rhs_is_int = true},
-			emit                = {fn = byte_emit, data = &out_zero},
+			emit                = {fn = byte_sink_emit, data = &out_zero},
 		})
 		testing.expect_value(t, r_zero.err, engine.Exec_Error.None)
 		testing.expect_value(t, len(out_zero.buf), 0)
@@ -2152,7 +2103,7 @@ exec_dsv_coarse_parallel_parity :: proc(t: ^testing.T) {
 			direct_tabular_cond = true,
 			coalesce_emit       = true,
 			direct_num_pred     = {active = true, field = "qty", op = .Ge, rhs_i64 = 9500, rhs_f64 = 9500, rhs_is_int = true},
-			emit                = {fn = byte_emit, data = &out_s_hit},
+			emit                = {fn = byte_sink_emit, data = &out_s_hit},
 		})
 		testing.expect_value(t, rs_hit.err, engine.Exec_Error.None)
 		testing.expect_value(t, rs_hit.records, u64(n_rows))
@@ -2188,14 +2139,14 @@ exec_dsv_coarse_parallel_parity :: proc(t: ^testing.T) {
 			direct_csv_header = true,
 			direct_append_nl  = true,
 			coalesce_emit     = false,
-			emit              = {fn = byte_emit, data = &out_ref},
+			emit              = {fn = byte_sink_emit, data = &out_ref},
 		})
 		r_fast := engine.execute(&pl_proj.contract, &dec_proj, big_ok, {
 			direct_out        = .Csv,
 			direct_csv_header = true,
 			direct_append_nl  = true,
 			coalesce_emit     = true,
-			emit              = {fn = byte_emit, data = &out_fast},
+			emit              = {fn = byte_sink_emit, data = &out_fast},
 		})
 		testing.expect_value(t, r_ref.err, engine.Exec_Error.None)
 		testing.expect_value(t, r_fast.err, engine.Exec_Error.None)
@@ -2218,14 +2169,14 @@ exec_dsv_coarse_parallel_parity :: proc(t: ^testing.T) {
 				direct_csv_header = true,
 				direct_append_nl  = true,
 				coalesce_emit     = false,
-				emit              = {fn = byte_emit, data = &b_ref},
+				emit              = {fn = byte_sink_emit, data = &b_ref},
 			})
 			er_fast := engine.execute(&pl_proj.contract, &dec_proj, bad_bytes, {
 				direct_out        = .Csv,
 				direct_csv_header = true,
 				direct_append_nl  = true,
 				coalesce_emit     = true,
-				emit              = {fn = byte_emit, data = &b_fast},
+				emit              = {fn = byte_sink_emit, data = &b_fast},
 			})
 			testing.expect_value(t, er_ref.err, engine.Exec_Error.Read_Error)
 			testing.expect_value(t, er_fast.err, engine.Exec_Error.Read_Error)
@@ -2258,7 +2209,7 @@ exec_dsv_coarse_parallel_parity :: proc(t: ^testing.T) {
 			eval_ctx      = &st_id,
 			fast_json     = .Compact,
 			coalesce_emit = true,
-			emit          = {fn = byte_emit, data = &j_fast},
+			emit          = {fn = byte_sink_emit, data = &j_fast},
 		})
 		testing.expect_value(t, rj_ref.err, engine.Exec_Error.None)
 		testing.expect_value(t, rj_fast.err, engine.Exec_Error.None)
@@ -2452,13 +2403,6 @@ exec_budget_nodes_enforced_on_flat_arrays :: proc(t: ^testing.T) {
 			}
 			return c, .None if end == .Done else .Failed
 		}
-		emit_total :: proc(ctx: rawptr, total: u64, emit: engine.Emitter) -> engine.Exec_Error {
-			_ = ctx
-			buf: [32]u8
-			s := fmt.bprintf(buf[:], "%d", total)
-			return .None if engine.emit_bytes(emit, transmute([]u8)s) else .Stopped
-		}
-
 		lb_sl := Lines_Buf{alloc = context.allocator}
 		defer destroy_lines(&lb_sl)
 		r_sl := engine.execute(&pl_sl.contract, &dec_sl, big, {
@@ -2467,7 +2411,7 @@ exec_budget_nodes_enforced_on_flat_arrays :: proc(t: ^testing.T) {
 			eval_each         = jq_doc_eval,
 			eval_each_ctx     = &st_sle,
 			eval_each_count   = count_each,
-			emit_spine_length = emit_total,
+			emit_spine_length = emit_spine_total,
 			workers           = {init = worker_eval_init, fini = worker_eval_fini},
 			runner            = runner,
 			read              = {budget = {nodes = 1000}},
@@ -2537,24 +2481,14 @@ exec_pipeline_release_input_early_stop_and_pred_worker :: proc(t: ^testing.T) {
 		dec := engine.decide(&plan.contract, json.Spec.Json, .Lines, {input_bytes = len(big), runner = runner})
 		testing.expect_value(t, dec.kind, engine.Route_Kind.Projection_Direct)
 
-		Count_Emit :: struct {
-			lines: u64,
-		}
-		count_fn :: proc(ctx: rawptr, bytes: []u8) -> bool {
-			ce := (^Count_Emit)(ctx)
-			for b in bytes {
-				if b == '\n' { ce.lines += 1 }
-			}
-			return true
-		}
-		ce: Count_Emit
+		ce: Count_Lines_Emit
 		rt := Rel_Track{limit = u64(len(big))}
 		res := engine.execute(&plan.contract, &dec, big, {
 			runner            = runner,
 			direct_out        = .Json,
 			direct_append_nl  = true,
 			coalesce_emit     = true,
-			emit              = {fn = count_fn, data = &ce},
+			emit              = {fn = count_lines_emit, data = &ce},
 			release_input     = on_rel,
 			release_input_ctx = &rt,
 		})
@@ -2609,17 +2543,7 @@ exec_pipeline_release_input_early_stop_and_pred_worker :: proc(t: ^testing.T) {
 
 		pw: PW_Ctx
 		rt := Rel_Track{limit = u64(len(big))}
-		Count_Emit :: struct {
-			lines: u64,
-		}
-		count_fn :: proc(ctx: rawptr, bytes: []u8) -> bool {
-			ce := (^Count_Emit)(ctx)
-			for b in bytes {
-				if b == '\n' { ce.lines += 1 }
-			}
-			return true
-		}
-		ce: Count_Emit
+		ce: Count_Lines_Emit
 		res := engine.execute(&plan.contract, &dec, big, {
 			eval                 = pw_eval,
 			eval_ctx             = &pw,
@@ -2630,7 +2554,7 @@ exec_pipeline_release_input_early_stop_and_pred_worker :: proc(t: ^testing.T) {
 			eval_ctx_thread_safe = true,
 			runner               = runner,
 			coalesce_emit        = true,
-			emit                 = {fn = count_fn, data = &ce},
+			emit                 = {fn = count_lines_emit, data = &ce},
 			release_input        = on_rel,
 			release_input_ctx    = &rt,
 		})

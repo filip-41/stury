@@ -209,11 +209,11 @@ extract_base_cell_val :: proc(
 		case .Float:
 			fv := transmute(f64)num.bits
 			if math.is_nan(fv) || math.is_inf(fv, 0) {
-				return {}, edit.refuse(.Unspellable_Value, "non-finite float cannot be written to Excel")
+				return {}, edit.refuse(.Unspellable_Value, "non-finite float cannot be written to spreadsheet")
 			}
 			return {kind = .Float, f = fv}, nil
 		case .Wide:
-			return {}, edit.refuse(.Unspellable_Value, "number out of range for Excel")
+			return {}, edit.refuse(.Unspellable_Value, "number out of range for spreadsheet")
 		}
 	case .String:
 		tmp := edit.decode_node_text_tmp(doc, at, allocator) or_return
@@ -246,7 +246,7 @@ strip_formula_prefix :: proc "contextless" (raw: string) -> string {
 	return s
 }
 
-@(private = "file")
+@(private)
 extract_cell_patch :: proc(
 	ov: ^edit.Overlay,
 	h: edit.Handle,
@@ -354,13 +354,13 @@ extract_cell_patch :: proc(
 			}
 		case .Float:
 			if math.is_nan(n.val.f) || math.is_inf(n.val.f, 0) {
-				return {}, edit.refuse(.Unspellable_Value, "non-finite float cannot be written to Excel")
+				return {}, edit.refuse(.Unspellable_Value, "non-finite float cannot be written to spreadsheet")
 			}
 			cp.val = {kind = .Float, f = n.val.f}
 		case .Number_Text:
 			c, pok := parse_sheet_number(n.val.text)
 			if !pok {
-				return {}, edit.refuse(.Unspellable_Value, "invalid number for Excel cell")
+				return {}, edit.refuse(.Unspellable_Value, "invalid number for spreadsheet cell")
 			}
 			if c.kind == .Int {
 				cp.val = {kind = .Int, i = c.val.i}
@@ -461,45 +461,66 @@ plan_sheet_edits :: proc(
 	no_header := .No_Header in sm.flags
 	skip_hidden_cols := .Skip_Hidden_Cols in sm.flags
 
-	// Enforce bounded row policy: only updates on existing rows, trailing row deletes, and trailing row appends.
-	prefix_kept := 0
-	for el, i in elems {
+	// Enforce row policy:
+	// - Surviving base rows must stay in strictly increasing order (`base_idx` ascending).
+	// - No mid-sheet inserts (any inserted rows must be strictly trailing).
+	// - Cannot simultaneously delete and append rows in the same commit.
+	// - Mid-sheet row deletes (compacting later rows upward) are allowed on safe plain sheets
+	//   (whole-sheet selector, no Excel Table, no formulas, no merges, no `--skip-hidden-rows`).
+	kept_base := 0
+	last_base_idx := -1
+	for el in elems {
 		if el.is_inserted {
 			break
 		}
-		if el.base_idx != i {
-			return edit.refuse(.Bad_Order, "mid-sheet row insert, delete, or reorder is unsupported in surgical XLSX edit")
+		if el.base_idx <= last_base_idx || el.base_idx >= n_base {
+			return edit.refuse(.Bad_Order, "mid-sheet row insert or reorder is unsupported in surgical spreadsheet edit")
 		}
-		prefix_kept += 1
+		last_base_idx = el.base_idx
+		kept_base += 1
 	}
-	for i in prefix_kept ..< len(elems) {
+	for i in kept_base ..< len(elems) {
 		if !elems[i].is_inserted {
-			return edit.refuse(.Bad_Order, "mid-sheet row insert, delete, or reorder is unsupported in surgical XLSX edit")
+			return edit.refuse(.Bad_Order, "mid-sheet row insert or reorder is unsupported in surgical spreadsheet edit")
 		}
 	}
-	// If trailing rows were deleted AND new rows were appended in the same commit, refuse to avoid ambiguous row reuse.
-	if prefix_kept < n_base && len(elems) > prefix_kept {
-		return edit.refuse(.Bad_Order, "cannot simultaneously delete and append rows in surgical XLSX edit")
+	// If rows were deleted AND new rows were appended in the same commit, refuse to avoid ambiguous row reuse.
+	if kept_base < n_base && len(elems) > kept_base {
+		return edit.refuse(.Bad_Order, "cannot simultaneously delete and append rows in surgical spreadsheet edit")
+	}
+	has_mid_delete := kept_base > 0 && elems[kept_base - 1].base_idx != kept_base - 1
+	if has_mid_delete {
+		if sm.selector != .Sheet || entry.table_target_n > 0 || len(formulas) > 0 || len(merges) > 0 || (.Skip_Hidden_Rows in sm.flags) {
+			return edit.refuse(.Bad_Order, "mid-sheet row delete is unsupported when worksheet has formulas, merges, tables, or range/hidden-row filters")
+		}
+		plan.compact_deleted_rows = true
 	}
 
-	// 1. Trailing row deletes (`prefix_kept ..< n_base`).
-	for j in prefix_kept ..< n_base {
-		rnum := row_nums[j]
-		if entry.table_target_n > 0 {
-			return edit.refuse(.Invalid_Result, "cannot delete rows inside an Excel Table")
-		}
-		if sheet_row_overlaps_merge(merges, rnum) {
-			return edit.refuse(.Invalid_Result, "cannot delete row overlapping a merged cell range")
-		}
-		if has_f, has_m := sheet_row_has_formula(formulas, rnum); has_f {
-			if has_m {
-				return edit.refuse(.Invalid_Result, "cannot delete row containing a shared-formula master or array-formula cell")
+	// 1. Deleted base rows (trailing or safe mid-sheet).
+	{
+		ki := 0
+		for j in 0 ..< n_base {
+			if ki < kept_base && elems[ki].base_idx == j {
+				ki += 1
+				continue
 			}
-			if !opts.overwrite_formulas {
-				return edit.refuse(.Formula_Cell, "cannot delete row containing formula cells")
+			rnum := row_nums[j]
+			if entry.table_target_n > 0 {
+				return edit.refuse(.Invalid_Result, "cannot delete rows inside an Excel Table")
 			}
+			if sheet_row_overlaps_merge(merges, rnum) {
+				return edit.refuse(.Invalid_Result, "cannot delete row overlapping a merged cell range")
+			}
+			if has_f, has_m := sheet_row_has_formula(formulas, rnum); has_f {
+				if has_m {
+					return edit.refuse(.Invalid_Result, "cannot delete row containing a shared-formula master or array-formula cell")
+				}
+				if !opts.overwrite_formulas {
+					return edit.refuse(.Formula_Cell, "cannot delete row containing formula cells")
+				}
+			}
+			append(&plan.deleted_rows, rnum) or_return
 		}
-		append(&plan.deleted_rows, rnum) or_return
 	}
 
 	// Collect headers if headed mode.
@@ -511,11 +532,16 @@ plan_sheet_edits :: proc(
 	if !no_header {
 		collect_sheet_headers(ov.base, sm, sheet_node, entry, &headers, allocator) or_return
 	}
-	ncols := len(headers)
+	orig_ncols := len(headers)
+	can_add_cols := !no_header && entry.table_target_n == 0 && !skip_hidden_cols && (.Skip_Hidden_Rows not_in sm.flags) && entry.header_row_num > 0 && !sheet_row_overlaps_merge(merges, entry.header_row_num)
 	col_map: map[string]int
 	defer delete(col_map)
-	if !no_header && ncols > 16 {
-		col_map = make_col_map(headers[:], allocator) or_return
+	if !no_header && len(headers) > 16 {
+		col_map = make(map[string]int, len(headers), allocator)
+		// Last-wins matches the spreadsheet reader's default `.Last` duplicate-header policy.
+		for hname, ci in headers {
+			col_map[hname] = ci
+		}
 	}
 	find_header_col :: proc "contextless" (headers: []string, col_map: ^map[string]int, key: string) -> int {
 		if len(headers) > 16 {
@@ -524,16 +550,70 @@ plan_sheet_edits :: proc(
 			}
 			return -1
 		}
-		for hname, ci in headers {
+		#reverse for hname, ci in headers {
 			if hname == key {
 				return ci
 			}
 		}
 		return -1
 	}
+	add_new_header_col :: proc(
+		can_add: bool,
+		sm: ^tape.Sheet_Map_View,
+		entry: ^tape.Sheet_Map_Entry,
+		key: string,
+		headers: ^[dynamic]string,
+		col_map: ^map[string]int,
+		plan: ^Sheet_Patch_Plan,
+		str_pool: ^[dynamic]string,
+		allocator: runtime.Allocator,
+	) -> (col_idx: int, err: edit.Error) {
+		if !can_add {
+			return -1, edit.refuse(.Bad_Name, "adding new columns is unsupported on this spreadsheet target")
+		}
+		if xml_has_illegal_ctrl(key) {
+			return -1, edit.refuse(.Unspellable_Value, "column header contains illegal XML 1.0 control characters")
+		}
+		col_idx = len(headers^)
+		if col_idx >= MAX_SHEET_COLS || (entry.col_limit > 0 && u32(col_idx) >= entry.col_limit) {
+			return -1, edit.refuse(.Bad_Position, "new column exceeds selected spreadsheet width")
+		}
+		pcol := entry_phys_col(sm, entry, col_idx)
+		if pcol >= u32(MAX_SHEET_COLS) {
+			return -1, edit.refuse(.Bad_Position, "new column exceeds spreadsheet column limit")
+		}
+		h_copy := strings.clone(key, allocator) or_return
+		if _, aerr := append(headers, h_copy); aerr != nil {
+			delete(h_copy, allocator)
+			return -1, aerr
+		}
+		pool_copy := strings.clone(key, allocator) or_return
+		if _, aerr := append(str_pool, pool_copy); aerr != nil {
+			delete(pool_copy, allocator)
+			return -1, aerr
+		}
+		if len(headers^) > 16 {
+			if len(col_map^) == 0 {
+				col_map^ = make(map[string]int, len(headers^), allocator)
+				for hn, ci in headers^ {
+					col_map^[hn] = ci
+				}
+			} else {
+				reserve(col_map, len(headers^)) or_return
+				col_map^[h_copy] = col_idx
+			}
+		}
+		append(&plan.cell_edits, Cell_Patch{
+			row_num    = entry.header_row_num,
+			col        = pcol,
+			val_edited = true,
+			val        = {kind = .String, s = pool_copy},
+		}) or_return
+		return col_idx, nil
+	}
 
-	// 2. Updates / clears / inserts on surviving rows (`0 ..< prefix_kept`).
-	for i in 0 ..< prefix_kept {
+	// 2. Updates / clears / inserts on surviving rows (`0 ..< kept_base`).
+	for i in 0 ..< kept_base {
 		el := elems[i]
 		if !handle_is_dirty(ov, el.handle) {
 			continue
@@ -545,7 +625,7 @@ plan_sheet_edits :: proc(
 		if len(rn.facts) > 0 {
 			return edit.refuse(.Fact_No_Place, "fact edits are unsupported on spreadsheet rows")
 		}
-		rnum := row_nums[i]
+		rnum := row_nums[el.base_idx]
 
 		if no_header {
 			if edit.node_kind(ov, el.handle) != .Array {
@@ -563,13 +643,13 @@ plan_sheet_edits :: proc(
 			for cel, ci in row_elems {
 				if cel.is_inserted { break }
 				if cel.base_idx != ci {
-					return edit.refuse(.Bad_Order, "mid-row cell insert, delete, or reorder is unsupported in surgical XLSX edit")
+					return edit.refuse(.Bad_Order, "mid-row cell insert, delete, or reorder is unsupported in surgical spreadsheet edit")
 				}
 				c_kept += 1
 			}
 			for ci in c_kept ..< len(row_elems) {
 				if !row_elems[ci].is_inserted {
-					return edit.refuse(.Bad_Order, "mid-row cell insert, delete, or reorder is unsupported in surgical XLSX edit")
+					return edit.refuse(.Bad_Order, "mid-row cell insert, delete, or reorder is unsupported in surgical spreadsheet edit")
 				}
 			}
 			// Cleared trailing cells (only columns past the new effective row length).
@@ -604,26 +684,26 @@ plan_sheet_edits :: proc(
 			continue
 		}
 
-		// Headed mode: row must be an object whose keys match `headers`.
+		// Headed mode: row must be an object whose keys match `headers` (or append a new column when safe).
 		if edit.node_kind(ov, el.handle) != .Object {
 			return edit.refuse(.Wrong_Container, "headed worksheet row must be an object")
 		}
 		members, owned_keys := edit.effective_members(ov, el.handle, allocator) or_return
 		defer edit.destroy_effective_members(members, owned_keys, allocator)
 
-		seen_col := make([]bool, ncols, allocator) or_return
-		defer delete(seen_col, allocator)
-		last_base_idx := -1
+		seen_col := make([dynamic]bool, len(headers), allocator) or_return
+		defer delete(seen_col)
+		last_col_base := -1
 		for m in members {
 			if m.renamed {
-				return edit.refuse(.Bad_Name, "renaming spreadsheet columns is unsupported in surgical XLSX edit")
+				return edit.refuse(.Bad_Name, "renaming spreadsheet columns is unsupported in surgical spreadsheet edit")
 			}
 			if !m.is_inserted {
-				if m.base_idx < last_base_idx {
-					return edit.refuse(.Bad_Order, "reordering spreadsheet columns is unsupported in surgical XLSX edit")
+				if m.base_idx < last_col_base {
+					return edit.refuse(.Bad_Order, "reordering spreadsheet columns is unsupported in surgical spreadsheet edit")
 				}
-				last_base_idx = m.base_idx
-				if m.base_idx >= 0 && m.base_idx < ncols {
+				last_col_base = m.base_idx
+				if m.base_idx >= 0 && m.base_idx < orig_ncols {
 					if seen_col[m.base_idx] {
 						return edit.refuse(.Bad_Name, "duplicate column in row")
 					}
@@ -635,10 +715,10 @@ plan_sheet_edits :: proc(
 					}
 				}
 			} else {
-				// Inserted member: only allowed if it names an existing column header (e.g. re-setting a deleted key).
 				col_idx := find_header_col(headers[:], &col_map, m.key)
 				if col_idx < 0 {
-					return edit.refuse(.Bad_Name, "adding new columns is unsupported in surgical XLSX edit")
+					col_idx = add_new_header_col(can_add_cols, sm, entry, m.key, &headers, &col_map, plan, str_pool, allocator) or_return
+					resize(&seen_col, len(headers)) or_return
 				}
 				if seen_col[col_idx] {
 					return edit.refuse(.Bad_Name, "duplicate column in row")
@@ -649,7 +729,7 @@ plan_sheet_edits :: proc(
 				append(&plan.cell_edits, cp) or_return
 			}
 		}
-		for ci in 0 ..< ncols {
+		for ci in 0 ..< orig_ncols {
 			if !seen_col[ci] {
 				pcol := entry_phys_col(sm, entry, ci)
 				append(&plan.cell_edits, Cell_Patch{row_num = rnum, col = pcol, val_edited = true, val = {kind = .Clear}}) or_return
@@ -657,8 +737,8 @@ plan_sheet_edits :: proc(
 		}
 	}
 
-	// 3. Trailing row appends (`prefix_kept ..< len(elems)`).
-	if len(elems) > prefix_kept {
+	// 3. Trailing row appends (`kept_base ..< len(elems)`).
+	if len(elems) > kept_base {
 		if skip_hidden_cols {
 			return edit.refuse(.Invalid_Result, "cannot append rows while --skip-hidden-cols is active")
 		}
@@ -666,17 +746,17 @@ plan_sheet_edits :: proc(
 			return edit.refuse(.Invalid_Result, "cannot append rows to an Excel Table with a totals row")
 		}
 		last_rnum := u32(0)
-		if prefix_kept > 0 {
-			last_rnum = row_nums[prefix_kept - 1]
+		if kept_base > 0 {
+			last_rnum = row_nums[elems[kept_base - 1].base_idx]
 		} else if entry.header_row_num > 0 {
 			last_rnum = entry.header_row_num
 		} else if entry.row_lo_bound > 0 {
 			last_rnum = entry.row_lo_bound - 1
 		}
 
-		for i in prefix_kept ..< len(elems) {
+		for i in kept_base ..< len(elems) {
 			if last_rnum >= u32(MAX_SHEET_ROWS) {
-				return edit.refuse(.Bad_Position, "appended row exceeds Excel row limit")
+				return edit.refuse(.Bad_Position, "appended row exceeds spreadsheet row limit")
 			}
 			next_rnum := last_rnum + 1
 			if (sm.selector == .Range || sm.selector == .Defined_Name) && entry.row_hi_bound > 0 && next_rnum > entry.row_hi_bound {
@@ -714,17 +794,18 @@ plan_sheet_edits :: proc(
 				if edit.node_kind(ov, ah) != .Object {
 					return edit.refuse(.Wrong_Container, "appended row in headed sheet must be an object")
 				}
-				if ncols == 0 {
+				if len(headers) == 0 && !can_add_cols {
 					return edit.refuse(.Invalid_Result, "cannot append object row to sheet with no headers")
 				}
 				members, owned_keys := edit.effective_members(ov, ah, allocator) or_return
 				defer edit.destroy_effective_members(members, owned_keys, allocator)
-				seen_col := make([]bool, ncols, allocator) or_return
-				defer delete(seen_col, allocator)
+				seen_col := make([dynamic]bool, len(headers), allocator) or_return
+				defer delete(seen_col)
 				for m in members {
 					col_idx := find_header_col(headers[:], &col_map, m.key)
 					if col_idx < 0 {
-						return edit.refuse(.Bad_Name, "appended row contains unknown column name")
+						col_idx = add_new_header_col(can_add_cols, sm, entry, m.key, &headers, &col_map, plan, str_pool, allocator) or_return
+						resize(&seen_col, len(headers)) or_return
 					}
 					if seen_col[col_idx] {
 						return edit.refuse(.Bad_Name, "duplicate column in row")
@@ -834,6 +915,9 @@ patch_xlsx_sheet_comments :: proc(
 	sheet_target: string,
 	comment_edits: []Cell_Patch,
 	patched_parts: ^map[string][]u8,
+	added_parts: ^[dynamic]Added_Zip_Part,
+	added_overrides: ^[dynamic]Added_Override,
+	str_pool: ^[dynamic]string,
 	entry_buf: ^[dynamic]u8,
 	budget: tape.Budget,
 	inflated: ^u64,
@@ -858,8 +942,14 @@ patch_xlsx_sheet_comments :: proc(
 		delete(vml_targets)
 	}
 
-	if srels_entry, has_srels := zip_find(z, rels_path); has_srels {
-		srels_bytes := extract_zip_part(z, srels_entry, entry_buf, budget, inflated, "failed to extract worksheet rels", allocator) or_return
+	srels_entry, has_srels := zip_find(z, rels_path)
+	if has_srels {
+		srels_bytes: []u8
+		if prev, has_prev := patched_parts^[srels_entry.name]; has_prev {
+			srels_bytes = prev
+		} else {
+			srels_bytes = extract_zip_part(z, srels_entry, entry_buf, budget, inflated, "failed to extract worksheet rels", allocator) or_return
+		}
 		srels := make([dynamic]Xlsx_Sheet_Rel, allocator)
 		defer {
 			for sr in srels {
@@ -925,16 +1015,96 @@ patch_xlsx_sheet_comments :: proc(
 		}
 	}
 
-	// 2. Patch existing legacy comments in `xl/commentsN.xml`.
+	// 2. Patch existing legacy comments in `xl/commentsN.xml`, or create a brand-new comments part.
 	c_entry: ^Zip_Entry
 	has_c := false
 	if len(comments_target) > 0 {
 		c_entry, has_c = zip_find(z, comments_target)
 	}
 	if !has_c {
+		new_comments := make([dynamic]Xlsx_Write_Comment, allocator)
+		defer delete(new_comments)
 		for ce in comment_edits {
 			if ce.comment_kind == .Set {
-				return edit.refuse(.Fact_No_Place, "inserting new comments in XLSX is unsupported")
+				append(&new_comments, Xlsx_Write_Comment{col = int(ce.col), row = int(ce.row_num), text = ce.comment_text}) or_return
+			}
+		}
+		if len(new_comments) == 0 {
+			return nil
+		}
+
+		cpath := pick_unused_zip_part(z, added_parts[:], "xl/comments", ".xml", allocator) or_return
+		cxml := make([dynamic]u8, 0, 512, allocator)
+		if cerr := xlsx_encode_comments_xml(&cxml, new_comments[:]); cerr != nil {
+			delete(cpath, allocator)
+			delete(cxml)
+			return cerr
+		}
+		if _, aerr := append(added_parts, Added_Zip_Part{name = cpath, data = cxml[:]}); aerr != nil {
+			delete(cpath, allocator)
+			delete(cxml)
+			return aerr
+		}
+
+		ov_part := strings.concatenate({"/", cpath}, allocator) or_return
+		if _, aerr := append(str_pool, ov_part); aerr != nil {
+			delete(ov_part, allocator)
+			return aerr
+		}
+		append(added_overrides, Added_Override{
+			part_name    = ov_part,
+			content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml",
+		}) or_return
+
+		rel_target: string
+		if xlsx_dir_of(sheet_target) == "xl/worksheets" && strings.has_prefix(cpath, "xl/") {
+			rel_target = strings.concatenate({"../", cpath[3:]}, allocator) or_return
+		} else {
+			rel_target = strings.clone(ov_part, allocator) or_return
+		}
+		defer delete(rel_target, allocator)
+
+		COMMENTS_REL_TYPE :: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments"
+		if has_srels {
+			srels_bytes: []u8
+			if prev, has_prev := patched_parts^[srels_entry.name]; has_prev {
+				srels_bytes = prev
+			} else {
+				srels_bytes = extract_zip_part(z, srels_entry, entry_buf, budget, inflated, "failed to extract worksheet rels", allocator) or_return
+			}
+			adds := [1]Added_Rel{{rel_type = COMMENTS_REL_TYPE, target = rel_target}}
+			defer delete(adds[0].out_id, allocator)
+			rp, rch := xlsx_patch_rels_multi_xml(srels_bytes, false, nil, adds[:], allocator) or_return
+			if rch {
+				put_patched_part(patched_parts, srels_entry.name, rp, allocator) or_return
+			}
+		} else {
+			rxml := make([dynamic]u8, 0, 256, allocator)
+			if rerr := append_str(&rxml,
+				`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+				`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+				`<Relationship Id="rId1" Type="` + COMMENTS_REL_TYPE + `" Target="`,
+			); rerr != nil {
+				delete(rxml)
+				return rerr
+			}
+			if rerr := xml_append_attr_escaped(&rxml, rel_target); rerr != nil {
+				delete(rxml)
+				return rerr
+			}
+			if rerr := append_str(&rxml, `"/></Relationships>`); rerr != nil {
+				delete(rxml)
+				return rerr
+			}
+			rpath_cp, rperr := strings.clone(rels_path, allocator)
+			if rperr != nil {
+				delete(rxml)
+				return rperr
+			}
+			if _, aerr := append(added_parts, Added_Zip_Part{name = rpath_cp, data = rxml[:]}); aerr != nil {
+				delete(rpath_cp, allocator)
+				delete(rxml)
+				return aerr
 			}
 		}
 		return nil
@@ -948,14 +1118,20 @@ patch_xlsx_sheet_comments :: proc(
 	}
 	deleted_coords := make([dynamic]Comment_Coord, allocator)
 	defer delete(deleted_coords)
-	c_patched, c_changed := xlsx_patch_comments_xml(c_bytes, comment_edits, &deleted_coords, allocator) or_return
+	inserted_coords := make([dynamic]Comment_Coord, allocator)
+	defer delete(inserted_coords)
+	c_patched, c_changed := xlsx_patch_comments_xml(c_bytes, comment_edits, &deleted_coords, &inserted_coords, allocator) or_return
 	if c_changed {
 		put_patched_part(patched_parts, c_entry.name, c_patched, allocator) or_return
 	}
 
-	// 3. When legacy comments were deleted, splice matching `<v:shape>` nodes out of linked VML drawing(s).
-	if len(deleted_coords) > 0 && len(vml_targets) > 0 {
-		for vt in vml_targets {
+	// 3. Sync legacy VML `<v:shape>` nodes for deleted and newly inserted comments when a VML drawing exists.
+	if (len(deleted_coords) > 0 || len(inserted_coords) > 0) && len(vml_targets) > 0 {
+		for vt, vi in vml_targets {
+			ins_for_vml := inserted_coords[:] if vi == 0 else nil
+			if len(deleted_coords) == 0 && len(ins_for_vml) == 0 {
+				continue
+			}
 			v_entry, has_v := zip_find(z, vt)
 			if !has_v {
 				return edit.refuse(.Invalid_Result, "worksheet VML drawing missing from archive")
@@ -966,10 +1142,61 @@ patch_xlsx_sheet_comments :: proc(
 			} else {
 				v_bytes = extract_zip_part(z, v_entry, entry_buf, budget, inflated, "failed to extract VML drawing", allocator) or_return
 			}
-			v_patched, v_changed := xlsx_patch_vml_drawing_xml(v_bytes, deleted_coords[:], allocator) or_return
+			v_patched, v_changed := xlsx_patch_vml_drawing_xml(v_bytes, deleted_coords[:], ins_for_vml, allocator) or_return
 			if v_changed {
 				put_patched_part(patched_parts, v_entry.name, v_patched, allocator) or_return
 			}
+		}
+	}
+	return nil
+}
+
+@(private = "file")
+xlsx_sheet_has_unsafe_compact_rels :: proc(
+	z: ^Zip_Archive,
+	sheet_target: string,
+	entry_buf: ^[dynamic]u8,
+	budget: tape.Budget,
+	inflated: ^u64,
+	allocator: runtime.Allocator,
+) -> (unsafe: bool, err: edit.Error) {
+	rels_path := xlsx_rels_path_for(sheet_target, allocator) or_return
+	defer delete(rels_path, allocator)
+	srels_entry, has_srels := zip_find(z, rels_path)
+	if !has_srels {
+		return false, nil
+	}
+	srels_bytes := extract_zip_part(z, srels_entry, entry_buf, budget, inflated, "failed to extract worksheet rels", allocator) or_return
+	srels := make([dynamic]Xlsx_Sheet_Rel, allocator)
+	defer {
+		for sr in srels {
+			delete(sr.id, allocator)
+			delete(sr.target, allocator)
+		}
+		delete(srels)
+	}
+	if _, perr := xlsx_parse_sheet_rels_xml(srels_bytes, xlsx_dir_of(sheet_target), &srels, 64, true, nil, 0, allocator); perr != nil {
+		return false, edit.refuse(.Invalid_Result, "malformed worksheet rels")
+	}
+	for sr in srels {
+		#partial switch sr.kind {
+		case .Table, .Comments, .Threaded_Comments, .Drawing, .Vml_Drawing, .Pivot_Table, .Hyperlink:
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+@(private = "file", require_results)
+validate_edit_sheet_name :: proc "contextless" (spec: Spec, name: string) -> edit.Error {
+	switch spec {
+	case .Xlsx:
+		if !xlsx_validate_single_sheet_name(name) {
+			return edit.refuse(.Bad_Name, "invalid worksheet name")
+		}
+	case .Ods:
+		if len(name) == 0 || xml_has_illegal_ctrl(name) {
+			return edit.refuse(.Bad_Name, "invalid worksheet name")
 		}
 	}
 	return nil
@@ -979,8 +1206,10 @@ patch_xlsx_sheet_comments :: proc(
 build_sheet_patch_plans :: proc(
 	ov: ^edit.Overlay,
 	sm: ^tape.Sheet_Map_View,
+	spec: Spec,
 	opts: edit.Options,
 	plans: ^[dynamic]Sheet_Patch_Plan,
+	wb_edits: ^Workbook_Edits,
 	str_pool: ^[dynamic]string,
 	allocator: runtime.Allocator,
 ) -> (any_changes: bool, err: edit.Error) {
@@ -999,17 +1228,63 @@ build_sheet_patch_plans :: proc(
 		members, owned_keys := edit.effective_members(ov, root_h, allocator) or_return
 		defer edit.destroy_effective_members(members, owned_keys, allocator)
 
-		if len(members) != len(sm.sheets) {
-			return false, edit.refuse(.Bad_Order, "adding or deleting worksheets is unsupported in surgical spreadsheet edit")
+		if len(members) == 0 {
+			return false, edit.refuse(.Invalid_Result, "cannot delete all worksheets from workbook")
 		}
-		for m, i in members {
-			if m.is_inserted || m.renamed || m.base_idx != i {
-				return false, edit.refuse(.Bad_Order, "adding, deleting, renaming, or reordering worksheets is unsupported in surgical spreadsheet edit")
+
+		seen_base := make([]bool, len(sm.sheets), allocator) or_return
+		defer delete(seen_base, allocator)
+		last_base := -1
+		saw_inserted := false
+
+		for m in members {
+			if m.is_inserted {
+				saw_inserted = true
+				validate_edit_sheet_name(spec, m.key) or_return
+				if mn, mok := edit.get_node(ov, m.handle); mok && len(mn.facts) > 0 {
+					return false, edit.refuse(.Fact_No_Place, "fact edits are unsupported on worksheets")
+				}
+				if edit.node_kind(ov, m.handle) != .Array {
+					return false, edit.refuse(.Root_Shape, "added worksheet value must be an array of rows")
+				}
+				kcp := strings.clone(m.key, allocator) or_return
+				if _, aerr := append(str_pool, kcp); aerr != nil {
+					delete(kcp, allocator)
+					return false, aerr
+				}
+				append(&wb_edits.adds, Sheet_Add{name = kcp, handle = m.handle}) or_return
+				continue
 			}
-			entry := &sm.sheets[i]
+
+			if saw_inserted {
+				return false, edit.refuse(.Bad_Order, "inserting worksheets before existing worksheets is unsupported in surgical spreadsheet edit")
+			}
+			if m.base_idx < 0 || m.base_idx >= len(sm.sheets) || m.base_idx <= last_base {
+				return false, edit.refuse(.Bad_Order, "reordering worksheets is unsupported in surgical spreadsheet edit")
+			}
+			last_base = m.base_idx
+			seen_base[m.base_idx] = true
+			entry := &sm.sheets[m.base_idx]
+			orig_name := sm_str(sm, entry.name_lo, entry.name_n)
+			orig_target := sm_str(sm, entry.target_lo, entry.target_n)
+
+			if m.renamed && m.key != orig_name {
+				validate_edit_sheet_name(spec, m.key) or_return
+				kcp := strings.clone(m.key, allocator) or_return
+				if _, aerr := append(str_pool, kcp); aerr != nil {
+					delete(kcp, allocator)
+					return false, aerr
+				}
+				append(&wb_edits.renames, Sheet_Rename{
+					old_name = orig_name,
+					new_name = kcp,
+					target   = orig_target,
+				}) or_return
+			}
+
 			pl := Sheet_Patch_Plan{
-				name           = sm_str(sm, entry.name_lo, entry.name_n),
-				target         = sm_str(sm, entry.target_lo, entry.target_n),
+				name           = orig_name,
+				target         = orig_target,
 				table_target   = sm_str(sm, entry.table_target_lo, entry.table_target_n),
 				is_table_slice = entry.table_target_n > 0,
 				table_col_lo   = entry.col_offset,
@@ -1028,6 +1303,16 @@ build_sheet_patch_plans :: proc(
 			if _, aerr := append(plans, pl); aerr != nil {
 				sheet_patch_plan_destroy(&pl, allocator)
 				return false, aerr
+			}
+		}
+
+		for bi in 0 ..< len(sm.sheets) {
+			if !seen_base[bi] {
+				entry := &sm.sheets[bi]
+				append(&wb_edits.deletes, Sheet_Delete{
+					name   = sm_str(sm, entry.name_lo, entry.name_n),
+					target = sm_str(sm, entry.target_lo, entry.target_n),
+				}) or_return
 			}
 		}
 	} else {
@@ -1059,6 +1344,9 @@ build_sheet_patch_plans :: proc(
 		}
 	}
 
+	if workbook_edits_has_changes(wb_edits) {
+		return true, nil
+	}
 	for &pl in plans {
 		if len(pl.cell_edits) > 0 || len(pl.deleted_rows) > 0 || len(pl.appended_rows) > 0 {
 			return true, nil
@@ -1096,8 +1384,14 @@ commit_ods :: proc(
 		for &pl in plans { sheet_patch_plan_destroy(&pl, allocator) }
 		delete(plans)
 	}
+	wb_edits := Workbook_Edits{
+		renames = make([dynamic]Sheet_Rename, allocator),
+		deletes = make([dynamic]Sheet_Delete, allocator),
+		adds    = make([dynamic]Sheet_Add, allocator),
+	}
+	defer workbook_edits_destroy(&wb_edits)
 
-	any_changes := build_sheet_patch_plans(ov, sm, opts, &plans, &str_pool, allocator) or_return
+	any_changes := build_sheet_patch_plans(ov, sm, .Ods, opts, &plans, &wb_edits, &str_pool, allocator) or_return
 	if !any_changes {
 		cp := slice.clone(archive, allocator) or_return
 		return edit.Commit_Result{bytes = cp, allocator = allocator}, nil
@@ -1119,6 +1413,12 @@ commit_ods :: proc(
 	content_bytes := extract_zip_part(&z, content_entry, &entry_buf, opts.budget, &inflated, "failed to extract ODS content.xml", allocator) or_return
 	patched_content := ods_patch_content_xml(content_bytes, plans[:], allocator) or_return
 	defer delete(patched_content, allocator)
+
+	if workbook_edits_has_changes(&wb_edits) {
+		wb_patched := ods_patch_workbook_tables(patched_content, ov, &wb_edits, .No_Header in sm.flags, sm.header_row, &str_pool, allocator) or_return
+		delete(patched_content, allocator)
+		patched_content = wb_patched
+	}
 
 	// Reassemble ZIP enforcing ODF 1.2 §3.3: `mimetype` first, STORE, zero extra field.
 	out: ops_write.Out
@@ -1199,8 +1499,14 @@ commit_xlsx :: proc(
 		for &pl in plans { sheet_patch_plan_destroy(&pl, allocator) }
 		delete(plans)
 	}
+	wb_edits := Workbook_Edits{
+		renames = make([dynamic]Sheet_Rename, allocator),
+		deletes = make([dynamic]Sheet_Delete, allocator),
+		adds    = make([dynamic]Sheet_Add, allocator),
+	}
+	defer workbook_edits_destroy(&wb_edits)
 
-	any_changes := build_sheet_patch_plans(ov, sm, opts, &plans, &str_pool, allocator) or_return
+	any_changes := build_sheet_patch_plans(ov, sm, .Xlsx, opts, &plans, &wb_edits, &str_pool, allocator) or_return
 	if !any_changes {
 		cp := slice.clone(archive, allocator) or_return
 		return edit.Commit_Result{bytes = cp, allocator = allocator}, nil
@@ -1321,12 +1627,24 @@ commit_xlsx :: proc(
 		ss_patcher_init(&ss_patcher, ss_bytes, opts.budget, allocator) or_return
 	}
 
-	// Map of ZIP entry path -> patched bytes.
+	// Map of ZIP entry path -> patched bytes, plus lists of newly added parts, dropped parts, and content-type overrides.
 	patched_parts := make(map[string][]u8, 8, allocator)
 	defer {
 		for _, pb in patched_parts { delete(pb, allocator) }
 		delete(patched_parts)
 	}
+	added_parts := make([dynamic]Added_Zip_Part, allocator)
+	defer {
+		for ap in added_parts {
+			delete(ap.name, allocator)
+			delete(ap.data, allocator)
+		}
+		delete(added_parts)
+	}
+	dropped_parts := make([dynamic]string, allocator)
+	defer delete(dropped_parts)
+	added_overrides := make([dynamic]Added_Override, allocator)
+	defer delete(added_overrides)
 
 	// 1. Patch modified worksheets, comments/VML, and expanded Excel Tables.
 	any_ws_changes := false
@@ -1335,7 +1653,12 @@ commit_xlsx :: proc(
 			continue
 		}
 
-		// Collect comment edits for this sheet (appended-row comment inserts are always refused in XLSX).
+		if pl.compact_deleted_rows {
+			if unsafe_rel := xlsx_sheet_has_unsafe_compact_rels(&z, pl.target, &entry_buf, opts.budget, &inflated, allocator) or_return; unsafe_rel {
+				return {}, edit.refuse(.Bad_Order, "mid-sheet row delete is unsupported on worksheets with tables, comments, drawings, hyperlinks, or pivot tables")
+			}
+		}
+
 		comment_edits := make([dynamic]Cell_Patch, allocator)
 		defer delete(comment_edits)
 		sheet_ws_dirty := len(pl.deleted_rows) > 0 || len(pl.appended_rows) > 0
@@ -1353,14 +1676,20 @@ commit_xlsx :: proc(
 		}
 		for ar in pl.appended_rows {
 			for ac in ar.cells {
-				if ac.comment_kind == .Set {
-					return {}, edit.refuse(.Fact_No_Place, "inserting new comments in XLSX is unsupported")
+				if ac.comment_kind != .Keep {
+					append(&comment_edits, ac) or_return
 				}
 			}
 		}
 
+		if pl.compact_deleted_rows && len(comment_edits) > 0 {
+			return {}, edit.refuse(.Bad_Order, "mid-sheet row delete cannot be combined with comment edits")
+		}
 		if len(comment_edits) > 0 {
-			patch_xlsx_sheet_comments(&z, pl.target, comment_edits[:], &patched_parts, &entry_buf, opts.budget, &inflated, allocator) or_return
+			patch_xlsx_sheet_comments(
+				&z, pl.target, comment_edits[:], &patched_parts, &added_parts, &added_overrides,
+				&str_pool, &entry_buf, opts.budget, &inflated, allocator,
+			) or_return
 		}
 
 		if sheet_ws_dirty {
@@ -1371,6 +1700,14 @@ commit_xlsx :: proc(
 			}
 			ws_bytes := extract_zip_part(&z, ws_entry, &entry_buf, opts.budget, &inflated, "failed to extract worksheet XML", allocator) or_return
 			ws_patched := xlsx_patch_worksheet_xml(ws_bytes, &pl, &styles, &ss_patcher if has_ss else nil, date_1904, allocator) or_return
+			if pl.compact_deleted_rows {
+				compacted, cerr := xlsx_compact_rows_xml(ws_patched, pl.deleted_rows[:], allocator)
+				delete(ws_patched, allocator)
+				if cerr != nil {
+					return {}, cerr
+				}
+				ws_patched = compacted
+			}
 			put_patched_part(&patched_parts, ws_entry.name, ws_patched, allocator) or_return
 
 			if pl.table_new_rhi > 0 && len(pl.table_target) > 0 {
@@ -1384,6 +1721,145 @@ commit_xlsx :: proc(
 		}
 	}
 
+	// 1b. Encode newly added worksheets (`--all-sheets`) and mark deleted worksheets for removal.
+	wb_has_struct := workbook_edits_has_changes(&wb_edits)
+	added_wb_rels := make([dynamic]Added_Rel, allocator)
+	defer {
+		for ar in added_wb_rels { delete(ar.out_id, allocator) }
+		delete(added_wb_rels)
+	}
+	if wb_has_struct {
+		any_ws_changes = true
+		for d in wb_edits.deletes {
+			if len(d.target) > 0 {
+				append(&dropped_parts, d.target) or_return
+				d_rels := xlsx_rels_path_for(d.target, allocator) or_return
+				if d_rels_entry, has_dr := zip_find(&z, d_rels); has_dr {
+					d_rels_pushed := false
+					defer if !d_rels_pushed { delete(d_rels, allocator) }
+					d_rels_bytes := extract_zip_part(&z, d_rels_entry, &entry_buf, opts.budget, &inflated, "failed to extract deleted worksheet rels", allocator) or_return
+					dsrels := make([dynamic]Xlsx_Sheet_Rel, allocator)
+					defer {
+						for sr in dsrels {
+							delete(sr.id, allocator)
+							delete(sr.target, allocator)
+						}
+						delete(dsrels)
+					}
+					if _, perr := xlsx_parse_sheet_rels_xml(d_rels_bytes, xlsx_dir_of(d.target), &dsrels, 64, true, nil, 0, allocator); perr != nil {
+						return {}, edit.refuse(.Invalid_Result, "malformed deleted worksheet rels")
+					}
+					for sr in dsrels {
+						#partial switch sr.kind {
+						case .Pivot_Table:
+							return {}, edit.refuse(.Bad_Order, "cannot delete worksheet containing a pivot table")
+						case .Table, .Comments, .Threaded_Comments, .Vml_Drawing:
+							if len(sr.target) > 0 {
+								tcp := strings.clone(sr.target, allocator) or_return
+								if _, aerr := append(&str_pool, tcp); aerr != nil {
+									delete(tcp, allocator)
+									return {}, aerr
+								}
+								append(&dropped_parts, tcp) or_return
+							}
+						}
+					}
+					append(&str_pool, d_rels) or_return
+					d_rels_pushed = true
+					append(&dropped_parts, d_rels) or_return
+				} else {
+					delete(d_rels, allocator)
+				}
+			}
+		}
+		for ad in wb_edits.adds {
+			spath := pick_unused_zip_part(&z, added_parts[:], "xl/worksheets/sheet", ".xml", allocator) or_return
+			sheet_comments := make([dynamic]Xlsx_Write_Comment, allocator)
+			defer delete(sheet_comments)
+			sxml, serr := encode_overlay_xlsx_sheet(
+				ov, ad.handle, .No_Header in sm.flags, sm.header_row, &styles, &ss_patcher if has_ss else nil,
+				date_1904, &str_pool, &sheet_comments, allocator,
+			)
+			if serr != nil {
+				delete(spath, allocator)
+				return {}, serr
+			}
+			if _, aerr := append(&added_parts, Added_Zip_Part{name = spath, data = sxml}); aerr != nil {
+				delete(spath, allocator)
+				delete(sxml, allocator)
+				return {}, aerr
+			}
+
+			ov_part := strings.concatenate({"/", spath}, allocator) or_return
+			if _, aerr := append(&str_pool, ov_part); aerr != nil {
+				delete(ov_part, allocator)
+				return {}, aerr
+			}
+			append(&added_overrides, Added_Override{
+				part_name    = ov_part,
+				content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml",
+			}) or_return
+
+			rel_tgt := spath[3:] if strings.has_prefix(spath, "xl/") else ov_part
+			append(&added_wb_rels, Added_Rel{
+				rel_type = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet",
+				target   = rel_tgt,
+			}) or_return
+
+			if len(sheet_comments) > 0 {
+				cpath := pick_unused_zip_part(&z, added_parts[:], "xl/comments", ".xml", allocator) or_return
+				cxml := make([dynamic]u8, 0, 512, allocator)
+				if cerr := xlsx_encode_comments_xml(&cxml, sheet_comments[:]); cerr != nil {
+					delete(cpath, allocator)
+					delete(cxml)
+					return {}, cerr
+				}
+				if _, aerr := append(&added_parts, Added_Zip_Part{name = cpath, data = cxml[:]}); aerr != nil {
+					delete(cpath, allocator)
+					delete(cxml)
+					return {}, aerr
+				}
+				cov_part := strings.concatenate({"/", cpath}, allocator) or_return
+				if _, aerr := append(&str_pool, cov_part); aerr != nil {
+					delete(cov_part, allocator)
+					return {}, aerr
+				}
+				append(&added_overrides, Added_Override{
+					part_name    = cov_part,
+					content_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml",
+				}) or_return
+
+				rpath := xlsx_rels_path_for(spath, allocator) or_return
+				rxml := make([dynamic]u8, 0, 256, allocator)
+				crel_tgt := cpath[3:] if strings.has_prefix(cpath, "xl/") else cpath
+				if rerr := append_str(&rxml,
+					`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
+					`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+					`<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="../`,
+				); rerr != nil {
+					delete(rpath, allocator)
+					delete(rxml)
+					return {}, rerr
+				}
+				if rerr := xml_append_attr_escaped(&rxml, crel_tgt); rerr != nil {
+					delete(rpath, allocator)
+					delete(rxml)
+					return {}, rerr
+				}
+				if rerr := append_str(&rxml, `"/></Relationships>`); rerr != nil {
+					delete(rpath, allocator)
+					delete(rxml)
+					return {}, rerr
+				}
+				if _, aerr := append(&added_parts, Added_Zip_Part{name = rpath, data = rxml[:]}); aerr != nil {
+					delete(rpath, allocator)
+					delete(rxml)
+					return {}, aerr
+				}
+			}
+		}
+	}
+
 	// 2. Patch `sharedStrings.xml` if any string cells were written.
 	if has_ss {
 		if ss_patched, ss_changed := ss_patcher_apply(&ss_patcher, allocator) or_return; ss_changed {
@@ -1391,30 +1867,51 @@ commit_xlsx :: proc(
 		}
 	}
 
-	// 3. Cached-formula & pivot-cache invalidation (only when worksheet cells/rows changed):
-	//    a) Remove `calcChain.xml` from ZIP, `workbook.xml.rels`, and `[Content_Types].xml`.
+	// 3. Cached-formula / pivot-cache invalidation + workbook metadata (`workbook.xml`, `workbook.xml.rels`, `[Content_Types].xml`).
 	drop_calc_chain := any_ws_changes && len(calc_chain_target) > 0
 	if drop_calc_chain {
-		if has_rels {
-			if rp, rch := xlsx_patch_workbook_rels_xml(rels_bytes, allocator) or_return; rch {
-				put_patched_part(&patched_parts, rels_entry.name, rp, allocator) or_return
-			}
-		}
-		if ct_entry, has_ct := zip_find(&z, "[Content_Types].xml"); has_ct {
-			ctb := extract_zip_part(&z, ct_entry, &entry_buf, opts.budget, &inflated, "failed to extract [Content_Types].xml", allocator) or_return
-			if ctp, ctch := xlsx_patch_content_types_xml(ctb, calc_chain_target, allocator) or_return; ctch {
-				put_patched_part(&patched_parts, ct_entry.name, ctp, allocator) or_return
-			}
+		append(&dropped_parts, calc_chain_target) or_return
+	}
+
+	//    a) First add new worksheet relationships (and drop calcChain if needed) so we know each added sheet's `rId`.
+	if has_rels && (drop_calc_chain || len(added_wb_rels) > 0) {
+		if rp, rch := xlsx_patch_rels_multi_xml(rels_bytes, drop_calc_chain, nil, added_wb_rels[:], allocator) or_return; rch {
+			put_patched_part(&patched_parts, rels_entry.name, rp, allocator) or_return
 		}
 	}
 
-	//    b) `xl/workbook.xml`: `<calcPr fullCalcOnLoad="1"/>` unconditionally on any worksheet cell/row commit
-	//       so formulas on untouched sheets or outside `--table`/`--range` are recalculated on open.
-	if any_ws_changes {
+	//    b) `xl/workbook.xml`: apply worksheet rename/delete/add and `<calcPr fullCalcOnLoad="1"/>`.
+	deleted_rids := make([dynamic]string, allocator)
+	defer {
+		for dr in deleted_rids { delete(dr, allocator) }
+		delete(deleted_rids)
+	}
+	if any_ws_changes || wb_has_struct {
 		if wb_entry, has_wb := zip_find(&z, "xl/workbook.xml"); has_wb {
-			wbb := extract_zip_part(&z, wb_entry, &entry_buf, opts.budget, &inflated, "failed to extract workbook.xml", allocator) or_return
-			if wbp, wbch := xlsx_patch_workbook_xml(wbb, true, allocator) or_return; wbch {
-				put_patched_part(&patched_parts, wb_entry.name, wbp, allocator) or_return
+			cur_wb := extract_zip_part(&z, wb_entry, &entry_buf, opts.budget, &inflated, "failed to extract workbook.xml", allocator) or_return
+			if wb_has_struct {
+				add_refs := make([]Xlsx_Added_Sheet_Ref, len(wb_edits.adds), allocator) or_return
+				defer delete(add_refs, allocator)
+				for ad, i in wb_edits.adds {
+					add_refs[i] = {name = ad.name, rid = added_wb_rels[i].out_id}
+				}
+				if wbp, wbch := xlsx_patch_workbook_sheets_xml(cur_wb, wb_edits.renames[:], wb_edits.deletes[:], add_refs, &deleted_rids, allocator) or_return; wbch {
+					put_patched_part(&patched_parts, wb_entry.name, wbp, allocator) or_return
+					cur_wb = wbp
+				}
+			}
+			if any_ws_changes {
+				if wbp2, wbch2 := xlsx_patch_workbook_xml(cur_wb, true, allocator) or_return; wbch2 {
+					put_patched_part(&patched_parts, wb_entry.name, wbp2, allocator) or_return
+				}
+			}
+		}
+
+		// Strip deleted worksheet relationships from `xl/_rels/workbook.xml.rels`.
+		if has_rels && len(deleted_rids) > 0 {
+			cur_rels := patched_parts[rels_entry.name] if rels_entry.name in patched_parts else rels_bytes
+			if rp2, rch2 := xlsx_patch_rels_multi_xml(cur_rels, false, deleted_rids[:], nil, allocator) or_return; rch2 {
+				put_patched_part(&patched_parts, rels_entry.name, rp2, allocator) or_return
 			}
 		}
 
@@ -1425,6 +1922,16 @@ commit_xlsx :: proc(
 				if pp, pch := xlsx_patch_pivot_cache_xml(pb, allocator) or_return; pch {
 					put_patched_part(&patched_parts, pe.name, pp, allocator) or_return
 				}
+			}
+		}
+	}
+
+	//    d) `[Content_Types].xml`: drop calcChain / deleted worksheets and add Overrides for new parts.
+	if len(dropped_parts) > 0 || len(added_overrides) > 0 {
+		if ct_entry, has_ct := zip_find(&z, "[Content_Types].xml"); has_ct {
+			ctb := extract_zip_part(&z, ct_entry, &entry_buf, opts.budget, &inflated, "failed to extract [Content_Types].xml", allocator) or_return
+			if ctp, ctch := xlsx_patch_content_types_multi_xml(ctb, dropped_parts[:], added_overrides[:], allocator) or_return; ctch {
+				put_patched_part(&patched_parts, ct_entry.name, ctp, allocator) or_return
 			}
 		}
 	}
@@ -1444,7 +1951,14 @@ commit_xlsx :: proc(
 	}
 
 	for &e in z.entries {
-		if drop_calc_chain && spell.ascii_eq_fold(e.name, calc_chain_target) {
+		is_dropped := false
+		for dp in dropped_parts {
+			if spell.ascii_eq_fold(e.name, dp) {
+				is_dropped = true
+				break
+			}
+		}
+		if is_dropped {
 			continue
 		}
 		if pbytes, is_patched := patched_parts[e.name]; is_patched {
@@ -1461,6 +1975,14 @@ commit_xlsx :: proc(
 				}
 				return {}, edit.refuse(.Invalid_Result, "failed to copy untouched ZIP entry")
 			}
+		}
+	}
+	for ap in added_parts {
+		if werr := zip_writer_add(&zw, ap.name, ap.data, true); werr != nil {
+			if ae, is_ae := werr.(runtime.Allocator_Error); is_ae {
+				return {}, ae
+			}
+			return {}, edit.refuse(.Invalid_Result, "failed to write new ZIP entry")
 		}
 	}
 	if ferr := zip_writer_finish(&zw, z.comment); ferr != nil {

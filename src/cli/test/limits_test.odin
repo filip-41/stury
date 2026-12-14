@@ -66,12 +66,12 @@ sample_streams_piped_stdin_bounded :: proc(t: ^testing.T) {
 	}
 	nd := strings.to_string(nd_sb)
 
-	r1 := invoke_pipe_stdin_async(t, {"--from", "ndjson", "--max-memory", "16384", "--sample", "5", "--seed", "7", "-c", ".id"}, transmute([]u8)nd)
+	r1 := invoke_pipe_stdin(t, {"--from", "ndjson", "--max-memory", "16384", "--sample", "5", "--seed", "7", "-c", ".id"}, transmute([]u8)nd)
 	defer run_out_destroy(&r1)
 	testing.expectf(t, r1.code == 0, "ndjson piped sample failed: %d %s", r1.code, r1.stderr)
 	testing.expect_value(t, sample_count_lines(r1.stdout), 5)
 
-	r2 := invoke_pipe_stdin_async(t, {"--from", "ndjson", "--max-memory", "16384", "--sample", "5", "--seed", "7", "-c", ".id"}, transmute([]u8)nd)
+	r2 := invoke_pipe_stdin(t, {"--from", "ndjson", "--max-memory", "16384", "--sample", "5", "--seed", "7", "-c", ".id"}, transmute([]u8)nd)
 	defer run_out_destroy(&r2)
 	testing.expect_value(t, r2.stdout, r1.stdout) // deterministic --seed
 
@@ -82,31 +82,31 @@ sample_streams_piped_stdin_bounded :: proc(t: ^testing.T) {
 		fmt.sbprintf(&csv_sb, "%d,xxxxxxxxxx\n", i)
 	}
 	csv := strings.to_string(csv_sb)
-	rcsv := invoke_pipe_stdin_async(t, {"--from", "csv", "--max-memory", "16384", "--sample", "5", "--seed", "7", "-s", "-c", "length"}, transmute([]u8)csv)
+	rcsv := invoke_pipe_stdin(t, {"--from", "csv", "--max-memory", "16384", "--sample", "5", "--seed", "7", "-s", "-c", "length"}, transmute([]u8)csv)
 	defer run_out_destroy(&rcsv)
 	testing.expectf(t, rcsv.code == 0, "csv piped sample failed: %d %s", rcsv.code, rcsv.stderr)
 	testing.expect_value(t, rcsv.stdout, "5\n")
 
-	rcsv2 := invoke_pipe_stdin_async(t, {"--from", "csv", "--sample", "5", "--seed", "7", "-c", ".id"}, transmute([]u8)csv)
+	rcsv2 := invoke_pipe_stdin(t, {"--from", "csv", "--sample", "5", "--seed", "7", "-c", ".id"}, transmute([]u8)csv)
 	defer run_out_destroy(&rcsv2)
 	testing.expect_value(t, rcsv2.code, 0)
 	testing.expect_value(t, sample_count_lines(rcsv2.stdout), 5)
 
 	// Top-level JSON values (`--from json`, concatenated objects) stream value-by-value.
-	rj := invoke_pipe_stdin_async(t, {"--from", "json", "--max-memory", "16384", "--sample", "5", "--seed", "7", "-c", ".id"}, transmute([]u8)nd)
+	rj := invoke_pipe_stdin(t, {"--from", "json", "--max-memory", "16384", "--sample", "5", "--seed", "7", "-c", ".id"}, transmute([]u8)nd)
 	defer run_out_destroy(&rj)
 	testing.expectf(t, rj.code == 0, "json values piped sample failed: %d %s", rj.code, rj.stderr)
 	testing.expect_value(t, sample_count_lines(rj.stdout), 5)
 	testing.expect_value(t, rj.stdout, r1.stdout) // same record stream + seed => same sample
 
 	// Default (probed) JSON pipe.
-	rjp := invoke_pipe_stdin_async(t, {"--sample", "5", "--seed", "7", "-c", ".id"}, transmute([]u8)nd)
+	rjp := invoke_pipe_stdin(t, {"--sample", "5", "--seed", "7", "-c", ".id"}, transmute([]u8)nd)
 	defer run_out_destroy(&rjp)
 	testing.expect_value(t, rjp.code, 0)
 	testing.expect_value(t, rjp.stdout, r1.stdout)
 
 	// A lone JSON array keeps element sampling semantics.
-	rarr := invoke_pipe_stdin_async(t, {"--sample", "3", "--seed", "123", "-s", "length"}, transmute([]u8)string("[0,1,2,3,4,5,6,7,8,9]"))
+	rarr := invoke_pipe_stdin(t, {"--sample", "3", "--seed", "123", "-s", "length"}, transmute([]u8)string("[0,1,2,3,4,5,6,7,8,9]"))
 	defer run_out_destroy(&rarr)
 	testing.expect_value(t, rarr.code, 0)
 	testing.expect_value(t, rarr.stdout, "3\n")
@@ -116,7 +116,7 @@ sample_streams_piped_stdin_bounded :: proc(t: ^testing.T) {
 	for i in 0 ..< 100 {
 		fmt.sbprintf(&seq_sb, "\x1e{{\"id\":%d}}", i)
 	}
-	rseq := invoke_pipe_stdin_async(t, {"--seq", "--sample", "3", "--seed", "5", "-c", ".id"}, transmute([]u8)strings.to_string(seq_sb))
+	rseq := invoke_pipe_stdin(t, {"--seq", "--sample", "3", "--seed", "5", "-c", ".id"}, transmute([]u8)strings.to_string(seq_sb))
 	defer run_out_destroy(&rseq)
 	testing.expectf(t, rseq.code == 0, "seq piped sample failed: %d %s", rseq.code, rseq.stderr)
 	testing.expect_value(t, sample_count_lines(rseq.stdout), 3)
@@ -221,39 +221,39 @@ sample_piped_max_memory_and_edge_cases :: proc(t: ^testing.T) {
 	// never returning a truncated row or looping.
 	big_cell := strings.repeat("x", 8192, context.allocator); defer delete(big_cell)
 	big_csv := strings.concatenate({"id,val\n1,", big_cell, "\n"}, context.allocator); defer delete(big_csv)
-	rcsv := invoke_pipe_stdin_async(t, {"--from", "csv", "--max-memory", "2048", "--sample", "1", "-c", "."}, transmute([]u8)big_csv)
+	rcsv := invoke_pipe_stdin(t, {"--from", "csv", "--max-memory", "2048", "--sample", "1", "-c", "."}, transmute([]u8)big_csv)
 	defer run_out_destroy(&rcsv)
 	testing.expect_value(t, rcsv.code, 5)
 	testing.expect(t, strings.contains(rcsv.stderr, "budget exceeded"), rcsv.stderr)
 
 	// Oversized single `--seq` record under `--max-memory` must fail cleanly without spinning.
 	big_seq := strings.concatenate({"\x1e{\"v\":\"", big_cell, "\"}\n"}, context.allocator); defer delete(big_seq)
-	rseq := invoke_pipe_stdin_async(t, {"--seq", "--max-memory", "2048", "--sample", "1", "-c", "."}, transmute([]u8)big_seq)
+	rseq := invoke_pipe_stdin(t, {"--seq", "--max-memory", "2048", "--sample", "1", "-c", "."}, transmute([]u8)big_seq)
 	defer run_out_destroy(&rseq)
 	testing.expect_value(t, rseq.code, 5)
 	testing.expect(t, strings.contains(rseq.stderr, "budget exceeded"), rseq.stderr)
 
 	// Empty piped JSON stdin matches file-based `--sample` (exit 0, empty output).
-	rempty := invoke_pipe_stdin_async(t, {"--sample", "3", "-c", "."}, nil)
+	rempty := invoke_pipe_stdin(t, {"--sample", "3", "-c", "."}, nil)
 	defer run_out_destroy(&rempty)
 	testing.expectf(t, rempty.code == 0, "empty piped sample failed: %d %s", rempty.code, rempty.stderr)
 	testing.expect_value(t, rempty.stdout, "")
 
 	// Piped `--sample --seq` rejects RFC 7464 cut numbers (no trailing whitespace).
-	rcut := invoke_pipe_stdin_async(t, {"--seq", "--sample", "5", "-c", "."}, transmute([]u8)string("\x1e123\x1e456 "))
+	rcut := invoke_pipe_stdin(t, {"--seq", "--sample", "5", "-c", "."}, transmute([]u8)string("\x1e123\x1e456 "))
 	defer run_out_destroy(&rcut)
 	testing.expect_value(t, rcut.code, 0)
 	testing.expect_value(t, rcut.stdout, "\x1e456\n")
 	testing.expect(t, strings.contains(rcut.stderr, "no whitespace after it"), rcut.stderr)
 
 	// Probed multi-doc YAML over pipe falls back through `.Concat_Promote` cleanly.
-	ryaml := invoke_pipe_stdin_async(t, {"--sample", "5", "--seed", "1", "-c", ".a"}, transmute([]u8)string("a: 1\n---\na: 2\n"))
+	ryaml := invoke_pipe_stdin(t, {"--sample", "5", "--seed", "1", "-c", ".a"}, transmute([]u8)string("a: 1\n---\na: 2\n"))
 	defer run_out_destroy(&ryaml)
 	testing.expectf(t, ryaml.code == 0, "probed multidoc yaml piped sample failed: %d %s", ryaml.code, ryaml.stderr)
 	testing.expect_value(t, ryaml.stdout, "1\n2\n")
 
 	// Multi-value JSON pipe starting with an array (`[1,2]\n[3,4]\n`) frees owned spans cleanly.
-	rarrs := invoke_pipe_stdin_async(t, {"--sample", "5", "--seed", "1", "-c", "."}, transmute([]u8)string("[1,2]\n[3,4]\n"))
+	rarrs := invoke_pipe_stdin(t, {"--sample", "5", "--seed", "1", "-c", "."}, transmute([]u8)string("[1,2]\n[3,4]\n"))
 	defer run_out_destroy(&rarrs)
 	testing.expectf(t, rarrs.code == 0, "multi-array piped sample failed: %d %s", rarrs.code, rarrs.stderr)
 	testing.expect_value(t, rarrs.stdout, "[1,2]\n[3,4]\n")

@@ -15,9 +15,11 @@ import "core:slice"
 import "core:strings"
 import "stury:engine"
 
+@(private)
 DEFAULT_IGNORE_CASE :: ODIN_OS == .Darwin || ODIN_OS == .Windows
 MAX_WALK_DEPTH :: 256
 
+@(private)
 Walk_Entry_Kind :: enum u8 {
 	Unknown,
 	File,
@@ -25,6 +27,7 @@ Walk_Entry_Kind :: enum u8 {
 	Other,
 }
 
+@(private)
 Walk_Dir_Entry :: struct {
 	name: string,
 	kind: Walk_Entry_Kind,
@@ -33,6 +36,7 @@ Walk_Dir_Entry :: struct {
 // A glob in gitignore(5) syntax: `*` and `?` within a segment, `[...]` a character class,
 // `**` across directories. Leading `!` negates, trailing `/` matches directories only, and a
 // leading or internal `/` anchors the pattern to the walk root (or ignore file's directory).
+@(private)
 Glob :: struct {
 	pattern:  string,
 	negated:  bool,
@@ -40,11 +44,13 @@ Glob :: struct {
 	anchored: bool,
 }
 
+@(private)
 Walk_Filter_Hit :: struct {
 	path:       string,
 	filter_idx: int,
 }
 
+@(private)
 Walk_Result :: struct {
 	files:        [dynamic]string,
 	filter_files: [dynamic]Walk_Filter_Hit,
@@ -110,6 +116,7 @@ walk_result_destroy :: proc(wr: ^Walk_Result) {
 	wr^ = {}
 }
 
+@(private)
 can_walk_command :: proc "contextless" (cmd: Command, sv: Schema_Verb) -> bool {
 	#partial switch cmd {
 	case .Run, .Check, .Fmt, .Edit, .Inspect:
@@ -120,6 +127,7 @@ can_walk_command :: proc "contextless" (cmd: Command, sv: Schema_Verb) -> bool {
 	return false
 }
 
+@(private)
 walk_is_unlisted :: proc(o: ^Options, path: string) -> bool {
 	if o == nil || o.unlisted == nil {
 		return false
@@ -127,6 +135,7 @@ walk_is_unlisted :: proc(o: ^Options, path: string) -> bool {
 	return path in o.unlisted^
 }
 
+@(private)
 walk_report_unlisted :: proc(o: ^Options, path: string, stderr_w: io.Writer) -> bool {
 	if o == nil || o.unlisted == nil {
 		return false
@@ -142,6 +151,7 @@ walk_report_unlisted :: proc(o: ^Options, path: string, stderr_w: io.Writer) -> 
 
 // Resolves `o.files` and `--files-from` into `wr`, expanding directories recursively in deterministic
 // byte order. Returns false (having reported the error to `stderr_w`) on usage or list-open errors.
+@(private)
 resolve_input_files :: proc(
 	o: ^Options,
 	wr: ^Walk_Result,

@@ -302,11 +302,11 @@ run_jq_special :: proc(
 		return sb.stop, sb.code
 	}
 
-	has_cfg_rules := o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
 	base_xml_desc := sh.xml_schema_desc
 
-	for p, pi in paths {
-		if walk_report_unlisted(o, p, stderr_w) {
+	for raw_p, pi in paths {
+		p, frag_o, _ := resolve_file_sheet_fragment(o, raw_p)
+		if walk_report_unlisted(&frag_o, p, stderr_w) {
 			has_open_err = true
 			continue
 		}
@@ -314,13 +314,9 @@ run_jq_special :: proc(
 		last_fidx = cur_fidx
 		cw_extra(w).hook_ctx.cur_file_index = cur_fidx
 		cw_extra(w).hook_ctx.doc_index = 0
-		fp: File_Policy
-		file_o := o^
-		if has_cfg_rules {
-			fp = resolve_file_policy(o, p, alloc)
-			file_o = options_with_policy(o, &fp)
-		}
-		defer file_policy_destroy(&fp)
+		fpc := file_policy_ctx_init(&frag_o, p, alloc)
+		defer file_policy_ctx_destroy(&fpc)
+		file_o := fpc.opts
 		disp := "<stdin>" if p == "-" else p
 		explicit_spec := file_spec_is_explicit(&file_o, p, alloc)
 		sp, fr := detect_file_spec(&file_o, p, alloc)
@@ -379,18 +375,10 @@ run_jq_special :: proc(
 			is_rec_table = e.tabular || .Columnar_Buffered_Write in e.caps
 			single_doc_mode = is_rec_table || promote_single_framing(e, fr) == .Single
 		}
-		file_xml_desc: ^engine.Schema_Description
-		if file_o.xml_arrays == .Schema && file_o.schema_file != "" {
-			if !has_cfg_rules && file_o.schema_file == o.schema_file && base_xml_desc != nil {
-				file_xml_desc = base_xml_desc
-			} else if .Xml_Arrays in e.caps && xml_sc_cache != nil {
-				fsc, fsc_ok := schema_cache_get(xml_sc_cache, &file_o, file_o.schema_file, stderr_w, stdin_override, strict_ddl_checks = false)
-				if !fsc_ok {
-					input_view_release(&v)
-					return EXIT_USAGE
-				}
-				file_xml_desc = fsc.description
-			}
+		file_xml_desc, xml_ok := resolve_file_xml_schema_desc(&file_o, o, e.caps, base_xml_desc, xml_sc_cache, stdin_override, stderr_w)
+		if !xml_ok {
+			input_view_release(&v)
+			return EXIT_USAGE
 		}
 		ro := read_opts_of(&file_o, sp, nil, xml_transcoded = v.transcoded)
 		last_disp = disp

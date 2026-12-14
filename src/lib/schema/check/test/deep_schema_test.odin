@@ -15,13 +15,6 @@ import "stury:testkit/mock"
 // and an array.
 DEEP_SCHEMA :: #config(DEEP_SCHEMA, int(tape.DEFAULT_DEPTH) / 2)
 
-// The verdict of a stream with no sink, which reads a conjoined `allOf` chain as one record.
-expect_verdict :: proc(t: ^testing.T, plan: ^check.Plan, input: string, want_valid: bool, loc := #caller_location) {
-	r := mock.check_text(input, plan)
-	defer check.result_destroy(&r)
-	testing.expectf(t, r.valid == want_valid, "verdict on %q: valid=%v, want %v", input, r.valid, want_valid, loc = loc)
-}
-
 @(test)
 test_deep_all_of_chain_compiles :: proc(t: ^testing.T) {
 	util.deadline(t)

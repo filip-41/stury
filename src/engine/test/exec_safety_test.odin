@@ -16,32 +16,6 @@ import "stury:lib/ops/write"
 import "stury:lib/query"
 import "stury:testkit"
 
-@(private = "file")
-Fail_After_Alloc :: struct {
-	backing: runtime.Allocator,
-	rem:     int,
-}
-
-@(private = "file")
-fail_after_alloc_proc :: proc(
-	allocator_data: rawptr,
-	mode: runtime.Allocator_Mode,
-	size, alignment: int,
-	old_memory: rawptr,
-	old_size: int,
-	location := #caller_location,
-) -> ([]byte, runtime.Allocator_Error) {
-	st := (^Fail_After_Alloc)(allocator_data)
-	#partial switch mode {
-	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
-		if st.rem <= 0 {
-			return nil, .Out_Of_Memory
-		}
-		st.rem -= 1
-	}
-	return st.backing.procedure(st.backing.data, mode, size, alignment, old_memory, old_size, location)
-}
-
 @(test)
 exec_skip_bad_budget_emitter_stop_and_slot_buffer_oom :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -184,9 +158,8 @@ exec_oom_nil_and_failing_allocator :: proc(t: ^testing.T) {
 		tape.destroy(&doc_nil)
 
 		for limit in 0 ..< 16 {
-			fa := Fail_After_Alloc{backing = context.allocator, rem = limit}
-			falloc := runtime.Allocator{procedure = fail_after_alloc_proc, data = &fa}
-			doc, err := engine.value_to_document(&h, obj, preserve_bytes = false, allocator = falloc)
+			fa := testkit.Failing{backing = context.allocator, fail_at = limit, sticky = true}
+			doc, err := engine.value_to_document(&h, obj, preserve_bytes = false, allocator = testkit.failing_allocator(&fa))
 			if err == nil {
 				tape.destroy(&doc)
 			} else {
@@ -211,23 +184,20 @@ exec_oom_nil_and_failing_allocator :: proc(t: ^testing.T) {
 		dec_c := engine.decide(&plan.contract, dsv.Spec.Csv, .Lines, {input_bytes = len(csv)})
 		testing.expect_value(t, dec_c.kind, engine.Route_Kind.Projection_Direct)
 
-		sink :: proc(_: rawptr, _: []u8) -> bool { return true }
 		for limit in 0 ..< 24 {
-			fa := Fail_After_Alloc{backing = context.allocator, rem = limit}
-			falloc := runtime.Allocator{procedure = fail_after_alloc_proc, data = &fa}
+			fa := testkit.Failing{backing = context.allocator, fail_at = limit, sticky = true}
 			rj := engine.execute(&plan.contract, &dec_j, ndjson, {
 				direct_out = .Json,
-				allocator  = falloc,
-				emit       = {fn = sink},
+				allocator  = testkit.failing_allocator(&fa),
+				emit       = {fn = noop_sink},
 			})
 			testing.expect(t, rj.err == .None || rj.err == .No_Memory)
 
-			fa2 := Fail_After_Alloc{backing = context.allocator, rem = limit}
-			falloc2 := runtime.Allocator{procedure = fail_after_alloc_proc, data = &fa2}
+			fa2 := testkit.Failing{backing = context.allocator, fail_at = limit, sticky = true}
 			rc := engine.execute(&plan.contract, &dec_c, csv, {
 				direct_out = .Json,
-				allocator  = falloc2,
-				emit       = {fn = sink},
+				allocator  = testkit.failing_allocator(&fa2),
+				emit       = {fn = noop_sink},
 			})
 			testing.expect(t, rc.err == .None || rc.err == .No_Memory)
 		}

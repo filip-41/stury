@@ -11,54 +11,28 @@ cli_xml_root_wrapping :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
 
-	// Multi-key object
-	ro := invoke_str({"-c", "--to", "xml", "--root", "doc", "."}, `{"a":1,"b":2}`); defer run_out_destroy(&ro)
-	testing.expect_value(t, ro.code, 0)
-	testing.expect_value(t, ro.stdout, "<doc><a>1</a><b>2</b></doc>\n")
+	Root_Case :: struct { args: []string, input, want: string }
+	for tc in ([?]Root_Case{
+		{{"-c", "--to", "xml", "--root", "doc", "."}, `{"a":1,"b":2}`, "<doc><a>1</a><b>2</b></doc>\n"},
+		{{"-c", "--to", "xml", "--root", "nums", "."}, `[1,2,3]`, "<nums><item>1</item><item>2</item><item>3</item></nums>\n"},
+		{{"-c", "--to", "xml", "--root", "msg", "."}, `"hello"`, "<msg>hello</msg>\n"},
+		{{"-c", "--to", "xml", "--root", "rows", "empty"}, `{}`, "<rows/>\n"},
+		{{"-c", "--to", "xml", "--root", "row", ".[]"}, `[{"x":7}]`, "<row><x>7</x></row>\n"},
+		{{"-c", "--to", "xml", "--root", "rows", ".[]"}, `[{"x":1},{"x":2}]`, "<rows><item><x>1</x></item><item><x>2</x></item></rows>\n"},
+		{{"fmt", "-c", "--from", "ndjson", "--to", "xml", "--root", "items"}, "{\"a\":1}\n{\"a\":2}\n", "<items><item><a>1</a></item><item><a>2</a></item></items>\n"},
+	}) {
+		expect_cli(t, tc.args, stdin_text = tc.input, want_stdout = tc.want)
+	}
 
-	// Array
-	ra := invoke_str({"-c", "--to", "xml", "--root", "nums", "."}, `[1,2,3]`); defer run_out_destroy(&ra)
-	testing.expect_value(t, ra.code, 0)
-	testing.expect_value(t, ra.stdout, "<nums><item>1</item><item>2</item><item>3</item></nums>\n")
-
-	// Scalar
-	rs := invoke_str({"-c", "--to", "xml", "--root", "msg", "."}, `"hello"`); defer run_out_destroy(&rs)
-	testing.expect_value(t, rs.code, 0)
-	testing.expect_value(t, rs.stdout, "<msg>hello</msg>\n")
-
-	// Multi-value query stream (0, 1, and N>1 values)
-	r0 := invoke_str({"-c", "--to", "xml", "--root", "rows", "empty"}, `{}`); defer run_out_destroy(&r0)
-	testing.expect_value(t, r0.code, 0)
-	testing.expect_value(t, r0.stdout, "<rows/>\n")
-
-	r1 := invoke_str({"-c", "--to", "xml", "--root", "row", ".[]"}, `[{"x":7}]`); defer run_out_destroy(&r1)
-	testing.expect_value(t, r1.code, 0)
-	testing.expect_value(t, r1.stdout, "<row><x>7</x></row>\n")
-
-	rn := invoke_str({"-c", "--to", "xml", "--root", "rows", ".[]"}, `[{"x":1},{"x":2}]`); defer run_out_destroy(&rn)
-	testing.expect_value(t, rn.code, 0)
-	testing.expect_value(t, rn.stdout, "<rows><item><x>1</x></item><item><x>2</x></item></rows>\n")
-
-	// `fmt --from ndjson --to xml --root items`
-	rfmt := invoke_str({"fmt", "-c", "--from", "ndjson", "--to", "xml", "--root", "items"}, "{\"a\":1}\n{\"a\":2}\n"); defer run_out_destroy(&rfmt)
-	testing.expect_value(t, rfmt.code, 0)
-	testing.expect_value(t, rfmt.stdout, "<items><item><a>1</a></item><item><a>2</a></item></items>\n")
-
-	// Invalid XML name & non-XML output rejected with EXIT_USAGE (2)
-	rbad_name := invoke_str({"--to", "xml", "--root", "1bad", "."}, `{}`); defer run_out_destroy(&rbad_name)
-	testing.expect_value(t, rbad_name.code, 2)
-
-	rbad_fmt := invoke_str({"--to", "json", "--root", "doc", "."}, `{}`); defer run_out_destroy(&rbad_fmt)
-	testing.expect_value(t, rbad_fmt.code, 2)
-
-	jf := write_tmp_file(t, dir, "v.json", transmute([]u8)string(`{"a":1}`)); defer delete(jf)
-	rbad_fmt_verb := invoke({"fmt", "--root", "doc", jf}); defer run_out_destroy(&rbad_fmt_verb)
-	testing.expect_value(t, rbad_fmt_verb.code, 2)
-
-	// Refusal without `--root` suggests `--root NAME`
-	rref := invoke_str({"--to", "xml", "."}, `{"a":1,"b":2}`); defer run_out_destroy(&rref)
-	testing.expect_value(t, rref.code, 5)
-	testing.expect(t, strings.contains(rref.stderr, "--root"), rref.stderr)
+	jf := write_tmp_str(t, dir, "v.json", `{"a":1}`); defer delete(jf)
+	for bad in ([?][]string{
+		{"--to", "xml", "--root", "1bad", "."},
+		{"--to", "json", "--root", "doc", "."},
+		{"fmt", "--root", "doc", jf},
+	}) {
+		expect_cli(t, bad, stdin_text = `{}`, want_code = 2)
+	}
+	expect_cli(t, {"--to", "xml", "."}, stdin_text = `{"a":1,"b":2}`, want_code = 5, stderr_contains = "--root")
 }
 
 @(test)
@@ -68,39 +42,31 @@ cli_xml_duplicate_attrs_and_xmlns_pairs :: proc(t: ^testing.T) {
 
 	// Duplicate `@attr` keys must not emit invalid XML when duplicates are preserved (fmt --dups all).
 	dir_src := `{"a":{"@x":"1","@x":"2"}}`
-	df := write_tmp_file(t, dir, "d.json", transmute([]u8)string(dir_src)); defer delete(df)
+	df := write_tmp_str(t, dir, "d.json", dir_src); defer delete(df)
 	rf := invoke({"fmt", "--to", "xml", "--dups", "all", df}); defer run_out_destroy(&rf)
 	testing.expect_value(t, rf.code, 5)
 	testing.expect(t, !strings.contains(rf.stdout, `x="1" x="2"`), rf.stdout)
-	// Default query dups policy is last-wins, so only one attribute survives.
-	rd := invoke_str({"-c", "--to", "xml", "."}, dir_src); defer run_out_destroy(&rd)
-	testing.expect_value(t, rd.code, 0)
-	testing.expect_value(t, rd.stdout, "<a x=\"2\"/>\n")
-	// --dups all rejected for check --filter as well as query runs.
-	sch := write_tmp_file(t, dir, "s.json", transmute([]u8)string(`{}`)); defer delete(sch)
-	rcf := invoke({"check", "--filter", ".a", "--schema", sch, "--dups", "all"}); defer run_out_destroy(&rcf)
-	testing.expect_value(t, rcf.code, 2)
-	testing.expect(t, strings.contains(rcf.stderr, "--dups all"), rcf.stderr)
 
-	// `@xmlns:p` members bind prefixes: same element, child of a declaring element, and --root wrapper.
-	r1 := invoke_str({"--from", "json", "--to", "xml", "-c", "."}, `{"a":{"@xmlns:p":"u","@p:x":"1"}}`); defer run_out_destroy(&r1)
-	testing.expect_value(t, r1.code, 0)
-	testing.expect_value(t, r1.stdout, "<a xmlns:p=\"u\" p:x=\"1\"/>\n")
-	r2 := invoke_str({"-c", "--to", "xml", "--root", "wrap", "."}, `{"@xmlns:p":"u","p:b":{}}`); defer run_out_destroy(&r2)
-	testing.expect_value(t, r2.code, 0)
-	testing.expect_value(t, r2.stdout, "<wrap xmlns:p=\"u\"><p:b/></wrap>\n")
-	r3 := invoke_str({"--from", "json", "--to", "xml", "-c", "."}, `{"p:a":{"@xmlns:p":"urn:x","@p:id":"1","#text":"v"}}`); defer run_out_destroy(&r3)
-	testing.expect_value(t, r3.code, 0)
-	testing.expect_value(t, r3.stdout, "<p:a xmlns:p=\"urn:x\" p:id=\"1\">v</p:a>\n")
+	sch := write_tmp_str(t, dir, "s.json", `{}`); defer delete(sch)
+	expect_cli(t, {"check", "--filter", ".a", "--schema", sch, "--dups", "all"}, want_code = 2, stderr_contains = "--dups all")
+
+	// Default query dups policy (last-wins) and `@xmlns:p` prefix bindings.
+	Xmlns_Case :: struct { args: []string, input, want: string }
+	for xc in ([?]Xmlns_Case{
+		{{"-c", "--to", "xml", "."}, dir_src, "<a x=\"2\"/>\n"},
+		{{"--from", "json", "--to", "xml", "-c", "."}, `{"a":{"@xmlns:p":"u","@p:x":"1"}}`, "<a xmlns:p=\"u\" p:x=\"1\"/>\n"},
+		{{"-c", "--to", "xml", "--root", "wrap", "."}, `{"@xmlns:p":"u","p:b":{}}`, "<wrap xmlns:p=\"u\"><p:b/></wrap>\n"},
+		{{"--from", "json", "--to", "xml", "-c", "."}, `{"p:a":{"@xmlns:p":"urn:x","@p:id":"1","#text":"v"}}`, "<p:a xmlns:p=\"urn:x\" p:id=\"1\">v</p:a>\n"},
+	}) {
+		expect_cli(t, xc.args, stdin_text = xc.input, want_stdout = xc.want)
+	}
 
 	// Full XML -> JSON --with-attrs -> XML round trip of a prefixed document.
-	xf := write_tmp_file(t, dir, "t.xml", transmute([]u8)string(`<p:a xmlns:p="urn:x" p:id="1">v</p:a>`)); defer delete(xf)
+	xf := write_tmp_str(t, dir, "t.xml", `<p:a xmlns:p="urn:x" p:id="1">v</p:a>`); defer delete(xf)
 	rj := invoke({"--from", "xml", "--with-attrs", "-c", ".", xf}); defer run_out_destroy(&rj)
 	testing.expect_value(t, rj.code, 0)
 	testing.expect(t, strings.contains(rj.stdout, `"@xmlns:p"`), rj.stdout)
-	rx := invoke_str({"--from", "json", "--to", "xml", "-c", "."}, rj.stdout); defer run_out_destroy(&rx)
-	testing.expect_value(t, rx.code, 0)
-	testing.expect_value(t, rx.stdout, "<p:a xmlns:p=\"urn:x\" p:id=\"1\">v</p:a>\n")
+	expect_cli(t, {"--from", "json", "--to", "xml", "-c", "."}, stdin_text = rj.stdout, want_stdout = "<p:a xmlns:p=\"urn:x\" p:id=\"1\">v</p:a>\n")
 }
 
 @(test)
@@ -279,78 +245,46 @@ cli_query_dropped_facts_and_xpath_nonfinite :: proc(t: ^testing.T) {
 	//    while raw scalar output (`-r`), leaf scalar projections, and attr/text projections stay silent
 	//    unless `--facts` is explicitly passed.
 	xml_src := `<r><item id="42">bolt</item><plain>ok</plain></r>`
-	r_all := invoke_str({"--from", "xml", "--to", "json", "-c", "."}, xml_src); defer run_out_destroy(&r_all)
-	testing.expect_value(t, r_all.code, 0)
-	testing.expect(t, strings.contains(r_all.stderr, "dropped attributes"), r_all.stderr)
-	testing.expect(t, strings.contains(r_all.stdout, `"item":"bolt"`), r_all.stdout)
-
-	r_raw_leaf := invoke_str({"--from", "xml", "-r", ".r.item"}, xml_src); defer run_out_destroy(&r_raw_leaf)
-	testing.expect_value(t, r_raw_leaf.code, 0)
-	testing.expect_value(t, r_raw_leaf.stdout, "bolt\n")
-	testing.expect_value(t, r_raw_leaf.stderr, "")
-
-	r_leaf := invoke_str({"--from", "xml", "-c", ".r.item"}, xml_src); defer run_out_destroy(&r_leaf)
-	testing.expect_value(t, r_leaf.code, 0)
-	testing.expect_value(t, r_leaf.stdout, "\"bolt\"\n")
-	testing.expect_value(t, r_leaf.stderr, "")
-
-	r_leaf_facts := invoke_str({"--from", "xml", "--facts", "-c", ".r.item"}, xml_src); defer run_out_destroy(&r_leaf_facts)
-	testing.expect_value(t, r_leaf_facts.code, 0)
-	testing.expect_value(t, r_leaf_facts.stdout, "\"bolt\"\n")
-	testing.expect(t, strings.contains(r_leaf_facts.stderr, "dropped attributes"), r_leaf_facts.stderr)
-
-	r_attr := invoke_str({"--from", "xml", "--to", "json", "-c", ".r.item.&id"}, xml_src); defer run_out_destroy(&r_attr)
-	testing.expect_value(t, r_attr.code, 0)
-	testing.expect_value(t, r_attr.stdout, "\"42\"\n")
-	testing.expect_value(t, r_attr.stderr, "")
-
-	r_plain := invoke_str({"--from", "xml", "--to", "json", "-c", ".r.plain"}, xml_src); defer run_out_destroy(&r_plain)
-	testing.expect_value(t, r_plain.code, 0)
-	testing.expect_value(t, r_plain.stdout, "\"ok\"\n")
-	testing.expect_value(t, r_plain.stderr, "")
-
+	jsonc_src := "// header comment\n{\"a\":1}\n"
+	expect_cli(t, {"--from", "xml", "--to", "json", "-c", "."}, stdin_text = xml_src, stdout_contains = `"item":"bolt"`, stderr_contains = "dropped attributes")
+	Facts_Case :: struct { args: []string, input, want_out, want_err_sub: string, exact_empty_err: bool }
+	for fc in ([?]Facts_Case{
+		{{"--from", "xml", "-r", ".r.item"}, xml_src, "bolt\n", "", true},
+		{{"--from", "xml", "-c", ".r.item"}, xml_src, "\"bolt\"\n", "", true},
+		{{"--from", "xml", "--facts", "-c", ".r.item"}, xml_src, "\"bolt\"\n", "dropped attributes", false},
+		{{"--from", "xml", "--to", "json", "-c", ".r.item.&id"}, xml_src, "\"42\"\n", "", true},
+		{{"--from", "xml", "--to", "json", "-c", ".r.plain"}, xml_src, "\"ok\"\n", "", true},
+		{{"--from", "jsonc", "--facts", "-c", "."}, jsonc_src, "{\"a\":1}\n", "dropped comments", false},
+		{{"--from", "jsonc", "-c", "."}, jsonc_src, "{\"a\":1}\n", "", true},
+	}) {
+		r := invoke_str(fc.args, fc.input); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, fc.want_out)
+		if fc.exact_empty_err { testing.expect_value(t, r.stderr, "") }
+		if fc.want_err_sub != "" { testing.expect(t, strings.contains(r.stderr, fc.want_err_sub), r.stderr) }
+	}
 	// Selective XML query keeps partial scanning (does not force whole-doc build without `--facts`).
 	r_exp := invoke_str({"--from", "xml", "--explain", "-r", ".r.item"}, xml_src); defer run_out_destroy(&r_exp)
 	testing.expect_value(t, r_exp.code, 0)
 	testing.expect(t, !strings.contains(r_exp.stderr, "dropped attributes"), r_exp.stderr)
 	testing.expect(t, strings.contains(r_exp.stderr, "partial") || strings.contains(r_exp.stderr, "projection_direct"), r_exp.stderr)
 
-	// `--facts` on JSONC query reports dropped comments (silent without `--facts`).
-	jsonc_src := "// header comment\n{\"a\":1}\n"
-	r_jc_facts := invoke_str({"--from", "jsonc", "--facts", "-c", "."}, jsonc_src); defer run_out_destroy(&r_jc_facts)
-	testing.expect_value(t, r_jc_facts.code, 0)
-	testing.expect_value(t, r_jc_facts.stdout, "{\"a\":1}\n")
-	testing.expect(t, strings.contains(r_jc_facts.stderr, "dropped comments"), r_jc_facts.stderr)
-
-	r_jc_quiet := invoke_str({"--from", "jsonc", "-c", "."}, jsonc_src); defer run_out_destroy(&r_jc_quiet)
-	testing.expect_value(t, r_jc_quiet.code, 0)
-	testing.expect_value(t, r_jc_quiet.stderr, "")
-
 	// 2. S3-28: XPath non-finite JSON serialization emits `null` consistently for +Inf, -Inf, and NaN,
 	//    while `string(1 div 0)` stays `"Infinity"` and `--to yaml` / `--to json5` stay native.
-	r_pinf := invoke_str({"--xpath", "-c", "1 div 0"}, `<r/>`); defer run_out_destroy(&r_pinf)
-	testing.expect_value(t, r_pinf.code, 0)
-	testing.expect_value(t, r_pinf.stdout, "null\n")
-
-	r_ninf := invoke_str({"--xpath", "-c", "-1 div 0"}, `<r/>`); defer run_out_destroy(&r_ninf)
-	testing.expect_value(t, r_ninf.code, 0)
-	testing.expect_value(t, r_ninf.stdout, "null\n")
-
-	r_nan := invoke_str({"--xpath", "-c", "0 div 0"}, `<r/>`); defer run_out_destroy(&r_nan)
-	testing.expect_value(t, r_nan.code, 0)
-	testing.expect_value(t, r_nan.stdout, "null\n")
-
-	r_str := invoke_str({"--xpath", "-r", "string(1 div 0)"}, `<r/>`); defer run_out_destroy(&r_str)
-	testing.expect_value(t, r_str.code, 0)
-	testing.expect_value(t, r_str.stdout, "Infinity\n")
-
-	r_j5 := invoke_str({"--xpath", "--to", "json5", "1 div 0"}, `<r/>`); defer run_out_destroy(&r_j5)
-	testing.expect_value(t, r_j5.code, 0)
-	testing.expect(t, strings.contains(r_j5.stdout, "Infinity"), r_j5.stdout)
-
-	r_yaml := invoke_str({"--xpath", "--to", "yaml", "-1 div 0"}, `<r/>`); defer run_out_destroy(&r_yaml)
-	testing.expect_value(t, r_yaml.code, 0)
-	testing.expect(t, strings.contains(r_yaml.stdout, "-.inf"), r_yaml.stdout)
+	for tc in ([?]struct{ args: []string, exact, sub: string }{
+		{{"--xpath", "-c", "1 div 0"}, "null\n", ""},
+		{{"--xpath", "-c", "-1 div 0"}, "null\n", ""},
+		{{"--xpath", "-c", "0 div 0"}, "null\n", ""},
+		{{"--xpath", "-r", "string(1 div 0)"}, "Infinity\n", ""},
+		{{"--xpath", "--to", "json5", "1 div 0"}, "", "Infinity"},
+		{{"--xpath", "--to", "yaml", "-1 div 0"}, "", "-.inf"},
+	}) {
+		if tc.exact != "" {
+			expect_cli(t, tc.args, stdin_text = `<r/>`, want_stdout = tc.exact)
+		} else {
+			expect_cli(t, tc.args, stdin_text = `<r/>`, stdout_contains = tc.sub)
+		}
+	}
 }
 
 @(test)
@@ -377,8 +311,98 @@ cli_xml_attribute_write_and_mixed_policy :: proc(t: ^testing.T) {
 	testing.expect_value(t, ra.stdout, "<r a=\"1\">before  after<b>x</b></r>\n")
 
 	// Invalid policy values are usage errors.
-	rb := invoke_str({"--from", "json", "--to", "xml", "--xml-mixed", "maybe", "."}, mixed)
-	defer run_out_destroy(&rb)
-	testing.expect_value(t, rb.code, 2)
-	testing.expect(t, strings.contains(rb.stderr, "--xml-mixed"), rb.stderr)
+	expect_cli(t, {"--from", "json", "--to", "xml", "--xml-mixed", "maybe", "."}, stdin_text = mixed, want_code = 2, stderr_contains = "--xml-mixed")
+}
+
+@(test)
+coverage_xinclude_base_and_markup_extensionless :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+	inc_dir := make_subdir(t, dir, "inc"); defer delete(inc_dir)
+
+	// Part file lives inside `inc_dir`; main XML file lives OUTSIDE `inc_dir` (in `dir`).
+	part_f := write_tmp_str(t, inc_dir, "part.xml", "<item>included</item>"); defer delete(part_f)
+	txt_f := write_tmp_str(t, inc_dir, "note.txt", "plain text"); defer delete(txt_f)
+	main_xml := `<root xmlns:xi="http://www.w3.org/2001/XInclude"><xi:include href="part.xml"/><xi:include href="note.txt" parse="text"/><xi:include href="missing.xml"><xi:fallback><fb>ok</fb></xi:fallback></xi:include></root>`
+	main_f := write_tmp_str(t, dir, "doc_no_ext", main_xml); defer delete(main_f)
+
+	expect_cli(t, {"--xinclude", "--xinclude-base", inc_dir, "--xpath", "-r", "//item/text()", main_f}, want_stdout = "included\n")
+	expect_cli(t, {"--xinclude", "--xinclude-base", inc_dir, "--xpath", "-r", "//fb/text()", main_f}, want_stdout = "ok\n")
+
+	h1 := write_tmp_str(t, dir, "p1.html", `<html><body><a class="x">one</a></body></html>`); defer delete(h1)
+	h2 := write_tmp_str(t, dir, "p2.html", `<html><body><a class="x">two</a></body></html>`); defer delete(h2)
+	rcss := invoke({"--css", "--each", "-r", "a.x text{}", h1, h2}); defer run_out_destroy(&rcss)
+	testing.expect_value(t, rcss.code, 0)
+	testing.expect(t, strings.contains(rcss.stdout, "one") && strings.contains(rcss.stdout, "two"), rcss.stdout)
+}
+
+@(test)
+html_fmt_full_document_carries_doctype :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	want_full :: "<!DOCTYPE html>\n<html>\n  <head></head>\n  <body>\n    <p>x</p>\n  </body>\n</html>\n"
+	// Fragmentary input -> full document, fragment stays fragmentary, fragment -> html gains doctype, compact carries doctype.
+	Html_Fmt_Case :: struct { args: []string, input, want, check_from: string }
+	for hc in ([?]Html_Fmt_Case{
+		{{"fmt", "--from", "html", "--to", "html"}, `<p>x</p>`, want_full, "html"},
+		{{"fmt", "--from", "html", "--to", "html"}, want_full, want_full, ""},
+		{{"fmt", "--from", "html:fragment", "--to", "html:fragment"}, `<p>x</p>`, "<p>x</p>\n", "html:fragment"},
+		{{"fmt", "--from", "html:fragment", "--to", "html"}, `<p>x</p>`, "<!DOCTYPE html>\n<p>x</p>\n", "html"},
+		{{"fmt", "--from", "html", "--to", "html", "--compact-output"}, `<p>x</p>`, "<!DOCTYPE html><html><head></head><body><p>x</p></body></html>\n", ""},
+	}) {
+		r := invoke_str(hc.args, hc.input); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stderr, "")
+		testing.expect_value(t, r.stdout, hc.want)
+		if hc.check_from != "" { expect_cli(t, {"check", "--from", hc.check_from}, stdin_text = r.stdout) }
+	}
+
+	// `fmt --check` accepts the formatted file and rejects the same document without a doctype.
+	f1 := write_tmp_str(t, dir, "formatted.html", want_full); defer delete(f1)
+	f2 := write_tmp_str(t, dir, "plain.html", "<html><body><p>x</p></body></html>\n"); defer delete(f2)
+	expect_cli(t, {"fmt", "--check", f1})
+	expect_cli(t, {"fmt", "--check", f2}, want_code = 1)
+
+	// Existing doctype stays singular & idempotent; leading comments survive synthesis & check.
+	rd := invoke_str({"fmt", "--from", "html", "--to", "html"}, `<!DOCTYPE html><html><head><title>t</title></head><body><p>x</p></body></html>`); defer run_out_destroy(&rd)
+	testing.expect_value(t, rd.code, 0)
+	testing.expect_value(t, strings.count(rd.stdout, "<!DOCTYPE"), 1)
+	expect_cli(t, {"fmt", "--from", "html", "--to", "html"}, stdin_text = rd.stdout, want_stdout = rd.stdout)
+
+	rl := invoke_str({"fmt", "--from", "html", "--to", "html"}, `<!-- lead --><html><body><p>x</p></body></html>`); defer run_out_destroy(&rl)
+	testing.expect_value(t, rl.code, 0)
+	testing.expect(t, strings.contains(rl.stdout, "<!DOCTYPE html>") && strings.contains(rl.stdout, "<!-- lead -->"), rl.stdout)
+	expect_cli(t, {"fmt", "--from", "html", "--to", "html"}, stdin_text = rl.stdout, want_stdout = rl.stdout)
+	expect_cli(t, {"check", "--from", "html"}, stdin_text = rl.stdout)
+}
+
+@(test)
+html_fmt_with_attrs_materialized_round_trip :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Multiple attribute-only `<meta>` siblings materialized by `--with-attrs` spell back with every attribute preserved.
+	src := `<html><head><meta charset="utf-8"><meta name="x" content="y"></head><body><p>x</p></body></html>`
+	want_meta :: "<!DOCTYPE html>\n<html>\n  <head>\n    <meta charset=\"utf-8\">\n    <meta name=\"x\" content=\"y\">\n  </head>\n  <body>\n    <p>x</p>\n  </body>\n</html>\n"
+	r := invoke_str({"fmt", "--from", "html", "--to", "html", "--with-attrs"}, src); defer run_out_destroy(&r)
+	testing.expect_value(t, r.code, 0)
+	testing.expect_value(t, r.stderr, "")
+	testing.expect_value(t, r.stdout, want_meta)
+	expect_cli(t, {"check", "--from", "html"}, stdin_text = r.stdout)
+	expect_cli(t, {"fmt", "--from", "html", "--to", "html"}, stdin_text = r.stdout, want_stdout = r.stdout)
+
+	for tc in ([?]struct { src, want: string }{
+		{`<html><head><meta charset="utf-8"></head><body><p>x</p></body></html>`, `<meta charset="utf-8">`},
+		{`<html><body><p class="x">hi</p></body></html>`, `<p class="x">hi</p>`},
+		{`<html><body><div class="x"><p>hi</p></div></body></html>`, `<div class="x">`},
+		{`<html><body><img src="a.png" alt="A"></body></html>`, `<img src="a.png" alt="A">`},
+		{`<html><body><p class="a">1</p><p class="b">2</p></body></html>`, `<p class="b">2</p>`},
+	}) {
+		expect_cli(t, {"fmt", "--from", "html", "--to", "html", "--with-attrs"}, stdin_text = tc.src, stdout_contains = tc.want)
+	}
+
+	expect_cli(t, {"fmt", "--from", "html:fragment", "--to", "html:fragment", "--with-attrs"},
+		stdin_text = `<p class="x">hi</p><img src="a.png">`, want_stdout = "<p class=\"x\">hi</p>\n<img src=\"a.png\">\n")
+	expect_cli(t, {"--from", "json", "--to", "html", "."},
+		stdin_text = `{"br":{"@class":"x","#text":"hi"}}`, want_code = 5, stderr_contains = "cannot be spelled")
 }

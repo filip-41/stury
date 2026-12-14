@@ -168,6 +168,7 @@ Returned by `stury_format_facts(fmt)`, `stury_doc_facts(doc)`, and the optional 
 | `STURY_FACT_FORMULA` | `1u << 18` | Spreadsheet formula (reported dropped by value-only writes) |
 | `STURY_FACT_MERGE` | `1u << 19` | Spreadsheet merged-cell range (reported dropped by value-only writes) |
 | `STURY_FACT_HIDDEN` | `1u << 20` | Spreadsheet hidden sheets/rows/columns (reported dropped by value-only writes) |
+| `STURY_FACT_LINK` | `1u << 21` | Spreadsheet hyperlink URL or internal sheet target |
 | `STURY_FACTS_COMMENTS` | `0x7` | Shorthand for all three comment bits |
 
 ## API summary

@@ -271,13 +271,13 @@ out_oom_nil_and_short_allocator_safety :: proc(t: ^testing.T) {
 	testing.expect(t, out.buf == nil)
 
 	// 2. Short-return custom allocator on `out_start` (both nil-slice and short-tiny) returns `.Out_Of_Memory` with zero leaks.
-	for mode in ([]Short_Mode{.Nil_Slice, .Short_Tiny}) {
+	for mode in ([]testkit.Short_Mode{.Nil_Slice, .Half_Capped}) {
 		track: mem.Tracking_Allocator
 		mem.tracking_allocator_init(&track, context.allocator)
 		defer mem.tracking_allocator_destroy(&track)
-		sa := Short_Allocator{backing = mem.tracking_allocator(&track), allow_first = 0, mode = mode}
+		sa := testkit.Short_Resize_Alloc{backing = mem.tracking_allocator(&track), mode = mode, sticky = true, include_resize = true}
 		o: write.Out
-		testing.expect_value(t, write.out_start(&o, short_allocator(&sa), {}, 0), runtime.Allocator_Error.Out_Of_Memory)
+		testing.expect_value(t, write.out_start(&o, testkit.short_resize_allocator(&sa), {}, 0), runtime.Allocator_Error.Out_Of_Memory)
 		testing.expect_value(t, len(track.allocation_map), 0)
 		testing.expect_value(t, len(track.bad_free_array), 0)
 	}
@@ -285,16 +285,23 @@ out_oom_nil_and_short_allocator_safety :: proc(t: ^testing.T) {
 	// 3. Short-return custom allocator on `grow_buf` (all 3 modes: nil-slice, < ROOM_MAX, >= ROOM_MAX) has zero leaks / bad frees.
 	payload := make([]u8, 6000)
 	defer delete(payload)
-	for mode in ([]Short_Mode{.Nil_Slice, .Short_Tiny, .Short_Keep_Room}) {
+	for mode in ([]testkit.Short_Mode{.Nil_Slice, .Half_Capped, .Capped}) {
 		track: mem.Tracking_Allocator
 		mem.tracking_allocator_init(&track, context.allocator)
 		defer mem.tracking_allocator_destroy(&track)
-		sa := Short_Allocator{backing = mem.tracking_allocator(&track), allow_first = 1, mode = mode}
+		sa := testkit.Short_Resize_Alloc{
+			backing        = mem.tracking_allocator(&track),
+			short_at       = 1,
+			mode           = mode,
+			cap_bytes      = write.ROOM_MAX if mode == .Capped else 64,
+			sticky         = true,
+			include_resize = true,
+		}
 		o: write.Out
-		testing.expect_value(t, write.out_start(&o, short_allocator(&sa), {}, 0), nil)
+		testing.expect_value(t, write.out_start(&o, testkit.short_resize_allocator(&sa), {}, 0), nil)
 		write.put(&o, payload) // triggers `grow_buf`
 		testing.expect_value(t, o.err, write.Error(runtime.Allocator_Error.Out_Of_Memory))
-		if mode == .Short_Tiny {
+		if mode == .Half_Capped {
 			testing.expect(t, o.buf == nil && o.size == 0 && o.cursor == 0)
 		}
 		// After error (including `buf == nil && size == 0` after a moving short resize), all `Out` ops stay safe.
@@ -908,9 +915,9 @@ fast_out_stack_oom_sticky_err_grow_and_inline_buf :: proc(t: ^testing.T) {
 		s, err := write.inline_buf_grow(inline_b[:], &dyn, 0, max(int) / size_of(u64) + 1)
 		testing.expect(t, s == nil && err == .Out_Of_Memory)
 
-		sa := Short_Allocator{backing = context.allocator, allow_first = 0, mode = .Nil_Slice}
+		sa := testkit.Short_Resize_Alloc{backing = context.allocator, mode = .Nil_Slice, sticky = true, include_resize = true}
 		dyn2: [dynamic]u64
-		dyn2.allocator = short_allocator(&sa)
+		dyn2.allocator = testkit.short_resize_allocator(&sa)
 		defer delete(dyn2)
 		s2, err2 := write.inline_buf_grow(inline_b[:], &dyn2, 2, 8)
 		testing.expect(t, s2 == nil && err2 == .Out_Of_Memory)

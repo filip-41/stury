@@ -966,41 +966,94 @@ edit_one_file :: proc(
 	edit_emit_unshare_notes(unshared[:], disp, stderr_w, ci_rep, alloc)
 
 	if o.diff_preview {
-		if !edit_emit_unshare_diff(unshared[:], osink, alloc) {
+		diff_as_array := !e.tabular && fr != .Lines && fr != .Seq && (in_doc_count != out_doc_count || in_doc_count > 1 || out_doc_count > 1)
+		if !edit_emit_diff_preview(o, src, edited, disp, sp, fr, sp, fr, ro, runner, unshared[:], multi_files, o.raw_input, false, true, diff_as_array, in_doc_count, out_doc_count, osink, stderr_w, alloc) {
 			return EXIT_USAGE, false, false, true
-		}
-		doc_count_changed := in_doc_count != out_doc_count
-		if doc_count_changed {
-			if stderr_w.procedure != nil {
-				fmt.wprintf(stderr_w, "stury: warning (%s): document count changed (documents: %d -> %d)\n", disp, in_doc_count, out_doc_count)
-			}
-			hdr := fmt.aprintf("! documents: %d -> %d\n", in_doc_count, out_doc_count, allocator = alloc)
-			ok_hdr := out_stream_write(osink, transmute([]u8)hdr)
-			delete(hdr, alloc)
-			if !ok_hdr { return EXIT_USAGE, false, false, true }
-		}
-		if o.raw_input {
-			if !write_unified_diff(osink, disp, src, edited, false, alloc, o.budget.memory, color = o.color_mode == .Always) {
-				return EXIT_USAGE, false, false, true
-			}
-		} else {
-			diff_as_array := !e.tabular && fr != .Lines && fr != .Seq && (doc_count_changed || in_doc_count > 1 || out_doc_count > 1)
-			da, ok_da := build_diff_document(o, src, disp, sp, fr, ro, stderr_w, alloc, force_array = diff_as_array)
-			defer if ok_da { diff_doc_destroy(&da) }
-			db, ok_db := build_diff_document(o, edited, disp, sp, fr, ro, stderr_w, alloc, force_array = diff_as_array)
-			defer if ok_db { diff_doc_destroy(&db) }
-			if ok_da && ok_db {
-				if dr, derr := engine.diff_documents(&da.doc, &db.doc, {facts = true, max_depth = int(o.budget.depth)}, alloc); derr == nil {
-					defer engine.destroy_diff_result(&dr)
-					if !print_diff_changes(osink, &da.doc, &db.doc, dr.changes, false, disp if multi_files else "", alloc, color = o.color_mode == .Always) {
-						return EXIT_USAGE, false, false, true
-					}
-				}
-			}
 		}
 	}
 	out_code := commit_file_output(o, p, disp, src, edited, "would change", osink, stderr_w, alloc, changed, ci_rep, "edit.changed", "File would change under edit", e.binary, in_comp = v.compressed, in_enc = v.orig_encoding, in_had_bom = v.orig_had_bom)
 	return out_code, false, false, out_code == EXIT_USAGE && osink.failed
+}
+
+// Emits `--diff` preview output for `edit` (filter and patch modes). Returns false on stdout write failure or OOM.
+@(private)
+edit_emit_diff_preview :: proc(
+	o: ^Options,
+	src, edited: []u8,
+	disp: string,
+	in_sp: engine.Spec,
+	in_fr: engine.Framing,
+	out_sp: engine.Spec,
+	out_fr: engine.Framing,
+	ro: tape.Options,
+	runner: ^tape.Runner,
+	unshared: []engine.Edit_Unshare_Event,
+	multi_files: bool,
+	use_unified: bool,
+	is_binary: bool,
+	include_facts: bool,
+	force_array: bool,
+	in_doc_count, out_doc_count: int,
+	osink: ^Out_Stream,
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+) -> bool {
+	if !edit_emit_unshare_diff(unshared, osink, alloc) {
+		return false
+	}
+	if in_doc_count != out_doc_count {
+		if stderr_w.procedure != nil {
+			fmt.wprintf(stderr_w, "stury: warning (%s): document count changed (documents: %d -> %d)\n", disp, in_doc_count, out_doc_count)
+		}
+		hdr := fmt.aprintf("! documents: %d -> %d\n", in_doc_count, out_doc_count, allocator = alloc)
+		ok_hdr := out_stream_write(osink, transmute([]u8)hdr)
+		delete(hdr, alloc)
+		if !ok_hdr { return false }
+	}
+	if use_unified {
+		return write_unified_diff(osink, disp, src, edited, is_binary, alloc, o.budget.memory, color = o.color_mode == .Always)
+	}
+	da, ok_da := build_diff_document(o, src, disp, in_sp, in_fr, ro, stderr_w, alloc, force_array = force_array)
+	defer if ok_da { diff_doc_destroy(&da) }
+	db, ok_db := build_diff_document(o, edited, disp, out_sp, out_fr, read_opts_of(o, out_sp, runner), stderr_w, alloc, force_array = force_array)
+	defer if ok_db { diff_doc_destroy(&db) }
+	if ok_da && ok_db {
+		if dr, derr := engine.diff_documents(&da.doc, &db.doc, {facts = include_facts, max_depth = int(o.budget.depth)}, alloc); derr == nil {
+			defer engine.destroy_diff_result(&dr)
+			if !print_diff_changes(osink, &da.doc, &db.doc, dr.changes, false, disp if multi_files else "", alloc, color = o.color_mode == .Always) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// Shared epilogue for `run_edit` and `run_edit_patch`: CI report flush, stdout flush, multi-file summary, and exit status.
+@(private)
+edit_finish_verb :: proc(
+	o: ^Options,
+	use_ci: bool,
+	ci_rep: ^CI_Report,
+	n_paths, changed_count: int,
+	has_open_err, any_out, last_falsy: bool,
+	worst: int,
+	osink: ^Out_Stream,
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+) -> int {
+	if use_ci && !has_open_err {
+		if ecode, eok := ci_report_finish_emit(ci_rep, o.report, osink, stderr_w, alloc); !eok { return ecode }
+	}
+	if !out_stream_flush(osink) { return report_stdout_error(stderr_w, osink.io_err) }
+	if !use_ci && (o.check || o.in_place) && n_paths > 1 && stderr_w.procedure != nil {
+		fmt.wprintf(stderr_w, "stury: %d of %d files %s\n", changed_count, n_paths, "would change" if o.check else "changed")
+	}
+	if has_open_err { return EXIT_USAGE }
+	if worst == EXIT_OK && o.exit_status {
+		if !any_out { return EXIT_NO_OUTPUT }
+		if last_falsy { return EXIT_FALSY }
+	}
+	return worst
 }
 
 @(private)

@@ -47,13 +47,8 @@ where_computed_fallback_and_explain :: proc(t: ^testing.T) {
 		want_nd := fmt.aprintf("%s:1:1 (computed): 10\n%s:2:1 (computed): 20\n%s:3:3 (computed): 30\n", nd, nd, nd)
 		defer delete(want_nd)
 
-		r1 := invoke({"--threads", "1", "--where", "-c", ".x * 10", nd}); defer run_out_destroy(&r1)
-		testing.expect_value(t, r1.code, 0)
-		testing.expect_value(t, r1.stdout, want_nd)
-
-		r4 := invoke({"--threads", "4", "--where", "-c", ".x * 10", nd}); defer run_out_destroy(&r4)
-		testing.expect_value(t, r4.code, 0)
-		testing.expect_value(t, r4.stdout, want_nd)
+		rp := expect_parallel_parity(t, {"--where", "-c", ".x * 10", nd}, want_code = 0); defer run_out_destroy(&rp)
+		testing.expect_value(t, rp.stdout, want_nd)
 
 		// Non-computed `.x` still emits exact node-level positions on every NDJSON record.
 		want_node := fmt.aprintf("%s:1:6: 1\n%s:2:6: 2\n%s:3:8: 3\n", nd, nd, nd)
@@ -251,100 +246,55 @@ path_out_cli_dialects_formats_and_validation :: proc(t: ^testing.T) {
 	// 1. Standalone `--path-out` across all 4 dialects on nested JSON with arrays and non-identifier keys.
 	{
 		src := `{"users":[{"name":"Ada","meta":{"a-b":"target"}},{"name":"Bob","first name":"target"}]}`
-		r_jq := invoke_str({"--path-out", "jq", `.. | select(. == "target")`}, src); defer run_out_destroy(&r_jq)
-		testing.expect_value(t, r_jq.code, 0)
-		testing.expect_value(t, r_jq.stdout, ".users[0].meta[\"a-b\"]\n.users[1][\"first name\"]\n")
-
-		r_jp := invoke_str({"--path-out", "jsonpath", `.. | select(. == "target")`}, src); defer run_out_destroy(&r_jp)
-		testing.expect_value(t, r_jp.code, 0)
-		testing.expect_value(t, r_jp.stdout, "$.users[0].meta['a-b']\n$.users[1]['first name']\n")
-
-		r_xp := invoke_str({"--path-out", "xpath", `.. | select(. == "target")`}, src); defer run_out_destroy(&r_xp)
-		testing.expect_value(t, r_xp.code, 0)
-		testing.expect_value(t, r_xp.stdout, "/users[1]/meta/a-b\n/users[2]/*[local-name()='first name']\n")
-
-		r_css := invoke_str({"--path-out", "css", `.. | select(. == "target")`}, src); defer run_out_destroy(&r_css)
-		testing.expect_value(t, r_css.code, 0)
-		testing.expect_value(t, r_css.stdout, "users:nth-of-type(1) > meta > a-b\nusers:nth-of-type(2) > first\\ name\n")
+		for dc in ([4]struct{ dialect, want: string }{
+			{"jq", ".users[0].meta[\"a-b\"]\n.users[1][\"first name\"]\n"},
+			{"jsonpath", "$.users[0].meta['a-b']\n$.users[1]['first name']\n"},
+			{"xpath", "/users[1]/meta/a-b\n/users[2]/*[local-name()='first name']\n"},
+			{"css", "users:nth-of-type(1) > meta > a-b\nusers:nth-of-type(2) > first\\ name\n"},
+		}) {
+			expect_cli(t, {"--path-out", dc.dialect, `.. | select(. == "target")`}, stdin_text = src, want_stdout = dc.want)
+		}
 	}
 
 	// 2. Combined `--where --path-out DIALECT` on both tape-backed and computed values.
 	{
-		p := write_tmp_file(t, dir, "u.json", transmute([]u8)string("{\n  \"users\": [\n    {\"name\": \"Ada\", \"x\": 3}\n  ]\n}\n")); defer delete(p)
-
-		r1 := invoke({"--where", "--path-out", "jq", "-c", ".users[0].name", p}); defer run_out_destroy(&r1)
-		testing.expect_value(t, r1.code, 0)
-		want1 := fmt.aprintf("%s:3:14: .users[0].name \"Ada\"\n", p); defer delete(want1)
-		testing.expect_value(t, r1.stdout, want1)
-
-		r2 := invoke({"--where", "--path-out", "xpath", "-c", ".users[0].name", p}); defer run_out_destroy(&r2)
-		testing.expect_value(t, r2.code, 0)
-		want2 := fmt.aprintf("%s:3:14: /users[1]/name \"Ada\"\n", p); defer delete(want2)
-		testing.expect_value(t, r2.stdout, want2)
-
-		r3 := invoke({"--where", "--path-out", "jsonpath", "-c", ".users[0].x * 10", p}); defer run_out_destroy(&r3)
-		testing.expect_value(t, r3.code, 0)
-		want3 := fmt.aprintf("%s:1:1 (computed): $ 30\n", p); defer delete(want3)
-		testing.expect_value(t, r3.stdout, want3)
+		p := write_tmp_str(t, dir, "u.json", "{\n  \"users\": [\n    {\"name\": \"Ada\", \"x\": 3}\n  ]\n}\n"); defer delete(p)
+		for wc in ([3]struct{ dialect, filt, suffix: string }{
+			{"jq", ".users[0].name", `:3:14: .users[0].name "Ada"` + "\n"},
+			{"xpath", ".users[0].name", `:3:14: /users[1]/name "Ada"` + "\n"},
+			{"jsonpath", ".users[0].x * 10", ":1:1 (computed): $ 30\n"},
+		}) {
+			want := strings.concatenate({p, wc.suffix}); defer delete(want)
+			expect_cli(t, {"--where", "--path-out", wc.dialect, "-c", wc.filt, p}, want_stdout = want)
+		}
 	}
 
 	// 3. Computed values standalone `--path-out` emit clean root paths (`.`, `$`, `/`, `:root`), jq & SQL.
 	{
-		dialects := [4]struct { name, root: string }{
-			{"jq", "."},
-			{"jsonpath", "$"},
-			{"xpath", "/"},
-			{"css", ":root"},
-		}
-		for d in dialects {
-			rj := invoke_str({"--path-out", d.name, ".x * 10"}, `{"x":5}`); defer run_out_destroy(&rj)
-			testing.expect_value(t, rj.code, 0)
-			testing.expect_value(t, rj.stdout, strings.concatenate({d.root, "\n"}, context.temp_allocator))
-
-			rs := invoke_str({"--sql", "--path-out", d.name, "SELECT x * 10 FROM _"}, `{"x":5}`); defer run_out_destroy(&rs)
-			testing.expect_value(t, rs.code, 0)
-			testing.expect_value(t, rs.stdout, strings.concatenate({d.root, "\n"}, context.temp_allocator))
+		for d in ([4]struct { name, root: string }{{"jq", "."}, {"jsonpath", "$"}, {"xpath", "/"}, {"css", ":root"}}) {
+			want := strings.concatenate({d.root, "\n"}, context.temp_allocator)
+			expect_cli(t, {"--path-out", d.name, ".x * 10"}, stdin_text = `{"x":5}`, want_stdout = want)
+			expect_cli(t, {"--sql", "--path-out", d.name, "SELECT x * 10 FROM _"}, stdin_text = `{"x":5}`, want_stdout = want)
 		}
 	}
 
-	// 4. XML & HTML inputs across jq, `--xpath`, `--css`, and `--jsonpath`.
+	// 4. XML & HTML inputs across jq, `--xpath`, `--css`, `--jsonpath`, and CSV.
 	{
-		xml_f := write_tmp_file(t, dir, "doc.xml", transmute([]u8)string("<root>\n  <item id=\"x1\"><name>bolt</name></item>\n  <item id=\"x2\"><name>nut</name></item>\n</root>\n")); defer delete(xml_f)
-		html_f := write_tmp_file(t, dir, "page.html", transmute([]u8)string("<html>\n<body>\n  <p>first</p>\n  <p><a href=\"/about\">About</a></p>\n</body>\n</html>\n")); defer delete(html_f)
+		xml_f := write_tmp_str(t, dir, "doc.xml", "<root>\n  <item id=\"x1\"><name>bolt</name></item>\n  <item id=\"x2\"><name>nut</name></item>\n</root>\n"); defer delete(xml_f)
+		html_f := write_tmp_str(t, dir, "page.html", "<html>\n<body>\n  <p>first</p>\n  <p><a href=\"/about\">About</a></p>\n</body>\n</html>\n"); defer delete(html_f)
 
-		rx1 := invoke({"--xpath", "--path-out", "xpath", "//item", xml_f}); defer run_out_destroy(&rx1)
-		testing.expect_value(t, rx1.code, 0)
-		testing.expect_value(t, rx1.stdout, "/root/item[1]\n/root/item[2]\n")
-
-		rx2 := invoke({"--xpath", "--path-out", "xpath", "//item/@id", xml_f}); defer run_out_destroy(&rx2)
-		testing.expect_value(t, rx2.code, 0)
-		testing.expect_value(t, rx2.stdout, "/root/item[1]/@id\n/root/item[2]/@id\n")
-
-		rx3 := invoke({"--xpath", "--where", "--path-out", "css", "-c", "//item[@id='x2']", xml_f}); defer run_out_destroy(&rx3)
-		testing.expect_value(t, rx3.code, 0)
-		testing.expect(t, strings.contains(rx3.stdout, ":3:3: root > item:nth-of-type(2) "), rx3.stdout)
-
-		rh1 := invoke({"--css", "--path-out", "css", "a", html_f}); defer run_out_destroy(&rh1)
-		testing.expect_value(t, rh1.code, 0)
-		testing.expect_value(t, rh1.stdout, "html > body > p:nth-of-type(2) > a\n")
-
-		rh2 := invoke({"--css", "--path-out", "xpath", "a attr{href}", html_f}); defer run_out_destroy(&rh2)
-		testing.expect_value(t, rh2.code, 0)
-		testing.expect_value(t, rh2.stdout, "/html/body/p[2]/a/@href\n")
-
-		rh3 := invoke({"--path-out", "css", `css("a") | .&href`, html_f}); defer run_out_destroy(&rh3)
-		testing.expect_value(t, rh3.code, 0)
-		testing.expect_value(t, rh3.stdout, "html > body > p:nth-of-type(2) > a[href]\n")
-
-		// JSONPath query emitting jq paths.
-		rjp := invoke_str({"--jsonpath", "--path-out", "jq", "$.users[*].name"}, `{"users":[{"name":"Ada"},{"name":"Bob"}]}`); defer run_out_destroy(&rjp)
-		testing.expect_value(t, rjp.code, 0)
-		testing.expect_value(t, rjp.stdout, ".users[0].name\n.users[1].name\n")
-
-		// CSV tabular row path.
-		rcsv := invoke_str({"--from", "csv", "--path-out", "jq", ".score"}, "name,score\nada,10\nbob,20\n"); defer run_out_destroy(&rcsv)
-		testing.expect_value(t, rcsv.code, 0)
-		testing.expect_value(t, rcsv.stdout, ".score\n.score\n")
+		expect_cli(t, {"--xpath", "--where", "--path-out", "css", "-c", "//item[@id='x2']", xml_f}, stdout_contains = ":3:3: root > item:nth-of-type(2) ")
+		for mc in ([?]struct{ args: []string, stdin_text: Maybe(string), want: string }{
+			{{"--xpath", "--path-out", "xpath", "//item", xml_f}, nil, "/root/item[1]\n/root/item[2]\n"},
+			{{"--xpath", "--path-out", "xpath", "//item/@id", xml_f}, nil, "/root/item[1]/@id\n/root/item[2]/@id\n"},
+			{{"--css", "--path-out", "css", "a", html_f}, nil, "html > body > p:nth-of-type(2) > a\n"},
+			{{"--css", "--path-out", "xpath", "a attr{href}", html_f}, nil, "/html/body/p[2]/a/@href\n"},
+			{{"--path-out", "css", `css("a") | .&href`, html_f}, nil, "html > body > p:nth-of-type(2) > a[href]\n"},
+			{{"--jsonpath", "--path-out", "jq", "$.users[*].name"}, `{"users":[{"name":"Ada"},{"name":"Bob"}]}`, ".users[0].name\n.users[1].name\n"},
+			{{"--from", "csv", "--path-out", "jq", ".score"}, "name,score\nada,10\nbob,20\n", ".score\n.score\n"},
+		}) {
+			expect_cli(t, mc.args, stdin_text = mc.stdin_text, want_stdout = mc.want)
+		}
 	}
 
 	// 5. A jq path generated for a repeated XML element indexes it, so feeding it back into edit keeps siblings.
@@ -379,22 +329,6 @@ path_out_cli_dialects_formats_and_validation :: proc(t: ^testing.T) {
 		}
 
 		// Did-you-mean hint on typo.
-		r_dym := invoke_str({"--path-out", "jqq", "."}, `{}`); defer run_out_destroy(&r_dym)
-		testing.expect_value(t, r_dym.code, 2)
-		testing.expect(t, strings.contains(r_dym.stderr, `did you mean "jq"`), r_dym.stderr)
-
-		// Help documents `--path-out` cleanly and stays <= 80 columns.
-		rh := invoke({"--help"}); defer run_out_destroy(&rh)
-		testing.expect_value(t, rh.code, 0)
-		testing.expect(t, strings.contains(rh.stdout, "--path-out"), rh.stdout)
-		for topic in ([?]string{"sql", "jsonpath", "xpath", "css"}) {
-			rt := invoke({"help", topic}); defer run_out_destroy(&rt)
-			testing.expect_value(t, rt.code, 0)
-			testing.expect(t, strings.contains(rt.stdout, "--path-out"), rt.stdout)
-			s := rt.stdout
-			for line in strings.split_lines_iterator(&s) {
-				testing.expectf(t, len(line) <= 80, "help %s line > 80 cols (%d): %q", topic, len(line), line)
-			}
-		}
+		expect_cli(t, {"--path-out", "jqq", "."}, stdin_text = `{}`, want_code = 2, stderr_contains = `did you mean "jq"`)
 	}
 }

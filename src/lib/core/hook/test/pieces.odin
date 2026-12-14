@@ -92,11 +92,8 @@ piece_track_container_and_nest_of :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(s.opened), 0)
 
 	// OOM in `piece_open_grow` sets `refused^` and returns false without mutating `s.opened`.
-	oom_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
-		return nil, .Out_Of_Memory
-	}
 	s_oom: hook.Piece_State
-	s_oom.opened.allocator = runtime.Allocator{oom_proc, nil}
+	s_oom.opened.allocator = testkit.refusing_allocator()
 	defer delete(s_oom.opened)
 	testing.expect(t, !hook.piece_track_container(&ctx, &s_oom, &refused, {kind = .Object, role = .Value}))
 	testing.expect(t, refused && len(s_oom.opened) == 0)

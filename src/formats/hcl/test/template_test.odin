@@ -41,23 +41,23 @@ edit_set_string_expect :: proc(
 	alloc: runtime.Allocator,
 	loc := #caller_location,
 ) {
-	doc, err := hcl.build(transmute([]u8)src, .Hcl, {}, alloc)
-	defer tape.destroy_document(&doc)
-	testing.expect_value(t, err, nil, loc = loc)
-
-	ov: hcl.Overlay
-	testing.expect_value(t, hcl.edit_init(&ov, &doc, alloc), nil, loc = loc)
-	defer hcl.edit_destroy(&ov)
-	h, e1 := edit.set_path(&ov, {tape.Name(key)}, edit.val_string(val))
-	testing.expect_value(t, e1, nil, loc = loc)
-	if len(fact_val) > 0 {
-		testing.expect_value(t, edit.set_fact(&ov, h, .Template_Syntax, []string{fact_val}), nil, loc = loc)
+	Args :: struct {
+		key, val, fact_val: string,
 	}
-
-	new_doc, res, cerr := hcl.commit_document(&ov, .Hcl, {}, alloc)
+	args := Args{key, val, fact_val}
+	new_doc, res, ok := testkit.run_edit_doc(t, hcl_ops(), src, &args, proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document, p: rawptr) {
+		a := (^Args)(p)
+		h, e1 := edit.set_path(ov, {tape.Name(a.key)}, edit.val_string(a.val))
+		testing.expect_value(tt, e1, nil)
+		if len(a.fact_val) > 0 {
+			testing.expect_value(tt, edit.set_fact(ov, h, .Template_Syntax, []string{a.fact_val}), nil)
+		}
+	}, {}, alloc, loc)
+	if !ok {
+		return
+	}
 	defer tape.destroy_document(&new_doc)
 	defer edit.destroy_commit_result(&res)
-	testing.expect_value(t, cerr, nil, loc = loc)
 	testing.expect_value(t, string(res.bytes), want, loc = loc)
 	if validate_out {
 		testing.expect_value(t, hcl.validate(res.bytes), nil, loc = loc)
@@ -137,26 +137,19 @@ hcl_heredoc_marker_collision_falls_back_to_quoted :: proc(t: ^testing.T) {
 hcl_template_syntax_not_carried_onto_replaced_number :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	alloc := runtime.heap_allocator()
-	doc, err := hcl.build(transmute([]u8)string("a = \"${var.x}\"\n"), .Hcl, {}, alloc)
-	defer tape.destroy_document(&doc)
-	testing.expect_value(t, err, nil)
-	a, aok := root_member(&doc, "a")
-	testing.expect(t, aok && tape.template_syntax(&doc, a))
-
-	ov: hcl.Overlay
-	testing.expect_value(t, hcl.edit_init(&ov, &doc, alloc), nil)
-	defer hcl.edit_destroy(&ov)
-	ah, e1 := edit.set_path(&ov, {tape.Name("a")}, edit.val_int(1))
-	testing.expect_value(t, e1, nil)
-	testing.expect_value(t, edit.set_fact(&ov, ah, .Template_Syntax, []string{"true"}), nil)
-
-	new_doc, res, cerr := hcl.commit_document(&ov, .Hcl, {}, alloc)
-	defer tape.destroy_document(&new_doc)
-	defer edit.destroy_commit_result(&res)
-	testing.expect_value(t, cerr, nil)
-	testing.expect_value(t, string(res.bytes), "a = 1\n")
-	a2, a2ok := root_member(&new_doc, "a")
-	testing.expect(t, a2ok && !tape.template_syntax(&new_doc, a2), "template_syntax must not leak onto a number")
+	if new_doc, res, ok := testkit.run_edit_doc(t, hcl_ops(), "a = \"${var.x}\"\n", proc(tt: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		a, aok := root_member(doc, "a")
+		testing.expect(tt, aok && tape.template_syntax(doc, a))
+		ah, e1 := edit.set_path(ov, {tape.Name("a")}, edit.val_int(1))
+		testing.expect_value(tt, e1, nil)
+		testing.expect_value(tt, edit.set_fact(ov, ah, .Template_Syntax, []string{"true"}), nil)
+	}, {}, alloc); ok {
+		defer tape.destroy_document(&new_doc)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), "a = 1\n")
+		a2, a2ok := root_member(&new_doc, "a")
+		testing.expect(t, a2ok && !tape.template_syntax(&new_doc, a2), "template_syntax must not leak onto a number")
+	}
 }
 
 @(test)
@@ -194,29 +187,19 @@ hcl_live_template_escapes_inner_quotes_and_mixed :: proc(t: ^testing.T) {
 
 	// 2. Edited live template strings: `\b`/`\f` use `\u0008`/`\u000c`, inner `"..."` and `\` in `${...}` are not double-escaped,
 	// and mixed `${a} $${b}` stays mixed.
-	{
-		doc, err := hcl.build(transmute([]u8)string("a = \"${var.x}\"\nb = \"${var.y}\"\nc = \"${var.z}\"\n"), .Hcl, {}, alloc)
-		defer tape.destroy_document(&doc)
-		testing.expect_value(t, err, nil)
-
-		ov: hcl.Overlay
-		testing.expect_value(t, hcl.edit_init(&ov, &doc, alloc), nil)
-		defer hcl.edit_destroy(&ov)
-		for kv in ([?]struct {
-			k, v: string,
-		}{
+	new_doc, res, ok := testkit.run_edit_doc(t, hcl_ops(), "a = \"${var.x}\"\nb = \"${var.y}\"\nc = \"${var.z}\"\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		for kv in ([?][2]string{
 			{"a", "hi\b\f${join(\",\", [\"p\", \"q\"])}"},
 			{"b", "${{k = \"a\\nb\"}}"},
 			{"c", "quote \"here\" ${var.a} $${var.b}"},
 		}) {
-			_, e := edit.set_path(&ov, {tape.Name(kv.k)}, edit.val_string(kv.v))
-			testing.expect_value(t, e, nil)
+			_, e := edit.set_path(ov, {tape.Name(kv[0])}, edit.val_string(kv[1]))
+			testing.expect_value(tt, e, nil)
 		}
-
-		new_doc, res, cerr := hcl.commit_document(&ov, .Hcl, {}, alloc)
+	}, {}, alloc)
+	if ok {
 		defer tape.destroy_document(&new_doc)
 		defer edit.destroy_commit_result(&res)
-		testing.expect_value(t, cerr, nil)
 		testing.expect_value(t, hcl.validate(res.bytes, .Hcl, {}, alloc), nil)
 		want := "a = \"hi\\u0008\\u000c${join(\",\", [\"p\", \"q\"])}\"\nb = \"${{k = \"a\\nb\"}}\"\nc = \"quote \\\"here\\\" ${var.a} $${var.b}\"\n"
 		testing.expect_value(t, string(res.bytes), want)

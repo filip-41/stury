@@ -395,7 +395,7 @@ check_one_file :: proc(
 	explicit_spec := file_spec_is_explicit(o, p, alloc)
 	sp, fr := detect_file_spec(o, p, alloc)
 	e, _ := engine.entry_of_spec(sp)
-	if p == "-" && stdin_override == nil && e.id == .Json {
+	if p == "-" && stdin_override == nil && e.id == .Json && !(o.schema_table != "" && o.schema_file == "") {
 		is_pipe := !stdin_is_regular(alloc)
 		if fr == .Lines || fr == .Seq || (fr == .Single && is_pipe) {
 			return check_stream_stdin(o, sc, sp, e, fr, is_pipe, qw, osink, stderr_w, runner, lazy_pool, has_lazy_pool, bad_cnt, alloc, single_file, ci_rep, bl_filter, unrecorded_worst)
@@ -414,6 +414,25 @@ check_one_file :: proc(
 		sp, fr, _ = resolve_input_spec(o, p, src, alloc)
 		e, _ = engine.entry_of_spec(sp)
 	}
+	eff_o := o^
+	if o.schema_table != "" && o.schema_file == "" && sc == nil {
+		if e.family == .Sheet {
+			if eff_o.sheet_in.sheet != "" && eff_o.sheet_in.selector != .Table {
+				fmt.wprintln(stderr_w, "stury: --table cannot be combined with --sheet, --range, or --defined-name")
+				return EXIT_USAGE, false
+			}
+			if eff_o.sheet_in.all_sheets {
+				fmt.wprintln(stderr_w, "stury: --table and --all-sheets are mutually exclusive")
+				return EXIT_USAGE, false
+			}
+			eff_o.sheet_in.sheet = o.schema_table
+			eff_o.sheet_in.selector = .Table
+			eff_o.schema_table = ""
+		} else {
+			fmt.wprintln(stderr_w, "stury: --table requires --schema <file> with a SQL DDL schema")
+			return EXIT_USAGE, false
+		}
+	}
 
 	include_file := !single_file || o.walked || (o.each && !o.no_filename)
 	unbounded_ci := o.baseline_file != "" || o.update_baseline_file != ""
@@ -424,7 +443,7 @@ check_one_file :: proc(
 	if cur_runner == nil && o.threads != 1 && fr == .Lines && len(src) >= CHECK_PARALLEL_MIN_BYTES && can_parallel {
 		cur_runner = ensure_lazy_pool(nil, lazy_pool, has_lazy_pool, o, i64(len(src)) if single_file else 0)
 	}
-	ro := read_opts_of(o, sp, cur_runner, xml_transcoded = v.transcoded)
+	ro := read_opts_of(&eff_o, sp, cur_runner, xml_transcoded = v.transcoded)
 
 	file_lidx := tape.Line_Index{allocator = alloc}
 	defer tape.destroy_line_index(&file_lidx)
@@ -485,13 +504,13 @@ check_one_file :: proc(
 	return EXIT_OK, false
 }
 
+@(private)
 run_check :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io.Writer, runner: ^tape.Runner, alloc: runtime.Allocator, rctx: ^Run_Ctx = nil) -> int {
 	if o.check_filter != nil {
 		return run_check_filter(o, stdin_override, stdout_w, stderr_w, alloc, rctx)
 	}
 	fast_exit := rctx_fast_exit(rctx)
-	fb := [1]string{"-"}
-	paths := o.files[:] if (len(o.files) > 0 || o.walked || len(o.filter_files) > 0) else fb[:]
+	paths := input_paths_or_stdin(o, allow_empty = len(o.filter_files) > 0)
 
 	par_guard: Locked_Allocator
 	lalloc := locked_allocator_of(&par_guard, alloc)
@@ -500,17 +519,8 @@ run_check :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: 
 	sc_cache: Schema_Cache
 	schema_cache_init(&sc_cache, lalloc)
 	defer if !fast_exit { schema_cache_destroy(&sc_cache) }
-	if o.schema_table != "" && o.schema_file == "" &&
-	   !(o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0) {
-		fmt.wprintln(stderr_w, "stury: --table requires --schema <file> with a SQL DDL schema")
+	if !preflight_schema_cache(&sc_cache, o, paths, stdin_override, stderr_w, alloc) {
 		return EXIT_USAGE
-	}
-	if o.schema_file != "" {
-		pre_o := o^
-		pre_o.schema_as_array = schema_array_for_file(&pre_o, paths[0] if len(paths) > 0 else "-", alloc)
-		if _, ok := schema_cache_get(&sc_cache, &pre_o, o.schema_file, stderr_w, stdin_override); !ok {
-			return EXIT_USAGE
-		}
 	}
 
 	bl, bl_base_dir, bl_existed, bl_mode, bl_ok := baseline_load_opts(o, stderr_w, alloc)
@@ -552,9 +562,9 @@ run_check :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: 
 	has_lazy_pool := false
 	defer if has_lazy_pool && !fast_exit { host.pool_destroy(&lazy_pool) }
 
-	bguard: Locked_Allocator
-	balloc := locked_allocator_of(&bguard, alloc, o.budget.memory) if o.budget.memory > 0 else alloc
-	defer if o.budget.memory > 0 && !fast_exit { locked_allocator_destroy(&bguard) }
+	vb: Verb_Budget
+	balloc := verb_budget_init(&vb, alloc, o.budget.memory)
+	defer verb_budget_destroy(&vb, fast_exit)
 
 	use_ci := is_ci_report(o.report)
 	collect_ci := use_ci || (use_baseline && !basic_bl) || update_baseline
@@ -571,10 +581,10 @@ run_check :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: 
 	}
 
 	osink: Out_Stream
-	out_stream_init(&osink, stdout_w, o.unbuffered, false, rctx_wrote_ptr(rctx))
+	out_stream_init_stdout(&osink, stdout_w, o, rctx)
 	has_open_err, worst, unrecorded_worst := false, EXIT_OK, EXIT_OK
 	total_bad := i64(0)
-	has_rules := o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
+	has_rules := has_project_rules(o)
 
 	can_par_files := runner != nil && runner.threads > 0 && len(paths) >= 2 &&
 		!o.unbuffered && !o.explain_config && !qw.active && !basic_bl &&
@@ -596,53 +606,15 @@ run_check :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: 
 	}
 
 	if !handled_par {
-	for p, pidx in paths {
+	for raw_p, pidx in paths {
 		if ci_ptr != nil && ci_ptr.oom { break }
-		fp: File_Policy
-		file_o := o^
-		sc: ^schema.Compiled
-		if has_rules || o.explain_config {
-			fp = resolve_file_policy(o, p, alloc, track_rules = o.explain_config)
-			if o.explain_config {
-				explain_print_file_policy(stderr_w, p, &fp, for_fmt = false)
-			}
-			file_o = options_with_policy(o, &fp)
-			if e, eok := engine.entry_of_spec(fp.spec); eok {
-				if !check_xml_arrays_schema_binding(&file_o, fp.spec, p, stderr_w) {
-					file_policy_destroy(&fp)
-					return EXIT_USAGE
-				}
-				if file_o.quarantine != "" && file_o.schema_file != "" && e.tabular {
-					file_policy_destroy(&fp)
-					fmt.wprintln(stderr_w, "stury: --quarantine splits an input into records, and a CSV or TSV table is judged as one whole against a schema")
-					return EXIT_USAGE
-				}
-			}
-		} else if (o.quarantine != "" && o.schema_file != "") || (o.xml_arrays == .Schema && o.schema_file == "") {
-			sp, _ := detect_file_spec(o, p, alloc)
-			if !check_xml_arrays_schema_binding(o, sp, p, stderr_w) {
-				return EXIT_USAGE
-			}
-			if o.quarantine != "" && o.schema_file != "" {
-				if e, ok := engine.entry_of_spec(sp); ok && e.tabular {
-					fmt.wprintln(stderr_w, "stury: --quarantine splits an input into records, and a CSV or TSV table is judged as one whole against a schema")
-					return EXIT_USAGE
-				}
-			}
-		}
-		defer file_policy_destroy(&fp)
-		if schema_table_without_schema(&file_o, p, stderr_w) {
-			return EXIT_USAGE
-		}
-		if file_o.schema_file != "" {
-			file_o.schema_as_array = schema_array_for_file(&file_o, p, alloc)
-			sc_ok: bool
-			sc, sc_ok = schema_cache_get(&sc_cache, &file_o, file_o.schema_file, stderr_w, stdin_override)
-			if !sc_ok { return EXIT_USAGE }
-		}
+		p, fpc := file_policy_ctx_resolve(o, raw_p, alloc, o.explain_config, stderr_w, for_fmt = false)
+		defer file_policy_ctx_destroy(&fpc)
+		sc, sc_ok := check_prepare_file_schema(&fpc, o, p, &sc_cache, nil, false, true, stdin_override, stderr_w, alloc)
+		if !sc_ok { return EXIT_USAGE }
 
 		is_last := fast_exit && pidx == len(paths) - 1 && len(o.filter_files) == 0
-		code, oerr := check_one_file(&file_o, sc, p, stdin_override, &qw, &osink, stderr_w, runner, &lazy_pool, &has_lazy_pool, &total_bad, alloc, len(paths) == 1 && len(o.filter_files) == 0, is_last, ci_ptr, bf_ptr, &unrecorded_worst)
+		code, oerr := check_one_file(&fpc.opts, sc, p, stdin_override, &qw, &osink, stderr_w, runner, &lazy_pool, &has_lazy_pool, &total_bad, alloc, len(paths) == 1 && len(o.filter_files) == 0, is_last, ci_ptr, bf_ptr, &unrecorded_worst)
 		if oerr { has_open_err = true; continue }
 		if ci_ptr != nil {
 			_ = ci_report_add_target(ci_ptr, p, "<stdin>")

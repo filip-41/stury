@@ -33,6 +33,7 @@ follow_reset_stop :: proc() {
 }
 
 // True when a stop signal has been received for `--follow`.
+@(private)
 follow_is_stopped :: #force_inline proc() -> bool {
 	return sync.atomic_load(&follow_stop_flag) != 0
 }

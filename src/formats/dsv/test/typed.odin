@@ -59,90 +59,50 @@ tolerated_ill_formed_cell_outgrows_its_span :: proc(t: ^testing.T) {
 	testing.expect_value(t, rows[0].a, "�")
 }
 
+// Cells, empty/absent values, quoted numbers, and doubled quotes.
 @(test)
-cells_read_by_their_field :: proc(t: ^testing.T) {
+cells_empty_and_quoted_rules :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-	src := "id,small,name,ok,score,ratio,may,text,color\n-5,7,\"a,b\",true,1.5,2.25,3,x,Blue\n"
+
+	// 1. All scalar & enum field types, plus leading `+` refusal.
 	rows: []Cell_Row
-	testing.expect_value(t, read_rows(src, &rows), nil)
-	if !testing.expect_value(t, len(rows), 1) {
-		return
+	testing.expect_value(t, read_rows("id,small,name,ok,score,ratio,may,text,color\n-5,7,\"a,b\",true,1.5,2.25,3,x,Blue\n", &rows), nil)
+	if testing.expect_value(t, len(rows), 1) {
+		testing.expect_value(t, rows[0], Cell_Row{-5, 7, "a,b", true, 1.5, 2.25, 3, "x", .Blue})
 	}
-	r := rows[0]
-	testing.expect_value(t, r.id, -5)
-	testing.expect_value(t, r.small, 7)
-	testing.expect_value(t, r.name, "a,b")
-	testing.expect_value(t, r.ok, true)
-	testing.expect_value(t, r.score, 1.5)
-	testing.expect_value(t, r.ratio, 2.25)
-	testing.expect_value(t, r.may.?, 3)
-	testing.expect_value(t, r.text.?, "x")
-	testing.expect_value(t, r.color, Cell_Color.Blue)
-	// A number cell spells a JSON number, so a leading plus is no integer.
 	small: []Cell_Row
 	testkit.expect_typed_refusal(t, read_rows("small\n+7\n", &small), .Expected_Integer, 6)
-}
 
-@(test)
-an_unquoted_empty_cell_is_absent :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	defer free_all(context.temp_allocator)
-	rows: []Cell_Row
+	// 2. Unquoted empty cell is absent; quoted `""` is present and empty.
 	testing.expect_value(t, read_rows("id,name,may,text\n,,,\n,\"\",,\"\"\n", &rows), nil)
-	if !testing.expect_value(t, len(rows), 2) {
-		return
+	if testing.expect_value(t, len(rows), 2) {
+		testing.expect_value(t, rows[0].id, 0)
+		_, some0 := rows[0].text.?
+		testing.expect(t, !some0)
+		text1, present1 := rows[1].text.?
+		testing.expect(t, present1 && text1 == "")
+		_, some1 := rows[1].may.?
+		testing.expect(t, !some1)
 	}
-	testing.expect_value(t, rows[0].id, 0)
-	_, some := rows[0].text.?
-	testing.expect(t, !some)
-	// A quoted `""` is present and empty.
-	text, present := rows[1].text.?
-	testing.expect(t, present && text == "")
-	_, some = rows[1].may.?
-	testing.expect(t, !some)
-}
 
-@(test)
-an_absent_cell_keeps_the_destination :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	defer free_all(context.temp_allocator)
-	Row :: struct {
-		a: i64,
-		b: string,
+	// 3. Absent cells keep new-row defaults; quoted numbers and doubled quotes decode identically borrowed or copied.
+	Pair :: struct { a: i64, b: string }
+	pairs := make([]Pair, 2, context.temp_allocator)
+	pairs[0], pairs[1] = {7, "kept"}, {8, "kept"}
+	testing.expect_value(t, read_rows("a,b\n,x\n3,\n", &pairs), nil)
+	if testing.expect_value(t, len(pairs), 2) {
+		testing.expect_value(t, pairs[0], Pair{0, "x"})
+		testing.expect_value(t, pairs[1], Pair{3, ""})
 	}
-	rows := make([]Row, 2, context.temp_allocator)
-	rows[0], rows[1] = {7, "kept"}, {8, "kept"}
-	// The read replaces the list, so the destination a cell keeps is the one of the new row.
-	testing.expect_value(t, read_rows("a,b\n,x\n3,\n", &rows), nil)
-	if !testing.expect_value(t, len(rows), 2) {
-		return
+	testing.expect_value(t, read_rows("a,b\n\"12\",\"a\"\"b\"\"\"\n", &pairs), nil)
+	if testing.expect_value(t, len(pairs), 1) {
+		testing.expect_value(t, pairs[0], Pair{12, `a"b"`})
 	}
-	testing.expect_value(t, rows[0], Row{0, "x"})
-	testing.expect_value(t, rows[1], Row{3, ""})
-}
-
-@(test)
-a_quoted_number_reads_and_a_doubled_quote_is_one :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	defer free_all(context.temp_allocator)
-	Row :: struct {
-		n: i64,
-		s: string,
-	}
-	rows: []Row
-	testing.expect_value(t, read_rows("n,s\n\"12\",\"a\"\"b\"\"\"\n", &rows), nil)
-	if !testing.expect_value(t, len(rows), 1) {
-		return
-	}
-	testing.expect_value(t, rows[0].n, 12)
-	testing.expect_value(t, rows[0].s, `a"b"`)
-	// Borrowed or copied, the cell with a doubled quote reads the same.
-	copied: []Row
-	src := "n,s\n1,\"x\"\"y\"\n"
-	testing.expect_value(t, dsv.unmarshal(transmute([]u8)src, &copied, .Csv, allocator = context.temp_allocator), nil)
+	copied: []Pair
+	testing.expect_value(t, dsv.unmarshal(transmute([]u8)string("a,b\n1,\"x\"\"y\"\n"), &copied, .Csv, allocator = context.temp_allocator), nil)
 	if testing.expect_value(t, len(copied), 1) {
-		testing.expect_value(t, copied[0].s, `x"y`)
+		testing.expect_value(t, copied[0].b, `x"y`)
 	}
 }
 
@@ -282,14 +242,18 @@ refusals_name_the_row_and_the_field :: proc(t: ^testing.T) {
 	e := read_rows("a,b\n1,true\nx,true\n", &rows, {path = &path})
 	testkit.expect_typed_refusal(t, e, .Expected_Integer, 11)
 	testkit.expect_path(t, path[:], {1, "a"})
-	testkit.expect_typed_refusal(t, read_rows("a\n128\n", &rows), .Above_Maximum, 2)
-	testkit.expect_typed_refusal(t, read_rows("a\n-129\n", &rows), .Below_Minimum, 2)
-	testkit.expect_typed_refusal(t, read_rows("b\nTrue\n", &rows), .Expected_Bool, 2)
-	testkit.expect_typed_refusal(t, read_rows("c\n1e\n", &rows), .Expected_Number, 2)
-	testkit.expect_typed_refusal(t, read_rows("c\n1e400\n", &rows), .Above_Maximum, 2)
-	testkit.expect_typed_refusal(t, read_rows("c\nNaN\n", &rows), .Expected_Number, 2)
-	testkit.expect_typed_refusal(t, read_rows("c\nInfinity\n", &rows), .Expected_Number, 2)
-	testkit.expect_typed_refusal(t, read_rows("d\nPurple\n", &rows), .Not_A_Member, 2)
+	for c in ([?]struct { src: string, want: dsv.Typed_Refusal }{
+		{"a\n128\n", .Above_Maximum},
+		{"a\n-129\n", .Below_Minimum},
+		{"b\nTrue\n", .Expected_Bool},
+		{"c\n1e\n", .Expected_Number},
+		{"c\n1e400\n", .Above_Maximum},
+		{"c\nNaN\n", .Expected_Number},
+		{"c\nInfinity\n", .Expected_Number},
+		{"d\nPurple\n", .Not_A_Member},
+	}) {
+		testkit.expect_typed_refusal(t, read_rows(c.src, &rows), c.want, 2)
+	}
 	// A short row is the walk's fault, which the read gives as `validate` does.
 	e = read_rows("a,b\n1\n", &rows)
 	f, is_fault := e.(tape.Fault)
@@ -385,23 +349,15 @@ list_and_map_rows :: proc(t: ^testing.T) {
 the_specs_spell_their_cells :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-	Row :: struct {
-		a: string,
-		b: i64,
-	}
-	rows: []Row
-	testing.expect_value(t, read_rows("a\tb\nx\\ty\t1\n", &rows, spec = .Tsv), nil)
-	if testing.expect_value(t, len(rows), 1) {
-		testing.expect_value(t, rows[0].a, "x\ty")
-	}
-	testing.expect_value(t, read_rows("a,b\n\"x\",1\n", &rows, spec = .Plain), nil)
-	if testing.expect_value(t, len(rows), 1) {
-		testing.expect_value(t, rows[0].a, `"x"`)
-	}
-	// A delimiter of the options takes the place of the spec's.
-	testing.expect_value(t, read_rows("a;b\nx;2\n", &rows, opts = {format = dsv.Dsv_Options{delimiter = ';'}}), nil)
-	if testing.expect_value(t, len(rows), 1) {
-		testing.expect_value(t, rows[0], Row{"x", 2})
+	Row :: struct { a: string, b: i64 }
+	for c in ([?]struct { src: string, spec: dsv.Spec, opts: dsv.Options, want: Row }{
+		{"a\tb\nx\\ty\t1\n", .Tsv, {}, {"x\ty", 1}},
+		{"a,b\n\"x\",1\n", .Plain, {}, {`"x"`, 1}},
+		{"a;b\nx;2\n", .Csv, {format = dsv.Dsv_Options{delimiter = ';'}}, {"x", 2}},
+	}) {
+		rows: []Row
+		testing.expect_value(t, read_rows(c.src, &rows, opts = c.opts, spec = c.spec), nil)
+		testing.expect(t, len(rows) == 1 && rows[0] == c.want)
 	}
 }
 

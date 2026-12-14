@@ -129,34 +129,14 @@ decoded_bytes_that_are_not_text_count_as_jq_counts_them :: proc(t: ^testing.T) {
 	}
 }
 
-// Fails the allocation numbered `fail_at` and no other.
-@(private)
-Stingy :: struct {
-	inner:  mem.Allocator,
-	fail_at: int,
-	count:   int,
-}
-
-@(private)
-stingy_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
-	a := (^Stingy)(data)
-	if mode == .Alloc || mode == .Alloc_Non_Zeroed || mode == .Resize || mode == .Resize_Non_Zeroed {
-		a.count += 1
-		if a.count == a.fail_at {
-			return nil, .Out_Of_Memory
-		}
-	}
-	return a.inner.procedure(a.inner.data, mode, size, alignment, old, old_size, loc)
-}
-
 @(test)
 text_of_decoded_bytes_is_whole_or_a_memory_error :: proc(t: ^testing.T) {
 	util.deadline(t)
-	for fail_at in 1 ..< 8 {
+	for fail_at in 0 ..< 7 {
 		x: Test_Heap
 		heap_start(&x)
-		stingy := Stingy{inner = mem.tracking_allocator(&x.track), fail_at = fail_at}
-		query.heap_init(&x.h, mem.Allocator{stingy_proc, &stingy})
+		f := util.Failing{backing = mem.tracking_allocator(&x.track), fail_at = fail_at}
+		query.heap_init(&x.h, util.failing_allocator(&f))
 		v, fault, s := query.decode_base(&x.h, "oKCgoKCgoKCgoKCgoKCg", .Base64)
 		if s == .Ok {
 			testing.expect_value(t, fault, query.Decode_Fault.None)
@@ -186,12 +166,12 @@ repeating_an_empty_text_returns_at_once :: proc(t: ^testing.T) {
 @(test)
 writing_json_gives_back_what_it_held_when_the_output_fails :: proc(t: ^testing.T) {
 	util.deadline(t)
-	for fail_at in 1 ..< 30 {
+	for fail_at in 0 ..< 29 {
 		x: Test_Heap
 		heap_start(&x)
 		root := read_text(t, &x.h, `{"a":[1,{"b":"x"}],"c":"y"}`)
-		stingy := Stingy{inner = context.allocator, fail_at = fail_at}
-		out := make([dynamic]u8, mem.Allocator{stingy_proc, &stingy})
+		f := util.Failing{backing = context.allocator, fail_at = fail_at}
+		out := make([dynamic]u8, util.failing_allocator(&f))
 		s := query.write_json(&x.h, &out, root, {indent = 2})
 		if s != .Ok {
 			query.clear_error(&x.h)

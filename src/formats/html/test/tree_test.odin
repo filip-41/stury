@@ -418,10 +418,8 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 		testing.expect(t, ok_err == nil)
 		html.internal_tree_destroy(&tree)
 
-		refuse :: proc(_: rawptr, mode: runtime.Allocator_Mode, _, _: int, _: rawptr, _: int, _: runtime.Source_Code_Location) -> ([]byte, runtime.Allocator_Error) {
-			return nil, .Out_Of_Memory if mode == .Alloc || mode == .Alloc_Non_Zeroed || mode == .Resize || mode == .Resize_Non_Zeroed else nil
-		}
-		_, oom_err := html.internal_build(transmute([]u8)src, allocator = runtime.Allocator{procedure = refuse})
+		fail_all := testkit.Failing{backing = context.allocator, fail_at = 0, sticky = true}
+		_, oom_err := html.internal_build(transmute([]u8)src, allocator = testkit.failing_allocator(&fail_all))
 		testing.expect_value(t, oom_err, html.Error(runtime.Allocator_Error.Out_Of_Memory))
 
 		// Depth = 1 after `<meta>` / `<head>` must report `Exceeded{.Depth}` cleanly without stack underflow or UB.

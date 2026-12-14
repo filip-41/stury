@@ -200,7 +200,7 @@ token_tape_fact :: proc(t: ^Token_Tape, kind: tape.Fact_Kind, text: string) -> E
 			return tape.Bad_Option{"fact"}
 		}
 		f.value_at, f.marks = tape.tag_number_marks(num)
-	case .Comment, .Comment_Inline, .Comment_Foot, .Tag, .Anchor, .Alias, .Instruction, .Instruction_Foot, .Doctype, .Directive, .Formula, .Merge:
+	case .Comment, .Comment_Inline, .Comment_Foot, .Tag, .Anchor, .Alias, .Instruction, .Instruction_Foot, .Doctype, .Directive, .Formula, .Merge, .Link:
 	}
 	if len(text) > 0 {
 		if cap(t.texts) - texts_len < len(text) {

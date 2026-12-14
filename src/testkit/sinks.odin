@@ -49,6 +49,15 @@ eof_sink :: proc() -> io.Writer {
 	}
 }
 
+// A sink that discards every write and succeeds.
+nop_sink :: proc() -> io.Writer {
+	return {
+		procedure = proc(data: rawptr, mode: io.Stream_Mode, p: []u8, offset: i64, whence: io.Seek_From) -> (i64, io.Error) {
+			return i64(len(p)), .None
+		},
+	}
+}
+
 // Allocator wrapper that returns a short block (64 bytes, `< write.ROOM_MAX`) after `fail_after` resizes so
 // `write.room` drops `out.buf` to `nil` and returns `nil`, exercising NULL-safe OOM bailout paths.
 Short_Resize_Alloc :: struct {

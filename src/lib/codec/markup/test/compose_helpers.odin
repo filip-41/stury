@@ -2,7 +2,6 @@ package markup_test
 
 import "base:runtime"
 import "core:slice"
-import "core:testing"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/codec/markup"
@@ -21,27 +20,7 @@ MOCK_RULES := tape.Rules {
 	},
 }
 
-docs_semantically_equal :: proc(t: ^testing.T, a, b: ^tape.Document, label: string) {
-	testing.expectf(t, len(a.nodes) == len(b.nodes), "%s: node count mismatch: spliced=%d fresh=%d", label, len(a.nodes), len(b.nodes))
-	if len(a.nodes) != len(b.nodes) {
-		return
-	}
-	for i in 0 ..< len(a.nodes) {
-		na, nb := a.nodes[i], b.nodes[i]
-		testing.expectf(t, na.kind == nb.kind && na.role == nb.role && na.lo == nb.lo && na.n == nb.n && na.spelling == nb.spelling,
-			"%s: node[%d] mismatch: spliced=%v fresh=%v", label, i, na, nb)
-	}
-	testing.expectf(t, len(a.facts) == len(b.facts), "%s: fact count mismatch: spliced=%d fresh=%d", label, len(a.facts), len(b.facts))
-	for i in 0 ..< min(len(a.facts), len(b.facts)) {
-		fa, fb := a.facts[i], b.facts[i]
-		testing.expectf(t, fa == fb, "%s: fact[%d] mismatch: spliced=%v fresh=%v", label, i, fa, fb)
-	}
-	testing.expectf(t, len(a.counts) == len(b.counts), "%s: count len mismatch: spliced=%d fresh=%d", label, len(a.counts), len(b.counts))
-	for i in 0 ..< min(len(a.counts), len(b.counts)) {
-		testing.expectf(t, a.counts[i] == b.counts[i], "%s: count[%d] mismatch: spliced=%v fresh=%v", label, i, a.counts[i], b.counts[i])
-	}
-	testing.expectf(t, a.root_close == b.root_close, "%s: root_close mismatch: spliced=%d fresh=%d", label, a.root_close, b.root_close)
-}
+docs_semantically_equal :: mt.docs_semantically_equal
 
 mm_is_name :: proc "contextless" (name: []u8) -> bool {
 	if len(name) == 0 {

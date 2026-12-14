@@ -211,101 +211,46 @@ tabular_write_round_trip_and_token_writer_keys :: proc(t: ^testing.T) {
 
 	// Synthetic `Tabular_Ext` documents: headered rows (strings + inferred numbers/bools), ragged rows (extra & short),
 	// and duplicate headers under `.All`, `.First`, `.Last`.
-	make_tabular_doc :: proc(
-		src: []u8,
-		keys: []tape.Node,
-		nodes: []tape.Node,
-		width: u32,
-		unique_keys: b32,
-		dups: tape.Duplicates,
-	) -> tape.Document {
+	Cell :: struct { kind: tape.Kind, text: string }
+	make_tabular_doc :: proc(headers: []string, rows: [][]Cell, width: u32, unique_keys: b32, dups: tape.Duplicates) -> tape.Document {
+		src := make([dynamic]u8, context.temp_allocator)
+		nodes := make([dynamic]tape.Node, context.temp_allocator)
+		append(&nodes, tape.Node{kind = .Array, role = .Value, spelling = u16(len(rows))})
+		for row in rows {
+			r_idx := len(nodes)
+			append(&nodes, tape.Node{lo = u64(len(src)), kind = .Object, role = .Value, spelling = u16(len(row))})
+			for c in row {
+				lo := u64(len(src))
+				append(&src, c.text)
+				append(&nodes, tape.Node{lo = lo, n = u32(len(c.text)), kind = c.kind, role = .Value})
+			}
+			nodes[r_idx].n = u32(len(nodes) - r_idx)
+		}
+		nodes[0].n = u32(len(nodes))
+		keys := make([]tape.Node, len(headers), context.temp_allocator)
+		for h, i in headers {
+			lo := u64(len(src))
+			append(&src, h)
+			keys[i] = {lo = lo, n = u32(len(h)), kind = .String, role = .Key}
+		}
 		tables := make([]tape.Table, 1, context.temp_allocator)
-		tables[0] = {
-			node        = tape.ROOT,
-			keys_lo     = 0,
-			keys_n      = u32(len(keys)),
-			first_row   = 1,
-			width       = width,
-			unique_keys = unique_keys,
-		}
+		tables[0] = {node = tape.ROOT, keys_n = u32(len(keys)), first_row = 1, width = width, unique_keys = unique_keys}
 		ext := new(tape.Doc_Ext, context.temp_allocator)
-		ext.format = tape.Tabular_Ext {
-			tables = tables,
-			keys   = keys,
-			dups   = dups,
-		}
-		return {
-			src        = src,
-			nodes      = nodes,
-			ext        = ext,
-			format     = &SYNTH_FORMAT,
-			root_close = u64(len(src)),
-		}
+		ext.format = tape.Tabular_Ext{tables = tables, keys = keys, dups = dups}
+		return {src = src[:], nodes = nodes[:], ext = ext, format = &SYNTH_FORMAT, root_close = u64(len(src))}
 	}
 
-	// Case 0: Regular 2x2 table (`a,b` -> `"1","2"` and `"hello","world"`).
-	s0 := transmute([]u8)string("ab12helloworld")
-	k0 := [2]tape.Node{{lo = 0, n = 1, kind = .String, role = .Key}, {lo = 1, n = 1, kind = .String, role = .Key}}
-	n0 := [7]tape.Node{
-		{lo = 0, n = 7, kind = .Array, role = .Value, spelling = 2},
-		{lo = 2, n = 3, kind = .Object, role = .Value, spelling = 2},
-		{lo = 2, n = 1, kind = .String, role = .Value},
-		{lo = 3, n = 1, kind = .String, role = .Value},
-		{lo = 4, n = 3, kind = .Object, role = .Value, spelling = 2},
-		{lo = 4, n = 5, kind = .String, role = .Value},
-		{lo = 9, n = 5, kind = .String, role = .Value},
-	}
-
-	// Case 1: Inferred scalars (`x,y` -> `10,true` and `20,false`).
-	s1 := transmute([]u8)string("xy10true20false")
-	k1 := [2]tape.Node{{lo = 0, n = 1, kind = .String, role = .Key}, {lo = 1, n = 1, kind = .String, role = .Key}}
-	n1 := [7]tape.Node{
-		{lo = 0, n = 7, kind = .Array, role = .Value, spelling = 2},
-		{lo = 2, n = 3, kind = .Object, role = .Value, spelling = 2},
-		{lo = 2, n = 2, kind = .Number, role = .Value},
-		{lo = 4, n = 4, kind = .True, role = .Value},
-		{lo = 8, n = 3, kind = .Object, role = .Value, spelling = 2},
-		{lo = 8, n = 2, kind = .Number, role = .Value},
-		{lo = 10, n = 5, kind = .False, role = .Value},
-	}
-
-	// Case 2: Ragged rows (`a,b` -> 4 cells row + 1 cell row).
-	s2 := transmute([]u8)string("ab12extra1extra23")
-	k2 := [2]tape.Node{{lo = 0, n = 1, kind = .String, role = .Key}, {lo = 1, n = 1, kind = .String, role = .Key}}
-	n2 := [8]tape.Node{
-		{lo = 0, n = 8, kind = .Array, role = .Value, spelling = 2},
-		{lo = 2, n = 5, kind = .Object, role = .Value, spelling = 4},
-		{lo = 2, n = 1, kind = .String, role = .Value},
-		{lo = 3, n = 1, kind = .String, role = .Value},
-		{lo = 4, n = 6, kind = .String, role = .Value},
-		{lo = 10, n = 6, kind = .String, role = .Value},
-		{lo = 16, n = 2, kind = .Object, role = .Value, spelling = 1},
-		{lo = 16, n = 1, kind = .String, role = .Value},
-	}
-
-	// Cases 3..5: Duplicate header `a,a` under `.All`, `.First`, `.Last`.
-	s3 := transmute([]u8)string("aa1234")
-	k3 := [2]tape.Node{{lo = 0, n = 1, kind = .String, role = .Key}, {lo = 1, n = 1, kind = .String, role = .Key}}
-	n3 := [7]tape.Node{
-		{lo = 0, n = 7, kind = .Array, role = .Value, spelling = 2},
-		{lo = 2, n = 3, kind = .Object, role = .Value, spelling = 2},
-		{lo = 2, n = 1, kind = .String, role = .Value},
-		{lo = 3, n = 1, kind = .String, role = .Value},
-		{lo = 4, n = 3, kind = .Object, role = .Value, spelling = 2},
-		{lo = 4, n = 1, kind = .String, role = .Value},
-		{lo = 5, n = 1, kind = .String, role = .Value},
-	}
-
-	docs := [?]struct {
-		doc:  tape.Document,
-		dups: tape.Duplicates,
-	}{
-		{make_tabular_doc(s0, k0[:], n0[:], 2, true, .Last), .Last},
-		{make_tabular_doc(s1, k1[:], n1[:], 2, true, .Last), .Last},
-		{make_tabular_doc(s2, k2[:], n2[:], 0, true, .Last), .Last},
-		{make_tabular_doc(s3, k3[:], n3[:], 2, false, .All), .All},
-		{make_tabular_doc(s3, k3[:], n3[:], 2, false, .First), .First},
-		{make_tabular_doc(s3, k3[:], n3[:], 2, false, .Last), .Last},
+	r_str := [?][]Cell{{{.String, "1"}, {.String, "2"}}, {{.String, "hello"}, {.String, "world"}}}
+	r_inf := [?][]Cell{{{.Number, "10"}, {.True, "true"}}, {{.Number, "20"}, {.False, "false"}}}
+	r_rag := [?][]Cell{{{.String, "1"}, {.String, "2"}, {.String, "extra1"}, {.String, "extra2"}}, {{.String, "3"}}}
+	r_dup := [?][]Cell{{{.String, "1"}, {.String, "2"}}, {{.String, "3"}, {.String, "4"}}}
+	docs := [?]struct { doc: tape.Document, dups: tape.Duplicates }{
+		{make_tabular_doc({"a", "b"}, r_str[:], 2, true, .Last), .Last},
+		{make_tabular_doc({"x", "y"}, r_inf[:], 2, true, .Last), .Last},
+		{make_tabular_doc({"a", "b"}, r_rag[:], 0, true, .Last), .Last},
+		{make_tabular_doc({"a", "a"}, r_dup[:], 2, false, .All), .All},
+		{make_tabular_doc({"a", "a"}, r_dup[:], 2, false, .First), .First},
+		{make_tabular_doc({"a", "a"}, r_dup[:], 2, false, .Last), .Last},
 	}
 	for &tc, k in docs {
 		for sort_keys in ([?]bool{false, true}) {

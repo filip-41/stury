@@ -27,52 +27,6 @@ should_emit_tty_field_hint :: proc "contextless" (o: ^Options) -> bool {
 }
 
 @(private = "file")
-tty_hint_ascii_lower :: #force_inline proc "contextless" (c: u8) -> u8 {
-	return c + ('a' - 'A') if (c >= 'A' && c <= 'Z') else c
-}
-
-// Computes Damerau-Levenshtein edit distance (transpositions cost 1), returning 3 if > 2.
-@(private)
-tty_hint_edit_dist :: proc "contextless" (a, b: string, fold_case: bool) -> int {
-	na, nb := len(a), len(b)
-	if na == 0 || nb == 0 || na > TTY_HINT_MAX_KEY_LEN || nb > TTY_HINT_MAX_KEY_LEN {
-		return 3
-	}
-	if abs(na - nb) > 2 {
-		return 3
-	}
-	row0: [TTY_HINT_MAX_KEY_LEN + 1]int
-	row1: [TTY_HINT_MAX_KEY_LEN + 1]int
-	row2: [TTY_HINT_MAX_KEY_LEN + 1]int
-	prev2, prev1, curr := row0[:], row1[:], row2[:]
-	for j in 0 ..= nb { prev1[j] = j }
-	for i in 1 ..= na {
-		curr[0] = i
-		ca := tty_hint_ascii_lower(a[i - 1]) if fold_case else a[i - 1]
-		ca_prev := (tty_hint_ascii_lower(a[i - 2]) if fold_case else a[i - 2]) if i > 1 else 0
-		row_min := curr[0]
-		for j in 1 ..= nb {
-			cb := tty_hint_ascii_lower(b[j - 1]) if fold_case else b[j - 1]
-			cost := 0 if ca == cb else 1
-			d := min(prev1[j] + 1, curr[j - 1] + 1, prev1[j - 1] + cost)
-			if i > 1 && j > 1 {
-				cb_prev := tty_hint_ascii_lower(b[j - 2]) if fold_case else b[j - 2]
-				if ca == cb_prev && ca_prev == cb {
-					d = min(d, prev2[j - 2] + 1)
-				}
-			}
-			curr[j] = d
-			if d < row_min { row_min = d }
-		}
-		if row_min > 2 {
-			return 3
-		}
-		prev2, prev1, curr = prev1, curr, prev2
-	}
-	return prev1[nb]
-}
-
-@(private = "file")
 tty_hint_append_step :: proc(sb: ^strings.Builder, step: tape.Step) {
 	switch s in step {
 	case tape.Name:
@@ -150,9 +104,9 @@ tty_hint_closest_key :: proc(r: tape.Reader, obj: tape.Node_Index, wanted: strin
 		cand, kowned, kst := tape.decode_text(r.doc, tok, key_buf[:], alloc)
 		defer if kowned != nil { delete(kowned, alloc) }
 		if kst != .Ok || len(cand) == 0 || len(cand) > TTY_HINT_MAX_KEY_LEN || cand == wanted { continue }
-		ci := tty_hint_edit_dist(wanted, cand, fold_case = true)
+		ci := engine.damerau_levenshtein(wanted, cand, fold_case = true)
 		if ci > max_dist { continue }
-		cs := tty_hint_edit_dist(wanted, cand, fold_case = false)
+		cs := engine.damerau_levenshtein(wanted, cand, fold_case = false)
 		if best_len == 0 || ci < best_ci || (ci == best_ci && (cs < best_cs || (cs == best_cs && cand < string(best_buf[:best_len])))) {
 			copy(best_buf[:], cand)
 			best_len = len(cand)

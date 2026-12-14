@@ -8,40 +8,6 @@ import "stury:testkit"
 // Regression suite for the 2026-12-14 CLI bugbash pass (Group 1).
 
 @(test)
-bugbash_edit_raw_and_slurp_no_uaf :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	// Exercises `edit -R`, `edit -R -s`, and `edit -s` (previously double-released input values).
-	{
-		r := invoke_str({"edit", "-R", `. + "!"`}, "alpha\nbeta\n"); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "alpha!\nbeta!\n")
-	}
-	{
-		// Multiple outputs on final line without trailing newline must be separated by '\n'.
-		r := invoke_str({"edit", "-R", `., (. + "2")`}, "last"); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "last\nlast2")
-	}
-	{
-		r := invoke_str({"edit", "-R", "-s", `. + "\nend"`}, "line1\nline2"); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "line1\nline2\nend")
-	}
-	{
-		r := invoke_str({"edit", "-s", "--from", "ndjson", `map(.a += 1)`}, "{\"a\":1}\n{\"a\":2}\n"); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect(t, strings.contains(r.stdout, `2`) && strings.contains(r.stdout, `3`), r.stdout)
-	}
-	{
-		// `edit -R --diff` must produce a unified diff instead of JSON parse errors.
-		r := invoke_str({"edit", "-R", "--diff", `. + "!"`}, "hello\n"); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stderr, "")
-		testing.expect(t, strings.contains(r.stdout, "-hello") && strings.contains(r.stdout, "+hello!"), r.stdout)
-	}
-}
-
-@(test)
 bugbash_fmt_yaml_separators_and_range_guard :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)

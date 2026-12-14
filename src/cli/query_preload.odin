@@ -124,6 +124,53 @@ preload_shared_pos :: proc(sh: ^Shared_Query_State, o: ^Options, alloc: runtime.
 	return ""
 }
 
+// Loads one named auxiliary source (from `--with` or SQL URI) into an `Input_View` + `engine.Aux_Source`.
+@(private)
+load_one_aux_source :: proc(
+	o: ^Options,
+	name, raw_path: string,
+	has_fmt: bool,
+	fmt_spec: engine.Spec,
+	fmt_framing: engine.Framing,
+	stdin_override: Maybe([]u8),
+	allow_mmap: bool,
+	stderr_w: io.Writer,
+	read_alloc, alloc: runtime.Allocator,
+) -> (v: Input_View, aux: engine.Aux_Source, exit_code: int) {
+	sp := fmt_spec if has_fmt else engine.spec_of_id(.Json)
+	fr := fmt_framing if has_fmt else engine.Framing.Single
+	explicit_aux := has_fmt
+	open_path, frag, has_frag := split_sheet_fragment_for_spec(raw_path, has_fmt, sp)
+	if !explicit_aux {
+		if dsp, ffr, ok := detect_path_format(open_path); ok {
+			sp, fr = dsp, ffr
+			explicit_aux = true
+		} else if open_path == "-" && o.has_from {
+			sp = o.from_spec
+			explicit_aux = true
+			if fe_in, ok_in := engine.entry_of_spec(sp); ok_in && (fe_in.tabular || .Columnar_Buffered_Write in fe_in.caps) {
+				fr = fe_in.default_framing
+			}
+		}
+	}
+	sp = promote_yaml_spec(o, sp)
+	w_entry, _ := engine.entry_of_spec(sp)
+	rok: bool
+	v, rok = read_input_view(open_path, stdin_override, stderr_w, read_alloc, allow_mmap = allow_mmap, max_memory = o.budget.memory, allow_compressed = true, is_binary = entry_skips_magic_decomp(w_entry), opts = o, spec_hint = sp if explicit_aux else nil)
+	if !rok {
+		return {}, {}, EXIT_RUNTIME if v.data_err else EXIT_USAGE
+	}
+	if !explicit_aux {
+		sp, fr, _ = resolve_input_spec(o, open_path, v.data, alloc)
+	}
+	// Never leak the main input's global `--sheet`/`--range`/`--table`/`--all-sheets`/`--header-row`
+	// into aux sources; per-source `path#Sheet` fragments select only that aux source's sheet/range.
+	aux_o := o^
+	aux_o.sheet_in = sheet_opts_from_fragment(frag) if has_frag else {}
+	aux = {name = name, src = v.data, spec = sp, opts = read_opts_of(&aux_o, sp, nil, xml_transcoded = v.transcoded), framing = fr}
+	return v, aux, EXIT_OK
+}
+
 @(private)
 load_shared_aux :: proc(
 	sh: ^Shared_Query_State,
@@ -197,38 +244,18 @@ load_shared_aux :: proc(
 			}
 			stdin_used = true
 		}
-		sp, fr := engine.spec_of_id(.Json), engine.Framing.Single
-		explicit_aux := false
-		if it.has_fmt {
-			sp, fr = it.spec, it.framing
-			explicit_aux = true
-		} else if dsp, ffr, ok := detect_path_format(it.path); ok {
-			sp, fr = dsp, ffr
-			explicit_aux = true
-		} else if it.path == "-" && o.has_from {
-			sp = o.from_spec
-			explicit_aux = true
-			if fe_in, ok_in := engine.entry_of_spec(sp); ok_in && (fe_in.tabular || .Columnar_Buffered_Write in fe_in.caps) {
-				fr = fe_in.default_framing
-			}
-		}
-		sp = promote_yaml_spec(o, sp)
-		w_entry, _ := engine.entry_of_spec(sp)
-		v, rok := read_input_view(it.path, stdin_override, stderr_w, alloc, allow_mmap = true, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(w_entry), opts = o, spec_hint = sp if explicit_aux else nil)
-		if !rok {
+		v, aux_src, acode := load_one_aux_source(o, it.name, it.path, it.has_fmt, it.spec, it.framing, stdin_override, true, stderr_w, alloc, alloc)
+		if acode != EXIT_OK {
 			for k in 0 ..< i { input_view_release(&views[k]) }
 			delete(views, alloc)
-			return EXIT_RUNTIME if v.data_err else EXIT_USAGE
-		}
-		if !explicit_aux {
-			sp, fr, _ = resolve_input_spec(o, it.path, v.data, alloc)
+			return acode
 		}
 		views[i] = v
 		aux_named, has_named := query.aux_named_for(plan, it.name)
 		if !(has_named && aux_named.has_max_records) {
 			total_uncapped_bytes += len(v.data)
 		}
-		aux_list[i] = {name = it.name, src = v.data, spec = sp, opts = read_opts_of(o, sp, nil, xml_transcoded = v.transcoded), framing = fr}
+		aux_list[i] = aux_src
 	}
 	if o.threads != 1 && total_uncapped_bytes >= parallel_min_bytes {
 		aux_runner := base_runner

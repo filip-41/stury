@@ -75,10 +75,9 @@ check_lines_parallel :: proc(
 	defer if !skip_release { locked_allocator_destroy(&guard) }
 	// When `ci_rep != nil && o.budget.memory > 0`, `ci_rep.alloc` is already the caller's thread-safe
 	// budgeted allocator; reuse it so parallel chunks share one `--max-memory` cap instead of 2x.
-	own_bguard := o.budget.memory > 0 && ci_rep == nil
-	bguard: Locked_Allocator
-	balloc := ci_rep.alloc if (ci_rep != nil && o.budget.memory > 0) else (locked_allocator_of(&bguard, alloc, o.budget.memory) if own_bguard else lalloc)
-	defer if own_bguard && !skip_release { locked_allocator_destroy(&bguard) }
+	vb: Verb_Budget
+	balloc := ci_rep.alloc if (ci_rep != nil && o.budget.memory > 0) else (verb_budget_init(&vb, alloc, o.budget.memory) if o.budget.memory > 0 else lalloc)
+	defer verb_budget_destroy(&vb, skip_release)
 
 	max_slots := min(CHECK_MAX_CHUNKS, max(wave.first_nc, (runner.threads + 1) * 4))
 	wave.max_chunks = max_slots
@@ -325,18 +324,70 @@ bl_filter_tape_error :: proc(
 	return EXIT_RUNTIME
 }
 
+@(private)
+check_prepare_file_schema :: proc(
+	fpc: ^File_Policy_Ctx,
+	base_o: ^Options,
+	path: string,
+	sc_cache: ^Schema_Cache,
+	base_sc: ^schema.Compiled,
+	schema_shape_dep: bool,
+	require_explicit_for_table: bool,
+	stdin_override: Maybe([]u8),
+	err_w: io.Writer,
+	alloc: runtime.Allocator,
+) -> (sc: ^schema.Compiled, ok: bool) {
+	file_o := &fpc.opts
+	sc = base_sc
+	if fpc.applied {
+		if e, eok := engine.entry_of_spec(fpc.fp.spec); eok {
+			if !check_xml_arrays_schema_binding(file_o, fpc.fp.spec, path, err_w) { return nil, false }
+			if file_o.quarantine != "" && file_o.schema_file != "" && e.tabular {
+				fmt.wprintln(err_w, "stury: --quarantine splits an input into records, and a CSV or TSV table is judged as one whole against a schema")
+				return nil, false
+			}
+		}
+		sc = nil
+	} else if (base_o.quarantine != "" && base_o.schema_file != "") || (file_o.xml_arrays == .Schema && file_o.schema_file == "") {
+		sp, _ := detect_file_spec(file_o, path, alloc)
+		if !check_xml_arrays_schema_binding(file_o, sp, path, err_w) { return nil, false }
+		if base_o.quarantine != "" && base_o.schema_file != "" {
+			if e, eok := engine.entry_of_spec(sp); eok && e.tabular {
+				fmt.wprintln(err_w, "stury: --quarantine splits an input into records, and a CSV or TSV table is judged as one whole against a schema")
+				return nil, false
+			}
+		}
+	}
+	if (!require_explicit_for_table || file_spec_is_explicit(file_o, path, alloc)) &&
+	   (fpc.applied || require_explicit_for_table) &&
+	   schema_table_without_schema(file_o, path, err_w) {
+		return nil, false
+	}
+	if file_o.schema_file != "" && (sc == nil || schema_shape_dep) {
+		file_o.schema_as_array = schema_array_for_file(file_o, path, alloc)
+		sc, ok = schema_cache_get(sc_cache, file_o, file_o.schema_file, err_w, stdin_override)
+		return
+	}
+	return sc, true
+}
+
 @(private = "file")
 Check_File_Slot :: struct {
-	bufs:             Par_File_Buffers,
-	file_o:           Options,
-	fp:               File_Policy,
-	has_fp:           bool,
+	using base:       Par_File_Slot,
 	sc:               ^schema.Compiled,
-	path:             string,
-	code:             int,
-	open_err:         bool,
 	bad_cnt:          i64,
 	unrecorded_worst: int,
+}
+
+@(private = "file")
+Check_Wave_Ctx :: struct {
+	o:                ^Options,
+	sc_cache:         ^Schema_Cache,
+	stdin_override:   Maybe([]u8),
+	base_sc:          ^schema.Compiled,
+	schema_shape_dep: bool,
+	unrecorded_worst: int,
+	total_bad:        i64,
 }
 
 @(private)
@@ -354,21 +405,7 @@ check_files_parallel :: proc(
 	has_rules: bool,
 	fast_exit: bool,
 ) -> (fatal_code: int, has_open_err: bool, worst, unrecorded_worst: int, total_bad: i64, handled, fatal_ret: bool) {
-	wave_cap := min(len(paths), (runner.threads + 1) * 4)
-	if wave_cap < 2 { return EXIT_OK, false, EXIT_OK, EXIT_OK, 0, false, false }
-
-	slots, serr := make([]Check_File_Slot, wave_cap, lalloc)
-	if serr != nil { return EXIT_OK, false, EXIT_OK, EXIT_OK, 0, false, false }
-	for &s in slots {
-		par_file_buffers_init(&s.bufs, lalloc, ci_ptr, "stury check", report_base_dir)
-	}
-	defer if !fast_exit {
-		for &s in slots {
-			if s.has_fp { file_policy_destroy(&s.fp) }
-			par_file_buffers_destroy(&s.bufs)
-		}
-		delete(slots, lalloc)
-	}
+	if par_file_wave_cap(len(paths), runner) < 2 { return EXIT_OK, false, EXIT_OK, EXIT_OK, 0, false, false }
 
 	schema_shape_dep := !has_rules && o.schema_file != "" && (is_ddl_schema_path(o.schema_file) || o.schema_file == "-" || o.schema_table != "")
 	base_sc: ^schema.Compiled
@@ -378,145 +415,46 @@ check_files_parallel :: proc(
 		if !sc_ok { return EXIT_USAGE, false, EXIT_OK, EXIT_OK, 0, true, true }
 	}
 
-	Check_Files_Job :: struct {
-		slots:          []Check_File_Slot,
-		stdin_override: Maybe([]u8),
-		lalloc:         runtime.Allocator,
-		use_ci:         bool,
+	w := Par_Wave_State{
+		osink = osink, stderr_w = stderr_w, alloc = alloc, lalloc = lalloc,
+		ci_ptr = ci_ptr, ci_suite = "stury check", report_base_dir = report_base_dir,
+		skip_cleanup = fast_exit, stop_on_usage = true,
+	}
+	wctx := Check_Wave_Ctx{
+		o = o, sc_cache = sc_cache, stdin_override = stdin_override,
+		base_sc = base_sc, schema_shape_dep = schema_shape_dep,
+	}
+	ops := Par_File_Wave_Ops(Check_File_Slot, Check_Wave_Ctx){
+		prepare_slot = proc(w: ^Par_Wave_State, c: ^Check_Wave_Ctx, s: ^Check_File_Slot, raw_path: string, _: int, usage_w: io.Writer) -> bool {
+			s.bad_cnt, s.unrecorded_worst = 0, EXIT_OK
+			s.path, s.fpc = file_policy_ctx_resolve(c.o, raw_path, w.alloc)
+			sc_ok: bool
+			s.sc, sc_ok = check_prepare_file_schema(&s.fpc, c.o, s.path, c.sc_cache, c.base_sc, c.schema_shape_dep, false, c.stdin_override, usage_w, w.alloc)
+			if !sc_ok { return false }
+			s.fpc.opts.threads = 1
+			return true
+		},
+		run_slot = proc(w: ^Par_Wave_State, c: ^Check_Wave_Ctx, s: ^Check_File_Slot) {
+			slot_osink: Out_Stream
+			out_stream_init(&slot_osink, bytes.buffer_to_stream(&s.bufs.out_buf), false, false)
+			dummy_qw: Quarantine_Writer
+			slot_ci := &s.bufs.ci if w.ci_ptr != nil else nil
+			s.code, s.open_err = check_one_file(
+				&s.fpc.opts, s.sc, s.path, c.stdin_override, &dummy_qw,
+				&slot_osink, strings.to_writer(&s.bufs.err_sb),
+				nil, nil, nil, &s.bad_cnt, w.lalloc,
+				single_file = false, skip_release = false,
+				ci_rep = slot_ci, bl_filter = nil, unrecorded_worst = &s.unrecorded_worst,
+			)
+			_ = out_stream_flush(&slot_osink)
+		},
+		on_drain = proc(_: ^Par_Wave_State, c: ^Check_Wave_Ctx, s: ^Check_File_Slot) -> bool {
+			c.total_bad += s.bad_cnt
+			c.unrecorded_worst = max(c.unrecorded_worst, s.unrecorded_worst)
+			return true
+		},
 	}
 
-	run_slot :: proc(arg: rawptr, k: int) {
-		j := (^Check_Files_Job)(arg)
-		s := &j.slots[k]
-		slot_osink: Out_Stream
-		out_stream_init(&slot_osink, bytes.buffer_to_stream(&s.bufs.out_buf), false, false)
-		dummy_qw: Quarantine_Writer
-		slot_ci := &s.bufs.ci if j.use_ci else nil
-		s.code, s.open_err = check_one_file(
-			&s.file_o, s.sc, s.path, j.stdin_override, &dummy_qw,
-			&slot_osink, strings.to_writer(&s.bufs.err_sb),
-			nil, nil, nil, &s.bad_cnt, j.lalloc,
-			single_file = false, skip_release = false,
-			ci_rep = slot_ci, bl_filter = nil, unrecorded_worst = &s.unrecorded_worst,
-		)
-		_ = out_stream_flush(&slot_osink)
-	}
-
-	job := Check_Files_Job{
-		slots          = slots,
-		stdin_override = stdin_override,
-		lalloc         = lalloc,
-		use_ci         = ci_ptr != nil,
-	}
-
-	usage_sb := strings.builder_make(alloc)
-	defer strings.builder_destroy(&usage_sb)
-	usage_w := strings.to_writer(&usage_sb)
-
-	for base := 0; base < len(paths); base += wave_cap {
-		if ci_ptr != nil && ci_ptr.oom { break }
-		wave_n := min(len(paths) - base, wave_cap)
-		run_n := wave_n
-		usage_failed := false
-		strings.builder_reset(&usage_sb)
-
-		for k in 0 ..< wave_n {
-			s := &slots[k]
-			if s.has_fp { file_policy_destroy(&s.fp); s.has_fp = false }
-			par_file_buffers_reset(&s.bufs)
-			s.code, s.open_err, s.bad_cnt, s.unrecorded_worst = EXIT_OK, false, 0, EXIT_OK
-			p := paths[base + k]
-			s.path = p
-			s.file_o = o^
-			s.sc = base_sc
-
-			if has_rules {
-				s.fp = resolve_file_policy(o, p, alloc, track_rules = false)
-				s.has_fp = true
-				s.file_o = options_with_policy(o, &s.fp)
-				if e, eok := engine.entry_of_spec(s.fp.spec); eok {
-					if !check_xml_arrays_schema_binding(&s.file_o, s.fp.spec, p, usage_w) {
-						run_n = k
-						usage_failed = true
-						break
-					}
-					if s.file_o.quarantine != "" && s.file_o.schema_file != "" && e.tabular {
-						fmt.wprintln(usage_w, "stury: --quarantine splits an input into records, and a CSV or TSV table is judged as one whole against a schema")
-						run_n = k
-						usage_failed = true
-						break
-					}
-				}
-				s.sc = nil
-				if schema_table_without_schema(&s.file_o, p, usage_w) {
-					run_n = k
-					usage_failed = true
-					break
-				}
-				if s.file_o.schema_file != "" {
-					s.file_o.schema_as_array = schema_array_for_file(&s.file_o, p, alloc)
-					sc_ok: bool
-					s.sc, sc_ok = schema_cache_get(sc_cache, &s.file_o, s.file_o.schema_file, usage_w, stdin_override)
-					if !sc_ok {
-						run_n = k
-						usage_failed = true
-						break
-					}
-				}
-			} else if schema_shape_dep {
-				// A DDL schema (including one sniffed from `--schema -`) compiles per input
-				// shape (row vs array of rows), so the shared row variant cannot serve tabular files here.
-				s.file_o.schema_as_array = schema_array_for_file(&s.file_o, p, alloc)
-				sc_ok: bool
-				s.sc, sc_ok = schema_cache_get(sc_cache, &s.file_o, s.file_o.schema_file, usage_w, stdin_override)
-				if !sc_ok {
-					run_n = k
-					usage_failed = true
-					break
-				}
-			} else if s.file_o.xml_arrays == .Schema && s.file_o.schema_file == "" {
-				fsp, _ := detect_file_spec(&s.file_o, p, alloc)
-				if !check_xml_arrays_schema_binding(&s.file_o, fsp, p, usage_w) {
-					run_n = k
-					usage_failed = true
-					break
-				}
-			}
-			// Disable nested thread pools inside each per-file worker.
-			s.file_o.threads = 1
-		}
-
-		if run_n > 0 {
-			tape.fan_each(runner, run_n, run_slot, &job)
-		}
-
-		for k in 0 ..< run_n {
-			s := &slots[k]
-			if !par_file_buffers_flush_io(&s.bufs, osink, stderr_w) {
-				return report_stdout_error(stderr_w, osink.io_err), has_open_err, worst, unrecorded_worst, total_bad, true, true
-			}
-			total_bad += s.bad_cnt
-			unrecorded_worst = max(unrecorded_worst, s.unrecorded_worst)
-			if s.open_err {
-				has_open_err = true
-				continue
-			}
-			if !par_file_buffers_merge_ci(&s.bufs, ci_ptr, s.path) { break }
-			worst = max(worst, s.code)
-			if osink.failed {
-				return report_stdout_error(stderr_w, osink.io_err), has_open_err, worst, unrecorded_worst, total_bad, true, true
-			}
-			if s.code == EXIT_USAGE {
-				return EXIT_USAGE, has_open_err, worst, unrecorded_worst, total_bad, true, true
-			}
-		}
-
-		if usage_failed {
-			if strings.builder_len(usage_sb) > 0 && stderr_w.procedure != nil {
-				_, _ = io.write_string(stderr_w, strings.to_string(usage_sb))
-			}
-			return EXIT_USAGE, has_open_err, worst, unrecorded_worst, total_bad, true, true
-		}
-	}
-	return EXIT_OK, has_open_err, worst, unrecorded_worst, total_bad, true, false
+	par_file_wave_run(Check_File_Slot, paths, runner, &w, &wctx, ops)
+	return w.fatal_code, w.has_open_err, w.worst, wctx.unrecorded_worst, wctx.total_bad, w.handled, w.fatal_ret
 }

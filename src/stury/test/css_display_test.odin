@@ -11,123 +11,40 @@ import "stury:formats/xml"
 css_pup_display_functions :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	Collect :: struct {
-		items: [dynamic]string,
-	}
-	emit_cb :: proc(ctx: rawptr, out_json: []u8) -> bool {
-		c := (^Collect)(ctx)
-		append(&c.items, strings.clone(string(out_json)))
-		return true
-	}
-
-	run_jq :: proc(t: ^testing.T, query_src: string, doc_src: string, spec: stury.Spec) -> [dynamic]string {
+	expect_css_jq :: proc(t: ^testing.T, query_src, doc_src: string, spec: stury.Spec, want: []string, loc := #caller_location) {
 		prog, errs := stury.jq_compile(query_src)
-		testing.expectf(t, prog != nil && len(errs) == 0, "compile %q: %v", query_src, errs)
+		testing.expectf(t, prog != nil && len(errs) == 0, "compile %q: %v", query_src, errs, loc = loc)
 		defer stury.jq_destroy(prog)
-		col: Collect
-		res := stury.jq_run(prog, transmute([]u8)doc_src, spec, emit_cb, &col)
+		col: Test_Collect
+		defer test_collect_destroy(&col)
+		res := stury.jq_run(prog, transmute([]u8)doc_src, spec, test_emit, &col)
 		defer stury.jq_run_result_destroy(&res)
-		testing.expectf(t, res.err == .None, "run %q: err=%v msg=%q", query_src, res.err, res.message)
-		return col.items
-	}
-
-	free_items :: proc(items: ^[dynamic]string) {
-		for s in items {
-			delete(s)
-		}
-		delete(items^)
+		testing.expectf(t, res.err == .None, "run %q: err=%v msg=%q", query_src, res.err, res.message, loc = loc)
+		assert_items_equal(t, col.items[:], want, loc = loc)
 	}
 
 	doc := `<html><body><a class="nav" href="/home">  Home  <span>!</span></a><a class="nav">NoHref</a><p>   </p><br></body></html>`
-
-	// 1. `json{}` produces pup-compatible JSON objects (attrs at top level, tag, direct trimmed text, children omitted when empty).
-	{
-		items := run_jq(t, `~css("a.nav json{}")`, doc, html.Spec.Html)
-		defer free_items(&items)
-		testing.expect_value(t, len(items), 2)
-		if len(items) == 2 {
-			testing.expect_value(t, items[0], `{"class":"nav","href":"/home","tag":"a","text":"Home","children":[{"tag":"span","text":"!"}]}`)
-			testing.expect_value(t, items[1], `{"class":"nav","tag":"a","text":"NoHref"}`)
-		}
-	}
-
-	// Empty whitespace-only element omits `text` and `children`.
-	{
-		items := run_jq(t, `~css("p json{}")`, doc, html.Spec.Html)
-		defer free_items(&items)
-		testing.expect_value(t, len(items), 1)
-		if len(items) == 1 {
-			testing.expect_value(t, items[0], `{"tag":"p"}`)
-		}
-	}
-
-	// 2. `text{}` emits full element text content.
-	{
-		items := run_jq(t, `~css("a.nav text{}")`, doc, html.Spec.Html)
-		defer free_items(&items)
-		testing.expect_value(t, len(items), 2)
-		if len(items) == 2 {
-			testing.expect_value(t, items[0], `"  Home  !"`)
-			testing.expect_value(t, items[1], `"NoHref"`)
-		}
-	}
-
-	// 3. `attr{href}` emits attribute value and skips elements lacking the attribute.
-	{
-		items := run_jq(t, `~css("a.nav attr{href}")`, doc, html.Spec.Html)
-		defer free_items(&items)
-		testing.expect_value(t, len(items), 1)
-		if len(items) == 1 {
-			testing.expect_value(t, items[0], `"/home"`)
-		}
-	}
-
-	// 4. `html{}` emits serialized HTML / XML markup.
-	{
-		items := run_jq(t, `~css("a.nav html{}")`, doc, html.Spec.Html)
-		defer free_items(&items)
-		testing.expect_value(t, len(items), 2)
-		if len(items) == 2 {
-			testing.expect_value(t, items[0], `"<a class=\"nav\" href=\"/home\">  Home  <span>!</span></a>"`)
-			testing.expect_value(t, items[1], `"<a class=\"nav\">NoHref</a>"`)
-		}
-	}
-
-	// Void tag in HTML vs self-closing in XML.
-	{
-		items := run_jq(t, `~css("br html{}")`, doc, html.Spec.Html)
-		defer free_items(&items)
-		testing.expect_value(t, len(items), 1)
-		if len(items) == 1 {
-			testing.expect_value(t, items[0], `"<br>"`)
-		}
-	}
-	{
-		xdoc := `<root><item id="1"/><item id="2">hi &amp; bye</item></root>`
-		items := run_jq(t, `~css("item html{}")`, xdoc, xml.Spec.Xml)
-		defer free_items(&items)
-		testing.expect_value(t, len(items), 2)
-		if len(items) == 2 {
-			testing.expect_value(t, items[0], `"<item id=\"1\"/>"`)
-			testing.expect_value(t, items[1], `"<item id=\"2\">hi &amp; bye</item>"`)
-		}
-	}
+	expect_css_jq(t, `~css("a.nav json{}")`, doc, html.Spec.Html, {
+		`{"class":"nav","href":"/home","tag":"a","text":"Home","children":[{"tag":"span","text":"!"}]}`,
+		`{"class":"nav","tag":"a","text":"NoHref"}`,
+	})
+	expect_css_jq(t, `~css("p json{}")`, doc, html.Spec.Html, {`{"tag":"p"}`})
+	expect_css_jq(t, `~css("a.nav text{}")`, doc, html.Spec.Html, {`"  Home  !"`, `"NoHref"`})
+	expect_css_jq(t, `~css("a.nav attr{href}")`, doc, html.Spec.Html, {`"/home"`})
+	expect_css_jq(t, `~css("a.nav html{}")`, doc, html.Spec.Html, {
+		`"<a class=\"nav\" href=\"/home\">  Home  <span>!</span></a>"`,
+		`"<a class=\"nav\">NoHref</a>"`,
+	})
+	expect_css_jq(t, `~css("br html{}")`, doc, html.Spec.Html, {`"<br>"`})
+	expect_css_jq(t, `~css("item html{}")`, `<root><item id="1"/><item id="2">hi &amp; bye</item></root>`, xml.Spec.Xml, {
+		`"<item id=\"1\"/>"`,
+		`"<item id=\"2\">hi &amp; bye</item>"`,
+	})
 }
 
 @(test)
 css_pup_display_rawtext_and_deep_nesting :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-
-	Collect :: struct { items: [dynamic]string }
-	emit_cb :: proc(ctx: rawptr, out_json: []u8) -> bool {
-		c := (^Collect)(ctx)
-		append(&c.items, strings.clone(string(out_json)))
-		return true
-	}
-	free_items :: proc(items: ^[dynamic]string) {
-		for s in items { delete(s) }
-		delete(items^)
-	}
 
 	// 1. Rawtext `<script>` / `<style>` contents are NOT entity-escaped in `html{}`.
 	{
@@ -139,15 +56,12 @@ css_pup_display_rawtext_and_deep_nesting :: proc(t: ^testing.T) {
 			prog, errs := stury.jq_compile(tc[0])
 			testing.expectf(t, prog != nil && len(errs) == 0, "%v", errs)
 			defer stury.jq_destroy(prog)
-			col: Collect
-			defer free_items(&col.items)
-			res := stury.jq_run(prog, transmute([]u8)doc, html.Spec.Html, emit_cb, &col)
+			col: Test_Collect
+			defer test_collect_destroy(&col)
+			res := stury.jq_run(prog, transmute([]u8)doc, html.Spec.Html, test_emit, &col)
 			defer stury.jq_run_result_destroy(&res)
 			testing.expect_value(t, res.err, stury.Query_Error.None)
-			testing.expect_value(t, len(col.items), 1)
-			if len(col.items) == 1 {
-				testing.expect_value(t, col.items[0], tc[1])
-			}
+			assert_items_equal(t, col.items[:], {tc[1]})
 		}
 	}
 
@@ -167,17 +81,17 @@ css_pup_display_rawtext_and_deep_nesting :: proc(t: ^testing.T) {
 			testing.expectf(t, prog != nil && len(errs) == 0, "%v", errs)
 			defer stury.jq_destroy(prog)
 
-			col: Collect
-			defer free_items(&col.items)
-			res := stury.jq_run(prog, transmute([]u8)deep, html.Spec.Html, emit_cb, &col)
+			col: Test_Collect
+			defer test_collect_destroy(&col)
+			res := stury.jq_run(prog, transmute([]u8)deep, html.Spec.Html, test_emit, &col)
 			defer stury.jq_run_result_destroy(&res)
 			testing.expectf(t, res.err == .None, "%s: got %v (%q)", q, res.err, res.message)
 			testing.expect_value(t, len(col.items), 1)
 
 			// Tight depth budget fails with `.Exceeded` (never `.No_Memory`).
-			col2: Collect
-			defer free_items(&col2.items)
-			res2 := stury.jq_run(prog, transmute([]u8)deep, html.Spec.Html, emit_cb, &col2, {budget = {depth = 10}})
+			col2: Test_Collect
+			defer test_collect_destroy(&col2)
+			res2 := stury.jq_run(prog, transmute([]u8)deep, html.Spec.Html, test_emit, &col2, {budget = {depth = 10}})
 			defer stury.jq_run_result_destroy(&res2)
 			testing.expect_value(t, res2.err, stury.Query_Error.Exceeded)
 		}

@@ -1,8 +1,6 @@
 package query_test
 
-import "base:runtime"
 import "core:math"
-import "core:mem"
 import "core:strings"
 import "core:testing"
 import "stury:lib/query"
@@ -399,11 +397,6 @@ container_edges_replace_refuse_and_stay_bounded :: proc(t: ^testing.T) {
 	query.clear_error(h)
 }
 
-@(private = "file")
-refusing_allocator :: proc(_: rawptr, _: mem.Allocator_Mode, _: int, _: int, _: rawptr, _: int, _: runtime.Source_Code_Location = #caller_location) -> ([]byte, mem.Allocator_Error) {
-	return nil, .Out_Of_Memory
-}
-
 @(test)
 node_integer_arithmetic_stays_an_integer_until_it_overflows :: proc(t: ^testing.T) {
 	util.deadline(t)
@@ -445,7 +438,7 @@ a_long_binary_number_reads_without_the_context_allocator :: proc(t: ^testing.T) 
 	text := strings.concatenate({"1", strings.repeat("0", 599, context.temp_allocator)}, context.temp_allocator)
 	v := read_text(t, h, text, &MOCK_BINARY)
 	defer query.release(h, v)
-	context.allocator = mem.Allocator{procedure = refusing_allocator}
+	context.allocator = util.refusing_allocator()
 	testing.expect_value(t, query.as_f64(v), math.inf_f64(1))
 	testing.expect(t, query.is_integer(v))
 }

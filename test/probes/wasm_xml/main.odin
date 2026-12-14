@@ -1,9 +1,9 @@
 package wasm_xml_probe
 
+import "stury:formats/xml"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 import wu "stury:testkit/wasmutil"
-import "stury:formats/xml"
 
 @(private = "file")
 Item :: struct {
@@ -26,215 +26,84 @@ Root_Struct :: struct {
 // Returns 0 on pass or a non-zero code identifying the first failure.
 @(export)
 run :: proc "c" () -> i32 {
-	return wu.run_checks(
-		check_validate,
-		check_build,
-		check_find,
-		check_scan,
-		check_unmarshal,
-		check_write,
-		check_marshal,
-		check_edit,
-		check_records,
-	)
+	return wu.run_probe(run_all)
 }
 
 @(private = "file")
-check_validate :: proc() -> i32 {
-	good := wu.bytes(`<?xml version="1.0"?><r xmlns:p="urn:x"><p:a k="1 &amp; 2">hi</p:a><b/></r>`)
-	bad_mismatch := wu.bytes(`<r><a>hi</b></r>`)
-	bad_ns := wu.bytes(`<r><p:a/></r>`)
+run_all :: proc() -> i32 {
+	if rc := wu.check_validate(xml.validate, {
+		{src = wu.bytes(`<?xml version="1.0"?><r xmlns:p="urn:x"><p:a k="1 &amp; 2">hi</p:a><b/></r>`), ok = true},
+		{src = wu.bytes(`<r><a>hi</b></r>`)},
+		{src = wu.bytes(`<r><p:a/></r>`)},
+	}); rc != 0 { return rc }
+	wu.reset()
 
-	if xml.validate(good) != nil {
-		return 10
-	}
-	if xml.validate(bad_mismatch) == nil {
-		return 11
-	}
-	if xml.validate(bad_ns) == nil {
-		return 12
-	}
-	return 0
+	if rc := check_build(); rc != 0 { return rc }
+	wu.reset()
+
+	src_find := wu.bytes(`<root><item><name>a</name><v>10</v></item><item><name>b</name><v>20</v></item></root>`)
+	path := [?]tape.Step{tape.Name("root"), tape.Name("item"), tape.Name("v")}
+	if rc := wu.check_find(xml.find, {
+		{src = src_find, path = path[:], want_str = "10"},
+		{src = src_find, path = path[:], read = {stop_early = true}, opts = {dups = .First}, want_str = "10"},
+		{src = src_find, path = path[:], opts = {dups = .Last}, want_str = "20"},
+		{src = src_find, path = {tape.Name("root"), tape.Name("absent")}, want = .Missing},
+	}); rc != 0 { return rc }
+	wu.reset()
+
+	if rc := wu.check_scan(xml.scan, wu.bytes(`<root><skip><deep>x</deep></skip><item><v>10</v></item><item><v>30</v></item></root>`), .Xml, {tape.Name("root"), tape.Name("item"), tape.Name("v")}, 40, hit = 1, want_text = "30"); rc != 0 { return rc }
+	wu.reset()
+
+	if rc := check_typed(); rc != 0 { return rc }
+	wu.reset()
+
+	if rc := wu.check_write(xml.build, xml.write, wu.bytes(`<!--keep--><root><a k="v">hi &amp; bye</a><b/></root>`), .Xml, .Xml, 60, needles = {`<a k="v">hi &amp; bye</a>`, `<b/>`}); rc != 0 { return rc }
+	wu.reset()
+
+	if rc := wu.check_edit_splice(
+		xml.build, xml.commit_document,
+		wu.bytes(`<!--keep--><root><port>8080</port><host>localhost</host></root>`), .Xml, nil,
+		{{path = {tape.Name("root"), tape.Name("port")}, val = edit.val_string("9090")}},
+		{want_contains = {`<!--keep-->`, `<port>9090</port>`}, check_path = {tape.Name("root"), tape.Name("port")}, want_text = "9090"},
+		80,
+	); rc != 0 { return rc }
+	wu.reset()
+
+	return wu.check_records_count(xml.records_open, xml.records_validate, wu.bytes(`<root><item>1</item><item>2</item><item>3</item></root>`), .Members, .Xml, 3, 90)
 }
 
 @(private = "file")
 check_build :: proc() -> i32 {
-	src := wu.bytes(`<!DOCTYPE r [<!ENTITY g "stury"><!ATTLIST b role CDATA "def">]><r xmlns:p="urn:x"><p:a k="1 &amp; 2">&g;</p:a><b/></r>`)
-	doc, err := xml.build(src)
-	if err != nil {
-		return 20
-	}
+	doc, err := xml.build(wu.bytes(`<!DOCTYPE r [<!ENTITY g "stury"><!ATTLIST b role CDATA "def">]><r xmlns:p="urn:x"><p:a k="1 &amp; 2">&g;</p:a><b/></r>`))
+	if err != nil { return 20 }
 	defer tape.destroy(&doc)
 
-	r := tape.Reader{doc = &doc}
-	root_el, rp := tape.member(r, tape.ROOT, "r")
-	if rp != .Found {
-		return 21
-	}
-	pa, pap := tape.member(r, root_el, "{urn:x}a")
-	if pap != .Found {
-		return 22
-	}
+	pa, pap := wu.path_node(&doc, tape.Name("r"), tape.Name("{urn:x}a"))
+	if pap != .Found { return 22 }
 	uri, up := xml.namespace(&doc, pa)
-	if up != .Found || uri != "urn:x" {
-		return 23
-	}
-	if !wu.node_text_eq(&doc, pa, "stury") {
-		return 24
-	}
-	if !wu.has_attr(&doc, pa, "k", "1 & 2") {
-		return 25
-	}
-	b_el, bp := tape.member(r, root_el, "b")
-	if bp != .Found {
-		return 26
-	}
-	if !wu.has_attr(&doc, b_el, "role", "def") {
-		return 27
-	}
+	if up != .Found || uri != "urn:x" { return 23 }
+	if !wu.node_text_eq(&doc, pa, "stury") { return 24 }
+	if !wu.has_attr(&doc, pa, "k", "1 & 2") { return 25 }
+	if !wu.path_has_attr(&doc, "role", "def", tape.Name("r"), tape.Name("b")) { return 27 }
 	return 0
 }
 
 @(private = "file")
-check_find :: proc() -> i32 {
-	src := wu.bytes(`<root><item><name>a</name><v>10</v></item><item><name>b</name><v>20</v></item></root>`)
-	path := [?]tape.Step{tape.Name("root"), tape.Name("item"), tape.Name("v")}
-	missing := [?]tape.Step{tape.Name("root"), tape.Name("absent")}
-
-	a1, e1 := xml.find(src, path[:])
-	if e1 != nil || !wu.span_eq(src, a1, "10") {
-		return 30
-	}
-	a2, e2 := xml.find(src, path[:], .Xml, {stop_early = true}, {dups = .First})
-	if e2 != nil || !wu.span_eq(src, a2, "10") {
-		return 31
-	}
-	a3, e3 := xml.find(src, path[:], .Xml, {}, {dups = .Last})
-	if e3 != nil || !wu.span_eq(src, a3, "20") {
-		return 32
-	}
-	am, em := xml.find(src, missing[:])
-	if em != nil || am.outcome != .Missing {
-		return 33
-	}
-	return 0
-}
-
-@(private = "file")
-check_scan :: proc() -> i32 {
-	demand, derr := wu.demand_for(tape.Name("root"), tape.Name("item"), tape.Name("v"))
-	if derr != nil {
-		return 40
-	}
-	defer tape.destroy(&demand)
-
-	src := wu.bytes(`<root><skip><deep>x</deep></skip><item><v>10</v></item><item><v>30</v></item></root>`)
-	doc, err := xml.scan(src, &demand)
-	if err != nil {
-		return 41
-	}
-	defer tape.destroy(&doc)
-
-	if !wu.answer_text_eq(&doc, 0, 1, "30") {
-		return 42
-	}
-	return 0
-}
-
-@(private = "file")
-check_unmarshal :: proc() -> i32 {
-	src := wu.bytes(`<root><item id="7"><name>alpha</name><flag>true</flag></item><item id="9"><name>beta</name><flag>false</flag></item></root>`)
+check_typed :: proc() -> i32 {
 	val: Root_Struct
-	if xml.unmarshal(src, &val) != nil {
-		return 50
-	}
+	if xml.unmarshal(wu.bytes(`<root><item id="7"><name>alpha</name><flag>true</flag></item><item id="9"><name>beta</name><flag>false</flag></item></root>`), &val) != nil { return 50 }
 	if len(val.root.items) != 2 || val.root.items[0].id != 7 || val.root.items[0].name != "alpha" || !val.root.items[0].flag || val.root.items[1].id != 9 || val.root.items[1].name != "beta" || val.root.items[1].flag {
 		return 51
 	}
-	return 0
-}
 
-@(private = "file")
-check_write :: proc() -> i32 {
-	src := wu.bytes(`<!--keep--><root><a k="v">hi &amp; bye</a><b/></root>`)
-	doc, err := xml.build(src)
-	if err != nil {
-		return 60
-	}
-	defer tape.destroy(&doc)
-
-	out, dropped, werr := xml.write(&doc)
-	if werr != nil || dropped != {} || !wu.contains(out, `<a k="v">hi &amp; bye</a>`) || !wu.contains(out, `<b/>`) {
-		return 61
-	}
-	return 0
-}
-
-@(private = "file")
-check_marshal :: proc() -> i32 {
-	items := [2]Item{
-		{id = 1, name = "one", flag = true},
-		{id = 2, name = "two", flag = false},
-	}
+	items := [2]Item{{id = 1, name = "one", flag = true}, {id = 2, name = "two", flag = false}}
 	v := Root_Struct{root = {items = items[:]}}
 	out, err := xml.marshal(&v)
-	if err != nil {
-		return 70
-	}
+	if err != nil { return 70 }
 	back: Root_Struct
-	if xml.unmarshal(out, &back) != nil {
-		return 71
-	}
+	if xml.unmarshal(out, &back) != nil { return 71 }
 	if len(back.root.items) != 2 || back.root.items[0].id != 1 || back.root.items[0].name != "one" || !back.root.items[0].flag || back.root.items[1].id != 2 || back.root.items[1].name != "two" {
 		return 72
-	}
-	return 0
-}
-
-@(private = "file")
-check_edit :: proc() -> i32 {
-	src := wu.bytes(`<!--keep--><root><port>8080</port><host>localhost</host></root>`)
-	doc, err := xml.build(src)
-	if err != nil {
-		return 80
-	}
-	defer tape.destroy(&doc)
-
-	ov: xml.Overlay
-	if xml.edit_init(&ov, &doc) != nil {
-		return 81
-	}
-	defer xml.edit_destroy(&ov)
-
-	if _, e := edit.set_path(&ov, {tape.Name("root"), tape.Name("port")}, edit.val_string("9090")); e != nil {
-		return 82
-	}
-	spliced, res, derr := xml.commit_document(&ov)
-	if derr != nil {
-		return 83
-	}
-	defer tape.destroy(&spliced)
-	defer edit.destroy_commit_result(&res)
-
-	if !wu.contains(res.bytes, `<!--keep-->`) || !wu.contains(res.bytes, `<port>9090</port>`) {
-		return 84
-	}
-	if !wu.path_text_eq(&spliced, "9090", tape.Name("root"), tape.Name("port")) {
-		return 85
-	}
-	return 0
-}
-
-@(private = "file")
-check_records :: proc() -> i32 {
-	src := wu.bytes(`<root><item>1</item><item>2</item><item>3</item></root>`)
-	r := xml.records_open(src, .Members, .Xml)
-	defer tape.destroy(&r)
-
-	recs: [4]tape.Record
-	n := xml.records_validate(&r, recs[:])
-	if n != 0 || r.index != 3 || r.err != nil {
-		return 90
 	}
 	return 0
 }

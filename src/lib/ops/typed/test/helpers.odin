@@ -1,13 +1,12 @@
 package typed_tests
 
-import "base:intrinsics"
 import "base:runtime"
-import "core:thread"
 import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/typed"
 import mt "stury:testkit/mock_tape"
+import mw "stury:testkit/mock_walk"
 
 // Format-free mock formats, JSON-like text walker, CSV/TSV tabular walker, and threaded `tape.Runner` for
 // `lib/ops/typed` tests (zero format-package imports).
@@ -132,388 +131,12 @@ MOCK_DSV_FMT := tape.Format{
 	key_hash  = mock_key_hash,
 }
 
-// ---------------------------------------------------------------------------
-// Self-contained threaded `tape.Runner` (`core:thread`, zero `stury:host` import)
-// ---------------------------------------------------------------------------
-
-MAX_MOCK_WORKERS :: 18
-
-Mock_Runner :: struct {
-	threads: [MAX_MOCK_WORKERS]^thread.Thread,
-	active:  int,
-	task:    proc(arg: rawptr),
-	arg:     rawptr,
-}
-
-@(private = "file")
-mock_runner_entry :: proc(th: ^thread.Thread) {
-	r := (^Mock_Runner)(th.data)
-	r.task(r.arg)
-}
-
-@(private = "file")
-mock_runner_start :: proc(data: rawptr, n: int, task: proc(arg: rawptr), arg: rawptr) {
-	r := (^Mock_Runner)(data)
-	r.task = task
-	r.arg = arg
-	k := min(n, MAX_MOCK_WORKERS)
-	r.active = k
-	for i in 0 ..< k {
-		th := thread.create(mock_runner_entry)
-		th.data = r
-		r.threads[i] = th
-		thread.start(th)
-	}
-}
-
-@(private = "file")
-mock_runner_finish :: proc(data: rawptr) {
-	r := (^Mock_Runner)(data)
-	for i in 0 ..< r.active {
-		thread.join(r.threads[i])
-		thread.destroy(r.threads[i])
-		r.threads[i] = nil
-	}
-	r.active = 0
-}
-
-mock_runner_init :: proc(mr: ^Mock_Runner, threads: int) -> tape.Runner {
-	mr^ = {}
-	return {
-		data    = mr,
-		threads = threads,
-		start   = mock_runner_start,
-		finish  = mock_runner_finish,
-	}
-}
+Mock_Runner      :: mt.Mock_Runner
+mock_runner_init :: mt.mock_runner_init
 
 // ---------------------------------------------------------------------------
-// Mock JSON-like text parser & parallel spine/part driver
+// Mock JSON-like text parser & parallel spine/part driver (via `testkit/mock_walk`)
 // ---------------------------------------------------------------------------
-
-Mock_Json_State :: struct($H: typeid) {
-	src:       []u8,
-	pos:       u64,
-	end:       u64,
-	h:         ^H,
-	regs:      ^hook.Regs,
-	depth:     int,
-	max_depth: int,
-	nest:      hook.Nest,
-	nest_open: int,
-	stopped:   bool,
-	err:       tape.Error,
-}
-
-@(private = "file")
-mj_ws :: proc "contextless" (p: ^Mock_Json_State($H)) {
-	for p.pos < p.end {
-		c := p.src[p.pos]
-		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
-			p.pos += 1
-			continue
-		}
-		if c == '/' && p.pos + 1 < p.end && p.src[p.pos + 1] == '*' {
-			p.pos += 2
-			for p.pos + 1 < p.end && !(p.src[p.pos] == '*' && p.src[p.pos + 1] == '/') {
-				p.pos += 1
-			}
-			if p.pos + 1 < p.end {
-				p.pos += 2
-				continue
-			}
-			p.err = tape.Fault{at = p.pos, rules = &MOCK_RULES, kind = .Truncated}
-			return
-		}
-		break
-	}
-}
-
-@(private = "file")
-mj_emit :: proc "contextless" (
-	p: ^Mock_Json_State($H),
-	t: tape.Token,
-	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
-) -> bool {
-	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
-	opens := t.role == .Value && (t.kind == .Array || t.kind == .Object)
-	if p.nest != .None {
-		if p.nest == .Rest {
-			return true
-		}
-		if p.nest == .Pass {
-			if t.kind == .End {
-				p.nest_open -= 1
-			} else if opens {
-				p.nest_open += 1
-			}
-			if p.nest_open == 0 {
-				p.nest = .None
-			}
-			return true
-		}
-		if t.kind == .End {
-			if p.nest_open == 0 {
-				p.nest = .None
-				act: hook.Action
-				p.regs^, act = on(p.h, p.regs^, t)
-				if act == .Stop {
-					p.stopped = true
-					return false
-				}
-				return true
-			}
-			p.nest_open -= 1
-		} else if opens {
-			p.nest_open += 1
-		}
-		return true
-	}
-	act: hook.Action
-	p.regs^, act = on(p.h, p.regs^, t)
-	switch act {
-	case .Next, .Grow, .Keep, .Keep_Stubs:
-		return true
-	case .Stop:
-		p.stopped = true
-		return false
-	case .Skip:
-		when .Skips in C {
-			if opens {
-				p.nest = .Skip
-				p.nest_open = 0
-			} else if t.role == .Key {
-				p.nest = .Pass
-				p.nest_open = 0
-			}
-		}
-		return true
-	case .Rest:
-		when .Skips in C {
-			if opens {
-				p.nest = .Rest
-				p.nest_open = 0
-			}
-		}
-		return true
-	}
-	return true
-}
-
-@(private = "file")
-mj_parse_string :: proc "contextless" (p: ^Mock_Json_State($H), role: tape.Role) -> (tape.Token, bool) {
-	if p.pos >= p.end || p.src[p.pos] != '"' {
-		p.err = tape.Fault{at = p.pos, rules = &MOCK_RULES, kind = .Bad_Char}
-		return {}, false
-	}
-	p.pos += 1
-	lo := p.pos
-	sp := tape.SPELLING_QUOTED
-	for p.pos < p.end {
-		c := p.src[p.pos]
-		if c == '"' {
-			n := u32(p.pos - lo)
-			p.pos += 1
-			return tape.Token{lo = lo, n = n, kind = .String, role = role, spelling = sp}, true
-		}
-		if c == '\\' {
-			sp |= tape.SPELLING_DECODE
-			p.pos += 2
-			if p.pos > p.end {
-				p.err = tape.Fault{at = p.end, rules = &MOCK_RULES, kind = .Truncated}
-				return {}, false
-			}
-			continue
-		}
-		p.pos += 1
-	}
-	p.err = tape.Fault{at = p.end, rules = &MOCK_RULES, kind = .Truncated}
-	return {}, false
-}
-
-@(private = "file")
-mj_parse_value :: proc "contextless" (
-	p: ^Mock_Json_State($H),
-	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
-) -> bool {
-	mj_ws(p)
-	if p.err != nil {
-		return false
-	}
-	if p.pos >= p.end {
-		p.err = tape.Fault{at = p.pos, rules = &MOCK_RULES, kind = .Truncated}
-		return false
-	}
-	c := p.src[p.pos]
-	switch c {
-	case '{':
-		if p.depth >= p.max_depth {
-			p.err = tape.Exceeded{kind = .Depth, at = p.pos}
-			return false
-		}
-		lo := p.pos
-		p.pos += 1
-		p.depth += 1
-		if !mj_emit(p, {lo = lo, n = 1, kind = .Object, role = .Value}, on) {
-			return false
-		}
-		mj_ws(p)
-		if p.err != nil {
-			return false
-		}
-		if p.pos < p.end && p.src[p.pos] == '}' {
-			end_lo := p.pos
-			p.pos += 1
-			p.depth -= 1
-			return mj_emit(p, {lo = end_lo, n = 1, kind = .End, role = .Value}, on)
-		}
-		for {
-			mj_ws(p)
-			if p.err != nil {
-				return false
-			}
-			kt, ok := mj_parse_string(p, .Key)
-			if !ok {
-				return false
-			}
-			if !mj_emit(p, kt, on) {
-				return false
-			}
-			mj_ws(p)
-			if p.pos >= p.end || p.src[p.pos] != ':' {
-				p.err = tape.Fault{at = p.pos, rules = &MOCK_RULES, kind = .Bad_Char if p.pos < p.end else .Truncated}
-				return false
-			}
-			p.pos += 1
-			if !mj_parse_value(p, on) {
-				return false
-			}
-			mj_ws(p)
-			if p.err != nil {
-				return false
-			}
-			if p.pos >= p.end {
-				p.err = tape.Fault{at = p.end, rules = &MOCK_RULES, kind = .Truncated}
-				return false
-			}
-			if p.src[p.pos] == ',' {
-				p.pos += 1
-				continue
-			}
-			if p.src[p.pos] == '}' {
-				end_lo := p.pos
-				p.pos += 1
-				p.depth -= 1
-				return mj_emit(p, {lo = end_lo, n = 1, kind = .End, role = .Value}, on)
-			}
-			p.err = tape.Fault{at = p.pos, rules = &MOCK_RULES, kind = .Bad_Char}
-			return false
-		}
-	case '[':
-		if p.depth >= p.max_depth {
-			p.err = tape.Exceeded{kind = .Depth, at = p.pos}
-			return false
-		}
-		lo := p.pos
-		p.pos += 1
-		p.depth += 1
-		if !mj_emit(p, {lo = lo, n = 1, kind = .Array, role = .Value}, on) {
-			return false
-		}
-		mj_ws(p)
-		if p.err != nil {
-			return false
-		}
-		if p.pos < p.end && p.src[p.pos] == ']' {
-			end_lo := p.pos
-			p.pos += 1
-			p.depth -= 1
-			return mj_emit(p, {lo = end_lo, n = 1, kind = .End, role = .Value}, on)
-		}
-		for {
-			if !mj_parse_value(p, on) {
-				return false
-			}
-			mj_ws(p)
-			if p.err != nil {
-				return false
-			}
-			if p.pos >= p.end {
-				p.err = tape.Fault{at = p.end, rules = &MOCK_RULES, kind = .Truncated}
-				return false
-			}
-			if p.src[p.pos] == ',' {
-				p.pos += 1
-				continue
-			}
-			if p.src[p.pos] == ']' {
-				end_lo := p.pos
-				p.pos += 1
-				p.depth -= 1
-				return mj_emit(p, {lo = end_lo, n = 1, kind = .End, role = .Value}, on)
-			}
-			p.err = tape.Fault{at = p.pos, rules = &MOCK_RULES, kind = .Bad_Char}
-			return false
-		}
-	case '"':
-		tok, ok := mj_parse_string(p, .Value)
-		if !ok {
-			return false
-		}
-		return mj_emit(p, tok, on)
-	case 't':
-		if p.pos + 4 <= p.end && string(p.src[p.pos:p.pos + 4]) == "true" {
-			lo := p.pos
-			p.pos += 4
-			return mj_emit(p, {lo = lo, n = 4, kind = .True, role = .Value}, on)
-		}
-		p.err = tape.Fault{at = p.pos, rules = &MOCK_RULES, kind = .Bad_Char}
-		return false
-	case 'f':
-		if p.pos + 5 <= p.end && string(p.src[p.pos:p.pos + 5]) == "false" {
-			lo := p.pos
-			p.pos += 5
-			return mj_emit(p, {lo = lo, n = 5, kind = .False, role = .Value}, on)
-		}
-		p.err = tape.Fault{at = p.pos, rules = &MOCK_RULES, kind = .Bad_Char}
-		return false
-	case 'n':
-		if p.pos + 4 <= p.end && string(p.src[p.pos:p.pos + 4]) == "null" {
-			lo := p.pos
-			p.pos += 4
-			return mj_emit(p, {lo = lo, n = 4, kind = .Null, role = .Value}, on)
-		}
-		p.err = tape.Fault{at = p.pos, rules = &MOCK_RULES, kind = .Bad_Char}
-		return false
-	case '-', '0' ..= '9':
-		lo := p.pos
-		if p.src[p.pos] == '-' {
-			p.pos += 1
-		}
-		if p.pos + 1 < p.end && p.src[p.pos] == '0' && (p.src[p.pos + 1] == 'x' || p.src[p.pos + 1] == 'X') {
-			p.pos += 2
-			for p.pos < p.end {
-				_, ok := mock_hex_val(p.src[p.pos])
-				if !ok {
-					break
-				}
-				p.pos += 1
-			}
-		} else {
-			for p.pos < p.end {
-				b := p.src[p.pos]
-				if (b >= '0' && b <= '9') || b == '.' || b == 'e' || b == 'E' || b == '+' || b == '-' {
-					p.pos += 1
-				} else {
-					break
-				}
-			}
-		}
-		return mj_emit(p, {lo = lo, n = u32(p.pos - lo), kind = .Number, role = .Value}, on)
-	}
-	p.err = tape.Fault{at = p.pos, rules = &MOCK_RULES, kind = .Bad_Char}
-	return false
-}
 
 @(private = "file")
 mj_text_cb :: #force_inline proc "contextless" (h: ^typed.Text_Reader, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
@@ -537,60 +160,24 @@ mj_probe_refuse_cb :: #force_inline proc "contextless" (h: ^typed.Probe_Reader(t
 
 @(private = "file")
 mj_walk_text :: proc "contextless" (src: []u8, opts: tape.Options, h: ^typed.Text_Reader, regs: ^hook.Regs, _: runtime.Allocator, _: ^runtime.Context) -> (u64, tape.Error, bool) {
-	max_d := int(opts.budget.depth) if opts.budget.depth != 0 else 4096
-	p := Mock_Json_State(typed.Text_Reader){src = src, end = u64(len(src)), h = h, regs = regs, max_depth = max_d}
-	if !mj_parse_value(&p, mj_text_cb) {
-		return p.pos, p.err, p.stopped
-	}
-	mj_ws(&p)
-	if p.err != nil {
-		return p.pos, p.err, false
-	}
-	if p.pos < p.end {
-		return p.pos, tape.Fault{at = p.pos, rules = &MOCK_RULES, kind = .Bad_Char}, false
-	}
-	return p.pos, nil, false
+	return mw.walk(src, opts, &MOCK_RULES, mw.TYPED_JSON, h, regs, mj_text_cb)
 }
 
 @(private = "file")
 mj_walk_refuse :: proc "contextless" (src: []u8, opts: tape.Options, h: ^typed.Refusing_Reader, regs: ^hook.Regs, _: runtime.Allocator, _: ^runtime.Context) -> (u64, tape.Error, bool) {
-	max_d := int(opts.budget.depth) if opts.budget.depth != 0 else 4096
-	p := Mock_Json_State(typed.Refusing_Reader){src = src, end = u64(len(src)), h = h, regs = regs, max_depth = max_d}
-	ok := mj_parse_value(&p, mj_refuse_cb)
-	err := p.err
-	if ok {
-		mj_ws(&p)
-		if p.err != nil {
-			err = p.err
-		} else if p.pos < p.end {
-			err = tape.Fault{at = p.pos, rules = &MOCK_RULES, kind = .Bad_Char}
-		}
-	}
-	return p.pos, typed.refusing_end(h, err, &MOCK_RULES), p.stopped
+	at, err, stopped := mw.walk(src, opts, &MOCK_RULES, mw.TYPED_JSON, h, regs, mj_refuse_cb)
+	return at, typed.refusing_end(h, err, &MOCK_RULES), stopped
 }
 
 @(private = "file")
 mj_walk_prefix :: proc(
 	src: []u8, opts: tape.Options, h: ^typed.Probe_Reader($H), regs: ^hook.Regs, _: runtime.Allocator, _: ^runtime.Context,
 ) -> (u64, tape.Error, bool) {
-	max_d := int(opts.budget.depth) if opts.budget.depth != 0 else 4096
-	p := Mock_Json_State(typed.Probe_Reader(H)){src = src, end = u64(len(src)), h = h, regs = regs, max_depth = max_d}
 	when H == typed.Refusing_Reader {
-		ok := mj_parse_value(&p, mj_probe_refuse_cb)
+		return mw.walk(src, opts, &MOCK_RULES, mw.TYPED_JSON, h, regs, mj_probe_refuse_cb)
 	} else {
-		ok := mj_parse_value(&p, mj_probe_text_cb)
+		return mw.walk(src, opts, &MOCK_RULES, mw.TYPED_JSON, h, regs, mj_probe_text_cb)
 	}
-	if !ok {
-		return p.pos, p.err, p.stopped
-	}
-	mj_ws(&p)
-	if p.err != nil {
-		return p.pos, p.err, false
-	}
-	if p.pos < p.end {
-		return p.pos, tape.Fault{at = p.pos, rules = &MOCK_RULES, kind = .Bad_Char}, false
-	}
-	return p.pos, nil, false
 }
 
 // Splits a JSON array starting at `found.open` (right after `[`) into up to `len(parts)` top-level element ranges.
@@ -700,102 +287,22 @@ mj_walk_part :: proc(
 ) -> typed.Part_Result {
 	_, _ = k, found
 	src := (^[]u8)(data)^
-	p := Mock_Json_State(H){src = src, pos = u64(part.from), end = u64(part.to), h = h, regs = regs, max_depth = 4096}
-	for {
-		mj_ws(&p)
-		if p.err != nil {
-			return {err = p.err}
-		}
-		if p.pos >= p.end {
-			break
-		}
-		when H == typed.Refusing_Reader {
-			ok := mj_parse_value(&p, mj_refuse_cb)
-		} else {
-			ok := mj_parse_value(&p, mj_text_cb)
-		}
-		if !ok {
-			return {err = p.err}
-		}
-		mj_ws(&p)
-		if p.err != nil {
-			return {err = p.err}
-		}
-		if p.pos >= p.end {
-			break
-		}
-		if p.src[p.pos] == ',' {
-			p.pos += 1
-			continue
-		}
-		return {err = tape.Fault{at = p.pos, rules = &MOCK_RULES, kind = .Bad_Char}}
+	when H == typed.Refusing_Reader {
+		return {err = mw.walk_part(src, u64(part.from), u64(part.to), &MOCK_RULES, mw.TYPED_JSON, h, regs, mj_refuse_cb)}
+	} else {
+		return {err = mw.walk_part(src, u64(part.from), u64(part.to), &MOCK_RULES, mw.TYPED_JSON, h, regs, mj_text_cb)}
 	}
-	return {}
 }
 
 @(private = "file")
 mj_walk_suffix :: proc(
 	src: []u8, list_close: int, opens: []tape.Kind, opts: tape.Options, h: ^$H, regs: ^hook.Regs, _: runtime.Allocator, _: ^runtime.Context, _: rawptr,
 ) -> (u64, tape.Error, bool) {
-	max_d := int(opts.budget.depth) if opts.budget.depth != 0 else 4096
-	p := Mock_Json_State(H){src = src, pos = u64(list_close + 1), end = u64(len(src)), h = h, regs = regs, depth = len(opens), max_depth = max_d}
 	when H == typed.Refusing_Reader {
-		cb :: mj_refuse_cb
+		return mw.walk_suffix(src, u64(list_close), opens, opts, &MOCK_RULES, mw.TYPED_JSON, h, regs, mj_refuse_cb)
 	} else {
-		cb :: mj_text_cb
+		return mw.walk_suffix(src, u64(list_close), opens, opts, &MOCK_RULES, mw.TYPED_JSON, h, regs, mj_text_cb)
 	}
-	for d := len(opens) - 1; d >= 0; d -= 1 {
-		kind := opens[d]
-		for {
-			mj_ws(&p)
-			if p.err != nil {
-				return p.pos, p.err, false
-			}
-			if p.pos >= p.end {
-				return p.pos, tape.Fault{at = p.end, rules = &MOCK_RULES, kind = .Truncated}, false
-			}
-			close_ch: u8 = '}' if kind == .Object else ']'
-			if p.src[p.pos] == close_ch {
-				end_lo := p.pos
-				p.pos += 1
-				p.depth -= 1
-				if !mj_emit(&p, {lo = end_lo, n = 1, kind = .End, role = .Value}, cb) {
-					return p.pos, p.err, p.stopped
-				}
-				break
-			}
-			if p.src[p.pos] != ',' {
-				return p.pos, tape.Fault{at = p.pos, rules = &MOCK_RULES, kind = .Bad_Char}, false
-			}
-			p.pos += 1
-			if kind == .Object {
-				mj_ws(&p)
-				kt, ok := mj_parse_string(&p, .Key)
-				if !ok {
-					return p.pos, p.err, false
-				}
-				if !mj_emit(&p, kt, cb) {
-					return p.pos, p.err, p.stopped
-				}
-				mj_ws(&p)
-				if p.pos >= p.end || p.src[p.pos] != ':' {
-					return p.pos, tape.Fault{at = p.pos, rules = &MOCK_RULES, kind = .Bad_Char if p.pos < p.end else .Truncated}, false
-				}
-				p.pos += 1
-			}
-			if !mj_parse_value(&p, cb) {
-				return p.pos, p.err, p.stopped
-			}
-		}
-	}
-	mj_ws(&p)
-	if p.err != nil {
-		return p.pos, p.err, false
-	}
-	if p.pos < p.end {
-		return p.pos, tape.Fault{at = p.pos, rules = &MOCK_RULES, kind = .Bad_Char}, false
-	}
-	return p.pos, nil, false
 }
 
 // Format-free JSON-like unmarshal entry point (supports parallel spine when `opts.runner != nil`, and `.Refuse`).

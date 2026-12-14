@@ -19,6 +19,68 @@ make_cut_doc :: proc(t: ^testing.T, text: string, loc := #caller_location) -> ta
 	return doc
 }
 
+@(private = "file")
+Partial_Err_Case :: struct {
+	text:    string,
+	cut:     bool,
+	open:    []tape.Step,
+	kind:    model.Error_Kind,
+	pointer: string,
+}
+
+@(private = "file")
+check_partial :: proc(
+	t: ^testing.T,
+	m: ^model.Model($T),
+	track: ^mem.Tracking_Allocator,
+	alloc: runtime.Allocator,
+	text: string,
+	cut: bool,
+	open: []tape.Step,
+	want_status: model.Partial_Status,
+	verify: proc(t: ^testing.T, m: ^model.Model(T), out: ^T, res: model.Partial_Result),
+	loc := #caller_location,
+) {
+	{
+		doc := make_cut_doc(t, text, loc) if cut else built(t, text, loc = loc)
+		defer tape.destroy(&doc)
+		out: T
+		res := model.load_partial_document(m, &doc, open, &out, allocator = alloc)
+		defer model.free_value(&out, type_info_of(T), alloc)
+		testing.expect_value(t, res.status, want_status, loc = loc)
+		testing.expect_value(t, res.err, nil, loc = loc)
+		verify(t, m, &out, res)
+	}
+	testing.expect_value(t, len(track.allocation_map), 0, loc = loc)
+}
+
+@(private = "file")
+check_partial_errs :: proc(
+	t: ^testing.T,
+	m: ^model.Model($T),
+	track: ^mem.Tracking_Allocator,
+	alloc: runtime.Allocator,
+	cases: []Partial_Err_Case,
+	loc := #caller_location,
+) {
+	for ec in cases {
+		{
+			doc := make_cut_doc(t, ec.text, loc) if ec.cut else built(t, ec.text, loc = loc)
+			defer tape.destroy(&doc)
+			out: T
+			res := model.load_partial_document(m, &doc, ec.open, &out, allocator = alloc)
+			defer model.error_destroy(res.err, alloc)
+			testing.expect_value(t, res.status, model.Partial_Status.Error, loc = loc)
+			me, is_me := res.err.(model.Model_Error)
+			testing.expectf(t, is_me && me.kind == ec.kind && (ec.pointer == "" || me.pointer == ec.pointer), "%s: got %v", ec.text, res.err, loc = loc)
+			all_zero := true
+			for b in mem.ptr_to_bytes(&out) { if b != 0 { all_zero = false; break } }
+			testing.expect(t, all_zero, "out not zeroed on error", loc = loc)
+		}
+		testing.expect_value(t, len(track.allocation_map), 0, loc = loc)
+	}
+}
+
 @(test)
 partial_document_open_vs_closed_validation :: proc(t: ^testing.T) {
 	util.deadline(t)
@@ -60,8 +122,7 @@ partial_document_open_vs_closed_validation :: proc(t: ^testing.T) {
 	// 1. Empty `.Cut` document returns `.Partial` with zeroed `out`.
 	{
 		empty_doc := tape.Document{flags = {.Cut}, format = &mock.FMT, root_close = 0}
-		out: Doc_Root
-		out.a = 99
+		out := Doc_Root{a = 99}
 		res := model.load_partial_document(&m, &empty_doc, nil, &out, allocator = alloc)
 		testing.expect_value(t, res.status, model.Partial_Status.Partial)
 		testing.expect_value(t, res.err, nil)
@@ -70,188 +131,68 @@ partial_document_open_vs_closed_validation :: proc(t: ^testing.T) {
 	}
 
 	// 2. Open root + open nested `sub` defers `.Required`, defaults, `minItems`, and root validator.
-	//    `a` is complete; `sub` is NOT marked complete in `res.complete` or `out.set` while open.
-	{
-		doc := make_cut_doc(t, `{"a":10,"sub":{"req":7}}`)
-		defer tape.destroy(&doc)
-		open := []tape.Step{tape.Name("sub")}
-		out: Doc_Root
-		res := model.load_partial_document(&m, &doc, open, &out, allocator = alloc)
-		defer model.free_value(&out, type_info_of(Doc_Root), alloc)
-		testing.expect_value(t, res.status, model.Partial_Status.Partial)
-		testing.expect_value(t, res.err, nil)
+	check_partial(t, &m, &track, alloc, `{"a":10,"sub":{"req":7}}`, true, {tape.Name("sub")}, .Partial, proc(t: ^testing.T, m: ^model.Model(Doc_Root), out: ^Doc_Root, res: model.Partial_Result) {
 		testing.expect_value(t, out.a, i64(10))
 		testing.expect_value(t, out.sub.req, i64(7))
 		testing.expect_value(t, out.sub.def, "")
 		testing.expect_value(t, out.def_r, "")
-		testing.expect(t, model.was_set(&m, Doc_Root, res.complete, "a"))
-		testing.expect(t, !model.was_set(&m, Doc_Root, res.complete, "sub"))
-		testing.expect(t, model.was_set(&m, Doc_Root, out.set, "a"))
-		testing.expect(t, !model.was_set(&m, Doc_Root, out.set, "sub"))
-		testing.expect(t, model.was_set(&m, Sub, out.sub.set, "req"))
-	}
-	testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect(t, model.was_set(m, Doc_Root, res.complete, "a") && !model.was_set(m, Doc_Root, res.complete, "sub"))
+		testing.expect(t, model.was_set(m, Doc_Root, out.set, "a") && !model.was_set(m, Doc_Root, out.set, "sub"))
+		testing.expect(t, model.was_set(m, Sub, out.sub.set, "req"))
+	})
 
-	// 3. Closed nested `sub` missing required `req` fails EAGERLY even though root is open.
-	{
-		doc := make_cut_doc(t, `{"sub":{},"a":1}`)
-		defer tape.destroy(&doc)
-		out: Doc_Root
-		res := model.load_partial_document(&m, &doc, nil, &out, allocator = alloc)
-		defer model.error_destroy(res.err, alloc)
-		testing.expect_value(t, res.status, model.Partial_Status.Error)
-		me, is_me := res.err.(model.Model_Error)
-		testing.expectf(t, is_me && me.kind == .Missing_Field && me.pointer == "/sub/req", "got %v", res.err)
-		testing.expect_value(t, out.a, i64(0))
-	}
-	testing.expect_value(t, len(track.allocation_map), 0)
-
-	// 4. Closed nested `sub` materializes default and marks `sub` complete in parent `Fields_Set`.
-	{
-		doc := make_cut_doc(t, `{"sub":{"req":5},"a":1}`)
-		defer tape.destroy(&doc)
-		out: Doc_Root
-		res := model.load_partial_document(&m, &doc, nil, &out, allocator = alloc)
-		defer model.free_value(&out, type_info_of(Doc_Root), alloc)
-		testing.expect_value(t, res.status, model.Partial_Status.Partial)
+	// 3. Closed nested `sub` materializes default and marks `sub` complete in parent `Fields_Set`.
+	check_partial(t, &m, &track, alloc, `{"sub":{"req":5},"a":1}`, true, nil, .Partial, proc(t: ^testing.T, m: ^model.Model(Doc_Root), out: ^Doc_Root, res: model.Partial_Result) {
 		testing.expect_value(t, out.sub.req, i64(5))
 		testing.expect_value(t, out.sub.def, "hi")
-		testing.expect(t, model.was_set(&m, Doc_Root, res.complete, "sub"))
-		testing.expect(t, model.was_set(&m, Doc_Root, res.complete, "a"))
-		testing.expect(t, model.was_set(&m, Doc_Root, out.set, "sub"))
-	}
-	testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect(t, model.was_set(m, Doc_Root, res.complete, "sub") && model.was_set(m, Doc_Root, res.complete, "a") && model.was_set(m, Doc_Root, out.set, "sub"))
+	})
 
-	// 5. Open `Maybe(Sub)` and `^Sub`: exposed once inner opens, parent `Fields_Set` stays unset until closed.
-	{
-		doc := make_cut_doc(t, `{"a":1,"opt":{"req":3}}`)
-		defer tape.destroy(&doc)
-		open := []tape.Step{tape.Name("opt")}
-		out: Doc_Root
-		res := model.load_partial_document(&m, &doc, open, &out, allocator = alloc)
-		defer model.free_value(&out, type_info_of(Doc_Root), alloc)
-		testing.expect_value(t, res.status, model.Partial_Status.Partial)
+	// 4. Open `Maybe(Sub)` and `^Sub`: exposed once inner opens, parent `Fields_Set` stays unset until closed.
+	check_partial(t, &m, &track, alloc, `{"a":1,"opt":{"req":3}}`, true, {tape.Name("opt")}, .Partial, proc(t: ^testing.T, m: ^model.Model(Doc_Root), out: ^Doc_Root, res: model.Partial_Result) {
 		v, has_opt := out.opt.?
 		testing.expect(t, has_opt && v.req == 3)
-		testing.expect(t, !model.was_set(&m, Doc_Root, res.complete, "opt"))
-		testing.expect(t, !model.was_set(&m, Doc_Root, out.set, "opt"))
-	}
-	{
-		doc := make_cut_doc(t, `{"a":1,"ptr":{"req":4}}`)
-		defer tape.destroy(&doc)
-		open := []tape.Step{tape.Name("ptr")}
-		out: Doc_Root
-		res := model.load_partial_document(&m, &doc, open, &out, allocator = alloc)
-		defer model.free_value(&out, type_info_of(Doc_Root), alloc)
-		testing.expect_value(t, res.status, model.Partial_Status.Partial)
+		testing.expect(t, !model.was_set(m, Doc_Root, res.complete, "opt") && !model.was_set(m, Doc_Root, out.set, "opt"))
+	})
+	check_partial(t, &m, &track, alloc, `{"a":1,"ptr":{"req":4}}`, true, {tape.Name("ptr")}, .Partial, proc(t: ^testing.T, m: ^model.Model(Doc_Root), out: ^Doc_Root, res: model.Partial_Result) {
 		testing.expect(t, out.ptr != nil && out.ptr.req == 4)
-		testing.expect(t, !model.was_set(&m, Doc_Root, res.complete, "ptr"))
-	}
-	testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect(t, !model.was_set(m, Doc_Root, res.complete, "ptr"))
+	})
 
-	// 6. Open slice: `minItems` deferred (1 < 2 ok while open), `maxItems` eager (4 > 3 fails immediately).
-	{
-		doc := make_cut_doc(t, `{"a":1,"items":[11]}`)
-		defer tape.destroy(&doc)
-		open := []tape.Step{tape.Name("items")}
-		out: Doc_Root
-		res := model.load_partial_document(&m, &doc, open, &out, allocator = alloc)
-		defer model.free_value(&out, type_info_of(Doc_Root), alloc)
-		testing.expect_value(t, res.status, model.Partial_Status.Partial)
+	// 5. Open slice & fixed array: `minItems`/`Too_Few` deferred while open.
+	check_partial(t, &m, &track, alloc, `{"a":1,"items":[11]}`, true, {tape.Name("items")}, .Partial, proc(t: ^testing.T, m: ^model.Model(Doc_Root), out: ^Doc_Root, res: model.Partial_Result) {
 		testing.expect(t, len(out.items) == 1 && out.items[0] == 11)
-		testing.expect(t, !model.was_set(&m, Doc_Root, res.complete, "items"))
-	}
-	{
-		doc := make_cut_doc(t, `{"a":1,"items":[1,2,3,4]}`)
-		defer tape.destroy(&doc)
-		open := []tape.Step{tape.Name("items")}
-		out: Doc_Root
-		res := model.load_partial_document(&m, &doc, open, &out, allocator = alloc)
-		defer model.error_destroy(res.err, alloc)
-		testing.expect_value(t, res.status, model.Partial_Status.Error)
-		me, is_me := res.err.(model.Model_Error)
-		testing.expectf(t, is_me && me.kind == .Too_Many && me.pointer == "/items", "got %v", res.err)
-	}
-	// Fixed array: `Too_Few` deferred while open, `Too_Many` eager while open.
-	{
-		doc := make_cut_doc(t, `{"a":1,"fixed":[9]}`)
-		defer tape.destroy(&doc)
-		open := []tape.Step{tape.Name("fixed")}
-		out: Doc_Root
-		res := model.load_partial_document(&m, &doc, open, &out, allocator = alloc)
-		defer model.free_value(&out, type_info_of(Doc_Root), alloc)
-		testing.expect_value(t, res.status, model.Partial_Status.Partial)
+		testing.expect(t, !model.was_set(m, Doc_Root, res.complete, "items"))
+	})
+	check_partial(t, &m, &track, alloc, `{"a":1,"fixed":[9]}`, true, {tape.Name("fixed")}, .Partial, proc(t: ^testing.T, _: ^model.Model(Doc_Root), out: ^Doc_Root, _: model.Partial_Result) {
 		testing.expect_value(t, out.fixed[0], i64(9))
-	}
-	{
-		doc := make_cut_doc(t, `{"a":1,"fixed":[1,2,3]}`)
-		defer tape.destroy(&doc)
-		open := []tape.Step{tape.Name("fixed")}
-		out: Doc_Root
-		res := model.load_partial_document(&m, &doc, open, &out, allocator = alloc)
-		defer model.error_destroy(res.err, alloc)
-		testing.expect_value(t, res.status, model.Partial_Status.Error)
-		me, is_me := res.err.(model.Model_Error)
-		testing.expectf(t, is_me && me.kind == .Too_Many && me.pointer == "/fixed", "got %v", res.err)
-	}
-	testing.expect_value(t, len(track.allocation_map), 0)
+	})
 
-	// 7. Open map: closed entries commit, open entry does NOT commit, `minProperties` deferred, `maxProperties` eager.
-	{
-		doc := make_cut_doc(t, `{"a":1,"m":{"done":{"req":1},"wip":{"req":2}}}`)
-		defer tape.destroy(&doc)
-		open := []tape.Step{tape.Name("m"), tape.Name("wip")}
-		out: Doc_Root
-		res := model.load_partial_document(&m, &doc, open, &out, allocator = alloc)
-		defer model.free_value(&out, type_info_of(Doc_Root), alloc)
-		testing.expect_value(t, res.status, model.Partial_Status.Partial)
+	// 6. Open map: closed entries commit, open entry does NOT commit, `minProperties` deferred.
+	check_partial(t, &m, &track, alloc, `{"a":1,"m":{"done":{"req":1},"wip":{"req":2}}}`, true, {tape.Name("m"), tape.Name("wip")}, .Partial, proc(t: ^testing.T, m: ^model.Model(Doc_Root), out: ^Doc_Root, res: model.Partial_Result) {
 		testing.expect_value(t, len(out.m), 1)
 		done_v, has_done := out.m["done"]
 		testing.expect(t, has_done && done_v.req == 1 && done_v.def == "hi")
 		_, has_wip := out.m["wip"]
-		testing.expect(t, !has_wip)
-		testing.expect(t, !model.was_set(&m, Doc_Root, res.complete, "m"))
-	}
-	{
-		doc := make_cut_doc(t, `{"a":1,"m":{"k1":{"req":1},"k2":{"req":2},"k3":{"req":3},"k4":{"req":4}}}`)
-		defer tape.destroy(&doc)
-		open := []tape.Step{tape.Name("m")}
-		out: Doc_Root
-		res := model.load_partial_document(&m, &doc, open, &out, allocator = alloc)
-		defer model.error_destroy(res.err, alloc)
-		testing.expect_value(t, res.status, model.Partial_Status.Error)
-		me, is_me := res.err.(model.Model_Error)
-		testing.expectf(t, is_me && me.kind == .Too_Many && me.pointer == "/m", "got %v", res.err)
-	}
-	testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect(t, !has_wip && !model.was_set(m, Doc_Root, res.complete, "m"))
+	})
 
-	// 8. Complete (non-`.Cut`) document runs all close checks, materializes defaults, and returns `.Complete`.
-	{
-		doc := built(t, `{"a":2,"b":5}`)
-		defer tape.destroy(&doc)
-		out: Doc_Root
-		res := model.load_partial_document(&m, &doc, nil, &out, allocator = alloc)
-		defer model.free_value(&out, type_info_of(Doc_Root), alloc)
-		testing.expect_value(t, res.status, model.Partial_Status.Complete)
+	// 7. Complete (non-`.Cut`) document runs all close checks, materializes defaults, and returns `.Complete`.
+	check_partial(t, &m, &track, alloc, `{"a":2,"b":5}`, false, nil, .Complete, proc(t: ^testing.T, m: ^model.Model(Doc_Root), out: ^Doc_Root, res: model.Partial_Result) {
 		testing.expect_value(t, out.a, i64(2))
 		testing.expect_value(t, out.b, i64(5))
 		testing.expect_value(t, out.def_r, "rootdef")
-		testing.expect(t, model.was_set(&m, Doc_Root, res.complete, "a"))
-		testing.expect(t, model.was_set(&m, Doc_Root, res.complete, "b"))
-		testing.expect(t, !model.was_set(&m, Doc_Root, res.complete, "def_r"))
-	}
-	// Root validator runs on complete document and fails cleanly.
-	{
-		doc := built(t, `{"a":10,"b":5}`)
-		defer tape.destroy(&doc)
-		out: Doc_Root
-		res := model.load_partial_document(&m, &doc, nil, &out, allocator = alloc)
-		defer model.error_destroy(res.err, alloc)
-		testing.expect_value(t, res.status, model.Partial_Status.Error)
-		me, is_me := res.err.(model.Model_Error)
-		testing.expectf(t, is_me && me.kind == .Custom, "got %v", res.err)
-	}
-	testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect(t, model.was_set(m, Doc_Root, res.complete, "a") && model.was_set(m, Doc_Root, res.complete, "b") && !model.was_set(m, Doc_Root, res.complete, "def_r"))
+	})
+
+	// 8. Eager errors while open (closed nested required, slice/fixed/map max bounds) and root validator on complete doc.
+	check_partial_errs(t, &m, &track, alloc, []Partial_Err_Case{
+		{`{"sub":{},"a":1}`, true, nil, .Missing_Field, "/sub/req"},
+		{`{"a":1,"items":[1,2,3,4]}`, true, {tape.Name("items")}, .Too_Many, "/items"},
+		{`{"a":1,"fixed":[1,2,3]}`, true, {tape.Name("fixed")}, .Too_Many, "/fixed"},
+		{`{"a":1,"m":{"k1":{"req":1},"k2":{"req":2},"k3":{"req":3},"k4":{"req":4}}}`, true, {tape.Name("m")}, .Too_Many, "/m"},
+		{`{"a":10,"b":5}`, false, nil, .Custom, ""},
+	})
 }
 
 @(test)
@@ -298,98 +239,30 @@ partial_document_unions_custom_bit_set_and_wide_struct :: proc(t: ^testing.T) {
 	defer mem.tracking_allocator_destroy(&track)
 	alloc := mem.tracking_allocator(&track)
 
-	// Open tagged union without tag key yet -> deferred (not `.No_Arm`).
-	{
-		doc := make_cut_doc(t, `{"shape":{"r":3}}`)
-		defer tape.destroy(&doc)
-		open := []tape.Step{tape.Name("shape")}
-		out: Host
-		res := model.load_partial_document(&m, &doc, open, &out, allocator = alloc)
-		defer model.free_value(&out, type_info_of(Host), alloc)
-		testing.expect_value(t, res.status, model.Partial_Status.Partial)
+	// Open tagged union without tag key yet -> deferred; with known tag key -> decodes open arm partially.
+	check_partial(t, &m, &track, alloc, `{"shape":{"r":3}}`, true, {tape.Name("shape")}, .Partial, proc(t: ^testing.T, _: ^model.Model(Host), out: ^Host, _: model.Partial_Result) {
 		testing.expect_value(t, out.shape, nil)
-	}
-	// Open tagged union WITH unknown tag key -> eager `.No_Arm`.
-	{
-		doc := make_cut_doc(t, `{"shape":{"kind":"Triangle"}}`)
-		defer tape.destroy(&doc)
-		open := []tape.Step{tape.Name("shape")}
-		out: Host
-		res := model.load_partial_document(&m, &doc, open, &out, allocator = alloc)
-		defer model.error_destroy(res.err, alloc)
-		testing.expect_value(t, res.status, model.Partial_Status.Error)
-		me, is_me := res.err.(model.Model_Error)
-		testing.expectf(t, is_me && me.kind == .No_Arm, "got %v", res.err)
-	}
-	// Open tagged union WITH known tag key -> decodes open arm partially.
-	{
-		doc := make_cut_doc(t, `{"shape":{"kind":"Rect","w":4}}`)
-		defer tape.destroy(&doc)
-		open := []tape.Step{tape.Name("shape")}
-		out: Host
-		res := model.load_partial_document(&m, &doc, open, &out, allocator = alloc)
-		defer model.free_value(&out, type_info_of(Host), alloc)
-		testing.expect_value(t, res.status, model.Partial_Status.Partial)
+	})
+	check_partial(t, &m, &track, alloc, `{"shape":{"kind":"Rect","w":4}}`, true, {tape.Name("shape")}, .Partial, proc(t: ^testing.T, m: ^model.Model(Host), out: ^Host, res: model.Partial_Result) {
 		rect, is_rect := out.shape.(Rect)
-		testing.expect(t, is_rect && rect.w == 4)
-		testing.expect(t, !model.was_set(&m, Host, res.complete, "shape"))
-	}
-	// Open custom carrier defers `convert_from`, still validates carrier types eagerly.
-	{
-		doc := make_cut_doc(t, `{"custom":{}}`)
-		defer tape.destroy(&doc)
-		open := []tape.Step{tape.Name("custom")}
-		out: Host
-		res := model.load_partial_document(&m, &doc, open, &out, allocator = alloc)
-		defer model.free_value(&out, type_info_of(Host), alloc)
-		testing.expect_value(t, res.status, model.Partial_Status.Partial)
+		testing.expect(t, is_rect && rect.w == 4 && !model.was_set(m, Host, res.complete, "shape"))
+	})
+	// Open custom carrier defers `convert_from`; open `bit_set` defers `minItems`; open `typed.Raw` stays empty until closed.
+	check_partial(t, &m, &track, alloc, `{"custom":{}}`, true, {tape.Name("custom")}, .Partial, proc(t: ^testing.T, _: ^model.Model(Host), out: ^Host, _: model.Partial_Result) {
 		testing.expect_value(t, out.custom.v, i64(0))
-	}
-	{
-		doc := make_cut_doc(t, `{"custom":{"inner":"bad"}}`)
-		defer tape.destroy(&doc)
-		open := []tape.Step{tape.Name("custom")}
-		out: Host
-		res := model.load_partial_document(&m, &doc, open, &out, allocator = alloc)
-		defer model.error_destroy(res.err, alloc)
-		testing.expect_value(t, res.status, model.Partial_Status.Error)
-		me, is_me := res.err.(model.Model_Error)
-		testing.expectf(t, is_me && me.kind == .Wrong_Kind, "got %v", res.err)
-	}
-	// Open `bit_set`: `minItems` deferred, `maxItems` eager.
-	{
-		doc := make_cut_doc(t, `{"flags":["A"]}`)
-		defer tape.destroy(&doc)
-		open := []tape.Step{tape.Name("flags")}
-		out: Host
-		res := model.load_partial_document(&m, &doc, open, &out, allocator = alloc)
-		defer model.free_value(&out, type_info_of(Host), alloc)
-		testing.expect_value(t, res.status, model.Partial_Status.Partial)
+	})
+	check_partial(t, &m, &track, alloc, `{"flags":["A"]}`, true, {tape.Name("flags")}, .Partial, proc(t: ^testing.T, _: ^model.Model(Host), out: ^Host, _: model.Partial_Result) {
 		testing.expect(t, .A in out.flags)
-	}
-	{
-		doc := make_cut_doc(t, `{"flags":["A","B","C"]}`)
-		defer tape.destroy(&doc)
-		open := []tape.Step{tape.Name("flags")}
-		out: Host
-		res := model.load_partial_document(&m, &doc, open, &out, allocator = alloc)
-		defer model.error_destroy(res.err, alloc)
-		testing.expect_value(t, res.status, model.Partial_Status.Error)
-		me, is_me := res.err.(model.Model_Error)
-		testing.expectf(t, is_me && me.kind == .Too_Many, "got %v", res.err)
-	}
-	// Open `typed.Raw` stays empty until closed.
-	{
-		doc := make_cut_doc(t, `{"raw":{"x":1}}`)
-		defer tape.destroy(&doc)
-		open := []tape.Step{tape.Name("raw")}
-		out: Host
-		res := model.load_partial_document(&m, &doc, open, &out, allocator = alloc)
-		defer model.free_value(&out, type_info_of(Host), alloc)
-		testing.expect_value(t, res.status, model.Partial_Status.Partial)
+	})
+	check_partial(t, &m, &track, alloc, `{"raw":{"x":1}}`, true, {tape.Name("raw")}, .Partial, proc(t: ^testing.T, _: ^model.Model(Host), out: ^Host, _: model.Partial_Result) {
 		testing.expect_value(t, string(out.raw), "")
-	}
-	testing.expect_value(t, len(track.allocation_map), 0)
+	})
+	// Eager errors while open: unknown union tag, wrong carrier type, `bit_set` maxItems.
+	check_partial_errs(t, &m, &track, alloc, []Partial_Err_Case{
+		{`{"shape":{"kind":"Triangle"}}`, true, {tape.Name("shape")}, .No_Arm, ""},
+		{`{"custom":{"inner":"bad"}}`, true, {tape.Name("custom")}, .Wrong_Kind, ""},
+		{`{"flags":["A","B","C"]}`, true, {tape.Name("flags")}, .Too_Many, ""},
+	})
 }
 
 @(test)

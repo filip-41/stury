@@ -1,6 +1,9 @@
 // Platform-independent small-stack read helpers for deep-nesting tests.
 package testkit
 
+import "core:fmt"
+import "core:strings"
+import "core:testing"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
 
@@ -88,3 +91,81 @@ deep_core_read :: proc(
 }
 
 DEEP_CORE_READS :: 4 + DEEP_READS
+
+// Builds `depth` copies of `open`, then `leaf`, then `depth` copies of `close`, in `context.temp_allocator`.
+deep_nested_wrapped :: proc(depth: int, open, leaf, close: string) -> []u8 {
+	b: strings.Builder
+	strings.builder_init_len_cap(&b, 0, depth * (len(open) + len(close)) + len(leaf), context.temp_allocator)
+	for _ in 0 ..< depth {
+		strings.write_string(&b, open)
+	}
+	strings.write_string(&b, leaf)
+	for _ in 0 ..< depth {
+		strings.write_string(&b, close)
+	}
+	return transmute([]u8)strings.to_string(b)
+}
+
+// Builds `depth` nested 1-element binary array prefixes (`prefix_byte`) terminating with a 0 byte.
+deep_nested_byte_prefix :: proc(depth: int, prefix_byte: u8) -> []u8 {
+	text := make([]u8, depth + 1, context.temp_allocator)
+	for i in 0 ..< depth {
+		text[i] = prefix_byte
+	}
+	return text
+}
+
+// Runs `deep_core_read` for nested 1-element binary arrays (e.g. CBOR `0x81`, MsgPack `0x91`), delegating
+// `read == DEEP_CORE_READS` to `unmarshal_fn`.
+deep_read_binary_nested :: proc(
+	read: int,
+	reads: ^tape.Reads,
+	f: ^tape.Format,
+	text: []u8,
+	unmarshal_fn: proc(text: []u8, v: ^Value, opts: tape.Options) -> bool,
+) -> bool {
+	opts := tape.Options{budget = {depth = 200_000}}
+	if read < DEEP_CORE_READS {
+		at: []tape.Step
+		if read == 6 {
+			at = make([]tape.Step, len(text) - 2, context.temp_allocator)
+			for &step in at {
+				step = tape.Index(0)
+			}
+		}
+		return deep_core_read(
+			read, reads, f, text, opts,
+			{tape.Index(0)}, {{tape.Index(0)}, {tape.Index(0), tape.Index(0)}},
+			{{tape.Descend{}, tape.Index(0)}}, .Elements, at,
+		)
+	}
+	v: Value
+	ok := unmarshal_fn(text, &v, opts)
+	value_free(v)
+	return ok
+}
+
+// Runs `expect_reads_on_thread` for `depth` nested 1-element binary arrays prefixed with `prefix_byte`.
+expect_nested_bytes_on_thread :: proc(t: ^testing.T, stack: uint, depth: int, prefix_byte: u8, run: Stack_Read, loc := #caller_location) {
+	text := deep_nested_byte_prefix(depth, prefix_byte)
+	expect_reads_on_thread(t, stack, DEEP_CORE_READS + 1, text, fmt.tprintf("depth %d", depth), run, loc)
+}
+
+// Runs `deep_core_read` for nested markup elements named `tag`, plus `close_end` check at `read == DEEP_CORE_READS`.
+deep_read_markup_nested :: proc(read: int, reads: ^tape.Reads, f: ^tape.Format, text: []u8, tag: string) -> bool {
+	opts := tape.Options{budget = {depth = 200_000}}
+	if read < DEEP_CORE_READS {
+		return deep_core_read(
+			read, reads, f, text, opts,
+			{tape.Name(tag), tape.Name(tag)},
+			{{tape.Name(tag), tape.Name(tag)}},
+			{{tape.Descend{}, tape.Name(tag)}},
+			.Concatenated, nil,
+		)
+	}
+	doc, err := reads.build(f, text, opts, context.allocator)
+	defer tape.destroy(&doc)
+	d, _ := tape.member({&doc, nil}, tape.ROOT, tag)
+	end, ok := doc.format.close_end(&doc, d)
+	return err == nil && ok && end == u64(len(text))
+}

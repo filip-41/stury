@@ -61,19 +61,19 @@ parse_key_path :: proc(at: string, alloc: runtime.Allocator) -> ([]tape.Step, bo
 }
 
 @(private = "file")
-validate_input_family :: proc(o: ^Options, flag: string, fam: engine.Family, label, from_hint: string, allow_null: bool) -> string {
+validate_input_families :: proc(o: ^Options, flag: string, fams: bit_set[engine.Family], label, from_hint: string, allow_null: bool, skip_globs := false) -> string {
 	a := o.allocator
 	if o.null_input {
 		return "" if allow_null else fmt.aprintf("%s cannot be used with --null-input", flag, allocator = a)
 	}
 	if o.has_from {
-		if fe, ok := engine.entry_of_spec(o.from_spec); ok && fe.family != fam {
+		if fe, ok := engine.entry_of_spec(o.from_spec); ok && fe.family not_in fams {
 			return fmt.aprintf("%s applies to %s input, not --from %s", flag, label, fe.name, allocator = a)
 		}
 		return ""
 	}
 	if !o.walked && o.project_config == nil {
-		if o.files_from != "" || o.config_file != "" {
+		if o.files_from != "" || o.config_file != "" || (skip_globs && len(o.globs) > 0) {
 			return ""
 		}
 		for p in o.files {
@@ -94,7 +94,7 @@ validate_input_family :: proc(o: ^Options, flag: string, fam: engine.Family, lab
 				if p == "" { continue }
 				sp, _ := detect_file_spec(o, p)
 				if fe, ok := engine.entry_of_spec(sp); ok {
-					if fe.family == fam { return "" }
+					if fe.family in fams { return "" }
 					if first_bad_path == "" { first_bad_path, first_bad_name = p, fe.name }
 				}
 			}
@@ -103,7 +103,7 @@ validate_input_family :: proc(o: ^Options, flag: string, fam: engine.Family, lab
 			}
 			return ""
 		}
-		if fam == .Json {
+		if .Json in fams {
 			return ""
 		}
 		return fmt.aprintf("%s applies to %s input; pass --from %s for stdin", flag, label, from_hint, allocator = a)
@@ -114,18 +114,22 @@ validate_input_family :: proc(o: ^Options, flag: string, fam: engine.Family, lab
 		if walk_is_unlisted(o, p) {
 			continue
 		}
-		if p != "-" && o.xpath && fam == .Xml {
-			if _, _, ext_ok := detect_path_format(p); !ext_ok {
+		chk_p := p
+		if fp, _, has_frag := split_sheet_fragment(p, false); has_frag {
+			chk_p = fp
+		}
+		if chk_p != "-" && ((o.xpath && .Xml in fams) || (o.css && .Html in fams) || .Sheet in fams) {
+			if _, _, ext_ok := detect_path_format(chk_p); !ext_ok {
 				return ""
 			}
 		}
-		sp, _ := detect_file_spec(o, p)
+		sp, _ := detect_file_spec(o, chk_p)
 		if fe, ok := engine.entry_of_spec(sp); ok {
-			if fe.family == fam {
+			if fe.family in fams {
 				return ""
 			}
 			if first_bad_path == "" {
-				first_bad_path, first_bad_name = p, fe.name
+				first_bad_path, first_bad_name = chk_p, fe.name
 			}
 		}
 	}
@@ -136,58 +140,8 @@ validate_input_family :: proc(o: ^Options, flag: string, fam: engine.Family, lab
 }
 
 @(private = "file")
-validate_input_markup_family :: proc(o: ^Options, flag: string) -> string {
-	a := o.allocator
-	if o.has_from {
-		if fe, ok := engine.entry_of_spec(o.from_spec); ok && fe.family != .Xml && fe.family != .Html {
-			return fmt.aprintf("%s applies to XML/HTML input, not --from %s", flag, fe.name, allocator = a)
-		}
-		return ""
-	}
-	if o.null_input {
-		return ""
-	}
-	if !o.walked && o.project_config == nil {
-		if o.files_from != "" || len(o.globs) > 0 || o.config_file != "" {
-			return ""
-		}
-		for p in o.files {
-			if p != "-" && os.is_dir(p) {
-				return ""
-			}
-		}
-	}
-	if len(o.files) == 0 {
-		if o.walked {
-			return ""
-		}
-		return fmt.aprintf("%s applies to XML/HTML input; pass --from xml or --from html for stdin", flag, allocator = a)
-	}
-	first_bad_path := ""
-	first_bad_name := ""
-	for p in o.files {
-		if walk_is_unlisted(o, p) {
-			continue
-		}
-		if p != "-" && (o.xpath || o.css) {
-			if _, _, ext_ok := detect_path_format(p); !ext_ok {
-				return ""
-			}
-		}
-		sp, _ := detect_file_spec(o, p)
-		if fe, ok := engine.entry_of_spec(sp); ok {
-			if fe.family == .Xml || fe.family == .Html {
-				return ""
-			}
-			if first_bad_path == "" {
-				first_bad_path, first_bad_name = p, fe.name
-			}
-		}
-	}
-	if first_bad_path != "" {
-		return fmt.aprintf("%s applies to XML/HTML input, not %s (%s)", flag, first_bad_path, first_bad_name, allocator = a)
-	}
-	return ""
+validate_input_family :: proc(o: ^Options, flag: string, fam: engine.Family, label, from_hint: string, allow_null: bool) -> string {
+	return validate_input_families(o, flag, {fam}, label, from_hint, allow_null)
 }
 
 @(private = "file")
@@ -206,7 +160,7 @@ validate_resolved_input_families :: proc(o: ^Options) -> string {
 		if e := validate_input_family(o, "--xml-arrays", .Xml, "XML", "xml", allow_null = true); e != "" { return e }
 	}
 	if .With_Attrs in o.cli_set {
-		if e := validate_input_markup_family(o, "--with-attrs"); e != "" { return e }
+		if e := validate_input_families(o, "--with-attrs", {.Xml, .Html}, "XML/HTML", "xml or --from html", allow_null = true, skip_globs = true); e != "" { return e }
 	}
 	if .Unread_Entities in o.cli_set {
 		if e := validate_input_family(o, "--unread-entities", .Xml, "XML", "xml", allow_null = false); e != "" { return e }
@@ -224,10 +178,15 @@ validate_resolved_input_families :: proc(o: ^Options) -> string {
 		{.Skip_Hidden_Sheets, "--skip-hidden-sheets"},
 		{.Skip_Hidden_Rows, "--skip-hidden-rows"},
 		{.Skip_Hidden_Cols, "--skip-hidden-cols"},
+		{.Fill_Merged, "--fill-merged"},
+		{.Defined_Name, "--defined-name"},
 	}) {
 		if sf.flag in o.cli_set {
 			if e := validate_input_family(o, sf.name, .Sheet, "XLSX/ODS", "xlsx", allow_null = false); e != "" { return e }
 		}
+	}
+	if .Table in o.cli_set && o.sheet_in.selector == .Table {
+		if e := validate_input_family(o, "--table", .Sheet, "XLSX/ODS", "xlsx", allow_null = false); e != "" { return e }
 	}
 	if .Sheet in o.cli_set && !to_is_family(o, .Sheet) {
 		if e := validate_input_family(o, "--sheet", .Sheet, "XLSX/ODS", "xlsx", allow_null = false); e != "" { return e }
@@ -399,7 +358,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.report_set && is_diff && o.compat != .None && !((cmd == .Schema && sv == .Diff) || o.diff_shape || (o.old_schema != "" && o.new_schema != "")), "--report on diff --compat requires two schemas (--old-schema/--new-schema, --shape, or schema diff)"},
 		{is_diff && o.compat != .None && !((cmd == .Schema && sv == .Diff) || o.diff_shape || (o.old_schema != "" && o.new_schema != "")), "--compat requires two schemas (--old-schema/--new-schema, --shape, or schema diff)"},
 		{o.config_json && cmd != .Config, "--json only applies to config; use --report json for check and --report ndjson for diff"},
-		{o.diff_facts && cmd != .Diff && cmd != .Fmt && cmd != .Run && !(cmd == .Edit && has_edit_patch), "--facts only applies to queries, diff, fmt, and edit --patch/--merge-patch"},
+		{o.facts && cmd != .Diff && cmd != .Fmt && cmd != .Run && !(cmd == .Edit && has_edit_patch), "--facts only applies to queries, diff, fmt, and edit --patch/--merge-patch"},
 		{o.with_attrs && cmd != .Run && cmd != .Fmt, "--with-attrs only applies to queries and fmt"},
 		{(.Xml_Mixed in o.cli_set) && cmd != .Run && cmd != .Fmt, "--xml-mixed only applies to queries and fmt"},
 		{o.with_attrs && (o.xpath || o.css), "--with-attrs cannot be combined with --xpath or --css"},
@@ -446,8 +405,37 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 	has_layout_opt := o.compact || o.indent_set || o.tab || o.sort_keys || o.ascii
 	has_raw_opt := o.raw || o.join || o.raw0
 	has_dsv_out_opt := o.dsv_out_set || o.grow_header
+	// Per-source sheet fragments (`book.xlsx#Sheet`, `book.xlsx#A1:D10`, `book.xlsx#table:Name`).
+	// Single-file commands normalize into `o.sheet_in`; multi-file commands validate conflicts upfront
+	// and resolve each file's fragment via `resolve_file_sheet_fragment` at open time.
+	// `diff` handles per-side fragments in `verb_diff.odin`; `--with` / SQL URIs handle theirs in `query_preload.odin`.
+	if len(o.files) > 0 && cmd != .Diff && cmd != .Inspect {
+		sheet_table_conflict := o.schema_table != "" && !(o.schema_file != "" && is_ddl_schema_path(o.schema_file))
+		if len(o.files) == 1 {
+			if fpath, frag, has_frag := split_sheet_fragment_for_spec(o.files[0], o.has_from, o.from_spec); has_frag {
+				if o.sheet_in.sheet != "" || o.sheet_in.all_sheets || sheet_table_conflict {
+					return strings.clone("cannot combine a path#sheet fragment with --sheet, --all-sheets, --table, --range, or --defined-name", a)
+				}
+				fso := sheet_opts_from_fragment(frag)
+				o.files[0] = fpath
+				o.sheet_in.sheet = fso.sheet
+				o.sheet_in.selector = fso.selector
+				o.cli_set += {cli_flag_for_sheet_selector(fso.selector)}
+			}
+		} else {
+			for p in o.files {
+				if _, _, has_frag := split_sheet_fragment_for_spec(p, o.has_from, o.from_spec); has_frag {
+					if o.sheet_in.sheet != "" || o.sheet_in.all_sheets || sheet_table_conflict {
+						return strings.clone("cannot combine a path#sheet fragment with --sheet, --all-sheets, --table, --range, or --defined-name", a)
+					}
+					break
+				}
+			}
+		}
+	}
+
 	// Route `--table NAME` to Excel Table selection when not paired with a SQL DDL schema
-	// and either the command is Run/Edit or the input format is a spreadsheet (`.Sheet`, including `schema infer`).
+	// and either the command is Run/Edit/schema infer or the input format is a spreadsheet (`.Sheet`).
 	if o.schema_table != "" && o.old_schema == "" && o.new_schema == "" && (cmd != .Schema || is_infer) {
 		is_ddl_schema := o.schema_file != "" && is_ddl_schema_path(o.schema_file)
 		if !is_ddl_schema {
@@ -461,9 +449,9 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 					is_sheet_in = true
 				}
 			}
-			if ((cmd == .Run || cmd == .Edit) && o.schema_file == "") || is_sheet_in {
-				if o.sheet_in.selector != .Table && o.sheet_in.sheet != "" {
-					return strings.clone("--table cannot be combined with --sheet or --range", a)
+			if ((cmd == .Run || cmd == .Edit || is_infer) && o.schema_file == "") || is_sheet_in {
+				if o.sheet_in.sheet != "" {
+					return strings.clone("--table cannot be combined with --sheet, --range, or --defined-name", a)
 				}
 				o.sheet_in.sheet = o.schema_table
 				o.sheet_in.selector = .Table
@@ -498,10 +486,10 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.emit_patch && cmd != .Diff && !(cmd == .Schema && sv == .Diff), "--emit-patch only applies to diff"},
 		{o.emit_merge_patch && cmd != .Diff && !(cmd == .Schema && sv == .Diff), "--emit-merge-patch only applies to diff"},
 		{o.emit_patch && o.emit_merge_patch, "--emit-patch and --emit-merge-patch are mutually exclusive"},
-		{(o.emit_patch || o.emit_merge_patch) && (o.diff_arrays != .Sequence || len(o.diff_keys_raw) > 0 || o.diff_facts || o.report == .Ndjson), "--set, --position, --key, --facts, and --report ndjson cannot be combined with --emit-patch or --emit-merge-patch"},
-		{is_diff_two_schema && (o.emit_patch || o.emit_merge_patch || o.diff_arrays != .Sequence || len(o.diff_keys_raw) > 0 || o.diff_facts || o.diff_shape || o.ranges || o.seq), "--emit-patch, --emit-merge-patch, --set, --position, --key, --facts, --shape, --ranges, and --seq cannot be combined with two-schema diff"},
+		{(o.emit_patch || o.emit_merge_patch) && (o.diff_arrays != .Sequence || len(o.diff_keys_raw) > 0 || o.facts || o.report == .Ndjson), "--set, --position, --key, --facts, and --report ndjson cannot be combined with --emit-patch or --emit-merge-patch"},
+		{is_diff_two_schema && (o.emit_patch || o.emit_merge_patch || o.diff_arrays != .Sequence || len(o.diff_keys_raw) > 0 || o.facts || o.diff_shape || o.ranges || o.seq), "--emit-patch, --emit-merge-patch, --set, --position, --key, --facts, --shape, --ranges, and --seq cannot be combined with two-schema diff"},
 		{o.diff_shape && (o.emit_patch || o.emit_merge_patch || o.diff_arrays != .Sequence || len(o.diff_keys_raw) > 0 || o.old_schema != "" || o.new_schema != ""), "--shape cannot be combined with --emit-patch, --emit-merge-patch, --set, --position, --key, --old-schema or --new-schema"},
-		{single_schema_drift && (o.emit_patch || o.emit_merge_patch || o.diff_arrays != .Sequence || len(o.diff_keys_raw) > 0 || o.diff_facts), "--emit-patch, --emit-merge-patch, --set, --position, --key and --facts cannot be combined with single-schema drift"},
+		{single_schema_drift && (o.emit_patch || o.emit_merge_patch || o.diff_arrays != .Sequence || len(o.diff_keys_raw) > 0 || o.facts), "--emit-patch, --emit-merge-patch, --set, --position, --key and --facts cannot be combined with single-schema drift"},
 		{single_schema_drift && len(o.files) != 1, "--old-schema/--new-schema drift takes exactly one data file"},
 		{o.old_schema != "" && o.new_schema != "" && len(o.files) != 0, "--old-schema/--new-schema takes no positional files"},
 		{(o.patch_file != "" || o.merge_patch_file != "") && cmd != .Edit, "--patch/--merge-patch file only applies to edit"},
@@ -512,9 +500,9 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{len(o.diff_ignore_paths) > 0 && cmd != .Diff, "--ignore-path only applies to diff"},
 		{len(o.diff_ignore_paths) > 0 && (is_diff_two_schema || o.diff_shape || single_schema_drift || o.emit_merge_patch), "--ignore-path cannot be combined with schema diff, --shape, or --emit-merge-patch"},
 		{o.max_width > 0 && cmd != .Run && cmd != .Fmt && cmd != .Inspect, "--max-width only applies to --to table and --to markdown"},
-		{o.max_width > 0 && o.to_render == .None && o.output_file == "", "--max-width requires --to table or --to markdown"},
+		{o.max_width > 0 && o.to_render == .None, "--max-width requires --to table or --to markdown"},
 		{o.diff_shape && !is_diff, "--shape only applies to diff"},
-		{o.diff_shape && o.diff_facts, "--facts cannot be combined with diff --shape"},
+		{o.diff_shape && o.facts, "--facts cannot be combined with diff --shape"},
 		{o.compat != .None && !is_diff, "--compat only applies to diff and schema diff"},
 		{o.ranges && !(is_diff || is_infer), "--ranges only applies to schema infer and diff"},
 		{o.count > 0 && !is_sample, "--count only applies to schema sample"},
@@ -585,9 +573,12 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		if .Unread_Entities in o.cli_set { return "--unread-entities" }
 		if .Non_Finite in o.cli_set { return "--non-finite" }
 		if o.yaml_schema_set { return "--yaml-schema" }
-		if o.sheet_in.sheet != "" { return "--sheet/--table/--range" }
+		if o.sheet_in.sheet != "" { return "--sheet/--table/--range/--defined-name" }
+		if o.out_sheet != "" { return "--out-sheet" }
+		if o.sheet_out_flags != {} { return "--xlsx-*" }
 		if o.sheet_in.all_sheets { return "--all-sheets" }
 		if o.sheet_in.header_row != 0 { return "--header-row" }
+		if .Fill_Merged in o.sheet_in.flags && (o.sheet_in.flags - {.Fill_Merged}) == {} { return "--fill-merged" }
 		if o.sheet_in.flags != {} { return "--skip-hidden-*" }
 		if o.grow_header { return "--grow-header" }
 		if o.dsv_out_set { return "DSV output options" }
@@ -597,25 +588,25 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 	if cmd == .Fmt && (has_raw_opt || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || o.each || has_prov || len(o.vars) > 0 || len(o.lib_dirs) > 0 || o.budget.steps > 0) {
 		return fmt.aprintf("%s cannot be combined with fmt", first_bad_opt(o), allocator = a)
 	}
-	if is_check && (o.has_to || has_layout_opt || has_raw_opt || o.color_mode != .Auto || has_dsv_out_opt || o.exit_status || o.stream || o.stream_errors || has_prov) {
+	if is_check && (o.has_to || has_layout_opt || has_raw_opt || o.color_mode != .Auto || has_dsv_out_opt || o.out_sheet != "" || o.sheet_out_flags != {} || o.exit_status || o.stream || o.stream_errors || has_prov) {
 		return fmt.aprintf("%s cannot be combined with check", first_bad_opt(o), allocator = a)
 	}
-	if cmd == .Edit && ((o.color_mode == .Never && !o.diff_preview) || o.explain || o.schema_file != "" || o.schema_table != "" || o.schema_ref != "" || len(o.schema_ref_maps) > 0 || o.schema_draft != nil || o.format_assert || o.no_formats != {} || o.skip_bad || o.quarantine != "" || o.each || has_prov) {
+	if cmd == .Edit && ((o.color_mode == .Never && !o.diff_preview) || o.explain || o.out_sheet != "" || o.sheet_out_flags != {} || o.schema_file != "" || o.schema_table != "" || o.schema_ref != "" || len(o.schema_ref_maps) > 0 || o.schema_draft != nil || o.format_assert || o.no_formats != {} || o.skip_bad || o.quarantine != "" || o.each || has_prov) {
 		return fmt.aprintf("%s does not apply to edit", first_bad_opt(o), allocator = a)
 	}
-	if is_diff && (o.has_to || has_raw_opt || has_dsv_out_opt || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || has_prov || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0 || o.skip_bad || o.quarantine != "" || o.budget.steps > 0) {
+	if is_diff && (o.has_to || has_raw_opt || has_dsv_out_opt || o.out_sheet != "" || o.sheet_out_flags != {} || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || has_prov || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0 || o.skip_bad || o.quarantine != "" || o.budget.steps > 0) {
 		return fmt.aprintf("%s does not apply to diff", first_bad_opt(o), allocator = a)
 	}
-	if is_infer && (o.schema_file != "" || o.schema_table != "" || o.schema_ref != "" || len(o.schema_ref_maps) > 0 || o.schema_draft != nil || o.format_assert || o.no_formats != {} || o.skip_bad || o.quarantine != "" || o.budget.steps > 0 || has_raw_opt || o.color_mode != .Auto || o.grow_header || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || has_prov || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0) {
+	if is_infer && (o.out_sheet != "" || o.sheet_out_flags != {} || o.schema_file != "" || o.schema_table != "" || o.schema_ref != "" || len(o.schema_ref_maps) > 0 || o.schema_draft != nil || o.format_assert || o.no_formats != {} || o.skip_bad || o.quarantine != "" || o.budget.steps > 0 || has_raw_opt || o.color_mode != .Auto || o.grow_header || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || has_prov || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0) {
 		return fmt.aprintf("%s does not apply to schema infer", first_bad_opt(o), allocator = a)
 	}
-	if is_sample && (o.skip_bad || o.quarantine != "" || o.budget.steps > 0 || o.seq || (.Unread_Entities in o.cli_set) || (.Non_Finite in o.cli_set) || o.grow_header || has_raw_opt || o.color_mode != .Auto || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || has_prov || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0) {
+	if is_sample && (o.out_sheet != "" || o.sheet_out_flags != {} || o.skip_bad || o.quarantine != "" || o.budget.steps > 0 || o.seq || (.Unread_Entities in o.cli_set) || (.Non_Finite in o.cli_set) || o.grow_header || has_raw_opt || o.color_mode != .Auto || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || has_prov || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0) {
 		return fmt.aprintf("%s does not apply to schema sample", first_bad_opt(o), allocator = a)
 	}
-	if is_odin && (o.has_to || has_layout_opt || has_raw_opt || o.color_mode != .Auto || has_dsv_out_opt || o.skip_bad || o.quarantine != "" || o.budget.steps > 0 || o.seq || (.Unread_Entities in o.cli_set) || (.Non_Finite in o.cli_set) || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || has_prov || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0) {
+	if is_odin && (o.has_to || has_layout_opt || has_raw_opt || o.color_mode != .Auto || has_dsv_out_opt || o.out_sheet != "" || o.sheet_out_flags != {} || o.skip_bad || o.quarantine != "" || o.budget.steps > 0 || o.seq || (.Unread_Entities in o.cli_set) || (.Non_Finite in o.cli_set) || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || has_prov || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0) {
 		return fmt.aprintf("%s does not apply to schema odin", first_bad_opt(o), allocator = a)
 	}
-	if cmd == .Inspect && (has_raw_opt || (o.color_mode != .Auto && o.to_render != .Table) || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || has_prov || o.explain || o.each || o.skip_bad || o.quarantine != "" || o.schema_file != "" || o.schema_table != "" || o.schema_ref != "" || len(o.schema_ref_maps) > 0 || o.schema_draft != nil || o.format_assert || o.no_formats != {} || o.budget.steps > 0 || len(o.vars) > 0 || len(o.lib_dirs) > 0 || o.seq || o.xml_arrays_set || (.Unread_Entities in o.cli_set) || (.Non_Finite in o.cli_set) || o.yaml_schema_set || o.sheet_in.sheet != "" || o.sheet_in.all_sheets || o.sheet_in.header_row != 0 || o.sheet_in.flags != {} || o.grow_header) {
+	if cmd == .Inspect && (has_raw_opt || (o.color_mode != .Auto && o.to_render != .Table) || o.out_sheet != "" || o.sheet_out_flags != {} || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || has_prov || o.explain || o.each || o.skip_bad || o.quarantine != "" || o.schema_file != "" || o.schema_table != "" || o.schema_ref != "" || len(o.schema_ref_maps) > 0 || o.schema_draft != nil || o.format_assert || o.no_formats != {} || o.budget.steps > 0 || len(o.vars) > 0 || len(o.lib_dirs) > 0 || o.seq || o.xml_arrays_set || (.Unread_Entities in o.cli_set) || (.Non_Finite in o.cli_set) || o.yaml_schema_set || o.sheet_in.sheet != "" || o.sheet_in.all_sheets || o.sheet_in.header_row != 0 || o.sheet_in.flags != {} || o.grow_header) {
 		return fmt.aprintf("%s does not apply to inspect", first_bad_opt(o), allocator = a)
 	}
 	filter_from_stdin := o.from_file && ((is_check && o.check_filter == "-") || (!is_check && o.filter == "-"))
@@ -655,7 +646,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		}
 	}
 	if o.sheet_in.sheet != "" && o.sheet_in.all_sheets {
-		sel_flag := "--table" if o.sheet_in.selector == .Table else "--range" if o.sheet_in.selector == .Range else "--sheet"
+		sel_flag := "--table" if o.sheet_in.selector == .Table else "--range" if o.sheet_in.selector == .Range else "--defined-name" if o.sheet_in.selector == .Defined_Name else "--sheet"
 		return fmt.aprintf("%s and --all-sheets are mutually exclusive", sel_flag, allocator = a)
 	}
 	if o.dsv_in_set && o.has_from {
@@ -693,14 +684,62 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 	if .Skip_Hidden_Cols in o.sheet_in.flags {
 		if e := validate_input_family(o, "--skip-hidden-cols", .Sheet, "XLSX/ODS", "xlsx", allow_null = false); e != "" { return e }
 	}
+	if .Fill_Merged in o.sheet_in.flags {
+		if e := validate_input_family(o, "--fill-merged", .Sheet, "XLSX/ODS", "xlsx", allow_null = false); e != "" { return e }
+	}
 	if o.sheet_in.sheet != "" && (!to_is_family(o, .Sheet) || o.sheet_in.selector != .Sheet) {
 		flag_name := "--sheet"
 		if o.sheet_in.selector == .Table {
 			flag_name = "--table"
 		} else if o.sheet_in.selector == .Range {
 			flag_name = "--range"
+		} else if o.sheet_in.selector == .Defined_Name {
+			flag_name = "--defined-name"
 		}
 		if e := validate_input_family(o, flag_name, .Sheet, "XLSX/ODS", "xlsx", allow_null = false); e != "" { return e }
+	}
+	if o.out_sheet != "" {
+		if o.sheet_in.all_sheets {
+			return strings.clone("--out-sheet and --all-sheets are mutually exclusive", a)
+		}
+		out_is_sheet := to_is_family(o, .Sheet)
+		if !out_is_sheet && !o.has_to && o.output_file != "" {
+			if oe, _, ok := engine.format_of_path(o.output_file); ok && oe.family == .Sheet {
+				out_is_sheet = true
+			}
+		}
+		if !out_is_sheet && cmd == .Fmt && !o.has_to {
+			if o.has_from {
+				if fe, ok := engine.entry_of_spec(o.from_spec); ok && fe.family == .Sheet { out_is_sheet = true }
+			} else if len(o.files) > 0 {
+				if fe, _, ok := engine.format_of_path(o.files[0]); ok && fe.family == .Sheet { out_is_sheet = true }
+			} else {
+				out_is_sheet = true // stdin fmt may probe as .Sheet
+			}
+		}
+		if !out_is_sheet {
+			return strings.clone("--out-sheet requires XLSX/ODS output (--to xlsx, --to ods, or -o *.xlsx/*.ods)", a)
+		}
+	}
+	if o.sheet_out_flags != {} {
+		out_is_xlsx := o.has_to && o.to_render == .None && o.to_spec == engine.spec_of_id(.Xlsx)
+		if !out_is_xlsx && !o.has_to && o.output_file != "" {
+			if oe, _, ok := engine.format_of_path(o.output_file); ok && oe.id == .Xlsx {
+				out_is_xlsx = true
+			}
+		}
+		if !out_is_xlsx && cmd == .Fmt && !o.has_to {
+			if o.has_from {
+				if fe, ok := engine.entry_of_spec(o.from_spec); ok && fe.id == .Xlsx { out_is_xlsx = true }
+			} else if len(o.files) > 0 {
+				if fe, _, ok := engine.format_of_path(o.files[0]); ok && fe.id == .Xlsx { out_is_xlsx = true }
+			} else {
+				out_is_xlsx = true
+			}
+		}
+		if !out_is_xlsx {
+			return strings.clone("--xlsx-* options require XLSX output (--to xlsx or -o *.xlsx)", a)
+		}
 	}
 	if o.xml_arrays_set {
 		has_one_diff_schema := (o.old_schema != "") != (o.new_schema != "")
@@ -717,7 +756,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		if e := validate_input_family(o, "--unread-entities", .Xml, "XML", "xml", allow_null = false); e != "" { return e }
 	}
 	if .With_Attrs in o.cli_set {
-		if e := validate_input_markup_family(o, "--with-attrs"); e != "" { return e }
+		if e := validate_input_families(o, "--with-attrs", {.Xml, .Html}, "XML/HTML", "xml or --from html", allow_null = true, skip_globs = true); e != "" { return e }
 	}
 	if o.yaml_schema_set && !to_is_family(o, .Yaml) {
 		if e := validate_input_family(o, "--yaml-schema", .Yaml, "YAML", "yaml", allow_null = false); e != "" { return e }
@@ -783,7 +822,11 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.quarantine != "" && o.stream && o.stream_errors, "--stream-errors tells a bad record as an event, so --quarantine cannot go with it"},
 		{o.skip_bad && o.stream && o.stream_errors, "--stream-errors with --stream cannot be combined with --skip-bad"},
 		{cmd == .Edit && o.has_to && !has_edit_patch, "edit rewrites each file in its own format, so --to cannot be used"},
-		{cmd == .Edit && (o.raw || o.join || o.raw0 || (o.color_mode == .Always && !o.diff_preview) || o.null_input || o.stream || o.stream_errors || (has_edit_patch && (o.raw_input || o.slurp))), "invalid option combination with edit"},
+		{cmd == .Edit && (o.raw || o.join || o.raw0), "--raw-output, --join-output, and --raw-output0 cannot be combined with edit"},
+		{cmd == .Edit && o.color_mode == .Always && !o.diff_preview, "--color-output with edit requires --diff"},
+		{cmd == .Edit && o.null_input, "--null-input cannot be combined with edit"},
+		{cmd == .Edit && (o.stream || o.stream_errors), "--stream and --stream-errors cannot be combined with edit"},
+		{cmd == .Edit && has_edit_patch && (o.raw_input || o.slurp), "--raw-input and --slurp cannot be combined with edit --patch/--merge-patch"},
 	}
 	for r in tail_rules { if r.bad { return strings.clone(r.msg, a) } }
 	if o.has_to {
@@ -886,7 +929,9 @@ parse_with_spec :: proc(raw: string, a: runtime.Allocator) -> (ws: With_Spec, er
 		return {}, fmt.aprintf("--with variable name %q conflicts with built-in jq variable", name, allocator = a)
 	}
 
-	colon1 := strings.index_byte(rhs, ':')
+	hash_pos := strings.index_byte(rhs, '#')
+	colon_search := rhs[:hash_pos] if hash_pos >= 0 else rhs
+	colon1 := strings.index_byte(colon_search, ':')
 	is_win_drive := colon1 == 1 && len(rhs) >= 2 && ((rhs[0] >= 'a' && rhs[0] <= 'z') || (rhs[0] >= 'A' && rhs[0] <= 'Z'))
 	if colon1 == 0 {
 		if os.exists(rhs) { return {name = name, path = rhs}, "" }
@@ -894,7 +939,7 @@ parse_with_spec :: proc(raw: string, a: runtime.Allocator) -> (ws: With_Spec, er
 	}
 	if colon1 > 0 && !is_win_drive && !has_path_sep(rhs[:colon1]) {
 		// Check multi-colon format specifiers first (e.g. `yaml:merge:file.yaml`, `cbor:preferred:file.cbor`).
-		if colon2_rel := strings.index_byte(rhs[colon1 + 1:], ':'); colon2_rel > 0 {
+		if colon2_rel := strings.index_byte(colon_search[colon1 + 1:], ':'); colon2_rel > 0 {
 			colon2 := colon1 + 1 + colon2_rel
 			if !has_path_sep(rhs[colon1 + 1:colon2]) {
 				if sp2, fr2, ok2 := parse_format(rhs[:colon2]); ok2 {

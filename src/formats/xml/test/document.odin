@@ -9,34 +9,92 @@ import "stury:testkit"
 import "stury:formats/xml"
 
 @(test)
-elements_build_values_by_their_name :: proc(t: ^testing.T) {
+elements_whitespace_and_inference_values :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	doc, ok := built(t, `<?xml version="1.0"?><a><b>x &amp; y</b><c/><d><![CDATA[<z>]]></d><e>1<!--c-->2</e></a>`)
-	if !ok {
-		return
+	defer free_all(context.temp_allocator)
+	Check :: struct {
+		path: []string,
+		text: string,
+		kind: tape.Kind,
 	}
-	s, k := testkit.text_at(&doc, "a", "b")
-	testing.expect_value(t, s, "x & y")
-	testing.expect_value(t, k, tape.Kind.String)
-	_, k = testkit.text_at(&doc, "a", "c")
-	testing.expect_value(t, k, tape.Kind.Null)
-	s, _ = testkit.text_at(&doc, "a", "d")
-	testing.expect_value(t, s, "<z>")
-	s, _ = testkit.text_at(&doc, "a", "e")
-	testing.expect_value(t, s, "12")
-}
+	Case :: struct {
+		src:    string,
+		opts:   xml.Options,
+		checks: []Check,
+	}
+	infer_opts := xml.Options{format = xml.Xml_Options{infer = true}}
+	infer_src := `<a><n>12</n><t>true</t><s> 1</s><e><!--x--></e></a>`
+	decoded_num_src := strings.concatenate({"<a><d>&#49;2</d><p><?", strings.repeat("x", 200, context.temp_allocator), "?>7.5</p></a>"}, context.temp_allocator)
+	for tc in ([?]Case{
+		{
+			src = `<?xml version="1.0"?><a><b>x &amp; y</b><c/><d><![CDATA[<z>]]></d><e>1<!--c-->2</e></a>`,
+			checks = {
+				{{"a", "b"}, "x & y", .String},
+				{{"a", "c"}, "", .Null},
+				{{"a", "d"}, "<z>", .String},
+				{{"a", "e"}, "12", .String},
+			},
+		},
+		{
+			src = "<r><a>\r\n</a><b> \r \r\n</b></r>",
+			checks = {
+				{{"r", "a"}, "\n", .String},
+				{{"r", "b"}, " \n \n", .String},
+			},
+		},
+		{
+			src = infer_src,
+			checks = {
+				{{"a", "n"}, "12", .String},
+				{{"a", "e"}, "", .Null},
+			},
+		},
+		{
+			src = infer_src,
+			opts = infer_opts,
+			checks = {
+				{{"a", "n"}, "", .Number},
+				{{"a", "t"}, "", .True},
+				{{"a", "s"}, " 1", .String},
+			},
+		},
+		// A text that holds a reference or markup is not one span of digits, so an inferring read leaves it a string.
+		{
+			src = decoded_num_src,
+			opts = infer_opts,
+			checks = {
+				{{"a", "d"}, "12", .String},
+				{{"a", "p"}, "7.5", .String},
+			},
+		},
+	}) {
+		doc, ok := built(t, tc.src, tc.opts)
+		if !ok {
+			continue
+		}
+		for ch in tc.checks {
+			s, k := testkit.text_at(&doc, ..ch.path)
+			testing.expect_value(t, k, ch.kind)
+			if ch.text != "" {
+				testing.expect_value(t, s, ch.text)
+			}
+		}
+	}
 
-@(test)
-line_ends_in_white_space_text_read_as_lf :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	doc, ok := built(t, "<r><a>\r\n</a><b> \r \r\n</b></r>")
-	if !ok {
-		return
+	if inferred, ok := built(t, infer_src, infer_opts); ok {
+		n, _ := testkit.member_at(&inferred, {"a", "n"})
+		num, nok := xml.node_number(&inferred, n)
+		testing.expect_value(t, nok, true)
+		testing.expect_value(t, num, xml.Number{12, .Int})
 	}
-	s, _ := testkit.text_at(&doc, "r", "a")
-	testing.expect_value(t, s, "\n")
-	s, _ = testkit.text_at(&doc, "r", "b")
-	testing.expect_value(t, s, " \n \n")
+	if plain, ok := built(t, "<a><d>12</d><p>7.5</p></a>", infer_opts); ok {
+		_, k := testkit.text_at(&plain, "a", "d")
+		testing.expect_value(t, k, tape.Kind.Number)
+		p, _ := testkit.member_at(&plain, {"a", "p"})
+		num, _ := xml.node_number(&plain, p)
+		testing.expect_value(t, num.kind, xml.Number_Kind.Float)
+		testing.expect_value(t, transmute(f64)num.bits, 7.5)
+	}
 }
 
 // A repeated name reads as a group, which the default policy takes by its first member, and `.Last` by its last.
@@ -73,54 +131,6 @@ text_between_children_is_the_text_member :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, len(runs), 2)
 	testing.expect(t, len(runs) == 2 && runs[0] == "t" && runs[1] == "u\nv")
-}
-
-@(test)
-inference_types_a_text_value_only_when_asked :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	text := `<a><n>12</n><t>true</t><s> 1</s><e><!--x--></e></a>`
-	plain, _ := built(t, text)
-	_, k := testkit.text_at(&plain, "a", "n")
-	testing.expect_value(t, k, tape.Kind.String)
-	_, k = testkit.text_at(&plain, "a", "e")
-	testing.expect_value(t, k, tape.Kind.Null)
-	inferred, _ := built(t, text, {format = xml.Xml_Options{infer = true}})
-	_, k = testkit.text_at(&inferred, "a", "n")
-	testing.expect_value(t, k, tape.Kind.Number)
-	_, k = testkit.text_at(&inferred, "a", "t")
-	testing.expect_value(t, k, tape.Kind.True)
-	_, k = testkit.text_at(&inferred, "a", "s")
-	testing.expect_value(t, k, tape.Kind.String)
-	n, _ := testkit.member_at(&inferred, {"a", "n"})
-	num, ok := xml.node_number(&inferred, n)
-	testing.expect_value(t, ok, true)
-	testing.expect_value(t, num, xml.Number{12, .Int})
-}
-
-// A text that holds a reference or markup is not one span of digits, so an inferring read leaves it a string whose
-// decoded text is its digits.
-@(test)
-a_decoded_number_stays_a_string :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	defer free_all(context.temp_allocator)
-	text := strings.concatenate({"<a><d>&#49;2</d><p><?", strings.repeat("x", 200, context.temp_allocator), "?>7.5</p></a>"}, context.temp_allocator)
-	doc, ok := built(t, text, {format = xml.Xml_Options{infer = true}})
-	if !ok {
-		return
-	}
-	s, k := testkit.text_at(&doc, "a", "d")
-	testing.expect_value(t, s, "12")
-	testing.expect_value(t, k, tape.Kind.String)
-	s, k = testkit.text_at(&doc, "a", "p")
-	testing.expect_value(t, s, "7.5")
-	testing.expect_value(t, k, tape.Kind.String)
-	plain, _ := built(t, "<a><d>12</d><p>7.5</p></a>", {format = xml.Xml_Options{infer = true}})
-	_, k = testkit.text_at(&plain, "a", "d")
-	testing.expect_value(t, k, tape.Kind.Number)
-	p, _ := testkit.member_at(&plain, {"a", "p"})
-	num, _ := xml.node_number(&plain, p)
-	testing.expect_value(t, num.kind, xml.Number_Kind.Float)
-	testing.expect_value(t, transmute(f64)num.bits, 7.5)
 }
 
 @(test)

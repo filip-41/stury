@@ -985,16 +985,6 @@ json_partial_wide_struct_window_overwrite_and_oom :: proc(t: ^testing.T) {
 
 	// 4. Failing-allocator OOM sweep on streaming `partial_feed` (zero leaks at every failure point!).
 	{
-		Oom_Alloc :: struct { backing: runtime.Allocator, fail_at, count: int }
-		oom_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, align: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
-			a := (^Oom_Alloc)(data)
-			if mode == .Alloc || mode == .Alloc_Non_Zeroed || mode == .Resize || mode == .Resize_Non_Zeroed {
-				if a.count >= a.fail_at { return nil, .Out_Of_Memory }
-				a.count += 1
-			}
-			return a.backing.procedure(a.backing.data, mode, size, align, old_memory, old_size, loc)
-		}
-
 		reg_oom: model.Registry
 		defer model.destroy(&reg_oom)
 		llm_reply_registry(t, &reg_oom)
@@ -1004,8 +994,8 @@ json_partial_wide_struct_window_overwrite_and_oom :: proc(t: ^testing.T) {
 
 		src := transmute([]u8)string(`{"summary":"OOM test","done":true,"count":3,"items":[{"id":1,"title":"Alpha"},{"id":2,"title":"Beta"}],"scores":{"k":9}}`)
 		for fail_at in 0 ..< 30 {
-			fa := Oom_Alloc{backing = alloc, fail_at = fail_at}
-			fail_a := runtime.Allocator{oom_proc, &fa}
+			fa := testkit.Failing{backing = alloc, fail_at = fail_at, sticky = true}
+			fail_a := testkit.failing_allocator(&fa)
 			out: LLM_Reply
 			st: model.Partial_Stream(LLM_Reply)
 			if ierr := model.partial_init(&st, &m, &out, allocator = fail_a); ierr != nil {

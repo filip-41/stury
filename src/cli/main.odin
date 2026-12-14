@@ -93,8 +93,9 @@ auxiliary_output_conflict :: proc(o: ^Options, path, flag: string, alloc: runtim
 	if path == "" || path == "-" || path == "/dev/stdout" || path == "/dev/stderr" { return "" }
 	for p in o.files {
 		if p == "-" { continue }
-		if same_file_path(p, path, alloc) {
-			return fmt.aprintf("%s would overwrite input file %s", flag, p, allocator = alloc)
+		open_p, _, _ := resolve_file_sheet_fragment(o, p)
+		if same_file_path(open_p, path, alloc) {
+			return fmt.aprintf("%s would overwrite input file %s", flag, open_p, allocator = alloc)
 		}
 	}
 	return ""
@@ -201,7 +202,7 @@ confirm_in_place_recursive :: proc(files: []string, stdin_kind: Stdin_Kind, stde
 	return false
 }
 
-@(private = "file")
+@(private)
 apply_output_file_inferences :: proc(opts: ^Options) {
 	if opts.output_file == "" || opts.output_file == "-" { return }
 	stripped, comp := engine.strip_compression_suffix(opts.output_file)
@@ -298,6 +299,12 @@ run_with_options :: proc(
 		cfg_eff := opts^
 		cfg_eff.project_config = &cfg if cfg.loaded else nil
 		if cfg_eff.output_file != "" && cfg_eff.output_file != "-" {
+			if cfg_eff.config_action == .Init && os.exists(cfg_eff.output_file) {
+				if stderr_w.procedure != nil {
+					fmt.wprintf(stderr_w, "stury: config error: %s already exists\n", cfg_eff.output_file)
+				}
+				return EXIT_USAGE
+			}
 			out_af, ok := atomic_output_open(cfg_eff.output_file, stderr_w, alloc)
 			if !ok { return EXIT_USAGE }
 			code := run_config(&cfg_eff, os.to_writer(out_af.file), stderr_w, alloc, rctx, config_cwd)
@@ -310,7 +317,6 @@ run_with_options :: proc(
 		}
 		return run_config(&cfg_eff, stdout_w, stderr_w, alloc, rctx, config_cwd)
 	}
-	apply_output_file_inferences(opts)
 	use_out_file := opts.output_file != "" && opts.output_file != "-"
 	eff_stdout_is_tty := stdout_is_tty && !use_out_file
 
@@ -640,7 +646,7 @@ run_process :: proc() -> int {
 	}
 	rctx := Run_Ctx{fast_exit = true}
 	code := run_with_options(&opts, nil, stdout_w, stderr_w, stdout_tty, stdin_kind, true, alloc, &rctx, stderr_is_tty = stderr_tty)
-	check_closed := !(opts.show_help || ((is_check_cmd || opts.check) && opts.report == .Lines) || opts.update_baseline_file != "" || opts.in_place || (opts.command == .Config && opts.check) || opts.command == .Serve) && !opts.show_build_config
+	check_closed := !(opts.show_help || ((is_check_cmd || opts.check) && opts.report == .Lines) || opts.update_baseline_file != "" || opts.in_place || (opts.output_file != "" && opts.output_file != "-") || (opts.command == .Config && opts.check) || opts.command == .Serve) && !opts.show_build_config
 	if check_closed && !rctx.stdout_wrote && code != EXIT_USAGE {
 		if _, serr := os.fstat(os.stdout, alloc); serr != nil {
 			code = report_stdout_os_error(stderr_w, serr)

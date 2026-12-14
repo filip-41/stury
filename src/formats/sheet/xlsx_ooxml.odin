@@ -55,6 +55,7 @@ Xlsx_Sheet_Rel_Kind :: enum u8 {
 	Drawing,
 	Vml_Drawing,
 	Pivot_Table,
+	Hyperlink,
 }
 
 @(private)
@@ -263,14 +264,115 @@ parse_a1_ref_abs :: proc "contextless" (s: string) -> (col: int, row: u32, col_a
 	return col, u32(racc), col_abs, row_abs, true
 }
 
+@(private = "file")
+parse_a1_col_only :: proc "contextless" (s: string) -> (col: int, ok: bool) {
+	n := len(s)
+	if n == 0 { return 0, false }
+	i := 0
+	if s[i] == '$' {
+		i += 1
+		if i >= n { return 0, false }
+	}
+	col_start := i
+	acc := 0
+	for i < n {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			acc = acc * 26 + int(c - 'A' + 1)
+		} else if c >= 'a' && c <= 'z' {
+			acc = acc * 26 + int(c - 'a' + 1)
+		} else {
+			return 0, false
+		}
+		i += 1
+		if i - col_start > 3 { return 0, false }
+	}
+	if i == col_start { return 0, false }
+	col = acc - 1
+	if col < 0 || col >= MAX_SHEET_COLS { return 0, false }
+	return col, true
+}
+
+@(private = "file")
+parse_a1_row_only :: proc "contextless" (s: string) -> (row: u32, ok: bool) {
+	n := len(s)
+	if n == 0 { return 0, false }
+	i := 0
+	if s[i] == '$' {
+		i += 1
+		if i >= n { return 0, false }
+	}
+	racc := u64(0)
+	for i < n {
+		c := s[i]
+		if c < '0' || c > '9' { return 0, false }
+		if racc > u64(MAX_SHEET_ROWS) { return 0, false }
+		racc = racc * 10 + u64(c - '0')
+		i += 1
+	}
+	if racc < 1 || racc > u64(MAX_SHEET_ROWS) { return 0, false }
+	return u32(racc), true
+}
+
+// Parses the cell/col/row bounds portion (after any sheet prefix) of an A1 range.
+// When `allow_open` is true, also accepts whole-column (`A:D`), whole-row (`2:100`),
+// and open-ended bottom (`A2:D`) ranges (`col_hi = -1` = unbounded columns, `row_hi = 0` = unbounded rows).
+@(private)
+parse_a1_bounds :: proc "contextless" (
+	rest: string,
+	allow_open := false,
+) -> (col_lo, col_hi: int, row_lo, row_hi: u32, ok: bool) {
+	colon := strings.index_byte(rest, ':')
+	if colon < 0 {
+		c, r, _, _, cok := parse_a1_ref_abs(rest)
+		if !cok { return 0, 0, 0, 0, false }
+		return c, c, r, r, true
+	}
+	lhs := rest[:colon]
+	rhs := rest[colon + 1:]
+	if c1, r1, _, _, ok1 := parse_a1_ref_abs(lhs); ok1 {
+		if c2, r2, _, _, ok2 := parse_a1_ref_abs(rhs); ok2 {
+			return min(c1, c2), max(c1, c2), min(r1, r2), max(r1, r2), true
+		}
+		if allow_open {
+			if c2, ok2 := parse_a1_col_only(rhs); ok2 {
+				return min(c1, c2), max(c1, c2), r1, 0, true
+			}
+		}
+		return 0, 0, 0, 0, false
+	}
+	if !allow_open {
+		return 0, 0, 0, 0, false
+	}
+	if c1, ok1 := parse_a1_col_only(lhs); ok1 {
+		if c2, ok2 := parse_a1_col_only(rhs); ok2 {
+			return min(c1, c2), max(c1, c2), 1, 0, true
+		}
+		return 0, 0, 0, 0, false
+	}
+	if r1, ok1 := parse_a1_row_only(lhs); ok1 {
+		if r2, ok2 := parse_a1_row_only(rhs); ok2 {
+			return 0, -1, min(r1, r2), max(r1, r2), true
+		}
+	}
+	return 0, 0, 0, 0, false
+}
+
 // Parses an A1 range selector: `[Sheet!|'Sheet ''Name''!' ] $A$1 [:$Z$99]`.
+// When `allow_open` is true, strips an optional leading `=` and accepts open-ended
+// whole-column (`A:D`), whole-row (`2:100`), and bottom-open (`A2:D`) ranges
+// (signaling unbounded columns with `col_hi = -1` and unbounded rows with `row_hi = 0`).
 // When a quoted sheet name contains `''`, unescapes into `sheet_buf` if non-nil.
 @(private)
 parse_a1_range :: proc(
 	raw: string,
 	sheet_buf: ^[dynamic]u8 = nil,
+	allow_open := false,
 ) -> (sheet_name: string, has_sheet: bool, col_lo, col_hi: int, row_lo, row_hi: u32, ok: bool) {
 	s := strings.trim_space(raw)
+	if allow_open && len(s) > 0 && s[0] == '=' {
+		s = strings.trim_space(s[1:])
+	}
 	if len(s) == 0 {
 		return "", false, 0, 0, 0, 0, false
 	}
@@ -331,24 +433,18 @@ parse_a1_range :: proc(
 		}
 	}
 
-	colon := strings.index_byte(rest, ':')
-	if colon < 0 {
-		c, r, _, _, cok := parse_a1_ref_abs(rest)
-		if !cok {
-			return "", false, 0, 0, 0, 0, false
-		}
-		return sheet_name, has_sheet, c, c, r, r, true
-	}
-	c1, r1, _, _, ok1 := parse_a1_ref_abs(rest[:colon])
-	c2, r2, _, _, ok2 := parse_a1_ref_abs(rest[colon + 1:])
-	if !ok1 || !ok2 {
+	clo, chi, rlo, rhi, bok := parse_a1_bounds(rest, allow_open)
+	if !bok {
 		return "", false, 0, 0, 0, 0, false
 	}
-	col_lo = min(c1, c2)
-	col_hi = max(c1, c2)
-	row_lo = min(r1, r2)
-	row_hi = max(r1, r2)
-	return sheet_name, has_sheet, col_lo, col_hi, row_lo, row_hi, true
+	return sheet_name, has_sheet, clo, chi, rlo, rhi, true
+}
+
+// Reports whether `raw` is a syntactically valid Excel A1 range selector
+// (including open-ended `A:D`, `2:100`, `A2:D`, and optional sheet prefix).
+is_valid_a1_range :: proc(raw: string) -> bool {
+	_, _, _, _, _, _, ok := parse_a1_range(raw, nil, allow_open = true)
+	return ok
 }
 
 @(private = "file")
@@ -520,12 +616,10 @@ xlsx_parse_sheet_rels_xml :: proc(
 			if !has_id || !has_tgt {
 				continue
 			}
-			// Skip external relationships (`TargetMode="External"`).
+			is_external := false
 			if tm_attr, has_tm := xml_find_attr(attrs, "TargetMode"); has_tm {
 				tm := xml_attr_value(tm_attr, &scratch) or_return
-				if spell.ascii_eq_fold(tm, "External") {
-					continue
-				}
+				is_external = spell.ascii_eq_fold(tm, "External")
 			}
 			kind := Xlsx_Sheet_Rel_Kind.Other
 			if type_attr, has_type := xml_find_attr(attrs, "Type"); has_type {
@@ -543,9 +637,11 @@ xlsx_parse_sheet_rels_xml :: proc(
 					kind = .Vml_Drawing
 				case strings.has_suffix(ts, "/pivotTable"):
 					kind = .Pivot_Table
+				case strings.has_suffix(ts, "/hyperlink"):
+					kind = .Hyperlink
 				}
 			}
-			if kind == .Other {
+			if kind == .Other || (is_external && kind != .Hyperlink) {
 				continue
 			}
 			id_s := xml_attr_value(id_attr, &scratch) or_return
@@ -555,13 +651,24 @@ xlsx_parse_sheet_rels_xml :: proc(
 				delete(id_copy, allocator)
 				return false, terr
 			}
-			resolved, rerr := xlsx_resolve_rel_target(base_dir, tgt_s, allocator)
-			if rerr != nil {
-				delete(id_copy, allocator)
-				if ae, is_ae := rerr.(runtime.Allocator_Error); is_ae {
-					return false, ae
+			resolved: string
+			if kind == .Hyperlink {
+				rcopy, cerr := strings.clone(tgt_s, allocator)
+				if cerr != nil {
+					delete(id_copy, allocator)
+					return false, cerr
 				}
-				continue
+				resolved = rcopy
+			} else {
+				rres, rerr := xlsx_resolve_rel_target(base_dir, tgt_s, allocator)
+				if rerr != nil {
+					delete(id_copy, allocator)
+					if ae, is_ae := rerr.(runtime.Allocator_Error); is_ae {
+						return false, ae
+					}
+					continue
+				}
+				resolved = rres
 			}
 			if _, aerr := append(rels, Xlsx_Sheet_Rel{id = id_copy, target = resolved, kind = kind}); aerr != nil {
 				delete(id_copy, allocator)

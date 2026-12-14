@@ -229,3 +229,214 @@ par_file_buffers_merge_ci :: proc(b: ^Par_File_Buffers, ci_ptr: ^CI_Report, path
 	_ = ci_report_add_target(ci_ptr, path, "<stdin>")
 	return !ci_ptr.oom
 }
+
+@(private)
+Par_File_Slot :: struct {
+	bufs:     Par_File_Buffers,
+	fpc:      File_Policy_Ctx,
+	path:     string,
+	code:     int,
+	open_err: bool,
+}
+
+@(private)
+Par_Wave_State :: struct {
+	osink:           ^Out_Stream,
+	stderr_w:        io.Writer,
+	alloc, lalloc:   runtime.Allocator,
+	ci_ptr:          ^CI_Report,
+	ci_suite:        string,
+	report_base_dir: string,
+	skip_cleanup:    bool,
+	use_out_err:     bool,
+	stop_on_usage:   bool,
+	fatal_code:      int,
+	has_open_err:    bool,
+	worst:           int,
+	handled:         bool,
+	fatal_ret:       bool,
+}
+
+@(private)
+Par_File_Wave_Ops :: struct($Slot, $Ctx: typeid) {
+	init_slot:    proc(w: ^Par_Wave_State, ctx: ^Ctx, s: ^Slot) -> bool,
+	destroy_slot: proc(ctx: ^Ctx, s: ^Slot),
+	prepare_slot: proc(w: ^Par_Wave_State, ctx: ^Ctx, s: ^Slot, raw_path: string, file_idx: int, usage_w: io.Writer) -> bool,
+	run_slot:     proc(w: ^Par_Wave_State, ctx: ^Ctx, s: ^Slot),
+	pre_flush:    proc(w: ^Par_Wave_State, ctx: ^Ctx, s: ^Slot) -> bool,
+	on_drain:     proc(w: ^Par_Wave_State, ctx: ^Ctx, s: ^Slot) -> bool,
+}
+
+@(private)
+par_file_wave_cap :: proc "contextless" (num_paths: int, runner: ^tape.Runner) -> int {
+	return min(num_paths, (runner.threads + 1) * 4)
+}
+
+// Generic multi-file parallel wave driver: allocates up to `wave_cap` reusable slots,
+// prepares each wave sequentially on the coordinator thread, runs `fan_each` over ready
+// slots, drains outputs/CI in deterministic file order, and flushes deferred usage errors
+// only after draining any preceding slots in a partial wave.
+@(private)
+par_file_wave_run :: proc($Slot: typeid, paths: []string, runner: ^tape.Runner, w: ^Par_Wave_State, ctx: ^$Ctx, ops: Par_File_Wave_Ops(Slot, Ctx)) {
+	wave_cap := par_file_wave_cap(len(paths), runner)
+	if wave_cap < 2 { return }
+	slots, serr := make([]Slot, wave_cap, w.lalloc)
+	if serr != nil { return }
+
+	destroy_n :: proc(slots: []Slot, n: int, ctx: ^Ctx, destroy_slot: proc(ctx: ^Ctx, s: ^Slot), lalloc: runtime.Allocator) {
+		for i in 0 ..< n {
+			if destroy_slot != nil { destroy_slot(ctx, &slots[i]) }
+			file_policy_ctx_destroy(&slots[i].fpc)
+			par_file_buffers_destroy(&slots[i].bufs)
+		}
+		delete(slots, lalloc)
+	}
+
+	inited := 0
+	for k in 0 ..< wave_cap {
+		s := &slots[k]
+		par_file_buffers_init(&s.bufs, w.lalloc, w.ci_ptr, w.ci_suite, w.report_base_dir)
+		if ops.init_slot != nil && !ops.init_slot(w, ctx, s) {
+			par_file_buffers_destroy(&s.bufs)
+			destroy_n(slots, inited, ctx, ops.destroy_slot, w.lalloc)
+			return
+		}
+		inited += 1
+	}
+	defer if !w.skip_cleanup { destroy_n(slots, inited, ctx, ops.destroy_slot, w.lalloc) }
+
+	w.handled = true
+	Wave_Job :: struct { w: ^Par_Wave_State, ctx: ^Ctx, slots: []Slot, run: proc(w: ^Par_Wave_State, ctx: ^Ctx, s: ^Slot) }
+	fan_cb :: proc(arg: rawptr, k: int) { j := (^Wave_Job)(arg); j.run(j.w, j.ctx, &j.slots[k]) }
+	job := Wave_Job{w = w, ctx = ctx, slots = slots, run = ops.run_slot}
+
+	usage_sb := strings.builder_make(w.alloc)
+	defer strings.builder_destroy(&usage_sb)
+	usage_w := strings.to_writer(&usage_sb)
+
+	for base := 0; base < len(paths); base += wave_cap {
+		if w.ci_ptr != nil && w.ci_ptr.oom { break }
+		wave_n := min(len(paths) - base, wave_cap)
+		run_n, usage_failed := wave_n, false
+		strings.builder_reset(&usage_sb)
+		for k in 0 ..< wave_n {
+			s := &slots[k]
+			file_policy_ctx_destroy(&s.fpc)
+			par_file_buffers_reset(&s.bufs)
+			s.code, s.open_err = EXIT_OK, false
+			if !ops.prepare_slot(w, ctx, s, paths[base + k], base + k, usage_w) {
+				run_n, usage_failed = k, true
+				break
+			}
+		}
+		if run_n > 0 { tape.fan_each(runner, run_n, fan_cb, &job) }
+
+		for k in 0 ..< run_n {
+			s := &slots[k]
+			if ops.pre_flush != nil && !ops.pre_flush(w, ctx, s) { w.fatal_ret = true; return }
+			if !par_file_buffers_flush_io(&s.bufs, w.osink, w.stderr_w) {
+				w.fatal_code = report_out_stream_error(w.osink, w.stderr_w) if w.use_out_err else report_stdout_error(w.stderr_w, w.osink.io_err)
+				w.fatal_ret = true
+				return
+			}
+			if ops.on_drain != nil && !ops.on_drain(w, ctx, s) { w.fatal_ret = true; return }
+			if s.open_err {
+				w.has_open_err = true
+				if w.stop_on_usage { continue }
+			}
+			if !par_file_buffers_merge_ci(&s.bufs, w.ci_ptr, s.path) { break }
+			w.worst = max(w.worst, s.code)
+			if w.osink.failed {
+				w.fatal_code = report_out_stream_error(w.osink, w.stderr_w) if w.use_out_err else report_stdout_error(w.stderr_w, w.osink.io_err)
+				w.fatal_ret = true
+				return
+			}
+			if w.stop_on_usage && s.code == EXIT_USAGE { w.fatal_code = EXIT_USAGE; w.fatal_ret = true; return }
+		}
+		if usage_failed {
+			if strings.builder_len(usage_sb) > 0 && w.stderr_w.procedure != nil {
+				_, _ = io.write_string(w.stderr_w, strings.to_string(usage_sb))
+			}
+			w.fatal_code = EXIT_USAGE
+			w.fatal_ret = true
+			return
+		}
+	}
+}
+
+// ---- Shared verb prologue helpers
+
+@(private, rodata)
+STDIN_FALLBACK_PATHS := [1]string{"-"}
+
+@(private)
+input_paths_or_stdin :: proc "contextless" (o: ^Options, allow_empty := false) -> []string {
+	return o.files[:] if (len(o.files) > 0 || o.walked || allow_empty) else STDIN_FALLBACK_PATHS[:]
+}
+
+// Optional `--max-memory` wrapper around an allocator; must be initialized in place via pointer
+// because `alloc.data` points to `guard`.
+@(private)
+Verb_Budget :: struct { guard: Locked_Allocator, alloc: runtime.Allocator, active: bool }
+
+@(private)
+verb_budget_init :: proc(vb: ^Verb_Budget, alloc: runtime.Allocator, memory_limit: u64) -> runtime.Allocator {
+	vb^ = {alloc = alloc}
+	if memory_limit > 0 {
+		vb.alloc = locked_allocator_of(&vb.guard, alloc, memory_limit)
+		vb.active = true
+	}
+	return vb.alloc
+}
+
+@(private)
+verb_budget_destroy :: proc(vb: ^Verb_Budget, skip := false) {
+	if vb != nil && vb.active && !skip { locked_allocator_destroy(&vb.guard); vb.active = false }
+}
+
+// Combined budget + report base directory + optional CI_Report prologue with exact reverse teardown.
+@(private)
+Verb_CI_Ctx :: struct { budget: Verb_Budget, base_dir: string, base_dir_alloc: runtime.Allocator, ci: CI_Report, use_ci: bool }
+
+@(private)
+verb_ci_ctx_init :: proc(c: ^Verb_CI_Ctx, o: ^Options, enable_ci: bool, suite_name: string, stderr_w: io.Writer, alloc: runtime.Allocator) -> (ci_ptr: ^CI_Report, ok: bool) {
+	c^ = {base_dir_alloc = alloc}
+	balloc := verb_budget_init(&c.budget, alloc, o.budget.memory)
+	base_dir, bd_ok := resolve_report_base_dir(o, "", stderr_w, alloc)
+	if !bd_ok { verb_budget_destroy(&c.budget); return nil, false }
+	c.base_dir, c.use_ci = base_dir, enable_ci
+	if enable_ci {
+		ci_report_init(&c.ci, balloc, suite_name, c.base_dir)
+		return &c.ci, true
+	}
+	return nil, true
+}
+
+@(private)
+verb_ci_ctx_destroy :: proc(c: ^Verb_CI_Ctx, skip := false) {
+	if c == nil || skip { return }
+	if c.use_ci { ci_report_destroy(&c.ci) }
+	if c.base_dir != "" { delete(c.base_dir, c.base_dir_alloc) }
+	verb_budget_destroy(&c.budget)
+	c^ = {}
+}
+
+@(private)
+preflight_schema_cache :: proc(sc_cache: ^Schema_Cache, o: ^Options, paths: []string, stdin_override: Maybe([]u8), stderr_w: io.Writer, alloc: runtime.Allocator, strict_ddl_checks := true) -> bool {
+	if o.schema_table != "" && o.schema_file == "" && !has_project_rules(o) {
+		may_probe_sheet := len(paths) == 0 && !o.has_from
+		for fp in paths {
+			if !file_spec_is_explicit(o, fp, alloc) { may_probe_sheet = true; break }
+		}
+		if !may_probe_sheet {
+			fmt.wprintln(stderr_w, "stury: --table requires --schema <file> with a SQL DDL schema")
+			return false
+		}
+	}
+	if o.schema_file != "" {
+		pre_o := o^
+		pre_o.schema_as_array = schema_array_for_file(&pre_o, paths[0] if len(paths) > 0 else "-", alloc)
+		if _, ok := schema_cache_get(sc_cache, &pre_o, o.schema_file, stderr_w, stdin_override, strict_ddl_checks = strict_ddl_checks); !ok { return false }
+	}
+	return true
+}

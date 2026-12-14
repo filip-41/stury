@@ -18,89 +18,74 @@ import "stury:testkit"
 when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 	@(private = "file")
 	expect_docs_identical :: proc(t: ^testing.T, label: string, got, want: ^tape.Document) -> bool {
+		if !slice.equal(got.nodes, want.nodes) {
+			testing.expectf(t, false, "%s: nodes mismatch (got=%d want=%d)", label, len(got.nodes), len(want.nodes))
+			return false
+		}
+		if !slice.equal(got.facts, want.facts) {
+			testing.expectf(t, false, "%s: facts mismatch (got=%d want=%d)", label, len(got.facts), len(want.facts))
+			return false
+		}
+		if !slice.equal(got.counts, want.counts) {
+			testing.expectf(t, false, "%s: counts mismatch (got=%d want=%d)", label, len(got.counts), len(want.counts))
+			return false
+		}
 		ok := true
-		if len(got.nodes) != len(want.nodes) {
-			testing.expectf(t, false, "%s: node count got=%d want=%d", label, len(got.nodes), len(want.nodes))
-			return false
-		}
-		for i in 0 ..< len(got.nodes) {
-			if got.nodes[i] != want.nodes[i] {
-				testing.expectf(t, false, "%s: node[%d] got=%v want=%v", label, i, got.nodes[i], want.nodes[i])
-				return false
-			}
-		}
-		if len(got.facts) != len(want.facts) {
-			testing.expectf(t, false, "%s: fact count got=%d want=%d", label, len(got.facts), len(want.facts))
-			return false
-		}
-		for i in 0 ..< len(got.facts) {
-			if got.facts[i] != want.facts[i] {
-				testing.expectf(t, false, "%s: fact[%d] got=%v want=%v", label, i, got.facts[i], want.facts[i])
-				return false
-			}
-		}
-		if len(got.counts) != len(want.counts) {
-			testing.expectf(t, false, "%s: counts len got=%d want=%d", label, len(got.counts), len(want.counts))
-			return false
-		}
-		for i in 0 ..< len(got.counts) {
-			if got.counts[i] != want.counts[i] {
-				testing.expectf(t, false, "%s: counts[%d] got=%v want=%v", label, i, got.counts[i], want.counts[i])
-				return false
-			}
-		}
-		if got.present != want.present {
-			testing.expectf(t, false, "%s: present got=%v want=%v", label, got.present, want.present)
-			ok = false
-		}
-		if got.root_close != want.root_close {
-			testing.expectf(t, false, "%s: root_close got=%d want=%d", label, got.root_close, want.root_close)
-			ok = false
-		}
-		if got.flags != want.flags {
-			testing.expectf(t, false, "%s: flags got=%v want=%v", label, got.flags, want.flags)
-			ok = false
-		}
-		got_he: tape.Html_Ext
-		got_has: bool
-		if got.ext != nil {
-			got_he, got_has = got.ext.format.(tape.Html_Ext)
-		}
-		want_he: tape.Html_Ext
-		want_has: bool
-		if want.ext != nil {
-			want_he, want_has = want.ext.format.(tape.Html_Ext)
-		}
-		if got_has != want_has {
-			testing.expectf(t, false, "%s: Html_Ext presence got=%v want=%v", label, got_has, want_has)
+		ok &&= testing.expectf(t, got.present == want.present, "%s: present got=%v want=%v", label, got.present, want.present)
+		ok &&= testing.expectf(t, got.root_close == want.root_close, "%s: root_close got=%d want=%d", label, got.root_close, want.root_close)
+		ok &&= testing.expectf(t, got.flags == want.flags, "%s: flags got=%v want=%v", label, got.flags, want.flags)
+		got_he, got_has := tape.Html_Ext{}, false
+		if got.ext != nil { got_he, got_has = got.ext.format.(tape.Html_Ext) }
+		want_he, want_has := tape.Html_Ext{}, false
+		if want.ext != nil { want_he, want_has = want.ext.format.(tape.Html_Ext) }
+		if !testing.expectf(t, got_has == want_has, "%s: Html_Ext presence got=%v want=%v", label, got_has, want_has) {
 			return false
 		}
 		if got_has {
-			if got_he.infer != want_he.infer {
-				testing.expectf(t, false, "%s: Html_Ext.infer got=%v want=%v", label, got_he.infer, want_he.infer)
-				ok = false
-			}
-			if !slice.equal(got_he.ends, want_he.ends) {
-				testing.expectf(t, false, "%s: Html_Ext.ends mismatch (got=%d want=%d)", label, len(got_he.ends), len(want_he.ends))
-				ok = false
-			}
-			if len(got_he.texts) != len(want_he.texts) {
-				testing.expectf(t, false, "%s: Html_Ext.texts len got=%d want=%d", label, len(got_he.texts), len(want_he.texts))
+			ok &&= testing.expectf(t, got_he.infer == want_he.infer, "%s: Html_Ext.infer got=%v want=%v", label, got_he.infer, want_he.infer)
+			ok &&= testing.expectf(t, slice.equal(got_he.ends, want_he.ends), "%s: Html_Ext.ends mismatch (got=%d want=%d)", label, len(got_he.ends), len(want_he.ends))
+			if !testing.expectf(t, len(got_he.texts) == len(want_he.texts), "%s: Html_Ext.texts len got=%d want=%d", label, len(got_he.texts), len(want_he.texts)) {
 				return false
 			}
 			for i in 0 ..< len(got_he.texts) {
 				gt, wt := got_he.texts[i], want_he.texts[i]
-				if gt.lo != wt.lo || gt.count != wt.count {
-					testing.expectf(t, false, "%s: Html_Ext.texts[%d] got=%v want=%v", label, i, gt, wt)
+				if !testing.expectf(t, gt.lo == wt.lo && gt.count == wt.count, "%s: Html_Ext.texts[%d] got=%v want=%v", label, i, gt, wt) {
 					return false
 				}
-				if !slice.equal(got_he.pieces[gt.first:][:gt.count], want_he.pieces[wt.first:][:wt.count]) {
-					testing.expectf(t, false, "%s: Html_Ext.pieces[%d] mismatch", label, i)
+				if !testing.expectf(t, slice.equal(got_he.pieces[gt.first:][:gt.count], want_he.pieces[wt.first:][:wt.count]), "%s: Html_Ext.pieces[%d] mismatch", label, i) {
 					return false
 				}
 			}
 		}
 		return ok
+	}
+
+	@(private = "file")
+	measure_peak :: proc(t: ^testing.T, label: string, fn: proc(a: runtime.Allocator)) -> i64 {
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, context.allocator)
+		defer mem.tracking_allocator_destroy(&track)
+		fn(mem.tracking_allocator(&track))
+		testing.expectf(t, track.current_memory_allocated == 0, "%s: leaked %d bytes", label, track.current_memory_allocated)
+		testing.expectf(t, len(track.bad_free_array) == 0, "%s: %d bad frees", label, len(track.bad_free_array))
+		return track.peak_memory_allocated
+	}
+
+	@(private = "file")
+	make_large_html_pair :: proc(a := context.temp_allocator) -> (feed_src, tbl_src: []u8) {
+		feed_b := strings.builder_make(a)
+		strings.write_string(&feed_b, `<!DOCTYPE html><html lang="en"><head><title>Feed</title></head><body><main>`)
+		for i in 0 ..< 2000 {
+			fmt.sbprintf(&feed_b, `<article class="c" data-i="%d"><h2><a href="/s/%d">Title %d</a></h2><p>Summary %d &amp; café.</p><div class="m"><span>a</span><span>b</span></div></article>`, i, i, i, i)
+		}
+		strings.write_string(&feed_b, `</main></body></html>`)
+		tbl_b := strings.builder_make(a)
+		strings.write_string(&tbl_b, `<!DOCTYPE html><html lang="en"><head><title>Table</title></head><body><table><thead><tr><th>A</th><th>B</th></tr></thead><tbody>`)
+		for i in 0 ..< 2000 {
+			fmt.sbprintf(&tbl_b, `<tr class="r" data-r="%d"><td>%d</td><td>svc</td><td>reg</td><td>200</td><td>1.5</td><td>512</td><td>true</td></tr>`, i, i)
+		}
+		strings.write_string(&tbl_b, `</tbody></table></body></html>`)
+		return transmute([]u8)strings.to_string(feed_b), transmute([]u8)strings.to_string(tbl_b)
 	}
 
 	@(private = "file")
@@ -142,97 +127,32 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 		many_opts := strings.repeat(`<option value="v">opt</option>`, 110, context.temp_allocator)
 		many_metas := strings.repeat(`<meta name="k" content="v">`, 110, context.temp_allocator)
 
-		Case :: struct {
-			name:  string,
-			src:   string,
-			spec:  html.Spec,
-			fopts: html.Fragment_Options,
-		}
-		cases := [?]Case {
+		cases := [?]struct { name, src: string, spec: html.Spec }{
 			// Adoption agency & active formatting element barrier (including >100 siblings + attr cloning)
-			{
-				name = "adoption_basic",
-				src  = fmt.tprintf(`<!DOCTYPE html><body>%s<b><p>x</b>y</p>%s</body>`, pad, pad),
-				spec = .Html,
-			},
-			{
-				name = "adoption_nested_and_cloned_attrs",
-				src  = fmt.tprintf(`<!DOCTYPE html><body>%s<a id="a1" href="/x"><b class="b1">%s<div><p>in</a>mid</b>out</p></div>%s</body>`, pad, pad, pad),
-				spec = .Html,
-			},
-			{
-				name = "adoption_noahs_ark",
-				src  = fmt.tprintf(`<!DOCTYPE html><body>%s<b class="x"><b class="x"><b class="x"><b class="x"><p>ark</b></p>%s</body>`, pad, pad),
-				spec = .Html,
-			},
+			{"adoption_basic", fmt.tprintf(`<!DOCTYPE html><body>%s<b><p>x</b>y</p>%s</body>`, pad, pad), .Html},
+			{"adoption_nested_and_cloned_attrs", fmt.tprintf(`<!DOCTYPE html><body>%s<a id="a1" href="/x"><b class="b1">%s<div><p>in</a>mid</b>out</p></div>%s</body>`, pad, pad, pad), .Html},
+			{"adoption_noahs_ark", fmt.tprintf(`<!DOCTYPE html><body>%s<b class="x"><b class="x"><b class="x"><b class="x"><p>ark</b></p>%s</body>`, pad, pad), .Html},
 			// Foster parenting: elements, text, inline comments, head comments, nested tables, multi-piece text
-			{
-				name = "foster_basic_and_long_table",
-				src  = fmt.tprintf(`<!DOCTYPE html><body>%s<p>prev</p><!-- inline --><table>%s<div><span id="f">fostered</span></div><tr><td>tail</td></tr></table>%s</body>`, pad, table_rows, pad),
-				spec = .Html,
-			},
-			{
-				name = "foster_text_merge_and_comments",
-				src  = fmt.tprintf(`<!DOCTYPE html><body><div>before<!-- c1 --><table>abc<!-- c2 -->%s<tr><td>1</td></tr>def<div><b>x</b></div></table><!-- after --></div></body>`, table_rows),
-				spec = .Html,
-			},
-			{
-				name = "foster_nested_tables",
-				src  = fmt.tprintf(`<!DOCTYPE html><body><div><table>%s<tr><td><table id="inner"><div>inner-foster</div>%s<tr><td>cell</td></tr></table></td></tr><section><p>outer-foster</p></section></table></div></body>`, table_rows, table_rows),
-				spec = .Html,
-			},
-			{
-				name = "foster_fragment_root_table",
-				src  = fmt.tprintf(`<table><div>fostered</div>%s<tr><td>z</td></tr></table>`, table_rows),
-				spec = .Fragment,
-			},
-			{
-				name = "foster_fragment_with_leading_comment",
-				src  = fmt.tprintf(`<!-- lead --><table><div>fostered</div>%s<tr><td>z</td></tr></table>`, table_rows),
-				spec = .Fragment,
-			},
+			{"foster_basic_and_long_table", fmt.tprintf(`<!DOCTYPE html><body>%s<p>prev</p><!-- inline --><table>%s<div><span id="f">fostered</span></div><tr><td>tail</td></tr></table>%s</body>`, pad, table_rows, pad), .Html},
+			{"foster_text_merge_and_comments", fmt.tprintf(`<!DOCTYPE html><body><div>before<!-- c1 --><table>abc<!-- c2 -->%s<tr><td>1</td></tr>def<div><b>x</b></div></table><!-- after --></div></body>`, table_rows), .Html},
+			{"foster_nested_tables", fmt.tprintf(`<!DOCTYPE html><body><div><table>%s<tr><td><table id="inner"><div>inner-foster</div>%s<tr><td>cell</td></tr></table></td></tr><section><p>outer-foster</p></section></table></div></body>`, table_rows, table_rows), .Html},
+			{"foster_fragment_root_table", fmt.tprintf(`<table><div>fostered</div>%s<tr><td>z</td></tr></table>`, table_rows), .Fragment},
+			{"foster_fragment_with_leading_comment", fmt.tprintf(`<!-- lead --><table><div>fostered</div>%s<tr><td>z</td></tr></table>`, table_rows), .Fragment},
 			// frameset_ok + <frameset> unlinking body after >100 empty elements
-			{
-				name = "frameset_unlinks_body_after_many_empty",
-				src  = fmt.tprintf(`<!DOCTYPE html><html><head><title>fs</title></head><body><!--c-->%s<frameset cols="50%%,50%%"><frame src="a"><frame src="b"></frameset></html>`, empty_divs),
-				spec = .Html,
-			},
-			{
-				name = "frameset_blocked_by_text",
-				src  = fmt.tprintf(`<!DOCTYPE html><html><head></head><body>%s<frameset><frame></frameset>%s</body></html>`, pad, pad),
-				spec = .Html,
-			},
+			{"frameset_unlinks_body_after_many_empty", fmt.tprintf(`<!DOCTYPE html><html><head><title>fs</title></head><body><!--c-->%s<frameset cols="50%%,50%%"><frame src="a"><frame src="b"></frameset></html>`, empty_divs), .Html},
+			{"frameset_blocked_by_text", fmt.tprintf(`<!DOCTYPE html><html><head></head><body>%s<frameset><frame></frameset>%s</body></html>`, pad, pad), .Html},
 			// after_head reopening (<head> reopened after closing, plus <template> reset back to after_head)
-			{
-				name = "after_head_reopen_many",
-				src  = fmt.tprintf(`<!DOCTYPE html><html><head><title>t1</title></head>%s<template></template><title>t2</title><body>%s</body></html>`, many_metas, pad),
-				spec = .Html,
-			},
+			{"after_head_reopen_many", fmt.tprintf(`<!DOCTYPE html><html><head><title>t1</title></head>%s<template></template><title>t2</title><body>%s</body></html>`, many_metas, pad), .Html},
 			// <select> + <selectedcontent> (options before and after selectedcontent, cloned attrs)
-			{
-				name = "select_selectedcontent_before_and_after",
-				src  = fmt.tprintf(`<!DOCTYPE html><body>%s<select>%s<option selected><b class="hi" data-z="1">chosen</b></option><button><selectedcontent></selectedcontent></button>%s</select>%s</body>`, pad, many_opts, many_opts, pad),
-				spec = .Html,
-			},
+			{"select_selectedcontent_before_and_after", fmt.tprintf(`<!DOCTYPE html><body>%s<select>%s<option selected><b class="hi" data-z="1">chosen</b></option><button><selectedcontent></selectedcontent></button>%s</select>%s</body>`, pad, many_opts, many_opts, pad), .Html},
 			// Late <html> and <body> attributes merged after >110 closed elements (including xmlns)
-			{
-				name = "late_html_and_body_attrs",
-				src  = fmt.tprintf(`<!DOCTYPE html><html lang="en"><head><title>late</title></head><body id="b0">%s<html lang="fr" data-late="1" class="root"><body id="dup" class="late" xmlns="http://www.w3.org/1999/xhtml">%s<!-- foot --></body></html>`, pad, pad),
-				spec = .Html,
-			},
+			{"late_html_and_body_attrs", fmt.tprintf(`<!DOCTYPE html><html lang="en"><head><title>late</title></head><body id="b0">%s<html lang="fr" data-late="1" class="root"><body id="dup" class="late" xmlns="http://www.w3.org/1999/xhtml">%s<!-- foot --></body></html>`, pad, pad), .Html},
 			// Foreign content (SVG mixed-case, MathML, foreignObject HTML breakout, CDATA), PIs, comments
-			{
-				name = "foreign_svg_math_cdata_pi",
-				src  = fmt.tprintf(`<!DOCTYPE html><?xml-stylesheet type="text/xsl" href="a.xsl"?><body>%s<svg viewBox="0 0 10 10"><linearGradient id="g"/><desc><![CDATA[raw<tag>&amp;]]></desc><foreignObject><div><p>hi</p></div></foreignObject></svg><math definitionURL="u"><mi>x</mi></math>%s</body>`, pad, pad),
-				spec = .Html,
-			},
+			{"foreign_svg_math_cdata_pi", fmt.tprintf(`<!DOCTYPE html><?xml-stylesheet type="text/xsl" href="a.xsl"?><body>%s<svg viewBox="0 0 10 10"><linearGradient id="g"/><desc><![CDATA[raw<tag>&amp;]]></desc><foreignObject><div><p>hi</p></div></foreignObject></svg><math definitionURL="u"><mi>x</mi></math>%s</body>`, pad, pad), .Html},
 		}
 
 		// Test every case under default streaming stride AND budget stride (8 closes) so mid-parse flushes always run.
-		opts_list := [?]struct {
-			tag:  string,
-			opts: html.Options,
-		} {
+		opts_list := [?]struct { tag: string, opts: html.Options }{
 			{"default", {}},
 			{"budget_stride", {budget = {memory = 8 << 20}}},
 			{"infer", {format = html.Xml_Options{infer = true}}},
@@ -242,7 +162,7 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 		for c in cases {
 			src := transmute([]u8)c.src
 			for ol in opts_list {
-				check_stream_parity(t, fmt.tprintf("%s/%s", c.name, ol.tag), src, c.spec, c.fopts, ol.opts)
+				check_stream_parity(t, fmt.tprintf("%s/%s", c.name, ol.tag), src, c.spec, {}, ol.opts)
 			}
 		}
 
@@ -466,34 +386,7 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 		testkit.deadline(t)
 		defer free_all(context.temp_allocator)
 
-		// Build two large (~350 KiB) HTML documents:
-		// (a) Non-table news feed (2,000 `<article>` cards = ~18,000 DOM nodes)
-		// (b) Single giant table (2,000 `<tr>` rows x 7 `<td>` cells = ~30,000 DOM nodes)
-		feed_b := strings.builder_make(context.temp_allocator)
-		strings.write_string(&feed_b, `<!DOCTYPE html><html lang="en"><head><title>Feed</title></head><body><main>`)
-		for i in 0 ..< 2000 {
-			fmt.sbprintf(&feed_b, `<article class="c" data-i="%d"><h2><a href="/s/%d">Title %d</a></h2><p>Summary text %d.</p><div class="m"><span>a</span><span>b</span></div></article>`, i, i, i, i)
-		}
-		strings.write_string(&feed_b, `</main></body></html>`)
-		feed_src := transmute([]u8)strings.to_string(feed_b)
-
-		tbl_b := strings.builder_make(context.temp_allocator)
-		strings.write_string(&tbl_b, `<!DOCTYPE html><html lang="en"><head><title>Table</title></head><body><table><thead><tr><th>A</th><th>B</th></tr></thead><tbody>`)
-		for i in 0 ..< 2000 {
-			fmt.sbprintf(&tbl_b, `<tr class="r" data-r="%d"><td>%d</td><td>svc</td><td>reg</td><td>200</td><td>1.5</td><td>512</td><td>true</td></tr>`, i, i)
-		}
-		strings.write_string(&tbl_b, `</tbody></table></body></html>`)
-		tbl_src := transmute([]u8)strings.to_string(tbl_b)
-
-		measure_peak :: proc(t: ^testing.T, label: string, fn: proc(a: runtime.Allocator)) -> i64 {
-			track: mem.Tracking_Allocator
-			mem.tracking_allocator_init(&track, context.allocator)
-			defer mem.tracking_allocator_destroy(&track)
-			fn(mem.tracking_allocator(&track))
-			testing.expectf(t, track.current_memory_allocated == 0, "%s: leaked %d bytes", label, track.current_memory_allocated)
-			testing.expectf(t, len(track.bad_free_array) == 0, "%s: %d bad frees", label, len(track.bad_free_array))
-			return track.peak_memory_allocated
-		}
+		feed_src, tbl_src := make_large_html_pair()
 
 		Bench_Arg :: struct {
 			src: []u8,
@@ -1022,32 +915,7 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 		testkit.deadline(t)
 		defer free_all(context.temp_allocator)
 
-		// Build large (~350 KiB) feed and single-giant-table documents.
-		feed_b := strings.builder_make(context.temp_allocator)
-		strings.write_string(&feed_b, `<!DOCTYPE html><html lang="en"><head><title>Feed</title></head><body><main>`)
-		for i in 0 ..< 2000 {
-			fmt.sbprintf(&feed_b, `<article class="c" data-i="%d"><h2><a href="/s/%d">Title %d</a></h2><p>Summary %d.</p></article>`, i, i, i, i)
-		}
-		strings.write_string(&feed_b, `</main></body></html>`)
-		feed_src := transmute([]u8)strings.to_string(feed_b)
-
-		tbl_b := strings.builder_make(context.temp_allocator)
-		strings.write_string(&tbl_b, `<!DOCTYPE html><html lang="en"><head><title>Table</title></head><body><table><thead><tr><th>A</th><th>B</th></tr></thead><tbody>`)
-		for i in 0 ..< 2000 {
-			fmt.sbprintf(&tbl_b, `<tr class="r" data-r="%d"><td>%d</td><td>svc</td><td>reg</td><td>200</td><td>1.5</td></tr>`, i, i)
-		}
-		strings.write_string(&tbl_b, `</tbody></table></body></html>`)
-		tbl_src := transmute([]u8)strings.to_string(tbl_b)
-
-		measure_peak :: proc(t: ^testing.T, label: string, fn: proc(a: runtime.Allocator)) -> i64 {
-			track: mem.Tracking_Allocator
-			mem.tracking_allocator_init(&track, context.allocator)
-			defer mem.tracking_allocator_destroy(&track)
-			fn(mem.tracking_allocator(&track))
-			testing.expectf(t, track.current_memory_allocated == 0, "%s: leaked %d bytes", label, track.current_memory_allocated)
-			testing.expectf(t, len(track.bad_free_array) == 0, "%s: %d bad frees", label, len(track.bad_free_array))
-			return track.peak_memory_allocated
-		}
+		feed_src, tbl_src := make_large_html_pair()
 
 		Step_Arg :: struct {
 			src:   []u8,
@@ -1138,68 +1006,39 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 
 		// 5. Exact step-budget parity on fostered tables (hitting before, inside fostered elements, early rows,
 		//    row 80 past inline hold buffer, and passing), plus frameset/adoption/select/parse-error precedence.
-		foster_rows := strings.repeat(`<tr class="r"><td>a</td><td>b</td></tr>`, 120, context.temp_allocator)
-		foster_tbl := transmute([]u8)fmt.tprintf(
-			`<!DOCTYPE html><body><table>%s<div><section><p>foster1</p></section></div><p>leaf-foster</p><tr><td>tail</td></tr></table></body>`,
-			foster_rows,
-		)
-		for lim in ([?]u64{1, 2, 3, 4, 5, 6, 7, 10, 50, 80, 120, 125, 130, 500}) {
-			for mem_lim in ([?]u64{0, 8 << 20}) {
-				opts := html.Options{budget = {steps = lim, memory = mem_lim}}
-				check_stream_parity(t, fmt.tprintf("foster_steps/%d/m=%d", lim, mem_lim), foster_tbl, .Html, {}, opts)
-				wdoc, werr := html.internal_build_doc_whole(foster_tbl, .Html, {}, opts, context.allocator)
-				if werr == nil {
-					html.destroy(&wdoc)
-				}
-				verr := html.validate(foster_tbl, .Html, opts, context.allocator)
-				if werr != nil {
-					testing.expectf(t, verr == werr, "validate foster_steps/%d/m=%d: got=%v want=%v", lim, mem_lim, verr, werr)
-				} else {
-					// `foster_tbl` has foster-parented elements (HTML5 parse error) when step budget passes.
-					_, is_fault := verr.(tape.Fault)
-					testing.expectf(t, is_fault, "validate foster_steps/%d/m=%d: expected parse fault when steps pass, got=%v", lim, mem_lim, verr)
+		check_steps_parity :: proc(t: ^testing.T, label: string, src: []u8, lims: []u64, mem_lims: []u64, expect_fault_on_pass := false) {
+			for lim in lims {
+				for mem_lim in mem_lims {
+					opts := html.Options{budget = {steps = lim, memory = mem_lim}}
+					check_stream_parity(t, fmt.tprintf("%s/%d/m=%d", label, lim, mem_lim), src, .Html, {}, opts)
+					wdoc, werr := html.internal_build_doc_whole(src, .Html, {}, opts, context.allocator)
+					if werr == nil { html.destroy(&wdoc) }
+					verr := html.validate(src, .Html, opts, context.allocator)
+					if werr != nil {
+						testing.expectf(t, verr == werr, "validate %s/%d/m=%d: got=%v want=%v", label, lim, mem_lim, verr, werr)
+					} else if expect_fault_on_pass {
+						_, is_fault := verr.(tape.Fault)
+						testing.expectf(t, is_fault, "validate %s/%d/m=%d: expected parse fault when steps pass, got=%v", label, lim, mem_lim, verr)
+					}
 				}
 			}
 		}
+
+		foster_rows := strings.repeat(`<tr class="r"><td>a</td><td>b</td></tr>`, 120, context.temp_allocator)
+		foster_tbl := transmute([]u8)fmt.tprintf(`<!DOCTYPE html><body><table>%s<div><section><p>foster1</p></section></div><p>leaf-foster</p><tr><td>tail</td></tr></table></body>`, foster_rows)
+		check_steps_parity(t, "foster_steps", foster_tbl, {1, 2, 3, 4, 5, 6, 7, 10, 50, 80, 120, 125, 130, 500}, {0, 8 << 20}, true)
 
 		// Fostered leaf-only (0 fostered `.Has_Elem`s) + tight step budget inside table.
-		foster_leaf := transmute([]u8)fmt.tprintf(
-			`<!DOCTYPE html><body><table>%s<p>leaf-only</p><tr><td>z</td></tr></table></body>`,
-			foster_rows,
-		)
-		for lim in ([?]u64{3, 4, 5, 80, 200}) {
-			opts := html.Options{budget = {steps = lim}}
-			check_stream_parity(t, fmt.tprintf("foster_leaf_steps/%d", lim), foster_leaf, .Html, {}, opts)
-			wdoc, werr := html.internal_build_doc_whole(foster_leaf, .Html, {}, opts, context.allocator)
-			if werr == nil {
-				html.destroy(&wdoc)
-			}
-			verr := html.validate(foster_leaf, .Html, opts, context.allocator)
-			if werr != nil {
-				testing.expect_value(t, verr, werr)
-			}
-		}
+		foster_leaf := transmute([]u8)fmt.tprintf(`<!DOCTYPE html><body><table>%s<p>leaf-only</p><tr><td>z</td></tr></table></body>`, foster_rows)
+		check_steps_parity(t, "foster_leaf_steps", foster_leaf, {3, 4, 5, 80, 200}, {0})
 
 		// `frameset_ok` unlinking `body`, adoption agency, and `<select>` with step budgets.
-		tricky_steps := [?]string {
+		for s, idx in ([?]string{
 			fmt.tprintf(`<!DOCTYPE html><html><head><title>fs</title></head><body>%s<frameset cols="50%%,50%%"><frame src="a"><frame src="b"></frameset></html>`, strings.repeat(`<div></div>`, 110, context.temp_allocator)),
 			fmt.tprintf(`<!DOCTYPE html><body>%s<b><p>x</b>y</p>%s</body>`, strings.repeat(`<p>a</p>`, 110, context.temp_allocator), strings.repeat(`<p>b</p>`, 110, context.temp_allocator)),
 			fmt.tprintf(`<!DOCTYPE html><body><select>%s<option selected><b>x</b></option><button><selectedcontent></selectedcontent></button></select></body>`, strings.repeat(`<option>o</option>`, 110, context.temp_allocator)),
-		}
-		for s, idx in tricky_steps {
-			src := transmute([]u8)s
-			for lim in ([?]u64{1, 2, 3, 4, 5, 6, 10, 500}) {
-				opts := html.Options{budget = {steps = lim}}
-				check_stream_parity(t, fmt.tprintf("tricky_steps/%d/s=%d", idx, lim), src, .Html, {}, opts)
-				wdoc, werr := html.internal_build_doc_whole(src, .Html, {}, opts, context.allocator)
-				if werr == nil {
-					html.destroy(&wdoc)
-				}
-				verr := html.validate(src, .Html, opts, context.allocator)
-				if werr != nil {
-					testing.expectf(t, verr == werr, "validate tricky_steps/%d/s=%d: got=%v want=%v", idx, lim, verr, werr)
-				}
-			}
+		}) {
+			check_steps_parity(t, fmt.tprintf("tricky_steps/%d", idx), transmute([]u8)s, {1, 2, 3, 4, 5, 6, 10, 500}, {0})
 		}
 	}
 
@@ -1208,21 +1047,7 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 		testkit.deadline(t)
 		defer free_all(context.temp_allocator)
 
-		feed_b := strings.builder_make(context.temp_allocator)
-		strings.write_string(&feed_b, `<!DOCTYPE html><html lang="en"><head><title>Pieces</title></head><body><main>`)
-		for i in 0 ..< 2000 {
-			fmt.sbprintf(&feed_b, `<article class="c" data-i="%d"><h2><a href="/s/%d">Title %d</a></h2><p>Body %d &amp; café.</p></article>`, i, i, i, i)
-		}
-		strings.write_string(&feed_b, `</main></body></html>`)
-		feed_src := transmute([]u8)strings.to_string(feed_b)
-
-		tbl_b := strings.builder_make(context.temp_allocator)
-		strings.write_string(&tbl_b, `<!DOCTYPE html><html lang="en"><head><title>PiecesTbl</title></head><body><table><thead><tr><th>A</th><th>B</th></tr></thead><tbody>`)
-		for i in 0 ..< 2000 {
-			fmt.sbprintf(&tbl_b, `<tr class="r" data-r="%d"><td>%d</td><td>svc</td><td>200</td><td>ok</td></tr>`, i, i)
-		}
-		strings.write_string(&tbl_b, `</tbody></table></body></html>`)
-		tbl_src := transmute([]u8)strings.to_string(tbl_b)
+		feed_src, tbl_src := make_large_html_pair()
 
 		run_pieces_validate :: proc(src: []u8, chunk_size: int, opts: html.Options, alloc: runtime.Allocator) -> (err: tape.Error, max_retained: u64) {
 			p: tape.Pieces

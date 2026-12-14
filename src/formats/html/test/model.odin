@@ -7,7 +7,6 @@ import "base:runtime"
 import "core:bytes"
 import "core:io"
 import "core:math"
-import "core:mem"
 import "core:testing"
 import "stury:formats/html"
 import "stury:lib/core/tape"
@@ -191,19 +190,18 @@ html_model_dups_diagnostics_errors_and_oom :: proc(t: ^testing.T) {
 
 	// Duplicate policy `.Refuse` rejects repeated `<p>`, `.Last` and `.First` select accordingly.
 	dup_html := transmute([]u8)string(`<div><p>first</p><p>second</p></div>`)
-	out_ref: Frag
-	defer model.free_value(&out_ref, type_info_of(Frag), context.allocator)
-	testing.expect(t, html.load(&m, dup_html, &out_ref, .Fragment, nil, {dups = .Refuse}) != nil)
-
-	out_last: Frag
-	defer model.free_value(&out_last, type_info_of(Frag), context.allocator)
-	testing.expect_value(t, html.load(&m, dup_html, &out_last, .Fragment, nil, {dups = .Last}), nil)
-	testing.expect_value(t, out_last.div.p, "second")
-
-	out_first: Frag
-	defer model.free_value(&out_first, type_info_of(Frag), context.allocator)
-	testing.expect_value(t, html.load(&m, dup_html, &out_first, .Fragment, nil, {dups = .First}), nil)
-	testing.expect_value(t, out_first.div.p, "first")
+	testkit.model_expect_dup_policies(
+		t, &m, dup_html,
+		proc(m: ^model.Model(Frag), src: []u8, out: ^Frag, opts: model.Load_Opts, a: runtime.Allocator) -> model.Error {
+			return html.load(m, src, out, .Fragment, nil, opts, a)
+		},
+		proc(t: ^testing.T, v: ^Frag, loc: runtime.Source_Code_Location) {
+			testing.expect_value(t, v.div.p, "second", loc = loc)
+		},
+		proc(t: ^testing.T, v: ^Frag, loc: runtime.Source_Code_Location) {
+			testing.expect_value(t, v.div.p, "first", loc = loc)
+		},
+	)
 
 	// Diagnostics collected into `model.Sink`.
 	bad_html := transmute([]u8)string(`<div><p>x</p></div>`)
@@ -213,72 +211,36 @@ html_model_dups_diagnostics_errors_and_oom :: proc(t: ^testing.T) {
 	lerr := html.load_fragment(&m, bad_html, &out_bad, {}, &sink)
 	testing.expect(t, lerr != nil && len(sink.entries) >= 1)
 
-	// Checked dump refusal, non-finite float, invalid args, failing sink, nil/zero allocators.
+	// Checked dump refusal, non-finite float, invalid args, failing sink, nil/zero allocators, and OOM sweeps.
 	bad_v := Frag{div = {p = "x"}}
-	chk_sink: model.Sink
-	defer model.destroy(&chk_sink)
-	_, cerr_chk := html.dump(&m, &bad_v, .Fragment, {check = true}, {}, &chk_sink)
-	me_chk, is_me_chk := cerr_chk.(model.Model_Error)
-	testing.expectf(t, is_me_chk && me_chk.kind == .Check_Failed && len(chk_sink.entries) > 0, "check dump: %v", cerr_chk)
-
 	nan_v := Frag{div = {p = "abc", flt = math.nan_f64()}}
-	_, nerr := html.dump(&m, &nan_v, .Fragment)
-	me_nan, is_me_nan := nerr.(model.Model_Error)
-	testing.expectf(t, is_me_nan && me_nan.kind == .Non_Finite, "nan dump: %v", nerr)
-
 	ok_v := Frag{div = {p = "hello", flt = 1.5}}
-	testing.expect(t, html.load((^model.Model(Frag))(nil), bad_html, &out_bad) != nil)
-	testing.expect(t, html.load(&m, bad_html, (^Frag)(nil)) != nil)
-	testing.expect(t, html.load(&m, bad_html, &out_bad, html.Spec(99)) != nil)
-	testing.expect(t, html.load_fragment((^model.Model(Frag))(nil), bad_html, &out_bad) != nil)
-	testing.expect(t, html.load_fragment(&m, bad_html, (^Frag)(nil)) != nil)
-
-	_, d1 := html.dump((^model.Model(Frag))(nil), &ok_v)
-	testing.expect(t, d1 != nil)
-	_, d2 := html.dump(&m, (^Frag)(nil))
-	testing.expect(t, d2 != nil)
-	_, d3 := html.dump(&m, &ok_v, html.Spec(99))
-	testing.expect(t, d3 != nil)
-	_, d4 := html.dump(&m, &ok_v, .Fragment, {}, {sort_keys = true})
-	testing.expect(t, d4 != nil)
-	_, d5 := html.dump(&m, &ok_v, .Fragment, {}, {framing = .Lines})
-	testing.expect(t, d5 != nil)
-
-	testing.expect(t, html.dump_to({}, &m, &ok_v, .Fragment) != nil)
-	testing.expect(t, html.dump_to(testkit.eof_sink(), &m, &ok_v, .Fragment) != nil)
-
-	for bad_alloc in ([?]runtime.Allocator{mem.nil_allocator(), {}}) {
-		_, aerr := html.dump(&m, &ok_v, .Fragment, {}, {}, nil, bad_alloc)
-		_, is_oom := aerr.(runtime.Allocator_Error)
-		testing.expectf(t, is_oom, "nil/zero alloc: %v", aerr)
-	}
-
-	// OOM sweep on `html.load_fragment` and `html.dump`.
-	dumped_ok, dok_err := html.dump(&m, &ok_v, .Fragment)
-	testing.expect_value(t, dok_err, nil)
-	defer delete(dumped_ok)
-
-	Sweep_Load :: struct { m: ^model.Model(Frag), src: []u8 }
-	swl := testkit.sweep_failures(proc(data: rawptr, a: runtime.Allocator) {
-		s := (^Sweep_Load)(data)
-		dst: Frag
-		if err := html.load_fragment(s.m, s.src, &dst, {}, nil, {}, a, {infer = true}); err == nil {
-			model.free_value(&dst, type_info_of(Frag), a)
-		} else {
-			model.error_destroy(err, a)
-		}
-	}, &Sweep_Load{&m, dumped_ok})
-	testing.expectf(t, swl.bad == 0 && swl.refused >= 1, "html.load OOM sweep: %v", swl)
-
-	Sweep_Dump :: struct { m: ^model.Model(Frag), v: ^Frag }
-	swd := testkit.sweep_failures(proc(data: rawptr, a: runtime.Allocator) {
-		s := (^Sweep_Dump)(data)
-		out_b, err := html.dump(s.m, s.v, .Fragment, {}, {}, nil, a)
-		if err == nil {
-			delete(out_b, a)
-		} else {
-			model.error_destroy(err, a)
-		}
-	}, &Sweep_Dump{&m, &ok_v})
-	testing.expectf(t, swd.bad == 0 && swd.refused >= 1, "html.dump OOM sweep: %v", swd)
+	testkit.model_expect_load_dump_errors_and_oom(t, testkit.Model_Error_Suite(Frag){
+		name          = "html",
+		m             = &m,
+		ok_val        = &ok_v,
+		bad_check_val = &bad_v,
+		nan_val       = &nan_v,
+		sample_src    = bad_html,
+		bad_wopts     = {{sort_keys = true}, {framing = .Lines}},
+		load_fn       = proc(m: ^model.Model(Frag), src: []u8, dst: ^Frag, a: runtime.Allocator) -> model.Error {
+			return html.load_fragment(m, src, dst, {}, nil, {}, a, {infer = true})
+		},
+		dump_fn = proc(m: ^model.Model(Frag), v: ^Frag, opts: model.Dump_Opts, wopts: write.Options, sink: ^model.Sink, a: runtime.Allocator) -> ([]u8, model.Error) {
+			return html.dump(m, v, .Fragment, opts, wopts, sink, a)
+		},
+		dump_to_fn = proc(w: io.Writer, m: ^model.Model(Frag), v: ^Frag, wopts: write.Options) -> model.Error {
+			return html.dump_to(w, m, v, .Fragment, {}, wopts)
+		},
+		bad_spec_check = proc(t: ^testing.T, m: ^model.Model(Frag), src: []u8, ok_val: ^Frag, loc: runtime.Source_Code_Location) {
+			out: Frag
+			testing.expect(t, html.load((^model.Model(Frag))(nil), src, &out) != nil, loc = loc)
+			testing.expect(t, html.load(m, src, (^Frag)(nil)) != nil, loc = loc)
+			testing.expect(t, html.load(m, src, &out, html.Spec(99)) != nil, loc = loc)
+			_, d3 := html.dump(m, ok_val, html.Spec(99))
+			testing.expect(t, d3 != nil, loc = loc)
+		},
+		sweep_load = true,
+		sweep_dump = true,
+	})
 }

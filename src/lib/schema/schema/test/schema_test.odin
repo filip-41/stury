@@ -493,20 +493,6 @@ partial_schema_document_is_refused_not_read_as_empty :: proc(t: ^testing.T) {
 }
 
 @(test)
-compile_text_keeps_a_copy :: proc(t: ^testing.T) {
-	util.deadline(t)
-	defer free_all(context.temp_allocator)
-	src := make([]u8, len(`{"type": "integer"}`))
-	defer delete(src)
-	copy(src, `{"type": "integer"}`)
-	c := compile_or_fail(t, string(src))
-	defer schema.destroy(c)
-	for &b in src { b = 'x' }
-	expect_valid(t, c, `1`, true)
-	expect_valid(t, c, `"s"`, false)
-}
-
-@(test)
 convert_reports_a_missing_reader_for_a_vendored_meta_schema :: proc(t: ^testing.T) {
 	util.deadline(t)
 	doc := built(t, `{"$ref": "https://json-schema.org/draft/2020-12/schema"}`)

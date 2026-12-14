@@ -12,9 +12,11 @@ import "stury:testkit"
 LAX :: json.Options{tolerate = {.Invalid_Utf8, .Non_Finite}}
 
 @(private = "file")
-FFFD :: "�"
+LONE :: json.Options{tolerate = {.Lone_Surrogate}}
 
-// A string with ill-formed UTF-8 and the text it reads as, each maximal subpart of an ill-formed sequence as U+FFFD.
+@(private = "file")
+FFFD :: "\uFFFD"
+
 @(private = "file")
 Lax_String :: struct {
 	bytes: string,
@@ -42,7 +44,23 @@ LAX_STRINGS := []Lax_String {
 	{"é\xFF\\n", "é" + FFFD + "\n"}, // beside a character and an escape
 }
 
-// The texts a string is read in, as a value and as a key, each short and past the block readers' 64 bytes.
+@(private = "file")
+LONE_STRINGS := []Lax_String {
+	{`\uD800`, FFFD}, // a lone high half
+	{`\uDC00`, FFFD}, // a lone low half
+	{`\udbff`, FFFD},
+	{`\uDFFF`, FFFD},
+	{`\uD800\u0041`, FFFD + "A"}, // a high half before an escape that is no low half
+	{`\uD800\n`, FFFD + "\n"},
+	{`\uD800x`, FFFD + "x"},
+	{`x\uD800`, "x" + FFFD}, // at the string's end
+	{`\uD800\uD800`, FFFD + FFFD},
+	{`\uD800\uD83D\uDE00`, FFFD + "\U0001F600"}, // a lone half before a pair
+	{`\uD83D\uDE00\uDE00`, "\U0001F600" + FFFD}, // a lone half after a pair
+	{`\uDC00\uD800`, FFFD + FFFD},
+	{`\uDC00\uDC00`, FFFD + FFFD},
+}
+
 @(private = "file")
 lax_texts :: proc(body: string) -> [4]string {
 	long := strings.concatenate({strings.repeat("x", 80, context.temp_allocator), body}, context.temp_allocator)
@@ -68,9 +86,7 @@ check_tolerated_strings :: proc(t: ^testing.T, cases: []Lax_String, opts: json.O
 				testing.expectf(t, json.validate(transmute([]u8)src, spec, opts) == nil, "%v refused %q", spec, src)
 				doc, err := json.build(transmute([]u8)src, spec, opts)
 				defer tape.destroy(&doc)
-				if !testing.expectf(t, err == nil, "%v %q: %v", spec, src, err) {
-					continue
-				}
+				if !testing.expectf(t, err == nil, "%v %q: %v", spec, src, err) { continue }
 				testing.expectf(t, .Tolerated in doc.flags, "%q not flagged", src)
 				n := doc.nodes[1]
 				testing.expect(t, n.kind == .String && n.spelling & tape.SPELLING_LAX != 0 && n.spelling & tape.SPELLING_DECODE != 0)
@@ -112,22 +128,17 @@ check_tolerated_keys_by_name :: proc(t: ^testing.T, bad_seq: string, opts: json.
 	}
 }
 
-// Each class of ill-formed UTF-8 is refused by a strict read and taken under `.Invalid_Utf8`, in a value and in a key,
-// as a string marked `SPELLING_LAX` that decodes to U+FFFD per maximal subpart.
+// Ill-formed UTF-8 tolerance: all maximal subparts, JSON5 single quotes, truncated strings, and key lookup.
 @(test)
-tolerate_invalid_utf8 :: proc(t: ^testing.T) {
+tolerate_invalid_utf8_cases :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	check_tolerated_strings(t, LAX_STRINGS, LAX)
-}
+	check_tolerated_keys_by_name(t, "\xFF", LAX, {.Json}, true)
 
-// A JSON5 string in single quotes takes the tolerance as a double-quoted one does, and an escaped character past
-// ASCII is the character whole.
-@(test)
-tolerate_invalid_utf8_in_json5_quotes :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	src := "{'k\xFF': 'v\xC0\\x41\\\xC3\xA9\\" + FFFD + "\xA7'}"
-	testing.expect(t, json.validate(transmute([]u8)src, .Json5) != nil)
-	doc, err := json.build(transmute([]u8)src, .Json5, LAX)
+	// JSON5 single-quoted string with ill-formed UTF-8 and non-ASCII escapes.
+	qsrc := "{'k\xFF': 'v\xC0\\x41\\\xC3\xA9\\" + FFFD + "\xA7'}"
+	testing.expect(t, json.validate(transmute([]u8)qsrc, .Json5) != nil)
+	doc, err := json.build(transmute([]u8)qsrc, .Json5, LAX)
 	defer tape.destroy(&doc)
 	testing.expect_value(t, err, nil)
 	texts: [2]string
@@ -137,118 +148,58 @@ tolerate_invalid_utf8_in_json5_quotes :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, texts[0], "k" + FFFD)
 	testing.expect_value(t, texts[1], "v" + FFFD + "A\xC3\xA9" + FFFD + FFFD)
-}
 
-// A sequence the text's end cuts short leaves its string open, which no tolerance closes.
-@(test)
-tolerate_invalid_utf8_not_an_open_string :: proc(t: ^testing.T) {
-	testkit.deadline(t)
+	// Sequence cut short by EOF still leaves string open (`.Truncated`).
 	for src in ([]string{"\"\xE2\x82", "[\"\xF0\x9F", "\"a\xFF"}) {
-		err := json.validate(transmute([]u8)src, .Json, LAX)
-		f, is_fault := err.(tape.Fault)
-		testing.expectf(t, is_fault && f.kind == .Truncated, "%q: %v", src, err)
+		verr := json.validate(transmute([]u8)src, .Json, LAX)
+		f, is_fault := verr.(tape.Fault)
+		testing.expectf(t, is_fault && f.kind == .Truncated, "%q: %v", src, verr)
 	}
 }
 
-// A key with a tolerated byte is found and scanned by its decoded name, and the answer says the read took a tolerance,
-// unless the read stopped before the byte.
+// Lone surrogate tolerance: values, keys, isolation from other tolerances, faults, and valid pairs unaffected.
 @(test)
-tolerate_invalid_utf8_keys_by_name :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	check_tolerated_keys_by_name(t, "\xFF", LAX, {.Json}, true)
-}
-
-@(private = "file")
-LONE :: json.Options{tolerate = {.Lone_Surrogate}}
-
-// A string spelling a surrogate half no partner pairs with, and the text it reads as.
-@(private = "file")
-LONE_STRINGS := []Lax_String {
-	{`\uD800`, FFFD}, // a lone high half
-	{`\uDC00`, FFFD}, // a lone low half
-	{`\udbff`, FFFD},
-	{`\uDFFF`, FFFD},
-	{`\uD800\u0041`, FFFD + "A"}, // a high half before an escape that is no low half
-	{`\uD800\n`, FFFD + "\n"},
-	{`\uD800x`, FFFD + "x"},
-	{`x\uD800`, "x" + FFFD}, // at the string's end
-	{`\uD800\uD800`, FFFD + FFFD},
-	{`\uD800\uD83D\uDE00`, FFFD + "😀"}, // a lone half before a pair
-	{`\uD83D\uDE00\uDE00`, "😀" + FFFD}, // a lone half after a pair
-	{`\uDC00\uD800`, FFFD + FFFD},
-	{`\uDC00\uDC00`, FFFD + FFFD},
-}
-
-// A lone surrogate half is refused by a strict read at its backslash and taken under `.Lone_Surrogate`, in a value and
-// in a key, as a string marked `SPELLING_LAX` that decodes to U+FFFD for each half.
-@(test)
-tolerate_lone_surrogate :: proc(t: ^testing.T) {
+tolerate_lone_surrogate_cases :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	check_tolerated_strings(t, LONE_STRINGS, LONE, .Bad_Escape)
-}
+	check_tolerated_keys_by_name(t, `\ud800`, LONE, {.Json, .Jsonc, .Json5}, false)
 
-// Each tolerance takes only its own text, and a lone half's refusal is the fault of a strict read.
-@(test)
-tolerate_lone_surrogate_alone :: proc(t: ^testing.T) {
-	testkit.deadline(t)
 	lone := transmute([]u8)string(`["\ud800"]`)
 	for spec in ([]json.Spec{.Json, .Jsonc, .Json5}) {
-		other := json.Options{tolerate = {.Invalid_Utf8, .Non_Finite}}
-		testing.expectf(t, json.validate(lone, spec, other) == json.validate(lone, spec), "%v", spec)
+		testing.expectf(t, json.validate(lone, spec, LAX) == json.validate(lone, spec), "%v", spec)
 		testing.expect(t, json.validate(transmute([]u8)string("[\"\xFF\"]"), spec, LONE) != nil)
 		testing.expect(t, json.validate(transmute([]u8)string("[NaN]"), .Json, LONE) != nil)
 	}
 	both := json.Options{tolerate = {.Invalid_Utf8, .Lone_Surrogate}}
-	src := transmute([]u8)string("[\"\xFF\\ud800\"]")
-	testing.expect(t, json.validate(src, .Json, both) == nil)
-	testing.expect(t, json.validate(src, .Json, LONE) != nil)
-}
+	combo := transmute([]u8)string("[\"\xFF\\ud800\"]")
+	testing.expect(t, json.validate(combo, .Json, both) == nil)
+	testing.expect(t, json.validate(combo, .Json, LONE) != nil)
 
-// A half cut by the text's end or followed by a bad escape keeps the fault a strict read gives there.
-@(test)
-tolerate_lone_surrogate_faults :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	cases := []struct {
-		src:  string,
-		kind: tape.Fault_Kind,
-	}{{`"\ud800\u`, .Truncated}, {`"\ud800\u00g1"`, .Bad_Escape}, {`"\ud83d\ude0"`, .Bad_Escape}, {`"\ud800`, .Truncated}}
-	for c in cases {
+	// Half cut by EOF or followed by bad escape keeps strict fault.
+	fault_cases := [?]struct { src: string, kind: tape.Fault_Kind } {
+		{`"\ud800\u`, .Truncated},
+		{`"\ud800\u00g1"`, .Bad_Escape},
+		{`"\ud83d\ude0"`, .Bad_Escape},
+		{`"\ud800`, .Truncated},
+	}
+	for c in fault_cases {
 		for spec in ([]json.Spec{.Json, .Jsonc, .Json5}) {
 			err := json.validate(transmute([]u8)c.src, spec, LONE)
 			f, is_fault := err.(tape.Fault)
 			testing.expectf(t, is_fault && f.kind == c.kind, "%v %q: %v", spec, c.src, err)
 		}
 	}
-}
 
-// A valid pair reads the same under the tolerance, with no flag.
-@(test)
-tolerate_lone_surrogate_pair_unaffected :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	src := transmute([]u8)string(`["\uD83D\uDE00","\uD83D\uDE00x","\u00e9"]`)
+	// Valid surrogate pairs read identically without `.Tolerated` flag.
+	valid := transmute([]u8)string(`["\uD83D\uDE00","\uD83D\uDE00x","\u00e9"]`)
 	for spec in ([]json.Spec{.Json, .Jsonc, .Json5}) {
-		strict, serr := json.build(src, spec)
-		lone, lerr := json.build(src, spec, LONE)
-		testing.expect(t, serr == nil && lerr == nil && slice.equal(strict.nodes, lone.nodes) && strict.flags == lone.flags)
-		testing.expect(t, .Tolerated not_in lone.flags)
+		strict, serr := json.build(valid, spec)
+		lax_doc, lerr := json.build(valid, spec, LONE)
+		testing.expect(t, serr == nil && lerr == nil && slice.equal(strict.nodes, lax_doc.nodes) && strict.flags == lax_doc.flags)
+		testing.expect(t, .Tolerated not_in lax_doc.flags)
 		tape.destroy(&strict)
-		tape.destroy(&lone)
+		tape.destroy(&lax_doc)
 	}
-}
-
-// A key with a lone half is found and scanned by its decoded name, and the answer says the read took a tolerance.
-@(test)
-tolerate_lone_surrogate_keys_by_name :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	check_tolerated_keys_by_name(t, `\ud800`, LONE, {.Json, .Jsonc, .Json5}, false)
-}
-
-// A non-finite number and its value, whose bits are binary64's.
-@(private = "file")
-Non_Finite_Case :: struct {
-	src:  string,
-	path: []tape.Step,
-	bits: u64,
 }
 
 @(private = "file")
@@ -260,12 +211,11 @@ NAN :: u64(0x7FF8_0000_0000_0000)
 @(private = "file")
 NEG_NAN :: u64(0xFFF8_0000_0000_0000)
 
-// `NaN` and `Infinity` with either sign are refused by a strict JSON or JSONC read and read under `.Non_Finite` as
-// those binary64 values, a NaN with its sign, wherever a value starts.
+// Non-finite numbers (`NaN`, `Infinity` with signs) under `.Non_Finite`, exact word boundaries, and JSON5 native flag.
 @(test)
-tolerate_non_finite :: proc(t: ^testing.T) {
+tolerate_non_finite_cases :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	cases := []Non_Finite_Case {
+	cases := [?]struct { src: string, path: []tape.Step, bits: u64 } {
 		{`NaN`, {}, NAN},
 		{` Infinity `, {}, INF},
 		{`-Infinity`, {}, NEG_INF},
@@ -287,16 +237,13 @@ tolerate_non_finite :: proc(t: ^testing.T) {
 			testing.expectf(t, json.validate(src, spec) != nil, "%v accepted %q", spec, c.src)
 			testing.expectf(t, json.validate(src, spec, LAX) == nil, "%v refused %q", spec, c.src)
 			f, err := json.find(src, c.path, spec, opts = LAX)
-			if !testing.expectf(t, err == nil && f.outcome == .Found && f.tolerated, "%v %q: %v %v", spec, c.src, f, err) {
-				continue
-			}
+			if !testing.expectf(t, err == nil && f.outcome == .Found && f.tolerated, "%v %q: %v %v", spec, c.src, f, err) { continue }
 			num, ok := tape.node_number(json.as(spec), src, tape.answer_node(f))
 			testing.expectf(t, ok && num == spell.Number{c.bits, .Float}, "%q reads %x", c.src, num.bits)
 
 			doc, berr := json.build(src, spec, LAX)
 			defer tape.destroy(&doc)
-			testing.expect_value(t, berr, nil)
-			testing.expect(t, .Tolerated in doc.flags)
+			testing.expect(t, berr == nil && .Tolerated in doc.flags)
 			d, _ := tape.demand_of([][]tape.Step{c.path})
 			defer tape.destroy(&d)
 			r, rerr := json.scan(src, &d, spec, opts = LAX)
@@ -307,23 +254,18 @@ tolerate_non_finite :: proc(t: ^testing.T) {
 	jsonc := "[/* c */ NaN, // d\n -Infinity]"
 	testing.expect(t, json.validate(transmute([]u8)jsonc, .Jsonc) != nil)
 	testing.expect(t, json.validate(transmute([]u8)jsonc, .Jsonc, LAX) == nil)
-}
 
-// A tolerance changes no fault of a text it does not take, and JSON5's own non-finite numbers are no tolerance.
-@(test)
-tolerate_non_finite_only_the_words :: proc(t: ^testing.T) {
-	testkit.deadline(t)
+	// Non-matching words keep strict faults; JSON5 native non-finite sets no `.Tolerated` flag.
 	for src in ([]string{`-Inf`, `Nan`, `Infinit`, `+1`, `-`, `-x`, `+`, `[1,-I]`, `{"a":N}`, `.5`, `0x10`}) {
 		for spec in ([]json.Spec{.Json, .Jsonc}) {
 			strict := json.validate(transmute([]u8)src, spec)
 			testing.expectf(t, strict != nil && json.validate(transmute([]u8)src, spec, LAX) == strict, "%v %q", spec, src)
 		}
 	}
-	doc, err := json.build(transmute([]u8)string(`[NaN, -Infinity]`), .Json5, LAX)
-	defer tape.destroy(&doc)
-	testing.expect(t, err == nil && .Tolerated not_in doc.flags)
-	refused := json.Options{tolerate = {.Invalid_Utf8}}
-	testing.expect(t, json.validate(transmute([]u8)string(`NaN`), .Json, refused) != nil)
+	doc5, err5 := json.build(transmute([]u8)string(`[NaN, -Infinity]`), .Json5, LAX)
+	defer tape.destroy(&doc5)
+	testing.expect(t, err5 == nil && .Tolerated not_in doc5.flags)
+	testing.expect(t, json.validate(transmute([]u8)string(`NaN`), .Json, {tolerate = {.Invalid_Utf8}}) != nil)
 	testing.expect(t, json.validate(transmute([]u8)string("\"\xFF\""), .Json, {tolerate = {.Non_Finite}}) != nil)
 }
 
@@ -332,9 +274,7 @@ tolerate_non_finite_only_the_words :: proc(t: ^testing.T) {
 tolerate_changes_no_valid_text :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	for f in JSON_TEST_SUITE {
-		if f.name[:2] != "y_" {
-			continue
-		}
+		if f.name[:2] != "y_" { continue }
 		strict, serr := json.build(f.data, .Json)
 		lax, lerr := json.build(f.data, .Json, LAX)
 		testing.expectf(t, serr == nil && lerr == nil, "%s: %v %v", f.name, serr, lerr)
@@ -349,12 +289,7 @@ tolerate_changes_no_valid_text :: proc(t: ^testing.T) {
 @(test)
 tolerances_take_one_rule_each :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	Case :: struct {
-		src:    string,
-		rule:   tape.Tolerance,
-		native: json.Spec, // a spec whose grammar takes the text with no tolerance, else `.Json`, which does not
-	}
-	cases := []Case {
+	cases := [?]struct { src: string, rule: tape.Tolerance, native: json.Spec } {
 		{"[\"\xFF\"]", .Invalid_Utf8, .Json},
 		{"[\"a\xC3\"]", .Invalid_Utf8, .Json},
 		{`[NaN]`, .Non_Finite, .Json5},

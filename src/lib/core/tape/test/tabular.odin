@@ -7,16 +7,6 @@ import "stury:lib/core/tape"
 import testkit "stury:testkit/util"
 
 @(private = "file")
-tab_node :: proc(lo, n: int, kind := tape.Kind.Plain, role := tape.Role.Value, spelling := u16(0)) -> tape.Node {
-	return {lo = u64(lo), n = u32(n), kind = kind, role = role, spelling = spelling}
-}
-
-@(private = "file")
-tab_box :: proc(lo, nodes, children: int, kind: tape.Kind) -> tape.Node {
-	return {lo = u64(lo), n = u32(nodes), kind = kind, role = .Value, spelling = u16(children)}
-}
-
-@(private = "file")
 tab_build_slots :: proc(src: []u8, keys: []tape.Node, slots_len: int) -> []u32 {
 	slots := make([]u32, slots_len)
 	mask := u32(slots_len - 1)
@@ -43,7 +33,7 @@ tabular_row_table_keys_and_dups_last :: proc(t: ^testing.T) {
 
 	// Non-tabular document (nil `ext`) and non-tabular `Format_Ext` (`Html_Ext`).
 	plain_src := transmute([]u8)string("x")
-	plain_nodes := []tape.Node{tab_box(0, 2, 1, .Array), tab_node(0, 1)}
+	plain_nodes := []tape.Node{container(0, 2, 1, .Array), scalar(0, 1, .Plain)}
 	plain_doc := tape.Document{src = plain_src, nodes = plain_nodes, format = &TWICE}
 
 	keys, ok := tape.row_table_keys(&plain_doc, 0)
@@ -71,15 +61,15 @@ tabular_row_table_keys_and_dups_last :: proc(t: ^testing.T) {
 	//   6: trailing sibling Object outside table (n = 1)
 	src := transmute([]u8)string("k1,k2\nv1,v2\n")
 	nodes := []tape.Node{
-		tab_box(0, 7, 2, .Array),
-		tab_box(0, 5, 2, .Array),
-		tab_box(6, 3, 2, .Object),
-		tab_node(6, 2),
-		tab_node(9, 2),
-		tab_box(12, 1, 0, .Object),
-		tab_box(12, 1, 0, .Object),
+		container(0, 7, 2, .Array),
+		container(0, 5, 2, .Array),
+		container(6, 3, 2, .Object),
+		scalar(6, 2, .Plain),
+		scalar(9, 2, .Plain),
+		container(12, 1, 0, .Object),
+		container(12, 1, 0, .Object),
 	}
-	hdr := []tape.Node{tab_node(0, 2, .Plain, .Key), tab_node(3, 2, .Plain, .Key)}
+	hdr := []tape.Node{scalar(0, 2, .Plain, .Key), scalar(3, 2, .Plain, .Key)}
 	ext := tape.Doc_Ext{
 		format = tape.Tabular_Ext{
 			tables = {{node = 1, keys_lo = 0, keys_n = 2, first_row = 2, unique_keys = true}},
@@ -99,11 +89,15 @@ tabular_row_table_keys_and_dups_last :: proc(t: ^testing.T) {
 	keys, ok = tape.row_table_keys(&doc, 6)
 	testing.expect(t, !ok && keys == nil)
 
-	// Row objects return header keys + true.
+	// Row objects return header keys + true; `table_keys` matches table root only.
 	keys, ok = tape.row_table_keys(&doc, 2)
 	testing.expect(t, ok && len(keys) == 2 && keys[0] == hdr[0] && keys[1] == hdr[1])
 	keys, ok = tape.row_table_keys(&doc, 5)
 	testing.expect(t, ok && len(keys) == 2)
+	tk_root, is_tbl := tape.table_keys(&doc, 1)
+	testing.expect(t, is_tbl && len(tk_root) == 2 && tk_root[1] == hdr[1])
+	_, is_tbl = tape.table_keys(&doc, 2)
+	testing.expect(t, !is_tbl)
 
 	// `tabular_dups_last` across `.Default`, `.First`, `.All`, `.Last`, and `kept >= total` vs `kept < total`.
 	for pol in ([]tape.Duplicates{.Default, .First, .All, .Last}) {
@@ -121,12 +115,12 @@ tabular_column_dropped_bounds_and_policies :: proc(t: ^testing.T) {
 	// Headers: "a", "b", "a", "c" (indices 0, 1, 2, 3).
 	src := transmute([]u8)string("a,b,a,c")
 	keys := []tape.Node{
-		tab_node(0, 1, .Plain, .Key),
-		tab_node(2, 1, .Plain, .Key),
-		tab_node(4, 1, .Plain, .Key),
-		tab_node(6, 1, .Plain, .Key),
+		scalar(0, 1, .Plain, .Key),
+		scalar(2, 1, .Plain, .Key),
+		scalar(4, 1, .Plain, .Key),
+		scalar(6, 1, .Plain, .Key),
 	}
-	nodes := []tape.Node{tab_box(0, 1, 0, .Array)}
+	nodes := []tape.Node{container(0, 1, 0, .Array)}
 
 	// 1. Nil `ext` and non-tabular `Format_Ext` always return false.
 	nil_doc := tape.Document{src = src, nodes = nodes, format = &TWICE}
@@ -199,16 +193,16 @@ tabular_children_next_cell_unique_and_duplicate_headers :: proc(t: ^testing.T) {
 	// Headers: "a", "b", "c"; row0: "1", "2", "3"; row1 (ragged): "4", "5".
 	src_u := transmute([]u8)string("a,b,c\n1,2,3\n4,5\n")
 	nodes_u := []tape.Node{
-		tab_box(0, 8, 2, .Array),
-		tab_box(6, 4, 3, .Object),
-		tab_node(6, 1), tab_node(8, 1), tab_node(10, 1),
-		tab_box(12, 3, 2, .Object),
-		tab_node(12, 1), tab_node(14, 1),
+		container(0, 8, 2, .Array),
+		container(6, 4, 3, .Object),
+		scalar(6, 1, .Plain), scalar(8, 1, .Plain), scalar(10, 1, .Plain),
+		container(12, 3, 2, .Object),
+		scalar(12, 1, .Plain), scalar(14, 1, .Plain),
 	}
 	keys_u := []tape.Node{
-		tab_node(0, 1, .Plain, .Key),
-		tab_node(2, 1, .Plain, .Key),
-		tab_node(4, 1, .Plain, .Key),
+		scalar(0, 1, .Plain, .Key),
+		scalar(2, 1, .Plain, .Key),
+		scalar(4, 1, .Plain, .Key),
 	}
 	ext_u := tape.Doc_Ext{
 		format = tape.Tabular_Ext{
@@ -235,6 +229,30 @@ tabular_children_next_cell_unique_and_duplicate_headers :: proc(t: ^testing.T) {
 	testing.expect(t, got_u[0] == 2 && got_u[1] == 3 && got_u[2] == 4)
 	testing.expect(t, got_ku[0] == keys_u[0] && got_ku[1] == keys_u[1] && got_ku[2] == keys_u[2])
 
+	// Table-root row indexing (`element` positive, negative, OOB, fixed-width) and row iteration (`children`).
+	row1, rp1 := tape.element(ru, tape.ROOT, 1)
+	testing.expect(t, rp1 == .Found && row1 == 5)
+	row0, rp0 := tape.element(ru, tape.ROOT, -2)
+	testing.expect(t, rp0 == .Found && row0 == 1)
+	_, rp_oob := tape.element(ru, tape.ROOT, 2)
+	testing.expect_value(t, rp_oob, tape.Presence.Missing)
+	rows_it, _, _ := tape.children(ru, tape.ROOT, context.temp_allocator)
+	_, rfirst, _ := tape.next_child(ru, &rows_it)
+	_, rsecond, _ := tape.next_child(ru, &rows_it)
+	_, _, rend := tape.next_child(ru, &rows_it)
+	testing.expect(t, rfirst == 1 && rsecond == 5 && rend == .Missing)
+
+	// Fixed-width table `element` fast path (`width = 3`) and over-wide row `length` clamped to `keys_n`.
+	(&ext_u.format.(tape.Tabular_Ext)).tables[0].width = 3
+	row_fw, rp_fw := tape.element(ru, tape.ROOT, 0)
+	testing.expect(t, rp_fw == .Found && row_fw == 1)
+	(&ext_u.format.(tape.Tabular_Ext)).tables[0].width = 0
+	nodes_over := []tape.Node{container(0, 5, 1, .Array), container(6, 4, 3, .Object), scalar(6, 1, .Plain), scalar(8, 1, .Plain), scalar(10, 1, .Plain)}
+	ext_over := tape.Doc_Ext{format = tape.Tabular_Ext{tables = {{node = 0, keys_n = 2, first_row = 1, unique_keys = true}}, keys = keys_u[:2]}}
+	doc_over := tape.Document{src = src_u, nodes = nodes_over, format = &TWICE, ext = &ext_over}
+	n_over, _, _ := tape.length(tape.Reader{&doc_over, nil}, 1, context.temp_allocator)
+	testing.expect_value(t, n_over, 2)
+
 	// Ragged row 1 yields only 2 cells.
 	cr, pr, errr := tape.children(ru, 5, context.allocator)
 	testing.expect(t, errr == nil && pr == .Found)
@@ -247,14 +265,14 @@ tabular_children_next_cell_unique_and_duplicate_headers :: proc(t: ^testing.T) {
 	// 2. Duplicate headers: "a", "b", "a" with cells "1", "2", "3".
 	src_d := transmute([]u8)string("a,b,a\n1,2,3\n")
 	nodes_d := []tape.Node{
-		tab_box(0, 5, 1, .Array),
-		tab_box(6, 4, 3, .Object),
-		tab_node(6, 1), tab_node(8, 1), tab_node(10, 1),
+		container(0, 5, 1, .Array),
+		container(6, 4, 3, .Object),
+		scalar(6, 1, .Plain), scalar(8, 1, .Plain), scalar(10, 1, .Plain),
 	}
 	keys_d := []tape.Node{
-		tab_node(0, 1, .Plain, .Key),
-		tab_node(2, 1, .Plain, .Key),
-		tab_node(4, 1, .Plain, .Key),
+		scalar(0, 1, .Plain, .Key),
+		scalar(2, 1, .Plain, .Key),
+		scalar(4, 1, .Plain, .Key),
 	}
 	ext_d := tape.Doc_Ext{
 		format = tape.Tabular_Ext{
@@ -335,17 +353,17 @@ tabular_member_unslotted_4col_and_slotted_10col :: proc(t: ^testing.T) {
 	// Row 1 (ragged 2 cells): "r0", "r1"
 	src4 := transmute([]u8)string("k0,k1,long_header_key_17,k3\nv0,v1,v2,v3\nr0,r1\n")
 	keys4 := []tape.Node{
-		tab_node(0, 2, .Plain, .Key),
-		tab_node(3, 2, .Plain, .Key),
-		tab_node(6, 18, .Plain, .Key),
-		tab_node(25, 2, .Plain, .Key),
+		scalar(0, 2, .Plain, .Key),
+		scalar(3, 2, .Plain, .Key),
+		scalar(6, 18, .Plain, .Key),
+		scalar(25, 2, .Plain, .Key),
 	}
 	nodes4 := []tape.Node{
-		tab_box(0, 9, 2, .Array),
-		tab_box(28, 5, 4, .Object),
-		tab_node(28, 2), tab_node(31, 2), tab_node(34, 2), tab_node(37, 2),
-		tab_box(40, 3, 2, .Object),
-		tab_node(40, 2), tab_node(43, 2),
+		container(0, 9, 2, .Array),
+		container(28, 5, 4, .Object),
+		scalar(28, 2, .Plain), scalar(31, 2, .Plain), scalar(34, 2, .Plain), scalar(37, 2, .Plain),
+		container(40, 3, 2, .Object),
+		scalar(40, 2, .Plain), scalar(43, 2, .Plain),
 	}
 	ext4 := tape.Doc_Ext{
 		format = tape.Tabular_Ext{
@@ -376,10 +394,10 @@ tabular_member_unslotted_4col_and_slotted_10col :: proc(t: ^testing.T) {
 
 	// Unslotted 4-col with duplicate key "k0" at col 0 and col 3: `.First` hits `row_member_linear`, `.Last` hits `row_member_slow`.
 	keys4_dup := []tape.Node{
-		tab_node(0, 2, .Plain, .Key),
-		tab_node(3, 2, .Plain, .Key),
-		tab_node(6, 18, .Plain, .Key),
-		tab_node(0, 2, .Plain, .Key), // duplicate "k0"
+		scalar(0, 2, .Plain, .Key),
+		scalar(3, 2, .Plain, .Key),
+		scalar(6, 18, .Plain, .Key),
+		scalar(0, 2, .Plain, .Key), // duplicate "k0"
 	}
 	ext4_dup := tape.Doc_Ext{
 		format = tape.Tabular_Ext{
@@ -400,18 +418,18 @@ tabular_member_unslotted_4col_and_slotted_10col :: proc(t: ^testing.T) {
 	keys10 := make([]tape.Node, 10)
 	defer delete(keys10)
 	for i in 0 ..< 10 {
-		keys10[i] = tab_node(i * 3, 2, .Plain, .Key)
+		keys10[i] = scalar(i * 3, 2, .Plain, .Key)
 	}
 	nodes10 := make([]tape.Node, 1 + 11 + 5)
 	defer delete(nodes10)
-	nodes10[0] = tab_box(0, len(nodes10), 2, .Array)
-	nodes10[1] = tab_box(30, 11, 10, .Object)
+	nodes10[0] = container(0, len(nodes10), 2, .Array)
+	nodes10[1] = container(30, 11, 10, .Object)
 	for i in 0 ..< 10 {
-		nodes10[2 + i] = tab_node(30 + i * 2, 1)
+		nodes10[2 + i] = scalar(30 + i * 2, 1, .Plain)
 	}
-	nodes10[12] = tab_box(50, 5, 4, .Object)
+	nodes10[12] = container(50, 5, 4, .Object)
 	for i in 0 ..< 4 {
-		nodes10[13 + i] = tab_node(50 + i * 2, 1)
+		nodes10[13 + i] = scalar(50 + i * 2, 1, .Plain)
 	}
 	slots10 := tab_build_slots(src10, keys10, 32)
 	defer delete(slots10)
@@ -481,18 +499,18 @@ tabular_named_unique_and_duplicate_rows :: proc(t: ^testing.T) {
 	keys := make([]tape.Node, 10)
 	defer delete(keys)
 	for i in 0 ..< 10 {
-		keys[i] = tab_node(i * 3, 2, .Plain, .Key)
+		keys[i] = scalar(i * 3, 2, .Plain, .Key)
 	}
 	nodes := make([]tape.Node, 1 + 11 + 5)
 	defer delete(nodes)
-	nodes[0] = tab_box(0, len(nodes), 2, .Array)
-	nodes[1] = tab_box(30, 11, 10, .Object)
+	nodes[0] = container(0, len(nodes), 2, .Array)
+	nodes[1] = container(30, 11, 10, .Object)
 	for i in 0 ..< 10 {
-		nodes[2 + i] = tab_node(30 + i * 2, 1)
+		nodes[2 + i] = scalar(30 + i * 2, 1, .Plain)
 	}
-	nodes[12] = tab_box(50, 5, 4, .Object)
+	nodes[12] = container(50, 5, 4, .Object)
 	for i in 0 ..< 4 {
-		nodes[13 + i] = tab_node(50 + i * 2, 1)
+		nodes[13 + i] = scalar(50 + i * 2, 1, .Plain)
 	}
 	slots := tab_build_slots(src, keys, 32)
 	defer delete(slots)
@@ -587,10 +605,10 @@ tabular_make_ext_row_length_multitable_and_empty_key :: proc(t: ^testing.T) {
 	// Unslotted 4-col with empty `""` key and duplicate `""` key: `["", "a", "", "b"]`.
 	src_e := transmute([]u8)string("ab")
 	keys_e := []tape.Node{
-		tab_node(0, 0, .String, .Key),
-		tab_node(0, 1, .String, .Key),
-		tab_node(1, 0, .String, .Key),
-		tab_node(1, 1, .String, .Key),
+		scalar(0, 0, .String, .Key),
+		scalar(0, 1, .String, .Key),
+		scalar(1, 0, .String, .Key),
+		scalar(1, 1, .String, .Key),
 	}
 	ext_e, err_e := tape.make_tabular_ext(src_e, keys_e, .All, 2, context.allocator)
 	testing.expect(t, err_e == nil && ext_e != nil)
@@ -599,11 +617,11 @@ tabular_make_ext_row_length_multitable_and_empty_key :: proc(t: ^testing.T) {
 	testing.expect(t, len(te_e.slots) == 0 && !bool(te_e.tables[0].unique_keys) && te_e.tables[0].width == 4)
 
 	nodes_e := []tape.Node{
-		tab_box(0, 9, 2, .Array),
-		tab_box(0, 5, 4, .Object),
-		tab_node(0, 1), tab_node(0, 1), tab_node(1, 1), tab_node(1, 1),
-		tab_box(0, 3, 2, .Object), // ragged row: only cols 0 ("") and 1 ("a")
-		tab_node(0, 1), tab_node(0, 1),
+		container(0, 9, 2, .Array),
+		container(0, 5, 4, .Object),
+		scalar(0, 1, .Plain), scalar(0, 1, .Plain), scalar(1, 1, .Plain), scalar(1, 1, .Plain),
+		container(0, 3, 2, .Object), // ragged row: only cols 0 ("") and 1 ("a")
+		scalar(0, 1, .Plain), scalar(0, 1, .Plain),
 	}
 	lax_fmt := tape.Format{dups = .Last, same_text = tape.lax_same_text, key_hash = tape.lax_key_hash}
 	doc_e := tape.Document{src = src_e, nodes = nodes_e, format = &lax_fmt, ext = ext_e}
@@ -630,15 +648,15 @@ tabular_make_ext_row_length_multitable_and_empty_key :: proc(t: ^testing.T) {
 	// 2. Slotted 9-col with `SPELLING_DECODE | SPELLING_LAX` invalid UTF-8 keys and duplicate col 8 == col 0 ("a\xFF" -> "a\uFFFD").
 	lax_src := []u8{'a', 0xFF, 'k', '1', 'k', '2', 'k', '3', 'k', '4', 'k', '5', 'k', '6', 'k', '7', 'a', 0xFE}
 	keys_l := []tape.Node{
-		tab_node(0, 2, .String, .Key, tape.SPELLING_DECODE | tape.SPELLING_LAX),
-		tab_node(2, 2, .String, .Key),
-		tab_node(4, 2, .String, .Key),
-		tab_node(6, 2, .String, .Key),
-		tab_node(8, 2, .String, .Key),
-		tab_node(10, 2, .String, .Key),
-		tab_node(12, 2, .String, .Key),
-		tab_node(14, 2, .String, .Key),
-		tab_node(16, 2, .String, .Key, tape.SPELLING_DECODE | tape.SPELLING_LAX), // decodes to same "a\uFFFD"
+		scalar(0, 2, .String, .Key, tape.SPELLING_DECODE | tape.SPELLING_LAX),
+		scalar(2, 2, .String, .Key),
+		scalar(4, 2, .String, .Key),
+		scalar(6, 2, .String, .Key),
+		scalar(8, 2, .String, .Key),
+		scalar(10, 2, .String, .Key),
+		scalar(12, 2, .String, .Key),
+		scalar(14, 2, .String, .Key),
+		scalar(16, 2, .String, .Key, tape.SPELLING_DECODE | tape.SPELLING_LAX), // decodes to same "a\uFFFD"
 	}
 	ext_l, err_l := tape.make_tabular_ext(lax_src, keys_l, .All, 2, context.allocator)
 	testing.expect(t, err_l == nil && ext_l != nil)
@@ -648,14 +666,14 @@ tabular_make_ext_row_length_multitable_and_empty_key :: proc(t: ^testing.T) {
 
 	nodes_l := make([]tape.Node, 1 + 10 + 5)
 	defer delete(nodes_l)
-	nodes_l[0] = tab_box(0, len(nodes_l), 2, .Array)
-	nodes_l[1] = tab_box(0, 10, 9, .Object)
+	nodes_l[0] = container(0, len(nodes_l), 2, .Array)
+	nodes_l[1] = container(0, 10, 9, .Object)
 	for i in 0 ..< 9 {
-		nodes_l[2 + i] = tab_node(0, 1)
+		nodes_l[2 + i] = scalar(0, 1, .Plain)
 	}
-	nodes_l[11] = tab_box(0, 5, 4, .Object) // ragged 4-cell row
+	nodes_l[11] = container(0, 5, 4, .Object) // ragged 4-cell row
 	for i in 0 ..< 4 {
-		nodes_l[12 + i] = tab_node(0, 1)
+		nodes_l[12 + i] = scalar(0, 1, .Plain)
 	}
 	doc_l := tape.Document{src = lax_src, nodes = nodes_l, format = &lax_fmt, ext = ext_l}
 	rl := tape.Reader{&doc_l, nil}
@@ -683,23 +701,23 @@ tabular_make_ext_row_length_multitable_and_empty_key :: proc(t: ^testing.T) {
 	// 3. Multi-table `Tabular_Ext` (`table_around` binary search across 3 sibling tables + gap node).
 	msrc := transmute([]u8)string("x y z ")
 	mnodes := []tape.Node{
-		tab_box(0, 12, 4, .Array), // 0: outer
-		tab_box(0, 3, 1, .Array),  // 1: table 0 [1..4)
-		tab_box(0, 2, 1, .Object), // 2: row of table 0
-		tab_node(0, 1),            // 3: cell
-		tab_box(2, 3, 1, .Array),  // 4: table 1 [4..7)
-		tab_box(2, 2, 1, .Object), // 5: row of table 1
-		tab_node(2, 1),            // 6: cell
-		tab_box(4, 1, 0, .Object), // 7: gap node outside every table
-		tab_box(4, 3, 1, .Array),  // 8: table 2 [8..11)
-		tab_box(4, 2, 1, .Object), // 9: row of table 2
-		tab_node(4, 1),            // 10: cell
-		tab_node(5, 1),            // 11: trailing scalar outside every table
+		container(0, 12, 4, .Array), // 0: outer
+		container(0, 3, 1, .Array),  // 1: table 0 [1..4)
+		container(0, 2, 1, .Object), // 2: row of table 0
+		scalar(0, 1, .Plain),            // 3: cell
+		container(2, 3, 1, .Array),  // 4: table 1 [4..7)
+		container(2, 2, 1, .Object), // 5: row of table 1
+		scalar(2, 1, .Plain),            // 6: cell
+		container(4, 1, 0, .Object), // 7: gap node outside every table
+		container(4, 3, 1, .Array),  // 8: table 2 [8..11)
+		container(4, 2, 1, .Object), // 9: row of table 2
+		scalar(4, 1, .Plain),            // 10: cell
+		scalar(5, 1, .Plain),            // 11: trailing scalar outside every table
 	}
 	mkeys := []tape.Node{
-		tab_node(0, 1, .Plain, .Key),
-		tab_node(2, 1, .Plain, .Key),
-		tab_node(4, 1, .Plain, .Key),
+		scalar(0, 1, .Plain, .Key),
+		scalar(2, 1, .Plain, .Key),
+		scalar(4, 1, .Plain, .Key),
 	}
 	mext := tape.Doc_Ext{
 		format = tape.Tabular_Ext{

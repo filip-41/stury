@@ -2,8 +2,6 @@ package edit_test
 
 import "base:runtime"
 import "core:math"
-import "core:testing"
-import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 import mt "stury:testkit/mock_tape"
@@ -15,60 +13,20 @@ import mt "stury:testkit/mock_tape"
 MOCK_STYLE_SINGLE :: (u16(tape.Style.Single) - u16(tape.Style.Plain)) << tape.TEXT_STYLE_SHIFT
 MOCK_TAG_DATE     :: tape.STYLE_DATED | (u16(tape.Date_Kind.Local_Date) - 1) << tape.DATE_SHIFT
 
-@(rodata)
-MOCK_RULES := tape.Rules {
-	format = "mock",
-	details = {
-		{},
-		{"bad_syntax", "Bad mock syntax"},
-	},
-}
-
-docs_semantically_equal :: proc(t: ^testing.T, a, b: ^tape.Document, label: string) {
-	testing.expectf(t, len(a.nodes) == len(b.nodes), "%s: node count mismatch: spliced=%d fresh=%d", label, len(a.nodes), len(b.nodes))
-	if len(a.nodes) != len(b.nodes) {
-		return
-	}
-	for i in 0 ..< len(a.nodes) {
-		na, nb := a.nodes[i], b.nodes[i]
-		testing.expectf(t, na.kind == nb.kind && na.role == nb.role && na.lo == nb.lo && na.n == nb.n && na.spelling == nb.spelling,
-			"%s: node[%d] mismatch: spliced=%v fresh=%v", label, i, na, nb)
-	}
-	testing.expectf(t, len(a.facts) == len(b.facts), "%s: fact count mismatch: spliced=%d fresh=%d", label, len(a.facts), len(b.facts))
-	for i in 0 ..< min(len(a.facts), len(b.facts)) {
-		fa, fb := a.facts[i], b.facts[i]
-		testing.expectf(t, fa == fb, "%s: fact[%d] mismatch: spliced=%v fresh=%v", label, i, fa, fb)
-	}
-	testing.expectf(t, len(a.counts) == len(b.counts), "%s: count len mismatch: spliced=%d fresh=%d", label, len(a.counts), len(b.counts))
-	for i in 0 ..< min(len(a.counts), len(b.counts)) {
-		testing.expectf(t, a.counts[i] == b.counts[i], "%s: count[%d] mismatch: spliced=%v fresh=%v", label, i, a.counts[i], b.counts[i])
-	}
-	testing.expectf(t, a.root_close == b.root_close, "%s: root_close mismatch: spliced=%d fresh=%d", label, a.root_close, b.root_close)
-}
+docs_semantically_equal :: mt.docs_semantically_equal
 
 // ---------------------------------------------------------------------------
 // Mock JSON-like text format + lightweight parser (comments, escapes, close_end)
 // ---------------------------------------------------------------------------
 
 mj_bounds    :: mt.bounds_quoted
+mj_room      :: mt.room_placed
 mj_number    :: mt.number_strict
 mj_close_end :: mt.close_end_json
 
-mj_room :: proc "contextless" (_: []u8, t: tape.Node, _: ^tape.Format_Ext) -> int {
-	if t.spelling & tape.SPELLING_PLACED != 0 {
-		return 24
-	}
-	return int(t.n)
-}
-
 mj_decode :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^tape.Format_Ext) -> (string, bool) {
 	if t.spelling & tape.SPELLING_PLACED != 0 {
-		if len(buf) < 24 {
-			return "", false
-		}
-		buf[0] = 'c'
-		n := spell.put_u64(&buf[1], t.lo)
-		return string(buf[:1 + n]), true
+		return mt.decode_placed_prefixed(t.lo, 'c', buf)
 	}
 	raw := src[t.lo:][:t.n]
 	if len(buf) < len(raw) {
@@ -121,7 +79,7 @@ mj_build :: proc(src: []u8, alloc: runtime.Allocator, fmt: ^tape.Format = nil) -
 	return mt.parse_json_doc(src, fmt if fmt != nil else &MOCK_JSON_FMT, alloc, {
 		comments    = true,
 		require_eof = true,
-		rules       = &MOCK_RULES,
+		rules       = &mt.RULES,
 	})
 }
 
@@ -142,23 +100,14 @@ mj_full_build :: proc(_: rawptr, src: []u8, alloc: runtime.Allocator) -> (tape.D
 
 Doc_Builder :: mt.Doc_Builder
 db_destroy  :: mt.destroy
+db_doc      :: mt.doc
+db_open     :: mt.open
+db_close    :: mt.close
 db_scalar   :: mt.scalar
 db_fact     :: mt.fact
 
 db_init :: proc(b: ^Doc_Builder, fmt: ^tape.Format = nil, alloc := context.allocator) {
 	mt.init(b, fmt if fmt != nil else &MOCK_JSON_FMT, {}, alloc)
-}
-
-db_doc :: proc(b: ^Doc_Builder) -> tape.Document {
-	return mt.doc(b)
-}
-
-db_open :: proc(b: ^Doc_Builder, kind: tape.Kind, role := tape.Role.Value) -> tape.Node_Index {
-	return mt.open(b, kind, role)
-}
-
-db_close :: proc(b: ^Doc_Builder, open_at: tape.Node_Index, children: int) {
-	mt.close(b, open_at, children)
 }
 
 db_build_table :: proc(b: ^Doc_Builder, headers: []string, rows: [][]string) {

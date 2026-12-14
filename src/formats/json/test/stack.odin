@@ -95,8 +95,11 @@ refused_levels_are_out_of_memory :: proc(t: ^testing.T) {
 	testing.expect_value(t, json.validate(transmute([]u8)nested_in_root(json.WALK_LEVELS, false), allocator = {}), nil)
 	for read in 0 ..< 4 {
 		for left := 0; ; left += 1 {
-			f := Failing{backing = context.allocator, left = left}
-			allocator := failing_allocator(&f)
+			track: mem.Tracking_Allocator
+			mem.tracking_allocator_init(&track, context.allocator)
+			defer mem.tracking_allocator_destroy(&track)
+			f := testkit.Failing{backing = mem.tracking_allocator(&track), fail_at = left, sticky = true}
+			allocator := testkit.failing_allocator(&f)
 			err: tape.Error
 			switch read {
 			case 0:
@@ -114,13 +117,13 @@ refused_levels_are_out_of_memory :: proc(t: ^testing.T) {
 				tape.destroy(&r)
 				tape.destroy(&d)
 			}
-			testing.expectf(t, f.live == 0, "read %d: %d blocks live after %d allocations", read, f.live, left)
+			testing.expectf(t, len(track.allocation_map) == 0 && len(track.bad_free_array) == 0, "read %d: %d blocks live after %d allocations", read, len(track.allocation_map), left)
 			if err == nil {
 				testing.expectf(t, left > 0, "read %d allocated nothing", read)
 				break
 			}
 			testing.expectf(t, err == runtime.Allocator_Error.Out_Of_Memory, "read %d, %d allocations: %v", read, left, err)
-			if left > 100 || f.live != 0 {
+			if left > 100 || len(track.allocation_map) != 0 {
 				break
 			}
 		}

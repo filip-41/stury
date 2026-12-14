@@ -9,75 +9,75 @@ import "stury:testkit"
 import "stury:formats/toml"
 
 @(test)
-tokens_of_a_table_come_in_document_order :: proc(t: ^testing.T) {
+walk_tokens_skip_stop_and_bom :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	got, hi, err := tokens_of("a = 1\n[t]\nb = \"x\"\n[[l]]\nc = true\n[[l]]\nc = false\n")
-	expect_nil(t, err)
-	testing.expect_value(t, hi, 49)
-	testing.expect_value(t, got, `Object Key:a Number:1 Key:t Object Key:b String:x End Key:l Array Object Key:c True:true End Object Key:c False:false End End End`)
-}
-
-@(test)
-members_stay_in_first_definition_order :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	got, _, err := tokens_of("[a.b]\nx = 1\n[a]\ny = 2\n")
-	expect_nil(t, err)
-	testing.expect_value(t, got, "Object Key:a Object Key:b Object Key:x Number:1 End Key:y Number:2 End End")
-	got, _, err = tokens_of("a.b = 1\na.c = 2\nd = 3\n")
-	expect_nil(t, err)
-	testing.expect_value(t, got, "Object Key:a Object. Key:b Number:1 Key:c Number:2 End Key:d Number:3 End")
-	got, _, err = tokens_of("[x]\na = 1\n[y]\nb = 2\n[x.z]\nc = 3\n")
-	expect_nil(t, err)
-	testing.expect_value(t, got, "Object Key:x Object Key:a Number:1 Key:z Object Key:c Number:3 End End Key:y Object Key:b Number:2 End End")
-}
-
-@(test)
-scalars_keep_their_spans :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	got, _, err := tokens_of("a = 0xff\nb = 1_000\nc = 1979-05-27 07:32:00Z\nd = 'lit'\ne = \"\"\"\nm\"\"\"\nf = inf\n\"q.k\" = [1, 2.5]\n")
-	expect_nil(t, err)
-	testing.expect_value(t, got, "Object Key:a Number:0xff Key:b Number:1_000 Key:c String:1979-05-27 07:32:00Z Key:d String:lit Key:e String:m Key:f Number:inf Key:q.k Array~ Number:1 Number:2.5 End End")
-}
-
-@(test)
-containers_keep_their_style :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	got, _, err := tokens_of("a = {b = [1]}\nc.d = 1\n[e]\n[[f]]\n")
-	expect_nil(t, err)
-	testing.expect_value(t, got, "Object Key:a Object~ Key:b Array~ Number:1 End End Key:c Object. Key:d Number:1 End Key:e Object End Key:f Array Object End End End")
-}
-
-@(test)
-comments_take_their_roles :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	got, _, err := tokens_of("# top\na = 1 # one\n\n# above b\nb = [ # open\n  1, # first\n  # before two\n  2,\n  # last\n]\n[t] # header\n# foot\n")
-	expect_nil(t, err)
-	testing.expect_value(t, got, "Object Comment:# top Key:a Number:1 Inline:# one Comment:# above b Key:b Array~ Comment:# open Number:1 Inline:# first Comment:# before two Number:2 Foot:# last End Key:t Object Foot:# foot End Inline:# header End")
-	got, _, _ = tokens_of("# head\n\n# above a\na = 1\n")
-	testing.expect_value(t, got, "Comment:# head Object Comment:# above a Key:a Number:1 End")
-}
-
-@(test)
-skip_and_stop_act_on_tokens :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	got, _, err := tokens_of("a = [1, 2]\nb = 3\n", skip = "a")
-	expect_nil(t, err)
-	testing.expect_value(t, got, "Object Key:a Array~ End Key:b Number:3 End")
-	stopped, hi, _ := tokens_of("a = 1\nb = 2\n", stop = 3)
-	testing.expect_value(t, stopped, "Object Key:a Number:1")
-	testing.expect_value(t, hi, 5)
-}
-
-// A walk that may stop reads the statements its tokens need, so a stop before a fault gives no error.
-@(test)
-a_stop_reads_only_the_statements_before_it :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	text := "[[l]]\na = 1\n[[l]]\na = 2\n[[l]]\na = =\n"
-	got, _, err := tokens_of(text, stop = 7)
-	expect_nil(t, err)
-	testing.expect_value(t, got, "Object Key:l Array Object Key:a Number:1 End")
-	_, _, err = tokens_of(text)
-	testing.expect_value(t, testkit.code_of(err), "expected_value")
+	Case :: struct {
+		src:       string,
+		want:      string,
+		skip:      string,
+		stop:      int,
+		want_hi:   int, // -1 means don't assert hi
+		want_code: string,
+		want_err:  bool,
+	}
+	cases := [?]Case{
+		// Document order
+		{
+			src = "a = 1\n[t]\nb = \"x\"\n[[l]]\nc = true\n[[l]]\nc = false\n",
+			want = `Object Key:a Number:1 Key:t Object Key:b String:x End Key:l Array Object Key:c True:true End Object Key:c False:false End End End`,
+			want_hi = 49,
+		},
+		// Members stay in first-definition order
+		{src = "[a.b]\nx = 1\n[a]\ny = 2\n", want = "Object Key:a Object Key:b Object Key:x Number:1 End Key:y Number:2 End End", want_hi = -1},
+		{src = "a.b = 1\na.c = 2\nd = 3\n", want = "Object Key:a Object. Key:b Number:1 Key:c Number:2 End Key:d Number:3 End", want_hi = -1},
+		{src = "[x]\na = 1\n[y]\nb = 2\n[x.z]\nc = 3\n", want = "Object Key:x Object Key:a Number:1 Key:z Object Key:c Number:3 End End Key:y Object Key:b Number:2 End End", want_hi = -1},
+		// Scalars keep their spans
+		{
+			src = "a = 0xff\nb = 1_000\nc = 1979-05-27 07:32:00Z\nd = 'lit'\ne = \"\"\"\nm\"\"\"\nf = inf\n\"q.k\" = [1, 2.5]\n",
+			want = "Object Key:a Number:0xff Key:b Number:1_000 Key:c String:1979-05-27 07:32:00Z Key:d String:lit Key:e String:m Key:f Number:inf Key:q.k Array~ Number:1 Number:2.5 End End",
+			want_hi = -1,
+		},
+		// Containers keep their style
+		{
+			src = "a = {b = [1]}\nc.d = 1\n[e]\n[[f]]\n",
+			want = "Object Key:a Object~ Key:b Array~ Number:1 End End Key:c Object. Key:d Number:1 End Key:e Object End Key:f Array Object End End End",
+			want_hi = -1,
+		},
+		// Comments take their roles
+		{
+			src = "# top\na = 1 # one\n\n# above b\nb = [ # open\n  1, # first\n  # before two\n  2,\n  # last\n]\n[t] # header\n# foot\n",
+			want = "Object Comment:# top Key:a Number:1 Inline:# one Comment:# above b Key:b Array~ Comment:# open Number:1 Inline:# first Comment:# before two Number:2 Foot:# last End Key:t Object Foot:# foot End Inline:# header End",
+			want_hi = -1,
+		},
+		{src = "# head\n\n# above a\na = 1\n", want = "Comment:# head Object Comment:# above a Key:a Number:1 End", want_hi = -1},
+		// Skip and stop act on tokens
+		{src = "a = [1, 2]\nb = 3\n", skip = "a", want = "Object Key:a Array~ End Key:b Number:3 End", want_hi = -1},
+		{src = "a = 1\nb = 2\n", stop = 3, want = "Object Key:a Number:1", want_hi = 5},
+		// A walk that may stop reads only the statements its tokens need, so a stop before a fault gives no error.
+		{src = "[[l]]\na = 1\n[[l]]\na = 2\n[[l]]\na = =\n", stop = 7, want = "Object Key:l Array Object Key:a Number:1 End", want_hi = -1},
+		{src = "[[l]]\na = 1\n[[l]]\na = 2\n[[l]]\na = =\n", want_hi = -1, want_code = "expected_value"},
+		// A BOM is skipped once
+		{src = "\xef\xbb\xbfa = 1\n", want_hi = 9},
+		{src = "a = 1\n\xef\xbb\xbfb = 2\n", want_hi = -1, want_err = true},
+	}
+	for c in cases {
+		got, hi, err := tokens_of(c.src, skip = c.skip, stop = c.stop)
+		if c.want_code != "" {
+			testing.expect_value(t, testkit.code_of(err), c.want_code)
+			continue
+		}
+		if c.want_err {
+			testing.expect(t, err != nil)
+			continue
+		}
+		expect_nil(t, err)
+		if c.want_hi >= 0 {
+			testing.expect_value(t, hi, u64(c.want_hi))
+		}
+		if c.want != "" {
+			testing.expect_value(t, got, c.want)
+		}
+	}
 }
 
 @(test)
@@ -205,14 +205,4 @@ elements_seal_open_tables_at_any_depth :: proc(t: ^testing.T) {
 	deep := time_chain_reads(t, 4_000, chain_then_elements(4_000, ELEMENTS))
 	shallow := time_chain_reads(t, 1, chain_then_elements(1, ELEMENTS))
 	testing.expectf(t, deep < 4 * shallow, "%v deep against %v shallow", deep, shallow)
-}
-
-@(test)
-a_bom_is_skipped_once :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	_, hi, err := tokens_of("\xef\xbb\xbfa = 1\n")
-	expect_nil(t, err)
-	testing.expect_value(t, hi, 9)
-	_, _, err = tokens_of("a = 1\n\xef\xbb\xbfb = 2\n")
-	testing.expect(t, err != nil)
 }

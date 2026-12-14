@@ -3,49 +3,20 @@ package json_tests
 
 import "core:testing"
 import "stury:formats/json"
+import "stury:lib/core/tape"
 import "stury:lib/schema/check"
-import "stury:lib/schema/rules"
 import "stury:testkit"
-
-@(private = "file")
-make_user_plan :: proc(t: ^testing.T) -> check.Plan {
-	d: rules.Description
-	d.allocator = context.allocator
-	defer rules.description_destroy(&d)
-
-	name_n := rules.Node_Index(len(d.nodes))
-	append(&d.nodes, rules.Node{kinds = {.String}, rules = {min_length = 1}, array = -1, object = -1})
-	age_n := rules.Node_Index(len(d.nodes))
-	append(&d.nodes, rules.Node{kinds = {.Integer}, rules = {minimum = "0", maximum = "150"}, array = -1, object = -1})
-	false_n := rules.Node_Index(len(d.nodes))
-	append(&d.nodes, rules.Node{kinds = {}, array = -1, object = -1})
-
-	members := make([]rules.Member, 2)
-	members[0] = {name = "name", node = name_n, required = true}
-	members[1] = {name = "age", node = age_n, required = true}
-	append(&d.objects, rules.Object{members = members, additional = false_n, keys = rules.NONE})
-
-	root := rules.Node_Index(len(d.nodes))
-	append(&d.nodes, rules.Node{kinds = {.Object}, array = -1, object = 0})
-	d.root = root
-
-	plan, err := check.compile(&d)
-	testing.expect_value(t, err.kind, check.Error_Kind.None)
-	return plan
-}
 
 @(test)
 test_json_check_parity :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	plan := make_user_plan(t)
+	plan := testkit.rules_compile_object_plan(t, {
+		{name = "name", kinds = {.String}, rules = {min_length = 1}, required = true},
+		{name = "age", kinds = {.Integer}, rules = {minimum = "0", maximum = "150"}, required = true},
+	})
 	defer check.plan_destroy(&plan)
 
-	Case :: struct {
-		spec:  json.Spec,
-		input: string,
-		valid: bool,
-	}
-	cases := [?]Case{
+	cases := [?]testkit.Check_Spec_Case(json.Spec){
 		{.Json, `{"name": "Alice", "age": 30}`, true},
 		{.Json, `{"age": 30, "name": "Alice"}`, true},
 		{.Json, `{"name": "", "age": 30}`, false},
@@ -56,13 +27,12 @@ test_json_check_parity :: proc(t: ^testing.T) {
 		{.Json5, `{name: 'Charlie', age: 0x10,}`, true},
 		{.Json5, `{name: 'Charlie', age: 'nope'}`, false},
 	}
-
-	for c in cases {
-		src := transmute([]u8)c.input
-		r_s := json.check(src, &plan, c.spec)
-		sink_s: check.Sink
-		check.sink_init(&sink_s)
-		r_ss := json.check(src, &plan, c.spec, {}, &sink_s)
-		testkit.check_parity(t, &plan, json.reads(c.spec), json.as(c.spec), src, c.valid, r_s, r_ss, &sink_s)
-	}
+	testkit.check_parity_cases(
+		t, &plan, cases[:],
+		proc(s: json.Spec) -> ^tape.Reads { return json.reads(s) },
+		proc(s: json.Spec) -> ^tape.Format { return json.as(s) },
+		proc(src: []u8, p: ^check.Plan, spec: json.Spec, sink: ^check.Sink) -> check.Result {
+			return json.check(src, p, spec, {}, sink)
+		},
+	)
 }

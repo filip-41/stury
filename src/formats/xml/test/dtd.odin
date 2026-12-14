@@ -38,132 +38,197 @@ declarations_of_every_kind_are_accepted :: proc(t: ^testing.T) {
 @(test)
 ill_formed_declarations_are_refused_at_their_byte :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	expect_refusals(t, []Refusal_Case{
+		{"<!DOCTYPE a [<!ELEMENT a (b|c,d)>]><a/>", "element_declaration@29"},
+		{"<!DOCTYPE a [<!ELEMENT a (#PCDATA|b)>]><a/>", "element_declaration@35"},
+		{"<!DOCTYPE a [<!ATTLIST a b BOGUS #IMPLIED>]><a/>", "attribute_declaration@27"},
+		{"<!DOCTYPE a [<!ATTLIST a b CDATA '<'>]><a/>", "attribute_lt@34"},
+		{"<!DOCTYPE a [<!ENTITY e 'x' >]><a/>", ""},
+		{"<!DOCTYPE a [<!ENTITY e x>]><a/>", "entity_declaration@24"},
+		{"<!DOCTYPE a [<!ENTITY e '%p;'>]><a/>", "parameter_reference@25"},
+		{"<!DOCTYPE a [<!ENTITY % p '<!ENTITY'>%p; e 'x'>]><a/>", "entity_boundary@37"},
+		{"<!DOCTYPE a [<!ENTITY % q SYSTEM 'q.dtd'>%q;%p:q;]><a/>", "qualified_name@45"},
+		{"<!DOCTYPE a [<!NOTATION n>]><a/>", "notation_declaration@25"},
+		{"<!DOCTYPE a [x]><a/>", "subset@13"},
+		{"<!DOCTYPE a [<!ENTITY e 'x'>]><a>&f;</a>", "undeclared_entity@33"},
+		{"<!DOCTYPE a [<!ENTITY e '&e;'>]><a>&e;</a>", "recursion@35"},
+		{"<!DOCTYPE a [<!ENTITY e '<b>'>]><a>&e;</b></a>", "entity_boundary@35"},
+		{"<!DOCTYPE a [<!ENTITY e 'x</a>'>]><a>&e;</a>", "entity_boundary@37"},
+		{"<!DOCTYPE a [<!NOTATION n SYSTEM 'n'><!ENTITY u SYSTEM 'u' NDATA n>]><a>&u;</a>", "unparsed_entity@72"},
+		{"<!DOCTYPE a [<!ENTITY x SYSTEM 'x.xml'>]><a b='&x;'/>", "external_entity@47"},
+		{"<!DOCTYPE a [<!ENTITY e '<'>]><a b='&e;'/>", "attribute_lt@36"},
+		{"<!DOCTYPE a [<!ENTITY e '&#60;'>]><a b='&e;'/>", "attribute_lt@40"},
+		{"<!DOCTYPE a [<!ENTITY e '&#60;b>'>]><a>&e;</b></a>", "entity_boundary@39"},
+		// Default namespace / prefixed default attribute checks.
+		{"<!DOCTYPE p:a [<!ATTLIST p:a xmlns:q CDATA #FIXED 'urn:q'>]><p:a/>", "unbound_prefix@60"},
+		{"<!DOCTYPE a [<!ATTLIST a q:k CDATA 'v'>]><a/>", "unbound_prefix@41"},
+		{`<!DOCTYPE a [<!ATTLIST a q:k CDATA 'v'>]><a xmlns:p="u" xmlns:q="u" p:k="1"/>`, "duplicate_expanded@41"},
+		{`<!DOCTYPE a [<!ATTLIST a k CDATA 'v'>]><a xmlns:p="u" p:k="1"/>`, ""},
+		// Parameter entity and external subset unread vs standalone undeclared checks.
+		{"<!DOCTYPE a [<!ENTITY % p ''>%p;]><a>&e;</a>", "unread_entity@37"},
+		{"<?xml version='1.0' standalone='yes'?><!DOCTYPE a [<!ENTITY % p ''>%p;]><a>&e;</a>", "undeclared_entity@75"},
+		{"<!DOCTYPE a [<!ENTITY e 'x'>]><a>&e;</a>", ""},
+	})
+}
+
+@(test)
+dtd_entity_expansion_attributes_and_namespaces :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	Check :: struct {
+		path: []string,
+		text: string,
+		kind: tape.Kind,
+		attr: testkit.Attribute,
+		ns:   string,
+	}
 	Case :: struct {
-		text:  string,
-		fault: string,
+		src:       string,
+		checks:    []Check,
+		child_len: struct { path: []string, n: int },
 	}
-	for c in ([]Case {
-			{"<!DOCTYPE a [<!ELEMENT a (b|c,d)>]><a/>", "element_declaration@29"},
-			{"<!DOCTYPE a [<!ELEMENT a (#PCDATA|b)>]><a/>", "element_declaration@35"},
-			{"<!DOCTYPE a [<!ATTLIST a b BOGUS #IMPLIED>]><a/>", "attribute_declaration@27"},
-			{"<!DOCTYPE a [<!ATTLIST a b CDATA '<'>]><a/>", "attribute_lt@34"},
-			{"<!DOCTYPE a [<!ENTITY e 'x' >]><a/>", ""},
-			{"<!DOCTYPE a [<!ENTITY e x>]><a/>", "entity_declaration@24"},
-			{"<!DOCTYPE a [<!ENTITY e '%p;'>]><a/>", "parameter_reference@25"},
-			{"<!DOCTYPE a [<!ENTITY % p '<!ENTITY'>%p; e 'x'>]><a/>", "entity_boundary@37"},
-			{"<!DOCTYPE a [<!ENTITY % q SYSTEM 'q.dtd'>%q;%p:q;]><a/>", "qualified_name@45"},
-			{"<!DOCTYPE a [<!NOTATION n>]><a/>", "notation_declaration@25"},
-			{"<!DOCTYPE a [x]><a/>", "subset@13"},
-			{"<!DOCTYPE a [<!ENTITY e 'x'>]><a>&f;</a>", "undeclared_entity@33"},
-			{"<!DOCTYPE a [<!ENTITY e '&e;'>]><a>&e;</a>", "recursion@35"},
-			{"<!DOCTYPE a [<!ENTITY e '<b>'>]><a>&e;</b></a>", "entity_boundary@35"},
-			{"<!DOCTYPE a [<!ENTITY e 'x</a>'>]><a>&e;</a>", "entity_boundary@37"},
-			{"<!DOCTYPE a [<!NOTATION n SYSTEM 'n'><!ENTITY u SYSTEM 'u' NDATA n>]><a>&u;</a>", "unparsed_entity@72"},
-			{"<!DOCTYPE a [<!ENTITY x SYSTEM 'x.xml'>]><a b='&x;'/>", "external_entity@47"},
-			{"<!DOCTYPE a [<!ENTITY e '<'>]><a b='&e;'/>", "attribute_lt@36"},
-			{"<!DOCTYPE a [<!ENTITY e '&#60;'>]><a b='&e;'/>", "attribute_lt@40"},
-			{"<!DOCTYPE a [<!ENTITY e '&#60;b>'>]><a>&e;</b></a>", "entity_boundary@39"},
-		}) {
-		testing.expect_value(t, refusal(c.text), c.fault)
-	}
-}
-
-@(test)
-entity_text_reads_as_its_replacement :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	doc, ok := built(t, "<!DOCTYPE a [<!ENTITY e 'x &#38;amp; y'><!ENTITY f '&e;!'>]><a><b>&f;</b><c>&#38;</c></a>")
-	if !ok {
-		return
-	}
-	s, k := testkit.text_at(&doc, "a", "b")
-	testing.expect_value(t, s, "x & y!")
-	testing.expect_value(t, k, tape.Kind.String)
-	s, _ = testkit.text_at(&doc, "a", "c")
-	testing.expect_value(t, s, "&")
-}
-
-@(test)
-markup_in_replacement_text_builds_elements :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	doc, ok := built(t, "<!DOCTYPE a [<!ENTITY e '<b>1</b><c k=\"v\"/>'>]><a>&e;<d>2</d></a>")
-	if !ok {
-		return
-	}
-	s, _ := testkit.text_at(&doc, "a", "b")
-	testing.expect_value(t, s, "1")
-	s, _ = testkit.text_at(&doc, "a", "d")
-	testing.expect_value(t, s, "2")
-	a, _ := testkit.member_at(&doc, {"a"})
-	c, found := testkit.member_at(&doc, {"a", "c"})
-	testing.expect(t, found)
-	v, has := testkit.attribute_value(&doc, c, "k")
-	testing.expect_value(t, has, true)
-	testing.expect_value(t, v, "v")
-	n, _, _ := tape.length(reader(&doc), a, context.temp_allocator)
-	testing.expect_value(t, n, 3)
-}
-
-@(test)
-a_parameter_entity_declares_what_follows :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	doc, ok := built(t, "<!DOCTYPE a [<!ENTITY % d '<!ENTITY e \"from &#38;#37;\">'>%d;]><a>&e;</a>")
-	if !ok {
-		return
-	}
-	s, _ := testkit.text_at(&doc, "a")
-	testing.expect_value(t, s, "from %")
-}
-
-@(test)
-the_first_binding_of_a_name_wins :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	doc, ok := built(t, "<!DOCTYPE a [<!ENTITY e '1'><!ENTITY e '2'><!ATTLIST a k CDATA 'x' k CDATA 'y'>]><a>&e;</a>")
-	if !ok {
-		return
-	}
-	s, _ := testkit.text_at(&doc, "a")
-	testing.expect_value(t, s, "1")
-	a, _ := testkit.member_at(&doc, {"a"})
-	v, has := testkit.attribute_value(&doc, a, "k")
-	testing.expect_value(t, has, true)
-	testing.expect_value(t, v, "x")
-}
-
-@(test)
-declared_defaults_fill_absent_attributes :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	text := "<!DOCTYPE r [<!ATTLIST e d CDATA 'dx' f CDATA #FIXED 'fx' i CDATA #IMPLIED q CDATA #REQUIRED>]>" + "<r><e q='1'/><e q='2' d='own'/></r>"
-	doc, ok := built(t, text)
-	if !ok {
-		return
-	}
-	r, _ := testkit.member_at(&doc, {"r"})
-	want := [2][]testkit.Attribute{{{"q", "1"}, {"d", "dx"}, {"f", "fx"}}, {{"q", "2"}, {"d", "own"}, {"f", "fx"}}}
-	c, _ := xml.named(reader(&doc), r, "e")
-	for row in want {
-		_, e, p := xml.next_child(reader(&doc), &c)
-		testing.expect_value(t, p, tape.Presence.Found)
-		got := testkit.attributes_of(&doc, e)
-		testing.expectf(t, len(got) == len(row), "%v, want %v", got, row)
-		for w, i in row {
-			testing.expectf(t, i < len(got) && got[i] == w, "attribute %d: %v, want %v", i, got, w)
+	for tc in ([?]Case{
+		// Entity text replacement (nested + char ref).
+		{
+			src = "<!DOCTYPE a [<!ENTITY e 'x &#38;amp; y'><!ENTITY f '&e;!'>]><a><b>&f;</b><c>&#38;</c></a>",
+			checks = {
+				{path = {"a", "b"}, text = "x & y!", kind = .String},
+				{path = {"a", "c"}, text = "&"},
+			},
+		},
+		// Markup in replacement text builds elements.
+		{
+			src = `<!DOCTYPE a [<!ENTITY e '<b>1</b><c k="v"/>'>]><a>&e;<d>2</d></a>`,
+			checks = {
+				{path = {"a", "b"}, text = "1"},
+				{path = {"a", "d"}, text = "2"},
+				{path = {"a", "c"}, attr = {"k", "v"}},
+			},
+			child_len = {{"a"}, 3},
+		},
+		// Parameter entity declares what follows.
+		{
+			src = `<!DOCTYPE a [<!ENTITY % d '<!ENTITY e "from &#38;#37;">'>%d;]><a>&e;</a>`,
+			checks = {{path = {"a"}, text = "from %"}},
+		},
+		// First binding of entity and attribute wins.
+		{
+			src = "<!DOCTYPE a [<!ENTITY e '1'><!ENTITY e '2'><!ATTLIST a k CDATA 'x' k CDATA 'y'>]><a>&e;</a>",
+			checks = {{path = {"a"}, text = "1", attr = {"k", "x"}}},
+		},
+		// Attribute values normalized by declared type.
+		{
+			src = "<!DOCTYPE a [<!ENTITY s 'p&#9;q'><!ATTLIST a t NMTOKENS #IMPLIED c CDATA #IMPLIED d CDATA '  x\ty  '>]><a t='  one \r\n two  ' c=' &s;&#9;\r\nz' u='a&#10;b'/>",
+			checks = {
+				{path = {"a"}, attr = {"t", "one two"}},
+				{path = {"a"}, attr = {"c", " p q\t z"}},
+				{path = {"a"}, attr = {"u", "a\nb"}},
+				{path = {"a"}, attr = {"d", "  x y  "}},
+			},
+		},
+		// Default declares a namespace; normalized namespace URI via entity.
+		{
+			src = "<!DOCTYPE p:a [<!ATTLIST p:a xmlns:p CDATA #FIXED 'urn:p'>]><p:a/>",
+			checks = {{path = {"p:a"}, ns = "urn:p"}},
+		},
+		{
+			src = `<!DOCTYPE p:a [<!ENTITY u "urn:x">]><p:a xmlns:p="&u;&#58;y"/>`,
+			checks = {{path = {"p:a"}, ns = "urn:x:y"}},
+		},
+		// HTML names under XHTML public ID.
+		{
+			src = "<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Strict//EN' 'http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd'><html>&nbsp;&eacute;</html>",
+			checks = {{path = {"html"}, text = " é"}},
+		},
+		// XML 1.0 §4.4.5: respelled markup entities expand per spec.
+		{
+			src = "<!DOCTYPE a [<!ENTITY e '&#60;b/>'>]><a>&e;</a>",
+			checks = {{path = {"a", "b"}}},
+		},
+		{
+			src = `<!DOCTYPE a [<!ENTITY e '&#60;b k="v">hi&#60;/b>'>]><a>&e;<d>2</d></a>`,
+			checks = {
+				{path = {"a", "b"}, text = "hi", attr = {"k", "v"}},
+				{path = {"a", "d"}, text = "2"},
+			},
+		},
+		{
+			src = `<!DOCTYPE a [<!ENTITY f '&#60;c>2&#60;/c>'><!ENTITY e '&#60;b>&f;&#60;/b>'>]><a>&e;</a>`,
+			checks = {{path = {"a", "b", "c"}, text = "2"}},
+		},
+		{
+			src = `<!DOCTYPE a [<!ENTITY e '&#60;!-- note -->hello'>]><a>&e;</a>`,
+			checks = {{path = {"a"}, text = "hello"}},
+		},
+	}) {
+		doc, ok := built(t, tc.src)
+		if !ok {
+			continue
+		}
+		for ch in tc.checks {
+			node, found := testkit.member_at(&doc, ch.path)
+			testing.expectf(t, found, "missing %v in %s", ch.path, tc.src)
+			if !found {
+				continue
+			}
+			if ch.text != "" || ch.kind != .Null {
+				s, k := testkit.text_at(&doc, ..ch.path)
+				if ch.text != "" {
+					testing.expect_value(t, s, ch.text)
+				}
+				if ch.kind != .Null {
+					testing.expect_value(t, k, ch.kind)
+				}
+			}
+			if ch.attr.name != "" {
+				v, has := testkit.attribute_value(&doc, node, ch.attr.name)
+				testing.expect_value(t, has, true)
+				testing.expect_value(t, v, ch.attr.value)
+			}
+			if ch.ns != "" {
+				uri, p := xml.namespace(&doc, node)
+				testing.expect_value(t, p, tape.Presence.Found)
+				testing.expect_value(t, uri, ch.ns)
+			}
+		}
+		if len(tc.child_len.path) > 0 {
+			parent, _ := testkit.member_at(&doc, tc.child_len.path)
+			n, _, _ := tape.length(reader(&doc), parent, context.temp_allocator)
+			testing.expect_value(t, n, tc.child_len.n)
 		}
 	}
-}
 
-@(test)
-attribute_values_are_normalized_by_their_type :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	text := "<!DOCTYPE a [<!ENTITY s 'p&#9;q'><!ATTLIST a t NMTOKENS #IMPLIED c CDATA #IMPLIED d CDATA '  x\ty  '>]>" + "<a t='  one \r\n two  ' c=' &s;&#9;\r\nz' u='a&#10;b'/>"
-	doc, ok := built(t, text)
-	if !ok {
-		return
+	// Declared defaults fill absent attributes on each repeated element.
+	{
+		text := "<!DOCTYPE r [<!ATTLIST e d CDATA 'dx' f CDATA #FIXED 'fx' i CDATA #IMPLIED q CDATA #REQUIRED>]><r><e q='1'/><e q='2' d='own'/></r>"
+		if doc, ok := built(t, text); ok {
+			r, _ := testkit.member_at(&doc, {"r"})
+			want := [2][]testkit.Attribute{{{"q", "1"}, {"d", "dx"}, {"f", "fx"}}, {{"q", "2"}, {"d", "own"}, {"f", "fx"}}}
+			c, _ := xml.named(reader(&doc), r, "e")
+			for row in want {
+				_, e, p := xml.next_child(reader(&doc), &c)
+				testing.expect_value(t, p, tape.Presence.Found)
+				got := testkit.attributes_of(&doc, e)
+				testing.expectf(t, len(got) == len(row), "%v, want %v", got, row)
+				for w, i in row {
+					testing.expectf(t, i < len(got) && got[i] == w, "attribute %d: %v, want %v", i, got, w)
+				}
+			}
+		}
 	}
-	a, _ := testkit.member_at(&doc, {"a"})
-	for w in ([]testkit.Attribute{{"t", "one two"}, {"c", " p q\t z"}, {"u", "a\nb"}, {"d", "  x y  "}}) {
-		v, has := testkit.attribute_value(&doc, a, w.name)
-		testing.expect_value(t, has, true)
-		testing.expect_value(t, v, w.value)
+
+	// Replacement nodes are views of the subset.
+	{
+		text := "<!DOCTYPE a [<!ENTITY e '<b>1</b>'><!ATTLIST c k CDATA 'v'>]><a>&e;<c>2</c></a>"
+		if doc, ok := built(t, text); ok {
+			subset_hi := u64(strings.index(text, "]>"))
+			b, _ := testkit.member_at(&doc, {"a", "b"})
+			c, _ := testkit.member_at(&doc, {"a", "c"})
+			testing.expect(t, doc.nodes[b].lo < subset_hi)
+			testing.expect(t, doc.nodes[c].lo > subset_hi)
+			v, found := testkit.attribute_value(&doc, c, "k")
+			testing.expect(t, found)
+			testing.expect_value(t, v, "v")
+		}
 	}
 }
 
@@ -197,139 +262,59 @@ an_entity_text_decodes_by_the_dtd_its_document_holds :: proc(t: ^testing.T) {
 }
 
 @(test)
-a_default_declares_a_namespace :: proc(t: ^testing.T) {
+billion_laughs_and_quadratic_blowup_refused_by_budget :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	doc, ok := built(t, "<!DOCTYPE p:a [<!ATTLIST p:a xmlns:p CDATA #FIXED 'urn:p'>]><p:a/>")
-	if !ok {
-		return
-	}
-	a, _ := testkit.member_at(&doc, {"p:a"})
-	uri, _ := xml.namespace(&doc, a)
-	testing.expect_value(t, uri, "urn:p")
-	testing.expect_value(t, refusal("<!DOCTYPE p:a [<!ATTLIST p:a xmlns:q CDATA #FIXED 'urn:q'>]><p:a/>"), "unbound_prefix@60")
-}
-
-@(test)
-a_prefixed_default_has_its_names_judged :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	testing.expect_value(t, refusal("<!DOCTYPE a [<!ATTLIST a q:k CDATA 'v'>]><a/>"), "unbound_prefix@41")
-	testing.expect_value(t, refusal(`<!DOCTYPE a [<!ATTLIST a q:k CDATA 'v'>]><a xmlns:p="u" xmlns:q="u" p:k="1"/>`), "duplicate_expanded@41")
-	testing.expect_value(t, refusal(`<!DOCTYPE a [<!ATTLIST a k CDATA 'v'>]><a xmlns:p="u" p:k="1"/>`), "")
-}
-
-@(test)
-billion_laughs_is_refused_by_the_budget :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	b := strings.builder_make(context.temp_allocator)
-	strings.write_string(&b, "<!DOCTYPE a [<!ENTITY l0 'lol'>")
-	for i in 1 ..= 9 {
-		fmt.sbprintf(&b, "<!ENTITY l%d '", i)
-		for _ in 0 ..< 10 {
-			fmt.sbprintf(&b, "&l%d;", i - 1)
+	// Billion laughs.
+	{
+		b := strings.builder_make(context.temp_allocator)
+		strings.write_string(&b, "<!DOCTYPE a [<!ENTITY l0 'lol'>")
+		for i in 1 ..= 9 {
+			fmt.sbprintf(&b, "<!ENTITY l%d '", i)
+			for _ in 0 ..< 10 {
+				fmt.sbprintf(&b, "&l%d;", i - 1)
+			}
+			strings.write_string(&b, "'>")
 		}
-		strings.write_string(&b, "'>")
+		strings.write_string(&b, "]><a>&l9;</a>")
+		testing.expect_value(t, testkit.code_of(xml.validate(b.buf[:], .Xml)), "exceeded Expansion")
 	}
-	strings.write_string(&b, "]><a>&l9;</a>")
-	err := xml.validate(b.buf[:], .Xml)
-	testing.expect_value(t, testkit.code_of(err), "exceeded Expansion")
+	// Quadratic blowup (refused under default budget, accepted with large budget).
+	{
+		big := strings.repeat("x", 40_000, context.temp_allocator)
+		refs := strings.repeat("&e;", 4_000, context.temp_allocator)
+		text := strings.concatenate({"<!DOCTYPE a [<!ENTITY e '", big, "'>]><a b='", refs, "'>", refs, "</a>"}, context.temp_allocator)
+		testing.expect_value(t, testkit.code_of(xml.validate(transmute([]u8)text, .Xml)), "exceeded Expansion")
+		testing.expect_value(t, xml.validate(transmute([]u8)text, .Xml, {budget = {expansion = 1 << 30}}), nil)
+	}
 }
 
 @(test)
-quadratic_blowup_is_refused_by_the_budget :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	big := strings.repeat("x", 40_000, context.temp_allocator)
-	refs := strings.repeat("&e;", 4_000, context.temp_allocator)
-	text := strings.concatenate({"<!DOCTYPE a [<!ENTITY e '", big, "'>]><a b='", refs, "'>", refs, "</a>"}, context.temp_allocator)
-	err := xml.validate(transmute([]u8)text, .Xml)
-	testing.expect_value(t, testkit.code_of(err), "exceeded Expansion")
-	testing.expect_value(t, xml.validate(transmute([]u8)text, .Xml, {budget = {expansion = 1 << 30}}), nil)
-}
-
-@(test)
-an_unread_parameter_entity_stops_the_declarations :: proc(t: ^testing.T) {
+unread_parameter_entity_and_external_subset_rules :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	stopped := "<!DOCTYPE a [<!ENTITY % ext SYSTEM 'x.dtd'>%ext;<!ENTITY e 'late'><!ATTLIST a k CDATA 'd'>]><a>&e;</a>"
 	testing.expect_value(t, refusal(stopped), "unread_entity@95")
-	doc, ok := built(t, stopped, {tolerate = {.Unread_Entity}})
-	if !ok {
-		return
+	if doc, ok := built(t, stopped, {tolerate = {.Unread_Entity}}); ok {
+		a, _ := testkit.member_at(&doc, {"a"})
+		_, has := testkit.attribute_value(&doc, a, "k")
+		testing.expect_value(t, has, false)
+		testing.expect_value(t, testkit.scalar_text(&doc, a), "&e;")
 	}
-	a, _ := testkit.member_at(&doc, {"a"})
-	_, has := testkit.attribute_value(&doc, a, "k")
-	testing.expect_value(t, has, false)
-	testing.expect_value(t, testkit.scalar_text(&doc, a), "&e;")
-	testing.expect_value(t, refusal("<!DOCTYPE a [<!ENTITY e 'x'>]><a>&e;</a>"), "")
-}
 
-@(test)
-an_external_subset_leaves_undeclared_names_unread :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	testing.expect_value(t, refusal("<!DOCTYPE a SYSTEM 'a.dtd'><a>&e;</a>"), "unread_entity@30")
-	testing.expect_value(t, refusal("<?xml version='1.0' standalone='yes'?><!DOCTYPE a SYSTEM 'a.dtd'><a>&e;</a>"), "undeclared_entity@68")
 	unread := "<!DOCTYPE a SYSTEM 'a.dtd'><a>&e;</a>"
+	expect_refusals(t, []Refusal_Case{
+		{unread, "unread_entity@30"},
+		{"<?xml version='1.0' standalone='yes'?><!DOCTYPE a SYSTEM 'a.dtd'><a>&e;</a>", "undeclared_entity@68"},
+	})
 	_, _, err := tokens_of(unread, {tolerate = {.Unread_Entity}})
 	testing.expect_value(t, err, nil)
-	doc, ok := built(t, unread, {tolerate = {.Unread_Entity}})
-	if !ok {
-		return
+	if doc, ok := built(t, unread, {tolerate = {.Unread_Entity}}); ok {
+		a, _ := testkit.member_at(&doc, {"a"})
+		testing.expect_value(t, testkit.scalar_text(&doc, a), "&e;")
 	}
-	a, _ := testkit.member_at(&doc, {"a"})
-	testing.expect_value(t, testkit.scalar_text(&doc, a), "&e;")
 	f, ferr := xml.find(transmute([]u8)unread, {xml.Name("a")}, opts = {tolerate = {.Unread_Entity}})
 	testing.expect_value(t, ferr, nil)
 	read, read_ok := xml.node_text_read(xml.as(.Xml), transmute([]u8)unread, xml.answer_node(f), context.temp_allocator)
 	testing.expect(t, read_ok && read == "&e;")
-}
-
-@(test)
-a_parameter_entity_reference_leaves_undeclared_names_unread :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	testing.expect_value(t, refusal("<!DOCTYPE a [<!ENTITY % p ''>%p;]><a>&e;</a>"), "unread_entity@37")
-	testing.expect_value(t, refusal("<?xml version='1.0' standalone='yes'?><!DOCTYPE a [<!ENTITY % p ''>%p;]><a>&e;</a>"), "undeclared_entity@75")
-}
-
-@(test)
-html_names_read_under_an_xhtml_public_id :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	text := "<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Strict//EN' 'http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd'><html>&nbsp;&eacute;</html>"
-	doc, ok := built(t, text)
-	if !ok {
-		return
-	}
-	s, _ := testkit.text_at(&doc, "html")
-	testing.expect_value(t, s, " é")
-}
-
-@(test)
-replacement_nodes_are_views_of_the_subset :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	text := "<!DOCTYPE a [<!ENTITY e '<b>1</b>'><!ATTLIST c k CDATA 'v'>]><a>&e;<c>2</c></a>"
-	doc, ok := built(t, text)
-	if !ok {
-		return
-	}
-	subset_hi := u64(strings.index(text, "]>"))
-	b, _ := testkit.member_at(&doc, {"a", "b"})
-	c, _ := testkit.member_at(&doc, {"a", "c"})
-	testing.expect(t, doc.nodes[b].lo < subset_hi)
-	testing.expect(t, doc.nodes[c].lo > subset_hi)
-	v, found := testkit.attribute_value(&doc, c, "k")
-	testing.expect(t, found)
-	testing.expect_value(t, v, "v")
-}
-
-@(test)
-a_namespace_is_read_as_its_normalized_value :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	doc, ok := built(t, `<!DOCTYPE p:a [<!ENTITY u "urn:x">]><p:a xmlns:p="&u;&#58;y"/>`)
-	if !ok {
-		return
-	}
-	a, found := testkit.member_at(&doc, {"p:a"})
-	testing.expect(t, found)
-	uri, p := xml.namespace(&doc, a)
-	testing.expect_value(t, p, tape.Presence.Found)
-	testing.expect_value(t, uri, "urn:x:y")
 }
 
 // A document holds its DTD's tables, so the texts that refer to its entities decode with no memory, from threads at
@@ -470,48 +455,6 @@ attlist_entity_bomb_is_refused_in_linear_time :: proc(t: ^testing.T) {
 		elapsed := time.tick_since(start)
 		testing.expect_value(t, testkit.code_of(err), "exceeded Expansion")
 		testing.expectf(t, elapsed < 10 * time.Millisecond, "ATTLIST bomb (%dx%d, %q) took %v", c.fanout, c.levels, c.base, elapsed)
-	}
-}
-
-@(test)
-respelled_markup_entities_expand_per_xml_spec :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-
-	// XML 1.0 §4.4.5: character references like `&#60;` expand when parsing the entity declaration literal,
-	// producing literal `<` in the replacement text (valid markup when referenced in content).
-	{
-		doc, ok := built(t, "<!DOCTYPE a [<!ENTITY e '&#60;b/>'>]><a>&e;</a>")
-		if ok {
-			_, found := testkit.member_at(&doc, {"a", "b"})
-			testing.expect(t, found)
-		}
-	}
-	{
-		doc, ok := built(t, `<!DOCTYPE a [<!ENTITY e '&#60;b k="v">hi&#60;/b>'>]><a>&e;<d>2</d></a>`)
-		if ok {
-			s, _ := testkit.text_at(&doc, "a", "b")
-			testing.expect_value(t, s, "hi")
-			b, bfound := testkit.member_at(&doc, {"a", "b"})
-			testing.expect(t, bfound)
-			v, has := testkit.attribute_value(&doc, b, "k")
-			testing.expect_value(t, has, true)
-			testing.expect_value(t, v, "v")
-			sd, _ := testkit.text_at(&doc, "a", "d")
-			testing.expect_value(t, sd, "2")
-		}
-	}
-	{
-		// Nested respelled entities and comment-only respelled entity.
-		doc, ok := built(t, `<!DOCTYPE a [<!ENTITY f '&#60;c>2&#60;/c>'><!ENTITY e '&#60;b>&f;&#60;/b>'>]><a>&e;</a>`)
-		if ok {
-			s, _ := testkit.text_at(&doc, "a", "b", "c")
-			testing.expect_value(t, s, "2")
-		}
-		doc2, ok2 := built(t, `<!DOCTYPE a [<!ENTITY e '&#60;!-- note -->hello'>]><a>&e;</a>`)
-		if ok2 {
-			s, _ := testkit.text_at(&doc2, "a")
-			testing.expect_value(t, s, "hello")
-		}
 	}
 }
 

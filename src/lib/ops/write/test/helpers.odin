@@ -1,6 +1,5 @@
 package write_test
 
-import "base:runtime"
 import "core:io"
 import "core:math"
 import "stury:lib/base/spell"
@@ -244,6 +243,9 @@ MOCK_BIN_FMT := tape.Format {
 
 Doc_Builder  :: mt.Doc_Builder
 db_destroy   :: mt.destroy
+db_doc       :: mt.doc
+db_open      :: mt.open
+db_close     :: mt.close
 db_put_bytes :: mt.put_bytes
 db_put_str   :: mt.put_str
 db_scalar    :: mt.scalar
@@ -252,18 +254,6 @@ db_fact      :: mt.fact
 
 db_init :: proc(b: ^Doc_Builder, fmt: ^tape.Format = nil, allocator := context.allocator) {
 	mt.init(b, fmt if fmt != nil else &MOCK_TEXT_FMT, {}, allocator)
-}
-
-db_doc :: proc(b: ^Doc_Builder) -> tape.Document {
-	return mt.doc(b)
-}
-
-db_open :: proc(b: ^Doc_Builder, kind: tape.Kind, role := tape.Role.Value, extra_spelling := u16(0)) -> tape.Node_Index {
-	return mt.open(b, kind, role, extra_spelling)
-}
-
-db_close :: proc(b: ^Doc_Builder, open_at: tape.Node_Index, children: int) {
-	mt.close(b, open_at, children)
 }
 
 db_build_table :: proc(
@@ -338,53 +328,4 @@ buf_sink_proc :: proc(stream_data: rawptr, mode: io.Stream_Mode, p: []u8, offset
 	}
 	append(&s.data, ..p[:take])
 	return i64(take), .None
-}
-
-// ---------------------------------------------------------------------------
-// Custom short-return allocator for testing `alloc_bytes` and `grow_buf` guards
-// ---------------------------------------------------------------------------
-
-Short_Mode :: enum u8 {
-	Nil_Slice,       // returns `(nil, nil)`
-	Short_Tiny,      // on resize, frees `old_memory` and returns a moved tiny slice (`< ROOM_MAX`)
-	Short_Keep_Room, // on resize, frees `old_memory` and returns a slice of `ROOM_MAX` (`< requested size`)
-}
-
-Short_Allocator :: struct {
-	backing:     runtime.Allocator,
-	allow_first: int, // number of alloc/resize calls forwarded normally before returning short
-	calls:       int,
-	mode:        Short_Mode,
-}
-
-short_allocator :: proc(s: ^Short_Allocator) -> runtime.Allocator {
-	return {procedure = short_alloc_proc, data = s}
-}
-
-@(private = "file")
-short_alloc_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
-	s := (^Short_Allocator)(data)
-	#partial switch mode {
-	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
-		s.calls += 1
-		if s.calls > s.allow_first {
-			switch s.mode {
-			case .Nil_Slice:
-				return nil, nil
-			case .Short_Tiny:
-				tiny := min(max(size / 2, 1), 64)
-				if mode == .Resize || mode == .Resize_Non_Zeroed {
-					_, _ = s.backing.procedure(s.backing.data, .Free, 0, alignment, old_memory, old_size, loc)
-				}
-				return s.backing.procedure(s.backing.data, .Alloc_Non_Zeroed, tiny, alignment, nil, 0, loc)
-			case .Short_Keep_Room:
-				kept := min(max(size - 1, write.ROOM_MAX), write.ROOM_MAX)
-				if mode == .Resize || mode == .Resize_Non_Zeroed {
-					_, _ = s.backing.procedure(s.backing.data, .Free, 0, alignment, old_memory, old_size, loc)
-				}
-				return s.backing.procedure(s.backing.data, .Alloc_Non_Zeroed, kept, alignment, nil, 0, loc)
-			}
-		}
-	}
-	return s.backing.procedure(s.backing.data, mode, size, alignment, old_memory, old_size, loc)
 }

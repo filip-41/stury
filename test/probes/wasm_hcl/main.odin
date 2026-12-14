@@ -22,219 +22,77 @@ Sample :: struct {
 // `tail-call,simd128`. Returns 0 on pass or a non-zero code identifying the first failure.
 @(export)
 run :: proc "c" () -> i32 {
-	return wu.run_checks(
-		check_validate,
-		check_build,
-		check_find,
-		check_scan,
-		check_unmarshal,
-		check_write,
-		check_marshal,
-		check_edit,
-		check_records,
-	)
+	return wu.run_probe(run_all)
 }
 
 @(private = "file")
-check_validate :: proc() -> i32 {
-	good := wu.bytes("# header\nresource \"aws_instance\" \"web\" {\n  ami   = \"ami-123\"\n  count = 2 // inline\n  tags  = { env = \"prod\" }\n}\n")
-	bad_brace := wu.bytes("resource \"aws_instance\" \"web\" {\n  ami = \"ami-123\"\n")
-	bad_op := wu.bytes("a = 1 <<<EOF\nhi\nEOF\n")
-	bad_esc := wu.bytes("k = \"bad\\q\"\n")
+run_all :: proc() -> i32 {
+	if rc := wu.check_validate(hcl.validate, {
+		{src = wu.bytes("# header\nresource \"aws_instance\" \"web\" {\n  ami   = \"ami-123\"\n  count = 2 // inline\n  tags  = { env = \"prod\" }\n}\n"), ok = true},
+		{src = wu.bytes("resource \"aws_instance\" \"web\" {\n  ami = \"ami-123\"\n")},
+		{src = wu.bytes("a = 1 <<<EOF\nhi\nEOF\n")},
+		{src = wu.bytes("k = \"bad\\q\"\n")},
+	}); rc != 0 { return rc }
+	wu.reset()
 
-	if hcl.validate(good) != nil {
-		return 10
-	}
-	if hcl.validate(bad_brace) == nil {
-		return 11
-	}
-	if hcl.validate(bad_op) == nil {
-		return 12
-	}
-	if hcl.validate(bad_esc) == nil {
-		return 13
-	}
-	return 0
+	if rc := check_build(); rc != 0 { return rc }
+	wu.reset()
+
+	src_find := wu.bytes("resource \"aws_instance\" \"web\" {\n  ami = \"ami-123\"\n  count = 2\n}\n")
+	if rc := wu.check_find(hcl.find, {
+		{src = src_find, path = {tape.Name("resource"), tape.Name("aws_instance"), tape.Name("web"), tape.Name("ami")}, want_str = `"ami-123"`},
+		{src = src_find, path = {tape.Name("resource"), tape.Name("aws_instance"), tape.Name("web"), tape.Name("nope")}, want = .Missing},
+	}); rc != 0 { return rc }
+	wu.reset()
+
+	if rc := wu.check_scan(hcl.scan, wu.bytes("locals {\n  host = \"localhost\"\n  port = 8080\n}\n"), .Hcl, {tape.Name("locals"), tape.Name("port")}, 40, want_text = "8080"); rc != 0 { return rc }
+	wu.reset()
+
+	if rc := check_typed(); rc != 0 { return rc }
+	wu.reset()
+
+	if rc := wu.check_write(hcl.build, hcl.write, wu.bytes("# keep\nresource \"aws_instance\" \"web\" {\n  ami = \"ami-123\"\n  count = 2\n}\n"), .Hcl, .Hcl, 60); rc != 0 { return rc }
+	wu.reset()
+
+	if rc := wu.check_edit_splice(
+		hcl.build, hcl.commit_document,
+		wu.bytes("# keep\nresource \"aws_instance\" \"web\" {\n  ami   = \"ami-123\"\n  count = 2\n}\n"), .Hcl, nil,
+		{{path = {tape.Name("resource"), tape.Name("aws_instance"), tape.Name("web"), tape.Name("count")}, val = edit.val_int(5)}},
+		{
+			want_bytes = wu.bytes("# keep\nresource \"aws_instance\" \"web\" {\n  ami   = \"ami-123\"\n  count = 5\n}\n"),
+			check_path = {tape.Name("resource"), tape.Name("aws_instance"), tape.Name("web"), tape.Name("count")},
+			want_int   = 5,
+		},
+		80,
+	); rc != 0 { return rc }
+	wu.reset()
+
+	return wu.check_records_count(hcl.records_open, hcl.records_validate, wu.bytes("a = 1\nlocals {\n  x = 10\n}\nb = 2\n"), .Members, .Hcl, 3, 95)
 }
 
 @(private = "file")
 check_build :: proc() -> i32 {
-	src := wu.bytes("# head\nresource \"aws_instance\" \"web\" {\n  ami   = \"ami-\\u0031\"\n  count = 3\n}\n")
-	doc, err := hcl.build(src)
-	if err != nil {
-		return 20
-	}
+	doc, err := hcl.build(wu.bytes("# head\nresource \"aws_instance\" \"web\" {\n  ami   = \"ami-\\u0031\"\n  count = 3\n}\n"))
+	if err != nil { return 20 }
 	defer tape.destroy(&doc)
 
-	r := tape.Reader{doc = &doc}
-	res_n, p1 := tape.member(r, tape.ROOT, "resource")
-	if p1 != .Found {
-		return 21
-	}
-	aws_n, p2 := tape.member(r, res_n, "aws_instance")
-	if p2 != .Found {
-		return 22
-	}
-	web_n, p3 := tape.member(r, aws_n, "web")
-	if p3 != .Found {
-		return 23
-	}
-	ami_n, p4 := tape.member(r, web_n, "ami")
-	if p4 != .Found || !wu.node_text_eq(&doc, ami_n, "ami-1") {
-		return 24
-	}
-	cnt_n, p5 := tape.member(r, web_n, "count")
-	if p5 != .Found {
-		return 25
-	}
-	num, nok := hcl.node_number(&doc, cnt_n)
-	if !nok || num.kind != .Int || i64(num.bits) != 3 {
-		return 26
-	}
-	if .Comment not_in doc.present || .Style not_in doc.present {
-		return 27
-	}
+	if !wu.path_text_eq(&doc, "ami-1", tape.Name("resource"), tape.Name("aws_instance"), tape.Name("web"), tape.Name("ami")) { return 24 }
+	if !wu.path_int_eq(&doc, 3, tape.Name("resource"), tape.Name("aws_instance"), tape.Name("web"), tape.Name("count")) { return 26 }
+	if .Comment not_in doc.present || .Style not_in doc.present { return 27 }
 	return 0
 }
 
 @(private = "file")
-check_find :: proc() -> i32 {
-	src := wu.bytes("resource \"aws_instance\" \"web\" {\n  ami = \"ami-123\"\n  count = 2\n}\n")
-	path := [4]tape.Step{tape.Name("resource"), tape.Name("aws_instance"), tape.Name("web"), tape.Name("ami")}
-	missing := [4]tape.Step{tape.Name("resource"), tape.Name("aws_instance"), tape.Name("web"), tape.Name("nope")}
-
-	a1, e1 := hcl.find(src, path[:])
-	if e1 != nil || !wu.span_eq(src, a1, `"ami-123"`) {
-		return 30
-	}
-	am, em := hcl.find(src, missing[:])
-	if em != nil || am.outcome != .Missing {
-		return 31
-	}
-	return 0
-}
-
-@(private = "file")
-check_scan :: proc() -> i32 {
-	demand, derr := wu.demand_for(tape.Name("locals"), tape.Name("port"))
-	if derr != nil {
-		return 40
-	}
-	defer tape.destroy(&demand)
-
-	src := wu.bytes("locals {\n  host = \"localhost\"\n  port = 8080\n}\n")
-	doc, err := hcl.scan(src, &demand)
-	if err != nil {
-		return 41
-	}
-	defer tape.destroy(&doc)
-
-	if !wu.answer_text_eq(&doc, 0, 0, "8080") {
-		return 42
-	}
-	return 0
-}
-
-@(private = "file")
-check_unmarshal :: proc() -> i32 {
-	src := wu.bytes("region = \"us-east-1\"\nweb {\n  ami = \"ami-999\"\n  count = 4\n  tls = true\n}\n")
+check_typed :: proc() -> i32 {
 	s: Sample
-	if hcl.unmarshal(src, &s) != nil {
-		return 50
-	}
-	if s.region != "us-east-1" || s.web.ami != "ami-999" || s.web.count != 4 || !s.web.tls {
-		return 51
-	}
-	return 0
-}
+	if hcl.unmarshal(wu.bytes("region = \"us-east-1\"\nweb {\n  ami = \"ami-999\"\n  count = 4\n  tls = true\n}\n"), &s) != nil { return 50 }
+	if s != {region = "us-east-1", web = {ami = "ami-999", count = 4, tls = true}} { return 51 }
 
-@(private = "file")
-check_write :: proc() -> i32 {
-	src := wu.bytes("# keep\nresource \"aws_instance\" \"web\" {\n  ami = \"ami-123\"\n  count = 2\n}\n")
-	doc, err := hcl.build(src)
-	if err != nil {
-		return 60
-	}
-	defer tape.destroy(&doc)
-
-	out, dropped, werr := hcl.write(&doc)
-	if werr != nil || dropped != {} || !wu.eq(out, src) {
-		return 61
-	}
-	return 0
-}
-
-@(private = "file")
-check_marshal :: proc() -> i32 {
-	s := Sample{
-		region = "eu-west-1",
-		web    = {ami = "ami-wasm", count = 2, tls = true},
-	}
-	out, err := hcl.marshal(&s)
-	if err != nil {
-		return 70
-	}
+	m := Sample{region = "eu-west-1", web = {ami = "ami-wasm", count = 2, tls = true}}
+	out, err := hcl.marshal(&m)
+	if err != nil { return 70 }
 	back: Sample
-	if hcl.unmarshal(out, &back) != nil {
-		return 71
-	}
-	if back.region != "eu-west-1" || back.web.ami != "ami-wasm" || back.web.count != 2 || !back.web.tls {
-		return 72
-	}
-	return 0
-}
-
-@(private = "file")
-check_edit :: proc() -> i32 {
-	src := wu.bytes("# keep\nresource \"aws_instance\" \"web\" {\n  ami   = \"ami-123\"\n  count = 2\n}\n")
-	doc, err := hcl.build(src)
-	if err != nil {
-		return 80
-	}
-	defer tape.destroy(&doc)
-
-	ov: hcl.Overlay
-	if hcl.edit_init(&ov, &doc) != nil {
-		return 81
-	}
-	defer hcl.edit_destroy(&ov)
-	if _, e := edit.set_path(&ov, {tape.Name("resource"), tape.Name("aws_instance"), tape.Name("web"), tape.Name("count")}, edit.val_int(5)); e != nil {
-		return 82
-	}
-	spliced, res, derr := hcl.commit_document(&ov)
-	if derr != nil {
-		return 83
-	}
-	defer tape.destroy(&spliced)
-	defer edit.destroy_commit_result(&res)
-	if !wu.eq(res.bytes, "# keep\nresource \"aws_instance\" \"web\" {\n  ami   = \"ami-123\"\n  count = 5\n}\n") {
-		return 84
-	}
-	r := tape.Reader{doc = &spliced}
-	res_n, _ := tape.member(r, tape.ROOT, "resource")
-	aws_n, _ := tape.member(r, res_n, "aws_instance")
-	web_n, _ := tape.member(r, aws_n, "web")
-	cnt_n, p := tape.member(r, web_n, "count")
-	if p != .Found {
-		return 85
-	}
-	num, nok := hcl.node_number(&spliced, cnt_n)
-	if !nok || num.kind != .Int || i64(num.bits) != 5 {
-		return 86
-	}
-	return 0
-}
-
-@(private = "file")
-check_records :: proc() -> i32 {
-	src := wu.bytes("a = 1\nlocals {\n  x = 10\n}\nb = 2\n")
-	r := hcl.records_open(src, .Members)
-	defer tape.destroy(&r)
-
-	recs: [4]tape.Record
-	n := hcl.records_validate(&r, recs[:])
-	if n != 0 || r.index != 3 || r.err != nil {
-		return 95
-	}
+	if hcl.unmarshal(out, &back) != nil { return 71 }
+	if back != m { return 72 }
 	return 0
 }

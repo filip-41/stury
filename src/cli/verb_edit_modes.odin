@@ -383,6 +383,7 @@ slurp_value_origin :: proc(h: ^query.Heap, v: query.Value, srcs: []Slurp_Src, de
 	return -1, false
 }
 
+@(private)
 edit_slurp_records :: proc(
 	o: ^Options,
 	sh: ^Shared_Query_State,
@@ -663,13 +664,14 @@ edit_slurp_records :: proc(
 	return out[:], false, EXIT_OK
 }
 
+@(private)
 run_edit :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io.Writer, runner: ^tape.Runner, alloc: runtime.Allocator, rctx: ^Run_Ctx = nil) -> int {
 	has_patch := o.patch_file != "" || o.merge_patch_file != ""
 	if !preflight_in_place(o, has_patch, stderr_w, alloc) { return EXIT_USAGE }
 	fast_exit := rctx_fast_exit(rctx)
 	if has_patch {
 		osink: Out_Stream
-		out_stream_init(&osink, stdout_w, o.unbuffered, false, rctx_wrote_ptr(rctx))
+		out_stream_init_stdout(&osink, stdout_w, o, rctx)
 		return run_edit_patch(o, stdin_override, &osink, stderr_w, runner, alloc, fast_exit)
 	}
 	if o.filter == nil && !o.from_file {
@@ -684,7 +686,7 @@ run_edit :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	defer if !fast_exit { jq.destroy_plan(&plan) }
 
 	osink: Out_Stream
-	out_stream_init(&osink, stdout_w, o.unbuffered, false, rctx_wrote_ptr(rctx))
+	out_stream_init_stdout(&osink, stdout_w, o, rctx)
 	cfg := Render_Config{compact = o.compact, indent = o.indent, tab = o.tab, sort_keys = o.sort_keys, ascii = o.ascii, colors = DEFAULT_COLORS}
 	sh, serr := shared_query_init_jq(o, &cfg, prog, &plan, &osink, stderr_w, alloc)
 	if serr != "" {
@@ -701,38 +703,22 @@ run_edit :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	}
 	defer if !fast_exit { free_query_worker(worker) }
 
-	bguard: Locked_Allocator
-	balloc := locked_allocator_of(&bguard, alloc, o.budget.memory) if o.budget.memory > 0 else alloc
-	defer if o.budget.memory > 0 && !fast_exit { locked_allocator_destroy(&bguard) }
+	vci: Verb_CI_Ctx
+	ci_ptr, vci_ok := verb_ci_ctx_init(&vci, o, o.check && is_ci_report(o.report), "stury edit --check", stderr_w, alloc)
+	if !vci_ok { return EXIT_USAGE }
+	defer verb_ci_ctx_destroy(&vci, fast_exit)
 
-	report_base_dir, bd_ok := resolve_report_base_dir(o, "", stderr_w, alloc)
-	if !bd_ok { return EXIT_USAGE }
-	defer if report_base_dir != "" && !fast_exit { delete(report_base_dir, alloc) }
-
-	use_ci := o.check && is_ci_report(o.report)
-	ci_rep: CI_Report
-	if use_ci { ci_report_init(&ci_rep, balloc, "stury edit --check", report_base_dir) }
-	defer if use_ci && !fast_exit { ci_report_destroy(&ci_rep) }
-	ci_ptr := &ci_rep if use_ci else nil
-
-	fb := [1]string{"-"}
-	paths := o.files[:] if (len(o.files) > 0 || o.walked) else fb[:]
+	paths := input_paths_or_stdin(o)
 	has_open_err, any_out, last_falsy := false, false, false
 	worst := EXIT_OK
 	changed_count := 0
-	has_rules := o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
 
-	for p, pidx in paths {
+	for raw_p, pidx in paths {
 		if ci_ptr != nil && ci_ptr.oom { break }
-		fp: File_Policy
-		file_o := o^
-		if has_rules {
-			fp = resolve_file_policy(o, p, alloc)
-			file_o = options_with_policy(o, &fp)
-		}
-		defer file_policy_destroy(&fp)
+		p, fpc := file_policy_ctx_resolve(o, raw_p, alloc)
+		defer file_policy_ctx_destroy(&fpc)
 		file_changed := false
-		code, oerr, hlt, io_fatal := edit_one_file(&file_o, sh, worker, p, len(paths) > 1, stdin_override, &osink, stderr_w, runner, &any_out, &last_falsy, alloc, fast_exit && pidx == len(paths) - 1, &file_changed, ci_ptr, file_idx = pidx)
+		code, oerr, hlt, io_fatal := edit_one_file(&fpc.opts, sh, worker, p, len(paths) > 1, stdin_override, &osink, stderr_w, runner, &any_out, &last_falsy, alloc, fast_exit && pidx == len(paths) - 1, &file_changed, ci_ptr, file_idx = pidx)
 		if hlt { return code }
 		if io_fatal { return report_stdout_error(stderr_w, osink.io_err) }
 		if file_changed { changed_count += 1 }
@@ -743,17 +729,5 @@ run_edit :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 		}
 		worst = max(worst, code)
 	}
-	if use_ci && !has_open_err {
-		if ecode, eok := ci_report_finish_emit(&ci_rep, o.report, &osink, stderr_w, alloc); !eok { return ecode }
-	}
-	if !out_stream_flush(&osink) { return report_stdout_error(stderr_w, osink.io_err) }
-	if !use_ci && (o.check || o.in_place) && len(paths) > 1 && stderr_w.procedure != nil {
-		fmt.wprintf(stderr_w, "stury: %d of %d files %s\n", changed_count, len(paths), "would change" if o.check else "changed")
-	}
-	if has_open_err { return EXIT_USAGE }
-	if worst == EXIT_OK && o.exit_status {
-		if !any_out { return EXIT_NO_OUTPUT }
-		if last_falsy { return EXIT_FALSY }
-	}
-	return worst
+	return edit_finish_verb(o, vci.use_ci, &vci.ci, len(paths), changed_count, has_open_err, any_out, last_falsy, worst, &osink, stderr_w, alloc)
 }

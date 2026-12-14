@@ -1,6 +1,5 @@
 package query_test
 
-import "base:intrinsics"
 import "base:runtime"
 import "core:mem"
 import "core:slice"
@@ -11,6 +10,8 @@ import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
 import "stury:lib/query"
+import mt "stury:testkit/mock_tape"
+import mw "stury:testkit/mock_walk"
 
 // Format-free mock formats over a JSON-like text, built and scanned through `build`, and the heap the tests share.
 //
@@ -90,31 +91,10 @@ MOCK_BINARY := tape.Format {
 @(private)
 BYTES_HEX :: u16(1 << 12)
 
-@(private)
-mock_bounds :: proc "contextless" (_: []u8, t: tape.Token) -> (head, tail: u8) {
-	if t.spelling & tape.SPELLING_QUOTED != 0 {
-		return 1, 1
-	}
-	return 0, 0
-}
-
-@(private)
-mock_room :: proc "contextless" (_: []u8, t: tape.Node, _: ^tape.Format_Ext) -> int {
-	return int(t.n)
-}
-
-@(private)
-mock_hex :: proc "contextless" (c: u8) -> (u8, bool) {
-	switch c {
-	case '0' ..= '9':
-		return c - '0', true
-	case 'a' ..= 'f':
-		return c - 'a' + 10, true
-	case 'A' ..= 'F':
-		return c - 'A' + 10, true
-	}
-	return 0, false
-}
+mock_bounds :: mt.bounds_quoted
+mock_room   :: mt.room_raw
+mock_hex    :: mt.hex_val
+mock_bound  :: mt.bound
 
 @(private)
 mock_decode :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^tape.Format_Ext) -> (string, bool) {
@@ -132,7 +112,7 @@ mock_decode :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^tape.
 			if !ok1 || !ok2 {
 				return "", false
 			}
-			buf[i / 2] = hi << 4 | lo
+			buf[i / 2] = u8(hi << 4 | lo)
 		}
 		return string(buf[:len(raw) / 2]), true
 	}
@@ -164,44 +144,14 @@ mock_number :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number {
 	return num
 }
 
-// The decoded text of key `t`, in `buf` when it holds an escape.
-@(private)
-mock_key_text :: proc "contextless" (src: []u8, t: tape.Token, buf: []u8) -> ([]u8, bool) {
-	if t.spelling & tape.SPELLING_DECODE == 0 {
-		return src[t.lo:][:t.n], true
-	}
-	s, ok := mock_decode(src, t, buf, nil)
-	return transmute([]u8)s, ok
-}
-
 @(private)
 mock_same_text :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.Token) -> bool {
-	a_buf, b_buf: [MOCK_KEY_ROOM]u8
-	return string(mock_key_or_trap(src, t, a_buf[:])) == string(mock_key_or_trap(other, o, b_buf[:]))
-}
-
-// The most bytes a decoded mock key holds when it has an escape. A longer one traps rather than compare or hash wrong.
-@(private)
-MOCK_KEY_ROOM :: 4096
-
-@(private)
-mock_key_or_trap :: proc "contextless" (src: []u8, t: tape.Token, buf: []u8) -> []u8 {
-	text, ok := mock_key_text(src, t, buf)
-	if !ok {
-		intrinsics.trap()
-	}
-	return text
+	return mt.same_text_with(src, t, other, o, mock_decode, raw_if_undecoded = true, fallback_raw = false)
 }
 
 @(private)
 mock_key_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
-	buf: [MOCK_KEY_ROOM]u8
-	return tape.text_hash(mock_key_or_trap(src, t, buf[:]))
-}
-
-@(private)
-mock_bound :: proc "contextless" (src: []u8, _: u64) -> u64 {
-	return u64(len(src)) + 2
+	return mt.key_hash_with(src, t, mock_decode, raw_if_undecoded = true)
 }
 
 // ---------------------------------------------------------------------------
@@ -209,435 +159,9 @@ mock_bound :: proc "contextless" (src: []u8, _: u64) -> u64 {
 // ---------------------------------------------------------------------------
 
 @(private)
-Mock_Parser :: struct($H: typeid) {
-	src:        []u8,
-	pos, end:   u64,
-	h:          ^H,
-	regs:       ^hook.Regs,
-	depth:      u64,
-	max_depth:  u64,
-	steps_left: u64,
-	nest:       hook.Nest,
-	nest_open:  int,
-	res:        hook.Walk_Result,
-}
-
-@(private)
-mock_ws :: proc "contextless" (p: ^Mock_Parser($H)) {
-	for p.pos < p.end && (p.src[p.pos] == ' ' || p.src[p.pos] == '\t' || p.src[p.pos] == '\n' || p.src[p.pos] == '\r') {
-		p.pos += 1
-	}
-}
-
-@(private)
-mock_fail :: proc "contextless" (p: ^Mock_Parser($H), kind: tape.Fault_Kind) -> bool {
-	p.res = hook.walk_result(p.pos, u8(kind))
-	return false
-}
-
-@(private)
-mock_stop :: proc "contextless" (p: ^Mock_Parser($H), t: tape.Token) -> bool {
-	p.res = hook.walk_result(t.lo, hook.WALK_STOPPED)
-	return false
-}
-
-// Gives `t` to the hook, honouring the skip, rest, pass and keep regions the hook's actions open.
-@(private)
-mock_emit :: proc "contextless" (
-	p: ^Mock_Parser($H),
-	t: tape.Token,
-	$on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action),
-) -> bool {
-	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
-	opens := t.role == .Value && (t.kind == .Array || t.kind == .Object)
-	act: hook.Action
-	if p.nest != .None {
-		switch p.nest {
-		case .None:
-		case .Rest:
-			return true
-		case .Pass:
-			if t.role > .Key {
-				if p.nest_open == 0 {
-					if p.regs^, act = on(p.h, p.regs^, t); act == .Stop {
-						return mock_stop(p, t)
-					}
-				}
-				return true
-			}
-			if t.kind == .End {
-				p.nest_open -= 1
-			} else if opens {
-				p.nest_open += 1
-			}
-			if p.nest_open == 0 {
-				p.nest = .None
-			}
-			return true
-		case .Skip, .Keep, .Keep_Stubs:
-			if t.kind == .End && p.nest_open == 0 {
-				when .Keeps in C {
-					prev := p.nest
-					p.nest = .None
-					if prev != .Skip && !mock_keep_emit(p, t, prev == .Keep_Stubs) {
-						return false
-					}
-				} else {
-					p.nest = .None
-				}
-				if p.regs^, act = on(p.h, p.regs^, t); act == .Stop {
-					return mock_stop(p, t)
-				}
-				return true
-			}
-			if t.kind == .End {
-				p.nest_open -= 1
-			} else if opens {
-				p.nest_open += 1
-			}
-			when .Keeps in C {
-				if p.nest != .Skip {
-					return mock_keep_emit(p, t, p.nest == .Keep_Stubs)
-				}
-			}
-			return true
-		}
-	}
-	when .Levels in C {
-		if opens && int(p.regs.c) >= hook.levels_held(p.h) && !hook.levels_grow(p.h, int(p.regs.c) + 1, p.regs, t.lo) {
-			return mock_stop(p, t)
-		}
-	}
-	when .Rooms in C {
-		if t.role <= .Key && t.kind != .End && uintptr(p.regs.a) >= hook.rooms_end(p.h) && !hook.rooms_grow(p.h, p.regs, t.lo) {
-			return mock_stop(p, t)
-		}
-	}
-	p.regs^, act = on(p.h, p.regs^, t)
-	#partial switch act {
-	case .Stop:
-		return mock_stop(p, t)
-	case .Skip:
-		when .Skips in C {
-			if opens {
-				p.nest, p.nest_open = .Skip, 0
-			} else if t.role == .Key {
-				p.nest, p.nest_open = .Pass, 0
-			}
-		}
-	case .Rest:
-		when .Skips in C {
-			if opens {
-				p.nest, p.nest_open = .Rest, 0
-			}
-		}
-	case .Keep, .Keep_Stubs:
-		when .Keeps in C {
-			if opens {
-				stubs := act == .Keep_Stubs
-				p.nest, p.nest_open = .Keep_Stubs if stubs else .Keep, 0
-				return mock_keep_emit(p, t, stubs)
-			}
-		}
-	}
-	return true
-}
-
-@(private)
-mock_keep_emit :: proc "contextless" (p: ^Mock_Parser($H), t: tape.Token, stubs: bool) -> bool {
-	K :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 3)
-	Inner :: intrinsics.type_polymorphic_record_parameter_value(K, 0)
-	IC :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(Inner, hook.PROTOCOL_FIELD), 0)
-	inner := (^Inner)(hook.keeps_inner(p.h))
-	opens := t.role == .Value && (t.kind == .Array || t.kind == .Object)
-	when .Levels in IC {
-		if opens && int(p.regs.c) >= hook.levels_held(inner) && !hook.levels_grow(inner, int(p.regs.c) + 1, p.regs, t.lo) {
-			return mock_stop(p, t)
-		}
-	}
-	when .Rooms in IC {
-		if t.role <= .Key && t.kind != .End && uintptr(p.regs.a) >= hook.rooms_end(inner) && !hook.rooms_grow(inner, p.regs, t.lo) {
-			return mock_stop(p, t)
-		}
-	}
-	act: hook.Action
-	if stubs {
-		p.regs^, act = hook.keeps_give(p.h, p.regs^, t, true)
-	} else {
-		p.regs^, act = hook.keeps_give(p.h, p.regs^, t, false)
-	}
-	return act != .Stop || mock_stop(p, t)
-}
-
-@(private)
-mock_is_ident :: proc "contextless" (c: u8) -> bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == ':'
-}
-
-@(private)
-mock_ident :: proc "contextless" (p: ^Mock_Parser($H)) -> (lo: u64) {
-	lo = p.pos
-	for p.pos < p.end && mock_is_ident(p.src[p.pos]) {
-		p.pos += 1
-	}
-	return
-}
-
-@(private)
-mock_facts :: proc "contextless" (p: ^Mock_Parser($H), $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> bool {
-	for {
-		mock_ws(p)
-		if p.pos >= p.end {
-			return true
-		}
-		tok: tape.Token
-		switch c := p.src[p.pos]; c {
-		case '/':
-			if p.pos + 1 >= p.end || p.src[p.pos + 1] != '*' {
-				return true
-			}
-			lo := p.pos
-			p.pos += 2
-			for p.pos + 1 < p.end && !(p.src[p.pos] == '*' && p.src[p.pos + 1] == '/') {
-				p.pos += 1
-			}
-			if p.pos + 1 >= p.end {
-				return mock_fail(p, .Truncated)
-			}
-			p.pos += 2
-			tok = {lo = lo, n = u32(p.pos - lo), kind = .Plain, role = .Comment, spelling = tape.fact_spelling(2, 2)}
-		case '@', '&', '%', '*', '?', '$':
-			p.pos += 1
-			lo := mock_ident(p)
-			role := tape.Role.Tag if c == '@' else .Anchor if c == '&' else .Directive if c == '%' else .Alias if c == '*' else .Instruction if c == '?' else .Doctype
-			tok = {lo = lo, n = u32(p.pos - lo), kind = .Plain, role = role}
-		case '#':
-			lo := p.pos
-			p.pos += 1
-			for p.pos < p.end && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
-				p.pos += 1
-			}
-			tok = {lo = lo, n = u32(p.pos - lo), kind = .Number, role = .Tag_Number}
-		case '~':
-			p.pos += 1
-			lo := mock_ident(p)
-			name_n := int(p.pos - lo)
-			if p.pos + 1 >= p.end || p.src[p.pos] != '=' || p.src[p.pos + 1] != '"' {
-				return mock_fail(p, .Bad_Char)
-			}
-			marks: tape.Fact_Marks
-			for p.pos += 2; p.pos < p.end && p.src[p.pos] != '"'; p.pos += 1 {
-				if p.src[p.pos] == '\\' {
-					marks += {.Decodes}
-					p.pos += 1
-				}
-			}
-			if p.pos >= p.end {
-				return mock_fail(p, .Truncated)
-			}
-			p.pos += 1
-			tok, _ = tape.attribute_token(lo, u32(p.pos - lo), name_n, marks)
-		case '^':
-			p.pos += 1
-			lo := mock_ident(p)
-			name := string(p.src[lo:p.pos])
-			ns := tape.Known_Namespace.Svg if name == "svg" else .Mathml if name == "math" else .Html
-			tok = {lo = lo, role = .Namespace, spelling = u16(ns)}
-		case '!', '|':
-			p.pos += 1
-			lo := p.pos
-			for p.pos < p.end && p.src[p.pos] != c {
-				p.pos += 1
-			}
-			if p.pos >= p.end {
-				return mock_fail(p, .Truncated)
-			}
-			tok = {lo = lo, n = u32(p.pos - lo), kind = .Plain, role = .Comment_Foot if c == '!' else .Instruction_Foot}
-			p.pos += 1
-		case:
-			return true
-		}
-		if !mock_emit(p, tok, on) {
-			return false
-		}
-	}
-}
-
-@(private)
-mock_inline_comment :: proc "contextless" (p: ^Mock_Parser($H), $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> bool {
-	for p.pos < p.end && (p.src[p.pos] == ' ' || p.src[p.pos] == '\t') {
-		p.pos += 1
-	}
-	if p.pos + 1 >= p.end || p.src[p.pos] != '/' || p.src[p.pos + 1] != '/' {
-		return true
-	}
-	lo := p.pos
-	for p.pos < p.end && p.src[p.pos] != '\n' {
-		p.pos += 1
-	}
-	return mock_emit(p, {lo = lo, n = u32(p.pos - lo), kind = .Plain, role = .Comment_Inline, spelling = tape.fact_spelling(2, 0)}, on)
-}
-
-// The string at `p.pos`, of `kind` `.String` or `.Bytes` past a `b` or `r` lead.
-@(private)
-mock_string :: proc "contextless" (p: ^Mock_Parser($H), role: tape.Role, kind := tape.Kind.String) -> (tape.Token, bool) {
-	if p.pos >= p.end || p.src[p.pos] != '"' {
-		return {}, mock_fail(p, .Bad_Char)
-	}
-	p.pos += 1
-	lo := p.pos
-	spelling := tape.SPELLING_QUOTED
-	for p.pos < p.end && p.src[p.pos] != '"' {
-		if p.src[p.pos] == '\\' {
-			spelling |= tape.SPELLING_DECODE
-			p.pos += 1
-		}
-		p.pos += 1
-	}
-	if p.pos >= p.end {
-		return {}, mock_fail(p, .Truncated)
-	}
-	t := tape.Token{lo = lo, n = u32(p.pos - lo), kind = kind, role = role, spelling = spelling}
-	p.pos += 1
-	if role == .Key && string(p.src[lo:][:t.n]) == "#text" {
-		t.spelling |= tape.SPELLING_TEXT_KEY
-	}
-	return t, true
-}
-
-@(private)
-mock_word :: proc "contextless" (p: ^Mock_Parser($H), word: string, kind: tape.Kind, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> bool {
-	if p.pos + u64(len(word)) > p.end || string(p.src[p.pos:][:len(word)]) != word {
-		return mock_fail(p, .Bad_Char)
-	}
-	t := tape.Token{lo = p.pos, n = u32(len(word)), kind = kind, role = .Value}
-	p.pos += u64(len(word))
-	return mock_emit(p, t, on) && mock_inline_comment(p, on)
-}
-
-@(private)
-mock_container :: proc "contextless" (p: ^Mock_Parser($H), kind: tape.Kind, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> bool {
-	if p.depth >= p.max_depth {
-		p.res = hook.walk_result(p.pos, hook.WALK_TOO_DEEP)
-		return false
-	}
-	if p.steps_left == 0 {
-		p.res = hook.walk_result(p.pos, hook.WALK_STEPS)
-		return false
-	}
-	p.steps_left -= 1
-	close := u8('}' if kind == .Object else ']')
-	if !mock_emit(p, {lo = p.pos, n = 1, kind = kind, role = .Value}, on) {
-		return false
-	}
-	p.pos += 1
-	p.depth += 1
-	for first := true; ; first = false {
-		if !mock_facts(p, on) {
-			return false
-		}
-		if p.pos >= p.end {
-			return mock_fail(p, .Truncated)
-		}
-		if p.src[p.pos] == close {
-			break
-		}
-		if !first {
-			if p.src[p.pos] != ',' {
-				return mock_fail(p, .Bad_Char)
-			}
-			p.pos += 1
-			if !mock_facts(p, on) {
-				return false
-			}
-		}
-		if kind == .Object {
-			key, ok := mock_string(p, .Key)
-			if !ok || !mock_emit(p, key, on) {
-				return false
-			}
-			mock_ws(p)
-			if p.pos >= p.end || p.src[p.pos] != ':' {
-				return mock_fail(p, .Bad_Char)
-			}
-			p.pos += 1
-		}
-		if !mock_value(p, on) {
-			return false
-		}
-	}
-	p.depth -= 1
-	if !mock_emit(p, {lo = p.pos, n = 1, kind = .End, role = .Value}, on) {
-		return false
-	}
-	p.pos += 1
-	return mock_inline_comment(p, on)
-}
-
-@(private)
-mock_value :: proc "contextless" (p: ^Mock_Parser($H), $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> bool #no_bounds_check {
-	if !mock_facts(p, on) {
-		return false
-	}
-	if p.pos >= p.end {
-		return mock_fail(p, .Truncated)
-	}
-	switch p.src[p.pos] {
-	case '{':
-		return mock_container(p, .Object, on)
-	case '[':
-		return mock_container(p, .Array, on)
-	case '"':
-		t, ok := mock_string(p, .Value)
-		return ok && mock_emit(p, t, on) && mock_inline_comment(p, on)
-	case 'b', 'r':
-		hex := p.src[p.pos] == 'b'
-		p.pos += 1
-		t, ok := mock_string(p, .Value, .Bytes)
-		t.spelling = tape.SPELLING_QUOTED | (tape.SPELLING_DECODE | BYTES_HEX if hex else 0)
-		return ok && mock_emit(p, t, on) && mock_inline_comment(p, on)
-	case 't':
-		return mock_word(p, "true", .True, on)
-	case 'f':
-		return mock_word(p, "false", .False, on)
-	case 'n':
-		return mock_word(p, "null", .Null, on)
-	case '-', '0' ..= '9':
-		base := ([^]u8)(raw_data(p.src))
-		q, spelling, fault := tape.number_scan(base[p.pos:], base[p.end:], true, false)
-		if fault != .None {
-			return mock_fail(p, fault)
-		}
-		lo := p.pos
-		p.pos = u64(uintptr(q) - uintptr(base))
-		return mock_emit(p, {lo = lo, n = u32(p.pos - lo), kind = .Number, role = .Value, spelling = u16(spelling)}, on) && mock_inline_comment(p, on)
-	}
-	return mock_fail(p, .Bad_Char)
-}
-
-@(private)
 mock_run :: proc "contextless" (src: []u8, opts: tape.Options, h: ^$H, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (u64, tape.Error, bool) {
-	p := Mock_Parser(H) {
-		src        = src,
-		end        = u64(len(src)),
-		h          = h,
-		regs       = regs,
-		max_depth  = tape.read_depth(opts),
-		steps_left = opts.budget.steps if opts.budget.steps != 0 else max(u64),
-	}
-	if !mock_value(&p, on) {
-		at, err, _ := hook.walk_error(p.res, &MOCK_RULES)
-		return at, err, false
-	}
-	root_close := p.pos
-	if !mock_facts(&p, on) {
-		at, err, _ := hook.walk_error(p.res, &MOCK_RULES)
-		return at, err, false
-	}
-	if p.pos < p.end {
-		return p.pos, tape.Fault{at = p.pos, rules = &MOCK_RULES, kind = .Bad_Char}, false
-	}
-	return root_close, nil, false
+	at, err, _ := mw.walk(src, opts, &MOCK_RULES, mw.QUERY_FACTS, h, regs, on)
+	return at, err, false
 }
 
 @(private)
@@ -652,19 +176,7 @@ mock_walk_scan :: proc "contextless" (src: []u8, opts: tape.Options, h: ^build.S
 
 @(private)
 mock_scan_rewalk :: proc "contextless" (h: ^build.Scanner, regs: ^hook.Regs, lo: u64) -> hook.Walk_Result {
-	p := Mock_Parser(build.Scanner) {
-		src        = h.b.doc.src,
-		pos        = lo,
-		end        = u64(len(h.b.doc.src)),
-		h          = h,
-		regs       = regs,
-		max_depth  = tape.DEFAULT_DEPTH,
-		steps_left = max(u64),
-	}
-	if !mock_value(&p, build.scanner_hook) {
-		return p.res
-	}
-	return hook.walk_result(p.pos, 0)
+	return mw.rewalk(h.b.doc.src, lo, mw.QUERY_FACTS, h, regs, build.scanner_hook)
 }
 
 // Builds the document of `text` as `format` reads it, `MOCK` when nil, keeping every fact.

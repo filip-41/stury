@@ -8,11 +8,6 @@ import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:testkit/util"
 
-@(private = "file")
-refuse_all :: proc(_: rawptr, _: runtime.Allocator_Mode, _: int, _: int, _: rawptr, _: int, _: runtime.Source_Code_Location) -> ([]byte, runtime.Allocator_Error) {
-	return nil, .Out_Of_Memory
-}
-
 @(test)
 length_of_wide_object_without_a_table_is_never_zero :: proc(t: ^testing.T) {
 	util.deadline(t)
@@ -35,7 +30,7 @@ length_of_wide_object_without_a_table_is_never_zero :: proc(t: ^testing.T) {
 	defer query.release(h, v)
 
 	good := h.allocator
-	h.allocator = {procedure = refuse_all}
+	h.allocator = util.refusing_allocator()
 	n := query.length_of(h, v)
 	failed := h.err.kind == .Memory
 	h.allocator = good

@@ -12,8 +12,11 @@ import "stury:lib/core/tape"
 import "stury:lib/query"
 
 DEFAULT_COLORS :: [8]string{"\e[0;90m", "\e[0;39m", "\e[0;39m", "\e[0;39m", "\e[0;32m", "\e[1;39m", "\e[1;39m", "\e[1;34m"}
+@(private)
 ANSI_RESET :: "\e[0m"
+@(private)
 TOO_DEEP_TEXT :: "<skipped: too deep>"
+@(private)
 STREAM_CHUNK_FLUSH :: 32 * 1024
 
 @(private = "file", rodata)
@@ -46,6 +49,7 @@ Render_Config :: struct {
 	to_framing:   engine.Framing,
 	to_name:      string,
 	write_opts:          engine.Write_Options,
+	render_opts:         engine.Render_Options,
 	dsv_out:             tape.Dsv_Options,
 	docs_emitted:        u64,
 	non_clamping_json:   bool,
@@ -76,6 +80,7 @@ Token_Task :: struct {
 }
 
 // Reusable per-worker scratch buffers eliminating per-value stack allocations in rendering.
+@(private)
 Render_Scratch :: struct {
 	frames:    [dynamic]Render_Frame,
 	tasks:     [dynamic]Token_Task,
@@ -85,6 +90,7 @@ Render_Scratch :: struct {
 	err_alloc: runtime.Allocator,
 }
 
+@(private)
 render_scratch_init :: proc(rs: ^Render_Scratch, alloc: runtime.Allocator) {
 	rs.frames.allocator = alloc
 	rs.tasks.allocator = alloc
@@ -93,6 +99,7 @@ render_scratch_init :: proc(rs: ^Render_Scratch, alloc: runtime.Allocator) {
 	rs.err_alloc = alloc
 }
 
+@(private)
 render_scratch_destroy :: proc(rs: ^Render_Scratch) {
 	if rs.nf_err != "" && rs.err_alloc.procedure != nil {
 		delete(rs.nf_err, rs.err_alloc)
@@ -104,19 +111,9 @@ render_scratch_destroy :: proc(rs: ^Render_Scratch) {
 	rs^ = {}
 }
 
-@(private = "file", rodata)
-RENDER_TAG_TABLE := [1]string{"table"}
-@(private = "file", rodata)
-RENDER_TAG_MARKDOWN := [1]string{"markdown"}
-
+@(private)
 make_write_opts :: proc(o: ^Options, sp: engine.Spec, indent_val: i8) -> engine.Write_Options {
 	if sp == nil {
-		if o.to_render == .Table {
-			return {indent = 0 if o.compact else 1, sort_keys = o.sort_keys, grow_header = o.dsv_out.no_header, header = RENDER_TAG_TABLE[:]}
-		}
-		if o.to_render == .Markdown {
-			return {indent = 0 if o.compact else 1, sort_keys = o.sort_keys, header = RENDER_TAG_MARKDOWN[:]}
-		}
 		return {}
 	}
 	e, ok := engine.entry_of_spec(sp)
@@ -137,9 +134,12 @@ make_write_opts :: proc(o: ^Options, sp: engine.Spec, indent_val: i8) -> engine.
 	case .Cbor, .Msgpack: return {sort_keys = o.sort_keys}
 	case .Arrow, .Parquet: return {sort_keys = o.sort_keys}
 	case .Sheet:
-		sh_name := o.sheet_in.sheet if o.sheet_in.selector == .Sheet else ""
-		so := tape.Sheet_Options{sheet = sh_name, no_header = o.dsv_out.no_header}
-		if so.sheet != "" || so.no_header {
+		sh_name := o.out_sheet
+		if sh_name == "" && o.sheet_in.selector == .Sheet && o.sheet_in.sheet != "" && !is_pure_ascii_digits(o.sheet_in.sheet) {
+			sh_name = o.sheet_in.sheet
+		}
+		so := tape.Sheet_Options{sheet = sh_name, no_header = o.dsv_out.no_header, flags = o.sheet_out_flags}
+		if so.sheet != "" || so.no_header || so.flags != {} {
 			return {sort_keys = o.sort_keys, format = so}
 		}
 		return {sort_keys = o.sort_keys}
@@ -182,6 +182,7 @@ cli_render_opts :: proc(o: ^Options, node := tape.ROOT) -> engine.Render_Options
 	}
 }
 
+@(private)
 write_doc_render_to :: proc(sink_w: io.Writer, doc: ^tape.Document, kind: Output_Render, opts: engine.Render_Options, alloc: runtime.Allocator) -> engine.Write_Error {
 	switch kind {
 	case .Table:    return engine.write_table_to(sink_w, doc, opts, alloc)
@@ -191,6 +192,7 @@ write_doc_render_to :: proc(sink_w: io.Writer, doc: ^tape.Document, kind: Output
 	return tape.Bad_Option{"to"}
 }
 
+@(private)
 write_doc_render :: proc(doc: ^tape.Document, kind: Output_Render, opts: engine.Render_Options, alloc: runtime.Allocator) -> ([]u8, engine.Write_Error) {
 	out := make([dynamic]u8, alloc)
 	if err := write_doc_render_to(dyn_bytes_writer(&out), doc, kind, opts, alloc); err != nil {
@@ -229,6 +231,7 @@ render_config_destroy :: proc(cfg: ^Render_Config, alloc: runtime.Allocator) {
 	cfg.colors_owned = {}
 }
 
+@(private)
 where_prefix :: proc(b: ^strings.Builder, file: string, p: tape.Place) {
 	if file != "" {
 		strings.write_string(b, file)
@@ -241,6 +244,7 @@ where_prefix :: proc(b: ^strings.Builder, file: string, p: tape.Place) {
 	}
 }
 
+@(private)
 where_computed_prefix :: proc(b: ^strings.Builder, file: string, p: tape.Place, rec_index: u64, is_framed: bool) {
 	if p.ok {
 		if file != "" {
@@ -427,6 +431,7 @@ write_json_scalar :: proc(
 	return .Ok
 }
 
+@(private)
 render_value_to_emitter :: proc(
 	h: ^query.Heap,
 	v: query.Value,

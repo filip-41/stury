@@ -1,6 +1,5 @@
 package msgpack_tests
 
-import "core:fmt"
 import "core:testing"
 import "stury:host"
 import "stury:lib/core/tape"
@@ -65,15 +64,7 @@ members_are_records :: proc(t: ^testing.T) {
 @(test)
 records_refuse_options_they_cannot_take :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	lines := msgpack.records_open(testkit.hex("01"), .Lines)
-	defer tape.destroy_records(&lines)
-	out: [1]tape.Record
-	testing.expect(t, msgpack.records_validate(&lines, out[:]) == 0 && lines.err == tape.Error(tape.Bad_Option{"framing"}))
-
-	dups := msgpack.records_open(testkit.hex("01"), opts = {dups = .Refuse})
-	defer tape.destroy_records(&dups)
-	answers: [1]tape.Span_Answer
-	testing.expect(t, msgpack.records_find(&dups, {}, out[:], answers[:]) == 0 && dups.err == tape.Error(tape.Bad_Option{"dups"}))
+	testkit.binary_expect_records_refuse_bad_opts(t, {msgpack.reads(.Msgpack), msgpack.as(.Msgpack)}, testkit.hex("01"))
 }
 
 @(test)
@@ -81,61 +72,31 @@ records_answer_as_their_bytes_alone :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 	items := make([dynamic]u8, context.temp_allocator)
-	for h in PIECE_HEX[:5] {
-		append(&items, ..testkit.hex(h))
-	}
 	elements := make([dynamic]u8, context.temp_allocator)
 	members := make([dynamic]u8, context.temp_allocator)
 	append(&elements, 0x95)
 	append(&members, 0x85)
 	for h, k in PIECE_HEX[:5] {
-		append(&elements, ..testkit.hex(h))
+		b := testkit.hex(h)
+		append(&items, ..b)
+		append(&elements, ..b)
 		append(&members, 0xa1, 'a' + u8(k))
-		append(&members, ..testkit.hex(h))
+		append(&members, ..b)
 	}
-	paths := [][]tape.Step{{}, {msgpack.Index(0)}, {msgpack.Index(-1)}, {msgpack.All{}}, {msgpack.Name("a")}, {msgpack.Name("b"), msgpack.Name("d")}}
-	texts := [?]struct {
-		src:     []u8,
-		framing: tape.Framing,
-	}{{items[:], .Concatenated}, {elements[:], .Elements}, {members[:], .Members}}
-	for text in texts {
-		for spec in msgpack.Spec {
-			for opts in ([]msgpack.Options{{}, {tolerate = {.Invalid_Utf8}}, {dups = .First}}) {
-				for cuts in ([][]int{nil, {len(text.src) / 2}, {1, 2, 3}, testkit.cuts_by(len(text.src), 3), testkit.cuts_by(len(text.src), 17)}) {
-					run := testkit.Piece_Run{text.src, msgpack.reads(spec), msgpack.as(spec), opts, cuts}
-					name := fmt.tprintf("%v %v", text.framing, spec)
-					if !testkit.records_alone_agree(t, run, {framing = text.framing}, paths, name) {
-						return
-					}
-				}
-			}
-		}
-	}
+	specs := msgpack_specs()
+	testkit.binary_expect_records_alone(t, specs[:], items[:], elements[:], members[:])
 }
 
 @(test)
 records_open_through_the_reads :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	src := testkit.hex("01 02 03")
-	r, err := msgpack.reads(.Msgpack).records(msgpack.as(.Msgpack), src, .Concatenated, {}, nil, context.allocator)
-	testing.expect_value(t, err, nil)
-	defer tape.destroy_records(r)
-	out: [4]tape.Record
-	testing.expect_value(t, tape.records_validate(r, out[:]), 0)
-	testing.expect_value(t, r.index, 3)
+	testkit.binary_expect_records_open_reads(t, {msgpack.reads(.Msgpack), msgpack.as(.Msgpack)}, testkit.hex("01 02 03"), 3)
 }
 
 @(test)
 members_report_the_tolerance_their_key_takes :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	src := testkit.hex("82 a2 c328 01 a1 62 02")
-	r := msgpack.records_open(src, .Members, opts = {tolerate = {.Invalid_Utf8}})
-	defer tape.destroy_records(&r)
-	out: [2]tape.Record
-	answers: [2]tape.Span_Answer
-	testing.expect_value(t, msgpack.records_find(&r, {}, out[:], answers[:]), 2)
-	testing.expect_value(t, r.err, nil)
-	testing.expect(t, answers[0].tolerated && !answers[1].tolerated)
+	testkit.binary_expect_members_key_tolerance(t, {msgpack.reads(.Msgpack), msgpack.as(.Msgpack)}, testkit.hex("82 a2 c328 01 a1 62 02"))
 }
 
 @(test)
@@ -155,16 +116,7 @@ records_at_a_long_path_read_through_every_step :: proc(t: ^testing.T) {
 		}
 	}
 	append(&src, 0x93, 0x01, 0x02, 0x03)
-	got := testkit.read_binary_records(t, msgpack.reads(.Msgpack), msgpack.as(.Msgpack), src[:], .Elements, at = path[:])
-	testing.expectf(t, len(got.spans) == 3 && got.spans[0] == {u64(len(src)) - 3, u64(len(src)) - 2} && got.err == nil, "%v", got)
-	singles := make([]int, len(src) - 1, context.temp_allocator)
-	cuts_list := make([][]int, len(src) - 1, context.temp_allocator)
-	for cut in 1 ..< len(src) {
-		singles[cut - 1] = cut
-		cuts_list[cut - 1] = singles[cut - 1:cut]
-	}
-	run := testkit.Piece_Run{src[:], msgpack.reads(.Msgpack), msgpack.as(.Msgpack), {}, nil}
-	testkit.records_pieces_agree_cuts(t, run, cuts_list, .Elements, nil, nil, "long path", path[:])
+	testkit.binary_expect_long_path_records(t, {msgpack.reads(.Msgpack), msgpack.as(.Msgpack)}, src[:], path[:])
 }
 
 @(test)

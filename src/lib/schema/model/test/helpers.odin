@@ -198,3 +198,22 @@ expect_same_kind :: proc(t: ^testing.T, a, b: model.Error, loc := #caller_locati
 	mb, okb := b.(model.Model_Error)
 	testing.expectf(t, oka && okb && ma.kind == mb.kind, "model errors of one kind expected, got %v and %v", a, b, loc = loc)
 }
+
+// Expects `text` to fail with `.Duplicate_Key` across both `Load_Path`s, optionally also verifying single-entry sink reporting.
+expect_dup_refused :: proc(t: ^testing.T, m: ^model.Model($T), text: string, with_sink := true, loc := #caller_location) {
+	for path in Load_Path {
+		v: T
+		err := load_by(path, m, text, &v)
+		expect_kind(t, err, .Duplicate_Key, loc = loc)
+		model.error_destroy(err)
+		if with_sink {
+			sink: model.Sink
+			defer model.destroy(&sink)
+			v2: T
+			serr := load_by(path, m, text, &v2, &sink)
+			expect_kind(t, serr, .Duplicate_Key, loc = loc)
+			testing.expect_value(t, len(sink.entries), 1, loc = loc)
+			model.error_destroy(serr)
+		}
+	}
+}

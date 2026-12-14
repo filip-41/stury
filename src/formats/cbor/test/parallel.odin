@@ -7,7 +7,6 @@ import "core:mem/virtual"
 import "core:testing"
 import "stury:formats/cbor"
 import "stury:host"
-import "stury:lib/core/tape"
 import "stury:testkit"
 
 // The build of a CBOR text on the threads of a runner.
@@ -25,15 +24,11 @@ memory_budget_builds_on_the_runner :: proc(t: ^testing.T) {
 		append(&items, 0xc1, 0x1a, 0x00, 0x01, 0x02, 0x03)
 	}
 	append(&items, 0xff)
-	for opts in ([]cbor.Options{{budget = {memory = 1 << 20}}, {budget = {memory = 1 << 20}, dups = .First}, {budget = {memory = 1 << 20}, dups = .All}}) {
-		calls := 0
-		runner := testkit.counting_runner(3, &calls)
-		wide := opts
-		wide.runner = &runner
-		doc, err := cbor.build(items[:], .Cbor, wide)
-		defer cbor.destroy(&doc)
-		testing.expectf(t, err == nil && calls > 0, "%v: %v, %d runner calls", opts.dups, err, calls)
-	}
+	testkit.parallel_expect_memory_budget_dispatches(t, cbor.reads(.Cbor), cbor.as(.Cbor), items[:], {
+		{budget = {memory = 1 << 20}},
+		{budget = {memory = 1 << 20}, dups = .First},
+		{budget = {memory = 1 << 20}, dups = .All},
+	})
 }
 
 // A text cut at every byte, with floats and simple values at the cuts, builds on many threads as on one: a chunk that
@@ -92,30 +87,12 @@ builds_on_threads_agree :: proc(t: ^testing.T) {
 			append(&texts, src, testkit.mutate(src))
 		}
 	}
-	for text in texts {
-		for spec in cbor.Spec {
-			for opts in THREAD_OPTIONS {
-				want, werr := cbor.build(text, spec, opts)
-				defer cbor.destroy(&want)
-				for threads in THREADS {
-					r := testkit.serial_runner(threads)
-					if !testkit.threads_agree_against(t, cbor.reads(spec), cbor.as(spec), text, opts, &r, want, werr, "text") {
-						return
-					}
-				}
-			}
-			for opts in MEMORY_OPTIONS {
-				free := opts
-				free.budget.memory = 0
-				want, werr := cbor.build(text, spec, free)
-				defer cbor.destroy(&want)
-				for threads in THREADS {
-					r := testkit.serial_runner(threads)
-					if !testkit.threads_fit_against(t, cbor.reads(spec), cbor.as(spec), text, opts, &r, want, werr, "memory") {
-						return
-					}
-				}
-			}
+	threads := THREADS
+	topts := THREAD_OPTIONS
+	mopts := MEMORY_OPTIONS
+	for spec in cbor.Spec {
+		if !testkit.parallel_contract_suite(t, {cbor.reads(spec), cbor.as(spec), texts[:], threads[:], topts[:], mopts[:]}) {
+			return
 		}
 	}
 }
@@ -141,13 +118,8 @@ builds_on_long_texts_agree :: proc(t: ^testing.T) {
 	}
 	for text in texts {
 		for spec in cbor.Spec {
-			want, werr := cbor.build(text, spec)
-			defer cbor.destroy(&want)
-			for threads in ([]int{2, 3, 5}) {
-				r := testkit.serial_runner(threads)
-				if !testkit.threads_agree_against(t, cbor.reads(spec), cbor.as(spec), text, {}, &r, want, werr, "long text") {
-					return
-				}
+			if ok, _, _ := testkit.parallel_threads_matrix(t, cbor.reads(spec), cbor.as(spec), text, {}, {2, 3, 5}, "long text"); !ok {
+				return
 			}
 		}
 	}
@@ -173,18 +145,8 @@ builds_on_a_runner_do_not_fall_back :: proc(t: ^testing.T) {
 		}
 	}
 	for text, k in texts {
-		bytes_of :: proc(text: []u8, spec: cbor.Spec, runner: ^tape.Runner) -> u64 {
-			track: mem.Tracking_Allocator
-			mem.tracking_allocator_init(&track, context.allocator)
-			defer mem.tracking_allocator_destroy(&track)
-			doc, err := cbor.build(text, spec, {runner = runner}, mem.tracking_allocator(&track))
-			cbor.destroy(&doc)
-			return u64(track.total_memory_allocated) if err == nil else 0
-		}
-		r := testkit.serial_runner(3)
 		spec := cbor.Spec.Cbor if k < 5 else .Length_First if k == 7 else .Deterministic
-		one, many := bytes_of(text, spec, nil), bytes_of(text, spec, &r)
-		testing.expectf(t, one > 0 && many > 0 && many * 10 < one * 15, "text %d: %d bytes on one thread, %d on a runner", k, one, many)
+		testkit.parallel_expect_no_fallback_alloc(t, cbor.reads(spec), cbor.as(spec), text)
 	}
 }
 

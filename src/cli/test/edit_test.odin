@@ -570,18 +570,17 @@ edit_csv_tsv_raw_slurp_and_seq :: proc(t: ^testing.T) {
 	testing.expect_value(t, rt.code, 0)
 	testing.expect_value(t, rt.stdout, "a\tb\nabc\t2\nabc\t4\n")
 
-	// Raw-input `-R` edit (line-by-line, multi-output, and slurped).
-	rr1 := invoke_str({"-R", "edit", `select(. != "y")`}, "x\ny\nz\n"); defer run_out_destroy(&rr1)
-	testing.expect_value(t, rr1.code, 0)
-	testing.expect_value(t, rr1.stdout, "x\nz\n")
-
-	rr2 := invoke_str({"-R", "edit", `ascii_upcase, "more"`}, "x\ny\n"); defer run_out_destroy(&rr2)
-	testing.expect_value(t, rr2.code, 0)
-	testing.expect_value(t, rr2.stdout, "X\nmore\nY\nmore\n")
-
-	rrs := invoke_str({"-R", "-s", "edit", "ascii_upcase"}, "x\ny\n"); defer run_out_destroy(&rrs)
-	testing.expect_value(t, rrs.code, 0)
-	testing.expect_value(t, rrs.stdout, "X\nY\n")
+	// Raw-input `-R` edit (line-by-line, multi-output with/without trailing newline, slurped, and `--diff`).
+	expect_cli(t, {"-R", "edit", `select(. != "y")`}, stdin_text = "x\ny\nz\n", want_stdout = "x\nz\n")
+	expect_cli(t, {"-R", "edit", `ascii_upcase, "more"`}, stdin_text = "x\ny\n", want_stdout = "X\nmore\nY\nmore\n")
+	expect_cli(t, {"edit", "-R", `., (. + "2")`}, stdin_text = "last", want_stdout = "last\nlast2")
+	expect_cli(t, {"-R", "-s", "edit", "ascii_upcase"}, stdin_text = "x\ny\n", want_stdout = "X\nY\n")
+	{
+		rd := invoke_str({"edit", "-R", "--diff", `. + "!"`}, "hello\n"); defer run_out_destroy(&rd)
+		testing.expect_value(t, rd.code, 0)
+		testing.expect_value(t, rd.stderr, "")
+		testing.expect(t, strings.contains(rd.stdout, "-hello") && strings.contains(rd.stdout, "+hello!"), rd.stdout)
+	}
 
 	// NDJSON `-s` edit and non-array refusal.
 	rnds := invoke_str({"--from", "ndjson", "-s", "edit", "reverse"}, "{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n"); defer run_out_destroy(&rnds)
@@ -1106,16 +1105,6 @@ edit_yaml_edit_anchors_mode :: proc(t: ^testing.T) {
 	defer run_out_destroy(&rbad)
 	testing.expect_value(t, rbad.code, 2)
 	testing.expect(t, strings.contains(rbad.stderr, "--edit-anchors only applies to edit"), rbad.stderr)
-
-	rh := invoke({"help", "edit"})
-	defer run_out_destroy(&rh)
-	testing.expect_value(t, rh.code, 0)
-	testing.expect(t, strings.contains(rh.stdout, "--edit-anchors"), rh.stdout)
-
-	rc := invoke({"completions", "bash"})
-	defer run_out_destroy(&rc)
-	testing.expect_value(t, rc.code, 0)
-	testing.expect(t, strings.contains(rc.stdout, "--edit-anchors"), rc.stdout)
 }
 
 @(test)
@@ -1277,9 +1266,6 @@ edit_multidoc_safety_edit_docs_and_diff :: proc(t: ^testing.T) {
 			rb := invoke(bad); defer run_out_destroy(&rb)
 			testing.expectf(t, rb.code == 2, "expected exit 2 for %v, got %d (%s)", bad, rb.code, rb.stderr)
 		}
-		rh := invoke({"help", "edit"}); defer run_out_destroy(&rh)
-		testing.expect_value(t, rh.code, 0)
-		testing.expect(t, strings.contains(rh.stdout, "--edit-docs"), rh.stdout)
 	}
 }
 
@@ -1495,95 +1481,62 @@ edit_docindex_fileindex_filename_and_markdown_frontmatter :: proc(t: ^testing.T)
 edit_comment_fact_parity_across_formats :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// 1. YAML: `.@comment`, `.@head_comment`, `.@inline_comment` set, replace, delete (`= null`), and read.
-	{
-		src := "# keep top\na: 1 # keep a\nb: 2\n"
-		r1 := invoke_str({"--from", "yaml", "edit", `.b.@head_comment = "about b" | .b.@inline_comment = "inline b"`}, src)
-		defer run_out_destroy(&r1)
-		testing.expect_value(t, r1.code, 0)
-		testing.expect_value(t, r1.stdout, "# keep top\na: 1 # keep a\n# about b\nb: 2 # inline b\n")
-
-		r2 := invoke_str({"--from", "yaml", "edit", `.b.@comment = null | .b.@inline_comment = null`}, r1.stdout)
-		defer run_out_destroy(&r2)
-		testing.expect_value(t, r2.code, 0)
-		testing.expect_value(t, r2.stdout, src)
+	Comment_Case :: struct {
+		from, src, set_expr, after_set, del_expr: string,
+	}
+	for tc in ([?]Comment_Case{
+		{
+			"yaml",
+			"# keep top\na: 1 # keep a\nb: 2\n",
+			`.b.@head_comment = "about b" | .b.@inline_comment = "inline b"`,
+			"# keep top\na: 1 # keep a\n# about b\nb: 2 # inline b\n",
+			`.b.@comment = null | .b.@inline_comment = null`,
+		},
+		{
+			"toml",
+			"# keep top\na = 1\n[srv]\nport = 8080\n",
+			`.srv.port.@head_comment = "listen" | .srv.port.@inline_comment = "tcp"`,
+			"# keep top\na = 1\n[srv]\n# listen\nport = 8080 # tcp\n",
+			`.srv.port.@head_comment = null | .srv.port.@inline_comment = null`,
+		},
+		{
+			"jsonc",
+			"{\n  \"a\": 1,\n  \"b\": 2\n}\n",
+			`.a.@head_comment = "note a" | .b.@inline_comment = "note b"`,
+			"{\n  // note a\n  \"a\": 1,\n  \"b\": 2 // note b\n}\n",
+			`.a.@head_comment = null | .b.@inline_comment = null`,
+		},
+		{
+			"ini",
+			"; keep header\n[sec]\na : 1\nb = 2\n",
+			`.sec.b.@head_comment = "about b" | .sec.b.@inline_comment = "inl b"`,
+			"; keep header\n[sec]\na : 1\n# about b\nb = 2 # inl b\n",
+			`.sec.b.@head_comment = null | .sec.b.@inline_comment = null`,
+		},
+		{
+			"hcl",
+			"a = 1\nresource \"aws_s3_bucket\" \"b\" {\n  bucket = \"demo\"\n}\n",
+			`.a.@head_comment = "top a" | .a.@inline_comment = "inl a"`,
+			"# top a\na = 1 # inl a\nresource \"aws_s3_bucket\" \"b\" {\n  bucket = \"demo\"\n}\n",
+			`.a.@comment = null | .a.@inline_comment = null`,
+		},
+		{
+			"dotenv",
+			"# keep header\nexport FOO='bar'\nBAZ=qux\n",
+			`.BAZ.@head_comment = "about baz" | .BAZ.@inline_comment = "inl baz"`,
+			"# keep header\nexport FOO='bar'\n# about baz\nBAZ=qux # inl baz\n",
+			`.BAZ.@head_comment = null | .BAZ.@inline_comment = null`,
+		},
+	}) {
+		expect_cli(t, {"--from", tc.from, "edit", tc.set_expr}, stdin_text = tc.src, want_stdout = tc.after_set)
+		expect_cli(t, {"--from", tc.from, "edit", tc.del_expr}, stdin_text = tc.after_set, want_stdout = tc.src)
 	}
 
-	// 2. TOML: head + inline comment set and delete.
-	{
-		src := "# keep top\na = 1\n[srv]\nport = 8080\n"
-		r1 := invoke_str({"--from", "toml", "edit", `.srv.port.@head_comment = "listen" | .srv.port.@inline_comment = "tcp"`}, src)
-		defer run_out_destroy(&r1)
-		testing.expect_value(t, r1.code, 0)
-		testing.expect_value(t, r1.stdout, "# keep top\na = 1\n[srv]\n# listen\nport = 8080 # tcp\n")
-
-		r2 := invoke_str({"--from", "toml", "edit", `.srv.port.@head_comment = null | .srv.port.@inline_comment = null`}, r1.stdout)
-		defer run_out_destroy(&r2)
-		testing.expect_value(t, r2.code, 0)
-		testing.expect_value(t, r2.stdout, src)
-	}
-
-	// 3. JSONC & JSON5: head + inline comment set and delete.
-	{
-		src := "{\n  \"a\": 1,\n  \"b\": 2\n}\n"
-		r1 := invoke_str({"--from", "jsonc", "edit", `.a.@head_comment = "note a" | .b.@inline_comment = "note b"`}, src)
-		defer run_out_destroy(&r1)
-		testing.expect_value(t, r1.code, 0)
-		testing.expect_value(t, r1.stdout, "{\n  // note a\n  \"a\": 1,\n  \"b\": 2 // note b\n}\n")
-
-		r2 := invoke_str({"--from", "jsonc", "edit", `.a.@head_comment = null | .b.@inline_comment = null`}, r1.stdout)
-		defer run_out_destroy(&r2)
-		testing.expect_value(t, r2.code, 0)
-		testing.expect_value(t, r2.stdout, src)
-
-		j5 := "{\n  a: 'keep',\n  b: 2,\n}\n"
-		r5 := invoke_str({"--from", "json5", "edit", `.b.@head_comment = "j5 head" | .b.@inline_comment = "j5 inl"`}, j5)
-		defer run_out_destroy(&r5)
-		testing.expect_value(t, r5.code, 0)
-		testing.expect(t, strings.contains(r5.stdout, "a: 'keep',") && strings.contains(r5.stdout, "// j5 head") && strings.contains(r5.stdout, "// j5 inl"), r5.stdout)
-	}
-
-	// 4. INI: lossless comment set, replace, and delete preserving `;` comments and `:` separators.
-	{
-		src := "; keep header\n[sec]\na : 1\nb = 2\n"
-		r1 := invoke_str({"--from", "ini", "edit", `.sec.b.@head_comment = "about b" | .sec.b.@inline_comment = "inl b"`}, src)
-		defer run_out_destroy(&r1)
-		testing.expect_value(t, r1.code, 0)
-		testing.expect_value(t, r1.stdout, "; keep header\n[sec]\na : 1\n# about b\nb = 2 # inl b\n")
-
-		r2 := invoke_str({"--from", "ini", "edit", `.sec.b.@head_comment = null | .sec.b.@inline_comment = null`}, r1.stdout)
-		defer run_out_destroy(&r2)
-		testing.expect_value(t, r2.code, 0)
-		testing.expect_value(t, r2.stdout, src)
-	}
-
-	// 5. HCL: lossless comment set, replace, and delete preserving indentation and surrounding blocks.
-	{
-		src := "a = 1\nresource \"aws_s3_bucket\" \"b\" {\n  bucket = \"demo\"\n}\n"
-		r1 := invoke_str({"--from", "hcl", "edit", `.a.@head_comment = "top a" | .a.@inline_comment = "inl a"`}, src)
-		defer run_out_destroy(&r1)
-		testing.expect_value(t, r1.code, 0)
-		testing.expect_value(t, r1.stdout, "# top a\na = 1 # inl a\nresource \"aws_s3_bucket\" \"b\" {\n  bucket = \"demo\"\n}\n")
-
-		r2 := invoke_str({"--from", "hcl", "edit", `.a.@comment = null | .a.@inline_comment = null`}, r1.stdout)
-		defer run_out_destroy(&r2)
-		testing.expect_value(t, r2.code, 0)
-		testing.expect_value(t, r2.stdout, src)
-	}
-
-	// 6. dotenv: lossless comment set, replace, and delete preserving `export ` and quotes.
-	{
-		src := "# keep header\nexport FOO='bar'\nBAZ=qux\n"
-		r1 := invoke_str({"--from", "dotenv", "edit", `.BAZ.@head_comment = "about baz" | .BAZ.@inline_comment = "inl baz"`}, src)
-		defer run_out_destroy(&r1)
-		testing.expect_value(t, r1.code, 0)
-		testing.expect_value(t, r1.stdout, "# keep header\nexport FOO='bar'\n# about baz\nBAZ=qux # inl baz\n")
-
-		r2 := invoke_str({"--from", "dotenv", "edit", `.BAZ.@head_comment = null | .BAZ.@inline_comment = null`}, r1.stdout)
-		defer run_out_destroy(&r2)
-		testing.expect_value(t, r2.code, 0)
-		testing.expect_value(t, r2.stdout, src)
-	}
+	// JSON5 preserves unquoted keys, single quotes, and trailing commas on comment edits.
+	r5 := invoke_str({"--from", "json5", "edit", `.b.@head_comment = "j5 head" | .b.@inline_comment = "j5 inl"`}, "{\n  a: 'keep',\n  b: 2,\n}\n")
+	defer run_out_destroy(&r5)
+	testing.expect_value(t, r5.code, 0)
+	testing.expect(t, strings.contains(r5.stdout, "a: 'keep',") && strings.contains(r5.stdout, "// j5 head") && strings.contains(r5.stdout, "// j5 inl"), r5.stdout)
 }
 
 @(test)

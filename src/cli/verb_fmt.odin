@@ -13,10 +13,13 @@ import "stury:lib/schema/schema"
 
 // Formatting and format conversion (`stury fmt`).
 
+@(private)
 FMT_AMPLIFY_FACTOR :: u64(100)
+@(private)
 FMT_AMPLIFY_FLOOR  :: u64(64 * 1024 * 1024)
 
 // Same-format YAML `fmt` must not silently drop these; refuse instead.
+@(private)
 FMT_YAML_DATA_FACTS :: tape.Facts{
 	.Comment,
 	.Comment_Inline,
@@ -188,7 +191,7 @@ maybe_write_dropped_facts :: proc(o: ^Options, ci_rep: ^CI_Report, stderr_w: io.
 		eff -= xl_subset
 		if eff == {} { return }
 	}
-	if o.diff_facts {
+	if o.facts {
 		write_dropped_facts_note(stderr_w, disp, eff)
 	} else if !o.raw && !o.join && !o.raw0 && .Attribute in eff {
 		write_dropped_facts_note(stderr_w, disp, {.Attribute})
@@ -216,6 +219,7 @@ format_dropped_facts_labels :: proc(dropped: tape.Facts, buf: []u8) -> string {
 		{{.Content}, "content"},
 		{{.Formula}, "formulas"},
 		{{.Merge}, "merges"},
+		{{.Link}, "links"},
 		{{.Style}, "styles"},
 		{{.Hidden}, "hidden state"},
 		{{.Absent}, "missing fields"},
@@ -1046,6 +1050,7 @@ fmt_one_file :: proc(
 	stream_direct := !o.check && !o.in_place && !o.diff_preview
 	is_xml_root := o.to_render == .None && to_e.family == .Xml && o.xml_root != ""
 	if !o.has_range && p == "-" && stdin_override == nil && stream_direct && e.id == .Json &&
+	   !(o.schema_table != "" && o.schema_file == "") &&
 	   o.to_render == .None && !to_e.tabular && .Columnar_Buffered_Write not_in to_e.caps && !is_xml_root {
 		is_pipe := !stdin_is_regular(alloc)
 		if fr == .Lines || fr == .Seq || (fr == .Single && is_pipe) {
@@ -1060,15 +1065,6 @@ fmt_one_file :: proc(
 		report_fmt_safety_refusal(ci_rep, stderr_w, disp, "markdown", "Markdown is output-only; use `stury edit` for frontmatter")
 		return EXIT_RUNTIME, false, false
 	}
-	if o.in_place {
-		base_p, _ := engine.strip_compression_suffix(p)
-		is_xlsm := (len(base_p) >= 5 && strings.equal_fold(base_p[len(base_p) - 5:], ".xlsm")) ||
-		           (e.id == .Xlsx && bytes.contains(src, transmute([]u8)string("xl/vbaProject.bin")))
-		if is_xlsm {
-			report_fmt_safety_refusal(ci_rep, stderr_w, disp, "xlsm", "in-place fmt on macro-enabled .xlsm would strip VBA macros (vbaProject.bin); use `stury edit` or write to a new .xlsx without -i")
-			return EXIT_RUNTIME, false, false
-		}
-	}
 	if !explicit_spec {
 		probed: bool
 		sp, fr, probed = resolve_input_spec(o, p, src, alloc)
@@ -1081,31 +1077,62 @@ fmt_one_file :: proc(
 			preserve_yaml_merge = apply_yaml_merge_preserve(o, &sp, &to_sp, &e, &to_e)
 		}
 	}
-	if out_is_yaml != nil {
-		out_is_yaml^ = to_e.family == .Yaml && o.to_render == .None
+	if o.in_place && e.family == .Sheet {
+		base_p, _ := engine.strip_compression_suffix(p)
+		has_vba, has_extras := engine.sheet_lossy_extras(src, sp, alloc)
+		if (len(base_p) >= 5 && strings.equal_fold(base_p[len(base_p) - 5:], ".xlsm")) || has_vba {
+			report_fmt_safety_refusal(ci_rep, stderr_w, disp, "xlsm", "in-place fmt on macro-enabled .xlsm would strip VBA macros (vbaProject.bin); use `stury edit` or write to a new .xlsx without -i")
+			return EXIT_RUNTIME, false, false
+		}
+		if to_e.family == .Sheet && o.to_render == .None && has_extras {
+			report_fmt_safety_refusal(ci_rep, stderr_w, disp, "sheet_extras", "in-place fmt on this spreadsheet would strip workbook extras (tables, charts, drawings, pivots, media, links, or macros); use `stury edit -i` or write to a new file with `-o`")
+			return EXIT_RUNTIME, false, false
+		}
 	}
-	ro := read_opts_of(o, sp, runner, xml_transcoded = v.transcoded)
+	eff_o := o^
+	if o.schema_table != "" && o.schema_file == "" && sc == nil {
+		if e.family == .Sheet {
+			if eff_o.sheet_in.sheet != "" && eff_o.sheet_in.selector != .Table {
+				fmt.wprintln(stderr_w, "stury: --table cannot be combined with --sheet, --range, or --defined-name")
+				return EXIT_USAGE, false, false
+			}
+			if eff_o.sheet_in.all_sheets {
+				fmt.wprintln(stderr_w, "stury: --table and --all-sheets are mutually exclusive")
+				return EXIT_USAGE, false, false
+			}
+			eff_o.sheet_in.sheet = o.schema_table
+			eff_o.sheet_in.selector = .Table
+			eff_o.schema_table = ""
+		} else {
+			fmt.wprintln(stderr_w, "stury: --table requires --schema <file> with a SQL DDL schema")
+			return EXIT_USAGE, false, false
+		}
+	}
+	if out_is_yaml != nil {
+		out_is_yaml^ = to_e.family == .Yaml && eff_o.to_render == .None
+	}
+	ro := read_opts_of(&eff_o, sp, runner, xml_transcoded = v.transcoded)
 
 	// Same-format YAML `fmt` refuses a rewrite that would drop document data. Comment-only files are
 	// rejected upfront; key facts and dropped data facts are checked on the built document(s) while
 	// output is buffered, so YAML is never parsed twice and nothing lossy reaches the sink.
-	guard_yaml_fmt := e.family == .Yaml && to_e.family == .Yaml && o.to_render == .None
+	guard_yaml_fmt := e.family == .Yaml && to_e.family == .Yaml && eff_o.to_render == .None
 	if guard_yaml_fmt && yaml_comment_only(src) {
 		report_fmt_safety_refusal(ci_rep, stderr_w, disp, "yaml_comment_only", "YAML input contains only comments; refusing to erase it")
 		return EXIT_RUNTIME, false, false
 	}
 
 	dalloc := diff_alloc if diff_alloc.procedure != nil else alloc
-	want_compact_default := !o.indent_set && (o.to_framing == .Lines || (!o.has_to && fr == .Lines))
-	wopts := make_write_opts(o, to_sp, 0 if want_compact_default else o.indent)
+	want_compact_default := !eff_o.indent_set && (eff_o.to_framing == .Lines || (!eff_o.has_to && fr == .Lines))
+	wopts := make_write_opts(&eff_o, to_sp, 0 if want_compact_default else eff_o.indent)
 	if preserve_yaml_merge {
 		ro.format = tape.Yaml_Options{dialect = .Yaml_1_1, no_merge = true}
 		wopts.format = tape.Yaml_Options{dialect = .Yaml_1_1, no_merge = true}
 	}
-	if e.family == .Sheet && to_e.family == .Sheet && o.sheet_in.sheet == "" && !o.sheet_in.all_sheets {
+	if e.family == .Sheet && to_e.family == .Sheet && eff_o.sheet_in.sheet == "" && !eff_o.sheet_in.all_sheets && eff_o.out_sheet == "" {
 		fr = .Single
-		so := o.sheet_in
-		so.no_header = o.dsv_in.no_header
+		so := eff_o.sheet_in
+		so.no_header = eff_o.dsv_in.no_header
 		so.all_sheets = true
 		ro.format = so
 	}
@@ -1341,10 +1368,10 @@ fmt_one_file :: proc(
 				if werr == nil { docs_written^ += 1 }
 			} else if len(docs) == 1 {
 				wdr = doc_fact_kinds(&docs[0])
-				wtxt, werr = write_doc_render(&docs[0], o.to_render, {sort_keys = o.sort_keys, compact = o.compact, no_header = o.dsv_out.no_header}, alloc)
+				wtxt, werr = write_doc_render(&docs[0], o.to_render, cli_render_opts(o), alloc)
 			} else {
 				for &d in docs { wdr += doc_fact_kinds(&d) }
-				ropts := engine.Render_Options{sort_keys = o.sort_keys, compact = o.compact, no_header = o.dsv_out.no_header}
+				ropts := cli_render_opts(o)
 				if o.to_render == .Table {
 					wtxt, werr = engine.write_table_docs(docs[:], ropts, alloc)
 				} else {
@@ -1445,6 +1472,10 @@ fmt_one_file :: proc(
 	}
 	if guard_yaml_fmt && dropped & FMT_YAML_DATA_FACTS != {} {
 		report_fmt_safety_refusal(ci_rep, stderr_w, disp, "yaml_data_facts", "YAML formatting would drop comments, tags, anchors, or aliases; refusing (use `edit` or an explicit conversion to drop them)")
+		return EXIT_RUNTIME, false, false
+	}
+	if o.in_place && e.family == .Sheet && to_e.family == .Sheet && o.to_render == .None && (dropped & {.Formula, .Merge, .Style, .Hidden} != {}) {
+		report_fmt_safety_refusal(ci_rep, stderr_w, disp, "sheet_lossy", "in-place fmt on this spreadsheet would drop styles, merges, hidden content, or formulas; use `stury edit -i` or write to a new file with `-o`")
 		return EXIT_RUNTIME, false, false
 	}
 	after_bytes := osink.total_written if stream_direct else u64(bytes.buffer_length(&buf))

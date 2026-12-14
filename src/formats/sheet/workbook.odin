@@ -105,6 +105,22 @@ Parsed_Merge :: struct {
 }
 
 @(private)
+Parsed_Link :: struct {
+	row_num: u32,
+	col:     u32, // 0-based physical OOXML column index
+	text_lo: u32,
+	text_n:  u32,
+}
+
+@(private)
+Raw_Hyperlink :: struct {
+	row_lo, row_hi: u32,
+	col_lo, col_hi: u32,
+	rel_lo, rel_n:  u32,
+	loc_lo, loc_n:  u32,
+}
+
+@(private)
 Parsed_Sheet :: struct {
 	name_lo:                u32,
 	name_n:                 u32,
@@ -113,6 +129,8 @@ Parsed_Sheet :: struct {
 	table_target_lo:        u32,
 	table_target_n:         u32,
 	table_totals_row_count: int,
+	table_no_header_row:    bool, // Excel Table with `headerRowCount="0"` (use `table_columns` as virtual headers)
+	table_columns:          [dynamic]Cell_Span,
 	col_offset:             u32, // 0-based physical OOXML column offset (from --table / --range)
 	col_limit:              u32, // 0 = unbounded, else max logical columns in slice
 	row_lo_bound:           u32, // 0 = unbounded, else 1-based physical row floor
@@ -124,6 +142,8 @@ Parsed_Sheet :: struct {
 	formulas:               [dynamic]Parsed_Formula,
 	comments:               [dynamic]Parsed_Comment,
 	merges:                 [dynamic]Parsed_Merge,
+	links:                  [dynamic]Parsed_Link,
+	raw_hyperlinks:         [dynamic]Raw_Hyperlink,
 	max_cols:               int,
 	state:                  Sheet_State,
 	has_hidden_rows:        bool,
@@ -158,11 +178,14 @@ workbook_init :: proc(wb: ^Parsed_Workbook, allocator: runtime.Allocator) {
 parsed_sheet_destroy :: proc(s: ^Parsed_Sheet) {
 	delete(s.rows)
 	delete(s.cells)
+	delete(s.table_columns)
 	delete(s.hidden_cols)
 	delete(s.col_map)
 	delete(s.formulas)
 	delete(s.comments)
 	delete(s.merges)
+	delete(s.links)
+	delete(s.raw_hyperlinks)
 	s^ = {}
 }
 
@@ -216,7 +239,6 @@ wb_str :: #force_inline proc "contextless" (wb: ^Parsed_Workbook, lo, n: u32) ->
 }
 
 // Encodes 0-based column index to Excel column letters (0 -> "A", 25 -> "Z", 26 -> "AA").
-@(private)
 col_index_to_letters :: proc "contextless" (col: int, buf: []u8) -> string {
 	tmp: [8]u8
 	k := 0
@@ -628,6 +650,17 @@ flush_pending_blank_runs :: proc(
 }
 
 // Formats a header cell to text. Requires `len(scratch) >= 40`.
+@(private)
+sheet_virtual_header_text :: proc "contextless" (wb: ^Parsed_Workbook, ps: ^Parsed_Sheet, col: int, scratch: []u8) -> string {
+	if col >= 0 && col < len(ps.table_columns) {
+		sp := ps.table_columns[col]
+		if sp.n > 0 {
+			return wb_str(wb, sp.lo, sp.n)
+		}
+	}
+	return col_index_to_letters(col, scratch)
+}
+
 @(private)
 cell_header_text :: proc "contextless" (wb: ^Parsed_Workbook, cell: Cell, col: int, scratch: []u8) -> string {
 	switch cell.kind {

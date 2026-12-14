@@ -18,35 +18,19 @@ import "stury:formats/yaml"
 stury_facade_sql_and_default_embed_registry :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	Collect :: struct {
-		rows: [dynamic]string,
-	}
-	emit_cb :: proc(ctx: rawptr, out_json: []u8) -> bool {
-		c := (^Collect)(ctx)
-		append(&c.rows, strings.clone(string(out_json)))
-		return true
-	}
-
 	// 1. `stury.sql_compile` + `stury.sql_eval` with default `embed_registry()` (`FROM ~jq` + `ARRAY(~jsonpath)`).
 	{
 		sp, serr := stury.sql_compile(`SELECT id, ARRAY(~jsonpath('$.tags[*]', o)) AS tags FROM ~jq('.orders[]') AS o ORDER BY id`)
 		testing.expect_value(t, serr.kind, stury.Sql_Compile_Error{}.kind)
 		defer stury.sql_destroy(sp)
 
-		col: Collect
-		defer {
-			for s in col.rows { delete(s) }
-			delete(col.rows)
-		}
+		col: Test_Collect
+		defer test_collect_destroy(&col)
 		src := `{"orders":[{"id":2,"tags":["b"]},{"id":1,"tags":["a","x"]}]}`
-		sres := stury.sql_eval(sp, transmute([]u8)src, json.Spec.Json, emit_cb, &col)
+		sres := stury.sql_eval(sp, transmute([]u8)src, json.Spec.Json, test_emit, &col)
 		defer stury.sql_eval_result_destroy(&sres)
 		testing.expect_value(t, sres.err, stury.Query_Error.None)
-		testing.expect_value(t, len(col.rows), 2)
-		if len(col.rows) == 2 {
-			testing.expect_value(t, col.rows[0], `{"id":1,"tags":["a","x"]}`)
-			testing.expect_value(t, col.rows[1], `{"id":2,"tags":["b"]}`)
-		}
+		assert_items_equal(t, col.items[:], {`{"id":1,"tags":["a","x"]}`, `{"id":2,"tags":["b"]}`})
 	}
 
 	// 2. `stury.sql_eval` with `FROM ~css` over HTML and `Aux_Source` CSV join!
@@ -55,20 +39,13 @@ stury_facade_sql_and_default_embed_registry :: proc(t: ^testing.T) {
 		testing.expect_value(t, serr.kind, stury.Sql_Compile_Error{}.kind)
 		defer stury.sql_destroy(sp)
 
-		col: Collect
-		defer {
-			for s in col.rows { delete(s) }
-			delete(col.rows)
-		}
+		col: Test_Collect
+		defer test_collect_destroy(&col)
 		src := `<html><body><table><tr><td>b</td><td>2</td></tr><tr><td>a</td><td>1</td></tr></table></body></html>`
-		sres := stury.sql_eval(sp, transmute([]u8)src, html.Spec.Html, emit_cb, &col)
+		sres := stury.sql_eval(sp, transmute([]u8)src, html.Spec.Html, test_emit, &col)
 		defer stury.sql_eval_result_destroy(&sres)
 		testing.expect_value(t, sres.err, stury.Query_Error.None)
-		testing.expect_value(t, len(col.rows), 2)
-		if len(col.rows) == 2 {
-			testing.expect_value(t, col.rows[0], `{"k":"a","v":"1"}`)
-			testing.expect_value(t, col.rows[1], `{"k":"b","v":"2"}`)
-		}
+		assert_items_equal(t, col.items[:], {`{"k":"a","v":"1"}`, `{"k":"b","v":"2"}`})
 	}
 
 	// 3. `stury.jq_compile` + `stury.jq_run` automatically wires `embed_registry()` for `~sql(...)`!
@@ -77,20 +54,13 @@ stury_facade_sql_and_default_embed_registry :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(errs), 0)
 		defer stury.jq_destroy(jp)
 
-		col: Collect
-		defer {
-			for s in col.rows { delete(s) }
-			delete(col.rows)
-		}
+		col: Test_Collect
+		defer test_collect_destroy(&col)
 		src := `[{"dept":"b","v":2},{"dept":"a","v":10},{"dept":"b","v":3}]`
-		jres := stury.jq_run(jp, transmute([]u8)src, json.Spec.Json, emit_cb, &col)
+		jres := stury.jq_run(jp, transmute([]u8)src, json.Spec.Json, test_emit, &col)
 		defer stury.jq_run_result_destroy(&jres)
 		testing.expect_value(t, jres.err, stury.Query_Error.None)
-		testing.expect_value(t, len(col.rows), 2)
-		if len(col.rows) == 2 {
-			testing.expect_value(t, col.rows[0], `{"dept":"a","s":10}`)
-			testing.expect_value(t, col.rows[1], `{"dept":"b","s":5}`)
-		}
+		assert_items_equal(t, col.items[:], {`{"dept":"a","s":10}`, `{"dept":"b","s":5}`})
 	}
 
 	// 4. `stury.sql_eval` with CSV `--infer` + `stury.check_sql_filter_description` against SQL DDL!
@@ -99,22 +69,16 @@ stury_facade_sql_and_default_embed_registry :: proc(t: ^testing.T) {
 		testing.expect_value(t, serr.kind, stury.Sql_Compile_Error{}.kind)
 		defer stury.sql_destroy(sp)
 
-		col: Collect
-		defer {
-			for s in col.rows { delete(s) }
-			delete(col.rows)
-		}
+		col: Test_Collect
+		defer test_collect_destroy(&col)
 		csv_src := "name,score\nbob,70\nada,95\n"
-		sres := stury.sql_eval(sp, transmute([]u8)csv_src, dsv.Spec.Csv, emit_cb, &col, {
+		sres := stury.sql_eval(sp, transmute([]u8)csv_src, dsv.Spec.Csv, test_emit, &col, {
 			read    = {format = tape.Dsv_Options{infer = true}},
 			framing = .Lines,
 		})
 		defer stury.sql_eval_result_destroy(&sres)
 		testing.expect_value(t, sres.err, stury.Query_Error.None)
-		testing.expect_value(t, len(col.rows), 1)
-		if len(col.rows) == 1 {
-			testing.expect_value(t, col.rows[0], `{"name":"ada"}`)
-		}
+		assert_items_equal(t, col.items[:], {`{"name":"ada"}`})
 
 		ddl_sc, ddl_err := stury.schema_compile_ddl(transmute([]u8)string(`CREATE TABLE t (name TEXT, score INTEGER);`))
 		testing.expect(t, ddl_err.kind == .None)
@@ -130,53 +94,30 @@ stury_facade_sql_and_default_embed_registry :: proc(t: ^testing.T) {
 		sp_nd, serr1 := stury.sql_compile(`SELECT * FROM _ ORDER BY id`)
 		testing.expect_value(t, serr1.kind, stury.Sql_Compile_Error{}.kind)
 		defer stury.sql_destroy(sp_nd)
-		col1: Collect
-		defer {
-			for s in col1.rows { delete(s) }
-			delete(col1.rows)
-		}
+		col1: Test_Collect
+		defer test_collect_destroy(&col1)
 		nd := "{\"id\":2,\"meta\":{\"k\":\"two-long-value\"}}\n{\"id\":1,\"meta\":{\"k\":\"one-long-value\"}}\n"
-		res1 := stury.sql_eval(sp_nd, transmute([]u8)nd, json.Spec.Json, emit_cb, &col1, {framing = .Lines})
+		res1 := stury.sql_eval(sp_nd, transmute([]u8)nd, json.Spec.Json, test_emit, &col1, {framing = .Lines})
 		defer stury.sql_eval_result_destroy(&res1)
 		testing.expect_value(t, res1.err, stury.Query_Error.None)
-		testing.expect_value(t, len(col1.rows), 2)
-		if len(col1.rows) == 2 {
-			testing.expect_value(t, col1.rows[0], `{"id":1,"meta":{"k":"one-long-value"}}`)
-			testing.expect_value(t, col1.rows[1], `{"id":2,"meta":{"k":"two-long-value"}}`)
-		}
+		assert_items_equal(t, col1.items[:], {`{"id":1,"meta":{"k":"one-long-value"}}`, `{"id":2,"meta":{"k":"two-long-value"}}`})
 
 		sp_html, serr2 := stury.sql_compile(`WITH items AS (SELECT value FROM ~css('li')) SELECT value FROM items ORDER BY value DESC`)
 		testing.expect_value(t, serr2.kind, stury.Sql_Compile_Error{}.kind)
 		defer stury.sql_destroy(sp_html)
-		col2: Collect
-		defer {
-			for s in col2.rows { delete(s) }
-			delete(col2.rows)
-		}
+		col2: Test_Collect
+		defer test_collect_destroy(&col2)
 		hsrc := `<ul><li>alpha</li><li>beta</li></ul>`
-		res2 := stury.sql_eval(sp_html, transmute([]u8)hsrc, html.Spec.Html, emit_cb, &col2)
+		res2 := stury.sql_eval(sp_html, transmute([]u8)hsrc, html.Spec.Html, test_emit, &col2)
 		defer stury.sql_eval_result_destroy(&res2)
 		testing.expect_value(t, res2.err, stury.Query_Error.None)
-		testing.expect_value(t, len(col2.rows), 2)
-		if len(col2.rows) == 2 {
-			testing.expect_value(t, col2.rows[0], `{"value":"beta"}`)
-			testing.expect_value(t, col2.rows[1], `{"value":"alpha"}`)
-		}
+		assert_items_equal(t, col2.items[:], {`{"value":"beta"}`, `{"value":"alpha"}`})
 	}
 }
 
 @(test)
 stury_sql_lifetimes_and_spine_parallel :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-
-	Collect :: struct {
-		rows: [dynamic]string,
-	}
-	emit_cb :: proc(ctx: rawptr, out_json: []u8) -> bool {
-		c := (^Collect)(ctx)
-		append(&c.rows, strings.clone(string(out_json)))
-		return true
-	}
 
 	// 1. `stury.sql_eval` runtime error message is cloned (no UAF after `st.run` destroyed under ASan).
 	{
@@ -185,13 +126,12 @@ stury_sql_lifetimes_and_spine_parallel :: proc(t: ^testing.T) {
 		testing.expect_value(t, serr.kind, stury.Sql_Compile_Error{}.kind)
 		defer stury.sql_destroy(sp)
 
-		col: Collect
-		defer { for s in col.rows { delete(s) }; delete(col.rows) }
-		res := stury.sql_eval(sp, transmute([]u8)string(`[{"x":1}]`), json.Spec.Json, emit_cb, &col)
+		col: Test_Collect
+		defer test_collect_destroy(&col)
+		res := stury.sql_eval(sp, transmute([]u8)string(`[{"x":1}]`), json.Spec.Json, test_emit, &col)
 		defer stury.sql_eval_result_destroy(&res)
 		testing.expect_value(t, res.err, stury.Query_Error.Failed)
-		testing.expect(t, res.message_owned)
-		testing.expect(t, len(res.message) > 0)
+		testing.expect(t, res.message_owned && len(res.message) > 0)
 	}
 
 	// 2. `FROM input.items`, `FROM ~jq('.items[] | select(.ok)')`, and `FROM ~jsonpath('$.items[?@.ok == true]')`.
@@ -208,12 +148,12 @@ stury_sql_lifetimes_and_spine_parallel :: proc(t: ^testing.T) {
 			testing.expect_value(t, serr.kind, stury.Sql_Compile_Error{}.kind)
 			defer stury.sql_destroy(sp)
 
-			col: Collect
-			defer { for s in col.rows { delete(s) }; delete(col.rows) }
-			res := stury.sql_eval(sp, transmute([]u8)doc, json.Spec.Json, emit_cb, &col)
+			col: Test_Collect
+			defer test_collect_destroy(&col)
+			res := stury.sql_eval(sp, transmute([]u8)doc, json.Spec.Json, test_emit, &col)
 			defer stury.sql_eval_result_destroy(&res)
 			testing.expect_value(t, res.err, stury.Query_Error.None)
-			joined := strings.join(col.rows[:], "|")
+			joined := strings.join(col.items[:], "|")
 			defer delete(joined)
 			testing.expect_value(t, joined, tc[1])
 		}
@@ -226,16 +166,13 @@ stury_sql_lifetimes_and_spine_parallel :: proc(t: ^testing.T) {
 		testing.expect_value(t, serr.kind, stury.Sql_Compile_Error{}.kind)
 		defer stury.sql_destroy(sp)
 
-		col: Collect
-		defer { for s in col.rows { delete(s) }; delete(col.rows) }
+		col: Test_Collect
+		defer test_collect_destroy(&col)
 		ysrc := "x: .nan\nname: nan_row\n---\nx: 1\nname: one_row\n"
-		res := stury.sql_eval(sp, transmute([]u8)ysrc, yaml.Spec.Yaml_1_2, emit_cb, &col, {framing = .Concatenated})
+		res := stury.sql_eval(sp, transmute([]u8)ysrc, yaml.Spec.Yaml_1_2, test_emit, &col, {framing = .Concatenated})
 		defer stury.sql_eval_result_destroy(&res)
 		testing.expect_value(t, res.err, stury.Query_Error.None)
-		testing.expect_value(t, len(col.rows), 1)
-		if len(col.rows) == 1 {
-			testing.expect(t, strings.contains(col.rows[0], `"name":"nan_row"`), col.rows[0])
-		}
+		testing.expect(t, len(col.items) == 1 && strings.contains(col.items[0], `"name":"nan_row"`))
 	}
 
 	// 4. 0-record NDJSON runs `run_finish` for CTE and aux-only SQL queries!
@@ -245,35 +182,28 @@ stury_sql_lifetimes_and_spine_parallel :: proc(t: ^testing.T) {
 		testing.expect_value(t, serr1.kind, stury.Sql_Compile_Error{}.kind)
 		defer stury.sql_destroy(sp_cte)
 
-		col1: Collect
-		defer { for s in col1.rows { delete(s) }; delete(col1.rows) }
-		res1 := stury.sql_eval(sp_cte, nil, json.Spec.Json, emit_cb, &col1, {framing = .Lines})
+		col1: Test_Collect
+		defer test_collect_destroy(&col1)
+		res1 := stury.sql_eval(sp_cte, nil, json.Spec.Json, test_emit, &col1, {framing = .Lines})
 		defer stury.sql_eval_result_destroy(&res1)
 		testing.expect_value(t, res1.err, stury.Query_Error.None)
-		testing.expect_value(t, len(col1.rows), 1)
-		if len(col1.rows) == 1 {
-			testing.expect_value(t, col1.rows[0], `{"ans":42}`)
-		}
+		assert_items_equal(t, col1.items[:], {`{"ans":42}`})
 
 		sp_aux, serr2 := stury.sql_compile(`SELECT name FROM users ORDER BY name`, {aux_names = {"users"}})
 		defer stury.sql_destroy_compile_error(&serr2)
 		testing.expect_value(t, serr2.kind, stury.Sql_Compile_Error{}.kind)
 		defer stury.sql_destroy(sp_aux)
 
-		col2: Collect
-		defer { for s in col2.rows { delete(s) }; delete(col2.rows) }
+		col2: Test_Collect
+		defer test_collect_destroy(&col2)
 		ujson := `[{"name":"bob"},{"name":"ada"}]`
-		res2 := stury.sql_eval(sp_aux, nil, json.Spec.Json, emit_cb, &col2, {
+		res2 := stury.sql_eval(sp_aux, nil, json.Spec.Json, test_emit, &col2, {
 			framing = .Lines,
 			aux     = {{name = "users", src = transmute([]u8)ujson, spec = json.Spec.Json}},
 		})
 		defer stury.sql_eval_result_destroy(&res2)
 		testing.expect_value(t, res2.err, stury.Query_Error.None)
-		testing.expect_value(t, len(col2.rows), 2)
-		if len(col2.rows) == 2 {
-			testing.expect_value(t, col2.rows[0], `{"name":"ada"}`)
-			testing.expect_value(t, col2.rows[1], `{"name":"bob"}`)
-		}
+		assert_items_equal(t, col2.items[:], {`{"name":"ada"}`, `{"name":"bob"}`})
 	}
 
 	// 5. Streaming LIMIT completes with `.None` (not `.Stopped`), while caller stop returns `.Stopped`,
@@ -284,16 +214,15 @@ stury_sql_lifetimes_and_spine_parallel :: proc(t: ^testing.T) {
 		testing.expect_value(t, el.kind, stury.Sql_Compile_Error{}.kind)
 		defer stury.sql_destroy(sp_lim)
 
-		col: Collect
-		defer { for s in col.rows { delete(s) }; delete(col.rows) }
+		col: Test_Collect
+		defer test_collect_destroy(&col)
 		src := `[{"id":1},{"id":2},{"id":3}]`
-		res := stury.sql_eval(sp_lim, transmute([]u8)src, json.Spec.Json, emit_cb, &col)
+		res := stury.sql_eval(sp_lim, transmute([]u8)src, json.Spec.Json, test_emit, &col)
 		defer stury.sql_eval_result_destroy(&res)
 		testing.expect_value(t, res.err, stury.Query_Error.None)
-		testing.expect_value(t, len(col.rows), 2)
+		testing.expect_value(t, len(col.items), 2)
 
-		stop_cb :: proc(_: rawptr, _: []u8) -> bool { return false }
-		res_stop := stury.sql_eval(sp_lim, transmute([]u8)src, json.Spec.Json, stop_cb, nil)
+		res_stop := stury.sql_eval(sp_lim, transmute([]u8)src, json.Spec.Json, test_stop_emit, nil)
 		defer stury.sql_eval_result_destroy(&res_stop)
 		testing.expect_value(t, res_stop.err, stury.Query_Error.Stopped)
 
@@ -302,15 +231,12 @@ stury_sql_lifetimes_and_spine_parallel :: proc(t: ^testing.T) {
 		testing.expect_value(t, ec.kind, stury.Sql_Compile_Error{}.kind)
 		defer stury.sql_destroy(sp_cnt)
 
-		col_c: Collect
-		defer { for s in col_c.rows { delete(s) }; delete(col_c.rows) }
-		res_c := stury.sql_eval(sp_cnt, transmute([]u8)src, json.Spec.Json, emit_cb, &col_c)
+		col_c: Test_Collect
+		defer test_collect_destroy(&col_c)
+		res_c := stury.sql_eval(sp_cnt, transmute([]u8)src, json.Spec.Json, test_emit, &col_c)
 		defer stury.sql_eval_result_destroy(&res_c)
 		testing.expect_value(t, res_c.err, stury.Query_Error.None)
-		testing.expect_value(t, len(col_c.rows), 1)
-		if len(col_c.rows) == 1 {
-			testing.expect_value(t, col_c.rows[0], `{"n":3}`)
-		}
+		assert_items_equal(t, col_c.items[:], {`{"n":3}`})
 	}
 }
 
@@ -319,15 +245,6 @@ stury_sql_lifetimes_and_spine_parallel :: proc(t: ^testing.T) {
 @(test)
 stury_parallel_columnar_sql_parquet_and_arrow :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-
-	Collect :: struct {
-		rows: [dynamic]string,
-	}
-	emit_cb :: proc(ctx: rawptr, out_json: []u8) -> bool {
-		c := (^Collect)(ctx)
-		append(&c.rows, strings.clone(string(out_json)))
-		return true
-	}
 
 	sb := strings.builder_make()
 	defer strings.builder_destroy(&sb)
@@ -362,10 +279,7 @@ stury_parallel_columnar_sql_parquet_and_arrow :: proc(t: ^testing.T) {
 		`SELECT id, cat FROM _ WHERE id >= 95`,
 	}
 
-	Case :: struct {
-		bytes: []u8,
-		spec:  stury.Spec,
-	}
+	Case :: struct { bytes: []u8, spec: stury.Spec }
 	cases := [?]Case{
 		{pq_bytes, parquet.Spec.Parquet},
 		{ar_bytes, arrow.Spec.File},
@@ -378,23 +292,18 @@ stury_parallel_columnar_sql_parquet_and_arrow :: proc(t: ^testing.T) {
 		defer stury.sql_destroy(sp)
 
 		for c in cases {
-			ser, par: Collect
-			defer {
-				for s in ser.rows { delete(s) }; delete(ser.rows)
-				for s in par.rows { delete(s) }; delete(par.rows)
-			}
-			r_ser := stury.sql_eval(sp, c.bytes, c.spec, emit_cb, &ser, {framing = .Elements})
+			ser, par: Test_Collect
+			defer test_collect_destroy(&ser)
+			defer test_collect_destroy(&par)
+			r_ser := stury.sql_eval(sp, c.bytes, c.spec, test_emit, &ser, {framing = .Elements})
 			defer stury.sql_eval_result_destroy(&r_ser)
 			testing.expect_value(t, r_ser.err, stury.Query_Error.None)
 
-			r_par := stury.sql_eval(sp, c.bytes, c.spec, emit_cb, &par, {framing = .Elements, read = {runner = &pool.runner}})
+			r_par := stury.sql_eval(sp, c.bytes, c.spec, test_emit, &par, {framing = .Elements, read = {runner = &pool.runner}})
 			defer stury.sql_eval_result_destroy(&r_par)
 			testing.expect_value(t, r_par.err, stury.Query_Error.None)
 
-			testing.expect_value(t, len(par.rows), len(ser.rows))
-			for i in 0 ..< min(len(ser.rows), len(par.rows)) {
-				testing.expect_value(t, par.rows[i], ser.rows[i])
-			}
+			assert_items_equal(t, par.items[:], ser.items[:])
 		}
 	}
 }
@@ -403,47 +312,31 @@ stury_parallel_columnar_sql_parquet_and_arrow :: proc(t: ^testing.T) {
 balanced_embeds_raw_hashes_offsets_and_bugfixes :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	Collect :: struct {
-		rows: [dynamic]string,
-	}
-	emit_cb :: proc(ctx: rawptr, out_json: []u8) -> bool {
-		c := (^Collect)(ctx)
-		append(&c.rows, strings.clone(string(out_json)))
-		return true
-	}
-
 	// 1. jq -> `~sql{ ... }` with single-quoted SQL literals (zero quote escaping) and `~jq{{a: .x}}` object literal.
 	{
 		jp, errs := stury.jq_compile(`.services | ~sql{ SELECT name, SUM(cost) AS c FROM _ WHERE env = 'prod' GROUP BY name ORDER BY name }`)
 		testing.expect_value(t, len(errs), 0)
 		defer stury.jq_destroy(jp)
 
-		col: Collect
-		defer { for s in col.rows { delete(s) }; delete(col.rows) }
+		col: Test_Collect
+		defer test_collect_destroy(&col)
 		src := `{"services":[{"name":"api","env":"prod","cost":10},{"name":"api","env":"dev","cost":99},{"name":"api","env":"prod","cost":5},{"name":"db","env":"prod","cost":20}]}`
-		jres := stury.jq_run(jp, transmute([]u8)src, json.Spec.Json, emit_cb, &col)
+		jres := stury.jq_run(jp, transmute([]u8)src, json.Spec.Json, test_emit, &col)
 		defer stury.jq_run_result_destroy(&jres)
 		testing.expect_value(t, jres.err, stury.Query_Error.None)
-		testing.expect_value(t, len(col.rows), 2)
-		if len(col.rows) == 2 {
-			testing.expect_value(t, col.rows[0], `{"name":"api","c":15}`)
-			testing.expect_value(t, col.rows[1], `{"name":"db","c":20}`)
-		}
+		assert_items_equal(t, col.items[:], {`{"name":"api","c":15}`, `{"name":"db","c":20}`})
 	}
 	{
 		jp, errs := stury.jq_compile(`~jq{{a: .x}}`)
 		testing.expect_value(t, len(errs), 0)
 		defer stury.jq_destroy(jp)
 
-		col: Collect
-		defer { for s in col.rows { delete(s) }; delete(col.rows) }
-		jres := stury.jq_run(jp, transmute([]u8)string(`{"x":42}`), json.Spec.Json, emit_cb, &col)
+		col: Test_Collect
+		defer test_collect_destroy(&col)
+		jres := stury.jq_run(jp, transmute([]u8)string(`{"x":42}`), json.Spec.Json, test_emit, &col)
 		defer stury.jq_run_result_destroy(&jres)
 		testing.expect_value(t, jres.err, stury.Query_Error.None)
-		testing.expect_value(t, len(col.rows), 1)
-		if len(col.rows) == 1 {
-			testing.expect_value(t, col.rows[0], `{"a":42}`)
-		}
+		assert_items_equal(t, col.items[:], {`{"a":42}`})
 	}
 
 	// 2. jq -> `~sql#{ ... }#` raw delimiter (Windows backslash path + unbalanced `}`) & nested embeds & jq interpolation.
@@ -452,16 +345,13 @@ balanced_embeds_raw_hashes_offsets_and_bugfixes :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(errs), 0)
 		defer stury.jq_destroy(jp)
 
-		col: Collect
-		defer { for s in col.rows { delete(s) }; delete(col.rows) }
+		col: Test_Collect
+		defer test_collect_destroy(&col)
 		src := `[{"name":"win","path":"C:\\"},{"name":"unix","path":"/"}]`
-		jres := stury.jq_run(jp, transmute([]u8)src, json.Spec.Json, emit_cb, &col)
+		jres := stury.jq_run(jp, transmute([]u8)src, json.Spec.Json, test_emit, &col)
 		defer stury.jq_run_result_destroy(&jres)
 		testing.expect_value(t, jres.err, stury.Query_Error.None)
-		testing.expect_value(t, len(col.rows), 1)
-		if len(col.rows) == 1 {
-			testing.expect_value(t, col.rows[0], `{"name":"win"}`)
-		}
+		assert_items_equal(t, col.items[:], {`{"name":"win"}`})
 	}
 	{
 		// Nested `~jq{ . | ~sql#{ ... }# }` and `"\( ~sql{ ... } )"`.
@@ -469,15 +359,12 @@ balanced_embeds_raw_hashes_offsets_and_bugfixes :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(errs), 0)
 		defer stury.jq_destroy(jp)
 
-		col: Collect
-		defer { for s in col.rows { delete(s) }; delete(col.rows) }
-		jres := stury.jq_run(jp, transmute([]u8)string(`{"x":1}`), json.Spec.Json, emit_cb, &col)
+		col: Test_Collect
+		defer test_collect_destroy(&col)
+		jres := stury.jq_run(jp, transmute([]u8)string(`{"x":1}`), json.Spec.Json, test_emit, &col)
 		defer stury.jq_run_result_destroy(&jres)
 		testing.expect_value(t, jres.err, stury.Query_Error.None)
-		testing.expect_value(t, len(col.rows), 1)
-		if len(col.rows) == 1 {
-			testing.expect_value(t, col.rows[0], `"val=a}b"`)
-		}
+		assert_items_equal(t, col.items[:], {`"val=a}b"`})
 	}
 
 	// 3. SQL -> `FROM ~jq{ ... }`, `SELECT ~jq{ ... }(col)`, `ARRAY(~jsonpath{ ... }(o))`, and `FROM ~jq{ ... }($aux) AS x`.
@@ -487,16 +374,13 @@ balanced_embeds_raw_hashes_offsets_and_bugfixes :: proc(t: ^testing.T) {
 		testing.expectf(t, serr.kind == stury.Sql_Compile_Error{}.kind, "sql_compile failed: kind=%v off=%d msg=%q", serr.kind, serr.offset, serr.message)
 		defer stury.sql_destroy(sp)
 
-		col: Collect
-		defer { for s in col.rows { delete(s) }; delete(col.rows) }
+		col: Test_Collect
+		defer test_collect_destroy(&col)
 		src := `{"orders":[{"id":2,"active":false,"user":{"name":"skip"},"tags":[]},{"id":1,"active":true,"user":{"name":"ada"},"tags":["a","b"]}]}`
-		sres := stury.sql_eval(sp, transmute([]u8)src, json.Spec.Json, emit_cb, &col)
+		sres := stury.sql_eval(sp, transmute([]u8)src, json.Spec.Json, test_emit, &col)
 		defer stury.sql_eval_result_destroy(&sres)
 		testing.expect_value(t, sres.err, stury.Query_Error.None)
-		testing.expect_value(t, len(col.rows), 1)
-		if len(col.rows) == 1 {
-			testing.expect_value(t, col.rows[0], `{"id":1,"uname":"ada}","tags":["a","b"]}`)
-		}
+		assert_items_equal(t, col.items[:], {`{"id":1,"uname":"ada}","tags":["a","b"]}`})
 	}
 	{
 		sp, serr := stury.sql_compile(`SELECT x.v FROM ~jq{ .items[] }($aux) AS x ORDER BY x.v`, {aux_names = {"aux"}})
@@ -504,17 +388,13 @@ balanced_embeds_raw_hashes_offsets_and_bugfixes :: proc(t: ^testing.T) {
 		testing.expect_value(t, serr.kind, stury.Sql_Compile_Error{}.kind)
 		defer stury.sql_destroy(sp)
 
-		col: Collect
-		defer { for s in col.rows { delete(s) }; delete(col.rows) }
+		col: Test_Collect
+		defer test_collect_destroy(&col)
 		aux := [1]stury.Aux_Source{{name = "aux", src = transmute([]u8)string(`{"items":[{"v":2},{"v":1}]}`), spec = json.Spec.Json}}
-		sres := stury.sql_eval(sp, transmute([]u8)string(`{}`), json.Spec.Json, emit_cb, &col, {aux = aux[:]})
+		sres := stury.sql_eval(sp, transmute([]u8)string(`{}`), json.Spec.Json, test_emit, &col, {aux = aux[:]})
 		defer stury.sql_eval_result_destroy(&sres)
 		testing.expect_value(t, sres.err, stury.Query_Error.None)
-		testing.expect_value(t, len(col.rows), 2)
-		if len(col.rows) == 2 {
-			testing.expect_value(t, col.rows[0], `{"v":1}`)
-			testing.expect_value(t, col.rows[1], `{"v":2}`)
-		}
+		assert_items_equal(t, col.items[:], {`{"v":1}`, `{"v":2}`})
 	}
 
 	// 4. Exact error offset remapping (both raw `~lang{...}` and quoted `~lang("...")`) + `~xpath` in error strings + `~sql::foo` tag stop.

@@ -2,6 +2,7 @@ package xml
 
 import "base:intrinsics"
 import "stury:lib/base/kernel"
+import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
@@ -259,14 +260,14 @@ xml_pi_inner :: proc "contextless" (span: []u8) -> (inner: []u8, ok: bool) #no_b
 		c := q[0]
 		if c >= 0x80 {
 			nq, step := kernel.utf8_step(q, end)
-			if step != .Ok || (c == 0xef && non_char(q, end)) {
+			if step != .Ok || (c == 0xef && spell.xml_non_char(q, end)) {
 				return nil, false
 			}
 			prev = 0
 			q = nq
 			continue
 		}
-		if c < 0x20 && c != '\t' && c != '\n' && c != '\r' {
+		if spell.xml_is_illegal_ctrl(c) {
 			return nil, false
 		}
 		if prev == '?' && c == '>' {
@@ -289,14 +290,14 @@ comment_holds :: proc "contextless" (body: []u8) -> bool #no_bounds_check {
 		c := body[i]
 		if c >= 0x80 {
 			q, step := kernel.utf8_step(p[i:], end)
-			if step != .Ok || c == 0xef && non_char(p[i:], end) {
+			if step != .Ok || c == 0xef && spell.xml_non_char(p[i:], end) {
 				return false
 			}
 			prev = 0
 			i = intrinsics.ptr_sub(q, p)
 			continue
 		}
-		if c < 0x20 && c != '\t' && c != '\n' && c != '\r' || c == '-' && prev == '-' {
+		if spell.xml_is_illegal_ctrl(c) || c == '-' && prev == '-' {
 			return false
 		}
 		prev = c

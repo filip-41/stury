@@ -285,6 +285,14 @@ try_run_files_parallel :: proc(
 ) -> (code: int, handled: bool) {
 	same_spec := len(paths) > 1
 	if same_spec {
+		for p in paths {
+			if _, _, has_frag := split_sheet_fragment_for_spec(p, o.has_from, o.from_spec); has_frag {
+				same_spec = false
+				break
+			}
+		}
+	}
+	if same_spec {
 		base_sp, _ := detect_file_spec(o, paths[0])
 		if !file_spec_is_explicit(o, paths[0], alloc) {
 			same_spec = false

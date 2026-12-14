@@ -268,7 +268,7 @@ parse_tag_override :: proc(dropped: ^tape.Facts, n: ^edit.Edit_Node) -> (mode: T
 		case .Tag:
 			has_tag = true
 			tag_fo = f
-		case .Comment, .Comment_Inline, .Comment_Foot, .Anchor, .Alias, .Instruction, .Instruction_Foot, .Doctype, .Directive, .Attribute, .Namespace, .Template_Syntax, .Style, .Name, .Content, .Formula, .Merge, .Hidden, .Absent:
+		case .Comment, .Comment_Inline, .Comment_Foot, .Anchor, .Alias, .Instruction, .Instruction_Foot, .Doctype, .Directive, .Attribute, .Namespace, .Template_Syntax, .Style, .Name, .Content, .Formula, .Merge, .Hidden, .Absent, .Link:
 			if !f.deleted {
 				dropped^ += {f.kind}
 			}

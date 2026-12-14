@@ -51,7 +51,7 @@ direct_out_of :: proc "contextless" (o: ^Options, sp: engine.Spec) -> engine.Dir
 
 @(private)
 projection_direct_blocked :: proc "contextless" (o: ^Options, cfg: ^Render_Config, plan: ^query.Plan, total_files: int) -> bool {
-	if o.dups == .First || o.json_tolerate != {} || o.diff_facts || o.with_attrs { return true }
+	if o.dups == .First || o.json_tolerate != {} || o.facts || o.with_attrs { return true }
 	if cfg.to_tabular { return !can_direct_tabular(o, cfg, cfg.to_spec) || total_files > 1 }
 	if o.color_mode == .Always || !is_plain_json_output(o, cfg) {
 		return true
@@ -109,7 +109,7 @@ route_opts_for :: proc "contextless" (
 		if te, tok := engine.entry_of_spec(cfg.to_spec); tok && te.family == .Yaml { to_is_yaml = true }
 	}
 	tf := target_facts_of(o, cfg)
-	need_facts_whole := ok && fe.format != nil && o.diff_facts && (fe.format.facts - tf) != {}
+	need_facts_whole := ok && fe.format != nil && o.facts && (fe.format.facts - tf) != {}
 	need_with_attrs := ok && o.with_attrs && fe.format != nil && .Attribute in fe.format.facts
 	watch_attrs := !o.with_attrs && .Attribute in watch_facts_for(o, cfg, sp)
 	return {
@@ -468,6 +468,8 @@ exec_query_on_bytes :: proc(
 	ex.line_offset = line_offset
 	ex.mmap_releaser = releaser
 	ex.first_rec_place = {}
+	strings.builder_reset(&ex.rec_sheet_sb)
+	strings.builder_reset(&ex.first_rec_sheet_sb)
 	if needs_provenance(o) && len(b) > 0 {
 		fe_p, fe_ok := engine.entry_of_spec(sp)
 		if fe_ok && fe_p.binary {

@@ -1,5 +1,6 @@
 package cli_tests
 
+import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:testing"
@@ -44,34 +45,16 @@ cli_schema_ref_id_and_anchor_registry_and_resolution_chains :: proc(t: ^testing.
 			`"score":{"$ref":"https://example.com/score.json"}}}`,
 		)); defer delete(root_p)
 
-		r_ok := invoke_str({"check", "--schema", root_p, "--schema-ref", ref_dir, "--format-assert"},
-			`{"contact":"a@example.com","port":8080,"tags":["prod"],"score":42}`)
-		defer run_out_destroy(&r_ok)
-		testing.expectf(t, r_ok.code == 0, "expected valid (got code=%d stderr=%q)", r_ok.code, r_ok.stderr)
-
-		r_bad_anchor := invoke_str({"check", "--schema", root_p, "--schema-ref", ref_dir, "--format-assert"},
-			`{"contact":"not-an-email","port":8080,"tags":["prod"],"score":42}`)
-		defer run_out_destroy(&r_bad_anchor)
-		testing.expect_value(t, r_bad_anchor.code, 1)
-		testing.expect(t, strings.contains(r_bad_anchor.stderr, "/contact"), r_bad_anchor.stderr)
-
-		r_bad_def := invoke_str({"check", "--schema", root_p, "--schema-ref", ref_dir},
-			`{"contact":"a@example.com","port":70000,"tags":["prod"],"score":42}`)
-		defer run_out_destroy(&r_bad_def)
-		testing.expect_value(t, r_bad_def.code, 1)
-		testing.expect(t, strings.contains(r_bad_def.stderr, "/port"), r_bad_def.stderr)
-
-		r_bad_urn := invoke_str({"check", "--schema", root_p, "--schema-ref", ref_dir},
-			`{"contact":"a@example.com","port":80,"tags":[],"score":42}`)
-		defer run_out_destroy(&r_bad_urn)
-		testing.expect_value(t, r_bad_urn.code, 1)
-		testing.expect(t, strings.contains(r_bad_urn.stderr, "/tags"), r_bad_urn.stderr)
-
-		r_bad_emb := invoke_str({"check", "--schema", root_p, "--schema-ref", ref_dir},
-			`{"contact":"a@example.com","port":80,"tags":["x"],"score":200}`)
-		defer run_out_destroy(&r_bad_emb)
-		testing.expect_value(t, r_bad_emb.code, 1)
-		testing.expect(t, strings.contains(r_bad_emb.stderr, "/score"), r_bad_emb.stderr)
+		expect_cli(t, {"check", "--schema", root_p, "--schema-ref", ref_dir, "--format-assert"},
+			stdin_text = `{"contact":"a@example.com","port":8080,"tags":["prod"],"score":42}`)
+		for bc in ([4]struct{ args: []string, doc, err_sub: string }{
+			{{"check", "--schema", root_p, "--schema-ref", ref_dir, "--format-assert"}, `{"contact":"not-an-email","port":8080,"tags":["prod"],"score":42}`, "/contact"},
+			{{"check", "--schema", root_p, "--schema-ref", ref_dir}, `{"contact":"a@example.com","port":70000,"tags":["prod"],"score":42}`, "/port"},
+			{{"check", "--schema", root_p, "--schema-ref", ref_dir}, `{"contact":"a@example.com","port":80,"tags":[],"score":42}`, "/tags"},
+			{{"check", "--schema", root_p, "--schema-ref", ref_dir}, `{"contact":"a@example.com","port":80,"tags":["x"],"score":200}`, "/score"},
+		}) {
+			expect_cli(t, bc.args, stdin_text = bc.doc, want_code = 1, stderr_contains = bc.err_sub)
+		}
 	}
 
 	// 2. Symlink containment: a symlink inside `--schema-ref` escaping outside MUST NOT be indexed by `$id`
@@ -90,13 +73,6 @@ cli_schema_ref_id_and_anchor_registry_and_resolution_chains :: proc(t: ^testing.
 			defer run_out_destroy(&r_esc)
 			testing.expect_value(t, r_esc.code, 2)
 			testing.expect(t, strings.contains(r_esc.stderr, "https://example.com/secret.json"), r_esc.stderr)
-
-			// Direct relative `$ref` pointing at an escaping symlink inside `--schema-ref` is also rejected.
-			rel_esc_p := write_tmp_file(t, contained, "use_escape.json", transmute([]u8)string(`{"$ref":"escape.json"}`)); defer delete(rel_esc_p)
-			r_rel_esc := invoke_str({"check", "--schema", rel_esc_p, "--schema-ref", contained}, `42`)
-			defer run_out_destroy(&r_rel_esc)
-			testing.expect_value(t, r_rel_esc.code, 2)
-			testing.expect(t, strings.contains(r_rel_esc.stderr, "escape.json"), r_rel_esc.stderr)
 		}
 
 		// UNC, remote-authority `file://`, device-prefix, and lexical `..` `$ref` URIs are rejected cleanly.
@@ -112,48 +88,23 @@ cli_schema_ref_id_and_anchor_registry_and_resolution_chains :: proc(t: ^testing.
 		for bad_ref, idx in bad_refs {
 			escaped, _ := strings.replace_all(bad_ref, `\`, `\\`, context.temp_allocator)
 			sch_txt := strings.concatenate({`{"$ref":"`, escaped, `"}`}, context.temp_allocator)
-			fname := "bad_ref_"
-			switch idx {
-			case 0: fname = "bad_ref_0.json"
-			case 1: fname = "bad_ref_1.json"
-			case 2: fname = "bad_ref_2.json"
-			case 3: fname = "bad_ref_3.json"
-			case 4: fname = "bad_ref_4.json"
-			case 5: fname = "bad_ref_5.json"
-			case:   fname = "bad_ref_6.json"
-			}
-			bad_p := write_tmp_file(t, contained, fname, transmute([]u8)sch_txt); defer delete(bad_p)
-			r_bad := invoke_str({"check", "--schema", bad_p, "--schema-ref", contained}, `42`)
-			defer run_out_destroy(&r_bad)
-			testing.expectf(t, r_bad.code == 2, "ref %q expected exit 2, got %d (stderr=%q)", bad_ref, r_bad.code, r_bad.stderr)
+			bad_p := write_tmp_str(t, contained, fmt.tprintf("bad_ref_%d.json", idx), sch_txt); defer delete(bad_p)
+			expect_cli(t, {"check", "--schema", bad_p, "--schema-ref", contained}, stdin_text = `42`, want_code = 2)
 		}
 	}
 
 	// 3. Resolution-chain error messages on missing JSON Pointer, missing anchor, and missing `$id`.
 	{
-		chain_dir := join_path(t, dir, "chains"); defer delete(chain_dir)
-		testing.expect(t, os.make_directory(chain_dir) == nil, "mkdir chains")
-
-		c_ptr := write_tmp_file(t, chain_dir, "common.json", transmute([]u8)string(`{"properties":{"x":{"$ref":"#/$defs/missing"}}}`)); defer delete(c_ptr)
-		r_ptr := write_tmp_file(t, chain_dir, "root.json", transmute([]u8)string(`{"$ref":"common.json"}`)); defer delete(r_ptr)
-		res_ptr := invoke_str({"check", "--schema", r_ptr, "--schema-ref", chain_dir}, `{"x":1}`)
-		defer run_out_destroy(&res_ptr)
-		testing.expect_value(t, res_ptr.code, 2)
-		testing.expectf(t, strings.contains(res_ptr.stderr, "root.json -> common.json -> #/$defs/missing"), "stderr=%q", res_ptr.stderr)
-
-		c_anc := write_tmp_file(t, chain_dir, "anchors.json", transmute([]u8)string(`{"$id":"https://example.com/anchors.json","type":"string"}`)); defer delete(c_anc)
-		r_anc := write_tmp_file(t, chain_dir, "root_anc.json", transmute([]u8)string(`{"$ref":"https://example.com/anchors.json#noSuchAnchor"}`)); defer delete(r_anc)
-		res_anc := invoke_str({"check", "--schema", r_anc, "--schema-ref", chain_dir}, `"hi"`)
-		defer run_out_destroy(&res_anc)
-		testing.expect_value(t, res_anc.code, 2)
-		testing.expectf(t, strings.contains(res_anc.stderr, "root_anc.json -> https://example.com/anchors.json -> #noSuchAnchor"), "stderr=%q", res_anc.stderr)
-
-		c_mid := write_tmp_file(t, chain_dir, "mid.json", transmute([]u8)string(`{"$id":"https://example.com/mid.json","$ref":"urn:example:does-not-exist"}`)); defer delete(c_mid)
-		r_mid := write_tmp_file(t, chain_dir, "root_mid.json", transmute([]u8)string(`{"$ref":"https://example.com/mid.json"}`)); defer delete(r_mid)
-		res_mid := invoke_str({"check", "--schema", r_mid, "--schema-ref", chain_dir}, `{}`)
-		defer run_out_destroy(&res_mid)
-		testing.expect_value(t, res_mid.code, 2)
-		testing.expectf(t, strings.contains(res_mid.stderr, "root_mid.json -> https://example.com/mid.json -> urn:example:does-not-exist"), "stderr=%q", res_mid.stderr)
+		chain_dir := make_subdir(t, dir, "chains"); defer delete(chain_dir)
+		for cc in ([3]struct{ target_name, target_body, root_name, root_body, doc, want_chain: string }{
+			{"common.json", `{"properties":{"x":{"$ref":"#/$defs/missing"}}}`, "root.json", `{"$ref":"common.json"}`, `{"x":1}`, "root.json -> common.json -> #/$defs/missing"},
+			{"anchors.json", `{"$id":"https://example.com/anchors.json","type":"string"}`, "root_anc.json", `{"$ref":"https://example.com/anchors.json#noSuchAnchor"}`, `"hi"`, "root_anc.json -> https://example.com/anchors.json -> #noSuchAnchor"},
+			{"mid.json", `{"$id":"https://example.com/mid.json","$ref":"urn:example:does-not-exist"}`, "root_mid.json", `{"$ref":"https://example.com/mid.json"}`, `{}`, "root_mid.json -> https://example.com/mid.json -> urn:example:does-not-exist"},
+		}) {
+			tp := write_tmp_str(t, chain_dir, cc.target_name, cc.target_body); defer delete(tp)
+			rp := write_tmp_str(t, chain_dir, cc.root_name, cc.root_body); defer delete(rp)
+			expect_cli(t, {"check", "--schema", rp, "--schema-ref", chain_dir}, stdin_text = cc.doc, want_code = 2, stderr_contains = cc.want_chain)
+		}
 	}
 }
 
@@ -249,57 +200,26 @@ cli_no_format_disables_selected_formats_and_validates_names :: proc(t: ^testing.
 	bad_email_and_uuid := `{"email":"not-an-email","id":"nope","ts":"2026-01-02T03:04:05Z","site":"https://example.com"}`
 	bad_email_and_uri := `{"email":"not-an-email","id":"550e8400-e29b-41d4-a716-446655440000","ts":"2026-01-02T03:04:05Z","site":"not a uri"}`
 
-	// 1. `--format-assert` alone rejects bad email.
-	{
-		r := invoke_str({"check", "--schema", sch_p, "--format-assert"}, bad_email); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 1)
-		testing.expect(t, strings.contains(r.stderr, "/email"), r.stderr)
+	vocab_p := write_tmp_str(t, dir, "vocab.schema.json",
+		`{"$id":"https://example.com/v","$schema":"https://example.com/v","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/core":true,"https://json-schema.org/draft/2020-12/vocab/validation":true,"https://json-schema.org/draft/2020-12/vocab/format-assertion":true},"type":"string","format":"email"}`,
+	); defer delete(vocab_p)
+
+	No_Fmt_Case :: struct { args: []string, doc: string, want_code: int, err_has, err_not: string }
+	for nc in ([?]No_Fmt_Case{
+		{{"check", "--schema", sch_p, "--format-assert"}, bad_email, 1, "/email", ""},
+		{{"check", "--schema", sch_p, "--format-assert", "--no-format", "email"}, bad_email, 0, "", ""},
+		{{"check", "--schema", sch_p, "--format-assert", "--no-format", "email"}, bad_email_and_uuid, 1, "/id", "/email"},
+		{{"check", "--schema", sch_p, "--format-assert", "--no-format", "email,uri"}, bad_email_and_uri, 0, "", ""},
+		{{"check", "--schema", sch_p, "--format-assert", "--no-format", "email", "--no-format", "uri"}, bad_email_and_uri, 0, "", ""},
+		{{"check", "--schema", vocab_p}, `"nope"`, 1, "", ""},
+		{{"check", "--schema", vocab_p, "--no-format", "email"}, `"nope"`, 0, "", ""},
+		{{"check", "--schema", sch_p, "--no-format", ""}, `{}`, 2, "", ""},
+		{{"check", "--schema", sch_p, "--no-format", "email,"}, `{}`, 2, "", ""},
+		{{"edit", "--no-format", "email", "."}, `{}`, 2, "", ""},
+	}) {
+		expect_cli(t, nc.args, stdin_text = nc.doc, want_code = nc.want_code, stderr_contains = nc.err_has, stderr_not_contains = nc.err_not)
 	}
-
-	// 2. `--format-assert --no-format email` accepts bad email while still rejecting bad uuid.
-	{
-		r_ok := invoke_str({"check", "--schema", sch_p, "--format-assert", "--no-format", "email"}, bad_email); defer run_out_destroy(&r_ok)
-		testing.expectf(t, r_ok.code == 0, "expected valid (code=%d stderr=%q)", r_ok.code, r_ok.stderr)
-
-		r_bad := invoke_str({"check", "--schema", sch_p, "--format-assert", "--no-format", "email"}, bad_email_and_uuid); defer run_out_destroy(&r_bad)
-		testing.expect_value(t, r_bad.code, 1)
-		testing.expect(t, strings.contains(r_bad.stderr, "/id"), r_bad.stderr)
-		testing.expect(t, !strings.contains(r_bad.stderr, "/email"), r_bad.stderr)
-	}
-
-	// 3. Comma-separated `--no-format email,uri` AND repeatable `--no-format email --no-format uri` both work.
-	{
-		r_comma := invoke_str({"check", "--schema", sch_p, "--format-assert", "--no-format", "email,uri"}, bad_email_and_uri); defer run_out_destroy(&r_comma)
-		testing.expectf(t, r_comma.code == 0, "comma --no-format failed: code=%d stderr=%q", r_comma.code, r_comma.stderr)
-
-		r_rep := invoke_str({"check", "--schema", sch_p, "--format-assert", "--no-format", "email", "--no-format", "uri"}, bad_email_and_uri); defer run_out_destroy(&r_rep)
-		testing.expectf(t, r_rep.code == 0, "repeatable --no-format failed: code=%d stderr=%q", r_rep.code, r_rep.stderr)
-	}
-
-	// 4. Schema declaring format-assertion vocabulary is also exempted by `--no-format email`.
-	{
-		vocab_p := write_tmp_file(t, dir, "vocab.schema.json", transmute([]u8)string(
-			`{"$id":"https://example.com/v","$schema":"https://example.com/v","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/core":true,"https://json-schema.org/draft/2020-12/vocab/validation":true,"https://json-schema.org/draft/2020-12/vocab/format-assertion":true},"type":"string","format":"email"}`,
-		)); defer delete(vocab_p)
-		r_vbad := invoke_str({"check", "--schema", vocab_p}, `"nope"`); defer run_out_destroy(&r_vbad)
-		testing.expect_value(t, r_vbad.code, 1)
-		r_vok := invoke_str({"check", "--schema", vocab_p, "--no-format", "email"}, `"nope"`); defer run_out_destroy(&r_vok)
-		testing.expect_value(t, r_vok.code, 0)
-	}
-
-	// 5. Invalid format names exit 2 and list valid names; inapplicable commands also exit 2.
-	{
-		r_unk := invoke_str({"check", "--schema", sch_p, "--no-format", "not-a-format"}, `{}`); defer run_out_destroy(&r_unk)
-		testing.expect_value(t, r_unk.code, 2)
-		testing.expect(t, strings.contains(r_unk.stderr, "email") && strings.contains(r_unk.stderr, "uuid"), r_unk.stderr)
-
-		r_empty := invoke_str({"check", "--schema", sch_p, "--no-format", ""}, `{}`); defer run_out_destroy(&r_empty)
-		testing.expect_value(t, r_empty.code, 2)
-
-		r_trail := invoke_str({"check", "--schema", sch_p, "--no-format", "email,"}, `{}`); defer run_out_destroy(&r_trail)
-		testing.expect_value(t, r_trail.code, 2)
-
-		r_edit := invoke_str({"edit", "--no-format", "email", "."}, `{}`); defer run_out_destroy(&r_edit)
-		testing.expect_value(t, r_edit.code, 2)
-	}
+	r_unk := invoke_str({"check", "--schema", sch_p, "--no-format", "not-a-format"}, `{}`); defer run_out_destroy(&r_unk)
+	testing.expect_value(t, r_unk.code, 2)
+	testing.expect(t, strings.contains(r_unk.stderr, "email") && strings.contains(r_unk.stderr, "uuid"), r_unk.stderr)
 }

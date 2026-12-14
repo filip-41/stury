@@ -5,78 +5,12 @@ import "core:io"
 import "core:math/rand"
 import "core:os"
 import "core:path/filepath"
-import "core:strconv"
 import "core:strings"
 import "core:testing"
 import "stury:cli"
 import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:testkit"
-
-Run_Out :: struct {
-	code:   int,
-	stdout: string,
-	stderr: string,
-}
-
-run_out_destroy :: proc(r: ^Run_Out, alloc := context.allocator) {
-	delete(r.stdout, alloc)
-	delete(r.stderr, alloc)
-	r^ = {}
-}
-
-invoke :: proc(args: []string, stdin_bytes: Maybe([]u8) = nil, stdout_tty := false, stdin_tty := false, alloc := context.allocator) -> Run_Out {
-	ob := strings.builder_make(alloc)
-	eb := strings.builder_make(alloc)
-	code := cli.run_cli(args, stdin_bytes, strings.to_writer(&ob), strings.to_writer(&eb), stdout_tty, stdin_tty, alloc)
-	return {code = code, stdout = strings.to_string(ob), stderr = strings.to_string(eb)}
-}
-
-invoke_str :: proc(args: []string, stdin_text: string, alloc := context.allocator) -> Run_Out {
-	return invoke(args, transmute([]u8)stdin_text, false, false, alloc)
-}
-
-make_tmp_dir :: proc(t: ^testing.T, alloc := context.allocator) -> string {
-	base, ok := os.lookup_env("TMPDIR", alloc)
-	if !ok { base, ok = os.lookup_env("TEMP", alloc) }
-	if !ok { base, ok = os.lookup_env("TMP", alloc) }
-	if !ok || base == "" {
-		if ok { delete(base, alloc) }
-		base = strings.clone("/tmp", alloc)
-	}
-	digits: [24]u8
-	found: string
-	for _ in 0 ..< 32 {
-		num := strconv.write_uint(digits[:], rand.uint64(), 10)
-		name := strings.concatenate({"stury-cli-test-", num}, alloc)
-		cand, jerr := filepath.join({base, name}, alloc)
-		delete(name, alloc)
-		if jerr != nil { continue }
-		if err := os.make_directory(cand); err == nil { found = cand; break }
-		delete(cand, alloc)
-	}
-	delete(base, alloc)
-	testing.expect(t, found != "", "could not create temporary directory")
-	return found
-}
-
-drop_tmp_dir :: proc(dir: string, alloc := context.allocator) {
-	_ = os.remove_all(dir)
-	delete(dir, alloc)
-}
-
-join_path :: proc(t: ^testing.T, dir, name: string, alloc := context.allocator) -> string {
-	p, err := filepath.join({dir, name}, alloc)
-	testing.expect(t, err == nil, "filepath.join failed")
-	return p
-}
-
-write_tmp_file :: proc(t: ^testing.T, dir, name: string, data: []u8, alloc := context.allocator) -> string {
-	p := join_path(t, dir, name, alloc)
-	err := os.write_entire_file(p, data)
-	testing.expectf(t, err == nil, "write %s failed: %v", p, err)
-	return p
-}
 
 @(test)
 parses_args_help_version_and_errors :: proc(t: ^testing.T) {
@@ -131,103 +65,44 @@ parses_args_help_version_and_errors :: proc(t: ^testing.T) {
 @(test)
 jq_core_flags_and_exit_codes :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	{
-		r := invoke_str({"-r", ".a"}, `{"a":"hi\n"}`); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "hi\n\n")
+	Exact_Case :: struct { args: []string, stdin_text: string, want_stdout: string }
+	for tc in ([?]Exact_Case{
+		{{"-r", ".a"}, `{"a":"hi\n"}`, "hi\n\n"},
+		{{"-j", ".[]"}, `["a","b"]`, "ab"},
+		{{"--raw-output0", ".[]"}, `["a","b"]`, "a\x00b\x00"},
+		{{"-c", "-S", "."}, `{"z":1,"a":2}`, "{\"a\":2,\"z\":1}\n"},
+		{{"--indent", "4", "."}, `[1]`, "[\n    1\n]\n"},
+		{{"--tab", "."}, `[1]`, "[\n\t1\n]\n"},
+		{{"-a", "."}, "\"é\"", "\"\\u00e9\"\n"},
+		{{"-c", "-s", "."}, "1\n2\n3\n", "[1,2,3]\n"},
+		{{"-R", "."}, "a\nb", "\"a\"\n\"b\"\n"},
+		{{"-R", "-c", "."}, "", ""},
+		{{"-Rs", "."}, "", "\"\"\n"},
+		{{"--seq", "-c", "."}, "\x1e1\n\x1e2\n", "\x1e1\n\x1e2\n"},
+		{{"--stream", "-c", "."}, `{"a":1}`, "[[\"a\"],1]\n[[\"a\"]]\n"},
+	}) {
+		expect_cli(t, tc.args, stdin_text = tc.stdin_text, want_stdout = tc.want_stdout)
 	}
-	{
-		r := invoke_str({"-j", ".[]"}, `["a","b"]`); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "ab")
+	Sub_Case :: struct { args: []string, stdin_text: Maybe(string), sub: string }
+	for tc in ([?]Sub_Case{
+		{{"-C", "-c", "."}, `{"a":1}`, "\e["},
+		{{"-n", "--arg", "x", "hi", "--argjson", "n", "[1,2]", "{$x,$n,named:$ARGS.named.x}"}, nil, "\"x\": \"hi\""},
+		{{"-n", "--args", "$ARGS.positional", "--", "a", "b"}, "", "\"a\""},
+		{{"-n", "[inputs]"}, "{\"x\":1}\n{\"x\":2}\n", "\"x\": 2"},
+		{{"--stream-errors", "-c", "."}, "{\"a\":1}\n{bad\n", "[[\"a\"],1]"},
+	}) {
+		expect_cli(t, tc.args, stdin_text = tc.stdin_text, stdout_contains = tc.sub)
 	}
-	{
-		r := invoke_str({"--raw-output0", ".[]"}, `["a","b"]`); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "a\x00b\x00")
-	}
-	{
-		r := invoke_str({"-c", "-S", "."}, `{"z":1,"a":2}`); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "{\"a\":2,\"z\":1}\n")
-	}
-	{
-		r := invoke_str({"--indent", "4", "."}, `[1]`); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "[\n    1\n]\n")
-	}
-	{
-		r := invoke_str({"--tab", "."}, `[1]`); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "[\n\t1\n]\n")
-	}
-	{
-		r := invoke_str({"-a", "."}, "\"é\""); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "\"\\u00e9\"\n")
-	}
-	{
-		r := invoke_str({"-C", "-c", "."}, `{"a":1}`); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect(t, strings.contains(r.stdout, "\e["), r.stdout)
-	}
-	{
-		r := invoke({"-n", "--arg", "x", "hi", "--argjson", "n", "[1,2]", "{$x,$n,named:$ARGS.named.x}"}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect(t, strings.contains(r.stdout, "\"x\": \"hi\""), r.stdout)
-	}
-	{
-		r := invoke_str({"-n", "--args", "$ARGS.positional", "--", "a", "b"}, ""); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect(t, strings.contains(r.stdout, "\"a\""), r.stdout)
-	}
-	{
-		r := invoke_str({"-n", "[inputs]"}, "{\"x\":1}\n{\"x\":2}\n"); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect(t, strings.contains(r.stdout, "\"x\": 2"), r.stdout)
-	}
-	{
-		r := invoke_str({"-c", "-s", "."}, "1\n2\n3\n"); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "[1,2,3]\n")
-	}
-	{
-		r := invoke_str({"-R", "."}, "a\nb"); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "\"a\"\n\"b\"\n")
-	}
-	{
-		r := invoke_str({"-R", "-c", "."}, ""); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "")
-	}
-	{
-		r := invoke_str({"-Rs", "."}, ""); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "\"\"\n")
-	}
-	{
-		r0 := invoke_str({"-e", "true"}, "null"); defer run_out_destroy(&r0); testing.expect_value(t, r0.code, 0)
-		r1 := invoke_str({"-e", "false"}, "null"); defer run_out_destroy(&r1); testing.expect_value(t, r1.code, 1)
-		r4 := invoke_str({"-e", "empty"}, "null"); defer run_out_destroy(&r4); testing.expect_value(t, r4.code, 4)
-		r3 := invoke_str({"[1,2"}, "null"); defer run_out_destroy(&r3); testing.expect_value(t, r3.code, 3)
-		r5 := invoke_str({"."}, "{bad"); defer run_out_destroy(&r5); testing.expect_value(t, r5.code, 5)
-		rh := invoke_str({"-n", `"oops" | halt_error(7)`}, ""); defer run_out_destroy(&rh); testing.expect_value(t, rh.code, 7)
-	}
-	{
-		r := invoke_str({"--seq", "-c", "."}, "\x1e1\n\x1e2\n"); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "\x1e1\n\x1e2\n")
-	}
-	{
-		r := invoke_str({"--stream", "-c", "."}, `{"a":1}`); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "[[\"a\"],1]\n[[\"a\"]]\n")
-	}
-	{
-		r := invoke_str({"--stream-errors", "-c", "."}, "{\"a\":1}\n{bad\n"); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect(t, strings.contains(r.stdout, "[[\"a\"],1]"), r.stdout)
+	Code_Case :: struct { args: []string, stdin_text: string, want_code: int }
+	for tc in ([?]Code_Case{
+		{{"-e", "true"}, "null", 0},
+		{{"-e", "false"}, "null", 1},
+		{{"-e", "empty"}, "null", 4},
+		{{"[1,2"}, "null", 3},
+		{{"."}, "{bad", 5},
+		{{"-n", `"oops" | halt_error(7)`}, "", 7},
+	}) {
+		expect_cli(t, tc.args, stdin_text = tc.stdin_text, want_code = tc.want_code)
 	}
 }
 
@@ -315,50 +190,26 @@ engine_features_explain_where_threads_dups_and_quarantine :: proc(t: ^testing.T)
 @(test)
 multiformat_query_and_to_conversion :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	{
-		r := invoke_str({"--from", "toml", "-c", ".pkg.name"}, "[pkg]\nname = \"stury\"\n"); defer run_out_destroy(&r)
+	Exact_Case :: struct { args: []string, input, want: string }
+	for tc in ([?]Exact_Case{
+		{{"--from", "toml", "-c", ".pkg.name"}, "[pkg]\nname = \"stury\"\n", "\"stury\"\n"},
+		{{"--from", "xml", "-c", ".root.item"}, "<root><item>hi</item></root>", "\"hi\"\n"},
+		{{"--from", "csv", "-c", ".a"}, "a,b\n1,2\n3,4\n", "\"1\"\n\"3\"\n"},
+		{{"--from", "xml", "--to", "xml", "-c", `.r.a.&["k"] = "2"`}, `<r><a aria-label="x">t</a></r>`, "<r><a aria-label=\"x\" k=\"2\">t</a></r>\n"},
+		{{"--from", "xml", "--to", "xml", "-c", `.`}, `<r><a aria-label="x">t</a></r>`, "<r><a aria-label=\"x\">t</a></r>\n"},
+	}) {
+		expect_cli(t, tc.args, stdin_text = tc.input, want_stdout = tc.want)
+	}
+	Sub_Case :: struct { args: []string, input, sub1, sub2: string }
+	for tc in ([?]Sub_Case{
+		{{"--to", "toml", "."}, `{"app":{"port":8080}}`, "[app]", "port = 8080"},
+		{{"--to", "xml", "."}, `{"root":{"item":"ok"}}`, "<root>", "<item>ok</item>"},
+		{{"--to", "csv", ".[]"}, `[{"a":1,"b":2},{"a":3,"b":4}]`, "a,b\n1,2\n3,4", ""},
+		{{"--from", "jsonc", "--to", "jsonc", "."}, "/* c */\n{\"a\":1}\n", "/* c */", "\"a\": 1"},
+	}) {
+		r := invoke_str(tc.args, tc.input); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "\"stury\"\n")
-	}
-	{
-		r := invoke_str({"--from", "xml", "-c", ".root.item"}, "<root><item>hi</item></root>"); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "\"hi\"\n")
-	}
-	{
-		r := invoke_str({"--from", "csv", "-c", ".a"}, "a,b\n1,2\n3,4\n"); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "\"1\"\n\"3\"\n")
-	}
-	{
-		r := invoke_str({"--to", "toml", "."}, `{"app":{"port":8080}}`); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect(t, strings.contains(r.stdout, "[app]") && strings.contains(r.stdout, "port = 8080"), r.stdout)
-	}
-	{
-		r := invoke_str({"--to", "xml", "."}, `{"root":{"item":"ok"}}`); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect(t, strings.contains(r.stdout, "<root>") && strings.contains(r.stdout, "<item>ok</item>"), r.stdout)
-	}
-	{
-		r := invoke_str({"--to", "csv", ".[]"}, `[{"a":1,"b":2},{"a":3,"b":4}]`); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect(t, strings.contains(r.stdout, "a,b\n1,2\n3,4"), r.stdout)
-	}
-	{
-		rx := invoke_str({"--from", "xml", "--to", "xml", "-c", `.r.a.&["k"] = "2"`}, `<r><a aria-label="x">t</a></r>`); defer run_out_destroy(&rx)
-		testing.expect_value(t, rx.code, 0)
-		testing.expect_value(t, rx.stdout, "<r><a aria-label=\"x\" k=\"2\">t</a></r>\n")
-	}
-	{
-		rs := invoke_str({"--from", "xml", "--to", "xml", "-c", `.`}, `<r><a aria-label="x">t</a></r>`); defer run_out_destroy(&rs)
-		testing.expect_value(t, rs.code, 0)
-		testing.expect_value(t, rs.stdout, "<r><a aria-label=\"x\">t</a></r>\n")
-	}
-	{
-		rj := invoke_str({"--from", "jsonc", "--to", "jsonc", "."}, "/* c */\n{\"a\":1}\n"); defer run_out_destroy(&rj)
-		testing.expect_value(t, rj.code, 0)
-		testing.expect(t, strings.contains(rj.stdout, "/* c */") && strings.contains(rj.stdout, "\"a\": 1"), rj.stdout)
+		testing.expect(t, strings.contains(r.stdout, tc.sub1) && (tc.sub2 == "" || strings.contains(r.stdout, tc.sub2)), r.stdout)
 	}
 }
 
@@ -600,28 +451,32 @@ format_options_isolation_and_edges :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
 
-	// XML `--infer` & TSV `--infer` + `--delimiter`.
+	// XML `--infer` & TSV `--infer` + `--delimiter` + CSV `--ragged`/`--lazy-quotes`/`--grow-header`.
+	Opt_Case :: struct { args: []string, input, want: string }
+	for tc in ([?]Opt_Case{
+		{{"--from", "xml", "--infer", "-c", ".r.n == 5"}, `<r><n>5</n></r>`, "true\n"},
+		{{"--from", "tsv", "--infer", "-c", ".a == 1"}, "a\tb\n1\tx\n", "true\n"},
+		{{"--from", "csv", "--delimiter", ";", "-c", ".b"}, "a;b\n1;hi\n", "\"hi\"\n"},
+		{{"--from", "csv", "--ragged", "--lazy-quotes", "-c", ".b"}, "a,b\n1\n2,ok\n", "null\n\"ok\"\n"},
+		{{"--to", "csv", "--grow-header", ".[]"}, `[{"a":1},{"a":2,"b":3}]`, "a,b\n1,\n2,3\n"},
+		// Output flags: `-r -a`, `NaN` slot 0 color, negative filter, duplicate `--arg`, `localtime`.
+		{{"-r", "-a", "."}, `"é"`, "\"\\u00e9\"\n"},
+		{{"-C", "-c", "nan"}, "null", "\e[0;90mnull\e[0m\n"},
+		{{"-1"}, `{"x":1}`, "-1\n"},
+		{{"-n", "--arg", "k", "first", "--arg", "k", "second", "$k"}, "", "\"first\"\n"},
+		{{"-n", "-c", "0 | localtime | length"}, "", "8\n"},
+	}) {
+		expect_cli(t, tc.args, stdin_text = tc.input, want_stdout = tc.want)
+	}
+	expect_cli(t, {"--raw-output0", "."}, stdin_text = "\"a\\u0000b\"", want_code = 5)
 	{
-		rx := invoke_str({"--from", "xml", "--infer", "-c", ".r.n == 5"}, `<r><n>5</n></r>`); defer run_out_destroy(&rx)
-		testing.expect_value(t, rx.code, 0); testing.expect_value(t, rx.stdout, "true\n")
-
-		rt := invoke_str({"--from", "tsv", "--infer", "-c", ".a == 1"}, "a\tb\n1\tx\n"); defer run_out_destroy(&rt)
-		testing.expect_value(t, rt.code, 0); testing.expect_value(t, rt.stdout, "true\n")
-
-		rd := invoke_str({"--from", "csv", "--delimiter", ";", "-c", ".b"}, "a;b\n1;hi\n"); defer run_out_destroy(&rd)
-		testing.expect_value(t, rd.code, 0); testing.expect_value(t, rd.stdout, "\"hi\"\n")
-
-		rr := invoke_str({"--from", "csv", "--ragged", "--lazy-quotes", "-c", ".b"}, "a,b\n1\n2,ok\n"); defer run_out_destroy(&rr)
-		testing.expect_value(t, rr.code, 0); testing.expect_value(t, rr.stdout, "null\n\"ok\"\n")
-
-		rg := invoke_str({"--to", "csv", "--grow-header", ".[]"}, `[{"a":1},{"a":2,"b":3}]`); defer run_out_destroy(&rg)
-		testing.expect_value(t, rg.code, 0); testing.expect_value(t, rg.stdout, "a,b\n1,\n2,3\n")
+		rsr := invoke_str({"--seq", "-r", ".a"}, "\x1e{\"a\":\"hi\"}\n"); defer run_out_destroy(&rsr)
+		testing.expect_value(t, rsr.code, 0); testing.expect(t, rsr.stderr == "", rsr.stderr); testing.expect_value(t, rsr.stdout, "hi\n")
 	}
 	// JSONC multi-line auto-detected from extension parses as single document, never Concatenated.
 	{
 		jc_p := write_tmp_file(t, dir, "cfg.jsonc", transmute([]u8)string("{\n  // c\n  \"a\": 1,\n  \"b\": 2\n}\n")); defer delete(jc_p)
-		r := invoke({"-c", ".a + .b", jc_p}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0); testing.expect_value(t, r.stdout, "3\n")
+		expect_cli(t, {"-c", ".a + .b", jc_p}, want_stdout = "3\n")
 	}
 	// Missing file continues to subsequent valid file and exits 2.
 	{
@@ -635,31 +490,7 @@ format_options_isolation_and_edges :: proc(t: ^testing.T) {
 	{
 		c1 := write_tmp_file(t, dir, "c1.csv", transmute([]u8)string("a,b\n1,x\n")); defer delete(c1)
 		c2 := write_tmp_file(t, dir, "c2.csv", transmute([]u8)string("a,b\n2,y\n")); defer delete(c2)
-		r := invoke({"--from", "csv", "-n", "-c", "[inputs | .b]", c1, c2}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0); testing.expect_value(t, r.stdout, "[\"x\",\"y\"]\n")
-	}
-	// Output flags: `-r -a`, `--raw-output0` NUL error, `--seq -r` no RS before raw strings, `NaN` slot 0 color, negative filter, duplicate `--arg`.
-	{
-		ra := invoke_str({"-r", "-a", "."}, `"é"`); defer run_out_destroy(&ra)
-		testing.expect_value(t, ra.code, 0); testing.expect_value(t, ra.stdout, "\"\\u00e9\"\n")
-
-		rnul := invoke_str({"--raw-output0", "."}, "\"a\\u0000b\""); defer run_out_destroy(&rnul)
-		testing.expect_value(t, rnul.code, 5)
-
-		rsr := invoke_str({"--seq", "-r", ".a"}, "\x1e{\"a\":\"hi\"}\n"); defer run_out_destroy(&rsr)
-		testing.expect_value(t, rsr.code, 0); testing.expect(t, rsr.stderr == "", rsr.stderr); testing.expect_value(t, rsr.stdout, "hi\n")
-
-		rnan := invoke_str({"-C", "-c", "nan"}, "null"); defer run_out_destroy(&rnan)
-		testing.expect_value(t, rnan.code, 0); testing.expect_value(t, rnan.stdout, "\e[0;90mnull\e[0m\n")
-
-		rneg := invoke_str({"-1"}, `{"x":1}`); defer run_out_destroy(&rneg)
-		testing.expect_value(t, rneg.code, 0); testing.expect_value(t, rneg.stdout, "-1\n")
-
-		rdup := invoke_str({"-n", "--arg", "k", "first", "--arg", "k", "second", "$k"}, ""); defer run_out_destroy(&rdup)
-		testing.expect_value(t, rdup.code, 0); testing.expect_value(t, rdup.stdout, "\"first\"\n")
-
-		rloc := invoke_str({"-n", "-c", "0 | localtime | length"}, ""); defer run_out_destroy(&rloc)
-		testing.expect_value(t, rloc.code, 0); testing.expect_value(t, rloc.stdout, "8\n")
+		expect_cli(t, {"--from", "csv", "-n", "-c", "[inputs | .b]", c1, c2}, want_stdout = "[\"x\",\"y\"]\n")
 	}
 	// Streaming delimited spans handle unterminated final LF lines without looping.
 	{
@@ -1176,85 +1007,29 @@ cli_xml_arrays_always_and_schema_end_to_end :: proc(t: ^testing.T) {
 	xml_two :: `<root><title>hello</title><item>a</item><item>b</item></root>`
 	xml_file := write_tmp_file(t, dir, "one.xml", transmute([]u8)string(xml_one)); defer delete(xml_file)
 
-	// 1. Query with `--xml-arrays=always` (both `=` and space forms) + jq indexing & JSONPath.
-	{
-		r := invoke_str({"--from", "xml", "--xml-arrays=always", "-c", ".root.item[0]"}, xml_one); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "\"only\"\n")
-
-		r2 := invoke_str({"--from", "xml", "--xml-arrays", "always", "-c", "."}, xml_one); defer run_out_destroy(&r2)
-		testing.expect_value(t, r2.code, 0)
-		testing.expect_value(t, r2.stdout, "{\"root\":{\"title\":[\"hello\"],\"item\":[\"only\"]}}\n")
-
-		rjp := invoke_str({"--from", "xml", "--xml-arrays=always", "--jsonpath", "-c", "$.root.item[0]"}, xml_one); defer run_out_destroy(&rjp)
-		testing.expect_value(t, rjp.code, 0)
-		testing.expect_value(t, rjp.stdout, "\"only\"\n")
-
-		// Auto-detected `.xml` file without `--from`.
-		rf := invoke({"--xml-arrays=always", "-c", ".root.item[0]", xml_file}); defer run_out_destroy(&rf)
-		testing.expect_value(t, rf.code, 0)
-		testing.expect_value(t, rf.stdout, "\"only\"\n")
-	}
-
-	// 2. Query with `--xml-arrays=schema --schema ...` (jq + JSONPath + slurp).
-	{
-		r := invoke_str({"--from", "xml", "--xml-arrays=schema", "--schema", schema_path, "-c", "."}, xml_one); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "{\"root\":{\"title\":\"hello\",\"item\":[\"only\"]}}\n")
-
-		r0 := invoke_str({"--from", "xml", "--xml-arrays=schema", "--schema", schema_path, "-r", ".root.item[0]"}, xml_one); defer run_out_destroy(&r0)
-		testing.expect_value(t, r0.code, 0)
-		testing.expect_value(t, r0.stdout, "only\n")
-
-		rjp := invoke_str({"--from", "xml", "--xml-arrays=schema", "--schema", schema_path, "--jsonpath", "-c", "$.root.item[0]"}, xml_one); defer run_out_destroy(&rjp)
-		testing.expect_value(t, rjp.code, 0)
-		testing.expect_value(t, rjp.stdout, "\"only\"\n")
-
-		rs := invoke_str({"--from", "xml", "--xml-arrays=schema", "--schema", schema_path, "-s", "-c", ".[0].root.item[0]"}, xml_one); defer run_out_destroy(&rs)
-		testing.expect_value(t, rs.code, 0)
-		testing.expect_value(t, rs.stdout, "\"only\"\n")
-	}
-
-	// 3. `fmt --from xml --to json` under `always` and `schema` (direct stream & buffered `--check` path), plus XML roundtrip.
-	{
-		ra := invoke_str({"fmt", "--from", "xml", "--to", "json", "--xml-arrays=always", "-c"}, xml_one); defer run_out_destroy(&ra)
-		testing.expect_value(t, ra.code, 0)
-		testing.expect_value(t, ra.stdout, "{\"root\":{\"title\":[\"hello\"],\"item\":[\"only\"]}}\n")
-
-		rs := invoke_str({"fmt", "--from", "xml", "--to", "json", "--xml-arrays=schema", "--schema", schema_path, "-c"}, xml_one); defer run_out_destroy(&rs)
-		testing.expect_value(t, rs.code, 0)
-		testing.expect_value(t, rs.stdout, "{\"root\":{\"title\":\"hello\",\"item\":[\"only\"]}}\n")
-
-		rx := invoke_str({"fmt", "--from", "xml", "--to", "xml", "--xml-arrays=always", "-c"}, xml_one); defer run_out_destroy(&rx)
-		testing.expect_value(t, rx.code, 0)
-		testing.expect_value(t, rx.stdout, xml_one+"\n")
-
-		// Buffered `fmt --check` with `--xml-arrays=schema --to xml` confirms identical formatting.
-		rchk := invoke({"fmt", "--from", "xml", "--to", "xml", "--xml-arrays=schema", "--schema", schema_path, "-c", "--check", xml_file}); defer run_out_destroy(&rchk)
-		testing.expect_value(t, rchk.code, 1) // `one.xml` has no trailing newline, so `--check` reports unformatted (exercises buffered path!)
-	}
-
-	// 4. `check` and `validate` with `--xml-arrays=schema` and `--xml-arrays=always`.
-	{
-		// Single `<item>` passes schema expecting `"type": "array"` when `--xml-arrays=schema` is set.
-		rc1 := invoke_str({"check", "--from", "xml", "--xml-arrays=schema", "--schema", schema_path}, xml_one); defer run_out_destroy(&rc1)
-		testing.expect_value(t, rc1.code, 0)
-
-		// Multiple `<item>` also passes.
-		rc2 := invoke_str({"check", "--from", "xml", "--xml-arrays=schema", "--schema", schema_path}, xml_two); defer run_out_destroy(&rc2)
-		testing.expect_value(t, rc2.code, 0)
-
-		// Under `--xml-arrays=always`, `title` is wrapped as `["hello"]`, which fails `"title": {"type": "string"}` (`EXIT_FALSY` = 1).
-		rc_always_fail := invoke_str({"check", "--from", "xml", "--xml-arrays=always", "--schema", schema_path}, xml_one); defer run_out_destroy(&rc_always_fail)
-		testing.expect_value(t, rc_always_fail.code, 1)
-
-		// Missing required `item` fails under `--xml-arrays=schema` (`EXIT_FALSY` = 1).
-		rc_miss := invoke_str({"check", "--from", "xml", "--xml-arrays=schema", "--schema", schema_path}, `<root><title>hello</title></root>`); defer run_out_destroy(&rc_miss)
-		testing.expect_value(t, rc_miss.code, 1)
-
-		// `validate --from xml --xml-arrays=always` validates syntax cleanly.
-		rv := invoke_str({"validate", "--from", "xml", "--xml-arrays=always"}, xml_one); defer run_out_destroy(&rv)
-		testing.expect_value(t, rv.code, 0)
+	// 1-3. Query (`always` / `schema` across jq, JSONPath, slurp, file) and `fmt` roundtrip.
+	Xml_Arr_Case :: struct { args: []string, input: Maybe(string), want_code: int, want_stdout: Maybe(string) }
+	for tc in ([?]Xml_Arr_Case{
+		{{"--from", "xml", "--xml-arrays=always", "-c", ".root.item[0]"}, xml_one, 0, "\"only\"\n"},
+		{{"--from", "xml", "--xml-arrays", "always", "-c", "."}, xml_one, 0, "{\"root\":{\"title\":[\"hello\"],\"item\":[\"only\"]}}\n"},
+		{{"--from", "xml", "--xml-arrays=always", "--jsonpath", "-c", "$.root.item[0]"}, xml_one, 0, "\"only\"\n"},
+		{{"--xml-arrays=always", "-c", ".root.item[0]", xml_file}, nil, 0, "\"only\"\n"},
+		{{"--from", "xml", "--xml-arrays=schema", "--schema", schema_path, "-c", "."}, xml_one, 0, "{\"root\":{\"title\":\"hello\",\"item\":[\"only\"]}}\n"},
+		{{"--from", "xml", "--xml-arrays=schema", "--schema", schema_path, "-r", ".root.item[0]"}, xml_one, 0, "only\n"},
+		{{"--from", "xml", "--xml-arrays=schema", "--schema", schema_path, "--jsonpath", "-c", "$.root.item[0]"}, xml_one, 0, "\"only\"\n"},
+		{{"--from", "xml", "--xml-arrays=schema", "--schema", schema_path, "-s", "-c", ".[0].root.item[0]"}, xml_one, 0, "\"only\"\n"},
+		{{"fmt", "--from", "xml", "--to", "json", "--xml-arrays=always", "-c"}, xml_one, 0, "{\"root\":{\"title\":[\"hello\"],\"item\":[\"only\"]}}\n"},
+		{{"fmt", "--from", "xml", "--to", "json", "--xml-arrays=schema", "--schema", schema_path, "-c"}, xml_one, 0, "{\"root\":{\"title\":\"hello\",\"item\":[\"only\"]}}\n"},
+		{{"fmt", "--from", "xml", "--to", "xml", "--xml-arrays=always", "-c"}, xml_one, 0, xml_one + "\n"},
+		{{"fmt", "--from", "xml", "--to", "xml", "--xml-arrays=schema", "--schema", schema_path, "-c", "--check", xml_file}, nil, 1, nil},
+		// 4. `check` and `validate` with `--xml-arrays=schema` and `--xml-arrays=always`.
+		{{"check", "--from", "xml", "--xml-arrays=schema", "--schema", schema_path}, xml_one, 0, nil},
+		{{"check", "--from", "xml", "--xml-arrays=schema", "--schema", schema_path}, xml_two, 0, nil},
+		{{"check", "--from", "xml", "--xml-arrays=always", "--schema", schema_path}, xml_one, 1, nil},
+		{{"check", "--from", "xml", "--xml-arrays=schema", "--schema", schema_path}, `<root><title>hello</title></root>`, 1, nil},
+		{{"validate", "--from", "xml", "--xml-arrays=always"}, xml_one, 0, nil},
+	}) {
+		expect_cli(t, tc.args, stdin_text = tc.input, want_code = tc.want_code, want_stdout = tc.want_stdout)
 	}
 
 	// 5. Usage errors (exit code 2): invalid value, missing `--schema`, non-XML `--from` / resolved format, disallowed verbs.
@@ -1514,46 +1289,21 @@ cli_with_relational_joins_and_aux_demand :: proc(t: ^testing.T) {
 	w_bad := strings.concatenate({"users=", bad_json}); defer delete(w_bad)
 	w_missing := strings.concatenate({"users=", missing_p}); defer delete(w_missing)
 
-	// 1. `hash_join`, `left_join`, `semi_join`, `anti_join`, `index_by` + `lookup`.
-	{
-		rh := invoke({"--with", w_users, "-c", `hash_join($users; .uid; .id) | map({oid: .[0].oid, who: .[1].name})`, orders_json}); defer run_out_destroy(&rh)
-		testing.expect_value(t, rh.code, 0)
-		testing.expect_value(t, rh.stdout, `[{"oid":10,"who":"ada"},{"oid":12,"who":"bob"}]`+"\n")
-
-		rl := invoke({"--with", w_users, "-c", `left_join($users; .uid; .id) | map({oid: .[0].oid, who: (.[1].name // "none")})`, orders_json}); defer run_out_destroy(&rl)
-		testing.expect_value(t, rl.code, 0)
-		testing.expect_value(t, rl.stdout, `[{"oid":10,"who":"ada"},{"oid":11,"who":"none"},{"oid":12,"who":"bob"}]`+"\n")
-
-		rs := invoke({"--with", w_users, "-c", `semi_join($users; .uid; .id) | map(.oid)`, orders_json}); defer run_out_destroy(&rs)
-		testing.expect_value(t, rs.code, 0)
-		testing.expect_value(t, rs.stdout, "[10,12]\n")
-
-		ra := invoke({"--with", w_users, "-c", `anti_join($users; .uid; .id) | map(.oid)`, orders_json}); defer run_out_destroy(&ra)
-		testing.expect_value(t, ra.code, 0)
-		testing.expect_value(t, ra.stdout, "[11]\n")
-
-		ri := invoke({w_users_eq, "-c", `($users | index_by(.id)) as $u | map({oid, who: (lookup($u; .uid).name // null)})`, orders_json}); defer run_out_destroy(&ri)
-		testing.expect_value(t, ri.code, 0)
-		testing.expect_value(t, ri.stdout, `[{"oid":10,"who":"ada"},{"oid":11,"who":null},{"oid":12,"who":"bob"}]`+"\n")
-	}
-
-	// 2. Explicit format prefix (`csv:`, `ndjson:`) and extension auto-detection (`.csv`, `.yaml`).
-	{
-		rc1 := invoke({"--with", w_csv_fmt, "-c", `hash_join($users; .uid | tostring; .id) | map({oid: .[0].oid, who: .[1].name})`, orders_json}); defer run_out_destroy(&rc1)
-		testing.expect_value(t, rc1.code, 0)
-		testing.expect_value(t, rc1.stdout, `[{"oid":10,"who":"ada"},{"oid":12,"who":"bob"}]`+"\n")
-
-		rc2 := invoke({"--with", w_csv_ext, "--infer", "-c", `hash_join($users; .uid; .id) | map({oid: .[0].oid, who: .[1].name})`, orders_json}); defer run_out_destroy(&rc2)
-		testing.expect_value(t, rc2.code, 0)
-		testing.expect_value(t, rc2.stdout, `[{"oid":10,"who":"ada"},{"oid":12,"who":"bob"}]`+"\n")
-
-		rnd := invoke({"--with", w_nd_fmt, "-c", `hash_join($users; .uid; .id) | map({oid: .[0].oid, who: .[1].name})`, orders_json}); defer run_out_destroy(&rnd)
-		testing.expect_value(t, rnd.code, 0)
-		testing.expect_value(t, rnd.stdout, `[{"oid":10,"who":"ada"},{"oid":12,"who":"bob"}]`+"\n")
-
-		ry := invoke({"--with", w_yaml_ext, "-c", `hash_join($users; .uid; .id) | map({oid: .[0].oid, who: .[1].name})`, orders_json}); defer run_out_destroy(&ry)
-		testing.expect_value(t, ry.code, 0)
-		testing.expect_value(t, ry.stdout, `[{"oid":10,"who":"ada"},{"oid":12,"who":"bob"}]`+"\n")
+	// 1-2. `hash_join`, `left_join`, `semi_join`, `anti_join`, `index_by` + `lookup`, explicit prefixes & ext auto-detect.
+	want_inner :: `[{"oid":10,"who":"ada"},{"oid":12,"who":"bob"}]` + "\n"
+	Join_Case :: struct { args: []string, want: string }
+	for jc in ([?]Join_Case{
+		{{"--with", w_users, "-c", `hash_join($users; .uid; .id) | map({oid: .[0].oid, who: .[1].name})`, orders_json}, want_inner},
+		{{"--with", w_users, "-c", `left_join($users; .uid; .id) | map({oid: .[0].oid, who: (.[1].name // "none")})`, orders_json}, `[{"oid":10,"who":"ada"},{"oid":11,"who":"none"},{"oid":12,"who":"bob"}]` + "\n"},
+		{{"--with", w_users, "-c", `semi_join($users; .uid; .id) | map(.oid)`, orders_json}, "[10,12]\n"},
+		{{"--with", w_users, "-c", `anti_join($users; .uid; .id) | map(.oid)`, orders_json}, "[11]\n"},
+		{{w_users_eq, "-c", `($users | index_by(.id)) as $u | map({oid, who: (lookup($u; .uid).name // null)})`, orders_json}, `[{"oid":10,"who":"ada"},{"oid":11,"who":null},{"oid":12,"who":"bob"}]` + "\n"},
+		{{"--with", w_csv_fmt, "-c", `hash_join($users; .uid | tostring; .id) | map({oid: .[0].oid, who: .[1].name})`, orders_json}, want_inner},
+		{{"--with", w_csv_ext, "--infer", "-c", `hash_join($users; .uid; .id) | map({oid: .[0].oid, who: .[1].name})`, orders_json}, want_inner},
+		{{"--with", w_nd_fmt, "-c", `hash_join($users; .uid; .id) | map({oid: .[0].oid, who: .[1].name})`, orders_json}, want_inner},
+		{{"--with", w_yaml_ext, "-c", `hash_join($users; .uid; .id) | map({oid: .[0].oid, who: .[1].name})`, orders_json}, want_inner},
+	}) {
+		expect_cli(t, jc.args, want_stdout = jc.want)
 	}
 
 	// 3. Partial pruning on aux source (`$users[.uid].name`) verified via `--explain`.
@@ -1604,8 +1354,8 @@ cli_with_relational_joins_and_aux_demand :: proc(t: ^testing.T) {
 	}
 
 	// 6. Relative Unix paths containing colons (`dir:1/users.json` and `v1:users.json`) resolve when existing on disk.
+	tag := rand.uint64(); _ = tag
 	when ODIN_OS != .Windows {
-		tag := rand.uint64()
 		colon_dir := fmt.aprintf(".stury-colon-%d:1", tag); defer delete(colon_dir)
 		if os.make_directory(colon_dir) == nil {
 			defer _ = os.remove_all(colon_dir)
@@ -1804,27 +1554,6 @@ cli_unified_table_markdown_html_one_doc_and_tsan_parallel :: proc(t: ^testing.T)
 		r_open := invoke({"--to", "table", ".", good_f, miss_f}); defer run_out_destroy(&r_open)
 		testing.expect_value(t, r_open.code, 2)
 		testing.expect_value(t, r_open.stdout, "")
-	}
-}
-
-@(test)
-cli_binary_tty_refusal_names_format :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	{
-		rc := invoke({"--to", "cbor", "."}, transmute([]u8)string(`{"a":1}`), stdout_tty = true); defer run_out_destroy(&rc)
-		testing.expect_value(t, rc.code, 2)
-		testing.expect(t, strings.contains(rc.stderr, "binary CBOR output"), rc.stderr)
-	}
-	{
-		rm := invoke({"--to", "msgpack", "."}, transmute([]u8)string(`{"a":1}`), stdout_tty = true); defer run_out_destroy(&rm)
-		testing.expect_value(t, rm.code, 2)
-		testing.expect(t, strings.contains(rm.stderr, "binary MessagePack output"), rm.stderr)
-		testing.expect(t, !strings.contains(rm.stderr, "CBOR"), rm.stderr)
-	}
-	{
-		rmc := invoke({"--to", "msgpack:compact", "."}, transmute([]u8)string(`{"a":1}`), stdout_tty = true); defer run_out_destroy(&rmc)
-		testing.expect_value(t, rmc.code, 2)
-		testing.expect(t, strings.contains(rmc.stderr, "binary MessagePack output"), rmc.stderr)
 	}
 }
 
@@ -2271,112 +2000,62 @@ dups_first_and_halt_error_all_routes :: proc(t: ^testing.T) {
 	dnd := write_tmp_file(t, dir, "d.ndjson", transmute([]u8)string("{\"a\":1,\"a\":2}\n{\"a\":3,\"a\":4}\n")); defer delete(dnd)
 	dyaml := write_tmp_file(t, dir, "d.yaml", transmute([]u8)string("a: 1\na: 2\n")); defer delete(dyaml)
 
-	r1 := invoke_str({"-c", "--dups", "first", "."}, `{"a":1,"a":2}`); defer run_out_destroy(&r1)
-	testing.expect_value(t, r1.code, 0)
-	testing.expect_value(t, r1.stdout, "{\"a\":1}\n")
-
-	for args in ([][]string{
-		{"-c", "--dups", "first", ".", djson},
-		{"-c", "--threads", "1", "--dups", "first", ".", djson},
-		{"-c", "--threads", "4", "--dups", "first", ".", djson},
+	Dups_Case :: struct { args: []string, stdin_text: Maybe(string), want_code: int, want_stdout: Maybe(string) }
+	for dc in ([?]Dups_Case{
+		{{"-c", "--dups", "first", "."}, `{"a":1,"a":2}`, 0, "{\"a\":1}\n"},
+		{{"-c", "--dups", "first", ".", djson}, nil, 0, "{\"a\":1}\n"},
+		{{"-c", "--threads", "1", "--dups", "first", ".", djson}, nil, 0, "{\"a\":1}\n"},
+		{{"-c", "--threads", "4", "--dups", "first", ".", djson}, nil, 0, "{\"a\":1}\n"},
+		{{"-c", "--dups", "first", ".a", djson}, nil, 0, "1\n"},
+		{{"-c", "--dups", "first", ".x", dnest}, nil, 0, "{\"k\":1}\n"},
+		{{"-c", "--dups", "first", ".", djson, djson2}, nil, 0, "{\"a\":1}\n{\"b\":10}\n"},
+		{{"-c", "-s", "--dups", "first", ".", djson}, nil, 0, "[{\"a\":1}]\n"},
+		{{"-c", "--dups", "first", ".", dnd}, nil, 0, "{\"a\":1}\n{\"a\":3}\n"},
+		{{"-c", "--from", "ndjson", "--dups", "first", "."}, "{\"a\":1,\"a\":2}\n{\"a\":3,\"a\":4}\n", 0, "{\"a\":1}\n{\"a\":3}\n"},
+		{{"-c", "--dups", "first", ".", dyaml}, nil, 0, "{\"a\":1}\n"},
+		{{"-c", "--from", "csv", "--dups", "first", "."}, "a,a\n1,2\n", 0, "{\"a\":\"1\"}\n"},
+		{{"--dups", "refuse", ".", djson}, nil, 5, nil},
 	}) {
-		rf := invoke(args); defer run_out_destroy(&rf)
-		testing.expect_value(t, rf.code, 0)
-		testing.expect_value(t, rf.stdout, "{\"a\":1}\n")
+		expect_cli(t, dc.args, stdin_text = dc.stdin_text, want_code = dc.want_code, want_stdout = dc.want_stdout)
 	}
-
-	rp := invoke({"-c", "--dups", "first", ".a", djson}); defer run_out_destroy(&rp)
-	testing.expect_value(t, rp.code, 0)
-	testing.expect_value(t, rp.stdout, "1\n")
-
-	rn := invoke({"-c", "--dups", "first", ".x", dnest}); defer run_out_destroy(&rn)
-	testing.expect_value(t, rn.code, 0)
-	testing.expect_value(t, rn.stdout, "{\"k\":1}\n")
-
-	rm := invoke({"-c", "--dups", "first", ".", djson, djson2}); defer run_out_destroy(&rm)
-	testing.expect_value(t, rm.code, 0)
-	testing.expect_value(t, rm.stdout, "{\"a\":1}\n{\"b\":10}\n")
-
-	rs := invoke({"-c", "-s", "--dups", "first", ".", djson}); defer run_out_destroy(&rs)
-	testing.expect_value(t, rs.code, 0)
-	testing.expect_value(t, rs.stdout, "[{\"a\":1}]\n")
-
-	rndf := invoke({"-c", "--dups", "first", ".", dnd}); defer run_out_destroy(&rndf)
-	testing.expect_value(t, rndf.code, 0)
-	testing.expect_value(t, rndf.stdout, "{\"a\":1}\n{\"a\":3}\n")
-
-	rnds := invoke_str({"-c", "--from", "ndjson", "--dups", "first", "."}, "{\"a\":1,\"a\":2}\n{\"a\":3,\"a\":4}\n"); defer run_out_destroy(&rnds)
-	testing.expect_value(t, rnds.code, 0)
-	testing.expect_value(t, rnds.stdout, "{\"a\":1}\n{\"a\":3}\n")
-
-	ry := invoke({"-c", "--dups", "first", ".", dyaml}); defer run_out_destroy(&ry)
-	testing.expect_value(t, ry.code, 0)
-	testing.expect_value(t, ry.stdout, "{\"a\":1}\n")
-
-	rcsv := invoke_str({"-c", "--from", "csv", "--dups", "first", "."}, "a,a\n1,2\n"); defer run_out_destroy(&rcsv)
-	testing.expect_value(t, rcsv.code, 0)
-	testing.expect_value(t, rcsv.stdout, "{\"a\":\"1\"}\n")
-
-	rref := invoke({"--dups", "refuse", ".", djson}); defer run_out_destroy(&rref)
-	testing.expect_value(t, rref.code, 5)
 
 	// 2. `halt_error` prints its message consistently across all query routes (verbatim strings, JSON + `\n` for non-strings).
 	hf := write_tmp_file(t, dir, "h.json", transmute([]u8)string("\"x\"\n")); defer delete(hf)
 	rf_txt := write_tmp_file(t, dir, "h.txt", transmute([]u8)string("x\n")); defer delete(rf_txt)
 
-	check_halt :: proc(t: ^testing.T, label: string, r: Run_Out, want_code: int, want_out, want_err: string) {
-		testing.expectf(t, r.code == want_code, "%s: code got %d want %d (stderr=%q)", label, r.code, want_code, r.stderr)
-		testing.expectf(t, r.stdout == want_out, "%s: stdout got %q want %q", label, r.stdout, want_out)
-		testing.expectf(t, r.stderr == want_err, "%s: stderr got %q want %q", label, r.stderr, want_err)
+	Halt_Case :: struct {
+		label:      string,
+		args:       []string,
+		stdin_text: Maybe(string),
+		want_code:  int,
+		want_out:   string,
+		want_err:   string,
 	}
-
-	r_n := invoke({"-n", `"x" | halt_error`}); defer run_out_destroy(&r_n)
-	check_halt(t, "-n", r_n, 5, "", "x")
-
-	r_f := invoke({"halt_error", hf}); defer run_out_destroy(&r_f)
-	check_halt(t, "file", r_f, 5, "", "x")
-
-	r_t4 := invoke({"--threads", "4", "halt_error", hf}); defer run_out_destroy(&r_t4)
-	check_halt(t, "threads 4", r_t4, 5, "", "x")
-
-	r_s := invoke_str({"halt_error"}, "\"x\"\n"); defer run_out_destroy(&r_s)
-	check_halt(t, "stdin", r_s, 5, "", "x")
-
-	r_rs := invoke_str({"-R", "halt_error"}, "x\n"); defer run_out_destroy(&r_rs)
-	check_halt(t, "-R stdin", r_rs, 5, "", "x")
-
-	r_rf := invoke({"-R", "halt_error", rf_txt}); defer run_out_destroy(&r_rf)
-	check_halt(t, "-R file", r_rf, 5, "", "x")
-
-	r_st := invoke_str({"--stream", `"x" | halt_error`}, "[1]\n"); defer run_out_destroy(&r_st)
-	check_halt(t, "--stream stdin", r_st, 5, "", "x")
-
-	r_stf := invoke({"--stream", `"x" | halt_error`, hf}); defer run_out_destroy(&r_stf)
-	check_halt(t, "--stream file", r_stf, 5, "", "x")
-
-	r_csv := invoke_str({"--from", "csv", `"x" | halt_error`}, "a\n1\n"); defer run_out_destroy(&r_csv)
-	check_halt(t, "csv stdin", r_csv, 5, "", "x")
-
-	r_slurp := invoke_str({"-s", `"x" | halt_error`}, "1 2\n"); defer run_out_destroy(&r_slurp)
-	check_halt(t, "-s stdin", r_slurp, 5, "", "x")
-
-	r_c7 := invoke_str({"halt_error(7)"}, "\"boom\"\n"); defer run_out_destroy(&r_c7)
-	check_halt(t, "halt_error(7)", r_c7, 7, "", "boom")
-
-	r_c0 := invoke_str({"halt_error(0)"}, "\"ok\"\n"); defer run_out_destroy(&r_c0)
-	check_halt(t, "halt_error(0)", r_c0, 0, "", "ok")
-
-	r_nl := invoke_str({`"missing x\n" | halt_error(1)`}, "null"); defer run_out_destroy(&r_nl)
-	check_halt(t, "string with newline", r_nl, 1, "", "missing x\n")
-
-	r_num := invoke_str({`123 | halt_error(2)`}, "null"); defer run_out_destroy(&r_num)
-	check_halt(t, "non-string halt_error", r_num, 2, "", "123\n")
-
-	r_null := invoke_str({"null | halt_error"}, "1\n"); defer run_out_destroy(&r_null)
-	check_halt(t, "null | halt_error", r_null, 5, "", "")
-
-	r_flush := invoke_str({`1, ("err" | halt_error)`}, "0\n"); defer run_out_destroy(&r_flush)
-	check_halt(t, "stdout flushed before halt_error", r_flush, 5, "1\n", "err")
+	for hc in ([?]Halt_Case{
+		{"-n", {"-n", `"x" | halt_error`}, nil, 5, "", "x"},
+		{"file", {"halt_error", hf}, nil, 5, "", "x"},
+		{"threads 4", {"--threads", "4", "halt_error", hf}, nil, 5, "", "x"},
+		{"stdin", {"halt_error"}, "\"x\"\n", 5, "", "x"},
+		{"-R stdin", {"-R", "halt_error"}, "x\n", 5, "", "x"},
+		{"-R file", {"-R", "halt_error", rf_txt}, nil, 5, "", "x"},
+		{"--stream stdin", {"--stream", `"x" | halt_error`}, "[1]\n", 5, "", "x"},
+		{"--stream file", {"--stream", `"x" | halt_error`, hf}, nil, 5, "", "x"},
+		{"csv stdin", {"--from", "csv", `"x" | halt_error`}, "a\n1\n", 5, "", "x"},
+		{"-s stdin", {"-s", `"x" | halt_error`}, "1 2\n", 5, "", "x"},
+		{"halt_error(7)", {"halt_error(7)"}, "\"boom\"\n", 7, "", "boom"},
+		{"halt_error(0)", {"halt_error(0)"}, "\"ok\"\n", 0, "", "ok"},
+		{"string with newline", {`"missing x\n" | halt_error(1)`}, "null", 1, "", "missing x\n"},
+		{"non-string halt_error", {`123 | halt_error(2)`}, "null", 2, "", "123\n"},
+		{"null | halt_error", {"null | halt_error"}, "1\n", 5, "", ""},
+		{"stdout flushed before halt_error", {`1, ("err" | halt_error)`}, "0\n", 5, "1\n", "err"},
+	}) {
+		in_b: Maybe([]u8) = nil
+		if st, ok := hc.stdin_text.?; ok { in_b = transmute([]u8)st }
+		r := invoke(hc.args, in_b); defer run_out_destroy(&r)
+		testing.expectf(t, r.code == hc.want_code, "%s: code got %d want %d (stderr=%q)", hc.label, r.code, hc.want_code, r.stderr)
+		testing.expectf(t, r.stdout == hc.want_out, "%s: stdout got %q want %q", hc.label, r.stdout, hc.want_out)
+		testing.expectf(t, r.stderr == hc.want_err, "%s: stderr got %q want %q", hc.label, r.stderr, hc.want_err)
+	}
 }
 
 @(test)
@@ -2384,50 +2063,31 @@ jq_parity_raw_pretty_inputs_flags_and_routes :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
 
-	// 1. `-r` on a file without `-c` pretty-prints containers, matching stdin and jq.
+	// 1-2. `-r` pretty-printing and `-n`/`-s` slurp/inputs parity.
 	{
 		src := `{"s":"hi","v":{"k":[1]}}`
 		f := write_tmp_file(t, dir, "s.json", transmute([]u8)src); defer delete(f)
+		f1 := write_tmp_file(t, dir, "f1.json", transmute([]u8)string("1 2\n")); defer delete(f1)
+		f2 := write_tmp_file(t, dir, "f2.json", transmute([]u8)string("3\n")); defer delete(f2)
 		want_pretty := "{\n  \"k\": [\n    1\n  ]\n}\n"
 		want_tab := "{\n\t\"k\": [\n\t\t1\n\t]\n}\n"
 
-		r_file := invoke({"-r", ".v", f}); defer run_out_destroy(&r_file)
-		testing.expect_value(t, r_file.code, 0); testing.expect_value(t, r_file.stdout, want_pretty)
-
-		r_stdin := invoke_str({"-r", ".v"}, src); defer run_out_destroy(&r_stdin)
-		testing.expect_value(t, r_stdin.code, 0); testing.expect_value(t, r_stdin.stdout, want_pretty)
-
-		r_tab := invoke({"--tab", "-r", ".v", f}); defer run_out_destroy(&r_tab)
-		testing.expect_value(t, r_tab.code, 0); testing.expect_value(t, r_tab.stdout, want_tab)
-
-		r_compact := invoke({"-rc", ".v", f}); defer run_out_destroy(&r_compact)
-		testing.expect_value(t, r_compact.code, 0); testing.expect_value(t, r_compact.stdout, "{\"k\":[1]}\n")
-
-		r_str := invoke({"-r", ".s", f}); defer run_out_destroy(&r_str)
-		testing.expect_value(t, r_str.code, 0); testing.expect_value(t, r_str.stdout, "hi\n")
-	}
-
-	// 2. `-n` combined with `-s` slurps input for `input`/`inputs`, and `try ([inputs]|length) catch .` returns the real parse error.
-	{
-		r1 := invoke_str({"-snc", "input"}, "1 2\n"); defer run_out_destroy(&r1)
-		testing.expect_value(t, r1.code, 0); testing.expect_value(t, r1.stdout, "[1,2]\n")
-
-		r2 := invoke_str({"-snc", "[inputs]"}, "1 2\n"); defer run_out_destroy(&r2)
-		testing.expect_value(t, r2.code, 0); testing.expect_value(t, r2.stdout, "[[1,2]]\n")
-
-		r3 := invoke_str({"-snc", "input"}, ""); defer run_out_destroy(&r3)
-		testing.expect_value(t, r3.code, 0); testing.expect_value(t, r3.stdout, "[]\n")
-
-		r4 := invoke_str({"-snRc", "input"}, "a\nb\n"); defer run_out_destroy(&r4)
-		testing.expect_value(t, r4.code, 0); testing.expect_value(t, r4.stdout, "\"a\\nb\\n\"\n")
-
-		f1 := write_tmp_file(t, dir, "f1.json", transmute([]u8)string("1 2\n")); defer delete(f1)
-		f2 := write_tmp_file(t, dir, "f2.json", transmute([]u8)string("3\n")); defer delete(f2)
-		rf := invoke({"-snc", "input", f1, f2}); defer run_out_destroy(&rf)
-		testing.expect_value(t, rf.code, 0); testing.expect_value(t, rf.stdout, "[1,2,3]\n")
-
-		r_two := invoke({"-snc", "input, input", f1}); defer run_out_destroy(&r_two)
-		testing.expect_value(t, r_two.code, 5); testing.expect_value(t, r_two.stdout, "[1,2]\n")
+		Parity_Case :: struct { args: []string, stdin_text: Maybe(string), want_code: int, want_stdout: string }
+		for pc in ([?]Parity_Case{
+			{{"-r", ".v", f}, nil, 0, want_pretty},
+			{{"-r", ".v"}, src, 0, want_pretty},
+			{{"--tab", "-r", ".v", f}, nil, 0, want_tab},
+			{{"-rc", ".v", f}, nil, 0, "{\"k\":[1]}\n"},
+			{{"-r", ".s", f}, nil, 0, "hi\n"},
+			{{"-snc", "input"}, "1 2\n", 0, "[1,2]\n"},
+			{{"-snc", "[inputs]"}, "1 2\n", 0, "[[1,2]]\n"},
+			{{"-snc", "input"}, "", 0, "[]\n"},
+			{{"-snRc", "input"}, "a\nb\n", 0, "\"a\\nb\\n\"\n"},
+			{{"-snc", "input", f1, f2}, nil, 0, "[1,2,3]\n"},
+			{{"-snc", "input, input", f1}, nil, 5, "[1,2]\n"},
+		}) {
+			expect_cli(t, pc.args, stdin_text = pc.stdin_text, want_code = pc.want_code, want_stdout = pc.want_stdout)
+		}
 
 		bad := "1\n{bad}\n"
 		rs := invoke_str({"-nc", "try ([inputs]|length) catch ."}, bad); defer run_out_destroy(&rs)
@@ -2585,50 +2245,23 @@ jq_parity_raw_pretty_inputs_flags_and_routes :: proc(t: ^testing.T) {
 @(test)
 overlay_preserved_case_insensitive_formats :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-
-	// Uppercase `--to JSONC` preserves comments on update.
-	{
-		r := invoke_str({"--from", "jsonc", "--to", "JSONC", `.a = 2`}, "// keep me\n{\"a\": 1}\n")
-		defer run_out_destroy(&r)
+	Sub_Case :: struct { args: []string, input, sub1, sub2: string }
+	for tc in ([?]Sub_Case{
+		{{"--from", "jsonc", "--to", "JSONC", `.a = 2`}, "// keep me\n{\"a\": 1}\n", "// keep me", "2"},
+		{{"--from", "yaml", "--to", "YAML", `.a = 2`}, "# keep yaml\na: 1\n", "# keep yaml", "2"},
+		{{"--from", "html", "--to", "HTML", `.`}, "<!-- keep html --><div>hi</div>", "keep html", ""},
+	}) {
+		r := invoke_str(tc.args, tc.input); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
-		testing.expect(t, strings.contains(r.stdout, "// keep me"), r.stdout)
-		testing.expect(t, strings.contains(r.stdout, "2"), r.stdout)
+		testing.expect(t, strings.contains(r.stdout, tc.sub1) && (tc.sub2 == "" || strings.contains(r.stdout, tc.sub2)), r.stdout)
 	}
-	// Uppercase `--to YAML` preserves comments on update.
-	{
-		r := invoke_str({"--from", "yaml", "--to", "YAML", `.a = 2`}, "# keep yaml\na: 1\n")
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect(t, strings.contains(r.stdout, "# keep yaml"), r.stdout)
-		testing.expect(t, strings.contains(r.stdout, "2"), r.stdout)
-	}
-	// Uppercase `--to HTML` preserves comments and attributes on update.
-	{
-		r := invoke_str({"--from", "html", "--to", "HTML", `.`}, "<!-- keep html --><div>hi</div>")
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect(t, strings.contains(r.stdout, "keep html"), r.stdout)
-	}
-	// `--to JSON` (uppercase) routes cleanly as JSON without spurious non-JSON error.
-	{
-		r := invoke_str({"--to", "JSON", "-c", `.a`}, `{"a":42}`)
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "42\n")
-	}
-	// `-s --stream` slurps stream events into a single array matching `jq -s --stream`.
-	{
-		r := invoke_str({"-c", "-s", "--stream", `.`}, `{"a":1}`)
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "[[[\"a\"],1],[[\"a\"]]]\n")
-	}
-	// Multi-document YAML streams evaluate every document by default.
-	{
-		r := invoke_str({"--from", "yaml", "-r", `.kind`}, "---\nkind: ConfigMap\n---\nkind: Service\n---\nkind: Deployment\n")
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "ConfigMap\nService\nDeployment\n")
+	Exact_Case :: struct { args: []string, input, want: string }
+	for tc in ([?]Exact_Case{
+		{{"--to", "JSON", "-c", `.a`}, `{"a":42}`, "42\n"},
+		{{"-c", "-s", "--stream", `.`}, `{"a":1}`, "[[[\"a\"],1],[[\"a\"]]]\n"},
+		{{"--from", "yaml", "-r", `.kind`}, "---\nkind: ConfigMap\n---\nkind: Service\n---\nkind: Deployment\n", "ConfigMap\nService\nDeployment\n"},
+	}) {
+		expect_cli(t, tc.args, stdin_text = tc.input, want_stdout = tc.want)
 	}
 }
 
@@ -2658,23 +2291,15 @@ cli_search_list_one_doc_and_ndjson_dup_line :: proc(t: ^testing.T) {
 
 	// 2. S4-57: Multi-doc NDJSON -> `--to toml`, `--to xml`, `--to html` emits zero partial stdout on refusal.
 	{
-		nd_toml := write_tmp_file(t, dir, "m.ndjson", transmute([]u8)string("{\"a\":1}\n{\"a\":2}\n")); defer delete(nd_toml)
-		rt := invoke({"--to", "toml", ".", nd_toml}); defer run_out_destroy(&rt)
-		testing.expect_value(t, rt.code, 5)
-		testing.expect_value(t, rt.stdout, "")
-		testing.expect(t, strings.contains(rt.stderr, "--to toml writes one document"), rt.stderr)
-
-		nd_xml := write_tmp_file(t, dir, "mx.ndjson", transmute([]u8)string("{\"r\":1}\n{\"r\":2}\n")); defer delete(nd_xml)
-		rx := invoke({"--to", "xml", ".", nd_xml}); defer run_out_destroy(&rx)
-		testing.expect_value(t, rx.code, 5)
-		testing.expect_value(t, rx.stdout, "")
-		testing.expect(t, strings.contains(rx.stderr, "--to xml writes one document"), rx.stderr)
-
-		nd_html := write_tmp_file(t, dir, "mh.ndjson", transmute([]u8)string("{\"html\":{\"head\":{},\"body\":{\"p\":\"a\"}}}\n{\"html\":{\"head\":{},\"body\":{\"p\":\"b\"}}}\n")); defer delete(nd_html)
-		rh := invoke({"--to", "html", ".", nd_html}); defer run_out_destroy(&rh)
-		testing.expect_value(t, rh.code, 5)
-		testing.expect_value(t, rh.stdout, "")
-		testing.expect(t, strings.contains(rh.stderr, "--to html writes one document"), rh.stderr)
+		One_Doc_Case :: struct { fname, to, body, want_err: string }
+		for oc in ([?]One_Doc_Case{
+			{"m.ndjson", "toml", "{\"a\":1}\n{\"a\":2}\n", "--to toml writes one document"},
+			{"mx.ndjson", "xml", "{\"r\":1}\n{\"r\":2}\n", "--to xml writes one document"},
+			{"mh.ndjson", "html", "{\"html\":{\"head\":{},\"body\":{\"p\":\"a\"}}}\n{\"html\":{\"head\":{},\"body\":{\"p\":\"b\"}}}\n", "--to html writes one document"},
+		}) {
+			nd := write_tmp_str(t, dir, oc.fname, oc.body); defer delete(nd)
+			expect_cli(t, {"--to", oc.to, ".", nd}, want_code = 5, want_stdout = "", stderr_contains = oc.want_err)
+		}
 	}
 
 	// 3. S3-36: File-backed NDJSON with a duplicate key on line 2 reports `2:...` (not `1:8`)
@@ -2760,111 +2385,50 @@ cli_multidoc_vars_and_fmt_range :: proc(t: ^testing.T) {
 
 	// 2. `fmt --range L:C-L:C` on stdin and files keeps bytes outside range 100% untouched.
 	{
-		// JSON on stdin.
 		json_in := "{\n  \"keep\":   [1,   2,3],\n  \"fmt\": {\"z\":1,\"a\":2},\n  \"tail\":   true\n}\n"
-		rj := invoke_str({"fmt", "--range", "3:1-3:24", "--sort-keys"}, json_in)
-		defer run_out_destroy(&rj)
-		testing.expect_value(t, rj.code, 0)
-		testing.expect_value(t, rj.stdout, "{\n  \"keep\":   [1,   2,3],\n  \"fmt\": {\n    \"a\": 2,\n    \"z\": 1\n  },\n  \"tail\":   true\n}\n")
-
-		// JSONC preserves comments outside range.
 		jc_in := "// header\n{\n  // keep comment\n  \"keep\":   [1,  2],\n  \"fmt\": {\"a\":1,\"b\":2}\n}\n"
-		rjc := invoke_str({"fmt", "--from", "jsonc", "--range", "5:1-5:25"}, jc_in)
-		defer run_out_destroy(&rjc)
-		testing.expect_value(t, rjc.code, 0)
-		testing.expect_value(t, rjc.stdout, "// header\n{\n  // keep comment\n  \"keep\":   [1,  2],\n  \"fmt\": {\n    \"a\": 1,\n    \"b\": 2\n  }\n}\n")
-
-		// YAML on stdin (both flow spacing cleanup and block indentation cleanup).
 		yaml_in := "# keep top\nkeep:   [1,  2]\nfmt: {a:   1,b:   2}\ntail:   'keep'\n"
-		ry := invoke_str({"fmt", "--from", "yaml", "--range", "3:1-3:21"}, yaml_in)
-		defer run_out_destroy(&ry)
-		testing.expect_value(t, ry.code, 0)
-		testing.expect_value(t, ry.stdout, "# keep top\nkeep:   [1,  2]\nfmt: {a: 1, b: 2}\ntail:   'keep'\n")
-
 		yaml_blk := "# keep top\nkeep:   [1,  2]\nfmt:\n    b:    2\n    a:    1\ntail:   'keep'\n"
-		ryb := invoke_str({"fmt", "--from", "yaml", "--range", "3:1-5:12", "--sort-keys"}, yaml_blk)
-		defer run_out_destroy(&ryb)
-		testing.expect_value(t, ryb.code, 0)
-		testing.expect_value(t, ryb.stdout, "# keep top\nkeep:   [1,  2]\nfmt:\n  a: 1\n  b: 2\ntail:   'keep'\n")
-
-		// YAML multi-line block mapping after `# comment` keeps nested indentation (never hoists `y: 2` out of `a`).
 		yaml_cmt_blk := "keep:   [1,  2]\na: # keep\n  z: 2\n  x: 1\n"
-		rycb := invoke_str({"fmt", "--from", "yaml", "--range", "2:1-4:7", "--sort-keys"}, yaml_cmt_blk)
-		defer run_out_destroy(&rycb)
-		testing.expect_value(t, rycb.code, 0)
-		testing.expect_value(t, rycb.stdout, "keep:   [1,  2]\na: # keep\n  x: 1\n  z: 2\n")
-
 		yaml_cmt_blk2 := "a: # keep\n  x: 1\n  y: 2\ntail:   [3,  4]\n"
-		rycb2 := invoke_str({"fmt", "--from", "yaml", "--range", "1:1-3:7"}, yaml_cmt_blk2)
-		defer run_out_destroy(&rycb2)
-		testing.expect_value(t, rycb2.code, 0)
-		testing.expect_value(t, rycb2.stdout, yaml_cmt_blk2)
 
-		// Zero-width whitespace and comment-only selections leave input completely untouched.
-		ry_ws := invoke_str({"fmt", "--from", "yaml", "--range", "2:6-2:6"}, yaml_in)
-		defer run_out_destroy(&ry_ws)
-		testing.expect_value(t, ry_ws.code, 0)
-		testing.expect_value(t, ry_ws.stdout, yaml_in)
-
-		ry_cmt := invoke_str({"fmt", "--from", "yaml", "--range", "1:1-1:11"}, yaml_in)
-		defer run_out_destroy(&ry_cmt)
-		testing.expect_value(t, ry_cmt.code, 0)
-		testing.expect_value(t, ry_cmt.stdout, yaml_in)
-
-		rj_ws := invoke_str({"fmt", "--range", "1:2-1:2"}, json_in)
-		defer run_out_destroy(&rj_ws)
-		testing.expect_value(t, rj_ws.code, 0)
-		testing.expect_value(t, rj_ws.stdout, json_in)
+		Range_Exact :: struct { args: []string, input, want: string }
+		for rc in ([?]Range_Exact{
+			{{"fmt", "--range", "3:1-3:24", "--sort-keys"}, json_in, "{\n  \"keep\":   [1,   2,3],\n  \"fmt\": {\n    \"a\": 2,\n    \"z\": 1\n  },\n  \"tail\":   true\n}\n"},
+			{{"fmt", "--from", "jsonc", "--range", "5:1-5:25"}, jc_in, "// header\n{\n  // keep comment\n  \"keep\":   [1,  2],\n  \"fmt\": {\n    \"a\": 1,\n    \"b\": 2\n  }\n}\n"},
+			{{"fmt", "--from", "yaml", "--range", "3:1-3:21"}, yaml_in, "# keep top\nkeep:   [1,  2]\nfmt: {a: 1, b: 2}\ntail:   'keep'\n"},
+			{{"fmt", "--from", "yaml", "--range", "3:1-5:12", "--sort-keys"}, yaml_blk, "# keep top\nkeep:   [1,  2]\nfmt:\n  a: 1\n  b: 2\ntail:   'keep'\n"},
+			{{"fmt", "--from", "yaml", "--range", "2:1-4:7", "--sort-keys"}, yaml_cmt_blk, "keep:   [1,  2]\na: # keep\n  x: 1\n  z: 2\n"},
+			{{"fmt", "--from", "yaml", "--range", "1:1-3:7"}, yaml_cmt_blk2, yaml_cmt_blk2},
+			{{"fmt", "--from", "yaml", "--range", "2:6-2:6"}, yaml_in, yaml_in},
+			{{"fmt", "--from", "yaml", "--range", "1:1-1:11"}, yaml_in, yaml_in},
+			{{"fmt", "--range", "1:2-1:2"}, json_in, json_in},
+			{{"fmt", "--from", "ini", "--range", "3:1-3:6"}, "[sec]\nkeep   =   1\nfmt=2\n", "[sec]\nkeep   =   1\nfmt = 2\n"},
+			{{"fmt", "--from", "dotenv", "--range", "2:1-2:8"}, "KEEP   =   1\nFMT=  2\n", "KEEP   =   1\nFMT=2\n"},
+		}) {
+			expect_cli(t, rc.args, stdin_text = rc.input, want_stdout = rc.want)
+		}
 
 		// TOML on file with `--diff`, `--check`, and `-i`.
 		toml_in := "# keep\nkeep   =   1\n[srv]\nhost=\"localhost\"\nport=8080\n"
-		tf := write_tmp_file(t, dir, "cfg.toml", transmute([]u8)toml_in); defer delete(tf)
-
-		rt_chk := invoke({"fmt", "--check", "--range", "4:1-4:17", tf})
-		defer run_out_destroy(&rt_chk)
-		testing.expect_value(t, rt_chk.code, 1)
-
-		rt_diff := invoke({"fmt", "--diff", "--range", "4:1-4:17", tf})
-		defer run_out_destroy(&rt_diff)
-		testing.expect_value(t, rt_diff.code, 0)
-		testing.expect(t, strings.contains(rt_diff.stdout, `host = "localhost"`), rt_diff.stdout)
-
-		rt_i := invoke({"fmt", "-i", "--range", "4:1-4:17", tf})
-		defer run_out_destroy(&rt_i)
-		testing.expect_value(t, rt_i.code, 0)
+		tf := write_tmp_str(t, dir, "cfg.toml", toml_in); defer delete(tf)
+		expect_cli(t, {"fmt", "--check", "--range", "4:1-4:17", tf}, want_code = 1)
+		expect_cli(t, {"fmt", "--diff", "--range", "4:1-4:17", tf}, stdout_contains = `host = "localhost"`)
+		expect_cli(t, {"fmt", "-i", "--range", "4:1-4:17", tf})
 		after, _ := os.read_entire_file(tf, context.allocator); defer delete(after)
 		testing.expect_value(t, string(after), "# keep\nkeep   =   1\n[srv]\nhost = \"localhost\"\nport=8080\n")
 
-		// XML, HTML, HCL, INI, dotenv range splices keep untouched regions verbatim.
-		xml_in := "<root>\n  <keep   x=\"1\">raw</keep>\n  <fmt><a>1</a><b>2</b></fmt>\n</root>\n"
-		rx := invoke_str({"fmt", "--from", "xml", "--range", "3:1-3:30"}, xml_in)
-		defer run_out_destroy(&rx)
-		testing.expect_value(t, rx.code, 0)
-		testing.expect(t, strings.contains(rx.stdout, `<keep   x="1">raw</keep>`) && strings.contains(rx.stdout, "<a>1</a>\n    <b>2</b>"), rx.stdout)
-
-		html_in := "<html><body>\n<div id=\"keep\">  keep   me  </div>\n<section><span>a</span><span>b</span></section>\n</body></html>\n"
-		rh := invoke_str({"fmt", "--from", "html", "--range", "3:1-3:48"}, html_in)
-		defer run_out_destroy(&rh)
-		testing.expect_value(t, rh.code, 0)
-		testing.expect(t, strings.contains(rh.stdout, "<html><body>\n<div id=\"keep\">  keep   me  </div>\n<section>\n  <span>a</span>\n  <span>b</span>\n</section>\n</body></html>"), rh.stdout)
-
-		hcl_in := "keep   =   1\nfmt={a=1,b=2}\n"
-		rhcl := invoke_str({"fmt", "--from", "hcl", "--range", "2:1-2:14"}, hcl_in)
-		defer run_out_destroy(&rhcl)
-		testing.expect_value(t, rhcl.code, 0)
-		testing.expect(t, strings.has_prefix(rhcl.stdout, "keep   =   1\n") && strings.contains(rhcl.stdout, "fmt = {"), rhcl.stdout)
-
-		ini_in := "[sec]\nkeep   =   1\nfmt=2\n"
-		rini := invoke_str({"fmt", "--from", "ini", "--range", "3:1-3:6"}, ini_in)
-		defer run_out_destroy(&rini)
-		testing.expect_value(t, rini.code, 0)
-		testing.expect_value(t, rini.stdout, "[sec]\nkeep   =   1\nfmt = 2\n")
-
-		env_in := "KEEP   =   1\nFMT=  2\n"
-		renv := invoke_str({"fmt", "--from", "dotenv", "--range", "2:1-2:8"}, env_in)
-		defer run_out_destroy(&renv)
-		testing.expect_value(t, renv.code, 0)
-		testing.expect_value(t, renv.stdout, "KEEP   =   1\nFMT=2\n")
+		// XML, HTML, HCL range splices keep untouched regions verbatim.
+		Range_Sub :: struct { args: []string, input, sub1, sub2: string }
+		for rs in ([?]Range_Sub{
+			{{"fmt", "--from", "xml", "--range", "3:1-3:30"}, "<root>\n  <keep   x=\"1\">raw</keep>\n  <fmt><a>1</a><b>2</b></fmt>\n</root>\n", `<keep   x="1">raw</keep>`, "<a>1</a>\n    <b>2</b>"},
+			{{"fmt", "--from", "html", "--range", "3:1-3:48"}, "<html><body>\n<div id=\"keep\">  keep   me  </div>\n<section><span>a</span><span>b</span></section>\n</body></html>\n", "<html><body>\n<div id=\"keep\">  keep   me  </div>\n<section>\n  <span>a</span>\n  <span>b</span>\n</section>\n</body></html>", ""},
+			{{"fmt", "--from", "hcl", "--range", "2:1-2:14"}, "keep   =   1\nfmt={a=1,b=2}\n", "keep   =   1\n", "fmt = {"},
+		}) {
+			r := invoke_str(rs.args, rs.input); defer run_out_destroy(&r)
+			testing.expect_value(t, r.code, 0)
+			testing.expect(t, strings.contains(r.stdout, rs.sub1) && (rs.sub2 == "" || strings.contains(r.stdout, rs.sub2)), r.stdout)
+		}
 
 		// Validation & error exit codes: malformed/inverted/misused -> exit 2, out-of-range -> exit 5.
 		for bad in ([?][]string{

@@ -166,10 +166,11 @@ collect_diff_patch_docs :: proc(
 	return {}, false
 }
 
+@(private)
 run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io.Writer, runner: ^tape.Runner, alloc: runtime.Allocator, rctx: ^Run_Ctx = nil) -> int {
 	fast_exit := rctx_fast_exit(rctx)
 	osink: Out_Stream
-	out_stream_init(&osink, stdout_w, o.unbuffered, false, rctx_wrote_ptr(rctx))
+	out_stream_init_stdout(&osink, stdout_w, o, rctx)
 
 	two_named := o.old_schema != "" && o.new_schema != ""
 	schema_two := o.schema_diff_mode && len(o.files) == 2 && o.old_schema == "" && o.new_schema == ""
@@ -190,38 +191,37 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 		return report_stdout_error(stderr_w, osink.io_err) if !out_stream_flush(&osink) else code
 	}
 
-	has_rules := o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
-
 	if (o.old_schema != "" || o.new_schema != "") && len(o.files) == 1 {
 		sp_file := o.old_schema if o.old_schema != "" else o.new_schema
 		if sp_file == "-" && o.files[0] == "-" {
 			fmt.wprintln(stderr_w, "stury: diff cannot read stdin (-) twice")
 			return EXIT_USAGE
 		}
-		fp: File_Policy
-		file_o := o^
-		if has_rules {
-			fp = resolve_file_policy(o, o.files[0], alloc)
-			file_o = options_with_policy(o, &fp)
+		open_p, frag_o, has_frag := resolve_file_sheet_fragment(o, o.files[0])
+		if has_frag && (o.sheet_in.sheet != "" || o.sheet_in.all_sheets || (o.schema_table != "" && !is_ddl_schema_path(sp_file))) {
+			fmt.wprintln(stderr_w, "stury: cannot combine a path#sheet fragment with --sheet, --all-sheets, --table, --range, or --defined-name")
+			return EXIT_USAGE
 		}
-		defer file_policy_destroy(&fp)
+		fpc := file_policy_ctx_init(&frag_o, open_p, alloc)
+		defer file_policy_ctx_destroy(&fpc)
+		file_o := fpc.opts
 		sc_o := file_o
-		sc_o.schema_as_array = schema_array_for_file(&sc_o, o.files[0], alloc)
+		sc_o.schema_as_array = schema_array_for_file(&sc_o, open_p, alloc)
 		sc, _, ok := compile_schema_file(&sc_o, sp_file, stderr_w, alloc, stdin_override, strict_ddl_checks = false)
 		defer if !fast_exit { schema.destroy(sc) }
 		if !ok { return EXIT_USAGE }
-		explicit_spec := file_spec_is_explicit(&file_o, o.files[0], alloc)
-		sp, fr := detect_file_spec(&file_o, o.files[0], alloc)
+		explicit_spec := file_spec_is_explicit(&file_o, open_p, alloc)
+		sp, fr := detect_file_spec(&file_o, open_p, alloc)
 		e_f, _ := engine.entry_of_spec(sp)
-		v, rok := read_input_view(o.files[0], stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(e_f), opts = &file_o, spec_hint = sp if explicit_spec else nil)
+		v, rok := read_input_view(open_p, stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(e_f), opts = &file_o, spec_hint = sp if explicit_spec else nil)
 		if !rok { return EXIT_RUNTIME if v.data_err else EXIT_USAGE }
 		defer if !fast_exit { input_view_release(&v) }
 		src := v.data
 		if !explicit_spec {
-			sp, fr, _ = resolve_input_spec(&file_o, o.files[0], src, alloc)
+			sp, fr, _ = resolve_input_spec(&file_o, open_p, src, alloc)
 			e_f, _ = engine.entry_of_spec(sp)
 		}
-		disp := "<stdin>" if o.files[0] == "-" else o.files[0]
+		disp := "<stdin>" if open_p == "-" else open_p
 		eff_fr := promote_single_framing(e_f, fr)
 		chk := EXIT_OK
 		if !e_f.tabular && (eff_fr == .Lines || eff_fr == .Seq || eff_fr == .Concatenated) {
@@ -249,7 +249,7 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 				return report_stdout_error(stderr_w, osink.io_err) if chk == EXIT_USAGE else EXIT_RUNTIME
 			}
 		}
-		seen, scode := infer_one_desc(&file_o, o.files[0], stdin_override, runner, stderr_w, alloc, sc.description, loaded_src = src, xml_transcoded = v.transcoded)
+		seen, scode := infer_one_desc(&file_o, open_p, stdin_override, runner, stderr_w, alloc, sc.description, loaded_src = src, xml_transcoded = v.transcoded)
 		defer if !fast_exit { engine.destroy_schema_description(&seen) }
 		if scode != EXIT_OK { return scode }
 		cmp, cerr := schema.compare(sc.description, &seen, {format_assert = o.format_assert}, alloc)
@@ -284,6 +284,12 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	if o.diff_shape {
 		if len(o.files) != 2 { fmt.wprintln(stderr_w, "stury: --shape requires two files"); return EXIT_USAGE }
 		if o.files[0] == "-" && o.files[1] == "-" { fmt.wprintln(stderr_w, "stury: diff cannot read stdin (-) twice"); return EXIT_USAGE }
+		_, _, hfa := resolve_file_sheet_fragment(o, o.files[0])
+		_, _, hfb := resolve_file_sheet_fragment(o, o.files[1])
+		if (hfa || hfb) && (o.sheet_in.sheet != "" || o.sheet_in.all_sheets || o.schema_table != "") {
+			fmt.wprintln(stderr_w, "stury: cannot combine a path#sheet fragment with --sheet, --all-sheets, --table, --range, or --defined-name")
+			return EXIT_USAGE
+		}
 		da, code_a := infer_one_desc(o, o.files[0], stdin_override, runner, stderr_w, alloc)
 		defer if !fast_exit { engine.destroy_schema_description(&da) }
 		if code_a != EXIT_OK { return code_a }
@@ -297,44 +303,70 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	if len(o.files) != 2 { fmt.wprintln(stderr_w, "stury: diff takes two files, OLD and NEW"); return EXIT_USAGE }
 	if o.files[0] == "-" && o.files[1] == "-" { fmt.wprintln(stderr_w, "stury: diff cannot read stdin (-) twice"); return EXIT_USAGE }
 
-	fp_a, fp_b: File_Policy
-	file_oa, file_ob := o^, o^
-	if has_rules {
-		fp_a = resolve_file_policy(o, o.files[0], alloc)
-		file_oa = options_with_policy(o, &fp_a)
-		fp_b = resolve_file_policy(o, o.files[1], alloc)
-		file_ob = options_with_policy(o, &fp_b)
+	path_a, frag_a, has_frag_a := split_sheet_fragment_for_spec(o.files[0], o.has_from, o.from_spec)
+	path_b, frag_b, has_frag_b := split_sheet_fragment_for_spec(o.files[1], o.has_from, o.from_spec)
+	if (has_frag_a || has_frag_b) && (o.sheet_in.sheet != "" || o.sheet_in.all_sheets || o.schema_table != "") {
+		fmt.wprintln(stderr_w, "stury: cannot combine a path#sheet fragment with --sheet, --all-sheets, --table, --range, or --defined-name")
+		return EXIT_USAGE
 	}
-	defer file_policy_destroy(&fp_a)
-	defer file_policy_destroy(&fp_b)
 
-	explicit_a := file_spec_is_explicit(&file_oa, o.files[0], alloc)
-	explicit_b := file_spec_is_explicit(&file_ob, o.files[1], alloc)
-	sp_a, fr_a := detect_file_spec(&file_oa, o.files[0], alloc)
-	sp_b, fr_b := detect_file_spec(&file_ob, o.files[1], alloc)
+	fpc_a := file_policy_ctx_init(o, path_a, alloc)
+	defer file_policy_ctx_destroy(&fpc_a)
+	fpc_b := file_policy_ctx_init(o, path_b, alloc)
+	defer file_policy_ctx_destroy(&fpc_b)
+	file_oa, file_ob := fpc_a.opts, fpc_b.opts
+
+	if has_frag_a {
+		fso := sheet_opts_from_fragment(frag_a)
+		file_oa.sheet_in.sheet = fso.sheet
+		file_oa.sheet_in.selector = fso.selector
+		file_oa.sheet_in.all_sheets = false
+	}
+	if has_frag_b {
+		fso := sheet_opts_from_fragment(frag_b)
+		file_ob.sheet_in.sheet = fso.sheet
+		file_ob.sheet_in.selector = fso.selector
+		file_ob.sheet_in.all_sheets = false
+	}
+
+	explicit_a := file_spec_is_explicit(&file_oa, path_a, alloc)
+	explicit_b := file_spec_is_explicit(&file_ob, path_b, alloc)
+	sp_a, fr_a := detect_file_spec(&file_oa, path_a, alloc)
+	sp_b, fr_b := detect_file_spec(&file_ob, path_b, alloc)
 	ea, _ := engine.entry_of_spec(sp_a)
 	eb, _ := engine.entry_of_spec(sp_b)
-	va, ok_a := read_input_view(o.files[0], stdin_override, stderr_w, alloc, max_memory = file_oa.budget.memory, is_binary = entry_skips_magic_decomp(ea), opts = &file_oa, spec_hint = sp_a if explicit_a else nil)
+	va, ok_a := read_input_view(path_a, stdin_override, stderr_w, alloc, max_memory = file_oa.budget.memory, is_binary = entry_skips_magic_decomp(ea), opts = &file_oa, spec_hint = sp_a if explicit_a else nil)
 	if !ok_a { return EXIT_RUNTIME if va.data_err else EXIT_USAGE }
 	defer if !fast_exit { input_view_release(&va) }
-	vb, ok_b := read_input_view(o.files[1], stdin_override, stderr_w, alloc, max_memory = file_ob.budget.memory, is_binary = entry_skips_magic_decomp(eb), opts = &file_ob, spec_hint = sp_b if explicit_b else nil)
+	vb, ok_b := read_input_view(path_b, stdin_override, stderr_w, alloc, max_memory = file_ob.budget.memory, is_binary = entry_skips_magic_decomp(eb), opts = &file_ob, spec_hint = sp_b if explicit_b else nil)
 	if !ok_b { return EXIT_RUNTIME if vb.data_err else EXIT_USAGE }
 	defer if !fast_exit { input_view_release(&vb) }
 	src_a, src_b := va.data, vb.data
 	if !explicit_a {
-		sp_a, fr_a, _ = resolve_input_spec(&file_oa, o.files[0], src_a, alloc)
+		sp_a, fr_a, _ = resolve_input_spec(&file_oa, path_a, src_a, alloc)
 		ea, _ = engine.entry_of_spec(sp_a)
 	}
 	if !explicit_b {
-		sp_b, fr_b, _ = resolve_input_spec(&file_ob, o.files[1], src_b, alloc)
+		sp_b, fr_b, _ = resolve_input_spec(&file_ob, path_b, src_b, alloc)
 		eb, _ = engine.entry_of_spec(sp_b)
+	}
+
+	// Sheet-to-sheet diff without an explicit per-side sheet selector diffs all worksheets
+	// (matching sheet-to-sheet `fmt`), rather than silently ignoring Sheet2+.
+	if ea.family == .Sheet && eb.family == .Sheet &&
+	   file_oa.sheet_in.sheet == "" && !file_oa.sheet_in.all_sheets &&
+	   file_ob.sheet_in.sheet == "" && !file_ob.sheet_in.all_sheets {
+		file_oa.sheet_in.all_sheets = true
+		file_ob.sheet_in.all_sheets = true
+		fr_a = .Single
+		fr_b = .Single
 	}
 
 	markup_attrs := ea.family == .Html || ea.family == .Xml || eb.family == .Html || eb.family == .Xml
 	dopts := engine.Diff_Options{
 		arrays     = o.diff_arrays,
 		keys       = o.diff_keys[:],
-		facts      = o.diff_facts,
+		facts      = o.facts,
 		attributes = markup_attrs && !o.emit_patch && !o.emit_merge_patch,
 		max_depth  = int(o.budget.depth),
 	}
@@ -395,43 +427,15 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	if !build_b { return EXIT_RUNTIME }
 	defer if !fast_exit { diff_doc_destroy(&db) }
 	if o.emit_merge_patch {
-		h: query.Heap
-		query.heap_init(&h, alloc, memory_limit = o.budget.memory, depth = int(o.budget.depth))
-		defer query.heap_destroy(&h)
-		va_val, sa := query.document_value(&h, da.doc, owned = false)
-		vb_val, sb := query.document_value(&h, db.doc, owned = false)
-		if sa != .Ok || sb != .Ok {
-			query.release(&h, va_val)
-			query.release(&h, vb_val)
-			fmt.wprintln(stderr_w, "stury: error: out of memory")
-			return EXIT_RUNTIME
-		}
-		defer query.release(&h, va_val)
-		defer query.release(&h, vb_val)
-		mp, mps := query.diff_merge_patch(&h, va_val, vb_val)
-		if mps != .Ok {
-			e := query.take_error(&h)
-			msg := e.detail if e.detail != "" else "cannot compute merge patch"
-			fmt.wprintf(stderr_w, "stury: error: %s\n", msg)
-			query.destroy_error(&h, &e)
-			return EXIT_RUNTIME
-		}
-		defer query.release(&h, mp)
-		eq, eqs := query.equal(&h, va_val, vb_val)
-		if eqs != .Ok {
-			fmt.wprintln(stderr_w, "stury: error: diff comparison failed")
-			return EXIT_RUNTIME
-		}
-		buf := make([dynamic]u8, 0, 128, alloc)
-		defer delete(buf)
 		wopts := make_write_opts(o, engine.spec_of_id(.Json), 0 if o.compact else o.indent)
-		ok_w, emsg := write_value_as_format(&h, mp, engine.spec_of_id(.Json), wopts, &buf, {}, int(o.budget.depth), alloc)
-		if !ok_w {
-			fmt.wprintf(stderr_w, "stury: error: %s\n", emsg)
+		mp_bytes, eq, emsg, is_oom := build_merge_patch_bytes(da.doc, db.doc, o.budget, wopts, alloc)
+		if emsg != "" || is_oom {
+			fmt.wprintf(stderr_w, "stury: error: %s\n", "out of memory" if is_oom else emsg)
 			delete(emsg, alloc)
 			return EXIT_RUNTIME
 		}
-		if !out_stream_bytes_nl(&osink, buf[:]) || !out_stream_flush(&osink) {
+		defer delete(mp_bytes, alloc)
+		if !out_stream_bytes_nl(&osink, mp_bytes) || !out_stream_flush(&osink) {
 			return report_stdout_error(stderr_w, osink.io_err)
 		}
 		return EXIT_OK if eq else EXIT_FALSY
@@ -446,8 +450,8 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 		fmt.wprintf(stderr_w, "stury: --key %s matched no array element\n", o.diff_keys_raw[idx] if (idx >= 0 && idx < len(o.diff_keys_raw)) else "?")
 		return EXIT_USAGE
 	}
-	inferred_a := file_oa.infer && o.diff_facts && format_supports_infer(sp_a)
-	inferred_b := file_ob.infer && o.diff_facts && format_supports_infer(sp_b)
+	inferred_a := file_oa.infer && o.facts && format_supports_infer(sp_a)
+	inferred_b := file_ob.infer && o.facts && format_supports_infer(sp_b)
 	changes := res.changes
 	filtered_changes: [dynamic]engine.Diff_Change
 	if len(o.diff_ignore_paths) > 0 && len(res.changes) > 0 {
@@ -475,19 +479,10 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 steps_to_rfc6901_ptr :: proc(sb: ^strings.Builder, steps: []tape.Step) -> string {
 	if len(steps) == 0 { return "" }
 	for s in steps {
-		strings.write_byte(sb, '/')
 		if v, ok := s.(tape.Name); ok {
-			for b in transmute([]u8)string(v) {
-				if b == '~' {
-					strings.write_string(sb, "~0")
-				} else if b == '/' {
-					strings.write_string(sb, "~1")
-				} else {
-					strings.write_byte(sb, b)
-				}
-			}
+			_ = append_pointer_seg(sb, string(v))
 		} else if iv, iok := s.(tape.Index); iok {
-			fmt.sbprintf(sb, "%d", int(iv))
+			fmt.sbprintf(sb, "/%d", int(iv))
 		}
 	}
 	return strings.to_string(sb^)
@@ -658,6 +653,79 @@ node_is_inferred_scalar :: proc "contextless" (doc: ^tape.Document, node: tape.N
 	return k == .Number || k == .True || k == .False || k == .Null
 }
 
+// Computes an RFC 7396 JSON Merge Patch between `da` and `db` and serializes it as JSON.
+@(private)
+build_merge_patch_bytes :: proc(
+	da, db: tape.Document,
+	budget: tape.Budget,
+	wopts: engine.Write_Options,
+	alloc: runtime.Allocator,
+) -> (out: []u8, equal: bool, err_msg: string, is_oom: bool) {
+	h: query.Heap
+	query.heap_init(&h, alloc, memory_limit = budget.memory, depth = int(budget.depth))
+	defer query.heap_destroy(&h)
+	va, sa := query.document_value(&h, da, owned = false)
+	vb, sb := query.document_value(&h, db, owned = false)
+	if sa != .Ok || sb != .Ok {
+		query.release(&h, va)
+		query.release(&h, vb)
+		return nil, false, "", true
+	}
+	defer query.release(&h, va)
+	defer query.release(&h, vb)
+	mp, mps := query.diff_merge_patch(&h, va, vb)
+	if mps != .Ok {
+		e := query.take_error(&h)
+		msg := strings.clone(e.detail if e.detail != "" else "cannot compute merge patch", alloc)
+		query.destroy_error(&h, &e)
+		return nil, false, msg, false
+	}
+	defer query.release(&h, mp)
+	eq, eqs := query.equal(&h, va, vb)
+	if eqs != .Ok {
+		return nil, false, strings.clone("diff comparison failed", alloc), false
+	}
+	buf := make([dynamic]u8, 0, 128, alloc)
+	ok_w, emsg := write_value_as_format(&h, mp, engine.spec_of_id(.Json), wopts, &buf, {}, int(budget.depth), alloc)
+	if !ok_w {
+		delete(buf)
+		return nil, false, emsg, false
+	}
+	return buf[:], eq, "", false
+}
+
+// Writes one `engine.Diff_Change` entry as a JSON object (no trailing newline).
+@(private)
+write_diff_change_json :: proc(
+	sb: ^strings.Builder,
+	doc_a, doc_b: ^tape.Document,
+	c: engine.Diff_Change,
+	ot, nt: string,
+	inferred_a := false,
+	inferred_b := false,
+) {
+	is_inf := c.op != .Fact && ((inferred_a && c.op != .Added && node_is_inferred_scalar(doc_a, c.old_node)) || (inferred_b && c.op != .Removed && node_is_inferred_scalar(doc_b, c.new_node)))
+	strings.write_string(sb, `{"path":`)
+	write_steps(sb, c.path, true)
+	fmt.sbprintf(sb, `,"op":"%s"`, DIFF_OP_NAMES[c.op])
+	if c.op == .Fact {
+		jname := FACT_JSON_NAMES[c.fact_kind]
+		fmt.sbprintf(sb, `,"fact":"%s"`, jname if jname != "" else "fact")
+	}
+	if c.op != .Added {
+		strings.write_string(sb, `,"old":`)
+		if c.op == .Fact { write_json_escaped_string(sb, ot) } else { strings.write_string(sb, ot if ot != "" else "null") }
+	}
+	if c.op != .Removed {
+		strings.write_string(sb, `,"new":`)
+		if c.op == .Fact { write_json_escaped_string(sb, nt) } else { strings.write_string(sb, nt if nt != "" else "null") }
+	}
+	if is_inf {
+		strings.write_string(sb, `,"inferred":true`)
+	}
+	strings.write_byte(sb, '}')
+}
+
 @(private)
 print_diff_changes :: proc(osink: ^Out_Stream, doc_a, doc_b: ^tape.Document, changes: []engine.Diff_Change, as_json: bool, file: string, alloc: runtime.Allocator, inferred_a := false, inferred_b := false, color := false) -> bool {
 	sb := strings.builder_make(alloc)
@@ -689,26 +757,8 @@ print_diff_changes :: proc(osink: ^Out_Stream, doc_a, doc_b: ^tape.Document, cha
 			if nw { delete(nt, alloc) }
 		}
 		if as_json {
-			is_inf := c.op != .Fact && ((inferred_a && c.op != .Added && node_is_inferred_scalar(doc_a, c.old_node)) || (inferred_b && c.op != .Removed && node_is_inferred_scalar(doc_b, c.new_node)))
-			strings.write_string(&sb, `{"path":`)
-			write_steps(&sb, c.path, true)
-			fmt.sbprintf(&sb, ",\"op\":\"%s\"", DIFF_OP_NAMES[c.op])
-			if c.op == .Fact {
-				jname := FACT_JSON_NAMES[c.fact_kind]
-				fmt.sbprintf(&sb, ",\"fact\":\"%s\"", jname if jname != "" else "fact")
-			}
-			if c.op != .Added {
-				strings.write_string(&sb, `,"old":`)
-				if c.op == .Fact { write_json_escaped_string(&sb, ot) } else { strings.write_string(&sb, ot if ot != "" else "null") }
-			}
-			if c.op != .Removed {
-				strings.write_string(&sb, `,"new":`)
-				if c.op == .Fact { write_json_escaped_string(&sb, nt) } else { strings.write_string(&sb, nt if nt != "" else "null") }
-			}
-			if is_inf {
-				strings.write_string(&sb, `,"inferred":true`)
-			}
-			strings.write_string(&sb, "}\n")
+			write_diff_change_json(&sb, doc_a, doc_b, c, ot, nt, inferred_a, inferred_b)
+			strings.write_byte(&sb, '\n')
 		} else if c.op == .Fact && c.fact_kind == .Attribute {
 			collect_node_attrs(doc_a, c.old_node, &old_attrs, alloc)
 			collect_node_attrs(doc_b, c.new_node, &new_attrs, alloc)

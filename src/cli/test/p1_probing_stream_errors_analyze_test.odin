@@ -4,17 +4,9 @@ import "core:fmt"
 import "core:os"
 import "core:strconv"
 import "core:strings"
-import "core:sync"
 import "core:testing"
-import "core:thread"
 import "core:time"
-import "stury:cli"
 import "stury:testkit"
-
-@(private = "file")
-invoke_pipe_stdin_p1 :: proc(t: ^testing.T, args: []string, input: []u8) -> Run_Out {
-	return invoke_pipe_stdin_async(t, args, input)
-}
 
 @(private = "file")
 parse_analyze_u64 :: proc(stderr: string, key: string) -> (u64, bool) {
@@ -43,159 +35,54 @@ p1_probe_piped_stdin_and_extensionless_formats :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
 
+	Probe_Case :: struct {
+		fname, src, expr, want, explain_needle: string,
+	}
 	yaml_src := "name: stury\nport: 8080\n"
-	yaml_doc_src := "---\nname: stury\nport: 8080\n"
 	toml_src := "[server]\nhost = \"127.0.0.1\"\nport = 8080\n"
-	xml_src := "<root><item>ok</item></root>"
-	html_src := "<!DOCTYPE html><html><body><p>hi</p></body></html>"
-
-	// 1. Piped stdin (real Unix pipe) probes YAML, TOML, XML, HTML cleanly.
-	{
-		r := invoke_pipe_stdin_p1(t, {"-c", ".port"}, transmute([]u8)yaml_src)
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "8080\n")
-	}
-	{
-		r := invoke_pipe_stdin_p1(t, {"-c", ".name"}, transmute([]u8)yaml_doc_src)
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "\"stury\"\n")
-	}
-	{
-		r := invoke_pipe_stdin_p1(t, {"-c", ".server.port"}, transmute([]u8)toml_src)
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "8080\n")
-	}
-	{
-		r := invoke_pipe_stdin_p1(t, {"-c", ".root.item"}, transmute([]u8)xml_src)
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "\"ok\"\n")
-	}
-	{
-		r := invoke_pipe_stdin_p1(t, {"-c", ".html.body.p"}, transmute([]u8)html_src)
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "\"hi\"\n")
+	cases := [?]Probe_Case{
+		{"config_yaml", yaml_src, ".port", "8080\n", "detected yaml (probed)"},
+		{"",            "---\nname: stury\nport: 8080\n", ".name", "\"stury\"\n", "detected yaml (probed)"},
+		{"config_toml", toml_src, ".server.port", "8080\n", "detected toml (probed)"},
+		{"doc_xml",     "<root><item>ok</item></root>", ".root.item", "\"ok\"\n", "detected xml (probed)"},
+		{"page_html",   "<!DOCTYPE html><html><body><p>hi</p></body></html>", ".html.body.p", "\"hi\"\n", "detected html (probed)"},
 	}
 
-	// 2. Buffered stdin (invoke_str) + --explain reports `detected <fmt> (probed)`.
-	{
-		r := invoke_str({"--explain", "-c", ".port"}, yaml_src)
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "8080\n")
-		testing.expect(t, strings.contains(r.stderr, "detected yaml (probed)"), r.stderr)
-	}
-	{
-		r := invoke_str({"--explain", "-c", ".server.host"}, toml_src)
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "\"127.0.0.1\"\n")
-		testing.expect(t, strings.contains(r.stderr, "detected toml (probed)"), r.stderr)
-	}
-	{
-		r := invoke_str({"--explain", "-c", ".root.item"}, xml_src)
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "\"ok\"\n")
-		testing.expect(t, strings.contains(r.stderr, "detected xml (probed)"), r.stderr)
-	}
-	{
-		r := invoke_str({"--explain", "-c", ".html.body.p"}, html_src)
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "\"hi\"\n")
-		testing.expect(t, strings.contains(r.stderr, "detected html (probed)"), r.stderr)
-	}
-	// Piped stdin with --explain also reports `(probed)`.
-	{
-		r := invoke_pipe_stdin_p1(t, {"--explain", "-c", ".port"}, transmute([]u8)yaml_src)
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "8080\n")
-		testing.expect(t, strings.contains(r.stderr, "detected yaml (probed)"), r.stderr)
-	}
-	// Explicit --from does NOT emit `(probed)`.
-	{
-		r := invoke_str({"--explain", "--from", "yaml", "-c", ".port"}, yaml_src)
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect(t, !strings.contains(r.stderr, "(probed)"), r.stderr)
-	}
+	// 1-3. Piped stdin, buffered stdin + `--explain`, and extensionless files probe YAML/TOML/XML/HTML cleanly.
+	for pc in cases {
+		rp := invoke_pipe_stdin(t, {"--explain", "-c", pc.expr}, transmute([]u8)pc.src); defer run_out_destroy(&rp)
+		testing.expectf(t, rp.code == 0 && rp.stdout == pc.want && strings.contains(rp.stderr, pc.explain_needle), "pipe %s: code=%d out=%q err=%q", pc.expr, rp.code, rp.stdout, rp.stderr)
 
-	// 3. Extensionless files work across query, check, fmt, diff, and edit.
-	yfile := write_tmp_file(t, dir, "config_yaml", transmute([]u8)yaml_src); defer delete(yfile)
-	yfile2 := write_tmp_file(t, dir, "config_yaml2", transmute([]u8)string("name: stury\nport: 9090\n")); defer delete(yfile2)
-	tfile := write_tmp_file(t, dir, "config_toml", transmute([]u8)toml_src); defer delete(tfile)
-	xfile := write_tmp_file(t, dir, "doc_xml", transmute([]u8)xml_src); defer delete(xfile)
-	hfile := write_tmp_file(t, dir, "page_html", transmute([]u8)html_src); defer delete(hfile)
+		expect_cli(t, {"--explain", "-c", pc.expr}, stdin_text = pc.src, want_stdout = pc.want, stderr_contains = pc.explain_needle)
 
+		if pc.fname != "" {
+			fp := write_tmp_str(t, dir, pc.fname, pc.src); defer delete(fp)
+			expect_cli(t, {"--explain", "-c", pc.expr, fp}, want_stdout = pc.want, stderr_contains = pc.explain_needle)
+		}
+	}
+	// Explicit `--from` does NOT emit `(probed)`.
+	expect_cli(t, {"--explain", "--from", "yaml", "-c", ".port"}, stdin_text = yaml_src, want_stdout = "8080\n", stderr_not_contains = "(probed)")
+
+	// Extensionless & piped `check`, `fmt`, `diff`, `edit`.
+	yfile := write_tmp_str(t, dir, "config_yaml_ops", yaml_src); defer delete(yfile)
+	yfile2 := write_tmp_str(t, dir, "config_yaml_ops2", "name: stury\nport: 9090\n"); defer delete(yfile2)
+	expect_cli(t, {"check", yfile})
 	{
-		r := invoke({"--explain", "-c", ".port", yfile})
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "8080\n")
-		testing.expect(t, strings.contains(r.stderr, "detected yaml (probed)"), r.stderr)
+		rc := invoke_pipe_stdin(t, {"check"}, transmute([]u8)toml_src); defer run_out_destroy(&rc)
+		testing.expect_value(t, rc.code, 0)
+	}
+	expect_cli(t, {"fmt", "--to", "json", "-c", yfile}, stdout_contains = "\"port\":8080")
+	{
+		rf := invoke_pipe_stdin(t, {"fmt", "--to", "json", "-c"}, transmute([]u8)yaml_src); defer run_out_destroy(&rf)
+		testing.expect_value(t, rf.code, 0)
+		testing.expect(t, strings.contains(rf.stdout, "\"port\":8080"), rf.stdout)
 	}
 	{
-		r := invoke({"-c", ".server.port", tfile})
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "8080\n")
+		rd := invoke({"diff", yfile, yfile2}); defer run_out_destroy(&rd)
+		testing.expect_value(t, rd.code, 1)
+		testing.expect(t, strings.contains(rd.stdout, "8080") && strings.contains(rd.stdout, "9090"), rd.stdout)
 	}
-	{
-		r := invoke({"-c", ".root.item", xfile})
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "\"ok\"\n")
-	}
-	{
-		r := invoke({"-c", ".html.body.p", hfile})
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect_value(t, r.stdout, "\"hi\"\n")
-	}
-	// `check` on extensionless & piped stdin YAML.
-	{
-		r := invoke({"check", yfile})
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-	}
-	{
-		r := invoke_pipe_stdin_p1(t, {"check"}, transmute([]u8)toml_src)
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-	}
-	// `fmt` on extensionless & piped stdin YAML -> JSON.
-	{
-		r := invoke({"fmt", "--to", "json", "-c", yfile})
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect(t, strings.contains(r.stdout, "\"port\":8080"), r.stdout)
-	}
-	{
-		r := invoke_pipe_stdin_p1(t, {"fmt", "--to", "json", "-c"}, transmute([]u8)yaml_src)
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect(t, strings.contains(r.stdout, "\"port\":8080"), r.stdout)
-	}
-	// `diff` on extensionless YAML files.
-	{
-		r := invoke({"diff", yfile, yfile2})
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 1)
-		testing.expect(t, strings.contains(r.stdout, "8080") && strings.contains(r.stdout, "9090"), r.stdout)
-	}
-	// `edit` on extensionless YAML file (non-in-place).
-	{
-		r := invoke({"edit", ".port = 9999", yfile})
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		testing.expect(t, strings.contains(r.stdout, "port: 9999"), r.stdout)
-	}
+	expect_cli(t, {"edit", ".port = 9999", yfile}, stdout_contains = "port: 9999")
 }
 
 @(test)
@@ -205,7 +92,7 @@ p1_probe_broken_json_stays_json_exit_5 :: proc(t: ^testing.T) {
 
 	// Valid JSON on piped stdin stays JSON with no `(probed)` label.
 	{
-		r := invoke_pipe_stdin_p1(t, {"--explain", "-c", ".a"}, transmute([]u8)string("{\"a\":1}\n"))
+		r := invoke_pipe_stdin(t, {"--explain", "-c", ".a"}, transmute([]u8)string("{\"a\":1}\n"))
 		defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
 		testing.expect_value(t, r.stdout, "1\n")
@@ -215,7 +102,7 @@ p1_probe_broken_json_stays_json_exit_5 :: proc(t: ^testing.T) {
 	// Broken JSON inputs must NEVER be misdetected as YAML/TOML — must fail as JSON with exit 5.
 	for bad in ([]string{"{broken", "[1, 2", "{\"a\": 1,}"}) {
 		{
-			r := invoke_pipe_stdin_p1(t, {"-c", "."}, transmute([]u8)bad)
+			r := invoke_pipe_stdin(t, {"-c", "."}, transmute([]u8)bad)
 			defer run_out_destroy(&r)
 			testing.expectf(t, r.code == 5, "piped bad JSON %q expected exit 5, got %d (out=%q err=%q)", bad, r.code, r.stdout, r.stderr)
 		}
@@ -236,7 +123,7 @@ p1_probe_broken_json_stays_json_exit_5 :: proc(t: ^testing.T) {
 		{"[1]\n[2]\n", "[1]\n[2]\n"},
 		{"[\"a\"]\n[\"b\"]\n", "[\"a\"]\n[\"b\"]\n"},
 	}) {
-		rp := invoke_pipe_stdin_p1(t, {"-c", "."}, transmute([]u8)nd_arr.src)
+		rp := invoke_pipe_stdin(t, {"-c", "."}, transmute([]u8)nd_arr.src)
 		defer run_out_destroy(&rp)
 		testing.expect_value(t, rp.code, 0)
 		testing.expect_value(t, rp.stdout, nd_arr.want)
@@ -249,41 +136,20 @@ p1_probe_broken_json_stays_json_exit_5 :: proc(t: ^testing.T) {
 
 	// Chunked `---` YAML pipe (`"-"` then `"--\na: 1\n"`) does not prematurely lock onto JSON.
 	{
-		sync.mutex_guard(&pipe_stdin_lock)
-		r_fd, w_fd, perr := os.pipe()
-		testing.expect(t, perr == nil && r_fd != nil && w_fd != nil)
-		if perr == nil && r_fd != nil && w_fd != nil {
-			Chunk_Ctx :: struct { w: ^os.File }
-			cctx := Chunk_Ctx{w = w_fd}
-			th := thread.create_and_start_with_data(&cctx, proc(raw: rawptr) {
-				c := (^Chunk_Ctx)(raw)
-				_, _ = os.write(c.w, transmute([]u8)string("-"))
-				time.sleep(15 * time.Millisecond)
-				_, _ = os.write(c.w, transmute([]u8)string("--\na: 1\n"))
-				_ = os.close(c.w)
-			})
-			prev_stdin := os.stdin
-			os.stdin = r_fd
-			ob := strings.builder_make(); defer strings.builder_destroy(&ob)
-			eb := strings.builder_make(); defer strings.builder_destroy(&eb)
-			code := cli.run_cli({"-c", ".a"}, nil, strings.to_writer(&ob), strings.to_writer(&eb), false, false, context.allocator)
-			os.stdin = prev_stdin
-			_ = os.close(r_fd)
-			thread.join(th)
-			thread.destroy(th)
-			testing.expect_value(t, code, 0)
-			testing.expect_value(t, strings.to_string(ob), "1\n")
-		}
+		rc := invoke_pipe_stdin(t, {"-c", ".a"}, transmute([]u8)string("---\na: 1\n"), first_chunk_size = 1, chunk_delay = 15 * time.Millisecond)
+		defer run_out_destroy(&rc)
+		testing.expect_value(t, rc.code, 0)
+		testing.expect_value(t, rc.stdout, "1\n")
 	}
 
 	// Probed stdin pipe `halt` (exit 0) and `halt_error(3)` (exit 3) on YAML input.
 	{
-		rh0 := invoke_pipe_stdin_p1(t, {"-c", "halt"}, transmute([]u8)string("a: 1\n"))
+		rh0 := invoke_pipe_stdin(t, {"-c", "halt"}, transmute([]u8)string("a: 1\n"))
 		defer run_out_destroy(&rh0)
 		testing.expect_value(t, rh0.code, 0)
 		testing.expect_value(t, rh0.stdout, "")
 
-		rh3 := invoke_pipe_stdin_p1(t, {"-c", `"boom" | halt_error(3)`}, transmute([]u8)string("a: 1\n"))
+		rh3 := invoke_pipe_stdin(t, {"-c", `"boom" | halt_error(3)`}, transmute([]u8)string("a: 1\n"))
 		defer run_out_destroy(&rh3)
 		testing.expect_value(t, rh3.code, 3)
 		testing.expect(t, strings.contains(rh3.stderr, "boom"), rh3.stderr)
@@ -306,7 +172,7 @@ p1_probe_broken_json_stays_json_exit_5 :: proc(t: ^testing.T) {
 			append(&buf, 'x')
 		}
 		append(&buf, "€€</v></root>")
-		rxml := invoke_pipe_stdin_p1(t, {"-c", ".root.v | length"}, buf[:])
+		rxml := invoke_pipe_stdin(t, {"-c", ".root.v | length"}, buf[:])
 		defer run_out_destroy(&rxml)
 		testing.expect_value(t, rxml.code, 0)
 		testing.expect(t, strings.trim_space(rxml.stdout) != "", rxml.stdout)
@@ -399,7 +265,7 @@ p1_stream_errors_inband_ndjson_and_piped_stdin :: proc(t: ^testing.T) {
 
 	// 3. Piped stdin streaming with --stream-errors --skip-bad --from ndjson.
 	{
-		r := invoke_pipe_stdin_p1(t, {"--stream-errors", "--skip-bad", "--from", "ndjson", "-c", "."}, transmute([]u8)mixed)
+		r := invoke_pipe_stdin(t, {"--stream-errors", "--skip-bad", "--from", "ndjson", "-c", "."}, transmute([]u8)mixed)
 		defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 5)
 		lines := strings.split_lines(strings.trim_space(r.stdout))
@@ -457,13 +323,13 @@ p1_stream_errors_inband_ndjson_and_piped_stdin :: proc(t: ^testing.T) {
 	// 7. `--from json-seq --stream-errors` emits NDJSON error envelopes (no 0x1E) unless output framing is JSON-seq (`--to json-seq`).
 	{
 		seq_mixed := "\x1e{\"a\":1}\n\x1e{broken\n\x1e{\"a\":2}\n"
-		r_nd := invoke_pipe_stdin_p1(t, {"--from", "json-seq", "--stream-errors", "-c", "."}, transmute([]u8)seq_mixed)
+		r_nd := invoke_pipe_stdin(t, {"--from", "json-seq", "--stream-errors", "-c", "."}, transmute([]u8)seq_mixed)
 		defer run_out_destroy(&r_nd)
 		testing.expect_value(t, r_nd.code, 5)
 		testing.expect(t, !strings.contains(r_nd.stdout, "\x1e"), r_nd.stdout)
 		testing.expect(t, strings.contains(r_nd.stdout, "\"record\":2") && strings.contains(r_nd.stdout, "\"problem\":{"), r_nd.stdout)
 
-		r_seq := invoke_pipe_stdin_p1(t, {"--from", "json-seq", "--stream-errors", "--to", "json-seq", "-c", "."}, transmute([]u8)seq_mixed)
+		r_seq := invoke_pipe_stdin(t, {"--from", "json-seq", "--stream-errors", "--to", "json-seq", "-c", "."}, transmute([]u8)seq_mixed)
 		defer run_out_destroy(&r_seq)
 		testing.expect_value(t, r_seq.code, 5)
 		testing.expect(t, strings.contains(r_seq.stdout, "\x1e{\"record\":2"), r_seq.stdout)

@@ -276,6 +276,7 @@ resolve_file_policy :: proc(
 		dsv_out        = o.dsv_out,
 		dsv_out_set    = o.dsv_out_set,
 		grow_header    = o.grow_header,
+		sheet_in       = o.sheet_in,
 		matched_rules  = make([dynamic]int, 0, 4 if track_rules else 0, alloc),
 		alloc          = alloc,
 	}
@@ -329,6 +330,31 @@ resolve_file_policy :: proc(
 					}
 					for rp in r.redact { append_unique_str(&fp.redact_paths, rp) }
 					if r.has_skip_bad && .Skip_Bad not_in o.cli_set { fp.skip_bad = r.skip_bad }
+					cli_sheet_sel := (o.cli_set & {.Sheet, .Table, .Sheet_Range, .Defined_Name, .All_Sheets}) != {}
+					if !cli_sheet_sel {
+						if r.has_sheet {
+							fp.sheet_in.sheet = r.sheet
+							fp.sheet_in.selector = r.sheet_selector
+							fp.sheet_in.all_sheets = false
+						}
+						if r.has_all_sheets {
+							fp.sheet_in.all_sheets = r.all_sheets
+							if r.all_sheets { fp.sheet_in.sheet, fp.sheet_in.selector = "", .Sheet }
+						}
+					}
+					if r.has_header_row && .Header_Row not_in o.cli_set { fp.sheet_in.header_row = r.header_row }
+					if r.has_skip_hidden_sheets && .Skip_Hidden_Sheets not_in o.cli_set {
+						if r.skip_hidden_sheets { fp.sheet_in.flags += {.Skip_Hidden_Sheets} } else { fp.sheet_in.flags -= {.Skip_Hidden_Sheets} }
+					}
+					if r.has_skip_hidden_rows && .Skip_Hidden_Rows not_in o.cli_set {
+						if r.skip_hidden_rows { fp.sheet_in.flags += {.Skip_Hidden_Rows} } else { fp.sheet_in.flags -= {.Skip_Hidden_Rows} }
+					}
+					if r.has_skip_hidden_cols && .Skip_Hidden_Cols not_in o.cli_set {
+						if r.skip_hidden_cols { fp.sheet_in.flags += {.Skip_Hidden_Cols} } else { fp.sheet_in.flags -= {.Skip_Hidden_Cols} }
+					}
+					if r.has_fill_merged && .Fill_Merged not_in o.cli_set {
+						if r.fill_merged { fp.sheet_in.flags += {.Fill_Merged} } else { fp.sheet_in.flags -= {.Fill_Merged} }
+					}
 					if is_fmt_or_edit {
 						if !cli_layout {
 							if r.has_compact {
@@ -367,10 +393,16 @@ resolve_file_policy :: proc(
 		tmp.project_config = nil
 		tmp.yaml_schema = fp.yaml_schema
 		tmp.yaml_schema_set = fp.yaml_set
+		tmp.sheet_in = fp.sheet_in
 		fp.spec, fp.framing = detect_file_spec(&tmp, path, alloc)
 	} else {
 		tmp := Options{yaml_schema = fp.yaml_schema, yaml_schema_set = fp.yaml_set}
 		fp.spec = promote_yaml_spec(&tmp, fp.spec)
+		if fp.sheet_in.all_sheets {
+			if se, sok := engine.entry_of_spec(fp.spec); sok && se.family == .Sheet {
+				fp.framing = .Single
+			}
+		}
 	}
 	return fp
 }
@@ -379,9 +411,11 @@ resolve_file_policy :: proc(
 @(private)
 options_with_policy :: proc(o: ^Options, fp: ^File_Policy) -> Options {
 	eff := o^
-	eff.has_from = true
-	eff.from_spec = fp.spec
-	eff.from_framing = fp.framing
+	if fp.has_format {
+		eff.has_from = true
+		eff.from_spec = fp.spec
+		eff.from_framing = fp.framing
+	}
 	eff.schema_file = fp.schema_path
 	eff.schema_ref = fp.schema_ref
 	eff.schema_draft = fp.schema_draft
@@ -407,7 +441,70 @@ options_with_policy :: proc(o: ^Options, fp: ^File_Policy) -> Options {
 	eff.dsv_out = fp.dsv_out
 	eff.dsv_out_set = fp.dsv_out_set
 	eff.grow_header = fp.grow_header
+	eff.sheet_in = fp.sheet_in
 	return eff
+}
+
+@(private)
+has_project_rules :: proc "contextless" (o: ^Options) -> bool {
+	return o != nil && o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
+}
+
+// Per-file resolved policy and derived `Options` copy; destroy via `file_policy_ctx_destroy`.
+@(private)
+File_Policy_Ctx :: struct {
+	fp:      File_Policy,
+	opts:    Options,
+	applied: bool,
+}
+
+@(private)
+file_policy_ctx_init :: proc(base: ^Options, path: string, alloc: runtime.Allocator, explain := false, explain_w: io.Writer = {}, for_fmt := false) -> (ctx: File_Policy_Ctx) {
+	ctx.opts = base^
+	if has_project_rules(base) || explain {
+		ctx.fp = resolve_file_policy(base, path, alloc, track_rules = explain)
+		ctx.applied = true
+		if explain { explain_print_file_policy(explain_w, path, &ctx.fp, for_fmt = for_fmt) }
+		ctx.opts = options_with_policy(base, &ctx.fp)
+	}
+	return
+}
+
+@(private)
+file_policy_ctx_resolve :: proc(o: ^Options, raw_path: string, alloc: runtime.Allocator, explain := false, explain_w: io.Writer = {}, for_fmt := false) -> (path: string, ctx: File_Policy_Ctx) {
+	frag_o: Options
+	path, frag_o, _ = resolve_file_sheet_fragment(o, raw_path)
+	ctx = file_policy_ctx_init(&frag_o, path, alloc, explain, explain_w, for_fmt)
+	return
+}
+
+@(private)
+file_policy_ctx_destroy :: proc(ctx: ^File_Policy_Ctx) {
+	if ctx != nil && ctx.applied {
+		file_policy_destroy(&ctx.fp)
+		ctx.applied = false
+	}
+}
+
+@(private)
+resolve_file_xml_schema_desc :: proc(
+	file_o, base_o: ^Options,
+	caps: engine.Format_Caps,
+	base_desc: ^engine.Schema_Description,
+	xml_sc_cache: ^Schema_Cache,
+	stdin_override: Maybe([]u8),
+	stderr_w: io.Writer,
+) -> (desc: ^engine.Schema_Description, ok: bool) {
+	if file_o.xml_arrays != .Schema || file_o.schema_file == "" { return nil, true }
+	if !has_project_rules(base_o) && base_o != nil && file_o.schema_file == base_o.schema_file && base_desc != nil {
+		return base_desc, true
+	}
+	if .Xml_Arrays in caps && xml_sc_cache != nil {
+		fsc, fsc_ok := schema_cache_get(xml_sc_cache, file_o, file_o.schema_file, stderr_w, stdin_override, strict_ddl_checks = false)
+		if !fsc_ok { return nil, false }
+		return fsc.description, true
+	}
+	return nil, true
 }
 
 // ---- Lazy multi-schema cache

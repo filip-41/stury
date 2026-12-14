@@ -5,17 +5,6 @@ import "core:strings"
 import "core:testing"
 import "stury:testkit"
 
-@(private = "file")
-extract_json_key_str :: proc(line: string, alloc := context.allocator) -> string {
-	needle := `"key":"`
-	idx := strings.index(line, needle)
-	if idx < 0 { return "" }
-	rest := line[idx + len(needle):]
-	end := strings.index_byte(rest, '"')
-	if end < 0 { return "" }
-	return strings.clone(rest[:end], alloc)
-}
-
 @(test)
 serve_stdio_compile_key_and_sql_vars :: proc(t: ^testing.T) {
 	testkit.deadline(t)

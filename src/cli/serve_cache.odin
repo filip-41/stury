@@ -78,17 +78,32 @@ Serve_State :: struct {
 	request_timeout_ms: u64,
 	max_conns:          int,
 	allow_files:       bool,
+	budget:            tape.Budget,
 	total_requests:    u64,
-	active_conns:      i32,
-	cancel:            u32,
+	active_conns:       i32,
+	cancel:             u32,
+	ignore_global_stop: bool,
 }
 
 @(private)
-serve_state_init :: proc(srv: ^Serve_State, o: ^Options, alloc: runtime.Allocator) {
-	if o.budget.memory == 0    { o.budget.memory = SERVE_DEFAULT_MAX_MEMORY }
-	if o.budget.nodes == 0     { o.budget.nodes = u32(SERVE_DEFAULT_MAX_NODES) }
-	if o.budget.steps == 0     { o.budget.steps = SERVE_DEFAULT_MAX_STEPS }
-	if o.budget.expansion == 0 { o.budget.expansion = SERVE_DEFAULT_EXPANSION }
+serve_state_init :: proc(
+	srv: ^Serve_State,
+	o: ^Options,
+	alloc: runtime.Allocator,
+	allow_files_override: Maybe(bool) = nil,
+	budget_override: Maybe(tape.Budget) = nil,
+) {
+	eff_budget: tape.Budget
+	if bo, has_bo := budget_override.?; has_bo {
+		eff_budget = bo
+	} else {
+		eff_budget = o.budget
+		if eff_budget.memory == 0    { eff_budget.memory = SERVE_DEFAULT_MAX_MEMORY }
+		if eff_budget.nodes == 0     { eff_budget.nodes = u32(SERVE_DEFAULT_MAX_NODES) }
+		if eff_budget.steps == 0     { eff_budget.steps = SERVE_DEFAULT_MAX_STEPS }
+		if eff_budget.expansion == 0 { eff_budget.expansion = SERVE_DEFAULT_EXPANSION }
+	}
+	eff_allow := allow_files_override.? or_else o.serve_allow_files
 	srv^ = {
 		o                 = o,
 		max_request_bytes = o.serve_max_request_bytes,
@@ -96,7 +111,8 @@ serve_state_init :: proc(srv: ^Serve_State, o: ^Options, alloc: runtime.Allocato
 		conn_timeout_ms    = o.serve_conn_timeout_ms,
 		request_timeout_ms = o.serve_request_timeout_ms,
 		max_conns          = o.serve_max_conns,
-		allow_files       = o.serve_allow_files,
+		allow_files       = eff_allow,
+		budget            = eff_budget,
 	}
 	srv.lalloc = locked_allocator_of(&srv.alloc_guard, alloc)
 	srv.cache = {
@@ -244,6 +260,16 @@ serve_cache_entry_release :: proc(e: ^Serve_Cache_Entry) {
 	}
 }
 
+@(private = "file")
+serve_cache_touch_and_retain :: proc(c: ^Serve_Cache, cur: ^Serve_Cache_Entry, count_hit: bool) {
+	if cur != c.head {
+		serve_cache_unlink(c, cur)
+		serve_cache_push_head(c, cur)
+	}
+	sync.atomic_add(&cur.refcount, 1)
+	if count_hit { c.hits += 1 }
+}
+
 @(private)
 serve_cache_get :: proc(c: ^Serve_Cache, kind: Serve_Cache_Kind, opts_key, source: string, key_hash: u64) -> (^Serve_Cache_Entry, bool) {
 	if c.max_entries <= 0 {
@@ -254,12 +280,7 @@ serve_cache_get :: proc(c: ^Serve_Cache, kind: Serve_Cache_Kind, opts_key, sourc
 	sync.mutex_guard(&c.lock)
 	for cur := c.head; cur != nil; cur = cur.next {
 		if cur.key_hash == key_hash && cur.kind == kind && cur.opts_key == opts_key && cur.source == source {
-			if cur != c.head {
-				serve_cache_unlink(c, cur)
-				serve_cache_push_head(c, cur)
-			}
-			sync.atomic_add(&cur.refcount, 1)
-			c.hits += 1
+			serve_cache_touch_and_retain(c, cur, true)
 			return cur, true
 		}
 	}
@@ -278,12 +299,7 @@ serve_cache_get_by_key :: proc(c: ^Serve_Cache, key_hex: string) -> (^Serve_Cach
 	sync.mutex_guard(&c.lock)
 	for cur := c.head; cur != nil; cur = cur.next {
 		if string(cur.key_hex[:]) == key_hex {
-			if cur != c.head {
-				serve_cache_unlink(c, cur)
-				serve_cache_push_head(c, cur)
-			}
-			sync.atomic_add(&cur.refcount, 1)
-			c.hits += 1
+			serve_cache_touch_and_retain(c, cur, true)
 			return cur, true
 		}
 	}
@@ -304,11 +320,7 @@ serve_cache_put :: proc(c: ^Serve_Cache, e: ^Serve_Cache_Entry) -> ^Serve_Cache_
 		sync.mutex_guard(&c.lock)
 		for cur := c.head; cur != nil; cur = cur.next {
 			if cur.key_hash == e.key_hash && cur.kind == e.kind && cur.opts_key == e.opts_key && cur.source == e.source {
-				if cur != c.head {
-					serve_cache_unlink(c, cur)
-					serve_cache_push_head(c, cur)
-				}
-				sync.atomic_add(&cur.refcount, 1)
+				serve_cache_touch_and_retain(c, cur, false)
 				duplicate = cur
 				break
 			}
@@ -387,7 +399,7 @@ serve_jq_mod_read_compile :: proc(data: rawptr, path: string, alloc: runtime.All
 		if ctx != nil { ctx.denied = true }
 		return "", false
 	}
-	text, ok, ex := serve_read_module_in_dirs(ctx.srv.mod_search_dirs[:], ctx.srv.o.budget, path, alloc)
+	text, ok, ex := serve_read_module_in_dirs(ctx.srv.mod_search_dirs[:], ctx.srv.budget, path, alloc)
 	if ok {
 		return text, true
 	}
@@ -407,7 +419,7 @@ serve_jq_mod_read_runtime :: proc(data: rawptr, path: string, alloc: runtime.All
 	if srv == nil || !srv.allow_files {
 		return "", false
 	}
-	text, ok, _ := serve_read_module_in_dirs(srv.mod_search_dirs[:], srv.o.budget, path, alloc)
+	text, ok, _ := serve_read_module_in_dirs(srv.mod_search_dirs[:], srv.budget, path, alloc)
 	return text, ok
 }
 

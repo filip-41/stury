@@ -151,18 +151,8 @@ format_of_path :: proc "contextless" (path: string) -> (entry: Format_Entry, fra
 	if dot <= base_start || dot + 1 >= len(clean) {
 		return {}, .Single, false
 	}
-	ext := clean[dot + 1:]
-	for m in FORMAT_META {
-		for candidate in m.extensions {
-			if ascii_eq_fold(ext, candidate) {
-				e, found := entry_of_id(m.id)
-				if !found {
-					return {}, .Single, false
-				}
-				f := json_framing_for_tag(ext, e.default_framing) if .Json_Tag_Framing in e.caps else e.default_framing
-				return e, f, true
-			}
-		}
+	if e, f, found := format_and_framing_by_ext(clean[dot + 1:]); found {
+		return e, f, true
 	}
 	if len(base) > 5 && ascii_eq_fold(base[:5], ".env.") {
 		if e, found := entry_of_id(.Dotenv); found {
@@ -1224,6 +1214,13 @@ probe_trim_last_nl :: proc "contextless" (win: []u8, min_end: int) -> []u8 {
 // and accepts a probed format (XML, HTML, YAML, TOML) ONLY on successful candidate parse.
 probe_content_format :: proc(src: []u8, allocator := context.allocator) -> (entry: Format_Entry, framing: Framing, ok: bool) {
 	if len(src) == 0 {
+		return {}, .Single, false
+	}
+	// 0. Binary spreadsheet archives (`PK\x03\x04`): distinguish `.xlsx` vs `.ods` via `sheet.detect`.
+	if len(src) >= 22 && src[0] == 'P' && src[1] == 'K' && src[2] == 0x03 && src[3] == 0x04 {
+		if sp, ok_s := sheet.detect(src, allocator); ok_s {
+			return entry_of_detect(.Xlsx if sp == .Xlsx else .Ods, .Elements)
+		}
 		return {}, .Single, false
 	}
 	bom := spell.bom_length(src)

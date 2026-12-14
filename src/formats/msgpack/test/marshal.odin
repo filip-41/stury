@@ -200,46 +200,29 @@ msgpack_marshal_errors_deep_and_oom :: proc(t: ^testing.T) {
 		name:                   string,
 	}
 	fr := Flat_Record{a = 1, b = -2, c = 300, name = "ok"}
-	Sweep_Flat :: struct {
-		v: ^Flat_Record,
-	}
-	run_marshal_flat :: proc(data: rawptr, a: runtime.Allocator) {
-		s := (^Sweep_Flat)(data)
-		out, err := msgpack.marshal(s.v, .Compact, {sort_keys = true}, nil, a)
-		if err == nil {
-			delete(out, a)
-		} else {
-			_ = err.(runtime.Allocator_Error)
-		}
-	}
-	sw := testkit.sweep_failures(run_marshal_flat, &Sweep_Flat{&fr})
-	testing.expectf(t, sw.bad == 0 && sw.refused >= 1, "marshal flat OOM sweep: %v", sw)
+	testkit.marshal_expect_oom_sweep(t, "msgpack flat", &fr, proc(data: rawptr, a: runtime.Allocator) -> ([]u8, write.Error) {
+		return msgpack.marshal((^Flat_Record)(data), .Compact, {sort_keys = true}, nil, a)
+	})
 
 	kplan, _ := msgpack.plan_make(Kitchen, {}, heap_alloc)
 	defer msgpack.plan_destroy(&kplan)
 	kv := Kitchen{z_str = "abc", nums_i64 = {1, 2, 3}}
-	Sweep_Kit :: struct {
+	Kit_Ctx :: struct {
 		v:    ^Kitchen,
 		plan: ^msgpack.Plan,
 	}
-	run_marshal_kit :: proc(data: rawptr, a: runtime.Allocator) {
-		s := (^Sweep_Kit)(data)
-		out, err := msgpack.marshal(s.v, .Compact, {sort_keys = true}, s.plan, a)
-		if err == nil {
-			delete(out, a)
-		} else {
-			_ = err.(runtime.Allocator_Error)
-		}
-	}
-	swk := testkit.sweep_failures(run_marshal_kit, &Sweep_Kit{&kv, &kplan})
-	testing.expectf(t, swk.bad == 0 && swk.refused >= 1, "marshal Kitchen OOM sweep: %v", swk)
-
-	// `mem.nil_allocator()` and zero `runtime.Allocator{}` return `.Out_Of_Memory` cleanly under `sort_keys`.
-	for bad_alloc in ([?]runtime.Allocator{mem.nil_allocator(), {}}) {
-		_, aerr := msgpack.marshal(&kv, .Compact, {sort_keys = true}, &kplan, bad_alloc)
-		ae, is_ae := aerr.(runtime.Allocator_Error)
-		testing.expectf(t, is_ae && ae == .Out_Of_Memory, "nil/zero alloc: %v", aerr)
-	}
+	kc := Kit_Ctx{&kv, &kplan}
+	testkit.marshal_expect_oom_and_sink_suite(t, {
+		label           = "msgpack Kitchen",
+		ctx             = &kc,
+		heap_alloc      = heap_alloc,
+		marshal_fn      = proc(data: rawptr, a: runtime.Allocator) -> ([]u8, write.Error) {
+			s := (^Kit_Ctx)(data)
+			return msgpack.marshal(s.v, .Compact, {sort_keys = true}, s.plan, a)
+		},
+		check_oom_sweep = true,
+		check_nil_zero  = true,
+	})
 
 	// Short-returning resize allocator forces `write.room` to drop `out.buf` to `nil`; must return `.Out_Of_Memory` without NULL deref.
 	long_240 := strings.repeat("0123456789abcdef", 15, heap_alloc)
@@ -249,11 +232,17 @@ msgpack_marshal_errors_deep_and_oom :: proc(t: ^testing.T) {
 	rplan, rperr := msgpack.plan_make([]testkit.Marshal_Row, {}, heap_alloc)
 	testing.expect(t, rperr == nil)
 	defer msgpack.plan_destroy(&rplan)
+	Row_Ctx :: struct {
+		rows: ^[]testkit.Marshal_Row,
+		opts: msgpack.Write_Options,
+		plan: ^msgpack.Plan,
+	}
 	for opts in ([?]msgpack.Write_Options{{}, {sort_keys = true}}) {
-		sa := testkit.Short_Resize_Alloc{backing = heap_alloc}
-		_, aerr := msgpack.marshal(&rows, .Compact, opts, &rplan, testkit.short_resize_allocator(&sa))
-		ae, is_ae := aerr.(runtime.Allocator_Error)
-		testing.expectf(t, is_ae && ae == .Out_Of_Memory && sa.resizes > 0, "short-resize marshal opts=%v: %v (resizes=%d)", opts, aerr, sa.resizes)
+		rc := Row_Ctx{&rows, opts, &rplan}
+		testkit.marshal_expect_short_resize(t, "msgpack", heap_alloc, &rc, proc(p: rawptr, a: runtime.Allocator) -> ([]u8, write.Error) {
+			c := (^Row_Ctx)(p)
+			return msgpack.marshal(c.rows, .Compact, c.opts, c.plan, a)
+		})
 	}
 }
 

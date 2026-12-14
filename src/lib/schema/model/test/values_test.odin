@@ -166,18 +166,6 @@ free_of_a_deep_value_with_a_refusing_allocator :: proc(t: ^testing.T) {
 	defer mem.tracking_allocator_destroy(&track)
 	tracked := mem.tracking_allocator(&track)
 
-	// Allocation through `a` fails once `armed` is set, frees still pass to the tracked heap.
-	Gate :: struct { backing: runtime.Allocator, armed: bool }
-	gate := Gate{backing = tracked}
-	a := runtime.Allocator{
-		procedure = proc(data: rawptr, mode: runtime.Allocator_Mode, size, align: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
-			g := (^Gate)(data)
-			if g.armed && mode != .Free { return nil, .Out_Of_Memory }
-			return g.backing.procedure(g.backing.data, mode, size, align, old, old_size, loc)
-		},
-		data = &gate,
-	}
-
 	head: ^Node
 	for _ in 0 ..< 100 {
 		n := new(Node, tracked)
@@ -185,8 +173,8 @@ free_of_a_deep_value_with_a_refusing_allocator :: proc(t: ^testing.T) {
 		n.next = head
 		head = n
 	}
-	gate.armed = true
-	model.free_value(&head, type_info_of(^Node), a)
+	f := util.Failing{backing = tracked, fail_at = 0, sticky = true}
+	model.free_value(&head, type_info_of(^Node), util.failing_allocator(&f))
 	testing.expect_value(t, len(track.allocation_map), 0)
 }
 

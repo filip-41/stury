@@ -8,14 +8,6 @@ import "core:testing"
 import "stury:cli"
 import "stury:testkit"
 
-@(private = "file")
-invoke_tty :: proc(args: []string, stdin_bytes: Maybe([]u8) = nil, stderr_tty := false, alloc := context.allocator) -> Run_Out {
-	ob := strings.builder_make(alloc)
-	eb := strings.builder_make(alloc)
-	code := cli.run_cli(args, stdin_bytes, strings.to_writer(&ob), strings.to_writer(&eb), alloc = alloc, stderr_is_tty = stderr_tty)
-	return {code = code, stdout = strings.to_string(ob), stderr = strings.to_string(eb)}
-}
-
 @(test)
 stream_json_fault_snippets :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -106,142 +98,41 @@ stream_json_fault_snippets :: proc(t: ^testing.T) {
 }
 
 @(test)
-check_baseline_snippets_and_fingerprint_stability :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
-
-	sch := write_tmp_file(t, dir, "s.schema.json", transmute([]u8)string(`{
-		"type": "object",
-		"required": ["id", "name"],
-		"properties": {
-			"id": {"type": "integer", "minimum": 1},
-			"name": {"type": "string", "minLength": 2}
-		}
-	}`)); defer delete(sch)
-
-	fa := write_tmp_file(t, dir, "a.json", transmute([]u8)string("{\n  \"id\": 0,\n  \"name\": \"ok\"\n}\n")); defer delete(fa)
-	bl := join_path(t, dir, "baseline.json"); defer delete(bl)
-
-	ru := invoke({"check", "--schema", sch, "--update-baseline", bl, fa})
-	defer run_out_destroy(&ru)
-	testing.expect_value(t, ru.code, 0)
-
-	// Baseline file must never store snippet text.
-	bl_raw, rerr := os.read_entire_file(bl, context.allocator)
-	testing.expect_value(t, rerr, nil)
-	defer delete(bl_raw)
-	testing.expect(t, !strings.contains(string(bl_raw), `"snippet"`), string(bl_raw))
-
-	// Shift lines and add a new schema error: baselined `/id` stays suppressed, new `/name` prints source snippet + caret.
-	testing.expect(t, os.write_entire_file(fa, transmute([]u8)string("\n\n{\n  \"id\": 0,\n  \"name\": \"x\"\n}\n")) == nil, "rewrite a.json")
-	rc := invoke({"check", "--schema", sch, "--baseline", bl, fa})
-	defer run_out_destroy(&rc)
-	testing.expect_value(t, rc.code, 1)
-	testing.expect(t, strings.contains(rc.stderr, "stury: 1 baselined, 1 new\n"), rc.stderr)
-	testing.expect(t, strings.contains(rc.stderr, `  "name": "x"`), rc.stderr)
-	testing.expect(t, strings.contains(rc.stderr, "^\n"), rc.stderr)
-	testing.expect(t, !strings.contains(rc.stderr, "/id"), rc.stderr)
-
-	// New parse error under `--baseline` also displays its source snippet + caret.
-	testing.expect(t, os.write_entire_file(fa, transmute([]u8)string("{\"id\": 01}\n")) == nil, "rewrite bad syntax a.json")
-	rp := invoke({"check", "--schema", sch, "--baseline", bl, fa})
-	defer run_out_destroy(&rp)
-	testing.expect_value(t, rp.code, 5)
-	testing.expect(t, strings.contains(rp.stderr, "  {\"id\": 01}\n"), rp.stderr)
-	testing.expect(t, strings.contains(rp.stderr, "^\n"), rp.stderr)
-}
-
-@(test)
 tape_error_flag_cure_hints :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// 1. Strict JSON line comment hints `--from jsonc` / `--from json5`.
-	{
-		r := invoke_str({"."}, "// comment\n{\"a\": 1}\n")
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 5)
-		testing.expect(t, strings.contains(r.stderr, "--from jsonc"), r.stderr)
-		testing.expect(t, strings.contains(r.stderr, "--from json5"), r.stderr)
+	Cure_Case :: struct {
+		args:      []string,
+		src:       string,
+		want_code: int,
+		wants:     []string,
+		forbid:    string,
+	}
+	xml_ext :: `<!DOCTYPE root SYSTEM "ext.dtd"><root>&ext;</root>`
+	for tc in ([?]Cure_Case{
+		{{"."},                                     "// comment\n{\"a\": 1}\n",  5, {"--from jsonc", "--from json5"}, ""},
+		{{"."},                                     "/* block */ {\"a\": 1}\n",  5, {"--from jsonc"}, ""},
+		{{"."},                                     `{"a": 1,}`,                 5, {"--from jsonc", "--from json5"}, ""},
+		{{"--from", "jsonc", "."},                  `{"a": @}`,                  5, nil, "--from jsonc"},
+		{{"--dups", "refuse", "."},                 `{"a": 1, "a": 2}`,          5, {"--dups last", "--dups first"}, ""},
+		{{"--from", "csv", "."},                    "a,b\n1,2,3\n",              5, {"--ragged"}, ""},
+		{{"--from", "csv", "."},                    "a,b\n1,he\"llo\n",          5, {"--lazy-quotes"}, ""},
+		{{"--from", "xml", "."},                    xml_ext,                     5, {"--unread-entities"}, ""},
+		{{"--from", "xml", "--unread-entities", "-c", "."}, xml_ext,             0, nil, ""},
+		{{"--from", "ndjson", "--skip-bad", "-c", "."}, "{\"a\": 1,}\n{\"a\": 2}\n", 5, nil, "--from jsonc"},
+	}) {
+		r := invoke_str(tc.args, tc.src); defer run_out_destroy(&r)
+		testing.expectf(t, r.code == tc.want_code, "args=%v code=%d want=%d stderr=%q", tc.args, r.code, tc.want_code, r.stderr)
+		for w in tc.wants { testing.expectf(t, strings.contains(r.stderr, w), "args=%v stderr=%q missing %q", tc.args, r.stderr, w) }
+		if tc.forbid != "" { testing.expectf(t, !strings.contains(r.stderr, tc.forbid), "args=%v stderr=%q unexpectedly has %q", tc.args, r.stderr, tc.forbid) }
 	}
 
-	// 2. Strict JSON block comment hints `--from jsonc` / `--from json5`.
-	{
-		r := invoke_str({"."}, "/* block */ {\"a\": 1}\n")
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 5)
-		testing.expect(t, strings.contains(r.stderr, "--from jsonc"), r.stderr)
-	}
-
-	// 3. Strict JSON trailing comma hints `--from jsonc` / `--from json5`.
-	{
-		r := invoke_str({"."}, `{"a": 1,}`)
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 5)
-		testing.expect(t, strings.contains(r.stderr, "--from jsonc"), r.stderr)
-		testing.expect(t, strings.contains(r.stderr, "--from json5"), r.stderr)
-	}
-
-	// 4. Already using `--from jsonc` does NOT suggest `--from jsonc`.
-	{
-		r := invoke_str({"--from", "jsonc", "."}, `{"a": @}`)
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 5)
-		testing.expect(t, !strings.contains(r.stderr, "--from jsonc"), r.stderr)
-	}
-
-	// 5. Duplicate key refusal hints `--dups last` / `--dups first`.
-	{
-		r := invoke_str({"--dups", "refuse", "."}, `{"a": 1, "a": 2}`)
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 5)
-		testing.expect(t, strings.contains(r.stderr, "--dups last"), r.stderr)
-		testing.expect(t, strings.contains(r.stderr, "--dups first"), r.stderr)
-	}
-
-	// 6. CSV ragged width hints `--ragged`, and CSV bare quote hints `--lazy-quotes`.
-	{
-		r1 := invoke_str({"--from", "csv", "."}, "a,b\n1,2,3\n")
-		defer run_out_destroy(&r1)
-		testing.expect_value(t, r1.code, 5)
-		testing.expect(t, strings.contains(r1.stderr, "--ragged"), r1.stderr)
-
-		r2 := invoke_str({"--from", "csv", "."}, "a,b\n1,he\"llo\n")
-		defer run_out_destroy(&r2)
-		testing.expect_value(t, r2.code, 5)
-		testing.expect(t, strings.contains(r2.stderr, "--lazy-quotes"), r2.stderr)
-	}
-
-	// 7. XML unread external entity hints `--unread-entities` (and succeeds when passed).
-	{
-		xml_src := `<!DOCTYPE root SYSTEM "ext.dtd"><root>&ext;</root>`
-		r := invoke_str({"--from", "xml", "."}, xml_src)
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 5)
-		testing.expect(t, strings.contains(r.stderr, "--unread-entities"), r.stderr)
-
-		rok := invoke_str({"--from", "xml", "--unread-entities", "-c", "."}, xml_src)
-		defer run_out_destroy(&rok)
-		testing.expect_value(t, rok.code, 0)
-	}
-
-	// 8. Ignored records under `--skip-bad` do not spam flag hints.
-	{
-		r := invoke_str({"--from", "ndjson", "--skip-bad", "-c", "."}, "{\"a\": 1,}\n{\"a\": 2}\n")
-		defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 5)
-		testing.expect(t, !strings.contains(r.stderr, "--from jsonc"), r.stderr)
-	}
-
-	// 9. Deterministic / length-first CBOR duplicate-key refusal does NOT suggest `--dups last`/`first`.
-	{
-		// CBOR map {"a": 1, "a": 2}: a2 61 61 01 61 61 02
-		dup_cbor := []u8{0xa2, 0x61, 'a', 0x01, 0x61, 'a', 0x02}
-		for cbor_fmt in ([]string{"cbor:deterministic", "cbor:length-first"}) {
-			rc := invoke({"--from", cbor_fmt, "."}, dup_cbor)
-			defer run_out_destroy(&rc)
-			testing.expect_value(t, rc.code, 5)
-			testing.expectf(t, !strings.contains(rc.stderr, "--dups"), "%s should not hint --dups: %q", cbor_fmt, rc.stderr)
-		}
+	// Deterministic / length-first CBOR duplicate-key refusal does NOT suggest `--dups last`/`first`.
+	dup_cbor := []u8{0xa2, 0x61, 'a', 0x01, 0x61, 'a', 0x02}
+	for cbor_fmt in ([]string{"cbor:deterministic", "cbor:length-first"}) {
+		rc := invoke({"--from", cbor_fmt, "."}, dup_cbor); defer run_out_destroy(&rc)
+		testing.expect_value(t, rc.code, 5)
+		testing.expectf(t, !strings.contains(rc.stderr, "--dups"), "%s should not hint --dups: %q", cbor_fmt, rc.stderr)
 	}
 }
 
@@ -250,135 +141,66 @@ tty_gated_plain_filter_did_you_mean :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
 
-	obj := transmute([]u8)string(`{"user": "alice", "role": "admin"}`)
+	obj := `{"user": "alice", "role": "admin"}`
+	nested := `{"user": {"name": "alice", "age": 30}}`
+	arr_in := `[{"user": "alice"}]`
+	hyph := `{"a-b": {"user": "alice"}}`
+	arr_obj := `{"user": [1, 2]}`
+	csv_in := "user,role\nalice,admin\n"
+	tsv_in := "user\trole\nalice\tadmin\n"
+	f1 := write_tmp_str(t, dir, "f1.json", obj); defer delete(f1)
+	f2 := write_tmp_str(t, dir, "f2.json", obj); defer delete(f2)
 
-	// 1. Typo returning null: TTY stderr gets concise suggestion; piped stderr gets 0 bytes.
-	{
-		r_tty := invoke_tty({".usre"}, obj, stderr_tty = true)
-		defer run_out_destroy(&r_tty)
-		testing.expect_value(t, r_tty.code, 0)
-		testing.expect_value(t, r_tty.stdout, "null\n")
-		testing.expect(t, strings.contains(r_tty.stderr, `did you mean ".user"`), r_tty.stderr)
-
-		r_pipe := invoke_tty({".usre"}, obj, stderr_tty = false)
-		defer run_out_destroy(&r_pipe)
-		testing.expect_value(t, r_pipe.code, 0)
-		testing.expect_value(t, r_pipe.stdout, "null\n")
-		testing.expect_value(t, r_pipe.stderr, "")
+	Dym_Case :: struct {
+		args:         []string,
+		src:          Maybe(string),
+		tty:          bool,
+		want_code:    int,
+		want_stdout:  Maybe(string),
+		want_stderr:  string, // substring if non-empty; exact "" if empty and !allow_other_err
+		forbid_dym:   bool,
 	}
-
-	// 2. `-r` and `-e` strictly suppress the TTY hint (0 stderr bytes).
-	{
-		r_raw := invoke_tty({"-r", ".usre"}, obj, stderr_tty = true)
-		defer run_out_destroy(&r_raw)
-		testing.expect_value(t, r_raw.code, 0)
-		testing.expect_value(t, r_raw.stderr, "")
-
-		r_exit := invoke_tty({"-e", ".usre"}, obj, stderr_tty = true)
-		defer run_out_destroy(&r_exit)
-		testing.expect_value(t, r_exit.code, 1)
-		testing.expect_value(t, r_exit.stderr, "")
-	}
-
-	// 3. Nested and indexed field typos (`.user.nmae`, `.[0].usre`, `.[].usre`, `.["a-b"].usre`).
-	{
-		nested := transmute([]u8)string(`{"user": {"name": "alice", "age": 30}}`)
-		r_tty := invoke_tty({".user.nmae"}, nested, stderr_tty = true)
-		defer run_out_destroy(&r_tty)
-		testing.expect_value(t, r_tty.code, 0)
-		testing.expect_value(t, r_tty.stdout, "null\n")
-		testing.expect(t, strings.contains(r_tty.stderr, `did you mean ".user.name"`), r_tty.stderr)
-
-		r_pipe := invoke_tty({".user.nmae"}, nested, stderr_tty = false)
-		defer run_out_destroy(&r_pipe)
-		testing.expect_value(t, r_pipe.stderr, "")
-
-		arr_in := transmute([]u8)string(`[{"user": "alice"}]`)
-		r_idx := invoke_tty({".[0].usre"}, arr_in, stderr_tty = true)
-		defer run_out_destroy(&r_idx)
-		testing.expect_value(t, r_idx.code, 0)
-		testing.expect(t, strings.contains(r_idx.stderr, `did you mean ".[0].user"`), r_idx.stderr)
-
-		r_all := invoke_tty({".[].usre"}, arr_in, stderr_tty = true)
-		defer run_out_destroy(&r_all)
-		testing.expect_value(t, r_all.code, 0)
-		testing.expect(t, strings.contains(r_all.stderr, `did you mean ".[].user"`), r_all.stderr)
-
-		hyph := transmute([]u8)string(`{"a-b": {"user": "alice"}}`)
-		r_hyph := invoke_tty({`.["a-b"].usre`}, hyph, stderr_tty = true)
-		defer run_out_destroy(&r_hyph)
-		testing.expect_value(t, r_hyph.code, 0)
-		testing.expect(t, strings.contains(r_hyph.stderr, `did you mean ".[\"a-b\"].user"`), r_hyph.stderr)
-	}
-
-	// 4. Runtime failure when iterating missing field (`.usre[]` on `{"user":[1,2]}`).
-	{
-		arr_obj := transmute([]u8)string(`{"user": [1, 2]}`)
-		r_tty := invoke_tty({".usre[]"}, arr_obj, stderr_tty = true)
-		defer run_out_destroy(&r_tty)
-		testing.expect_value(t, r_tty.code, 5)
-		testing.expect(t, strings.contains(r_tty.stderr, `did you mean ".user"`), r_tty.stderr)
-
-		r_pipe := invoke_tty({".usre[]"}, arr_obj, stderr_tty = false)
-		defer run_out_destroy(&r_pipe)
-		testing.expect_value(t, r_pipe.code, 5)
-		testing.expect(t, !strings.contains(r_pipe.stderr, "did you mean"), r_pipe.stderr)
-	}
-
-	// 5. Present falsy/null fields and distant keys produce 0 stderr bytes even on a TTY.
-	{
-		r_false := invoke_tty({".active"}, transmute([]u8)string(`{"active": false}`), stderr_tty = true)
-		defer run_out_destroy(&r_false)
-		testing.expect_value(t, r_false.code, 0)
-		testing.expect_value(t, r_false.stderr, "")
-
-		r_null := invoke_tty({".user"}, transmute([]u8)string(`{"user": null}`), stderr_tty = true)
-		defer run_out_destroy(&r_null)
-		testing.expect_value(t, r_null.code, 0)
-		testing.expect_value(t, r_null.stderr, "")
-
-		r_far := invoke_tty({".zzzzzz"}, obj, stderr_tty = true)
-		defer run_out_destroy(&r_far)
-		testing.expect_value(t, r_far.code, 0)
-		testing.expect_value(t, r_far.stderr, "")
-	}
-
-	// 6. Multi-file parallel query respects the same TTY gate.
-	{
-		f1 := write_tmp_file(t, dir, "f1.json", obj); defer delete(f1)
-		f2 := write_tmp_file(t, dir, "f2.json", obj); defer delete(f2)
-
-		r_tty := invoke_tty({".usre", f1, f2}, nil, stderr_tty = true)
-		defer run_out_destroy(&r_tty)
-		testing.expect_value(t, r_tty.code, 0)
-		testing.expect(t, strings.contains(r_tty.stderr, `did you mean ".user"`), r_tty.stderr)
-
-		r_pipe := invoke_tty({".usre", f1, f2}, nil, stderr_tty = false)
-		defer run_out_destroy(&r_pipe)
-		testing.expect_value(t, r_pipe.code, 0)
-		testing.expect_value(t, r_pipe.stderr, "")
-	}
-
-	// 7. Tabular CSV and TSV header-keyed row objects also emit TTY-gated suggestions.
-	{
-		csv_in := transmute([]u8)string("user,role\nalice,admin\n")
-		r_csv_tty := invoke_tty({"--from", "csv", ".usre"}, csv_in, stderr_tty = true)
-		defer run_out_destroy(&r_csv_tty)
-		testing.expect_value(t, r_csv_tty.code, 0)
-		testing.expect_value(t, r_csv_tty.stdout, "null\n")
-		testing.expect(t, strings.contains(r_csv_tty.stderr, `did you mean ".user"`), r_csv_tty.stderr)
-
-		r_csv_pipe := invoke_tty({"--from", "csv", ".usre"}, csv_in, stderr_tty = false)
-		defer run_out_destroy(&r_csv_pipe)
-		testing.expect_value(t, r_csv_pipe.code, 0)
-		testing.expect_value(t, r_csv_pipe.stderr, "")
-
-		tsv_in := transmute([]u8)string("user\trole\nalice\tadmin\n")
-		r_tsv_tty := invoke_tty({"--from", "tsv", ".rol"}, tsv_in, stderr_tty = true)
-		defer run_out_destroy(&r_tsv_tty)
-		testing.expect_value(t, r_tsv_tty.code, 0)
-		testing.expect_value(t, r_tsv_tty.stdout, "null\n")
-		testing.expect(t, strings.contains(r_tsv_tty.stderr, `did you mean ".role"`), r_tsv_tty.stderr)
+	for tc in ([?]Dym_Case{
+		// Top-level typo: TTY gets hint, pipe gets 0 bytes; `-r` and `-e` suppress hint.
+		{{".usre"},                obj,     true,  0, "null\n", `did you mean ".user"`, false},
+		{{".usre"},                obj,     false, 0, "null\n", "", false},
+		{{"-r", ".usre"},          obj,     true,  0, nil,      "", false},
+		{{"-e", ".usre"},          obj,     true,  1, nil,      "", false},
+		// Nested and indexed field typos.
+		{{".user.nmae"},           nested,  true,  0, "null\n", `did you mean ".user.name"`, false},
+		{{".user.nmae"},           nested,  false, 0, nil,      "", false},
+		{{".[0].usre"},            arr_in,  true,  0, nil,      `did you mean ".[0].user"`, false},
+		{{".[].usre"},             arr_in,  true,  0, nil,      `did you mean ".[].user"`, false},
+		{{`.["a-b"].usre`},        hyph,    true,  0, nil,      `did you mean ".[\"a-b\"].user"`, false},
+		// Runtime failure iterating missing field.
+		{{".usre[]"},              arr_obj, true,  5, nil,      `did you mean ".user"`, false},
+		{{".usre[]"},              arr_obj, false, 5, nil,      "", true},
+		// Present falsy/null fields and distant keys stay silent on TTY.
+		{{".active"},              `{"active": false}`, true, 0, nil, "", false},
+		{{".user"},                `{"user": null}`,    true, 0, nil, "", false},
+		{{".zzzzzz"},              obj,                 true, 0, nil, "", false},
+		// Multi-file parallel query respects TTY gate.
+		{{".usre", f1, f2},        nil,     true,  0, nil,      `did you mean ".user"`, false},
+		{{".usre", f1, f2},        nil,     false, 0, nil,      "", false},
+		// Tabular CSV and TSV header-keyed rows emit TTY-gated suggestions.
+		{{"--from", "csv", ".usre"}, csv_in, true,  0, "null\n", `did you mean ".user"`, false},
+		{{"--from", "csv", ".usre"}, csv_in, false, 0, nil,      "", false},
+		{{"--from", "tsv", ".rol"},  tsv_in, true,  0, "null\n", `did you mean ".role"`, false},
+	}) {
+		in_b: Maybe([]u8) = nil
+		if s, ok := tc.src.?; ok { in_b = transmute([]u8)s }
+		r := invoke(tc.args, in_b, stderr_tty = tc.tty); defer run_out_destroy(&r)
+		testing.expectf(t, r.code == tc.want_code, "args=%v tty=%v code=%d want=%d stderr=%q", tc.args, tc.tty, r.code, tc.want_code, r.stderr)
+		if ws, ok := tc.want_stdout.?; ok {
+			testing.expectf(t, r.stdout == ws, "args=%v stdout=%q want=%q", tc.args, r.stdout, ws)
+		}
+		if tc.want_stderr != "" {
+			testing.expectf(t, strings.contains(r.stderr, tc.want_stderr), "args=%v stderr=%q missing %q", tc.args, r.stderr, tc.want_stderr)
+		} else if tc.forbid_dym {
+			testing.expectf(t, !strings.contains(r.stderr, "did you mean"), "args=%v stderr=%q unexpectedly had did you mean", tc.args, r.stderr)
+		} else {
+			testing.expectf(t, r.stderr == "", "args=%v expected empty stderr, got %q", tc.args, r.stderr)
+		}
 	}
 }
 

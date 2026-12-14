@@ -8,6 +8,7 @@ import "stury:formats/arrow"
 import "stury:formats/cbor"
 import "stury:engine"
 import "stury:formats/json"
+import "stury:formats/msgpack"
 import "stury:formats/parquet"
 import "stury:formats/sheet"
 import "stury:testkit"
@@ -492,5 +493,59 @@ engine_compress_decompress_edge_cases :: proc(t: ^testing.T) {
 		testing.expect(t, owned)
 		defer delete(out)
 		testing.expect_value(t, string(out), `{"lz4":1}`)
+	}
+
+	// 5. `.Magic_Decomp_Collide` specs (CBOR/MessagePack) bypass magic decompression unless `force = true`,
+	//    plus empty compressed payloads, truncated/trailing-garbage streams, and unsupported lzip magic.
+	{
+		plain := `{"name":"alice","score":42}`
+		gz, e_gz := engine.compress_bytes(.Gzip, transmute([]u8)plain)
+		testing.expect_value(t, e_gz, engine.Compress_Error.None)
+		defer delete(gz)
+		zs, e_zs := engine.compress_bytes(.Zstd, transmute([]u8)plain)
+		testing.expect_value(t, e_zs, engine.Compress_Error.None)
+		defer delete(zs)
+
+		for pair in ([2]struct{ data: []u8, spec: engine.Spec, want: engine.Compression_Kind }{
+			{gz, cbor.Spec.Cbor, .Gzip},
+			{zs, msgpack.Spec.Msgpack, .Zstd},
+		}) {
+			raw_out, comp, owned, merr := engine.maybe_decompress(pair.data, pair.spec)
+			testing.expect(t, merr == .None && comp == .None && !owned && raw_data(raw_out) == raw_data(pair.data))
+
+			forced, fcomp, fown, ferr := engine.maybe_decompress(pair.data, pair.spec, {force = true})
+			testing.expect(t, ferr == .None && fcomp == pair.want && fown && string(forced) == plain)
+			if fown { delete(forced) }
+		}
+
+		// Empty compressed streams (0-byte payload).
+		for kind in ([2]engine.Compression_Kind{.Gzip, .Zstd}) {
+			emp, ec := engine.compress_bytes(kind, nil)
+			testing.expect_value(t, ec, engine.Compress_Error.None)
+			defer delete(emp)
+			out, comp, owned, derr := engine.maybe_decompress(emp, json.Spec.Json)
+			testing.expect(t, derr == .None && comp == kind && len(out) == 0)
+			if owned { delete(out) }
+		}
+
+		// Truncated / corrupt / trailing garbage -> `.Invalid`; lzip -> `.Unsupported`.
+		gz_trail := make([]u8, len(gz) + 4); defer delete(gz_trail); copy(gz_trail, gz); copy(gz_trail[len(gz):], []u8{0xde, 0xad, 0xbe, 0xef})
+		zs_trail := make([]u8, len(zs) + 4); defer delete(zs_trail); copy(zs_trail, zs); copy(zs_trail[len(zs):], []u8{0xde, 0xad, 0xbe, 0xef})
+		for bad in ([?][]u8{
+			gz[:len(gz) - 3],
+			zs[:len(zs) - 2],
+			{0x1f, 0x8b, 0x08, 0x00, 0xff, 0xff},
+			{0x28, 0xb5, 0x2f, 0xfd, 0xff, 0xff, 0xff},
+			gz_trail,
+			zs_trail,
+			{'B', 'Z', 'h', '9', 0x31, 0x41, 0x59, 0x26, 0x53, 0x59},
+			{0xfd, '7', 'z', 'X', 'Z', 0x00, 0x00, 0x01},
+		}) {
+			out, _, owned, derr := engine.maybe_decompress(bad, json.Spec.Json)
+			testing.expectf(t, derr == .Invalid && !owned && out == nil, "expected .Invalid, got %v", derr)
+		}
+		lzip := [?]u8{'L', 'Z', 'I', 'P', 0x01, 0x0c}
+		_, _, owned_u, derr_u := engine.maybe_decompress(lzip[:], json.Spec.Json)
+		testing.expect(t, derr_u == .Unsupported && !owned_u)
 	}
 }

@@ -271,6 +271,38 @@
           },
           "grow_header": {
             "$ref": "#/$defs/n6"
+          },
+          "sheet": {
+            "$ref": "#/$defs/n10"
+          },
+          "all_sheets": {
+            "$ref": "#/$defs/n6"
+          },
+          "header_row": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535
+          },
+          "table": {
+            "$ref": "#/$defs/n10"
+          },
+          "range": {
+            "$ref": "#/$defs/n10"
+          },
+          "defined_name": {
+            "$ref": "#/$defs/n10"
+          },
+          "skip_hidden_sheets": {
+            "$ref": "#/$defs/n6"
+          },
+          "skip_hidden_rows": {
+            "$ref": "#/$defs/n6"
+          },
+          "skip_hidden_cols": {
+            "$ref": "#/$defs/n6"
+          },
+          "fill_merged": {
+            "$ref": "#/$defs/n6"
           }
         },
         "required": [

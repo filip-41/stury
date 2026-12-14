@@ -15,6 +15,7 @@ STURY_INFO_URI :: "https://github.com/filip-41/stury"
 @(private)
 JSON_REPORT_VERSION :: 1
 
+@(private)
 CI_Level :: enum u8 {
 	Error,
 	Warning,

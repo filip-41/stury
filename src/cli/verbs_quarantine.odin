@@ -14,6 +14,7 @@ import "stury:lib/schema/schema"
 
 // `--quarantine` JSONL writer.
 
+@(private)
 Quarantine_Writer :: struct {
 	file:         ^os.File,
 	close_file:   bool,
@@ -27,8 +28,10 @@ Quarantine_Writer :: struct {
 @(private = "file")
 REDACTED_RECORD_FALLBACK :: "[REDACTED: unable to redact record]"
 
+@(private)
 MAX_QUARANTINE_TEXT_BYTES :: 64 * 1024
 
+@(private)
 quarantine_open :: proc(qw: ^Quarantine_Writer, path: string, stderr_w: io.Writer, alloc: runtime.Allocator, redact := false) -> bool {
 	if path == "/dev/stdout" || path == "/dev/stderr" {
 		qw^ = {file = os.stdout if path == "/dev/stdout" else os.stderr, active = true, redact = redact, path = path, alloc = alloc}
@@ -51,6 +54,7 @@ quarantine_open :: proc(qw: ^Quarantine_Writer, path: string, stderr_w: io.Write
 	return true
 }
 
+@(private)
 quarantine_close :: proc(qw: ^Quarantine_Writer, stderr_w: io.Writer) {
 	if qw == nil || !qw.active { return }
 	if qw.close_file {
@@ -212,12 +216,14 @@ quarantine_emit_doc :: proc(qw: ^Quarantine_Writer, tt: ^engine.Write_Token_Tape
 
 // Reports whether in-band structured error envelopes (`--stream-errors` without jq `--stream`)
 // should be interleaved on stdout for record-level parse/budget errors.
+@(private)
 inband_stream_errors :: #force_inline proc "contextless" (o: ^Options) -> bool {
 	return o != nil && o.stream_errors && !o.stream
 }
 
 // Formats a structured bad-record envelope (`{"record":N,"at":...,"text":...,"problem":...}\n`)
 // into an owned `[]u8` slice, shared by `--quarantine` (sidecar file) and `--stream-errors` (stdout).
+@(private)
 quarantine_format_bad_line :: proc(
 	rec_no: i64,
 	display: string,
@@ -302,6 +308,7 @@ quarantine_format_bad_line :: proc(
 	return out, true
 }
 
+@(private)
 quarantine_write_bad :: proc(
 	qw: ^Quarantine_Writer,
 	rec_no: i64,
@@ -331,6 +338,7 @@ quarantine_write_bad :: proc(
 }
 
 // Writes the structured bad-record envelope interleaved onto stdout (`osink`) for `--stream-errors`.
+@(private)
 stream_error_write_bad :: proc(
 	osink: ^Out_Stream,
 	rec_no: i64,
@@ -756,6 +764,7 @@ redact_record_bytes :: proc(src: []u8, sp: engine.Spec, ro: tape.Options, redact
 	return txt, true, true
 }
 
+@(private)
 quarantine_write_invalid :: proc(
 	qw: ^Quarantine_Writer,
 	rec_no: i64,

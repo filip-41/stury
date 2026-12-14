@@ -8,6 +8,7 @@ import "core:testing"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
+import mw "stury:testkit/mock_walk"
 import testkit "stury:testkit/util"
 
 // `query` over built and partial documents, including limits, grains, `.Not_Loaded`, budgets, and `Options.scratch`.
@@ -386,56 +387,21 @@ records_validate_find_scan_features :: proc(t: ^testing.T) {
 
 	val_walk :: proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^hook.No_Hooks, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
 		_, _, _ = alone, allocator, ctx
-		p := Mock_Parser(hook.No_Hooks) {
-			src        = r.src,
-			pos        = lo,
-			end        = cut,
-			h          = h,
-			regs       = regs,
-			max_depth  = tape.read_depth(r.opts),
-			steps_left = max(u64),
-		}
-		if !mock_parse_value(&p, hook.no_hook) {
-			return {res = p.res, hi = cut, ok = true}
-		}
-		return {res = hook.walk_result(p.pos, 0), hi = cut, ok = true}
+		return {res = mw.rewalk(r.src[:cut], lo, mw.BUILD_FACTS, h, regs, hook.no_hook, tape.read_depth(r.opts)), hi = cut, ok = true}
 	}
 
 	find_walk :: proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^build.Finder, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
 		_, _ = allocator, ctx
-		p := Mock_Parser(build.Finder) {
-			src        = r.src,
-			pos        = lo,
-			end        = cut,
-			h          = h,
-			regs       = regs,
-			max_depth  = tape.read_depth(r.opts),
-			steps_left = max(u64),
-		}
-		if !mock_parse_value(&p, build.finder_hook) {
-			return {res = p.res, hi = cut, ok = true}
-		}
-		// Force an `again = true` pass on the first pass when the record contains `"r"`.
-		needs_again := !alone && cut - lo >= 3 && r.src[lo + 2] == 'r'
-		return {res = hook.walk_result(p.pos, 0), hi = cut, again = needs_again, ok = true}
+		res := mw.rewalk(r.src[:cut], lo, mw.BUILD_FACTS, h, regs, build.finder_hook, tape.read_depth(r.opts))
+		needs_again := u8(res) == 0 && !alone && cut - lo >= 3 && r.src[lo + 2] == 'r'
+		return {res = res, hi = cut, again = needs_again, ok = true}
 	}
 
 	scan_walk :: proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^build.Scanner, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
 		_, _ = allocator, ctx
-		p := Mock_Parser(build.Scanner) {
-			src        = r.src,
-			pos        = lo,
-			end        = cut,
-			h          = h,
-			regs       = regs,
-			max_depth  = tape.read_depth(r.opts),
-			steps_left = max(u64),
-		}
-		if !mock_parse_value(&p, build.scanner_hook) {
-			return {res = p.res, hi = cut, ok = true}
-		}
-		needs_again := !alone && cut - lo >= 3 && r.src[lo + 2] == 'r'
-		return {res = hook.walk_result(p.pos, 0), hi = cut, again = needs_again, ok = true}
+		res := mw.rewalk(r.src[:cut], lo, mw.BUILD_FACTS, h, regs, build.scanner_hook, tape.read_depth(r.opts))
+		needs_again := u8(res) == 0 && !alone && cut - lo >= 3 && r.src[lo + 2] == 'r'
+		return {res = res, hi = cut, again = needs_again, ok = true}
 	}
 
 	// 1. `records_validate` with `skip_bad` + `quarantine`: records 0 & 3 valid, record 1 framing fault (`!bad`), record 2 walk fault (`{bad`).

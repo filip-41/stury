@@ -184,3 +184,123 @@ expect_pattern_error :: proc(t: ^testing.T, pat: string, want: xsd.Error_Kind, l
 	testing.expectf(t, e.kind == want, "pattern %q: got %v, want %v", pat, e.kind, want, loc = loc)
 	xsd.error_destroy(&e)
 }
+
+wrap_xsd :: proc(body: string, schema_attrs := "") -> string {
+	if schema_attrs != "" {
+		return strings.concatenate({`<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" `, schema_attrs, `>`, body, `</xs:schema>`})
+	}
+	return strings.concatenate({`<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">`, body, `</xs:schema>`})
+}
+
+wrap_xsd_root :: proc(body: string, root := "r", schema_attrs := "", elem_attrs := "", ct_attrs := "") -> string {
+	sb := strings.builder_make()
+	strings.write_string(&sb, `<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"`)
+	if schema_attrs != "" { strings.write_byte(&sb, ' '); strings.write_string(&sb, schema_attrs) }
+	strings.write_string(&sb, `><xs:element name="`)
+	strings.write_string(&sb, root)
+	strings.write_byte(&sb, '"')
+	if elem_attrs != "" { strings.write_byte(&sb, ' '); strings.write_string(&sb, elem_attrs) }
+	strings.write_string(&sb, `><xs:complexType`)
+	if ct_attrs != "" { strings.write_byte(&sb, ' '); strings.write_string(&sb, ct_attrs) }
+	strings.write_byte(&sb, '>')
+	strings.write_string(&sb, body)
+	strings.write_string(&sb, `</xs:complexType></xs:element></xs:schema>`)
+	return strings.to_string(sb)
+}
+
+expect_json_batch :: proc(t: ^testing.T, c: ^Compiled, ok_vals, bad_vals: []string, loc := #caller_location) {
+	for v in ok_vals { expect_json(t, c, v, true, loc = loc) }
+	for v in bad_vals { expect_json(t, c, v, false, loc = loc) }
+}
+
+expect_xml_batch :: proc(t: ^testing.T, c: ^Compiled, ok_vals, bad_vals: []string, infer := false, arrays_schema := false, loc := #caller_location) {
+	for v in ok_vals { expect_xml(t, c, v, true, infer = infer, arrays_schema = arrays_schema, loc = loc) }
+	for v in bad_vals { expect_xml(t, c, v, false, infer = infer, arrays_schema = arrays_schema, loc = loc) }
+}
+
+Xsd_Case :: struct {
+	schema:        string,
+	body:          string,
+	root:          string,
+	schema_attrs:  string,
+	elem_attrs:    string,
+	ct_attrs:      string,
+	opts:          xsd.Compile_Options,
+	ok_json:       []string,
+	bad_json:      []string,
+	ok_xml:        []string,
+	bad_xml:       []string,
+	infer:         bool,
+	arrays_schema: bool,
+}
+
+expect_xsd_cases :: proc(t: ^testing.T, cases: []Xsd_Case, loc := #caller_location) {
+	for tc in cases {
+		owned := false
+		src := tc.schema
+		if src == "" {
+			if tc.root != "" {
+				src = wrap_xsd_root(tc.body, tc.root, tc.schema_attrs, tc.elem_attrs, tc.ct_attrs)
+			} else {
+				src = wrap_xsd(tc.body, tc.schema_attrs)
+			}
+			owned = true
+		}
+		defer if owned { delete(src) }
+		c := must_compile_xsd(t, src, tc.opts, loc = loc)
+		defer destroy(c)
+		expect_json_batch(t, c, tc.ok_json, tc.bad_json, loc = loc)
+		expect_xml_batch(t, c, tc.ok_xml, tc.bad_xml, tc.infer, tc.arrays_schema, loc = loc)
+	}
+}
+
+Dtd_Case :: struct {
+	dtd:           string,
+	opts:          xsd.Compile_Options,
+	ok_json:       []string,
+	bad_json:      []string,
+	ok_xml:        []string,
+	bad_xml:       []string,
+	infer:         bool,
+	arrays_schema: bool,
+}
+
+expect_dtd_cases :: proc(t: ^testing.T, cases: []Dtd_Case, loc := #caller_location) {
+	for tc in cases {
+		c := must_compile_dtd(t, tc.dtd, tc.opts, loc = loc)
+		defer destroy(c)
+		expect_json_batch(t, c, tc.ok_json, tc.bad_json, loc = loc)
+		expect_xml_batch(t, c, tc.ok_xml, tc.bad_xml, tc.infer, tc.arrays_schema, loc = loc)
+	}
+}
+
+Compile_Err_Case :: struct {
+	src:      string,
+	body:     string,
+	opts:     xsd.Compile_Options,
+	want:     xsd.Error_Kind,
+	want_line: u32,
+	want_name: string,
+}
+
+expect_xsd_errors :: proc(t: ^testing.T, cases: []Compile_Err_Case, loc := #caller_location) {
+	for tc in cases {
+		owned := tc.src == ""
+		src := wrap_xsd(tc.body) if owned else tc.src
+		defer if owned { delete(src) }
+		e := xsd_compile_error(t, src, tc.opts, loc = loc)
+		defer xsd.error_destroy(&e)
+		testing.expectf(t, e.kind == tc.want, "expected %v for %s, got %v (%q)", tc.want, src, e.kind, e.message, loc = loc)
+		if tc.want_line != 0 { testing.expect_value(t, e.line, tc.want_line, loc = loc) }
+		if tc.want_name != "" { testing.expect_value(t, e.name, tc.want_name, loc = loc) }
+	}
+}
+
+expect_dtd_errors :: proc(t: ^testing.T, cases: []Compile_Err_Case, loc := #caller_location) {
+	for tc in cases {
+		e := dtd_compile_error(t, tc.src, tc.opts, loc = loc)
+		defer xsd.error_destroy(&e)
+		testing.expectf(t, e.kind == tc.want, "expected %v for %s, got %v (%q)", tc.want, tc.src, e.kind, e.message, loc = loc)
+		if tc.want_name != "" { testing.expect_value(t, e.name, tc.want_name, loc = loc) }
+	}
+}

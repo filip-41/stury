@@ -8,30 +8,15 @@ import "stury:testkit"
 // The rules a CBOR walk judges: the malformed items of RFC 8949 Appendix F, the encoding rules of sections 4.1 and 4.2,
 // the limits on a hostile item, and the keys a map may have.
 
-Case :: struct {
-	hex:  string,
-	code: string, // "" accepts any fault
-}
+Case :: testkit.Binary_Case
 
 // Every read of the text of `c`, as `spec`, refuses it with one fault, of rule `c.code`.
 expect_refused :: proc(t: ^testing.T, c: Case, spec := cbor.Spec.Cbor, opts := cbor.Options{}, loc := #caller_location) {
-	src := testkit.hex(c.hex)
-	err := cbor.validate(src, spec, opts)
-	if !testing.expectf(t, err != nil, "%s is read", c.hex, loc = loc) {
-		return
-	}
-	if c.code != "" {
-		testing.expectf(t, testkit.code_of(err) == c.code, "%s: want %s, got %s", c.hex, c.code, testkit.code_of(err), loc = loc)
-	}
-	_, berr := cbor.build(src, spec, opts, context.temp_allocator)
-	testing.expectf(t, testkit.same_refusal(berr, err), "%s: build %v, validate %v", c.hex, berr, err, loc = loc)
-	_, ferr := cbor.find(src, {tape.Name("zz")}, spec, {}, opts, context.temp_allocator)
-	testing.expectf(t, testkit.same_refusal(ferr, err), "%s: find %v, validate %v", c.hex, ferr, err, loc = loc)
+	testkit.binary_expect_refused(t, cbor.reads(spec), cbor.as(spec), c, opts, loc)
 }
 
 expect_read :: proc(t: ^testing.T, text: string, spec := cbor.Spec.Cbor, opts := cbor.Options{}, loc := #caller_location) {
-	err := cbor.validate(testkit.hex(text), spec, opts)
-	testing.expectf(t, err == nil, "%s: %v", text, err, loc = loc)
+	testkit.binary_expect_read(t, cbor.reads(spec), cbor.as(spec), text, opts, loc)
 }
 
 // Appendix F: items that are not well-formed.
@@ -85,30 +70,31 @@ well_formed_edges_are_read :: proc(t: ^testing.T) {
 	}
 }
 
-// Tag 0 takes an RFC 3339 date and time, whose leap second is the last second of 23:59 in UTC.
+// Tag 0..24 content rules: RFC 3339 leap seconds, indefinite chunked strings/arrays/byte strings, and tag mismatches.
 @(test)
-datetime_leap_second_is_judged :: proc(t: ^testing.T) {
+tag_content_and_leap_second_rules :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	expect_read(t, "c0 74 323031362d31322d33315432333a35393a36305a")
-	expect_read(t, "c0 78 19 323031372d30312d30315430303a35393a36302b30313a3030")
-	expect_refused(t, {"c0 74 323031362d31322d33315431323a30303a36305a", "bad_tag_content"})
-	expect_refused(t, {"c1 61 61", "bad_tag_content"})
-	expect_refused(t, {"d8 18 61 61", "bad_tag_content"})
-}
-
-// A tag's content in its indefinite form is judged as its definite form is: tag 0 over a text in chunks, and tags 1 and
-// 24 over an indefinite array and byte string.
-@(test)
-tag_contents_are_judged_in_indefinite_form :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	expect_read(t, "c0 7f 6b 323031362d31322d333154 69 32333a35393a36305a ff")
-	expect_refused(t, {"c0 7f 61 78 ff", "bad_tag_content"})
-	expect_refused(t, {"c0 7f 6b 323031362d31322d333154 69 32333a35393a36305a 61 78 ff", "bad_tag_content"})
-	expect_refused(t, {"c0 7f ff", "bad_tag_content"})
-	expect_refused(t, {"c1 9f ff", "bad_tag_content"})
-	expect_read(t, "c1 f9 3c00")
-	expect_read(t, "d8 18 5f 41 01 ff")
-	expect_refused(t, {"d8 18 7f ff", "bad_tag_content"})
+	for text in ([?]string{
+		"c0 74 323031362d31322d33315432333a35393a36305a",
+		"c0 78 19 323031372d30312d30315430303a35393a36302b30313a3030",
+		"c0 7f 6b 323031362d31322d333154 69 32333a35393a36305a ff",
+		"c1 f9 3c00",
+		"d8 18 5f 41 01 ff",
+	}) {
+		expect_read(t, text)
+	}
+	for hex in ([?]string{
+		"c0 74 323031362d31322d33315431323a30303a36305a",
+		"c1 61 61",
+		"d8 18 61 61",
+		"c0 7f 61 78 ff",
+		"c0 7f 6b 323031362d31322d333154 69 32333a35393a36305a 61 78 ff",
+		"c0 7f ff",
+		"c1 9f ff",
+		"d8 18 7f ff",
+	}) {
+		expect_refused(t, {hex, "bad_tag_content"})
+	}
 }
 
 // A date-time text of any length is judged the same in chunks as in one string: a long fraction takes digits and an
@@ -311,26 +297,18 @@ text_must_be_utf8 :: proc(t: ^testing.T) {
 	expect_read(t, "42 c3 28")
 }
 
-// The chunks of an indefinite string join in order.
+// Indefinite chunks join in order, and fault messages report binary byte offsets (or line:col without format).
 @(test)
-chunks_join :: proc(t: ^testing.T) {
+chunks_join_and_faults_have_messages :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	testing.expect_value(t, dumped(testkit.hex("7f 62 68 69 63 e2 82 ac ff")), `"hi€"`)
 	testing.expect_value(t, dumped(testkit.hex("a1 7f 61 6b 61 79 ff 01")), `{"ky":i:1}`)
-}
-
-// The message of a fault names its rule and its place, a byte offset in a binary text.
-@(test)
-faults_have_messages :: proc(t: ^testing.T) {
-	testkit.deadline(t)
 	src := testkit.hex("82 01 61 80")
 	err := cbor.validate(src, .Cbor)
 	buf: [64]u8
 	testing.expect_value(t, tape.error_message(buf[:], err, src, cbor.as(.Cbor)), "byte 3: Text string is not UTF-8 byte 0x80")
 	testing.expect_value(t, tape.error_message(buf[:], cbor.validate(testkit.hex("ff"), .Cbor), testkit.hex("ff"), cbor.as(.Cbor)), "byte 0: Break outside an indefinite item")
-	lines := testkit.hex("0a 0a 61 80")
-	testing.expect_value(t, tape.error_message(buf[:], tape.Exceeded{at = 3, kind = .Depth}, lines, cbor.as(.Deterministic)), "byte 3: Exceeds the depth limit")
-	// A message that names no format places the fault by line and column, as in a text format.
+	testing.expect_value(t, tape.error_message(buf[:], tape.Exceeded{at = 3, kind = .Depth}, testkit.hex("0a 0a 61 80"), cbor.as(.Deterministic)), "byte 3: Exceeds the depth limit")
 	testing.expect_value(t, tape.error_message(buf[:], err, src), "1:4: Text string is not UTF-8 byte 0x80")
 }
 

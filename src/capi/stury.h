@@ -140,6 +140,7 @@ enum {
     STURY_FACT_FORMULA          = 1u << 18,
     STURY_FACT_MERGE            = 1u << 19,
     STURY_FACT_HIDDEN           = 1u << 20,
+    STURY_FACT_LINK             = 1u << 21,
     STURY_FACTS_COMMENTS        = STURY_FACT_COMMENT | STURY_FACT_COMMENT_INLINE | STURY_FACT_COMMENT_FOOT
 };
 

@@ -15,55 +15,19 @@ import "core:time"
 SERVE_POLL_MS :: i32(25)
 
 @(private = "file")
-Serve_Sig_State :: struct {
-	prev_int:  posix.sigaction_t,
-	prev_term: posix.sigaction_t,
-	prev_pipe: posix.sigaction_t,
-	has_int:   bool,
-	has_term:  bool,
-	has_pipe:  bool,
-}
-
-@(private = "file")
 serve_sig_handler :: proc "c" (sig: posix.Signal) {
 	sync.atomic_store(&serve_stop_flag, i32(sig))
 }
 
 @(private = "file")
-serve_install_signals :: proc() -> (st: Serve_Sig_State) {
-	// Omit SA_RESTART so blocking poll/accept wakes immediately with EINTR on SIGINT/SIGTERM.
-	act := posix.sigaction_t{sa_handler = serve_sig_handler}
-	if posix.sigaction(.SIGINT, &act, &st.prev_int) == .OK {
-		st.has_int = true
-	}
-	if posix.sigaction(.SIGTERM, &act, &st.prev_term) == .OK {
-		st.has_term = true
-	}
+serve_install_signals :: proc() -> Follow_Sig_State {
 	// Ignore SIGPIPE so abrupt client disconnects return EPIPE instead of killing the server.
-	ign := posix.sigaction_t{sa_handler = transmute(proc "c" (posix.Signal))uintptr(1)}
-	if posix.sigaction(.SIGPIPE, &ign, &st.prev_pipe) == .OK {
-		st.has_pipe = true
-	}
-	return st
+	return posix_install_stop_signals(serve_sig_handler, ignore_sigpipe = true)
 }
 
 @(private = "file")
-serve_restore_signals :: proc(st: ^Serve_Sig_State) {
-	if st == nil {
-		return
-	}
-	if st.has_int {
-		_ = posix.sigaction(.SIGINT, &st.prev_int, nil)
-		st.has_int = false
-	}
-	if st.has_term {
-		_ = posix.sigaction(.SIGTERM, &st.prev_term, nil)
-		st.has_term = false
-	}
-	if st.has_pipe {
-		_ = posix.sigaction(.SIGPIPE, &st.prev_pipe, nil)
-		st.has_pipe = false
-	}
+serve_restore_signals :: proc(st: ^Follow_Sig_State) {
+	posix_restore_stop_signals(st)
 }
 
 @(private)

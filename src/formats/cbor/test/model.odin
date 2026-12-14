@@ -16,20 +16,11 @@ import "stury:lib/schema/rules"
 import "stury:testkit"
 
 @(private = "file")
-expect_dump_parity :: proc(
-	t: ^testing.T,
-	m: ^model.Model($T),
-	v: ^T,
-	spec := cbor.Spec.Cbor,
-	opts := model.Dump_Opts{},
-	wopts := cbor.Write_Options{},
-	loc := #caller_location,
-) {
-	s := spec
-	fmt_ops := testkit.Model_Parity_Format{
+cbor_parity_fmt :: proc(spec: ^cbor.Spec, exact_bytes: bool) -> testkit.Model_Parity_Format {
+	return {
 		name        = "cbor",
-		ctx         = &s,
-		exact_bytes = (spec != .Cbor && spec != .Preferred) || wopts.sort_keys || wopts.node != tape.ROOT,
+		ctx         = spec,
+		exact_bytes = exact_bytes,
 		write_doc   = proc(ctx: rawptr, doc: ^tape.Document, wo: write.Options, a: runtime.Allocator) -> ([]u8, tape.Facts, write.Error) {
 			return cbor.write(doc, (^cbor.Spec)(ctx)^, wo, a)
 		},
@@ -40,13 +31,30 @@ expect_dump_parity :: proc(
 			return cbor.build(src, .Cbor, {}, a)
 		},
 	}
-	dump_fn :: proc(ctx: rawptr, m: ^model.Model(T), v: ^T, o: model.Dump_Opts, wo: write.Options, a: runtime.Allocator) -> ([]u8, model.Error) {
-		return cbor.dump(m, v, (^cbor.Spec)(ctx)^, o, wo, nil, a)
-	}
-	dump_to_fn :: proc(ctx: rawptr, w: io.Writer, m: ^model.Model(T), v: ^T, o: model.Dump_Opts, wo: write.Options, a: runtime.Allocator) -> model.Error {
-		return cbor.dump_to(w, m, v, (^cbor.Spec)(ctx)^, o, wo, nil, a)
-	}
-	testkit.model_expect_dump_parity(t, fmt_ops, m, v, dump_fn, dump_to_fn, opts, wopts, loc)
+}
+
+@(private = "file")
+expect_dump_parity :: proc(
+	t: ^testing.T,
+	m: ^model.Model($T),
+	v: ^T,
+	spec := cbor.Spec.Cbor,
+	opts := model.Dump_Opts{},
+	wopts := cbor.Write_Options{},
+	loc := #caller_location,
+) {
+	s := spec
+	exact := (spec != .Cbor && spec != .Preferred) || wopts.sort_keys || wopts.node != tape.ROOT
+	testkit.model_expect_dump_parity(
+		t, cbor_parity_fmt(&s, exact), m, v,
+		proc(ctx: rawptr, m: ^model.Model(T), v: ^T, o: model.Dump_Opts, wo: write.Options, a: runtime.Allocator) -> ([]u8, model.Error) {
+			return cbor.dump(m, v, (^cbor.Spec)(ctx)^, o, wo, nil, a)
+		},
+		proc(ctx: rawptr, w: io.Writer, m: ^model.Model(T), v: ^T, o: model.Dump_Opts, wo: write.Options, a: runtime.Allocator) -> model.Error {
+			return cbor.dump_to(w, m, v, (^cbor.Spec)(ctx)^, o, wo, nil, a)
+		},
+		opts, wopts, loc,
+	)
 }
 
 @(test)
@@ -123,25 +131,21 @@ cbor_dump_deep_nesting_refusals_and_oom :: proc(t: ^testing.T) {
 		_, is_moom := merr.(runtime.Allocator_Error)
 		testing.expectf(t, is_moom, "marshal nil/zero alloc: %v", merr)
 	}
+	SR_Ctx :: struct { fix: ^testkit.Model_Big_Fixture, spec: cbor.Spec }
 	for spec in ([?]cbor.Spec{.Cbor, .Preferred}) {
-		sra := testkit.Short_Resize_Alloc{backing = context.allocator, fail_after = 0}
-		sa := testkit.short_resize_allocator(&sra)
-		out, aerr := cbor.dump(&big_fix.m, &big_fix.big, spec, {}, {}, nil, sa)
-		if aerr == nil {
-			delete(out, sa)
-		}
-		_, is_oom := aerr.(runtime.Allocator_Error)
-		testing.expectf(t, is_oom && sra.resizes > 0, "short-resize dump %v: %v (resizes=%d)", spec, aerr, sra.resizes)
+		ctx := SR_Ctx{&big_fix, spec}
+		testkit.model_expect_short_resize_oom(t, "cbor.dump", &ctx, proc(p: rawptr, a: runtime.Allocator) -> ([]u8, model.Error) {
+			c := (^SR_Ctx)(p)
+			return cbor.dump(&c.fix.m, &c.fix.big, c.spec, {}, {}, nil, a)
+		})
 	}
 	for spec in ([?]cbor.Spec{.Cbor, .Preferred, .Deterministic}) {
-		sra2 := testkit.Short_Resize_Alloc{backing = context.allocator, fail_after = 0}
-		sa2 := testkit.short_resize_allocator(&sra2)
-		out2, merr := cbor.marshal(&big_fix.big, spec, {}, nil, sa2)
-		if merr == nil {
-			delete(out2, sa2)
-		}
-		_, is_moom := merr.(runtime.Allocator_Error)
-		testing.expectf(t, is_moom && sra2.resizes > 0, "short-resize marshal spec=%v: %v (resizes=%d)", spec, merr, sra2.resizes)
+		ctx := SR_Ctx{&big_fix, spec}
+		testkit.model_expect_short_resize_oom(t, "cbor.marshal", &ctx, proc(p: rawptr, a: runtime.Allocator) -> ([]u8, model.Error) {
+			c := (^SR_Ctx)(p)
+			out, err := cbor.marshal(&c.fix.big, c.spec, {}, nil, a)
+			return out, err
+		})
 	}
 }
 

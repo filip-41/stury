@@ -72,6 +72,7 @@ STURY_FACT_TEMPLATE_SYNTAX  :: u32(1) << 17
 STURY_FACT_FORMULA          :: u32(1) << 18
 STURY_FACT_MERGE            :: u32(1) << 19
 STURY_FACT_HIDDEN           :: u32(1) << 20
+STURY_FACT_LINK             :: u32(1) << 21
 STURY_FACTS_COMMENTS        :: STURY_FACT_COMMENT | STURY_FACT_COMMENT_INLINE | STURY_FACT_COMMENT_FOOT
 
 Err_Code :: enum u32 {
@@ -113,7 +114,7 @@ Jsonpath_Emit_Fn :: #type proc "c" (ctx: rawptr, bytes: [^]u8, n: c.size_t, norm
 
 #assert(len(engine.Format_Id) == 27)
 #assert(len(tape.Cap) == 6)
-#assert(len(tape.Fact_Kind) == 21)
+#assert(len(tape.Fact_Kind) == 22)
 #assert(tape.COMMENTS == {.Comment, .Comment_Inline, .Comment_Foot})
 #assert(STURY_FACTS_COMMENTS == (STURY_FACT_COMMENT | STURY_FACT_COMMENT_INLINE | STURY_FACT_COMMENT_FOOT))
 
@@ -242,6 +243,7 @@ facts_to_u32 :: proc "contextless" (f: tape.Facts) -> (mask: u32) {
 	if .Formula          in f { mask |= STURY_FACT_FORMULA }
 	if .Merge            in f { mask |= STURY_FACT_MERGE }
 	if .Hidden           in f { mask |= STURY_FACT_HIDDEN }
+	if .Link             in f { mask |= STURY_FACT_LINK }
 	return mask
 }
 

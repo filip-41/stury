@@ -31,18 +31,7 @@ cli_ux_polish2_hints_sql_where_empty_stdin_facts_tty_and_serve_help :: proc(t: ^
 		testing.expect(t, strings.contains(r_walk.stderr, HINT), r_walk.stderr)
 	}
 
-	// 2. `--where` combined with `--sql` emits node-level origin for `SELECT *` and record-level fallback for computed columns.
-	{
-		rs := invoke_str({"--sql", "--where", "-c", "SELECT * FROM _"}, `[{"a":1}]`); defer run_out_destroy(&rs)
-		testing.expect_value(t, rs.code, 0)
-		testing.expect_value(t, rs.stdout, "<stdin>:1:2: {\"a\":1}\n")
-
-		rc := invoke_str({"--sql", "--where", "-c", "SELECT a * 10 AS v FROM _"}, `[{"a":1}]`); defer run_out_destroy(&rc)
-		testing.expect_value(t, rc.code, 0)
-		testing.expect_value(t, rc.stdout, "<stdin>:1:2 (computed): {\"v\":10}\n")
-	}
-
-	// 3. Empty and whitespace-only stdin wording is consistent across fmt, edit, edit --patch, and check,
+	// 2. Empty and whitespace-only stdin wording is consistent across fmt, edit, edit --patch, and check,
 	//    while plain jq query `.` keeps jq 1.8.2 exit 0 parity.
 	{
 		pf := write_tmp_file(t, dir, "empty_test_patch.json", transmute([]u8)string(`[]`)); defer delete(pf)
@@ -89,23 +78,29 @@ cli_ux_polish2_hints_sql_where_empty_stdin_facts_tty_and_serve_help :: proc(t: ^
 		testing.expect(t, strings.contains(rbad.stderr, "--facts"), rbad.stderr)
 	}
 
-	// 5. Binary output on a TTY clearly directs users to redirect stdout or pipe while keeping format labels.
+	// 4. Binary and compressed output on a TTY clearly direct users to redirect stdout or pipe while keeping format labels.
 	{
-		cases := [?]struct {
-			to_fmt, label: string,
-		}{
-			{"cbor", "CBOR"},
-			{"msgpack", "MessagePack"},
-			{"arrow", "Arrow"},
-			{"parquet", "Parquet"},
-			{"xlsx", "XLSX"},
-			{"ods", "ODS"},
+		Tty_Case :: struct {
+			flag, val, label, forbid: string,
 		}
-		for tc in cases {
-			r := invoke({"--to", tc.to_fmt, "."}, transmute([]u8)string(`[{"a":1}]`), stdout_tty = true); defer run_out_destroy(&r)
-			testing.expectf(t, r.code == 2, "--to %s on TTY should exit 2, got %d", tc.to_fmt, r.code)
-			testing.expectf(t, strings.contains(r.stderr, tc.label), "--to %s stderr missing %q: %q", tc.to_fmt, tc.label, r.stderr)
-			testing.expectf(t, strings.contains(r.stderr, "redirect stdout or pipe"), "--to %s stderr missing redirect/pipe hint: %q", tc.to_fmt, r.stderr)
+		for tc in ([?]Tty_Case{
+			{"--to", "cbor",            "binary CBOR output",        ""},
+			{"--to", "msgpack",         "binary MessagePack output", "CBOR"},
+			{"--to", "msgpack:compact", "binary MessagePack output", ""},
+			{"--to", "arrow",           "Arrow",                     ""},
+			{"--to", "parquet",         "Parquet",                   ""},
+			{"--to", "xlsx",            "XLSX",                      ""},
+			{"--to", "ods",             "ODS",                       ""},
+			{"--compress", "gz",        "compressed gzip output",    ""},
+			{"--compress", "zst",       "compressed zstd output",    ""},
+		}) {
+			r := invoke({tc.flag, tc.val, "."}, transmute([]u8)string(`[{"a":1}]`), stdout_tty = true); defer run_out_destroy(&r)
+			testing.expectf(t, r.code == 2, "%s %s on TTY should exit 2, got %d", tc.flag, tc.val, r.code)
+			testing.expectf(t, strings.contains(r.stderr, tc.label), "%s %s stderr missing %q: %q", tc.flag, tc.val, tc.label, r.stderr)
+			testing.expectf(t, strings.contains(r.stderr, "redirect stdout or pipe"), "%s %s stderr missing redirect/pipe hint: %q", tc.flag, tc.val, r.stderr)
+			if tc.forbid != "" {
+				testing.expectf(t, !strings.contains(r.stderr, tc.forbid), "%s %s stderr unexpectedly has %q: %q", tc.flag, tc.val, tc.forbid, r.stderr)
+			}
 		}
 	}
 

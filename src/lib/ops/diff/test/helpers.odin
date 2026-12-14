@@ -1,6 +1,5 @@
 package diff_test
 
-import "base:runtime"
 import "core:strconv"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
@@ -58,17 +57,11 @@ MOCK_GROUP_FMT := tape.Format {
 
 mock_bounds :: mt.bounds_quoted
 
-mock_room :: proc "contextless" (_: []u8, t: tape.Node, _: ^tape.Format_Ext) -> int {
+mock_room :: proc "contextless" (src: []u8, t: tape.Node, ext: ^tape.Format_Ext) -> int {
 	if t.kind == .Number {
-		if t.spelling & tape.NUMBER_KIND == MOCK_NUM_FAIL {
-			return 0
-		}
-		return int(t.n) + 2
+		return 0 if t.spelling & tape.NUMBER_KIND == MOCK_NUM_FAIL else int(t.n) + 2
 	}
-	if t.spelling & tape.SPELLING_PLACED != 0 {
-		return 24
-	}
-	return int(t.n)
+	return mt.room_placed(src, t, ext)
 }
 
 mock_decode :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^tape.Format_Ext) -> (string, bool) {
@@ -105,20 +98,10 @@ mock_decode :: proc "contextless" (src: []u8, t: tape.Node, buf: []u8, _: ^tape.
 
 mock_number :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number {
 	raw := src[t.lo:][:t.n]
-	if t.spelling & tape.NUMBER_KIND == MOCK_NUM_FAIL {
+	if t.spelling & tape.NUMBER_KIND == MOCK_NUM_FAIL || (len(raw) >= 2 && raw[0] == '|' && raw[1] == '\n') {
 		return {kind = .Wide}
 	}
-	if len(raw) >= 2 && raw[0] == '|' && raw[1] == '\n' {
-		return {kind = .Wide}
-	}
-	if num, ok := mt.parse_special_float(string(raw)); ok {
-		return num
-	}
-	lo := t.lo + 1 if len(raw) > 0 && raw[0] == '+' else t.lo
-	if n, ok := spell.number_strict(src, lo, t.lo + u64(t.n)); ok {
-		return n
-	}
-	return {kind = .Wide}
+	return mt.number_signed_special(src, t)
 }
 
 mock_same :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.Token) -> bool {
@@ -192,36 +175,4 @@ format_path :: proc(steps: []tape.Step, alloc := context.temp_allocator) -> stri
 		}
 	}
 	return string(b[:])
-}
-
-// Allocator that returns `(nil, nil)` on allocation `short_at` (testing `len(out) < count` short-return guards).
-Short_Alloc :: struct {
-	backing:  runtime.Allocator,
-	count:    int,
-	short_at: int,
-}
-
-short_allocator :: proc(s: ^Short_Alloc) -> runtime.Allocator {
-	return {short_alloc_proc, s}
-}
-
-@(private = "file")
-short_alloc_proc :: proc(
-	data: rawptr,
-	mode: runtime.Allocator_Mode,
-	size, alignment: int,
-	old_memory: rawptr,
-	old_size: int,
-	loc := #caller_location,
-) -> ([]byte, runtime.Allocator_Error) {
-	s := (^Short_Alloc)(data)
-	#partial switch mode {
-	case .Alloc, .Alloc_Non_Zeroed:
-		if s.count == s.short_at {
-			s.count += 1
-			return nil, nil
-		}
-		s.count += 1
-	}
-	return s.backing.procedure(s.backing.data, mode, size, alignment, old_memory, old_size, loc)
 }

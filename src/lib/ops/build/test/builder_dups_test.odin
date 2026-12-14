@@ -9,6 +9,7 @@ import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
+import mw "stury:testkit/mock_walk"
 import "stury:lib/ops/edit"
 import "stury:lib/ops/write"
 import testkit "stury:testkit/util"
@@ -172,19 +173,7 @@ builder_lent_room_preserved :: proc(t: ^testing.T) {
 	}
 	line_scan_walk :: proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^build.Scanner, regs: ^hook.Regs, allocator: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
 		_, _, _ = alone, allocator, ctx
-		p := Mock_Parser(build.Scanner) {
-			src        = r.src,
-			pos        = lo,
-			end        = cut,
-			h          = h,
-			regs       = regs,
-			max_depth  = tape.read_depth(r.opts),
-			steps_left = max(u64),
-		}
-		if !mock_parse_value(&p, build.scanner_hook) {
-			return {res = p.res, hi = cut, ok = true}
-		}
-		return {res = hook.walk_result(p.pos, 0), hi = cut, ok = true}
+		return {res = mw.rewalk(r.src[:cut], lo, mw.BUILD_FACTS, h, regs, build.scanner_hook, tape.read_depth(r.opts)), hi = cut, ok = true}
 	}
 
 	out: [4]tape.Record

@@ -23,237 +23,95 @@ Page :: struct {
 // under both `tail-call` and `tail-call,simd128`. Returns 0 on pass or a non-zero code identifying the first failure.
 @(export)
 run :: proc "c" () -> i32 {
-	return wu.run_checks(
-		check_validate,
-		check_build,
-		check_find,
-		check_scan,
-		check_css,
-		check_unmarshal,
-		check_write,
-		check_marshal,
-		check_edit,
-		check_records,
-	)
+	return wu.run_probe(run_all)
 }
 
 @(private = "file")
-check_validate :: proc() -> i32 {
-	valid_doc := wu.bytes("<!DOCTYPE html><html><head><title>Hi</title></head><body><p>ok</p></body></html>")
-	valid_frag := wu.bytes("<div id=\"a\"><p>hello &amp; world</p></div>")
-	bad_doc := wu.bytes("<!DOCTYPE html><p>unclosed <!--")
+run_all :: proc() -> i32 {
+	if rc := wu.check_validate(html.validate, {
+		{src = wu.bytes("<!DOCTYPE html><html><head><title>Hi</title></head><body><p>ok</p></body></html>"), spec = .Html, ok = true},
+		{src = wu.bytes("<div id=\"a\"><p>hello &amp; world</p></div>"), spec = .Fragment, ok = true},
+		{src = wu.bytes("<!DOCTYPE html><p>unclosed <!--"), spec = .Html},
+	}); rc != 0 { return rc }
+	wu.reset()
 
-	if html.validate(valid_doc, .Html) != nil {
-		return 10
-	}
-	if html.validate(valid_frag, .Fragment) != nil {
-		return 11
-	}
-	if html.validate(bad_doc, .Html) == nil {
-		return 12
-	}
-	return 0
+	if rc := check_build(); rc != 0 { return rc }
+	wu.reset()
+
+	src_find := wu.bytes("<!DOCTYPE html><ul><li>one</li><li>two</li></ul>")
+	if rc := wu.check_find(html.find, {
+		{src = src_find, path = {tape.Name("html"), tape.Name("body"), tape.Name("ul"), tape.Name("li")}, spec = .Html, want_str = "one"},
+		{src = src_find, path = {tape.Name("html"), tape.Name("body"), tape.Name("absent")}, spec = .Html, want = .Missing},
+	}, 35); rc != 0 { return rc }
+	wu.reset()
+
+	if rc := wu.check_scan(html.scan, wu.bytes("<div><p>skip</p><span>kept</span></div>"), .Fragment, {tape.Name("div"), tape.Name("span")}, 40, want_text = "kept"); rc != 0 { return rc }
+	wu.reset()
+
+	if rc := check_css_and_typed(); rc != 0 { return rc }
+	wu.reset()
+
+	if rc := wu.check_write(html.build, html.write, wu.bytes(`<!DOCTYPE html><html><head><title>T</title></head><body><p id="a">hi</p><br></body></html>`), .Html, .Html, 60); rc != 0 { return rc }
+	wu.reset()
+
+	if rc := wu.check_edit_splice(
+		html.build, html.commit_document,
+		wu.bytes(`<div id="x"><p>old</p></div>`), .Fragment, nil,
+		{{path = {tape.Name("div"), tape.Name("p")}, val = edit.val_string("new")}},
+		{want_contains = {`<p>new</p>`}},
+		80,
+	); rc != 0 { return rc }
+	wu.reset()
+
+	return wu.check_records_count(html.records_open, html.records_validate, wu.bytes(`<ul><li>a</li><li>b</li></ul>`), .Members, .Fragment, 2, 90, path = {tape.Name("ul")})
 }
 
 @(private = "file")
 check_build :: proc() -> i32 {
-	src := wu.bytes(`<!DOCTYPE html><html><body><p class="lead">a &amp; b</p><svg VIEWBOX="0 0 10 10"><rect/></svg><math definitionurl="u"><mi>x</mi></math></body></html>`)
-	doc, err := html.build(src, .Html)
-	if err != nil {
-		return 20
-	}
+	doc, err := html.build(wu.bytes(`<!DOCTYPE html><html><body><p class="lead">a &amp; b</p><svg VIEWBOX="0 0 10 10"><rect/></svg><math definitionurl="u"><mi>x</mi></math></body></html>`), .Html)
+	if err != nil { return 20 }
 	defer tape.destroy(&doc)
 
 	r := tape.Reader{doc = &doc}
 	b, bp := wu.path_node(&doc, tape.Name("html"), tape.Name("body"))
-	if bp != .Found {
-		return 21
-	}
+	if bp != .Found { return 21 }
 	p, pp := tape.member(r, b, "p")
-	if pp != .Found {
-		return 23
-	}
-	if !wu.node_text_eq(&doc, p, "a & b") {
-		return 24
-	}
-	p_ns, p_nsp := tape.namespace(&doc, p)
-	if p_nsp != .Found || p_ns != "http://www.w3.org/1999/xhtml" {
-		return 25
-	}
-
+	if pp != .Found { return 23 }
+	if !wu.node_text_eq(&doc, p, "a & b") { return 24 }
+	if !wu.node_ns_eq(&doc, p, "http://www.w3.org/1999/xhtml") { return 25 }
 	svg, sp := tape.member(r, b, "svg")
-	if sp != .Found {
-		return 26
-	}
-	svg_ns, svg_nsp := tape.namespace(&doc, svg)
-	if svg_nsp != .Found || svg_ns != "http://www.w3.org/2000/svg" {
-		return 27
-	}
-	if !wu.has_attr(&doc, svg, "viewBox", "0 0 10 10") {
-		return 28
-	}
-
+	if sp != .Found { return 26 }
+	if !wu.node_ns_eq(&doc, svg, "http://www.w3.org/2000/svg") { return 27 }
+	if !wu.has_attr(&doc, svg, "viewBox", "0 0 10 10") { return 28 }
 	m, mp := tape.member(r, b, "math")
-	if mp != .Found {
-		return 29
-	}
-	m_ns, m_nsp := tape.namespace(&doc, m)
-	if m_nsp != .Found || m_ns != "http://www.w3.org/1998/Math/MathML" {
-		return 30
-	}
+	if mp != .Found { return 29 }
+	if !wu.node_ns_eq(&doc, m, "http://www.w3.org/1998/Math/MathML") { return 30 }
 	return 0
 }
 
 @(private = "file")
-check_find :: proc() -> i32 {
-	src := wu.bytes("<!DOCTYPE html><ul><li>one</li><li>two</li></ul>")
-	path := [?]tape.Step{tape.Name("html"), tape.Name("body"), tape.Name("ul"), tape.Name("li")}
-	missing := [?]tape.Step{tape.Name("html"), tape.Name("body"), tape.Name("absent")}
-
-	a1, e1 := html.find(src, path[:], .Html)
-	if e1 != nil || !wu.span_eq(src, a1, "one") {
-		return 35
-	}
-	am, em := html.find(src, missing[:], .Html)
-	if em != nil || am.outcome != .Missing {
-		return 36
-	}
-	return 0
-}
-
-@(private = "file")
-check_scan :: proc() -> i32 {
-	demand, derr := wu.demand_for(tape.Name("div"), tape.Name("span"))
-	if derr != nil {
-		return 40
-	}
-	defer tape.destroy(&demand)
-
-	src := wu.bytes("<div><p>skip</p><span>kept</span></div>")
-	doc, err := html.scan(src, &demand, .Fragment)
-	if err != nil {
-		return 41
-	}
+check_css_and_typed :: proc() -> i32 {
+	doc, err := html.build(wu.bytes(`<section><p class="note">first</p><p class="note">second</p></section>`), .Fragment)
+	if err != nil { return 45 }
 	defer tape.destroy(&doc)
-
-	if !wu.answer_text_eq(&doc, 0, 0, "kept") {
-		return 42
-	}
-	return 0
-}
-
-@(private = "file")
-check_css :: proc() -> i32 {
-	src := wu.bytes(`<section><p class="note">first</p><p class="note">second</p></section>`)
-	doc, err := html.build(src, .Fragment)
-	if err != nil {
-		return 45
-	}
-	defer tape.destroy(&doc)
-
 	sel, serr := html.compile("SECTION > P.note")
-	if serr != nil {
-		return 46
-	}
+	if serr != nil { return 46 }
 	defer html.destroy_selector(&sel)
-
 	found, ferr := html.select(&doc, &sel)
-	if ferr != nil {
-		return 47
-	}
+	if ferr != nil { return 47 }
 	defer html.destroy_found(&found)
-	if len(found.matches) != 2 {
-		return 48
-	}
-	return 0
-}
+	if len(found.matches) != 2 { return 48 }
 
-@(private = "file")
-check_unmarshal :: proc() -> i32 {
-	src := wu.bytes(`<item id="i1" at="2024-05-01T10:00:00Z"><title>wasm</title><count>7</count></item>`)
 	p: Page
-	if html.unmarshal(src, &p, .Fragment) != nil {
-		return 50
-	}
-	if p.item.id != "i1" || p.item.title != "wasm" || p.item.count != 7 || p.item.at._nsec == 0 {
-		return 51
-	}
-	return 0
-}
+	if html.unmarshal(wu.bytes(`<item id="i1" at="2024-05-01T10:00:00Z"><title>wasm</title><count>7</count></item>`), &p, .Fragment) != nil { return 50 }
+	if p.item.id != "i1" || p.item.title != "wasm" || p.item.count != 7 || p.item.at._nsec == 0 { return 51 }
 
-@(private = "file")
-check_write :: proc() -> i32 {
-	src := wu.bytes(`<!DOCTYPE html><html><head><title>T</title></head><body><p id="a">hi</p><br></body></html>`)
-	doc, err := html.build(src, .Html)
-	if err != nil {
-		return 60
-	}
-	defer tape.destroy(&doc)
-
-	out, dropped, werr := html.write(&doc, .Html)
-	if werr != nil || dropped != {} || !wu.eq(out, src) {
-		return 61
-	}
-	return 0
-}
-
-@(private = "file")
-check_marshal :: proc() -> i32 {
 	Simple :: struct {
 		p: string `html:"p"`,
 	}
 	s := Simple{p = "hello"}
-	out, err := html.marshal(&s, .Fragment)
-	if err != nil {
-		return 70
-	}
-	if !wu.eq(out, "<p>hello</p>") {
-		return 71
-	}
-	return 0
-}
-
-@(private = "file")
-check_edit :: proc() -> i32 {
-	src := wu.bytes(`<div id="x"><p>old</p></div>`)
-	doc, err := html.build(src, .Fragment)
-	if err != nil {
-		return 80
-	}
-	defer tape.destroy(&doc)
-
-	ov: html.Overlay
-	if html.edit_init(&ov, &doc) != nil {
-		return 81
-	}
-	defer html.edit_destroy(&ov)
-
-	if _, e := edit.set_path(&ov, {tape.Name("div"), tape.Name("p")}, edit.val_string("new")); e != nil {
-		return 82
-	}
-	spliced, res, derr := html.commit_document(&ov)
-	if derr != nil {
-		return 83
-	}
-	defer tape.destroy(&spliced)
-	defer edit.destroy_commit_result(&res)
-	if !wu.contains(res.bytes, `<p>new</p>`) {
-		return 84
-	}
-	return 0
-}
-
-@(private = "file")
-check_records :: proc() -> i32 {
-	src := wu.bytes(`<ul><li>a</li><li>b</li></ul>`)
-	path := [1]tape.Step{tape.Name("ul")}
-	r := html.records_open(src, .Members, .Fragment, {}, path[:])
-	defer tape.destroy(&r)
-
-	recs: [4]tape.Record
-	n := html.records_validate(&r, recs[:])
-	if n != 0 || r.index != 2 || r.err != nil {
-		return 90
-	}
+	out, merr := html.marshal(&s, .Fragment)
+	if merr != nil { return 70 }
+	if !wu.eq(out, "<p>hello</p>") { return 71 }
 	return 0
 }

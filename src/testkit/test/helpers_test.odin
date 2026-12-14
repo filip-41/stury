@@ -10,6 +10,7 @@ import "core:testing"
 import "core:thread"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
+import "stury:lib/ops/edit"
 import "stury:testkit/mock"
 import "stury:testkit"
 
@@ -280,4 +281,59 @@ text_and_markup :: proc(t: ^testing.T) {
 		testing.expect_value(t, act, hook.Action.Next)
 		testing.expect(t, len(strings.to_string(tl.out)) > 0)
 	}
+}
+
+@(test)
+edit_harness_helpers :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := context.allocator
+
+	ops := testkit.Edit_Ops{
+		build = proc(_: rawptr, src: []u8, a: runtime.Allocator) -> (tape.Document, tape.Error) {
+			return mock.build_text(string(src), allocator = a)
+		},
+		commit = proc(_: rawptr, ov: ^edit.Overlay, opts: edit.Options, a: runtime.Allocator) -> (edit.Commit_Result, edit.Error) {
+			if opts.reflow {
+				return {}, edit.refuse(.Unspellable_Value, "mock refusal")
+			}
+			out := make([]u8, len(ov.base.src), a)
+			copy(out, ov.base.src)
+			return {bytes = out, allocator = a}, nil
+		},
+		commit_document = proc(_: rawptr, ov: ^edit.Overlay, _: edit.Options, a: runtime.Allocator) -> (tape.Document, edit.Commit_Result, edit.Error) {
+			out := make([]u8, len(ov.base.src), a)
+			copy(out, ov.base.src)
+			doc, berr := mock.build_text(string(out), allocator = a)
+			if berr != nil {
+				delete(out, a)
+				return {}, {}, edit.refuse(.Invalid_Result, "rebuild")
+			}
+			return doc, {bytes = out, allocator = a}, nil
+		},
+	}
+
+	// `expect_edit` (string and bytes, with and without user data).
+	testing.expect(t, testkit.expect_edit(t, ops, `{"a":1}`, `{"a":1}`, proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, err := edit.set_path(ov, {tape.Name("a")}, edit.val_int(2))
+		testing.expect_value(t, err, nil)
+	}, {}, alloc))
+
+	target_val := i64(99)
+	testing.expect(t, testkit.expect_edit(t, ops, transmute([]u8)string(`{"a":1}`), transmute([]u8)string(`{"a":1}`), &target_val, proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document, user: rawptr) {
+		v := (^i64)(user)^
+		_, err := edit.set_path(ov, {tape.Name("a")}, edit.val_int(v))
+		testing.expect_value(t, err, nil)
+	}, {}, alloc))
+
+	// `run_edit_doc` returns owned spliced doc + Commit_Result.
+	spliced, res, ok := testkit.run_edit_doc(t, ops, `{"a":1}`, nil, {}, alloc)
+	testing.expect(t, ok)
+	defer tape.destroy_document(&spliced)
+	defer edit.destroy_commit_result(&res)
+	testing.expect_value(t, string(res.bytes), `{"a":1}`)
+	testing.expect(t, len(spliced.nodes) > 0)
+
+	// `expect_edit_refusal` checks group and kind.
+	ref, rok := testkit.expect_edit_refusal(t, ops, `{"a":1}`, nil, .Format_Impossible, .Unspellable_Value, {reflow = true}, alloc)
+	testing.expect(t, rok && ref.kind == .Unspellable_Value)
 }

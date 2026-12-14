@@ -19,39 +19,9 @@ RECORD_TEXT :: "<?xml version=\"1.0\"?>\n<!-- lead -->\n<a><b>1</b><b>2</b><c x=
 @(test)
 every_record_form_reads_a_text :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
 	src := transmute([]u8)string(RECORD_TEXT)
-	r := xml.records_open(src)
-	out: [2]tape.Record
-	testing.expect_value(t, xml.records_validate(&r, out[:]), 0)
-	testing.expect_value(t, r.index, 1)
-	testing.expect_value(t, r.err, nil)
-
-	path := []tape.Step{tape.Name("a"), tape.Name("b")}
-	f := xml.records_open(src)
-	answers: [2]tape.Span_Answer
-	testing.expect_value(t, xml.records_find(&f, path, out[:], answers[:]), 1)
-	testing.expect_value(t, out[0].err, nil)
-	testing.expect_value(t, out[0].lo, 0)
-	testing.expect_value(t, out[0].hi, u64(len(src)))
-	testing.expect_value(t, string(src[answers[0].lo:answers[0].hi]), "1")
-	whole, _ := xml.find(src, path)
-	testing.expect_value(t, answers[0], whole)
-
-	demand, _ := xml.demand_of([][]tape.Step{path}, allocator = context.temp_allocator)
-	s := xml.records_open(src)
-	docs: [2]tape.Document
-	testing.expect_value(t, xml.records_scan(&s, &demand, out[:], docs[:], {}, context.temp_allocator), 1)
-	at, p, _ := xml.answer({doc = &docs[0]}, 0, 0)
-	testing.expect_value(t, p, tape.Presence.Found)
-	testing.expect_value(t, testkit.scalar_text(&docs[0], at), "1")
-	testing.expect_value(t, s.err, nil)
-
-	chosen, err := xml.reads(.Xml).records(xml.as(.Xml), src, .Concatenated, {}, nil, context.allocator)
-	testing.expect_value(t, err, nil)
-	defer tape.destroy_records(chosen)
-	testing.expect_value(t, tape.records_validate(chosen, out[:]), 0)
-	testing.expect_value(t, chosen.index, 1)
-	testing.expect_value(t, chosen.err, nil)
+	testkit.markup_expect_every_record_form(t, xml.reads(.Xml), xml.as(.Xml), src, {tape.Name("a"), tape.Name("b")}, "1")
 }
 
 // An input of no bytes holds no record, a record read from a byte past the first starts there, and a refused text is
@@ -60,40 +30,22 @@ every_record_form_reads_a_text :: proc(t: ^testing.T) {
 a_record_is_the_rest_of_the_input :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-	out: [2]tape.Record
-	empty := xml.records_open(nil)
-	testing.expect_value(t, xml.records_validate(&empty, out[:]), 0)
-	testing.expect_value(t, empty.index, 0)
-	testing.expect_value(t, empty.err, nil)
-
-	src := transmute([]u8)string("<a/><b>1</b>")
-	r := xml.records_open(src)
-	r.pos = 4
-	answers: [2]tape.Span_Answer
-	testing.expect_value(t, xml.records_find(&r, {}, out[:], answers[:]), 1)
-	testing.expect_value(t, out[0].lo, 4)
-	testing.expect_value(t, out[0].hi, u64(len(src)))
-	testing.expect_value(t, out[0].err, nil)
-
-	bad := transmute([]u8)string("<a><b></c></a>")
-	b := xml.records_open(bad)
-	testing.expect_value(t, xml.records_validate(&b, out[:]), 1)
-	f, faulted := out[0].err.(tape.Fault)
-	testing.expect_value(t, faulted, true)
-	testing.expect_value(t, testkit.code_of(out[0].err), "mismatched_tag")
-	testing.expect_value(t, f.at, 8)
-
 	big := strings.builder_make(context.temp_allocator)
 	strings.write_string(&big, "<r>")
 	for i in 0 ..< 20000 {
 		fmt.sbprintf(&big, "<e n=\"%d\">t</e>", i)
 	}
 	strings.write_string(&big, "</r>")
-	whole := transmute([]u8)strings.to_string(big)
-	w := xml.records_open(whole)
-	testing.expect_value(t, xml.records_validate(&w, out[:]), 0)
-	testing.expect_value(t, w.index, 1)
-	testing.expect_value(t, w.err, nil)
+	testkit.markup_expect_record_rest_of_input(t, {
+		reads      = xml.reads(.Xml),
+		doc_format = xml.as(.Xml),
+		pos_src    = transmute([]u8)string("<a/><b>1</b>"),
+		pos_offset = 4,
+		bad_src    = transmute([]u8)string("<a><b></c></a>"),
+		bad_code   = "mismatched_tag",
+		bad_at     = 8,
+		big_src    = transmute([]u8)strings.to_string(big),
+	})
 }
 
 // The records refuse the options they cannot take before any is read.
@@ -101,17 +53,12 @@ a_record_is_the_rest_of_the_input :: proc(t: ^testing.T) {
 records_refuse_options_they_cannot_take :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	src := transmute([]u8)string("<a/>")
+	testkit.markup_expect_records_bad_options(
+		t, xml.reads(.Xml), xml.as(.Xml), xml.as(.Xml), src,
+		{.Lines, .Elements},
+		{{tape.Index(0)}, {tape.Name("{u}a")}, {tape.Name("a"), tape.All{}}},
+	)
 	out: [1]tape.Record
-	for framing in ([]tape.Framing{.Lines, .Elements}) {
-		r := xml.records_open(src, framing)
-		testing.expect(t, xml.records_validate(&r, out[:]) == 0 && r.err == tape.Error(tape.Bad_Option{"framing"}))
-	}
-	for path in ([][]tape.Step{{tape.Index(0)}, {tape.Name("{u}a")}, {tape.Name("a"), tape.All{}}}) {
-		at := xml.records_open(src, .Members, path = path)
-		testing.expect(t, xml.records_validate(&at, out[:]) == 0 && at.err == tape.Error(tape.Bad_Option{"path"}))
-	}
-	whole := xml.records_open(src, .Concatenated, path = {tape.Name("a")})
-	testing.expect(t, xml.records_validate(&whole, out[:]) == 0 && whole.err == tape.Error(tape.Bad_Option{"path"}))
 	all := xml.records_open(src, .Members, opts = {dups = .All}, path = {tape.Name("a")})
 	testing.expect(t, xml.records_validate(&all, out[:]) == 0 && all.err == tape.Error(tape.Bad_Option{"dups"}))
 }
@@ -119,24 +66,7 @@ records_refuse_options_they_cannot_take :: proc(t: ^testing.T) {
 // The records of `src` under `.Members`, each as its offsets, key and document, and how they ended, one line each.
 @(private = "file")
 member_lines :: proc(src: string, opts := xml.Options{}, path: []tape.Step = nil) -> string {
-	b := strings.builder_make(context.temp_allocator)
-	whole, _ := xml.demand_of([][]tape.Step{{}}, nil, nil, true, context.temp_allocator)
-	r := xml.records_open(transmute([]u8)src, .Members, opts = opts, path = path)
-	defer tape.destroy_records(&r)
-	out: [2]tape.Record
-	docs: [2]tape.Document
-	for {
-		n := xml.records_scan(&r, &whole, out[:], docs[:], {}, context.temp_allocator)
-		for rec, k in out[:n] {
-			key := "#text" if rec.key.n == 0 else src[rec.key.lo:][:rec.key.n]
-			fmt.sbprintf(&b, "%d-%d %s %s%s\n", rec.lo, rec.hi, key, testkit.render_doc(&docs[k]), testkit.code_of(rec.err))
-		}
-		if n < len(out) {
-			break
-		}
-	}
-	fmt.sbprintf(&b, "end %s", testkit.code_of(r.err))
-	return strings.to_string(b)
+	return testkit.markup_member_lines(xml.reads(.Xml), xml.as(.Xml), src, opts, path)
 }
 
 // Each member of the root is a record keyed by its name, its child elements whole and its `#text` runs between them,

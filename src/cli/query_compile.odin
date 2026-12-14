@@ -63,6 +63,7 @@ read_filter_source :: proc(path: string, stdin_override: Maybe([]u8), stderr_w: 
 	return read_path_or_stdin(path, false, stderr_w, alloc)
 }
 
+@(private)
 compile_jq_cmd :: proc(o: ^Options, stderr_w: io.Writer, alloc: runtime.Allocator, stdin_override: Maybe([]u8) = nil) -> (prog: ^jq.Program, ok: bool, code: int) {
 	ft, has_f := o.filter.?
 	filter_text, filter_owned := ft if has_f else ".", false
@@ -226,7 +227,7 @@ suggest_subcommand :: proc "contextless" (arg: string) -> string {
 		// Avoid noisy suggestions for short unrelated words (e.g. "foo" -> "fmt"); require distance <= 1.
 		for c in SUBCMD_NAMES {
 			if abs(len(arg) - len(c)) > 1 { continue }
-			if tty_hint_edit_dist(arg, c, fold_case = true) <= 1 {
+			if engine.damerau_levenshtein(arg, c, fold_case = true) <= 1 {
 				return c
 			}
 		}

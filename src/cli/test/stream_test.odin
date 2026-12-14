@@ -4,44 +4,9 @@ import "core:fmt"
 import "core:io"
 import "core:os"
 import "core:strings"
-import "core:sync"
 import "core:testing"
-import "core:thread"
 import "stury:cli"
-import "stury:engine"
 import "stury:testkit"
-
-@(private = "package")
-pipe_stdin_lock: sync.Mutex
-
-@(private = "file")
-invoke_pipe_stdin :: proc(t: ^testing.T, args: []string, input: []u8) -> Run_Out {
-	sync.mutex_guard(&pipe_stdin_lock)
-	r, w, perr := os.pipe()
-	testing.expectf(t, perr == nil && r != nil && w != nil, "os.pipe failed: %v", perr)
-	if perr != nil || r == nil || w == nil {
-		return {}
-	}
-	for left := input; len(left) > 0; {
-		n, werr := os.write(w, left)
-		testing.expectf(t, werr == nil && n > 0, "pipe write failed: %v", werr)
-		if werr != nil || n <= 0 { break }
-		left = left[n:]
-	}
-	_ = os.close(w)
-
-	prev_stdin := os.stdin
-	os.stdin = r
-	defer {
-		os.stdin = prev_stdin
-		_ = os.close(r)
-	}
-
-	ob := strings.builder_make(context.allocator)
-	eb := strings.builder_make(context.allocator)
-	code := cli.run_cli(args, nil, strings.to_writer(&ob), strings.to_writer(&eb), false, false, context.allocator)
-	return {code = code, stdout = strings.to_string(ob), stderr = strings.to_string(eb)}
-}
 
 // Streams > 96 KiB of varied lines from a real file through `Byte_Stream` across multiple 32 KiB
 // compactions and 64 KiB read refills, verifying every byte of every returned slice stays intact.
@@ -188,72 +153,33 @@ stream_seq_chunk_boundary_and_error_modes :: proc(t: ^testing.T) {
 	mixed_seq := write_tmp_file(t, dir, "mixed.seq", transmute([]u8)string("{\"a\":1}\n\x1e{\"a\":2}\n")); defer delete(mixed_seq)
 	bad_after_rs := write_tmp_file(t, dir, "bad-after-rs.seq", transmute([]u8)string("\x1e[bad\n")); defer delete(bad_after_rs)
 
-	rq := invoke({"--seq", "-c", ".", not_seq}); defer run_out_destroy(&rq)
-	testing.expect_value(t, rq.code, 2)
-	testing.expect_value(t, rq.stdout, "")
-	testing.expect(t, strings.contains(rq.stderr, "0x1E"), rq.stderr)
-
-	rq_nd := invoke({"--seq", "-c", ".", nd_file}); defer run_out_destroy(&rq_nd)
-	testing.expect_value(t, rq_nd.code, 2)
-	testing.expect_value(t, rq_nd.stdout, "")
-	testing.expect(t, strings.contains(rq_nd.stderr, "0x1E"), rq_nd.stderr)
-
-	// `--seq --skip-bad` skips the bad leading non-RS record and processes valid framed records.
-	rq_mix := invoke({"--seq", "--skip-bad", "-c", ".", mixed_seq}); defer run_out_destroy(&rq_mix)
-	testing.expect_value(t, rq_mix.code, 5)
-	testing.expect_value(t, rq_mix.stdout, "\x1e{\"a\":2}\n")
-	testing.expect(t, strings.contains(rq_mix.stderr, "1 bad record skipped"), rq_mix.stderr)
-
-	rq_nd_skip := invoke({"--seq", "--skip-bad", "-c", ".", nd_file}); defer run_out_destroy(&rq_nd_skip)
-	testing.expect_value(t, rq_nd_skip.code, 5)
-	testing.expect_value(t, rq_nd_skip.stdout, "")
-	testing.expect(t, strings.contains(rq_nd_skip.stderr, "1 bad record skipped"), rq_nd_skip.stderr)
-
-	// Corrupt record AFTER a valid leading RS still warns + exits 0 (or 4 under `-e`), while `check --seq` exits 5.
-	rqe := invoke({"--seq", "-e", "-c", ".", bad_after_rs}); defer run_out_destroy(&rqe)
-	testing.expect_value(t, rqe.code, 4)
-
-	rc := invoke({"--seq", "check", not_seq}); defer run_out_destroy(&rc)
-	testing.expect_value(t, rc.code, 2)
-	testing.expect(t, strings.contains(rc.stderr, "0x1E"), rc.stderr)
-
-	rc_bad := invoke({"--seq", "check", bad_after_rs}); defer run_out_destroy(&rc_bad)
-	testing.expect_value(t, rc_bad.code, 5)
-	testing.expect(t, strings.contains(rc_bad.stderr, "parse error"), rc_bad.stderr)
-
-	rf_bad := invoke({"--seq", "fmt", not_seq}); defer run_out_destroy(&rf_bad)
-	testing.expect_value(t, rf_bad.code, 2)
-	testing.expect_value(t, rf_bad.stdout, "")
-
-	// `--seq --stream` rejects non-RS leading bytes with exit 2, while `--stream-errors` reports them as events.
-	rs_bad := invoke({"--seq", "--stream", "-c", ".", nd_file}); defer run_out_destroy(&rs_bad)
-	testing.expect_value(t, rs_bad.code, 2)
-	testing.expect_value(t, rs_bad.stdout, "")
-
-	// The abandoned (non-RS) text yields only an error event and no valid
-	// stream event, so the `--stream-errors` all-corrupt contract exits 5.
-	rse := invoke({"--seq", "--stream-errors", "-c", ".", nd_file}); defer run_out_destroy(&rse)
-	testing.expect_value(t, rse.code, 5)
-	testing.expect(t, strings.contains(rse.stdout, "Unfinished abandoned text"), rse.stdout)
-
-	// `--seq` rejects non-JSON `--to` formats at argument validation time (exit 2), while allowing `--to json` / `--to json-seq`.
-	r_yaml := invoke_str({"--seq", "--to", "yaml", "."}, "\x1e{\"a\":1}\n"); defer run_out_destroy(&r_yaml)
-	testing.expect_value(t, r_yaml.code, 2)
-	testing.expect(t, strings.contains(r_yaml.stderr, "--seq"), r_yaml.stderr)
-
-	r_toml := invoke_str({"--seq", "--to", "toml", "."}, "\x1e{\"a\":1}\n"); defer run_out_destroy(&r_toml)
-	testing.expect_value(t, r_toml.code, 2)
-
-	r_nd := invoke_str({"--seq", "--to", "ndjson", "."}, "\x1e{\"a\":1}\n"); defer run_out_destroy(&r_nd)
-	testing.expect_value(t, r_nd.code, 2)
-
-	r_json := invoke_str({"--seq", "--to", "json", "-c", "."}, "\x1e{\"a\":1}\n"); defer run_out_destroy(&r_json)
-	testing.expect_value(t, r_json.code, 0)
-	testing.expect_value(t, r_json.stdout, "\x1e{\"a\":1}\n")
-
-	r_jseq := invoke_str({"--seq", "--to", "json-seq", "-c", "."}, "\x1e{\"a\":1}\n"); defer run_out_destroy(&r_jseq)
-	testing.expect_value(t, r_jseq.code, 0)
-	testing.expect_value(t, r_jseq.stdout, "\x1e{\"a\":1}\n")
+	Seq_Case :: struct {
+		args:        []string,
+		stdin_text:  Maybe(string),
+		want_code:   int,
+		want_stdout: Maybe(string),
+		stdout_sub:  string,
+		stderr_sub:  string,
+	}
+	for sc in ([?]Seq_Case{
+		{{"--seq", "-c", ".", not_seq}, nil, 2, "", "", "0x1E"},
+		{{"--seq", "-c", ".", nd_file}, nil, 2, "", "", "0x1E"},
+		{{"--seq", "--skip-bad", "-c", ".", mixed_seq}, nil, 5, "\x1e{\"a\":2}\n", "", "1 bad record skipped"},
+		{{"--seq", "--skip-bad", "-c", ".", nd_file}, nil, 5, "", "", "1 bad record skipped"},
+		{{"--seq", "-e", "-c", ".", bad_after_rs}, nil, 4, nil, "", ""},
+		{{"--seq", "check", not_seq}, nil, 2, nil, "", "0x1E"},
+		{{"--seq", "check", bad_after_rs}, nil, 5, nil, "", "parse error"},
+		{{"--seq", "fmt", not_seq}, nil, 2, "", "", ""},
+		{{"--seq", "--stream", "-c", ".", nd_file}, nil, 2, "", "", ""},
+		{{"--seq", "--stream-errors", "-c", ".", nd_file}, nil, 5, nil, "Unfinished abandoned text", ""},
+		{{"--seq", "--to", "yaml", "."}, "\x1e{\"a\":1}\n", 2, nil, "", "--seq"},
+		{{"--seq", "--to", "toml", "."}, "\x1e{\"a\":1}\n", 2, nil, "", ""},
+		{{"--seq", "--to", "ndjson", "."}, "\x1e{\"a\":1}\n", 2, nil, "", ""},
+		{{"--seq", "--to", "json", "-c", "."}, "\x1e{\"a\":1}\n", 0, "\x1e{\"a\":1}\n", "", ""},
+		{{"--seq", "--to", "json-seq", "-c", "."}, "\x1e{\"a\":1}\n", 0, "\x1e{\"a\":1}\n", "", ""},
+	}) {
+		expect_cli(t, sc.args, stdin_text = sc.stdin_text, want_code = sc.want_code, want_stdout = sc.want_stdout, stdout_contains = sc.stdout_sub, stderr_contains = sc.stderr_sub)
+	}
 }
 
 @(test)
@@ -487,45 +413,29 @@ stream_all_codecs_and_bom :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	// `--stream` routes through `byte_stream_decompress_if_needed` across codecs, skippable Zstd frames, and UTF-16LE BOM.
-	bz := SAMPLE_BZ2_JSON
-	rbz := invoke({"--stream", "-c", "select(length == 2 and .[0] == [\"n\"]) | .[1]"}, bz[:]); defer run_out_destroy(&rbz)
-	testing.expectf(t, rbz.code == 0, "--stream bz2 failed: %s", rbz.stderr)
-	testing.expect_value(t, rbz.stdout, "42\n")
-
-	xz := SAMPLE_XZ_JSON
-	rxz := invoke({"--stream", "-c", "select(length == 2 and .[0] == [\"n\"]) | .[1]"}, xz[:]); defer run_out_destroy(&rxz)
-	testing.expectf(t, rxz.code == 0, "--stream xz failed: %s", rxz.stderr)
-	testing.expect_value(t, rxz.stdout, "42\n")
-
-	zl := SAMPLE_ZLIB_JSON
-	rzl := invoke({"--stream", "--decompress", "zlib", "-c", "select(length == 2 and .[0] == [\"n\"]) | .[1]"}, zl[:]); defer run_out_destroy(&rzl)
-	testing.expectf(t, rzl.code == 0, "--stream zlib failed: %s", rzl.stderr)
-	testing.expect_value(t, rzl.stdout, "42\n")
-
-	lz4_b, lerr := engine.compress_bytes(.Lz4, transmute([]u8)string(`{"n":42}` + "\n"))
-	testing.expect_value(t, lerr, engine.Compress_Error.None)
-	defer delete(lz4_b)
-	rlz := invoke({"--stream", "-c", "select(length == 2 and .[0] == [\"n\"]) | .[1]"}, lz4_b); defer run_out_destroy(&rlz)
-	testing.expectf(t, rlz.code == 0, "--stream lz4 failed: %s", rlz.stderr)
-	testing.expect_value(t, rlz.stdout, "42\n")
-
-	// Zstd with a 32-byte skippable frame (> 8B probe).
-	zst_b, zerr := engine.compress_bytes(.Zstd, transmute([]u8)string(`{"n":42}` + "\n"))
-	testing.expect_value(t, zerr, engine.Compress_Error.None)
-	defer delete(zst_b)
+	bz, xz, zl := SAMPLE_BZ2_JSON, SAMPLE_XZ_JSON, SAMPLE_ZLIB_JSON
+	lz4_b := compress_test_bytes(t, .Lz4, transmute([]u8)string(`{"n":42}` + "\n")); defer delete(lz4_b)
+	zst_b := compress_test_bytes(t, .Zstd, transmute([]u8)string(`{"n":42}` + "\n")); defer delete(zst_b)
 	zst_skip := make([dynamic]u8); defer delete(zst_skip)
 	append(&zst_skip, 0x50, 0x2A, 0x4D, 0x18, 32, 0, 0, 0)
 	for _ in 0 ..< 32 { append(&zst_skip, 's') }
 	append(&zst_skip, ..zst_b)
-	rzs := invoke({"--stream", "-c", "select(length == 2 and .[0] == [\"n\"]) | .[1]"}, zst_skip[:]); defer run_out_destroy(&rzs)
-	testing.expectf(t, rzs.code == 0, "--stream zstd skippable failed: %s", rzs.stderr)
-	testing.expect_value(t, rzs.stdout, "42\n")
-
-	// UTF-16LE BOM auto-transcoding through `byte_stream_decompress_if_needed`.
 	u16 := [?]u8{0xFF, 0xFE, '{', 0, '"', 0, 'n', 0, '"', 0, ':', 0, '7', 0, '}', 0}
-	ru16 := invoke({"--stream", "-c", "select(length == 2 and .[0] == [\"n\"]) | .[1]"}, u16[:]); defer run_out_destroy(&ru16)
-	testing.expectf(t, ru16.code == 0, "--stream utf-16le failed: %s", ru16.stderr)
-	testing.expect_value(t, ru16.stdout, "7\n")
+
+	FILT :: `select(length == 2 and .[0] == ["n"]) | .[1]`
+	Stream_Codec :: struct { label: string, args: []string, data: []u8, want: string }
+	for sc in ([6]Stream_Codec{
+		{"bz2", {"--stream", "-c", FILT}, bz[:], "42\n"},
+		{"xz", {"--stream", "-c", FILT}, xz[:], "42\n"},
+		{"zlib", {"--stream", "--decompress", "zlib", "-c", FILT}, zl[:], "42\n"},
+		{"lz4", {"--stream", "-c", FILT}, lz4_b, "42\n"},
+		{"zstd skippable", {"--stream", "-c", FILT}, zst_skip[:], "42\n"},
+		{"utf-16le", {"--stream", "-c", FILT}, u16[:], "7\n"},
+	}) {
+		r := invoke(sc.args, sc.data); defer run_out_destroy(&r)
+		testing.expectf(t, r.code == 0, "--stream %s failed: %s", sc.label, r.stderr)
+		testing.expect_value(t, r.stdout, sc.want)
+	}
 }
 
 @(test)
@@ -533,9 +443,7 @@ stream_multi_skippable_pipe_and_file_probe :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	// Build a Zstd stream preceded by 3 consecutive skippable frames: 64 KiB, 1 KiB, and 0 B.
-	zst_b, zerr := engine.compress_bytes(.Zstd, transmute([]u8)string(`{"n":42}` + "\n"))
-	testing.expect_value(t, zerr, engine.Compress_Error.None)
-	defer delete(zst_b)
+	zst_b := compress_test_bytes(t, .Zstd, transmute([]u8)string(`{"n":42}` + "\n")); defer delete(zst_b)
 
 	payload := make([dynamic]u8); defer delete(payload)
 	append(&payload, 0x50, 0x2A, 0x4D, 0x18, 0x00, 0x00, 0x01, 0x00) // 65536 B
@@ -546,46 +454,11 @@ stream_multi_skippable_pipe_and_file_probe :: proc(t: ^testing.T) {
 	append(&payload, ..zst_b)
 
 	// Feed via a real pipe in 1024-byte chunks to exercise multi-chunk probing across skippable frames.
-	Pipe_Writer :: struct {
-		w:    ^os.File,
-		data: []u8,
-	}
-	writer_proc :: proc(th: ^thread.Thread) {
-		pw := (^Pipe_Writer)(th.data)
-		for off := 0; off < len(pw.data); {
-			end := min(off + 1024, len(pw.data))
-			n, werr := os.write(pw.w, pw.data[off:end])
-			if werr != nil || n <= 0 { break }
-			off += n
-		}
-		_ = os.close(pw.w)
-	}
-
 	{
-		sync.mutex_guard(&pipe_stdin_lock)
-		r, w, perr := os.pipe()
-		testing.expectf(t, perr == nil && r != nil && w != nil, "os.pipe failed: %v", perr)
-		if perr == nil && r != nil && w != nil {
-			pw := Pipe_Writer{w = w, data = payload[:]}
-			th := thread.create(writer_proc)
-			th.data = &pw
-			thread.start(th)
-
-			prev_stdin := os.stdin
-			os.stdin = r
-			ob := strings.builder_make(context.allocator)
-			eb := strings.builder_make(context.allocator)
-			code := cli.run_cli({"--stream", "-c", `select(length == 2 and .[0] == ["n"]) | .[1]`}, nil, strings.to_writer(&ob), strings.to_writer(&eb), false, false, context.allocator)
-			os.stdin = prev_stdin
-			_ = os.close(r)
-			thread.join(th)
-			thread.destroy(th)
-
-			testing.expectf(t, code == 0, "chunked pipe multi-skippable --stream failed: %s", strings.to_string(eb))
-			testing.expect_value(t, strings.to_string(ob), "42\n")
-			strings.builder_destroy(&ob)
-			strings.builder_destroy(&eb)
-		}
+		r := invoke_pipe_stdin(t, {"--stream", "-c", `select(length == 2 and .[0] == ["n"]) | .[1]`}, payload[:], chunk_size = 1024)
+		defer run_out_destroy(&r)
+		testing.expectf(t, r.code == 0, "chunked pipe multi-skippable --stream failed: %s", r.stderr)
+		testing.expect_value(t, r.stdout, "42\n")
 	}
 
 	// Verify file probing (`fmt -i`) also walks past >=64 KiB + consecutive skippable frames.
@@ -672,54 +545,33 @@ stream_dups_refuse_and_stream_errors :: proc(t: ^testing.T) {
 stream_errors_all_corrupt_exit_status :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// 1. All-corrupt input emits only error events and exits 5 (standalone
-	// `--stream-errors` implies `--stream` on non-framed input).
-	for args in ([2][]string{
-		{"--stream-errors", "-c", "."},
-		{"--stream", "--stream-errors", "-c", "."},
-	}) {
-		r := invoke_str(args, "x"); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 5)
-		testing.expect(t, strings.contains(r.stdout, "Invalid numeric literal"), r.stdout)
+	Err_Case :: struct {
+		args:        []string,
+		input:       string,
+		want_code:   int,
+		want_stdout: Maybe(string),
+		out_sub1:    string,
+		out_sub2:    string,
+		err_sub:     string,
 	}
-
-	// 2. Slurped all-corrupt input also exits 5.
-	rslurp := invoke_str({"--stream-errors", "-s", "-c", "."}, "x"); defer run_out_destroy(&rslurp)
-	testing.expect_value(t, rslurp.code, 5)
-	testing.expect(t, strings.contains(rslurp.stdout, "Invalid numeric literal"), rslurp.stdout)
-
-	// 3. Mixed valid + error input keeps the jq-compatible exit 0.
-	rmix := invoke_str({"--stream-errors", "-c", "."}, "[1,x]"); defer run_out_destroy(&rmix)
-	testing.expect_value(t, rmix.code, 0)
-	testing.expect(t, strings.contains(rmix.stdout, `[[0],1]`), rmix.stdout)
-	testing.expect(t, strings.contains(rmix.stdout, "Invalid numeric literal"), rmix.stdout)
-
-	// 4. Empty input is not an error.
-	rempty := invoke_str({"--stream-errors", "-c", "."}, ""); defer run_out_destroy(&rempty)
-	testing.expect_value(t, rempty.code, 0)
-	testing.expect_value(t, rempty.stdout, "")
-
-	// 5. Single-document YAML with only a duplicate-key error exits 5.
-	ryaml := invoke_str({"--from", "yaml", "--stream-errors", "--dups", "refuse", "-c", "."}, "a: 1\na: 2\n"); defer run_out_destroy(&ryaml)
-	testing.expect_value(t, ryaml.code, 5)
-	testing.expect(t, strings.contains(ryaml.stdout, "Duplicate key"), ryaml.stdout)
-
-	// 6. Standalone `--stream-errors --skip-bad` on framed NDJSON keeps its
-	// exit-5-on-any-bad-record in-band contract.
-	rnd := invoke_str({"--from", "ndjson", "--stream-errors", "-c", "."}, "{\"a\":1}\nxx\n{\"a\":2}\n"); defer run_out_destroy(&rnd)
-	testing.expect_value(t, rnd.code, 5)
-	testing.expect(t, strings.contains(rnd.stdout, "\"record\":2"), rnd.stdout)
-
-	// 7. `--stream --stream-errors --skip-bad` remains a usage conflict.
-	rconf := invoke_str({"--stream", "--stream-errors", "--skip-bad", "-c", "."}, "x"); defer run_out_destroy(&rconf)
-	testing.expect_value(t, rconf.code, 2)
-	testing.expect(t, strings.contains(rconf.stderr, "cannot be combined with --skip-bad"), rconf.stderr)
-
-	// 8. `--seq --stream-errors` with a valid record before abandoned text
-	// keeps exit 0 (at least one valid stream event was seen).
-	rseq := invoke_str({"--seq", "--stream-errors", "-c", "."}, "\x1e{\"a\":1}\n{\"a\":2}\n"); defer run_out_destroy(&rseq)
-	testing.expect_value(t, rseq.code, 0)
-	testing.expect(t, strings.contains(rseq.stdout, `[["a"],1]`), rseq.stdout)
+	for ec in ([?]Err_Case{
+		{{"--stream-errors", "-c", "."}, "x", 5, nil, "Invalid numeric literal", "", ""},
+		{{"--stream", "--stream-errors", "-c", "."}, "x", 5, nil, "Invalid numeric literal", "", ""},
+		{{"--stream-errors", "-s", "-c", "."}, "x", 5, nil, "Invalid numeric literal", "", ""},
+		{{"--stream-errors", "-c", "."}, "[1,x]", 0, nil, `[[0],1]`, "Invalid numeric literal", ""},
+		{{"--stream-errors", "-c", "."}, "", 0, "", "", "", ""},
+		{{"--from", "yaml", "--stream-errors", "--dups", "refuse", "-c", "."}, "a: 1\na: 2\n", 5, nil, "Duplicate key", "", ""},
+		{{"--from", "ndjson", "--stream-errors", "-c", "."}, "{\"a\":1}\nxx\n{\"a\":2}\n", 5, nil, "\"record\":2", "", ""},
+		{{"--stream", "--stream-errors", "--skip-bad", "-c", "."}, "x", 2, nil, "", "", "cannot be combined with --skip-bad"},
+		{{"--seq", "--stream-errors", "-c", "."}, "\x1e{\"a\":1}\n{\"a\":2}\n", 0, nil, `[["a"],1]`, "", ""},
+	}) {
+		r := invoke_str(ec.args, ec.input); defer run_out_destroy(&r)
+		testing.expectf(t, r.code == ec.want_code, "args=%v code=%d want=%d stderr=%q", ec.args, r.code, ec.want_code, r.stderr)
+		if ws, ok := ec.want_stdout.?; ok { testing.expect_value(t, r.stdout, ws) }
+		if ec.out_sub1 != "" { testing.expect(t, strings.contains(r.stdout, ec.out_sub1), r.stdout) }
+		if ec.out_sub2 != "" { testing.expect(t, strings.contains(r.stdout, ec.out_sub2), r.stdout) }
+		if ec.err_sub != "" { testing.expect(t, strings.contains(r.stderr, ec.err_sub), r.stderr) }
+	}
 }
 
 @(test)
@@ -730,7 +582,7 @@ cli_seq_pipe_prefix_recovery_tail_offset_and_rec_no :: proc(t: ^testing.T) {
 	// followed by a second clean RS record `{"a":2}`. Prefix recovery with `--skip-bad --stream-errors`
 	// must emit `1`, report the tail fault at line 2 (not line 1) with record=2, and then emit `2`.
 	in_bytes := transmute([]u8)string("\x1e{\"a\":1}\n{bad\x1e{\"a\":2}\n")
-	r := invoke_pipe_stdin_async(t, {"--seq", "--skip-bad", "--stream-errors", "-c", ".a"}, in_bytes)
+	r := invoke_pipe_stdin(t, {"--seq", "--skip-bad", "--stream-errors", "-c", ".a"}, in_bytes)
 	defer run_out_destroy(&r)
 	testing.expect_value(t, r.code, 5)
 	testing.expect(t, strings.contains(r.stdout, "\x1e1\n"), r.stdout)

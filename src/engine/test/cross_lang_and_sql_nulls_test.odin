@@ -544,22 +544,18 @@ engine_conditional_whole_sql_nulls_ndjson_and_csv :: proc(t: ^testing.T) {
 		dec := engine.decide(plan, dsv.Spec.Csv, .Lines, {input_bytes = len(csv_src)})
 		testing.expect_value(t, dec.kind, engine.Route_Kind.Conditional_Whole)
 
-		out_buf := make([dynamic]u8)
-		defer delete(out_buf)
-		emit_raw :: proc(ctx: rawptr, b: []u8) -> bool {
-			append((^[dynamic]u8)(ctx), ..b)
-			return true
-		}
+		out := Byte_Sink{alloc = context.allocator}
+		defer delete(out.buf)
 		res := engine.execute(plan, &dec, transmute([]u8)csv_src, {
 			coalesce_emit       = true,
 			direct_tabular_cond = true,
 			direct_out          = .Csv,
 			direct_csv_header   = true,
 			direct_append_nl    = true,
-			emit                = {fn = emit_raw, data = &out_buf},
+			emit                = {fn = byte_sink_emit, data = &out},
 		})
 		testing.expect_value(t, res.err, engine.Exec_Error.None)
-		testing.expect_value(t, string(out_buf[:]), "id,status\n2,open\n")
+		testing.expect_value(t, string(out.buf[:]), "id,status\n2,open\n")
 	}
 
 	// 4. HTML `FROM ~css('li')`: both implicit `value` column and explicit `AS t(item)` work on scalar nodes.
@@ -777,19 +773,15 @@ conditional_compare_differential_parity_against_query_compare :: proc(t: ^testin
 				sdec := engine.decide(&splan, dsv.Spec.Csv, .Lines, {input_bytes = len(csv_src)})
 				testing.expect_value(t, sdec.kind, engine.Route_Kind.Conditional_Whole)
 
-				out_buf := make([dynamic]u8)
-				defer delete(out_buf)
-				emit_raw :: proc(ctx: rawptr, b: []u8) -> bool {
-					append((^[dynamic]u8)(ctx), ..b)
-					return true
-				}
+				out := Byte_Sink{alloc = context.allocator}
+				defer delete(out.buf)
 				sres := engine.execute(&splan, &sdec, transmute([]u8)csv_src, {
 					coalesce_emit       = true,
 					direct_tabular_cond = true,
 					direct_out          = .Csv,
 					direct_csv_header   = true,
 					direct_append_nl    = true,
-					emit                = {fn = emit_raw, data = &out_buf},
+					emit                = {fn = byte_sink_emit, data = &out},
 				})
 				testing.expect_value(t, sres.err, engine.Exec_Error.None)
 
@@ -853,7 +845,7 @@ conditional_compare_differential_parity_against_query_compare :: proc(t: ^testin
 				if !sql_nulls && (op_info.op != .Eq && op_info.op != .Ne) {
 					continue
 				}
-				testing.expectf(t, string(out_buf[:]) == strings.to_string(want_sb), "csv sql=%v %s %s: got=%q want=%q", sql_nulls, op_info.sym, ls.jq_lit, string(out_buf[:]), strings.to_string(want_sb))
+				testing.expectf(t, string(out.buf[:]) == strings.to_string(want_sb), "csv sql=%v %s %s: got=%q want=%q", sql_nulls, op_info.sym, ls.jq_lit, string(out.buf[:]), strings.to_string(want_sb))
 			}
 		}
 	}

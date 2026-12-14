@@ -12,18 +12,12 @@ import "stury:testkit"
 
 // The fault `validate` returns for `text`, as `code@at`, or "" when accepted.
 refusal :: proc(text: string, spec := html.Spec.Html, opts := html.Options{}) -> string {
-	err := html.validate(transmute([]u8)text, spec, opts)
-	if f, ok := err.(tape.Fault); ok {
-		return fmt.tprintf("%s@%d", testkit.code_of(err), f.at)
-	}
-	return testkit.code_of(err)
+	return testkit.refusal_of(html.reads(spec), html.as(spec), text, opts)
 }
 
 // Builds an HTML5 document of `text` into the temporary allocator.
 built :: proc(t: ^testing.T, text: string, spec := html.Spec.Html, opts := html.Options{}, loc := #caller_location) -> (doc: tape.Document, ok: bool) {
-	d, err := html.build(transmute([]u8)text, spec, opts, context.temp_allocator)
-	testing.expectf(t, err == nil, "%v", err, loc = loc)
-	return d, err == nil
+	return testkit.built_temp(t, html.reads(spec), html.as(spec), text, opts, loc)
 }
 
 // Builds an HTML5 fragment document of `text` with explicit fragment options into the temporary allocator.
@@ -145,14 +139,7 @@ shape_fragment :: proc(t: ^testing.T, text: string, fopts := html.Fragment_Optio
 }
 
 tokens_of :: proc(text: string, spec := html.Spec.Fragment, opts := html.Options{}, skip := "", stop := 0) -> (tokens: string, hi: u64, err: tape.Error) {
-	r := testkit.Token_Log {
-		text = transmute([]u8)text,
-		skip = skip,
-		stop = stop,
-		mode = .Markup,
-		ctx  = context,
-	}
-	r.out = strings.builder_make(context.temp_allocator)
+	r := testkit.token_log_make(text, .Markup, skip, stop)
 	regs: hook.Regs
 	switch spec {
 	case .Html:

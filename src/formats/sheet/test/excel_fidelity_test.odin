@@ -2,219 +2,12 @@ package sheet_tests
 
 import "base:intrinsics"
 import "core:bytes"
-import "core:compress"
-import "core:compress/deflate"
-import "core:hash"
 import "core:strings"
 import "core:testing"
 import "stury:formats/sheet"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 import "stury:testkit"
-
-@(private = "file")
-put_u16 :: proc(buf: ^[dynamic]u8, v: u16) {
-	b: [2]u8
-	intrinsics.unaligned_store((^u16le)(&b[0]), u16le(v))
-	append(buf, ..b[:])
-}
-
-@(private = "file")
-put_u32 :: proc(buf: ^[dynamic]u8, v: u32) {
-	b: [4]u8
-	intrinsics.unaligned_store((^u32le)(&b[0]), u32le(v))
-	append(buf, ..b[:])
-}
-
-@(private = "file")
-put_u64 :: proc(buf: ^[dynamic]u8, v: u64) {
-	b: [8]u8
-	intrinsics.unaligned_store((^u64le)(&b[0]), u64le(v))
-	append(buf, ..b[:])
-}
-
-@(private = "file")
-Zip64_Input_Entry :: struct {
-	name:      string,
-	data:      []u8,
-	compress:  bool,
-	data_desc: bool, // emit bit-3 data descriptor with 0 sizes/crc in LFH
-	mod_time:  u16,
-	mod_date:  u16,
-	ext_attrs: u32,
-	extra_tag: u16,  // optional custom non-ZIP64 extra field tag
-	extra_val: []u8,
-	comment:   string,
-}
-
-@(private = "file")
-build_zip64 :: proc(entries: []Zip64_Input_Entry, force_zip64: bool, comment := "", allocator := context.allocator) -> []u8 {
-	out := make([dynamic]u8, allocator)
-	Rec :: struct {
-		name:      string,
-		comment:   string,
-		extra_tag: u16,
-		extra_val: []u8,
-		method:    u16,
-		flags:     u16,
-		mod_time:  u16,
-		mod_date:  u16,
-		ext_attrs: u32,
-		crc:       u32,
-		comp_sz:   u64,
-		uncomp_sz: u64,
-		loc_off:   u64,
-	}
-	recs := make([dynamic]Rec, allocator)
-	defer delete(recs)
-	comp_tmp := make([dynamic]u8, allocator)
-	defer delete(comp_tmp)
-
-	for e in entries {
-		method := u16(0)
-		body := e.data
-		if e.compress {
-			clear(&comp_tmp)
-			_ = deflate.compress_raw_to_dynamic(&comp_tmp, e.data, allocator = allocator)
-			method = 8
-			body = comp_tmp[:]
-		}
-		crc := hash.crc32(e.data)
-		flags := u16(8) if e.data_desc else u16(0)
-		loc_off := u64(len(out))
-
-		lfh_extra := make([dynamic]u8, allocator)
-		defer delete(lfh_extra)
-		if e.extra_tag != 0 {
-			put_u16(&lfh_extra, e.extra_tag)
-			put_u16(&lfh_extra, u16(len(e.extra_val)))
-			append(&lfh_extra, ..e.extra_val)
-		}
-		if force_zip64 && !e.data_desc {
-			put_u16(&lfh_extra, 0x0001)
-			put_u16(&lfh_extra, 16)
-			put_u64(&lfh_extra, u64(len(e.data)))
-			put_u64(&lfh_extra, u64(len(body)))
-		}
-
-		put_u32(&out, 0x04034b50)
-		put_u16(&out, 45 if force_zip64 else 20)
-		put_u16(&out, flags)
-		put_u16(&out, method)
-		put_u16(&out, e.mod_time)
-		put_u16(&out, e.mod_date)
-		if e.data_desc {
-			put_u32(&out, 0)
-			put_u32(&out, 0)
-			put_u32(&out, 0)
-		} else {
-			put_u32(&out, crc)
-			put_u32(&out, 0xFFFFFFFF if force_zip64 else u32(len(body)))
-			put_u32(&out, 0xFFFFFFFF if force_zip64 else u32(len(e.data)))
-		}
-		put_u16(&out, u16(len(e.name)))
-		put_u16(&out, u16(len(lfh_extra)))
-		append(&out, ..transmute([]u8)e.name)
-		append(&out, ..lfh_extra[:])
-		append(&out, ..body)
-		if e.data_desc {
-			put_u32(&out, 0x08074b50)
-			put_u32(&out, crc)
-			if force_zip64 {
-				put_u64(&out, u64(len(body)))
-				put_u64(&out, u64(len(e.data)))
-			} else {
-				put_u32(&out, u32(len(body)))
-				put_u32(&out, u32(len(e.data)))
-			}
-		}
-
-		append(&recs, Rec{
-			name      = e.name,
-			comment   = e.comment,
-			extra_tag = e.extra_tag,
-			extra_val = e.extra_val,
-			method    = method,
-			flags     = flags,
-			mod_time  = e.mod_time,
-			mod_date  = e.mod_date,
-			ext_attrs = e.ext_attrs,
-			crc       = crc,
-			comp_sz   = u64(len(body)),
-			uncomp_sz = u64(len(e.data)),
-			loc_off   = loc_off,
-		})
-	}
-
-	cd_start := u64(len(out))
-	for r in recs {
-		cd_extra := make([dynamic]u8, allocator)
-		defer delete(cd_extra)
-		if r.extra_tag != 0 {
-			put_u16(&cd_extra, r.extra_tag)
-			put_u16(&cd_extra, u16(len(r.extra_val)))
-			append(&cd_extra, ..r.extra_val)
-		}
-		if force_zip64 {
-			put_u16(&cd_extra, 0x0001)
-			put_u16(&cd_extra, 24)
-			put_u64(&cd_extra, r.uncomp_sz)
-			put_u64(&cd_extra, r.comp_sz)
-			put_u64(&cd_extra, r.loc_off)
-		}
-		put_u32(&out, 0x02014b50)
-		put_u16(&out, 45 if force_zip64 else 20)
-		put_u16(&out, 45 if force_zip64 else 20)
-		put_u16(&out, r.flags)
-		put_u16(&out, r.method)
-		put_u16(&out, r.mod_time)
-		put_u16(&out, r.mod_date)
-		put_u32(&out, r.crc)
-		put_u32(&out, 0xFFFFFFFF if force_zip64 else u32(r.comp_sz))
-		put_u32(&out, 0xFFFFFFFF if force_zip64 else u32(r.uncomp_sz))
-		put_u16(&out, u16(len(r.name)))
-		put_u16(&out, u16(len(cd_extra)))
-		put_u16(&out, u16(len(r.comment)))
-		put_u16(&out, 0)
-		put_u16(&out, 0)
-		put_u32(&out, r.ext_attrs)
-		put_u32(&out, 0xFFFFFFFF if force_zip64 else u32(r.loc_off))
-		append(&out, ..transmute([]u8)r.name)
-		append(&out, ..cd_extra[:])
-		append(&out, ..transmute([]u8)r.comment)
-	}
-	cd_size := u64(len(out)) - cd_start
-
-	if force_zip64 {
-		eocd64_off := u64(len(out))
-		put_u32(&out, 0x06064b50)
-		put_u64(&out, 44)
-		put_u16(&out, 45)
-		put_u16(&out, 45)
-		put_u32(&out, 0)
-		put_u32(&out, 0)
-		put_u64(&out, u64(len(recs)))
-		put_u64(&out, u64(len(recs)))
-		put_u64(&out, cd_size)
-		put_u64(&out, cd_start)
-
-		put_u32(&out, 0x07064b50)
-		put_u32(&out, 0)
-		put_u64(&out, eocd64_off)
-		put_u32(&out, 1)
-	}
-
-	put_u32(&out, 0x06054b50)
-	put_u16(&out, 0)
-	put_u16(&out, 0)
-	put_u16(&out, 0xFFFF if force_zip64 else u16(len(recs)))
-	put_u16(&out, 0xFFFF if force_zip64 else u16(len(recs)))
-	put_u32(&out, 0xFFFFFFFF if force_zip64 else u32(cd_size))
-	put_u32(&out, 0xFFFFFFFF if force_zip64 else u32(cd_start))
-	put_u16(&out, u16(len(comment)))
-	append(&out, ..transmute([]u8)comment)
-	return out[:]
-}
 
 @(test)
 zip64_xlsx_read_and_inspect :: proc(t: ^testing.T) {
@@ -239,13 +32,13 @@ zip64_xlsx_read_and_inspect :: proc(t: ^testing.T) {
 		`<row r="2"><c r="A2" t="inlineStr"><is><t>apple</t></is></c><c r="B2"><v>42</v></c></row>` +
 		`</sheetData></worksheet>`
 
-	entries := [?]Zip64_Input_Entry{
-		{name = "[Content_Types].xml", data = transmute([]u8)ct, compress = true},
-		{name = "xl/workbook.xml", data = transmute([]u8)wb, compress = false, data_desc = true},
-		{name = "xl/_rels/workbook.xml.rels", data = transmute([]u8)rels, compress = true, data_desc = true},
-		{name = "xl/worksheets/sheet1.xml", data = transmute([]u8)ws, compress = true},
+	entries := [?]Zip_Entry{
+		{name = "[Content_Types].xml", data = transmute([]u8)ct, deflate_entry = true},
+		{name = "xl/workbook.xml", data = transmute([]u8)wb, deflate_entry = false, data_desc = true},
+		{name = "xl/_rels/workbook.xml.rels", data = transmute([]u8)rels, deflate_entry = true, data_desc = true},
+		{name = "xl/worksheets/sheet1.xml", data = transmute([]u8)ws, deflate_entry = true},
 	}
-	z64 := build_zip64(entries[:], true, "zip64-test")
+	z64 := build_zip(entries[:], force_zip64 = true, comment = "zip64-test")
 	defer delete(z64)
 
 	doc, err := sheet.build(z64, .Xlsx)
@@ -350,20 +143,20 @@ build_rich_ooxml_fixture :: proc(allocator := context.allocator) -> []u8 {
 	pc := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><pivotCacheDefinition xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" recordCount="2"/>`
 	vba := []u8{0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1, 0xDE, 0xAD, 0xBE, 0xEF}
 
-	entries := [?]Zip64_Input_Entry{
-		{name = "[Content_Types].xml", data = transmute([]u8)ct, compress = true},
-		{name = "xl/workbook.xml", data = transmute([]u8)wb, compress = true},
-		{name = "xl/_rels/workbook.xml.rels", data = transmute([]u8)rels, compress = true},
-		{name = "xl/worksheets/sheet1.xml", data = transmute([]u8)ws, compress = true},
-		{name = "xl/worksheets/_rels/sheet1.xml.rels", data = transmute([]u8)ws_rels, compress = true},
-		{name = "xl/tables/table1.xml", data = transmute([]u8)tbl, compress = true},
-		{name = "xl/comments1.xml", data = transmute([]u8)cmt, compress = true},
-		{name = "xl/threadedComments/threadedComment1.xml", data = transmute([]u8)tcmt, compress = true},
-		{name = "xl/calcChain.xml", data = transmute([]u8)cc, compress = true},
-		{name = "xl/pivotCache/pivotCacheDefinition1.xml", data = transmute([]u8)pc, compress = true},
-		{name = "xl/vbaProject.bin", data = vba, compress = false},
+	entries := [?]Zip_Entry{
+		{name = "[Content_Types].xml", data = transmute([]u8)ct, deflate_entry = true},
+		{name = "xl/workbook.xml", data = transmute([]u8)wb, deflate_entry = true},
+		{name = "xl/_rels/workbook.xml.rels", data = transmute([]u8)rels, deflate_entry = true},
+		{name = "xl/worksheets/sheet1.xml", data = transmute([]u8)ws, deflate_entry = true},
+		{name = "xl/worksheets/_rels/sheet1.xml.rels", data = transmute([]u8)ws_rels, deflate_entry = true},
+		{name = "xl/tables/table1.xml", data = transmute([]u8)tbl, deflate_entry = true},
+		{name = "xl/comments1.xml", data = transmute([]u8)cmt, deflate_entry = true},
+		{name = "xl/threadedComments/threadedComment1.xml", data = transmute([]u8)tcmt, deflate_entry = true},
+		{name = "xl/calcChain.xml", data = transmute([]u8)cc, deflate_entry = true},
+		{name = "xl/pivotCache/pivotCacheDefinition1.xml", data = transmute([]u8)pc, deflate_entry = true},
+		{name = "xl/vbaProject.bin", data = vba, deflate_entry = false},
 	}
-	return build_zip64(entries[:], false, "", allocator)
+	return build_zip(entries[:], false, "", allocator)
 }
 
 @(test)
@@ -476,109 +269,8 @@ phase2_rich_inspect_facts_and_selectors :: proc(t: ^testing.T) {
 	ddoc, derr := sheet.build(zb, .Xlsx, {format = sheet.Sheet_Options{sheet = "TaxRate", selector = .Defined_Name}})
 	testing.expect_value(t, derr, nil)
 	defer tape.destroy(&ddoc)
-	dr := tape.Reader{doc = &ddoc}
-	dn_rows, _, _ := tape.length(dr, tape.ROOT, context.allocator)
+	dn_rows, _, _ := tape.length(tape.Reader{doc = &ddoc}, tape.ROOT, context.allocator)
 	testing.expect_value(t, dn_rows, 2)
-}
-
-// Helper to inspect raw ZIP entries (compressed bytes, CRC32, flags, timestamps, attrs, extra, comment).
-@(private = "file")
-Raw_Parsed_Entry :: struct {
-	name:           string,
-	method:         u16,
-	flags:          u16,
-	lfh_flags:      u16,
-	mod_time:       u16,
-	mod_date:       u16,
-	crc32:          u32,
-	ext_attrs:      u32,
-	raw_comp_bytes: []u8,
-	uncomp_size:    u64,
-	lfh_extra:      []u8,
-	cd_extra:       []u8,
-	comment:        string,
-}
-
-@(private = "file")
-rd16 :: proc(b: []u8, off: int) -> u16 {
-	return u16(intrinsics.unaligned_load((^u16le)(raw_data(b)[off:])))
-}
-
-@(private = "file")
-rd32 :: proc(b: []u8, off: int) -> u32 {
-	return u32(intrinsics.unaligned_load((^u32le)(raw_data(b)[off:])))
-}
-
-@(private = "file")
-parse_zip_entries_raw :: proc(src: []u8, allocator := context.allocator) -> map[string]Raw_Parsed_Entry {
-	res := make(map[string]Raw_Parsed_Entry, 16, allocator)
-	eocd := -1
-	for p := len(src) - 22; p >= 0; p -= 1 {
-		if rd32(src, p) == 0x06054b50 && int(rd16(src, p + 20)) == len(src) - p - 22 {
-			eocd = p
-			break
-		}
-	}
-	if eocd < 0 { return res }
-	n_entries := int(rd16(src, eocd + 10))
-	cd_pos := int(rd32(src, eocd + 16))
-	for _ in 0 ..< n_entries {
-		flags := rd16(src, cd_pos + 8)
-		method := rd16(src, cd_pos + 10)
-		mod_time := rd16(src, cd_pos + 12)
-		mod_date := rd16(src, cd_pos + 14)
-		crc := rd32(src, cd_pos + 16)
-		comp_sz := int(rd32(src, cd_pos + 20))
-		uncomp_sz := u64(rd32(src, cd_pos + 24))
-		nlen := int(rd16(src, cd_pos + 28))
-		elen := int(rd16(src, cd_pos + 30))
-		clen := int(rd16(src, cd_pos + 32))
-		ext_attrs := rd32(src, cd_pos + 38)
-		loff := int(rd32(src, cd_pos + 42))
-
-		name := string(src[cd_pos + 46:][:nlen])
-		cd_extra := src[cd_pos + 46 + nlen:][:elen]
-		comment := string(src[cd_pos + 46 + nlen + elen:][:clen])
-
-		lfh_flags := rd16(src, loff + 6)
-		lfh_nlen := int(rd16(src, loff + 26))
-		lfh_elen := int(rd16(src, loff + 28))
-		lfh_extra := src[loff + 30 + lfh_nlen:][:lfh_elen]
-		data_off := loff + 30 + lfh_nlen + lfh_elen
-		raw_comp := src[data_off:][:comp_sz]
-
-		res[name] = Raw_Parsed_Entry{
-			name           = name,
-			method         = method,
-			flags          = flags,
-			lfh_flags      = lfh_flags,
-			mod_time       = mod_time,
-			mod_date       = mod_date,
-			crc32          = crc,
-			ext_attrs      = ext_attrs,
-			raw_comp_bytes = raw_comp,
-			uncomp_size    = uncomp_sz,
-			lfh_extra      = lfh_extra,
-			cd_extra       = cd_extra,
-			comment        = comment,
-		}
-		cd_pos += 46 + nlen + elen + clen
-	}
-	return res
-}
-
-@(private = "file")
-inflate_raw_entry :: proc(e: Raw_Parsed_Entry, allocator := context.allocator) -> []u8 {
-	if e.method == 0 {
-		out := make([]u8, len(e.raw_comp_bytes), allocator)
-		copy(out, e.raw_comp_bytes)
-		return out
-	}
-	buf := make([dynamic]u8, allocator)
-	inp := e.raw_comp_bytes
-	zctx := compress.init_context_from_slice(&inp, output = &buf)
-	_ = deflate.decompress_raw_from_context(&zctx, expected_output_size = int(e.uncomp_size), allocator = allocator)
-	return buf[:]
 }
 
 @(test)
@@ -653,54 +345,46 @@ phase3_surgical_edit_zip_invariance_and_invalidation :: proc(t: ^testing.T) {
 	vba := []u8{0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1, 1, 2, 3, 4, 5, 6, 7, 8}
 	custom_extra := []u8{0xAA, 0xBB, 0xCC, 0xDD}
 
-	entries := [?]Zip64_Input_Entry{
-		{name = "[Content_Types].xml", data = transmute([]u8)ct, compress = true},
-		{name = "xl/workbook.xml", data = transmute([]u8)wb, compress = true},
-		{name = "xl/_rels/workbook.xml.rels", data = transmute([]u8)rels, compress = true},
-		{name = "xl/styles.xml", data = transmute([]u8)styles, compress = true, data_desc = true, mod_time = 0x5234, mod_date = 0x5A21, ext_attrs = 0x81A40000, extra_tag = 0x5455, extra_val = custom_extra, comment = "keep-style"},
-		{name = "xl/sharedStrings.xml", data = transmute([]u8)sst, compress = true},
-		{name = "xl/worksheets/sheet1.xml", data = transmute([]u8)ws1, compress = true},
-		{name = "xl/worksheets/sheet2.xml", data = transmute([]u8)ws2, compress = true},
-		{name = "xl/calcChain.xml", data = transmute([]u8)cc, compress = true},
-		{name = "xl/pivotCache/pivotCacheDefinition1.xml", data = transmute([]u8)pc_def, compress = true},
-		{name = "xl/pivotCache/pivotCacheRecords1.xml", data = transmute([]u8)pc_rec, compress = true},
-		{name = "xl/charts/chart1.xml", data = transmute([]u8)chart, compress = true},
-		{name = "xl/vbaProject.bin", data = vba, compress = false},
+	entries := [?]Zip_Entry{
+		{name = "[Content_Types].xml", data = transmute([]u8)ct, deflate_entry = true},
+		{name = "xl/workbook.xml", data = transmute([]u8)wb, deflate_entry = true},
+		{name = "xl/_rels/workbook.xml.rels", data = transmute([]u8)rels, deflate_entry = true},
+		{name = "xl/styles.xml", data = transmute([]u8)styles, deflate_entry = true, data_desc = true, mod_time = 0x5234, mod_date = 0x5A21, ext_attrs = 0x81A40000, extra_tag = 0x5455, extra_val = custom_extra, comment = "keep-style"},
+		{name = "xl/sharedStrings.xml", data = transmute([]u8)sst, deflate_entry = true},
+		{name = "xl/worksheets/sheet1.xml", data = transmute([]u8)ws1, deflate_entry = true},
+		{name = "xl/worksheets/sheet2.xml", data = transmute([]u8)ws2, deflate_entry = true},
+		{name = "xl/calcChain.xml", data = transmute([]u8)cc, deflate_entry = true},
+		{name = "xl/pivotCache/pivotCacheDefinition1.xml", data = transmute([]u8)pc_def, deflate_entry = true},
+		{name = "xl/pivotCache/pivotCacheRecords1.xml", data = transmute([]u8)pc_rec, deflate_entry = true},
+		{name = "xl/charts/chart1.xml", data = transmute([]u8)chart, deflate_entry = true},
+		{name = "xl/vbaProject.bin", data = vba, deflate_entry = false},
 	}
-	orig_zip := build_zip64(entries[:], false, "archive-note")
+	orig_zip := build_zip(entries[:], false, "archive-note")
 	defer delete(orig_zip)
-
-	doc, berr := sheet.build(orig_zip, .Xlsx)
-	testing.expect_value(t, berr, nil)
-	defer tape.destroy(&doc)
-
-	ov: edit.Overlay
-	testing.expect_value(t, edit.init(&ov, &doc), nil)
-	defer edit.destroy(&ov)
 
 	// Edit row 0: item -> "apple" (plain string), qty -> 99 (keep s="2"), note -> null (unstyled removed).
 	// Also append row 2 with item="cherry", qty=12, when="2026-03-04" (tagged local-date -> inherits s="1" from row above!).
-	root_h, rerr := edit.ensure_root(&ov)
-	testing.expect_value(t, rerr, nil)
-	_, e1 := edit.set_path(&ov, {tape.Index(0), tape.Name("item")}, {kind = .String, text = "apple"})
-	testing.expect_value(t, e1, nil)
-	_, e2 := edit.set_path(&ov, {tape.Index(0), tape.Name("qty")}, {kind = .Int, i = 99})
-	testing.expect_value(t, e2, nil)
-	_, e3 := edit.set_path(&ov, {tape.Index(0), tape.Name("note")}, {kind = .Null})
-	testing.expect_value(t, e3, nil)
+	cres, ok := testkit.run_edit(t, xlsx_ops(), orig_zip, proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		root_h, rerr := edit.ensure_root(ov)
+		testing.expect_value(t, rerr, nil)
+		_, e1 := edit.set_path(ov, {tape.Index(0), tape.Name("item")}, {kind = .String, text = "apple"})
+		testing.expect_value(t, e1, nil)
+		_, e2 := edit.set_path(ov, {tape.Index(0), tape.Name("qty")}, {kind = .Int, i = 99})
+		testing.expect_value(t, e2, nil)
+		_, e3 := edit.set_path(ov, {tape.Index(0), tape.Name("note")}, {kind = .Null})
+		testing.expect_value(t, e3, nil)
 
-	new_row_h, nrerr := edit.insert_element(&ov, root_h, -1, {kind = .Object})
-	testing.expect_value(t, nrerr, nil)
-	_, im1 := edit.insert_member(&ov, new_row_h, -1, "item", {kind = .String, text = "cherry"})
-	testing.expect_value(t, im1, nil)
-	_, im2 := edit.insert_member(&ov, new_row_h, -1, "qty", {kind = .Int, i = 12})
-	testing.expect_value(t, im2, nil)
-	v_when, im3 := edit.insert_member(&ov, new_row_h, -1, "when", {kind = .String, text = "2026-03-04"})
-	testing.expect_value(t, im3, nil)
-	testing.expect_value(t, edit.set_fact(&ov, v_when, .Tag, {"date-local"}), nil)
-
-	cres, cerr := sheet.commit(&ov, .Xlsx)
-	testing.expect_value(t, cerr, nil)
+		new_row_h, nrerr := edit.insert_element(ov, root_h, -1, {kind = .Object})
+		testing.expect_value(t, nrerr, nil)
+		_, im1 := edit.insert_member(ov, new_row_h, -1, "item", {kind = .String, text = "cherry"})
+		testing.expect_value(t, im1, nil)
+		_, im2 := edit.insert_member(ov, new_row_h, -1, "qty", {kind = .Int, i = 12})
+		testing.expect_value(t, im2, nil)
+		v_when, im3 := edit.insert_member(ov, new_row_h, -1, "when", {kind = .String, text = "2026-03-04"})
+		testing.expect_value(t, im3, nil)
+		testing.expect_value(t, edit.set_fact(ov, v_when, .Tag, {"date-local"}), nil)
+	})
+	if !ok { return }
 	defer edit.destroy_commit_result(&cres)
 
 	// Verify ZIP raw invariance for every untouched entry!
@@ -790,27 +474,18 @@ phase3_formula_protection_and_override :: proc(t: ^testing.T) {
 	zb := build_rich_ooxml_fixture()
 	defer delete(zb)
 
-	doc, berr := sheet.build(zb, .Xlsx, {format = sheet.Sheet_Options{sheet = "Sales!B2:E4", selector = .Range}})
-	testing.expect_value(t, berr, nil)
-	defer tape.destroy(&doc)
+	ctx := Sheet_Edit_Ctx{spec = .Xlsx, opts = {format = sheet.Sheet_Options{sheet = "Sales!B2:E4", selector = .Range}}}
+	ops := sheet_ops(&ctx)
 
 	// 1. Regular formula cell E4 refuses without `overwrite_formulas`, succeeds with `overwrite_formulas = true`.
-	{
-		ov: edit.Overlay
-		testing.expect_value(t, edit.init(&ov, &doc), nil)
-		defer edit.destroy(&ov)
-		_, se := edit.set_path(&ov, {tape.Index(1), tape.Name("err")}, {kind = .Int, i = 777})
+	edit_e4 :: proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, se := edit.set_path(ov, {tape.Index(1), tape.Name("err")}, {kind = .Int, i = 777})
 		testing.expect_value(t, se, nil)
-
-		_, cerr := sheet.commit(&ov, .Xlsx)
-		ref, is_ref := cerr.(edit.Refusal)
-		testing.expect(t, is_ref && ref.kind == .Formula_Cell && ref.group == .Formula_Protected, "expected Formula_Cell refusal")
-
-		cres, cerr2 := sheet.commit(&ov, .Xlsx, {overwrite_formulas = true})
-		testing.expect_value(t, cerr2, nil)
+	}
+	testkit.expect_edit_refusal(t, ops, zb, edit_e4, .Formula_Protected, .Formula_Cell)
+	if cres, ok := testkit.run_edit(t, ops, zb, edit_e4, {overwrite_formulas = true}); ok {
 		defer edit.destroy_commit_result(&cres)
-
-		doc2, berr2 := sheet.build(cres.bytes, .Xlsx, {format = sheet.Sheet_Options{sheet = "Sales!B2:E4", selector = .Range}})
+		doc2, berr2 := sheet.build(cres.bytes, .Xlsx, ctx.opts)
 		testing.expect_value(t, berr2, nil)
 		defer tape.destroy(&doc2)
 		rr2 := tape.Reader{doc = &doc2}
@@ -822,34 +497,20 @@ phase3_formula_protection_and_override :: proc(t: ^testing.T) {
 	}
 
 	// 2. Shared-formula slave D4 refuses by default, succeeds under `overwrite_formulas = true`.
-	{
-		ov: edit.Overlay
-		testing.expect_value(t, edit.init(&ov, &doc), nil)
-		defer edit.destroy(&ov)
-		_, se := edit.set_path(&ov, {tape.Index(1), tape.Name("total")}, {kind = .Int, i = 123})
+	edit_d4 :: proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, se := edit.set_path(ov, {tape.Index(1), tape.Name("total")}, {kind = .Int, i = 123})
 		testing.expect_value(t, se, nil)
-
-		_, cerr := sheet.commit(&ov, .Xlsx)
-		ref, is_ref := cerr.(edit.Refusal)
-		testing.expect(t, is_ref && ref.kind == .Formula_Cell && ref.group == .Formula_Protected, "expected Formula_Cell refusal on slave")
-
-		cres, cerr2 := sheet.commit(&ov, .Xlsx, {overwrite_formulas = true})
-		testing.expect_value(t, cerr2, nil)
-		defer edit.destroy_commit_result(&cres)
+	}
+	testkit.expect_edit_refusal(t, ops, zb, edit_d4, .Formula_Protected, .Formula_Cell)
+	if cres, ok := testkit.run_edit(t, ops, zb, edit_d4, {overwrite_formulas = true}); ok {
+		edit.destroy_commit_result(&cres)
 	}
 
 	// 3. Shared-formula MASTER D3 is ALWAYS refused (`Format_Impossible`), even under `overwrite_formulas = true`!
-	{
-		ov: edit.Overlay
-		testing.expect_value(t, edit.init(&ov, &doc), nil)
-		defer edit.destroy(&ov)
-		_, se := edit.set_path(&ov, {tape.Index(0), tape.Name("total")}, {kind = .Int, i = 999})
+	testkit.expect_edit_refusal(t, ops, zb, proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, se := edit.set_path(ov, {tape.Index(0), tape.Name("total")}, {kind = .Int, i = 999})
 		testing.expect_value(t, se, nil)
-
-		_, cerr := sheet.commit(&ov, .Xlsx, {overwrite_formulas = true})
-		ref, is_ref := cerr.(edit.Refusal)
-		testing.expect(t, is_ref && ref.group == .Format_Impossible, "shared-formula master must always refuse Format_Impossible")
-	}
+	}, .Format_Impossible, opts = {overwrite_formulas = true})
 }
 
 @(test)
@@ -858,24 +519,6 @@ phase3_table_append_1904_dates_and_clone :: proc(t: ^testing.T) {
 
 	// 1. Excel Table (totalsRowCount=0) edit & append expands `ref` on `<table>` and `<autoFilter>`,
 	//    plus 1904 date epoch serialization and `t="d"` ISO fallback on unstyled column.
-	ct := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-		`<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
-		`<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
-		`<Default Extension="xml" ContentType="application/xml"/>` +
-		`<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>` +
-		`<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>` +
-		`<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>` +
-		`<Override PartName="/xl/tables/table1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/>` +
-		`</Types>`
-	wb := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-		`<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
-		`<workbookPr date1904="1"/>` +
-		`<sheets><sheet name="Orders" sheetId="1" r:id="rId1"/></sheets></workbook>`
-	rels := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-		`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
-		`<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>` +
-		`<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>` +
-		`</Relationships>`
 	ws_rels := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
 		`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
 		`<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/>` +
@@ -897,16 +540,16 @@ phase3_table_append_1904_dates_and_clone :: proc(t: ^testing.T) {
 		`<tableColumns count="3"><tableColumn id="1" name="id"/><tableColumn id="2" name="ordered"/><tableColumn id="3" name="shipped"/></tableColumns>` +
 		`</table>`
 
-	entries := [?]Zip64_Input_Entry{
-		{name = "[Content_Types].xml", data = transmute([]u8)ct, compress = true},
-		{name = "xl/workbook.xml", data = transmute([]u8)wb, compress = true},
-		{name = "xl/_rels/workbook.xml.rels", data = transmute([]u8)rels, compress = true},
-		{name = "xl/worksheets/sheet1.xml", data = transmute([]u8)ws, compress = true},
-		{name = "xl/worksheets/_rels/sheet1.xml.rels", data = transmute([]u8)ws_rels, compress = true},
-		{name = "xl/styles.xml", data = transmute([]u8)styles, compress = true},
-		{name = "xl/tables/table1.xml", data = transmute([]u8)tbl, compress = true},
-	}
-	zb := build_zip64(entries[:], false)
+	zb := make_xlsx_book(
+		{{name = "Orders", xml = ws}},
+		styles_xml = styles,
+		date_1904 = true,
+		extra_ct = `<Override PartName="/xl/tables/table1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/>`,
+		extra_entries = {
+			{name = "xl/worksheets/_rels/sheet1.xml.rels", data = transmute([]u8)ws_rels, deflate_entry = true},
+			{name = "xl/tables/table1.xml", data = transmute([]u8)tbl, deflate_entry = true},
+		},
+	)
 
 	// Build, adopt `zb` onto `doc_orig`, clone_document, then destroy `doc_orig` (freeing `zb`)
 	// to prove `clone_document` deep-copies owned archives into the cloned `Doc_Ext` block!
@@ -975,20 +618,6 @@ phase3_table_append_1904_dates_and_clone :: proc(t: ^testing.T) {
 phase3_bounded_refusals_and_trailing_delete :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	ct := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-		`<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
-		`<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
-		`<Default Extension="xml" ContentType="application/xml"/>` +
-		`<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>` +
-		`<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>` +
-		`</Types>`
-	wb := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-		`<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
-		`<sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>`
-	rels := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-		`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
-		`<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>` +
-		`</Relationships>`
 	ws := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
 		`<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:B4"/><sheetData>` +
 		`<row r="1"><c r="A1" t="inlineStr"><is><t>k</t></is></c><c r="B1" t="inlineStr"><is><t>v</t></is></c></row>` +
@@ -996,60 +625,59 @@ phase3_bounded_refusals_and_trailing_delete :: proc(t: ^testing.T) {
 		`<row r="3"><c r="A3" t="inlineStr"><is><t>b</t></is></c><c r="B3"><v>2</v></c></row>` +
 		`<row r="4"><c r="A4" t="inlineStr"><is><t>c</t></is></c><c r="B4"><v>3</v></c></row>` +
 		`</sheetData></worksheet>`
-	entries := [?]Zip64_Input_Entry{
-		{name = "[Content_Types].xml", data = transmute([]u8)ct, compress = true},
-		{name = "xl/workbook.xml", data = transmute([]u8)wb, compress = true},
-		{name = "xl/_rels/workbook.xml.rels", data = transmute([]u8)rels, compress = true},
-		{name = "xl/worksheets/sheet1.xml", data = transmute([]u8)ws, compress = true},
-	}
-	zb := build_zip64(entries[:], false)
+	zb := make_minimal_xlsx(ws, name = "S1")
 	defer delete(zb)
 
-	doc, berr := sheet.build(zb, .Xlsx)
-	testing.expect_value(t, berr, nil)
-	defer tape.destroy(&doc)
+	// 1. Mid-sheet row delete (row 0) on a plain formula-free, merge-free sheet -> succeeds and compacts rows!
+	if cres, ok := testkit.run_edit(t, xlsx_ops(), zb, proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, _ := edit.ensure_root(ov)
+		testing.expect_value(t, edit.del_element(ov, rh, 0), nil)
+	}); ok {
+		defer edit.destroy_commit_result(&cres)
+		doc2, berr2 := sheet.build(cres.bytes, .Xlsx)
+		testing.expect_value(t, berr2, nil)
+		defer tape.destroy(&doc2)
+		testing.expect_value(t, tape.child_count(&doc2, tape.ROOT, doc2.nodes[tape.ROOT]), 2)
+		r2 := tape.Reader{doc = &doc2}
+		row0, _ := tape.element(r2, tape.ROOT, 0)
+		kn, _ := tape.member(r2, row0, "k")
+		kbuf: [32]u8
+		ks, _ := tape.node_text(&doc2, doc2.nodes[kn], kbuf[:])
+		testing.expect_value(t, ks, "b")
 
-	// 1. Mid-sheet row delete (row 0) -> refused (.Bad_Order).
-	{
-		ov: edit.Overlay
-		testing.expect_value(t, edit.init(&ov, &doc), nil)
-		defer edit.destroy(&ov)
-		rh, _ := edit.ensure_root(&ov)
-		testing.expect_value(t, edit.del_element(&ov, rh, 0), nil)
-		_, cerr := sheet.commit(&ov, .Xlsx)
-		ref, is_ref := cerr.(edit.Refusal)
-		testing.expect(t, is_ref && ref.kind == .Bad_Order, "mid-sheet delete must refuse")
+		ws_s := zip_entry_xml(t, cres.bytes, "xl/worksheets/sheet1.xml")
+		defer delete(ws_s)
+		testing.expect(t, strings.contains(ws_s, `ref="A1:B3"`), ws_s)
+		testing.expect(t, strings.contains(ws_s, `<row r="2">`) && !strings.contains(ws_s, `<row r="4">`), ws_s)
 	}
 
-	// 2. Adding a new column key -> refused (.Bad_Name).
-	{
-		ov: edit.Overlay
-		testing.expect_value(t, edit.init(&ov, &doc), nil)
-		defer edit.destroy(&ov)
-		_, se := edit.set_path(&ov, {tape.Index(0), tape.Name("extra_col")}, {kind = .Int, i = 9})
+	// 2. Adding a new column key on a plain headed sheet -> succeeds (writes header + cell)!
+	if cres, ok := testkit.run_edit(t, xlsx_ops(), zb, proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, se := edit.set_path(ov, {tape.Index(0), tape.Name("extra_col")}, {kind = .Int, i = 9})
 		testing.expect_value(t, se, nil)
-		_, cerr := sheet.commit(&ov, .Xlsx)
-		ref, is_ref := cerr.(edit.Refusal)
-		testing.expect(t, is_ref && ref.kind == .Bad_Name, "adding column must refuse")
+	}); ok {
+		defer edit.destroy_commit_result(&cres)
+		doc2, berr2 := sheet.build(cres.bytes, .Xlsx)
+		testing.expect_value(t, berr2, nil)
+		defer tape.destroy(&doc2)
+		r2 := tape.Reader{doc = &doc2}
+		row0, _ := tape.element(r2, tape.ROOT, 0)
+		en, ok_e := tape.member(r2, row0, "extra_col")
+		testing.expect(t, ok_e == .Found, "new column must read back")
+		nv, nok := tape.node_number(&doc2, en)
+		testing.expect(t, nok && i64(nv.bits) == 9)
 	}
 
 	// 3. Trailing row delete (row 2 -> physical row 4) -> succeeds and updates dimension to `A1:B3`!
-	{
-		ov: edit.Overlay
-		testing.expect_value(t, edit.init(&ov, &doc), nil)
-		defer edit.destroy(&ov)
-		rh, _ := edit.ensure_root(&ov)
-		testing.expect_value(t, edit.del_element(&ov, rh, 2), nil)
-		cres, cerr := sheet.commit(&ov, .Xlsx)
-		testing.expect_value(t, cerr, nil)
+	if cres, ok := testkit.run_edit(t, xlsx_ops(), zb, proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, _ := edit.ensure_root(ov)
+		testing.expect_value(t, edit.del_element(ov, rh, 2), nil)
+	}); ok {
 		defer edit.destroy_commit_result(&cres)
-
-		parsed := parse_zip_entries_raw(cres.bytes)
-		defer delete(parsed)
-		ws_xml := inflate_raw_entry(parsed["xl/worksheets/sheet1.xml"])
-		defer delete(ws_xml)
-		testing.expect(t, strings.contains(string(ws_xml), `ref="A1:B3"`), string(ws_xml))
-		testing.expect(t, !strings.contains(string(ws_xml), `r="4"`), string(ws_xml))
+		ws_s := zip_entry_xml(t, cres.bytes, "xl/worksheets/sheet1.xml")
+		defer delete(ws_s)
+		testing.expect(t, strings.contains(ws_s, `ref="A1:B3"`), ws_s)
+		testing.expect(t, !strings.contains(ws_s, `r="4"`), ws_s)
 	}
 }
 
@@ -1057,22 +685,6 @@ phase3_bounded_refusals_and_trailing_delete :: proc(t: ^testing.T) {
 phase3_all_sheets_edit_and_sheet_structure_refusals :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	ct := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-		`<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
-		`<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
-		`<Default Extension="xml" ContentType="application/xml"/>` +
-		`<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>` +
-		`<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>` +
-		`<Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>` +
-		`</Types>`
-	wb := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-		`<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
-		`<sheets><sheet name="Users" sheetId="1" r:id="rId1"/><sheet name="Orders" sheetId="2" r:id="rId2"/></sheets></workbook>`
-	rels := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-		`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
-		`<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>` +
-		`<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>` +
-		`</Relationships>`
 	ws1 := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
 		`<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:B2"/><sheetData>` +
 		`<row r="1"><c r="A1" t="inlineStr"><is><t>name</t></is></c><c r="B1" t="inlineStr"><is><t>age</t></is></c></row>` +
@@ -1083,39 +695,25 @@ phase3_all_sheets_edit_and_sheet_structure_refusals :: proc(t: ^testing.T) {
 		`<row r="1"><c r="A1" t="inlineStr"><is><t>oid</t></is></c><c r="B1" t="inlineStr"><is><t>sum</t></is></c></row>` +
 		`<row r="2"><c r="A2"><v>10</v></c><c r="B2"><v>500</v></c></row>` +
 		`</sheetData></worksheet>`
-	entries := [?]Zip64_Input_Entry{
-		{name = "[Content_Types].xml", data = transmute([]u8)ct, compress = true},
-		{name = "xl/workbook.xml", data = transmute([]u8)wb, compress = true},
-		{name = "xl/_rels/workbook.xml.rels", data = transmute([]u8)rels, compress = true},
-		{name = "xl/worksheets/sheet1.xml", data = transmute([]u8)ws1, compress = true},
-		{name = "xl/worksheets/sheet2.xml", data = transmute([]u8)ws2, compress = true},
-	}
-	zb := build_zip64(entries[:], false)
+	zb := make_xlsx_book({{name = "Users", xml = ws1}, {name = "Orders", xml = ws2}})
 	defer delete(zb)
 
-	doc, berr := sheet.build(zb, .Xlsx, {format = sheet.Sheet_Options{all_sheets = true}})
-	testing.expect_value(t, berr, nil)
-	defer tape.destroy(&doc)
+	ctx := Sheet_Edit_Ctx{spec = .Xlsx, opts = {format = sheet.Sheet_Options{all_sheets = true}}}
+	ops := sheet_ops(&ctx)
 
 	// 1. Edit Users[0].age while leaving Orders untouched -> sheet2.xml raw compressed bytes stay identical.
-	{
-		ov: edit.Overlay
-		testing.expect_value(t, edit.init(&ov, &doc), nil)
-		defer edit.destroy(&ov)
-		_, se := edit.set_path(&ov, {tape.Name("Users"), tape.Index(0), tape.Name("age")}, {kind = .Int, i = 37})
+	if cres, ok := testkit.run_edit(t, ops, zb, proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, se := edit.set_path(ov, {tape.Name("Users"), tape.Index(0), tape.Name("age")}, {kind = .Int, i = 37})
 		testing.expect_value(t, se, nil)
-
-		cres, cerr := sheet.commit(&ov, .Xlsx)
-		testing.expect_value(t, cerr, nil)
+	}); ok {
 		defer edit.destroy_commit_result(&cres)
-
 		orig_map := parse_zip_entries_raw(zb)
 		defer delete(orig_map)
 		new_map := parse_zip_entries_raw(cres.bytes)
 		defer delete(new_map)
 		testing.expect(t, bytes.equal(orig_map["xl/worksheets/sheet2.xml"].raw_comp_bytes, new_map["xl/worksheets/sheet2.xml"].raw_comp_bytes), "untouched sheet2.xml must keep identical compressed bytes")
 
-		doc2, berr2 := sheet.build(cres.bytes, .Xlsx, {format = sheet.Sheet_Options{all_sheets = true}})
+		doc2, berr2 := sheet.build(cres.bytes, .Xlsx, ctx.opts)
 		testing.expect_value(t, berr2, nil)
 		defer tape.destroy(&doc2)
 		r2 := tape.Reader{doc = &doc2}
@@ -1126,107 +724,63 @@ phase3_all_sheets_edit_and_sheet_structure_refusals :: proc(t: ^testing.T) {
 		testing.expect(t, nok && i64(nv.bits) == 37)
 	}
 
-	// 2. Adding a sheet is refused.
-	{
-		ov: edit.Overlay
-		testing.expect_value(t, edit.init(&ov, &doc), nil)
-		defer edit.destroy(&ov)
-		rh, _ := edit.ensure_root(&ov)
-		_, ie := edit.insert_member(&ov, rh, -1, "Extra", {kind = .Array})
+	// 2. Adding a worksheet succeeds and preserves existing worksheets byte-identically.
+	if cres, ok := testkit.run_edit(t, ops, zb, proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, _ := edit.ensure_root(ov)
+		arr_h, ie := edit.insert_member(ov, rh, -1, "Extra", {kind = .Array})
 		testing.expect_value(t, ie, nil)
-		_, cerr := sheet.commit(&ov, .Xlsx)
-		_, is_ref := cerr.(edit.Refusal)
-		testing.expect(t, is_ref, "adding a sheet must refuse")
+		nr, _ := edit.insert_element(ov, arr_h, -1, {kind = .Object})
+		_, _ = edit.insert_member(ov, nr, -1, "tag", {kind = .String, text = "ok"})
+	}); ok {
+		defer edit.destroy_commit_result(&cres)
+		doc2, berr2 := sheet.build(cres.bytes, .Xlsx, ctx.opts)
+		testing.expect_value(t, berr2, nil)
+		defer tape.destroy(&doc2)
+		r2 := tape.Reader{doc = &doc2}
+		ex_n, ex_p := tape.member(r2, tape.ROOT, "Extra")
+		testing.expect_value(t, ex_p, tape.Presence.Found)
+		ex0, _ := tape.element(r2, ex_n, 0)
+		tag_n, _ := tape.member(r2, ex0, "tag")
+		tbuf: [32]u8
+		ts, _ := tape.node_text(&doc2, doc2.nodes[tag_n], tbuf[:])
+		testing.expect_value(t, ts, "ok")
 	}
 
-	// 3. Deleting a sheet is refused.
-	{
-		ov: edit.Overlay
-		testing.expect_value(t, edit.init(&ov, &doc), nil)
-		defer edit.destroy(&ov)
-		rh, _ := edit.ensure_root(&ov)
-		testing.expect_value(t, edit.del_member(&ov, rh, "Orders"), nil)
-		_, cerr := sheet.commit(&ov, .Xlsx)
-		_, is_ref := cerr.(edit.Refusal)
-		testing.expect(t, is_ref, "deleting a sheet must refuse")
+	// 3. Deleting one worksheet succeeds (leaving surviving sheet intact), while deleting ALL sheets refuses.
+	if cres, ok := testkit.run_edit(t, ops, zb, proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, _ := edit.ensure_root(ov)
+		testing.expect_value(t, edit.del_member(ov, rh, "Orders"), nil)
+	}); ok {
+		defer edit.destroy_commit_result(&cres)
+		doc2, berr2 := sheet.build(cres.bytes, .Xlsx, ctx.opts)
+		testing.expect_value(t, berr2, nil)
+		defer tape.destroy(&doc2)
+		testing.expect_value(t, tape.child_count(&doc2, tape.ROOT, doc2.nodes[tape.ROOT]), 1)
+		_, op := tape.member(tape.Reader{doc = &doc2}, tape.ROOT, "Orders")
+		testing.expect_value(t, op, tape.Presence.Missing)
 	}
-}
-
-@(private = "file")
-make_minimal_xlsx :: proc(ws: string, styles := "", sst := "", wb_extra := "", extra_entries: []Zip64_Input_Entry = nil) -> []u8 {
-	ct := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-		`<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
-		`<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
-		`<Default Extension="xml" ContentType="application/xml"/>` +
-		`<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>` +
-		`<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>` +
-		`</Types>`
-	wb := strings.concatenate({
-		`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`,
-		`<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">`,
-		`<sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets>`,
-		wb_extra,
-		`</workbook>`,
-	}, context.temp_allocator)
-	rels_sb := strings.builder_make(context.temp_allocator)
-	strings.write_string(&rels_sb, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">`)
-	strings.write_string(&rels_sb, `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>`)
-	if len(styles) > 0 {
-		strings.write_string(&rels_sb, `<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>`)
-	}
-	if len(sst) > 0 {
-		strings.write_string(&rels_sb, `<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>`)
-	}
-	strings.write_string(&rels_sb, `</Relationships>`)
-	rels := strings.to_string(rels_sb)
-
-	list := make([dynamic]Zip64_Input_Entry, context.temp_allocator)
-	append(&list, Zip64_Input_Entry{name = "[Content_Types].xml", data = transmute([]u8)ct, compress = true})
-	append(&list, Zip64_Input_Entry{name = "xl/workbook.xml", data = transmute([]u8)wb, compress = true})
-	append(&list, Zip64_Input_Entry{name = "xl/_rels/workbook.xml.rels", data = transmute([]u8)rels, compress = true})
-	append(&list, Zip64_Input_Entry{name = "xl/worksheets/sheet1.xml", data = transmute([]u8)ws, compress = true})
-	if len(styles) > 0 {
-		append(&list, Zip64_Input_Entry{name = "xl/styles.xml", data = transmute([]u8)styles, compress = true})
-	}
-	if len(sst) > 0 {
-		append(&list, Zip64_Input_Entry{name = "xl/sharedStrings.xml", data = transmute([]u8)sst, compress = true})
-	}
-	for ee in extra_entries {
-		append(&list, ee)
-	}
-	return build_zip64(list[:], false)
+	testkit.expect_edit_refusal(t, ops, zb, proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, _ := edit.ensure_root(ov)
+		testing.expect_value(t, edit.del_member(ov, rh, "Users"), nil)
+		testing.expect_value(t, edit.del_member(ov, rh, "Orders"), nil)
+	}, .Format_Impossible)
 }
 
 @(test)
 review_duplicate_non_monotonic_rows_and_array_formula_slaves :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// 1. Duplicate `<row r="2">` with formula facts must fail cleanly with Bad_Workbook (no heap overflow).
-	{
-		ws := `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>` +
-			`<row r="1"><c r="A1" t="inlineStr"><is><t>v</t></is></c></row>` +
-			`<row r="2"><c r="A2"><f>1+2</f><v>3</v></c></row>` +
-			`<row r="2"><c r="A2"><v>4</v></c></row>` +
-			`</sheetData></worksheet>`
-		zb := make_minimal_xlsx(ws)
+	// 1 & 2. Duplicate `<row r="2">` and non-monotonic `<row r="3">` followed by `<row r="2">` must fail Fault.
+	Bad_Row_Case :: struct { label, ws: string }
+	for bc in ([?]Bad_Row_Case{
+		{"duplicate row r", `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>v</t></is></c></row><row r="2"><c r="A2"><f>1+2</f><v>3</v></c></row><row r="2"><c r="A2"><v>4</v></c></row></sheetData></worksheet>`},
+		{"non-monotonic row r", `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>v</t></is></c></row><row r="3"><c r="A3"><v>3</v></c></row><row r="2"><c r="A2"><v>2</v></c></row></sheetData></worksheet>`},
+	}) {
+		zb := make_minimal_xlsx(bc.ws)
 		defer delete(zb)
 		_, berr := sheet.build(zb, .Xlsx)
 		_, is_flt := berr.(tape.Fault)
-		testing.expect(t, is_flt, "duplicate row r must fail Fault")
-	}
-
-	// 2. Non-monotonic `<row r="3">` followed by `<row r="2">` must fail Fault.
-	{
-		ws := `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>` +
-			`<row r="1"><c r="A1" t="inlineStr"><is><t>v</t></is></c></row>` +
-			`<row r="3"><c r="A3"><v>3</v></c></row>` +
-			`<row r="2"><c r="A2"><v>2</v></c></row>` +
-			`</sheetData></worksheet>`
-		zb := make_minimal_xlsx(ws)
-		defer delete(zb)
-		_, berr := sheet.build(zb, .Xlsx)
-		_, is_flt := berr.(tape.Fault)
-		testing.expect(t, is_flt, "non-monotonic row r must fail Fault")
+		testing.expectf(t, is_flt, "%s must fail Fault, got %v", bc.label, berr)
 	}
 
 	// 3. Self-closing `<sheetData/>` with hidden `<col>` ranges still finalizes hidden_col_count.
@@ -1255,29 +809,17 @@ review_duplicate_non_monotonic_rows_and_array_formula_slaves :: proc(t: ^testing
 			`</sheetData></worksheet>`
 		zb := make_minimal_xlsx(ws)
 		defer delete(zb)
-		doc, berr := sheet.build(zb, .Xlsx)
-		testing.expect_value(t, berr, nil)
-		defer tape.destroy(&doc)
-
-		ov: edit.Overlay
-		testing.expect_value(t, edit.init(&ov, &doc), nil)
-		defer edit.destroy(&ov)
-		_, se := edit.set_path(&ov, {tape.Index(1), tape.Name("y")}, {kind = .Int, i = 99})
-		testing.expect_value(t, se, nil)
-
-		_, cerr := sheet.commit(&ov, .Xlsx)
-		ref, is_ref := cerr.(edit.Refusal)
-		testing.expect(t, is_ref && ref.kind == .Invalid_Result && ref.group == .Format_Impossible, "CSE array slave cell must unconditionally refuse .Invalid_Result")
-
-		_, cerr2 := sheet.commit(&ov, .Xlsx, {overwrite_formulas = true})
-		ref2, is_ref2 := cerr2.(edit.Refusal)
-		testing.expect(t, is_ref2 && ref2.kind == .Invalid_Result && ref2.group == .Format_Impossible, "CSE array slave cell must refuse even with --overwrite-formulas")
+		edit_slave :: proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+			_, se := edit.set_path(ov, {tape.Index(1), tape.Name("y")}, {kind = .Int, i = 99})
+			testing.expect_value(t, se, nil)
+		}
+		testkit.expect_edit_refusal(t, xlsx_ops(), zb, edit_slave, .Format_Impossible, .Invalid_Result)
+		testkit.expect_edit_refusal(t, xlsx_ops(), zb, edit_slave, .Format_Impossible, .Invalid_Result, {overwrite_formulas = true})
 	}
 
 	// 5. Out-of-range `Sheet_Selector` rejected by `options_refused`.
 	{
-		ws := `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>`
-		zb := make_minimal_xlsx(ws)
+		zb := make_minimal_xlsx(`<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>`)
 		defer delete(zb)
 		_, berr := sheet.build(zb, .Xlsx, {format = sheet.Sheet_Options{selector = sheet.Sheet_Selector(99)}})
 		bo, is_bo := berr.(tape.Bad_Option)
@@ -1289,36 +831,14 @@ review_duplicate_non_monotonic_rows_and_array_formula_slaves :: proc(t: ^testing
 review_archive_ownership_and_commit_document_options :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	ct := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-		`<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
-		`<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
-		`<Default Extension="xml" ContentType="application/xml"/>` +
-		`<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>` +
-		`<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>` +
-		`<Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>` +
-		`</Types>`
-	wb := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-		`<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
-		`<sheets><sheet name="Hidden" sheetId="1" state="hidden" r:id="rId1"/><sheet name="Visible" sheetId="2" r:id="rId2"/></sheets></workbook>`
-	rels := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-		`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
-		`<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>` +
-		`<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>` +
-		`</Relationships>`
 	ws1 := `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>h</t></is></c></row><row r="2"><c r="A2"><v>1</v></c></row></sheetData></worksheet>`
 	ws2 := `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>v</t></is></c></row><row r="2"><c r="A2"><v>10</v></c></row></sheetData></worksheet>`
-	entries := [?]Zip64_Input_Entry{
-		{name = "[Content_Types].xml", data = transmute([]u8)ct, compress = true},
-		{name = "xl/workbook.xml", data = transmute([]u8)wb, compress = true},
-		{name = "xl/_rels/workbook.xml.rels", data = transmute([]u8)rels, compress = true},
-		{name = "xl/worksheets/sheet1.xml", data = transmute([]u8)ws1, compress = true},
-		{name = "xl/worksheets/sheet2.xml", data = transmute([]u8)ws2, compress = true},
-	}
-	zb := build_zip64(entries[:], false)
+	zb := make_xlsx_book({{name = "Hidden", xml = ws1, state = "hidden"}, {name = "Visible", xml = ws2}})
 	defer delete(zb)
 
 	// 1. Cloning a borrowed-archive doc keeps `.Borrowed` (no unnecessary copy).
-	doc, berr := sheet.build(zb, .Xlsx, {format = sheet.Sheet_Options{flags = {.Skip_Hidden_Sheets}}})
+	ctx := Sheet_Edit_Ctx{spec = .Xlsx, opts = {format = sheet.Sheet_Options{flags = {.Skip_Hidden_Sheets}}}}
+	doc, berr := sheet.build(zb, .Xlsx, ctx.opts)
 	testing.expect_value(t, berr, nil)
 	defer tape.destroy(&doc)
 	testing.expect_value(t, doc.ext.sheet.archive_mode, tape.Sheet_Archive_Mode.Borrowed)
@@ -1329,14 +849,11 @@ review_archive_ownership_and_commit_document_options :: proc(t: ^testing.T) {
 
 	// 2. `commit_document(own_src = false)` clears `d.ext.sheet.archive` so freeing `cres` leaves no dangling pointer,
 	//    AND round-trips `.Skip_Hidden_Sheets` so `Visible` (not `Hidden`) is rebuilt!
-	ov: edit.Overlay
-	testing.expect_value(t, edit.init(&ov, &doc), nil)
-	defer edit.destroy(&ov)
-	_, se := edit.set_path(&ov, {tape.Index(0), tape.Name("v")}, {kind = .Int, i = 77})
-	testing.expect_value(t, se, nil)
-
-	doc2, cres, cerr := sheet.commit_document(&ov, .Xlsx, {own_src = false})
-	testing.expect_value(t, cerr, nil)
+	doc2, cres, ok := testkit.run_edit_doc(t, sheet_ops(&ctx), zb, proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, se := edit.set_path(ov, {tape.Index(0), tape.Name("v")}, {kind = .Int, i = 77})
+		testing.expect_value(t, se, nil)
+	}, {own_src = false})
+	if !ok { return }
 	defer tape.destroy(&doc2)
 	testing.expect(t, len(cres.bytes) > 0, "own_src = false must return cres.bytes")
 	testing.expect_value(t, len(doc2.ext.sheet.archive), 0)
@@ -1358,6 +875,12 @@ review_append_row_collision_and_header_only_append :: proc(t: ^testing.T) {
 		`<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">` +
 		`<fonts count="1"><font/></fonts><fills count="1"><fill/></fills><borders count="1"><border/></borders>` +
 		`<cellXfs count="3"><xf numFmtId="0"/><xf numFmtId="0" applyFont="1"/><xf numFmtId="0" applyFill="1"/></cellXfs></styleSheet>`
+	append_kv :: proc(_: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, _ := edit.ensure_root(ov)
+		nr, _ := edit.insert_element(ov, rh, -1, {kind = .Object})
+		_, _ = edit.insert_member(ov, nr, -1, "k", {kind = .String, text = "b"})
+		_, _ = edit.insert_member(ov, nr, -1, "v", {kind = .Int, i = 2})
+	}
 
 	// 1. Trailing styled empty placeholder `<row r="3">` -> append merges into `<row r="3">`, preserving `s="1"`/`s="2"` with NO duplicate `<row r="3">`.
 	{
@@ -1368,34 +891,19 @@ review_append_row_collision_and_header_only_append :: proc(t: ^testing.T) {
 			`</sheetData></worksheet>`
 		zb := make_minimal_xlsx(ws, styles = styles)
 		defer delete(zb)
-		doc, berr := sheet.build(zb, .Xlsx)
-		testing.expect_value(t, berr, nil)
-		defer tape.destroy(&doc)
 
-		ov: edit.Overlay
-		testing.expect_value(t, edit.init(&ov, &doc), nil)
-		defer edit.destroy(&ov)
-		rh, _ := edit.ensure_root(&ov)
-		nr, _ := edit.insert_element(&ov, rh, -1, {kind = .Object})
-		_, _ = edit.insert_member(&ov, nr, -1, "k", {kind = .String, text = "b"})
-		_, _ = edit.insert_member(&ov, nr, -1, "v", {kind = .Int, i = 2})
+		if cres, ok := testkit.run_edit(t, xlsx_ops(), zb, append_kv); ok {
+			defer edit.destroy_commit_result(&cres)
+			ws_s := zip_entry_xml(t, cres.bytes, "xl/worksheets/sheet1.xml")
+			defer delete(ws_s)
+			testing.expect_value(t, strings.count(ws_s, `<row r="3"`), 1)
+			testing.expect(t, strings.contains(ws_s, `r="A3" s="1"`), ws_s)
+			testing.expect(t, strings.contains(ws_s, `r="B3" s="2"><v>2</v>`), ws_s)
 
-		cres, cerr := sheet.commit(&ov, .Xlsx)
-		testing.expect_value(t, cerr, nil)
-		defer edit.destroy_commit_result(&cres)
-
-		parsed := parse_zip_entries_raw(cres.bytes)
-		defer delete(parsed)
-		ws_xml := inflate_raw_entry(parsed["xl/worksheets/sheet1.xml"])
-		defer delete(ws_xml)
-		ws_s := string(ws_xml)
-		testing.expect_value(t, strings.count(ws_s, `<row r="3"`), 1)
-		testing.expect(t, strings.contains(ws_s, `r="A3" s="1"`), ws_s)
-		testing.expect(t, strings.contains(ws_s, `r="B3" s="2"><v>2</v>`), ws_s)
-
-		doc2, berr2 := sheet.build(cres.bytes, .Xlsx)
-		testing.expect_value(t, berr2, nil)
-		tape.destroy(&doc2)
+			doc2, berr2 := sheet.build(cres.bytes, .Xlsx)
+			testing.expect_value(t, berr2, nil)
+			tape.destroy(&doc2)
+		}
 	}
 
 	// 2. Full-sheet append colliding with an existing uncached formula row (`<row r="3"><c r="B3"><f>1+1</f></c></row>`) must refuse!
@@ -1407,21 +915,7 @@ review_append_row_collision_and_header_only_append :: proc(t: ^testing.T) {
 			`</sheetData></worksheet>`
 		zb := make_minimal_xlsx(ws)
 		defer delete(zb)
-		doc, berr := sheet.build(zb, .Xlsx)
-		testing.expect_value(t, berr, nil)
-		defer tape.destroy(&doc)
-
-		ov: edit.Overlay
-		testing.expect_value(t, edit.init(&ov, &doc), nil)
-		defer edit.destroy(&ov)
-		rh, _ := edit.ensure_root(&ov)
-		nr, _ := edit.insert_element(&ov, rh, -1, {kind = .Object})
-		_, _ = edit.insert_member(&ov, nr, -1, "k", {kind = .String, text = "b"})
-		_, _ = edit.insert_member(&ov, nr, -1, "v", {kind = .Int, i = 2})
-
-		_, cerr := sheet.commit(&ov, .Xlsx)
-		_, is_ref := cerr.(edit.Refusal)
-		testing.expect(t, is_ref, "append onto uncached formula row must refuse")
+		testkit.expect_edit_refusal(t, xlsx_ops(), zb, append_kv, .Formula_Protected)
 	}
 
 	// 3. Header-only empty Excel Table (`nrows == 0`) supports appending the first data row and expands `ref`!
@@ -1439,39 +933,32 @@ review_append_row_collision_and_header_only_append :: proc(t: ^testing.T) {
 			`<row r="2"><c r="B2" t="inlineStr"><is><t>id</t></is></c><c r="C2" t="inlineStr"><is><t>name</t></is></c></row>` +
 			`<row r="3"><c r="E3" t="inlineStr"><is><t>side-note</t></is></c></row>` +
 			`</sheetData><tableParts count="1"><tablePart r:id="rId1"/></tableParts></worksheet>`
-		extra := [?]Zip64_Input_Entry{
-			{name = "xl/worksheets/_rels/sheet1.xml.rels", data = transmute([]u8)ws_rels, compress = true},
-			{name = "xl/tables/table1.xml", data = transmute([]u8)tbl, compress = true},
+		extra := [?]Zip_Entry{
+			{name = "xl/worksheets/_rels/sheet1.xml.rels", data = transmute([]u8)ws_rels, deflate_entry = true},
+			{name = "xl/tables/table1.xml", data = transmute([]u8)tbl, deflate_entry = true},
 		}
 		zb := make_minimal_xlsx(ws, extra_entries = extra[:])
 		defer delete(zb)
 
-		doc, berr := sheet.build(zb, .Xlsx, {format = sheet.Sheet_Options{sheet = "EmptyTbl", selector = .Table}})
-		testing.expect_value(t, berr, nil)
-		defer tape.destroy(&doc)
-
-		ov: edit.Overlay
-		testing.expect_value(t, edit.init(&ov, &doc), nil)
-		defer edit.destroy(&ov)
-		rh, _ := edit.ensure_root(&ov)
-		nr, _ := edit.insert_element(&ov, rh, -1, {kind = .Object})
-		_, _ = edit.insert_member(&ov, nr, -1, "id", {kind = .Int, i = 1})
-		_, _ = edit.insert_member(&ov, nr, -1, "name", {kind = .String, text = "first"})
-
-		cres, cerr := sheet.commit(&ov, .Xlsx)
-		testing.expect_value(t, cerr, nil)
-		defer edit.destroy_commit_result(&cres)
-
-		parsed := parse_zip_entries_raw(cres.bytes)
-		defer delete(parsed)
-		ws_xml := inflate_raw_entry(parsed["xl/worksheets/sheet1.xml"])
-		defer delete(ws_xml)
-		ws_s := string(ws_xml)
-		testing.expect_value(t, strings.count(ws_s, `<row r="3"`), 1)
-		testing.expect(t, strings.contains(ws_s, `side-note`), ws_s)
-		tbl_xml := inflate_raw_entry(parsed["xl/tables/table1.xml"])
-		defer delete(tbl_xml)
-		testing.expect(t, strings.contains(string(tbl_xml), `ref="B2:C3"`), string(tbl_xml))
+		tctx := Sheet_Edit_Ctx{spec = .Xlsx, opts = {format = sheet.Sheet_Options{sheet = "EmptyTbl", selector = .Table}}}
+		if cres, ok := testkit.run_edit(t, sheet_ops(&tctx), zb, proc(_: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+			rh, _ := edit.ensure_root(ov)
+			nr, _ := edit.insert_element(ov, rh, -1, {kind = .Object})
+			_, _ = edit.insert_member(ov, nr, -1, "id", {kind = .Int, i = 1})
+			_, _ = edit.insert_member(ov, nr, -1, "name", {kind = .String, text = "first"})
+		}); ok {
+			defer edit.destroy_commit_result(&cres)
+			parsed := parse_zip_entries_raw(cres.bytes)
+			defer delete(parsed)
+			ws_xml := inflate_raw_entry(parsed["xl/worksheets/sheet1.xml"])
+			defer delete(ws_xml)
+			ws_s := string(ws_xml)
+			testing.expect_value(t, strings.count(ws_s, `<row r="3"`), 1)
+			testing.expect(t, strings.contains(ws_s, `side-note`), ws_s)
+			tbl_xml := inflate_raw_entry(parsed["xl/tables/table1.xml"])
+			defer delete(tbl_xml)
+			testing.expect(t, strings.contains(string(tbl_xml), `ref="B2:C3"`), string(tbl_xml))
+		}
 	}
 }
 
@@ -1491,42 +978,34 @@ review_rless_rows_cells_headerless_replace_and_dup_keys :: proc(t: ^testing.T) {
 		zb := make_minimal_xlsx(ws, sst = sst)
 		defer delete(zb)
 
-		doc, berr := sheet.build(zb, .Xlsx)
-		testing.expect_value(t, berr, nil)
-		defer tape.destroy(&doc)
-
-		ov: edit.Overlay
-		testing.expect_value(t, edit.init(&ov, &doc), nil)
-		defer edit.destroy(&ov)
 		// Clear A2 (index 0, "a") -> null; set A5 (index 1, "a") -> "" (should dedupe against `<si><t/></si>` index 0!).
-		_, _ = edit.set_path(&ov, {tape.Index(0), tape.Name("a")}, {kind = .Null})
-		_, _ = edit.set_path(&ov, {tape.Index(1), tape.Name("a")}, {kind = .String, text = ""})
+		if cres, ok := testkit.run_edit(t, xlsx_ops(), zb, proc(_: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+			_, _ = edit.set_path(ov, {tape.Index(0), tape.Name("a")}, {kind = .Null})
+			_, _ = edit.set_path(ov, {tape.Index(1), tape.Name("a")}, {kind = .String, text = ""})
+		}); ok {
+			defer edit.destroy_commit_result(&cres)
+			parsed := parse_zip_entries_raw(cres.bytes)
+			defer delete(parsed)
+			ws_xml := inflate_raw_entry(parsed["xl/worksheets/sheet1.xml"])
+			defer delete(ws_xml)
+			testing.expect(t, strings.contains(string(ws_xml), `<c r="A2"/>`), string(ws_xml))
+			sst_xml := inflate_raw_entry(parsed["xl/sharedStrings.xml"])
+			defer delete(sst_xml)
+			testing.expect(t, strings.contains(string(sst_xml), `uniqueCount="1"`), string(sst_xml))
 
-		cres, cerr := sheet.commit(&ov, .Xlsx)
-		testing.expect_value(t, cerr, nil)
-		defer edit.destroy_commit_result(&cres)
-
-		parsed := parse_zip_entries_raw(cres.bytes)
-		defer delete(parsed)
-		ws_xml := inflate_raw_entry(parsed["xl/worksheets/sheet1.xml"])
-		defer delete(ws_xml)
-		testing.expect(t, strings.contains(string(ws_xml), `<c r="A2"/>`), string(ws_xml))
-		sst_xml := inflate_raw_entry(parsed["xl/sharedStrings.xml"])
-		defer delete(sst_xml)
-		testing.expect(t, strings.contains(string(sst_xml), `uniqueCount="1"`), string(sst_xml))
-
-		doc2, berr2 := sheet.build(cres.bytes, .Xlsx)
-		testing.expect_value(t, berr2, nil)
-		defer tape.destroy(&doc2)
-		r2 := tape.Reader{doc = &doc2}
-		r0, _ := tape.element(r2, tape.ROOT, 0)
-		b0, _ := tape.member(r2, r0, "b")
-		nv0, ok0 := tape.node_number(&doc2, b0)
-		testing.expect(t, ok0 && i64(nv0.bits) == 99) // B2 did NOT shift into A2!
-		r1, _ := tape.element(r2, tape.ROOT, 1)
-		a1, _ := tape.member(r2, r1, "a")
-		testing.expect_value(t, doc2.nodes[a1].kind, tape.Kind.String)
-		testing.expect_value(t, doc2.nodes[a1].n, u32(0))
+			doc2, berr2 := sheet.build(cres.bytes, .Xlsx)
+			testing.expect_value(t, berr2, nil)
+			defer tape.destroy(&doc2)
+			r2 := tape.Reader{doc = &doc2}
+			r0, _ := tape.element(r2, tape.ROOT, 0)
+			b0, _ := tape.member(r2, r0, "b")
+			nv0, ok0 := tape.node_number(&doc2, b0)
+			testing.expect(t, ok0 && i64(nv0.bits) == 99) // B2 did NOT shift into A2!
+			r1, _ := tape.element(r2, tape.ROOT, 1)
+			a1, _ := tape.member(r2, r1, "a")
+			testing.expect_value(t, doc2.nodes[a1].kind, tape.Kind.String)
+			testing.expect_value(t, doc2.nodes[a1].n, u32(0))
+		}
 	}
 
 	// 2. Headerless row delete+append replacement at same slot (no overlapping splice) + duplicate key refusal in headed mode.
@@ -1539,33 +1018,19 @@ review_rless_rows_cells_headerless_replace_and_dup_keys :: proc(t: ^testing.T) {
 		defer delete(zb)
 
 		// Headerless: delete index 1 and append replacement 77 at index 1!
-		doc_nh, berr := sheet.build(zb, .Xlsx, {format = sheet.Sheet_Options{no_header = true, flags = {.Skip_Hidden_Cols}}})
-		testing.expect_value(t, berr, nil)
-		defer tape.destroy(&doc_nh)
-		ov_nh: edit.Overlay
-		testing.expect_value(t, edit.init(&ov_nh, &doc_nh), nil)
-		defer edit.destroy(&ov_nh)
-		row1_n, _ := tape.element(tape.Reader{doc = &doc_nh}, tape.ROOT, 1)
-		row1_h, _ := edit.handle_for_base(&ov_nh, row1_n)
-		testing.expect_value(t, edit.del_element(&ov_nh, row1_h, 1), nil)
-		_, _ = edit.insert_element(&ov_nh, row1_h, -1, {kind = .Int, i = 77})
-		cres, cerr := sheet.commit(&ov_nh, .Xlsx)
-		testing.expect_value(t, cerr, nil)
-		edit.destroy_commit_result(&cres)
+		nh_ctx := Sheet_Edit_Ctx{spec = .Xlsx, opts = {format = sheet.Sheet_Options{no_header = true, flags = {.Skip_Hidden_Cols}}}}
+		if cres, ok := testkit.run_edit(t, sheet_ops(&nh_ctx), zb, proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+			row1_h := sheet_row_handle(ov, doc, 1)
+			testing.expect_value(t, edit.del_element(ov, row1_h, 1), nil)
+			_, _ = edit.insert_element(ov, row1_h, -1, {kind = .Int, i = 77})
+		}); ok {
+			edit.destroy_commit_result(&cres)
+		}
 
 		// Headed: duplicate column key on existing row -> Bad_Name refusal!
-		doc_h, berr2 := sheet.build(zb, .Xlsx)
-		testing.expect_value(t, berr2, nil)
-		defer tape.destroy(&doc_h)
-		ov_h: edit.Overlay
-		testing.expect_value(t, edit.init(&ov_h, &doc_h), nil)
-		defer edit.destroy(&ov_h)
-		row0_n, _ := tape.element(tape.Reader{doc = &doc_h}, tape.ROOT, 0)
-		row0_h, _ := edit.handle_for_base(&ov_h, row0_n)
-		_, _ = edit.insert_member(&ov_h, row0_h, -1, "k", {kind = .Int, i = 1})
-		_, cerr2 := sheet.commit(&ov_h, .Xlsx)
-		ref2, is_ref2 := cerr2.(edit.Refusal)
-		testing.expect(t, is_ref2 && ref2.kind == .Bad_Name, "duplicate column in headed row must refuse Bad_Name")
+		testkit.expect_edit_refusal(t, xlsx_ops(), zb, proc(_: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+			_, _ = edit.insert_member(ov, sheet_row_handle(ov, doc, 0), -1, "k", {kind = .Int, i = 1})
+		}, .Format_Impossible, .Bad_Name)
 	}
 }
 
@@ -1580,65 +1045,38 @@ review_date_kind_matching_multi_append_calcpr_and_calcchain_case :: proc(t: ^tes
 		`<fonts count="1"><font/></fonts><fills count="1"><fill/></fills><borders count="1"><border/></borders>` +
 		`<cellXfs count="3"><xf numFmtId="0"/><xf numFmtId="14" applyNumberFormat="1"/><xf numFmtId="164" applyNumberFormat="1"/></cellXfs></styleSheet>`
 	// No formulas in sheet1, `<pivotCaches>` present, and mixed-case `xl/CalcChain.xml`!
-	ct := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-		`<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
-		`<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
-		`<Default Extension="xml" ContentType="application/xml"/>` +
-		`<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>` +
-		`<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>` +
-		`<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>` +
-		`<Override PartName="/xl/CalcChain.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml"/>` +
-		`</Types>`
-	wb := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-		`<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
-		`<sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets><pivotCaches/><extLst/></workbook>`
-	rels := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-		`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
-		`<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>` +
-		`<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>` +
-		`<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain" Target="calcChain.xml"/>` +
-		`</Relationships>`
 	ws := `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:C2"/><sheetData>` +
 		`<row r="1"><c r="A1" t="inlineStr"><is><t>d</t></is></c><c r="B1" t="inlineStr"><is><t>tm</t></is></c><c r="C1" t="inlineStr"><is><t>el</t></is></c></row>` +
 		`<row r="2"><c r="A2" s="1"><v>45658</v></c><c r="B2" s="1"><v>45658</v></c><c r="C2" s="2"><v>0.5</v></c></row>` +
 		`</sheetData></worksheet>`
 	cc := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><calcChain xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>`
-	entries := [?]Zip64_Input_Entry{
-		{name = "[Content_Types].xml", data = transmute([]u8)ct, compress = true},
-		{name = "xl/workbook.xml", data = transmute([]u8)wb, compress = true},
-		{name = "xl/_rels/workbook.xml.rels", data = transmute([]u8)rels, compress = true},
-		{name = "xl/styles.xml", data = transmute([]u8)styles, compress = true},
-		{name = "xl/worksheets/sheet1.xml", data = transmute([]u8)ws, compress = true},
-		{name = "xl/CalcChain.xml", data = transmute([]u8)cc, compress = true},
-	}
-	zb := build_zip64(entries[:], false)
+	zb := make_xlsx_book(
+		{{name = "S1", xml = ws}},
+		styles_xml = styles,
+		wb_extra = `<pivotCaches/><extLst/>`,
+		extra_ct = `<Override PartName="/xl/CalcChain.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml"/>`,
+		extra_rels = `<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain" Target="calcChain.xml"/>`,
+		extra_entries = {{name = "xl/CalcChain.xml", data = transmute([]u8)cc, deflate_entry = true}},
+	)
 	defer delete(zb)
-
-	doc, berr := sheet.build(zb, .Xlsx)
-	testing.expect_value(t, berr, nil)
-	defer tape.destroy(&doc)
-
-	ov: edit.Overlay
-	testing.expect_value(t, edit.init(&ov, &doc), nil)
-	defer edit.destroy(&ov)
-	rh, _ := edit.ensure_root(&ov)
 
 	// Append TWO rows:
 	// - col `d`: `date-local` should inherit `s="1"` on BOTH row 3 AND row 4!
 	// - col `tm`: `time-local` must NOT inherit `.Date` `s="1"` -> falls back to `t="d"`!
 	// - col `el`: `time-local` must NOT inherit `.Elapsed` `s="2"` -> falls back to `t="d"`!
-	for d_iso in ([2]string{"2026-03-04", "2026-03-05"}) {
-		nr, _ := edit.insert_element(&ov, rh, -1, {kind = .Object})
-		vd, _ := edit.insert_member(&ov, nr, -1, "d", {kind = .String, text = d_iso})
-		_ = edit.set_fact(&ov, vd, .Tag, {"date-local"})
-		vt, _ := edit.insert_member(&ov, nr, -1, "tm", {kind = .String, text = "09:30:00"})
-		_ = edit.set_fact(&ov, vt, .Tag, {"time-local"})
-		ve, _ := edit.insert_member(&ov, nr, -1, "el", {kind = .String, text = "09:30:00"})
-		_ = edit.set_fact(&ov, ve, .Tag, {"time-local"})
-	}
-
-	cres, cerr := sheet.commit(&ov, .Xlsx)
-	testing.expect_value(t, cerr, nil)
+	cres, ok := testkit.run_edit(t, xlsx_ops(), zb, proc(_: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, _ := edit.ensure_root(ov)
+		for d_iso in ([2]string{"2026-03-04", "2026-03-05"}) {
+			nr, _ := edit.insert_element(ov, rh, -1, {kind = .Object})
+			vd, _ := edit.insert_member(ov, nr, -1, "d", {kind = .String, text = d_iso})
+			_ = edit.set_fact(ov, vd, .Tag, {"date-local"})
+			vt, _ := edit.insert_member(ov, nr, -1, "tm", {kind = .String, text = "09:30:00"})
+			_ = edit.set_fact(ov, vt, .Tag, {"time-local"})
+			ve, _ := edit.insert_member(ov, nr, -1, "el", {kind = .String, text = "09:30:00"})
+			_ = edit.set_fact(ov, ve, .Tag, {"time-local"})
+		}
+	})
+	if !ok { return }
 	defer edit.destroy_commit_result(&cres)
 
 	parsed := parse_zip_entries_raw(cres.bytes)
@@ -1670,68 +1108,31 @@ review_date_kind_matching_multi_append_calcpr_and_calcchain_case :: proc(t: ^tes
 xlsx_formula_and_array_master_surgical_edit :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	ct := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-		`<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
-		`<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
-		`<Default Extension="xml" ContentType="application/xml"/>` +
-		`<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>` +
-		`<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>` +
-		`<Override PartName="/xl/calcChain.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml"/>` +
-		`</Types>`
-	wb := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-		`<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
-		`<sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>`
-	rels := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-		`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
-		`<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>` +
-		`<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain" Target="calcChain.xml"/>` +
-		`</Relationships>`
 	ws := `<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:D3"/><sheetData>` +
 		`<row r="1"><c r="A1" t="inlineStr"><is><t>a</t></is></c><c r="B1" t="inlineStr"><is><t>f</t></is></c><c r="C1" t="inlineStr"><is><t>lbl</t></is></c><c r="D1" t="inlineStr"><is><t>arr</t></is></c></row>` +
 		`<row r="2"><c r="A2"><v>10</v></c><c r="B2" t="str"><f>A2*2</f><v>stale</v></c><c r="C2" t="inlineStr"><is><t>hi</t></is></c><c r="D2"><f t="array" ref="D2:D3">A2:A3*3</f><v>30</v></c></row>` +
 		`<row r="3"><c r="A3"><v>20</v></c><c r="B3"><f>A3+1</f><v>21</v></c><c r="C3" t="inlineStr"><is><t>ok</t></is></c><c r="D3"><v>60</v></c></row>` +
 		`</sheetData></worksheet>`
 	cc := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><calcChain xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>`
-	entries := [?]Zip64_Input_Entry{
-		{name = "[Content_Types].xml", data = transmute([]u8)ct, compress = true},
-		{name = "xl/workbook.xml", data = transmute([]u8)wb, compress = true},
-		{name = "xl/_rels/workbook.xml.rels", data = transmute([]u8)rels, compress = true},
-		{name = "xl/worksheets/sheet1.xml", data = transmute([]u8)ws, compress = true},
-		{name = "xl/calcChain.xml", data = transmute([]u8)cc, compress = true},
-	}
-	zb := build_zip64(entries[:], false)
+	zb := make_xlsx_book(
+		{{name = "S1", xml = ws}},
+		extra_ct = `<Override PartName="/xl/calcChain.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml"/>`,
+		extra_rels = `<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/calcChain" Target="calcChain.xml"/>`,
+		extra_entries = {{name = "xl/calcChain.xml", data = transmute([]u8)cc, deflate_entry = true}},
+	)
 	defer delete(zb)
-
-	doc, berr := sheet.build(zb, .Xlsx)
-	testing.expect_value(t, berr, nil)
-	defer tape.destroy(&doc)
 
 	// 1. Formula-only set on B2 (allowed WITHOUT overwrite_formulas; strips stale t="str" & <v>),
 	//    value+formula set on C2 (string result uses t="str"),
 	//    and del(.@formula) on B3 (keeps cached 21 as literal).
-	{
-		ov: edit.Overlay
-		testing.expect_value(t, edit.init(&ov, &doc), nil)
-		defer edit.destroy(&ov)
-		r0_n, _ := tape.element(tape.Reader{doc = &doc}, tape.ROOT, 0)
-		b2_n, _ := tape.member(tape.Reader{doc = &doc}, r0_n, "f", .Last)
-		b2_h, _ := edit.handle_for_base(&ov, b2_n)
-		testing.expect_value(t, edit.set_fact(&ov, b2_h, .Formula, {"=A2*5"}), nil)
-
-		c2_n, _ := tape.member(tape.Reader{doc = &doc}, r0_n, "lbl", .Last)
-		c2_h, _ := edit.handle_for_base(&ov, c2_n)
-		testing.expect_value(t, edit.set(&ov, c2_h, edit.val_string("YES")), nil)
-		testing.expect_value(t, edit.set_fact(&ov, c2_h, .Formula, {`UPPER("yes")`}), nil)
-
-		r1_n, _ := tape.element(tape.Reader{doc = &doc}, tape.ROOT, 1)
-		b3_n, _ := tape.member(tape.Reader{doc = &doc}, r1_n, "f", .Last)
-		b3_h, _ := edit.handle_for_base(&ov, b3_n)
-		testing.expect_value(t, edit.del_fact(&ov, b3_h, .Formula), nil)
-
-		cres, cerr := sheet.commit(&ov, .Xlsx)
-		testing.expect_value(t, cerr, nil)
+	if cres, ok := testkit.run_edit(t, xlsx_ops(), zb, proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		testing.expect_value(t, edit.set_fact(ov, sheet_cell_handle(ov, doc, 0, "f"), .Formula, {"=A2*5"}), nil)
+		c2_h := sheet_cell_handle(ov, doc, 0, "lbl")
+		testing.expect_value(t, edit.set(ov, c2_h, edit.val_string("YES")), nil)
+		testing.expect_value(t, edit.set_fact(ov, c2_h, .Formula, {`UPPER("yes")`}), nil)
+		testing.expect_value(t, edit.del_fact(ov, sheet_cell_handle(ov, doc, 1, "f"), .Formula), nil)
+	}); ok {
 		defer edit.destroy_commit_result(&cres)
-
 		parsed := parse_zip_entries_raw(cres.bytes)
 		defer delete(parsed)
 		_, has_cc := parsed["xl/calcChain.xml"]
@@ -1763,87 +1164,36 @@ xlsx_formula_and_array_master_surgical_edit :: proc(t: ^testing.T) {
 	}
 
 	// 2. Value-only overwrite on B2 still refuses without overwrite_formulas.
-	{
-		ov: edit.Overlay
-		testing.expect_value(t, edit.init(&ov, &doc), nil)
-		defer edit.destroy(&ov)
-		r0_n, _ := tape.element(tape.Reader{doc = &doc}, tape.ROOT, 0)
-		b2_n, _ := tape.member(tape.Reader{doc = &doc}, r0_n, "f", .Last)
-		b2_h, _ := edit.handle_for_base(&ov, b2_n)
-		testing.expect_value(t, edit.set(&ov, b2_h, edit.val_int(99)), nil)
-		_, cerr := sheet.commit(&ov, .Xlsx)
-		ref, ok := cerr.(edit.Refusal)
-		testing.expect(t, ok && ref.kind == .Formula_Cell, "value-only overwrite on formula must refuse .Formula_Cell")
-	}
+	testkit.expect_edit_refusal(t, xlsx_ops(), zb, proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		testing.expect_value(t, edit.set(ov, sheet_cell_handle(ov, doc, 0, "f"), edit.val_int(99)), nil)
+	}, .Formula_Protected, .Formula_Cell)
 
-	// 3. CSE array-formula master (D2: `<f t="array" ref="D2:D3">`) unconditionally refuses even with explicit `.@formula` or `overwrite_formulas`.
-	{
-		ov: edit.Overlay
-		testing.expect_value(t, edit.init(&ov, &doc), nil)
-		defer edit.destroy(&ov)
-		r0_n, _ := tape.element(tape.Reader{doc = &doc}, tape.ROOT, 0)
-		d2_n, _ := tape.member(tape.Reader{doc = &doc}, r0_n, "arr", .Last)
-		d2_h, _ := edit.handle_for_base(&ov, d2_n)
-		testing.expect_value(t, edit.set_fact(&ov, d2_h, .Formula, {"=A2*4"}), nil)
-		_, cerr := sheet.commit(&ov, .Xlsx, {overwrite_formulas = true})
-		ref, ok := cerr.(edit.Refusal)
-		testing.expect(t, ok && ref.kind == .Invalid_Result, "CSE array master must always refuse")
-	}
-
-	// 4. CSE array-formula slave (D3 inside `ref="D2:D3"`) also unconditionally refuses value overwrite,
-	//    explicit `.@formula` edit, and row deletion even with `overwrite_formulas = true`.
-	{
-		r1_n, _ := tape.element(tape.Reader{doc = &doc}, tape.ROOT, 1)
-		d3_n, _ := tape.member(tape.Reader{doc = &doc}, r1_n, "arr", .Last)
-
-		// 4a. Value overwrite with overwrite_formulas = true.
-		ov1: edit.Overlay
-		testing.expect_value(t, edit.init(&ov1, &doc), nil)
-		defer edit.destroy(&ov1)
-		d3_h1, _ := edit.handle_for_base(&ov1, d3_n)
-		testing.expect_value(t, edit.set(&ov1, d3_h1, edit.val_int(999)), nil)
-		_, cerr1 := sheet.commit(&ov1, .Xlsx, {overwrite_formulas = true})
-		ref1, ok1 := cerr1.(edit.Refusal)
-		testing.expect(t, ok1 && ref1.kind == .Invalid_Result, "CSE array slave value overwrite must refuse .Invalid_Result")
-
-		// 4b. Explicit `.@formula` edit.
-		ov2: edit.Overlay
-		testing.expect_value(t, edit.init(&ov2, &doc), nil)
-		defer edit.destroy(&ov2)
-		d3_h2, _ := edit.handle_for_base(&ov2, d3_n)
-		testing.expect_value(t, edit.set_fact(&ov2, d3_h2, .Formula, {"=A3*9"}), nil)
-		_, cerr2 := sheet.commit(&ov2, .Xlsx, {overwrite_formulas = true})
-		ref2, ok2 := cerr2.(edit.Refusal)
-		testing.expect(t, ok2 && ref2.kind == .Invalid_Result, "CSE array slave formula edit must refuse .Invalid_Result")
-
-		// 4c. Deleting row 3 containing the CSE array slave.
-		ov3: edit.Overlay
-		testing.expect_value(t, edit.init(&ov3, &doc), nil)
-		defer edit.destroy(&ov3)
-		rh3, _ := edit.ensure_root(&ov3)
-		testing.expect_value(t, edit.del_element(&ov3, rh3, 1), nil)
-		_, cerr3 := sheet.commit(&ov3, .Xlsx, {overwrite_formulas = true})
-		ref3, ok3 := cerr3.(edit.Refusal)
-		testing.expect(t, ok3 && ref3.kind == .Invalid_Result, "deleting row containing CSE array slave must refuse .Invalid_Result")
+	// 3 & 4. CSE array-formula master (D2) and slave (D3) unconditionally refuse value overwrite,
+	//        explicit `.@formula` edit, and row deletion even with `overwrite_formulas = true`.
+	for mut in ([?]testkit.Edit_Mutate_Proc{
+		proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+			testing.expect_value(t, edit.set_fact(ov, sheet_cell_handle(ov, doc, 0, "arr"), .Formula, {"=A2*4"}), nil)
+		},
+		proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+			testing.expect_value(t, edit.set(ov, sheet_cell_handle(ov, doc, 1, "arr"), edit.val_int(999)), nil)
+		},
+		proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+			testing.expect_value(t, edit.set_fact(ov, sheet_cell_handle(ov, doc, 1, "arr"), .Formula, {"=A3*9"}), nil)
+		},
+		proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+			rh, _ := edit.ensure_root(ov)
+			testing.expect_value(t, edit.del_element(ov, rh, 1), nil)
+		},
+	}) {
+		testkit.expect_edit_refusal(t, xlsx_ops(), zb, mut, .Format_Impossible, .Invalid_Result, {overwrite_formulas = true})
 	}
 
 	// 5. No-op `del(.@formula)` on plain non-formula cells (A2 & C2) leaves worksheet XML intact and preserves `xl/calcChain.xml`.
-	{
-		ov: edit.Overlay
-		testing.expect_value(t, edit.init(&ov, &doc), nil)
-		defer edit.destroy(&ov)
-		r0_n, _ := tape.element(tape.Reader{doc = &doc}, tape.ROOT, 0)
-		a2_n, _ := tape.member(tape.Reader{doc = &doc}, r0_n, "a", .Last)
-		a2_h, _ := edit.handle_for_base(&ov, a2_n)
-		testing.expect_value(t, edit.del_fact(&ov, a2_h, .Formula), nil)
-		c2_n, _ := tape.member(tape.Reader{doc = &doc}, r0_n, "lbl", .Last)
-		c2_h, _ := edit.handle_for_base(&ov, c2_n)
-		testing.expect_value(t, edit.del_fact(&ov, c2_h, .Formula), nil)
-
-		cres, cerr := sheet.commit(&ov, .Xlsx)
-		testing.expect_value(t, cerr, nil)
+	if cres, ok := testkit.run_edit(t, xlsx_ops(), zb, proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		testing.expect_value(t, edit.del_fact(ov, sheet_cell_handle(ov, doc, 0, "a"), .Formula), nil)
+		testing.expect_value(t, edit.del_fact(ov, sheet_cell_handle(ov, doc, 0, "lbl"), .Formula), nil)
+	}); ok {
 		defer edit.destroy_commit_result(&cres)
-
 		parsed := parse_zip_entries_raw(cres.bytes)
 		defer delete(parsed)
 		_, has_cc := parsed["xl/calcChain.xml"]
@@ -1858,23 +1208,6 @@ xlsx_formula_and_array_master_surgical_edit :: proc(t: ^testing.T) {
 xlsx_comment_update_delete_vml_and_refusals :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	ct := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-		`<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
-		`<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
-		`<Default Extension="xml" ContentType="application/xml"/>` +
-		`<Default Extension="vml" ContentType="application/vnd.openxmlformats-officedocument.vmlDrawing"/>` +
-		`<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>` +
-		`<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>` +
-		`<Override PartName="/xl/comments1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml"/>` +
-		`<Override PartName="/xl/threadedComments/threadedComment1.xml" ContentType="application/vnd.ms-excel.threadedcomments+xml"/>` +
-		`</Types>`
-	wb := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-		`<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
-		`<sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>`
-	wb_rels := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
-		`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
-		`<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>` +
-		`</Relationships>`
 	ws_rels := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>` +
 		`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
 		`<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="../comments1.xml"/>` +
@@ -1901,43 +1234,30 @@ xlsx_comment_update_delete_vml_and_refusals :: proc(t: ^testing.T) {
 		`<threadedComment ref="C2" id="{1}"><text>modern thread</text></threadedComment>` +
 		`</ThreadedComments>`
 
-	make_book :: proc(vml_str: string, ct, wb, wb_rels, ws_rels, ws, comments, threaded: string) -> []u8 {
-		entries := [?]Zip64_Input_Entry{
-			{name = "[Content_Types].xml", data = transmute([]u8)ct, compress = true},
-			{name = "xl/workbook.xml", data = transmute([]u8)wb, compress = true},
-			{name = "xl/_rels/workbook.xml.rels", data = transmute([]u8)wb_rels, compress = true},
-			{name = "xl/worksheets/sheet1.xml", data = transmute([]u8)ws, compress = true},
-			{name = "xl/worksheets/_rels/sheet1.xml.rels", data = transmute([]u8)ws_rels, compress = true},
-			{name = "xl/comments1.xml", data = transmute([]u8)comments, compress = true},
-			{name = "xl/drawings/vmlDrawing1.vml", data = transmute([]u8)vml_str, compress = true},
-			{name = "xl/threadedComments/threadedComment1.xml", data = transmute([]u8)threaded, compress = true},
-		}
-		return build_zip64(entries[:], false)
+	make_book :: proc(vml_str, ws_rels, ws, comments, threaded: string) -> []u8 {
+		return make_xlsx_book(
+			{{name = "S1", xml = ws}},
+			extra_ct =
+				`<Default Extension="vml" ContentType="application/vnd.openxmlformats-officedocument.vmlDrawing"/>` +
+				`<Override PartName="/xl/comments1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml"/>` +
+				`<Override PartName="/xl/threadedComments/threadedComment1.xml" ContentType="application/vnd.ms-excel.threadedcomments+xml"/>`,
+			extra_entries = {
+				{name = "xl/worksheets/_rels/sheet1.xml.rels", data = transmute([]u8)ws_rels, deflate_entry = true},
+				{name = "xl/comments1.xml", data = transmute([]u8)comments, deflate_entry = true},
+				{name = "xl/drawings/vmlDrawing1.vml", data = transmute([]u8)vml_str, deflate_entry = true},
+				{name = "xl/threadedComments/threadedComment1.xml", data = transmute([]u8)threaded, deflate_entry = true},
+			},
+		)
 	}
 
-	zb := make_book(vml, ct, wb, wb_rels, ws_rels, ws, comments, threaded)
+	zb := make_book(vml, ws_rels, ws, comments, threaded)
 	defer delete(zb)
-	doc, berr := sheet.build(zb, .Xlsx)
-	testing.expect_value(t, berr, nil)
-	defer tape.destroy(&doc)
-
-	r0_n, _ := tape.element(tape.Reader{doc = &doc}, tape.ROOT, 0)
-	a2_n, _ := tape.member(tape.Reader{doc = &doc}, r0_n, "a", .Last)
-	b2_n, _ := tape.member(tape.Reader{doc = &doc}, r0_n, "b", .Last)
-	c2_n, _ := tape.member(tape.Reader{doc = &doc}, r0_n, "c", .Last)
 
 	// 1. Update legacy comment on A2: updates comments1.xml ONLY; VML and sheet1.xml stay byte-identical!
-	{
-		ov: edit.Overlay
-		testing.expect_value(t, edit.init(&ov, &doc), nil)
-		defer edit.destroy(&ov)
-		a2_h, _ := edit.handle_for_base(&ov, a2_n)
-		testing.expect_value(t, edit.set_fact(&ov, a2_h, .Comment, {"updated note A"}), nil)
-
-		cres, cerr := sheet.commit(&ov, .Xlsx)
-		testing.expect_value(t, cerr, nil)
+	if cres, ok := testkit.run_edit(t, xlsx_ops(), zb, proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		testing.expect_value(t, edit.set_fact(ov, sheet_cell_handle(ov, doc, 0, "a"), .Comment, {"updated note A"}), nil)
+	}); ok {
 		defer edit.destroy_commit_result(&cres)
-
 		parsed := parse_zip_entries_raw(cres.bytes)
 		defer delete(parsed)
 		c_xml := inflate_raw_entry(parsed["xl/comments1.xml"])
@@ -1952,17 +1272,10 @@ xlsx_comment_update_delete_vml_and_refusals :: proc(t: ^testing.T) {
 	}
 
 	// 2. Delete legacy comment on A2: removes `<comment ref="A2">` AND matching `<v:shape>` (Row=1, Column=0), keeping B2's comment & shape!
-	{
-		ov: edit.Overlay
-		testing.expect_value(t, edit.init(&ov, &doc), nil)
-		defer edit.destroy(&ov)
-		a2_h, _ := edit.handle_for_base(&ov, a2_n)
-		testing.expect_value(t, edit.del_fact(&ov, a2_h, .Comment), nil)
-
-		cres, cerr := sheet.commit(&ov, .Xlsx)
-		testing.expect_value(t, cerr, nil)
+	if cres, ok := testkit.run_edit(t, xlsx_ops(), zb, proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		testing.expect_value(t, edit.del_fact(ov, sheet_cell_handle(ov, doc, 0, "a"), .Comment), nil)
+	}); ok {
 		defer edit.destroy_commit_result(&cres)
-
 		parsed := parse_zip_entries_raw(cres.bytes)
 		defer delete(parsed)
 		c_xml := inflate_raw_entry(parsed["xl/comments1.xml"])
@@ -1977,50 +1290,41 @@ xlsx_comment_update_delete_vml_and_refusals :: proc(t: ^testing.T) {
 	}
 
 	// 3. Refuse threaded comment edit/delete on C2 with `.Fact_No_Place`.
-	{
-		ov: edit.Overlay
-		testing.expect_value(t, edit.init(&ov, &doc), nil)
-		defer edit.destroy(&ov)
-		c2_h, _ := edit.handle_for_base(&ov, c2_n)
-		testing.expect_value(t, edit.del_fact(&ov, c2_h, .Comment), nil)
-		_, cerr := sheet.commit(&ov, .Xlsx)
-		ref, ok := cerr.(edit.Refusal)
-		testing.expect(t, ok && ref.kind == .Fact_No_Place, "threaded comment delete must refuse .Fact_No_Place")
-	}
+	testkit.expect_edit_refusal(t, xlsx_ops(), zb, proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		testing.expect_value(t, edit.del_fact(ov, sheet_cell_handle(ov, doc, 0, "c"), .Comment), nil)
+	}, .Format_Impossible, .Fact_No_Place)
 
-	// 4. Refuse brand-new comment insert on a cell without an existing comment (on an appended row) with `.Fact_No_Place`.
-	{
-		ov: edit.Overlay
-		testing.expect_value(t, edit.init(&ov, &doc), nil)
-		defer edit.destroy(&ov)
-		rh, _ := edit.ensure_root(&ov)
-		nr, _ := edit.insert_element(&ov, rh, -1, {kind = .Object})
-		va, _ := edit.insert_member(&ov, nr, -1, "a", {kind = .Int, i = 9})
-		testing.expect_value(t, edit.set_fact(&ov, va, .Comment, {"brand new"}), nil)
-		_, cerr := sheet.commit(&ov, .Xlsx)
-		ref, ok := cerr.(edit.Refusal)
-		testing.expect(t, ok && ref.kind == .Fact_No_Place, "new XLSX comment insert must refuse .Fact_No_Place")
+	// 4. Brand-new legacy comment insert on an appended row succeeds and round-trips via `.@comment`.
+	if cres, ok := testkit.run_edit(t, xlsx_ops(), zb, proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, _ := edit.ensure_root(ov)
+		nr, _ := edit.insert_element(ov, rh, -1, {kind = .Object})
+		va, _ := edit.insert_member(ov, nr, -1, "a", {kind = .Int, i = 9})
+		testing.expect_value(t, edit.set_fact(ov, va, .Comment, {"brand new"}), nil)
+	}); ok {
+		defer edit.destroy_commit_result(&cres)
+		doc2, berr2 := sheet.build(cres.bytes, .Xlsx)
+		testing.expect_value(t, berr2, nil)
+		defer tape.destroy(&doc2)
+		r2 := tape.Reader{doc = &doc2}
+		row1, _ := tape.element(r2, tape.ROOT, 1)
+		a1, _ := tape.member(r2, row1, "a")
+		got_cf := ""
+		for f in tape.facts_of(&doc2, a1) {
+			if f.kind == .Comment {
+				got_cf = string(tape.span_bytes(&doc2, f.lo, f.n))
+			}
+		}
+		testing.expect_value(t, got_cf, "brand new")
 	}
 
 	// 5. Corrupt VML drawing refuses cleanly when deleting a legacy comment.
 	{
-		bad_zb := make_book(`<xml><v:shape><unclosed></xml>`, ct, wb, wb_rels, ws_rels, ws, comments, threaded)
+		bad_zb := make_book(`<xml><v:shape><unclosed></xml>`, ws_rels, ws, comments, threaded)
 		defer delete(bad_zb)
-		bdoc, berr2 := sheet.build(bad_zb, .Xlsx)
-		testing.expect_value(t, berr2, nil)
-		defer tape.destroy(&bdoc)
-		ov: edit.Overlay
-		testing.expect_value(t, edit.init(&ov, &bdoc), nil)
-		defer edit.destroy(&ov)
-		r0_b, _ := tape.element(tape.Reader{doc = &bdoc}, tape.ROOT, 0)
-		b2_b, _ := tape.member(tape.Reader{doc = &bdoc}, r0_b, "b", .Last)
-		b2_h, _ := edit.handle_for_base(&ov, b2_b)
-		testing.expect_value(t, edit.del_fact(&ov, b2_h, .Comment), nil)
-		_, cerr := sheet.commit(&ov, .Xlsx)
-		ref, ok := cerr.(edit.Refusal)
-		testing.expect(t, ok && ref.kind == .Invalid_Result, "corrupt VML on comment delete must refuse .Invalid_Result")
+		testkit.expect_edit_refusal(t, xlsx_ops(), bad_zb, proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+			testing.expect_value(t, edit.del_fact(ov, sheet_cell_handle(ov, doc, 0, "b"), .Comment), nil)
+		}, .Format_Impossible, .Invalid_Result)
 	}
-	_ = b2_n
 }
 
 @(test)
@@ -2075,73 +1379,59 @@ ods_surgical_edit_repeat_split_formula_comment_merges_and_odf_zip :: proc(t: ^te
 	meta_xml := `<?xml version="1.0" encoding="UTF-8"?><office:document-meta xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"/>`
 	manifest := `<?xml version="1.0" encoding="UTF-8"?><manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"/>`
 
-	entries := [?]Zip64_Input_Entry{
-		{name = "styles.xml", data = transmute([]u8)styles_xml, compress = true},
-		{name = "mimetype", data = transmute([]u8)string("application/vnd.oasis.opendocument.spreadsheet"), compress = false},
-		{name = "meta.xml", data = transmute([]u8)meta_xml, compress = true},
-		{name = "META-INF/manifest.xml", data = transmute([]u8)manifest, compress = true},
-		{name = "content.xml", data = transmute([]u8)content, compress = true},
+	entries := [?]Zip_Entry{
+		{name = "styles.xml", data = transmute([]u8)styles_xml, deflate_entry = true},
+		{name = "mimetype", data = transmute([]u8)string(ODS_MIMETYPE), deflate_entry = false},
+		{name = "meta.xml", data = transmute([]u8)meta_xml, deflate_entry = true},
+		{name = "META-INF/manifest.xml", data = transmute([]u8)manifest, deflate_entry = true},
+		{name = "content.xml", data = transmute([]u8)content, deflate_entry = true},
 	}
-	ods_in := build_zip64(entries[:], false)
+	ods_in := build_zip(entries[:], false)
 	defer delete(ods_in)
 
-	doc, berr := sheet.build(ods_in, .Ods)
-	testing.expect_value(t, berr, nil)
-	defer tape.destroy(&doc)
-
 	// Verify ODS facts populated on build: formula on row0.b, comment on row0.a, merge on row1.a!
-	r0_n, _ := tape.element(tape.Reader{doc = &doc}, tape.ROOT, 0)
-	r1_n, _ := tape.element(tape.Reader{doc = &doc}, tape.ROOT, 1)
-	a0_n, _ := tape.member(tape.Reader{doc = &doc}, r0_n, "a", .Last)
-	b0_n, _ := tape.member(tape.Reader{doc = &doc}, r0_n, "b", .Last)
-	d0_n, _ := tape.member(tape.Reader{doc = &doc}, r0_n, "d", .Last)
-	a1_n, _ := tape.member(tape.Reader{doc = &doc}, r1_n, "a", .Last)
-	b1_n, _ := tape.member(tape.Reader{doc = &doc}, r1_n, "b", .Last)
+	{
+		doc, berr := sheet.build(ods_in, .Ods)
+		testing.expect_value(t, berr, nil)
+		defer tape.destroy(&doc)
+		r := tape.Reader{doc = &doc}
+		r0_n, _ := tape.element(r, tape.ROOT, 0)
+		r1_n, _ := tape.element(r, tape.ROOT, 1)
+		a0_n, _ := tape.member(r, r0_n, "a", .Last)
+		b0_n, _ := tape.member(r, r0_n, "b", .Last)
+		a1_n, _ := tape.member(r, r1_n, "a", .Last)
 
-	saw_orig_comment, saw_orig_formula, saw_orig_merge := false, false, false
-	for f in tape.facts_of(&doc, a0_n) {
-		if f.kind == .Comment {
-			testing.expect_value(t, string(tape.fact_body(&doc, f)), "orig note")
-			saw_orig_comment = true
+		saw_orig_comment, saw_orig_formula, saw_orig_merge := false, false, false
+		for f in tape.facts_of(&doc, a0_n) {
+			if f.kind == .Comment {
+				testing.expect_value(t, string(tape.fact_body(&doc, f)), "orig note")
+				saw_orig_comment = true
+			}
 		}
-	}
-	for f in tape.facts_of(&doc, b0_n) {
-		if f.kind == .Formula {
-			testing.expect_value(t, string(tape.fact_body(&doc, f)), "=A2*2")
-			saw_orig_formula = true
+		for f in tape.facts_of(&doc, b0_n) {
+			if f.kind == .Formula {
+				testing.expect_value(t, string(tape.fact_body(&doc, f)), "=A2*2")
+				saw_orig_formula = true
+			}
 		}
-	}
-	for f in tape.facts_of(&doc, a1_n) {
-		if f.kind == .Merge {
-			testing.expect_value(t, string(tape.fact_body(&doc, f)), "A3:B3")
-			saw_orig_merge = true
+		for f in tape.facts_of(&doc, a1_n) {
+			if f.kind == .Merge {
+				testing.expect_value(t, string(tape.fact_body(&doc, f)), "A3:B3")
+				saw_orig_merge = true
+			}
 		}
+		testing.expect(t, saw_orig_comment && saw_orig_formula && saw_orig_merge, "ODS must expose comment, formula, and merge facts")
 	}
-	testing.expect(t, saw_orig_comment && saw_orig_formula && saw_orig_merge, "ODS must expose comment, formula, and merge facts")
 
 	// 1. Editing covered merged cell (row1.b) must refuse!
-	{
-		ov: edit.Overlay
-		testing.expect_value(t, edit.init(&ov, &doc), nil)
-		defer edit.destroy(&ov)
-		b1_h, _ := edit.handle_for_base(&ov, b1_n)
-		testing.expect_value(t, edit.set(&ov, b1_h, edit.val_int(999)), nil)
-		_, cerr := sheet.commit(&ov, .Ods)
-		ref, ok := cerr.(edit.Refusal)
-		testing.expect(t, ok && ref.kind == .Invalid_Result, "editing covered merged ODS cell must refuse")
-	}
+	testkit.expect_edit_refusal(t, ods_ops(), ods_in, proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		testing.expect_value(t, edit.set(ov, sheet_cell_handle(ov, doc, 1, "b"), edit.val_int(999)), nil)
+	}, .Format_Impossible, .Invalid_Result)
 
 	// 2. Value-only overwrite on formula cell (row0.b) without overwrite_formulas must refuse .Formula_Cell!
-	{
-		ov: edit.Overlay
-		testing.expect_value(t, edit.init(&ov, &doc), nil)
-		defer edit.destroy(&ov)
-		b0_h, _ := edit.handle_for_base(&ov, b0_n)
-		testing.expect_value(t, edit.set(&ov, b0_h, edit.val_int(55)), nil)
-		_, cerr := sheet.commit(&ov, .Ods)
-		ref, ok := cerr.(edit.Refusal)
-		testing.expect(t, ok && ref.kind == .Formula_Cell, "value-only overwrite on ODS formula must refuse .Formula_Cell")
-	}
+	testkit.expect_edit_refusal(t, ods_ops(), ods_in, proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		testing.expect_value(t, edit.set(ov, sheet_cell_handle(ov, doc, 0, "b"), edit.val_int(55)), nil)
+	}, .Formula_Protected, .Formula_Cell)
 
 	// 3. Full surgical commit:
 	//    - row0.a: rewrite value to string "ten" (strips calcext:value-type, preserves table:style-name="ce1") AND update comment (preserves <dc:creator>/<dc:date>)
@@ -2149,31 +1439,23 @@ ods_surgical_edit_repeat_split_formula_comment_merges_and_odf_zip :: proc(t: ^te
 	//    - row0.d (middle of repeated col span [c,d,e]): set formula-only "=A2+1" (splits repeat span into [1, edited, 1], splices xmlns:of!) + insert brand-new comment!
 	//    - row1.a (top-left merged cell): update value to "MERGED" (preserves table:number-columns-spanned="2")
 	//    - append a new row (splits trailing table:number-rows-repeated="10000" into [new row, repeated="9999"]!)
-	{
-		ov: edit.Overlay
-		testing.expect_value(t, edit.init(&ov, &doc), nil)
-		defer edit.destroy(&ov)
+	if cres, ok := testkit.run_edit(t, ods_ops(), ods_in, proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		a0_h := sheet_cell_handle(ov, doc, 0, "a")
+		testing.expect_value(t, edit.set(ov, a0_h, edit.val_string("ten")), nil)
+		testing.expect_value(t, edit.set_fact(ov, a0_h, .Comment, {"updated note"}), nil)
 
-		a0_h, _ := edit.handle_for_base(&ov, a0_n)
-		testing.expect_value(t, edit.set(&ov, a0_h, edit.val_string("ten")), nil)
-		testing.expect_value(t, edit.set_fact(&ov, a0_h, .Comment, {"updated note"}), nil)
+		testing.expect_value(t, edit.del_fact(ov, sheet_cell_handle(ov, doc, 0, "b"), .Formula), nil)
 
-		b0_h, _ := edit.handle_for_base(&ov, b0_n)
-		testing.expect_value(t, edit.del_fact(&ov, b0_h, .Formula), nil)
+		d0_h := sheet_cell_handle(ov, doc, 0, "d")
+		testing.expect_value(t, edit.set_fact(ov, d0_h, .Formula, {"=A2+1"}), nil)
+		testing.expect_value(t, edit.set_fact(ov, d0_h, .Comment, {"fresh comment"}), nil)
 
-		d0_h, _ := edit.handle_for_base(&ov, d0_n)
-		testing.expect_value(t, edit.set_fact(&ov, d0_h, .Formula, {"=A2+1"}), nil)
-		testing.expect_value(t, edit.set_fact(&ov, d0_h, .Comment, {"fresh comment"}), nil)
+		testing.expect_value(t, edit.set(ov, sheet_cell_handle(ov, doc, 1, "a"), edit.val_string("MERGED")), nil)
 
-		a1_h, _ := edit.handle_for_base(&ov, a1_n)
-		testing.expect_value(t, edit.set(&ov, a1_h, edit.val_string("MERGED")), nil)
-
-		rh, _ := edit.ensure_root(&ov)
-		nr, _ := edit.insert_element(&ov, rh, -1, {kind = .Object})
-		_, _ = edit.insert_member(&ov, nr, -1, "a", {kind = .Int, i = 42})
-
-		cres, cerr := sheet.commit(&ov, .Ods)
-		testing.expect_value(t, cerr, nil)
+		rh, _ := edit.ensure_root(ov)
+		nr, _ := edit.insert_element(ov, rh, -1, {kind = .Object})
+		_, _ = edit.insert_member(ov, nr, -1, "a", {kind = .Int, i = 42})
+	}); ok {
 		defer edit.destroy_commit_result(&cres)
 
 		// ODF 1.2 §3.3 check: first local file header MUST be `mimetype`, STORE (method 0), extra len 0!
@@ -2210,22 +1492,15 @@ ods_surgical_edit_repeat_split_formula_comment_merges_and_odf_zip :: proc(t: ^te
 		defer tape.destroy(&doc2)
 		testing.expect_value(t, tape.child_count(&doc2, tape.ROOT, doc2.nodes[tape.ROOT]), 3)
 
-		r0_2, _ := tape.element(tape.Reader{doc = &doc2}, tape.ROOT, 0)
-		d0_2, _ := tape.member(tape.Reader{doc = &doc2}, r0_2, "d", .Last)
-		ov2: edit.Overlay
-		testing.expect_value(t, edit.init(&ov2, &doc2), nil)
-		defer edit.destroy(&ov2)
-		d0_h2, _ := edit.handle_for_base(&ov2, d0_2)
-		testing.expect_value(t, edit.del_fact(&ov2, d0_h2, .Comment), nil)
-		cres2, cerr2 := sheet.commit(&ov2, .Ods)
-		testing.expect_value(t, cerr2, nil)
-		defer edit.destroy_commit_result(&cres2)
-		raw2 := parse_zip_entries_raw(cres2.bytes)
-		defer delete(raw2)
-		c_xml2 := inflate_raw_entry(raw2["content.xml"])
-		defer delete(c_xml2)
-		testing.expect(t, !strings.contains(string(c_xml2), `fresh comment`), string(c_xml2))
-		testing.expect(t, strings.contains(string(c_xml2), `table:formula="of:=A2+1"`), string(c_xml2))
+		if cres2, ok2 := testkit.run_edit(t, ods_ops(), cres.bytes, proc(t: ^testing.T, ov2: ^edit.Overlay, doc: ^tape.Document) {
+			testing.expect_value(t, edit.del_fact(ov2, sheet_cell_handle(ov2, doc, 0, "d"), .Comment), nil)
+		}); ok2 {
+			defer edit.destroy_commit_result(&cres2)
+			c_xml2 := zip_entry_xml(t, cres2.bytes, "content.xml")
+			defer delete(c_xml2)
+			testing.expect(t, !strings.contains(c_xml2, `fresh comment`), c_xml2)
+			testing.expect(t, strings.contains(c_xml2, `table:formula="of:=A2+1"`), c_xml2)
+		}
 	}
 }
 
@@ -2233,137 +1508,102 @@ ods_surgical_edit_repeat_split_formula_comment_merges_and_odf_zip :: proc(t: ^te
 ods_review_regressions :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	mimetype := "application/vnd.oasis.opendocument.spreadsheet"
-	manifest := `<?xml version="1.0" encoding="UTF-8"?><manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.2"><manifest:file-entry manifest:full-path="/" manifest:media-type="application/vnd.oasis.opendocument.spreadsheet"/><manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/></manifest:manifest>`
-
-	make_ods :: proc(cxml, mt, mf: string) -> []u8 {
-		entries := [?]Zip64_Input_Entry{
-			{name = "mimetype", data = transmute([]u8)mt, compress = false},
-			{name = "content.xml", data = transmute([]u8)cxml, compress = true},
-			{name = "META-INF/manifest.xml", data = transmute([]u8)mf, compress = true},
-		}
-		return build_zip64(entries[:], false)
-	}
-
 	// 1. ODS row deletion preceding a surviving hidden row emits `<table:table-row/>` placeholder
 	//    instead of shifting the hidden row upward; strictly trailing deletes remove the element.
 	{
-		cxml := `<?xml version="1.0" encoding="UTF-8"?>` +
-			`<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">` +
-			`<office:body><office:spreadsheet><table:table table:name="S1">` +
+		zb := make_ods_book(
+			`<table:table table:name="S1">` +
 			`<table:table-row><table:table-cell office:value-type="string"><text:p>k</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>v</text:p></table:table-cell></table:table-row>` +
 			`<table:table-row><table:table-cell office:value-type="string"><text:p>a</text:p></table:table-cell><table:table-cell office:value-type="float" office:value="1"><text:p>1</text:p></table:table-cell></table:table-row>` +
 			`<table:table-row><table:table-cell office:value-type="string"><text:p>b</text:p></table:table-cell><table:table-cell office:value-type="float" office:value="2"><text:p>2</text:p></table:table-cell></table:table-row>` +
 			`<table:table-row table:visibility="collapse"><table:table-cell office:value-type="string"><text:p>h</text:p></table:table-cell><table:table-cell office:value-type="float" office:value="99"><text:p>99</text:p></table:table-cell></table:table-row>` +
-			`</table:table></office:spreadsheet></office:body></office:document-content>`
-		zb := make_ods(cxml, mimetype, manifest)
+			`</table:table>`,
+			with_manifest = true,
+		)
 		defer delete(zb)
 
-		doc, berr := sheet.build(zb, .Ods, {format = sheet.Sheet_Options{flags = {.Skip_Hidden_Rows}}})
-		testing.expect_value(t, berr, nil)
-		defer tape.destroy(&doc)
-
-		ov: edit.Overlay
-		testing.expect_value(t, edit.init(&ov, &doc), nil)
-		defer edit.destroy(&ov)
-		rh, _ := edit.ensure_root(&ov)
+		ctx := Sheet_Edit_Ctx{spec = .Ods, opts = {format = sheet.Sheet_Options{flags = {.Skip_Hidden_Rows}}}}
 		// Delete visible row index 1 (physical row 3: "b"). Hidden row at physical row 4 ("h") must stay at row 4!
-		testing.expect_value(t, edit.del_element(&ov, rh, 1), nil)
-		cres, cerr := sheet.commit(&ov, .Ods)
-		testing.expect_value(t, cerr, nil)
-		defer edit.destroy_commit_result(&cres)
+		if cres, ok := testkit.run_edit(t, sheet_ops(&ctx), zb, proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+			rh, _ := edit.ensure_root(ov)
+			testing.expect_value(t, edit.del_element(ov, rh, 1), nil)
+		}); ok {
+			defer edit.destroy_commit_result(&cres)
+			out_s := zip_entry_xml(t, cres.bytes, "content.xml")
+			defer delete(out_s)
+			testing.expect(t, strings.contains(out_s, `<table:table-row/><table:table-row table:visibility="collapse">`), out_s)
 
-		raw := parse_zip_entries_raw(cres.bytes)
-		defer delete(raw)
-		out_xml := inflate_raw_entry(raw["content.xml"])
-		defer delete(out_xml)
-		out_s := string(out_xml)
-		testing.expect(t, strings.contains(out_s, `<table:table-row/><table:table-row table:visibility="collapse">`), out_s)
-
-		// Verify reading back all rows sees physical row 4 preserved for "h".
-		doc_all, berr_all := sheet.build(cres.bytes, .Ods, {format = sheet.Sheet_Options{no_header = true}})
-		testing.expect_value(t, berr_all, nil)
-		defer tape.destroy(&doc_all)
-		testing.expect_value(t, tape.child_count(&doc_all, tape.ROOT, doc_all.nodes[tape.ROOT]), 4)
-		r3_n, _ := tape.element(tape.Reader{doc = &doc_all}, tape.ROOT, 3)
-		c0_n, _ := tape.element(tape.Reader{doc = &doc_all}, r3_n, 0)
-		tbuf: [16]u8
-		hv, _ := tape.node_text(&doc_all, doc_all.nodes[c0_n], tbuf[:])
-		testing.expect_value(t, hv, "h")
+			// Verify reading back all rows sees physical row 4 preserved for "h".
+			doc_all, berr_all := sheet.build(cres.bytes, .Ods, {format = sheet.Sheet_Options{no_header = true}})
+			testing.expect_value(t, berr_all, nil)
+			defer tape.destroy(&doc_all)
+			testing.expect_value(t, tape.child_count(&doc_all, tape.ROOT, doc_all.nodes[tape.ROOT]), 4)
+			r3_n, _ := tape.element(tape.Reader{doc = &doc_all}, tape.ROOT, 3)
+			c0_n, _ := tape.element(tape.Reader{doc = &doc_all}, r3_n, 0)
+			tbuf: [16]u8
+			hv, _ := tape.node_text(&doc_all, doc_all.nodes[c0_n], tbuf[:])
+			testing.expect_value(t, hv, "h")
+		}
 	}
 
 	// 2. ODS attribute escaping (`\n` -> `&#10;`, `\t` -> `&#9;`) in `office:string-value` and `table:formula`,
 	//    AND appending inside `<table:table-rows>...</table:table-rows>`, AND `table:visibility="visible"` overriding hidden style.
 	{
-		cxml := `<?xml version="1.0" encoding="UTF-8"?>` +
-			`<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">` +
-			`<office:automatic-styles><style:style style:name="ro_hid" style:family="table-row"><style:table-row-properties style:display="false"/></style:style></office:automatic-styles>` +
-			`<office:body><office:spreadsheet><table:table table:name="S1"><table:table-rows>` +
+		zb := make_ods_book(
+			`<table:table table:name="S1"><table:table-rows>` +
 			`<table:table-row><table:table-cell office:value-type="string"><text:p>k</text:p></table:table-cell></table:table-row>` +
 			`<table:table-row table:visibility="visible" table:style-name="ro_hid"><table:table-cell office:value-type="string"><text:p>old</text:p></table:table-cell></table:table-row>` +
-			`</table:table-rows></table:table></office:spreadsheet></office:body></office:document-content>`
-		zb := make_ods(cxml, mimetype, manifest)
+			`</table:table-rows></table:table>`,
+			auto_styles = `<style:style style:name="ro_hid" style:family="table-row"><style:table-row-properties style:display="false"/></style:style>`,
+			with_manifest = true,
+		)
 		defer delete(zb)
 
-		doc, berr := sheet.build(zb, .Ods)
-		testing.expect_value(t, berr, nil)
-		defer tape.destroy(&doc)
+		if cres, ok := testkit.run_edit(t, ods_ops(), zb, proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+			k0_h := sheet_cell_handle(ov, doc, 0, "k")
+			testing.expect_value(t, edit.set(ov, k0_h, edit.val_string("line1\n\tline2")), nil)
+			testing.expect_value(t, edit.set_fact(ov, k0_h, .Formula, {"=A1&\n\"\t\""}), nil)
+			rh, _ := edit.ensure_root(ov)
+			nr, _ := edit.insert_element(ov, rh, -1, {kind = .Object})
+			_, _ = edit.insert_member(ov, nr, -1, "k", edit.val_string("appended"))
+		}); ok {
+			defer edit.destroy_commit_result(&cres)
+			out_s := zip_entry_xml(t, cres.bytes, "content.xml")
+			defer delete(out_s)
+			testing.expect(t, strings.contains(out_s, `office:string-value="line1&#10;&#9;line2"`), out_s)
+			testing.expect(t, strings.contains(out_s, `table:formula="of:=A1&amp;&#10;&quot;&#9;&quot;"`), out_s)
+			// Appended row MUST appear BEFORE `</table:table-rows>`, not after!
+			app_idx := strings.index(out_s, `<text:p>appended</text:p>`)
+			close_idx := strings.index(out_s, `</table:table-rows>`)
+			testing.expect(t, app_idx >= 0 && close_idx >= 0 && app_idx < close_idx, out_s)
 
-		ov: edit.Overlay
-		testing.expect_value(t, edit.init(&ov, &doc), nil)
-		defer edit.destroy(&ov)
-		r0_n, _ := tape.element(tape.Reader{doc = &doc}, tape.ROOT, 0)
-		k0_n, _ := tape.member(tape.Reader{doc = &doc}, r0_n, "k", .Last)
-		k0_h, _ := edit.handle_for_base(&ov, k0_n)
-		testing.expect_value(t, edit.set(&ov, k0_h, edit.val_string("line1\n\tline2")), nil)
-		testing.expect_value(t, edit.set_fact(&ov, k0_h, .Formula, {"=A1&\n\"\t\""}), nil)
-
-		rh, _ := edit.ensure_root(&ov)
-		nr, _ := edit.insert_element(&ov, rh, -1, {kind = .Object})
-		_, _ = edit.insert_member(&ov, nr, -1, "k", edit.val_string("appended"))
-
-		cres, cerr := sheet.commit(&ov, .Ods)
-		testing.expect_value(t, cerr, nil)
-		defer edit.destroy_commit_result(&cres)
-
-		raw := parse_zip_entries_raw(cres.bytes)
-		defer delete(raw)
-		out_xml := inflate_raw_entry(raw["content.xml"])
-		defer delete(out_xml)
-		out_s := string(out_xml)
-		testing.expect(t, strings.contains(out_s, `office:string-value="line1&#10;&#9;line2"`), out_s)
-		testing.expect(t, strings.contains(out_s, `table:formula="of:=A1&amp;&#10;&quot;&#9;&quot;"`), out_s)
-		// Appended row MUST appear BEFORE `</table:table-rows>`, not after!
-		app_idx := strings.index(out_s, `<text:p>appended</text:p>`)
-		close_idx := strings.index(out_s, `</table:table-rows>`)
-		testing.expect(t, app_idx >= 0 && close_idx >= 0 && app_idx < close_idx, out_s)
-
-		// Round-trip verifies XML 1.0 §3.3.3 attribute normalization preserves `\n` and `\t`.
-		doc2, berr2 := sheet.build(cres.bytes, .Ods)
-		testing.expect_value(t, berr2, nil)
-		defer tape.destroy(&doc2)
-		r0_2, _ := tape.element(tape.Reader{doc = &doc2}, tape.ROOT, 0)
-		k0_2, _ := tape.member(tape.Reader{doc = &doc2}, r0_2, "k", .Last)
-		found_f := false
-		for f in tape.facts_of(&doc2, k0_2) {
-			if f.kind == .Formula {
-				testing.expect_value(t, string(tape.fact_body(&doc2, f)), "=A1&\n\"\t\"")
-				found_f = true
+			// Round-trip verifies XML 1.0 §3.3.3 attribute normalization preserves `\n` and `\t`.
+			doc2, berr2 := sheet.build(cres.bytes, .Ods)
+			testing.expect_value(t, berr2, nil)
+			defer tape.destroy(&doc2)
+			r0_2, _ := tape.element(tape.Reader{doc = &doc2}, tape.ROOT, 0)
+			k0_2, _ := tape.member(tape.Reader{doc = &doc2}, r0_2, "k", .Last)
+			found_f := false
+			for f in tape.facts_of(&doc2, k0_2) {
+				if f.kind == .Formula {
+					testing.expect_value(t, string(tape.fact_body(&doc2, f)), "=A1&\n\"\t\"")
+					found_f = true
+				}
 			}
+			testing.expect(t, found_f, "formula with \\n and \\t must round-trip via &#10; / &#9;")
 		}
-		testing.expect(t, found_f, "formula with \\n and \\t must round-trip via &#10; / &#9;")
 	}
 
 	// 3. ODS u64 wraparound & merge mem_limit guard in `ods_flush_row`.
 	{
 		// Huge `number-columns-repeated`, `number-rows-spanned`, `number-columns-spanned` (max u64).
-		cxml := `<?xml version="1.0" encoding="UTF-8"?>` +
-			`<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">` +
-			`<office:body><office:spreadsheet><table:table table:name="S1">` +
-			`<table:table-row><table:table-cell office:value-type="string"><text:p>a</text:p></table:table-cell>` +
+		zb := make_ods_book(
+			`<table:table table:name="S1"><table:table-row>` +
+			`<table:table-cell office:value-type="string"><text:p>a</text:p></table:table-cell>` +
 			`<table:table-cell table:number-columns-repeated="18446744073709551615" table:number-rows-spanned="18446744073709551615" table:number-columns-spanned="18446744073709551615" table:formula="of:=1+1" office:value-type="float" office:value="2"><text:p>2</text:p></table:table-cell>` +
-			`</table:table-row></table:table></office:spreadsheet></office:body></office:document-content>`
-		zb := make_ods(cxml, mimetype, manifest)
+			`</table:table-row></table:table>`,
+			with_manifest = true,
+		)
 		defer delete(zb)
 
 		// Tight memory budget must cleanly return `tape.Exceeded{kind = .Memory}` without u64 wraparound or OOM.
@@ -2378,73 +1618,66 @@ ods_review_regressions :: proc(t: ^testing.T) {
 	// 4. ODS delete + append reusing the same physical `row_num` before a trailing surviving/hidden row
 	//    must NOT emit a duplicate placeholder row or shift the trailing surviving/hidden row downward.
 	when ODIN_TEST {
-		// 4a. Trailing hidden row at physical row 4, deleting & appending at physical row 3.
-		cxml := `<?xml version="1.0" encoding="UTF-8"?>` +
-			`<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">` +
-			`<office:body><office:spreadsheet><table:table table:name="S1">` +
-			`<table:table-row><table:table-cell office:value-type="string"><text:p>k</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>v</text:p></table:table-cell></table:table-row>` +
-			`<table:table-row><table:table-cell office:value-type="string"><text:p>a</text:p></table:table-cell><table:table-cell office:value-type="float" office:value="1"><text:p>1</text:p></table:table-cell></table:table-row>` +
-			`<table:table-row><table:table-cell office:value-type="string"><text:p>b</text:p></table:table-cell><table:table-cell office:value-type="float" office:value="2"><text:p>2</text:p></table:table-cell></table:table-row>` +
-			`<table:table-row table:visibility="collapse"><table:table-cell office:value-type="string"><text:p>h</text:p></table:table-cell><table:table-cell office:value-type="float" office:value="99"><text:p>99</text:p></table:table-cell></table:table-row>` +
-			`</table:table></office:spreadsheet></office:body></office:document-content>`
+		Reuse_Case :: struct {
+			cxml:       string,
+			new_k:      string,
+			new_v:      i64,
+			want_r2_k:  string,
+			want_r3_k:  string,
+		}
+		cases := [?]Reuse_Case{
+			{
+				// 4a. Trailing hidden row at physical row 4, deleting & appending at physical row 3.
+				cxml = `<?xml version="1.0" encoding="UTF-8"?>` +
+					`<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">` +
+					`<office:body><office:spreadsheet><table:table table:name="S1">` +
+					`<table:table-row><table:table-cell office:value-type="string"><text:p>k</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>v</text:p></table:table-cell></table:table-row>` +
+					`<table:table-row><table:table-cell office:value-type="string"><text:p>a</text:p></table:table-cell><table:table-cell office:value-type="float" office:value="1"><text:p>1</text:p></table:table-cell></table:table-row>` +
+					`<table:table-row><table:table-cell office:value-type="string"><text:p>b</text:p></table:table-cell><table:table-cell office:value-type="float" office:value="2"><text:p>2</text:p></table:table-cell></table:table-row>` +
+					`<table:table-row table:visibility="collapse"><table:table-cell office:value-type="string"><text:p>h</text:p></table:table-cell><table:table-cell office:value-type="float" office:value="99"><text:p>99</text:p></table:table-cell></table:table-row>` +
+					`</table:table></office:spreadsheet></office:body></office:document-content>`,
+				new_k = "new_b", new_v = 22, want_r2_k = "new_b", want_r3_k = "h",
+			},
+			{
+				// 4b. Repeated-row span (physical rows 3..4) where row 3 is deleted & appended while row 4 survives.
+				cxml = `<?xml version="1.0" encoding="UTF-8"?>` +
+					`<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">` +
+					`<office:body><office:spreadsheet><table:table table:name="S1">` +
+					`<table:table-row><table:table-cell office:value-type="string"><text:p>k</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>v</text:p></table:table-cell></table:table-row>` +
+					`<table:table-row><table:table-cell office:value-type="string"><text:p>a</text:p></table:table-cell><table:table-cell office:value-type="float" office:value="1"><text:p>1</text:p></table:table-cell></table:table-row>` +
+					`<table:table-row table:number-rows-repeated="2"><table:table-cell office:value-type="string"><text:p>rep</text:p></table:table-cell><table:table-cell office:value-type="float" office:value="5"><text:p>5</text:p></table:table-cell></table:table-row>` +
+					`</table:table></office:spreadsheet></office:body></office:document-content>`,
+				new_k = "reused", new_v = 77, want_r2_k = "reused", want_r3_k = "rep",
+			},
+		}
+		for rc in cases {
+			patched, perr := sheet.test_ods_patch_delete_and_append_same_row(transmute([]u8)rc.cxml, 3, rc.new_k, rc.new_v)
+			testing.expect_value(t, perr, nil)
+			defer delete(patched)
 
-		patched, perr := sheet.test_ods_patch_delete_and_append_same_row(transmute([]u8)cxml, 3, "new_b", 22)
-		testing.expect_value(t, perr, nil)
-		defer delete(patched)
-
-		zb_direct := make_ods(string(patched), mimetype, manifest)
-		defer delete(zb_direct)
-		doc_direct, berr_direct := sheet.build(zb_direct, .Ods, {format = sheet.Sheet_Options{no_header = true}})
-		testing.expect_value(t, berr_direct, nil)
-		defer tape.destroy(&doc_direct)
-		// Must still have exactly 4 rows: row 1 (header), row 2 ("a"), row 3 ("new_b"), row 4 ("h" hidden).
-		testing.expect_value(t, tape.child_count(&doc_direct, tape.ROOT, doc_direct.nodes[tape.ROOT]), 4)
-		r2_n, _ := tape.element(tape.Reader{doc = &doc_direct}, tape.ROOT, 2)
-		r2_c0, _ := tape.element(tape.Reader{doc = &doc_direct}, r2_n, 0)
-		r3_n, _ := tape.element(tape.Reader{doc = &doc_direct}, tape.ROOT, 3)
-		r3_c0, _ := tape.element(tape.Reader{doc = &doc_direct}, r3_n, 0)
-		tbuf: [16]u8
-		v2, _ := tape.node_text(&doc_direct, doc_direct.nodes[r2_c0], tbuf[:])
-		testing.expect_value(t, v2, "new_b")
-		v3, _ := tape.node_text(&doc_direct, doc_direct.nodes[r3_c0], tbuf[:])
-		testing.expect_value(t, v3, "h")
-
-		// 4b. Repeated-row span (physical rows 3..4) where row 3 is deleted & appended while row 4 survives.
-		cxml_rep := `<?xml version="1.0" encoding="UTF-8"?>` +
-			`<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">` +
-			`<office:body><office:spreadsheet><table:table table:name="S1">` +
-			`<table:table-row><table:table-cell office:value-type="string"><text:p>k</text:p></table:table-cell><table:table-cell office:value-type="string"><text:p>v</text:p></table:table-cell></table:table-row>` +
-			`<table:table-row><table:table-cell office:value-type="string"><text:p>a</text:p></table:table-cell><table:table-cell office:value-type="float" office:value="1"><text:p>1</text:p></table:table-cell></table:table-row>` +
-			`<table:table-row table:number-rows-repeated="2"><table:table-cell office:value-type="string"><text:p>rep</text:p></table:table-cell><table:table-cell office:value-type="float" office:value="5"><text:p>5</text:p></table:table-cell></table:table-row>` +
-			`</table:table></office:spreadsheet></office:body></office:document-content>`
-
-		patched_rep, perr_rep := sheet.test_ods_patch_delete_and_append_same_row(transmute([]u8)cxml_rep, 3, "reused", 77)
-		testing.expect_value(t, perr_rep, nil)
-		defer delete(patched_rep)
-
-		zb_rep := make_ods(string(patched_rep), mimetype, manifest)
-		defer delete(zb_rep)
-		doc_rep, berr_rep := sheet.build(zb_rep, .Ods, {format = sheet.Sheet_Options{no_header = true}})
-		testing.expect_value(t, berr_rep, nil)
-		defer tape.destroy(&doc_rep)
-		testing.expect_value(t, tape.child_count(&doc_rep, tape.ROOT, doc_rep.nodes[tape.ROOT]), 4)
-		e2_n, _ := tape.element(tape.Reader{doc = &doc_rep}, tape.ROOT, 2)
-		e2_c0, _ := tape.element(tape.Reader{doc = &doc_rep}, e2_n, 0)
-		e3_n, _ := tape.element(tape.Reader{doc = &doc_rep}, tape.ROOT, 3)
-		e3_c0, _ := tape.element(tape.Reader{doc = &doc_rep}, e3_n, 0)
-		ev2, _ := tape.node_text(&doc_rep, doc_rep.nodes[e2_c0], tbuf[:])
-		testing.expect_value(t, ev2, "reused")
-		ev3, _ := tape.node_text(&doc_rep, doc_rep.nodes[e3_c0], tbuf[:])
-		testing.expect_value(t, ev3, "rep")
+			zb_p := make_ods_raw(patched, with_manifest = true)
+			defer delete(zb_p)
+			doc_p, berr_p := sheet.build(zb_p, .Ods, {format = sheet.Sheet_Options{no_header = true}})
+			testing.expect_value(t, berr_p, nil)
+			defer tape.destroy(&doc_p)
+			testing.expect_value(t, tape.child_count(&doc_p, tape.ROOT, doc_p.nodes[tape.ROOT]), 4)
+			r2_n, _ := tape.element(tape.Reader{doc = &doc_p}, tape.ROOT, 2)
+			r2_c0, _ := tape.element(tape.Reader{doc = &doc_p}, r2_n, 0)
+			r3_n, _ := tape.element(tape.Reader{doc = &doc_p}, tape.ROOT, 3)
+			r3_c0, _ := tape.element(tape.Reader{doc = &doc_p}, r3_n, 0)
+			tbuf: [16]u8
+			v2, _ := tape.node_text(&doc_p, doc_p.nodes[r2_c0], tbuf[:])
+			testing.expect_value(t, v2, rc.want_r2_k)
+			v3, _ := tape.node_text(&doc_p, doc_p.nodes[r3_c0], tbuf[:])
+			testing.expect_value(t, v3, rc.want_r3_k)
+		}
 	}
 
 	// 5. Wide sheet (> 16 columns) exercises `col_map` O(1) header lookup in `plan_sheet_edits`.
 	{
 		sb := strings.builder_make()
 		defer strings.builder_destroy(&sb)
-		strings.write_string(&sb, `<?xml version="1.0" encoding="UTF-8"?>` +
-			`<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">` +
-			`<office:body><office:spreadsheet><table:table table:name="Wide"><table:table-row>`)
+		strings.write_string(&sb, `<table:table table:name="Wide"><table:table-row>`)
 		for ci in 0 ..< 20 {
 			strings.write_string(&sb, `<table:table-cell office:value-type="string"><text:p>c`)
 			strings.write_int(&sb, ci)
@@ -2458,33 +1691,26 @@ ods_review_regressions :: proc(t: ^testing.T) {
 			strings.write_int(&sb, ci)
 			strings.write_string(&sb, `</text:p></table:table-cell>`)
 		}
-		strings.write_string(&sb, `</table:table-row></table:table></office:spreadsheet></office:body></office:document-content>`)
-		zb := make_ods(strings.to_string(sb), mimetype, manifest)
+		strings.write_string(&sb, `</table:table-row></table:table>`)
+		zb := make_ods_book(strings.to_string(sb), with_manifest = true)
 		defer delete(zb)
 
-		doc, berr := sheet.build(zb, .Ods)
-		testing.expect_value(t, berr, nil)
-		defer tape.destroy(&doc)
-
-		ov: edit.Overlay
-		testing.expect_value(t, edit.init(&ov, &doc), nil)
-		defer edit.destroy(&ov)
-		rh, _ := edit.ensure_root(&ov)
-		nr, _ := edit.insert_element(&ov, rh, -1, {kind = .Object})
-		_, _ = edit.insert_member(&ov, nr, -1, "c0", edit.val_int(100))
-		_, _ = edit.insert_member(&ov, nr, -1, "c19", edit.val_int(999))
-		cres, cerr := sheet.commit(&ov, .Ods)
-		testing.expect_value(t, cerr, nil)
-		defer edit.destroy_commit_result(&cres)
-
-		doc2, berr2 := sheet.build(cres.bytes, .Ods)
-		testing.expect_value(t, berr2, nil)
-		defer tape.destroy(&doc2)
-		testing.expect_value(t, tape.child_count(&doc2, tape.ROOT, doc2.nodes[tape.ROOT]), 2)
-		r1_n, _ := tape.element(tape.Reader{doc = &doc2}, tape.ROOT, 1)
-		c19_n, p19 := tape.member(tape.Reader{doc = &doc2}, r1_n, "c19", .Last)
-		testing.expect_value(t, p19, tape.Presence.Found)
-		num19, _, _, exact19 := tape.number_exact(&doc2, c19_n)
-		testing.expect(t, exact19 && num19 == 999)
+		if cres, ok := testkit.run_edit(t, ods_ops(), zb, proc(_: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+			rh, _ := edit.ensure_root(ov)
+			nr, _ := edit.insert_element(ov, rh, -1, {kind = .Object})
+			_, _ = edit.insert_member(ov, nr, -1, "c0", edit.val_int(100))
+			_, _ = edit.insert_member(ov, nr, -1, "c19", edit.val_int(999))
+		}); ok {
+			defer edit.destroy_commit_result(&cres)
+			doc2, berr2 := sheet.build(cres.bytes, .Ods)
+			testing.expect_value(t, berr2, nil)
+			defer tape.destroy(&doc2)
+			testing.expect_value(t, tape.child_count(&doc2, tape.ROOT, doc2.nodes[tape.ROOT]), 2)
+			r1_n, _ := tape.element(tape.Reader{doc = &doc2}, tape.ROOT, 1)
+			c19_n, p19 := tape.member(tape.Reader{doc = &doc2}, r1_n, "c19", .Last)
+			testing.expect_value(t, p19, tape.Presence.Found)
+			num19, _, _, exact19 := tape.number_exact(&doc2, c19_n)
+			testing.expect(t, exact19 && num19 == 999)
+		}
 	}
 }

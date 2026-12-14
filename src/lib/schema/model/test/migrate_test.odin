@@ -35,11 +35,6 @@ copy_item :: proc(src: ^Versioned_Item, dst: ^Versioned_Item, allocator: runtime
 	return nil
 }
 
-@(private = "file")
-failing_allocator_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
-	return nil, .Out_Of_Memory
-}
-
 @(test)
 migrate_version_read_follows_dups_policy :: proc(t: ^testing.T) {
 	util.deadline(t)
@@ -103,7 +98,8 @@ migrate_plan_init_does_not_keep_caller_strings_on_alloc_failure :: proc(t: ^test
 	field := strings.clone("custom_version")
 	defer delete(field)
 	plan: model.Migration_Plan
-	model.migration_plan_init(&plan, 2, field, allocator = runtime.Allocator{procedure = failing_allocator_proc})
+	f := util.Failing{backing = context.allocator, fail_at = 0, sticky = true}
+	model.migration_plan_init(&plan, 2, field, allocator = util.failing_allocator(&f))
 	defer model.destroy(&plan)
 	testing.expect(t, raw_data(plan.version_field) != raw_data(field), "the plan kept the caller's string")
 }

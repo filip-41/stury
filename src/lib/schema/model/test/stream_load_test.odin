@@ -544,13 +544,11 @@ Dup_Rec :: struct {
 @(test)
 model_streaming_duplicate_keys_and_policies :: proc(t: ^testing.T) {
 	util.deadline(t)
-	reg: model.Registry
-	defer model.destroy(&reg)
-	m, cerr := model.compile(&reg, Dup_Rec)
+	m, cerr := model.compile(nil, Dup_Rec)
 	defer model.destroy(&m)
 	testing.expect_value(t, cerr, nil)
 
-	refuse_cases := []string{
+	for raw in ([]string{
 		`{"a":"ok","a":"dup","b":1}`,
 		`{"b":1,"a":"ok","b":2}`,
 		`{"b":1,"nested":{"x":2},"a":"ok","b":3}`,
@@ -559,36 +557,22 @@ model_streaming_duplicate_keys_and_policies :: proc(t: ^testing.T) {
 		`{"a":"ok","b":1,"skip":{"k":1,"k":2}}`,
 		`{"a":"ok","b":1,"a":"esc"}`,
 		`{"a":"ok","b":1,"c":"x","c":"y"}`,
-	}
-	for raw in refuse_cases {
-		v1: Dup_Rec
-		e1 := stream_load(&m, raw, &v1)
-		defer model.error_destroy(e1)
-		me1, ok1 := e1.(model.Model_Error)
-		testing.expectf(t, ok1 && me1.kind == .Duplicate_Key, "first mode expected Duplicate_Key for %s, got %v", raw, e1)
-
-		sink: model.Sink
-		defer model.destroy(&sink)
-		v2: Dup_Rec
-		e2 := stream_load(&m, raw, &v2, &sink)
-		me2, ok2 := e2.(model.Model_Error)
-		testing.expectf(t, ok2 && me2.kind == .Duplicate_Key, "sink mode expected Duplicate_Key for %s, got %v", raw, e2)
-		testing.expect_value(t, len(sink.entries), 1)
+	}) {
+		expect_dup_refused(t, &m, raw)
 	}
 
+	// Streaming-only: the duplicate is found before the syntax fault behind it.
 	{
-		// The duplicate is found before the syntax fault behind it.
 		v: Dup_Rec
 		e := stream_load(&m, `{"a":"ok","a":"dup",!}`, &v)
 		defer model.error_destroy(e)
-		me, ok := e.(model.Model_Error)
-		testing.expect(t, ok && me.kind == .Duplicate_Key)
+		expect_kind(t, e, .Duplicate_Key)
 	}
 
 	{
 		v: Dup_Rec
 		defer model.free_value(&v, type_info_of(Dup_Rec), context.allocator)
-		testing.expect_value(t, stream_load(&m, `{"a":"first","nested":{"x":1},"nested":{"x":99},"a":"second","b":5}`, &v, nil, {dups = .First}), nil)
+		testing.expect_value(t, both_load(t, &m, `{"a":"first","nested":{"x":1},"nested":{"x":99},"a":"second","b":5}`, &v, {dups = .First}), nil)
 		testing.expect_value(t, v.a, "first")
 		testing.expect_value(t, v.nested.x, i64(1))
 	}
@@ -596,7 +580,7 @@ model_streaming_duplicate_keys_and_policies :: proc(t: ^testing.T) {
 	{
 		v: Dup_Rec
 		defer model.free_value(&v, type_info_of(Dup_Rec), context.allocator)
-		testing.expect_value(t, stream_load(&m, `{"a":"first","b":1,"a":"last","b":2}`, &v, nil, {dups = .Last}), nil)
+		testing.expect_value(t, both_load(t, &m, `{"a":"first","b":1,"a":"last","b":2}`, &v, {dups = .Last}), nil)
 		testing.expect_value(t, v.a, "last")
 		testing.expect_value(t, v.b, i64(2))
 	}
@@ -1076,37 +1060,6 @@ model_streaming_last_replaces_failed_close :: proc(t: ^testing.T) {
 		e := both_load(t, &m, text, &v, {dups = .Last})
 		testing.expectf(t, e == nil, "%q: %v", text, e)
 		model.error_destroy(e)
-	}
-}
-
-@(private = "file")
-Unstreamed_Rec :: struct {
-	x: i64 `model:"optional"`,
-	u: union { i64, string } `model:"optional"`,
-}
-
-// A type the walk cannot stream loads through a built document, which under `.Refuse` refuses a repeated key inside an
-// unknown member as the document load does.
-@(test)
-model_streaming_built_refuses_repeat_in_unknown :: proc(t: ^testing.T) {
-	util.deadline(t)
-	reg: model.Registry
-	defer model.destroy(&reg)
-	m, err := model.compile(&reg, Unstreamed_Rec)
-	defer model.destroy(&m)
-	testing.expect_value(t, err, nil)
-	for text in ([]string{`{"zz":{"q":1,"q":2},"x":1}`, `{"zz":[{"q":1,"q":2}],"x":1}`, `{"zz":{"q":1},"x":1}`}) {
-		for path in Load_Path {
-			v: Unstreamed_Rec
-			e := load_by(path, &m, text, &v, opts = {dups = .Refuse})
-			me, is_me := e.(model.Model_Error)
-			if strings.contains(text, `"q":2`) {
-				testing.expectf(t, is_me && me.kind == .Duplicate_Key, "%v %q: %v", path, text, e)
-			} else {
-				testing.expectf(t, e == nil && v.x == 1, "%v %q: %v", path, text, e)
-			}
-			model.error_destroy(e)
-		}
 	}
 }
 

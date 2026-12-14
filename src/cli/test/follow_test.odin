@@ -137,12 +137,31 @@ truncate_bytes :: proc(path: string, data: []u8) -> bool {
 }
 
 @(private = "file")
+Follow_Step_Kind :: enum {
+	Wait_Out,
+	Wait_Err,
+	Append,
+	Truncate,
+	Expect_Quiet,
+	Sleep_Ms,
+}
+
+@(private = "file")
+Follow_Step :: struct {
+	kind: Follow_Step_Kind,
+	text: string,
+	raw:  []u8,
+	ms:   i64,
+}
+
+@(private = "file")
 Follow_Driver_Ctx :: struct {
 	path:   string,
 	aux:    string,
 	out:    ^Follow_Sync_Buf,
 	err:    ^Follow_Sync_Buf,
 	action: proc(ctx: ^Follow_Driver_Ctx),
+	steps:  []Follow_Step,
 	fail:   [256]u8,
 	fail_n: int,
 }
@@ -164,6 +183,7 @@ run_follow_live :: proc(
 	path: string,
 	action: proc(ctx: ^Follow_Driver_Ctx),
 	aux := "",
+	steps: []Follow_Step = nil,
 	alloc := context.allocator,
 ) -> (code: int, stdout: string, stderr: string) {
 	sync.mutex_guard(&follow_test_lock)
@@ -183,6 +203,7 @@ run_follow_live :: proc(
 		out    = out_buf,
 		err    = err_buf,
 		action = action,
+		steps  = steps,
 	}
 
 	driver := thread.create(proc(th: ^thread.Thread) {
@@ -206,6 +227,38 @@ run_follow_live :: proc(
 		testing.expectf(t, false, "follow driver failed: %s (stdout=%q stderr=%q)", string(ctx.fail[:ctx.fail_n]), sync_buf_string(out_buf), sync_buf_string(err_buf))
 	}
 	return code, strings.clone(sync_buf_string(out_buf), alloc), strings.clone(sync_buf_string(err_buf), alloc)
+}
+
+@(private = "file")
+run_follow_script :: proc(
+	t: ^testing.T,
+	args: []string,
+	path: string,
+	steps: []Follow_Step,
+	alloc := context.allocator,
+) -> (code: int, stdout: string, stderr: string) {
+	return run_follow_live(t, args, path, proc(c: ^Follow_Driver_Ctx) {
+		for s in c.steps {
+			data := s.raw if len(s.raw) > 0 else transmute([]u8)s.text
+			switch s.kind {
+			case .Wait_Out:
+				if !sync_buf_wait_contains(c.out, s.text) { driver_fail(c, s.text); return }
+			case .Wait_Err:
+				if !sync_buf_wait_contains(c.err, s.text) { driver_fail(c, s.text); return }
+			case .Append:
+				if !append_bytes(c.path, data) { driver_fail(c, "append failed"); return }
+			case .Truncate:
+				if !truncate_bytes(c.path, data) { driver_fail(c, "truncate failed"); return }
+			case .Expect_Quiet:
+				before := sync_buf_len(c.out)
+				if len(data) > 0 && !append_bytes(c.path, data) { driver_fail(c, "append quiet failed"); return }
+				if !sync_buf_expect_quiet(c.out, before) { driver_fail(c, "emitted on incomplete input"); return }
+			case .Sleep_Ms:
+				time.sleep(time.Duration(s.ms) * time.Millisecond)
+			}
+		}
+		cli.follow_request_stop()
+	}, steps = steps, alloc = alloc)
 }
 
 @(test)
@@ -276,18 +329,15 @@ follow_ndjson_partial_bad_quarantine_and_truncation :: proc(t: ^testing.T) {
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
 
 	// 1. Clean NDJSON run (partial write held -> completed -> truncated -> clean stop => exit 0).
-	clean_path := write_tmp_file(t, dir, "clean.ndjson", transmute([]u8)string("{\"a\":1}\n")); defer delete(clean_path)
-	code, out, err := run_follow_live(t, {"--follow", "-c", "--from", "ndjson", ".a", clean_path}, clean_path, proc(c: ^Follow_Driver_Ctx) {
-		if !sync_buf_wait_contains(c.out, "1\n") { driver_fail(c, "missing initial 1"); return }
-		before := sync_buf_len(c.out)
-		if !append_bytes(c.path, transmute([]u8)string("{\"a\":")) { driver_fail(c, "append partial failed"); return }
-		if !sync_buf_expect_quiet(c.out, before) { driver_fail(c, "emitted on incomplete line"); return }
-		if !append_bytes(c.path, transmute([]u8)string("2}\n")) { driver_fail(c, "append rest failed"); return }
-		if !sync_buf_wait_contains(c.out, "1\n2\n") { driver_fail(c, "missing 2"); return }
-		if !truncate_bytes(c.path, transmute([]u8)string("{\"a\":3}\n")) { driver_fail(c, "truncate failed"); return }
-		if !sync_buf_wait_contains(c.err, "file truncated\n") { driver_fail(c, "missing file truncated"); return }
-		if !sync_buf_wait_contains(c.out, "1\n2\n3\n") { driver_fail(c, "missing 3 after truncate"); return }
-		cli.follow_request_stop()
+	clean_path := write_tmp_str(t, dir, "clean.ndjson", "{\"a\":1}\n"); defer delete(clean_path)
+	code, out, err := run_follow_script(t, {"--follow", "-c", "--from", "ndjson", ".a", clean_path}, clean_path, {
+		{.Wait_Out, "1\n", nil, 0},
+		{.Expect_Quiet, "{\"a\":", nil, 0},
+		{.Append, "2}\n", nil, 0},
+		{.Wait_Out, "1\n2\n", nil, 0},
+		{.Truncate, "{\"a\":3}\n", nil, 0},
+		{.Wait_Err, "file truncated\n", nil, 0},
+		{.Wait_Out, "1\n2\n3\n", nil, 0},
 	})
 	defer { delete(out); delete(err) }
 	testing.expect_value(t, code, 0)
@@ -295,18 +345,15 @@ follow_ndjson_partial_bad_quarantine_and_truncation :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(err, "file truncated\n"), err)
 
 	// 2. Bad record skipped automatically + written to `--quarantine`, partial write still held, continues tailing.
-	bad_path := write_tmp_file(t, dir, "bad.ndjson", transmute([]u8)string("{\"a\":1}\n")); defer delete(bad_path)
+	bad_path := write_tmp_str(t, dir, "bad.ndjson", "{\"a\":1}\n"); defer delete(bad_path)
 	q_path := join_path(t, dir, "quarantine.jsonl"); defer delete(q_path)
-	bcode, bout, berr := run_follow_live(t, {"--follow", "-c", "--from", "ndjson", "--quarantine", q_path, ".a", bad_path}, bad_path, proc(c: ^Follow_Driver_Ctx) {
-		if !sync_buf_wait_contains(c.out, "1\n") { driver_fail(c, "missing initial 1"); return }
-		if !append_bytes(c.path, transmute([]u8)string("{bad}\n")) { driver_fail(c, "append bad failed"); return }
-		if !sync_buf_wait_contains(c.err, "ignoring parse error:") { driver_fail(c, "missing parse error report"); return }
-		before := sync_buf_len(c.out)
-		if !append_bytes(c.path, transmute([]u8)string("{\"a\":")) { driver_fail(c, "append partial failed"); return }
-		if !sync_buf_expect_quiet(c.out, before) { driver_fail(c, "emitted on incomplete line after bad"); return }
-		if !append_bytes(c.path, transmute([]u8)string("2}\n")) { driver_fail(c, "append rest failed"); return }
-		if !sync_buf_wait_contains(c.out, "1\n2\n") { driver_fail(c, "missing 2 after bad"); return }
-		cli.follow_request_stop()
+	bcode, bout, berr := run_follow_script(t, {"--follow", "-c", "--from", "ndjson", "--quarantine", q_path, ".a", bad_path}, bad_path, {
+		{.Wait_Out, "1\n", nil, 0},
+		{.Append, "{bad}\n", nil, 0},
+		{.Wait_Err, "ignoring parse error:", nil, 0},
+		{.Expect_Quiet, "{\"a\":", nil, 0},
+		{.Append, "2}\n", nil, 0},
+		{.Wait_Out, "1\n2\n", nil, 0},
 	})
 	defer { delete(bout); delete(berr) }
 	testing.expect_value(t, bcode, 5)
@@ -321,8 +368,7 @@ follow_ndjson_partial_bad_quarantine_and_truncation :: proc(t: ^testing.T) {
 	qtext := string(qbytes)
 	expected_qloc, qalloc := strings.replace_all(expected_loc[:len(expected_loc) - 1], `\`, `\\`)
 	defer if qalloc { delete(expected_qloc) }
-	testing.expect(t, strings.contains(qtext, expected_qloc), qtext)
-	testing.expect(t, strings.contains(qtext, "{bad}"), qtext)
+	testing.expect(t, strings.contains(qtext, expected_qloc) && strings.contains(qtext, "{bad}"), qtext)
 }
 
 @(test)
@@ -331,18 +377,15 @@ follow_concatenated_json_and_raw_input :: proc(t: ^testing.T) {
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
 
 	// 1. Concatenated JSON texts (multi-line object split across writes, then truncated with two objects on one line).
-	jpath := write_tmp_file(t, dir, "texts.json", transmute([]u8)string("{\"a\":1}\n")); defer delete(jpath)
-	code, out, err := run_follow_live(t, {"--follow", "-c", ".a", jpath}, jpath, proc(c: ^Follow_Driver_Ctx) {
-		if !sync_buf_wait_contains(c.out, "1\n") { driver_fail(c, "missing 1"); return }
-		before := sync_buf_len(c.out)
-		if !append_bytes(c.path, transmute([]u8)string("{\"a\":\n")) { driver_fail(c, "append split 1 failed"); return }
-		if !sync_buf_expect_quiet(c.out, before) { driver_fail(c, "emitted on split json"); return }
-		if !append_bytes(c.path, transmute([]u8)string("2}\n")) { driver_fail(c, "append split 2 failed"); return }
-		if !sync_buf_wait_contains(c.out, "1\n2\n") { driver_fail(c, "missing 2"); return }
-		if !truncate_bytes(c.path, transmute([]u8)string("{\"a\":3} {\"a\":4}\n")) { driver_fail(c, "truncate failed"); return }
-		if !sync_buf_wait_contains(c.err, "file truncated\n") { driver_fail(c, "missing file truncated"); return }
-		if !sync_buf_wait_contains(c.out, "1\n2\n3\n4\n") { driver_fail(c, "missing 3 and 4"); return }
-		cli.follow_request_stop()
+	jpath := write_tmp_str(t, dir, "texts.json", "{\"a\":1}\n"); defer delete(jpath)
+	code, out, err := run_follow_script(t, {"--follow", "-c", ".a", jpath}, jpath, {
+		{.Wait_Out, "1\n", nil, 0},
+		{.Expect_Quiet, "{\"a\":\n", nil, 0},
+		{.Append, "2}\n", nil, 0},
+		{.Wait_Out, "1\n2\n", nil, 0},
+		{.Truncate, "{\"a\":3} {\"a\":4}\n", nil, 0},
+		{.Wait_Err, "file truncated\n", nil, 0},
+		{.Wait_Out, "1\n2\n3\n4\n", nil, 0},
 	})
 	defer { delete(out); delete(err) }
 	testing.expect_value(t, code, 0)
@@ -350,20 +393,17 @@ follow_concatenated_json_and_raw_input :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(err, "file truncated\n"), err)
 
 	// 2. Raw input (`-R`) with partial line held, truncation, and trailing line without newline drained on stop.
-	rpath := write_tmp_file(t, dir, "raw.txt", transmute([]u8)string("one\n")); defer delete(rpath)
-	rcode, rout, rerr := run_follow_live(t, {"--follow", "-R", ".", rpath}, rpath, proc(c: ^Follow_Driver_Ctx) {
-		if !sync_buf_wait_contains(c.out, "\"one\"\n") { driver_fail(c, "missing one"); return }
-		before := sync_buf_len(c.out)
-		if !append_bytes(c.path, transmute([]u8)string("tw")) { driver_fail(c, "append partial raw failed"); return }
-		if !sync_buf_expect_quiet(c.out, before) { driver_fail(c, "emitted partial raw line"); return }
-		if !append_bytes(c.path, transmute([]u8)string("o\n")) { driver_fail(c, "append rest raw failed"); return }
-		if !sync_buf_wait_contains(c.out, "\"one\"\n\"two\"\n") { driver_fail(c, "missing two"); return }
-		if !truncate_bytes(c.path, transmute([]u8)string("three\n")) { driver_fail(c, "truncate raw failed"); return }
-		if !sync_buf_wait_contains(c.err, "file truncated\n") { driver_fail(c, "missing raw file truncated"); return }
-		if !sync_buf_wait_contains(c.out, "\"three\"\n") { driver_fail(c, "missing three"); return }
-		if !append_bytes(c.path, transmute([]u8)string("four")) { driver_fail(c, "append trailing raw failed"); return }
-		time.sleep(60 * time.Millisecond)
-		cli.follow_request_stop()
+	rpath := write_tmp_str(t, dir, "raw.txt", "one\n"); defer delete(rpath)
+	rcode, rout, rerr := run_follow_script(t, {"--follow", "-R", ".", rpath}, rpath, {
+		{.Wait_Out, "\"one\"\n", nil, 0},
+		{.Expect_Quiet, "tw", nil, 0},
+		{.Append, "o\n", nil, 0},
+		{.Wait_Out, "\"one\"\n\"two\"\n", nil, 0},
+		{.Truncate, "three\n", nil, 0},
+		{.Wait_Err, "file truncated\n", nil, 0},
+		{.Wait_Out, "\"three\"\n", nil, 0},
+		{.Append, "four", nil, 0},
+		{.Sleep_Ms, "", nil, 60},
 	})
 	defer { delete(rout); delete(rerr) }
 	testing.expect_value(t, rcode, 0)
@@ -376,18 +416,16 @@ follow_seq_rfc7464_and_final_drain_on_stop :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
 
-	spath := write_tmp_file(t, dir, "stream.seq", transmute([]u8)string("\x1e{\"a\":1}\n\x1e{\"a\":2}\n")); defer delete(spath)
-	code, out, err := run_follow_live(t, {"--follow", "-c", "--seq", ".a", spath}, spath, proc(c: ^Follow_Driver_Ctx) {
-		if !sync_buf_wait_contains(c.out, "\x1e1\n") { driver_fail(c, "missing seq 1"); return }
-		before := sync_buf_len(c.out)
-		if !sync_buf_expect_quiet(c.out, before) { driver_fail(c, "emitted seq 2 before next 0x1e"); return }
-		if !append_bytes(c.path, transmute([]u8)string("\x1e{\"a\":3}\n")) { driver_fail(c, "append seq 3 failed"); return }
-		if !sync_buf_wait_contains(c.out, "\x1e1\n\x1e2\n") { driver_fail(c, "missing seq 2"); return }
-		if !truncate_bytes(c.path, transmute([]u8)string("\x1e{\"a\":5}\n")) { driver_fail(c, "truncate seq failed"); return }
-		if !sync_buf_wait_contains(c.err, "file truncated\n") { driver_fail(c, "missing seq file truncated"); return }
-		if !append_bytes(c.path, transmute([]u8)string("\x1e{\"a\":6}\n")) { driver_fail(c, "append seq 6 failed"); return }
-		if !sync_buf_wait_contains(c.out, "\x1e1\n\x1e2\n\x1e5\n") { driver_fail(c, "missing seq 5"); return }
-		cli.follow_request_stop()
+	spath := write_tmp_str(t, dir, "stream.seq", "\x1e{\"a\":1}\n\x1e{\"a\":2}\n"); defer delete(spath)
+	code, out, err := run_follow_script(t, {"--follow", "-c", "--seq", ".a", spath}, spath, {
+		{.Wait_Out, "\x1e1\n", nil, 0},
+		{.Expect_Quiet, "", nil, 0},
+		{.Append, "\x1e{\"a\":3}\n", nil, 0},
+		{.Wait_Out, "\x1e1\n\x1e2\n", nil, 0},
+		{.Truncate, "\x1e{\"a\":5}\n", nil, 0},
+		{.Wait_Err, "file truncated\n", nil, 0},
+		{.Append, "\x1e{\"a\":6}\n", nil, 0},
+		{.Wait_Out, "\x1e1\n\x1e2\n\x1e5\n", nil, 0},
 	})
 	defer { delete(out); delete(err) }
 	testing.expect_value(t, code, 0)
@@ -401,18 +439,15 @@ follow_csv_header_multiline_comments_and_dups :: proc(t: ^testing.T) {
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
 
 	// 1. CSV header retention, partial row held, quoted multiline cell held, and new header on truncation.
-	cpath := write_tmp_file(t, dir, "rows.csv", transmute([]u8)string("k,v\na,1\n")); defer delete(cpath)
-	code, out, err := run_follow_live(t, {"--follow", "-c", "--from", "csv", ".", cpath}, cpath, proc(c: ^Follow_Driver_Ctx) {
-		if !sync_buf_wait_contains(c.out, "{\"k\":\"a\",\"v\":\"1\"}\n") { driver_fail(c, "missing csv row 1"); return }
-		before := sync_buf_len(c.out)
-		if !append_bytes(c.path, transmute([]u8)string("b,\"x\n")) { driver_fail(c, "append multiline part 1 failed"); return }
-		if !sync_buf_expect_quiet(c.out, before) { driver_fail(c, "emitted unclosed quoted csv row"); return }
-		if !append_bytes(c.path, transmute([]u8)string("y\"\n")) { driver_fail(c, "append multiline part 2 failed"); return }
-		if !sync_buf_wait_contains(c.out, "{\"k\":\"b\",\"v\":\"x\\ny\"}\n") { driver_fail(c, "missing csv multiline row"); return }
-		if !truncate_bytes(c.path, transmute([]u8)string("x,y\nc,3\n")) { driver_fail(c, "truncate csv failed"); return }
-		if !sync_buf_wait_contains(c.err, "file truncated\n") { driver_fail(c, "missing csv file truncated"); return }
-		if !sync_buf_wait_contains(c.out, "{\"x\":\"c\",\"y\":\"3\"}\n") { driver_fail(c, "missing post-truncate csv row with new header"); return }
-		cli.follow_request_stop()
+	cpath := write_tmp_str(t, dir, "rows.csv", "k,v\na,1\n"); defer delete(cpath)
+	code, out, err := run_follow_script(t, {"--follow", "-c", "--from", "csv", ".", cpath}, cpath, {
+		{.Wait_Out, "{\"k\":\"a\",\"v\":\"1\"}\n", nil, 0},
+		{.Expect_Quiet, "b,\"x\n", nil, 0},
+		{.Append, "y\"\n", nil, 0},
+		{.Wait_Out, "{\"k\":\"b\",\"v\":\"x\\ny\"}\n", nil, 0},
+		{.Truncate, "x,y\nc,3\n", nil, 0},
+		{.Wait_Err, "file truncated\n", nil, 0},
+		{.Wait_Out, "{\"x\":\"c\",\"y\":\"3\"}\n", nil, 0},
 	})
 	defer { delete(out); delete(err) }
 	testing.expect_value(t, code, 0)
@@ -420,44 +455,38 @@ follow_csv_header_multiline_comments_and_dups :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(err, "file truncated\n"), err)
 
 	// 2. CSV `--comment '#'` with `.@comment` across partial writes and truncation.
-	cmpath := write_tmp_file(t, dir, "notes.csv", transmute([]u8)string("# t\nk,v\n#a\na,1\n")); defer delete(cmpath)
-	ccode, cout, cerr := run_follow_live(t, {"--follow", "-c", "--from", "csv", "--comment", "#", ".@comment", cmpath}, cmpath, proc(c: ^Follow_Driver_Ctx) {
-		if !sync_buf_wait_contains(c.out, "[\"a\"]\n") { driver_fail(c, "missing comment a"); return }
-		before := sync_buf_len(c.out)
-		if !append_bytes(c.path, transmute([]u8)string("#b\nb,")) { driver_fail(c, "append comment partial failed"); return }
-		if !sync_buf_expect_quiet(c.out, before) { driver_fail(c, "emitted on incomplete commented row"); return }
-		if !append_bytes(c.path, transmute([]u8)string("2\n")) { driver_fail(c, "append comment rest failed"); return }
-		if !sync_buf_wait_contains(c.out, "[\"a\"]\n[\"b\"]\n") { driver_fail(c, "missing comment b"); return }
-		if !truncate_bytes(c.path, transmute([]u8)string("k,v\n#c\nc,3\n")) { driver_fail(c, "truncate comment csv failed"); return }
-		if !sync_buf_wait_contains(c.err, "file truncated\n") { driver_fail(c, "missing comment file truncated"); return }
-		if !sync_buf_wait_contains(c.out, "[\"a\"]\n[\"b\"]\n[\"c\"]\n") { driver_fail(c, "missing comment c"); return }
-		cli.follow_request_stop()
+	cmpath := write_tmp_str(t, dir, "notes.csv", "# t\nk,v\n#a\na,1\n"); defer delete(cmpath)
+	ccode, cout, cerr := run_follow_script(t, {"--follow", "-c", "--from", "csv", "--comment", "#", ".@comment", cmpath}, cmpath, {
+		{.Wait_Out, "[\"a\"]\n", nil, 0},
+		{.Expect_Quiet, "#b\nb,", nil, 0},
+		{.Append, "2\n", nil, 0},
+		{.Wait_Out, "[\"a\"]\n[\"b\"]\n", nil, 0},
+		{.Truncate, "k,v\n#c\nc,3\n", nil, 0},
+		{.Wait_Err, "file truncated\n", nil, 0},
+		{.Wait_Out, "[\"a\"]\n[\"b\"]\n[\"c\"]\n", nil, 0},
 	})
 	defer { delete(cout); delete(cerr) }
 	testing.expect_value(t, ccode, 0)
 	testing.expect_value(t, cout, "[\"a\"]\n[\"b\"]\n[\"c\"]\n")
 
-	// 3. CSV with `--dups last` and split header (exercises `need_rebuild && fe.tabular` header capture),
-	// plus `--dups first` confirming duplicate-header policy.
-	dpath := write_tmp_file(t, dir, "dups.csv", transmute([]u8)string("a,a")); defer delete(dpath)
-	dcode, dout, derr := run_follow_live(t, {"--follow", "-c", "--from", "csv", "--dups", "last", ".", dpath}, dpath, proc(c: ^Follow_Driver_Ctx) {
-		time.sleep(60 * time.Millisecond)
-		if !append_bytes(c.path, transmute([]u8)string("\n")) { driver_fail(c, "append hdr nl failed"); return }
-		time.sleep(60 * time.Millisecond)
-		if !append_bytes(c.path, transmute([]u8)string("1,2\n")) { driver_fail(c, "append dup row 1 failed"); return }
-		if !sync_buf_wait_contains(c.out, "{\"a\":\"2\"}\n") { driver_fail(c, "missing dup row 1"); return }
-		if !append_bytes(c.path, transmute([]u8)string("3,4\n")) { driver_fail(c, "append dup row 2 failed"); return }
-		if !sync_buf_wait_contains(c.out, "{\"a\":\"4\"}\n") { driver_fail(c, "missing dup row 2"); return }
-		cli.follow_request_stop()
+	// 3. CSV with `--dups last` (split header) and `--dups first`.
+	dpath := write_tmp_str(t, dir, "dups.csv", "a,a"); defer delete(dpath)
+	dcode, dout, derr := run_follow_script(t, {"--follow", "-c", "--from", "csv", "--dups", "last", ".", dpath}, dpath, {
+		{.Sleep_Ms, "", nil, 60},
+		{.Append, "\n", nil, 0},
+		{.Sleep_Ms, "", nil, 60},
+		{.Append, "1,2\n", nil, 0},
+		{.Wait_Out, "{\"a\":\"2\"}\n", nil, 0},
+		{.Append, "3,4\n", nil, 0},
+		{.Wait_Out, "{\"a\":\"4\"}\n", nil, 0},
 	})
 	defer { delete(dout); delete(derr) }
 	testing.expect_value(t, dcode, 0)
 	testing.expect_value(t, dout, "{\"a\":\"2\"}\n{\"a\":\"4\"}\n")
 
-	fpath := write_tmp_file(t, dir, "dups_first.csv", transmute([]u8)string("a,a\n1,2\n")); defer delete(fpath)
-	fcode, fout, ferr := run_follow_live(t, {"--follow", "-c", "--from", "csv", "--dups", "first", ".", fpath}, fpath, proc(c: ^Follow_Driver_Ctx) {
-		if !sync_buf_wait_contains(c.out, "{\"a\":\"1\"}\n") { driver_fail(c, "missing first-dup row 1"); return }
-		cli.follow_request_stop()
+	fpath := write_tmp_str(t, dir, "dups_first.csv", "a,a\n1,2\n"); defer delete(fpath)
+	fcode, fout, ferr := run_follow_script(t, {"--follow", "-c", "--from", "csv", "--dups", "first", ".", fpath}, fpath, {
+		{.Wait_Out, "{\"a\":\"1\"}\n", nil, 0},
 	})
 	defer { delete(fout); delete(ferr) }
 	testing.expect_value(t, fcode, 0)
@@ -469,51 +498,37 @@ follow_binary_cbor_msgpack_and_yaml :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
 
-	// 1. CBOR sequence (0x0a inside item is not a newline; split item held; truncated).
-	cbor_path := write_tmp_file(t, dir, "items.cbor", []u8{0x82, 0x0a, 0x01}); defer delete(cbor_path)
-	code, out, err := run_follow_live(t, {"--follow", "-c", "--from", "cbor", ".", cbor_path}, cbor_path, proc(c: ^Follow_Driver_Ctx) {
-		if !sync_buf_wait_contains(c.out, "[10,1]\n") { driver_fail(c, "missing cbor 1"); return }
-		before := sync_buf_len(c.out)
-		if !append_bytes(c.path, []u8{0xa1, 0x61}) { driver_fail(c, "append cbor part 1 failed"); return }
-		if !sync_buf_expect_quiet(c.out, before) { driver_fail(c, "emitted partial cbor"); return }
-		if !append_bytes(c.path, []u8{0x61, 0x0a}) { driver_fail(c, "append cbor part 2 failed"); return }
-		if !sync_buf_wait_contains(c.out, "{\"a\":10}\n") { driver_fail(c, "missing cbor 2"); return }
-		if !truncate_bytes(c.path, []u8{0x83, 0x01, 0x0a, 0x02}) { driver_fail(c, "truncate cbor failed"); return }
-		if !sync_buf_wait_contains(c.err, "file truncated\n") { driver_fail(c, "missing cbor file truncated"); return }
-		if !sync_buf_wait_contains(c.out, "[1,10,2]\n") { driver_fail(c, "missing cbor 3"); return }
-		cli.follow_request_stop()
-	})
-	defer { delete(out); delete(err) }
-	testing.expect_value(t, code, 0)
-	testing.expect_value(t, out, "[10,1]\n{\"a\":10}\n[1,10,2]\n")
-
-	// 2. MessagePack sequence (0x0a inside item, split item held, truncated).
-	mp_path := write_tmp_file(t, dir, "items.msgpack", []u8{0x92, 0x0a, 0x01}); defer delete(mp_path)
-	mcode, mout, merr := run_follow_live(t, {"--follow", "-c", "--from", "msgpack", ".", mp_path}, mp_path, proc(c: ^Follow_Driver_Ctx) {
-		if !sync_buf_wait_contains(c.out, "[10,1]\n") { driver_fail(c, "missing msgpack 1"); return }
-		before := sync_buf_len(c.out)
-		if !append_bytes(c.path, []u8{0x81, 0xa1}) { driver_fail(c, "append msgpack part 1 failed"); return }
-		if !sync_buf_expect_quiet(c.out, before) { driver_fail(c, "emitted partial msgpack"); return }
-		if !append_bytes(c.path, []u8{0x61, 0x0a}) { driver_fail(c, "append msgpack part 2 failed"); return }
-		if !sync_buf_wait_contains(c.out, "{\"a\":10}\n") { driver_fail(c, "missing msgpack 2"); return }
-		if !truncate_bytes(c.path, []u8{0x93, 0x01, 0x0a, 0x02}) { driver_fail(c, "truncate msgpack failed"); return }
-		if !sync_buf_wait_contains(c.err, "file truncated\n") { driver_fail(c, "missing msgpack file truncated"); return }
-		if !sync_buf_wait_contains(c.out, "[1,10,2]\n") { driver_fail(c, "missing msgpack 3"); return }
-		cli.follow_request_stop()
-	})
-	defer { delete(mout); delete(merr) }
-	testing.expect_value(t, mcode, 0)
-	testing.expect_value(t, mout, "[10,1]\n{\"a\":10}\n[1,10,2]\n")
+	// 1-2. CBOR & MessagePack sequences (0x0a inside item is not a newline; split item held; truncated).
+	Bin_Case :: struct {
+		from, fname: string,
+		init, p1, p2, trunc: []u8,
+	}
+	for bc in ([?]Bin_Case{
+		{"cbor",    "items.cbor",    {0x82, 0x0a, 0x01}, {0xa1, 0x61}, {0x61, 0x0a}, {0x83, 0x01, 0x0a, 0x02}},
+		{"msgpack", "items.msgpack", {0x92, 0x0a, 0x01}, {0x81, 0xa1}, {0x61, 0x0a}, {0x93, 0x01, 0x0a, 0x02}},
+	}) {
+		bp := write_tmp_file(t, dir, bc.fname, bc.init); defer delete(bp)
+		code, out, err := run_follow_script(t, {"--follow", "-c", "--from", bc.from, ".", bp}, bp, {
+			{.Wait_Out, "[10,1]\n", nil, 0},
+			{.Expect_Quiet, "", bc.p1, 0},
+			{.Append, "", bc.p2, 0},
+			{.Wait_Out, "{\"a\":10}\n", nil, 0},
+			{.Truncate, "", bc.trunc, 0},
+			{.Wait_Err, "file truncated\n", nil, 0},
+			{.Wait_Out, "[1,10,2]\n", nil, 0},
+		})
+		defer { delete(out); delete(err) }
+		testing.expect_value(t, code, 0)
+		testing.expect_value(t, out, "[10,1]\n{\"a\":10}\n[1,10,2]\n")
+	}
 
 	// 3. YAML multi-document stream (doc 1 emitted once `---` starts doc 2; final doc emitted on stop).
-	ypath := write_tmp_file(t, dir, "docs.yaml", transmute([]u8)string("---\na: 1\n---\na:")); defer delete(ypath)
-	ycode, yout, yerr := run_follow_live(t, {"--follow", "-c", "--from", "yaml", ".a", ypath}, ypath, proc(c: ^Follow_Driver_Ctx) {
-		if !sync_buf_wait_contains(c.out, "1\n") { driver_fail(c, "missing yaml 1"); return }
-		before := sync_buf_len(c.out)
-		if !sync_buf_expect_quiet(c.out, before) { driver_fail(c, "emitted incomplete yaml doc 2"); return }
-		if !append_bytes(c.path, transmute([]u8)string(" 2\n---\na: 3\n")) { driver_fail(c, "append yaml 2 & 3 failed"); return }
-		if !sync_buf_wait_contains(c.out, "1\n2\n") { driver_fail(c, "missing yaml 2"); return }
-		cli.follow_request_stop()
+	ypath := write_tmp_str(t, dir, "docs.yaml", "---\na: 1\n---\na:"); defer delete(ypath)
+	ycode, yout, yerr := run_follow_script(t, {"--follow", "-c", "--from", "yaml", ".a", ypath}, ypath, {
+		{.Wait_Out, "1\n", nil, 0},
+		{.Expect_Quiet, "", nil, 0},
+		{.Append, " 2\n---\na: 3\n", nil, 0},
+		{.Wait_Out, "1\n2\n", nil, 0},
 	})
 	defer { delete(yout); delete(yerr) }
 	testing.expect_value(t, ycode, 0)

@@ -8,6 +8,7 @@ import "stury:engine"
 import "stury:lib/core/tape"
 
 MMAP_MIN_BYTES :: 16 * 1024
+@(private)
 MMAP_RELEASE_STEP :: u64(8 << 20)
 
 Input_Backing :: enum u8 {
@@ -50,6 +51,7 @@ mmap_releaser_restore :: proc(r: ^Mmap_Releaser) {
 	r.data = nil
 }
 
+@(private)
 Input_View :: struct {
 	data:          []u8,
 	backing:       Input_Backing,
@@ -75,6 +77,7 @@ input_view_release :: proc(v: ^Input_View) {
 }
 
 // Persistent record iterator wrapping `tape.records_find` across a buffer slice.
+@(private)
 Rec_Loop :: struct {
 	recs:       ^tape.Records,
 	src:        []u8,
@@ -91,6 +94,7 @@ Rec_Loop :: struct {
 	alloc:       runtime.Allocator,
 }
 
+@(private)
 rec_loop_open :: proc(src: []u8, sp: engine.Spec, fr: engine.Framing, ro: tape.Options, skip_bad: bool, display: string, stderr_w: io.Writer, alloc: runtime.Allocator, no_snippet := false, line_offset: i64 = 0, allow_bom := true) -> (Rec_Loop, bool) {
 	tf, _ := engine.to_tape_framing(fr)
 	open_ro := ro
@@ -111,6 +115,7 @@ rec_loop_open :: proc(src: []u8, sp: engine.Spec, fr: engine.Framing, ro: tape.O
 	return {recs = recs, src = src, sp = sp, display = display, stderr_w = stderr_w, no_snippet = no_snippet, line_offset = line_offset, alloc = alloc}, true
 }
 
+@(private)
 rec_loop_next :: proc(it: ^Rec_Loop) -> (rec: []u8, rinfo: tape.Record, err: tape.Error, has: bool) {
 	if it.recs == nil { return nil, {}, nil, false }
 	if it.i >= it.n {
@@ -129,6 +134,7 @@ rec_loop_next :: proc(it: ^Rec_Loop) -> (rec: []u8, rinfo: tape.Record, err: tap
 	return it.src[r.lo:r.hi], r, r.err, true
 }
 
+@(private)
 rec_loop_close :: proc(it: ^Rec_Loop) {
 	if it.recs != nil {
 		tape.destroy_records(it.recs)
@@ -299,6 +305,7 @@ read_open_file_heap :: proc(f: ^os.File, path: string, size_hint: int, stderr_w:
 	return buf[:], true
 }
 
+@(private)
 read_path_or_stdin :: proc(path: string, allow_stdin: bool, stderr_w: io.Writer, alloc: runtime.Allocator, max_memory: u64 = 0) -> ([]u8, bool) {
 	f, close_f, size_hint, _, ok := open_readable_file(path, allow_stdin, stderr_w, alloc)
 	if !ok { return nil, false }

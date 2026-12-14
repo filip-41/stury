@@ -20,7 +20,7 @@ MATERIALIZED_FORMAT := tape.Format {
 
 // The fact kinds past comments a materialized document keeps as their text.
 @(private = "file")
-MAT_TEXT_FACTS :: tape.Facts{.Anchor, .Alias, .Instruction, .Instruction_Foot, .Doctype, .Directive, .Formula}
+MAT_TEXT_FACTS :: tape.Facts{.Anchor, .Alias, .Instruction, .Instruction_Foot, .Doctype, .Directive, .Formula, .Link}
 
 @(private)
 format_mat_float :: proc "contextless" (f: f64, buf: ^[64]u8) -> string {
@@ -200,7 +200,7 @@ mat_emit_facts :: proc(cx: ^Mat_Cx, n: ^Edit_Node, has_n: bool, bn, out_node: ta
 					append(&cx.facts, tape.Fact{node = out_node, lo = flo, n = u32(u64(len(cx.src)) - flo), kind = fo.kind}) or_return
 					cx.present += {fo.kind}
 				}
-			case .Anchor, .Alias, .Instruction, .Instruction_Foot, .Doctype, .Directive, .Formula:
+			case .Anchor, .Alias, .Instruction, .Instruction_Foot, .Doctype, .Directive, .Formula, .Link:
 				if len(fo.values) > 0 {
 					docbuf.append_fact(&cx.buf, out_node, fo.kind, transmute([]u8)fo.values[0]) or_return
 				}

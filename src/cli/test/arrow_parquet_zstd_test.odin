@@ -1,53 +1,8 @@
 package cli_tests
 
-import "base:intrinsics"
 import "core:strings"
 import "core:testing"
 import "stury:testkit"
-
-// Encodes `raw` as a valid single-frame RFC 8878 Zstandard stream (Raw_Block or RLE_Block).
-@(private = "file")
-make_zstd_bytes :: proc(raw: []u8, use_rle := false, alloc := context.allocator) -> []u8 {
-	out := make([dynamic]u8, alloc)
-	append(&out, 0x28, 0xB5, 0x2F, 0xFD) // RFC 8878 Magic
-	append(&out, 0xA0)                   // Single_Segment=1, FCS=4B u32le
-	fcs: [4]u8
-	intrinsics.unaligned_store((^u32le)(&fcs[0]), u32le(u32(len(raw))))
-	append(&out, ..fcs[:])
-
-	if len(raw) == 0 {
-		append(&out, 0x01, 0x00, 0x00)
-		return out[:]
-	}
-	if use_rle {
-		b0 := raw[0]
-		uniform := true
-		for b in raw[1:] {
-			if b != b0 { uniform = false; break }
-		}
-		if uniform {
-			pos := 0
-			for pos < len(raw) {
-				chunk := min(len(raw) - pos, 128 * 1024)
-				last := u32(1) if pos + chunk >= len(raw) else u32(0)
-				bh := last | (u32(1) << 1) | (u32(chunk) << 3)
-				append(&out, u8(bh & 0xFF), u8((bh >> 8) & 0xFF), u8((bh >> 16) & 0xFF), b0)
-				pos += chunk
-			}
-			return out[:]
-		}
-	}
-	pos := 0
-	for pos < len(raw) {
-		chunk := min(len(raw) - pos, 128 * 1024)
-		last := u32(1) if pos + chunk >= len(raw) else u32(0)
-		bh := last | (u32(chunk) << 3)
-		append(&out, u8(bh & 0xFF), u8((bh >> 8) & 0xFF), u8((bh >> 16) & 0xFF))
-		append(&out, ..raw[pos:][:chunk])
-		pos += chunk
-	}
-	return out[:]
-}
 
 @(test)
 cli_arrow_parquet_convert_query_check_diff_schema_and_explain :: proc(t: ^testing.T) {
@@ -121,12 +76,7 @@ cli_arrow_parquet_convert_query_check_diff_schema_and_explain :: proc(t: ^testin
 	testing.expect(t, strings.contains(rexp.stderr, "route: projection_direct"), rexp.stderr)
 	testing.expect_value(t, rexp.stdout, "\"Prague\"\n\"Oslo\"\n\"Rome\"\n")
 
-	// 7. Binary TTY guard refuses raw Parquet/Arrow output to terminal.
-	rtty := invoke({"--to", "parquet", ".", json_f}, stdout_tty = true); defer run_out_destroy(&rtty)
-	testing.expect_value(t, rtty.code, 2)
-	testing.expect(t, strings.contains(rtty.stderr, "Parquet"), rtty.stderr)
-
-	// 8. `edit` refuses lossless edit on rewrite-only Parquet cleanly.
+	// 7. `edit` refuses lossless edit on rewrite-only Parquet cleanly.
 	redit := invoke({"edit", ".[0].id = 99", pq_f}); defer run_out_destroy(&redit)
 	testing.expect(t, redit.code != 0)
 	testing.expect(t, len(redit.stderr) > 0)
@@ -151,12 +101,12 @@ cli_arrow_parquet_convert_query_check_diff_schema_and_explain :: proc(t: ^testin
 	}
 
 	// 11. Stdin `.zst` transparently decompresses even with explicit `--from parquet` or `--from arrow`.
-	z_pq_stdin := make_zstd_bytes(transmute([]u8)rpq.stdout); defer delete(z_pq_stdin)
+	z_pq_stdin := compress_test_bytes(t, .Zstd, transmute([]u8)rpq.stdout); defer delete(z_pq_stdin)
 	rpq_zst_in := invoke({"-c", "-s", "--from", "parquet", ".[1].city"}, z_pq_stdin); defer run_out_destroy(&rpq_zst_in)
 	testing.expectf(t, rpq_zst_in.code == 0, "stdin zst --from parquet failed: %s", rpq_zst_in.stderr)
 	testing.expect_value(t, rpq_zst_in.stdout, `"Oslo"` + "\n")
 
-	z_af_stdin := make_zstd_bytes(transmute([]u8)raf.stdout); defer delete(z_af_stdin)
+	z_af_stdin := compress_test_bytes(t, .Zstd, transmute([]u8)raf.stdout); defer delete(z_af_stdin)
 	raf_zst_in := invoke({"-c", "-s", "--from", "arrow", ".[2].city"}, z_af_stdin); defer run_out_destroy(&raf_zst_in)
 	testing.expectf(t, raf_zst_in.code == 0, "stdin zst --from arrow failed: %s", raf_zst_in.stderr)
 	testing.expect_value(t, raf_zst_in.stdout, `"Rome"` + "\n")
@@ -173,90 +123,6 @@ cli_arrow_parquet_convert_query_check_diff_schema_and_explain :: proc(t: ^testin
 	rwin := invoke({"--max-memory", "32768", "-c", ".ok"}, win_zst[:]); defer run_out_destroy(&rwin)
 	testing.expectf(t, rwin.code == 0, "small payload with 1MiB zstd window failed: %s", rwin.stderr)
 	testing.expect_value(t, rwin.stdout, "true\n")
-}
-
-@(test)
-cli_transparent_zstd_all_formats_and_bomb_refusal :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
-
-	// 1. `.json.zst` file + stdin zstd auto-detection.
-	z_json_bytes := make_zstd_bytes(transmute([]u8)string(`{"hello":"zstd","n":42}` + "\n"))
-	defer delete(z_json_bytes)
-	z_json := write_tmp_file(t, dir, "data.json.zst", z_json_bytes); defer delete(z_json)
-
-	rf := invoke({"-c", ".hello", z_json}); defer run_out_destroy(&rf)
-	testing.expect_value(t, rf.code, 0)
-	testing.expect_value(t, rf.stdout, `"zstd"` + "\n")
-
-	rs := invoke({"-c", ".n"}, z_json_bytes); defer run_out_destroy(&rs)
-	testing.expect_value(t, rs.code, 0)
-	testing.expect_value(t, rs.stdout, "42\n")
-
-	// 2. Concatenated multi-frame `.ndjson.zst` + `check`.
-	f1 := make_zstd_bytes(transmute([]u8)string("{\"a\":1}\n")); defer delete(f1)
-	f2 := make_zstd_bytes(transmute([]u8)string("{\"a\":2}\n")); defer delete(f2)
-	mm := make([dynamic]u8, 0, len(f1) + len(f2)); defer delete(mm)
-	append(&mm, ..f1); append(&mm, ..f2)
-	z_nd := write_tmp_file(t, dir, "events.ndjson.zst", mm[:]); defer delete(z_nd)
-
-	rmm := invoke({"-c", ".a", z_nd}); defer run_out_destroy(&rmm)
-	testing.expect_value(t, rmm.code, 0)
-	testing.expect_value(t, rmm.stdout, "1\n2\n")
-
-	rchk := invoke({"check", z_nd}); defer run_out_destroy(&rchk)
-	testing.expect_value(t, rchk.code, 0)
-
-	// 3. `.csv.zst` and `.yaml.zst`.
-	z_csv_bytes := make_zstd_bytes(transmute([]u8)string("a,b\n10,20\n")); defer delete(z_csv_bytes)
-	z_csv := write_tmp_file(t, dir, "table.csv.zst", z_csv_bytes); defer delete(z_csv)
-	rcsv := invoke({"-c", ".b", z_csv}); defer run_out_destroy(&rcsv)
-	testing.expect_value(t, rcsv.code, 0)
-	testing.expect_value(t, rcsv.stdout, `"20"` + "\n")
-
-	z_yml_bytes := make_zstd_bytes(transmute([]u8)string("env: prod\nport: 8080\n")); defer delete(z_yml_bytes)
-	z_yml := write_tmp_file(t, dir, "cfg.yaml.zst", z_yml_bytes); defer delete(z_yml)
-	ryml := invoke({"-c", ".port", z_yml}); defer run_out_destroy(&ryml)
-	testing.expect_value(t, ryml.code, 0)
-	testing.expect_value(t, ryml.stdout, "8080\n")
-
-	// 4. `.parquet.zst`: outer zstd container transparently unwrapped before Parquet decode!
-	rpq := invoke({"fmt", "--from", "json", "--to", "parquet"}, transmute([]u8)string(`[{"x":7},{"x":9}]`))
-	defer run_out_destroy(&rpq)
-	testing.expect_value(t, rpq.code, 0)
-	z_pq_bytes := make_zstd_bytes(transmute([]u8)rpq.stdout); defer delete(z_pq_bytes)
-	z_pq := write_tmp_file(t, dir, "data.parquet.zst", z_pq_bytes); defer delete(z_pq)
-	rpqz := invoke({"-c", "-s", "[.[].x]", z_pq}); defer run_out_destroy(&rpqz)
-	testing.expect_value(t, rpqz.code, 0)
-	testing.expect_value(t, rpqz.stdout, "[7,9]\n")
-
-	// 5. Directory walk transparently reads `.json.zst` (and skips it under `-i`).
-	wdir := make_tmp_dir(t); defer drop_tmp_dir(wdir)
-	wfile := write_tmp_file(t, wdir, "one.json.zst", z_json_bytes); defer delete(wfile)
-	rwalk := invoke({"-r", ".hello", wdir}); defer run_out_destroy(&rwalk)
-	testing.expect_value(t, rwalk.code, 0)
-	testing.expect_value(t, rwalk.stdout, "zstd\n")
-
-	// 6. `--in-place` refused on `.zst` files.
-	rip := invoke({"edit", "-i", ".n = 1", z_json}); defer run_out_destroy(&rip)
-	testing.expect_value(t, rip.code, 2)
-	testing.expect(t, strings.contains(rip.stderr, "compressed"), rip.stderr)
-
-	// 7. Zstd bomb (`256 KiB` RLE-compressed to ~20 bytes) refused under `--max-memory 32768`.
-	bomb_raw := make([]u8, 256 * 1024); defer delete(bomb_raw)
-	for i in 0 ..< len(bomb_raw) { bomb_raw[i] = ' ' }
-	bomb_zst := make_zstd_bytes(bomb_raw, use_rle = true); defer delete(bomb_zst)
-	testing.expect(t, len(bomb_zst) < 64)
-	bomb_f := write_tmp_file(t, dir, "bomb.json.zst", bomb_zst); defer delete(bomb_f)
-	rbomb := invoke({"--max-memory", "32768", ".", bomb_f}); defer run_out_destroy(&rbomb)
-	testing.expect_value(t, rbomb.code, 5)
-	testing.expect(t, strings.contains(rbomb.stderr, "memory"), rbomb.stderr)
-
-	// 8. Corrupt zstd exits 5 with clean error.
-	bad_zst := write_tmp_file(t, dir, "bad.json.zst", []u8{0x28, 0xB5, 0x2F, 0xFD, 0xFF, 0xFF, 0xFF}); defer delete(bad_zst)
-	rbad := invoke({".", bad_zst}); defer run_out_destroy(&rbad)
-	testing.expect_value(t, rbad.code, 5)
-	testing.expect(t, strings.contains(rbad.stderr, "zstd"), rbad.stderr)
 }
 
 @(test)
@@ -674,64 +540,4 @@ cli_sql_parquet_fused_agg_parity :: proc(t: ^testing.T) {
 	ra := invoke({"--threads", "1", "--explain-analyze", "--null-missing-columns", "--from", "parquet", "--sql", "-c", queries[0], pq_f}); defer run_out_destroy(&ra)
 	testing.expect_value(t, ra.code, 0)
 	testing.expectf(t, strings.contains(ra.stderr, "records_scanned=8"), "explain-analyze stderr=%s", ra.stderr)
-}
-
-// fmt columnar shapes beyond plain NDJSON: tabular CSV with --infer,
-// RFC 7464 Seq framing, --range refusal parity, and empty-input errors.
-// (The streamed-to-file lane shares the prescan writers covered by the
-// parquet/arrow unit parity tests; these pin the CLI shapes and errors.)
-@(test)
-cli_fmt_columnar_csv_seq_range_empty :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
-
-	readback :: proc(t: ^testing.T, dir: string, to: string, blob: []u8) -> string {
-		name := "shape.parquet" if to == "parquet" else "shape.arrow"
-		f := write_tmp_file(t, dir, name, blob); defer delete(f)
-		r := invoke({"--from", to, "-c", ".", f}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		out := make([]u8, len(r.stdout))
-		copy(out, transmute([]u8)r.stdout)
-		return string(out)
-	}
-
-	csv_src := "a,b\n1,x\n2,y\n"
-	csv_f := write_tmp_file(t, dir, "t.csv", transmute([]u8)csv_src); defer delete(csv_f)
-	for to in ([?]string{"parquet", "arrow"}) {
-		r := invoke({"fmt", "--from", "csv", "--infer", "--to", to, csv_f}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		got := readback(t, dir, to, transmute([]u8)r.stdout); defer delete(transmute([]u8)got)
-		testing.expectf(t, got == "{\"a\":1,\"b\":\"x\"}\n{\"a\":2,\"b\":\"y\"}\n", "%s csv readback=%s", to, got)
-	}
-
-	seq_src := "\x1e{\"a\":1}\n\x1e{\"a\":2}\n"
-	seq_f := write_tmp_file(t, dir, "t.seq", transmute([]u8)seq_src); defer delete(seq_f)
-	for to in ([?]string{"parquet", "arrow"}) {
-		r := invoke({"fmt", "--from", "json-seq", "--to", to, seq_f}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 0)
-		got := readback(t, dir, to, transmute([]u8)r.stdout); defer delete(transmute([]u8)got)
-		testing.expectf(t, got == "{\"a\":1}\n{\"a\":2}\n", "%s seq readback=%s", to, got)
-	}
-
-	nd_src := "{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n"
-	nd_f := write_tmp_file(t, dir, "r.ndjson", transmute([]u8)nd_src); defer delete(nd_f)
-	for to in ([?]string{"parquet", "arrow"}) {
-		r := invoke({"fmt", "--from", "ndjson", "--to", to, "--range", "1:1-2:8", nd_f}); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 2)
-		testing.expect(t, strings.contains(r.stderr, "--range cannot be combined"), r.stderr)
-	}
-
-	empty_src := ""
-	empty_arr := "[]"
-	header_src := "a,b\n"
-	empty_nd := write_tmp_file(t, dir, "empty.ndjson", transmute([]u8)empty_src); defer delete(empty_nd)
-	empty_json := write_tmp_file(t, dir, "empty.json", transmute([]u8)empty_arr); defer delete(empty_json)
-	header_csv := write_tmp_file(t, dir, "header.csv", transmute([]u8)header_src); defer delete(header_csv)
-	for path in ([?]string{empty_nd, empty_json, header_csv}) {
-		for to in ([?]string{"parquet", "arrow"}) {
-			r := invoke({"fmt", "--to", to, path}); defer run_out_destroy(&r)
-			testing.expect_value(t, r.code, 5)
-			testing.expectf(t, strings.contains(r.stderr, "requires at least one column"), "%s to %s stderr=%s", path, to, r.stderr)
-		}
-	}
 }

@@ -11,8 +11,10 @@ import "core:sys/posix"
 Follow_Sig_State :: struct {
 	prev_int:  posix.sigaction_t,
 	prev_term: posix.sigaction_t,
+	prev_pipe: posix.sigaction_t,
 	has_int:   bool,
 	has_term:  bool,
+	has_pipe:  bool,
 }
 
 @(private = "file")
@@ -30,23 +32,27 @@ to_u64 :: #force_inline proc "contextless" (v: $T) -> u64 {
 }
 
 @(private)
-follow_install_stop_signals :: proc() -> (st: Follow_Sig_State) {
-	// Omit SA_RESTART so blocking poll/open/read wakes immediately with EINTR on SIGINT/SIGTERM.
-	act := posix.sigaction_t{sa_handler = follow_sig_handler}
+posix_install_stop_signals :: proc(handler: proc "c" (posix.Signal), ignore_sigpipe := false) -> (st: Follow_Sig_State) {
+	// Omit SA_RESTART so blocking poll/accept/open/read wakes immediately with EINTR on SIGINT/SIGTERM.
+	act := posix.sigaction_t{sa_handler = handler}
 	if posix.sigaction(.SIGINT, &act, &st.prev_int) == .OK {
 		st.has_int = true
 	}
 	if posix.sigaction(.SIGTERM, &act, &st.prev_term) == .OK {
 		st.has_term = true
 	}
+	if ignore_sigpipe {
+		ign := posix.sigaction_t{sa_handler = transmute(proc "c" (posix.Signal))uintptr(1)}
+		if posix.sigaction(.SIGPIPE, &ign, &st.prev_pipe) == .OK {
+			st.has_pipe = true
+		}
+	}
 	return st
 }
 
 @(private)
-follow_restore_stop_signals :: proc(st: ^Follow_Sig_State) {
-	if st == nil {
-		return
-	}
+posix_restore_stop_signals :: proc(st: ^Follow_Sig_State) {
+	if st == nil { return }
 	if st.has_int {
 		_ = posix.sigaction(.SIGINT, &st.prev_int, nil)
 		st.has_int = false
@@ -55,6 +61,20 @@ follow_restore_stop_signals :: proc(st: ^Follow_Sig_State) {
 		_ = posix.sigaction(.SIGTERM, &st.prev_term, nil)
 		st.has_term = false
 	}
+	if st.has_pipe {
+		_ = posix.sigaction(.SIGPIPE, &st.prev_pipe, nil)
+		st.has_pipe = false
+	}
+}
+
+@(private)
+follow_install_stop_signals :: proc() -> Follow_Sig_State {
+	return posix_install_stop_signals(follow_sig_handler)
+}
+
+@(private)
+follow_restore_stop_signals :: proc(st: ^Follow_Sig_State) {
+	posix_restore_stop_signals(st)
 }
 
 @(private)

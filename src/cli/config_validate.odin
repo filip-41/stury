@@ -46,6 +46,8 @@ RULE_KEYS := [?]string{
 	"redact", "skip_bad",
 	"indent", "tab", "compact", "sort_keys", "ascii",
 	"out_delimiter", "out_comment", "out_no_header", "crlf", "grow_header",
+	"sheet", "all_sheets", "header_row", "table", "range", "defined_name",
+	"skip_hidden_sheets", "skip_hidden_rows", "skip_hidden_cols", "fill_merged",
 }
 
 @(private = "file", rodata)

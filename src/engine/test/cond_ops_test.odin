@@ -6,7 +6,6 @@ import "stury:engine"
 import "stury:formats/cbor"
 import "stury:formats/json"
 import "stury:lang/jq"
-import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:testkit"
 
@@ -38,21 +37,10 @@ cond_ops_run_ndjson :: proc(
 		append(arr, strings.clone(string(data)))
 		return true
 	}
-	on_eval :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
-		s := (^Jq_Eval_State)(ctx)
-		s.eval_count += 1
-		s.hook_data.meta = meta
-		v, vs := query.document_value(&s.h, doc^, owned = false)
-		if vs != .Ok {
-			return .Failed
-		}
-		defer query.release(&s.h, v)
-		return jq_run_emit(&s.run, &s.h, v, emit, s.alloc)
-	}
 
 	// Leave `pred_eval = nil` so ONLY `exec_cond.odin`'s `eval_cond_op` runs the predicate.
 	eopts := engine.Exec_Options{
-		eval      = on_eval,
+		eval      = jq_doc_eval,
 		eval_ctx  = &st,
 		emit      = {fn = on_bytes, data = &out_lines},
 		allocator = context.allocator,
@@ -196,20 +184,9 @@ conditional_whole_compound_pred_ops_cbor_fallback :: proc(t: ^testing.T) {
 		(^int)(ctx)^ += 1
 		return true
 	}
-	on_eval :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
-		s := (^Jq_Eval_State)(ctx)
-		s.eval_count += 1
-		s.hook_data.meta = meta
-		v, vs := query.document_value(&s.h, doc^, owned = false)
-		if vs != .Ok {
-			return .Failed
-		}
-		defer query.release(&s.h, v)
-		return jq_run_emit(&s.run, &s.h, v, emit, s.alloc)
-	}
 
 	eopts := engine.Exec_Options{
-		eval      = on_eval,
+		eval      = jq_doc_eval,
 		eval_ctx  = &st,
 		emit      = {fn = on_bytes, data = &emitted},
 		allocator = context.allocator,

@@ -13,19 +13,6 @@ import "stury:lib/core/tape"
 @(private)
 REFERENCE_FLAGS :: Entity_Flags{.Markup, .Element, .Respelled, .Cdata_End, .External_Ref, .Unparsed_Ref, .Undeclared_Ref}
 
-// The character a predefined entity stands for, by name.
-@(private)
-predefined :: #force_inline proc "contextless" (name: []u8) -> (r: rune, ok: bool) {
-	switch string(name) {
-	case "lt":   return '<', true
-	case "gt":   return '>', true
-	case "amp":  return '&', true
-	case "apos": return '\'', true
-	case "quot": return '"', true
-	}
-	return 0, false
-}
-
 // Judges the reference at `p`, a well-formed `&name;` to no predefined entity, in content or in an attribute value.
 // Returns its length and its fault, or one past the index of the entity to descend into, whose replacement text holds
 // markup. A reference at the document's level adds its entity's size to the expansion total.
@@ -34,7 +21,7 @@ entity_reference :: #force_no_inline proc "contextless" (d: ^Dtd, p, end: [^]u8,
 	t, _ := name_end(p[1:], end)
 	n = intrinsics.ptr_sub(t, p) + 1
 	name := p[1:][:n - 2]
-	if _, ok := predefined(name); ok {
+	if _, ok := spell.xml_predefined_entity(name); ok {
 		return n, .None, .None, 0
 	}
 	i := dtd_find(&d.view, .General, name)
@@ -167,7 +154,7 @@ measure :: proc "contextless" (d: ^Dtd, i: u32, nest: int) -> (size: u64, flags:
 			n := intrinsics.ptr_sub(t, q) + 1
 			name := q[1:][:n - 2]
 			q = q[n:]
-			if _, ok := predefined(name); ok {
+			if _, ok := spell.xml_predefined_entity(name); ok {
 				size += u64(n)
 				continue
 			}
@@ -334,7 +321,7 @@ expansion_room :: proc "contextless" (v: ^Dtd_View, src, span: []u8, nest := 0, 
 		}
 		name := span[i + 1:k]
 		i = k
-		if _, ok := predefined(name); ok {
+		if _, ok := spell.xml_predefined_entity(name); ok {
 			continue
 		}
 		j := dtd_find(v, .General, name)

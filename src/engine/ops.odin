@@ -53,6 +53,17 @@ Render_Options :: render.Options
 WRITE_SINK_BYTES :: ops_write.SINK_BYTES
 
 write_table :: render.write_table
+is_valid_a1_range :: sheet.is_valid_a1_range
+sheet_col_letters :: sheet.col_index_to_letters
+
+// Inspects a spreadsheet archive's ZIP central directory for VBA macros or
+// lossy workbook extras (drawings, charts, pivots, tables, media, links, ODS macros).
+sheet_lossy_extras :: proc(src: []u8, spec: Spec, allocator := context.allocator) -> (has_vba, has_extras: bool) {
+	if s, ok := spec.(sheet.Spec); ok {
+		return sheet.lossy_extras(src, s, allocator)
+	}
+	return false, false
+}
 write_table_to :: render.write_table_to
 write_table_docs :: render.write_table_docs
 write_markdown :: render.write_markdown
@@ -135,13 +146,14 @@ parse_json_hook :: proc(_: rawptr, src: []u8, budget: tape.Budget, allocator: ru
 
 // The reader of schema text, and of the vendored meta-schemas, in format `id`, for `schema.Options.reader`.
 schema_reader :: proc "contextless" (id: Format_Id) -> schema.Schema_Reader {
-	return {format = format_handle_of_id(id), reads = reads_of_id(id)}
+	f, r := handles_of_id(id)
+	return {format = f, reads = r}
 }
 
 @(require_results)
 validate :: proc(src: []u8, spec: Spec, opts := tape.Options{}, allocator := context.allocator) -> tape.Error {
-	e, ok := entry_of_spec(spec)
-	return e.reads.validate(e.format, src, opts, allocator) if ok else tape.Bad_Option{"spec"}
+	f, r := handles_of_spec(spec)
+	return r.validate(f, src, opts, allocator) if f != nil && r != nil else tape.Bad_Option{"spec"}
 }
 
 // Counts rows directly from columnar container metadata (Parquet footer / Arrow IPC batches)
@@ -161,38 +173,38 @@ count_rows :: proc(src: []u8, spec: Spec, opts := tape.Options{}, allocator := c
 
 @(require_results)
 build :: proc(src: []u8, spec: Spec, opts := tape.Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
-	e, ok := entry_of_spec(spec)
-	if !ok {
+	f, r := handles_of_spec(spec)
+	if f == nil || r == nil {
 		return {}, tape.Bad_Option{"spec"}
 	}
-	return e.reads.build(e.format, src, opts, allocator)
+	return r.build(f, src, opts, allocator)
 }
 
 @(require_results)
 find :: proc(src: []u8, path: []tape.Step, spec: Spec, read := tape.Read_Options{}, opts := tape.Options{}, allocator := context.allocator) -> (tape.Span_Answer, tape.Error) {
-	e, ok := entry_of_spec(spec)
-	if !ok {
+	f, r := handles_of_spec(spec)
+	if f == nil || r == nil {
 		return {}, tape.Bad_Option{"spec"}
 	}
-	return e.reads.find(e.format, src, path, read, opts, allocator)
+	return r.find(f, src, path, read, opts, allocator)
 }
 
 @(require_results)
 scan :: proc(src: []u8, demand: ^tape.Demand, spec: Spec, read := tape.Read_Options{}, opts := tape.Options{}, allocator := context.allocator) -> (tape.Document, tape.Error) {
-	e, ok := entry_of_spec(spec)
-	if !ok {
+	f, r := handles_of_spec(spec)
+	if f == nil || r == nil {
 		return {}, tape.Bad_Option{"spec"}
 	}
-	return e.reads.scan(e.format, src, demand, read, opts, allocator)
+	return r.scan(f, src, demand, read, opts, allocator)
 }
 
 @(require_results)
 records_open :: proc(src: []u8, spec: Spec, framing := tape.Framing.Lines, opts := tape.Options{}, path: []tape.Step = nil, allocator := context.allocator) -> (^tape.Records, tape.Error) {
-	e, ok := entry_of_spec(spec)
-	if !ok {
+	f, r := handles_of_spec(spec)
+	if f == nil || r == nil {
 		return nil, tape.Bad_Option{"spec"}
 	}
-	recs, aerr := e.reads.records(e.format, src, framing, opts, path, allocator)
+	recs, aerr := r.records(f, src, framing, opts, path, allocator)
 	if aerr != nil {
 		return nil, aerr
 	}
@@ -606,53 +618,32 @@ format_to :: proc(sink: io.Writer, src: []u8, from, to: Spec, read := tape.Optio
 
 @(require_results)
 check_schema :: proc(src: []u8, spec: Spec, plan: ^schema_check.Plan, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator, dsv_opts := tape.Dsv_Options{}, yaml_opts := tape.Yaml_Options{}, xml_opts := tape.Xml_Options{}, sheet_opts := tape.Sheet_Options{}) -> schema_check.Result {
-	has_dsv := dsv_opts != {}
-	has_yaml := yaml_opts != {}
-	has_xml := xml_opts != {}
-	has_sheet := sheet_opts != {}
+	if spec == nil {
+		return {valid = false, err = {kind = .Bad_Option, keyword = "spec"}}
+	}
+	_, is_dsv := spec.(dsv.Spec)
+	_, is_yaml := spec.(yaml.Spec)
+	_, is_xml := spec.(xml.Spec)
+	_, is_html := spec.(html.Spec)
+	_, is_sheet := spec.(sheet.Spec)
+	if (dsv_opts != {} && !is_dsv) || (yaml_opts != {} && !is_yaml) || (xml_opts != {} && !is_xml && !is_html) || (sheet_opts != {} && !is_sheet) {
+		return {valid = false, err = {kind = .Bad_Option, keyword = "format"}}
+	}
 	switch s in spec {
-	case json.Spec:
-		if has_dsv || has_yaml || has_xml || has_sheet { return {valid = false, err = {kind = .Bad_Option, keyword = "format"}} }
-		return json.check(src, plan, s, opts, sink, allocator)
-	case toml.Spec:
-		if has_dsv || has_yaml || has_xml || has_sheet { return {valid = false, err = {kind = .Bad_Option, keyword = "format"}} }
-		return toml.check(src, plan, s, opts, sink, allocator)
-	case xml.Spec:
-		if has_dsv || has_yaml || has_sheet { return {valid = false, err = {kind = .Bad_Option, keyword = "format"}} }
-		return xml.check(src, plan, s, opts, sink, allocator, xml_opts)
-	case dsv.Spec:
-		if has_yaml || has_xml || has_sheet { return {valid = false, err = {kind = .Bad_Option, keyword = "format"}} }
-		return dsv.check(src, plan, s, opts, sink, allocator, dsv_opts)
-	case cbor.Spec:
-		if has_dsv || has_yaml || has_xml || has_sheet { return {valid = false, err = {kind = .Bad_Option, keyword = "format"}} }
-		return cbor.check(src, plan, s, opts, sink, allocator)
-	case yaml.Spec:
-		if has_dsv || has_xml || has_sheet { return {valid = false, err = {kind = .Bad_Option, keyword = "format"}} }
-		return yaml.check(src, plan, s, opts, sink, allocator, yaml_opts)
-	case html.Spec:
-		if has_dsv || has_yaml || has_sheet { return {valid = false, err = {kind = .Bad_Option, keyword = "format"}} }
-		return html.check(src, plan, s, opts, sink, allocator, xml_opts)
-	case msgpack.Spec:
-		if has_dsv || has_yaml || has_xml || has_sheet { return {valid = false, err = {kind = .Bad_Option, keyword = "format"}} }
-		return msgpack.check(src, plan, s, opts, sink, allocator)
-	case arrow.Spec:
-		if has_dsv || has_yaml || has_xml || has_sheet { return {valid = false, err = {kind = .Bad_Option, keyword = "format"}} }
-		return arrow.check(src, plan, s, opts, sink, allocator)
-	case parquet.Spec:
-		if has_dsv || has_yaml || has_xml || has_sheet { return {valid = false, err = {kind = .Bad_Option, keyword = "format"}} }
-		return parquet.check(src, plan, s, opts, sink, allocator)
-	case sheet.Spec:
-		if has_dsv || has_yaml || has_xml { return {valid = false, err = {kind = .Bad_Option, keyword = "format"}} }
-		return sheet.check(src, plan, s, opts, sink, allocator, sheet_opts)
-	case dotenv.Spec:
-		if has_dsv || has_yaml || has_xml || has_sheet { return {valid = false, err = {kind = .Bad_Option, keyword = "format"}} }
-		return dotenv.check(src, plan, s, opts, sink, allocator)
-	case ini.Spec:
-		if has_dsv || has_yaml || has_xml || has_sheet { return {valid = false, err = {kind = .Bad_Option, keyword = "format"}} }
-		return ini.check(src, plan, s, opts, sink, allocator)
-	case hcl.Spec:
-		if has_dsv || has_yaml || has_xml || has_sheet { return {valid = false, err = {kind = .Bad_Option, keyword = "format"}} }
-		return hcl.check(src, plan, s, opts, sink, allocator)
+	case json.Spec:    return json.check(src, plan, s, opts, sink, allocator)
+	case toml.Spec:    return toml.check(src, plan, s, opts, sink, allocator)
+	case xml.Spec:     return xml.check(src, plan, s, opts, sink, allocator, xml_opts)
+	case dsv.Spec:     return dsv.check(src, plan, s, opts, sink, allocator, dsv_opts)
+	case cbor.Spec:    return cbor.check(src, plan, s, opts, sink, allocator)
+	case yaml.Spec:    return yaml.check(src, plan, s, opts, sink, allocator, yaml_opts)
+	case html.Spec:    return html.check(src, plan, s, opts, sink, allocator, xml_opts)
+	case msgpack.Spec: return msgpack.check(src, plan, s, opts, sink, allocator)
+	case arrow.Spec:   return arrow.check(src, plan, s, opts, sink, allocator)
+	case parquet.Spec: return parquet.check(src, plan, s, opts, sink, allocator)
+	case sheet.Spec:   return sheet.check(src, plan, s, opts, sink, allocator, sheet_opts)
+	case dotenv.Spec:  return dotenv.check(src, plan, s, opts, sink, allocator)
+	case ini.Spec:     return ini.check(src, plan, s, opts, sink, allocator)
+	case hcl.Spec:     return hcl.check(src, plan, s, opts, sink, allocator)
 	case nil:
 	}
 	return {valid = false, err = {kind = .Bad_Option, keyword = "spec"}}
@@ -716,30 +707,15 @@ resolve_edit_target :: proc "contextless" (ov: ^edit.Overlay, target: Spec, opts
 
 @(private = "file")
 same_edit_family :: proc "contextless" (base, target: Spec) -> bool {
-	switch b in base {
-	case json.Spec:    _, ok := target.(json.Spec); return ok
-	case toml.Spec:    _, ok := target.(toml.Spec); return ok
-	case xml.Spec:     _, ok := target.(xml.Spec); return ok
-	case cbor.Spec:    _, ok := target.(cbor.Spec); return ok
-	case yaml.Spec:    _, ok := target.(yaml.Spec); return ok
-	case msgpack.Spec: _, ok := target.(msgpack.Spec); return ok
-	case arrow.Spec:   _, ok := target.(arrow.Spec); return ok
-	case parquet.Spec: _, ok := target.(parquet.Spec); return ok
-	case sheet.Spec:
-		t, ok := target.(sheet.Spec)
-		return ok && b == t
-	case dsv.Spec:
-		t, ok := target.(dsv.Spec)
-		return ok && b == t
-	case html.Spec:
-		t, ok := target.(html.Spec)
-		return ok && b == t
-	case dotenv.Spec:  _, ok := target.(dotenv.Spec); return ok
-	case ini.Spec:     _, ok := target.(ini.Spec); return ok
-	case hcl.Spec:     _, ok := target.(hcl.Spec); return ok
-	case nil:
+	eb, ok_b := entry_of_spec(base)
+	et, ok_t := entry_of_spec(target)
+	if !ok_b || !ok_t || eb.family != et.family {
+		return false
 	}
-	return false
+	if eb.family == .Sheet || eb.family == .Dsv || eb.family == .Html {
+		return eb.id == et.id
+	}
+	return true
 }
 
 @(private = "file")

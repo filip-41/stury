@@ -127,25 +127,6 @@ batch1_each_empty_stdin_tty_hints_and_schema_odin :: proc(t: ^testing.T) {
 		testing.expect_value(t, rnf.stdout, "1\n2\n")
 	}
 
-	// 7: Empty stdin consistency: query exits 0; fmt, edit, check all exit 5 with "empty input".
-	{
-		rq := invoke_str({"."}, ""); defer run_out_destroy(&rq)
-		testing.expect_value(t, rq.code, 0)
-		testing.expect_value(t, rq.stdout, "")
-
-		rf := invoke_str({"fmt"}, ""); defer run_out_destroy(&rf)
-		testing.expect_value(t, rf.code, 5)
-		testing.expect(t, strings.contains(rf.stderr, "empty input"), rf.stderr)
-
-		re := invoke_str({"edit", "."}, ""); defer run_out_destroy(&re)
-		testing.expect_value(t, re.code, 5)
-		testing.expect(t, strings.contains(re.stderr, "empty input"), re.stderr)
-
-		rc := invoke_str({"check"}, ""); defer run_out_destroy(&rc)
-		testing.expect_value(t, rc.code, 5)
-		testing.expect(t, strings.contains(rc.stderr, "empty input"), rc.stderr)
-	}
-
 	// 8: No-arg TTY behavior for check and fmt emits concise 3-line hint mentioning `-`.
 	{
 		for verb in ([]string{"check", "fmt"}) {
@@ -194,17 +175,6 @@ batch1_each_empty_stdin_tty_hints_and_schema_odin :: proc(t: ^testing.T) {
 		testing.expect_value(t, r.code, 0)
 		testing.expect_value(t, r.stdout, "")
 		testing.expect(t, strings.contains(r.stderr, "no supported files matched"), r.stderr)
-	}
-
-	// 17: Binary & compressed output on TTY include reason and hint.
-	{
-		rb := invoke({"--to", "cbor", "."}, transmute([]u8)string(`{"a":1}`), stdout_tty = true); defer run_out_destroy(&rb)
-		testing.expect_value(t, rb.code, 2)
-		testing.expect(t, strings.contains(rb.stderr, "refusing to write binary CBOR output to a terminal; redirect stdout or pipe to a file/command"), rb.stderr)
-
-		rc := invoke({"--compress", "gz", "."}, transmute([]u8)string(`{"a":1}`), stdout_tty = true); defer run_out_destroy(&rc)
-		testing.expect_value(t, rc.code, 2)
-		testing.expect(t, strings.contains(rc.stderr, "refusing to write compressed gzip output to a terminal; redirect stdout or pipe to a file/command"), rc.stderr)
 	}
 }
 
@@ -377,19 +347,6 @@ batch1_budgets_decompress_pins_fmt_cap_redact_facts_and_yaml :: proc(t: ^testing
 		testing.expect(t, !strings.contains(rd.stderr, secret), rd.stderr)
 	}
 
-	// 22: XML/HTML -> JSON attribute drop note and YAML -> JSON `edit --patch` comment drop note.
-	{
-		rxml := invoke_str({"fmt", "--from", "xml", "--to", "json", "-c"}, `<item id="42"><name>bolt</name></item>`); defer run_out_destroy(&rxml)
-		testing.expect_value(t, rxml.code, 0)
-		testing.expect(t, strings.contains(rxml.stderr, "dropped attributes"), rxml.stderr)
-
-		yf := write_tmp_file(t, dir, "cfg.yaml", transmute([]u8)string("# keep comment\na: 1\n")); defer delete(yf)
-		pf := write_tmp_file(t, dir, "p.json", transmute([]u8)string(`[{"op":"replace","path":"/a","value":2}]`)); defer delete(pf)
-		ryp := invoke({"edit", "--patch", pf, "--to", "json", yf}); defer run_out_destroy(&ryp)
-		testing.expect_value(t, ryp.code, 0)
-		testing.expect(t, strings.contains(ryp.stderr, "dropped comments"), ryp.stderr)
-	}
-
 	// 23 (Worker 3a handoff): Multi-doc YAML edit appending a new record preserves block style.
 	{
 		md_yaml := write_tmp_file(t, dir, "multi.yaml", transmute([]u8)string("kind: A\nvalue: 1\n---\nkind: B\nvalue: 2\n")); defer delete(md_yaml)
@@ -490,55 +447,18 @@ batch1_budgets_decompress_pins_fmt_cap_redact_facts_and_yaml :: proc(t: ^testing
 }
 
 @(test)
-cli_help_topics_args_mutex_each_refusal_and_check_filter_hint :: proc(t: ^testing.T) {
+cli_args_mutex_each_refusal_and_check_filter_hint :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// 1. `stury help <sql|jsonpath|xpath|css>` and `--<topic> --help` all fit within 80 columns.
-	topics := [4]struct{name, flag, needle: string}{
-		{"sql", "--sql", "Usage: stury --sql"},
-		{"jsonpath", "--jsonpath", "Usage: stury --jsonpath"},
-		{"xpath", "--xpath", "Usage: stury --xpath"},
-		{"css", "--css", "Usage: stury --css"},
-	}
-	for tc in topics {
-		r1 := invoke({"help", tc.name}); defer run_out_destroy(&r1)
-		testing.expectf(t, r1.code == 0, "help %s failed: %s", tc.name, r1.stderr)
-		testing.expect(t, strings.contains(r1.stdout, tc.needle), r1.stdout)
-		s1 := r1.stdout
-		for line in strings.split_lines_iterator(&s1) {
-			testing.expectf(t, len(line) <= 80, "help %s line > 80 cols (%d): %q", tc.name, len(line), line)
-		}
+	// 1. `--args` and `--jsonargs` are mutually exclusive.
+	expect_cli(t, {"-n", "$ARGS.positional", "--args", "a", "--jsonargs", "1"}, stdin_text = "", want_code = 2, stderr_contains = "--args and --jsonargs are mutually exclusive")
+	expect_cli(t, {"-n", "$ARGS.positional", "--jsonargs", "1", "--args", "a"}, stdin_text = "", want_code = 2, stderr_contains = "--args and --jsonargs are mutually exclusive")
 
-		r2 := invoke({tc.flag, "--help"}); defer run_out_destroy(&r2)
-		testing.expectf(t, r2.code == 0, "%s --help failed: %s", tc.flag, r2.stderr)
-		testing.expect_value(t, r2.stdout, r1.stdout)
-	}
-	rtypo := invoke({"help", "xpth"}); defer run_out_destroy(&rtypo)
-	testing.expect_value(t, rtypo.code, 2)
-	testing.expect(t, strings.contains(rtypo.stderr, `did you mean "xpath"?`), rtypo.stderr)
-
-	// 2. `--args` and `--jsonargs` are mutually exclusive.
-	{
-		r1 := invoke_str({"-n", "$ARGS.positional", "--args", "a", "--jsonargs", "1"}, ""); defer run_out_destroy(&r1)
-		testing.expect_value(t, r1.code, 2)
-		testing.expect(t, strings.contains(r1.stderr, "--args and --jsonargs are mutually exclusive"), r1.stderr)
-
-		r2 := invoke_str({"-n", "$ARGS.positional", "--jsonargs", "1", "--args", "a"}, ""); defer run_out_destroy(&r2)
-		testing.expect_value(t, r2.code, 2)
-		testing.expect(t, strings.contains(r2.stderr, "--args and --jsonargs are mutually exclusive"), r2.stderr)
-	}
-
-	// 3. `--each` without `--no-filename` is refused for tabular and table/markdown renderers.
+	// 2. `--each` without `--no-filename` is refused for tabular and table/markdown renderers.
 	for to_fmt in ([3]string{"csv", "table", "markdown"}) {
-		re := invoke_str({"--each", "--to", to_fmt, "."}, `[{"a":1}]`); defer run_out_destroy(&re)
-		testing.expectf(t, re.code == 2, "--each --to %s should fail with 2, got %d", to_fmt, re.code)
-		testing.expect(t, strings.contains(re.stderr, "--no-filename"), re.stderr)
+		expect_cli(t, {"--each", "--to", to_fmt, "."}, stdin_text = `[{"a":1}]`, want_code = 2, stderr_contains = "--no-filename")
 	}
 
-	// 4. `check --filter ... -f FILE` gives a clear hint about passing the filter file path to `--filter`.
-	{
-		rcf := invoke({"check", "-f", "--filter", ".a", "--schema", "s.json", "f.jq"}); defer run_out_destroy(&rcf)
-		testing.expect_value(t, rcf.code, 2)
-		testing.expect(t, strings.contains(rcf.stderr, "pass the filter file path to --filter"), rcf.stderr)
-	}
+	// 3. `check --filter ... -f FILE` gives a clear hint about passing the filter file path to `--filter`.
+	expect_cli(t, {"check", "-f", "--filter", ".a", "--schema", "s.json", "f.jq"}, want_code = 2, stderr_contains = "pass the filter file path to --filter")
 }

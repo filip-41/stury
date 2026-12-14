@@ -216,7 +216,7 @@ decode_reference :: proc "contextless" (p: []u8) -> (n: int, r: rune, named: boo
 			n += 1
 		}
 		ok: bool
-		r, ok = predefined(p[1:n])
+		r, ok = spell.xml_predefined_entity(p[1:n])
 		return n + 1, r, !ok
 	}
 	base := rune(10)

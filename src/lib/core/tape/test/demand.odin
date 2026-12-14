@@ -193,25 +193,11 @@ demand_flat_names_dups_extremes_and_oom :: proc(t: ^testing.T) {
 	for i in 0 ..< len(long_path) {
 		long_path[i] = I(i)
 	}
-	Fail_After :: struct {
-		backing: runtime.Allocator,
-		allow:   int,
-	}
-	fail_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
-		f := (^Fail_After)(data)
-		if mode == .Alloc || mode == .Alloc_Non_Zeroed {
-			if f.allow == 0 {
-				return nil, .Out_Of_Memory
-			}
-			f.allow -= 1
-		}
-		return f.backing.procedure(f.backing.data, mode, size, alignment, old_memory, old_size, loc)
-	}
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, context.allocator)
 	defer mem.tracking_allocator_destroy(&track)
-	fa := Fail_After{backing = mem.tracking_allocator(&track), allow = 1}
-	_, oom_err := tape.demand_of({long_path}, allocator = {procedure = fail_proc, data = &fa})
+	fa := testkit.Failing{backing = mem.tracking_allocator(&track), fail_at = 1, sticky = true}
+	_, oom_err := tape.demand_of({long_path}, allocator = testkit.failing_allocator(&fa))
 	testing.expect_value(t, oom_err, runtime.Allocator_Error.Out_Of_Memory)
 	testing.expect_value(t, len(track.allocation_map), 0)
 
@@ -221,25 +207,8 @@ demand_flat_names_dups_extremes_and_oom :: proc(t: ^testing.T) {
 	_, derr := tape.demand_of(one_path[:], nil, nil, false, mem.nil_allocator())
 	testing.expect_value(t, derr, runtime.Allocator_Error.Out_Of_Memory)
 
-	Sized_Tracker :: struct {
-		backing: runtime.Allocator,
-		held:    int,
-	}
-	tracker := Sized_Tracker{backing = context.allocator}
-	track_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
-		tr := (^Sized_Tracker)(data)
-		res, err := tr.backing.procedure(tr.backing.data, mode, size, alignment, old_memory, old_size, loc)
-		if err == nil {
-			#partial switch mode {
-			case .Alloc, .Alloc_Non_Zeroed:
-				tr.held += len(res)
-			case .Free:
-				tr.held -= old_size
-			}
-		}
-		return res, err
-	}
-	talloc := runtime.Allocator{track_proc, &tracker}
+	tracker := testkit.Sized_Alloc{backing = context.allocator}
+	talloc := testkit.sized_allocator(&tracker)
 
 	d_small, err_s := tape.demand_of(one_path[:], nil, nil, false, talloc)
 	testing.expect_value(t, err_s, nil)

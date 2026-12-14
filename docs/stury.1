@@ -659,9 +659,11 @@ with ASCII RS (0x1E) after optional UTF\-8 BOM/whitespace (exits 2 unless
 Duplicate object/map key handling: \fBdefault\fR, \fBlast\fR, \fBfirst\fR,
 \fBall\fR, or \fBrefuse\fR. Ordinary query mode rejects \fBall\fR.
 .PP
-Format boundaries: \fBparquet\fR, \fBarrow\fR, \fBarrow:stream\fR,
-\fBxlsx\fR, and \fBods\fR are read, convert, and rewrite\-only (not
-splice\-edited by \fBedit\fR); \fBfmt \-\-to parquet\fR preserves the
+Format boundaries: \fBparquet\fR, \fBarrow\fR, and \fBarrow:stream\fR
+are read, convert, and rewrite\-only (not splice\-edited by \fBedit\fR);
+\fBxlsx\fR/\fBxlsm\fR and \fBods\fR support surgical \fBedit\fR (cell updates,
+row appends/deletes, new columns, formula/comment edits, and \fB\-\-all\-sheets\fR
+sheet add/rename/delete); \fBfmt \-\-to parquet\fR preserves the
 source Parquet schema; Arrow dictionary batches are not supported; XML and
 HTML attributes drop when converting to JSON (both \fBfmt\fR and query
 mode note dropped attributes on stderr when \fB\-\-with\-attrs\fR is
@@ -913,23 +915,34 @@ byte sequences instead of failing.
 Cap total expanded bytes from YAML aliases and internal DTD entities
 (default max(1 MiB, 100 * input_bytes)).
 .TP
-\fB\-\-sheet\fR \fIname|idx\fR, \fB\-\-all\-sheets\fR
-Select a worksheet by exact name or 0\-based index (or set the sheet name
-on single\-sheet \fB\-\-to xlsx\fR / \fB\-\-to ods\fR output), or read all
-worksheets as a single object \fB{sheet_name: [rows...]}\fR for XLSX and
-ODS workbooks.
-Mutually exclusive; \fB\-\-no\-header\fR also applies to XLSX and ODS.
+\fB\-\-sheet\fR \fIname|idx\fR, \fB\-\-out\-sheet\fR \fIname\fR, \fB\-\-all\-sheets\fR, \fB\-\-table\fR \fIname\fR, \fB\-\-range\fR \fIref\fR, \fB\-\-defined\-name\fR \fIname\fR
+Select a worksheet by exact name or 0\-based index, read all worksheets as
+\fB{sheet_name: [rows...]}\fR, select an Excel Table (\fB\-\-table\fR),
+select an A1 or open\-ended range (\fBA1:D10\fR, \fBA:D\fR, \fB2:100\fR, \fBA2:D\fR),
+or select a workbook defined name (\fB\-\-defined\-name\fR) on XLSX/XLSM and ODS
+inputs (also accepted per\-source via \fIpath#Sheet\fR, \fIpath#A1:D10\fR,
+\fIpath#table:Name\fR, or \fIpath#name:Name\fR).
+\fB\-\-out\-sheet\fR names the worksheet on single\-sheet \fB\-\-to xlsx\fR /
+\fB\-\-to ods\fR output.
+\fB\-\-no\-header\fR also applies to XLSX and ODS.
 .TP
 \fB\-\-header\-row\fR \fIn\fR
 Use 1\-based worksheet row \fIn\fR as the header row for XLSX/ODS input
 (rows above it are skipped; an absent row is an empty header with
 column\-letter keys). With \fB\-\-no\-header\fR, rows before \fIn\fR are dropped.
 .TP
-\fB\-\-skip\-hidden\-sheets\fR, \fB\-\-skip\-hidden\-rows\fR, \fB\-\-skip\-hidden\-cols\fR
+\fB\-\-skip\-hidden\-sheets\fR, \fB\-\-skip\-hidden\-rows\fR, \fB\-\-skip\-hidden\-cols\fR, \fB\-\-fill\-merged\fR
 Omit hidden/veryHidden sheets, hidden rows, or hidden columns on XLSX/ODS
-reads. Hidden content is included by default; \fBinspect\fR reports it.
-Spreadsheet output is value\-only: writes warn on stderr when a source
-workbook's formulas, merges, styles, or hidden state are dropped.
+reads, or propagate each merged range's top\-left cell across covered cells
+(\fB\-\-fill\-merged\fR). Hidden content is included by default; \fBinspect\fR
+reports it.
+.TP
+\fB\-\-xlsx\-freeze\-header\fR, \fB\-\-xlsx\-autofilter\fR, \fB\-\-xlsx\-auto\-width\fR, \fB\-\-xlsx\-shared\-strings\fR
+Opt\-in formatting on \fB\-\-to xlsx\fR output: freeze row 1, emit an
+\fBautoFilter\fR, auto\-size column widths, or intern strings in
+\fBsharedStrings.xml\fR. Direct spreadsheet writes preserve \fB.@formula\fR,
+\fB.@comment\fR, \fB.@link\fR, and native dates while warning on stderr when
+styles, merges, or hidden state are dropped.
 .SS Editing, Formatting, Diff, and Schema Options
 .TP
 .B \-i\fR, \fB\-\-in\-place\fR, \fB\-\-recursive\fR, \fB\-\-yes

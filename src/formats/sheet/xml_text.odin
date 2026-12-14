@@ -2,57 +2,15 @@ package sheet
 
 import "base:runtime"
 import "core:unicode/utf8"
-import "stury:lib/base/kernel"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
-// XML byte validation (SIMD ASCII fast path), entity decoding/validation, zero-copy text
+// XML byte validation (SIMD ASCII fast path via `spell`), entity decoding/validation, zero-copy text
 // accumulation, well-formedness checking, and XML character escaping.
-
-// Scans `b` for illegal XML 1.0 control bytes (< 0x20 except tab/LF/CR) and U+FFFE/U+FFFF.
-// Returns `(bad_pos, has_high)` where `bad_pos >= 0` is the first illegal byte offset, or `-1` if valid.
-@(private = "file")
-xml_scan_ctrl_and_high :: #force_inline proc "contextless" (b: []u8) -> (bad_pos: int, has_high: bool) #no_bounds_check {
-	n := len(b)
-	i := 0
-	when !kernel.NO_SIMD {
-		p := raw_data(b)
-		for i + 16 <= n {
-			if kernel.all_zero(kernel.control_or_high(kernel.load16(p[i:]), false)) {
-				i += 16
-				continue
-			}
-			end := i + 16
-			for j := i; j < end; j += 1 {
-				c := b[j]
-				if c < 0x20 {
-					if c != '\t' && c != '\n' && c != '\r' { return j, has_high }
-				} else if c >= 0x80 {
-					has_high = true
-					if c == 0xEF && j + 2 < n && b[j + 1] == 0xBF && (b[j + 2] == 0xBE || b[j + 2] == 0xBF) {
-						return j, has_high
-					}
-				}
-			}
-			i = end
-		}
-	}
-	for ; i < n; i += 1 {
-		c := b[i]
-		if c < 0x20 {
-			if c != '\t' && c != '\n' && c != '\r' { return i, has_high }
-		} else if c >= 0x80 {
-			has_high = true
-			if c == 0xEF && i + 2 < n && b[i + 1] == 0xBF && (b[i + 2] == 0xBE || b[i + 2] == 0xBF) {
-				return i, has_high
-			}
-		}
-	}
-	return -1, has_high
-}
 
 @(private, require_results)
 xml_validate_bytes :: proc(body: []u8, bom: int, lax_utf8: bool) -> (tolerated: bool, err: tape.Error) {
-	bad_pos, has_high := xml_scan_ctrl_and_high(body)
+	bad_pos, has_high := spell.xml_scan_ctrl_and_high(body)
 	if bad_pos >= 0 {
 		return false, fault_at(u64(bom + bad_pos), .Bad_Xml)
 	}
@@ -148,6 +106,8 @@ xml_unescape_append :: proc(dst: ^[dynamic]u8, raw: string, is_cdata: bool, has_
 		return nil
 	}
 
+	p := raw_data(b)
+	end := p[len(b):]
 	i := 0
 	for i < len(b) {
 		c := b[i]
@@ -172,127 +132,31 @@ xml_unescape_append :: proc(dst: ^[dynamic]u8, raw: string, is_cdata: bool, has_
 			continue
 		}
 
-		semi := -1
-		lim := min(len(b), i + 16)
-		for j in i + 1 ..< lim {
-			if b[j] == ';' {
-				semi = j
-				break
-			}
-		}
-		if semi < 0 {
+		rn, cp, st := spell.xml_basic_ref(p[i:], end)
+		if st != .Ok {
 			return fault_at(u64(i), .Bad_Xml)
 		}
-		ent := string(b[i + 1:semi])
-		switch ent {
-		case "amp":
-			if _, aerr := append(dst, '&'); aerr != nil { return aerr }
-		case "lt":
-			if _, aerr := append(dst, '<'); aerr != nil { return aerr }
-		case "gt":
-			if _, aerr := append(dst, '>'); aerr != nil { return aerr }
-		case "quot":
-			if _, aerr := append(dst, '"'); aerr != nil { return aerr }
-		case "apos":
-			if _, aerr := append(dst, '\''); aerr != nil { return aerr }
-		case:
-			if len(ent) < 2 || ent[0] != '#' {
-				return fault_at(u64(i), .Bad_Xml)
+		if cp < 0x80 {
+			if _, aerr := append(dst, u8(cp)); aerr != nil {
+				return aerr
 			}
-			cp, cp_ok := parse_xml_char_ref(ent[1:])
-			if !cp_ok {
-				return fault_at(u64(i), .Bad_Xml)
-			}
+		} else {
 			enc, enc_n := utf8.encode_rune(cp)
 			if _, aerr := append(dst, ..enc[:enc_n]); aerr != nil {
 				return aerr
 			}
 		}
-		i = semi + 1
+		i += rn
 	}
 	return nil
 }
 
 @(private, require_results)
 xml_validate_entities :: proc "contextless" (raw: string, base_pos: int) -> tape.Error {
-	b := transmute([]u8)raw
-	i := 0
-	for i < len(b) {
-		if b[i] != '&' {
-			i += 1
-			continue
-		}
-		semi := -1
-		lim := min(len(b), i + 16)
-		for j in i + 1 ..< lim {
-			if b[j] == ';' {
-				semi = j
-				break
-			}
-		}
-		if semi < 0 {
-			return fault_at(u64(base_pos + i), .Bad_Xml)
-		}
-		ent := string(b[i + 1:semi])
-		switch ent {
-		case "amp", "lt", "gt", "quot", "apos":
-		case:
-			if len(ent) < 2 || ent[0] != '#' {
-				return fault_at(u64(base_pos + i), .Bad_Xml)
-			}
-			if _, ok := parse_xml_char_ref(ent[1:]); !ok {
-				return fault_at(u64(base_pos + i), .Bad_Xml)
-			}
-		}
-		i = semi + 1
+	if bad := spell.xml_validate_basic_entities(transmute([]u8)raw); bad >= 0 {
+		return fault_at(u64(base_pos + bad), .Bad_Xml)
 	}
 	return nil
-}
-
-@(private = "file")
-parse_xml_char_ref :: proc "contextless" (body: string) -> (r: rune, ok: bool) {
-	if len(body) == 0 {
-		return 0, false
-	}
-	v := u32(0)
-	// XML 1.0 §4.1 requires lowercase `x` in hex character references (`&#x...;`).
-	if body[0] == 'x' {
-		if len(body) < 2 {
-			return 0, false
-		}
-		for c in transmute([]u8)body[1:] {
-			d: u32
-			switch {
-			case c >= '0' && c <= '9': d = u32(c - '0')
-			case c >= 'a' && c <= 'f': d = u32(c - 'a' + 10)
-			case c >= 'A' && c <= 'F': d = u32(c - 'A' + 10)
-			case: return 0, false
-			}
-			if v > 0x10FFFF {
-				return 0, false
-			}
-			v = v * 16 + d
-		}
-	} else {
-		for c in transmute([]u8)body {
-			if c < '0' || c > '9' {
-				return 0, false
-			}
-			if v > 0x10FFFF {
-				return 0, false
-			}
-			v = v * 10 + u32(c - '0')
-		}
-	}
-	// XML 1.0 valid Char production: #x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF].
-	valid := v == 0x09 || v == 0x0A || v == 0x0D ||
-		(v >= 0x20 && v <= 0xD7FF) ||
-		(v >= 0xE000 && v <= 0xFFFD) ||
-		(v >= 0x10000 && v <= 0x10FFFF)
-	if !valid {
-		return 0, false
-	}
-	return rune(v), true
 }
 
 // Decodes an attribute value, returning `attr.raw_val` directly when no entities or CR exist.
@@ -329,7 +193,7 @@ xml_validate_well_formed :: proc(
 
 @(private)
 xml_has_illegal_ctrl :: proc "contextless" (s: string) -> bool {
-	bad_pos, _ := xml_scan_ctrl_and_high(transmute([]u8)s)
+	bad_pos, _ := spell.xml_scan_ctrl_and_high(transmute([]u8)s)
 	return bad_pos >= 0
 }
 
@@ -358,6 +222,41 @@ xml_append_escaped :: proc(dst: ^[dynamic]u8, s: string) -> runtime.Allocator_Er
 		append(dst, ..b[start:]) or_return
 	}
 	return nil
+}
+
+// Single-pass XML text escaper that also reports whether `s` contained `\n`, `\r`, or `\t`
+// so `<t>` callers avoid a second pass over string bytes for `xml:space="preserve"`.
+@(private, require_results)
+xml_append_escaped_ws :: proc(dst: ^[dynamic]u8, s: string) -> (has_ctl_ws: bool, err: runtime.Allocator_Error) {
+	b := transmute([]u8)s
+	start := 0
+	for i := 0; i < len(b); i += 1 {
+		esc: string
+		switch b[i] {
+		case '&':  esc = "&amp;"
+		case '<':  esc = "&lt;"
+		case '>':  esc = "&gt;"
+		case '"':  esc = "&quot;"
+		case '\'': esc = "&apos;"
+		case '\r':
+			has_ctl_ws = true
+			esc = "&#13;"
+		case '\n', '\t':
+			has_ctl_ws = true
+			continue
+		case:
+			continue
+		}
+		if i > start {
+			append(dst, ..b[start:i]) or_return
+		}
+		append(dst, ..transmute([]u8)esc) or_return
+		start = i + 1
+	}
+	if start < len(b) {
+		append(dst, ..b[start:]) or_return
+	}
+	return has_ctl_ws, nil
 }
 
 // Escapes XML attribute values including `\n` and `\t` so XML 1.0 §3.3.3 attribute-value

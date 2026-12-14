@@ -43,8 +43,9 @@ Detail :: enum u8 {
 	Bad_Shared_String  = 10,
 	Bad_Cell           = 11,
 	Bad_Attribute      = 12,
-	Duplicate_Key      = 13,
-	Not_Addressable    = 14,
+	Duplicate_Key       = 13,
+	Not_Addressable     = 14,
+	Encrypted_Or_Legacy = 15,
 }
 
 @(private, rodata)
@@ -64,6 +65,7 @@ RULES := tape.Rules{"sheet", {
 	{"bad_attribute", "Malformed spreadsheet XML attribute value"},
 	{"duplicate_key", "Duplicate column header or sheet name"},
 	{"not_addressable", "Compressed spreadsheet entry cannot return a zero-copy source span"},
+	{"encrypted_or_legacy", "OLE2 compound binary file (password-protected/encrypted workbook or legacy .xls format is not supported)"},
 }}
 
 @(private)
@@ -83,7 +85,7 @@ FORMATS := [Spec]tape.Format{
 		name      = "xlsx",
 		id        = ID + 0,
 		caps      = CAPS,
-		facts     = {.Tag}, // native dates (see `tape.date_kind`)
+		facts     = {.Tag, .Formula, .Comment, .Link}, // native dates, formulas, cell comments, and hyperlinks
 		options   = .Sheet,
 		dups      = .Last,
 		bounds    = bounds,
@@ -98,7 +100,7 @@ FORMATS := [Spec]tape.Format{
 		name      = "ods",
 		id        = ID + 1,
 		caps      = CAPS,
-		facts     = {.Tag}, // native dates (see `tape.date_kind`)
+		facts     = {.Tag, .Formula, .Comment, .Link}, // native dates, formulas, cell comments, and hyperlinks
 		options   = .Sheet,
 		dups      = .Last,
 		bounds    = bounds,

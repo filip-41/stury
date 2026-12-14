@@ -1,5 +1,6 @@
 package engine_tests
 
+import "core:strings"
 import "core:testing"
 import "stury:formats/cbor"
 import "stury:formats/dsv"
@@ -139,6 +140,29 @@ registry_names_aliases_and_case_folding :: proc(t: ^testing.T) {
 		{"msgpack", .Msgpack, .Concatenated},
 		{"mpk", .Msgpack, .Concatenated},
 		{"msgpack:compact", .Msgpack_Compact, .Concatenated},
+		{"dotenv", .Dotenv, .Single},
+		{"env", .Dotenv, .Single},
+		{"hcl", .Hcl, .Single},
+		{"tf", .Hcl, .Single},
+		{"tfvars", .Hcl, .Single},
+		{"hcl2", .Hcl, .Single},
+		{"ini", .Ini, .Single},
+		{"cfg", .Ini, .Single},
+		{"xlsx", .Xlsx, .Elements},
+		{"xlsm", .Xlsx, .Elements},
+		{"excel", .Xlsx, .Elements},
+		{"ods", .Ods, .Elements},
+		{"opendocument", .Ods, .Elements},
+		{"odf", .Ods, .Elements},
+		{"arrow", .Arrow, .Elements},
+		{"feather", .Arrow, .Elements},
+		{"ipc", .Arrow, .Elements},
+		{"arrow:file", .Arrow, .Elements},
+		{"arrow:stream", .Arrow_Stream, .Elements},
+		{"arrows", .Arrow_Stream, .Elements},
+		{"parquet", .Parquet, .Elements},
+		{"pq", .Parquet, .Elements},
+		{"parq", .Parquet, .Elements},
 	}
 	for c in cases {
 		e1, ok1 := engine.format_by_name(c.name)
@@ -149,6 +173,9 @@ registry_names_aliases_and_case_folding :: proc(t: ^testing.T) {
 		testing.expectf(t, ok2, "format_and_framing_by_name(%q) failed", c.name)
 		testing.expect_value(t, e2.id, c.id)
 		testing.expect_value(t, fr, c.framing)
+		if c.id == .Arrow || c.id == .Arrow_Stream || c.id == .Parquet {
+			testing.expect(t, e2.binary && e2.supports_scan && !e2.tabular)
+		}
 	}
 
 	_, bad1 := engine.format_by_name("")
@@ -266,6 +293,38 @@ detect_paths_and_compression :: proc(t: ^testing.T) {
 		{"page.htm.zst", .Html, .Single, true},
 		{"payload.msgpack", .Msgpack, .Concatenated, true},
 		{"packet.mpk.bz2", .Msgpack, .Concatenated, true},
+		{".env", .Dotenv, .Single, true},
+		{"/srv/app/.env", .Dotenv, .Single, true},
+		{".env.local", .Dotenv, .Single, true},
+		{".env.production", .Dotenv, .Single, true},
+		{"config.env", .Dotenv, .Single, true},
+		{".env.gz", .Dotenv, .Single, true},
+		{".env.production.gz", .Dotenv, .Single, true},
+		{".env.production.zst", .Dotenv, .Single, true},
+		{".env.json", .Json, .Single, true},
+		{".env.yaml", .Yaml, .Single, true},
+		{".env.toml", .Toml_1_1, .Single, true},
+		{"main.tf", .Hcl, .Single, true},
+		{"prod.tfvars", .Hcl, .Single, true},
+		{"nomad.hcl", .Hcl, .Single, true},
+		{"main.tf.zst", .Hcl, .Single, true},
+		{"app.ini", .Ini, .Single, true},
+		{"service.cfg", .Ini, .Single, true},
+		{"app.ini.gz", .Ini, .Single, true},
+		{"service.cfg.zst", .Ini, .Single, true},
+		{"report.xlsx", .Xlsx, .Elements, true},
+		{"report.xlsx.gz", .Xlsx, .Elements, true},
+		{"macro.xlsm", .Xlsx, .Elements, true},
+		{"macro.xlsm.gz", .Xlsx, .Elements, true},
+		{"calc.ods", .Ods, .Elements, true},
+		{"calc.ods.zst", .Ods, .Elements, true},
+		{"table.parquet", .Parquet, .Elements, true},
+		{"table.pq.zst", .Parquet, .Elements, true},
+		{"table.parq.gz", .Parquet, .Elements, true},
+		{"data.arrow", .Arrow, .Elements, true},
+		{"data.feather.zst", .Arrow, .Elements, true},
+		{"batch.ipc", .Arrow, .Elements, true},
+		{"stream.arrows.zst", .Arrow_Stream, .Elements, true},
 		{".gitignore", .Json, .Single, false},
 		{"Makefile", .Json, .Single, false},
 		{"dir.json/noext", .Json, .Single, false},
@@ -335,6 +394,17 @@ detect_content_all_formats_and_framings :: proc(t: ^testing.T) {
 		{"empty", nil, .Json, .Single, false},
 		{"whitespace", transmute([]u8)string("   \n\t "), .Json, .Single, false},
 		{"unparsed", transmute([]u8)string(`{{{bad`), .Json, .Single, false},
+		{"dotenv export", transmute([]u8)string("export APP_ENV=production\nPORT=8080\n"), .Dotenv, .Single, true},
+		{"dotenv commented", transmute([]u8)string("# secrets\nexport\tTOKEN=abc\n"), .Dotenv, .Single, true},
+		{"dotenv brace comment", transmute([]u8)string("ENV=production\n# payload {\"a\":1}\n"), .Dotenv, .Single, true},
+		{"dotenv brace string", transmute([]u8)string("URL=\"https://example.com/{id}\"\nENV=prod\n"), .Dotenv, .Single, true},
+		{"dotenv var interp", transmute([]u8)string("MSG=\"hi ${USER}\"\nENV=prod\n"), .Dotenv, .Single, true},
+		{"hcl resource", transmute([]u8)string("resource \"aws_instance\" \"web\" {\n  ami = \"ami-123\"\n}\n"), .Hcl, .Single, true},
+		{"hcl slash comment", transmute([]u8)string("// tfvars\nregion = \"us-east-1\"\n"), .Hcl, .Single, true},
+		{"hcl null", transmute([]u8)string("x = null\n"), .Hcl, .Single, true},
+		{"hcl heredoc", transmute([]u8)string("msg = <<EOF\nhello\nEOF\n"), .Hcl, .Single, true},
+		{"ini section", transmute([]u8)string("; comment\n[server]\nhost = localhost\nport = 8080\n"), .Ini, .Single, true},
+		{"yaml doc inline list", transmute([]u8)string("---\nname: app\ntags: [web, api]\n"), .Yaml, .Single, true},
 	}
 
 	for c in cases {
@@ -344,6 +414,25 @@ detect_content_all_formats_and_framings :: proc(t: ^testing.T) {
 			testing.expectf(t, e.id == c.id, "detect(%s) id=%v, want %v", c.name, e.id, c.id)
 			testing.expectf(t, fr == c.framing, "detect(%s) framing=%v, want %v", c.name, fr, c.framing)
 		}
+	}
+
+	// Long `/* ... */` header still detects as `.Hcl`; YAML with inline `[web]` must NOT be misclassified as `.Ini`.
+	defer free_all(context.temp_allocator)
+	long_hdr := strings.concatenate({"/* ", strings.repeat("x", 1500, context.temp_allocator), " */\nresource \"null_resource\" \"a\" {}\n"}, context.temp_allocator)
+	dh2, _, okh2 := engine.detect_format(transmute([]u8)long_hdr)
+	testing.expectf(t, okh2 && dh2.id == .Hcl, "detect long-header hcl got (%v, %v)", dh2.id, okh2)
+
+	dy1, _, oky1 := engine.detect_format(transmute([]u8)string("name: app\ntags: [web]\n"))
+	testing.expectf(t, !(oky1 && dy1.id == .Ini), "yaml with [web] misclassified as INI")
+
+	// Binary magic detection for XLSX, ODS, Parquet, Arrow File, and Arrow Stream.
+	rows_json := transmute([]u8)string(`[{"id":1,"name":"ada","ok":true},{"id":2,"name":"bob","ok":false}]`)
+	for fid in ([?]engine.Format_Id{.Xlsx, .Ods, .Parquet, .Arrow, .Arrow_Stream}) {
+		bin, _, ferr := engine.format(rows_json, json.Spec.Json, engine.spec_of_id(fid))
+		testing.expectf(t, ferr == nil, "json->%v failed: %v", fid, ferr)
+		defer delete(bin)
+		de, dfr, dok := engine.detect_format(bin)
+		testing.expectf(t, dok && de.id == fid && dfr == .Elements, "detect(%v) got (%v, %v, %v)", fid, de.id, dfr, dok)
 	}
 
 	ec, frc, okc := engine.detect_format(cbor_seq)

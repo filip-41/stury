@@ -100,26 +100,10 @@ html_write_uses_zero_temp_allocator :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, nil)
 	defer html.destroy(&doc)
 
-	Temp_Guard :: struct {
-		allocs: int,
-	}
-	guard: Temp_Guard
+	guard := testkit.Failing{backing = context.allocator, fail_at = 0, sticky = true}
 	saved := context.temp_allocator
 	defer context.temp_allocator = saved
-	context.temp_allocator = {
-		procedure = proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
-			_ = mode
-			_ = size
-			_ = alignment
-			_ = old
-			_ = old_size
-			_ = loc
-			g := (^Temp_Guard)(data)
-			g.allocs += 1
-			return nil, .Out_Of_Memory
-		},
-		data = &guard,
-	}
+	context.temp_allocator = testkit.failing_allocator(&guard)
 
 	for pretty in ([2]bool{false, true}) {
 		opts := html.Write_Options{indent = 2} if pretty else html.Write_Options{}
@@ -128,7 +112,7 @@ html_write_uses_zero_temp_allocator :: proc(t: ^testing.T) {
 		testing.expect_value(t, dropped, tape.Facts{})
 		delete(text)
 	}
-	testing.expect_value(t, guard.allocs, 0)
+	testing.expect_value(t, guard.count, 0)
 }
 
 @(test)
@@ -641,66 +625,16 @@ nested_multi_variant_unions_rollback_and_rebase :: proc(t: ^testing.T) {
 	}
 
 	// 3. 10-deep nested multi-variant unions forcing `cx.trials` dynamic reallocation (>8) + inner container rebasing & rollback!
-	L1 :: union {
-		Inner_Dyn,
-		bool,
-	}
-	L2 :: union {
-		struct {
-			n: L1,
-			t: int,
-		},
-		bool,
-	}
-	L3 :: union {
-		struct {
-			n: L2,
-		},
-		bool,
-	}
-	L4 :: union {
-		struct {
-			n: L3,
-		},
-		bool,
-	}
-	L5 :: union {
-		struct {
-			n: L4,
-		},
-		bool,
-	}
-	L6 :: union {
-		struct {
-			n: L5,
-		},
-		bool,
-	}
-	L7 :: union {
-		struct {
-			n: L6,
-		},
-		bool,
-	}
-	L8 :: union {
-		struct {
-			n: L7,
-		},
-		bool,
-	}
-	L9 :: union {
-		struct {
-			n: L8,
-		},
-		bool,
-	}
-	L10 :: union {
-		struct {
-			n: L9,
-			w: int,
-		},
-		bool,
-	}
+	L1 :: union { Inner_Dyn, bool }
+	L2 :: union { struct { n: L1, t: int }, bool }
+	L3 :: union { struct { n: L2 }, bool }
+	L4 :: union { struct { n: L3 }, bool }
+	L5 :: union { struct { n: L4 }, bool }
+	L6 :: union { struct { n: L5 }, bool }
+	L7 :: union { struct { n: L6 }, bool }
+	L8 :: union { struct { n: L7 }, bool }
+	L9 :: union { struct { n: L8 }, bool }
+	L10 :: union { struct { n: L9, w: int }, bool }
 	{
 		// Deep fail after innermost [dynamic]int committed, failing at outermost `w`.
 		fail_deep := `<n><n><n><n><n><n><n><n><n>1</n><n>2</n></n></n></n></n></n></n></n><t>7</t></n><w>bad</w>`
@@ -1138,26 +1072,17 @@ unmarshal_time_and_required_tags :: proc(t: ^testing.T) {
 	testing.expect(t, d.event.at._nsec != 0)
 	testing.expect(t, d.event.at._nsec > d.event.when_._nsec)
 
-	// Missing required child field returns `.Missing_Field`.
-	miss_src := transmute([]u8)string(`<event id="e1"><note>no time</note></event>`)
-	d2: Doc
-	merr := html.unmarshal(miss_src, &d2, .Fragment, {}, {}, context.temp_allocator)
-	mf, is_mf := merr.(tape.Fault)
-	testing.expectf(t, is_mf && mf.kind == .Refused && typed.Typed_Refusal(mf.detail) == .Missing_Field, "got %v", merr)
-
-	// Missing required attribute on empty leaf element returns `.Missing_Field`.
-	miss_leaf := transmute([]u8)string(`<event></event>`)
-	d3: Doc
-	lerr := html.unmarshal(miss_leaf, &d3, .Fragment, {}, {}, context.temp_allocator)
-	lf, is_lf := lerr.(tape.Fault)
-	testing.expectf(t, is_lf && lf.kind == .Refused && typed.Typed_Refusal(lf.detail) == .Missing_Field, "got %v", lerr)
-
-	// Invalid date-time string returns `.Bad_Date_Time`.
-	bad_time := transmute([]u8)string(`<event id="e1"><when>not-a-date</when></event>`)
-	d4: Doc
-	berr := html.unmarshal(bad_time, &d4, .Fragment, {}, {}, context.temp_allocator)
-	bf, is_bf := berr.(tape.Fault)
-	testing.expectf(t, is_bf && bf.kind == .Refused && typed.Typed_Refusal(bf.detail) == .Bad_Date_Time, "got %v", berr)
+	// Missing required fields & invalid date-time string return expected Typed_Refusal.
+	for tc in ([?]struct { src: string, want: typed.Typed_Refusal }{
+		{`<event id="e1"><note>no time</note></event>`, .Missing_Field},
+		{`<event></event>`, .Missing_Field},
+		{`<event id="e1"><when>not-a-date</when></event>`, .Bad_Date_Time},
+	}) {
+		bad_d: Doc
+		rerr := html.unmarshal(transmute([]u8)tc.src, &bad_d, .Fragment, {}, {}, context.temp_allocator)
+		rf, is_rf := rerr.(tape.Fault)
+		testing.expectf(t, is_rf && rf.kind == .Refused && typed.Typed_Refusal(rf.detail) == tc.want, "%q: got %v, want %v", tc.src, rerr, tc.want)
+	}
 }
 
 @(test)
@@ -1325,16 +1250,10 @@ stream_verify_pretty_sink_edges_and_refusals :: proc(t: ^testing.T) {
 
 	// 5. Failing `io.Writer` sink propagates `io.Error` cleanly and reports empty `dropped`.
 	{
-		fail_sink_proc :: proc(stream_data: rawptr, mode: io.Stream_Mode, p: []byte, offset: i64, whence: io.Seek_From) -> (n: i64, err: io.Error) {
-			_, _, _, _ = stream_data, p, offset, whence
-			if mode == .Write { return 0, .Short_Write }
-			return 0, .Empty
-		}
 		fdoc, ferr := html.build(transmute([]u8)string(`<!DOCTYPE html><html><head></head><body><p>hi</p></body></html>`), .Html, {}, context.temp_allocator)
 		testing.expect_value(t, ferr, nil)
-		bad_w := io.Writer{procedure = fail_sink_proc}
-		dropped, werr := html.write_to(bad_w, &fdoc, .Html, {indent = 2}, context.temp_allocator)
-		testing.expect_value(t, werr, html.Write_Error(io.Error.Short_Write))
+		dropped, werr := html.write_to(testkit.eof_sink(), &fdoc, .Html, {indent = 2}, context.temp_allocator)
+		testing.expect_value(t, werr, html.Write_Error(io.Error.EOF))
 		testing.expect_value(t, dropped, tape.Facts{})
 	}
 
@@ -1535,34 +1454,27 @@ html_write_bounded_memory_and_oom_sweep :: proc(t: ^testing.T) {
 
 	for pretty in ([2]bool{false, true}) {
 		opts := html.Write_Options{indent = 2} if pretty else html.Write_Options{}
-		for k in 0 ..< 80 {
-			fail := testkit.Failing{backing = talloc, fail_at = k}
-			out, _, err := html.write(&oom_doc, .Html, opts, testkit.failing_allocator(&fail))
-			if err == nil {
-				delete(out, talloc)
+		for to_sink in ([2]bool{false, true}) {
+			for k in 0 ..< 80 {
+				fail := testkit.Failing{backing = talloc, fail_at = k}
+				err: html.Write_Error
+				if to_sink {
+					sink: strings.Builder
+					strings.builder_init(&sink, context.temp_allocator)
+					_, err = html.write_to(strings.to_writer(&sink), &oom_doc, .Html, opts, testkit.failing_allocator(&fail))
+				} else {
+					out: []u8
+					out, _, err = html.write(&oom_doc, .Html, opts, testkit.failing_allocator(&fail))
+					if err == nil { delete(out, talloc) }
+				}
 				testing.expect_value(t, len(track.allocation_map), 0)
 				testing.expect_value(t, len(track.bad_free_array), 0)
-				if !fail.failed { break }
-				continue
+				if err == nil {
+					if !fail.failed { break }
+				} else {
+					testing.expect_value(t, err, html.Write_Error(runtime.Allocator_Error.Out_Of_Memory))
+				}
 			}
-			testing.expect_value(t, err, html.Write_Error(runtime.Allocator_Error.Out_Of_Memory))
-			testing.expect_value(t, len(track.allocation_map), 0)
-			testing.expect_value(t, len(track.bad_free_array), 0)
-		}
-		for k in 0 ..< 80 {
-			fail := testkit.Failing{backing = talloc, fail_at = k}
-			sink: strings.Builder
-			strings.builder_init(&sink, context.temp_allocator)
-			_, err := html.write_to(strings.to_writer(&sink), &oom_doc, .Html, opts, testkit.failing_allocator(&fail))
-			if err == nil {
-				testing.expect_value(t, len(track.allocation_map), 0)
-				testing.expect_value(t, len(track.bad_free_array), 0)
-				if !fail.failed { break }
-				continue
-			}
-			testing.expect_value(t, err, html.Write_Error(runtime.Allocator_Error.Out_Of_Memory))
-			testing.expect_value(t, len(track.allocation_map), 0)
-			testing.expect_value(t, len(track.bad_free_array), 0)
 		}
 	}
 }

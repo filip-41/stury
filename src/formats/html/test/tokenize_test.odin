@@ -181,17 +181,6 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 		testing.expect_value(t, strings.count(fmt.tprint(r.errors), "duplicate-attribute"), 5)
 	}
 
-	@(private = "file")
-	refuse_alloc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
-		_ = data
-		_ = size
-		_ = alignment
-		_ = old
-		_ = old_size
-		_ = loc
-		return nil, .Out_Of_Memory if mode == .Alloc || mode == .Alloc_Non_Zeroed || mode == .Resize else .None
-	}
-
 	@(test)
 	attributes_out_of_memory :: proc(t: ^testing.T) {
 		testkit.deadline(t)
@@ -208,9 +197,11 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 			_ = tok
 			return .Next
 		}
-		_, err, _ := html.internal_tokenize(src, &nothing, ignore, allocator = runtime.Allocator{procedure = refuse_alloc})
+		fail := testkit.Failing{backing = context.allocator, fail_at = 0, sticky = true}
+		_, err, _ := html.internal_tokenize(src, &nothing, ignore, allocator = testkit.failing_allocator(&fail))
 		testing.expect_value(t, err, html.Error(runtime.Allocator_Error.Out_Of_Memory))
-		_, err, _ = html.internal_tokenize(src[:len(src) - 7], &nothing, ignore, allocator = runtime.Allocator{procedure = refuse_alloc})
+		fail = {backing = context.allocator, fail_at = 0, sticky = true}
+		_, err, _ = html.internal_tokenize(src[:len(src) - 7], &nothing, ignore, allocator = testkit.failing_allocator(&fail))
 		testing.expect(t, err == nil)
 	}
 

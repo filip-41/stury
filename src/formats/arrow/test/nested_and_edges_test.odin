@@ -937,34 +937,16 @@ arrow_safety_decimal256_empty_key_and_nested_multibatch :: proc(t: ^testing.T) {
 
 	// 1. Empty object key `[{"": 1}]` must round-trip cleanly without invalid free.
 	{
-		empty_k := `[{"":1},{"":2}]`
-		jdoc, jerr := json.build(transmute([]u8)empty_k)
-		testing.expect_value(t, jerr, nil)
-		defer tape.destroy(&jdoc)
-
-		ipc, _, werr := arrow.write(&jdoc, .File)
-		testing.expect_value(t, werr, nil)
+		ipc := arrow_write_json(t, `[{"":1},{"":2}]`)
 		defer delete(ipc)
-
-		doc, berr := arrow.build(ipc, .File)
-		testing.expect_value(t, berr, nil)
-		defer tape.destroy(&doc)
-
-		out_json, _, oerr := json.write(&doc)
-		testing.expect_value(t, oerr, nil)
-		defer delete(out_json)
-		testing.expect_value(t, string(out_json), `[{"":1},{"":2}]`)
+		out_json := arrow_readback_json(t, ipc, .File)
+		defer delete(transmute([]u8)out_json)
+		testing.expect_value(t, out_json, `[{"":1},{"":2}]`)
 	}
 
 	// 2. Multi-batch nested struct + formatted Date/Decimal columns (no mutation of `Schema.fields`).
 	{
-		json_txt := `[{"meta":{"a":1,"b":"x"}},{"meta":{"a":2,"b":"y"}},{"meta":{"a":3,"b":"z"}}]`
-		jdoc, jerr := json.build(transmute([]u8)json_txt)
-		testing.expect_value(t, jerr, nil)
-		defer tape.destroy(&jdoc)
-
-		ipc, _, werr := arrow.write(&jdoc, .Stream, {sort_keys = true}, {batch_rows = 1, compression = .LZ4_Frame})
-		testing.expect_value(t, werr, nil)
+		ipc := arrow_write_json(t, `[{"meta":{"a":1,"b":"x"}},{"meta":{"a":2,"b":"y"}},{"meta":{"a":3,"b":"z"}}]`, .Stream, {sort_keys = true}, {batch_rows = 1, compression = .LZ4_Frame})
 		defer delete(ipc)
 
 		rec := arrow.records_open(ipc, .Elements, .Stream)
@@ -974,13 +956,12 @@ arrow_safety_decimal256_empty_key_and_nested_multibatch :: proc(t: ^testing.T) {
 		n := arrow.records_scan(&rec, nil, recs[:], docs[:])
 		testing.expect_value(t, n, 3)
 		testing.expect_value(t, rec.err, nil)
+		wants := [3]string{`{"meta":{"a":1,"b":"x"}}`, `{"meta":{"a":2,"b":"y"}}`, `{"meta":{"a":3,"b":"z"}}`}
 		for i in 0 ..< n {
 			txt, _, jw := json.write(&docs[i])
 			testing.expect_value(t, jw, nil)
 			defer delete(txt)
-			if i == 0 { testing.expect_value(t, string(txt), `{"meta":{"a":1,"b":"x"}}`) }
-			if i == 1 { testing.expect_value(t, string(txt), `{"meta":{"a":2,"b":"y"}}`) }
-			if i == 2 { testing.expect_value(t, string(txt), `{"meta":{"a":3,"b":"z"}}`) }
+			testing.expect_value(t, string(txt), wants[i])
 		}
 	}
 
@@ -1158,19 +1139,11 @@ arrow_safety_decimal256_empty_key_and_nested_multibatch :: proc(t: ^testing.T) {
 
 	// 12. Nested List<List<Struct>> with sort_keys, long (>256B) escaped key, and explicit Null schema check.
 	{
-		jdoc, jerr := json.build(transmute([]u8)string(`[{"m":[[{"z":1,"a":2}]]}]`))
-		testing.expect_value(t, jerr, nil)
-		defer tape.destroy(&jdoc)
-		ipc, _, werr := arrow.write(&jdoc, .File, {sort_keys = true})
-		testing.expect_value(t, werr, nil)
+		ipc := arrow_write_json(t, `[{"m":[[{"z":1,"a":2}]]}]`, .File, {sort_keys = true})
 		defer delete(ipc)
-		doc, berr := arrow.build(ipc, .File)
-		testing.expect_value(t, berr, nil)
-		defer tape.destroy(&doc)
-		out, _, oerr := json.write(&doc)
-		testing.expect_value(t, oerr, nil)
-		defer delete(out)
-		testing.expect_value(t, string(out), `[{"m":[[{"a":2,"z":1}]]}]`)
+		out := arrow_readback_json(t, ipc, .File)
+		defer delete(transmute([]u8)out)
+		testing.expect_value(t, out, `[{"m":[[{"a":2,"z":1}]]}]`)
 
 		// Long escaped key (>256 bytes) exercises heap-allocated key decoding path cleanly.
 		sb: strings.Builder
@@ -1179,16 +1152,9 @@ arrow_safety_decimal256_empty_key_and_nested_multibatch :: proc(t: ^testing.T) {
 		strings.write_string(&sb, `[{"k\"`)
 		for _ in 0 ..< 300 { strings.write_byte(&sb, 'q') }
 		strings.write_string(&sb, `":42}]`)
-		ldoc, lerr := json.build(transmute([]u8)strings.to_string(sb))
-		testing.expect_value(t, lerr, nil)
-		defer tape.destroy(&ldoc)
-		lipc, _, lwerr := arrow.write(&ldoc, .File)
-		testing.expect_value(t, lwerr, nil)
+		lipc, rdoc := arrow_roundtrip_json(t, strings.to_string(sb), .File, arrow.DEFAULT_ENCODE_OPTIONS, true)
 		defer delete(lipc)
-		rdoc, rerr := arrow.build(lipc, .File)
-		testing.expect_value(t, rerr, nil)
 		defer tape.destroy(&rdoc)
-		testing.expect_value(t, arrow.validate(lipc, .File), nil)
 
 		// Explicit Null schema refuses non-null value.
 		ndoc, _ := json.build(transmute([]u8)string(`[{"n":1}]`))
@@ -1201,10 +1167,7 @@ arrow_safety_decimal256_empty_key_and_nested_multibatch :: proc(t: ^testing.T) {
 
 	// 13. arrow.scan emits `.Missing` answers for missing columns and OOB row Index.
 	{
-		jdoc, _ := json.build(transmute([]u8)string(`[{"a":1},{"a":2}]`))
-		defer tape.destroy(&jdoc)
-		ipc, _, werr := arrow.write(&jdoc, .File)
-		testing.expect_value(t, werr, nil)
+		ipc := arrow_write_json(t, `[{"a":1},{"a":2}]`)
 		defer delete(ipc)
 
 		p_miss := []tape.Step{tape.All{}, tape.Name("no_such_col")}
@@ -1232,12 +1195,7 @@ arrow_safety_decimal256_empty_key_and_nested_multibatch :: proc(t: ^testing.T) {
 
 	// 14. arrow.scan container-ending paths (.Keep, .Keep_Stubs, .Rest) on flat and nested Arrow IPC.
 	{
-		nested_src := `[{"id":0,"s":{"x":10,"y":20},"arr":[1,2,3]},{"id":1,"s":{"x":30,"y":40},"arr":[4,5]}]`
-		njdoc, njerr := json.build(transmute([]u8)nested_src)
-		testing.expect_value(t, njerr, nil)
-		defer tape.destroy(&njdoc)
-		nipc, _, nwerr := arrow.write(&njdoc, .File)
-		testing.expect_value(t, nwerr, nil)
+		nipc := arrow_write_json(t, `[{"id":0,"s":{"x":10,"y":20},"arr":[1,2,3]},{"id":1,"s":{"x":30,"y":40},"arr":[4,5]}]`)
 		defer delete(nipc)
 
 		// `.[1]` terminates at a row Object (`.Keep` + `.Rest`/`.Stop`).
@@ -1324,10 +1282,16 @@ arrow_safety_decimal256_empty_key_and_nested_multibatch :: proc(t: ^testing.T) {
 		testing.expect_value(t, knames[2], "arr")
 	}
 
-	// 15. UINT64 mixing `0` and `max(u64)` in both orders preserves exact u64, and invalid Float_Precision refused.
+	// 15. UINT64 mixing `0`/`-0` and `max(u64)` in both orders preserves exact u64, and invalid Float_Precision refused.
 	{
-		for pair in ([2]string{`[{"u":0},{"u":18446744073709551615}]`, `[{"u":18446744073709551615},{"u":0}]`}) {
-			jdoc, jerr := json.build(transmute([]u8)pair)
+		Pair :: struct { src, want: string }
+		for pair in ([4]Pair{
+			{`[{"u":0},{"u":18446744073709551615}]`, `[{"u":0},{"u":18446744073709551615}]`},
+			{`[{"u":18446744073709551615},{"u":0}]`, `[{"u":18446744073709551615},{"u":0}]`},
+			{`[{"u":-0},{"u":18446744073709551615}]`, `[{"u":0},{"u":18446744073709551615}]`},
+			{`[{"u":18446744073709551615},{"u":-0}]`, `[{"u":18446744073709551615},{"u":0}]`},
+		}) {
+			jdoc, jerr := json.build(transmute([]u8)pair.src)
 			testing.expect_value(t, jerr, nil)
 			defer tape.destroy(&jdoc)
 			ipc, _, werr := arrow.write(&jdoc, .File)
@@ -1339,7 +1303,7 @@ arrow_safety_decimal256_empty_key_and_nested_multibatch :: proc(t: ^testing.T) {
 			out, _, oerr := json.write(&doc)
 			testing.expect_value(t, oerr, nil)
 			defer delete(out)
-			testing.expect_value(t, string(out), pair)
+			testing.expect_value(t, string(out), pair.want)
 		}
 
 		jdoc, _ := json.build(transmute([]u8)string(`[{"x":1.5}]`))

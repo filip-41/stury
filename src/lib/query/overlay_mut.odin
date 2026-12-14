@@ -72,7 +72,7 @@ overlay_fact_read :: #force_no_inline proc(h: ^Heap, v: Value, kind: tape.Fact_K
 		case .Style:
 			if fo.style == .None { return NULL, .Ok }
 			return text_value(h, tape.STYLE_NAMES[fo.style])
-		case .Tag, .Anchor, .Alias, .Formula:
+		case .Tag, .Anchor, .Alias, .Formula, .Link:
 			if len(fo.values) > 0 { return text_value(h, fo.values[0]) }
 			return NULL, .Ok
 		case .Template_Syntax:
@@ -301,7 +301,7 @@ copy_base_node_facts :: proc(h: ^Heap, ov: ^edit.Overlay, dst: edit.Handle, d: ^
 			if num, ok := tape.fact_number(doc, f); ok && (num.kind == .Int || (num.kind == .Uint && num.bits <= u64(max(i64)))) {
 				edit.set_tag_number(ov, dst, i64(num.bits)) or_return
 			}
-		case .Tag, .Anchor, .Alias, .Formula:
+		case .Tag, .Anchor, .Alias, .Formula, .Link:
 			vals := [1]string{string(tape.fact_body(doc, f))}
 			edit.set_fact(ov, dst, f.kind, vals[:]) or_return
 		}

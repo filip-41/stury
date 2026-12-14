@@ -1044,7 +1044,6 @@ run_sampled_query :: proc(
 	}
 	defer reservoir_destroy(&resv)
 
-	has_cfg_rules := o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
 	has_open_err := false
 	skipped_bad := i64(0)
 
@@ -1054,13 +1053,9 @@ run_sampled_query :: proc(
 			continue
 		}
 		disp := "<stdin>" if p == "-" else p
-		file_o := o^
-		fp: File_Policy
-		if has_cfg_rules {
-			fp = resolve_file_policy(o, p, alloc)
-			file_o = options_with_policy(o, &fp)
-		}
-		defer if has_cfg_rules { file_policy_destroy(&fp) }
+		fpc := file_policy_ctx_init(o, p, alloc)
+		defer file_policy_ctx_destroy(&fpc)
+		file_o := fpc.opts
 
 		explicit_spec := file_spec_is_explicit(&file_o, p, alloc)
 		sp, fr := detect_file_spec(&file_o, p, alloc)
@@ -1152,14 +1147,10 @@ run_sampled_query :: proc(
 			input_view_release(&v)
 			return EXIT_USAGE
 		}
-		file_xml_desc: ^engine.Schema_Description
-		if file_o.xml_arrays == .Schema && file_o.schema_file != "" && .Xml_Arrays in fe.caps && xml_sc_cache != nil {
-			fsc, fsc_ok := schema_cache_get(xml_sc_cache, &file_o, file_o.schema_file, stderr_w, stdin_override, strict_ddl_checks = false)
-			if !fsc_ok {
-				input_view_release(&v)
-				return EXIT_USAGE
-			}
-			file_xml_desc = fsc.description
+		file_xml_desc, xml_ok := resolve_file_xml_schema_desc(&file_o, o, fe.caps, nil, xml_sc_cache, stdin_override, stderr_w)
+		if !xml_ok {
+			input_view_release(&v)
+			return EXIT_USAGE
 		}
 		ro := read_opts_of(&file_o, sp, nil, xml_transcoded = v.transcoded)
 

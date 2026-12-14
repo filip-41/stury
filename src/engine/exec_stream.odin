@@ -288,8 +288,9 @@ exec_records :: proc(
 
 	out_recs: [RECORD_BATCH_SIZE]tape.Record
 	docs: [RECORD_BATCH_SIZE]tape.Document
+	scan_read := tape.Read_Options{keep_origins = dec.keep_origins}
 	for {
-		n := tape.records_scan(recs, scan_dem, out_recs[:], docs[:], {}, opts.allocator)
+		n := tape.records_scan(recs, scan_dem, out_recs[:], docs[:], scan_read, opts.allocator)
 		if n == 0 {
 			break
 		}

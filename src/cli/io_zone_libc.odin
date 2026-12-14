@@ -78,6 +78,7 @@ when ODIN_OS == .Windows {
 	}
 }
 
+@(private)
 local_zone_at :: proc(data: rawptr, secs: i64) -> (jq.Zone, bool) {
 	zc := (^Zone_Cache)(data)
 	if zc == nil { return {offset = 0, name = "UTC"}, true }

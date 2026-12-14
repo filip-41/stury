@@ -15,6 +15,20 @@ import "stury:lib/schema/model"
 import "stury:lib/schema/rules"
 import "stury:testkit"
 
+hcl_ops :: proc() -> testkit.Edit_Ops {
+	return {
+		build = proc(_: rawptr, src: []u8, a: runtime.Allocator) -> (tape.Document, tape.Error) {
+			return hcl.build(src, .Hcl, {}, a)
+		},
+		commit = proc(_: rawptr, ov: ^edit.Overlay, opts: edit.Options, a: runtime.Allocator) -> (edit.Commit_Result, edit.Error) {
+			return hcl.commit(ov, .Hcl, opts, a)
+		},
+		commit_document = proc(_: rawptr, ov: ^edit.Overlay, opts: edit.Options, a: runtime.Allocator) -> (tape.Document, edit.Commit_Result, edit.Error) {
+			return hcl.commit_document(ov, .Hcl, opts, a)
+		},
+	}
+}
+
 // Helper: reads decoded text of a node into a freshly allocated string (freed by caller or temp_allocator).
 @(private = "file")
 read_text :: proc(doc: ^tape.Document, node: tape.Node_Index, allocator := context.temp_allocator) -> (string, bool) {
@@ -27,6 +41,45 @@ read_text :: proc(doc: ^tape.Document, node: tape.Node_Index, allocator := conte
 		return "", false
 	}
 	return tape.node_text(doc, node, buf)
+}
+
+@(private = "file")
+hcl_at :: proc(doc: ^tape.Document, path: ..tape.Step) -> (tape.Node_Index, tape.Presence) {
+	r := tape.Reader{doc, nil}
+	cur := tape.ROOT
+	for s in path {
+		p: tape.Presence
+		#partial switch v in s {
+		case tape.Name:
+			cur, p = tape.member(r, cur, string(v))
+		case tape.Index:
+			cur, p = tape.element(r, cur, int(v))
+		}
+		if p != .Found {
+			return tape.NO_NODE, p
+		}
+	}
+	return cur, .Found
+}
+
+@(private = "file")
+expect_members_text :: proc(t: ^testing.T, doc: ^tape.Document, parent: tape.Node_Index, pairs: [][2]string, loc := #caller_location) {
+	r := hcl.Reader{doc, nil}
+	for kv in pairs {
+		n, p := hcl.member(r, parent, kv[0])
+		testing.expectf(t, p == .Found, "member %q: presence=%v", kv[0], p, loc = loc)
+		if p != .Found {
+			continue
+		}
+		s, ok := read_text(doc, n)
+		testing.expectf(t, ok && s == kv[1], "member %q: got %q (ok=%v), want %q", kv[0], s, ok, kv[1], loc = loc)
+	}
+}
+
+@(private = "file")
+expect_single_fact :: proc(t: ^testing.T, doc: ^tape.Document, node: tape.Node_Index, kind: hcl.Fact_Kind, body: string, loc := #caller_location) {
+	fs := hcl.facts_of(doc, node)
+	testing.expectf(t, len(fs) == 1 && fs[0].kind == kind && string(tape.fact_body(doc, fs[0])) == body, "node %d: got %d facts", node, len(fs), loc = loc)
 }
 
 @(test)
@@ -266,36 +319,20 @@ tpl_dir = "%{if var.ok}yes%{else}no%{endif}"
 	testing.expect_value(t, err, nil)
 	r := hcl.Reader{&doc, nil}
 
-	n_plain, _ := hcl.member(r, hcl.ROOT, "plain")
-	// Plain ASCII string requires no decode flag.
-	testing.expect(t, (doc.nodes[n_plain].spelling & tape.SPELLING_DECODE) == 0)
-	s_plain, _ := read_text(&doc, n_plain)
-	testing.expect_value(t, s_plain, "hello world")
-
-	n_esc, _ := hcl.member(r, hcl.ROOT, "esc")
-	s_esc, ok_esc := read_text(&doc, n_esc)
-	testing.expect(t, ok_esc && s_esc == "a\nb\tc\"d\\e\rf")
-
-	n_uni, _ := hcl.member(r, hcl.ROOT, "uni")
-	s_uni, ok_uni := read_text(&doc, n_uni)
-	testing.expect(t, ok_uni && s_uni == "Aé😀")
-
-	n_surr, _ := hcl.member(r, hcl.ROOT, "surr")
-	s_surr, ok_surr := read_text(&doc, n_surr)
-	testing.expect(t, ok_surr && s_surr == "😀")
-
-	n_tpl, _ := hcl.member(r, hcl.ROOT, "tpl")
-	testing.expect(t, (doc.nodes[n_tpl].spelling & tape.SPELLING_DECODE) == 0)
-	s_tpl, _ := read_text(&doc, n_tpl)
-	testing.expect_value(t, s_tpl, "hi ${var.name}!")
-
-	n_te, _ := hcl.member(r, hcl.ROOT, "tpl_esc")
-	s_te, ok_te := read_text(&doc, n_te)
-	testing.expect(t, ok_te && s_te == `lit ${not_tpl} and %{not_dir} real ${merge({a = "x"}, var.b)}`)
-
-	n_td, _ := hcl.member(r, hcl.ROOT, "tpl_dir")
-	s_td, ok_td := read_text(&doc, n_td)
-	testing.expect(t, ok_td && s_td == "%{if var.ok}yes%{else}no%{endif}")
+	expect_members_text(t, &doc, hcl.ROOT, {
+		{"plain", "hello world"},
+		{"esc", "a\nb\tc\"d\\e\rf"},
+		{"uni", "Aé😀"},
+		{"surr", "😀"},
+		{"tpl", "hi ${var.name}!"},
+		{"tpl_esc", `lit ${not_tpl} and %{not_dir} real ${merge({a = "x"}, var.b)}`},
+		{"tpl_dir", "%{if var.ok}yes%{else}no%{endif}"},
+	})
+	// Plain ASCII string and live-template without escapes require no decode flag.
+	for k in ([?]string{"plain", "tpl"}) {
+		n, _ := hcl.member(r, hcl.ROOT, k)
+		testing.expect(t, (doc.nodes[n].spelling & tape.SPELLING_DECODE) == 0)
+	}
 }
 
 @(test)
@@ -315,31 +352,14 @@ hcl_heredocs_standard_indented_crlf_bare_cr_and_templates :: proc(t: ^testing.T)
 	doc, err := hcl.build(src)
 	defer hcl.destroy(&doc)
 	testing.expect_value(t, err, nil)
-	r := hcl.Reader{&doc, nil}
-
-	n_raw, _ := hcl.member(r, hcl.ROOT, "raw")
-	s_raw, ok1 := read_text(&doc, n_raw)
-	testing.expect(t, ok1 && s_raw == "  line1\n  line2\n")
-
-	n_emp, _ := hcl.member(r, hcl.ROOT, "empty")
-	s_emp, ok2 := read_text(&doc, n_emp)
-	testing.expect(t, ok2 && s_emp == "")
-
-	n_ind, _ := hcl.member(r, hcl.ROOT, "ind")
-	s_ind, ok3 := read_text(&doc, n_ind)
-	testing.expect(t, ok3 && s_ind == "alpha\n  beta\n\ngamma\n")
-
-	n_crlf, _ := hcl.member(r, hcl.ROOT, "crlf")
-	s_crlf, ok4 := read_text(&doc, n_crlf)
-	testing.expect(t, ok4 && s_crlf == "one\n\n  two\n")
-
-	n_bcr, _ := hcl.member(r, hcl.ROOT, "bare_cr")
-	s_bcr, ok5 := read_text(&doc, n_bcr)
-	testing.expect(t, ok5 && s_bcr == "a\rb\n")
-
-	n_tpl, _ := hcl.member(r, hcl.ROOT, "tpl")
-	s_tpl, ok6 := read_text(&doc, n_tpl)
-	testing.expect(t, ok6 && s_tpl == "${escaped} ${var.x} %{dir}\n")
+	expect_members_text(t, &doc, hcl.ROOT, {
+		{"raw", "  line1\n  line2\n"},
+		{"empty", ""},
+		{"ind", "alpha\n  beta\n\ngamma\n"},
+		{"crlf", "one\n\n  two\n"},
+		{"bare_cr", "a\rb\n"},
+		{"tpl", "${escaped} ${var.x} %{dir}\n"},
+	})
 
 	// Strict closing marker: trailing space after closing marker does NOT close the heredoc.
 	bad_hd := transmute([]u8)string("x = <<EOF\nhello\nEOF \n")
@@ -579,45 +599,33 @@ expr = var.region
 	testing.expect(t, strings.contains(string(wt), `greeting = "caf\u00e9 $${x}"`))
 	testing.expect(t, strings.contains(string(wt), "\t\"123\" = 7"))
 
-	// Refuse non-object root
-	w_bad_root: hcl.Writer
-	testing.expect_value(t, hcl.writer_start(&w_bad_root), nil)
-	testing.expect_value(t, hcl.token(&w_bad_root, .Array), nil)
-	testing.expect_value(t, hcl.token(&w_bad_root, .Close), nil)
-	_, rerr := hcl.writer_end(&w_bad_root)
-	ref, is_ref := rerr.(write.Refused)
-	testing.expect(t, is_ref && ref.why == .No_Spelling)
-
-	// Refuse invalid top-level identifier key
-	w_bad_key: hcl.Writer
-	testing.expect_value(t, hcl.writer_start(&w_bad_key), nil)
-	testing.expect_value(t, hcl.token(&w_bad_key, .Object), nil)
-	testing.expect_value(t, hcl.token(&w_bad_key, .Key, "not valid key"), nil)
-	testing.expect_value(t, hcl.token(&w_bad_key, .Number, "1"), nil)
-	testing.expect_value(t, hcl.token(&w_bad_key, .Close), nil)
-	_, kerr := hcl.writer_end(&w_bad_key)
-	kref, is_kref := kerr.(write.Refused)
-	testing.expect(t, is_kref && kref.why == .No_Spelling)
-
-	// Refuse duplicate key
-	w_dup: hcl.Writer
-	testing.expect_value(t, hcl.writer_start(&w_dup), nil)
-	testing.expect_value(t, hcl.token(&w_dup, .Object), nil)
-	testing.expect_value(t, hcl.token(&w_dup, .Key, "x"), nil)
-	testing.expect_value(t, hcl.token(&w_dup, .Number, "1"), nil)
-	testing.expect_value(t, hcl.token(&w_dup, .Key, "x"), nil)
-	testing.expect_value(t, hcl.token(&w_dup, .Number, "2"), nil)
-	testing.expect_value(t, hcl.token(&w_dup, .Close), nil)
-	dup_out, derr2 := hcl.writer_end(&w_dup)
-	defer delete(dup_out)
-	dref, is_dref := derr2.(write.Refused)
-	testing.expect(t, is_dref && dref.why == .No_Spelling)
+	// Refuse non-object root, invalid top-level identifier key, and duplicate key.
+	Tok :: struct {
+		kind: hcl.Token_Kind,
+		text: string,
+	}
+	for seq in ([?][]Tok{
+		{{.Array, ""}, {.Close, ""}},
+		{{.Object, ""}, {.Key, "not valid key"}, {.Number, "1"}, {.Close, ""}},
+		{{.Object, ""}, {.Key, "x"}, {.Number, "1"}, {.Key, "x"}, {.Number, "2"}, {.Close, ""}},
+	}) {
+		wr: hcl.Writer
+		testing.expect_value(t, hcl.writer_start(&wr), nil)
+		for tk in seq {
+			testing.expect_value(t, hcl.token(&wr, tk.kind, tk.text), nil)
+		}
+		bad_out, rerr := hcl.writer_end(&wr)
+		defer delete(bad_out)
+		ref, is_ref := rerr.(write.Refused)
+		testing.expect(t, is_ref && ref.why == .No_Spelling)
+	}
 }
 
 @(test)
 hcl_lossless_edit_commit_and_commit_document :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	alloc := runtime.heap_allocator()
+	ops := hcl_ops()
 
 	src_str := `# Production infrastructure
 # Keep every single comment and alignment!
@@ -629,37 +637,23 @@ resource "aws_instance" "web" {
   ports         = [80, 443]
 }
 `
-	src := transmute([]u8)src_str
-	doc, err := hcl.build(src, .Hcl, {}, alloc)
-	defer tape.destroy_document(&doc)
-	testing.expect_value(t, err, nil)
 
 	// 1. Clean overlay -> verbatim byte-for-byte pass-through.
-	{
-		ov: hcl.Overlay
-		testing.expect_value(t, hcl.edit_init(&ov, &doc, alloc), nil)
-		defer hcl.edit_destroy(&ov)
-		res, cerr := hcl.commit(&ov, .Hcl, {}, alloc)
+	if res, ok := testkit.run_edit(t, ops, src_str, nil, {}, alloc); ok {
 		defer edit.destroy_commit_result(&res)
-		testing.expect_value(t, cerr, nil)
 		testing.expect_value(t, string(res.bytes), src_str)
 		testing.expect_value(t, len(res.splices), 0)
 	}
 
 	// 2. In-place scalar edit inside labeled block + inside tuple -> minimal `subtree_only` splices!
-	{
-		ov: hcl.Overlay
-		testing.expect_value(t, hcl.edit_init(&ov, &doc, alloc), nil)
-		defer hcl.edit_destroy(&ov)
-		_, e1 := edit.set_path(&ov, {tape.Name("resource"), tape.Name("aws_instance"), tape.Name("web"), tape.Name("ami")}, edit.val_string("ami-new"))
-		testing.expect_value(t, e1, nil)
-		_, e2 := edit.set_path(&ov, {tape.Name("resource"), tape.Name("aws_instance"), tape.Name("web"), tape.Name("ports"), tape.Index(1)}, edit.val_int(8443))
-		testing.expect_value(t, e2, nil)
-
-		new_doc, res, cerr := hcl.commit_document(&ov, .Hcl, {}, alloc)
+	if new_doc, res, ok := testkit.run_edit_doc(t, ops, src_str, proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, e1 := edit.set_path(ov, {tape.Name("resource"), tape.Name("aws_instance"), tape.Name("web"), tape.Name("ami")}, edit.val_string("ami-new"))
+		testing.expect_value(tt, e1, nil)
+		_, e2 := edit.set_path(ov, {tape.Name("resource"), tape.Name("aws_instance"), tape.Name("web"), tape.Name("ports"), tape.Index(1)}, edit.val_int(8443))
+		testing.expect_value(tt, e2, nil)
+	}, {}, alloc); ok {
 		defer tape.destroy_document(&new_doc)
 		defer edit.destroy_commit_result(&res)
-		testing.expect_value(t, cerr, nil)
 		testing.expect_value(t, len(res.splices), 2)
 		testing.expect(t, res.splices[0].subtree_only && res.splices[1].subtree_only)
 
@@ -675,35 +669,24 @@ resource "aws_instance" "web" {
 `
 		testing.expect_value(t, string(res.bytes), want)
 
-		// Verify spliced `new_doc` matches updated values.
-		nr := tape.Reader{&new_doc, nil}
-		r_n, _ := tape.member(nr, tape.ROOT, "resource")
-		a_n, _ := tape.member(nr, r_n, "aws_instance")
-		w_n, _ := tape.member(nr, a_n, "web")
-		ami_n, _ := tape.member(nr, w_n, "ami")
+		ami_n, _ := hcl_at(&new_doc, tape.Name("resource"), tape.Name("aws_instance"), tape.Name("web"), tape.Name("ami"))
 		buf: [32]u8
-		ami_txt, ok := tape.node_text(&new_doc, ami_n, buf[:])
-		testing.expect(t, ok && ami_txt == "ami-new")
-		ports_n, _ := tape.member(nr, w_n, "ports")
-		p1_n, _ := tape.element(nr, ports_n, 1)
+		ami_txt, tok := tape.node_text(&new_doc, ami_n, buf[:])
+		testing.expect(t, tok && ami_txt == "ami-new")
+		p1_n, _ := hcl_at(&new_doc, tape.Name("resource"), tape.Name("aws_instance"), tape.Name("web"), tape.Name("ports"), tape.Index(1))
 		p1_num, nok := tape.node_number(&new_doc, p1_n)
 		testing.expect(t, nok && p1_num == hcl.Number{8443, .Int})
 	}
 
 	// 3. Top-level insertion, rename, and deletion.
-	{
-		ov: hcl.Overlay
-		testing.expect_value(t, hcl.edit_init(&ov, &doc, alloc), nil)
-		defer hcl.edit_destroy(&ov)
-		root_h, _ := edit.ensure_root(&ov)
-		testing.expect_value(t, edit.rename_member(&ov, root_h, "region", "aws_region"), nil)
-		_, ins_err := edit.insert_member(&ov, root_h, -1, "env", edit.val_string("prod"))
-		testing.expect_value(t, ins_err, nil)
-
-		new_doc, res, cerr := hcl.commit_document(&ov, .Hcl, {}, alloc)
+	if new_doc, res, ok := testkit.run_edit_doc(t, ops, src_str, proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		root_h, _ := edit.ensure_root(ov)
+		testing.expect_value(tt, edit.rename_member(ov, root_h, "region", "aws_region"), nil)
+		_, ins_err := edit.insert_member(ov, root_h, -1, "env", edit.val_string("prod"))
+		testing.expect_value(tt, ins_err, nil)
+	}, {}, alloc); ok {
 		defer tape.destroy_document(&new_doc)
 		defer edit.destroy_commit_result(&res)
-		testing.expect_value(t, cerr, nil)
 		got := string(res.bytes)
 		testing.expect(t, strings.contains(got, `aws_region = "us-east-1" # primary region`))
 		testing.expect(t, strings.contains(got, `env = "prod"`))
@@ -713,14 +696,9 @@ resource "aws_instance" "web" {
 	}
 
 	// 4. `--reflow` produces clean canonical HCL2 preserving comments.
-	{
-		ov: hcl.Overlay
-		testing.expect_value(t, hcl.edit_init(&ov, &doc, alloc), nil)
-		defer hcl.edit_destroy(&ov)
-		new_doc, res, cerr := hcl.commit_document(&ov, .Hcl, {reflow = true}, alloc)
+	if new_doc, res, ok := testkit.run_edit_doc(t, ops, src_str, nil, {reflow = true}, alloc); ok {
 		defer tape.destroy_document(&new_doc)
 		defer edit.destroy_commit_result(&res)
-		testing.expect_value(t, cerr, nil)
 		testing.expect(t, len(res.rewritten) > 0)
 		testing.expect(t, strings.contains(string(res.bytes), "# primary region"))
 	}
@@ -983,6 +961,7 @@ hcl_wide_1000_block_scaling :: proc(t: ^testing.T) {
 hcl_nested_block_array_edit_heredoc_edit_and_escaped_keys :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	alloc := runtime.heap_allocator()
+	ops := hcl_ops()
 
 	// 1. In-place edit inside promoted repeated block array inside labeled block + heredoc scalar replacement.
 	src_str := `# Security group
@@ -1002,28 +981,18 @@ EOF
 }
 extra = 1
 `
-	src := transmute([]u8)src_str
-	doc, err := hcl.build(src, .Hcl, {}, alloc)
-	defer tape.destroy_document(&doc)
-	testing.expect_value(t, err, nil)
+	if new_doc, res, ok := testkit.run_edit_doc(t, ops, src_str, proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, e1 := edit.set_path(ov, {tape.Name("resource"), tape.Name("aws_security_group"), tape.Name("web"), tape.Name("description")}, edit.val_string("updated"))
+		testing.expect_value(tt, e1, nil)
+		_, e2 := edit.set_path(ov, {tape.Name("resource"), tape.Name("aws_security_group"), tape.Name("web"), tape.Name("ingress"), tape.Index(0), tape.Name("to_port")}, edit.val_int(8080))
+		testing.expect_value(tt, e2, nil)
+	}, {}, alloc); ok {
+		defer tape.destroy_document(&new_doc)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, len(res.splices), 2)
+		testing.expect(t, res.splices[0].subtree_only && res.splices[1].subtree_only)
 
-	ov: hcl.Overlay
-	testing.expect_value(t, hcl.edit_init(&ov, &doc, alloc), nil)
-	defer hcl.edit_destroy(&ov)
-
-	_, e1 := edit.set_path(&ov, {tape.Name("resource"), tape.Name("aws_security_group"), tape.Name("web"), tape.Name("description")}, edit.val_string("updated"))
-	testing.expect_value(t, e1, nil)
-	_, e2 := edit.set_path(&ov, {tape.Name("resource"), tape.Name("aws_security_group"), tape.Name("web"), tape.Name("ingress"), tape.Index(0), tape.Name("to_port")}, edit.val_int(8080))
-	testing.expect_value(t, e2, nil)
-
-	new_doc, res, cerr := hcl.commit_document(&ov, .Hcl, {}, alloc)
-	defer tape.destroy_document(&new_doc)
-	defer edit.destroy_commit_result(&res)
-	testing.expect_value(t, cerr, nil)
-	testing.expect_value(t, len(res.splices), 2)
-	testing.expect(t, res.splices[0].subtree_only && res.splices[1].subtree_only)
-
-	want := `# Security group
+		want := `# Security group
 resource "aws_security_group" "web" {
   description = "updated"
   ingress {
@@ -1037,32 +1006,25 @@ resource "aws_security_group" "web" {
 }
 extra = 1
 `
-	testing.expect_value(t, string(res.bytes), want)
+		testing.expect_value(t, string(res.bytes), want)
+	}
 
 	// 2. Top-level attribute deletion via splice, and block deletion via clean full-document fallback.
-	{
-		ov2: hcl.Overlay
-		testing.expect_value(t, hcl.edit_init(&ov2, &doc, alloc), nil)
-		defer hcl.edit_destroy(&ov2)
-		rh, _ := edit.ensure_root(&ov2)
-		testing.expect_value(t, edit.del_member(&ov2, rh, "extra"), nil)
-		d2, r2, ce2 := hcl.commit_document(&ov2, .Hcl, {}, alloc)
+	if d2, r2, ok := testkit.run_edit_doc(t, ops, src_str, proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, _ := edit.ensure_root(ov)
+		testing.expect_value(tt, edit.del_member(ov, rh, "extra"), nil)
+	}, {}, alloc); ok {
 		defer tape.destroy_document(&d2)
 		defer edit.destroy_commit_result(&r2)
-		testing.expect_value(t, ce2, nil)
 		testing.expect(t, !strings.contains(string(r2.bytes), "extra = 1"))
 		testing.expect(t, strings.contains(string(r2.bytes), `resource "aws_security_group" "web"`))
 	}
-	{
-		ov3: hcl.Overlay
-		testing.expect_value(t, hcl.edit_init(&ov3, &doc, alloc), nil)
-		defer hcl.edit_destroy(&ov3)
-		rh, _ := edit.ensure_root(&ov3)
-		testing.expect_value(t, edit.del_member(&ov3, rh, "resource"), nil)
-		d3, r3, ce3 := hcl.commit_document(&ov3, .Hcl, {}, alloc)
+	if d3, r3, ok := testkit.run_edit_doc(t, ops, src_str, proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, _ := edit.ensure_root(ov)
+		testing.expect_value(tt, edit.del_member(ov, rh, "resource"), nil)
+	}, {}, alloc); ok {
 		defer tape.destroy_document(&d3)
 		defer edit.destroy_commit_result(&r3)
-		testing.expect_value(t, ce3, nil)
 		testing.expect_value(t, string(r3.bytes), "extra = 1\n")
 	}
 
@@ -1120,43 +1082,23 @@ tpl_utf8 = "${var.x # café
 	r := hcl.Reader{&doc, nil}
 
 	// `ami = var.ami // ubuntu` parses cleanly with inline comment.
-	n_ami, p_ami := hcl.member(r, hcl.ROOT, "ami")
-	testing.expect_value(t, p_ami, hcl.Presence.Found)
-	s_ami, _ := read_text(&doc, n_ami)
-	testing.expect_value(t, s_ami, "var.ami")
-	f_ami := hcl.facts_of(&doc, n_ami)
-	testing.expect(t, len(f_ami) == 1 && f_ami[0].kind == .Comment_Inline && string(tape.fact_body(&doc, f_ami[0])) == " ubuntu")
-
+	expect_members_text(t, &doc, hcl.ROOT, {{"ami", "var.ami"}, {"div", "var.a / var.b"}})
+	n_ami, _ := hcl.member(r, hcl.ROOT, "ami")
+	expect_single_fact(t, &doc, n_ami, .Comment_Inline, " ubuntu")
 	n_ami2, _ := hcl.member(r, hcl.ROOT, "ami2")
-	f_ami2 := hcl.facts_of(&doc, n_ami2)
-	testing.expect(t, len(f_ami2) == 1 && f_ami2[0].kind == .Comment_Inline && string(tape.fact_body(&doc, f_ami2[0])) == " block comment ")
+	expect_single_fact(t, &doc, n_ami2, .Comment_Inline, " block comment ")
 
-	n_div, _ := hcl.member(r, hcl.ROOT, "div")
-	s_div, _ := read_text(&doc, n_div)
-	testing.expect_value(t, s_div, "var.a / var.b")
-
-	// Inline `/* ... */` preserved on tuple elements and object entries.
-	n_tup, _ := hcl.member(r, hcl.ROOT, "tup")
-	e0, _ := hcl.element(r, n_tup, 0)
-	e1, _ := hcl.element(r, n_tup, 1)
-	fe0 := hcl.facts_of(&doc, e0)
-	fe1 := hcl.facts_of(&doc, e1)
-	testing.expect(t, len(fe0) == 1 && fe0[0].kind == .Comment_Inline && string(tape.fact_body(&doc, fe0[0])) == " elem1 ")
-	testing.expect(t, len(fe1) == 1 && fe1[0].kind == .Comment_Inline && string(tape.fact_body(&doc, fe1[0])) == " elem2 ")
-
-	// Comment before newline-separated comma attaches to following element (not orphaned).
-	n_tup2, _ := hcl.member(r, hcl.ROOT, "tup2")
-	t2_1, _ := hcl.element(r, n_tup2, 1)
-	ft2_1 := hcl.facts_of(&doc, t2_1)
-	testing.expect(t, len(ft2_1) == 1 && ft2_1[0].kind == .Comment && string(tape.fact_body(&doc, ft2_1[0])) == " before comma")
-
-	n_obj, _ := hcl.member(r, hcl.ROOT, "obj")
-	oa, _ := hcl.member(r, n_obj, "a")
-	ob, _ := hcl.member(r, n_obj, "b")
-	foa := hcl.facts_of(&doc, oa)
-	fob := hcl.facts_of(&doc, ob)
-	testing.expect(t, len(foa) == 1 && foa[0].kind == .Comment_Inline && string(tape.fact_body(&doc, foa[0])) == " obj_a ")
-	testing.expect(t, len(fob) == 1 && fob[0].kind == .Comment_Inline && string(tape.fact_body(&doc, fob[0])) == " obj_b ")
+	// Inline `/* ... */` preserved on tuple elements and object entries; comment before newline-separated comma attaches to following element.
+	e0, _ := hcl_at(&doc, tape.Name("tup"), tape.Index(0))
+	e1, _ := hcl_at(&doc, tape.Name("tup"), tape.Index(1))
+	t2_1, _ := hcl_at(&doc, tape.Name("tup2"), tape.Index(1))
+	oa, _ := hcl_at(&doc, tape.Name("obj"), tape.Name("a"))
+	ob, _ := hcl_at(&doc, tape.Name("obj"), tape.Name("b"))
+	expect_single_fact(t, &doc, e0, .Comment_Inline, " elem1 ")
+	expect_single_fact(t, &doc, e1, .Comment_Inline, " elem2 ")
+	expect_single_fact(t, &doc, t2_1, .Comment, " before comma")
+	expect_single_fact(t, &doc, oa, .Comment_Inline, " obj_a ")
+	expect_single_fact(t, &doc, ob, .Comment_Inline, " obj_b ")
 
 	// Non-ASCII comment inside `${...}` must clear `SPELLING_ASCII`.
 	n_tpl, _ := hcl.member(r, hcl.ROOT, "tpl_utf8")
@@ -1379,30 +1321,18 @@ resource "aws_instance" "db" {
 	testing.expect_value(t, hcl.validate(hout), nil)
 
 	// 3. Explicit `.Style` facts: `.@style = "plain"` on string & `.@style = "block"` on object.
-	{
-		alloc := runtime.heap_allocator()
-		base_src := transmute([]u8)string("a = \"old\"\n")
-		bdoc, berr := hcl.build(base_src, .Hcl, {}, alloc)
-		defer tape.destroy_document(&bdoc)
-		testing.expect_value(t, berr, nil)
-
-		ov: hcl.Overlay
-		testing.expect_value(t, hcl.edit_init(&ov, &bdoc, alloc), nil)
-		defer hcl.edit_destroy(&ov)
-		ah, e1 := edit.set_path(&ov, {tape.Name("a")}, edit.val_string("var.region"))
-		testing.expect_value(t, e1, nil)
-		testing.expect_value(t, edit.set_style(&ov, ah, .Plain), nil)
-
-		rh, _ := edit.ensure_root(&ov)
-		bh, e2 := edit.insert_member(&ov, rh, -1, "custom", edit.val_object())
-		testing.expect_value(t, e2, nil)
-		_, e3 := edit.insert_member(&ov, bh, -1, "k", edit.val_int(1))
-		testing.expect_value(t, e3, nil)
-		testing.expect_value(t, edit.set_style(&ov, bh, .Block), nil)
-
-		res, cerr := hcl.commit(&ov, .Hcl, {}, alloc)
+	if res, ok := testkit.run_edit(t, hcl_ops(), "a = \"old\"\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		ah, e1 := edit.set_path(ov, {tape.Name("a")}, edit.val_string("var.region"))
+		testing.expect_value(tt, e1, nil)
+		testing.expect_value(tt, edit.set_style(ov, ah, .Plain), nil)
+		rh, _ := edit.ensure_root(ov)
+		bh, e2 := edit.insert_member(ov, rh, -1, "custom", edit.val_object())
+		testing.expect_value(tt, e2, nil)
+		_, e3 := edit.insert_member(ov, bh, -1, "k", edit.val_int(1))
+		testing.expect_value(tt, e3, nil)
+		testing.expect_value(tt, edit.set_style(ov, bh, .Block), nil)
+	}, {}, runtime.heap_allocator()); ok {
 		defer edit.destroy_commit_result(&res)
-		testing.expect_value(t, cerr, nil)
 		res_s := string(res.bytes)
 		testing.expect(t, strings.contains(res_s, "a = var.region\n"))
 		testing.expect(t, strings.contains(res_s, "custom {\n  k = 1\n}\n"))
@@ -1414,6 +1344,7 @@ resource "aws_instance" "db" {
 hcledit_surgical_block_splices_and_edit_hardening :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	alloc := runtime.heap_allocator()
+	ops := hcl_ops()
 
 	src_str := `# Production config
 locals {
@@ -1432,25 +1363,15 @@ resource "aws_instance" "db" {
   instance_type = "t3.large"
 }
 `
-	src := transmute([]u8)src_str
-	doc, err := hcl.build(src, .Hcl, {}, alloc)
-	defer tape.destroy_document(&doc)
-	testing.expect_value(t, err, nil)
 
 	// 1. In-place attribute INSERT inside existing `STYLE_BLOCK` (preserves alignment, comments, and `db` block!).
-	{
-		ov: hcl.Overlay
-		testing.expect_value(t, hcl.edit_init(&ov, &doc, alloc), nil)
-		defer hcl.edit_destroy(&ov)
-		_, ierr := edit.set_path(&ov, {tape.Name("resource"), tape.Name("aws_instance"), tape.Name("web"), tape.Name("monitoring")}, edit.val_bool(true))
-		testing.expect_value(t, ierr, nil)
-
-		new_doc, res, cerr := hcl.commit_document(&ov, .Hcl, {}, alloc)
+	if new_doc, res, ok := testkit.run_edit_doc(t, ops, src_str, proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, ierr := edit.set_path(ov, {tape.Name("resource"), tape.Name("aws_instance"), tape.Name("web"), tape.Name("monitoring")}, edit.val_bool(true))
+		testing.expect_value(tt, ierr, nil)
+	}, {}, alloc); ok {
 		defer tape.destroy_document(&new_doc)
 		defer edit.destroy_commit_result(&res)
-		testing.expect_value(t, cerr, nil)
 		testing.expect_value(t, len(res.splices), 1)
-
 		want := `# Production config
 locals {
   env = "prod"
@@ -1473,25 +1394,16 @@ resource "aws_instance" "db" {
 	}
 
 	// 2. In-place attribute DELETE and RENAME inside existing `STYLE_BLOCK`.
-	{
-		ov: hcl.Overlay
-		testing.expect_value(t, hcl.edit_init(&ov, &doc, alloc), nil)
-		defer hcl.edit_destroy(&ov)
-		r := tape.Reader{&doc, nil}
-		rn, _ := tape.member(r, tape.ROOT, "resource")
-		an, _ := tape.member(r, rn, "aws_instance")
-		wn, _ := tape.member(r, an, "web")
-		web_h, werr := edit.handle_for_base(&ov, wn)
-		testing.expect_value(t, werr, nil)
-		testing.expect_value(t, edit.rename_member(&ov, web_h, "ami", "ami_id"), nil)
-		testing.expect_value(t, edit.del_member(&ov, web_h, "instance_type"), nil)
-
-		new_doc, res, cerr := hcl.commit_document(&ov, .Hcl, {}, alloc)
+	if new_doc, res, ok := testkit.run_edit_doc(t, ops, src_str, proc(tt: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		wn, _ := hcl_at(doc, tape.Name("resource"), tape.Name("aws_instance"), tape.Name("web"))
+		web_h, werr := edit.handle_for_base(ov, wn)
+		testing.expect_value(tt, werr, nil)
+		testing.expect_value(tt, edit.rename_member(ov, web_h, "ami", "ami_id"), nil)
+		testing.expect_value(tt, edit.del_member(ov, web_h, "instance_type"), nil)
+	}, {}, alloc); ok {
 		defer tape.destroy_document(&new_doc)
 		defer edit.destroy_commit_result(&res)
-		testing.expect_value(t, cerr, nil)
 		testing.expect_value(t, len(res.splices), 2)
-
 		want := `# Production config
 locals {
   env = "prod"
@@ -1512,16 +1424,11 @@ resource "aws_instance" "db" {
 	}
 
 	// 3. In-place BLOCK DELETION (`del(.resource.aws_instance.web)`) preserving `locals` and `db` byte-for-byte!
-	{
-		ov: hcl.Overlay
-		testing.expect_value(t, hcl.edit_init(&ov, &doc, alloc), nil)
-		defer hcl.edit_destroy(&ov)
-		testing.expect_value(t, edit.del_path(&ov, {tape.Name("resource"), tape.Name("aws_instance"), tape.Name("web")}), nil)
-
-		new_doc, res, cerr := hcl.commit_document(&ov, .Hcl, {}, alloc)
+	if new_doc, res, ok := testkit.run_edit_doc(t, ops, src_str, proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		testing.expect_value(tt, edit.del_path(ov, {tape.Name("resource"), tape.Name("aws_instance"), tape.Name("web")}), nil)
+	}, {}, alloc); ok {
 		defer tape.destroy_document(&new_doc)
 		defer edit.destroy_commit_result(&res)
-		testing.expect_value(t, cerr, nil)
 		testing.expect_value(t, len(res.splices), 1)
 		got := string(res.bytes)
 		testing.expect(t, !strings.contains(got, `resource "aws_instance" "web"`))
@@ -1532,14 +1439,9 @@ resource "aws_instance" "db" {
 	}
 
 	// 4. `--reflow` preserves BOTH real `STYLE_BLOCK` syntax AND unquoted `.Plain` expressions (`var.ami`)!
-	{
-		ov: hcl.Overlay
-		testing.expect_value(t, hcl.edit_init(&ov, &doc, alloc), nil)
-		defer hcl.edit_destroy(&ov)
-		new_doc, res, cerr := hcl.commit_document(&ov, .Hcl, {reflow = true}, alloc)
+	if new_doc, res, ok := testkit.run_edit_doc(t, ops, src_str, nil, {reflow = true}, alloc); ok {
 		defer tape.destroy_document(&new_doc)
 		defer edit.destroy_commit_result(&res)
-		testing.expect_value(t, cerr, nil)
 		got := string(res.bytes)
 		testing.expect(t, strings.contains(got, `resource "aws_instance" "web" {`))
 		testing.expect(t, strings.contains(got, `ami = var.ami # ubuntu LTS`))
@@ -1548,34 +1450,18 @@ resource "aws_instance" "db" {
 	}
 
 	// 5. Hardening: invalid `.Number_Text` and `.Raw` with trailing `#` comment are refused; inserted node with fact falls back cleanly.
-	{
-		ov: hcl.Overlay
-		testing.expect_value(t, hcl.edit_init(&ov, &doc, alloc), nil)
-		defer hcl.edit_destroy(&ov)
-		_, _ = edit.set_path(&ov, {tape.Name("locals"), tape.Name("env")}, edit.val_number_text("01"))
-		_, cerr := hcl.commit(&ov, .Hcl, {}, alloc)
-		ref, is_ref := cerr.(edit.Refusal)
-		testing.expect(t, is_ref && ref.kind == .Unspellable_Value)
+	for bad_val in ([?]edit.Edit_Value{edit.val_number_text("01"), edit.val_raw("1 # bad trailing comment")}) {
+		bv := bad_val
+		testkit.expect_edit_refusal(t, ops, src_str, &bv, proc(_: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document, p: rawptr) {
+			_, _ = edit.set_path(ov, {tape.Name("locals"), tape.Name("env")}, (^edit.Edit_Value)(p)^)
+		}, .Format_Impossible, .Unspellable_Value, {}, alloc)
 	}
-	{
-		ov: hcl.Overlay
-		testing.expect_value(t, hcl.edit_init(&ov, &doc, alloc), nil)
-		defer hcl.edit_destroy(&ov)
-		_, _ = edit.set_path(&ov, {tape.Name("locals"), tape.Name("env")}, edit.val_raw("1 # bad trailing comment"))
-		_, cerr := hcl.commit(&ov, .Hcl, {}, alloc)
-		ref, is_ref := cerr.(edit.Refusal)
-		testing.expect(t, is_ref && ref.kind == .Unspellable_Value)
-	}
-	{
-		ov: hcl.Overlay
-		testing.expect_value(t, hcl.edit_init(&ov, &doc, alloc), nil)
-		defer hcl.edit_destroy(&ov)
-		rh, _ := edit.ensure_root(&ov)
-		ih, _ := edit.insert_member(&ov, rh, -1, "added", edit.val_int(99))
-		testing.expect_value(t, edit.set_fact(&ov, ih, .Comment, {"added comment"}), nil)
-		res, cerr := hcl.commit(&ov, .Hcl, {}, alloc)
+	if res, ok := testkit.run_edit(t, ops, src_str, proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, _ := edit.ensure_root(ov)
+		ih, _ := edit.insert_member(ov, rh, -1, "added", edit.val_int(99))
+		testing.expect_value(tt, edit.set_fact(ov, ih, .Comment, {"added comment"}), nil)
+	}, {}, alloc); ok {
 		defer edit.destroy_commit_result(&res)
-		testing.expect_value(t, cerr, nil)
 		testing.expect(t, strings.contains(string(res.bytes), "# added comment\nadded = 99\n"))
 	}
 }
@@ -1591,22 +1477,20 @@ hcl_round2_number_form_depth_parity_and_streaming_wide_keys :: proc(t: ^testing.
 	defer hcl.destroy(&ndoc)
 	testing.expect_value(t, nerr, nil)
 	nr := hcl.Reader{&ndoc, nil}
-
-	n_pi, _ := hcl.member(nr, hcl.ROOT, "pi")
-	f_pi, ok_pi := tape.number_form(&ndoc, n_pi)
-	testing.expect(t, ok_pi && f_pi.int_digits == 1 && f_pi.frac_digits == 2 && !f_pi.exponent)
-
-	n_sci, _ := hcl.member(nr, hcl.ROOT, "sci")
-	f_sci, ok_sci := tape.number_form(&ndoc, n_sci)
-	testing.expect(t, ok_sci && f_sci.int_digits == 1 && f_sci.frac_digits == 1 && f_sci.exponent)
-
-	n_neg, _ := hcl.member(nr, hcl.ROOT, "neg")
-	f_neg, ok_neg := tape.number_form(&ndoc, n_neg)
-	testing.expect(t, ok_neg && f_neg.int_digits == 2 && f_neg.frac_digits == 0 && !f_neg.exponent)
-
-	n_zero, _ := hcl.member(nr, hcl.ROOT, "zero")
-	f_zero, ok_zero := tape.number_form(&ndoc, n_zero)
-	testing.expect(t, ok_zero && f_zero.int_digits == 1 && f_zero.frac_digits == 0 && !f_zero.exponent)
+	for nc in ([?]struct {
+		key:         string,
+		int_d, fr_d: u8,
+		exp:         bool,
+	}{
+		{"pi", 1, 2, false},
+		{"sci", 1, 1, true},
+		{"neg", 2, 0, false},
+		{"zero", 1, 0, false},
+	}) {
+		n, _ := hcl.member(nr, hcl.ROOT, nc.key)
+		nf, ok := tape.number_form(&ndoc, n)
+		testing.expect(t, ok && nf.int_digits == nc.int_d && nf.frac_digits == nc.fr_d && nf.exponent == nc.exp)
+	}
 
 	// 2. Nested repeated-block `budget.depth = 4` parity between `hcl.validate` and `hcl.build`:
 	//    a(1) -> b(2) -> c(3); second `b {}` bumps c to 4; second `a {}` bumps c to 5 (> 4)!
@@ -1660,49 +1544,35 @@ hcl_round2_number_form_depth_parity_and_streaming_wide_keys :: proc(t: ^testing.
 hcl_round2_reflow_validation_style_tightening_and_dropped_comments :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	alloc := runtime.heap_allocator()
+	ops := hcl_ops()
+	base_str := "a = 1\nb = \"hi\"\n"
 
-	base_src := transmute([]u8)string("a = 1\nb = \"hi\"\n")
-	doc, err := hcl.build(base_src, .Hcl, {}, alloc)
-	defer tape.destroy_document(&doc)
-	testing.expect_value(t, err, nil)
-
-	// 1. `--reflow` refuses `edit.val_raw("1\ninjected = 2")` and trailing-newline raw expressions.
-	for bad_raw in ([?]string{"1\ninjected = 2", "var.x\n", "\nvar.x", "var.x # c"}) {
-		ov: hcl.Overlay
-		testing.expect_value(t, hcl.edit_init(&ov, &doc, alloc), nil)
-		defer hcl.edit_destroy(&ov)
-		_, _ = edit.set_path(&ov, {tape.Name("a")}, edit.val_raw(bad_raw))
-		_, cerr := hcl.commit(&ov, .Hcl, {reflow = true}, alloc)
-		ref, is_ref := cerr.(edit.Refusal)
-		testing.expectf(t, is_ref && ref.kind == .Unspellable_Value, "bad_raw=%q: expected Unspellable_Value, got %v", bad_raw, cerr)
+	// 1-2. `--reflow` refuses invalid `.Raw` and invalid `.Number_Text` (`01`, `NaN`, `Inf`, `bogus`).
+	for bad_val in ([?]edit.Edit_Value{
+		edit.val_raw("1\ninjected = 2"), edit.val_raw("var.x\n"), edit.val_raw("\nvar.x"), edit.val_raw("var.x # c"),
+		edit.val_number_text("01"), edit.val_number_text("NaN"), edit.val_number_text("Inf"), edit.val_number_text("-Infinity"), edit.val_number_text("bogus"),
+	}) {
+		bv := bad_val
+		testkit.expect_edit_refusal(t, ops, base_str, &bv, proc(_: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document, p: rawptr) {
+			_, _ = edit.set_path(ov, {tape.Name("a")}, (^edit.Edit_Value)(p)^)
+		}, .Format_Impossible, .Unspellable_Value, {reflow = true}, alloc)
 	}
 
-	// 2. `--reflow` refuses invalid `.Number_Text` (`01`, `NaN`, `Inf`, `bogus`).
-	for bad_num in ([?]string{"01", "NaN", "Inf", "-Infinity", "bogus"}) {
-		ov: hcl.Overlay
-		testing.expect_value(t, hcl.edit_init(&ov, &doc, alloc), nil)
-		defer hcl.edit_destroy(&ov)
-		_, _ = edit.set_path(&ov, {tape.Name("a")}, edit.val_number_text(bad_num))
-		_, cerr := hcl.commit(&ov, .Hcl, {reflow = true}, alloc)
-		ref, is_ref := cerr.(edit.Refusal)
-		testing.expectf(t, is_ref && ref.kind == .Unspellable_Value, "bad_num=%q: expected Unspellable_Value, got %v", bad_num, cerr)
-	}
-
-	// 3. `.Style = .Plain` on `.String` refuses non-`.Plain` literals (e.g. `"42"`, `"true"`, `"var.x\n"`) by quoting them,
+	// 3. `.Style = .Plain` on `.String` refuses non-`.Plain` literals (e.g. `"42"`) by quoting them,
 	//    and foreign (non-HCL) documents with `.Style = .Plain` facts are always quoted.
-	{
-		ov: hcl.Overlay
-		testing.expect_value(t, hcl.edit_init(&ov, &doc, alloc), nil)
-		defer hcl.edit_destroy(&ov)
-		bh, _ := edit.set_path(&ov, {tape.Name("b")}, edit.val_string("42"))
-		testing.expect_value(t, edit.set_style(&ov, bh, .Plain), nil)
-		res, cerr := hcl.commit(&ov, .Hcl, {reflow = true}, alloc)
+	if res, ok := testkit.run_edit(t, ops, base_str, proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		bh, _ := edit.set_path(ov, {tape.Name("b")}, edit.val_string("42"))
+		testing.expect_value(tt, edit.set_style(ov, bh, .Plain), nil)
+	}, {reflow = true}, alloc); ok {
 		defer edit.destroy_commit_result(&res)
-		testing.expect_value(t, cerr, nil)
 		testing.expect(t, strings.contains(string(res.bytes), "b = \"42\"\n"))
 	}
+
+	// Materialize WITHOUT `target_format = as(.Hcl)` to simulate a foreign (e.g. YAML) document with `.Style = .Plain`.
 	{
-		// Materialize WITHOUT `target_format = as(.Hcl)` to simulate a foreign (e.g. YAML) document with `.Style = .Plain`.
+		doc, err := hcl.build(transmute([]u8)base_str, .Hcl, {}, alloc)
+		defer tape.destroy_document(&doc)
+		testing.expect_value(t, err, nil)
 		ov: hcl.Overlay
 		testing.expect_value(t, hcl.edit_init(&ov, &doc, alloc), nil)
 		defer hcl.edit_destroy(&ov)
@@ -1727,8 +1597,7 @@ hcl_round2_reflow_validation_style_tightening_and_dropped_comments :: proc(t: ^t
 		ov: hcl.Overlay
 		testing.expect_value(t, hcl.edit_init(&ov, &bdoc, alloc), nil)
 		defer hcl.edit_destroy(&ov)
-		r := tape.Reader{&bdoc, nil}
-		res_n, _ := tape.member(r, tape.ROOT, "resource")
+		res_n, _ := tape.member(tape.Reader{&bdoc, nil}, tape.ROOT, "resource")
 		res_h, herr := edit.handle_for_base(&ov, res_n)
 		testing.expect_value(t, herr, nil)
 		testing.expect_value(t, edit.set_fact(&ov, res_h, .Comment_Foot, {"dropped foot"}), nil)
@@ -1749,6 +1618,7 @@ hcl_round2_reflow_validation_style_tightening_and_dropped_comments :: proc(t: ^t
 hcl_round2_edit_nested_del_dup_keys_multiline_comments_and_heredoc :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	alloc := runtime.heap_allocator()
+	ops := hcl_ops()
 
 	// 1. Nested `STYLE_IMPLICIT` block deletion preserves outer block header & same-line outer comment!
 	{
@@ -1767,21 +1637,13 @@ hcl_round2_edit_nested_del_dup_keys_multiline_comments_and_heredoc :: proc(t: ^t
   }
 }
 `
-		doc, err := hcl.build(transmute([]u8)src_str, .Hcl, {}, alloc)
-		defer tape.destroy_document(&doc)
-		testing.expect_value(t, err, nil)
-
-		ov: hcl.Overlay
-		testing.expect_value(t, hcl.edit_init(&ov, &doc, alloc), nil)
-		defer hcl.edit_destroy(&ov)
-		testing.expect_value(t, edit.del_path(&ov, {tape.Name("resource"), tape.Name("aws_security_group"), tape.Name("sg"), tape.Name("ingress"), tape.Index(0)}), nil)
-
-		new_doc, res, cerr := hcl.commit_document(&ov, .Hcl, {}, alloc)
-		defer tape.destroy_document(&new_doc)
-		defer edit.destroy_commit_result(&res)
-		testing.expect_value(t, cerr, nil)
-		testing.expect_value(t, len(res.splices), 1)
-		want := `resource "aws_security_group" "sg" { # keep outer comment
+		if new_doc, res, ok := testkit.run_edit_doc(t, ops, src_str, proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+			testing.expect_value(tt, edit.del_path(ov, {tape.Name("resource"), tape.Name("aws_security_group"), tape.Name("sg"), tape.Name("ingress"), tape.Index(0)}), nil)
+		}, {}, alloc); ok {
+			defer tape.destroy_document(&new_doc)
+			defer edit.destroy_commit_result(&res)
+			testing.expect_value(t, len(res.splices), 1)
+			want := `resource "aws_security_group" "sg" { # keep outer comment
   # ingress 2 comment
   ingress {
     from_port = 443
@@ -1792,97 +1654,48 @@ hcl_round2_edit_nested_del_dup_keys_multiline_comments_and_heredoc :: proc(t: ^t
   }
 }
 `
-		testing.expect_value(t, string(res.bytes), want)
+			testing.expect_value(t, string(res.bytes), want)
+		}
 	}
 
 	// 2. Duplicate key refusal on surgical insert & rename (body & label map).
-	{
-		src := transmute([]u8)string("a = 1\nb = 2\n")
-		doc, err := hcl.build(src, .Hcl, {}, alloc)
-		defer tape.destroy_document(&doc)
-		testing.expect_value(t, err, nil)
-
-		// Duplicate insert
-		ov1: hcl.Overlay
-		testing.expect_value(t, hcl.edit_init(&ov1, &doc, alloc), nil)
-		defer hcl.edit_destroy(&ov1)
-		rh1, _ := edit.ensure_root(&ov1)
-		_, _ = edit.insert_member(&ov1, rh1, -1, "a", edit.val_int(9))
-		_, ce1 := hcl.commit(&ov1, .Hcl, {}, alloc)
-		r1, is_r1 := ce1.(edit.Refusal)
-		testing.expect(t, is_r1 && r1.kind == .Bad_Name)
-
-		// Duplicate rename (`b` -> `a`)
-		ov2: hcl.Overlay
-		testing.expect_value(t, hcl.edit_init(&ov2, &doc, alloc), nil)
-		defer hcl.edit_destroy(&ov2)
-		rh2, _ := edit.ensure_root(&ov2)
-		testing.expect_value(t, edit.rename_member(&ov2, rh2, "b", "a"), nil)
-		_, ce2 := hcl.commit(&ov2, .Hcl, {}, alloc)
-		r2, is_r2 := ce2.(edit.Refusal)
-		testing.expect(t, is_r2 && r2.kind == .Bad_Name)
-	}
+	testkit.expect_edit_refusal(t, ops, "a = 1\nb = 2\n", proc(_: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, _ := edit.ensure_root(ov)
+		_, _ = edit.insert_member(ov, rh, -1, "a", edit.val_int(9))
+	}, .Format_Impossible, .Bad_Name, {}, alloc)
+	testkit.expect_edit_refusal(t, ops, "a = 1\nb = 2\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, _ := edit.ensure_root(ov)
+		testing.expect_value(tt, edit.rename_member(ov, rh, "b", "a"), nil)
+	}, .Format_Impossible, .Bad_Name, {}, alloc)
 
 	// 3. Multi-line `/* ... */` comment on deleted attribute and deleted block falls back cleanly to valid HCL!
-	{
-		src := transmute([]u8)string("a = 1 /* multi\nline */\nb = 2\n")
-		doc, err := hcl.build(src, .Hcl, {}, alloc)
-		defer tape.destroy_document(&doc)
-		testing.expect_value(t, err, nil)
-
-		ov: hcl.Overlay
-		testing.expect_value(t, hcl.edit_init(&ov, &doc, alloc), nil)
-		defer hcl.edit_destroy(&ov)
-		rh, _ := edit.ensure_root(&ov)
-		testing.expect_value(t, edit.del_member(&ov, rh, "a"), nil)
-		new_doc, res, cerr := hcl.commit_document(&ov, .Hcl, {}, alloc)
+	if new_doc, res, ok := testkit.run_edit_doc(t, ops, "a = 1 /* multi\nline */\nb = 2\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, _ := edit.ensure_root(ov)
+		testing.expect_value(tt, edit.del_member(ov, rh, "a"), nil)
+	}, {}, alloc); ok {
 		defer tape.destroy_document(&new_doc)
 		defer edit.destroy_commit_result(&res)
-		testing.expect_value(t, cerr, nil)
 		testing.expect_value(t, hcl.validate(res.bytes), nil)
-		testing.expect(t, !strings.contains(string(res.bytes), "a = 1"))
-		testing.expect(t, strings.contains(string(res.bytes), "b = 2"))
+		testing.expect(t, !strings.contains(string(res.bytes), "a = 1") && strings.contains(string(res.bytes), "b = 2"))
 	}
-	{
-		src := transmute([]u8)string("/* multi\nline */ resource \"aws_instance\" \"web\" {\n  ami = \"ami-1\"\n}\nresource \"aws_instance\" \"db\" {\n  ami = \"ami-2\"\n}\n")
-		doc, err := hcl.build(src, .Hcl, {}, alloc)
-		defer tape.destroy_document(&doc)
-		testing.expect_value(t, err, nil)
-
-		ov: hcl.Overlay
-		testing.expect_value(t, hcl.edit_init(&ov, &doc, alloc), nil)
-		defer hcl.edit_destroy(&ov)
-		testing.expect_value(t, edit.del_path(&ov, {tape.Name("resource"), tape.Name("aws_instance"), tape.Name("web")}), nil)
-		new_doc, res, cerr := hcl.commit_document(&ov, .Hcl, {}, alloc)
+	if new_doc, res, ok := testkit.run_edit_doc(t, ops, "/* multi\nline */ resource \"aws_instance\" \"web\" {\n  ami = \"ami-1\"\n}\nresource \"aws_instance\" \"db\" {\n  ami = \"ami-2\"\n}\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		testing.expect_value(tt, edit.del_path(ov, {tape.Name("resource"), tape.Name("aws_instance"), tape.Name("web")}), nil)
+	}, {}, alloc); ok {
 		defer tape.destroy_document(&new_doc)
 		defer edit.destroy_commit_result(&res)
-		testing.expect_value(t, cerr, nil)
 		testing.expect_value(t, hcl.validate(res.bytes), nil)
-		testing.expect(t, !strings.contains(string(res.bytes), `"web"`))
-		testing.expect(t, strings.contains(string(res.bytes), `"db"`))
+		testing.expect(t, !strings.contains(string(res.bytes), `"web"`) && strings.contains(string(res.bytes), `"db"`))
 	}
 
 	// 4. Inserting a non-indented `<<EOF` heredoc into an indented block falls back cleanly without indenting the heredoc body/marker.
-	{
-		src := transmute([]u8)string("locals {\n  env = \"prod\"\n}\n")
-		doc, err := hcl.build(src, .Hcl, {}, alloc)
-		defer tape.destroy_document(&doc)
-		testing.expect_value(t, err, nil)
-
-		ov: hcl.Overlay
-		testing.expect_value(t, hcl.edit_init(&ov, &doc, alloc), nil)
-		defer hcl.edit_destroy(&ov)
-		_, serr := edit.set_path(&ov, {tape.Name("locals"), tape.Name("msg")}, edit.val_raw("<<EOF\nhello\nEOF"))
-		testing.expect_value(t, serr, nil)
-		new_doc, res, cerr := hcl.commit_document(&ov, .Hcl, {}, alloc)
+	if new_doc, res, ok := testkit.run_edit_doc(t, ops, "locals {\n  env = \"prod\"\n}\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, serr := edit.set_path(ov, {tape.Name("locals"), tape.Name("msg")}, edit.val_raw("<<EOF\nhello\nEOF"))
+		testing.expect_value(tt, serr, nil)
+	}, {}, alloc); ok {
 		defer tape.destroy_document(&new_doc)
 		defer edit.destroy_commit_result(&res)
-		testing.expect_value(t, cerr, nil)
 		testing.expect_value(t, hcl.validate(res.bytes), nil)
-
-		r := tape.Reader{&new_doc, nil}
-		loc, _ := tape.member(r, tape.ROOT, "locals")
-		msg, pm := tape.member(r, loc, "msg")
+		msg, pm := hcl_at(&new_doc, tape.Name("locals"), tape.Name("msg"))
 		testing.expect_value(t, pm, tape.Presence.Found)
 		msg_s, mok := read_text(&new_doc, msg)
 		defer free_all(context.temp_allocator)
@@ -1894,33 +1707,22 @@ hcl_round2_edit_nested_del_dup_keys_multiline_comments_and_heredoc :: proc(t: ^t
 hcledit_sibling_block_insert_label_rename_and_array_append :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	alloc := runtime.heap_allocator()
+	ops := hcl_ops()
 
-	// 1. Sibling labeled-block insertion: `.resource.aws_instance.db = {ami: "ami-999"}` keeps `web` + comments + `=` alignment verbatim!
-	{
-		src_str := `# Production web server
+	web_src := `# Production web server
 resource "aws_instance" "web" {
   ami           = var.ami # ubuntu
   instance_type = "t3.micro"
 }
 `
-		doc, err := hcl.build(transmute([]u8)src_str, .Hcl, {}, alloc)
-		defer tape.destroy_document(&doc)
-		testing.expect_value(t, err, nil)
-
-		ov: hcl.Overlay
-		testing.expect_value(t, hcl.edit_init(&ov, &doc, alloc), nil)
-		defer hcl.edit_destroy(&ov)
-		db_h, e1 := edit.set_path(&ov, {tape.Name("resource"), tape.Name("aws_instance"), tape.Name("db")}, edit.val_object())
-		testing.expect_value(t, e1, nil)
-		_, e2 := edit.insert_member(&ov, db_h, -1, "ami", edit.val_string("ami-999"))
-		testing.expect_value(t, e2, nil)
-
-		new_doc, res, cerr := hcl.commit_document(&ov, .Hcl, {}, alloc)
-		defer tape.destroy_document(&new_doc)
-		defer edit.destroy_commit_result(&res)
-		testing.expect_value(t, cerr, nil)
-		testing.expect_value(t, len(res.splices), 1)
-		want := `# Production web server
+	Splice_Case :: struct {
+		src, want:    string,
+		want_splices: int,
+		mutate:       testkit.Edit_Mutate_Proc,
+	}
+	for tc in ([?]Splice_Case{
+		// 1. Sibling labeled-block insertion.
+		{web_src, `# Production web server
 resource "aws_instance" "web" {
   ami           = var.ami # ubuntu
   instance_type = "t3.micro"
@@ -1929,88 +1731,47 @@ resource "aws_instance" "web" {
 resource "aws_instance" "db" {
   ami = "ami-999"
 }
-`
-		testing.expect_value(t, string(res.bytes), want)
-	}
-
-	// 2. In-place block label rename: `"web"` -> `"api"` keeps body, comments, and alignment 100% verbatim!
-	{
-		src_str := `# Production web server
-resource "aws_instance" "web" {
-  ami           = var.ami # ubuntu
-  instance_type = "t3.micro"
-}
-`
-		doc, err := hcl.build(transmute([]u8)src_str, .Hcl, {}, alloc)
-		defer tape.destroy_document(&doc)
-		testing.expect_value(t, err, nil)
-
-		ov: hcl.Overlay
-		testing.expect_value(t, hcl.edit_init(&ov, &doc, alloc), nil)
-		defer hcl.edit_destroy(&ov)
-		r := tape.Reader{&doc, nil}
-		rn, _ := tape.member(r, tape.ROOT, "resource")
-		an, _ := tape.member(r, rn, "aws_instance")
-		aws_h, aerr := edit.handle_for_base(&ov, an)
-		testing.expect_value(t, aerr, nil)
-		testing.expect_value(t, edit.rename_member(&ov, aws_h, "web", "api"), nil)
-
-		new_doc, res, cerr := hcl.commit_document(&ov, .Hcl, {}, alloc)
-		defer tape.destroy_document(&new_doc)
-		defer edit.destroy_commit_result(&res)
-		testing.expect_value(t, cerr, nil)
-		testing.expect_value(t, len(res.splices), 1)
-		want := `# Production web server
+`, 1, proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+			db_h, e1 := edit.set_path(ov, {tape.Name("resource"), tape.Name("aws_instance"), tape.Name("db")}, edit.val_object())
+			testing.expect_value(tt, e1, nil)
+			_, e2 := edit.insert_member(ov, db_h, -1, "ami", edit.val_string("ami-999"))
+			testing.expect_value(tt, e2, nil)
+		}},
+		// 2. In-place block label rename: `"web"` -> `"api"`.
+		{web_src, `# Production web server
 resource "aws_instance" "api" {
   ami           = var.ami # ubuntu
   instance_type = "t3.micro"
 }
-`
-		testing.expect_value(t, string(res.bytes), want)
-	}
-
-	// 2b. In-place label rename across repeated labeled blocks (`provisioner "local-exec"` x2 -> `"remote-exec"`).
-	{
-		src_str := `# Provisioners
+`, 1, proc(tt: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+			an, _ := hcl_at(doc, tape.Name("resource"), tape.Name("aws_instance"))
+			aws_h, aerr := edit.handle_for_base(ov, an)
+			testing.expect_value(tt, aerr, nil)
+			testing.expect_value(tt, edit.rename_member(ov, aws_h, "web", "api"), nil)
+		}},
+		// 2b. In-place label rename across repeated labeled blocks.
+		{`# Provisioners
 provisioner "local-exec" {
   command = "echo 1" # first
 }
 provisioner "local-exec" {
   command = "echo 2" # second
 }
-`
-		doc, err := hcl.build(transmute([]u8)src_str, .Hcl, {}, alloc)
-		defer tape.destroy_document(&doc)
-		testing.expect_value(t, err, nil)
-
-		ov: hcl.Overlay
-		testing.expect_value(t, hcl.edit_init(&ov, &doc, alloc), nil)
-		defer hcl.edit_destroy(&ov)
-		r := tape.Reader{&doc, nil}
-		pn, _ := tape.member(r, tape.ROOT, "provisioner")
-		prov_h, perr := edit.handle_for_base(&ov, pn)
-		testing.expect_value(t, perr, nil)
-		testing.expect_value(t, edit.rename_member(&ov, prov_h, "local-exec", "remote-exec"), nil)
-
-		new_doc, res, cerr := hcl.commit_document(&ov, .Hcl, {}, alloc)
-		defer tape.destroy_document(&new_doc)
-		defer edit.destroy_commit_result(&res)
-		testing.expect_value(t, cerr, nil)
-		testing.expect_value(t, len(res.splices), 2)
-		want := `# Provisioners
+`, `# Provisioners
 provisioner "remote-exec" {
   command = "echo 1" # first
 }
 provisioner "remote-exec" {
   command = "echo 2" # second
 }
-`
-		testing.expect_value(t, string(res.bytes), want)
-	}
-
-	// 3. Appending a new block to a repeated-block array (nested inside `aws_security_group` AND at root) keeps earlier blocks & comments verbatim!
-	{
-		src_str := `# Security group
+`, 2, proc(tt: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+			pn, _ := hcl_at(doc, tape.Name("provisioner"))
+			prov_h, perr := edit.handle_for_base(ov, pn)
+			testing.expect_value(tt, perr, nil)
+			testing.expect_value(tt, edit.rename_member(ov, prov_h, "local-exec", "remote-exec"), nil)
+		}},
+		// 3a. Appending a new block to a nested repeated-block array.
+		{`# Security group
 resource "aws_security_group" "sg" {
   # HTTP
   ingress {
@@ -2023,32 +1784,7 @@ resource "aws_security_group" "sg" {
     to_port   = 22
   }
 }
-`
-		doc, err := hcl.build(transmute([]u8)src_str, .Hcl, {}, alloc)
-		defer tape.destroy_document(&doc)
-		testing.expect_value(t, err, nil)
-
-		ov: hcl.Overlay
-		testing.expect_value(t, hcl.edit_init(&ov, &doc, alloc), nil)
-		defer hcl.edit_destroy(&ov)
-		r := tape.Reader{&doc, nil}
-		rn, _ := tape.member(r, tape.ROOT, "resource")
-		sgn, _ := tape.member(r, rn, "aws_security_group")
-		sn, _ := tape.member(r, sgn, "sg")
-		in_n, _ := tape.member(r, sn, "ingress")
-		ing_h, ierr := edit.handle_for_base(&ov, in_n)
-		testing.expect_value(t, ierr, nil)
-		new_ing, e1 := edit.insert_element(&ov, ing_h, -1, edit.val_object())
-		testing.expect_value(t, e1, nil)
-		_, e2 := edit.insert_member(&ov, new_ing, -1, "from_port", edit.val_int(443))
-		testing.expect_value(t, e2, nil)
-
-		new_doc, res, cerr := hcl.commit_document(&ov, .Hcl, {}, alloc)
-		defer tape.destroy_document(&new_doc)
-		defer edit.destroy_commit_result(&res)
-		testing.expect_value(t, cerr, nil)
-		testing.expect_value(t, len(res.splices), 1)
-		want := `# Security group
+`, `# Security group
 resource "aws_security_group" "sg" {
   # HTTP
   ingress {
@@ -2064,11 +1800,17 @@ resource "aws_security_group" "sg" {
     from_port = 443
   }
 }
-`
-		testing.expect_value(t, string(res.bytes), want)
-	}
-	{
-		src_str := `# Rule 1
+`, 1, proc(tt: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+			in_n, _ := hcl_at(doc, tape.Name("resource"), tape.Name("aws_security_group"), tape.Name("sg"), tape.Name("ingress"))
+			ing_h, ierr := edit.handle_for_base(ov, in_n)
+			testing.expect_value(tt, ierr, nil)
+			new_ing, e1 := edit.insert_element(ov, ing_h, -1, edit.val_object())
+			testing.expect_value(tt, e1, nil)
+			_, e2 := edit.insert_member(ov, new_ing, -1, "from_port", edit.val_int(443))
+			testing.expect_value(tt, e2, nil)
+		}},
+		// 3b. Appending a new block to a root repeated-block array.
+		{`# Rule 1
 ingress {
   from_port = 80
 }
@@ -2076,29 +1818,7 @@ ingress {
 ingress {
   from_port = 22
 }
-`
-		doc, err := hcl.build(transmute([]u8)src_str, .Hcl, {}, alloc)
-		defer tape.destroy_document(&doc)
-		testing.expect_value(t, err, nil)
-
-		ov: hcl.Overlay
-		testing.expect_value(t, hcl.edit_init(&ov, &doc, alloc), nil)
-		defer hcl.edit_destroy(&ov)
-		r := tape.Reader{&doc, nil}
-		in_n, _ := tape.member(r, tape.ROOT, "ingress")
-		ing_h, ierr := edit.handle_for_base(&ov, in_n)
-		testing.expect_value(t, ierr, nil)
-		new_ing, e1 := edit.insert_element(&ov, ing_h, -1, edit.val_object())
-		testing.expect_value(t, e1, nil)
-		_, e2 := edit.insert_member(&ov, new_ing, -1, "from_port", edit.val_int(443))
-		testing.expect_value(t, e2, nil)
-
-		new_doc, res, cerr := hcl.commit_document(&ov, .Hcl, {}, alloc)
-		defer tape.destroy_document(&new_doc)
-		defer edit.destroy_commit_result(&res)
-		testing.expect_value(t, cerr, nil)
-		testing.expect_value(t, len(res.splices), 1)
-		want := `# Rule 1
+`, `# Rule 1
 ingress {
   from_port = 80
 }
@@ -2109,8 +1829,22 @@ ingress {
 ingress {
   from_port = 443
 }
-`
-		testing.expect_value(t, string(res.bytes), want)
+`, 1, proc(tt: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+			in_n, _ := hcl_at(doc, tape.Name("ingress"))
+			ing_h, ierr := edit.handle_for_base(ov, in_n)
+			testing.expect_value(tt, ierr, nil)
+			new_ing, e1 := edit.insert_element(ov, ing_h, -1, edit.val_object())
+			testing.expect_value(tt, e1, nil)
+			_, e2 := edit.insert_member(ov, new_ing, -1, "from_port", edit.val_int(443))
+			testing.expect_value(tt, e2, nil)
+		}},
+	}) {
+		if new_doc, res, ok := testkit.run_edit_doc(t, ops, tc.src, tc.mutate, {}, alloc); ok {
+			defer tape.destroy_document(&new_doc)
+			defer edit.destroy_commit_result(&res)
+			testing.expect_value(t, len(res.splices), tc.want_splices)
+			testing.expect_value(t, string(res.bytes), tc.want)
+		}
 	}
 }
 
@@ -2118,35 +1852,21 @@ ingress {
 regression_round3_fixes :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	alloc := context.allocator
+	ops := hcl_ops()
 	defer free_all(context.temp_allocator)
 
 	// 1. P0-1: Interleaved blocks + `commit_document` preserves `db.ami` offsets accurately.
-	{
-		src := transmute([]u8)string("resource \"aws_instance\" \"web\" { ami = \"ami-1\" }\nlocals { x = \"a\" }\nresource \"aws_instance\" \"db\" { ami = \"ami-2\" }\n")
-		doc, err := hcl.build(src, .Hcl, {}, alloc)
-		testing.expect_value(t, err, nil)
-		defer tape.destroy_document(&doc)
-
-		ov: hcl.Overlay
-		testing.expect_value(t, hcl.edit_init(&ov, &doc, alloc), nil)
-		defer hcl.edit_destroy(&ov)
-		_, serr := edit.set_path(&ov, {tape.Name("locals"), tape.Name("x")}, edit.val_string("much_longer_replacement_string"))
-		testing.expect_value(t, serr, nil)
-
-		ndoc, res, cerr := hcl.commit_document(&ov, .Hcl, {}, alloc)
-		testing.expect_value(t, cerr, nil)
+	if ndoc, res, ok := testkit.run_edit_doc(t, ops, "resource \"aws_instance\" \"web\" { ami = \"ami-1\" }\nlocals { x = \"a\" }\nresource \"aws_instance\" \"db\" { ami = \"ami-2\" }\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, serr := edit.set_path(ov, {tape.Name("locals"), tape.Name("x")}, edit.val_string("much_longer_replacement_string"))
+		testing.expect_value(tt, serr, nil)
+	}, {}, alloc); ok {
 		defer tape.destroy_document(&ndoc)
 		defer edit.destroy_commit_result(&res)
-
-		r := tape.Reader{&ndoc, nil}
-		res_n, _ := tape.member(r, tape.ROOT, "resource")
-		aws_n, _ := tape.member(r, res_n, "aws_instance")
-		db_n, _ := tape.member(r, aws_n, "db")
-		ami_n, p := tape.member(r, db_n, "ami")
+		ami_n, p := hcl_at(&ndoc, tape.Name("resource"), tape.Name("aws_instance"), tape.Name("db"), tape.Name("ami"))
 		testing.expect_value(t, p, tape.Presence.Found)
 		buf: [64]u8
-		s, ok := tape.node_text(&ndoc, ami_n, buf[:])
-		testing.expect(t, ok && s == "ami-2")
+		s, tok := tape.node_text(&ndoc, ami_n, buf[:])
+		testing.expect(t, tok && s == "ami-2")
 	}
 
 	// 2. P0-2: Partial (`scan`) containers are refused with `Refused{.Partial}` by `hcl.write`.
@@ -2175,68 +1895,32 @@ regression_round3_fixes :: proc(t: ^testing.T) {
 	}
 
 	// 4. P0-4: `edit.val_raw` parity between surgical splice and `--reflow`; rejects trailing newline/comments.
-	{
-		src := transmute([]u8)string("a = 0\n")
-		doc, err := hcl.build(src, .Hcl, {}, alloc)
-		testing.expect_value(t, err, nil)
-		defer tape.destroy_document(&doc)
-
-		for good_raw in ([?]string{"42", "true", `"hi"`, "[1, 2]", "{ k = 1 }"}) {
-			for reflow in ([2]bool{false, true}) {
-				ov: hcl.Overlay
-				testing.expect_value(t, hcl.edit_init(&ov, &doc, alloc), nil)
-				defer hcl.edit_destroy(&ov)
-				_, serr := edit.set_path(&ov, {tape.Name("a")}, edit.val_raw(good_raw))
-				testing.expect_value(t, serr, nil)
-				res, cerr := hcl.commit(&ov, .Hcl, {reflow = reflow}, alloc)
-				testing.expectf(t, cerr == nil, "raw %q reflow=%v failed: %v", good_raw, reflow, cerr)
-				defer edit.destroy_commit_result(&res)
+	set_a_raw :: proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document, p: rawptr) {
+		_, serr := edit.set_path(ov, {tape.Name("a")}, edit.val_raw((^string)(p)^))
+		testing.expect_value(tt, serr, nil)
+	}
+	for raw in ([?]string{"42", "true", `"hi"`, "[1, 2]", "{ k = 1 }"}) {
+		gr := raw
+		for reflow in ([2]bool{false, true}) {
+			if res, ok := testkit.run_edit(t, ops, "a = 0\n", &gr, set_a_raw, {reflow = reflow}, alloc); ok {
+				edit.destroy_commit_result(&res)
 			}
 		}
-
-		for bad_raw in ([?]string{"1\n", "1 /* comment */", "1 # comment"}) {
-			ov: hcl.Overlay
-			testing.expect_value(t, hcl.edit_init(&ov, &doc, alloc), nil)
-			defer hcl.edit_destroy(&ov)
-			_, serr := edit.set_path(&ov, {tape.Name("a")}, edit.val_raw(bad_raw))
-			testing.expect_value(t, serr, nil)
-			_, cerr := hcl.commit(&ov, .Hcl, {}, alloc)
-			ref, ok := cerr.(edit.Refusal)
-			testing.expectf(t, ok && ref.kind == .Unspellable_Value, "bad raw %q got %v", bad_raw, cerr)
-		}
+	}
+	for raw in ([?]string{"1\n", "1 /* comment */", "1 # comment"}) {
+		br := raw
+		testkit.expect_edit_refusal(t, ops, "a = 0\n", &br, set_a_raw, .Format_Impossible, .Unspellable_Value, {}, alloc)
 	}
 
 	// 5. P1-1 & P1-5: BOM preserved on line-1 block/attr delete; delete-at-EOF + append adds no blank line.
-	{
-		bom_blk := transmute([]u8)string("\xEF\xBB\xBFlocals {\n  a = 1\n}\nb = 2\n")
-		doc, err := hcl.build(bom_blk, .Hcl, {}, alloc)
-		testing.expect_value(t, err, nil)
-		defer tape.destroy_document(&doc)
-		ov: hcl.Overlay
-		testing.expect_value(t, hcl.edit_init(&ov, &doc, alloc), nil)
-		defer hcl.edit_destroy(&ov)
-		testing.expect_value(t, edit.del_path(&ov, {tape.Name("locals")}), nil)
-		res, cerr := hcl.commit(&ov, .Hcl, {}, alloc)
-		testing.expect_value(t, cerr, nil)
-		defer edit.destroy_commit_result(&res)
-		testing.expect_value(t, string(res.bytes), "\xEF\xBB\xBFb = 2\n")
-	}
-	{
-		eof_src := transmute([]u8)string("a = 1\nb = 2")
-		doc, err := hcl.build(eof_src, .Hcl, {}, alloc)
-		testing.expect_value(t, err, nil)
-		defer tape.destroy_document(&doc)
-		ov: hcl.Overlay
-		testing.expect_value(t, hcl.edit_init(&ov, &doc, alloc), nil)
-		defer hcl.edit_destroy(&ov)
-		testing.expect_value(t, edit.del_path(&ov, {tape.Name("b")}), nil)
-		_, serr := edit.set_path(&ov, {tape.Name("c")}, edit.val_int(3))
-		testing.expect_value(t, serr, nil)
-		res, cerr := hcl.commit(&ov, .Hcl, {}, alloc)
-		testing.expect_value(t, cerr, nil)
-		defer edit.destroy_commit_result(&res)
-		testing.expect_value(t, string(res.bytes), "a = 1\nc = 3\n")
-	}
+	testkit.expect_edit(t, ops, "\xEF\xBB\xBFlocals {\n  a = 1\n}\nb = 2\n", "\xEF\xBB\xBFb = 2\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		testing.expect_value(tt, edit.del_path(ov, {tape.Name("locals")}), nil)
+	}, {}, alloc)
+	testkit.expect_edit(t, ops, "a = 1\nb = 2", "a = 1\nc = 3\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		testing.expect_value(tt, edit.del_path(ov, {tape.Name("b")}), nil)
+		_, serr := edit.set_path(ov, {tape.Name("c")}, edit.val_int(3))
+		testing.expect_value(tt, serr, nil)
+	}, {}, alloc)
 
 	// 6. P1-2: `reflow` honors `opts.indent`/`opts.tab` and enforces `opts.budget`.
 	{
@@ -2260,63 +1944,28 @@ regression_round3_fixes :: proc(t: ^testing.T) {
 	}
 
 	// 7. P1-6: Reject `<<<` operator; accept unparenthesized expression object keys.
-	{
-		testing.expect(t, hcl.validate(transmute([]u8)string("a = 1 <<<EOF\nhi\nEOF\n"), .Hcl, {}, alloc) != nil)
-		testing.expect_value(t, hcl.validate(transmute([]u8)string("m = {\n  var.k = 1\n  lower(\"A\") = 2\n  -1 = \"neg\"\n}\n"), .Hcl, {}, alloc), nil)
-	}
+	testing.expect(t, hcl.validate(transmute([]u8)string("a = 1 <<<EOF\nhi\nEOF\n"), .Hcl, {}, alloc) != nil)
+	testing.expect_value(t, hcl.validate(transmute([]u8)string("m = {\n  var.k = 1\n  lower(\"A\") = 2\n  -1 = \"neg\"\n}\n"), .Hcl, {}, alloc), nil)
 
 	// 8. BOM + root `.Comment` inserts AFTER `\xEF\xBB\xBF`, and inline comment on `x = [1, 2]` uses `/* ... */` (or refuses on `*/`).
-	{
-		bom_src := transmute([]u8)string("\xEF\xBB\xBFa = 1\n")
-		doc, err := hcl.build(bom_src, .Hcl, {}, alloc)
-		testing.expect_value(t, err, nil)
-		defer tape.destroy_document(&doc)
+	testkit.expect_edit(t, ops, "\xEF\xBB\xBFa = 1\n", "\xEF\xBB\xBF# header\na = 1\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		rh, herr := edit.handle_for_base(ov, tape.ROOT)
+		testing.expect_value(tt, herr, nil)
+		testing.expect_value(tt, edit.set_fact(ov, rh, .Comment, {"header"}), nil)
+	}, {}, alloc)
 
-		ov: hcl.Overlay
-		testing.expect_value(t, hcl.edit_init(&ov, &doc, alloc), nil)
-		defer hcl.edit_destroy(&ov)
-		rh, herr := edit.handle_for_base(&ov, tape.ROOT)
-		testing.expect_value(t, herr, nil)
-		testing.expect_value(t, edit.set_fact(&ov, rh, .Comment, {"header"}), nil)
-		res, cerr := hcl.commit(&ov, .Hcl, {}, alloc)
-		testing.expect_value(t, cerr, nil)
-		defer edit.destroy_commit_result(&res)
-		testing.expect_value(t, string(res.bytes), "\xEF\xBB\xBF# header\na = 1\n")
+	set_e0_inline :: proc(tt: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document, p: rawptr) {
+		e0, e0p := hcl_at(doc, tape.Name("x"), tape.Index(0))
+		testing.expect_value(tt, e0p, tape.Presence.Found)
+		h0, h0err := edit.handle_for_base(ov, e0)
+		testing.expect_value(tt, h0err, nil)
+		testing.expect_value(tt, edit.set_fact(ov, h0, .Comment_Inline, {(^string)(p)^}), nil)
 	}
-	{
-		arr_src := transmute([]u8)string("x = [1, 2]\n")
-		doc, err := hcl.build(arr_src, .Hcl, {}, alloc)
-		testing.expect_value(t, err, nil)
-		defer tape.destroy_document(&doc)
-
-		r := hcl.Reader{doc = &doc}
-		x_node, xp := hcl.member(r, tape.ROOT, "x")
-		testing.expect_value(t, xp, hcl.Presence.Found)
-		e0, e0p := hcl.element(r, x_node, 0)
-		testing.expect_value(t, e0p, hcl.Presence.Found)
-
-		// Inline comment before `, 2]` emits `/* note */` instead of commenting out `, 2]`.
-		ov: hcl.Overlay
-		testing.expect_value(t, hcl.edit_init(&ov, &doc, alloc), nil)
-		defer hcl.edit_destroy(&ov)
-		h0, h0err := edit.handle_for_base(&ov, e0)
-		testing.expect_value(t, h0err, nil)
-		testing.expect_value(t, edit.set_fact(&ov, h0, .Comment_Inline, {"note"}), nil)
-		res, cerr := hcl.commit(&ov, .Hcl, {}, alloc)
-		testing.expect_value(t, cerr, nil)
+	ok_note, bad_note := "note", "bad */ text"
+	if res, ok := testkit.run_edit(t, ops, "x = [1, 2]\n", &ok_note, set_e0_inline, {}, alloc); ok {
 		defer edit.destroy_commit_result(&res)
 		testing.expect_value(t, string(res.bytes), "x = [1 /* note */, 2]\n")
 		testing.expect_value(t, hcl.validate(res.bytes, .Hcl, {}, alloc), nil)
-
-		// Inline comment containing `*/` before `, 2]` refuses cleanly with `.Fact_No_Place`.
-		ov2: hcl.Overlay
-		testing.expect_value(t, hcl.edit_init(&ov2, &doc, alloc), nil)
-		defer hcl.edit_destroy(&ov2)
-		h0_2, h0_2err := edit.handle_for_base(&ov2, e0)
-		testing.expect_value(t, h0_2err, nil)
-		testing.expect_value(t, edit.set_fact(&ov2, h0_2, .Comment_Inline, {"bad */ text"}), nil)
-		_, cerr2 := hcl.commit(&ov2, .Hcl, {}, alloc)
-		ref, rok := cerr2.(edit.Refusal)
-		testing.expectf(t, rok && ref.kind == .Fact_No_Place, "expected Fact_No_Place for */ in inline comment, got %v", cerr2)
 	}
+	testkit.expect_edit_refusal(t, ops, "x = [1, 2]\n", &bad_note, set_e0_inline, .Format_Impossible, .Fact_No_Place, {}, alloc)
 }

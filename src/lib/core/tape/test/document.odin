@@ -207,21 +207,6 @@ document_clone_oom_borrowed_and_ext_edges :: proc(t: ^testing.T) {
 	tape.destroy_document(&nil_clone)
 
 	// Mid-clone OOM rollback must leave zero leaked allocations.
-	Fail_After :: struct {
-		backing: runtime.Allocator,
-		allow:   int,
-	}
-	fail_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
-		f := (^Fail_After)(data)
-		if mode == .Alloc || mode == .Alloc_Non_Zeroed {
-			if f.allow <= 0 {
-				return nil, .Out_Of_Memory
-			}
-			f.allow -= 1
-		}
-		return f.backing.procedure(f.backing.data, mode, size, alignment, old_memory, old_size, loc)
-	}
-
 	src_bytes := make([]u8, 4, context.allocator)
 	copy(src_bytes, "true")
 	nodes := make([]tape.Node, 1, context.allocator)
@@ -258,8 +243,8 @@ document_clone_oom_borrowed_and_ext_edges :: proc(t: ^testing.T) {
 	for limit in 0 ..< 6 {
 		track: mem.Tracking_Allocator
 		mem.tracking_allocator_init(&track, context.allocator)
-		fa := Fail_After{backing = mem.tracking_allocator(&track), allow = limit}
-		cloned, cerr := tape.clone_document(&orig, {fail_proc, &fa})
+		fa := testkit.Failing{backing = mem.tracking_allocator(&track), fail_at = limit, sticky = true}
+		cloned, cerr := tape.clone_document(&orig, testkit.failing_allocator(&fa))
 		testing.expect_value(t, cerr, runtime.Allocator_Error.Out_Of_Memory)
 		testing.expect(t, cloned.nodes == nil && cloned.partial == nil && cloned.ext == nil)
 		testing.expect_value(t, len(track.allocation_map), 0)

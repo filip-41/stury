@@ -244,28 +244,6 @@ xml_arrays_schema_predicate_and_auto_noop :: proc(t: ^testing.T) {
 xml_arrays_oom_leaves_doc_intact_and_leak_free :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	Failing_Alloc :: struct {
-		backing: runtime.Allocator,
-		remain:  int,
-	}
-	fail_proc :: proc(
-		data: rawptr,
-		mode: runtime.Allocator_Mode,
-		size, alignment: int,
-		old_ptr: rawptr,
-		old_size: int,
-		loc := #caller_location,
-	) -> ([]u8, runtime.Allocator_Error) {
-		fa := (^Failing_Alloc)(data)
-		if mode == .Alloc || mode == .Alloc_Non_Zeroed || mode == .Resize || mode == .Resize_Non_Zeroed {
-			if fa.remain <= 0 {
-				return nil, .Out_Of_Memory
-			}
-			fa.remain -= 1
-		}
-		return fa.backing.procedure(fa.backing.data, mode, size, alignment, old_ptr, old_size, loc)
-	}
-
 	src := transmute([]u8)string(`<root xmlns:p="http://example.com"><p:a id="1">x</p:a><b id="2">y</b><p:a id="3">z</p:a></root>`)
 	// Exercise OOM at every allocation step `0..12`.
 	for budget in 0 ..< 12 {
@@ -274,10 +252,9 @@ xml_arrays_oom_leaves_doc_intact_and_leak_free :: proc(t: ^testing.T) {
 		orig_nodes := len(doc.nodes)
 		orig_facts := len(doc.facts)
 
-		fa := Failing_Alloc{backing = context.allocator, remain = budget}
-		falloc := runtime.Allocator{procedure = fail_proc, data = &fa}
+		fa := testkit.Failing{backing = context.allocator, fail_at = budget, sticky = true}
 		// Use failing allocator as scratch allocator so failures happen mid-normalization.
-		nerr := xml.normalize_arrays(&doc, .Always, nil, nil, falloc)
+		nerr := xml.normalize_arrays(&doc, .Always, nil, nil, testkit.failing_allocator(&fa))
 		if nerr != nil {
 			testing.expect_value(t, nerr, tape.Error(runtime.Allocator_Error.Out_Of_Memory))
 			// Document must remain completely intact!

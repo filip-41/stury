@@ -223,3 +223,97 @@ marshal_expect_sorted_bad_utf8_maps :: proc(
 	r, ok = err.(write.Refused)
 	testing.expectf(t, ok && r.why == .No_Spelling, "sorted map[string]i64 bad key: %v", err, loc = loc)
 }
+
+// Runs a `sweep_failures` allocation-failure sweep over a marshal callback (setting `context.allocator = a` during the
+// call; when `split_out_alloc.procedure != nil`, passes `split_out_alloc` as the output allocator to test scratch-only OOM).
+marshal_expect_oom_sweep :: proc(
+	t: ^testing.T,
+	label: string,
+	ctx: rawptr,
+	marshal_fn: proc(ctx: rawptr, out_alloc: runtime.Allocator) -> ([]u8, write.Error),
+	split_out_alloc := runtime.Allocator{},
+	loc := #caller_location,
+) {
+	Sweep_Ctx :: struct {
+		ctx:             rawptr,
+		marshal_fn:      proc(ctx: rawptr, out_alloc: runtime.Allocator) -> ([]u8, write.Error),
+		split_out_alloc: runtime.Allocator,
+	}
+	sc := Sweep_Ctx{ctx, marshal_fn, split_out_alloc}
+	sw := sweep_failures(proc(data: rawptr, a: runtime.Allocator) {
+		s := (^Sweep_Ctx)(data)
+		saved := context.allocator
+		context.allocator = a
+		defer context.allocator = saved
+		out_a := s.split_out_alloc if s.split_out_alloc.procedure != nil else a
+		out, err := s.marshal_fn(s.ctx, out_a)
+		if err == nil {
+			delete(out, out_a)
+		} else {
+			_ = err.(runtime.Allocator_Error)
+		}
+	}, &sc)
+	testing.expectf(t, sw.bad == 0 && sw.refused >= 1, "%s OOM sweep: %v", label, sw, loc = loc)
+}
+
+// Verifies `Short_Resize_Alloc` causes a marshal callback to fail cleanly with `.Out_Of_Memory`.
+marshal_expect_short_resize :: proc(
+	t: ^testing.T,
+	label: string,
+	backing: runtime.Allocator,
+	ctx: rawptr,
+	marshal_fn: proc(ctx: rawptr, out_alloc: runtime.Allocator) -> ([]u8, write.Error),
+	loc := #caller_location,
+) {
+	sa := Short_Resize_Alloc{backing = backing}
+	out, aerr := marshal_fn(ctx, short_resize_allocator(&sa))
+	if aerr == nil {
+		delete(out, short_resize_allocator(&sa))
+	}
+	ae, is_ae := aerr.(runtime.Allocator_Error)
+	testing.expectf(t, is_ae && ae == .Out_Of_Memory && sa.resizes > 0, "short-resize %s: %v (resizes=%d)", label, aerr, sa.resizes, loc = loc)
+}
+
+// Configuration for `marshal_expect_oom_and_sink_suite`.
+Marshal_OOM_Suite :: struct {
+	label:              string,
+	ctx:                rawptr,
+	heap_alloc:         runtime.Allocator,
+	marshal_fn:         proc(ctx: rawptr, out_alloc: runtime.Allocator) -> ([]u8, write.Error),
+	marshal_to_fn:      proc(ctx: rawptr, w: io.Writer, a: runtime.Allocator) -> write.Error, // optional
+	check_oom_sweep:    bool,
+	check_nil_zero:     bool,
+	check_nil_zero_to:  bool,
+	check_eof_sink:     bool,
+	check_short_resize: bool,
+}
+
+// Runs the shared typed-marshal OOM and failing-sink assertions requested in `s`.
+marshal_expect_oom_and_sink_suite :: proc(t: ^testing.T, s: Marshal_OOM_Suite, loc := #caller_location) {
+	heap := s.heap_alloc if s.heap_alloc.procedure != nil else context.allocator
+	if s.check_oom_sweep && s.marshal_fn != nil {
+		marshal_expect_oom_sweep(t, s.label, s.ctx, s.marshal_fn, {}, loc)
+	}
+	if s.check_nil_zero && s.marshal_fn != nil {
+		for bad_alloc in ([?]runtime.Allocator{mem.nil_allocator(), {}}) {
+			_, aerr := s.marshal_fn(s.ctx, bad_alloc)
+			ae, is_ae := aerr.(runtime.Allocator_Error)
+			testing.expectf(t, is_ae && ae == .Out_Of_Memory, "%s nil/zero alloc: %v", s.label, aerr, loc = loc)
+		}
+	}
+	if s.check_nil_zero_to && s.marshal_to_fn != nil {
+		for bad_alloc in ([?]runtime.Allocator{mem.nil_allocator(), {}}) {
+			err := s.marshal_to_fn(s.ctx, nop_sink(), bad_alloc)
+			ae, is_ae := err.(runtime.Allocator_Error)
+			testing.expectf(t, is_ae && ae == .Out_Of_Memory, "%s nil/zero marshal_to: %v", s.label, err, loc = loc)
+		}
+	}
+	if s.check_eof_sink && s.marshal_to_fn != nil {
+		serr := s.marshal_to_fn(s.ctx, eof_sink(), heap)
+		io_err, is_io := serr.(io.Error)
+		testing.expectf(t, is_io && io_err == .EOF, "%s failing sink: %v", s.label, serr, loc = loc)
+	}
+	if s.check_short_resize && s.marshal_fn != nil {
+		marshal_expect_short_resize(t, s.label, heap, s.ctx, s.marshal_fn, loc)
+	}
+}

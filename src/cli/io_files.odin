@@ -27,28 +27,41 @@ write_all_os_file :: proc(f: ^os.File, data: []u8) -> os.Error {
 	return nil
 }
 
-// Atomic temp-file write + sync + close + rename. When `preserve_mode` is true, `path` must already exist as a regular file.
+@(private)
+Atomic_Output_File :: struct {
+	file:       ^os.File,
+	tmp_path:   string,
+	final_path: string,
+	dir:        string,
+	has_mode:   bool,
+	fmode:      os.Permissions,
+	alloc:      runtime.Allocator,
+}
+
+// Opens a sibling temporary file for atomic replacement of `path`.
+// When `require_existing` is true, `path` must already exist as a regular file and its mode is preserved.
 @(private = "file")
-atomic_write_impl :: proc(path: string, data: []u8, preserve_mode: bool, tmp_prefix: string, alloc: runtime.Allocator) -> os.Error {
-	fmode: os.Permissions
+atomic_open_impl :: proc(path: string, require_existing: bool, preserve_mode: bool, tmp_prefix: string, alloc: runtime.Allocator) -> (af: Atomic_Output_File, err: os.Error) {
+	af = {final_path = path, alloc = alloc}
 	if info, lerr := os.lstat(path, alloc); lerr == nil {
 		ftype := info.type
-		fmode = info.mode
+		af.fmode = info.mode
+		af.has_mode = preserve_mode
 		os.file_info_delete(info, alloc)
 		if ftype != .Regular {
-			return os.General_Error.Invalid_File
+			return {}, os.General_Error.Invalid_File
 		}
-	} else if preserve_mode || (lerr != os.General_Error.Not_Exist && lerr != .Not_Exist) {
-		return lerr
+	} else if require_existing || (lerr != os.General_Error.Not_Exist && lerr != .Not_Exist) {
+		return {}, lerr
 	}
 
 	dir := os.dir(path)
 	if dir == "" { dir = "." }
+	af.dir = dir
 	f: ^os.File
 	tmp: string
-	err: os.Error
 	digits: [24]u8
-	perm := os.Permissions{.Read_User, .Write_User} if preserve_mode else os.Permissions{.Read_User, .Write_User, .Read_Group, .Read_Other}
+	perm := os.Permissions{.Read_User, .Write_User} if require_existing else os.Permissions{.Read_User, .Write_User, .Read_Group, .Read_Other}
 	for _ in 0 ..< 64 {
 		rv: u64
 		runtime.rand_bytes((^[8]u8)(&rv)[:])
@@ -62,129 +75,16 @@ atomic_write_impl :: proc(path: string, data: []u8, preserve_mode: bool, tmp_pre
 	}
 	if err != nil || f == nil {
 		if tmp != "" { delete(tmp, alloc) }
-		return err
-	}
-	defer delete(tmp, alloc)
-	err = write_all_os_file(f, data)
-	if err == nil && preserve_mode {
-		// Targets without file modes (such as WASI) have none to carry over.
-		if cerr := os.fchmod(f, fmode); cerr != nil && cerr != io.Error.Unsupported { err = cerr }
-	}
-	if err == nil {
-		if syerr := os.sync(f); syerr != nil && syerr != io.Error.Unsupported { err = syerr }
-	}
-	if close_err := os.close(f); err == nil && close_err != nil { err = close_err }
-	if err == nil { err = os.rename(tmp, path) }
-	if err == nil { sync_parent_dir(dir, alloc) }
-	if err != nil { _ = os.remove(tmp) }
-	return err
-}
-
-atomic_write_file :: proc(path: string, data: []u8, alloc: runtime.Allocator) -> os.Error {
-	return atomic_write_impl(path, data, true, ".stury-", alloc)
-}
-
-@(private = "file")
-write_atomic_artifact :: proc(path: string, data: []u8, tmp_prefix, label: string, stderr_w: io.Writer, alloc: runtime.Allocator) -> bool {
-	if err := atomic_write_impl(path, data, false, tmp_prefix, alloc); err != nil {
-		if stderr_w.procedure != nil {
-			if err == os.General_Error.Invalid_File {
-				fmt.wprintf(stderr_w, "stury: error: Could not write %s %s: not a regular file\n", label, path)
-			} else {
-				fmt.wprintf(stderr_w, "stury: error: Could not write %s %s: %s\n", label, path, os.error_string(err))
-			}
-		}
-		return false
-	}
-	return true
-}
-
-write_plan_pin_file :: proc(path: string, data: []u8, stderr_w: io.Writer, alloc: runtime.Allocator) -> bool {
-	if path == "/dev/stdout" || path == "/dev/stderr" {
-		target := os.stdout if path == "/dev/stdout" else os.stderr
-		if werr := write_all_os_file(target, data); werr != nil {
-			if stderr_w.procedure != nil {
-				fmt.wprintf(stderr_w, "stury: error: Could not write plan file %s: %s\n", path, os.error_string(werr))
-			}
-			return false
-		}
-		return true
-	}
-	return write_atomic_artifact(path, data, ".stury-plan-", "plan file", stderr_w, alloc)
-}
-
-@(private)
-write_baseline_file :: proc(path: string, data: []u8, stderr_w: io.Writer, alloc: runtime.Allocator) -> bool {
-	return write_atomic_artifact(path, data, ".stury-baseline-", "baseline file", stderr_w, alloc)
-}
-
-@(private)
-Atomic_Output_File :: struct {
-	file:       ^os.File,
-	tmp_path:   string,
-	final_path: string,
-	dir:        string,
-	has_mode:   bool,
-	fmode:      os.Permissions,
-	alloc:      runtime.Allocator,
-}
-
-@(private)
-atomic_output_open :: proc(path: string, stderr_w: io.Writer, alloc: runtime.Allocator) -> (af: Atomic_Output_File, ok: bool) {
-	af = {final_path = path, alloc = alloc}
-	if info, lerr := os.lstat(path, alloc); lerr == nil {
-		ftype := info.type
-		af.fmode = info.mode
-		af.has_mode = true
-		os.file_info_delete(info, alloc)
-		if ftype != .Regular {
-			if stderr_w.procedure != nil {
-				fmt.wprintf(stderr_w, "stury: error: Could not write output file %s: not a regular file\n", path)
-			}
-			return {}, false
-		}
-	} else if lerr != os.General_Error.Not_Exist && lerr != .Not_Exist {
-		if stderr_w.procedure != nil {
-			fmt.wprintf(stderr_w, "stury: error: Could not write output file %s: %s\n", path, os.error_string(lerr))
-		}
-		return {}, false
-	}
-
-	dir := os.dir(path)
-	if dir == "" { dir = "." }
-	af.dir = dir
-	f: ^os.File
-	tmp: string
-	err: os.Error
-	digits: [24]u8
-	perm := os.Permissions{.Read_User, .Write_User, .Read_Group, .Read_Other}
-	for _ in 0 ..< 64 {
-		rv: u64
-		runtime.rand_bytes((^[8]u8)(&rv)[:])
-		tmp = strings.concatenate({dir, "/.stury-out-", strconv.write_uint(digits[:], rv, 10), ".tmp"}, alloc)
-		f, err = os.open(tmp, {.Read, .Write, .Create, .Excl}, perm)
-		if err != os.General_Error.Exist && err != .Exist {
-			break
-		}
-		delete(tmp, alloc)
-		tmp = ""
-	}
-	if err != nil || f == nil {
-		if tmp != "" { delete(tmp, alloc) }
-		if stderr_w.procedure != nil {
-			fmt.wprintf(stderr_w, "stury: error: Could not write output file %s: %s\n", path, os.error_string(err))
-		}
-		return {}, false
+		return {}, err
 	}
 	af.file = f
 	af.tmp_path = tmp
-	return af, true
+	return af, nil
 }
 
-@(private)
-atomic_output_commit :: proc(af: ^Atomic_Output_File, stderr_w: io.Writer) -> bool {
-	if af == nil || af.file == nil { return true }
-	err: os.Error
+@(private = "file")
+atomic_commit_impl :: proc(af: ^Atomic_Output_File) -> (err: os.Error) {
+	if af == nil || af.file == nil { return nil }
 	if af.has_mode {
 		if cerr := os.fchmod(af.file, af.fmode); cerr != nil && cerr != io.Error.Unsupported {
 			err = cerr
@@ -206,13 +106,90 @@ atomic_output_commit :: proc(af: ^Atomic_Output_File, stderr_w: io.Writer) -> bo
 		sync_parent_dir(af.dir, af.alloc)
 	} else {
 		_ = os.remove(af.tmp_path)
-		if stderr_w.procedure != nil {
-			fmt.wprintf(stderr_w, "stury: error: Could not write output file %s: %s\n", af.final_path, os.error_string(err))
-		}
 	}
 	delete(af.tmp_path, af.alloc)
 	af.tmp_path = ""
-	return err == nil
+	return err
+}
+
+// Atomic temp-file write + sync + close + rename. When `preserve_mode` is true, `path` must already exist as a regular file.
+@(private = "file")
+atomic_write_impl :: proc(path: string, data: []u8, preserve_mode: bool, tmp_prefix: string, alloc: runtime.Allocator) -> os.Error {
+	af, err := atomic_open_impl(path, preserve_mode, preserve_mode, tmp_prefix, alloc)
+	if err != nil { return err }
+	if werr := write_all_os_file(af.file, data); werr != nil {
+		atomic_output_abort(&af)
+		return werr
+	}
+	return atomic_commit_impl(&af)
+}
+
+@(private)
+atomic_write_file :: proc(path: string, data: []u8, alloc: runtime.Allocator) -> os.Error {
+	return atomic_write_impl(path, data, true, ".stury-", alloc)
+}
+
+@(private = "file")
+write_atomic_artifact :: proc(path: string, data: []u8, tmp_prefix, label: string, stderr_w: io.Writer, alloc: runtime.Allocator) -> bool {
+	if err := atomic_write_impl(path, data, false, tmp_prefix, alloc); err != nil {
+		if stderr_w.procedure != nil {
+			if err == os.General_Error.Invalid_File {
+				fmt.wprintf(stderr_w, "stury: error: Could not write %s %s: not a regular file\n", label, path)
+			} else {
+				fmt.wprintf(stderr_w, "stury: error: Could not write %s %s: %s\n", label, path, os.error_string(err))
+			}
+		}
+		return false
+	}
+	return true
+}
+
+@(private)
+write_plan_pin_file :: proc(path: string, data: []u8, stderr_w: io.Writer, alloc: runtime.Allocator) -> bool {
+	if path == "/dev/stdout" || path == "/dev/stderr" {
+		target := os.stdout if path == "/dev/stdout" else os.stderr
+		if werr := write_all_os_file(target, data); werr != nil {
+			if stderr_w.procedure != nil {
+				fmt.wprintf(stderr_w, "stury: error: Could not write plan file %s: %s\n", path, os.error_string(werr))
+			}
+			return false
+		}
+		return true
+	}
+	return write_atomic_artifact(path, data, ".stury-plan-", "plan file", stderr_w, alloc)
+}
+
+@(private)
+write_baseline_file :: proc(path: string, data: []u8, stderr_w: io.Writer, alloc: runtime.Allocator) -> bool {
+	return write_atomic_artifact(path, data, ".stury-baseline-", "baseline file", stderr_w, alloc)
+}
+
+@(private)
+atomic_output_open :: proc(path: string, stderr_w: io.Writer, alloc: runtime.Allocator) -> (af: Atomic_Output_File, ok: bool) {
+	err: os.Error
+	af, err = atomic_open_impl(path, false, true, ".stury-out-", alloc)
+	if err != nil {
+		if stderr_w.procedure != nil {
+			if err == os.General_Error.Invalid_File {
+				fmt.wprintf(stderr_w, "stury: error: Could not write output file %s: not a regular file\n", path)
+			} else {
+				fmt.wprintf(stderr_w, "stury: error: Could not write output file %s: %s\n", path, os.error_string(err))
+			}
+		}
+		return {}, false
+	}
+	return af, true
+}
+
+@(private)
+atomic_output_commit :: proc(af: ^Atomic_Output_File, stderr_w: io.Writer) -> bool {
+	if err := atomic_commit_impl(af); err != nil {
+		if stderr_w.procedure != nil {
+			fmt.wprintf(stderr_w, "stury: error: Could not write output file %s: %s\n", af.final_path, os.error_string(err))
+		}
+		return false
+	}
+	return true
 }
 
 @(private)
@@ -229,6 +206,7 @@ atomic_output_abort :: proc(af: ^Atomic_Output_File) {
 	}
 }
 
+@(private)
 Plan_Pin_State :: struct {
 	has_expected: bool,
 	expected:     engine.Plan_Pin,
@@ -237,6 +215,7 @@ Plan_Pin_State :: struct {
 	alloc:        runtime.Allocator,
 }
 
+@(private)
 plan_pin_init :: proc(ps: ^Plan_Pin_State, o: ^Options, stderr_w: io.Writer, alloc: runtime.Allocator) -> bool {
 	ps^ = {out_path = o.plan_out, alloc = alloc}
 	if o.plan_file == "" {
@@ -256,12 +235,14 @@ plan_pin_init :: proc(ps: ^Plan_Pin_State, o: ^Options, stderr_w: io.Writer, all
 	return true
 }
 
+@(private)
 plan_pin_destroy :: proc(ps: ^Plan_Pin_State) {
 	if ps == nil { return }
 	if ps.has_expected { engine.destroy_plan_pin(&ps.expected, ps.alloc) }
 	ps^ = {}
 }
 
+@(private)
 plan_pin_apply :: proc(ps: ^Plan_Pin_State, dec: ^engine.Decision, stderr_w: io.Writer, alloc: runtime.Allocator, defer_write := false, stats: ^engine.Exec_Stats = nil) -> int {
 	if ps == nil || dec == nil { return EXIT_OK }
 	if ps.has_expected {
@@ -280,6 +261,7 @@ plan_pin_apply :: proc(ps: ^Plan_Pin_State, dec: ^engine.Decision, stderr_w: io.
 	return EXIT_OK
 }
 
+@(private)
 plan_pin_write :: proc(ps: ^Plan_Pin_State, dec: ^engine.Decision, stats: ^engine.Exec_Stats, stderr_w: io.Writer, alloc: runtime.Allocator) -> int {
 	if ps == nil || dec == nil || ps.out_path == "" || ps.written { return EXIT_OK }
 	pin_json := engine.explain_pin_json(dec, alloc, stats)
@@ -318,10 +300,12 @@ probe_file_compression :: proc(p: string, alloc: runtime.Allocator) -> engine.Co
 	return comp if comp != .None else path_comp
 }
 
+@(private)
 preflight_in_place :: proc(o: ^Options, check_same_to: bool, stderr_w: io.Writer, alloc: runtime.Allocator) -> bool {
 	if !o.in_place { return true }
-	for p in o.files {
-		if walk_is_unlisted(o, p) { continue }
+	for raw_p in o.files {
+		p, frag_o, _ := resolve_file_sheet_fragment(o, raw_p)
+		if walk_is_unlisted(&frag_o, p) { continue }
 		info, lerr := os.lstat(p, alloc)
 		if lerr != nil {
 			fmt.wprintf(stderr_w, "stury: error: Could not stat %s: %s\n", p, os.error_string(lerr))
@@ -333,7 +317,7 @@ preflight_in_place :: proc(o: ^Options, check_same_to: bool, stderr_w: io.Writer
 			fmt.wprintf(stderr_w, "stury: error: %s: not a regular file (refusing --in-place on symlink or special file)\n", p)
 			return false
 		}
-		sp, fr := detect_file_spec(o, p)
+		sp, fr := detect_file_spec(&frag_o, p)
 		e, _ := engine.entry_of_spec(sp)
 		_, path_comp := engine.strip_compression_suffix(p)
 		in_comp := engine.Compression_Kind.None
@@ -368,17 +352,20 @@ preflight_in_place :: proc(o: ^Options, check_same_to: bool, stderr_w: io.Writer
 }
 
 // Lazy cross-platform local timezone cache initialized on first timezone lookup.
+@(private)
 Zone_Cache :: struct {
 	lock:  sync.Mutex,
 	names: [dynamic]string,
 	alloc: runtime.Allocator,
 }
 
+@(private)
 zone_cache_init :: proc(zc: ^Zone_Cache, alloc: runtime.Allocator) {
 	zc^ = {alloc = alloc}
 	zc.names.allocator = alloc
 }
 
+@(private)
 zone_cache_destroy :: proc(zc: ^Zone_Cache) {
 	if zc == nil { return }
 	for s in zc.names { delete(s, zc.alloc) }

@@ -476,8 +476,17 @@ eval_member_covered :: proc(h: ^Checker, root: ^Static_Eval, statics: []^Static_
 }
 
 // Iteratively adds what `root_inner` and any passing nested `Inner` parts evaluate on this value.
-@(private = "file")
-gather_inner_parts :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, root_inner: []Inner, c: ^Eval_Collector) {
+@(private)
+gather_inner_parts :: proc(h: ^Checker, src: $S, root_inner: []Inner, c: ^Eval_Collector) {
+	IS_DOC :: S == rules.Node_Ref
+	check_arm :: #force_inline proc(h: ^Checker, src: S, rec: i32) -> bool {
+		when IS_DOC {
+			return subcheck_node(h, src.doc, src.node, rec, nil, nil, quiet = true)
+		} else {
+			return subcheck_value(h, src.v, rec, nil, nil, quiet = true, depth = src.depth + 1)
+		}
+	}
+
 	pending := make([dynamic][]Inner, h.scratch)
 	defer delete(pending)
 
@@ -489,7 +498,7 @@ gather_inner_parts :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Ind
 			case .Any:
 				for arm_rec, i in inn.arms {
 					if c.all_eval || h.fatal != .None { return }
-					if subcheck_node(h, doc, node, arm_rec, nil, nil, quiet = true) {
+					if check_arm(h, src, arm_rec) {
 						eval_collector_queue(h, &pending, inn.evals[i], c)
 					}
 					if h.fatal != .None { return }
@@ -497,51 +506,70 @@ gather_inner_parts :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Ind
 			case .One:
 				hits, hit_idx := 0, -1
 				for arm_rec, i in inn.arms {
-					if subcheck_node(h, doc, node, arm_rec, nil, nil, quiet = true) {
+					if check_arm(h, src, arm_rec) {
 						hits, hit_idx = hits + 1, i
 					}
 					if h.fatal != .None { return }
 				}
 				if hits == 1 { eval_collector_queue(h, &pending, inn.evals[hit_idx], c) }
 			case .If:
-				cond_ok := subcheck_node(h, doc, node, inn.test, nil, nil, quiet = true)
+				cond_ok := check_arm(h, src, inn.test)
 				if h.fatal != .None { return }
 				if cond_ok {
 					eval_collector_queue(h, &pending, inn.test_eval, c)
-					if !c.all_eval && h.fatal == .None && inn.then >= 0 && subcheck_node(h, doc, node, inn.then, nil, nil, quiet = true) {
+					if !c.all_eval && h.fatal == .None && inn.then >= 0 && check_arm(h, src, inn.then) {
 						eval_collector_queue(h, &pending, inn.then_eval, c)
 					}
-				} else if inn.other >= 0 && subcheck_node(h, doc, node, inn.other, nil, nil, quiet = true) {
+				} else if inn.other >= 0 && check_arm(h, src, inn.other) {
 					eval_collector_queue(h, &pending, inn.other_eval, c)
 				}
 			case .Dependent:
-				if !c.is_items && object_has_key(h, doc, node, inn.name) && subcheck_node(h, doc, node, inn.body, nil, nil, quiet = true) {
-					eval_collector_queue(h, &pending, inn.body_eval, c)
+				if !c.is_items {
+					when IS_DOC {
+						has_key := object_has_key(h, src.doc, src.node, inn.name)
+					} else {
+						members, is_obj := src.v.([]rules.Member_Value)
+						has_key := is_obj && val_object_has_key(members, inn.name)
+					}
+					if has_key && check_arm(h, src, inn.body) {
+						eval_collector_queue(h, &pending, inn.body_eval, c)
+					}
 				}
 			case .Contains:
 				if c.is_items {
-					r := tape.Reader{doc = doc}
-					it, p, cerr := tape.children(r, node, h.scratch)
-					if cerr != nil {
-						h.fatal = .No_Memory
-						return
-					}
-					defer tape.destroy_children(&it)
-					if p == .Found {
-						matched := make([dynamic]int, h.scratch)
-						defer delete(matched)
-						for idx := 0; ; idx += 1 {
-							_, ch, cp := tape.next_child(r, &it)
-							if cp != .Found { break }
-							if subcheck_node(h, doc, ch, inn.body, nil, nil, quiet = true) {
-								if _, err := append(&matched, idx); err != nil { h.fatal = .No_Memory }
-							}
-							if h.fatal != .None { return }
+					matched := make([dynamic]int, h.scratch)
+					defer delete(matched)
+					when IS_DOC {
+						r := tape.Reader{doc = src.doc}
+						it, p, cerr := tape.children(r, src.node, h.scratch)
+						if cerr != nil {
+							h.fatal = .No_Memory
+							return
 						}
-						if hits := u64(len(matched)); hits >= inn.min_contains && hits <= inn.max_contains {
-							for m_idx in matched {
-								if m_idx < len(c.eval_bits) { c.eval_bits[m_idx] = true }
+						defer tape.destroy_children(&it)
+						if p == .Found {
+							for idx := 0; ; idx += 1 {
+								_, ch, cp := tape.next_child(r, &it)
+								if cp != .Found { break }
+								if subcheck_node(h, src.doc, ch, inn.body, nil, nil, quiet = true) {
+									if _, err := append(&matched, idx); err != nil { h.fatal = .No_Memory }
+								}
+								if h.fatal != .None { return }
 							}
+						}
+					} else {
+						if elems, is_arr := src.v.([]rules.Value); is_arr {
+							for elem, idx in elems {
+								if subcheck_value(h, elem, inn.body, nil, nil, quiet = true, depth = src.depth + 1) {
+									if _, err := append(&matched, idx); err != nil { h.fatal = .No_Memory }
+								}
+								if h.fatal != .None { return }
+							}
+						}
+					}
+					if hits := u64(len(matched)); hits >= inn.min_contains && hits <= inn.max_contains {
+						for m_idx in matched {
+							if m_idx < len(c.eval_bits) { c.eval_bits[m_idx] = true }
 						}
 					}
 				}
@@ -560,7 +588,7 @@ eval_unevaluated_properties :: #force_no_inline proc(h: ^Checker, doc: ^tape.Doc
 	c := Eval_Collector{statics = make([dynamic]^Static_Eval, h.scratch)}
 	defer delete(c.statics)
 	if len(s.inner) > 0 {
-		gather_inner_parts(h, doc, node, s.inner, &c)
+		gather_inner_parts(h, rules.Node_Ref{doc, node}, s.inner, &c)
 		if h.fatal != .None { return false }
 		if c.all_eval { return true }
 	}
@@ -575,12 +603,18 @@ eval_unevaluated_properties :: #force_no_inline proc(h: ^Checker, doc: ^tape.Doc
 }
 
 @(private)
-eval_unevaluated_items :: #force_no_inline proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, owner: ^Record, ap: ^Apply, emit: bool) -> bool {
-	r := tape.Reader{doc = doc}
-	cnt, _, lerr := tape.length(r, node, h.scratch)
-	if lerr != nil {
-		h.fatal = .No_Memory
-		return false
+eval_unevaluated_items :: #force_no_inline proc(h: ^Checker, src: $S, owner: ^Record, ap: ^Apply, emit: bool) -> bool {
+	IS_DOC :: S == rules.Node_Ref
+	when IS_DOC {
+		r := tape.Reader{doc = src.doc}
+		cnt, _, lerr := tape.length(r, src.node, h.scratch)
+		if lerr != nil {
+			h.fatal = .No_Memory
+			return false
+		}
+	} else {
+		elems := src.v.([]rules.Value)
+		cnt := len(elems)
 	}
 	if cnt <= 0 { return true }
 	s := ap.evals
@@ -594,27 +628,38 @@ eval_unevaluated_items :: #force_no_inline proc(h: ^Checker, doc: ^tape.Document
 			h.fatal = .No_Memory
 			return false
 		}
-		gather_inner_parts(h, doc, node, s.inner, &c)
+		gather_inner_parts(h, src, s.inner, &c)
 		if h.fatal != .None { return false }
 	}
 	if c.all_eval || c.prefix_max >= cnt { return true }
 	ok := true
-	it, p, cerr := tape.children(r, node, h.scratch)
-	if cerr != nil {
-		h.fatal = .No_Memory
-		return false
+	when IS_DOC {
+		it, p, cerr := tape.children(r, src.node, h.scratch)
+		if cerr != nil {
+			h.fatal = .No_Memory
+			return false
+		}
+		defer tape.destroy_children(&it)
+		if p != .Found { return true }
 	}
-	defer tape.destroy_children(&it)
-	if p != .Found { return true }
 	for idx := 0; ; idx += 1 {
-		_, ch, cp := tape.next_child(r, &it)
-		if cp != .Found { break }
+		when IS_DOC {
+			_, ch, cp := tape.next_child(r, &it)
+			if cp != .Found { break }
+		} else {
+			if idx >= cnt { break }
+		}
 		if !charge_step_one(h) { return false }
 		if idx >= c.prefix_max && (idx >= len(c.eval_bits) || !c.eval_bits[idx]) {
 			step := [1]tape.Step{tape.Index(idx)}
-			if !subcheck_node(h, doc, ch, ap.record, step[:], owner, quiet = h.quiet) {
+			when IS_DOC {
+				res := subcheck_node(h, src.doc, ch, ap.record, step[:], owner, quiet = h.quiet)
+			} else {
+				res := subcheck_value(h, elems[idx], ap.record, step[:], owner, quiet = h.quiet, depth = src.depth + 1)
+			}
+			if !res {
 				ok = false
-				if !emit { return false }
+				if !emit || h.fatal != .None { return false }
 			}
 		}
 	}

@@ -6,7 +6,6 @@ import "core:strings"
 import "core:sync"
 import "stury:engine"
 import "stury:lib/core/tape"
-import "stury:stury"
 
 // Convert and format (`convert` | `fmt`) for `stury serve`.
 
@@ -35,11 +34,13 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 	compact, sort_keys, ascii, tab := false, false, false, false
 	dups := srv.o.dups
 	seen: u32
+	sheet_opts: Serve_Sheet_Opts
 
 	defer {
 		delete(file_path, alloc)
 		delete(from_str, alloc)
 		delete(to_str, alloc)
+		serve_sheet_opts_destroy(&sheet_opts, alloc)
 	}
 
 	for {
@@ -64,6 +65,10 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 		case "dups":      bit = 1 << 11
 		case "budget":    bit = 1 << 12
 		case:
+			if sm, sok := serve_try_parse_sheet_field(&sheet_opts, doc, k, cv, w, id_raw, alloc); sm {
+				if !sok { return }
+				continue
+			}
 			msg := fmt.aprintf("unknown field %q", k, allocator = alloc)
 			defer delete(msg, alloc)
 			serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
@@ -126,26 +131,8 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 	eff_budget, bok := serve_resolve_budget(srv, doc, has_budget, budget_node, w, id_raw, alloc)
 	if !bok { return }
 
-	from_spec := engine.spec_of_id(.Json)
-	if has_from {
-		sp, fr, ok := parse_format(from_str)
-		if !ok {
-			msg := fmt.aprintf("unsupported input format %q", from_str, allocator = alloc)
-			defer delete(msg, alloc)
-			serve_write_error(w, id_raw, "UNSUPPORTED_FORMAT", msg, alloc = alloc)
-			return
-		}
-		fe, _ := engine.entry_of_spec(sp)
-		if fr != .Single && .Columnar_Buffered_Write not_in fe.caps {
-			op_name := "fmt" if is_fmt else "convert"
-			msg := fmt.aprintf("framed input format %q is not supported for %s", from_str, op_name, allocator = alloc)
-			defer delete(msg, alloc)
-			serve_write_error(w, id_raw, "UNSUPPORTED_FORMAT", msg, alloc = alloc)
-			return
-		}
-		from_spec = sp
-	}
-	from_spec, _ = serve_infer_from_file(has_file, file_path, has_from, from_spec, .Single)
+	from_spec, _, from_ok := serve_resolve_from_spec(has_from, from_str, has_file, file_path, false, "fmt" if is_fmt else "convert", w, id_raw, alloc)
+	if !from_ok { return }
 
 	to_spec := from_spec if is_fmt else engine.spec_of_id(.Json)
 	to_framing := engine.Framing.Single
@@ -155,25 +142,9 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 		return
 	}
 	if has_to {
-		if rk, is_r := parse_output_render(to_str); is_r {
-			to_spec, to_framing, to_render = nil, .Single, rk
-		} else {
-			sp, fr, ok := parse_format(to_str)
-			if !ok {
-				msg := fmt.aprintf("unsupported output format %q", to_str, allocator = alloc)
-				defer delete(msg, alloc)
-				serve_write_error(w, id_raw, "UNSUPPORTED_FORMAT", msg, alloc = alloc)
-				return
-			}
-			te, _ := engine.entry_of_spec(sp)
-			if te.binary {
-				msg := fmt.aprintf("binary output format %q is not supported over NDJSON", to_str, allocator = alloc)
-				defer delete(msg, alloc)
-				serve_write_error(w, id_raw, "UNSUPPORTED_FORMAT", msg, alloc = alloc)
-				return
-			}
-			to_spec, to_framing = sp, fr
-		}
+		to_ok: bool
+		to_spec, to_framing, to_render, _, to_ok = serve_resolve_to_spec(to_str, w, id_raw, alloc)
+		if !to_ok { return }
 	} else if is_fmt {
 		if te, tok := engine.entry_of_spec(to_spec); tok && te.binary {
 			msg := fmt.aprintf("binary output format %q is not supported over NDJSON", te.name, allocator = alloc)
@@ -232,17 +203,9 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 
 	ro := tape.Options{budget = eff_budget, dups = dups}
 	if eff_budget.memory > 0 { ro.scratch = balloc }
-	in_doc, berr := stury.build(raw_data, from_spec, ro, balloc)
-	if berr != nil {
-		if sync.atomic_load(&bguard.exceeded) != 0 {
-			serve_write_error(w, id_raw, "BUDGET_EXCEEDED", "memory budget exceeded", alloc = alloc)
-			return
-		}
-		tc, tm, tl, tcol := format_tape_err_for_serve(raw_data, berr, from_spec, alloc)
-		defer delete(tm, alloc)
-		serve_write_error(w, id_raw, tc, tm, tl, tcol, alloc)
-		return
-	}
+	if !serve_apply_sheet_opts(&sheet_opts, from_spec, nil, &ro, w, id_raw, alloc) { return }
+	in_doc, dok := serve_build_doc(raw_data, from_spec, ro, &bguard, w, id_raw, balloc, alloc)
+	if !dok { return }
 	defer tape.destroy_document(&in_doc)
 
 	init_cap := 0 if eff_budget.memory > 0 else max(len(raw_data), 64)

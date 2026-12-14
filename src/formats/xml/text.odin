@@ -43,29 +43,8 @@ Run :: struct {
 // and character references naming a `Char` are legal without a DTD.
 @(private)
 reference :: #force_inline proc "contextless" (p, end: [^]u8, xml_11 := false) -> (n: int, kind: tape.Fault_Kind, detail: Detail) #no_bounds_check {
-	room := intrinsics.ptr_sub(end, p)
-	if room >= 6 {
-		switch p[1] {
-		case 'a':
-			if p[2] == 'm' && p[3] == 'p' && p[4] == ';' {
-				return 5, .None, .None
-			}
-			if p[2] == 'p' && p[3] == 'o' && p[4] == 's' && p[5] == ';' {
-				return 6, .None, .None
-			}
-		case 'l':
-			if p[2] == 't' && p[3] == ';' {
-				return 4, .None, .None
-			}
-		case 'g':
-			if p[2] == 't' && p[3] == ';' {
-				return 4, .None, .None
-			}
-		case 'q':
-			if p[2] == 'u' && p[3] == 'o' && p[4] == 't' && p[5] == ';' {
-				return 6, .None, .None
-			}
-		}
+	if pn, _ := spell.xml_predefined_ref(p, end); pn > 0 {
+		return pn, .None, .None
 	}
 	return reference_slow(p, end, xml_11)
 }
@@ -77,32 +56,13 @@ reference_slow :: #force_no_inline proc "contextless" (p, end: [^]u8, xml_11 := 
 		return 0, .Truncated, .None
 	}
 	if p[1] == '#' {
-		q := p[2:]
-		base := u32(10)
-		if q < end && q[0] == 'x' {
-			base = 16
-			q = q[1:]
+		rn, _, st := spell.xml_char_ref(p, end, xml_11)
+		switch st {
+		case .Ok:        return rn, .None, .None
+		case .Truncated: return 0, .Truncated, .None
+		case .Syntax:    return 0, .Bad_Char, .Reference
+		case .Illegal:   return 0, .Bad_Char, .Char_Reference
 		}
-		digits := q
-		cp: u32
-		for q < end {
-			d := u32(spell.HEX_NIBBLE[q[0]])
-			if d >= base {
-				break
-			}
-			cp = min(cp * base + d, 0x11_0000)
-			q = q[1:]
-		}
-		if q >= end {
-			return 0, .Truncated, .None
-		}
-		if q == digits || q[0] != ';' {
-			return 0, .Bad_Char, .Reference
-		}
-		if !char_legal(cp, xml_11) {
-			return 0, .Bad_Char, .Char_Reference
-		}
-		return intrinsics.ptr_sub(q, p) + 1, .None, .None
 	}
 	q, fault := name_end(p[1:], end)
 	switch fault {
@@ -119,23 +79,6 @@ reference_slow :: #force_no_inline proc "contextless" (p, end: [^]u8, xml_11 := 
 		return 0, .Bad_Char, .Reference
 	}
 	return intrinsics.ptr_sub(q, p) + 1, .Bad_Char, .Undeclared_Entity
-}
-
-// Whether `cp` is a `Char`: under XML 1.0 tab, LF, CR, U+0020..=U+D7FF, U+E000..=U+FFFD, U+10000..=U+10FFFF;
-// under XML 1.1 any U+0001..=U+D7FF, U+E000..=U+FFFD, U+10000..=U+10FFFF (excluding U+0000 and noncharacters).
-@(private)
-char_legal :: #force_inline proc "contextless" (cp: u32, xml_11 := false) -> bool {
-	if xml_11 {
-		return 0x1 <= cp && cp <= 0xd7ff || 0xe000 <= cp && cp <= 0xfffd || 0x1_0000 <= cp && cp <= 0x10_ffff
-	}
-	return cp == 0x9 || cp == 0xa || cp == 0xd || 0x20 <= cp && cp <= 0xd7ff || 0xe000 <= cp && cp <= 0xfffd || 0x1_0000 <= cp && cp <= 0x10_ffff
-}
-
-// Whether the character at `p`, where `p[0]` is 0xEF, is U+FFFE or U+FFFF, the two noncharacters `Char` leaves out
-// that UTF-8 allows. Bytes past `end` are not read.
-@(private)
-non_char :: #force_inline proc "contextless" (p, end: [^]u8) -> bool #no_bounds_check {
-	return intrinsics.ptr_sub(end, p) >= 3 && p[1] == 0xbf && p[2] >= 0xbe
 }
 
 when !kernel.NO_SIMD {
@@ -330,7 +273,7 @@ when !kernel.NO_SIMD {
 			if !ascii {
 				if ef := kernel.pack(kernel.eq(b, 0xef)); ef != 0 {
 					for m := ef; m != 0; m &= m - 1 {
-						if non_char(bs[intrinsics.count_trailing_zeros(m):], end) {
+						if spell.xml_non_char(bs[intrinsics.count_trailing_zeros(m):], end) {
 							return nil, false
 						}
 					}
@@ -463,7 +406,7 @@ xml_utf8_step :: #force_inline proc "contextless" (q, end: [^]u8, xml_11 := fals
 	if step != .Ok {
 		return q, .Bad_Char, .Invalid_Utf8
 	}
-	if q[0] == 0xef && non_char(q, end) {
+	if q[0] == 0xef && spell.xml_non_char(q, end) {
 		return q, .Bad_Char, .Non_Char
 	}
 	if xml_11 && q[0] == 0xc2 && q[1] <= 0x9f && q[1] != 0x85 {
@@ -553,7 +496,7 @@ exact_run :: #force_inline proc "contextless" (p, end: [^]u8, $M: Mode, $quote: 
 				return {q, decode, .None, .None, declared, 0}
 			}
 		}
-		if (c < 0x20 && c != '\t' && c != '\n' && c != '\r') || (xml_11 && c == 0x7f) {
+		if spell.xml_is_illegal_ctrl(c, xml_11) {
 			return {q, decode, .Bad_Char, .Control_Char, declared, 0}
 		}
 		q = q[1:]

@@ -11,59 +11,25 @@ import "stury:testkit"
 @(test)
 test_html_check_parity :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	// Schema: {html: {head: null/object, body: {article: {title: string minLength 2, tag?: array of ^[a-z]+$, #text?: string}}}}
+	// Schema: {html: {head?: null/object, body: {article: {title: string minLength 2, tag?: array of ^[a-z]+$}}}}
 	d: rules.Description
 	d.allocator = context.allocator
 	defer rules.description_destroy(&d)
 
-	title_n := rules.Node_Index(len(d.nodes))
-	append(&d.nodes, rules.Node{kinds = {.String}, rules = {min_length = 2}, array = -1, object = -1})
-	tag_item_n := rules.Node_Index(len(d.nodes))
-	append(&d.nodes, rules.Node{kinds = {.String}, rules = {pattern = "^[a-z]+$"}, array = -1, object = -1})
-	append(&d.arrays, rules.Array{items = tag_item_n})
-	tag_n := rules.Node_Index(len(d.nodes))
-	append(&d.nodes, rules.Node{kinds = {.Array}, array = 0, object = -1})
-	false_n := rules.Node_Index(len(d.nodes))
-	append(&d.nodes, rules.Node{kinds = {}, array = -1, object = -1})
-
-	art_members := make([]rules.Member, 2)
-	art_members[0] = {name = "title", node = title_n, required = true}
-	art_members[1] = {name = "tag", node = tag_n}
-	append(&d.objects, rules.Object{members = art_members, additional = false_n, keys = rules.NONE})
-	art_n := rules.Node_Index(len(d.nodes))
-	append(&d.nodes, rules.Node{kinds = {.Object}, array = -1, object = 0})
-
-	body_members := make([]rules.Member, 1)
-	body_members[0] = {name = "article", node = art_n, required = true}
-	append(&d.objects, rules.Object{members = body_members, additional = false_n, keys = rules.NONE})
-	body_n := rules.Node_Index(len(d.nodes))
-	append(&d.nodes, rules.Node{kinds = {.Object}, array = -1, object = 1})
-
-	any_n := rules.Node_Index(len(d.nodes))
-	append(&d.nodes, rules.Node{kinds = {.Null, .Object}, array = -1, object = -1})
-	head_members := make([]rules.Member, 2)
-	head_members[0] = {name = "head", node = any_n}
-	head_members[1] = {name = "body", node = body_n, required = true}
-	append(&d.objects, rules.Object{members = head_members, additional = false_n, keys = rules.NONE})
-	html_n := rules.Node_Index(len(d.nodes))
-	append(&d.nodes, rules.Node{kinds = {.Object}, array = -1, object = 2})
-
-	root_members := make([]rules.Member, 1)
-	root_members[0] = {name = "html", node = html_n, required = true}
-	append(&d.objects, rules.Object{members = root_members, additional = false_n, keys = rules.NONE})
-	root := rules.Node_Index(len(d.nodes))
-	append(&d.nodes, rules.Node{kinds = {.Object}, array = -1, object = 3})
-	d.root = root
+	false_n := testkit.rules_add_false(&d)
+	title_n := testkit.rules_add_scalar(&d, {.String}, {min_length = 2})
+	tag_n := testkit.rules_add_array(&d, testkit.rules_add_scalar(&d, {.String}, {pattern = "^[a-z]+$"}))
+	art_n := testkit.rules_add_object(&d, {{name = "title", node = title_n, required = true}, {name = "tag", node = tag_n}}, false_n)
+	body_n := testkit.rules_add_object(&d, {{name = "article", node = art_n, required = true}}, false_n)
+	any_n := testkit.rules_add_scalar(&d, {.Null, .Object})
+	html_n := testkit.rules_add_object(&d, {{name = "head", node = any_n}, {name = "body", node = body_n, required = true}}, false_n)
+	d.root = testkit.rules_add_object(&d, {{name = "html", node = html_n, required = true}}, false_n)
 
 	plan, cerr := check.compile(&d)
 	testing.expect_value(t, cerr.kind, check.Error_Kind.None)
 	defer check.plan_destroy(&plan)
 
-	Case :: struct {
-		input: string,
-		valid: bool,
-	}
-	cases := [?]Case {
+	cases := [?]testkit.Check_Str_Case{
 		{`<!DOCTYPE html><article><title>Dune</title><tag>scifi</tag><tag>classic</tag></article>`, true},
 		{`<!DOCTYPE html><article><title>Dune</title><tag>scifi</tag></article>`, true},
 		{`<!DOCTYPE html><article><title>X</title></article>`, false},
@@ -71,35 +37,15 @@ test_html_check_parity :: proc(t: ^testing.T) {
 		{`<!DOCTYPE html><article><title>Dune</title><tag>scifi</tag><tag>BAD!</tag></article>`, false},
 		{`<!DOCTYPE html><article><title>Dune</title><unknown>1</unknown></article>`, false},
 	}
-	for c in cases {
-		src := transmute([]u8)c.input
-		rs := html.check(src, &plan)
-		sink_s: check.Sink
-		check.sink_init(&sink_s)
-		rss := html.check(src, &plan, .Html, {}, &sink_s)
-		testkit.check_parity(t, &plan, html.reads(.Html), html.as(.Html), src, c.valid, rs, rss, &sink_s)
-	}
+	testkit.check_parity_cases(t, &plan, html.reads(.Html), html.as(.Html), cases[:], proc(src: []u8, p: ^check.Plan, s: ^check.Sink) -> check.Result {
+		return html.check(src, p, .Html, {}, s)
+	})
 }
 
 @(test)
 test_html_check_fragment_and_dups_refuse :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	d: rules.Description
-	d.allocator = context.allocator
-	defer rules.description_destroy(&d)
-
-	str_n := rules.Node_Index(len(d.nodes))
-	append(&d.nodes, rules.Node{kinds = {.String}, rules = {min_length = 2}, array = -1, object = -1})
-	false_n := rules.Node_Index(len(d.nodes))
-	append(&d.nodes, rules.Node{kinds = {}, array = -1, object = -1})
-	members := make([]rules.Member, 1)
-	members[0] = {name = "title", node = str_n, required = true}
-	append(&d.objects, rules.Object{members = members, additional = false_n, keys = rules.NONE})
-	d.root = rules.Node_Index(len(d.nodes))
-	append(&d.nodes, rules.Node{kinds = {.Object}, array = -1, object = 0})
-
-	plan, cerr := check.compile(&d)
-	testing.expect_value(t, cerr.kind, check.Error_Kind.None)
+	plan := testkit.rules_compile_object_plan(t, {{name = "title", kinds = {.String}, rules = {min_length = 2}, required = true}})
 	defer check.plan_destroy(&plan)
 
 	ok_r := html.check_fragment(transmute([]u8)string(`<title>Hello</title>`), &plan)
@@ -111,20 +57,7 @@ test_html_check_fragment_and_dups_refuse :: proc(t: ^testing.T) {
 	testing.expect(t, !bad_r.valid && bad_r.err.kind == .Duplicate_Key)
 
 	// Custom fragment `context_name = "tr"` preserves `<td>` (body context would drop it).
-	d_tr: rules.Description
-	d_tr.allocator = context.allocator
-	defer rules.description_destroy(&d_tr)
-	cell_n := rules.Node_Index(len(d_tr.nodes))
-	append(&d_tr.nodes, rules.Node{kinds = {.String}, rules = {min_length = 2}, array = -1, object = -1})
-	tr_false := rules.Node_Index(len(d_tr.nodes))
-	append(&d_tr.nodes, rules.Node{kinds = {}, array = -1, object = -1})
-	tr_members := make([]rules.Member, 1)
-	tr_members[0] = {name = "td", node = cell_n, required = true}
-	append(&d_tr.objects, rules.Object{members = tr_members, additional = tr_false, keys = rules.NONE})
-	d_tr.root = rules.Node_Index(len(d_tr.nodes))
-	append(&d_tr.nodes, rules.Node{kinds = {.Object}, array = -1, object = 0})
-	plan_tr, perr := check.compile(&d_tr)
-	testing.expect_value(t, perr.kind, check.Error_Kind.None)
+	plan_tr := testkit.rules_compile_object_plan(t, {{name = "td", kinds = {.String}, rules = {min_length = 2}, required = true}})
 	defer check.plan_destroy(&plan_tr)
 
 	tr_ok := html.check_fragment(transmute([]u8)string(`<td>Hello</td>`), &plan_tr, {context_name = "tr"})
@@ -181,19 +114,7 @@ test_html_rejects_xml_arrays_and_wires_check_infer :: proc(t: ^testing.T) {
 
 	// `html.check` / `html.check_fragment` wire `xml_opts.infer` and refuse `xml_opts.arrays != .Auto`.
 	// `<p>42</p>` is emitted as `.String` without `infer` (passes `{type: string}`) and as `.Number` with `infer` (fails `{type: string}`).
-	d: rules.Description
-	d.allocator = context.allocator
-	defer rules.description_destroy(&d)
-	str_n := rules.Node_Index(len(d.nodes))
-	append(&d.nodes, rules.Node{kinds = {.String}, array = -1, object = -1})
-	members := make([]rules.Member, 1)
-	members[0] = {name = "p", node = str_n, required = true}
-	append(&d.objects, rules.Object{members = members, additional = rules.NONE, keys = rules.NONE})
-	d.root = rules.Node_Index(len(d.nodes))
-	append(&d.nodes, rules.Node{kinds = {.Object}, array = -1, object = 0})
-
-	plan, cerr := check.compile(&d)
-	testing.expect_value(t, cerr.kind, check.Error_Kind.None)
+	plan := testkit.rules_compile_object_plan(t, {{name = "p", kinds = {.String}, required = true}}, allow_additional = true)
 	defer check.plan_destroy(&plan)
 
 	r_str := html.check_fragment(frag, &plan)

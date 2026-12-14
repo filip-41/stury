@@ -216,15 +216,19 @@ Yaml_Options :: struct {
 	no_merge: bool,
 }
 
-// Read-only visibility filters for spreadsheet workbooks (XLSX / ODS). Hidden sheets, rows, and
-// columns are included by default; setting a flag omits that class of hidden content on reads.
+// Read/write behavior flags for spreadsheet workbooks (XLSX / ODS).
 Sheet_Flag :: enum u8 {
 	// Omit `hidden`/`veryHidden` sheets. In all-sheets mode they are simply left out; an
 	// explicit selection of a hidden sheet is refused (`sheet_not_found`), while the empty
 	// (default) selector picks the first *visible* sheet.
 	Skip_Hidden_Sheets,
-	Skip_Hidden_Rows,   // omit rows marked hidden
-	Skip_Hidden_Cols,   // omit columns marked hidden
+	Skip_Hidden_Rows,   // read: omit rows marked hidden
+	Skip_Hidden_Cols,   // read: omit columns marked hidden
+	Fill_Merged,        // read: propagate top-left value of merged ranges into covered cells
+	Freeze_Header,      // write XLSX: freeze row 1 (`<sheetViews><sheetView><pane ySplit="1" .../>`)
+	Auto_Filter,        // write XLSX: emit `<autoFilter ref="..."/>` covering the written table
+	Auto_Width,         // write XLSX: emit `<cols>` widths sized to each column's max display width
+	Shared_Strings,     // write XLSX: deduplicate string cells via `xl/sharedStrings.xml`
 }
 
 Sheet_Flags :: bit_set[Sheet_Flag; u8]

@@ -16,205 +16,77 @@ Sample :: struct {
 // `tail-call,simd128`. Returns 0 on pass or a non-zero code identifying the first failure.
 @(export)
 run :: proc "c" () -> i32 {
-	return wu.run_checks(
-		check_validate,
-		check_build,
-		check_find,
-		check_scan,
-		check_unmarshal,
-		check_write,
-		check_marshal,
-		check_edit,
-		check_records,
-	)
+	return wu.run_probe(run_all)
 }
 
 @(private = "file")
-check_validate :: proc() -> i32 {
-	good := wu.bytes("# header\nexport APP_NAME=\"stury\"\nPORT=8080 # inline\nRAW='a\\nb'\nMULTI=`line1\nline2`\n")
-	bad_eq := wu.bytes("NO_EQUALS\n")
-	bad_open := wu.bytes("K=\"unterminated\n")
-	bad_key := wu.bytes("1BAD=ok\n")
+run_all :: proc() -> i32 {
+	if rc := wu.check_validate(dotenv.validate, {
+		{src = wu.bytes("# header\nexport APP_NAME=\"stury\"\nPORT=8080 # inline\nRAW='a\\nb'\nMULTI=`line1\nline2`\n"), ok = true},
+		{src = wu.bytes("NO_EQUALS\n")},
+		{src = wu.bytes("K=\"unterminated\n")},
+		{src = wu.bytes("1BAD=ok\n")},
+	}); rc != 0 { return rc }
+	wu.reset()
 
-	if dotenv.validate(good) != nil {
-		return 10
-	}
-	if dotenv.validate(bad_eq) == nil {
-		return 11
-	}
-	if dotenv.validate(bad_open) == nil {
-		return 12
-	}
-	if dotenv.validate(bad_key) == nil {
-		return 13
-	}
-	return 0
+	if rc := check_build(); rc != 0 { return rc }
+	wu.reset()
+
+	src_find := wu.bytes("A=1\nB=\"two\"\nC=3\n")
+	path_b := [1]tape.Step{tape.Name("B")}
+	if rc := wu.check_find(dotenv.find, {
+		{src = src_find, path = path_b[:], want_str = `"two"`},
+		{src = src_find, path = path_b[:], read = {stop_early = true}, opts = {dups = .First}, want_str = `"two"`},
+		{src = src_find, path = {tape.Name("Z")}, want = .Missing},
+	}); rc != 0 { return rc }
+	wu.reset()
+
+	if rc := wu.check_scan(dotenv.scan, wu.bytes("APP_NAME=stury\nPORT=8080\nHOST=localhost\n"), .Dotenv, {tape.Name("PORT")}, 40, want_text = "8080"); rc != 0 { return rc }
+	wu.reset()
+
+	if rc := check_typed(); rc != 0 { return rc }
+	wu.reset()
+
+	if rc := wu.check_write(dotenv.build, dotenv.write, wu.bytes("# keep\nAPP_NAME='stury'\nPORT=8080 # inline\n"), .Dotenv, .Dotenv, 60); rc != 0 { return rc }
+	wu.reset()
+
+	if rc := wu.check_edit_splice(
+		dotenv.build, dotenv.commit_document,
+		wu.bytes("# keep\nexport APP_NAME='stury'\nPORT=8080 # inline\n"), .Dotenv, nil,
+		{{path = {tape.Name("PORT")}, val = edit.val_string("9090")}},
+		{want_bytes = wu.bytes("# keep\nexport APP_NAME='stury'\nPORT=9090 # inline\n"), check_path = {tape.Name("PORT")}, want_text = "9090"},
+		80,
+	); rc != 0 { return rc }
+	wu.reset()
+
+	return wu.check_records_count(dotenv.records_open, dotenv.records_validate, wu.bytes("A=1\nB=2\nC=3\n"), .Members, .Dotenv, 3, 95)
 }
 
 @(private = "file")
 check_build :: proc() -> i32 {
-	src := wu.bytes("# head\nexport APP_NAME='stury'\nESC=\"a\\nb\"\nDUP=first\nDUP=second\n")
-	doc, err := dotenv.build(src)
-	if err != nil {
-		return 20
-	}
+	doc, err := dotenv.build(wu.bytes("# head\nexport APP_NAME='stury'\nESC=\"a\\nb\"\nDUP=first\nDUP=second\n"))
+	if err != nil { return 20 }
 	defer tape.destroy(&doc)
 
-	r := tape.Reader{doc = &doc}
-	name_idx, npres := tape.member(r, tape.ROOT, "APP_NAME")
-	if npres != .Found || !wu.node_text_eq(&doc, name_idx, "stury") || dotenv.style(&doc, name_idx) != .Single {
-		return 21
-	}
-	esc_idx, epres := tape.member(r, tape.ROOT, "ESC")
-	if epres != .Found || !wu.node_text_eq(&doc, esc_idx, "a\nb") {
-		return 22
-	}
-	dup_idx, dpres := tape.member(r, tape.ROOT, "DUP")
-	if dpres != .Found || !wu.node_text_eq(&doc, dup_idx, "second") {
-		return 23
-	}
-	if .Comment not_in doc.present || .Style not_in doc.present {
-		return 24
-	}
+	name_idx, npres := wu.path_node(&doc, tape.Name("APP_NAME"))
+	if npres != .Found || !wu.node_text_eq(&doc, name_idx, "stury") || dotenv.style(&doc, name_idx) != .Single { return 21 }
+	if !wu.path_text_eq(&doc, "a\nb", tape.Name("ESC")) { return 22 }
+	if !wu.path_text_eq(&doc, "second", tape.Name("DUP")) { return 23 }
+	if .Comment not_in doc.present || .Style not_in doc.present { return 24 }
 	return 0
 }
 
 @(private = "file")
-check_find :: proc() -> i32 {
-	src := wu.bytes("A=1\nB=\"two\"\nC=3\n")
-	path := [1]tape.Step{tape.Name("B")}
-	missing := [1]tape.Step{tape.Name("Z")}
-
-	a1, e1 := dotenv.find(src, path[:])
-	if e1 != nil || !wu.span_eq(src, a1, `"two"`) {
-		return 30
-	}
-	a2, e2 := dotenv.find(src, path[:], .Dotenv, {stop_early = true}, {dups = .First})
-	if e2 != nil || !wu.span_eq(src, a2, `"two"`) {
-		return 31
-	}
-	am, em := dotenv.find(src, missing[:])
-	if em != nil || am.outcome != .Missing {
-		return 32
-	}
-	return 0
-}
-
-@(private = "file")
-check_scan :: proc() -> i32 {
-	demand, derr := wu.demand_for(tape.Name("PORT"))
-	if derr != nil {
-		return 40
-	}
-	defer tape.destroy(&demand)
-
-	src := wu.bytes("APP_NAME=stury\nPORT=8080\nHOST=localhost\n")
-	doc, err := dotenv.scan(src, &demand)
-	if err != nil {
-		return 41
-	}
-	defer tape.destroy(&doc)
-
-	if !wu.answer_text_eq(&doc, 0, 0, "8080") {
-		return 42
-	}
-	return 0
-}
-
-@(private = "file")
-check_unmarshal :: proc() -> i32 {
-	src := wu.bytes("APP_NAME=\"stury\"\nPORT=8080\nHOST=localhost\n")
+check_typed :: proc() -> i32 {
 	s: Sample
-	if dotenv.unmarshal(src, &s) != nil {
-		return 50
-	}
-	if s.name != "stury" || s.port != "8080" || s.host != "localhost" {
-		return 51
-	}
-	return 0
-}
+	if dotenv.unmarshal(wu.bytes("APP_NAME=\"stury\"\nPORT=8080\nHOST=localhost\n"), &s) != nil { return 50 }
+	if s != {name = "stury", port = "8080", host = "localhost"} { return 51 }
 
-@(private = "file")
-check_write :: proc() -> i32 {
-	src := wu.bytes("# keep\nAPP_NAME='stury'\nPORT=8080 # inline\n")
-	doc, err := dotenv.build(src)
-	if err != nil {
-		return 60
-	}
-	defer tape.destroy(&doc)
-
-	out, dropped, werr := dotenv.write(&doc)
-	if werr != nil || dropped != {} || !wu.eq(out, src) {
-		return 61
-	}
-	return 0
-}
-
-@(private = "file")
-check_marshal :: proc() -> i32 {
-	s := Sample{
-		name = "wasm",
-		port = "9090",
-		host = "127.0.0.1",
-	}
-	out, err := dotenv.marshal(&s)
-	if err != nil {
-		return 70
-	}
+	m := Sample{name = "wasm", port = "9090", host = "127.0.0.1"}
+	out, err := dotenv.marshal(&m)
+	if err != nil { return 70 }
 	back: Sample
-	if dotenv.unmarshal(out, &back) != nil {
-		return 71
-	}
-	if back.name != "wasm" || back.port != "9090" || back.host != "127.0.0.1" {
-		return 72
-	}
-	return 0
-}
-
-@(private = "file")
-check_edit :: proc() -> i32 {
-	src := wu.bytes("# keep\nexport APP_NAME='stury'\nPORT=8080 # inline\n")
-	doc, err := dotenv.build(src)
-	if err != nil {
-		return 80
-	}
-	defer tape.destroy(&doc)
-
-	ov: dotenv.Overlay
-	if dotenv.edit_init(&ov, &doc) != nil {
-		return 81
-	}
-	defer dotenv.edit_destroy(&ov)
-	if _, e := edit.set_path(&ov, {tape.Name("PORT")}, edit.val_string("9090")); e != nil {
-		return 82
-	}
-	spliced, res, derr := dotenv.commit_document(&ov)
-	if derr != nil {
-		return 83
-	}
-	defer tape.destroy(&spliced)
-	defer edit.destroy_commit_result(&res)
-	if !wu.eq(res.bytes, "# keep\nexport APP_NAME='stury'\nPORT=9090 # inline\n") {
-		return 84
-	}
-	r := tape.Reader{doc = &spliced}
-	p_idx, pres := tape.member(r, tape.ROOT, "PORT")
-	if pres != .Found || !wu.node_text_eq(&spliced, p_idx, "9090") {
-		return 85
-	}
-	return 0
-}
-
-@(private = "file")
-check_records :: proc() -> i32 {
-	src := wu.bytes("A=1\nB=2\nC=3\n")
-	r := dotenv.records_open(src, .Members)
-	defer tape.destroy(&r)
-
-	recs: [4]tape.Record
-	n := dotenv.records_validate(&r, recs[:])
-	if n != 0 || r.index != 3 || r.err != nil {
-		return 95
-	}
+	if dotenv.unmarshal(out, &back) != nil { return 71 }
+	if back != m { return 72 }
 	return 0
 }

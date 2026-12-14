@@ -42,116 +42,38 @@ DEEP_LIMIT :: DEEP + 16
 DEEP_BUDGET :: tape.Budget{depth = DEEP_LIMIT}
 
 @(private = "file")
-make_nested_json_array :: proc(depth: int, leaf: string, allocator := context.allocator) -> []u8 {
-	b := strings.builder_make_len_cap(0, depth * 2 + len(leaf), allocator)
+make_nested_delimited :: proc(depth: int, prefix, open, leaf, close, suffix: string, allocator := context.allocator) -> []u8 {
+	b := strings.builder_make_len_cap(0, len(prefix) + depth * (len(open) + len(close)) + len(leaf) + len(suffix), allocator)
+	strings.write_string(&b, prefix)
 	for _ in 0 ..< depth {
-		strings.write_byte(&b, '[')
+		strings.write_string(&b, open)
 	}
 	strings.write_string(&b, leaf)
 	for _ in 0 ..< depth {
-		strings.write_byte(&b, ']')
+		strings.write_string(&b, close)
 	}
+	strings.write_string(&b, suffix)
 	return transmute([]u8)strings.to_string(b)
+}
+
+@(private = "file")
+make_nested_fixarray :: proc(depth: int, tag: u8, allocator := context.allocator) -> []u8 {
+	buf := make([]u8, depth + 1, allocator)
+	for i in 0 ..< depth {
+		buf[i] = tag
+	}
+	buf[depth] = 0x01
+	return buf
+}
+
+@(private = "file")
+make_nested_json_array :: proc(depth: int, leaf: string, allocator := context.allocator) -> []u8 {
+	return make_nested_delimited(depth, "", "[", leaf, "]", "", allocator)
 }
 
 @(private = "file")
 make_nested_json_object :: proc(depth: int, leaf: string, allocator := context.allocator) -> []u8 {
-	b := strings.builder_make_len_cap(0, depth * 6 + len(leaf), allocator)
-	for _ in 0 ..< depth {
-		strings.write_string(&b, `{"a":`)
-	}
-	strings.write_string(&b, leaf)
-	for _ in 0 ..< depth {
-		strings.write_byte(&b, '}')
-	}
-	return transmute([]u8)strings.to_string(b)
-}
-
-@(private = "file")
-make_nested_cbor_array :: proc(depth: int, allocator := context.allocator) -> []u8 {
-	buf := make([]u8, depth + 1, allocator)
-	for i in 0 ..< depth {
-		buf[i] = 0x81 // 1-element definite array
-	}
-	buf[depth] = 0x01 // uint 1
-	return buf
-}
-
-@(private = "file")
-make_nested_toml_arrays :: proc(depth: int, allocator := context.allocator) -> []u8 {
-	b := strings.builder_make_len_cap(0, depth * 2 + 8, allocator)
-	strings.write_string(&b, "a = ")
-	for _ in 0 ..< depth {
-		strings.write_byte(&b, '[')
-	}
-	strings.write_byte(&b, '1')
-	for _ in 0 ..< depth {
-		strings.write_byte(&b, ']')
-	}
-	strings.write_byte(&b, '\n')
-	return transmute([]u8)strings.to_string(b)
-}
-
-@(private = "file")
-make_nested_toml_dotted :: proc(depth: int, allocator := context.allocator) -> []u8 {
-	b := strings.builder_make_len_cap(0, depth * 2 + 8, allocator)
-	strings.write_byte(&b, 'a')
-	for _ in 1 ..< depth {
-		strings.write_string(&b, ".a")
-	}
-	strings.write_string(&b, " = 1\n")
-	return transmute([]u8)strings.to_string(b)
-}
-
-@(private = "file")
-make_nested_xml :: proc(depth: int, allocator := context.allocator) -> []u8 {
-	b := strings.builder_make_len_cap(0, depth * 7 + 1, allocator)
-	for _ in 0 ..< depth {
-		strings.write_string(&b, "<a>")
-	}
-	strings.write_byte(&b, '1')
-	for _ in 0 ..< depth {
-		strings.write_string(&b, "</a>")
-	}
-	return transmute([]u8)strings.to_string(b)
-}
-
-@(private = "file")
-make_nested_yaml_flow :: proc(depth: int, leaf: string, allocator := context.allocator) -> []u8 {
-	b := strings.builder_make_len_cap(0, depth * 2 + len(leaf) + 4, allocator)
-	strings.write_string(&b, "a: ")
-	for _ in 0 ..< depth {
-		strings.write_byte(&b, '[')
-	}
-	strings.write_string(&b, leaf)
-	for _ in 0 ..< depth {
-		strings.write_byte(&b, ']')
-	}
-	strings.write_byte(&b, '\n')
-	return transmute([]u8)strings.to_string(b)
-}
-
-@(private = "file")
-make_nested_html :: proc(depth: int, allocator := context.allocator) -> []u8 {
-	b := strings.builder_make_len_cap(0, depth * 11 + 1, allocator)
-	for _ in 0 ..< depth {
-		strings.write_string(&b, "<div>")
-	}
-	strings.write_byte(&b, '1')
-	for _ in 0 ..< depth {
-		strings.write_string(&b, "</div>")
-	}
-	return transmute([]u8)strings.to_string(b)
-}
-
-@(private = "file")
-make_nested_msgpack_array :: proc(depth: int, allocator := context.allocator) -> []u8 {
-	buf := make([]u8, depth + 1, allocator)
-	for i in 0 ..< depth {
-		buf[i] = 0x91 // 1-element fixarray
-	}
-	buf[depth] = 0x01 // positive fixint 1
-	return buf
+	return make_nested_delimited(depth, "", `{"a":`, leaf, "}", "", allocator)
 }
 
 @(private = "file")
@@ -312,229 +234,90 @@ gate_100k_json_all_entries :: proc(t: ^testing.T) {
 	testkit.expect_reads_on_thread(t, WORKER_STACK, 4, obj, "json_object_100k", run_json_100k)
 }
 
-// Exercises cross-cutting CBOR entry points at 100k depth on a 1 MiB stack:
-// 0: default depth rejection
-// 1: write (.Cbor verbatim + .Preferred full tree walk)
 @(private = "file")
-run_cbor_100k :: proc(op: int, text: []u8) -> bool {
-	opts := cbor.Options{budget = DEEP_BUDGET}
+Write_Check_100k :: enum {
+	Exact_Bytes,
+	Exact_Len,
+	Revalidate,
+}
 
-	switch op {
-	case 0:
-		if !is_depth_exceeded(cbor.validate(text)) {
-			return false
-		}
-		doc, berr := cbor.build(text)
-		tape.destroy(&doc)
-		return is_depth_exceeded(berr)
+@(private = "file")
+Format_100k :: struct {
+	spec:      stury.Spec,
+	alt_write: stury.Spec,
+	check:     Write_Check_100k,
+	make_src:  proc(depth: int) -> []u8,
+}
 
-	case 1:
-		doc, err := cbor.build(text, .Cbor, opts)
-		defer tape.destroy(&doc)
-		if err != nil {
-			return false
-		}
-		out_cbor, _, werr1 := cbor.write(&doc, .Cbor)
-		defer delete(out_cbor)
-		if werr1 != nil || len(out_cbor) != len(text) {
-			return false
-		}
-		// `.Preferred` disables verbatim copy and traverses `write.Tree` through all 100,000 levels.
-		out_pref, _, werr2 := cbor.write(&doc, .Preferred)
-		defer delete(out_pref)
-		return werr2 == nil && len(out_pref) == len(text)
+@(private = "file")
+FORMAT_100K_TABLE := [?]Format_100k{
+	{cbor.Spec.Cbor, cbor.Spec.Preferred, .Exact_Len, proc(d: int) -> []u8 { return make_nested_fixarray(d, 0x81) }},
+	{toml.Spec.Toml_1_0, nil, .Revalidate, proc(d: int) -> []u8 { return make_nested_delimited(d, "a = ", "[", "1", "]", "\n") }},
+	{toml.Spec.Toml_1_0, nil, .Revalidate, proc(d: int) -> []u8 { return make_nested_delimited(d - 1, "a", ".a", "", "", " = 1\n") }},
+	{xml.Spec.Xml, nil, .Exact_Bytes, proc(d: int) -> []u8 { return make_nested_delimited(d, "", "<a>", "1", "</a>", "") }},
+	{yaml.Spec.Yaml_1_2, nil, .Revalidate, proc(d: int) -> []u8 { return make_nested_delimited(d, "a: ", "[", "1", "]", "\n") }},
+	{html.Spec.Fragment, nil, .Exact_Bytes, proc(d: int) -> []u8 { return make_nested_delimited(d, "", "<div>", "1", "</div>", "") }},
+	{msgpack.Spec.Msgpack, msgpack.Spec.Compact, .Exact_Len, proc(d: int) -> []u8 { return make_nested_fixarray(d, 0x91) }},
+}
+
+// Exercises default depth rejection and lifted-budget build+write at 100k depth across CBOR, TOML, XML, YAML, HTML, and MessagePack.
+@(private = "file")
+run_format_100k :: proc(op: int, _: []u8) -> bool {
+	if op < 0 || op >= len(FORMAT_100K_TABLE) {
+		return false
 	}
-	return false
+	f := FORMAT_100K_TABLE[op]
+	text := f.make_src(DEEP)
+	defer delete(text)
+
+	if !is_depth_exceeded(stury.validate(text, f.spec)) {
+		return false
+	}
+	d0, berr0 := stury.build(text, f.spec)
+	tape.destroy(&d0)
+	if !is_depth_exceeded(berr0) {
+		return false
+	}
+
+	opts := tape.Options{budget = DEEP_BUDGET}
+	doc, err := stury.build(text, f.spec, opts)
+	defer tape.destroy(&doc)
+	if err != nil {
+		return false
+	}
+	out, _, werr := stury.write(&doc, f.spec)
+	defer delete(out)
+	if werr != nil {
+		return false
+	}
+	switch f.check {
+	case .Exact_Bytes:
+		if len(out) != len(text) || string(out) != string(text) {
+			return false
+		}
+	case .Exact_Len:
+		if len(out) != len(text) {
+			return false
+		}
+	case .Revalidate:
+		if len(out) == 0 || stury.validate(out, f.spec, opts) != nil {
+			return false
+		}
+	}
+	if f.alt_write != nil {
+		out2, _, werr2 := stury.write(&doc, f.alt_write)
+		defer delete(out2)
+		if werr2 != nil || len(out2) != len(text) {
+			return false
+		}
+	}
+	return true
 }
 
 @(test)
-gate_100k_cbor_all_entries :: proc(t: ^testing.T) {
+gate_100k_formats_all_entries :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	data := make_nested_cbor_array(DEEP)
-	defer delete(data)
-	testkit.expect_reads_on_thread(t, WORKER_STACK, 2, data, "cbor_array_100k", run_cbor_100k)
-}
-
-// Exercises cross-cutting TOML entry points (100k nested arrays and 100k dotted keys) on a 1 MiB stack:
-// 0: default depth rejection
-// 1: write
-@(private = "file")
-run_toml_100k :: proc(op: int, text: []u8) -> bool {
-	opts := toml.Options{budget = DEEP_BUDGET}
-
-	switch op {
-	case 0:
-		if !is_depth_exceeded(toml.validate(text)) {
-			return false
-		}
-		doc, berr := toml.build(text)
-		tape.destroy(&doc)
-		return is_depth_exceeded(berr)
-
-	case 1:
-		doc, err := toml.build(text, .Toml_1_0, opts)
-		defer tape.destroy(&doc)
-		if err != nil {
-			return false
-		}
-		out, _, werr := toml.write(&doc, .Toml_1_0)
-		defer delete(out)
-		return werr == nil && len(out) > 0 && toml.validate(out, .Toml_1_0, opts) == nil
-	}
-	return false
-}
-
-// Exercises cross-cutting XML entry points (100k nested elements) on a 1 MiB stack:
-// 0: default depth rejection
-// 1: write
-@(private = "file")
-run_xml_100k :: proc(op: int, text: []u8) -> bool {
-	opts := xml.Options{budget = DEEP_BUDGET}
-
-	switch op {
-	case 0:
-		if !is_depth_exceeded(xml.validate(text)) {
-			return false
-		}
-		doc, berr := xml.build(text)
-		tape.destroy(&doc)
-		return is_depth_exceeded(berr)
-
-	case 1:
-		doc, err := xml.build(text, .Xml, opts)
-		defer tape.destroy(&doc)
-		if err != nil {
-			return false
-		}
-		out, _, werr := xml.write(&doc, .Xml)
-		defer delete(out)
-		return werr == nil && len(out) == len(text) && string(out) == string(text)
-	}
-	return false
-}
-
-@(test)
-gate_100k_toml_and_xml_all_entries :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	toml_arr := make_nested_toml_arrays(DEEP)
-	defer delete(toml_arr)
-	testkit.expect_reads_on_thread(t, WORKER_STACK, 2, toml_arr, "toml_arrays_100k", run_toml_100k)
-
-	toml_dot := make_nested_toml_dotted(DEEP)
-	defer delete(toml_dot)
-	testkit.expect_reads_on_thread(t, WORKER_STACK, 2, toml_dot, "toml_dotted_100k", run_toml_100k)
-
-	xml_doc := make_nested_xml(DEEP)
-	defer delete(xml_doc)
-	testkit.expect_reads_on_thread(t, WORKER_STACK, 2, xml_doc, "xml_elements_100k", run_xml_100k)
-}
-
-// Exercises cross-cutting YAML entry points (100k nested flow arrays) on a 1 MiB stack:
-// 0: default depth rejection
-// 1: build -> write -> validate
-@(private = "file")
-run_yaml_100k :: proc(op: int, text: []u8) -> bool {
-	opts := yaml.Options{budget = DEEP_BUDGET}
-
-	switch op {
-	case 0:
-		if !is_depth_exceeded(yaml.validate(text)) {
-			return false
-		}
-		doc, berr := yaml.build(text)
-		tape.destroy(&doc)
-		return is_depth_exceeded(berr)
-
-	case 1:
-		doc, err := yaml.build(text, .Yaml_1_2, opts)
-		defer tape.destroy(&doc)
-		if err != nil {
-			return false
-		}
-		out, _, werr := yaml.write(&doc, .Yaml_1_2)
-		defer delete(out)
-		return werr == nil && len(out) > 0 && yaml.validate(out, .Yaml_1_2, opts) == nil
-	}
-	return false
-}
-
-// Exercises cross-cutting HTML entry points (100k nested `<div>` elements) on a 1 MiB stack:
-// 0: default depth rejection
-// 1: build -> write round-trip
-@(private = "file")
-run_html_100k :: proc(op: int, text: []u8) -> bool {
-	opts := html.Options{budget = DEEP_BUDGET}
-
-	switch op {
-	case 0:
-		if !is_depth_exceeded(html.validate(text, .Fragment)) {
-			return false
-		}
-		doc, berr := html.build(text, .Fragment)
-		tape.destroy(&doc)
-		return is_depth_exceeded(berr)
-
-	case 1:
-		doc, err := html.build(text, .Fragment, opts)
-		defer tape.destroy(&doc)
-		if err != nil {
-			return false
-		}
-		out, _, werr := html.write(&doc, .Fragment)
-		defer delete(out)
-		return werr == nil && len(out) == len(text) && string(out) == string(text)
-	}
-	return false
-}
-
-// Exercises cross-cutting MessagePack entry points (100k nested fixarrays) on a 1 MiB stack:
-// 0: default depth rejection
-// 1: build -> write (.Msgpack verbatim + .Compact full tree walk)
-@(private = "file")
-run_msgpack_100k :: proc(op: int, text: []u8) -> bool {
-	opts := msgpack.Options{budget = DEEP_BUDGET}
-
-	switch op {
-	case 0:
-		if !is_depth_exceeded(msgpack.validate(text)) {
-			return false
-		}
-		doc, berr := msgpack.build(text)
-		tape.destroy(&doc)
-		return is_depth_exceeded(berr)
-
-	case 1:
-		doc, err := msgpack.build(text, .Msgpack, opts)
-		defer tape.destroy(&doc)
-		if err != nil {
-			return false
-		}
-		out_mp, _, werr1 := msgpack.write(&doc, .Msgpack)
-		defer delete(out_mp)
-		if werr1 != nil || len(out_mp) != len(text) {
-			return false
-		}
-		out_compact, _, werr2 := msgpack.write(&doc, .Compact)
-		defer delete(out_compact)
-		return werr2 == nil && len(out_compact) == len(text)
-	}
-	return false
-}
-
-@(test)
-gate_100k_yaml_html_msgpack_all_entries :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	yaml_flow := make_nested_yaml_flow(DEEP, "1")
-	defer delete(yaml_flow)
-	testkit.expect_reads_on_thread(t, WORKER_STACK, 2, yaml_flow, "yaml_flow_100k", run_yaml_100k)
-
-	html_doc := make_nested_html(DEEP)
-	defer delete(html_doc)
-	testkit.expect_reads_on_thread(t, WORKER_STACK, 2, html_doc, "html_elements_100k", run_html_100k)
-
-	mp_arr := make_nested_msgpack_array(DEEP)
-	defer delete(mp_arr)
-	testkit.expect_reads_on_thread(t, WORKER_STACK, 2, mp_arr, "msgpack_array_100k", run_msgpack_100k)
+	testkit.expect_reads_on_thread(t, WORKER_STACK, len(FORMAT_100K_TABLE), nil, "formats_100k", run_format_100k)
 }
 
 @(private = "file")
@@ -726,175 +509,65 @@ gate_100k_schema_recursive_ref :: proc(t: ^testing.T) {
 	testkit.expect_reads_on_thread(t, WORKER_STACK, 4, arr, "schema_recursive_100k", run_schema_100k)
 }
 
-// Exercises `stury` universal facade and `capi` (`stury_validate` / `stury_build`) at 100k depth on 1 MiB stack:
-// 0: `stury.validate` + `stury.build` on 100k JSON (default reject + lifted accept)
-// 1: `stury.validate` + `stury.build` on 100k CBOR (default reject + lifted accept)
-// 2: `capi.stury_validate` + `capi.stury_build` on 100k JSON (default reject + lifted accept)
-// 3: `capi.stury_validate` + `capi.stury_build` on 100k CBOR (default reject + lifted accept)
+@(private = "file")
+Facade_Capi_100k :: struct {
+	spec:        stury.Spec,
+	fid:         engine.Format_Id,
+	exact_nodes: bool,
+	make_src:    proc(depth: int) -> []u8,
+}
+
+@(private = "file")
+FACADE_CAPI_100K_TABLE := [?]Facade_Capi_100k{
+	{json.Spec.Json, .Json, true, proc(d: int) -> []u8 { return make_nested_json_array(d, "1") }},
+	{cbor.Spec.Cbor, .Cbor, true, proc(d: int) -> []u8 { return make_nested_fixarray(d, 0x81) }},
+	{yaml.Spec.Yaml_1_2, .Yaml, false, proc(d: int) -> []u8 { return make_nested_delimited(d, "a: ", "[", "1", "]", "\n") }},
+	{html.Spec.Fragment, .Html_Fragment, false, proc(d: int) -> []u8 { return make_nested_delimited(d, "", "<div>", "1", "</div>", "") }},
+	{msgpack.Spec.Msgpack, .Msgpack, true, proc(d: int) -> []u8 { return make_nested_fixarray(d, 0x91) }},
+}
+
+// Exercises `stury` universal facade and `capi` (`stury_validate` / `stury_build`) at 100k depth on 1 MiB stack.
 @(private = "file")
 run_facade_and_capi_100k :: proc(op: int, _: []u8) -> bool {
-	switch op {
-	case 0:
-		arr := make_nested_json_array(DEEP, "1")
-		defer delete(arr)
-		if !is_depth_exceeded(stury.validate(arr, json.Spec.Json)) {
-			return false
-		}
-		if stury.validate(arr, json.Spec.Json, {budget = DEEP_BUDGET}) != nil {
-			return false
-		}
-		doc, err := stury.build(arr, json.Spec.Json, {budget = DEEP_BUDGET})
-		defer stury.destroy(&doc)
-		return err == nil && len(doc.nodes) == DEEP + 1
-
-	case 1:
-		data := make_nested_cbor_array(DEEP)
-		defer delete(data)
-		if !is_depth_exceeded(stury.validate(data, cbor.Spec.Cbor)) {
-			return false
-		}
-		if stury.validate(data, cbor.Spec.Cbor, {budget = DEEP_BUDGET}) != nil {
-			return false
-		}
-		doc, err := stury.build(data, cbor.Spec.Cbor, {budget = DEEP_BUDGET})
-		defer stury.destroy(&doc)
-		return err == nil && len(doc.nodes) == DEEP + 1
-
-	case 2:
-		arr := make_nested_json_array(DEEP, "1")
-		defer delete(arr)
-		a := capi.stury_arena_new()
-		if a == nil {
-			return false
-		}
-		defer capi.stury_arena_free(a)
-		verr_def := capi.stury_validate(a, raw_data(arr), c.size_t(len(arr)), u32(engine.Format_Id.Json), nil)
-		if verr_def.code != .Budget {
-			return false
-		}
-		b := capi.Budget{depth = DEEP_LIMIT}
-		verr_ok := capi.stury_validate(a, raw_data(arr), c.size_t(len(arr)), u32(engine.Format_Id.Json), &b)
-		if verr_ok.code != .Ok {
-			return false
-		}
-		doc: ^tape.Document
-		berr := capi.stury_build(a, raw_data(arr), c.size_t(len(arr)), u32(engine.Format_Id.Json), &b, &doc)
-		if berr.code != .Ok || doc == nil {
-			return false
-		}
-		nodes := capi.stury_doc_node_count(doc)
-		capi.stury_doc_free(doc)
-		return nodes == c.size_t(DEEP + 1)
-
-	case 3:
-		data := make_nested_cbor_array(DEEP)
-		defer delete(data)
-		a := capi.stury_arena_new()
-		if a == nil {
-			return false
-		}
-		defer capi.stury_arena_free(a)
-		verr_def := capi.stury_validate(a, raw_data(data), c.size_t(len(data)), u32(engine.Format_Id.Cbor), nil)
-		if verr_def.code != .Budget {
-			return false
-		}
-		b := capi.Budget{depth = DEEP_LIMIT}
-		verr_ok := capi.stury_validate(a, raw_data(data), c.size_t(len(data)), u32(engine.Format_Id.Cbor), &b)
-		if verr_ok.code != .Ok {
-			return false
-		}
-		doc: ^tape.Document
-		berr := capi.stury_build(a, raw_data(data), c.size_t(len(data)), u32(engine.Format_Id.Cbor), &b, &doc)
-		if berr.code != .Ok || doc == nil {
-			return false
-		}
-		nodes := capi.stury_doc_node_count(doc)
-		capi.stury_doc_free(doc)
-		return nodes == c.size_t(DEEP + 1)
-
-	case 4:
-		data := make_nested_yaml_flow(DEEP, "1")
-		defer delete(data)
-		if !is_depth_exceeded(stury.validate(data, yaml.Spec.Yaml_1_2)) {
-			return false
-		}
-		if stury.validate(data, yaml.Spec.Yaml_1_2, {budget = DEEP_BUDGET}) != nil {
-			return false
-		}
-		a := capi.stury_arena_new()
-		if a == nil {
-			return false
-		}
-		defer capi.stury_arena_free(a)
-		if capi.stury_validate(a, raw_data(data), c.size_t(len(data)), u32(engine.Format_Id.Yaml), nil).code != .Budget {
-			return false
-		}
-		b := capi.Budget{depth = DEEP_LIMIT}
-		doc: ^tape.Document
-		if capi.stury_build(a, raw_data(data), c.size_t(len(data)), u32(engine.Format_Id.Yaml), &b, &doc).code != .Ok || doc == nil {
-			return false
-		}
-		nodes := capi.stury_doc_node_count(doc)
-		capi.stury_doc_free(doc)
-		return nodes > c.size_t(DEEP)
-
-	case 5:
-		data := make_nested_html(DEEP)
-		defer delete(data)
-		if !is_depth_exceeded(stury.validate(data, html.Spec.Fragment)) {
-			return false
-		}
-		if stury.validate(data, html.Spec.Fragment, {budget = DEEP_BUDGET}) != nil {
-			return false
-		}
-		a := capi.stury_arena_new()
-		if a == nil {
-			return false
-		}
-		defer capi.stury_arena_free(a)
-		if capi.stury_validate(a, raw_data(data), c.size_t(len(data)), u32(engine.Format_Id.Html_Fragment), nil).code != .Budget {
-			return false
-		}
-		b := capi.Budget{depth = DEEP_LIMIT}
-		doc: ^tape.Document
-		if capi.stury_build(a, raw_data(data), c.size_t(len(data)), u32(engine.Format_Id.Html_Fragment), &b, &doc).code != .Ok || doc == nil {
-			return false
-		}
-		nodes := capi.stury_doc_node_count(doc)
-		capi.stury_doc_free(doc)
-		return nodes > c.size_t(DEEP)
-
-	case 6:
-		data := make_nested_msgpack_array(DEEP)
-		defer delete(data)
-		if !is_depth_exceeded(stury.validate(data, msgpack.Spec.Msgpack)) {
-			return false
-		}
-		if stury.validate(data, msgpack.Spec.Msgpack, {budget = DEEP_BUDGET}) != nil {
-			return false
-		}
-		a := capi.stury_arena_new()
-		if a == nil {
-			return false
-		}
-		defer capi.stury_arena_free(a)
-		if capi.stury_validate(a, raw_data(data), c.size_t(len(data)), u32(engine.Format_Id.Msgpack), nil).code != .Budget {
-			return false
-		}
-		b := capi.Budget{depth = DEEP_LIMIT}
-		doc: ^tape.Document
-		if capi.stury_build(a, raw_data(data), c.size_t(len(data)), u32(engine.Format_Id.Msgpack), &b, &doc).code != .Ok || doc == nil {
-			return false
-		}
-		nodes := capi.stury_doc_node_count(doc)
-		capi.stury_doc_free(doc)
-		return nodes == c.size_t(DEEP + 1)
+	if op < 0 || op >= len(FACADE_CAPI_100K_TABLE) {
+		return false
 	}
-	return false
+	f := FACADE_CAPI_100K_TABLE[op]
+	data := f.make_src(DEEP)
+	defer delete(data)
+
+	if !is_depth_exceeded(stury.validate(data, f.spec)) || stury.validate(data, f.spec, {budget = DEEP_BUDGET}) != nil {
+		return false
+	}
+	sdoc, serr := stury.build(data, f.spec, {budget = DEEP_BUDGET})
+	defer stury.destroy(&sdoc)
+	if serr != nil || (len(sdoc.nodes) != DEEP + 1 if f.exact_nodes else len(sdoc.nodes) <= DEEP) {
+		return false
+	}
+
+	a := capi.stury_arena_new()
+	if a == nil {
+		return false
+	}
+	defer capi.stury_arena_free(a)
+	if capi.stury_validate(a, raw_data(data), c.size_t(len(data)), u32(f.fid), nil).code != .Budget {
+		return false
+	}
+	b := capi.Budget{depth = DEEP_LIMIT}
+	if capi.stury_validate(a, raw_data(data), c.size_t(len(data)), u32(f.fid), &b).code != .Ok {
+		return false
+	}
+	doc: ^tape.Document
+	if capi.stury_build(a, raw_data(data), c.size_t(len(data)), u32(f.fid), &b, &doc).code != .Ok || doc == nil {
+		return false
+	}
+	nodes := capi.stury_doc_node_count(doc)
+	capi.stury_doc_free(doc)
+	return nodes == c.size_t(DEEP + 1) if f.exact_nodes else nodes > c.size_t(DEEP)
 }
 
 @(test)
 gate_100k_stury_facade_and_capi :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	testkit.expect_reads_on_thread(t, WORKER_STACK, 7, nil, fmt.tprintf("facade_capi_%d", DEEP), run_facade_and_capi_100k)
+	testkit.expect_reads_on_thread(t, WORKER_STACK, len(FACADE_CAPI_100K_TABLE), nil, fmt.tprintf("facade_capi_%d", DEEP), run_facade_and_capi_100k)
 }

@@ -172,23 +172,105 @@ xlsx_parse_styles_xml :: proc(
 	custom := make(map[u64]Xlsx_Date_Kind, 16, allocator)
 	defer delete(custom)
 
+	Raw_Xf :: struct {
+		num_fmt_id:        u64,
+		has_num_fmt_id:    bool,
+		apply_num_fmt:     bool,
+		has_apply_num_fmt: bool,
+		xf_id:             u64,
+		has_xf_id:         bool,
+		non_default_vf:    bool, // non-zero fontId/fillId/borderId
+	}
+	raw_style_xfs := make([dynamic]Raw_Xf, allocator)
+	defer delete(raw_style_xfs)
+	raw_cell_xfs := make([dynamic]Raw_Xf, allocator)
+	defer delete(raw_cell_xfs)
+
+	parse_xf_attrs :: proc(attrs: []Xml_Attr, scratch: ^[dynamic]u8) -> (rx: Raw_Xf, err: tape.Error) {
+		if id_attr, has_id := xml_find_attr(attrs, "numFmtId"); has_id {
+			id_s := xml_attr_value(id_attr, scratch) or_return
+			if id_val, ok := parse_uint_range(id_s, 0, u64(max(u32))); ok {
+				rx.num_fmt_id = id_val
+				rx.has_num_fmt_id = true
+			}
+		}
+		if anf_attr, has_anf := xml_find_attr(attrs, "applyNumberFormat"); has_anf {
+			anf_s := xml_attr_value(anf_attr, scratch) or_return
+			rx.has_apply_num_fmt = true
+			rx.apply_num_fmt = xml_bool_true(anf_s)
+		}
+		if xf_attr, has_xf := xml_find_attr(attrs, "xfId"); has_xf {
+			xf_s := xml_attr_value(xf_attr, scratch) or_return
+			if xf_val, ok := parse_uint_range(xf_s, 0, u64(max(u32))); ok {
+				rx.xf_id = xf_val
+				rx.has_xf_id = true
+			}
+		}
+		for name in ([3]string{"fontId", "fillId", "borderId"}) {
+			if a, has := xml_find_attr(attrs, name); has {
+				s := xml_attr_value(a, scratch) or_return
+				if v, ok := parse_uint_range(s, 0, u64(max(u32))); ok && v != 0 {
+					rx.non_default_vf = true
+				}
+			}
+		}
+		return rx, nil
+	}
+
 	in_num_fmts := false
 	num_fmts_depth := 0
+	in_style_xfs := false
+	style_xfs_depth := 0
 	in_cell_xfs := false
 	cell_xfs_depth := 0
 
 	for {
 		tok := xml_next(&xr) or_return
 		if tok.kind == .Eof {
+			// Resolve `<cellXfs>` after `<numFmts>` and `<cellStyleXfs>` are complete so
+			// element order does not matter and `xfId` inherits numFmtId / styling from `cellStyleXfs`.
+			for rx in raw_cell_xfs {
+				eff_fmt := rx.num_fmt_id
+				eff_vf := rx.non_default_vf
+				if rx.has_xf_id && rx.xf_id < u64(len(raw_style_xfs)) {
+					base := raw_style_xfs[rx.xf_id]
+					// ECMA-376 §18.8.45: `applyNumberFormat="0"` inherits base style; `applyNumberFormat="1"`
+					// applies the cell's own `numFmtId` even when `0` (General); omitted falls back when `numFmtId == 0`.
+					if rx.has_apply_num_fmt {
+						if !rx.apply_num_fmt {
+							eff_fmt = base.num_fmt_id if base.has_num_fmt_id else 0
+						}
+					} else if (!rx.has_num_fmt_id || rx.num_fmt_id == 0) && base.has_num_fmt_id && base.num_fmt_id != 0 {
+						eff_fmt = base.num_fmt_id
+					}
+					if base.non_default_vf {
+						eff_vf = true
+					}
+				}
+				kind := Xlsx_Date_Kind.None
+				if eff_fmt != 0 {
+					if ck, has_c := custom[eff_fmt]; has_c {
+						kind = ck
+					} else {
+						kind = xlsx_classify_builtin_numfmt(eff_fmt)
+					}
+				}
+				styled := (kind == .None && eff_fmt != 0) || eff_vf
+				append(&st.xf_kinds, kind) or_return
+				append(&st.xf_styled, styled) or_return
+			}
 			return xr.tolerated, nil
 		}
 		#partial switch tok.kind {
 		case .Start_Elem:
 			loc := xml_local_name(tok.name)
-			if !in_num_fmts && !in_cell_xfs {
+			if !in_num_fmts && !in_style_xfs && !in_cell_xfs {
 				if loc == "numFmts" && !tok.self_closing && xr.depth == 2 {
 					in_num_fmts = true
 					num_fmts_depth = xr.depth
+				} else if loc == "cellStyleXfs" && !tok.self_closing && xr.depth == 2 {
+					in_style_xfs = true
+					style_xfs_depth = xr.depth
 				} else if loc == "cellXfs" && !tok.self_closing && xr.depth == 2 {
 					in_cell_xfs = true
 					cell_xfs_depth = xr.depth
@@ -211,47 +293,33 @@ xlsx_parse_styles_xml :: proc(
 						custom[id_val] = xlsx_classify_format_code(code_s)
 					}
 				}
+			} else if in_style_xfs && loc == "xf" {
+				cur_depth := xr.depth + (1 if tok.self_closing else 0)
+				if cur_depth != style_xfs_depth + 1 {
+					continue
+				}
+				if len(raw_style_xfs) >= 65_536 {
+					return false, tape.Exceeded{at = 0, kind = .Memory}
+				}
+				rx := parse_xf_attrs(xml_attrs(&xr), &scratch) or_return
+				append(&raw_style_xfs, rx) or_return
 			} else if in_cell_xfs && loc == "xf" {
 				cur_depth := xr.depth + (1 if tok.self_closing else 0)
 				if cur_depth != cell_xfs_depth + 1 {
 					continue
 				}
-				attrs := xml_attrs(&xr)
-				kind := Xlsx_Date_Kind.None
-				num_fmt_id := u64(0)
-				if id_attr, has_id := xml_find_attr(attrs, "numFmtId"); has_id {
-					id_s := xml_attr_value(id_attr, &scratch) or_return
-					if id_val, ok := parse_uint_range(id_s, 0, u64(max(u32))); ok {
-						num_fmt_id = id_val
-						if ck, has_c := custom[id_val]; has_c {
-							kind = ck
-						} else {
-							kind = xlsx_classify_builtin_numfmt(id_val)
-						}
-					}
-				}
-				non_default_id :: proc(attrs: []Xml_Attr, scratch: ^[dynamic]u8, name: string) -> (non_default: bool, err: tape.Error) {
-					if a, has := xml_find_attr(attrs, name); has {
-						s := xml_attr_value(a, scratch) or_return
-						if v, ok := parse_uint_range(s, 0, u64(max(u32))); ok && v != 0 {
-							return true, nil
-						}
-					}
-					return false, nil
-				}
-				has_font := non_default_id(attrs, &scratch, "fontId") or_return
-				has_fill := non_default_id(attrs, &scratch, "fillId") or_return
-				has_border := non_default_id(attrs, &scratch, "borderId") or_return
-				styled := (kind == .None && num_fmt_id != 0) || has_font || has_fill || has_border
-				if len(st.xf_kinds) >= 65_536 {
+				if len(raw_cell_xfs) >= 65_536 {
 					return false, tape.Exceeded{at = 0, kind = .Memory}
 				}
-				append(&st.xf_kinds, kind) or_return
-				append(&st.xf_styled, styled) or_return
+				rx := parse_xf_attrs(xml_attrs(&xr), &scratch) or_return
+				append(&raw_cell_xfs, rx) or_return
 			}
 		case .End_Elem:
 			if in_num_fmts && xr.depth < num_fmts_depth {
 				in_num_fmts = false
+			}
+			if in_style_xfs && xr.depth < style_xfs_depth {
+				in_style_xfs = false
 			}
 			if in_cell_xfs && xr.depth < cell_xfs_depth {
 				in_cell_xfs = false

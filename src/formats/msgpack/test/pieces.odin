@@ -1,7 +1,5 @@
 package msgpack_tests
 
-import "core:fmt"
-import "core:math/rand"
 import "core:slice"
 import "core:testing"
 import "stury:lib/core/tape"
@@ -10,91 +8,33 @@ import "stury:testkit"
 
 // Piece-by-piece streaming MessagePack reads across arbitrary cuts and window sizes.
 
-@(private = "file")
-PIECE_PATHS := [?][]msgpack.Step {
-	{},
-	{msgpack.Index(0)},
-	{msgpack.Index(-1)},
-	{msgpack.Index(2), msgpack.Index(0)},
-	{msgpack.All{}},
-	{msgpack.Name("a")},
-	{msgpack.Name("b"), msgpack.Name("d")},
-	{msgpack.Name("1"), msgpack.Name("x")},
-	{msgpack.All{}, msgpack.Index(-1)},
-}
-
 @(test)
 pieces_of_an_empty_text_end :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	for spec in msgpack.Spec {
-		testkit.pieces_agree(t, msgpack.reads(spec), msgpack.as(spec), nil, {}, []int{0}, nil, "empty", framing = .Concatenated)
-	}
+	specs := msgpack_specs()
+	testkit.binary_expect_pieces_empty(t, specs[:])
 }
 
 @(test)
 pieces_agree_with_whole_reads :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-	options := []msgpack.Options{{}, {tolerate = {.Invalid_Utf8}}, {budget = {steps = 3}}, {budget = {depth = 2}}, {dups = .First}}
-	for h in PIECE_HEX {
-		src := testkit.hex(h)
-		for spec in msgpack.Spec {
-			for opts in options {
-				if !testkit.agree_in_pieces(t, msgpack.reads(spec), msgpack.as(spec), src, opts, PIECE_PATHS[:], h) {
-					return
-				}
-			}
-		}
-	}
+	specs := msgpack_specs()
+	hexes := PIECE_HEX
+	testkit.binary_expect_pieces_agree_hex(t, specs[:], hexes[:])
 }
 
 @(test)
 pieces_agree_on_generated_items :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	state: rand.Default_Random_State
-	context.random_generator = testkit.seeded(t, &state, 0x99a2)
-	for _ in 0 ..< testkit.rounds(12) {
-		src := random_item()
-		defer delete(src)
-		bad := testkit.mutate(src)
-		for text in ([2][]u8{src, bad}) {
-			step := max(1, len(text) / 24)
-			singles := make([dynamic]int, 0, 26, context.temp_allocator)
-			for k := 0; k <= len(text); k += step {
-				append(&singles, k)
-			}
-			cuts_list := make([dynamic][]int, 0, len(singles) + 3, context.temp_allocator)
-			for i in 0 ..< len(singles) {
-				append(&cuts_list, singles[i:i + 1])
-			}
-			for size in ([]int{1, 3, 16}) {
-				append(&cuts_list, testkit.cuts_by(len(text), size))
-			}
-			if !testkit.pieces_agree_cuts(t, msgpack.reads(.Msgpack), msgpack.as(.Msgpack), text, {}, cuts_list[:], PIECE_PATHS[:], fmt.tprintf("gen %x", text), framing = .Concatenated, containers = true) {
-				return
-			}
-		}
-		free_all(context.temp_allocator)
-	}
+	testkit.binary_expect_pieces_agree_generated(t, {msgpack.reads(.Msgpack), msgpack.as(.Msgpack)}, 0x99a2, random_item)
 }
 
 @(test)
 pieces_keep_the_cut_item :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	src := testkit.hex("82 a1 61 01 a1 62 92 01 a3 636363")
-	p := msgpack.Pieces{allocator = context.allocator}
-	defer msgpack.destroy(&p)
-	testing.expect_value(t, msgpack.validate(src[:10], .Msgpack, {pieces = &p}), nil)
-	testing.expect(t, p.more)
-	testing.expect_value(t, p.at, 10)
-	testing.expect_value(t, p.keep, 8)
-	testing.expect_value(t, len(p.open), 1)
-	if len(p.open) == 1 {
-		testing.expect_value(t, p.open[0], msgpack.Step(msgpack.Name("b")))
-	}
-	p.from, p.last = p.keep, true
-	testing.expect_value(t, msgpack.validate(src[p.keep:], .Msgpack, {pieces = &p}), nil)
-	testing.expect(t, !p.more)
+	testkit.binary_expect_pieces_keep_cut_item(t, {msgpack.reads(.Msgpack), msgpack.as(.Msgpack)}, src, 10, 8, "b")
 }
 
 @(private = "file")
@@ -118,36 +58,15 @@ sequence_texts :: proc() -> [][]u8 {
 records_in_pieces_agree_with_whole_records :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-	paths := PIECE_PATHS[:]
-	d, _ := msgpack.demand_of(paths, allocator = context.temp_allocator)
-	options := []msgpack.Options{{}, {tolerate = {.Invalid_Utf8}}, {budget = {steps = 3}}, {budget = {depth = 2}}}
-	for src in sequence_texts() {
-		singles := make([]int, len(src) + 1, context.temp_allocator)
-		cuts_list := make([dynamic][]int, 0, len(src) + 1 + 40, context.temp_allocator)
-		for k in 0 ..= len(src) {
-			singles[k] = k
-			append(&cuts_list, singles[k:k + 1])
-		}
-		for size in 1 ..= 40 {
-			append(&cuts_list, testkit.cuts_by(len(src), size))
-		}
-		for spec in msgpack.Spec {
-			for opts in options {
-				run := testkit.Piece_Run{src, msgpack.reads(spec), msgpack.as(spec), opts, nil}
-				if !testkit.records_pieces_agree_cuts(t, run, cuts_list[:], .Concatenated, paths, &d, "sequence") {
-					return
-				}
-			}
-		}
-	}
+	specs := msgpack_specs()
+	testkit.binary_expect_records_pieces_cuts(t, specs[:], sequence_texts())
 }
 
 @(test)
 container_records_in_pieces_agree_with_whole_records :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-	paths := PIECE_PATHS[:]
-	d, _ := msgpack.demand_of(paths, allocator = context.temp_allocator)
+	specs := msgpack_specs()
 	texts := []string {
 		"93 01 92 02 03 81 a1 61 04",
 		"83 a1 61 92 01 02 a1 62 81 a1 62 05 a1 63 06",
@@ -161,31 +80,7 @@ container_records_in_pieces_agree_with_whole_records :: proc(t: ^testing.T) {
 		"83 a1 61 01 a1 62 02",
 	}
 	ats := [][]tape.Step{nil, {tape.Name("a")}, {tape.Index(0)}, {tape.Name("a"), tape.Index(1)}}
-	options := []msgpack.Options{{}, {tolerate = {.Invalid_Utf8}}, {budget = {steps = 3}}, {budget = {depth = 2}}}
-	for h in texts {
-		src := testkit.hex(h)
-		singles := make([]int, len(src) + 1, context.temp_allocator)
-		cuts_list := make([dynamic][]int, 0, len(src) + 1 + 12, context.temp_allocator)
-		for k in 0 ..= len(src) {
-			singles[k] = k
-			append(&cuts_list, singles[k:k + 1])
-		}
-		for size in 1 ..= 12 {
-			append(&cuts_list, testkit.cuts_by(len(src), size))
-		}
-		for spec in msgpack.Spec {
-			for opts in options {
-				run := testkit.Piece_Run{src, msgpack.reads(spec), msgpack.as(spec), opts, nil}
-				for at in ats {
-					for framing in ([]msgpack.Framing{.Elements, .Members}) {
-						if !testkit.records_pieces_agree_cuts(t, run, cuts_list[:], framing, paths, &d, h, at) {
-							return
-						}
-					}
-				}
-			}
-		}
-	}
+	testkit.binary_expect_container_records_pieces(t, specs[:], texts, ats)
 }
 
 @(test)

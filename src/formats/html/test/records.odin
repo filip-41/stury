@@ -16,104 +16,45 @@ every_record_form_reads_a_text :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
 	src := transmute([]u8)string(RECORD_TEXT)
-	r := html.records_open(src)
-	defer tape.destroy_records(&r)
-	out: [2]tape.Record
-	testing.expect_value(t, html.records_validate(&r, out[:]), 0)
-	testing.expect_value(t, r.index, 1)
-	testing.expect_value(t, r.err, nil)
-
 	path := []tape.Step{tape.Name("html"), tape.Name("body"), tape.Name("table"), tape.Name("tbody"), tape.Name("tr"), tape.Name("td")}
-	f := html.records_open(src)
-	defer tape.destroy_records(&f)
-	answers: [2]tape.Span_Answer
-	testing.expect_value(t, html.records_find(&f, path, out[:], answers[:]), 1)
-	testing.expect_value(t, out[0].err, nil)
-	testing.expect_value(t, out[0].lo, 0)
-	testing.expect_value(t, out[0].hi, u64(len(src)))
-	testing.expect_value(t, string(src[answers[0].lo:answers[0].hi]), "x")
-	whole, _ := html.find(src, path)
-	testing.expect_value(t, answers[0], whole)
-
-	demand, _ := html.demand_of({path}, allocator = context.temp_allocator)
-	s := html.records_open(src)
-	defer tape.destroy_records(&s)
-	docs: [2]tape.Document
-	testing.expect_value(t, html.records_scan(&s, &demand, out[:], docs[:], {}, context.temp_allocator), 1)
-	at, p, _ := html.answer({doc = &docs[0]}, 0, 0)
-	testing.expect_value(t, p, tape.Presence.Found)
-	testing.expect_value(t, testkit.scalar_text(&docs[0], at), "x")
-	testing.expect_value(t, s.err, nil)
-
-	chosen, err := html.reads(.Html).records(html.as(.Html), src, .Concatenated, {}, nil, context.allocator)
-	testing.expect_value(t, err, nil)
-	defer tape.destroy_records(chosen)
-	testing.expect_value(t, tape.records_validate(chosen, out[:]), 0)
-	testing.expect_value(t, chosen.index, 1)
-	testing.expect_value(t, chosen.err, nil)
+	testkit.markup_expect_every_record_form(t, html.reads(.Html), html.as(.Html), src, path, "x")
 }
 
 @(test)
 a_record_is_the_rest_of_the_input :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-	out: [2]tape.Record
-	empty := html.records_open(nil)
-	defer tape.destroy_records(&empty)
-	testing.expect_value(t, html.records_validate(&empty, out[:]), 0)
-	testing.expect_value(t, empty.index, 0)
-	testing.expect_value(t, empty.err, nil)
-
-	src := transmute([]u8)string("<p>1</p><div>2</div>")
-	r := html.records_open(src, .Concatenated, .Fragment)
-	defer tape.destroy_records(&r)
-	r.pos = 8
-	answers: [2]tape.Span_Answer
-	testing.expect_value(t, html.records_find(&r, {tape.Name("div")}, out[:], answers[:]), 1)
-	testing.expect_value(t, out[0].lo, 8)
-	testing.expect_value(t, out[0].hi, u64(len(src)))
-	testing.expect_value(t, out[0].err, nil)
-	testing.expect_value(t, string(src[answers[0].lo:answers[0].hi]), "2")
-
-	// Encoding fault shows up on validate.
-	bad := transmute([]u8)string("<meta charset=latin2><p>caf\xe9")
-	b := html.records_open(bad)
-	defer tape.destroy_records(&b)
-	testing.expect_value(t, html.records_validate(&b, out[:]), 1)
-	f, faulted := out[0].err.(tape.Fault)
-	testing.expect_value(t, faulted, true)
-	testing.expect_value(t, testkit.code_of(out[0].err), "encoding")
-	testing.expect_value(t, f.at, 14)
-
 	big := strings.builder_make(context.temp_allocator)
 	strings.write_string(&big, "<!DOCTYPE html><ul>")
 	for i in 0 ..< 10000 {
 		fmt.sbprintf(&big, "<li id=%d>t", i)
 	}
 	strings.write_string(&big, "</ul>")
-	whole := transmute([]u8)strings.to_string(big)
-	w := html.records_open(whole)
-	defer tape.destroy_records(&w)
-	testing.expect_value(t, html.records_validate(&w, out[:]), 0)
-	testing.expect_value(t, w.index, 1)
-	testing.expect_value(t, w.err, nil)
+	testkit.markup_expect_record_rest_of_input(t, {
+		reads         = html.reads(.Html),
+		doc_format    = html.as(.Html),
+		pos_format    = html.as(.Fragment),
+		pos_src       = transmute([]u8)string("<p>1</p><div>2</div>"),
+		pos_offset    = 8,
+		pos_path      = {tape.Name("div")},
+		pos_want_text = "2",
+		bad_src       = transmute([]u8)string("<meta charset=latin2><p>caf\xe9"),
+		bad_code      = "encoding",
+		bad_at        = 14,
+		big_src       = transmute([]u8)strings.to_string(big),
+	})
 }
 
 @(test)
 records_refuse_options_they_cannot_take :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	src := transmute([]u8)string("<a/>")
+	testkit.markup_expect_records_bad_options(
+		t, html.reads(.Html), html.as(.Html), html.as(.Fragment), src,
+		{.Lines, .Seq, .Elements},
+		{{tape.Name("a"), tape.All{}}},
+	)
 	out: [1]tape.Record
-	for framing in ([]tape.Framing{.Lines, .Seq, .Elements}) {
-		r := html.records_open(src, framing)
-		testing.expect(t, html.records_validate(&r, out[:]) == 0 && r.err == tape.Error(tape.Bad_Option{"framing"}))
-	}
-	for path in ([][]tape.Step{{tape.Name("a"), tape.All{}}}) {
-		at := html.records_open(src, .Members, .Fragment, {}, path)
-		testing.expect(t, html.records_validate(&at, out[:]) == 0 && at.err == tape.Error(tape.Bad_Option{"path"}))
-	}
-	whole := html.records_open(src, .Concatenated, .Fragment, {}, {tape.Name("a")})
-	testing.expect(t, html.records_validate(&whole, out[:]) == 0 && whole.err == tape.Error(tape.Bad_Option{"path"}))
 	p := tape.Pieces{last = true}
 	pieces_members := html.records_open(src, .Members, .Fragment, {pieces = &p})
 	testing.expect(t, html.records_validate(&pieces_members, out[:]) == 0 && pieces_members.err == tape.Error(tape.Bad_Option{"pieces"}))
@@ -121,24 +62,7 @@ records_refuse_options_they_cannot_take :: proc(t: ^testing.T) {
 
 @(private = "file")
 member_lines :: proc(src: string, spec := html.Spec.Fragment, opts := html.Options{}, path: []tape.Step = nil) -> string {
-	b := strings.builder_make(context.temp_allocator)
-	whole, _ := html.demand_of({{}}, nil, nil, true, context.temp_allocator)
-	r := html.records_open(transmute([]u8)src, .Members, spec, opts, path)
-	defer tape.destroy_records(&r)
-	out: [2]tape.Record
-	docs: [2]tape.Document
-	for {
-		n := html.records_scan(&r, &whole, out[:], docs[:], {}, context.temp_allocator)
-		for rec, k in out[:n] {
-			key := "#text" if rec.key.n == 0 else src[rec.key.lo:][:rec.key.n]
-			fmt.sbprintf(&b, "%d-%d %s %s%s\n", rec.lo, rec.hi, key, testkit.render_doc(&docs[k]), testkit.code_of(rec.err))
-		}
-		if n < len(out) {
-			break
-		}
-	}
-	fmt.sbprintf(&b, "end %s", testkit.code_of(r.err))
-	return strings.to_string(b)
+	return testkit.markup_member_lines(html.reads(spec), html.as(spec), src, opts, path)
 }
 
 @(test)

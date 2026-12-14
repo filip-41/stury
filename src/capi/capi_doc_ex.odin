@@ -314,6 +314,7 @@ FACT_NAMES := [tape.Fact_Kind]string {
 	.Formula          = "formula",
 	.Merge            = "merge",
 	.Hidden           = "hidden",
+	.Link             = "link",
 }
 
 @(private = "file")
@@ -550,7 +551,7 @@ append_cell_facts_entry :: proc(
 	if len(facts) == 0 {
 		return nil
 	}
-	formula_str, comment_str, merge_str: string
+	formula_str, comment_str, merge_str, link_str: string
 	for f in facts {
 		#partial switch f.kind {
 		case .Formula:
@@ -559,9 +560,11 @@ append_cell_facts_entry :: proc(
 			comment_str = string(tape.fact_body(doc, f))
 		case .Merge:
 			merge_str = string(tape.fact_body(doc, f))
+		case .Link:
+			link_str = string(tape.fact_body(doc, f))
 		}
 	}
-	if len(formula_str) == 0 && len(comment_str) == 0 && len(merge_str) == 0 {
+	if len(formula_str) == 0 && len(comment_str) == 0 && len(merge_str) == 0 && len(link_str) == 0 {
 		return nil
 	}
 
@@ -590,6 +593,10 @@ append_cell_facts_entry :: proc(
 		jb_key(facts_buf, &ff, "merge") or_return
 		jb_json_string(facts_buf, merge_str) or_return
 	}
+	if len(link_str) > 0 {
+		jb_key(facts_buf, &ff, "link") or_return
+		jb_json_string(facts_buf, link_str) or_return
+	}
 	return jb_byte(facts_buf, '}')
 }
 
@@ -603,7 +610,7 @@ build_doc_page_json :: proc(
 	alloc: runtime.Allocator,
 ) -> (total_rows: u64, aerr: runtime.Allocator_Error) {
 	include_facts := (flags & STURY_PAGE_INCLUDE_FACTS) != 0 &&
-		(doc.present & {.Formula, .Comment, .Comment_Inline, .Comment_Foot, .Merge} != {})
+		(doc.present & {.Formula, .Comment, .Comment_Inline, .Comment_Foot, .Merge, .Link} != {})
 
 	headers := make([dynamic]string, 0, 16, alloc)
 	seen := make(map[string]string, 16, alloc)

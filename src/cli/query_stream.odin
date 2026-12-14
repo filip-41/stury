@@ -471,11 +471,11 @@ stream_stdin_delim :: proc(
 		if sh.lang == .Jsonpath || !is_pipe || o.skip_bad || needs_provenance(o) || o.dsv_in.comment != 0 { return false, false, EXIT_OK }
 		return stream_stdin_dsv(o, cfg, plan, worker, osink, emit, pin, sp, e, stderr_w, alloc)
 	}
-	if sh.lang == .Sql {
-		worker.sql_framed = true
-	}
 	is_json_pipe := e.id == .Json && fr == .Single && is_pipe && !needs_provenance(o)
 	if !(e.id == .Json && (fr == .Lines || fr == .Seq || is_json_pipe)) { return false, false, EXIT_OK }
+	if sh.lang == .Sql {
+		worker.sql_framed = fr == .Lines || fr == .Seq
+	}
 	if !ensure_tab_writer(o, cfg, worker, osink, alloc) { return true, false, EXIT_RUNTIME }
 	bs, ok := byte_stream_open("-", nil, stderr_w, alloc)
 	if !ok { return true, false, EXIT_USAGE }

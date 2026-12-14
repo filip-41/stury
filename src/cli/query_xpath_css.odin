@@ -207,7 +207,7 @@ xc_emit_value :: proc(raw: rawptr, v: query.Value) -> bool {
 
 	cfg := c.cfg
 	if cfg.to_tabular {
-		if c.watch_facts != {} { c.dropped += value_dropped_facts(c.h, v, c.target_facts, c.o.diff_facts) }
+		if c.watch_facts != {} { c.dropped += value_dropped_facts(c.h, v, c.target_facts, c.o.facts) }
 		if vt == .Array {
 			first, es := query.element(c.h, v, 0)
 			if es != .Ok {
@@ -242,7 +242,7 @@ xc_emit_value :: proc(raw: rawptr, v: query.Value) -> bool {
 		return xc_emit_tabular_row(c, v)
 	}
 	if cfg.to_render != .None {
-		if c.watch_facts != {} { c.dropped += value_dropped_facts(c.h, v, c.target_facts, c.o.diff_facts) }
+		if c.watch_facts != {} { c.dropped += value_dropped_facts(c.h, v, c.target_facts, c.o.facts) }
 		if c.rtw == nil {
 			rtw, aerr := new(Render_Table_Writer, c.alloc)
 			if aerr != nil || rtw == nil || !render_table_writer_start(rtw, cfg.to_render, c.o, out_stream_writer(c.osink), c.alloc) {
@@ -264,7 +264,7 @@ xc_emit_value :: proc(raw: rawptr, v: query.Value) -> bool {
 		return true
 	}
 	if cfg.to_columnar {
-		if c.watch_facts != {} { c.dropped += value_dropped_facts(c.h, v, c.target_facts, c.o.diff_facts) }
+		if c.watch_facts != {} { c.dropped += value_dropped_facts(c.h, v, c.target_facts, c.o.facts) }
 		if c.cw == nil {
 			cw, aerr := new(Columnar_Writer, c.alloc)
 			if aerr != nil || cw == nil || !columnar_writer_start(cw, cfg.to_spec, cfg.write_opts, int(c.o.budget.depth), out_stream_writer(c.osink), c.alloc) {
@@ -294,12 +294,12 @@ xc_emit_value :: proc(raw: rawptr, v: query.Value) -> bool {
 		e, _ := engine.entry_of_spec(cfg.to_spec)
 		clear(&c.buf)
 		val_dropped: tape.Facts
-		ok, emsg := write_value_as_format(c.h, v, cfg.to_spec, cfg.write_opts, &c.buf, {}, int(c.o.budget.depth), c.alloc, no_doc_bypass = cfg.dedup_all, dropped_out = &val_dropped)
+		ok, emsg := write_value_as_format(c.h, v, cfg.to_spec, cfg.write_opts, &c.buf, {}, int(c.o.budget.depth), c.alloc, no_doc_bypass = cfg.dedup_all, dropped_out = &val_dropped, to_render = cfg.to_render, render_opts = cfg.render_opts)
 		if !ok {
 			c.failed, c.err_msg = true, emsg
 			return false
 		}
-		if val_dropped != {} && (c.o.diff_facts || vt == .Object || vt == .Array) { c.dropped += val_dropped }
+		if val_dropped != {} && (c.o.facts || vt == .Object || vt == .Array) { c.dropped += val_dropped }
 		if e.family == .Yaml && cfg.docs_emitted >= 1 && !yaml_has_doc_start(c.buf[:]) {
 			if !out_stream_bytes(c.osink, transmute([]u8)string("---\n")) {
 				c.stopped = true
@@ -343,7 +343,7 @@ xc_emit_value :: proc(raw: rawptr, v: query.Value) -> bool {
 			return false
 		}
 	}
-	if c.watch_facts != {} { c.dropped += value_dropped_facts(c.h, v, c.target_facts, c.o.diff_facts) }
+	if c.watch_facts != {} { c.dropped += value_dropped_facts(c.h, v, c.target_facts, c.o.facts) }
 	st, stopped := render_value_to_emitter(c.h, v, cfg, prefix, &c.buf, c.emit, true, &c.nul_err, &c.render_scratch)
 	if stopped {
 		c.stopped = true
@@ -419,9 +419,7 @@ run_xpath_css_query :: proc(
 	schema_cache_init(&xml_sc_cache, alloc)
 	defer if !fast_exit { schema_cache_destroy(&xml_sc_cache) }
 
-	fb := [1]string{"-"}
-	paths := o.files[:] if (len(o.files) > 0 || o.walked) else fb[:]
-	has_cfg_rules := o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
+	paths := input_paths_or_stdin(o)
 	show_labels := o.each && !o.no_filename && !o.where_mode
 
 	emit := engine.Emitter{fn = out_sink_emit, data = osink}
@@ -458,13 +456,9 @@ run_xpath_css_query :: proc(
 			has_open_err = true
 			continue
 		}
-		fp: File_Policy
-		file_o := o^
-		if has_cfg_rules {
-			fp = resolve_file_policy(o, p, alloc)
-			file_o = options_with_policy(o, &fp)
-		}
-		defer file_policy_destroy(&fp)
+		fpc := file_policy_ctx_init(o, p, alloc)
+		defer file_policy_ctx_destroy(&fpc)
+		file_o := fpc.opts
 		disp := "<stdin>" if p == "-" else p
 		hint_sp, _ := detect_file_spec(&file_o, p, alloc)
 		hint_e, _ := engine.entry_of_spec(hint_sp)

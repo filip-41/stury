@@ -1,7 +1,6 @@
 package stury_tests
 
 import "base:intrinsics"
-import "core:strings"
 import "core:testing"
 import "stury:engine"
 import "stury:formats/json"
@@ -10,18 +9,6 @@ import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:stury"
 import "stury:testkit"
-
-@(private = "file")
-Collect_Out :: struct {
-	items: [dynamic]string,
-}
-
-@(private = "file")
-collect_out_emit :: proc(ctx: rawptr, data: []u8) -> bool {
-	c := (^Collect_Out)(ctx)
-	append(&c.items, strings.clone(string(data)))
-	return true
-}
 
 @(test)
 jq_run_cancellation :: proc(t: ^testing.T) {
@@ -36,14 +23,12 @@ jq_run_cancellation :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(e2), 0)
 	defer stury.destroy(proj_prog)
 
-	noop_emit :: proc(_: rawptr, _: []u8) -> bool { return true }
-
 	preset: u32 = 1
-	r1 := stury.jq_run(inf_prog, transmute([]u8)string(`1`), json.Spec.Json, noop_emit, nil, {cancel = &preset})
+	r1 := stury.jq_run(inf_prog, transmute([]u8)string(`1`), json.Spec.Json, test_noop_emit, nil, {cancel = &preset})
 	defer stury.destroy(&r1)
 	testing.expect(t, r1.err == .Stopped && r1.cancelled && r1.emitted == 0)
 
-	r2 := stury.jq_run(proj_prog, transmute([]u8)string(`{"a":7}`), json.Spec.Json, noop_emit, nil, {cancel = &preset})
+	r2 := stury.jq_run(proj_prog, transmute([]u8)string(`{"a":7}`), json.Spec.Json, test_noop_emit, nil, {cancel = &preset})
 	defer stury.destroy(&r2)
 	testing.expect(t, r2.err == .Stopped && r2.cancelled && r2.emitted == 0)
 
@@ -88,15 +73,9 @@ jsonpath_cancel_bad_records_and_jq_embed_host :: proc(t: ^testing.T) {
 		defer stury.jsonpath_destroy(jp)
 
 		cancel_flag := u32(1)
-		col: Collect_Out
-		defer {
-			for s in col.items { delete(s) }
-			delete(col.items)
-		}
-		jp_emit :: proc(ctx: rawptr, json_bytes: []u8, _: string) -> bool {
-			return collect_out_emit(ctx, json_bytes)
-		}
-		res := stury.jsonpath_eval(jp, transmute([]u8)string(`{"a":1}`), json.Spec.Json, jp_emit, &col, {cancel = &cancel_flag})
+		col: Test_Collect
+		defer test_collect_destroy(&col)
+		res := stury.jsonpath_eval(jp, transmute([]u8)string(`{"a":1}`), json.Spec.Json, test_jp_emit, &col, {cancel = &cancel_flag})
 		testing.expect_value(t, res.err, stury.Query_Error.Stopped)
 		testing.expect_value(t, len(col.items), 0)
 	}
@@ -116,14 +95,11 @@ jsonpath_cancel_bad_records_and_jq_embed_host :: proc(t: ^testing.T) {
 		testing.expect(t, wcok && wc != nil)
 		defer stury.session_free_worker(wc)
 
-		col_c: Collect_Out
-		defer {
-			for s in col_c.items { delete(s) }
-			delete(col_c.items)
-		}
+		col_c: Test_Collect
+		defer test_collect_destroy(&col_c)
 		dec_c := engine.decide(&jp.plan, json.Spec.Json, .Single, {})
 		rc := stury.session_execute_bytes(&sess_c, wc, &jp.plan, &dec_c, transmute([]u8)string(`{"v":1}`), {
-			emit = {fn = collect_out_emit, data = &col_c},
+			emit = {fn = test_emit, data = &col_c},
 		})
 		testing.expect_value(t, rc.err, engine.Exec_Error.Stopped)
 		testing.expect_value(t, len(col_c.items), 0)
@@ -141,7 +117,7 @@ jsonpath_cancel_bad_records_and_jq_embed_host :: proc(t: ^testing.T) {
 		vdoc, vberr := engine.build(transmute([]u8)string(`[{"v":1},{"v":2}]`), json.Spec.Json)
 		testing.expect_value(t, vberr, tape.Error(nil))
 		defer tape.destroy(&vdoc)
-		re_vm := stury.session_eval_doc(wvm, &vdoc, {}, {fn = collect_out_emit, data = &col_c})
+		re_vm := stury.session_eval_doc(wvm, &vdoc, {}, {fn = test_emit, data = &col_c})
 		testing.expect_value(t, re_vm, engine.Exec_Error.Stopped)
 		testing.expect_value(t, len(col_c.items), 0)
 
@@ -154,15 +130,12 @@ jsonpath_cancel_bad_records_and_jq_embed_host :: proc(t: ^testing.T) {
 		defer stury.session_free_worker(wb)
 
 		bad_calls := 0
-		col_b: Collect_Out
-		defer {
-			for s in col_b.items { delete(s) }
-			delete(col_b.items)
-		}
+		col_b: Test_Collect
+		defer test_collect_destroy(&col_b)
 		nd := transmute([]u8)string("{\"v\":1}\n{bad\n{\"v\":2}\n")
 		dec_b := engine.decide(&jp.plan, json.Spec.Json, .Lines, {})
 		rb := stury.session_execute_bytes(&sess_b, wb, &jp.plan, &dec_b, nd, {
-			emit          = {fn = collect_out_emit, data = &col_b},
+			emit          = {fn = test_emit, data = &col_b},
 			skip_bad      = true,
 			bad_ctx       = &bad_calls,
 			on_bad_record = proc(ctx: rawptr, _: tape.Bad_Record) -> bool {
@@ -172,11 +145,7 @@ jsonpath_cancel_bad_records_and_jq_embed_host :: proc(t: ^testing.T) {
 		})
 		testing.expect_value(t, rb.err, engine.Exec_Error.None)
 		testing.expect_value(t, bad_calls, 1)
-		testing.expect_value(t, len(col_b.items), 2)
-		if len(col_b.items) == 2 {
-			testing.expect_value(t, col_b.items[0], "1")
-			testing.expect_value(t, col_b.items[1], "2")
-		}
+		assert_items_equal(t, col_b.items[:], {"1", "2"})
 	}
 
 	// 3. `.Jq` `Query_Session` forwards `Session_Config.embed_host` into embedded `~sql(...)` / `~jq(...)`.
@@ -204,20 +173,14 @@ jsonpath_cancel_bad_records_and_jq_embed_host :: proc(t: ^testing.T) {
 		testing.expect(t, wok && w != nil)
 		defer stury.session_free_worker(w)
 
-		col: Collect_Out
-		defer {
-			for s in col.items { delete(s) }
-			delete(col.items)
-		}
+		col: Test_Collect
+		defer test_collect_destroy(&col)
 		dec := engine.decide(&plan.contract, json.Spec.Json, .Single, {})
 		res := stury.session_execute_bytes(&sess, w, &plan.contract, &dec, transmute([]u8)string(`{"a":1}`), {
-			emit = {fn = collect_out_emit, data = &col},
+			emit = {fn = test_emit, data = &col},
 		})
 		testing.expect_value(t, res.err, engine.Exec_Error.None)
 		testing.expect(t, now_calls >= 1)
-		testing.expect_value(t, len(col.items), 1)
-		if len(col.items) == 1 {
-			testing.expect_value(t, col.items[0], `{"t":123456}`)
-		}
+		assert_items_equal(t, col.items[:], {`{"t":123456}`})
 	}
 }

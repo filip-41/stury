@@ -1,8 +1,8 @@
 package parquet
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:strings"
-import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
 
@@ -10,15 +10,14 @@ import ops_write "stury:lib/ops/write"
 
 @(private)
 Col_Infer :: struct {
-	name:        string,
-	phys:        Physical_Type,
-	is_utf8:     bool,
-	unsigned:    bool,
-	has_neg_int: bool,
-	nullable:    bool,
-	seen:        bool,
-	date_kind:   tape.Date_Kind,
-	time_utc:    bool,
+	name:      string,
+	phys:      Physical_Type,
+	num:       tape.Number_Domain,
+	is_utf8:   bool,
+	nullable:  bool,
+	seen:      bool,
+	date_kind: tape.Date_Kind,
+	time_utc:  bool,
 }
 
 @(private, require_results)
@@ -84,116 +83,27 @@ apply_date_kind_to_schema_element :: proc "contextless" (se: ^Schema_Element, dk
 	}
 }
 
-// Fast classification of unheld ASCII decimal numbers during schema inference.
-// Uses pre-scanned `tape.number_digits(t.spelling)` (zero reads from `src` on spelled tokens)
-// and falls back to a short ASCII scan for unspelled tokens (`t.spelling == 0`).
-@(private, require_results)
-classify_short_text_number :: #force_inline proc "contextless" (src: []u8, t: tape.Node) -> (kind: spell.Number_Kind, is_neg: bool, ok: bool) #no_bounds_check {
-	if t.spelling & tape.NUMBER_KIND != 0 {
-		return {}, false, false
-	}
-	if t.spelling != 0 {
-		int_d, frac_d := tape.number_digits(t.spelling)
-		if t.spelling & tape.NUMBER_EXP == 0 {
-			if frac_d > 0 || t.spelling & tape.NUMBER_POINT != 0 {
-				if int_d < 31 {
-					return .Float, false, true
-				}
-			} else if int_d > 0 && int_d <= 18 {
-				if int(t.n) == int_d {
-					return .Int, false, true
-				}
-				if int(t.n) == int_d + 1 && t.lo < u64(len(src)) && src[t.lo] == '-' {
-					return .Int, true, true
-				}
-			}
-		}
-		return {}, false, false
-	}
-	n := int(t.n)
-	if n == 0 || n > 18 {
-		return {}, false, false
-	}
-	b := src[t.lo:][:n]
-	i := 0
-	neg := false
-	if b[0] == '-' {
-		if n < 2 {
-			return {}, false, false
-		}
-		neg = true
-		i = 1
-	}
-	first := b[i]
-	if first - '0' > 9 {
-		return {}, false, false
-	}
-	i += 1
-	if first == '0' {
-		if i == n {
-			return .Int, false, true
-		}
-		if b[i] != '.' {
-			return {}, false, false
-		}
-	}
-	has_dot := false
-	for ; i < n; i += 1 {
-		c := b[i]
-		if c - '0' <= 9 {
-			continue
-		}
-		if c == '.' && !has_dot && i + 1 < n {
-			has_dot = true
-			continue
-		}
-		return {}, false, false
-	}
-	if has_dot {
-		return .Float, neg, true
-	}
-	return .Int, neg, true
-}
-
 @(private = "file", require_results)
-infer_merge_number_kind :: #force_inline proc(
+infer_merge_number :: #force_inline proc(
+	doc: ^tape.Document,
+	src: []u8,
 	val: tape.Node_Index,
-	nk: spell.Number_Kind,
-	is_neg: bool,
+	t: tape.Node,
+	fast_text_num: bool,
 	col: ^Col_Infer,
 ) -> Write_Error {
-	#partial switch nk {
-	case .Int:
-		if is_neg { col.has_neg_int = true }
-		if !col.seen {
-			col.phys, col.unsigned, col.seen = .Int64, false, true
-		} else if col.phys == .Int64 && col.unsigned {
-			if is_neg {
-				col.phys, col.unsigned = .Double, false
-			}
-		} else if col.phys != .Int64 && col.phys != .Double {
-			return ops_write.Refused{val, .No_Spelling}
-		}
-	case .Uint:
-		if !col.seen {
-			col.phys, col.unsigned, col.seen = .Int64, true, true
-		} else if col.phys == .Int64 && !col.unsigned {
-			if col.has_neg_int {
-				col.phys, col.unsigned = .Double, false
-			} else {
-				col.unsigned = true
-			}
-		} else if col.phys != .Int64 && col.phys != .Double {
-			return ops_write.Refused{val, .No_Spelling}
-		}
-	case .Float:
-		if !col.seen || col.phys == .Int64 {
-			col.phys, col.unsigned, col.seen = .Double, false, true
-		} else if col.phys != .Double {
-			return ops_write.Refused{val, .No_Spelling}
-		}
-	case .Wide:
+	cur := col.num
+	if intrinsics.expect(cur == .None && col.seen, false) {
 		return ops_write.Refused{val, .No_Spelling}
+	}
+	next, ok := tape.widen_number_node(cur, doc, src, val, t, fast_text_num)
+	if intrinsics.expect(!ok, false) {
+		return ops_write.Refused{val, .No_Spelling}
+	}
+	if intrinsics.expect(next != cur, false) {
+		col.num = next
+		col.phys = .Double if next == .Float else .Int64
+		col.seen = true
 	}
 	return nil
 }
@@ -219,14 +129,7 @@ infer_cell :: #force_inline proc(
 			return ops_write.Refused{val, .No_Spelling}
 		}
 	case .Number:
-		if fast_text_num {
-			if nk, is_neg, ok := classify_short_text_number(src, t); ok {
-				return infer_merge_number_kind(val, nk, is_neg, col)
-			}
-		}
-		num, ok := tape.node_number(doc, val)
-		if !ok || num.kind == .Wide { return ops_write.Refused{val, .No_Spelling} }
-		return infer_merge_number_kind(val, num.kind, num.kind == .Int && i64(num.bits) < 0, col)
+		return infer_merge_number(doc, src, val, t, fast_text_num, col)
 	case .String, .Plain:
 		if !col.seen {
 			col.phys, col.is_utf8, col.seen = .Byte_Array, true, true
@@ -295,7 +198,7 @@ infer_object_rows :: proc(
 	text_scratch: ^[dynamic]u8,
 	a: runtime.Allocator,
 ) -> (has_nested: bool, err: Write_Error) {
-	fast_text_num := .Held not_in doc.flags && tape.is_standard_decimal_format(doc.format)
+	fast_text_num := tape.has_fast_text_numbers(doc)
 	// Gather the policy-selected value per column first (`.First`/`.Group` keep the first
 	// duplicate, everything else last wins, mirroring `tape.member`) and infer only that
 	// occurrence so a dropped duplicate never widens the written schema.
@@ -392,7 +295,7 @@ infer_parquet_columns :: proc(
 	text_scratch: ^[dynamic]u8,
 	a: runtime.Allocator,
 ) -> (cols: []Col_Infer, has_nested: bool, err: Write_Error) {
-	fast_text_num := .Held not_in doc.flags && tape.is_standard_decimal_format(doc.format)
+	fast_text_num := tape.has_fast_text_numbers(doc)
 	list := make([dynamic]Col_Infer, 0, len(tab_keys) if tab_tbl != nil else 16, a) or_return
 	defer if err != nil || has_nested {
 		for c in list { delete(c.name, a) }

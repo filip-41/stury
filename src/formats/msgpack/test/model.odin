@@ -152,15 +152,16 @@ msgpack_model_specs_dups_diagnostics_and_errors :: proc(t: ^testing.T) {
 	// 2. Duplicate keys: `.Refuse` (default) refuses, `.Last` takes the last value.
 	dup_src := testkit.hex("82 a4 6e616d65 a3 6f6c64 a4 6e616d65 a3 6e6577", context.allocator)
 	defer delete(dup_src)
-	out_dup: Simple
-	testing.expect(t, msgpack.load(&m, dup_src, &out_dup, .Msgpack, nil, {dups = .Refuse}, context.temp_allocator) != nil)
-	free_all(context.temp_allocator)
-
-	out_last: Simple
-	testing.expect_value(t, msgpack.load(&m, dup_src, &out_last, .Msgpack, nil, {dups = .Last}, context.temp_allocator), nil)
-	testing.expect_value(t, out_last.name, "new")
-	testing.expect_value(t, out_last.age, i64(18))
-	free_all(context.temp_allocator)
+	testkit.model_expect_dup_policies(
+		t, &m, dup_src,
+		proc(m: ^model.Model(Simple), src: []u8, out: ^Simple, opts: model.Load_Opts, a: runtime.Allocator) -> model.Error {
+			return msgpack.load(m, src, out, .Msgpack, nil, opts, a)
+		},
+		proc(t: ^testing.T, v: ^Simple, loc: runtime.Source_Code_Location) {
+			testing.expect_value(t, v.name, "new", loc = loc)
+			testing.expect_value(t, v.age, i64(18), loc = loc)
+		},
+	)
 
 	// 3. Constraint diagnostics collected into `model.Sink`, plus `budget.steps` (lax path).
 	bad_vals := testkit.hex("82 a4 6e616d65 a1 78 a3 616765 ff", context.allocator) // name="x" (<3), age=-1 (<0)
@@ -180,61 +181,35 @@ msgpack_model_specs_dups_diagnostics_and_errors :: proc(t: ^testing.T) {
 	testing.expect(t, berr != nil)
 	free_all(context.temp_allocator)
 
-	// 5. Invalid arguments to `load`, `dump`, `dump_to`.
+	// 5-6. Invalid arguments, failing sink, nil/zero allocators, and OOM sweeps on `load` and `dump`.
 	v := Simple{name = "alice", age = 30}
-	testing.expect(t, msgpack.load((^model.Model(Simple))(nil), non_compact, &out) != nil)
-	testing.expect(t, msgpack.load(&m, non_compact, (^Simple)(nil)) != nil)
-	testing.expect(t, msgpack.load(&m, non_compact, &out, msgpack.Spec(99)) != nil)
-
-	_, d1 := msgpack.dump((^model.Model(Simple))(nil), &v)
-	testing.expect(t, d1 != nil)
-	_, d2 := msgpack.dump(&m, (^Simple)(nil))
-	testing.expect(t, d2 != nil)
-	_, d3 := msgpack.dump(&m, &v, msgpack.Spec(99))
-	testing.expect(t, d3 != nil)
-	_, d4 := msgpack.dump(&m, &v, .Msgpack, {}, {indent = 2})
-	testing.expect(t, d4 != nil)
-
-	fail_sink := testkit.eof_sink()
-	testing.expect(t, msgpack.dump_to({}, &m, &v) != nil)
-	testing.expect(t, msgpack.dump_to(fail_sink, &m, &v) != nil)
-	testing.expect(t, msgpack.dump_to(fail_sink, (^model.Model(Simple))(nil), &v) != nil)
-	testing.expect(t, msgpack.dump_to(fail_sink, &m, (^Simple)(nil)) != nil)
-	testing.expect(t, msgpack.dump_to(fail_sink, &m, &v, msgpack.Spec(99)) != nil)
-	testing.expect(t, msgpack.dump_to(fail_sink, &m, &v, .Msgpack, {}, {indent = 2}) != nil)
-
-	// 6. OOM sweep on `msgpack.load` and `msgpack.dump`.
-	dumped_ok, derr_ok := msgpack.dump(&m, &v, .Compact)
-	testing.expect_value(t, derr_ok, nil)
-	defer delete(dumped_ok)
-
-	Sweep_Load :: struct {
-		m:   ^model.Model(Simple),
-		src: []u8,
-	}
-	run_load :: proc(data: rawptr, a: runtime.Allocator) {
-		s := (^Sweep_Load)(data)
-		dst: Simple
-		if err := msgpack.load(s.m, s.src, &dst, .Compact, nil, {}, a); err == nil {
-			delete(dst.name, a)
-		}
-	}
-	swl := testkit.sweep_failures(run_load, &Sweep_Load{&m, dumped_ok})
-	testing.expectf(t, swl.bad == 0 && swl.refused >= 1, "msgpack.load OOM sweep: %v", swl)
-
-	Sweep_Dump :: struct {
-		m: ^model.Model(Simple),
-		v: ^Simple,
-	}
-	run_dump :: proc(data: rawptr, a: runtime.Allocator) {
-		s := (^Sweep_Dump)(data)
-		out_b, err := msgpack.dump(s.m, s.v, .Compact, {}, {}, nil, a)
-		if err == nil {
-			delete(out_b, a)
-		}
-	}
-	swd := testkit.sweep_failures(run_dump, &Sweep_Dump{&m, &v})
-	testing.expectf(t, swd.bad == 0 && swd.refused >= 1, "msgpack.dump OOM sweep: %v", swd)
+	bad_v := Simple{name = "x", age = -1}
+	testkit.model_expect_load_dump_errors_and_oom(t, testkit.Model_Error_Suite(Simple){
+		name          = "msgpack",
+		m             = &m,
+		ok_val        = &v,
+		bad_check_val = &bad_v,
+		sample_src    = non_compact,
+		bad_wopts     = {{indent = 2}},
+		load_fn       = proc(m: ^model.Model(Simple), src: []u8, dst: ^Simple, a: runtime.Allocator) -> model.Error {
+			return msgpack.load(m, src, dst, .Compact, nil, {}, a)
+		},
+		dump_fn = proc(m: ^model.Model(Simple), v: ^Simple, opts: model.Dump_Opts, wopts: write.Options, sink: ^model.Sink, a: runtime.Allocator) -> ([]u8, model.Error) {
+			return msgpack.dump(m, v, .Compact, opts, wopts, sink, a)
+		},
+		dump_to_fn = proc(w: io.Writer, m: ^model.Model(Simple), v: ^Simple, wopts: write.Options) -> model.Error {
+			return msgpack.dump_to(w, m, v, .Msgpack, {}, wopts)
+		},
+		bad_spec_check = proc(t: ^testing.T, m: ^model.Model(Simple), src: []u8, ok_val: ^Simple, loc: runtime.Source_Code_Location) {
+			out: Simple
+			testing.expect(t, msgpack.load(m, src, &out, msgpack.Spec(99)) != nil, loc = loc)
+			_, d3 := msgpack.dump(m, ok_val, msgpack.Spec(99))
+			testing.expect(t, d3 != nil, loc = loc)
+			testing.expect(t, msgpack.dump_to(testkit.eof_sink(), m, ok_val, msgpack.Spec(99)) != nil, loc = loc)
+		},
+		sweep_load = true,
+		sweep_dump = true,
+	})
 }
 
 @(test)

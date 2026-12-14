@@ -9,8 +9,10 @@ import "stury:lib/core/tape"
 import "stury:lib/schema/schema"
 import "stury:stury"
 
+@(private)
 VERSION_DEFINE :: #config(STURY_VERSION, "0.4.4")
 VERSION :: VERSION_DEFINE[1:len(VERSION_DEFINE) - 1] when len(VERSION_DEFINE) >= 2 && (VERSION_DEFINE[0] == '"' || VERSION_DEFINE[0] == '\'') && VERSION_DEFINE[len(VERSION_DEFINE) - 1] == VERSION_DEFINE[0] else VERSION_DEFINE
+@(private)
 GIT_HASH_DEFINE :: #config(STURY_GIT_HASH, "")
 when len(GIT_HASH_DEFINE) >= 2 {
 	GIT_HASH :: GIT_HASH_DEFINE[1:len(GIT_HASH_DEFINE) - 1] when (GIT_HASH_DEFINE[0] == '"' || GIT_HASH_DEFINE[0] == '\'') && GIT_HASH_DEFINE[len(GIT_HASH_DEFINE) - 1] == GIT_HASH_DEFINE[0] else GIT_HASH_DEFINE
@@ -19,6 +21,7 @@ when len(GIT_HASH_DEFINE) >= 2 {
 }
 @(private = "file")
 BUILD_CONFIG_BASE :: "odin " + ODIN_VERSION + " -target:" + ODIN_OS_STRING + "_" + ODIN_ARCH_STRING + " " + OPT_MODE
+@(private)
 BUILD_CONFIG :: (BUILD_CONFIG_BASE + " git:" + GIT_HASH) when len(GIT_HASH) > 0 else BUILD_CONFIG_BASE
 @(private)
 VERSION_LINE :: "stury-" + VERSION + "\n"
@@ -41,18 +44,31 @@ SERVE_DEFAULT_EXPANSION :: u64(1_000_000)
 @(private = "file")
 OPT_MODE :: "-o:speed" when ODIN_OPTIMIZATION_MODE == .Speed else "-o:aggressive" when ODIN_OPTIMIZATION_MODE == .Aggressive else "-o:size" when ODIN_OPTIMIZATION_MODE == .Size else "-o:minimal" when ODIN_OPTIMIZATION_MODE == .Minimal else "-o:none"
 
+@(private)
 Command :: enum u8 { Run, Check, Fmt, Edit, Schema, Diff, Inspect, Completions, Config, Serve }
+@(private)
 Schema_Verb :: enum u8 { None, Infer, Sample, Odin, Check, Diff }
+@(private)
 Config_Action :: enum u8 { Show, Schema, Init }
+@(private)
 Help_Topic :: enum u8 { None, Sql, Jsonpath, Xpath, Css, Json, Csv, Yaml, Xml, Html, Toml, Dotenv, Ini, Hcl, Cbor, Msgpack, Columnar, Sheet }
+@(private)
 Compat :: enum u8 { None, Backward, Forward, Full }
+@(private)
 Report_Kind :: enum u8 { Lines, Basic, Problem, Json, Sarif, Github, Gitlab, Junit, Ndjson }
+@(private)
 Color_Mode :: enum u8 { Auto, Always, Never }
+@(private)
 Output_Render :: enum u8 { None, Table, Markdown }
+@(private)
 Path_Out_Dialect :: enum u8 { None, Jq, Jsonpath, Xpath, Css }
+@(private)
 Var_Kind :: enum u8 { Arg, Arg_Json, Raw_File, Slurp_File }
+@(private)
 Rest_Mode :: enum u8 { Files, Args, Json_Args }
+@(private)
 Compress_Mode :: enum u8 { None, Auto, Gzip, Zstd, Lz4 }
+@(private)
 Decompress_Mode :: enum u8 { Auto, None, Gzip, Zstd, Zlib, Lz4, Bzip2, Xz }
 
 @(private, rodata)
@@ -80,17 +96,20 @@ ENCODING_CHOICES := [?]string{"auto", "utf-8", "utf-16", "utf-16le", "utf-16be",
 @(private, rodata)
 PATH_OUT_CHOICES := [?]string{"jq", "jsonpath", "xpath", "css"}
 
+@(private)
 Var_Spec :: struct {
 	name: string,
 	raw:  string,
 	kind: Var_Kind,
 }
 
+@(private)
 Pos_Spec :: struct {
 	raw:     string,
 	is_json: bool,
 }
 
+@(private)
 With_Spec :: struct {
 	name:    string,
 	path:    string,
@@ -156,8 +175,12 @@ Cli_Flag :: enum u8 {
 	Encoding,
 	Table,
 	Sheet_Range,
+	Defined_Name,
+	Out_Sheet,
+	Fill_Merged,
 }
 
+@(private)
 Schema_Ref_Map :: struct {
 	prefix: string,
 	dir:    string,
@@ -240,7 +263,7 @@ Options :: struct {
 	emit_patch:        bool,
 	emit_merge_patch:  bool,
 	config_json:       bool,
-	diff_facts:        bool,
+	facts:             bool,
 	diff_shape:        bool,
 	with_attrs:        bool,
 	show_help:         bool,
@@ -267,7 +290,7 @@ Options :: struct {
 	serve_conn_timeout_ms:    u64,
 	serve_request_timeout_ms: u64,
 	serve_max_conns:          int,
-	cli_set:              bit_set[Cli_Flag; u64],
+	cli_set:              bit_set[Cli_Flag; u128],
 	config_file:          string,
 	baseline_root:        string,
 	project_config:       ^Project_Config,
@@ -314,6 +337,8 @@ Options :: struct {
 	dsv_in:            tape.Dsv_Options,
 	dsv_out:           tape.Dsv_Options,
 	sheet_in:          tape.Sheet_Options,
+	out_sheet:         string,
+	sheet_out_flags:   tape.Sheet_Flags,
 	dsv_tolerate:      tape.Tolerances,
 	xml_tolerate:      tape.Tolerances,
 	json_tolerate:     tape.Tolerances,
@@ -341,6 +366,7 @@ Options :: struct {
 	allocator:         runtime.Allocator,
 }
 
+@(private)
 options_destroy :: proc(o: ^Options) {
 	if o == nil || o.allocator.procedure == nil {
 		return
@@ -364,12 +390,14 @@ options_destroy :: proc(o: ^Options) {
 	o^ = {}
 }
 
+@(private)
 Edit_Docs_Mode :: enum u8 {
 	Default,  // edit every doc; reject any doc producing != 1 output
 	All,      // edit every doc; permit dropping or expanding docs
 	Selected, // edit only selected 0-based doc indices/ranges; keep others byte-for-byte untouched
 }
 
+@(private)
 Edit_Doc_Range :: struct {
 	lo, hi: int,
 }
@@ -457,11 +485,13 @@ edit_docs_check_bounds :: proc "contextless" (o: ^Options, doc_count: int) -> (b
 	return 0, true
 }
 
+@(private)
 parse_format :: proc(raw: string) -> (spec: engine.Spec, framing: engine.Framing, ok: bool) {
 	e, fr, found := engine.format_and_framing_by_name(raw)
 	return e.spec, fr, found
 }
 
+@(private)
 parse_output_render :: proc(raw: string) -> (Output_Render, bool) {
 	if strings.equal_fold(raw, "table") { return .Table, true }
 	if strings.equal_fold(raw, "markdown") || strings.equal_fold(raw, "md") { return .Markdown, true }

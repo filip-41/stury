@@ -163,12 +163,10 @@ fmt_diff_cli_single_stdin_walk_check_and_guards :: proc(t: ^testing.T) {
 
 	// 8. `fmt --diff --to cbor` works even on a TTY (prints binary notice instead of refusing binary output).
 	{
-		out_sb := strings.builder_make(); defer strings.builder_destroy(&out_sb)
-		err_sb := strings.builder_make(); defer strings.builder_destroy(&err_sb)
-		code := cli.run_cli({"fmt", "--diff", "--to", "cbor", clean_f}, nil, strings.to_writer(&out_sb), strings.to_writer(&err_sb), stdout_is_tty = true, stdin_is_tty = false)
-		testing.expect_value(t, code, 0)
-		testing.expect_value(t, strings.to_string(err_sb), "")
-		testing.expect(t, strings.contains(strings.to_string(out_sb), "Binary files "), strings.to_string(out_sb))
+		r := invoke({"fmt", "--diff", "--to", "cbor", clean_f}, stdout_tty = true); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stderr, "")
+		testing.expect(t, strings.contains(r.stdout, "Binary files "), r.stdout)
 	}
 
 	// 9. Large 10k-line diff under tight `--max-memory 4194304` stays cleanly bounded via packed trace / streaming fallback.

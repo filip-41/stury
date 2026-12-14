@@ -8,31 +8,37 @@ import "stury:testkit"
 import "stury:formats/toml"
 
 @(test)
-a_build_places_members_by_path :: proc(t: ^testing.T) {
+build_dumps_tables_strings_numbers_and_datetimes :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-	testing.expect_value(t, dumped("[a.b]\nx = 1\n[a]\ny = 2\n[a.b.c]\nz = 3\n"), `{"a":{"b":{"x":1,"c":{"z":3}},"y":2}}`)
-	testing.expect_value(t, dumped("[[l]]\nn = 1\n[l.sub]\ns = 'a'\n[[l]]\nn = 2\n[[l.k]]\n"), `{"l":[{"n":1,"sub":{"s":"a"}},{"n":2,"k":[{}]}]}`)
-	testing.expect_value(t, dumped("a.b.c = 1\na.d = {e = [1, {f = 2}]}\n"), `{"a":{"b":{"c":1},"d":{"e":[1,{"f":2}]}}}`)
-	testing.expect_value(t, dumped(""), `{}`)
-	testing.expect_value(t, dumped("a = 1\na = 2\n"), "duplicate_key")
-}
+	Dump_Case :: struct {
+		src:  string,
+		want: string,
+		spec: toml.Spec,
+	}
+	for c in ([?]Dump_Case{
+		// Paths and tables
+		{"[a.b]\nx = 1\n[a]\ny = 2\n[a.b.c]\nz = 3\n", `{"a":{"b":{"x":1,"c":{"z":3}},"y":2}}`, .Toml_1_0},
+		{"[[l]]\nn = 1\n[l.sub]\ns = 'a'\n[[l]]\nn = 2\n[[l.k]]\n", `{"l":[{"n":1,"sub":{"s":"a"}},{"n":2,"k":[{}]}]}`, .Toml_1_0},
+		{"a.b.c = 1\na.d = {e = [1, {f = 2}]}\n", `{"a":{"b":{"c":1},"d":{"e":[1,{"f":2}]}}}`, .Toml_1_0},
+		{"", `{}`, .Toml_1_0},
+		{"a = 1\na = 2\n", "duplicate_key", .Toml_1_0},
+		// Strings
+		{"a = \"x\\ty\\u00e9\\U0001F600\"\nb = 'c:\\d'\n\"k\\n\" = 1\n'l\\' = 2\n", "{\"a\":\"x\\ty\u00e9\U0001F600\",\"b\":\"c:\\\\d\",\"k\\n\":1,\"l\\\\\":2}", .Toml_1_0},
+		{"a = \"\"\"\nline\\\n   next\"\"\"\nb = '''\r\nraw\\'''\nc = \"\"\"q\"\"\"\"\"\n", `{"a":"linenext","b":"raw\\","c":"q\"\""}`, .Toml_1_0},
+		{"a = \"\\e\\x41\"\n", "{\"a\":\"\\eA\"}", .Toml_1_1},
+		// Numbers
+		{"a = 0xff\nb = 0o17\nc = 0b101\nd = 1_000\ne = +3\nf = -0\ng = -9223372036854775808\nh = 0o7\n", `{"a":255,"b":15,"c":5,"d":1000,"e":3,"f":0,"g":-9223372036854775808,"h":7}`, .Toml_1_0},
+		{"a = 1.5\nb = -2e3\nc = 6.626_070e-34\nd = +inf\ne = -inf\nf = nan\n", `{"a":1.5,"b":-2000,"c":6.62607e-34,"d":+Inf,"e":-Inf,"f":nan}`, .Toml_1_0},
+		// Datetimes
+		{"a = 1979-05-27T07:32:00Z\nb = 1979-05-27 07:32:00.999\nc = 1979-05-27\nd = 07:32:00\ne = 1979-05-27T00:32:00-07:00\n", `{"a":dt:1979-05-27T07:32:00Z,"b":dt:1979-05-27 07:32:00.999,"c":dt:1979-05-27,"d":dt:07:32:00,"e":dt:1979-05-27T00:32:00-07:00}`, .Toml_1_0},
+		{"a = 07:32\n", `{"a":dt:07:32}`, .Toml_1_1},
+		{"a = 07:32\n", "bad_datetime", .Toml_1_0},
+	}) {
+		testing.expect_value(t, dumped(c.src, c.spec), c.want)
+	}
 
-@(test)
-strings_read_as_their_text :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	defer free_all(context.temp_allocator)
-	testing.expect_value(t, dumped("a = \"x\\ty\\u00e9\\U0001F600\"\nb = 'c:\\d'\n\"k\\n\" = 1\n'l\\' = 2\n"), "{\"a\":\"x\\ty\u00e9\U0001F600\",\"b\":\"c:\\\\d\",\"k\\n\":1,\"l\\\\\":2}")
-	testing.expect_value(t, dumped("a = \"\"\"\nline\\\n   next\"\"\"\nb = '''\r\nraw\\'''\nc = \"\"\"q\"\"\"\"\"\n"), `{"a":"linenext","b":"raw\\","c":"q\"\""}`)
-	testing.expect_value(t, dumped("a = \"\\e\\x41\"\n", .Toml_1_1), "{\"a\":\"\\eA\"}")
-}
-
-@(test)
-numbers_read_as_their_value :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	defer free_all(context.temp_allocator)
-	testing.expect_value(t, dumped("a = 0xff\nb = 0o17\nc = 0b101\nd = 1_000\ne = +3\nf = -0\ng = -9223372036854775808\nh = 0o7\n"), `{"a":255,"b":15,"c":5,"d":1000,"e":3,"f":0,"g":-9223372036854775808,"h":7}`)
-	testing.expect_value(t, dumped("a = 1.5\nb = -2e3\nc = 6.626_070e-34\nd = +inf\ne = -inf\nf = nan\n"), `{"a":1.5,"b":-2000,"c":6.62607e-34,"d":+Inf,"e":-Inf,"f":nan}`)
+	// Node-level number metadata: -inf, exponent form, and wide floats.
 	doc, err := toml.build(transmute([]u8)string("a = -inf\nb = 1e2\n"))
 	defer toml.destroy(&doc)
 	expect_nil(t, err)
@@ -47,15 +53,6 @@ numbers_read_as_their_value :: proc(t: ^testing.T) {
 		w, _ := toml.node_number(&wide, at)
 		testing.expect(t, w.kind == .Wide)
 	}
-}
-
-@(test)
-date_times_are_strings_of_their_type :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	defer free_all(context.temp_allocator)
-	testing.expect_value(t, dumped("a = 1979-05-27T07:32:00Z\nb = 1979-05-27 07:32:00.999\nc = 1979-05-27\nd = 07:32:00\ne = 1979-05-27T00:32:00-07:00\n"), `{"a":dt:1979-05-27T07:32:00Z,"b":dt:1979-05-27 07:32:00.999,"c":dt:1979-05-27,"d":dt:07:32:00,"e":dt:1979-05-27T00:32:00-07:00}`)
-	testing.expect_value(t, dumped("a = 07:32\n", .Toml_1_1), `{"a":dt:07:32}`)
-	testing.expect_value(t, dumped("a = 07:32\n", .Toml_1_0), "bad_datetime")
 }
 
 @(test)
@@ -165,59 +162,85 @@ reads_refuse_options_they_do_not_take :: proc(t: ^testing.T) {
 }
 
 @(test)
-the_text_is_one_record :: proc(t: ^testing.T) {
+records_single_root_members_and_refuse_policy :: proc(t: ^testing.T) {
 	testkit.deadline(t)
+	out: [4]tape.Record
+	every: [4]tape.Span_Answer
+
+	// 1. Single-document records: valid, BOM, empty, duplicate key fault, and unsupported framings.
 	src := transmute([]u8)string("a = 1\n[t]\nb = [1, 2]\n")
 	r := toml.records_open(src)
 	defer toml.destroy(&r)
-	out: [4]tape.Record
-	every: [4]tape.Span_Answer
-	n := toml.records_find(&r, nil, out[:], every[:])
-	testing.expect_value(t, n, 1)
+	testing.expect_value(t, toml.records_find(&r, nil, out[:], every[:]), 1)
 	testing.expect(t, out[0].lo == 0 && out[0].hi == u64(len(src)) && out[0].err == nil && r.err == nil)
+
 	v := toml.records_open(src)
 	defer toml.destroy(&v)
 	testing.expect(t, toml.records_validate(&v, out[:]) == 0 && v.index == 1 && v.err == nil)
-	bad := transmute([]u8)string("a = 1\na = 2\n")
-	b := toml.records_open(bad)
-	testing.expect_value(t, toml.records_validate(&b, out[:]), 0)
-	testing.expect_value(t, testkit.code_of(b.err), "duplicate_key")
+
 	marked := toml.records_open(transmute([]u8)string("\xef\xbb\xbfa = 1\n"))
 	testing.expect_value(t, toml.records_find(&marked, nil, out[:], every[:]), 1)
 	testing.expect(t, out[0].lo == 3 && out[0].hi == 9 && out[0].err == nil)
+
 	empty := toml.records_open(nil)
 	testing.expect_value(t, toml.records_validate(&empty, out[:]), 0)
-	for framing in ([]tape.Framing{.Lines, .Elements}) {
-		x := toml.records_open(src, framing)
-		testing.expect_value(t, toml.records_validate(&x, out[:]), 0)
-		testing.expect_value(t, testkit.code_of(x.err), "bad option framing")
-	}
-}
 
-@(test)
-the_root_members_are_records :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	src := transmute([]u8)string("a = 'x'\n[t]\nb = [1, 2]\n[u.v]\nc = 3\n[t.w]\nd = 4\n")
-	r := toml.records_open(src, .Members)
-	defer toml.destroy(&r)
-	out: [4]tape.Record
-	answers: [4]tape.Span_Answer
-	n := toml.records_find(&r, {tape.Name("b"), tape.Index(1)}, out[:], answers[:])
-	expect_nil(t, r.err)
-	if !testing.expect_value(t, n, 3) {
-		return
+	Refusal_Case :: struct {
+		text:    string,
+		framing: tape.Framing,
+		code:    string,
 	}
-	keys := [3]string{"a", "t", "u"}
-	for rec, i in out[:n] {
-		testing.expectf(t, string(src[rec.key.lo:][:rec.key.n]) == keys[i] && rec.err == nil, "record %d: %v", i, rec)
+	for c in ([?]Refusal_Case{
+		{"a = 1\na = 2\n", .Concatenated, "duplicate_key"},
+		{"a = 1\n[a]\n", .Members, "duplicate_key"},
+		{"a = 1\n[t]\nb = [1, 2]\n", .Lines, "bad option framing"},
+		{"a = 1\n[t]\nb = [1, 2]\n", .Elements, "bad option framing"},
+	}) {
+		x := toml.records_open(transmute([]u8)c.text, c.framing)
+		defer toml.destroy(&x)
+		testing.expect_value(t, toml.records_validate(&x, out[:]), 0)
+		testing.expect_value(t, testkit.code_of(x.err), c.code)
 	}
-	testing.expect(t, out[0].lo == 4 && out[0].hi == 7)
-	testing.expect(t, answers[0].outcome == .Wrong_Kind && answers[1].outcome == .Found && answers[2].outcome == .Missing)
-	testing.expect_value(t, string(src[answers[1].lo:answers[1].hi]), "2")
-	bad := toml.records_open(transmute([]u8)string("a = 1\n[a]\n"), .Members)
-	defer toml.destroy(&bad)
-	testing.expect_value(t, toml.records_validate(&bad, out[:]), 0)
-	testing.expect_value(t, testkit.code_of(bad.err), "duplicate_key")
+
+	// 2. Root members are records with keys, spans, and nested finds.
+	msrc := transmute([]u8)string("a = 'x'\n[t]\nb = [1, 2]\n[u.v]\nc = 3\n[t.w]\nd = 4\n")
+	mr := toml.records_open(msrc, .Members)
+	defer toml.destroy(&mr)
+	n := toml.records_find(&mr, {tape.Name("b"), tape.Index(1)}, out[:], every[:])
+	expect_nil(t, mr.err)
+	if testing.expect_value(t, n, 3) {
+		keys := [3]string{"a", "t", "u"}
+		for rec, i in out[:n] {
+			testing.expectf(t, string(msrc[rec.key.lo:][:rec.key.n]) == keys[i] && rec.err == nil, "record %d: %v", i, rec)
+		}
+		testing.expect(t, out[0].lo == 4 && out[0].hi == 7)
+		testing.expect(t, every[0].outcome == .Wrong_Kind && every[1].outcome == .Found && every[2].outcome == .Missing)
+		testing.expect_value(t, string(msrc[every[1].lo:every[1].hi]), "2")
+	}
+
+	// 3. Records take `.Refuse` as every TOML read does, as a repeated key is a fault whatever the policy.
+	rsrc := transmute([]u8)string("a = 1\n[t]\nb = 2\n")
+	for framing in ([?]tape.Framing{.Concatenated, .Members}) {
+		docs: [4]tape.Document
+		d, _ := tape.demand_of({{tape.Name("b")}})
+		defer tape.destroy(&d)
+		rv := toml.records_open(rsrc, framing, opts = {dups = .Refuse})
+		defer toml.destroy(&rv)
+		rf := toml.records_open(rsrc, framing, opts = {dups = .Refuse})
+		defer toml.destroy(&rf)
+		rs := toml.records_open(rsrc, framing, opts = {dups = .Refuse})
+		defer tape.destroy_records(&rs)
+		want := 1 if framing == .Concatenated else 2
+		testing.expect_value(t, toml.records_validate(&rv, out[:]), 0)
+		testing.expect_value(t, rv.index, u64(want))
+		testing.expect_value(t, toml.records_find(&rf, {tape.Name("b")}, out[:], every[:]), want)
+		sn := toml.records_scan(&rs, &d, out[:], docs[:])
+		testing.expect_value(t, sn, want)
+		for &doc in docs[:sn] {
+			tape.destroy(&doc)
+		}
+		testing.expect(t, rv.err == nil && rf.err == nil && rs.err == nil)
+	}
 }
 
 // The records at a path are the members of the table or the elements of the array it reaches, each as the build
@@ -260,36 +283,6 @@ records_at_a_path_keep_the_steps_budget :: proc(t: ^testing.T) {
 		testing.expectf(t, r.err == want, "%d steps: records end with %v, validate %v", steps, r.err, want)
 	}
 	testing.expect(t, over > 0 && over < 12)
-}
-
-// Records take `.Refuse` as every TOML read does, as a repeated key is a fault whatever the policy.
-@(test)
-records_take_the_refuse_policy :: proc(t: ^testing.T) {
-	testkit.deadline(t)
-	src := transmute([]u8)string("a = 1\n[t]\nb = 2\n")
-	for framing in ([]tape.Framing{.Concatenated, .Members}) {
-		out: [4]tape.Record
-		answers: [4]tape.Span_Answer
-		docs: [4]tape.Document
-		d, _ := tape.demand_of({{tape.Name("b")}})
-		defer tape.destroy(&d)
-		v := toml.records_open(src, framing, opts = {dups = .Refuse})
-		defer toml.destroy(&v)
-		f := toml.records_open(src, framing, opts = {dups = .Refuse})
-		defer toml.destroy(&f)
-		s := toml.records_open(src, framing, opts = {dups = .Refuse})
-		defer tape.destroy_records(&s)
-		want := 1 if framing == .Concatenated else 2
-		testing.expect_value(t, toml.records_validate(&v, out[:]), 0)
-		testing.expect_value(t, v.index, u64(want))
-		testing.expect_value(t, toml.records_find(&f, {tape.Name("b")}, out[:], answers[:]), want)
-		n := toml.records_scan(&s, &d, out[:], docs[:])
-		testing.expect_value(t, n, want)
-		for &doc in docs[:n] {
-			tape.destroy(&doc)
-		}
-		testing.expect(t, v.err == nil && f.err == nil && s.err == nil)
-	}
 }
 
 // A build of a text that holds a node per byte or close to it fits the bound its nodes are reserved by.

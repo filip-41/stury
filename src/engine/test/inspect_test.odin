@@ -15,68 +15,39 @@ engine_inspect_formats :: proc(t: ^testing.T) {
 	testing.expect_value(t, berr, nil)
 	defer tape.destroy_document(&doc)
 
-	// 1. Parquet inspect
-	{
-		pq_bytes, _, werr := engine.write(&doc, engine.spec_of_id(.Parquet))
-		testing.expect_value(t, werr, nil)
-		defer delete(pq_bytes)
-
-		jb, ierr := engine.inspect_to_json(pq_bytes, engine.spec_of_id(.Parquet))
-		testing.expect_value(t, ierr, nil)
-		defer delete(jb)
-
-		s := string(jb)
-		testing.expect(t, strings.contains(s, `"format":"parquet"`), s)
-		testing.expect(t, strings.contains(s, `"num_rows":2`), s)
-		testing.expect(t, strings.contains(s, `"num_row_groups":1`), s)
-		testing.expect(t, strings.contains(s, `"path":"name"`), s)
-		testing.expect(t, strings.contains(s, `"row_groups":[`), s)
-		testing.expect(t, strings.contains(s, `"key_value_metadata":{`), s)
+	// 1. Parquet, Arrow IPC File/Stream, XLSX, ODS, and CSV inspect via table.
+	Inspect_Case :: struct {
+		fid:     engine.Format_Id,
+		raw_src: string, // empty => write `doc` to `fid`
+		wants:   []string,
 	}
+	for tc in ([?]Inspect_Case{
+		{.Parquet, "", {`"format":"parquet"`, `"num_rows":2`, `"num_row_groups":1`, `"path":"name"`, `"row_groups":[`, `"key_value_metadata":{`}},
+		{.Arrow, "", {`"is_file":true`, `"num_rows":2`, `"name":"score"`}},
+		{.Arrow_Stream, "", {`"is_file":false`, `"num_rows":2`, `"name":"score"`}},
+		{.Xlsx, "", {`"sheets":[`, `"headers":["id","name","score"]`}},
+		{.Ods, "", {`"sheets":[`, `"headers":["id","name","score"]`}},
+		{.Csv, "id,name\n1,ada\n2,grace\n3,linus\n", {`"format":"csv"`, `"num_rows":3`, `"num_columns":2`, `"columns":["id","name"]`}},
+	}) {
+		src: []u8
+		owned := false
+		if tc.raw_src != "" {
+			src = transmute([]u8)tc.raw_src
+		} else {
+			werr: engine.Write_Error
+			src, _, werr = engine.write(&doc, engine.spec_of_id(tc.fid))
+			testing.expect_value(t, werr, nil)
+			owned = true
+		}
+		defer if owned { delete(src) }
 
-	// 2. Arrow IPC File & Stream inspect
-	for fid in ([2]engine.Format_Id{.Arrow, .Arrow_Stream}) {
-		ab, _, werr := engine.write(&doc, engine.spec_of_id(fid))
-		testing.expect_value(t, werr, nil)
-		defer delete(ab)
-
-		jb, ierr := engine.inspect_to_json(ab, engine.spec_of_id(fid))
-		testing.expect_value(t, ierr, nil)
-		defer delete(jb)
-
-		s := string(jb)
-		want_file := `"is_file":true` if fid == .Arrow else `"is_file":false`
-		testing.expect(t, strings.contains(s, want_file), s)
-		testing.expect(t, strings.contains(s, `"num_rows":2`), s)
-		testing.expect(t, strings.contains(s, `"name":"score"`), s)
-	}
-
-	// 3. XLSX & ODS inspect
-	for fid in ([2]engine.Format_Id{.Xlsx, .Ods}) {
-		sb, _, werr := engine.write(&doc, engine.spec_of_id(fid))
-		testing.expect_value(t, werr, nil)
-		defer delete(sb)
-
-		jb, ierr := engine.inspect_to_json(sb, engine.spec_of_id(fid))
-		testing.expect_value(t, ierr, nil)
-		defer delete(jb)
-
-		s := string(jb)
-		testing.expect(t, strings.contains(s, `"sheets":[`), s)
-		testing.expect(t, strings.contains(s, `"headers":["id","name","score"]`), s)
-	}
-
-	// 4. CSV & TSV inspect
-	{
-		csv_src := transmute([]u8)string("id,name\n1,ada\n2,grace\n3,linus\n")
-		jb, ierr := engine.inspect_to_json(csv_src, engine.spec_of_id(.Csv))
+		jb, ierr := engine.inspect_to_json(src, engine.spec_of_id(tc.fid))
 		testing.expect_value(t, ierr, nil)
 		defer delete(jb)
 		s := string(jb)
-		testing.expect(t, strings.contains(s, `"format":"csv"`), s)
-		testing.expect(t, strings.contains(s, `"num_rows":3`), s)
-		testing.expect(t, strings.contains(s, `"num_columns":2`), s)
-		testing.expect(t, strings.contains(s, `"columns":["id","name"]`), s)
+		for want in tc.wants {
+			testing.expect(t, strings.contains(s, want), s)
+		}
 	}
 
 	// 5. Unsupported format returns Inspect_Unsupported
