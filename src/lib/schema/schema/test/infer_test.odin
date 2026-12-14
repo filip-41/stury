@@ -160,33 +160,28 @@ infer_repeated_names_read_as_arrays :: proc(t: ^testing.T) {
 @(test)
 infer_deep_10000_levels_explicit_stack :: proc(t: ^testing.T) {
 	util.deadline(t)
-	when ODIN_OS == .Windows {
-		DEPTH :: 10_000
-		b := strings.builder_make(0, DEPTH * 6 + 8)
-		defer strings.builder_destroy(&b)
-		for _ in 0 ..< DEPTH {
-			strings.write_string(&b, `{"a":`)
-		}
-		strings.write_string(&b, `42`)
-		for _ in 0 ..< DEPTH {
-			strings.write_byte(&b, '}')
-		}
-		doc, berr := mock.build_text(strings.to_string(b), nil, {budget = {depth = DEPTH + 16}})
-		testing.expectf(t, berr == nil, "build of 10k levels failed: %v", berr)
-		if berr != nil {
-			return
-		}
-		defer tape.destroy_document(&doc)
-
-		inf := schema.Inferred{ranges = true}
-		defer schema.inferred_destroy(&inf)
-		testing.expect_value(t, schema.infer_document(&inf, &doc), nil)
-
-		desc, ierr := schema.inferred(&inf)
-		testing.expect_value(t, ierr, nil)
-		defer rules.description_destroy(&desc)
-		testing.expect_value(t, len(desc.nodes), DEPTH + 1)
+	DEPTH :: 10_000
+	// Build the 10k-level nested object tape directly (avoiding recursive `mock.build_text`,
+	// which overflows Windows' 1 MiB worker stack at `-o:minimal`) so `infer_document` and
+	// `inferred` run on the default test thread stack across all platforms.
+	src := transmute([]u8)string("a42")
+	nodes := make([]tape.Node, 2 * DEPTH + 1)
+	for i in 0 ..< DEPTH {
+		nodes[2 * i] = {kind = .Object, role = .Value, lo = 0, n = u32(2 * (DEPTH - i) + 1), spelling = 1}
+		nodes[2 * i + 1] = {kind = .String, role = .Key, lo = 0, n = 1}
 	}
+	nodes[2 * DEPTH] = {kind = .Number, role = .Value, lo = 1, n = 2}
+	doc := tape.Document{src = src, nodes = nodes, format = &mock.FMT, allocator = context.allocator}
+	defer tape.destroy_document(&doc)
+
+	inf := schema.Inferred{ranges = true}
+	defer schema.inferred_destroy(&inf)
+	testing.expect_value(t, schema.infer_document(&inf, &doc), nil)
+
+	desc, ierr := schema.inferred(&inf)
+	testing.expect_value(t, ierr, nil)
+	defer rules.description_destroy(&desc)
+	testing.expect_value(t, len(desc.nodes), DEPTH + 1)
 }
 
 @(test)
