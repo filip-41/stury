@@ -1,0 +1,5 @@
+P`# hdr
+a: 1 # inline
+b:
+  - x
+  - y

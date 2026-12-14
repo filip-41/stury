@@ -119,7 +119,9 @@ piece_blocks :: proc "contextless" (p: ^tape.Pieces, memory: u64, allocator: run
 		s.lists = {backing = p.allocator, limit = memory, peer = &s.blocks}
 		s.blocks = {limit = memory, peer = &s.lists}
 	}
-	s.blocks.backing = allocator
+	if allocator.data != rawptr(&s.blocks) && allocator.data != rawptr(&s.lists) {
+		s.blocks.backing = allocator
+	}
 	return memory_budget(&s.blocks)
 }
 

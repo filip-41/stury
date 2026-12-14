@@ -2,6 +2,7 @@ package build
 
 import "base:intrinsics"
 import "base:runtime"
+import "stury:lib/base/kernel"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
@@ -426,7 +427,7 @@ builder_step :: #force_inline proc "contextless" (h: ^Builder, s: hook.Regs, t: 
 // through its room checks or through a hook that grows the room itself.
 @(private = "file")
 room_check :: #force_inline proc "contextless" (h: ^Builder, s: hook.Regs) {
-	when ODIN_DEBUG || ODIN_SANITIZER_FLAGS != {} {
+	when ODIN_DEBUG || kernel.SANITIZED {
 		if s.a >= h.end {
 			runtime.panic_contextless("build: a node past the room")
 		}

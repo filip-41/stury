@@ -125,7 +125,7 @@ when !NO_SIMD {
 			if live >= 64 {
 				b = kernel.load(bs)
 			} else if live > 0 {
-				when ODIN_SANITIZER_FLAGS != {} {
+				when kernel.SANITIZED {
 					return nil, 0, false
 				} else {
 					if uintptr(bs) & 4095 > 4096 - 64 {

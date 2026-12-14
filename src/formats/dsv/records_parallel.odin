@@ -1,6 +1,7 @@
 package dsv
 
 import "base:runtime"
+import "stury:lib/base/kernel"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
@@ -241,26 +242,31 @@ dsv_count_chunk_for :: proc($S: Spec) -> proc(data: rawptr, chunk: ^tape.Record_
 	}
 }
 
-// Whether any record in `recs` has a CSV quote fault that may change quote parity across a parallel chunk seam.
+// Whether any record in `recs` is a CSV fault that may change quote parity across a parallel chunk seam.
 @(private = "file")
-has_quote_fault :: proc "contextless" (recs: []tape.Record) -> bool {
+has_quote_fault :: proc "contextless" (src: []u8, recs: []tape.Record) -> bool {
 	for rec in recs {
-		if is_quote_fault(rec.err) {
+		if is_quote_fault(src, rec) {
 			return true
 		}
 	}
 	return false
 }
 
-// Whether `err` is a CSV quote fault that may change quote parity across a parallel chunk seam.
+// Whether `rec` is a CSV fault that may leave quote parity out of sync across a parallel chunk seam:
+// either a quote fault directly, or an earlier fault (e.g. invalid UTF-8) on a record containing `"`
+// whose masked bare/unclosed quote diverges from `plan_dsv_records_chunks`'s XOR quote scan.
 @(private = "file")
-is_quote_fault :: proc "contextless" (err: tape.Error) -> bool {
-	f, ok := err.(tape.Fault)
+is_quote_fault :: proc "contextless" (src: []u8, rec: tape.Record) -> bool {
+	f, ok := rec.err.(tape.Fault)
 	if !ok {
 		return false
 	}
 	d := Detail(f.detail)
-	return f.kind == .Truncated || d == .Open_Quote || d == .Bare_Quote || d == .After_Quote
+	if f.kind == .Truncated || d == .Open_Quote || d == .Bare_Quote || d == .After_Quote {
+		return true
+	}
+	return rec.lo < rec.hi && rec.hi <= u64(len(src)) && kernel.index_byte(src[rec.lo:rec.hi], '"') >= 0
 }
 
 @(private)
@@ -313,7 +319,7 @@ records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S
 							}
 							if got == 1 {
 								when S == .Csv {
-									if is_quote_fault(buf[0].err) {
+									if is_quote_fault(ctx.src, buf[0]) {
 										chunk.astray = true
 										astray = true
 										break
@@ -405,7 +411,7 @@ records_find_as :: #force_no_inline proc(r: ^Records, path: []tape.Step, out: []
 						got += build.records_find(&lr, d.path, d.out[chunk.offset + got:][:chunk.limit - got], d.answers[chunk.offset + got:][:chunk.limit - got], &FORMATS[S], &RULES, d.read, w.alloc, tape.number_respell, nil, frame, walk)
 					}
 					when S == .Csv {
-						if has_quote_fault(d.out[chunk.offset:][:got]) {
+						if has_quote_fault(d.ctx.src, d.out[chunk.offset:][:got]) {
 							chunk.astray = true
 							return
 						}
@@ -487,7 +493,7 @@ records_scan_as :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out:
 						return
 					}
 					when S == .Csv {
-						if has_quote_fault(d.out[chunk.offset:][:got]) {
+						if has_quote_fault(d.ctx.src, d.out[chunk.offset:][:got]) {
 							chunk.astray = true
 							return
 						}

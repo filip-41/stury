@@ -53,6 +53,26 @@ is_valid_pipe_suffix_char :: proc "contextless" (b: u8) -> bool {
 	return true
 }
 
+// Hermetic in-memory `stury serve --stdio` runner with bounded defaults and `serve_allow_files = false`.
+serve_stdio_bytes :: proc(
+	src: []u8,
+	stdout_w, stderr_w: io.Writer,
+	alloc := context.allocator,
+) -> int {
+	o := Options{
+		command                 = .Serve,
+		serve_stdio             = true,
+		serve_allow_files       = false,
+		serve_max_cache         = 16,
+		serve_max_request_bytes = 32768,
+		schema_ref              = "/fuzz",
+		no_config               = true,
+		budget                  = {depth = 64, memory = 4 * 1024 * 1024, steps = 25000},
+		allocator               = alloc,
+	}
+	return run_serve_stdio(&o, src, stdout_w, stderr_w, alloc)
+}
+
 // Persistent NDJSON server over stdin/stdout (`stury serve --stdio`).
 // Works on all platforms (Unix, Windows, WASI) and supports `stdin_override` for direct unit testing.
 @(private)

@@ -1,0 +1,4 @@
+a.b = [1, 2, 3]
+[[items]]
+name = """multi
+line"""

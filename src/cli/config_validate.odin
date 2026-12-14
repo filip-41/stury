@@ -67,6 +67,7 @@ Config_Load_Ctx :: struct {
 	stderr_w: io.Writer,
 	aa:       runtime.Allocator,
 	alloc:    runtime.Allocator,
+	skip_fs:  bool,
 }
 
 @(private = "file")
@@ -76,15 +77,24 @@ cfg_did_you_mean_format :: proc(raw: string, alloc: runtime.Allocator) -> string
 }
 
 @(private)
-resolve_config_rel_path :: proc(root_dir, raw: string, alloc: runtime.Allocator) -> (string, runtime.Allocator_Error) {
+resolve_config_rel_path :: proc(root_dir, raw: string, alloc: runtime.Allocator, skip_fs := false) -> (string, runtime.Allocator_Error) {
 	if raw == "" { return "", nil }
-	if filepath.is_abs(raw) {
-		return ci_resolve_abs_clean(raw, alloc)
+	target := raw
+	joined: string
+	if !filepath.is_abs(raw) {
+		jerr: runtime.Allocator_Error
+		joined, jerr = filepath.join({root_dir, raw}, alloc)
+		if jerr != nil { return "", jerr }
+		target = joined
 	}
-	joined, jerr := filepath.join({root_dir, raw}, alloc)
-	if jerr != nil { return "", jerr }
-	defer delete(joined, alloc)
-	return ci_resolve_abs_clean(joined, alloc)
+	defer if joined != "" { delete(joined, alloc) }
+	if skip_fs {
+		cleaned, cerr := filepath.clean(target, alloc)
+		if cerr != nil { return ci_clean_slashes(target, alloc) }
+		defer delete(cleaned, alloc)
+		return ci_clean_slashes(cleaned, alloc)
+	}
+	return ci_resolve_abs_clean(target, alloc)
 }
 
 @(private)
@@ -237,12 +247,12 @@ validate_schema_path_field :: proc(lc: ^Config_Load_Ctx, base_ptr, raw_schema: s
 		print_config_error_field(lc, base_ptr, "schema", "schema path must not contain NUL bytes")
 		return "", false
 	}
-	res_sc, scerr := resolve_config_rel_path(lc.root_dir, raw_schema, lc.aa)
+	res_sc, scerr := resolve_config_rel_path(lc.root_dir, raw_schema, lc.aa, lc.skip_fs)
 	if scerr != nil {
 		if lc.stderr_w.procedure != nil { fmt.wprintln(lc.stderr_w, "stury: error: out of memory") }
 		return "", false
 	}
-	if !os.exists(res_sc) || os.is_dir(res_sc) {
+	if !lc.skip_fs && (!os.exists(res_sc) || os.is_dir(res_sc)) {
 		msg := fmt.aprintf("schema file %q not found (resolved to %s)", raw_schema, res_sc, allocator = lc.alloc)
 		print_config_error_field(lc, base_ptr, "schema", msg)
 		delete(msg, lc.alloc)
@@ -257,12 +267,12 @@ validate_schema_ref_field :: proc(lc: ^Config_Load_Ctx, base_ptr, raw_ref: strin
 		print_config_error_field(lc, base_ptr, "schema_ref", "schema_ref must be a non-empty directory path")
 		return "", false
 	}
-	res_ref, rferr := resolve_config_rel_path(lc.root_dir, raw_ref, lc.aa)
+	res_ref, rferr := resolve_config_rel_path(lc.root_dir, raw_ref, lc.aa, lc.skip_fs)
 	if rferr != nil {
 		if lc.stderr_w.procedure != nil { fmt.wprintln(lc.stderr_w, "stury: error: out of memory") }
 		return "", false
 	}
-	if !os.is_dir(res_ref) {
+	if !lc.skip_fs && !os.is_dir(res_ref) {
 		msg := fmt.aprintf("schema_ref %q is not a directory (resolved to %s)", raw_ref, res_ref, allocator = lc.alloc)
 		print_config_error_field(lc, base_ptr, "schema_ref", msg)
 		delete(msg, lc.alloc)

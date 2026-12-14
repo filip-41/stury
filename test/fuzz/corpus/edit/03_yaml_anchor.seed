@@ -1,3 +1,0 @@
-base: &b
-  a: 1
-copy: *b

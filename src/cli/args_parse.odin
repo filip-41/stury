@@ -384,9 +384,21 @@ detect_subcommand :: proc(args: []string) -> (cmd: Command, idx: int, is_help: b
 	return .Run, -1, false
 }
 
+// Parses and validates a CLI argument slice without executing any verb or probing the filesystem.
+check_args :: proc(args: []string, allocator := context.allocator) -> bool {
+	o, perr := parse_args(args, allocator, skip_fs = true)
+	defer options_destroy(&o)
+	if perr != "" {
+		delete(perr, allocator)
+		return false
+	}
+	return true
+}
+
 @(private)
-parse_args :: proc(args: []string, allocator := context.allocator) -> (o: Options, err: string) {
+parse_args :: proc(args: []string, allocator := context.allocator, skip_fs := false) -> (o: Options, err: string) {
 	o = {
+		skip_fs       = skip_fs,
 		indent        = 2,
 		from_spec     = engine.spec_of_id(.Json),
 		to_spec       = engine.spec_of_id(.Json),
@@ -838,7 +850,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		}
 		append(&o.diff_ignore_paths, val)
 	case "with":
-		ws, werr := parse_with_spec(val, a)
+		ws, werr := parse_with_spec(val, a, skip_fs = o.skip_fs)
 		if werr != "" { return werr }
 		if has_with_source(o.with_sources[:], ws.name) {
 			return fmt.aprintf("duplicate --with source %q", ws.name, allocator = a)

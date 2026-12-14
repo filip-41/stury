@@ -231,6 +231,9 @@ piece_lists_and_blocks_shared_budget :: proc(t: ^testing.T) {
 	buf: [128]u8
 	mem.arena_init(&arena, buf[:])
 	blocks_a2 := hook.piece_blocks(&p, 128, mem.arena_allocator(&arena))
+	// Passing an already-wrapped `blocks` or `lists` allocator must NOT create a self-referential backing cycle.
+	_ = hook.piece_blocks(&p, 128, blocks_a2)
+	_ = hook.piece_blocks(&p, 128, lists_a)
 	b2, e3 := runtime.mem_alloc(48, 8, blocks_a2)
 	testing.expect_value(t, e3, nil)
 	testing.expect_value(t, len(b2), 48)

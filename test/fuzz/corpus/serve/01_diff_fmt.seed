@@ -1,0 +1,5 @@
+{"id":"x","op":"fmt","from":"json","data":"{\"b\":1,\"a\":2}","sort_keys":true}
+{"id":"y","op":"diff","from":"json","old":"{\"a\":1}","new":"{\"a\":2}"}
+{"id":"e","op":"edit","from":"json","data":"{\"a\":1}","ops":[{"op":"set","path":"/a","value":2}]}
+{"id":"i","op":"inspect","from":"json","data":"[1,2,3]"}
+{"id":"z","op":"check","file":"/etc/passwd"}

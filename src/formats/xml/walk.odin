@@ -267,7 +267,7 @@ walk_end :: proc "contextless" (w: ^Walk($H, $LAX), r: u64) -> u64 {
 // Enters a `"preserve/none"` walk state. On arm64, a `"preserve/none"` state may clobber `x19`, which LLVM uses as the
 // base/fake-stack register in ASan frames. Since Odin does not propagate `@(no_sanitize_address)` to polymorphic
 // instantiations, ASan builds route entry through a non-polymorphic unsanitized bridge (`call_state`).
-when .Address in ODIN_SANITIZER_FLAGS {
+when kernel.ASAN {
 	@(private)
 	State_Entry :: #type proc "preserve/none" (p, end: [^]u8, d: u64, w: rawptr, s0, s1, s2: u64) -> u64
 
@@ -288,7 +288,7 @@ enter_state :: #force_inline proc "contextless" ($TARGET: Entry_State, p, end: [
 		when TARGET == .Member  { return st_member(p, end, d, w, s0, s1, s2, on) }
 		return st_epilog(p, end, d, w, s0, s1, s2, on)
 	}
-	when .Address in ODIN_SANITIZER_FLAGS {
+	when kernel.ASAN {
 		thunk :: proc "preserve/none" (p, end: [^]u8, d: u64, w: rawptr, s0, s1, s2: u64) -> u64 {
 			return dispatch(p, end, d, (^Walk(H, LAX))(w), s0, s1, s2)
 		}

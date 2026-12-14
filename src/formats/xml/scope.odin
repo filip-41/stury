@@ -161,6 +161,9 @@ expanded_step :: proc "contextless" (path: []tape.Step) -> bool {
 // Whether a step of a path of `d` is a name in `{uri}local` form.
 @(private)
 expanded_demand :: proc "contextless" (d: ^tape.Demand) -> bool {
+	if d == nil {
+		return false
+	}
 	for e in d.edges {
 		if name, ok := e.step.(tape.Name); ok && len(name) > 0 && name[0] == '{' {
 			return true

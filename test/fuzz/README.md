@@ -1,44 +1,53 @@
-# Fuzzing stury (`test/fuzz/`)
+# stury Fuzzing Suite
 
-libFuzzer + AddressSanitizer harnesses over the C ABI (`libstury`, `src/capi/stury.h`), covering all 19 format specs,
-overlay edits, jq/JSONPath queries, and JSON Schema validation. Compile with `-DSTURY_FUZZ_STANDALONE` for standalone
-reproduction or AFL++.
+Coverage-guided, leak-checked fuzzing across every `stury` surface using **Odin LLVM IR → LLVM 22 `default<O1/O2>,sancov-module,asan` → libFuzzer + ASan/LSan/TSan**.
 
-## Targets
+## Architecture
 
-| Target | Source | Exercises |
-| --- | --- | --- |
-| `parse` | [fuzz_parse.c](fuzz_parse.c) | `stury_format_detect`, `stury_validate` vs `stury_build` syntax parity, and round-trip `stury_write` validity across all 19 formats |
-| `edit` | [fuzz_edit.c](fuzz_edit.c) | `stury_build`, `stury_overlay_new`, RFC 6901 edits, `stury_overlay_commit` (`reflow=false` and `reflow=true`), and output syntax re-validation |
-| `query_schema` | [fuzz_query_schema.c](fuzz_query_schema.c) | `stury_jq_compile`/`eval`, `stury_jsonpath_compile`/`eval`, and `stury_schema_compile`/`check` under tight step and memory budgets |
+- **Proper-Order LLVM SanitizerCoverage (`tools/run_fuzz.py`)**: Emits un-ASan'd per-module Odin LLVM IR (`-build-mode:llvm-ir -use-separate-modules -define:STURY_ASAN=true`), runs `opt -passes="default<O1/O2>,sancov-module,asan"` on stury allowlisted modules (and `default<O1/O2>,asan` on stdlib/harness modules), pipes bitcode directly into `llc` (`-function-sections -data-sections`), archives per-group static libraries with source-signature skip and bounded caches, and links [driver.c](driver.c) with `-Wl,-dead_strip` / `-Wl,--gc-sections`. Running `default<O1/O2>` before `sancov-module` and `sancov-module` before `asan` eliminates stack-local ASan checks, ASan shadow-byte edge counters, and `(0, 0)` TORC pollution.
+- **Per-Iteration Leak & Temp-Allocator Guard ([runtime.odin](harness/common/runtime.odin))**: Every Odin fuzz entry wraps execution in a lock-free (single-threaded) or mutex-guarded (`parallel`) `Fuzz_Allocator` that traps on any memory leak or bad/double free with exact source call-sites, and poisons `context.temp_allocator` for library targets (`allow_temp = false`).
+- **Real Coverage Assertion**: Every libFuzzer campaign asserts that peak `cov:` meets the target's minimum threshold so broken instrumentation fails loudly.
 
-Seed inputs live in `test/fuzz/corpus/{parse,edit,query_schema}/`.
+## Target Matrix (6 Suites, 38 Targets, 21 Lean Groups)
 
-Note on instrumentation: `libstury` is compiled with Odin's `-sanitize:address` (plus LSan on Linux). Odin does not
-currently expose LLVM sanitizer-coverage flags (`-fsanitize-coverage`), so mutation inside `libstury` is corpus-guided
-rather than edge-coverage-guided until compiler support lands.
+| Suite | Group(s) | Targets | What It Tests |
+| :--- | :--- | :--- | :--- |
+| **codecs** | `zstd`, `compress`, `columnar`, `sheet` | `zstd`, `encoding`, `compress`, `parquet`, `arrow`, `sheet` | Zstd/Bzip2/multi-codec decompression & binary-safe dict round-trip, UTF-8/16/32 & Latin-1/Windows-1252 transcoding, Parquet/Arrow decode/scan/stats-pushdown/find/records & value-diff round-trip, raw & container-aware ZIP XLSX/ODS + `xlsx_stream` records + surgical `xlsx_patch`/`ods_patch` |
+| **formats** | `text`, `markup`, `binary` | `json`, `toml`, `dsv`, `hcl`, `ini`, `dotenv`, `yaml`, `xml`, `html`, `cbor`, `msgpack` | Bidirectional `validate` == `build` parity, all 6 `Duplicates` policies, write/re-parse semantic round-trip (NaN-aware), cross-format `X -> Y` fact conservation, `render` aligned tables & Markdown, XML XInclude (`xpointer` + `transcode` + `.Security` confinement) |
+| **ops** | `edit`, `diff`, `html_rw` | `edit`, `diff_patch`, `fmt_range`, `html_rewrite` | Dynamic path-harvesting overlays across all 19 editable formats (including ODS/XLSX, container ops, `overlay_apply_jq`, splice-vs-reflow parity), engine-free RFC 6902 & RFC 7396 diff/patch round-trip, `format_range` semantic preservation, streaming `html.Rewriter` chunk-boundary invariance |
+| **query** | `regex`, `query`, `jsonpath`, `markup_query` | `regex`, `jq`, `sql`, `jsonpath`, `xpath`, `css` | Onig/ECMA/I-Regexp DFA-vs-VM differential + `regex.sample`, `jq`/`sql` unlocked fast-path vs serial-whole differential + columnar SQL + `Aux_Source` multi-table joins + `~embeds`, engine-free `jsonpath` fast-vs-general differential + RFC 9535 singular path checks, `xpath` namespaces, `css` order/uniqueness |
+| **schema** | `schema`, `typed` | `schema_json`, `schema_ops`, `schema_ddl_xsd`, `typed_model` | JSON Schema / DDL (+ foreign keys) / XSD / DTD 3-way parity across JSON/YAML/TOML/CSV/XML/CBOR, `infer`/`sample`/`compare` prover soundness + `schema.write_schema` + `gen.write_odin`, 11-format typed `unmarshal`/`marshal` + full `model` streaming/direct/partial-stream/union/patch/redact suite |
+| **runtime** | `engine`, `cli`, `cli_config`, `capi` | `partial_scan`, `parallel`, `streaming`, `serve`, `cli_stream`, `cli_config`, `capi_hostile` | Demand-driven `find`/`scan` vs `build`+`query` + `check_filter_paths`, 1T-vs-4T `host.Pool` determinism (`validate`/`build`/`records`/`json.unmarshal`/Parquet/Arrow/CBOR/MsgPack under ASan + TSan), `tape.Pieces` window invariance & framed records, hermetic `stury serve --stdio`, `stury --stream` streaming JSON parser, isolated `cli_config`, hostile C ABI caller |
 
-## Running locally
-
-Requires LLVM Clang with libFuzzer (`brew install llvm@22` on macOS, since Apple Clang omits libFuzzer; `clang-22` on
-Linux) and Odin:
+## Common Commands
 
 ```sh
-# 5-second smoke run per target (all 3 targets)
+# Fast 5s smoke sweep across representative targets
 make fuzz-smoke
 
-# Longer local campaign or specific targets
-python3 tools/run_fuzz.py --targets parse,edit --seconds 60
-python3 tools/run_fuzz.py --targets query_schema --seconds 60
+# Deterministic ASan replay of every corpus seed and regression repro
+make fuzz-replay
+
+# Run one suite or specific targets
+python3 tools/run_fuzz.py --targets codecs --seconds 30
+python3 tools/run_fuzz.py --targets html_rewrite,regex --seconds 60 --opt speed
+
+# Multi-core parallel fuzzing
+python3 tools/run_fuzz.py --targets parquet --seconds 120 --fork 4
+
+# ThreadSanitizer replay on parallel target
+python3 tools/run_fuzz.py --targets parallel --sanitize thread --replay
+
+# Replay a single crash artifact
+python3 tools/run_fuzz.py --targets html_rewrite --repro build/fuzz/artifacts/html_rewrite-crash-...
+
+# Regenerate initial seed corpora and dictionaries
+python3 tools/seed_fuzz_corpus.py
 ```
 
-## AFL++ and standalone reproduction
+## Regression Workflow
 
-Compile any target with `-DSTURY_FUZZ_STANDALONE` to replay crash files or drive with AFL++:
-
-```sh
-# After building libstury in build/fuzz/
-afl-clang-fast -std=c11 -O1 -fsanitize=address -DSTURY_FUZZ_STANDALONE \
-  test/fuzz/fuzz_parse.c build/fuzz/libstury.so -Wl,-rpath,build/fuzz -o build/fuzz/afl_parse
-afl-fuzz -i test/fuzz/corpus/parse -o build/fuzz/afl-out -- build/fuzz/afl_parse @@
-```
+1. Reproduce with `--repro <artifact>` and minimize if needed.
+2. Copy the minimized repro into `test/fuzz/regressions/<target>/<descriptive_name>`.
+3. Fix the root cause and add a targeted unit test in the owning package's `test/` directory.
+4. Confirm `make fuzz-replay FUZZ_TARGETS=<target>` passes with zero crashes and zero leaks.

@@ -284,6 +284,7 @@ Options :: struct {
 	stdout_is_tty:        bool,
 	stderr_is_tty:        bool,
 	serve_allow_files:    bool,
+	skip_fs:              bool, // skips os.exists/os.is_dir during pure in-memory arg validation
 	serve_stdio:          bool,
 	serve_socket:         string,
 	serve_max_cache:      int,

@@ -186,6 +186,8 @@ def check_layers(root: Path = REPO_ROOT) -> list[str]:
                 if check_stdlib and (target == "core:os" or target.startswith("core:os/")):
                     bad.append(f"{rel_file}: {src} may not import {target}")
                 continue
+            if target.startswith("fuzz:") and src.startswith("test/fuzz"):
+                continue
             if not target.startswith("stury:"):
                 bad.append(f"{rel_file}: {target} resolves outside the stury collection")
                 continue

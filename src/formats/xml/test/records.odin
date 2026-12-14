@@ -274,3 +274,23 @@ members_at_a_path_agree_in_pieces :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+records_scan_and_scan_refuse_nil_demand_without_crashing :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	src := transmute([]u8)string("<root><item>a</item><item>b</item></root>")
+
+	doc, serr := xml.scan(src, nil)
+	if serr == nil {
+		tape.destroy(&doc)
+	}
+	testing.expect_value(t, serr, tape.Error(tape.Bad_Option{"demand"}))
+
+	r := xml.records_open(src, .Elements)
+	defer tape.destroy_records(&r)
+	out: [4]tape.Record
+	docs: [4]tape.Document
+	n := xml.records_scan(&r, nil, out[:], docs[:])
+	testing.expect_value(t, n, 0)
+	testing.expect_value(t, r.err, tape.Error(tape.Bad_Option{"demand"}))
+}

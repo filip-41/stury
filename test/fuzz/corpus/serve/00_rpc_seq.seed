@@ -1,0 +1,6 @@
+{"id":1,"op":"ping"}
+{"id":2,"op":"stats"}
+{"id":3,"op":"compile","kind":"jq","source":".a + 1"}
+{"id":4,"op":"query","filter":".a","data":"{\"a\":41}"}
+{"id":5,"op":"check","from":"json","data":"[1,2,3]"}
+{"id":6,"op":"convert","from":"json","to":"yaml","data":"{\"k\":\"v\"}"}

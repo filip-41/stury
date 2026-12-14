@@ -1,0 +1,9 @@
+version = 1
+[defaults]
+dups = "refuse"
+max_depth = 128
+[check]
+report = "json"
+[[rules]]
+files = ["**/*.json"]
+format = "json"

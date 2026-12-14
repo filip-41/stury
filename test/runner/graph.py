@@ -82,6 +82,7 @@ class RepoPackages:
     probes: tuple[str, ...]
     has_cli: bool
     all_pkgs: tuple[str, ...]
+    fuzz: tuple[str, ...] = ()
 
 
 def iter_root_odin_files(root: Path = REPO_ROOT) -> list[Path]:
@@ -138,13 +139,14 @@ def discover_packages(root: Path = REPO_ROOT) -> RepoPackages:
     all_sorted = tuple(sorted(pkgs))
     test_pkgs = tuple(p for p in all_sorted if p.endswith(("/test", "/test/deep")) or p == "test")
     probe_pkgs = tuple(p for p in all_sorted if p.startswith("test/probes/"))
+    fuzz_pkgs = tuple(p for p in all_sorted if p.startswith("test/fuzz/"))
     cli_pkg = "src/cli" if "src/cli" in pkgs else "cli"
     has_cli = cli_pkg in pkgs
     lib_pkgs = tuple(
         p for p in all_sorted
-        if p not in test_pkgs and p not in probe_pkgs and p != cli_pkg
+        if p not in test_pkgs and p not in probe_pkgs and p not in fuzz_pkgs and p != cli_pkg
     )
-    return RepoPackages(lib=lib_pkgs, test=test_pkgs, probes=probe_pkgs, has_cli=has_cli, all_pkgs=all_sorted)
+    return RepoPackages(lib=lib_pkgs, test=test_pkgs, probes=probe_pkgs, has_cli=has_cli, all_pkgs=all_sorted, fuzz=fuzz_pkgs)
 
 
 def discover_deep_tests(
@@ -414,6 +416,8 @@ def _source(path: Path) -> _Source:
             deps.append(imp[len("stury:"):])
         elif imp.startswith("bench:"):
             deps.append("bench/" + imp[len("bench:"):])
+        elif imp.startswith("fuzz:"):
+            deps.append("test/fuzz/" + imp[len("fuzz:"):])
     loads = tuple((path.parent / m.group(1)).resolve() for m in LOAD_RE.finditer(stripped))
     return _Source(hashlib.sha256(stripped.encode("utf-8")).digest(), tuple(deps), loads)
 
@@ -463,7 +467,7 @@ def _closure_digests(
             src = _source(odin_file)
             files[odin_file.relative_to(root).as_posix()] = src.digest
             for d in src.deps:
-                resolved = d if d.startswith("bench/") else _stury_pkg_path(d, root)
+                resolved = d if d.startswith(("bench/", "test/")) else _stury_pkg_path(d, root)
                 if resolved not in seen_pkgs:
                     queue.append(resolved)
             for loaded in src.loads:

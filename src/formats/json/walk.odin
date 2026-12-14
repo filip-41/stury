@@ -345,7 +345,7 @@ walk_again :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), src: []u8, lo: u64
 // state may clobber `x19`, which LLVM uses as the base/fake-stack register in ASan frames. Since Odin does not propagate
 // `@(no_sanitize_address)` to polymorphic instantiations, ASan builds route entry through a non-polymorphic unsanitized
 // bridge (`call_state`) whose frame has no sanitizer state or base pointer.
-when .Address in ODIN_SANITIZER_FLAGS {
+when kernel.ASAN {
 	@(private)
 	State_Entry :: #type proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: rawptr, s0, s1, s2, m: u64) -> hook.Walk_Result
 
@@ -357,7 +357,7 @@ when .Address in ODIN_SANITIZER_FLAGS {
 
 @(private = "file")
 enter_tier :: #force_inline proc "contextless" (p, end: [^]u8, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
-	when .Address in ODIN_SANITIZER_FLAGS {
+	when kernel.ASAN {
 		thunk :: proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: rawptr, s0, s1, s2, m: u64) -> hook.Walk_Result {
 			when ODIN_ARCH == .amd64 && !LAX && T != STATE_TIER {
 				return st_value_v3(p, end, d, ind, (^Walk(S, H, LAX, C))(w), s0, s1, s2, m, on, T)
@@ -387,7 +387,7 @@ enter :: #force_inline proc "contextless" (p, end: [^]u8, ind: Indent_Arg, w: ^W
 
 @(private = "file")
 enter_member_tier :: #force_inline proc "contextless" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: ^Walk($S, $H, $LAX, $C), s0, s1, s2, m: u64, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $T: kernel.Tier) -> hook.Walk_Result {
-	when .Address in ODIN_SANITIZER_FLAGS {
+	when kernel.ASAN {
 		thunk :: proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: rawptr, s0, s1, s2, m: u64) -> hook.Walk_Result {
 			when ODIN_ARCH == .amd64 && !LAX && T != STATE_TIER {
 				return st_member_ws_v3(p, end, d, ind, (^Walk(S, H, LAX, C))(w), s0, s1, s2, m, on, T)

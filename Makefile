@@ -18,7 +18,7 @@ TEST_ARGS ?=
 RUNNER_FLAGS := $(if $(J),-j $(J),) $(if $(FORCE),--force,) $(if $(LIST),--list,) $(TEST_ARGS)
 
 .DEFAULT_GOAL := check
-.PHONY: help check lint gen test-runner test-packages test test-one test-wasm test-asan test-tsan test-deep gate bench-ab bench-fixtures bench-peer fuzz-smoke build-cli build-cli-minimal build-cli-wasi build-capi-static playground playground-page test-capi test-gates release-check clean clean-stamps clean-all
+.PHONY: help check lint gen test-runner test-packages test test-one test-wasm test-asan test-tsan test-deep gate bench-ab bench-fixtures bench-peer fuzz-smoke fuzz-replay build-cli build-cli-minimal build-cli-wasi build-capi-static playground playground-page test-capi test-gates release-check clean clean-stamps clean-all
 
 help:
 	@echo "make check [P=pkg]                fast edit loop (layers, due host tests, due cross-checks)"
@@ -34,7 +34,8 @@ help:
 	@echo "                                  and B (default worktree), or every commit of RANGE=BASE..HEAD; TARGET=host,x86"
 	@echo "make bench-fixtures [FX_ARGS=...] fetch and generate pinned bench/fixtures/ corpus (with --check-ir)"
 	@echo "make bench-peer [PEER_ARGS=...]   cross-tool CLI parity and benchmark suite (bench/peer/run.py)"
-	@echo "make fuzz-smoke [FUZZ_SECONDS=5]  build and run libFuzzer + ASan targets (parse, edit, query_schema)"
+	@echo "make fuzz-smoke [FUZZ_SECONDS=5]  run coverage-guided libFuzzer + ASan smoke sweep (FUZZ_TARGETS=...)"
+	@echo "make fuzz-replay [FUZZ_TARGETS=all] deterministic ASan replay of all fuzz corpora and regressions"
 	@echo "make build-cli                    build optimized CLI binary at build/stury (OPT=$(OPT))"
 	@echo "make build-cli-minimal            build fast-compile CLI binary at build/stury-minimal (-o:minimal)"
 	@echo "make build-cli-wasi               build the CLI as a WASI Wasm module at build/stury.wasm"
@@ -105,8 +106,12 @@ bench-peer:
 	@python3 bench/peer/run.py $(PEER_ARGS)
 
 FUZZ_SECONDS ?= 5
+FUZZ_TARGETS ?=
 fuzz-smoke:
-	@python3 tools/run_fuzz.py --seconds $(FUZZ_SECONDS)
+	@python3 tools/run_fuzz.py --seconds $(FUZZ_SECONDS) $(if $(FUZZ_TARGETS),--targets $(FUZZ_TARGETS),)
+
+fuzz-replay:
+	@python3 tools/run_fuzz.py --replay --targets $(if $(FUZZ_TARGETS),$(FUZZ_TARGETS),all)
 
 STURY_VERSION ?= 0.4.4
 ifeq ($(origin STURY_GIT_HASH), undefined)

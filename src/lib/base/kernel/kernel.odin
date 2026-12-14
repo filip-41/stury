@@ -83,10 +83,14 @@ live16 :: #force_inline proc "contextless" (n: int) -> V #no_bounds_check {
 	return load16(raw_data(LIVE_LANES[64 - n:]))
 }
 
+// True when ASan is active either natively (`-sanitize:address`) or via IR-level fuzzing (`-define:STURY_ASAN=true`).
+ASAN :: .Address in ODIN_SANITIZER_FLAGS || #config(STURY_ASAN, false)
+SANITIZED :: ODIN_SANITIZER_FLAGS != {} || #config(STURY_ASAN, false)
+
 // Stays inside `p`'s 4 KiB page; off under sanitizers.
 @(private = "file", require_results)
 over_read :: #force_inline proc "contextless" (p: [^]u8, $size: uintptr) -> bool where size > 0, size <= 4096 {
-	when ODIN_SANITIZER_FLAGS != {} {
+	when SANITIZED {
 		return false
 	} else {
 		return p != nil && uintptr(p) & 4095 <= 4096 - size

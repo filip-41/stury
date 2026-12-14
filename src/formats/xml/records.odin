@@ -196,7 +196,7 @@ records_scan_as :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out:
 	n := build.records_scan(r, demand, out, docs, &FORMATS[S], &RULES, read, caller, nil, node_bound, record_frame, walk)
 	members_window_end(r)
 	// A member's facts hold none of the root's declarations.
-	whole := demand.facts && r.framing != .Members
+	whole := demand != nil && demand.facts && r.framing != .Members
 	for k in 0 ..< n {
 		if out[k].err == nil {
 			out[k].err = keep_scopes(&docs[k], whole)

@@ -2,44 +2,115 @@ name: fuzz
 
 on:
   schedule:
-    - cron: "0 4 * * 0"
+    - cron: "0 4 * * *"
   workflow_dispatch:
     inputs:
       seconds_per_target:
         description: "Fuzzing duration in seconds per target"
         default: "60"
       targets:
-        description: "Comma-separated targets (parse,edit,query_schema,xpath,sql,css)"
-        default: "parse,edit,query_schema,xpath,sql,css"
+        description: "Comma-separated targets or suites (codecs, formats, ops, query, schema, runtime; empty = sharded matrix across all suites)"
+        default: ""
+      opt:
+        description: "Odin optimization level (minimal or speed)"
+        default: "minimal"
 
 permissions:
   contents: read
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   PYTHONUTF8: "1"
 
 jobs:
   libfuzzer:
-    timeout-minutes: 45
+    if: github.event_name != 'workflow_dispatch' || inputs.targets == ''
+    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [codecs, formats, ops, query, schema, runtime]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ./.github/actions/setup-odin
+        with:
+          need-sanitizers: "true"
+      - name: Restore fuzz object cache (${{ matrix.suite }})
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: build/fuzz/*-sancov/objs-*
+          key: fuzz-v3-${{ runner.os }}-${{ matrix.suite }}-${{ inputs.opt || 'minimal' }}-${{ hashFiles('tools/run_fuzz.py', 'test/fuzz/driver.c', 'test/fuzz/fuzz_capi_hostile.c', 'src/capi/stury.h', 'test/fuzz/harness/**/*.odin', 'src/**/*.odin') }}
+          restore-keys: |
+            fuzz-v3-${{ runner.os }}-${{ matrix.suite }}-${{ inputs.opt || 'minimal' }}-
+      - name: Run coverage-guided libFuzzer + ASan (${{ matrix.suite }})
+        env:
+          FUZZ_SECONDS: ${{ inputs.seconds_per_target || '60' }}
+          FUZZ_OPT: ${{ inputs.opt || 'minimal' }}
+        run: |
+          python3 tools/run_fuzz.py \
+            --targets "${{ matrix.suite }}" \
+            --seconds "$FUZZ_SECONDS" \
+            --opt "$FUZZ_OPT" \
+            --artifacts-dir "build/fuzz/artifacts-${{ matrix.suite }}"
+      - name: Upload crash artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fuzz-crashes-${{ matrix.suite }}
+          if-no-files-found: ignore
+          path: build/fuzz/artifacts-${{ matrix.suite }}/
+
+  libfuzzer-dispatch:
+    if: github.event_name == 'workflow_dispatch' && inputs.targets != ''
+    timeout-minutes: 60
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/setup-odin
         with:
           need-sanitizers: "true"
-      - name: Run libFuzzer + ASan targets
+      - name: Restore fuzz object cache (dispatch)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: build/fuzz/*-sancov/objs-*
+          key: fuzz-v3-${{ runner.os }}-dispatch-${{ inputs.opt || 'minimal' }}-${{ hashFiles('tools/run_fuzz.py', 'test/fuzz/driver.c', 'test/fuzz/fuzz_capi_hostile.c', 'src/capi/stury.h', 'test/fuzz/harness/**/*.odin', 'src/**/*.odin') }}
+          restore-keys: |
+            fuzz-v3-${{ runner.os }}-dispatch-${{ inputs.opt || 'minimal' }}-
+      - name: Run coverage-guided libFuzzer + ASan (targeted)
         env:
-          FUZZ_TARGETS: ${{ inputs.targets || 'parse,edit,query_schema,xpath,sql,css' }}
+          FUZZ_TARGETS: ${{ inputs.targets }}
           FUZZ_SECONDS: ${{ inputs.seconds_per_target || '60' }}
+          FUZZ_OPT: ${{ inputs.opt || 'minimal' }}
         run: |
           python3 tools/run_fuzz.py \
             --targets "$FUZZ_TARGETS" \
             --seconds "$FUZZ_SECONDS" \
-            --artifacts-dir build/fuzz/artifacts
+            --opt "$FUZZ_OPT" \
+            --artifacts-dir "build/fuzz/artifacts-dispatch"
       - name: Upload crash artifacts on failure
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: fuzz-crashes
+          name: fuzz-crashes-dispatch
           if-no-files-found: ignore
-          path: build/fuzz/artifacts/
+          path: build/fuzz/artifacts-dispatch/
+
+  tsan-parallel-replay:
+    if: github.event_name != 'workflow_dispatch' || inputs.targets == '' || contains(inputs.targets, 'parallel') || contains(inputs.targets, 'runtime') || contains(inputs.targets, 'all')
+    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: ./.github/actions/setup-odin
+        with:
+          need-sanitizers: "true"
+      - name: Replay parallel target under ThreadSanitizer
+        run: |
+          python3 tools/run_fuzz.py \
+            --targets parallel \
+            --sanitize thread \
+            --replay

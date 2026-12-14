@@ -445,3 +445,41 @@ rewriter_script_escaped_comment_chunk_boundaries :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+rewriter_ampersand_in_preceding_tag_chunk_invariance :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Regression: `rw_trim_tail_ref` must not scan back across a completed tag (`>`) into
+	// an `&` inside a tag name or attribute value, and end tags with quoted attributes containing
+	// `>` must use HTML5 attribute scanning rather than stopping at the first `>`.
+	cases := [?]struct {
+		src:  string,
+		want: string,
+	}{
+		{`<!d><scrip&t>!doctype>`, `<!d><scrip&t>!doctype>`},
+		{`<a href="x&y">hello`, `<a href="x&y">hello`},
+		{`<title data-x="a&b">plain text`, `<title data-x="a&b">plain text`},
+		{`<div>hi</ido a='>tail`, `<div>hi`},
+		{`<div>hi</div a=">">after`, `<div>hi</div a=">">after`},
+		{`<title>hi</title a=">">after`, `<title>hi</title a=">">after`},
+		{`<script>var x=1;</script a=">">after`, `<script>var x=1;</script a=">">after`},
+		{`<style>a{color:red}</style a='>'>after`, `<style>a{color:red}</style a='>'>after`},
+	}
+	for c in cases {
+		bytes := transmute([]u8)c.src
+		for step in ([]int{len(bytes), 1, 2, 3, 4, 7}) {
+			out := strings.builder_make()
+			defer strings.builder_destroy(&out)
+			rw, err := html.rewriter_new(rw_buf_sink, &out)
+			testing.expect_value(t, err.kind, html.Rewriter_Error_Kind.None)
+			defer html.rewriter_free(rw)
+			for i := 0; i < len(bytes); i += step {
+				hi := min(i + step, len(bytes))
+				testing.expect_value(t, html.rewriter_write(rw, bytes[i:hi]).kind, html.Rewriter_Error_Kind.None)
+			}
+			testing.expect_value(t, html.rewriter_end(rw).kind, html.Rewriter_Error_Kind.None)
+			testing.expectf(t, strings.to_string(out) == c.want, "src=%q step=%d: got %q want %q", c.src, step, strings.to_string(out), c.want)
+		}
+	}
+}

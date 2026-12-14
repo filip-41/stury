@@ -665,4 +665,34 @@ parallel_dsv_scan_fault_width_scratch_and_comments :: proc(t: ^testing.T) {
 		}
 		testing.expectf(t, total_s == 1600 && total_p == 1600 && rs.err == nil && rp.err == nil, "total s=%d p=%d err s=%v p=%v", total_s, total_p, rs.err, rp.err)
 	}
+
+	// Regression: invalid UTF-8 before a bare/unclosed quote on the same CSV row must still mark
+	// the parallel chunk astray so 4T `records_validate` agrees with 1T.
+	{
+		sb := strings.builder_make()
+		defer strings.builder_destroy(&sb)
+		row := "a,b\xd3\x9c-~\x021l\n\xd4\xcd\xa3,\"}\x00\x03{\"id\":i,\"}\n"
+		for strings.builder_len(sb) < max(tape.PARALLEL_RECORDS_FROM, tape.PARALLEL_FROM) + 512 {
+			strings.write_string(&sb, row)
+		}
+		src := transmute([]u8)strings.to_string(sb)
+		rs := dsv.records_open(src, .Lines, .Csv)
+		rp := dsv.records_open(src, .Lines, .Csv, {runner = &pool.runner})
+		defer tape.destroy_records(&rs)
+		defer tape.destroy_records(&rp)
+
+		b1, b4: [64]tape.Record
+		f1, f4 := 0, 0
+		for {
+			n := dsv.records_validate(&rs, b1[:])
+			f1 += n
+			if n < len(b1) { break }
+		}
+		for {
+			n := dsv.records_validate(&rp, b4[:])
+			f4 += n
+			if n < len(b4) { break }
+		}
+		testing.expectf(t, rs.index == rp.index && f1 == f4, "1T(count=%d,faults=%d) != 4T(count=%d,faults=%d)", rs.index, f1, rp.index, f4)
+	}
 }

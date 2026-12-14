@@ -76,9 +76,11 @@ validate_input_families :: proc(o: ^Options, flag: string, fams: bit_set[engine.
 		if o.files_from != "" || o.config_file != "" || (skip_globs && len(o.globs) > 0) {
 			return ""
 		}
-		for p in o.files {
-			if p != "-" && os.is_dir(p) {
-				return ""
+		if !o.skip_fs {
+			for p in o.files {
+				if p != "-" && os.is_dir(p) {
+					return ""
+				}
 			}
 		}
 	}
@@ -928,7 +930,7 @@ has_path_sep :: proc "contextless" (s: string) -> bool {
 }
 
 @(private)
-parse_with_spec :: proc(raw: string, a: runtime.Allocator) -> (ws: With_Spec, err: string) {
+parse_with_spec :: proc(raw: string, a: runtime.Allocator, skip_fs := false) -> (ws: With_Spec, err: string) {
 	eq := strings.index_byte(raw, '=')
 	if eq <= 0 || eq + 1 >= len(raw) {
 		return {}, fmt.aprintf("invalid --with %q (expected NAME=[FORMAT:]PATH)", raw, allocator = a)
@@ -946,7 +948,7 @@ parse_with_spec :: proc(raw: string, a: runtime.Allocator) -> (ws: With_Spec, er
 	colon1 := strings.index_byte(colon_search, ':')
 	is_win_drive := colon1 == 1 && len(rhs) >= 2 && ((rhs[0] >= 'a' && rhs[0] <= 'z') || (rhs[0] >= 'A' && rhs[0] <= 'Z'))
 	if colon1 == 0 {
-		if os.exists(rhs) { return {name = name, path = rhs}, "" }
+		if !skip_fs && os.exists(rhs) { return {name = name, path = rhs}, "" }
 		return {}, fmt.aprintf("invalid --with %q: empty format prefix", raw, allocator = a)
 	}
 	if colon1 > 0 && !is_win_drive && !has_path_sep(rhs[:colon1]) {
@@ -963,13 +965,13 @@ parse_with_spec :: proc(raw: string, a: runtime.Allocator) -> (ws: With_Spec, er
 		}
 		fmt1, p1 := rhs[:colon1], rhs[colon1 + 1:]
 		if p1 == "" {
-			if os.exists(rhs) { return {name = name, path = rhs}, "" }
+			if !skip_fs && os.exists(rhs) { return {name = name, path = rhs}, "" }
 			return {}, fmt.aprintf("invalid --with %q: missing file path", raw, allocator = a)
 		}
 		if sp1, fr1, ok1 := parse_format(fmt1); ok1 {
 			return {name = name, path = p1, has_fmt = true, spec = sp1, framing = fr1}, ""
 		}
-		if os.exists(rhs) { return {name = name, path = rhs}, "" }
+		if !skip_fs && os.exists(rhs) { return {name = name, path = rhs}, "" }
 		return {}, fmt.aprintf("invalid --with %q: unknown format %q", raw, fmt1, allocator = a)
 	}
 	return {name = name, path = rhs}, ""

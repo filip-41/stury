@@ -90,7 +90,28 @@ project_config_load_path :: proc(
 		return false
 	}
 	defer delete(raw, alloc)
+	return project_config_load_bytes_into(cfg, raw, config_path, explicit, stderr_w, alloc)
+}
 
+// Parses and validates a `stury.toml` configuration directly from in-memory bytes without probing disk.
+check_config_bytes :: proc(raw: []u8, config_path: string, stderr_w: io.Writer, alloc := context.allocator) -> bool {
+	cfg: Project_Config
+	ok := project_config_load_bytes_into(&cfg, raw, config_path, true, stderr_w, alloc, skip_fs = true)
+	project_config_destroy(&cfg)
+	return ok
+}
+
+@(private = "file")
+project_config_load_bytes_into :: proc(
+	cfg: ^Project_Config,
+	raw: []u8,
+	config_path: string,
+	explicit: bool,
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+	skip_fs := false,
+) -> (ok: bool) {
+	cfg^ = {alloc = alloc}
 	toml_spec := engine.spec_of_id(.Toml_1_1)
 	doc, berr := engine.build(raw, toml_spec, {dups = .Refuse, budget = CONFIG_BUDGET}, alloc)
 	if berr != nil {
@@ -147,14 +168,20 @@ project_config_load_path :: proc(
 		return false
 	}
 
-	abs_path, aperr := ci_resolve_abs_clean(config_path, aa)
+	resolve_path :: proc(path: string, skip_fs: bool, a: runtime.Allocator) -> (string, runtime.Allocator_Error) {
+		if skip_fs {
+			return filepath.clean(path, a)
+		}
+		return ci_resolve_abs_clean(path, a)
+	}
+	abs_path, aperr := resolve_path(config_path, skip_fs, aa)
 	if aperr != nil {
 		if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
 		return false
 	}
 	raw_dir := filepath.dir(abs_path)
 	if raw_dir == "" { raw_dir = "." }
-	root_dir, rderr := ci_resolve_abs_clean(raw_dir, aa)
+	root_dir, rderr := resolve_path(raw_dir, skip_fs, aa)
 	if rderr != nil {
 		if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
 		return false
@@ -168,6 +195,7 @@ project_config_load_path :: proc(
 		stderr_w = stderr_w,
 		aa       = aa,
 		alloc    = alloc,
+		skip_fs  = skip_fs,
 	}
 
 	cfg.loaded = true
@@ -232,7 +260,7 @@ load_config_defaults :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File),
 				delete(ptr, lc.alloc)
 				return false
 			}
-			res_ld, rlerr := resolve_config_rel_path(lc.root_dir, raw_ld, lc.aa)
+			res_ld, rlerr := resolve_config_rel_path(lc.root_dir, raw_ld, lc.aa, lc.skip_fs)
 			if rlerr != nil {
 				if lc.stderr_w.procedure != nil { fmt.wprintln(lc.stderr_w, "stury: error: out of memory") }
 				return false
@@ -285,12 +313,12 @@ load_config_check :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), cf
 			print_config_error_field(lc, "/check", "baseline", "baseline must be a local file path, not a URI")
 			return false
 		}
-		res_bl, blerr := resolve_config_rel_path(lc.root_dir, ck.baseline, lc.aa)
+		res_bl, blerr := resolve_config_rel_path(lc.root_dir, ck.baseline, lc.aa, lc.skip_fs)
 		if blerr != nil {
 			if lc.stderr_w.procedure != nil { fmt.wprintln(lc.stderr_w, "stury: error: out of memory") }
 			return false
 		}
-		if os.is_dir(res_bl) {
+		if !lc.skip_fs && os.is_dir(res_bl) {
 			msg := fmt.aprintf("baseline %q resolves to a directory (%s)", ck.baseline, res_bl, allocator = lc.alloc)
 			print_config_error_field(lc, "/check", "baseline", msg)
 			delete(msg, lc.alloc)

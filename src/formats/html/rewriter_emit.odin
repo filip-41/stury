@@ -85,7 +85,8 @@ rw_is_ascii_alpha :: #force_inline proc "contextless" (c: u8) -> bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
-// Checks whether `buf[lt:]` starts with `</tag` followed by a tag delimiter and `>`.
+// Checks whether `buf[lt:]` starts with `</tag` followed by a tag delimiter and closing `>`
+// (honoring HTML5 quoted attribute states via `rw_scan_tag_end`).
 @(private = "file")
 rw_match_close_tag :: proc "contextless" (buf: []u8, lt: int, tag: string) -> (after_gt: int, st: Rw_Close_State) {
 	after_name := lt + 2 + len(tag)
@@ -93,10 +94,9 @@ rw_match_close_tag :: proc "contextless" (buf: []u8, lt: int, tag: string) -> (a
 	if !rw_ascii_eq_ci(string(buf[lt + 2 : after_name]), tag) || !rw_is_tag_delim(buf[after_name]) {
 		return 0, .No_Match
 	}
-	for j := after_name; j < len(buf); j += 1 {
-		if buf[j] == '>' { return j + 1, .Matched }
-	}
-	return 0, .Incomplete
+	_, gt := rw_scan_tag_end(buf, lt + 2)
+	if gt < 0 { return 0, .Incomplete }
+	return gt, .Matched
 }
 
 @(private = "file")
@@ -118,7 +118,7 @@ rw_safe_boundary :: proc "contextless" (buf: []u8, content: Content, raw_tag: st
 	}
 	if content == .Plaintext {
 		// In plaintext mode everything is text; hold back only a trailing truncated UTF-8 sequence.
-		return rw_trim_tail_utf8(buf, n)
+		return rw_trim_tail_utf8(buf, 0, n)
 	}
 
 	// Scan forward from the active tokenizer mode so transitions out of rawtext/RCDATA/script,
@@ -130,14 +130,14 @@ rw_safe_boundary :: proc "contextless" (buf: []u8, content: Content, raw_tag: st
 	cur_raw_tag := raw_tag
 	for p < n {
 		if in_raw == .Plaintext {
-			return rw_trim_tail_utf8(buf, n)
+			return rw_trim_tail_utf8(buf, p, n)
 		}
 		if in_raw == .Script_Data {
 			lt := -1
 			for i := p; i < n; i += 1 {
 				if buf[i] == '<' { lt = i; break }
 			}
-			if lt < 0 { return rw_trim_tail_utf8(buf, n) }
+			if lt < 0 { return rw_trim_tail_utf8(buf, p, n) }
 			if lt + 1 >= n { return lt }
 			if buf[lt + 1] == '/' {
 				after_gt, st := rw_match_close_tag(buf, lt, cur_raw_tag)
@@ -214,8 +214,8 @@ rw_safe_boundary :: proc "contextless" (buf: []u8, content: Content, raw_tag: st
 			if lt < 0 {
 				cut := n
 				if cut > p && buf[cut - 1] == '<' { cut -= 1 }
-				if in_raw == .Rcdata { cut = rw_trim_tail_ref(buf, cut) }
-				return rw_trim_tail_utf8(buf, cut)
+				if in_raw == .Rcdata { cut = rw_trim_tail_ref(buf, p, cut) }
+				return rw_trim_tail_utf8(buf, p, cut)
 			}
 			after_gt, st := rw_match_close_tag(buf, lt, cur_raw_tag)
 			if st == .Incomplete { return lt }
@@ -233,8 +233,8 @@ rw_safe_boundary :: proc "contextless" (buf: []u8, content: Content, raw_tag: st
 			}
 		}
 		if lt < 0 {
-			cut := rw_trim_tail_ref(buf, n)
-			return rw_trim_tail_utf8(buf, cut)
+			cut := rw_trim_tail_ref(buf, p, n)
+			return rw_trim_tail_utf8(buf, p, cut)
 		}
 		if lt > p {
 			safe = lt
@@ -296,86 +296,29 @@ rw_safe_boundary :: proc "contextless" (buf: []u8, content: Content, raw_tag: st
 			continue
 		}
 		if next_c == '/' {
+			if lt + 2 >= n {
+				return safe
+			}
 			gt := -1
-			for j := lt + 2; j < n; j += 1 {
-				if buf[j] == '>' { gt = j + 1; break }
+			if rw_is_ascii_alpha(buf[lt + 2]) {
+				_, gt = rw_scan_tag_end(buf, lt + 2)
+			} else {
+				for j := lt + 2; j < n; j += 1 {
+					if buf[j] == '>' { gt = j + 1; break }
+				}
 			}
 			if gt < 0 { return safe }
 			p = gt
 			safe = p
 			continue
 		}
-		if !((next_c >= 'a' && next_c <= 'z') || (next_c >= 'A' && next_c <= 'Z')) {
+		if !rw_is_ascii_alpha(next_c) {
 			// Literal `<` in text (not a tag).
 			p = lt + 1
 			safe = p
 			continue
 		}
-		// Start tag: read name and attributes using HTML5 attribute states so unquoted values with `="` stay unquoted.
-		name_start := lt + 1
-		q := name_start
-		for q < n && !((buf[q] == ' ' || buf[q] == '\t' || buf[q] == '\n' || buf[q] == '\r' || buf[q] == '\f' || buf[q] == '/' || buf[q] == '>')) {
-			q += 1
-		}
-		tname := string(buf[name_start:q])
-		Attr_Scan :: enum u8 { Before_Name, In_Name, After_Name, Before_Val, Unquoted, Quoted }
-		st := Attr_Scan.Before_Name
-		quote := u8(0)
-		gt := -1
-		for j := q; j < n; j += 1 {
-			c := buf[j]
-			ws := c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f'
-			switch st {
-			case .Before_Name:
-				if c == '>' {
-					gt = j + 1
-				} else if !ws && c != '/' {
-					st = .In_Name
-				}
-			case .In_Name:
-				if c == '>' {
-					gt = j + 1
-				} else if c == '=' {
-					st = .Before_Val
-				} else if ws {
-					st = .After_Name
-				} else if c == '/' {
-					st = .Before_Name
-				}
-			case .After_Name:
-				if c == '>' {
-					gt = j + 1
-				} else if c == '=' {
-					st = .Before_Val
-				} else if c == '/' {
-					st = .Before_Name
-				} else if !ws {
-					st = .In_Name
-				}
-			case .Before_Val:
-				if c == '>' {
-					gt = j + 1
-				} else if c == '"' || c == '\'' {
-					quote = c
-					st = .Quoted
-				} else if !ws {
-					st = .Unquoted
-				}
-			case .Unquoted:
-				if c == '>' {
-					gt = j + 1
-				} else if ws {
-					st = .Before_Name
-				}
-			case .Quoted:
-				if c == quote {
-					st = .Before_Name
-				}
-			}
-			if gt >= 0 {
-				break
-			}
-		}
+		tname, gt := rw_scan_tag_end(buf, lt + 1)
 		if gt < 0 {
 			return safe
 		}
@@ -390,10 +333,81 @@ rw_safe_boundary :: proc "contextless" (buf: []u8, content: Content, raw_tag: st
 	return safe
 }
 
+// Scans an HTML5 start or end tag from `name_start` through its closing `>`, respecting quoted
+// and unquoted attribute value states so `>` inside a quoted attribute never splits the tag.
 @(private = "file")
-rw_trim_tail_utf8 :: proc "contextless" (buf: []u8, cut: int) -> int {
-	if cut <= 0 { return 0 }
-	lo := max(0, cut - 3)
+rw_scan_tag_end :: proc "contextless" (buf: []u8, name_start: int) -> (tname: string, gt: int) {
+	n := len(buf)
+	q := name_start
+	for q < n && !rw_is_tag_delim(buf[q]) {
+		q += 1
+	}
+	tname = string(buf[name_start:q])
+	Attr_Scan :: enum u8 { Before_Name, In_Name, After_Name, Before_Val, Unquoted, Quoted }
+	st := Attr_Scan.Before_Name
+	quote := u8(0)
+	gt = -1
+	for j := q; j < n; j += 1 {
+		c := buf[j]
+		ws := c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f'
+		switch st {
+		case .Before_Name:
+			if c == '>' {
+				gt = j + 1
+			} else if !ws && c != '/' {
+				st = .In_Name
+			}
+		case .In_Name:
+			if c == '>' {
+				gt = j + 1
+			} else if c == '=' {
+				st = .Before_Val
+			} else if ws {
+				st = .After_Name
+			} else if c == '/' {
+				st = .Before_Name
+			}
+		case .After_Name:
+			if c == '>' {
+				gt = j + 1
+			} else if c == '=' {
+				st = .Before_Val
+			} else if c == '/' {
+				st = .Before_Name
+			} else if !ws {
+				st = .In_Name
+			}
+		case .Before_Val:
+			if c == '>' {
+				gt = j + 1
+			} else if c == '"' || c == '\'' {
+				quote = c
+				st = .Quoted
+			} else if !ws {
+				st = .Unquoted
+			}
+		case .Unquoted:
+			if c == '>' {
+				gt = j + 1
+			} else if ws {
+				st = .Before_Name
+			}
+		case .Quoted:
+			if c == quote {
+				st = .Before_Name
+			}
+		}
+		if gt >= 0 {
+			break
+		}
+	}
+	return tname, gt
+}
+
+@(private = "file")
+rw_trim_tail_utf8 :: proc "contextless" (buf: []u8, floor, cut: int) -> int {
+	if cut <= floor { return floor }
+	lo := max(floor, cut - 3)
 	for i := cut - 1; i >= lo; i -= 1 {
 		b := buf[i]
 		if b < 0x80 { return cut }
@@ -411,11 +425,11 @@ rw_trim_tail_utf8 :: proc "contextless" (buf: []u8, cut: int) -> int {
 }
 
 @(private = "file")
-rw_trim_tail_ref :: proc "contextless" (buf: []u8, cut: int) -> int {
-	if cut <= 0 { return 0 }
-	lo := max(0, cut - 36)
+rw_trim_tail_ref :: proc "contextless" (buf: []u8, floor, cut: int) -> int {
+	if cut <= floor { return floor }
+	lo := max(floor, cut - 36)
 	for i := cut - 1; i >= lo; i -= 1 {
-		if buf[i] == ';' || buf[i] == '<' || buf[i] == ' ' || buf[i] == '\n' || buf[i] == '\t' {
+		if buf[i] == ';' || buf[i] == '<' || buf[i] == '>' || buf[i] == ' ' || buf[i] == '\n' || buf[i] == '\t' {
 			return cut
 		}
 		if buf[i] == '&' {

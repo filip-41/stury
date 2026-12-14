@@ -373,7 +373,7 @@ piece_walk :: proc "contextless" (w: ^Walk($S, $H, $LAX, $C), pw: ^Piece_Walk, p
 		regs := w.regs^
 		return enter(p, end, indent_start(w), w, regs.a, regs.b, regs.c, GAP_START, on)
 	}
-	when ODIN_DEBUG || ODIN_SANITIZER_FLAGS != {} {
+	when ODIN_DEBUG || kernel.SANITIZED {
 		if (piece_cut_keep(s.cut) if s.cut.on != 0 else piece_keep_from(s, S)) < pw.from {
 			runtime.panic_contextless("json: a read of a text in pieces resumes before its window")
 		}
@@ -476,7 +476,7 @@ enter_state :: #force_inline proc "contextless" ($P: u8, p, end: [^]u8, d: u64, 
 		else when P == PLACE_AFTER_WS { return st_after_ws(p, end, d, ind, w, s0, s1, s2, m, on, STATE_TIER) }
 		else { return st_after(p, end, d, ind, w, s0, s1, s2, m, on, STATE_TIER) }
 	}
-	when .Address in ODIN_SANITIZER_FLAGS {
+	when kernel.ASAN {
 		thunk :: proc "preserve/none" (p, end: [^]u8, d: u64, ind: Indent_Arg, w: rawptr, s0, s1, s2, m: u64) -> hook.Walk_Result {
 			return dispatch(p, end, d, ind, (^Walk(S, H, LAX, C))(w), s0, s1, s2, m)
 		}

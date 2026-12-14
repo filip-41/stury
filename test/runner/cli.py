@@ -342,6 +342,19 @@ def _check_jobs(
         for tgt in cross_targets:
             add_check("src/cli", tgt, entry_point=True)
 
+    # Host-only check for fuzz harnesses (keeps `make check` fast without 5x cross-checks).
+    for p in _match_pkgs(pkgs.fuzz, pkg_filter):
+        fuzz_col = f"-collection:fuzz={REPO_ROOT / 'test' / 'fuzz'}"
+        label = f"check:{p}"
+        extra = f"check|{cid}|{p}|{host_target}|ep=False|{vet_sig}|fuzz"
+        key = hash_packages((p,), (HOST_ARCH,), extra, oses=(HOST_OS,))
+
+        def _fn(pkg: str = p, fcol: str = fuzz_col) -> tuple[bool, str]:
+            cmd = [odin, "check", str(REPO_ROOT / pkg), "-no-entry-point", fcol, *LINT_FLAGS, CHECK_THREADS]
+            return _run_cmd(cmd)
+
+        jobs.append(Job(label, key, _fn))
+
     return jobs
 
 
