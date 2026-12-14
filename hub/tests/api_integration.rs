@@ -4189,3 +4189,292 @@ async fn canonical_keys_and_stricter_symlink_access_and_watcher_moved_dir() {
         "watcher did not index file inside moved-in directory 'imported_dir/nested/hello.json'"
     );
 }
+
+#[tokio::test]
+async fn round2_secondary_protection_ipv6_origin_symmetry_ndjson_format_and_rpc_batch_cap() {
+    // 1. Secondary-source protection when primary/<source_id> is created/deleted & via remove_prefix_entries_for_source
+    let primary_dir = TempDir::new().unwrap();
+    let secondary_parent = TempDir::new().unwrap();
+    let secondary_dir = secondary_parent.path().join("ledger_src");
+    fs::create_dir_all(&secondary_dir).unwrap();
+    fs::write(primary_dir.path().join("events.ndjson"), "{\"id\":1}\n{\"id\":2}\n").unwrap();
+    fs::write(primary_dir.path().join("logs.jsonl"), "{\"ok\":true}\n").unwrap();
+    fs::write(primary_dir.path().join("plain.json"), "{\"a\":1}\n").unwrap();
+    fs::write(secondary_dir.join("ledger.json"), "{\"total\":42}\n").unwrap();
+
+    let ws = Arc::new(Workspace::open(primary_dir.path(), false).unwrap());
+    ws.add_local_source(
+        &secondary_dir.display().to_string(),
+        Some("Ledger".into()),
+        Some("ledger".into()),
+        None,
+    )
+    .unwrap();
+    assert!(ws.index().get_entry("ledger/ledger.json").is_some());
+
+    // Source-scoped removal for "primary" cannot wipe mounted "ledger" source entries
+    assert!(!ws.index().remove_entry_for_source("primary", "ledger/ledger.json"));
+    assert!(
+        ws.index()
+            .remove_prefix_entries_for_source("primary", "ledger/")
+            .is_empty()
+    );
+    assert!(ws.index().get_entry("ledger/ledger.json").is_some());
+
+    // Creating & deleting primary/ledger on disk + syncing primary must never overwrite or wipe secondary "ledger"
+    let colliding = primary_dir.path().join("ledger");
+    fs::create_dir_all(&colliding).unwrap();
+    fs::write(colliding.join("ledger.json"), "{\"fake\":true}\n").unwrap();
+    ws.sync_source("primary").unwrap();
+    assert_eq!(
+        ws.index().get_entry("ledger/ledger.json").unwrap().source_id,
+        "ledger"
+    );
+    fs::remove_dir_all(&colliding).unwrap();
+    // Wait briefly so any real OS watcher event for primary/ledger deletion is processed
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    ws.sync_source("primary").unwrap();
+    assert_eq!(
+        ws.index().get_entry("ledger/ledger.json").unwrap().source_id,
+        "ledger",
+        "deleting primary/ledger must never wipe mounted secondary source 'ledger'"
+    );
+
+    // 2. NDJSON format consistency across stury_list_files(format="ndjson"), /api/v1/files, /api/v1/sources, and inspect
+    let addr_7420: SocketAddr = "127.0.0.1:7420".parse().unwrap();
+    let app = build_router(
+        AppState::new(Arc::clone(&ws), true, "127.0.0.1".into(), addr_7420).with_allowed_hosts(
+            vec![
+                "studio.internal".into(),
+                "2001:0db8:0000:0000::0001".into(),
+                "https-only.local:443".into(),
+                "http-only.local:80".into(),
+            ],
+        ),
+    );
+
+    let (st, files_resp) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/files")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let files_arr = files_resp["files"].as_array().unwrap();
+    let ndjson_file = files_arr
+        .iter()
+        .find(|f| f["path"] == "events.ndjson")
+        .unwrap();
+    assert_eq!(ndjson_file["format"], "ndjson");
+    let jsonl_file = files_arr
+        .iter()
+        .find(|f| f["path"] == "logs.jsonl")
+        .unwrap();
+    assert_eq!(jsonl_file["format"], "ndjson");
+
+    let (st, sources_resp) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/sources")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let primary_src = sources_resp["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "primary")
+        .unwrap();
+    let primary_formats: Vec<&str> = primary_src["formats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        primary_formats.contains(&"NDJSON"),
+        "expected /api/v1/sources formats to include NDJSON, got: {primary_formats:?}"
+    );
+
+    let (st, mcp_ndjson) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "stury_list_files",
+                        "arguments": { "format": "ndjson" }
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mcp_ndjson["result"]["isError"], false);
+    let listed: Value =
+        serde_json::from_str(mcp_ndjson["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let listed_paths: Vec<&str> = listed["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["path"].as_str())
+        .collect();
+    assert!(
+        listed_paths.contains(&"events.ndjson") && listed_paths.contains(&"logs.jsonl"),
+        "stury_list_files(format=\"ndjson\") must return .ndjson/.jsonl files: {listed_paths:?}"
+    );
+    assert!(
+        !listed_paths.contains(&"plain.json"),
+        "stury_list_files(format=\"ndjson\") must not include plain.json: {listed_paths:?}"
+    );
+
+    // 3. IPv6 RFC 5952 canonicalization and --allowed-hosts port 80/443 symmetry
+    for (host, origin, expected) in [
+        // Expanded IPv6 loopback canonicalizes to [::1]
+        ("[0:0:0:0:0:0:0:1]:7420", Some("http://[::1]:7420"), StatusCode::OK),
+        ("127.0.0.1:7420", Some("http://[0:0:0:0:0:0:0:1]:7420"), StatusCode::OK),
+        // Expanded IPv6 in --allowed-hosts ("2001:0db8:0000:0000::0001") matches canonical & expanded forms
+        ("[2001:db8::1]", Some("https://[2001:0db8:0:0::1]"), StatusCode::OK),
+        ("[2001:0db8::0001]:443", Some("https://[2001:db8::1]"), StatusCode::OK),
+        ("[2001:db8::1]:80", Some("http://[2001:0db8::1]"), StatusCode::OK),
+        ("[2001:db8::1]:7420", Some("http://[2001:0db8::1]:7420"), StatusCode::OK),
+        ("[2001:db8::1]:9999", None, StatusCode::FORBIDDEN),
+        // Unported extra allowed host allows None, 80, 443, and bound_port (7420), rejects 9999
+        ("studio.internal:80", Some("http://studio.internal"), StatusCode::OK),
+        ("studio.internal:443", Some("https://studio.internal"), StatusCode::OK),
+        ("studio.internal:443", Some("http://studio.internal"), StatusCode::FORBIDDEN),
+        ("studio.internal:80", Some("https://studio.internal"), StatusCode::FORBIDDEN),
+        ("studio.internal:9999", None, StatusCode::FORBIDDEN),
+        // Explicit :443 extra allowed host accepts portless Host + https Origin, rejects :80 & http Origin
+        ("https-only.local", Some("https://https-only.local"), StatusCode::OK),
+        ("https-only.local:443", Some("https://https-only.local"), StatusCode::OK),
+        ("https-only.local", Some("http://https-only.local"), StatusCode::FORBIDDEN),
+        ("https-only.local:80", None, StatusCode::FORBIDDEN),
+        // Explicit :80 extra allowed host accepts portless Host + http Origin, rejects :443 & https Origin
+        ("http-only.local", Some("http://http-only.local"), StatusCode::OK),
+        ("http-only.local:80", Some("http://http-only.local"), StatusCode::OK),
+        ("http-only.local", Some("https://http-only.local"), StatusCode::FORBIDDEN),
+        ("http-only.local:443", None, StatusCode::FORBIDDEN),
+    ] {
+        let mut req = Request::builder().uri("/api/v1/files").header("host", host);
+        if let Some(o) = origin {
+            req = req.header("origin", o);
+        }
+        let (st, _) = send_json(&app, req.body(Body::empty()).unwrap()).await;
+        assert_eq!(
+            st, expected,
+            "unexpected status for Host={host} Origin={origin:?}"
+        );
+    }
+
+    // 4. Cross-port 80 vs 443 Origin rejection on port-80 and port-443 bound servers
+    let app_p80 = build_router(AppState::new(
+        Arc::clone(&ws),
+        true,
+        "127.0.0.1".into(),
+        "127.0.0.1:80".parse().unwrap(),
+    ));
+    for (host, origin, expected) in [
+        ("localhost", "http://localhost", StatusCode::OK),
+        ("localhost", "https://localhost", StatusCode::FORBIDDEN),
+        ("localhost", "http://127.0.0.1", StatusCode::OK),
+        ("localhost", "https://127.0.0.1", StatusCode::FORBIDDEN),
+        ("[0:0::1]", "http://[::1]", StatusCode::OK),
+        ("[0:0::1]", "https://[::1]", StatusCode::FORBIDDEN),
+    ] {
+        let (st, _) = send_json(
+            &app_p80,
+            Request::builder()
+                .uri("/api/v1/files")
+                .header("host", host)
+                .header("origin", origin)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            st, expected,
+            "port-80 server unexpected status for Host={host} Origin={origin}"
+        );
+    }
+
+    let app_p443 = build_router(AppState::new(
+        Arc::clone(&ws),
+        true,
+        "127.0.0.1".into(),
+        "127.0.0.1:443".parse().unwrap(),
+    ));
+    for (host, origin, expected) in [
+        ("localhost", "https://localhost", StatusCode::OK),
+        ("localhost", "http://localhost", StatusCode::FORBIDDEN),
+        ("127.0.0.1", "https://localhost", StatusCode::OK),
+        ("127.0.0.1", "http://localhost", StatusCode::FORBIDDEN),
+    ] {
+        let (st, _) = send_json(
+            &app_p443,
+            Request::builder()
+                .uri("/api/v1/files")
+                .header("host", host)
+                .header("origin", origin)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            st, expected,
+            "port-443 server unexpected status for Host={host} Origin={origin}"
+        );
+    }
+
+    // 5. JSON-RPC batch cap: 64 items succeed, 65 items return -32600
+    let batch_64: Vec<Value> = (0..64)
+        .map(|i| json!({ "jsonrpc": "2.0", "id": i, "method": "ping" }))
+        .collect();
+    let (st, ok_batch) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(Value::Array(batch_64).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ok_batch.as_array().unwrap().len(), 64);
+
+    let batch_65: Vec<Value> = (0..65)
+        .map(|i| json!({ "jsonrpc": "2.0", "id": i, "method": "ping" }))
+        .collect();
+    let (st, err_batch) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(Value::Array(batch_65).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(err_batch["error"]["code"], -32600);
+    assert!(
+        err_batch["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("batch size exceeds maximum"),
+        "expected batch cap error message, got: {err_batch}"
+    );
+}

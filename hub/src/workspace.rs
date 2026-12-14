@@ -17,7 +17,7 @@ use crate::config::{
 };
 use crate::ffi;
 use crate::index::{
-    ActivityEntry, IndexStore, LocalIndexStore, MAX_SINGLE_CACHED_FILE_BYTES,
+    ActivityEntry, IndexStore, IndexedFile, LocalIndexStore, MAX_SINGLE_CACHED_FILE_BYTES,
     MAX_WARM_CACHE_BYTES, WarmFileCache, build_indexed_file, now_millis,
 };
 use crate::sources::{
@@ -117,10 +117,6 @@ struct CachedFileRead {
     bytes: Arc<[u8]>,
     fmt: u32,
     etag: String,
-    source_id: String,
-    canon_rel: String,
-    stamp: ObjectStamp,
-    mtime_ns: u128,
 }
 
 struct PendingCacheEntry {
@@ -248,7 +244,11 @@ impl Workspace {
         });
 
         let (work_tx, work_rx) = mpsc::channel::<WatcherTask>();
-        let watcher = match create_multi_watcher(Arc::clone(&watcher_shared), work_tx.clone()) {
+        let watcher = match create_multi_watcher(
+            Arc::clone(&watcher_shared),
+            Arc::clone(&sources),
+            work_tx.clone(),
+        ) {
             Ok(w) => Some(w),
             Err(e) => {
                 eprintln!("stury-hub: warning: filesystem watcher unavailable: {e}");
@@ -308,6 +308,10 @@ impl Workspace {
             .any(|s| s.id() == source_id)
     }
 
+    fn is_same_source_active(&self, src: &Arc<dyn Source>) -> bool {
+        is_same_source_in(&self.sources, src)
+    }
+
     fn mutate_config<R, F>(&self, f: F) -> Result<R, WorkspaceError>
     where
         F: FnOnce(&mut HubConfig) -> Result<R, WorkspaceError>,
@@ -338,7 +342,8 @@ impl Workspace {
         let mut removed = false;
         for entry in existing {
             if !active_ids.contains(&entry.source_id) {
-                self.index.remove_entry(&entry.path);
+                self.index
+                    .remove_entry_for_source(&entry.source_id, &entry.path);
                 removed = true;
             }
         }
@@ -568,7 +573,7 @@ impl Workspace {
         virtual_path: &str,
     ) -> Result<CachedFileRead, WorkspaceError> {
         let (src, rel, _norm_vpath) = self.resolve_source_and_rel(virtual_path)?;
-        let (canon_rel, stat_stamp, stat_mtime_ns) = src.stat_object(&rel)?;
+        let (canon_rel, stat_stamp, _stat_mtime_ns) = src.stat_object(&rel)?;
         let canon_vpath = Self::make_virtual_path(src.id(), &canon_rel);
 
         if let Some((dedup_key, c_bytes, c_fmt, c_etag)) =
@@ -579,37 +584,31 @@ impl Workspace {
                 bytes: c_bytes,
                 fmt: c_fmt,
                 etag: c_etag,
-                source_id: src.id().to_string(),
-                canon_rel,
-                stamp: stat_stamp,
-                mtime_ns: stat_mtime_ns,
             });
         }
 
         // Atomically open + stat fd + read bounded bytes so stamp always matches bytes.
-        let (read_canon_rel, bytes, stamp, mtime_ns) = src.read_object(&rel)?;
+        let (read_canon_rel, bytes, stamp, _mtime_ns) = src.read_object(&rel)?;
         let read_canon_vpath = Self::make_virtual_path(src.id(), &read_canon_rel);
         let dedup_key = src.canonical_dedup_key(&read_canon_rel);
         let etag = compute_etag(&bytes);
         let fmt = detect_format_for_file(&read_canon_vpath, &bytes);
         let arc_bytes: Arc<[u8]> = Arc::from(bytes);
-        self.cache.put(
-            read_canon_vpath,
-            dedup_key.clone(),
-            etag.clone(),
-            fmt,
-            stamp.clone(),
-            Arc::clone(&arc_bytes),
-        );
+        if self.is_same_source_active(&src) {
+            self.cache.put(
+                read_canon_vpath,
+                dedup_key.clone(),
+                etag.clone(),
+                fmt,
+                stamp,
+                Arc::clone(&arc_bytes),
+            );
+        }
         Ok(CachedFileRead {
             dedup_key,
             bytes: arc_bytes,
             fmt,
             etag,
-            source_id: src.id().to_string(),
-            canon_rel: read_canon_rel,
-            stamp,
-            mtime_ns,
         })
     }
 
@@ -652,24 +651,76 @@ impl Workspace {
         let canon_vpath = Self::make_virtual_path(src.id(), &canon_rel);
 
         let entry = if let Some(cached) = self.index.get_entry(&canon_vpath)
+            && cached.source_id == src.id()
             && cached.matches_stamp(&stat_stamp, stat_mtime_ns)
             && cached.inspect.is_some()
         {
             cached
         } else {
-            let r = self.read_file_cached_internal(&canon_vpath)?;
-            let read_canon_vpath = Self::make_virtual_path(&r.source_id, &r.canon_rel);
+            let (dedup_key, arc_bytes, fmt, etag, read_canon_rel, read_canon_vpath, stamp, mtime_ns) =
+                if let Some((c_dedup, c_bytes, c_fmt, c_etag)) =
+                    self.cache.get_if_fresh(&canon_vpath, &stat_stamp)
+                {
+                    (
+                        c_dedup,
+                        c_bytes,
+                        c_fmt,
+                        c_etag,
+                        canon_rel,
+                        canon_vpath,
+                        stat_stamp,
+                        stat_mtime_ns,
+                    )
+                } else {
+                    let (r_canon_rel, bytes, r_stamp, r_mtime_ns) = src.read_object(&rel)?;
+                    let r_canon_vpath = Self::make_virtual_path(src.id(), &r_canon_rel);
+                    let r_dedup = src.canonical_dedup_key(&r_canon_rel);
+                    let r_etag = compute_etag(&bytes);
+                    let r_fmt = detect_format_for_file(&r_canon_vpath, &bytes);
+                    let r_arc: Arc<[u8]> = Arc::from(bytes);
+                    (
+                        r_dedup,
+                        r_arc,
+                        r_fmt,
+                        r_etag,
+                        r_canon_rel,
+                        r_canon_vpath,
+                        r_stamp,
+                        r_mtime_ns,
+                    )
+                };
+
             let meta = SourceFileMeta {
-                source_id: r.source_id,
-                rel_path: r.canon_rel,
-                virtual_path: read_canon_vpath,
-                stamp: r.stamp,
-                mtime_ns: r.mtime_ns,
+                source_id: src.id().to_string(),
+                rel_path: read_canon_rel,
+                virtual_path: read_canon_vpath.clone(),
+                stamp: stamp.clone(),
+                mtime_ns,
             };
             self.inspect_runs.fetch_add(1, Ordering::Relaxed);
-            let built = build_indexed_file(&meta, &r.bytes, r.etag, r.fmt);
-            self.index.upsert_entry(built.clone());
-            let _ = self.index.flush();
+            let built = build_indexed_file(&meta, &arc_bytes, etag.clone(), fmt);
+            {
+                let _sync_guard = self.sync_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if self.is_same_source_active(&src) {
+                    let superseded = self.index.get_entry(&built.path).is_some_and(|existing| {
+                        existing.source_id == built.source_id
+                            && existing.stamp != built.stamp
+                            && existing.mtime_ns > built.mtime_ns
+                    });
+                    if !superseded {
+                        self.cache.put(
+                            read_canon_vpath,
+                            dedup_key,
+                            etag,
+                            fmt,
+                            stamp,
+                            arc_bytes,
+                        );
+                        self.index.upsert_entry(built.clone());
+                        let _ = self.index.flush();
+                    }
+                }
+            }
             built
         };
 
@@ -725,28 +776,34 @@ impl Workspace {
         let dedup_key = src.canonical_dedup_key(&outcome.canonical_rel);
         let arc_bytes: Arc<[u8]> = Arc::from(new_bytes.to_vec());
 
-        if norm_vpath != canon_vpath {
-            self.cache.invalidate(&norm_vpath);
-        }
-        self.cache.put(
-            canon_vpath.clone(),
-            dedup_key,
-            outcome.etag.clone(),
-            fmt,
-            outcome.stamp.clone(),
-            arc_bytes,
-        );
         let meta = SourceFileMeta {
             source_id: src.id().to_string(),
             rel_path: outcome.canonical_rel,
             virtual_path: canon_vpath.clone(),
-            stamp: outcome.stamp,
+            stamp: outcome.stamp.clone(),
             mtime_ns: outcome.mtime_ns,
         };
         self.inspect_runs.fetch_add(1, Ordering::Relaxed);
         let indexed = build_indexed_file(&meta, new_bytes, outcome.etag.clone(), fmt);
-        self.index.upsert_entry(indexed);
-        let _ = self.index.flush();
+
+        {
+            let _sync_guard = self.sync_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if self.is_same_source_active(&src) {
+                if norm_vpath != canon_vpath {
+                    self.cache.invalidate(&norm_vpath);
+                }
+                self.cache.put(
+                    canon_vpath.clone(),
+                    dedup_key,
+                    outcome.etag.clone(),
+                    fmt,
+                    outcome.stamp,
+                    arc_bytes,
+                );
+                self.index.upsert_entry(indexed);
+                let _ = self.index.flush();
+            }
+        }
 
         let _ = self.events_tx.send(HubEvent::Fs(FsEvent {
             kind: "modified".to_string(),
@@ -791,28 +848,34 @@ impl Workspace {
 
         let dedup_key = src.canonical_dedup_key(&outcome.canonical_rel);
         let arc_bytes: Arc<[u8]> = Arc::from(bytes.to_vec());
-        if norm_vpath != canon_vpath {
-            self.cache.invalidate(&norm_vpath);
-        }
-        self.cache.put(
-            canon_vpath.clone(),
-            dedup_key,
-            outcome.etag.clone(),
-            fmt,
-            outcome.stamp.clone(),
-            arc_bytes,
-        );
         let meta = SourceFileMeta {
             source_id: src.id().to_string(),
             rel_path: outcome.canonical_rel,
             virtual_path: canon_vpath.clone(),
-            stamp: outcome.stamp,
+            stamp: outcome.stamp.clone(),
             mtime_ns: outcome.mtime_ns,
         };
         self.inspect_runs.fetch_add(1, Ordering::Relaxed);
         let indexed = build_indexed_file(&meta, bytes, outcome.etag.clone(), fmt);
-        self.index.upsert_entry(indexed);
-        let _ = self.index.flush();
+
+        {
+            let _sync_guard = self.sync_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if self.is_same_source_active(&src) {
+                if norm_vpath != canon_vpath {
+                    self.cache.invalidate(&norm_vpath);
+                }
+                self.cache.put(
+                    canon_vpath.clone(),
+                    dedup_key,
+                    outcome.etag.clone(),
+                    fmt,
+                    outcome.stamp,
+                    arc_bytes,
+                );
+                self.index.upsert_entry(indexed);
+                let _ = self.index.flush();
+            }
+        }
 
         let _ = self.events_tx.send(HubEvent::Fs(FsEvent {
             kind: if outcome.created { "created" } else { "modified" }.to_string(),
@@ -911,24 +974,32 @@ impl Workspace {
         let mut to_cache_bytes: usize = 0;
 
         for meta in walked {
-            if !self.is_source_active(source_id) {
+            if !self.is_same_source_active(&src) {
                 return Err(WorkspaceError::NotFound(format!(
                     "source '{source_id}' not found"
                 )));
             }
-            live_paths.insert(meta.virtual_path.clone());
+            if is_shadowed_by_secondary_source(&self.sources, source_id, &meta.rel_path) {
+                continue;
+            }
             if let Some(existing) = self.index.get_entry(&meta.virtual_path)
+                && existing.source_id == source_id
                 && existing.matches_stamp(&meta.stamp, meta.mtime_ns)
                 && existing.inspect.is_some()
             {
-                // Unchanged — skip disk read and re-inspect!
+                // Unchanged — mark live and skip disk read / re-inspect!
+                live_paths.insert(meta.virtual_path);
                 continue;
             }
 
             let Ok((canon_rel, bytes, stamp, mtime_ns)) = src.read_object(&meta.rel_path) else {
                 continue;
             };
+            if is_shadowed_by_secondary_source(&self.sources, source_id, &canon_rel) {
+                continue;
+            }
             let canon_vpath = Self::make_virtual_path(&meta.source_id, &canon_rel);
+            live_paths.insert(canon_vpath.clone());
             let etag = compute_etag(&bytes);
             let fmt = detect_format_for_file(&canon_vpath, &bytes);
             let effective_meta = SourceFileMeta {
@@ -963,8 +1034,8 @@ impl Workspace {
         // Hold sync_lock only for the brief commit + stale-entry prune + flush.
         {
             let _sync_guard = self.sync_lock.lock().unwrap_or_else(|e| e.into_inner());
-            // Guard against resurrection if source was removed concurrently before committing.
-            if !self.is_source_active(source_id) {
+            // Guard against resurrection / ABA remount if source was removed or replaced before committing.
+            if !self.is_same_source_active(&src) {
                 return Err(WorkspaceError::NotFound(format!(
                     "source '{source_id}' not found"
                 )));
@@ -973,7 +1044,8 @@ impl Workspace {
             let mut superseded = HashSet::new();
             for indexed in to_upsert {
                 if let Some(existing) = self.index.get_entry(&indexed.path)
-                    && existing.mtime_ns > indexed.mtime_ns
+                    && existing.stamp != indexed.stamp
+                    && existing.mtime_ns >= indexed.mtime_ns
                 {
                     superseded.insert(indexed.path);
                     continue;
@@ -1002,8 +1074,9 @@ impl Workspace {
                 }
             });
             for (p, rel_p) in stale_candidates {
-                if src.stat_object(&rel_p).is_err() {
-                    self.index.remove_entry(&p);
+                if src.stat_object(&rel_p).is_err()
+                    && self.index.remove_entry_for_source(source_id, &p)
+                {
                     self.cache.invalidate(&p);
                 }
             }
@@ -1733,8 +1806,39 @@ impl Workspace {
     }
 }
 
+fn is_same_source_in(
+    sources: &Arc<RwLock<Vec<Arc<dyn Source>>>>,
+    src: &Arc<dyn Source>,
+) -> bool {
+    sources
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|s| Arc::ptr_eq(s, src))
+}
+
+fn is_shadowed_by_secondary_source(
+    sources: &Arc<RwLock<Vec<Arc<dyn Source>>>>,
+    source_id: &str,
+    rel_path: &str,
+) -> bool {
+    if source_id != "primary" {
+        return false;
+    }
+    let first_seg = rel_path.split('/').next().unwrap_or("");
+    if first_seg.is_empty() || first_seg == "primary" {
+        return false;
+    }
+    sources
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|s| s.id() == first_seg)
+}
+
 fn create_multi_watcher(
     shared: Arc<WatcherShared>,
+    sources: Arc<RwLock<Vec<Arc<dyn Source>>>>,
     work_tx: mpsc::Sender<WatcherTask>,
 ) -> notify::Result<RecommendedWatcher> {
     notify::recommended_watcher(move |res: notify::Result<Event>| {
@@ -1757,6 +1861,9 @@ fn create_multi_watcher(
                 if let Ok(rel) = p.strip_prefix(root) {
                     let rel_str = rel.to_string_lossy().replace('\\', "/");
                     if rel_str.is_empty() || rel_str.split('/').any(is_disallowed_segment) {
+                        continue;
+                    }
+                    if is_shadowed_by_secondary_source(&sources, src_id, &rel_str) {
                         continue;
                     }
                     let vpath = if src_id == "primary" {
@@ -1829,49 +1936,66 @@ fn walk_moved_in_dir(
     }
 }
 
+struct PreparedWatcherFile {
+    requested_vpath: Option<String>,
+    canon_vpath: String,
+    stamp: ObjectStamp,
+    pre_stamp: Option<ObjectStamp>,
+    indexed: Option<IndexedFile>,
+}
+
+struct PreparedSourceBatch {
+    src: Arc<dyn Source>,
+    source_id: String,
+    kind: String,
+    deleted_paths: Vec<(String, PathBuf)>,
+    remove_exact: Vec<String>,
+    remove_prefixes: Vec<String>,
+    files: Vec<PreparedWatcherFile>,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn index_watcher_file(
+fn prepare_watcher_file(
+    src: &Arc<dyn Source>,
     source_id: &str,
-    requested_vpath: Option<&str>,
+    requested_vpath: Option<String>,
     canon: &Path,
     canon_rel_str: String,
     index: &Arc<dyn IndexStore>,
-    cache: &Arc<WarmFileCache>,
     sources: &Arc<RwLock<Vec<Arc<dyn Source>>>>,
     inspect_runs: &Arc<AtomicU64>,
-) -> Option<String> {
-    let canon_vpath = if source_id == "primary" {
-        canon_rel_str.clone()
-    } else {
-        format!("{source_id}/{canon_rel_str}")
-    };
+) -> Option<PreparedWatcherFile> {
+    if !is_same_source_in(sources, src) {
+        return None;
+    }
+    let canon_vpath = Workspace::make_virtual_path(source_id, &canon_rel_str);
     let Ok(fmeta) = fs::metadata(canon) else {
         return None;
     };
     let (stamp, mtime_ns) = stamp_from_metadata(&fmeta);
 
-    // Only invalidate warm cache if ObjectStamp actually changed!
-    if let Some(req_vp) = requested_vpath {
-        cache.invalidate_if_stale(req_vp, &stamp);
-    }
-    cache.invalidate_if_stale(&canon_vpath, &stamp);
-
-    if let Some(existing) = index.get_entry(&canon_vpath)
+    let existing_before = index.get_entry(&canon_vpath);
+    if let Some(ref existing) = existing_before
+        && existing.source_id == source_id
         && existing.matches_stamp(&stamp, mtime_ns)
         && existing.inspect.is_some()
     {
-        return None;
+        return Some(PreparedWatcherFile {
+            requested_vpath,
+            canon_vpath,
+            stamp,
+            pre_stamp: Some(existing.stamp.clone()),
+            indexed: None,
+        });
     }
+    let pre_stamp = existing_before
+        .filter(|e| e.source_id == source_id)
+        .map(|e| e.stamp);
 
     let Ok((bytes, read_stamp, read_mtime_ns)) = read_bounded_with_stamp(canon) else {
         return None;
     };
-    let still_active = sources
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .any(|s| s.id() == source_id);
-    if !still_active {
+    if !is_same_source_in(sources, src) {
         return None;
     }
     let etag = compute_etag(&bytes);
@@ -1880,13 +2004,277 @@ fn index_watcher_file(
         source_id: source_id.to_string(),
         rel_path: canon_rel_str,
         virtual_path: canon_vpath.clone(),
-        stamp: read_stamp,
+        stamp: read_stamp.clone(),
         mtime_ns: read_mtime_ns,
     };
     inspect_runs.fetch_add(1, Ordering::Relaxed);
     let built = build_indexed_file(&meta, &bytes, etag, fmt);
-    index.upsert_entry(built);
-    Some(canon_vpath)
+    Some(PreparedWatcherFile {
+        requested_vpath,
+        canon_vpath,
+        stamp: read_stamp,
+        pre_stamp,
+        indexed: Some(built),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_watcher_batch(
+    pending: HashMap<String, (String, HashSet<String>)>,
+    index: &Arc<dyn IndexStore>,
+    cache: &Arc<WarmFileCache>,
+    sources: &Arc<RwLock<Vec<Arc<dyn Source>>>>,
+    inspect_runs: &Arc<AtomicU64>,
+    sync_lock: &Arc<Mutex<()>>,
+    shared: &Arc<WatcherShared>,
+) -> Vec<(String, Vec<String>)> {
+    // Phase 1 (OUTSIDE sync_lock): walk directories, read bounded bytes, and run FFI inspections.
+    let mut prepared_batches: Vec<PreparedSourceBatch> = Vec::new();
+
+    for (source_id, (kind, vpaths)) in pending {
+        let Some(src) = sources
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|s| s.id() == source_id)
+            .cloned()
+        else {
+            continue;
+        };
+        let Some(root) = src.root_path().map(Path::to_path_buf) else {
+            continue;
+        };
+        let is_watched = shared
+            .watched_roots
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|(id, p)| id == &source_id && p == &root);
+        if !is_watched {
+            continue;
+        }
+
+        let mut deleted_paths = Vec::new();
+        let mut remove_exact = Vec::new();
+        let mut remove_prefixes = Vec::new();
+        let mut files = Vec::new();
+        let mut aborted = false;
+
+        for vpath in vpaths {
+            if !is_same_source_in(sources, &src) {
+                aborted = true;
+                break;
+            }
+            let rel = if source_id == "primary" {
+                vpath.as_str()
+            } else {
+                let Some(stripped) = vpath.strip_prefix(&format!("{source_id}/")) else {
+                    continue;
+                };
+                stripped
+            };
+            if is_shadowed_by_secondary_source(sources, &source_id, rel) {
+                continue;
+            }
+
+            let abs_candidate = root.join(rel);
+            if !abs_candidate.exists() {
+                deleted_paths.push((vpath, abs_candidate));
+                continue;
+            }
+            let Ok(canon) = fs::canonicalize(&abs_candidate) else {
+                deleted_paths.push((vpath, abs_candidate));
+                continue;
+            };
+            let Ok(canon_rel) = canon.strip_prefix(&root) else {
+                continue;
+            };
+            if !path_segments_allowed(canon_rel) {
+                continue;
+            }
+            let canon_rel_str = canon_rel.to_string_lossy().replace('\\', "/");
+            if is_shadowed_by_secondary_source(sources, &source_id, &canon_rel_str) {
+                continue;
+            }
+            let canon_vpath = Workspace::make_virtual_path(&source_id, &canon_rel_str);
+
+            if canon.is_dir() {
+                // File -> directory replacement: remove any stale exact file entry for this source.
+                remove_exact.push(vpath.clone());
+                if canon_vpath != vpath {
+                    remove_exact.push(canon_vpath);
+                }
+
+                // Moved-in or newly created directory: walk bounded files inside it outside sync_lock.
+                let mut visited_dirs = HashSet::new();
+                visited_dirs.insert(canon.clone());
+                let mut discovered = Vec::new();
+                walk_moved_in_dir(&root, &canon, &mut visited_dirs, &mut discovered);
+                for (file_canon, file_rel_str) in discovered {
+                    if !is_same_source_in(sources, &src) {
+                        aborted = true;
+                        break;
+                    }
+                    if is_shadowed_by_secondary_source(sources, &source_id, &file_rel_str) {
+                        continue;
+                    }
+                    if let Some(prepared) = prepare_watcher_file(
+                        &src,
+                        &source_id,
+                        None,
+                        &file_canon,
+                        file_rel_str,
+                        index,
+                        sources,
+                        inspect_runs,
+                    ) {
+                        files.push(prepared);
+                    }
+                }
+                if aborted {
+                    break;
+                }
+                continue;
+            }
+            if !canon.is_file() {
+                continue;
+            }
+
+            // Directory -> file replacement: prune any stale child entries under `vpath/` for this source.
+            remove_prefixes.push(format!("{vpath}/"));
+            if canon_vpath != vpath {
+                remove_prefixes.push(format!("{canon_vpath}/"));
+            }
+
+            if let Some(prepared) = prepare_watcher_file(
+                &src,
+                &source_id,
+                Some(vpath),
+                &canon,
+                canon_rel_str,
+                index,
+                sources,
+                inspect_runs,
+            ) {
+                files.push(prepared);
+            }
+        }
+
+        if !aborted
+            && (!deleted_paths.is_empty()
+                || !remove_exact.is_empty()
+                || !remove_prefixes.is_empty()
+                || !files.is_empty())
+        {
+            prepared_batches.push(PreparedSourceBatch {
+                src,
+                source_id,
+                kind,
+                deleted_paths,
+                remove_exact,
+                remove_prefixes,
+                files,
+            });
+        }
+    }
+
+    // Phase 2 (INSIDE sync_lock): brief commit / prune / flush ONLY, checking Arc::ptr_eq.
+    let mut any_index_changed = false;
+    let mut events_to_emit: Vec<(String, Vec<String>)> = Vec::new();
+
+    if !prepared_batches.is_empty() {
+        let _sync_guard = sync_lock.lock().unwrap_or_else(|e| e.into_inner());
+        for batch in prepared_batches {
+            if !is_same_source_in(sources, &batch.src) {
+                continue;
+            }
+            let source_id = batch.source_id.as_str();
+            let mut changed_paths: HashSet<String> = HashSet::new();
+
+            for (vpath, abs_candidate) in batch.deleted_paths {
+                if abs_candidate.exists() {
+                    continue;
+                }
+                let mut removed_any = false;
+                if index.remove_entry_for_source(source_id, &vpath) {
+                    cache.invalidate(&vpath);
+                    any_index_changed = true;
+                    removed_any = true;
+                }
+                let prefix = format!("{vpath}/");
+                let removed_keys = index.remove_prefix_entries_for_source(source_id, &prefix);
+                if !removed_keys.is_empty() {
+                    for k in &removed_keys {
+                        cache.invalidate(k);
+                    }
+                    any_index_changed = true;
+                    removed_any = true;
+                }
+                if removed_any {
+                    changed_paths.insert(vpath);
+                }
+            }
+
+            for vpath in batch.remove_exact {
+                if index.remove_entry_for_source(source_id, &vpath) {
+                    cache.invalidate(&vpath);
+                    any_index_changed = true;
+                    changed_paths.insert(vpath);
+                }
+            }
+
+            for prefix in batch.remove_prefixes {
+                let removed_keys = index.remove_prefix_entries_for_source(source_id, &prefix);
+                if !removed_keys.is_empty() {
+                    for k in removed_keys {
+                        cache.invalidate(&k);
+                        changed_paths.insert(k);
+                    }
+                    any_index_changed = true;
+                }
+            }
+
+            for file in batch.files {
+                if let Some(indexed) = file.indexed {
+                    if let Some(existing) = index.get_entry(&indexed.path)
+                        && existing.stamp != indexed.stamp
+                        && (existing.mtime_ns > indexed.mtime_ns
+                            || (existing.mtime_ns == indexed.mtime_ns
+                                && file.pre_stamp.as_ref() != Some(&existing.stamp)))
+                    {
+                        continue;
+                    }
+                    if let Some(ref req_vp) = file.requested_vpath
+                        && req_vp != &file.canon_vpath
+                    {
+                        cache.invalidate_if_stale(req_vp, &file.stamp);
+                    }
+                    cache.invalidate_if_stale(&file.canon_vpath, &file.stamp);
+                    index.upsert_entry(indexed);
+                    any_index_changed = true;
+                    changed_paths.insert(file.canon_vpath);
+                } else {
+                    if let Some(ref req_vp) = file.requested_vpath {
+                        cache.invalidate_if_stale(req_vp, &file.stamp);
+                    }
+                    cache.invalidate_if_stale(&file.canon_vpath, &file.stamp);
+                }
+            }
+
+            if !changed_paths.is_empty() {
+                let mut paths: Vec<String> = changed_paths.into_iter().collect();
+                paths.sort();
+                events_to_emit.push((batch.kind, paths));
+            }
+        }
+
+        // Flush index at most ONCE per coalesced batch.
+        if any_index_changed {
+            let _ = index.flush();
+        }
+    }
+
+    events_to_emit
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1939,124 +2327,15 @@ fn spawn_watcher_worker(
                     continue;
                 }
 
-                let mut any_index_changed = false;
-                let mut events_to_emit: Vec<(String, Vec<String>)> = Vec::new();
-
-                {
-                    let _sync_guard = sync_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    for (source_id, (kind, vpaths)) in pending {
-                        let is_active = sources
-                            .read()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .iter()
-                            .any(|s| s.id() == source_id);
-                        if !is_active {
-                            continue;
-                        }
-                        let root_opt = {
-                            let roots =
-                                shared.watched_roots.read().unwrap_or_else(|e| e.into_inner());
-                            roots
-                                .iter()
-                                .find(|(id, _)| id == &source_id)
-                                .map(|(_, p)| p.clone())
-                        };
-                        let Some(root) = root_opt else {
-                            continue;
-                        };
-
-                        let mut changed_paths: HashSet<String> = HashSet::new();
-                        for vpath in vpaths {
-                            let rel = if source_id == "primary" {
-                                vpath.as_str()
-                            } else {
-                                vpath
-                                    .strip_prefix(&format!("{source_id}/"))
-                                    .unwrap_or(vpath.as_str())
-                            };
-                            let abs_candidate = root.join(rel);
-                            if !abs_candidate.exists() {
-                                cache.invalidate(&vpath);
-                                let prefix = format!("{vpath}/");
-                                cache.invalidate_prefix(&prefix);
-                                let mut removed_any = false;
-                                if index.remove_entry(&vpath) {
-                                    any_index_changed = true;
-                                    removed_any = true;
-                                }
-                                if index.remove_prefix_entries(&prefix) > 0 {
-                                    any_index_changed = true;
-                                    removed_any = true;
-                                }
-                                if removed_any {
-                                    changed_paths.insert(vpath);
-                                }
-                                continue;
-                            }
-                            let Ok(canon) = fs::canonicalize(&abs_candidate) else {
-                                cache.invalidate(&vpath);
-                                continue;
-                            };
-                            let Ok(canon_rel) = canon.strip_prefix(&root) else {
-                                continue;
-                            };
-                            if !path_segments_allowed(canon_rel) {
-                                continue;
-                            }
-                            if canon.is_dir() {
-                                // Moved-in or newly created directory: walk bounded files inside it.
-                                let mut visited_dirs = HashSet::new();
-                                visited_dirs.insert(canon.clone());
-                                let mut discovered = Vec::new();
-                                walk_moved_in_dir(&root, &canon, &mut visited_dirs, &mut discovered);
-                                for (file_canon, file_rel_str) in discovered {
-                                    if let Some(updated_vp) = index_watcher_file(
-                                        &source_id,
-                                        None,
-                                        &file_canon,
-                                        file_rel_str,
-                                        &index,
-                                        &cache,
-                                        &sources,
-                                        &inspect_runs,
-                                    ) {
-                                        any_index_changed = true;
-                                        changed_paths.insert(updated_vp);
-                                    }
-                                }
-                                continue;
-                            }
-                            if !canon.is_file() {
-                                continue;
-                            }
-                            let canon_rel_str = canon_rel.to_string_lossy().replace('\\', "/");
-                            if let Some(updated_vp) = index_watcher_file(
-                                &source_id,
-                                Some(&vpath),
-                                &canon,
-                                canon_rel_str,
-                                &index,
-                                &cache,
-                                &sources,
-                                &inspect_runs,
-                            ) {
-                                any_index_changed = true;
-                                changed_paths.insert(updated_vp);
-                            }
-                        }
-
-                        if !changed_paths.is_empty() {
-                            let mut paths: Vec<String> = changed_paths.into_iter().collect();
-                            paths.sort();
-                            events_to_emit.push((kind, paths));
-                        }
-                    }
-
-                    // Flush index at most ONCE per coalesced batch.
-                    if any_index_changed {
-                        let _ = index.flush();
-                    }
-                }
+                let events_to_emit = process_watcher_batch(
+                    pending,
+                    &index,
+                    &cache,
+                    &sources,
+                    &inspect_runs,
+                    &sync_lock,
+                    &shared,
+                );
 
                 // Only broadcast HubEvent::Fs when at least one path actually changed or was removed.
                 for (kind, paths) in events_to_emit {
@@ -2102,5 +2381,192 @@ mod tests {
         assert_eq!(total, 70);
         let names: Vec<&str> = q.iter().map(|e| e.virtual_path.as_str()).collect();
         assert_eq!(names, vec!["b.json", "c.json"]);
+    }
+
+    #[test]
+    fn watcher_protects_secondary_source_and_handles_file_dir_replacements() {
+        let primary_dir = tempfile::TempDir::new().unwrap();
+        let sec_parent = tempfile::TempDir::new().unwrap();
+        let sec_dir = sec_parent.path().join("finance_src");
+        fs::create_dir_all(&sec_dir).unwrap();
+        fs::write(primary_dir.path().join("swap"), "{\"kind\":\"file\"}\n").unwrap();
+        fs::create_dir_all(primary_dir.path().join("dirswap")).unwrap();
+        fs::write(
+            primary_dir.path().join("dirswap/child.json"),
+            "{\"child\":1}\n",
+        )
+        .unwrap();
+        fs::write(sec_dir.join("report.json"), "{\"sec\":true}\n").unwrap();
+
+        let ws = Workspace::open(primary_dir.path(), false).unwrap();
+        ws.add_local_source(
+            &sec_dir.display().to_string(),
+            Some("Finance".into()),
+            Some("finance".into()),
+            None,
+        )
+        .unwrap();
+
+        // Warm the secondary source cache entry
+        let (_, _, _) = ws.read_file_with_meta("finance/report.json").unwrap();
+        assert!(ws.index.get_entry("finance/report.json").is_some());
+
+        // 1. Direct source-scoped removal from "primary" must NOT delete "finance" entries
+        assert!(!ws.index.remove_entry_for_source("primary", "finance/report.json"));
+        assert!(
+            ws.index
+                .remove_prefix_entries_for_source("primary", "finance/")
+                .is_empty()
+        );
+        assert!(ws.index.get_entry("finance/report.json").is_some());
+
+        // 2. Creating and deleting primary/finance (and primary/finance/report.json) must be
+        //    ignored by watcher batch processing and sync_source("primary")
+        let colliding = primary_dir.path().join("finance");
+        fs::create_dir_all(&colliding).unwrap();
+        fs::write(colliding.join("report.json"), "{\"fake\":true}\n").unwrap();
+
+        let mut pending: HashMap<String, (String, HashSet<String>)> = HashMap::new();
+        pending.insert(
+            "primary".to_string(),
+            (
+                "create".to_string(),
+                ["finance", "finance/report.json"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+            ),
+        );
+        let events = process_watcher_batch(
+            pending,
+            &ws.index,
+            &ws.cache,
+            &ws.sources,
+            &ws.inspect_runs,
+            &ws.sync_lock,
+            &ws.watcher_shared,
+        );
+        assert!(events.is_empty(), "shadowed primary create must be ignored");
+
+        // Now delete primary/finance and simulate watcher remove event
+        fs::remove_dir_all(&colliding).unwrap();
+        let mut pending_del: HashMap<String, (String, HashSet<String>)> = HashMap::new();
+        pending_del.insert(
+            "primary".to_string(),
+            (
+                "remove".to_string(),
+                ["finance", "finance/report.json"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
+            ),
+        );
+        let events_del = process_watcher_batch(
+            pending_del,
+            &ws.index,
+            &ws.cache,
+            &ws.sources,
+            &ws.inspect_runs,
+            &ws.sync_lock,
+            &ws.watcher_shared,
+        );
+        assert!(events_del.is_empty(), "shadowed primary delete must be ignored");
+        let sec_entry = ws.index.get_entry("finance/report.json").unwrap();
+        assert_eq!(sec_entry.source_id, "finance");
+        assert!(
+            ws.cache
+                .get_if_fresh("finance/report.json", &sec_entry.stamp)
+                .is_some(),
+            "secondary warm cache entry must not be invalidated by primary/finance deletion"
+        );
+
+        // 3. File -> directory replacement removes exact stale file entry and indexes nested file
+        assert!(ws.index.get_entry("swap").is_some());
+        fs::remove_file(primary_dir.path().join("swap")).unwrap();
+        fs::create_dir_all(primary_dir.path().join("swap")).unwrap();
+        fs::write(
+            primary_dir.path().join("swap/inside.json"),
+            "{\"nested\":true}\n",
+        )
+        .unwrap();
+        let mut pending_f2d: HashMap<String, (String, HashSet<String>)> = HashMap::new();
+        pending_f2d.insert(
+            "primary".to_string(),
+            ("modify".to_string(), ["swap".to_string()].into_iter().collect()),
+        );
+        let _ = process_watcher_batch(
+            pending_f2d,
+            &ws.index,
+            &ws.cache,
+            &ws.sources,
+            &ws.inspect_runs,
+            &ws.sync_lock,
+            &ws.watcher_shared,
+        );
+        assert!(
+            ws.index.get_entry("swap").is_none(),
+            "file replaced by directory must remove exact vpath"
+        );
+        assert!(
+            ws.index.get_entry("swap/inside.json").is_some(),
+            "nested file inside replacement directory must be indexed"
+        );
+
+        // 4. Directory -> file replacement removes source-scoped prefix entries and indexes file
+        assert!(ws.index.get_entry("dirswap/child.json").is_some());
+        fs::remove_dir_all(primary_dir.path().join("dirswap")).unwrap();
+        fs::write(
+            primary_dir.path().join("dirswap"),
+            "{\"now_file\":true}\n",
+        )
+        .unwrap();
+        let mut pending_d2f: HashMap<String, (String, HashSet<String>)> = HashMap::new();
+        pending_d2f.insert(
+            "primary".to_string(),
+            (
+                "modify".to_string(),
+                ["dirswap".to_string()].into_iter().collect(),
+            ),
+        );
+        let _ = process_watcher_batch(
+            pending_d2f,
+            &ws.index,
+            &ws.cache,
+            &ws.sources,
+            &ws.inspect_runs,
+            &ws.sync_lock,
+            &ws.watcher_shared,
+        );
+        assert!(
+            ws.index.get_entry("dirswap/child.json").is_none(),
+            "directory replaced by file must prune child prefix entries"
+        );
+        assert!(
+            ws.index.get_entry("dirswap").is_some(),
+            "replacement file must be indexed"
+        );
+
+        // 5. ABA check: removing & re-adding a source with the same ID produces a distinct Arc
+        let old_src = ws
+            .sources
+            .read()
+            .unwrap()
+            .iter()
+            .find(|s| s.id() == "finance")
+            .cloned()
+            .unwrap();
+        assert!(ws.is_same_source_active(&old_src));
+        ws.remove_source("finance").unwrap();
+        ws.add_local_source(
+            &sec_dir.display().to_string(),
+            Some("Finance".into()),
+            Some("finance".into()),
+            None,
+        )
+        .unwrap();
+        assert!(
+            !ws.is_same_source_active(&old_src),
+            "old Arc<dyn Source> must not match newly remounted source with same ID"
+        );
     }
 }

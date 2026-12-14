@@ -104,8 +104,8 @@ pub fn now_millis() -> u64 {
 /// work identically behind all HTTP API and MCP handlers.
 pub trait IndexStore: Send + Sync {
     fn upsert_entry(&self, entry: IndexedFile);
-    fn remove_entry(&self, path: &str) -> bool;
-    fn remove_prefix_entries(&self, prefix: &str) -> usize;
+    fn remove_entry_for_source(&self, source_id: &str, path: &str) -> bool;
+    fn remove_prefix_entries_for_source(&self, source_id: &str, prefix: &str) -> Vec<String>;
     fn remove_source_entries(&self, source_id: &str) -> usize;
     fn list_entries(&self) -> Vec<IndexedFile>;
     fn visit_entries(&self, f: &mut dyn FnMut(&IndexedFile));
@@ -205,16 +205,32 @@ impl IndexStore for LocalIndexStore {
         st.entries.insert(entry.path.clone(), entry);
     }
 
-    fn remove_entry(&self, path: &str) -> bool {
+    fn remove_entry_for_source(&self, source_id: &str, path: &str) -> bool {
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
-        st.entries.remove(path).is_some()
+        if st
+            .entries
+            .get(path)
+            .is_some_and(|v| v.source_id == source_id)
+        {
+            st.entries.remove(path);
+            true
+        } else {
+            false
+        }
     }
 
-    fn remove_prefix_entries(&self, prefix: &str) -> usize {
+    fn remove_prefix_entries_for_source(&self, source_id: &str, prefix: &str) -> Vec<String> {
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
-        let before = st.entries.len();
-        st.entries.retain(|k, _| !k.starts_with(prefix));
-        before.saturating_sub(st.entries.len())
+        let to_remove: Vec<String> = st
+            .entries
+            .iter()
+            .filter(|(k, v)| v.source_id == source_id && k.starts_with(prefix))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in &to_remove {
+            st.entries.remove(k);
+        }
+        to_remove
     }
 
     fn remove_source_entries(&self, source_id: &str) -> usize {
@@ -521,6 +537,13 @@ pub fn build_indexed_file(
     etag: String,
     fmt_id: u32,
 ) -> IndexedFile {
+    let is_ndjson = fmt_id == ffi::STURY_FORMAT_JSON && ffi::is_ndjson_path(&meta.virtual_path);
+    let format_str = if is_ndjson {
+        "ndjson".to_string()
+    } else {
+        ffi::format_name(fmt_id).to_string()
+    };
+
     let inspect_val = if fmt_id == ffi::STURY_FORMAT_PLAIN {
         Some(json!({
             "format": "plain",
@@ -528,7 +551,7 @@ pub fn build_indexed_file(
             "lines": bytes.iter().filter(|&&b| b == b'\n').count() + usize::from(!bytes.is_empty()),
             "facts": [],
         }))
-    } else if fmt_id == ffi::STURY_FORMAT_JSON && ffi::is_ndjson_path(&meta.virtual_path) {
+    } else if is_ndjson {
         let ndjson_arr = ffi::ndjson_as_json_array(bytes);
         ffi::inspect_json(&ndjson_arr, ffi::STURY_FORMAT_JSON)
             .ok()
@@ -651,7 +674,7 @@ pub fn build_indexed_file(
         path: meta.virtual_path.clone(),
         source_id: meta.source_id.clone(),
         rel_path: meta.rel_path.clone(),
-        format: ffi::format_name(fmt_id).to_string(),
+        format: format_str,
         format_id: fmt_id,
         size: meta.stamp.size,
         mtime: meta.stamp.modified_secs(),

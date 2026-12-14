@@ -64,12 +64,7 @@ impl AppState {
             "localhost".to_string(),
             "[::1]".to_string(),
         ];
-        let norm = bound_host.trim().to_ascii_lowercase();
-        let formatted = if norm.contains(':') && !norm.starts_with('[') {
-            format!("[{norm}]")
-        } else {
-            norm
-        };
+        let formatted = canonicalize_host(&bound_host);
         let allow_any_host =
             bound_addr.ip().is_unspecified() || formatted == "0.0.0.0" || formatted == "[::]";
 
@@ -123,17 +118,27 @@ impl AppState {
         self
     }
 
+    fn matches_unported_extra_allowed_host(&self, canon_host: &str) -> bool {
+        self.extra_allowed_hosts.iter().any(|allowed| {
+            split_host_port(allowed).is_some_and(|(ah, ap)| ah == canon_host && ap.is_none())
+        })
+    }
+
     fn matches_extra_allowed_host(&self, host: &str, port: Option<u16>) -> bool {
+        let canon_host = canonicalize_host(host);
         self.extra_allowed_hosts.iter().any(|allowed| {
             let Some((ah, ap)) = split_host_port(allowed) else {
                 return false;
             };
-            if ah != host {
+            if ah != canon_host {
                 return false;
             }
             match ap {
-                Some(explicit_port) => port == Some(explicit_port),
-                None => port.is_none() || port == Some(self.bound_port),
+                Some(explicit_port) => {
+                    port == Some(explicit_port)
+                        || (port.is_none() && matches!(explicit_port, 80 | 443))
+                }
+                None => matches!(port, None | Some(80 | 443)) || port == Some(self.bound_port),
             }
         })
     }
@@ -146,7 +151,8 @@ impl AppState {
         if !is_valid_host_chars(host) {
             return false;
         }
-        if self.matches_extra_allowed_host(host, port) {
+        let canon_host = canonicalize_host(host);
+        if self.matches_extra_allowed_host(&canon_host, port) {
             return true;
         }
         let port_ok = match port {
@@ -159,7 +165,7 @@ impl AppState {
         if self.allow_any_host {
             return true;
         }
-        self.allowed_hosts.iter().any(|h| h == host)
+        self.allowed_hosts.iter().any(|h| h == &canon_host)
     }
 
     fn origin_allowed(&self, origin: &str, request_host: &str) -> bool {
@@ -176,29 +182,61 @@ impl AppState {
         }
         let auth_lower = authority.to_ascii_lowercase();
         let req_lower = request_host.trim().to_ascii_lowercase();
-        if auth_lower == req_lower {
+        let (Some((ah, ap)), Some((rh, rp))) =
+            (split_host_port(&auth_lower), split_host_port(&req_lower))
+        else {
+            return false;
+        };
+        let ah_canon = canonicalize_host(ah);
+        let rh_canon = canonicalize_host(rh);
+        let default_port = if scheme_is_https { 443 } else { 80 };
+        let ap_eff = ap.unwrap_or(default_port);
+
+        let rp_eff = match rp {
+            Some(p) => p,
+            None if self.matches_unported_extra_allowed_host(&rh_canon) => default_port,
+            None => {
+                if self.extra_allowed_hosts.iter().any(|allowed| {
+                    split_host_port(allowed).is_some_and(|(h, p)| {
+                        h == rh_canon && matches!(p, Some(80 | 443)) && p == Some(ap_eff)
+                    })
+                }) {
+                    ap_eff
+                } else {
+                    self.bound_port
+                }
+            }
+        };
+
+        if ah_canon == rh_canon && ap_eff == rp_eff {
             return true;
         }
-        if let (Some((ah, ap)), Some((rh, rp))) =
-            (split_host_port(&auth_lower), split_host_port(&req_lower))
+        // On loopback-bound servers, allow sibling loopback origins (e.g. localhost vs 127.0.0.1
+        // or [::1] on the bound port) ONLY when both origin and request host are loopback on bound_port.
+        if !self.allow_any_host
+            && is_loopback_host(&ah_canon)
+            && is_loopback_host(&rh_canon)
+            && ap_eff == self.bound_port
+            && rp_eff == self.bound_port
         {
-            let default_port = if scheme_is_https { 443 } else { 80 };
-            if ah == rh && ap.unwrap_or(default_port) == rp.unwrap_or(default_port) {
-                return true;
-            }
-            // On loopback-bound servers, allow sibling loopback origins (e.g. localhost vs 127.0.0.1
-            // on the bound port) ONLY when both origin and request host are loopback on bound_port.
-            if !self.allow_any_host
-                && is_loopback_host(ah)
-                && is_loopback_host(rh)
-                && ap.unwrap_or(default_port) == self.bound_port
-                && rp.unwrap_or(default_port) == self.bound_port
-            {
-                return true;
-            }
+            return true;
         }
         false
     }
+}
+
+fn canonicalize_host(host: &str) -> String {
+    let norm = host.trim().to_ascii_lowercase();
+    if let Some(inner) = norm.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        if let Ok(v6) = inner.parse::<std::net::Ipv6Addr>() {
+            return format!("[{v6}]");
+        }
+        return norm;
+    }
+    if let Ok(v6) = norm.parse::<std::net::Ipv6Addr>() {
+        return format!("[{v6}]");
+    }
+    norm
 }
 
 fn normalize_allowed_host_entry(raw: &str) -> Option<String> {
@@ -207,13 +245,21 @@ fn normalize_allowed_host_entry(raw: &str) -> Option<String> {
         return None;
     }
     if !norm.starts_with('[') && norm.parse::<std::net::Ipv6Addr>().is_ok() {
-        return Some(format!("[{norm}]"));
+        return Some(canonicalize_host(&norm));
     }
-    Some(norm)
+    if let Some((host, port)) = split_host_port(&norm) {
+        let canon = canonicalize_host(host);
+        return Some(match port {
+            Some(p) => format!("{canon}:{p}"),
+            None => canon,
+        });
+    }
+    Some(canonicalize_host(&norm))
 }
 
 fn is_loopback_host(host: &str) -> bool {
-    matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+    let canon = canonicalize_host(host);
+    matches!(canon.as_str(), "127.0.0.1" | "localhost" | "[::1]")
 }
 
 fn is_valid_host_chars(host: &str) -> bool {
@@ -238,6 +284,9 @@ fn split_host_port(host_header: &str) -> Option<(&str, Option<u16>)> {
         return None;
     }
     if let Some((h, p)) = host_header.rsplit_once(':') {
+        if h.contains(':') {
+            return None;
+        }
         let port = p.parse::<u16>().ok()?;
         return Some((h, Some(port)));
     }

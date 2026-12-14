@@ -336,6 +336,7 @@ pub fn format_mime(fmt: &str) -> &'static str {
     let base = fmt.split(':').next().unwrap_or(fmt);
     match base {
         "json" | "jsonc" | "json5" => "application/json",
+        "ndjson" => "application/x-ndjson",
         "yaml" => "application/yaml",
         "toml" => "application/toml",
         "xml" => "application/xml",
@@ -369,7 +370,12 @@ pub fn read_mcp_resource(ws: &Workspace, uri: &str, path: &str) -> Result<Vec<Va
             bytes.len()
         ));
     }
-    let mime = format_mime(ffi::format_name(fmt));
+    let fmt_str = if fmt == ffi::STURY_FORMAT_JSON && ffi::is_ndjson_path(&decision.virtual_path) {
+        "ndjson"
+    } else {
+        ffi::format_name(fmt)
+    };
+    let mime = format_mime(fmt_str);
     if ffi::is_binary_format(fmt) {
         let encoded_len = bytes.len().div_ceil(3).saturating_mul(4);
         if encoded_len > MAX_MCP_RESOURCE_BYTES {

@@ -801,6 +801,7 @@ fn require_non_null<T>(ptr: *mut T, label: &str) -> Result<*mut T, SturyError> {
 }
 
 unsafe fn arena_slice_checked<'a>(
+    _arena: &'a Arena,
     ptr: *const u8,
     len: usize,
     label: &str,
@@ -827,12 +828,22 @@ unsafe fn arena_slice_checked<'a>(
     Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
 }
 
-fn copy_arena_bytes_checked(ptr: *const u8, len: usize, label: &str) -> Result<Vec<u8>, SturyError> {
-    Ok(unsafe { arena_slice_checked(ptr, len, label) }?.to_vec())
+unsafe fn copy_arena_bytes_checked(
+    arena: &Arena,
+    ptr: *const u8,
+    len: usize,
+    label: &str,
+) -> Result<Vec<u8>, SturyError> {
+    Ok(unsafe { arena_slice_checked(arena, ptr, len, label) }?.to_vec())
 }
 
-fn parse_arena_json(ptr: *const u8, len: usize, label: &str) -> Result<serde_json::Value, SturyError> {
-    let slice = unsafe { arena_slice_checked(ptr, len, label) }?;
+unsafe fn parse_arena_json(
+    arena: &Arena,
+    ptr: *const u8,
+    len: usize,
+    label: &str,
+) -> Result<serde_json::Value, SturyError> {
+    let slice = unsafe { arena_slice_checked(arena, ptr, len, label) }?;
     serde_json::from_slice(slice).map_err(|e| SturyError {
         code: STURY_ERR_QUERY_RUNTIME,
         at: None,
@@ -920,7 +931,7 @@ pub fn inspect_json(bytes: &[u8], fmt: u32) -> Result<serde_json::Value, SturyEr
             &mut out_len,
         )
     })?;
-    parse_arena_json(out_ptr, out_len, "inspect")
+    unsafe { parse_arena_json(&arena, out_ptr, out_len, "inspect") }
 }
 
 pub fn page_json(
@@ -948,7 +959,7 @@ pub fn page_json(
             &mut total_rows,
         )
     })?;
-    parse_arena_json(out_ptr, out_len, "page")
+    unsafe { parse_arena_json(&arena, out_ptr, out_len, "page") }
 }
 
 pub fn diff_docs(
@@ -974,7 +985,7 @@ pub fn diff_docs_ex(
     let d2 = build_doc(&arena, new_bytes, new_fmt, selection, is_dsv_format(new_fmt))?;
     let (mut out_ptr, mut out_len) = (ptr::null_mut(), 0);
     check_err(unsafe { stury_diff(arena.as_ptr(), d1.0, d2.0, mode, &mut out_ptr, &mut out_len) })?;
-    parse_arena_json(out_ptr, out_len, "diff")
+    unsafe { parse_arena_json(&arena, out_ptr, out_len, "diff") }
 }
 
 pub fn convert(bytes: &[u8], from_fmt: u32, to_fmt: u32) -> Result<Vec<u8>, SturyError> {
@@ -994,7 +1005,7 @@ pub fn convert(bytes: &[u8], from_fmt: u32, to_fmt: u32) -> Result<Vec<u8>, Stur
             &mut dropped,
         )
     })?;
-    copy_arena_bytes_checked(out_ptr, out_len, "convert")
+    unsafe { copy_arena_bytes_checked(&arena, out_ptr, out_len, "convert") }
 }
 
 /// Builds a single `stury_doc_t` from binary CBOR/MsgPack bytes and projects it to pretty YAML
@@ -1023,7 +1034,7 @@ pub fn project_binary_yaml_and_json(
             &mut dropped,
         )
     })?;
-    let yaml_bytes = copy_arena_bytes_checked(y_ptr, y_len, "yaml projection")?;
+    let yaml_bytes = unsafe { copy_arena_bytes_checked(&arena, y_ptr, y_len, "yaml projection") }?;
 
     let parsed = if include_parsed {
         arena.reset();
@@ -1044,7 +1055,7 @@ pub fn project_binary_yaml_and_json(
             )
         };
         if j_err.code == STURY_OK {
-            unsafe { arena_slice_checked(j_ptr, j_len, "json projection") }
+            unsafe { arena_slice_checked(&arena, j_ptr, j_len, "json projection") }
                 .ok()
                 .and_then(|jb| serde_json::from_slice::<serde_json::Value>(jb).ok())
         } else {
@@ -1236,7 +1247,7 @@ pub fn convert_bytes_ex(
         )
     })?;
     Ok((
-        copy_arena_bytes_checked(out_ptr, out_len, "write")?,
+        unsafe { copy_arena_bytes_checked(&arena, out_ptr, out_len, "write") }?,
         fact_names_from_mask(dropped),
     ))
 }
@@ -1297,7 +1308,7 @@ pub fn schema_check_errors(
         )
     };
     if raw_err.code == STURY_OK || raw_err.code == STURY_ERR_SCHEMA_INVALID {
-        let slice = unsafe { arena_slice_checked(err_ptr, err_len, "schema errors") }?;
+        let slice = unsafe { arena_slice_checked(&arena, err_ptr, err_len, "schema errors") }?;
         let errs = if slice.is_empty() {
             Vec::new()
         } else {
@@ -1387,7 +1398,8 @@ pub fn schema_check_ndjson_errors(
             if !valid {
                 all_valid = false;
             }
-            let slice = unsafe { arena_slice_checked(err_ptr, err_len, "schema errors") }?;
+            let slice =
+                unsafe { arena_slice_checked(&line_arena, err_ptr, err_len, "schema errors") }?;
             if !slice.is_empty()
                 && let Ok(mut errs) = serde_json::from_slice::<Vec<serde_json::Value>>(slice)
             {
@@ -1430,7 +1442,7 @@ pub fn schema_infer(
     check_err(unsafe {
         stury_schema_infer(arena.as_ptr(), doc.0, target_lang, &mut out_ptr, &mut out_len)
     })?;
-    let raw = copy_arena_bytes_checked(out_ptr, out_len, "schema infer")?;
+    let raw = unsafe { copy_arena_bytes_checked(&arena, out_ptr, out_len, "schema infer") }?;
     Ok(String::from_utf8_lossy(&raw).into_owned())
 }
 
@@ -1466,7 +1478,7 @@ pub fn schema_diff(
     check_err(unsafe {
         stury_schema_diff(arena.as_ptr(), g1.0, g2.0, &mut out_ptr, &mut out_len)
     })?;
-    parse_arena_json(out_ptr, out_len, "schema diff")
+    unsafe { parse_arena_json(&arena, out_ptr, out_len, "schema diff") }
 }
 
 pub enum OverlayOp {
@@ -1575,7 +1587,7 @@ pub fn overlay_apply_and_commit(
         )
     })?;
     Ok((
-        copy_arena_bytes_checked(out_ptr, out_len, "overlay commit")?,
+        unsafe { copy_arena_bytes_checked(&arena, out_ptr, out_len, "overlay commit") }?,
         fact_names_from_mask(dropped),
     ))
 }

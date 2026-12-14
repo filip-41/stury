@@ -19,6 +19,7 @@ use crate::workspace::{Workspace, WorkspaceError};
 pub const PROTOCOL_VERSION_LATEST: &str = "2025-03-26";
 pub const PROTOCOL_VERSION_COMPAT: &str = "2024-11-05";
 pub const MAX_STDIO_LINE_BYTES: usize = 4 * 1024 * 1024; // 4 MiB per JSON-RPC line
+pub const MAX_JSONRPC_BATCH_LEN: usize = 64;
 
 fn rpc_ok(id: Value, result: Value) -> Value {
     json!({
@@ -181,6 +182,15 @@ pub fn handle_jsonrpc_payload_with_gate(
                     Value::Null,
                     -32600,
                     "Invalid Request: empty JSON-RPC batch",
+                ));
+            }
+            if items.len() > MAX_JSONRPC_BATCH_LEN {
+                return Some(rpc_err(
+                    Value::Null,
+                    -32600,
+                    format!(
+                        "Invalid Request: batch size exceeds maximum ({MAX_JSONRPC_BATCH_LEN})"
+                    ),
                 ));
             }
             let mut replies = Vec::new();
