@@ -267,6 +267,30 @@ serve_cache_get :: proc(c: ^Serve_Cache, kind: Serve_Cache_Kind, opts_key, sourc
 	return nil, false
 }
 
+// Looks up a live cached entry by its 16-hex-char handle returned by `op: "compile"`.
+@(private)
+serve_cache_get_by_key :: proc(c: ^Serve_Cache, key_hex: string) -> (^Serve_Cache_Entry, bool) {
+	if c.max_entries <= 0 || len(key_hex) != 16 {
+		sync.mutex_guard(&c.lock)
+		c.misses += 1
+		return nil, false
+	}
+	sync.mutex_guard(&c.lock)
+	for cur := c.head; cur != nil; cur = cur.next {
+		if string(cur.key_hex[:]) == key_hex {
+			if cur != c.head {
+				serve_cache_unlink(c, cur)
+				serve_cache_push_head(c, cur)
+			}
+			sync.atomic_add(&cur.refcount, 1)
+			c.hits += 1
+			return cur, true
+		}
+	}
+	c.misses += 1
+	return nil, false
+}
+
 // Inserts `e` (caller holds refcount=1) into `c` when `max_entries > 0`.
 // Returns the live entry (caller still holds +1 refcount to release via `serve_cache_entry_release`).
 @(private)

@@ -1248,9 +1248,15 @@ serve_option_validation_and_ddl_xsd_wiring :: proc(t: ^testing.T) {
 				}
 			}
 
-			// 4. Empty `"vars": {}` rejected on `jsonpath` and `sql`.
+			// 4. Empty `"vars": {}` rejected on `jsonpath`, accepted on `sql`.
 			if !expect_err(ctx, fd, &rbuf, `{"id":11,"op":"query","lang":"jsonpath","filter":"$","data":1,"vars":{}}`, "INVALID_REQUEST", "jsonpath empty vars") { return }
-			if !expect_err(ctx, fd, &rbuf, `{"id":12,"op":"query","lang":"sql","filter":"SELECT 1","data":1,"vars":{}}`, "INVALID_REQUEST", "sql empty vars") { return }
+			{
+				r_sql, oks := sock_rpc(fd, &rbuf, `{"id":12,"op":"query","lang":"sql","filter":"SELECT $x AS v","data":[{"a":1}],"vars":{"x":42}}`, ctx.alloc)
+				defer delete(r_sql, ctx.alloc)
+				if !oks || !strings.contains(r_sql, `"ok":true`) || !strings.contains(r_sql, `"v":42`) {
+					serve_fail(ctx, fmt.aprintf("sql vars expected v:42, got: %s", r_sql, allocator = ctx.alloc)); return
+				}
+			}
 
 			// 5. `convert`/`fmt` layout validation is key-order-independent and rejects incompatible targets.
 			{

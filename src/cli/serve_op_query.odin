@@ -2,6 +2,7 @@ package cli
 
 import "base:runtime"
 import "core:fmt"
+import "core:io"
 import "core:slice"
 import "core:strings"
 import "core:sync"
@@ -19,9 +20,10 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	}
 	defer tape.destroy_children(&ch)
 
-	lang_str, filter_str, file_path, from_str, to_str := "", "", "", "", ""
-	has_lang, has_filter, has_data, has_file, has_from, has_to, has_vars, has_budget := false, false, false, false, false, false, false, false
+	lang_str, filter_str, key_str, file_path, from_str, to_str := "", "", "", "", "", ""
+	has_lang, has_filter, has_key, has_data, has_file, has_from, has_to, has_vars, has_budget := false, false, false, false, false, false, false, false, false
 	stream := false
+	null_missing_columns := false
 	dups := srv.o.dups
 	data_node, vars_node, budget_node := tape.NO_NODE, tape.NO_NODE, tape.NO_NODE
 	seen: u32
@@ -29,6 +31,7 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	defer {
 		delete(lang_str, alloc)
 		delete(filter_str, alloc)
+		delete(key_str, alloc)
 		delete(file_path, alloc)
 		delete(from_str, alloc)
 		delete(to_str, alloc)
@@ -54,6 +57,8 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		case "stream": bit = 1 << 9
 		case "budget": bit = 1 << 10
 		case "dups":   bit = 1 << 11
+		case "key":    bit = 1 << 12
+		case "null_missing_columns": bit = 1 << 13
 		case:
 			msg := fmt.aprintf("unknown field %q", k, allocator = alloc)
 			defer delete(msg, alloc)
@@ -76,6 +81,14 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 			s, sok := decode_node_str(doc, cv, alloc)
 			if !sok { serve_write_error(w, id_raw, "INVALID_REQUEST", `"filter" must be a string`, alloc = alloc); return }
 			filter_str, has_filter = s, true
+		case "key":
+			s, sok := decode_node_str(doc, cv, alloc)
+			if !sok { serve_write_error(w, id_raw, "INVALID_REQUEST", `"key" must be a string`, alloc = alloc); return }
+			key_str, has_key = s, true
+		case "null_missing_columns":
+			b, bok := decode_node_bool(doc, cv)
+			if !bok { serve_write_error(w, id_raw, "INVALID_REQUEST", `"null_missing_columns" must be a boolean`, alloc = alloc); return }
+			null_missing_columns = b
 		case "data":
 			has_data, data_node = true, cv
 		case "file":
@@ -121,18 +134,26 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		}
 	}
 
-	if !has_lang {
-		serve_write_error(w, id_raw, "INVALID_REQUEST", `missing required "lang" field`, alloc = alloc)
+	if has_filter && has_key {
+		serve_write_error(w, id_raw, "INVALID_REQUEST", `"filter" and "key" are mutually exclusive`, alloc = alloc)
 		return
 	}
-	if lang_str != "jq" && lang_str != "jsonpath" && lang_str != "sql" {
+	if !has_filter && !has_key {
+		serve_write_error(w, id_raw, "INVALID_REQUEST", `missing required "filter" or "key" field`, alloc = alloc)
+		return
+	}
+	if has_lang && lang_str != "jq" && lang_str != "jsonpath" && lang_str != "sql" {
 		msg := fmt.aprintf(`invalid query lang %q (expected jq, jsonpath, or sql)`, lang_str, allocator = alloc)
 		defer delete(msg, alloc)
 		serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
 		return
 	}
-	if !has_filter {
-		serve_write_error(w, id_raw, "INVALID_REQUEST", `missing required "filter" field`, alloc = alloc)
+	if !has_key && !has_lang {
+		serve_write_error(w, id_raw, "INVALID_REQUEST", `missing required "lang" field`, alloc = alloc)
+		return
+	}
+	if null_missing_columns && has_lang && lang_str != "sql" {
+		serve_write_error(w, id_raw, "INVALID_REQUEST", `"null_missing_columns" only applies to lang "sql"`, alloc = alloc)
 		return
 	}
 
@@ -159,6 +180,7 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		}
 		from_spec, from_framing = sp, fr
 	}
+	from_spec, from_framing = serve_infer_from_file(has_file, file_path, has_from, from_spec, from_framing)
 
 	to_spec := engine.spec_of_id(.Json)
 	to_framing := engine.Framing.Single
@@ -220,8 +242,8 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		delete(var_raws)
 	}
 	if has_vars {
-		if lang_str != "jq" {
-			serve_write_error(w, id_raw, "INVALID_REQUEST", `"vars" is only supported for lang "jq"`, alloc = alloc)
+		if has_lang && lang_str != "jq" && lang_str != "sql" {
+			serve_write_error(w, id_raw, "INVALID_REQUEST", `"vars" is only supported for lang "jq" and "sql"`, alloc = alloc)
 			return
 		}
 		vch, _, vcerr := tape.children(r, vars_node, alloc, .Group)
@@ -266,28 +288,61 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	el, ecol: u64
 	defer if em != "" { delete(em, alloc) }
 
-	switch lang_str {
-	case "jq":
-		entry, cached, ec, em, el, ecol = serve_compile_or_get_jq(srv, filter_str, sorted_var_names, alloc)
-	case "jsonpath":
-		entry, cached, ec, em, el, ecol = serve_compile_or_get_jsonpath(srv, filter_str, alloc)
-	case "sql":
-		entry, cached, ec, em, el, ecol = serve_compile_or_get_sql(srv, filter_str, alloc)
-	}
-	if ec != "" {
-		serve_write_error(w, id_raw, ec, em, el, ecol, alloc)
-		return
+	eff_lang := lang_str
+	if has_key {
+		hit, ok := serve_cache_get_by_key(&srv.cache, key_str)
+		if !ok {
+			serve_write_error(w, id_raw, "CACHE_MISS", "compiled filter key not found in cache", alloc = alloc)
+			return
+		}
+		if hit.kind == .Schema {
+			serve_cache_entry_release(hit)
+			serve_write_error(w, id_raw, "INVALID_REQUEST", `"key" refers to a compiled schema, not a query filter`, alloc = alloc)
+			return
+		}
+		entry_lang := "jq" if hit.kind == .Jq else ("jsonpath" if hit.kind == .Jsonpath else "sql")
+		if has_lang && lang_str != entry_lang {
+			serve_cache_entry_release(hit)
+			msg := fmt.aprintf(`"key" refers to a %s program, not %q`, entry_lang, lang_str, allocator = alloc)
+			defer delete(msg, alloc)
+			serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
+			return
+		}
+		if has_vars && hit.kind == .Jsonpath {
+			serve_cache_entry_release(hit)
+			serve_write_error(w, id_raw, "INVALID_REQUEST", `"vars" is only supported for lang "jq" and "sql"`, alloc = alloc)
+			return
+		}
+		if null_missing_columns && hit.kind != .Sql {
+			serve_cache_entry_release(hit)
+			serve_write_error(w, id_raw, "INVALID_REQUEST", `"null_missing_columns" only applies to lang "sql"`, alloc = alloc)
+			return
+		}
+		entry, cached, eff_lang = hit, true, entry_lang
+	} else {
+		switch lang_str {
+		case "jq":
+			entry, cached, ec, em, el, ecol = serve_compile_or_get_jq(srv, filter_str, sorted_var_names, alloc)
+		case "jsonpath":
+			entry, cached, ec, em, el, ecol = serve_compile_or_get_jsonpath(srv, filter_str, alloc)
+		case "sql":
+			entry, cached, ec, em, el, ecol = serve_compile_or_get_sql(srv, filter_str, alloc, null_missing_columns = null_missing_columns, var_names = sorted_var_names)
+		}
+		if ec != "" {
+			serve_write_error(w, id_raw, ec, em, el, ecol, alloc)
+			return
+		}
 	}
 	defer serve_cache_entry_release(entry)
 
-	if lang_str == "sql" {
+	if eff_lang == "sql" {
 		is_framed := from_framing == .Lines || from_framing == .Seq || from_framing == .Elements || from_framing == .Members
 		plan := stury.sql_plan_for_framing(entry.sql_prog, is_framed)
 		if plan_has_uri_aux(&entry.sql_prog.doc_plan) || plan_has_uri_aux(plan) {
 			serve_write_error(w, id_raw, "FORBIDDEN_IO", "SQL file URI sources are not supported in stury serve", alloc = alloc)
 			return
 		}
-	} else if lang_str == "jq" && plan_has_uri_aux(&entry.jq_prog.plan.contract) {
+	} else if eff_lang == "jq" && plan_has_uri_aux(&entry.jq_prog.plan.contract) {
 		serve_write_error(w, id_raw, "FORBIDDEN_IO", "SQL file URI sources are not supported in stury serve", alloc = alloc)
 		return
 	}
@@ -336,18 +391,17 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	defer if err_text_owned && err_text != "" { delete(err_text, alloc) }
 
 	cancel_ptr := req_cancel if req_cancel != nil else &srv.cancel
-	switch lang_str {
-	case "jq":
-		svars: []stury.Session_Var
-		if len(var_names) > 0 {
-			svars = make([]stury.Session_Var, len(var_names), alloc)
+	svars: []stury.Session_Var
+	if len(var_names) > 0 && (eff_lang == "jq" || eff_lang == "sql") {
+		svars = make([]stury.Session_Var, len(var_names), alloc)
+	}
+	defer {
+		for &sv in svars {
+			if sv.has_doc { tape.destroy_document(&sv.doc) }
 		}
-		defer {
-			for &sv in svars {
-				if sv.has_doc { tape.destroy_document(&sv.doc) }
-			}
-			delete(svars, alloc)
-		}
+		delete(svars, alloc)
+	}
+	if len(svars) > 0 {
 		for vn, idx in var_names {
 			vdoc, vderr := engine.build(var_raws[idx], engine.spec_of_id(.Json), {budget = eff_budget}, balloc)
 			if vderr != nil {
@@ -362,6 +416,9 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 			}
 			svars[idx] = {name = vn, kind = .Document, doc = vdoc, has_doc = true}
 		}
+	}
+	switch eff_lang {
+	case "jq":
 		jres := stury.jq_run(entry.jq_prog, raw_data, from_spec, serve_query_emit_cb, &em_state, {
 			read            = read_opts,
 			budget          = eff_budget,
@@ -383,20 +440,23 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 
 	case "jsonpath":
 		jpres := stury.jsonpath_eval(entry.jp_prog, raw_data, from_spec, serve_jp_emit_cb, &em_state, {
-			read    = read_opts,
-			budget  = eff_budget,
-			framing = from_framing,
-			cancel  = cancel_ptr,
+			read            = read_opts,
+			budget          = eff_budget,
+			framing         = from_framing,
+			cancel          = cancel_ptr,
+			budget_exceeded = &bguard.exceeded if eff_budget.memory > 0 else nil,
 		}, balloc)
 		qerr = jpres.err
 		read_err = jpres.read_err
 
 	case "sql":
 		sres := stury.sql_eval(entry.sql_prog, raw_data, from_spec, serve_query_emit_cb, &em_state, {
-			read    = read_opts,
-			budget  = eff_budget,
-			framing = from_framing,
-			cancel  = cancel_ptr,
+			read            = read_opts,
+			budget          = eff_budget,
+			framing         = from_framing,
+			vars            = svars,
+			cancel          = cancel_ptr,
+			budget_exceeded = &bguard.exceeded if eff_budget.memory > 0 else nil,
 		}, balloc)
 		defer stury.sql_eval_result_destroy(&sres)
 		qerr = sres.err
@@ -505,12 +565,43 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	} else {
 		te, _ := engine.entry_of_spec(to_spec)
 		no_indent := to_framing == .Lines || te.family == .Toml || te.family == .Dotenv || te.family == .Ini || te.family == .Dsv
-		wopts := engine.Write_Options{
-			indent  = 0 if no_indent else 2,
-			node    = target_node,
-			framing = write_framing_of(to_framing),
+		if em_state.count > 1 && .Single_Doc_Write in te.caps {
+			msg := fmt.aprintf("format %q can only hold one document (query emitted %d results)", te.name, em_state.count, allocator = alloc)
+			defer delete(msg, alloc)
+			serve_write_error(w, id_raw, "RUNTIME_ERROR", msg, alloc = alloc)
+			return
 		}
-		_, werr = engine.write_to(out_w, &out_doc, to_spec, wopts, balloc)
+		if em_state.count > 1 && te.family == .Yaml {
+			or := tape.Reader{doc = &out_doc}
+			oit, _, ocerr := tape.children(or, tape.ROOT, balloc)
+			if ocerr != nil {
+				serve_write_error(w, id_raw, "BUDGET_EXCEEDED", "memory budget exceeded", alloc = alloc)
+				return
+			}
+			defer tape.destroy_children(&oit)
+			idx := 0
+			for {
+				_, elem, p := tape.next_child(or, &oit, .All)
+				if p != .Found { break }
+				if idx > 0 {
+					_, _ = io.write_string(out_w, "---\n")
+				}
+				wopts := engine.Write_Options{indent = 2, node = elem, framing = write_framing_of(to_framing)}
+				_, werr = engine.write_to(out_w, &out_doc, to_spec, wopts, balloc)
+				if werr != nil || cap_w.exceeded { break }
+				if len(rendered) > 0 && rendered[len(rendered) - 1] != '\n' {
+					_ = io.write_byte(out_w, '\n')
+				}
+				idx += 1
+			}
+		} else {
+			wopts := engine.Write_Options{
+				indent  = 0 if no_indent else 2,
+				node    = target_node,
+				framing = write_framing_of(to_framing),
+			}
+			_, werr = engine.write_to(out_w, &out_doc, to_spec, wopts, balloc)
+		}
 	}
 	if cap_w.exceeded {
 		serve_write_error(w, id_raw, "BUDGET_EXCEEDED", query_output_cap_msg(em_state.output_from_mem), alloc = alloc)

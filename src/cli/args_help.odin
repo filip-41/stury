@@ -219,7 +219,7 @@ root_flag_group :: proc "contextless" (f: Comp_Flag) -> Root_Help_Group {
 	     "set", "position", "key", "ignore-path", "shape", "compat", "ranges", "filter",
 	     "count", "invalid", "comments", "package":
 		return .Modes
-	case "socket", "max-cache", "max-request-bytes", "idle-timeout",
+	case "socket", "stdio", "max-cache", "max-request-bytes", "idle-timeout",
 	     "conn-timeout", "request-timeout", "max-conns", "allow-files":
 		return .Serve
 	}
@@ -635,20 +635,21 @@ Print, validate, initialize, or export the JSON Schema for stury.toml / .stury.t
 
 @(private = "file")
 HELP_SERVE_HEAD :: `Usage: stury serve --socket <path> [options]
-Run a persistent line-delimited JSON (NDJSON) server over a local Unix domain socket (Unix) or named pipe (Windows).
+       stury serve --stdio [options]
+Run a persistent line-delimited JSON (NDJSON) server over a local Unix domain socket (Unix), named pipe (Windows), or stdin/stdout (--stdio).
 On Windows, --socket accepts \\.\pipe\<name> directly or normalizes a plain name/path (e.g. stury.sock) to \\.\pipe\<name>.
-Experimental: the serve protocol and flags may change before 1.0.
 `
 
 @(private = "file")
 HELP_SERVE_FOOT :: `
-Protocol (1 UTF-8 JSON object per line over the local socket/pipe):
-  Ops: ping, stats, compile, query, check, convert, fmt
+Protocol (1 UTF-8 JSON object per line):
+  Ops: ping, stats, compile, query, check, convert, fmt, edit, diff, inspect
   Req: {"id":1,"op":"query","lang":"jq","filter":".a","data":{"a":42}}
+       {"id":2,"op":"query","key":"<compiled-key>","data":{"a":42}}
   Res: {"id":1,"ok":true,"results":[42],"cached":false}
   Err: {"id":1,"ok":false,"error":{"code":"PARSE_ERROR","message":"..."}}
 
-Note: Binds owner-only (0600 on Unix; current-user DACL + PIPE_REJECT_REMOTE_CLIENTS on Windows)
+Note: Socket mode binds owner-only (0600 on Unix; current-user DACL + PIPE_REJECT_REMOTE_CLIENTS on Windows)
   and denies file paths, jq imports, and external $ref loads unless --allow-files is passed.
   See docs/cli.md for full schema.
 `

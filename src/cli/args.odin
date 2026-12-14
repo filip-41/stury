@@ -259,6 +259,7 @@ Options :: struct {
 	stdout_is_tty:        bool,
 	stderr_is_tty:        bool,
 	serve_allow_files:    bool,
+	serve_stdio:          bool,
 	serve_socket:         string,
 	serve_max_cache:      int,
 	serve_max_request_bytes: u64,

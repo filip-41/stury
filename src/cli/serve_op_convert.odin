@@ -145,6 +145,7 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 		}
 		from_spec = sp
 	}
+	from_spec, _ = serve_infer_from_file(has_file, file_path, has_from, from_spec, .Single)
 
 	to_spec := from_spec if is_fmt else engine.spec_of_id(.Json)
 	to_framing := engine.Framing.Single

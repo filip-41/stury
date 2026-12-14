@@ -495,7 +495,11 @@ run_with_options :: proc(
 	case .Config:
 		code = run_config(&eff, eff_stdout_w, stderr_w, alloc, rctx)
 	case .Serve:
-		code = run_serve(&eff, eff_stdout_w, stderr_w, alloc)
+		if eff.serve_stdio {
+			code = run_serve_stdio(&eff, stdin_override, eff_stdout_w, stderr_w, alloc)
+		} else {
+			code = run_serve(&eff, eff_stdout_w, stderr_w, alloc)
+		}
 	case .Run:
 		if eff.repl {
 			code = run_repl(&eff, stdin_override, eff_stdout_w, stderr_w, stdin_kind, stdout_is_tty, stderr_is_tty, alloc, rctx)

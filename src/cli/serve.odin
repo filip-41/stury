@@ -3,6 +3,8 @@ package cli
 import "base:runtime"
 import "core:bytes"
 import "core:fmt"
+import "core:io"
+import "core:os"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
@@ -49,6 +51,75 @@ is_valid_pipe_suffix_char :: proc "contextless" (b: u8) -> bool {
 		return false
 	}
 	return true
+}
+
+// Persistent NDJSON server over stdin/stdout (`stury serve --stdio`).
+// Works on all platforms (Unix, Windows, WASI) and supports `stdin_override` for direct unit testing.
+@(private)
+run_serve_stdio :: proc(
+	o: ^Options,
+	stdin_override: Maybe([]u8),
+	stdout_w, stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+) -> int {
+	_ = stderr_w
+	_, has_override := stdin_override.?
+	if !has_override {
+		serve_reset_stop()
+	}
+
+	srv: Serve_State
+	serve_state_init(&srv, o, alloc)
+	defer serve_state_destroy(&srv)
+
+	Stdio_Ctx :: struct {
+		w: io.Writer,
+	}
+	stdio_write_fn :: proc(ctx: rawptr, data: []u8) -> bool {
+		c := (^Stdio_Ctx)(ctx)
+		if c == nil || c.w.procedure == nil { return false }
+		if !write_all_to(c.w, data) { return false }
+		if f, has_f := io.to_flusher(c.w); has_f {
+			if io.flush(f) != .None { return false }
+		}
+		return true
+	}
+
+	sctx := Stdio_Ctx{w = stdout_w}
+	sw := Serve_Writer{fn = stdio_write_fn, ctx = &sctx}
+	slot := Serve_Conn_Slot{srv = &srv, in_use = true}
+	sync.atomic_add(&srv.active_conns, 1)
+	defer sync.atomic_sub(&srv.active_conns, 1)
+
+	buf := make([dynamic]u8, 0, 4096, srv.lalloc)
+	defer delete(buf)
+
+	if ov, has_ov := stdin_override.?; has_ov {
+		if len(ov) > 0 && serve_conn_feed_chunk(&slot, &buf, ov, &sw) {
+			serve_conn_flush_eof(&slot, buf[:], &sw)
+		}
+		return EXIT_OK
+	}
+
+	tmp: [4096]u8
+	for !serve_is_stopped() && !sw.failed {
+		n, rerr := os.read(os.stdin, tmp[:])
+		if n > 0 {
+			if !serve_conn_feed_chunk(&slot, &buf, tmp[:n], &sw) {
+				break
+			}
+			continue
+		}
+		if rerr != nil {
+			if follow_is_eintr(rerr) { continue }
+			break
+		}
+		break
+	}
+	if !sw.failed && !serve_is_stopped() {
+		serve_conn_flush_eof(&slot, buf[:], &sw)
+	}
+	return EXIT_OK
 }
 
 // Normalizes a `--socket` value into a local Windows named pipe path (`\\.\pipe\<name>`).
@@ -431,6 +502,16 @@ extract_schema_source_str :: proc(
 }
 
 @(private)
+serve_infer_from_file :: proc "contextless" (has_file: bool, file_path: string, has_from: bool, cur_spec: engine.Spec, cur_framing: engine.Framing) -> (engine.Spec, engine.Framing) {
+	if has_file && !has_from {
+		if fe, fr, ok := engine.format_of_path(file_path); ok {
+			return fe.spec, fr
+		}
+	}
+	return cur_spec, cur_framing
+}
+
+@(private)
 resolve_input_data :: proc(
 	srv: ^Serve_State,
 	doc: ^tape.Document,
@@ -454,7 +535,31 @@ resolve_input_data :: proc(
 		return nil, "INVALID_REQUEST", strings.clone(`missing required "data" field`, err_alloc)
 	}
 	if has_file {
-		return serve_read_contained_file(srv, file_path, budget, read_alloc, err_alloc)
+		fbytes, fcode, fmsg := serve_read_contained_file(srv, file_path, budget, read_alloc, err_alloc)
+		if fcode != "" { return nil, fcode, fmsg }
+		eff, _, owned_eff, derr := engine.maybe_decompress(fbytes, from_spec, {max_output = engine.decompress_limit(budget)}, read_alloc)
+		if derr != .None {
+			delete(fbytes, read_alloc)
+			switch derr {
+			case .None:
+			case .Limit_Exceeded: return nil, "BUDGET_EXCEEDED", strings.clone("decompression limit exceeded", err_alloc)
+			case .Out_Of_Memory:  return nil, "BUDGET_EXCEEDED" if budget.memory > 0 else "INTERNAL_ERROR", strings.clone("out of memory decompressing file", err_alloc)
+			case .Unsupported:    return nil, "UNSUPPORTED_FORMAT", strings.clone("unsupported compressed file", err_alloc)
+			case .Invalid:        return nil, "PARSE_ERROR", strings.clone("invalid compressed file", err_alloc)
+			}
+		}
+		if owned_eff {
+			delete(fbytes, read_alloc)
+			fbytes = eff
+		}
+		if fe, fok := engine.entry_of_spec(from_spec); fok && !fe.binary {
+			dec_bytes, _, owned_dec, eerr := engine.maybe_transcode_to_utf8(fbytes, from_spec, .Auto, {max_output_bytes = budget.memory}, read_alloc)
+			if eerr.kind == .None && owned_dec {
+				delete(fbytes, read_alloc)
+				fbytes = dec_bytes
+			}
+		}
+		return fbytes, "", ""
 	}
 
 	fe, _ := engine.entry_of_spec(from_spec)
@@ -630,6 +735,12 @@ serve_handle_request :: proc(srv: ^Serve_State, line: []u8, w: ^Serve_Writer, re
 		handle_convert(srv, &doc, w, id_raw, false, alloc, req_cancel, req_timed_out)
 	case "fmt":
 		handle_convert(srv, &doc, w, id_raw, true, alloc, req_cancel, req_timed_out)
+	case "inspect":
+		handle_inspect(srv, &doc, w, id_raw, alloc, req_cancel, req_timed_out)
+	case "diff":
+		handle_diff(srv, &doc, w, id_raw, alloc, req_cancel, req_timed_out)
+	case "edit":
+		handle_edit(srv, &doc, w, id_raw, alloc, req_cancel, req_timed_out)
 	case:
 		msg := fmt.aprintf("unknown op %q", op_str, allocator = alloc)
 		defer delete(msg, alloc)

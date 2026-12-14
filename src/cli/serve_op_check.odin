@@ -29,10 +29,10 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	}
 	defer tape.destroy_children(&ch)
 
-	has_schema, has_schema_file, has_schema_fmt, has_data, has_file, has_from, has_budget := false, false, false, false, false, false, false
+	has_schema, has_schema_file, has_key, has_schema_fmt, has_data, has_file, has_from, has_budget := false, false, false, false, false, false, false, false
 	has_max_errors, has_draft, has_format_assert := false, false, false
 	schema_node, data_node, budget_node := tape.NO_NODE, tape.NO_NODE, tape.NO_NODE
-	schema_file, file_path, from_str := "", "", ""
+	schema_file, key_str, file_path, from_str := "", "", "", ""
 	sfmt := Serve_Schema_Fmt.Json
 	dups := srv.o.dups
 	draft := srv.o.schema_draft
@@ -42,6 +42,7 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 
 	defer {
 		delete(schema_file, alloc)
+		delete(key_str, alloc)
 		delete(file_path, alloc)
 		delete(from_str, alloc)
 	}
@@ -58,6 +59,7 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		case "op":            bit = 1 << 1
 		case "schema":        bit = 1 << 2
 		case "schema_file":   bit = 1 << 3
+		case "key":           bit = 1 << 13
 		case "schema_format": bit = 1 << 4
 		case "data":          bit = 1 << 5
 		case "file":          bit = 1 << 6
@@ -87,6 +89,15 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 			s, sok := serve_field_str(doc, cv, "schema_file", w, id_raw, alloc)
 			if !sok { return }
 			schema_file, has_schema_file = s, true
+		case "key":
+			s, sok := serve_field_str(doc, cv, "key", w, id_raw, alloc)
+			if !sok { return }
+			if len(s) == 0 {
+				delete(s, alloc)
+				serve_write_error(w, id_raw, "INVALID_REQUEST", `"key" must be a non-empty string`, alloc = alloc)
+				return
+			}
+			key_str, has_key = s, true
 		case "schema_format":
 			s, sok := serve_field_str(doc, cv, "schema_format", w, id_raw, alloc)
 			if !sok { return }
@@ -141,17 +152,22 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		}
 	}
 
-	if has_schema && has_schema_file {
-		serve_write_error(w, id_raw, "INVALID_REQUEST", `"schema" and "schema_file" are mutually exclusive`, alloc = alloc)
+	if (has_schema && has_schema_file) || (has_key && (has_schema || has_schema_file)) {
+		serve_write_error(w, id_raw, "INVALID_REQUEST", `"schema", "schema_file", and "key" are mutually exclusive`, alloc = alloc)
 		return
 	}
-	if !has_schema && !has_schema_file {
+	if has_key {
+		if has_schema_fmt || has_draft || has_format_assert {
+			serve_write_error(w, id_raw, "INVALID_REQUEST", `"schema_format", "draft", and "format_assert" cannot be combined with "key"`, alloc = alloc)
+			return
+		}
+	} else if !has_schema && !has_schema_file {
 		if has_schema_fmt {
 			serve_write_error(w, id_raw, "INVALID_REQUEST", `"schema_format" requires "schema" or "schema_file"`, alloc = alloc)
 			return
 		}
 		if has_max_errors || has_draft || has_format_assert {
-			serve_write_error(w, id_raw, "INVALID_REQUEST", `"draft", "format_assert", and "max_errors" require "schema" or "schema_file"`, alloc = alloc)
+			serve_write_error(w, id_raw, "INVALID_REQUEST", `"draft", "format_assert", and "max_errors" require "schema", "schema_file", or "key"`, alloc = alloc)
 			return
 		}
 	} else {
@@ -185,6 +201,8 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 			return
 		}
 		from_spec = sp
+	} else {
+		from_spec, _ = serve_infer_from_file(has_file, file_path, has_from, from_spec, .Single)
 	}
 
 	bguard: Locked_Allocator
@@ -199,7 +217,7 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	}
 	defer delete(raw_data, balloc)
 
-	if !has_schema && !has_schema_file {
+	if !has_schema && !has_schema_file && !has_key {
 		ro := tape.Options{budget = eff_budget, dups = dups}
 		if eff_budget.memory > 0 { ro.scratch = balloc }
 		vdoc, berr := stury.build(raw_data, from_spec, ro, balloc)
@@ -223,33 +241,51 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		return
 	}
 
-	schema_src := ""
-	schema_src_alloc := balloc
-	if has_schema_file {
-		sraw, scode, smsg := serve_read_contained_file(srv, schema_file, eff_budget, balloc, alloc)
-		if scode != "" {
-			defer delete(smsg, alloc)
-			serve_write_error(w, id_raw, scode, smsg, alloc = alloc)
+	entry: ^Serve_Cache_Entry
+	cached := false
+	if has_key {
+		hit, ok_k := serve_cache_get_by_key(&srv.cache, key_str)
+		if !ok_k {
+			serve_write_error(w, id_raw, "CACHE_MISS", "compiled schema key not found in cache", alloc = alloc)
 			return
 		}
-		schema_src = string(sraw)
+		if hit.kind != .Schema {
+			serve_cache_entry_release(hit)
+			serve_write_error(w, id_raw, "INVALID_REQUEST", `compiled "key" is not a schema`, alloc = alloc)
+			return
+		}
+		entry, cached = hit, true
 	} else {
-		schema_src_alloc = alloc
-		sstr, sec, sem := extract_schema_source_str(doc, schema_node, sfmt, "schema", alloc)
-		if sec != "" {
-			defer delete(sem, alloc)
-			serve_write_error(w, id_raw, sec, sem, alloc = alloc)
+		schema_src := ""
+		schema_src_alloc := balloc
+		if has_schema_file {
+			sraw, scode, smsg := serve_read_contained_file(srv, schema_file, eff_budget, balloc, alloc)
+			if scode != "" {
+				defer delete(smsg, alloc)
+				serve_write_error(w, id_raw, scode, smsg, alloc = alloc)
+				return
+			}
+			schema_src = string(sraw)
+		} else {
+			schema_src_alloc = alloc
+			sstr, sec, sem := extract_schema_source_str(doc, schema_node, sfmt, "schema", alloc)
+			if sec != "" {
+				defer delete(sem, alloc)
+				serve_write_error(w, id_raw, sec, sem, alloc = alloc)
+				return
+			}
+			schema_src = sstr
+		}
+		defer delete(schema_src, schema_src_alloc)
+
+		ec, em := "", ""
+		el, ecol := u64(0), u64(0)
+		entry, cached, ec, em, el, ecol = serve_compile_or_get_schema(srv, schema_src, sfmt, draft, format_assert, dups, eff_budget, alloc)
+		if ec != "" {
+			defer delete(em, alloc)
+			serve_write_error(w, id_raw, ec, em, el, ecol, alloc)
 			return
 		}
-		schema_src = sstr
-	}
-	defer delete(schema_src, schema_src_alloc)
-
-	entry, cached, ec, em, el, ecol := serve_compile_or_get_schema(srv, schema_src, sfmt, draft, format_assert, dups, eff_budget, alloc)
-	if ec != "" {
-		defer delete(em, alloc)
-		serve_write_error(w, id_raw, ec, em, el, ecol, alloc)
-		return
 	}
 	defer serve_cache_entry_release(entry)
 

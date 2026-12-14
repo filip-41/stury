@@ -96,7 +96,7 @@ COMP_SUBCOMMANDS := [?]Comp_Cmd{
 	{"inspect",     "Inspect schema and metadata of any supported format"},
 	{"schema",      "Infer, sample, emit Odin (odin), check, or diff schemas"},
 	{"config",      "Print, validate, initialize, or export schema for project configuration"},
-	{"serve",       "Run persistent NDJSON server over a Unix domain socket or Windows named pipe (experimental)"},
+	{"serve",       "Run persistent NDJSON server over a socket, named pipe, or --stdio"},
 	{"completions", "Generate shell completion scripts"},
 	{"help",        "Show help for stury or a subcommand"},
 }
@@ -257,8 +257,9 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"invalid",         "",  "Generate schema-violating samples", .None, {.Sample}, false, false},
 	{"comments",        "",  "Emit schema descriptions as comments", .None, {.Sample}, false, false},
 	{"package",         "",  "Generated Odin package name", .Any, {.Odin}, false, false},
-	// Persistent socket server (`serve`)
+	// Persistent server (`serve`)
 	{"socket",            "",  "Unix domain socket path or Windows named pipe (\\\\.\\pipe\\<name>) to listen on", .File, {.Serve}, false, false},
+	{"stdio",             "",  "Serve NDJSON requests over stdin/stdout instead of a socket/pipe", .None, {.Serve}, false, false},
 	{"max-cache",         "",  "Maximum cached compiled filters and schemas (0 disables)", .Any, {.Serve}, false, false},
 	{"max-request-bytes", "",  "Maximum NDJSON request line size in bytes", .Any, {.Serve}, false, false},
 	{"idle-timeout",      "",  "Exit after milliseconds with no active connections (0 disables)", .Any, {.Serve}, false, false},

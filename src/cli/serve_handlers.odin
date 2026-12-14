@@ -212,12 +212,10 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 		}
 		entry, cached, ec, em, el, ecol = serve_compile_or_get_jq(srv, src, vars[:], alloc)
 
-	case "jsonpath", "sql":
+	case "jsonpath":
 		src, sok := decode_node_str(doc, source_node, alloc)
 		if !sok {
-			msg := fmt.aprintf(`"source" must be a string for kind %q`, kind_str, allocator = alloc)
-			defer delete(msg, alloc)
-			serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
+			serve_write_error(w, id_raw, "INVALID_REQUEST", `"source" must be a string for kind "jsonpath"`, alloc = alloc)
 			return
 		}
 		defer delete(src, alloc)
@@ -228,11 +226,87 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 				return
 			}
 		}
-		if kind_str == "jsonpath" {
-			entry, cached, ec, em, el, ecol = serve_compile_or_get_jsonpath(srv, src, alloc)
-		} else {
-			entry, cached, ec, em, el, ecol = serve_compile_or_get_sql(srv, src, alloc)
+		entry, cached, ec, em, el, ecol = serve_compile_or_get_jsonpath(srv, src, alloc)
+
+	case "sql":
+		src, sok := decode_node_str(doc, source_node, alloc)
+		if !sok {
+			serve_write_error(w, id_raw, "INVALID_REQUEST", `"source" must be a string for kind "sql"`, alloc = alloc)
+			return
 		}
+		defer delete(src, alloc)
+		null_missing := false
+		svars := make([dynamic]string, alloc)
+		defer {
+			for v in svars { delete(v, alloc) }
+			delete(svars)
+		}
+		if has_opts {
+			och, _, ocerr := tape.children(r, opts_node, alloc, .Group)
+			if ocerr != nil {
+				serve_write_error(w, id_raw, "INVALID_REQUEST", `invalid "opts" object`, alloc = alloc)
+				return
+			}
+			defer tape.destroy_children(&och)
+			oseen: u32
+			for {
+				ock, ocv, op := tape.next_child(r, &och, .Group)
+				if op != .Found { break }
+				ok_name, ok_ok := decode_node_str(doc, ock, alloc)
+				if !ok_ok { serve_write_error(w, id_raw, "INVALID_REQUEST", `invalid key in "opts"`, alloc = alloc); return }
+				defer delete(ok_name, alloc)
+				obit: u32
+				switch ok_name {
+				case "vars":                 obit = 1 << 0
+				case "null_missing_columns": obit = 1 << 1
+				case:
+					msg := fmt.aprintf(`unknown compile option %q for sql`, ok_name, allocator = alloc)
+					defer delete(msg, alloc)
+					serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
+					return
+				}
+				if (oseen & obit) != 0 {
+					msg := fmt.aprintf(`duplicate compile option %q`, ok_name, allocator = alloc)
+					defer delete(msg, alloc)
+					serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
+					return
+				}
+				oseen |= obit
+				if ok_name == "null_missing_columns" {
+					b, bok := serve_field_bool(doc, ocv, "opts.null_missing_columns", w, id_raw, alloc)
+					if !bok { return }
+					null_missing = b
+				} else {
+					if doc.nodes[ocv].kind != .Array {
+						serve_write_error(w, id_raw, "INVALID_REQUEST", `"opts.vars" must be an array of strings`, alloc = alloc)
+						return
+					}
+					vch, _, vcerr := tape.children(r, ocv, alloc, .Group)
+					if vcerr != nil {
+						serve_write_error(w, id_raw, "INVALID_REQUEST", `failed to read "opts.vars"`, alloc = alloc)
+						return
+					}
+					defer tape.destroy_children(&vch)
+					for {
+						_, vnode, vp := tape.next_child(r, &vch, .Group)
+						if vp != .Found { break }
+						vn, vnok := decode_node_str(doc, vnode, alloc)
+						if !vnok || !is_jq_ident(vn) {
+							delete(vn, alloc)
+							serve_write_error(w, id_raw, "INVALID_REQUEST", `"opts.vars" entries must be valid variable names`, alloc = alloc)
+							return
+						}
+						if !slice.contains(svars[:], vn) {
+							append(&svars, vn)
+						} else {
+							delete(vn, alloc)
+						}
+					}
+				}
+			}
+			slice.sort(svars[:])
+		}
+		entry, cached, ec, em, el, ecol = serve_compile_or_get_sql(srv, src, alloc, null_missing_columns = null_missing, var_names = svars[:])
 
 	case "schema":
 		sfmt := Serve_Schema_Fmt.Json

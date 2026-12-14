@@ -309,14 +309,14 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		}
 	}
 	if o.serve_flag_seen && cmd != .Serve {
-		return strings.clone("--socket, --max-cache, --max-request-bytes, --idle-timeout, --conn-timeout, --request-timeout, --max-conns, and --allow-files only apply to serve", a)
+		return strings.clone("--socket, --stdio, --max-cache, --max-request-bytes, --idle-timeout, --conn-timeout, --request-timeout, --max-conns, and --allow-files only apply to serve", a)
 	}
 	if cmd == .Serve {
-		if !serve_platform_supported() {
-			return strings.clone("serve is only supported on Unix (domain sockets) and Windows (named pipes)", a)
+		if !o.serve_stdio && !serve_platform_supported() {
+			return strings.clone("serve --socket is only supported on Unix (domain sockets) and Windows (named pipes); use --stdio instead", a)
 		}
 		if o.non_serve_flag_seen {
-			return strings.clone("serve only accepts --socket, --max-cache, --max-request-bytes, --idle-timeout, --conn-timeout, --request-timeout, --max-conns, --allow-files, --dups, --max-steps, --max-memory, --max-depth, --max-nodes, --expansion-limit, --schema-ref, --schema-draft, --format-assert, --no-format, -L/--library-path, --config, --no-config, and --help", a)
+			return strings.clone("serve only accepts --socket, --stdio, --max-cache, --max-request-bytes, --idle-timeout, --conn-timeout, --request-timeout, --max-conns, --allow-files, --dups, --max-steps, --max-memory, --max-depth, --max-nodes, --expansion-limit, --schema-ref, --schema-draft, --format-assert, --no-format, -L/--library-path, --config, --no-config, and --help", a)
 		}
 		if len(o.files) > 0 || o.filter != nil {
 			return strings.clone("serve takes no positional arguments", a)
@@ -324,23 +324,28 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		if !o.serve_allow_files && (o.schema_ref != "" || len(o.schema_ref_maps) > 0 || len(o.lib_dirs) > 0) {
 			return strings.clone("--schema-ref and -L/--library-path require --allow-files in serve", a)
 		}
-		if o.serve_socket == "" {
-			return strings.clone("serve requires --socket <path>", a)
+		if o.serve_stdio && o.serve_socket != "" {
+			return strings.clone("--stdio and --socket are mutually exclusive", a)
 		}
-		for b in transmute([]u8)o.serve_socket {
-			if b == 0 {
-				return strings.clone("--socket path must not contain NUL bytes", a)
+		if !o.serve_stdio && o.serve_socket == "" {
+			return strings.clone("serve requires --socket <path> or --stdio", a)
+		}
+		if !o.serve_stdio {
+			for b in transmute([]u8)o.serve_socket {
+				if b == 0 {
+					return strings.clone("--socket path must not contain NUL bytes", a)
+				}
 			}
-		}
-		max_len := serve_max_socket_path_len()
-		if len(o.serve_socket) > max_len {
-			return fmt.aprintf("--socket path exceeds maximum socket path length (%d bytes)", max_len, allocator = a)
-		}
-		when ODIN_OS == .Windows {
-			if norm, nok := serve_normalize_pipe_name(o.serve_socket, a); !nok {
-				return fmt.aprintf("invalid Windows named pipe --socket %q (expected \\\\.\\pipe\\<name> or a local name)", o.serve_socket, allocator = a)
-			} else {
-				delete(norm, a)
+			max_len := serve_max_socket_path_len()
+			if len(o.serve_socket) > max_len {
+				return fmt.aprintf("--socket path exceeds maximum socket path length (%d bytes)", max_len, allocator = a)
+			}
+			when ODIN_OS == .Windows {
+				if norm, nok := serve_normalize_pipe_name(o.serve_socket, a); !nok {
+					return fmt.aprintf("invalid Windows named pipe --socket %q (expected \\\\.\\pipe\\<name> or a local name)", o.serve_socket, allocator = a)
+				} else {
+					delete(norm, a)
+				}
 			}
 		}
 	}

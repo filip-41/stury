@@ -525,7 +525,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	if name != "check" && name != "json" && name != "config" && name != "no-config" && name != "output" {
 		o.non_config_flag_seen = true
 	}
-	if name != "socket" && name != "max-cache" && name != "max-request-bytes" &&
+	if name != "socket" && name != "stdio" && name != "max-cache" && name != "max-request-bytes" &&
 	   name != "idle-timeout" && name != "conn-timeout" && name != "request-timeout" && name != "max-conns" &&
 	   name != "allow-files" && name != "dups" &&
 	   name != "max-steps" && name != "max-memory" && name != "max-depth" &&
@@ -944,6 +944,9 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	case "socket":
 		if val == "" { return strings.clone("--socket takes a non-empty path", a) }
 		o.serve_socket = val
+		o.serve_flag_seen = true
+	case "stdio":
+		o.serve_stdio = true
 		o.serve_flag_seen = true
 	case "allow-files":
 		o.serve_allow_files = true
