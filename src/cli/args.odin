@@ -43,7 +43,7 @@ OPT_MODE :: "-o:speed" when ODIN_OPTIMIZATION_MODE == .Speed else "-o:aggressive
 
 Command :: enum u8 { Run, Check, Fmt, Edit, Schema, Diff, Inspect, Completions, Config, Serve }
 Schema_Verb :: enum u8 { None, Infer, Sample, Odin, Check, Diff }
-Help_Topic :: enum u8 { None, Sql, Jsonpath, Xpath, Css, Json, Csv, Yaml, Xml, Html, Toml, Columnar, Sheet }
+Help_Topic :: enum u8 { None, Sql, Jsonpath, Xpath, Css, Json, Csv, Yaml, Xml, Html, Toml, Dotenv, Ini, Hcl, Cbor, Msgpack, Columnar, Sheet }
 Compat :: enum u8 { None, Backward, Forward, Full }
 Report_Kind :: enum u8 { Lines, Basic, Problem, Json, Sarif, Github, Gitlab, Junit, Ndjson }
 Color_Mode :: enum u8 { Auto, Always, Never }
@@ -242,6 +242,7 @@ Options :: struct {
 	diff_shape:        bool,
 	with_attrs:        bool,
 	show_help:         bool,
+	concise_help:      bool,
 	show_version:      bool,
 	show_build_config:    bool,
 	any_flag_seen:        bool,

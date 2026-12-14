@@ -285,6 +285,23 @@ load_program_source :: proc(
 	return strings.trim_space(raw_owned), raw_owned, "<stdin>" if ft == "-" else ft, true, true
 }
 
+@(private = "file")
+report_filter_compile_err :: proc(ci_rep: ^CI_Report, stderr_w: io.Writer, label, disp, src: string, offset: int, msg: string) {
+	if ci_rep != nil {
+		_ = ci_report_push(ci_rep, {
+			code       = "filter.compile",
+			rule_name  = "Filter compile error",
+			level      = .Error,
+			file       = disp,
+			detail_key = msg,
+			message    = msg,
+			exit_code  = EXIT_COMPILE,
+		})
+	} else {
+		print_located_error(stderr_w, label, disp, transmute([]u8)src, u64(max(offset, 0)), msg)
+	}
+}
+
 @(private)
 compile_jsonpath_cmd :: proc(
 	o: ^Options,
@@ -302,19 +319,7 @@ compile_jsonpath_cmd :: proc(
 	p, cerr := stury.jsonpath_compile(jp_src, {max_depth = int(o.budget.depth)}, alloc)
 	prog = p
 	if cerr.kind != .None {
-		if ci_rep != nil {
-			_ = ci_report_push(ci_rep, {
-				code       = "filter.compile",
-				rule_name  = "Filter compile error",
-				level      = .Error,
-				file       = jp_disp,
-				detail_key = cerr.message,
-				message    = cerr.message,
-				exit_code  = EXIT_COMPILE,
-			})
-		} else {
-			print_located_error(stderr_w, "stury: jsonpath error", jp_disp, transmute([]u8)jp_src, u64(max(cerr.offset, 0)), cerr.message)
-		}
+		report_filter_compile_err(ci_rep, stderr_w, "stury: jsonpath error", jp_disp, jp_src, cerr.offset, cerr.message)
 		stury.jsonpath_destroy(prog)
 		return nil, false, EXIT_COMPILE
 	}
@@ -359,19 +364,7 @@ compile_sql_cmd :: proc(
 	}, alloc)
 	defer stury.sql_destroy_compile_error(&cerr)
 	if cerr.kind != .None {
-		if ci_rep != nil {
-			_ = ci_report_push(ci_rep, {
-				code       = "filter.compile",
-				rule_name  = "Filter compile error",
-				level      = .Error,
-				file       = sql_disp,
-				detail_key = cerr.message,
-				message    = cerr.message,
-				exit_code  = EXIT_COMPILE,
-			})
-		} else {
-			print_located_error(stderr_w, "stury: sql error", sql_disp, transmute([]u8)sql_src, u64(max(cerr.offset, 0)), cerr.message)
-		}
+		report_filter_compile_err(ci_rep, stderr_w, "stury: sql error", sql_disp, sql_src, cerr.offset, cerr.message)
 		stury.sql_destroy(prog)
 		return nil, false, EXIT_COMPILE
 	}
@@ -385,6 +378,7 @@ compile_xpath_cmd :: proc(
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
 	stdin_override: Maybe([]u8) = nil,
+	ci_rep: ^CI_Report = nil,
 ) -> (prog: ^stury.Xpath_Program, ok: bool, code: int) {
 	xp_src, xp_raw, xp_disp, xp_owned, lok := load_program_source(src_opt, o.from_file, ".", "<xpath>", stderr_w, alloc, stdin_override)
 	if !lok { return nil, false, EXIT_USAGE }
@@ -393,7 +387,7 @@ compile_xpath_cmd :: proc(
 	p, cerr := stury.xpath_compile(xp_src, {max_depth = int(o.budget.depth)}, alloc)
 	prog = p
 	if cerr.kind != .None {
-		print_located_error(stderr_w, "stury: xpath error", xp_disp, transmute([]u8)xp_src, u64(max(cerr.offset, 0)), cerr.message)
+		report_filter_compile_err(ci_rep, stderr_w, "stury: xpath error", xp_disp, xp_src, cerr.offset, cerr.message)
 		stury.xpath_destroy(prog)
 		return nil, false, EXIT_COMPILE
 	}
@@ -407,6 +401,7 @@ compile_css_cmd :: proc(
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
 	stdin_override: Maybe([]u8) = nil,
+	ci_rep: ^CI_Report = nil,
 ) -> (handle: rawptr, ok: bool, code: int) {
 	css_src, css_raw, css_disp, css_owned, lok := load_program_source(src_opt, o.from_file, "*", "<css>", stderr_w, alloc, stdin_override)
 	if !lok { return nil, false, EXIT_USAGE }
@@ -415,7 +410,7 @@ compile_css_cmd :: proc(
 	prov := engine.css_embed_provider()
 	res, cerr := prov.compile(prov.ctx, {src = css_src, allocator = alloc})
 	if cerr.kind != .None {
-		print_located_error(stderr_w, "stury: css error", css_disp, transmute([]u8)css_src, u64(max(cerr.offset, 0)), cerr.message)
+		report_filter_compile_err(ci_rep, stderr_w, "stury: css error", css_disp, css_src, cerr.offset, cerr.message)
 		if cerr.message_owned && len(cerr.message) > 0 {
 			delete(cerr.message, cerr.allocator if cerr.allocator.procedure != nil else alloc)
 		}

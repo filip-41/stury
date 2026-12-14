@@ -99,7 +99,7 @@ completions_bash_zsh_fish_and_errors :: proc(t: ^testing.T) {
 			testing.expect(t, !strings.contains(r.stdout, `; 'all' permits doc-count changes`), r.stdout)
 			testing.expect(t, strings.contains(r.stdout, `(\\\\.\\pipe\\<name>)`), r.stdout)
 			testing.expect(t, strings.contains(r.stdout, "in-band structured error envelopes"), r.stdout)
-			testing.expect(t, strings.contains(r.stdout, "__fish_seen_subcommand_from help; and not __fish_seen_subcommand_from check validate fmt edit diff inspect schema config serve completions sql jsonpath xpath css json csv yaml xml html toml columnar sheet'"), r.stdout)
+			testing.expect(t, strings.contains(r.stdout, "__fish_seen_subcommand_from help; and not __fish_seen_subcommand_from check validate fmt edit diff inspect schema config serve completions sql jsonpath xpath css json jsonc json5 csv yaml xml html toml dotenv ini hcl cbor msgpack columnar sheet'"), r.stdout)
 			// Verify every fish `-d '...'` description has no unescaped single quote inside.
 			fit := r.stdout
 			for line in strings.split_lines_iterator(&fit) {

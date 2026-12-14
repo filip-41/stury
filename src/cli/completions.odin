@@ -32,7 +32,7 @@ SC_ALL :: Comp_Scopes{.Root, .Check, .Fmt, .Edit, .Diff, .Inspect, .Schema_Diff,
 @(private = "file")
 SC_WALK :: Comp_Scopes{.Root, .Check, .Fmt, .Edit, .Inspect, .Infer}
 @(private = "file")
-SC_DSV_IN :: Comp_Scopes{.Root, .Check, .Fmt, .Edit, .Inspect, .Infer}
+SC_DSV_IN :: Comp_Scopes{.Root, .Check, .Fmt, .Edit, .Diff, .Inspect, .Infer}
 @(private = "file")
 SC_DSV_OUT :: Comp_Scopes{.Root, .Fmt, .Sample}
 @(private = "file")
@@ -57,6 +57,7 @@ Comp_Val :: enum u8 {
 	Report,
 	Compat,
 	Xml_Arrays,
+	Xml_Mixed,
 	Yaml_Schema,
 	Dups,
 	Schema_Draft,
@@ -128,7 +129,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"argjson",         "",  "Bind JSON value variable", .Pair_Any, {.Root, .Check, .Edit}, true, false},
 	{"rawfile",         "",  "Bind file contents as string variable", .Pair_File, {.Root, .Check, .Edit}, true, false},
 	{"slurpfile",       "",  "Bind file values as array variable", .Pair_File, {.Root, .Check, .Edit}, true, false},
-	{"with",            "",  "Bind named auxiliary input source", .Any, {.Root}, true, false},
+	{"with",            "",  "Bind named auxiliary input source", .Any, {.Root, .Check}, true, false},
 	{"args",            "",  "Remaining arguments as string array", .None, {.Root, .Edit}, false, false},
 	{"jsonargs",        "",  "Remaining arguments as JSON array", .None, {.Root, .Edit}, false, false},
 	{"jsonpath",        "",  "Evaluate filter as RFC 9535 JSONPath", .None, {.Root, .Check}, false, false},
@@ -143,8 +144,8 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"follow",          "",  "Follow growing record-framed files, directories, or globs", .None, {.Root}, false, false},
 	{"repl",            "",  "Interactive TTY-gated filter REPL for pipelines", .None, {.Root}, false, false},
 	{"sample",          "",  "Reservoir-sample N records uniformly", .Any, {.Root}, false, false},
-	{"each",            "",  "Run filter per file with filename labels", .None, {.Root}, false, false},
-	{"no-filename",     "",  "Omit filename labels with --each", .None, {.Root}, false, false},
+	{"each",            "",  "Run filter per file with filename labels", .None, {.Root, .Check}, false, false},
+	{"no-filename",     "",  "Omit filename labels with --each", .None, {.Root, .Check}, false, false},
 	{"where",           "",  "Annotate output with source locations (record fallback for computed values)", .None, {.Root}, false, false},
 	{"path-out",        "",  "Emit origin paths in dialect (jq, jsonpath, xpath, css); standalone or with --where", .Path_Out, {.Root}, false, false},
 	{"explain",         "",  "Print execution plan to stderr", .None, {.Root}, false, false},
@@ -184,11 +185,11 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"non-finite",      "",  "Tolerate NaN and Infinity in JSON/JSONC input", .None, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer}, false, false},
 	{"xml-arrays",      "",  "XML repeated-element array policy (auto, always, schema)", .Xml_Arrays, {.Root, .Check, .Fmt, .Diff}, false, false},
 	{"with-attrs",      "",  "Materialize XML/HTML attributes as @attr object keys", .None, {.Root, .Fmt}, false, false},
-	{"root",            "",  "Wrap XML output in synthetic <NAME> root element", .Any, {.Root, .Fmt, .Edit, .Sample}, false, false},
-	{"xml-mixed",       "",  "Allow lossy mixed-content projection (reject, allow)", .Any, {.Root, .Fmt}, false, false},
-	{"xinclude",        "",  "Expand W3C XInclude 1.0 directives in XML input", .None, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer}, false, false},
-	{"xinclude-base",   "",  "Sandbox root directory for --xinclude resolution", .Dir, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer}, false, false},
-	{"unread-entities", "",  "Tolerate unknown XML entities", .None, {.Root, .Check, .Fmt, .Edit}, false, false},
+	{"root",            "",  "Wrap XML output in synthetic <NAME> root element", .Any, {.Root, .Fmt, .Edit, .Inspect, .Sample}, false, false},
+	{"xml-mixed",       "",  "Allow lossy mixed-content projection (reject, allow)", .Xml_Mixed, {.Root, .Fmt}, false, false},
+	{"xinclude",        "",  "Expand W3C XInclude 1.0 directives in XML input", .None, {.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer}, false, false},
+	{"xinclude-base",   "",  "Sandbox root directory for --xinclude resolution", .Dir, {.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer}, false, false},
+	{"unread-entities", "",  "Tolerate unknown XML entities", .None, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer}, false, false},
 	{"yaml-schema",     "",  "YAML tag resolution dialect (core, json, failsafe, 1.1)", .Yaml_Schema, SC_YAML_IN, false, false},
 	{"delimiter",       "",  "Input DSV field delimiter", .Any, SC_DSV_IN, false, false},
 	{"comment",         "",  "Input DSV comment character", .Any, SC_DSV_IN, false, false},
@@ -209,15 +210,15 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"grow-header",     "",  "Allow new CSV/TSV columns while streaming", .None, {.Root, .Fmt}, false, false},
 	// Schema, check, baselines & CI reporting
 	{"filter",          "",  "Statically check filter against --schema", .Any, {.Check}, false, false},
-	{"schema",          "",  "Schema file (JSON Schema, SQL DDL, XSD, DTD)", .File, {.Root, .Check, .Fmt}, false, false},
+	{"schema",          "",  "Schema file (JSON Schema, SQL DDL, XSD, DTD)", .File, {.Root, .Check, .Fmt, .Sample, .Odin}, false, false},
 	{"old-schema",      "",  "Old schema file for comparison", .File, {.Diff, .Schema_Diff}, false, false},
 	{"new-schema",      "",  "New schema file for comparison", .File, {.Diff, .Schema_Diff}, false, false},
-	{"table",           "",  "Select SQL DDL schema table or Excel Table name", .Any, {.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Sample, .Odin}, false, false},
+	{"table",           "",  "Select SQL DDL schema table or Excel Table name", .Any, {.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer, .Sample, .Odin}, false, false},
 	{"schema-ref",      "",  "Base directory for external schema references", .Dir, SC_SCHEMA_OPTS + {.Serve}, false, false},
 	{"schema-draft",    "",  "JSON Schema draft version (4, 6, 7, 2019-09, 2020-12)", .Schema_Draft, SC_SCHEMA_OPTS + {.Serve}, false, false},
 	{"format-assert",   "",  "Enforce JSON Schema format assertions", .None, SC_SCHEMA_OPTS + {.Serve}, false, false},
 	{"no-format",       "",  "Disable assertion for listed JSON Schema format(s)", .Any, SC_SCHEMA_OPTS + {.Serve}, true, false},
-	{"max-errors",      "",  "Maximum validation errors to report", .Any, {.Check, .Fmt}, false, false},
+	{"max-errors",      "",  "Maximum validation errors to report", .Any, {.Check, .Fmt, .Diff, .Schema_Diff}, false, false},
 	{"report",          "",  "Diagnostic report format (lines, basic, problem, json, sarif, github, gitlab, junit; ndjson on diff)", .Report, {.Check, .Fmt, .Edit, .Diff, .Schema_Diff}, false, false},
 	{"redact",          "",  "Redact values at RFC 6901 JSON Pointer", .Any, {.Check, .Fmt, .Edit, .Diff}, true, false},
 	{"baseline",        "",  "Suppress findings recorded in baseline file", .File, {.Check}, false, false},
@@ -241,7 +242,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"emit-patch",      "",  "Emit RFC 6902 JSON Patch", .None, {.Diff}, false, false},
 	{"emit-merge-patch","",  "Emit RFC 7396 JSON Merge Patch", .None, {.Diff}, false, false},
 	{"json",            "",  "Emit structured JSON output (config)", .None, {.Config}, false, false},
-	{"facts",           "",  "Include comments/tags/anchors or report dropped facts", .None, {.Root, .Fmt, .Diff}, false, false},
+	{"facts",           "",  "Include comments/tags/anchors or report dropped facts", .None, {.Root, .Fmt, .Edit, .Diff}, false, false},
 	{"set",             "",  "Compare arrays as unordered sets", .None, {.Diff}, false, false},
 	{"position",        "",  "Compare arrays strictly by index", .None, {.Diff}, false, false},
 	{"key",             "",  "Match array objects by member key", .Any, {.Diff}, true, false},
@@ -265,7 +266,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	// Resilience & resource budgets
 	{"skip-bad",        "",  "Skip malformed records", .None, {.Root, .Check}, false, false},
 	{"quarantine",      "",  "Write bad or invalid records to JSONL file", .File, {.Root, .Check}, false, false},
-	{"threads",         "",  "Number of worker threads", .Any, {.Root, .Check, .Fmt}, false, false},
+	{"threads",         "",  "Number of worker threads", .Any, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer}, false, false},
 	{"max-depth",       "",  "Maximum container nesting depth", .Any, SC_BUDGET + {.Serve}, false, false},
 	{"max-memory",      "",  "Maximum memory budget in bytes", .Any, SC_BUDGET + {.Serve}, false, false},
 	{"max-steps",       "",  "Maximum jq execution steps", .Any, {.Root, .Check, .Edit, .Serve}, false, false},
@@ -354,20 +355,23 @@ flags_pattern_for_val :: proc(vals: bit_set[Comp_Val], include_short: bool, allo
 
 @(private)
 Comp_Domains :: struct {
-	from_fmts:    string,
-	to_fmts:      string,
-	reports:      string,
+	from_fmts:         string,
+	to_fmts:           string,
+	reports:           string,
 	reports_no_ndjson: string,
-	compats:      string,
-	xml_arrays:   string,
-	yaml_schemas: string,
-	dups:         string,
-	drafts:       string,
-	compress:     string,
-	decompress:   string,
-	encodings:    string,
-	path_outs:    string,
-	shells:       string,
+	reports_ci_only:   string,
+	reports_diff:      string,
+	compats:           string,
+	xml_arrays:        string,
+	xml_mixed:         string,
+	yaml_schemas:      string,
+	dups:              string,
+	drafts:            string,
+	compress:          string,
+	decompress:        string,
+	encodings:         string,
+	path_outs:         string,
+	shells:            string,
 }
 
 @(private)
@@ -377,29 +381,36 @@ run_completions :: proc(o: ^Options, stdout_w, stderr_w: io.Writer, alloc: runti
 		return EXIT_USAGE
 	}
 	shell := o.files[0]
+	reports_ci_only := strings.join(FMT_REPORT_CHOICES[:], " ", alloc)
 	dom := Comp_Domains{
-		from_fmts    = build_format_words(false, alloc),
-		to_fmts      = build_format_words(true, alloc),
-		reports      = strings.join(REPORT_CHOICES[:], " ", alloc),
+		from_fmts         = build_format_words(false, alloc),
+		to_fmts           = build_format_words(true, alloc),
+		reports           = strings.join(REPORT_CHOICES[:], " ", alloc),
 		reports_no_ndjson = strings.join(REPORT_CHOICES[:len(Config_Check_Report)], " ", alloc),
-		compats      = strings.join(COMPAT_CHOICES[:], " ", alloc),
-		xml_arrays   = strings.join(XML_ARRAYS_CHOICES[:], " ", alloc),
-		yaml_schemas = strings.join(YAML_SCHEMA_CHOICES[:], " ", alloc),
-		dups         = strings.join(DUPS_CHOICES[:], " ", alloc),
-		drafts       = strings.join(SCHEMA_DRAFT_CHOICES[:], " ", alloc),
-		compress     = strings.join(COMPRESS_CHOICES[:], " ", alloc),
-		decompress   = strings.join(DECOMPRESS_CHOICES[:], " ", alloc),
-		encodings    = strings.join(ENCODING_CHOICES[:], " ", alloc),
-		path_outs    = strings.join(PATH_OUT_CHOICES[:], " ", alloc),
-		shells       = strings.join(SHELL_CHOICES[:], " ", alloc),
+		reports_ci_only   = reports_ci_only,
+		reports_diff      = strings.concatenate({reports_ci_only, " ndjson"}, alloc),
+		compats           = strings.join(COMPAT_CHOICES[:], " ", alloc),
+		xml_arrays        = strings.join(XML_ARRAYS_CHOICES[:], " ", alloc),
+		xml_mixed         = strings.join(XML_MIXED_CHOICES[:], " ", alloc),
+		yaml_schemas      = strings.join(YAML_SCHEMA_CHOICES[:], " ", alloc),
+		dups              = strings.join(DUPS_CHOICES[:], " ", alloc),
+		drafts            = strings.join(SCHEMA_DRAFT_CHOICES[:], " ", alloc),
+		compress          = strings.join(COMPRESS_CHOICES[:], " ", alloc),
+		decompress        = strings.join(DECOMPRESS_CHOICES[:], " ", alloc),
+		encodings         = strings.join(ENCODING_CHOICES[:], " ", alloc),
+		path_outs         = strings.join(PATH_OUT_CHOICES[:], " ", alloc),
+		shells            = strings.join(SHELL_CHOICES[:], " ", alloc),
 	}
 	defer {
 		delete(dom.from_fmts, alloc)
 		delete(dom.to_fmts, alloc)
 		delete(dom.reports, alloc)
 		delete(dom.reports_no_ndjson, alloc)
+		delete(dom.reports_ci_only, alloc)
+		delete(dom.reports_diff, alloc)
 		delete(dom.compats, alloc)
 		delete(dom.xml_arrays, alloc)
+		delete(dom.xml_mixed, alloc)
 		delete(dom.yaml_schemas, alloc)
 		delete(dom.dups, alloc)
 		delete(dom.drafts, alloc)

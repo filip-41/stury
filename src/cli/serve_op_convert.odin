@@ -80,16 +80,16 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 		case "data":
 			has_data, data_node = true, cv
 		case "file":
-			s, sok := decode_node_str(doc, cv, alloc)
-			if !sok { serve_write_error(w, id_raw, "INVALID_REQUEST", `"file" must be a string`, alloc = alloc); return }
+			s, sok := serve_field_str(doc, cv, "file", w, id_raw, alloc)
+			if !sok { return }
 			file_path, has_file = s, true
 		case "from":
-			s, sok := decode_node_str(doc, cv, alloc)
-			if !sok { serve_write_error(w, id_raw, "INVALID_REQUEST", `"from" must be a string`, alloc = alloc); return }
+			s, sok := serve_field_str(doc, cv, "from", w, id_raw, alloc)
+			if !sok { return }
 			from_str, has_from = s, true
 		case "to":
-			s, sok := decode_node_str(doc, cv, alloc)
-			if !sok { serve_write_error(w, id_raw, "INVALID_REQUEST", `"to" must be a string`, alloc = alloc); return }
+			s, sok := serve_field_str(doc, cv, "to", w, id_raw, alloc)
+			if !sok { return }
 			to_str, has_to = s, true
 		case "indent":
 			v, vok := decode_node_i64(doc, cv)
@@ -99,48 +99,32 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 			}
 			indent, has_indent = i8(v), true
 		case "compact":
-			b, bok := decode_node_bool(doc, cv)
-			if !bok { serve_write_error(w, id_raw, "INVALID_REQUEST", `"compact" must be a boolean`, alloc = alloc); return }
+			b, bok := serve_field_bool(doc, cv, "compact", w, id_raw, alloc)
+			if !bok { return }
 			compact = b
 		case "sort_keys":
-			b, bok := decode_node_bool(doc, cv)
-			if !bok { serve_write_error(w, id_raw, "INVALID_REQUEST", `"sort_keys" must be a boolean`, alloc = alloc); return }
+			b, bok := serve_field_bool(doc, cv, "sort_keys", w, id_raw, alloc)
+			if !bok { return }
 			sort_keys = b
 		case "ascii":
-			b, bok := decode_node_bool(doc, cv)
-			if !bok { serve_write_error(w, id_raw, "INVALID_REQUEST", `"ascii" must be a boolean`, alloc = alloc); return }
+			b, bok := serve_field_bool(doc, cv, "ascii", w, id_raw, alloc)
+			if !bok { return }
 			ascii = b
 		case "tab":
-			b, bok := decode_node_bool(doc, cv)
-			if !bok { serve_write_error(w, id_raw, "INVALID_REQUEST", `"tab" must be a boolean`, alloc = alloc); return }
+			b, bok := serve_field_bool(doc, cv, "tab", w, id_raw, alloc)
+			if !bok { return }
 			tab = b
 		case "dups":
-			s, sok := decode_node_str(doc, cv, alloc)
-			if !sok { serve_write_error(w, id_raw, "INVALID_REQUEST", `"dups" must be a string`, alloc = alloc); return }
-			defer delete(s, alloc)
-			dv, dok := parse_dups_str(s)
-			if !dok {
-				msg := fmt.aprintf("invalid dups policy %q", s, allocator = alloc)
-				defer delete(msg, alloc)
-				serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
-				return
-			}
+			dv, dok := serve_field_dups(doc, cv, w, id_raw, alloc)
+			if !dok { return }
 			dups = dv
 		case "budget":
 			has_budget, budget_node = true, cv
 		}
 	}
 
-	eff_budget := srv.o.budget
-	if has_budget {
-		b, berr := parse_budget_obj(doc, budget_node, srv.o.budget, alloc)
-		if berr != "" {
-			defer delete(berr, alloc)
-			serve_write_error(w, id_raw, "INVALID_REQUEST", berr, alloc = alloc)
-			return
-		}
-		eff_budget = b
-	}
+	eff_budget, bok := serve_resolve_budget(srv, doc, has_budget, budget_node, w, id_raw, alloc)
+	if !bok { return }
 
 	from_spec := engine.spec_of_id(.Json)
 	if has_from {

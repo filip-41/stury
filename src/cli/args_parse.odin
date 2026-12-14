@@ -237,9 +237,9 @@ usage_help_hint :: proc "contextless" (cmd: Command, sv: Schema_Verb) -> string 
 	return "Use 'stury --help' for usage."
 }
 
-@(private = "file")
+@(private)
 suggest_format :: proc "contextless" (val: string, include_renderers: bool) -> string {
-	cands: [64]string = ---
+	cands: [128]string = ---
 	n := 0
 	add :: proc "contextless" (buf: []string, n: ^int, w: string) {
 		if n^ < len(buf) {
@@ -251,9 +251,11 @@ suggest_format :: proc "contextless" (val: string, include_renderers: bool) -> s
 		e, ok := engine.entry_of_id(id)
 		if !ok || e.name == "" { continue }
 		add(cands[:], &n, e.name)
+		for al in e.aliases { add(cands[:], &n, al) }
 		if id == .Json {
 			add(cands[:], &n, "ndjson")
 			add(cands[:], &n, "jsonl")
+			add(cands[:], &n, "json-seq")
 			add(cands[:], &n, "jsonseq")
 		} else if id == .Plain {
 			add(cands[:], &n, "dsv")
@@ -271,7 +273,7 @@ suggest_format :: proc "contextless" (val: string, include_renderers: bool) -> s
 SUBCMD_NAMES := [?]string{"check", "validate", "fmt", "edit", "diff", "inspect", "schema", "config", "serve", "completions", "help"}
 
 @(private = "file", rodata)
-HELP_TOPIC_NAMES := [?]string{"check", "validate", "fmt", "edit", "diff", "inspect", "schema", "config", "serve", "completions", "help", "sql", "jsonpath", "xpath", "css", "json", "csv", "yaml", "xml", "html", "toml", "columnar", "sheet", "parquet", "arrow", "xlsx", "ods"}
+HELP_TOPIC_NAMES := [?]string{"check", "validate", "fmt", "edit", "diff", "inspect", "schema", "config", "serve", "completions", "help", "sql", "jsonpath", "xpath", "css", "json", "jsonc", "json5", "csv", "yaml", "xml", "html", "toml", "dotenv", "ini", "hcl", "cbor", "msgpack", "columnar", "sheet", "parquet", "arrow", "xlsx", "ods"}
 
 @(private = "file", rodata)
 SCHEMA_VERB_NAMES := [?]string{"infer", "sample", "odin", "check", "diff"}
@@ -320,12 +322,17 @@ parse_help_args :: proc(o: ^Options, args: []string, help_idx: int) -> string {
 	case "xml":               o.command = .Run; o.help_topic = .Xml
 	case "html":              o.command = .Run; o.help_topic = .Html
 	case "toml":              o.command = .Run; o.help_topic = .Toml
+	case "dotenv", "env":     o.command = .Run; o.help_topic = .Dotenv
+	case "ini", "cfg":        o.command = .Run; o.help_topic = .Ini
+	case "hcl", "tf", "tfvars", "hcl2": o.command = .Run; o.help_topic = .Hcl
+	case "cbor":              o.command = .Run; o.help_topic = .Cbor
+	case "msgpack", "mpk":    o.command = .Run; o.help_topic = .Msgpack
 	case "columnar":          o.command = .Run; o.help_topic = .Columnar
 	case "parquet", "arrow":  o.command = .Run; o.help_topic = .Columnar
-	case "sheet", "xlsx", "ods": o.command = .Run; o.help_topic = .Sheet
+	case "sheet", "xlsx", "xlsm", "ods": o.command = .Run; o.help_topic = .Sheet
 	case "tsv":               o.command = .Run; o.help_topic = .Csv
 	case "yml":               o.command = .Run; o.help_topic = .Yaml
-	case "ndjson", "jsonl":   o.command = .Run; o.help_topic = .Json
+	case "ndjson", "jsonl", "jsonc", "json5": o.command = .Run; o.help_topic = .Json
 	case "htm":               o.command = .Run; o.help_topic = .Html
 	case:
 		if cand := engine.did_you_mean(topics[0], HELP_TOPIC_NAMES[:]); cand != "" {
@@ -976,7 +983,7 @@ parse_short :: proc(o: ^Options, args: []string, idx: ^int) -> string {
 		if a[k] != 'h' { o.any_flag_seen = true; o.non_config_flag_seen = true }
 		if a[k] != 'h' && a[k] != 'L' { o.non_serve_flag_seen = true }
 		switch a[k] {
-		case 'h': o.show_help = true
+		case 'h': o.show_help = true; o.concise_help = true
 		case 'V': o.show_version = true
 		case 'r': o.raw = true
 		case 'j': o.raw, o.join = true, true

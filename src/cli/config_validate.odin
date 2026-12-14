@@ -67,17 +67,8 @@ Config_Load_Ctx :: struct {
 
 @(private = "file")
 cfg_did_you_mean_format :: proc(raw: string, alloc: runtime.Allocator) -> string {
-	cands := make([dynamic]string, 0, 32, alloc)
-	defer delete(cands)
-	for id in engine.Format_Id {
-		if e, ok := engine.entry_of_id(id); ok && e.name != "" {
-			append(&cands, e.name)
-		}
-	}
-	for extra in ([?]string{"ndjson", "jsonl", "json-seq", "toml1.0"}) {
-		append(&cands, extra)
-	}
-	return engine.did_you_mean(raw, cands[:])
+	_ = alloc
+	return suggest_format(raw, false)
 }
 
 @(private)

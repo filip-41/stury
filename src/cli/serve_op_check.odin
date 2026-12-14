@@ -30,6 +30,7 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	defer tape.destroy_children(&ch)
 
 	has_schema, has_schema_file, has_schema_fmt, has_data, has_file, has_from, has_budget := false, false, false, false, false, false, false
+	has_max_errors, has_draft, has_format_assert := false, false, false
 	schema_node, data_node, budget_node := tape.NO_NODE, tape.NO_NODE, tape.NO_NODE
 	schema_file, file_path, from_str := "", "", ""
 	sfmt := Serve_Schema_Fmt.Json
@@ -83,12 +84,12 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		case "schema":
 			has_schema, schema_node = true, cv
 		case "schema_file":
-			s, sok := decode_node_str(doc, cv, alloc)
-			if !sok { serve_write_error(w, id_raw, "INVALID_REQUEST", `"schema_file" must be a string`, alloc = alloc); return }
+			s, sok := serve_field_str(doc, cv, "schema_file", w, id_raw, alloc)
+			if !sok { return }
 			schema_file, has_schema_file = s, true
 		case "schema_format":
-			s, sok := decode_node_str(doc, cv, alloc)
-			if !sok { serve_write_error(w, id_raw, "INVALID_REQUEST", `"schema_format" must be a string`, alloc = alloc); return }
+			s, sok := serve_field_str(doc, cv, "schema_format", w, id_raw, alloc)
+			if !sok { return }
 			defer delete(s, alloc)
 			sf, sfok := parse_schema_fmt(s)
 			if !sfok {
@@ -101,24 +102,16 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		case "data":
 			has_data, data_node = true, cv
 		case "file":
-			s, sok := decode_node_str(doc, cv, alloc)
-			if !sok { serve_write_error(w, id_raw, "INVALID_REQUEST", `"file" must be a string`, alloc = alloc); return }
+			s, sok := serve_field_str(doc, cv, "file", w, id_raw, alloc)
+			if !sok { return }
 			file_path, has_file = s, true
 		case "from":
-			s, sok := decode_node_str(doc, cv, alloc)
-			if !sok { serve_write_error(w, id_raw, "INVALID_REQUEST", `"from" must be a string`, alloc = alloc); return }
+			s, sok := serve_field_str(doc, cv, "from", w, id_raw, alloc)
+			if !sok { return }
 			from_str, has_from = s, true
 		case "dups":
-			s, sok := decode_node_str(doc, cv, alloc)
-			if !sok { serve_write_error(w, id_raw, "INVALID_REQUEST", `"dups" must be a string`, alloc = alloc); return }
-			defer delete(s, alloc)
-			dv, dok := parse_dups_str(s)
-			if !dok {
-				msg := fmt.aprintf("invalid dups policy %q", s, allocator = alloc)
-				defer delete(msg, alloc)
-				serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
-				return
-			}
+			dv, dok := serve_field_dups(doc, cv, w, id_raw, alloc)
+			if !dok { return }
 			dups = dv
 		case "max_errors":
 			v, vok := decode_node_u64(doc, cv)
@@ -126,10 +119,10 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 				serve_write_error(w, id_raw, "INVALID_REQUEST", `"max_errors" must be a positive integer`, alloc = alloc)
 				return
 			}
-			max_errors = int(v)
+			max_errors, has_max_errors = int(v), true
 		case "draft":
-			s, sok := decode_node_str(doc, cv, alloc)
-			if !sok { serve_write_error(w, id_raw, "INVALID_REQUEST", `"draft" must be a string`, alloc = alloc); return }
+			s, sok := serve_field_str(doc, cv, "draft", w, id_raw, alloc)
+			if !sok { return }
 			defer delete(s, alloc)
 			dv, dok := parse_draft_str(s)
 			if !dok {
@@ -138,11 +131,11 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 				serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
 				return
 			}
-			draft = dv
+			draft, has_draft = dv, true
 		case "format_assert":
-			b, bok := decode_node_bool(doc, cv)
-			if !bok { serve_write_error(w, id_raw, "INVALID_REQUEST", `"format_assert" must be a boolean`, alloc = alloc); return }
-			format_assert = b
+			b, bok := serve_field_bool(doc, cv, "format_assert", w, id_raw, alloc)
+			if !bok { return }
+			format_assert, has_format_assert = b, true
 		case "budget":
 			has_budget, budget_node = true, cv
 		}
@@ -157,31 +150,23 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 			serve_write_error(w, id_raw, "INVALID_REQUEST", `"schema_format" requires "schema" or "schema_file"`, alloc = alloc)
 			return
 		}
-		if (seen & ((1 << 9) | (1 << 10) | (1 << 11))) != 0 {
+		if has_max_errors || has_draft || has_format_assert {
 			serve_write_error(w, id_raw, "INVALID_REQUEST", `"draft", "format_assert", and "max_errors" require "schema" or "schema_file"`, alloc = alloc)
 			return
 		}
 	} else {
-		if (sfmt == .Ddl || sfmt == .Xsd || sfmt == .Dtd) && (seen & (1 << 10)) != 0 {
+		if (sfmt == .Ddl || sfmt == .Xsd || sfmt == .Dtd) && has_draft {
 			serve_write_error(w, id_raw, "INVALID_REQUEST", `"draft" only applies to JSON/YAML schemas`, alloc = alloc)
 			return
 		}
-		if sfmt == .Dtd && (seen & (1 << 11)) != 0 {
+		if sfmt == .Dtd && has_format_assert {
 			serve_write_error(w, id_raw, "INVALID_REQUEST", `"format_assert" does not apply to DTD schemas`, alloc = alloc)
 			return
 		}
 	}
 
-	eff_budget := srv.o.budget
-	if has_budget {
-		b, berr := parse_budget_obj(doc, budget_node, srv.o.budget, alloc)
-		if berr != "" {
-			defer delete(berr, alloc)
-			serve_write_error(w, id_raw, "INVALID_REQUEST", berr, alloc = alloc)
-			return
-		}
-		eff_budget = b
-	}
+	eff_budget, bok := serve_resolve_budget(srv, doc, has_budget, budget_node, w, id_raw, alloc)
+	if !bok { return }
 
 	from_spec := engine.spec_of_id(.Json)
 	if has_from {

@@ -12,7 +12,7 @@ write_version :: proc(w: io.Writer) -> bool {
 }
 
 @(private = "file")
-flag_value_hint :: proc "contextless" (f: Comp_Flag) -> string {
+flag_value_hint :: proc "contextless" (f: Comp_Flag, scope := Comp_Scope.Root) -> string {
 	switch f.val {
 	case .None:         return ""
 	case .File:         return "<file>"
@@ -21,6 +21,7 @@ flag_value_hint :: proc "contextless" (f: Comp_Flag) -> string {
 	case .Report:       return "<fmt>"
 	case .Compat:       return "<mode>"
 	case .Xml_Arrays:   return "<mode>"
+	case .Xml_Mixed:    return "<reject|allow>"
 	case .Yaml_Schema:  return "<schema>"
 	case .Dups:         return "<policy>"
 	case .Schema_Draft: return "<draft>"
@@ -32,7 +33,7 @@ flag_value_hint :: proc "contextless" (f: Comp_Flag) -> string {
 	case .Pair_File:    return "<k> <file>"
 	case .Any:
 		switch f.long {
-		case "indent", "threads", "max-errors", "count", "seed", "sample",
+		case "indent", "threads", "max-errors", "count", "seed", "sample", "header-row",
 		     "max-depth", "max-memory", "max-steps", "max-nodes", "expansion-limit",
 		     "max-cache", "max-request-bytes", "max-conns", "compress-level":
 			return "<N>"
@@ -43,16 +44,16 @@ flag_value_hint :: proc "contextless" (f: Comp_Flag) -> string {
 		case "glob":       return "<pat>"
 		case "with":       return "<k=[fmt:]f>"
 		case "sheet":      return "<name|idx>"
+		case "table":      return "<name>"
 		case "filter":     return "<expr>"
 		case "redact":     return "</ptr>"
 		case "key":        return "<[path=]k>"
 		case "package":    return "<name>"
 		case "root":       return "<name>"
-		case "xml-mixed":  return "<reject|allow>"
 		case "xpath-ns":   return "<p=uri>"
 		case "edit-docs":  return "<spec>"
 		case "no-format":  return "<fmt,...>"
-		case "range":      return "<L:C-L:C>"
+		case "range":      return "<L:C-L:C>" if scope == .Fmt else "<A1:Z9>"
 		}
 		return "<val>"
 	}
@@ -226,9 +227,9 @@ root_flag_group :: proc "contextless" (f: Comp_Flag) -> Root_Help_Group {
 }
 
 @(private = "file")
-write_flag_row :: proc(w: io.Writer, f: Comp_Flag, col, width: int) -> bool {
+write_flag_row :: proc(w: io.Writer, f: Comp_Flag, col, width: int, scope := Comp_Scope.Root) -> bool {
 	buf: [64]u8
-	vh := flag_value_hint(f)
+	vh := flag_value_hint(f, scope)
 	lhs: string
 	if f.short != "" && f.long != "" {
 		if vh != "" {
@@ -277,7 +278,7 @@ write_scope_flags :: proc(w: io.Writer, scope: Comp_Scope, width: int) -> bool {
 			if scope not_in f.scopes || f.hidden || root_flag_group(f) != g {
 				continue
 			}
-			if !write_flag_row(w, f, col, width) { return false }
+			if !write_flag_row(w, f, col, width, scope) { return false }
 		}
 	}
 	return true
@@ -325,6 +326,16 @@ topic_flag_relevant :: proc "contextless" (topic: Help_Topic, long: string) -> b
 		case "indent", "tab", "compact-output", "sort-keys", "ascii-output", "encoding-lossy", "facts":
 			return true
 		}
+	case .Dotenv, .Ini, .Hcl:
+		switch long {
+		case "indent", "tab", "compact-output", "sort-keys", "ascii-output", "encoding-lossy", "facts":
+			return true
+		}
+	case .Cbor, .Msgpack:
+		switch long {
+		case "facts", "where", "path-out":
+			return true
+		}
 	case .Columnar:
 		switch long {
 		case "facts":
@@ -332,7 +343,7 @@ topic_flag_relevant :: proc "contextless" (topic: Help_Topic, long: string) -> b
 		}
 	case .Sheet:
 		switch long {
-		case "sheet", "all-sheets", "header-row", "skip-hidden-sheets", "skip-hidden-rows", "skip-hidden-cols", "no-header", "out-no-header":
+		case "sheet", "all-sheets", "header-row", "table", "range", "overwrite-formulas", "skip-hidden-sheets", "skip-hidden-rows", "skip-hidden-cols", "no-header", "out-no-header":
 			return true
 		}
 	case .None, .Sql, .Jsonpath, .Xpath, .Css:
@@ -350,8 +361,13 @@ write_format_topic :: proc(w: io.Writer, topic: Help_Topic, width: int) -> bool 
 	case .Xml:      head = "XML 1.0 input and output\n"
 	case .Html:     head = "HTML5 input and output\n"
 	case .Toml:     head = "TOML 1.0 / 1.1 input and output\n"
+	case .Dotenv:   head = "dotenv (.env) key-value input and output\n"
+	case .Ini:      head = "INI (.ini / .cfg) section/key-value input and output\n"
+	case .Hcl:      head = "HCL2 / Terraform (.hcl / .tf / .tfvars) input and output\n"
+	case .Cbor:     head = "CBOR (RFC 8949: cbor, cbor:preferred, cbor:deterministic, cbor:length_first) binary input and output\n"
+	case .Msgpack:  head = "MessagePack (msgpack, msgpack:compact) binary input and output\n"
 	case .Columnar: head = "Parquet / Arrow IPC input and output\n"
-	case .Sheet:    head = "XLSX / ODS spreadsheet input and output\n"
+	case .Sheet:    head = "XLSX / ODS (and XLSM) spreadsheet input and output\n"
 	}
 	if head == "" { return true }
 	if !write_wrapped_lines(w, head, width) { return false }
@@ -359,7 +375,7 @@ write_format_topic :: proc(w: io.Writer, topic: Help_Topic, width: int) -> bool 
 	for g in Root_Help_Group {
 		any_in_group := false
 		for f in COMP_FLAGS {
-			if .Root in f.scopes && !f.hidden && topic_flag_relevant(topic, f.long) && root_flag_group(f) == g {
+			if (.Root in f.scopes || .Edit in f.scopes) && !f.hidden && topic_flag_relevant(topic, f.long) && root_flag_group(f) == g {
 				any_in_group = true
 				break
 			}
@@ -367,8 +383,8 @@ write_format_topic :: proc(w: io.Writer, topic: Help_Topic, width: int) -> bool 
 		if !any_in_group { continue }
 		if _, err := io.write_string(w, ROOT_GROUP_TITLES[g]); err != .None { return false }
 		for f in COMP_FLAGS {
-			if .Root not_in f.scopes || f.hidden || !topic_flag_relevant(topic, f.long) || root_flag_group(f) != g { continue }
-			if !write_flag_row(w, f, col, width) { return false }
+			if (.Root not_in f.scopes && .Edit not_in f.scopes) || f.hidden || !topic_flag_relevant(topic, f.long) || root_flag_group(f) != g { continue }
+			if !write_flag_row(w, f, col, width, .Root) { return false }
 		}
 	}
 	return write_wrapped_lines(w, "Note: per-format options are accepted by query, check, fmt, edit, and diff where applicable; run 'stury <subcommand> --help' for the full list.\n", width)
@@ -396,7 +412,24 @@ write_cmd_table :: proc(w: io.Writer, heading: string, cmds: []Comp_Cmd, width: 
 	return true
 }
 
-write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Schema_Verb.None, width := 0, use_tty := false, topic := Help_Topic.None) -> bool {
+@(private = "file")
+write_concise_root_flags :: proc(w: io.Writer, width: int) -> bool {
+	col := min(30, max(20, width / 2))
+	if _, err := io.write_string(w, "Common options:\n"); err != .None { return false }
+	for f in COMP_FLAGS {
+		if .Root not_in f.scopes || f.hidden { continue }
+		switch f.long {
+		case "from", "to", "compact-output", "raw-output", "slurp", "null-input", "raw-input",
+		     "from-file", "sql", "jsonpath", "xpath", "css", "repl", "follow", "each",
+		     "where", "explain", "sort-keys", "color-output", "monochrome-output",
+		     "exit-status", "threads", "version", "help":
+			if !write_flag_row(w, f, col, width, .Root) { return false }
+		}
+	}
+	return true
+}
+
+write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Schema_Verb.None, width := 0, use_tty := false, topic := Help_Topic.None, concise := false) -> bool {
 	if short {
 		#partial switch cmd {
 		case .Check:
@@ -407,6 +440,11 @@ write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Sc
 			if schema_verb == .Check {
 				SHORT_SCHEMA_CHECK :: "Usage: stury schema check [options] [file...]\nPass files/directories, pipe input, or use '-' to read from stdin.\nRun 'stury schema check --help' for all options.\n"
 				_, err := io.write_string(w, SHORT_SCHEMA_CHECK)
+				return err == .None
+			}
+			if schema_verb == .Infer {
+				SHORT_SCHEMA_INFER :: "Usage: stury schema infer [options] [file...]\nPass files/directories, pipe input, or use '-' to read from stdin.\nRun 'stury schema infer --help' for all options.\n"
+				_, err := io.write_string(w, SHORT_SCHEMA_INFER)
 				return err == .None
 			}
 		case .Fmt:
@@ -480,11 +518,15 @@ write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Sc
 		case .Jsonpath: return write_wrapped_lines(w, HELP_JSONPATH, eff_w)
 		case .Xpath:    return write_wrapped_lines(w, HELP_XPATH, eff_w)
 		case .Css:      return write_wrapped_lines(w, HELP_CSS, eff_w)
-		case .Json, .Csv, .Yaml, .Xml, .Html, .Toml, .Columnar, .Sheet:
+		case .Json, .Csv, .Yaml, .Xml, .Html, .Toml, .Dotenv, .Ini, .Hcl, .Cbor, .Msgpack, .Columnar, .Sheet:
 			return write_format_topic(w, topic, eff_w)
 		}
 		if !write_wrapped_lines(w, HELP_MAIN_HEAD, eff_w) { return false }
 		if !write_cmd_table(w, "Subcommands:\n", COMP_SUBCOMMANDS[:], eff_w) { return false }
+		if concise {
+			if !write_concise_root_flags(w, eff_w) { return false }
+			return write_wrapped_lines(w, "Run 'stury --help' for all options, or 'stury help <subcommand|topic>' for focused help.\n", eff_w)
+		}
 		if !write_scope_flags(w, .Root, eff_w) { return false }
 		return write_wrapped_lines(w, HELP_MAIN_FOOT, eff_w)
 	}
@@ -503,6 +545,7 @@ HELP_MAIN_HEAD :: "stury - JSON, JSONC, JSON5, TOML, dotenv, INI, HCL, XML, CSV/
         stury help [subcommand]
         stury help <sql|jsonpath|xpath|css>
         stury help <json|csv|yaml|xml|html|toml|columnar|sheet>
+        stury help <dotenv|ini|hcl|cbor|msgpack>
         stury help schema <infer|sample|odin|check|diff>
 `
 

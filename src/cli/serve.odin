@@ -637,6 +637,57 @@ serve_handle_request :: proc(srv: ^Serve_State, line: []u8, w: ^Serve_Writer, re
 	}
 }
 
+@(private)
+serve_field_str :: proc(doc: ^tape.Document, cv: tape.Node_Index, name: string, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) -> (string, bool) {
+	s, ok := decode_node_str(doc, cv, alloc)
+	if !ok {
+		msg := fmt.aprintf("%q must be a string", name, allocator = alloc)
+		defer delete(msg, alloc)
+		serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
+		return "", false
+	}
+	return s, true
+}
+
+@(private)
+serve_field_bool :: proc(doc: ^tape.Document, cv: tape.Node_Index, name: string, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) -> (bool, bool) {
+	b, ok := decode_node_bool(doc, cv)
+	if !ok {
+		msg := fmt.aprintf("%q must be a boolean", name, allocator = alloc)
+		defer delete(msg, alloc)
+		serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
+		return false, false
+	}
+	return b, true
+}
+
+@(private)
+serve_field_dups :: proc(doc: ^tape.Document, cv: tape.Node_Index, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) -> (tape.Duplicates, bool) {
+	s, sok := serve_field_str(doc, cv, "dups", w, id_raw, alloc)
+	if !sok { return .Default, false }
+	defer delete(s, alloc)
+	dv, dok := parse_dups_str(s)
+	if !dok {
+		msg := fmt.aprintf("invalid dups policy %q", s, allocator = alloc)
+		defer delete(msg, alloc)
+		serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
+		return .Default, false
+	}
+	return dv, true
+}
+
+@(private)
+serve_resolve_budget :: proc(srv: ^Serve_State, doc: ^tape.Document, has_budget: bool, budget_node: tape.Node_Index, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) -> (tape.Budget, bool) {
+	if !has_budget { return srv.o.budget, true }
+	b, berr := parse_budget_obj(doc, budget_node, srv.o.budget, alloc)
+	if berr != "" {
+		defer delete(berr, alloc)
+		serve_write_error(w, id_raw, "INVALID_REQUEST", berr, alloc = alloc)
+		return {}, false
+	}
+	return b, true
+}
+
 // ---- Shared connection slot & NDJSON framing helpers (Unix sockets + Windows named pipes)
 
 @(private)

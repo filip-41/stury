@@ -226,7 +226,7 @@ run_with_options :: proc(
 			case opts.css:      topic = .Css
 			}
 		}
-		return check_stdout_write(write_help(stdout_w, opts.command, false, opts.schema_verb, use_tty = stdout_is_tty, topic = topic), stdout_w, stderr_w, wrote_ptr)
+		return check_stdout_write(write_help(stdout_w, opts.command, false, opts.schema_verb, use_tty = stdout_is_tty, topic = topic, concise = opts.concise_help), stdout_w, stderr_w, wrote_ptr)
 	}
 	if opts.show_version {
 		return check_stdout_write(write_version(stdout_w), stdout_w, stderr_w, wrote_ptr)
@@ -278,6 +278,10 @@ run_with_options :: proc(
 	}
 	if opts.command == .Inspect && len(opts.files) == 0 && opts.files_from == "" && stdin_kind == .Tty && stdout_is_tty {
 		_ = write_help(stderr_w, .Inspect, false)
+		return EXIT_USAGE
+	}
+	if opts.command == .Schema && opts.schema_verb == .Infer && len(opts.files) == 0 && opts.files_from == "" && stdin_kind == .Tty {
+		_ = write_help(stderr_w, .Schema, true, .Infer)
 		return EXIT_USAGE
 	}
 	if opts.has_to {
@@ -565,7 +569,7 @@ main :: proc() {
 			os.exit(write_stdout_fast(BUILD_CONFIG_LINE))
 		case "--help", "-h", "help":
 			sb := strings.builder_make(0, 8192, context.allocator)
-			_ = write_help(strings.to_writer(&sb), .Run, use_tty = os.is_tty(os.stdout))
+			_ = write_help(strings.to_writer(&sb), .Run, use_tty = os.is_tty(os.stdout), concise = os.args[1] == "-h")
 			os.exit(write_stdout_fast(strings.to_string(sb)))
 		}
 	}
