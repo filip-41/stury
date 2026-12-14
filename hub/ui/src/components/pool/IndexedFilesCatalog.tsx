@@ -6,16 +6,23 @@ import {
   SlidersHorizontal,
   Terminal,
 } from 'lucide-react';
-import type { FileEntry, SourceInfo } from '../../types';
+import type { AccessLevel, FileEntry, SourceInfo } from '../../types';
 import { formatBytes } from '../../api';
-import { formatBadgeClass, formatDotColor, formatLabel } from '../../formats';
-import {
-  accessBadgeClass,
-  accessLabel,
-  type FormatDistributionItem,
-} from './poolUtils';
+import { formatDotColor, formatLabel } from '../../formats';
+import { accessLabel, type FormatDistributionItem } from './poolUtils';
 
 type FileSortKey = 'path' | 'size' | 'format' | 'rows' | 'mtime';
+
+function accessDotClass(access: AccessLevel): string {
+  switch (access) {
+    case 'read_write':
+      return 'bg-success';
+    case 'read_only':
+      return 'bg-primary';
+    case 'excluded':
+      return 'bg-outline';
+  }
+}
 
 interface IndexedFilesCatalogProps {
   files: FileEntry[];
@@ -88,16 +95,16 @@ export function IndexedFilesCatalog({
 
   return (
     <div className="animate-view-in h-full flex flex-col bg-surface overflow-hidden">
-      {/* Search, Format Pills & Sort Toolbar */}
-      <div className="px-4 md:px-6 py-2.5 border-b border-outline-variant bg-surface-container-low/50 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
-        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar max-w-full py-0.5">
+      {/* Search, Format Filter & Sort Toolbar */}
+      <div className="px-5 md:px-7 py-2.5 border-b border-outline-variant/60 bg-surface-container-low/40 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
+        <div className="flex items-center gap-1 overflow-x-auto no-scrollbar max-w-full py-0.5">
           <button
             type="button"
             onClick={() => onFormatFilterChange('all')}
-            className={`px-2.5 py-1 rounded-sm text-xs font-medium whitespace-nowrap transition-colors ${
+            className={`px-2 py-1 rounded-sm text-xs whitespace-nowrap transition-colors ${
               formatFilter === 'all'
-                ? 'bg-primary text-on-primary font-semibold'
-                : 'bg-surface border border-outline-variant text-on-surface-variant hover:text-on-surface'
+                ? 'bg-surface-container text-on-surface font-medium'
+                : 'text-on-surface-variant hover:text-on-surface hover:bg-surface-container/50'
             }`}
           >
             All ({files.length})
@@ -109,10 +116,10 @@ export function IndexedFilesCatalog({
                 key={f.fmt}
                 type="button"
                 onClick={() => onFormatFilterChange(active ? 'all' : f.fmt)}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-sm text-xs font-mono whitespace-nowrap border transition-colors ${
+                className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-sm text-xs font-mono whitespace-nowrap transition-colors ${
                   active
-                    ? 'bg-surface-container-high border-primary/60 text-primary font-semibold'
-                    : 'bg-surface border-outline-variant text-on-surface-variant hover:text-on-surface'
+                    ? 'bg-surface-container text-primary font-medium'
+                    : 'text-on-surface-variant hover:text-on-surface hover:bg-surface-container/50'
                 }`}
               >
                 <span
@@ -127,7 +134,7 @@ export function IndexedFilesCatalog({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
-          <div className="relative flex-1 sm:w-56">
+          <div className="relative flex-1 sm:w-60">
             <Search className="w-3.5 h-3.5 text-on-surface-variant absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
@@ -162,10 +169,10 @@ export function IndexedFilesCatalog({
         </div>
       </div>
 
-      {/* File Catalog */}
+      {/* Full-Width Flat File Catalog */}
       <div className="flex-1 overflow-y-auto">
-        <div className="max-w-6xl px-4 md:px-8 py-5 space-y-3">
-          <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <div className="w-full px-5 md:px-7 py-5 md:py-6 space-y-3">
+          <div className="flex flex-wrap items-baseline justify-between gap-2 pb-3 border-b border-outline-variant/60">
             <h1 className="font-headline text-headline-md font-semibold text-on-surface">
               Indexed Files
             </h1>
@@ -176,27 +183,28 @@ export function IndexedFilesCatalog({
           </div>
 
           {filteredFiles.length === 0 ? (
-            <div className="py-14 px-4 rounded-md border border-dashed border-outline-variant text-center text-xs text-on-surface-variant space-y-2.5">
+            <div className="py-14 px-4 text-center text-xs text-on-surface-variant space-y-2.5">
               <div>
                 {files.length === 0
                   ? 'No files are indexed in this workspace yet. Mount a local directory or add files to your workspace folder.'
                   : 'No indexed files match your current search or format filter.'}
               </div>
-              {files.length > 0 && (formatFilter !== 'all' || fileSearch.trim() !== '') && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setFileSearch('');
-                    onFormatFilterChange('all');
-                  }}
-                  className="btn-press inline-flex items-center px-3 py-1 rounded-sm bg-surface-container border border-outline-variant text-xs font-medium text-primary hover:bg-surface-container-high"
-                >
-                  Reset filters
-                </button>
-              )}
+              {files.length > 0 &&
+                (formatFilter !== 'all' || fileSearch.trim() !== '') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFileSearch('');
+                      onFormatFilterChange('all');
+                    }}
+                    className="btn-press inline-flex items-center px-3 py-1 rounded-sm bg-surface-container border border-outline-variant text-xs font-medium text-primary hover:bg-surface-container-high"
+                  >
+                    Reset filters
+                  </button>
+                )}
             </div>
           ) : (
-            <div className="rounded-md border border-outline-variant bg-surface-container-low/60 divide-y divide-outline-variant/60 overflow-hidden">
+            <div className="divide-y divide-outline-variant/50 border-b border-outline-variant/50">
               {filteredFiles.map((file) => {
                 const srcDisplay =
                   sourceNameById.get(file.source_id) ?? file.source_id;
@@ -211,87 +219,83 @@ export function IndexedFilesCatalog({
                   ? file.path.slice(file.path.lastIndexOf('/') + 1)
                   : file.path;
 
+                const telemetryParts: string[] = [];
+                if (file.row_count !== undefined && file.row_count > 0) {
+                  telemetryParts.push(
+                    `${file.row_count.toLocaleString()} rows`,
+                  );
+                }
+                if ((file.sheets_count ?? 0) > 0) {
+                  telemetryParts.push(
+                    `${file.sheets_count} ${file.sheets_count === 1 ? 'sheet' : 'sheets'}`,
+                  );
+                }
+                if ((file.tables_count ?? 0) > 0) {
+                  telemetryParts.push(
+                    `${file.tables_count} ${file.tables_count === 1 ? 'table' : 'tables'}`,
+                  );
+                }
+                if (file.has_formulas) telemetryParts.push('fx');
+                if (file.is_binary) telemetryParts.push('binary');
+
                 return (
                   <div
                     key={file.path}
                     onDoubleClick={() => onOpenFile(file.path)}
-                    className="group px-3.5 py-2.5 flex flex-col md:flex-row md:items-center justify-between gap-2.5 hover:bg-surface-container/70 transition-colors"
+                    className="group py-2.5 px-2 -mx-2 flex flex-col md:flex-row md:items-center justify-between gap-2 hover:bg-surface-container-low/70 transition-colors"
                   >
-                    {/* File Identity + Telemetry Chips */}
-                    <div className="flex items-start md:items-center gap-2.5 md:gap-3 min-w-0 flex-1">
-                      <span
-                        className={`shrink-0 mt-0.5 md:mt-0 min-w-[4rem] text-center font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded-xs border uppercase ${formatBadgeClass(
-                          file.format,
-                        )}`}
-                      >
-                        {formatLabel(file.format)}
+                    {/* Format Dot+Label + Path + Source + Inline Telemetry */}
+                    <div className="flex items-start md:items-center gap-3 min-w-0 flex-1">
+                      <span className="shrink-0 mt-0.5 md:mt-0 w-16 inline-flex items-center gap-1.5 font-mono text-[10.5px] uppercase text-on-surface-variant">
+                        <span
+                          className="w-1.5 h-1.5 rounded-full shrink-0"
+                          style={{ backgroundColor: formatDotColor(file.format) }}
+                        />
+                        <span className="truncate">
+                          {formatLabel(file.format)}
+                        </span>
                       </span>
 
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                          <button
-                            type="button"
-                            onClick={() => onOpenFile(file.path)}
-                            className="font-mono text-xs text-on-surface hover:text-primary transition-colors text-left truncate max-w-full"
-                            title={file.path}
-                          >
-                            {dir && (
-                              <span className="text-on-surface-variant">
-                                {dir}
-                              </span>
-                            )}
-                            <span className="font-medium">{basename}</span>
-                          </button>
-                          <span className="text-[10.5px] px-1.5 py-[1px] rounded-xs bg-surface border border-outline-variant/70 text-on-surface-variant shrink-0">
-                            {srcDisplay}
-                          </span>
-                        </div>
+                      <div className="min-w-0 flex-1 flex flex-col sm:flex-row sm:items-baseline gap-x-3 gap-y-0.5">
+                        <button
+                          type="button"
+                          onClick={() => onOpenFile(file.path)}
+                          className="font-mono text-xs text-on-surface hover:text-primary transition-colors text-left truncate max-w-full"
+                          title={file.path}
+                        >
+                          {dir && (
+                            <span className="text-on-surface-variant">
+                              {dir}
+                            </span>
+                          )}
+                          <span className="font-medium">{basename}</span>
+                        </button>
 
-                        <div className="flex flex-wrap items-center gap-1.5 mt-1">
-                          {file.row_count !== undefined && file.row_count > 0 && (
-                            <span className="font-mono text-[10px] px-1.5 py-[1px] rounded-xs bg-surface-container text-primary/90 tabular-nums">
-                              {file.row_count.toLocaleString()} rows
-                            </span>
-                          )}
-                          {(file.sheets_count ?? 0) > 0 && (
-                            <span className="font-mono text-[10px] px-1.5 py-[1px] rounded-xs bg-success-container/60 text-on-success-container tabular-nums">
-                              {file.sheets_count}{' '}
-                              {file.sheets_count === 1 ? 'sheet' : 'sheets'}
-                            </span>
-                          )}
-                          {(file.tables_count ?? 0) > 0 && (
-                            <span className="font-mono text-[10px] px-1.5 py-[1px] rounded-xs bg-secondary-container/70 text-on-secondary-container tabular-nums">
-                              {file.tables_count}{' '}
-                              {file.tables_count === 1 ? 'table' : 'tables'}
-                            </span>
-                          )}
-                          {file.has_formulas && (
-                            <span className="font-mono text-[10px] px-1.5 py-[1px] rounded-xs bg-secondary-container text-secondary border border-secondary/30">
-                              fx formulas
-                            </span>
-                          )}
-                          {file.is_binary && (
-                            <span className="font-mono text-[10px] px-1.5 py-[1px] rounded-xs bg-surface border border-outline-variant text-on-surface-variant">
-                              binary
-                            </span>
-                          )}
-                        </div>
+                        <span className="text-[11px] text-on-surface-variant/75 shrink-0 truncate">
+                          {srcDisplay}
+                        </span>
+
+                        {telemetryParts.length > 0 && (
+                          <span className="font-mono text-[11px] text-on-surface-variant tabular-nums truncate">
+                            {telemetryParts.join(' · ')}
+                          </span>
+                        )}
                       </div>
                     </div>
 
-                    {/* Size Mini-Bar + Access Badge + Quick Actions (clean full-width row on mobile) */}
-                    <div className="flex flex-wrap items-center justify-between md:justify-end gap-2.5 sm:gap-3 shrink-0">
-                      <div className="w-20 sm:w-24 flex flex-col items-start md:items-end gap-1">
+                    {/* Size + Access + Quick Actions */}
+                    <div className="flex flex-wrap items-center justify-between md:justify-end gap-3 shrink-0">
+                      <div className="w-20 flex flex-col items-start md:items-end gap-1">
                         <span className="font-mono text-[11px] text-on-surface-variant tabular-nums">
                           {formatBytes(file.size)}
                         </span>
-                        <div className="w-full h-1 rounded-full bg-surface overflow-hidden">
+                        <div className="w-full h-0.5 rounded-full bg-surface-container overflow-hidden">
                           <div
                             className="h-full rounded-full transition-all"
                             style={{
                               width: `${sizeRatio}%`,
                               backgroundColor: formatDotColor(file.format),
-                              opacity: 0.85,
+                              opacity: 0.75,
                             }}
                           />
                         </div>
@@ -306,18 +310,19 @@ export function IndexedFilesCatalog({
                             ? 'Read-only mount'
                             : 'Click to toggle MCP exposure access'
                         }
-                        className={`text-[10.5px] font-medium px-2 py-0.5 rounded-xs border whitespace-nowrap disabled:opacity-60 disabled:cursor-not-allowed transition-opacity hover:opacity-85 ${accessBadgeClass(
-                          file.access,
-                        )}`}
+                        className="inline-flex items-center gap-1.5 w-24 text-[11px] text-on-surface-variant hover:text-on-surface whitespace-nowrap disabled:opacity-60 disabled:cursor-not-allowed transition-colors"
                       >
-                        {accessLabel(file.access)}
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full shrink-0 ${accessDotClass(file.access)}`}
+                        />
+                        <span>{accessLabel(file.access)}</span>
                       </button>
 
                       <div className="flex items-center gap-1 opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 transition-opacity">
                         <button
                           type="button"
                           onClick={() => onOpenFile(file.path)}
-                          className="btn-press inline-flex items-center gap-1 px-2 py-1 rounded-xs bg-surface-container border border-outline-variant text-[11px] font-medium text-primary hover:bg-surface-container-high"
+                          className="btn-press inline-flex items-center gap-1 px-2 py-1 rounded-xs text-[11px] font-medium text-primary hover:bg-surface-container transition-colors"
                         >
                           <FolderOpen className="w-3 h-3" />
                           <span>Open</span>
@@ -325,7 +330,7 @@ export function IndexedFilesCatalog({
                         <button
                           type="button"
                           onClick={() => onQueryFile(file.path)}
-                          className="btn-press inline-flex items-center gap-1 px-2 py-1 rounded-xs bg-surface-container border border-outline-variant text-[11px] font-medium text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high"
+                          className="btn-press inline-flex items-center gap-1 px-2 py-1 rounded-xs text-[11px] font-medium text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors"
                         >
                           <Terminal className="w-3 h-3" />
                           <span>Query</span>
@@ -333,7 +338,7 @@ export function IndexedFilesCatalog({
                         <button
                           type="button"
                           onClick={() => onValidateFile(file.path)}
-                          className="btn-press inline-flex items-center gap-1 px-2 py-1 rounded-xs bg-surface-container border border-outline-variant text-[11px] font-medium text-on-surface-variant hover:text-secondary hover:bg-surface-container-high"
+                          className="btn-press inline-flex items-center gap-1 px-2 py-1 rounded-xs text-[11px] font-medium text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors"
                         >
                           <ShieldCheck className="w-3 h-3" />
                           <span>Validate</span>

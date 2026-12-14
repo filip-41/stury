@@ -903,7 +903,7 @@ export function QueryView({
 
               {/* Output Body (gently dims on re-run without layout jump) */}
               <div
-                className={`flex-1 min-h-0 overflow-hidden flex flex-col bg-surface transition-opacity duration-150 ${
+                className={`animate-content-fade flex-1 min-h-0 overflow-hidden flex flex-col bg-surface transition-opacity duration-150 ${
                   running ? 'opacity-60' : 'opacity-100'
                 }`}
               >
@@ -923,7 +923,7 @@ export function QueryView({
                     {formatError}
                   </div>
                 ) : formattedRes?.is_binary ? (
-                  <div className="flex-1 overflow-auto">
+                  <div className="animate-content-fade flex-1 overflow-auto">
                     <BinaryOutputCard
                       title={`Binary ${fmtOpts.target.toUpperCase()} Output Ready`}
                       format={fmtOpts.target}
@@ -945,10 +945,12 @@ export function QueryView({
                     />
                   </div>
                 ) : (
-                  <CodeViewer
-                    content={formattedRes?.content ?? ''}
-                    format={fmtOpts.target}
-                  />
+                  <div className="animate-content-fade flex-1 min-h-0 flex flex-col">
+                    <CodeViewer
+                      content={formattedRes?.content ?? ''}
+                      format={fmtOpts.target}
+                    />
+                  </div>
                 )}
               </div>
             </>

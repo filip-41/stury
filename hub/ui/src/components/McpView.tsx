@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   Check,
@@ -10,10 +10,7 @@ import {
   Lock,
   Radio,
   Search,
-  ShieldAlert,
-  ShieldCheck,
   Terminal,
-  Wrench,
 } from 'lucide-react';
 import type {
   ActivityEntry,
@@ -199,16 +196,6 @@ export function McpView({
   const mcpTools = mcpConfig?.tools ?? [];
   const enabledCount = mcpTools.filter((t) => t.enabled).length;
 
-  // Only stagger tool cards on initial gateway reveal, never on filter/search updates
-  const hasMountedGatewayRef = useRef(false);
-  useEffect(() => {
-    if (subView === 'gateway') {
-      if (mcpTools.length > 0) hasMountedGatewayRef.current = true;
-    } else {
-      hasMountedGatewayRef.current = false;
-    }
-  }, [subView, mcpTools.length]);
-  const shouldStaggerTools = !hasMountedGatewayRef.current;
   const mcpHttpUrl = `${window.location.origin}${mcpConfig?.endpoint_path ?? workspace?.mcp_endpoint ?? '/mcp'}`;
   const mcpStdioCmd =
     mcpConfig?.stdio_command ??
@@ -275,7 +262,6 @@ export function McpView({
     return Array.from(set).sort();
   }, [activity]);
 
-  // Reset stale activityToolFilter if the tool ages out of the ring buffer
   useEffect(() => {
     if (
       activityToolFilter !== 'all' &&
@@ -312,18 +298,16 @@ export function McpView({
         className="animate-view-in h-full flex flex-col bg-surface overflow-hidden"
       >
         {/* Filter Sub-bar */}
-        <div className="px-4 md:px-6 py-2.5 border-b border-outline-variant bg-surface-container-low/50 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="inline-flex items-center gap-1.5 px-2 py-1 rounded-sm bg-surface-container border border-outline-variant text-[11px] font-mono">
+        <div className="px-5 md:px-7 py-2.5 border-b border-outline-variant/60 bg-surface-container-low/40 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="inline-flex items-center gap-1.5 text-xs text-on-surface-variant">
               <span
                 className={`w-1.5 h-1.5 rounded-full ${
                   sseConnected ? 'bg-success animate-pulse' : 'bg-warning'
                 }`}
               />
-              <span className="text-on-surface">
-                {sseConnected ? 'Live SSE' : 'Reconnecting'}
-              </span>
-            </div>
+              <span>{sseConnected ? 'Live' : 'Reconnecting'}</span>
+            </span>
 
             <SegmentedControl
               ariaLabel="Filter activity by status"
@@ -353,7 +337,7 @@ export function McpView({
             </select>
           </div>
 
-          <div className="relative w-full sm:w-56">
+          <div className="relative w-full sm:w-60">
             <Search className="w-3.5 h-3.5 text-on-surface-variant absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
@@ -365,16 +349,17 @@ export function McpView({
           </div>
         </div>
 
-        {/* Feed */}
+        {/* Full-width Flat Feed */}
         <div className="flex-1 overflow-y-auto">
-          <div className="max-w-5xl px-4 md:px-8 py-5 space-y-4">
-            <div className="flex items-baseline justify-between gap-3 pb-2 border-b border-outline-variant">
+          <div className="w-full px-5 md:px-7 py-5 md:py-6 space-y-4">
+            <div className="flex items-baseline justify-between gap-3 pb-3 border-b border-outline-variant/60">
               <div>
                 <h1 className="font-headline text-headline-md font-semibold text-on-surface">
                   Agent Activity
                 </h1>
                 <p className="text-xs text-on-surface-variant mt-0.5">
-                  Real-time audit trail of MCP tool invocations and workspace operations.
+                  Real-time audit trail of MCP tool invocations and workspace
+                  operations.
                 </p>
               </div>
               <span className="font-mono text-xs text-on-surface-variant tabular-nums shrink-0">
@@ -383,8 +368,8 @@ export function McpView({
             </div>
 
             {filteredActivity.length === 0 ? (
-              <div className="py-14 rounded-md border border-dashed border-outline-variant bg-surface-container-low/40 flex flex-col items-center justify-center gap-2 text-center px-4">
-                <Activity className="w-5 h-5 text-on-surface-variant/70" />
+              <div className="py-16 flex flex-col items-center justify-center gap-2 text-center px-4">
+                <Activity className="w-5 h-5 text-on-surface-variant/60" />
                 <p className="text-sm font-medium text-on-surface">
                   {activity.length === 0
                     ? 'No agent activity yet'
@@ -392,13 +377,16 @@ export function McpView({
                 </p>
                 <p className="text-xs text-on-surface-variant max-w-md">
                   Connect an MCP client to{' '}
-                  <code className="font-mono text-primary">{mcpHttpUrl}</code> or
-                  run <code className="font-mono text-on-surface">stury-hub mcp</code>{' '}
+                  <code className="font-mono text-primary">{mcpHttpUrl}</code>{' '}
+                  or run{' '}
+                  <code className="font-mono text-on-surface">
+                    stury-hub mcp
+                  </code>{' '}
                   to see live calls stream here.
                 </p>
               </div>
             ) : (
-              <div className="rounded-md border border-outline-variant bg-surface-container-low/50 divide-y divide-outline-variant/60 overflow-hidden">
+              <div className="divide-y divide-outline-variant/50 border-b border-outline-variant/50">
                 {filteredActivity.map((item) => {
                   const isErr = item.status !== 'ok';
                   const expanded = expandedActivityId === item.id;
@@ -406,7 +394,10 @@ export function McpView({
                     item.target && filePathSet.has(item.target),
                   );
                   return (
-                    <div key={item.id} className="transition-colors hover:bg-surface-container-low">
+                    <div
+                      key={item.id}
+                      className="transition-colors hover:bg-surface-container-low/60"
+                    >
                       <div
                         role="button"
                         tabIndex={0}
@@ -419,10 +410,10 @@ export function McpView({
                             setExpandedActivityId(expanded ? null : item.id);
                           }
                         }}
-                        className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 cursor-pointer"
+                        className="py-3 px-2 -mx-2 flex flex-wrap items-center justify-between gap-2 cursor-pointer"
                       >
                         <div className="flex items-start gap-2.5 min-w-0 flex-1">
-                          <span className="mt-1 text-on-surface-variant shrink-0">
+                          <span className="mt-0.5 text-on-surface-variant shrink-0">
                             {expanded ? (
                               <ChevronDown className="w-3.5 h-3.5" />
                             ) : (
@@ -430,45 +421,44 @@ export function McpView({
                             )}
                           </span>
                           <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-2">
+                            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
                               <span
-                                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-xs font-mono text-[10px] border ${
-                                  isErr
-                                    ? 'bg-error-container text-on-error-container border-error/35'
-                                    : 'bg-success-container text-on-success-container border-success/35'
+                                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                  isErr ? 'bg-error' : 'bg-success'
                                 }`}
-                              >
-                                <span
-                                  className={`w-1.5 h-1.5 rounded-full ${
-                                    isErr ? 'bg-error' : 'bg-success'
-                                  }`}
-                                />
-                                {isErr ? 'error' : 'ok'}
-                              </span>
-                              <span className="font-mono text-xs font-semibold text-primary">
+                                title={isErr ? 'Error' : 'Success'}
+                              />
+                              <span className="font-mono text-xs font-medium text-on-surface">
                                 {item.tool}
                               </span>
-                              <span className="font-mono text-[11px] px-1.5 py-0.5 rounded-xs bg-surface-container text-secondary">
+                              {isErr && (
+                                <span className="font-mono text-[11px] text-error">
+                                  error
+                                </span>
+                              )}
+                              <span className="font-mono text-[11px] text-on-surface-variant">
                                 {item.actor}
                               </span>
                               {item.target &&
                                 (targetExists ? (
-                                    <button
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        onOpenFile(item.target!);
-                                      }}
-                                      className="inline-flex items-center gap-1 font-mono text-xs text-on-surface hover:text-primary hover:underline truncate max-w-[200px] sm:max-w-xs"
-                                    >
-                                      <FileCode2 className="w-3 h-3 shrink-0 text-on-surface-variant" />
-                                      <span className="truncate">{item.target}</span>
-                                    </button>
-                                  ) : (
-                                    <span className="font-mono text-xs text-on-surface-variant truncate max-w-[200px] sm:max-w-xs">
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onOpenFile(item.target!);
+                                    }}
+                                    className="inline-flex items-center gap-1 font-mono text-xs text-primary/90 hover:text-primary hover:underline truncate max-w-[240px] sm:max-w-md"
+                                  >
+                                    <FileCode2 className="w-3 h-3 shrink-0 opacity-75" />
+                                    <span className="truncate">
                                       {item.target}
                                     </span>
-                                  ))}
+                                  </button>
+                                ) : (
+                                  <span className="font-mono text-xs text-on-surface-variant truncate max-w-[240px] sm:max-w-md">
+                                    {item.target}
+                                  </span>
+                                ))}
                             </div>
                             <p
                               className={`text-xs mt-1 truncate ${
@@ -480,10 +470,8 @@ export function McpView({
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-3 shrink-0 font-mono text-[11px] text-on-surface-variant tabular-nums pl-6 sm:pl-0">
-                          <span className="px-1.5 py-0.5 rounded-xs bg-surface border border-outline-variant/80">
-                            {item.elapsed_ms.toFixed(1)} ms
-                          </span>
+                        <div className="flex items-center gap-4 shrink-0 font-mono text-[11px] text-on-surface-variant tabular-nums pl-6 sm:pl-0">
+                          <span>{item.elapsed_ms.toFixed(1)} ms</span>
                           <RelativeTime
                             timestamp={item.timestamp}
                             className="w-16 text-right"
@@ -492,14 +480,18 @@ export function McpView({
                       </div>
 
                       {expanded && (
-                        <div className="animate-view-in px-4 pb-3 pt-1 ml-6 border-t border-outline-variant/50 bg-surface/60 text-xs space-y-2">
+                        <div className="animate-view-in px-4 pb-3 pt-2 ml-4 border-t border-outline-variant/50 text-xs space-y-2">
                           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 font-mono text-[11px]">
                             <div>
-                              <span className="text-on-surface-variant">Event ID: </span>
+                              <span className="text-on-surface-variant">
+                                Event ID:{' '}
+                              </span>
                               <span className="text-on-surface">{item.id}</span>
                             </div>
                             <div>
-                              <span className="text-on-surface-variant">Timestamp: </span>
+                              <span className="text-on-surface-variant">
+                                Timestamp:{' '}
+                              </span>
                               <span className="text-on-surface">
                                 {new Date(
                                   item.timestamp < 1e12
@@ -509,13 +501,15 @@ export function McpView({
                               </span>
                             </div>
                             <div>
-                              <span className="text-on-surface-variant">Latency: </span>
-                              <span className="text-primary">
+                              <span className="text-on-surface-variant">
+                                Latency:{' '}
+                              </span>
+                              <span className="text-on-surface">
                                 {item.elapsed_ms.toFixed(2)} ms
                               </span>
                             </div>
                           </div>
-                          <div className="rounded-sm bg-surface-container-low border border-outline-variant p-2.5 font-mono text-[11.5px] text-on-surface whitespace-pre-wrap break-words">
+                          <div className="rounded-sm bg-surface-container-low/70 border border-outline-variant/70 p-2.5 font-mono text-[11.5px] text-on-surface whitespace-pre-wrap break-words">
                             {item.summary}
                           </div>
                         </div>
@@ -531,34 +525,35 @@ export function McpView({
     );
   }
 
-  // ---- Gateway & Tools Subview (Item 7)
+  // ---- Gateway & Tools Subview
   return (
     <div
       key="gateway"
       className="animate-view-in h-full overflow-y-auto bg-surface"
     >
-      <div className="max-w-5xl px-4 md:px-8 py-6 space-y-6">
-        {/* Hero MCP Endpoint Banner */}
-        <section className="rounded-md border border-outline-variant bg-surface-container-low p-4 md:p-5 space-y-4">
+      <div className="w-full px-5 md:px-7 py-5 md:py-6 space-y-7">
+        {/* Flat Full-Width Header */}
+        <section className="space-y-4">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="space-y-1">
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-baseline gap-2.5">
                 <h1 className="font-headline text-headline-md font-semibold text-on-surface">
                   MCP Gateway
                 </h1>
-                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-success-container text-on-success-container border border-success/35 font-mono text-[11px]">
-                  <span className="w-1.5 h-1.5 rounded-full bg-success" />
-                  Streamable HTTP + stdio
+                <span className="font-mono text-xs text-on-surface-variant">
+                  Streamable HTTP &amp; stdio
                 </span>
                 {readOnly && (
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-warning-container text-on-warning-container border border-warning/35 font-mono text-[11px]">
+                  <span className="inline-flex items-center gap-1 text-xs text-warning/90">
                     <Lock className="w-3 h-3" />
-                    Read-Only Workspace
+                    <span>Read-only</span>
                   </span>
                 )}
               </div>
               <p className="text-xs text-on-surface-variant max-w-2xl">
-                Connect Claude Code, Cursor, Codex, or any MCP-compatible agent directly to your Knowledge Pool. Exposure rules and formula protection apply automatically to every tool call.
+                Connect Claude Code, Cursor, Codex, or any MCP-compatible agent
+                directly to your Knowledge Pool. Exposure rules and formula
+                protection apply automatically to every tool call.
               </p>
             </div>
 
@@ -568,7 +563,7 @@ export function McpView({
                 onClick={() =>
                   void handleCopy('hero-url', mcpHttpUrl, 'MCP URL')
                 }
-                className="btn-press inline-flex items-center gap-1.5 px-3.5 py-2 rounded-sm bg-primary text-on-primary text-xs font-semibold hover:opacity-90 shadow-sm"
+                className="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-sm bg-primary text-on-primary text-xs font-semibold hover:opacity-90"
               >
                 {copiedKey === 'hero-url' ? (
                   <Check className="animate-check-pop w-3.5 h-3.5" />
@@ -576,7 +571,9 @@ export function McpView({
                   <Link2 className="w-3.5 h-3.5" />
                 )}
                 <span>
-                  {copiedKey === 'hero-url' ? 'Copied MCP URL' : 'Copy MCP URL'}
+                  {copiedKey === 'hero-url'
+                    ? 'Copied MCP URL'
+                    : 'Copy MCP URL'}
                 </span>
               </button>
 
@@ -584,23 +581,23 @@ export function McpView({
                 type="button"
                 disabled={readOnly}
                 onClick={() => void onToggleAutoSync()}
-                className={`btn-press inline-flex items-center gap-1.5 px-3 py-2 rounded-sm border text-xs font-medium disabled:opacity-40 disabled:cursor-not-allowed ${
+                className={`btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-sm border text-xs font-medium disabled:opacity-40 disabled:cursor-not-allowed ${
                   autoSync
-                    ? 'bg-primary-container/60 border-primary/40 text-on-primary-container'
-                    : 'bg-surface-container border-outline-variant text-on-surface-variant hover:text-on-surface'
+                    ? 'bg-surface-container border-primary/40 text-on-surface'
+                    : 'bg-surface border-outline-variant text-on-surface-variant hover:text-on-surface'
                 }`}
               >
-                <Radio className="w-3.5 h-3.5" />
+                <Radio className="w-3.5 h-3.5 text-on-surface-variant" />
                 <span>{autoSync ? 'Auto-sync On' : 'Auto-sync Off'}</span>
               </button>
             </div>
           </div>
 
-          {/* Endpoint URL + stdio preview strip */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-            <div className="rounded-sm bg-surface border border-outline-variant px-3 py-2 flex items-center justify-between gap-2 min-w-0">
+          {/* Flat Hairline 2-Column Endpoint Strip */}
+          <div className="grid grid-cols-1 md:grid-cols-2 border-y border-outline-variant/60 divide-y md:divide-y-0 md:divide-x divide-outline-variant/60">
+            <div className="py-3.5 md:pr-6 flex items-center justify-between gap-3 min-w-0">
               <div className="min-w-0">
-                <div className="text-[10.5px] font-medium text-on-surface-variant">
+                <div className="text-[11px] font-medium text-on-surface-variant">
                   Streamable HTTP Endpoint (JSON-RPC 2.0)
                 </div>
                 <code className="font-mono text-xs text-primary truncate block mt-0.5">
@@ -609,11 +606,13 @@ export function McpView({
               </div>
               <button
                 type="button"
-                onClick={() => void handleCopy('http', mcpHttpUrl, 'HTTP endpoint')}
-                className="btn-press shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-xs bg-surface-container border border-outline-variant text-xs text-on-surface-variant hover:text-primary"
+                onClick={() =>
+                  void handleCopy('http', mcpHttpUrl, 'HTTP endpoint')
+                }
+                className="btn-press shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-xs text-xs text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors"
               >
                 {copiedKey === 'http' ? (
-                  <Check className="animate-check-pop w-3.5 h-3.5 text-success" />
+                  <Check className="animate-check-pop w-3.5 h-3.5 text-primary" />
                 ) : (
                   <Copy className="w-3.5 h-3.5" />
                 )}
@@ -621,9 +620,9 @@ export function McpView({
               </button>
             </div>
 
-            <div className="rounded-sm bg-surface border border-outline-variant px-3 py-2 flex items-center justify-between gap-2 min-w-0">
+            <div className="py-3.5 md:pl-6 flex items-center justify-between gap-3 min-w-0">
               <div className="min-w-0">
-                <div className="text-[10.5px] font-medium text-on-surface-variant flex items-center gap-1">
+                <div className="text-[11px] font-medium text-on-surface-variant flex items-center gap-1.5">
                   <Terminal className="w-3 h-3" />
                   <span>Local stdio Command</span>
                 </div>
@@ -633,11 +632,13 @@ export function McpView({
               </div>
               <button
                 type="button"
-                onClick={() => void handleCopy('stdio', mcpStdioCmd, 'stdio command')}
-                className="btn-press shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-xs bg-surface-container border border-outline-variant text-xs text-on-surface-variant hover:text-primary"
+                onClick={() =>
+                  void handleCopy('stdio', mcpStdioCmd, 'stdio command')
+                }
+                className="btn-press shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-xs text-xs text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors"
               >
                 {copiedKey === 'stdio' ? (
-                  <Check className="animate-check-pop w-3.5 h-3.5 text-success" />
+                  <Check className="animate-check-pop w-3.5 h-3.5 text-primary" />
                 ) : (
                   <Copy className="w-3.5 h-3.5" />
                 )}
@@ -647,23 +648,25 @@ export function McpView({
           </div>
 
           {/* Collapsible Quick Setup Snippets */}
-          <div className="border-t border-outline-variant/80 pt-3">
+          <div>
             <button
               type="button"
               onClick={() => setSetupOpen((v) => !v)}
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-on-surface-variant hover:text-primary transition-colors"
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-on-surface-variant hover:text-on-surface transition-colors"
             >
               {setupOpen ? (
                 <ChevronDown className="w-3.5 h-3.5" />
               ) : (
                 <ChevronRight className="w-3.5 h-3.5" />
               )}
-              <span>Quick Setup Snippets (Claude Desktop, Claude Code, Cursor)</span>
+              <span>
+                Quick Setup Snippets (Claude Desktop, Claude Code, Cursor)
+              </span>
             </button>
 
             {setupOpen && (
-              <div className="animate-view-in mt-3 rounded-sm border border-outline-variant bg-surface overflow-hidden">
-                <div className="px-3 py-2 border-b border-outline-variant bg-surface-container-low/70 flex flex-wrap items-center justify-between gap-2">
+              <div className="animate-view-in mt-3 rounded-sm border border-outline-variant/70 bg-surface-container-low/50 overflow-hidden">
+                <div className="px-3 py-2 border-b border-outline-variant/60 flex flex-wrap items-center justify-between gap-2">
                   <SegmentedControl
                     ariaLabel="MCP setup transport"
                     size="xs"
@@ -683,14 +686,16 @@ export function McpView({
                         'MCP config JSON',
                       )
                     }
-                    className="btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-xs bg-surface-container border border-outline-variant text-xs text-on-surface hover:text-primary"
+                    className="btn-press inline-flex items-center gap-1 px-2 py-1 rounded-xs text-xs text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors"
                   >
                     {copiedKey === 'snippet' ? (
-                      <Check className="animate-check-pop w-3 h-3 text-success" />
+                      <Check className="animate-check-pop w-3 h-3 text-primary" />
                     ) : (
                       <Copy className="w-3 h-3" />
                     )}
-                    <span>{copiedKey === 'snippet' ? 'Copied' : 'Copy JSON'}</span>
+                    <span>
+                      {copiedKey === 'snippet' ? 'Copied' : 'Copy JSON'}
+                    </span>
                   </button>
                 </div>
                 <pre className="p-3 font-mono text-[11.5px] leading-5 text-on-surface overflow-x-auto">
@@ -702,15 +707,14 @@ export function McpView({
         </section>
 
         {/* Exposed Tools Section */}
-        <section className="space-y-3.5">
-          <div className="flex flex-wrap items-center justify-between gap-3 pb-2 border-b border-outline-variant">
-            <div className="flex items-center gap-2">
-              <Wrench className="w-4 h-4 text-secondary" />
+        <section className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-outline-variant/60">
+            <div className="flex items-baseline gap-2.5">
               <h2 className="font-headline text-headline-md font-semibold text-on-surface">
                 Exposed MCP Tools
               </h2>
-              <span className="font-mono text-xs px-2 py-0.5 rounded-full bg-surface-container border border-outline-variant text-primary tabular-nums">
-                {enabledCount} / {mcpTools.length} enabled
+              <span className="font-mono text-xs text-on-surface-variant tabular-nums">
+                {enabledCount}/{mcpTools.length} enabled
               </span>
             </div>
 
@@ -721,28 +725,28 @@ export function McpView({
                 accent="neutral"
                 options={[
                   { id: 'all', label: 'All' },
-                  { id: 'read', label: 'Read-Only' },
-                  { id: 'write', label: 'Write / Mutating' },
+                  { id: 'read', label: 'Read' },
+                  { id: 'write', label: 'Write' },
                 ]}
                 value={toolModeFilter}
                 onChange={setToolModeFilter}
               />
 
-              <div className="relative w-full sm:w-48">
+              <div className="relative w-full sm:w-52">
                 <Search className="w-3.5 h-3.5 text-on-surface-variant absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   type="text"
                   value={toolSearch}
                   onChange={(e) => setToolSearch(e.target.value)}
                   placeholder="Filter tools..."
-                  className="w-full pl-8 pr-2.5 py-1 text-xs bg-surface-container-low border border-outline-variant rounded-sm text-on-surface placeholder:text-on-surface-variant/70 focus:outline-none focus:border-primary"
+                  className="w-full pl-8 pr-2.5 py-1 text-xs bg-surface-container-low/80 border border-outline-variant rounded-sm text-on-surface placeholder:text-on-surface-variant/70 focus:outline-none focus:border-primary"
                 />
               </div>
             </div>
           </div>
 
           {filteredTools.length === 0 ? (
-            <div className="py-12 px-4 rounded-md border border-dashed border-outline-variant bg-surface-container-low/40 text-center text-xs text-on-surface-variant space-y-2.5">
+            <div className="py-12 px-4 text-center text-xs text-on-surface-variant space-y-2.5">
               <div>
                 {mcpTools.length === 0
                   ? 'No MCP tools available.'
@@ -763,96 +767,69 @@ export function McpView({
                 )}
             </div>
           ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              {filteredTools.map(({ raw, doc }, idx) => {
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-x-8">
+              {filteredTools.map(({ raw, doc }) => {
                 const isWrite = doc.mode === 'write';
                 return (
                   <div
                     key={raw.id}
-                    style={
-                      shouldStaggerTools
-                        ? ({ '--stagger-idx': Math.min(idx, 7) } as CSSProperties)
-                        : undefined
-                    }
-                    className={`${
-                      shouldStaggerTools ? 'animate-stagger-in ' : ''
-                    }rounded-md border p-4 flex flex-col justify-between gap-3 transition-all ${
-                      raw.enabled
-                        ? 'bg-surface-container-low border-outline-variant hover:border-outline'
-                        : 'bg-surface-container-low/40 border-outline-variant/60 opacity-75'
+                    className={`py-4 border-b border-outline-variant/50 flex flex-col justify-between gap-2.5 transition-opacity ${
+                      raw.enabled ? 'opacity-100' : 'opacity-50'
                     }`}
                   >
-                  <div className="space-y-2">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <code className="font-mono text-xs font-semibold text-primary">
-                            {raw.id}
-                          </code>
-                          <span
-                            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-xs text-[10px] font-medium border ${
-                              isWrite
-                                ? 'bg-warning-container/80 text-on-warning-container border-warning/35'
-                                : 'bg-secondary-container/70 text-on-secondary-container border-secondary/30'
-                            }`}
-                          >
-                            {isWrite ? (
-                              <ShieldAlert className="w-2.5 h-2.5" />
-                            ) : (
-                              <ShieldCheck className="w-2.5 h-2.5" />
+                    <div className="space-y-1.5">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="flex items-baseline gap-2">
+                            <code className="font-mono text-xs font-semibold text-on-surface">
+                              {raw.id}
+                            </code>
+                            {isWrite && (
+                              <span className="font-mono text-[10.5px] text-warning/85">
+                                write
+                              </span>
                             )}
-                            {isWrite ? 'Write / Mutating' : 'Read-Only'}
-                          </span>
+                          </div>
+                          <div className="text-xs text-on-surface-variant mt-0.5">
+                            {doc.title}
+                          </div>
                         </div>
-                        <div className="text-xs font-semibold text-on-surface mt-1">
-                          {doc.title}
-                        </div>
+
+                        {/* Switch Toggle */}
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={raw.enabled}
+                          aria-label={`Toggle ${raw.id}`}
+                          disabled={readOnly}
+                          onClick={() => void onToggleTool(raw.id)}
+                          className={`relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                            raw.enabled
+                              ? 'bg-primary/25 border-primary/60'
+                              : 'bg-surface border-outline-variant'
+                          }`}
+                        >
+                          <span
+                            className={`inline-block h-3.5 w-3.5 rounded-full transition-transform ${
+                              raw.enabled
+                                ? 'translate-x-4 bg-primary'
+                                : 'translate-x-0.5 bg-outline'
+                            }`}
+                          />
+                        </button>
                       </div>
 
-                      {/* Switch Toggle */}
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={raw.enabled}
-                        aria-label={`Toggle ${raw.id}`}
-                        disabled={readOnly}
-                        onClick={() => void onToggleTool(raw.id)}
-                        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
-                          raw.enabled
-                            ? 'bg-primary/25 border-primary/60'
-                            : 'bg-surface border-outline-variant'
-                        }`}
-                      >
-                        <span
-                          className={`inline-block h-3.5 w-3.5 rounded-full transition-transform ${
-                            raw.enabled
-                              ? 'translate-x-4 bg-primary'
-                              : 'translate-x-0.5 bg-outline'
-                          }`}
-                        />
-                      </button>
+                      <p className="text-xs leading-relaxed text-on-surface-variant/90">
+                        {doc.summary}
+                      </p>
                     </div>
 
-                    <p className="text-xs leading-relaxed text-on-surface-variant">
-                      {doc.summary}
-                    </p>
-                  </div>
-
-                  <div className="pt-2 border-t border-outline-variant/60 flex items-center justify-between gap-2 text-[11px]">
-                    <span className="text-on-surface-variant truncate">
+                    <div className="text-[11px] text-on-surface-variant truncate">
                       <span className="text-outline">Args: </span>
-                      <span className="font-mono text-on-surface/90">
+                      <span className="font-mono text-on-surface-variant">
                         {doc.argsHint}
                       </span>
-                    </span>
-                    <span
-                      className={`font-mono text-[10.5px] shrink-0 ${
-                        raw.enabled ? 'text-success' : 'text-on-surface-variant'
-                      }`}
-                    >
-                      {raw.enabled ? 'Active' : 'Disabled'}
-                    </span>
-                  </div>
+                    </div>
                   </div>
                 );
               })}

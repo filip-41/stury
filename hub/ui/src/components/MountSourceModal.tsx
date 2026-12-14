@@ -1,6 +1,21 @@
-import { useEffect, useState } from 'react';
-import { X } from 'lucide-react';
-import type { SourceInfo, SourceKind } from '../types';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowUp,
+  ChevronRight,
+  Eye,
+  EyeOff,
+  Folder,
+  FolderRoot,
+  Home,
+  Loader2,
+  X,
+} from 'lucide-react';
+import type {
+  DirectoryBrowseResponse,
+  SourceInfo,
+  SourceKind,
+} from '../types';
+import { browseDirectories } from '../api';
 import {
   CONNECTOR_LIST,
   CONNECTOR_REGISTRY,
@@ -10,6 +25,7 @@ import { Modal } from './ui/Modal';
 export interface MountSourceModalProps {
   open: boolean;
   workspaceName: string;
+  workspaceRoot?: string;
   readOnly: boolean;
   onClose: () => void;
   onMountLocal: (body: {
@@ -20,9 +36,43 @@ export interface MountSourceModalProps {
   onMounted: (source: SourceInfo) => void;
 }
 
+interface BreadcrumbSegment {
+  label: string;
+  path: string;
+}
+
+function parsePathBreadcrumbs(dirPath: string): BreadcrumbSegment[] {
+  if (!dirPath) return [];
+  const isWindows = /^[A-Za-z]:[\\/]/.test(dirPath);
+  if (isWindows) {
+    const drive = dirPath.slice(0, 2);
+    const rest = dirPath.slice(2).replace(/^[/\\]+/, '');
+    const parts = rest ? rest.split(/[/\\]+/).filter(Boolean) : [];
+    const segs: BreadcrumbSegment[] = [{ label: `${drive}\\`, path: `${drive}\\` }];
+    let acc = drive;
+    for (const part of parts) {
+      acc = `${acc}\\${part}`;
+      segs.push({ label: part, path: acc });
+    }
+    return segs;
+  }
+
+  const normalized = dirPath.replace(/\/+/g, '/');
+  if (normalized === '/') return [{ label: '/', path: '/' }];
+  const parts = normalized.replace(/^\/|\/$/g, '').split('/').filter(Boolean);
+  const segs: BreadcrumbSegment[] = [{ label: '/', path: '/' }];
+  let acc = '';
+  for (const part of parts) {
+    acc += `/${part}`;
+    segs.push({ label: part, path: acc });
+  }
+  return segs;
+}
+
 export function MountSourceModal({
   open,
   workspaceName,
+  workspaceRoot,
   readOnly,
   onClose,
   onMountLocal,
@@ -35,14 +85,127 @@ export function MountSourceModal({
   const [error, setError] = useState<string | null>(null);
   const [connecting, setConnecting] = useState(false);
 
+  const [showHidden, setShowHidden] = useState(false);
+  const [browseData, setBrowseData] = useState<DirectoryBrowseResponse | null>(
+    null,
+  );
+  const [browseLoading, setBrowseLoading] = useState(false);
+  const [browseError, setBrowseError] = useState<string | null>(null);
+
+  const browseAbortRef = useRef<AbortController | null>(null);
+  const browseSeqRef = useRef(0);
+  const debounceRef = useRef<number | null>(null);
+
+  const clearPendingBrowse = useCallback(() => {
+    if (debounceRef.current !== null) {
+      window.clearTimeout(debounceRef.current);
+      debounceRef.current = null;
+    }
+    browseAbortRef.current?.abort();
+    browseAbortRef.current = null;
+  }, []);
+
+  const loadDirectory = useCallback(
+    async (
+      targetPath?: string,
+      hidden = false,
+    ): Promise<DirectoryBrowseResponse | null> => {
+      browseAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      browseAbortRef.current = ctrl;
+      const seq = ++browseSeqRef.current;
+
+      setBrowseLoading(true);
+      setBrowseError(null);
+      try {
+        const res = await browseDirectories(targetPath, hidden, ctrl.signal);
+        if (ctrl.signal.aborted || seq !== browseSeqRef.current) return null;
+        setBrowseData(res);
+        return res;
+      } catch (e) {
+        if (ctrl.signal.aborted || seq !== browseSeqRef.current) return null;
+        setBrowseError(e instanceof Error ? e.message : String(e));
+        return null;
+      } finally {
+        if (!ctrl.signal.aborted && seq === browseSeqRef.current) {
+          setBrowseLoading(false);
+        }
+      }
+    },
+    [],
+  );
+
+  // Reset & auto-fetch default directory when modal opens for local provider
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      clearPendingBrowse();
+      return;
+    }
     setProvider('local');
     setError(null);
     setConnecting(false);
+    setBrowseError(null);
+    void loadDirectory(undefined, showHidden);
+    return clearPendingBrowse;
+    // Intentionally only trigger initial browse on open state change
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
+  // Fetch when switching back to local provider while open
+  useEffect(() => {
+    if (open && provider === 'local' && !browseData && !browseLoading) {
+      void loadDirectory(pathInput.trim() || undefined, showHidden);
+    }
+  }, [open, provider, browseData, browseLoading, pathInput, showHidden, loadDirectory]);
+
+  const handlePathTyping = (nextValue: string) => {
+    setPathInput(nextValue);
+    setError(null);
+    if (debounceRef.current !== null) {
+      window.clearTimeout(debounceRef.current);
+    }
+    debounceRef.current = window.setTimeout(() => {
+      debounceRef.current = null;
+      void loadDirectory(nextValue.trim() || undefined, showHidden);
+    }, 160);
+  };
+
+  const handleNavigateDirectory = (
+    targetPath: string,
+    updateInput = true,
+  ) => {
+    if (debounceRef.current !== null) {
+      window.clearTimeout(debounceRef.current);
+      debounceRef.current = null;
+    }
+    setError(null);
+    if (updateInput) setPathInput(targetPath);
+    void loadDirectory(targetPath, showHidden).then((res) => {
+      if (res && !updateInput) setPathInput(res.current);
+    });
+  };
+
+  const handleToggleHidden = () => {
+    const next = !showHidden;
+    setShowHidden(next);
+    if (debounceRef.current !== null) {
+      window.clearTimeout(debounceRef.current);
+      debounceRef.current = null;
+    }
+    const lookupPath = pathInput.trim() || browseData?.current || undefined;
+    void loadDirectory(lookupPath, next);
+  };
+
   const activeConnector = CONNECTOR_REGISTRY[provider];
+
+  const resolvedWorkspaceRoot = browseData?.workspace_root || workspaceRoot || '';
+  const resolvedHome = browseData?.home || '';
+  const resolvedParent = browseData?.parent ?? null;
+  const breadcrumbs = useMemo(
+    () => parsePathBreadcrumbs(browseData?.current ?? ''),
+    [browseData?.current],
+  );
+  const entries = browseData?.entries ?? [];
 
   const handleSubmit = async () => {
     if (readOnly || !activeConnector.supported || connecting) return;
@@ -73,7 +236,7 @@ export function MountSourceModal({
       open={open}
       onClose={onClose}
       ariaLabelledBy="mount-modal-title"
-      maxWidthClassName="max-w-lg"
+      maxWidthClassName="max-w-xl"
     >
       <header className="px-4 py-3 border-b border-outline-variant flex items-center justify-between gap-2 shrink-0">
         <h2
@@ -92,10 +255,11 @@ export function MountSourceModal({
         </button>
       </header>
 
-      <div className="p-4 flex flex-col gap-4 overflow-y-auto">
+      <div className="p-4 flex flex-col gap-3.5 overflow-y-auto">
         {readOnly && (
           <div className="p-2.5 rounded-sm bg-warning-container border border-warning/40 text-xs text-on-warning-container">
-            Workspace is mounted in read-only mode. Mounting new sources is disabled.
+            Workspace is mounted in read-only mode. Mounting new sources is
+            disabled.
           </div>
         )}
 
@@ -130,15 +294,27 @@ export function MountSourceModal({
         {activeConnector.supported ? (
           <>
             <div className="flex flex-col gap-1">
-              <label className="text-xs font-medium text-on-surface-variant">
-                Directory Path
-              </label>
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="mount-directory-path"
+                  className="text-xs font-medium text-on-surface-variant"
+                >
+                  Directory Path
+                </label>
+                {browseLoading && (
+                  <span className="inline-flex items-center gap-1 text-[11px] text-on-surface-variant">
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                    <span>Browsing</span>
+                  </span>
+                )}
+              </div>
               <input
+                id="mount-directory-path"
                 type="text"
                 autoFocus
                 disabled={readOnly || connecting}
                 value={pathInput}
-                onChange={(e) => setPathInput(e.target.value)}
+                onChange={(e) => handlePathTyping(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') void handleSubmit();
                 }}
@@ -146,6 +322,172 @@ export function MountSourceModal({
                 aria-label="Local folder path"
                 className="w-full bg-surface-container-low border border-outline-variant rounded-sm px-3 py-2 font-mono text-xs text-on-surface focus:outline-none focus:border-primary disabled:opacity-50"
               />
+            </div>
+
+            {/* Embedded Interactive Directory Lookup Panel */}
+            <div className="rounded-sm border border-outline-variant bg-surface overflow-hidden flex flex-col">
+              {/* Top Bar: Quick Jumps + Breadcrumb + Hidden Toggle */}
+              <div className="px-2.5 py-2 border-b border-outline-variant/70 bg-surface-container-low/60 space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={readOnly || connecting}
+                      onClick={() =>
+                        handleNavigateDirectory(resolvedHome || '~', Boolean(resolvedHome))
+                      }
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-xs text-[11px] text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors disabled:opacity-40"
+                    >
+                      <Home className="w-3 h-3" />
+                      <span>Home</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={readOnly || connecting || !resolvedWorkspaceRoot}
+                      onClick={() =>
+                        resolvedWorkspaceRoot &&
+                        handleNavigateDirectory(resolvedWorkspaceRoot, true)
+                      }
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-xs text-[11px] text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors disabled:opacity-40"
+                    >
+                      <FolderRoot className="w-3 h-3" />
+                      <span>Workspace</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={readOnly || connecting || !resolvedParent}
+                      onClick={() =>
+                        resolvedParent &&
+                        handleNavigateDirectory(resolvedParent, true)
+                      }
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-xs text-[11px] text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors disabled:opacity-40"
+                    >
+                      <ArrowUp className="w-3 h-3" />
+                      <span>Up ..</span>
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={readOnly || connecting}
+                    onClick={handleToggleHidden}
+                    aria-pressed={showHidden}
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-xs text-[11px] transition-colors disabled:opacity-40 ${
+                      showHidden
+                        ? 'bg-surface-container text-on-surface'
+                        : 'text-on-surface-variant hover:text-on-surface hover:bg-surface-container'
+                    }`}
+                  >
+                    {showHidden ? (
+                      <Eye className="w-3 h-3 text-primary" />
+                    ) : (
+                      <EyeOff className="w-3 h-3" />
+                    )}
+                    <span>Hidden</span>
+                  </button>
+                </div>
+
+                {/* Clickable Breadcrumb Trail */}
+                {breadcrumbs.length > 0 && (
+                  <nav
+                    aria-label="Directory path"
+                    className="flex items-center gap-0.5 overflow-x-auto no-scrollbar font-mono text-[11px] text-on-surface-variant pt-0.5"
+                  >
+                    {breadcrumbs.map((seg, i) => {
+                      const isLast = i === breadcrumbs.length - 1;
+                      return (
+                        <span
+                          key={seg.path}
+                          className="inline-flex items-center gap-0.5 shrink-0"
+                        >
+                          {i > 0 && (
+                            <ChevronRight className="w-3 h-3 text-outline shrink-0" />
+                          )}
+                          <button
+                            type="button"
+                            disabled={readOnly || connecting}
+                            onClick={() =>
+                              handleNavigateDirectory(seg.path, true)
+                            }
+                            className={`px-1 py-0.5 rounded-xs transition-colors ${
+                              isLast
+                                ? 'text-on-surface font-medium hover:bg-surface-container'
+                                : 'text-on-surface-variant hover:text-on-surface hover:bg-surface-container'
+                            }`}
+                          >
+                            {seg.label}
+                          </button>
+                        </span>
+                      );
+                    })}
+                  </nav>
+                )}
+              </div>
+
+              {/* Scrollable Directory Entries */}
+              <div className="max-h-56 min-h-[120px] overflow-y-auto divide-y divide-outline-variant/40">
+                {browseError ? (
+                  <div className="px-3 py-6 text-center text-xs text-on-surface-variant space-y-1">
+                    <div className="text-error/90 font-mono text-[11px]">
+                      {browseError}
+                    </div>
+                    <div className="text-[11px] text-on-surface-variant/80">
+                      Continue typing a valid directory path or jump back to
+                      Home / Workspace.
+                    </div>
+                  </div>
+                ) : browseLoading && !browseData ? (
+                  <div className="p-3 space-y-2">
+                    <div className="h-4 w-1/2 rounded-xs animate-shimmer" />
+                    <div className="h-4 w-2/3 rounded-xs animate-shimmer" />
+                    <div className="h-4 w-2/5 rounded-xs animate-shimmer" />
+                  </div>
+                ) : entries.length === 0 ? (
+                  <div className="px-3 py-8 text-center text-xs text-on-surface-variant">
+                    {browseData?.filter_prefix
+                      ? `No folders matching "${browseData.filter_prefix}"`
+                      : 'No subdirectories in this folder'}
+                  </div>
+                ) : (
+                  entries.map((entry) => {
+                    const selected = pathInput.trim() === entry.path;
+                    return (
+                      <button
+                        key={entry.path}
+                        type="button"
+                        disabled={readOnly || connecting}
+                        onClick={() =>
+                          handleNavigateDirectory(entry.path, true)
+                        }
+                        title={entry.path}
+                        className={`w-full px-3 py-2 flex items-center justify-between gap-2 text-left text-xs transition-colors disabled:opacity-50 ${
+                          selected
+                            ? 'bg-surface-container text-primary'
+                            : 'text-on-surface hover:bg-surface-container-low/80'
+                        }`}
+                      >
+                        <span className="flex items-center gap-2 min-w-0">
+                          <Folder
+                            className={`w-3.5 h-3.5 shrink-0 ${
+                              selected
+                                ? 'text-primary'
+                                : 'text-on-surface-variant'
+                            }`}
+                          />
+                          <span className="font-mono text-xs truncate">
+                            {entry.name}
+                          </span>
+                        </span>
+                        {entry.is_mounted && (
+                          <span className="font-mono text-[10.5px] text-on-surface-variant shrink-0">
+                            mounted
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })
+                )}
+              </div>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -188,10 +530,6 @@ export function MountSourceModal({
                 {error}
               </div>
             )}
-
-            <p className="text-[11px] text-on-surface-variant leading-relaxed">
-              {activeConnector.description}
-            </p>
           </>
         ) : (
           <div className="py-5 px-3 rounded-sm bg-surface-container-low border border-outline-variant text-center flex flex-col gap-1">
@@ -206,7 +544,7 @@ export function MountSourceModal({
       </div>
 
       <footer className="px-4 py-3 border-t border-outline-variant bg-surface-container-low flex items-center justify-between gap-2 shrink-0">
-        <span className="font-mono text-xs text-secondary truncate">
+        <span className="font-mono text-xs text-on-surface-variant truncate">
           {workspaceName}
         </span>
         <div className="flex items-center gap-2 shrink-0">

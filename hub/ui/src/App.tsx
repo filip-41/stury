@@ -22,6 +22,11 @@ import {
 import { ContextualSidebar } from './shell/ContextualSidebar';
 import { SectionCanvas } from './shell/SectionCanvas';
 import type { NavSection } from './shell/sections';
+import {
+  loadPinnedShortcuts,
+  savePinnedShortcuts,
+  type PinnedShortcut,
+} from './shell/shortcuts';
 import { ActivityProvider } from './state/ActivityContext';
 import { EditorProvider, useEditor } from './state/EditorContext';
 import { HubProvider, useHub } from './state/HubContext';
@@ -69,9 +74,85 @@ function AppShell() {
 
   const [quickCmdOpen, setQuickCmdOpen] = useState(false);
   const [connectModalOpen, setConnectModalOpen] = useState(false);
+  const [pinnedShortcuts, setPinnedShortcuts] = useState<PinnedShortcut[]>([]);
+  const [shortcutsLoadedKey, setShortcutsLoadedKey] = useState<string | null>(
+    null,
+  );
+  const [isDraggingShortcut, setIsDraggingShortcut] = useState(false);
 
   const mobileDrawerPresence = usePresence(mobileDrawerOpen, 170);
   const quickCmdPresence = usePresence(quickCmdOpen, 160);
+
+  const workspaceKey =
+    hub.workspace?.root_path || hub.workspace?.name || null;
+
+  // Load workspace-scoped pinned shortcuts once workspace is known
+  useEffect(() => {
+    if (!workspaceKey) return;
+    setPinnedShortcuts(loadPinnedShortcuts(workspaceKey));
+    setShortcutsLoadedKey(workspaceKey);
+  }, [workspaceKey]);
+
+  // Safety reset for global shortcut drag state
+  useEffect(() => {
+    if (!isDraggingShortcut) return;
+    const clear = () => setIsDraggingShortcut(false);
+    window.addEventListener('dragend', clear);
+    window.addEventListener('drop', clear);
+    return () => {
+      window.removeEventListener('dragend', clear);
+      window.removeEventListener('drop', clear);
+    };
+  }, [isDraggingShortcut]);
+
+  // Prune stale source/file/saved_query shortcuts gracefully after initial workspace load
+  useEffect(() => {
+    if (!workspaceKey || shortcutsLoadedKey !== workspaceKey) return;
+    if (!hub.workspace || hub.workspaceError) return;
+
+    const sourceIds = new Set(hub.sources.map((s) => s.id));
+    const filePaths = new Set(hub.files.map((f) => f.path));
+    const queryById = new Map(hub.savedQueries.map((q) => [q.id, q]));
+
+    setPinnedShortcuts((prev) => {
+      let changed = false;
+      const next: PinnedShortcut[] = [];
+      for (const sc of prev) {
+        if (sc.kind === 'source' && !sourceIds.has(sc.target)) {
+          changed = true;
+          continue;
+        }
+        if (sc.kind === 'file' && !filePaths.has(sc.target)) {
+          changed = true;
+          continue;
+        }
+        if (sc.kind === 'saved_query') {
+          const sq = queryById.get(sc.target);
+          if (!sq) {
+            changed = true;
+            continue;
+          }
+          if (sq.name !== sc.label) {
+            changed = true;
+            next.push({ ...sc, label: sq.name });
+            continue;
+          }
+        }
+        next.push(sc);
+      }
+      if (!changed) return prev;
+      savePinnedShortcuts(workspaceKey, next);
+      return next;
+    });
+  }, [
+    workspaceKey,
+    shortcutsLoadedKey,
+    hub.workspace,
+    hub.workspaceError,
+    hub.sources,
+    hub.files,
+    hub.savedQueries,
+  ]);
 
   // Initialize default SQL query from first file unless user already edited queryExpr
   useEffect(() => {
@@ -308,6 +389,132 @@ function AppShell() {
     mcpSubView,
   ]);
 
+  const handleLoadSavedQuery = useCallback(
+    (sq: { id: string; lang: QueryLang; expr: string; file?: string | null }) => {
+      queryInitRef.current = true;
+      queryEditedRef.current = true;
+      setActiveSavedQueryId(sq.id);
+      setQueryLang(sq.lang);
+      setQueryExpr(sq.expr);
+      if (sq.file) setQueryInputPath(sq.file);
+    },
+    [],
+  );
+
+  const handlePinShortcut = useCallback(
+    (shortcut: PinnedShortcut) => {
+      setIsDraggingShortcut(false);
+      setPinnedShortcuts((prev) => {
+        if (prev.some((s) => s.id === shortcut.id)) {
+          pushToast(`"${shortcut.label}" is already pinned`, undefined, 'info');
+          return prev;
+        }
+        const next = [...prev, shortcut];
+        if (workspaceKey) savePinnedShortcuts(workspaceKey, next);
+        pushToast(`Pinned "${shortcut.label}" to sidebar`, undefined, 'success');
+        return next;
+      });
+    },
+    [workspaceKey, pushToast],
+  );
+
+  const handleUnpinShortcut = useCallback(
+    (id: string) => {
+      setPinnedShortcuts((prev) => {
+        const target = prev.find((s) => s.id === id);
+        if (!target) return prev;
+        const next = prev.filter((s) => s.id !== id);
+        if (workspaceKey) savePinnedShortcuts(workspaceKey, next);
+        pushToast(`Unpinned "${target.label}"`, undefined, 'info');
+        return next;
+      });
+    },
+    [workspaceKey, pushToast],
+  );
+
+  const handleReorderShortcut = useCallback(
+    (fromId: string, toId: string) => {
+      setPinnedShortcuts((prev) => {
+        const fromIdx = prev.findIndex((s) => s.id === fromId);
+        const toIdx = prev.findIndex((s) => s.id === toId);
+        if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return prev;
+        const next = [...prev];
+        const [moved] = next.splice(fromIdx, 1);
+        next.splice(toIdx, 0, moved);
+        if (workspaceKey) savePinnedShortcuts(workspaceKey, next);
+        return next;
+      });
+    },
+    [workspaceKey],
+  );
+
+  const handleActivateShortcut = useCallback(
+    (sc: PinnedShortcut) => {
+      switch (sc.kind) {
+        case 'pool_view':
+          setSection('pool');
+          navigatePool(sc.target as PoolViewId, null);
+          break;
+        case 'source':
+          setSection('pool');
+          navigatePool('source_config', sc.target);
+          break;
+        case 'mcp_view':
+          setSection('mcp');
+          setMcpSubView(sc.target as McpSubView);
+          break;
+        case 'schema_mode':
+          setSection('schema');
+          setSchemaMode(sc.target as SchemaMode);
+          break;
+        case 'saved_query': {
+          const sq = hub.savedQueries.find((q) => q.id === sc.target);
+          if (sq) {
+            handleLoadSavedQuery(sq);
+            setSection('query');
+          }
+          break;
+        }
+        case 'file':
+          openFileInExplorer(sc.target);
+          break;
+      }
+    },
+    [hub.savedQueries, navigatePool, handleLoadSavedQuery, openFileInExplorer],
+  );
+
+  const isShortcutActive = useCallback(
+    (sc: PinnedShortcut): boolean => {
+      switch (sc.kind) {
+        case 'pool_view':
+          return section === 'pool' && poolView === sc.target;
+        case 'source':
+          return (
+            section === 'pool' &&
+            poolView === 'source_config' &&
+            selectedSourceId === sc.target
+          );
+        case 'mcp_view':
+          return section === 'mcp' && mcpSubView === sc.target;
+        case 'schema_mode':
+          return section === 'schema' && schemaMode === sc.target;
+        case 'saved_query':
+          return section === 'query' && activeSavedQueryId === sc.target;
+        case 'file':
+          return section === 'explorer' && editor.selectedPath === sc.target;
+      }
+    },
+    [
+      section,
+      poolView,
+      selectedSourceId,
+      mcpSubView,
+      schemaMode,
+      activeSavedQueryId,
+      editor.selectedPath,
+    ],
+  );
+
   const sidebarProps = {
     section,
     poolView,
@@ -316,20 +523,13 @@ function AppShell() {
     queryInputPath,
     queryPreviewPath,
     activeSavedQueryId,
+    schemaMode,
     selectedSchemaPath,
-    onCollapseDesktop: () => setSidebarCollapsed(true),
     onCloseMobile: () => setMobileDrawerOpen(false),
     onNavigateSection: setSection,
     onNavigatePool: navigatePool,
     onSelectMcpSubView: setMcpSubView,
-    onLoadSavedQuery: (sq: NonNullable<typeof activeSavedQuery>) => {
-      queryInitRef.current = true;
-      queryEditedRef.current = true;
-      setActiveSavedQueryId(sq.id);
-      setQueryLang(sq.lang);
-      setQueryExpr(sq.expr);
-      if (sq.file) setQueryInputPath(sq.file);
-    },
+    onLoadSavedQuery: handleLoadSavedQuery,
     onDeletedSavedQuery: (id: string) => {
       if (activeSavedQueryId === id) setActiveSavedQueryId(null);
     },
@@ -337,6 +537,7 @@ function AppShell() {
       setQueryPreviewPath((prev) => (prev === path ? null : path)),
     onSelectSchemaFile: setSelectedSchemaPath,
     onSetSchemaMode: setSchemaMode,
+    onShortcutDragStateChange: setIsDraggingShortcut,
   };
 
   const jumpMcpGateway = useCallback(() => {
@@ -379,6 +580,9 @@ function AppShell() {
         section={section}
         stagedCount={editor.stagedCount}
         statusNode={desktopStatusDot}
+        shortcuts={pinnedShortcuts}
+        isDraggingShortcut={isDraggingShortcut}
+        isShortcutActive={isShortcutActive}
         onGoHome={() => {
           setSection('pool');
           navigatePool('dashboard', null);
@@ -387,6 +591,10 @@ function AppShell() {
           setSection(sec);
           if (sidebarCollapsed) setSidebarCollapsed(false);
         }}
+        onActivateShortcut={handleActivateShortcut}
+        onPinShortcut={handlePinShortcut}
+        onUnpinShortcut={handleUnpinShortcut}
+        onReorderShortcut={handleReorderShortcut}
       />
 
       {/* Smoothly Collapsible Desktop Contextual Sidebar */}
@@ -395,11 +603,11 @@ function AppShell() {
         aria-hidden={sidebarCollapsed || undefined}
         inert={sidebarCollapsed || undefined}
         className={`hidden md:flex shrink-0 flex-col h-full bg-surface-container-low overflow-hidden transition-[width] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] ${
-          sidebarCollapsed ? 'w-0' : 'w-[248px]'
+          sidebarCollapsed ? 'w-0' : 'w-[212px]'
         }`}
       >
         <div
-          className={`w-[248px] h-full min-h-0 flex flex-col border-r border-outline-variant transition-[opacity,transform] duration-180 ease-[cubic-bezier(0.16,1,0.3,1)] ${
+          className={`w-[212px] h-full min-h-0 flex flex-col border-r border-outline-variant transition-[opacity,transform] duration-180 ease-[cubic-bezier(0.16,1,0.3,1)] ${
             sidebarCollapsed
               ? 'opacity-0 -translate-x-2 pointer-events-none'
               : 'opacity-100 translate-x-0'
@@ -443,16 +651,16 @@ function AppShell() {
         <TopHeaderBar
           section={section}
           workspaceName={wsName}
+          readOnly={hub.readOnly}
           breadcrumbTail={breadcrumbTail}
           sidebarCollapsed={sidebarCollapsed}
           schemaStatus={schemaStatus}
           mobileStatusNode={mobileStatusDot}
           onOpenMobileMenu={() => setMobileDrawerOpen(true)}
-          onExpandSidebar={() => setSidebarCollapsed(false)}
+          onToggleSidebar={() => setSidebarCollapsed((c) => !c)}
           onRootCrumbClick={() => {
-            if (section === 'pool') navigatePool('dashboard', null);
-            else if (section === 'explorer') editor.selectScope(undefined, undefined);
-            else if (section === 'mcp') setMcpSubView('gateway');
+            setSection('pool');
+            navigatePool('dashboard', null);
           }}
           onOpenQuickCmd={() => setQuickCmdOpen(true)}
         />
@@ -564,6 +772,7 @@ function AppShell() {
       <MountSourceModal
         open={connectModalOpen}
         workspaceName={wsName}
+        workspaceRoot={hub.workspace?.root_path}
         readOnly={hub.readOnly}
         onClose={() => setConnectModalOpen(false)}
         onMountLocal={hub.connectLocalSource}

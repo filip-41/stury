@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useRef, type CSSProperties } from 'react';
+import { useMemo } from 'react';
 import { Pause, Play, Plus, RefreshCw, Settings2, Trash2 } from 'lucide-react';
 import type { ExposureRule, SourceInfo } from '../../types';
 import { formatBytes } from '../../api';
-import { formatBadgeClass, formatLabel } from '../../formats';
+import { formatLabel } from '../../formats';
 import {
   SOURCE_FILTER_TABS,
   getConnectorDescriptor,
@@ -54,13 +54,6 @@ export function SourcesList({
   onOpenConnectModal,
   onNavigatePool,
 }: SourcesListProps) {
-  // Only stagger source rows on initial mount, never when switching filter tabs
-  const hasMountedRef = useRef(false);
-  useEffect(() => {
-    if (sources.length > 0) hasMountedRef.current = true;
-  }, [sources.length]);
-  const shouldStagger = !hasMountedRef.current;
-
   const activeSourcesCount = useMemo(
     () => sources.filter((s) => !s.paused).length,
     [sources],
@@ -86,7 +79,7 @@ export function SourcesList({
   return (
     <div className="animate-view-in h-full flex flex-col bg-surface overflow-hidden">
       {/* Sub-toolbar */}
-      <div className="px-4 md:px-6 py-2.5 border-b border-outline-variant bg-surface-container-low/50 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
+      <div className="px-5 md:px-7 py-2.5 border-b border-outline-variant/60 bg-surface-container-low/40 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
         <SegmentedControl
           ariaLabel="Filter sources by type"
           accent="neutral"
@@ -102,8 +95,8 @@ export function SourcesList({
             onClick={() => void onToggleAutoSync()}
             className={`btn-press px-2.5 py-1 rounded-sm border text-xs font-medium disabled:opacity-40 disabled:cursor-not-allowed ${
               autoSync
-                ? 'bg-primary-container/50 border-primary/40 text-on-primary-container'
-                : 'bg-surface-container border-outline-variant text-on-surface-variant hover:text-on-surface'
+                ? 'bg-surface-container border-primary/40 text-on-surface'
+                : 'bg-surface border-outline-variant text-on-surface-variant hover:text-on-surface'
             }`}
           >
             {autoSync ? 'Auto-sync On' : 'Auto-sync Off'}
@@ -135,14 +128,15 @@ export function SourcesList({
       </div>
 
       <div className="flex-1 overflow-y-auto">
-        <div className="max-w-5xl px-4 md:px-8 py-6 space-y-4">
-          <div className="flex flex-wrap items-baseline justify-between gap-2 pb-2 border-b border-outline-variant">
+        <div className="w-full px-5 md:px-7 py-5 md:py-6 space-y-4">
+          <div className="flex flex-wrap items-baseline justify-between gap-2 pb-3 border-b border-outline-variant/60">
             <div>
               <h1 className="font-headline text-headline-md font-semibold text-on-surface">
                 Sources
               </h1>
               <p className="text-xs text-on-surface-variant mt-0.5">
-                Mount local directories, pause live indexing, or configure per-source MCP exposure rules.
+                Mount local directories, pause live indexing, or configure
+                per-source MCP exposure rules.
               </p>
             </div>
             <span className="font-mono text-xs text-on-surface-variant tabular-nums">
@@ -151,172 +145,170 @@ export function SourcesList({
             </span>
           </div>
 
-          <div className="space-y-2.5">
-            {visibleSources.map((src, idx) => {
-              const isSyncing = syncingAll || Boolean(syncingIds[src.id]);
-              const srcSize = sizeBySource.get(src.id) ?? 0;
-              const srcRuleCount = ruleCountBySource.get(src.id) ?? 0;
-              const statusLabel = src.paused
-                ? 'Paused'
-                : !autoSync
-                  ? 'Manual'
-                  : src.watching && sseConnected
-                    ? 'Watching'
-                    : 'Indexed';
-              const statusCls = src.paused
-                ? 'bg-warning-container/80 text-on-warning-container border-warning/35'
-                : src.watching && sseConnected && autoSync
-                  ? 'bg-success-container/80 text-on-success-container border-success/35'
-                  : 'bg-surface-container-high text-on-surface-variant border-outline-variant';
+          {visibleSources.length === 0 ? (
+            <div className="py-14 text-center text-xs text-on-surface-variant">
+              {readOnly ? (
+                <span>No sources match this filter.</span>
+              ) : (
+                <>
+                  No sources match this filter. Click{' '}
+                  <button
+                    type="button"
+                    onClick={onOpenConnectModal}
+                    className="text-primary hover:underline font-medium"
+                  >
+                    Mount Folder
+                  </button>{' '}
+                  to add one.
+                </>
+              )}
+            </div>
+          ) : (
+            <div className="divide-y divide-outline-variant/50 border-b border-outline-variant/50">
+              {visibleSources.map((src) => {
+                const isSyncing = syncingAll || Boolean(syncingIds[src.id]);
+                const srcSize = sizeBySource.get(src.id) ?? 0;
+                const srcRuleCount = ruleCountBySource.get(src.id) ?? 0;
+                const statusLabel = src.paused
+                  ? 'paused'
+                  : !autoSync
+                    ? 'manual'
+                    : src.watching && sseConnected
+                      ? 'watching'
+                      : 'indexed';
+                const statusDotCls = src.paused
+                  ? 'bg-warning'
+                  : src.watching && sseConnected && autoSync
+                    ? 'bg-success'
+                    : 'bg-outline';
 
-              return (
-                <div
-                  key={src.id}
-                  style={
-                    shouldStagger
-                      ? ({ '--stagger-idx': Math.min(idx, 7) } as CSSProperties)
-                      : undefined
-                  }
-                  className={`${
-                    shouldStagger ? 'animate-stagger-in ' : ''
-                  }connected-source-row rounded-md border border-outline-variant bg-surface-container-low hover:border-outline p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
-                    isSyncing ? 'is-syncing-row' : ''
-                  }`}
-                >
-                  <div className="min-w-0 space-y-1.5 flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
+                return (
+                  <div
+                    key={src.id}
+                    className={`connected-source-row py-3.5 px-2 -mx-2 hover:bg-surface-container-low/70 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                      isSyncing ? 'is-syncing-row' : ''
+                    }`}
+                  >
+                    <div className="min-w-0 space-y-1 flex-1">
+                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onNavigatePool('source_config', src.id)
+                          }
+                          className="font-body text-sm font-medium text-on-surface hover:text-primary transition-colors text-left"
+                        >
+                          {src.name}
+                        </button>
+                        {!src.is_primary && (
+                          <span className="font-mono text-[11px] text-on-surface-variant">
+                            /{src.id}
+                          </span>
+                        )}
+                        <span className="inline-flex items-center gap-1.5 text-[11px] text-on-surface-variant">
+                          <span
+                            className={`w-1.5 h-1.5 rounded-full ${statusDotCls}`}
+                          />
+                          <span>{statusLabel}</span>
+                        </span>
+                        <span className="text-[11px] text-on-surface-variant/75">
+                          {getConnectorDescriptor(src.kind).kindLabel}
+                        </span>
+                      </div>
+
+                      <div
+                        className="font-mono text-xs text-on-surface-variant truncate"
+                        title={src.path}
+                      >
+                        {src.path}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-mono text-on-surface-variant tabular-nums">
+                        <span className="text-on-surface/90">
+                          {src.file_count.toLocaleString()}{' '}
+                          {src.file_count === 1 ? 'file' : 'files'}
+                        </span>
+                        <span className="text-outline">·</span>
+                        <span>{formatBytes(srcSize)}</span>
+                        <span className="text-outline">·</span>
+                        <span>
+                          {srcRuleCount}{' '}
+                          {srcRuleCount === 1 ? 'rule' : 'rules'}
+                        </span>
+                        <span className="text-outline">·</span>
+                        <span>
+                          synced <RelativeTime timestamp={src.last_synced_at} />
+                        </span>
+                        {src.formats.length > 0 && (
+                          <>
+                            <span className="text-outline">·</span>
+                            <span className="uppercase text-on-surface-variant/85">
+                              {src.formats
+                                .slice(0, 5)
+                                .map((fmt) => formatLabel(fmt))
+                                .join(', ')}
+                            </span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        disabled={isSyncing}
+                        onClick={() => onTriggerSourceSync(src.id)}
+                        className="btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-sm text-xs font-medium text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 ${
+                            isSyncing ? 'animate-spin-smooth text-primary' : ''
+                          }`}
+                        />
+                        <span>{isSyncing ? 'Syncing' : 'Sync'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={readOnly}
+                        onClick={() => void onToggleSourcePause(src)}
+                        className="btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-sm text-xs font-medium text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                      >
+                        {src.paused ? (
+                          <Play className="w-3 h-3" />
+                        ) : (
+                          <Pause className="w-3 h-3" />
+                        )}
+                        <span>{src.paused ? 'Resume' : 'Pause'}</span>
+                      </button>
+
                       <button
                         type="button"
                         onClick={() => onNavigatePool('source_config', src.id)}
-                        className="font-body text-sm font-semibold text-on-surface hover:text-primary transition-colors text-left"
+                        className="btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-sm bg-surface-container border border-outline-variant text-xs font-medium text-on-surface hover:border-outline hover:text-primary transition-colors"
                       >
-                        {src.name}
+                        <Settings2 className="w-3.5 h-3.5" />
+                        <span>Configure</span>
                       </button>
+
                       {!src.is_primary && (
-                        <span className="font-mono text-[10.5px] px-1.5 py-0.5 rounded-xs bg-surface border border-outline-variant text-secondary">
-                          /{src.id}
-                        </span>
-                      )}
-                      <span
-                        className={`font-mono text-[10.5px] px-1.5 py-0.5 rounded-xs border ${statusCls}`}
-                      >
-                        {statusLabel}
-                      </span>
-                      <span className="text-[11px] text-on-surface-variant">
-                        {getConnectorDescriptor(src.kind).kindLabel}
-                      </span>
-                    </div>
-
-                    <div
-                      className="font-mono text-xs text-on-surface-variant truncate"
-                      title={src.path}
-                    >
-                      {src.path}
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-on-surface-variant tabular-nums">
-                      <span className="text-on-surface">
-                        {src.file_count.toLocaleString()} files
-                      </span>
-                      <span>·</span>
-                      <span>{formatBytes(srcSize)}</span>
-                      <span>·</span>
-                      <span>
-                        {srcRuleCount}{' '}
-                        {srcRuleCount === 1 ? 'rule' : 'rules'}
-                      </span>
-                      <span>·</span>
-                      <span>
-                        synced <RelativeTime timestamp={src.last_synced_at} />
-                      </span>
-                      {src.formats.slice(0, 5).map((fmt) => (
-                        <span
-                          key={fmt}
-                          className={`text-[10px] px-1.5 py-[1px] rounded-xs border uppercase ${formatBadgeClass(
-                            fmt,
-                          )}`}
+                        <ConfirmButton
+                          disabled={readOnly}
+                          title={`Remove source '${src.name}'`}
+                          ariaLabel={`Remove source ${src.name}`}
+                          confirmLabel="Remove?"
+                          onConfirm={() => onRemoveSource(src.id)}
+                          className="btn-press min-w-[30px] min-h-[30px] p-1.5 rounded-sm text-on-surface-variant hover:text-error hover:bg-error-container/50 disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center"
                         >
-                          {formatLabel(fmt)}
-                        </span>
-                      ))}
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </ConfirmButton>
+                      )}
                     </div>
                   </div>
-
-                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                    <button
-                      type="button"
-                      disabled={isSyncing}
-                      onClick={() => onTriggerSourceSync(src.id)}
-                      className="btn-press inline-flex items-center gap-1 px-2.5 py-1.5 rounded-sm bg-surface-container border border-outline-variant text-xs font-medium text-on-surface-variant hover:text-primary disabled:opacity-50"
-                    >
-                      <RefreshCw
-                        className={`w-3.5 h-3.5 ${
-                          isSyncing ? 'animate-spin-smooth text-primary' : ''
-                        }`}
-                      />
-                      <span>{isSyncing ? 'Syncing' : 'Sync'}</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={readOnly}
-                      onClick={() => void onToggleSourcePause(src)}
-                      className="btn-press inline-flex items-center gap-1 px-2.5 py-1.5 rounded-sm bg-surface-container border border-outline-variant text-xs font-medium text-on-surface-variant hover:text-on-surface disabled:opacity-40 disabled:cursor-not-allowed"
-                    >
-                      {src.paused ? (
-                        <Play className="w-3 h-3 text-success" />
-                      ) : (
-                        <Pause className="w-3 h-3 text-warning" />
-                      )}
-                      <span>{src.paused ? 'Resume' : 'Pause'}</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => onNavigatePool('source_config', src.id)}
-                      className="btn-press inline-flex items-center gap-1 px-2.5 py-1.5 rounded-sm bg-surface-container border border-primary/35 text-xs font-medium text-primary hover:bg-primary-container/50"
-                    >
-                      <Settings2 className="w-3.5 h-3.5" />
-                      <span>Configure</span>
-                    </button>
-
-                    {!src.is_primary && (
-                      <ConfirmButton
-                        disabled={readOnly}
-                        title={`Remove source '${src.name}'`}
-                        ariaLabel={`Remove source ${src.name}`}
-                        confirmLabel="Remove?"
-                        onConfirm={() => onRemoveSource(src.id)}
-                        className="btn-press min-w-[32px] min-h-[32px] p-1.5 rounded-sm text-on-surface-variant hover:text-error hover:bg-error-container/50 disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </ConfirmButton>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-
-            {visibleSources.length === 0 && (
-              <div className="py-12 rounded-md border border-dashed border-outline-variant text-center text-xs text-on-surface-variant">
-                {readOnly ? (
-                  <span>No sources match this filter.</span>
-                ) : (
-                  <>
-                    No sources match this filter. Click{' '}
-                    <button
-                      type="button"
-                      onClick={onOpenConnectModal}
-                      className="text-primary hover:underline font-medium"
-                    >
-                      Mount Folder
-                    </button>{' '}
-                    to add one.
-                  </>
-                )}
-              </div>
-            )}
-          </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       </div>
     </div>

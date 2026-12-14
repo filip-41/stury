@@ -28,6 +28,7 @@ import {
   formatLabel,
 } from '../formats';
 import { hasOpenModal } from './ui/Modal';
+import { createShortcut, serializeShortcutDrag } from '../shell/shortcuts';
 
 // Module-level inspect LRU cache across hovers & section switches (capped at 200)
 const INSPECT_CACHE_MAX = 200;
@@ -65,6 +66,8 @@ interface FileTreeNavProps {
   activeSheet: string | undefined;
   activeTable: string | undefined;
   sidebarCollapsed?: boolean;
+  enableShortcutDrag?: boolean;
+  onShortcutDragStateChange?: (dragging: boolean) => void;
   onSelect: (path: string) => void;
   onSelectSheet: (sheet: string) => void;
   onSelectTable: (table: string) => void;
@@ -88,6 +91,8 @@ export function FileTreeNav({
   activeSheet,
   activeTable,
   sidebarCollapsed = false,
+  enableShortcutDrag = false,
+  onShortcutDragStateChange,
   onSelect,
   onSelectSheet,
   onSelectTable,
@@ -450,6 +455,25 @@ export function FileTreeNav({
                     return (
                       <div
                         key={file.path}
+                        draggable={enableShortcutDrag}
+                        onDragStart={
+                          enableShortcutDrag
+                            ? (e) => {
+                                cancelHoverWork();
+                                setPopover(null);
+                                serializeShortcutDrag(
+                                  e.dataTransfer,
+                                  createShortcut('file', file.path, name, file.path),
+                                );
+                                onShortcutDragStateChange?.(true);
+                              }
+                            : undefined
+                        }
+                        onDragEnd={
+                          enableShortcutDrag
+                            ? () => onShortcutDragStateChange?.(false)
+                            : undefined
+                        }
                         onPointerEnter={(e) => {
                           if (e.pointerType !== 'mouse') return;
                           scheduleHoverOpen(file, e.currentTarget);
@@ -459,6 +483,8 @@ export function FileTreeNav({
                           scheduleHoverClose();
                         }}
                         className={`group flex items-center gap-1 rounded-sm transition-colors ${
+                          enableShortcutDrag ? 'cursor-grab active:cursor-grabbing' : ''
+                        } ${
                           dir !== '' ? 'pl-4 pr-1' : 'px-1.5'
                         } ${
                           active

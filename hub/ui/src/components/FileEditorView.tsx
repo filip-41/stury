@@ -815,7 +815,7 @@ export function FileEditorView({
               )}
 
               {rawData?.is_binary ? (
-                <div className="flex-1 overflow-auto">
+                <div className="animate-content-fade flex-1 overflow-auto">
                   <BinaryOutputCard
                     centered
                     title={activeFile.path.split('/').pop() ?? activeFile.path}
@@ -870,7 +870,7 @@ export function FileEditorView({
                   />
                 </div>
               ) : rawData ? (
-                <>
+                <div className="animate-content-fade flex-1 min-h-0 flex flex-col overflow-hidden">
                   {rawData.truncated && (
                     <div className="px-4 py-2 bg-warning-container border-b border-warning/35 text-xs text-on-warning-container shrink-0">
                       Large file native view truncated for responsiveness. Use Table view or Query Workbench for full inspection.
@@ -881,7 +881,7 @@ export function FileEditorView({
                     format={rawData.format}
                     wrapLines={wrapLines}
                   />
-                </>
+                </div>
               ) : null}
             </div>
           )}
@@ -938,11 +938,13 @@ export function FileEditorView({
                 </div>
               )}
               {!previewLoading && previewRes && (
-                <CodeViewer
-                  content={previewRes.content ?? ''}
-                  format={previewOpts.target}
-                  wrapLines={wrapLines}
-                />
+                <div className="animate-content-fade flex-1 min-h-0 flex flex-col overflow-hidden">
+                  <CodeViewer
+                    content={previewRes.content ?? ''}
+                    format={previewOpts.target}
+                    wrapLines={wrapLines}
+                  />
+                </div>
               )}
             </div>
           )}

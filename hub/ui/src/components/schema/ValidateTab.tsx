@@ -353,20 +353,20 @@ export function ValidateTab({
 
       {/* Structured Diagnostic Result Cards */}
       {!validating && batchResults.length > 0 && (
-        <div className="space-y-3">
+        <div className="animate-content-fade space-y-3">
           {batchResults.map((entry) => {
             const isValid = entry.result?.valid === true;
             return (
               <div
                 key={entry.path}
-                className={`rounded-md border overflow-hidden ${
+                className={`rounded-sm border overflow-hidden ${
                   isValid
-                    ? 'border-success/40 bg-success-container/30'
-                    : 'border-error/40 bg-error-container/30'
+                    ? 'border-outline-variant bg-surface-container-low/50'
+                    : 'border-error/40 bg-error-container/20'
                 }`}
               >
                 <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
+                  <div className="flex items-center gap-2.5 min-w-0">
                     {isValid ? (
                       <CheckCircle2 className="w-4 h-4 text-success shrink-0" />
                     ) : (
@@ -376,10 +376,8 @@ export function ValidateTab({
                       {entry.path}
                     </span>
                     <span
-                      className={`font-mono text-[11px] px-2 py-0.5 rounded-full border ${
-                        isValid
-                          ? 'bg-success-container text-on-success-container border-success/35'
-                          : 'bg-error-container text-on-error-container border-error/35'
+                      className={`font-mono text-[11px] ${
+                        isValid ? 'text-on-surface-variant' : 'text-error'
                       }`}
                     >
                       {isValid

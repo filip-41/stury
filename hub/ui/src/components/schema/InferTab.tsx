@@ -192,7 +192,7 @@ export function InferTab({
           </div>
         </div>
       ) : inferredText ? (
-        <div className="rounded-md border border-outline-variant bg-surface-container-low overflow-hidden">
+        <div className="animate-content-fade rounded-md border border-outline-variant bg-surface-container-low overflow-hidden">
           <div className="px-4 py-2.5 border-b border-outline-variant flex flex-wrap items-center justify-between gap-2">
             <span className="font-mono text-xs text-secondary uppercase font-semibold">
               Inferred {inferredLang === 'json' ? 'JSON Schema' : 'SQL DDL'} ·{' '}

@@ -1,24 +1,16 @@
-import { useMemo, type CSSProperties } from 'react';
+import { useMemo } from 'react';
 import {
   Activity,
   ArrowRight,
   ArrowUpRight,
   Check,
   Copy,
-  Database,
-  FileCode2,
   FolderInput,
   FolderPlus,
-  HardDrive,
   Radio,
   RefreshCw,
-  ShieldCheck,
 } from 'lucide-react';
-import type {
-  ExposureRule,
-  FileEntry,
-  SourceInfo,
-} from '../../types';
+import type { ExposureRule, FileEntry, SourceInfo } from '../../types';
 import { formatBytes } from '../../api';
 import { compileGlob, formatDotColor } from '../../formats';
 import { useCopyFeedback } from '../../hooks/useCopyFeedback';
@@ -31,8 +23,8 @@ import {
   type PoolViewId,
 } from './poolUtils';
 
-/** Isolated leaf so high-frequency SSE activity only re-renders this card. */
-function RecentActivityCard({
+/** Isolated leaf so high-frequency SSE activity only re-renders this section. */
+function RecentActivitySection({
   onJumpMcp,
 }: {
   onJumpMcp: (sub: 'gateway' | 'activity') => void;
@@ -41,45 +33,42 @@ function RecentActivityCard({
   const recentActivity = activity.slice(0, 6);
 
   return (
-    <section className="lg:col-span-5 rounded-md border border-outline-variant bg-surface-container-low p-4 flex flex-col gap-3">
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5">
-          <Activity className="w-3.5 h-3.5 text-secondary" />
-          <h2 className="text-xs font-semibold text-on-surface">
-            Recent Agent Activity
-          </h2>
-        </div>
+    <section className="lg:col-span-5 flex flex-col">
+      <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-outline-variant/60">
+        <h2 className="text-xs font-semibold text-on-surface">
+          Recent Agent Activity
+        </h2>
         <button
           type="button"
           onClick={() => onJumpMcp('activity')}
-          className="text-[11px] font-medium text-secondary hover:underline"
+          className="text-[11px] font-medium text-on-surface-variant hover:text-primary transition-colors"
         >
           View all →
         </button>
       </div>
 
       {recentActivity.length === 0 ? (
-        <div className="flex-1 py-8 text-center text-xs text-on-surface-variant flex flex-col items-center justify-center gap-1.5">
-          <Activity className="w-4 h-4 opacity-60" />
+        <div className="py-10 text-center text-xs text-on-surface-variant flex flex-col items-center justify-center gap-1.5">
+          <Activity className="w-4 h-4 opacity-50" />
           <span>No recent tool invocations</span>
         </div>
       ) : (
-        <div className="divide-y divide-outline-variant/60">
+        <div className="divide-y divide-outline-variant/50">
           {recentActivity.map((item) => {
             const isErr = item.status !== 'ok';
             return (
               <div
                 key={item.id}
-                className="py-2 flex items-center justify-between gap-2 text-xs"
+                className="py-2.5 flex items-center justify-between gap-2 text-xs"
               >
                 <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-2">
                     <span
                       className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                         isErr ? 'bg-error' : 'bg-success'
                       }`}
                     />
-                    <span className="font-mono text-[11.5px] text-primary font-medium truncate">
+                    <span className="font-mono text-[11.5px] text-on-surface font-medium truncate">
                       {item.tool}
                     </span>
                     {item.target && (
@@ -88,7 +77,7 @@ function RecentActivityCard({
                       </span>
                     )}
                   </div>
-                  <div className="text-[11px] text-on-surface-variant truncate mt-0.5 pl-3">
+                  <div className="text-[11px] text-on-surface-variant truncate mt-0.5 pl-3.5">
                     {item.summary}
                   </div>
                 </div>
@@ -108,7 +97,7 @@ function RecentActivityCard({
 function DashboardLoadingSkeleton() {
   return (
     <div className="h-full overflow-y-auto bg-surface">
-      <div className="max-w-6xl px-4 md:px-8 py-6 space-y-6">
+      <div className="w-full px-5 md:px-7 py-5 md:py-6 space-y-7">
         <div className="flex items-end justify-between gap-3">
           <div className="space-y-2">
             <div className="h-6 w-36 rounded-xs animate-shimmer" />
@@ -120,11 +109,11 @@ function DashboardLoadingSkeleton() {
           </div>
         </div>
 
-        <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+        <div className="grid grid-cols-2 lg:grid-cols-5 border-y border-outline-variant/60 divide-y lg:divide-y-0 lg:divide-x divide-outline-variant/60">
           {[0, 1, 2, 3, 4].map((i) => (
             <div
               key={i}
-              className={`rounded-md border border-outline-variant bg-surface-container-low p-4 space-y-3 ${
+              className={`py-4 px-4 space-y-3 ${
                 i === 4 ? 'col-span-2 lg:col-span-1' : ''
               }`}
             >
@@ -135,27 +124,24 @@ function DashboardLoadingSkeleton() {
           ))}
         </div>
 
-        <div className="rounded-md border border-outline-variant bg-surface-container-low p-4 space-y-3">
+        <div className="space-y-3">
           <div className="h-3.5 w-36 rounded-xs animate-shimmer" />
-          <div className="h-2.5 w-full rounded-full animate-shimmer" />
-          <div className="flex gap-2">
-            <div className="h-6 w-16 rounded-sm animate-shimmer" />
-            <div className="h-6 w-16 rounded-sm animate-shimmer" />
-            <div className="h-6 w-16 rounded-sm animate-shimmer" />
+          <div className="h-2 w-full rounded-full animate-shimmer" />
+          <div className="flex gap-3">
+            <div className="h-4 w-16 rounded-xs animate-shimmer" />
+            <div className="h-4 w-16 rounded-xs animate-shimmer" />
+            <div className="h-4 w-16 rounded-xs animate-shimmer" />
           </div>
         </div>
 
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          <div className="lg:col-span-7 rounded-md border border-outline-variant bg-surface-container-low p-4 space-y-3">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
+          <div className="lg:col-span-7 space-y-3">
             <div className="h-3.5 w-32 rounded-xs animate-shimmer" />
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              <div className="h-24 rounded-sm animate-shimmer" />
-              <div className="h-24 rounded-sm animate-shimmer" />
-            </div>
+            <div className="h-12 rounded-xs animate-shimmer" />
+            <div className="h-12 rounded-xs animate-shimmer" />
           </div>
-          <div className="lg:col-span-5 rounded-md border border-outline-variant bg-surface-container-low p-4 space-y-3">
+          <div className="lg:col-span-5 space-y-3">
             <div className="h-3.5 w-36 rounded-xs animate-shimmer" />
-            <div className="h-10 rounded-xs animate-shimmer" />
             <div className="h-10 rounded-xs animate-shimmer" />
             <div className="h-10 rounded-xs animate-shimmer" />
           </div>
@@ -210,6 +196,7 @@ export function PoolDashboard({
   const { isCopied: isPathCopied, copy: copyPath } = useCopyFeedback(1600);
   const { copied: copiedMcp, copy: copyMcp } = useCopyFeedback(1600);
 
+  const wsName = workspace?.name ?? 'workspace';
   const primaryPath =
     workspace?.root_path ||
     sources.find((s) => s.is_primary)?.path ||
@@ -267,66 +254,37 @@ export function PoolDashboard({
     const watchStatusText = !autoSync
       ? 'Manual sync'
       : sseConnected
-        ? 'Watching for new files'
-        : 'Reconnecting...';
+        ? 'Watching'
+        : 'Reconnecting';
 
     return (
       <div
         key="empty"
-        className="animate-view-in h-full overflow-y-auto bg-surface"
+        className="animate-content-fade h-full overflow-y-auto bg-surface"
       >
-        <div className="max-w-3xl mx-auto px-4 md:px-8 py-12 md:py-16 space-y-8">
-          {/* Focal action hero */}
+        <div className="w-full max-w-4xl px-5 md:px-7 py-8 md:py-12 space-y-7">
+          {/* Focal Workspace Header */}
           <div className="space-y-4">
-            <div className="w-10 h-10 rounded-md bg-surface-container border border-outline-variant flex items-center justify-center">
-              <img
-                src="/icon.png"
-                alt="stury"
-                className="w-5 h-5 object-contain"
-              />
-            </div>
-
             <div className="space-y-1.5">
               <h1 className="font-headline text-2xl font-semibold text-on-surface tracking-tight">
-                Start your knowledge pool
+                {wsName} has no indexed files yet
               </h1>
-              <p className="text-sm text-on-surface-variant max-w-xl leading-relaxed">
-                This workspace has no indexed files yet. Mount a local directory,
-                add files to your workspace folder, or connect an AI agent via
-                MCP.
+              <p className="text-xs text-on-surface-variant max-w-xl leading-relaxed">
+                Mount a local folder, drop structured files directly into your
+                workspace directory, or connect an AI agent via MCP.
               </p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2.5 pt-1">
-              <button
-                type="button"
-                disabled={readOnly}
-                onClick={onOpenConnectModal}
-                title={readOnly ? 'Read-only workspace' : 'Mount local folder'}
-                className="btn-press inline-flex items-center gap-2 px-4 py-2 rounded-sm bg-primary text-on-primary text-xs font-semibold hover:opacity-90 disabled:opacity-40"
-              >
-                <FolderPlus className="w-3.5 h-3.5" />
-                <span>Mount Folder</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => onJumpMcp('gateway')}
-                className="btn-press inline-flex items-center gap-2 px-3.5 py-2 rounded-sm bg-surface-container border border-outline-variant text-on-surface hover:border-primary/40 hover:text-primary text-xs font-medium"
-              >
-                <Radio className="w-3.5 h-3.5 text-secondary" />
-                <span>Connect MCP Client</span>
-              </button>
-            </div>
-          </div>
-
-          {/* Active workspace path bar */}
-          {primaryPath && (
-            <div className="rounded-md border border-outline-variant bg-surface-container-low px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3">
-              <div className="min-w-0 flex-1 space-y-0.5">
-                <div className="flex items-center gap-2 text-[11px] text-on-surface-variant">
-                  <span>Workspace folder</span>
-                  <span className="text-outline">·</span>
-                  <span className="inline-flex items-center gap-1.5">
+            {primaryPath && (
+              <div className="py-3 border-y border-outline-variant/60 flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0 flex-1 flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <code
+                    title={primaryPath}
+                    className="font-mono text-xs text-on-surface truncate max-w-full"
+                  >
+                    {primaryPath}
+                  </code>
+                  <span className="inline-flex items-center gap-1.5 text-[11px] text-on-surface-variant shrink-0">
                     <span
                       className={`w-1.5 h-1.5 rounded-full ${
                         sseConnected && autoSync ? 'bg-success' : 'bg-warning'
@@ -335,157 +293,163 @@ export function PoolDashboard({
                     <span>{watchStatusText}</span>
                   </span>
                 </div>
-                <div
-                  title={primaryPath}
-                  className="font-mono text-xs text-on-surface truncate"
-                >
-                  {primaryPath}
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => void copyPath(primaryPath, 'bar')}
+                    className="btn-press inline-flex items-center gap-1.5 px-2.5 py-1 rounded-sm text-xs text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors"
+                  >
+                    {isPathCopied('bar') ? (
+                      <>
+                        <Check className="animate-check-pop w-3.5 h-3.5 text-primary" />
+                        <span className="text-on-surface">Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" />
+                        <span>Copy Path</span>
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={syncingAll}
+                    onClick={onTriggerSyncAll}
+                    className="btn-press inline-flex items-center gap-1.5 px-2.5 py-1 rounded-sm text-xs text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${
+                        syncingAll ? 'animate-spin-smooth text-primary' : ''
+                      }`}
+                    />
+                    <span>{syncingAll ? 'Scanning' : 'Rescan'}</span>
+                  </button>
                 </div>
               </div>
-              <div className="flex items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => void copyPath(primaryPath, 'bar')}
-                  className="btn-press inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-sm bg-surface-container border border-outline-variant hover:border-primary/40 text-[11px] font-medium text-on-surface"
-                >
-                  {isPathCopied('bar') ? (
-                    <>
-                      <Check className="animate-check-pop w-3 h-3 text-success" />
-                      <span className="text-success">Copied</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3 h-3 text-on-surface-variant" />
-                      <span>Copy Path</span>
-                    </>
-                  )}
-                </button>
-                <button
-                  type="button"
-                  disabled={syncingAll}
-                  onClick={onTriggerSyncAll}
-                  title="Rescan workspace"
-                  aria-label="Rescan workspace"
-                  className="btn-press inline-flex items-center justify-center w-7 h-7 rounded-sm bg-surface-container border border-outline-variant hover:border-primary/40 text-on-surface-variant hover:text-primary disabled:opacity-50"
-                >
-                  <RefreshCw
-                    className={`w-3.5 h-3.5 ${
-                      syncingAll ? 'animate-spin-smooth text-primary' : ''
-                    }`}
-                  />
-                </button>
-              </div>
-            </div>
-          )}
+            )}
 
-          {/* Three concrete next-step action cards */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <div className="flex flex-wrap items-center gap-2.5 pt-0.5">
+              <button
+                type="button"
+                disabled={readOnly}
+                onClick={onOpenConnectModal}
+                title={readOnly ? 'Read-only workspace' : 'Mount local folder'}
+                className="btn-press inline-flex items-center gap-2 px-3.5 py-2 rounded-sm bg-primary text-on-primary text-xs font-semibold hover:opacity-90 disabled:opacity-40"
+              >
+                <FolderPlus className="w-3.5 h-3.5" />
+                <span>Mount Folder</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onJumpMcp('gateway')}
+                className="btn-press inline-flex items-center gap-2 px-3.5 py-2 rounded-sm bg-surface-container border border-outline-variant text-on-surface hover:border-outline text-xs font-medium"
+              >
+                <Radio className="w-3.5 h-3.5 text-on-surface-variant" />
+                <span>Connect MCP Client</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Flat Hairline-Divided 3-Row Action List */}
+          <div className="border-t border-outline-variant/60 divide-y divide-outline-variant/50">
             <button
               type="button"
               disabled={readOnly}
               onClick={onOpenConnectModal}
-              style={{ '--stagger-idx': 0 } as CSSProperties}
-              className="animate-stagger-in card-interactive group text-left rounded-md border border-outline-variant bg-surface-container-low hover:border-primary/45 hover:bg-surface-container/50 p-4 flex flex-col justify-between gap-4 disabled:opacity-50"
+              className="group w-full py-3.5 px-2 -mx-2 flex items-center justify-between gap-4 text-left hover:bg-surface-container-low/60 transition-colors disabled:opacity-50"
             >
-              <div className="space-y-2">
-                <div className="w-8 h-8 rounded-sm bg-primary/10 border border-primary/20 flex items-center justify-center text-primary">
-                  <FolderPlus className="w-4 h-4" />
+              <div className="flex items-start gap-3 min-w-0">
+                <FolderPlus className="w-4 h-4 mt-0.5 text-primary shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-xs font-medium text-on-surface">
+                    Mount a local folder
+                  </div>
+                  <p className="text-xs text-on-surface-variant mt-0.5">
+                    Link an existing directory to index its files and set MCP
+                    exposure rules per source.
+                  </p>
                 </div>
-                <div className="text-xs font-semibold text-on-surface">
-                  Mount a local folder
-                </div>
-                <p className="text-[11.5px] text-on-surface-variant leading-relaxed">
-                  Link an existing directory to index its files and set access
-                  rules per source.
-                </p>
               </div>
-              <div className="inline-flex items-center gap-1 text-[11px] font-medium text-primary">
-                <span>{readOnly ? 'Read-only mode' : 'Mount folder'}</span>
+              <span className="inline-flex items-center gap-1 text-xs font-medium text-on-surface-variant group-hover:text-primary shrink-0 transition-colors">
+                <span>{readOnly ? 'Read-only' : 'Mount'}</span>
                 {!readOnly && (
-                  <ArrowRight className="w-3 h-3 transition-transform group-hover:translate-x-0.5" />
+                  <ArrowRight className="w-3.5 h-3.5 transition-transform group-hover:translate-x-0.5" />
                 )}
-              </div>
+              </span>
             </button>
 
             <button
               type="button"
               disabled={!primaryPath}
-              onClick={() => primaryPath && void copyPath(primaryPath, 'card')}
-              style={{ '--stagger-idx': 1 } as CSSProperties}
-              className="animate-stagger-in card-interactive group text-left rounded-md border border-outline-variant bg-surface-container-low hover:border-primary/45 hover:bg-surface-container/50 p-4 flex flex-col justify-between gap-4 disabled:opacity-50"
+              onClick={() => primaryPath && void copyPath(primaryPath, 'row')}
+              className="group w-full py-3.5 px-2 -mx-2 flex items-center justify-between gap-4 text-left hover:bg-surface-container-low/60 transition-colors disabled:opacity-50"
             >
-              <div className="space-y-2">
-                <div className="w-8 h-8 rounded-sm bg-surface-container-high border border-outline-variant flex items-center justify-center text-on-surface">
-                  <FolderInput className="w-4 h-4" />
+              <div className="flex items-start gap-3 min-w-0">
+                <FolderInput className="w-4 h-4 mt-0.5 text-on-surface-variant shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-xs font-medium text-on-surface">
+                    Add files directly to {wsName}
+                  </div>
+                  <p className="text-xs text-on-surface-variant mt-0.5">
+                    Drop or save CSV, JSON, YAML, Excel, or Parquet files into
+                    the workspace folder for live indexing.
+                  </p>
                 </div>
-                <div className="text-xs font-semibold text-on-surface">
-                  Add files directly
-                </div>
-                <p className="text-[11.5px] text-on-surface-variant leading-relaxed">
-                  Drop or save files into the workspace folder. Changes are
-                  picked up and indexed live.
-                </p>
               </div>
-              <div className="inline-flex items-center gap-1 text-[11px] font-medium text-on-surface group-hover:text-primary">
-                {isPathCopied('card') ? (
+              <span className="inline-flex items-center gap-1 text-xs font-medium text-on-surface-variant group-hover:text-on-surface shrink-0 transition-colors">
+                {isPathCopied('row') ? (
                   <>
-                    <Check className="animate-check-pop w-3 h-3 text-success" />
-                    <span className="text-success">Folder path copied</span>
+                    <Check className="animate-check-pop w-3.5 h-3.5 text-primary" />
+                    <span className="text-on-surface">Path copied</span>
                   </>
                 ) : (
                   <>
-                    <span>
-                      {primaryPath ? 'Copy folder path' : 'Workspace path unavailable'}
-                    </span>
-                    {primaryPath && (
-                      <ArrowRight className="w-3 h-3 transition-transform group-hover:translate-x-0.5" />
-                    )}
+                    <span>Copy path</span>
+                    <ArrowRight className="w-3.5 h-3.5 transition-transform group-hover:translate-x-0.5" />
                   </>
                 )}
-              </div>
+              </span>
             </button>
 
-            <div
-              style={{ '--stagger-idx': 2 } as CSSProperties}
-              className="animate-stagger-in rounded-md border border-outline-variant bg-surface-container-low p-4 flex flex-col justify-between gap-4"
-            >
-              <div className="space-y-2">
-                <div className="w-8 h-8 rounded-sm bg-secondary/10 border border-secondary/20 flex items-center justify-center text-secondary">
-                  <Radio className="w-4 h-4" />
+            <div className="py-3.5 px-2 -mx-2 flex flex-wrap items-center justify-between gap-4 hover:bg-surface-container-low/60 transition-colors">
+              <div className="flex items-start gap-3 min-w-0 flex-1">
+                <Radio className="w-4 h-4 mt-0.5 text-on-surface-variant shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-xs font-medium text-on-surface">
+                    Connect an AI agent over MCP
+                  </div>
+                  <p className="text-xs text-on-surface-variant mt-0.5">
+                    Expose this workspace to Claude Code, Cursor, or Codex over
+                    Streamable HTTP or stdio.
+                  </p>
                 </div>
-                <div className="text-xs font-semibold text-on-surface">
-                  Connect an AI agent
-                </div>
-                <p className="text-[11.5px] text-on-surface-variant leading-relaxed">
-                  Expose this workspace to Claude Code, Cursor, or Codex over
-                  HTTP or stdio MCP.
-                </p>
               </div>
-              <div className="flex items-center justify-between gap-2 pt-0.5">
+              <div className="flex items-center gap-3 shrink-0">
                 <button
                   type="button"
                   onClick={() => void copyMcp(mcpUrl)}
-                  className="inline-flex items-center gap-1 text-[11px] font-medium text-secondary hover:underline"
+                  className="inline-flex items-center gap-1 text-xs font-medium text-on-surface-variant hover:text-primary transition-colors"
                 >
                   {copiedMcp ? (
                     <>
-                      <Check className="animate-check-pop w-3 h-3 text-success" />
-                      <span className="text-success">URL copied</span>
+                      <Check className="animate-check-pop w-3.5 h-3.5 text-primary" />
+                      <span className="text-on-surface">URL copied</span>
                     </>
                   ) : (
                     <>
                       <Copy className="w-3 h-3" />
-                      <span>Copy MCP URL</span>
+                      <span>Copy URL</span>
                     </>
                   )}
                 </button>
                 <button
                   type="button"
                   onClick={() => onJumpMcp('gateway')}
-                  className="inline-flex items-center gap-0.5 text-[11px] text-on-surface-variant hover:text-on-surface"
+                  className="inline-flex items-center gap-0.5 text-xs font-medium text-on-surface-variant hover:text-on-surface transition-colors"
                 >
                   <span>Gateway</span>
-                  <ArrowUpRight className="w-3 h-3" />
+                  <ArrowUpRight className="w-3.5 h-3.5" />
                 </button>
               </div>
             </div>
@@ -498,17 +462,18 @@ export function PoolDashboard({
   return (
     <div
       key="populated"
-      className="animate-view-in h-full overflow-y-auto bg-surface"
+      className="animate-content-fade h-full overflow-y-auto bg-surface"
     >
-      <div className="max-w-6xl px-4 md:px-8 py-6 space-y-6">
+      <div className="w-full px-5 md:px-7 py-5 md:py-6 space-y-7">
         {/* Header */}
         <div className="flex flex-wrap items-end justify-between gap-3">
           <div>
             <h1 className="font-headline text-headline-lg font-semibold text-on-surface tracking-tight">
               Dashboard
             </h1>
-            <p className="text-xs text-on-surface-variant mt-1">
-              Live health and telemetry across your mounted sources, structured formats, and MCP gateway.
+            <p className="text-xs text-on-surface-variant mt-0.5">
+              Live health and telemetry across mounted sources, structured
+              formats, and the MCP gateway.
             </p>
           </div>
           <div className="flex items-center gap-2 text-xs">
@@ -538,38 +503,29 @@ export function PoolDashboard({
           </div>
         </div>
 
-        {/* KPI Cards Grid */}
-        <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+        {/* Full-Width Flush Architectural Stat Strip */}
+        <div className="grid grid-cols-2 lg:grid-cols-5 border-y border-outline-variant/60 divide-y lg:divide-y-0 lg:divide-x divide-outline-variant/60">
           <button
             type="button"
             onClick={() => onNavigatePool('files')}
-            style={{ '--stagger-idx': 0 } as CSSProperties}
-            className="animate-stagger-in card-interactive group text-left rounded-md border border-outline-variant bg-surface-container-low hover:border-primary/40 hover:bg-surface-container/60 p-4"
+            className="group text-left py-4 px-4 first:lg:pl-1 hover:bg-surface-container-low/60 transition-colors"
           >
-            <div className="flex items-center justify-between text-on-surface-variant">
-              <span className="text-[11px] font-medium">Indexed Files</span>
-              <FileCode2 className="w-3.5 h-3.5 text-primary/80" />
+            <div className="text-[11px] font-medium text-on-surface-variant">
+              Indexed Files
             </div>
-            <div className="mt-2 font-mono text-2xl font-semibold text-on-surface tabular-nums">
+            <div className="mt-1.5 font-mono text-2xl font-semibold text-on-surface tabular-nums">
               {files.length.toLocaleString()}
             </div>
             <div className="mt-1 text-[11px] text-on-surface-variant tabular-nums">
-              <span className="text-success font-medium">
-                {exposedFilesCount}
-              </span>{' '}
-              MCP exposed
+              {exposedFilesCount.toLocaleString()} MCP exposed
             </div>
           </button>
 
-          <div
-            style={{ '--stagger-idx': 1 } as CSSProperties}
-            className="animate-stagger-in rounded-md border border-outline-variant bg-surface-container-low p-4"
-          >
-            <div className="flex items-center justify-between text-on-surface-variant">
-              <span className="text-[11px] font-medium">Total Size</span>
-              <HardDrive className="w-3.5 h-3.5 text-secondary/80" />
+          <div className="py-4 px-4">
+            <div className="text-[11px] font-medium text-on-surface-variant">
+              Total Size
             </div>
-            <div className="mt-2 font-mono text-2xl font-semibold text-on-surface tabular-nums">
+            <div className="mt-1.5 font-mono text-2xl font-semibold text-on-surface tabular-nums">
               {formatBytes(totalSize)}
             </div>
             <div className="mt-1 text-[11px] text-on-surface-variant tabular-nums">
@@ -581,25 +537,20 @@ export function PoolDashboard({
           <button
             type="button"
             onClick={() => onNavigatePool('sources')}
-            style={{ '--stagger-idx': 2 } as CSSProperties}
-            className="animate-stagger-in card-interactive group text-left rounded-md border border-outline-variant bg-surface-container-low hover:border-primary/40 hover:bg-surface-container/60 p-4"
+            className="group text-left py-4 px-4 hover:bg-surface-container-low/60 transition-colors"
           >
-            <div className="flex items-center justify-between text-on-surface-variant">
-              <span className="text-[11px] font-medium">Sources</span>
-              <Database className="w-3.5 h-3.5 text-success/80" />
+            <div className="text-[11px] font-medium text-on-surface-variant">
+              Sources
             </div>
-            <div className="mt-2 font-mono text-2xl font-semibold text-on-surface tabular-nums">
+            <div className="mt-1.5 font-mono text-2xl font-semibold text-on-surface tabular-nums">
               {sources.length}
             </div>
             <div className="mt-1 text-[11px] text-on-surface-variant tabular-nums">
-              <span className="text-success font-medium">
-                {activeSourcesCount}
-              </span>{' '}
-              active
+              {activeSourcesCount} active
               {pausedSourcesCount > 0 && (
                 <>
                   {' · '}
-                  <span className="text-warning">
+                  <span className="text-warning/90">
                     {pausedSourcesCount} paused
                   </span>
                 </>
@@ -607,15 +558,11 @@ export function PoolDashboard({
             </div>
           </button>
 
-          <div
-            style={{ '--stagger-idx': 3 } as CSSProperties}
-            className="animate-stagger-in rounded-md border border-outline-variant bg-surface-container-low p-4"
-          >
-            <div className="flex items-center justify-between text-on-surface-variant">
-              <span className="text-[11px] font-medium">Schema Coverage</span>
-              <ShieldCheck className="w-3.5 h-3.5 text-warning/85" />
+          <div className="py-4 px-4">
+            <div className="text-[11px] font-medium text-on-surface-variant">
+              Schema Coverage
             </div>
-            <div className="mt-2 font-mono text-2xl font-semibold text-on-surface tabular-nums">
+            <div className="mt-1.5 font-mono text-2xl font-semibold text-on-surface tabular-nums">
               {files.length > 0
                 ? `${Math.min(100, Math.round((schemaCoveredCount / files.length) * 100))}%`
                 : '0%'}
@@ -629,41 +576,39 @@ export function PoolDashboard({
           <button
             type="button"
             onClick={() => onJumpMcp('gateway')}
-            style={{ '--stagger-idx': 4 } as CSSProperties}
-            className="animate-stagger-in card-interactive col-span-2 lg:col-span-1 group text-left rounded-md border border-outline-variant bg-surface-container-low hover:border-secondary/50 hover:bg-surface-container/60 p-4"
+            className="col-span-2 lg:col-span-1 group text-left py-4 px-4 last:lg:pr-1 hover:bg-surface-container-low/60 transition-colors"
           >
-            <div className="flex items-center justify-between text-on-surface-variant">
-              <span className="text-[11px] font-medium">MCP Tools</span>
-              <Radio className="w-3.5 h-3.5 text-secondary" />
+            <div className="text-[11px] font-medium text-on-surface-variant">
+              MCP Tools
             </div>
-            <div className="mt-2 font-mono text-2xl font-semibold text-on-surface tabular-nums">
+            <div className="mt-1.5 font-mono text-2xl font-semibold text-on-surface tabular-nums">
               {enabledMcpTools}
               <span className="text-sm text-on-surface-variant font-normal">
                 /{totalMcpTools}
               </span>
             </div>
-            <div className="mt-1 text-[11px] text-secondary group-hover:underline">
+            <div className="mt-1 text-[11px] text-on-surface-variant group-hover:text-primary transition-colors">
               Configure gateway →
             </div>
           </button>
         </div>
 
-        {/* Format Distribution Bar + Clickable Chips */}
-        <section className="rounded-md border border-outline-variant bg-surface-container-low p-4 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
+        {/* Flat Format Distribution Section */}
+        <section className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-outline-variant/60">
             <h2 className="text-xs font-semibold text-on-surface">
               Format Distribution
             </h2>
-            <span className="font-mono text-[11px] text-on-surface-variant">
+            <span className="text-[11px] text-on-surface-variant">
               Click a format to filter Indexed Files
             </span>
           </div>
 
           {formatDistribution.length === 0 ? (
-            <div className="h-2.5 rounded-full bg-surface-container" />
+            <div className="h-2 rounded-full bg-surface-container" />
           ) : (
             <>
-              <div className="h-2.5 w-full rounded-full overflow-hidden flex bg-surface gap-0.5">
+              <div className="h-2 w-full rounded-full overflow-hidden flex bg-surface-container-low gap-0.5">
                 {formatDistribution.map((item) => {
                   const pct = Math.max(
                     2,
@@ -687,7 +632,7 @@ export function PoolDashboard({
                   );
                 })}
               </div>
-              <div className="flex flex-wrap gap-1.5">
+              <div className="flex flex-wrap gap-x-5 gap-y-1.5 pt-0.5">
                 {formatDistribution.map((item) => (
                   <button
                     key={item.fmt}
@@ -696,13 +641,13 @@ export function PoolDashboard({
                       onSelectFormatFilter(item.fmt);
                       onNavigatePool('files');
                     }}
-                    className="btn-press inline-flex items-center gap-1.5 px-2 py-1 rounded-sm bg-surface border border-outline-variant hover:border-outline text-xs transition-colors"
+                    className="group inline-flex items-center gap-1.5 text-xs text-on-surface-variant hover:text-on-surface transition-colors"
                   >
                     <span
                       className="w-2 h-2 rounded-full shrink-0"
                       style={{ backgroundColor: formatDotColor(item.fmt) }}
                     />
-                    <span className="font-mono text-[11px] font-medium text-on-surface uppercase">
+                    <span className="font-mono text-[11px] font-medium text-on-surface uppercase group-hover:text-primary transition-colors">
                       {item.fmt}
                     </span>
                     <span className="font-mono text-[11px] text-on-surface-variant tabular-nums">
@@ -715,24 +660,24 @@ export function PoolDashboard({
           )}
         </section>
 
-        {/* Bottom 2-column grid: Mounted Sources Health + Isolated Recent Activity */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          <section className="lg:col-span-7 rounded-md border border-outline-variant bg-surface-container-low p-4 flex flex-col gap-3">
-            <div className="flex items-center justify-between gap-2">
+        {/* Bottom 2-column flat architectural grid */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
+          <section className="lg:col-span-7 flex flex-col">
+            <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-outline-variant/60">
               <h2 className="text-xs font-semibold text-on-surface">
                 Mounted Sources
               </h2>
               <button
                 type="button"
                 onClick={() => onNavigatePool('sources')}
-                className="text-[11px] font-medium text-primary hover:underline"
+                className="text-[11px] font-medium text-on-surface-variant hover:text-primary transition-colors"
               >
                 Manage all →
               </button>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              {sources.map((src, idx) => {
+            <div className="divide-y divide-outline-variant/50">
+              {sources.map((src) => {
                 const srcSize = sizeBySource.get(src.id) ?? 0;
                 const srcRuleCount = ruleCountBySource.get(src.id) ?? 0;
                 return (
@@ -740,43 +685,39 @@ export function PoolDashboard({
                     key={src.id}
                     type="button"
                     onClick={() => onNavigatePool('source_config', src.id)}
-                    style={{ '--stagger-idx': Math.min(idx, 7) } as CSSProperties}
-                    className="animate-stagger-in card-interactive group text-left rounded-sm border border-outline-variant bg-surface hover:border-primary/45 hover:bg-surface-container/50 p-3 flex flex-col justify-between gap-2.5"
+                    className="group w-full text-left py-3 px-2 -mx-2 hover:bg-surface-container-low/60 transition-colors flex items-center justify-between gap-4"
                   >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <span
-                            className={`w-2 h-2 rounded-full shrink-0 ${
-                              src.paused
-                                ? 'bg-warning'
-                                : src.watching && sseConnected && autoSync
-                                  ? 'bg-success'
-                                  : 'bg-primary'
-                            }`}
-                          />
-                          <span className="font-medium text-xs text-on-surface truncate group-hover:text-primary transition-colors">
-                            {src.name}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                            src.paused
+                              ? 'bg-warning'
+                              : src.watching && sseConnected && autoSync
+                                ? 'bg-success'
+                                : 'bg-outline'
+                          }`}
+                        />
+                        <span className="font-medium text-xs text-on-surface truncate group-hover:text-primary transition-colors">
+                          {src.name}
+                        </span>
+                        {!src.is_primary && (
+                          <span className="font-mono text-[10.5px] text-on-surface-variant shrink-0">
+                            /{src.id}
                           </span>
-                        </div>
-                        <div className="font-mono text-[10.5px] text-on-surface-variant truncate mt-0.5">
-                          {src.path}
-                        </div>
+                        )}
                       </div>
-                      <ArrowUpRight className="w-3.5 h-3.5 text-on-surface-variant group-hover:text-primary shrink-0 transition-colors" />
+                      <div className="font-mono text-[11px] text-on-surface-variant truncate mt-0.5 pl-3.5">
+                        {src.path}
+                      </div>
                     </div>
 
-                    <div className="flex items-center justify-between gap-2 text-[11px] font-mono text-on-surface-variant tabular-nums pt-1.5 border-t border-outline-variant/60">
+                    <div className="flex items-center gap-3 shrink-0 font-mono text-[11px] text-on-surface-variant tabular-nums">
                       <span>
                         {src.file_count} files · {formatBytes(srcSize)}
+                        {srcRuleCount > 0 ? ` · ${srcRuleCount} rules` : ''}
                       </span>
-                      <span className="shrink-0">
-                        {srcRuleCount > 0 ? (
-                          `${srcRuleCount} rules`
-                        ) : (
-                          <RelativeTime timestamp={src.last_synced_at} />
-                        )}
-                      </span>
+                      <ArrowUpRight className="w-3.5 h-3.5 text-on-surface-variant/70 group-hover:text-primary transition-colors" />
                     </div>
                   </button>
                 );
@@ -784,7 +725,7 @@ export function PoolDashboard({
             </div>
           </section>
 
-          <RecentActivityCard onJumpMcp={onJumpMcp} />
+          <RecentActivitySection onJumpMcp={onJumpMcp} />
         </div>
       </div>
     </div>

@@ -3,6 +3,7 @@ import type {
   ActivityEntry,
   ConvertRequest,
   ConvertResponse,
+  DirectoryBrowseResponse,
   EditCommitResponse,
   EditPreviewResponse,
   ExposureRule,
@@ -111,6 +112,21 @@ function deleteJson<T>(url: string): Promise<T> {
 
 export function fetchWorkspace(): Promise<WorkspaceInfo> {
   return reqJson<WorkspaceInfo>('/api/v1/workspace');
+}
+
+export function browseDirectories(
+  path?: string,
+  showHidden = false,
+  signal?: AbortSignal,
+): Promise<DirectoryBrowseResponse> {
+  const params = new URLSearchParams();
+  if (path) params.set('path', path);
+  if (showHidden) params.set('show_hidden', 'true');
+  const qs = params.toString();
+  return reqJson<DirectoryBrowseResponse>(
+    `/api/v1/fs/browse${qs ? `?${qs}` : ''}`,
+    { signal },
+  );
 }
 
 export async function fetchFiles(): Promise<FileEntry[]> {

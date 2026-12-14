@@ -327,6 +327,22 @@ export interface EditCommitResponse {
   cell_diffs?: CellDiffItem[] | null;
 }
 
+export interface DirectoryEntry {
+  name: string;
+  path: string;
+  is_mounted?: boolean;
+  has_children?: boolean;
+}
+
+export interface DirectoryBrowseResponse {
+  current: string;
+  parent?: string | null;
+  home?: string | null;
+  workspace_root?: string | null;
+  filter_prefix?: string | null;
+  entries: DirectoryEntry[];
+}
+
 export interface ToastItem {
   id: string;
   kind: 'success' | 'info' | 'warning' | 'error';

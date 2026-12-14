@@ -8,7 +8,18 @@ import type {
 } from '../../types';
 import { compileGlob } from '../../formats';
 import { ConfirmButton } from '../ui/ConfirmButton';
-import { accessBadgeClass, accessLabel, ruleSourceKey } from './poolUtils';
+import { accessLabel, ruleSourceKey } from './poolUtils';
+
+function accessDotClass(access: AccessLevel): string {
+  switch (access) {
+    case 'read_write':
+      return 'bg-success';
+    case 'read_only':
+      return 'bg-primary';
+    case 'excluded':
+      return 'bg-outline';
+  }
+}
 
 interface ExposureRulesPanelProps {
   activeSource: SourceInfo;
@@ -324,11 +335,12 @@ export function ExposureRulesPanel({
 
       {/* Rules List */}
       {scopedRules.length === 0 ? (
-        <div className="py-10 rounded-md border border-dashed border-outline-variant text-center text-xs text-on-surface-variant">
-          No exposure rules configured for this source yet. All files inherit default workspace permissions.
+        <div className="py-10 text-center text-xs text-on-surface-variant">
+          No exposure rules configured for this source yet. All files inherit
+          default workspace permissions.
         </div>
       ) : (
-        <div className="rounded-md border border-outline-variant bg-surface-container-low/60 divide-y divide-outline-variant/60 overflow-hidden">
+        <div className="divide-y divide-outline-variant/50 border-b border-outline-variant/50">
           {scopedRules.map((rule) => {
             const isGlobal = ruleSourceKey(rule) === '*';
             const matched = ruleMatches.get(rule.id) ?? [];
@@ -336,7 +348,7 @@ export function ExposureRulesPanel({
             const isExpanded = expandedRuleId === rule.id;
 
             return (
-              <div key={rule.id} className="px-3.5 py-3 space-y-2">
+              <div key={rule.id} className="py-3 space-y-2">
                 {isEditing ? (
                   <div className="flex flex-wrap items-center gap-2">
                     <input
@@ -387,21 +399,15 @@ export function ExposureRulesPanel({
                   </div>
                 ) : (
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2.5 min-w-0">
                       <code className="font-mono text-xs font-semibold text-on-surface">
                         {rule.pattern}
                       </code>
-                      <span
-                        className={`font-mono text-[10px] px-1.5 py-0.5 rounded-xs border ${
-                          isGlobal
-                            ? 'bg-surface border-outline-variant text-on-surface-variant'
-                            : 'bg-secondary-container/70 border-secondary/30 text-on-secondary-container'
-                        }`}
-                      >
+                      <span className="font-mono text-[11px] text-on-surface-variant">
                         {isGlobal ? 'global (*)' : activeSource.id}
                       </span>
                       {rule.schema && (
-                        <span className="font-mono text-[10.5px] px-1.5 py-0.5 rounded-xs bg-warning-container/70 border border-warning/35 text-on-warning-container">
+                        <span className="font-mono text-[11px] text-warning/90">
                           schema: {rule.schema}
                         </span>
                       )}
@@ -410,7 +416,7 @@ export function ExposureRulesPanel({
                         onClick={() =>
                           setExpandedRuleId(isExpanded ? null : rule.id)
                         }
-                        className="font-mono text-[10.5px] text-primary hover:underline tabular-nums"
+                        className="font-mono text-[11px] text-primary hover:underline tabular-nums"
                       >
                         {matched.length}{' '}
                         {matched.length === 1 ? 'match' : 'matches'}
@@ -423,11 +429,14 @@ export function ExposureRulesPanel({
                         disabled={readOnly}
                         onClick={() => void onCycleRuleAccess(rule)}
                         title="Click to cycle access level"
-                        className={`text-[11px] font-medium px-2 py-0.5 rounded-xs border disabled:opacity-60 disabled:cursor-not-allowed hover:opacity-85 transition-opacity ${accessBadgeClass(
-                          rule.access,
-                        )}`}
+                        className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-xs text-[11px] font-medium text-on-surface-variant hover:text-on-surface hover:bg-surface-container disabled:opacity-60 disabled:cursor-not-allowed transition-colors"
                       >
-                        {accessLabel(rule.access)}
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full shrink-0 ${accessDotClass(
+                            rule.access,
+                          )}`}
+                        />
+                        <span>{accessLabel(rule.access)}</span>
                       </button>
                       {!readOnly && (
                         <>

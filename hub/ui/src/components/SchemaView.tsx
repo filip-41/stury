@@ -55,7 +55,7 @@ export function SchemaView({
   return (
     <div className="flex flex-col h-full bg-surface overflow-hidden">
       {/* Main Schema Tabs Bar (Validate | Infer | Diff) */}
-      <div className="px-4 md:px-6 py-2.5 border-b border-outline-variant bg-surface-container-low/60 flex flex-wrap items-center justify-between gap-2 shrink-0">
+      <div className="px-5 md:px-7 py-2.5 border-b border-outline-variant/60 bg-surface-container-low/40 flex flex-wrap items-center justify-between gap-2 shrink-0">
         <SegmentedControl
           ariaLabel="Schema workbench mode"
           options={[
@@ -81,7 +81,7 @@ export function SchemaView({
 
         {activeFile && mode !== 'diff' && (
           <div className="flex items-center gap-2 text-xs">
-            <span className="font-mono text-on-surface-variant truncate max-w-[220px]">
+            <span className="font-mono text-on-surface-variant truncate max-w-[260px]">
               {activeFile.path}
             </span>
             <button
@@ -98,7 +98,7 @@ export function SchemaView({
 
       {/* Active Mode Canvas */}
       <div className="flex-1 overflow-y-auto">
-        <div className="max-w-5xl px-4 md:px-8 py-6 space-y-5">
+        <div className="w-full px-5 md:px-7 py-5 md:py-6 space-y-5">
           {mode === 'validate' && (
             <ValidateTab
               files={files}
