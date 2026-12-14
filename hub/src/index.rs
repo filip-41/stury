@@ -110,7 +110,6 @@ pub trait IndexStore: Send + Sync {
     fn list_entries(&self) -> Vec<IndexedFile>;
     fn visit_entries(&self, f: &mut dyn FnMut(&IndexedFile));
     fn get_entry(&self, path: &str) -> Option<IndexedFile>;
-    fn search(&self, query: &str, limit: usize) -> Vec<SearchMatch>;
     fn search_filtered(
         &self,
         query: &str,
@@ -223,8 +222,9 @@ impl IndexStore for LocalIndexStore {
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         let to_remove: Vec<String> = st
             .entries
-            .iter()
-            .filter(|(k, v)| v.source_id == source_id && k.starts_with(prefix))
+            .range(prefix.to_string()..)
+            .take_while(|(k, _)| k.starts_with(prefix))
+            .filter(|(_, v)| v.source_id == source_id)
             .map(|(k, _)| k.clone())
             .collect();
         for k in &to_remove {
@@ -255,10 +255,6 @@ impl IndexStore for LocalIndexStore {
     fn get_entry(&self, path: &str) -> Option<IndexedFile> {
         let st = self.state.read().unwrap_or_else(|e| e.into_inner());
         st.entries.get(path).cloned()
-    }
-
-    fn search(&self, query: &str, limit: usize) -> Vec<SearchMatch> {
-        self.search_filtered(query, limit, &mut |_| true)
     }
 
     fn search_filtered(
@@ -367,14 +363,12 @@ impl IndexStore for LocalIndexStore {
 
         // Defer inspect JSON lookups until after top-limit selection.
         for hit in &mut hits {
-            if hit.kind == "table" {
-                if let Some(entry) = st.entries.get(&hit.path) {
-                    hit.sheet = find_sheet_for_table(entry.inspect.as_ref(), &hit.name);
-                }
-            } else if hit.kind == "column"
-                && let Some(entry) = st.entries.get(&hit.path)
-            {
-                hit.sheet = find_sheet_for_column(entry.inspect.as_ref(), &hit.name);
+            if let Some(entry) = st.entries.get(&hit.path) {
+                hit.sheet = match hit.kind.as_str() {
+                    "table" => find_sheet_for_table(entry.inspect.as_ref(), &hit.name),
+                    "column" => find_sheet_for_column(entry.inspect.as_ref(), &hit.name),
+                    _ => continue,
+                };
             }
         }
 
@@ -457,17 +451,8 @@ fn starts_with_ignore_ascii_case(haystack: &str, needle_lower: &str) -> bool {
 }
 
 fn contains_ignore_ascii_case(haystack: &str, needle_lower: &str) -> bool {
-    let hb = haystack.as_bytes();
-    let nb = needle_lower.as_bytes();
-    if nb.is_empty() {
-        return true;
-    }
-    if nb.len() > hb.len() {
-        return false;
-    }
-    let first = nb[0];
-    hb.windows(nb.len())
-        .any(|w| w[0].to_ascii_lowercase() == first && w.eq_ignore_ascii_case(nb))
+    let (hb, nb) = (haystack.as_bytes(), needle_lower.as_bytes());
+    nb.is_empty() || hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
 }
 
 fn match_score(candidate: &str, query_lower: &str, base: u32) -> Option<u32> {
@@ -537,12 +522,8 @@ pub fn build_indexed_file(
     etag: String,
     fmt_id: u32,
 ) -> IndexedFile {
-    let is_ndjson = fmt_id == ffi::STURY_FORMAT_JSON && ffi::is_ndjson_path(&meta.virtual_path);
-    let format_str = if is_ndjson {
-        "ndjson".to_string()
-    } else {
-        ffi::format_name(fmt_id).to_string()
-    };
+    let is_ndjson = ffi::is_ndjson_file(&meta.virtual_path, fmt_id);
+    let format_str = ffi::format_name_for_path(&meta.virtual_path, fmt_id).to_string();
 
     let inspect_val = if fmt_id == ffi::STURY_FORMAT_PLAIN {
         Some(json!({

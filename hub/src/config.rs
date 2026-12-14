@@ -192,12 +192,12 @@ enum CompiledSegment {
 }
 
 #[derive(Debug, Clone)]
-pub struct CompiledGlob {
+struct CompiledGlob {
     patterns: Vec<Vec<CompiledSegment>>,
 }
 
 impl CompiledGlob {
-    pub fn compile(pattern: &str) -> Self {
+    fn compile(pattern: &str) -> Self {
         let mut patterns = Vec::new();
         for sub in split_top_level_commas(pattern) {
             let trimmed = sub.trim();
@@ -229,7 +229,7 @@ impl CompiledGlob {
         Self { patterns }
     }
 
-    pub fn matches(&self, path: &str) -> bool {
+    fn matches(&self, path: &str) -> bool {
         if path.contains('\\') {
             let norm = normalize_slashes_and_dot(path);
             self.matches_normalized(&norm)
@@ -840,22 +840,7 @@ fn validate_braces(pat: &str) -> Result<(), String> {
 /// Glob matcher supporting `*`, `?`, `**`, `{a,b}` brace groups, and comma-separated patterns
 /// (e.g. `**/.env*, **/*.key`, `**/*.{yaml,yml,json}`).
 pub fn glob_match(pattern: &str, path: &str) -> bool {
-    let norm_path = normalize_slashes_and_dot(path);
-    for sub in split_top_level_commas(pattern) {
-        let trimmed = sub.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let mut expanded = Vec::new();
-        expand_braces_bounded(trimmed, &mut expanded, MAX_BRACE_EXPANSIONS);
-        for pat in expanded {
-            let norm_pat = normalize_slashes_and_dot(&pat);
-            if match_single_glob(&norm_pat, &norm_path) {
-                return true;
-            }
-        }
-    }
-    false
+    CompiledGlob::compile(pattern).matches(path)
 }
 
 fn split_top_level_commas(s: &str) -> Vec<&str> {
@@ -979,8 +964,7 @@ fn match_compiled_segments(p: &[CompiledSegment], t: &[&str]) -> bool {
 
 fn match_compiled_segment(seg: &CompiledSegment, text: &str) -> bool {
     match seg {
-        CompiledSegment::AnySingle => true,
-        CompiledSegment::DoubleStar => true,
+        CompiledSegment::AnySingle | CompiledSegment::DoubleStar => true,
         CompiledSegment::Literal(lit) => {
             if CASE_INSENSITIVE_FS {
                 lit.eq_ignore_ascii_case(text)
@@ -992,95 +976,7 @@ fn match_compiled_segment(seg: &CompiledSegment, text: &str) -> bool {
     }
 }
 
-fn match_single_glob(pat: &str, path: &str) -> bool {
-    let p_segs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
-    let t_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    match_segments(&p_segs, &t_segs)
-}
-
-fn match_segments(p: &[&str], t: &[&str]) -> bool {
-    let mut pi = 0usize;
-    let mut ti = 0usize;
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti = 0usize;
-
-    while ti < t.len() {
-        if pi < p.len() && p[pi] == "**" {
-            star_pi = Some(pi);
-            star_ti = ti;
-            pi += 1;
-        } else if pi < p.len() && match_segment(p[pi], t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if let Some(sp) = star_pi {
-            star_ti += 1;
-            ti = star_ti;
-            pi = sp + 1;
-        } else {
-            return false;
-        }
-    }
-
-    while pi < p.len() && p[pi] == "**" {
-        pi += 1;
-    }
-    pi == p.len()
-}
-
-fn chars_match(a: char, b: char) -> bool {
-    if CASE_INSENSITIVE_FS {
-        a.eq_ignore_ascii_case(&b)
-    } else {
-        a == b
-    }
-}
-
 fn match_segment(pat: &str, text: &str) -> bool {
-    if pat == "*" {
-        return true;
-    }
-    if pat.is_ascii() && text.is_ascii() {
-        return match_segment_ascii(pat.as_bytes(), text.as_bytes());
-    }
-    match_segment_utf8(pat, text)
-}
-
-fn match_segment_ascii(pb: &[u8], tb: &[u8]) -> bool {
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti = 0usize;
-
-    while ti < tb.len() {
-        if pi < pb.len()
-            && (pb[pi] == b'?'
-                || if CASE_INSENSITIVE_FS {
-                    pb[pi].eq_ignore_ascii_case(&tb[ti])
-                } else {
-                    pb[pi] == tb[ti]
-                })
-        {
-            pi += 1;
-            ti += 1;
-        } else if pi < pb.len() && pb[pi] == b'*' {
-            star_pi = Some(pi);
-            star_ti = ti;
-            pi += 1;
-        } else if let Some(sp) = star_pi {
-            star_ti += 1;
-            ti = star_ti;
-            pi = sp + 1;
-        } else {
-            return false;
-        }
-    }
-
-    while pi < pb.len() && pb[pi] == b'*' {
-        pi += 1;
-    }
-    pi == pb.len()
-}
-
-fn match_segment_utf8(pat: &str, text: &str) -> bool {
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star_pi: Option<usize> = None;
     let mut star_ti = 0usize;
@@ -1089,7 +985,12 @@ fn match_segment_utf8(pat: &str, text: &str) -> bool {
         let tc = text[ti..].chars().next().unwrap();
         let pc_opt = pat[pi..].chars().next();
         if let Some(pc) = pc_opt
-            && (pc == '?' || chars_match(pc, tc))
+            && (pc == '?'
+                || if CASE_INSENSITIVE_FS {
+                    pc.eq_ignore_ascii_case(&tc)
+                } else {
+                    pc == tc
+                })
         {
             pi += pc.len_utf8();
             ti += tc.len_utf8();

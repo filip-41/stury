@@ -63,8 +63,7 @@ pub fn check(ws: &Workspace, req: SchemaCheckParams) -> Result<SchemaCheckOutcom
         }));
     };
 
-    let (valid, errors) =
-        if data_fmt == ffi::STURY_FORMAT_JSON && ffi::is_ndjson_path(&decision.virtual_path) {
+    let (valid, errors) = if ffi::is_ndjson_file(&decision.virtual_path, data_fmt) {
             ffi::schema_check_ndjson_errors(&schema_bytes, lang, &data_bytes, 200)?
         } else {
             ffi::schema_check_errors(

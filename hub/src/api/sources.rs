@@ -7,6 +7,8 @@ use axum::Json;
 use axum::extract::{Query, State};
 use serde::{Deserialize, Serialize};
 
+use crate::sources::{expand_tilde_with_home, home_dir};
+
 use super::{ApiError, AppState, blocking};
 
 const MAX_BROWSE_ENTRIES: usize = 250;
@@ -37,60 +39,18 @@ pub(super) struct BrowseDirectoriesResponse {
     entries: Vec<DirectoryBrowseEntry>,
 }
 
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
-        .map(PathBuf::from)
-}
-
-fn expand_tilde_with_home(raw: &str, home: Option<&Path>) -> PathBuf {
-    let trimmed = raw.trim();
-    if let Some(h) = home {
-        if trimmed == "~" {
-            return h.to_path_buf();
-        }
-        if let Some(rest) = trimmed
-            .strip_prefix("~/")
-            .or_else(|| cfg!(windows).then(|| trimmed.strip_prefix("~\\")).flatten())
-        {
-            return if rest.is_empty() {
-                h.to_path_buf()
-            } else {
-                h.join(rest)
-            };
-        }
-    }
-    PathBuf::from(trimmed)
-}
-
 fn strip_trailing_dot_prefix(trimmed: &str) -> Option<&str> {
-    if let Some(before) = trimmed.strip_suffix("/.") {
-        return Some(if before.is_empty() { "/" } else { before });
-    }
-    #[cfg(windows)]
-    if let Some(before) = trimmed.strip_suffix("\\.") {
-        return Some(if before.is_empty() { "\\" } else { before });
-    }
-    None
+    let before_dot = trimmed.strip_suffix('.')?;
+    let sep = before_dot
+        .chars()
+        .next_back()
+        .filter(|&c| std::path::is_separator(c))?;
+    let before = &before_dot[..before_dot.len() - sep.len_utf8()];
+    Some(if before.is_empty() { before_dot } else { before })
 }
 
 fn has_trailing_separator(trimmed: &str) -> bool {
-    if trimmed == "/" {
-        return false;
-    }
-    if trimmed.ends_with('/') {
-        return true;
-    }
-    #[cfg(windows)]
-    if trimmed.ends_with('\\') {
-        return true;
-    }
-    false
-}
-
-fn is_existing_dir(path: &Path) -> bool {
-    fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false)
+    trimmed != "/" && trimmed.chars().next_back().is_some_and(std::path::is_separator)
 }
 
 fn resolve_browse_target(
@@ -106,15 +66,15 @@ fn resolve_browse_target(
 
     if trimmed.is_empty() {
         let default_dir = workspace_parent
-            .filter(|p| is_existing_dir(p))
-            .or_else(|| home.filter(|p| is_existing_dir(p)))
+            .filter(|p| p.is_dir())
+            .or_else(|| home.filter(|p| p.is_dir()))
             .unwrap_or(workspace_root);
         return Ok((default_dir.to_path_buf(), None, true));
     }
 
     if let Some(parent_raw) = strip_trailing_dot_prefix(trimmed) {
         let expanded_parent = expand_tilde_with_home(parent_raw, home);
-        if is_existing_dir(&expanded_parent) {
+        if expanded_parent.is_dir() {
             return Ok((expanded_parent, Some(".".to_string()), false));
         }
         return Err(ApiError::not_found(format!(
@@ -123,14 +83,14 @@ fn resolve_browse_target(
     }
 
     let expanded = expand_tilde_with_home(trimmed, home);
-    if is_existing_dir(&expanded) {
+    if expanded.is_dir() {
         return Ok((expanded, None, true));
     }
 
     if !has_trailing_separator(trimmed)
         && let (Some(parent), Some(file_name)) = (expanded.parent(), expanded.file_name())
         && !parent.as_os_str().is_empty()
-        && is_existing_dir(parent)
+        && parent.is_dir()
     {
         let prefix = file_name.to_string_lossy().into_owned();
         if !prefix.is_empty() {
@@ -182,10 +142,7 @@ fn browse_directories_blocking(
     })?;
 
     let mut matched: Vec<(String, String, PathBuf)> = Vec::new();
-    for entry_res in read_dir {
-        let Ok(entry) = entry_res else {
-            continue;
-        };
+    for entry in read_dir.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if !include_hidden && name.starts_with('.') {
             continue;
@@ -199,9 +156,8 @@ fn browse_directories_blocking(
         let entry_path = entry.path();
         let is_dir = match entry.file_type() {
             Ok(ft) if ft.is_dir() => true,
-            Ok(ft) if ft.is_symlink() => fs::metadata(&entry_path).is_ok_and(|m| m.is_dir()),
-            Ok(_) => false,
-            Err(_) => fs::metadata(&entry_path).is_ok_and(|m| m.is_dir()),
+            Ok(ft) if !ft.is_symlink() => false,
+            _ => entry_path.is_dir(),
         };
         if !is_dir {
             continue;

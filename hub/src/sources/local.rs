@@ -61,6 +61,53 @@ pub fn read_bounded_with_stamp(abs: &Path) -> Result<(Vec<u8>, ObjectStamp, u128
     Ok((buf, stamp, mtime_ns))
 }
 
+pub(crate) fn walk_local_dir(
+    root: &Path,
+    dir: &Path,
+    max_files: usize,
+    mut on_file: impl FnMut(PathBuf, String),
+) {
+    let mut visited_dirs = HashSet::from([dir.to_path_buf()]);
+    let mut seen_files = HashSet::new();
+    let mut stack = vec![dir.to_path_buf()];
+    let mut count = 0usize;
+
+    while let Some(cur) = stack.pop() {
+        if count >= max_files {
+            break;
+        }
+        let Ok(entries) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if count >= max_files {
+                break;
+            }
+            if is_disallowed_segment(&entry.file_name().to_string_lossy()) {
+                continue;
+            }
+            let Ok(canon) = fs::canonicalize(entry.path()) else {
+                continue;
+            };
+            let Ok(rel) = canon.strip_prefix(root) else {
+                continue;
+            };
+            if !path_segments_allowed(rel) {
+                continue;
+            }
+            if canon.is_dir() {
+                if visited_dirs.insert(canon.clone()) {
+                    stack.push(canon);
+                }
+            } else if canon.is_file() && seen_files.insert(canon.clone()) {
+                count += 1;
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                on_file(canon, rel_str);
+            }
+        }
+    }
+}
+
 pub struct LocalSource {
     id: String,
     name: String,
@@ -101,80 +148,88 @@ impl LocalSource {
         }
     }
 
-    fn resolve_existing_abs(&self, rel_path: &str) -> Result<(PathBuf, String), WorkspaceError> {
-        let norm = normalize_virtual_path(rel_path)?;
-        let mut assembled = self.root.clone();
-        for seg in norm.split('/') {
-            assembled.push(seg);
-        }
-
-        if !assembled.exists() {
-            return Err(WorkspaceError::NotFound(rel_path.to_string()));
-        }
-
-        let canon = fs::canonicalize(&assembled).map_err(WorkspaceError::Io)?;
+    fn verify_inside_root(
+        &self,
+        canon: &Path,
+        rel_path: &str,
+    ) -> Result<String, WorkspaceError> {
         let Ok(canon_rel) = canon.strip_prefix(&self.root) else {
             return Err(WorkspaceError::ForbiddenPath(rel_path.to_string()));
         };
         if !path_segments_allowed(canon_rel) {
             return Err(WorkspaceError::ForbiddenPath(rel_path.to_string()));
         }
+        Ok(canon_rel.to_string_lossy().replace('\\', "/"))
+    }
+
+    fn walk_existing_ancestors(
+        &self,
+        parent_segs: &[&str],
+        rel_path: &str,
+    ) -> Result<(PathBuf, usize), WorkspaceError> {
+        let mut cur_dir = self.root.clone();
+        for (idx, seg) in parent_segs.iter().enumerate() {
+            let next = cur_dir.join(seg);
+            match fs::symlink_metadata(&next) {
+                Ok(_) => {
+                    let canon = fs::canonicalize(&next)
+                        .map_err(|_| WorkspaceError::ForbiddenPath(rel_path.to_string()))?;
+                    self.verify_inside_root(&canon, rel_path)?;
+                    if !canon.is_dir() {
+                        return Err(WorkspaceError::ForbiddenPath(rel_path.to_string()));
+                    }
+                    cur_dir = canon;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((cur_dir, idx)),
+                Err(e) => return Err(WorkspaceError::Io(e)),
+            }
+        }
+        Ok((cur_dir, parent_segs.len()))
+    }
+
+    fn resolve_existing_abs(&self, rel_path: &str) -> Result<(PathBuf, String), WorkspaceError> {
+        let norm = normalize_virtual_path(rel_path)?;
+        let mut assembled = self.root.clone();
+        for seg in norm.split('/') {
+            assembled.push(seg);
+        }
+        if !assembled.exists() {
+            return Err(WorkspaceError::NotFound(rel_path.to_string()));
+        }
+        let canon = fs::canonicalize(&assembled).map_err(WorkspaceError::Io)?;
+        let canon_rel_str = self.verify_inside_root(&canon, rel_path)?;
         if !canon.is_file() {
             return Err(WorkspaceError::NotFound(rel_path.to_string()));
         }
-        let canon_rel_str = canon_rel.to_string_lossy().replace('\\', "/");
         Ok((canon, canon_rel_str))
     }
 
-    fn walk_dir(
+    fn write_temp_and_rename(
         &self,
-        dir: &Path,
-        visited_dirs: &mut HashSet<PathBuf>,
-        seen_files: &mut HashSet<PathBuf>,
-        out: &mut Vec<SourceFileMeta>,
+        rel_path: &str,
+        target: &Path,
+        perms: Option<fs::Permissions>,
+        bytes: &[u8],
     ) -> Result<(), WorkspaceError> {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return Ok(());
-        };
-        for entry in entries.flatten() {
-            let file_name = entry.file_name();
-            let name = file_name.to_string_lossy();
-            if is_disallowed_segment(&name) {
-                continue;
+        let parent = target
+            .parent()
+            .ok_or_else(|| WorkspaceError::ForbiddenPath(rel_path.to_string()))?;
+        let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".stury-hub-tmp-{}-{seq}", std::process::id()));
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            if let Some(p) = perms {
+                f.set_permissions(p)?;
             }
-            let path = entry.path();
-            let Ok(canon) = fs::canonicalize(&path) else {
-                continue;
-            };
-            let Ok(rel) = canon.strip_prefix(&self.root) else {
-                continue;
-            };
-            if !path_segments_allowed(rel) {
-                continue;
-            }
-            if canon.is_dir() {
-                if visited_dirs.insert(canon.clone()) {
-                    self.walk_dir(&canon, visited_dirs, seen_files, out)?;
-                }
-            } else if canon.is_file() {
-                if !seen_files.insert(canon.clone()) {
-                    continue;
-                }
-                let Ok(fmeta) = fs::metadata(&canon) else {
-                    continue;
-                };
-                let rel_str = rel.to_string_lossy().replace('\\', "/");
-                let virtual_path = self.make_virtual_path(&rel_str);
-                let (stamp, mtime_ns) = stamp_from_metadata(&fmeta);
-
-                out.push(SourceFileMeta {
-                    source_id: self.id.clone(),
-                    rel_path: rel_str,
-                    virtual_path,
-                    stamp,
-                    mtime_ns,
-                });
-            }
+            f.write_all(bytes)?;
+            f.sync_all()
+        })();
+        if let Err(e) = write_res.and_then(|()| fs::rename(&tmp_path, target)) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(WorkspaceError::Io(e));
         }
         Ok(())
     }
@@ -220,55 +275,25 @@ impl Source for LocalSource {
             .split_last()
             .ok_or_else(|| WorkspaceError::ForbiddenPath(rel_path.to_string()))?;
 
-        let mut cur_dir = self.root.clone();
-        let mut missing_from = parent_segs.len();
-        for (idx, seg) in parent_segs.iter().enumerate() {
-            let next = cur_dir.join(seg);
-            match fs::symlink_metadata(&next) {
-                Ok(_) => {
-                    let canon = fs::canonicalize(&next)
-                        .map_err(|_| WorkspaceError::ForbiddenPath(rel_path.to_string()))?;
-                    let Ok(canon_rel) = canon.strip_prefix(&self.root) else {
-                        return Err(WorkspaceError::ForbiddenPath(rel_path.to_string()));
-                    };
-                    if !path_segments_allowed(canon_rel) || !canon.is_dir() {
-                        return Err(WorkspaceError::ForbiddenPath(rel_path.to_string()));
-                    }
-                    cur_dir = canon;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    missing_from = idx;
-                    break;
-                }
-                Err(e) => return Err(WorkspaceError::Io(e)),
-            }
-        }
+        let (cur_dir, missing_from) = self.walk_existing_ancestors(parent_segs, rel_path)?;
 
         if missing_from == parent_segs.len() {
             let target = cur_dir.join(file_name);
             match fs::symlink_metadata(&target) {
                 Ok(meta) => {
-                    if meta.file_type().is_symlink() {
-                        let canon = fs::canonicalize(&target)
+                    let canon = if meta.file_type().is_symlink() {
+                        let c = fs::canonicalize(&target)
                             .map_err(|_| WorkspaceError::ForbiddenPath(rel_path.to_string()))?;
-                        let Ok(canon_rel) = canon.strip_prefix(&self.root) else {
-                            return Err(WorkspaceError::ForbiddenPath(rel_path.to_string()));
-                        };
-                        if !path_segments_allowed(canon_rel) || canon.is_dir() {
+                        if c.is_dir() {
                             return Err(WorkspaceError::ForbiddenPath(rel_path.to_string()));
                         }
-                        return Ok(canon_rel.to_string_lossy().replace('\\', "/"));
+                        c
                     } else if meta.is_dir() {
                         return Err(WorkspaceError::ForbiddenPath(rel_path.to_string()));
-                    }
-                    let canon = fs::canonicalize(&target).unwrap_or(target);
-                    let Ok(canon_rel) = canon.strip_prefix(&self.root) else {
-                        return Err(WorkspaceError::ForbiddenPath(rel_path.to_string()));
+                    } else {
+                        fs::canonicalize(&target).unwrap_or(target)
                     };
-                    if !path_segments_allowed(canon_rel) {
-                        return Err(WorkspaceError::ForbiddenPath(rel_path.to_string()));
-                    }
-                    return Ok(canon_rel.to_string_lossy().replace('\\', "/"));
+                    return self.verify_inside_root(&canon, rel_path);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(WorkspaceError::Io(e)),
@@ -299,10 +324,20 @@ impl Source for LocalSource {
 
     fn walk_files(&self) -> Result<Vec<SourceFileMeta>, WorkspaceError> {
         let mut out = Vec::new();
-        let mut visited_dirs = HashSet::new();
-        let mut seen_files = HashSet::new();
-        visited_dirs.insert(self.root.clone());
-        self.walk_dir(&self.root, &mut visited_dirs, &mut seen_files, &mut out)?;
+        walk_local_dir(&self.root, &self.root, usize::MAX, |canon, rel_str| {
+            let Ok(fmeta) = fs::metadata(&canon) else {
+                return;
+            };
+            let virtual_path = self.make_virtual_path(&rel_str);
+            let (stamp, mtime_ns) = stamp_from_metadata(&fmeta);
+            out.push(SourceFileMeta {
+                source_id: self.id.clone(),
+                rel_path: rel_str,
+                virtual_path,
+                stamp,
+                mtime_ns,
+            });
+        });
         out.sort_by(|a, b| a.virtual_path.cmp(&b.virtual_path));
         Ok(out)
     }
@@ -333,33 +368,7 @@ impl Source for LocalSource {
             return Err(WorkspaceError::Conflict { current_etag });
         }
 
-        let parent = abs
-            .parent()
-            .ok_or_else(|| WorkspaceError::ForbiddenPath(rel_path.to_string()))?;
-        let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(".stury-hub-tmp-{}-{seq}", std::process::id());
-        let tmp_path = parent.join(tmp_name);
-
-        let write_res = (|| -> std::io::Result<()> {
-            let mut f = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
-            f.set_permissions(orig_perms)?;
-            f.write_all(new_bytes)?;
-            f.sync_all()?;
-            Ok(())
-        })();
-
-        if let Err(e) = write_res {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(WorkspaceError::Io(e));
-        }
-
-        if let Err(e) = fs::rename(&tmp_path, &abs) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(WorkspaceError::Io(e));
-        }
+        self.write_temp_and_rename(rel_path, &abs, Some(orig_perms), new_bytes)?;
 
         let post_meta = fs::metadata(&abs).map_err(WorkspaceError::Io)?;
         let (stamp, mtime_ns) = stamp_from_metadata(&post_meta);
@@ -386,29 +395,7 @@ impl Source for LocalSource {
             .ok_or_else(|| WorkspaceError::ForbiddenPath(rel_path.to_string()))?;
 
         // Walk existing ancestor directories and verify none escape root or traverse disallowed dirs.
-        let mut cur_dir = self.root.clone();
-        let mut missing_from = parent_segs.len();
-        for (idx, seg) in parent_segs.iter().enumerate() {
-            let next = cur_dir.join(seg);
-            match fs::symlink_metadata(&next) {
-                Ok(_) => {
-                    let canon = fs::canonicalize(&next)
-                        .map_err(|_| WorkspaceError::ForbiddenPath(rel_path.to_string()))?;
-                    let Ok(canon_rel) = canon.strip_prefix(&self.root) else {
-                        return Err(WorkspaceError::ForbiddenPath(rel_path.to_string()));
-                    };
-                    if !path_segments_allowed(canon_rel) || !canon.is_dir() {
-                        return Err(WorkspaceError::ForbiddenPath(rel_path.to_string()));
-                    }
-                    cur_dir = canon;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    missing_from = idx;
-                    break;
-                }
-                Err(e) => return Err(WorkspaceError::Io(e)),
-            }
-        }
+        let (mut cur_dir, missing_from) = self.walk_existing_ancestors(parent_segs, rel_path)?;
 
         let mut created = true;
         let mut existing_perms: Option<fs::Permissions> = None;
@@ -420,10 +407,8 @@ impl Source for LocalSource {
                     if meta.file_type().is_symlink() {
                         let canon = fs::canonicalize(&write_target)
                             .map_err(|_| WorkspaceError::ForbiddenPath(rel_path.to_string()))?;
-                        let Ok(canon_rel) = canon.strip_prefix(&self.root) else {
-                            return Err(WorkspaceError::ForbiddenPath(rel_path.to_string()));
-                        };
-                        if !path_segments_allowed(canon_rel) || canon.is_dir() {
+                        self.verify_inside_root(&canon, rel_path)?;
+                        if canon.is_dir() {
                             return Err(WorkspaceError::ForbiddenPath(rel_path.to_string()));
                         }
                         write_target = canon;
@@ -436,9 +421,7 @@ impl Source for LocalSource {
                     existing_perms = fs::metadata(&write_target).ok().map(|m| m.permissions());
                     created = false;
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    created = true;
-                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(WorkspaceError::Io(e)),
             }
         } else {
@@ -446,45 +429,13 @@ impl Source for LocalSource {
                 cur_dir = cur_dir.join(seg);
                 fs::create_dir(&cur_dir).map_err(WorkspaceError::Io)?;
                 let canon = fs::canonicalize(&cur_dir).map_err(WorkspaceError::Io)?;
-                let Ok(canon_rel) = canon.strip_prefix(&self.root) else {
-                    return Err(WorkspaceError::ForbiddenPath(rel_path.to_string()));
-                };
-                if !path_segments_allowed(canon_rel) {
-                    return Err(WorkspaceError::ForbiddenPath(rel_path.to_string()));
-                }
+                self.verify_inside_root(&canon, rel_path)?;
                 cur_dir = canon;
             }
             write_target = cur_dir.join(file_name);
         }
 
-        let parent = write_target
-            .parent()
-            .ok_or_else(|| WorkspaceError::ForbiddenPath(rel_path.to_string()))?;
-        let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(".stury-hub-tmp-{}-{seq}", std::process::id());
-        let tmp_path = parent.join(tmp_name);
-
-        let write_res = (|| -> std::io::Result<()> {
-            let mut f = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
-            if let Some(perms) = existing_perms {
-                f.set_permissions(perms)?;
-            }
-            f.write_all(bytes)?;
-            f.sync_all()?;
-            Ok(())
-        })();
-        if let Err(e) = write_res {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(WorkspaceError::Io(e));
-        }
-
-        if let Err(e) = fs::rename(&tmp_path, &write_target) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(WorkspaceError::Io(e));
-        }
+        self.write_temp_and_rename(rel_path, &write_target, existing_perms, bytes)?;
 
         let canon_target = fs::canonicalize(&write_target).unwrap_or(write_target);
         let post_meta = fs::metadata(&canon_target).map_err(WorkspaceError::Io)?;

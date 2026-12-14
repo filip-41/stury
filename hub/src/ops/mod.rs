@@ -197,7 +197,7 @@ pub fn parse_schema_lang(lang: Option<&str>, path_hint: Option<&str>) -> Result<
 
 /// Normalizes NDJSON/JSONL bytes into a single JSON array when `path` is NDJSON; otherwise borrows.
 pub fn effective_ndjson_bytes<'a>(path: &str, fmt: u32, bytes: &'a [u8]) -> Cow<'a, [u8]> {
-    if fmt == ffi::STURY_FORMAT_JSON && ffi::is_ndjson_path(path) {
+    if ffi::is_ndjson_file(path, fmt) {
         Cow::Owned(ffi::ndjson_as_json_array(bytes))
     } else {
         Cow::Borrowed(bytes)

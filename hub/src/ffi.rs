@@ -172,6 +172,18 @@ pub fn is_ndjson_path(path: &str) -> bool {
     lower.ends_with(".ndjson") || lower.ends_with(".jsonl") || lower.ends_with(".ldjson")
 }
 
+pub fn is_ndjson_file(path: &str, fmt: u32) -> bool {
+    fmt == STURY_FORMAT_JSON && is_ndjson_path(path)
+}
+
+pub fn format_name_for_path(path: &str, fmt: u32) -> &'static str {
+    if is_ndjson_file(path, fmt) {
+        "ndjson"
+    } else {
+        format_name(fmt)
+    }
+}
+
 /// Normalizes newline-delimited JSON bytes into a single JSON array (`[\nline1,\nline2\n]`)
 /// so single-document C ABI operations work cleanly on `.ndjson`/`.jsonl` files.
 pub fn ndjson_as_json_array(bytes: &[u8]) -> Vec<u8> {
@@ -1054,13 +1066,9 @@ pub fn project_binary_yaml_and_json(
                 &mut j_dropped,
             )
         };
-        if j_err.code == STURY_OK {
-            unsafe { arena_slice_checked(&arena, j_ptr, j_len, "json projection") }
-                .ok()
-                .and_then(|jb| serde_json::from_slice::<serde_json::Value>(jb).ok())
-        } else {
-            None
-        }
+        (j_err.code == STURY_OK)
+            .then(|| unsafe { parse_arena_json(&arena, j_ptr, j_len, "json projection") }.ok())
+            .flatten()
     } else {
         None
     };
@@ -1442,8 +1450,8 @@ pub fn schema_infer(
     check_err(unsafe {
         stury_schema_infer(arena.as_ptr(), doc.0, target_lang, &mut out_ptr, &mut out_len)
     })?;
-    let raw = unsafe { copy_arena_bytes_checked(&arena, out_ptr, out_len, "schema infer") }?;
-    Ok(String::from_utf8_lossy(&raw).into_owned())
+    let raw = unsafe { arena_slice_checked(&arena, out_ptr, out_len, "schema infer") }?;
+    Ok(String::from_utf8_lossy(raw).into_owned())
 }
 
 pub fn schema_diff(

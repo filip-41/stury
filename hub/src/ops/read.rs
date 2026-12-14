@@ -44,11 +44,7 @@ pub fn inspect_file(ws: &Workspace, path: &str) -> Result<Value, OpError> {
 pub fn read_raw(ws: &Workspace, path: &str) -> Result<Value, OpError> {
     let decision = check_read_access(ws, path)?;
     let (bytes, fmt, _etag) = ws.read_file_with_meta(&decision.virtual_path)?;
-    let fmt_str = if fmt == ffi::STURY_FORMAT_JSON && ffi::is_ndjson_path(&decision.virtual_path) {
-        "ndjson"
-    } else {
-        ffi::format_name(fmt)
-    };
+    let fmt_str = ffi::format_name_for_path(&decision.virtual_path, fmt);
     let lower = decision.virtual_path.to_ascii_lowercase();
     let binary_ext =
         lower.ends_with(".xlsm") || lower.ends_with(".zst") || lower.ends_with(".zstd");
@@ -111,12 +107,8 @@ pub fn read_data(ws: &Workspace, path: &str, params: DataReadParams) -> Result<V
     let offset = params.offset.unwrap_or(0);
     let limit = params.limit.unwrap_or(100).clamp(1, 2000);
     let raw_only = params.raw.unwrap_or(false);
-    let is_ndjson = fmt == ffi::STURY_FORMAT_JSON && ffi::is_ndjson_path(&decision.virtual_path);
-    let fmt_str = if is_ndjson {
-        "ndjson"
-    } else {
-        ffi::format_name(fmt)
-    };
+    let is_ndjson = ffi::is_ndjson_file(&decision.virtual_path, fmt);
+    let fmt_str = ffi::format_name_for_path(&decision.virtual_path, fmt);
     let selection = params.sel.selection();
 
     if is_ndjson && !raw_only {
@@ -194,8 +186,10 @@ pub fn read_data(ws: &Workspace, path: &str, params: DataReadParams) -> Result<V
 
     let (raw_text, truncated) = cap_utf8_text(&bytes);
     let parsed = if !raw_only && fmt != ffi::STURY_FORMAT_PLAIN && bytes.len() <= MAX_PARSED_BYTES {
-        if fmt == ffi::STURY_FORMAT_JSON && !is_ndjson {
-            serde_json::from_slice::<Value>(&bytes).ok().or_else(|| {
+        (fmt == ffi::STURY_FORMAT_JSON && !is_ndjson)
+            .then(|| serde_json::from_slice::<Value>(&bytes).ok())
+            .flatten()
+            .or_else(|| {
                 let compact_json = ffi::WriteOptions {
                     compact: true,
                     ..Default::default()
@@ -211,22 +205,6 @@ pub fn read_data(ws: &Workspace, path: &str, params: DataReadParams) -> Result<V
                 .ok()
                 .and_then(|(jb, _)| serde_json::from_slice::<Value>(&jb).ok())
             })
-        } else {
-            let compact_json = ffi::WriteOptions {
-                compact: true,
-                ..Default::default()
-            };
-            ffi::convert_bytes_ex(
-                &bytes,
-                fmt,
-                ffi::STURY_FORMAT_JSON,
-                selection,
-                false,
-                &compact_json,
-            )
-            .ok()
-            .and_then(|(jb, _)| serde_json::from_slice::<Value>(&jb).ok())
-        }
     } else {
         None
     };
@@ -370,11 +348,7 @@ pub fn read_mcp_resource(ws: &Workspace, uri: &str, path: &str) -> Result<Vec<Va
             bytes.len()
         ));
     }
-    let fmt_str = if fmt == ffi::STURY_FORMAT_JSON && ffi::is_ndjson_path(&decision.virtual_path) {
-        "ndjson"
-    } else {
-        ffi::format_name(fmt)
-    };
+    let fmt_str = ffi::format_name_for_path(&decision.virtual_path, fmt);
     let mime = format_mime(fmt_str);
     if ffi::is_binary_format(fmt) {
         let encoded_len = bytes.len().div_ceil(3).saturating_mul(4);

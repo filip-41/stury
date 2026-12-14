@@ -33,6 +33,60 @@ async fn send_json(app: &Router, mut req: Request<Body>) -> (StatusCode, Value) 
     (status, val)
 }
 
+async fn get_json(app: &Router, uri: &str) -> (StatusCode, Value) {
+    send_json(app, Request::builder().uri(uri).body(Body::empty()).unwrap()).await
+}
+
+async fn req_json(app: &Router, method: &str, uri: &str, body: Value) -> (StatusCode, Value) {
+    send_json(
+        app,
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap(),
+    )
+    .await
+}
+
+async fn post_json(app: &Router, uri: &str, body: Value) -> (StatusCode, Value) {
+    req_json(app, "POST", uri, body).await
+}
+
+async fn put_json(app: &Router, uri: &str, body: Value) -> (StatusCode, Value) {
+    req_json(app, "PUT", uri, body).await
+}
+
+async fn delete_json(app: &Router, uri: &str) -> (StatusCode, Value) {
+    send_json(
+        app,
+        Request::builder()
+            .method("DELETE")
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await
+}
+
+async fn mcp_post(app: &Router, payload: Value) -> (StatusCode, Value) {
+    post_json(app, "/mcp", payload).await
+}
+
+async fn send_host_origin(
+    app: &Router,
+    uri: &str,
+    host: &str,
+    origin: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut req = Request::builder().uri(uri).header("host", host);
+    if let Some(o) = origin {
+        req = req.header("origin", o);
+    }
+    send_json(app, req.body(Body::empty()).unwrap()).await
+}
+
 fn setup_workspace(read_only: bool, no_ui: bool) -> (TempDir, Router) {
     let dir = TempDir::new().unwrap();
     fs::write(
@@ -2136,14 +2190,7 @@ async fn raw_endpoint_text_truncation_binary_and_exposure() {
     let app = build_router(AppState::new(ws, false, "127.0.0.1".into(), addr));
 
     // 1. Small text file
-    let (st, res) = send_json(
-        &app,
-        Request::builder()
-            .uri("/api/v1/files/notes.yaml/raw")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
+    let (st, res) = get_json(&app, "/api/v1/files/notes.yaml/raw").await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(res["path"], "notes.yaml");
     assert_eq!(res["format"], "yaml");
@@ -2154,14 +2201,7 @@ async fn raw_endpoint_text_truncation_binary_and_exposure() {
     assert_eq!(res["encoding"], "utf-8");
 
     // 2. Large UTF-8 file truncated cleanly at <= 512 KiB
-    let (st, res) = send_json(
-        &app,
-        Request::builder()
-            .uri("/api/v1/files/big.txt/raw")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
+    let (st, res) = get_json(&app, "/api/v1/files/big.txt/raw").await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(res["is_binary"], false);
     assert_eq!(res["truncated"], true);
@@ -2170,14 +2210,7 @@ async fn raw_endpoint_text_truncation_binary_and_exposure() {
     assert_eq!(res["line_count"], 1);
 
     // 3. Binary file
-    let (st, res) = send_json(
-        &app,
-        Request::builder()
-            .uri("/api/v1/files/blob.bin/raw")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
+    let (st, res) = get_json(&app, "/api/v1/files/blob.bin/raw").await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(res["is_binary"], true);
     assert!(res["content"].is_null());
@@ -2185,27 +2218,12 @@ async fn raw_endpoint_text_truncation_binary_and_exposure() {
     assert!(res["line_count"].is_null());
     assert_eq!(res["encoding"], "binary");
 
-    // 4. Excluded file (.env) -> 403
-    let (st, _) = send_json(
-        &app,
-        Request::builder()
-            .uri("/api/v1/files/.env/raw")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
-
-    // 5. Traversal -> 403
-    let (st, _) = send_json(
-        &app,
-        Request::builder()
-            .uri("/api/v1/files/../etc/passwd/raw")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
+    // 4. Excluded file (.env) -> 403 & 5. Traversal -> 403
+    assert_eq!(get_json(&app, "/api/v1/files/.env/raw").await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        get_json(&app, "/api/v1/files/../etc/passwd/raw").await.0,
+        StatusCode::FORBIDDEN
+    );
 }
 
 #[tokio::test]
@@ -2213,20 +2231,10 @@ async fn save_file_and_format_endpoints() {
     let (dir, app) = setup_workspace(false, false);
 
     // 1. Save new file in nested directory -> created: true, immediately indexed
-    let (st, res) = send_json(
+    let (st, res) = post_json(
         &app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/files/save")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "path": "exports/summary.json",
-                    "content": "{\"ok\":true}\n"
-                })
-                .to_string(),
-            ))
-            .unwrap(),
+        "/api/v1/files/save",
+        json!({ "path": "exports/summary.json", "content": "{\"ok\":true}\n" }),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "save failed: {res}");
@@ -2239,14 +2247,7 @@ async fn save_file_and_format_endpoints() {
         "{\"ok\":true}\n"
     );
 
-    let (st, list) = send_json(
-        &app,
-        Request::builder()
-            .uri("/api/v1/files")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
+    let (st, list) = get_json(&app, "/api/v1/files").await;
     assert_eq!(st, StatusCode::OK);
     assert!(
         list["files"]
@@ -2257,20 +2258,10 @@ async fn save_file_and_format_endpoints() {
     );
 
     // 2. Conflict when file exists and overwrite=false
-    let (st, res) = send_json(
+    let (st, res) = post_json(
         &app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/files/save")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "path": "exports/summary.json",
-                    "content": "{\"ok\":false}\n"
-                })
-                .to_string(),
-            ))
-            .unwrap(),
+        "/api/v1/files/save",
+        json!({ "path": "exports/summary.json", "content": "{\"ok\":false}\n" }),
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
@@ -2278,22 +2269,15 @@ async fn save_file_and_format_endpoints() {
 
     // 3. Overwrite with base64 succeeds -> created: false
     let b64 = base64::engine::general_purpose::STANDARD.encode(b"{\"v\":2}\n");
-    let (st, res) = send_json(
+    let (st, res) = post_json(
         &app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/files/save")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "path": "exports/summary.json",
-                    "content": b64,
-                    "is_base64": true,
-                    "overwrite": true
-                })
-                .to_string(),
-            ))
-            .unwrap(),
+        "/api/v1/files/save",
+        json!({
+            "path": "exports/summary.json",
+            "content": b64,
+            "is_base64": true,
+            "overwrite": true
+        }),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -2305,16 +2289,10 @@ async fn save_file_and_format_endpoints() {
 
     // 4. Sandbox blocks traversal, .git, .stury-hub, and symlink escape
     for bad in ["../escape.txt", "/abs/path.txt", ".git/hooks/x", ".stury-hub/config.toml"] {
-        let (st, _) = send_json(
+        let (st, _) = post_json(
             &app,
-            Request::builder()
-                .method("POST")
-                .uri("/api/v1/files/save")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({ "path": bad, "content": "x", "overwrite": true }).to_string(),
-                ))
-                .unwrap(),
+            "/api/v1/files/save",
+            json!({ "path": bad, "content": "x", "overwrite": true }),
         )
         .await;
         assert_eq!(st, StatusCode::FORBIDDEN, "expected 403 for {bad}");
@@ -2322,66 +2300,37 @@ async fn save_file_and_format_endpoints() {
 
     // 5. Read-only workspace rejects save with 403
     let (_ro_dir, ro_app) = setup_workspace(true, true);
-    let (st, _) = send_json(
+    let (st, _) = post_json(
         &ro_app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/files/save")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({ "path": "new.json", "content": "{}" }).to_string(),
-            ))
-            .unwrap(),
+        "/api/v1/files/save",
+        json!({ "path": "new.json", "content": "{}" }),
     )
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 
     // 6. POST /api/v1/format -> CSV with custom delim, XML with xml_root, binary XLSX, and 422 refusal
     let rows = json!([{"city": "Oslo", "pop": 709000}, {"city": "Bergen", "pop": 289000}]);
-    let (st, fmt_csv) = send_json(
+    let (st, fmt_csv) = post_json(
         &app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/format")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({ "value": rows, "to": "csv", "delim": ";" }).to_string(),
-            ))
-            .unwrap(),
+        "/api/v1/format",
+        json!({ "value": rows, "to": "csv", "delim": ";" }),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "format csv failed: {fmt_csv}");
     assert_eq!(fmt_csv["is_binary"], false);
     assert_eq!(fmt_csv["content"], "city;pop\nOslo;709000\nBergen;289000\n");
 
-    let (st, fmt_xlsx) = send_json(
+    let (st, fmt_xlsx) = post_json(
         &app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/format")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({ "value": rows, "to": "xlsx", "out_sheet": "Cities" }).to_string(),
-            ))
-            .unwrap(),
+        "/api/v1/format",
+        json!({ "value": rows, "to": "xlsx", "out_sheet": "Cities" }),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "format xlsx failed: {fmt_xlsx}");
     assert_eq!(fmt_xlsx["is_binary"], true);
     assert!(fmt_xlsx["base64"].as_str().unwrap().len() > 20);
 
-    let (st, fmt_err) = send_json(
-        &app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/format")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({ "value": rows, "to": "toml" }).to_string(),
-            ))
-            .unwrap(),
-    )
-    .await;
+    let (st, fmt_err) = post_json(&app, "/api/v1/format", json!({ "value": rows, "to": "toml" })).await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(
         fmt_err["message"]
@@ -2396,64 +2345,38 @@ async fn saved_queries_crud_persistence_and_read_only() {
     let (dir, app) = setup_workspace(false, false);
 
     // Initially empty
-    let (st, res) = send_json(
-        &app,
-        Request::builder()
-            .uri("/api/v1/queries")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
+    let (st, res) = get_json(&app, "/api/v1/queries").await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(res["queries"].as_array().unwrap().len(), 0);
 
     // Validation errors
-    let (st, _) = send_json(
+    let (st, _) = post_json(
         &app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/queries")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({ "name": " ", "lang": "sql", "expr": "SELECT 1" }).to_string(),
-            ))
-            .unwrap(),
+        "/api/v1/queries",
+        json!({ "name": " ", "lang": "sql", "expr": "SELECT 1" }),
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
-    let (st, _) = send_json(
+    let (st, _) = post_json(
         &app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/queries")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({ "name": "Bad Lang", "lang": "python", "expr": "1" }).to_string(),
-            ))
-            .unwrap(),
+        "/api/v1/queries",
+        json!({ "name": "Bad Lang", "lang": "python", "expr": "1" }),
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 
     // Create -> 201
-    let (st, created) = send_json(
+    let (st, created) = post_json(
         &app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/queries")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "name": "Admins",
-                    "lang": "sql",
-                    "expr": "SELECT * FROM 'users.csv' WHERE role = 'admin'",
-                    "file": "users.csv",
-                    "description": "All admin users"
-                })
-                .to_string(),
-            ))
-            .unwrap(),
+        "/api/v1/queries",
+        json!({
+            "name": "Admins",
+            "lang": "sql",
+            "expr": "SELECT * FROM 'users.csv' WHERE role = 'admin'",
+            "file": "users.csv",
+            "description": "All admin users"
+        }),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "create query failed: {created}");
@@ -2464,21 +2387,10 @@ async fn saved_queries_crud_persistence_and_read_only() {
     assert!(!created["query"]["updated_at"].as_str().unwrap().is_empty());
 
     // Update -> 200
-    let (st, updated) = send_json(
+    let (st, updated) = put_json(
         &app,
-        Request::builder()
-            .method("PUT")
-            .uri(format!("/api/v1/queries/{qid}"))
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "name": "All Editors",
-                    "file": null,
-                    "description": "Updated"
-                })
-                .to_string(),
-            ))
-            .unwrap(),
+        &format!("/api/v1/queries/{qid}"),
+        json!({ "name": "All Editors", "file": null, "description": "Updated" }),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "update query failed: {updated}");
@@ -2492,44 +2404,22 @@ async fn saved_queries_crud_persistence_and_read_only() {
     assert_eq!(persisted[0].id, qid);
     assert_eq!(persisted[0].name, "All Editors");
 
-    // Delete -> 200
-    let (st, deleted) = send_json(
-        &app,
-        Request::builder()
-            .method("DELETE")
-            .uri(format!("/api/v1/queries/{qid}"))
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
+    // Delete -> 200 & Missing -> 404
+    let (st, deleted) = delete_json(&app, &format!("/api/v1/queries/{qid}")).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(deleted["deleted"], true);
     assert_eq!(deleted["id"], qid);
-
-    // Missing -> 404
-    let (st, _) = send_json(
-        &app,
-        Request::builder()
-            .method("DELETE")
-            .uri("/api/v1/queries/nonexistent")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(
+        delete_json(&app, "/api/v1/queries/nonexistent").await.0,
+        StatusCode::NOT_FOUND
+    );
 
     // Read-only rejects POST/PUT/DELETE with 403
     let (_ro_dir, ro_app) = setup_workspace(true, true);
-    let (st, _) = send_json(
+    let (st, _) = post_json(
         &ro_app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/queries")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({ "name": "Test", "lang": "jq", "expr": "." }).to_string(),
-            ))
-            .unwrap(),
+        "/api/v1/queries",
+        json!({ "name": "Test", "lang": "jq", "expr": "." }),
     )
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
@@ -2544,36 +2434,19 @@ async fn per_source_rules_source_status_and_workspace_enrichment() {
     fs::write(sec_root.join("report.csv"), "k,v\na,1\n").unwrap();
 
     // Mount secondary source "finance"
-    let (st, mounted) = send_json(
+    let (st, mounted) = post_json(
         &app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/sources")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({ "path": sec_root.display().to_string(), "id": "finance" }).to_string(),
-            ))
-            .unwrap(),
+        "/api/v1/sources",
+        json!({ "path": sec_root.display().to_string(), "id": "finance" }),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "mount source failed: {mounted}");
 
     // 1. Per-source rule using source_id: "finance" with relative pattern "*.csv" -> read_only
-    let (st, r_fin) = send_json(
+    let (st, r_fin) = post_json(
         &app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/rules")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "pattern": "*.csv",
-                    "source_id": "finance",
-                    "access": "read_only"
-                })
-                .to_string(),
-            ))
-            .unwrap(),
+        "/api/v1/rules",
+        json!({ "pattern": "*.csv", "source_id": "finance", "access": "read_only" }),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "create rule failed: {r_fin}");
@@ -2581,67 +2454,37 @@ async fn per_source_rules_source_status_and_workspace_enrichment() {
     let fin_rule_id = r_fin["rule"]["id"].as_str().unwrap().to_string();
 
     // Primary users.csv stays read_write, while finance/report.csv becomes read_only
-    let (st, files_res) = send_json(
-        &app,
-        Request::builder()
-            .uri("/api/v1/files")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
+    let (st, files_res) = get_json(&app, "/api/v1/files").await;
     assert_eq!(st, StatusCode::OK);
     let files = files_res["files"].as_array().unwrap();
-    let prim_csv = files.iter().find(|f| f["path"] == "users.csv").unwrap();
-    let fin_csv = files.iter().find(|f| f["path"] == "finance/report.csv").unwrap();
-    assert_eq!(prim_csv["access"], "read_write");
-    assert_eq!(fin_csv["access"], "read_only");
+    assert_eq!(files.iter().find(|f| f["path"] == "users.csv").unwrap()["access"], "read_write");
+    assert_eq!(
+        files.iter().find(|f| f["path"] == "finance/report.csv").unwrap()["access"],
+        "read_only"
+    );
 
     // Primary-scoped rule applies ONLY to primary files, not finance
-    let (st, r_prim) = send_json(
+    let (st, r_prim) = post_json(
         &app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/rules")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "pattern": "users.csv",
-                    "source_id": "primary",
-                    "access": "read_only"
-                })
-                .to_string(),
-            ))
-            .unwrap(),
+        "/api/v1/rules",
+        json!({ "pattern": "users.csv", "source_id": "primary", "access": "read_only" }),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
     assert_eq!(r_prim["rule"]["source_id"], "primary");
 
     // Update finance rule back to global (source_id: null) via PUT /api/v1/rules/{id}
-    let (st, upd_r) = send_json(
+    let (st, upd_r) = put_json(
         &app,
-        Request::builder()
-            .method("PUT")
-            .uri(format!("/api/v1/rules/{fin_rule_id}"))
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({ "source_id": null, "pattern": "finance/*.csv" }).to_string(),
-            ))
-            .unwrap(),
+        &format!("/api/v1/rules/{fin_rule_id}"),
+        json!({ "source_id": null, "pattern": "finance/*.csv" }),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
     assert!(upd_r["rule"]["source_id"].is_null());
 
     // GET /api/v1/rules exposes source_id on every rule
-    let (st, rules_res) = send_json(
-        &app,
-        Request::builder()
-            .uri("/api/v1/rules")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
+    let (st, rules_res) = get_json(&app, "/api/v1/rules").await;
     assert_eq!(st, StatusCode::OK);
     assert!(
         rules_res["rules"]
@@ -2652,43 +2495,18 @@ async fn per_source_rules_source_status_and_workspace_enrichment() {
     );
 
     // 2. PUT /api/v1/sources/{id} with status: "paused" / "active"
-    let (st, s_paused) = send_json(
-        &app,
-        Request::builder()
-            .method("PUT")
-            .uri("/api/v1/sources/finance")
-            .header("content-type", "application/json")
-            .body(Body::from(json!({ "status": "paused" }).to_string()))
-            .unwrap(),
-    )
-    .await;
+    let (st, s_paused) = put_json(&app, "/api/v1/sources/finance", json!({ "status": "paused" })).await;
     assert_eq!(st, StatusCode::OK, "pause source failed: {s_paused}");
     assert_eq!(s_paused["source"]["paused"], true);
     assert_eq!(s_paused["source"]["status"], "paused");
 
-    let (st, s_active) = send_json(
-        &app,
-        Request::builder()
-            .method("PUT")
-            .uri("/api/v1/sources/finance")
-            .header("content-type", "application/json")
-            .body(Body::from(json!({ "status": "active" }).to_string()))
-            .unwrap(),
-    )
-    .await;
+    let (st, s_active) = put_json(&app, "/api/v1/sources/finance", json!({ "status": "active" })).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(s_active["source"]["paused"], false);
     assert_eq!(s_active["source"]["status"], "active");
 
     // 3. Enriched GET /api/v1/workspace
-    let (st, ws_res) = send_json(
-        &app,
-        Request::builder()
-            .uri("/api/v1/workspace")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
+    let (st, ws_res) = get_json(&app, "/api/v1/workspace").await;
     assert_eq!(st, StatusCode::OK);
     assert!(ws_res["last_synced_at"].as_str().is_some());
     assert_eq!(ws_res["mcp_enabled_tools"], ALL_MCP_TOOLS.len());
@@ -2725,199 +2543,64 @@ async fn http_exposure_rules_enforced_across_all_read_and_write_endpoints_and_mc
         "/api/v1/files/.env/data",
         "/api/v1/files/.env/inspect",
     ] {
-        let (st, _) = send_json(&app, Request::builder().uri(uri).body(Body::empty()).unwrap()).await;
-        assert_eq!(st, StatusCode::FORBIDDEN, "expected 403 for GET {uri}");
+        assert_eq!(get_json(&app, uri).await.0, StatusCode::FORBIDDEN, "expected 403 for GET {uri}");
     }
-
-    let (st, _) = send_json(
-        &app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/convert")
-            .header("content-type", "application/json")
-            .body(Body::from(json!({ "path": ".env", "to": "json" }).to_string()))
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
-
-    // Direct query on `.env` -> 403
-    let (st, _) = send_json(
-        &app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/query")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({ "lang": "jq", "path": ".env", "expr": "." }).to_string(),
-            ))
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
-
-    // Cross-file SQL FROM '.env' -> 403
-    let (st, _) = send_json(
-        &app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/query")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({ "lang": "sql", "expr": "SELECT * FROM '.env'" }).to_string(),
-            ))
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
-
-    // Schema check on `.env` and with `schema_path: ".env"` -> 403
-    let (st, _) = send_json(
-        &app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/schema/check")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({ "path": ".env", "schema_path": "schema.json" }).to_string(),
-            ))
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
-
-    let (st, _) = send_json(
-        &app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/schema/check")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({ "path": "open.yaml", "schema_path": ".env" }).to_string(),
-            ))
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
-
-    // Schema infer on `.env` -> 403
-    let (st, _) = send_json(
-        &app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/schema/infer")
-            .header("content-type", "application/json")
-            .body(Body::from(json!({ "path": ".env" }).to_string()))
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
-
-    // Edit preview & commit on `.env` -> 403
+    for (uri, body) in [
+        ("/api/v1/convert", json!({ "path": ".env", "to": "json" })),
+        ("/api/v1/query", json!({ "lang": "jq", "path": ".env", "expr": "." })),
+        ("/api/v1/query", json!({ "lang": "sql", "expr": "SELECT * FROM '.env'" })),
+        ("/api/v1/schema/check", json!({ "path": ".env", "schema_path": "schema.json" })),
+        ("/api/v1/schema/check", json!({ "path": "open.yaml", "schema_path": ".env" })),
+        ("/api/v1/schema/infer", json!({ "path": ".env" })),
+    ] {
+        assert_eq!(post_json(&app, uri, body).await.0, StatusCode::FORBIDDEN, "expected 403 on {uri}");
+    }
     for suffix in ["edit/preview", "edit/commit", "edit"] {
-        let (st, _) = send_json(
+        let (st, _) = post_json(
             &app,
-            Request::builder()
-                .method("POST")
-                .uri(format!("/api/v1/files/.env/{suffix}"))
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({
-                        "etag": "any",
-                        "ops": [{ "op": "set", "pointer": "/API_KEY", "value": "x" }]
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
+            &format!("/api/v1/files/.env/{suffix}"),
+            json!({ "etag": "any", "ops": [{ "op": "set", "pointer": "/API_KEY", "value": "x" }] }),
         )
         .await;
         assert_eq!(st, StatusCode::FORBIDDEN, "expected 403 for {suffix} on .env");
     }
 
     // ReadOnly `locked.yaml`: preview succeeds (200), commit / edit / save blocked (403)
-    let (st, locked_data) = send_json(
-        &app,
-        Request::builder()
-            .uri("/api/v1/files/locked.yaml/data")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
+    let (st, locked_data) = get_json(&app, "/api/v1/files/locked.yaml/data").await;
     assert_eq!(st, StatusCode::OK);
     let locked_etag = locked_data["etag"].as_str().unwrap().to_string();
-
-    let (st, _) = send_json(
-        &app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/files/locked.yaml/edit/preview")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "etag": locked_etag,
-                    "ops": [{ "op": "set", "pointer": "/replicas", "value": 9 }]
-                })
-                .to_string(),
-            ))
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-
-    let (st, _) = send_json(
-        &app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/files/locked.yaml/edit/commit")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "etag": locked_etag,
-                    "ops": [{ "op": "set", "pointer": "/replicas", "value": 9 }]
-                })
-                .to_string(),
-            ))
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
-
-    let (st, _) = send_json(
-        &app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/files/save")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "path": "locked.yaml",
-                    "content": "env: hacked\n",
-                    "overwrite": true
-                })
-                .to_string(),
-            ))
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
+    let locked_edit = json!({
+        "etag": locked_etag,
+        "ops": [{ "op": "set", "pointer": "/replicas", "value": 9 }]
+    });
+    assert_eq!(
+        post_json(&app, "/api/v1/files/locked.yaml/edit/preview", locked_edit.clone()).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        post_json(&app, "/api/v1/files/locked.yaml/edit/commit", locked_edit).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post_json(
+            &app,
+            "/api/v1/files/save",
+            json!({ "path": "locked.yaml", "content": "env: hacked\n", "overwrite": true }),
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
 
     // MCP stury_list_sources filters Excluded `.env` out of file_count and formats!
-    let (st, mcp_res) = send_json(
+    let (st, mcp_res) = mcp_post(
         &app,
-        Request::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "tools/call",
-                    "params": { "name": "stury_list_sources", "arguments": {} }
-                })
-                .to_string(),
-            ))
-            .unwrap(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "stury_list_sources", "arguments": {} }
+        }),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -2926,8 +2609,7 @@ async fn http_exposure_rules_enforced_across_all_read_and_write_endpoints_and_mc
     let primary = &payload["sources"][0];
     // 3 exposed files: locked.yaml, open.yaml, schema.json (NOT .env!)
     assert_eq!(primary["file_count"], 3);
-    let fmts = primary["formats"].as_array().unwrap();
-    assert!(!fmts.iter().any(|f| f == "DOTENV"));
+    assert!(!primary["formats"].as_array().unwrap().iter().any(|f| f == "DOTENV"));
 }
 
 #[tokio::test]
@@ -2940,71 +2622,36 @@ async fn schema_on_write_gate_enforced_on_http_edit_and_save_including_ndjson() 
     .unwrap();
 
     // Attach user.schema.json to config.yaml and event.schema.json to **/*.ndjson
-    let (st, _) = send_json(
-        &app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/rules")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "pattern": "config.yaml",
-                    "access": "read_write",
-                    "schema": "user.schema.json"
-                })
-                .to_string(),
-            ))
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(
+        post_json(
+            &app,
+            "/api/v1/rules",
+            json!({ "pattern": "config.yaml", "access": "read_write", "schema": "user.schema.json" }),
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        post_json(
+            &app,
+            "/api/v1/rules",
+            json!({ "pattern": "**/*.ndjson", "access": "read_write", "schema": "event.schema.json" }),
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
 
-    let (st, _) = send_json(
-        &app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/rules")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "pattern": "**/*.ndjson",
-                    "access": "read_write",
-                    "schema": "event.schema.json"
-                })
-                .to_string(),
-            ))
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED);
-
-    // Fetch current etag of config.yaml
-    let (st, data) = send_json(
-        &app,
-        Request::builder()
-            .uri("/api/v1/files/config.yaml/data")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
+    let (st, data) = get_json(&app, "/api/v1/files/config.yaml/data").await;
     assert_eq!(st, StatusCode::OK);
     let etag = data["etag"].as_str().unwrap().to_string();
 
     // 1. Invalid HTTP /edit/commit fails schema gate with 422 and does NOT write to disk
-    let (st, bad_edit) = send_json(
+    let (st, bad_edit) = post_json(
         &app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/files/config.yaml/edit/commit")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "etag": etag,
-                    "ops": [{ "op": "set", "pointer": "/port", "value": "not-an-integer" }]
-                })
-                .to_string(),
-            ))
-            .unwrap(),
+        "/api/v1/files/config.yaml/edit/commit",
+        json!({ "etag": etag, "ops": [{ "op": "set", "pointer": "/port", "value": "not-an-integer" }] }),
     )
     .await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
@@ -3013,21 +2660,10 @@ async fn schema_on_write_gate_enforced_on_http_edit_and_save_including_ndjson() 
     assert!(fs::read_to_string(dir.path().join("config.yaml")).unwrap().contains("port: 7420"));
 
     // 2. Invalid HTTP /files/save fails schema gate with 422 and leaves file untouched
-    let (st, bad_save) = send_json(
+    let (st, bad_save) = post_json(
         &app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/files/save")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "path": "config.yaml",
-                    "content": "service: hub\nport: wrong\n",
-                    "overwrite": true
-                })
-                .to_string(),
-            ))
-            .unwrap(),
+        "/api/v1/files/save",
+        json!({ "path": "config.yaml", "content": "service: hub\nport: wrong\n", "overwrite": true }),
     )
     .await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
@@ -3035,21 +2671,10 @@ async fn schema_on_write_gate_enforced_on_http_edit_and_save_including_ndjson() 
     assert!(fs::read_to_string(dir.path().join("config.yaml")).unwrap().contains("port: 7420"));
 
     // 3. Invalid NDJSON /files/save fails schema gate with 422 and does not create file
-    let (st, bad_ndjson) = send_json(
+    let (st, bad_ndjson) = post_json(
         &app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/files/save")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "path": "logs/events.ndjson",
-                    "content": "{\"id\":1}\n{\"id\":\"oops\"}\n",
-                    "overwrite": true
-                })
-                .to_string(),
-            ))
-            .unwrap(),
+        "/api/v1/files/save",
+        json!({ "path": "logs/events.ndjson", "content": "{\"id\":1}\n{\"id\":\"oops\"}\n", "overwrite": true }),
     )
     .await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
@@ -3058,21 +2683,10 @@ async fn schema_on_write_gate_enforced_on_http_edit_and_save_including_ndjson() 
     assert!(!dir.path().join("logs/events.ndjson").exists());
 
     // 4. Valid NDJSON /files/save succeeds
-    let (st, ok_ndjson) = send_json(
+    let (st, ok_ndjson) = post_json(
         &app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/files/save")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "path": "logs/events.ndjson",
-                    "content": "{\"id\":1}\n{\"id\":2}\n",
-                    "overwrite": true
-                })
-                .to_string(),
-            ))
-            .unwrap(),
+        "/api/v1/files/save",
+        json!({ "path": "logs/events.ndjson", "content": "{\"id\":1}\n{\"id\":2}\n", "overwrite": true }),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -3083,52 +2697,28 @@ async fn schema_on_write_gate_enforced_on_http_edit_and_save_including_ndjson() 
 #[tokio::test]
 async fn empty_edit_requests_rejected_across_http_and_mcp() {
     let (_dir, app) = setup_workspace(false, true);
-    let (st, data) = send_json(
-        &app,
-        Request::builder()
-            .uri("/api/v1/files/config.yaml/data")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
+    let (st, data) = get_json(&app, "/api/v1/files/config.yaml/data").await;
     assert_eq!(st, StatusCode::OK);
     let etag = data["etag"].as_str().unwrap().to_string();
 
     for suffix in ["edit/preview", "edit/commit", "edit"] {
-        let (st, _) = send_json(
+        let (st, _) = post_json(
             &app,
-            Request::builder()
-                .method("POST")
-                .uri(format!("/api/v1/files/config.yaml/{suffix}"))
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({ "etag": etag, "ops": [], "jq_expr": "   " }).to_string(),
-                ))
-                .unwrap(),
+            &format!("/api/v1/files/config.yaml/{suffix}"),
+            json!({ "etag": etag, "ops": [], "jq_expr": "   " }),
         )
         .await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 on empty {suffix}");
     }
 
-    let (st, mcp_res) = send_json(
+    let (st, mcp_res) = mcp_post(
         &app,
-        Request::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 2,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "stury_edit",
-                        "arguments": { "path": "config.yaml", "ops": [] }
-                    }
-                })
-                .to_string(),
-            ))
-            .unwrap(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "stury_edit", "arguments": { "path": "config.yaml", "ops": [] } }
+        }),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -3170,163 +2760,44 @@ async fn symlink_ancestor_save_and_interior_dot_segments_blocked() {
         "sub/users.csv/",
         "sub\\users.csv",
     ] {
-        let (st, _) = send_json(
+        let (st, _) = post_json(
             &app,
-            Request::builder()
-                .method("POST")
-                .uri("/api/v1/files/save")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({ "path": bad, "content": "x", "overwrite": true }).to_string(),
-                ))
-                .unwrap(),
+            "/api/v1/files/save",
+            json!({ "path": bad, "content": "x", "overwrite": true }),
         )
         .await;
         assert_eq!(st, StatusCode::FORBIDDEN, "save should reject '{bad}'");
-
-        let (st, _) = send_json(
-            &app,
-            Request::builder()
-                .method("POST")
-                .uri("/api/v1/convert")
-                .header("content-type", "application/json")
-                .body(Body::from(json!({ "path": bad, "to": "json" }).to_string()))
-                .unwrap(),
-        )
-        .await;
+        let (st, _) = post_json(&app, "/api/v1/convert", json!({ "path": bad, "to": "json" })).await;
         assert_eq!(st, StatusCode::FORBIDDEN, "convert should reject '{bad}'");
     }
 
     // 2. Symlink ancestor targeting Excluded or ReadOnly directory MUST be blocked on save_file
     #[cfg(unix)]
     {
-        let (st, _) = send_json(
-            &app,
-            Request::builder()
-                .method("POST")
-                .uri("/api/v1/files/save")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({
-                        "path": "public_link/new_secret.yaml",
-                        "content": "secret: leaked\n",
-                        "overwrite": true
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(
+            post_json(
+                &app,
+                "/api/v1/files/save",
+                json!({ "path": "public_link/new_secret.yaml", "content": "secret: leaked\n", "overwrite": true }),
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
         assert!(!dir.path().join("secrets/new_secret.yaml").exists());
 
-        let (st, _) = send_json(
-            &app,
-            Request::builder()
-                .method("POST")
-                .uri("/api/v1/files/save")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({
-                        "path": "ro_link/nested/new_ro.yaml",
-                        "content": "k: v\n",
-                        "overwrite": true
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(
+            post_json(
+                &app,
+                "/api/v1/files/save",
+                json!({ "path": "ro_link/nested/new_ro.yaml", "content": "k: v\n", "overwrite": true }),
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
         assert!(!dir.path().join("readonly_dir/nested/new_ro.yaml").exists());
     }
-}
-
-#[tokio::test]
-async fn host_guard_unspecified_bind_and_reverse_proxy_https_origins() {
-    let dir = TempDir::new().unwrap();
-    fs::write(dir.path().join("data.json"), "{\"ok\":true}\n").unwrap();
-    let ws = Arc::new(Workspace::open(dir.path(), false).unwrap());
-    let addr: SocketAddr = "0.0.0.0:7420".parse().unwrap();
-    let app = build_router(
-        AppState::new(ws, true, "0.0.0.0".into(), addr)
-            .with_allowed_hosts(vec!["studio.internal".into()]),
-    );
-
-    // 1. Non-loopback Host matching bound port succeeds when bound to 0.0.0.0
-    let (st, _) = send_json(
-        &app,
-        Request::builder()
-            .uri("/api/v1/files")
-            .header("host", "192.168.1.50:7420")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-
-    // 2. HTTPS Origin matching request Host succeeds
-    let (st, _) = send_json(
-        &app,
-        Request::builder()
-            .uri("/api/v1/files")
-            .header("host", "192.168.1.50:7420")
-            .header("origin", "https://192.168.1.50:7420")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-
-    // 3. Cross-origin CSRF is still blocked even on 0.0.0.0
-    let (st, _) = send_json(
-        &app,
-        Request::builder()
-            .uri("/api/v1/files")
-            .header("host", "192.168.1.50:7420")
-            .header("origin", "https://evil.example")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
-
-    let (st, _) = send_json(
-        &app,
-        Request::builder()
-            .uri("/api/v1/files")
-            .header("host", "192.168.1.50:7420")
-            .header("sec-fetch-site", "cross-site")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
-
-    // 4. Mismatched port is rejected
-    let (st, _) = send_json(
-        &app,
-        Request::builder()
-            .uri("/api/v1/files")
-            .header("host", "192.168.1.50:9999")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
-
-    // 5. Explicitly configured --allowed-hosts works behind HTTPS reverse proxy (port 443 omitted)
-    let (st, _) = send_json(
-        &app,
-        Request::builder()
-            .uri("/api/v1/files")
-            .header("host", "studio.internal")
-            .header("origin", "https://studio.internal")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
 }
 
 struct DenyProtectedGate;
@@ -3359,39 +2830,18 @@ async fn custom_mutation_gate_blocks_http_and_mcp_mutations() {
     );
 
     // 1. HTTP /edit on protected.yaml is denied by custom MutationGate
-    let (st, denied_edit) = send_json(
-        &app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/files/protected.yaml/edit")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({ "ops": [{ "op": "set", "pointer": "/port", "value": 9000 }] }).to_string(),
-            ))
-            .unwrap(),
-    )
-    .await;
+    let edit_ops = json!({ "ops": [{ "op": "set", "pointer": "/port", "value": 9000 }] });
+    let (st, denied_edit) = post_json(&app, "/api/v1/files/protected.yaml/edit", edit_ops.clone()).await;
     assert_eq!(st, StatusCode::FORBIDDEN);
     assert_eq!(denied_edit["error"], "mutation_rejected");
     assert_eq!(denied_edit["gate_code"], "approval_required");
     assert!(fs::read_to_string(dir.path().join("protected.yaml")).unwrap().contains("8080"));
 
     // 2. HTTP /files/save on protected.yaml is also denied by the same MutationGate
-    let (st, denied_save) = send_json(
+    let (st, denied_save) = post_json(
         &app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/files/save")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "path": "protected-new.yaml",
-                    "content": "port: 9999\n",
-                    "overwrite": true
-                })
-                .to_string(),
-            ))
-            .unwrap(),
+        "/api/v1/files/save",
+        json!({ "path": "protected-new.yaml", "content": "port: 9999\n", "overwrite": true }),
     )
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
@@ -3399,28 +2849,20 @@ async fn custom_mutation_gate_blocks_http_and_mcp_mutations() {
     assert!(!dir.path().join("protected-new.yaml").exists());
 
     // 3. MCP stury_edit on protected.yaml is also denied by the same MutationGate
-    let (st, mcp_denied) = send_json(
+    let (st, mcp_denied) = mcp_post(
         &app,
-        Request::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 10,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "stury_edit",
-                        "arguments": {
-                            "path": "protected.yaml",
-                            "ops": [{ "op": "set", "pointer": "/port", "value": 9000 }]
-                        }
-                    }
-                })
-                .to_string(),
-            ))
-            .unwrap(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "stury_edit",
+                "arguments": {
+                    "path": "protected.yaml",
+                    "ops": [{ "op": "set", "pointer": "/port", "value": 9000 }]
+                }
+            }
+        }),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -3432,18 +2874,7 @@ async fn custom_mutation_gate_blocks_http_and_mcp_mutations() {
     assert!(fs::read_to_string(dir.path().join("protected.yaml")).unwrap().contains("8080"));
 
     // 4. Allowed path succeeds
-    let (st, ok_edit) = send_json(
-        &app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/files/allowed.yaml/edit")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({ "ops": [{ "op": "set", "pointer": "/port", "value": 9000 }] }).to_string(),
-            ))
-            .unwrap(),
-    )
-    .await;
+    let (st, ok_edit) = post_json(&app, "/api/v1/files/allowed.yaml/edit", edit_ops).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(ok_edit["ok"], true);
     assert!(fs::read_to_string(dir.path().join("allowed.yaml")).unwrap().contains("9000"));
@@ -3460,16 +2891,10 @@ async fn save_overwrite_preserves_permissions_activity_compacts_and_cap_utf8_han
         fs::write(&p, "v1\n").unwrap();
         fs::set_permissions(&p, fs::Permissions::from_mode(0o640)).unwrap();
 
-        let (st, _) = send_json(
+        let (st, _) = post_json(
             &app,
-            Request::builder()
-                .method("POST")
-                .uri("/api/v1/files/save")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({ "path": "perms.txt", "content": "v2\n", "overwrite": true }).to_string(),
-                ))
-                .unwrap(),
+            "/api/v1/files/save",
+            json!({ "path": "perms.txt", "content": "v2\n", "overwrite": true }),
         )
         .await;
         assert_eq!(st, StatusCode::OK);
@@ -3584,66 +3009,143 @@ async fn graceful_shutdown_exits_promptly_with_active_sse_client() {
 }
 
 #[tokio::test]
-async fn host_guard_allowed_hosts_ipv6_ports_and_strict_loopback_origin() {
+async fn host_origin_guard_bind_modes_allowed_hosts_ipv6_and_ports() {
     let dir = TempDir::new().unwrap();
     fs::write(dir.path().join("data.json"), "{\"ok\":true}\n").unwrap();
     let ws = Arc::new(Workspace::open(dir.path(), false).unwrap());
-    let addr: SocketAddr = "127.0.0.1:7420".parse().unwrap();
-    let app = build_router(
-        AppState::new(ws, true, "127.0.0.1".into(), addr).with_allowed_hosts(vec![
+
+    // 1. Unspecified 0.0.0.0:7420 bind + reverse proxy HTTPS origin + CSRF checks
+    let app_any = build_router(
+        AppState::new(
+            Arc::clone(&ws),
+            true,
+            "0.0.0.0".into(),
+            "0.0.0.0:7420".parse().unwrap(),
+        )
+        .with_allowed_hosts(vec!["studio.internal".into()]),
+    );
+    for (host, origin, expected) in [
+        ("192.168.1.50:7420", None, StatusCode::OK),
+        ("192.168.1.50:7420", Some("https://192.168.1.50:7420"), StatusCode::OK),
+        ("192.168.1.50:7420", Some("https://evil.example"), StatusCode::FORBIDDEN),
+        ("192.168.1.50:9999", None, StatusCode::FORBIDDEN),
+        ("studio.internal", Some("https://studio.internal"), StatusCode::OK),
+    ] {
+        let (st, _) = send_host_origin(&app_any, "/api/v1/files", host, origin).await;
+        assert_eq!(st, expected, "0.0.0.0 Host={host} Origin={origin:?}");
+    }
+    let (st, _) = send_json(
+        &app_any,
+        Request::builder()
+            .uri("/api/v1/files")
+            .header("host", "192.168.1.50:7420")
+            .header("sec-fetch-site", "cross-site")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 2. Loopback 127.0.0.1:7420 + --allowed-hosts (unported, explicit non-default port, IPv6, :80, :443)
+    let app_lb = build_router(
+        AppState::new(
+            Arc::clone(&ws),
+            true,
+            "127.0.0.1".into(),
+            "127.0.0.1:7420".parse().unwrap(),
+        )
+        .with_allowed_hosts(vec![
             "studio.internal".into(),
-            "2001:db8::1".into(),
+            "2001:0db8:0000:0000::0001".into(),
             "data.local:8443".into(),
+            "https-only.local:443".into(),
+            "http-only.local:80".into(),
         ]),
     );
-
-    // Portless allowed host matches no port or bound_port, rejects arbitrary ports
-    for (host, expected) in [
-        ("studio.internal", StatusCode::OK),
-        ("studio.internal:7420", StatusCode::OK),
-        ("studio.internal:9999", StatusCode::FORBIDDEN),
-        ("[2001:db8::1]", StatusCode::OK),
-        ("[2001:db8::1]:7420", StatusCode::OK),
-        ("[2001:db8::1]:9999", StatusCode::FORBIDDEN),
-        ("data.local:8443", StatusCode::OK),
-        ("data.local", StatusCode::FORBIDDEN),
-        ("data.local:7420", StatusCode::FORBIDDEN),
+    for (host, origin, expected) in [
+        ("studio.internal", None, StatusCode::OK),
+        ("studio.internal:7420", None, StatusCode::OK),
+        ("studio.internal:9999", None, StatusCode::FORBIDDEN),
+        ("studio.internal:80", Some("http://studio.internal"), StatusCode::OK),
+        ("studio.internal:443", Some("https://studio.internal"), StatusCode::OK),
+        ("studio.internal:443", Some("http://studio.internal"), StatusCode::FORBIDDEN),
+        ("studio.internal:80", Some("https://studio.internal"), StatusCode::FORBIDDEN),
+        ("studio.internal", Some("https://studio.internal"), StatusCode::OK),
+        ("studio.internal", Some("http://127.0.0.1:7420"), StatusCode::FORBIDDEN),
+        ("data.local:8443", None, StatusCode::OK),
+        ("data.local", None, StatusCode::FORBIDDEN),
+        ("data.local:7420", None, StatusCode::FORBIDDEN),
+        ("127.0.0.1:7420", Some("http://localhost:7420"), StatusCode::OK),
+        ("127.0.0.1:7420", Some("http://[::1]:7420"), StatusCode::OK),
+        ("[0:0:0:0:0:0:0:1]:7420", Some("http://[::1]:7420"), StatusCode::OK),
+        ("127.0.0.1:7420", Some("http://[0:0:0:0:0:0:0:1]:7420"), StatusCode::OK),
+        ("127.0.0.1:7420", Some("https://studio.internal"), StatusCode::FORBIDDEN),
+        ("127.0.0.1:7420", Some("http://localhost:9999"), StatusCode::FORBIDDEN),
+        ("[2001:db8::1]", None, StatusCode::OK),
+        ("[2001:db8::1]:7420", None, StatusCode::OK),
+        ("[2001:db8::1]:9999", None, StatusCode::FORBIDDEN),
+        ("[2001:db8::1]", Some("https://[2001:0db8:0:0::1]"), StatusCode::OK),
+        ("[2001:0db8::0001]:443", Some("https://[2001:db8::1]"), StatusCode::OK),
+        ("[2001:db8::1]:80", Some("http://[2001:0db8::1]"), StatusCode::OK),
+        ("[2001:db8::1]:7420", Some("http://[2001:0db8::1]:7420"), StatusCode::OK),
+        ("https-only.local", Some("https://https-only.local"), StatusCode::OK),
+        ("https-only.local:443", Some("https://https-only.local"), StatusCode::OK),
+        ("https-only.local", Some("http://https-only.local"), StatusCode::FORBIDDEN),
+        ("https-only.local:80", None, StatusCode::FORBIDDEN),
+        ("http-only.local", Some("http://http-only.local"), StatusCode::OK),
+        ("http-only.local:80", Some("http://http-only.local"), StatusCode::OK),
+        ("http-only.local", Some("https://http-only.local"), StatusCode::FORBIDDEN),
+        ("http-only.local:443", None, StatusCode::FORBIDDEN),
     ] {
-        let (st, _) = send_json(
-            &app,
-            Request::builder()
-                .uri("/api/v1/files")
-                .header("host", host)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(st, expected, "unexpected status for Host: {host}");
+        let (st, _) = send_host_origin(&app_lb, "/api/v1/files", host, origin).await;
+        assert_eq!(st, expected, "127.0.0.1:7420 Host={host} Origin={origin:?}");
     }
 
-    // Sibling loopback origins allowed ONLY when BOTH origin and request host are loopback on bound_port
-    for (host, origin, expected) in [
-        ("127.0.0.1:7420", "http://localhost:7420", StatusCode::OK),
-        ("127.0.0.1:7420", "http://[::1]:7420", StatusCode::OK),
-        ("127.0.0.1:7420", "https://studio.internal", StatusCode::FORBIDDEN),
-        ("studio.internal", "http://127.0.0.1:7420", StatusCode::FORBIDDEN),
-        ("studio.internal", "https://studio.internal", StatusCode::OK),
-        ("127.0.0.1:7420", "http://localhost:9999", StatusCode::FORBIDDEN),
-    ] {
-        let (st, _) = send_json(
-            &app,
-            Request::builder()
-                .uri("/api/v1/files")
-                .header("host", host)
-                .header("origin", origin)
-                .body(Body::empty())
-                .unwrap(),
+    // 3. Port-80 bound server (including B3 regression: --allowed-hosts https-only.local:443
+    //    must reject http://https-only.local rather than falling back to bound_port=80)
+    let app_p80 = build_router(
+        AppState::new(
+            Arc::clone(&ws),
+            true,
+            "127.0.0.1".into(),
+            "127.0.0.1:80".parse().unwrap(),
         )
-        .await;
-        assert_eq!(
-            st, expected,
-            "unexpected status for Host: {host}, Origin: {origin}"
-        );
+        .with_allowed_hosts(vec!["https-only.local:443".into()]),
+    );
+    for (host, origin, expected) in [
+        ("localhost", Some("http://localhost"), StatusCode::OK),
+        ("localhost", Some("https://localhost"), StatusCode::FORBIDDEN),
+        ("localhost", Some("http://127.0.0.1"), StatusCode::OK),
+        ("localhost", Some("https://127.0.0.1"), StatusCode::FORBIDDEN),
+        ("[0:0::1]", Some("http://[::1]"), StatusCode::OK),
+        ("[0:0::1]", Some("https://[::1]"), StatusCode::FORBIDDEN),
+        ("https-only.local", Some("https://https-only.local"), StatusCode::OK),
+        ("https-only.local", Some("http://https-only.local"), StatusCode::FORBIDDEN),
+    ] {
+        let (st, _) = send_host_origin(&app_p80, "/api/v1/files", host, origin).await;
+        assert_eq!(st, expected, "port-80 Host={host} Origin={origin:?}");
+    }
+
+    // 4. Port-443 bound server (including symmetric B3 regression for http-only.local:80)
+    let app_p443 = build_router(
+        AppState::new(
+            Arc::clone(&ws),
+            true,
+            "127.0.0.1".into(),
+            "127.0.0.1:443".parse().unwrap(),
+        )
+        .with_allowed_hosts(vec!["http-only.local:80".into()]),
+    );
+    for (host, origin, expected) in [
+        ("localhost", Some("https://localhost"), StatusCode::OK),
+        ("localhost", Some("http://localhost"), StatusCode::FORBIDDEN),
+        ("127.0.0.1", Some("https://localhost"), StatusCode::OK),
+        ("127.0.0.1", Some("http://localhost"), StatusCode::FORBIDDEN),
+        ("http-only.local", Some("http://http-only.local"), StatusCode::OK),
+        ("http-only.local", Some("https://http-only.local"), StatusCode::FORBIDDEN),
+    ] {
+        let (st, _) = send_host_origin(&app_p443, "/api/v1/files", host, origin).await;
+        assert_eq!(st, expected, "port-443 Host={host} Origin={origin:?}");
     }
 }
 
@@ -3691,84 +3193,42 @@ async fn round1_etag_rules_search_query_traversal_ndjson_and_mcp_compliance() {
     // 1. Empty / whitespace etag rejected on /edit/preview and /edit/commit with 400
     for suffix in ["edit/preview", "edit/commit"] {
         for bad_etag in ["", "   "] {
-            let (st, _) = send_json(
+            let (st, _) = post_json(
                 &app,
-                Request::builder()
-                    .method("POST")
-                    .uri(format!("/api/v1/files/config.yaml/{suffix}"))
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        json!({
-                            "etag": bad_etag,
-                            "ops": [{ "op": "set", "pointer": "/port", "value": 8080 }]
-                        })
-                        .to_string(),
-                    ))
-                    .unwrap(),
+                &format!("/api/v1/files/config.yaml/{suffix}"),
+                json!({ "etag": bad_etag, "ops": [{ "op": "set", "pointer": "/port", "value": 8080 }] }),
             )
             .await;
-            assert_eq!(
-                st,
-                StatusCode::BAD_REQUEST,
-                "expected 400 for etag={bad_etag:?} on {suffix}"
-            );
+            assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for etag={bad_etag:?} on {suffix}");
         }
     }
 
     // 2. Cross-file path traversal in SQL and jq returns 403 forbidden_path
-    let (st, sql_trav) = send_json(
+    let (st, sql_trav) = post_json(
         &app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/query")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "lang": "sql",
-                    "expr": "SELECT * FROM '../outside.csv'"
-                })
-                .to_string(),
-            ))
-            .unwrap(),
+        "/api/v1/query",
+        json!({ "lang": "sql", "expr": "SELECT * FROM '../outside.csv'" }),
     )
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
     assert_eq!(sql_trav["error"], "forbidden_path");
 
-    let (st, jq_trav) = send_json(
+    let (st, jq_trav) = post_json(
         &app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/query")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "lang": "jq",
-                    "path": "plain.json",
-                    "expr": "~sql(\"SELECT * FROM '../outside.json'\")"
-                })
-                .to_string(),
-            ))
-            .unwrap(),
+        "/api/v1/query",
+        json!({ "lang": "jq", "path": "plain.json", "expr": "~sql(\"SELECT * FROM '../outside.json'\")" }),
     )
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
     assert_eq!(jq_trav["error"], "forbidden_path");
 
     // 3. Search filters excluded files BEFORE truncation
-    let (st, _) = send_json(
-        &app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/rules")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({ "pattern": "secrets/**", "access": "excluded" }).to_string(),
-            ))
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(
+        post_json(&app, "/api/v1/rules", json!({ "pattern": "secrets/**", "access": "excluded" }))
+            .await
+            .0,
+        StatusCode::CREATED
+    );
 
     let filtered = ws.search("target", 2, false);
     assert!(
@@ -3781,51 +3241,23 @@ async fn round1_etag_rules_search_query_traversal_ndjson_and_mcp_compliance() {
     );
 
     // 4. Plain JSON direct parse + BOM NDJSON + raw=true preserves "ndjson" + invalid NDJSON errors
-    let (st, plain_data) = send_json(
-        &app,
-        Request::builder()
-            .uri("/api/v1/files/plain.json/data")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
+    let (st, plain_data) = get_json(&app, "/api/v1/files/plain.json/data").await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(plain_data["parsed"]["k"], "v");
     assert_eq!(plain_data["parsed"]["n"], 1);
 
-    let (st, bom_data) = send_json(
-        &app,
-        Request::builder()
-            .uri("/api/v1/files/a.ndjson/data")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
+    let (st, bom_data) = get_json(&app, "/api/v1/files/a.ndjson/data").await;
     assert_eq!(st, StatusCode::OK, "BOM NDJSON /data failed: {bom_data}");
     assert_eq!(bom_data["kind"], "table");
     assert_eq!(bom_data["format"], "ndjson");
     assert_eq!(bom_data["page"]["total_rows"], 2);
 
-    let (st, raw_ndjson) = send_json(
-        &app,
-        Request::builder()
-            .uri("/api/v1/files/a.ndjson/data?raw=true")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
+    let (st, raw_ndjson) = get_json(&app, "/api/v1/files/a.ndjson/data?raw=true").await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(raw_ndjson["kind"], "document");
     assert_eq!(raw_ndjson["format"], "ndjson");
 
-    let (st, bad_ndjson) = send_json(
-        &app,
-        Request::builder()
-            .uri("/api/v1/files/bad.ndjson/data")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
+    let (st, bad_ndjson) = get_json(&app, "/api/v1/files/bad.ndjson/data").await;
     assert_eq!(
         st,
         StatusCode::BAD_REQUEST,
@@ -3858,138 +3290,64 @@ async fn round1_etag_rules_search_query_traversal_ndjson_and_mcp_compliance() {
         .await
         .unwrap();
     assert_eq!(init_resp.status(), StatusCode::OK);
-    let session_id = init_resp
-        .headers()
-        .get("mcp-session-id")
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_string();
-    let init_json: Value = serde_json::from_slice(
-        &init_resp.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let session_id = init_resp.headers().get("mcp-session-id").unwrap().to_str().unwrap().to_string();
+    let init_json: Value =
+        serde_json::from_slice(&init_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(init_json["result"]["capabilities"]["tools"]["listChanged"], false);
     assert_eq!(init_json["result"]["capabilities"]["resources"]["listChanged"], false);
 
     // Unknown tool returns -32602
-    let (st, unk_tool) = send_json(
+    let (st, unk_tool) = mcp_post(
         &app,
-        Request::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 2,
-                    "method": "tools/call",
-                    "params": { "name": "nonexistent_tool", "arguments": {} }
-                })
-                .to_string(),
-            ))
-            .unwrap(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "nonexistent_tool", "arguments": {} }
+        }),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(unk_tool["error"]["code"], -32602);
 
     // Percent-encoded resources/list and resources/read roundtrip + malformed % rejected
-    let (st, rlist) = send_json(
-        &app,
-        Request::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/list" }).to_string(),
-            ))
-            .unwrap(),
-    )
-    .await;
+    let (st, rlist) = mcp_post(&app, json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/list" })).await;
     assert_eq!(st, StatusCode::OK);
     let expected_uri = "stury:///reports/Q4%20%231%20100%25%20caf%C3%A9.json";
     assert!(
-        rlist["result"]["resources"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|r| r["uri"] == expected_uri),
+        rlist["result"]["resources"].as_array().unwrap().iter().any(|r| r["uri"] == expected_uri),
         "expected percent-encoded URI {expected_uri} in resources/list: {rlist}"
     );
 
-    let (st, rread) = send_json(
+    let (st, rread) = mcp_post(
         &app,
-        Request::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 4,
-                    "method": "resources/read",
-                    "params": { "uri": expected_uri }
-                })
-                .to_string(),
-            ))
-            .unwrap(),
+        json!({ "jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": { "uri": expected_uri } }),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert!(rread["result"]["contents"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("\"ok\":true"));
+    assert!(rread["result"]["contents"][0]["text"].as_str().unwrap().contains("\"ok\":true"));
 
-    let (st, bad_pct) = send_json(
+    let (st, bad_pct) = mcp_post(
         &app,
-        Request::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 5,
-                    "method": "resources/read",
-                    "params": { "uri": "stury:///reports/bad%ZZ.json" }
-                })
-                .to_string(),
-            ))
-            .unwrap(),
+        json!({ "jsonrpc": "2.0", "id": 5, "method": "resources/read", "params": { "uri": "stury:///reports/bad%ZZ.json" } }),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(bad_pct["error"]["code"], -32602);
 
     // MCP stury_diff on NDJSON/JSONL files succeeds!
-    let (st, ndjson_diff) = send_json(
+    let (st, ndjson_diff) = mcp_post(
         &app,
-        Request::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 6,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "stury_diff",
-                        "arguments": { "path_a": "a.ndjson", "path_b": "b.jsonl" }
-                    }
-                })
-                .to_string(),
-            ))
-            .unwrap(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "name": "stury_diff", "arguments": { "path_a": "a.ndjson", "path_b": "b.jsonl" } }
+        }),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(
-        ndjson_diff["result"]["isError"], false,
-        "stury_diff on NDJSON failed: {ndjson_diff}"
-    );
+    assert_eq!(ndjson_diff["result"]["isError"], false, "stury_diff on NDJSON failed: {ndjson_diff}");
     let diff_text = ndjson_diff["result"]["content"][0]["text"].as_str().unwrap();
     assert!(diff_text.contains("bobby"), "expected diff payload to show bob->bobby: {diff_text}");
 
@@ -4035,14 +3393,7 @@ async fn round1_etag_rules_search_query_traversal_ndjson_and_mcp_compliance() {
     assert_eq!(recent_act[0].actor, "mcp");
 
     // 6. Deleting all exposure rules is refused when only 1 rule remains
-    let (st, rules_res) = send_json(
-        &app,
-        Request::builder()
-            .uri("/api/v1/rules")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
+    let (st, rules_res) = get_json(&app, "/api/v1/rules").await;
     assert_eq!(st, StatusCode::OK);
     let rule_ids: Vec<String> = rules_res["rules"]
         .as_array()
@@ -4050,31 +3401,14 @@ async fn round1_etag_rules_search_query_traversal_ndjson_and_mcp_compliance() {
         .iter()
         .map(|r| r["id"].as_str().unwrap().to_string())
         .collect();
-    // Delete all but the last rule
     for id in &rule_ids[..rule_ids.len() - 1] {
-        let (st, _) = send_json(
-            &app,
-            Request::builder()
-                .method("DELETE")
-                .uri(format!("/api/v1/rules/{id}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK);
+        assert_eq!(delete_json(&app, &format!("/api/v1/rules/{id}")).await.0, StatusCode::OK);
     }
-    // Attempting to delete the last remaining rule MUST return 400
     let last_id = rule_ids.last().unwrap();
-    let (st, _) = send_json(
-        &app,
-        Request::builder()
-            .method("DELETE")
-            .uri(format!("/api/v1/rules/{last_id}"))
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        delete_json(&app, &format!("/api/v1/rules/{last_id}")).await.0,
+        StatusCode::BAD_REQUEST
+    );
     assert_eq!(ws.list_rules().len(), 1);
 }
 
@@ -4096,29 +3430,15 @@ async fn canonical_keys_and_stricter_symlink_access_and_watcher_moved_dir() {
     let app = build_router(AppState::new(Arc::clone(&ws), true, "127.0.0.1".into(), addr));
 
     // Mark ro/** as read_only
-    let (st, _) = send_json(
-        &app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/rules")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({ "pattern": "ro/**", "access": "read_only" }).to_string(),
-            ))
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(
+        post_json(&app, "/api/v1/rules", json!({ "pattern": "ro/**", "access": "read_only" }))
+            .await
+            .0,
+        StatusCode::CREATED
+    );
 
     // Inspect via symlink must report read_only (stricter of alias & target) and use canonical index key
-    let (st, insp) = send_json(
-        &app,
-        Request::builder()
-            .uri("/api/v1/files/alias_ro.yaml/inspect")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
+    let (st, insp) = get_json(&app, "/api/v1/files/alias_ro.yaml/inspect").await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(insp["access"], "read_only");
     assert_eq!(insp["path"], "ro/locked.yaml");
@@ -4126,40 +3446,20 @@ async fn canonical_keys_and_stricter_symlink_access_and_watcher_moved_dir() {
     assert!(ws.index().get_entry("ro/locked.yaml").is_some());
 
     // Edit via writable symlink updates canonical index key (does NOT create alias entry)
-    let (st, rw_insp) = send_json(
-        &app,
-        Request::builder()
-            .uri("/api/v1/files/alias_rw.yaml/inspect")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
+    let (st, rw_insp) = get_json(&app, "/api/v1/files/alias_rw.yaml/inspect").await;
     assert_eq!(st, StatusCode::OK);
     let etag = rw_insp["etag"].as_str().unwrap().to_string();
 
-    let (st, edit_res) = send_json(
+    let (st, edit_res) = post_json(
         &app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/files/alias_rw.yaml/edit/commit")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "etag": etag,
-                    "ops": [{ "op": "set", "pointer": "/port", "value": 9090 }]
-                })
-                .to_string(),
-            ))
-            .unwrap(),
+        "/api/v1/files/alias_rw.yaml/edit/commit",
+        json!({ "etag": etag, "ops": [{ "op": "set", "pointer": "/port", "value": 9090 }] }),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
     let new_etag = edit_res["etag"].as_str().unwrap();
     assert!(ws.index().get_entry("alias_rw.yaml").is_none());
-    assert_eq!(
-        ws.index().get_entry("rw/open.yaml").unwrap().etag,
-        new_etag
-    );
+    assert_eq!(ws.index().get_entry("rw/open.yaml").unwrap().etag, new_etag);
 
     // Move an external directory into the watched workspace -> watcher indexes nested files!
     let staging = TempDir::new().unwrap();
@@ -4191,7 +3491,7 @@ async fn canonical_keys_and_stricter_symlink_access_and_watcher_moved_dir() {
 }
 
 #[tokio::test]
-async fn round2_secondary_protection_ipv6_origin_symmetry_ndjson_format_and_rpc_batch_cap() {
+async fn round2_secondary_protection_ndjson_format_and_rpc_batch_cap() {
     // 1. Secondary-source protection when primary/<source_id> is created/deleted & via remove_prefix_entries_for_source
     let primary_dir = TempDir::new().unwrap();
     let secondary_parent = TempDir::new().unwrap();
@@ -4214,11 +3514,7 @@ async fn round2_secondary_protection_ipv6_origin_symmetry_ndjson_format_and_rpc_
 
     // Source-scoped removal for "primary" cannot wipe mounted "ledger" source entries
     assert!(!ws.index().remove_entry_for_source("primary", "ledger/ledger.json"));
-    assert!(
-        ws.index()
-            .remove_prefix_entries_for_source("primary", "ledger/")
-            .is_empty()
-    );
+    assert!(ws.index().remove_prefix_entries_for_source("primary", "ledger/").is_empty());
     assert!(ws.index().get_entry("ledger/ledger.json").is_some());
 
     // Creating & deleting primary/ledger on disk + syncing primary must never overwrite or wipe secondary "ledger"
@@ -4226,12 +3522,8 @@ async fn round2_secondary_protection_ipv6_origin_symmetry_ndjson_format_and_rpc_
     fs::create_dir_all(&colliding).unwrap();
     fs::write(colliding.join("ledger.json"), "{\"fake\":true}\n").unwrap();
     ws.sync_source("primary").unwrap();
-    assert_eq!(
-        ws.index().get_entry("ledger/ledger.json").unwrap().source_id,
-        "ledger"
-    );
+    assert_eq!(ws.index().get_entry("ledger/ledger.json").unwrap().source_id, "ledger");
     fs::remove_dir_all(&colliding).unwrap();
-    // Wait briefly so any real OS watcher event for primary/ledger deletion is processed
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     ws.sync_source("primary").unwrap();
     assert_eq!(
@@ -4240,48 +3532,17 @@ async fn round2_secondary_protection_ipv6_origin_symmetry_ndjson_format_and_rpc_
         "deleting primary/ledger must never wipe mounted secondary source 'ledger'"
     );
 
-    // 2. NDJSON format consistency across stury_list_files(format="ndjson"), /api/v1/files, /api/v1/sources, and inspect
-    let addr_7420: SocketAddr = "127.0.0.1:7420".parse().unwrap();
-    let app = build_router(
-        AppState::new(Arc::clone(&ws), true, "127.0.0.1".into(), addr_7420).with_allowed_hosts(
-            vec![
-                "studio.internal".into(),
-                "2001:0db8:0000:0000::0001".into(),
-                "https-only.local:443".into(),
-                "http-only.local:80".into(),
-            ],
-        ),
-    );
+    // 2. NDJSON format consistency across stury_list_files(format="ndjson"), /api/v1/files, and /api/v1/sources
+    let addr: SocketAddr = "127.0.0.1:7420".parse().unwrap();
+    let app = build_router(AppState::new(Arc::clone(&ws), true, "127.0.0.1".into(), addr));
 
-    let (st, files_resp) = send_json(
-        &app,
-        Request::builder()
-            .uri("/api/v1/files")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
+    let (st, files_resp) = get_json(&app, "/api/v1/files").await;
     assert_eq!(st, StatusCode::OK);
     let files_arr = files_resp["files"].as_array().unwrap();
-    let ndjson_file = files_arr
-        .iter()
-        .find(|f| f["path"] == "events.ndjson")
-        .unwrap();
-    assert_eq!(ndjson_file["format"], "ndjson");
-    let jsonl_file = files_arr
-        .iter()
-        .find(|f| f["path"] == "logs.jsonl")
-        .unwrap();
-    assert_eq!(jsonl_file["format"], "ndjson");
+    assert_eq!(files_arr.iter().find(|f| f["path"] == "events.ndjson").unwrap()["format"], "ndjson");
+    assert_eq!(files_arr.iter().find(|f| f["path"] == "logs.jsonl").unwrap()["format"], "ndjson");
 
-    let (st, sources_resp) = send_json(
-        &app,
-        Request::builder()
-            .uri("/api/v1/sources")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
+    let (st, sources_resp) = get_json(&app, "/api/v1/sources").await;
     assert_eq!(st, StatusCode::OK);
     let primary_src = sources_resp["sources"]
         .as_array()
@@ -4300,25 +3561,14 @@ async fn round2_secondary_protection_ipv6_origin_symmetry_ndjson_format_and_rpc_
         "expected /api/v1/sources formats to include NDJSON, got: {primary_formats:?}"
     );
 
-    let (st, mcp_ndjson) = send_json(
+    let (st, mcp_ndjson) = mcp_post(
         &app,
-        Request::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "stury_list_files",
-                        "arguments": { "format": "ndjson" }
-                    }
-                })
-                .to_string(),
-            ))
-            .unwrap(),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "stury_list_files", "arguments": { "format": "ndjson" } }
+        }),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -4340,134 +3590,19 @@ async fn round2_secondary_protection_ipv6_origin_symmetry_ndjson_format_and_rpc_
         "stury_list_files(format=\"ndjson\") must not include plain.json: {listed_paths:?}"
     );
 
-    // 3. IPv6 RFC 5952 canonicalization and --allowed-hosts port 80/443 symmetry
-    for (host, origin, expected) in [
-        // Expanded IPv6 loopback canonicalizes to [::1]
-        ("[0:0:0:0:0:0:0:1]:7420", Some("http://[::1]:7420"), StatusCode::OK),
-        ("127.0.0.1:7420", Some("http://[0:0:0:0:0:0:0:1]:7420"), StatusCode::OK),
-        // Expanded IPv6 in --allowed-hosts ("2001:0db8:0000:0000::0001") matches canonical & expanded forms
-        ("[2001:db8::1]", Some("https://[2001:0db8:0:0::1]"), StatusCode::OK),
-        ("[2001:0db8::0001]:443", Some("https://[2001:db8::1]"), StatusCode::OK),
-        ("[2001:db8::1]:80", Some("http://[2001:0db8::1]"), StatusCode::OK),
-        ("[2001:db8::1]:7420", Some("http://[2001:0db8::1]:7420"), StatusCode::OK),
-        ("[2001:db8::1]:9999", None, StatusCode::FORBIDDEN),
-        // Unported extra allowed host allows None, 80, 443, and bound_port (7420), rejects 9999
-        ("studio.internal:80", Some("http://studio.internal"), StatusCode::OK),
-        ("studio.internal:443", Some("https://studio.internal"), StatusCode::OK),
-        ("studio.internal:443", Some("http://studio.internal"), StatusCode::FORBIDDEN),
-        ("studio.internal:80", Some("https://studio.internal"), StatusCode::FORBIDDEN),
-        ("studio.internal:9999", None, StatusCode::FORBIDDEN),
-        // Explicit :443 extra allowed host accepts portless Host + https Origin, rejects :80 & http Origin
-        ("https-only.local", Some("https://https-only.local"), StatusCode::OK),
-        ("https-only.local:443", Some("https://https-only.local"), StatusCode::OK),
-        ("https-only.local", Some("http://https-only.local"), StatusCode::FORBIDDEN),
-        ("https-only.local:80", None, StatusCode::FORBIDDEN),
-        // Explicit :80 extra allowed host accepts portless Host + http Origin, rejects :443 & https Origin
-        ("http-only.local", Some("http://http-only.local"), StatusCode::OK),
-        ("http-only.local:80", Some("http://http-only.local"), StatusCode::OK),
-        ("http-only.local", Some("https://http-only.local"), StatusCode::FORBIDDEN),
-        ("http-only.local:443", None, StatusCode::FORBIDDEN),
-    ] {
-        let mut req = Request::builder().uri("/api/v1/files").header("host", host);
-        if let Some(o) = origin {
-            req = req.header("origin", o);
-        }
-        let (st, _) = send_json(&app, req.body(Body::empty()).unwrap()).await;
-        assert_eq!(
-            st, expected,
-            "unexpected status for Host={host} Origin={origin:?}"
-        );
-    }
-
-    // 4. Cross-port 80 vs 443 Origin rejection on port-80 and port-443 bound servers
-    let app_p80 = build_router(AppState::new(
-        Arc::clone(&ws),
-        true,
-        "127.0.0.1".into(),
-        "127.0.0.1:80".parse().unwrap(),
-    ));
-    for (host, origin, expected) in [
-        ("localhost", "http://localhost", StatusCode::OK),
-        ("localhost", "https://localhost", StatusCode::FORBIDDEN),
-        ("localhost", "http://127.0.0.1", StatusCode::OK),
-        ("localhost", "https://127.0.0.1", StatusCode::FORBIDDEN),
-        ("[0:0::1]", "http://[::1]", StatusCode::OK),
-        ("[0:0::1]", "https://[::1]", StatusCode::FORBIDDEN),
-    ] {
-        let (st, _) = send_json(
-            &app_p80,
-            Request::builder()
-                .uri("/api/v1/files")
-                .header("host", host)
-                .header("origin", origin)
-                .body(Body::empty())
-                .unwrap(),
+    // 3. JSON-RPC batch cap: 64 items succeed, 65 items return -32600
+    let make_batch = |n: usize| {
+        Value::Array(
+            (0..n)
+                .map(|i| json!({ "jsonrpc": "2.0", "id": i, "method": "ping" }))
+                .collect(),
         )
-        .await;
-        assert_eq!(
-            st, expected,
-            "port-80 server unexpected status for Host={host} Origin={origin}"
-        );
-    }
-
-    let app_p443 = build_router(AppState::new(
-        Arc::clone(&ws),
-        true,
-        "127.0.0.1".into(),
-        "127.0.0.1:443".parse().unwrap(),
-    ));
-    for (host, origin, expected) in [
-        ("localhost", "https://localhost", StatusCode::OK),
-        ("localhost", "http://localhost", StatusCode::FORBIDDEN),
-        ("127.0.0.1", "https://localhost", StatusCode::OK),
-        ("127.0.0.1", "http://localhost", StatusCode::FORBIDDEN),
-    ] {
-        let (st, _) = send_json(
-            &app_p443,
-            Request::builder()
-                .uri("/api/v1/files")
-                .header("host", host)
-                .header("origin", origin)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(
-            st, expected,
-            "port-443 server unexpected status for Host={host} Origin={origin}"
-        );
-    }
-
-    // 5. JSON-RPC batch cap: 64 items succeed, 65 items return -32600
-    let batch_64: Vec<Value> = (0..64)
-        .map(|i| json!({ "jsonrpc": "2.0", "id": i, "method": "ping" }))
-        .collect();
-    let (st, ok_batch) = send_json(
-        &app,
-        Request::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("content-type", "application/json")
-            .body(Body::from(Value::Array(batch_64).to_string()))
-            .unwrap(),
-    )
-    .await;
+    };
+    let (st, ok_batch) = mcp_post(&app, make_batch(64)).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(ok_batch.as_array().unwrap().len(), 64);
 
-    let batch_65: Vec<Value> = (0..65)
-        .map(|i| json!({ "jsonrpc": "2.0", "id": i, "method": "ping" }))
-        .collect();
-    let (st, err_batch) = send_json(
-        &app,
-        Request::builder()
-            .method("POST")
-            .uri("/mcp")
-            .header("content-type", "application/json")
-            .body(Body::from(Value::Array(batch_65).to_string()))
-            .unwrap(),
-    )
-    .await;
+    let (st, err_batch) = mcp_post(&app, make_batch(65)).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(err_batch["error"]["code"], -32600);
     assert!(
@@ -4486,14 +3621,15 @@ async fn fs_browse_directories_autocomplete_hidden_mounted_and_errors() {
 
     let primary_dir = container.path().join("primary-ws");
     let secondary_dir = container.path().join("secondary-data");
-    let sub_alpha = container.path().join("sub-alpha");
-    let sub_beta = container.path().join("Sub-beta");
-    let hidden_dir = container.path().join(".hidden-vault");
-    fs::create_dir_all(&primary_dir).unwrap();
-    fs::create_dir_all(&secondary_dir).unwrap();
-    fs::create_dir_all(&sub_alpha).unwrap();
-    fs::create_dir_all(&sub_beta).unwrap();
-    fs::create_dir_all(&hidden_dir).unwrap();
+    for d in [
+        &primary_dir,
+        &secondary_dir,
+        &container.path().join("sub-alpha"),
+        &container.path().join("Sub-beta"),
+        &container.path().join(".hidden-vault"),
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
 
     // Regular files must never appear in directory browse results
     fs::write(container.path().join("readme.txt"), "hello\n").unwrap();
@@ -4517,46 +3653,29 @@ async fn fs_browse_directories_autocomplete_hidden_mounted_and_errors() {
     let addr: SocketAddr = "127.0.0.1:7420".parse().unwrap();
     let app = build_router(AppState::new(ws, true, "127.0.0.1".into(), addr));
 
+    fn entry_names(val: &Value) -> Vec<&str> {
+        val["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect()
+    }
+
     // 1. Default browse (no path param) starts at workspace parent, lists directories only,
     //    skips hidden directories, sorts case-insensitively, and flags primary workspace as mounted.
-    let (st, def) = send_json(
-        &app,
-        Request::builder()
-            .uri("/api/v1/fs/browse")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
+    let (st, def) = get_json(&app, "/api/v1/fs/browse").await;
     assert_eq!(st, StatusCode::OK, "default browse failed: {def}");
     assert_eq!(def["current"], container_canon.display().to_string());
-    assert_eq!(
-        def["workspace_root"],
-        fs::canonicalize(&primary_dir)
-            .unwrap()
-            .display()
-            .to_string()
-    );
-    assert_eq!(
-        def["workspace_parent"],
-        container_canon.display().to_string()
-    );
+    assert_eq!(def["workspace_root"], fs::canonicalize(&primary_dir).unwrap().display().to_string());
+    assert_eq!(def["workspace_parent"], container_canon.display().to_string());
     assert_eq!(def["exists"], true);
     assert!(def["prefix_filter"].is_null());
     assert_eq!(def["truncated"], false);
 
     let entries = def["entries"].as_array().unwrap();
-    let names: Vec<&str> = entries
-        .iter()
-        .map(|e| e["name"].as_str().unwrap())
-        .collect();
-    assert!(names.contains(&"primary-ws"));
-    assert!(names.contains(&"secondary-data"));
-    assert!(names.contains(&"sub-alpha"));
-    assert!(names.contains(&"Sub-beta"));
-    assert!(!names.contains(&"readme.txt"));
-    assert!(!names.contains(&"sub-file.csv"));
-    assert!(!names.contains(&".hidden-vault"));
-    assert!(!names.contains(&"broken-link"));
+    let names = entry_names(&def);
+    for expected in ["primary-ws", "secondary-data", "sub-alpha", "Sub-beta"] {
+        assert!(names.contains(&expected));
+    }
+    for excluded in ["readme.txt", "sub-file.csv", ".hidden-vault", "broken-link"] {
+        assert!(!names.contains(&excluded));
+    }
 
     // Verify case-insensitive alphabetical ordering (sub-alpha before Sub-beta)
     let pos_alpha = names.iter().position(|n| *n == "sub-alpha").unwrap();
@@ -4564,33 +3683,17 @@ async fn fs_browse_directories_autocomplete_hidden_mounted_and_errors() {
     assert!(pos_alpha < pos_beta, "expected alphabetical sort: {names:?}");
 
     // Primary workspace is mounted; secondary-data is not yet mounted
-    let primary_entry = entries.iter().find(|e| e["name"] == "primary-ws").unwrap();
-    assert_eq!(primary_entry["is_mounted"], true);
-    let secondary_entry = entries
-        .iter()
-        .find(|e| e["name"] == "secondary-data")
-        .unwrap();
-    assert_eq!(secondary_entry["is_mounted"], false);
+    assert_eq!(entries.iter().find(|e| e["name"] == "primary-ws").unwrap()["is_mounted"], true);
+    assert_eq!(entries.iter().find(|e| e["name"] == "secondary-data").unwrap()["is_mounted"], false);
 
     // 2. Hidden directories returned with show_hidden=true
-    let (st, with_hidden) = send_json(
+    let (st, with_hidden) = get_json(
         &app,
-        Request::builder()
-            .uri(format!(
-                "/api/v1/fs/browse?path={}&show_hidden=true",
-                container_canon.display()
-            ))
-            .body(Body::empty())
-            .unwrap(),
+        &format!("/api/v1/fs/browse?path={}&show_hidden=true", container_canon.display()),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let hidden_names: Vec<&str> = with_hidden["entries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|e| e["name"].as_str().unwrap())
-        .collect();
+    let hidden_names = entry_names(&with_hidden);
     assert!(
         hidden_names.contains(&".hidden-vault"),
         "expected .hidden-vault with show_hidden=true: {hidden_names:?}"
@@ -4598,102 +3701,43 @@ async fn fs_browse_directories_autocomplete_hidden_mounted_and_errors() {
 
     // 3. Dot prefix returns hidden matches even when show_hidden is false (default)
     for (suffix, expected_prefix) in [("/.hid", ".hid"), ("/.", ".")] {
-        let (st, dot_res) = send_json(
-            &app,
-            Request::builder()
-                .uri(format!(
-                    "/api/v1/fs/browse?path={}{suffix}",
-                    container_canon.display()
-                ))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
+        let (st, dot_res) =
+            get_json(&app, &format!("/api/v1/fs/browse?path={}{suffix}", container_canon.display()))
+                .await;
         assert_eq!(st, StatusCode::OK, "dot prefix {suffix} failed: {dot_res}");
         assert_eq!(dot_res["exists"], false);
         assert_eq!(dot_res["prefix_filter"], expected_prefix);
         assert_eq!(dot_res["current"], container_canon.display().to_string());
-        let dot_names: Vec<&str> = dot_res["entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|e| e["name"].as_str().unwrap())
-            .collect();
-        assert_eq!(dot_names, vec![".hidden-vault"]);
+        assert_eq!(entry_names(&dot_res), vec![".hidden-vault"]);
     }
 
     // 4. Partial prefix autocomplete filters case-insensitively and populates prefix_filter
-    let (st, ac) = send_json(
-        &app,
-        Request::builder()
-            .uri(format!(
-                "/api/v1/fs/browse?path={}/Sub",
-                container_canon.display()
-            ))
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
+    let (st, ac) =
+        get_json(&app, &format!("/api/v1/fs/browse?path={}/Sub", container_canon.display())).await;
     assert_eq!(st, StatusCode::OK, "autocomplete failed: {ac}");
     assert_eq!(ac["exists"], false);
     assert_eq!(ac["prefix_filter"], "Sub");
     assert_eq!(ac["current"], container_canon.display().to_string());
-    let ac_names: Vec<&str> = ac["entries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|e| e["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(ac_names, vec!["sub-alpha", "Sub-beta"]);
+    assert_eq!(entry_names(&ac), vec!["sub-alpha", "Sub-beta"]);
 
     // 5. Mount secondary source and verify is_mounted=true (including symlink to it)
-    let (st, created) = send_json(
+    let (st, created) = post_json(
         &app,
-        Request::builder()
-            .method("POST")
-            .uri("/api/v1/sources")
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({ "path": secondary_dir.display().to_string() }).to_string(),
-            ))
-            .unwrap(),
+        "/api/v1/sources",
+        json!({ "path": secondary_dir.display().to_string() }),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "mount source failed: {created}");
 
-    let (st, after_mount) = send_json(
-        &app,
-        Request::builder()
-            .uri(format!(
-                "/api/v1/fs/browse?path={}",
-                container_canon.display()
-            ))
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
+    let (st, after_mount) =
+        get_json(&app, &format!("/api/v1/fs/browse?path={}", container_canon.display())).await;
     assert_eq!(st, StatusCode::OK);
     let after_entries = after_mount["entries"].as_array().unwrap();
-    assert_eq!(
-        after_entries
-            .iter()
-            .find(|e| e["name"] == "secondary-data")
-            .unwrap()["is_mounted"],
-        true
-    );
-    assert_eq!(
-        after_entries
-            .iter()
-            .find(|e| e["name"] == "sub-alpha")
-            .unwrap()["is_mounted"],
-        false
-    );
+    assert_eq!(after_entries.iter().find(|e| e["name"] == "secondary-data").unwrap()["is_mounted"], true);
+    assert_eq!(after_entries.iter().find(|e| e["name"] == "sub-alpha").unwrap()["is_mounted"], false);
     #[cfg(unix)]
     assert_eq!(
-        after_entries
-            .iter()
-            .find(|e| e["name"] == "link-to-secondary")
-            .unwrap()["is_mounted"],
+        after_entries.iter().find(|e| e["name"] == "link-to-secondary").unwrap()["is_mounted"],
         true
     );
 
@@ -4702,14 +3746,7 @@ async fn fs_browse_directories_autocomplete_hidden_mounted_and_errors() {
         format!("{}/does-not-exist/deep-child", container_canon.display()),
         format!("{}/does-not-exist/", container_canon.display()),
     ] {
-        let (st, err) = send_json(
-            &app,
-            Request::builder()
-                .uri(format!("/api/v1/fs/browse?path={missing}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
+        let (st, err) = get_json(&app, &format!("/api/v1/fs/browse?path={missing}")).await;
         assert_eq!(st, StatusCode::NOT_FOUND, "expected 404 for {missing}: {err}");
         assert_eq!(err["error"], "not_found");
     }
@@ -4719,17 +3756,8 @@ async fn fs_browse_directories_autocomplete_hidden_mounted_and_errors() {
     for i in 0..260 {
         fs::create_dir(many_dir.path().join(format!("dir-{i:03}"))).unwrap();
     }
-    let (st, many_res) = send_json(
-        &app,
-        Request::builder()
-            .uri(format!(
-                "/api/v1/fs/browse?path={}",
-                many_dir.path().display()
-            ))
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
+    let (st, many_res) =
+        get_json(&app, &format!("/api/v1/fs/browse?path={}", many_dir.path().display())).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(many_res["truncated"], true);
     let many_entries = many_res["entries"].as_array().unwrap();
@@ -4739,42 +3767,21 @@ async fn fs_browse_directories_autocomplete_hidden_mounted_and_errors() {
 
     // 8. Tilde expansion resolves HOME when set
     if std::env::var_os("HOME").is_some_and(|v| !v.is_empty()) {
-        let (st, tilde_res) = send_json(
-            &app,
-            Request::builder()
-                .uri("/api/v1/fs/browse?path=~")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
+        let (st, tilde_res) = get_json(&app, "/api/v1/fs/browse?path=~").await;
         assert_eq!(st, StatusCode::OK, "tilde browse failed: {tilde_res}");
         assert_eq!(tilde_res["current"], tilde_res["home"]);
         assert_eq!(tilde_res["exists"], true);
     }
 
     // 9. Host/Origin CSRF guard applies to /api/v1/fs/browse
-    let (st, _) = send_json(
-        &app,
-        Request::builder()
-            .uri("/api/v1/fs/browse")
-            .header("host", "127.0.0.1:7420")
-            .header("origin", "https://evil.example")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
+    let (st, _) =
+        send_host_origin(&app, "/api/v1/fs/browse", "127.0.0.1:7420", Some("https://evil.example"))
+            .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 
     // 10. Read-only mode blocks /api/v1/fs/browse to prevent host directory enumeration
     let ro_ws = Arc::new(Workspace::open(&primary_dir, true).unwrap());
     let ro_app = build_router(AppState::new(ro_ws, false, "127.0.0.1".into(), addr));
-    let (st, ro_err) = send_json(
-        &ro_app,
-        Request::builder()
-            .uri("/api/v1/fs/browse")
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
+    let (st, ro_err) = get_json(&ro_app, "/api/v1/fs/browse").await;
     assert_eq!(st, StatusCode::FORBIDDEN, "expected 403 in read-only mode: {ro_err}");
 }

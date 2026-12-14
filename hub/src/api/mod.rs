@@ -45,7 +45,7 @@ pub struct AppState {
     pub no_ui: bool,
     pub mutation_gate: Arc<dyn MutationGate>,
     allowed_hosts: Arc<Vec<String>>,
-    extra_allowed_hosts: Arc<Vec<String>>,
+    extra_allowed_hosts: Arc<Vec<(String, Option<u16>)>>,
     allow_any_host: bool,
     bound_port: u16,
     mcp_sessions: Arc<RwLock<VecDeque<(String, String)>>>,
@@ -106,11 +106,12 @@ impl AppState {
     }
 
     pub fn with_allowed_hosts(mut self, extra: Vec<String>) -> Self {
-        let normalized: Vec<String> = extra
-            .into_iter()
-            .filter_map(|h| normalize_allowed_host_entry(&h))
-            .collect();
-        self.extra_allowed_hosts = Arc::new(normalized);
+        self.extra_allowed_hosts = Arc::new(
+            extra
+                .into_iter()
+                .filter_map(|h| normalize_allowed_host_entry(&h))
+                .collect(),
+        );
         self
     }
 
@@ -119,28 +120,13 @@ impl AppState {
         self
     }
 
-    fn matches_unported_extra_allowed_host(&self, canon_host: &str) -> bool {
-        self.extra_allowed_hosts.iter().any(|allowed| {
-            split_host_port(allowed).is_some_and(|(ah, ap)| ah == canon_host && ap.is_none())
-        })
-    }
-
-    fn matches_extra_allowed_host(&self, host: &str, port: Option<u16>) -> bool {
-        let canon_host = canonicalize_host(host);
-        self.extra_allowed_hosts.iter().any(|allowed| {
-            let Some((ah, ap)) = split_host_port(allowed) else {
-                return false;
-            };
-            if ah != canon_host {
-                return false;
-            }
-            match ap {
-                Some(explicit_port) => {
-                    port == Some(explicit_port)
-                        || (port.is_none() && matches!(explicit_port, 80 | 443))
+    fn matches_extra_allowed_host(&self, canon_host: &str, port: Option<u16>) -> bool {
+        self.extra_allowed_hosts.iter().any(|(ah, ap)| {
+            ah == canon_host
+                && match *ap {
+                    Some(ep) => port == Some(ep) || (port.is_none() && matches!(ep, 80 | 443)),
+                    None => matches!(port, None | Some(80 | 443)) || port == Some(self.bound_port),
                 }
-                None => matches!(port, None | Some(80 | 443)) || port == Some(self.bound_port),
-            }
         })
     }
 
@@ -195,16 +181,21 @@ impl AppState {
 
         let rp_eff = match rp {
             Some(p) => p,
-            None if self.matches_unported_extra_allowed_host(&rh_canon) => default_port,
             None => {
-                if self.extra_allowed_hosts.iter().any(|allowed| {
-                    split_host_port(allowed).is_some_and(|(h, p)| {
-                        h == rh_canon && matches!(p, Some(80 | 443)) && p == Some(ap_eff)
-                    })
+                if self
+                    .extra_allowed_hosts
+                    .iter()
+                    .any(|(h, p)| h == &rh_canon && p.is_none())
+                {
+                    default_port
+                } else if self.extra_allowed_hosts.iter().any(|(h, p)| {
+                    h == &rh_canon && matches!(p, Some(80 | 443)) && *p == Some(ap_eff)
                 }) {
                     ap_eff
-                } else {
+                } else if self.allow_any_host || self.allowed_hosts.iter().any(|h| h == &rh_canon) {
                     self.bound_port
+                } else {
+                    return false;
                 }
             }
         };
@@ -228,39 +219,30 @@ impl AppState {
 
 fn canonicalize_host(host: &str) -> String {
     let norm = host.trim().to_ascii_lowercase();
-    if let Some(inner) = norm.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        if let Ok(v6) = inner.parse::<std::net::Ipv6Addr>() {
-            return format!("[{v6}]");
-        }
-        return norm;
+    let raw_ip = norm
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&norm);
+    match raw_ip.parse::<std::net::Ipv6Addr>() {
+        Ok(v6) => format!("[{v6}]"),
+        Err(_) => norm,
     }
-    if let Ok(v6) = norm.parse::<std::net::Ipv6Addr>() {
-        return format!("[{v6}]");
-    }
-    norm
 }
 
-fn normalize_allowed_host_entry(raw: &str) -> Option<String> {
+fn normalize_allowed_host_entry(raw: &str) -> Option<(String, Option<u16>)> {
     let norm = raw.trim().to_ascii_lowercase();
     if norm.is_empty() {
         return None;
     }
     if !norm.starts_with('[') && norm.parse::<std::net::Ipv6Addr>().is_ok() {
-        return Some(canonicalize_host(&norm));
+        return Some((canonicalize_host(&norm), None));
     }
-    if let Some((host, port)) = split_host_port(&norm) {
-        let canon = canonicalize_host(host);
-        return Some(match port {
-            Some(p) => format!("{canon}:{p}"),
-            None => canon,
-        });
-    }
-    Some(canonicalize_host(&norm))
+    let (host, port) = split_host_port(&norm).unwrap_or((&norm, None));
+    Some((canonicalize_host(host), port))
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    let canon = canonicalize_host(host);
-    matches!(canon.as_str(), "127.0.0.1" | "localhost" | "[::1]")
+fn is_loopback_host(canon_host: &str) -> bool {
+    matches!(canon_host, "127.0.0.1" | "localhost" | "[::1]")
 }
 
 fn is_valid_host_chars(host: &str) -> bool {
@@ -665,22 +647,19 @@ async fn sse_events(
                         break;
                     }
                     msg = rx.recv() => {
-                        let ev = match msg {
-                            Ok(HubEvent::Fs(ev)) => {
-                                let payload = serde_json::to_string(&ev)
-                                    .unwrap_or_else(|_| "{}".to_string());
-                                Event::default().event("fs").data(payload)
-                            }
-                            Ok(HubEvent::Activity(act)) => {
-                                let payload = serde_json::to_string(&act)
-                                    .unwrap_or_else(|_| "{}".to_string());
-                                Event::default().event("activity").data(payload)
-                            }
-                            Err(broadcast::error::RecvError::Lagged(_)) => {
-                                Event::default().event("resync").data("{}")
-                            }
+                        let (name, payload) = match msg {
+                            Ok(HubEvent::Fs(ev)) => (
+                                "fs",
+                                serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into()),
+                            ),
+                            Ok(HubEvent::Activity(act)) => (
+                                "activity",
+                                serde_json::to_string(&act).unwrap_or_else(|_| "{}".into()),
+                            ),
+                            Err(broadcast::error::RecvError::Lagged(_)) => ("resync", "{}".into()),
                             Err(broadcast::error::RecvError::Closed) => break,
                         };
+                        let ev = Event::default().event(name).data(payload);
                         tokio::select! {
                             biased;
                             res = shutdown_rx.changed() => {

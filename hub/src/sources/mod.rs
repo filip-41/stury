@@ -296,19 +296,35 @@ pub fn is_disallowed_mount_dir_name(dir: &Path) -> bool {
     name.starts_with('.') || IGNORED_DIRS.iter().any(|d| eq_fs_name(d, &name))
 }
 
-pub fn expand_tilde(raw: &str) -> PathBuf {
+pub fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+}
+
+pub fn expand_tilde_with_home(raw: &str, home: Option<&Path>) -> PathBuf {
     let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("~/")
-        && let Ok(home) = std::env::var("HOME")
-    {
-        return PathBuf::from(home).join(rest);
-    }
-    if trimmed == "~"
-        && let Ok(home) = std::env::var("HOME")
-    {
-        return PathBuf::from(home);
+    if let Some(h) = home {
+        if trimmed == "~" {
+            return h.to_path_buf();
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("~/")
+            .or_else(|| cfg!(windows).then(|| trimmed.strip_prefix("~\\")).flatten())
+        {
+            return if rest.is_empty() {
+                h.to_path_buf()
+            } else {
+                h.join(rest)
+            };
+        }
     }
     PathBuf::from(trimmed)
+}
+
+pub fn expand_tilde(raw: &str) -> PathBuf {
+    expand_tilde_with_home(raw, home_dir().as_deref())
 }
 
 pub fn validate_source_id(id: &str) -> Result<(), WorkspaceError> {

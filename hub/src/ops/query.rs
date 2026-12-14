@@ -42,7 +42,7 @@ pub fn exec_query(ws: &Workspace, params: QueryExecParams<'_>) -> Result<(Value,
             Some(p) => {
                 let decision = check_read_access(ws, p)?;
                 let (mut bytes, fmt, etag) = ws.read_file_with_meta(&decision.virtual_path)?;
-                if fmt == ffi::STURY_FORMAT_JSON && ffi::is_ndjson_path(&decision.virtual_path) {
+                if ffi::is_ndjson_file(&decision.virtual_path, fmt) {
                     bytes = Arc::from(ffi::ndjson_as_json_array(&bytes));
                 }
                 Some((bytes, fmt, etag))
@@ -50,26 +50,17 @@ pub fn exec_query(ws: &Workspace, params: QueryExecParams<'_>) -> Result<(Value,
             None => None,
         };
 
-    enum RefDenial {
-        AccessDenied(String),
-        ForbiddenPath(String),
-    }
-
-    let denied_ref: Mutex<Option<RefDenial>> = Mutex::new(None);
+    let denied_ref: Mutex<Option<WorkspaceError>> = Mutex::new(None);
     let resolver = |name: &str| match ws.read_file_canonical_checked(name) {
         Ok(res) => Some(res),
-        Err(WorkspaceError::AccessDenied(msg)) => {
+        Err(err @ (WorkspaceError::AccessDenied(_) | WorkspaceError::ForbiddenPath(_))) => {
             let mut slot = denied_ref.lock().unwrap_or_else(|e| e.into_inner());
-            if slot.is_none() {
-                *slot = Some(RefDenial::AccessDenied(msg));
-            }
-            None
-        }
-        Err(WorkspaceError::ForbiddenPath(p)) => {
-            let mut slot = denied_ref.lock().unwrap_or_else(|e| e.into_inner());
-            if slot.is_none() {
-                *slot = Some(RefDenial::ForbiddenPath(p));
-            }
+            slot.get_or_insert(match err {
+                WorkspaceError::AccessDenied(msg) => {
+                    WorkspaceError::AccessDenied(format!("access denied in query: {msg}"))
+                }
+                other => other,
+            });
             None
         }
         Err(_) => None,
@@ -156,12 +147,7 @@ pub fn exec_query(ws: &Workspace, params: QueryExecParams<'_>) -> Result<(Value,
         Ok(out) => out,
         Err(e) => {
             if let Some(denial) = denied_ref.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                return Err(OpError::Workspace(match denial {
-                    RefDenial::AccessDenied(msg) => {
-                        WorkspaceError::AccessDenied(format!("access denied in query: {msg}"))
-                    }
-                    RefDenial::ForbiddenPath(p) => WorkspaceError::ForbiddenPath(p),
-                }));
+                return Err(OpError::Workspace(denial));
             }
             return Err(OpError::Stury(e));
         }

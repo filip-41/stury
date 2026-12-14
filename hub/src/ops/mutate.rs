@@ -288,8 +288,7 @@ fn validate_schema_on_write(
     let (schema_bytes, resolved_sp) = resolve_rule_schema(ws, source_id, schema_path)
         .map_err(|e| OpError::BadRequest(format!("failed to load rule schema '{schema_path}': {e}")))?;
     let lang = parse_schema_lang(None, Some(&resolved_sp))?;
-    let (valid, errors) =
-        if fmt == ffi::STURY_FORMAT_JSON && ffi::is_ndjson_path(virtual_path) {
+    let (valid, errors) = if ffi::is_ndjson_file(virtual_path, fmt) {
             ffi::schema_check_ndjson_errors(&schema_bytes, lang, candidate_bytes, 50)?
         } else {
             ffi::schema_check_errors(

@@ -437,15 +437,6 @@ fn percent_encode_uri_path(path: &str) -> String {
     out
 }
 
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 /// Decodes RFC 3986 percent-encoded bytes in a resource URI path, rejecting malformed `%` sequences.
 fn percent_decode_uri_path(input: &str) -> Result<String, String> {
     let bytes = input.as_bytes();
@@ -453,16 +444,13 @@ fn percent_decode_uri_path(input: &str) -> Result<String, String> {
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
+            let (Some(&h), Some(&l)) = (bytes.get(i + 1), bytes.get(i + 2)) else {
                 return Err("invalid URI percent-encoding: truncated '%' escape".to_string());
-            }
-            let Some(hi) = hex_nibble(bytes[i + 1]) else {
+            };
+            let (Some(hi), Some(lo)) = ((h as char).to_digit(16), (l as char).to_digit(16)) else {
                 return Err("invalid URI percent-encoding: non-hex digit".to_string());
             };
-            let Some(lo) = hex_nibble(bytes[i + 2]) else {
-                return Err("invalid URI percent-encoding: non-hex digit".to_string());
-            };
-            out.push((hi << 4) | lo);
+            out.push(((hi << 4) | lo) as u8);
             i += 3;
         } else {
             out.push(bytes[i]);
