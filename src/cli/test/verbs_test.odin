@@ -1104,10 +1104,14 @@ cli_inspect_verb :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(imulti.stdout, `"format":"parquet"`), imulti.stdout)
 	testing.expect(t, strings.contains(imulti.stdout, `"format":"csv"`), imulti.stdout)
 
-	// Unsupported JSON gives clean informative error
-	ijson := invoke({"inspect", json_f}); defer run_out_destroy(&ijson)
-	testing.expect_value(t, ijson.code, 5)
-	testing.expect(t, strings.contains(ijson.stderr, "inspect supports"), ijson.stderr)
+	// Generic JSON inspect returns structural metadata
+	ijson := invoke({"inspect", "-c", json_f}); defer run_out_destroy(&ijson)
+	testing.expectf(t, ijson.code == 0, "inspect JSON failed: %s", ijson.stderr)
+	testing.expect(t, strings.contains(ijson.stdout, `"format":"json"`), ijson.stdout)
+	testing.expect(t, strings.contains(ijson.stdout, `"num_documents":1`), ijson.stdout)
+	testing.expect(t, strings.contains(ijson.stdout, `"root_kind":"array"`), ijson.stdout)
+	testing.expect(t, strings.contains(ijson.stdout, `"num_rows":2`), ijson.stdout)
+	testing.expect(t, strings.contains(ijson.stdout, `"columns":["id","city","temp"]`), ijson.stdout)
 }
 
 @(test)

@@ -715,8 +715,276 @@ inspect_dsv_json :: proc(
 	return nil
 }
 
+@(private = "file", rodata)
+INSPECT_FACT_NAMES := [tape.Fact_Kind]string{
+	.Comment          = "comment",
+	.Comment_Inline   = "comment_inline",
+	.Comment_Foot     = "comment_foot",
+	.Tag              = "tag",
+	.Tag_Number       = "tag_number",
+	.Anchor           = "anchor",
+	.Alias            = "alias",
+	.Instruction      = "instruction",
+	.Instruction_Foot = "instruction_foot",
+	.Doctype          = "doctype",
+	.Directive        = "directive",
+	.Attribute        = "attribute",
+	.Namespace        = "namespace",
+	.Style            = "style",
+	.Name             = "name",
+	.Content          = "content",
+	.Absent           = "absent",
+	.Template_Syntax  = "template_syntax",
+	.Formula          = "formula",
+	.Merge            = "merge",
+	.Hidden           = "hidden",
+}
+
+@(private = "file")
+inspect_kind_name :: proc "contextless" (k: tape.Kind) -> string {
+	#partial switch k {
+	case .Null:         return "null"
+	case .False, .True: return "boolean"
+	case .Number:       return "number"
+	case .String:       return "string"
+	case .Plain:        return "plain"
+	case .Bytes:        return "bytes"
+	case .Array:        return "array"
+	case .Object:       return "object"
+	}
+	return "unknown"
+}
+
+@(private = "file")
+inspect_doc_max_depth :: proc(doc: ^tape.Document, alloc: runtime.Allocator) -> (max_d: int, aerr: runtime.Allocator_Error) {
+	if len(doc.nodes) == 0 { return 0, nil }
+	ends := make([dynamic]u32, 0, 32, alloc)
+	defer delete(ends)
+	for i := u32(0); i < u32(len(doc.nodes)); i += 1 {
+		for len(ends) > 0 && i >= ends[len(ends) - 1] {
+			pop(&ends)
+		}
+		nd := doc.nodes[i]
+		if nd.role == .Value && (nd.kind == .Array || nd.kind == .Object) {
+			end_idx := i + nd.n if nd.n > 0 else i + 1
+			append(&ends, end_idx) or_return
+			if len(ends) > max_d { max_d = len(ends) }
+		}
+	}
+	return max_d, nil
+}
+
+@(private = "file")
+Inspect_Root_Meta :: struct {
+	has_doc:    bool,
+	root_kind:  tape.Kind,
+	has_rows:   bool,
+	num_rows:   u64,
+	keys:       [dynamic]string,
+	columns:    [dynamic]string,
+}
+
+@(private = "file")
+inspect_root_meta_destroy :: proc(m: ^Inspect_Root_Meta, alloc: runtime.Allocator) {
+	for s in m.keys { delete(s, alloc) }
+	delete(m.keys)
+	for s in m.columns { delete(s, alloc) }
+	delete(m.columns)
+}
+
+@(private = "file")
+inspect_collect_root_meta :: proc(m: ^Inspect_Root_Meta, doc: ^tape.Document, alloc: runtime.Allocator) -> runtime.Allocator_Error {
+	m.has_doc = true
+	if len(doc.nodes) == 0 {
+		m.root_kind = .Null
+		return nil
+	}
+	m.root_kind = doc.nodes[tape.ROOT].kind
+	decode_scratch := make([dynamic]u8, 0, 128, alloc)
+	defer delete(decode_scratch)
+	r := tape.Reader{doc = doc}
+	if m.root_kind == .Array {
+		cnt, _, lerr := tape.length(r, tape.ROOT, alloc)
+		if lerr != nil { return lerr }
+		m.has_rows = true
+		m.num_rows = u64(cnt)
+		if elem0, ep := tape.element(r, tape.ROOT, 0); ep == .Found && doc.nodes[elem0].kind == .Object {
+			it, _, cerr := tape.children(r, elem0, alloc)
+			if cerr != nil { return cerr }
+			defer tape.destroy_children(&it)
+			for ci := 0; ci < 128; ci += 1 {
+				k, _, np := tape.next_child(r, &it, .All)
+				if np != .Found { break }
+				ktok := doc.nodes[k] if k != tape.NO_NODE else tape.cell_key(r, it)
+				ks, st := tape.decode_text_into(doc, ktok, &decode_scratch)
+				if st == .Out_Of_Memory { return .Out_Of_Memory }
+				cloned := strings.clone(ks if st == .Ok else "", alloc) or_return
+				if _, perr := append(&m.columns, cloned); perr != nil {
+					delete(cloned, alloc)
+					return perr
+				}
+			}
+		}
+	} else if m.root_kind == .Object {
+		it, _, cerr := tape.children(r, tape.ROOT, alloc)
+		if cerr != nil { return cerr }
+		defer tape.destroy_children(&it)
+		for ki := 0; ki < 128; ki += 1 {
+			k, _, np := tape.next_child(r, &it, .All)
+			if np != .Found { break }
+			ks, st := tape.decode_text_into(doc, k, &decode_scratch)
+			if st == .Out_Of_Memory { return .Out_Of_Memory }
+			cloned := strings.clone(ks if st == .Ok else "", alloc) or_return
+			if _, perr := append(&m.keys, cloned); perr != nil {
+				delete(cloned, alloc)
+				return perr
+			}
+		}
+	}
+	return nil
+}
+
+@(private = "file")
+inspect_generic_json :: proc(
+	b: ^[dynamic]u8,
+	src: []u8,
+	entry: Format_Entry,
+	spec: Spec,
+	framing: Framing,
+	opts: tape.Options,
+	file_label: string,
+	allocator: runtime.Allocator,
+) -> tape.Error {
+	fmt_name := entry.name
+	if entry.id == .Json && framing == .Lines {
+		fmt_name = "ndjson"
+	} else if entry.id == .Json && framing == .Seq {
+		fmt_name = "json-seq"
+	}
+
+	meta := Inspect_Root_Meta{
+		keys    = make([dynamic]string, 0, 0, allocator),
+		columns = make([dynamic]string, 0, 0, allocator),
+	}
+	defer inspect_root_meta_destroy(&meta, allocator)
+
+	num_docs: u64 = 0
+	total_nodes: u64 = 0
+	max_depth := 0
+	present := tape.Facts{}
+
+	tf, is_tf := to_tape_framing(framing)
+	use_framed := (is_tf && (framing == .Lines || framing == .Seq || framing == .Concatenated)) || (entry.family == .Yaml && framing == .Single)
+	if use_framed {
+		if entry.family == .Yaml && framing == .Single {
+			tf = .Concatenated
+		}
+		dem, dem_owned, dem_err := prepare_demand(nil, true, allocator)
+		if dem_err != nil { return dem_err }
+		defer if dem_owned { tape.destroy_demand(&dem) }
+
+		recs, oerr := records_open(src, spec, tf, opts, nil, allocator)
+		if oerr != nil { return oerr }
+		defer tape.destroy_records(recs)
+
+		batch_r: [16]tape.Record
+		batch_d: [16]tape.Document
+		for {
+			n := tape.records_scan(recs, &dem, batch_r[:], batch_d[:], allocator = allocator)
+			for i in 0 ..< n {
+				d := &batch_d[i]
+				if num_docs == 0 {
+					if merr := inspect_collect_root_meta(&meta, d, allocator); merr != nil {
+						for j in i ..< n { tape.destroy_document(&batch_d[j]) }
+						return merr
+					}
+				}
+				num_docs += 1
+				total_nodes += u64(len(d.nodes))
+				present += d.present
+				dd, derr := inspect_doc_max_depth(d, allocator)
+				if derr != nil {
+					for j in i ..< n { tape.destroy_document(&batch_d[j]) }
+					return derr
+				}
+				if dd > max_depth { max_depth = dd }
+				tape.destroy_document(d)
+			}
+			if recs.err != nil { return recs.err }
+			if n == 0 { break }
+		}
+	} else {
+		doc, berr := build(src, spec, opts, allocator)
+		if berr != nil { return berr }
+		defer tape.destroy_document(&doc)
+		if merr := inspect_collect_root_meta(&meta, &doc, allocator); merr != nil {
+			return merr
+		}
+		num_docs = 1
+		total_nodes = u64(len(doc.nodes))
+		present = doc.present
+		dd, derr := inspect_doc_max_depth(&doc, allocator)
+		if derr != nil { return derr }
+		max_depth = dd
+	}
+
+	jb_byte(b, '{') or_return
+	first := true
+	if len(file_label) > 0 {
+		jb_key(b, &first, "file") or_return
+		jb_json_string(b, file_label) or_return
+	}
+	jb_key(b, &first, "format") or_return
+	jb_json_string(b, fmt_name) or_return
+	jb_key(b, &first, "size_bytes") or_return
+	jb_u64(b, u64(len(src))) or_return
+	jb_key(b, &first, "num_documents") or_return
+	jb_u64(b, num_docs) or_return
+	jb_key(b, &first, "root_kind") or_return
+	jb_json_string(b, inspect_kind_name(meta.root_kind) if meta.has_doc else "empty") or_return
+	jb_key(b, &first, "node_count") or_return
+	jb_u64(b, total_nodes) or_return
+	jb_key(b, &first, "max_depth") or_return
+	jb_u64(b, u64(max_depth)) or_return
+	if meta.has_rows {
+		jb_key(b, &first, "num_rows") or_return
+		jb_u64(b, meta.num_rows) or_return
+		if len(meta.columns) > 0 {
+			jb_key(b, &first, "columns") or_return
+			jb_byte(b, '[') or_return
+			for c, ci in meta.columns {
+				if ci > 0 { jb_byte(b, ',') or_return }
+				jb_json_string(b, c) or_return
+			}
+			jb_byte(b, ']') or_return
+		}
+	} else if meta.has_doc && meta.root_kind == .Object {
+		jb_key(b, &first, "keys") or_return
+		jb_byte(b, '[') or_return
+		for k, ki in meta.keys {
+			if ki > 0 { jb_byte(b, ',') or_return }
+			jb_json_string(b, k) or_return
+		}
+		jb_byte(b, ']') or_return
+	}
+	jb_key(b, &first, "facts") or_return
+	jb_byte(b, '[') or_return
+	fi := 0
+	for fk in tape.Fact_Kind {
+		if fk in present {
+			if fi > 0 { jb_byte(b, ',') or_return }
+			jb_json_string(b, INSPECT_FACT_NAMES[fk]) or_return
+			fi += 1
+		}
+	}
+	jb_byte(b, ']') or_return
+	jb_byte(b, '}') or_return
+	return nil
+}
+
 // Inspects `src` (in format `spec`) and emits a compact JSON metadata summary owned by `allocator`.
-// Supports Apache Parquet, Apache Arrow IPC File/Stream, Excel (XLSX), OpenDocument (ODS), and CSV/TSV/DSV.
+// Supports Apache Parquet, Apache Arrow IPC File/Stream, Excel (XLSX), OpenDocument (ODS), and CSV/TSV/DSV natively;
+// when `allow_generic` is true, inspects all other supported formats (JSON, YAML, TOML, XML, HTML, CBOR, MessagePack, dotenv, INI, HCL, etc.).
 @(require_results)
 inspect_to_json :: proc(
 	src: []u8,
@@ -724,6 +992,8 @@ inspect_to_json :: proc(
 	opts := tape.Options{},
 	file_label := "",
 	allocator := context.allocator,
+	allow_generic := false,
+	framing := Framing.Single,
 ) -> (json_bytes: []u8, err: Inspect_Error) {
 	entry, ok := entry_of_spec(spec)
 	if !ok {
@@ -745,7 +1015,10 @@ inspect_to_json :: proc(
 	case dsv.Spec:
 		terr = inspect_dsv_json(&buf, src, s, opts, file_label, allocator)
 	case:
-		return nil, Inspect_Unsupported{format_name = entry.name}
+		if !allow_generic {
+			return nil, Inspect_Unsupported{format_name = entry.name}
+		}
+		terr = inspect_generic_json(&buf, src, entry, spec, framing, opts, file_label, allocator)
 	}
 	if terr != nil {
 		return nil, terr

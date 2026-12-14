@@ -118,6 +118,117 @@ write_baseline_file :: proc(path: string, data: []u8, stderr_w: io.Writer, alloc
 	return write_atomic_artifact(path, data, ".stury-baseline-", "baseline file", stderr_w, alloc)
 }
 
+@(private)
+Atomic_Output_File :: struct {
+	file:       ^os.File,
+	tmp_path:   string,
+	final_path: string,
+	dir:        string,
+	has_mode:   bool,
+	fmode:      os.Permissions,
+	alloc:      runtime.Allocator,
+}
+
+@(private)
+atomic_output_open :: proc(path: string, stderr_w: io.Writer, alloc: runtime.Allocator) -> (af: Atomic_Output_File, ok: bool) {
+	af = {final_path = path, alloc = alloc}
+	if info, lerr := os.lstat(path, alloc); lerr == nil {
+		ftype := info.type
+		af.fmode = info.mode
+		af.has_mode = true
+		os.file_info_delete(info, alloc)
+		if ftype != .Regular {
+			if stderr_w.procedure != nil {
+				fmt.wprintf(stderr_w, "stury: error: Could not write output file %s: not a regular file\n", path)
+			}
+			return {}, false
+		}
+	} else if lerr != os.General_Error.Not_Exist && lerr != .Not_Exist {
+		if stderr_w.procedure != nil {
+			fmt.wprintf(stderr_w, "stury: error: Could not write output file %s: %s\n", path, os.error_string(lerr))
+		}
+		return {}, false
+	}
+
+	dir := os.dir(path)
+	if dir == "" { dir = "." }
+	af.dir = dir
+	f: ^os.File
+	tmp: string
+	err: os.Error
+	digits: [24]u8
+	perm := os.Permissions{.Read_User, .Write_User, .Read_Group, .Read_Other}
+	for _ in 0 ..< 64 {
+		rv: u64
+		runtime.rand_bytes((^[8]u8)(&rv)[:])
+		tmp = strings.concatenate({dir, "/.stury-out-", strconv.write_uint(digits[:], rv, 10), ".tmp"}, alloc)
+		f, err = os.open(tmp, {.Read, .Write, .Create, .Excl}, perm)
+		if err != os.General_Error.Exist && err != .Exist {
+			break
+		}
+		delete(tmp, alloc)
+		tmp = ""
+	}
+	if err != nil || f == nil {
+		if tmp != "" { delete(tmp, alloc) }
+		if stderr_w.procedure != nil {
+			fmt.wprintf(stderr_w, "stury: error: Could not write output file %s: %s\n", path, os.error_string(err))
+		}
+		return {}, false
+	}
+	af.file = f
+	af.tmp_path = tmp
+	return af, true
+}
+
+@(private)
+atomic_output_commit :: proc(af: ^Atomic_Output_File, stderr_w: io.Writer) -> bool {
+	if af == nil || af.file == nil { return true }
+	err: os.Error
+	if af.has_mode {
+		if cerr := os.fchmod(af.file, af.fmode); cerr != nil && cerr != io.Error.Unsupported {
+			err = cerr
+		}
+	}
+	if err == nil {
+		if syerr := os.sync(af.file); syerr != nil && syerr != io.Error.Unsupported {
+			err = syerr
+		}
+	}
+	if close_err := os.close(af.file); err == nil && close_err != nil {
+		err = close_err
+	}
+	af.file = nil
+	if err == nil {
+		err = os.rename(af.tmp_path, af.final_path)
+	}
+	if err == nil {
+		sync_parent_dir(af.dir, af.alloc)
+	} else {
+		_ = os.remove(af.tmp_path)
+		if stderr_w.procedure != nil {
+			fmt.wprintf(stderr_w, "stury: error: Could not write output file %s: %s\n", af.final_path, os.error_string(err))
+		}
+	}
+	delete(af.tmp_path, af.alloc)
+	af.tmp_path = ""
+	return err == nil
+}
+
+@(private)
+atomic_output_abort :: proc(af: ^Atomic_Output_File) {
+	if af == nil { return }
+	if af.file != nil {
+		_ = os.close(af.file)
+		af.file = nil
+	}
+	if af.tmp_path != "" {
+		_ = os.remove(af.tmp_path)
+		delete(af.tmp_path, af.alloc)
+		af.tmp_path = ""
+	}
+}
+
 Plan_Pin_State :: struct {
 	has_expected: bool,
 	expected:     engine.Plan_Pin,

@@ -195,7 +195,7 @@ root_flag_group :: proc "contextless" (f: Comp_Flag) -> Root_Help_Group {
 		return .Input
 	case "encoding-lossy", "non-finite", "unread-entities", "ragged", "lazy-quotes":
 		return .Tolerances
-	case "to", "compact-output", "indent", "tab", "sort-keys", "ascii-output",
+	case "to", "output", "compact-output", "indent", "tab", "sort-keys", "ascii-output",
 	     "color-output", "monochrome-output", "raw-output", "join-output",
 	     "raw-output0", "unbuffered",
 	     "compress", "compress-level", "root", "xml-mixed", "facts",
@@ -287,7 +287,7 @@ write_scope_flags :: proc(w: io.Writer, scope: Comp_Scope, width: int) -> bool {
 @(private = "file")
 topic_flag_relevant :: proc "contextless" (topic: Help_Topic, long: string) -> bool {
 	switch long {
-	case "from", "to", "dups", "config", "no-config", "decompress", "zstd-dict", "encoding",
+	case "from", "to", "output", "dups", "config", "no-config", "decompress", "zstd-dict", "encoding",
 	     "glob", "files-from", "no-ignore", "compress", "compress-level",
 	     "threads", "max-depth", "max-memory", "max-nodes", "expansion-limit", "help":
 		return true
@@ -594,7 +594,7 @@ HELP_DIFF_FOOT :: "Note: --old-schema/--new-schema (and 'stury schema diff') acc
 
 @(private = "file")
 HELP_INSPECT_HEAD :: `Usage: stury inspect [options] [file...]
-Inspect schema and metadata of Parquet, Arrow IPC, XLSX, ODS, and CSV/TSV/DSV files without decoding full payloads.
+Inspect schema and metadata of any supported format (Parquet, Arrow, XLSX, ODS, CSV/TSV without full decode; JSON, YAML, TOML, XML, HTML, CBOR, MessagePack, dotenv, INI, HCL structural summary).
 `
 
 @(private = "file")
@@ -628,7 +628,9 @@ Examples:
 
 @(private = "file")
 HELP_CONFIG_HEAD :: `Usage: stury config [--check|--json] [options]
-Print or validate the active project configuration (stury.toml / .stury.toml).
+       stury config schema [-o <file>]
+       stury config init [-o <file>]
+Print, validate, initialize, or export the JSON Schema for stury.toml / .stury.toml.
 `
 
 @(private = "file")

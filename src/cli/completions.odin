@@ -93,9 +93,9 @@ COMP_SUBCOMMANDS := [?]Comp_Cmd{
 	{"fmt",         "Format or convert structured data files"},
 	{"edit",        "Edit structured data files in place or via patch"},
 	{"diff",        "Compare structured documents or schemas"},
-	{"inspect",     "Inspect metadata and schema of Parquet, Arrow, XLSX, ODS, or CSV/TSV files"},
+	{"inspect",     "Inspect schema and metadata of any supported format"},
 	{"schema",      "Infer, sample, emit Odin (odin), check, or diff schemas"},
-	{"config",      "Print or validate the active project configuration"},
+	{"config",      "Print, validate, initialize, or export schema for project configuration"},
 	{"serve",       "Run persistent NDJSON server over a Unix domain socket or Windows named pipe (experimental)"},
 	{"completions", "Generate shell completion scripts"},
 	{"help",        "Show help for stury or a subcommand"},
@@ -117,6 +117,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	// Formats & framing
 	{"from",            "",  "Input format", .Format_In, SC_ALL, false, false},
 	{"to",              "",  "Output format", .Format_Out, {.Root, .Fmt, .Edit, .Inspect, .Infer, .Sample}, false, false},
+	{"output",          "o", "Write output atomically to file (infers format/compression from extension)", .File, SC_COMPRESS_OUT + {.Check, .Config}, false, false},
 	{"seq",             "",  "Use RFC 7464 JSON text sequences", .None, {.Root, .Check, .Fmt, .Edit, .Diff}, false, false},
 	{"dups",            "",  "Duplicate object key policy (default, last, first, all, refuse)", .Dups, SC_BUDGET + {.Serve}, false, false},
 	// Query & input modes

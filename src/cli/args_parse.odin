@@ -64,7 +64,7 @@ is_option :: proc "contextless" (a: string) -> bool {
 opt_arity :: proc(flag: string, cmd := Command.Run, schema_verb := Schema_Verb.None) -> int {
 	switch flag {
 	case "--indent", "--max-depth", "--max-memory", "--max-steps", "--max-nodes", "--expansion-limit", "--threads",
-	     "--from", "--to", "--dups", "--quarantine", "--plan-out", "--plan-file", "--path-out", "-L", "--library-path",
+	     "--from", "--to", "--output", "-o", "--dups", "--quarantine", "--plan-out", "--plan-file", "--path-out", "-L", "--library-path",
 	     "-g", "--glob", "--files-from", "--config", "--baseline-root",
 	     "--schema", "--schema-ref", "--schema-draft", "--no-format", "--max-errors", "--report", "--baseline", "--update-baseline", "--package", "--redact",
 	     "--filter", "--seed", "--count", "--sample", "--old-schema", "--new-schema", "--compat", "--key", "--with",
@@ -278,6 +278,9 @@ HELP_TOPIC_NAMES := [?]string{"check", "validate", "fmt", "edit", "diff", "inspe
 @(private = "file", rodata)
 SCHEMA_VERB_NAMES := [?]string{"infer", "sample", "odin", "check", "diff"}
 
+@(private = "file", rodata)
+CONFIG_ACTION_NAMES := [?]string{"schema", "init"}
+
 @(private = "file")
 parse_help_args :: proc(o: ^Options, args: []string, help_idx: int) -> string {
 	a := o.allocator
@@ -369,7 +372,7 @@ detect_subcommand :: proc(args: []string) -> (cmd: Command, idx: int, is_help: b
 		if is_option(a) {
 			if a[1] != '-' {
 				for k := 1; k < len(a); k += 1 {
-					if a[k] == 'L' || a[k] == 'g' {
+					if a[k] == 'L' || a[k] == 'g' || a[k] == 'o' {
 						if k + 1 == len(a) { i += 1 }
 						break
 					}
@@ -450,6 +453,14 @@ parse_args :: proc(args: []string, allocator := context.allocator) -> (o: Option
 				} else {
 					return o, fmt.aprintf("schema takes infer, sample, odin, check, or diff, not %s", a, allocator = allocator)
 				}
+			case o.command == .Config && o.config_action == .Show && len(o.files) == 0 && !args_done:
+				if idx, ok := choice_idx(a, CONFIG_ACTION_NAMES[:]); ok {
+					o.config_action = Config_Action(idx + 1)
+				} else if cand := engine.did_you_mean(a, CONFIG_ACTION_NAMES[:]); cand != "" {
+					return o, fmt.aprintf("config takes no positional arguments (or 'schema' / 'init'), not %s; did you mean %q?", a, cand, allocator = allocator)
+				} else {
+					return o, fmt.aprintf("config takes no positional arguments (or 'schema' / 'init'), not %s", a, allocator = allocator)
+				}
 			case ((o.command == .Run && !o.repl) || (o.command == .Edit && o.patch_file == "" && o.merge_patch_file == "")) && o.filter == nil:
 				o.filter = a
 			case rest_mode == .Args:
@@ -510,7 +521,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	}
 	o.any_flag_seen = true
 	name := flag[2:]
-	if name != "check" && name != "json" && name != "config" && name != "no-config" {
+	if name != "check" && name != "json" && name != "config" && name != "no-config" && name != "output" {
 		o.non_config_flag_seen = true
 	}
 	if name != "socket" && name != "max-cache" && name != "max-request-bytes" &&
@@ -528,6 +539,9 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	case "config":
 		if val == "" { return strings.clone("--config takes a file path", a) }
 		o.config_file = val
+	case "output":
+		if val == "" { return strings.clone("--output takes a file path", a) }
+		o.output_file = val
 	case "no-config":           o.no_config = true
 	case "no-baseline":         o.no_baseline = true
 	case "no-file-refs":        o.no_file_refs = true
@@ -980,7 +994,8 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 parse_short :: proc(o: ^Options, args: []string, idx: ^int) -> string {
 	a := args[idx^]
 	for k := 1; k < len(a); k += 1 {
-		if a[k] != 'h' { o.any_flag_seen = true; o.non_config_flag_seen = true }
+		if a[k] != 'h' { o.any_flag_seen = true }
+		if a[k] != 'h' && a[k] != 'o' { o.non_config_flag_seen = true }
 		if a[k] != 'h' && a[k] != 'L' { o.non_serve_flag_seen = true }
 		switch a[k] {
 		case 'h': o.show_help = true; o.concise_help = true
@@ -1028,6 +1043,20 @@ parse_short :: proc(o: ^Options, args: []string, idx: ^int) -> string {
 				return strings.clone("-g takes a non-empty pattern", o.allocator)
 			}
 			append(&o.globs, glob_of(args[idx^]))
+			return ""
+		case 'o':
+			if k + 1 < len(a) {
+				o.output_file = a[k + 1:]
+				return ""
+			}
+			if idx^ + 1 >= len(args) {
+				return strings.clone("-o takes a file path", o.allocator)
+			}
+			idx^ += 1
+			if args[idx^] == "" {
+				return strings.clone("-o takes a file path", o.allocator)
+			}
+			o.output_file = args[idx^]
 			return ""
 		case:
 			return fmt.aprintf("Unknown option -%c\n%s", a[k], usage_help_hint(o.command, o.schema_verb), allocator = o.allocator)

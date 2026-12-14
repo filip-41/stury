@@ -68,13 +68,99 @@ explain_print_file_policy :: proc(stderr_w: io.Writer, path: string, fp: ^File_P
 	fmt.wprint(stderr_w, "\n")
 }
 
+@(private = "file")
+CONFIG_INIT_TEMPLATE :: `version = 1
+
+[defaults]
+# dups = "refuse"
+# yaml_schema = "core"
+# color = "auto"
+
+[files]
+respect_gitignore = true
+# include = ["**/*.json", "**/*.yaml", "**/*.toml"]
+# exclude = ["vendor/**"]
+
+[check]
+# report = "lines"
+# schema_draft = "2020-12"
+
+[fmt]
+indent = 2
+# sort_keys = false
+
+# [[rules]]
+# files = ["configs/**/*.json"]
+# schema = "schemas/config.schema.json"
+`
+
 @(private)
 run_config :: proc(
 	o: ^Options,
 	stdout_w, stderr_w: io.Writer,
 	alloc: runtime.Allocator,
 	rctx: ^Run_Ctx = nil,
+	config_cwd := "",
 ) -> int {
+	if o.config_action == .Schema {
+		schema_bytes, ok := config_schema_json(alloc)
+		if !ok {
+			if stderr_w.procedure != nil {
+				fmt.wprintln(stderr_w, "stury: config error: failed to generate stury.toml JSON Schema")
+			}
+			return EXIT_RUNTIME
+		}
+		defer delete(schema_bytes, alloc)
+		osink: Out_Stream
+		out_stream_init(&osink, stdout_w, false, false, rctx_wrote_ptr(rctx))
+		if !out_stream_bytes(&osink, schema_bytes) || !out_stream_flush(&osink) {
+			return report_stdout_error(stderr_w, osink.io_err)
+		}
+		return EXIT_OK
+	}
+	if o.config_action == .Init {
+		if o.output_file != "" && o.output_file != "-" {
+			osink: Out_Stream
+			out_stream_init(&osink, stdout_w, false, false, rctx_wrote_ptr(rctx))
+			if !out_stream_bytes(&osink, transmute([]u8)string(CONFIG_INIT_TEMPLATE)) || !out_stream_flush(&osink) {
+				return report_stdout_error(stderr_w, osink.io_err)
+			}
+			return EXIT_OK
+		}
+		dir := config_cwd if config_cwd != "" else "."
+		sep := "" if (len(dir) > 0 && (dir[len(dir) - 1] == '/' || dir[len(dir) - 1] == '\\')) else "/"
+		target := "stury.toml" if dir == "." else strings.concatenate({dir, sep, "stury.toml"}, alloc)
+		defer if dir != "." { delete(target, alloc) }
+		dot_target := ".stury.toml" if dir == "." else strings.concatenate({dir, sep, ".stury.toml"}, alloc)
+		defer if dir != "." { delete(dot_target, alloc) }
+		if os.exists(target) {
+			if stderr_w.procedure != nil {
+				fmt.wprintf(stderr_w, "stury: config error: %s already exists\n", target)
+			}
+			return EXIT_USAGE
+		}
+		if os.exists(dot_target) {
+			if stderr_w.procedure != nil {
+				fmt.wprintf(stderr_w, "stury: config error: %s already exists\n", dot_target)
+			}
+			return EXIT_USAGE
+		}
+		af, aok := atomic_output_open(target, stderr_w, alloc)
+		if !aok { return EXIT_USAGE }
+		if werr := write_all_os_file(af.file, transmute([]u8)string(CONFIG_INIT_TEMPLATE)); werr != nil {
+			atomic_output_abort(&af)
+			if stderr_w.procedure != nil {
+				fmt.wprintf(stderr_w, "stury: error: Could not write %s: %s\n", target, os.error_string(werr))
+			}
+			return EXIT_USAGE
+		}
+		if !atomic_output_commit(&af, stderr_w) { return EXIT_USAGE }
+		if stderr_w.procedure != nil {
+			fmt.wprintf(stderr_w, "created %s\n", target)
+		}
+		return EXIT_OK
+	}
+
 	cfg := o.project_config
 	loaded := cfg != nil && cfg.loaded
 	if o.check {
@@ -182,7 +268,14 @@ write_config_text :: proc(sb: ^strings.Builder, cfg: ^Project_Config) {
 	if d.has_max_steps { fmt.sbprintf(sb, "defaults.max_steps: %d\n", d.max_steps) }
 	if d.has_max_nodes { fmt.sbprintf(sb, "defaults.max_nodes: %d\n", d.max_nodes) }
 	if d.has_expansion_limit { fmt.sbprintf(sb, "defaults.expansion_limit: %d\n", d.expansion_limit) }
-	if len(d.lib_dirs) > 0 { fmt.sbprintf(sb, "defaults.lib_dirs: %d\n", len(d.lib_dirs)) }
+	if len(d.lib_dirs) > 0 {
+		strings.write_string(sb, "defaults.lib_dirs: ")
+		for ld, i in d.lib_dirs {
+			if i > 0 { strings.write_string(sb, ", ") }
+			strings.write_string(sb, ld)
+		}
+		strings.write_byte(sb, '\n')
+	}
 
 	fmt.sbprintf(sb, "files.respect_gitignore: %v\n", cfg.files.respect_gitignore)
 	if len(cfg.files.include_raw) > 0 {
@@ -210,7 +303,14 @@ write_config_text :: proc(sb: ^strings.Builder, cfg: ^Project_Config) {
 	if ck.has_schema_draft { fmt.sbprintf(sb, "check.schema_draft: %s\n", SCHEMA_DRAFT_CHOICES[int(ck.schema_draft)]) }
 	if ck.has_format_assert { fmt.sbprintf(sb, "check.format_assert: %v\n", ck.format_assert) }
 	if ck.has_skip_bad { fmt.sbprintf(sb, "check.skip_bad: %v\n", ck.skip_bad) }
-	if len(ck.redact) > 0 { fmt.sbprintf(sb, "check.redact: %d\n", len(ck.redact)) }
+	if len(ck.redact) > 0 {
+		strings.write_string(sb, "check.redact: ")
+		for rp, i in ck.redact {
+			if i > 0 { strings.write_string(sb, ", ") }
+			strings.write_string(sb, rp)
+		}
+		strings.write_byte(sb, '\n')
+	}
 
 	fm := &cfg.fmt
 	if fm.has_indent { fmt.sbprintf(sb, "fmt.indent: %d\n", fm.indent) }
@@ -233,17 +333,72 @@ write_config_text :: proc(sb: ^strings.Builder, cfg: ^Project_Config) {
 			strings.write_string(sb, f)
 		}
 		strings.write_byte(sb, ']')
+		if len(r.exclude_raw) > 0 {
+			strings.write_string(sb, " exclude=[")
+			for ex, ei in r.exclude_raw {
+				if ei > 0 { strings.write_string(sb, ", ") }
+				strings.write_string(sb, ex)
+			}
+			strings.write_byte(sb, ']')
+		}
 		if r.has_format { fmt.sbprintf(sb, " format=%s", r.format_name) }
 		if r.has_schema {
 			if r.schema_path != "" { fmt.sbprintf(sb, " schema=%s", r.schema_raw) } else { strings.write_string(sb, " schema=<cleared>") }
 		}
+		if r.has_schema_ref { fmt.sbprintf(sb, " schema_ref=%s", r.schema_ref) }
+		if r.has_schema_draft { fmt.sbprintf(sb, " schema_draft=%s", SCHEMA_DRAFT_CHOICES[int(r.schema_draft)]) }
+		if r.has_format_assert { fmt.sbprintf(sb, " format_assert=%v", r.format_assert) }
+		if r.has_dups { fmt.sbprintf(sb, " dups=%s", DUPS_CHOICES[int(r.dups)]) }
+		if r.has_yaml_schema { fmt.sbprintf(sb, " yaml_schema=%s", YAML_SCHEMA_CHOICES[int(r.yaml_schema)]) }
+		if r.has_xml_arrays { fmt.sbprintf(sb, " xml_arrays=%s", XML_ARRAYS_CHOICES[int(r.xml_arrays)]) }
+		if r.has_unread_entities { fmt.sbprintf(sb, " unread_entities=%v", r.unread_entities) }
+		if r.has_non_finite { fmt.sbprintf(sb, " non_finite=%v", r.non_finite) }
+		if r.has_infer { fmt.sbprintf(sb, " infer=%v", r.infer) }
+		if r.has_delimiter { fmt.sbprintf(sb, " delimiter=%s", format_cfg_byte(r.delimiter, &ch_buf)) }
+		if r.has_comment { fmt.sbprintf(sb, " comment=%s", format_cfg_byte(r.comment, &ch_buf)) }
+		if r.has_no_header { fmt.sbprintf(sb, " no_header=%v", r.no_header) }
+		if r.has_ragged { fmt.sbprintf(sb, " ragged=%v", r.ragged) }
+		if r.has_lazy_quotes { fmt.sbprintf(sb, " lazy_quotes=%v", r.lazy_quotes) }
+		if len(r.redact) > 0 {
+			strings.write_string(sb, " redact=[")
+			for rp, ri in r.redact {
+				if ri > 0 { strings.write_string(sb, ", ") }
+				strings.write_string(sb, rp)
+			}
+			strings.write_byte(sb, ']')
+		}
+		if r.has_skip_bad { fmt.sbprintf(sb, " skip_bad=%v", r.skip_bad) }
+		if r.has_indent { fmt.sbprintf(sb, " indent=%d", r.indent) }
+		if r.has_tab { fmt.sbprintf(sb, " tab=%v", r.tab) }
+		if r.has_compact { fmt.sbprintf(sb, " compact=%v", r.compact) }
+		if r.has_sort_keys { fmt.sbprintf(sb, " sort_keys=%v", r.sort_keys) }
+		if r.has_ascii { fmt.sbprintf(sb, " ascii=%v", r.ascii) }
+		if r.has_out_delimiter { fmt.sbprintf(sb, " out_delimiter=%s", format_cfg_byte(r.out_delimiter, &ch_buf)) }
+		if r.has_out_comment { fmt.sbprintf(sb, " out_comment=%s", format_cfg_byte(r.out_comment, &ch_buf)) }
+		if r.has_out_no_header { fmt.sbprintf(sb, " out_no_header=%v", r.out_no_header) }
+		if r.has_crlf { fmt.sbprintf(sb, " crlf=%v", r.crlf) }
+		if r.has_grow_header { fmt.sbprintf(sb, " grow_header=%v", r.grow_header) }
 		strings.write_byte(sb, '\n')
 	}
 	if len(cfg.filters) > 0 {
 		fmt.sbprintf(sb, "filters: %d\n", len(cfg.filters))
 		for &fl, i in cfg.filters {
 			lang_s := "sql" if fl.lang == .Sql else ("jsonpath" if fl.lang == .Jsonpath else "jq")
-			fmt.sbprintf(sb, "  filter #%d: lang=%s schema=%s\n", i + 1, lang_s, fl.schema_raw)
+			fmt.sbprintf(sb, "  filter #%d: lang=%s schema=%s", i + 1, lang_s, fl.schema_raw)
+			if fl.has_from {
+				if fe, fok := engine.entry_of_spec(fl.from_spec); fok {
+					fmt.sbprintf(sb, " from=%s", fe.name)
+				}
+			}
+			if fl.has_schema_ref { fmt.sbprintf(sb, " schema_ref=%s", fl.schema_ref) }
+			if fl.has_schema_draft { fmt.sbprintf(sb, " schema_draft=%s", SCHEMA_DRAFT_CHOICES[int(fl.schema_draft)]) }
+			if fl.has_format_assert { fmt.sbprintf(sb, " format_assert=%v", fl.format_assert) }
+			if fl.has_infer { fmt.sbprintf(sb, " infer=%v", fl.infer) }
+			if fl.has_no_header { fmt.sbprintf(sb, " no_header=%v", fl.no_header) }
+			if fl.has_slurp { fmt.sbprintf(sb, " slurp=%v", fl.slurp) }
+			if fl.has_raw_input { fmt.sbprintf(sb, " raw_input=%v", fl.raw_input) }
+			if fl.has_null_input { fmt.sbprintf(sb, " null_input=%v", fl.null_input) }
+			strings.write_byte(sb, '\n')
 		}
 	}
 }
@@ -368,32 +523,81 @@ write_config_json :: proc(sb: ^strings.Builder, cfg: ^Project_Config) {
 	strings.write_string(sb, "},\n  \"rules\": [")
 	for &r, i in cfg.rules {
 		if i > 0 { strings.write_byte(sb, ',') }
-		strings.write_string(sb, "\n    {\"files\": ")
+		strings.write_string(sb, "\n    {")
+		rf := true
+		json_field_sep(sb, &rf)
+		strings.write_string(sb, "\"files\": ")
 		cfg_write_json_str_array(sb, r.files_raw)
 		if len(r.exclude_raw) > 0 {
-			strings.write_string(sb, ", \"exclude\": ")
+			json_field_sep(sb, &rf)
+			strings.write_string(sb, "\"exclude\": ")
 			cfg_write_json_str_array(sb, r.exclude_raw)
 		}
-		if r.has_format {
-			strings.write_string(sb, ", \"format\": ")
-			write_json_escaped_string(sb, r.format_name)
+		if r.has_format { json_kv_str(sb, &rf, "format", r.format_name) }
+		if r.has_schema { json_kv_str(sb, &rf, "schema", r.schema_path) }
+		if r.has_schema_ref { json_kv_str(sb, &rf, "schema_ref", r.schema_ref) }
+		if r.has_schema_draft { json_kv_str(sb, &rf, "schema_draft", SCHEMA_DRAFT_CHOICES[int(r.schema_draft)]) }
+		if r.has_format_assert { json_kv_bool(sb, &rf, "format_assert", r.format_assert) }
+		if r.has_dups { json_kv_str(sb, &rf, "dups", DUPS_CHOICES[int(r.dups)]) }
+		if r.has_yaml_schema { json_kv_str(sb, &rf, "yaml_schema", YAML_SCHEMA_CHOICES[int(r.yaml_schema)]) }
+		if r.has_xml_arrays { json_kv_str(sb, &rf, "xml_arrays", XML_ARRAYS_CHOICES[int(r.xml_arrays)]) }
+		if r.has_unread_entities { json_kv_bool(sb, &rf, "unread_entities", r.unread_entities) }
+		if r.has_non_finite { json_kv_bool(sb, &rf, "non_finite", r.non_finite) }
+		if r.has_infer { json_kv_bool(sb, &rf, "infer", r.infer) }
+		if r.has_delimiter { json_kv_str(sb, &rf, "delimiter", format_cfg_byte(r.delimiter, &ch_buf)) }
+		if r.has_comment { json_kv_str(sb, &rf, "comment", format_cfg_byte(r.comment, &ch_buf)) }
+		if r.has_no_header { json_kv_bool(sb, &rf, "no_header", r.no_header) }
+		if r.has_ragged { json_kv_bool(sb, &rf, "ragged", r.ragged) }
+		if r.has_lazy_quotes { json_kv_bool(sb, &rf, "lazy_quotes", r.lazy_quotes) }
+		if len(r.redact) > 0 {
+			json_field_sep(sb, &rf)
+			strings.write_string(sb, "\"redact\": ")
+			cfg_write_json_str_array(sb, r.redact)
 		}
-		if r.has_schema {
-			strings.write_string(sb, ", \"schema\": ")
-			write_json_escaped_string(sb, r.schema_path)
-		}
+		if r.has_skip_bad { json_kv_bool(sb, &rf, "skip_bad", r.skip_bad) }
+		if r.has_indent { json_kv_u64(sb, &rf, "indent", u64(r.indent)) }
+		if r.has_tab { json_kv_bool(sb, &rf, "tab", r.tab) }
+		if r.has_compact { json_kv_bool(sb, &rf, "compact", r.compact) }
+		if r.has_sort_keys { json_kv_bool(sb, &rf, "sort_keys", r.sort_keys) }
+		if r.has_ascii { json_kv_bool(sb, &rf, "ascii", r.ascii) }
+		if r.has_out_delimiter { json_kv_str(sb, &rf, "out_delimiter", format_cfg_byte(r.out_delimiter, &ch_buf)) }
+		if r.has_out_comment { json_kv_str(sb, &rf, "out_comment", format_cfg_byte(r.out_comment, &ch_buf)) }
+		if r.has_out_no_header { json_kv_bool(sb, &rf, "out_no_header", r.out_no_header) }
+		if r.has_crlf { json_kv_bool(sb, &rf, "crlf", r.crlf) }
+		if r.has_grow_header { json_kv_bool(sb, &rf, "grow_header", r.grow_header) }
 		strings.write_byte(sb, '}')
 	}
 	if len(cfg.rules) > 0 { strings.write_string(sb, "\n  ") }
 	strings.write_string(sb, "],\n  \"filters\": [")
 	for &fl, i in cfg.filters {
 		if i > 0 { strings.write_byte(sb, ',') }
-		strings.write_string(sb, "\n    {\"files\": ")
+		strings.write_string(sb, "\n    {")
+		flf := true
+		json_field_sep(sb, &flf)
+		strings.write_string(sb, "\"files\": ")
 		cfg_write_json_str_array(sb, fl.files_raw)
-		strings.write_string(sb, ", \"schema\": ")
-		write_json_escaped_string(sb, fl.schema_path)
+		if len(fl.exclude_raw) > 0 {
+			json_field_sep(sb, &flf)
+			strings.write_string(sb, "\"exclude\": ")
+			cfg_write_json_str_array(sb, fl.exclude_raw)
+		}
+		json_kv_str(sb, &flf, "schema", fl.schema_path)
 		lang_s := "sql" if fl.lang == .Sql else ("jsonpath" if fl.lang == .Jsonpath else "jq")
-		fmt.sbprintf(sb, ", \"lang\": \"%s\"}}", lang_s)
+		json_kv_str(sb, &flf, "lang", lang_s)
+		if fl.has_from {
+			if fe, fok := engine.entry_of_spec(fl.from_spec); fok {
+				json_kv_str(sb, &flf, "from", fe.name)
+			}
+		}
+		if fl.has_schema_ref { json_kv_str(sb, &flf, "schema_ref", fl.schema_ref) }
+		if fl.has_schema_draft { json_kv_str(sb, &flf, "schema_draft", SCHEMA_DRAFT_CHOICES[int(fl.schema_draft)]) }
+		if fl.has_format_assert { json_kv_bool(sb, &flf, "format_assert", fl.format_assert) }
+		if fl.has_infer { json_kv_bool(sb, &flf, "infer", fl.infer) }
+		if fl.has_no_header { json_kv_bool(sb, &flf, "no_header", fl.no_header) }
+		if fl.has_slurp { json_kv_bool(sb, &flf, "slurp", fl.slurp) }
+		if fl.has_raw_input { json_kv_bool(sb, &flf, "raw_input", fl.raw_input) }
+		if fl.has_null_input { json_kv_bool(sb, &flf, "null_input", fl.null_input) }
+		strings.write_byte(sb, '}')
 	}
 	if len(cfg.filters) > 0 { strings.write_string(sb, "\n  ") }
 	strings.write_string(sb, "]\n}\n")

@@ -79,20 +79,20 @@ emit_inspect_json :: proc(
 }
 
 @(private)
-inspect_detect_spec :: proc(o: ^Options, path: string, data: []u8, alloc: runtime.Allocator) -> engine.Spec {
+inspect_detect_spec_and_framing :: proc(o: ^Options, path: string, data: []u8, alloc: runtime.Allocator) -> (engine.Spec, engine.Framing) {
 	if o.has_from {
-		return o.from_spec
+		return o.from_spec, o.from_framing
 	}
 	if path != "-" {
-		if e, _, ok := engine.format_of_path(path); ok {
-			return e.spec
+		if e, fr, ok := engine.format_of_path(path); ok {
+			return e.spec, fr
 		}
 	}
-	if e, _, ok := engine.detect_format(data, alloc); ok {
-		return e.spec
+	if e, fr, ok := engine.detect_format(data, alloc); ok {
+		return e.spec, fr
 	}
-	sp, _ := detect_file_spec(o, path, alloc)
-	return sp
+	sp, fr := detect_file_spec(o, path, alloc)
+	return sp, fr
 }
 
 @(private)
@@ -160,14 +160,14 @@ run_inspect :: proc(
 		}
 		defer input_view_release(&v)
 
-		sp := inspect_detect_spec(&file_o, p, v.data, alloc)
+		sp, fr := inspect_detect_spec_and_framing(&file_o, p, v.data, alloc)
 		ro := read_opts_of(&file_o, sp, runner, xml_transcoded = v.transcoded)
 		label := disp if multi else ""
-		json_bytes, ierr := engine.inspect_to_json(v.data, sp, ro, label, alloc)
+		json_bytes, ierr := engine.inspect_to_json(v.data, sp, ro, label, alloc, allow_generic = true, framing = fr)
 		if ierr != nil {
 			switch e in ierr {
 			case engine.Inspect_Unsupported:
-				fmt.wprintf(stderr_w, "stury: error (%s): inspect supports Parquet, Arrow, XLSX, ODS, and CSV/TSV/DSV inputs, not %s\n", disp, e.format_name)
+				fmt.wprintf(stderr_w, "stury: error (%s): inspect does not support %s\n", disp, e.format_name)
 			case tape.Error:
 				_ = print_tape_error(stderr_w, disp, e, v.data, sp)
 			}

@@ -290,13 +290,22 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 	}
 	if cmd == .Config {
 		if o.non_config_flag_seen {
-			return strings.clone("config only accepts --check, --json, --config, --no-config, and --help", a)
+			return strings.clone("config only accepts --check, --json, -o/--output, --config, --no-config, and --help", a)
 		}
-		if o.check && o.config_json {
-			return strings.clone("--check and --json are mutually exclusive for config", a)
-		}
-		if len(o.files) > 0 || o.filter != nil {
-			return strings.clone("config takes no positional arguments", a)
+		if o.config_action != .Show {
+			if o.check || o.config_json {
+				return strings.clone("--check and --json only apply to 'stury config' (not 'schema' or 'init')", a)
+			}
+			if len(o.files) > 0 || o.filter != nil {
+				return strings.clone("config schema/init takes no extra positional arguments", a)
+			}
+		} else {
+			if o.check && o.config_json {
+				return strings.clone("--check and --json are mutually exclusive for config", a)
+			}
+			if len(o.files) > 0 || o.filter != nil {
+				return strings.clone("config takes no positional arguments", a)
+			}
 		}
 	}
 	if o.serve_flag_seen && cmd != .Serve {
@@ -528,6 +537,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.schema_table != "" && is_diff && o.old_schema == "" && o.new_schema == "" && !(cmd == .Schema && sv == .Diff && !o.diff_shape), "--table requires a schema (--schema, --old-schema/--new-schema, or schema diff files)"},
 		{(cmd == .Edit || cmd == .Fmt) && o.in_place && o.check, "--in-place rewrites each file; --check only reads it"},
 		{(cmd == .Edit || cmd == .Fmt) && o.in_place && o.diff_preview, "--in-place and --diff are mutually exclusive"},
+		{o.output_file != "" && o.in_place, "--output and --in-place are mutually exclusive"},
 		{o.in_place && len(o.files) == 0 && o.files_from == "", "--in-place requires at least one file"},
 		{len(o.globs) > 0 && !can_walk_command(cmd, sv), "--glob only applies to filter runs, check, fmt, edit, inspect, and schema infer"},
 		{o.no_ignore && !can_walk_command(cmd, sv), "--no-ignore only applies to filter runs, check, fmt, edit, inspect, and schema infer"},

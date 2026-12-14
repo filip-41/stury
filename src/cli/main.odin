@@ -202,6 +202,52 @@ confirm_in_place_recursive :: proc(files: []string, stdin_kind: Stdin_Kind, stde
 }
 
 @(private = "file")
+apply_output_file_inferences :: proc(opts: ^Options) {
+	if opts.output_file == "" || opts.output_file == "-" { return }
+	stripped, comp := engine.strip_compression_suffix(opts.output_file)
+	if opts.compress == .None && comp != .None && opts.command != .Check && opts.command != .Config && opts.command != .Serve && opts.command != .Completions && !opts.check && !opts.diff_preview {
+		#partial switch comp {
+		case .Gzip: opts.compress = .Gzip
+		case .Zstd: opts.compress = .Zstd
+		case .Lz4:  opts.compress = .Lz4
+		}
+	}
+	if opts.has_to || opts.to_render != .None || opts.raw || opts.check || opts.diff_preview || opts.where_mode || opts.path_out != .None {
+		return
+	}
+	can_infer_to := opts.command == .Run || (opts.command == .Fmt && !opts.has_range) || opts.command == .Inspect || (opts.command == .Schema && (opts.schema_verb == .Infer || opts.schema_verb == .Sample))
+	if !can_infer_to { return }
+	if opts.command != .Schema {
+		if dot := strings.last_index_byte(stripped, '.'); dot >= 0 && dot + 1 < len(stripped) {
+			ext := stripped[dot + 1:]
+			if strings.equal_fold(ext, "md") || strings.equal_fold(ext, "markdown") {
+				if !opts.ascii && opts.color_mode != .Always && !opts.tab && !opts.indent_set && !opts.seq && opts.dsv_out.delimiter == 0 && opts.dsv_out.comment == 0 && !opts.dsv_out.crlf && !opts.grow_header {
+					opts.has_to = true
+					opts.to_render = .Markdown
+					opts.to_name = "markdown"
+					return
+				}
+			}
+		}
+	}
+	if e, fr, ok := engine.format_of_path(stripped); ok {
+		if (e.binary || e.tabular) && (opts.ascii || opts.color_mode == .Always || opts.tab || opts.indent_set || opts.compact || opts.seq) {
+			return
+		}
+		if opts.seq && !(e.id == .Json && (fr == .Single || fr == .Seq)) {
+			return
+		}
+		if e.id == .Json && fr == .Lines && (opts.tab || (opts.indent_set && opts.indent > 0)) {
+			return
+		}
+		opts.has_to = true
+		opts.to_spec = e.spec
+		opts.to_framing = fr
+		opts.to_name = "ndjson" if (e.id == .Json && fr == .Lines) else "json-seq" if (e.id == .Json && fr == .Seq) else e.name
+	}
+}
+
+@(private = "file")
 run_with_options :: proc(
 	opts: ^Options,
 	stdin_override: Maybe([]u8),
@@ -251,8 +297,22 @@ run_with_options :: proc(
 	if opts.command == .Config {
 		cfg_eff := opts^
 		cfg_eff.project_config = &cfg if cfg.loaded else nil
-		return run_config(&cfg_eff, stdout_w, stderr_w, alloc, rctx)
+		if cfg_eff.output_file != "" && cfg_eff.output_file != "-" {
+			out_af, ok := atomic_output_open(cfg_eff.output_file, stderr_w, alloc)
+			if !ok { return EXIT_USAGE }
+			code := run_config(&cfg_eff, os.to_writer(out_af.file), stderr_w, alloc, rctx, config_cwd)
+			if code == EXIT_OK {
+				if !atomic_output_commit(&out_af, stderr_w) { return EXIT_USAGE }
+			} else {
+				atomic_output_abort(&out_af)
+			}
+			return code
+		}
+		return run_config(&cfg_eff, stdout_w, stderr_w, alloc, rctx, config_cwd)
 	}
+	apply_output_file_inferences(opts)
+	use_out_file := opts.output_file != "" && opts.output_file != "-"
+	eff_stdout_is_tty := stdout_is_tty && !use_out_file
 
 	if opts.command == .Run && opts.filter == nil && !opts.from_file && !opts.repl && stdin_kind == .Tty && stdout_is_tty {
 		_ = write_help(stderr_w, .Run, true)
@@ -285,7 +345,7 @@ run_with_options :: proc(
 		return EXIT_USAGE
 	}
 	if opts.has_to {
-		if te, ok := engine.entry_of_spec(opts.to_spec); ok && te.binary && stdout_is_tty && !opts.in_place && !opts.check && !opts.diff_preview && opts.command != .Check {
+		if te, ok := engine.entry_of_spec(opts.to_spec); ok && te.binary && eff_stdout_is_tty && !opts.in_place && !opts.check && !opts.diff_preview && opts.command != .Check {
 			label := "CBOR" if te.family == .Cbor else "MessagePack" if te.family == .Msgpack else "Arrow" if te.family == .Arrow else "Parquet" if te.family == .Parquet else "XLSX" if te.id == .Xlsx else "ODS" if te.id == .Ods else te.name
 			fmt.wprintf(stderr_w, "stury: refusing to write binary %s output to a terminal; redirect stdout or pipe to a file/command\n", label)
 			return EXIT_USAGE
@@ -293,14 +353,14 @@ run_with_options :: proc(
 	}
 	out_comp := compress_mode_to_kind(opts.compress)
 	compress_stdout := out_comp != .None && !opts.in_place && !opts.check && !opts.diff_preview && opts.command != .Check && opts.command != .Config && opts.command != .Serve && opts.command != .Completions
-	if compress_stdout && stdout_is_tty {
+	if compress_stdout && eff_stdout_is_tty {
 		fmt.wprintf(stderr_w, "stury: refusing to write compressed %s output to a terminal; redirect stdout or pipe to a file/command\n", engine.compression_name(out_comp))
 		return EXIT_USAGE
 	}
 	if compress_stdout && opts.color_mode == .Auto {
 		opts.color_mode = .Never
 	}
-	if opts.color_mode == .Auto && stdout_is_tty && !opts.raw {
+	if opts.color_mode == .Auto && eff_stdout_is_tty && !opts.raw {
 		if nc, ok := os.lookup_env("NO_COLOR", alloc); ok {
 			defer delete(nc, alloc)
 			if nc == "" {
@@ -369,7 +429,7 @@ run_with_options :: proc(
 			}
 		}
 	}
-	for aux in ([?]struct{path, flag: string}{{eff.quarantine, "--quarantine"}, {eff.plan_out, "--plan-out"}}) {
+	for aux in ([?]struct{path, flag: string}{{eff.quarantine, "--quarantine"}, {eff.plan_out, "--plan-out"}, {eff.output_file, "-o/--output"}}) {
 		if msg := auxiliary_output_conflict(&eff, aux.path, aux.flag, alloc); msg != "" {
 			fmt.wprintf(stderr_w, "stury: error: %s\n", msg)
 			delete(msg, alloc)
@@ -389,10 +449,23 @@ run_with_options :: proc(
 	}
 	runner := &pool.runner if pool_ready else nil
 
+	out_af: Atomic_Output_File
+	base_stdout_w := stdout_w
+	if use_out_file {
+		af_ok: bool
+		out_af, af_ok = atomic_output_open(eff.output_file, stderr_w, alloc)
+		if !af_ok { return EXIT_USAGE }
+		base_stdout_w = os.to_writer(out_af.file)
+	}
+	out_committed := false
+	defer if use_out_file && !out_committed {
+		atomic_output_abort(&out_af)
+	}
+
 	comp_cw: engine.Compress_Writer
-	eff_stdout_w := stdout_w
+	eff_stdout_w := base_stdout_w
 	if compress_stdout {
-		if cerr := engine.compress_writer_init(&comp_cw, stdout_w, out_comp, compress_opts_of(&eff, out_comp), alloc); cerr != .None {
+		if cerr := engine.compress_writer_init(&comp_cw, base_stdout_w, out_comp, compress_opts_of(&eff, out_comp), alloc); cerr != .None {
 			fmt.wprintf(stderr_w, "stury: error: Could not initialize %s compressor\n", engine.compression_name(out_comp))
 			return EXIT_RUNTIME
 		}
@@ -442,6 +515,17 @@ run_with_options :: proc(
 				return EXIT_RUNTIME
 			}
 			if wrote_ptr != nil { wrote_ptr^ = true }
+		}
+	}
+	if use_out_file {
+		if code == EXIT_OK || code == EXIT_FALSY || (eff.exit_status && code == EXIT_NO_OUTPUT) {
+			out_committed = true
+			if !atomic_output_commit(&out_af, stderr_w) {
+				return EXIT_USAGE
+			}
+		} else {
+			atomic_output_abort(&out_af)
+			out_committed = true
 		}
 	}
 	return code
