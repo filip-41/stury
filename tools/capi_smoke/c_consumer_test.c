@@ -1615,10 +1615,10 @@ typedef struct {
     char *buf;
     size_t len;
     size_t cap;
-} hub_buf_t;
+} ext_buf_t;
 
-static bool hub_emit_collect(void *ctx, const uint8_t *bytes, size_t len) {
-    hub_buf_t *b = (hub_buf_t *)ctx;
+static bool ext_emit_collect(void *ctx, const uint8_t *bytes, size_t len) {
+    ext_buf_t *b = (ext_buf_t *)ctx;
     if (b->len + len + 2 > b->cap) {
         size_t new_cap = (b->cap == 0 ? 256 : b->cap * 2) + len + 2;
         char *nb = (char *)realloc(b->buf, new_cap);
@@ -1636,9 +1636,9 @@ static bool hub_emit_collect(void *ctx, const uint8_t *bytes, size_t len) {
 typedef struct {
     const char *users_csv;
     const char *orders_csv;
-} hub_resolve_ctx_t;
+} ext_resolve_ctx_t;
 
-static bool hub_resolve_cb(
+static bool ext_resolve_cb(
     void *ctx,
     const char *name,
     size_t name_len,
@@ -1647,7 +1647,7 @@ static bool hub_resolve_cb(
     stury_format_t *out_fmt,
     stury_build_opts_t *out_build_opts
 ) {
-    hub_resolve_ctx_t *r = (hub_resolve_ctx_t *)ctx;
+    ext_resolve_ctx_t *r = (ext_resolve_ctx_t *)ctx;
     if (name_len == 9 && memcmp(name, "users.csv", 9) == 0) {
         *out_bytes = u8_ptr(r->users_csv);
         *out_len = strlen(r->users_csv);
@@ -1665,7 +1665,7 @@ static bool hub_resolve_cb(
     return false;
 }
 
-static void test_hub_extensions(void) {
+static void test_extended_api(void) {
     stury_arena_t *a = stury_arena_new();
     uint8_t *out = NULL;
     size_t out_len = 0;
@@ -1693,7 +1693,7 @@ static void test_hub_extensions(void) {
     CHECK_EQ_U64(offsetof(stury_eval_opts_t, primary_opts), 56);
 #endif
 
-    /* Defensive NULL and invalid-options checks on all hub exports */
+    /* Defensive NULL and invalid-options checks on all extended exports */
     {
         stury_build_opts_t bad_opts;
         stury_doc_t *bad_doc = NULL;
@@ -1791,21 +1791,21 @@ static void test_hub_extensions(void) {
     {
         const char *sql_q = "SELECT u.name, o.total FROM 'users.csv' AS u JOIN 'orders.csv' AS o ON u.id = o.uid ORDER BY o.total";
         stury_sql_t *sp = NULL;
-        hub_resolve_ctx_t rctx;
+        ext_resolve_ctx_t rctx;
         stury_eval_opts_t eopts;
-        hub_buf_t hbuf;
+        ext_buf_t hbuf;
 
         rctx.users_csv = "id,name\n1,alice\n2,bob\n";
         rctx.orders_csv = "oid,uid,total\n10,1,42\n11,2,99\n";
         memset(&eopts, 0, sizeof(eopts));
         eopts.struct_size = (uint32_t)sizeof(eopts);
-        eopts.resolve = hub_resolve_cb;
+        eopts.resolve = ext_resolve_cb;
         eopts.resolve_ctx = &rctx;
         memset(&hbuf, 0, sizeof(hbuf));
 
         err = stury_sql_compile(a, sql_q, strlen(sql_q), &sp);
         CHECK_EQ_U64(err.code, STURY_OK);
-        err = stury_sql_eval_ex(a, sp, NULL, 0, STURY_FORMAT_UNKNOWN, &eopts, hub_emit_collect, &hbuf);
+        err = stury_sql_eval_ex(a, sp, NULL, 0, STURY_FORMAT_UNKNOWN, &eopts, ext_emit_collect, &hbuf);
         CHECK_EQ_U64(err.code, STURY_OK);
         CHECK(hbuf.buf != NULL && strstr(hbuf.buf, "\"alice\"") != NULL && strstr(hbuf.buf, "99") != NULL);
         free(hbuf.buf);
@@ -1855,7 +1855,7 @@ static void test_hub_extensions(void) {
         stury_eval_opts_t wopts;
         stury_jq_t *jprog = NULL;
         stury_sql_t *sprog = NULL;
-        hub_buf_t hbuf;
+        ext_buf_t hbuf;
         uint8_t *xlsx_out = NULL;
         size_t xlsx_len = 0;
 
@@ -1868,7 +1868,7 @@ static void test_hub_extensions(void) {
         memset(&hbuf, 0, sizeof(hbuf));
         err = stury_jq_compile(a, ".[1].name", 9, &jprog);
         CHECK_EQ_U64(err.code, STURY_OK);
-        err = stury_jq_eval_ex(a, jprog, u8_ptr(jdata), strlen(jdata), STURY_FORMAT_JSON, &wopts, hub_emit_collect, &hbuf);
+        err = stury_jq_eval_ex(a, jprog, u8_ptr(jdata), strlen(jdata), STURY_FORMAT_JSON, &wopts, ext_emit_collect, &hbuf);
         CHECK_EQ_U64(err.code, STURY_OK);
         CHECK(hbuf.buf != NULL && strstr(hbuf.buf, "\"value\":\"bob\"") != NULL);
         CHECK(hbuf.buf != NULL && strstr(hbuf.buf, "\"path\":\"/1/name\"") != NULL);
@@ -1882,7 +1882,7 @@ static void test_hub_extensions(void) {
         memset(&hbuf, 0, sizeof(hbuf));
         err = stury_jq_compile(a, ".service.port", 13, &jprog);
         CHECK_EQ_U64(err.code, STURY_OK);
-        err = stury_jq_eval_ex(a, jprog, u8_ptr(ydata), strlen(ydata), STURY_FORMAT_YAML, &wopts, hub_emit_collect, &hbuf);
+        err = stury_jq_eval_ex(a, jprog, u8_ptr(ydata), strlen(ydata), STURY_FORMAT_YAML, &wopts, ext_emit_collect, &hbuf);
         CHECK_EQ_U64(err.code, STURY_OK);
         CHECK(hbuf.buf != NULL && strstr(hbuf.buf, "\"value\":7420") != NULL);
         CHECK(hbuf.buf != NULL && strstr(hbuf.buf, "\"path\":\"/service/port\"") != NULL);
@@ -1896,7 +1896,7 @@ static void test_hub_extensions(void) {
         memset(&hbuf, 0, sizeof(hbuf));
         err = stury_jq_compile(a, ".[0].name", 9, &jprog);
         CHECK_EQ_U64(err.code, STURY_OK);
-        err = stury_jq_eval_ex(a, jprog, xlsx_out, xlsx_len, STURY_FORMAT_XLSX, &wopts, hub_emit_collect, &hbuf);
+        err = stury_jq_eval_ex(a, jprog, xlsx_out, xlsx_len, STURY_FORMAT_XLSX, &wopts, ext_emit_collect, &hbuf);
         CHECK_EQ_U64(err.code, STURY_OK);
         CHECK(hbuf.buf != NULL && strstr(hbuf.buf, "\"value\":\"ada\",\"path\":\"/0/name\"}") != NULL);
         CHECK(hbuf.buf != NULL && strstr(hbuf.buf, "\"line\":") == NULL);
@@ -1907,7 +1907,7 @@ static void test_hub_extensions(void) {
         memset(&hbuf, 0, sizeof(hbuf));
         err = stury_sql_compile(a, "SELECT name FROM _ WHERE dept = 'ops'", 37, &sprog);
         CHECK_EQ_U64(err.code, STURY_OK);
-        err = stury_sql_eval_ex(a, sprog, u8_ptr(jdata), strlen(jdata), STURY_FORMAT_JSON, &wopts, hub_emit_collect, &hbuf);
+        err = stury_sql_eval_ex(a, sprog, u8_ptr(jdata), strlen(jdata), STURY_FORMAT_JSON, &wopts, ext_emit_collect, &hbuf);
         CHECK_EQ_U64(err.code, STURY_OK);
         CHECK(hbuf.buf != NULL && strstr(hbuf.buf, "\"value\":{\"name\":\"bob\"}") != NULL);
         CHECK(hbuf.buf != NULL && strstr(hbuf.buf, "\"path\":\"/1\"") != NULL);
@@ -1918,7 +1918,7 @@ static void test_hub_extensions(void) {
         memset(&hbuf, 0, sizeof(hbuf));
         err = stury_sql_compile(a, "SELECT dept, COUNT(*) AS n FROM _ GROUP BY dept ORDER BY dept", 61, &sprog);
         CHECK_EQ_U64(err.code, STURY_OK);
-        err = stury_sql_eval_ex(a, sprog, u8_ptr(jdata), strlen(jdata), STURY_FORMAT_JSON, &wopts, hub_emit_collect, &hbuf);
+        err = stury_sql_eval_ex(a, sprog, u8_ptr(jdata), strlen(jdata), STURY_FORMAT_JSON, &wopts, ext_emit_collect, &hbuf);
         CHECK_EQ_U64(err.code, STURY_OK);
         CHECK(hbuf.buf != NULL && strstr(hbuf.buf, "{\"value\":{\"dept\":\"eng\",\"n\":1}}") != NULL);
         CHECK(hbuf.buf != NULL && strstr(hbuf.buf, "\"path\":") == NULL);
@@ -2097,7 +2097,7 @@ int main(void) {
     test_xpath_and_html_rewriter();
     test_zstd_capi();
     test_fmt_range();
-    test_hub_extensions();
+    test_extended_api();
 
     if (g_failures > 0) {
         fprintf(stderr, "c_consumer_test: %d/%d checks FAILED\n", g_failures, g_checks);
