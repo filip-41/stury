@@ -38,6 +38,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/setup-odin
         with:
+          need-llvm-tools: "true"
           need-sanitizers: "true"
       - name: Restore fuzz object cache (${{ matrix.suite }})
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -72,6 +73,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/setup-odin
         with:
+          need-llvm-tools: "true"
           need-sanitizers: "true"
       - name: Restore fuzz object cache (dispatch)
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -107,6 +109,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/setup-odin
         with:
+          need-llvm-tools: "true"
           need-sanitizers: "true"
       - name: Replay parallel target under ThreadSanitizer
         run: |
