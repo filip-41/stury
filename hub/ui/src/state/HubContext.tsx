@@ -35,7 +35,6 @@ import {
   fetchWorkspace,
   syncAllSources,
   syncSource,
-  toggleSourcePause,
   updateMcpConfig,
   updateRule,
   updateSavedQuery,
@@ -329,11 +328,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
       refreshSeqRef.current += 1;
       const nextStatus = source.paused ? 'active' : 'paused';
       try {
-        try {
-          await updateSource(source.id, { status: nextStatus });
-        } catch {
-          await toggleSourcePause(source.id, !source.paused);
-        }
+        await updateSource(source.id, { status: nextStatus });
         const srcs = await fetchSources();
         if (seq === sourceMutationSeqRef.current) {
           refreshSeqRef.current += 1;
@@ -443,111 +438,17 @@ export function HubProvider({ children }: { children: ReactNode }) {
     [pushToast],
   );
 
-  const cycleRuleAccess = useCallback(
-    async (rule: ExposureRule) => {
-      if (readOnlyRef.current) return;
-      const seq = ++rulesMutationSeqRef.current;
-      refreshSeqRef.current += 1;
-      const nextAccess: AccessLevel =
-        rule.access === 'read_write'
-          ? 'read_only'
-          : rule.access === 'read_only'
-            ? 'excluded'
-            : 'read_write';
-      try {
-        const res = await updateRule(rule.id, { access: nextAccess });
-        if (seq !== rulesMutationSeqRef.current) return;
-        refreshSeqRef.current += 1;
-        setRules(res.rules);
-        const fl = await fetchFiles();
-        if (seq !== rulesMutationSeqRef.current) return;
-        refreshSeqRef.current += 1;
-        setFiles(fl);
-      } catch (e) {
-        pushToast(
-          'Failed to update rule',
-          e instanceof Error ? e.message : String(e),
-          'error',
-        );
-      }
-    },
-    [pushToast],
-  );
-
-  const addRule = useCallback(
-    async (body: {
-      pattern: string;
-      source: string;
-      source_id?: string | null;
-      access: AccessLevel;
-      schema?: string;
-    }) => {
-      if (readOnlyRef.current) return;
-      const seq = ++rulesMutationSeqRef.current;
-      refreshSeqRef.current += 1;
-      try {
-        const res = await createRule(body);
-        if (seq !== rulesMutationSeqRef.current) return;
-        refreshSeqRef.current += 1;
-        setRules(res.rules);
-        const fl = await fetchFiles();
-        if (seq !== rulesMutationSeqRef.current) return;
-        refreshSeqRef.current += 1;
-        setFiles(fl);
-      } catch (e) {
-        pushToast(
-          'Failed to add rule',
-          e instanceof Error ? e.message : String(e),
-          'error',
-        );
-        throw e;
-      }
-    },
-    [pushToast],
-  );
-
-  const editRule = useCallback(
+  const mutateRules = useCallback(
     async (
-      id: string,
-      body: {
-        pattern?: string;
-        source?: string;
-        source_id?: string | null;
-        access?: AccessLevel;
-        schema?: string | null;
-      },
+      run: () => Promise<{ rules: ExposureRule[] }>,
+      errTitle: string,
+      opts?: { rethrow?: boolean; successToast?: string },
     ) => {
       if (readOnlyRef.current) return;
       const seq = ++rulesMutationSeqRef.current;
       refreshSeqRef.current += 1;
       try {
-        const res = await updateRule(id, body);
-        if (seq !== rulesMutationSeqRef.current) return;
-        refreshSeqRef.current += 1;
-        setRules(res.rules);
-        const fl = await fetchFiles();
-        if (seq !== rulesMutationSeqRef.current) return;
-        refreshSeqRef.current += 1;
-        setFiles(fl);
-      } catch (e) {
-        pushToast(
-          'Failed to update rule',
-          e instanceof Error ? e.message : String(e),
-          'error',
-        );
-        throw e;
-      }
-    },
-    [pushToast],
-  );
-
-  const removeRule = useCallback(
-    async (id: string) => {
-      if (readOnlyRef.current) return;
-      const seq = ++rulesMutationSeqRef.current;
-      refreshSeqRef.current += 1;
-      try {
-        const res = await deleteRule(id);
+        const res = await run();
         if (seq === rulesMutationSeqRef.current) {
           refreshSeqRef.current += 1;
           setRules(res.rules);
@@ -557,16 +458,69 @@ export function HubProvider({ children }: { children: ReactNode }) {
             setFiles(fl);
           }
         }
-        pushToast('Exposure rule removed', undefined, 'info');
+        if (opts?.successToast) pushToast(opts.successToast, undefined, 'info');
       } catch (e) {
         pushToast(
-          'Failed to delete rule',
+          errTitle,
           e instanceof Error ? e.message : String(e),
           'error',
         );
+        if (opts?.rethrow) throw e;
       }
     },
     [pushToast],
+  );
+
+  const cycleRuleAccess = useCallback(
+    (rule: ExposureRule) => {
+      const nextAccess: AccessLevel =
+        rule.access === 'read_write'
+          ? 'read_only'
+          : rule.access === 'read_only'
+            ? 'excluded'
+            : 'read_write';
+      return mutateRules(
+        () => updateRule(rule.id, { access: nextAccess }),
+        'Failed to update rule',
+      );
+    },
+    [mutateRules],
+  );
+
+  const addRule = useCallback(
+    (body: {
+      pattern: string;
+      source: string;
+      source_id?: string | null;
+      access: AccessLevel;
+      schema?: string;
+    }) => mutateRules(() => createRule(body), 'Failed to add rule', { rethrow: true }),
+    [mutateRules],
+  );
+
+  const editRule = useCallback(
+    (
+      id: string,
+      body: {
+        pattern?: string;
+        source?: string;
+        source_id?: string | null;
+        access?: AccessLevel;
+        schema?: string | null;
+      },
+    ) =>
+      mutateRules(() => updateRule(id, body), 'Failed to update rule', {
+        rethrow: true,
+      }),
+    [mutateRules],
+  );
+
+  const removeRule = useCallback(
+    (id: string) =>
+      mutateRules(() => deleteRule(id), 'Failed to delete rule', {
+        successToast: 'Exposure rule removed',
+      }),
+    [mutateRules],
   );
 
   const toggleFileAccess = useCallback(
@@ -598,37 +552,26 @@ export function HubProvider({ children }: { children: ReactNode }) {
   const saveQuery = useCallback(
     async (body: SaveQueryInput): Promise<SavedQuery | null> => {
       if (readOnlyRef.current) return null;
+      const payload = {
+        name: body.name,
+        lang: body.lang,
+        expr: body.expr,
+        file: body.file,
+        description: body.description,
+      };
       try {
         if (body.id) {
-          const updated = await updateSavedQuery(body.id, {
-            name: body.name,
-            lang: body.lang,
-            expr: body.expr,
-            file: body.file,
-            description: body.description,
-          });
-          setSavedQueries((prev) =>
-            prev.map((q) => (q.id === updated.id ? updated : q)),
-          );
+          const updated = await updateSavedQuery(body.id, payload);
+          setSavedQueries((prev) => prev.map((q) => (q.id === updated.id ? updated : q)));
           pushToast('Saved query updated', updated.name);
           return updated;
         }
-        const created = await createSavedQuery({
-          name: body.name,
-          lang: body.lang,
-          expr: body.expr,
-          file: body.file,
-          description: body.description,
-        });
+        const created = await createSavedQuery(payload);
         setSavedQueries((prev) => [created, ...prev]);
         pushToast('Query saved', created.name);
         return created;
       } catch (e) {
-        pushToast(
-          'Failed to save query',
-          e instanceof Error ? e.message : String(e),
-          'error',
-        );
+        pushToast('Failed to save query', e instanceof Error ? e.message : String(e), 'error');
         return null;
       }
     },
@@ -694,68 +637,20 @@ export function HubProvider({ children }: { children: ReactNode }) {
 
   const value = useMemo<HubContextValue>(
     () => ({
-      workspace,
-      files,
-      schemaFiles,
-      sources,
-      mountedSourceIds,
-      rules,
-      mcpConfig,
-      savedQueries,
-      workspaceError,
-      sseConnected,
-      reloadNonce,
-      readOnly,
-      enabledToolsCount,
-      loadHubState,
-      bumpReloadNonce,
-      connectLocalSource,
-      syncAll,
-      syncOneSource,
-      toggleSourcePause: handleToggleSourcePause,
-      removeSource,
-      toggleAutoSync,
-      toggleTool,
-      cycleRuleAccess,
-      addRule,
-      editRule,
-      removeRule,
-      toggleFileAccess,
-      saveQuery,
-      renameSavedQuery,
-      removeSavedQuery,
+      workspace, files, schemaFiles, sources, mountedSourceIds, rules, mcpConfig,
+      savedQueries, workspaceError, sseConnected, reloadNonce, readOnly, enabledToolsCount,
+      loadHubState, bumpReloadNonce, connectLocalSource, syncAll, syncOneSource,
+      toggleSourcePause: handleToggleSourcePause, removeSource, toggleAutoSync, toggleTool,
+      cycleRuleAccess, addRule, editRule, removeRule, toggleFileAccess,
+      saveQuery, renameSavedQuery, removeSavedQuery,
     }),
     [
-      workspace,
-      files,
-      schemaFiles,
-      sources,
-      mountedSourceIds,
-      rules,
-      mcpConfig,
-      savedQueries,
-      workspaceError,
-      sseConnected,
-      reloadNonce,
-      readOnly,
-      enabledToolsCount,
-      loadHubState,
-      bumpReloadNonce,
-      connectLocalSource,
-      syncAll,
-      syncOneSource,
-      handleToggleSourcePause,
-      removeSource,
-      toggleAutoSync,
-      toggleTool,
-      cycleRuleAccess,
-      addRule,
-      editRule,
-      removeRule,
-      toggleFileAccess,
-      saveQuery,
-      renameSavedQuery,
-      removeSavedQuery,
+      workspace, files, schemaFiles, sources, mountedSourceIds, rules, mcpConfig,
+      savedQueries, workspaceError, sseConnected, reloadNonce, readOnly, enabledToolsCount,
+      loadHubState, bumpReloadNonce, connectLocalSource, syncAll, syncOneSource,
+      handleToggleSourcePause, removeSource, toggleAutoSync, toggleTool,
+      cycleRuleAccess, addRule, editRule, removeRule, toggleFileAccess,
+      saveQuery, renameSavedQuery, removeSavedQuery,
     ],
   );
 

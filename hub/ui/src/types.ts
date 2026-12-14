@@ -239,45 +239,35 @@ export interface SchemaInferResponse {
   schema: string;
 }
 
-export interface ConvertRequest {
+export interface FormatWriteOptions {
+  compact?: boolean;
+  indent?: number;
+  tab?: boolean;
+  sort_keys?: boolean;
+  ascii?: boolean;
+  delim?: string;
+  no_header?: boolean;
+  crlf?: boolean;
+  grow_header?: boolean;
+  yaml_dialect?: 'core' | 'json' | 'failsafe' | '1.1';
+  xml_root?: string;
+  allow_mixed?: boolean;
+  out_sheet?: string;
+}
+
+export interface ConvertRequest extends FormatWriteOptions {
   path: string;
   sheet?: string;
   table?: string;
   range?: string;
   defined_name?: string;
   to: string;
-  compact?: boolean;
-  indent?: number;
-  tab?: boolean;
-  sort_keys?: boolean;
-  ascii?: boolean;
-  delim?: string;
-  no_header?: boolean;
-  crlf?: boolean;
-  grow_header?: boolean;
-  yaml_dialect?: 'core' | 'json' | 'failsafe' | '1.1';
-  xml_root?: string;
-  allow_mixed?: boolean;
-  out_sheet?: string;
   infer?: boolean;
 }
 
-export interface FormatRequest {
+export interface FormatRequest extends FormatWriteOptions {
   value: unknown;
   to: string;
-  compact?: boolean;
-  indent?: number;
-  tab?: boolean;
-  sort_keys?: boolean;
-  ascii?: boolean;
-  delim?: string;
-  no_header?: boolean;
-  crlf?: boolean;
-  grow_header?: boolean;
-  yaml_dialect?: 'core' | 'json' | 'failsafe' | '1.1';
-  xml_root?: string;
-  allow_mixed?: boolean;
-  out_sheet?: string;
 }
 
 export interface ConvertResponse {
@@ -331,7 +321,6 @@ export interface DirectoryEntry {
   name: string;
   path: string;
   is_mounted?: boolean;
-  has_children?: boolean;
 }
 
 export interface DirectoryBrowseResponse {

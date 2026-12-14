@@ -1,8 +1,6 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
-  Check,
-  Copy,
   Cpu,
   Lock,
   Radio,
@@ -10,8 +8,9 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import type { McpConfigResponse, SourceInfo, WorkspaceInfo } from '../types';
-import { useCopyFeedback } from '../hooks/useCopyFeedback';
-import { hasOpenModal } from './ui/Modal';
+import { getMcpHttpUrl } from '../api';
+import { useAnchoredPopover } from '../hooks/useAnchoredPopover';
+import { CopyButton } from './ui/CopyButton';
 import { RelativeTime } from './ui/RelativeTime';
 
 interface StatusIndicatorsProps {
@@ -39,51 +38,28 @@ export function StatusIndicators({
 }: StatusIndicatorsProps) {
   const [open, setOpen] = useState(false);
   const [syncing, setSyncing] = useState(false);
-  const [coords, setCoords] = useState<{ left: number; top: number } | null>(null);
-  const { copied: copiedUrl, copy } = useCopyFeedback(1400);
   const closeTimerRef = useRef<number | null>(null);
   const syncTimerRef = useRef<number | null>(null);
   const openedByHoverRef = useRef(false);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
-  const popoverRef = useRef<HTMLDivElement | null>(null);
 
   const POPOVER_W = 276;
-  const POPOVER_EST_H = 310;
 
-  const computeCoords = useCallback(() => {
-    const el = triggerRef.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    // Trigger hidden across responsive breakpoint resize -> close popover
-    if (rect.width === 0 && rect.height === 0) {
-      setOpen(false);
-      openedByHoverRef.current = false;
-      return;
-    }
-    const pad = 10;
-    const measuredH = popoverRef.current?.offsetHeight || POPOVER_EST_H;
-    const maxTop = Math.max(pad, window.innerHeight - measuredH - pad);
+  const closePopover = useCallback(() => {
+    openedByHoverRef.current = false;
+    setOpen(false);
+  }, []);
 
-    if (placement === 'right') {
-      const left = Math.max(
-        pad,
-        Math.min(rect.right + 10, window.innerWidth - POPOVER_W - pad),
-      );
-      const top = Math.max(pad, Math.min(rect.bottom - measuredH, maxTop));
-      setCoords((prev) =>
-        prev && prev.left === left && prev.top === top ? prev : { left, top },
-      );
-    } else {
-      const left = Math.max(
-        pad,
-        Math.min(rect.right - POPOVER_W, window.innerWidth - POPOVER_W - pad),
-      );
-      const top = Math.max(pad, Math.min(rect.bottom + 8, maxTop));
-      setCoords((prev) =>
-        prev && prev.left === left && prev.top === top ? prev : { left, top },
-      );
-    }
-  }, [placement]);
+  const { popoverRef, coords } = useAnchoredPopover({
+    open,
+    onClose: closePopover,
+    placement: placement === 'right' ? 'right-end' : 'bottom-end',
+    anchorRef: triggerRef,
+    estWidth: POPOVER_W,
+    estHeight: 310,
+    pad: 10,
+    gap: placement === 'right' ? 10 : 8,
+  });
 
   const clearCloseTimer = () => {
     if (closeTimerRef.current !== null) {
@@ -95,63 +71,14 @@ export function StatusIndicators({
   const handleOpen = (fromHover: boolean) => {
     clearCloseTimer();
     openedByHoverRef.current = fromHover;
-    computeCoords();
     setOpen(true);
   };
 
   const handleScheduleClose = () => {
     if (!openedByHoverRef.current) return;
     clearCloseTimer();
-    closeTimerRef.current = window.setTimeout(() => {
-      setOpen(false);
-      openedByHoverRef.current = false;
-    }, 180);
+    closeTimerRef.current = window.setTimeout(closePopover, 180);
   };
-
-  // Re-measure actual rendered height on open & content resizes
-  useLayoutEffect(() => {
-    if (!open) return;
-    computeCoords();
-    const pop = popoverRef.current;
-    if (!pop || typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(() => computeCoords());
-    ro.observe(pop);
-    return () => ro.disconnect();
-  }, [open, computeCoords]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onDocDown = (e: PointerEvent) => {
-      const t = e.target as Node;
-      if (
-        triggerRef.current?.contains(t) ||
-        popoverRef.current?.contains(t)
-      ) {
-        return;
-      }
-      openedByHoverRef.current = false;
-      setOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (hasOpenModal()) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        openedByHoverRef.current = false;
-        setOpen(false);
-      }
-    };
-    const onResize = () => computeCoords();
-    document.addEventListener('pointerdown', onDocDown);
-    window.addEventListener('keydown', onKey, true);
-    window.addEventListener('resize', onResize);
-    return () => {
-      document.removeEventListener('pointerdown', onDocDown);
-      window.removeEventListener('keydown', onKey, true);
-      window.removeEventListener('resize', onResize);
-    };
-  }, [open, computeCoords]);
 
   useEffect(() => {
     return () => {
@@ -164,7 +91,7 @@ export function StatusIndicators({
     workspace?.mcp_enabled_tools ?? mcpConfig?.enabled_tools.length ?? 0;
   const totalTools =
     workspace?.mcp_total_tools ?? mcpConfig?.tools.length ?? enabledTools;
-  const mcpUrl = `${window.location.origin}${mcpConfig?.endpoint_path ?? workspace?.mcp_endpoint ?? '/mcp'}`;
+  const mcpUrl = getMcpHttpUrl(mcpConfig, workspace);
   const activeSources = sources.filter((s) => !s.paused).length;
   const pausedSources = sources.length - activeSources;
   const autoSync = mcpConfig?.auto_sync ?? workspace?.auto_sync ?? true;
@@ -188,37 +115,39 @@ export function StatusIndicators({
     });
   };
 
-  // Single overall health dot color
-  const dotColor = hasError
-    ? 'bg-error'
-    : !sseConnected || syncing || pausedSources > 0
-      ? 'bg-warning'
-      : 'bg-success';
-
-  const dotGlow = hasError
-    ? 'shadow-[0_0_8px_rgba(251,113,133,0.6)]'
-    : !sseConnected || syncing || pausedSources > 0
-      ? 'shadow-[0_0_8px_rgba(251,191,36,0.55)]'
-      : 'shadow-[0_0_8px_rgba(52,211,153,0.55)]';
-
-  const statusLabel = hasError
-    ? 'Workspace error'
+  const healthState = hasError
+    ? {
+        dot: 'bg-error shadow-[0_0_8px_rgba(251,113,133,0.6)]',
+        label: 'Workspace error',
+      }
     : syncing
-      ? 'Syncing workspace'
+      ? {
+          dot: 'bg-warning shadow-[0_0_8px_rgba(251,191,36,0.55)]',
+          label: 'Syncing workspace',
+        }
       : !sseConnected
-        ? 'Reconnecting live sync'
+        ? {
+            dot: 'bg-warning shadow-[0_0_8px_rgba(251,191,36,0.55)]',
+            label: 'Reconnecting live sync',
+          }
         : pausedSources > 0
-          ? 'Online (source paused)'
-          : 'All systems operational';
+          ? {
+              dot: 'bg-warning shadow-[0_0_8px_rgba(251,191,36,0.55)]',
+              label: 'Online (source paused)',
+            }
+          : {
+              dot: 'bg-success shadow-[0_0_8px_rgba(52,211,153,0.55)]',
+              label: 'All systems operational',
+            };
 
   return (
     <>
       <button
         ref={triggerRef}
         type="button"
-        aria-label={`Hub status: ${statusLabel}`}
+        aria-label={`Hub status: ${healthState.label}`}
         aria-expanded={open}
-        title={statusLabel}
+        title={healthState.label}
         onPointerEnter={(e) => {
           if (e.pointerType !== 'mouse') return;
           if (!open) handleOpen(true);
@@ -241,7 +170,7 @@ export function StatusIndicators({
         }}
         className="relative w-8 h-8 flex items-center justify-center rounded-sm hover:bg-surface-container/60 transition-colors"
       >
-        <span className={`relative w-2 h-2 rounded-full ${dotColor} ${dotGlow}`}>
+        <span className={`relative w-2 h-2 rounded-full ${healthState.dot}`}>
           {syncing && (
             <span className="animate-sync-ring absolute inset-0 rounded-full bg-warning" />
           )}
@@ -281,18 +210,14 @@ export function StatusIndicators({
                 <code className="font-mono text-[10.5px] text-primary truncate">
                   {mcpUrl}
                 </code>
-                <button
-                  type="button"
-                  onClick={() => void copy(mcpUrl)}
+                <CopyButton
+                  text={mcpUrl}
                   title="Copy MCP URL"
+                  durationMs={1400}
+                  iconClassName="w-3 h-3"
+                  checkClassName="text-success"
                   className="p-0.5 rounded-xs text-on-surface-variant hover:text-primary shrink-0"
-                >
-                  {copiedUrl ? (
-                    <Check className="animate-check-pop w-3 h-3 text-success" />
-                  ) : (
-                    <Copy className="w-3 h-3" />
-                  )}
-                </button>
+                />
               </div>
               <button
                 type="button"
@@ -335,7 +260,7 @@ export function StatusIndicators({
               <div className="flex items-center justify-between text-[11px]">
                 <span className="text-on-surface-variant">libstury</span>
                 <span className="font-mono text-on-surface">
-                  v{workspace?.stury_version ?? '0.4.4'}
+                  {workspace?.stury_version ? `v${workspace.stury_version}` : '—'}
                 </span>
               </div>
               {workspace?.root_path && (

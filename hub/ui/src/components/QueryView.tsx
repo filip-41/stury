@@ -282,10 +282,6 @@ export function QueryView({
     [lang, expr, inputPath],
   );
 
-  const langRef = useRef(lang);
-  langRef.current = lang;
-  const exprRef = useRef(expr);
-  exprRef.current = expr;
   const executeRef = useRef(execute);
   executeRef.current = execute;
   const onConsumeRunNonceRef = useRef(onConsumeRunNonce);
@@ -298,14 +294,12 @@ export function QueryView({
     lastHandledNonceRef.current = runNonce;
     let settled = false;
     let cleanedUp = false;
-    void executeRef
-      .current(langRef.current, exprRef.current)
-      .finally(() => {
-        settled = true;
-        if (!cleanedUp) {
-          onConsumeRunNonceRef.current?.();
-        }
-      });
+    void executeRef.current().finally(() => {
+      settled = true;
+      if (!cleanedUp) {
+        onConsumeRunNonceRef.current?.();
+      }
+    });
     return () => {
       cleanedUp = true;
       if (!settled) {
@@ -497,22 +491,28 @@ export function QueryView({
     }
   };
 
+  const requireFormatted = async (
+    action: string,
+  ): Promise<ConvertResponse | null> => {
+    const ensured = await ensureFormatted();
+    if (!ensured.res) {
+      onNotify(
+        `${action} failed`,
+        ensured.error ??
+          `Could not format output as ${fmtOpts.target.toUpperCase()}`,
+        'error',
+      );
+      return null;
+    }
+    return ensured.res;
+  };
+
   const handleCopyResult = async () => {
     if (!result) return;
-    let formatted = outputMode === 'format' ? formattedRes : null;
-    if (!formatted) {
-      const ensured = await ensureFormatted();
-      if (!ensured.res) {
-        onNotify(
-          'Copy failed',
-          ensured.error ?? `Could not format output as ${fmtOpts.target.toUpperCase()}`,
-          'error',
-        );
-        return;
-      }
-      formatted = ensured.res;
-    }
-    if (formatted.is_binary) return;
+    const formatted =
+      (outputMode === 'format' ? formattedRes : null) ??
+      (await requireFormatted('Copy'));
+    if (!formatted || formatted.is_binary) return;
     const ok = await copy(formatted.content ?? '');
     if (ok) {
       onNotify(
@@ -524,33 +524,16 @@ export function QueryView({
 
   const handleDownloadResult = async () => {
     if (!result) return;
-    const ensured = await ensureFormatted();
-    if (!ensured.res) {
-      onNotify(
-        'Download failed',
-        ensured.error ?? `Could not format output as ${fmtOpts.target.toUpperCase()}`,
-        'error',
-      );
-      return;
-    }
+    const formatted = await requireFormatted('Download');
+    if (!formatted) return;
     const meta = ALL_SPECS.find((s) => s.id === fmtOpts.target);
     const ext = meta?.ext ?? fmtOpts.target.split(':')[0];
-    const filename = `query-result.${ext}`;
-    downloadConvertResponse(ensured.res, filename);
+    downloadConvertResponse(formatted, `query-result.${ext}`);
   };
 
   const handleOpenExportModal = async () => {
     if (readOnly || !result) return;
-    const ensured = await ensureFormatted();
-    if (!ensured.res) {
-      onNotify(
-        'Export failed',
-        ensured.error ?? `Could not format output as ${fmtOpts.target.toUpperCase()}`,
-        'error',
-      );
-      return;
-    }
-    setExportModalOpen(true);
+    if (await requireFormatted('Export')) setExportModalOpen(true);
   };
 
   const openSaveQueryModal = () => {
@@ -586,30 +569,6 @@ export function QueryView({
   }, [fmtOpts.target]);
 
   const exportOpen = exportModalOpen && Boolean(formattedRes);
-  const exportModalPresence = usePresence(exportOpen, 160);
-  const lastExportPayloadRef = useRef<{
-    title: string;
-    suggestedPath: string;
-    content: string;
-    isBase64: boolean;
-    byteLen: number;
-  } | null>(null);
-  if (exportOpen && formattedRes) {
-    lastExportPayloadRef.current = {
-      title: `Export Query Result (${fmtOpts.target.toUpperCase()})`,
-      suggestedPath: `query-result.${exportExt}`,
-      content: formattedRes.is_binary
-        ? (formattedRes.base64 ?? '')
-        : (formattedRes.content ?? ''),
-      isBase64: Boolean(formattedRes.is_binary),
-      byteLen: formattedRes.byte_len,
-    };
-  }
-  useEffect(() => {
-    if (!exportModalPresence.mounted) {
-      lastExportPayloadRef.current = null;
-    }
-  }, [exportModalPresence.mounted]);
 
   const previewNativeSnippet = useMemo(() => {
     if (!previewRaw?.content) return '';
@@ -996,8 +955,8 @@ export function QueryView({
           className={`${
             previewPresence.exiting
               ? 'animate-drawer-right-out pointer-events-none'
-              : 'animate-drawer-right-in lg:static lg:shadow-none'
-          } absolute inset-y-0 right-0 z-20 w-full max-w-[400px] lg:w-[380px] shrink-0 bg-surface-container-low border-l border-outline-variant flex flex-col shadow-2xl`}
+              : 'animate-drawer-right-in lg:static'
+          } absolute inset-y-0 right-0 z-20 w-full max-w-[400px] lg:w-[380px] shrink-0 bg-surface-container-low border-l border-outline-variant flex flex-col shadow-2xl lg:shadow-none`}
         >
           <header className="px-3.5 py-2.5 border-b border-outline-variant flex items-center justify-between gap-2 shrink-0">
             <div className="min-w-0 flex items-center gap-2">
@@ -1120,7 +1079,9 @@ export function QueryView({
                               >
                                 {v === null || v === undefined
                                   ? 'null'
-                                  : String(v)}
+                                  : typeof v === 'object'
+                                    ? JSON.stringify(v)
+                                    : String(v)}
                               </td>
                             );
                           })}
@@ -1255,20 +1216,23 @@ export function QueryView({
         </footer>
       </Modal>
 
-      {/* Presence-mounted Save Query Output Modal (preserves 160ms exit, zero work when closed) */}
-      {exportModalPresence.mounted && lastExportPayloadRef.current && (
-        <SaveToWorkspaceModal
-          open={exportOpen}
-          title={lastExportPayloadRef.current.title}
-          suggestedPath={lastExportPayloadRef.current.suggestedPath}
-          content={lastExportPayloadRef.current.content}
-          isBase64={lastExportPayloadRef.current.isBase64}
-          byteLen={lastExportPayloadRef.current.byteLen}
-          readOnly={readOnly}
-          onClose={() => setExportModalOpen(false)}
-          onSaved={(res, openInTab) => onFileSaved(res, openInTab)}
-        />
-      )}
+      <SaveToWorkspaceModal
+        open={exportOpen}
+        title={`Export Query Result (${fmtOpts.target.toUpperCase()})`}
+        suggestedPath={`query-result.${exportExt}`}
+        content={
+          exportOpen && formattedRes
+            ? formattedRes.is_binary
+              ? (formattedRes.base64 ?? '')
+              : (formattedRes.content ?? '')
+            : ''
+        }
+        isBase64={Boolean(formattedRes?.is_binary)}
+        byteLen={formattedRes?.byte_len}
+        readOnly={readOnly}
+        onClose={() => setExportModalOpen(false)}
+        onSaved={onFileSaved}
+      />
     </div>
   );
 }

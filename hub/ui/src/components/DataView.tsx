@@ -576,6 +576,12 @@ function renderScalar(value: unknown) {
   );
 }
 
+function objectEntries(val: unknown): Array<readonly [string, unknown]> {
+  return Array.isArray(val)
+    ? val.map((v, i) => [String(i), v] as const)
+    : Object.entries(val as Record<string, unknown>);
+}
+
 function summarizeContainer(val: unknown): string {
   if (Array.isArray(val)) return `[${val.length}]`;
   if (val && typeof val === 'object') {
@@ -608,9 +614,7 @@ function TreeBranch({
     return renderScalar(value);
   }
 
-  const entries = Array.isArray(value)
-    ? value.map((v, i) => [String(i), v] as const)
-    : Object.entries(value as Record<string, unknown>);
+  const entries = objectEntries(value);
 
   const visibleCount = visibleCounts.get(pointer) ?? 0;
   const renderedEntries = entries.slice(0, visibleCount);
@@ -705,7 +709,7 @@ function TreeBranch({
   );
 }
 
-export function StructuredTree({
+function StructuredTree({
   value,
   pointer,
   readOnly = false,
@@ -739,9 +743,7 @@ export function StructuredTree({
 
     const visit = (val: unknown, ptr: string, depth: number) => {
       if (val === null || val === undefined || typeof val !== 'object') return;
-      const entries = Array.isArray(val)
-        ? val.map((v, i) => [String(i), v] as const)
-        : Object.entries(val as Record<string, unknown>);
+      const entries = objectEntries(val);
 
       const take = Math.min(entries.length, remaining);
       counts.set(ptr, take);

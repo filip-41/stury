@@ -13,6 +13,7 @@ import {
   Terminal,
   Workflow,
   X,
+  type LucideIcon,
 } from 'lucide-react';
 import type {
   FileEntry,
@@ -29,8 +30,6 @@ import { useActivity } from '../state/ActivityContext';
 import { useEditor } from '../state/EditorContext';
 import { useHub } from '../state/HubContext';
 import { Modal } from './ui/Modal';
-
-export type { NavSection };
 
 export interface CommandAction {
   id: string;
@@ -51,6 +50,23 @@ export interface CommandAction {
     | 'key';
   onSelect: () => void;
 }
+
+const COMMAND_ICONS: Record<
+  CommandAction['icon'],
+  { Icon: LucideIcon; cls: string }
+> = {
+  pool: { Icon: Network, cls: 'text-primary' },
+  mcp: { Icon: Radio, cls: 'text-secondary' },
+  activity: { Icon: Activity, cls: 'text-success' },
+  explorer: { Icon: FolderOpen, cls: 'text-primary' },
+  query: { Icon: Terminal, cls: 'text-primary' },
+  schema: { Icon: Workflow, cls: 'text-secondary' },
+  file: { Icon: FileCode2, cls: 'text-on-surface-variant' },
+  sheet: { Icon: FileSpreadsheet, cls: 'text-success' },
+  table: { Icon: Table2, cls: 'text-secondary' },
+  column: { Icon: Columns3, cls: 'text-primary' },
+  key: { Icon: Hash, cls: 'text-warning' },
+};
 
 interface QuickCommandModalProps {
   open: boolean;
@@ -397,32 +413,8 @@ export function QuickCommandModal({
   }, [selectedIdx]);
 
   const renderIcon = (kind: CommandAction['icon']) => {
-    switch (kind) {
-      case 'pool':
-        return <Network className="w-3.5 h-3.5 text-primary shrink-0" />;
-      case 'mcp':
-        return <Radio className="w-3.5 h-3.5 text-secondary shrink-0" />;
-      case 'activity':
-        return <Activity className="w-3.5 h-3.5 text-success shrink-0" />;
-      case 'explorer':
-        return <FolderOpen className="w-3.5 h-3.5 text-primary shrink-0" />;
-      case 'query':
-        return <Terminal className="w-3.5 h-3.5 text-primary shrink-0" />;
-      case 'schema':
-        return <Workflow className="w-3.5 h-3.5 text-secondary shrink-0" />;
-      case 'sheet':
-        return <FileSpreadsheet className="w-3.5 h-3.5 text-success shrink-0" />;
-      case 'table':
-        return <Table2 className="w-3.5 h-3.5 text-secondary shrink-0" />;
-      case 'column':
-        return <Columns3 className="w-3.5 h-3.5 text-primary shrink-0" />;
-      case 'key':
-        return <Hash className="w-3.5 h-3.5 text-warning shrink-0" />;
-      default:
-        return (
-          <FileCode2 className="w-3.5 h-3.5 text-on-surface-variant shrink-0" />
-        );
-    }
+    const { Icon, cls } = COMMAND_ICONS[kind];
+    return <Icon className={`w-3.5 h-3.5 shrink-0 ${cls}`} />;
   };
 
   const runSelected = (item: CommandAction | undefined) => {

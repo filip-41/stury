@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import {
   isDsvSpec,
   isFlatIndentSpec,
@@ -22,413 +23,320 @@ export interface FormatOptionsBarProps {
   variant?: 'bar' | 'popover' | 'inline';
 }
 
+function OptionCheck({
+  label,
+  checked,
+  onChange,
+  popover = false,
+  className = '',
+}: {
+  label: string;
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  popover?: boolean;
+  className?: string;
+}) {
+  const input = (
+    <input
+      type="checkbox"
+      checked={checked}
+      onChange={(e) => onChange(e.target.checked)}
+      className={`accent-primary ${popover ? 'rounded-xs' : 'rounded-sm'}`}
+    />
+  );
+  return (
+    <label
+      className={`${
+        popover
+          ? 'flex items-center justify-between gap-2'
+          : 'inline-flex items-center gap-1.5'
+      } cursor-pointer select-none ${className}`}
+    >
+      {popover ? (
+        <>
+          <span>{label}</span>
+          {input}
+        </>
+      ) : (
+        <>
+          {input}
+          <span>{label}</span>
+        </>
+      )}
+    </label>
+  );
+}
+
+function OptionField({
+  label,
+  popover,
+  children,
+}: {
+  label: string;
+  popover: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <label
+      className={
+        popover
+          ? 'flex items-center justify-between gap-2'
+          : 'inline-flex items-center gap-1.5'
+      }
+    >
+      <span>{label}</span>
+      {children}
+    </label>
+  );
+}
+
 export function FormatOptionsBar({
-  options,
+  options: o,
   sourceFormat,
   variant = 'bar',
 }: FormatOptionsBarProps) {
-  const {
-    target,
-    layout,
-    setLayout,
-    flatIndent,
-    setFlatIndent,
-    sortKeys,
-    setSortKeys,
-    ascii,
-    setAscii,
-    delimPreset,
-    setDelimPreset,
-    customDelim,
-    setCustomDelim,
-    noHeader,
-    setNoHeader,
-    crlf,
-    setCrlf,
-    growHeader,
-    setGrowHeader,
-    xmlRoot,
-    setXmlRoot,
-    allowMixed,
-    setAllowMixed,
-    yamlDialect,
-    setYamlDialect,
-    outSheet,
-    setOutSheet,
-    inferTypes,
-    setInferTypes,
-  } = options;
+  const { target } = o;
 
   if (variant === 'inline') {
+    const inputCls =
+      'px-1.5 py-1 rounded-sm bg-surface border border-outline-variant font-mono text-[11px] text-on-surface focus:outline-none focus:border-primary';
     return (
       <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-on-surface-variant">
         {target === 'plain' && (
           <input
             type="text"
             maxLength={1}
-            value={delimPreset === 'custom' ? customDelim : delimPreset}
+            value={o.delimPreset === 'custom' ? o.customDelim : o.delimPreset}
             onChange={(e) => {
-              setDelimPreset('custom');
-              setCustomDelim(e.target.value);
+              o.setDelimPreset('custom');
+              o.setCustomDelim(e.target.value);
             }}
             placeholder="|"
             title="Plain DSV delimiter"
             aria-label="Plain DSV delimiter"
-            className="w-8 text-center px-1 py-1 rounded-sm bg-surface border border-outline-variant font-mono text-[11px] text-on-surface placeholder:text-on-surface-variant/50 focus:outline-none focus:border-primary"
+            className={`w-8 text-center px-1 placeholder:text-on-surface-variant/50 ${inputCls}`}
           />
         )}
         {target === 'xml' && (
           <input
             type="text"
-            value={xmlRoot}
-            onChange={(e) => setXmlRoot(e.target.value)}
+            value={o.xmlRoot}
+            onChange={(e) => o.setXmlRoot(e.target.value)}
             placeholder="results"
             title="XML root element"
             aria-label="XML root element"
-            className="w-20 px-1.5 py-1 rounded-sm bg-surface border border-outline-variant font-mono text-[11px] text-on-surface focus:outline-none focus:border-primary"
+            className={`w-20 ${inputCls}`}
           />
         )}
         {isSheetSpec(target) && (
           <input
             type="text"
-            value={outSheet}
-            onChange={(e) => setOutSheet(e.target.value)}
+            value={o.outSheet}
+            onChange={(e) => o.setOutSheet(e.target.value)}
             placeholder="Sheet1"
             title="Output sheet name"
             aria-label="Output sheet name"
-            className="w-20 px-1.5 py-1 rounded-sm bg-surface border border-outline-variant font-mono text-[11px] text-on-surface focus:outline-none focus:border-primary"
+            className={`w-20 ${inputCls}`}
           />
         )}
         {isPrettyIndentSpec(target) && (
-          <label className="inline-flex items-center gap-1 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={layout === 'compact'}
-              onChange={(e) =>
-                setLayout(e.target.checked ? 'compact' : 'pretty2')
-              }
-              className="accent-primary rounded-xs"
-            />
-            <span>Compact</span>
-          </label>
+          <OptionCheck
+            label="Compact"
+            checked={o.layout === 'compact'}
+            onChange={(v) => o.setLayout(v ? 'compact' : 'pretty2')}
+            className="gap-1"
+          />
         )}
         {isDsvSpec(target) && (
-          <label className="inline-flex items-center gap-1 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={noHeader}
-              onChange={(e) => setNoHeader(e.target.checked)}
-              className="accent-primary rounded-xs"
-            />
-            <span>No header</span>
-          </label>
+          <OptionCheck
+            label="No header"
+            checked={o.noHeader}
+            onChange={o.setNoHeader}
+            className="gap-1"
+          />
         )}
       </div>
     );
   }
 
-  if (variant === 'popover') {
-    return (
-      <div className="space-y-2.5 text-xs text-on-surface-variant">
-        {isPrettyIndentSpec(target) && (
-          <label className="flex items-center justify-between gap-2">
-            <span>Layout</span>
-            <select
-              value={isYamlSpec(target) && layout === 'tab' ? 'pretty2' : layout}
-              onChange={(e) => setLayout(e.target.value as LayoutMode)}
-              className="bg-surface border border-outline-variant rounded-xs px-2 py-0.5 text-xs text-on-surface"
-            >
-              <option value="pretty2">Pretty (2)</option>
-              <option value="pretty4">Pretty (4)</option>
-              {!isYamlSpec(target) && <option value="tab">Tabs</option>}
-              <option value="compact">Compact</option>
-            </select>
-          </label>
-        )}
+  const isPop = variant === 'popover';
+  const selectCls = isPop
+    ? 'bg-surface border border-outline-variant rounded-xs px-2 py-0.5 text-xs text-on-surface'
+    : 'bg-surface-container border border-outline-variant rounded-sm px-2 py-0.5 text-xs text-on-surface focus:outline-none focus:border-primary';
+  const textCls = isPop
+    ? 'font-mono bg-surface border border-outline-variant rounded-xs px-1.5 py-0.5 text-xs text-on-surface'
+    : 'bg-surface-container border border-outline-variant rounded-sm px-2 py-0.5 text-xs font-mono text-on-surface placeholder:text-on-surface-variant/50 focus:outline-none focus:border-primary';
 
-        {isFlatIndentSpec(target) && (
-          <label className="flex items-center justify-between gap-2">
-            <span>Indent</span>
-            <select
-              value={flatIndent}
-              onChange={(e) => setFlatIndent(e.target.value as FlatIndentMode)}
-              className="bg-surface border border-outline-variant rounded-xs px-2 py-0.5 text-xs text-on-surface"
-            >
-              <option value="0">Standard (0)</option>
-              <option value="2">2 spaces</option>
-              <option value="4">4 spaces</option>
-              <option value="tab">Tabs</option>
-            </select>
-          </label>
-        )}
-
-        {isYamlSpec(target) && (
-          <label className="flex items-center justify-between gap-2">
-            <span>Dialect</span>
-            <select
-              value={yamlDialect}
-              onChange={(e) => setYamlDialect(e.target.value as YamlDialect)}
-              className="bg-surface border border-outline-variant rounded-xs px-2 py-0.5 text-xs text-on-surface"
-            >
-              <option value="core">Core 1.2</option>
-              <option value="json">JSON</option>
-              <option value="failsafe">Failsafe</option>
-              <option value="1.1">YAML 1.1</option>
-            </select>
-          </label>
-        )}
-
-        {target === 'plain' && (
-          <label className="flex items-center justify-between gap-2">
-            <span>Delimiter</span>
-            <input
-              type="text"
-              maxLength={1}
-              value={delimPreset === 'custom' ? customDelim : delimPreset}
-              onChange={(e) => {
-                setDelimPreset('custom');
-                setCustomDelim(e.target.value);
-              }}
-              placeholder="|"
-              className="w-12 text-center font-mono bg-surface border border-outline-variant rounded-xs px-1.5 py-0.5 text-xs text-on-surface placeholder:text-on-surface-variant/50"
-            />
-          </label>
-        )}
-
-        {target === 'xml' && (
-          <label className="flex items-center justify-between gap-2">
-            <span>XML Root</span>
-            <input
-              type="text"
-              value={xmlRoot}
-              onChange={(e) => setXmlRoot(e.target.value)}
-              placeholder="rows"
-              className="w-24 font-mono bg-surface border border-outline-variant rounded-xs px-1.5 py-0.5 text-xs text-on-surface"
-            />
-          </label>
-        )}
-
-        {supportsSortKeys(target) && (
-          <label className="flex items-center justify-between gap-2 cursor-pointer select-none">
-            <span>Sort keys</span>
-            <input
-              type="checkbox"
-              checked={sortKeys}
-              onChange={(e) => setSortKeys(e.target.checked)}
-              className="accent-primary rounded-xs"
-            />
-          </label>
-        )}
-
-        {isDsvSpec(target) && (
-          <label className="flex items-center justify-between gap-2 cursor-pointer select-none">
-            <span>No header</span>
-            <input
-              type="checkbox"
-              checked={noHeader}
-              onChange={(e) => setNoHeader(e.target.checked)}
-              className="accent-primary rounded-xs"
-            />
-          </label>
-        )}
-      </div>
-    );
-  }
-
-  // Full horizontal bar (ConvertView)
   return (
-    <div className="px-4 md:px-5 py-2 border-b border-outline-variant bg-surface-container-low/50 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-on-surface-variant">
+    <div
+      className={
+        isPop
+          ? 'space-y-2.5 text-xs text-on-surface-variant'
+          : 'px-4 md:px-5 py-2 border-b border-outline-variant bg-surface-container-low/50 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-on-surface-variant'
+      }
+    >
       {isPrettyIndentSpec(target) && (
-        <label className="inline-flex items-center gap-1.5">
-          <span>Layout</span>
+        <OptionField label="Layout" popover={isPop}>
           <select
-            value={isYamlSpec(target) && layout === 'tab' ? 'pretty2' : layout}
-            onChange={(e) => setLayout(e.target.value as LayoutMode)}
-            className="bg-surface-container border border-outline-variant rounded-sm px-2 py-0.5 text-xs text-on-surface focus:outline-none focus:border-primary"
+            value={isYamlSpec(target) && o.layout === 'tab' ? 'pretty2' : o.layout}
+            onChange={(e) => o.setLayout(e.target.value as LayoutMode)}
+            className={selectCls}
           >
             <option value="pretty2">Pretty (2)</option>
             <option value="pretty4">Pretty (4)</option>
             {!isYamlSpec(target) && <option value="tab">Tabs</option>}
             <option value="compact">Compact</option>
           </select>
-        </label>
+        </OptionField>
       )}
 
       {isFlatIndentSpec(target) && (
-        <label className="inline-flex items-center gap-1.5">
-          <span>Indent</span>
+        <OptionField label="Indent" popover={isPop}>
           <select
-            value={flatIndent}
-            onChange={(e) => setFlatIndent(e.target.value as FlatIndentMode)}
-            className="bg-surface-container border border-outline-variant rounded-sm px-2 py-0.5 text-xs text-on-surface focus:outline-none focus:border-primary"
+            value={o.flatIndent}
+            onChange={(e) => o.setFlatIndent(e.target.value as FlatIndentMode)}
+            className={selectCls}
           >
             <option value="0">Standard (0)</option>
             <option value="2">2 spaces</option>
             <option value="4">4 spaces</option>
             <option value="tab">Tabs</option>
           </select>
-        </label>
+        </OptionField>
       )}
 
       {isYamlSpec(target) && (
-        <label className="inline-flex items-center gap-1.5">
-          <span>Dialect</span>
+        <OptionField label="Dialect" popover={isPop}>
           <select
-            value={yamlDialect}
-            onChange={(e) => setYamlDialect(e.target.value as YamlDialect)}
-            className="bg-surface-container border border-outline-variant rounded-sm px-2 py-0.5 text-xs text-on-surface focus:outline-none focus:border-primary"
+            value={o.yamlDialect}
+            onChange={(e) => o.setYamlDialect(e.target.value as YamlDialect)}
+            className={selectCls}
           >
             <option value="core">Core 1.2</option>
             <option value="json">JSON</option>
             <option value="failsafe">Failsafe</option>
             <option value="1.1">YAML 1.1</option>
           </select>
-        </label>
+        </OptionField>
       )}
 
-      {target === 'plain' && (
-        <div className="inline-flex items-center gap-1.5">
-          <span>Delimiter</span>
-          <select
-            value={delimPreset}
-            onChange={(e) => setDelimPreset(e.target.value as DelimPreset)}
-            className="bg-surface-container border border-outline-variant rounded-sm px-2 py-0.5 text-xs font-mono text-on-surface focus:outline-none focus:border-primary"
-          >
-            <option value="|">| (pipe)</option>
-            <option value=";">; (semicolon)</option>
-            <option value=":">: (colon)</option>
-            <option value=",">, (comma)</option>
-            <option value=" ">space</option>
-            <option value="custom">Custom</option>
-          </select>
-          {delimPreset === 'custom' && (
+      {target === 'plain' &&
+        (isPop ? (
+          <OptionField label="Delimiter" popover>
             <input
               type="text"
               maxLength={1}
-              value={customDelim}
-              onChange={(e) => setCustomDelim(e.target.value)}
+              value={o.delimPreset === 'custom' ? o.customDelim : o.delimPreset}
+              onChange={(e) => {
+                o.setDelimPreset('custom');
+                o.setCustomDelim(e.target.value);
+              }}
               placeholder="|"
-              aria-label="Custom single-character delimiter"
-              className="w-10 bg-surface-container border border-outline-variant rounded-sm px-1.5 py-0.5 text-xs font-mono text-center text-on-surface focus:outline-none focus:border-primary"
+              className={`w-12 text-center placeholder:text-on-surface-variant/50 ${textCls}`}
             />
-          )}
-        </div>
-      )}
+          </OptionField>
+        ) : (
+          <div className="inline-flex items-center gap-1.5">
+            <span>Delimiter</span>
+            <select
+              value={o.delimPreset}
+              onChange={(e) => o.setDelimPreset(e.target.value as DelimPreset)}
+              className={`${selectCls} font-mono`}
+            >
+              <option value="|">| (pipe)</option>
+              <option value=";">; (semicolon)</option>
+              <option value=":">: (colon)</option>
+              <option value=",">, (comma)</option>
+              <option value=" ">space</option>
+              <option value="custom">Custom</option>
+            </select>
+            {o.delimPreset === 'custom' && (
+              <input
+                type="text"
+                maxLength={1}
+                value={o.customDelim}
+                onChange={(e) => o.setCustomDelim(e.target.value)}
+                placeholder="|"
+                aria-label="Custom single-character delimiter"
+                className={`w-10 px-1.5 text-center ${textCls}`}
+              />
+            )}
+          </div>
+        ))}
 
-      {isDsvSpec(target) && (
+      {!isPop && isDsvSpec(target) && (
         <>
-          <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={noHeader}
-              onChange={(e) => setNoHeader(e.target.checked)}
-              className="accent-primary rounded-sm"
-            />
-            <span>No header</span>
-          </label>
-          <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={crlf}
-              onChange={(e) => setCrlf(e.target.checked)}
-              className="accent-primary rounded-sm"
-            />
-            <span>CRLF</span>
-          </label>
-          <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={growHeader}
-              onChange={(e) => setGrowHeader(e.target.checked)}
-              className="accent-primary rounded-sm"
-            />
-            <span>Grow header</span>
-          </label>
+          <OptionCheck label="No header" checked={o.noHeader} onChange={o.setNoHeader} />
+          <OptionCheck label="CRLF" checked={o.crlf} onChange={o.setCrlf} />
+          <OptionCheck label="Grow header" checked={o.growHeader} onChange={o.setGrowHeader} />
         </>
       )}
 
       {target === 'xml' && (
         <>
-          <label className="inline-flex items-center gap-1.5">
-            <span>Root element</span>
+          <OptionField label={isPop ? 'XML Root' : 'Root element'} popover={isPop}>
             <input
               type="text"
-              value={xmlRoot}
-              onChange={(e) => setXmlRoot(e.target.value)}
-              placeholder="e.g. rows"
-              className="w-28 bg-surface-container border border-outline-variant rounded-sm px-2 py-0.5 text-xs font-mono text-on-surface placeholder:text-on-surface-variant/50 focus:outline-none focus:border-primary"
+              value={o.xmlRoot}
+              onChange={(e) => o.setXmlRoot(e.target.value)}
+              placeholder={isPop ? 'rows' : 'e.g. rows'}
+              className={`${isPop ? 'w-24' : 'w-28'} ${textCls}`}
             />
-          </label>
-          <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={allowMixed}
-              onChange={(e) => setAllowMixed(e.target.checked)}
-              className="accent-primary rounded-sm"
+          </OptionField>
+          {!isPop && (
+            <OptionCheck
+              label="Allow mixed"
+              checked={o.allowMixed}
+              onChange={o.setAllowMixed}
             />
-            <span>Allow mixed</span>
-          </label>
+          )}
         </>
       )}
 
-      {isSheetSpec(target) && (
+      {!isPop && isSheetSpec(target) && (
         <>
-          <label className="inline-flex items-center gap-1.5">
-            <span>Sheet name</span>
+          <OptionField label="Sheet name" popover={false}>
             <input
               type="text"
-              value={outSheet}
-              onChange={(e) => setOutSheet(e.target.value)}
+              value={o.outSheet}
+              onChange={(e) => o.setOutSheet(e.target.value)}
               placeholder="Sheet1"
-              className="w-28 bg-surface-container border border-outline-variant rounded-sm px-2 py-0.5 text-xs font-mono text-on-surface placeholder:text-on-surface-variant/50 focus:outline-none focus:border-primary"
+              className={`w-28 ${textCls}`}
             />
-          </label>
-          <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={noHeader}
-              onChange={(e) => setNoHeader(e.target.checked)}
-              className="accent-primary rounded-sm"
-            />
-            <span>No header</span>
-          </label>
+          </OptionField>
+          <OptionCheck label="No header" checked={o.noHeader} onChange={o.setNoHeader} />
         </>
       )}
 
       {supportsSortKeys(target) && (
-        <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
-          <input
-            type="checkbox"
-            checked={sortKeys}
-            onChange={(e) => setSortKeys(e.target.checked)}
-            className="accent-primary rounded-sm"
-          />
-          <span>Sort keys</span>
-        </label>
+        <OptionCheck
+          label="Sort keys"
+          checked={o.sortKeys}
+          onChange={o.setSortKeys}
+          popover={isPop}
+        />
       )}
 
-      {supportsAscii(target) && (
-        <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
-          <input
-            type="checkbox"
-            checked={ascii}
-            onChange={(e) => setAscii(e.target.checked)}
-            className="accent-primary rounded-sm"
-          />
-          <span>ASCII</span>
-        </label>
+      {isPop && isDsvSpec(target) && (
+        <OptionCheck
+          label="No header"
+          checked={o.noHeader}
+          onChange={o.setNoHeader}
+          popover
+        />
       )}
 
-      {sourceFormat && sourceSupportsInfer(sourceFormat) && (
-        <label className="inline-flex items-center gap-1.5 cursor-pointer select-none ml-auto pl-3 border-l border-outline-variant">
-          <input
-            type="checkbox"
-            checked={inferTypes}
-            onChange={(e) => setInferTypes(e.target.checked)}
-            className="accent-primary rounded-sm"
-          />
-          <span>Infer types ({sourceFormat.toUpperCase()})</span>
-        </label>
+      {!isPop && supportsAscii(target) && (
+        <OptionCheck label="ASCII" checked={o.ascii} onChange={o.setAscii} />
+      )}
+
+      {!isPop && sourceFormat && sourceSupportsInfer(sourceFormat) && (
+        <OptionCheck
+          label={`Infer types (${sourceFormat.toUpperCase()})`}
+          checked={o.inferTypes}
+          onChange={o.setInferTypes}
+          className="ml-auto pl-3 border-l border-outline-variant"
+        />
       )}
     </div>
   );

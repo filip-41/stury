@@ -4,18 +4,23 @@ import {
   ArrowRight,
   ArrowUpRight,
   Check,
-  Copy,
   FolderInput,
   FolderPlus,
   Radio,
   RefreshCw,
 } from 'lucide-react';
-import type { ExposureRule, FileEntry, SourceInfo } from '../../types';
-import { formatBytes } from '../../api';
+import type {
+  ExposureRule,
+  FileEntry,
+  McpConfigResponse,
+  SourceInfo,
+  WorkspaceInfo,
+} from '../../types';
+import { formatBytes, getMcpHttpUrl } from '../../api';
 import { compileGlob, formatDotColor } from '../../formats';
 import { useCopyFeedback } from '../../hooks/useCopyFeedback';
 import { useActivity } from '../../state/ActivityContext';
-import { useHub } from '../../state/HubContext';
+import { CopyButton } from '../ui/CopyButton';
 import { RelativeTime } from '../ui/RelativeTime';
 import {
   ruleSourceKey,
@@ -153,12 +158,15 @@ function DashboardLoadingSkeleton() {
 
 interface PoolDashboardProps {
   initialLoading?: boolean;
+  workspace: WorkspaceInfo | null;
+  mcpConfig: McpConfigResponse | null;
   files: FileEntry[];
   schemaFiles: FileEntry[];
   sources: SourceInfo[];
   rules: ExposureRule[];
   formatDistribution: FormatDistributionItem[];
   sizeBySource: Map<string, number>;
+  ruleCountBySource: Map<string, number>;
   enabledMcpTools: number;
   totalMcpTools: number;
   readOnly: boolean;
@@ -174,12 +182,15 @@ interface PoolDashboardProps {
 
 export function PoolDashboard({
   initialLoading = false,
+  workspace,
+  mcpConfig,
   files,
   schemaFiles,
   sources,
   rules,
   formatDistribution,
   sizeBySource,
+  ruleCountBySource,
   enabledMcpTools,
   totalMcpTools,
   readOnly,
@@ -192,9 +203,7 @@ export function PoolDashboard({
   onSelectFormatFilter,
   onJumpMcp,
 }: PoolDashboardProps) {
-  const { workspace, mcpConfig } = useHub();
-  const { isCopied: isPathCopied, copy: copyPath } = useCopyFeedback(1600);
-  const { copied: copiedMcp, copy: copyMcp } = useCopyFeedback(1600);
+  const { copied: rowPathCopied, copy: copyRowPath } = useCopyFeedback(1600);
 
   const wsName = workspace?.name ?? 'workspace';
   const primaryPath =
@@ -202,7 +211,7 @@ export function PoolDashboard({
     sources.find((s) => s.is_primary)?.path ||
     sources[0]?.path ||
     '';
-  const mcpUrl = `${window.location.origin}${mcpConfig?.endpoint_path ?? workspace?.mcp_endpoint ?? '/mcp'}`;
+  const mcpUrl = getMcpHttpUrl(mcpConfig, workspace);
 
   const totalSize = useMemo(
     () => files.reduce((acc, f) => acc + (f.size || 0), 0),
@@ -236,15 +245,6 @@ export function PoolDashboard({
     }
     return covered;
   }, [files, rules, schemaFiles.length]);
-
-  const ruleCountBySource = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const r of rules) {
-      const sk = ruleSourceKey(r);
-      counts.set(sk, (counts.get(sk) ?? 0) + 1);
-    }
-    return counts;
-  }, [rules]);
 
   if (initialLoading) {
     return <DashboardLoadingSkeleton />;
@@ -295,23 +295,12 @@ export function PoolDashboard({
                 </div>
 
                 <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => void copyPath(primaryPath, 'bar')}
+                  <CopyButton
+                    text={primaryPath}
+                    label="Copy Path"
+                    durationMs={1600}
                     className="btn-press inline-flex items-center gap-1.5 px-2.5 py-1 rounded-sm text-xs text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors"
-                  >
-                    {isPathCopied('bar') ? (
-                      <>
-                        <Check className="animate-check-pop w-3.5 h-3.5 text-primary" />
-                        <span className="text-on-surface">Copied</span>
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="w-3.5 h-3.5" />
-                        <span>Copy Path</span>
-                      </>
-                    )}
-                  </button>
+                  />
                   <button
                     type="button"
                     disabled={syncingAll}
@@ -382,7 +371,7 @@ export function PoolDashboard({
             <button
               type="button"
               disabled={!primaryPath}
-              onClick={() => primaryPath && void copyPath(primaryPath, 'row')}
+              onClick={() => primaryPath && void copyRowPath(primaryPath)}
               className="group w-full py-3.5 px-2 -mx-2 flex items-center justify-between gap-4 text-left hover:bg-surface-container-low/60 transition-colors disabled:opacity-50"
             >
               <div className="flex items-start gap-3 min-w-0">
@@ -398,7 +387,7 @@ export function PoolDashboard({
                 </div>
               </div>
               <span className="inline-flex items-center gap-1 text-xs font-medium text-on-surface-variant group-hover:text-on-surface shrink-0 transition-colors">
-                {isPathCopied('row') ? (
+                {rowPathCopied ? (
                   <>
                     <Check className="animate-check-pop w-3.5 h-3.5 text-primary" />
                     <span className="text-on-surface">Path copied</span>
@@ -426,23 +415,14 @@ export function PoolDashboard({
                 </div>
               </div>
               <div className="flex items-center gap-3 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => void copyMcp(mcpUrl)}
+                <CopyButton
+                  text={mcpUrl}
+                  label="Copy URL"
+                  copiedLabel="URL copied"
+                  iconClassName="w-3 h-3"
+                  durationMs={1600}
                   className="inline-flex items-center gap-1 text-xs font-medium text-on-surface-variant hover:text-primary transition-colors"
-                >
-                  {copiedMcp ? (
-                    <>
-                      <Check className="animate-check-pop w-3.5 h-3.5 text-primary" />
-                      <span className="text-on-surface">URL copied</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3 h-3" />
-                      <span>Copy URL</span>
-                    </>
-                  )}
-                </button>
+                />
                 <button
                   type="button"
                   onClick={() => onJumpMcp('gateway')}

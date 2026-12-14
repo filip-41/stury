@@ -184,16 +184,6 @@ export function syncSource(
   );
 }
 
-export function toggleSourcePause(
-  id: string,
-  paused?: boolean,
-): Promise<{ ok: boolean; source: SourceInfo }> {
-  return postJson<{ ok: boolean; source: SourceInfo }>(
-    `/api/v1/sources/${encodeURIComponent(id)}/pause`,
-    paused !== undefined ? { paused } : undefined,
-  );
-}
-
 export async function fetchRules(): Promise<ExposureRule[]> {
   const res = await reqJson<{ rules: ExposureRule[] }>('/api/v1/rules');
   return res.rules;
@@ -477,6 +467,13 @@ export function escapeJsonPointer(segment: string): string {
 
 export function opsToPayload(ops: StagedOp[]) {
   return ops.map(({ op, pointer, value }) => ({ op, pointer, value }));
+}
+
+export function getMcpHttpUrl(
+  mcpConfig: McpConfigResponse | null,
+  workspace: WorkspaceInfo | null,
+): string {
+  return `${window.location.origin}${mcpConfig?.endpoint_path ?? workspace?.mcp_endpoint ?? '/mcp'}`;
 }
 
 export async function copyText(text: string): Promise<boolean> {

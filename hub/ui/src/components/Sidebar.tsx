@@ -1,11 +1,4 @@
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   ChevronDown,
@@ -27,8 +20,8 @@ import {
   formatDotColor,
   formatLabel,
 } from '../formats';
-import { hasOpenModal } from './ui/Modal';
-import { createShortcut, serializeShortcutDrag } from '../shell/shortcuts';
+import { useAnchoredPopover } from '../hooks/useAnchoredPopover';
+import { createShortcut, shortcutDragProps } from '../shell/shortcuts';
 
 // Module-level inspect LRU cache across hovers & section switches (capped at 200)
 const INSPECT_CACHE_MAX = 200;
@@ -75,10 +68,7 @@ interface FileTreeNavProps {
 
 interface HoverPopoverState {
   file: FileEntry;
-  anchorTop: number;
-  anchorRight: number;
-  top: number;
-  left: number;
+  anchorEl: HTMLElement;
   pinned?: boolean;
 }
 
@@ -107,7 +97,6 @@ export function FileTreeNav({
   const hoverTimerRef = useRef<number | null>(null);
   const closeTimerRef = useRef<number | null>(null);
   const abortRef = useRef<AbortController | null>(null);
-  const popoverElRef = useRef<HTMLDivElement | null>(null);
   const openTabSet = useMemo(() => new Set(openTabs), [openTabs]);
 
   // Seed cache whenever parent already loaded inspectInfo for selectedPath
@@ -116,19 +105,6 @@ export function FileTreeNav({
       setCachedInspect(selectedPath, inspectInfo);
     }
   }, [selectedPath, inspectInfo]);
-
-  // Cleanup timers & in-flight inspect request on unmount
-  useEffect(() => {
-    return () => {
-      if (hoverTimerRef.current !== null) {
-        window.clearTimeout(hoverTimerRef.current);
-      }
-      if (closeTimerRef.current !== null) {
-        window.clearTimeout(closeTimerRef.current);
-      }
-      abortRef.current?.abort();
-    };
-  }, []);
 
   const cancelHoverWork = useCallback(() => {
     if (hoverTimerRef.current !== null) {
@@ -143,86 +119,34 @@ export function FileTreeNav({
     abortRef.current = null;
   }, []);
 
+  useEffect(() => cancelHoverWork, [cancelHoverWork]);
+
+  const closePopover = useCallback(() => {
+    cancelHoverWork();
+    setPopover(null);
+  }, [cancelHoverWork]);
+
   // Dismiss any open popover immediately when desktop sidebar collapses
   useEffect(() => {
-    if (sidebarCollapsed) {
-      cancelHoverWork();
-      setPopover(null);
-    }
-  }, [sidebarCollapsed, cancelHoverWork]);
+    if (sidebarCollapsed) closePopover();
+  }, [sidebarCollapsed, closePopover]);
 
-  // Dismiss pinned popover on Escape (capture phase, respecting open modals) or outside pointerdown
-  useEffect(() => {
-    if (!popover?.pinned) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (hasOpenModal()) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        cancelHoverWork();
-        setPopover(null);
-      }
-    };
-    const onPointerDown = (e: PointerEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (popoverElRef.current && target && popoverElRef.current.contains(target)) {
-        return;
-      }
-      if (target?.closest('[data-inspect-trigger="true"]')) {
-        return;
-      }
-      cancelHoverWork();
-      setPopover(null);
-    };
-    window.addEventListener('keydown', onKey, true);
-    document.addEventListener('pointerdown', onPointerDown);
-    return () => {
-      window.removeEventListener('keydown', onKey, true);
-      document.removeEventListener('pointerdown', onPointerDown);
-    };
-  }, [popover?.pinned, cancelHoverWork]);
-
-  const reclampPopover = useCallback(() => {
-    const el = popoverElRef.current;
-    if (!el) return;
-    setPopover((prev) => {
-      if (!prev) return prev;
-      const pad = 12;
-      const viewportH = window.innerHeight;
-      const viewportW = window.innerWidth;
-      const measuredH = el.offsetHeight || 260;
-      const measuredW = el.offsetWidth || Math.min(304, viewportW - 24);
-      const preferredLeft =
-        prev.anchorRight + 10 + measuredW <= viewportW - pad
-          ? prev.anchorRight + 10
-          : viewportW - measuredW - pad;
-      const nextLeft = Math.max(
-        pad,
-        Math.min(preferredLeft, viewportW - measuredW - pad),
-      );
-      const nextTop = Math.max(
-        pad,
-        Math.min(prev.anchorTop - 12, viewportH - measuredH - pad),
-      );
-      if (nextLeft === prev.left && nextTop === prev.top) return prev;
-      return { ...prev, left: nextLeft, top: nextTop };
-    });
-  }, []);
-
-  // Re-measure & re-clamp inspect popover once async metadata finishes loading
-  useLayoutEffect(() => {
-    if (!popover) return;
-    reclampPopover();
-  }, [popover, popoverData, popoverLoading, popoverError, reclampPopover]);
-
-  // Keep open inspect popover clamped on viewport resize
-  const popoverOpen = Boolean(popover);
-  useEffect(() => {
-    if (!popoverOpen) return;
-    window.addEventListener('resize', reclampPopover);
-    return () => window.removeEventListener('resize', reclampPopover);
-  }, [popoverOpen, reclampPopover]);
+  const { popoverRef: popoverElRef, coords: popoverCoords } = useAnchoredPopover(
+    {
+      open: Boolean(popover),
+      onClose: closePopover,
+      placement: 'right-start',
+      anchorEl: popover?.anchorEl ?? null,
+      estWidth: 304,
+      estHeight: 300,
+      pad: 12,
+      gap: 10,
+      alignOffset: -12,
+      ignoreOutside: (target) =>
+        target instanceof Element &&
+        Boolean(target.closest('[data-inspect-trigger="true"]')),
+    },
+  );
 
   const loadInspectForPopover = (file: FileEntry) => {
     // Always abort any previous in-flight request, even on cache hit
@@ -259,35 +183,11 @@ export function FileTreeNav({
 
   const openPopoverAt = (
     file: FileEntry,
-    rect: DOMRect,
+    anchorEl: HTMLElement,
     pinned = false,
   ) => {
-    if (hoverTimerRef.current !== null) {
-      window.clearTimeout(hoverTimerRef.current);
-      hoverTimerRef.current = null;
-    }
-    if (closeTimerRef.current !== null) {
-      window.clearTimeout(closeTimerRef.current);
-      closeTimerRef.current = null;
-    }
-    const viewportH = window.innerHeight;
-    const viewportW = window.innerWidth;
-    const popW = Math.min(304, viewportW - 24);
-    const estH = Math.min(300, viewportH - 24);
-    const preferredLeft =
-      rect.right + 10 + popW <= viewportW - 12
-        ? rect.right + 10
-        : viewportW - popW - 12;
-    const left = Math.max(12, Math.min(preferredLeft, viewportW - popW - 12));
-    const top = Math.max(12, Math.min(rect.top - 12, viewportH - estH - 12));
-    setPopover({
-      file,
-      anchorTop: rect.top,
-      anchorRight: rect.right,
-      top,
-      left,
-      pinned,
-    });
+    cancelHoverWork();
+    setPopover({ file, anchorEl, pinned });
     loadInspectForPopover(file);
   };
 
@@ -303,7 +203,7 @@ export function FileTreeNav({
     hoverTimerRef.current = window.setTimeout(() => {
       hoverTimerRef.current = null;
       if (!el.isConnected) return;
-      openPopoverAt(file, el.getBoundingClientRect(), false);
+      openPopoverAt(file, el, false);
     }, 220);
   };
 
@@ -455,25 +355,12 @@ export function FileTreeNav({
                     return (
                       <div
                         key={file.path}
-                        draggable={enableShortcutDrag}
-                        onDragStart={
-                          enableShortcutDrag
-                            ? (e) => {
-                                cancelHoverWork();
-                                setPopover(null);
-                                serializeShortcutDrag(
-                                  e.dataTransfer,
-                                  createShortcut('file', file.path, name, file.path),
-                                );
-                                onShortcutDragStateChange?.(true);
-                              }
-                            : undefined
-                        }
-                        onDragEnd={
-                          enableShortcutDrag
-                            ? () => onShortcutDragStateChange?.(false)
-                            : undefined
-                        }
+                        {...shortcutDragProps(
+                          enableShortcutDrag,
+                          createShortcut('file', file.path, name, file.path),
+                          onShortcutDragStateChange,
+                          closePopover,
+                        )}
                         onPointerEnter={(e) => {
                           if (e.pointerType !== 'mouse') return;
                           scheduleHoverOpen(file, e.currentTarget);
@@ -537,11 +424,7 @@ export function FileTreeNav({
                             ) {
                               setPopover(null);
                             } else {
-                              openPopoverAt(
-                                file,
-                                rowEl.getBoundingClientRect(),
-                                true,
-                              );
+                              openPopoverAt(file, rowEl, true);
                             }
                           }}
                           className={`min-w-[32px] min-h-[32px] md:min-w-0 md:min-h-0 p-1.5 md:p-1 rounded-xs transition-opacity shrink-0 flex items-center justify-center ${
@@ -622,12 +505,13 @@ export function FileTreeNav({
 
       {/* Portaled Inspect Hover / Tap Popover (never trapped by drawer transform) */}
       {popover &&
+        popoverCoords &&
         createPortal(
           <div
             ref={popoverElRef}
             role="dialog"
             aria-label={`Inspect ${popover.file.path}`}
-            style={{ top: popover.top, left: popover.left }}
+            style={{ top: popoverCoords.top, left: popoverCoords.left }}
             onPointerEnter={(e) => {
               if (e.pointerType !== 'mouse') return;
               if (closeTimerRef.current !== null) {

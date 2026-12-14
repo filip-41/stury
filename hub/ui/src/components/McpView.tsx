@@ -1,10 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
-  Check,
   ChevronDown,
   ChevronRight,
-  Copy,
   FileCode2,
   Link2,
   Lock,
@@ -18,7 +16,8 @@ import type {
   McpConfigResponse,
   WorkspaceInfo,
 } from '../types';
-import { useCopyFeedback } from '../hooks/useCopyFeedback';
+import { getMcpHttpUrl } from '../api';
+import { CopyButton } from './ui/CopyButton';
 import { RelativeTime } from './ui/RelativeTime';
 import { SegmentedControl } from './ui/SegmentedControl';
 
@@ -26,125 +25,79 @@ export type McpSubView = 'gateway' | 'activity';
 
 interface ToolDocMeta {
   title: string;
-  summary: string;
   mode: 'read' | 'write';
   argsHint: string;
 }
 
 const TOOL_DOCS: Record<string, ToolDocMeta> = {
-  list_files: {
-    title: 'List Workspace Files',
-    summary:
-      'Returns all indexed, MCP-exposed files across mounted sources with detected format, byte size, row/sheet counts, and access permissions.',
+  stury_list_sources: {
+    title: 'List Connected Sources',
     mode: 'read',
-    argsHint: 'Optional source or format filter',
+    argsHint: 'none',
   },
-  search_index: {
-    title: 'Search Index & Symbols',
-    summary:
-      'Fast full-text lookup across file paths, Excel/ODS sheet names, table names, column headers, and top-level config keys.',
+  stury_list_files: {
+    title: 'List Exposed Files',
     mode: 'read',
-    argsHint: 'q (search term), limit',
+    argsHint: 'source?, format?, search?, limit?',
   },
-  inspect_file: {
+  stury_inspect: {
     title: 'Inspect File Structure',
-    summary:
-      'Reads rich structural metadata without transferring the whole file: root type, tape node count, Parquet/CSV columns, workbook sheets, formulas, and preserved facts.',
     mode: 'read',
     argsHint: 'path',
   },
-  read_file: {
-    title: 'Read File Contents',
-    summary:
-      'Retrieves paginated tabular rows (with sheet/table/range scoping and formula metadata) or structured document contents for any supported format.',
-    mode: 'read',
-    argsHint: 'path, sheet?, table?, offset?, limit?',
-  },
-  query_files: {
-    title: 'Query Across Files',
-    summary:
-      'Executes DuckDB SQL (including cross-file JOINs across CSV, Parquet, JSON, YAML, Excel), jq filters, JSONPath, XPath, or CSS selectors.',
-    mode: 'read',
-    argsHint: 'lang (sql|jq|jsonpath|xpath|css), expr, path?',
-  },
-  query: {
+  stury_query: {
     title: 'Query Data (SQL / jq / XPath / CSS)',
-    summary:
-      'Runs analytical SQL, jq transforms, JSONPath, XPath, or CSS queries directly against one or more indexed files in the pool.',
     mode: 'read',
-    argsHint: 'lang, expr, path?, sheet?, limit?',
+    argsHint: 'expr, lang?, path?, sheet?, table?, range?, where?, limit?',
   },
-  convert_file: {
-    title: 'Convert Between Formats',
-    summary:
-      'Transcodes any workspace file across 29 stury format specs (JSON, YAML, TOML, CSV, TSV, Plain DSV, XML, HTML, XLSX, ODS, Parquet, Arrow, CBOR, MsgPack) while reporting dropped facts.',
-    mode: 'read',
-    argsHint: 'path, to, indent?, delim?, xml_root?, sheet?',
-  },
-  validate_schema: {
+  stury_check: {
     title: 'Validate Against Schema',
-    summary:
-      'Checks any structured file against a JSON Schema, SQL DDL, XSD, or DTD and returns line/column diagnostics with exact JSON Pointer paths.',
     mode: 'read',
-    argsHint: 'path, schema_path | schema_text, schema_lang?',
+    argsHint: 'path, schema_path?, schema_text?, schema_lang?, sheet?, table?',
   },
-  infer_schema: {
-    title: 'Infer Schema',
-    summary:
-      'Automatically infers a clean JSON Schema or SQL CREATE TABLE DDL from any CSV, JSON, YAML, Parquet, or spreadsheet file.',
+  stury_diff: {
+    title: 'Diff Files or Schemas',
     mode: 'read',
-    argsHint: 'path, target_lang (json|ddl), sheet?',
+    argsHint: 'path_a & path_b (mode?), or old_schema & new_schema',
   },
-  edit_preview: {
-    title: 'Preview Surgical Edit',
-    summary:
-      'Simulates JSON Pointer patches or jq updates without touching disk, returning a format- and comment-preserving unified diff or spreadsheet cell diff.',
-    mode: 'read',
-    argsHint: 'path, etag, ops[] | jq_expr, sheet?',
-  },
-  edit_file: {
+  stury_edit: {
     title: 'Apply Surgical Edit',
-    summary:
-      'Atomically writes format-preserving JSON Pointer or jq edits to disk with SHA-256 ETag concurrency checks, exposure-rule enforcement, and formula cell protection.',
     mode: 'write',
-    argsHint: 'path, etag, ops[] | jq_expr, overwrite_formulas?',
-  },
-  edit_commit: {
-    title: 'Commit Surgical Edit',
-    summary:
-      'Commits verified surgical patches or jq updates atomically to disk, preserving YAML/TOML comments, key order, and Excel formulas.',
-    mode: 'write',
-    argsHint: 'path, etag, ops[] | jq_expr, overwrite_formulas?',
-  },
-  save_file: {
-    title: 'Save / Create File',
-    summary:
-      'Writes a new file (or overwrites an existing one when confirmed) into the workspace and immediately indexes it into the Knowledge Pool.',
-    mode: 'write',
-    argsHint: 'path, content, is_base64?, overwrite?',
+    argsHint:
+      'path, ops[] | jq_expr, etag?, sheet?, table?, range?, overwrite_formulas?, dry_run?',
   },
 };
 
-function enrichTool(id: string, fallbackDescription: string): ToolDocMeta {
-  const exact = TOOL_DOCS[id];
-  if (exact) return exact;
-  const lower = id.toLowerCase();
-  const isWrite =
-    lower.includes('edit') ||
-    lower.includes('write') ||
-    lower.includes('commit') ||
-    lower.includes('save') ||
-    lower.includes('delete') ||
-    lower.includes('mutate') ||
-    lower.includes('apply');
+const ACTIVITY_STATUS_OPTIONS = [
+  { id: 'all' as const, label: 'All' },
+  { id: 'ok' as const, label: 'Success' },
+  { id: 'error' as const, label: 'Errors' },
+];
+
+const SETUP_TAB_OPTIONS = [
+  { id: 'http' as const, label: 'Streamable HTTP (.mcp.json)' },
+  { id: 'stdio' as const, label: 'stdio (stury-hub mcp)' },
+];
+
+const TOOL_MODE_OPTIONS = [
+  { id: 'all' as const, label: 'All' },
+  { id: 'read' as const, label: 'Read' },
+  { id: 'write' as const, label: 'Write' },
+];
+
+function enrichTool(id: string, description: string) {
+  const doc = TOOL_DOCS[id];
   return {
-    title: id
-      .split(/[_-]/g)
-      .map((s) => (s ? s[0].toUpperCase() + s.slice(1) : ''))
-      .join(' '),
-    summary: fallbackDescription || 'MCP tool exposed by stury-hub.',
-    mode: isWrite && !lower.includes('preview') ? 'write' : 'read',
-    argsHint: 'See MCP tools/list JSON schema',
+    title:
+      doc?.title ??
+      id
+        .replace(/^stury_/, '')
+        .split(/[_-]/g)
+        .map((s) => (s ? s[0].toUpperCase() + s.slice(1) : ''))
+        .join(' '),
+    summary: description || 'MCP tool exposed by stury-hub.',
+    mode: doc?.mode ?? (id.includes('edit') ? 'write' : 'read'),
+    argsHint: doc?.argsHint ?? 'See MCP tools/list JSON schema',
   };
 }
 
@@ -173,7 +126,6 @@ export function McpView({
   onOpenFile,
   onNotify,
 }: McpViewProps) {
-  const { copiedKey, copy } = useCopyFeedback(1600);
   const [setupOpen, setSetupOpen] = useState(false);
   const [setupTab, setSetupTab] = useState<'http' | 'stdio'>('http');
   const [toolSearch, setToolSearch] = useState('');
@@ -196,7 +148,7 @@ export function McpView({
   const mcpTools = mcpConfig?.tools ?? [];
   const enabledCount = mcpTools.filter((t) => t.enabled).length;
 
-  const mcpHttpUrl = `${window.location.origin}${mcpConfig?.endpoint_path ?? workspace?.mcp_endpoint ?? '/mcp'}`;
+  const mcpHttpUrl = getMcpHttpUrl(mcpConfig, workspace);
   const mcpStdioCmd =
     mcpConfig?.stdio_command ??
     `stury-hub mcp ${workspace?.root_path ?? '.'}`;
@@ -234,11 +186,8 @@ export function McpView({
     [workspace?.root_path],
   );
 
-  const handleCopy = async (key: string, text: string, label: string) => {
-    const ok = await copy(text, key);
-    if (ok) {
-      onNotify(`Copied ${label}`, text.length > 64 ? undefined : text);
-    }
+  const notifyCopied = (label: string, text: string) => {
+    onNotify(`Copied ${label}`, text.length > 64 ? undefined : text);
   };
 
   const filteredTools = useMemo(() => {
@@ -313,11 +262,7 @@ export function McpView({
               ariaLabel="Filter activity by status"
               size="xs"
               accent="neutral"
-              options={[
-                { id: 'all', label: 'All' },
-                { id: 'ok', label: 'Success' },
-                { id: 'error', label: 'Errors' },
-              ]}
+              options={ACTIVITY_STATUS_OPTIONS}
               value={activityStatusFilter}
               onChange={setActivityStatusFilter}
             />
@@ -558,24 +503,16 @@ export function McpView({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() =>
-                  void handleCopy('hero-url', mcpHttpUrl, 'MCP URL')
-                }
+              <CopyButton
+                text={mcpHttpUrl}
+                label="Copy MCP URL"
+                copiedLabel="Copied MCP URL"
+                icon={<Link2 className="w-3.5 h-3.5" />}
+                checkClassName=""
+                durationMs={1600}
+                onCopied={() => notifyCopied('MCP URL', mcpHttpUrl)}
                 className="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-sm bg-primary text-on-primary text-xs font-semibold hover:opacity-90"
-              >
-                {copiedKey === 'hero-url' ? (
-                  <Check className="animate-check-pop w-3.5 h-3.5" />
-                ) : (
-                  <Link2 className="w-3.5 h-3.5" />
-                )}
-                <span>
-                  {copiedKey === 'hero-url'
-                    ? 'Copied MCP URL'
-                    : 'Copy MCP URL'}
-                </span>
-              </button>
+              />
 
               <button
                 type="button"
@@ -604,20 +541,13 @@ export function McpView({
                   {mcpHttpUrl}
                 </code>
               </div>
-              <button
-                type="button"
-                onClick={() =>
-                  void handleCopy('http', mcpHttpUrl, 'HTTP endpoint')
-                }
+              <CopyButton
+                text={mcpHttpUrl}
+                label="Copy"
+                durationMs={1600}
+                onCopied={() => notifyCopied('HTTP endpoint', mcpHttpUrl)}
                 className="btn-press shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-xs text-xs text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors"
-              >
-                {copiedKey === 'http' ? (
-                  <Check className="animate-check-pop w-3.5 h-3.5 text-primary" />
-                ) : (
-                  <Copy className="w-3.5 h-3.5" />
-                )}
-                <span>{copiedKey === 'http' ? 'Copied' : 'Copy'}</span>
-              </button>
+              />
             </div>
 
             <div className="py-3.5 md:pl-6 flex items-center justify-between gap-3 min-w-0">
@@ -630,20 +560,13 @@ export function McpView({
                   {mcpStdioCmd}
                 </code>
               </div>
-              <button
-                type="button"
-                onClick={() =>
-                  void handleCopy('stdio', mcpStdioCmd, 'stdio command')
-                }
+              <CopyButton
+                text={mcpStdioCmd}
+                label="Copy"
+                durationMs={1600}
+                onCopied={() => notifyCopied('stdio command', mcpStdioCmd)}
                 className="btn-press shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-xs text-xs text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors"
-              >
-                {copiedKey === 'stdio' ? (
-                  <Check className="animate-check-pop w-3.5 h-3.5 text-primary" />
-                ) : (
-                  <Copy className="w-3.5 h-3.5" />
-                )}
-                <span>{copiedKey === 'stdio' ? 'Copied' : 'Copy'}</span>
-              </button>
+              />
             </div>
           </div>
 
@@ -670,33 +593,23 @@ export function McpView({
                   <SegmentedControl
                     ariaLabel="MCP setup transport"
                     size="xs"
-                    options={[
-                      { id: 'http', label: 'Streamable HTTP (.mcp.json)' },
-                      { id: 'stdio', label: 'stdio (stury-hub mcp)' },
-                    ]}
+                    options={SETUP_TAB_OPTIONS}
                     value={setupTab}
                     onChange={setSetupTab}
                   />
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void handleCopy(
-                        'snippet',
-                        setupTab === 'http' ? httpSnippet : stdioSnippet,
+                  <CopyButton
+                    text={setupTab === 'http' ? httpSnippet : stdioSnippet}
+                    label="Copy JSON"
+                    iconClassName="w-3 h-3"
+                    durationMs={1600}
+                    onCopied={() =>
+                      notifyCopied(
                         'MCP config JSON',
+                        setupTab === 'http' ? httpSnippet : stdioSnippet,
                       )
                     }
                     className="btn-press inline-flex items-center gap-1 px-2 py-1 rounded-xs text-xs text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors"
-                  >
-                    {copiedKey === 'snippet' ? (
-                      <Check className="animate-check-pop w-3 h-3 text-primary" />
-                    ) : (
-                      <Copy className="w-3 h-3" />
-                    )}
-                    <span>
-                      {copiedKey === 'snippet' ? 'Copied' : 'Copy JSON'}
-                    </span>
-                  </button>
+                  />
                 </div>
                 <pre className="p-3 font-mono text-[11.5px] leading-5 text-on-surface overflow-x-auto">
                   {setupTab === 'http' ? httpSnippet : stdioSnippet}
@@ -723,11 +636,7 @@ export function McpView({
                 ariaLabel="Filter MCP tools by mode"
                 size="xs"
                 accent="neutral"
-                options={[
-                  { id: 'all', label: 'All' },
-                  { id: 'read', label: 'Read' },
-                  { id: 'write', label: 'Write' },
-                ]}
+                options={TOOL_MODE_OPTIONS}
                 value={toolModeFilter}
                 onChange={setToolModeFilter}
               />

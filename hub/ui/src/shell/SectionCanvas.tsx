@@ -1,6 +1,5 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
 import type { FileEntry, QueryLang, SavedQuery, SaveFileResponse } from '../types';
-import type { SourceTypeFilter } from '../connectors/registry';
 import {
   KnowledgePoolView,
   type PoolViewId,
@@ -65,7 +64,7 @@ function ConnectedMcpView({
       onToggleAutoSync={toggleAutoSync}
       onToggleTool={toggleTool}
       onOpenFile={onOpenFile}
-      onNotify={(title, detail) => pushToast(title, detail)}
+      onNotify={pushToast}
     />
   );
 }
@@ -74,7 +73,6 @@ export interface SectionCanvasProps {
   section: NavSection;
   poolView: PoolViewId;
   selectedSourceId: string | null;
-  sourceFilter: SourceTypeFilter;
   mcpSubView: McpSubView;
   queryLang: QueryLang;
   queryExpr: string;
@@ -84,7 +82,6 @@ export interface SectionCanvasProps {
   activeSavedQuery: SavedQuery | null;
   schemaMode: SchemaMode;
   selectedSchemaPath: string;
-  onSourceFilterChange: (filter: SourceTypeFilter) => void;
   onNavigatePool: (view: PoolViewId, sourceId?: string | null) => void;
   onJumpMcp: (sub: McpSubView) => void;
   onOpenConnectModal: () => void;
@@ -110,7 +107,6 @@ export function SectionCanvas({
   section,
   poolView,
   selectedSourceId,
-  sourceFilter,
   mcpSubView,
   queryLang,
   queryExpr,
@@ -120,7 +116,6 @@ export function SectionCanvas({
   activeSavedQuery,
   schemaMode,
   selectedSchemaPath,
-  onSourceFilterChange,
   onNavigatePool,
   onJumpMcp,
   onOpenConnectModal,
@@ -181,8 +176,6 @@ export function SectionCanvas({
             mcpConfig={hub.mcpConfig}
             poolView={poolView}
             selectedSourceId={selectedSourceId}
-            sourceFilter={sourceFilter}
-            onSourceFilterChange={onSourceFilterChange}
             onNavigatePool={onNavigatePool}
             onJumpMcp={onJumpMcp}
             onOpenConnectModal={onOpenConnectModal}
@@ -206,7 +199,7 @@ export function SectionCanvas({
             onValidateFile={onValidateFile}
             onBrowseSource={onBrowseSource}
             onQuerySource={onQuerySource}
-            onNotify={(title, detail) => pushToast(title, detail)}
+            onNotify={pushToast}
           />
         </div>
       )}
@@ -229,6 +222,7 @@ export function SectionCanvas({
               fileLoading={editor.fileLoading}
               fileError={editor.fileError}
               readOnly={hub.readOnly}
+              canEdit={editor.canEdit}
               activeSheet={editor.activeSheet}
               activeTable={editor.activeTable}
               offset={editor.offset}
@@ -239,9 +233,7 @@ export function SectionCanvas({
               requestedMode={editor.editorModeIntent?.mode}
               requestedModeNonce={editor.editorModeIntent?.nonce ?? 0}
               onConsumeRequestedMode={editor.consumeEditorModeIntent}
-              onSelectTab={(p) => {
-                editor.openOrFocusTab(p);
-              }}
+              onSelectTab={editor.openOrFocusTab}
               onCloseTab={editor.closeTab}
               onSelectSheet={(s) => {
                 editor.selectScope(s, undefined);
@@ -257,7 +249,7 @@ export function SectionCanvas({
               onOpenDiffPreview={editor.openDiffPreview}
               onEditDrawerOpenChange={onEditDrawerOpenChange}
               onFileSaved={onFileSaved}
-              onNotify={(title, detail) => pushToast(title, detail)}
+              onNotify={pushToast}
             />
           </Suspense>
         </div>
@@ -290,7 +282,7 @@ export function SectionCanvas({
                 if (saved) onSavedQueryCreatedOrUpdated(saved.id);
               }}
               onFileSaved={onFileSaved}
-              onNotify={(title, detail, kind) => pushToast(title, detail, kind)}
+              onNotify={pushToast}
             />
           </Suspense>
         </div>
@@ -309,9 +301,7 @@ export function SectionCanvas({
               files={hub.files}
               schemaFiles={hub.schemaFiles}
               activeFile={editor.activeFile}
-              onSelectTargetFile={(p) => {
-                editor.openOrFocusTab(p);
-              }}
+              onSelectTargetFile={editor.openOrFocusTab}
               activeSheet={editor.activeSheet}
               activeTable={editor.activeTable}
               selectedSchemaPath={selectedSchemaPath}
@@ -320,7 +310,7 @@ export function SectionCanvas({
               onOpenFileInEditor={onOpenFile}
               onFileSaved={onFileSaved}
               onStatusChange={onSchemaStatusChange}
-              onNotify={(title, detail) => pushToast(title, detail)}
+              onNotify={pushToast}
             />
           </Suspense>
         </div>

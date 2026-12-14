@@ -66,14 +66,8 @@ function ShortcutIcon({ shortcut }: { shortcut: PinnedShortcut }) {
   }
 }
 
-function hasShortcutPayload(e: DragEvent): boolean {
-  const types = Array.from(e.dataTransfer.types);
-  return types.includes(SHORTCUT_MIME);
-}
-
-function hasReorderPayload(e: DragEvent): boolean {
-  const types = Array.from(e.dataTransfer.types);
-  return types.includes(SHORTCUT_REORDER_MIME);
+function hasDragType(e: DragEvent, mime: string): boolean {
+  return Array.from(e.dataTransfer.types).includes(mime);
 }
 
 export function DesktopIconRail({
@@ -115,11 +109,11 @@ export function DesktopIconRail({
     shortcuts.length > 0 || isDraggingShortcut || railDragOver;
 
   const handleRailDragOver = (e: DragEvent) => {
-    if (hasShortcutPayload(e)) {
+    if (hasDragType(e, SHORTCUT_MIME)) {
       e.preventDefault();
       e.dataTransfer.dropEffect = 'copy';
       if (!railDragOver) setRailDragOver(true);
-    } else if (hasReorderPayload(e)) {
+    } else if (hasDragType(e, SHORTCUT_REORDER_MIME)) {
       e.preventDefault();
       e.dataTransfer.dropEffect = 'move';
     }
@@ -135,11 +129,11 @@ export function DesktopIconRail({
   const handleRailDrop = (e: DragEvent) => {
     setRailDragOver(false);
     setReorderOverId(null);
-    if (hasShortcutPayload(e)) {
+    if (hasDragType(e, SHORTCUT_MIME)) {
       e.preventDefault();
       const parsed = parseShortcutDrag(e.dataTransfer);
       if (parsed) onPinShortcut(parsed);
-    } else if (hasReorderPayload(e) && shortcuts.length > 0) {
+    } else if (hasDragType(e, SHORTCUT_REORDER_MIME) && shortcuts.length > 0) {
       e.preventDefault();
       const fromId = e.dataTransfer.getData(SHORTCUT_REORDER_MIME);
       const lastId = shortcuts[shortcuts.length - 1]?.id;
@@ -233,7 +227,7 @@ export function DesktopIconRail({
                       e.dataTransfer.setData('text/plain', sc.label);
                     }}
                     onDragOver={(e) => {
-                      if (hasReorderPayload(e)) {
+                      if (hasDragType(e, SHORTCUT_REORDER_MIME)) {
                         e.preventDefault();
                         e.stopPropagation();
                         e.dataTransfer.dropEffect = 'move';
@@ -246,7 +240,7 @@ export function DesktopIconRail({
                       if (reorderOverId === sc.id) setReorderOverId(null);
                     }}
                     onDrop={(e) => {
-                      if (hasReorderPayload(e)) {
+                      if (hasDragType(e, SHORTCUT_REORDER_MIME)) {
                         e.preventDefault();
                         e.stopPropagation();
                         const fromId = e.dataTransfer.getData(

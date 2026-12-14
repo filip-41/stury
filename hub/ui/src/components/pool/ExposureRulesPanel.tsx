@@ -8,18 +8,7 @@ import type {
 } from '../../types';
 import { compileGlob } from '../../formats';
 import { ConfirmButton } from '../ui/ConfirmButton';
-import { accessLabel, ruleSourceKey } from './poolUtils';
-
-function accessDotClass(access: AccessLevel): string {
-  switch (access) {
-    case 'read_write':
-      return 'bg-success';
-    case 'read_only':
-      return 'bg-primary';
-    case 'excluded':
-      return 'bg-outline';
-  }
-}
+import { accessDotClass, accessLabel, ruleSourceKey } from './poolUtils';
 
 interface ExposureRulesPanelProps {
   activeSource: SourceInfo;

@@ -19,14 +19,14 @@ export function accessLabel(access: AccessLevel): string {
   }
 }
 
-export function accessBadgeClass(access: AccessLevel): string {
+export function accessDotClass(access: AccessLevel): string {
   switch (access) {
     case 'read_write':
-      return 'bg-success-container/80 text-on-success-container border-success/35';
+      return 'bg-success';
     case 'read_only':
-      return 'bg-primary-container/80 text-on-primary-container border-primary/35';
+      return 'bg-primary';
     case 'excluded':
-      return 'bg-surface-container-high text-on-surface-variant border-outline-variant';
+      return 'bg-outline';
   }
 }
 

@@ -12,9 +12,13 @@ import { IndexedFilesCatalog } from './pool/IndexedFilesCatalog';
 import { PoolDashboard } from './pool/PoolDashboard';
 import { SourceConfigView } from './pool/SourceConfigView';
 import { SourcesList } from './pool/SourcesList';
-import type { FormatDistributionItem, PoolViewId } from './pool/poolUtils';
+import {
+  ruleSourceKey,
+  type FormatDistributionItem,
+  type PoolViewId,
+} from './pool/poolUtils';
 
-export type { PoolViewId, SourceTypeFilter };
+export type { PoolViewId };
 
 interface KnowledgePoolViewProps {
   workspace: WorkspaceInfo | null;
@@ -26,8 +30,6 @@ interface KnowledgePoolViewProps {
   mcpConfig: McpConfigResponse | null;
   poolView: PoolViewId;
   selectedSourceId: string | null;
-  sourceFilter: SourceTypeFilter;
-  onSourceFilterChange: (filter: SourceTypeFilter) => void;
   onNavigatePool: (view: PoolViewId, sourceId?: string | null) => void;
   onJumpMcp: (sub: 'gateway' | 'activity') => void;
   onOpenConnectModal: () => void;
@@ -75,8 +77,6 @@ export function KnowledgePoolView({
   mcpConfig,
   poolView,
   selectedSourceId,
-  sourceFilter,
-  onSourceFilterChange,
   onNavigatePool,
   onJumpMcp,
   onOpenConnectModal,
@@ -100,6 +100,7 @@ export function KnowledgePoolView({
 }: KnowledgePoolViewProps) {
   const [syncingAll, setSyncingAll] = useState(false);
   const [syncingIds, setSyncingIds] = useState<Record<string, boolean>>({});
+  const [sourceFilter, setSourceFilter] = useState<SourceTypeFilter>('all');
   const [formatFilter, setFormatFilter] = useState<string>('all');
   const timersRef = useRef<number[]>([]);
 
@@ -128,6 +129,15 @@ export function KnowledgePoolView({
     }
     return map;
   }, [files]);
+
+  const ruleCountBySource = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const r of rules) {
+      const sk = ruleSourceKey(r);
+      counts.set(sk, (counts.get(sk) ?? 0) + 1);
+    }
+    return counts;
+  }, [rules]);
 
   const formatDistribution = useMemo<FormatDistributionItem[]>(() => {
     const counts = new Map<string, { count: number; bytes: number }>();
@@ -176,12 +186,15 @@ export function KnowledgePoolView({
     return (
       <PoolDashboard
         initialLoading={workspace === null && !workspaceError}
+        workspace={workspace}
+        mcpConfig={mcpConfig}
         files={files}
         schemaFiles={schemaFiles}
         sources={sources}
         rules={rules}
         formatDistribution={formatDistribution}
         sizeBySource={sizeBySource}
+        ruleCountBySource={ruleCountBySource}
         enabledMcpTools={enabledMcpTools}
         totalMcpTools={totalMcpTools}
         readOnly={readOnly}
@@ -201,16 +214,16 @@ export function KnowledgePoolView({
     return (
       <SourcesList
         sources={sources}
-        rules={rules}
         fileCount={files.length}
         sizeBySource={sizeBySource}
+        ruleCountBySource={ruleCountBySource}
         sourceFilter={sourceFilter}
         readOnly={readOnly}
         autoSync={autoSync}
         sseConnected={sseConnected}
         syncingAll={syncingAll}
         syncingIds={syncingIds}
-        onSourceFilterChange={onSourceFilterChange}
+        onSourceFilterChange={setSourceFilter}
         onToggleAutoSync={onToggleAutoSync}
         onTriggerSyncAll={triggerSyncAll}
         onTriggerSourceSync={triggerSourceSync}

@@ -136,19 +136,37 @@ export function EditorProvider({ children }: { children: ReactNode }) {
     [clearStaged],
   );
 
+  const applySelection = useCallback(
+    (
+      nextPath: string | null,
+      sheet?: string,
+      table?: string,
+      clearLoaded = true,
+    ) => {
+      setDiffOpenNonce(0);
+      selectedPathRef.current = nextPath;
+      activeSheetRef.current = sheet;
+      activeTableRef.current = table;
+      setSelectedPath(nextPath);
+      setActiveSheet(sheet);
+      setActiveTable(table);
+      setOffset(0);
+      if (clearLoaded) {
+        setInspectInfo(null);
+        setFileData(null);
+        setFileError(null);
+      }
+    },
+    [],
+  );
+
   // Boot initial tab once and prune deleted files on subsequent refreshes
   useEffect(() => {
     if (files.length === 0) {
       if (tabsInitializedRef.current) {
         clearStaged();
         setOpenTabs([]);
-        setSelectedPath(null);
-        setActiveSheet(undefined);
-        setActiveTable(undefined);
-        setOffset(0);
-        setInspectInfo(null);
-        setFileData(null);
-        setFileError(null);
+        applySelection(null);
       }
       return;
     }
@@ -165,15 +183,9 @@ export function EditorProvider({ children }: { children: ReactNode }) {
     });
     if (selectedPathRef.current && !pathSet.has(selectedPathRef.current)) {
       clearStaged();
-      setSelectedPath(null);
-      setActiveSheet(undefined);
-      setActiveTable(undefined);
-      setOffset(0);
-      setInspectInfo(null);
-      setFileData(null);
-      setFileError(null);
+      applySelection(null);
     }
-  }, [files, clearStaged]);
+  }, [files, clearStaged, applySelection]);
 
   // Load inspect metadata whenever selectedPath or reloadNonce changes
   useEffect(() => {
@@ -233,51 +245,29 @@ export function EditorProvider({ children }: { children: ReactNode }) {
         return true;
       }
       if (!confirmDiscardIfDirty('switch sheet/table')) return false;
-      setDiffOpenNonce(0);
-      activeSheetRef.current = sheet;
-      activeTableRef.current = table;
-      setActiveSheet(sheet);
-      setActiveTable(table);
-      setOffset(0);
+      applySelection(selectedPathRef.current, sheet, table, false);
       return true;
     },
-    [confirmDiscardIfDirty],
+    [confirmDiscardIfDirty, applySelection],
   );
 
   const openOrFocusTab = useCallback(
     (path: string | null): boolean => {
       if (!path) {
         if (!confirmDiscardIfDirty('clear selection')) return false;
-        setDiffOpenNonce(0);
-        selectedPathRef.current = null;
-        activeSheetRef.current = undefined;
-        activeTableRef.current = undefined;
-        setSelectedPath(null);
-        setActiveSheet(undefined);
-        setActiveTable(undefined);
-        setOffset(0);
+        applySelection(null);
         return true;
       }
       if (path !== selectedPathRef.current) {
         if (!confirmDiscardIfDirty(`open ${path.split('/').pop() ?? path}`)) {
           return false;
         }
-        setDiffOpenNonce(0);
-        selectedPathRef.current = path;
-        activeSheetRef.current = undefined;
-        activeTableRef.current = undefined;
-        setSelectedPath(path);
-        setActiveSheet(undefined);
-        setActiveTable(undefined);
-        setOffset(0);
-        setInspectInfo(null);
-        setFileData(null);
-        setFileError(null);
+        applySelection(path);
       }
       setOpenTabs((prev) => (prev.includes(path) ? prev : [...prev, path]));
       return true;
     },
-    [confirmDiscardIfDirty],
+    [confirmDiscardIfDirty, applySelection],
   );
 
   // Atomic open + scope selection (single discard prompt, no stale sheet/table closure)
@@ -291,30 +281,15 @@ export function EditorProvider({ children }: { children: ReactNode }) {
         if (!confirmDiscardIfDirty(`open ${path.split('/').pop() ?? path}`)) {
           return false;
         }
-        setDiffOpenNonce(0);
-        selectedPathRef.current = path;
-        activeSheetRef.current = sheet;
-        activeTableRef.current = table;
-        setSelectedPath(path);
-        setActiveSheet(sheet);
-        setActiveTable(table);
-        setOffset(0);
-        setInspectInfo(null);
-        setFileData(null);
-        setFileError(null);
+        applySelection(path, sheet, table);
       } else if (!sameScope) {
         if (!confirmDiscardIfDirty('switch sheet/table')) return false;
-        setDiffOpenNonce(0);
-        activeSheetRef.current = sheet;
-        activeTableRef.current = table;
-        setActiveSheet(sheet);
-        setActiveTable(table);
-        setOffset(0);
+        applySelection(path, sheet, table, false);
       }
       setOpenTabs((prev) => (prev.includes(path) ? prev : [...prev, path]));
       return true;
     },
-    [confirmDiscardIfDirty],
+    [confirmDiscardIfDirty, applySelection],
   );
 
   // Compute next tabs & fallback outside state updater so side effects never run inside updater
@@ -329,24 +304,14 @@ export function EditorProvider({ children }: { children: ReactNode }) {
       const nextTabs = currentTabs.filter((p) => p !== path);
       setOpenTabs(nextTabs);
       if (isClosingActive) {
-        setDiffOpenNonce(0);
         const fallback =
           nextTabs.length > 0
             ? nextTabs[Math.min(idx, nextTabs.length - 1)]
             : null;
-        selectedPathRef.current = fallback;
-        activeSheetRef.current = undefined;
-        activeTableRef.current = undefined;
-        setSelectedPath(fallback);
-        setActiveSheet(undefined);
-        setActiveTable(undefined);
-        setOffset(0);
-        setInspectInfo(null);
-        setFileData(null);
-        setFileError(null);
+        applySelection(fallback);
       }
     },
-    [confirmDiscardIfDirty],
+    [confirmDiscardIfDirty, applySelection],
   );
 
   const requestEditorMode = useCallback((mode: EditorViewMode) => {
@@ -434,72 +399,20 @@ export function EditorProvider({ children }: { children: ReactNode }) {
 
   const value = useMemo<EditorContextValue>(
     () => ({
-      openTabs,
-      selectedPath,
-      activeFile,
-      canEdit,
-      inspectInfo,
-      fileData,
-      fileLoading,
-      fileError,
-      activeSheet,
-      activeTable,
-      effectiveSheet,
-      scopeKey,
-      offset,
-      limit: PAGE_LIMIT,
-      setOffset,
-      stagedOps,
-      stagedJq,
-      stagedBaseEtag,
-      stagedCount,
-      diffOpenNonce,
-      editorModeIntent,
-      openOrFocusTab,
-      openTabAtScope,
-      closeTab,
-      selectScope,
-      requestEditorMode,
-      consumeEditorModeIntent,
-      stageOp,
-      unstageOp,
-      stageJq,
-      clearStaged,
-      openDiffPreview,
-      handleCommitted,
+      openTabs, selectedPath, activeFile, canEdit, inspectInfo, fileData,
+      fileLoading, fileError, activeSheet, activeTable, effectiveSheet, scopeKey,
+      offset, limit: PAGE_LIMIT, setOffset, stagedOps, stagedJq, stagedBaseEtag,
+      stagedCount, diffOpenNonce, editorModeIntent, openOrFocusTab, openTabAtScope,
+      closeTab, selectScope, requestEditorMode, consumeEditorModeIntent,
+      stageOp, unstageOp, stageJq, clearStaged, openDiffPreview, handleCommitted,
     }),
     [
-      openTabs,
-      selectedPath,
-      activeFile,
-      canEdit,
-      inspectInfo,
-      fileData,
-      fileLoading,
-      fileError,
-      activeSheet,
-      activeTable,
-      effectiveSheet,
-      scopeKey,
-      offset,
-      stagedOps,
-      stagedJq,
-      stagedBaseEtag,
-      stagedCount,
-      diffOpenNonce,
-      editorModeIntent,
-      openOrFocusTab,
-      openTabAtScope,
-      closeTab,
-      selectScope,
-      requestEditorMode,
-      consumeEditorModeIntent,
-      stageOp,
-      unstageOp,
-      stageJq,
-      clearStaged,
-      openDiffPreview,
-      handleCommitted,
+      openTabs, selectedPath, activeFile, canEdit, inspectInfo, fileData,
+      fileLoading, fileError, activeSheet, activeTable, effectiveSheet, scopeKey,
+      offset, stagedOps, stagedJq, stagedBaseEtag, stagedCount, diffOpenNonce,
+      editorModeIntent, openOrFocusTab, openTabAtScope, closeTab, selectScope,
+      requestEditorMode, consumeEditorModeIntent, stageOp, unstageOp, stageJq,
+      clearStaged, openDiffPreview, handleCommitted,
     ],
   );
 

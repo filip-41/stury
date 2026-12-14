@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from 'react';
 import type { ToastItem } from '../types';
+import { prefersReducedMotion } from '../hooks/usePresence';
 
 export interface ToastActionsValue {
   pushToast: (
@@ -93,11 +94,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
 
       if (exitTimersRef.current.has(id)) return;
 
-      const reduced =
-        typeof window !== 'undefined' &&
-        window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-
-      if (reduced) {
+      if (prefersReducedMotion()) {
         setToasts((prev) => prev.filter((t) => t.id !== id));
         return;
       }
@@ -202,10 +199,4 @@ export function useToastState(): ToastStateValue {
     throw new Error('useToastState must be used within ToastProvider');
   }
   return ctx;
-}
-
-export function useToast(): ToastStateValue & ToastActionsValue {
-  const state = useToastState();
-  const actions = useToastActions();
-  return useMemo(() => ({ ...state, ...actions }), [state, actions]);
 }

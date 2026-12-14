@@ -1,11 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Copy, Download, Save, ShieldCheck, Wand2 } from 'lucide-react';
+import { Download, Save, ShieldCheck, Wand2 } from 'lucide-react';
 import type { FileEntry, SaveFileResponse } from '../../types';
 import { inferSchema } from '../../api';
 import { downloadTextFile } from '../../formats';
-import { useCopyFeedback } from '../../hooks/useCopyFeedback';
-import { usePresence } from '../../hooks/usePresence';
 import { CodeViewer } from '../ui/CodeViewer';
+import { CopyButton } from '../ui/CopyButton';
 import { SaveToWorkspaceModal } from '../SaveToWorkspaceModal';
 
 interface InferTabProps {
@@ -36,7 +35,6 @@ export function InferTab({
   const [inferring, setInferring] = useState(false);
   const [inferError, setInferError] = useState<string | null>(null);
   const [saveSchemaOpen, setSaveSchemaOpen] = useState(false);
-  const { copied: copiedInfer, copy } = useCopyFeedback();
   const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -90,28 +88,9 @@ export function InferTab({
   }, [activeFile?.path, inferredLang]);
 
   const inferredByteLen = useMemo(
-    () => new TextEncoder().encode(inferredText).length,
+    () => (inferredText ? new TextEncoder().encode(inferredText).length : 0),
     [inferredText],
   );
-
-  const saveSchemaPresence = usePresence(saveSchemaOpen, 160);
-  const lastSaveSchemaRef = useRef<{
-    suggestedPath: string;
-    content: string;
-    byteLen: number;
-  } | null>(null);
-  if (saveSchemaOpen) {
-    lastSaveSchemaRef.current = {
-      suggestedPath: suggestedSchemaPath,
-      content: inferredText,
-      byteLen: inferredByteLen,
-    };
-  }
-  useEffect(() => {
-    if (!saveSchemaPresence.mounted) {
-      lastSaveSchemaRef.current = null;
-    }
-  }, [saveSchemaPresence.mounted]);
 
   return (
     <div className="animate-view-in space-y-4">
@@ -200,21 +179,13 @@ export function InferTab({
             </span>
 
             <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={async () => {
-                  const ok = await copy(inferredText);
-                  if (ok) onNotify('Copied inferred schema');
-                }}
+              <CopyButton
+                text={inferredText}
+                label="Copy"
+                checkClassName="text-success"
+                onCopied={() => onNotify('Copied inferred schema')}
                 className="btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-sm border border-outline-variant bg-surface-container text-xs text-on-surface hover:text-primary"
-              >
-                {copiedInfer ? (
-                  <Check className="animate-check-pop w-3.5 h-3.5 text-success" />
-                ) : (
-                  <Copy className="w-3.5 h-3.5" />
-                )}
-                <span>{copiedInfer ? 'Copied' : 'Copy'}</span>
-              </button>
+              />
 
               <button
                 type="button"
@@ -266,19 +237,17 @@ export function InferTab({
         </div>
       )}
 
-      {saveSchemaPresence.mounted && lastSaveSchemaRef.current && (
-        <SaveToWorkspaceModal
-          open={saveSchemaOpen}
-          title="Save Inferred Schema"
-          suggestedPath={lastSaveSchemaRef.current.suggestedPath}
-          content={lastSaveSchemaRef.current.content}
-          isBase64={false}
-          byteLen={lastSaveSchemaRef.current.byteLen}
-          readOnly={readOnly}
-          onClose={() => setSaveSchemaOpen(false)}
-          onSaved={onFileSaved}
-        />
-      )}
+      <SaveToWorkspaceModal
+        open={saveSchemaOpen}
+        title="Save Inferred Schema"
+        suggestedPath={suggestedSchemaPath}
+        content={saveSchemaOpen ? inferredText : ''}
+        isBase64={false}
+        byteLen={inferredByteLen}
+        readOnly={readOnly}
+        onClose={() => setSaveSchemaOpen(false)}
+        onSaved={onFileSaved}
+      />
     </div>
   );
 }

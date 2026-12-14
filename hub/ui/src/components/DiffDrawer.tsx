@@ -16,7 +16,7 @@ interface DiffDrawerProps {
   openNonce?: number;
   hidePillOnMobile?: boolean;
   onDiscard: () => void;
-  onCommitted: (newEtag: string) => void;
+  onCommitted: () => void;
 }
 
 export function DiffDrawer({
@@ -148,7 +148,7 @@ export function DiffDrawer({
     setError(null);
     setConflict(false);
     try {
-      const res = await commitEdit(path, {
+      await commitEdit(path, {
         etag,
         sheet: table ? undefined : sheet,
         table,
@@ -160,7 +160,7 @@ export function DiffDrawer({
       setPreview(null);
       setOverwriteFormulas(false);
       setFormulaProtected(false);
-      onCommitted(res.etag);
+      onCommitted();
     } catch (e) {
       if (e instanceof ApiClientError) {
         if (e.status === 409) setConflict(true);

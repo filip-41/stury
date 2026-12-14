@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { QueryLang, SaveFileResponse } from './types';
-import type { SourceTypeFilter } from './connectors/registry';
 import { DiffDrawer } from './components/DiffDrawer';
 import type { PoolViewId } from './components/KnowledgePoolView';
 import type { McpSubView } from './components/McpView';
@@ -13,7 +12,7 @@ import type {
 import { invalidateInspectCache } from './components/Sidebar';
 import { StatusIndicators } from './components/StatusIndicators';
 import { ToastContainer } from './components/ToastContainer';
-import { hasOpenModal } from './components/ui/Modal';
+import { hasOpenModal, useFocusTrap } from './components/ui/Modal';
 import { usePresence } from './hooks/usePresence';
 import {
   DesktopIconRail,
@@ -32,9 +31,6 @@ import { EditorProvider, useEditor } from './state/EditorContext';
 import { HubProvider, useHub } from './state/HubContext';
 import { ToastProvider, useToastActions } from './state/ToastContext';
 
-const FOCUSABLE_SELECTOR =
-  'a[href], button:not(:disabled), textarea:not(:disabled), input:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])';
-
 function escapeSqlPath(path: string): string {
   return path.replace(/'/g, "''");
 }
@@ -47,7 +43,6 @@ function AppShell() {
   const [section, setSection] = useState<NavSection>('pool');
   const [poolView, setPoolView] = useState<PoolViewId>('dashboard');
   const [selectedSourceId, setSelectedSourceId] = useState<string | null>(null);
-  const [sourceFilter, setSourceFilter] = useState<SourceTypeFilter>('all');
   const [mcpSubView, setMcpSubView] = useState<McpSubView>('gateway');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
@@ -92,6 +87,13 @@ function AppShell() {
     setPinnedShortcuts(loadPinnedShortcuts(workspaceKey));
     setShortcutsLoadedKey(workspaceKey);
   }, [workspaceKey]);
+
+  // Persist pinned shortcuts outside state updaters (StrictMode-pure)
+  useEffect(() => {
+    if (workspaceKey && shortcutsLoadedKey === workspaceKey) {
+      savePinnedShortcuts(workspaceKey, pinnedShortcuts);
+    }
+  }, [workspaceKey, shortcutsLoadedKey, pinnedShortcuts]);
 
   // Safety reset for global shortcut drag state
   useEffect(() => {
@@ -140,9 +142,7 @@ function AppShell() {
         }
         next.push(sc);
       }
-      if (!changed) return prev;
-      savePinnedShortcuts(workspaceKey, next);
-      return next;
+      return changed ? next : prev;
     });
   }, [
     workspaceKey,
@@ -202,64 +202,10 @@ function AppShell() {
   }, []);
 
   // Mobile drawer Escape handling (respecting open modals), focus trap & focus restore
-  useEffect(() => {
-    if (!mobileDrawerOpen) return;
-    const prevFocused =
-      document.activeElement instanceof HTMLElement
-        ? document.activeElement
-        : null;
-
-    const rafId = window.requestAnimationFrame(() => {
-      const aside = mobileDrawerRef.current;
-      if (aside && !aside.contains(document.activeElement)) {
-        const first = aside.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
-        (first ?? aside).focus();
-      }
-    });
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (hasOpenModal()) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        setMobileDrawerOpen(false);
-        return;
-      }
-      if (e.key === 'Tab') {
-        const aside = mobileDrawerRef.current;
-        if (!aside) return;
-        const focusables = Array.from(
-          aside.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
-        ).filter((el) => el.offsetParent !== null);
-        if (focusables.length === 0) {
-          e.preventDefault();
-          return;
-        }
-        const first = focusables[0];
-        const last = focusables[focusables.length - 1];
-        if (e.shiftKey) {
-          if (
-            document.activeElement === first ||
-            !aside.contains(document.activeElement)
-          ) {
-            e.preventDefault();
-            last.focus();
-          }
-        } else if (
-          document.activeElement === last ||
-          !aside.contains(document.activeElement)
-        ) {
-          e.preventDefault();
-          first.focus();
-        }
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      window.cancelAnimationFrame(rafId);
-      window.removeEventListener('keydown', onKeyDown);
-      if (prevFocused && prevFocused.isConnected) prevFocused.focus();
-    };
-  }, [mobileDrawerOpen]);
+  useFocusTrap(mobileDrawerOpen, mobileDrawerRef, {
+    onEscape: () => setMobileDrawerOpen(false),
+    shouldHandleKey: () => !hasOpenModal(),
+  });
 
   const handleUserQueryExprChange = useCallback((next: string) => {
     queryEditedRef.current = true;
@@ -415,10 +361,9 @@ function AppShell() {
       const next = [...prev, shortcut];
       pinnedShortcutsRef.current = next;
       setPinnedShortcuts(next);
-      if (workspaceKey) savePinnedShortcuts(workspaceKey, next);
       pushToast(`Pinned "${shortcut.label}" to sidebar`, undefined, 'success');
     },
-    [workspaceKey, pushToast],
+    [pushToast],
   );
 
   const handleUnpinShortcut = useCallback(
@@ -429,27 +374,22 @@ function AppShell() {
       const next = prev.filter((s) => s.id !== id);
       pinnedShortcutsRef.current = next;
       setPinnedShortcuts(next);
-      if (workspaceKey) savePinnedShortcuts(workspaceKey, next);
       pushToast(`Unpinned "${target.label}"`, undefined, 'info');
     },
-    [workspaceKey, pushToast],
+    [pushToast],
   );
 
-  const handleReorderShortcut = useCallback(
-    (fromId: string, toId: string) => {
-      setPinnedShortcuts((prev) => {
-        const fromIdx = prev.findIndex((s) => s.id === fromId);
-        const toIdx = prev.findIndex((s) => s.id === toId);
-        if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return prev;
-        const next = [...prev];
-        const [moved] = next.splice(fromIdx, 1);
-        next.splice(toIdx, 0, moved);
-        if (workspaceKey) savePinnedShortcuts(workspaceKey, next);
-        return next;
-      });
-    },
-    [workspaceKey],
-  );
+  const handleReorderShortcut = useCallback((fromId: string, toId: string) => {
+    setPinnedShortcuts((prev) => {
+      const fromIdx = prev.findIndex((s) => s.id === fromId);
+      const toIdx = prev.findIndex((s) => s.id === toId);
+      if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(fromIdx, 1);
+      next.splice(toIdx, 0, moved);
+      return next;
+    });
+  }, []);
 
   const handleActivateShortcut = useCallback(
     (sc: PinnedShortcut) => {
@@ -549,32 +489,20 @@ function AppShell() {
     setMobileDrawerOpen(false);
   }, []);
 
-  const desktopStatusDot = (
-    <StatusIndicators
-      workspace={hub.workspace}
-      mcpConfig={hub.mcpConfig}
-      sources={hub.sources}
-      fileCount={hub.files.length}
-      sseConnected={hub.sseConnected}
-      hasError={Boolean(hub.workspaceError)}
-      placement="right"
-      onJumpMcp={jumpMcpGateway}
-      onSyncAll={hub.syncAll}
-    />
-  );
+  const statusProps = {
+    workspace: hub.workspace,
+    mcpConfig: hub.mcpConfig,
+    sources: hub.sources,
+    fileCount: hub.files.length,
+    sseConnected: hub.sseConnected,
+    hasError: Boolean(hub.workspaceError),
+    onJumpMcp: jumpMcpGateway,
+    onSyncAll: hub.syncAll,
+  };
 
+  const desktopStatusDot = <StatusIndicators {...statusProps} placement="right" />;
   const mobileStatusDot = (
-    <StatusIndicators
-      workspace={hub.workspace}
-      mcpConfig={hub.mcpConfig}
-      sources={hub.sources}
-      fileCount={hub.files.length}
-      sseConnected={hub.sseConnected}
-      hasError={Boolean(hub.workspaceError)}
-      placement="bottom-end"
-      onJumpMcp={jumpMcpGateway}
-      onSyncAll={hub.syncAll}
-    />
+    <StatusIndicators {...statusProps} placement="bottom-end" />
   );
 
   return (
@@ -688,7 +616,6 @@ function AppShell() {
             section={section}
             poolView={poolView}
             selectedSourceId={selectedSourceId}
-            sourceFilter={sourceFilter}
             mcpSubView={mcpSubView}
             queryLang={queryLang}
             queryExpr={queryExpr}
@@ -698,7 +625,6 @@ function AppShell() {
             activeSavedQuery={activeSavedQuery}
             schemaMode={schemaMode}
             selectedSchemaPath={selectedSchemaPath}
-            onSourceFilterChange={setSourceFilter}
             onNavigatePool={navigatePool}
             onJumpMcp={(sub) => {
               setSection('mcp');

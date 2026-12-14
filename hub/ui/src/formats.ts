@@ -128,59 +128,23 @@ export function specMetaOf(specId: string): SpecMeta | undefined {
   return ALL_SPECS.find((s) => s.id === specId);
 }
 
-export function isPrettyIndentSpec(spec: string): boolean {
-  return [
-    'json',
-    'jsonc',
-    'json5',
-    'yaml',
-    'yaml:merge',
-    'xml',
-    'html',
-    'html:fragment',
-    'hcl',
-  ].includes(spec);
-}
+const PRETTY_INDENT_SPECS = new Set([
+  'json', 'jsonc', 'json5', 'yaml', 'yaml:merge', 'xml', 'html', 'html:fragment', 'hcl',
+]);
+const ASCII_SPECS = new Set([
+  'json', 'jsonc', 'json5', 'ndjson', 'json-seq', 'yaml', 'yaml:merge',
+  'toml1.1', 'toml1.0', 'xml', 'html', 'html:fragment', 'dotenv', 'ini', 'hcl',
+]);
 
-export function isFlatIndentSpec(spec: string): boolean {
-  return ['toml1.1', 'toml1.0', 'ini'].includes(spec);
-}
-
-export function isYamlSpec(spec: string): boolean {
-  return spec === 'yaml' || spec === 'yaml:merge';
-}
-
-export function isDsvSpec(spec: string): boolean {
-  return spec === 'csv' || spec === 'tsv' || spec === 'plain';
-}
-
-export function isSheetSpec(spec: string): boolean {
-  return spec === 'xlsx' || spec === 'ods';
-}
-
-export function supportsSortKeys(spec: string): boolean {
-  return spec !== 'xml' && spec !== 'html' && spec !== 'html:fragment';
-}
-
-export function supportsAscii(spec: string): boolean {
-  return [
-    'json',
-    'jsonc',
-    'json5',
-    'ndjson',
-    'json-seq',
-    'yaml',
-    'yaml:merge',
-    'toml1.1',
-    'toml1.0',
-    'xml',
-    'html',
-    'html:fragment',
-    'dotenv',
-    'ini',
-    'hcl',
-  ].includes(spec);
-}
+export const isPrettyIndentSpec = (spec: string) => PRETTY_INDENT_SPECS.has(spec);
+export const isFlatIndentSpec = (spec: string) =>
+  spec === 'toml1.1' || spec === 'toml1.0' || spec === 'ini';
+export const isYamlSpec = (spec: string) => spec === 'yaml' || spec === 'yaml:merge';
+export const isDsvSpec = (spec: string) => spec === 'csv' || spec === 'tsv' || spec === 'plain';
+export const isSheetSpec = (spec: string) => spec === 'xlsx' || spec === 'ods';
+export const supportsSortKeys = (spec: string) =>
+  spec !== 'xml' && spec !== 'html' && spec !== 'html:fragment';
+export const supportsAscii = (spec: string) => ASCII_SPECS.has(spec);
 
 export function sourceSupportsInfer(fmt: string): boolean {
   return ['csv', 'tsv', 'plain', 'xml', 'html', 'html:fragment'].includes(
@@ -268,21 +232,7 @@ export function suggestSaveFilename(sourcePath: string, targetSpec: string): str
   return `${dir}${stem}.${ext}`;
 }
 
-export function downloadConvertResponse(
-  res: ConvertResponse,
-  filename: string,
-): void {
-  let blob: Blob;
-  if (res.is_binary && res.base64) {
-    const bin = atob(res.base64);
-    const arr = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i += 1) arr[i] = bin.charCodeAt(i);
-    blob = new Blob([arr], { type: 'application/octet-stream' });
-  } else {
-    blob = new Blob([res.content ?? ''], {
-      type: 'text/plain;charset=utf-8',
-    });
-  }
+function triggerDownload(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -291,14 +241,22 @@ export function downloadConvertResponse(
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+export function downloadConvertResponse(
+  res: ConvertResponse,
+  filename: string,
+): void {
+  if (res.is_binary && res.base64) {
+    const bin = atob(res.base64);
+    const arr = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) arr[i] = bin.charCodeAt(i);
+    triggerDownload(new Blob([arr], { type: 'application/octet-stream' }), filename);
+  } else {
+    downloadTextFile(res.content ?? '', filename);
+  }
+}
+
 export function downloadTextFile(text: string, filename: string): void {
-  const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  a.click();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  triggerDownload(new Blob([text], { type: 'text/plain;charset=utf-8' }), filename);
 }
 
 /** Identify schema definition files by path/extension. */
@@ -383,11 +341,6 @@ export function compileGlob(pattern: string): (path: string) => boolean {
   }
   globCache.set(normalized, matcher);
   return matcher;
-}
-
-/** Lightweight glob matcher (*, **, ?) for live Exposure Rule file previews. */
-export function globMatch(pattern: string, path: string): boolean {
-  return compileGlob(pattern)(path);
 }
 
 export interface CodeToken {

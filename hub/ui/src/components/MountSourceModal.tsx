@@ -96,14 +96,18 @@ export function MountSourceModal({
   const browseSeqRef = useRef(0);
   const debounceRef = useRef<number | null>(null);
 
-  const clearPendingBrowse = useCallback(() => {
+  const clearDebounce = useCallback(() => {
     if (debounceRef.current !== null) {
       window.clearTimeout(debounceRef.current);
       debounceRef.current = null;
     }
+  }, []);
+
+  const clearPendingBrowse = useCallback(() => {
+    clearDebounce();
     browseAbortRef.current?.abort();
     browseAbortRef.current = null;
-  }, []);
+  }, [clearDebounce]);
 
   const loadDirectory = useCallback(
     async (
@@ -144,6 +148,9 @@ export function MountSourceModal({
       return;
     }
     setProvider('local');
+    setPathInput('');
+    setIdInput('');
+    setSchemaInput('');
     setError(null);
     setConnecting(false);
     setBrowseError(null);
@@ -158,9 +165,7 @@ export function MountSourceModal({
   const handlePathTyping = (nextValue: string) => {
     setPathInput(nextValue);
     setError(null);
-    if (debounceRef.current !== null) {
-      window.clearTimeout(debounceRef.current);
-    }
+    clearDebounce();
     debounceRef.current = window.setTimeout(() => {
       debounceRef.current = null;
       void loadDirectory(nextValue.trim() || undefined, showHidden);
@@ -171,10 +176,7 @@ export function MountSourceModal({
     targetPath: string,
     updateInput = true,
   ) => {
-    if (debounceRef.current !== null) {
-      window.clearTimeout(debounceRef.current);
-      debounceRef.current = null;
-    }
+    clearDebounce();
     setError(null);
     if (updateInput) setPathInput(targetPath);
     void loadDirectory(targetPath, showHidden).then((res) => {
@@ -185,10 +187,7 @@ export function MountSourceModal({
   const handleToggleHidden = () => {
     const next = !showHidden;
     setShowHidden(next);
-    if (debounceRef.current !== null) {
-      window.clearTimeout(debounceRef.current);
-      debounceRef.current = null;
-    }
+    clearDebounce();
     const lookupPath = pathInput.trim() || browseData?.current || undefined;
     void loadDirectory(lookupPath, next);
   };

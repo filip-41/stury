@@ -1,8 +1,25 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
-import { AlertCircle, AlertTriangle, CheckCircle2, Info, X } from 'lucide-react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  CheckCircle2,
+  Info,
+  X,
+  type LucideIcon,
+} from 'lucide-react';
 import type { ToastItem } from '../types';
 import { useToastActions, useToastState } from '../state/ToastContext';
+
+const TOAST_STYLES: Record<
+  ToastItem['kind'],
+  { Icon: LucideIcon; iconCls: string; borderCls: string; barCls: string }
+> = {
+  success: { Icon: CheckCircle2, iconCls: 'text-success', borderCls: 'border-success/35', barCls: 'bg-success/80' },
+  error: { Icon: AlertCircle, iconCls: 'text-error', borderCls: 'border-error/40', barCls: 'bg-error/85' },
+  warning: { Icon: AlertTriangle, iconCls: 'text-warning', borderCls: 'border-warning/40', barCls: 'bg-warning/85' },
+  info: { Icon: Info, iconCls: 'text-primary', borderCls: 'border-primary/35', barCls: 'bg-primary/80' },
+};
 
 function ToastCard({
   toast,
@@ -30,35 +47,7 @@ function ToastCard({
     }
   }, [paused, toast.id, onPause, onResume]);
 
-  const icon =
-    toast.kind === 'success' ? (
-      <CheckCircle2 className="w-4 h-4 text-success shrink-0 mt-0.5" />
-    ) : toast.kind === 'error' ? (
-      <AlertCircle className="w-4 h-4 text-error shrink-0 mt-0.5" />
-    ) : toast.kind === 'warning' ? (
-      <AlertTriangle className="w-4 h-4 text-warning shrink-0 mt-0.5" />
-    ) : (
-      <Info className="w-4 h-4 text-primary shrink-0 mt-0.5" />
-    );
-
-  const borderCls =
-    toast.kind === 'success'
-      ? 'border-success/35'
-      : toast.kind === 'error'
-        ? 'border-error/40'
-        : toast.kind === 'warning'
-          ? 'border-warning/40'
-          : 'border-primary/35';
-
-  const barCls =
-    toast.kind === 'success'
-      ? 'bg-success/80'
-      : toast.kind === 'error'
-        ? 'bg-error/85'
-        : toast.kind === 'warning'
-          ? 'bg-warning/85'
-          : 'bg-primary/80';
-
+  const { Icon, iconCls, borderCls, barCls } = TOAST_STYLES[toast.kind];
   const durationMs = toast.durationMs ?? (toast.kind === 'error' ? 5000 : 3600);
 
   return (
@@ -75,7 +64,7 @@ function ToastCard({
         toast.closing ? 'animate-toast-out pointer-events-none' : 'animate-toast-in pointer-events-auto'
       } relative overflow-hidden rounded-md border ${borderCls} bg-surface-container/95 backdrop-blur-md shadow-2xl px-3.5 py-2.5 flex items-start gap-2.5`}
     >
-      {icon}
+      <Icon className={`w-4 h-4 shrink-0 mt-0.5 ${iconCls}`} />
       <div className="flex-1 min-w-0">
         <div className="text-xs font-semibold text-on-surface leading-snug">
           {toast.title}

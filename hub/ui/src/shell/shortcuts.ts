@@ -1,3 +1,5 @@
+import type { DragEvent } from 'react';
+
 export type ShortcutKind =
   | 'pool_view'
   | 'source'
@@ -26,7 +28,7 @@ const VALID_KINDS = new Set<ShortcutKind>([
   'file',
 ]);
 
-export function makeShortcutId(kind: ShortcutKind, target: string): string {
+function makeShortcutId(kind: ShortcutKind, target: string): string {
   return `${kind}:${target}`;
 }
 
@@ -123,25 +125,35 @@ export function parseShortcutDrag(
   }
 }
 
-export function shortcutSectionLabel(kind: ShortcutKind): string {
-  switch (kind) {
-    case 'pool_view':
-      return 'Pool';
-    case 'source':
-      return 'Source';
-    case 'mcp_view':
-      return 'MCP';
-    case 'schema_mode':
-      return 'Schemas';
-    case 'saved_query':
-      return 'Query';
-    case 'file':
-      return 'File';
-  }
+export function shortcutDragProps(
+  enabled: boolean,
+  shortcut: PinnedShortcut,
+  onDragStateChange?: (dragging: boolean) => void,
+  onBeforeDrag?: () => void,
+) {
+  if (!enabled) return {};
+  return {
+    draggable: true,
+    onDragStart: (e: DragEvent) => {
+      onBeforeDrag?.();
+      serializeShortcutDrag(e.dataTransfer, shortcut);
+      onDragStateChange?.(true);
+    },
+    onDragEnd: () => onDragStateChange?.(false),
+  };
 }
 
+const SHORTCUT_SECTION_LABELS: Record<ShortcutKind, string> = {
+  pool_view: 'Pool',
+  source: 'Source',
+  mcp_view: 'MCP',
+  schema_mode: 'Schemas',
+  saved_query: 'Query',
+  file: 'File',
+};
+
 export function shortcutTooltip(shortcut: PinnedShortcut): string {
-  const ctx = shortcutSectionLabel(shortcut.kind);
+  const ctx = SHORTCUT_SECTION_LABELS[shortcut.kind];
   const base =
     shortcut.subtitle && shortcut.subtitle !== shortcut.label
       ? `${shortcut.label} (${shortcut.subtitle})`

@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, type ReactNode } from 'react';
+import { useEffect, useId, useRef, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { usePresence } from '../../hooks/usePresence';
 
@@ -12,6 +12,83 @@ export function hasOpenModal(): boolean {
 
 const FOCUSABLE_SELECTOR =
   'a[href], button:not(:disabled), textarea:not(:disabled), input:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])';
+
+export function useFocusTrap(
+  active: boolean,
+  containerRef: RefObject<HTMLElement | null>,
+  opts: {
+    onEscape?: () => void;
+    shouldHandleKey?: () => boolean;
+    capture?: boolean;
+  } = {},
+) {
+  const optsRef = useRef(opts);
+  optsRef.current = opts;
+  const capture = opts.capture ?? false;
+
+  useEffect(() => {
+    if (!active) return;
+
+    const prevFocused =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+
+    const rafId = window.requestAnimationFrame(() => {
+      const container = containerRef.current;
+      if (container && !container.contains(document.activeElement)) {
+        const first = container.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
+        (first ?? container).focus();
+      }
+    });
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      const { onEscape, shouldHandleKey } = optsRef.current;
+      if (shouldHandleKey && !shouldHandleKey()) return;
+
+      if (e.key === 'Escape' && onEscape) {
+        e.preventDefault();
+        if (capture) {
+          e.stopPropagation();
+          e.stopImmediatePropagation();
+        }
+        onEscape();
+        return;
+      }
+
+      if (e.key === 'Tab') {
+        const container = containerRef.current;
+        if (!container) return;
+        const focusables = Array.from(
+          container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+        ).filter((el) => el.offsetParent !== null);
+        if (focusables.length === 0) {
+          e.preventDefault();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const outside = !container.contains(document.activeElement);
+        if (e.shiftKey) {
+          if (document.activeElement === first || outside) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (document.activeElement === last || outside) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown, capture);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.removeEventListener('keydown', onKeyDown, capture);
+      if (prevFocused && prevFocused.isConnected) prevFocused.focus();
+    };
+  }, [active, containerRef, capture]);
+}
 
 export interface ModalProps {
   open: boolean;
@@ -46,84 +123,27 @@ export function Modal({
 
   useEffect(() => {
     if (!open) return;
-
-    const previouslyFocused =
-      document.activeElement instanceof HTMLElement
-        ? document.activeElement
-        : null;
-
     if (modalStack.length === 0) {
       originalBodyOverflow = document.body.style.overflow;
     }
     modalStack.push(modalId);
     document.body.style.overflow = 'hidden';
 
-    // Focus the panel if nothing inside it was autofocused
-    const focusTimer = window.requestAnimationFrame(() => {
-      const panel = panelRef.current;
-      if (panel && !panel.contains(document.activeElement)) {
-        const firstFocusable =
-          panel.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
-        (firstFocusable ?? panel).focus();
-      }
-    });
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (modalStack[modalStack.length - 1] !== modalId) return;
-
-      if (e.key === 'Escape' && closeOnEscape) {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        onCloseRef.current();
-        return;
-      }
-
-      if (e.key === 'Tab') {
-        const panel = panelRef.current;
-        if (!panel) return;
-        const focusables = Array.from(
-          panel.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
-        ).filter((el) => el.offsetParent !== null);
-        if (focusables.length === 0) {
-          e.preventDefault();
-          return;
-        }
-        const first = focusables[0];
-        const last = focusables[focusables.length - 1];
-        if (e.shiftKey) {
-          if (
-            document.activeElement === first ||
-            !panel.contains(document.activeElement)
-          ) {
-            e.preventDefault();
-            last.focus();
-          }
-        } else if (
-          document.activeElement === last ||
-          !panel.contains(document.activeElement)
-        ) {
-          e.preventDefault();
-          first.focus();
-        }
-      }
-    };
-    window.addEventListener('keydown', onKeyDown, true);
-
     return () => {
-      window.cancelAnimationFrame(focusTimer);
-      window.removeEventListener('keydown', onKeyDown, true);
       const idx = modalStack.lastIndexOf(modalId);
       if (idx >= 0) modalStack.splice(idx, 1);
       if (modalStack.length === 0) {
         document.body.style.overflow = originalBodyOverflow ?? '';
         originalBodyOverflow = null;
       }
-      if (previouslyFocused && previouslyFocused.isConnected) {
-        previouslyFocused.focus();
-      }
     };
-  }, [open, modalId, closeOnEscape]);
+  }, [open, modalId]);
+
+  useFocusTrap(open, panelRef, {
+    onEscape: closeOnEscape ? () => onCloseRef.current() : undefined,
+    shouldHandleKey: () => modalStack[modalStack.length - 1] === modalId,
+    capture: true,
+  });
 
   if (!mounted) return null;
 

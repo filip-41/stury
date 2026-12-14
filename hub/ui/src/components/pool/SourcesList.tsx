@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
 import { Pause, Play, Plus, RefreshCw, Settings2, Trash2 } from 'lucide-react';
-import type { ExposureRule, SourceInfo } from '../../types';
+import type { SourceInfo } from '../../types';
 import { formatBytes } from '../../api';
 import { formatLabel } from '../../formats';
 import {
@@ -11,13 +11,13 @@ import {
 import { ConfirmButton } from '../ui/ConfirmButton';
 import { RelativeTime } from '../ui/RelativeTime';
 import { SegmentedControl } from '../ui/SegmentedControl';
-import { ruleSourceKey, type PoolViewId } from './poolUtils';
+import type { PoolViewId } from './poolUtils';
 
 interface SourcesListProps {
   sources: SourceInfo[];
-  rules: ExposureRule[];
   fileCount: number;
   sizeBySource: Map<string, number>;
+  ruleCountBySource: Map<string, number>;
   sourceFilter: SourceTypeFilter;
   readOnly: boolean;
   autoSync: boolean;
@@ -36,9 +36,9 @@ interface SourcesListProps {
 
 export function SourcesList({
   sources,
-  rules,
   fileCount,
   sizeBySource,
+  ruleCountBySource,
   sourceFilter,
   readOnly,
   autoSync,
@@ -66,15 +66,6 @@ export function SourcesList({
       ),
     [sources, sourceFilter],
   );
-
-  const ruleCountBySource = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const r of rules) {
-      const sk = ruleSourceKey(r);
-      counts.set(sk, (counts.get(sk) ?? 0) + 1);
-    }
-    return counts;
-  }, [rules]);
 
   return (
     <div className="animate-view-in h-full flex flex-col bg-surface overflow-hidden">
@@ -185,7 +176,7 @@ export function SourcesList({
                 return (
                   <div
                     key={src.id}
-                    className={`connected-source-row py-3.5 px-2 -mx-2 hover:bg-surface-container-low/70 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                    className={`transition-colors py-3.5 px-2 -mx-2 hover:bg-surface-container-low/70 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
                       isSyncing ? 'is-syncing-row' : ''
                     }`}
                   >

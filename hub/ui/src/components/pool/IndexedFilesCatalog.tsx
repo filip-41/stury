@@ -6,23 +6,16 @@ import {
   SlidersHorizontal,
   Terminal,
 } from 'lucide-react';
-import type { AccessLevel, FileEntry, SourceInfo } from '../../types';
+import type { FileEntry, SourceInfo } from '../../types';
 import { formatBytes } from '../../api';
 import { formatDotColor, formatLabel } from '../../formats';
-import { accessLabel, type FormatDistributionItem } from './poolUtils';
+import {
+  accessDotClass,
+  accessLabel,
+  type FormatDistributionItem,
+} from './poolUtils';
 
 type FileSortKey = 'path' | 'size' | 'format' | 'rows' | 'mtime';
-
-function accessDotClass(access: AccessLevel): string {
-  switch (access) {
-    case 'read_write':
-      return 'bg-success';
-    case 'read_only':
-      return 'bg-primary';
-    case 'excluded':
-      return 'bg-outline';
-  }
-}
 
 interface IndexedFilesCatalogProps {
   files: FileEntry[];

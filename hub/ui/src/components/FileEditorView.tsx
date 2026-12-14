@@ -1,17 +1,8 @@
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   ArrowLeftRight,
-  Check,
   Code2,
-  Copy,
   Edit3,
   Eye,
   GitCompare,
@@ -39,19 +30,23 @@ import {
   formatDotColor,
   formatLabel,
 } from '../formats';
-import { useCopyFeedback } from '../hooks/useCopyFeedback';
+import { useAnchoredPopover } from '../hooks/useAnchoredPopover';
 import { useFormatOptions } from '../hooks/useFormatOptions';
 import { usePresence } from '../hooks/usePresence';
 import type { EditorViewMode } from '../state/EditorContext';
 import { BinaryOutputCard, type BinaryOutputMetric } from './ui/BinaryOutputCard';
 import { CodeViewer } from './ui/CodeViewer';
+import { CopyButton } from './ui/CopyButton';
 import { FormatOptionsBar } from './ui/FormatOptionsBar';
 import { hasOpenModal } from './ui/Modal';
 import { SegmentedControl } from './ui/SegmentedControl';
 import { DataView } from './DataView';
 import { ConvertView } from './ConvertView';
 
-export type { EditorViewMode };
+const EDIT_TAB_OPTIONS = [
+  { id: 'direct' as const, label: 'Direct Edit' },
+  { id: 'jq' as const, label: 'Transform (jq)' },
+];
 
 interface FileEditorViewProps {
   isActive?: boolean;
@@ -64,6 +59,7 @@ interface FileEditorViewProps {
   fileLoading: boolean;
   fileError: string | null;
   readOnly: boolean;
+  canEdit: boolean;
   activeSheet: string | undefined;
   activeTable: string | undefined;
   offset: number;
@@ -100,6 +96,7 @@ export function FileEditorView({
   fileLoading,
   fileError,
   readOnly,
+  canEdit,
   activeSheet,
   activeTable,
   offset,
@@ -134,20 +131,17 @@ export function FileEditorView({
 
   // On-the-fly Preview As state via shared useFormatOptions
   const previewOpts = useFormatOptions({
-    initialTarget: 'yaml',
+    initialTarget:
+      activeFile?.format?.split(':')[0].toLowerCase() === 'yaml'
+        ? 'json'
+        : 'yaml',
     sourceFormat: activeFile?.format,
     defaultXmlRoot: 'rows',
   });
   const [previewOptsOpen, setPreviewOptsOpen] = useState(false);
-  const [previewOptsCoords, setPreviewOptsCoords] = useState<{
-    left: number;
-    top: number;
-  } | null>(null);
   const [previewRes, setPreviewRes] = useState<ConvertResponse | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
-
-  const { isCopied, copy } = useCopyFeedback(1400);
 
   // Clean Edit Panel state
   const [editDrawerOpen, setEditDrawerOpen] = useState(false);
@@ -157,18 +151,22 @@ export function FileEditorView({
   const [jqDraft, setJqDraft] = useState(stagedJq);
 
   const previewOptsBtnRef = useRef<HTMLButtonElement | null>(null);
-  const previewOptsPopoverRef = useRef<HTMLDivElement | null>(null);
   const activePath = activeFile?.path ?? null;
   const activeFormat = activeFile?.format;
   const activeFormatRef = useRef(activeFormat);
   activeFormatRef.current = activeFormat;
 
-  const canEdit =
-    !readOnly &&
-    Boolean(activeFile) &&
-    Boolean(fileData) &&
-    activeFile?.format !== 'plain' &&
-    activeFile?.editable !== false;
+  const { popoverRef: previewOptsPopoverRef, coords: previewOptsCoords } =
+    useAnchoredPopover({
+      open: isActive && viewMode === 'preview' && previewOptsOpen,
+      onClose: () => setPreviewOptsOpen(false),
+      placement: 'bottom-start',
+      anchorRef: previewOptsBtnRef,
+      estWidth: 240,
+      estHeight: 220,
+      pad: 10,
+      gap: 6,
+    });
 
   const editDrawerVisible = editDrawerOpen && canEdit && viewMode !== 'convert';
   const editDrawerPresence = usePresence(editDrawerVisible, 160);
@@ -305,77 +303,6 @@ export function FileEditorView({
     return () => ctrl.abort();
   }, [viewMode, previewPayload, reloadNonce]);
 
-  const computePreviewOptsCoords = useCallback(() => {
-    const btn = previewOptsBtnRef.current;
-    if (!btn) return;
-    const rect = btn.getBoundingClientRect();
-    if (rect.width === 0 && rect.height === 0) {
-      setPreviewOptsOpen(false);
-      return;
-    }
-    const pad = 10;
-    const popW = previewOptsPopoverRef.current?.offsetWidth || Math.min(240, window.innerWidth - pad * 2);
-    const popH = previewOptsPopoverRef.current?.offsetHeight || 220;
-    const left = Math.max(
-      pad,
-      Math.min(rect.left, window.innerWidth - popW - pad),
-    );
-    const belowTop = rect.bottom + 6;
-    const top =
-      belowTop + popH <= window.innerHeight - pad
-        ? belowTop
-        : Math.max(
-            pad,
-            Math.min(rect.top - popH - 6, window.innerHeight - popH - pad),
-          );
-    setPreviewOptsCoords((prev) =>
-      prev && prev.left === left && prev.top === top ? prev : { left, top },
-    );
-  }, []);
-
-  useLayoutEffect(() => {
-    if (!previewOptsOpen) return;
-    computePreviewOptsCoords();
-    const pop = previewOptsPopoverRef.current;
-    if (!pop || typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(() => computePreviewOptsCoords());
-    ro.observe(pop);
-    return () => ro.disconnect();
-  }, [previewOptsOpen, computePreviewOptsCoords]);
-
-  // Close preview options popover on outside pointerdown or Escape, and reclamp on resize
-  useEffect(() => {
-    if (!previewOptsOpen) return;
-    const onDoc = (e: PointerEvent) => {
-      const target = e.target as Node;
-      if (
-        previewOptsBtnRef.current?.contains(target) ||
-        previewOptsPopoverRef.current?.contains(target)
-      ) {
-        return;
-      }
-      setPreviewOptsOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (hasOpenModal()) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        setPreviewOptsOpen(false);
-      }
-    };
-    const onResize = () => computePreviewOptsCoords();
-    document.addEventListener('pointerdown', onDoc);
-    window.addEventListener('keydown', onKey, true);
-    window.addEventListener('resize', onResize);
-    return () => {
-      document.removeEventListener('pointerdown', onDoc);
-      window.removeEventListener('keydown', onKey, true);
-      window.removeEventListener('resize', onResize);
-    };
-  }, [previewOptsOpen, computePreviewOptsCoords]);
-
   const fileMap = useMemo(() => {
     const m = new Map<string, FileEntry>();
     for (const f of files) m.set(f.path, f);
@@ -501,9 +428,6 @@ export function FileEditorView({
     accent: 'secondary',
   });
 
-  const activeCopyKey = viewMode === 'native' ? 'native' : 'preview';
-  const activeCopyDone = isCopied(activeCopyKey);
-
   const primaryModeOptions = [
     {
       id: 'native' as const,
@@ -522,10 +446,8 @@ export function FileEditorView({
     },
   ];
 
-  const editTabOptions = [
-    { id: 'direct' as const, label: 'Direct Edit' },
-    { id: 'jq' as const, label: 'Transform (jq)' },
-  ];
+  const copyContent =
+    viewMode === 'native' ? rawData?.content : previewRes?.content;
 
   return (
     <div className="flex flex-col h-full bg-surface overflow-hidden">
@@ -548,11 +470,7 @@ export function FileEditorView({
           return (
             <div
               key={tabPath}
-              role="tab"
-              aria-selected={active}
-              onClick={() => onSelectTab(tabPath)}
-              title={tabPath}
-              className={`group relative flex items-center gap-2 pl-3 pr-1.5 border-r border-outline-variant/70 cursor-pointer shrink-0 max-w-[220px] transition-colors ${
+              className={`group relative flex items-center pr-1.5 border-r border-outline-variant/70 shrink-0 max-w-[220px] transition-colors ${
                 active
                   ? 'bg-surface text-on-surface'
                   : 'bg-surface-container-low/60 text-on-surface-variant hover:bg-surface-container/70 hover:text-on-surface'
@@ -561,35 +479,41 @@ export function FileEditorView({
               {active && (
                 <span className="absolute top-0 left-0 right-0 h-[2px] bg-primary" />
               )}
-              <span
-                className="w-2 h-2 rounded-full shrink-0"
-                style={{
-                  backgroundColor: formatDotColor(entry?.format ?? 'plain'),
-                }}
-              />
-              <span className="font-mono text-xs truncate">{name}</span>
-              {parentDir && (
-                <span className="font-mono text-[10px] text-on-surface-variant/70 truncate">
-                  {parentDir}
-                </span>
-              )}
-              {hasDirty && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => onSelectTab(tabPath)}
+                title={tabPath}
+                className="flex items-center gap-2 pl-3 pr-1 h-full min-w-0 flex-1 text-left"
+              >
                 <span
-                  title={`${pendingCount} unsaved change(s)`}
-                  className="w-1.5 h-1.5 rounded-full bg-warning shrink-0"
+                  className="w-2 h-2 rounded-full shrink-0"
+                  style={{
+                    backgroundColor: formatDotColor(entry?.format ?? 'plain'),
+                  }}
                 />
-              )}
+                <span className="font-mono text-xs truncate">{name}</span>
+                {parentDir && (
+                  <span className="font-mono text-[10px] text-on-surface-variant/70 truncate">
+                    {parentDir}
+                  </span>
+                )}
+                {hasDirty && (
+                  <span
+                    title={`${pendingCount} unsaved change(s)`}
+                    className="w-1.5 h-1.5 rounded-full bg-warning shrink-0"
+                  />
+                )}
+              </button>
               <button
                 type="button"
                 aria-label={`Close ${name}`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onCloseTab(tabPath);
-                }}
+                onClick={() => onCloseTab(tabPath)}
                 className={`min-w-[28px] min-h-[28px] sm:min-w-0 sm:min-h-0 p-1 sm:p-0.5 rounded-xs transition-opacity shrink-0 flex items-center justify-center ${
                   active
                     ? 'opacity-70 hover:opacity-100 hover:bg-surface-container'
-                    : 'opacity-60 sm:opacity-0 sm:group-hover:opacity-70 hover:!opacity-100 hover:bg-surface-container-high'
+                    : 'opacity-60 sm:opacity-0 sm:group-hover:opacity-70 focus:opacity-100 hover:!opacity-100 hover:bg-surface-container-high'
                 }`}
               >
                 <X className="w-3 h-3" />
@@ -657,14 +581,7 @@ export function FileEditorView({
                 title="Preview formatting options"
                 aria-label="Preview formatting options"
                 aria-expanded={previewOptsOpen}
-                onClick={() => {
-                  if (!previewOptsOpen) {
-                    computePreviewOptsCoords();
-                    setPreviewOptsOpen(true);
-                  } else {
-                    setPreviewOptsOpen(false);
-                  }
-                }}
+                onClick={() => setPreviewOptsOpen((v) => !v)}
                 className={`min-w-[32px] min-h-[32px] sm:min-w-0 sm:min-h-0 p-1.5 rounded-sm border transition-colors flex items-center justify-center ${
                   previewOptsOpen
                     ? 'bg-surface-container-high border-primary/50 text-primary'
@@ -744,29 +661,16 @@ export function FileEditorView({
                 <WrapText className="w-3.5 h-3.5" />
               </button>
 
-              {((viewMode === 'native' && rawData?.content) ||
-                (viewMode === 'preview' && previewRes?.content)) && (
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const txt =
-                      viewMode === 'native'
-                        ? (rawData?.content ?? '')
-                        : (previewRes?.content ?? '');
-                    const ok = await copy(txt, activeCopyKey);
-                    if (ok) {
-                      onNotify('Copied to clipboard', activeFile.path);
-                    }
-                  }}
+              {copyContent && (
+                <CopyButton
+                  key={viewMode}
+                  text={copyContent}
+                  label="Copy"
+                  durationMs={1400}
+                  checkClassName="text-success"
+                  onCopied={() => onNotify('Copied to clipboard', activeFile.path)}
                   className="btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-sm bg-surface border border-outline-variant text-xs font-medium text-on-surface hover:text-primary"
-                >
-                  {activeCopyDone ? (
-                    <Check className="animate-check-pop w-3.5 h-3.5 text-success" />
-                  ) : (
-                    <Copy className="w-3.5 h-3.5" />
-                  )}
-                  <span>{activeCopyDone ? 'Copied' : 'Copy'}</span>
-                </button>
+                />
               )}
             </>
           )}
@@ -984,8 +888,8 @@ export function FileEditorView({
             className={`${
               editDrawerPresence.exiting
                 ? 'animate-drawer-right-out pointer-events-none'
-                : 'animate-drawer-right-in md:static md:shadow-none'
-            } absolute inset-y-0 right-0 z-20 w-full max-w-[340px] md:w-[320px] shrink-0 bg-surface-container-low border-l border-outline-variant flex flex-col shadow-2xl`}
+                : 'animate-drawer-right-in md:static'
+            } absolute inset-y-0 right-0 z-20 w-full max-w-[340px] md:w-[320px] shrink-0 bg-surface-container-low border-l border-outline-variant flex flex-col shadow-2xl md:shadow-none`}
           >
             <header className="px-3.5 py-2.5 border-b border-outline-variant flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-2 min-w-0">
@@ -1007,7 +911,7 @@ export function FileEditorView({
             <div className="px-3.5 py-2 border-b border-outline-variant/80 shrink-0">
               <SegmentedControl
                 ariaLabel="Edit mode"
-                options={editTabOptions}
+                options={EDIT_TAB_OPTIONS}
                 value={editTab}
                 onChange={setEditTab}
                 fullWidth

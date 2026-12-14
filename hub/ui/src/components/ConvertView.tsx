@@ -1,8 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
-  Check,
-  Copy,
   Download,
   Save,
   Sparkles,
@@ -20,11 +18,10 @@ import {
   isDsvSpec,
   suggestSaveFilename,
 } from '../formats';
-import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { useFormatOptions } from '../hooks/useFormatOptions';
-import { usePresence } from '../hooks/usePresence';
 import { BinaryOutputCard } from './ui/BinaryOutputCard';
 import { CodeViewer } from './ui/CodeViewer';
+import { CopyButton } from './ui/CopyButton';
 import { FormatOptionsBar } from './ui/FormatOptionsBar';
 import { SaveToWorkspaceModal } from './SaveToWorkspaceModal';
 
@@ -56,7 +53,6 @@ export function ConvertView({
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [saveModalOpen, setSaveModalOpen] = useState(false);
-  const { copied, copy } = useCopyFeedback();
 
   const requestPayload = useMemo(
     () =>
@@ -97,19 +93,6 @@ export function ConvertView({
     return () => ctrl.abort();
   }, [requestPayload, reloadNonce]);
 
-  const handleCopy = async () => {
-    if (loading || !result?.content) return;
-    const ok = await copy(result.content);
-    if (ok) {
-      onNotify?.(
-        'Copied converted output',
-        `${fmtOpts.target.toUpperCase()} · ${formatBytes(result.byte_len)}`,
-      );
-    } else {
-      setError('Clipboard write failed in this browser context');
-    }
-  };
-
   const handleDownload = () => {
     if (loading || !result) return;
     const base =
@@ -134,31 +117,6 @@ export function ConvertView({
     () => suggestSaveFilename(activeFile.path, fmtOpts.target),
     [activeFile.path, fmtOpts.target],
   );
-
-  const saveModalPresence = usePresence(saveModalOpen, 160);
-  const lastSavePayloadRef = useRef<{
-    title: string;
-    suggestedPath: string;
-    content: string;
-    isBase64: boolean;
-    byteLen?: number;
-  } | null>(null);
-  if (saveModalOpen) {
-    lastSavePayloadRef.current = {
-      title: `Save Converted ${fmtOpts.target.toUpperCase()}`,
-      suggestedPath,
-      content: result?.is_binary
-        ? (result.base64 ?? '')
-        : (result?.content ?? ''),
-      isBase64: Boolean(result?.is_binary),
-      byteLen: result?.byte_len,
-    };
-  }
-  useEffect(() => {
-    if (!saveModalPresence.mounted) {
-      lastSavePayloadRef.current = null;
-    }
-  }, [saveModalPresence.mounted]);
 
   const actionsDisabled = loading || !result;
 
@@ -210,19 +168,22 @@ export function ConvertView({
             </span>
           )}
           {result && !result.is_binary && (
-            <button
-              type="button"
+            <CopyButton
+              text={result.content ?? ''}
+              label="Copy"
               disabled={actionsDisabled}
-              onClick={() => void handleCopy()}
+              checkClassName="text-success"
+              onCopied={() =>
+                onNotify?.(
+                  'Copied converted output',
+                  `${fmtOpts.target.toUpperCase()} · ${formatBytes(result.byte_len)}`,
+                )
+              }
+              onFailed={() =>
+                setError('Clipboard write failed in this browser context')
+              }
               className="btn-press inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-sm border border-outline-variant bg-surface-container text-xs font-medium text-on-surface hover:bg-surface-container-high disabled:opacity-40"
-            >
-              {copied ? (
-                <Check className="animate-check-pop w-3.5 h-3.5 text-success" />
-              ) : (
-                <Copy className="w-3.5 h-3.5" />
-              )}
-              <span>{copied ? 'Copied' : 'Copy'}</span>
-            </button>
+            />
           )}
           <button
             type="button"
@@ -337,22 +298,23 @@ export function ConvertView({
           ))}
       </div>
 
-      {/* Presence-mounted Portaled Save As Modal (preserves 160ms exit) */}
-      {saveModalPresence.mounted && lastSavePayloadRef.current && (
-        <SaveToWorkspaceModal
-          open={saveModalOpen}
-          title={lastSavePayloadRef.current.title}
-          suggestedPath={lastSavePayloadRef.current.suggestedPath}
-          content={lastSavePayloadRef.current.content}
-          isBase64={lastSavePayloadRef.current.isBase64}
-          byteLen={lastSavePayloadRef.current.byteLen}
-          readOnly={readOnly}
-          onClose={() => setSaveModalOpen(false)}
-          onSaved={(res, openInTab) => {
-            onFileSaved?.(res, openInTab);
-          }}
-        />
-      )}
+      <SaveToWorkspaceModal
+        open={saveModalOpen}
+        title={`Save Converted ${fmtOpts.target.toUpperCase()}`}
+        suggestedPath={suggestedPath}
+        content={
+          saveModalOpen
+            ? result?.is_binary
+              ? (result.base64 ?? '')
+              : (result?.content ?? '')
+            : ''
+        }
+        isBase64={Boolean(result?.is_binary)}
+        byteLen={result?.byte_len}
+        readOnly={readOnly}
+        onClose={() => setSaveModalOpen(false)}
+        onSaved={(res, openInTab) => onFileSaved?.(res, openInTab)}
+      />
     </div>
   );
 }

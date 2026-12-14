@@ -12,6 +12,24 @@ import {
 export type SchemaMode = 'validate' | 'infer' | 'diff';
 export type { SchemaValidationStatus };
 
+const SCHEMA_MODE_OPTIONS = [
+  {
+    id: 'validate' as SchemaMode,
+    label: 'Validate',
+    icon: <ShieldCheck className="w-3.5 h-3.5" />,
+  },
+  {
+    id: 'infer' as SchemaMode,
+    label: 'Infer',
+    icon: <Wand2 className="w-3.5 h-3.5" />,
+  },
+  {
+    id: 'diff' as SchemaMode,
+    label: 'Diff',
+    icon: <GitCompare className="w-3.5 h-3.5" />,
+  },
+];
+
 interface SchemaViewProps {
   mode: SchemaMode;
   onModeChange: (mode: SchemaMode) => void;
@@ -58,23 +76,7 @@ export function SchemaView({
       <div className="px-5 md:px-7 py-2.5 border-b border-outline-variant/60 bg-surface-container-low/40 flex flex-wrap items-center justify-between gap-2 shrink-0">
         <SegmentedControl
           ariaLabel="Schema workbench mode"
-          options={[
-            {
-              id: 'validate' as SchemaMode,
-              label: 'Validate',
-              icon: <ShieldCheck className="w-3.5 h-3.5" />,
-            },
-            {
-              id: 'infer' as SchemaMode,
-              label: 'Infer',
-              icon: <Wand2 className="w-3.5 h-3.5" />,
-            },
-            {
-              id: 'diff' as SchemaMode,
-              label: 'Diff',
-              icon: <GitCompare className="w-3.5 h-3.5" />,
-            },
-          ]}
+          options={SCHEMA_MODE_OPTIONS}
           value={mode}
           onChange={onModeChange}
         />

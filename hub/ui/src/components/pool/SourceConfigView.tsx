@@ -1,8 +1,6 @@
 import { useMemo } from 'react';
 import {
   ArrowLeft,
-  Check,
-  Copy,
   FolderOpen,
   Pause,
   Play,
@@ -18,8 +16,8 @@ import type {
 } from '../../types';
 import { formatBytes } from '../../api';
 import { formatLabel } from '../../formats';
-import { useCopyFeedback } from '../../hooks/useCopyFeedback';
 import { ConfirmButton } from '../ui/ConfirmButton';
+import { CopyButton } from '../ui/CopyButton';
 import { RelativeTime } from '../ui/RelativeTime';
 import { ExposureRulesPanel } from './ExposureRulesPanel';
 import type { PoolViewId } from './poolUtils';
@@ -84,8 +82,6 @@ export function SourceConfigView({
   onOpenFile,
   onNotify,
 }: SourceConfigViewProps) {
-  const { isCopied, copy } = useCopyFeedback();
-
   const activeSourceFiles = useMemo(
     () =>
       activeSource ? files.filter((f) => f.source_id === activeSource.id) : [],
@@ -147,22 +143,13 @@ export function SourceConfigView({
                 <code className="font-mono text-xs text-on-surface-variant break-all">
                   {activeSource.path}
                 </code>
-                <button
-                  type="button"
+                <CopyButton
+                  key={activeSource.id}
+                  text={activeSource.path}
                   title="Copy mount path"
-                  aria-label="Copy mount path"
-                  onClick={async () => {
-                    const ok = await copy(activeSource.path, activeSource.id);
-                    if (ok) onNotify('Copied mount path', activeSource.path);
-                  }}
+                  onCopied={() => onNotify('Copied mount path', activeSource.path)}
                   className="p-1 rounded-xs text-on-surface-variant hover:text-on-surface hover:bg-surface-container shrink-0"
-                >
-                  {isCopied(activeSource.id) ? (
-                    <Check className="animate-check-pop w-3.5 h-3.5 text-primary" />
-                  ) : (
-                    <Copy className="w-3.5 h-3.5" />
-                  )}
-                </button>
+                />
               </div>
             </div>
 
