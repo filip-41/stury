@@ -14,7 +14,7 @@ interface DiffDrawerProps {
   stagedJq: string;
   readOnly: boolean;
   openNonce?: number;
-  onConsumeOpenNonce?: () => void;
+  hidePillOnMobile?: boolean;
   onDiscard: () => void;
   onCommitted: (newEtag: string) => void;
 }
@@ -28,7 +28,7 @@ export function DiffDrawer({
   stagedJq,
   readOnly,
   openNonce = 0,
-  onConsumeOpenNonce,
+  hidePillOnMobile = false,
   onDiscard,
   onCommitted,
 }: DiffDrawerProps) {
@@ -41,7 +41,7 @@ export function DiffDrawer({
   const [formulaProtected, setFormulaProtected] = useState(false);
   const [overwriteFormulas, setOverwriteFormulas] = useState(false);
 
-  // Initialize to 0 so mounting with openNonce > 0 fires immediately (no setTimeout hack!)
+  // Monotonic nonce tracking (never reset to 0 by parent)
   const lastNonceRef = useRef(0);
   const previewAbortRef = useRef<AbortController | null>(null);
 
@@ -82,7 +82,9 @@ export function DiffDrawer({
         }
         setError(e instanceof Error ? e.message : String(e));
       } finally {
-        if (!ctrl.signal.aborted) setLoading(false);
+        if (previewAbortRef.current === ctrl) {
+          setLoading(false);
+        }
       }
     },
     [path, etag, sheet, table, stagedOps, stagedJq],
@@ -91,19 +93,34 @@ export function DiffDrawer({
   useEffect(() => {
     return () => {
       previewAbortRef.current?.abort();
+      previewAbortRef.current = null;
     };
   }, []);
 
+  // StrictMode-safe monotonic nonce trigger
   useEffect(() => {
     if (openNonce === 0 || openNonce === lastNonceRef.current) return;
+    const prevNonce = lastNonceRef.current;
     lastNonceRef.current = openNonce;
-    onConsumeOpenNonce?.();
+    let settled = false;
     if (count > 0) {
       setOverwriteFormulas(false);
       setFormulaProtected(false);
-      void loadPreview(false);
+      void loadPreview(false).finally(() => {
+        settled = true;
+      });
+    } else {
+      settled = true;
     }
-  }, [openNonce, count, loadPreview, onConsumeOpenNonce]);
+    return () => {
+      if (!settled) {
+        previewAbortRef.current?.abort();
+        previewAbortRef.current = null;
+        lastNonceRef.current = prevNonce;
+        setLoading(false);
+      }
+    };
+  }, [openNonce, count, loadPreview]);
 
   if (count === 0) return null;
 
@@ -115,6 +132,8 @@ export function DiffDrawer({
 
   const closeModal = () => {
     previewAbortRef.current?.abort();
+    previewAbortRef.current = null;
+    setLoading(false);
     setOpen(false);
   };
 
@@ -150,27 +169,34 @@ export function DiffDrawer({
 
   return (
     <>
-      {/* Floating Unsaved Changes Bar (safe-area aware on mobile) */}
-      <div className="animate-toast-in fixed bottom-[calc(4rem+env(safe-area-inset-bottom))] md:bottom-5 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2.5 sm:gap-3 px-3.5 sm:px-4 py-2 rounded-full bg-surface-container-high/95 backdrop-blur-md text-on-surface shadow-2xl border border-outline text-xs max-w-[calc(100vw-1.5rem)]">
-        <span className="inline-flex items-center gap-2 font-medium whitespace-nowrap">
+      {/* Floating Unsaved Changes Bar (safe-area aware, compact on 390px) */}
+      <div
+        className={`animate-toast-in fixed bottom-[calc(0.75rem+env(safe-area-inset-bottom))] md:bottom-5 left-1/2 -translate-x-1/2 z-30 ${
+          hidePillOnMobile ? 'hidden md:flex' : 'flex'
+        } items-center gap-2 sm:gap-3 px-3 sm:px-4 py-1.5 sm:py-2 rounded-full bg-surface-container-high/95 backdrop-blur-md text-on-surface shadow-2xl border border-outline text-xs max-w-[calc(100vw-1rem)]`}
+      >
+        <span className="inline-flex items-center gap-1.5 sm:gap-2 font-medium whitespace-nowrap">
           <span className="w-2 h-2 rounded-full bg-warning shrink-0" />
           <span className="tabular-nums">
-            {count} pending {count === 1 ? 'change' : 'changes'}
+            {count}{' '}
+            <span className="hidden sm:inline">pending </span>
+            {count === 1 ? 'change' : 'changes'}
           </span>
         </span>
         <span className="text-outline">|</span>
         <button
           type="button"
           onClick={openPreview}
-          className="btn-press inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-primary text-on-primary font-semibold hover:opacity-90 whitespace-nowrap"
+          className="btn-press inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1 rounded-full bg-primary text-on-primary font-semibold hover:opacity-90 whitespace-nowrap"
         >
-          <GitCompare className="w-3.5 h-3.5" />
-          <span>Preview Changes</span>
+          <GitCompare className="w-3.5 h-3.5 shrink-0" />
+          <span className="sm:hidden">Preview</span>
+          <span className="hidden sm:inline">Preview Changes</span>
         </button>
         <button
           type="button"
           onClick={onDiscard}
-          className="text-on-surface-variant hover:text-on-surface transition-colors px-1.5 whitespace-nowrap"
+          className="text-on-surface-variant hover:text-on-surface transition-colors px-1 sm:px-1.5 whitespace-nowrap"
         >
           Discard
         </button>

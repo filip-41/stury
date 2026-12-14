@@ -320,25 +320,32 @@ const globCache = new Map<string, (path: string) => boolean>();
 export function compileGlob(pattern: string): (path: string) => boolean {
   const trimmed = pattern.trim();
   if (!trimmed) return () => false;
-  if (trimmed === '*' || trimmed === '**' || trimmed === '**/*') {
+
+  // Collapse repeated '*' (*** -> **) and repeated '**/' to avoid catastrophic regex backtracking
+  const normalized = trimmed
+    .replace(/\*{3,}/g, '**')
+    .replace(/(?:\*\*\/)+/g, '**/')
+    .replace(/(?:\*\*\/)+\*\*/g, '**');
+
+  if (normalized === '*' || normalized === '**' || normalized === '**/*') {
     return () => true;
   }
 
-  const cached = globCache.get(trimmed);
+  const cached = globCache.get(normalized);
   if (cached) {
     // Refresh LRU order
-    globCache.delete(trimmed);
-    globCache.set(trimmed, cached);
+    globCache.delete(normalized);
+    globCache.set(normalized, cached);
     return cached;
   }
 
   let re = '^';
   let i = 0;
-  while (i < trimmed.length) {
-    const ch = trimmed[i];
+  while (i < normalized.length) {
+    const ch = normalized[i];
     if (ch === '*') {
-      if (trimmed[i + 1] === '*') {
-        if (trimmed[i + 2] === '/') {
+      if (normalized[i + 1] === '*') {
+        if (normalized[i + 2] === '/') {
           re += '(?:.*/)?';
           i += 3;
           continue;
@@ -374,7 +381,7 @@ export function compileGlob(pattern: string): (path: string) => boolean {
     const oldest = globCache.keys().next().value;
     if (oldest !== undefined) globCache.delete(oldest);
   }
-  globCache.set(trimmed, matcher);
+  globCache.set(normalized, matcher);
   return matcher;
 }
 

@@ -39,6 +39,14 @@ export function InferTab({
   const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setInferring(false);
+    setInferredText('');
+    setInferError(null);
+  }, [activeFile?.path, activeSheet, activeTable]);
+
+  useEffect(() => {
     return () => {
       abortRef.current?.abort();
     };
@@ -101,9 +109,16 @@ export function InferTab({
           <select
             aria-label="Source file to infer schema from"
             value={activeFile?.path ?? ''}
-            onChange={(e) => onSelectTargetFile(e.target.value)}
+            onChange={(e) => {
+              if (e.target.value) onSelectTargetFile(e.target.value);
+            }}
             className="px-2.5 py-1.5 rounded-sm bg-surface-container border border-outline-variant font-mono text-xs text-on-surface focus:outline-none focus:border-primary max-w-[220px]"
           >
+            {!activeFile && (
+              <option value="" disabled>
+                Select file...
+              </option>
+            )}
             {files.map((f) => (
               <option key={f.path} value={f.path}>
                 {f.path}
@@ -139,7 +154,24 @@ export function InferTab({
         </div>
       )}
 
-      {inferredText ? (
+      {inferring ? (
+        <div className="rounded-md border border-outline-variant bg-surface-container-low overflow-hidden">
+          <div className="px-4 py-2.5 border-b border-outline-variant flex items-center justify-between gap-2">
+            <div className="h-3.5 w-44 rounded-xs animate-shimmer" />
+            <div className="flex items-center gap-1.5">
+              <div className="h-6 w-16 rounded-sm animate-shimmer" />
+              <div className="h-6 w-24 rounded-sm animate-shimmer" />
+            </div>
+          </div>
+          <div className="p-5 space-y-2.5">
+            <div className="h-3.5 w-1/3 rounded-xs animate-shimmer" />
+            <div className="h-3.5 w-4/5 rounded-xs animate-shimmer" />
+            <div className="h-3.5 w-2/3 rounded-xs animate-shimmer" />
+            <div className="h-3.5 w-3/4 rounded-xs animate-shimmer" />
+            <div className="h-3.5 w-1/2 rounded-xs animate-shimmer" />
+          </div>
+        </div>
+      ) : inferredText ? (
         <div className="rounded-md border border-outline-variant bg-surface-container-low overflow-hidden">
           <div className="px-4 py-2.5 border-b border-outline-variant flex flex-wrap items-center justify-between gap-2">
             <span className="font-mono text-xs text-secondary uppercase font-semibold">
@@ -157,7 +189,7 @@ export function InferTab({
                 className="btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-sm border border-outline-variant bg-surface-container text-xs text-on-surface hover:text-primary"
               >
                 {copiedInfer ? (
-                  <Check className="w-3.5 h-3.5 text-success" />
+                  <Check className="animate-check-pop w-3.5 h-3.5 text-success" />
                 ) : (
                   <Copy className="w-3.5 h-3.5" />
                 )}
@@ -214,17 +246,19 @@ export function InferTab({
         </div>
       )}
 
-      <SaveToWorkspaceModal
-        open={saveSchemaOpen}
-        title="Save Inferred Schema"
-        suggestedPath={suggestedSchemaPath}
-        content={inferredText}
-        isBase64={false}
-        byteLen={inferredByteLen}
-        readOnly={readOnly}
-        onClose={() => setSaveSchemaOpen(false)}
-        onSaved={onFileSaved}
-      />
+      {saveSchemaOpen && (
+        <SaveToWorkspaceModal
+          open={saveSchemaOpen}
+          title="Save Inferred Schema"
+          suggestedPath={suggestedSchemaPath}
+          content={inferredText}
+          isBase64={false}
+          byteLen={inferredByteLen}
+          readOnly={readOnly}
+          onClose={() => setSaveSchemaOpen(false)}
+          onSaved={onFileSaved}
+        />
+      )}
     </div>
   );
 }

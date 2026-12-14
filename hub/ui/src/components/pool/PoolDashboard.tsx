@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useMemo, type CSSProperties } from 'react';
 import {
   Activity,
   ArrowRight,
@@ -31,7 +31,142 @@ import {
   type PoolViewId,
 } from './poolUtils';
 
+/** Isolated leaf so high-frequency SSE activity only re-renders this card. */
+function RecentActivityCard({
+  onJumpMcp,
+}: {
+  onJumpMcp: (sub: 'gateway' | 'activity') => void;
+}) {
+  const { activity } = useActivity();
+  const recentActivity = activity.slice(0, 6);
+
+  return (
+    <section className="lg:col-span-5 rounded-md border border-outline-variant bg-surface-container-low p-4 flex flex-col gap-3">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5">
+          <Activity className="w-3.5 h-3.5 text-secondary" />
+          <h2 className="text-xs font-semibold text-on-surface">
+            Recent Agent Activity
+          </h2>
+        </div>
+        <button
+          type="button"
+          onClick={() => onJumpMcp('activity')}
+          className="text-[11px] font-medium text-secondary hover:underline"
+        >
+          View all →
+        </button>
+      </div>
+
+      {recentActivity.length === 0 ? (
+        <div className="flex-1 py-8 text-center text-xs text-on-surface-variant flex flex-col items-center justify-center gap-1.5">
+          <Activity className="w-4 h-4 opacity-60" />
+          <span>No recent tool invocations</span>
+        </div>
+      ) : (
+        <div className="divide-y divide-outline-variant/60">
+          {recentActivity.map((item) => {
+            const isErr = item.status !== 'ok';
+            return (
+              <div
+                key={item.id}
+                className="py-2 flex items-center justify-between gap-2 text-xs"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5">
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                        isErr ? 'bg-error' : 'bg-success'
+                      }`}
+                    />
+                    <span className="font-mono text-[11.5px] text-primary font-medium truncate">
+                      {item.tool}
+                    </span>
+                    {item.target && (
+                      <span className="font-mono text-[11px] text-on-surface-variant truncate">
+                        {item.target}
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[11px] text-on-surface-variant truncate mt-0.5 pl-3">
+                    {item.summary}
+                  </div>
+                </div>
+                <RelativeTime
+                  timestamp={item.timestamp}
+                  className="font-mono text-[10.5px] text-on-surface-variant tabular-nums shrink-0"
+                />
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function DashboardLoadingSkeleton() {
+  return (
+    <div className="h-full overflow-y-auto bg-surface">
+      <div className="max-w-6xl px-4 md:px-8 py-6 space-y-6">
+        <div className="flex items-end justify-between gap-3">
+          <div className="space-y-2">
+            <div className="h-6 w-36 rounded-xs animate-shimmer" />
+            <div className="h-3.5 w-72 max-w-[70vw] rounded-xs animate-shimmer" />
+          </div>
+          <div className="flex items-center gap-2">
+            <div className="h-8 w-24 rounded-sm animate-shimmer" />
+            <div className="h-8 w-28 rounded-sm animate-shimmer" />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+          {[0, 1, 2, 3, 4].map((i) => (
+            <div
+              key={i}
+              className={`rounded-md border border-outline-variant bg-surface-container-low p-4 space-y-3 ${
+                i === 4 ? 'col-span-2 lg:col-span-1' : ''
+              }`}
+            >
+              <div className="h-3 w-20 rounded-xs animate-shimmer" />
+              <div className="h-7 w-16 rounded-xs animate-shimmer" />
+              <div className="h-3 w-24 rounded-xs animate-shimmer" />
+            </div>
+          ))}
+        </div>
+
+        <div className="rounded-md border border-outline-variant bg-surface-container-low p-4 space-y-3">
+          <div className="h-3.5 w-36 rounded-xs animate-shimmer" />
+          <div className="h-2.5 w-full rounded-full animate-shimmer" />
+          <div className="flex gap-2">
+            <div className="h-6 w-16 rounded-sm animate-shimmer" />
+            <div className="h-6 w-16 rounded-sm animate-shimmer" />
+            <div className="h-6 w-16 rounded-sm animate-shimmer" />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+          <div className="lg:col-span-7 rounded-md border border-outline-variant bg-surface-container-low p-4 space-y-3">
+            <div className="h-3.5 w-32 rounded-xs animate-shimmer" />
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div className="h-24 rounded-sm animate-shimmer" />
+              <div className="h-24 rounded-sm animate-shimmer" />
+            </div>
+          </div>
+          <div className="lg:col-span-5 rounded-md border border-outline-variant bg-surface-container-low p-4 space-y-3">
+            <div className="h-3.5 w-36 rounded-xs animate-shimmer" />
+            <div className="h-10 rounded-xs animate-shimmer" />
+            <div className="h-10 rounded-xs animate-shimmer" />
+            <div className="h-10 rounded-xs animate-shimmer" />
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 interface PoolDashboardProps {
+  initialLoading?: boolean;
   files: FileEntry[];
   schemaFiles: FileEntry[];
   sources: SourceInfo[];
@@ -52,6 +187,7 @@ interface PoolDashboardProps {
 }
 
 export function PoolDashboard({
+  initialLoading = false,
   files,
   schemaFiles,
   sources,
@@ -70,11 +206,9 @@ export function PoolDashboard({
   onSelectFormatFilter,
   onJumpMcp,
 }: PoolDashboardProps) {
-  const { activity } = useActivity();
   const { workspace, mcpConfig } = useHub();
-  const { copied: copiedPath, copy: copyPath } = useCopyFeedback(1600);
+  const { isCopied: isPathCopied, copy: copyPath } = useCopyFeedback(1600);
   const { copied: copiedMcp, copy: copyMcp } = useCopyFeedback(1600);
-  const recentActivity = activity.slice(0, 6);
 
   const primaryPath =
     workspace?.root_path ||
@@ -125,7 +259,17 @@ export function PoolDashboard({
     return counts;
   }, [rules]);
 
+  if (initialLoading) {
+    return <DashboardLoadingSkeleton />;
+  }
+
   if (files.length === 0) {
+    const watchStatusText = !autoSync
+      ? 'Manual sync'
+      : sseConnected
+        ? 'Watching for new files'
+        : 'Reconnecting...';
+
     return (
       <div className="animate-view-in h-full overflow-y-auto bg-surface">
         <div className="max-w-3xl mx-auto px-4 md:px-8 py-12 md:py-16 space-y-8">
@@ -185,11 +329,7 @@ export function PoolDashboard({
                         sseConnected && autoSync ? 'bg-success' : 'bg-warning'
                       }`}
                     />
-                    <span>
-                      {sseConnected && autoSync
-                        ? 'Watching for new files'
-                        : 'Manual sync'}
-                    </span>
+                    <span>{watchStatusText}</span>
                   </span>
                 </div>
                 <div
@@ -202,12 +342,12 @@ export function PoolDashboard({
               <div className="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
-                  onClick={() => void copyPath(primaryPath)}
+                  onClick={() => void copyPath(primaryPath, 'bar')}
                   className="btn-press inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-sm bg-surface-container border border-outline-variant hover:border-primary/40 text-[11px] font-medium text-on-surface"
                 >
-                  {copiedPath ? (
+                  {isPathCopied('bar') ? (
                     <>
-                      <Check className="w-3 h-3 text-success" />
+                      <Check className="animate-check-pop w-3 h-3 text-success" />
                       <span className="text-success">Copied</span>
                     </>
                   ) : (
@@ -219,9 +359,11 @@ export function PoolDashboard({
                 </button>
                 <button
                   type="button"
+                  disabled={syncingAll}
                   onClick={onTriggerSyncAll}
                   title="Rescan workspace"
-                  className="btn-press inline-flex items-center justify-center w-7 h-7 rounded-sm bg-surface-container border border-outline-variant hover:border-primary/40 text-on-surface-variant hover:text-primary"
+                  aria-label="Rescan workspace"
+                  className="btn-press inline-flex items-center justify-center w-7 h-7 rounded-sm bg-surface-container border border-outline-variant hover:border-primary/40 text-on-surface-variant hover:text-primary disabled:opacity-50"
                 >
                   <RefreshCw
                     className={`w-3.5 h-3.5 ${
@@ -239,7 +381,8 @@ export function PoolDashboard({
               type="button"
               disabled={readOnly}
               onClick={onOpenConnectModal}
-              className="group text-left rounded-md border border-outline-variant bg-surface-container-low hover:border-primary/45 hover:bg-surface-container/50 p-4 flex flex-col justify-between gap-4 transition-all disabled:opacity-50"
+              style={{ '--stagger-idx': 0 } as CSSProperties}
+              className="animate-stagger-in card-interactive group text-left rounded-md border border-outline-variant bg-surface-container-low hover:border-primary/45 hover:bg-surface-container/50 p-4 flex flex-col justify-between gap-4 disabled:opacity-50"
             >
               <div className="space-y-2">
                 <div className="w-8 h-8 rounded-sm bg-primary/10 border border-primary/20 flex items-center justify-center text-primary">
@@ -263,8 +406,10 @@ export function PoolDashboard({
 
             <button
               type="button"
-              onClick={() => primaryPath && void copyPath(primaryPath)}
-              className="group text-left rounded-md border border-outline-variant bg-surface-container-low hover:border-primary/45 hover:bg-surface-container/50 p-4 flex flex-col justify-between gap-4 transition-all"
+              disabled={!primaryPath}
+              onClick={() => primaryPath && void copyPath(primaryPath, 'card')}
+              style={{ '--stagger-idx': 1 } as CSSProperties}
+              className="animate-stagger-in card-interactive group text-left rounded-md border border-outline-variant bg-surface-container-low hover:border-primary/45 hover:bg-surface-container/50 p-4 flex flex-col justify-between gap-4 disabled:opacity-50"
             >
               <div className="space-y-2">
                 <div className="w-8 h-8 rounded-sm bg-surface-container-high border border-outline-variant flex items-center justify-center text-on-surface">
@@ -279,21 +424,28 @@ export function PoolDashboard({
                 </p>
               </div>
               <div className="inline-flex items-center gap-1 text-[11px] font-medium text-on-surface group-hover:text-primary">
-                {copiedPath ? (
+                {isPathCopied('card') ? (
                   <>
-                    <Check className="w-3 h-3 text-success" />
+                    <Check className="animate-check-pop w-3 h-3 text-success" />
                     <span className="text-success">Folder path copied</span>
                   </>
                 ) : (
                   <>
-                    <span>Copy folder path</span>
-                    <ArrowRight className="w-3 h-3 transition-transform group-hover:translate-x-0.5" />
+                    <span>
+                      {primaryPath ? 'Copy folder path' : 'Workspace path unavailable'}
+                    </span>
+                    {primaryPath && (
+                      <ArrowRight className="w-3 h-3 transition-transform group-hover:translate-x-0.5" />
+                    )}
                   </>
                 )}
               </div>
             </button>
 
-            <div className="rounded-md border border-outline-variant bg-surface-container-low p-4 flex flex-col justify-between gap-4">
+            <div
+              style={{ '--stagger-idx': 2 } as CSSProperties}
+              className="animate-stagger-in rounded-md border border-outline-variant bg-surface-container-low p-4 flex flex-col justify-between gap-4"
+            >
               <div className="space-y-2">
                 <div className="w-8 h-8 rounded-sm bg-secondary/10 border border-secondary/20 flex items-center justify-center text-secondary">
                   <Radio className="w-4 h-4" />
@@ -314,7 +466,7 @@ export function PoolDashboard({
                 >
                   {copiedMcp ? (
                     <>
-                      <Check className="w-3 h-3 text-success" />
+                      <Check className="animate-check-pop w-3 h-3 text-success" />
                       <span className="text-success">URL copied</span>
                     </>
                   ) : (
@@ -356,15 +508,16 @@ export function PoolDashboard({
           <div className="flex items-center gap-2 text-xs">
             <button
               type="button"
+              disabled={syncingAll}
               onClick={onTriggerSyncAll}
-              className="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-sm bg-surface-container border border-outline-variant text-on-surface hover:text-primary font-medium"
+              className="btn-press inline-flex items-center gap-1.5 px-3 py-1.5 rounded-sm bg-surface-container border border-outline-variant text-on-surface hover:text-primary font-medium disabled:opacity-50"
             >
               <RefreshCw
                 className={`w-3.5 h-3.5 ${
                   syncingAll ? 'animate-spin-smooth text-primary' : ''
                 }`}
               />
-              <span>Sync Pool</span>
+              <span>{syncingAll ? 'Syncing...' : 'Sync Pool'}</span>
             </button>
             <button
               type="button"
@@ -384,7 +537,8 @@ export function PoolDashboard({
           <button
             type="button"
             onClick={() => onNavigatePool('files')}
-            className="group text-left rounded-md border border-outline-variant bg-surface-container-low hover:border-primary/40 hover:bg-surface-container/60 p-4 transition-all"
+            style={{ '--stagger-idx': 0 } as CSSProperties}
+            className="animate-stagger-in card-interactive group text-left rounded-md border border-outline-variant bg-surface-container-low hover:border-primary/40 hover:bg-surface-container/60 p-4"
           >
             <div className="flex items-center justify-between text-on-surface-variant">
               <span className="text-[11px] font-medium">Indexed Files</span>
@@ -401,7 +555,10 @@ export function PoolDashboard({
             </div>
           </button>
 
-          <div className="rounded-md border border-outline-variant bg-surface-container-low p-4">
+          <div
+            style={{ '--stagger-idx': 1 } as CSSProperties}
+            className="animate-stagger-in rounded-md border border-outline-variant bg-surface-container-low p-4"
+          >
             <div className="flex items-center justify-between text-on-surface-variant">
               <span className="text-[11px] font-medium">Total Size</span>
               <HardDrive className="w-3.5 h-3.5 text-secondary/80" />
@@ -418,7 +575,8 @@ export function PoolDashboard({
           <button
             type="button"
             onClick={() => onNavigatePool('sources')}
-            className="group text-left rounded-md border border-outline-variant bg-surface-container-low hover:border-primary/40 hover:bg-surface-container/60 p-4 transition-all"
+            style={{ '--stagger-idx': 2 } as CSSProperties}
+            className="animate-stagger-in card-interactive group text-left rounded-md border border-outline-variant bg-surface-container-low hover:border-primary/40 hover:bg-surface-container/60 p-4"
           >
             <div className="flex items-center justify-between text-on-surface-variant">
               <span className="text-[11px] font-medium">Sources</span>
@@ -443,7 +601,10 @@ export function PoolDashboard({
             </div>
           </button>
 
-          <div className="rounded-md border border-outline-variant bg-surface-container-low p-4">
+          <div
+            style={{ '--stagger-idx': 3 } as CSSProperties}
+            className="animate-stagger-in rounded-md border border-outline-variant bg-surface-container-low p-4"
+          >
             <div className="flex items-center justify-between text-on-surface-variant">
               <span className="text-[11px] font-medium">Schema Coverage</span>
               <ShieldCheck className="w-3.5 h-3.5 text-warning/85" />
@@ -462,7 +623,8 @@ export function PoolDashboard({
           <button
             type="button"
             onClick={() => onJumpMcp('gateway')}
-            className="col-span-2 lg:col-span-1 group text-left rounded-md border border-outline-variant bg-surface-container-low hover:border-secondary/50 hover:bg-surface-container/60 p-4 transition-all"
+            style={{ '--stagger-idx': 4 } as CSSProperties}
+            className="animate-stagger-in card-interactive col-span-2 lg:col-span-1 group text-left rounded-md border border-outline-variant bg-surface-container-low hover:border-secondary/50 hover:bg-surface-container/60 p-4"
           >
             <div className="flex items-center justify-between text-on-surface-variant">
               <span className="text-[11px] font-medium">MCP Tools</span>
@@ -482,7 +644,7 @@ export function PoolDashboard({
 
         {/* Format Distribution Bar + Clickable Chips */}
         <section className="rounded-md border border-outline-variant bg-surface-container-low p-4 space-y-3">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-xs font-semibold text-on-surface">
               Format Distribution
             </h2>
@@ -547,7 +709,7 @@ export function PoolDashboard({
           )}
         </section>
 
-        {/* Bottom 2-column grid: Mounted Sources Health + Recent Activity */}
+        {/* Bottom 2-column grid: Mounted Sources Health + Isolated Recent Activity */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
           <section className="lg:col-span-7 rounded-md border border-outline-variant bg-surface-container-low p-4 flex flex-col gap-3">
             <div className="flex items-center justify-between gap-2">
@@ -564,7 +726,7 @@ export function PoolDashboard({
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              {sources.map((src) => {
+              {sources.map((src, idx) => {
                 const srcSize = sizeBySource.get(src.id) ?? 0;
                 const srcRuleCount = ruleCountBySource.get(src.id) ?? 0;
                 return (
@@ -572,7 +734,8 @@ export function PoolDashboard({
                     key={src.id}
                     type="button"
                     onClick={() => onNavigatePool('source_config', src.id)}
-                    className="group text-left rounded-sm border border-outline-variant bg-surface hover:border-primary/45 hover:bg-surface-container/50 p-3 transition-all flex flex-col justify-between gap-2.5"
+                    style={{ '--stagger-idx': Math.min(idx, 7) } as CSSProperties}
+                    className="animate-stagger-in card-interactive group text-left rounded-sm border border-outline-variant bg-surface hover:border-primary/45 hover:bg-surface-container/50 p-3 flex flex-col justify-between gap-2.5"
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
@@ -615,67 +778,7 @@ export function PoolDashboard({
             </div>
           </section>
 
-          <section className="lg:col-span-5 rounded-md border border-outline-variant bg-surface-container-low p-4 flex flex-col gap-3">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5">
-                <Activity className="w-3.5 h-3.5 text-secondary" />
-                <h2 className="text-xs font-semibold text-on-surface">
-                  Recent Agent Activity
-                </h2>
-              </div>
-              <button
-                type="button"
-                onClick={() => onJumpMcp('activity')}
-                className="text-[11px] font-medium text-secondary hover:underline"
-              >
-                View all →
-              </button>
-            </div>
-
-            {recentActivity.length === 0 ? (
-              <div className="flex-1 py-8 text-center text-xs text-on-surface-variant flex flex-col items-center justify-center gap-1.5">
-                <Activity className="w-4 h-4 opacity-60" />
-                <span>No recent tool invocations</span>
-              </div>
-            ) : (
-              <div className="divide-y divide-outline-variant/60">
-                {recentActivity.map((item) => {
-                  const isErr = item.status !== 'ok';
-                  return (
-                    <div
-                      key={item.id}
-                      className="py-2 flex items-center justify-between gap-2 text-xs"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          <span
-                            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                              isErr ? 'bg-error' : 'bg-success'
-                            }`}
-                          />
-                          <span className="font-mono text-[11.5px] text-primary font-medium truncate">
-                            {item.tool}
-                          </span>
-                          {item.target && (
-                            <span className="font-mono text-[11px] text-on-surface-variant truncate">
-                              {item.target}
-                            </span>
-                          )}
-                        </div>
-                        <div className="text-[11px] text-on-surface-variant truncate mt-0.5 pl-3">
-                          {item.summary}
-                        </div>
-                      </div>
-                      <RelativeTime
-                        timestamp={item.timestamp}
-                        className="font-mono text-[10.5px] text-on-surface-variant tabular-nums shrink-0"
-                      />
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </section>
+          <RecentActivityCard onJumpMcp={onJumpMcp} />
         </div>
       </div>
     </div>

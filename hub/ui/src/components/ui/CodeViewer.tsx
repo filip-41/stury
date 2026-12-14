@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Copy, WrapText } from 'lucide-react';
-import { tokenizeCodeLine } from '../../formats';
+import { tokenizeCodeLine, type CodeToken } from '../../formats';
 import { useCopyFeedback } from '../../hooks/useCopyFeedback';
 
 const VIRTUALIZE_THRESHOLD = 200;
@@ -45,8 +45,16 @@ export function CodeViewer({
   const rowHeight = compact ? 20 : 24;
   const shouldVirtualize = lineCount > VIRTUALIZE_THRESHOLD && !wrapLines;
 
+  // Per-(content, format) token cache so scrolling never re-tokenizes lines
+  const tokenCache = useMemo(
+    () => new Map<number, CodeToken[]>(),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [content, format],
+  );
+
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const [scrollTop, setScrollTop] = useState(0);
+  // Quantized first visible line index (avoids per-pixel re-renders)
+  const [visibleStart, setVisibleStart] = useState(0);
   const [viewportH, setViewportH] = useState(600);
   const [wrappedLimit, setWrappedLimit] = useState(WRAPPED_PAGE_STEP);
 
@@ -56,12 +64,14 @@ export function CodeViewer({
     if (scrollRef.current) {
       scrollRef.current.scrollTop = 0;
     }
-    setScrollTop(0);
+    setVisibleStart(0);
   }, [content]);
 
+  // Sync quantized visibleStart & viewport height whenever virtualization toggles
   useEffect(() => {
     const el = scrollRef.current;
     if (!el || !shouldVirtualize) return;
+    setVisibleStart(Math.floor(el.scrollTop / rowHeight));
     setViewportH(el.clientHeight || 600);
     if (typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver((entries) => {
@@ -73,24 +83,31 @@ export function CodeViewer({
     });
     ro.observe(el);
     return () => ro.disconnect();
-  }, [shouldVirtualize]);
+  }, [shouldVirtualize, rowHeight]);
 
   const { startIdx, endIdx } = useMemo(() => {
     if (!shouldVirtualize) {
       const cap = wrapLines && lineCount > wrappedLimit ? wrappedLimit : lineCount;
       return { startIdx: 0, endIdx: cap };
     }
-    const visibleStart = Math.floor(scrollTop / rowHeight);
     const visibleCount = Math.ceil(viewportH / rowHeight);
     const s = Math.max(0, visibleStart - OVERSCAN_LINES);
     const e = Math.min(lineCount, visibleStart + visibleCount + OVERSCAN_LINES);
     return { startIdx: s, endIdx: e };
-  }, [shouldVirtualize, wrapLines, lineCount, wrappedLimit, scrollTop, rowHeight, viewportH]);
+  }, [shouldVirtualize, wrapLines, lineCount, wrappedLimit, visibleStart, rowHeight, viewportH]);
 
   const tokenizedSlice = useMemo(() => {
-    const slice = lines.slice(startIdx, endIdx);
-    return slice.map((line) => tokenizeCodeLine(line, format));
-  }, [lines, startIdx, endIdx, format]);
+    const out: CodeToken[][] = [];
+    for (let idx = startIdx; idx < endIdx; idx += 1) {
+      let cached = tokenCache.get(idx);
+      if (!cached) {
+        cached = tokenizeCodeLine(lines[idx], format);
+        tokenCache.set(idx, cached);
+      }
+      out.push(cached);
+    }
+    return out;
+  }, [lines, startIdx, endIdx, format, tokenCache]);
 
   const gutterWidthClass =
     lineCount >= 10000
@@ -135,7 +152,7 @@ export function CodeViewer({
               className="btn-press inline-flex items-center gap-1 px-2 py-0.5 rounded-xs bg-surface border border-outline-variant text-xs font-medium text-on-surface hover:text-primary"
             >
               {copied ? (
-                <Check className="w-3 h-3 text-success" />
+                <Check className="animate-check-pop w-3 h-3 text-success" />
               ) : (
                 <Copy className="w-3 h-3" />
               )}
@@ -149,19 +166,22 @@ export function CodeViewer({
         ref={scrollRef}
         onScroll={
           shouldVirtualize
-            ? (e) => setScrollTop(e.currentTarget.scrollTop)
+            ? (e) => {
+                const next = Math.floor(e.currentTarget.scrollTop / rowHeight);
+                setVisibleStart((prev) => (prev === next ? prev : next));
+              }
             : undefined
         }
         className="flex-1 min-h-0 overflow-auto font-mono"
       >
         {shouldVirtualize ? (
           <div
-            className="relative py-2"
+            className="relative py-2 min-w-full w-max"
             style={{ height: lineCount * rowHeight + 16 }}
           >
             <div
               style={{
-                transform: `translateY(${startIdx * rowHeight}px)`,
+                transform: `translate3d(0, ${startIdx * rowHeight}px, 0)`,
               }}
               className={textSizeClass}
             >
@@ -193,7 +213,11 @@ export function CodeViewer({
             </div>
           </div>
         ) : (
-          <div className={`py-2.5 ${textSizeClass}`}>
+          <div
+            className={`py-2.5 ${textSizeClass} ${
+              wrapLines ? '' : 'min-w-full w-max'
+            }`}
+          >
             {tokenizedSlice.map((tokens, offset) => {
               const lineNum = startIdx + offset + 1;
               return (

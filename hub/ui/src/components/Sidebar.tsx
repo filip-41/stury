@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   ChevronDown,
@@ -63,6 +63,8 @@ interface FileTreeNavProps {
 
 interface HoverPopoverState {
   file: FileEntry;
+  anchorTop: number;
+  anchorRight: number;
   top: number;
   left: number;
   pinned?: boolean;
@@ -113,12 +115,28 @@ export function FileTreeNav({
     };
   }, []);
 
-  // Dismiss pinned popover on Escape or outside click
+  const cancelHoverWork = () => {
+    if (hoverTimerRef.current !== null) {
+      window.clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+    abortRef.current?.abort();
+    abortRef.current = null;
+  };
+
+  // Dismiss pinned popover on Escape (capture phase) or outside click
   useEffect(() => {
     if (!popover?.pinned) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
         e.stopPropagation();
+        e.stopImmediatePropagation();
+        cancelHoverWork();
         setPopover(null);
       }
     };
@@ -130,15 +148,45 @@ export function FileTreeNav({
       if (target?.closest('[data-inspect-trigger="true"]')) {
         return;
       }
+      cancelHoverWork();
       setPopover(null);
     };
-    window.addEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
     document.addEventListener('mousedown', onPointerDown);
     return () => {
-      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keydown', onKey, true);
       document.removeEventListener('mousedown', onPointerDown);
     };
   }, [popover?.pinned]);
+
+  // Re-measure & re-clamp inspect popover once async metadata finishes loading
+  useLayoutEffect(() => {
+    if (!popover) return;
+    const el = popoverElRef.current;
+    if (!el) return;
+    const pad = 12;
+    const viewportH = window.innerHeight;
+    const viewportW = window.innerWidth;
+    const measuredH = el.offsetHeight || 260;
+    const measuredW = el.offsetWidth || Math.min(304, viewportW - 24);
+    const preferredLeft =
+      popover.anchorRight + 10 + measuredW <= viewportW - pad
+        ? popover.anchorRight + 10
+        : viewportW - measuredW - pad;
+    const nextLeft = Math.max(
+      pad,
+      Math.min(preferredLeft, viewportW - measuredW - pad),
+    );
+    const nextTop = Math.max(
+      pad,
+      Math.min(popover.anchorTop - 12, viewportH - measuredH - pad),
+    );
+    if (nextLeft !== popover.left || nextTop !== popover.top) {
+      setPopover((prev) =>
+        prev ? { ...prev, left: nextLeft, top: nextTop } : prev,
+      );
+    }
+  }, [popover, popoverData, popoverLoading, popoverError]);
 
   const loadInspectForPopover = (file: FileEntry) => {
     // Always abort any previous in-flight request, even on cache hit
@@ -196,7 +244,14 @@ export function FileTreeNav({
         : viewportW - popW - 12;
     const left = Math.max(12, Math.min(preferredLeft, viewportW - popW - 12));
     const top = Math.max(12, Math.min(rect.top - 12, viewportH - estH - 12));
-    setPopover({ file, top, left, pinned });
+    setPopover({
+      file,
+      anchorTop: rect.top,
+      anchorRight: rect.right,
+      top,
+      left,
+      pinned,
+    });
     loadInspectForPopover(file);
   };
 
@@ -227,6 +282,8 @@ export function FileTreeNav({
     }
     closeTimerRef.current = window.setTimeout(() => {
       closeTimerRef.current = null;
+      abortRef.current?.abort();
+      abortRef.current = null;
       setPopover(null);
     }, 140);
   };
@@ -301,7 +358,15 @@ export function FileTreeNav({
       </div>
 
       {/* Folder-grouped file list */}
-      <div className="flex flex-col gap-0.5 flex-1 min-h-0 overflow-y-auto pr-0.5">
+      <div
+        onScroll={() => {
+          if (popover && !popover.pinned) {
+            cancelHoverWork();
+            setPopover(null);
+          }
+        }}
+        className="flex flex-col gap-0.5 flex-1 min-h-0 overflow-y-auto pr-0.5"
+      >
         <div className="px-2 py-1 flex items-center justify-between">
           <span className="font-label text-[11px] font-medium text-on-surface-variant">
             Workspace Files
@@ -354,10 +419,14 @@ export function FileTreeNav({
                     return (
                       <div
                         key={file.path}
-                        onMouseEnter={(e) =>
-                          scheduleHoverOpen(file, e.currentTarget)
-                        }
-                        onMouseLeave={scheduleHoverClose}
+                        onPointerEnter={(e) => {
+                          if (e.pointerType !== 'mouse') return;
+                          scheduleHoverOpen(file, e.currentTarget);
+                        }}
+                        onPointerLeave={(e) => {
+                          if (e.pointerType !== 'mouse') return;
+                          scheduleHoverClose();
+                        }}
                         className={`group flex items-center gap-1 rounded-sm transition-colors ${
                           dir !== '' ? 'pl-4 pr-1' : 'px-1.5'
                         } ${
@@ -369,6 +438,7 @@ export function FileTreeNav({
                         <button
                           type="button"
                           onClick={() => {
+                            cancelHoverWork();
                             setPopover(null);
                             onSelect(file.path);
                           }}
@@ -501,14 +571,18 @@ export function FileTreeNav({
             role="dialog"
             aria-label={`Inspect ${popover.file.path}`}
             style={{ top: popover.top, left: popover.left }}
-            onMouseEnter={() => {
+            onPointerEnter={(e) => {
+              if (e.pointerType !== 'mouse') return;
               if (closeTimerRef.current !== null) {
                 window.clearTimeout(closeTimerRef.current);
                 closeTimerRef.current = null;
               }
             }}
-            onMouseLeave={scheduleHoverClose}
-            className="animate-popover-in fixed z-[60] w-[304px] max-w-[calc(100vw-24px)] max-h-[calc(100vh-24px)] overflow-y-auto rounded-md border border-outline bg-surface-container/98 backdrop-blur-md shadow-2xl p-3 text-xs space-y-2.5"
+            onPointerLeave={(e) => {
+              if (e.pointerType !== 'mouse') return;
+              scheduleHoverClose();
+            }}
+            className="animate-popover-right fixed z-[60] w-[304px] max-w-[calc(100vw-24px)] max-h-[calc(100dvh-24px)] overflow-y-auto rounded-md border border-outline bg-surface-container/98 backdrop-blur-md shadow-2xl p-3 text-xs space-y-2.5"
           >
             {/* Header */}
             <div className="flex items-start justify-between gap-2 pb-2 border-b border-outline-variant/80">

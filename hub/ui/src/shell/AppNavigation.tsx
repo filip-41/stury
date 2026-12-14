@@ -16,28 +16,42 @@ export function DesktopIconRail({
   onGoHome: () => void;
   onSelectSection: (sec: NavSection) => void;
 }) {
+  const activeIdx = Math.max(
+    0,
+    SECTIONS.findIndex((s) => s.id === section),
+  );
+
   return (
     <aside
       aria-label="Main navigation"
-      className="hidden md:flex w-[52px] shrink-0 flex-col items-center justify-between py-3 bg-surface-container-low border-r border-outline-variant select-none"
+      className="hidden md:flex w-[52px] shrink-0 flex-col items-center justify-between pb-3 bg-surface-container-low border-r border-outline-variant select-none"
     >
-      <div className="flex flex-col items-center gap-3">
-        <button
-          type="button"
-          title="stury-hub — Dashboard"
-          onClick={onGoHome}
-          className="w-8 h-8 rounded-sm bg-surface-container hover:bg-surface-container-high flex items-center justify-center transition-colors"
-        >
-          <img
-            src="/icon.png"
-            alt="stury"
-            className="w-4 h-4 object-contain"
+      <div className="w-full flex flex-col items-center">
+        {/* Top brand slot aligned strictly to h-11 (44px) hairline */}
+        <div className="h-11 w-full flex items-center justify-center border-b border-outline-variant shrink-0">
+          <button
+            type="button"
+            title="stury-hub — Dashboard"
+            onClick={onGoHome}
+            className="btn-press w-8 h-8 rounded-sm bg-surface-container hover:bg-surface-container-high flex items-center justify-center transition-colors"
+          >
+            <img
+              src="/icon.png"
+              alt="stury"
+              className="w-4 h-4 object-contain"
+            />
+          </button>
+        </div>
+
+        {/* Navigation icons with single persistent gliding cyan indicator bar */}
+        <nav className="relative mt-3 flex flex-col items-center gap-1.5">
+          <span
+            aria-hidden="true"
+            style={{
+              transform: `translate3d(0, ${activeIdx * 42}px, 0)`,
+            }}
+            className="pointer-events-none absolute left-0 top-1.5 h-6 w-[2px] rounded-r-full bg-primary shadow-[0_0_8px_rgba(4,242,246,0.55)] transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] z-10"
           />
-        </button>
-
-        <div className="w-5 h-px bg-outline-variant" aria-hidden="true" />
-
-        <nav className="flex flex-col items-center gap-1.5">
           {SECTIONS.map((item) => {
             const Icon = item.icon;
             const active = section === item.id;
@@ -49,15 +63,12 @@ export function DesktopIconRail({
                 aria-label={item.label}
                 aria-current={active ? 'page' : undefined}
                 onClick={() => onSelectSection(item.id)}
-                className={`relative w-9 h-9 rounded-sm flex items-center justify-center transition-all duration-150 ${
+                className={`relative w-9 h-9 rounded-sm flex items-center justify-center transition-colors duration-150 ${
                   active
                     ? 'bg-surface-container text-primary'
                     : 'text-on-surface-variant hover:bg-surface-container/70 hover:text-on-surface'
                 }`}
               >
-                {active && (
-                  <span className="absolute left-0 top-1.5 bottom-1.5 w-[2px] rounded-r-full bg-primary" />
-                )}
                 <Icon className="w-[18px] h-[18px]" aria-hidden="true" />
                 {item.id === 'explorer' && stagedCount > 0 && (
                   <span
@@ -71,9 +82,7 @@ export function DesktopIconRail({
         </nav>
       </div>
 
-      <div className="flex flex-col items-center">
-        {statusNode}
-      </div>
+      <div className="flex flex-col items-center">{statusNode}</div>
     </aside>
   );
 }
@@ -119,7 +128,7 @@ export function TopHeaderBar({
             title="Expand sidebar"
             aria-label="Expand sidebar"
             onClick={onExpandSidebar}
-            className="hidden md:inline-flex p-1.5 -ml-1 rounded-sm text-on-surface-variant hover:text-on-surface hover:bg-surface-container"
+            className="hidden md:inline-flex p-1.5 -ml-1 rounded-sm text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors"
           >
             <PanelLeftOpen className="w-4 h-4" />
           </button>
@@ -178,7 +187,7 @@ export function TopHeaderBar({
         >
           <Search className="w-3.5 h-3.5" />
           <span className="hidden sm:inline text-[11px]">Search</span>
-          <kbd className="hidden md:inline font-mono text-[10px] px-1 py-0.2 rounded-xs bg-surface text-on-surface-variant border border-outline-variant">
+          <kbd className="hidden md:inline font-mono text-[10px] px-1 py-[1px] rounded-xs bg-surface text-on-surface-variant border border-outline-variant">
             ⌘K
           </kbd>
         </button>

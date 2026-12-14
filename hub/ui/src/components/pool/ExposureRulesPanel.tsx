@@ -200,7 +200,10 @@ export function ExposureRulesPanel({
                 onChange={(e) => setNewRulePattern(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') void submitNewRule();
-                  if (e.key === 'Escape') setAddingRule(false);
+                  if (e.key === 'Escape') {
+                    e.stopPropagation();
+                    setAddingRule(false);
+                  }
                 }}
                 placeholder="e.g. **/*.yaml or secrets/*"
                 className="w-full px-2.5 py-1.5 rounded-sm bg-surface border border-outline-variant font-mono text-xs text-on-surface placeholder:text-on-surface-variant/60 focus:outline-none focus:border-primary"
@@ -340,6 +343,13 @@ export function ExposureRulesPanel({
                       type="text"
                       value={editPattern}
                       onChange={(e) => setEditPattern(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') void submitEditRule(rule);
+                        if (e.key === 'Escape') {
+                          e.stopPropagation();
+                          setEditingRuleId(null);
+                        }
+                      }}
                       className="flex-1 min-w-[160px] px-2.5 py-1 rounded-sm bg-surface border border-primary font-mono text-xs text-on-surface focus:outline-none"
                     />
                     <select

@@ -25,6 +25,7 @@ export function ConfirmButton({
   const [armed, setArmed] = useState(false);
   const [busy, setBusy] = useState(false);
   const timerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
 
   const clearTimer = () => {
     if (timerRef.current !== null) {
@@ -33,7 +34,13 @@ export function ConfirmButton({
     }
   };
 
-  useEffect(() => clearTimer, []);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearTimer();
+    };
+  }, []);
 
   if (armed) {
     return (
@@ -43,20 +50,27 @@ export function ConfirmButton({
         aria-label={ariaLabel ? `Confirm ${ariaLabel}` : confirmLabel}
         onClick={(e) => {
           e.stopPropagation();
+          if (busy || disabled) return;
           clearTimer();
           setBusy(true);
-          void Promise.resolve(onConfirm()).finally(() => {
-            setBusy(false);
-            setArmed(false);
-          });
+          void Promise.resolve()
+            .then(() => onConfirm())
+            .catch(() => {})
+            .finally(() => {
+              if (!mountedRef.current) return;
+              setBusy(false);
+              setArmed(false);
+            });
         }}
         onBlur={() => {
+          if (busy) return;
           clearTimer();
           setArmed(false);
         }}
         onKeyDown={(e) => {
           if (e.key === 'Escape') {
             e.stopPropagation();
+            if (busy) return;
             clearTimer();
             setArmed(false);
           }
@@ -80,7 +94,7 @@ export function ConfirmButton({
         clearTimer();
         timerRef.current = window.setTimeout(() => {
           timerRef.current = null;
-          setArmed(false);
+          if (mountedRef.current) setArmed(false);
         }, 3000);
       }}
       className={className}

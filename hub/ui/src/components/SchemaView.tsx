@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { ExternalLink, GitCompare, ShieldCheck, Wand2 } from 'lucide-react';
 import type { FileEntry, SaveFileResponse } from '../types';
+import { SegmentedControl } from './ui/SegmentedControl';
 import { DiffTab } from './schema/DiffTab';
 import { InferTab } from './schema/InferTab';
 import {
@@ -55,43 +56,28 @@ export function SchemaView({
     <div className="flex flex-col h-full bg-surface overflow-hidden">
       {/* Main Schema Tabs Bar (Validate | Infer | Diff) */}
       <div className="px-4 md:px-6 py-2.5 border-b border-outline-variant bg-surface-container-low/60 flex flex-wrap items-center justify-between gap-2 shrink-0">
-        <div
-          role="tablist"
-          aria-label="Schema workbench mode"
-          className="inline-flex items-center rounded-sm border border-outline-variant bg-surface p-0.5"
-        >
-          {(
-            [
-              {
-                id: 'validate' as SchemaMode,
-                label: 'Validate',
-                icon: ShieldCheck,
-              },
-              { id: 'infer' as SchemaMode, label: 'Infer', icon: Wand2 },
-              { id: 'diff' as SchemaMode, label: 'Diff', icon: GitCompare },
-            ] as const
-          ).map((t) => {
-            const Icon = t.icon;
-            const active = mode === t.id;
-            return (
-              <button
-                key={t.id}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                onClick={() => onModeChange(t.id)}
-                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-xs text-xs font-medium transition-colors ${
-                  active
-                    ? 'bg-surface-container-high text-primary font-semibold'
-                    : 'text-on-surface-variant hover:text-on-surface'
-                }`}
-              >
-                <Icon className="w-3.5 h-3.5" />
-                <span>{t.label}</span>
-              </button>
-            );
-          })}
-        </div>
+        <SegmentedControl
+          ariaLabel="Schema workbench mode"
+          options={[
+            {
+              id: 'validate' as SchemaMode,
+              label: 'Validate',
+              icon: <ShieldCheck className="w-3.5 h-3.5" />,
+            },
+            {
+              id: 'infer' as SchemaMode,
+              label: 'Infer',
+              icon: <Wand2 className="w-3.5 h-3.5" />,
+            },
+            {
+              id: 'diff' as SchemaMode,
+              label: 'Diff',
+              icon: <GitCompare className="w-3.5 h-3.5" />,
+            },
+          ]}
+          value={mode}
+          onChange={onModeChange}
+        />
 
         {activeFile && mode !== 'diff' && (
           <div className="flex items-center gap-2 text-xs">

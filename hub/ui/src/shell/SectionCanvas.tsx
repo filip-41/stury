@@ -13,7 +13,7 @@ import type {
 import { useActivity } from '../state/ActivityContext';
 import { useEditor } from '../state/EditorContext';
 import { useHub } from '../state/HubContext';
-import { useToast } from '../state/ToastContext';
+import { useToastActions } from '../state/ToastContext';
 import type { NavSection } from './sections';
 
 const LazyFileEditorView = lazy(() =>
@@ -52,7 +52,7 @@ function ConnectedMcpView({
   const { workspace, mcpConfig, files, sseConnected, toggleAutoSync, toggleTool } =
     useHub();
   const { activity } = useActivity();
-  const { pushToast } = useToast();
+  const { pushToast } = useToastActions();
 
   return (
     <LazyMcpView
@@ -95,13 +95,13 @@ export interface SectionCanvasProps {
   onQuerySource: (sourceId: string) => void;
   onQueryLangChange: (lang: QueryLang) => void;
   onQueryExprChange: (expr: string) => void;
-  onConsumeQueryRunNonce: () => void;
   onSelectQueryInputFile: (path: string | null) => void;
   onCloseQueryPreviewFile: () => void;
   onSavedQueryCreatedOrUpdated: (id: string) => void;
   onSchemaModeChange: (mode: SchemaMode) => void;
   onSelectSchemaPath: (path: string) => void;
   onSchemaStatusChange: (status: SchemaValidationStatus) => void;
+  onEditDrawerOpenChange: (open: boolean) => void;
   onFileSaved: (res: SaveFileResponse, openInTab: boolean) => void;
 }
 
@@ -130,152 +130,158 @@ export function SectionCanvas({
   onQuerySource,
   onQueryLangChange,
   onQueryExprChange,
-  onConsumeQueryRunNonce,
   onSelectQueryInputFile,
   onCloseQueryPreviewFile,
   onSavedQueryCreatedOrUpdated,
   onSchemaModeChange,
   onSelectSchemaPath,
   onSchemaStatusChange,
+  onEditDrawerOpenChange,
   onFileSaved,
 }: SectionCanvasProps) {
   const hub = useHub();
   const editor = useEditor();
-  const { pushToast } = useToast();
+  const { pushToast } = useToastActions();
 
   if (section === 'pool') {
     return (
-      <KnowledgePoolView
-        workspace={hub.workspace}
-        files={hub.files}
-        schemaFiles={hub.schemaFiles}
-        sources={hub.sources}
-        rules={hub.rules}
-        mcpConfig={hub.mcpConfig}
-        poolView={poolView}
-        selectedSourceId={selectedSourceId}
-        sourceFilter={sourceFilter}
-        onSourceFilterChange={onSourceFilterChange}
-        onNavigatePool={onNavigatePool}
-        onJumpMcp={onJumpMcp}
-        onOpenConnectModal={onOpenConnectModal}
-        sseConnected={hub.sseConnected}
-        onSyncAll={hub.syncAll}
-        onSyncSource={hub.syncOneSource}
-        onToggleSourcePause={hub.toggleSourcePause}
-        onRemoveSource={async (id) => {
-          const ok = await hub.removeSource(id);
-          if (ok && selectedSourceId === id) onNavigatePool('sources', null);
-          return ok;
-        }}
-        onToggleAutoSync={hub.toggleAutoSync}
-        onCycleRuleAccess={hub.cycleRuleAccess}
-        onAddRule={hub.addRule}
-        onUpdateRule={hub.editRule}
-        onDeleteRule={hub.removeRule}
-        onToggleFileAccess={hub.toggleFileAccess}
-        onOpenFile={onOpenFile}
-        onQueryFile={onQueryFile}
-        onValidateFile={onValidateFile}
-        onBrowseSource={onBrowseSource}
-        onQuerySource={onQuerySource}
-        onNotify={(title, detail) => pushToast(title, detail)}
-      />
+      <div key="pool" className="animate-view-in h-full w-full overflow-hidden">
+        <KnowledgePoolView
+          workspace={hub.workspace}
+          workspaceError={hub.workspaceError}
+          files={hub.files}
+          schemaFiles={hub.schemaFiles}
+          sources={hub.sources}
+          rules={hub.rules}
+          mcpConfig={hub.mcpConfig}
+          poolView={poolView}
+          selectedSourceId={selectedSourceId}
+          sourceFilter={sourceFilter}
+          onSourceFilterChange={onSourceFilterChange}
+          onNavigatePool={onNavigatePool}
+          onJumpMcp={onJumpMcp}
+          onOpenConnectModal={onOpenConnectModal}
+          sseConnected={hub.sseConnected}
+          onSyncAll={hub.syncAll}
+          onSyncSource={hub.syncOneSource}
+          onToggleSourcePause={hub.toggleSourcePause}
+          onRemoveSource={async (id) => {
+            const ok = await hub.removeSource(id);
+            if (ok && selectedSourceId === id) onNavigatePool('sources', null);
+            return ok;
+          }}
+          onToggleAutoSync={hub.toggleAutoSync}
+          onCycleRuleAccess={hub.cycleRuleAccess}
+          onAddRule={hub.addRule}
+          onUpdateRule={hub.editRule}
+          onDeleteRule={hub.removeRule}
+          onToggleFileAccess={hub.toggleFileAccess}
+          onOpenFile={onOpenFile}
+          onQueryFile={onQueryFile}
+          onValidateFile={onValidateFile}
+          onBrowseSource={onBrowseSource}
+          onQuerySource={onQuerySource}
+          onNotify={(title, detail) => pushToast(title, detail)}
+        />
+      </div>
     );
   }
 
   return (
-    <Suspense fallback={<SectionFallback />}>
-      {section === 'explorer' && (
-        <LazyFileEditorView
-          files={hub.files}
-          openTabs={editor.openTabs}
-          activeTabPath={editor.selectedPath}
-          activeFile={editor.activeFile}
-          fileData={editor.fileData}
-          inspectInfo={editor.inspectInfo}
-          fileLoading={editor.fileLoading}
-          fileError={editor.fileError}
-          readOnly={hub.readOnly}
-          activeSheet={editor.activeSheet}
-          activeTable={editor.activeTable}
-          offset={editor.offset}
-          limit={editor.limit}
-          reloadNonce={hub.reloadNonce}
-          stagedOps={editor.stagedOps}
-          stagedJq={editor.stagedJq}
-          requestedMode={editor.editorModeIntent?.mode}
-          requestedModeNonce={editor.editorModeIntent?.nonce ?? 0}
-          onConsumeRequestedMode={editor.consumeEditorModeIntent}
-          onSelectTab={(p) => {
-            editor.openOrFocusTab(p);
-          }}
-          onCloseTab={editor.closeTab}
-          onSelectSheet={(s) => {
-            editor.selectScope(s, undefined);
-          }}
-          onSelectTable={(t) => {
-            editor.selectScope(editor.activeSheet, t);
-          }}
-          onPageChange={editor.setOffset}
-          onStageOp={editor.stageOp}
-          onUnstageOp={editor.unstageOp}
-          onStageJq={editor.stageJq}
-          onDiscardEdits={editor.clearStaged}
-          onOpenDiffPreview={editor.openDiffPreview}
-          onFileSaved={onFileSaved}
-          onNotify={(title, detail) => pushToast(title, detail)}
-        />
-      )}
+    <div key={section} className="animate-view-in h-full w-full overflow-hidden">
+      <Suspense fallback={<SectionFallback />}>
+        {section === 'explorer' && (
+          <LazyFileEditorView
+            files={hub.files}
+            openTabs={editor.openTabs}
+            activeTabPath={editor.selectedPath}
+            activeFile={editor.activeFile}
+            fileData={editor.fileData}
+            inspectInfo={editor.inspectInfo}
+            fileLoading={editor.fileLoading}
+            fileError={editor.fileError}
+            readOnly={hub.readOnly}
+            activeSheet={editor.activeSheet}
+            activeTable={editor.activeTable}
+            offset={editor.offset}
+            limit={editor.limit}
+            reloadNonce={hub.reloadNonce}
+            stagedOps={editor.stagedOps}
+            stagedJq={editor.stagedJq}
+            requestedMode={editor.editorModeIntent?.mode}
+            requestedModeNonce={editor.editorModeIntent?.nonce ?? 0}
+            onConsumeRequestedMode={editor.consumeEditorModeIntent}
+            onSelectTab={(p) => {
+              editor.openOrFocusTab(p);
+            }}
+            onCloseTab={editor.closeTab}
+            onSelectSheet={(s) => {
+              editor.selectScope(s, undefined);
+            }}
+            onSelectTable={(t) => {
+              editor.selectScope(editor.activeSheet, t);
+            }}
+            onPageChange={editor.setOffset}
+            onStageOp={editor.stageOp}
+            onUnstageOp={editor.unstageOp}
+            onStageJq={editor.stageJq}
+            onDiscardEdits={editor.clearStaged}
+            onOpenDiffPreview={editor.openDiffPreview}
+            onEditDrawerOpenChange={onEditDrawerOpenChange}
+            onFileSaved={onFileSaved}
+            onNotify={(title, detail) => pushToast(title, detail)}
+          />
+        )}
 
-      {section === 'query' && (
-        <LazyQueryView
-          lang={queryLang}
-          onLangChange={onQueryLangChange}
-          expr={queryExpr}
-          onExprChange={onQueryExprChange}
-          runNonce={queryRunNonce}
-          onConsumeRunNonce={onConsumeQueryRunNonce}
-          activeFile={queryInputFile}
-          onSelectInputFile={onSelectQueryInputFile}
-          previewFile={queryPreviewFile}
-          onClosePreviewFile={onCloseQueryPreviewFile}
-          activeSavedQuery={activeSavedQuery}
-          readOnly={hub.readOnly}
-          onSaveQuery={async (body) => {
-            const saved = await hub.saveQuery(body);
-            if (saved) onSavedQueryCreatedOrUpdated(saved.id);
-          }}
-          onFileSaved={onFileSaved}
-          onNotify={(title, detail) => pushToast(title, detail)}
-        />
-      )}
+        {section === 'query' && (
+          <LazyQueryView
+            lang={queryLang}
+            onLangChange={onQueryLangChange}
+            expr={queryExpr}
+            onExprChange={onQueryExprChange}
+            runNonce={queryRunNonce}
+            reloadNonce={hub.reloadNonce}
+            activeFile={queryInputFile}
+            onSelectInputFile={onSelectQueryInputFile}
+            previewFile={queryPreviewFile}
+            onClosePreviewFile={onCloseQueryPreviewFile}
+            activeSavedQuery={activeSavedQuery}
+            readOnly={hub.readOnly}
+            onSaveQuery={async (body) => {
+              const saved = await hub.saveQuery(body);
+              if (saved) onSavedQueryCreatedOrUpdated(saved.id);
+            }}
+            onFileSaved={onFileSaved}
+            onNotify={(title, detail, kind) => pushToast(title, detail, kind)}
+          />
+        )}
 
-      {section === 'schema' && (
-        <LazySchemaView
-          mode={schemaMode}
-          onModeChange={onSchemaModeChange}
-          files={hub.files}
-          schemaFiles={hub.schemaFiles}
-          activeFile={editor.activeFile}
-          onSelectTargetFile={(p) => {
-            editor.openOrFocusTab(p);
-          }}
-          activeSheet={editor.activeSheet}
-          activeTable={editor.activeTable}
-          selectedSchemaPath={selectedSchemaPath}
-          onSelectSchemaPath={onSelectSchemaPath}
-          readOnly={hub.readOnly}
-          onOpenFileInEditor={onOpenFile}
-          onFileSaved={onFileSaved}
-          onStatusChange={onSchemaStatusChange}
-          onNotify={(title, detail) => pushToast(title, detail)}
-        />
-      )}
+        {section === 'schema' && (
+          <LazySchemaView
+            mode={schemaMode}
+            onModeChange={onSchemaModeChange}
+            files={hub.files}
+            schemaFiles={hub.schemaFiles}
+            activeFile={editor.activeFile}
+            onSelectTargetFile={(p) => {
+              editor.openOrFocusTab(p);
+            }}
+            activeSheet={editor.activeSheet}
+            activeTable={editor.activeTable}
+            selectedSchemaPath={selectedSchemaPath}
+            onSelectSchemaPath={onSelectSchemaPath}
+            readOnly={hub.readOnly}
+            onOpenFileInEditor={onOpenFile}
+            onFileSaved={onFileSaved}
+            onStatusChange={onSchemaStatusChange}
+            onNotify={(title, detail) => pushToast(title, detail)}
+          />
+        )}
 
-      {section === 'mcp' && (
-        <ConnectedMcpView subView={mcpSubView} onOpenFile={onOpenFile} />
-      )}
-    </Suspense>
+        {section === 'mcp' && (
+          <ConnectedMcpView subView={mcpSubView} onOpenFile={onOpenFile} />
+        )}
+      </Suspense>
+    </div>
   );
 }

@@ -332,6 +332,8 @@ export interface ToastItem {
   kind: 'success' | 'info' | 'warning' | 'error';
   title: string;
   detail?: string;
+  durationMs?: number;
+  closing?: boolean;
   action?: {
     label: string;
     onClick: () => void;

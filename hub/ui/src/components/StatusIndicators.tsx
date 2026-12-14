@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Check,
@@ -42,6 +42,7 @@ export function StatusIndicators({
   const { copied: copiedUrl, copy } = useCopyFeedback(1400);
   const closeTimerRef = useRef<number | null>(null);
   const syncTimerRef = useRef<number | null>(null);
+  const openedByHoverRef = useRef(false);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
 
@@ -52,20 +53,29 @@ export function StatusIndicators({
     const el = triggerRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
+    // Trigger hidden across responsive breakpoint resize -> close popover
+    if (rect.width === 0 && rect.height === 0) {
+      setOpen(false);
+      openedByHoverRef.current = false;
+      return;
+    }
     const pad = 10;
+    const measuredH = popoverRef.current?.offsetHeight || POPOVER_EST_H;
+    const maxTop = Math.max(pad, window.innerHeight - measuredH - pad);
+
     if (placement === 'right') {
-      const left = Math.min(rect.right + 10, window.innerWidth - POPOVER_W - pad);
-      const top = Math.max(
+      const left = Math.max(
         pad,
-        Math.min(rect.bottom - POPOVER_EST_H, window.innerHeight - POPOVER_EST_H - pad),
+        Math.min(rect.right + 10, window.innerWidth - POPOVER_W - pad),
       );
+      const top = Math.max(pad, Math.min(rect.bottom - measuredH, maxTop));
       setCoords({ left, top });
     } else {
       const left = Math.max(
         pad,
         Math.min(rect.right - POPOVER_W, window.innerWidth - POPOVER_W - pad),
       );
-      const top = Math.min(rect.bottom + 8, window.innerHeight - POPOVER_EST_H - pad);
+      const top = Math.max(pad, Math.min(rect.bottom + 8, maxTop));
       setCoords({ left, top });
     }
   }, [placement]);
@@ -77,16 +87,32 @@ export function StatusIndicators({
     }
   };
 
-  const handleOpen = () => {
+  const handleOpen = (fromHover: boolean) => {
     clearCloseTimer();
+    openedByHoverRef.current = fromHover;
     computeCoords();
     setOpen(true);
   };
 
   const handleScheduleClose = () => {
+    if (!openedByHoverRef.current) return;
     clearCloseTimer();
-    closeTimerRef.current = window.setTimeout(() => setOpen(false), 180);
+    closeTimerRef.current = window.setTimeout(() => {
+      setOpen(false);
+      openedByHoverRef.current = false;
+    }, 180);
   };
+
+  // Re-measure actual rendered height on open & content resizes
+  useLayoutEffect(() => {
+    if (!open) return;
+    computeCoords();
+    const pop = popoverRef.current;
+    if (!pop || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => computeCoords());
+    ro.observe(pop);
+    return () => ro.disconnect();
+  }, [open, computeCoords]);
 
   useEffect(() => {
     if (!open) return;
@@ -98,18 +124,25 @@ export function StatusIndicators({
       ) {
         return;
       }
+      openedByHoverRef.current = false;
       setOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        openedByHoverRef.current = false;
+        setOpen(false);
+      }
     };
     const onResize = () => computeCoords();
     document.addEventListener('mousedown', onDocDown);
-    window.addEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
     window.addEventListener('resize', onResize);
     return () => {
       document.removeEventListener('mousedown', onDocDown);
-      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keydown', onKey, true);
       window.removeEventListener('resize', onResize);
     };
   }, [open, computeCoords]);
@@ -138,6 +171,7 @@ export function StatusIndicators({
     );
 
   const handleTriggerSync = () => {
+    if (syncing) return;
     setSyncing(true);
     void Promise.resolve(onSyncAll()).finally(() => {
       if (syncTimerRef.current !== null) window.clearTimeout(syncTimerRef.current);
@@ -177,21 +211,33 @@ export function StatusIndicators({
         ref={triggerRef}
         type="button"
         aria-label={`Hub status: ${statusLabel}`}
+        aria-expanded={open}
         title={statusLabel}
-        onMouseEnter={handleOpen}
-        onMouseLeave={handleScheduleClose}
+        onPointerEnter={(e) => {
+          if (e.pointerType !== 'mouse') return;
+          if (!open) handleOpen(true);
+          else clearCloseTimer();
+        }}
+        onPointerLeave={(e) => {
+          if (e.pointerType !== 'mouse') return;
+          handleScheduleClose();
+        }}
         onClick={() => {
-          if (open) {
-            setOpen(false);
+          if (!open) {
+            handleOpen(false);
+          } else if (openedByHoverRef.current) {
+            // Pin hover-opened popover instead of closing it
+            openedByHoverRef.current = false;
+            clearCloseTimer();
           } else {
-            handleOpen();
+            setOpen(false);
           }
         }}
-        className="relative w-8 h-8 flex items-center justify-center rounded-sm hover:bg-surface-container/60 transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-primary"
+        className="relative w-8 h-8 flex items-center justify-center rounded-sm hover:bg-surface-container/60 transition-colors"
       >
         <span className={`relative w-2 h-2 rounded-full ${dotColor} ${dotGlow}`}>
           {syncing && (
-            <span className="absolute inset-0 rounded-full bg-warning animate-ping opacity-75" />
+            <span className="animate-sync-ring absolute inset-0 rounded-full bg-warning" />
           )}
         </span>
       </button>
@@ -201,10 +247,18 @@ export function StatusIndicators({
         createPortal(
           <div
             ref={popoverRef}
-            onMouseEnter={clearCloseTimer}
-            onMouseLeave={handleScheduleClose}
+            onPointerEnter={(e) => {
+              if (e.pointerType === 'mouse') clearCloseTimer();
+            }}
+            onPointerLeave={(e) => {
+              if (e.pointerType === 'mouse') handleScheduleClose();
+            }}
             style={{ left: coords.left, top: coords.top, width: POPOVER_W }}
-            className="animate-popover-in fixed z-[65] max-h-[calc(100dvh-20px)] overflow-y-auto rounded-md border border-outline bg-surface-container shadow-2xl p-3 text-xs divide-y divide-outline-variant"
+            className={`${
+              placement === 'right'
+                ? 'animate-popover-right'
+                : 'animate-popover-down-end'
+            } fixed z-[65] max-h-[calc(100dvh-20px)] overflow-y-auto rounded-md border border-outline bg-surface-container shadow-2xl p-3 text-xs divide-y divide-outline-variant`}
           >
             {/* MCP */}
             <div className="pb-2.5 space-y-2">
@@ -228,7 +282,7 @@ export function StatusIndicators({
                   className="p-0.5 rounded-xs text-on-surface-variant hover:text-primary shrink-0"
                 >
                   {copiedUrl ? (
-                    <Check className="w-3 h-3 text-success" />
+                    <Check className="animate-check-pop w-3 h-3 text-success" />
                   ) : (
                     <Copy className="w-3 h-3" />
                   )}
@@ -237,6 +291,7 @@ export function StatusIndicators({
               <button
                 type="button"
                 onClick={() => {
+                  openedByHoverRef.current = false;
                   setOpen(false);
                   onJumpMcp();
                 }}
@@ -305,7 +360,12 @@ export function StatusIndicators({
               </div>
               <div className="flex items-center justify-between text-[11px] text-on-surface-variant">
                 <span>
-                  {autoSync ? 'Auto-watch on' : 'Manual sync'} ·{' '}
+                  {autoSync
+                    ? sseConnected
+                      ? 'Auto-watch on'
+                      : 'Reconnecting...'
+                    : 'Manual sync'}{' '}
+                  ·{' '}
                   {latestSync ? (
                     <RelativeTime timestamp={latestSync} />
                   ) : (

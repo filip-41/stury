@@ -58,7 +58,17 @@ export function ValidateTab({
   const usingFileSchema = selectedSchemaPath !== '';
   const activePath = activeFile?.path ?? null;
 
-  // Cancel any in-flight batch validation and clear stale results when active file or schema changes
+  // Prune deleted files from customTargets whenever files list updates
+  useEffect(() => {
+    setCustomTargets((prev) => {
+      if (prev === null) return null;
+      const pathSet = new Set(files.map((f) => f.path));
+      const filtered = prev.filter((p) => pathSet.has(p));
+      return filtered.length === prev.length ? prev : filtered;
+    });
+  }, [files]);
+
+  // Cancel any in-flight batch validation and clear stale results when file, sheet, table, or schema changes
   useEffect(() => {
     validateAbortRef.current?.abort();
     validateAbortRef.current = null;
@@ -66,7 +76,7 @@ export function ValidateTab({
     setValidating(false);
     setBatchResults([]);
     onStatusChange({ state: 'idle' });
-  }, [activePath, selectedSchemaPath, onStatusChange]);
+  }, [activePath, activeSheet, activeTable, selectedSchemaPath, onStatusChange]);
 
   // Cleanup on unmount
   useEffect(() => {
@@ -194,7 +204,7 @@ export function ValidateTab({
             <span className="text-xs font-semibold text-on-surface">
               Schema Definition
             </span>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <select
                 aria-label="Workspace schema file"
                 value={selectedSchemaPath}
@@ -304,7 +314,7 @@ export function ValidateTab({
                       </span>
                     </span>
                     <span
-                      className={`text-[9.5px] font-mono px-1.5 py-0.2 rounded-xs border uppercase shrink-0 ${formatBadgeClass(
+                      className={`text-[9.5px] font-mono px-1.5 py-[1px] rounded-xs border uppercase shrink-0 ${formatBadgeClass(
                         f.format,
                       )}`}
                     >
@@ -323,8 +333,26 @@ export function ValidateTab({
         </div>
       </div>
 
+      {/* In-flight Diagnostic Skeleton */}
+      {validating && (
+        <div className="rounded-md border border-outline-variant bg-surface-container-low p-4 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <div className="w-4 h-4 rounded-full animate-shimmer" />
+              <div className="h-3.5 w-40 rounded-xs animate-shimmer" />
+              <div className="h-4 w-20 rounded-full animate-shimmer" />
+            </div>
+            <div className="h-6 w-24 rounded-sm animate-shimmer" />
+          </div>
+          <div className="space-y-2 pt-2 border-t border-outline-variant/60">
+            <div className="h-3.5 w-3/4 rounded-xs animate-shimmer" />
+            <div className="h-3.5 w-1/2 rounded-xs animate-shimmer" />
+          </div>
+        </div>
+      )}
+
       {/* Structured Diagnostic Result Cards */}
-      {batchResults.length > 0 && (
+      {!validating && batchResults.length > 0 && (
         <div className="space-y-3">
           {batchResults.map((entry) => {
             const isValid = entry.result?.valid === true;

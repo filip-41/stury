@@ -13,6 +13,8 @@ import type {
 import { invalidateInspectCache } from './components/Sidebar';
 import { StatusIndicators } from './components/StatusIndicators';
 import { ToastContainer } from './components/ToastContainer';
+import { hasOpenModal } from './components/ui/Modal';
+import { usePresence } from './hooks/usePresence';
 import {
   DesktopIconRail,
   TopHeaderBar,
@@ -23,12 +25,19 @@ import type { NavSection } from './shell/sections';
 import { ActivityProvider } from './state/ActivityContext';
 import { EditorProvider, useEditor } from './state/EditorContext';
 import { HubProvider, useHub } from './state/HubContext';
-import { ToastProvider, useToast } from './state/ToastContext';
+import { ToastProvider, useToastActions } from './state/ToastContext';
+
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not(:disabled), textarea:not(:disabled), input:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])';
+
+function escapeSqlPath(path: string): string {
+  return path.replace(/'/g, "''");
+}
 
 function AppShell() {
   const hub = useHub();
   const editor = useEditor();
-  const { toasts, pushToast, dismissToast } = useToast();
+  const { pushToast } = useToastActions();
 
   const [section, setSection] = useState<NavSection>('pool');
   const [poolView, setPoolView] = useState<PoolViewId>('dashboard');
@@ -37,6 +46,7 @@ function AppShell() {
   const [mcpSubView, setMcpSubView] = useState<McpSubView>('gateway');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [editDrawerOpen, setEditDrawerOpen] = useState(false);
 
   const [queryLang, setQueryLang] = useState<QueryLang>('sql');
   const [queryExpr, setQueryExpr] = useState<string>('SELECT * FROM _ LIMIT 25');
@@ -47,6 +57,9 @@ function AppShell() {
     null,
   );
   const queryInitRef = useRef(false);
+  const queryEditedRef = useRef(false);
+  const queryNonceRef = useRef(0);
+  const mobileDrawerRef = useRef<HTMLElement | null>(null);
 
   const [schemaMode, setSchemaMode] = useState<SchemaMode>('validate');
   const [selectedSchemaPath, setSelectedSchemaPath] = useState<string>('');
@@ -57,27 +70,119 @@ function AppShell() {
   const [quickCmdOpen, setQuickCmdOpen] = useState(false);
   const [connectModalOpen, setConnectModalOpen] = useState(false);
 
+  const mobileDrawerPresence = usePresence(mobileDrawerOpen, 170);
+
+  // Initialize default SQL query from first file unless user already edited queryExpr
   useEffect(() => {
     if (!queryInitRef.current && hub.files[0]) {
       queryInitRef.current = true;
       setQueryInputPath(hub.files[0].path);
-      setQueryExpr(`SELECT * FROM '${hub.files[0].path}' LIMIT 25`);
+      if (!queryEditedRef.current) {
+        setQueryExpr(`SELECT * FROM '${escapeSqlPath(hub.files[0].path)}' LIMIT 25`);
+      }
     }
   }, [hub.files]);
 
+  // Prune deleted schema file selection
+  useEffect(() => {
+    if (
+      selectedSchemaPath &&
+      !hub.files.some((f) => f.path === selectedSchemaPath)
+    ) {
+      setSelectedSchemaPath('');
+    }
+  }, [hub.files, selectedSchemaPath]);
+
+  // Reset mobile drawer cleanly when resizing into desktop breakpoint
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mql = window.matchMedia('(min-width: 768px)');
+    const onChange = (e: MediaQueryListEvent) => {
+      if (e.matches) setMobileDrawerOpen(false);
+    };
+    if (mql.matches) setMobileDrawerOpen(false);
+    mql.addEventListener('change', onChange);
+    return () => mql.removeEventListener('change', onChange);
+  }, []);
+
+  // Global Cmd/Ctrl+K shortcut
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setConnectModalOpen(false);
-        setQuickCmdOpen((prev) => !prev);
-      } else if (e.key === 'Escape' && mobileDrawerOpen) {
         setMobileDrawerOpen(false);
+        setQuickCmdOpen((prev) => !prev);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  // Mobile drawer Escape handling (respecting open modals), focus trap & focus restore
+  useEffect(() => {
+    if (!mobileDrawerOpen) return;
+    const prevFocused =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+
+    const rafId = window.requestAnimationFrame(() => {
+      const aside = mobileDrawerRef.current;
+      if (aside && !aside.contains(document.activeElement)) {
+        const first = aside.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
+        (first ?? aside).focus();
+      }
+    });
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (hasOpenModal()) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setMobileDrawerOpen(false);
+        return;
+      }
+      if (e.key === 'Tab') {
+        const aside = mobileDrawerRef.current;
+        if (!aside) return;
+        const focusables = Array.from(
+          aside.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+        ).filter((el) => el.offsetParent !== null);
+        if (focusables.length === 0) {
+          e.preventDefault();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey) {
+          if (
+            document.activeElement === first ||
+            !aside.contains(document.activeElement)
+          ) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (
+          document.activeElement === last ||
+          !aside.contains(document.activeElement)
+        ) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.removeEventListener('keydown', onKeyDown);
+      if (prevFocused && prevFocused.isConnected) prevFocused.focus();
+    };
   }, [mobileDrawerOpen]);
+
+  const handleUserQueryExprChange = useCallback((next: string) => {
+    queryEditedRef.current = true;
+    setQueryExpr(next);
+  }, []);
 
   const navigatePool = useCallback((view: PoolViewId, srcId?: string | null) => {
     setPoolView(view);
@@ -95,8 +200,7 @@ function AppShell() {
 
   const openFileAtScope = useCallback(
     (path: string, sheet?: string, table?: string) => {
-      if (!editor.openOrFocusTab(path)) return;
-      if (!editor.selectScope(sheet, table)) return;
+      if (!editor.openTabAtScope(path, sheet, table)) return;
       if (sheet || table) editor.requestEditorMode('table');
       setSection('explorer');
       setMobileDrawerOpen(false);
@@ -127,10 +231,13 @@ function AppShell() {
   );
 
   const handleQueryFile = useCallback((path: string) => {
+    queryInitRef.current = true;
+    queryEditedRef.current = true;
     setQueryInputPath(path);
     setQueryLang('sql');
-    setQueryExpr(`SELECT * FROM '${path}' LIMIT 25`);
-    setQueryRunNonce((n) => n + 1);
+    setQueryExpr(`SELECT * FROM '${escapeSqlPath(path)}' LIMIT 25`);
+    queryNonceRef.current += 1;
+    setQueryRunNonce(queryNonceRef.current);
     setSection('query');
     setMobileDrawerOpen(false);
   }, []);
@@ -210,6 +317,8 @@ function AppShell() {
     onNavigatePool: navigatePool,
     onSelectMcpSubView: setMcpSubView,
     onLoadSavedQuery: (sq: NonNullable<typeof activeSavedQuery>) => {
+      queryInitRef.current = true;
+      queryEditedRef.current = true;
       setActiveSavedQueryId(sq.id);
       setQueryLang(sq.lang);
       setQueryExpr(sq.expr);
@@ -274,26 +383,52 @@ function AppShell() {
         }}
       />
 
-      {!sidebarCollapsed && (
-        <aside
-          aria-label="Contextual sidebar"
-          className="hidden md:flex w-[248px] shrink-0 flex-col h-full bg-surface-container-low border-r border-outline-variant overflow-hidden"
+      {/* Smoothly Collapsible Desktop Contextual Sidebar */}
+      <aside
+        aria-label="Contextual sidebar"
+        aria-hidden={sidebarCollapsed || undefined}
+        inert={sidebarCollapsed || undefined}
+        className={`hidden md:flex shrink-0 flex-col h-full bg-surface-container-low overflow-hidden transition-[width] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] ${
+          sidebarCollapsed
+            ? 'w-0 border-r-0'
+            : 'w-[248px] border-r border-outline-variant'
+        }`}
+      >
+        <div
+          className={`w-[248px] h-full min-h-0 flex flex-col transition-[opacity,transform] duration-180 ease-[cubic-bezier(0.16,1,0.3,1)] ${
+            sidebarCollapsed
+              ? 'opacity-0 -translate-x-2 pointer-events-none'
+              : 'opacity-100 translate-x-0'
+          }`}
         >
           <ContextualSidebar {...sidebarProps} />
-        </aside>
-      )}
+        </div>
+      </aside>
 
-      {mobileDrawerOpen && (
+      {/* Mobile Slide-Out Navigation Drawer with Enter + Exit Presence */}
+      {mobileDrawerPresence.mounted && (
         <div
           role="dialog"
           aria-modal="true"
           aria-label="Navigation menu"
-          onClick={() => setMobileDrawerOpen(false)}
-          className="md:hidden fixed inset-0 z-50 bg-surface/75 backdrop-blur-[2px] flex"
+          onClick={() => {
+            if (!mobileDrawerPresence.exiting) setMobileDrawerOpen(false);
+          }}
+          className={`${
+            mobileDrawerPresence.exiting
+              ? 'animate-backdrop-out pointer-events-none'
+              : 'animate-backdrop-in'
+          } md:hidden fixed inset-0 z-50 bg-surface/75 backdrop-blur-[2px] flex`}
         >
           <aside
+            ref={mobileDrawerRef}
+            tabIndex={-1}
             onClick={(e) => e.stopPropagation()}
-            className="animate-drawer-left-in w-[280px] max-w-[84vw] h-full bg-surface-container-low border-r border-outline shadow-2xl flex flex-col overflow-hidden"
+            className={`${
+              mobileDrawerPresence.exiting
+                ? 'animate-drawer-left-out'
+                : 'animate-drawer-left-in'
+            } w-[280px] max-w-[84vw] h-full bg-surface-container-low border-r border-outline shadow-2xl flex flex-col overflow-hidden focus:outline-none`}
           >
             <ContextualSidebar {...sidebarProps} isMobile />
           </aside>
@@ -369,14 +504,14 @@ function AppShell() {
               else setSection('query');
             }}
             onQueryLangChange={setQueryLang}
-            onQueryExprChange={setQueryExpr}
-            onConsumeQueryRunNonce={() => setQueryRunNonce(0)}
+            onQueryExprChange={handleUserQueryExprChange}
             onSelectQueryInputFile={setQueryInputPath}
             onCloseQueryPreviewFile={() => setQueryPreviewPath(null)}
             onSavedQueryCreatedOrUpdated={setActiveSavedQueryId}
             onSchemaModeChange={setSchemaMode}
             onSelectSchemaPath={setSelectedSchemaPath}
             onSchemaStatusChange={setSchemaStatus}
+            onEditDrawerOpenChange={setEditDrawerOpen}
             onFileSaved={handleFileSaved}
           />
         </div>
@@ -393,31 +528,33 @@ function AppShell() {
           stagedJq={editor.stagedJq}
           readOnly={!editor.canEdit}
           openNonce={editor.diffOpenNonce}
-          onConsumeOpenNonce={editor.consumeDiffOpenNonce}
+          hidePillOnMobile={section === 'explorer' && editDrawerOpen}
           onDiscard={editor.clearStaged}
           onCommitted={editor.handleCommitted}
         />
       )}
 
-      <ConnectedQuickCommandModal
-        open={quickCmdOpen}
-        onClose={() => setQuickCmdOpen(false)}
-        onJumpSection={setSection}
-        onJumpPoolView={navigatePool}
-        onJumpMcpView={setMcpSubView}
-        onOpenFile={openFileInExplorer}
-        onOpenFileAtScope={openFileAtScope}
-        onJumpSheet={(sheet) => {
-          if (!editor.selectScope(sheet, undefined)) return;
-          editor.requestEditorMode('table');
-          setSection('explorer');
-        }}
-        onJumpTable={(table) => {
-          if (!editor.selectScope(editor.activeSheet, table)) return;
-          editor.requestEditorMode('table');
-          setSection('explorer');
-        }}
-      />
+      {quickCmdOpen && (
+        <ConnectedQuickCommandModal
+          open={quickCmdOpen}
+          onClose={() => setQuickCmdOpen(false)}
+          onJumpSection={setSection}
+          onJumpPoolView={navigatePool}
+          onJumpMcpView={setMcpSubView}
+          onOpenFile={openFileInExplorer}
+          onOpenFileAtScope={openFileAtScope}
+          onJumpSheet={(sheet) => {
+            if (!editor.selectScope(sheet, undefined)) return;
+            editor.requestEditorMode('table');
+            setSection('explorer');
+          }}
+          onJumpTable={(table) => {
+            if (!editor.selectScope(editor.activeSheet, table)) return;
+            editor.requestEditorMode('table');
+            setSection('explorer');
+          }}
+        />
+      )}
 
       <MountSourceModal
         open={connectModalOpen}
@@ -431,7 +568,7 @@ function AppShell() {
         }}
       />
 
-      <ToastContainer toasts={toasts} onDismiss={dismissToast} />
+      <ToastContainer />
     </div>
   );
 }

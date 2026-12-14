@@ -43,8 +43,8 @@ import {
 } from '../api';
 import { isSchemaFile } from '../formats';
 import { invalidateInspectCache } from '../components/Sidebar';
-import { useActivity } from './ActivityContext';
-import { useToast } from './ToastContext';
+import { useActivityActions } from './ActivityContext';
+import { useToastActions } from './ToastContext';
 
 export interface SaveQueryInput {
   id?: string;
@@ -113,8 +113,8 @@ const SSE_BASE_BACKOFF_MS = 1000;
 const SSE_MAX_BACKOFF_MS = 30000;
 
 export function HubProvider({ children }: { children: ReactNode }) {
-  const { pushToast } = useToast();
-  const { pushActivityEvent, mergeActivitySnapshot } = useActivity();
+  const { pushToast } = useToastActions();
+  const { pushActivityEvent, mergeActivitySnapshot } = useActivityActions();
 
   const [workspace, setWorkspace] = useState<WorkspaceInfo | null>(null);
   const [files, setFiles] = useState<FileEntry[]>([]);
@@ -130,9 +130,12 @@ export function HubProvider({ children }: { children: ReactNode }) {
   const enabledToolsRef = useRef<string[]>([]);
   const toolToggleChainRef = useRef<Promise<void>>(Promise.resolve());
   const readOnlyRef = useRef(false);
+  const autoSyncRef = useRef(true);
+  const autoSyncInFlightRef = useRef(false);
 
   const readOnly = workspace?.read_only ?? false;
   readOnlyRef.current = readOnly;
+  autoSyncRef.current = mcpConfig?.auto_sync ?? workspace?.auto_sync ?? true;
 
   const bumpReloadNonce = useCallback(() => {
     setReloadNonce((n) => n + 1);
@@ -148,7 +151,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
         fetchRules(),
         fetchMcpConfig(),
         fetchActivity(100),
-        fetchSavedQueries().catch(() => [] as SavedQuery[]),
+        fetchSavedQueries().catch(() => null),
       ]);
       if (seq !== loadSeqRef.current) return null;
       setWorkspace(ws);
@@ -158,7 +161,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
       setMcpConfig(mcp);
       enabledToolsRef.current = mcp.enabled_tools;
       mergeActivitySnapshot(act);
-      setSavedQueries(queries);
+      if (queries !== null) setSavedQueries(queries);
       setWorkspaceError(null);
       return fl;
     } catch (e) {
@@ -272,11 +275,13 @@ export function HubProvider({ children }: { children: ReactNode }) {
   );
 
   const syncAll = useCallback(async () => {
-    loadSeqRef.current += 1;
+    const seq = ++loadSeqRef.current;
     try {
       const res = await syncAllSources();
+      if (seq !== loadSeqRef.current) return;
       setSources(res.sources);
       const [ws, fl] = await Promise.all([fetchWorkspace(), fetchFiles()]);
+      if (seq !== loadSeqRef.current) return;
       setWorkspace(ws);
       setFiles(fl);
       invalidateInspectCache();
@@ -313,7 +318,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
   const handleToggleSourcePause = useCallback(
     async (source: SourceInfo) => {
       if (readOnlyRef.current) return;
-      loadSeqRef.current += 1;
+      const seq = ++loadSeqRef.current;
       const nextStatus = source.paused ? 'active' : 'paused';
       try {
         try {
@@ -322,6 +327,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
           await toggleSourcePause(source.id, !source.paused);
         }
         const srcs = await fetchSources();
+        if (seq !== loadSeqRef.current) return;
         setSources(srcs);
         pushToast(
           nextStatus === 'paused' ? 'Source paused' : 'Source resumed',
@@ -361,25 +367,31 @@ export function HubProvider({ children }: { children: ReactNode }) {
   );
 
   const toggleAutoSync = useCallback(async () => {
-    if (readOnlyRef.current) return;
-    const current = mcpConfig?.auto_sync ?? workspace?.auto_sync ?? true;
-    loadSeqRef.current += 1;
+    if (readOnlyRef.current || autoSyncInFlightRef.current) return;
+    autoSyncInFlightRef.current = true;
+    const nextValue = !autoSyncRef.current;
+    const seq = ++loadSeqRef.current;
     try {
-      const updated = await updateMcpConfig({ auto_sync: !current });
+      const updated = await updateMcpConfig({ auto_sync: nextValue });
+      if (seq !== loadSeqRef.current) return;
       setMcpConfig(updated);
       enabledToolsRef.current = updated.enabled_tools;
+      autoSyncRef.current = updated.auto_sync;
       const [ws, srcs] = await Promise.all([fetchWorkspace(), fetchSources()]);
+      if (seq !== loadSeqRef.current) return;
       setWorkspace(ws);
       setSources(srcs);
-      pushToast(!current ? 'Auto-sync enabled' : 'Auto-sync paused');
+      pushToast(nextValue ? 'Auto-sync enabled' : 'Auto-sync paused');
     } catch (e) {
       pushToast(
         'Failed to update auto-sync',
         e instanceof Error ? e.message : String(e),
         'error',
       );
+    } finally {
+      autoSyncInFlightRef.current = false;
     }
-  }, [mcpConfig?.auto_sync, workspace?.auto_sync, pushToast]);
+  }, [pushToast]);
 
   const toggleTool = useCallback(
     (toolId: string): Promise<void> => {
@@ -422,7 +434,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
   const cycleRuleAccess = useCallback(
     async (rule: ExposureRule) => {
       if (readOnlyRef.current) return;
-      loadSeqRef.current += 1;
+      const seq = ++loadSeqRef.current;
       const nextAccess: AccessLevel =
         rule.access === 'read_write'
           ? 'read_only'
@@ -431,8 +443,10 @@ export function HubProvider({ children }: { children: ReactNode }) {
             : 'read_write';
       try {
         const res = await updateRule(rule.id, { access: nextAccess });
+        if (seq !== loadSeqRef.current) return;
         setRules(res.rules);
         const fl = await fetchFiles();
+        if (seq !== loadSeqRef.current) return;
         setFiles(fl);
       } catch (e) {
         pushToast(
@@ -454,11 +468,13 @@ export function HubProvider({ children }: { children: ReactNode }) {
       schema?: string;
     }) => {
       if (readOnlyRef.current) return;
-      loadSeqRef.current += 1;
+      const seq = ++loadSeqRef.current;
       try {
         const res = await createRule(body);
+        if (seq !== loadSeqRef.current) return;
         setRules(res.rules);
         const fl = await fetchFiles();
+        if (seq !== loadSeqRef.current) return;
         setFiles(fl);
       } catch (e) {
         pushToast(
@@ -484,11 +500,13 @@ export function HubProvider({ children }: { children: ReactNode }) {
       },
     ) => {
       if (readOnlyRef.current) return;
-      loadSeqRef.current += 1;
+      const seq = ++loadSeqRef.current;
       try {
         const res = await updateRule(id, body);
+        if (seq !== loadSeqRef.current) return;
         setRules(res.rules);
         const fl = await fetchFiles();
+        if (seq !== loadSeqRef.current) return;
         setFiles(fl);
       } catch (e) {
         pushToast(
@@ -505,11 +523,13 @@ export function HubProvider({ children }: { children: ReactNode }) {
   const removeRule = useCallback(
     async (id: string) => {
       if (readOnlyRef.current) return;
-      loadSeqRef.current += 1;
+      const seq = ++loadSeqRef.current;
       try {
         const res = await deleteRule(id);
+        if (seq !== loadSeqRef.current) return;
         setRules(res.rules);
         const fl = await fetchFiles();
+        if (seq !== loadSeqRef.current) return;
         setFiles(fl);
         pushToast('Exposure rule removed', undefined, 'info');
       } catch (e) {

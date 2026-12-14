@@ -47,7 +47,7 @@ export function IndexedFilesCatalog({
   const [fileSortDesc, setFileSortDesc] = useState(false);
 
   const maxFileSize = useMemo(
-    () => Math.max(1, ...files.map((f) => f.size || 0)),
+    () => files.reduce((m, f) => Math.max(m, f.size || 0), 1),
     [files],
   );
 
@@ -165,7 +165,7 @@ export function IndexedFilesCatalog({
       {/* File Catalog */}
       <div className="flex-1 overflow-y-auto">
         <div className="max-w-6xl px-4 md:px-8 py-5 space-y-3">
-          <div className="flex items-baseline justify-between gap-3">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
             <h1 className="font-headline text-headline-md font-semibold text-on-surface">
               Indexed Files
             </h1>
@@ -176,8 +176,24 @@ export function IndexedFilesCatalog({
           </div>
 
           {filteredFiles.length === 0 ? (
-            <div className="py-14 rounded-md border border-dashed border-outline-variant text-center text-xs text-on-surface-variant">
-              No indexed files match your current search or format filter.
+            <div className="py-14 px-4 rounded-md border border-dashed border-outline-variant text-center text-xs text-on-surface-variant space-y-2.5">
+              <div>
+                {files.length === 0
+                  ? 'No files are indexed in this workspace yet. Mount a local directory or add files to your workspace folder.'
+                  : 'No indexed files match your current search or format filter.'}
+              </div>
+              {files.length > 0 && (formatFilter !== 'all' || fileSearch.trim() !== '') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFileSearch('');
+                    onFormatFilterChange('all');
+                  }}
+                  className="btn-press inline-flex items-center px-3 py-1 rounded-sm bg-surface-container border border-outline-variant text-xs font-medium text-primary hover:bg-surface-container-high"
+                >
+                  Reset filters
+                </button>
+              )}
             </div>
           ) : (
             <div className="rounded-md border border-outline-variant bg-surface-container-low/60 divide-y divide-outline-variant/60 overflow-hidden">
@@ -204,7 +220,7 @@ export function IndexedFilesCatalog({
                     {/* File Identity + Telemetry Chips */}
                     <div className="flex items-start md:items-center gap-2.5 md:gap-3 min-w-0 flex-1">
                       <span
-                        className={`shrink-0 mt-0.5 md:mt-0 w-14 md:w-16 text-center font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded-xs border uppercase ${formatBadgeClass(
+                        className={`shrink-0 mt-0.5 md:mt-0 min-w-[4rem] text-center font-mono text-[10px] font-semibold px-1.5 py-0.5 rounded-xs border uppercase ${formatBadgeClass(
                           file.format,
                         )}`}
                       >
@@ -226,36 +242,36 @@ export function IndexedFilesCatalog({
                             )}
                             <span className="font-medium">{basename}</span>
                           </button>
-                          <span className="text-[10.5px] px-1.5 py-0.2 rounded-xs bg-surface border border-outline-variant/70 text-on-surface-variant shrink-0">
+                          <span className="text-[10.5px] px-1.5 py-[1px] rounded-xs bg-surface border border-outline-variant/70 text-on-surface-variant shrink-0">
                             {srcDisplay}
                           </span>
                         </div>
 
                         <div className="flex flex-wrap items-center gap-1.5 mt-1">
                           {file.row_count !== undefined && file.row_count > 0 && (
-                            <span className="font-mono text-[10px] px-1.5 py-0.2 rounded-xs bg-surface-container text-primary/90 tabular-nums">
+                            <span className="font-mono text-[10px] px-1.5 py-[1px] rounded-xs bg-surface-container text-primary/90 tabular-nums">
                               {file.row_count.toLocaleString()} rows
                             </span>
                           )}
                           {(file.sheets_count ?? 0) > 0 && (
-                            <span className="font-mono text-[10px] px-1.5 py-0.2 rounded-xs bg-success-container/60 text-on-success-container tabular-nums">
+                            <span className="font-mono text-[10px] px-1.5 py-[1px] rounded-xs bg-success-container/60 text-on-success-container tabular-nums">
                               {file.sheets_count}{' '}
                               {file.sheets_count === 1 ? 'sheet' : 'sheets'}
                             </span>
                           )}
                           {(file.tables_count ?? 0) > 0 && (
-                            <span className="font-mono text-[10px] px-1.5 py-0.2 rounded-xs bg-secondary-container/70 text-on-secondary-container tabular-nums">
+                            <span className="font-mono text-[10px] px-1.5 py-[1px] rounded-xs bg-secondary-container/70 text-on-secondary-container tabular-nums">
                               {file.tables_count}{' '}
                               {file.tables_count === 1 ? 'table' : 'tables'}
                             </span>
                           )}
                           {file.has_formulas && (
-                            <span className="font-mono text-[10px] px-1.5 py-0.2 rounded-xs bg-secondary-container text-secondary border border-secondary/30">
+                            <span className="font-mono text-[10px] px-1.5 py-[1px] rounded-xs bg-secondary-container text-secondary border border-secondary/30">
                               fx formulas
                             </span>
                           )}
                           {file.is_binary && (
-                            <span className="font-mono text-[10px] px-1.5 py-0.2 rounded-xs bg-surface border border-outline-variant text-on-surface-variant">
+                            <span className="font-mono text-[10px] px-1.5 py-[1px] rounded-xs bg-surface border border-outline-variant text-on-surface-variant">
                               binary
                             </span>
                           )}

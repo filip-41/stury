@@ -1,9 +1,9 @@
 import { useState } from 'react';
 import {
   Activity,
+  ArrowUpRight,
   Bookmark,
   Check,
-  ChevronsUpDown,
   Database,
   FileCode2,
   LayoutDashboard,
@@ -172,48 +172,19 @@ export function ContextualSidebar({
   };
 
   return (
-    <div className="flex flex-col justify-between h-full min-h-0 p-3 select-none">
-      {/* Top Logo + Workspace Pill */}
-      <div className="flex flex-col gap-2.5 shrink-0">
-        <div className="flex items-center justify-between gap-2 px-1">
-          <button
-            type="button"
-            onClick={() => {
-              onNavigateSection('pool');
-              onNavigatePool('dashboard', null);
-              maybeCloseMobile();
-            }}
-            className="flex items-center hover:opacity-90 transition-opacity"
-          >
-            <img
-              src="/header.png"
-              alt="stury"
-              className="h-4 w-auto object-contain shrink-0"
-            />
-          </button>
-
-          {isMobile ? (
-            <button
-              type="button"
-              aria-label="Close navigation menu"
-              onClick={onCloseMobile}
-              className="min-w-[32px] min-h-[32px] p-1.5 rounded-sm text-on-surface-variant hover:text-on-surface hover:bg-surface-container flex items-center justify-center"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          ) : (
-            <button
-              type="button"
-              title="Collapse sidebar"
-              aria-label="Collapse sidebar"
-              onClick={onCollapseDesktop}
-              className="p-1 rounded-sm text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors"
-            >
-              <PanelLeftClose className="w-3.5 h-3.5" />
-            </button>
-          )}
-        </div>
-
+    <div
+      className={`flex flex-col h-full min-h-0 select-none ${
+        isMobile ? 'pb-safe' : ''
+      }`}
+    >
+      {/* Top Logo bar aligned strictly to h-11 (44px) hairline across rail + header */}
+      <div
+        className={`shrink-0 border-b border-outline-variant px-3 flex items-center justify-between gap-2 ${
+          isMobile
+            ? 'min-h-11 pt-[max(0.5rem,env(safe-area-inset-top))] pb-2'
+            : 'h-11'
+        }`}
+      >
         <button
           type="button"
           onClick={() => {
@@ -221,7 +192,48 @@ export function ContextualSidebar({
             onNavigatePool('dashboard', null);
             maybeCloseMobile();
           }}
-          className="w-full flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-sm bg-surface-container border border-outline-variant text-on-surface hover:bg-surface-container-high transition-colors"
+          className="flex items-center hover:opacity-90 transition-opacity"
+        >
+          <img
+            src="/header.png"
+            alt="stury"
+            className="h-4 w-auto object-contain shrink-0"
+          />
+        </button>
+
+        {isMobile ? (
+          <button
+            type="button"
+            aria-label="Close navigation menu"
+            onClick={onCloseMobile}
+            className="min-w-[32px] min-h-[32px] p-1.5 rounded-sm text-on-surface-variant hover:text-on-surface hover:bg-surface-container flex items-center justify-center"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        ) : (
+          <button
+            type="button"
+            title="Collapse sidebar"
+            aria-label="Collapse sidebar"
+            onClick={onCollapseDesktop}
+            className="p-1 rounded-sm text-on-surface-variant hover:text-on-surface hover:bg-surface-container transition-colors"
+          >
+            <PanelLeftClose className="w-3.5 h-3.5" />
+          </button>
+        )}
+      </div>
+
+      {/* Workspace Pill + Mobile Section Nav */}
+      <div className="px-3 pt-2.5 flex flex-col gap-2.5 shrink-0">
+        <button
+          type="button"
+          title="Go to Workspace Dashboard"
+          onClick={() => {
+            onNavigateSection('pool');
+            onNavigatePool('dashboard', null);
+            maybeCloseMobile();
+          }}
+          className="group w-full flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-sm bg-surface-container border border-outline-variant text-on-surface hover:bg-surface-container-high hover:border-outline transition-colors"
         >
           <span className="flex items-center gap-1.5 min-w-0">
             <span className="font-mono text-xs truncate">{wsName}</span>
@@ -232,7 +244,7 @@ export function ContextualSidebar({
               />
             )}
           </span>
-          <ChevronsUpDown className="w-3.5 h-3.5 text-on-surface-variant shrink-0" />
+          <ArrowUpRight className="w-3.5 h-3.5 text-on-surface-variant/80 group-hover:text-primary shrink-0 transition-colors" />
         </button>
 
         {isMobile && (
@@ -274,8 +286,10 @@ export function ContextualSidebar({
 
       {/* Contextual Body per Category */}
       <div
-        className={`flex-1 min-h-0 flex flex-col py-3 overflow-hidden ${
-          isMobile ? 'mt-2 border-t border-outline-variant' : ''
+        className={`flex-1 min-h-0 flex flex-col px-3 py-3 ${
+          isMobile
+            ? 'mt-2 border-t border-outline-variant overflow-y-auto'
+            : 'overflow-hidden'
         }`}
       >
         {/* 1. KNOWLEDGE POOL SIDEBAR */}
@@ -414,8 +428,16 @@ export function ContextualSidebar({
 
         {/* 3. QUERY WORKBENCH SIDEBAR */}
         {section === 'query' && (
-          <div className="flex flex-col gap-3 min-h-0 flex-1 overflow-hidden">
-            <div className="flex flex-col gap-1 shrink-0 max-h-52 overflow-y-auto pr-0.5">
+          <div
+            className={`flex flex-col gap-3 ${
+              isMobile ? '' : 'min-h-0 flex-1 overflow-hidden'
+            }`}
+          >
+            <div
+              className={`flex flex-col gap-1 pr-0.5 ${
+                isMobile ? '' : 'shrink-0 max-h-52 overflow-y-auto'
+              }`}
+            >
               <div className="px-2 py-1 flex items-center justify-between">
                 <span className="font-label text-[11px] font-medium text-on-surface-variant flex items-center gap-1.5">
                   <Bookmark className="w-3 h-3 text-secondary" />
@@ -453,7 +475,10 @@ export function ContextualSidebar({
                             onChange={(e) => setRenameQueryDraft(e.target.value)}
                             onKeyDown={(e) => {
                               if (e.key === 'Enter') void commitRename(sq.id);
-                              if (e.key === 'Escape') setRenamingQueryId(null);
+                              if (e.key === 'Escape') {
+                                e.stopPropagation();
+                                setRenamingQueryId(null);
+                              }
                             }}
                             className="flex-1 min-w-0 px-1.5 py-0.5 rounded-xs bg-surface border border-primary text-xs text-on-surface focus:outline-none"
                           />
@@ -520,63 +545,81 @@ export function ContextualSidebar({
             </div>
 
             {/* Workspace Files (clicking opens Preview Drawer — NEVER overwrites query!) */}
-            <div className="flex flex-col gap-0.5 pt-3 border-t border-outline-variant min-h-0 flex-1 overflow-y-auto pr-0.5">
+            <div
+              className={`flex flex-col gap-0.5 pt-3 border-t border-outline-variant pr-0.5 ${
+                isMobile ? '' : 'min-h-0 flex-1 overflow-y-auto'
+              }`}
+            >
               <div className="px-2 py-1 flex items-center justify-between">
                 <span className="font-label text-[11px] font-medium text-on-surface-variant">
                   Workspace Files
                 </span>
                 <span className="font-mono text-[10px] text-on-surface-variant/80">
-                  click to preview
+                  {files.length > 0 ? 'click to preview' : '0'}
                 </span>
               </div>
-              {files.map((f) => {
-                const isPreviewing = queryPreviewPath === f.path;
-                const isBound = queryInputPath === f.path;
-                return (
-                  <button
-                    key={f.path}
-                    type="button"
-                    onClick={() => {
-                      onToggleQueryPreview(f.path);
-                      maybeCloseMobile();
-                    }}
-                    title={`Preview ${f.path}`}
-                    className={`w-full flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-sm text-left transition-colors ${
-                      isPreviewing
-                        ? 'bg-surface-container text-primary font-medium'
-                        : 'text-on-surface-variant hover:bg-surface-container/60 hover:text-on-surface'
-                    }`}
-                  >
-                    <span className="flex items-center gap-1.5 min-w-0">
-                      <span
-                        className="w-1.5 h-1.5 rounded-full shrink-0"
-                        style={{ backgroundColor: formatDotColor(f.format) }}
-                      />
-                      <span className="font-mono text-mono-sm truncate">
-                        {f.path}
-                      </span>
-                    </span>
-                    <span className="flex items-center gap-1 shrink-0">
-                      {isBound && (
-                        <span className="font-mono text-[9px] px-1 rounded-xs bg-secondary-container text-secondary">
-                          in
+              {files.length === 0 ? (
+                <div className="mx-1 px-2.5 py-2.5 rounded-sm border border-dashed border-outline-variant/80 text-[11px] text-on-surface-variant">
+                  No indexed files yet. Mount a folder or add files to query them.
+                </div>
+              ) : (
+                files.map((f) => {
+                  const isPreviewing = queryPreviewPath === f.path;
+                  const isBound = queryInputPath === f.path;
+                  return (
+                    <button
+                      key={f.path}
+                      type="button"
+                      onClick={() => {
+                        onToggleQueryPreview(f.path);
+                        maybeCloseMobile();
+                      }}
+                      title={`Preview ${f.path}`}
+                      className={`w-full flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-sm text-left transition-colors ${
+                        isPreviewing
+                          ? 'bg-surface-container text-primary font-medium'
+                          : 'text-on-surface-variant hover:bg-surface-container/60 hover:text-on-surface'
+                      }`}
+                    >
+                      <span className="flex items-center gap-1.5 min-w-0">
+                        <span
+                          className="w-1.5 h-1.5 rounded-full shrink-0"
+                          style={{ backgroundColor: formatDotColor(f.format) }}
+                        />
+                        <span className="font-mono text-mono-sm truncate">
+                          {f.path}
                         </span>
-                      )}
-                      <span className="font-mono text-[9.5px] uppercase text-on-surface-variant/80">
-                        {formatLabel(f.format)}
                       </span>
-                    </span>
-                  </button>
-                );
-              })}
+                      <span className="flex items-center gap-1 shrink-0">
+                        {isBound && (
+                          <span className="font-mono text-[9px] px-1 rounded-xs bg-secondary-container text-secondary">
+                            in
+                          </span>
+                        )}
+                        <span className="font-mono text-[9.5px] uppercase text-on-surface-variant/80">
+                          {formatLabel(f.format)}
+                        </span>
+                      </span>
+                    </button>
+                  );
+                })
+              )}
             </div>
           </div>
         )}
 
         {/* 4. SCHEMAS SIDEBAR */}
         {section === 'schema' && (
-          <div className="flex flex-col gap-3 min-h-0 flex-1 overflow-hidden">
-            <div className="flex flex-col gap-0.5 shrink-0 max-h-48 overflow-y-auto pr-0.5">
+          <div
+            className={`flex flex-col gap-3 ${
+              isMobile ? '' : 'min-h-0 flex-1 overflow-hidden'
+            }`}
+          >
+            <div
+              className={`flex flex-col gap-0.5 pr-0.5 ${
+                isMobile ? '' : 'shrink-0 max-h-48 overflow-y-auto'
+              }`}
+            >
               <div className="px-2 py-1 flex items-center justify-between">
                 <span className="font-label text-[11px] font-medium text-on-surface-variant">
                   Schemas
@@ -617,7 +660,11 @@ export function ContextualSidebar({
               )}
             </div>
 
-            <div className="flex flex-col gap-0.5 pt-3 border-t border-outline-variant min-h-0 flex-1 overflow-y-auto pr-0.5">
+            <div
+              className={`flex flex-col gap-0.5 pt-3 border-t border-outline-variant pr-0.5 ${
+                isMobile ? '' : 'min-h-0 flex-1 overflow-y-auto'
+              }`}
+            >
               <div className="px-2 py-1 flex items-center justify-between">
                 <span className="font-label text-[11px] font-medium text-on-surface-variant">
                   Workspace Files
@@ -626,37 +673,43 @@ export function ContextualSidebar({
                   {files.length}
                 </span>
               </div>
-              {files.map((f) => {
-                const active = f.path === editor.selectedPath;
-                return (
-                  <button
-                    key={f.path}
-                    type="button"
-                    onClick={() => {
-                      if (editor.openOrFocusTab(f.path)) maybeCloseMobile();
-                    }}
-                    title={f.path}
-                    className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-sm text-left transition-colors ${
-                      active
-                        ? 'bg-surface-container text-primary font-medium'
-                        : 'text-on-surface-variant hover:bg-surface-container/60 hover:text-on-surface'
-                    }`}
-                  >
-                    <span className="flex items-center gap-1.5 min-w-0">
-                      <span
-                        className="w-1.5 h-1.5 rounded-full shrink-0"
-                        style={{ backgroundColor: formatDotColor(f.format) }}
-                      />
-                      <span className="font-mono text-mono-sm truncate">
-                        {f.path}
+              {files.length === 0 ? (
+                <div className="mx-1 px-2.5 py-2.5 rounded-sm border border-dashed border-outline-variant/80 text-[11px] text-on-surface-variant">
+                  No indexed files yet. Mount a folder or add files to validate or infer schemas.
+                </div>
+              ) : (
+                files.map((f) => {
+                  const active = f.path === editor.selectedPath;
+                  return (
+                    <button
+                      key={f.path}
+                      type="button"
+                      onClick={() => {
+                        if (editor.openOrFocusTab(f.path)) maybeCloseMobile();
+                      }}
+                      title={f.path}
+                      className={`w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-sm text-left transition-colors ${
+                        active
+                          ? 'bg-surface-container text-primary font-medium'
+                          : 'text-on-surface-variant hover:bg-surface-container/60 hover:text-on-surface'
+                      }`}
+                    >
+                      <span className="flex items-center gap-1.5 min-w-0">
+                        <span
+                          className="w-1.5 h-1.5 rounded-full shrink-0"
+                          style={{ backgroundColor: formatDotColor(f.format) }}
+                        />
+                        <span className="font-mono text-mono-sm truncate">
+                          {f.path}
+                        </span>
                       </span>
-                    </span>
-                    <span className="font-mono text-[9.5px] uppercase text-on-surface-variant/80 shrink-0">
-                      {formatLabel(f.format)}
-                    </span>
-                  </button>
-                );
-              })}
+                      <span className="font-mono text-[9.5px] uppercase text-on-surface-variant/80 shrink-0">
+                        {formatLabel(f.format)}
+                      </span>
+                    </button>
+                  );
+                })
+              )}
             </div>
           </div>
         )}

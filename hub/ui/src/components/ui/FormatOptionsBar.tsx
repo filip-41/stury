@@ -68,13 +68,13 @@ export function FormatOptionsBar({
             maxLength={1}
             value={delimPreset === 'custom' ? customDelim : delimPreset}
             onChange={(e) => {
-              const v = e.target.value;
               setDelimPreset('custom');
-              setCustomDelim(v || '|');
+              setCustomDelim(e.target.value);
             }}
+            placeholder="|"
             title="Plain DSV delimiter"
             aria-label="Plain DSV delimiter"
-            className="w-8 text-center px-1 py-1 rounded-sm bg-surface border border-outline-variant font-mono text-[11px] text-on-surface focus:outline-none focus:border-primary"
+            className="w-8 text-center px-1 py-1 rounded-sm bg-surface border border-outline-variant font-mono text-[11px] text-on-surface placeholder:text-on-surface-variant/50 focus:outline-none focus:border-primary"
           />
         )}
         {target === 'xml' && (
@@ -187,9 +187,10 @@ export function FormatOptionsBar({
               value={delimPreset === 'custom' ? customDelim : delimPreset}
               onChange={(e) => {
                 setDelimPreset('custom');
-                setCustomDelim(e.target.value || '|');
+                setCustomDelim(e.target.value);
               }}
-              className="w-12 text-center font-mono bg-surface border border-outline-variant rounded-xs px-1.5 py-0.5 text-xs text-on-surface"
+              placeholder="|"
+              className="w-12 text-center font-mono bg-surface border border-outline-variant rounded-xs px-1.5 py-0.5 text-xs text-on-surface placeholder:text-on-surface-variant/50"
             />
           </label>
         )}

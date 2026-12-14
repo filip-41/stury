@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bookmark,
   Check,
@@ -24,6 +24,7 @@ import type {
   QueryResponse,
   SavedQuery,
   SaveFileResponse,
+  ToastItem,
 } from '../types';
 import {
   fetchFileData,
@@ -36,19 +37,20 @@ import {
   ALL_SPECS,
   FORMAT_GROUPS,
   downloadConvertResponse,
-  downloadTextFile,
   formatBadgeClass,
   formatLabel,
 } from '../formats';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { useFormatOptions } from '../hooks/useFormatOptions';
+import { usePresence } from '../hooks/usePresence';
 import { BinaryOutputCard } from './ui/BinaryOutputCard';
 import { CodeViewer } from './ui/CodeViewer';
 import { FormatOptionsBar } from './ui/FormatOptionsBar';
 import { Modal } from './ui/Modal';
+import { SegmentedControl } from './ui/SegmentedControl';
 import { SaveToWorkspaceModal } from './SaveToWorkspaceModal';
 
-const QUERY_LANGS: Array<{ id: QueryLang; label: string }> = [
+const QUERY_LANGS: ReadonlyArray<{ id: QueryLang; label: string }> = [
   { id: 'sql', label: 'SQL' },
   { id: 'jq', label: 'jq' },
   { id: 'jsonpath', label: 'JSONPath' },
@@ -56,13 +58,104 @@ const QUERY_LANGS: Array<{ id: QueryLang; label: string }> = [
   { id: 'css', label: 'CSS' },
 ];
 
+/** Memoized result table so textarea keystrokes NEVER re-render up to 500 rows. */
+const QueryResultTable = memo(function QueryResultTable({
+  columns,
+  rows,
+}: {
+  columns: string[];
+  rows: unknown[];
+}) {
+  return (
+    <div className="flex-1 overflow-auto">
+      <table className="w-full border-collapse text-xs">
+        <thead className="sticky top-0 z-10 bg-surface-container-low shadow-[inset_0_-1px_0_var(--color-outline-variant)]">
+          <tr>
+            <th className="w-10 px-3 py-2 text-right font-mono text-[10px] text-on-surface-variant border-r border-outline-variant/60">
+              #
+            </th>
+            {columns.map((c) => (
+              <th
+                key={c}
+                className="px-3.5 py-2 text-left font-semibold text-on-surface border-r border-outline-variant/60 whitespace-nowrap"
+              >
+                {c}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-outline-variant/50">
+          {rows.map((r, i) => {
+            const obj =
+              r && typeof r === 'object' ? (r as Record<string, unknown>) : {};
+            return (
+              <tr
+                key={i}
+                className="hover:bg-surface-container-low/75 transition-colors"
+              >
+                <td className="px-3 py-1.5 text-right font-mono text-[10px] text-on-surface-variant/80 border-r border-outline-variant/40 tabular-nums">
+                  {i + 1}
+                </td>
+                {columns.map((c) => {
+                  const v = obj[c];
+                  return (
+                    <td
+                      key={c}
+                      className="px-3.5 py-1.5 border-r border-outline-variant/40 font-mono text-[12px] text-on-surface max-w-sm truncate"
+                    >
+                      {v === null || v === undefined ? (
+                        <span className="text-outline italic">null</span>
+                      ) : typeof v === 'boolean' ? (
+                        <span className="text-secondary">{String(v)}</span>
+                      ) : typeof v === 'number' ? (
+                        <span className="text-primary tabular-nums">
+                          {String(v)}
+                        </span>
+                      ) : typeof v === 'object' ? (
+                        JSON.stringify(v)
+                      ) : (
+                        String(v)
+                      )}
+                    </td>
+                  );
+                })}
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+});
+
+function QueryTableSkeleton() {
+  return (
+    <div className="p-4 md:p-5 space-y-2.5">
+      <div className="flex items-center gap-3 pb-2 border-b border-outline-variant/60">
+        <div className="h-3.5 rounded-xs animate-shimmer w-16" />
+        <div className="h-3.5 rounded-xs animate-shimmer w-28" />
+        <div className="h-3.5 rounded-xs animate-shimmer w-24" />
+        <div className="h-3.5 rounded-xs animate-shimmer w-32" />
+      </div>
+      {[0, 1, 2, 3, 4, 5].map((row) => (
+        <div key={row} className="grid grid-cols-4 gap-3 py-1">
+          <div className="h-3 rounded-xs animate-shimmer w-3/4" />
+          <div className="h-3 rounded-xs animate-shimmer w-5/6" />
+          <div className="h-3 rounded-xs animate-shimmer w-2/3" />
+          <div className="h-3 rounded-xs animate-shimmer w-4/5" />
+        </div>
+      ))}
+    </div>
+  );
+}
+
 interface QueryViewProps {
   lang: QueryLang;
   onLangChange: (lang: QueryLang) => void;
   expr: string;
   onExprChange: (next: string) => void;
   runNonce: number;
-  onConsumeRunNonce?: () => void;
+  reloadNonce?: number;
   activeFile: FileEntry | null;
   onSelectInputFile: (path: string | null) => void;
   previewFile: FileEntry | null;
@@ -78,7 +171,7 @@ interface QueryViewProps {
     description?: string;
   }) => Promise<void>;
   onFileSaved: (res: SaveFileResponse, openInTab: boolean) => void;
-  onNotify: (title: string, detail?: string) => void;
+  onNotify: (title: string, detail?: string, kind?: ToastItem['kind']) => void;
 }
 
 export function QueryView({
@@ -87,7 +180,7 @@ export function QueryView({
   expr,
   onExprChange,
   runNonce,
-  onConsumeRunNonce,
+  reloadNonce = 0,
   activeFile,
   onSelectInputFile,
   previewFile,
@@ -125,16 +218,19 @@ export function QueryView({
   const [saveQueryDesc, setSaveQueryDesc] = useState('');
   const [savingQuery, setSavingQuery] = useState(false);
 
-  // Side File Preview drawer state
+  // Side File Preview drawer state + enter/exit presence
   const [previewTab, setPreviewTab] = useState<'native' | 'table'>('native');
   const [previewRaw, setPreviewRaw] = useState<FileRawResponse | null>(null);
   const [previewData, setPreviewData] = useState<FileDataResponse | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
+  const lastPreviewFileRef = useRef<FileEntry | null>(previewFile);
+  if (previewFile) lastPreviewFileRef.current = previewFile;
+  const previewPresence = usePresence(Boolean(previewFile), 160);
+  const shownPreviewFile = previewFile ?? lastPreviewFileRef.current;
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const queryAbortRef = useRef<AbortController | null>(null);
   const lazyFormatAbortRef = useRef<AbortController | null>(null);
-  // Initialize to 0 so Pool -> Query cross-section mount fires immediately!
   const lastHandledNonceRef = useRef(0);
 
   const inputPath = activeFile?.path;
@@ -156,7 +252,6 @@ export function QueryView({
       setRunning(true);
       setError(null);
       try {
-        // Query Workbench uses its own independent queryInputPath (never Explorer's sheet/table!)
         const res = await runQuery(
           {
             lang: useLang,
@@ -175,19 +270,32 @@ export function QueryView({
         if (ctrl.signal.aborted) return;
         setError(e instanceof Error ? e.message : String(e));
       } finally {
-        if (!ctrl.signal.aborted) setRunning(false);
+        if (queryAbortRef.current === ctrl) {
+          setRunning(false);
+        }
       }
     },
     [lang, expr, inputPath],
   );
 
-  // Run automatically when triggered explicitly via runNonce (e.g. Pool -> Query File)
+  // StrictMode-safe monotonic runNonce execution (e.g. Pool -> Query File)
   useEffect(() => {
     if (runNonce === 0 || runNonce === lastHandledNonceRef.current) return;
+    const prevNonce = lastHandledNonceRef.current;
     lastHandledNonceRef.current = runNonce;
-    onConsumeRunNonce?.();
-    void execute(lang, expr);
-  }, [runNonce, execute, lang, expr, onConsumeRunNonce]);
+    let settled = false;
+    void execute(lang, expr).finally(() => {
+      settled = true;
+    });
+    return () => {
+      if (!settled) {
+        queryAbortRef.current?.abort();
+        queryAbortRef.current = null;
+        lastHandledNonceRef.current = prevNonce;
+        setRunning(false);
+      }
+    };
+  }, [runNonce, execute, lang, expr]);
 
   // Live query preview (350ms debounce, cancels in-flight requests)
   useEffect(() => {
@@ -245,12 +353,14 @@ export function QueryView({
   }, [outputMode, formatPayload]);
 
   // Lazily ensure formatted output for Copy / Download / Save to Workspace when in Table mode
-  const ensureFormatted = useCallback(async (): Promise<ConvertResponse | null> => {
-    if (!result || !formatPayload) return null;
+  const ensureFormatted = useCallback(async (): Promise<{
+    res: ConvertResponse | null;
+    error?: string;
+  }> => {
+    if (!result || !formatPayload) return { res: null, error: 'No query result' };
     if (formattedRes && formattedRes.to === fmtOpts.target) {
-      return formattedRes;
+      return { res: formattedRes };
     }
-    // Fast-path plain pretty JSON without network roundtrip when using default JSON
     if (
       fmtOpts.target === 'json' &&
       !fmtOpts.sharedWriteFields.compact &&
@@ -269,7 +379,7 @@ export function QueryView({
         dropped_facts: [],
       };
       setFormattedRes(synthetic);
-      return synthetic;
+      return { res: synthetic };
     }
     lazyFormatAbortRef.current?.abort();
     const ctrl = new AbortController();
@@ -278,16 +388,17 @@ export function QueryView({
     setFormatError(null);
     try {
       const res = await formatValue(formatPayload, ctrl.signal);
-      if (ctrl.signal.aborted) return null;
+      if (ctrl.signal.aborted) return { res: null };
       setFormattedRes(res);
-      return res;
+      return { res };
     } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
       if (!ctrl.signal.aborted) {
-        setFormatError(e instanceof Error ? e.message : String(e));
+        setFormatError(msg);
       }
-      return null;
+      return { res: null, error: msg };
     } finally {
-      if (!ctrl.signal.aborted) setFormatting(false);
+      if (lazyFormatAbortRef.current === ctrl) setFormatting(false);
     }
   }, [
     result,
@@ -297,7 +408,7 @@ export function QueryView({
     fmtOpts.sharedWriteFields,
   ]);
 
-  // Load preview file contents keyed on previewPath (not object reference!)
+  // Load preview file contents keyed on previewPath & reloadNonce
   useEffect(() => {
     if (!previewPath) {
       setPreviewRaw(null);
@@ -325,20 +436,21 @@ export function QueryView({
         if (!ctrl.signal.aborted) setPreviewLoading(false);
       });
     return () => ctrl.abort();
-  }, [previewPath, previewIsBinaryTabular]);
+  }, [previewPath, previewIsBinaryTabular, reloadNonce]);
 
+  // Keep side effects out of React state updaters
   const toggleLivePreview = () => {
-    setLivePreview((prev) => {
-      if (prev) {
-        queryAbortRef.current?.abort();
-        setRunning(false);
-      }
-      return !prev;
-    });
+    const next = !livePreview;
+    setLivePreview(next);
+    if (!next) {
+      queryAbortRef.current?.abort();
+      queryAbortRef.current = null;
+      setRunning(false);
+    }
   };
 
   const insertPathAtCursor = (path: string) => {
-    const token = `'${path}'`;
+    const token = `'${path.replace(/'/g, "''")}'`;
     const ta = textareaRef.current;
     if (ta) {
       const start = ta.selectionStart ?? expr.length;
@@ -361,11 +473,21 @@ export function QueryView({
 
   const handleCopyResult = async () => {
     if (!result) return;
-    const formatted =
-      outputMode === 'format' ? formattedRes : await ensureFormatted();
-    if (formatted?.is_binary) return;
-    const text = formatted?.content ?? JSON.stringify(result.rows, null, 2);
-    const ok = await copy(text);
+    let formatted = outputMode === 'format' ? formattedRes : null;
+    if (!formatted) {
+      const ensured = await ensureFormatted();
+      if (!ensured.res) {
+        onNotify(
+          'Copy failed',
+          ensured.error ?? `Could not format output as ${fmtOpts.target.toUpperCase()}`,
+          'error',
+        );
+        return;
+      }
+      formatted = ensured.res;
+    }
+    if (formatted.is_binary) return;
+    const ok = await copy(formatted.content ?? '');
     if (ok) {
       onNotify(
         'Copied query output',
@@ -376,23 +498,33 @@ export function QueryView({
 
   const handleDownloadResult = async () => {
     if (!result) return;
-    const formatted = await ensureFormatted();
+    const ensured = await ensureFormatted();
+    if (!ensured.res) {
+      onNotify(
+        'Download failed',
+        ensured.error ?? `Could not format output as ${fmtOpts.target.toUpperCase()}`,
+        'error',
+      );
+      return;
+    }
     const meta = ALL_SPECS.find((s) => s.id === fmtOpts.target);
     const ext = meta?.ext ?? fmtOpts.target.split(':')[0];
     const filename = `query-result.${ext}`;
-    if (formatted) {
-      downloadConvertResponse(formatted, filename);
-    } else {
-      downloadTextFile(JSON.stringify(result.rows, null, 2), 'query-result.json');
-    }
+    downloadConvertResponse(ensured.res, filename);
   };
 
   const handleOpenExportModal = async () => {
     if (readOnly || !result) return;
-    const formatted = await ensureFormatted();
-    if (formatted) {
-      setExportModalOpen(true);
+    const ensured = await ensureFormatted();
+    if (!ensured.res) {
+      onNotify(
+        'Export failed',
+        ensured.error ?? `Could not format output as ${fmtOpts.target.toUpperCase()}`,
+        'error',
+      );
+      return;
     }
+    setExportModalOpen(true);
   };
 
   const openSaveQueryModal = () => {
@@ -432,41 +564,51 @@ export function QueryView({
     return previewRaw.content.split('\n').slice(0, 200).join('\n');
   }, [previewRaw?.content]);
 
+  const outputModeOptions = useMemo(
+    () => [
+      {
+        id: 'table' as const,
+        label: 'Table',
+        icon: <TableIcon className="w-3 h-3" />,
+        disabled: !result || result.columns.length === 0,
+      },
+      {
+        id: 'format' as const,
+        label: 'Format',
+        icon: <Code2 className="w-3 h-3" />,
+      },
+    ],
+    [result],
+  );
+
+  const previewTabOptions = useMemo(
+    () => [
+      { id: 'native' as const, label: 'Native' },
+      {
+        id: 'table' as const,
+        label: 'Table',
+        disabled: previewData?.kind !== 'table',
+      },
+    ],
+    [previewData?.kind],
+  );
+
   return (
     <div className="flex h-full bg-surface overflow-hidden relative">
       {/* Main Query Canvas */}
       <div className="flex-1 min-w-0 flex flex-col h-full overflow-hidden">
         {/* Query Toolbar */}
         <div className="px-3 md:px-5 py-2.5 border-b border-outline-variant bg-surface-container-low/70 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
-          <div className="flex flex-wrap items-center gap-2">
-            <div
-              role="tablist"
-              aria-label="Query language"
-              className="inline-flex items-center rounded-sm border border-outline-variant bg-surface p-0.5 overflow-x-auto no-scrollbar max-w-full"
-            >
-              {QUERY_LANGS.map((item) => {
-                const active = lang === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    onClick={() => onLangChange(item.id)}
-                    className={`px-2.5 py-1 rounded-xs text-xs font-medium whitespace-nowrap transition-colors ${
-                      active
-                        ? 'bg-surface-container-high text-primary font-semibold'
-                        : 'text-on-surface-variant hover:text-on-surface'
-                    }`}
-                  >
-                    {item.label}
-                  </button>
-                );
-              })}
-            </div>
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <SegmentedControl
+              ariaLabel="Query language"
+              options={QUERY_LANGS}
+              value={lang}
+              onChange={onLangChange}
+            />
 
             {activeFile && (
-              <span className="inline-flex items-center gap-1.5 px-2 py-1 rounded-sm bg-surface border border-outline-variant text-[11px] font-mono text-on-surface">
+              <span className="inline-flex items-center gap-1.5 px-2 py-1 rounded-sm bg-surface border border-outline-variant text-[11px] font-mono text-on-surface max-w-full">
                 <FolderInput className="w-3 h-3 text-primary shrink-0" />
                 <span className="truncate max-w-[180px]">{activeFile.path}</span>
                 <button
@@ -474,7 +616,7 @@ export function QueryView({
                   title="Unbind input file"
                   aria-label="Unbind input file"
                   onClick={() => onSelectInputFile(null)}
-                  className="text-on-surface-variant hover:text-error"
+                  className="text-on-surface-variant hover:text-error shrink-0"
                 >
                   <X className="w-3 h-3" />
                 </button>
@@ -571,14 +713,17 @@ export function QueryView({
             }
             className="w-full rounded-sm border border-outline-variant bg-surface p-3 font-mono text-mono-md text-on-surface placeholder:text-on-surface-variant/60 focus:outline-none focus:border-primary resize-y"
           />
-          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-on-surface-variant">
-            <span>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-on-surface-variant min-w-0">
+            <span
+              className="truncate max-w-full"
+              title={activeFile ? `Primary input: ${activeFile.path}` : undefined}
+            >
               {activeFile
                 ? `Primary input: ${activeFile.path}`
                 : "Workspace scope — reference any file in SQL via FROM 'path'"}
             </span>
             {livePreview && (
-              <span className="inline-flex items-center gap-1.5 text-primary">
+              <span className="inline-flex items-center gap-1.5 text-primary shrink-0">
                 <span className="w-1.5 h-1.5 rounded-full bg-primary animate-pulse" />
                 Live auto-run active (350ms debounce)
               </span>
@@ -593,6 +738,8 @@ export function QueryView({
               {error}
             </div>
           )}
+
+          {running && !result && <QueryTableSkeleton />}
 
           {result && (
             <>
@@ -611,33 +758,13 @@ export function QueryView({
                     {result.elapsed_ms.toFixed(1)} ms
                   </span>
 
-                  <div className="inline-flex rounded-sm border border-outline-variant bg-surface p-0.5">
-                    <button
-                      type="button"
-                      disabled={result.columns.length === 0}
-                      onClick={() => setOutputMode('table')}
-                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-xs text-[11px] font-medium disabled:opacity-40 transition-colors ${
-                        outputMode === 'table'
-                          ? 'bg-surface-container-high text-primary'
-                          : 'text-on-surface-variant hover:text-on-surface'
-                      }`}
-                    >
-                      <TableIcon className="w-3 h-3" />
-                      <span>Table</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setOutputMode('format')}
-                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-xs text-[11px] font-medium transition-colors ${
-                        outputMode === 'format'
-                          ? 'bg-surface-container-high text-primary'
-                          : 'text-on-surface-variant hover:text-on-surface'
-                      }`}
-                    >
-                      <Code2 className="w-3 h-3" />
-                      <span>Format</span>
-                    </button>
-                  </div>
+                  <SegmentedControl
+                    ariaLabel="Result output view"
+                    size="xs"
+                    options={outputModeOptions}
+                    value={outputMode}
+                    onChange={setOutputMode}
+                  />
 
                   {/* Full Stury Format Dropdown + shared inline options */}
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -677,7 +804,7 @@ export function QueryView({
                       className="btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-sm bg-surface-container border border-outline-variant text-xs font-medium text-on-surface hover:text-primary disabled:opacity-40"
                     >
                       {copiedOutput ? (
-                        <Check className="w-3.5 h-3.5 text-success" />
+                        <Check className="animate-check-pop w-3.5 h-3.5 text-success" />
                       ) : (
                         <Copy className="w-3.5 h-3.5" />
                       )}
@@ -722,73 +849,17 @@ export function QueryView({
                 </div>
               </div>
 
-              {/* Output Body */}
-              <div className="flex-1 min-h-0 overflow-hidden flex flex-col bg-surface">
+              {/* Output Body (gently dims on re-run without layout jump) */}
+              <div
+                className={`flex-1 min-h-0 overflow-hidden flex flex-col bg-surface transition-opacity duration-150 ${
+                  running ? 'opacity-60' : 'opacity-100'
+                }`}
+              >
                 {outputMode === 'table' && result.columns.length > 0 ? (
-                  <div className="flex-1 overflow-auto">
-                    <table className="w-full border-collapse text-xs">
-                      <thead className="sticky top-0 bg-surface-container-low border-b border-outline-variant">
-                        <tr>
-                          <th className="w-10 px-3 py-2 text-right font-mono text-[10px] text-on-surface-variant border-r border-outline-variant/60">
-                            #
-                          </th>
-                          {result.columns.map((c) => (
-                            <th
-                              key={c}
-                              className="px-3.5 py-2 text-left font-semibold text-on-surface border-r border-outline-variant/60 whitespace-nowrap"
-                            >
-                              {c}
-                            </th>
-                          ))}
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-outline-variant/50">
-                        {result.rows.map((r, i) => {
-                          const obj =
-                            r && typeof r === 'object'
-                              ? (r as Record<string, unknown>)
-                              : {};
-                          return (
-                            <tr
-                              key={i}
-                              className="hover:bg-surface-container-low/75 transition-colors"
-                            >
-                              <td className="px-3 py-1.5 text-right font-mono text-[10px] text-on-surface-variant/80 border-r border-outline-variant/40 tabular-nums">
-                                {i + 1}
-                              </td>
-                              {result.columns.map((c) => {
-                                const v = obj[c];
-                                return (
-                                  <td
-                                    key={c}
-                                    className="px-3.5 py-1.5 border-r border-outline-variant/40 font-mono text-[12px] text-on-surface max-w-sm truncate"
-                                  >
-                                    {v === null || v === undefined ? (
-                                      <span className="text-outline italic">
-                                        null
-                                      </span>
-                                    ) : typeof v === 'boolean' ? (
-                                      <span className="text-secondary">
-                                        {String(v)}
-                                      </span>
-                                    ) : typeof v === 'number' ? (
-                                      <span className="text-primary tabular-nums">
-                                        {String(v)}
-                                      </span>
-                                    ) : typeof v === 'object' ? (
-                                      JSON.stringify(v)
-                                    ) : (
-                                      String(v)
-                                    )}
-                                  </td>
-                                );
-                              })}
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
+                  <QueryResultTable
+                    columns={result.columns}
+                    rows={result.rows}
+                  />
                 ) : formatting ? (
                   <div className="p-5 space-y-2 max-w-xl">
                     <div className="h-3.5 rounded-xs animate-shimmer w-1/3" />
@@ -831,7 +902,7 @@ export function QueryView({
             </>
           )}
 
-          {!result && !error && (
+          {!result && !error && !running && (
             <div className="flex-1 flex flex-col items-center justify-center text-center p-6 text-xs text-on-surface-variant gap-2">
               <p>
                 Write a{' '}
@@ -851,26 +922,38 @@ export function QueryView({
       </div>
 
       {/* Mobile Scrim Backdrop for File Preview Drawer */}
-      {previewFile && (
+      {previewPresence.mounted && shownPreviewFile && (
         <div
           aria-hidden="true"
-          onClick={onClosePreviewFile}
-          className="lg:hidden absolute inset-0 z-10 bg-surface/65 backdrop-blur-[1px]"
+          onClick={() => {
+            if (!previewPresence.exiting) onClosePreviewFile();
+          }}
+          className={`${
+            previewPresence.exiting
+              ? 'animate-backdrop-out pointer-events-none'
+              : 'animate-backdrop-in'
+          } lg:hidden absolute inset-0 z-10 bg-surface/65 backdrop-blur-[1px]`}
         />
       )}
 
-      {/* File Preview Slide-Over Drawer (NEVER overwrites query!) */}
-      {previewFile && (
-        <aside className="animate-drawer-right-in absolute inset-y-0 right-0 lg:static z-20 w-full max-w-[400px] lg:w-[380px] shrink-0 bg-surface-container-low border-l border-outline-variant flex flex-col shadow-2xl lg:shadow-none">
+      {/* File Preview Slide-Over Drawer with Enter + Exit Presence */}
+      {previewPresence.mounted && shownPreviewFile && (
+        <aside
+          className={`${
+            previewPresence.exiting
+              ? 'animate-drawer-right-out pointer-events-none'
+              : 'animate-drawer-right-in'
+          } absolute inset-y-0 right-0 lg:static z-20 w-full max-w-[400px] lg:w-[380px] shrink-0 bg-surface-container-low border-l border-outline-variant flex flex-col shadow-2xl lg:shadow-none`}
+        >
           <header className="px-3.5 py-2.5 border-b border-outline-variant flex items-center justify-between gap-2 shrink-0">
             <div className="min-w-0 flex items-center gap-2">
               <FileCode2 className="w-3.5 h-3.5 text-primary shrink-0" />
               <div className="min-w-0">
                 <div className="font-mono text-xs font-semibold text-on-surface truncate">
-                  {previewFile.path.split('/').pop()}
+                  {shownPreviewFile.path.split('/').pop()}
                 </div>
                 <div className="font-mono text-[10px] text-on-surface-variant truncate">
-                  {previewFile.path}
+                  {shownPreviewFile.path}
                 </div>
               </div>
             </div>
@@ -889,7 +972,7 @@ export function QueryView({
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
-                onClick={() => insertPathAtCursor(previewFile.path)}
+                onClick={() => insertPathAtCursor(shownPreviewFile.path)}
                 className="btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-sm bg-primary text-on-primary text-[11px] font-semibold hover:opacity-90"
               >
                 <Plus className="w-3 h-3" />
@@ -898,18 +981,18 @@ export function QueryView({
               <button
                 type="button"
                 onClick={() => {
-                  onSelectInputFile(previewFile.path);
-                  onNotify('Bound primary input', previewFile.path);
+                  onSelectInputFile(shownPreviewFile.path);
+                  onNotify('Bound primary input', shownPreviewFile.path);
                 }}
                 className={`btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-sm border text-[11px] font-medium ${
-                  activeFile?.path === previewFile.path
+                  activeFile?.path === shownPreviewFile.path
                     ? 'bg-secondary-container border-secondary/45 text-on-secondary-container'
                     : 'bg-surface-container border-outline-variant text-on-surface hover:border-primary/50'
                 }`}
               >
                 <FolderInput className="w-3 h-3" />
                 <span>
-                  {activeFile?.path === previewFile.path
+                  {activeFile?.path === shownPreviewFile.path
                     ? 'Primary Input'
                     : 'Set as Input'}
                 </span>
@@ -918,42 +1001,24 @@ export function QueryView({
 
             <span
               className={`font-mono text-[10px] px-1.5 py-0.5 rounded-xs border uppercase ${formatBadgeClass(
-                previewFile.format,
+                shownPreviewFile.format,
               )}`}
             >
-              {formatLabel(previewFile.format)}
+              {formatLabel(shownPreviewFile.format)}
             </span>
           </div>
 
           {/* Native / Table Toggle */}
           <div className="px-3.5 py-1.5 border-b border-outline-variant/70 flex items-center justify-between text-[11px] shrink-0">
-            <div className="inline-flex rounded-sm border border-outline-variant bg-surface p-0.5">
-              <button
-                type="button"
-                onClick={() => setPreviewTab('native')}
-                className={`px-2 py-0.5 rounded-xs font-medium ${
-                  previewTab === 'native'
-                    ? 'bg-surface-container-high text-primary'
-                    : 'text-on-surface-variant'
-                }`}
-              >
-                Native
-              </button>
-              <button
-                type="button"
-                disabled={previewData?.kind !== 'table'}
-                onClick={() => setPreviewTab('table')}
-                className={`px-2 py-0.5 rounded-xs font-medium disabled:opacity-40 ${
-                  previewTab === 'table'
-                    ? 'bg-surface-container-high text-primary'
-                    : 'text-on-surface-variant'
-                }`}
-              >
-                Table
-              </button>
-            </div>
+            <SegmentedControl
+              ariaLabel="File preview mode"
+              size="xs"
+              options={previewTabOptions}
+              value={previewTab}
+              onChange={setPreviewTab}
+            />
             <span className="font-mono text-on-surface-variant tabular-nums">
-              {formatBytes(previewFile.size)}
+              {formatBytes(shownPreviewFile.size)}
             </span>
           </div>
 
@@ -968,7 +1033,7 @@ export function QueryView({
             ) : previewTab === 'table' && previewData?.page ? (
               <div className="flex-1 overflow-auto">
                 <table className="w-full border-collapse text-[11px] font-mono">
-                  <thead className="sticky top-0 bg-surface-container-low border-b border-outline-variant">
+                  <thead className="sticky top-0 z-10 bg-surface-container-low shadow-[inset_0_-1px_0_var(--color-outline-variant)]">
                     <tr>
                       {previewData.page.headers.map((h) => (
                         <th
@@ -1136,23 +1201,24 @@ export function QueryView({
         </footer>
       </Modal>
 
-      {/* Portaled Save Query Output to Workspace Modal */}
-      <SaveToWorkspaceModal
-        open={exportModalOpen}
-        title={`Export Query Result (${fmtOpts.target.toUpperCase()})`}
-        suggestedPath={`query-result.${exportExt}`}
-        content={
-          formattedRes?.is_binary
-            ? (formattedRes.base64 ?? '')
-            : (formattedRes?.content ??
-              JSON.stringify(result?.rows ?? [], null, 2))
-        }
-        isBase64={Boolean(formattedRes?.is_binary)}
-        byteLen={formattedRes?.byte_len}
-        readOnly={readOnly}
-        onClose={() => setExportModalOpen(false)}
-        onSaved={(res, openInTab) => onFileSaved(res, openInTab)}
-      />
+      {/* Conditionally mounted Save Query Output Modal (never stringifies rows while typing!) */}
+      {exportModalOpen && formattedRes && (
+        <SaveToWorkspaceModal
+          open={exportModalOpen}
+          title={`Export Query Result (${fmtOpts.target.toUpperCase()})`}
+          suggestedPath={`query-result.${exportExt}`}
+          content={
+            formattedRes.is_binary
+              ? (formattedRes.base64 ?? '')
+              : (formattedRes.content ?? '')
+          }
+          isBase64={Boolean(formattedRes.is_binary)}
+          byteLen={formattedRes.byte_len}
+          readOnly={readOnly}
+          onClose={() => setExportModalOpen(false)}
+          onSaved={(res, openInTab) => onFileSaved(res, openInTab)}
+        />
+      )}
     </div>
   );
 }

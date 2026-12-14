@@ -30,22 +30,56 @@ export function DiffTab({ schemaFiles }: DiffTabProps) {
   useEffect(() => {
     if (!baseSchemaPath) return;
     const ctrl = new AbortController();
+    setDiffError(null);
     fetchFileRaw(baseSchemaPath, ctrl.signal)
       .then((res) => {
-        if (!ctrl.signal.aborted && res.content) setBaseSchemaText(res.content);
+        if (ctrl.signal.aborted) return;
+        if (res.is_binary || !res.content) {
+          setBaseSchemaText('');
+          setDiffError(
+            `Base schema "${baseSchemaPath}" is empty or binary and cannot be compared as JSON Schema.`,
+          );
+          return;
+        }
+        setBaseSchemaText(res.content);
       })
-      .catch(() => {});
+      .catch((e) => {
+        if (ctrl.signal.aborted) return;
+        setBaseSchemaText('');
+        setDiffError(
+          `Failed to load base schema "${baseSchemaPath}": ${
+            e instanceof Error ? e.message : String(e)
+          }`,
+        );
+      });
     return () => ctrl.abort();
   }, [baseSchemaPath]);
 
   useEffect(() => {
     if (!candSchemaPath) return;
     const ctrl = new AbortController();
+    setDiffError(null);
     fetchFileRaw(candSchemaPath, ctrl.signal)
       .then((res) => {
-        if (!ctrl.signal.aborted && res.content) setCandSchemaText(res.content);
+        if (ctrl.signal.aborted) return;
+        if (res.is_binary || !res.content) {
+          setCandSchemaText('');
+          setDiffError(
+            `Candidate schema "${candSchemaPath}" is empty or binary and cannot be compared as JSON Schema.`,
+          );
+          return;
+        }
+        setCandSchemaText(res.content);
       })
-      .catch(() => {});
+      .catch((e) => {
+        if (ctrl.signal.aborted) return;
+        setCandSchemaText('');
+        setDiffError(
+          `Failed to load candidate schema "${candSchemaPath}": ${
+            e instanceof Error ? e.message : String(e)
+          }`,
+        );
+      });
     return () => ctrl.abort();
   }, [candSchemaPath]);
 

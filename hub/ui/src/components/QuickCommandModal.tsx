@@ -94,6 +94,7 @@ export function QuickCommandModal({
     results: SearchResultItem[];
   }>({ query: '', results: [] });
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const itemRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
 
   useEffect(() => {
     if (!open) return;
@@ -258,7 +259,10 @@ export function QuickCommandModal({
     const seen = new Set<string>();
 
     for (const hit of remoteResults) {
-      const key = `${hit.kind}:${hit.path}:${hit.name}`;
+      const key =
+        hit.kind === 'file'
+          ? `file:${hit.path}`
+          : `${hit.kind}:${hit.path}:${hit.sheet ?? ''}:${hit.table ?? ''}:${hit.name}`;
       if (seen.has(key)) continue;
       seen.add(key);
 
@@ -316,7 +320,7 @@ export function QuickCommandModal({
     }
 
     for (const f of files) {
-      const key = `file:${f.path}:${f.path}`;
+      const key = `file:${f.path}`;
       if (seen.has(key)) continue;
       if (
         f.path.toLowerCase().includes(q) ||
@@ -386,6 +390,11 @@ export function QuickCommandModal({
       items.length === 0 ? 0 : Math.min(idx, items.length - 1),
     );
   }, [items.length]);
+
+  useEffect(() => {
+    const el = itemRefs.current.get(selectedIdx);
+    el?.scrollIntoView({ block: 'nearest' });
+  }, [selectedIdx]);
 
   const renderIcon = (kind: CommandAction['icon']) => {
     switch (kind) {
@@ -469,7 +478,7 @@ export function QuickCommandModal({
         </button>
       </div>
 
-      <div className="max-h-80 overflow-y-auto py-1 divide-y divide-outline-variant/40">
+      <div className="max-h-80 overflow-y-auto py-1">
         {items.length === 0 ? (
           <div className="px-4 py-8 text-center text-xs text-on-surface-variant">
             No matching files, symbols, or commands
@@ -477,36 +486,52 @@ export function QuickCommandModal({
         ) : (
           items.map((item, idx) => {
             const active = idx === selectedIdx;
+            const prevGroup = idx > 0 ? items[idx - 1].group : null;
+            const showGroupHeader = item.group !== prevGroup;
             return (
-              <button
-                key={item.id}
-                type="button"
-                onMouseEnter={() => setSelectedIdx(idx)}
-                onClick={() => runSelected(item)}
-                className={`w-full px-3.5 py-2 flex items-center justify-between gap-3 text-left transition-colors ${
-                  active
-                    ? 'bg-surface-container-high text-on-surface'
-                    : 'text-on-surface-variant hover:bg-surface-container-high/50'
-                }`}
-              >
-                <span className="flex items-center gap-2.5 min-w-0">
-                  {renderIcon(item.icon)}
-                  <span
-                    className={`truncate ${
-                      item.group === 'Files' || item.group === 'Symbols'
-                        ? 'font-mono text-xs text-on-surface'
-                        : 'font-body text-xs text-on-surface'
+              <div key={item.id}>
+                {showGroupHeader && (
+                  <div
+                    className={`px-3.5 py-1 text-[10px] font-medium uppercase tracking-wider text-on-surface-variant/75 bg-surface-container-low/50 ${
+                      idx > 0 ? 'mt-1 border-t border-outline-variant/50' : ''
                     }`}
                   >
-                    {item.label}
-                  </span>
-                </span>
-                {item.meta && (
-                  <span className="font-mono text-[11px] text-on-surface-variant shrink-0">
-                    {item.meta}
-                  </span>
+                    {item.group}
+                  </div>
                 )}
-              </button>
+                <button
+                  ref={(node) => {
+                    if (node) itemRefs.current.set(idx, node);
+                    else itemRefs.current.delete(idx);
+                  }}
+                  type="button"
+                  onMouseEnter={() => setSelectedIdx(idx)}
+                  onClick={() => runSelected(item)}
+                  className={`w-full px-3.5 py-2 flex items-center justify-between gap-3 text-left transition-colors ${
+                    active
+                      ? 'bg-surface-container-high text-on-surface'
+                      : 'text-on-surface-variant hover:bg-surface-container-high/50'
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    {renderIcon(item.icon)}
+                    <span
+                      className={`truncate ${
+                        item.group === 'Files' || item.group === 'Symbols'
+                          ? 'font-mono text-xs text-on-surface'
+                          : 'font-body text-xs text-on-surface'
+                      }`}
+                    >
+                      {item.label}
+                    </span>
+                  </span>
+                  {item.meta && (
+                    <span className="font-mono text-[11px] text-on-surface-variant shrink-0">
+                      {item.meta}
+                    </span>
+                  )}
+                </button>
+              </div>
             );
           })
         )}

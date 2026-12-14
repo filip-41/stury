@@ -33,10 +33,12 @@ import {
 } from '../formats';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { useFormatOptions } from '../hooks/useFormatOptions';
+import { usePresence } from '../hooks/usePresence';
 import type { EditorViewMode } from '../state/EditorContext';
 import { BinaryOutputCard, type BinaryOutputMetric } from './ui/BinaryOutputCard';
 import { CodeViewer } from './ui/CodeViewer';
 import { FormatOptionsBar } from './ui/FormatOptionsBar';
+import { SegmentedControl } from './ui/SegmentedControl';
 import { DataView } from './DataView';
 import { ConvertView } from './ConvertView';
 
@@ -72,6 +74,7 @@ interface FileEditorViewProps {
   onStageJq: (expr: string) => void;
   onDiscardEdits: () => void;
   onOpenDiffPreview: () => void;
+  onEditDrawerOpenChange?: (open: boolean) => void;
   onFileSaved: (res: SaveFileResponse, openInTab: boolean) => void;
   onNotify: (title: string, detail?: string) => void;
 }
@@ -106,6 +109,7 @@ export function FileEditorView({
   onStageJq,
   onDiscardEdits,
   onOpenDiffPreview,
+  onEditDrawerOpenChange,
   onFileSaved,
   onNotify,
 }: FileEditorViewProps) {
@@ -140,40 +144,66 @@ export function FileEditorView({
   const previewOptsRef = useRef<HTMLDivElement | null>(null);
   const activePath = activeFile?.path ?? null;
   const activeFormat = activeFile?.format;
+  const activeFormatRef = useRef(activeFormat);
+  activeFormatRef.current = activeFormat;
+
+  const canEdit =
+    !readOnly &&
+    Boolean(activeFile) &&
+    Boolean(fileData) &&
+    activeFile?.format !== 'plain' &&
+    activeFile?.editable !== false;
+
+  const editDrawerVisible = editDrawerOpen && canEdit && viewMode !== 'convert';
+  const editDrawerPresence = usePresence(editDrawerVisible, 160);
+
+  useEffect(() => {
+    onEditDrawerOpenChange?.(editDrawerVisible);
+    return () => onEditDrawerOpenChange?.(false);
+  }, [editDrawerVisible, onEditDrawerOpenChange]);
 
   useEffect(() => {
     setJqDraft(stagedJq);
   }, [stagedJq]);
 
-  // Reset to Native mode when switching active tab; clear stale raw/preview content immediately
-  useEffect(() => {
-    setViewMode('native');
-    setPreviewOptsOpen(false);
-    setRawData(null);
-    setPreviewRes(null);
-    if (activeFormat) {
-      const base = activeFormat.split(':')[0].toLowerCase();
-      previewOpts.setTarget(base === 'yaml' ? 'json' : 'yaml');
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeTabPath, activeFormat]);
-
-  // Initialize ref to 0 so cross-section mounts (e.g. Cmd+K -> sheet/table) fire immediately!
+  // Coordinate tab-change reset and requestedModeNonce in ONE StrictMode-safe effect
+  // keyed on activeTabPath (NOT activeFormat) so Cmd+K sheet/table jumps land reliably in Table mode.
+  const prevTabPathRef = useRef<string | null>(activeTabPath);
   const lastModeNonceRef = useRef(0);
   useEffect(() => {
-    if (requestedModeNonce === 0 || requestedModeNonce === lastModeNonceRef.current) {
-      return;
+    const tabChanged = activeTabPath !== prevTabPathRef.current;
+    if (tabChanged) {
+      prevTabPathRef.current = activeTabPath;
+      setPreviewOptsOpen(false);
+      setRawData(null);
+      setPreviewRes(null);
+      const fmt = activeFormatRef.current;
+      if (fmt) {
+        const base = fmt.split(':')[0].toLowerCase();
+        previewOpts.setTarget(base === 'yaml' ? 'json' : 'yaml');
+      }
     }
-    lastModeNonceRef.current = requestedModeNonce;
-    if (requestedMode) setViewMode(requestedMode);
-    onConsumeRequestedMode?.();
-  }, [requestedMode, requestedModeNonce, onConsumeRequestedMode]);
+
+    if (
+      requestedModeNonce > 0 &&
+      requestedModeNonce !== lastModeNonceRef.current &&
+      requestedMode
+    ) {
+      lastModeNonceRef.current = requestedModeNonce;
+      setViewMode(requestedMode);
+      onConsumeRequestedMode?.();
+    } else if (tabChanged) {
+      setViewMode('native');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTabPath, requestedMode, requestedModeNonce, onConsumeRequestedMode]);
 
   // Fetch raw file content via GET /api/v1/files/{path}/raw
   useEffect(() => {
     if (!activeTabPath) {
       setRawData(null);
       setRawError(null);
+      setRawLoading(false);
       return;
     }
     const ctrl = new AbortController();
@@ -234,7 +264,7 @@ export function FileEditorView({
     return () => ctrl.abort();
   }, [viewMode, previewPayload, reloadNonce]);
 
-  // Close preview options popover on outside click
+  // Close preview options popover on outside click or Escape
   useEffect(() => {
     if (!previewOptsOpen) return;
     const onDoc = (e: MouseEvent) => {
@@ -245,8 +275,20 @@ export function FileEditorView({
         setPreviewOptsOpen(false);
       }
     };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        setPreviewOptsOpen(false);
+      }
+    };
     document.addEventListener('mousedown', onDoc);
-    return () => document.removeEventListener('mousedown', onDoc);
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      document.removeEventListener('mousedown', onDoc);
+      window.removeEventListener('keydown', onKey, true);
+    };
   }, [previewOptsOpen]);
 
   const fileMap = useMemo(() => {
@@ -269,12 +311,6 @@ export function FileEditorView({
   }, [openTabs]);
 
   const pendingCount = stagedOps.length + (stagedJq.trim() ? 1 : 0);
-
-  const canEdit =
-    !readOnly &&
-    Boolean(activeFile) &&
-    activeFile?.format !== 'plain' &&
-    activeFile?.editable !== false;
 
   const handleAddDirectOp = (opKind: 'set' | 'del') => {
     if (!canEdit) return;
@@ -305,7 +341,6 @@ export function FileEditorView({
     setValueInput('');
   };
 
-  // No setTimeout hack needed — DiffDrawer initializes lastNonceRef to 0!
   const handleApplyJqAndPreview = () => {
     const expr = jqDraft.trim();
     if (!expr || !canEdit) return;
@@ -313,7 +348,7 @@ export function FileEditorView({
     onOpenDiffPreview();
   };
 
-  // Empty welcome state if all tabs are closed
+  // Empty welcome state if all tabs are closed or workspace has 0 files
   if (openTabs.length === 0 || !activeFile) {
     return (
       <div className="animate-view-in h-full flex flex-col items-center justify-center text-center p-6 bg-surface">
@@ -325,10 +360,12 @@ export function FileEditorView({
           />
           <div>
             <h2 className="font-headline text-headline-md font-semibold text-on-surface">
-              Workspace File Editor
+              {files.length === 0 ? 'No Files Indexed Yet' : 'Workspace File Editor'}
             </h2>
-            <p className="text-xs text-on-surface-variant mt-1">
-              Open any file from the sidebar to inspect its native source, switch to Table view, preview in another format on the fly, or apply surgical edits.
+            <p className="text-xs text-on-surface-variant mt-1 leading-relaxed">
+              {files.length === 0
+                ? 'Mount a local directory or drop files into your workspace folder from the Knowledge Pool Dashboard to inspect, query, convert, and edit them here.'
+                : 'Open any file from the sidebar to inspect its native source, switch to Table view, preview in another format on the fly, or apply surgical edits.'}
             </p>
           </div>
           {files.length > 0 && (
@@ -381,6 +418,29 @@ export function FileEditorView({
 
   const activeCopyKey = viewMode === 'native' ? 'native' : 'preview';
   const activeCopyDone = isCopied(activeCopyKey);
+
+  const primaryModeOptions = [
+    {
+      id: 'native' as const,
+      label: 'Native',
+      icon: <Code2 className="w-3.5 h-3.5" />,
+    },
+    {
+      id: 'table' as const,
+      label: activeFile.is_tabular ? 'Table' : 'Tree',
+      icon: <TableIcon className="w-3.5 h-3.5" />,
+    },
+    {
+      id: 'convert' as const,
+      label: 'Convert',
+      icon: <ArrowLeftRight className="w-3.5 h-3.5" />,
+    },
+  ];
+
+  const editTabOptions = [
+    { id: 'direct' as const, label: 'Direct Edit' },
+    { id: 'jq' as const, label: 'Transform (jq)' },
+  ];
 
   return (
     <div className="flex flex-col h-full bg-surface overflow-hidden">
@@ -458,44 +518,12 @@ export function FileEditorView({
       <div className="px-3 md:px-4 py-2 shrink-0 bg-surface-container-low/50 border-b border-outline-variant flex flex-wrap items-center justify-between gap-2">
         {/* Left: Mode Switcher + On-the-fly Preview As Dropdown */}
         <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex items-center rounded-sm border border-outline-variant bg-surface p-0.5">
-            <button
-              type="button"
-              onClick={() => setViewMode('native')}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xs text-xs font-medium transition-colors ${
-                viewMode === 'native'
-                  ? 'bg-surface-container-high text-primary'
-                  : 'text-on-surface-variant hover:text-on-surface'
-              }`}
-            >
-              <Code2 className="w-3.5 h-3.5" />
-              <span>Native</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode('table')}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xs text-xs font-medium transition-colors ${
-                viewMode === 'table'
-                  ? 'bg-surface-container-high text-primary'
-                  : 'text-on-surface-variant hover:text-on-surface'
-              }`}
-            >
-              <TableIcon className="w-3.5 h-3.5" />
-              <span>{activeFile.is_tabular ? 'Table' : 'Tree'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode('convert')}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xs text-xs font-medium transition-colors ${
-                viewMode === 'convert'
-                  ? 'bg-surface-container-high text-primary'
-                  : 'text-on-surface-variant hover:text-on-surface'
-              }`}
-            >
-              <ArrowLeftRight className="w-3.5 h-3.5" />
-              <span>Convert</span>
-            </button>
-          </div>
+          <SegmentedControl
+            ariaLabel="Editor view mode"
+            options={primaryModeOptions}
+            value={viewMode === 'preview' ? null : viewMode}
+            onChange={(m) => setViewMode(m)}
+          />
 
           {/* On-the-fly Preview As Format Switcher */}
           <div ref={previewOptsRef} className="relative flex items-center gap-1">
@@ -542,6 +570,7 @@ export function FileEditorView({
                 type="button"
                 title="Preview formatting options"
                 aria-label="Preview formatting options"
+                aria-expanded={previewOptsOpen}
                 onClick={() => setPreviewOptsOpen((v) => !v)}
                 className={`min-w-[32px] min-h-[32px] sm:min-w-0 sm:min-h-0 p-1.5 rounded-sm border transition-colors flex items-center justify-center ${
                   previewOptsOpen
@@ -554,7 +583,7 @@ export function FileEditorView({
             )}
 
             {viewMode === 'preview' && previewOptsOpen && (
-              <div className="animate-popover-in absolute top-full right-0 sm:left-0 sm:right-auto mt-1.5 z-30 w-60 max-w-[calc(100vw-2rem)] rounded-md border border-outline bg-surface-container shadow-2xl p-3 space-y-2.5 text-xs">
+              <div className="animate-popover-down-start absolute top-full left-0 mt-1.5 z-30 w-60 max-w-[calc(100vw-1.5rem)] rounded-md border border-outline bg-surface-container shadow-2xl p-3 space-y-2.5 text-xs">
                 <div className="font-semibold text-on-surface">
                   Preview Options
                 </div>
@@ -627,7 +656,7 @@ export function FileEditorView({
                   className="btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-sm bg-surface border border-outline-variant text-xs font-medium text-on-surface hover:text-primary"
                 >
                   {activeCopyDone ? (
-                    <Check className="w-3.5 h-3.5 text-success" />
+                    <Check className="animate-check-pop w-3.5 h-3.5 text-success" />
                   ) : (
                     <Copy className="w-3.5 h-3.5" />
                   )}
@@ -650,7 +679,7 @@ export function FileEditorView({
               <Edit3 className="w-3.5 h-3.5" />
               <span>Edit</span>
               {pendingCount > 0 && (
-                <span className="px-1.5 py-0.2 rounded-full bg-on-primary/20 font-mono text-[10px] tabular-nums">
+                <span className="px-1.5 py-[1px] rounded-full bg-on-primary/20 font-mono text-[10px] tabular-nums">
                   {pendingCount}
                 </span>
               )}
@@ -819,6 +848,7 @@ export function FileEditorView({
               activeFile={activeFile}
               activeSheet={activeSheet}
               activeTable={activeTable}
+              reloadNonce={reloadNonce}
               readOnly={readOnly}
               onFileSaved={onFileSaved}
               onNotify={onNotify}
@@ -826,9 +856,15 @@ export function FileEditorView({
           )}
         </div>
 
-        {/* Clean Slide-Over Edit Panel */}
-        {editDrawerOpen && canEdit && viewMode !== 'convert' && (
-          <aside className="animate-drawer-right-in absolute inset-y-0 right-0 md:static z-20 w-full max-w-[340px] md:w-[320px] shrink-0 bg-surface-container-low border-l border-outline-variant flex flex-col shadow-2xl md:shadow-none">
+        {/* Clean Slide-Over Edit Panel with Enter + Exit Presence */}
+        {editDrawerPresence.mounted && (
+          <aside
+            className={`${
+              editDrawerPresence.exiting
+                ? 'animate-drawer-right-out pointer-events-none'
+                : 'animate-drawer-right-in'
+            } absolute inset-y-0 right-0 md:static z-20 w-full max-w-[340px] md:w-[320px] shrink-0 bg-surface-container-low border-l border-outline-variant flex flex-col shadow-2xl md:shadow-none`}
+          >
             <header className="px-3.5 py-2.5 border-b border-outline-variant flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-2 min-w-0">
                 <Edit3 className="w-3.5 h-3.5 text-primary shrink-0" />
@@ -847,30 +883,13 @@ export function FileEditorView({
             </header>
 
             <div className="px-3.5 py-2 border-b border-outline-variant/80 shrink-0">
-              <div className="grid grid-cols-2 rounded-sm border border-outline-variant bg-surface p-0.5 text-xs">
-                <button
-                  type="button"
-                  onClick={() => setEditTab('direct')}
-                  className={`py-1 rounded-xs font-medium transition-colors ${
-                    editTab === 'direct'
-                      ? 'bg-surface-container-high text-primary'
-                      : 'text-on-surface-variant hover:text-on-surface'
-                  }`}
-                >
-                  Direct Edit
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setEditTab('jq')}
-                  className={`py-1 rounded-xs font-medium transition-colors ${
-                    editTab === 'jq'
-                      ? 'bg-surface-container-high text-primary'
-                      : 'text-on-surface-variant hover:text-on-surface'
-                  }`}
-                >
-                  Transform (jq)
-                </button>
-              </div>
+              <SegmentedControl
+                ariaLabel="Edit mode"
+                options={editTabOptions}
+                value={editTab}
+                onChange={setEditTab}
+                fullWidth
+              />
             </div>
 
             <div className="flex-1 overflow-y-auto p-3.5 space-y-4">
@@ -1013,11 +1032,7 @@ export function FileEditorView({
               )}
             </div>
 
-            <footer
-              className={`p-3 border-t border-outline-variant bg-surface-container/60 flex items-center justify-between gap-2 shrink-0 ${
-                pendingCount > 0 ? 'pb-16 md:pb-3' : ''
-              }`}
-            >
+            <footer className="p-3 pb-[max(1rem,env(safe-area-inset-bottom))] md:pb-3 border-t border-outline-variant bg-surface-container/60 flex items-center justify-between gap-2 shrink-0">
               <button
                 type="button"
                 disabled={pendingCount === 0}

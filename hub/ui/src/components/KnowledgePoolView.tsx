@@ -18,6 +18,7 @@ export type { PoolViewId, SourceTypeFilter };
 
 interface KnowledgePoolViewProps {
   workspace: WorkspaceInfo | null;
+  workspaceError?: string | null;
   files: FileEntry[];
   schemaFiles: FileEntry[];
   sources: SourceInfo[];
@@ -66,6 +67,7 @@ interface KnowledgePoolViewProps {
 
 export function KnowledgePoolView({
   workspace,
+  workspaceError = null,
   files,
   schemaFiles,
   sources,
@@ -173,6 +175,7 @@ export function KnowledgePoolView({
   if (poolView === 'dashboard') {
     return (
       <PoolDashboard
+        initialLoading={workspace === null && !workspaceError}
         files={files}
         schemaFiles={schemaFiles}
         sources={sources}

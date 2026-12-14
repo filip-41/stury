@@ -17,7 +17,7 @@ import type {
 import { fetchFileData, inspectFile } from '../api';
 import { invalidateInspectCache } from '../components/Sidebar';
 import { useHub } from './HubContext';
-import { useToast } from './ToastContext';
+import { useToastActions } from './ToastContext';
 
 export type EditorViewMode = 'native' | 'table' | 'preview' | 'convert';
 
@@ -49,6 +49,11 @@ interface EditorContextValue {
   diffOpenNonce: number;
   editorModeIntent: EditorModeIntent | null;
   openOrFocusTab: (path: string | null) => boolean;
+  openTabAtScope: (
+    path: string,
+    sheet?: string,
+    table?: string,
+  ) => boolean;
   closeTab: (path: string) => void;
   selectScope: (sheet: string | undefined, table: string | undefined) => boolean;
   requestEditorMode: (mode: EditorViewMode) => void;
@@ -58,7 +63,6 @@ interface EditorContextValue {
   stageJq: (expr: string) => void;
   clearStaged: () => void;
   openDiffPreview: () => void;
-  consumeDiffOpenNonce: () => void;
   handleCommitted: () => void;
 }
 
@@ -69,13 +73,14 @@ const PAGE_LIMIT = 100;
 export function EditorProvider({ children }: { children: ReactNode }) {
   const { files, reloadNonce, readOnly, loadHubState, bumpReloadNonce } =
     useHub();
-  const { pushToast } = useToast();
+  const { pushToast } = useToastActions();
 
   const [openTabs, setOpenTabs] = useState<string[]>([]);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [editorModeIntent, setEditorModeIntent] =
     useState<EditorModeIntent | null>(null);
   const modeSeqRef = useRef(0);
+  const diffNonceRef = useRef(0);
   const tabsInitializedRef = useRef(false);
 
   const [inspectInfo, setInspectInfo] = useState<InspectInfo | null>(null);
@@ -95,15 +100,25 @@ export function EditorProvider({ children }: { children: ReactNode }) {
   openTabsRef.current = openTabs;
   const selectedPathRef = useRef(selectedPath);
   selectedPathRef.current = selectedPath;
+  const activeSheetRef = useRef(activeSheet);
+  activeSheetRef.current = activeSheet;
+  const activeTableRef = useRef(activeTable);
+  activeTableRef.current = activeTable;
+  const stagedOpsRef = useRef(stagedOps);
+  stagedOpsRef.current = stagedOps;
+  const stagedJqRef = useRef(stagedJq);
+  stagedJqRef.current = stagedJq;
   const stagedCount = stagedOps.length + (stagedJq.trim() ? 1 : 0);
   const stagedCountRef = useRef(stagedCount);
   stagedCountRef.current = stagedCount;
 
   const clearStaged = useCallback(() => {
+    stagedCountRef.current = 0;
+    stagedOpsRef.current = [];
+    stagedJqRef.current = '';
     setStagedOps([]);
     setStagedJq('');
     setStagedBaseEtag(null);
-    setDiffOpenNonce(0);
   }, []);
 
   const confirmDiscardIfDirty = useCallback(
@@ -124,8 +139,15 @@ export function EditorProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (files.length === 0) {
       if (tabsInitializedRef.current) {
+        clearStaged();
         setOpenTabs([]);
         setSelectedPath(null);
+        setActiveSheet(undefined);
+        setActiveTable(undefined);
+        setOffset(0);
+        setInspectInfo(null);
+        setFileData(null);
+        setFileError(null);
       }
       return;
     }
@@ -141,8 +163,14 @@ export function EditorProvider({ children }: { children: ReactNode }) {
       return filtered.length === prev.length ? prev : filtered;
     });
     if (selectedPathRef.current && !pathSet.has(selectedPathRef.current)) {
-      setSelectedPath(null);
       clearStaged();
+      setSelectedPath(null);
+      setActiveSheet(undefined);
+      setActiveTable(undefined);
+      setOffset(0);
+      setInspectInfo(null);
+      setFileData(null);
+      setFileError(null);
     }
   }, [files, clearStaged]);
 
@@ -200,27 +228,40 @@ export function EditorProvider({ children }: { children: ReactNode }) {
 
   const selectScope = useCallback(
     (sheet: string | undefined, table: string | undefined): boolean => {
-      if (sheet === activeSheet && table === activeTable) return true;
+      if (sheet === activeSheetRef.current && table === activeTableRef.current) {
+        return true;
+      }
       if (!confirmDiscardIfDirty('switch sheet/table')) return false;
+      activeSheetRef.current = sheet;
+      activeTableRef.current = table;
       setActiveSheet(sheet);
       setActiveTable(table);
       setOffset(0);
       return true;
     },
-    [activeSheet, activeTable, confirmDiscardIfDirty],
+    [confirmDiscardIfDirty],
   );
 
   const openOrFocusTab = useCallback(
     (path: string | null): boolean => {
       if (!path) {
         if (!confirmDiscardIfDirty('clear selection')) return false;
+        selectedPathRef.current = null;
+        activeSheetRef.current = undefined;
+        activeTableRef.current = undefined;
         setSelectedPath(null);
+        setActiveSheet(undefined);
+        setActiveTable(undefined);
+        setOffset(0);
         return true;
       }
       if (path !== selectedPathRef.current) {
         if (!confirmDiscardIfDirty(`open ${path.split('/').pop() ?? path}`)) {
           return false;
         }
+        selectedPathRef.current = path;
+        activeSheetRef.current = undefined;
+        activeTableRef.current = undefined;
         setSelectedPath(path);
         setActiveSheet(undefined);
         setActiveTable(undefined);
@@ -228,6 +269,41 @@ export function EditorProvider({ children }: { children: ReactNode }) {
         setInspectInfo(null);
         setFileData(null);
         setFileError(null);
+      }
+      setOpenTabs((prev) => (prev.includes(path) ? prev : [...prev, path]));
+      return true;
+    },
+    [confirmDiscardIfDirty],
+  );
+
+  // Atomic open + scope selection (single discard prompt, no stale sheet/table closure)
+  const openTabAtScope = useCallback(
+    (path: string, sheet?: string, table?: string): boolean => {
+      const sameFile = path === selectedPathRef.current;
+      const sameScope =
+        sheet === activeSheetRef.current && table === activeTableRef.current;
+
+      if (!sameFile) {
+        if (!confirmDiscardIfDirty(`open ${path.split('/').pop() ?? path}`)) {
+          return false;
+        }
+        selectedPathRef.current = path;
+        activeSheetRef.current = sheet;
+        activeTableRef.current = table;
+        setSelectedPath(path);
+        setActiveSheet(sheet);
+        setActiveTable(table);
+        setOffset(0);
+        setInspectInfo(null);
+        setFileData(null);
+        setFileError(null);
+      } else if (!sameScope) {
+        if (!confirmDiscardIfDirty('switch sheet/table')) return false;
+        activeSheetRef.current = sheet;
+        activeTableRef.current = table;
+        setActiveSheet(sheet);
+        setActiveTable(table);
+        setOffset(0);
       }
       setOpenTabs((prev) => (prev.includes(path) ? prev : [...prev, path]));
       return true;
@@ -251,6 +327,9 @@ export function EditorProvider({ children }: { children: ReactNode }) {
           nextTabs.length > 0
             ? nextTabs[Math.min(idx, nextTabs.length - 1)]
             : null;
+        selectedPathRef.current = fallback;
+        activeSheetRef.current = undefined;
+        activeTableRef.current = undefined;
         setSelectedPath(fallback);
         setActiveSheet(undefined);
         setActiveTable(undefined);
@@ -275,47 +354,48 @@ export function EditorProvider({ children }: { children: ReactNode }) {
   const stageOp = useCallback(
     (op: StagedOp) => {
       if (!stagedBaseEtag && fileData?.etag) setStagedBaseEtag(fileData.etag);
-      setStagedOps((prev) => {
-        const idx = prev.findIndex((p) => p.pointer === op.pointer);
-        if (idx >= 0) {
-          const next = [...prev];
-          next[idx] = op;
-          return next;
-        }
-        return [...prev, op];
-      });
+      const prev = stagedOpsRef.current;
+      const idx = prev.findIndex((p) => p.pointer === op.pointer);
+      const next =
+        idx >= 0 ? prev.map((p, i) => (i === idx ? op : p)) : [...prev, op];
+      stagedOpsRef.current = next;
+      stagedCountRef.current =
+        next.length + (stagedJqRef.current.trim() ? 1 : 0);
+      setStagedOps(next);
     },
     [stagedBaseEtag, fileData?.etag],
   );
 
-  const unstageOp = useCallback(
-    (pointer: string) => {
-      setStagedOps((prev) => {
-        const next = prev.filter((p) => p.pointer !== pointer);
-        if (next.length === 0 && !stagedJq.trim()) setStagedBaseEtag(null);
-        return next;
-      });
-    },
-    [stagedJq],
-  );
+  const unstageOp = useCallback((pointer: string) => {
+    const next = stagedOpsRef.current.filter((p) => p.pointer !== pointer);
+    stagedOpsRef.current = next;
+    stagedCountRef.current =
+      next.length + (stagedJqRef.current.trim() ? 1 : 0);
+    setStagedOps(next);
+    if (next.length === 0 && !stagedJqRef.current.trim()) {
+      setStagedBaseEtag(null);
+    }
+  }, []);
 
   const stageJq = useCallback(
     (expr: string) => {
       if (expr.trim() && !stagedBaseEtag && fileData?.etag) {
         setStagedBaseEtag(fileData.etag);
       }
-      if (!expr.trim() && stagedOps.length === 0) setStagedBaseEtag(null);
+      stagedJqRef.current = expr;
+      stagedCountRef.current =
+        stagedOpsRef.current.length + (expr.trim() ? 1 : 0);
+      if (!expr.trim() && stagedOpsRef.current.length === 0) {
+        setStagedBaseEtag(null);
+      }
       setStagedJq(expr);
     },
-    [stagedBaseEtag, fileData?.etag, stagedOps.length],
+    [stagedBaseEtag, fileData?.etag],
   );
 
   const openDiffPreview = useCallback(() => {
-    setDiffOpenNonce((n) => n + 1);
-  }, []);
-
-  const consumeDiffOpenNonce = useCallback(() => {
-    setDiffOpenNonce(0);
+    diffNonceRef.current += 1;
+    setDiffOpenNonce(diffNonceRef.current);
   }, []);
 
   const handleCommitted = useCallback(() => {
@@ -335,6 +415,7 @@ export function EditorProvider({ children }: { children: ReactNode }) {
   const canEdit =
     !readOnly &&
     Boolean(activeFile) &&
+    Boolean(fileData) &&
     activeFile?.format !== 'plain' &&
     activeFile?.editable !== false;
 
@@ -368,6 +449,7 @@ export function EditorProvider({ children }: { children: ReactNode }) {
       diffOpenNonce,
       editorModeIntent,
       openOrFocusTab,
+      openTabAtScope,
       closeTab,
       selectScope,
       requestEditorMode,
@@ -377,7 +459,6 @@ export function EditorProvider({ children }: { children: ReactNode }) {
       stageJq,
       clearStaged,
       openDiffPreview,
-      consumeDiffOpenNonce,
       handleCommitted,
     }),
     [
@@ -401,6 +482,7 @@ export function EditorProvider({ children }: { children: ReactNode }) {
       diffOpenNonce,
       editorModeIntent,
       openOrFocusTab,
+      openTabAtScope,
       closeTab,
       selectScope,
       requestEditorMode,
@@ -410,7 +492,6 @@ export function EditorProvider({ children }: { children: ReactNode }) {
       stageJq,
       clearStaged,
       openDiffPreview,
-      consumeDiffOpenNonce,
       handleCommitted,
     ],
   );

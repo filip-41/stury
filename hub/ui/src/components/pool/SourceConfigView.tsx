@@ -160,7 +160,7 @@ export function SourceConfigView({
                     className="p-1 rounded-xs text-on-surface-variant hover:text-primary hover:bg-surface-container shrink-0"
                   >
                     {isCopied(activeSource.id) ? (
-                      <Check className="w-3.5 h-3.5 text-success" />
+                      <Check className="animate-check-pop w-3.5 h-3.5 text-success" />
                     ) : (
                       <Copy className="w-3.5 h-3.5" />
                     )}
@@ -171,15 +171,16 @@ export function SourceConfigView({
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
+                  disabled={isSourceSyncing}
                   onClick={() => onTriggerSourceSync(activeSource.id)}
-                  className="btn-press inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-sm bg-surface-container border border-outline-variant text-xs font-medium text-on-surface hover:text-primary"
+                  className="btn-press inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-sm bg-surface-container border border-outline-variant text-xs font-medium text-on-surface hover:text-primary disabled:opacity-50"
                 >
                   <RefreshCw
                     className={`w-3.5 h-3.5 ${
                       isSourceSyncing ? 'animate-spin-smooth text-primary' : ''
                     }`}
                   />
-                  <span>Sync</span>
+                  <span>{isSourceSyncing ? 'Syncing...' : 'Sync'}</span>
                 </button>
                 <button
                   type="button"

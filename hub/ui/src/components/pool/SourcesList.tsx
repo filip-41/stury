@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useMemo, type CSSProperties } from 'react';
 import { Pause, Play, Plus, RefreshCw, Settings2, Trash2 } from 'lucide-react';
 import type { ExposureRule, SourceInfo } from '../../types';
 import { formatBytes } from '../../api';
@@ -10,6 +10,7 @@ import {
 } from '../../connectors/registry';
 import { ConfirmButton } from '../ui/ConfirmButton';
 import { RelativeTime } from '../ui/RelativeTime';
+import { SegmentedControl } from '../ui/SegmentedControl';
 import { ruleSourceKey, type PoolViewId } from './poolUtils';
 
 interface SourcesListProps {
@@ -79,31 +80,13 @@ export function SourcesList({
     <div className="animate-view-in h-full flex flex-col bg-surface overflow-hidden">
       {/* Sub-toolbar */}
       <div className="px-4 md:px-6 py-2.5 border-b border-outline-variant bg-surface-container-low/50 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
-        <div
-          className="flex items-center gap-1 overflow-x-auto no-scrollbar"
-          role="tablist"
-          aria-label="Filter sources by type"
-        >
-          {SOURCE_FILTER_TABS.map((t) => {
-            const active = sourceFilter === t.id;
-            return (
-              <button
-                key={t.id}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                onClick={() => onSourceFilterChange(t.id)}
-                className={`px-2.5 py-1 rounded-sm text-xs font-medium whitespace-nowrap transition-colors ${
-                  active
-                    ? 'bg-surface-container-high text-on-surface'
-                    : 'text-on-surface-variant hover:text-on-surface'
-                }`}
-              >
-                {t.label}
-              </button>
-            );
-          })}
-        </div>
+        <SegmentedControl
+          ariaLabel="Filter sources by type"
+          accent="neutral"
+          options={SOURCE_FILTER_TABS}
+          value={sourceFilter}
+          onChange={onSourceFilterChange}
+        />
 
         <div className="flex flex-wrap items-center gap-2">
           <button
@@ -120,15 +103,16 @@ export function SourcesList({
           </button>
           <button
             type="button"
+            disabled={syncingAll}
             onClick={onTriggerSyncAll}
-            className="btn-press inline-flex items-center gap-1.5 px-2.5 py-1 rounded-sm bg-surface-container border border-outline-variant text-xs font-medium text-on-surface hover:text-primary"
+            className="btn-press inline-flex items-center gap-1.5 px-2.5 py-1 rounded-sm bg-surface-container border border-outline-variant text-xs font-medium text-on-surface hover:text-primary disabled:opacity-50"
           >
             <RefreshCw
               className={`w-3.5 h-3.5 ${
                 syncingAll ? 'animate-spin-smooth text-primary' : ''
               }`}
             />
-            <span>Sync All</span>
+            <span>{syncingAll ? 'Syncing...' : 'Sync All'}</span>
           </button>
           <button
             type="button"
@@ -161,7 +145,7 @@ export function SourcesList({
           </div>
 
           <div className="space-y-2.5">
-            {visibleSources.map((src) => {
+            {visibleSources.map((src, idx) => {
               const isSyncing = syncingAll || Boolean(syncingIds[src.id]);
               const srcSize = sizeBySource.get(src.id) ?? 0;
               const srcRuleCount = ruleCountBySource.get(src.id) ?? 0;
@@ -181,7 +165,8 @@ export function SourcesList({
               return (
                 <div
                   key={src.id}
-                  className={`connected-source-row rounded-md border border-outline-variant bg-surface-container-low hover:border-outline p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                  style={{ '--stagger-idx': Math.min(idx, 7) } as CSSProperties}
+                  className={`animate-stagger-in connected-source-row rounded-md border border-outline-variant bg-surface-container-low hover:border-outline p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
                     isSyncing ? 'is-syncing-row' : ''
                   }`}
                 >
@@ -234,7 +219,7 @@ export function SourcesList({
                       {src.formats.slice(0, 5).map((fmt) => (
                         <span
                           key={fmt}
-                          className={`text-[10px] px-1.5 py-0.2 rounded-xs border uppercase ${formatBadgeClass(
+                          className={`text-[10px] px-1.5 py-[1px] rounded-xs border uppercase ${formatBadgeClass(
                             fmt,
                           )}`}
                         >
@@ -247,15 +232,16 @@ export function SourcesList({
                   <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                     <button
                       type="button"
+                      disabled={isSyncing}
                       onClick={() => onTriggerSourceSync(src.id)}
-                      className="btn-press inline-flex items-center gap-1 px-2.5 py-1.5 rounded-sm bg-surface-container border border-outline-variant text-xs font-medium text-on-surface-variant hover:text-primary"
+                      className="btn-press inline-flex items-center gap-1 px-2.5 py-1.5 rounded-sm bg-surface-container border border-outline-variant text-xs font-medium text-on-surface-variant hover:text-primary disabled:opacity-50"
                     >
                       <RefreshCw
                         className={`w-3.5 h-3.5 ${
                           isSyncing ? 'animate-spin-smooth text-primary' : ''
                         }`}
                       />
-                      <span>Sync</span>
+                      <span>{isSyncing ? 'Syncing' : 'Sync'}</span>
                     </button>
 
                     <button

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type CSSProperties } from 'react';
 import {
   Activity,
   Check,
@@ -23,6 +23,7 @@ import type {
 } from '../types';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { RelativeTime } from './ui/RelativeTime';
+import { SegmentedControl } from './ui/SegmentedControl';
 
 export type McpSubView = 'gateway' | 'activity';
 
@@ -263,6 +264,16 @@ export function McpView({
     return Array.from(set).sort();
   }, [activity]);
 
+  // Reset stale activityToolFilter if the tool ages out of the ring buffer
+  useEffect(() => {
+    if (
+      activityToolFilter !== 'all' &&
+      !activityTools.includes(activityToolFilter)
+    ) {
+      setActivityToolFilter('all');
+    }
+  }, [activityToolFilter, activityTools]);
+
   const filteredActivity = useMemo(() => {
     const q = activitySearch.trim().toLowerCase();
     return activity.filter((a) => {
@@ -300,22 +311,18 @@ export function McpView({
               </span>
             </div>
 
-            <div className="inline-flex rounded-sm border border-outline-variant bg-surface p-0.5 text-[11px]">
-              {(['all', 'ok', 'error'] as const).map((st) => (
-                <button
-                  key={st}
-                  type="button"
-                  onClick={() => setActivityStatusFilter(st)}
-                  className={`px-2 py-0.5 rounded-xs font-medium capitalize transition-colors ${
-                    activityStatusFilter === st
-                      ? 'bg-surface-container-high text-on-surface'
-                      : 'text-on-surface-variant hover:text-on-surface'
-                  }`}
-                >
-                  {st === 'ok' ? 'Success' : st === 'error' ? 'Errors' : 'All'}
-                </button>
-              ))}
-            </div>
+            <SegmentedControl
+              ariaLabel="Filter activity by status"
+              size="xs"
+              accent="neutral"
+              options={[
+                { id: 'all', label: 'All' },
+                { id: 'ok', label: 'Success' },
+                { id: 'error', label: 'Errors' },
+              ]}
+              value={activityStatusFilter}
+              onChange={setActivityStatusFilter}
+            />
 
             <select
               aria-label="Filter by tool"
@@ -432,22 +439,22 @@ export function McpView({
                               </span>
                               {item.target &&
                                 (targetExists ? (
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      onOpenFile(item.target!);
-                                    }}
-                                    className="inline-flex items-center gap-1 font-mono text-xs text-on-surface hover:text-primary hover:underline truncate max-w-xs"
-                                  >
-                                    <FileCode2 className="w-3 h-3 shrink-0 text-on-surface-variant" />
-                                    <span className="truncate">{item.target}</span>
-                                  </button>
-                                ) : (
-                                  <span className="font-mono text-xs text-on-surface-variant truncate max-w-xs">
-                                    {item.target}
-                                  </span>
-                                ))}
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        onOpenFile(item.target!);
+                                      }}
+                                      className="inline-flex items-center gap-1 font-mono text-xs text-on-surface hover:text-primary hover:underline truncate max-w-[200px] sm:max-w-xs"
+                                    >
+                                      <FileCode2 className="w-3 h-3 shrink-0 text-on-surface-variant" />
+                                      <span className="truncate">{item.target}</span>
+                                    </button>
+                                  ) : (
+                                    <span className="font-mono text-xs text-on-surface-variant truncate max-w-[200px] sm:max-w-xs">
+                                      {item.target}
+                                    </span>
+                                  ))}
                             </div>
                             <p
                               className={`text-xs mt-1 truncate ${
@@ -547,7 +554,7 @@ export function McpView({
                 className="btn-press inline-flex items-center gap-1.5 px-3.5 py-2 rounded-sm bg-primary text-on-primary text-xs font-semibold hover:opacity-90 shadow-sm"
               >
                 {copiedKey === 'hero-url' ? (
-                  <Check className="w-3.5 h-3.5" />
+                  <Check className="animate-check-pop w-3.5 h-3.5" />
                 ) : (
                   <Link2 className="w-3.5 h-3.5" />
                 )}
@@ -589,7 +596,7 @@ export function McpView({
                 className="btn-press shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-xs bg-surface-container border border-outline-variant text-xs text-on-surface-variant hover:text-primary"
               >
                 {copiedKey === 'http' ? (
-                  <Check className="w-3.5 h-3.5 text-success" />
+                  <Check className="animate-check-pop w-3.5 h-3.5 text-success" />
                 ) : (
                   <Copy className="w-3.5 h-3.5" />
                 )}
@@ -613,7 +620,7 @@ export function McpView({
                 className="btn-press shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-xs bg-surface-container border border-outline-variant text-xs text-on-surface-variant hover:text-primary"
               >
                 {copiedKey === 'stdio' ? (
-                  <Check className="w-3.5 h-3.5 text-success" />
+                  <Check className="animate-check-pop w-3.5 h-3.5 text-success" />
                 ) : (
                   <Copy className="w-3.5 h-3.5" />
                 )}
@@ -640,30 +647,16 @@ export function McpView({
             {setupOpen && (
               <div className="animate-view-in mt-3 rounded-sm border border-outline-variant bg-surface overflow-hidden">
                 <div className="px-3 py-2 border-b border-outline-variant bg-surface-container-low/70 flex flex-wrap items-center justify-between gap-2">
-                  <div className="inline-flex rounded-sm border border-outline-variant bg-surface p-0.5 text-[11px]">
-                    <button
-                      type="button"
-                      onClick={() => setSetupTab('http')}
-                      className={`px-2.5 py-0.5 rounded-xs font-medium transition-colors ${
-                        setupTab === 'http'
-                          ? 'bg-surface-container-high text-primary'
-                          : 'text-on-surface-variant hover:text-on-surface'
-                      }`}
-                    >
-                      Streamable HTTP (.mcp.json)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setSetupTab('stdio')}
-                      className={`px-2.5 py-0.5 rounded-xs font-medium transition-colors ${
-                        setupTab === 'stdio'
-                          ? 'bg-surface-container-high text-primary'
-                          : 'text-on-surface-variant hover:text-on-surface'
-                      }`}
-                    >
-                      stdio (stury-hub mcp)
-                    </button>
-                  </div>
+                  <SegmentedControl
+                    ariaLabel="MCP setup transport"
+                    size="xs"
+                    options={[
+                      { id: 'http', label: 'Streamable HTTP (.mcp.json)' },
+                      { id: 'stdio', label: 'stdio (stury-hub mcp)' },
+                    ]}
+                    value={setupTab}
+                    onChange={setSetupTab}
+                  />
                   <button
                     type="button"
                     onClick={() =>
@@ -676,7 +669,7 @@ export function McpView({
                     className="btn-press inline-flex items-center gap-1 px-2.5 py-1 rounded-xs bg-surface-container border border-outline-variant text-xs text-on-surface hover:text-primary"
                   >
                     {copiedKey === 'snippet' ? (
-                      <Check className="w-3 h-3 text-success" />
+                      <Check className="animate-check-pop w-3 h-3 text-success" />
                     ) : (
                       <Copy className="w-3 h-3" />
                     )}
@@ -705,28 +698,18 @@ export function McpView({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              <div className="inline-flex rounded-sm border border-outline-variant bg-surface-container-low p-0.5 text-[11px]">
-                {(
-                  [
-                    { id: 'all', label: 'All' },
-                    { id: 'read', label: 'Read-Only' },
-                    { id: 'write', label: 'Write / Mutating' },
-                  ] as const
-                ).map((m) => (
-                  <button
-                    key={m.id}
-                    type="button"
-                    onClick={() => setToolModeFilter(m.id)}
-                    className={`px-2 py-0.5 rounded-xs font-medium transition-colors ${
-                      toolModeFilter === m.id
-                        ? 'bg-surface-container-high text-on-surface'
-                        : 'text-on-surface-variant hover:text-on-surface'
-                    }`}
-                  >
-                    {m.label}
-                  </button>
-                ))}
-              </div>
+              <SegmentedControl
+                ariaLabel="Filter MCP tools by mode"
+                size="xs"
+                accent="neutral"
+                options={[
+                  { id: 'all', label: 'All' },
+                  { id: 'read', label: 'Read-Only' },
+                  { id: 'write', label: 'Write / Mutating' },
+                ]}
+                value={toolModeFilter}
+                onChange={setToolModeFilter}
+              />
 
               <div className="relative w-full sm:w-48">
                 <Search className="w-3.5 h-3.5 text-on-surface-variant absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -741,18 +724,41 @@ export function McpView({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {filteredTools.map(({ raw, doc }) => {
-              const isWrite = doc.mode === 'write';
-              return (
-                <div
-                  key={raw.id}
-                  className={`rounded-md border p-4 flex flex-col justify-between gap-3 transition-all ${
-                    raw.enabled
-                      ? 'bg-surface-container-low border-outline-variant hover:border-outline'
-                      : 'bg-surface-container-low/40 border-outline-variant/60 opacity-75'
-                  }`}
-                >
+          {filteredTools.length === 0 ? (
+            <div className="py-12 px-4 rounded-md border border-dashed border-outline-variant bg-surface-container-low/40 text-center text-xs text-on-surface-variant space-y-2.5">
+              <div>
+                {mcpTools.length === 0
+                  ? 'No MCP tools available.'
+                  : 'No MCP tools match your current filter.'}
+              </div>
+              {mcpTools.length > 0 &&
+                (toolModeFilter !== 'all' || toolSearch.trim() !== '') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setToolModeFilter('all');
+                      setToolSearch('');
+                    }}
+                    className="btn-press inline-flex items-center px-3 py-1 rounded-sm bg-surface-container border border-outline-variant text-xs font-medium text-primary hover:bg-surface-container-high"
+                  >
+                    Reset filters
+                  </button>
+                )}
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {filteredTools.map(({ raw, doc }, idx) => {
+                const isWrite = doc.mode === 'write';
+                return (
+                  <div
+                    key={raw.id}
+                    style={{ '--stagger-idx': Math.min(idx, 7) } as CSSProperties}
+                    className={`animate-stagger-in rounded-md border p-4 flex flex-col justify-between gap-3 transition-all ${
+                      raw.enabled
+                        ? 'bg-surface-container-low border-outline-variant hover:border-outline'
+                        : 'bg-surface-container-low/40 border-outline-variant/60 opacity-75'
+                    }`}
+                  >
                   <div className="space-y-2">
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
@@ -824,10 +830,11 @@ export function McpView({
                       {raw.enabled ? 'Active' : 'Disabled'}
                     </span>
                   </div>
-                </div>
-              );
-            })}
-          </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </section>
       </div>
     </div>

@@ -31,6 +31,7 @@ interface ConvertViewProps {
   activeFile: FileEntry;
   activeSheet: string | undefined;
   activeTable: string | undefined;
+  reloadNonce?: number;
   readOnly?: boolean;
   onFileSaved?: (res: SaveFileResponse, openInTab: boolean) => void;
   onNotify?: (title: string, detail?: string) => void;
@@ -40,6 +41,7 @@ export function ConvertView({
   activeFile,
   activeSheet,
   activeTable,
+  reloadNonce = 0,
   readOnly = false,
   onFileSaved,
   onNotify,
@@ -92,7 +94,7 @@ export function ConvertView({
         if (!ctrl.signal.aborted) setLoading(false);
       });
     return () => ctrl.abort();
-  }, [requestPayload]);
+  }, [requestPayload, reloadNonce]);
 
   const handleCopy = async () => {
     if (loading || !result?.content) return;
@@ -189,7 +191,7 @@ export function ConvertView({
               className="btn-press inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-sm border border-outline-variant bg-surface-container text-xs font-medium text-on-surface hover:bg-surface-container-high disabled:opacity-40"
             >
               {copied ? (
-                <Check className="w-3.5 h-3.5 text-success" />
+                <Check className="animate-check-pop w-3.5 h-3.5 text-success" />
               ) : (
                 <Copy className="w-3.5 h-3.5" />
               )}
@@ -310,21 +312,23 @@ export function ConvertView({
       </div>
 
       {/* Portaled Save As Modal */}
-      <SaveToWorkspaceModal
-        open={saveModalOpen}
-        title={`Save Converted ${fmtOpts.target.toUpperCase()}`}
-        suggestedPath={suggestedPath}
-        content={
-          result?.is_binary ? (result.base64 ?? '') : (result?.content ?? '')
-        }
-        isBase64={Boolean(result?.is_binary)}
-        byteLen={result?.byte_len}
-        readOnly={readOnly}
-        onClose={() => setSaveModalOpen(false)}
-        onSaved={(res, openInTab) => {
-          onFileSaved?.(res, openInTab);
-        }}
-      />
+      {saveModalOpen && (
+        <SaveToWorkspaceModal
+          open={saveModalOpen}
+          title={`Save Converted ${fmtOpts.target.toUpperCase()}`}
+          suggestedPath={suggestedPath}
+          content={
+            result?.is_binary ? (result.base64 ?? '') : (result?.content ?? '')
+          }
+          isBase64={Boolean(result?.is_binary)}
+          byteLen={result?.byte_len}
+          readOnly={readOnly}
+          onClose={() => setSaveModalOpen(false)}
+          onSaved={(res, openInTab) => {
+            onFileSaved?.(res, openInTab);
+          }}
+        />
+      )}
     </div>
   );
 }
