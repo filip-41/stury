@@ -4,6 +4,7 @@ import type { FileEntry, SaveFileResponse } from '../../types';
 import { inferSchema } from '../../api';
 import { downloadTextFile } from '../../formats';
 import { useCopyFeedback } from '../../hooks/useCopyFeedback';
+import { usePresence } from '../../hooks/usePresence';
 import { CodeViewer } from '../ui/CodeViewer';
 import { SaveToWorkspaceModal } from '../SaveToWorkspaceModal';
 
@@ -92,6 +93,25 @@ export function InferTab({
     () => new TextEncoder().encode(inferredText).length,
     [inferredText],
   );
+
+  const saveSchemaPresence = usePresence(saveSchemaOpen, 160);
+  const lastSaveSchemaRef = useRef<{
+    suggestedPath: string;
+    content: string;
+    byteLen: number;
+  } | null>(null);
+  if (saveSchemaOpen) {
+    lastSaveSchemaRef.current = {
+      suggestedPath: suggestedSchemaPath,
+      content: inferredText,
+      byteLen: inferredByteLen,
+    };
+  }
+  useEffect(() => {
+    if (!saveSchemaPresence.mounted) {
+      lastSaveSchemaRef.current = null;
+    }
+  }, [saveSchemaPresence.mounted]);
 
   return (
     <div className="animate-view-in space-y-4">
@@ -246,14 +266,14 @@ export function InferTab({
         </div>
       )}
 
-      {saveSchemaOpen && (
+      {saveSchemaPresence.mounted && lastSaveSchemaRef.current && (
         <SaveToWorkspaceModal
           open={saveSchemaOpen}
           title="Save Inferred Schema"
-          suggestedPath={suggestedSchemaPath}
-          content={inferredText}
+          suggestedPath={lastSaveSchemaRef.current.suggestedPath}
+          content={lastSaveSchemaRef.current.content}
           isBase64={false}
-          byteLen={inferredByteLen}
+          byteLen={lastSaveSchemaRef.current.byteLen}
           readOnly={readOnly}
           onClose={() => setSaveSchemaOpen(false)}
           onSaved={onFileSaved}

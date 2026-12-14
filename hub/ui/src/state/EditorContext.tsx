@@ -119,6 +119,7 @@ export function EditorProvider({ children }: { children: ReactNode }) {
     setStagedOps([]);
     setStagedJq('');
     setStagedBaseEtag(null);
+    setDiffOpenNonce(0);
   }, []);
 
   const confirmDiscardIfDirty = useCallback(
@@ -232,6 +233,7 @@ export function EditorProvider({ children }: { children: ReactNode }) {
         return true;
       }
       if (!confirmDiscardIfDirty('switch sheet/table')) return false;
+      setDiffOpenNonce(0);
       activeSheetRef.current = sheet;
       activeTableRef.current = table;
       setActiveSheet(sheet);
@@ -246,6 +248,7 @@ export function EditorProvider({ children }: { children: ReactNode }) {
     (path: string | null): boolean => {
       if (!path) {
         if (!confirmDiscardIfDirty('clear selection')) return false;
+        setDiffOpenNonce(0);
         selectedPathRef.current = null;
         activeSheetRef.current = undefined;
         activeTableRef.current = undefined;
@@ -259,6 +262,7 @@ export function EditorProvider({ children }: { children: ReactNode }) {
         if (!confirmDiscardIfDirty(`open ${path.split('/').pop() ?? path}`)) {
           return false;
         }
+        setDiffOpenNonce(0);
         selectedPathRef.current = path;
         activeSheetRef.current = undefined;
         activeTableRef.current = undefined;
@@ -287,6 +291,7 @@ export function EditorProvider({ children }: { children: ReactNode }) {
         if (!confirmDiscardIfDirty(`open ${path.split('/').pop() ?? path}`)) {
           return false;
         }
+        setDiffOpenNonce(0);
         selectedPathRef.current = path;
         activeSheetRef.current = sheet;
         activeTableRef.current = table;
@@ -299,6 +304,7 @@ export function EditorProvider({ children }: { children: ReactNode }) {
         setFileError(null);
       } else if (!sameScope) {
         if (!confirmDiscardIfDirty('switch sheet/table')) return false;
+        setDiffOpenNonce(0);
         activeSheetRef.current = sheet;
         activeTableRef.current = table;
         setActiveSheet(sheet);
@@ -323,6 +329,7 @@ export function EditorProvider({ children }: { children: ReactNode }) {
       const nextTabs = currentTabs.filter((p) => p !== path);
       setOpenTabs(nextTabs);
       if (isClosingActive) {
+        setDiffOpenNonce(0);
         const fallback =
           nextTabs.length > 0
             ? nextTabs[Math.min(idx, nextTabs.length - 1)]

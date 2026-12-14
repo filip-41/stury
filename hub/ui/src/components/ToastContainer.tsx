@@ -1,4 +1,5 @@
-import { useState, type CSSProperties } from 'react';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import { createPortal } from 'react-dom';
 import { AlertCircle, AlertTriangle, CheckCircle2, Info, X } from 'lucide-react';
 import type { ToastItem } from '../types';
 import { useToastActions, useToastState } from '../state/ToastContext';
@@ -15,6 +16,19 @@ function ToastCard({
   onResume: (id: string) => void;
 }) {
   const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const paused = hovered || focused;
+  const wasPausedRef = useRef(false);
+
+  useEffect(() => {
+    if (paused && !wasPausedRef.current) {
+      wasPausedRef.current = true;
+      onPause(toast.id);
+    } else if (!paused && wasPausedRef.current) {
+      wasPausedRef.current = false;
+      onResume(toast.id);
+    }
+  }, [paused, toast.id, onPause, onResume]);
 
   const icon =
     toast.kind === 'success' ? (
@@ -49,13 +63,13 @@ function ToastCard({
 
   return (
     <div
-      onMouseEnter={() => {
-        setHovered(true);
-        onPause(toast.id);
-      }}
-      onMouseLeave={() => {
-        setHovered(false);
-        onResume(toast.id);
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      onFocus={() => setFocused(true)}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setFocused(false);
+        }
       }}
       className={`${
         toast.closing ? 'animate-toast-out pointer-events-none' : 'animate-toast-in pointer-events-auto'
@@ -99,7 +113,7 @@ function ToastCard({
         style={
           {
             '--toast-duration': `${durationMs}ms`,
-            animationPlayState: hovered ? 'paused' : 'running',
+            animationPlayState: paused ? 'paused' : 'running',
           } as CSSProperties
         }
         className={`animate-toast-progress absolute bottom-0 left-0 right-0 h-[2px] ${barCls}`}
@@ -114,10 +128,10 @@ export function ToastContainer() {
 
   if (toasts.length === 0) return null;
 
-  return (
+  return createPortal(
     <div
       aria-live="polite"
-      className="fixed bottom-[calc(0.75rem+env(safe-area-inset-bottom))] md:bottom-4 right-3 md:right-4 z-50 flex flex-col gap-2 w-[calc(100vw-1.5rem)] max-w-sm pointer-events-none"
+      className="fixed bottom-[calc(0.75rem+env(safe-area-inset-bottom))] md:bottom-4 right-3 md:right-4 z-[70] flex flex-col gap-2 w-[calc(100vw-1.5rem)] max-w-sm pointer-events-none"
     >
       {toasts.map((t) => (
         <ToastCard
@@ -128,6 +142,7 @@ export function ToastContainer() {
           onResume={resumeToast}
         />
       ))}
-    </div>
+    </div>,
+    document.body,
   );
 }

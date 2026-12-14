@@ -143,7 +143,7 @@ export function Modal({
       }}
       className={`${
         exiting ? 'animate-backdrop-out pointer-events-none' : 'animate-backdrop-in'
-      } fixed inset-0 z-50 bg-surface/80 backdrop-blur-[2px] flex justify-center p-2.5 sm:p-4 ${alignClass}`}
+      } fixed inset-0 z-[60] bg-surface/80 backdrop-blur-[2px] flex justify-center p-2.5 sm:p-4 ${alignClass}`}
     >
       <div
         ref={panelRef}

@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import type { McpConfigResponse, SourceInfo, WorkspaceInfo } from '../types';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
+import { hasOpenModal } from './ui/Modal';
 import { RelativeTime } from './ui/RelativeTime';
 
 interface StatusIndicatorsProps {
@@ -69,14 +70,18 @@ export function StatusIndicators({
         Math.min(rect.right + 10, window.innerWidth - POPOVER_W - pad),
       );
       const top = Math.max(pad, Math.min(rect.bottom - measuredH, maxTop));
-      setCoords({ left, top });
+      setCoords((prev) =>
+        prev && prev.left === left && prev.top === top ? prev : { left, top },
+      );
     } else {
       const left = Math.max(
         pad,
         Math.min(rect.right - POPOVER_W, window.innerWidth - POPOVER_W - pad),
       );
       const top = Math.max(pad, Math.min(rect.bottom + 8, maxTop));
-      setCoords({ left, top });
+      setCoords((prev) =>
+        prev && prev.left === left && prev.top === top ? prev : { left, top },
+      );
     }
   }, [placement]);
 
@@ -116,7 +121,7 @@ export function StatusIndicators({
 
   useEffect(() => {
     if (!open) return;
-    const onDocDown = (e: MouseEvent) => {
+    const onDocDown = (e: PointerEvent) => {
       const t = e.target as Node;
       if (
         triggerRef.current?.contains(t) ||
@@ -128,6 +133,7 @@ export function StatusIndicators({
       setOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
+      if (hasOpenModal()) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
@@ -137,11 +143,11 @@ export function StatusIndicators({
       }
     };
     const onResize = () => computeCoords();
-    document.addEventListener('mousedown', onDocDown);
+    document.addEventListener('pointerdown', onDocDown);
     window.addEventListener('keydown', onKey, true);
     window.addEventListener('resize', onResize);
     return () => {
-      document.removeEventListener('mousedown', onDocDown);
+      document.removeEventListener('pointerdown', onDocDown);
       window.removeEventListener('keydown', onKey, true);
       window.removeEventListener('resize', onResize);
     };
@@ -258,7 +264,7 @@ export function StatusIndicators({
               placement === 'right'
                 ? 'animate-popover-right'
                 : 'animate-popover-down-end'
-            } fixed z-[65] max-h-[calc(100dvh-20px)] overflow-y-auto rounded-md border border-outline bg-surface-container shadow-2xl p-3 text-xs divide-y divide-outline-variant`}
+            } fixed z-50 max-h-[calc(100dvh-20px)] overflow-y-auto rounded-md border border-outline bg-surface-container shadow-2xl p-3 text-xs divide-y divide-outline-variant`}
           >
             {/* MCP */}
             <div className="pb-2.5 space-y-2">

@@ -48,7 +48,7 @@ export function DesktopIconRail({
           <span
             aria-hidden="true"
             style={{
-              transform: `translate3d(0, ${activeIdx * 42}px, 0)`,
+              transform: `translate3d(0, calc(${activeIdx} * 2.625rem), 0)`,
             }}
             className="pointer-events-none absolute left-0 top-1.5 h-6 w-[2px] rounded-r-full bg-primary shadow-[0_0_8px_rgba(4,242,246,0.55)] transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] z-10"
           />

@@ -55,6 +55,21 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  // Sweep timers for any toasts evicted or removed (keeps state updaters 100% pure)
+  useEffect(() => {
+    const activeIds = new Set(toasts.map((t) => t.id));
+    for (const id of Array.from(timersRef.current.keys())) {
+      if (!activeIds.has(id)) {
+        clearTimer(id);
+      }
+    }
+    for (const id of Array.from(exitTimersRef.current.keys())) {
+      if (!activeIds.has(id)) {
+        clearTimer(id);
+      }
+    }
+  }, [toasts, clearTimer]);
+
   useEffect(() => {
     const map = timersRef.current;
     const exitMap = exitTimersRef.current;
@@ -151,16 +166,11 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           ...prev,
           { id, kind, title, detail, action, durationMs, closing: false },
         ];
-        if (next.length > 4) {
-          const evicted = next.slice(0, next.length - 4);
-          for (const item of evicted) clearTimer(item.id);
-          return next.slice(-4);
-        }
-        return next;
+        return next.length > 4 ? next.slice(-4) : next;
       });
       scheduleAutoDismiss(id, durationMs);
     },
-    [clearTimer, scheduleAutoDismiss],
+    [scheduleAutoDismiss],
   );
 
   const stateValue = useMemo(() => ({ toasts }), [toasts]);

@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronLeft, ChevronRight, Search } from 'lucide-react';
 import type { FileDataResponse, InspectInfo, StagedOp } from '../types';
 import { escapeJsonPointer } from '../api';
@@ -66,18 +66,27 @@ const CellInput = memo(function CellInput({
   onCancel: () => void;
 }) {
   const [draft, setDraft] = useState(initialValue);
+  const doneRef = useRef(false);
 
   return (
     <input
       autoFocus
       value={draft}
       onChange={(e) => setDraft(e.target.value)}
-      onBlur={() => onCommit(draft)}
+      onBlur={() => {
+        if (doneRef.current) return;
+        doneRef.current = true;
+        onCommit(draft);
+      }}
       onKeyDown={(e) => {
         if (e.key === 'Enter') {
+          if (doneRef.current) return;
+          doneRef.current = true;
           e.preventDefault();
           onCommit(draft);
         } else if (e.key === 'Escape') {
+          if (doneRef.current) return;
+          doneRef.current = true;
           e.preventDefault();
           e.stopPropagation();
           onCancel();
@@ -119,6 +128,11 @@ export function DataView({
     setEditingCell(null);
     setRowSearch('');
   }, [data?.path, activeSheet, activeTable, offset]);
+
+  // Close inline cell editor if underlying file ETag reloads (preserving rowSearch)
+  useEffect(() => {
+    setEditingCell(null);
+  }, [data?.etag]);
 
   const stagedByPointer = useMemo(() => {
     const map = new Map<string, StagedOp>();
@@ -545,11 +559,6 @@ export function DataView({
 
 const DEFAULT_NODE_BUDGET = 400;
 
-interface TreeBudget {
-  remaining: number;
-  truncatedCount: number;
-}
-
 function renderScalar(value: unknown) {
   if (value === null || value === undefined) {
     return <span className="font-mono text-xs text-outline italic">null</span>;
@@ -581,7 +590,7 @@ function TreeBranch({
   pointer,
   depth,
   readOnly,
-  budget,
+  visibleCounts,
   expandedMap,
   onToggleExpand,
   onPickPointer,
@@ -590,7 +599,7 @@ function TreeBranch({
   pointer: string;
   depth: number;
   readOnly: boolean;
-  budget: TreeBudget;
+  visibleCounts: ReadonlyMap<string, number>;
   expandedMap: Record<string, boolean>;
   onToggleExpand: (ptr: string, currentlyOpen: boolean) => void;
   onPickPointer: (p: string) => void;
@@ -603,16 +612,8 @@ function TreeBranch({
     ? value.map((v, i) => [String(i), v] as const)
     : Object.entries(value as Record<string, unknown>);
 
-  const renderedEntries: Array<readonly [string, unknown]> = [];
-  for (const entry of entries) {
-    if (budget.remaining <= 0) {
-      budget.truncatedCount += entries.length - renderedEntries.length;
-      break;
-    }
-    budget.remaining -= 1;
-    renderedEntries.push(entry);
-  }
-
+  const visibleCount = visibleCounts.get(pointer) ?? 0;
+  const renderedEntries = entries.slice(0, visibleCount);
   const omittedHere = entries.length - renderedEntries.length;
 
   return (
@@ -684,7 +685,7 @@ function TreeBranch({
                   pointer={nextPtr}
                   depth={depth + 1}
                   readOnly={readOnly}
-                  budget={budget}
+                  visibleCounts={visibleCounts}
                   expandedMap={expandedMap}
                   onToggleExpand={onToggleExpand}
                   onPickPointer={onPickPointer}
@@ -730,7 +731,46 @@ export function StructuredTree({
     [],
   );
 
-  const budget: TreeBudget = { remaining: nodeBudget, truncatedCount: 0 };
+  // Pure precomputation of per-branch node limits (StrictMode-safe)
+  const { visibleCounts, truncatedCount, renderedCount } = useMemo(() => {
+    const counts = new Map<string, number>();
+    let remaining = nodeBudget;
+    let truncated = 0;
+
+    const visit = (val: unknown, ptr: string, depth: number) => {
+      if (val === null || val === undefined || typeof val !== 'object') return;
+      const entries = Array.isArray(val)
+        ? val.map((v, i) => [String(i), v] as const)
+        : Object.entries(val as Record<string, unknown>);
+
+      const take = Math.min(entries.length, remaining);
+      counts.set(ptr, take);
+      remaining -= take;
+      if (take < entries.length) {
+        truncated += entries.length - take;
+      }
+
+      const defaultOpen = depth < 2;
+      for (let i = 0; i < take; i += 1) {
+        const [k, v] = entries[i];
+        if (v !== null && typeof v === 'object') {
+          const nextPtr = `${ptr}/${escapeJsonPointer(k)}`;
+          const isOpen =
+            nextPtr in expandedMap ? expandedMap[nextPtr] : defaultOpen;
+          if (isOpen) {
+            visit(v, nextPtr, depth + 1);
+          }
+        }
+      }
+    };
+
+    visit(value, pointer, 0);
+    return {
+      visibleCounts: counts,
+      truncatedCount: truncated,
+      renderedCount: nodeBudget - remaining,
+    };
+  }, [value, pointer, expandedMap, nodeBudget]);
 
   return (
     <div className="space-y-3">
@@ -739,15 +779,15 @@ export function StructuredTree({
         pointer={pointer}
         depth={0}
         readOnly={readOnly}
-        budget={budget}
+        visibleCounts={visibleCounts}
         expandedMap={expandedMap}
         onToggleExpand={handleToggleExpand}
         onPickPointer={onPickPointer}
       />
-      {budget.truncatedCount > 0 && (
+      {truncatedCount > 0 && (
         <div className="pt-2 flex items-center gap-2.5 text-xs">
           <span className="font-mono text-[11px] text-on-surface-variant">
-            Rendered {nodeBudget.toLocaleString()} nodes ({budget.truncatedCount.toLocaleString()} more collapsed)
+            Rendered {renderedCount.toLocaleString()} nodes ({truncatedCount.toLocaleString()} more collapsed)
           </span>
           <button
             type="button"

@@ -74,9 +74,9 @@ const QueryResultTable = memo(function QueryResultTable({
             <th className="w-10 px-3 py-2 text-right font-mono text-[10px] text-on-surface-variant border-r border-outline-variant/60">
               #
             </th>
-            {columns.map((c) => (
+            {columns.map((c, colIdx) => (
               <th
-                key={c}
+                key={`${colIdx}:${c}`}
                 className="px-3.5 py-2 text-left font-semibold text-on-surface border-r border-outline-variant/60 whitespace-nowrap"
               >
                 {c}
@@ -96,11 +96,11 @@ const QueryResultTable = memo(function QueryResultTable({
                 <td className="px-3 py-1.5 text-right font-mono text-[10px] text-on-surface-variant/80 border-r border-outline-variant/40 tabular-nums">
                   {i + 1}
                 </td>
-                {columns.map((c) => {
+                {columns.map((c, colIdx) => {
                   const v = obj[c];
                   return (
                     <td
-                      key={c}
+                      key={`${colIdx}:${c}`}
                       className="px-3.5 py-1.5 border-r border-outline-variant/40 font-mono text-[12px] text-on-surface max-w-sm truncate"
                     >
                       {v === null || v === undefined ? (
@@ -150,11 +150,13 @@ function QueryTableSkeleton() {
 }
 
 interface QueryViewProps {
+  isActive?: boolean;
   lang: QueryLang;
   onLangChange: (lang: QueryLang) => void;
   expr: string;
   onExprChange: (next: string) => void;
   runNonce: number;
+  onConsumeRunNonce?: () => void;
   reloadNonce?: number;
   activeFile: FileEntry | null;
   onSelectInputFile: (path: string | null) => void;
@@ -175,11 +177,13 @@ interface QueryViewProps {
 }
 
 export function QueryView({
+  isActive = true,
   lang,
   onLangChange,
   expr,
   onExprChange,
   runNonce,
+  onConsumeRunNonce,
   reloadNonce = 0,
   activeFile,
   onSelectInputFile,
@@ -278,16 +282,32 @@ export function QueryView({
     [lang, expr, inputPath],
   );
 
-  // StrictMode-safe monotonic runNonce execution (e.g. Pool -> Query File)
+  const langRef = useRef(lang);
+  langRef.current = lang;
+  const exprRef = useRef(expr);
+  exprRef.current = expr;
+  const executeRef = useRef(execute);
+  executeRef.current = execute;
+  const onConsumeRunNonceRef = useRef(onConsumeRunNonce);
+  onConsumeRunNonceRef.current = onConsumeRunNonce;
+
+  // StrictMode-safe monotonic runNonce execution keyed strictly on [runNonce]
   useEffect(() => {
     if (runNonce === 0 || runNonce === lastHandledNonceRef.current) return;
     const prevNonce = lastHandledNonceRef.current;
     lastHandledNonceRef.current = runNonce;
     let settled = false;
-    void execute(lang, expr).finally(() => {
-      settled = true;
-    });
+    let cleanedUp = false;
+    void executeRef
+      .current(langRef.current, exprRef.current)
+      .finally(() => {
+        settled = true;
+        if (!cleanedUp) {
+          onConsumeRunNonceRef.current?.();
+        }
+      });
     return () => {
+      cleanedUp = true;
       if (!settled) {
         queryAbortRef.current?.abort();
         queryAbortRef.current = null;
@@ -295,16 +315,16 @@ export function QueryView({
         setRunning(false);
       }
     };
-  }, [runNonce, execute, lang, expr]);
+  }, [runNonce]);
 
-  // Live query preview (350ms debounce, cancels in-flight requests)
+  // Live query preview (350ms debounce, cancels in-flight requests, gated on isActive)
   useEffect(() => {
-    if (!livePreview || !expr.trim()) return;
+    if (!isActive || !livePreview || !expr.trim()) return;
     const timer = window.setTimeout(() => {
       void execute(lang, expr);
     }, 350);
     return () => window.clearTimeout(timer);
-  }, [livePreview, lang, expr, inputPath, execute]);
+  }, [isActive, livePreview, lang, expr, inputPath, execute]);
 
   // Cleanup in-flight requests on unmount
   useEffect(() => {
@@ -408,13 +428,9 @@ export function QueryView({
     fmtOpts.sharedWriteFields,
   ]);
 
-  // Load preview file contents keyed on previewPath & reloadNonce
+  // Load preview file contents keyed on previewPath & reloadNonce (keep stale content while exiting!)
   useEffect(() => {
-    if (!previewPath) {
-      setPreviewRaw(null);
-      setPreviewData(null);
-      return;
-    }
+    if (!previewPath) return;
     const ctrl = new AbortController();
     setPreviewRaw(null);
     setPreviewData(null);
@@ -437,6 +453,16 @@ export function QueryView({
       });
     return () => ctrl.abort();
   }, [previewPath, previewIsBinaryTabular, reloadNonce]);
+
+  // Clear preview contents only after exit animation finishes unmounting
+  useEffect(() => {
+    if (!previewPresence.mounted) {
+      setPreviewRaw(null);
+      setPreviewData(null);
+      setPreviewLoading(false);
+      lastPreviewFileRef.current = null;
+    }
+  }, [previewPresence.mounted]);
 
   // Keep side effects out of React state updaters
   const toggleLivePreview = () => {
@@ -559,6 +585,32 @@ export function QueryView({
     return meta?.ext ?? fmtOpts.target.split(':')[0];
   }, [fmtOpts.target]);
 
+  const exportOpen = exportModalOpen && Boolean(formattedRes);
+  const exportModalPresence = usePresence(exportOpen, 160);
+  const lastExportPayloadRef = useRef<{
+    title: string;
+    suggestedPath: string;
+    content: string;
+    isBase64: boolean;
+    byteLen: number;
+  } | null>(null);
+  if (exportOpen && formattedRes) {
+    lastExportPayloadRef.current = {
+      title: `Export Query Result (${fmtOpts.target.toUpperCase()})`,
+      suggestedPath: `query-result.${exportExt}`,
+      content: formattedRes.is_binary
+        ? (formattedRes.base64 ?? '')
+        : (formattedRes.content ?? ''),
+      isBase64: Boolean(formattedRes.is_binary),
+      byteLen: formattedRes.byte_len,
+    };
+  }
+  useEffect(() => {
+    if (!exportModalPresence.mounted) {
+      lastExportPayloadRef.current = null;
+    }
+  }, [exportModalPresence.mounted]);
+
   const previewNativeSnippet = useMemo(() => {
     if (!previewRaw?.content) return '';
     return previewRaw.content.split('\n').slice(0, 200).join('\n');
@@ -594,7 +646,7 @@ export function QueryView({
   );
 
   return (
-    <div className="flex h-full bg-surface overflow-hidden relative">
+    <div className="animate-view-in flex h-full bg-surface overflow-hidden relative">
       {/* Main Query Canvas */}
       <div className="flex-1 min-w-0 flex flex-col h-full overflow-hidden">
         {/* Query Toolbar */}
@@ -695,7 +747,7 @@ export function QueryView({
             value={expr}
             onChange={(e) => onExprChange(e.target.value)}
             onKeyDown={(e) => {
-              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+              if (isActive && (e.metaKey || e.ctrlKey) && e.key === 'Enter') {
                 e.preventDefault();
                 void execute();
               }
@@ -942,8 +994,8 @@ export function QueryView({
           className={`${
             previewPresence.exiting
               ? 'animate-drawer-right-out pointer-events-none'
-              : 'animate-drawer-right-in'
-          } absolute inset-y-0 right-0 lg:static z-20 w-full max-w-[400px] lg:w-[380px] shrink-0 bg-surface-container-low border-l border-outline-variant flex flex-col shadow-2xl lg:shadow-none`}
+              : 'animate-drawer-right-in lg:static lg:shadow-none'
+          } absolute inset-y-0 right-0 z-20 w-full max-w-[400px] lg:w-[380px] shrink-0 bg-surface-container-low border-l border-outline-variant flex flex-col shadow-2xl`}
         >
           <header className="px-3.5 py-2.5 border-b border-outline-variant flex items-center justify-between gap-2 shrink-0">
             <div className="min-w-0 flex items-center gap-2">
@@ -1035,9 +1087,9 @@ export function QueryView({
                 <table className="w-full border-collapse text-[11px] font-mono">
                   <thead className="sticky top-0 z-10 bg-surface-container-low shadow-[inset_0_-1px_0_var(--color-outline-variant)]">
                     <tr>
-                      {previewData.page.headers.map((h) => (
+                      {previewData.page.headers.map((h, colIdx) => (
                         <th
-                          key={h}
+                          key={`${colIdx}:${h}`}
                           className="px-2.5 py-1.5 text-left font-semibold text-on-surface border-r border-outline-variant/60 whitespace-nowrap"
                         >
                           {h}
@@ -1061,7 +1113,7 @@ export function QueryView({
                                 : undefined;
                             return (
                               <td
-                                key={h}
+                                key={`${ci}:${h}`}
                                 className="px-2.5 py-1 border-r border-outline-variant/40 text-on-surface-variant max-w-[140px] truncate"
                               >
                                 {v === null || v === undefined
@@ -1201,19 +1253,15 @@ export function QueryView({
         </footer>
       </Modal>
 
-      {/* Conditionally mounted Save Query Output Modal (never stringifies rows while typing!) */}
-      {exportModalOpen && formattedRes && (
+      {/* Presence-mounted Save Query Output Modal (preserves 160ms exit, zero work when closed) */}
+      {exportModalPresence.mounted && lastExportPayloadRef.current && (
         <SaveToWorkspaceModal
-          open={exportModalOpen}
-          title={`Export Query Result (${fmtOpts.target.toUpperCase()})`}
-          suggestedPath={`query-result.${exportExt}`}
-          content={
-            formattedRes.is_binary
-              ? (formattedRes.base64 ?? '')
-              : (formattedRes.content ?? '')
-          }
-          isBase64={Boolean(formattedRes.is_binary)}
-          byteLen={formattedRes.byte_len}
+          open={exportOpen}
+          title={lastExportPayloadRef.current.title}
+          suggestedPath={lastExportPayloadRef.current.suggestedPath}
+          content={lastExportPayloadRef.current.content}
+          isBase64={lastExportPayloadRef.current.isBase64}
+          byteLen={lastExportPayloadRef.current.byteLen}
           readOnly={readOnly}
           onClose={() => setExportModalOpen(false)}
           onSaved={(res, openInTab) => onFileSaved(res, openInTab)}

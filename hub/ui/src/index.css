@@ -260,7 +260,7 @@
 }
 
 .animate-spin-smooth {
-  animation: spin-smooth 0.65s var(--ease-out-expo) infinite;
+  animation: spin-smooth 0.75s linear infinite;
 }
 
 @keyframes view-in {
@@ -275,7 +275,7 @@
 }
 
 .animate-view-in {
-  animation: view-in 170ms var(--ease-out-expo) both;
+  animation: view-in 170ms var(--ease-out-expo) backwards;
 }
 
 /* Backdrop enter / exit */
@@ -298,7 +298,7 @@
 }
 
 .animate-backdrop-in {
-  animation: backdrop-in 160ms var(--ease-out-expo) both;
+  animation: backdrop-in 160ms var(--ease-out-expo) backwards;
 }
 
 .animate-backdrop-out {
@@ -329,7 +329,7 @@
 }
 
 .animate-modal-in {
-  animation: modal-in 190ms var(--ease-out-expo) both;
+  animation: modal-in 190ms var(--ease-out-expo) backwards;
 }
 
 .animate-modal-out {
@@ -371,22 +371,22 @@
 }
 
 .animate-popover-in {
-  animation: popover-in 145ms var(--ease-out-expo) both;
+  animation: popover-in 145ms var(--ease-out-expo) backwards;
 }
 
 .animate-popover-right {
   transform-origin: left center;
-  animation: popover-right 155ms var(--ease-out-expo) both;
+  animation: popover-right 155ms var(--ease-out-expo) backwards;
 }
 
 .animate-popover-down-end {
   transform-origin: top right;
-  animation: popover-down 150ms var(--ease-out-expo) both;
+  animation: popover-down 150ms var(--ease-out-expo) backwards;
 }
 
 .animate-popover-down-start {
   transform-origin: top left;
-  animation: popover-down 150ms var(--ease-out-expo) both;
+  animation: popover-down 150ms var(--ease-out-expo) backwards;
 }
 
 /* Drawers enter / exit */
@@ -413,7 +413,7 @@
 }
 
 .animate-drawer-right-in {
-  animation: drawer-right-in 190ms var(--ease-out-expo) both;
+  animation: drawer-right-in 190ms var(--ease-out-expo) backwards;
 }
 
 .animate-drawer-right-out {
@@ -443,7 +443,7 @@
 }
 
 .animate-drawer-left-in {
-  animation: drawer-left-in 210ms var(--ease-out-expo) both;
+  animation: drawer-left-in 210ms var(--ease-out-expo) backwards;
 }
 
 .animate-drawer-left-out {
@@ -483,7 +483,7 @@
 }
 
 .animate-toast-in {
-  animation: toast-in 190ms var(--ease-out-expo) both;
+  animation: toast-in 190ms var(--ease-out-expo) backwards;
 }
 
 .animate-toast-out {
@@ -509,7 +509,7 @@
 }
 
 .animate-check-pop {
-  animation: check-pop 200ms var(--ease-spring-pop) both;
+  animation: check-pop 200ms var(--ease-spring-pop) backwards;
 }
 
 /* Subtle non-blocking stagger for card grids and lists (25ms step, capped at 7) */
@@ -525,7 +525,7 @@
 }
 
 .animate-stagger-in {
-  animation: stagger-in 180ms var(--ease-out-expo) both;
+  animation: stagger-in 180ms var(--ease-out-expo) backwards;
   animation-delay: calc(var(--stagger-idx, 0) * 25ms);
 }
 
@@ -576,6 +576,7 @@
   *::before,
   *::after {
     animation-duration: 0.01ms !important;
+    animation-delay: 0ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;

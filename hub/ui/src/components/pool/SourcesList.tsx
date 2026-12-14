@@ -1,4 +1,4 @@
-import { useMemo, type CSSProperties } from 'react';
+import { useEffect, useMemo, useRef, type CSSProperties } from 'react';
 import { Pause, Play, Plus, RefreshCw, Settings2, Trash2 } from 'lucide-react';
 import type { ExposureRule, SourceInfo } from '../../types';
 import { formatBytes } from '../../api';
@@ -54,6 +54,13 @@ export function SourcesList({
   onOpenConnectModal,
   onNavigatePool,
 }: SourcesListProps) {
+  // Only stagger source rows on initial mount, never when switching filter tabs
+  const hasMountedRef = useRef(false);
+  useEffect(() => {
+    if (sources.length > 0) hasMountedRef.current = true;
+  }, [sources.length]);
+  const shouldStagger = !hasMountedRef.current;
+
   const activeSourcesCount = useMemo(
     () => sources.filter((s) => !s.paused).length,
     [sources],
@@ -165,8 +172,14 @@ export function SourcesList({
               return (
                 <div
                   key={src.id}
-                  style={{ '--stagger-idx': Math.min(idx, 7) } as CSSProperties}
-                  className={`animate-stagger-in connected-source-row rounded-md border border-outline-variant bg-surface-container-low hover:border-outline p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                  style={
+                    shouldStagger
+                      ? ({ '--stagger-idx': Math.min(idx, 7) } as CSSProperties)
+                      : undefined
+                  }
+                  className={`${
+                    shouldStagger ? 'animate-stagger-in ' : ''
+                  }connected-source-row rounded-md border border-outline-variant bg-surface-container-low hover:border-outline p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
                     isSyncing ? 'is-syncing-row' : ''
                   }`}
                 >

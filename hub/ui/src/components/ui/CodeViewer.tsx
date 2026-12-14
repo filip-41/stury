@@ -6,6 +6,15 @@ import { useCopyFeedback } from '../../hooks/useCopyFeedback';
 const VIRTUALIZE_THRESHOLD = 200;
 const OVERSCAN_LINES = 30;
 const WRAPPED_PAGE_STEP = 500;
+const SCROLL_BLOCK_LINES = 10;
+const TOKEN_CACHE_MAX = 2000;
+
+function quantizeVisibleStart(scrollTop: number, rowHeight: number): number {
+  return (
+    Math.floor(scrollTop / (rowHeight * SCROLL_BLOCK_LINES)) *
+    SCROLL_BLOCK_LINES
+  );
+}
 
 export interface CodeViewerProps {
   content: string;
@@ -71,7 +80,7 @@ export function CodeViewer({
   useEffect(() => {
     const el = scrollRef.current;
     if (!el || !shouldVirtualize) return;
-    setVisibleStart(Math.floor(el.scrollTop / rowHeight));
+    setVisibleStart(quantizeVisibleStart(el.scrollTop, rowHeight));
     setViewportH(el.clientHeight || 600);
     if (typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver((entries) => {
@@ -90,9 +99,13 @@ export function CodeViewer({
       const cap = wrapLines && lineCount > wrappedLimit ? wrappedLimit : lineCount;
       return { startIdx: 0, endIdx: cap };
     }
+    const clampedStart = Math.min(visibleStart, Math.max(0, lineCount - 1));
     const visibleCount = Math.ceil(viewportH / rowHeight);
-    const s = Math.max(0, visibleStart - OVERSCAN_LINES);
-    const e = Math.min(lineCount, visibleStart + visibleCount + OVERSCAN_LINES);
+    const s = Math.max(0, clampedStart - OVERSCAN_LINES);
+    const e = Math.min(
+      lineCount,
+      clampedStart + visibleCount + SCROLL_BLOCK_LINES + OVERSCAN_LINES,
+    );
     return { startIdx: s, endIdx: e };
   }, [shouldVirtualize, wrapLines, lineCount, wrappedLimit, visibleStart, rowHeight, viewportH]);
 
@@ -102,6 +115,10 @@ export function CodeViewer({
       let cached = tokenCache.get(idx);
       if (!cached) {
         cached = tokenizeCodeLine(lines[idx], format);
+        if (tokenCache.size >= TOKEN_CACHE_MAX) {
+          const oldest = tokenCache.keys().next().value;
+          if (oldest !== undefined) tokenCache.delete(oldest);
+        }
         tokenCache.set(idx, cached);
       }
       out.push(cached);
@@ -167,7 +184,10 @@ export function CodeViewer({
         onScroll={
           shouldVirtualize
             ? (e) => {
-                const next = Math.floor(e.currentTarget.scrollTop / rowHeight);
+                const next = quantizeVisibleStart(
+                  e.currentTarget.scrollTop,
+                  rowHeight,
+                );
                 setVisibleStart((prev) => (prev === next ? prev : next));
               }
             : undefined

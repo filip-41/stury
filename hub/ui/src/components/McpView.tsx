@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type CSSProperties } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
   Activity,
   Check,
@@ -198,6 +198,17 @@ export function McpView({
   const autoSync = mcpConfig?.auto_sync ?? workspace?.auto_sync ?? true;
   const mcpTools = mcpConfig?.tools ?? [];
   const enabledCount = mcpTools.filter((t) => t.enabled).length;
+
+  // Only stagger tool cards on initial gateway reveal, never on filter/search updates
+  const hasMountedGatewayRef = useRef(false);
+  useEffect(() => {
+    if (subView === 'gateway') {
+      if (mcpTools.length > 0) hasMountedGatewayRef.current = true;
+    } else {
+      hasMountedGatewayRef.current = false;
+    }
+  }, [subView, mcpTools.length]);
+  const shouldStaggerTools = !hasMountedGatewayRef.current;
   const mcpHttpUrl = `${window.location.origin}${mcpConfig?.endpoint_path ?? workspace?.mcp_endpoint ?? '/mcp'}`;
   const mcpStdioCmd =
     mcpConfig?.stdio_command ??
@@ -296,7 +307,10 @@ export function McpView({
 
   if (subView === 'activity') {
     return (
-      <div className="animate-view-in h-full flex flex-col bg-surface overflow-hidden">
+      <div
+        key="activity"
+        className="animate-view-in h-full flex flex-col bg-surface overflow-hidden"
+      >
         {/* Filter Sub-bar */}
         <div className="px-4 md:px-6 py-2.5 border-b border-outline-variant bg-surface-container-low/50 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
           <div className="flex flex-wrap items-center gap-2">
@@ -519,7 +533,10 @@ export function McpView({
 
   // ---- Gateway & Tools Subview (Item 7)
   return (
-    <div className="animate-view-in h-full overflow-y-auto bg-surface">
+    <div
+      key="gateway"
+      className="animate-view-in h-full overflow-y-auto bg-surface"
+    >
       <div className="max-w-5xl px-4 md:px-8 py-6 space-y-6">
         {/* Hero MCP Endpoint Banner */}
         <section className="rounded-md border border-outline-variant bg-surface-container-low p-4 md:p-5 space-y-4">
@@ -752,8 +769,14 @@ export function McpView({
                 return (
                   <div
                     key={raw.id}
-                    style={{ '--stagger-idx': Math.min(idx, 7) } as CSSProperties}
-                    className={`animate-stagger-in rounded-md border p-4 flex flex-col justify-between gap-3 transition-all ${
+                    style={
+                      shouldStaggerTools
+                        ? ({ '--stagger-idx': Math.min(idx, 7) } as CSSProperties)
+                        : undefined
+                    }
+                    className={`${
+                      shouldStaggerTools ? 'animate-stagger-in ' : ''
+                    }rounded-md border p-4 flex flex-col justify-between gap-3 transition-all ${
                       raw.enabled
                         ? 'bg-surface-container-low border-outline-variant hover:border-outline'
                         : 'bg-surface-container-low/40 border-outline-variant/60 opacity-75'

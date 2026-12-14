@@ -71,6 +71,7 @@ function AppShell() {
   const [connectModalOpen, setConnectModalOpen] = useState(false);
 
   const mobileDrawerPresence = usePresence(mobileDrawerOpen, 170);
+  const quickCmdPresence = usePresence(quickCmdOpen, 160);
 
   // Initialize default SQL query from first file unless user already edited queryExpr
   useEffect(() => {
@@ -233,6 +234,7 @@ function AppShell() {
   const handleQueryFile = useCallback((path: string) => {
     queryInitRef.current = true;
     queryEditedRef.current = true;
+    setActiveSavedQueryId(null);
     setQueryInputPath(path);
     setQueryLang('sql');
     setQueryExpr(`SELECT * FROM '${escapeSqlPath(path)}' LIMIT 25`);
@@ -240,6 +242,10 @@ function AppShell() {
     setQueryRunNonce(queryNonceRef.current);
     setSection('query');
     setMobileDrawerOpen(false);
+  }, []);
+
+  const consumeQueryRunNonce = useCallback(() => {
+    setQueryRunNonce(0);
   }, []);
 
   const handleValidateFile = useCallback(
@@ -389,19 +395,17 @@ function AppShell() {
         aria-hidden={sidebarCollapsed || undefined}
         inert={sidebarCollapsed || undefined}
         className={`hidden md:flex shrink-0 flex-col h-full bg-surface-container-low overflow-hidden transition-[width] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] ${
-          sidebarCollapsed
-            ? 'w-0 border-r-0'
-            : 'w-[248px] border-r border-outline-variant'
+          sidebarCollapsed ? 'w-0' : 'w-[248px]'
         }`}
       >
         <div
-          className={`w-[248px] h-full min-h-0 flex flex-col transition-[opacity,transform] duration-180 ease-[cubic-bezier(0.16,1,0.3,1)] ${
+          className={`w-[248px] h-full min-h-0 flex flex-col border-r border-outline-variant transition-[opacity,transform] duration-180 ease-[cubic-bezier(0.16,1,0.3,1)] ${
             sidebarCollapsed
               ? 'opacity-0 -translate-x-2 pointer-events-none'
               : 'opacity-100 translate-x-0'
           }`}
         >
-          <ContextualSidebar {...sidebarProps} />
+          <ContextualSidebar {...sidebarProps} sidebarCollapsed={sidebarCollapsed} />
         </div>
       </aside>
 
@@ -418,7 +422,7 @@ function AppShell() {
             mobileDrawerPresence.exiting
               ? 'animate-backdrop-out pointer-events-none'
               : 'animate-backdrop-in'
-          } md:hidden fixed inset-0 z-50 bg-surface/75 backdrop-blur-[2px] flex`}
+          } md:hidden fixed inset-0 z-40 bg-surface/75 backdrop-blur-[2px] flex`}
         >
           <aside
             ref={mobileDrawerRef}
@@ -505,6 +509,7 @@ function AppShell() {
             }}
             onQueryLangChange={setQueryLang}
             onQueryExprChange={handleUserQueryExprChange}
+            onConsumeQueryRunNonce={consumeQueryRunNonce}
             onSelectQueryInputFile={setQueryInputPath}
             onCloseQueryPreviewFile={() => setQueryPreviewPath(null)}
             onSavedQueryCreatedOrUpdated={setActiveSavedQueryId}
@@ -534,7 +539,7 @@ function AppShell() {
         />
       )}
 
-      {quickCmdOpen && (
+      {quickCmdPresence.mounted && (
         <ConnectedQuickCommandModal
           open={quickCmdOpen}
           onClose={() => setQuickCmdOpen(false)}

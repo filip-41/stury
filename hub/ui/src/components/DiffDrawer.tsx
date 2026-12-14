@@ -41,11 +41,13 @@ export function DiffDrawer({
   const [formulaProtected, setFormulaProtected] = useState(false);
   const [overwriteFormulas, setOverwriteFormulas] = useState(false);
 
-  // Monotonic nonce tracking (never reset to 0 by parent)
+  // Monotonic nonce tracking (parent resets openNonce to 0 on clearStaged / tab / scope changes)
   const lastNonceRef = useRef(0);
   const previewAbortRef = useRef<AbortController | null>(null);
 
   const count = stagedOps.length + (stagedJq.trim() ? 1 : 0);
+  const countRef = useRef(count);
+  countRef.current = count;
 
   const loadPreview = useCallback(
     async (allowFormulaOverwrite: boolean) => {
@@ -90,6 +92,9 @@ export function DiffDrawer({
     [path, etag, sheet, table, stagedOps, stagedJq],
   );
 
+  const loadPreviewRef = useRef(loadPreview);
+  loadPreviewRef.current = loadPreview;
+
   useEffect(() => {
     return () => {
       previewAbortRef.current?.abort();
@@ -97,16 +102,16 @@ export function DiffDrawer({
     };
   }, []);
 
-  // StrictMode-safe monotonic nonce trigger
+  // StrictMode-safe monotonic nonce trigger keyed strictly on [openNonce]
   useEffect(() => {
     if (openNonce === 0 || openNonce === lastNonceRef.current) return;
     const prevNonce = lastNonceRef.current;
     lastNonceRef.current = openNonce;
     let settled = false;
-    if (count > 0) {
+    if (countRef.current > 0) {
       setOverwriteFormulas(false);
       setFormulaProtected(false);
-      void loadPreview(false).finally(() => {
+      void loadPreviewRef.current(false).finally(() => {
         settled = true;
       });
     } else {
@@ -120,7 +125,7 @@ export function DiffDrawer({
         setLoading(false);
       }
     };
-  }, [openNonce, count, loadPreview]);
+  }, [openNonce]);
 
   if (count === 0) return null;
 

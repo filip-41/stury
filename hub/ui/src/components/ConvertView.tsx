@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -22,6 +22,7 @@ import {
 } from '../formats';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { useFormatOptions } from '../hooks/useFormatOptions';
+import { usePresence } from '../hooks/usePresence';
 import { BinaryOutputCard } from './ui/BinaryOutputCard';
 import { CodeViewer } from './ui/CodeViewer';
 import { FormatOptionsBar } from './ui/FormatOptionsBar';
@@ -133,6 +134,31 @@ export function ConvertView({
     () => suggestSaveFilename(activeFile.path, fmtOpts.target),
     [activeFile.path, fmtOpts.target],
   );
+
+  const saveModalPresence = usePresence(saveModalOpen, 160);
+  const lastSavePayloadRef = useRef<{
+    title: string;
+    suggestedPath: string;
+    content: string;
+    isBase64: boolean;
+    byteLen?: number;
+  } | null>(null);
+  if (saveModalOpen) {
+    lastSavePayloadRef.current = {
+      title: `Save Converted ${fmtOpts.target.toUpperCase()}`,
+      suggestedPath,
+      content: result?.is_binary
+        ? (result.base64 ?? '')
+        : (result?.content ?? ''),
+      isBase64: Boolean(result?.is_binary),
+      byteLen: result?.byte_len,
+    };
+  }
+  useEffect(() => {
+    if (!saveModalPresence.mounted) {
+      lastSavePayloadRef.current = null;
+    }
+  }, [saveModalPresence.mounted]);
 
   const actionsDisabled = loading || !result;
 
@@ -311,17 +337,15 @@ export function ConvertView({
           ))}
       </div>
 
-      {/* Portaled Save As Modal */}
-      {saveModalOpen && (
+      {/* Presence-mounted Portaled Save As Modal (preserves 160ms exit) */}
+      {saveModalPresence.mounted && lastSavePayloadRef.current && (
         <SaveToWorkspaceModal
           open={saveModalOpen}
-          title={`Save Converted ${fmtOpts.target.toUpperCase()}`}
-          suggestedPath={suggestedPath}
-          content={
-            result?.is_binary ? (result.base64 ?? '') : (result?.content ?? '')
-          }
-          isBase64={Boolean(result?.is_binary)}
-          byteLen={result?.byte_len}
+          title={lastSavePayloadRef.current.title}
+          suggestedPath={lastSavePayloadRef.current.suggestedPath}
+          content={lastSavePayloadRef.current.content}
+          isBase64={lastSavePayloadRef.current.isBase64}
+          byteLen={lastSavePayloadRef.current.byteLen}
           readOnly={readOnly}
           onClose={() => setSaveModalOpen(false)}
           onSaved={(res, openInTab) => {

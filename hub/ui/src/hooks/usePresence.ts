@@ -7,36 +7,41 @@ export interface PresenceState {
   exiting: boolean;
 }
 
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
+  );
+}
+
 /**
  * Lightweight mount/unmount presence hook for smooth enter + exit animations.
- * Respects prefers-reduced-motion by skipping exit delay.
+ * Derives `mounted` and `exiting` synchronously during render to prevent 1-frame
+ * mount lag, exit backdrop click races, and rapid toggle flicker.
  */
 export function usePresence(open: boolean, exitMs = 160): PresenceState {
-  const [mounted, setMounted] = useState(open);
-  const [exiting, setExiting] = useState(false);
+  const [stayMounted, setStayMounted] = useState(open);
+
+  const reduced = prefersReducedMotion();
+  const canAnimateExit = !reduced && exitMs > 0;
+  const mounted = open || (stayMounted && canAnimateExit);
+  const exiting = !open && mounted;
 
   useEffect(() => {
     if (open) {
-      setMounted(true);
-      setExiting(false);
+      setStayMounted(true);
       return;
     }
-    if (!mounted) return;
-    const reduced =
-      typeof window !== 'undefined' &&
-      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-    if (reduced || exitMs <= 0) {
-      setMounted(false);
-      setExiting(false);
+    if (!stayMounted) return;
+    if (!canAnimateExit) {
+      setStayMounted(false);
       return;
     }
-    setExiting(true);
     const timer = window.setTimeout(() => {
-      setMounted(false);
-      setExiting(false);
+      setStayMounted(false);
     }, exitMs);
     return () => window.clearTimeout(timer);
-  }, [open, mounted, exitMs]);
+  }, [open, stayMounted, canAnimateExit, exitMs]);
 
   return { mounted, exiting };
 }

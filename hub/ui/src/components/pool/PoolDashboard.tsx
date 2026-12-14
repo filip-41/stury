@@ -271,7 +271,10 @@ export function PoolDashboard({
         : 'Reconnecting...';
 
     return (
-      <div className="animate-view-in h-full overflow-y-auto bg-surface">
+      <div
+        key="empty"
+        className="animate-view-in h-full overflow-y-auto bg-surface"
+      >
         <div className="max-w-3xl mx-auto px-4 md:px-8 py-12 md:py-16 space-y-8">
           {/* Focal action hero */}
           <div className="space-y-4">
@@ -493,7 +496,10 @@ export function PoolDashboard({
   }
 
   return (
-    <div className="animate-view-in h-full overflow-y-auto bg-surface">
+    <div
+      key="populated"
+      className="animate-view-in h-full overflow-y-auto bg-surface"
+    >
       <div className="max-w-6xl px-4 md:px-8 py-6 space-y-6">
         {/* Header */}
         <div className="flex flex-wrap items-end justify-between gap-3">

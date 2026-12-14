@@ -28,6 +28,7 @@ import { SECTIONS, type NavSection } from './sections';
 
 interface ContextualSidebarProps {
   isMobile?: boolean;
+  sidebarCollapsed?: boolean;
   section: NavSection;
   poolView: PoolViewId;
   selectedSourceId: string | null;
@@ -115,6 +116,7 @@ function McpSidebarLinks({
 
 export function ContextualSidebar({
   isMobile = false,
+  sidebarCollapsed = false,
   section,
   poolView,
   selectedSourceId,
@@ -408,6 +410,7 @@ export function ContextualSidebar({
             inspectInfo={editor.inspectInfo}
             activeSheet={editor.activeSheet}
             activeTable={editor.activeTable}
+            sidebarCollapsed={isMobile ? false : sidebarCollapsed}
             onSelect={(p) => {
               if (editor.openOrFocusTab(p)) maybeCloseMobile();
             }}

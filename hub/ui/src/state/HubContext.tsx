@@ -126,7 +126,10 @@ export function HubProvider({ children }: { children: ReactNode }) {
   const [sseConnected, setSseConnected] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
 
-  const loadSeqRef = useRef(0);
+  const refreshSeqRef = useRef(0);
+  const rulesMutationSeqRef = useRef(0);
+  const sourceMutationSeqRef = useRef(0);
+  const syncAllSeqRef = useRef(0);
   const enabledToolsRef = useRef<string[]>([]);
   const toolToggleChainRef = useRef<Promise<void>>(Promise.resolve());
   const readOnlyRef = useRef(false);
@@ -142,7 +145,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const loadHubState = useCallback(async (): Promise<FileEntry[] | null> => {
-    const seq = ++loadSeqRef.current;
+    const seq = ++refreshSeqRef.current;
     try {
       const [ws, fl, srcs, rls, mcp, act, queries] = await Promise.all([
         fetchWorkspace(),
@@ -153,7 +156,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
         fetchActivity(100),
         fetchSavedQueries().catch(() => null),
       ]);
-      if (seq !== loadSeqRef.current) return null;
+      if (seq !== refreshSeqRef.current) return null;
       setWorkspace(ws);
       setFiles(fl);
       setSources(srcs);
@@ -165,7 +168,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
       setWorkspaceError(null);
       return fl;
     } catch (e) {
-      if (seq === loadSeqRef.current) {
+      if (seq === refreshSeqRef.current) {
         setWorkspaceError(e instanceof Error ? e.message : String(e));
       }
       return null;
@@ -259,13 +262,14 @@ export function HubProvider({ children }: { children: ReactNode }) {
       if (readOnlyRef.current) {
         throw new Error('Workspace is read-only');
       }
-      loadSeqRef.current += 1;
+      refreshSeqRef.current += 1;
       const res = await createSource({
         path: body.path,
         id: body.id,
         kind: 'local',
         schema: body.schema,
       });
+      refreshSeqRef.current += 1;
       setSources(res.sources);
       await loadHubState();
       pushToast('Source mounted', res.source.name);
@@ -275,13 +279,16 @@ export function HubProvider({ children }: { children: ReactNode }) {
   );
 
   const syncAll = useCallback(async () => {
-    const seq = ++loadSeqRef.current;
+    const seq = ++syncAllSeqRef.current;
+    refreshSeqRef.current += 1;
     try {
       const res = await syncAllSources();
-      if (seq !== loadSeqRef.current) return;
+      if (seq !== syncAllSeqRef.current) return;
+      refreshSeqRef.current += 1;
       setSources(res.sources);
       const [ws, fl] = await Promise.all([fetchWorkspace(), fetchFiles()]);
-      if (seq !== loadSeqRef.current) return;
+      if (seq !== syncAllSeqRef.current) return;
+      refreshSeqRef.current += 1;
       setWorkspace(ws);
       setFiles(fl);
       invalidateInspectCache();
@@ -318,7 +325,8 @@ export function HubProvider({ children }: { children: ReactNode }) {
   const handleToggleSourcePause = useCallback(
     async (source: SourceInfo) => {
       if (readOnlyRef.current) return;
-      const seq = ++loadSeqRef.current;
+      const seq = ++sourceMutationSeqRef.current;
+      refreshSeqRef.current += 1;
       const nextStatus = source.paused ? 'active' : 'paused';
       try {
         try {
@@ -327,8 +335,10 @@ export function HubProvider({ children }: { children: ReactNode }) {
           await toggleSourcePause(source.id, !source.paused);
         }
         const srcs = await fetchSources();
-        if (seq !== loadSeqRef.current) return;
-        setSources(srcs);
+        if (seq === sourceMutationSeqRef.current) {
+          refreshSeqRef.current += 1;
+          setSources(srcs);
+        }
         pushToast(
           nextStatus === 'paused' ? 'Source paused' : 'Source resumed',
           source.name,
@@ -347,9 +357,10 @@ export function HubProvider({ children }: { children: ReactNode }) {
   const removeSource = useCallback(
     async (id: string): Promise<boolean> => {
       if (readOnlyRef.current) return false;
-      loadSeqRef.current += 1;
+      refreshSeqRef.current += 1;
       try {
         const res = await deleteSource(id);
+        refreshSeqRef.current += 1;
         setSources(res.sources);
         await loadHubState();
         pushToast('Source removed', id, 'info');
@@ -370,15 +381,15 @@ export function HubProvider({ children }: { children: ReactNode }) {
     if (readOnlyRef.current || autoSyncInFlightRef.current) return;
     autoSyncInFlightRef.current = true;
     const nextValue = !autoSyncRef.current;
-    const seq = ++loadSeqRef.current;
+    refreshSeqRef.current += 1;
     try {
       const updated = await updateMcpConfig({ auto_sync: nextValue });
-      if (seq !== loadSeqRef.current) return;
+      refreshSeqRef.current += 1;
       setMcpConfig(updated);
       enabledToolsRef.current = updated.enabled_tools;
       autoSyncRef.current = updated.auto_sync;
       const [ws, srcs] = await Promise.all([fetchWorkspace(), fetchSources()]);
-      if (seq !== loadSeqRef.current) return;
+      refreshSeqRef.current += 1;
       setWorkspace(ws);
       setSources(srcs);
       pushToast(nextValue ? 'Auto-sync enabled' : 'Auto-sync paused');
@@ -397,7 +408,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
     (toolId: string): Promise<void> => {
       if (readOnlyRef.current) return Promise.resolve();
       const run = async () => {
-        loadSeqRef.current += 1;
+        refreshSeqRef.current += 1;
         const enabled = new Set(enabledToolsRef.current);
         if (enabled.has(toolId)) enabled.delete(toolId);
         else enabled.add(toolId);
@@ -405,6 +416,7 @@ export function HubProvider({ children }: { children: ReactNode }) {
         enabledToolsRef.current = nextList;
         try {
           const updated = await updateMcpConfig({ enabled_tools: nextList });
+          refreshSeqRef.current += 1;
           enabledToolsRef.current = updated.enabled_tools;
           setMcpConfig(updated);
           setWorkspace((prev) =>
@@ -434,7 +446,8 @@ export function HubProvider({ children }: { children: ReactNode }) {
   const cycleRuleAccess = useCallback(
     async (rule: ExposureRule) => {
       if (readOnlyRef.current) return;
-      const seq = ++loadSeqRef.current;
+      const seq = ++rulesMutationSeqRef.current;
+      refreshSeqRef.current += 1;
       const nextAccess: AccessLevel =
         rule.access === 'read_write'
           ? 'read_only'
@@ -443,10 +456,12 @@ export function HubProvider({ children }: { children: ReactNode }) {
             : 'read_write';
       try {
         const res = await updateRule(rule.id, { access: nextAccess });
-        if (seq !== loadSeqRef.current) return;
+        if (seq !== rulesMutationSeqRef.current) return;
+        refreshSeqRef.current += 1;
         setRules(res.rules);
         const fl = await fetchFiles();
-        if (seq !== loadSeqRef.current) return;
+        if (seq !== rulesMutationSeqRef.current) return;
+        refreshSeqRef.current += 1;
         setFiles(fl);
       } catch (e) {
         pushToast(
@@ -468,13 +483,16 @@ export function HubProvider({ children }: { children: ReactNode }) {
       schema?: string;
     }) => {
       if (readOnlyRef.current) return;
-      const seq = ++loadSeqRef.current;
+      const seq = ++rulesMutationSeqRef.current;
+      refreshSeqRef.current += 1;
       try {
         const res = await createRule(body);
-        if (seq !== loadSeqRef.current) return;
+        if (seq !== rulesMutationSeqRef.current) return;
+        refreshSeqRef.current += 1;
         setRules(res.rules);
         const fl = await fetchFiles();
-        if (seq !== loadSeqRef.current) return;
+        if (seq !== rulesMutationSeqRef.current) return;
+        refreshSeqRef.current += 1;
         setFiles(fl);
       } catch (e) {
         pushToast(
@@ -500,13 +518,16 @@ export function HubProvider({ children }: { children: ReactNode }) {
       },
     ) => {
       if (readOnlyRef.current) return;
-      const seq = ++loadSeqRef.current;
+      const seq = ++rulesMutationSeqRef.current;
+      refreshSeqRef.current += 1;
       try {
         const res = await updateRule(id, body);
-        if (seq !== loadSeqRef.current) return;
+        if (seq !== rulesMutationSeqRef.current) return;
+        refreshSeqRef.current += 1;
         setRules(res.rules);
         const fl = await fetchFiles();
-        if (seq !== loadSeqRef.current) return;
+        if (seq !== rulesMutationSeqRef.current) return;
+        refreshSeqRef.current += 1;
         setFiles(fl);
       } catch (e) {
         pushToast(
@@ -523,14 +544,19 @@ export function HubProvider({ children }: { children: ReactNode }) {
   const removeRule = useCallback(
     async (id: string) => {
       if (readOnlyRef.current) return;
-      const seq = ++loadSeqRef.current;
+      const seq = ++rulesMutationSeqRef.current;
+      refreshSeqRef.current += 1;
       try {
         const res = await deleteRule(id);
-        if (seq !== loadSeqRef.current) return;
-        setRules(res.rules);
-        const fl = await fetchFiles();
-        if (seq !== loadSeqRef.current) return;
-        setFiles(fl);
+        if (seq === rulesMutationSeqRef.current) {
+          refreshSeqRef.current += 1;
+          setRules(res.rules);
+          const fl = await fetchFiles();
+          if (seq === rulesMutationSeqRef.current) {
+            refreshSeqRef.current += 1;
+            setFiles(fl);
+          }
+        }
         pushToast('Exposure rule removed', undefined, 'info');
       } catch (e) {
         pushToast(
