@@ -41,7 +41,7 @@ check_bytes_schema :: proc(
 			return bl_filter_tape_error(bl_filter, stderr_w, display, err, src, sp, ignoring, place_src, place_off, alloc, no_snippet = no_snippet, line_offset = line_offset, col_offset = col_offset)
 		}
 		_ = report_tape_error(ci_rep, stderr_w, display, err, src, sp, ignoring, place_src, place_off, lidx, cap_ci_errs, errs_shown, no_snippet = no_snippet, line_offset = line_offset, col_offset = col_offset)
-		if qw != nil && qw.active { _ = quarantine_write_bad(qw, rec_no, display, err, src, sp, alloc, place_src, place_off, line_offset = line_offset, col_offset = col_offset) }
+		if qw != nil && qw.active { _ = quarantine_write_bad(qw, rec_no, display, err, src, sp, alloc, place_src, place_off, line_offset = line_offset, col_offset = col_offset, lidx = lidx) }
 		return EXIT_RUNTIME
 	}
 
@@ -118,7 +118,7 @@ check_bytes_schema :: proc(
 
 	if qw != nil && qw.active {
 		if osink != nil { _ = out_stream_flush(osink) }
-		_ = quarantine_write_invalid(qw, rec_no, display, sink.entries[:], src, sp, read_opts_of(o, sp, nil, xml_transcoded = xml_transcoded), alloc, place_src, place_off, o.redact_paths[:], line_offset = line_offset, col_offset = col_offset)
+		_ = quarantine_write_invalid(qw, rec_no, display, sink.entries[:], src, sp, read_opts_of(o, sp, nil, xml_transcoded = xml_transcoded), alloc, place_src, place_off, o.redact_paths[:], line_offset = line_offset, col_offset = col_offset, lidx = lidx)
 	}
 
 	cap_check_errors :: proc(list: []engine.Check_Error, max_errors: int, shown: ^int) -> ([]engine.Check_Error, bool) {

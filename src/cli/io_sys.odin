@@ -593,11 +593,12 @@ budget_flag_hint :: proc(b: tape.Budget, msg: string) -> string {
 	return ""
 }
 
-print_located_error :: proc(stderr_w: io.Writer, prefix, file: string, src: []u8, off: u64, msg: string, binary := false, line_offset: i64 = 0, col_offset: i64 = 0, no_snippet := false) {
+print_located_error :: proc(stderr_w: io.Writer, prefix, file: string, src: []u8, off: u64, msg: string, binary := false, line_offset: i64 = 0, col_offset: i64 = 0, no_snippet := false, lidx: ^tape.Line_Index = nil) {
 	if stderr_w.procedure == nil {
 		return
 	}
-	pl := tape.offset_place(src, nil, min(off, u64(len(src))))
+	clamped := min(off, u64(len(src)))
+	pl := tape.offset_place(src, lidx, clamped, 0, 1, lidx.allocator) if lidx != nil else tape.offset_place(src, nil, clamped)
 	line := i64(pl.line) + line_offset
 	col := i64(pl.col) + (col_offset if pl.line == 1 else 0)
 	if !binary && !no_snippet && len(src) > 0 {
@@ -710,6 +711,7 @@ print_tape_error :: proc(
 	line_offset: i64 = 0,
 	col_offset: i64 = 0,
 	no_snippet := false,
+	lidx: ^tape.Line_Index = nil,
 ) -> int {
 	if stderr_w.procedure == nil {
 		return EXIT_RUNTIME
@@ -728,7 +730,7 @@ print_tape_error :: proc(
 		at, sent = ex.at, exceeded_message(ex.kind)
 	}
 	if at != tape.NO_BYTE && !e.binary && len(psrc) > 0 {
-		print_located_error(stderr_w, prefix, file, psrc, place_off + at, sent, line_offset = line_offset, col_offset = col_offset, no_snippet = no_snippet)
+		print_located_error(stderr_w, prefix, file, psrc, place_off + at, sent, line_offset = line_offset, col_offset = col_offset, no_snippet = no_snippet, lidx = lidx)
 		if hint != "" {
 			fmt.wprintf(stderr_w, "stury: %s\n", hint)
 		}

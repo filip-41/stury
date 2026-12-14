@@ -68,6 +68,37 @@ reject_non_empty_opts :: proc(doc: ^tape.Document, opts_node: tape.Node_Index, k
 	return fmt.aprintf(`unknown compile option %q for %s`, ok_name, kind_label, allocator = alloc)
 }
 
+@(private = "file")
+serve_parse_compile_vars :: proc(doc: ^tape.Document, arr_node: tape.Node_Index, dst: ^[dynamic]string, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) -> bool {
+	if doc.nodes[arr_node].kind != .Array {
+		serve_write_error(w, id_raw, "INVALID_REQUEST", `"opts.vars" must be an array of strings`, alloc = alloc)
+		return false
+	}
+	r := tape.Reader{doc = doc}
+	vch, _, vcerr := tape.children(r, arr_node, alloc, .Group)
+	if vcerr != nil {
+		serve_write_error(w, id_raw, "INVALID_REQUEST", `failed to read "opts.vars"`, alloc = alloc)
+		return false
+	}
+	defer tape.destroy_children(&vch)
+	for {
+		_, vnode, vp := tape.next_child(r, &vch, .Group)
+		if vp != .Found { break }
+		vn, vnok := decode_node_str(doc, vnode, alloc)
+		if !vnok || !is_jq_ident(vn) {
+			delete(vn, alloc)
+			serve_write_error(w, id_raw, "INVALID_REQUEST", `"opts.vars" entries must be valid variable names`, alloc = alloc)
+			return false
+		}
+		if !slice.contains(dst^[:], vn) {
+			append(dst, vn)
+		} else {
+			delete(vn, alloc)
+		}
+	}
+	return true
+}
+
 @(private)
 handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) {
 	r := tape.Reader{doc = doc}
@@ -182,31 +213,7 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 					return
 				}
 				oseen |= 1
-				if doc.nodes[ocv].kind != .Array {
-					serve_write_error(w, id_raw, "INVALID_REQUEST", `"opts.vars" must be an array of strings`, alloc = alloc)
-					return
-				}
-				vch, _, vcerr := tape.children(r, ocv, alloc, .Group)
-				if vcerr != nil {
-					serve_write_error(w, id_raw, "INVALID_REQUEST", `failed to read "opts.vars"`, alloc = alloc)
-					return
-				}
-				defer tape.destroy_children(&vch)
-				for {
-					_, vnode, vp := tape.next_child(r, &vch, .Group)
-					if vp != .Found { break }
-					vn, vnok := decode_node_str(doc, vnode, alloc)
-					if !vnok || !is_jq_ident(vn) {
-						delete(vn, alloc)
-						serve_write_error(w, id_raw, "INVALID_REQUEST", `"opts.vars" entries must be valid jq variable names`, alloc = alloc)
-						return
-					}
-					if !slice.contains(vars[:], vn) {
-						append(&vars, vn)
-					} else {
-						delete(vn, alloc)
-					}
-				}
+				if !serve_parse_compile_vars(doc, ocv, &vars, w, id_raw, alloc) { return }
 			}
 			slice.sort(vars[:])
 		}
@@ -277,31 +284,7 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 					if !bok { return }
 					null_missing = b
 				} else {
-					if doc.nodes[ocv].kind != .Array {
-						serve_write_error(w, id_raw, "INVALID_REQUEST", `"opts.vars" must be an array of strings`, alloc = alloc)
-						return
-					}
-					vch, _, vcerr := tape.children(r, ocv, alloc, .Group)
-					if vcerr != nil {
-						serve_write_error(w, id_raw, "INVALID_REQUEST", `failed to read "opts.vars"`, alloc = alloc)
-						return
-					}
-					defer tape.destroy_children(&vch)
-					for {
-						_, vnode, vp := tape.next_child(r, &vch, .Group)
-						if vp != .Found { break }
-						vn, vnok := decode_node_str(doc, vnode, alloc)
-						if !vnok || !is_jq_ident(vn) {
-							delete(vn, alloc)
-							serve_write_error(w, id_raw, "INVALID_REQUEST", `"opts.vars" entries must be valid variable names`, alloc = alloc)
-							return
-						}
-						if !slice.contains(svars[:], vn) {
-							append(&svars, vn)
-						} else {
-							delete(vn, alloc)
-						}
-					}
+					if !serve_parse_compile_vars(doc, ocv, &svars, w, id_raw, alloc) { return }
 				}
 			}
 			slice.sort(svars[:])
@@ -348,8 +331,8 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 				oseen |= obit
 				switch ok_name {
 				case "schema_format":
-					s, sok := decode_node_str(doc, ocv, alloc)
-					if !sok { serve_write_error(w, id_raw, "INVALID_REQUEST", `"opts.schema_format" must be a string`, alloc = alloc); return }
+					s, sok := serve_field_str(doc, ocv, "opts.schema_format", w, id_raw, alloc)
+					if !sok { return }
 					defer delete(s, alloc)
 					sf, sfok := parse_schema_fmt(s)
 					if !sfok {
@@ -360,8 +343,8 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 					}
 					sfmt = sf
 				case "draft":
-					s, sok := decode_node_str(doc, ocv, alloc)
-					if !sok { serve_write_error(w, id_raw, "INVALID_REQUEST", `"opts.draft" must be a string`, alloc = alloc); return }
+					s, sok := serve_field_str(doc, ocv, "opts.draft", w, id_raw, alloc)
+					if !sok { return }
 					defer delete(s, alloc)
 					dv, dok := parse_draft_str(s)
 					if !dok {
@@ -372,20 +355,12 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 					}
 					draft = dv
 				case "format_assert":
-					b, bok := decode_node_bool(doc, ocv)
-					if !bok { serve_write_error(w, id_raw, "INVALID_REQUEST", `"opts.format_assert" must be a boolean`, alloc = alloc); return }
+					b, bok := serve_field_bool(doc, ocv, "opts.format_assert", w, id_raw, alloc)
+					if !bok { return }
 					format_assert = b
 				case "dups":
-					s, sok := decode_node_str(doc, ocv, alloc)
-					if !sok { serve_write_error(w, id_raw, "INVALID_REQUEST", `"opts.dups" must be a string`, alloc = alloc); return }
-					defer delete(s, alloc)
-					dv, dok := parse_dups_str(s)
-					if !dok {
-						msg := fmt.aprintf(`invalid dups policy %q`, s, allocator = alloc)
-						defer delete(msg, alloc)
-						serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
-						return
-					}
+					dv, dok := serve_field_dups(doc, ocv, w, id_raw, alloc)
+					if !dok { return }
 					dups = dv
 				}
 			}

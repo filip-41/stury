@@ -314,9 +314,10 @@ quarantine_write_bad :: proc(
 	place_off: u64 = 0,
 	line_offset: i64 = 0,
 	col_offset: i64 = 0,
+	lidx: ^tape.Line_Index = nil,
 ) -> bool {
 	if qw == nil || !qw.active || qw.write_failed { return false }
-	line, ok := quarantine_format_bad_line(rec_no, display, err, text, sp, alloc, redact = qw.redact, place_src = place_src, place_off = place_off, line_offset = line_offset, col_offset = col_offset)
+	line, ok := quarantine_format_bad_line(rec_no, display, err, text, sp, alloc, redact = qw.redact, place_src = place_src, place_off = place_off, line_offset = line_offset, col_offset = col_offset, lidx = lidx)
 	if !ok {
 		qw.write_failed = true
 		return false
@@ -344,9 +345,10 @@ stream_error_write_bad :: proc(
 	place_off: u64 = 0,
 	line_offset: i64 = 0,
 	col_offset: i64 = 0,
+	lidx: ^tape.Line_Index = nil,
 ) -> bool {
 	if osink == nil { return false }
-	line, ok := quarantine_format_bad_line(rec_no, display, err, text, sp, alloc, redact = redact, place_src = place_src, place_off = place_off, line_offset = line_offset, col_offset = col_offset)
+	line, ok := quarantine_format_bad_line(rec_no, display, err, text, sp, alloc, redact = redact, place_src = place_src, place_off = place_off, line_offset = line_offset, col_offset = col_offset, lidx = lidx)
 	if !ok { return false }
 	defer delete(line, alloc)
 	if seq {

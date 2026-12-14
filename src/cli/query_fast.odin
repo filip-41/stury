@@ -355,15 +355,17 @@ exec_query_dups_first :: proc(
 		defer rec_loop_close(&it)
 		res: engine.Exec_Result
 		rec_no := i64(0)
+		file_lidx := tape.Line_Index{allocator = alloc}
+		defer tape.destroy_line_index(&file_lidx)
 		for rec, rinfo, rerr in rec_loop_next(&it) {
 			rec_no += 1
 			if rerr != nil {
 				res.bad_records += 1
 				if skip_active {
 					_ = out_stream_flush(osink)
-					_ = print_tape_error(stderr_w, disp, rerr, b, sp, ignoring = true)
-					if qw != nil && qw.active { _ = quarantine_write_bad(qw, rec_no, disp, rerr, rec, sp, alloc, b) }
-					if inband_stream_errors(o) { _ = stream_error_write_bad(osink, rec_no, disp, rerr, rec, sp, alloc, redact = len(o.redact_paths) > 0, seq = cfg.seq, place_src = b) }
+					_ = print_tape_error(stderr_w, disp, rerr, b, sp, ignoring = true, lidx = &file_lidx)
+					if qw != nil && qw.active { _ = quarantine_write_bad(qw, rec_no, disp, rerr, rec, sp, alloc, b, lidx = &file_lidx) }
+					if inband_stream_errors(o) { _ = stream_error_write_bad(osink, rec_no, disp, rerr, rec, sp, alloc, redact = len(o.redact_paths) > 0, seq = cfg.seq, place_src = b, lidx = &file_lidx) }
 					continue
 				}
 				return {err = .Read_Error, read_err = rerr, bad_records = res.bad_records}
@@ -373,9 +375,9 @@ exec_query_dups_first :: proc(
 				res.bad_records += 1
 				if skip_active {
 					_ = out_stream_flush(osink)
-					_ = print_tape_error(stderr_w, disp, berr, rec, sp, ignoring = true, place_src = b, place_off = rinfo.lo)
-					if qw != nil && qw.active { _ = quarantine_write_bad(qw, rec_no, disp, berr, rec, sp, alloc, b, rinfo.lo) }
-					if inband_stream_errors(o) { _ = stream_error_write_bad(osink, rec_no, disp, berr, rec, sp, alloc, redact = len(o.redact_paths) > 0, seq = cfg.seq, place_src = b, place_off = rinfo.lo) }
+					_ = print_tape_error(stderr_w, disp, berr, rec, sp, ignoring = true, place_src = b, place_off = rinfo.lo, lidx = &file_lidx)
+					if qw != nil && qw.active { _ = quarantine_write_bad(qw, rec_no, disp, berr, rec, sp, alloc, b, rinfo.lo, lidx = &file_lidx) }
+					if inband_stream_errors(o) { _ = stream_error_write_bad(osink, rec_no, disp, berr, rec, sp, alloc, redact = len(o.redact_paths) > 0, seq = cfg.seq, place_src = b, place_off = rinfo.lo, lidx = &file_lidx) }
 					continue
 				}
 				if f, is_f := berr.(tape.Fault); is_f && f.at != tape.NO_BYTE {
@@ -587,14 +589,15 @@ exec_query_on_bytes :: proc(
 			qc.scan_off = lo
 			rec_no = qc.rec_seen + 1
 		}
-		if qc.stderr_w.procedure != nil { _ = print_tape_error(qc.stderr_w, qc.display, bad.err, qc.src, qc.sp, qc.ignoring) }
-		if qc.qw != nil && qc.qw.active { _ = quarantine_write_bad(qc.qw, rec_no, qc.display, bad.err, bad.text, qc.sp, qc.alloc, qc.src) }
-		if qc.stream_errors { _ = stream_error_write_bad(qc.osink, rec_no, qc.display, bad.err, bad.text, qc.sp, qc.alloc, redact = qc.redact, seq = qc.seq, place_src = qc.src) }
+		if qc.stderr_w.procedure != nil { _ = print_tape_error(qc.stderr_w, qc.display, bad.err, qc.src, qc.sp, qc.ignoring, lidx = &qc.lidx) }
+		if qc.qw != nil && qc.qw.active { _ = quarantine_write_bad(qc.qw, rec_no, qc.display, bad.err, bad.text, qc.sp, qc.alloc, qc.src, lidx = &qc.lidx) }
+		if qc.stream_errors { _ = stream_error_write_bad(qc.osink, rec_no, qc.display, bad.err, bad.text, qc.sp, qc.alloc, redact = qc.redact, seq = qc.seq, place_src = qc.src, lidx = &qc.lidx) }
 		return qc.skip_active
 	}
 	if bad_ctx != nil {
-		bad_ctx^ = {qw = qw, osink = osink, display = disp, src = b, sp = sp, fr = eff_fr, ignoring = true, skip_active = skip_active, stream_errors = inband_stream_errors(o), seq = cfg.seq, redact = len(o.redact_paths) > 0, stderr_w = stderr_w, alloc = alloc}
+		bad_ctx^ = {qw = qw, osink = osink, display = disp, src = b, sp = sp, fr = eff_fr, ignoring = true, skip_active = skip_active, stream_errors = inband_stream_errors(o), seq = cfg.seq, redact = len(o.redact_paths) > 0, lidx = {allocator = alloc}, stderr_w = stderr_w, alloc = alloc}
 	}
+	defer if bad_ctx != nil { tape.destroy_line_index(&bad_ctx.lidx) }
 	eff_emit := select_direct_emit(sh, cfg, osink, emit, use_direct)
 	if use_static_tab {
 		sh.static_tab_sink = {osink = osink, header = sh.static_tab_header}

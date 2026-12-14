@@ -74,34 +74,34 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		seen |= bit
 		switch k {
 		case "lang":
-			s, sok := decode_node_str(doc, cv, alloc)
-			if !sok { serve_write_error(w, id_raw, "INVALID_REQUEST", `"lang" must be a string`, alloc = alloc); return }
+			s, sok := serve_field_str(doc, cv, "lang", w, id_raw, alloc)
+			if !sok { return }
 			lang_str, has_lang = s, true
 		case "filter":
-			s, sok := decode_node_str(doc, cv, alloc)
-			if !sok { serve_write_error(w, id_raw, "INVALID_REQUEST", `"filter" must be a string`, alloc = alloc); return }
+			s, sok := serve_field_str(doc, cv, "filter", w, id_raw, alloc)
+			if !sok { return }
 			filter_str, has_filter = s, true
 		case "key":
-			s, sok := decode_node_str(doc, cv, alloc)
-			if !sok { serve_write_error(w, id_raw, "INVALID_REQUEST", `"key" must be a string`, alloc = alloc); return }
+			s, sok := serve_field_str(doc, cv, "key", w, id_raw, alloc)
+			if !sok { return }
 			key_str, has_key = s, true
 		case "null_missing_columns":
-			b, bok := decode_node_bool(doc, cv)
-			if !bok { serve_write_error(w, id_raw, "INVALID_REQUEST", `"null_missing_columns" must be a boolean`, alloc = alloc); return }
+			b, bok := serve_field_bool(doc, cv, "null_missing_columns", w, id_raw, alloc)
+			if !bok { return }
 			null_missing_columns = b
 		case "data":
 			has_data, data_node = true, cv
 		case "file":
-			s, sok := decode_node_str(doc, cv, alloc)
-			if !sok { serve_write_error(w, id_raw, "INVALID_REQUEST", `"file" must be a string`, alloc = alloc); return }
+			s, sok := serve_field_str(doc, cv, "file", w, id_raw, alloc)
+			if !sok { return }
 			file_path, has_file = s, true
 		case "from":
-			s, sok := decode_node_str(doc, cv, alloc)
-			if !sok { serve_write_error(w, id_raw, "INVALID_REQUEST", `"from" must be a string`, alloc = alloc); return }
+			s, sok := serve_field_str(doc, cv, "from", w, id_raw, alloc)
+			if !sok { return }
 			from_str, has_from = s, true
 		case "to":
-			s, sok := decode_node_str(doc, cv, alloc)
-			if !sok { serve_write_error(w, id_raw, "INVALID_REQUEST", `"to" must be a string`, alloc = alloc); return }
+			s, sok := serve_field_str(doc, cv, "to", w, id_raw, alloc)
+			if !sok { return }
 			to_str, has_to = s, true
 		case "vars":
 			if doc.nodes[cv].kind != .Object {
@@ -110,22 +110,14 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 			}
 			has_vars, vars_node = true, cv
 		case "stream":
-			b, bok := decode_node_bool(doc, cv)
-			if !bok { serve_write_error(w, id_raw, "INVALID_REQUEST", `"stream" must be a boolean`, alloc = alloc); return }
+			b, bok := serve_field_bool(doc, cv, "stream", w, id_raw, alloc)
+			if !bok { return }
 			stream = b
 		case "budget":
 			has_budget, budget_node = true, cv
 		case "dups":
-			s, sok := decode_node_str(doc, cv, alloc)
-			if !sok { serve_write_error(w, id_raw, "INVALID_REQUEST", `"dups" must be a string`, alloc = alloc); return }
-			defer delete(s, alloc)
-			dv, dok := parse_dups_str(s)
-			if !dok {
-				msg := fmt.aprintf(`invalid dups policy %q`, s, allocator = alloc)
-				defer delete(msg, alloc)
-				serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
-				return
-			}
+			dv, dok := serve_field_dups(doc, cv, w, id_raw, alloc)
+			if !dok { return }
 			if dv == .All {
 				serve_write_error(w, id_raw, "INVALID_REQUEST", `"dups": "all" is not supported in query mode (duplicates would be lost)`, alloc = alloc)
 				return
@@ -157,16 +149,8 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		return
 	}
 
-	eff_budget := srv.o.budget
-	if has_budget {
-		b, berr := parse_budget_obj(doc, budget_node, srv.o.budget, alloc)
-		if berr != "" {
-			defer delete(berr, alloc)
-			serve_write_error(w, id_raw, "INVALID_REQUEST", berr, alloc = alloc)
-			return
-		}
-		eff_budget = b
-	}
+	eff_budget, bok := serve_resolve_budget(srv, doc, has_budget, budget_node, w, id_raw, alloc)
+	if !bok { return }
 
 	from_spec := engine.spec_of_id(.Json)
 	from_framing := engine.Framing.Single

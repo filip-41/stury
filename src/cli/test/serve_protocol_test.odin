@@ -119,7 +119,8 @@ serve_inspect_diff_edit_and_file_inference :: proc(t: ^testing.T) {
 		`{{"id":10,"op":"compile","kind":"jq","source":".port = 9090"}}` + "\n" +
 		`{{"id":11,"op":"edit","file":"cfg.yaml","key":"%s"}}` + "\n" +
 		`{{"id":12,"op":"edit","from":"jsonc","data":"// keep me\n{{\"a\": 1, \"b\": 2}}\n","patch":[{{"op":"replace","path":"/a","value":99}}]}}` + "\n" +
-		`{{"id":13,"op":"edit","from":"jsonc","data":"// keep me\n{{\"a\": 1, \"b\": 2}}\n","merge_patch":{{"b":null,"c":3}}}}` + "\n",
+		`{{"id":13,"op":"edit","from":"jsonc","data":"// keep me\n{{\"a\": 1, \"b\": 2}}\n","merge_patch":{{"b":null,"c":3}}}}` + "\n" +
+		`{{"id":14,"op":"edit","file":"cfg.yaml","filter":"."}}` + "\n",
 		edit_key,
 	)
 	defer delete(reqs)
@@ -127,7 +128,7 @@ serve_inspect_diff_edit_and_file_inference :: proc(t: ^testing.T) {
 	rs := invoke({"serve", "--stdio", "--allow-files", "--schema-ref", dir}, transmute([]u8)reqs); defer run_out_destroy(&rs)
 	testing.expectf(t, rs.code == 0, "serve extra ops failed: %s", rs.stderr)
 	lines := strings.split_lines(strings.trim_space(rs.stdout)); defer delete(lines)
-	if !testing.expectf(t, len(lines) == 13, "expected 13 responses, got %d:\n%s", len(lines), rs.stdout) {
+	if !testing.expectf(t, len(lines) == 14, "expected 14 responses, got %d:\n%s", len(lines), rs.stdout) {
 		return
 	}
 
@@ -147,4 +148,5 @@ serve_inspect_diff_edit_and_file_inference :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(lines[10], `"ok":true`) && strings.contains(lines[10], `port: 9090`) && strings.contains(lines[10], `"cached":true`), lines[10])
 	testing.expect(t, strings.contains(lines[11], `"ok":true`) && strings.contains(lines[11], `// keep me`) && strings.contains(lines[11], `99`), lines[11])
 	testing.expect(t, strings.contains(lines[12], `"ok":true`) && strings.contains(lines[12], `// keep me`) && strings.contains(lines[12], `3`) && !strings.contains(lines[12], `\"b\"`), lines[12])
+	testing.expect(t, strings.contains(lines[13], `"ok":true`) && strings.contains(lines[13], `"changed":false`) && strings.contains(lines[13], `# header comment`), lines[13])
 }

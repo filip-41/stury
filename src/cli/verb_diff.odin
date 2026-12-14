@@ -12,7 +12,7 @@ import "stury:lib/schema/schema"
 
 // Structural and schema diffing (`stury diff`).
 
-@(private = "file", rodata)
+@(private, rodata)
 DIFF_OP_NAMES := [engine.Diff_Op]string{.Added = "added", .Removed = "removed", .Changed = "changed", .Fact = "fact"}
 
 @(private)
@@ -493,51 +493,63 @@ steps_to_rfc6901_ptr :: proc(sb: ^strings.Builder, steps: []tape.Step) -> string
 	return strings.to_string(sb^)
 }
 
-@(private = "file")
-print_rfc6902_patch :: proc(osink: ^Out_Stream, patch: ^engine.Diff_Patch, stderr_w: io.Writer, alloc: runtime.Allocator, compact := false, o: ^Options = nil) -> int {
+@(private)
+build_rfc6902_patch_json :: proc(patch: ^engine.Diff_Patch, ignore_paths: []string, wopts: engine.Write_Options, alloc: runtime.Allocator) -> (txt: []u8, op_count: int, werr: engine.Write_Error, ok: bool) {
 	tt: engine.Write_Token_Tape
-	if engine.token_tape_start(&tt, false, 0, alloc) != nil { return EXIT_RUNTIME }
+	if engine.token_tape_start(&tt, false, 0, alloc) != nil { return nil, 0, nil, false }
 	defer engine.token_tape_drop(&tt)
-	if engine.token_tape_take(&tt, .Array, "") != nil { return EXIT_RUNTIME }
+	if engine.token_tape_take(&tt, .Array, "") != nil { return nil, 0, nil, false }
 	for po in patch.ops {
-		if o != nil && len(o.diff_ignore_paths) > 0 && pointer_matches_redact(po.path, o.diff_ignore_paths[:]) {
+		if len(ignore_paths) > 0 && pointer_matches_redact(po.path, ignore_paths) {
 			continue
 		}
-		if engine.token_tape_take(&tt, .Object, "") != nil { return EXIT_RUNTIME }
-		if !tt_kv(&tt, "op", .String, "remove" if po.op == .Remove else "replace" if po.op == .Replace else "add") { return EXIT_RUNTIME }
-		if !tt_kv(&tt, "path", .String, po.path) { return EXIT_RUNTIME }
+		if engine.token_tape_take(&tt, .Object, "") != nil { return nil, 0, nil, false }
+		if !tt_kv(&tt, "op", .String, "remove" if po.op == .Remove else "replace" if po.op == .Replace else "add") { return nil, 0, nil, false }
+		if !tt_kv(&tt, "path", .String, po.path) { return nil, 0, nil, false }
 		if po.op != .Remove {
-			if engine.token_tape_take(&tt, .Key, "value") != nil { return EXIT_RUNTIME }
+			if engine.token_tape_take(&tt, .Key, "value") != nil { return nil, 0, nil, false }
 			if po.doc != nil && po.node != tape.NO_NODE {
-				if engine.tokens_of(po.doc, po.node, &tt, engine.token_tape_take, alloc) != nil { return EXIT_RUNTIME }
+				if engine.tokens_of(po.doc, po.node, &tt, engine.token_tape_take, alloc) != nil { return nil, 0, nil, false }
 			} else if po.doc != nil && len(po.nodes) > 0 {
-				if engine.token_tape_take(&tt, .Array, "") != nil { return EXIT_RUNTIME }
+				if engine.token_tape_take(&tt, .Array, "") != nil { return nil, 0, nil, false }
 				for n in po.nodes {
-					if engine.tokens_of(po.doc, n, &tt, engine.token_tape_take, alloc) != nil { return EXIT_RUNTIME }
+					if engine.tokens_of(po.doc, n, &tt, engine.token_tape_take, alloc) != nil { return nil, 0, nil, false }
 				}
-				if engine.token_tape_take(&tt, .Close, "") != nil { return EXIT_RUNTIME }
+				if engine.token_tape_take(&tt, .Close, "") != nil { return nil, 0, nil, false }
 			} else {
-				if engine.token_tape_take(&tt, .Null, "") != nil { return EXIT_RUNTIME }
+				if engine.token_tape_take(&tt, .Null, "") != nil { return nil, 0, nil, false }
 			}
 		}
-		if engine.token_tape_take(&tt, .Close, "") != nil { return EXIT_RUNTIME }
+		if engine.token_tape_take(&tt, .Close, "") != nil { return nil, 0, nil, false }
+		op_count += 1
 	}
-	if engine.token_tape_take(&tt, .Close, "") != nil { return EXIT_RUNTIME }
+	if engine.token_tape_take(&tt, .Close, "") != nil { return nil, 0, nil, false }
 	doc, derr := engine.token_tape_document(&tt)
-	if derr != nil { return EXIT_RUNTIME }
+	if derr != nil { return nil, 0, nil, false }
+	out, _, err := engine.write(&doc, engine.spec_of_id(.Json), wopts, alloc)
+	if err != nil { return nil, 0, err, false }
+	return out, op_count, nil, true
+}
+
+@(private = "file")
+print_rfc6902_patch :: proc(osink: ^Out_Stream, patch: ^engine.Diff_Patch, stderr_w: io.Writer, alloc: runtime.Allocator, compact := false, o: ^Options = nil) -> int {
 	wopts := engine.Write_Options{indent = 0 if compact else 2}
+	ignore_paths: []string
 	if o != nil {
+		ignore_paths = o.diff_ignore_paths[:]
 		wopts = make_write_opts(o, engine.spec_of_id(.Json), 0 if (compact || o.compact) else o.indent)
 		if compact {
 			wopts.indent = 0
 			wopts.tab = false
 		}
 	}
-	txt, _, werr := engine.write(&doc, engine.spec_of_id(.Json), wopts, alloc)
-	if werr != nil {
-		emsg := write_error_string(werr, alloc)
-		fmt.wprintf(stderr_w, "stury: error: %s\n", emsg)
-		delete(emsg, alloc)
+	txt, _, werr, ok := build_rfc6902_patch_json(patch, ignore_paths, wopts, alloc)
+	if !ok {
+		if werr != nil {
+			emsg := write_error_string(werr, alloc)
+			fmt.wprintf(stderr_w, "stury: error: %s\n", emsg)
+			delete(emsg, alloc)
+		}
 		return EXIT_RUNTIME
 	}
 	defer delete(txt, alloc)
@@ -547,7 +559,7 @@ print_rfc6902_patch :: proc(osink: ^Out_Stream, patch: ^engine.Diff_Patch, stder
 	return EXIT_OK
 }
 
-@(private = "file")
+@(private)
 node_json_text :: proc(doc: ^tape.Document, node: tape.Node_Index, fallback: string, alloc: runtime.Allocator) -> (string, bool) {
 	if doc == nil || node == tape.NO_NODE { return fallback if fallback != "" else "null", false }
 	if txt, _, werr := engine.write(doc, engine.spec_of_id(.Json), {node = node}, alloc); werr == nil {
@@ -559,7 +571,7 @@ node_json_text :: proc(doc: ^tape.Document, node: tape.Node_Index, fallback: str
 	return "null", false
 }
 
-@(private = "file", rodata)
+@(private, rodata)
 FACT_JSON_NAMES := #partial [tape.Fact_Kind]string{
 	.Comment        = "comment",
 	.Comment_Inline = "comment_inline",

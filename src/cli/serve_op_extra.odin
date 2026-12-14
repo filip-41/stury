@@ -27,18 +27,6 @@ serve_check_cancel_timeout :: proc(w: ^Serve_Writer, id_raw, op_name: string, al
 	return true
 }
 
-@(private = "file")
-serve_node_json_text :: proc(doc: ^tape.Document, node: tape.Node_Index, fallback: string, alloc: runtime.Allocator) -> (string, bool) {
-	if doc == nil || node == tape.NO_NODE { return fallback if fallback != "" else "null", false }
-	if txt, _, werr := engine.write(doc, engine.spec_of_id(.Json), {node = node}, alloc); werr == nil {
-		return string(txt), true
-	}
-	if txt, _, werr := engine.write(doc, engine.spec_of_id(.Json5), {node = node}, alloc); werr == nil {
-		return string(txt), true
-	}
-	return "null", false
-}
-
 @(private)
 handle_inspect :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator, req_cancel: ^u32 = nil, req_timed_out: ^u32 = nil) {
 	if !serve_check_cancel_timeout(w, id_raw, "inspect", alloc, req_cancel, req_timed_out) { return }
@@ -169,42 +157,6 @@ handle_inspect :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 	strings.write_bytes(&sb, info_json)
 	strings.write_string(&sb, "}\n")
 	_ = serve_writer_send(w, transmute([]u8)strings.to_string(sb))
-}
-
-@(private = "file")
-serve_diff_write_patch_json :: proc(patch: ^engine.Diff_Patch, ignore_paths: []string, alloc: runtime.Allocator) -> (json_bytes: []u8, op_count: int, ok: bool) {
-	tt: engine.Write_Token_Tape
-	if engine.token_tape_start(&tt, false, 0, alloc) != nil { return nil, 0, false }
-	defer engine.token_tape_drop(&tt)
-	if engine.token_tape_take(&tt, .Array, "") != nil { return nil, 0, false }
-	for po in patch.ops {
-		if len(ignore_paths) > 0 && pointer_matches_redact(po.path, ignore_paths) { continue }
-		if engine.token_tape_take(&tt, .Object, "") != nil { return nil, 0, false }
-		if !tt_kv(&tt, "op", .String, "remove" if po.op == .Remove else "replace" if po.op == .Replace else "add") { return nil, 0, false }
-		if !tt_kv(&tt, "path", .String, po.path) { return nil, 0, false }
-		if po.op != .Remove {
-			if engine.token_tape_take(&tt, .Key, "value") != nil { return nil, 0, false }
-			if po.doc != nil && po.node != tape.NO_NODE {
-				if engine.tokens_of(po.doc, po.node, &tt, engine.token_tape_take, alloc) != nil { return nil, 0, false }
-			} else if po.doc != nil && len(po.nodes) > 0 {
-				if engine.token_tape_take(&tt, .Array, "") != nil { return nil, 0, false }
-				for n in po.nodes {
-					if engine.tokens_of(po.doc, n, &tt, engine.token_tape_take, alloc) != nil { return nil, 0, false }
-				}
-				if engine.token_tape_take(&tt, .Close, "") != nil { return nil, 0, false }
-			} else {
-				if engine.token_tape_take(&tt, .Null, "") != nil { return nil, 0, false }
-			}
-		}
-		if engine.token_tape_take(&tt, .Close, "") != nil { return nil, 0, false }
-		op_count += 1
-	}
-	if engine.token_tape_take(&tt, .Close, "") != nil { return nil, 0, false }
-	pdoc, derr := engine.token_tape_document(&tt)
-	if derr != nil { return nil, 0, false }
-	txt, _, werr := engine.write(&pdoc, engine.spec_of_id(.Json), {indent = 0}, alloc)
-	if werr != nil { return nil, 0, false }
-	return txt, op_count, true
 }
 
 @(private)
@@ -479,7 +431,7 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 			serve_write_error(w, id_raw, "BUDGET_EXCEEDED", "value nests past max_depth", alloc = alloc)
 			return
 		}
-		pjson, op_count, pok := serve_diff_write_patch_json(&patch, ignore_paths[:], balloc)
+		pjson, op_count, _, pok := build_rfc6902_patch_json(&patch, ignore_paths[:], {indent = 0}, balloc)
 		if !pok {
 			serve_write_error(w, id_raw, "BUDGET_EXCEEDED" if sync.atomic_load(&bguard.exceeded) != 0 else "INTERNAL_ERROR", "failed to serialize patch", alloc = alloc)
 			return
@@ -554,17 +506,6 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 		return
 	}
 
-	op_names := [engine.Diff_Op]string{.Added = "added", .Removed = "removed", .Changed = "changed", .Fact = "fact"}
-	fact_names := #partial [tape.Fact_Kind]string{
-		.Comment        = "comment",
-		.Comment_Inline = "comment_inline",
-		.Comment_Foot   = "comment_foot",
-		.Tag            = "tag",
-		.Tag_Number     = "tag_number",
-		.Anchor         = "anchor",
-		.Attribute      = "attribute",
-	}
-
 	items_sb := strings.builder_make(0, 128, balloc)
 	defer strings.builder_destroy(&items_sb)
 	ptr_sb := strings.builder_make(0, 64, alloc)
@@ -581,8 +522,8 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 		ot, ow := c.old_text, false
 		nt, nw := c.new_text, false
 		if c.op != .Fact {
-			if c.op != .Added { ot, ow = serve_node_json_text(&da, c.old_node, c.old_text, balloc) }
-			if c.op != .Removed { nt, nw = serve_node_json_text(&db, c.new_node, c.new_text, balloc) }
+			if c.op != .Added { ot, ow = node_json_text(&da, c.old_node, c.old_text, balloc) }
+			if c.op != .Removed { nt, nw = node_json_text(&db, c.new_node, c.new_text, balloc) }
 		}
 		defer {
 			if ow { delete(ot, balloc) }
@@ -590,9 +531,9 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 		}
 		strings.write_string(&items_sb, `{"path":`)
 		write_steps(&items_sb, c.path, true)
-		fmt.sbprintf(&items_sb, `,"op":"%s"`, op_names[c.op])
+		fmt.sbprintf(&items_sb, `,"op":"%s"`, DIFF_OP_NAMES[c.op])
 		if c.op == .Fact {
-			jname := fact_names[c.fact_kind]
+			jname := FACT_JSON_NAMES[c.fact_kind]
 			fmt.sbprintf(&items_sb, `,"fact":"%s"`, jname if jname != "" else "fact")
 		}
 		if c.op != .Added {
@@ -841,7 +782,9 @@ handle_edit :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 			for v in eouts.vals { query.release(&h, v) }
 			delete(eouts.vals)
 		}
-		end := jq.run_value(&jrun, doc_inp, proc(d: rawptr, v: query.Value, hp: ^query.Heap) -> bool {
+		// `jq.run_value` takes ownership of one reference on `input`, so pass a retained view
+		// while keeping `defer query.release(&h, doc_inp)` balanced on every return path.
+		end := jq.run_value(&jrun, query.retain(doc_inp), proc(d: rawptr, v: query.Value, hp: ^query.Heap) -> bool {
 			ep := (^Edit_Outs)(d)
 			if _, aerr := append(&ep.vals, v); aerr != nil {
 				query.release(hp, v)

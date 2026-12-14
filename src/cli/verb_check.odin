@@ -89,7 +89,7 @@ check_record_err :: proc(
 	if o.skip_bad && bad_cnt != nil { bad_cnt^ += 1 }
 	if qw.active {
 		qtext := quar_text if quar_text != nil else rec
-		_ = quarantine_write_bad(qw, st.rec_no, disp, err, qtext, sp, alloc, place_src, place_off, line_offset = line_offset, col_offset = col_offset)
+		_ = quarantine_write_bad(qw, st.rec_no, disp, err, qtext, sp, alloc, place_src, place_off, line_offset = line_offset, col_offset = col_offset, lidx = file_lidx)
 	}
 	return false
 }

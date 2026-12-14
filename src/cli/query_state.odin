@@ -53,6 +53,7 @@ Quarantine_Bad_Ctx :: struct {
 	bad_cnt:       i64,
 	scan_off:      u64,
 	rec_seen:      i64,
+	lidx:          tape.Line_Index,
 	stderr_w:      io.Writer,
 	alloc:         runtime.Allocator,
 }
