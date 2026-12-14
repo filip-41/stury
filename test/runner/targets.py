@@ -100,8 +100,7 @@ DSV_TIER_TESTS: tuple[str, ...] = tuple(f"dsv_tests.{n}" for n in (
     "validates_count_steps_as_builds_do",
     "scans_take_the_columns_of_wide_records_as_builds_do",
     "scans_replay_records_as_they_read_them",
-    "records_with_an_unclosed_quote_do_not_fault_at_later_lines",
-    "records_with_an_unclosed_quote_judge_a_cut_sequence_by_their_own_bytes",
+    "records_unclosed_quote_isolation_and_tsv_backslash",
 ))
 
 # CBOR tests that exercise x86 SIMD kernels (`kernel.utf8_valid`, `index_byte`, and 16-byte SIMD copy/ASCII paths
@@ -127,7 +126,7 @@ XML_TIER_TESTS: tuple[str, ...] = tuple(f"xml_tests.{n}" for n in (
     "ill_formed_text_is_refused_or_flagged",
     "well_formed_texts_are_accepted",
     "ill_formed_texts_are_refused_at_their_byte",
-    "references_and_cdata_mark_the_run_for_decoding",
+    "walk_tokens_and_controls",
     "units_frame_in_blocks_as_byte_by_byte",
     "reads_agree_on_generated_documents",
     "xml_walks_keep_the_hook_protocol",

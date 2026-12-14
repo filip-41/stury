@@ -695,10 +695,11 @@ cli_review_regressions_fragments_serve_where_and_out_sheet :: proc(t: ^testing.T
 
 	// 6. `stury serve`: rejects sheet-only opts on JSON, honors `no_header` on CSV, and supports `diff` sheet opts.
 	{
+		esc_xlsx, esc_alloc := strings.replace_all(xlsx_path, `\`, `\\`); defer if esc_alloc { delete(esc_xlsx) }
 		reqs := strings.concatenate({
 			`{"id":1,"op":"query","lang":"jq","data":"{\"a\":1}","from":"json","filter":".a","sheet":"S1"}`, "\n",
 			`{"id":2,"op":"query","lang":"jq","data":"1,2\n3,4\n","from":"csv","filter":".[0]","no_header":true}`, "\n",
-			`{"id":3,"op":"diff","old_file":"`, xlsx_path, `","new_file":"`, xlsx_path, `","sheet":"Orders"}`, "\n",
+			`{"id":3,"op":"diff","old_file":"`, esc_xlsx, `","new_file":"`, esc_xlsx, `","sheet":"Orders"}`, "\n",
 		})
 		defer delete(reqs)
 		rs := invoke_str({"serve", "--stdio", "--allow-files", "--schema-ref", dir}, reqs); defer run_out_destroy(&rs)
