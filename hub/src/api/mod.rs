@@ -20,9 +20,9 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use rust_embed::RustEmbed;
 use serde_json::{Value, json};
-use tokio_stream::wrappers::BroadcastStream;
-use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
-use tokio_stream::{Stream, StreamExt};
+use tokio::sync::{broadcast, mpsc, watch};
+use tokio_stream::Stream;
+use tokio_stream::wrappers::ReceiverStream;
 
 use crate::config::ALL_MCP_TOOLS;
 use crate::ffi::{self, SturyError};
@@ -49,6 +49,7 @@ pub struct AppState {
     bound_port: u16,
     mcp_sessions: Arc<RwLock<VecDeque<(String, String)>>>,
     mcp_session_seq: Arc<AtomicU64>,
+    shutdown_tx: watch::Sender<bool>,
 }
 
 impl AppState {
@@ -89,6 +90,7 @@ impl AppState {
         {
             hosts.push(h);
         }
+        let (shutdown_tx, _) = watch::channel(false);
         Self {
             workspace,
             no_ui,
@@ -99,14 +101,18 @@ impl AppState {
             bound_port: bound_addr.port(),
             mcp_sessions: Arc::new(RwLock::new(VecDeque::new())),
             mcp_session_seq: Arc::new(AtomicU64::new(1)),
+            shutdown_tx,
         }
+    }
+
+    pub fn trigger_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
     }
 
     pub fn with_allowed_hosts(mut self, extra: Vec<String>) -> Self {
         let normalized: Vec<String> = extra
             .into_iter()
-            .map(|h| h.trim().to_ascii_lowercase())
-            .filter(|h| !h.is_empty())
+            .filter_map(|h| normalize_allowed_host_entry(&h))
             .collect();
         self.extra_allowed_hosts = Arc::new(normalized);
         self
@@ -117,10 +123,19 @@ impl AppState {
         self
     }
 
-    fn matches_extra_allowed_host(&self, raw_lower: &str, host: &str) -> bool {
-        self.extra_allowed_hosts
-            .iter()
-            .any(|allowed| allowed == raw_lower || allowed == host)
+    fn matches_extra_allowed_host(&self, host: &str, port: Option<u16>) -> bool {
+        self.extra_allowed_hosts.iter().any(|allowed| {
+            let Some((ah, ap)) = split_host_port(allowed) else {
+                return false;
+            };
+            if ah != host {
+                return false;
+            }
+            match ap {
+                Some(explicit_port) => port == Some(explicit_port),
+                None => port.is_none() || port == Some(self.bound_port),
+            }
+        })
     }
 
     fn host_allowed(&self, raw: &str) -> bool {
@@ -131,7 +146,7 @@ impl AppState {
         if !is_valid_host_chars(host) {
             return false;
         }
-        if self.matches_extra_allowed_host(&raw_lower, host) {
+        if self.matches_extra_allowed_host(host, port) {
             return true;
         }
         let port_ok = match port {
@@ -172,13 +187,33 @@ impl AppState {
                 return true;
             }
             // On loopback-bound servers, allow sibling loopback origins (e.g. localhost vs 127.0.0.1
-            // on the bound port) while blocking all non-loopback origins.
-            if !self.allow_any_host && self.host_allowed(&auth_lower) {
+            // on the bound port) ONLY when both origin and request host are loopback on bound_port.
+            if !self.allow_any_host
+                && is_loopback_host(ah)
+                && is_loopback_host(rh)
+                && ap.unwrap_or(default_port) == self.bound_port
+                && rp.unwrap_or(default_port) == self.bound_port
+            {
                 return true;
             }
         }
         false
     }
+}
+
+fn normalize_allowed_host_entry(raw: &str) -> Option<String> {
+    let norm = raw.trim().to_ascii_lowercase();
+    if norm.is_empty() {
+        return None;
+    }
+    if !norm.starts_with('[') && norm.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Some(format!("[{norm}]"));
+    }
+    Some(norm)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "[::1]")
 }
 
 fn is_valid_host_chars(host: &str) -> bool {
@@ -258,7 +293,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route(
             "/mcp",
-            post(mcp_http::mcp_http).layer(DefaultBodyLimit::max(MCP_BODY_LIMIT)),
+            post(mcp_http::mcp_http)
+                .delete(mcp_http::mcp_http_delete)
+                .layer(DefaultBodyLimit::max(MCP_BODY_LIMIT)),
         )
         .route("/api/v1/workspace", get(get_workspace))
         .route("/api/v1/files", get(files::list_files))
@@ -559,21 +596,60 @@ async fn get_workspace(State(state): State<AppState>) -> Json<Value> {
 async fn sse_events(
     State(state): State<AppState>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let rx = state.workspace.subscribe();
-    let stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
-        Ok(HubEvent::Fs(ev)) => {
-            let payload = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_string());
-            Some(Ok(Event::default().event("fs").data(payload)))
-        }
-        Ok(HubEvent::Activity(act)) => {
-            let payload = serde_json::to_string(&act).unwrap_or_else(|_| "{}".to_string());
-            Some(Ok(Event::default().event("activity").data(payload)))
-        }
-        Err(BroadcastStreamRecvError::Lagged(_)) => {
-            Some(Ok(Event::default().event("resync").data("{}")))
-        }
-    });
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    let mut rx = state.workspace.subscribe();
+    let mut shutdown_rx = state.shutdown_tx.subscribe();
+    let (tx, out_rx) = mpsc::channel::<Result<Event, Infallible>>(64);
+
+    if !*shutdown_rx.borrow() {
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    res = shutdown_rx.changed() => {
+                        if res.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tx.closed() => {
+                        break;
+                    }
+                    msg = rx.recv() => {
+                        let ev = match msg {
+                            Ok(HubEvent::Fs(ev)) => {
+                                let payload = serde_json::to_string(&ev)
+                                    .unwrap_or_else(|_| "{}".to_string());
+                                Event::default().event("fs").data(payload)
+                            }
+                            Ok(HubEvent::Activity(act)) => {
+                                let payload = serde_json::to_string(&act)
+                                    .unwrap_or_else(|_| "{}".to_string());
+                                Event::default().event("activity").data(payload)
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                Event::default().event("resync").data("{}")
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        };
+                        tokio::select! {
+                            biased;
+                            res = shutdown_rx.changed() => {
+                                if res.is_err() || *shutdown_rx.borrow() {
+                                    break;
+                                }
+                            }
+                            send_res = tx.send(Ok(ev)) => {
+                                if send_res.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    Sse::new(ReceiverStream::new(out_rx)).keep_alive(KeepAlive::default())
 }
 
 fn mime_for_path(path: &str) -> &'static str {

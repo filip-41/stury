@@ -50,13 +50,25 @@ pub fn exec_query(ws: &Workspace, params: QueryExecParams<'_>) -> Result<(Value,
             None => None,
         };
 
-    let denied_ref: Mutex<Option<String>> = Mutex::new(None);
+    enum RefDenial {
+        AccessDenied(String),
+        ForbiddenPath(String),
+    }
+
+    let denied_ref: Mutex<Option<RefDenial>> = Mutex::new(None);
     let resolver = |name: &str| match ws.read_file_canonical_checked(name) {
         Ok(res) => Some(res),
         Err(WorkspaceError::AccessDenied(msg)) => {
             let mut slot = denied_ref.lock().unwrap_or_else(|e| e.into_inner());
             if slot.is_none() {
-                *slot = Some(msg);
+                *slot = Some(RefDenial::AccessDenied(msg));
+            }
+            None
+        }
+        Err(WorkspaceError::ForbiddenPath(p)) => {
+            let mut slot = denied_ref.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some(RefDenial::ForbiddenPath(p));
             }
             None
         }
@@ -143,10 +155,13 @@ pub fn exec_query(ws: &Workspace, params: QueryExecParams<'_>) -> Result<(Value,
     let output = match eval_result {
         Ok(out) => out,
         Err(e) => {
-            if let Some(denied_msg) = denied_ref.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-                return Err(OpError::Workspace(WorkspaceError::AccessDenied(format!(
-                    "access denied in query: {denied_msg}"
-                ))));
+            if let Some(denial) = denied_ref.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                return Err(OpError::Workspace(match denial {
+                    RefDenial::AccessDenied(msg) => {
+                        WorkspaceError::AccessDenied(format!("access denied in query: {msg}"))
+                    }
+                    RefDenial::ForbiddenPath(p) => WorkspaceError::ForbiddenPath(p),
+                }));
             }
             return Err(OpError::Stury(e));
         }

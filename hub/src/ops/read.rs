@@ -111,12 +111,17 @@ pub fn read_data(ws: &Workspace, path: &str, params: DataReadParams) -> Result<V
     let offset = params.offset.unwrap_or(0);
     let limit = params.limit.unwrap_or(100).clamp(1, 2000);
     let raw_only = params.raw.unwrap_or(false);
-    let fmt_str = ffi::format_name(fmt);
+    let is_ndjson = fmt == ffi::STURY_FORMAT_JSON && ffi::is_ndjson_path(&decision.virtual_path);
+    let fmt_str = if is_ndjson {
+        "ndjson"
+    } else {
+        ffi::format_name(fmt)
+    };
     let selection = params.sel.selection();
 
-    if fmt == ffi::STURY_FORMAT_JSON && ffi::is_ndjson_path(&decision.virtual_path) && !raw_only {
+    if is_ndjson && !raw_only {
         let ndjson_arr = ffi::ndjson_as_json_array(&bytes);
-        if let Ok(page) = ffi::page_json(
+        let page = ffi::page_json(
             &ndjson_arr,
             ffi::STURY_FORMAT_JSON,
             SheetSelection::default(),
@@ -124,16 +129,15 @@ pub fn read_data(ws: &Workspace, path: &str, params: DataReadParams) -> Result<V
             offset,
             limit,
             false,
-        ) {
-            return Ok(json!({
-                "kind": "table",
-                "path": path,
-                "format": "ndjson",
-                "etag": etag,
-                "size": bytes.len(),
-                "page": page,
-            }));
-        }
+        )?;
+        return Ok(json!({
+            "kind": "table",
+            "path": path,
+            "format": "ndjson",
+            "etag": etag,
+            "size": bytes.len(),
+            "page": page,
+        }));
     }
 
     if ffi::is_tabular_format(fmt) && !raw_only {
@@ -190,20 +194,39 @@ pub fn read_data(ws: &Workspace, path: &str, params: DataReadParams) -> Result<V
 
     let (raw_text, truncated) = cap_utf8_text(&bytes);
     let parsed = if !raw_only && fmt != ffi::STURY_FORMAT_PLAIN && bytes.len() <= MAX_PARSED_BYTES {
-        let compact_json = ffi::WriteOptions {
-            compact: true,
-            ..Default::default()
-        };
-        ffi::convert_bytes_ex(
-            &bytes,
-            fmt,
-            ffi::STURY_FORMAT_JSON,
-            selection,
-            false,
-            &compact_json,
-        )
-        .ok()
-        .and_then(|(jb, _)| serde_json::from_slice::<Value>(&jb).ok())
+        if fmt == ffi::STURY_FORMAT_JSON && !is_ndjson {
+            serde_json::from_slice::<Value>(&bytes).ok().or_else(|| {
+                let compact_json = ffi::WriteOptions {
+                    compact: true,
+                    ..Default::default()
+                };
+                ffi::convert_bytes_ex(
+                    &bytes,
+                    fmt,
+                    ffi::STURY_FORMAT_JSON,
+                    selection,
+                    false,
+                    &compact_json,
+                )
+                .ok()
+                .and_then(|(jb, _)| serde_json::from_slice::<Value>(&jb).ok())
+            })
+        } else {
+            let compact_json = ffi::WriteOptions {
+                compact: true,
+                ..Default::default()
+            };
+            ffi::convert_bytes_ex(
+                &bytes,
+                fmt,
+                ffi::STURY_FORMAT_JSON,
+                selection,
+                false,
+                &compact_json,
+            )
+            .ok()
+            .and_then(|(jb, _)| serde_json::from_slice::<Value>(&jb).ok())
+        }
     } else {
         None
     };

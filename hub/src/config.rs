@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -182,6 +183,95 @@ pub struct SavedQuery {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone)]
+enum CompiledSegment {
+    DoubleStar,
+    AnySingle,
+    Literal(String),
+    Wildcard(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledGlob {
+    patterns: Vec<Vec<CompiledSegment>>,
+}
+
+impl CompiledGlob {
+    pub fn compile(pattern: &str) -> Self {
+        let mut patterns = Vec::new();
+        for sub in split_top_level_commas(pattern) {
+            let trimmed = sub.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut expanded = Vec::new();
+            expand_braces_bounded(trimmed, &mut expanded, MAX_BRACE_EXPANSIONS);
+            for pat in expanded {
+                let norm_pat = normalize_slashes_and_dot(&pat);
+                let segs: Vec<CompiledSegment> = norm_pat
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                    .map(|seg| {
+                        if seg == "**" {
+                            CompiledSegment::DoubleStar
+                        } else if seg == "*" {
+                            CompiledSegment::AnySingle
+                        } else if seg.contains('*') || seg.contains('?') {
+                            CompiledSegment::Wildcard(seg.to_string())
+                        } else {
+                            CompiledSegment::Literal(seg.to_string())
+                        }
+                    })
+                    .collect();
+                patterns.push(segs);
+            }
+        }
+        Self { patterns }
+    }
+
+    pub fn matches(&self, path: &str) -> bool {
+        if path.contains('\\') {
+            let norm = normalize_slashes_and_dot(path);
+            self.matches_normalized(&norm)
+        } else {
+            let mut slice = path;
+            while let Some(rest) = slice.strip_prefix("./") {
+                slice = rest;
+            }
+            self.matches_normalized(slice)
+        }
+    }
+
+    fn matches_normalized(&self, norm_path: &str) -> bool {
+        let mut stack_segs: [&str; 16] = [""; 16];
+        let mut count = 0usize;
+        let mut overflow: Option<Vec<&str>> = None;
+
+        for seg in norm_path.split('/').filter(|s| !s.is_empty()) {
+            if let Some(ref mut v) = overflow {
+                v.push(seg);
+            } else if count < stack_segs.len() {
+                stack_segs[count] = seg;
+                count += 1;
+            } else {
+                let mut v = Vec::with_capacity(24);
+                v.extend_from_slice(&stack_segs);
+                v.push(seg);
+                overflow = Some(v);
+            }
+        }
+
+        let t_segs: &[&str] = match overflow {
+            Some(ref v) => v.as_slice(),
+            None => &stack_segs[..count],
+        };
+
+        self.patterns
+            .iter()
+            .any(|p_segs| match_compiled_segments(p_segs, t_segs))
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ExposureRule {
     pub id: String,
@@ -191,6 +281,8 @@ pub struct ExposureRule {
     pub access: AccessLevel,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
+    #[serde(skip)]
+    compiled: Option<Arc<CompiledGlob>>,
 }
 
 impl Serialize for ExposureRule {
@@ -211,6 +303,38 @@ impl Serialize for ExposureRule {
 }
 
 impl ExposureRule {
+    pub fn new(
+        id: String,
+        pattern: String,
+        source_id: Option<String>,
+        access: AccessLevel,
+        schema: Option<String>,
+    ) -> Self {
+        let mut rule = Self {
+            id,
+            pattern,
+            source_id,
+            access,
+            schema,
+            compiled: None,
+        };
+        rule.normalize_source_fields();
+        rule.recompile();
+        rule
+    }
+
+    pub fn recompile(&mut self) {
+        self.compiled = Some(Arc::new(CompiledGlob::compile(&self.pattern)));
+    }
+
+    pub fn matches_path(&self, path: &str) -> bool {
+        if let Some(ref compiled) = self.compiled {
+            compiled.matches(path)
+        } else {
+            glob_match(&self.pattern, path)
+        }
+    }
+
     pub fn normalize_source_fields(&mut self) {
         self.source_id = self
             .source_id
@@ -310,24 +434,24 @@ impl HubConfig {
                 options: serde_json::Value::Null,
             }],
             rules: vec![
-                ExposureRule {
-                    id: "rule-secrets".to_string(),
-                    pattern: "**/.env*, **/*.key".to_string(),
-                    source_id: None,
-                    access: AccessLevel::Excluded,
-                    schema: None,
-                },
-                ExposureRule {
-                    id: "rule-all".to_string(),
-                    pattern: "**/*".to_string(),
-                    source_id: None,
-                    access: if read_only {
+                ExposureRule::new(
+                    "rule-secrets".to_string(),
+                    "**/.env*, **/*.key".to_string(),
+                    None,
+                    AccessLevel::Excluded,
+                    None,
+                ),
+                ExposureRule::new(
+                    "rule-all".to_string(),
+                    "**/*".to_string(),
+                    None,
+                    if read_only {
                         AccessLevel::ReadOnly
                     } else {
                         AccessLevel::ReadWrite
                     },
-                    schema: None,
-                },
+                    None,
+                ),
             ],
             saved_queries: Vec::new(),
             mcp: McpConfig::default(),
@@ -413,6 +537,7 @@ impl HubConfig {
         }
         for rule in &mut self.rules {
             rule.normalize_source_fields();
+            rule.recompile();
         }
         let mut seen = Vec::new();
         for t in &self.mcp.enabled_tools {
@@ -439,7 +564,13 @@ impl HubConfig {
                 }
             }
         }
-        serde_json::from_value::<Self>(val).map_err(|e| format!("config schema error: {e}"))
+        let mut cfg = serde_json::from_value::<Self>(val)
+            .map_err(|e| format!("config schema error: {e}"))?;
+        for rule in &mut cfg.rules {
+            rule.normalize_source_fields();
+            rule.recompile();
+        }
+        Ok(cfg)
     }
 
     pub fn to_toml_string(&self) -> String {
@@ -529,7 +660,7 @@ impl HubConfig {
         rel_path: &str,
         global_read_only: bool,
     ) -> (AccessLevel, Option<String>) {
-        let mut matched_access = AccessLevel::ReadWrite;
+        let mut matched_access = AccessLevel::ReadOnly;
         let mut matched_schema: Option<String> = None;
 
         for rule in &self.rules {
@@ -541,8 +672,8 @@ impl HubConfig {
             if !source_matches {
                 continue;
             }
-            let path_matches = glob_match(&rule.pattern, virtual_path)
-                || (rule_scope.is_some() && glob_match(&rule.pattern, rel_path));
+            let path_matches = rule.matches_path(virtual_path)
+                || (rule_scope.is_some() && rule.matches_path(rel_path));
             if path_matches {
                 matched_access = rule.access;
                 matched_schema = rule.schema.clone().filter(|s| !s.trim().is_empty());
@@ -579,7 +710,9 @@ fn toml_quote(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 || c == '\u{007f}' => {
+                out.push_str(&format!("\\u{:04x}", c as u32))
+            }
             c => out.push(c),
         }
     }
@@ -815,6 +948,50 @@ fn expand_braces_bounded(pat: &str, out: &mut Vec<String>, limit: usize) -> bool
     true
 }
 
+fn match_compiled_segments(p: &[CompiledSegment], t: &[&str]) -> bool {
+    let mut pi = 0usize;
+    let mut ti = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && matches!(p[pi], CompiledSegment::DoubleStar) {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if pi < p.len() && match_compiled_segment(&p[pi], t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            star_ti += 1;
+            ti = star_ti;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < p.len() && matches!(p[pi], CompiledSegment::DoubleStar) {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn match_compiled_segment(seg: &CompiledSegment, text: &str) -> bool {
+    match seg {
+        CompiledSegment::AnySingle => true,
+        CompiledSegment::DoubleStar => true,
+        CompiledSegment::Literal(lit) => {
+            if CASE_INSENSITIVE_FS {
+                lit.eq_ignore_ascii_case(text)
+            } else {
+                lit == text
+            }
+        }
+        CompiledSegment::Wildcard(pat) => match_segment(pat, text),
+    }
+}
+
 fn match_single_glob(pat: &str, path: &str) -> bool {
     let p_segs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
     let t_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
@@ -862,17 +1039,29 @@ fn match_segment(pat: &str, text: &str) -> bool {
     if pat == "*" {
         return true;
     }
-    let pb: Vec<char> = pat.chars().collect();
-    let tb: Vec<char> = text.chars().collect();
+    if pat.is_ascii() && text.is_ascii() {
+        return match_segment_ascii(pat.as_bytes(), text.as_bytes());
+    }
+    match_segment_utf8(pat, text)
+}
+
+fn match_segment_ascii(pb: &[u8], tb: &[u8]) -> bool {
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star_pi: Option<usize> = None;
     let mut star_ti = 0usize;
 
     while ti < tb.len() {
-        if pi < pb.len() && (pb[pi] == '?' || chars_match(pb[pi], tb[ti])) {
+        if pi < pb.len()
+            && (pb[pi] == b'?'
+                || if CASE_INSENSITIVE_FS {
+                    pb[pi].eq_ignore_ascii_case(&tb[ti])
+                } else {
+                    pb[pi] == tb[ti]
+                })
+        {
             pi += 1;
             ti += 1;
-        } else if pi < pb.len() && pb[pi] == '*' {
+        } else if pi < pb.len() && pb[pi] == b'*' {
             star_pi = Some(pi);
             star_ti = ti;
             pi += 1;
@@ -885,10 +1074,43 @@ fn match_segment(pat: &str, text: &str) -> bool {
         }
     }
 
-    while pi < pb.len() && pb[pi] == '*' {
+    while pi < pb.len() && pb[pi] == b'*' {
         pi += 1;
     }
     pi == pb.len()
+}
+
+fn match_segment_utf8(pat: &str, text: &str) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < text.len() {
+        let tc = text[ti..].chars().next().unwrap();
+        let pc_opt = pat[pi..].chars().next();
+        if let Some(pc) = pc_opt
+            && (pc == '?' || chars_match(pc, tc))
+        {
+            pi += pc.len_utf8();
+            ti += tc.len_utf8();
+        } else if pc_opt == Some('*') {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            let stc = text[star_ti..].chars().next().unwrap();
+            star_ti += stc.len_utf8();
+            ti = star_ti;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+
+    while pat.as_bytes().get(pi) == Some(&b'*') {
+        pi += 1;
+    }
+    pi == pat.len()
 }
 
 #[cfg(test)]
@@ -1002,13 +1224,13 @@ mod tests {
         });
         cfg.rules.insert(
             1,
-            ExposureRule {
-                id: "rule-finance-ro".into(),
-                pattern: "*.xlsx".into(),
-                source_id: Some("finance".into()),
-                access: AccessLevel::ReadOnly,
-                schema: Some("schemas/budget.json".into()),
-            },
+            ExposureRule::new(
+                "rule-finance-ro".into(),
+                "*.xlsx".into(),
+                Some("finance".into()),
+                AccessLevel::ReadOnly,
+                Some("schemas/budget.json".into()),
+            ),
         );
         cfg.saved_queries.push(SavedQuery {
             id: "q-1".into(),
@@ -1048,5 +1270,58 @@ mod tests {
         // Scoped finance rule must NOT match primary workspace files
         let (acc_prim, _) = reloaded.evaluate_access("q4.xlsx", "primary", "q4.xlsx", false);
         assert_eq!(acc_prim, AccessLevel::ReadWrite);
+    }
+
+    #[test]
+    fn toml_quote_escapes_ascii_del_and_roundtrips() {
+        let quoted = toml_quote("hello\u{007f}world");
+        assert_eq!(quoted, "\"hello\\u007fworld\"");
+
+        let mut cfg = HubConfig::default_for_workspace("del\u{007f}ws", false);
+        cfg.saved_queries.push(SavedQuery {
+            id: "q-del".into(),
+            name: "DEL\u{007f}Test".into(),
+            lang: "sql".into(),
+            expr: "SELECT 1".into(),
+            file: None,
+            description: "has\u{007f}del".into(),
+            updated_at: "2026-12-13T17:00:00Z".into(),
+        });
+        let toml = cfg.to_toml_string();
+        assert!(!toml.contains('\u{007f}'));
+        assert!(toml.contains("\\u007f"));
+        let parsed = HubConfig::from_toml_bytes(toml.as_bytes()).unwrap();
+        assert_eq!(parsed.saved_queries[0].name, "DEL\u{007f}Test");
+        assert_eq!(parsed.saved_queries[0].description, "has\u{007f}del");
+    }
+
+    #[test]
+    fn compiled_glob_matches_utf8_deep_paths_and_empty_rules_default_read_only() {
+        let cg = CompiledGlob::compile("café/**/*.yaml, données/item?.csv, **/*.{json,toml}");
+        assert!(cg.matches("café/menu.yaml"));
+        assert!(cg.matches("café/a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/deep.yaml"));
+        assert!(cg.matches("données/item1.csv"));
+        assert!(!cg.matches("données/item12.csv"));
+        assert!(cg.matches("nested/config.toml"));
+        assert!(!cg.matches("nested/config.xml"));
+
+        // ExposureRule JSON serialization must remain unchanged (no compiled field leaked)
+        let rule = ExposureRule::new(
+            "r1".into(),
+            "*.yaml".into(),
+            None,
+            AccessLevel::ReadOnly,
+            None,
+        );
+        let serialized = serde_json::to_value(&rule).unwrap();
+        assert!(serialized.get("compiled").is_none());
+        assert_eq!(serialized["pattern"], "*.yaml");
+        assert_eq!(serialized["source"], "*");
+
+        // Empty rules fail safe to ReadOnly (not ReadWrite)
+        let mut cfg = HubConfig::default_for_workspace("demo", false);
+        cfg.rules.clear();
+        let (acc, _) = cfg.evaluate_access("data.yaml", "primary", "data.yaml", false);
+        assert_eq!(acc, AccessLevel::ReadOnly);
     }
 }

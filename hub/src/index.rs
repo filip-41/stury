@@ -16,8 +16,8 @@ pub const INDEX_FILE_NAME: &str = "index.json";
 pub const ACTIVITY_FILE_NAME: &str = "activity.jsonl";
 pub const MAX_ACTIVITY_ENTRIES: usize = 200;
 const ACTIVITY_COMPACT_THRESHOLD: usize = MAX_ACTIVITY_ENTRIES * 2;
-const MAX_WARM_CACHE_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
-const MAX_SINGLE_CACHED_FILE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
+pub const MAX_WARM_CACHE_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
+pub const MAX_SINGLE_CACHED_FILE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexedFile {
@@ -111,6 +111,12 @@ pub trait IndexStore: Send + Sync {
     fn visit_entries(&self, f: &mut dyn FnMut(&IndexedFile));
     fn get_entry(&self, path: &str) -> Option<IndexedFile>;
     fn search(&self, query: &str, limit: usize) -> Vec<SearchMatch>;
+    fn search_filtered(
+        &self,
+        query: &str,
+        limit: usize,
+        allow: &mut dyn FnMut(&IndexedFile) -> bool,
+    ) -> Vec<SearchMatch>;
     fn record_activity(&self, entry: ActivityEntry);
     fn list_activity(&self, limit: usize) -> Vec<ActivityEntry>;
     fn flush(&self) -> std::io::Result<()>;
@@ -236,6 +242,15 @@ impl IndexStore for LocalIndexStore {
     }
 
     fn search(&self, query: &str, limit: usize) -> Vec<SearchMatch> {
+        self.search_filtered(query, limit, &mut |_| true)
+    }
+
+    fn search_filtered(
+        &self,
+        query: &str,
+        limit: usize,
+        allow: &mut dyn FnMut(&IndexedFile) -> bool,
+    ) -> Vec<SearchMatch> {
         let q = query.trim().to_ascii_lowercase();
         if q.is_empty() || limit == 0 {
             return Vec::new();
@@ -244,6 +259,9 @@ impl IndexStore for LocalIndexStore {
         let mut hits = Vec::new();
 
         for entry in st.entries.values() {
+            if !allow(entry) {
+                continue;
+            }
             // 1. File path match
             if let Some(score) = match_score(&entry.path, &q, 100) {
                 hits.push(SearchMatch {
@@ -274,34 +292,32 @@ impl IndexStore for LocalIndexStore {
                 }
             }
 
-            // 3. Tables (resolve parent sheet from inspect if available)
+            // 3. Tables (parent sheet resolved after top-limit selection)
             for table in &entry.tables {
                 if let Some(score) = match_score(table, &q, 92) {
-                    let parent_sheet = find_sheet_for_table(entry.inspect.as_ref(), table);
                     hits.push(SearchMatch {
                         kind: "table".to_string(),
                         path: entry.path.clone(),
                         source_id: entry.source_id.clone(),
                         format: entry.format.clone(),
                         name: table.clone(),
-                        sheet: parent_sheet,
+                        sheet: None,
                         table: Some(table.clone()),
                         score,
                     });
                 }
             }
 
-            // 4. Columns
+            // 4. Columns (parent sheet resolved after top-limit selection)
             for col in &entry.columns {
                 if let Some(score) = match_score(col, &q, 80) {
-                    let parent_sheet = find_sheet_for_column(entry.inspect.as_ref(), col);
                     hits.push(SearchMatch {
                         kind: "column".to_string(),
                         path: entry.path.clone(),
                         source_id: entry.source_id.clone(),
                         format: entry.format.clone(),
                         name: col.clone(),
-                        sheet: parent_sheet,
+                        sheet: None,
                         table: None,
                         score,
                     });
@@ -332,6 +348,20 @@ impl IndexStore for LocalIndexStore {
                 .then_with(|| a.name.cmp(&b.name))
         });
         hits.truncate(limit);
+
+        // Defer inspect JSON lookups until after top-limit selection.
+        for hit in &mut hits {
+            if hit.kind == "table" {
+                if let Some(entry) = st.entries.get(&hit.path) {
+                    hit.sheet = find_sheet_for_table(entry.inspect.as_ref(), &hit.name);
+                }
+            } else if hit.kind == "column"
+                && let Some(entry) = st.entries.get(&hit.path)
+            {
+                hit.sheet = find_sheet_for_column(entry.inspect.as_ref(), &hit.name);
+            }
+        }
+
         hits
     }
 
@@ -404,18 +434,37 @@ impl IndexStore for LocalIndexStore {
     }
 }
 
+fn starts_with_ignore_ascii_case(haystack: &str, needle_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    hb.len() >= nb.len() && hb[..nb.len()].eq_ignore_ascii_case(nb)
+}
+
+fn contains_ignore_ascii_case(haystack: &str, needle_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let first = nb[0];
+    hb.windows(nb.len())
+        .any(|w| w[0].to_ascii_lowercase() == first && w.eq_ignore_ascii_case(nb))
+}
+
 fn match_score(candidate: &str, query_lower: &str, base: u32) -> Option<u32> {
-    let lower = candidate.to_ascii_lowercase();
-    if lower == query_lower {
+    if candidate.eq_ignore_ascii_case(query_lower) {
         Some(base + 30)
-    } else if lower.starts_with(query_lower) {
+    } else if starts_with_ignore_ascii_case(candidate, query_lower) {
         Some(base + 20)
-    } else if lower.contains(query_lower) {
+    } else if contains_ignore_ascii_case(candidate, query_lower) {
         // Prefer basename matches over deep path substring matches
-        let basename = lower.rsplit('/').next().unwrap_or(&lower);
-        if basename.starts_with(query_lower) {
+        let basename = candidate.rsplit('/').next().unwrap_or(candidate);
+        if starts_with_ignore_ascii_case(basename, query_lower) {
             Some(base + 15)
-        } else if basename.contains(query_lower) {
+        } else if contains_ignore_ascii_case(basename, query_lower) {
             Some(base + 8)
         } else {
             Some(base)

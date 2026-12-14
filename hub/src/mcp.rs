@@ -273,8 +273,8 @@ pub fn handle_jsonrpc_value_with_gate(
             let result = json!({
                 "protocolVersion": negotiated,
                 "capabilities": {
-                    "tools": { "listChanged": true },
-                    "resources": { "listChanged": true }
+                    "tools": { "listChanged": false },
+                    "resources": { "listChanged": false }
                 },
                 "serverInfo": {
                     "name": "stury-hub",
@@ -328,7 +328,7 @@ pub fn handle_jsonrpc_value_with_gate(
                     "error",
                     elapsed,
                 );
-                return Some(rpc_err(id, -32601, format!("unknown tool: {tool_name}")));
+                return Some(rpc_err(id, -32602, format!("unknown tool: {tool_name}")));
             }
             if !cfg.is_tool_enabled(tool_name) {
                 let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
@@ -343,7 +343,7 @@ pub fn handle_jsonrpc_value_with_gate(
                 );
                 return Some(rpc_err(
                     id,
-                    -32601,
+                    -32602,
                     format!("tool '{tool_name}' is disabled in MCP gateway configuration"),
                 ));
             }
@@ -384,7 +384,7 @@ pub fn handle_jsonrpc_value_with_gate(
                 .filter(|f| f.access != AccessLevel::Excluded)
                 .map(|f| {
                     json!({
-                        "uri": format!("stury:///{}", f.path),
+                        "uri": format!("stury:///{}", percent_encode_uri_path(&f.path)),
                         "name": f.path,
                         "mimeType": format_mime(&f.format),
                         "description": format!("{} ({} bytes, {})", f.format, f.size, f.access.as_str()),
@@ -397,14 +397,70 @@ pub fn handle_jsonrpc_value_with_gate(
             let Some(uri) = params.get("uri").and_then(Value::as_str) else {
                 return Some(rpc_err(id, -32602, "missing required params.uri"));
             };
-            let path = uri.strip_prefix("stury:///").unwrap_or(uri);
-            match read_mcp_resource(ws, uri, path) {
+            let raw_path = uri.strip_prefix("stury:///").unwrap_or(uri);
+            let path = match percent_decode_uri_path(raw_path) {
+                Ok(p) => p,
+                Err(msg) => return Some(rpc_err(id, -32602, msg)),
+            };
+            match read_mcp_resource(ws, uri, &path) {
                 Ok(contents) => Some(rpc_ok(id, json!({ "contents": contents }))),
                 Err(msg) => Some(rpc_err(id, -32002, msg)),
             }
         }
         other => Some(rpc_err(id, -32601, format!("method not found: {other}"))),
     }
+}
+
+/// RFC 3986 percent-encoding for URI path segments, keeping `/` separators unencoded.
+fn percent_encode_uri_path(path: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(path.len());
+    for &b in path.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decodes RFC 3986 percent-encoded bytes in a resource URI path, rejecting malformed `%` sequences.
+fn percent_decode_uri_path(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("invalid URI percent-encoding: truncated '%' escape".to_string());
+            }
+            let Some(hi) = hex_nibble(bytes[i + 1]) else {
+                return Err("invalid URI percent-encoding: non-hex digit".to_string());
+            };
+            let Some(lo) = hex_nibble(bytes[i + 2]) else {
+                return Err("invalid URI percent-encoding: non-hex digit".to_string());
+            };
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|_| "invalid URI percent-encoding: decoded path is not valid UTF-8".to_string())
 }
 
 fn extract_target_hint(args: &Value) -> Option<String> {
@@ -740,7 +796,16 @@ fn tool_diff(ws: &Workspace, args: &Value) -> Result<(Value, String), ToolExecEr
             None,
             None,
         );
-        let diff = ffi::diff_docs_ex(&bytes_a, fmt_a, &bytes_b, fmt_b, selection, mode_id)?;
+        let eff_a = crate::ops::effective_ndjson_bytes(&dec_a.virtual_path, fmt_a, &bytes_a);
+        let eff_b = crate::ops::effective_ndjson_bytes(&dec_b.virtual_path, fmt_b, &bytes_b);
+        let diff = ffi::diff_docs_ex(
+            eff_a.as_ref(),
+            fmt_a,
+            eff_b.as_ref(),
+            fmt_b,
+            selection,
+            mode_id,
+        )?;
         return Ok((
             json!({
                 "path_a": pa,
@@ -786,16 +851,18 @@ fn resolve_schema_arg<'a>(
     ws: &Workspace,
     input: &'a str,
 ) -> Result<(Arc<[u8]>, Option<&'a str>), ToolExecError> {
-    if !input.contains('\n') && !input.starts_with('{') && !input.starts_with('<') {
-        if let Ok(decision) = ws.evaluate_file_access(input) {
-            if decision.access == AccessLevel::Excluded {
-                return Err(ToolExecError::msg(format!(
-                    "access denied: schema '{input}' is excluded by exposure rules"
-                )));
-            }
-            if let Ok((bytes, _, _)) = ws.read_file_with_meta(&decision.virtual_path) {
-                return Ok((bytes, Some(input)));
-            }
+    if !input.contains('\n')
+        && !input.starts_with('{')
+        && !input.starts_with('<')
+        && let Ok(decision) = ws.evaluate_file_access(input)
+    {
+        if decision.access == AccessLevel::Excluded {
+            return Err(ToolExecError::msg(format!(
+                "access denied: schema '{input}' is excluded by exposure rules"
+            )));
+        }
+        if let Ok((bytes, _, _)) = ws.read_file_with_meta(&decision.virtual_path) {
+            return Ok((bytes, Some(input)));
         }
     }
     Ok((Arc::from(input.as_bytes().to_vec()), None))

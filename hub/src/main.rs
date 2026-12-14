@@ -125,8 +125,29 @@ fn verify_libstury_abi() {
     }
 }
 
-#[tokio::main]
-async fn main() {
+async fn wait_for_shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+}
+
+fn main() {
     verify_libstury_abi();
 
     let cli = match parse_cli_from(std::env::args_os()) {
@@ -156,93 +177,109 @@ async fn main() {
             }
         }
         ParsedCli::Serve(args) => {
-            let ws = match Workspace::open_with_state_dir(
-                &args.dir,
-                args.state_dir.as_deref(),
-                args.read_only,
-            ) {
-                Ok(w) => Arc::new(w),
-                Err(e) => {
-                    eprintln!(
-                        "stury-hub: failed to open workspace '{}': {e}",
-                        args.dir.display()
-                    );
-                    std::process::exit(1);
-                }
-            };
-
-            let listener = match TcpListener::bind((args.host.as_str(), args.port)).await {
-                Ok(l) => l,
-                Err(e) => {
-                    eprintln!("stury-hub: failed to bind {}:{}: {e}", args.host, args.port);
-                    std::process::exit(1);
-                }
-            };
-
-            let actual_addr = match listener.local_addr() {
-                Ok(a) => a,
-                Err(e) => {
-                    eprintln!("stury-hub: failed to query local socket address: {e}");
-                    std::process::exit(1);
-                }
-            };
-            let url = display_url(actual_addr.ip(), actual_addr.port());
-
-            if !actual_addr.ip().is_loopback() {
-                eprintln!(
-                    "WARNING: stury-hub is bound to non-loopback address {actual_addr} with NO authentication!"
-                );
-                eprintln!(
-                    "         Any client able to reach this interface can read/write exposed workspace files."
-                );
-                eprintln!(
-                    "         Consider --read-only or placing stury-hub behind an authenticating reverse proxy."
-                );
-            }
-
-            eprintln!(
-                "stury-hub v{} (libstury {})",
-                env!("CARGO_PKG_VERSION"),
-                ffi::version()
-            );
-            eprintln!(
-                "  workspace : {} {}",
-                args.dir.display(),
-                if args.read_only {
-                    "(read-only)"
-                } else {
-                    "(read-write)"
-                }
-            );
-            eprintln!("  state dir : {}", ws.state_dir().display());
-            eprintln!(
-                "  listening : {url}{}",
-                if args.no_ui {
-                    " (API & MCP only, --no-ui)"
-                } else {
-                    ""
-                }
-            );
-            eprintln!("  mcp url   : {url}/mcp");
-
-            if !args.no_open && !args.no_ui {
-                open_browser(&url);
-            }
-
-            let state = AppState::new(ws, args.no_ui, args.host, actual_addr)
-                .with_allowed_hosts(args.allowed_hosts);
-            let app = build_router(state);
-
-            if let Err(e) = axum::serve(listener, app)
-                .with_graceful_shutdown(async {
-                    let _ = tokio::signal::ctrl_c().await;
-                })
-                .await
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
             {
-                eprintln!("stury-hub: server error: {e}");
-                std::process::exit(1);
-            }
+                Ok(rt) => rt,
+                Err(e) => {
+                    eprintln!("stury-hub: failed to start async runtime: {e}");
+                    std::process::exit(1);
+                }
+            };
+            rt.block_on(run_serve(args));
         }
+    }
+}
+
+async fn run_serve(args: ServeArgs) {
+    let ws = match Workspace::open_with_state_dir(
+        &args.dir,
+        args.state_dir.as_deref(),
+        args.read_only,
+    ) {
+        Ok(w) => Arc::new(w),
+        Err(e) => {
+            eprintln!(
+                "stury-hub: failed to open workspace '{}': {e}",
+                args.dir.display()
+            );
+            std::process::exit(1);
+        }
+    };
+
+    let listener = match TcpListener::bind((args.host.as_str(), args.port)).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("stury-hub: failed to bind {}:{}: {e}", args.host, args.port);
+            std::process::exit(1);
+        }
+    };
+
+    let actual_addr = match listener.local_addr() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("stury-hub: failed to query local socket address: {e}");
+            std::process::exit(1);
+        }
+    };
+    let url = display_url(actual_addr.ip(), actual_addr.port());
+
+    if !actual_addr.ip().is_loopback() {
+        eprintln!(
+            "WARNING: stury-hub is bound to non-loopback address {actual_addr} with NO authentication!"
+        );
+        eprintln!(
+            "         Any client able to reach this interface can read/write exposed workspace files."
+        );
+        eprintln!(
+            "         Consider --read-only or placing stury-hub behind an authenticating reverse proxy."
+        );
+    }
+
+    eprintln!(
+        "stury-hub v{} (libstury {})",
+        env!("CARGO_PKG_VERSION"),
+        ffi::version()
+    );
+    eprintln!(
+        "  workspace : {} {}",
+        args.dir.display(),
+        if args.read_only {
+            "(read-only)"
+        } else {
+            "(read-write)"
+        }
+    );
+    eprintln!("  state dir : {}", ws.state_dir().display());
+    eprintln!(
+        "  listening : {url}{}",
+        if args.no_ui {
+            " (API & MCP only, --no-ui)"
+        } else {
+            ""
+        }
+    );
+    eprintln!("  mcp url   : {url}/mcp");
+
+    if !args.no_open && !args.no_ui {
+        open_browser(&url);
+    }
+
+    let state = AppState::new(ws, args.no_ui, args.host, actual_addr)
+        .with_allowed_hosts(args.allowed_hosts);
+    let shutdown_state = state.clone();
+    let app = build_router(state);
+
+    if let Err(e) = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            wait_for_shutdown_signal().await;
+            shutdown_state.trigger_shutdown();
+        })
+        .await
+    {
+        eprintln!("stury-hub: server error: {e}");
+        std::process::exit(1);
     }
 }
 
@@ -253,9 +290,7 @@ mod tests {
     #[test]
     fn cli_backwards_compatible_and_mcp_subcommand() {
         let def = parse_cli_from(["stury-hub"]).unwrap();
-        assert!(
-            matches!(def, ParsedCli::Serve(a) if a.dir == PathBuf::from(".") && a.port == 7420)
-        );
+        assert!(matches!(def, ParsedCli::Serve(a) if a.dir == std::path::Path::new(".") && a.port == 7420));
 
         let custom = parse_cli_from([
             "stury-hub",
@@ -273,7 +308,7 @@ mod tests {
         assert!(matches!(
             custom,
             ParsedCli::Serve(a)
-                if a.dir == PathBuf::from("./demo")
+                if a.dir == std::path::Path::new("./demo")
                     && a.port == 8123
                     && a.no_ui
                     && a.read_only
@@ -284,7 +319,7 @@ mod tests {
         let mcp_def = parse_cli_from(["stury-hub", "mcp"]).unwrap();
         assert!(matches!(
             mcp_def,
-            ParsedCli::Mcp(a) if a.dir == PathBuf::from(".") && !a.read_only && a.state_dir.is_none()
+            ParsedCli::Mcp(a) if a.dir == std::path::Path::new(".") && !a.read_only && a.state_dir.is_none()
         ));
 
         let mcp_custom = parse_cli_from([
@@ -299,7 +334,7 @@ mod tests {
         assert!(matches!(
             mcp_custom,
             ParsedCli::Mcp(a)
-                if a.dir == PathBuf::from("./finance")
+                if a.dir == std::path::Path::new("./finance")
                     && a.read_only
                     && a.state_dir == Some(PathBuf::from("/tmp/mcp-state"))
         ));

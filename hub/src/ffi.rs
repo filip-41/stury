@@ -96,6 +96,7 @@ pub const STURY_ERR_HALTED: u32 = 11;
 
 const MAX_EMIT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_RESOLVED_BYTES: usize = 256 * 1024 * 1024;
+const MAX_ARENA_OUTPUT_BYTES: usize = 256 * 1024 * 1024;
 
 const FACT_NAMES: &[(u32, &str)] = &[
     (1 << 0, "comment"),
@@ -174,6 +175,7 @@ pub fn is_ndjson_path(path: &str) -> bool {
 /// Normalizes newline-delimited JSON bytes into a single JSON array (`[\nline1,\nline2\n]`)
 /// so single-document C ABI operations work cleanly on `.ndjson`/`.jsonl` files.
 pub fn ndjson_as_json_array(bytes: &[u8]) -> Vec<u8> {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     let mut out = Vec::with_capacity(bytes.len() + 16);
     out.push(b'[');
     let mut first = true;
@@ -798,9 +800,13 @@ fn require_non_null<T>(ptr: *mut T, label: &str) -> Result<*mut T, SturyError> {
     Ok(ptr)
 }
 
-fn copy_arena_bytes_checked(ptr: *const u8, len: usize, label: &str) -> Result<Vec<u8>, SturyError> {
+unsafe fn arena_slice_checked<'a>(
+    ptr: *const u8,
+    len: usize,
+    label: &str,
+) -> Result<&'a [u8], SturyError> {
     if len == 0 {
-        return Ok(Vec::new());
+        return Ok(&[]);
     }
     if ptr.is_null() {
         return Err(SturyError {
@@ -809,19 +815,25 @@ fn copy_arena_bytes_checked(ptr: *const u8, len: usize, label: &str) -> Result<V
             message: format!("libstury returned null {label} output pointer for {len} bytes"),
         });
     }
-    Ok(unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec())
+    if len > MAX_ARENA_OUTPUT_BYTES {
+        return Err(SturyError {
+            code: STURY_ERR_BUDGET,
+            at: None,
+            message: format!(
+                "libstury {label} output ({len} bytes) exceeds {MAX_ARENA_OUTPUT_BYTES} byte limit"
+            ),
+        });
+    }
+    Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
 }
 
-fn copy_arena_bytes(ptr: *const u8, len: usize) -> Vec<u8> {
-    if ptr.is_null() || len == 0 {
-        return Vec::new();
-    }
-    unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()
+fn copy_arena_bytes_checked(ptr: *const u8, len: usize, label: &str) -> Result<Vec<u8>, SturyError> {
+    Ok(unsafe { arena_slice_checked(ptr, len, label) }?.to_vec())
 }
 
 fn parse_arena_json(ptr: *const u8, len: usize, label: &str) -> Result<serde_json::Value, SturyError> {
-    let raw = copy_arena_bytes_checked(ptr, len, label)?;
-    serde_json::from_slice(&raw).map_err(|e| SturyError {
+    let slice = unsafe { arena_slice_checked(ptr, len, label) }?;
+    serde_json::from_slice(slice).map_err(|e| SturyError {
         code: STURY_ERR_QUERY_RUNTIME,
         at: None,
         message: format!("invalid {label} JSON: {e}"),
@@ -1032,9 +1044,9 @@ pub fn project_binary_yaml_and_json(
             )
         };
         if j_err.code == STURY_OK {
-            copy_arena_bytes_checked(j_ptr, j_len, "json projection")
+            unsafe { arena_slice_checked(j_ptr, j_len, "json projection") }
                 .ok()
-                .and_then(|jb| serde_json::from_slice::<serde_json::Value>(&jb).ok())
+                .and_then(|jb| serde_json::from_slice::<serde_json::Value>(jb).ok())
         } else {
             None
         }
@@ -1285,11 +1297,11 @@ pub fn schema_check_errors(
         )
     };
     if raw_err.code == STURY_OK || raw_err.code == STURY_ERR_SCHEMA_INVALID {
-        let raw = copy_arena_bytes(err_ptr, err_len);
-        let errs = if raw.is_empty() {
+        let slice = unsafe { arena_slice_checked(err_ptr, err_len, "schema errors") }?;
+        let errs = if slice.is_empty() {
             Vec::new()
         } else {
-            serde_json::from_slice(&raw).unwrap_or_default()
+            serde_json::from_slice(slice).unwrap_or_default()
         };
         return Ok((valid, errs));
     }
@@ -1329,6 +1341,7 @@ pub fn schema_check_ndjson_errors(
     let mut record_idx = 0usize;
     let mut line_arena = Arena::new()?;
 
+    let data_bytes = data_bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(data_bytes);
     for (line_idx, raw_line) in data_bytes.split(|&b| b == b'\n').enumerate() {
         let mut line = raw_line;
         while let Some(&b) = line.last() {
@@ -1374,9 +1387,9 @@ pub fn schema_check_ndjson_errors(
             if !valid {
                 all_valid = false;
             }
-            let raw = copy_arena_bytes(err_ptr, err_len);
-            if !raw.is_empty()
-                && let Ok(mut errs) = serde_json::from_slice::<Vec<serde_json::Value>>(&raw)
+            let slice = unsafe { arena_slice_checked(err_ptr, err_len, "schema errors") }?;
+            if !slice.is_empty()
+                && let Ok(mut errs) = serde_json::from_slice::<Vec<serde_json::Value>>(slice)
             {
                 for e in &mut errs {
                     if let Some(obj) = e.as_object_mut() {
@@ -1386,6 +1399,8 @@ pub fn schema_check_ndjson_errors(
                 }
                 all_errs.extend(errs);
             }
+        } else if raw_err.code == STURY_ERR_NO_MEMORY || raw_err.code == STURY_ERR_BUDGET {
+            check_err(raw_err)?;
         } else {
             all_valid = false;
             let se = check_err(raw_err).unwrap_err();

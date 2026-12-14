@@ -115,3 +115,22 @@ pub(super) async fn mcp_http(
         }
     }
 }
+
+pub(super) async fn mcp_http_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(sid) = headers
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mut ring = state
+            .mcp_sessions
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        ring.retain(|(k, _)| k != sid);
+    }
+    StatusCode::NO_CONTENT.into_response()
+}

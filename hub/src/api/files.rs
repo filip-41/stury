@@ -74,9 +74,9 @@ pub(super) async fn dispatch_file_post(
     };
     let req: EditRequest = serde_json::from_slice(&body)
         .map_err(|e| ApiError::bad_request(format!("invalid edit JSON body: {e}")))?;
-    if require_etag && req.etag.is_none() {
+    if require_etag && req.etag.as_deref().map(str::trim).is_none_or(str::is_empty) {
         return Err(ApiError::bad_request(
-            "invalid edit JSON body: missing field `etag`",
+            "invalid edit JSON body: missing or empty field `etag`",
         ));
     }
     handle_edit(state, path.to_string(), req, commit).await

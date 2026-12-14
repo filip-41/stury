@@ -1331,7 +1331,7 @@ async fn mcp_http_end_to_end_rules_schema_gate_activity_and_tool_toggles() {
         }
     }))
     .await;
-    assert_eq!(disabled_call["error"]["code"], -32601);
+    assert_eq!(disabled_call["error"]["code"], -32602);
     assert!(disabled_call["error"]["message"]
         .as_str()
         .unwrap()
@@ -3511,4 +3511,681 @@ async fn save_overwrite_preserves_permissions_activity_compacts_and_cap_utf8_han
     let (capped, truncated) = stury_hub::ops::read::cap_utf8_text_at(&bad_bytes, 64);
     assert!(truncated);
     assert!(!capped.is_empty());
+}
+
+#[tokio::test]
+async fn graceful_shutdown_exits_promptly_with_active_sse_client() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("data.json"), "{\"ok\":true}\n").unwrap();
+    let ws = Arc::new(Workspace::open(dir.path(), false).unwrap());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new(ws, true, "127.0.0.1".into(), addr);
+    let shutdown_state = state.clone();
+    let (sig_tx, sig_rx) = tokio::sync::oneshot::channel::<()>();
+    let app = build_router(state);
+
+    let server_handle = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = sig_rx.await;
+                shutdown_state.trigger_shutdown();
+            })
+            .await
+            .unwrap();
+    });
+
+    // Open a live SSE client connection to /api/v1/events
+    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "GET /api/v1/events HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept: text/event-stream\r\n\r\n",
+        addr.port()
+    );
+    let req_bytes = req.as_bytes();
+    let mut written = 0usize;
+    while written < req_bytes.len() {
+        stream.writable().await.unwrap();
+        match stream.try_write(&req_bytes[written..]) {
+            Ok(n) => written += n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) => panic!("SSE write failed: {e}"),
+        }
+    }
+
+    // Read response headers to confirm SSE stream is open
+    let mut header_buf = [0u8; 512];
+    let n = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            stream.readable().await.unwrap();
+            match stream.try_read(&mut header_buf) {
+                Ok(n) => return n,
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) => panic!("SSE read failed: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for SSE headers");
+    let header_text = String::from_utf8_lossy(&header_buf[..n]);
+    assert!(
+        header_text.contains("200 OK") && header_text.contains("text/event-stream"),
+        "expected SSE 200 response, got: {header_text}"
+    );
+
+    // Trigger graceful shutdown while SSE client is still connected!
+    let _ = sig_tx.send(());
+
+    // Server must finish promptly (without hanging on the open SSE stream)
+    tokio::time::timeout(std::time::Duration::from_secs(3), server_handle)
+        .await
+        .expect("server hung during graceful shutdown with active SSE client")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn host_guard_allowed_hosts_ipv6_ports_and_strict_loopback_origin() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("data.json"), "{\"ok\":true}\n").unwrap();
+    let ws = Arc::new(Workspace::open(dir.path(), false).unwrap());
+    let addr: SocketAddr = "127.0.0.1:7420".parse().unwrap();
+    let app = build_router(
+        AppState::new(ws, true, "127.0.0.1".into(), addr).with_allowed_hosts(vec![
+            "studio.internal".into(),
+            "2001:db8::1".into(),
+            "data.local:8443".into(),
+        ]),
+    );
+
+    // Portless allowed host matches no port or bound_port, rejects arbitrary ports
+    for (host, expected) in [
+        ("studio.internal", StatusCode::OK),
+        ("studio.internal:7420", StatusCode::OK),
+        ("studio.internal:9999", StatusCode::FORBIDDEN),
+        ("[2001:db8::1]", StatusCode::OK),
+        ("[2001:db8::1]:7420", StatusCode::OK),
+        ("[2001:db8::1]:9999", StatusCode::FORBIDDEN),
+        ("data.local:8443", StatusCode::OK),
+        ("data.local", StatusCode::FORBIDDEN),
+        ("data.local:7420", StatusCode::FORBIDDEN),
+    ] {
+        let (st, _) = send_json(
+            &app,
+            Request::builder()
+                .uri("/api/v1/files")
+                .header("host", host)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, expected, "unexpected status for Host: {host}");
+    }
+
+    // Sibling loopback origins allowed ONLY when BOTH origin and request host are loopback on bound_port
+    for (host, origin, expected) in [
+        ("127.0.0.1:7420", "http://localhost:7420", StatusCode::OK),
+        ("127.0.0.1:7420", "http://[::1]:7420", StatusCode::OK),
+        ("127.0.0.1:7420", "https://studio.internal", StatusCode::FORBIDDEN),
+        ("studio.internal", "http://127.0.0.1:7420", StatusCode::FORBIDDEN),
+        ("studio.internal", "https://studio.internal", StatusCode::OK),
+        ("127.0.0.1:7420", "http://localhost:9999", StatusCode::FORBIDDEN),
+    ] {
+        let (st, _) = send_json(
+            &app,
+            Request::builder()
+                .uri("/api/v1/files")
+                .header("host", host)
+                .header("origin", origin)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            st, expected,
+            "unexpected status for Host: {host}, Origin: {origin}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn round1_etag_rules_search_query_traversal_ndjson_and_mcp_compliance() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("config.yaml"), "port: 7420\n").unwrap();
+    fs::write(dir.path().join("plain.json"), "{\"k\":\"v\",\"n\":1}\n").unwrap();
+    // BOM-prefixed NDJSON + second NDJSON for stury_diff + invalid NDJSON
+    fs::write(
+        dir.path().join("a.ndjson"),
+        "\u{FEFF}{\"id\":1,\"name\":\"ada\"}\n{\"id\":2,\"name\":\"bob\"}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("b.jsonl"),
+        "{\"id\":1,\"name\":\"ada\"}\n{\"id\":2,\"name\":\"bobby\"}\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("bad.ndjson"), "{\"id\":1}\n{not json\n").unwrap();
+
+    // Special filename for RFC 3986 percent-encoding in MCP resources
+    fs::create_dir_all(dir.path().join("reports")).unwrap();
+    fs::write(
+        dir.path().join("reports/Q4 #1 100% café.json"),
+        "{\"ok\":true}\n",
+    )
+    .unwrap();
+
+    // Many excluded files + 1 visible file matching "target" to test filter-before-truncate in search
+    fs::create_dir_all(dir.path().join("secrets")).unwrap();
+    for i in 0..10 {
+        fs::write(
+            dir.path().join(format!("secrets/target_{i:02}.json")),
+            format!("{{\"n\":{i}}}"),
+        )
+        .unwrap();
+    }
+    fs::write(dir.path().join("visible_target.json"), "{\"ok\":1}").unwrap();
+
+    let ws = Arc::new(Workspace::open(dir.path(), false).unwrap());
+    let addr: SocketAddr = "127.0.0.1:7420".parse().unwrap();
+    let app = build_router(AppState::new(Arc::clone(&ws), true, "127.0.0.1".into(), addr));
+
+    // 1. Empty / whitespace etag rejected on /edit/preview and /edit/commit with 400
+    for suffix in ["edit/preview", "edit/commit"] {
+        for bad_etag in ["", "   "] {
+            let (st, _) = send_json(
+                &app,
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/files/config.yaml/{suffix}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "etag": bad_etag,
+                            "ops": [{ "op": "set", "pointer": "/port", "value": 8080 }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(
+                st,
+                StatusCode::BAD_REQUEST,
+                "expected 400 for etag={bad_etag:?} on {suffix}"
+            );
+        }
+    }
+
+    // 2. Cross-file path traversal in SQL and jq returns 403 forbidden_path
+    let (st, sql_trav) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/query")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "lang": "sql",
+                    "expr": "SELECT * FROM '../outside.csv'"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(sql_trav["error"], "forbidden_path");
+
+    let (st, jq_trav) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/query")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "lang": "jq",
+                    "path": "plain.json",
+                    "expr": "~sql(\"SELECT * FROM '../outside.json'\")"
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(jq_trav["error"], "forbidden_path");
+
+    // 3. Search filters excluded files BEFORE truncation
+    let (st, _) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/rules")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "pattern": "secrets/**", "access": "excluded" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let filtered = ws.search("target", 2, false);
+    assert!(
+        filtered.iter().any(|r| r.path == "visible_target.json"),
+        "expected visible_target.json to survive filtering before truncation: {filtered:?}"
+    );
+    assert!(
+        !filtered.iter().any(|r| r.path.starts_with("secrets/")),
+        "excluded files must not appear in filtered search results: {filtered:?}"
+    );
+
+    // 4. Plain JSON direct parse + BOM NDJSON + raw=true preserves "ndjson" + invalid NDJSON errors
+    let (st, plain_data) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/files/plain.json/data")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(plain_data["parsed"]["k"], "v");
+    assert_eq!(plain_data["parsed"]["n"], 1);
+
+    let (st, bom_data) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/files/a.ndjson/data")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "BOM NDJSON /data failed: {bom_data}");
+    assert_eq!(bom_data["kind"], "table");
+    assert_eq!(bom_data["format"], "ndjson");
+    assert_eq!(bom_data["page"]["total_rows"], 2);
+
+    let (st, raw_ndjson) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/files/a.ndjson/data?raw=true")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(raw_ndjson["kind"], "document");
+    assert_eq!(raw_ndjson["format"], "ndjson");
+
+    let (st, bad_ndjson) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/files/bad.ndjson/data")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "invalid NDJSON /data should return 400 instead of swallowing error: {bad_ndjson}"
+    );
+
+    // 5. MCP compliance: listChanged: false, -32602 unknown tool, percent-encoded URIs, NDJSON diff, DELETE /mcp
+    let init_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("host", "127.0.0.1:7420")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2025-03-26",
+                            "clientInfo": { "name": "compliance-client" }
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(init_resp.status(), StatusCode::OK);
+    let session_id = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let init_json: Value = serde_json::from_slice(
+        &init_resp.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(init_json["result"]["capabilities"]["tools"]["listChanged"], false);
+    assert_eq!(init_json["result"]["capabilities"]["resources"]["listChanged"], false);
+
+    // Unknown tool returns -32602
+    let (st, unk_tool) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": { "name": "nonexistent_tool", "arguments": {} }
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(unk_tool["error"]["code"], -32602);
+
+    // Percent-encoded resources/list and resources/read roundtrip + malformed % rejected
+    let (st, rlist) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/list" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let expected_uri = "stury:///reports/Q4%20%231%20100%25%20caf%C3%A9.json";
+    assert!(
+        rlist["result"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["uri"] == expected_uri),
+        "expected percent-encoded URI {expected_uri} in resources/list: {rlist}"
+    );
+
+    let (st, rread) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "resources/read",
+                    "params": { "uri": expected_uri }
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(rread["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("\"ok\":true"));
+
+    let (st, bad_pct) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "resources/read",
+                    "params": { "uri": "stury:///reports/bad%ZZ.json" }
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(bad_pct["error"]["code"], -32602);
+
+    // MCP stury_diff on NDJSON/JSONL files succeeds!
+    let (st, ndjson_diff) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "stury_diff",
+                        "arguments": { "path_a": "a.ndjson", "path_b": "b.jsonl" }
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        ndjson_diff["result"]["isError"], false,
+        "stury_diff on NDJSON failed: {ndjson_diff}"
+    );
+    let diff_text = ndjson_diff["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(diff_text.contains("bobby"), "expected diff payload to show bob->bobby: {diff_text}");
+
+    // DELETE /mcp returns 204 No Content and removes session
+    let del_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/mcp")
+                .header("host", "127.0.0.1:7420")
+                .header("mcp-session-id", &session_id)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
+
+    // Follow-up call with the deleted session ID falls back to default "mcp" actor
+    let (st, _) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("content-type", "application/json")
+            .header("mcp-session-id", &session_id)
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": { "name": "stury_list_sources", "arguments": {} }
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let recent_act = ws.list_activity(1);
+    assert_eq!(recent_act[0].tool, "stury_list_sources");
+    assert_eq!(recent_act[0].actor, "mcp");
+
+    // 6. Deleting all exposure rules is refused when only 1 rule remains
+    let (st, rules_res) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/rules")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let rule_ids: Vec<String> = rules_res["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap().to_string())
+        .collect();
+    // Delete all but the last rule
+    for id in &rule_ids[..rule_ids.len() - 1] {
+        let (st, _) = send_json(
+            &app,
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/rules/{id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    // Attempting to delete the last remaining rule MUST return 400
+    let last_id = rule_ids.last().unwrap();
+    let (st, _) = send_json(
+        &app,
+        Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/v1/rules/{last_id}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(ws.list_rules().len(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn canonical_keys_and_stricter_symlink_access_and_watcher_moved_dir() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new().unwrap();
+    fs::create_dir_all(dir.path().join("ro")).unwrap();
+    fs::write(dir.path().join("ro/locked.yaml"), "port: 7420\n").unwrap();
+    fs::create_dir_all(dir.path().join("rw")).unwrap();
+    fs::write(dir.path().join("rw/open.yaml"), "port: 8000\n").unwrap();
+    symlink(dir.path().join("ro/locked.yaml"), dir.path().join("alias_ro.yaml")).unwrap();
+    symlink(dir.path().join("rw/open.yaml"), dir.path().join("alias_rw.yaml")).unwrap();
+
+    let ws = Arc::new(Workspace::open(dir.path(), false).unwrap());
+    let addr: SocketAddr = "127.0.0.1:7420".parse().unwrap();
+    let app = build_router(AppState::new(Arc::clone(&ws), true, "127.0.0.1".into(), addr));
+
+    // Mark ro/** as read_only
+    let (st, _) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/rules")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "pattern": "ro/**", "access": "read_only" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Inspect via symlink must report read_only (stricter of alias & target) and use canonical index key
+    let (st, insp) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/files/alias_ro.yaml/inspect")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(insp["access"], "read_only");
+    assert_eq!(insp["path"], "ro/locked.yaml");
+    assert!(ws.index().get_entry("alias_ro.yaml").is_none());
+    assert!(ws.index().get_entry("ro/locked.yaml").is_some());
+
+    // Edit via writable symlink updates canonical index key (does NOT create alias entry)
+    let (st, rw_insp) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/files/alias_rw.yaml/inspect")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let etag = rw_insp["etag"].as_str().unwrap().to_string();
+
+    let (st, edit_res) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/files/alias_rw.yaml/edit/commit")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "etag": etag,
+                    "ops": [{ "op": "set", "pointer": "/port", "value": 9090 }]
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let new_etag = edit_res["etag"].as_str().unwrap();
+    assert!(ws.index().get_entry("alias_rw.yaml").is_none());
+    assert_eq!(
+        ws.index().get_entry("rw/open.yaml").unwrap().etag,
+        new_etag
+    );
+
+    // Move an external directory into the watched workspace -> watcher indexes nested files!
+    let staging = TempDir::new().unwrap();
+    let moved_src = staging.path().join("imported_dir");
+    fs::create_dir_all(moved_src.join("nested")).unwrap();
+    fs::write(moved_src.join("nested/hello.json"), "{\"hi\":true}\n").unwrap();
+
+    let mut events_rx = ws.subscribe();
+    let moved_dst = dir.path().join("imported_dir");
+    // Use copy+rename inside workspace temp or direct rename (same filesystem /tmp)
+    if fs::rename(&moved_src, &moved_dst).is_err() {
+        fs::create_dir_all(moved_dst.join("nested")).unwrap();
+        fs::write(moved_dst.join("nested/hello.json"), "{\"hi\":true}\n").unwrap();
+    }
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut found_in_index = false;
+    while tokio::time::Instant::now() < deadline {
+        if ws.index().get_entry("imported_dir/nested/hello.json").is_some() {
+            found_in_index = true;
+            break;
+        }
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(100), events_rx.recv()).await;
+    }
+    assert!(
+        found_in_index,
+        "watcher did not index file inside moved-in directory 'imported_dir/nested/hello.json'"
+    );
 }
