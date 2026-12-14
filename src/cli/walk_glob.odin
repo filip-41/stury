@@ -311,8 +311,14 @@ walk_reads :: proc(w: ^Walker, rel, name, cfg_rel: string) -> bool {
 		}
 	}
 	_, comp := engine.strip_compression_suffix(name)
-	if comp != .None && (w.in_place || (comp != .Gzip && comp != .Zstd)) {
-		return false
+	if comp != .None {
+		if w.in_place {
+			if w.compress != .Auto || (comp != .Gzip && comp != .Zstd && comp != .Lz4) {
+				return false
+			}
+		} else if comp != .Gzip && comp != .Zstd && comp != .Zlib && comp != .Lz4 && comp != .Bzip2 && comp != .Xz {
+			return false
+		}
 	}
 	sp: engine.Spec
 	fr: engine.Framing

@@ -39,6 +39,7 @@ edit_raw_file :: proc(
 			for v in vals { query.release(&ev.h, v) }
 			delete(vals)
 		}
+		query.retain(sv)
 		hlt, ec := edit_run_jq_on_value(o, sh, &ev.h, ev.globs, &worker.hooks, sv, disp, stderr_w, &vals, alloc, ci_rep)
 		if hlt || ec != EXIT_OK { return nil, hlt, ec }
 		if len(vals) != 1 {
@@ -76,6 +77,7 @@ edit_raw_file :: proc(
 		sv, sst := query.text_value(&ev.h, line_str)
 		if sst != .Ok { return nil, false, EXIT_RUNTIME }
 		vals := make([dynamic]query.Value, alloc)
+		query.retain(sv)
 		hlt, ec := edit_run_jq_on_value(o, sh, &ev.h, ev.globs, &worker.hooks, sv, disp, stderr_w, &vals, alloc, ci_rep)
 		query.release(&ev.h, sv)
 		if hlt || ec != EXIT_OK {
@@ -83,7 +85,7 @@ edit_raw_file :: proc(
 			delete(vals)
 			return nil, hlt, ec
 		}
-		for v in vals {
+		for v, vi in vals {
 			vt := query.type_of(v)
 			if vt != .String {
 				for rem in vals { query.release(&ev.h, rem) }
@@ -97,7 +99,7 @@ edit_raw_file :: proc(
 			append(&out, query.text_of(v))
 			if had_crlf {
 				append(&out, "\r\n")
-			} else if had_nl {
+			} else if had_nl || vi + 1 < len(vals) {
 				append(&out, '\n')
 			}
 		}
@@ -464,7 +466,8 @@ edit_slurp_records :: proc(
 		for v in vals { query.release(h, v) }
 		delete(vals)
 	}
-	hlt, ec := edit_run_jq_on_value(o, sh, h, ev.globs, &worker.hooks, arr, disp, stderr_w, &vals, alloc, ci_rep)
+		query.retain(arr)
+		hlt, ec := edit_run_jq_on_value(o, sh, h, ev.globs, &worker.hooks, arr, disp, stderr_w, &vals, alloc, ci_rep)
 	if hlt || ec != EXIT_OK { return nil, hlt, ec }
 	if len(vals) != 1 {
 		msg := fmt.aprintf("filter must emit 1 output, got %d", len(vals), allocator = alloc)

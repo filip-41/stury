@@ -619,16 +619,38 @@ run_edit_patch :: proc(
 					doc_failed := false
 					for spn, doc_idx in recs {
 						rec := src[spn.lo:spn.end]
-						if same_fmt && !edit_docs_includes(&file_o, doc_idx) {
+						if !edit_docs_includes(&file_o, doc_idx) {
 							any_out = true
+							unpatched: []u8
+							unpatched_owned := false
+							if same_fmt {
+								unpatched = rec
+							} else {
+								to_sp := file_o.to_spec
+								wopts := make_write_opts(&file_o, to_sp, 0 if file_o.compact else file_o.indent)
+								ubuf: bytes.Buffer
+								bytes.buffer_init_allocator(&ubuf, 0, len(rec), alloc)
+								udr, uerr := engine.format_to(bytes.buffer_to_stream(&ubuf), rec, sp, to_sp, ro, wopts, alloc)
+								if uerr != nil {
+									bytes.buffer_destroy(&ubuf)
+									_ = report_format_error(uerr, disp, rec, sp, osink, stderr_w, alloc, src, spn.lo, to_sp = to_sp, ro = ro, ci_rep = ci_ptr, no_snippet = no_snip)
+									doc_failed = true
+									worst = max(worst, EXIT_RUNTIME)
+									break
+								}
+								file_dropped += udr
+								unpatched = bytes.buffer_to_bytes(&ubuf)
+								unpatched_owned = true
+							}
+							defer if unpatched_owned { delete(unpatched, alloc) }
 							if out_e.family == .Yaml && doc_idx > 0 {
 								if len(out) > 0 && out[len(out) - 1] != '\n' { append(&out, '\n') }
-								if !yaml_has_doc_start(rec) && !yaml_ends_with_doc_end(out[:]) {
+								if !yaml_has_doc_start(unpatched) && !yaml_ends_with_doc_end(out[:]) {
 									append(&out, "---\n")
 								}
 							}
-							append(&out, ..rec)
-							if !out_e.binary && doc_idx + 1 < len(recs) && len(rec) > 0 && rec[len(rec) - 1] != '\n' {
+							append(&out, ..unpatched)
+							if !out_e.binary && (doc_idx + 1 < len(recs) || !same_fmt) && len(unpatched) > 0 && unpatched[len(unpatched) - 1] != '\n' {
 								append(&out, '\n')
 							}
 							continue

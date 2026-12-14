@@ -53,6 +53,16 @@ yaml_comment_only :: proc "contextless" (src: []u8) -> bool {
 	return saw_comment
 }
 
+@(private)
+fmt_output_cap_bytes :: proc "contextless" (mem_budget, src_len: u64) -> (cap: u64) {
+	amp := src_len * FMT_AMPLIFY_FACTOR if src_len <= max(u64) / FMT_AMPLIFY_FACTOR else max(u64)
+	floor_cap := max(amp, FMT_AMPLIFY_FLOOR)
+	if mem_budget > 0 && mem_budget < floor_cap {
+		return mem_budget
+	}
+	return floor_cap
+}
+
 @(private = "file")
 fmt_output_cap :: proc "contextless" (o: ^Options, src_len: u64) -> (cap: u64, from_max_mem: bool) {
 	amp := src_len * FMT_AMPLIFY_FACTOR if src_len <= max(u64) / FMT_AMPLIFY_FACTOR else max(u64)
@@ -513,6 +523,7 @@ fmt_emit_record :: proc(
 		fmt.wprintf(stderr_w, "stury: error: --to %s writes one document: the input gave a second text; --in-place writes each file as its own\n", o.to_name)
 		return EXIT_RUNTIME, false, false
 	}
+	shared_stdout := !o.check && !o.in_place && !o.diff_preview
 	prefix: []u8
 	if (o.to_framing == .Seq || (!o.has_to && eff_fr == .Seq)) && wopts.framing != .Seq {
 		rs := [1]u8{0x1e}
@@ -520,7 +531,7 @@ fmt_emit_record :: proc(
 			fc, _, fio := fmt_write_fail(cap_w, stream_direct, osink, ci_rep, stderr_w, disp, cap_from_mem)
 			return fc, false, fio
 		}
-	} else if to_e.family == .Yaml && (docs_written^ > 0 || rec_emitted^ > 0) && !yaml_has_doc_start(rec) {
+	} else if to_e.family == .Yaml && ((shared_stdout && docs_written^ > 0) || rec_emitted^ > 0) && !yaml_has_doc_start(rec) {
 		prefix = transmute([]u8)string("---\n")
 	}
 	if len(prefix) > 0 && !write_all_to(dst_w, prefix) {
@@ -1022,6 +1033,7 @@ fmt_one_file :: proc(
 	ci_rep: ^CI_Report = nil,
 	diff_alloc: runtime.Allocator = {},
 	validate_schema := true,
+	out_is_yaml: ^bool = nil,
 ) -> (code: int, open_err: bool, io_fatal: bool) {
 	if walk_report_unlisted(o, p, stderr_w) { return EXIT_OK, true, false }
 	disp := "<stdin>" if p == "-" else p
@@ -1068,6 +1080,9 @@ fmt_one_file :: proc(
 			}
 			preserve_yaml_merge = apply_yaml_merge_preserve(o, &sp, &to_sp, &e, &to_e)
 		}
+	}
+	if out_is_yaml != nil {
+		out_is_yaml^ = to_e.family == .Yaml && o.to_render == .None
 	}
 	ro := read_opts_of(o, sp, runner, xml_transcoded = v.transcoded)
 
@@ -1148,6 +1163,10 @@ fmt_one_file :: proc(
 			return fcode, false, fcode == EXIT_USAGE
 		}
 		defer delete(rng_out, alloc)
+		if guard_yaml_fmt && rng_drop & FMT_YAML_DATA_FACTS != {} {
+			report_fmt_safety_refusal(ci_rep, stderr_w, disp, "yaml_data_facts", "YAML formatting would drop comments, tags, anchors, or aliases; refusing (use `edit` or an explicit conversion to drop them)")
+			return EXIT_RUNTIME, false, false
+		}
 		if u64(len(rng_out)) > out_cap {
 			report_fmt_cap_exceeded(ci_rep, stderr_w, disp, cap_from_mem)
 			return EXIT_RUNTIME, false, false
@@ -1406,6 +1425,12 @@ fmt_one_file :: proc(
 	cap_w := Cap_Writer{dst = raw_dst_w, limit = out_cap, armed = true}
 	dst_w := cap_writer(&cap_w)
 	before_bytes := osink.total_written if stream_direct else u64(0)
+	shared_stdout := !o.check && !o.in_place && !o.diff_preview
+	if shared_stdout && to_e.family == .Yaml && o.to_render == .None && docs_written^ > 0 {
+		if !write_all_to(dst_w, transmute([]u8)string("---\n")) {
+			return fmt_write_fail(&cap_w, stream_direct, osink, ci_rep, stderr_w, disp, cap_from_mem)
+		}
+	}
 	dropped, key_fact, ferr := format_single_doc_to(dst_w, o, sc, src, sp, to_sp, ro, wopts, alloc, guard_yaml_key_fact = guard_yaml_fmt)
 	if key_fact {
 		report_fmt_safety_refusal(ci_rep, stderr_w, disp, "yaml_key_fact", "YAML formatting would drop a key tag, anchor, or alias; refusing (use `edit` or an explicit conversion to drop it)")

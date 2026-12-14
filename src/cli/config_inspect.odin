@@ -98,6 +98,8 @@ run_config :: proc(
 			ro := o^
 			if cfg.defaults.has_dups { ro.dups = cfg.defaults.dups }
 			if r.has_dups { ro.dups = r.dups }
+			if cfg.defaults.has_yaml_schema { ro.yaml_schema, ro.yaml_schema_set = cfg.defaults.yaml_schema, true }
+			if r.has_yaml_schema { ro.yaml_schema, ro.yaml_schema_set = r.yaml_schema, true }
 			if cfg.check.has_schema_ref { ro.schema_ref = cfg.check.schema_ref }
 			if r.has_schema_ref { ro.schema_ref = r.schema_ref }
 			if cfg.check.has_schema_draft { ro.schema_draft = cfg.check.schema_draft }

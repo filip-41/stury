@@ -104,7 +104,13 @@ apply_config_to_options :: proc(o: ^Options, cfg: ^Project_Config) {
 
 	// [defaults]
 	d := &cfg.defaults
-	if d.has_dups && .Dups not_in o.cli_set { o.dups = d.dups; o.config_affected = true }
+	if d.has_dups && .Dups not_in o.cli_set {
+		// `--dups all` is not allowed in query mode (jq/SQL/JSONPath/XPath/CSS have unique-key last-wins semantics).
+		if !(o.command == .Run && d.dups == .All) {
+			o.dups = d.dups
+			o.config_affected = true
+		}
+	}
 	if d.has_yaml_schema && .Yaml_Schema not_in o.cli_set { o.yaml_schema, o.yaml_schema_set = d.yaml_schema, true; o.config_affected = true }
 	if d.has_xml_arrays && .Xml_Arrays not_in o.cli_set { o.xml_arrays, o.xml_arrays_set = d.xml_arrays, true; o.config_affected = true }
 	if d.has_unread_entities && .Unread_Entities not_in o.cli_set {

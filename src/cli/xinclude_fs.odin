@@ -334,10 +334,19 @@ expand_xinclude_input :: proc(
 	base_uri := canon_root
 	base_uri_owned := false
 	if path != "" && path != "-" {
+		cand_uri := ""
+		cand_owned := false
 		if rp, rpok := canonical_path_of(path, alloc); rpok && rp != "" {
-			base_uri, base_uri_owned = rp, true
+			cand_uri, cand_owned = rp, true
 		} else if ap, aerr := ci_resolve_abs_clean(path, alloc); aerr == nil && ap != "" {
-			base_uri, base_uri_owned = ap, true
+			cand_uri, cand_owned = ap, true
+		}
+		if cand_uri != "" {
+			if o.xinclude_base == "" || path_is_within(canon_root, cand_uri) {
+				base_uri, base_uri_owned = cand_uri, cand_owned
+			} else if cand_owned {
+				delete(cand_uri, alloc)
+			}
 		}
 	}
 	defer if base_uri_owned { delete(base_uri, alloc) }

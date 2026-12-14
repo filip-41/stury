@@ -199,6 +199,9 @@ serve_compile_or_get_jsonpath :: proc(
 	prog, jerr := stury.jsonpath_compile(source, {}, ca)
 	if jerr.kind != .None || prog == nil {
 		if prog != nil { stury.jsonpath_destroy(prog) }
+		if jerr.kind == .None {
+			return nil, false, "INTERNAL_ERROR", strings.clone("out of memory compiling JSONPath query", req_alloc), 0, 0
+		}
 		pl := tape.offset_place(transmute([]u8)source, nil, u64(max(jerr.offset, 0)))
 		msg := strings.clone(jerr.message if jerr.message != "" else "invalid JSONPath expression", req_alloc)
 		return nil, false, "COMPILE_ERROR", msg, pl.line, pl.col
@@ -231,6 +234,9 @@ serve_compile_or_get_sql :: proc(
 	if serr.kind != .None || prog == nil {
 		defer stury.sql_destroy_compile_error(&serr)
 		if prog != nil { stury.sql_destroy(prog) }
+		if serr.kind == .None {
+			return nil, false, "INTERNAL_ERROR", strings.clone("out of memory compiling SQL query", req_alloc), 0, 0
+		}
 		pl := tape.offset_place(transmute([]u8)source, nil, u64(max(serr.offset, 0)))
 		msg := strings.clone(serr.message if serr.message != "" else "invalid SQL query", req_alloc)
 		return nil, false, "COMPILE_ERROR", msg, pl.line, pl.col

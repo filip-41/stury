@@ -149,6 +149,7 @@ hook_open_next_file :: proc(hc: ^Hook_Ctx) -> bool {
 		if hc.raw_lines {
 			bs, ok := open_query_byte_stream(p, hc.stdin_override, hc.osink, hc.stderr_w, hc.alloc)
 			if !ok { hc.has_open_err = true; continue }
+			bs.max_buf = hc.cur_o.budget.memory
 			dok, comp_err := byte_stream_decompress_if_needed(&bs, disp, hc.cur_o.budget.memory, hc.stderr_w, false, p, opts = &hc.cur_o)
 			if !dok {
 				byte_stream_close(&bs)
@@ -203,6 +204,7 @@ hook_open_next_file :: proc(hc: ^Hook_Ctx) -> bool {
 		if p == "-" && hc.stdin_override == nil && !stdin_is_regular(hc.alloc) && e.id == .Json && fr != .Seq && !hc.cur_o.stream {
 			bs, ok := byte_stream_open(p, nil, hc.stderr_w, hc.alloc)
 			if !ok { hc.has_open_err = true; continue }
+			bs.max_buf = hc.cur_o.budget.memory
 			bs.flush_before_read = hc.osink
 			dok, comp_err := byte_stream_decompress_if_needed(&bs, disp, hc.cur_o.budget.memory, hc.stderr_w, false, p, opts = &hc.cur_o, spec_hint = sp)
 			if !dok {

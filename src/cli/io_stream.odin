@@ -352,7 +352,15 @@ byte_stream_next_json_value :: proc(bs: ^Byte_Stream, out: ^[dynamic]u8, lines_b
 
 // Reads one complete DSV (CSV/TSV) row including its trailing newline, respecting RFC 4180 quotes for CSV.
 @(private)
-byte_stream_next_dsv_row :: proc(bs: ^Byte_Stream, is_csv: bool, out: ^[dynamic]u8, lines_before: ^i64) -> (has: bool, start_line: i64, err: os.Error) {
+byte_stream_next_dsv_row :: proc(
+	bs: ^Byte_Stream,
+	is_csv: bool,
+	out: ^[dynamic]u8,
+	lines_before: ^i64,
+	lazy_quotes := false,
+	delim := u8(','),
+	comment := u8(0),
+) -> (has: bool, start_line: i64, err: os.Error) {
 	byte_stream_compact(bs)
 	clear(out)
 	for len(byte_stream_unread(bs)) == 0 {
@@ -363,13 +371,39 @@ byte_stream_next_dsv_row :: proc(bs: ^Byte_Stream, is_csv: bool, out: ^[dynamic]
 	start_line = lines_before^
 	scan_pos := 0
 	in_quote := false
+	at_field_start := true
+	is_comment := false
+	{
+		rem0 := byte_stream_unread(bs)
+		if comment != 0 && len(rem0) > 0 && rem0[0] == comment {
+			is_comment = true
+		}
+	}
 	for {
 		rem := byte_stream_unread(bs)
 		for scan_pos < len(rem) {
 			c := rem[scan_pos]
 			scan_pos += 1
+			if is_comment {
+				if c == '\n' {
+					lines_before^ += 1
+					if _, aerr := append(out, ..rem[:scan_pos]); aerr != nil {
+						return false, start_line, aerr
+					}
+					byte_stream_consume(bs, scan_pos)
+					return true, start_line, nil
+				}
+				continue
+			}
 			if is_csv && c == '"' {
-				in_quote = !in_quote
+				if !in_quote {
+					if at_field_start || !lazy_quotes {
+						in_quote = true
+					}
+					at_field_start = false
+				} else {
+					in_quote = false
+				}
 			} else if c == '\n' {
 				lines_before^ += 1
 				if !in_quote {
@@ -379,6 +413,8 @@ byte_stream_next_dsv_row :: proc(bs: ^Byte_Stream, is_csv: bool, out: ^[dynamic]
 					byte_stream_consume(bs, scan_pos)
 					return true, start_line, nil
 				}
+			} else if !in_quote {
+				at_field_start = (c == delim)
 			}
 		}
 		if !byte_stream_fill(bs) {

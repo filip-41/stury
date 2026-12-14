@@ -144,7 +144,7 @@ finish_tab_writer :: proc(w: ^Query_Worker, osink: ^Out_Stream, stderr_w: io.Wri
 }
 
 @(private)
-finish_query_writers :: proc(w: ^Query_Worker, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator, flush_render := true) -> int {
+finish_query_writers :: proc(w: ^Query_Worker, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator, flush_render := true, flush_columnar := true) -> int {
 	ex := cw_extra(w)
 	sh := sh_of(w)
 	code := EXIT_OK
@@ -163,23 +163,25 @@ finish_query_writers :: proc(w: ^Query_Worker, osink: ^Out_Stream, stderr_w: io.
 		free(ex.rtw, ra)
 		ex.rtw = nil
 	}
-	flush_col := flush_render && (sh == nil || sync.atomic_load(&sh.had_any_err) == 0)
-	if ex.cw == nil && flush_col && sh != nil && sh.cfg != nil && sh.cfg.to_columnar {
-		if !ensure_columnar_writer(sh.o, sh.cfg, w, osink, alloc) {
-			if code == EXIT_OK { code = EXIT_RUNTIME }
+	if flush_columnar {
+		flush_col := flush_render && (sh == nil || sync.atomic_load(&sh.had_any_err) == 0)
+		if ex.cw == nil && flush_col && sh != nil && sh.cfg != nil && sh.cfg.to_columnar {
+			if !ensure_columnar_writer(sh.o, sh.cfg, w, osink, alloc) {
+				if code == EXIT_OK { code = EXIT_RUNTIME }
+			}
 		}
-	}
-	if ex.cw != nil {
-		ca := ex.cw.allocator if ex.cw.allocator.procedure != nil else alloc
-		if flush_col {
-			cerr, cmsg := columnar_writer_end(ex.cw)
-			ccode := report_writer_end_err(cerr, osink, stderr_w, alloc, cmsg, ca)
-			if ccode != EXIT_OK && code == EXIT_OK { code = ccode }
-		} else {
-			columnar_writer_drop(ex.cw)
+		if ex.cw != nil {
+			ca := ex.cw.allocator if ex.cw.allocator.procedure != nil else alloc
+			if flush_col {
+				cerr, cmsg := columnar_writer_end(ex.cw)
+				ccode := report_writer_end_err(cerr, osink, stderr_w, alloc, cmsg, ca)
+				if ccode != EXIT_OK && code == EXIT_OK { code = ccode }
+			} else {
+				columnar_writer_drop(ex.cw)
+			}
+			free(ex.cw, ca)
+			ex.cw = nil
 		}
-		free(ex.cw, ca)
-		ex.cw = nil
 	}
 	return code
 }

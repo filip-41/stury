@@ -163,33 +163,44 @@ load_shared_aux :: proc(
 	defer delete(aux_list, alloc)
 
 	total_uncapped_bytes := 0
+	stdin_used := main_reads_stdin
 	for it, i in items {
-		if it.path == "-" && main_reads_stdin {
-			for k in 0 ..< i { input_view_release(&views[k]) }
-			delete(views, alloc)
-			if stderr_w.procedure != nil {
-				fmt.wprintln(stderr_w, "stury: error: cannot read stdin '-' as both main input and external source")
+		if it.path == "-" {
+			if stdin_used {
+				for k in 0 ..< i { input_view_release(&views[k]) }
+				delete(views, alloc)
+				if stderr_w.procedure != nil {
+					fmt.wprintln(stderr_w, "stury: error: cannot read stdin '-' more than once across main input and --with sources")
+				}
+				return EXIT_USAGE
 			}
-			return EXIT_USAGE
+			stdin_used = true
 		}
 		sp, fr := engine.spec_of_id(.Json), engine.Framing.Single
+		explicit_aux := false
 		if it.has_fmt {
 			sp, fr = it.spec, it.framing
+			explicit_aux = true
 		} else if dsp, ffr, ok := detect_path_format(it.path); ok {
 			sp, fr = dsp, ffr
+			explicit_aux = true
 		} else if it.path == "-" && o.has_from {
 			sp = o.from_spec
+			explicit_aux = true
 			if fe_in, ok_in := engine.entry_of_spec(sp); ok_in && (fe_in.tabular || .Columnar_Buffered_Write in fe_in.caps) {
 				fr = fe_in.default_framing
 			}
 		}
 		sp = promote_yaml_spec(o, sp)
 		w_entry, _ := engine.entry_of_spec(sp)
-		v, rok := read_input_view(it.path, stdin_override, stderr_w, alloc, allow_mmap = true, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(w_entry), opts = o, spec_hint = sp)
+		v, rok := read_input_view(it.path, stdin_override, stderr_w, alloc, allow_mmap = true, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(w_entry), opts = o, spec_hint = sp if explicit_aux else nil)
 		if !rok {
 			for k in 0 ..< i { input_view_release(&views[k]) }
 			delete(views, alloc)
 			return EXIT_RUNTIME if v.data_err else EXIT_USAGE
+		}
+		if !explicit_aux {
+			sp, fr, _ = resolve_input_spec(o, it.path, v.data, alloc)
 		}
 		views[i] = v
 		aux_named, has_named := query.aux_named_for(plan, it.name)

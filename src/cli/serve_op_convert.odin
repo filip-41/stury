@@ -11,7 +11,15 @@ import "stury:stury"
 // Convert and format (`convert` | `fmt`) for `stury serve`.
 
 @(private)
-handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, is_fmt: bool, alloc: runtime.Allocator) {
+handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, is_fmt: bool, alloc: runtime.Allocator, req_cancel: ^u32 = nil, req_timed_out: ^u32 = nil) {
+	if req_timed_out != nil && sync.atomic_load(req_timed_out) != 0 {
+		serve_write_error(w, id_raw, "TIMEOUT", "convert execution deadline exceeded", alloc = alloc)
+		return
+	}
+	if req_cancel != nil && sync.atomic_load(req_cancel) != 0 {
+		serve_write_error(w, id_raw, "RUNTIME_ERROR", "request cancelled", alloc = alloc)
+		return
+	}
 	r := tape.Reader{doc = doc}
 	ch, _, cerr := tape.children(r, tape.ROOT, alloc, .Group)
 	if cerr != nil {
@@ -256,9 +264,13 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 	rendered := make([dynamic]u8, 0, init_cap, balloc)
 	defer delete(rendered)
 
+	out_cap := fmt_output_cap_bytes(eff_budget.memory, u64(len(raw_data)))
+	cap_w := Cap_Writer{dst = dyn_bytes_writer(&rendered), limit = out_cap, armed = true}
+	dst_w := cap_writer(&cap_w)
+
 	werr: engine.Write_Error
 	if to_render != .None {
-		werr = write_doc_render_to(dyn_bytes_writer(&rendered), &in_doc, to_render, {sort_keys = sort_keys, compact = compact}, balloc)
+		werr = write_doc_render_to(dst_w, &in_doc, to_render, {sort_keys = sort_keys, compact = compact}, balloc)
 	} else {
 		eff_indent := u8(0) if compact else u8(max(indent, 0))
 		eff_tab := tab && !compact
@@ -273,10 +285,12 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 			ascii     = ascii,
 			framing   = write_framing_of(to_framing),
 		}
-		_, werr = engine.write_to(dyn_bytes_writer(&rendered), &in_doc, to_spec, wopts, balloc)
+		_, werr = engine.write_to(dst_w, &in_doc, to_spec, wopts, balloc)
 	}
-	if werr != nil || sync.atomic_load(&bguard.exceeded) != 0 {
-		if sync.atomic_load(&bguard.exceeded) != 0 {
+	if werr != nil || cap_w.exceeded || sync.atomic_load(&bguard.exceeded) != 0 {
+		if cap_w.exceeded {
+			serve_write_error(w, id_raw, "BUDGET_EXCEEDED", "output exceeds amplification limit", alloc = alloc)
+		} else if sync.atomic_load(&bguard.exceeded) != 0 {
 			serve_write_error(w, id_raw, "BUDGET_EXCEEDED", "memory budget exceeded", alloc = alloc)
 		} else {
 			wm := write_error_string_ctx(werr, &in_doc, to_spec, alloc)

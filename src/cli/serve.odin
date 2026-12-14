@@ -625,11 +625,11 @@ serve_handle_request :: proc(srv: ^Serve_State, line: []u8, w: ^Serve_Writer, re
 	case "query":
 		handle_query(srv, &doc, w, id_raw, alloc, req_cancel, req_timed_out)
 	case "check":
-		handle_check(srv, &doc, w, id_raw, alloc)
+		handle_check(srv, &doc, w, id_raw, alloc, req_cancel, req_timed_out)
 	case "convert":
-		handle_convert(srv, &doc, w, id_raw, false, alloc)
+		handle_convert(srv, &doc, w, id_raw, false, alloc, req_cancel, req_timed_out)
 	case "fmt":
-		handle_convert(srv, &doc, w, id_raw, true, alloc)
+		handle_convert(srv, &doc, w, id_raw, true, alloc, req_cancel, req_timed_out)
 	case:
 		msg := fmt.aprintf("unknown op %q", op_str, allocator = alloc)
 		defer delete(msg, alloc)

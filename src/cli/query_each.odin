@@ -125,6 +125,7 @@ run_jq_each_one_file :: proc(
 	sync.atomic_store(&sh.had_any_err, 0)
 	sync.mutex_unlock(&sh.merge_lock)
 	worker.has_ok_rec = false
+	cfg.docs_emitted = 0
 
 	fcode = EXIT_OK
 	if o.null_input {
@@ -242,7 +243,7 @@ run_jq_each_one_file :: proc(
 	}
 
 	flush_file := (fcode == EXIT_OK || (o.exit_status && fcode == EXIT_FALSY)) && !file_open_err
-	if tcode := finish_query_writers(worker, osink, stderr_w, alloc, flush_render = flush_file); tcode != EXIT_OK && fcode == EXIT_OK {
+	if tcode := finish_query_writers(worker, osink, stderr_w, alloc, flush_render = flush_file, flush_columnar = !cfg.to_columnar); tcode != EXIT_OK && fcode == EXIT_OK {
 		fcode = tcode
 	}
 	if flush_file && (fcode == EXIT_OK || (o.exit_status && fcode == EXIT_FALSY)) {
@@ -426,7 +427,7 @@ run_jq_each_files :: proc(
 	is_yaml_out := has_to_e && to_e.family == .Yaml
 	can_par_each := jq_plan != nil && len(paths) >= 2 && o.threads != 1 &&
 		!has_cfg_rules && !(o.xml_arrays == .Schema && o.schema_file == "") &&
-		!cfg.one_doc && !is_yaml_out &&
+		!cfg.one_doc && !cfg.to_columnar && !is_yaml_out &&
 		!o.unbuffered && !o.explain && o.plan_out == "" && o.plan_file == "" &&
 		o.budget.memory == 0 && o.budget.steps == 0 &&
 		!sh.has_aux && len(o.with_sources) == 0 && !plan_has_uri_aux(plan) &&
@@ -460,6 +461,12 @@ run_jq_each_files :: proc(
 		if file_open_err { has_open_err = true }
 		worst = max(worst, fcode)
 		if osink.failed { return report_out_stream_error(osink, stderr_w) }
+	}
+	if cfg.to_columnar {
+		flush_all_col := !has_open_err && (worst == EXIT_OK || (o.exit_status && worst == EXIT_FALSY))
+		if tcode := finish_query_writers(worker, osink, stderr_w, alloc, flush_render = flush_all_col, flush_columnar = true); tcode != EXIT_OK && worst == EXIT_OK {
+			worst = tcode
+		}
 	}
 	osink.file_label = ""
 	sh.each_join_label = ""

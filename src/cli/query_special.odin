@@ -377,6 +377,7 @@ run_jq_special :: proc(
 				return EXIT_USAGE
 			}
 			is_rec_table = e.tabular || .Columnar_Buffered_Write in e.caps
+			single_doc_mode = is_rec_table || promote_single_framing(e, fr) == .Single
 		}
 		file_xml_desc: ^engine.Schema_Description
 		if file_o.xml_arrays == .Schema && file_o.schema_file != "" {

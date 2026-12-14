@@ -333,11 +333,11 @@ baseline_write :: proc(
 	had_prev: bool,
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
-) -> (written, total_findings, pruned: int, ok: bool) {
+) -> (written, total_findings, pruned: int, ok: bool, oom: bool) {
 	idxs, ierr := make([]int, len(r.findings), alloc)
 	if ierr != nil {
 		if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
-		return 0, 0, 0, false
+		return 0, 0, 0, false, true
 	}
 	defer delete(idxs, alloc)
 	for i in 0 ..< len(idxs) { idxs[i] = i }
@@ -347,7 +347,7 @@ baseline_write :: proc(
 		curr_counts, cmerr := make(map[string]int, len(idxs), alloc)
 		if cmerr != nil {
 			if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
-			return 0, 0, 0, false
+			return 0, 0, 0, false, true
 		}
 		defer delete(curr_counts)
 		for idx in idxs {
@@ -355,7 +355,7 @@ baseline_write :: proc(
 			if fp not_in curr_counts {
 				if rerr := reserve(&curr_counts, len(curr_counts) + 1); rerr != nil {
 					if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
-					return 0, 0, 0, false
+					return 0, 0, 0, false, true
 				}
 			}
 			curr_counts[fp] = curr_counts[fp] + 1
@@ -371,7 +371,7 @@ baseline_write :: proc(
 	tt: engine.Write_Token_Tape
 	if engine.token_tape_start(&tt, false, 0, alloc) != nil {
 		if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
-		return 0, 0, 0, false
+		return 0, 0, 0, false, true
 	}
 	defer engine.token_tape_drop(&tt)
 
@@ -405,30 +405,30 @@ baseline_write :: proc(
 	tok_ok = tok_ok && tt_close(&tt) && tt_close(&tt)
 	if !tok_ok {
 		if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
-		return 0, 0, 0, false
+		return 0, 0, 0, false, true
 	}
 
 	doc, derr := engine.token_tape_document(&tt)
 	if derr != nil {
 		if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
-		return 0, 0, 0, false
+		return 0, 0, 0, false, true
 	}
 	out_buf: bytes.Buffer
 	bytes.buffer_init_allocator(&out_buf, 0, 256, alloc)
 	defer bytes.buffer_destroy(&out_buf)
 	if _, werr := engine.write_to(bytes.buffer_to_stream(&out_buf), &doc, engine.spec_of_id(.Json), {indent = 2}, alloc); werr != nil {
 		if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
-		return 0, 0, 0, false
+		return 0, 0, 0, false, true
 	}
 	if nlerr := bytes.buffer_write_byte(&out_buf, '\n'); nlerr != nil {
 		if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
-		return 0, 0, 0, false
+		return 0, 0, 0, false, true
 	}
 
 	if !write_baseline_file(path, bytes.buffer_to_bytes(&out_buf), stderr_w, alloc) {
-		return 0, 0, 0, false
+		return 0, 0, 0, false, false
 	}
-	return unique_written, len(idxs), pruned, true
+	return unique_written, len(idxs), pruned, true, false
 }
 
 @(private = "file")
@@ -488,8 +488,8 @@ baseline_finish_check :: proc(
 	}
 	if o.update_baseline_file != "" {
 		if unrecorded_worst != EXIT_OK { return unrecorded_worst }
-		written, total_findings, pruned, wok := baseline_write(o.update_baseline_file, ci_rep, bl, bl_existed, stderr_w, alloc)
-		if !wok { return EXIT_USAGE }
+		written, total_findings, pruned, wok, woom := baseline_write(o.update_baseline_file, ci_rep, bl, bl_existed, stderr_w, alloc)
+		if !wok { return EXIT_RUNTIME if woom else EXIT_USAGE }
 		if stderr_w.procedure != nil {
 			entry_word := "entry" if written == 1 else "entries"
 			if total_findings > written {

@@ -174,12 +174,18 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	two_named := o.old_schema != "" && o.new_schema != ""
 	schema_two := o.schema_diff_mode && len(o.files) == 2 && o.old_schema == "" && o.new_schema == ""
 	if two_named || schema_two {
-		sa, _, oka := compile_schema_file(o, o.old_schema if two_named else o.files[0], stderr_w, alloc, stdin_override, strict_ddl_checks = false)
-		sb, _, okb := compile_schema_file(o, o.new_schema if two_named else o.files[1], stderr_w, alloc, stdin_override, strict_ddl_checks = false)
+		pa := o.old_schema if two_named else o.files[0]
+		pb := o.new_schema if two_named else o.files[1]
+		if pa == "-" && pb == "-" {
+			fmt.wprintln(stderr_w, "stury: diff cannot read stdin (-) twice")
+			return EXIT_USAGE
+		}
+		sa, _, oka := compile_schema_file(o, pa, stderr_w, alloc, stdin_override, strict_ddl_checks = false)
+		sb, _, okb := compile_schema_file(o, pb, stderr_w, alloc, stdin_override, strict_ddl_checks = false)
 		defer if !fast_exit { schema.destroy(sa) }
 		defer if !fast_exit { schema.destroy(sb) }
 		if !oka || !okb { return EXIT_USAGE }
-		new_path := o.new_schema if two_named else o.files[1]
+		new_path := pb
 		code := report_schema_compare(o, sa.description, sb.description, new_path, &osink, stderr_w, alloc)
 		return report_stdout_error(stderr_w, osink.io_err) if !out_stream_flush(&osink) else code
 	}
@@ -187,6 +193,11 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	has_rules := o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
 
 	if (o.old_schema != "" || o.new_schema != "") && len(o.files) == 1 {
+		sp_file := o.old_schema if o.old_schema != "" else o.new_schema
+		if sp_file == "-" && o.files[0] == "-" {
+			fmt.wprintln(stderr_w, "stury: diff cannot read stdin (-) twice")
+			return EXIT_USAGE
+		}
 		fp: File_Policy
 		file_o := o^
 		if has_rules {
@@ -194,22 +205,49 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 			file_o = options_with_policy(o, &fp)
 		}
 		defer file_policy_destroy(&fp)
-		sp_file := o.old_schema if o.old_schema != "" else o.new_schema
 		sc_o := file_o
 		sc_o.schema_as_array = schema_array_for_file(&sc_o, o.files[0], alloc)
 		sc, _, ok := compile_schema_file(&sc_o, sp_file, stderr_w, alloc, stdin_override, strict_ddl_checks = false)
 		defer if !fast_exit { schema.destroy(sc) }
 		if !ok { return EXIT_USAGE }
-		sp, _ := detect_file_spec(&file_o, o.files[0], alloc)
+		explicit_spec := file_spec_is_explicit(&file_o, o.files[0], alloc)
+		sp, fr := detect_file_spec(&file_o, o.files[0], alloc)
 		e_f, _ := engine.entry_of_spec(sp)
-		v, rok := read_input_view(o.files[0], stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(e_f), opts = &file_o, spec_hint = sp)
+		v, rok := read_input_view(o.files[0], stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(e_f), opts = &file_o, spec_hint = sp if explicit_spec else nil)
 		if !rok { return EXIT_RUNTIME if v.data_err else EXIT_USAGE }
 		defer if !fast_exit { input_view_release(&v) }
 		src := v.data
+		if !explicit_spec {
+			sp, fr, _ = resolve_input_spec(&file_o, o.files[0], src, alloc)
+			e_f, _ = engine.entry_of_spec(sp)
+		}
 		disp := "<stdin>" if o.files[0] == "-" else o.files[0]
-		chk := check_bytes_schema(&file_o, sc, disp, src, sp, 1, nil, &osink, stderr_w, alloc, xml_transcoded = v.transcoded)
-		if chk == EXIT_RUNTIME || chk == EXIT_USAGE {
-			return report_stdout_error(stderr_w, osink.io_err) if chk == EXIT_USAGE else EXIT_RUNTIME
+		eff_fr := promote_single_framing(e_f, fr)
+		chk := EXIT_OK
+		if !e_f.tabular && (eff_fr == .Lines || eff_fr == .Seq || eff_fr == .Concatenated) {
+			ro_f := read_opts_of(&file_o, sp, runner, xml_transcoded = v.transcoded)
+			it, iok := rec_loop_open(src, sp, eff_fr, ro_f, false, disp, stderr_w, alloc)
+			if !iok { return EXIT_RUNTIME }
+			defer rec_loop_close(&it)
+			rec_no := i64(0)
+			for rec, rinfo, rerr in rec_loop_next(&it) {
+				rec_no += 1
+				if rerr != nil {
+					_ = print_tape_error(stderr_w, disp, rerr, src, sp)
+					return EXIT_RUNTIME
+				}
+				rc := check_bytes_schema(&file_o, sc, disp, rec, sp, rec_no, nil, &osink, stderr_w, alloc, src, rinfo.lo, xml_transcoded = v.transcoded)
+				if rc == EXIT_RUNTIME || rc == EXIT_USAGE {
+					return report_stdout_error(stderr_w, osink.io_err) if rc == EXIT_USAGE else EXIT_RUNTIME
+				}
+				chk = max(chk, rc)
+			}
+			if it.tail_err != nil { return EXIT_RUNTIME }
+		} else {
+			chk = check_bytes_schema(&file_o, sc, disp, src, sp, 1, nil, &osink, stderr_w, alloc, xml_transcoded = v.transcoded)
+			if chk == EXIT_RUNTIME || chk == EXIT_USAGE {
+				return report_stdout_error(stderr_w, osink.io_err) if chk == EXIT_USAGE else EXIT_RUNTIME
+			}
 		}
 		seen, scode := infer_one_desc(&file_o, o.files[0], stdin_override, runner, stderr_w, alloc, sc.description, loaded_src = src, xml_transcoded = v.transcoded)
 		defer if !fast_exit { engine.destroy_schema_description(&seen) }
@@ -245,6 +283,7 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 
 	if o.diff_shape {
 		if len(o.files) != 2 { fmt.wprintln(stderr_w, "stury: --shape requires two files"); return EXIT_USAGE }
+		if o.files[0] == "-" && o.files[1] == "-" { fmt.wprintln(stderr_w, "stury: diff cannot read stdin (-) twice"); return EXIT_USAGE }
 		da, code_a := infer_one_desc(o, o.files[0], stdin_override, runner, stderr_w, alloc)
 		defer if !fast_exit { engine.destroy_schema_description(&da) }
 		if code_a != EXIT_OK { return code_a }
@@ -332,7 +371,7 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 				return EXIT_RUNTIME
 			}
 			if len(patch.ops) > 0 { any_ops = true }
-			pcode := print_rfc6902_patch(&osink, &patch, stderr_w, alloc, compact = len(ads) > 1)
+			pcode := print_rfc6902_patch(&osink, &patch, stderr_w, alloc, compact = len(ads) > 1, o = o)
 			if !fast_exit { engine.destroy_diff_patch(&patch) }
 			if pcode != EXIT_OK { return pcode }
 		}
@@ -407,7 +446,7 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 }
 
 @(private = "file")
-print_rfc6902_patch :: proc(osink: ^Out_Stream, patch: ^engine.Diff_Patch, stderr_w: io.Writer, alloc: runtime.Allocator, compact := false) -> int {
+print_rfc6902_patch :: proc(osink: ^Out_Stream, patch: ^engine.Diff_Patch, stderr_w: io.Writer, alloc: runtime.Allocator, compact := false, o: ^Options = nil) -> int {
 	tt: engine.Write_Token_Tape
 	if engine.token_tape_start(&tt, false, 0, alloc) != nil { return EXIT_RUNTIME }
 	defer engine.token_tape_drop(&tt)
@@ -435,7 +474,15 @@ print_rfc6902_patch :: proc(osink: ^Out_Stream, patch: ^engine.Diff_Patch, stder
 	if engine.token_tape_take(&tt, .Close, "") != nil { return EXIT_RUNTIME }
 	doc, derr := engine.token_tape_document(&tt)
 	if derr != nil { return EXIT_RUNTIME }
-	txt, _, werr := engine.write(&doc, engine.spec_of_id(.Json), {indent = 0 if compact else 2}, alloc)
+	wopts := engine.Write_Options{indent = 0 if compact else 2}
+	if o != nil {
+		wopts = make_write_opts(o, engine.spec_of_id(.Json), 0 if (compact || o.compact) else o.indent)
+		if compact {
+			wopts.indent = 0
+			wopts.tab = false
+		}
+	}
+	txt, _, werr := engine.write(&doc, engine.spec_of_id(.Json), wopts, alloc)
 	if werr != nil {
 		emsg := write_error_string(werr, alloc)
 		fmt.wprintf(stderr_w, "stury: error: %s\n", emsg)

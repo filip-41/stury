@@ -47,6 +47,7 @@ Jq_Run_Result :: struct {
 	message:       string,
 	message_owned: bool,
 	cancelled:     bool,
+	halt_code:     int,
 	allocator:     runtime.Allocator,
 }
 
@@ -310,6 +311,9 @@ jq_run :: proc(
 	})
 	res.emitted = eres.emitted
 	res.err, res.read_err, res.message, res.message_owned = extract_query_outcome(&s, w, eres, merged_budget, allocator)
+	if res.err == .Halted {
+		res.halt_code = s.merge.halt_code if (s.merge.has_err && s.merge.err_kind == .Halted) else w.halt_code
+	}
 	if eres.err == .Stopped {
 		res.cancelled = (s.merge.cancelled || w.cancelled) && opts.cancel != nil && intrinsics.atomic_load_explicit(opts.cancel, .Relaxed) != 0
 	}

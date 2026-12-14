@@ -110,6 +110,12 @@ run_inspect :: proc(
 	fb := [1]string{"-"}
 	paths := o.files[:] if (len(o.files) > 0 || o.walked) else fb[:]
 	multi := len(paths) > 1
+	if multi && o.has_to && o.to_render == .None {
+		if to_e, tok := engine.entry_of_spec(o.to_spec); tok && (.Single_Doc_Write in to_e.caps || .Columnar_Buffered_Write in to_e.caps) {
+			fmt.wprintf(stderr_w, "stury: error: --to %s can only hold one document (cannot emit multiple inspect outputs)\n", to_e.name)
+			return EXIT_USAGE
+		}
+	}
 	has_cfg_rules := o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
 
 	has_open_err := false

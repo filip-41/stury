@@ -399,6 +399,9 @@ run_query_into :: proc(
 		if o.sql && sh.has_aux && (sql_prog.exec_mode == .Row_Stream_With_Aux || stury.sql_is_parallel_pipeline(sql_prog)) {
 			stury.session_build_sql_join_cache(&sh.session, alloc)
 		}
+		for av in sh.aux_views {
+			out_stream_note_input(osink, u64(len(av.data)))
+		}
 	}
 
 	worker, wok := new_query_worker(sh, sh.locked_alloc, true)

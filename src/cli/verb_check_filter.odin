@@ -26,7 +26,7 @@ run_check_filter :: proc(
 	}
 
 	ddl_table := ""
-	sc, _, sc_ok := compile_schema_file(o, o.schema_file, stderr_w, alloc, ddl_table_out = &ddl_table)
+	sc, _, sc_ok := compile_schema_file(o, o.schema_file, stderr_w, alloc, stdin_override, ddl_table_out = &ddl_table)
 	if !sc_ok {
 		if ddl_table != "" { delete(ddl_table, alloc) }
 		return EXIT_USAGE
@@ -204,8 +204,26 @@ check_config_filter_file :: proc(
 	if fl.has_raw_input && !o.raw_input { fo.raw_input = fl.raw_input }
 	if fl.has_null_input && !o.null_input { fo.null_input = fl.null_input }
 
-	sc, sc_ok := schema_cache_get(sc_cache, &fo, schema_path, stderr_w)
-	if !sc_ok { return EXIT_USAGE, true }
+	sc: ^schema.Compiled
+	sc_owned := false
+	ddl_table := ""
+	if fo.sql && is_ddl_schema_path(schema_path) {
+		sc_ok: bool
+		sc, _, sc_ok = compile_schema_file(&fo, schema_path, stderr_w, alloc, ddl_table_out = &ddl_table)
+		if !sc_ok {
+			if ddl_table != "" { delete(ddl_table, alloc) }
+			return EXIT_USAGE, true
+		}
+		sc_owned = true
+	} else {
+		sc_ok: bool
+		sc, sc_ok = schema_cache_get(sc_cache, &fo, schema_path, stderr_w)
+		if !sc_ok { return EXIT_USAGE, true }
+	}
+	defer {
+		if ddl_table != "" { delete(ddl_table, alloc) }
+		if sc_owned && sc != nil { schema.destroy(sc) }
+	}
 
 	fe, has_fe := engine.entry_of_spec(fo.from_spec)
 	cli_dsv := (o.cli_set & {.Delimiter, .Comment, .No_Header, .Ragged, .Lazy_Quotes}) != {}
@@ -230,7 +248,9 @@ check_config_filter_file :: proc(
 		defer stury.jsonpath_destroy(jp_prog)
 		res, cerr = stury.check_jsonpath_filter(jp_prog, sc, fopts, alloc)
 	} else if fo.sql {
-		sql_prog, sql_ok, sql_code := compile_sql_cmd(&fo, hit.path, stderr_w, alloc, ci_rep = ci_rep)
+		ddl_tbls := [1]string{ddl_table}
+		allow_tbls := ddl_tbls[:] if ddl_table != "" else nil
+		sql_prog, sql_ok, sql_code := compile_sql_cmd(&fo, hit.path, stderr_w, alloc, ci_rep = ci_rep, allow_main_tables = allow_tbls)
 		if !sql_ok { return sql_code, sql_code == EXIT_USAGE }
 		defer stury.sql_destroy(sql_prog)
 		res, cerr = stury.check_sql_filter(sql_prog, sc, fopts, alloc)

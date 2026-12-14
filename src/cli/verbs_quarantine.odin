@@ -230,6 +230,7 @@ quarantine_format_bad_line :: proc(
 	place_off: u64 = 0,
 	line_offset: i64 = 0,
 	col_offset: i64 = 0,
+	lidx: ^tape.Line_Index = nil,
 ) -> (line: []u8, ok: bool) {
 	e, _ := engine.entry_of_spec(sp)
 	psrc := place_src if len(place_src) > 0 else text
@@ -245,9 +246,14 @@ quarantine_format_bad_line :: proc(
 		err_at = ex.at
 	}
 	if err_at != tape.NO_BYTE && !e.binary {
-		lidx := tape.Line_Index{allocator = alloc}
-		defer tape.destroy_line_index(&lidx)
-		pl := tape.offset_place(psrc, &lidx, min(place_off + err_at, u64(len(psrc))), 0, 1, alloc)
+		local_lidx: tape.Line_Index
+		use_lidx := lidx
+		if use_lidx == nil {
+			local_lidx = tape.Line_Index{allocator = alloc}
+			use_lidx = &local_lidx
+		}
+		defer if lidx == nil { tape.destroy_line_index(&local_lidx) }
+		pl := tape.offset_place(psrc, use_lidx, min(place_off + err_at, u64(len(psrc))), 0, 1, alloc)
 		col := i64(pl.col) + (col_offset if pl.line == 1 else 0)
 		at_str, at_owned = fmt.aprintf("%s:%d:%d", display, i64(pl.line) + line_offset, col, allocator = alloc), true
 	}
@@ -762,17 +768,29 @@ quarantine_write_invalid :: proc(
 	redact_paths: []string = nil,
 	line_offset: i64 = 0,
 	col_offset: i64 = 0,
+	lidx: ^tape.Line_Index = nil,
 ) -> bool {
 	if qw == nil || !qw.active || qw.write_failed { return false }
 	psrc := place_src if len(place_src) > 0 else src
-	lidx := tape.Line_Index{allocator = alloc}
-	defer tape.destroy_line_index(&lidx)
+	e, _ := engine.entry_of_spec(sp)
 	at_str: string
-	if len(entries) > 0 {
-		pl := tape.offset_place(psrc, &lidx, min(place_off + entries[0].at, u64(len(psrc))), 0, 1, alloc)
-		at_str = fmt.aprintf("%s:%d:%d", display, pl.line + u64(line_offset), pl.col + (u64(col_offset) if pl.line == 1 else 0), allocator = alloc)
+	if e.binary {
+		off := place_off + (entries[0].at if len(entries) > 0 else 0)
+		at_str = fmt.aprintf("%s:byte %d", display, off, allocator = alloc)
 	} else {
-		at_str = fmt.aprintf("%s:%d:%d", display, 1 + line_offset, 1 + col_offset, allocator = alloc)
+		local_lidx: tape.Line_Index
+		use_lidx := lidx
+		if use_lidx == nil {
+			local_lidx = tape.Line_Index{allocator = alloc}
+			use_lidx = &local_lidx
+		}
+		defer if lidx == nil { tape.destroy_line_index(&local_lidx) }
+		if len(entries) > 0 {
+			pl := tape.offset_place(psrc, use_lidx, min(place_off + entries[0].at, u64(len(psrc))), 0, 1, alloc)
+			at_str = fmt.aprintf("%s:%d:%d", display, pl.line + u64(line_offset), pl.col + (u64(col_offset) if pl.line == 1 else 0), allocator = alloc)
+		} else {
+			at_str = fmt.aprintf("%s:%d:%d", display, 1 + line_offset, 1 + col_offset, allocator = alloc)
+		}
 	}
 	defer delete(at_str, alloc)
 

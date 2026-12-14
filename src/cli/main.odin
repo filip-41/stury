@@ -226,12 +226,6 @@ run_with_options :: proc(
 			case opts.css:      topic = .Css
 			}
 		}
-		if opts.command == .Run && len(opts.files) == 0 && opts.filter == nil && stdout_w.data == rawptr(os.stdout) {
-			if write_help(stdout_w, opts.command, false, opts.schema_verb, use_tty = stdout_is_tty, topic = topic) && wrote_ptr != nil {
-				wrote_ptr^ = true
-			}
-			return EXIT_OK
-		}
 		return check_stdout_write(write_help(stdout_w, opts.command, false, opts.schema_verb, use_tty = stdout_is_tty, topic = topic), stdout_w, stderr_w, wrote_ptr)
 	}
 	if opts.show_version {

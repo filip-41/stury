@@ -2,7 +2,6 @@ package cli
 
 import "base:runtime"
 import "core:fmt"
-import "core:os"
 import "core:strconv"
 import "core:strings"
 import "stury:engine"
@@ -70,13 +69,25 @@ opt_arity :: proc(flag: string, cmd := Command.Run, schema_verb := Schema_Verb.N
 	     "--schema", "--schema-ref", "--schema-draft", "--no-format", "--max-errors", "--report", "--baseline", "--update-baseline", "--package", "--redact",
 	     "--filter", "--seed", "--count", "--sample", "--old-schema", "--new-schema", "--compat", "--key", "--with",
 	     "--delimiter", "--comment", "--out-delimiter", "--out-comment", "--xml-arrays", "--xml-mixed", "--yaml-schema", "--sheet", "--header-row",
-	     "--root", "--xpath-ns", "--xinclude-base", "--compress", "--compress-level", "--decompress", "--zstd-dict", "--encoding", "--patch", "--merge-patch", "--edit-docs", "--range", "--table",
+	     "--root", "--xpath-ns", "--xinclude-base", "--compress", "--compress-level", "--decompress", "--zstd-dict", "--encoding", "--edit-docs", "--range", "--table",
 	     "--socket", "--max-cache", "--max-request-bytes", "--idle-timeout", "--conn-timeout", "--request-timeout", "--max-conns":
 		return 1
+	case "--patch", "--merge-patch":
+		return 0 if (cmd == .Diff || (cmd == .Schema && schema_verb == .Diff)) else 1
 	case "--arg", "--argjson", "--rawfile", "--slurpfile":
 		return 2
 	}
 	return 0
+}
+
+@(private = "file")
+is_known_bool_long_flag :: proc(name: string) -> bool {
+	for cf in COMP_FLAGS {
+		if cf.val == .None && cf.long == name {
+			return true
+		}
+	}
+	return false
 }
 
 @(private = "file")
@@ -345,7 +356,7 @@ detect_subcommand :: proc(args: []string) -> (cmd: Command, idx: int, is_help: b
 		if a == "--" {
 			return .Run, -1, false
 		}
-		if a == "--from-file" {
+		if a == "--from-file" || a == "--repl" {
 			seen_from_file = true
 		}
 		if is_option(a) {
@@ -581,7 +592,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		o.encoding, o.encoding_set = enc, true
 		o.cli_set += {.Encoding}
 	case "encoding-lossy":      o.encoding_lossy = true
-	case "compact-output":      o.compact = true; o.cli_set += {.Compact}
+	case "compact-output":      o.compact, o.tab, o.indent_set = true, false, false; o.cli_set += {.Compact}
 	case "tab":                 o.compact, o.tab, o.indent, o.indent_set = false, true, -1, true; o.cli_set += {.Tab}
 	case "raw-output":          o.raw = true
 	case "join-output":         o.raw, o.join = true, true
@@ -652,12 +663,16 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	case "each":                o.each = true
 	case "no-filename":         o.no_filename = true
 	case "no-ignore":           o.no_ignore = true; o.cli_set += {.No_Ignore}
-	case "glob":                append(&o.globs, glob_of(val))
+	case "glob":
+		if val == "" { return strings.clone("--glob takes a non-empty pattern", a) }
+		append(&o.globs, glob_of(val))
 	case "files-from":
 		if val == "" { return strings.clone("--files-from takes a file path", a) }
 		o.files_from = val
 	case "skip-bad":            o.skip_bad = true; o.cli_set += {.Skip_Bad}
-	case "quarantine":          o.quarantine, o.skip_bad = val, true; o.cli_set += {.Skip_Bad}
+	case "quarantine":
+		if val == "" { return strings.clone("--quarantine takes a file path", a) }
+		o.quarantine, o.skip_bad = val, true; o.cli_set += {.Skip_Bad}
 	case "library-path":
 		if val == "" { return strings.clone("--library-path takes a non-empty directory", a) }
 		append(&o.lib_dirs, val)
@@ -703,6 +718,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		}
 		o.schema_file = val; o.cli_set += {.Schema}
 	case "schema-ref":
+		if val == "" { return strings.clone("--schema-ref takes a directory path or URL=DIR mapping", a) }
 		if scheme := strings.index(val, "://"); scheme > 0 {
 			if eq := strings.index_byte(val[scheme + 3:], '='); eq >= 0 {
 				split := scheme + 3 + eq
@@ -722,7 +738,9 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 			return nerr
 		}
 		o.cli_set += {.No_Format}
-	case "package":             o.schema_package, o.schema_package_set = val, true
+	case "package":
+		if val == "" { return strings.clone("--package takes a non-empty package name", a) }
+		o.schema_package, o.schema_package_set = val, true
 	case "ranges":              o.ranges = true
 	case "invalid":             o.invalid = true
 	case "comments":            o.comments = true
@@ -732,8 +750,8 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		if o.command == .Edit {
 			if val == "" { return strings.clone("--patch takes a file path", a) }
 			o.patch_file = val
-			if f, has_f := o.filter.?; has_f && !o.from_file && len(o.files) == 0 && (f == "-" || os.exists(f)) {
-				append(&o.files, f)
+			if f, has_f := o.filter.?; has_f && !o.from_file {
+				inject_at(&o.files, 0, f)
 				o.filter = nil
 			}
 		} else {
@@ -743,8 +761,8 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		if o.command == .Edit {
 			if val == "" { return strings.clone("--merge-patch takes a file path", a) }
 			o.merge_patch_file = val
-			if f, has_f := o.filter.?; has_f && !o.from_file && len(o.files) == 0 && (f == "-" || os.exists(f)) {
-				append(&o.files, f)
+			if f, has_f := o.filter.?; has_f && !o.from_file {
+				inject_at(&o.files, 0, f)
 				o.filter = nil
 			}
 		} else {
@@ -933,8 +951,15 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		o.compat = Compat(idx + 1)
 	case:
 		hint := usage_help_hint(o.command, o.schema_verb)
-		if cand := suggest_long_flag(name, o.command, o.schema_verb); cand != "" {
-			if strings.equal_fold(name, "permissive") {
+		base_name := name
+		if eq := strings.index_byte(name, '='); eq > 0 {
+			base_name = name[:eq]
+			if is_known_bool_long_flag(base_name) {
+				return fmt.aprintf("Option --%s does not take a value\n%s", base_name, hint, allocator = a)
+			}
+		}
+		if cand := suggest_long_flag(base_name, o.command, o.schema_verb); cand != "" {
+			if strings.equal_fold(base_name, "permissive") {
 				return fmt.aprintf("Unknown option %s; did you mean --%s with --sql?\n%s", flag, cand, hint, allocator = a)
 			}
 			return fmt.aprintf("Unknown option %s; did you mean --%s?\n%s", flag, cand, hint, allocator = a)
@@ -955,7 +980,7 @@ parse_short :: proc(o: ^Options, args: []string, idx: ^int) -> string {
 		case 'V': o.show_version = true
 		case 'r': o.raw = true
 		case 'j': o.raw, o.join = true, true
-		case 'c': o.compact = true; o.cli_set += {.Compact}
+		case 'c': o.compact, o.tab, o.indent_set = true, false, false; o.cli_set += {.Compact}
 		case 'S': o.sort_keys = true; o.cli_set += {.Sort_Keys}
 		case 'a': o.ascii = true; o.cli_set += {.Ascii}
 		case 'n': o.null_input = true
@@ -992,6 +1017,9 @@ parse_short :: proc(o: ^Options, args: []string, idx: ^int) -> string {
 				return strings.clone("-g takes a glob pattern", o.allocator)
 			}
 			idx^ += 1
+			if args[idx^] == "" {
+				return strings.clone("-g takes a non-empty pattern", o.allocator)
+			}
 			append(&o.globs, glob_of(args[idx^]))
 			return ""
 		case:

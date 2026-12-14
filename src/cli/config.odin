@@ -483,4 +483,4 @@ COLOR_CHOICES := [?]string{"auto", "always", "never"}
 FMT_REPORT_CHOICES := [?]string{"lines", "json", "sarif", "github", "gitlab", "junit"}
 
 @(private, rodata)
-FILTER_LANG_CHOICES := [?]string{"jq", "jsonpath"}
+FILTER_LANG_CHOICES := [?]string{"jq", "jsonpath", "sql"}

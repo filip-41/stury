@@ -408,7 +408,14 @@ js_fail :: proc(js: ^Json_Streamer, h: ^query.Heap, raw_msg: string, stderr_w: i
 		}
 		delete(full_msg, js.alloc)
 		json_streamer_clear_stack(js)
-		if js.seq { js.seq_need_rs = true }
+		if js.seq {
+			js.seq_need_rs = true
+		} else {
+			for {
+				nx, nok := js_next_byte(js)
+				if !nok || nx == '\n' { break }
+			}
+		}
 		js.had_err = true
 		return query.ABSENT, false, false
 	}

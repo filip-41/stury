@@ -520,7 +520,7 @@ sample_scan_piped_stdin :: proc(
 		need_hdr := !p.o.dsv_in.no_header
 		lines_before := i64(0)
 		for {
-			has, start_line, rerr := byte_stream_next_dsv_row(&bs, is_csv, &buf, &lines_before)
+			has, start_line, rerr := byte_stream_next_dsv_row(&bs, is_csv, &buf, &lines_before, lazy_quotes = .Bare_Quote in p.o.dsv_tolerate, delim = p.o.dsv_in.delimiter if p.o.dsv_in.delimiter != 0 else (u8('\t') if fe.id == .Tsv else u8(',')), comment = p.o.dsv_in.comment)
 			if rok, derr := sample_check_read_err(&bs, rerr, p.stderr_w); !rok {
 				return true, false, derr
 			}
@@ -562,7 +562,7 @@ sample_scan_piped_stdin :: proc(
 			doc, berr := engine.build(comb_buf[:], p.sp, p.ro, p.alloc)
 			if berr != nil {
 				adj_err, in_row := adjust_dsv_hdr_err(berr, u64(len(hdr)))
-				sample_report_bad(p, rec_no, adj_err, buf[:], start_line, ignoring = false, seq = false, err_src = buf[:] if in_row else hdr, err_line_offset_override = start_line if in_row else i64(0))
+				sample_report_bad(p, rec_no, adj_err, buf[:], start_line, ignoring = p.o.skip_bad, seq = false, err_src = buf[:] if in_row else hdr, err_line_offset_override = start_line if in_row else i64(0))
 				if p.o.skip_bad { continue }
 				return true, false, true
 			}
@@ -1049,6 +1049,10 @@ run_sampled_query :: proc(
 	skipped_bad := i64(0)
 
 	for p, fidx in paths {
+		if walk_report_unlisted(o, p, stderr_w) {
+			has_open_err = true
+			continue
+		}
 		disp := "<stdin>" if p == "-" else p
 		file_o := o^
 		fp: File_Policy

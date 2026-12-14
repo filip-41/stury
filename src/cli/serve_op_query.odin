@@ -329,6 +329,7 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	}
 
 	qerr := stury.Query_Error.None
+	halt_code := 0
 	read_err: tape.Error
 	err_text := ""
 	err_text_owned := false
@@ -373,6 +374,7 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		}, balloc)
 		defer stury.jq_run_result_destroy(&jres)
 		qerr = jres.err
+		halt_code = jres.halt_code
 		read_err = jres.read_err
 		if jres.message != "" {
 			err_text = strings.clone(jres.message, alloc)
@@ -426,7 +428,7 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		return
 	}
 	cancelled := sync.atomic_load(&srv.cancel) != 0 || (req_cancel != nil && sync.atomic_load(req_cancel) != 0)
-	if qerr != .None && !(qerr == .Stopped && !cancelled) {
+	if qerr != .None && !(qerr == .Stopped && !cancelled) && !(qerr == .Halted && halt_code == 0) {
 		switch qerr {
 		case .Exceeded:
 			serve_write_error(w, id_raw, "BUDGET_EXCEEDED", err_text if err_text != "" else "execution budget exceeded", alloc = alloc)

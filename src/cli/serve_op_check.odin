@@ -12,7 +12,15 @@ import "stury:stury"
 // Schema and syntax validation (`check`) for `stury serve`.
 
 @(private)
-handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) {
+handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator, req_cancel: ^u32 = nil, req_timed_out: ^u32 = nil) {
+	if req_timed_out != nil && sync.atomic_load(req_timed_out) != 0 {
+		serve_write_error(w, id_raw, "TIMEOUT", "check execution deadline exceeded", alloc = alloc)
+		return
+	}
+	if req_cancel != nil && sync.atomic_load(req_cancel) != 0 {
+		serve_write_error(w, id_raw, "RUNTIME_ERROR", "request cancelled", alloc = alloc)
+		return
+	}
 	r := tape.Reader{doc = doc}
 	ch, _, cerr := tape.children(r, tape.ROOT, alloc, .Group)
 	if cerr != nil {

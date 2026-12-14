@@ -750,9 +750,17 @@ format_range :: proc(
 		}
 	}
 
+	if e.family == .Yaml && len(doc.facts) > 0 {
+		for f in doc.facts {
+			if f.kind in (tape.Facts{.Tag, .Tag_Number, .Anchor, .Alias}) && uint(f.node) < uint(len(doc.nodes)) && doc.nodes[f.node].role == .Key {
+				dropped += {f.kind}
+			}
+		}
+	}
+
 	if !all_spliced || len(splices) == 0 {
 		wbytes, wdrop, werr := format_whole_doc(&doc, src, sp, wopts, allocator)
-		return wbytes, wdrop, .None, werr
+		return wbytes, wdrop + dropped, .None, werr
 	}
 
 	spliced, recs, rewr, aerr := edit.apply_splices(src, splices[:], allocator)

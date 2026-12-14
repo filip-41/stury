@@ -513,7 +513,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.schema_package_set && !is_odin, "--package only applies to schema odin"},
 		{cmd == .Fmt && o.color_mode != .Auto, "--color-output/--monochrome-output do not apply to fmt"},
 		{cmd == .Fmt && (o.skip_bad || o.quarantine != ""), "--skip-bad and --quarantine only apply to filter runs and check"},
-		{cmd == .Fmt && (has_raw_opt || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || o.each || has_prov || len(o.vars) > 0 || len(o.lib_dirs) > 0), "query-only options cannot be combined with fmt"},
+		{cmd == .Fmt && (has_raw_opt || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || o.each || has_prov || len(o.vars) > 0 || len(o.lib_dirs) > 0 || o.budget.steps > 0), "query-only options cannot be combined with fmt"},
 		{is_check && (o.has_to || has_layout_opt || has_raw_opt || o.color_mode != .Auto || has_dsv_out_opt || o.exit_status || o.stream || o.stream_errors || has_prov), "output/query formatting options cannot be combined with check"},
 		{cmd == .Edit && (o.color_mode == .Never || o.explain || o.schema_file != "" || o.schema_table != "" || o.schema_ref != "" || len(o.schema_ref_maps) > 0 || o.schema_draft != nil || o.format_assert || o.no_formats != {} || o.skip_bad || o.quarantine != "" || o.each || has_prov), "option does not apply to edit"},
 		{cmd == .Edit && has_edit_patch && (o.seq || len(o.vars) > 0 || len(o.lib_dirs) > 0), "--seq, -L, and --arg/--argjson/--rawfile/--slurpfile cannot be combined with edit --patch/--merge-patch"},
@@ -532,13 +532,16 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.files_from != "" && !can_walk_command(cmd, sv), "--files-from only applies to filter runs, check, fmt, edit, inspect, and schema infer"},
 	}
 	for r in rules2 { if r.bad { return strings.clone(r.msg, a) } }
-	filter_from_stdin := o.from_file && ((cmd == .Check && o.check_filter == "-") || (cmd != .Check && o.filter == "-"))
+	filter_from_stdin := o.from_file && ((is_check && o.check_filter == "-") || (!is_check && o.filter == "-"))
 	if filter_from_stdin {
 		if o.schema_file == "-" { return strings.clone("-f - and --schema - cannot both read from standard input", a) }
 		if o.files_from == "-" { return strings.clone("-f - and --files-from - cannot both read from standard input", a) }
-		if cmd != .Check && !o.null_input && len(o.files) == 0 && o.files_from == "" {
+		if !is_check && !o.null_input && len(o.files) == 0 && o.files_from == "" {
 			return strings.clone("-f - reads the filter from standard input; pass input files or -n/--null-input", a)
 		}
+	}
+	if cmd == .Run && o.from_file && o.filter == nil {
+		return strings.clone("-f/--from-file requires a filter file path", a)
 	}
 	for p in o.files {
 		if o.in_place && p == "-" { return strings.clone("--in-place cannot rewrite stdin (-)", a) }

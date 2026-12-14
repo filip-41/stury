@@ -453,8 +453,9 @@ load_config_rules :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), ra
 					delete(msg, lc.alloc)
 					return false
 				}
-				has_dsv_opt := cr.has_delimiter || cr.has_comment || cr.has_no_header || cr.has_ragged || cr.has_lazy_quotes || cr.has_out_delimiter || cr.has_out_comment || cr.has_out_no_header || cr.has_crlf || cr.has_grow_header
-				if !fe.tabular && has_dsv_opt {
+				has_dsv_only := cr.has_delimiter || cr.has_comment || cr.has_ragged || cr.has_lazy_quotes || cr.has_out_delimiter || cr.has_out_comment || cr.has_crlf || cr.has_grow_header
+				has_sheet_dsv := cr.has_no_header || cr.has_out_no_header
+				if !fe.tabular && (has_dsv_only || (has_sheet_dsv && fe.family != .Sheet)) {
 					msg := fmt.aprintf("DSV options apply only to CSV/TSV/Plain format, not format %q", cr.format_name, allocator = lc.alloc)
 					print_config_error_field(lc, base_ptr, "format", msg)
 					delete(msg, lc.alloc)

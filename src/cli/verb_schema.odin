@@ -240,6 +240,14 @@ emit_schema_doc :: proc(osink: ^Out_Stream, doc: ^tape.Document, o: ^Options, js
 	ft, _, ferr := engine.write(doc, to, wopts, alloc)
 	if ferr != nil { return false, true }
 	defer delete(ft, alloc)
+	to_e, _ := engine.entry_of_spec(to)
+	if to_e.binary {
+		return true, out_stream_bytes(osink, ft)
+	}
+	if o.has_to && o.to_framing == .Seq {
+		rs := [1]u8{0x1e}
+		if !out_stream_write(osink, rs[:]) { return true, false }
+	}
 	return true, out_stream_bytes_nl(osink, ft)
 }
 
@@ -294,9 +302,13 @@ run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w:
 		if !fok { fmt.wprintln(stderr_w, "stury: error formatting inferred schema"); return EXIT_RUNTIME }
 		return report_stdout_error(stderr_w, osink.io_err) if (!iok || !out_stream_flush(&osink)) else EXIT_OK
 	case .Sample, .Odin:
+		verb_name := "sample" if o.schema_verb == .Sample else "odin"
+		if len(o.files) == 1 && o.schema_file != "" {
+			fmt.wprintf(stderr_w, "stury: schema %s takes a positional schema file or --schema, not both\n", verb_name)
+			return EXIT_USAGE
+		}
 		spath := o.files[0] if len(o.files) == 1 else o.schema_file
 		if spath == "" || len(o.files) > 1 {
-			verb_name := "sample" if o.schema_verb == .Sample else "odin"
 			fmt.wprintf(stderr_w, "stury: schema %s takes one schema file\n", verb_name)
 			return EXIT_USAGE
 		}
@@ -305,31 +317,39 @@ run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w:
 		defer if !fast_exit { schema.destroy(sc) }
 
 		if o.schema_verb == .Sample {
-			SOut :: struct { osink: ^Out_Stream, o: ^Options, json_opts: engine.Write_Options, alloc: runtime.Allocator, is_yaml: bool, emitted: int }
+			sopts := schema.Sample_Options{seed = o.seed, count = o.count if o.count > 0 else 1, invalid = o.invalid, format_assert = o.format_assert, comments = o.comments}
 			to_is_yaml := false
 			if o.has_to && o.to_render == .None {
-				if te, tok := engine.entry_of_spec(o.to_spec); tok && te.family == .Yaml { to_is_yaml = true }
+				if te, tok := engine.entry_of_spec(o.to_spec); tok {
+					if te.family == .Yaml { to_is_yaml = true }
+					if sopts.count > 1 && (.Single_Doc_Write in te.caps || .Columnar_Buffered_Write in te.caps || te.tabular) {
+						fmt.wprintf(stderr_w, "stury: error: schema sample --count %d cannot emit multiple %s documents; use --count 1 or a multi-document format\n", sopts.count, o.to_name)
+						return EXIT_USAGE
+					}
+				}
 			}
+			SOut :: struct { osink: ^Out_Stream, stderr_w: io.Writer, o: ^Options, json_opts: engine.Write_Options, alloc: runtime.Allocator, is_yaml: bool, emitted: int, fmt_failed: bool }
 			sout := SOut{
-				osink = &osink, o = o, alloc = alloc, is_yaml = to_is_yaml,
+				osink = &osink, stderr_w = stderr_w, o = o, alloc = alloc, is_yaml = to_is_yaml,
 				json_opts = {indent = u8(max(o.indent, 0)) if o.indent_set && !o.compact else 0, tab = o.tab && !o.compact, sort_keys = o.sort_keys, ascii = o.ascii},
 			}
-			sopts := schema.Sample_Options{seed = o.seed, count = o.count if o.count > 0 else 1, invalid = o.invalid, format_assert = o.format_assert, comments = o.comments}
 			serr := schema.sample_each(sc.description, sopts, proc(doc: ^tape.Document, user: rawptr) {
 				so := (^SOut)(user)
-				if so.osink.failed { return }
+				if so.osink.failed || so.fmt_failed { return }
 				if so.is_yaml && so.emitted > 0 {
 					if !out_stream_write(so.osink, transmute([]u8)string("---\n")) { return }
 				}
 				if fok, _ := emit_schema_doc(so.osink, doc, so.o, so.json_opts, so.o.indent if so.o.indent_set else 0, so.alloc); !fok {
-					if text, _, werr := engine.write(doc, engine.spec_of_id(.Json), so.json_opts, so.alloc); werr == nil {
-						defer delete(text, so.alloc)
-						_ = out_stream_bytes_nl(so.osink, text)
-					}
+					so.fmt_failed = true
+					return
 				}
 				so.emitted += 1
 			}, &sout, alloc)
 			if osink.failed || !out_stream_flush(&osink) { return report_stdout_error(stderr_w, osink.io_err) }
+			if sout.fmt_failed {
+				fmt.wprintf(stderr_w, "stury: error: schema sample %s: generated value cannot be formatted as %s\n", spath, o.to_name)
+				return EXIT_RUNTIME
+			}
 			if serr.kind != .None {
 				fmt.wprintf(stderr_w, "stury: error: schema sample %s: %s\n", spath, serr.message)
 				schema.error_destroy(&serr)

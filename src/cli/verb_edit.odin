@@ -979,16 +979,22 @@ edit_one_file :: proc(
 			delete(hdr, alloc)
 			if !ok_hdr { return EXIT_USAGE, false, false, true }
 		}
-		diff_as_array := !e.tabular && !o.raw_input && fr != .Lines && fr != .Seq && (doc_count_changed || in_doc_count > 1 || out_doc_count > 1)
-		da, ok_da := build_diff_document(o, src, disp, sp, fr, ro, stderr_w, alloc, force_array = diff_as_array)
-		defer if ok_da { diff_doc_destroy(&da) }
-		db, ok_db := build_diff_document(o, edited, disp, sp, fr, ro, stderr_w, alloc, force_array = diff_as_array)
-		defer if ok_db { diff_doc_destroy(&db) }
-		if ok_da && ok_db {
-			if dr, derr := engine.diff_documents(&da.doc, &db.doc, {facts = true, max_depth = int(o.budget.depth)}, alloc); derr == nil {
-				defer engine.destroy_diff_result(&dr)
-				if !print_diff_changes(osink, &da.doc, &db.doc, dr.changes, false, disp if multi_files else "", alloc) {
-					return EXIT_USAGE, false, false, true
+		if o.raw_input {
+			if !write_unified_diff(osink, disp, src, edited, false, alloc, o.budget.memory) {
+				return EXIT_USAGE, false, false, true
+			}
+		} else {
+			diff_as_array := !e.tabular && fr != .Lines && fr != .Seq && (doc_count_changed || in_doc_count > 1 || out_doc_count > 1)
+			da, ok_da := build_diff_document(o, src, disp, sp, fr, ro, stderr_w, alloc, force_array = diff_as_array)
+			defer if ok_da { diff_doc_destroy(&da) }
+			db, ok_db := build_diff_document(o, edited, disp, sp, fr, ro, stderr_w, alloc, force_array = diff_as_array)
+			defer if ok_db { diff_doc_destroy(&db) }
+			if ok_da && ok_db {
+				if dr, derr := engine.diff_documents(&da.doc, &db.doc, {facts = true, max_depth = int(o.budget.depth)}, alloc); derr == nil {
+					defer engine.destroy_diff_result(&dr)
+					if !print_diff_changes(osink, &da.doc, &db.doc, dr.changes, false, disp if multi_files else "", alloc) {
+						return EXIT_USAGE, false, false, true
+					}
 				}
 			}
 		}

@@ -146,7 +146,22 @@ read_git_core_value :: proc(config_path, want_key: string, alloc: runtime.Alloca
 		}
 		key, eq, v := strings.partition(line, "=")
 		if eq != "" && strings.equal_fold(strings.trim_space(key), want_key) {
-			last = strings.trim_space(v)
+			in_q := false
+			cut := len(v)
+			for idx := 0; idx < len(v); idx += 1 {
+				ch := v[idx]
+				if ch == '\\' && in_q && idx + 1 < len(v) {
+					idx += 1
+					continue
+				}
+				if ch == '"' {
+					in_q = !in_q
+				} else if !in_q && (ch == '#' || ch == ';') {
+					cut = idx
+					break
+				}
+			}
+			last = strings.trim_space(v[:cut])
 			found = true
 		}
 	}
@@ -163,10 +178,10 @@ read_git_core_ignorecase :: proc(config_path: string, alloc: runtime.Allocator) 
 		return false, false
 	}
 	defer delete(tv, alloc)
-	if strings.equal_fold(tv, "true") || tv == "1" || strings.equal_fold(tv, "yes") {
+	if strings.equal_fold(tv, "true") || tv == "1" || strings.equal_fold(tv, "yes") || strings.equal_fold(tv, "on") {
 		return true, true
 	}
-	if strings.equal_fold(tv, "false") || tv == "0" || strings.equal_fold(tv, "no") {
+	if strings.equal_fold(tv, "false") || tv == "0" || strings.equal_fold(tv, "no") || strings.equal_fold(tv, "off") {
 		return false, true
 	}
 	return false, false

@@ -761,10 +761,10 @@ run_follow_multi :: proc(
 			follow_emit_notice(osink, stderr_w, "stury: %s: file removed\n", ft.path)
 			if ft.fs.id.valid && !follow_id_in_retired(retired_inodes[:], ft.fs.id) {
 				if _, aerr := append(&retired_inodes, Follow_Retired_Inode{id = ft.fs.id}); aerr != nil {
+					code = handle_shared_result(o, sh, {err = .No_Memory}, ft.path, nil, engine.spec_of_id(.Json), stderr_w, alloc)
 					delete_key(&tracked_set, ft.path)
 					follow_tracked_destroy(ft, alloc)
 					ordered_remove(&tracked, i)
-					code = handle_shared_result(o, sh, {err = .No_Memory}, ft.path, nil, engine.spec_of_id(.Json), stderr_w, alloc)
 					break main_loop
 				}
 			}
@@ -799,8 +799,9 @@ run_follow_multi :: proc(
 				continue
 			}
 			if _, aerr := append(&tracked, ft); aerr != nil {
+				err_sp := engine.spec_of_id(.Json) if o.raw_input else ft.sp
 				follow_tracked_destroy(ft, alloc)
-				code = handle_shared_result(o, sh, {err = .No_Memory}, p, nil, engine.spec_of_id(.Json) if o.raw_input else ft.sp, stderr_w, alloc)
+				code = handle_shared_result(o, sh, {err = .No_Memory}, p, nil, err_sp, stderr_w, alloc)
 				break main_loop
 			}
 			tracked_set[ft.path] = true

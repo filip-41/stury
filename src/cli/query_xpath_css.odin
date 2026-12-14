@@ -69,7 +69,7 @@ xc_drop_writers :: proc(c: ^Xc_Emit_Ctx) {
 }
 
 @(private = "file")
-xc_finish_writers :: proc(c: ^Xc_Emit_Ctx, stderr_w: io.Writer, flush_render: bool) -> int {
+xc_finish_writers :: proc(c: ^Xc_Emit_Ctx, stderr_w: io.Writer, flush_render: bool, flush_columnar := true) -> int {
 	code := EXIT_OK
 	if c.tw != nil {
 		tw := c.tw
@@ -118,36 +118,38 @@ xc_finish_writers :: proc(c: ^Xc_Emit_Ctx, stderr_w: io.Writer, flush_render: bo
 		}
 		free(rtw, c.alloc)
 	}
-	if c.cw == nil && flush_render && c.cfg.to_columnar {
-		cw, aerr := new(Columnar_Writer, c.alloc)
-		if aerr == nil && cw != nil && columnar_writer_start(cw, c.cfg.to_spec, c.cfg.write_opts, int(c.o.budget.depth), out_stream_writer(c.osink), c.alloc) {
-			c.cw = cw
-		} else {
-			if cw != nil { free(cw, c.alloc) }
-			if code == EXIT_OK { code = EXIT_RUNTIME }
-		}
-	}
-	if c.cw != nil {
-		cw := c.cw
-		c.cw = nil
-		if flush_render {
-			cerr, cmsg := columnar_writer_end(cw)
-			if cerr != nil {
-				if ioe, is_io := cerr.(io.Error); is_io {
-					if cmsg != "" { delete(cmsg, c.alloc) }
-					c.osink.failed, c.osink.io_err = true, ioe
-					free(cw, c.alloc)
-					return report_stdout_error(stderr_w, ioe)
-				}
-				msg := cmsg if cmsg != "" else write_error_string(cerr, c.alloc)
-				fmt.wprintf(stderr_w, "stury: error: %s\n", msg)
-				delete(msg, c.alloc)
+	if flush_columnar {
+		if c.cw == nil && flush_render && c.cfg.to_columnar {
+			cw, aerr := new(Columnar_Writer, c.alloc)
+			if aerr == nil && cw != nil && columnar_writer_start(cw, c.cfg.to_spec, c.cfg.write_opts, int(c.o.budget.depth), out_stream_writer(c.osink), c.alloc) {
+				c.cw = cw
+			} else {
+				if cw != nil { free(cw, c.alloc) }
 				if code == EXIT_OK { code = EXIT_RUNTIME }
 			}
-		} else {
-			columnar_writer_drop(cw)
 		}
-		free(cw, c.alloc)
+		if c.cw != nil {
+			cw := c.cw
+			c.cw = nil
+			if flush_render {
+				cerr, cmsg := columnar_writer_end(cw)
+				if cerr != nil {
+					if ioe, is_io := cerr.(io.Error); is_io {
+						if cmsg != "" { delete(cmsg, c.alloc) }
+						c.osink.failed, c.osink.io_err = true, ioe
+						free(cw, c.alloc)
+						return report_stdout_error(stderr_w, ioe)
+					}
+					msg := cmsg if cmsg != "" else write_error_string(cerr, c.alloc)
+					fmt.wprintf(stderr_w, "stury: error: %s\n", msg)
+					delete(msg, c.alloc)
+					if code == EXIT_OK { code = EXIT_RUNTIME }
+				}
+			} else {
+				columnar_writer_drop(cw)
+			}
+			free(cw, c.alloc)
+		}
 	}
 	return code
 }
@@ -252,6 +254,10 @@ xc_emit_value :: proc(raw: rawptr, v: query.Value) -> bool {
 		}
 		if !render_table_writer_value(c.rtw, c.h, v, &c.render_scratch) {
 			err := c.rtw.err if c.rtw.err != nil else engine.Write_Error(engine.Write_Refused{why = .No_Spelling})
+			if ioe, is_io := err.(io.Error); is_io {
+				c.osink.failed, c.osink.io_err, c.stopped = true, ioe, true
+				return false
+			}
 			c.failed, c.err_msg = true, write_error_string(err, c.alloc)
 			return false
 		}
@@ -270,6 +276,10 @@ xc_emit_value :: proc(raw: rawptr, v: query.Value) -> bool {
 		}
 		if !columnar_writer_value(c.cw, c.h, v, &c.render_scratch) {
 			err := c.cw.err if c.cw.err != nil else engine.Write_Error(engine.Write_Refused{why = .No_Spelling})
+			if ioe, is_io := err.(io.Error); is_io {
+				c.osink.failed, c.osink.io_err, c.stopped = true, ioe, true
+				return false
+			}
 			c.failed, c.err_msg = true, write_error_string(err, c.alloc)
 			return false
 		}
@@ -467,7 +477,8 @@ run_xpath_css_query :: proc(
 			osink.file_label, osink.open_line = p if show_labels else "", false
 		}
 
-		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(hint_e), opts = &file_o, spec_hint = hint_sp if (file_o.has_from || p != "-") else nil)
+		explicit_spec := file_spec_is_explicit(&file_o, p, alloc)
+		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(hint_e), opts = &file_o, spec_hint = hint_sp if explicit_spec else nil)
 		if !rok {
 			if v.data_err {
 				has_exec_err = true
@@ -604,7 +615,7 @@ run_xpath_css_query :: proc(
 		}
 
 		if o.each {
-			if wcode := xc_finish_writers(&ectx, stderr_w, !ectx.failed && !file_failed); wcode != EXIT_OK {
+			if wcode := xc_finish_writers(&ectx, stderr_w, !ectx.failed && !file_failed, flush_columnar = !cfg.to_columnar); wcode != EXIT_OK {
 				if osink.failed { return report_out_stream_error(osink, stderr_w) }
 				has_exec_err = true
 			}
@@ -620,8 +631,8 @@ run_xpath_css_query :: proc(
 	}
 
 	ectx.o = o
-	if !o.each {
-		if wcode := xc_finish_writers(&ectx, stderr_w, !has_open_err && !has_exec_err); wcode != EXIT_OK {
+	if !o.each || cfg.to_columnar {
+		if wcode := xc_finish_writers(&ectx, stderr_w, !has_open_err && !has_exec_err, flush_columnar = true); wcode != EXIT_OK {
 			if osink.failed { return report_out_stream_error(osink, stderr_w) }
 			has_exec_err = true
 		}

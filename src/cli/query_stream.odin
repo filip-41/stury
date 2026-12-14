@@ -161,6 +161,7 @@ stream_stdin_dsv :: proc(
 	bs, ok := byte_stream_open("-", nil, stderr_w, alloc)
 	if !ok { return true, false, EXIT_USAGE }
 	defer byte_stream_close(&bs)
+	bs.max_buf = o.budget.memory
 	bs.flush_before_read = osink
 
 	if pcode := explain_and_pin_serial_records(o, plan, sp, .Lines, false, pin, stderr_w, alloc); pcode != EXIT_OK {
@@ -186,15 +187,23 @@ stream_stdin_dsv :: proc(
 	lines_before := i64(0)
 	hdr_start_line := i64(0)
 	ro := read_opts_of(o, sp, nil, xml_transcoded = bs.transcoded)
+	lazy_q := .Bare_Quote in o.dsv_tolerate
+	dsv_delim := o.dsv_in.delimiter if o.dsv_in.delimiter != 0 else (u8('\t') if e.id == .Tsv else u8(','))
 	if !o.dsv_in.no_header {
 		for {
-			has, hstart, rerr := byte_stream_next_dsv_row(&bs, is_csv, &row_buf, &lines_before)
+			has, hstart, rerr := byte_stream_next_dsv_row(&bs, is_csv, &row_buf, &lines_before, lazy_quotes = lazy_q, delim = dsv_delim, comment = o.dsv_in.comment)
+			if bs.budget_exceeded {
+				_ = out_stream_flush(osink)
+				fmt.wprintln(stderr_w, "stury: budget exceeded: memory limit exceeded (--max-memory)")
+				return true, false, EXIT_RUNTIME
+			}
 			if rerr != nil {
 				fmt.wprintf(stderr_w, "stury: error: reading stdin: %s\n", format_os_error(rerr))
 				return true, false, EXIT_USAGE
 			}
 			if !has { return true, false, EXIT_OK }
 			out_stream_note_input(osink, u64(len(row_buf)))
+			if len(bytes.trim_space(row_buf[:])) == 0 { continue }
 			if o.dsv_in.comment != 0 && len(row_buf) > 0 && row_buf[0] == o.dsv_in.comment {
 				continue
 			}
@@ -219,7 +228,12 @@ stream_stdin_dsv :: proc(
 	rec_no := i64(0)
 	had_runtime_err := false
 	for {
-		has, start_line, rerr := byte_stream_next_dsv_row(&bs, is_csv, &row_buf, &lines_before)
+		has, start_line, rerr := byte_stream_next_dsv_row(&bs, is_csv, &row_buf, &lines_before, lazy_quotes = lazy_q, delim = dsv_delim, comment = o.dsv_in.comment)
+		if bs.budget_exceeded {
+			_ = out_stream_flush(osink)
+			fmt.wprintln(stderr_w, "stury: budget exceeded: memory limit exceeded (--max-memory)")
+			return true, false, EXIT_RUNTIME
+		}
 		if rerr != nil {
 			_ = out_stream_flush(osink)
 			fmt.wprintf(stderr_w, "stury: error: reading stdin: %s\n", format_os_error(rerr))
@@ -254,6 +268,12 @@ stream_stdin_dsv :: proc(
 		meta := engine.Record_Meta{file_index = 0, file_path = "<stdin>", record_index = u64(rec_no - 1), raw_bytes = row_buf[:]}
 		wex.file_name, wex.hook_ctx.file_path, wex.hook_ctx.line_number = "<stdin>", "<stdin>", start_line + 1
 		ee := stury.session_run_jq_value(worker, &worker.run, row_val, meta, emit, true)
+		if ee != .None {
+			sync.mutex_lock(&sh.merge_lock)
+			if sh.merge.err_msg != "" { delete(sh.merge.err_msg, sh.locked_alloc) }
+			sh.merge.has_err, sh.merge.err_msg = false, ""
+			sync.mutex_unlock(&sh.merge_lock)
+		}
 		stury.session_merge_outcome(&sh.session, worker, stury.order_key_of(meta), ee, true)
 		if ee == .Halted { return true, false, emit_halt_outcome(sh, worker, osink, stderr_w) }
 		if osink.failed { return true, false, report_out_stream_error(osink, stderr_w) }
@@ -451,6 +471,7 @@ stream_stdin_delim :: proc(
 	bs, ok := byte_stream_open("-", nil, stderr_w, alloc)
 	if !ok { return true, false, EXIT_USAGE }
 	defer byte_stream_close(&bs)
+	bs.max_buf = o.budget.memory
 	Tab_Flush_Ctx :: struct { w: ^Query_Worker, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator, err_code: int }
 	tab_flush_ctx := Tab_Flush_Ctx{w = worker, osink = osink, stderr_w = stderr_w, alloc = alloc}
 	tab_flush_fn :: proc(d: rawptr) {

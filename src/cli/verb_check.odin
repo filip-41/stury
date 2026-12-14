@@ -147,7 +147,7 @@ check_rec_batch :: proc(
 			if ci_rep != nil && ci_rep.oom { return EXIT_RUNTIME, true }
 			note_check_unrecorded(ci_rep, cap_ci_errs, prev_f, rc, unrecorded_worst)
 			if rc == EXIT_OK && qw.active {
-				if !out_stream_bytes_nl(osink, rec) { return EXIT_USAGE, true }
+				if !check_pass_through_record(osink, rec, e, eff_fr) { return EXIT_USAGE, true }
 				if qw.path == "/dev/stdout" { _ = out_stream_flush(osink) }
 			} else if rc == EXIT_RUNTIME && o.skip_bad && bad_cnt != nil {
 				bad_cnt^ += 1
@@ -177,6 +177,19 @@ check_rec_batch :: proc(
 		return st.worst, true
 	}
 	return st.worst, false
+}
+
+@(private = "file")
+check_pass_through_record :: proc(osink: ^Out_Stream, rec: []u8, e: engine.Format_Entry, fr: engine.Framing) -> bool {
+	if fr == .Seq {
+		rs := [1]u8{0x1e}
+		if !out_stream_write(osink, rs[:]) { return false }
+		return out_stream_bytes_nl(osink, rec)
+	}
+	if e.binary {
+		return out_stream_bytes(osink, rec)
+	}
+	return out_stream_bytes_nl(osink, rec)
 }
 
 @(private = "file")
@@ -323,7 +336,7 @@ check_stream_stdin :: proc(
 				if ci_rep != nil && ci_rep.oom { return EXIT_RUNTIME, false }
 				note_check_unrecorded(ci_rep, cap_ci_errs, prev_f, rc, unrecorded_worst)
 				if rc == EXIT_OK && qw.active {
-					if !out_stream_bytes_nl(osink, span) { return EXIT_USAGE, false }
+					if !check_pass_through_record(osink, span, e, fr) { return EXIT_USAGE, false }
 					if qw.path == "/dev/stdout" { _ = out_stream_flush(osink) }
 				} else if rc == EXIT_RUNTIME && o.skip_bad && bad_cnt != nil {
 					bad_cnt^ += 1

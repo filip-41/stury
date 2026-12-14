@@ -222,7 +222,7 @@ preflight_in_place :: proc(o: ^Options, check_same_to: bool, stderr_w: io.Writer
 			fmt.wprintf(stderr_w, "stury: error: %s: not a regular file (refusing --in-place on symlink or special file)\n", p)
 			return false
 		}
-		sp, _ := detect_file_spec(o, p)
+		sp, fr := detect_file_spec(o, p)
 		e, _ := engine.entry_of_spec(sp)
 		_, path_comp := engine.strip_compression_suffix(p)
 		in_comp := engine.Compression_Kind.None
@@ -247,7 +247,7 @@ preflight_in_place :: proc(o: ^Options, check_same_to: bool, stderr_w: io.Writer
 			}
 		}
 		if check_same_to && o.has_to {
-			if o.to_render != .None || o.to_spec != sp {
+			if o.to_render != .None || o.to_spec != sp || o.to_framing != fr {
 				fmt.wprintf(stderr_w, "stury: --in-place cannot combine with --to %s on %s\n", o.to_name, p)
 				return false
 			}

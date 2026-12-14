@@ -221,7 +221,9 @@ Fmt_File_Slot :: struct {
 	open_err: bool,
 	io_fatal: bool,
 	io_err:   io.Error,
-	changed:  bool,
+	changed:     bool,
+	local_docs:  int,
+	is_yaml_out: bool,
 }
 
 @(private = "file")
@@ -278,13 +280,15 @@ fmt_files_parallel :: proc(
 		slot_osink: Out_Stream
 		out_stream_init(&slot_osink, bytes.buffer_to_stream(&s.bufs.out_buf), false, false)
 		slot_ci := &s.bufs.ci if j.use_ci else nil
-		local_docs := 0
+		s.local_docs = 0
+		s.is_yaml_out = false
 		s.code, s.open_err, s.io_fatal = fmt_one_file(
 			&s.file_o, s.sc, s.path, j.stdin_override,
 			&slot_osink, strings.to_writer(&s.bufs.err_sb),
-			nil, false, &local_docs, j.lalloc,
+			nil, false, &s.local_docs, j.lalloc,
 			skip_release = false, changed = &s.changed, ci_rep = slot_ci,
 			diff_alloc = j.lalloc, validate_schema = j.cli_schema,
+			out_is_yaml = &s.is_yaml_out,
 		)
 		if !out_stream_flush(&slot_osink) {
 			s.io_fatal = true
@@ -304,6 +308,8 @@ fmt_files_parallel :: proc(
 	defer strings.builder_destroy(&usage_sb)
 	usage_w := strings.to_writer(&usage_sb)
 
+	shared_stdout := !o.check && !o.in_place && !o.diff_preview
+	par_docs_written := 0
 	for base := 0; base < len(paths); base += wave_cap {
 		if ci_ptr != nil && ci_ptr.oom { break }
 		wave_n := min(len(paths) - base, wave_cap)
@@ -366,9 +372,15 @@ fmt_files_parallel :: proc(
 
 		for k in 0 ..< run_n {
 			s := &slots[k]
+			if shared_stdout && s.is_yaml_out && par_docs_written > 0 && bytes.buffer_length(&s.bufs.out_buf) > 0 && !yaml_has_doc_start(bytes.buffer_to_bytes(&s.bufs.out_buf)) {
+				if !out_stream_write(osink, transmute([]u8)string("---\n")) {
+					return report_stdout_error(stderr_w, osink.io_err), has_open_err, worst, changed_count, true, true
+				}
+			}
 			if !par_file_buffers_flush_io(&s.bufs, osink, stderr_w) {
 				return report_stdout_error(stderr_w, osink.io_err), has_open_err, worst, changed_count, true, true
 			}
+			par_docs_written += s.local_docs
 			if s.io_fatal {
 				return report_stdout_error(stderr_w, s.io_err if s.io_err != .None else osink.io_err), has_open_err, worst, changed_count, true, true
 			}

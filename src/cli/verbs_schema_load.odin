@@ -599,10 +599,10 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 			}
 			data, rok = cp, true
 		} else {
-			data, rok = read_path_or_stdin(path, true, stderr_w, alloc)
-		}
+		data, rok = read_path_or_stdin(path, true, stderr_w, alloc, max_memory = o.budget.memory)
+	}
 	} else {
-		data, rok = read_path_or_stdin(path, false, stderr_w, alloc)
+		data, rok = read_path_or_stdin(path, false, stderr_w, alloc, max_memory = o.budget.memory)
 	}
 	if !rok { return nil, {}, false }
 	if stdin_capture != nil && stdin_capture^ == nil && path == "-" {
@@ -620,7 +620,8 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 	dir := o.schema_ref if o.schema_ref != "" else filepath.dir(path)
 	if dir == "" { dir = "." }
 	is_diff_two_schema := o.command == .Diff && o.old_schema != "" && o.new_schema != ""
-	schema_from := ((o.command == .Schema && o.schema_verb != .Check) || is_diff_two_schema) && o.has_from
+	is_schema_diff_single := o.command == .Schema && o.schema_verb == .Diff && (o.old_schema != "" || o.new_schema != "") && !(o.old_schema != "" && o.new_schema != "") && len(o.files) == 1
+	schema_from := ((o.command == .Schema && o.schema_verb != .Check && !is_schema_diff_single) || is_diff_two_schema) && o.has_from
 	sp := o.from_spec if schema_from else engine.spec_of_id(.Json)
 	if !schema_from {
 		if dsp, _, ok := detect_path_format(path); ok { sp = dsp }

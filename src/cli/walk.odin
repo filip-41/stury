@@ -78,6 +78,7 @@ Walker :: struct {
 	from_framing:  engine.Framing,
 	seq:           bool,
 	in_place:      bool,
+	compress:      Compress_Mode,
 	use_ignore:    bool,
 	ignore_case:   bool,
 	in_work_tree:  bool,
@@ -216,7 +217,7 @@ resolve_input_files :: proc(
 
 	is_check := o.command == .Check || (o.command == .Schema && o.schema_verb == .Check)
 	// `--no-ignore` disables gitignore/ignore files only; `[files].exclude` from `stury.toml` stays active.
-	wr^ = walk_paths(named[:], o.globs[:], o.has_from, o.from_spec, o.from_framing, !o.no_ignore, alloc, o.seq, o.in_place, o.project_config, true, is_check)
+	wr^ = walk_paths(named[:], o.globs[:], o.has_from, o.from_spec, o.from_framing, !o.no_ignore, alloc, o.seq, o.in_place, o.project_config, true, is_check, o.compress)
 	if has_list {
 		wr.walked = true
 	}
@@ -239,6 +240,7 @@ walk_paths :: proc(
 	cfg: ^Project_Config = nil,
 	use_cfg_excl := true,
 	collect_filters := false,
+	compress := Compress_Mode.None,
 ) -> (wr: Walk_Result) {
 	wr = {
 		files        = make([dynamic]string, 0, len(named), alloc),
@@ -255,6 +257,7 @@ walk_paths :: proc(
 		from_framing  = from_framing,
 		seq           = seq,
 		in_place      = in_place,
+		compress      = compress,
 		use_ignore    = use_ignore,
 		ignore_case   = DEFAULT_IGNORE_CASE,
 		cfg           = cfg if has_cfg else nil,

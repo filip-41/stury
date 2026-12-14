@@ -299,11 +299,16 @@ read_open_file_heap :: proc(f: ^os.File, path: string, size_hint: int, stderr_w:
 	return buf[:], true
 }
 
-read_path_or_stdin :: proc(path: string, allow_stdin: bool, stderr_w: io.Writer, alloc: runtime.Allocator) -> ([]u8, bool) {
+read_path_or_stdin :: proc(path: string, allow_stdin: bool, stderr_w: io.Writer, alloc: runtime.Allocator, max_memory: u64 = 0) -> ([]u8, bool) {
 	f, close_f, size_hint, _, ok := open_readable_file(path, allow_stdin, stderr_w, alloc)
 	if !ok { return nil, false }
 	defer if close_f { os.close(f) }
-	return read_open_file_heap(f, path, size_hint, stderr_w, alloc)
+	exceeded := false
+	data, rok := read_open_file_heap(f, path, size_hint, stderr_w, alloc, max_bytes = max_memory, budget_exceeded = &exceeded)
+	if !rok && exceeded && stderr_w.procedure != nil {
+		fmt.wprintf(stderr_w, "stury: budget exceeded (%s): input exceeds memory limit (--max-memory)\n", "<stdin>" if path == "-" else path)
+	}
+	return data, rok
 }
 
 @(private)
