@@ -246,8 +246,8 @@ write_preorder_plain :: proc(out: ^write.Out, doc: ^tape.Document, root: tape.No
 		#partial switch n.kind {
 		case .Array, .Object:
 			if intrinsics.expect(n.role == .Key, false) {
-				j += tape.Node_Index(n.n) - 1
-				continue
+				out.cursor = int(intrinsics.ptr_sub(p, buf))
+				return dropped, write.Refused{j, .No_Spelling}
 			}
 			if intrinsics.expect(n.spelling & tape.CONTAINER_PARTIAL != 0, false) {
 				out.cursor = int(intrinsics.ptr_sub(p, buf))
@@ -263,6 +263,12 @@ write_preorder_plain :: proc(out: ^write.Out, doc: ^tape.Document, root: tape.No
 			}
 			p = p[cbor_put_head(p, 5 if n.kind == .Object else 4, u64(count)):]
 		case .String, .Plain, .Bytes, .Number, .Null, .False, .True:
+			when !IS_CBOR {
+				if n.role == .Key && !valid_cbor_key(doc, j, false) {
+					out.cursor = int(intrinsics.ptr_sub(p, buf))
+					return dropped, write.Refused{j, .No_Spelling}
+				}
+			}
 			err: write.Error
 			buf, p, limit, err = write_plain_scalar(out, doc, src, src_len, j, n, buf, p, limit, &scratch, STRICT, IS_CBOR)
 			if intrinsics.expect(err != nil, false) {

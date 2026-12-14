@@ -717,3 +717,76 @@ token_writer_put_roundtrip :: proc(t: ^testing.T) {
 	expect_nil(t, aerr)
 	testing.expect(t, testkit.values_agree(t, &doc, yaml.ROOT, &again, yaml.ROOT, {}, "yaml.put roundtrip"))
 }
+
+// Non-string YAML keys (`null`, `true`, `false`, numbers) stay unquoted under `sort_keys`, key-tag drops, and CBOR->YAML.
+@(test)
+sort_keys_preserves_non_string_keys :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	for src in ([?]string{
+		":\n",
+		"1: int_one\n\"1\": str_one\ntrue: bool_t\n\"true\": str_t\nfalse: bool_f\nnull: null_v\n\"null\": str_n\n",
+		"!!int \"42\": a\n!!bool true: b\n!!null \"\": c\n",
+	}) {
+		doc, derr := yaml.build(transmute([]u8)src)
+		defer yaml.destroy(&doc)
+		expect_nil(t, derr)
+		for opts in ([?]yaml.Write_Options{{indent = 2, sort_keys = true}, {sort_keys = true}}) {
+			out, _, werr := yaml.write(&doc, .Yaml_1_2, opts)
+			defer delete(out)
+			testing.expect_value(t, werr, nil)
+			again, aerr := yaml.build(out)
+			defer yaml.destroy(&again)
+			testing.expectf(t, aerr == nil, "reparse %q -> %q failed: %v", src, string(out), aerr)
+			if aerr == nil {
+				// Re-writing sorted from the reparsed doc must agree identically with the sorted doc (preserving key kinds).
+				out2, _, werr2 := yaml.write(&again, .Yaml_1_2, opts)
+				defer delete(out2)
+				testing.expect_value(t, werr2, nil)
+				testing.expectf(t, string(out) == string(out2), "non-idempotent sort_keys write: %q vs %q", string(out), string(out2))
+				n1, _, _ := yaml.length({&doc, nil}, yaml.ROOT, context.allocator)
+				n2, _, _ := yaml.length({&again, nil}, yaml.ROOT, context.allocator)
+				testing.expectf(t, n1 == n2, "key count changed on %q -> %q: %d vs %d", src, string(out), n1, n2)
+				// Every non-string key in `doc` must remain non-string (never quoted into `.String`) in `again`.
+				for k := yaml.Node_Index(1); k < yaml.Node_Index(len(again.nodes)); {
+					kn := again.nodes[k]
+					vn := again.nodes[k + 1]
+					vbuf: [32]u8
+					vtxt, _ := yaml.node_text(&again, k + 1, vbuf[:])
+					switch vtxt {
+					case "int_one", "a": testing.expectf(t, kn.kind == .Number, "expected .Number key for %q in %q, got %v", vtxt, string(out), kn.kind)
+					case "bool_t", "b":  testing.expectf(t, kn.kind == .True, "expected .True key for %q in %q, got %v", vtxt, string(out), kn.kind)
+					case "bool_f":       testing.expectf(t, kn.kind == .False, "expected .False key for %q in %q, got %v", vtxt, string(out), kn.kind)
+					case "null_v", "c":  testing.expectf(t, kn.kind == .Null, "expected .Null key for %q in %q, got %v", vtxt, string(out), kn.kind)
+					case "str_one", "str_t", "str_n":
+						testing.expectf(t, kn.kind == .String, "expected .String key for %q in %q, got %v", vtxt, string(out), kn.kind)
+					}
+					if src == ":\n" {
+						testing.expectf(t, kn.kind == .Null, "expected .Null key for ':' in %q, got %v", string(out), kn.kind)
+					}
+					k = (k + 1) + (yaml.Node_Index(vn.n) if vn.kind > .Plain else 1)
+				}
+			}
+		}
+	}
+
+	// CBOR and MsgPack integer keys {1: "a", -2: "b"} -> YAML keep non-string key kinds.
+	cbytes := []u8{0xa2, 0x01, 0x61, 'a', 0x21, 0x61, 'b'}
+	cdoc, cerr := cbor.build(cbytes)
+	defer cbor.destroy(&cdoc)
+	testing.expect_value(t, cerr, nil)
+	yout, _, ywerr := yaml.write(&cdoc, .Yaml_1_2, {indent = 2, sort_keys = true})
+	defer delete(yout)
+	testing.expect_value(t, ywerr, nil)
+	testing.expectf(t, string(yout) == "-2: b\n1: a\n", "cbor->yaml non-string keys: %q", string(yout))
+
+	mbytes := []u8{0x82, 0x01, 0xa1, 'a', 0xfe, 0xa1, 'b'}
+	mdoc, merr := msgpack.build(mbytes)
+	defer msgpack.destroy(&mdoc)
+	testing.expect_value(t, merr, nil)
+	myout, _, mywerr := yaml.write(&mdoc, .Yaml_1_2, {indent = 2, sort_keys = true})
+	defer delete(myout)
+	testing.expect_value(t, mywerr, nil)
+	testing.expectf(t, string(myout) == "-2: b\n1: a\n", "msgpack->yaml non-string keys: %q", string(myout))
+}

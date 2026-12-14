@@ -228,7 +228,8 @@ fuzz_format :: proc(
 	}
 
 	verr := validate_fn(src, spec, opts, alloc)
-	if fc.is_bad_option(verr) {
+	// Non-tabular `validate` intentionally refuses `dups == .Refuse` (allocation-free validate cannot track dup keys).
+	if fc.is_bad_option(verr) && opts.dups != .Refuse {
 		fc.fuzz_abort("%s: validate returned Bad_Option: %v", label, verr)
 	}
 
@@ -272,7 +273,11 @@ fuzz_format :: proc(
 		}
 
 		if !cf.allow_html_recovery || verr == nil {
-			if rv := validate_fn(out, spec, reopts, alloc); fc.is_syntax_err(rv) {
+			reval_vopts := reopts
+			if reval_vopts.dups == .Refuse {
+				reval_vopts.dups = .Default
+			}
+			if rv := validate_fn(out, spec, reval_vopts, alloc); fc.is_syntax_err(rv) {
 				fc.fuzz_abort("%s: written output failed re-validation: %v", label, rv)
 			}
 		}

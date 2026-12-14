@@ -141,7 +141,7 @@ write_steps :: proc(out: ^write.Out, w: ^write.Tree, strict, ordered, is_cbor: b
 			}
 		}
 		if s.key != tape.NO_NODE {
-			if ordered && w.nodes[s.key].kind != .String && w.nodes[s.key].kind != .Plain {
+			if (!is_cbor && !valid_cbor_key(w.doc, s.key, ordered)) || (ordered && w.nodes[s.key].kind != .String && w.nodes[s.key].kind != .Plain) {
 				w.err = write.Refused{s.key, .No_Spelling}
 				return
 			}
@@ -170,6 +170,54 @@ write_steps :: proc(out: ^write.Out, w: ^write.Tree, strict, ordered, is_cbor: b
 			return
 		}
 	}
+}
+
+// Reports whether `at` can be spelled as a valid CBOR map key (64-bit integer, byte string, or text string; text only when `ordered`).
+@(private)
+valid_cbor_key :: #force_inline proc "contextless" (doc: ^tape.Document, at: tape.Node_Index, ordered: bool) -> bool #no_bounds_check {
+	n := doc.nodes[at]
+	if n.kind == .String || n.kind == .Plain {
+		return true
+	}
+	if ordered {
+		return false
+	}
+	if n.kind == .Bytes {
+		return true
+	}
+	if n.kind == .Number {
+		nv, ok := tape.node_number(doc, at)
+		return ok && (nv.kind == .Int || nv.kind == .Uint)
+	}
+	return false
+}
+
+// Reports whether non-CBOR `.Tag_Number` `tag` fits the CBOR encoding of `at` without violating `tags.odin` or folding non-CBOR data.
+@(private = "file")
+foreign_tag_fits :: proc(w: ^write.Tree, at: tape.Node_Index, tag: u64, innermost: bool, text: ^string, have_text: ^bool) -> bool {
+	k := w.nodes[at].kind
+	switch tag {
+	case 0:
+		if !innermost || (k != .String && k != .Plain) {
+			return false
+		}
+		if !have_text^ {
+			have_text^ = true
+			text^, _ = write.text_of(w, at)
+		}
+		return spell.is_date_time(text^)
+	case 1:
+		if !innermost || k != .Number {
+			return false
+		}
+		nv, ok := tape.node_number(w.doc, at)
+		return ok && nv.kind != .Wide
+	case 2, 3, 4, 5:
+		return false
+	case 24:
+		return innermost && k == .Bytes
+	}
+	return true
 }
 
 // Writes the tags of node `s`: spelled dates (`.Dates`), `.Tag_Number` facts (via `tape.fact_number`), and text `.Tag`
@@ -242,12 +290,36 @@ put_node_tags :: proc(out: ^write.Out, w: ^write.Tree, s: write.Step, strict, is
 						lost^ += {.Tag_Number}
 					}
 				} else {
+					if !is_cbor {
+						innermost := !date_emitted
+						for j := i + 1; innermost && j < len(s.facts); j += 1 {
+							if s.facts[j].kind == .Tag_Number || s.facts[j].kind == .Tag {
+								innermost = false
+							}
+						}
+						if !foreign_tag_fits(w, s.node, num.bits, innermost, &text, &have_text) {
+							lost^ += {.Tag_Number}
+							continue
+						}
+					}
 					put_head(out, 6, num.bits)
 					if folded_node {
 						folded_tag_emitted = true
 					}
 				}
 			case .Uint:
+				if !is_cbor {
+					innermost := !date_emitted
+					for j := i + 1; innermost && j < len(s.facts); j += 1 {
+						if s.facts[j].kind == .Tag_Number || s.facts[j].kind == .Tag {
+							innermost = false
+						}
+					}
+					if !foreign_tag_fits(w, s.node, num.bits, innermost, &text, &have_text) {
+						lost^ += {.Tag_Number}
+						continue
+					}
+				}
 				put_head(out, 6, num.bits)
 				if folded_node {
 					folded_tag_emitted = true

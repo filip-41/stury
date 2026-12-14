@@ -73,7 +73,7 @@ run_msgpack :: proc(cur: ^fc.Cursor, alloc: runtime.Allocator) {
 	if chk.fuzz_format(src, spec, msgpack.validate, msgpack.build, msgpack.write, opts, write.Options{}, cf, "msgpack", alloc, &doc) {
 		defer tape.destroy(&doc)
 		if (flags & 0x20) != 0 {
-			chk.check_cross_facts(&doc, cbor.Spec.Cbor, cbor.write, cbor.validate, cbor.as(.Cbor).facts, "msgpack->cbor", alloc)
+			chk.check_cross_facts(&doc, cbor.Spec.Cbor, cbor.write, cbor.validate, cbor.as(.Cbor).facts + {.Tag}, "msgpack->cbor", alloc)
 		}
 	}
 }

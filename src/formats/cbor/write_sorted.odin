@@ -157,12 +157,21 @@ write_sorted_plain :: proc(out: ^write.Out, doc: ^tape.Document, root: tape.Node
 					return dropped, out.err
 				}
 				kn := nodes[pr.key]
+				when !IS_CBOR {
+					if !valid_cbor_key(doc, pr.key, ORDERED) {
+						out.cursor = int(intrinsics.ptr_sub(p, buf))
+						return dropped, write.Refused{pr.key, .No_Spelling}
+					}
+				}
 				if kn.kind < .Array {
 					err: write.Error
 					buf, p, limit, err = write_plain_scalar(out, doc, src, src_len, pr.key, kn, buf, p, limit, &scratch, STRICT, IS_CBOR)
 					if intrinsics.expect(err != nil, false) {
 						return dropped, err
 					}
+				} else {
+					out.cursor = int(intrinsics.ptr_sub(p, buf))
+					return dropped, write.Refused{pr.key, .No_Spelling}
 				}
 				cur_node = pr.val
 				have_node = true

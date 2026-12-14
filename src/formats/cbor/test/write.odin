@@ -283,20 +283,51 @@ toml_date_times_are_tagged_in_cbor :: proc(t: ^testing.T) {
 	defer cbor.destroy(&back)
 	testing.expect(t, berr == nil)
 
-	// Non-CBOR `.Tag_Number` facts: non-negative writes CBOR tag, negative drops `.Tag_Number`.
+	// Non-CBOR `.Tag_Number` facts: compatible non-negative tag writes CBOR tag; negative or content-incompatible tag (0..5, 24) drops `.Tag_Number`.
 	fsrc := transmute([]u8)string("1")
 	fnodes := [?]tape.Node{{lo = 0, n = 1, kind = .Number, role = .Value}}
-	pos_facts := [?]tape.Fact{{node = 0, kind = .Tag_Number, value_at = 24}}
+	pos_facts := [?]tape.Fact{{node = 0, kind = .Tag_Number, value_at = 42}}
+	bad_facts := [?]tape.Fact{{node = 0, kind = .Tag_Number, value_at = 24}}
 	neg_facts := [?]tape.Fact{{node = 0, kind = .Tag_Number, value_at = transmute(u32)i32(-1), marks = {.Negative}}}
 	pos_doc := tape.Document{src = fsrc, nodes = fnodes[:], facts = pos_facts[:], present = {.Tag_Number}, format = json.as(.Json)}
 	pos_out, pos_drop, pos_err := cbor.write(&pos_doc)
 	defer delete(pos_out)
-	testing.expectf(t, pos_err == nil && pos_drop == {} && string(pos_out) == "\xD8\x18\x01", "pos tag_number: %v %v % x", pos_err, pos_drop, pos_out)
+	testing.expectf(t, pos_err == nil && pos_drop == {} && string(pos_out) == "\xD8\x2A\x01" && cbor.validate(pos_out) == nil, "pos tag_number: %v %v % x", pos_err, pos_drop, pos_out)
+
+	bad_doc := tape.Document{src = fsrc, nodes = fnodes[:], facts = bad_facts[:], present = {.Tag_Number}, format = json.as(.Json)}
+	bad_out, bad_drop, bad_err := cbor.write(&bad_doc)
+	defer delete(bad_out)
+	testing.expectf(t, bad_err == nil && .Tag_Number in bad_drop && string(bad_out) == "\x01" && cbor.validate(bad_out) == nil, "incompatible tag 24 on number: %v %v % x", bad_err, bad_drop, bad_out)
 
 	neg_doc := tape.Document{src = fsrc, nodes = fnodes[:], facts = neg_facts[:], present = {.Tag_Number}, format = json.as(.Json)}
 	neg_out, neg_drop, neg_err := cbor.write(&neg_doc)
 	defer delete(neg_out)
 	testing.expectf(t, neg_err == nil && .Tag_Number in neg_drop && string(neg_out) == "\x01", "neg tag_number: %v %v % x", neg_err, neg_drop, neg_out)
+
+	// MsgPack `ext 0` (`d4 00 05`) -> CBOR must drop tag 0 (requires RFC 3339 string, not bytes) and emit valid CBOR.
+	mp_ext0 := []u8{0xd4, 0x00, 0x05}
+	mp_doc, mp_err := msgpack.build(mp_ext0)
+	defer msgpack.destroy(&mp_doc)
+	testing.expect_value(t, mp_err, nil)
+	mp_cbor, mp_drop, mp_werr := cbor.write(&mp_doc)
+	defer delete(mp_cbor)
+	testing.expectf(t, mp_werr == nil && .Tag_Number in mp_drop && cbor.validate(mp_cbor) == nil, "msgpack ext0->cbor: err=%v drop=%v val=%v out=% x", mp_werr, mp_drop, cbor.validate(mp_cbor), mp_cbor)
+
+	// Foreign map with bool or float key refuses `.No_Spelling` instead of emitting invalid CBOR (`bad_key`).
+	fk_src := transmute([]u8)string("1.5")
+	for kn in ([?]tape.Node{{kind = .True, role = .Key}, {lo = 0, n = 3, kind = .Number, role = .Key}}) {
+		fk_nodes := [?]tape.Node{
+			{kind = .Object, role = .Value, n = 3, spelling = 1},
+			kn,
+			{lo = 0, n = 1, kind = .Number, role = .Value},
+		}
+		fk_doc := tape.Document{src = fk_src, nodes = fk_nodes[:], format = json.as(.Json)}
+		for opts in ([?]cbor.Write_Options{{}, {sort_keys = true}}) {
+			_, _, bk_err := cbor.write(&fk_doc, .Cbor, opts)
+			ref, is_ref := bk_err.(cbor.Refused)
+			testing.expectf(t, is_ref && ref.why == .No_Spelling, "foreign key %v->cbor (%v): got %v", kn.kind, opts, bk_err)
+		}
+	}
 }
 
 @(test)

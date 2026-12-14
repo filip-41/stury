@@ -60,12 +60,6 @@ put_key :: proc(l: ^Layout, key, val: tape.Node_Index, flow: bool) -> (explicit,
 	if n.kind > .Plain || (l.dialect == .Failsafe && n.kind != .String && n.kind != .Plain) {
 		return false, refuse(l, key, .No_Spelling)
 	}
-	if l.dialect == .Json && n.kind == .Number {
-		if nv, is_num := tape.node_number(l.w.doc, key); is_num && nv.kind == .Float {
-			f := transmute(f64)nv.bits
-			if math.is_nan(f) || math.is_inf(f) { return false, refuse(l, key, .No_Spelling) }
-		}
-	}
 	if n.kind == .Bytes {
 		tag_str := "!!binary"
 		if l.commented && l.own {
@@ -92,6 +86,32 @@ put_key :: proc(l: ^Layout, key, val: tape.Node_Index, flow: bool) -> (explicit,
 			if f.kind != .Style { l.skipped += {f.kind} }
 		}
 	}
+	// Non-string keys (`.Null`, `.False`, `.True`, `.Number`) stay plain so YAML does not re-read them as `.String`.
+	if n.kind < .Bytes {
+		text: string
+		#partial switch n.kind {
+		case .Null:  text = "null"
+		case .False: text = "false"
+		case .True:  text = "true"
+		case .Number:
+			if nv, is_num := tape.node_number(l.w.doc, key); is_num && nv.kind == .Float {
+				f := transmute(f64)nv.bits
+				if math.is_nan(f) || math.is_inf(f) {
+					if l.dialect == .Json { return false, refuse(l, key, .No_Spelling) }
+					text = ".nan" if math.is_nan(f) else ("-.inf" if f < 0 else ".inf")
+				}
+			}
+			if len(text) == 0 {
+				tok: bool
+				text, tok = write.text_of(&l.w, key)
+				if !tok { return false, false }
+			}
+		}
+		explicit = len(text) > KEY_MAX
+		if explicit { put_str(l.out, "? ") }
+		put_str(l.out, text)
+		return explicit, true
+	}
 	if !l.sort && !has_tag && n.n <= KEY_MAX {
 		if span, fast := plain_direct_body(l, key, flow); fast { write.put(l.out, span); return false, true }
 		if body, whole := single_quoted_body(l, key); whole && len(body) + 2 <= KEY_MAX { put_single_quoted_fast(l.out, body); return false, true }
@@ -110,8 +130,6 @@ put_key :: proc(l: ^Layout, key, val: tape.Node_Index, flow: bool) -> (explicit,
 		} else if !l.opts.sort_keys {
 			if has_tag {
 				if n.kind == .String && text_style_of(n.spelling) != .Plain { keeps = text_style_of(n.spelling) }
-			} else if n.kind == .Number {
-				keeps = text_style_of(n.spelling) if number_is_quoted(Number_Spelling(n.spelling & tape.NUMBER_KIND)) else .Plain
 			} else {
 				keeps = text_style_of(n.spelling)
 			}
