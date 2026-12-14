@@ -116,13 +116,21 @@ validate_write_fields :: proc(fields: []Field, depth: int, allow_nested := true)
 			if len(f.children) != 0 || f.precision < .Half || f.precision > .Double { return .Bad }
 		case .Fixed_Size_Bin:
 			if len(f.children) != 0 || f.bit_width < 0 { return .Bad }
+		case .Date:
+			if len(f.children) != 0 || (f.date_unit != .Day && f.date_unit != .Millisecond) { return .Bad }
+		case .Time:
+			if len(f.children) != 0 || f.time_unit < .Second || f.time_unit > .Nanosecond { return .Bad }
+			want_w := i32(32) if (f.time_unit == .Second || f.time_unit == .Millisecond) else i32(64)
+			if f.bit_width != want_w { return .Bad }
+		case .Timestamp:
+			if len(f.children) != 0 || f.time_unit < .Second || f.time_unit > .Nanosecond { return .Bad }
 		case .List:
 			if !allow_nested { return .Excluded }
 			if len(f.children) != 1 || validate_write_fields(f.children, depth + 1, true) != .Ok { return .Bad }
 		case .Struct:
 			if !allow_nested { return .Excluded }
 			if validate_write_fields(f.children, depth + 1, true) != .Ok { return .Bad }
-		case .Date, .Time, .Timestamp, .Decimal, .Interval, .Duration, .Union, .Map, .Fixed_Size_List, .Large_List:
+		case .Decimal, .Interval, .Duration, .Union, .Map, .Fixed_Size_List, .Large_List:
 			return .Excluded if !allow_nested else .Bad
 		case:
 			return .Bad

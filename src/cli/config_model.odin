@@ -26,6 +26,16 @@ compile_config_model :: proc(alloc: runtime.Allocator) -> (m: model.Model(Config
 		{"Draft_2019_09", "2019-09"},
 		{"Draft_2020_12", "2020-12"},
 	}}) != nil { return {}, false }
+	if model.register_enum(&reg, {type = Config_Encoding, renames = {
+		{"Utf_8", "utf-8"},
+		{"Utf_16", "utf-16"},
+		{"Utf_16_Le", "utf-16le"},
+		{"Utf_16_Be", "utf-16be"},
+		{"Utf_32", "utf-32"},
+		{"Utf_32_Le", "utf-32le"},
+		{"Utf_32_Be", "utf-32be"},
+		{"Windows_1252", "windows-1252"},
+	}}) != nil { return {}, false }
 
 	if model.register_extra(&reg, Config_File, .Forbid) != nil { return {}, false }
 	if model.register_extra(&reg, Config_Defaults, .Forbid) != nil { return {}, false }

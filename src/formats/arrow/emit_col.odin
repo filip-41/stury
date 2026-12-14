@@ -10,6 +10,32 @@ import "stury:lib/core/tape"
 @(private)
 FLAT_CHUNK_ROWS :: 1024
 
+@(private, require_results)
+arrow_field_date_kind :: proc "contextless" (fld: ^Field) -> tape.Date_Kind {
+	#partial switch fld.kind {
+	case .Date:
+		return .Local_Date
+	case .Time:
+		return .Local_Time
+	case .Timestamp:
+		return .Datetime if len(fld.timezone) > 0 else .Local_Datetime
+	}
+	return .None
+}
+
+@(private, require_results)
+schema_fields_have_dates :: proc "contextless" (fields: []Field) -> bool {
+	for &f in fields {
+		if arrow_field_date_kind(&f) != .None {
+			return true
+		}
+		if len(f.children) > 0 && schema_fields_have_dates(f.children) {
+			return true
+		}
+	}
+	return false
+}
+
 @(private = "file", require_results)
 fill_flat_column_fallback :: proc "contextless" (
 	backing: []u8,
@@ -200,7 +226,8 @@ fill_flat_column :: proc "contextless" (
 		text_base := fspan.lo + offs_bytes
 		text_max := fspan.n - offs_bytes
 		kind := tape.Kind.Number if fld.kind == .Decimal else tape.Kind.String
-		sp := (NUM_TEXT | tape.BINARY_NUM_TEXT) if fld.kind == .Decimal else u16(0)
+		dk := arrow_field_date_kind(fld)
+		sp := (NUM_TEXT | tape.BINARY_NUM_TEXT) if fld.kind == .Decimal else (tape.date_bits(dk) if dk != .None else u16(0))
 		op := ([^]u32le)(raw_data(backing)[fspan.lo:])
 		prev := u32(intrinsics.unaligned_load(&op[r_lo]))
 		p := dst

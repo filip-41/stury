@@ -46,6 +46,9 @@ explain_print_file_policy :: proc(stderr_w: io.Writer, path: string, fp: ^File_P
 		ds := DUPS_CHOICES[int(fp.dups)] if int(fp.dups) < len(DUPS_CHOICES) else "default"
 		fmt.wprintf(stderr_w, ", dups=%s", ds)
 	}
+	if fp.encoding != .Auto {
+		fmt.wprintf(stderr_w, ", encoding=%s", engine.encoding_name(fp.encoding))
+	}
 	if for_fmt {
 		if fp.compact {
 			fmt.wprint(stderr_w, ", compact=true")
@@ -362,6 +365,8 @@ emit_cfg_defaults :: proc(em: ^Cfg_Emitter, d: ^Compiled_Defaults) {
 	if d.has_no_header { cfg_emit_bool(em, "no_header", d.no_header) }
 	if d.has_ragged { cfg_emit_bool(em, "ragged", d.ragged) }
 	if d.has_lazy_quotes { cfg_emit_bool(em, "lazy_quotes", d.lazy_quotes) }
+	if d.has_encoding { cfg_emit_str(em, "encoding", engine.encoding_name(d.encoding)) }
+	if d.has_encoding_lossy { cfg_emit_bool(em, "encoding_lossy", d.encoding_lossy) }
 	if d.has_color { cfg_emit_str(em, "color", COLOR_CHOICES[int(d.color)]) }
 	if em.mode == .Json && len(d.lib_dirs) > 0 { cfg_emit_str_list(em, "lib_dirs", d.lib_dirs) }
 	if d.has_threads { cfg_emit_u64(em, "threads", u64(d.threads)) }
@@ -429,6 +434,8 @@ emit_cfg_rule :: proc(em: ^Cfg_Emitter, r: ^Compiled_Rule) {
 	if r.has_no_header { cfg_emit_bool(em, "no_header", r.no_header) }
 	if r.has_ragged { cfg_emit_bool(em, "ragged", r.ragged) }
 	if r.has_lazy_quotes { cfg_emit_bool(em, "lazy_quotes", r.lazy_quotes) }
+	if r.has_encoding { cfg_emit_str(em, "encoding", engine.encoding_name(r.encoding)) }
+	if r.has_encoding_lossy { cfg_emit_bool(em, "encoding_lossy", r.encoding_lossy) }
 	if len(r.redact) > 0 { cfg_emit_str_list(em, "redact", r.redact) }
 	if r.has_skip_bad { cfg_emit_bool(em, "skip_bad", r.skip_bad) }
 	if r.has_indent { cfg_emit_u64(em, "indent", u64(r.indent)) }

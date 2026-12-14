@@ -398,6 +398,50 @@ col_append_node :: proc(
 		if st == .Out_Of_Memory { return runtime.Allocator_Error.Out_Of_Memory }
 		if st != .Ok || len(s) != w { return ops_write.Refused{at, .No_Spelling} }
 		push_bytes(&cb.values, raw_data(s), len(s)) or_return
+	case .Date:
+		if t.kind != .String && t.kind != .Plain {
+			return ops_write.Refused{at, .No_Spelling}
+		}
+		s, st := tape.decode_text_into(doc, at, text_scratch)
+		if st == .Out_Of_Memory { return runtime.Allocator_Error.Out_Of_Memory }
+		if st != .Ok { return ops_write.Refused{at, .No_Spelling} }
+		days, dok := spell.parse_date_days(s)
+		if !dok { return ops_write.Refused{at, .No_Spelling} }
+		if cb.field.date_unit == .Day {
+			if days < i64(min(i32)) || days > i64(max(i32)) { return ops_write.Refused{at, .No_Spelling} }
+			push_i32_le(&cb.values, i32(days)) or_return
+		} else {
+			ms128 := i128(days) * 86_400_000
+			if ms128 < i128(min(i64)) || ms128 > i128(max(i64)) { return ops_write.Refused{at, .No_Spelling} }
+			push_i64_le(&cb.values, i64(ms128)) or_return
+		}
+	case .Time:
+		if t.kind != .String && t.kind != .Plain {
+			return ops_write.Refused{at, .No_Spelling}
+		}
+		s, st := tape.decode_text_into(doc, at, text_scratch)
+		if st == .Out_Of_Memory { return runtime.Allocator_Error.Out_Of_Memory }
+		if st != .Ok { return ops_write.Refused{at, .No_Spelling} }
+		fdig := int(cb.field.time_unit) * 3
+		tv, _, tok := spell.parse_time_of_day(s, fdig)
+		if !tok { return ops_write.Refused{at, .No_Spelling} }
+		if cb.field.bit_width == 32 {
+			if tv < i64(min(i32)) || tv > i64(max(i32)) { return ops_write.Refused{at, .No_Spelling} }
+			push_i32_le(&cb.values, i32(tv)) or_return
+		} else {
+			push_i64_le(&cb.values, tv) or_return
+		}
+	case .Timestamp:
+		if t.kind != .String && t.kind != .Plain {
+			return ops_write.Refused{at, .No_Spelling}
+		}
+		s, st := tape.decode_text_into(doc, at, text_scratch)
+		if st == .Out_Of_Memory { return runtime.Allocator_Error.Out_Of_Memory }
+		if st != .Ok { return ops_write.Refused{at, .No_Spelling} }
+		fdig := int(cb.field.time_unit) * 3
+		ts, _, tok := spell.parse_timestamp(s, fdig)
+		if !tok { return ops_write.Refused{at, .No_Spelling} }
+		push_i64_le(&cb.values, ts) or_return
 	case .Utf8, .Binary:
 		if cb.field.kind == .Utf8 {
 			if t.kind != .String && t.kind != .Plain {

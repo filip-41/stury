@@ -342,8 +342,8 @@ check_prepare_file_schema :: proc(
 	if fpc.applied {
 		if e, eok := engine.entry_of_spec(fpc.fp.spec); eok {
 			if !check_xml_arrays_schema_binding(file_o, fpc.fp.spec, path, err_w) { return nil, false }
-			if file_o.quarantine != "" && file_o.schema_file != "" && e.tabular {
-				fmt.wprintln(err_w, "stury: --quarantine splits an input into records, and a CSV or TSV table is judged as one whole against a schema")
+			if file_o.quarantine != "" && file_o.schema_file != "" && e.tabular && !file_o.records {
+				fmt.wprintln(err_w, "stury: --quarantine splits an input into records, and a CSV or TSV table is judged as one whole against a schema (pass --records for per-row checking)")
 				return nil, false
 			}
 		}
@@ -351,9 +351,9 @@ check_prepare_file_schema :: proc(
 	} else if (base_o.quarantine != "" && base_o.schema_file != "") || (file_o.xml_arrays == .Schema && file_o.schema_file == "") {
 		sp, _ := detect_file_spec(file_o, path, alloc)
 		if !check_xml_arrays_schema_binding(file_o, sp, path, err_w) { return nil, false }
-		if base_o.quarantine != "" && base_o.schema_file != "" {
+		if base_o.quarantine != "" && base_o.schema_file != "" && !base_o.records {
 			if e, eok := engine.entry_of_spec(sp); eok && e.tabular {
-				fmt.wprintln(err_w, "stury: --quarantine splits an input into records, and a CSV or TSV table is judged as one whole against a schema")
+				fmt.wprintln(err_w, "stury: --quarantine splits an input into records, and a CSV or TSV table is judged as one whole against a schema (pass --records for per-row checking)")
 				return nil, false
 			}
 		}

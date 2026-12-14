@@ -1036,6 +1036,7 @@ run_sampled_query :: proc(
 	xml_sc_cache: ^Schema_Cache,
 	want_csv_hint: bool,
 	csv_hint_emitted: ^bool,
+	rctx: ^Run_Ctx = nil,
 ) -> int {
 	resv: Reservoir
 	if !reservoir_init(&resv, o.sample, o.seed, o.seed_set, &worker.h, alloc) {
@@ -1275,14 +1276,17 @@ run_sampled_query :: proc(
 		if had_bad && stderr_w.procedure != nil {
 			fmt.wprintf(stderr_w, "stury: %d bad record%s skipped\n", skipped_bad, "" if skipped_bad == 1 else "s")
 		}
-		flush_end := !has_open_err && !had_bad && !(qw != nil && qw.write_failed)
+		flush_end := !has_open_err && !(qw != nil && qw.write_failed)
 		if tcode := finish_query_writers(worker, osink, stderr_w, alloc, flush_render = flush_end); tcode != EXIT_OK {
 			if osink.failed || !out_stream_flush(osink) { return report_out_stream_error(osink, stderr_w) }
 			return tcode
 		}
 		if !out_stream_flush(osink) { return report_out_stream_error(osink, stderr_w) }
 		if has_open_err || (qw != nil && qw.write_failed) { return EXIT_USAGE }
-		if had_bad { return EXIT_RUNTIME }
+		if had_bad {
+			rctx_set_commit_on_skip_bad(rctx)
+			return EXIT_RUNTIME
+		}
 		return finalize_shared_status(o, sh, osink, stderr_w)
 	}
 
@@ -1348,13 +1352,17 @@ run_sampled_query :: proc(
 	if had_bad && stderr_w.procedure != nil {
 		fmt.wprintf(stderr_w, "stury: %d bad record%s skipped\n", skipped_bad, "" if skipped_bad == 1 else "s")
 	}
-	flush_end := !has_open_err && !has_exec_err && !had_bad && !(qw != nil && qw.write_failed)
+	flush_end := !has_open_err && !has_exec_err && !(qw != nil && qw.write_failed)
 	if tcode := finish_query_writers(worker, osink, stderr_w, alloc, flush_render = flush_end); tcode != EXIT_OK {
 		if osink.failed || !out_stream_flush(osink) { return report_out_stream_error(osink, stderr_w) }
 		return tcode
 	}
 	if !out_stream_flush(osink) { return report_out_stream_error(osink, stderr_w) }
 	if has_open_err || (qw != nil && qw.write_failed) { return EXIT_USAGE }
-	if has_exec_err || had_bad { return EXIT_RUNTIME }
+	if has_exec_err { return EXIT_RUNTIME }
+	if had_bad {
+		rctx_set_commit_on_skip_bad(rctx)
+		return EXIT_RUNTIME
+	}
 	return finalize_shared_status(o, sh, osink, stderr_w)
 }

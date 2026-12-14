@@ -168,22 +168,51 @@ finalize_inspect_headers :: proc(
 	meta_mem: ^u64,
 	mem_limit: u64,
 	allocator: runtime.Allocator,
+	skip_hidden_cols: []u32 = nil,
 ) -> tape.Error {
 	n_hdr := min(row_max_col, MAX_HEADER_PREVIEW)
 	if n_hdr <= 0 {
 		return nil
 	}
-	sheet_charge_mem(meta_mem, u64(n_hdr) * size_of(string), mem_limit) or_return
-	hdrs := make([]string, n_hdr, allocator) or_return
+	is_hidden_col :: proc "contextless" (cols: []u32, ci: int) -> bool {
+		if len(cols) == 0 { return false }
+		target := u32(ci)
+		lo, hi := 0, len(cols)
+		for lo < hi {
+			mid := lo + (hi - lo) / 2
+			if cols[mid] < target {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		return lo < len(cols) && cols[lo] == target
+	}
+	vis_n := 0
+	for ci in 0 ..< n_hdr {
+		if !is_hidden_col(skip_hidden_cols, ci) {
+			vis_n += 1
+		}
+	}
+	if vis_n <= 0 {
+		return nil
+	}
+	sheet_charge_mem(meta_mem, u64(vis_n) * size_of(string), mem_limit) or_return
+	hdrs := make([]string, vis_n, allocator) or_return
 	si.headers = hdrs
 	col_buf: [8]u8
+	out_i := 0
 	for ci in 0 ..< n_hdr {
+		if is_hidden_col(skip_hidden_cols, ci) {
+			continue
+		}
 		if ci < len(hdr_set) && hdr_set[ci] {
-			hdrs[ci] = hdr_vals[ci]
+			hdrs[out_i] = hdr_vals[ci]
 			hdr_vals[ci] = ""
 		} else {
-			hdrs[ci] = sheet_clone_budgeted(col_index_to_letters(ci, col_buf[:]), meta_mem, mem_limit, allocator) or_return
+			hdrs[out_i] = sheet_clone_budgeted(col_index_to_letters(ci, col_buf[:]), meta_mem, mem_limit, allocator) or_return
 		}
+		out_i += 1
 	}
 	return nil
 }
@@ -362,24 +391,51 @@ xlsx_inspect :: proc(
 	if len(refs) == 0 {
 		return nil
 	}
-	sheet_charge_mem(&meta_mem, u64(len(refs)) * size_of(Sheet_Info), mem_limit) or_return
-	sheets := make([]Sheet_Info, len(refs), allocator) or_return
+	sopts := sheet_opts_of(opts)
+	sel_indices := make([dynamic]int, allocator)
+	defer delete(sel_indices)
+	if sopts.sheet != "" {
+		names := make([]string, len(refs), allocator) or_return
+		defer delete(names, allocator)
+		for ref, i in refs { names[i] = ref.name }
+		idx, ok := select_sheet_index(names, sopts.sheet)
+		if !ok {
+			return fault_at(0, .Sheet_Not_Found)
+		}
+		if (.Skip_Hidden_Sheets in sopts.flags) && refs[idx].state != .Visible {
+			return fault_at(0, .Sheet_Not_Found)
+		}
+		append(&sel_indices, idx) or_return
+	} else {
+		for ref, i in refs {
+			if (.Skip_Hidden_Sheets in sopts.flags) && ref.state != .Visible {
+				continue
+			}
+			append(&sel_indices, i) or_return
+		}
+	}
+	if len(sel_indices) == 0 {
+		return nil
+	}
+	sheet_charge_mem(&meta_mem, u64(len(sel_indices)) * size_of(Sheet_Info), mem_limit) or_return
+	sheets := make([]Sheet_Info, len(sel_indices), allocator) or_return
 	info.sheets = sheets
 
-	for ref, i in refs {
+	for orig_i, out_i in sel_indices {
+		ref := refs[orig_i]
 		ws_entry, has_ws := zip_find(&z, ref.target)
 		if !has_ws {
 			return fault_at(0, .Bad_Workbook)
 		}
 		ws_bytes := zip_extract(&z, ws_entry, &entry_buf, opts.budget, &inflated_total, allocator) or_return
 
-		si := &sheets[i]
+		si := &sheets[out_i]
 		si.name = sheet_clone_budgeted(ref.name, &meta_mem, mem_limit, allocator) or_return
-		si.index = i
+		si.index = orig_i
 		si.state = ref.state
 		si.hidden = ref.state != .Visible
 
-		xlsx_inspect_worksheet(ws_bytes, &ss, &styles, si, &meta_mem, mem_limit, max_depth, lax_utf8, &steps, step_limit, allocator) or_return
+		xlsx_inspect_worksheet(ws_bytes, &ss, &styles, si, sopts, &meta_mem, mem_limit, max_depth, lax_utf8, &steps, step_limit, allocator) or_return
 
 		// Inspect per-sheet linked parts (Excel Tables + legacy/threaded comments).
 		srels_path := xlsx_rels_path_for(ref.target, allocator) or_return
@@ -570,6 +626,7 @@ xlsx_inspect_worksheet :: proc(
 	ss: ^Shared_Strings,
 	styles: ^Xlsx_Styles,
 	si: ^Sheet_Info,
+	sopts: Sheet_Options,
 	meta_mem: ^u64,
 	mem_limit: u64,
 	max_depth: u64,
@@ -629,6 +686,9 @@ xlsx_inspect_worksheet :: proc(
 	max_used_row := u64(0)
 	row_max_col := 0
 	captured_headers := false
+	want_hdr_row := u64(sopts.header_row)
+	skip_hidden_rows := .Skip_Hidden_Rows in sopts.flags
+	skip_hidden_cols := .Skip_Hidden_Cols in sopts.flags
 	cell_col := 0
 	next_col := 0
 	cell_type := Xlsx_Cell_Type.Number
@@ -917,7 +977,8 @@ xlsx_inspect_worksheet :: proc(
 						if cell_col + 1 > row_max_col {
 							row_max_col = cell_col + 1
 						}
-						if !captured_headers && has_val && cell_col < MAX_HEADER_PREVIEW {
+						want_this_row := !captured_headers && ((want_hdr_row == 0 && (!cur_hidden || !skip_hidden_rows)) || (want_hdr_row > 0 && cur_row_num == want_hdr_row))
+						if want_this_row && has_val && cell_col < MAX_HEADER_PREVIEW {
 							htext, non_empty := xlsx_format_header_cell(ss, styles, cell_type, cell_style, v_text, is_text, saw_v, saw_is, meta_mem, mem_limit, allocator) or_return
 							if non_empty {
 								if cell_col >= len(hdr_vals) {
@@ -953,9 +1014,11 @@ xlsx_inspect_worksheet :: proc(
 					if row_max_col > si.col_count {
 						si.col_count = row_max_col
 					}
-					if !captured_headers {
+					want_this_row := !captured_headers && ((want_hdr_row == 0 && (!cur_hidden || !skip_hidden_rows)) || (want_hdr_row > 0 && cur_row_num == want_hdr_row))
+					if want_this_row {
 						captured_headers = true
-						finalize_inspect_headers(si, row_max_col, hdr_vals[:], hdr_set[:], meta_mem, mem_limit, allocator) or_return
+						hcols := hidden_cols_seen[:si.hidden_col_count] if skip_hidden_cols else nil
+						finalize_inspect_headers(si, row_max_col, hdr_vals[:], hdr_set[:], meta_mem, mem_limit, allocator, hcols) or_return
 					}
 				} else if cur_hidden && si.hidden_row_count < max(int) {
 					// Hidden rows with no cells count as hidden (without extending used rows).
@@ -1016,7 +1079,7 @@ ods_inspect :: proc(
 	}
 	content_bytes := zip_extract(&z, content_entry, &entry_buf, opts.budget, &inflated_total, allocator) or_return
 
-	return ods_inspect_content_xml(content_bytes, styles_bytes, info, opts.budget, max_depth, lax_utf8, &steps, step_limit, allocator)
+	return ods_inspect_content_xml(content_bytes, styles_bytes, info, sheet_opts_of(opts), opts.budget, max_depth, lax_utf8, &steps, step_limit, allocator)
 }
 
 @(private = "file")
@@ -1148,6 +1211,7 @@ ods_inspect_content_xml :: proc(
 	xml_bytes: []u8,
 	styles_bytes: []u8,
 	info: ^Workbook_Info,
+	sopts: Sheet_Options,
 	budget: tape.Budget,
 	max_depth: u64,
 	lax_utf8: bool,
@@ -1213,6 +1277,13 @@ ods_inspect_content_xml :: proc(
 	nested_table_depth := 0
 	cur_sheet_idx := -1
 	pending_empty_rows := u64(0)
+	ods_row_num := u64(1)
+	ods_col_cursor := u64(0)
+	ods_hidden_cols := make([dynamic]u32, allocator)
+	defer delete(ods_hidden_cols)
+	want_hdr_row := u64(sopts.header_row)
+	skip_hidden_rows := .Skip_Hidden_Rows in sopts.flags
+	skip_hidden_cols := .Skip_Hidden_Cols in sopts.flags
 
 	row_st := Ods_Inspect_Row{
 		hdr_vals  = &hdr_vals,
@@ -1241,6 +1312,43 @@ ods_inspect_content_xml :: proc(
 		if tok.kind == .Eof {
 			if !saw_spreadsheet {
 				return fault_at(0, .Bad_Workbook)
+			}
+			// Apply `--sheet` / `--skip-hidden-sheets` selection if requested.
+			if sopts.sheet != "" || (.Skip_Hidden_Sheets in sopts.flags) {
+				if sopts.sheet != "" {
+					names := make([]string, len(sheets_dyn), allocator) or_return
+					defer delete(names, allocator)
+					for sh, i in sheets_dyn { names[i] = sh.name }
+					idx, ok := select_sheet_index(names, sopts.sheet)
+					if !ok || ((.Skip_Hidden_Sheets in sopts.flags) && sheets_dyn[idx].hidden) {
+						return fault_at(0, .Sheet_Not_Found)
+					}
+					keep := sheets_dyn[idx]
+					for sh, i in sheets_dyn {
+						if i == idx { continue }
+						delete(sh.name, allocator)
+						delete(sh.auto_filter_ref, allocator)
+						for h in sh.headers { delete(h, allocator) }
+						delete(sh.headers, allocator)
+					}
+					clear(&sheets_dyn)
+					append(&sheets_dyn, keep) or_return
+				} else {
+					w := 0
+					for i in 0 ..< len(sheets_dyn) {
+						if sheets_dyn[i].hidden {
+							sh := sheets_dyn[i]
+							delete(sh.name, allocator)
+							delete(sh.auto_filter_ref, allocator)
+							for h in sh.headers { delete(h, allocator) }
+							delete(sh.headers, allocator)
+							continue
+						}
+						if w != i { sheets_dyn[w] = sheets_dyn[i] }
+						w += 1
+					}
+					resize(&sheets_dyn, w) or_return
+				}
 			}
 			shrink(&sheets_dyn)
 			info.sheets = sheets_dyn[:]
@@ -1358,6 +1466,9 @@ ods_inspect_content_xml :: proc(
 					}
 					cur_sheet_idx = len(sheets_dyn) - 1
 					pending_empty_rows = 0
+					ods_row_num = 1
+					ods_col_cursor = 0
+					clear(&ods_hidden_cols)
 					row_st.captured_headers = false
 					if !tok.self_closing {
 						in_table = true
@@ -1390,6 +1501,15 @@ ods_inspect_content_xml :: proc(
 						} else {
 							si2.hidden_col_count += int(add)
 						}
+						if skip_hidden_cols && ods_col_cursor < u64(MAX_HEADER_PREVIEW) {
+							end_c := min(ods_col_cursor + add, u64(MAX_HEADER_PREVIEW))
+							for ci := ods_col_cursor; ci < end_c; ci += 1 {
+								append(&ods_hidden_cols, u32(ci)) or_return
+							}
+						}
+					}
+					if ods_col_cursor <= u64(MAX_SHEET_COLS) {
+						ods_col_cursor += min(crep, u64(MAX_SHEET_COLS) - ods_col_cursor + 1)
 					}
 					continue
 				}
@@ -1402,6 +1522,9 @@ ods_inspect_content_xml :: proc(
 						}
 						if sheets_dyn[cur_sheet_idx].row_count > 0 {
 							ods_saturate_add_empty_rows(&pending_empty_rows, rep)
+						}
+						if ods_row_num <= u64(MAX_SHEET_ROWS) {
+							ods_row_num += min(rep, u64(MAX_SHEET_ROWS) - ods_row_num + 1)
 						}
 					} else {
 						in_row = true
@@ -1546,10 +1669,15 @@ ods_inspect_content_xml :: proc(
 					if row_st.comments > 0 {
 						ods_saturate_add_int(&si.comment_count, row_st.comments * row_rep)
 					}
-					if !row_st.captured_headers {
+					want_this_row := !row_st.captured_headers && ((want_hdr_row == 0 && (!row_st.hidden || !skip_hidden_rows)) || (want_hdr_row > 0 && want_hdr_row >= ods_row_num && want_hdr_row < ods_row_num + row_rep))
+					if want_this_row {
 						row_st.captured_headers = true
-						finalize_inspect_headers(si, row_st.max_col, hdr_vals[:], hdr_set[:], &meta_mem, mem_limit, allocator) or_return
+						hcols := ods_hidden_cols[:] if skip_hidden_cols else nil
+						finalize_inspect_headers(si, row_st.max_col, hdr_vals[:], hdr_set[:], &meta_mem, mem_limit, allocator, hcols) or_return
 					}
+				}
+				if ods_row_num <= u64(MAX_SHEET_ROWS) {
+					ods_row_num += min(row_rep, u64(MAX_SHEET_ROWS) - ods_row_num + 1)
 				}
 			}
 			if in_table && xr.depth < table_depth {

@@ -40,10 +40,21 @@ infer_uniform_tabular_col :: proc(
 	first_kind := nodes[at].kind
 	#partial switch first_kind {
 	case .String, .Plain:
+		has_dates := .Dates in doc.flags
 		dst.kind, dst.seen = .Utf8, true
+		if has_dates {
+			dst.date_kind = infer_arrow_node_date_kind(doc, at)
+		}
 		for k < nrows {
 			tk := nodes[at].kind
 			if tk == .String || tk == .Plain {
+				if has_dates && !dst.date_mixed {
+					dk := infer_arrow_node_date_kind(doc, at)
+					if dk != dst.date_kind {
+						dst.date_kind = .None
+						dst.date_mixed = true
+					}
+				}
 				at += stride
 				k += 1
 				continue

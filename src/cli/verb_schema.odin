@@ -145,7 +145,7 @@ infer_one_desc :: proc(o: ^Options, path: string, stdin_override: Maybe([]u8), r
 }
 
 @(private = "file")
-infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, raw_path: string, stdin_override: Maybe([]u8), runner: ^tape.Runner, stderr_w: io.Writer, alloc: runtime.Allocator, xml_desc: ^engine.Schema_Description = nil, loaded_src: Maybe([]u8) = nil, xml_transcoded := false) -> int {
+infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, raw_path: string, stdin_override: Maybe([]u8), runner: ^tape.Runner, stderr_w: io.Writer, alloc: runtime.Allocator, xml_desc: ^engine.Schema_Description = nil, loaded_src: Maybe([]u8) = nil, xml_transcoded := false, qw: ^Quarantine_Writer = nil, bad_cnt: ^int = nil) -> int {
 	path, fpc := file_policy_ctx_resolve(o, raw_path, alloc)
 	defer file_policy_ctx_destroy(&fpc)
 	file_o := fpc.opts
@@ -192,13 +192,81 @@ infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, raw_path: string, st
 	}
 	no_snip := len(file_o.redact_paths) > 0
 	if ok_e && !se.tabular && (eff_fr == .Lines || eff_fr == .Seq || eff_fr == .Concatenated) {
-		it, ok := rec_loop_open(src, sp, eff_fr, ro, false, display, stderr_w, alloc, no_snippet = no_snip)
+		it, ok := rec_loop_open(src, sp, eff_fr, ro, file_o.skip_bad, display, stderr_w, alloc, no_snippet = no_snip)
 		if !ok { return EXIT_RUNTIME }
 		defer rec_loop_close(&it)
+		if file_o.slurp {
+			tt: engine.Write_Token_Tape
+			if terr := engine.token_tape_start(&tt, true, int(file_o.budget.depth), alloc); terr != nil {
+				return EXIT_RUNTIME
+			}
+			defer engine.token_tape_drop(&tt)
+			rec_no := i64(0)
+			for rec, rinfo, err in rec_loop_next(&it) {
+				rec_no += 1
+				if err != nil {
+					if file_o.skip_bad {
+						_ = print_tape_error(stderr_w, display, err, src, sp, ignoring = true, no_snippet = no_snip)
+						if qw != nil && qw.active {
+							_ = quarantine_write_bad(qw, rec_no, display, err, rec, sp, alloc, src, 0)
+						}
+						if bad_cnt != nil { bad_cnt^ += 1 }
+						continue
+					}
+					_ = print_tape_error(stderr_w, display, err, src, sp, no_snippet = no_snip)
+					return EXIT_RUNTIME
+				}
+				doc, berr := engine.build(rec, sp, ro, alloc)
+				if berr != nil {
+					if file_o.skip_bad {
+						_ = print_tape_error(stderr_w, display, berr, rec, sp, ignoring = true, place_src = src, place_off = rinfo.lo, no_snippet = no_snip)
+						if qw != nil && qw.active {
+							_ = quarantine_write_bad(qw, rec_no, display, berr, rec, sp, alloc, src, rinfo.lo)
+						}
+						if bad_cnt != nil { bad_cnt^ += 1 }
+						continue
+					}
+					_ = print_tape_error(stderr_w, display, berr, rec, sp, false, src, rinfo.lo, no_snippet = no_snip)
+					return EXIT_RUNTIME
+				}
+				terr := engine.tokens_of(&doc, tape.ROOT, &tt, engine.token_tape_take, alloc)
+				tape.destroy_document(&doc)
+				if terr != nil { return EXIT_RUNTIME }
+			}
+			if it.tail_err != nil { return EXIT_RUNTIME }
+			if !engine.token_tape_done(&tt) { return EXIT_RUNTIME }
+			tdoc, derr := engine.token_tape_document(&tt)
+			if derr != nil { return EXIT_RUNTIME }
+			return EXIT_OK if schema.infer_document(inf, &tdoc, tape.ROOT, alloc) == nil else EXIT_RUNTIME
+		}
+		rec_no := i64(0)
 		for rec, rinfo, err in rec_loop_next(&it) {
-			if err != nil { _ = print_tape_error(stderr_w, display, err, src, sp, no_snippet = no_snip); return EXIT_RUNTIME }
+			rec_no += 1
+			if err != nil {
+				if file_o.skip_bad {
+					_ = print_tape_error(stderr_w, display, err, src, sp, ignoring = true, no_snippet = no_snip)
+					if qw != nil && qw.active {
+						_ = quarantine_write_bad(qw, rec_no, display, err, rec, sp, alloc, src, 0)
+					}
+					if bad_cnt != nil { bad_cnt^ += 1 }
+					continue
+				}
+				_ = print_tape_error(stderr_w, display, err, src, sp, no_snippet = no_snip)
+				return EXIT_RUNTIME
+			}
 			doc, berr := engine.build(rec, sp, ro, alloc)
-			if berr != nil { _ = print_tape_error(stderr_w, display, berr, rec, sp, false, src, rinfo.lo, no_snippet = no_snip); return EXIT_RUNTIME }
+			if berr != nil {
+				if file_o.skip_bad {
+					_ = print_tape_error(stderr_w, display, berr, rec, sp, ignoring = true, place_src = src, place_off = rinfo.lo, no_snippet = no_snip)
+					if qw != nil && qw.active {
+						_ = quarantine_write_bad(qw, rec_no, display, berr, rec, sp, alloc, src, rinfo.lo)
+					}
+					if bad_cnt != nil { bad_cnt^ += 1 }
+					continue
+				}
+				_ = print_tape_error(stderr_w, display, berr, rec, sp, false, src, rinfo.lo, no_snippet = no_snip)
+				return EXIT_RUNTIME
+			}
 			ierr := schema.infer_document(inf, &doc, tape.ROOT, alloc)
 			tape.destroy_document(&doc)
 			if ierr != nil { return EXIT_RUNTIME }
@@ -213,6 +281,23 @@ infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, raw_path: string, st
 			_ = print_tape_error(stderr_w, display, nerr, src, sp, no_snippet = no_snip)
 			return EXIT_RUNTIME
 		}
+	}
+	if file_o.with_attrs && doc.format != nil && .Attribute in doc.format.facts {
+		if aerr := engine.materialize_attrs(&doc, alloc); aerr != nil {
+			_ = print_tape_error(stderr_w, display, aerr, src, sp, no_snippet = no_snip)
+			return EXIT_RUNTIME
+		}
+	}
+	if file_o.records && len(doc.nodes) > 0 && doc.nodes[tape.ROOT].kind == .Array {
+		cur := tape.Node_Index(tape.ROOT) + 1
+		end := tape.node_after(&doc, tape.ROOT)
+		for cur < end {
+			if ierr := schema.infer_document(inf, &doc, cur, alloc); ierr != nil {
+				return EXIT_RUNTIME
+			}
+			cur = tape.node_after(&doc, cur)
+		}
+		return EXIT_OK
 	}
 	return EXIT_OK if schema.infer_document(inf, &doc, tape.ROOT, alloc) == nil else EXIT_RUNTIME
 }
@@ -266,13 +351,19 @@ run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w:
 		inf := schema.Inferred{ranges = o.ranges}
 		defer if !fast_exit { schema.inferred_destroy(&inf) }
 		paths := input_paths_or_stdin(o)
+		qw: Quarantine_Writer
+		if o.quarantine != "" {
+			if !quarantine_open(&qw, o.quarantine, stderr_w, alloc, redact = len(o.redact_paths) > 0) { return EXIT_USAGE }
+		}
+		defer if qw.active { quarantine_close(&qw, stderr_w) }
 		has_open_err, has_fault := false, false
+		total_bad := 0
 		for p in paths {
 			if walk_report_unlisted(o, p, stderr_w) {
 				has_open_err = true
 				continue
 			}
-			if code := infer_file_into(&inf, o, p, stdin_override, runner, stderr_w, alloc); code != EXIT_OK {
+			if code := infer_file_into(&inf, o, p, stdin_override, runner, stderr_w, alloc, qw = &qw, bad_cnt = &total_bad); code != EXIT_OK {
 				if code == EXIT_USAGE {
 					has_open_err = true
 				} else {
@@ -280,7 +371,10 @@ run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w:
 				}
 			}
 		}
-		if has_open_err { return EXIT_USAGE }
+		if total_bad > 0 && stderr_w.procedure != nil {
+			fmt.wprintf(stderr_w, "stury: %d bad record%s skipped\n", total_bad, "" if total_bad == 1 else "s")
+		}
+		if has_open_err || qw.write_failed { return EXIT_USAGE }
 		if has_fault { return EXIT_RUNTIME }
 		desc, ierr := schema.inferred(&inf, alloc)
 		if ierr != nil { return EXIT_RUNTIME }
@@ -295,7 +389,14 @@ run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w:
 		defer if !fast_exit { tape.destroy_document(&sdoc) }
 		fok, iok := emit_schema_doc(&osink, &sdoc, o, jopts, i8(jopts.indent), alloc)
 		if !fok { fmt.wprintln(stderr_w, "stury: error formatting inferred schema"); return EXIT_RUNTIME }
-		return report_stdout_error(stderr_w, osink.io_err) if (!iok || !out_stream_flush(&osink)) else EXIT_OK
+		if !iok || !out_stream_flush(&osink) {
+			return report_stdout_error(stderr_w, osink.io_err)
+		}
+		if total_bad > 0 {
+			rctx_set_commit_on_skip_bad(rctx)
+			return EXIT_RUNTIME
+		}
+		return EXIT_OK
 	case .Sample, .Odin:
 		verb_name := "sample" if o.schema_verb == .Sample else "odin"
 		if len(o.files) == 1 && o.schema_file != "" {

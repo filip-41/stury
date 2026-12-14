@@ -744,6 +744,9 @@ xlsx_stream_pull_raw_row :: proc(s: ^Xlsx_Stream) -> (row_num: u64, hidden: bool
 						v_text := text_accum_str(v_raw, v_has_raw, s.v_buf[:])
 						is_text := text_accum_str(is_raw, is_has_raw, s.is_buf[:])
 						cell := xlsx_finish_cell(&s.wb, &s.ss, &s.styles, cell_type, cell_style, v_text, is_text, saw_v, saw_is, s.budget) or_return
+						if saw_f && cell.kind == .Empty {
+							s.wb.has_missing_cached_formulas = true
+						}
 						if cell.kind != .Empty {
 							log_col := cell_col - col_lo_i
 							if log_col < 0 || log_col >= MAX_SHEET_COLS {
@@ -846,6 +849,9 @@ xlsx_stream_build_row_doc :: proc(
 	}
 	if s.wb.has_formulas {
 		row_flags += {.Formulas}
+	}
+	if s.wb.has_missing_cached_formulas {
+		row_flags += {.Missing_Cached_Formulas}
 	}
 	row_present: tape.Facts
 	has_row_f := len(override_formulas) > 0 || (override_formulas == nil && len(s.row_formulas) > 0) || len(s.active_arrays) > 0

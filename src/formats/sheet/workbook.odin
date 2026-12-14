@@ -84,6 +84,7 @@ Parsed_Formula :: struct {
 	is_shared_slave:  bool,
 	is_array_master:  bool,
 	is_array_slave:   bool,
+	missing_value:    bool,
 }
 
 @(private)
@@ -155,9 +156,10 @@ Parsed_Workbook :: struct {
 	strings:           [dynamic]u8,
 	tolerated:         bool,
 	date_1904:         bool,
-	has_dates:         bool, // a parsed cell carries a native date kind
-	has_formulas:      bool, // a parsed cell carried a formula
-	has_merges:        bool, // a parsed sheet declared merged cell ranges
+	has_dates:                   bool, // a parsed cell carries a native date kind
+	has_formulas:                bool, // a parsed cell carried a formula
+	has_missing_cached_formulas: bool, // a parsed formula cell had no cached value and became null
+	has_merges:                  bool, // a parsed sheet declared merged cell ranges
 	has_styles:        bool, // a parsed cell carried a non-date style
 	// A hidden blank row was seen but never materialized (leading blanks before the header in
 	// headed mode, or trailing blanks dropped at sheet end); still counts as hidden content.

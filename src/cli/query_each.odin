@@ -108,6 +108,7 @@ run_jq_each_one_file :: proc(
 	alloc: runtime.Allocator,
 	xml_sc_cache: ^Schema_Cache = nil,
 	file_idx := 0,
+	rctx: ^Run_Ctx = nil,
 ) -> (fcode: int, file_open_err, halted, pin_failed: bool) {
 	single_path := [1]string{p}
 	each_label := show_labels && !o.where_mode
@@ -249,15 +250,20 @@ run_jq_each_one_file :: proc(
 			_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = (fcode == EXIT_OK))
 			return fcode, false, true, false
 		}
+		file_had_bad := false
 		if res.bad_records > 0 && file_o.skip_bad {
 			if stderr_w.procedure != nil {
 				fmt.wprintf(stderr_w, "stury: %s: %d bad record%s skipped\n", disp, res.bad_records, "" if res.bad_records == 1 else "s")
 			}
+			file_had_bad = true
 			if fcode < EXIT_RUNTIME { fcode = EXIT_RUNTIME }
+		}
+		if file_had_bad && !file_open_err && fcode == EXIT_RUNTIME && sync.atomic_load(&sh.had_any_err) == 0 {
+			rctx_set_commit_on_skip_bad(rctx)
 		}
 	}
 
-	flush_file := (fcode == EXIT_OK || (o.exit_status && fcode == EXIT_FALSY)) && !file_open_err
+	flush_file := (fcode == EXIT_OK || (o.exit_status && fcode == EXIT_FALSY) || (o.skip_bad && fcode == EXIT_RUNTIME && rctx_commit_on_skip_bad(rctx))) && !file_open_err
 	if tcode := finish_query_writers(worker, osink, stderr_w, alloc, flush_render = flush_file, flush_columnar = !cfg.to_columnar); tcode != EXIT_OK && fcode == EXIT_OK {
 		fcode = tcode
 	}
@@ -367,6 +373,7 @@ run_jq_each_files :: proc(
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
 	xml_sc_cache: ^Schema_Cache = nil,
+	rctx: ^Run_Ctx = nil,
 ) -> int {
 	show_labels := !o.no_filename
 	has_cfg_rules := has_project_rules(o)
@@ -397,7 +404,7 @@ run_jq_each_files :: proc(
 			o, cfg, plan, sh, worker, osink, emit, qw, pin,
 			p, show_labels, stdin_override, runner, base_runner, lazy_pool, has_lazy_pool,
 			parallel_allowed, parallel_min_bytes, len(paths) == 1, stderr_w, alloc, xml_sc_cache,
-			file_idx = pidx,
+			file_idx = pidx, rctx = rctx,
 		)
 		if pin_failed {
 			return EXIT_USAGE if has_open_err else fcode
@@ -410,7 +417,7 @@ run_jq_each_files :: proc(
 		if osink.failed { return report_out_stream_error(osink, stderr_w) }
 	}
 	if cfg.to_columnar {
-		flush_all_col := !has_open_err && (worst == EXIT_OK || (o.exit_status && worst == EXIT_FALSY))
+		flush_all_col := !has_open_err && (worst == EXIT_OK || (o.exit_status && worst == EXIT_FALSY) || (o.skip_bad && worst == EXIT_RUNTIME && rctx_commit_on_skip_bad(rctx)))
 		if tcode := finish_query_writers(worker, osink, stderr_w, alloc, flush_render = flush_all_col, flush_columnar = true); tcode != EXIT_OK && worst == EXIT_OK {
 			worst = tcode
 		}

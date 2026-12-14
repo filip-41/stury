@@ -313,7 +313,12 @@ scalar_is_borrowed :: #force_inline proc "contextless" (v: Value) -> bool {
 	case .Node:
 		return !(^Doc_Block)(v.p).owned
 	case .Overlay:
-		return true
+		ob := (^Overlay_Block)(block_of(v))
+		if ob == nil || ob.doc_block == nil || !ob.doc_block.owned {
+			return true
+		}
+		k := type_of(v)
+		return k == .Array || k == .Object
 	case .String, .Bytes:
 		if !v.held {
 			return false
@@ -397,7 +402,35 @@ detach_scalar :: proc(h: ^Heap, v: Value) -> (Value, Status) {
 	case .False:  return FALSE, .Ok
 	case .True:   return TRUE, .Ok
 	case .Number: return number_of(h, v)
-	case .String: return text_value(h, text_of(v))
+	case .String:
+		s := text_of(v)
+		dk := tape.Date_Kind.None
+		if d, at, ok := value_origin_doc(v); ok && d != nil {
+			dk = tape.date_kind(d, at)
+		}
+		if dk == .None && v.kind == .Overlay {
+			prev_tainted := h.tainted
+			tv, st := fact_read(h, v, .Tag)
+			if st == .Ok {
+				if is_text(tv) {
+					tag := text_of(tv)
+					for k in tape.Date_Kind.Datetime ..= tape.Date_Kind.Local_Time {
+						if tag == tape.DATE_NAMES[k] {
+							dk = k
+							break
+						}
+					}
+				}
+				release(h, tv)
+			} else {
+				clear_error(h)
+				if !prev_tainted { h.tainted = false }
+			}
+		}
+		if dk != .None {
+			return date_tagged_value(h, s, dk)
+		}
+		return text_value(h, s)
 	case .Bytes:  return bytes_value(h, bytes_of(v))
 	}
 	return NULL, .Ok

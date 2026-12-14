@@ -250,7 +250,9 @@ scalar_node_for_cell :: #force_inline proc "contextless" (
 		if fld.kind == .Decimal {
 			return {lo = text_base + u64(lo), n = hi - lo, kind = .Number, role = .Value, spelling = NUM_TEXT | tape.BINARY_NUM_TEXT}, false, nil
 		}
-		return {lo = text_base + u64(lo), n = hi - lo, kind = .String, role = .Value}, false, nil
+		dk := arrow_field_date_kind(fld)
+		sp := tape.date_bits(dk) if dk != .None else u16(0)
+		return {lo = text_base + u64(lo), n = hi - lo, kind = .String, role = .Value, spelling = sp}, false, nil
 	case .Fixed_Size_Bin:
 		if !bit_is_valid(backing, bd.bufs[buf_lo], row) {
 			return {kind = .Null, role = .Value}, false, nil

@@ -469,10 +469,11 @@ Doc_Flag :: enum u8 {
 	Templates, // a string value's spelling holds `SPELLING_TEMPLATE` (see `template_syntax`)
 	// The next four flags record workbook extras a spreadsheet read kept as values only, so a
 	// spreadsheet write can report them as dropped (`Formula`, `Merge`, `Style`, `Hidden` facts).
-	Formulas,        // source spreadsheet cells carried formulas; only cached values survive
-	Merged_Cells,    // source spreadsheet had merged cell ranges
-	Styled_Cells,    // source spreadsheet cells carried non-date styles (fonts, fills, number formats)
-	Hidden_Content,  // source spreadsheet had hidden sheets, rows, or columns that were read in
+	Formulas,                // source spreadsheet cells carried formulas; only cached values survive
+	Missing_Cached_Formulas, // at least one read formula cell had no cached value and was read as null
+	Merged_Cells,            // source spreadsheet had merged cell ranges
+	Styled_Cells,            // source spreadsheet cells carried non-date styles (fonts, fills, number formats)
+	Hidden_Content,          // source spreadsheet had hidden sheets, rows, or columns that were read in
 }
 
 Doc_Flags :: bit_set[Doc_Flag; u16]

@@ -246,6 +246,13 @@ write_sheet_value_only_warning :: proc(stderr_w: io.Writer, disp: string, droppe
 	fmt.wprintf(stderr_w, "stury: warning (%s): spreadsheet output is value-only; dropped %s\n", disp, labels)
 }
 
+// Prints a warning when a spreadsheet read encountered formula cells without cached values.
+@(private)
+maybe_warn_missing_cached_formulas :: proc(stderr_w: io.Writer, disp: string, flags: tape.Doc_Flags) {
+	if stderr_w.procedure == nil || .Missing_Cached_Formulas not_in flags { return }
+	fmt.wprintf(stderr_w, "stury: warning (%s): formula cells with no cached values were read as null (run stury inspect for details)\n", disp)
+}
+
 @(private = "file")
 Zero_Indent_Writer :: struct {
 	dst:           io.Writer,
@@ -299,11 +306,15 @@ format_single_doc_to :: proc(
 	wopts: engine.Write_Options,
 	alloc: runtime.Allocator,
 	guard_yaml_key_fact := false,
+	stderr_w: io.Writer = {},
+	disp := "",
 ) -> (dropped: tape.Facts, yaml_key_fact: bool, err: engine.Format_Error) {
 	e, _ := engine.entry_of_spec(sp)
 	to_e, _ := engine.entry_of_spec(to_sp)
 	need_xml_schema := .Xml_Arrays in e.caps && o.xml_arrays == .Schema && sc != nil
 	need_with_attrs := o.with_attrs && e.format != nil && .Attribute in e.format.facts
+	need_sheet_warn := e.family == .Sheet && stderr_w.procedure != nil
+	need_schema_write := sc != nil && sc.description != nil && o.to_render == .None && (to_e.family == .Parquet || to_e.family == .Arrow)
 	zw := Zero_Indent_Writer{dst = dst_w}
 	eff_w, eff_wopts := dst_w, wopts
 	if o.to_render == .None && !o.compact && o.indent_set && o.indent == 0 && !o.tab && to_e.id == .Json {
@@ -318,10 +329,13 @@ format_single_doc_to :: proc(
 			return {}, false, ferr
 		}
 	}
-	if o.to_render != .None || need_xml_schema || need_with_attrs || need_yaml_materialize || need_tabular_records || need_dsv_grow || guard_yaml_key_fact {
+	if o.to_render != .None || need_xml_schema || need_with_attrs || need_yaml_materialize || need_tabular_records || need_dsv_grow || guard_yaml_key_fact || need_sheet_warn || need_schema_write {
 		doc, berr := engine.build(src, sp, ro, alloc)
 		if berr != nil { return {}, false, berr }
 		defer tape.destroy_document(&doc)
+		if need_sheet_warn {
+			maybe_warn_missing_cached_formulas(stderr_w, disp, doc.flags)
+		}
 		if guard_yaml_key_fact && doc_has_yaml_key_fact(&doc) {
 			return {}, true, nil
 		}
@@ -375,11 +389,11 @@ format_single_doc_to :: proc(
 				if werr != nil { return wdr, false, werr }
 				return wdr, false, nil
 			}
-			wdr, werr := engine.write_to(eff_w, &doc, to_sp, eff_wopts, alloc, ro.runner)
+			wdr, werr := engine.write_to(eff_w, &doc, to_sp, eff_wopts, alloc, ro.runner, schema_desc = sc.description if need_schema_write else nil)
 			if werr != nil { return wdr, false, werr }
 			return wdr, false, nil
 		}
-		wdr, werr := engine.write_to(eff_w, &doc, to_sp, eff_wopts, alloc, ro.runner)
+		wdr, werr := engine.write_to(eff_w, &doc, to_sp, eff_wopts, alloc, ro.runner, schema_desc = sc.description if need_schema_write else nil)
 		if werr != nil { return wdr, false, werr }
 		return wdr, false, nil
 	}
@@ -589,6 +603,8 @@ fmt_stream_stdin :: proc(
 	alloc: runtime.Allocator,
 	ci_rep: ^CI_Report,
 	validate_schema: bool,
+	qw: ^Quarantine_Writer = nil,
+	bad_cnt: ^int = nil,
 ) -> (code: int, open_err: bool, io_fatal: bool) {
 	disp := "<stdin>"
 	bs, bok, data_err := open_stdin_byte_stream_ci(ci_rep, nil, o, sp, is_pipe, osink, stderr_w, alloc)
@@ -660,26 +676,49 @@ fmt_stream_stdin :: proc(
 			bytes_read += u64(len(batch))
 			if !cap_from_mem { cap_w.limit, _ = fmt_output_cap(o, bytes_read) }
 
-			it, ok := rec_loop_open(batch, sp, eff_fr, ro, false, disp, rec_err_w, alloc, no_snippet = no_snip, line_offset = line_base - 1, allow_bom = false)
+			it, ok := rec_loop_open(batch, sp, eff_fr, ro, o.skip_bad, disp, rec_err_w, alloc, no_snippet = no_snip, line_offset = line_base - 1, allow_bom = false)
 			if !ok {
 				_ = out_stream_flush(osink)
 				if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, it.open_err, batch, sp, no_snippet = no_snip, line_offset = line_base - 1) }
 				return EXIT_RUNTIME, false, false
 			}
 			for rec, rinfo, err in rec_loop_next(&it) {
+				rec_no += 1
 				if err != nil {
+					if o.skip_bad {
+						_ = out_stream_flush(osink)
+						_ = report_tape_error(ci_rep, stderr_w, disp, err, batch, sp, ignoring = true, no_snippet = no_snip, line_offset = line_base - 1)
+						if qw != nil && qw.active {
+							_ = quarantine_write_bad(qw, rec_no, disp, err, rec, sp, alloc, batch, 0, line_offset = line_base - 1)
+						}
+						if bad_cnt != nil { bad_cnt^ += 1 }
+						continue
+					}
 					rec_loop_close(&it)
 					_ = out_stream_flush(osink)
 					_ = report_tape_error(ci_rep, stderr_w, disp, err, batch, sp, no_snippet = no_snip, line_offset = line_base - 1)
 					return EXIT_RUNTIME, false, false
 				}
-				rec_no += 1
 				if sc != nil && validate_schema {
-					rc := check_bytes_schema(o, sc, disp, rec, sp, rec_no, nil, osink, stderr_w, alloc, batch, rinfo.lo, &errs_shown, &max_errs_noted, ci_rep = ci_rep, line_offset = line_base - 1)
+					rc := check_bytes_schema(o, sc, disp, rec, sp, rec_no, qw, osink, stderr_w, alloc, batch, rinfo.lo, &errs_shown, &max_errs_noted, ci_rep = ci_rep, line_offset = line_base - 1)
 					if rc != EXIT_OK || (ci_rep != nil && ci_rep.oom) {
+						if o.skip_bad && (rc == EXIT_FALSY || rc == EXIT_RUNTIME) && (ci_rep == nil || !ci_rep.oom) {
+							if bad_cnt != nil { bad_cnt^ += 1 }
+							continue
+						}
 						rec_loop_close(&it)
 						_ = out_stream_flush(osink)
 						return rc if rc != EXIT_OK else EXIT_RUNTIME, false, false
+					}
+				} else if o.skip_bad {
+					if verr := engine.validate(rec, sp, ro); verr != nil {
+						_ = out_stream_flush(osink)
+						_ = report_tape_error(ci_rep, stderr_w, disp, verr, rec, sp, ignoring = true, place_src = batch, place_off = rinfo.lo, no_snippet = no_snip, line_offset = line_base - 1)
+						if qw != nil && qw.active {
+							_ = quarantine_write_bad(qw, rec_no, disp, verr, rec, sp, alloc, batch, rinfo.lo, line_offset = line_base - 1)
+						}
+						if bad_cnt != nil { bad_cnt^ += 1 }
+						continue
 					}
 				}
 				if cap_from_mem && !to_one_doc { cap_w.written = 0 }
@@ -1038,6 +1077,8 @@ fmt_one_file :: proc(
 	diff_alloc: runtime.Allocator = {},
 	validate_schema := true,
 	out_is_yaml: ^bool = nil,
+	qw: ^Quarantine_Writer = nil,
+	bad_cnt: ^int = nil,
 ) -> (code: int, open_err: bool, io_fatal: bool) {
 	if walk_report_unlisted(o, p, stderr_w) { return EXIT_OK, true, false }
 	disp := "<stdin>" if p == "-" else p
@@ -1054,7 +1095,7 @@ fmt_one_file :: proc(
 	   o.to_render == .None && !to_e.tabular && .Columnar_Buffered_Write not_in to_e.caps && !is_xml_root {
 		is_pipe := !stdin_is_regular(alloc)
 		if fr == .Lines || fr == .Seq || (fr == .Single && is_pipe) {
-			return fmt_stream_stdin(o, sc, sp, to_sp, to_e, fr, is_pipe, osink, stderr_w, runner, to_one_doc, docs_written, alloc, ci_rep, validate_schema)
+			return fmt_stream_stdin(o, sc, sp, to_sp, to_e, fr, is_pipe, osink, stderr_w, runner, to_one_doc, docs_written, alloc, ci_rep, validate_schema, qw, bad_cnt)
 		}
 	}
 	v, rok := read_input_view_ci(ci_rep, p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(e), opts = o, spec_hint = sp if explicit_spec else nil)
@@ -1228,16 +1269,17 @@ fmt_one_file :: proc(
 	// `--compress` stays buffered (docs/cli.md): streaming through the
 	// output compressor would leave a partial compressed file on failure.
 	stream_parquet := stream_direct && o.to_render == .None && o.compress == .None && !to_e.tabular && (to_e.family == .Parquet || to_e.family == .Arrow) && (!e.tabular || stream_dups_ok) &&
-		(sc == nil || !validate_schema) && out_stream_is_regular_file(osink, alloc)
+		sc == nil && !o.skip_bad && out_stream_is_regular_file(osink, alloc)
 	iter_fr := engine.Framing.Lines if (stream_parquet && e.tabular) else eff_fr
 
 	if (!e.tabular || stream_parquet) && (iter_fr == .Lines || iter_fr == .Seq || iter_fr == .Concatenated) {
-		if iter_fr == .Seq && !seq_has_valid_leading_rs(src) {
+		if iter_fr == .Seq && !o.skip_bad && !seq_has_valid_leading_rs(src) {
 			if stream_direct { _ = out_stream_flush(osink) }
 			return report_seq_missing_rs(stderr_w, disp), false, false
 		}
 		// Validate all records against schema before writing anything (keeps `--in-place` untouched on failure).
-		if sc != nil && validate_schema {
+		// Under `--skip-bad`, per-record schema validation happens inside the conversion loop below so valid records still pass through.
+		if sc != nil && validate_schema && !o.skip_bad {
 			vit, vok := rec_loop_open(src, sp, iter_fr, ro, false, disp, rec_err_w, alloc, no_snippet = no_snip)
 			if !vok {
 				if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, vit.open_err, src, sp, no_snippet = no_snip) }
@@ -1275,7 +1317,7 @@ fmt_one_file :: proc(
 		// A failed tabular `stream_parquet` prescan falls through to the single-document path below
 		// so the CSV/TSV header stays intact (feeding headerless rows into `engine.build` would corrupt them).
 		if !e.tabular {
-		it, ok := rec_loop_open(src, sp, iter_fr, ro, false, disp, rec_err_w, alloc, no_snippet = no_snip)
+		it, ok := rec_loop_open(src, sp, iter_fr, ro, o.skip_bad, disp, rec_err_w, alloc, no_snippet = no_snip)
 		if !ok {
 			if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, it.open_err, src, sp, no_snippet = no_snip) }
 			return EXIT_RUNTIME, false, false
@@ -1291,13 +1333,42 @@ fmt_one_file :: proc(
 				for &d in docs { tape.destroy_document(&d) }
 				delete(docs)
 			}
+			rec_no := i64(0)
+			errs_shown := 0
+			max_errs_noted := false
 			for rec, rinfo, err in rec_loop_next(&it) {
+				rec_no += 1
 				if err != nil {
+					if o.skip_bad {
+						_ = report_tape_error(ci_rep, stderr_w, disp, err, src, sp, ignoring = true, no_snippet = no_snip)
+						if qw != nil && qw.active {
+							_ = quarantine_write_bad(qw, rec_no, disp, err, rec, sp, alloc, src, 0)
+						}
+						if bad_cnt != nil { bad_cnt^ += 1 }
+						continue
+					}
 					_ = report_tape_error(ci_rep, stderr_w, disp, err, src, sp, no_snippet = no_snip)
 					return EXIT_RUNTIME, false, false
 				}
+				if o.skip_bad && sc != nil && validate_schema {
+					rc := check_bytes_schema(o, sc, disp, rec, sp, rec_no, qw, osink, stderr_w, alloc, src, rinfo.lo, &errs_shown, &max_errs_noted, ci_rep = ci_rep)
+					if ci_rep != nil && ci_rep.oom { return EXIT_RUNTIME, false, false }
+					if rc != EXIT_OK {
+						if rc == EXIT_USAGE { return EXIT_USAGE, false, false }
+						if bad_cnt != nil { bad_cnt^ += 1 }
+						continue
+					}
+				}
 				d, berr := engine.build(rec, sp, ro, alloc)
 				if berr != nil {
+					if o.skip_bad {
+						_ = report_tape_error(ci_rep, stderr_w, disp, berr, rec, sp, ignoring = true, place_src = src, place_off = rinfo.lo, no_snippet = no_snip)
+						if qw != nil && qw.active {
+							_ = quarantine_write_bad(qw, rec_no, disp, berr, rec, sp, alloc, src, rinfo.lo)
+						}
+						if bad_cnt != nil { bad_cnt^ += 1 }
+						continue
+					}
 					_ = report_tape_error(ci_rep, stderr_w, disp, berr, rec, sp, false, src, rinfo.lo, no_snippet = no_snip)
 					return EXIT_RUNTIME, false, false
 				}
@@ -1345,7 +1416,8 @@ fmt_one_file :: proc(
 						} else {
 							cwopts := wopts
 							cwopts.node = tape.Node_Index(1) if len(docs) == 1 else tape.ROOT
-							wtxt, wdr, werr = engine.write(&tdoc, to_sp, cwopts, alloc, runner)
+							col_sc_desc: ^engine.Schema_Description = sc.description if (sc != nil && (to_e.family == .Parquet || to_e.family == .Arrow)) else nil
+							wtxt, wdr, werr = engine.write(&tdoc, to_sp, cwopts, alloc, runner, schema_desc = col_sc_desc)
 							if werr != nil {
 								fcode := report_format_error(werr, disp, src, sp, osink, stderr_w, alloc, to_sp = to_sp, ro = ro, ci_rep = ci_rep, no_snippet = no_snip, ref_doc = &tdoc, ref_root = cwopts.node)
 								return fcode, false, fcode == EXIT_USAGE
@@ -1405,11 +1477,43 @@ fmt_one_file :: proc(
 		dst_w := cap_writer(&cap_w)
 		dropped: tape.Facts
 		rec_emitted := 0
+		rec_no := i64(0)
+		errs_shown := 0
+		max_errs_noted := false
 		for rec, rinfo, err in rec_loop_next(&it) {
+			rec_no += 1
 			if err != nil {
+				if o.skip_bad {
+					if stream_direct { _ = out_stream_flush(osink) }
+					_ = report_tape_error(ci_rep, stderr_w, disp, err, src, sp, ignoring = true, no_snippet = no_snip)
+					if qw != nil && qw.active {
+						_ = quarantine_write_bad(qw, rec_no, disp, err, rec, sp, alloc, src, 0)
+					}
+					if bad_cnt != nil { bad_cnt^ += 1 }
+					continue
+				}
 				if stream_direct { _ = out_stream_flush(osink) }
 				_ = report_tape_error(ci_rep, stderr_w, disp, err, src, sp, no_snippet = no_snip)
 				return EXIT_RUNTIME, false, false
+			}
+			if o.skip_bad && sc != nil && validate_schema {
+				rc := check_bytes_schema(o, sc, disp, rec, sp, rec_no, qw, osink, stderr_w, alloc, src, rinfo.lo, &errs_shown, &max_errs_noted, ci_rep = ci_rep)
+				if ci_rep != nil && ci_rep.oom { return EXIT_RUNTIME, false, false }
+				if rc != EXIT_OK {
+					if rc == EXIT_USAGE { return EXIT_USAGE, false, false }
+					if bad_cnt != nil { bad_cnt^ += 1 }
+					continue
+				}
+			} else if o.skip_bad {
+				if verr := engine.validate(rec, sp, ro); verr != nil {
+					if stream_direct { _ = out_stream_flush(osink) }
+					_ = report_tape_error(ci_rep, stderr_w, disp, verr, rec, sp, ignoring = true, place_src = src, place_off = rinfo.lo, no_snippet = no_snip)
+					if qw != nil && qw.active {
+						_ = quarantine_write_bad(qw, rec_no, disp, verr, rec, sp, alloc, src, rinfo.lo)
+					}
+					if bad_cnt != nil { bad_cnt^ += 1 }
+					continue
+				}
 			}
 			ecode, eok, eio := fmt_emit_record(dst_w, &cap_w, stream_direct, &fb_buf, o, sc, disp, rec, src, rinfo.lo, sp, to_sp, to_e, eff_fr, ro, wopts, to_one_doc, docs_written, &rec_emitted, &dropped, osink, stderr_w, ci_rep, cap_from_mem, no_snip, alloc, guard_yaml_fmt = guard_yaml_fmt)
 			if !eok { return ecode, false, eio }
@@ -1458,7 +1562,7 @@ fmt_one_file :: proc(
 			return fmt_write_fail(&cap_w, stream_direct, osink, ci_rep, stderr_w, disp, cap_from_mem)
 		}
 	}
-	dropped, key_fact, ferr := format_single_doc_to(dst_w, o, sc, src, sp, to_sp, ro, wopts, alloc, guard_yaml_key_fact = guard_yaml_fmt)
+	dropped, key_fact, ferr := format_single_doc_to(dst_w, o, sc, src, sp, to_sp, ro, wopts, alloc, guard_yaml_key_fact = guard_yaml_fmt, stderr_w = stderr_w, disp = disp)
 	if key_fact {
 		report_fmt_safety_refusal(ci_rep, stderr_w, disp, "yaml_key_fact", "YAML formatting would drop a key tag, anchor, or alias; refusing (use `edit` or an explicit conversion to drop it)")
 		return EXIT_RUNTIME, false, false

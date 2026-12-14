@@ -65,11 +65,16 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 	}
 	defer if to_one_doc && !stream_to_file && !fast_exit { bytes.buffer_destroy(&one_doc_buf) }
 	has_open_err, worst := false, EXIT_OK
-	docs_written, changed_count := 0, 0
+	docs_written, changed_count, total_bad := 0, 0, 0
+	qw: Quarantine_Writer
+	if o.quarantine != "" {
+		if !quarantine_open(&qw, o.quarantine, stderr_w, alloc, redact = len(o.redact_paths) > 0) { return EXIT_USAGE }
+	}
+	defer if qw.active { quarantine_close(&qw, stderr_w) }
 	has_rules := has_project_rules(o)
 
 	can_par_files := runner != nil && runner.threads > 0 && len(paths) >= 2 &&
-		!to_one_doc && !o.unbuffered && !o.explain_config &&
+		!to_one_doc && !o.unbuffered && !o.explain_config && !o.skip_bad && o.quarantine == "" &&
 		o.budget.memory == 0 && o.budget.steps == 0 && !paths_contain_stdin(paths)
 	if can_par_files && o.in_place && fmt_has_duplicate_targets(o, paths, alloc) {
 		can_par_files = false
@@ -102,7 +107,7 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 		sc, sc_ok := fmt_resolve_file_schema(file_o, &sc_cache, p, cli_schema, nil, stdin_override, stderr_w, alloc)
 		if !sc_ok { return EXIT_USAGE }
 		file_changed := false
-		code, oerr, io_fatal := fmt_one_file(file_o, sc, p, stdin_override, target_osink, stderr_w, runner, to_one_doc, &docs_written, alloc, fast_exit && pidx == len(paths) - 1, &file_changed, ci_ptr, vci.budget.alloc, validate_schema = cli_schema)
+		code, oerr, io_fatal := fmt_one_file(file_o, sc, p, stdin_override, target_osink, stderr_w, runner, to_one_doc, &docs_written, alloc, fast_exit && pidx == len(paths) - 1, &file_changed, ci_ptr, vci.budget.alloc, validate_schema = cli_schema, qw = &qw, bad_cnt = &total_bad)
 		if io_fatal { return report_stdout_error(stderr_w, target_osink.io_err) }
 		if file_changed { changed_count += 1 }
 		if oerr { has_open_err = true; continue }
@@ -115,8 +120,11 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 		if to_one_doc && code != EXIT_OK { break }
 	}
 	}
+	if total_bad > 0 && stderr_w.procedure != nil {
+		fmt.wprintf(stderr_w, "stury: %d bad record%s skipped\n", total_bad, "" if total_bad == 1 else "s")
+	}
 	if to_one_doc && !stream_to_file {
-		if worst == EXIT_OK && !has_open_err {
+		if worst == EXIT_OK && !has_open_err && !qw.write_failed {
 			if !out_stream_flush(&one_doc_osink) { return report_stdout_error(stderr_w, one_doc_osink.io_err) }
 			if bytes.buffer_length(&one_doc_buf) > 0 && !out_stream_bytes(&osink, bytes.buffer_to_bytes(&one_doc_buf)) {
 				return report_stdout_error(stderr_w, osink.io_err)
@@ -130,7 +138,12 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 	if !vci.use_ci && (o.check || o.in_place) && len(paths) > 1 && stderr_w.procedure != nil {
 		fmt.wprintf(stderr_w, "stury: %d of %d files %s\n", changed_count, len(paths), "would change" if o.check else "changed")
 	}
-	return EXIT_USAGE if has_open_err else worst
+	if has_open_err || qw.write_failed { return EXIT_USAGE }
+	if worst == EXIT_OK && total_bad > 0 {
+		rctx_set_commit_on_skip_bad(rctx)
+		return EXIT_RUNTIME
+	}
+	return worst
 }
 
 @(private = "file")

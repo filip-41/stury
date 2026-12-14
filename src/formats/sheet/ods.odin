@@ -537,6 +537,7 @@ ods_parse_content_xml :: proc(
 
 	in_cell := false
 	cell_is_covered := false
+	cell_has_formula := false
 	cell_depth := 0
 	cell_rep := u64(1)
 	cell_col_start := u64(0)
@@ -839,6 +840,9 @@ ods_parse_content_xml :: proc(
 						cell := Cell{kind = .Empty}
 						if in_bounds && !is_cov {
 							cell = ods_finish_cell(wb, ca.vtype, ca.val_attr_raw, ca.has_val_attr, "", false, budget) or_return
+							if ca.has_formula && cell.kind == .Empty {
+								wb.has_missing_cached_formulas = true
+							}
 						}
 						if !extra.has_bounds || row_rep > 0 {
 							ods_append_cell(&row_cells, &pending_empty_cols, cell, ca.rep, node_cell_cap, total_cells, budget) or_return
@@ -846,6 +850,7 @@ ods_parse_content_xml :: proc(
 					} else {
 						in_cell = true
 						cell_is_covered = is_cov || !in_bounds
+						cell_has_formula = ca.has_formula && in_bounds && !is_cov
 						cell_depth = xr.depth
 						cell_rep = ca.rep
 						cell_col_start = c_start
@@ -908,6 +913,9 @@ ods_parse_content_xml :: proc(
 				cell := Cell{kind = .Empty}
 				if !cell_is_covered {
 					cell = ods_finish_cell(wb, cell_vtype, val_attr_raw, has_val_attr, ods_cell_text_str(&cell_text), cell_text.p_count > 0, budget) or_return
+					if cell_has_formula && cell.kind == .Empty {
+						wb.has_missing_cached_formulas = true
+					}
 					if extra.cell_has_link {
 						commit_ods_link(wb, extra, cell_col_start, cell_rep, budget) or_return
 					}

@@ -640,6 +640,12 @@ xlsx_parse_worksheet :: proc(
 					v_text := text_accum_str(v_raw, v_has_raw, v_buf[:])
 					is_text := text_accum_str(is_raw, is_has_raw, is_buf[:])
 					cell := xlsx_finish_cell(wb, ss, styles, cell_type, cell_style, v_text, is_text, saw_v, saw_is, budget) or_return
+					if saw_f && cell.kind == .Empty {
+						wb.has_missing_cached_formulas = true
+						if len(ps.formulas) > 0 && ps.formulas[len(ps.formulas) - 1].row_num == u32(cur_row_num) && ps.formulas[len(ps.formulas) - 1].col == u32(cell_col) {
+							ps.formulas[len(ps.formulas) - 1].missing_value = true
+						}
+					}
 					if cell.kind != .Empty {
 						log_col := cell_col - col_lo_i
 						if log_col < 0 || log_col >= MAX_SHEET_COLS {

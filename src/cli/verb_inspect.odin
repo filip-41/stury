@@ -102,12 +102,12 @@ run_inspect :: proc(
 	has_open_err := false
 	has_exec_err := false
 	emitted_docs := 0
-	for p in paths {
-		if walk_report_unlisted(o, p, stderr_w) {
+	for raw_p in paths {
+		if walk_report_unlisted(o, raw_p, stderr_w) {
 			has_open_err = true
 			continue
 		}
-		fpc := file_policy_ctx_init(o, p, alloc)
+		p, fpc := file_policy_ctx_resolve(o, raw_p, alloc)
 		defer file_policy_ctx_destroy(&fpc)
 		file_o := fpc.opts
 

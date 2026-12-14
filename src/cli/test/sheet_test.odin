@@ -23,13 +23,13 @@ cli_p1_put32 :: proc(buf: ^[dynamic]u8, v: u32) {
 	append(buf, ..b[:])
 }
 
-@(private = "file")
+@(private)
 Zip_Entry :: struct {
 	name: string,
 	data: string,
 }
 
-@(private = "file")
+@(private)
 cli_p1_store_zip :: proc(entries: []Zip_Entry) -> []u8 {
 	out := make([dynamic]u8)
 	Rec :: struct{name: string, crc: u32, sz: u32, loc_off: u32}

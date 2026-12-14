@@ -11,6 +11,7 @@ import "stury:engine"
 import "stury:lang/jq"
 import "stury:lib/core/tape"
 import "stury:lib/query"
+import "stury:lib/schema/schema"
 import "stury:stury"
 
 @(private)
@@ -137,6 +138,8 @@ Shared_Query_State :: struct {
 	deferred_errs:       [dynamic]Deferred_Err,
 	budget_guard:        Locked_Allocator,
 	where_used_fallback: i32,
+	out_schema:          ^schema.Compiled,
+	rctx:                ^Run_Ctx,
 }
 
 @(private)

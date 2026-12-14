@@ -137,6 +137,14 @@ apply_config_to_options :: proc(o: ^Options, cfg: ^Project_Config) {
 		if d.lazy_quotes { o.dsv_tolerate += {.Bare_Quote}; o.dsv_in_set = true }
 		o.config_affected = true
 	}
+	if d.has_encoding && .Encoding not_in o.cli_set {
+		o.encoding, o.encoding_set = d.encoding, d.encoding != .Auto
+		o.config_affected = true
+	}
+	if d.has_encoding_lossy && .Encoding_Lossy not_in o.cli_set {
+		o.encoding_lossy = d.encoding_lossy
+		o.config_affected = true
+	}
 	if d.has_color && .Color not_in o.cli_set { o.color_mode = d.color; o.config_affected = true }
 	if len(d.lib_dirs) > 0 {
 		for ld in d.lib_dirs { append(&o.lib_dirs, ld) }
@@ -266,6 +274,9 @@ resolve_file_policy :: proc(
 		dsv_tolerate   = o.dsv_tolerate,
 		infer          = o.infer,
 		skip_bad       = o.skip_bad,
+		encoding       = o.encoding,
+		encoding_set   = o.encoding_set,
+		encoding_lossy = o.encoding_lossy,
 		redact_paths   = make([dynamic]string, 0, len(o.redact_paths), alloc),
 		indent         = o.indent,
 		indent_set     = o.indent_set,
@@ -327,6 +338,12 @@ resolve_file_policy :: proc(
 					}
 					if r.has_lazy_quotes && .Lazy_Quotes not_in o.cli_set {
 						if r.lazy_quotes { fp.dsv_tolerate += {.Bare_Quote}; fp.dsv_in_set = true } else { fp.dsv_tolerate -= {.Bare_Quote} }
+					}
+					if r.has_encoding && .Encoding not_in o.cli_set {
+						fp.encoding, fp.encoding_set, fp.encoding_from_rule = r.encoding, r.encoding != .Auto, true
+					}
+					if r.has_encoding_lossy && .Encoding_Lossy not_in o.cli_set {
+						fp.encoding_lossy = r.encoding_lossy
 					}
 					for rp in r.redact { append_unique_str(&fp.redact_paths, rp) }
 					if r.has_skip_bad && .Skip_Bad not_in o.cli_set { fp.skip_bad = r.skip_bad }
@@ -404,6 +421,11 @@ resolve_file_policy :: proc(
 			}
 		}
 	}
+	if !fp.encoding_from_rule && .Encoding not_in o.cli_set && .Encoding_Lossy not_in o.cli_set {
+		if fe, fe_ok := engine.entry_of_spec(fp.spec); fe_ok && fe.binary {
+			fp.encoding, fp.encoding_set, fp.encoding_lossy = .Auto, false, false
+		}
+	}
 	return fp
 }
 
@@ -431,6 +453,9 @@ options_with_policy :: proc(o: ^Options, fp: ^File_Policy) -> Options {
 	eff.dsv_tolerate = fp.dsv_tolerate
 	eff.infer = fp.infer
 	eff.skip_bad = fp.skip_bad
+	eff.encoding = fp.encoding
+	eff.encoding_set = fp.encoding_set
+	eff.encoding_lossy = fp.encoding_lossy
 	eff.redact_paths = fp.redact_paths
 	eff.indent = fp.indent
 	eff.indent_set = fp.indent_set
@@ -717,8 +742,13 @@ schema_table_without_schema :: proc(file_o: ^Options, path: string, stderr_w: io
 // `schema_array_for_file` for an already-resolved entry.
 @(private)
 schema_array_for_entry :: proc(o: ^Options, e: engine.Format_Entry) -> bool {
+	if o.records { return false }
+	if o.slurp { return true }
 	if e.family == .Sheet {
 		return !o.sheet_in.all_sheets && !o.dsv_in.no_header && !o.sheet_in.no_header
+	}
+	if e.family == .Parquet || e.family == .Arrow {
+		return true
 	}
 	return e.tabular
 }

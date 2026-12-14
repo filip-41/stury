@@ -132,7 +132,7 @@ xc_finish_writers :: proc(c: ^Xc_Emit_Ctx, stderr_w: io.Writer, flush_render: bo
 			cw := c.cw
 			c.cw = nil
 			if flush_render {
-				cerr, cmsg := columnar_writer_end(cw)
+				cerr, cmsg, _ := columnar_writer_end(cw, stderr_w)
 				if cerr != nil {
 					if ioe, is_io := cerr.(io.Error); is_io {
 						if cmsg != "" { delete(cmsg, c.alloc) }

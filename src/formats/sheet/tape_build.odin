@@ -61,6 +61,9 @@ workbook_doc_flags :: proc "contextless" (wb: ^Parsed_Workbook) -> (flags: tape.
 	if wb.has_formulas {
 		flags += {.Formulas}
 	}
+	if wb.has_missing_cached_formulas {
+		flags += {.Missing_Cached_Formulas}
+	}
 	if wb.has_merges {
 		flags += {.Merged_Cells}
 	}

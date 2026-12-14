@@ -275,10 +275,14 @@ map_rule_to_parquet_type :: proc "contextless" (n: ^rules.Node, se: ^Schema_Elem
 			se.phys_type, se.converted, se.logical = .Int32, .Date, {kind = .Date}
 			return true
 		case .Time:
-			se.phys_type, se.converted, se.logical = .Int64, .Time_Micros, {kind = .Time, is_utc = n.scalar.with_tz, time_unit = .Micros}
+			se.phys_type = .Int64
+			se.converted = .Time_Micros if n.scalar.with_tz else .None
+			se.logical = {kind = .Time, is_utc = n.scalar.with_tz, time_unit = .Micros}
 			return true
 		case .Timestamp:
-			se.phys_type, se.converted, se.logical = .Int64, .Timestamp_Micros, {kind = .Timestamp, is_utc = n.scalar.with_tz, time_unit = .Micros}
+			se.phys_type = .Int64
+			se.converted = .Timestamp_Micros if n.scalar.with_tz else .None
+			se.logical = {kind = .Timestamp, is_utc = n.scalar.with_tz, time_unit = .Micros}
 			return true
 		}
 	}
@@ -299,18 +303,28 @@ map_rule_to_parquet_type :: proc "contextless" (n: ^rules.Node, se: ^Schema_Elem
 		se.phys_type = .Double
 		return true
 	case non_null == {.String}:
-		if n.rules.format == "uuid" {
+		switch n.rules.format {
+		case "uuid":
 			se.phys_type = .Fixed_Len_Byte_Array
 			se.type_length = 16
 			se.logical = {kind = .Uuid}
+			return true
+		case "date":
+			se.phys_type, se.converted, se.logical = .Int32, .Date, {kind = .Date}
+			return true
+		case "date-time":
+			se.phys_type, se.converted, se.logical = .Int64, .Timestamp_Micros, {kind = .Timestamp, is_utc = true, time_unit = .Micros}
+			return true
+		case "time":
+			se.phys_type, se.converted, se.logical = .Int64, .None, {kind = .Time, is_utc = false, time_unit = .Micros}
 			return true
 		}
 		se.phys_type = .Byte_Array
 		se.converted = .Utf8
 		se.logical = {kind = .String}
 		return true
-	case non_null == {.Bytes}:
-		if n.rules.min_length > 0 && n.rules.max_length == n.rules.min_length && n.rules.min_length <= u64(max(i32)) {
+	case non_null == {.Bytes} || non_null == {.Bytes, .String}:
+		if non_null == {.Bytes} && n.rules.min_length > 0 && n.rules.max_length == n.rules.min_length && n.rules.min_length <= u64(max(i32)) {
 			se.phys_type = .Fixed_Len_Byte_Array
 			se.type_length = i32(n.rules.min_length)
 		} else {

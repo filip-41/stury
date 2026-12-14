@@ -5,6 +5,8 @@ import "core:strconv"
 import "core:strings"
 import "core:unicode"
 import "core:unicode/utf8"
+import "stury:lib/base/spell"
+import "stury:lib/core/tape"
 import "stury:lib/query"
 
 // SQL expression operators: `IN`, `BETWEEN`, `LIKE`/`ILIKE`, `CASE`, `CAST`/`TRY_CAST`, and `value_to_text`.
@@ -391,6 +393,82 @@ eval_cast :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 			if e.try_cast { return query.NULL, true }
 			return ec_fail(ec, .Failed, "cannot CAST value to BOOL")
 		}
+	case .Date:
+		if vt != .String {
+			if e.try_cast { return query.NULL, true }
+			return ec_fail(ec, .Failed, "cannot CAST value to DATE")
+		}
+		s := strings.trim_space(query.text_of(v))
+		days, consumed, dok := spell.parse_date_days_prefix(s)
+		if !dok || (consumed < len(s) && s[consumed] != 'T' && s[consumed] != 't' && s[consumed] != ' ') {
+			if e.try_cast { return query.NULL, true }
+			return ec_fail(ec, .Failed, "invalid date string in CAST(... AS DATE)")
+		}
+		if consumed < len(s) {
+			if _, _, tsok := spell.parse_timestamp(s, 6); !tsok {
+				if e.try_cast { return query.NULL, true }
+				return ec_fail(ec, .Failed, "invalid date string in CAST(... AS DATE)")
+			}
+		}
+		dbuf: [32]u8
+		dn, fok := spell.format_date_days(days, dbuf[:])
+		if !fok {
+			if e.try_cast { return query.NULL, true }
+			return ec_fail(ec, .Failed, "out-of-range date in CAST(... AS DATE)")
+		}
+		dv, dst := query.date_tagged_value(h, string(dbuf[:dn]), .Local_Date)
+		if dst != .Ok { return ec_fail_heap(ec) }
+		return dv, true
+	case .Time:
+		if vt != .String {
+			if e.try_cast { return query.NULL, true }
+			return ec_fail(ec, .Failed, "cannot CAST value to TIME")
+		}
+		s := strings.trim_space(query.text_of(v))
+		tv, _, tok := spell.parse_time_of_day(s, 6)
+		if !tok {
+			if e.try_cast { return query.NULL, true }
+			return ec_fail(ec, .Failed, "invalid time string in CAST(... AS TIME)")
+		}
+		tbuf: [32]u8
+		tn, fok := spell.format_time_of_day(tv, 6, false, tbuf[:])
+		if !fok {
+			if e.try_cast { return query.NULL, true }
+			return ec_fail(ec, .Failed, "invalid time in CAST(... AS TIME)")
+		}
+		dv, dst := query.date_tagged_value(h, string(tbuf[:tn]), .Local_Time)
+		if dst != .Ok { return ec_fail_heap(ec) }
+		return dv, true
+	case .Timestamp, .Timestamp_Tz:
+		if vt != .String {
+			if e.try_cast { return query.NULL, true }
+			return ec_fail(ec, .Failed, "cannot CAST value to TIMESTAMP")
+		}
+		s := strings.trim_space(query.text_of(v))
+		ts, has_off, tok := spell.parse_timestamp(s, 6)
+		if !tok {
+			// Also accept bare YYYY-MM-DD promoted to midnight timestamp.
+			if days, dok := spell.parse_date_days(s); dok {
+				ts = days * 86_400_000_000
+				has_off = e.cast_type == .Timestamp_Tz
+				tok = true
+			}
+		}
+		if !tok {
+			if e.try_cast { return query.NULL, true }
+			return ec_fail(ec, .Failed, "invalid timestamp string in CAST(... AS TIMESTAMP)")
+		}
+		is_utc := e.cast_type == .Timestamp_Tz || has_off
+		tsbuf: [64]u8
+		tsn, fok := spell.format_timestamp(ts, 6, is_utc, tsbuf[:])
+		if !fok {
+			if e.try_cast { return query.NULL, true }
+			return ec_fail(ec, .Failed, "out-of-range timestamp in CAST(... AS TIMESTAMP)")
+		}
+		dk := tape.Date_Kind.Datetime if is_utc else .Local_Datetime
+		dv, dst := query.date_tagged_value(h, string(tsbuf[:tsn]), dk)
+		if dst != .Ok { return ec_fail_heap(ec) }
+		return dv, true
 	}
 	return query.NULL, true
 }

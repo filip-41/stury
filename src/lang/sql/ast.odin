@@ -392,6 +392,10 @@ Cast_Type :: enum u8 {
 	Float,
 	Text,
 	Bool,
+	Date,
+	Time,
+	Timestamp,
+	Timestamp_Tz,
 }
 
 @(private)

@@ -359,7 +359,9 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{is_diff && o.compat != .None && !((cmd == .Schema && sv == .Diff) || o.diff_shape || (o.old_schema != "" && o.new_schema != "")), "--compat requires two schemas (--old-schema/--new-schema, --shape, or schema diff)"},
 		{o.config_json && cmd != .Config, "--json only applies to config; use --report json for check and --report ndjson for diff"},
 		{o.facts && cmd != .Diff && cmd != .Fmt && cmd != .Run && !(cmd == .Edit && has_edit_patch), "--facts only applies to queries, diff, fmt, and edit --patch/--merge-patch"},
-		{o.with_attrs && cmd != .Run && cmd != .Fmt, "--with-attrs only applies to queries and fmt"},
+		{o.records && !is_check && !(cmd == .Schema && sv == .Infer), "--records only applies to check and schema infer"},
+		{o.records && o.slurp, "--records and -s/--slurp are mutually exclusive"},
+		{o.with_attrs && cmd != .Run && cmd != .Fmt && !(cmd == .Schema && sv == .Infer), "--with-attrs only applies to queries, fmt, and schema infer"},
 		{(.Xml_Mixed in o.cli_set) && cmd != .Run && cmd != .Fmt, "--xml-mixed only applies to queries and fmt"},
 		{o.with_attrs && (o.xpath || o.css), "--with-attrs cannot be combined with --xpath or --css"},
 		{(o.old_schema != "" || o.new_schema != "") && !is_diff, "--old-schema and --new-schema only apply to diff and schema diff"},
@@ -386,13 +388,24 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.compress != .None && (is_check || cmd == .Config || cmd == .Serve || cmd == .Completions), "--compress does not apply to this command"},
 		{o.compress != .None && (o.check || o.diff_preview), "--compress cannot be combined with --check or --diff"},
 		{o.compress == .Auto && !o.in_place, "--compress auto requires --in-place"},
-		{cmd == .Run && o.schema_file != "" && o.xml_arrays != .Schema, "--schema on query runs requires --xml-arrays schema (use check --schema to validate)"},
-		{cmd == .Run && (o.schema_ref != "" || len(o.schema_ref_maps) > 0 || o.schema_draft != nil || o.format_assert || o.no_formats != {}) && o.xml_arrays != .Schema, "--schema-ref, --schema-draft, --format-assert, and --no-format on query runs require --xml-arrays schema --schema <file>"},
 		{len(o.with_sources) > 0 && cmd != .Run && !(is_check && has_cf), "--with can only be used with query execution or check --filter"},
 		{len(o.with_sources) > 0 && o.jsonpath, "--with cannot be combined with --jsonpath"},
 		{len(o.with_sources) > 0 && o.stream, "--with cannot be combined with --stream"},
 	}
 	for r in rules { if r.bad { return strings.clone(r.msg, a) } }
+	to_col_schema := false
+	if o.has_to {
+		if te, tok := engine.entry_of_spec(o.to_spec); tok && (te.family == .Parquet || te.family == .Arrow) {
+			to_col_schema = true
+		}
+	}
+	allow_run_schema := o.xml_arrays == .Schema || to_col_schema
+	if cmd == .Run && o.schema_file != "" && !allow_run_schema {
+		return strings.clone("--schema on query runs requires --to parquet|arrow or --xml-arrays schema (use check --schema to validate)", a)
+	}
+	if cmd == .Run && (o.schema_ref != "" || len(o.schema_ref_maps) > 0 || o.schema_draft != nil || o.format_assert || o.no_formats != {}) && !allow_run_schema {
+		return strings.clone("--schema-ref, --schema-draft, --format-assert, and --no-format on query runs require --to parquet|arrow or --xml-arrays schema with --schema <file>", a)
+	}
 	for ws in o.with_sources {
 		if has_var_spec(o.vars[:], ws.name) {
 			return fmt.aprintf("--with variable %q conflicts with --arg/--argjson/--rawfile/--slurpfile", ws.name, allocator = a)
@@ -409,7 +422,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 	// Single-file commands normalize into `o.sheet_in`; multi-file commands validate conflicts upfront
 	// and resolve each file's fragment via `resolve_file_sheet_fragment` at open time.
 	// `diff` handles per-side fragments in `verb_diff.odin`; `--with` / SQL URIs handle theirs in `query_preload.odin`.
-	if len(o.files) > 0 && cmd != .Diff && cmd != .Inspect {
+	if len(o.files) > 0 && cmd != .Diff {
 		sheet_table_conflict := o.schema_table != "" && !(o.schema_file != "" && is_ddl_schema_path(o.schema_file))
 		if len(o.files) == 1 {
 			if fpath, frag, has_frag := split_sheet_fragment_for_spec(o.files[0], o.has_from, o.from_spec); has_frag {
@@ -527,9 +540,8 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.invalid && !is_sample, "--invalid only applies to schema sample"},
 		{o.schema_package_set && !is_odin, "--package only applies to schema odin"},
 		{cmd == .Fmt && o.color_mode != .Auto && !o.diff_preview && o.to_render != .Table, "--color-output/--monochrome-output only apply to fmt with --diff or --to table"},
-		{cmd == .Fmt && (o.skip_bad || o.quarantine != ""), "--skip-bad and --quarantine only apply to filter runs and check"},
 		{cmd == .Edit && has_edit_patch && (o.seq || len(o.vars) > 0 || len(o.lib_dirs) > 0), "--seq, -L, and --arg/--argjson/--rawfile/--slurpfile cannot be combined with edit --patch/--merge-patch"},
-		{o.schema_table != "" && !is_check && cmd != .Fmt && cmd != .Diff && !(cmd == .Schema && (sv == .Sample || sv == .Odin || sv == .Diff)), "--table only applies to check, fmt, diff, and schema sample/odin/diff with a SQL DDL schema"},
+		{o.schema_table != "" && !is_check && cmd != .Fmt && cmd != .Diff && !(cmd == .Schema && (sv == .Sample || sv == .Odin || sv == .Diff)) && !(cmd == .Run && o.schema_file != "" && is_ddl_schema_path(o.schema_file)), "--table only applies to check, fmt, diff, schema sample/odin/diff, and query --to parquet|arrow with a SQL DDL schema"},
 		{o.schema_table != "" && is_diff && o.old_schema == "" && o.new_schema == "" && !(cmd == .Schema && sv == .Diff && !o.diff_shape), "--table requires a schema (--schema, --old-schema/--new-schema, or schema diff files)"},
 		{(cmd == .Edit || cmd == .Fmt) && o.in_place && o.check, "--in-place rewrites each file; --check only reads it"},
 		{(cmd == .Edit || cmd == .Fmt) && o.in_place && o.diff_preview, "--in-place and --diff are mutually exclusive"},
@@ -597,7 +609,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 	if is_diff && (o.has_to || has_raw_opt || has_dsv_out_opt || o.out_sheet != "" || o.sheet_out_flags != {} || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || has_prov || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0 || o.skip_bad || o.quarantine != "" || o.budget.steps > 0) {
 		return fmt.aprintf("%s does not apply to diff", first_bad_opt(o), allocator = a)
 	}
-	if is_infer && (o.out_sheet != "" || o.sheet_out_flags != {} || o.schema_file != "" || o.schema_table != "" || o.schema_ref != "" || len(o.schema_ref_maps) > 0 || o.schema_draft != nil || o.format_assert || o.no_formats != {} || o.skip_bad || o.quarantine != "" || o.budget.steps > 0 || has_raw_opt || o.color_mode != .Auto || o.grow_header || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || has_prov || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0) {
+	if is_infer && (o.out_sheet != "" || o.sheet_out_flags != {} || o.schema_file != "" || o.schema_table != "" || o.schema_ref != "" || len(o.schema_ref_maps) > 0 || o.schema_draft != nil || o.format_assert || o.no_formats != {} || o.budget.steps > 0 || has_raw_opt || o.color_mode != .Auto || o.grow_header || o.null_input || o.raw_input || o.from_file || o.exit_status || o.stream || o.stream_errors || has_prov || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0) {
 		return fmt.aprintf("%s does not apply to schema infer", first_bad_opt(o), allocator = a)
 	}
 	if is_sample && (o.out_sheet != "" || o.sheet_out_flags != {} || o.skip_bad || o.quarantine != "" || o.budget.steps > 0 || o.seq || (.Unread_Entities in o.cli_set) || (.Non_Finite in o.cli_set) || o.grow_header || has_raw_opt || o.color_mode != .Auto || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || has_prov || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0) {
@@ -606,7 +618,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 	if is_odin && (o.has_to || has_layout_opt || has_raw_opt || o.color_mode != .Auto || has_dsv_out_opt || o.out_sheet != "" || o.sheet_out_flags != {} || o.skip_bad || o.quarantine != "" || o.budget.steps > 0 || o.seq || (.Unread_Entities in o.cli_set) || (.Non_Finite in o.cli_set) || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || has_prov || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0) {
 		return fmt.aprintf("%s does not apply to schema odin", first_bad_opt(o), allocator = a)
 	}
-	if cmd == .Inspect && (has_raw_opt || (o.color_mode != .Auto && o.to_render != .Table) || o.out_sheet != "" || o.sheet_out_flags != {} || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || has_prov || o.explain || o.each || o.skip_bad || o.quarantine != "" || o.schema_file != "" || o.schema_table != "" || o.schema_ref != "" || len(o.schema_ref_maps) > 0 || o.schema_draft != nil || o.format_assert || o.no_formats != {} || o.budget.steps > 0 || len(o.vars) > 0 || len(o.lib_dirs) > 0 || o.seq || o.xml_arrays_set || (.Unread_Entities in o.cli_set) || (.Non_Finite in o.cli_set) || o.yaml_schema_set || o.sheet_in.sheet != "" || o.sheet_in.all_sheets || o.sheet_in.header_row != 0 || o.sheet_in.flags != {} || o.grow_header) {
+	if cmd == .Inspect && (has_raw_opt || (o.color_mode != .Auto && o.to_render != .Table) || o.out_sheet != "" || o.sheet_out_flags != {} || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || has_prov || o.explain || o.each || o.skip_bad || o.quarantine != "" || o.schema_file != "" || o.schema_table != "" || o.schema_ref != "" || len(o.schema_ref_maps) > 0 || o.schema_draft != nil || o.format_assert || o.no_formats != {} || o.budget.steps > 0 || len(o.vars) > 0 || len(o.lib_dirs) > 0 || o.seq || o.xml_arrays_set || (.Unread_Entities in o.cli_set) || (.Non_Finite in o.cli_set) || o.yaml_schema_set || o.sheet_in.all_sheets || o.sheet_in.selector != .Sheet || (.Fill_Merged in o.sheet_in.flags) || o.grow_header) {
 		return fmt.aprintf("%s does not apply to inspect", first_bad_opt(o), allocator = a)
 	}
 	filter_from_stdin := o.from_file && ((is_check && o.check_filter == "-") || (!is_check && o.filter == "-"))

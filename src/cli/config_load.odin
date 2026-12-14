@@ -216,6 +216,8 @@ load_config_defaults :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File),
 	if model.was_set(m, Config_Defaults, d.set, "no_header") { cd.has_no_header, cd.no_header = true, d.no_header }
 	if model.was_set(m, Config_Defaults, d.set, "ragged") { cd.has_ragged, cd.ragged = true, d.ragged }
 	if model.was_set(m, Config_Defaults, d.set, "lazy_quotes") { cd.has_lazy_quotes, cd.lazy_quotes = true, d.lazy_quotes }
+	if model.was_set(m, Config_Defaults, d.set, "encoding") { cd.has_encoding, cd.encoding = true, engine.Encoding(d.encoding) }
+	if model.was_set(m, Config_Defaults, d.set, "encoding_lossy") { cd.has_encoding_lossy, cd.encoding_lossy = true, d.encoding_lossy }
 	if model.was_set(m, Config_Defaults, d.set, "color") { cd.has_color, cd.color = true, Color_Mode(d.color) }
 	if model.was_set(m, Config_Defaults, d.set, "lib_dirs") && len(d.lib_dirs) > 0 {
 		dirs, derr := make([]string, len(d.lib_dirs), lc.aa)
@@ -406,6 +408,8 @@ load_config_rules :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), ra
 		if model.was_set(m, Config_Rule, r.set, "no_header") { cr.has_no_header, cr.no_header = true, r.no_header }
 		if model.was_set(m, Config_Rule, r.set, "ragged") { cr.has_ragged, cr.ragged = true, r.ragged }
 		if model.was_set(m, Config_Rule, r.set, "lazy_quotes") { cr.has_lazy_quotes, cr.lazy_quotes = true, r.lazy_quotes }
+		if model.was_set(m, Config_Rule, r.set, "encoding") { cr.has_encoding, cr.encoding = true, engine.Encoding(r.encoding) }
+		if model.was_set(m, Config_Rule, r.set, "encoding_lossy") { cr.has_encoding_lossy, cr.encoding_lossy = true, r.encoding_lossy }
 		if model.was_set(m, Config_Rule, r.set, "redact") && len(r.redact) > 0 {
 			if !validate_redact_list(lc, base_ptr, r.redact) { return false }
 			cr.redact = r.redact
@@ -500,6 +504,13 @@ load_config_rules :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), ra
 				if fe.family != .Sheet && has_sheet_only {
 					msg := fmt.aprintf("spreadsheet options apply only to XLSX/ODS format, not format %q", cr.format_name, allocator = lc.alloc)
 					print_config_error_field(lc, base_ptr, "format", msg)
+					delete(msg, lc.alloc)
+					return false
+				}
+				if fe.binary && ((cr.has_encoding && cr.encoding != .Auto) || (cr.has_encoding_lossy && cr.encoding_lossy)) {
+					bad_k := "encoding" if (cr.has_encoding && cr.encoding != .Auto) else "encoding_lossy"
+					msg := fmt.aprintf("%s applies only to text formats, not binary format %q", bad_k, cr.format_name, allocator = lc.alloc)
+					print_config_error_field(lc, base_ptr, bad_k, msg)
 					delete(msg, lc.alloc)
 					return false
 				}

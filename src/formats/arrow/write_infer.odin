@@ -4,6 +4,7 @@ import "base:intrinsics"
 import "base:runtime"
 import "core:slice"
 import "core:strings"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
 
@@ -11,11 +12,13 @@ import ops_write "stury:lib/ops/write"
 
 @(private)
 Inferred_Field :: struct {
-	name:     string,
-	kind:     Type_Kind,
-	num:      tape.Number_Domain,
-	nullable: bool,
-	seen:     bool,
+	name:       string,
+	kind:       Type_Kind,
+	num:        tape.Number_Domain,
+	date_kind:  tape.Date_Kind,
+	date_mixed: bool,
+	nullable:   bool,
+	seen:       bool,
 	// For List (1 elem) or Struct (named subfields):
 	elem:     ^Inferred_Field,
 	children: [dynamic]^Inferred_Field,
@@ -56,6 +59,39 @@ alloc_inferred_field :: proc(name: string, nullable: bool, a: runtime.Allocator)
 	return nf, nil
 }
 
+@(private, require_results)
+infer_arrow_node_date_kind :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> tape.Date_Kind {
+	if .Dates not_in doc.flags {
+		return .None
+	}
+	dk := tape.date_kind(doc, at)
+	if dk == .None {
+		return .None
+	}
+	// Verify spelling parses cleanly for the tagged kind before upgrading the Arrow column type.
+	buf: [64]u8 = ---
+	s, ok := tape.node_text(doc, at, buf[:])
+	if !ok {
+		return .None
+	}
+	switch dk {
+	case .None:
+		return .None
+	case .Local_Date:
+		d, dok := spell.parse_date_days(s)
+		return .Local_Date if (dok && d >= i64(min(i32)) && d <= i64(max(i32))) else .None
+	case .Local_Time:
+		_, _, tok := spell.parse_time_of_day(s, 6)
+		return .Local_Time if tok else .None
+	case .Local_Datetime:
+		_, _, tok := spell.parse_timestamp(s, 6)
+		return .Local_Datetime if tok else .None
+	case .Datetime:
+		_, _, tok := spell.parse_timestamp(s, 6)
+		return .Datetime if tok else .None
+	}
+	return .None
+}
 @(private = "file", require_results)
 infer_merge_number :: #force_inline proc(
 	doc: ^tape.Document,
@@ -109,10 +145,15 @@ infer_merge_value :: proc(
 	case .Number:
 		return infer_merge_number(doc, doc.src, at, t, fast_text_num, dst)
 	case .String, .Plain:
+		dk := infer_arrow_node_date_kind(doc, at)
 		if !dst.seen || dst.kind == .Null {
 			dst.kind, dst.seen = .Utf8, true
+			dst.date_kind = dk
 		} else if dst.kind != .Utf8 {
 			return ops_write.Refused{at, .No_Spelling}
+		} else if !dst.date_mixed && dst.date_kind != dk {
+			dst.date_kind = .None
+			dst.date_mixed = true
 		}
 		return nil
 	case .Bytes:
@@ -254,8 +295,33 @@ materialize_inferred_field :: proc(inf: ^Inferred_Field, a: runtime.Allocator) -
 	case .Float:
 		f.precision = .Double
 	}
+	if f.kind == .Utf8 && !inf.date_mixed && inf.date_kind != .None {
+		switch inf.date_kind {
+		case .None:
+		case .Local_Date:
+			f.kind = .Date
+			f.date_unit = .Day
+		case .Local_Time:
+			f.kind = .Time
+			f.time_unit = .Microsecond
+			f.bit_width = 64
+		case .Local_Datetime:
+			f.kind = .Timestamp
+			f.time_unit = .Microsecond
+		case .Datetime:
+			f.kind = .Timestamp
+			f.time_unit = .Microsecond
+			tz, terr := strings.clone("UTC", a)
+			if terr != nil || len(tz) != 3 || raw_data(tz) == nil {
+				delete(tz, a)
+				return {}, terr if terr != nil else .Out_Of_Memory
+			}
+			f.timezone = tz
+		}
+	}
 	defer if err != nil {
 		if f.name_owned { delete(f.name, a) }
+		if len(f.timezone) > 0 { delete(f.timezone, a) }
 		destroy_fields(f.children, a)
 	}
 	if f.kind == .List && inf.elem != nil {
@@ -467,10 +533,15 @@ infer_table_schema :: proc(
 				case .Number:
 					infer_merge_number(doc, src, cell_at, t, fast_text_num, dst) or_return
 				case .String, .Plain:
+					dk := infer_arrow_node_date_kind(doc, cell_at)
 					if !dst.seen || dst.kind == .Null {
 						dst.kind, dst.seen = .Utf8, true
+						dst.date_kind = dk
 					} else if dst.kind != .Utf8 {
 						return {}, ops_write.Refused{cell_at, .No_Spelling}
+					} else if !dst.date_mixed && dst.date_kind != dk {
+						dst.date_kind = .None
+						dst.date_mixed = true
 					}
 				case .Bytes:
 					if !dst.seen || dst.kind == .Null {

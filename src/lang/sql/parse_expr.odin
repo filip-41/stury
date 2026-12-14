@@ -400,7 +400,7 @@ parse_postfix :: proc(p: ^Parser) -> ^Expr {
 parse_cast_type :: proc(p: ^Parser) -> (Cast_Type, bool) {
 	tok := p.cur
 	if tok.kind != .Ident {
-		p_fail(p, .Syntax, "expected type name (INT, FLOAT, TEXT, BOOL)", tok)
+		p_fail(p, .Syntax, "expected type name (INT, FLOAT, TEXT, BOOL, DATE, TIME, TIMESTAMP)", tok)
 		return .Int, false
 	}
 	raw := token_raw(p.src, tok)
@@ -422,8 +422,33 @@ parse_cast_type :: proc(p: ^Parser) -> (Cast_Type, bool) {
 		return .Text, p.err.kind == .None
 	case ascii_eq_fold(raw, "BOOL"), ascii_eq_fold(raw, "BOOLEAN"):
 		return .Bool, true
+	case ascii_eq_fold(raw, "DATE"):
+		return .Date, true
+	case ascii_eq_fold(raw, "TIME"):
+		return .Time, true
+	case ascii_eq_fold(raw, "TIMESTAMPTZ"):
+		return .Timestamp_Tz, true
+	case ascii_eq_fold(raw, "TIMESTAMP"), ascii_eq_fold(raw, "DATETIME"):
+		// Handle optional `WITH TIME ZONE` / `WITHOUT TIME ZONE`.
+		if p.cur.kind == .Ident {
+			next_raw := token_raw(p.src, p.cur)
+			if ascii_eq_fold(next_raw, "WITH") || ascii_eq_fold(next_raw, "WITHOUT") {
+				with_tz := ascii_eq_fold(next_raw, "WITH")
+				p_advance(p)
+				if p.cur.kind == .Ident && ascii_eq_fold(token_raw(p.src, p.cur), "TIME") {
+					p_advance(p)
+					if p.cur.kind == .Ident && ascii_eq_fold(token_raw(p.src, p.cur), "ZONE") {
+						p_advance(p)
+						return .Timestamp_Tz if with_tz else .Timestamp, true
+					}
+				}
+				p_fail(p, .Syntax, "expected TIME ZONE after WITH/WITHOUT", p.cur)
+				return .Timestamp, false
+			}
+		}
+		return .Timestamp, true
 	}
-	p_fail(p, .Syntax, "unsupported CAST target type (supported: INT, FLOAT, TEXT, BOOL)", tok)
+	p_fail(p, .Syntax, "unsupported CAST target type (supported: INT, FLOAT, TEXT, BOOL, DATE, TIME, TIMESTAMP)", tok)
 	return .Int, false
 }
 

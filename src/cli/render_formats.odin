@@ -10,14 +10,17 @@ import "stury:engine"
 import "stury:lang/jq"
 import "stury:lib/core/tape"
 import "stury:lib/query"
+import "stury:lib/schema/schema"
 
 @(private = "file")
 value_date_kind :: proc(h: ^query.Heap, v: query.Value) -> tape.Date_Kind {
-	if v.kind == .Node {
-		if db := (^query.Doc_Block)(v.p); db != nil {
-			return tape.date_kind(&db.doc, tape.Node_Index(v.n))
+	if d, at, ok := query.value_origin_doc(v); ok && d != nil {
+		if dk := tape.date_kind(d, at); dk != .None {
+			return dk
 		}
-		return .None
+		if v.kind == .Node {
+			return .None
+		}
 	}
 	if !query.value_may_have_facts(v) {
 		return .None
@@ -348,6 +351,8 @@ Columnar_Writer :: struct {
 	failed:          bool,
 	err:             engine.Write_Error,
 	sink:            io.Writer,
+	out_schema:      ^schema.Compiled,
+	out_opts:        ^Options,
 	allocator:       runtime.Allocator,
 }
 
@@ -399,34 +404,77 @@ columnar_writer_drop :: proc(cw: ^Columnar_Writer) {
 }
 
 @(private)
-columnar_writer_end :: proc(cw: ^Columnar_Writer) -> (err: engine.Write_Error, msg: string) {
-	if cw == nil { return nil, "" }
+columnar_writer_end :: proc(cw: ^Columnar_Writer, stderr_w: io.Writer = {}) -> (err: engine.Write_Error, msg: string, schema_failed: bool) {
+	if cw == nil { return nil, "", false }
 	defer columnar_writer_drop(cw)
-	if cw.failed { return nil, "" }
+	if cw.failed { return nil, "", false }
 	if !engine.token_tape_done(&cw.tokens) {
-		return engine.Write_Refused{tape.Node_Index(cw.tokens.seq.taken), .Malformed}, ""
+		return engine.Write_Refused{tape.Node_Index(cw.tokens.seq.taken), .Malformed}, "", false
 	}
 	doc, derr := engine.token_tape_document(&cw.tokens)
-	if derr != nil { return derr, "" }
+	if derr != nil { return derr, "", false }
 	if cw.has_dates {
 		doc.flags += {.Dates}
 	}
 	wopts := cw.write_opts
 	wopts.node = tape.Node_Index(1) if cw.count == 1 else tape.ROOT
-	_, werr := engine.write_to(cw.sink, &doc, cw.to_spec, wopts, cw.allocator)
+	schema_desc: ^engine.Schema_Description
+	if cw.out_schema != nil && cw.out_schema.description != nil {
+		desc := cw.out_schema.description
+		schema_desc = desc
+		// Validate the assembled table output against `--schema` before writing columnar bytes.
+		table_root := tape.Node_Index(1) if (cw.count == 1 && len(doc.nodes) > 1 && doc.nodes[1].kind == .Array) else tape.ROOT
+		root_is_arr := engine.schema_root_is_array(desc)
+		check_sink: engine.Check_Sink
+		engine.check_sink_init(&check_sink, cw.allocator)
+		defer engine.check_sink_destroy(&check_sink)
+		skip_fmts := cw.out_opts.no_formats if cw.out_opts != nil else {}
+		chk_budget := cw.out_opts.budget if cw.out_opts != nil else {}
+		valid_all := true
+		if root_is_arr {
+			res := engine.check_document_node(&doc, table_root, &cw.out_schema.plan, {best_match = true, skip_formats = skip_fmts, budget = chk_budget}, &check_sink, cw.allocator)
+			valid_all = res.valid
+			engine.check_result_destroy(&res)
+		} else if int(table_root) < len(doc.nodes) && doc.nodes[table_root].kind == .Array {
+			cur := table_root + 1
+			end := tape.node_after(&doc, table_root)
+			for cur < end {
+				res := engine.check_document_node(&doc, cur, &cw.out_schema.plan, {best_match = true, skip_formats = skip_fmts, budget = chk_budget}, &check_sink, cw.allocator)
+				if !res.valid { valid_all = false }
+				engine.check_result_destroy(&res)
+				cur = tape.node_after(&doc, cur)
+			}
+		} else {
+			res := engine.check_document_node(&doc, wopts.node, &cw.out_schema.plan, {best_match = true, skip_formats = skip_fmts, budget = chk_budget}, &check_sink, cw.allocator)
+			valid_all = res.valid
+			engine.check_result_destroy(&res)
+		}
+		if !valid_all {
+			if stderr_w.procedure != nil {
+				for ce in check_sink.entries {
+					loc := ce.instance_location if ce.instance_location != "" else "/"
+					emsg, _ := schema.error_message(ce, cw.allocator)
+					fmt.wprintf(stderr_w, "stury: schema error: %s at %s\n", emsg, loc)
+					delete(emsg, cw.allocator)
+				}
+			}
+			return nil, "", true
+		}
+	}
+	_, werr := engine.write_to(cw.sink, &doc, cw.to_spec, wopts, cw.allocator, schema_desc = schema_desc)
 	if werr != nil {
 		if _, is_io := werr.(io.Error); !is_io {
-			return werr, write_error_string_ctx(werr, &doc, cw.to_spec, cw.allocator, wopts.node)
+			return werr, write_error_string_ctx(werr, &doc, cw.to_spec, cw.allocator, wopts.node), false
 		}
-		return werr, ""
+		return werr, "", false
 	}
 	if !cw.is_binary && wopts.indent == 0 && !wopts.tab {
 		nl := [1]u8{'\n'}
 		if !write_all_to(cw.sink, nl[:]) {
-			return io.Error.Short_Write, ""
+			return io.Error.Short_Write, "", false
 		}
 	}
-	return nil, ""
+	return nil, "", false
 }
 
 @(private)

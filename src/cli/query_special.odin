@@ -89,6 +89,7 @@ finish_stream_status :: proc(
 	had_bad, has_open_err, halted: bool,
 	stream_had_err := false,
 	stream_valid_events: i64 = 0,
+	rctx: ^Run_Ctx = nil,
 ) -> int {
 	if bad_cnt > 0 && o.skip_bad && stderr_w.procedure != nil {
 		_ = out_stream_flush(osink)
@@ -96,7 +97,10 @@ finish_stream_status :: proc(
 	}
 	if halted { return finalize_shared_status(o, sh, osink, stderr_w) }
 	if has_open_err { return EXIT_USAGE }
-	if had_bad && o.skip_bad { return EXIT_RUNTIME }
+	if had_bad && o.skip_bad {
+		rctx_set_commit_on_skip_bad(rctx)
+		return EXIT_RUNTIME
+	}
 	// `--stream --stream-errors` (and standalone `--stream-errors`, which implies
 	// `--stream` on non-framed input) stays jq-compatible (exit 0) when at least
 	// one valid event preceded the errors; with zero valid events it is a plain
@@ -124,6 +128,7 @@ run_jq_inputs_loop :: proc(
 	alloc: runtime.Allocator,
 	xml_sc_cache: ^Schema_Cache = nil,
 	base_file_idx := 0,
+	rctx: ^Run_Ctx = nil,
 ) -> int {
 	if !ensure_tab_writer(o, cfg, worker, osink, alloc) { return EXIT_RUNTIME }
 	wex := cw_extra(worker)
@@ -158,7 +163,7 @@ run_jq_inputs_loop :: proc(
 		}
 	}
 	bad_cnt := wex.hook_ctx.bad_cnt
-	return finish_stream_status(o, sh, osink, stderr_w, bad_cnt, bad_cnt > 0, wex.hook_ctx.has_open_err, false)
+	return finish_stream_status(o, sh, osink, stderr_w, bad_cnt, bad_cnt > 0, wex.hook_ctx.has_open_err, false, rctx = rctx)
 }
 
 @(private)
@@ -179,6 +184,7 @@ run_jq_special :: proc(
 	alloc: runtime.Allocator,
 	xml_sc_cache: ^Schema_Cache = nil,
 	base_file_idx := 0,
+	rctx: ^Run_Ctx = nil,
 ) -> int {
 	if !ensure_tab_writer(o, cfg, w, osink, alloc) { return EXIT_RUNTIME }
 	if o.explain || o.plan_out != "" || o.plan_file != "" {
@@ -576,5 +582,5 @@ run_jq_special :: proc(
 			halted = ee == .Halted
 		}
 	}
-	return finish_stream_status(o, sh, osink, stderr_w, bad_cnt, had_bad, has_open_err, halted, serr_had_err, serr_valid_events)
+	return finish_stream_status(o, sh, osink, stderr_w, bad_cnt, had_bad, has_open_err, halted, serr_had_err, serr_valid_events, rctx = rctx)
 }

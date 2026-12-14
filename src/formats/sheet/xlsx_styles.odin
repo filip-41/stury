@@ -377,11 +377,14 @@ xlsx_format_serial_date :: proc(serial: f64, kind: Xlsx_Date_Kind, date_1904: bo
 	}
 	total_frac_secs := frac * 86400.0
 	whole_secs := i64(math.floor(total_frac_secs))
-	rem_micros := i64(math.round((total_frac_secs - f64(whole_secs)) * 1e6))
-	if rem_micros >= 1_000_000 {
+	// Excel serial dates serialize to 15-16 significant decimal digits, giving ~0.6-5 us float jitter
+	// around modern dates; round to millisecond resolution (Excel's native time precision).
+	rem_millis := i64(math.round((total_frac_secs - f64(whole_secs)) * 1e3))
+	if rem_millis >= 1_000 {
 		whole_secs += 1
-		rem_micros -= 1_000_000
+		rem_millis -= 1_000
 	}
+	rem_micros := rem_millis * 1_000
 	if kind != .Elapsed && whole_secs >= 86400 {
 		whole_secs -= 86400
 		days += 1

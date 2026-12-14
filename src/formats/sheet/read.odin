@@ -325,6 +325,34 @@ apply_hidden_filters :: proc(wb: ^Parsed_Workbook, sopts: Sheet_Options) -> (err
 			clear(&ps.hidden_cols)
 		}
 	}
+	// Recompute `has_missing_cached_formulas` against surviving rows/cols when hidden filtering ran.
+	if wb.has_missing_cached_formulas && ((.Skip_Hidden_Rows in sopts.flags) || (.Skip_Hidden_Cols in sopts.flags)) {
+		any_missing := false
+		for &ps in wb.sheets {
+			if len(ps.formulas) == 0 { continue }
+			for pf in ps.formulas {
+				if !pf.missing_value { continue }
+				// Check row survived.
+				row_ok := false
+				for r in ps.rows {
+					if r.row_num == pf.row_num { row_ok = true; break }
+				}
+				if !row_ok { continue }
+				// Check col survived when col_map was built.
+				if len(ps.col_map) > 0 {
+					col_ok := false
+					for phys in ps.col_map {
+						if phys == pf.col { col_ok = true; break }
+					}
+					if !col_ok { continue }
+				}
+				any_missing = true
+				break
+			}
+			if any_missing { break }
+		}
+		wb.has_missing_cached_formulas = any_missing
+	}
 	return nil
 }
 

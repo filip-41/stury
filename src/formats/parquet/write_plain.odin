@@ -206,13 +206,6 @@ read_node_bytes_fast :: #force_inline proc(
 }
 
 @(private = "file", require_results)
-parse_2d :: #force_inline proc "contextless" (a, b: u8) -> (v: int, ok: bool) {
-	da := u32(a) - '0'
-	db := u32(b) - '0'
-	return int(da * 10 + db), da < 10 && db < 10
-}
-
-@(private = "file", require_results)
 parse_hex_nibble :: #force_inline proc "contextless" (c: u8) -> (v: u8, ok: bool) {
 	switch c {
 	case '0' ..= '9': return c - '0', true
@@ -222,169 +215,24 @@ parse_hex_nibble :: #force_inline proc "contextless" (c: u8) -> (v: u8, ok: bool
 	return 0, false
 }
 
-// Parses a leading ISO-8601 date `[-]YYYY...-MM-DD` into proleptic Gregorian days since 1970-01-01.
-@(private = "file", require_results)
-parse_iso_date_prefix :: proc "contextless" (s: string) -> (days: i64, consumed: int, ok: bool) #no_bounds_check {
-	n := len(s)
-	p := 0
-	neg := false
-	if p < n && s[p] == '-' {
-		neg = true
-		p += 1
-	}
-	y_start := p
-	y_mag := i64(0)
-	for p < n && s[p] >= '0' && s[p] <= '9' {
-		if y_mag > 99_999_999 {
-			return 0, 0, false
-		}
-		y_mag = y_mag * 10 + i64(s[p] - '0')
-		p += 1
-	}
-	if p - y_start < 4 || p + 6 > n || s[p] != '-' || s[p + 3] != '-' {
-		return 0, 0, false
-	}
-	mo, mok := parse_2d(s[p + 1], s[p + 2])
-	dy, dok := parse_2d(s[p + 4], s[p + 5])
-	y := -y_mag if neg else y_mag
-	if !mok || !dok || mo < 1 || mo > 12 || dy < 1 || dy > spell.days_in_month(int(y), mo) {
-		return 0, 0, false
-	}
-	return spell.days_from_civil_i64(y, i64(mo), i64(dy)), p + 6, true
-}
-
 @(private, require_results)
 parse_parquet_date_str :: proc "contextless" (s: string) -> (days: i32, ok: bool) {
-	d, consumed, dok := parse_iso_date_prefix(s)
-	if !dok || consumed != len(s) || d < i64(min(i32)) || d > i64(max(i32)) {
+	d, dok := spell.parse_date_days(s)
+	if !dok || d < i64(min(i32)) || d > i64(max(i32)) {
 		return 0, false
 	}
 	return i32(d), true
 }
 
-@(private = "file", require_results)
-parse_frac_for_unit :: proc "contextless" (s: string, p: ^int, unit: Time_Unit) -> (frac: i64, ok: bool) #no_bounds_check {
-	want := time_unit_frac_digits(unit)
-	start := p^
-	f := i64(0)
-	for p^ < len(s) && s[p^] >= '0' && s[p^] <= '9' {
-		if p^ - start < want {
-			f = f * 10 + i64(s[p^] - '0')
-		}
-		p^ += 1
-	}
-	nd := p^ - start
-	if nd == 0 {
-		return 0, false
-	}
-	for k := nd; k < want; k += 1 {
-		f *= 10
-	}
-	return f, true
+@(private, require_results)
+parse_parquet_time_str :: proc "contextless" (s: string, unit: Time_Unit) -> (val: i64, is_utc: bool, ok: bool) {
+	return spell.parse_time_of_day(s, time_unit_frac_digits(unit))
 }
 
 @(private, require_results)
-parse_parquet_time_str :: proc "contextless" (s: string, unit: Time_Unit) -> (val: i64, is_utc: bool, ok: bool) #no_bounds_check {
-	n := len(s)
-	if n < 8 || s[2] != ':' || s[5] != ':' {
-		return 0, false, false
-	}
-	h, hok := parse_2d(s[0], s[1])
-	mi, miok := parse_2d(s[3], s[4])
-	sec, sok := parse_2d(s[6], s[7])
-	if !hok || !miok || !sok || h > 23 || mi > 59 || sec > 59 {
-		return 0, false, false
-	}
-	p := 8
-	frac := i64(0)
-	if p < n && s[p] == '.' {
-		p += 1
-		fok: bool
-		frac, fok = parse_frac_for_unit(s, &p, unit)
-		if !fok {
-			return 0, false, false
-		}
-	}
-	if p < n && (s[p] == 'Z' || s[p] == 'z') {
-		is_utc = true
-		p += 1
-	}
-	if p != n {
-		return 0, false, false
-	}
-	scale := i64(1_000) if unit == .Millis else (i64(1_000_000) if unit == .Micros else i64(1_000_000_000))
-	return i64(h * 3600 + mi * 60 + sec) * scale + frac, is_utc, true
-}
-
-@(private, require_results)
-parse_parquet_timestamp_str :: proc "contextless" (s: string, unit: Time_Unit) -> (val: i64, ok: bool) #no_bounds_check {
-	days, p, dok := parse_iso_date_prefix(s)
-	n := len(s)
-	if !dok || p >= n || (s[p] != 'T' && s[p] != 't' && s[p] != ' ') {
-		return 0, false
-	}
-	p += 1
-	if p + 5 > n || s[p + 2] != ':' {
-		return 0, false
-	}
-	h, hok := parse_2d(s[p], s[p + 1])
-	mi, miok := parse_2d(s[p + 3], s[p + 4])
-	if !hok || !miok || h > 23 || mi > 59 {
-		return 0, false
-	}
-	p += 5
-	sec := 0
-	frac := i64(0)
-	if p < n && s[p] == ':' {
-		if p + 3 > n {
-			return 0, false
-		}
-		sok: bool
-		sec, sok = parse_2d(s[p + 1], s[p + 2])
-		if !sok || sec > 60 {
-			return 0, false
-		}
-		p += 3
-		if p < n && s[p] == '.' {
-			p += 1
-			fok: bool
-			frac, fok = parse_frac_for_unit(s, &p, unit)
-			if !fok {
-				return 0, false
-			}
-		}
-	}
-	offset_min := 0
-	has_offset := false
-	rem := n - p
-	switch {
-	case rem == 0:
-	case rem == 1 && (s[p] == 'Z' || s[p] == 'z'):
-		has_offset = true
-	case rem == 6 && (s[p] == '+' || s[p] == '-') && s[p + 3] == ':':
-		oh, ohok := parse_2d(s[p + 1], s[p + 2])
-		om, omok := parse_2d(s[p + 4], s[p + 5])
-		if !ohok || !omok || oh > 23 || om > 59 {
-			return 0, false
-		}
-		offset_min = -(oh * 60 + om) if s[p] == '-' else (oh * 60 + om)
-		has_offset = true
-	case:
-		return 0, false
-	}
-	if sec == 60 {
-		utc_min := h * 60 + mi - offset_min
-		if !has_offset || (utc_min != 1439 && utc_min != -1) {
-			return 0, false
-		}
-	}
-	scale := i128(1_000) if unit == .Millis else (i128(1_000_000) if unit == .Micros else i128(1_000_000_000))
-	sec128 := i128(days) * 86400 + i128(h * 3600 + mi * 60 + sec) - i128(offset_min) * 60
-	val128 := sec128 * scale + i128(frac)
-	if val128 < i128(min(i64)) || val128 > i128(max(i64)) {
-		return 0, false
-	}
-	return i64(val128), true
+parse_parquet_timestamp_str :: proc "contextless" (s: string, unit: Time_Unit) -> (val: i64, ok: bool) {
+	v, _, tok := spell.parse_timestamp(s, time_unit_frac_digits(unit))
+	return v, tok
 }
 
 @(private = "file", require_results)

@@ -90,6 +90,10 @@ ensure_columnar_writer :: proc(o: ^Options, cfg: ^Render_Config, w: ^Query_Worke
 		free(cw, alloc)
 		return false
 	}
+	if sh := sh_of(w); sh != nil && sh.out_schema != nil {
+		cw.out_schema = sh.out_schema
+		cw.out_opts = o
+	}
 	ex.cw = cw
 	return true
 }
@@ -173,9 +177,14 @@ finish_query_writers :: proc(w: ^Query_Worker, osink: ^Out_Stream, stderr_w: io.
 		if ex.cw != nil {
 			ca := ex.cw.allocator if ex.cw.allocator.procedure != nil else alloc
 			if flush_col {
-				cerr, cmsg := columnar_writer_end(ex.cw)
-				ccode := report_writer_end_err(cerr, osink, stderr_w, alloc, cmsg, ca)
-				if ccode != EXIT_OK && code == EXIT_OK { code = ccode }
+				cerr, cmsg, schema_fail := columnar_writer_end(ex.cw, stderr_w)
+				if schema_fail {
+					if sh != nil { rctx_set_abort_output(sh.rctx) }
+					if code == EXIT_OK { code = EXIT_FALSY }
+				} else {
+					ccode := report_writer_end_err(cerr, osink, stderr_w, alloc, cmsg, ca)
+					if ccode != EXIT_OK && code == EXIT_OK { code = ccode }
+				}
 			} else {
 				columnar_writer_drop(ex.cw)
 			}

@@ -595,7 +595,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		}
 		o.encoding, o.encoding_set = enc, true
 		o.cli_set += {.Encoding}
-	case "encoding-lossy":      o.encoding_lossy = true
+	case "encoding-lossy":      o.encoding_lossy = true; o.cli_set += {.Encoding_Lossy}
 	case "compact-output":      o.compact, o.tab, o.indent_set = true, false, false; o.cli_set += {.Compact}
 	case "tab":                 o.compact, o.tab, o.indent, o.indent_set = false, true, -1, true; o.cli_set += {.Tab}
 	case "raw-output":          o.raw = true
@@ -609,6 +609,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	case "binary":
 	case "null-input":          o.null_input = true
 	case "slurp":               o.slurp = true
+	case "records":             o.records = true
 	case "raw-input":           o.raw_input = true
 	case "from-file":           o.from_file = true
 	case "seq":                 o.seq = true

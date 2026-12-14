@@ -390,9 +390,28 @@ field_from_rule :: proc(d: ^rules.Description, name: string, node_idx: rules.Nod
 	case non_null == {.Number} || non_null == {.Integer, .Number}:
 		f.kind, f.precision = .Floating_Point, .Double
 	case non_null == {.String}:
-		f.kind = .Utf8
-	case non_null == {.Bytes}:
-		if n.rules.min_length > 0 && n.rules.max_length == n.rules.min_length && n.rules.min_length <= u64(max(i32)) {
+		switch n.rules.format {
+		case "date":
+			f.kind = .Date
+			f.date_unit = .Day
+		case "date-time":
+			f.kind = .Timestamp
+			f.time_unit = .Microsecond
+			tz, terr := strings.clone("UTC", a)
+			if terr != nil || len(tz) != 3 || raw_data(tz) == nil {
+				delete(tz, a)
+				return {}, .Out_Of_Memory
+			}
+			f.timezone = tz
+		case "time":
+			f.kind = .Time
+			f.time_unit = .Microsecond
+			f.bit_width = 64
+		case:
+			f.kind = .Utf8
+		}
+	case non_null == {.Bytes} || non_null == {.Bytes, .String}:
+		if non_null == {.Bytes} && n.rules.min_length > 0 && n.rules.max_length == n.rules.min_length && n.rules.min_length <= u64(max(i32)) {
 			f.kind = .Fixed_Size_Bin
 			f.bit_width = i32(n.rules.min_length)
 		} else {

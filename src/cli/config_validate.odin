@@ -19,6 +19,7 @@ ROOT_KEYS := [?]string{"version", "defaults", "files", "check", "fmt", "rules", 
 DEFAULTS_KEYS := [?]string{
 	"dups", "yaml_schema", "xml_arrays", "unread_entities", "non_finite",
 	"infer", "delimiter", "comment", "no_header", "ragged", "lazy_quotes",
+	"encoding", "encoding_lossy",
 	"color", "lib_dirs", "threads", "max_depth", "max_memory", "max_steps",
 	"max_nodes", "expansion_limit",
 }
@@ -43,6 +44,7 @@ RULE_KEYS := [?]string{
 	"files", "exclude", "format", "schema", "schema_ref", "schema_draft", "format_assert",
 	"dups", "yaml_schema", "xml_arrays", "unread_entities", "non_finite",
 	"infer", "delimiter", "comment", "no_header", "ragged", "lazy_quotes",
+	"encoding", "encoding_lossy",
 	"redact", "skip_bad",
 	"indent", "tab", "compact", "sort_keys", "ascii",
 	"out_delimiter", "out_comment", "out_no_header", "crlf", "grow_header",
@@ -370,6 +372,7 @@ enum_choices_for_ptr :: proc(ptr: string) -> []string {
 	case "xml_arrays":   return XML_ARRAYS_CHOICES[:]
 	case "color":        return COLOR_CHOICES[:]
 	case "schema_draft": return SCHEMA_DRAFT_CHOICES[:]
+	case "encoding":     return ENCODING_CHOICES[:]
 	case "lang":         return FILTER_LANG_CHOICES[:]
 	case "report":
 		return FMT_REPORT_CHOICES[:] if strings.has_prefix(ptr, "/fmt/") else REPORT_CHOICES[:len(Config_Check_Report)]

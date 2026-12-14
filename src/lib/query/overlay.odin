@@ -253,6 +253,18 @@ overlay_wrap_value :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 	return ov_val, .Ok
 }
 
+// Constructs an owned string value tagged with a `tape.Date_Kind` (`.Tag = tape.DATE_NAMES[dk]`),
+// preserving native temporal identity across query operators and into columnar/typed writers.
+@(require_results)
+date_tagged_value :: proc(h: ^Heap, s: string, dk: tape.Date_Kind) -> (res: Value, status: Status) {
+	sv := text_value(h, s) or_return
+	if dk == .None {
+		return sv, .Ok
+	}
+	ov_v := overlay_wrap_value(h, sv) or_return
+	return fact_write(h, ov_v, .Tag, "", false, text_borrowed(tape.DATE_NAMES[dk]))
+}
+
 @(private, cold)
 overlay_fail_edit :: proc(h: ^Heap, err: edit.Error) -> Status {
 	switch e in err {

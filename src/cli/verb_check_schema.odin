@@ -32,6 +32,8 @@ check_bytes_schema :: proc(
 	line_offset: i64 = 0,
 	col_offset: i64 = 0,
 	xml_transcoded := false,
+	pre_doc: ^tape.Document = nil,
+	pre_node := tape.ROOT,
 ) -> int {
 	cap_ci_errs := o.max_errors if (ci_rep != nil && o.baseline_file == "" && o.update_baseline_file == "") else 0
 	no_snip := len(o.redact_paths) > 0
@@ -57,21 +59,41 @@ check_bytes_schema :: proc(
 	// the foreign-key pass below when it self-references: the main checker
 	// judges rows alone, so only a built document can see the whole table.
 	fk_self := stury.ddl_has_self_fk(sc.description)
-	use_doc := (opt_fam == .Dsv && o.dsv_tolerate != {}) || (is_xml && (o.xml_tolerate != {} || o.xml_arrays != .Auto)) || (e.family == .Json && o.json_tolerate != {}) || (fk_self && schema_array_for_entry(o, e))
+	use_doc := (opt_fam == .Dsv && o.dsv_tolerate != {}) || (is_xml && (o.xml_tolerate != {} || o.xml_arrays != .Auto)) || (e.family == .Json && o.json_tolerate != {}) || (fk_self && schema_array_for_entry(o, e)) || e.family == .Sheet
 	res: engine.Check_Result
-	if use_doc {
+	kept_doc: tape.Document
+	has_kept_doc := false
+	defer if has_kept_doc { tape.destroy_document(&kept_doc) }
+	active_doc: ^tape.Document = pre_doc
+	if pre_doc != nil {
+		check_dups := tape.Duplicates.All if (is_xml && o.xml_arrays != .Auto && (o.dups == .Default || o.dups == .Group)) else o.dups
+		res = engine.check_document_node(pre_doc, pre_node, &sc.plan, {dups = check_dups, best_match = true, skip_formats = o.no_formats, budget = o.budget}, &sink, alloc)
+		if pre_node == tape.ROOT && fk_self && res.err.walk_err == nil && res.err.kind != .No_Memory && res.err.kind != .Exceeded {
+			n_fk, fk_oom := stury.check_ddl_foreign_keys(pre_doc, sc.description, &sink, alloc)
+			if n_fk > 0 { res.valid = false }
+			if fk_oom {
+				res.valid = false
+				if res.err.kind == .None { res.err = {kind = .No_Memory} }
+			}
+		}
+	} else if use_doc {
 		doc, berr := engine.build(src, sp, read_opts_of(o, sp, nil, xml_transcoded = xml_transcoded), alloc)
 		if berr != nil { return fail_walk(berr, display, src, sp, rec_no, qw, osink, stderr_w, alloc, place_src, place_off, o.skip_bad, ci_rep, lidx, bl_filter, cap_ci_errs, errs_shown, no_snip, line_offset, col_offset) }
-		defer tape.destroy_document(&doc)
+		kept_doc = doc
+		has_kept_doc = true
+		active_doc = &kept_doc
+		if e.family == .Sheet {
+			maybe_warn_missing_cached_formulas(stderr_w, display, kept_doc.flags)
+		}
 		if is_xml && o.xml_arrays == .Schema {
-			if nerr := engine.apply_xml_arrays(&doc, .Schema, sc.description, alloc); nerr != nil {
+			if nerr := engine.apply_xml_arrays(&kept_doc, .Schema, sc.description, alloc); nerr != nil {
 				return fail_walk(nerr, display, src, sp, rec_no, qw, osink, stderr_w, alloc, place_src, place_off, o.skip_bad, ci_rep, lidx, bl_filter, cap_ci_errs, errs_shown, no_snip, line_offset, col_offset)
 			}
 		}
 		check_dups := tape.Duplicates.All if (is_xml && o.xml_arrays != .Auto && (o.dups == .Default || o.dups == .Group)) else o.dups
-		res = engine.check_document(&doc, &sc.plan, {dups = check_dups, best_match = true, skip_formats = o.no_formats, budget = o.budget}, &sink, alloc)
+		res = engine.check_document(&kept_doc, &sc.plan, {dups = check_dups, best_match = true, skip_formats = o.no_formats, budget = o.budget}, &sink, alloc)
 		if fk_self && res.err.walk_err == nil && res.err.kind != .No_Memory && res.err.kind != .Exceeded {
-			n_fk, fk_oom := stury.check_ddl_foreign_keys(&doc, sc.description, &sink, alloc)
+			n_fk, fk_oom := stury.check_ddl_foreign_keys(&kept_doc, sc.description, &sink, alloc)
 			if n_fk > 0 { res.valid = false }
 			if fk_oom {
 				res.valid = false
@@ -118,7 +140,14 @@ check_bytes_schema :: proc(
 
 	if qw != nil && qw.active {
 		if osink != nil { _ = out_stream_flush(osink) }
-		_ = quarantine_write_invalid(qw, rec_no, display, sink.entries[:], src, sp, read_opts_of(o, sp, nil, xml_transcoded = xml_transcoded), alloc, place_src, place_off, o.redact_paths[:], line_offset = line_offset, col_offset = col_offset, lidx = lidx)
+		if pre_doc != nil && pre_node != tape.ROOT {
+			if row_json, _, werr := engine.write(pre_doc, engine.spec_of_id(.Json), {node = pre_node}, alloc); werr == nil {
+				defer delete(row_json, alloc)
+				_ = quarantine_write_invalid(qw, rec_no, display, sink.entries[:], row_json, engine.spec_of_id(.Json), {}, alloc, nil if e.binary else place_src, 0 if e.binary else place_off, o.redact_paths[:], line_offset = line_offset, col_offset = col_offset, lidx = lidx)
+			}
+		} else {
+			_ = quarantine_write_invalid(qw, rec_no, display, sink.entries[:], src, sp, read_opts_of(o, sp, nil, xml_transcoded = xml_transcoded), alloc, place_src, place_off, o.redact_paths[:], line_offset = line_offset, col_offset = col_offset, lidx = lidx)
+		}
 	}
 
 	cap_check_errors :: proc(list: []engine.Check_Error, max_errors: int, shown: ^int) -> ([]engine.Check_Error, bool) {
@@ -226,11 +255,12 @@ check_bytes_schema :: proc(
 			}
 			defer redact_spans_destroy(&rs)
 			snip_buf: [1024]u8
+			coord_sb: strings.Builder
+			if e.family == .Sheet && active_doc != nil {
+				strings.builder_init(&coord_sb, alloc)
+			}
+			defer if e.family == .Sheet && active_doc != nil { strings.builder_destroy(&coord_sb) }
 			for ce, idx in entries {
-				off := min(place_off + ce.at, u64(len(psrc)))
-				pl := tape.offset_place(psrc, use_lidx, off, 0, 1, alloc)
-				disp_line := pl.line + u64(line_offset)
-				disp_col := pl.col + (u64(col_offset) if pl.line == 1 else 0)
 				loc := ce.instance_location if ce.instance_location != "" else "/"
 				redacted := len(o.redact_paths) > 0 && pointer_matches_redact(loc, o.redact_paths[:])
 				msg: string
@@ -245,7 +275,23 @@ check_bytes_schema :: proc(
 				} else {
 					msg, _ = schema.error_message(ce, alloc)
 				}
-				if !e.binary && !redacted && !snippet_overlaps_redacted(&rs, psrc, place_off, off) && len(psrc) > 0 {
+				if e.binary {
+					if e.family == .Sheet && active_doc != nil {
+						if coord, cok := resolve_schema_error_sheet_coord(active_doc, ce, &coord_sb, pre_node); cok {
+							fmt.wprintf(stderr_w, "%s (%s): %s at %s\n", display, coord, msg, loc)
+							delete(msg, alloc)
+							continue
+						}
+					}
+					fmt.wprintf(stderr_w, "%s: %s at %s\n", display, msg, loc)
+					delete(msg, alloc)
+					continue
+				}
+				off := min(place_off + ce.at, u64(len(psrc)))
+				pl := tape.offset_place(psrc, use_lidx, off, 0, 1, alloc)
+				disp_line := pl.line + u64(line_offset)
+				disp_col := pl.col + (u64(col_offset) if pl.line == 1 else 0)
+				if !redacted && !snippet_overlaps_redacted(&rs, psrc, place_off, off) && len(psrc) > 0 {
 					if snip, has_snip := tape.error_snippet(snip_buf[:], psrc, off); has_snip {
 						fmt.wprintf(stderr_w, "%s:%d:%d: %s at %s\n%s", display, disp_line, disp_col, msg, loc, snip)
 						delete(msg, alloc)
@@ -293,4 +339,28 @@ write_basic_report_line :: proc(osink: ^Out_Stream, sc: ^schema.Compiled, entrie
 	}
 	defer tape.destroy_document(&doc)
 	return write_doc_line(osink, &doc, engine.spec_of_id(.Json), {}, alloc)
+}
+
+@(private = "file")
+resolve_schema_error_sheet_coord :: proc(doc: ^tape.Document, ce: engine.Check_Error, sb: ^strings.Builder, root_node := tape.ROOT) -> (string, bool) {
+	if doc == nil || doc.ext == nil || len(doc.ext.sheet.meta) == 0 || len(doc.nodes) == 0 {
+		return "", false
+	}
+	r := tape.Reader{doc = doc}
+	cur := root_node
+	for st in ce.path {
+		nxt: tape.Node_Index
+		p: tape.Presence
+		#partial switch s in st {
+		case tape.Name:
+			nxt, p = tape.member(r, cur, string(s))
+		case tape.Index:
+			nxt, p = tape.element(r, cur, int(s))
+		case:
+			break
+		}
+		if p != .Found { break }
+		cur = nxt
+	}
+	return doc_node_sheet_coord(doc, cur, sb)
 }

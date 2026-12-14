@@ -19,6 +19,7 @@ import ops_typed "stury:lib/ops/typed"
 import ops_write "stury:lib/ops/write"
 import "stury:lib/query"
 import schema_check "stury:lib/schema/check"
+import "stury:lib/schema/rules"
 import "stury:lib/schema/schema"
 import "stury:formats/msgpack"
 import "stury:formats/parquet"
@@ -222,7 +223,7 @@ normalize_json_write_opts :: #force_inline proc "contextless" (opts: ops_write.O
 }
 
 @(require_results)
-write :: proc(doc: ^tape.Document, to: Spec, opts := ops_write.Options{}, allocator := context.allocator, runner: ^tape.Runner = nil) -> (text: []u8, dropped: tape.Facts, err: ops_write.Error) {
+write :: proc(doc: ^tape.Document, to: Spec, opts := ops_write.Options{}, allocator := context.allocator, runner: ^tape.Runner = nil, schema_desc: ^Schema_Description = nil) -> (text: []u8, dropped: tape.Facts, err: ops_write.Error) {
 	switch target in to {
 	case json.Spec:    return json.write(doc, target, normalize_json_write_opts(opts), allocator)
 	case toml.Spec:    return toml.write(doc, target, opts, allocator)
@@ -232,10 +233,33 @@ write :: proc(doc: ^tape.Document, to: Spec, opts := ops_write.Options{}, alloca
 	case yaml.Spec:    return yaml.write(doc, target, opts, allocator)
 	case html.Spec:    return html.write(doc, target, opts, allocator)
 	case msgpack.Spec: return msgpack.write(doc, target, opts, allocator)
-	case arrow.Spec:   return arrow.write(doc, target, opts, arrow.DEFAULT_ENCODE_OPTIONS, allocator)
+	case arrow.Spec:
+		enc := arrow.DEFAULT_ENCODE_OPTIONS
+		asc: arrow.Schema
+		has_asc := false
+		if schema_desc != nil {
+			s, smerr := arrow.from_rules_description(schema_desc, allocator)
+			if smerr == .Out_Of_Memory { return nil, {}, runtime.Allocator_Error.Out_Of_Memory }
+			if smerr == .None {
+				asc, has_asc = s, true
+				enc.schema = &asc
+			}
+		}
+		defer if has_asc { arrow.destroy_schema(&asc) }
+		return arrow.write(doc, target, opts, enc, allocator)
 	case parquet.Spec:
 		enc := parquet.DEFAULT_ENCODE_OPTIONS
 		enc.runner = runner
+		elems: []parquet.Schema_Element
+		if schema_desc != nil {
+			pe, smerr := parquet.from_rules_description(schema_desc, allocator)
+			if smerr == .Out_Of_Memory { return nil, {}, runtime.Allocator_Error.Out_Of_Memory }
+			if smerr == .None {
+				elems = pe
+				enc.schema = pe
+			}
+		}
+		defer if len(elems) > 0 { parquet.destroy_schema_elements(elems, allocator) }
 		return parquet.write(doc, target, opts, enc, allocator)
 	case sheet.Spec:   return sheet.write(doc, target, opts, allocator)
 	case dotenv.Spec:  return dotenv.write(doc, target, opts, allocator)
@@ -247,7 +271,7 @@ write :: proc(doc: ^tape.Document, to: Spec, opts := ops_write.Options{}, alloca
 }
 
 @(require_results)
-write_to :: proc(sink: io.Writer, doc: ^tape.Document, to: Spec, opts := ops_write.Options{}, allocator := context.allocator, runner: ^tape.Runner = nil) -> (dropped: tape.Facts, err: ops_write.Error) {
+write_to :: proc(sink: io.Writer, doc: ^tape.Document, to: Spec, opts := ops_write.Options{}, allocator := context.allocator, runner: ^tape.Runner = nil, schema_desc: ^Schema_Description = nil) -> (dropped: tape.Facts, err: ops_write.Error) {
 	switch target in to {
 	case json.Spec:    return json.write_to(sink, doc, target, normalize_json_write_opts(opts), allocator)
 	case toml.Spec:    return toml.write_to(sink, doc, target, opts, allocator)
@@ -257,10 +281,33 @@ write_to :: proc(sink: io.Writer, doc: ^tape.Document, to: Spec, opts := ops_wri
 	case yaml.Spec:    return yaml.write_to(sink, doc, target, opts, allocator)
 	case html.Spec:    return html.write_to(sink, doc, target, opts, allocator)
 	case msgpack.Spec: return msgpack.write_to(sink, doc, target, opts, allocator)
-	case arrow.Spec:   return arrow.write_to(sink, doc, target, opts, arrow.DEFAULT_ENCODE_OPTIONS, allocator)
+	case arrow.Spec:
+		enc := arrow.DEFAULT_ENCODE_OPTIONS
+		asc: arrow.Schema
+		has_asc := false
+		if schema_desc != nil {
+			s, smerr := arrow.from_rules_description(schema_desc, allocator)
+			if smerr == .Out_Of_Memory { return {}, runtime.Allocator_Error.Out_Of_Memory }
+			if smerr == .None {
+				asc, has_asc = s, true
+				enc.schema = &asc
+			}
+		}
+		defer if has_asc { arrow.destroy_schema(&asc) }
+		return arrow.write_to(sink, doc, target, opts, enc, allocator)
 	case parquet.Spec:
 		enc := parquet.DEFAULT_ENCODE_OPTIONS
 		enc.runner = runner
+		elems: []parquet.Schema_Element
+		if schema_desc != nil {
+			pe, smerr := parquet.from_rules_description(schema_desc, allocator)
+			if smerr == .Out_Of_Memory { return {}, runtime.Allocator_Error.Out_Of_Memory }
+			if smerr == .None {
+				elems = pe
+				enc.schema = pe
+			}
+		}
+		defer if len(elems) > 0 { parquet.destroy_schema_elements(elems, allocator) }
 		return parquet.write_to(sink, doc, target, opts, enc, allocator)
 	case sheet.Spec:   return sheet.write_to(sink, doc, target, opts, allocator)
 	case dotenv.Spec:  return dotenv.write_to(sink, doc, target, opts, allocator)
@@ -652,6 +699,20 @@ check_schema :: proc(src: []u8, spec: Spec, plan: ^schema_check.Plan, opts := sc
 @(require_results)
 check_document :: proc(doc: ^tape.Document, plan: ^schema_check.Plan, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator) -> schema_check.Result {
 	return schema_check.check_document(doc, plan, opts, sink, allocator)
+}
+
+@(require_results)
+check_document_node :: proc(doc: ^tape.Document, node: tape.Node_Index, plan: ^schema_check.Plan, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator) -> schema_check.Result {
+	return schema_check.check_document_node(doc, node, plan, opts, sink, allocator)
+}
+
+@(require_results)
+schema_root_is_array :: proc "contextless" (d: ^Schema_Description) -> bool {
+	if d == nil || d.root == rules.NONE || int(d.root) >= len(d.nodes) {
+		return false
+	}
+	ri, _ := rules.ref_end(d, d.root)
+	return ri != rules.NONE && int(ri) < len(d.nodes) && (.Array in d.nodes[ri].kinds)
 }
 
 @(require_results)

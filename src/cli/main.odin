@@ -17,11 +17,17 @@ Stdin_Kind :: enum u8 {
 
 @(private)
 Run_Ctx :: struct {
-	fast_exit:           bool,
-	stdout_wrote:        bool,
-	repl_input_override: Maybe([]u8),
+	fast_exit:            bool,
+	stdout_wrote:         bool,
+	repl_input_override:  Maybe([]u8),
 	// Test-only sink-kind injection (see `Out_Stream.force_regular_file`).
 	force_regular_stdout: bool,
+	// Set when a command returns EXIT_RUNTIME solely because `--skip-bad` skipped bad records
+	// after producing valid output (so atomic `-o` and `--compress` still commit the valid output).
+	commit_on_skip_bad:   bool,
+	// Set when a command fails output schema validation with EXIT_FALSY and wrote no output,
+	// so atomic `-o` must be aborted rather than committing an empty file.
+	abort_output:         bool,
 }
 
 @(private)
@@ -37,6 +43,26 @@ rctx_wrote_ptr :: #force_inline proc "contextless" (rctx: ^Run_Ctx) -> ^bool {
 @(private)
 rctx_force_regular :: #force_inline proc "contextless" (rctx: ^Run_Ctx) -> bool {
 	return rctx != nil && rctx.force_regular_stdout
+}
+
+@(private)
+rctx_commit_on_skip_bad :: #force_inline proc "contextless" (rctx: ^Run_Ctx) -> bool {
+	return rctx != nil && rctx.commit_on_skip_bad
+}
+
+@(private)
+rctx_set_commit_on_skip_bad :: #force_inline proc "contextless" (rctx: ^Run_Ctx) {
+	if rctx != nil { rctx.commit_on_skip_bad = true }
+}
+
+@(private)
+rctx_abort_output :: #force_inline proc "contextless" (rctx: ^Run_Ctx) -> bool {
+	return rctx != nil && rctx.abort_output
+}
+
+@(private)
+rctx_set_abort_output :: #force_inline proc "contextless" (rctx: ^Run_Ctx) {
+	if rctx != nil { rctx.abort_output = true }
 }
 
 @(private)
@@ -482,24 +508,26 @@ run_with_options :: proc(
 		engine.compress_writer_destroy(&comp_cw)
 	}
 
+	local_rctx: Run_Ctx
+	eff_rctx := rctx if rctx != nil else &local_rctx
 	code := EXIT_USAGE
 	switch eff.command {
 	case .Check:
-		code = run_check(&eff, stdin_override, eff_stdout_w, stderr_w, runner, alloc, rctx)
+		code = run_check(&eff, stdin_override, eff_stdout_w, stderr_w, runner, alloc, eff_rctx)
 	case .Fmt:
-		code = run_fmt(&eff, stdin_override, eff_stdout_w, stderr_w, runner, alloc, rctx)
+		code = run_fmt(&eff, stdin_override, eff_stdout_w, stderr_w, runner, alloc, eff_rctx)
 	case .Edit:
-		code = run_edit(&eff, stdin_override, eff_stdout_w, stderr_w, runner, alloc, rctx)
+		code = run_edit(&eff, stdin_override, eff_stdout_w, stderr_w, runner, alloc, eff_rctx)
 	case .Diff:
-		code = run_diff(&eff, stdin_override, eff_stdout_w, stderr_w, runner, alloc, rctx)
+		code = run_diff(&eff, stdin_override, eff_stdout_w, stderr_w, runner, alloc, eff_rctx)
 	case .Inspect:
-		code = run_inspect(&eff, stdin_override, eff_stdout_w, stderr_w, runner, alloc, rctx)
+		code = run_inspect(&eff, stdin_override, eff_stdout_w, stderr_w, runner, alloc, eff_rctx)
 	case .Schema:
-		code = run_schema(&eff, stdin_override, eff_stdout_w, stderr_w, runner, alloc, rctx)
+		code = run_schema(&eff, stdin_override, eff_stdout_w, stderr_w, runner, alloc, eff_rctx)
 	case .Completions:
-		code = run_completions(&eff, eff_stdout_w, stderr_w, alloc, rctx)
+		code = run_completions(&eff, eff_stdout_w, stderr_w, alloc, eff_rctx)
 	case .Config:
-		code = run_config(&eff, eff_stdout_w, stderr_w, alloc, rctx)
+		code = run_config(&eff, eff_stdout_w, stderr_w, alloc, eff_rctx)
 	case .Serve:
 		if eff.serve_stdio {
 			code = run_serve_stdio(&eff, stdin_override, eff_stdout_w, stderr_w, alloc)
@@ -508,16 +536,17 @@ run_with_options :: proc(
 		}
 	case .Run:
 		if eff.repl {
-			code = run_repl(&eff, stdin_override, eff_stdout_w, stderr_w, stdin_kind, stdout_is_tty, stderr_is_tty, alloc, rctx)
+			code = run_repl(&eff, stdin_override, eff_stdout_w, stderr_w, stdin_kind, stdout_is_tty, stderr_is_tty, alloc, eff_rctx)
 		} else {
-			code = run_query(&eff, stdin_override, eff_stdout_w, stderr_w, runner, alloc, rctx)
+			code = run_query(&eff, stdin_override, eff_stdout_w, stderr_w, runner, alloc, eff_rctx)
 			if eff.walked_dir && len(eff.files) > 0 && !eff.each && !eff.jsonpath && !eff.sql && !eff.xpath && !eff.css && code == EXIT_RUNTIME && stderr_w.procedure != nil {
 				fmt.wprintln(stderr_w, "stury: hint: --each runs each file on its own")
 			}
 		}
 	}
+	commit_ok := !rctx_abort_output(eff_rctx) && (code == EXIT_OK || code == EXIT_FALSY || (eff.exit_status && code == EXIT_NO_OUTPUT) || (eff.skip_bad && code == EXIT_RUNTIME && rctx_commit_on_skip_bad(eff_rctx)))
 	if compress_stdout {
-		if code == EXIT_OK || code == EXIT_FALSY || (eff.exit_status && code == EXIT_NO_OUTPUT) {
+		if commit_ok {
 			if cerr := engine.compress_writer_close(&comp_cw); cerr != .None {
 				if comp_cw.io_err != nil {
 					return report_stdout_error(stderr_w, comp_cw.io_err)
@@ -529,7 +558,7 @@ run_with_options :: proc(
 		}
 	}
 	if use_out_file {
-		if code == EXIT_OK || code == EXIT_FALSY || (eff.exit_status && code == EXIT_NO_OUTPUT) {
+		if commit_ok {
 			out_committed = true
 			if !atomic_output_commit(&out_af, stderr_w) {
 				return EXIT_USAGE

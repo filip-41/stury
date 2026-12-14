@@ -192,14 +192,20 @@ build :: proc(src: []u8, spec := Spec.File, opts := Options{}, allocator := cont
 			return {}, eerr
 		}
 		flags: tape.Doc_Flags
+		present: tape.Facts
 		if owns_src { flags += {.Owns_Src} }
 		if tolerated { flags += {.Tolerated} }
+		if schema_fields_have_dates(info.schema.fields) {
+			flags += {.Dates}
+			present += {.Tag}
+		}
 		doc = {
 			src        = backing,
 			nodes      = nodes,
 			format     = f,
 			ext        = ext,
 			flags      = flags,
+			present    = present,
 			counts     = counts,
 			root_close = u64(len(backing)) if owns_src else u64(len(src)),
 			allocator  = allocator,
@@ -282,13 +288,19 @@ build :: proc(src: []u8, spec := Spec.File, opts := Options{}, allocator := cont
 	}
 
 	flags: tape.Doc_Flags
+	present: tape.Facts
 	if owns_src { flags += {.Owns_Src} }
 	if tolerated { flags += {.Tolerated} }
+	if schema_fields_have_dates(info.schema.fields) {
+		flags += {.Dates}
+		present += {.Tag}
+	}
 	doc = {
 		src        = backing,
 		nodes      = out_nodes,
 		format     = f,
 		flags      = flags,
+		present    = present,
 		counts     = out_counts,
 		root_close = u64(len(backing)) if owns_src else u64(len(src)),
 		allocator  = allocator,

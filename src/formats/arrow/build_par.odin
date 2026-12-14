@@ -322,14 +322,20 @@ build_flat_parallel :: proc(
 		return {}, eerr
 	}
 	flags: tape.Doc_Flags
+	present: tape.Facts
 	if need_slab { flags += {.Owns_Src} }
 	if tolerated { flags += {.Tolerated} }
+	if schema_fields_have_dates(info.schema.fields) {
+		flags += {.Dates}
+		present += {.Tag}
+	}
 	doc = {
 		src        = backing,
 		nodes      = nodes,
 		format     = f,
 		ext        = ext,
 		flags      = flags,
+		present    = present,
 		counts     = counts,
 		root_close = u64(len(backing)) if need_slab else u64(len(src)),
 		allocator  = allocator,

@@ -272,9 +272,9 @@ run_query :: proc(
 	}
 	defer if stage_one_doc && !fast_exit { bytes.buffer_destroy(&one_doc_buf) }
 
-	code := run_query_into(o, &cfg, target_osink, stdin_override, stderr_w, base_runner, alloc, fast_exit)
+	code := run_query_into(o, &cfg, target_osink, stdin_override, stderr_w, base_runner, alloc, fast_exit, rctx)
 	if stage_one_doc {
-		if code == EXIT_OK || (o.exit_status && code == EXIT_FALSY) {
+		if code == EXIT_OK || (o.exit_status && code == EXIT_FALSY) || (o.skip_bad && code == EXIT_RUNTIME && rctx_commit_on_skip_bad(rctx)) {
 			if !out_stream_flush(&one_doc_osink) {
 				return report_out_stream_error(&one_doc_osink, stderr_w)
 			}
@@ -303,6 +303,7 @@ run_query_into :: proc(
 	base_runner: ^tape.Runner,
 	alloc: runtime.Allocator,
 	fast_exit: bool,
+	rctx: ^Run_Ctx = nil,
 ) -> int {
 	to_e, to_ok := engine.entry_of_spec(o.to_spec)
 
@@ -377,7 +378,14 @@ run_query_into :: proc(
 		base_xml_sc, sc_ok = schema_cache_get(&xml_sc_cache, o, o.schema_file, stderr_w, stdin_override, strict_ddl_checks = false)
 		if !sc_ok { return EXIT_USAGE }
 		sh.xml_schema_desc = base_xml_sc.description
+	} else if o.schema_file != "" && o.has_to && to_ok && (to_e.family == .Parquet || to_e.family == .Arrow) {
+		out_sc_o := o^
+		out_sc_o.schema_as_array = true
+		out_sc, sc_ok := schema_cache_get(&xml_sc_cache, &out_sc_o, o.schema_file, stderr_w, stdin_override, strict_ddl_checks = true)
+		if !sc_ok { return EXIT_USAGE }
+		sh.out_schema = out_sc
 	}
+	sh.rctx = rctx
 
 	to_is_yaml := o.has_to && to_ok && to_e.family == .Yaml
 	sql_budget_serial := o.sql && sql_prog != nil && sql_prog.exec_mode == .Pipeline && (o.budget.steps > 0 || o.budget.memory > 0)
@@ -516,7 +524,7 @@ run_query_into :: proc(
 	want_csv_hint := should_emit_csv_infer_hint(o) && stderr_w.procedure != nil &&
 		((!o.jsonpath && !o.sql && jq.program_has_field_num_cmp(jq_prog)) || sql_static_num_cmp)
 	if o.sample > 0 {
-		code := run_sampled_query(o, cfg, sh, worker, osink, emit, &qw, paths, stdin_override, stderr_w, alloc, &xml_sc_cache, want_csv_hint, &csv_hint_emitted)
+		code := run_sampled_query(o, cfg, sh, worker, osink, emit, &qw, paths, stdin_override, stderr_w, alloc, &xml_sc_cache, want_csv_hint, &csv_hint_emitted, rctx)
 		if o.sql && (code == EXIT_OK || (o.exit_status && code == EXIT_FALSY)) {
 			any_tab := false
 			for p in paths {
@@ -531,7 +539,7 @@ run_query_into :: proc(
 		return EXIT_USAGE if qw.write_failed else code
 	}
 	if o.each {
-		code := run_jq_each_files(o, cfg, plan_ptr, &jq_plan if (!o.jsonpath && !o.sql) else nil, sh, worker, osink, emit, &qw, &pin, paths, stdin_override, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed, parallel_min_bytes, stderr_w, alloc, &xml_sc_cache)
+		code := run_jq_each_files(o, cfg, plan_ptr, &jq_plan if (!o.jsonpath && !o.sql) else nil, sh, worker, osink, emit, &qw, &pin, paths, stdin_override, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed, parallel_min_bytes, stderr_w, alloc, &xml_sc_cache, rctx)
 		if osink.failed || !out_stream_flush(osink) { return report_out_stream_error(osink, stderr_w) }
 		return EXIT_USAGE if qw.write_failed else code
 	}
@@ -560,8 +568,9 @@ run_query_into :: proc(
 			sp0, _ := detect_file_spec(o, paths[0] if len(paths) > 0 else "-", alloc)
 			inp_extra := aux_set_source_facts(sh) + (paths_source_facts(o, paths, alloc) if !o.raw_input else {})
 			cfg.watch_dropped_facts = watch_facts_for(o, cfg, nil, inp_extra)
-			code := run_jq_inputs_loop(o, cfg, plan_ptr, sh, worker, osink, emit, &qw, &pin, paths, stdin_override, runner, stderr_w, alloc, &xml_sc_cache)
-			code = flush_and_teardown(worker, osink, stderr_w, alloc, code, code == EXIT_OK || (o.exit_status && code == EXIT_FALSY))
+			code := run_jq_inputs_loop(o, cfg, plan_ptr, sh, worker, osink, emit, &qw, &pin, paths, stdin_override, runner, stderr_w, alloc, &xml_sc_cache, rctx = rctx)
+			flush_inp := code == EXIT_OK || (o.exit_status && code == EXIT_FALSY) || (o.skip_bad && code == EXIT_RUNTIME && rctx_commit_on_skip_bad(rctx))
+			code = flush_and_teardown(worker, osink, stderr_w, alloc, code, flush_inp)
 			if code == EXIT_OK || (o.exit_status && code == EXIT_FALSY) {
 				disp0 := "<stdin>" if (len(paths) == 0 || paths[0] == "-") else paths[0]
 				flush_dropped_facts(o, cfg, stderr_w, disp0)
@@ -576,8 +585,9 @@ run_query_into :: proc(
 			sp0, _ := detect_file_spec(o, paths[0] if len(paths) > 0 else "-", alloc)
 			spec_extra := aux_set_source_facts(sh) + (paths_source_facts(o, paths, alloc) if !o.raw_input else {})
 			cfg.watch_dropped_facts = watch_facts_for(o, cfg, nil, spec_extra)
-			code := run_jq_special(o, cfg, plan_ptr, sh, worker, osink, emit, &qw, &pin, paths, stdin_override, runner, stderr_w, alloc, &xml_sc_cache)
-			code = flush_and_teardown(worker, osink, stderr_w, alloc, code, code == EXIT_OK || (o.exit_status && code == EXIT_FALSY))
+			code := run_jq_special(o, cfg, plan_ptr, sh, worker, osink, emit, &qw, &pin, paths, stdin_override, runner, stderr_w, alloc, &xml_sc_cache, rctx = rctx)
+			flush_sp := code == EXIT_OK || (o.exit_status && code == EXIT_FALSY) || (o.skip_bad && code == EXIT_RUNTIME && rctx_commit_on_skip_bad(rctx))
+			code = flush_and_teardown(worker, osink, stderr_w, alloc, code, flush_sp)
 			if code == EXIT_OK || (o.exit_status && code == EXIT_FALSY) {
 				disp0 := "<stdin>" if (len(paths) == 0 || paths[0] == "-") else paths[0]
 				flush_dropped_facts(o, cfg, stderr_w, disp0)
@@ -592,7 +602,7 @@ run_query_into :: proc(
 			if want_tty_hint { first_rec.allocator = alloc }
 			defer delete(first_rec)
 			if handled, bad_s, scode := stream_stdin_delim(o, cfg, plan_ptr, worker, osink, emit, &qw, &pin, stderr_w, alloc, &first_rec if want_tty_hint else nil, runner, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed); handled {
-				scode = flush_and_teardown(worker, osink, stderr_w, alloc, scode, scode == EXIT_OK && !(bad_s && o.skip_bad))
+				scode = flush_and_teardown(worker, osink, stderr_w, alloc, scode, scode == EXIT_OK)
 				if qw.write_failed { return EXIT_USAGE }
 				if scode != EXIT_OK {
 					if want_tty_hint && len(first_rec) > 0 && sh.merge.err_kind == .Failed {
@@ -601,7 +611,10 @@ run_query_into :: proc(
 					}
 					return scode
 				}
-				if bad_s && o.skip_bad { return EXIT_RUNTIME }
+				if bad_s && o.skip_bad {
+					rctx_set_commit_on_skip_bad(rctx)
+					return EXIT_RUNTIME
+				}
 				final_code := finalize_shared_status(o, sh, osink, stderr_w)
 				if want_tty_hint && len(first_rec) > 0 && ((final_code == EXIT_OK && sh.merge.total_emitted > 0 && sh.merge.last_falsy) || (final_code == EXIT_RUNTIME && sh.merge.last_was_err)) {
 					sp_in, fr_in := detect_file_spec(o, "-")
@@ -637,8 +650,9 @@ run_query_into :: proc(
 	} else if o.sql && o.slurp {
 		_ = take_dropped_facts(cfg)
 		cfg.watch_dropped_facts = watch_facts_for(o, cfg, nil, paths_source_facts(o, paths, alloc) + aux_set_source_facts(sh))
-		code := run_jq_special(o, cfg, &sql_prog.doc_plan, sh, worker, osink, emit, &qw, &pin, paths, stdin_override, runner, stderr_w, alloc, &xml_sc_cache)
-		code = flush_and_teardown(worker, osink, stderr_w, alloc, code, code == EXIT_OK || (o.exit_status && code == EXIT_FALSY))
+		code := run_jq_special(o, cfg, &sql_prog.doc_plan, sh, worker, osink, emit, &qw, &pin, paths, stdin_override, runner, stderr_w, alloc, &xml_sc_cache, rctx = rctx)
+		flush_sp := code == EXIT_OK || (o.exit_status && code == EXIT_FALSY) || (o.skip_bad && code == EXIT_RUNTIME && rctx_commit_on_skip_bad(rctx))
+		code = flush_and_teardown(worker, osink, stderr_w, alloc, code, flush_sp)
 		if code == EXIT_OK || (o.exit_status && code == EXIT_FALSY) {
 			disp0 := "<stdin>" if (len(paths) == 0 || paths[0] == "-") else paths[0]
 			flush_dropped_facts(o, cfg, stderr_w, disp0)
@@ -655,10 +669,13 @@ run_query_into :: proc(
 		return EXIT_USAGE if qw.write_failed else code
 	} else if len(paths) == 1 && paths[0] == "-" && stdin_override == nil && !o.xinclude && (o.jsonpath || (o.sql && sql_prog != nil && sql_prog.exec_mode != .Pipeline && !sh.has_aux && !o.slurp && !o.null_input)) {
 		if handled, bad_s, scode := stream_stdin_delim(o, cfg, plan_ptr, worker, osink, emit, &qw, &pin, stderr_w, alloc, nil, runner, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed); handled {
-			scode = flush_and_teardown(worker, osink, stderr_w, alloc, scode, scode == EXIT_OK && !(bad_s && o.skip_bad))
+			scode = flush_and_teardown(worker, osink, stderr_w, alloc, scode, scode == EXIT_OK)
 			if qw.write_failed { return EXIT_USAGE }
 			if scode != EXIT_OK { return scode }
-			if bad_s && o.skip_bad { return EXIT_RUNTIME }
+			if bad_s && o.skip_bad {
+				rctx_set_commit_on_skip_bad(rctx)
+				return EXIT_RUNTIME
+			}
 			final_code := finalize_shared_status(o, sh, osink, stderr_w)
 			if o.sql && (final_code == EXIT_OK || (o.exit_status && final_code == EXIT_FALSY)) {
 				sp_in, _ := detect_file_spec(o, "-")
@@ -844,14 +861,18 @@ run_query_into :: proc(
 	if had_bad && stderr_w.procedure != nil {
 		fmt.wprintf(stderr_w, "stury: %d bad record%s skipped\n", total_bad, "" if total_bad == 1 else "s")
 	}
-	flush_end := !has_open_err && !has_exec_err && !had_bad && !qw.write_failed
+	flush_end := !has_open_err && !has_exec_err && !qw.write_failed
 	if tcode := finish_query_writers(worker, osink, stderr_w, alloc, flush_render = flush_end); tcode != EXIT_OK {
 		if osink.failed || !out_stream_flush(osink) { return report_out_stream_error(osink, stderr_w) }
 		return tcode
 	}
 	if !out_stream_flush(osink) { return report_out_stream_error(osink, stderr_w) }
 	if qw.write_failed || has_open_err { return EXIT_USAGE }
-	if has_exec_err || had_bad { return EXIT_RUNTIME }
+	if has_exec_err { return EXIT_RUNTIME }
+	if had_bad {
+		rctx_set_commit_on_skip_bad(rctx)
+		return EXIT_RUNTIME
+	}
 	final_code := finalize_shared_status(o, sh, osink, stderr_w)
 	if o.sql && (final_code == EXIT_OK || (o.exit_status && final_code == EXIT_FALSY)) {
 		maybe_emit_sql_csv_infer_hint(o, sh, worker, saw_tabular_file, sql_static_num_cmp, &csv_hint_emitted, stderr_w)
