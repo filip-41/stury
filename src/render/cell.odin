@@ -534,7 +534,7 @@ in_rune_ranges :: proc "contextless" (ranges: []Rune_Range, r: rune) -> bool #no
 }
 
 // Terminal display width of Unicode code point `r` (0, 1, or 2). Invariant: caller filters `r < 0xA0`.
-@(private, require_results)
+@(private = "file", require_results)
 rune_display_width :: proc "contextless" (r: rune) -> int {
 	if r < 0x0300 {
 		return 1
@@ -549,4 +549,32 @@ rune_display_width :: proc "contextless" (r: rune) -> int {
 		return 1
 	}
 	return 2 if in_rune_ranges(WIDE_RANGES[:], r) else 1
+}
+
+@(private, cold, require_results)
+truncate_cell_utf8 :: #force_no_inline proc "contextless" (s: string, max_w: int) -> (prefix: string, add_ellipsis: bool, vis_w: int) {
+	if max_w <= 0 {
+		return "", false, 0
+	}
+	if max_w == 1 {
+		return "", true, 1
+	}
+	limit := max_w - 1
+	w := 0
+	i := 0
+	for i < len(s) {
+		b := s[i]
+		if b < 0x80 {
+			if w + 1 > limit { break }
+			w += 1
+			i += 1
+		} else {
+			r, sz := utf8.decode_rune_in_string(s[i:])
+			rw := 1 if r < 0xA0 else rune_display_width(r)
+			if w + rw > limit { break }
+			w += rw
+			i += sz
+		}
+	}
+	return s[:i], true, w + 1
 }

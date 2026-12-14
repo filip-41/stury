@@ -3,7 +3,6 @@ package render
 import "base:intrinsics"
 import "base:runtime"
 import "core:io"
-import "core:unicode/utf8"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
@@ -274,8 +273,8 @@ ANSI_NUM :: "\x1b[36m"
 ANSI_BOOL :: "\x1b[33m"
 
 // Shrinks the widest columns proportionally (water-filling) until the rendered table fits `max_width`.
-@(private = "file")
-fit_widths_to_max :: proc "contextless" (widths: []int, right: []bool, max_width: int, is_markdown: bool) {
+@(private = "file", cold)
+fit_widths_to_max :: #force_no_inline proc "contextless" (widths: []int, right: []bool, max_width: int, is_markdown: bool) {
 	cols := len(widths)
 	if max_width <= 0 || cols == 0 {
 		return
@@ -335,35 +334,7 @@ fit_widths_to_max :: proc "contextless" (widths: []int, right: []bool, max_width
 	}
 }
 
-@(private = "file", require_results)
-truncate_cell_utf8 :: proc "contextless" (s: string, max_w: int) -> (prefix: string, add_ellipsis: bool, vis_w: int) {
-	if max_w <= 0 {
-		return "", false, 0
-	}
-	if max_w == 1 {
-		return "", true, 1
-	}
-	limit := max_w - 1
-	w := 0
-	i := 0
-	for i < len(s) {
-		b := s[i]
-		if b < 0x80 {
-			if w + 1 > limit { break }
-			w += 1
-			i += 1
-		} else {
-			r, sz := utf8.decode_rune_in_string(s[i:])
-			rw := 1 if r < 0xA0 else rune_display_width(r)
-			if w + rw > limit { break }
-			w += rw
-			i += sz
-		}
-	}
-	return s[:i], true, w + 1
-}
-
-@(private = "file", require_results)
+@(private = "file", cold, require_results)
 cell_ansi_prefix :: proc "contextless" (text: string, kind: Cell_Kind, is_header: bool) -> string {
 	if is_header { return ANSI_HEADER }
 	switch kind {
@@ -374,8 +345,8 @@ cell_ansi_prefix :: proc "contextless" (text: string, kind: Cell_Kind, is_header
 	return ""
 }
 
-@(private = "file")
-emit_cell_styled :: proc(
+@(private = "file", cold)
+emit_cell_styled :: #force_no_inline proc(
 	out: ^write.Out,
 	buf: []u8,
 	cell: Cell_Span,
@@ -405,6 +376,56 @@ emit_cell_styled :: proc(
 	return out.err == nil
 }
 
+@(private = "file", cold)
+emit_plain_row_styled :: #force_no_inline proc(out: ^write.Out, buf: []u8, cells: []Cell_Span, widths: []int, right: []bool, is_header, color: bool) #no_bounds_check {
+	if out.err != nil { return }
+	last_visible := -1
+	#reverse for cell, c in cells {
+		if cell.n > 0 {
+			last_visible = c
+			break
+		}
+	}
+	if last_visible < 0 {
+		write.put_byte(out, '\n')
+		return
+	}
+	for c in 0 ..= last_visible {
+		cell := cells[c]
+		align_right := right[c] && (is_header || cell.kind == .Numeric)
+		if !emit_cell_styled(out, buf, cell, widths[c], align_right, c < last_visible, c > 0, color, is_header, COLUMN_GAP_STR, 0) {
+			return
+		}
+	}
+	write.put_byte(out, '\n')
+}
+
+@(private = "file", cold, require_results)
+emit_plain_table_styled :: #force_no_inline proc(out: ^write.Out, grid: ^Render_Grid, metrics: ^Column_Metrics, opts: Options) -> write.Error {
+	cols := len(grid.headers)
+	if opts.max_width > 0 {
+		fit_widths_to_max(metrics.widths, metrics.right, opts.max_width, false)
+	}
+	if !opts.no_header {
+		emit_plain_row_styled(out, grid.text_buf[:], grid.headers[:], metrics.widths, metrics.right, true, opts.color)
+		if !opts.compact {
+			if opts.color { put_str(out, ANSI_DIM) }
+			for c in 0 ..< cols {
+				if out.err != nil { return out.err }
+				if c > 0 { put_str(out, COLUMN_GAP_STR) }
+				put_repeat_fill(out, FILL_DASHES, metrics.widths[c])
+			}
+			if opts.color { put_str(out, ANSI_RESET) }
+			write.put_byte(out, '\n')
+		}
+	}
+	for r in 0 ..< grid.rows {
+		if out.err != nil { return out.err }
+		emit_plain_row_styled(out, grid.text_buf[:], grid.cells[r * cols:][:cols], metrics.widths, metrics.right, false, opts.color)
+	}
+	return out.err
+}
+
 @(private = "file", require_results)
 emit_plain_table :: proc(out: ^write.Out, grid: ^Render_Grid, opts: Options, allocator: runtime.Allocator) -> write.Error {
 	cols := len(grid.headers)
@@ -414,14 +435,12 @@ emit_plain_table :: proc(out: ^write.Out, grid: ^Render_Grid, opts: Options, all
 		return merr
 	}
 	defer column_metrics_drop(&metrics)
-	if opts.max_width > 0 {
-		fit_widths_to_max(metrics.widths, metrics.right, opts.max_width, false)
+	if opts.color || opts.max_width > 0 {
+		return emit_plain_table_styled(out, grid, &metrics, opts)
 	}
-	styled := opts.color || opts.max_width > 0
 	if !opts.no_header {
-		emit_plain_row(out, grid.text_buf[:], grid.headers[:], metrics.widths, metrics.right, true, opts.color, styled)
+		emit_plain_row(out, grid.text_buf[:], grid.headers[:], metrics.widths, metrics.right, true)
 		if !opts.compact {
-			if opts.color { put_str(out, ANSI_DIM) }
 			for c in 0 ..< cols {
 				if out.err != nil {
 					return out.err
@@ -431,7 +450,6 @@ emit_plain_table :: proc(out: ^write.Out, grid: ^Render_Grid, opts: Options, all
 				}
 				put_repeat_fill(out, FILL_DASHES, metrics.widths[c])
 			}
-			if opts.color { put_str(out, ANSI_RESET) }
 			write.put_byte(out, '\n')
 		}
 	}
@@ -439,7 +457,7 @@ emit_plain_table :: proc(out: ^write.Out, grid: ^Render_Grid, opts: Options, all
 		if out.err != nil {
 			return out.err
 		}
-		emit_plain_row(out, grid.text_buf[:], grid.cells[r * cols:][:cols], metrics.widths, metrics.right, false, opts.color, styled)
+		emit_plain_row(out, grid.text_buf[:], grid.cells[r * cols:][:cols], metrics.widths, metrics.right, false)
 	}
 	return out.err
 }
@@ -497,7 +515,7 @@ emit_cell_padded :: #force_inline proc(
 
 // Invariant: `len(widths) >= len(cells)`, `len(right) >= len(cells)`, and every `Cell_Span` in `cells` lies in `buf`.
 @(private = "file")
-emit_plain_row :: proc(out: ^write.Out, buf: []u8, cells: []Cell_Span, widths: []int, right: []bool, is_header: bool, color := false, styled := false) #no_bounds_check {
+emit_plain_row :: proc(out: ^write.Out, buf: []u8, cells: []Cell_Span, widths: []int, right: []bool, is_header: bool) #no_bounds_check {
 	if out.err != nil {
 		return
 	}
@@ -513,25 +531,52 @@ emit_plain_row :: proc(out: ^write.Out, buf: []u8, cells: []Cell_Span, widths: [
 		write.put_byte(out, '\n')
 		return
 	}
-	if !styled {
-		for c in 0 ..= last_visible {
-			cell := cells[c]
-			pad := max(widths[c] - cell.width, 0)
-			align_right := right[c] && (is_header || cell.kind == .Numeric)
-			if !emit_cell_padded(out, buf, cell, pad, align_right, c < last_visible, c > 0, COLUMN_GAP_STR, 0) {
-				return
-			}
-		}
-	} else {
-		for c in 0 ..= last_visible {
-			cell := cells[c]
-			align_right := right[c] && (is_header || cell.kind == .Numeric)
-			if !emit_cell_styled(out, buf, cell, widths[c], align_right, c < last_visible, c > 0, color, is_header, COLUMN_GAP_STR, 0) {
-				return
-			}
+	for c in 0 ..= last_visible {
+		cell := cells[c]
+		pad := max(widths[c] - cell.width, 0)
+		align_right := right[c] && (is_header || cell.kind == .Numeric)
+		if !emit_cell_padded(out, buf, cell, pad, align_right, c < last_visible, c > 0, COLUMN_GAP_STR, 0) {
+			return
 		}
 	}
 	write.put_byte(out, '\n')
+}
+
+@(private = "file", cold)
+emit_markdown_row_truncated :: #force_no_inline proc(out: ^write.Out, buf: []u8, cells: []Cell_Span, widths: []int, right: []bool) #no_bounds_check {
+	if out.err != nil { return }
+	for cell, c in cells {
+		if !emit_cell_styled(out, buf, cell, widths[c], right[c], true, true, false, false, "| ", ' ') {
+			return
+		}
+	}
+	put_str(out, "|\n")
+}
+
+@(private = "file", cold, require_results)
+emit_markdown_table_truncated :: #force_no_inline proc(out: ^write.Out, grid: ^Render_Grid, metrics: ^Column_Metrics, opts: Options) -> write.Error {
+	cols := len(grid.headers)
+	fit_widths_to_max(metrics.widths, metrics.right, opts.max_width, true)
+	emit_markdown_row_truncated(out, grid.text_buf[:], grid.headers[:], metrics.widths, metrics.right)
+	if out.err != nil { return out.err }
+	for c in 0 ..< cols {
+		if out.err != nil { return out.err }
+		is_right := metrics.right[c]
+		put_str(out, "| ")
+		if is_right {
+			put_repeat_fill(out, FILL_DASHES, max(metrics.widths[c] - 1, 3))
+			write.put_byte(out, ':')
+		} else {
+			put_repeat_fill(out, FILL_DASHES, max(metrics.widths[c], 3))
+		}
+		write.put_byte(out, ' ')
+	}
+	put_str(out, "|\n")
+	for r in 0 ..< grid.rows {
+		if out.err != nil { return out.err }
+		emit_markdown_row_truncated(out, grid.text_buf[:], grid.cells[r * cols:][:cols], metrics.widths, metrics.right)
+	}
+	return out.err
 }
 
 @(private = "file", require_results)
@@ -544,11 +589,10 @@ emit_markdown_table :: proc(out: ^write.Out, grid: ^Render_Grid, opts: Options, 
 	}
 	defer column_metrics_drop(&metrics)
 	if opts.max_width > 0 && !opts.compact {
-		fit_widths_to_max(metrics.widths, metrics.right, opts.max_width, true)
+		return emit_markdown_table_truncated(out, grid, &metrics, opts)
 	}
-	may_trunc := opts.max_width > 0 && !opts.compact
 
-	emit_markdown_row(out, grid.text_buf[:], grid.headers[:], metrics.widths, metrics.right, opts.compact, may_trunc)
+	emit_markdown_row(out, grid.text_buf[:], grid.headers[:], metrics.widths, metrics.right, opts.compact)
 	if out.err != nil {
 		return out.err
 	}
@@ -576,26 +620,20 @@ emit_markdown_table :: proc(out: ^write.Out, grid: ^Render_Grid, opts: Options, 
 		if out.err != nil {
 			return out.err
 		}
-		emit_markdown_row(out, grid.text_buf[:], grid.cells[r * cols:][:cols], metrics.widths, metrics.right, opts.compact, may_trunc)
+		emit_markdown_row(out, grid.text_buf[:], grid.cells[r * cols:][:cols], metrics.widths, metrics.right, opts.compact)
 	}
 	return out.err
 }
 
 // Invariant: when `!compact`, `len(widths) >= len(cells)` and `len(right) >= len(cells)`; every `Cell_Span` lies in `buf`.
 @(private = "file")
-emit_markdown_row :: proc(out: ^write.Out, buf: []u8, cells: []Cell_Span, widths: []int, right: []bool, compact: bool, may_trunc := false) #no_bounds_check {
+emit_markdown_row :: proc(out: ^write.Out, buf: []u8, cells: []Cell_Span, widths: []int, right: []bool, compact: bool) #no_bounds_check {
 	if out.err != nil {
 		return
 	}
 	if compact {
 		for cell in cells {
 			if !emit_cell_padded(out, buf, cell, 0, false, false, true, "| ", ' ') {
-				return
-			}
-		}
-	} else if may_trunc {
-		for cell, c in cells {
-			if !emit_cell_styled(out, buf, cell, widths[c], right[c], true, true, false, false, "| ", ' ') {
 				return
 			}
 		}
