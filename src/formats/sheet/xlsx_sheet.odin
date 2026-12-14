@@ -1,7 +1,7 @@
 package sheet
 
 import "base:runtime"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "stury:lib/core/tape"
 
@@ -176,7 +176,7 @@ xlsx_parse_worksheet :: proc(
 				if loc == "sheetData" && (xr.depth + (1 if tok.self_closing else 0)) == 2 {
 					if !cols_sorted {
 						// Hidden column ranges arrive in document order; sort + dedupe for the compaction walk.
-						slice.sort(ps.hidden_cols[:])
+						base_sort.ordered(ps.hidden_cols[:])
 						w := 0
 						for r_i in 0 ..< len(ps.hidden_cols) {
 							if w == 0 || ps.hidden_cols[w - 1] != ps.hidden_cols[r_i] {

@@ -1,7 +1,7 @@
 package build
 
 import "base:runtime"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
@@ -378,7 +378,7 @@ query_document :: proc(q: ^Query) -> (result: tape.Document, err: runtime.Alloca
 		dm := q.demand
 		answers := q.answers[:]
 		if q.unsorted {
-			slice.stable_sort_by(answers, query_answer_before)
+			base_sort.stable_by(answers, query_answer_before)
 		}
 		paths := len(dm.paths)
 		query_zero_u32(q, &q.live, paths) or_return

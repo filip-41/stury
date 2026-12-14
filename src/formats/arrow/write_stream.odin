@@ -2,7 +2,7 @@ package arrow
 
 import "base:runtime"
 import "core:io"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
 
@@ -107,7 +107,7 @@ stream_writer_begin_schema :: proc(
 	}
 	sw.text_scratch = ts
 	if opts.sort_keys && len(schema.fields) > 1 {
-		slice.sort_by(schema.fields, proc(a, b: Field) -> bool { return a.name < b.name })
+		base_sort.by(schema.fields, proc(a, b: Field) -> bool { return a.name < b.name })
 	}
 	batch_hint := enc.batch_rows if enc.batch_rows > 0 else DEFAULT_BATCH_ROWS
 	if serr := stream_begin_sink_arrow(sw, sink, spec, schema, min(batch_hint, 256)); serr != nil {

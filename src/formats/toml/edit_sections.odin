@@ -1,7 +1,7 @@
 package toml
 
 import "base:runtime"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:unicode/utf8"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
@@ -330,7 +330,7 @@ push_deleted_section_splices :: proc(
 		return nil
 	}
 	if len(spans) > 1 {
-		slice.sort_by(spans, proc(a, b: [2]u64) -> bool { return a[0] < b[0] })
+		base_sort.by(spans, proc(a, b: [2]u64) -> bool { return a[0] < b[0] })
 	}
 	merged := make([dynamic][2]u64, 0, len(spans), cx.allocator) or_return
 	defer delete(merged)

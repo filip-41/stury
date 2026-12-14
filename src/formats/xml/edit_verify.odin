@@ -3,6 +3,7 @@ package xml
 import "base:runtime"
 import "core:container/handle_map"
 import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
@@ -134,8 +135,8 @@ xml_same_attrs :: proc(exp: ^tape.Document, ea: tape.Node_Index, built: ^tape.Do
 	less_attr :: proc(a, b: Attr_KV) -> bool {
 		return a.k < b.k || (a.k == b.k && a.v < b.v)
 	}
-	slice.sort_by(ea_list[:], less_attr)
-	slice.sort_by(ba_list[:], less_attr)
+	base_sort.by(ea_list[:], less_attr)
+	base_sort.by(ba_list[:], less_attr)
 	for a, i in ea_list {
 		if a.k != ba_list[i].k || a.v != ba_list[i].v { return false, nil }
 	}

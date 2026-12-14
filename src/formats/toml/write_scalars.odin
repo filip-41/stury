@@ -2,7 +2,7 @@ package toml
 
 import "base:runtime"
 import "core:math"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:strconv"
 import "core:strings"
 import "stury:lib/base/spell"
@@ -68,7 +68,7 @@ check_no_dups :: proc(t: ^Writing, at: tape.Node_Index, lo, hi: int) -> bool {
 		}
 		return true
 	}
-	slice.sort_by(entries, proc(a, b: Key_Entry) -> bool {return a.name < b.name})
+	base_sort.by(entries, proc(a, b: Key_Entry) -> bool {return a.name < b.name})
 	for i in 1 ..< n {
 		if entries[i].name == entries[i - 1].name {
 			return refuse(t, entries[i].key)

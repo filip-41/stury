@@ -3,7 +3,7 @@ package model
 
 import "base:runtime"
 import "core:mem"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:strconv"
 import "core:strings"
 import "stury:lib/core/tape"
@@ -123,7 +123,7 @@ record_failure :: proc(sink: ^Sink, first: ^Model_Error, oom: ^bool, allocator: 
 @(private)
 order_sink :: proc(s: ^Sink, from: int) {
 	if s == nil || len(s.entries) - from <= 1 { return }
-	slice.stable_sort_by(s.entries[from:], proc(a, b: Error_Entry) -> bool { return a.at < b.at })
+	base_sort.stable_by(s.entries[from:], proc(a, b: Error_Entry) -> bool { return a.at < b.at })
 }
 
 @(private, rodata)

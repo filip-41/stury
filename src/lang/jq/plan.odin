@@ -150,7 +150,7 @@ analyze_plan_with_vars :: proc(prog: ^Program, ext_vars: []string, opts := Analy
 		return {}, false
 	}
 	a: Analyzer
-	mem.dynamic_arena_init(&a.arena, allocator, allocator)
+	mem.dynamic_arena_init(&a.arena, allocator, allocator, block_size = 4096)
 	defer mem.dynamic_arena_destroy(&a.arena)
 	a.prog, a.scratch = prog, mem.dynamic_arena_allocator(&a.arena)
 	a.active_fns = make([dynamic]^Func, 0, 16, a.scratch)

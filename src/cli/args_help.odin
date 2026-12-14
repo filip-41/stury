@@ -2,7 +2,6 @@ package cli
 
 import "core:fmt"
 import "core:io"
-import "core:os"
 import "core:strconv"
 import "core:strings"
 
@@ -86,8 +85,8 @@ resolve_help_width :: proc(width := 0, use_tty := false) -> int {
 	if width > 0 {
 		return clamp(width, 40, 240)
 	}
-	if env_cols, ok := os.lookup_env("COLUMNS", context.allocator); ok {
-		defer delete(env_cols)
+	if env_cols, cols_own, ok := env_lookup_fast("COLUMNS", context.allocator); ok {
+		defer if cols_own { delete(env_cols) }
 		if n, pok := strconv.parse_int(strings.trim_space(env_cols), 10); pok && n > 0 {
 			return clamp(n, 40, 240)
 		}

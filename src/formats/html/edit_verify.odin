@@ -3,6 +3,7 @@ package html
 import "base:runtime"
 import "core:container/handle_map"
 import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
@@ -117,7 +118,7 @@ collect_unlinked_dirty :: proc(ov: ^Overlay, sc: runtime.Allocator) -> ([]tape.N
 			if _, aerr := append(&out, bn); aerr != nil { return nil, false }
 		}
 	}
-	if len(out) > 1 { slice.sort(out[:]) }
+	if len(out) > 1 { base_sort.ordered(out[:]) }
 	return out[:], true
 }
 
@@ -427,7 +428,7 @@ verify_container_delta :: proc(ov: ^Overlay, built: ^tape.Document, a, b: tape.N
 				edit_h = ins.value, is_inserted = true,
 			}); aerr != nil { return false }
 		}
-		slice.stable_sort_by(items[:], proc(x, y: Verify_Item) -> bool { return x.src_lo < y.src_lo if x.src_lo != y.src_lo else x.seq < y.seq })
+		base_sort.stable_by(items[:], proc(x, y: Verify_Item) -> bool { return x.src_lo < y.src_lo if x.src_lo != y.src_lo else x.seq < y.seq })
 	}
 
 	// Deleting the last child element of a mixed-content element collapses the HTML node from `.Object`

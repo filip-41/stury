@@ -4,7 +4,7 @@ package model
 
 import "base:runtime"
 import "core:mem"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
@@ -254,7 +254,7 @@ verify_migration_plan_compat :: proc(p: ^Migration_Plan, opts := jschema.Compare
 	if len(p.schemas) <= 1 { return nil }
 	versions := make([]int, len(p.schemas), allocator) or_return; defer delete(versions, allocator)
 	for vs, i in p.schemas { versions[i] = vs.version }
-	slice.sort(versions)
+	base_sort.ordered(versions)
 	for i in 0 ..< len(versions) - 1 {
 		v_from, v_to := versions[i], versions[i + 1]
 		compat := check_version_compat(p, v_from, v_to, opts, allocator) or_return; defer schema_compat_destroy(&compat)

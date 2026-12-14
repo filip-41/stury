@@ -1,7 +1,7 @@
 package edit
 
 import "base:runtime"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/core/docbuf"
 import "stury:lib/core/tape"
 
@@ -106,7 +106,7 @@ build_effective_slots :: proc(n_base: int, deleted: []bool, ins: []$I, ord: []u3
 		pos := n_base if (it.at < 0 || it.at > n_base) else it.at
 		ordered[ins_i] = {pos = pos, idx = ins_i}
 	}
-	slice.sort_by(ordered, proc(a, b: Pos_Ins) -> bool {
+	base_sort.by(ordered, proc(a, b: Pos_Ins) -> bool {
 		if a.pos != b.pos {
 			return a.pos < b.pos
 		}

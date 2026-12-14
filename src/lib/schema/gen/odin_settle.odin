@@ -2,6 +2,7 @@
 package gen
 
 import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:strconv"
 import "core:strings"
 import "stury:lib/schema/rules"
@@ -125,7 +126,7 @@ settled :: proc(s: ^Source, i: rules.Node_Index) -> rules.Node_Index {
 	} else {
 		key := strings.builder_make(s.a)
 		sorted := slice.clone(conjuncts, s.a)
-		slice.sort(sorted)
+		base_sort.ordered(sorted)
 		for c in sorted { odin_put(&key, strconv.write_int(ibuf[:], i64(c), 10), ",") }
 		ks = strings.to_string(key)
 	}

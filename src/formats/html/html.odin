@@ -2,7 +2,7 @@ package html
 
 import "base:intrinsics"
 import "base:runtime"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
@@ -177,7 +177,7 @@ build_finish :: proc(doc: ^tape.Document, opts: Options, rules: ^tape.Rules) -> 
 	orig: []Orig_Object
 	defer if orig != nil { delete(orig, bctx.scratch) }
 	if track_dups {
-		slice.sort_by(bctx.kept.ends[:], html_end_less)
+		base_sort.by(bctx.kept.ends[:], html_end_less)
 		o, oerr := make([]Orig_Object, len(bctx.kept.ends), bctx.scratch)
 		if oerr != nil { tape.destroy(doc); return hook.memory_budget_error(&bctx.scratch_local, oerr) }
 		orig = o

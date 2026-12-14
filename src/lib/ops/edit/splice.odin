@@ -1,7 +1,7 @@
 package edit
 
 import "base:runtime"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/core/docbuf"
 import "stury:lib/core/tape"
 
@@ -69,7 +69,7 @@ sort_splices :: proc(splices: []Splice, allocator: runtime.Allocator) -> Error {
 	for i in 0 ..< len(order) {
 		order[i] = i
 	}
-	slice.sort_by_with_data(order, proc(i, j: int, user: rawptr) -> bool {
+	base_sort.by_with_data(order, proc(i, j: int, user: rawptr) -> bool {
 		a, b := &([^]Splice)(user)[i], &([^]Splice)(user)[j]
 		if a.lo != b.lo {
 			return a.lo < b.lo

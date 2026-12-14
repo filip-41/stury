@@ -2,7 +2,7 @@ package docbuf
 
 import "base:intrinsics"
 import "base:runtime"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
@@ -47,7 +47,7 @@ place_comments :: proc "contextless" (nodes: []tape.Node, facts: []tape.Fact, co
 sort_facts :: #force_no_inline proc(facts: []tape.Fact) {
 	for i in 1 ..< len(facts) {
 		if facts[i].node < facts[i - 1].node {
-			slice.stable_sort_by(facts, proc(a, b: tape.Fact) -> bool { return a.node < b.node })
+			base_sort.stable_by(facts, proc(a, b: tape.Fact) -> bool { return a.node < b.node })
 			break
 		}
 	}

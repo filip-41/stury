@@ -2,7 +2,7 @@ package arrow
 
 import "base:intrinsics"
 import "base:runtime"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
@@ -257,7 +257,7 @@ read_key_into :: #force_inline proc(
 
 @(private = "file")
 sort_inferred_children :: proc(fields: []^Inferred_Field) {
-	slice.sort_by(fields, proc(a, b: ^Inferred_Field) -> bool {
+	base_sort.by(fields, proc(a, b: ^Inferred_Field) -> bool {
 		return a.name < b.name
 	})
 	for f in fields {

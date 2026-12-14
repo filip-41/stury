@@ -2,6 +2,7 @@ package sheet
 
 import "base:runtime"
 import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "stury:lib/base/spell"
 import "stury:lib/ops/edit"
@@ -1003,7 +1004,7 @@ collect_added_sheet_rows :: proc(
 			append(&row_cells, cp) or_return
 		}
 		if len(row_cells) > 1 {
-			slice.sort_by(row_cells[:], proc(a, b: Cell_Patch) -> bool { return a.col < b.col })
+			base_sort.by(row_cells[:], proc(a, b: Cell_Patch) -> bool { return a.col < b.col })
 		}
 		append(rows_out, row_cells) or_return
 		row_pushed = true

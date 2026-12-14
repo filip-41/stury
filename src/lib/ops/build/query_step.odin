@@ -1,7 +1,7 @@
 package build
 
 import "base:runtime"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/core/tape"
 
 // Iterative frame-step evaluation engine for `query`: leaf fast paths, container opening, child traversal, and deep matching.
@@ -317,7 +317,7 @@ query_open :: #force_no_inline proc(q: ^Query, at: tape.Node_Index) -> runtime.A
 	pairs := q.pairs[f.pairs:]
 	for i in 1 ..< len(pairs) {
 		if pairs[i].child < pairs[i - 1].child {
-			slice.stable_sort_by(pairs, proc(a, b: Query_Pair) -> bool { return a.child < b.child })
+			base_sort.stable_by(pairs, proc(a, b: Query_Pair) -> bool { return a.child < b.child })
 			break
 		}
 	}

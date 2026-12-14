@@ -3,7 +3,7 @@ package schema
 
 import "base:runtime"
 import "core:mem"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "stury:lib/schema/rules"
 
@@ -71,7 +71,7 @@ inferred :: proc(inf: ^Inferred, allocator := context.allocator) -> (rules.Descr
 					if _, perr := append(&stack, Task{idx = val_idx, p = p.values}); perr != nil { return {}, .Out_Of_Memory }
 				}
 			} else if len(p.members) > 0 {
-				slice.sort_by(p.members[:], proc(x, y: Member_Seen) -> bool { return x.ordinal < y.ordinal })
+				base_sort.by(p.members[:], proc(x, y: Member_Seen) -> bool { return x.ordinal < y.ordinal })
 				list, lerr := make([]rules.Member, len(p.members), allocator)
 				if lerr != nil || len(list) < len(p.members) { delete(list, allocator); return {}, .Out_Of_Memory }
 				clear(&child_tasks)

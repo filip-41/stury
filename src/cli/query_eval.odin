@@ -4,7 +4,7 @@ import "base:runtime"
 import "core:bytes"
 import "core:fmt"
 import "core:io"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "core:sync"
 import "stury:engine"
@@ -144,7 +144,7 @@ flush_deferred_errs :: proc(sh: ^Shared_Query_State, osink: ^Out_Stream, stderr_
 	sync.mutex_guard(&sh.merge_lock)
 	if len(sh.deferred_errs) == 0 { return }
 	if osink != nil { _ = out_stream_flush(osink) }
-	slice.sort_by(sh.deferred_errs[:], proc(a, b: Deferred_Err) -> bool { return stury.order_key_lt(a.key, b.key) })
+	base_sort.by(sh.deferred_errs[:], proc(a, b: Deferred_Err) -> bool { return stury.order_key_lt(a.key, b.key) })
 	if stderr_w.procedure != nil {
 		for de in sh.deferred_errs {
 			_, _ = io.write_string(stderr_w, de.msg)
@@ -213,7 +213,7 @@ emit_tabular_row :: proc(w: ^Query_Worker, sh: ^Shared_Query_State, row: query.V
 			query.release(&w.h, cv)
 		}
 		if sh.o.sort_keys && len(ex.pipe_tab_header) > 1 {
-			slice.sort(ex.pipe_tab_header[:])
+			base_sort.ordered(ex.pipe_tab_header[:])
 		}
 	}
 	if ok, werr := write_table_row(&w.h, row, ex.tw, &ex.render_scratch); !ok {

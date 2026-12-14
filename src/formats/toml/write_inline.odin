@@ -1,7 +1,7 @@
 package toml
 
 import "base:runtime"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
@@ -145,7 +145,7 @@ collect :: proc(t: ^Writing, at: tape.Node_Index, object: bool) -> (lo, hi: int,
 				return lo, hi, false
 			}
 		}
-		slice.stable_sort_by(t.members[lo:hi], proc(a, b: Member) -> bool {return a.name < b.name})
+		base_sort.stable_by(t.members[lo:hi], proc(a, b: Member) -> bool {return a.name < b.name})
 		if !t.toml {
 			for i in lo + 1 ..< hi {
 				if t.members[i].name == t.members[i - 1].name {

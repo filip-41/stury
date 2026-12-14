@@ -4,7 +4,7 @@ import "base:runtime"
 import "core:fmt"
 import "core:io"
 import "core:os"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "stury:engine"
 import "stury:lib/query"
@@ -291,7 +291,7 @@ follow_scan_targets :: proc(
 	}
 
 	if len(out^) > 1 {
-		slice.sort(out[:])
+		base_sort.ordered(out[:])
 		w := 0
 		for i := 0; i < len(out^); i += 1 {
 			if w > 0 && out^[w - 1] == out^[i] {

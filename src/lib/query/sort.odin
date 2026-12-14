@@ -1,6 +1,6 @@
 package query
 
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
@@ -564,7 +564,7 @@ sort_texts :: proc(keys: []$T) where T == Value || T == Entry {
 		}
 		return
 	}
-	slice.sort_by(keys, proc(a, b: T) -> bool {
+	base_sort.by(keys, proc(a, b: T) -> bool {
 		when T == Entry {
 			return text_of(a.key) < text_of(b.key)
 		} else {

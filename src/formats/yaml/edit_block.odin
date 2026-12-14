@@ -1,6 +1,6 @@
 package yaml
 
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 
@@ -222,7 +222,7 @@ regroup_block :: proc(cx: ^Cx, c: u32, items: []Item, removed: []bool, d: ^edit.
 		mt, raw_at := spell_block_insert(cx, d, is_obj, i, col) or_return
 		sorted_ins[i] = {at = num_items if raw_at < 0 || raw_at > num_items else raw_at, text = mt}
 	}
-	slice.stable_sort_by(sorted_ins, proc(a, b: Block_Ins) -> bool { return a.at < b.at })
+	base_sort.stable_by(sorted_ins, proc(a, b: Block_Ins) -> bool { return a.at < b.at })
 
 	joined := false
 	if compact && removed[0] {

@@ -3,7 +3,7 @@ package check
 
 import "base:runtime"
 import "core:mem"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
@@ -181,7 +181,7 @@ keyword_of_kind :: proc "contextless" (kind: Error_Kind, l: ^rules.Leaf, members
 @(private)
 order_entries :: proc(sink: ^Sink, from: int) {
 	if sink == nil || len(sink.entries) - from <= 1 { return }
-	slice.stable_sort_by(sink.entries[from:], proc(a, b: Check_Error) -> bool {
+	base_sort.stable_by(sink.entries[from:], proc(a, b: Check_Error) -> bool {
 		if a.at != b.at { return a.at < b.at }
 		if c := strings.compare(a.instance_location, b.instance_location); c != 0 { return c < 0 }
 		if c := strings.compare(a.keyword_location, b.keyword_location); c != 0 { return c < 0 }

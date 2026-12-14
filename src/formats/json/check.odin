@@ -25,11 +25,14 @@ check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Js
 
 @(private)
 check_spec :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Spec, opts: schema_check.Options, sink: ^schema_check.Sink, allocator: runtime.Allocator) -> schema_check.Result {
-	lax := opts.budget.steps != 0
 	if opts.dups == .Refuse {
-		return check_as(src, plan, S, true, true, opts, sink, allocator) if lax else check_as(src, plan, S, false, true, opts, sink, allocator)
+		return check_as(src, plan, S, true, true, opts, sink, allocator)
 	}
-	return check_as(src, plan, S, true, false, opts, sink, allocator) if lax else check_as(src, plan, S, false, false, opts, sink, allocator)
+	when S == .Json {
+		return check_as(src, plan, S, true, false, opts, sink, allocator) if opts.budget.steps != 0 else check_as(src, plan, S, false, false, opts, sink, allocator)
+	} else {
+		return check_as(src, plan, S, true, false, opts, sink, allocator)
+	}
 }
 
 @(private)

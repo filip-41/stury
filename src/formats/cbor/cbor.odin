@@ -79,7 +79,7 @@ validate :: #force_inline proc(src: []u8, spec := Spec.Cbor, opts := Options{}, 
 	case .Deterministic:
 		return validate_as(src, .Deterministic, true, opts, allocator) if lax else validate_as(src, .Deterministic, false, opts, allocator)
 	case .Length_First:
-		return validate_as(src, .Length_First, true, opts, allocator) if lax else validate_as(src, .Length_First, false, opts, allocator)
+		return validate_as(src, .Length_First, true, opts, allocator)
 	}
 	return tape.Bad_Option{"spec"}
 }
@@ -121,8 +121,7 @@ build :: #force_inline proc(src: []u8, spec := Spec.Cbor, opts := Options{}, all
 		if lax { return build_as(src, .Deterministic, true, opts, allocator) }
 		return build_as(src, .Deterministic, false, opts, allocator)
 	case .Length_First:
-		if lax { return build_as(src, .Length_First, true, opts, allocator) }
-		return build_as(src, .Length_First, false, opts, allocator)
+		return build_as(src, .Length_First, true, opts, allocator)
 	}
 	return {}, tape.Bad_Option{"spec"}
 }
@@ -139,14 +138,11 @@ find :: #force_inline proc(src: []u8, path: []tape.Step, spec := Spec.Cbor, read
 		if lax { return find_as(src, path, .Cbor, true, read, opts, allocator) }
 		return find_as(src, path, .Cbor, false, read, opts, allocator)
 	case .Preferred:
-		if lax { return find_as(src, path, .Preferred, true, read, opts, allocator) }
-		return find_as(src, path, .Preferred, false, read, opts, allocator)
+		return find_as(src, path, .Preferred, true, read, opts, allocator)
 	case .Deterministic:
-		if lax { return find_as(src, path, .Deterministic, true, read, opts, allocator) }
-		return find_as(src, path, .Deterministic, false, read, opts, allocator)
+		return find_as(src, path, .Deterministic, true, read, opts, allocator)
 	case .Length_First:
-		if lax { return find_as(src, path, .Length_First, true, read, opts, allocator) }
-		return find_as(src, path, .Length_First, false, read, opts, allocator)
+		return find_as(src, path, .Length_First, true, read, opts, allocator)
 	}
 	return {}, tape.Bad_Option{"spec"}
 }
@@ -163,14 +159,11 @@ scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Cbor, r
 		if lax { return scan_as(src, demand, .Cbor, true, read, opts, allocator) }
 		return scan_as(src, demand, .Cbor, false, read, opts, allocator)
 	case .Preferred:
-		if lax { return scan_as(src, demand, .Preferred, true, read, opts, allocator) }
-		return scan_as(src, demand, .Preferred, false, read, opts, allocator)
+		return scan_as(src, demand, .Preferred, true, read, opts, allocator)
 	case .Deterministic:
-		if lax { return scan_as(src, demand, .Deterministic, true, read, opts, allocator) }
-		return scan_as(src, demand, .Deterministic, false, read, opts, allocator)
+		return scan_as(src, demand, .Deterministic, true, read, opts, allocator)
 	case .Length_First:
-		if lax { return scan_as(src, demand, .Length_First, true, read, opts, allocator) }
-		return scan_as(src, demand, .Length_First, false, read, opts, allocator)
+		return scan_as(src, demand, .Length_First, true, read, opts, allocator)
 	}
 	return {}, tape.Bad_Option{"spec"}
 }
@@ -275,11 +268,14 @@ check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Cb
 
 @(private = "file")
 check_spec :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Spec, opts: schema_check.Options, sink: ^schema_check.Sink, allocator: runtime.Allocator) -> schema_check.Result {
-	lax := opts.budget.steps != 0
 	if opts.dups == .Refuse {
-		return check_as(src, plan, S, true, true, opts, sink, allocator) if lax else check_as(src, plan, S, false, true, opts, sink, allocator)
+		return check_as(src, plan, S, true, true, opts, sink, allocator)
 	}
-	return check_as(src, plan, S, true, false, opts, sink, allocator) if lax else check_as(src, plan, S, false, false, opts, sink, allocator)
+	when S == .Cbor {
+		return check_as(src, plan, S, true, false, opts, sink, allocator) if opts.budget.steps != 0 else check_as(src, plan, S, false, false, opts, sink, allocator)
+	} else {
+		return check_as(src, plan, S, true, false, opts, sink, allocator)
+	}
 }
 
 @(private = "file")

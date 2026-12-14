@@ -3,6 +3,7 @@ package dsv
 import "base:runtime"
 import "core:container/handle_map"
 import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
@@ -220,7 +221,7 @@ unique_sorted_deletes :: proc(d: ^edit.Container_Delta, stack: []u32, allocator:
 		buf = heap
 	}
 	copy(buf, d.deleted_indices[:])
-	slice.sort(buf)
+	base_sort.ordered(buf)
 	w := 1
 	for i in 1 ..< n {
 		if buf[i] != buf[w - 1] {

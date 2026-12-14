@@ -94,7 +94,7 @@ path_join_sep_cfg :: proc "contextless" (dir: string) -> string {
 	return "/"
 }
 
-@(private = "file")
+@(private)
 probe_dir_entry :: proc(buf: []u8, dir, name: string, alloc: runtime.Allocator) -> (exists: bool) {
 	sep := path_join_sep_cfg(dir)
 	need := len(dir) + len(sep) + len(name)
@@ -102,12 +102,12 @@ probe_dir_entry :: proc(buf: []u8, dir, name: string, alloc: runtime.Allocator) 
 		n := copy(buf, dir)
 		n += copy(buf[n:], sep)
 		n += copy(buf[n:], name)
-		return os.exists(string(buf[:n]))
+		return path_exists_fast(string(buf[:n]), alloc)
 	}
 	full, err := strings.concatenate({dir, sep, name}, alloc)
 	if err != nil { return false }
 	defer delete(full, alloc)
-	return os.exists(full)
+	return path_exists_fast(full, alloc)
 }
 
 @(private)
@@ -142,20 +142,38 @@ discover_config_path :: proc(
 			}
 			return cp, true, true, true
 		}
-	} else if env_cfg, has_env := os.lookup_env("STURY_CONFIG", alloc); has_env {
+	} else if env_cfg, env_owned, has_env := env_lookup_fast("STURY_CONFIG", alloc); has_env {
 		if env_cfg != "" {
-			return env_cfg, true, true, true
+			if env_owned { return env_cfg, true, true, true }
+			cp, err := strings.clone(env_cfg, alloc)
+			if err != nil {
+				if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
+				return "", true, false, false
+			}
+			return cp, true, true, true
 		}
-		delete(env_cfg, alloc)
+		if env_owned { delete(env_cfg, alloc) }
 	}
 
-	probe_base := start_dir if start_dir != "" else "."
-	cwd, cwerr := ci_resolve_abs_clean(probe_base, alloc)
-	if cwerr != nil || cwd == "" {
-		if cwd != "" { delete(cwd, alloc) }
-		return "", false, false, true
+	cwd_buf: [4096]u8 = ---
+	cwd: string
+	cwd_owned := false
+	if start_dir == "" {
+		if fast_cwd, fast_ok := cwd_into_buf(cwd_buf[:]); fast_ok && fast_cwd != "" {
+			cwd = fast_cwd
+		}
 	}
-	defer delete(cwd, alloc)
+	if cwd == "" {
+		probe_base := start_dir if start_dir != "" else "."
+		cwerr: runtime.Allocator_Error
+		cwd, cwerr = ci_resolve_abs_clean(probe_base, alloc)
+		if cwerr != nil || cwd == "" {
+			if cwd != "" { delete(cwd, alloc) }
+			return "", false, false, true
+		}
+		cwd_owned = true
+	}
+	defer if cwd_owned { delete(cwd, alloc) }
 
 	probe_buf: [4096]u8
 	dir := cwd

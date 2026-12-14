@@ -2,6 +2,7 @@ package sheet
 
 import "base:runtime"
 import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
@@ -698,15 +699,15 @@ xlsx_patch_worksheet_xml :: proc(
 
 	// Sort cell edits by (row_num, col), deleted_rows ascending, appended_rows ascending.
 	if len(plan.cell_edits) > 1 {
-		slice.sort_by(plan.cell_edits[:], proc(a, b: Cell_Patch) -> bool {
+		base_sort.by(plan.cell_edits[:], proc(a, b: Cell_Patch) -> bool {
 			return a.row_num < b.row_num || (a.row_num == b.row_num && a.col < b.col)
 		})
 	}
 	if len(plan.deleted_rows) > 1 {
-		slice.sort(plan.deleted_rows[:])
+		base_sort.ordered(plan.deleted_rows[:])
 	}
 	if len(plan.appended_rows) > 1 {
-		slice.sort_by(plan.appended_rows[:], proc(a, b: Row_Append_Patch) -> bool {
+		base_sort.by(plan.appended_rows[:], proc(a, b: Row_Append_Patch) -> bool {
 			return a.row_num < b.row_num
 		})
 	}
@@ -1280,7 +1281,7 @@ xlsx_patch_worksheet_xml :: proc(
 		}
 
 		if len(ins_list) > 0 {
-			slice.sort_by(ins_list[:], proc(a, b: Pending_Ins) -> bool {
+			base_sort.by(ins_list[:], proc(a, b: Pending_Ins) -> bool {
 				return a.off < b.off || (a.off == b.off && a.edit.col < b.edit.col)
 			})
 			k := 0
@@ -1503,14 +1504,14 @@ xlsx_patch_worksheet_xml :: proc(
 		if sd_self_closing {
 			clear(&group_xml)
 			append(&group_xml, '>') or_return
-			slice.sort_by(row_ins[:], proc(a, b: Row_Ins) -> bool { return a.row_num < b.row_num })
+			base_sort.by(row_ins[:], proc(a, b: Row_Ins) -> bool { return a.row_num < b.row_num })
 			for ri in row_ins {
 				append(&group_xml, ..ri.xml) or_return
 			}
 			append(&group_xml, ..transmute([]u8)string(`</sheetData>`)) or_return
 			push_splice_copy(&splices, &bufs, bom + sd_open_hi - 2, bom + sd_open_hi, group_xml[:], allocator) or_return
 		} else {
-			slice.sort_by(row_ins[:], proc(a, b: Row_Ins) -> bool {
+			base_sort.by(row_ins[:], proc(a, b: Row_Ins) -> bool {
 				return a.off < b.off || (a.off == b.off && a.row_num < b.row_num)
 			})
 			k := 0

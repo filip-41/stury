@@ -17,10 +17,9 @@ READ_STACK :: 48 * 1024
 @(require_results)
 check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Hcl, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator) -> schema_check.Result {
 	hook.probe_stack(READ_STACK)
-	lax := opts.budget.steps != 0
 	switch spec {
 	case .Hcl:
-		return check_as(src, plan, .Hcl, true, opts, sink, allocator) if lax else check_as(src, plan, .Hcl, false, opts, sink, allocator)
+		return check_as(src, plan, .Hcl, true, opts, sink, allocator)
 	}
 	return {valid = false, err = {kind = .Bad_Option, keyword = "spec"}}
 }

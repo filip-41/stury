@@ -3,6 +3,7 @@ package sheet
 import "base:runtime"
 import "core:math"
 import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
@@ -817,7 +818,7 @@ plan_sheet_edits :: proc(
 					append(&row_cells, cp) or_return
 				}
 				if len(row_cells) > 1 {
-					slice.sort_by(row_cells[:], proc(a, b: Cell_Patch) -> bool { return a.col < b.col })
+					base_sort.by(row_cells[:], proc(a, b: Cell_Patch) -> bool { return a.col < b.col })
 				}
 			}
 

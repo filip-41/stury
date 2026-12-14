@@ -2,7 +2,7 @@ package xpath
 
 import "base:runtime"
 import "core:math"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:strconv"
 import "core:strings"
 import "core:unicode/utf8"
@@ -736,7 +736,7 @@ dedup_nodes_in_place :: proc(list: ^[dynamic]i32) {
 	if sorted {
 		return
 	}
-	slice.sort(list[:])
+	base_sort.ordered(list[:])
 	w := 1
 	for i in 1 ..< len(list^) {
 		if list[i] != list[w - 1] {

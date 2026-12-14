@@ -2,7 +2,7 @@ package parquet
 
 import "base:runtime"
 import "core:io"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
 
@@ -118,7 +118,7 @@ stream_writer_begin_inferred :: proc(
 	}
 	sw.text_scratch = ts
 	if opts.sort_keys && len(sc.cols) > 1 {
-		slice.sort_by(sc.cols, proc(a, b: Col_Infer) -> bool { return a.name < b.name })
+		base_sort.by(sc.cols, proc(a, b: Col_Infer) -> bool { return a.name < b.name })
 	}
 	schema, path_names, berr := build_flat_schema(sc.cols, allocator)
 	if berr != nil {

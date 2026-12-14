@@ -2,6 +2,7 @@ package json
 
 import "base:runtime"
 import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 
@@ -232,7 +233,7 @@ json_fast_has_duplicate_key :: proc(doc: ^tape.Document, splices: []edit.Splice,
 		for s, i in splices {
 			eb[i] = s.base_node
 		}
-		slice.sort(eb)
+		base_sort.ordered(eb)
 		edited_buf = eb
 	}
 	stack_buf: [64]Skip_Frame = ---

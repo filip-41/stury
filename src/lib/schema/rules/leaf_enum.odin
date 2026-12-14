@@ -3,6 +3,7 @@ package rules
 
 import "base:runtime"
 import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "stury:lib/core/tape"
 
@@ -107,7 +108,7 @@ enum_find_prefixed :: proc "contextless" (keys: []string, $TAG: u8, text: string
 }
 
 enum_sort :: proc(keys: []string) {
-	slice.sort_by(keys, proc(a, b: string) -> bool { return key_order(a, b) == .Less })
+	base_sort.by(keys, proc(a, b: string) -> bool { return key_order(a, b) == .Less })
 }
 
 @(private = "file", require_results)

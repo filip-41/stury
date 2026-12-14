@@ -91,23 +91,17 @@ compile_jq_cmd :: proc(o: ^Options, stderr_w: io.Writer, alloc: runtime.Allocato
 
 	exe_dir, exe_owned := "", false
 	home_dir, home_owned := "", false
-	if hd, hok := os.lookup_env("HOME", alloc); hok {
-		home_dir, home_owned = hd, true
-	} else if up, uok := os.lookup_env("USERPROFILE", alloc); uok {
-		home_dir, home_owned = up, true
+	if hd, h_own, hok := env_lookup_fast("HOME", alloc); hok {
+		home_dir, home_owned = hd, h_own
+	} else if up, u_own, uok := env_lookup_fast("USERPROFILE", alloc); uok {
+		home_dir, home_owned = up, u_own
 	}
 	need_dirs := filter_needs_module_dirs(o, filter_text)
 	if !need_dirs && home_dir != "" {
 		// Load `$HOME/.jq` or `$HOME/jq/main.jq` when present (matching jq).
-		if p1, e1 := filepath.join({home_dir, ".jq"}, alloc); e1 == nil {
-			if os.exists(p1) { need_dirs = true }
-			delete(p1, alloc)
-		}
-		if !need_dirs {
-			if p2, e2 := filepath.join({home_dir, "jq", "main.jq"}, alloc); e2 == nil {
-				if os.exists(p2) { need_dirs = true }
-				delete(p2, alloc)
-			}
+		home_probe: [4096]u8 = ---
+		if probe_dir_entry(home_probe[:], home_dir, ".jq", alloc) || probe_dir_entry(home_probe[:], home_dir, "jq/main.jq", alloc) {
+			need_dirs = true
 		}
 	}
 	if need_dirs {

@@ -1,7 +1,7 @@
 package binary
 
 import "base:runtime"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 
@@ -461,7 +461,7 @@ sort_encoded_pairs :: proc(entries: []Sorted_Pair, buf: []u8, length_first: bool
 		length_first: bool,
 	}
 	keys := Keys{buf, length_first}
-	slice.sort_by_with_data(entries, proc(a, b: Sorted_Pair, user_data: rawptr) -> bool {
+	base_sort.by_with_data(entries, proc(a, b: Sorted_Pair, user_data: rawptr) -> bool {
 		keys := (^Keys)(user_data)
 		ka, kb := keys.buf[a.lo:a.mid], keys.buf[b.lo:b.mid]
 		if keys.length_first && len(ka) != len(kb) {

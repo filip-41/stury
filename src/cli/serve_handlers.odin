@@ -3,6 +3,7 @@ package cli
 import "base:runtime"
 import "core:fmt"
 import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "core:sync"
 import "core:time"
@@ -217,7 +218,7 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 				oseen |= 1
 				if !serve_parse_compile_vars(doc, ocv, &vars, w, id_raw, alloc) { return }
 			}
-			slice.sort(vars[:])
+			base_sort.ordered(vars[:])
 		}
 		entry, cached, ec, em, el, ecol = serve_compile_or_get_jq(srv, src, vars[:], alloc)
 
@@ -289,7 +290,7 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 					if !serve_parse_compile_vars(doc, ocv, &svars, w, id_raw, alloc) { return }
 				}
 			}
-			slice.sort(svars[:])
+			base_sort.ordered(svars[:])
 		}
 		entry, cached, ec, em, el, ecol = serve_compile_or_get_sql(srv, src, alloc, null_missing_columns = null_missing, var_names = svars[:])
 

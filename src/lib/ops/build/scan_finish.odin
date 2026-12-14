@@ -1,7 +1,7 @@
 package build
 
 import "base:runtime"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
@@ -99,7 +99,7 @@ scan_lists :: proc(h: ^Scanner, doc: ^tape.Document, answers: []Scan_Answer, mis
 		}
 	}
 	if unordered {
-		slice.stable_sort_by(tail_answers, proc(a, b: Scan_Answer) -> bool { return a.pos < b.pos })
+		base_sort.stable_by(tail_answers, proc(a, b: Scan_Answer) -> bool { return a.pos < b.pos })
 	}
 	if h.demand.limited {
 		runtime.mem_zero(raw_data(made), len(made) * size_of(u32))
@@ -182,7 +182,7 @@ scan_lists :: proc(h: ^Scanner, doc: ^tape.Document, answers: []Scan_Answer, mis
 	if n_missing > 0 {
 		for i in 1 ..< len(tail_missing) {
 			if tail_missing[i].node < tail_missing[i - 1].node {
-				slice.stable_sort_by(tail_missing, proc(a, b: Scan_Missing) -> bool { return a.node < b.node })
+				base_sort.stable_by(tail_missing, proc(a, b: Scan_Missing) -> bool { return a.node < b.node })
 				break
 			}
 		}

@@ -5,6 +5,7 @@ import "base:runtime"
 import "stury:lib/base/kernel"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
+import "stury:lib/ops/build"
 
 // JSON's walk, which `validate` and `build` run over a text. Its states are in states.odin and states_after.odin, and
 // the leaves they read tokens with are in strings.odin, whitespace.odin and members.odin.
@@ -447,21 +448,34 @@ keep_over :: #force_inline proc "contextless" (w: ^Walk($S, $H, $LAX, $C), p, en
 	K :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 3)
 	Inner :: intrinsics.type_polymorphic_record_parameter_value(K, 0)
 	when STUBS {
-		return keep_through(Inner, intrinsics.type_polymorphic_record_parameter_value(K, 1), intrinsics.type_polymorphic_record_parameter_value(K, 3), w, p, end, d, ind, hs, m)
+		return keep_through(Inner, intrinsics.type_polymorphic_record_parameter_value(K, 1), intrinsics.type_polymorphic_record_parameter_value(K, 3), false, w, p, end, d, ind, hs, m)
 	} else {
-		return keep_through(Inner, intrinsics.type_polymorphic_record_parameter_value(K, 1), intrinsics.type_polymorphic_record_parameter_value(K, 2), w, p, end, d, ind, hs, m)
+		return keep_through(Inner, intrinsics.type_polymorphic_record_parameter_value(K, 1), intrinsics.type_polymorphic_record_parameter_value(K, 2), true, w, p, end, d, ind, hs, m)
+	}
+}
+
+@(private = "file")
+keep_enter :: #force_inline proc "contextless" (inner: ^Walk($S, $Inner, $LAX, $IC), p, end: [^]u8, ind: Indent_Arg, hs: ^hook.Regs, m: u64, $keep: proc "contextless" (h: rawptr, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $WHOLE: bool) -> hook.Walk_Result {
+	when Inner == build.Builder && WHOLE {
+		when S == .Json && !LAX {
+			return enter(p, end, ind, inner, hs.a, hs.b, hs.c, m, build.builder_hook)
+		} else {
+			return enter(p, end, ind, inner, hs.a, hs.b, hs.c, m, build.builder_hook_kept)
+		}
+	} else {
+		on :: #force_inline proc "contextless" (h: ^Inner, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
+			return keep(h, s, t)
+		}
+		return enter(p, end, ind, inner, hs.a, hs.b, hs.c, m, on)
 	}
 }
 
 // The inner walk reads the inner hook's room when it starts, and the walk the hook's room when it ends, as a hook with
 // `.Rooms` is given a node only while its room has place for it, in every walk.
 @(private)
-keep_through :: #force_no_inline proc "contextless" ($Inner: typeid, $of: proc "contextless" (h: rawptr) -> rawptr, $keep: proc "contextless" (h: rawptr, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), w: ^Walk($S, $H, $LAX, $C), p, end: [^]u8, d: u64, ind: Indent_Arg, hs: ^hook.Regs, m: u64) -> hook.Walk_Result {
+keep_through :: #force_no_inline proc "contextless" ($Inner: typeid, $of: proc "contextless" (h: rawptr) -> rawptr, $keep: proc "contextless" (h: rawptr, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action), $WHOLE: bool, w: ^Walk($S, $H, $LAX, $C), p, end: [^]u8, d: u64, ind: Indent_Arg, hs: ^hook.Regs, m: u64) -> hook.Walk_Result {
 	IC :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(Inner, hook.PROTOCOL_FIELD), 0)
 	#assert(size_of(Walk(S, H, LAX, C)) == size_of(Walk(S, Inner, LAX, IC)))
-	on :: #force_inline proc "contextless" (h: ^Inner, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
-		return keep(h, s, t)
-	}
 	inner := (^Walk(S, Inner, LAX, IC))(w)
 	hooks := w.hooks
 	when IND_IN_WALK {
@@ -476,7 +490,7 @@ keep_through :: #force_no_inline proc "contextless" ($Inner: typeid, $of: proc "
 	when .Rooms in IC {
 		w.rooms = hook.rooms_end(inner.hooks)
 	}
-	r := enter(p, end, ind, inner, hs.a, hs.b, hs.c, m, on)
+	r := keep_enter(inner, p, end, ind, hs, m, keep, WHOLE)
 	hs^ = w.regs^
 	hook.levels_leave(w, saved)
 	when IND_IN_WALK {

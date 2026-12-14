@@ -2,6 +2,7 @@ package engine
 
 import "base:runtime"
 import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 import "stury:formats/xml"
@@ -202,7 +203,7 @@ append_unique_state :: proc(list: ^[dynamic]Schema_State, st: Schema_State) {
 		delete(st)
 		return
 	}
-	slice.sort(st[:])
+	base_sort.ordered(st[:])
 	w := 1
 	for i in 1 ..< len(st) {
 		if st[i] != st[w - 1] {

@@ -5,7 +5,7 @@ import "core:fmt"
 import "core:io"
 import "core:os"
 import "core:path/filepath"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "core:sync"
 import "stury:engine"
@@ -257,7 +257,7 @@ scan_schema_dir :: proc(st: ^Ref_Scan_State, cur_dir: string, depth: int) {
 		}
 		delete(entries)
 	}
-	slice.sort_by(entries[:], proc(x, y: Walk_Dir_Entry) -> bool {
+	base_sort.by(entries[:], proc(x, y: Walk_Dir_Entry) -> bool {
 		return x.name < y.name
 	})
 

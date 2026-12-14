@@ -98,8 +98,8 @@ records_open :: #force_inline proc(src: []u8, framing := tape.Framing.Lines, spe
 	chosen: Records_Reads
 	switch spec {
 	case .Json:  chosen = records_reads_of(.Json, true) if lax else records_reads_of(.Json, false)
-	case .Jsonc: chosen = records_reads_of(.Jsonc, true) if lax else records_reads_of(.Jsonc, false)
-	case .Json5: chosen = records_reads_of(.Json5, true) if lax else records_reads_of(.Json5, false)
+	case .Jsonc: chosen = records_reads_of(.Jsonc, true)
+	case .Json5: chosen = records_reads_of(.Json5, true)
 	}
 	r.validate_as, r.find_as, r.scan_as = chosen.validate, chosen.find, chosen.scan
 	return

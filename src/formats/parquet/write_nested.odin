@@ -2,7 +2,7 @@ package parquet
 
 import "base:intrinsics"
 import "base:runtime"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
@@ -297,7 +297,7 @@ sort_inferred_nodes :: proc(root: ^Inferred_Node, work: ^[dynamic]^Inferred_Node
 	for len(work^) > 0 {
 		n := pop(work)
 		if len(n.children) > 1 {
-			slice.sort_by(n.children[:], proc(a, b: ^Inferred_Node) -> bool { return a.name < b.name })
+			base_sort.by(n.children[:], proc(a, b: ^Inferred_Node) -> bool { return a.name < b.name })
 		}
 		for c in n.children {
 			append(work, c) or_return

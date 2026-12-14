@@ -6,6 +6,7 @@ import "core:fmt"
 import "core:io"
 import "core:os"
 import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "core:sync"
 import "stury:engine"
@@ -1010,7 +1011,7 @@ run_repl :: proc(
 	for ws in o.with_sources {
 		append(&aux_names, ws.name)
 	}
-	slice.sort(aux_names[:])
+	base_sort.ordered(aux_names[:])
 
 	var_names := make([dynamic]string, 0, len(o.vars) + len(o.with_sources), alloc)
 	defer delete(var_names)
@@ -1022,7 +1023,7 @@ run_repl :: proc(
 			append(&var_names, ws.name)
 		}
 	}
-	slice.sort(var_names[:])
+	base_sort.ordered(var_names[:])
 
 	// Initialize `Serve_State` to reuse its thread-safe LRU compile cache for jq/JSONPath/SQL filters.
 	srv: Serve_State

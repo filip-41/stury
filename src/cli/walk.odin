@@ -11,7 +11,7 @@ import "core:bytes"
 import "core:fmt"
 import "core:io"
 import "core:os"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "stury:engine"
 
@@ -442,7 +442,7 @@ walk_dir :: proc(w: ^Walker, dir, rel: string, depth: int) {
 		}
 	}
 
-	slice.sort_by(entries[:], walk_before)
+	base_sort.by(entries[:], walk_before)
 
 	rules_mark := len(w.ignores)
 	files_mark := len(w.ignore_files)

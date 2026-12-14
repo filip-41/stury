@@ -1,6 +1,6 @@
 package query
 
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/base/spell"
 
 // The order of many values among themselves, for a sort, a run or an extreme over n values. An object, or an array of
@@ -352,7 +352,7 @@ rank_shapes :: proc(o: ^Ordering) -> Status {
 	for i in 0 ..< n {
 		sorted[i] = u32(i)
 	}
-	slice.sort_by_with_data(sorted, proc(a, b: u32, data: rawptr) -> bool {
+	base_sort.by_with_data(sorted, proc(a, b: u32, data: rawptr) -> bool {
 		o := (^Ordering)(data)
 		x, y := o.shapes[a], o.shapes[b]
 		xs, ys := o.names[x.at:][:x.n], o.names[y.at:][:y.n]

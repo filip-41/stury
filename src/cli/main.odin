@@ -393,8 +393,8 @@ run_with_options :: proc(
 		opts.color_mode = .Never
 	}
 	if opts.color_mode == .Auto && eff_stdout_is_tty && !opts.raw {
-		if nc, ok := os.lookup_env("NO_COLOR", alloc); ok {
-			defer delete(nc, alloc)
+		if nc, nc_own, ok := env_lookup_fast("NO_COLOR", alloc); ok {
+			defer if nc_own { delete(nc, alloc) }
 			if nc == "" {
 				opts.color_mode = .Always
 			}

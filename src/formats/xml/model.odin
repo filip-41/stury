@@ -20,11 +20,10 @@ check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Xm
 		if xml_opts.arrays != .Auto {
 			return {valid = false, err = {kind = .Bad_Option, keyword = "format", walk_err = tape.Bad_Option{"format"}}}
 		}
-		lax := opts.budget.steps != 0
 		if opts.dups == .Refuse {
-			return check_as(src, plan, .Xml, true, true, opts, xml_opts, sink, allocator) if lax else check_as(src, plan, .Xml, false, true, opts, xml_opts, sink, allocator)
+			return check_as(src, plan, .Xml, true, true, opts, xml_opts, sink, allocator)
 		}
-		return check_as(src, plan, .Xml, true, false, opts, xml_opts, sink, allocator) if lax else check_as(src, plan, .Xml, false, false, opts, xml_opts, sink, allocator)
+		return check_as(src, plan, .Xml, true, false, opts, xml_opts, sink, allocator) if opts.budget.steps != 0 else check_as(src, plan, .Xml, false, false, opts, xml_opts, sink, allocator)
 	}
 	return {valid = false, err = {kind = .Bad_Option, keyword = "spec"}}
 }

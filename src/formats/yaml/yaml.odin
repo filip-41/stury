@@ -89,11 +89,14 @@ check_spec :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Spec, 
 	if e := tape.options_refused(&FORMATS[S], walk_opts); e != nil {
 		return {valid = false, err = {kind = .Bad_Option, keyword = "format", walk_err = e}}
 	}
-	lax := opts.budget.steps != 0
 	if opts.dups == .Refuse {
-		return check_as(src, plan, S, true, true, opts, walk_opts, sink, allocator) if lax else check_as(src, plan, S, false, true, opts, walk_opts, sink, allocator)
+		return check_as(src, plan, S, true, true, opts, walk_opts, sink, allocator)
 	}
-	return check_as(src, plan, S, true, false, opts, walk_opts, sink, allocator) if lax else check_as(src, plan, S, false, false, opts, walk_opts, sink, allocator)
+	when S == .Yaml_1_2 {
+		return check_as(src, plan, S, true, false, opts, walk_opts, sink, allocator) if opts.budget.steps != 0 else check_as(src, plan, S, false, false, opts, walk_opts, sink, allocator)
+	} else {
+		return check_as(src, plan, S, true, false, opts, walk_opts, sink, allocator)
+	}
 }
 
 @(private = "file")

@@ -2,6 +2,7 @@ package dsv
 
 import "base:runtime"
 import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
@@ -199,7 +200,7 @@ header_columns :: #force_no_inline proc(t: ^Table_Write, h: ^Header, root: tape.
 			k += 1
 		}
 	}
-	slice.stable_sort_by(named, proc(a, b: Named) -> bool { return a.name < b.name })
+	base_sort.stable_by(named, proc(a, b: Named) -> bool { return a.name < b.name })
 	t.order, err = make([]int, kept, w.allocator)
 	if err = hook.took(err, raw_data(t.order), kept); err != nil {
 		w.err = err

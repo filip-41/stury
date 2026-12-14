@@ -37,11 +37,14 @@ check_fragment :: proc(src: []u8, plan: ^schema_check.Plan, fopts := Fragment_Op
 
 @(private = "file")
 check_dispatch :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Spec, fopts: Fragment_Options, opts: schema_check.Options, xml_opts: tape.Xml_Options, sink: ^schema_check.Sink, allocator: runtime.Allocator) -> schema_check.Result {
-	lax := opts.budget.steps != 0
 	if opts.dups == .Refuse {
-		return check_as(src, plan, S, fopts, true, true, opts, xml_opts, sink, allocator) if lax else check_as(src, plan, S, fopts, false, true, opts, xml_opts, sink, allocator)
+		return check_as(src, plan, S, fopts, true, true, opts, xml_opts, sink, allocator)
 	}
-	return check_as(src, plan, S, fopts, true, false, opts, xml_opts, sink, allocator) if lax else check_as(src, plan, S, fopts, false, false, opts, xml_opts, sink, allocator)
+	when S == .Html {
+		return check_as(src, plan, S, fopts, true, false, opts, xml_opts, sink, allocator) if opts.budget.steps != 0 else check_as(src, plan, S, fopts, false, false, opts, xml_opts, sink, allocator)
+	} else {
+		return check_as(src, plan, S, fopts, true, false, opts, xml_opts, sink, allocator)
+	}
 }
 
 @(private = "file")

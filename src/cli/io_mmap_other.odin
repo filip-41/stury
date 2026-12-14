@@ -16,6 +16,22 @@ stdout_terminal_width :: proc() -> int {
 }
 
 @(private)
+env_lookup_fast :: proc(key: cstring, alloc: runtime.Allocator) -> (val: string, owned: bool, ok: bool) {
+	v, found := os.lookup_env(string(key), alloc)
+	return v, found, found
+}
+
+@(private)
+path_exists_fast :: proc(path: string, _: runtime.Allocator) -> bool {
+	return os.exists(path)
+}
+
+@(private)
+cwd_into_buf :: proc(_: []u8) -> (dir: string, ok: bool) {
+	return "", false
+}
+
+@(private)
 map_readonly_file :: proc(_: ^os.File, _: int) -> (data: []u8, handle: rawptr, ok: bool) {
 	return nil, nil, false
 }

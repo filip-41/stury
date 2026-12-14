@@ -1,7 +1,7 @@
 package query
 
 import "core:math"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 
 // Shared descriptive, tabular profiling, histogram, scaling, and bivariate statistics:
 // `summary`, `histogram`, `bivariate` (`corr`, `cov`, `linreg`), `scale_array`
@@ -161,7 +161,7 @@ summary_numeric :: proc(h: ^Heap, items: []Value) -> (res: Value, status: Status
 		nan := math.nan_f64()
 		min_v, p25_v, med_v, p75_v, max_v = nan, nan, nan, nan, nan
 	} else {
-		slice.sort_by(vals, f64_total_less)
+		base_sort.by(vals, f64_total_less)
 		min_v = vals[0]
 		p25_v = sorted_quantile(vals, 0.25)
 		med_v = sorted_quantile(vals, 0.50)
@@ -337,7 +337,7 @@ build_summary_col_obj :: proc(h: ^Heap, c: ^$Col, ctype: string, null_cnt: i64) 
 		if c.has_nan {
 			med_v = math.nan_f64()
 		} else {
-			slice.sort_by(c.nums[:], f64_total_less)
+			base_sort.by(c.nums[:], f64_total_less)
 			med_v = sorted_quantile(c.nums[:], 0.50)
 		}
 		put_static_kv(h, &obj, "avg", double_value(avg_v)) or_return
@@ -566,12 +566,12 @@ mad :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 			return double_value(math.nan_f64()), .Ok
 		}
 	}
-	slice.sort_by(nums, f64_total_less)
+	base_sort.by(nums, f64_total_less)
 	med := sorted_quantile(nums, 0.50)
 	for &x in nums {
 		x = abs(x - med)
 	}
-	slice.sort_by(nums, f64_total_less)
+	base_sort.by(nums, f64_total_less)
 	return double_value(sorted_quantile(nums, 0.50)), .Ok
 }
 

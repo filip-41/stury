@@ -3,7 +3,7 @@ package cli
 import "base:runtime"
 import "core:fmt"
 import "core:io"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "stury:engine"
 import "stury:lib/core/tape"
@@ -617,7 +617,7 @@ collect_node_attrs :: proc(doc: ^tape.Document, node: tape.Node_Index, out: ^[dy
 			append(out, Attr_KV{k = strings.clone(ks, alloc), v = strings.clone(vs, alloc)})
 		}
 	}
-	slice.sort_by(out[:], proc(a, b: Attr_KV) -> bool {
+	base_sort.by(out[:], proc(a, b: Attr_KV) -> bool {
 		return a.k < b.k if a.k != b.k else a.v < b.v
 	})
 }

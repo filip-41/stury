@@ -194,8 +194,8 @@ build_render_config :: proc(o: ^Options, allow_color: bool, stderr_w: io.Writer,
 		guard_non_finite = .Non_Finite not_in o.json_tolerate,
 	}
 	if cfg.color || parse_colors_always {
-		if spec_env, has_c := os.lookup_env("JQ_COLORS", alloc); has_c {
-			defer delete(spec_env, alloc)
+		if spec_env, spec_own, has_c := env_lookup_fast("JQ_COLORS", alloc); has_c {
+			defer if spec_own { delete(spec_env, alloc) }
 			c, co, cok := parse_jq_colors(spec_env, alloc)
 			if !cok && stderr_w.procedure != nil {
 				fmt.wprintln(stderr_w, "Failed to set $JQ_COLORS")

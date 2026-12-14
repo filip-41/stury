@@ -2,7 +2,7 @@ package ini
 
 import "base:runtime"
 import "core:io"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:unicode/utf8"
 import "stury:lib/codec/config"
 import "stury:lib/core/tape"
@@ -373,7 +373,7 @@ sort_members :: proc(list: []Member, names: []u8) {
 		return
 	}
 	names_ref := names
-	slice.sort_by_with_data(list, proc(a, b: Member, data: rawptr) -> bool {
+	base_sort.by_with_data(list, proc(a, b: Member, data: rawptr) -> bool {
 		pool := (^[]u8)(data)^
 		na := member_name(a, pool)
 		nb := member_name(b, pool)

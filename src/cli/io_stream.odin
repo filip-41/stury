@@ -46,25 +46,14 @@ byte_stream_open :: proc(path: string, stdin_override: Maybe([]u8), stderr_w: io
 		if data, has_mem := stdin_override.?; has_mem {
 			return {mem_buf = data, eof = true, alloc = alloc}, true
 		}
-		buf, berr := make([dynamic]u8, 0, 64 * 1024, alloc)
-		if berr != nil {
-			if stderr_w.procedure != nil {
-				fmt.wprintln(stderr_w, "stury: error: out of memory")
-			}
-			return {}, false
-		}
+		buf: [dynamic]u8
+		buf.allocator = alloc
 		return {file = os.stdin, buf = buf, alloc = alloc}, true
 	}
 	f, close_f, _, _, fok := open_readable_file(path, false, stderr_w, alloc)
 	if !fok { return {}, false }
-	buf, berr := make([dynamic]u8, 0, 64 * 1024, alloc)
-	if berr != nil {
-		if close_f { os.close(f) }
-		if stderr_w.procedure != nil {
-			fmt.wprintln(stderr_w, "stury: error: out of memory")
-		}
-		return {}, false
-	}
+	buf: [dynamic]u8
+	buf.allocator = alloc
 	return {file = f, close_file = close_f, buf = buf, alloc = alloc}, true
 }
 
@@ -136,7 +125,7 @@ byte_stream_fill :: proc(bs: ^Byte_Stream, no_flush := false) -> bool {
 		bs.eof = true
 		return false
 	}
-	want := (1 << 20) if bs.bulk_read else (64 * 1024)
+	want := (1 << 20) if bs.bulk_read else (16 * 1024 if cap(bs.buf) == 0 else min(cap(bs.buf) - old_len, 64 * 1024) if cap(bs.buf) - old_len >= 4096 else 64 * 1024)
 	if bs.max_buf > 0 {
 		rem_lim := bs.max_buf - u64(old_len)
 		if rem_lim < u64(want) {
@@ -152,6 +141,8 @@ byte_stream_fill :: proc(bs: ^Byte_Stream, no_flush := false) -> bool {
 	if n > 0 {
 		if n >= 64 * 1024 {
 			bs.bulk_read = true
+		} else if n >= 16 * 1024 && cap(bs.buf) < 64 * 1024 {
+			_ = non_zero_reserve(&bs.buf, old_len + n + 64 * 1024)
 		}
 		non_zero_resize(&bs.buf, old_len + n)
 		return true

@@ -3,7 +3,7 @@ package yaml
 import "base:intrinsics"
 import "base:runtime"
 import "core:bytes"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "core:unicode/utf8"
 import "stury:lib/base/spell"
@@ -380,7 +380,7 @@ members_of :: proc(l: ^Layout, node: tape.Node_Index) -> (m: Members, ok: bool) 
 		}
 	}
 	hi := len(l.members)
-	slice.stable_sort_by(l.members[lo:hi], proc(a, b: Member) -> bool { return a.name < b.name })
+	base_sort.stable_by(l.members[lo:hi], proc(a, b: Member) -> bool { return a.name < b.name })
 	return Members{direct = false, Sorted = {lo = lo, hi = hi, at = lo}}, true
 }
 
@@ -409,7 +409,7 @@ members_of_tabular :: #force_no_inline proc(l: ^Layout, node: tape.Node_Index, c
 		}
 	}
 	hi := len(l.members)
-	slice.stable_sort_by(l.members[lo:hi], proc(a, b: Member) -> bool { return a.name < b.name })
+	base_sort.stable_by(l.members[lo:hi], proc(a, b: Member) -> bool { return a.name < b.name })
 	return Members{direct = false, Sorted = {lo = lo, hi = hi, at = lo}}, true
 }
 

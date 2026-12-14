@@ -3,7 +3,7 @@ package parquet
 import "base:intrinsics"
 import "base:runtime"
 import "core:io"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
 
@@ -442,7 +442,7 @@ write_doc_to_out :: proc(
 		delete(inferred, a)
 	}
 	if opts.sort_keys && len(inferred) > 1 {
-		slice.sort_by(inferred, proc(a, b: Col_Infer) -> bool { return a.name < b.name })
+		base_sort.by(inferred, proc(a, b: Col_Infer) -> bool { return a.name < b.name })
 	}
 
 	ncols := len(inferred)

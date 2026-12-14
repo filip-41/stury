@@ -102,8 +102,8 @@ find :: #force_inline proc(src: []u8, path: []tape.Step, spec := Spec.Json, read
 	lax := json_lax(opts)
 	switch spec {
 	case .Json:  if lax { return find_as(src, path, .Json, true, read, opts, allocator) }; return find_as(src, path, .Json, false, read, opts, allocator)
-	case .Jsonc: if lax { return find_as(src, path, .Jsonc, true, read, opts, allocator) }; return find_as(src, path, .Jsonc, false, read, opts, allocator)
-	case .Json5: if lax { return find_as(src, path, .Json5, true, read, opts, allocator) }; return find_as(src, path, .Json5, false, read, opts, allocator)
+	case .Jsonc: return find_as(src, path, .Jsonc, true, read, opts, allocator)
+	case .Json5: return find_as(src, path, .Json5, true, read, opts, allocator)
 	}
 	return {}, tape.Bad_Option{option = "spec"}
 }
@@ -119,8 +119,8 @@ scan :: #force_inline proc(src: []u8, demand: ^tape.Demand, spec := Spec.Json, r
 	lax := json_lax(opts)
 	switch spec {
 	case .Json:  if lax { return scan_as(src, demand, .Json, true, read, opts, allocator) }; return scan_as(src, demand, .Json, false, read, opts, allocator)
-	case .Jsonc: if lax { return scan_as(src, demand, .Jsonc, true, read, opts, allocator) }; return scan_as(src, demand, .Jsonc, false, read, opts, allocator)
-	case .Json5: if lax { return scan_as(src, demand, .Json5, true, read, opts, allocator) }; return scan_as(src, demand, .Json5, false, read, opts, allocator)
+	case .Jsonc: return scan_as(src, demand, .Jsonc, true, read, opts, allocator)
+	case .Json5: return scan_as(src, demand, .Json5, true, read, opts, allocator)
 	}
 	return {}, tape.Bad_Option{option = "spec"}
 }

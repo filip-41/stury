@@ -6,7 +6,7 @@ import "core:fmt"
 import "core:io"
 import "core:os"
 import "core:path/filepath"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "stury:engine"
 import "stury:lib/core/tape"
@@ -317,7 +317,7 @@ finding_less :: proc "contextless" (a, b: CI_Finding) -> bool {
 sort_finding_indices :: proc(idxs: []int, findings: []CI_Finding) {
 	if len(idxs) < 2 { return }
 	fs := findings
-	slice.sort_by_with_data(idxs, proc(i, j: int, user: rawptr) -> bool {
+	base_sort.by_with_data(idxs, proc(i, j: int, user: rawptr) -> bool {
 		arr := (^[]CI_Finding)(user)^
 		return finding_less(arr[i], arr[j])
 	}, &fs)

@@ -32,11 +32,11 @@ records_validate :: proc(r: ^Records, out: []tape.Record, allocator := context.a
 	case .Cbor:
 		return records_validate_as(r, out, .Cbor, true, allocator) if lax else records_validate_as(r, out, .Cbor, false, allocator)
 	case .Preferred:
-		return records_validate_as(r, out, .Preferred, true, allocator) if lax else records_validate_as(r, out, .Preferred, false, allocator)
+		return records_validate_as(r, out, .Preferred, true, allocator)
 	case .Deterministic:
-		return records_validate_as(r, out, .Deterministic, true, allocator) if lax else records_validate_as(r, out, .Deterministic, false, allocator)
+		return records_validate_as(r, out, .Deterministic, true, allocator)
 	case .Length_First:
-		return records_validate_as(r, out, .Length_First, true, allocator) if lax else records_validate_as(r, out, .Length_First, false, allocator)
+		return records_validate_as(r, out, .Length_First, true, allocator)
 	}
 	return 0
 }
@@ -49,11 +49,11 @@ records_find :: proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers
 	case .Cbor:
 		return records_find_as(r, path, out, answers, .Cbor, true, read, allocator) if lax else records_find_as(r, path, out, answers, .Cbor, false, read, allocator)
 	case .Preferred:
-		return records_find_as(r, path, out, answers, .Preferred, true, read, allocator) if lax else records_find_as(r, path, out, answers, .Preferred, false, read, allocator)
+		return records_find_as(r, path, out, answers, .Preferred, true, read, allocator)
 	case .Deterministic:
-		return records_find_as(r, path, out, answers, .Deterministic, true, read, allocator) if lax else records_find_as(r, path, out, answers, .Deterministic, false, read, allocator)
+		return records_find_as(r, path, out, answers, .Deterministic, true, read, allocator)
 	case .Length_First:
-		return records_find_as(r, path, out, answers, .Length_First, true, read, allocator) if lax else records_find_as(r, path, out, answers, .Length_First, false, read, allocator)
+		return records_find_as(r, path, out, answers, .Length_First, true, read, allocator)
 	}
 	return 0
 }
@@ -66,11 +66,11 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 	case .Cbor:
 		return records_scan_as(r, demand, out, docs, .Cbor, true, read, allocator) if lax else records_scan_as(r, demand, out, docs, .Cbor, false, read, allocator)
 	case .Preferred:
-		return records_scan_as(r, demand, out, docs, .Preferred, true, read, allocator) if lax else records_scan_as(r, demand, out, docs, .Preferred, false, read, allocator)
+		return records_scan_as(r, demand, out, docs, .Preferred, true, read, allocator)
 	case .Deterministic:
-		return records_scan_as(r, demand, out, docs, .Deterministic, true, read, allocator) if lax else records_scan_as(r, demand, out, docs, .Deterministic, false, read, allocator)
+		return records_scan_as(r, demand, out, docs, .Deterministic, true, read, allocator)
 	case .Length_First:
-		return records_scan_as(r, demand, out, docs, .Length_First, true, read, allocator) if lax else records_scan_as(r, demand, out, docs, .Length_First, false, read, allocator)
+		return records_scan_as(r, demand, out, docs, .Length_First, true, read, allocator)
 	}
 	return 0
 }

@@ -19,11 +19,10 @@ check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Do
 	if spec > max(Spec) {
 		return {valid = false, err = {kind = .Bad_Option, keyword = "spec"}}
 	}
-	lax := opts.budget.steps != 0
 	if opts.dups == .Refuse {
-		return check_as(src, plan, true, true, opts, sink, allocator) if lax else check_as(src, plan, false, true, opts, sink, allocator)
+		return check_as(src, plan, true, true, opts, sink, allocator)
 	}
-	return check_as(src, plan, true, false, opts, sink, allocator) if lax else check_as(src, plan, false, false, opts, sink, allocator)
+	return check_as(src, plan, true, false, opts, sink, allocator)
 }
 
 @(private = "file")

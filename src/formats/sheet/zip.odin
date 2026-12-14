@@ -5,7 +5,7 @@ import "base:runtime"
 import "core:compress"
 import "core:compress/deflate"
 import "core:hash"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
 
@@ -493,7 +493,7 @@ zip_open :: proc(
 		for e, i in entries {
 			spans[i] = {e.local_offset, e.data_end}
 		}
-		slice.sort_by(spans, proc(a, b: Span) -> bool {
+		base_sort.by(spans, proc(a, b: Span) -> bool {
 			return a.lo < b.lo || (a.lo == b.lo && a.hi < b.hi)
 		})
 		for i in 1 ..< n_entries {

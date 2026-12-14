@@ -2,6 +2,7 @@ package toml
 
 import "base:runtime"
 import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 
@@ -25,7 +26,7 @@ toml_ranges_have_foreign_gap :: proc(cx: ^Section_Cx, members: []Toml_Table_Memb
 			idx += 1
 		}
 	}
-	slice.sort_by(spans, proc(a, b: [2]u64) -> bool { return a[0] < b[0] })
+	base_sort.by(spans, proc(a, b: [2]u64) -> bool { return a[0] < b[0] })
 	max_hi := spans[0][1]
 	for sp in spans[1:] {
 		if sp[0] > max_hi {

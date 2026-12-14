@@ -180,7 +180,11 @@ validate_as :: #force_no_inline proc(src: []u8, $S: Spec, opts: Options, allocat
 	if opts.runner != nil && opts.runner.threads > 0 && opts.pieces == nil && opts.budget.steps == 0 && len(src) >= tape.PARALLEL_FROM {
 		return validate_parallel(src, S, opts, allocator)
 	}
-	return validate_walk(src, S, true, opts, allocator) if tape.read_lax(opts) else validate_walk(src, S, false, opts, allocator)
+	when S == .Plain {
+		return validate_walk(src, S, true, opts, allocator)
+	} else {
+		return validate_walk(src, S, true, opts, allocator) if tape.read_lax(opts) else validate_walk(src, S, false, opts, allocator)
+	}
 }
 
 @(private)
@@ -201,10 +205,14 @@ find_as :: #force_no_inline proc(src: []u8, path: []tape.Step, $S: Spec, read: t
 	if e := check_read_opts(src, S, opts, caller); e != nil {
 		return {}, e
 	}
-	if tape.read_lax(opts) {
+	when S == .Plain {
 		return find_walk(src, path, S, true, read, opts, caller)
+	} else {
+		if tape.read_lax(opts) {
+			return find_walk(src, path, S, true, read, opts, caller)
+		}
+		return find_walk(src, path, S, false, read, opts, caller)
 	}
-	return find_walk(src, path, S, false, read, opts, caller)
 }
 
 @(private = "file")
@@ -229,10 +237,14 @@ scan_as :: #force_no_inline proc(src: []u8, demand: ^tape.Demand, $S: Spec, read
 	if e := check_read_opts(src, S, opts, caller); e != nil {
 		return {}, e
 	}
-	if tape.read_lax(opts) {
+	when S == .Plain {
 		return scan_walk(src, demand, S, true, read, opts, caller)
+	} else {
+		if tape.read_lax(opts) {
+			return scan_walk(src, demand, S, true, read, opts, caller)
+		}
+		return scan_walk(src, demand, S, false, read, opts, caller)
 	}
-	return scan_walk(src, demand, S, false, read, opts, caller)
 }
 
 @(private = "file")
@@ -263,10 +275,14 @@ build_as :: #force_no_inline proc(src: []u8, $S: Spec, opts: Options, caller: ru
 	if opts.runner != nil && opts.runner.threads > 0 && opts.pieces == nil && len(src) >= tape.PARALLEL_FROM {
 		return build_parallel(src, S, opts, caller)
 	}
-	if tape.read_lax(opts) {
+	when S == .Plain {
 		return build_walk(src, S, true, opts, caller)
+	} else {
+		if tape.read_lax(opts) {
+			return build_walk(src, S, true, opts, caller)
+		}
+		return build_walk(src, S, false, opts, caller)
 	}
-	return build_walk(src, S, false, opts, caller)
 }
 
 @(private = "file")
@@ -332,7 +348,11 @@ check_spec :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Spec, 
 		}
 		return {valid = false, err = {kind = kind, walk_err = e}}
 	}
-	return check_as(src, plan, S, true, opts, walk_opts, sink, allocator) if opts.budget.steps != 0 else check_as(src, plan, S, false, opts, walk_opts, sink, allocator)
+	when S == .Csv {
+		return check_as(src, plan, S, true, opts, walk_opts, sink, allocator) if opts.budget.steps != 0 else check_as(src, plan, S, false, opts, walk_opts, sink, allocator)
+	} else {
+		return check_as(src, plan, S, true, opts, walk_opts, sink, allocator)
+	}
 }
 
 @(private = "file")

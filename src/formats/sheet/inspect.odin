@@ -1,7 +1,7 @@
 package sheet
 
 import "base:runtime"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
@@ -718,7 +718,7 @@ xlsx_inspect_worksheet :: proc(
 			}
 			if !in_sheet_data {
 				if loc == "sheetData" && (xr.depth + (1 if tok.self_closing else 0)) == 2 {
-					slice.sort(hidden_cols_seen[:])
+					base_sort.ordered(hidden_cols_seen[:])
 					seen_n := 0
 					for ci in 0 ..< len(hidden_cols_seen) {
 						if seen_n == 0 || hidden_cols_seen[seen_n - 1] != hidden_cols_seen[ci] {

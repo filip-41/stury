@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:fmt"
 import "core:io"
 import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "core:sync"
 import "stury:engine"
@@ -246,7 +247,7 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	sorted_var_names := make([]string, len(var_names), alloc)
 	defer delete(sorted_var_names, alloc)
 	copy(sorted_var_names, var_names[:])
-	slice.sort(sorted_var_names)
+	base_sort.ordered(sorted_var_names)
 
 	entry: ^Serve_Cache_Entry
 	cached: bool

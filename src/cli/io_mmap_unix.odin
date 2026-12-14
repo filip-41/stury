@@ -50,6 +50,45 @@ stdout_terminal_width :: proc() -> int {
 	return 0
 }
 
+// Fast environment lookup via `getenv`: returns a borrowed view (`owned = false`) without
+// initializing `core:os`'s 4 MiB temp arena on startup.
+@(private)
+env_lookup_fast :: proc(key: cstring, _: runtime.Allocator) -> (val: string, owned: bool, ok: bool) {
+	p := posix.getenv(key)
+	if p == nil {
+		return "", false, false
+	}
+	return string(p), false, true
+}
+
+// Fast existence check via stack-buffered `stat`, avoiding `core:os`'s 4 MiB temp arena on startup.
+@(private)
+path_exists_fast :: proc(path: string, _: runtime.Allocator) -> bool {
+	if path == "" || strings.index_byte(path, 0) >= 0 {
+		return false
+	}
+	buf: [4096]u8 = ---
+	if len(path) < len(buf) {
+		copy(buf[:], path)
+		buf[len(path)] = 0
+		st: posix.stat_t = ---
+		return posix.stat(cstring(&buf[0]), &st) == .OK
+	}
+	return os.exists(path)
+}
+
+// Writes the current working directory into `buf` without touching `core:os`'s temp arena.
+@(private)
+cwd_into_buf :: proc(buf: []u8) -> (dir: string, ok: bool) {
+	if len(buf) == 0 {
+		return "", false
+	}
+	if posix.getcwd(raw_data(buf), len(buf)) == nil {
+		return "", false
+	}
+	return string(cstring(raw_data(buf))), true
+}
+
 @(private = "file")
 unix_page_size :: proc() -> int {
 	p := posix.sysconf(._PAGESIZE)

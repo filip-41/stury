@@ -81,7 +81,7 @@ Unit :: struct {
 
 @(private)
 unit_init :: proc(u: ^Unit, allocator: runtime.Allocator) {
-	mem.dynamic_arena_init(&u.arena, allocator, allocator)
+	mem.dynamic_arena_init(&u.arena, allocator, allocator, block_size = 4096)
 	u.allocator = mem.dynamic_arena_allocator(&u.arena)
 	query.heap_init(&u.heap, u.allocator)
 	u.order = make([dynamic]^Node, 0, 64, u.allocator)

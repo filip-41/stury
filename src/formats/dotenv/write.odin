@@ -3,7 +3,7 @@ package dotenv
 import "base:intrinsics"
 import "base:runtime"
 import "core:io"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/codec/config"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
@@ -462,7 +462,7 @@ write_sorted :: proc(
 			it.name = string(key_buf[it.buf_lo:][:it.buf_n])
 		}
 	}
-	slice.stable_sort_by(items[:], proc(a, b: Member_Item) -> bool {
+	base_sort.stable_by(items[:], proc(a, b: Member_Item) -> bool {
 		return a.name < b.name
 	})
 	for it in items {

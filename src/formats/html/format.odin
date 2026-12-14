@@ -2,7 +2,7 @@ package html
 
 import "base:intrinsics"
 import "base:runtime"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/base/kernel"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
@@ -82,8 +82,8 @@ html_end_less :: proc(a, b: tape.Html_End) -> bool { return a.node < b.node }
 seal_state :: proc(doc: ^tape.Document, k: ^Kept, allocator: runtime.Allocator) -> bool {
 	if k.oom { return false }
 	if len(k.ends) == 0 && len(k.texts) == 0 && !k.infer { return true }
-	slice.sort_by(k.ends[:], html_end_less)
-	slice.sort_by(k.texts[:], proc(a, b: tape.Html_Text) -> bool { return a.lo < b.lo })
+	base_sort.by(k.ends[:], html_end_less)
+	base_sort.by(k.texts[:], proc(a, b: tape.Html_Text) -> bool { return a.lo < b.lo })
 	n := 0
 	for e, i in k.texts {
 		if i == 0 || e.lo != k.texts[n - 1].lo { k.texts[n] = e; n += 1 }

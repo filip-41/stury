@@ -1,7 +1,7 @@
 package sheet
 
 import "base:runtime"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
@@ -355,7 +355,7 @@ collect_object_headers :: proc(
 		}
 	}
 	if sort_keys && len(headers) > 1 {
-		slice.sort(headers[:])
+		base_sort.ordered(headers[:])
 	}
 	return nil
 }

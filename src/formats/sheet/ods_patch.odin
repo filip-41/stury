@@ -2,6 +2,7 @@ package sheet
 
 import "base:runtime"
 import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/base/spell"
 import "stury:lib/ops/edit"
 
@@ -770,15 +771,15 @@ ods_patch_content_xml :: proc(
 		plan_by_table[int(tidx)] = pi
 
 		if len(pl.cell_edits) > 1 {
-			slice.sort_by(pl.cell_edits[:], proc(a, b: Cell_Patch) -> bool {
+			base_sort.by(pl.cell_edits[:], proc(a, b: Cell_Patch) -> bool {
 				return a.row_num < b.row_num || (a.row_num == b.row_num && a.col < b.col)
 			})
 		}
 		if len(pl.deleted_rows) > 1 {
-			slice.sort(pl.deleted_rows[:])
+			base_sort.ordered(pl.deleted_rows[:])
 		}
 		if len(pl.appended_rows) > 1 {
-			slice.sort_by(pl.appended_rows[:], proc(a, b: Row_Append_Patch) -> bool {
+			base_sort.by(pl.appended_rows[:], proc(a, b: Row_Append_Patch) -> bool {
 				return a.row_num < b.row_num
 			})
 		}
@@ -1131,7 +1132,7 @@ ods_patch_content_xml :: proc(
 		}
 
 		if len(ops) > 1 {
-			slice.sort_by(ops[:], proc(a, b: Row_Op) -> bool { return a.row_num < b.row_num })
+			base_sort.by(ops[:], proc(a, b: Row_Op) -> bool { return a.row_num < b.row_num })
 		}
 
 		// Find the highest surviving physical row in this table so deleted rows that precede any

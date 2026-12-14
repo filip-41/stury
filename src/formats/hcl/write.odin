@@ -2,7 +2,7 @@ package hcl
 
 import "base:runtime"
 import "core:io"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "core:unicode/utf8"
 import "stury:lib/base/kernel"
@@ -513,7 +513,7 @@ collect_children :: proc(t: ^Writing, node: tape.Node_Index, is_object: bool, in
 			t: ^Writing,
 		}
 		sctx := Sort_Ctx{t = t}
-		slice.sort_by_with_data(t.members[lo:hi], proc(a, b: W_Member, data: rawptr) -> bool {
+		base_sort.by_with_data(t.members[lo:hi], proc(a, b: W_Member, data: rawptr) -> bool {
 			w := (^Sort_Ctx)(data).t
 			sa := member_name(w, a)
 			sb := member_name(w, b)

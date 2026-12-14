@@ -3,6 +3,7 @@ package html
 import "base:runtime"
 import "core:container/handle_map"
 import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "stury:lib/codec/markup"
 import "stury:lib/core/tape"
@@ -297,7 +298,7 @@ apply_read_on_cuts :: proc(res: ^Commit_Result, items: []Read_On_Edit, allocator
 		}
 	}
 	if len(cuts) == 0 { return nil }
-	slice.sort_by(cuts[:], proc(a, b: Cut_Span) -> bool { return a.pre_lo < b.pre_lo if a.pre_lo != b.pre_lo else a.src_lo < b.src_lo })
+	base_sort.by(cuts[:], proc(a, b: Cut_Span) -> bool { return a.pre_lo < b.pre_lo if a.pre_lo != b.pre_lo else a.src_lo < b.src_lo })
 	merged := make([dynamic]Cut_Span, 0, len(cuts), allocator) or_return
 	defer delete(merged)
 	for c in cuts {
@@ -353,7 +354,7 @@ apply_read_on_cuts :: proc(res: ^Commit_Result, items: []Read_On_Edit, allocator
 		new_splices[si] = {base_node = c.base_node, src_lo = c.src_lo, src_hi = c.src_hi, dst_lo = adj_pos, dst_hi = adj_pos, full_rewalk = true}
 		si += 1
 	}
-	slice.sort_by(new_splices, proc(a, b: edit.Splice_Record) -> bool {
+	base_sort.by(new_splices, proc(a, b: edit.Splice_Record) -> bool {
 		if a.src_lo != b.src_lo { return a.src_lo < b.src_lo }
 		return a.dst_lo < b.dst_lo if a.dst_lo != b.dst_lo else a.src_hi < b.src_hi
 	})

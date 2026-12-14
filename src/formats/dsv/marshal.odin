@@ -2,7 +2,7 @@ package dsv
 
 import "base:runtime"
 import "core:io"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "core:time"
 import "stury:lib/base/spell"
@@ -306,7 +306,7 @@ build_flat_spec :: proc(T: typeid, value: rawptr, plan: ^Plan, opts: Write_Optio
 		}
 	}
 	if opts.sort_keys {
-		slice.stable_sort_by(spec.cols[:width], proc(a, b: Col_Desc) -> bool { return a.name < b.name })
+		base_sort.stable_by(spec.cols[:width], proc(a, b: Col_Desc) -> bool { return a.name < b.name })
 	}
 	spec.width = width
 	spec.row_count = row_count

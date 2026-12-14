@@ -2,7 +2,7 @@ package docbuf
 
 import "base:intrinsics"
 import "base:runtime"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
@@ -223,7 +223,7 @@ sort_counts :: #force_inline proc(counts: []tape.Child_Count) {
 sort_by_node :: #force_no_inline proc(xs: []$T) {
 	for i in 1 ..< len(xs) {
 		if xs[i].node < xs[i - 1].node {
-			slice.sort_by(xs, proc(a, b: T) -> bool { return a.node < b.node })
+			base_sort.by(xs, proc(a, b: T) -> bool { return a.node < b.node })
 			break
 		}
 	}

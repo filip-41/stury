@@ -2,7 +2,7 @@ package sheet
 
 import "base:intrinsics"
 import "base:runtime"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/core/tape"
 
 // Tape `Document` materialization from `Parsed_Workbook` with direct pre-sized slab allocation.
@@ -81,7 +81,7 @@ workbook_doc_flags :: proc "contextless" (wb: ^Parsed_Workbook) -> (flags: tape.
 @(private)
 sort_sheet_facts :: proc(ps: ^Parsed_Sheet) {
 	if len(ps.formulas) > 1 {
-		slice.sort_by(ps.formulas[:], proc(a, b: Parsed_Formula) -> bool {
+		base_sort.by(ps.formulas[:], proc(a, b: Parsed_Formula) -> bool {
 			if a.row_num != b.row_num { return a.row_num < b.row_num }
 			if a.col != b.col { return a.col < b.col }
 			am := a.is_shared_master || a.is_array_master
@@ -99,17 +99,17 @@ sort_sheet_facts :: proc(ps: ^Parsed_Sheet) {
 		non_zero_resize(&ps.formulas, w)
 	}
 	if len(ps.comments) > 1 {
-		slice.sort_by(ps.comments[:], proc(a, b: Parsed_Comment) -> bool {
+		base_sort.by(ps.comments[:], proc(a, b: Parsed_Comment) -> bool {
 			return a.row_num < b.row_num || (a.row_num == b.row_num && a.col < b.col)
 		})
 	}
 	if len(ps.merges) > 1 {
-		slice.sort_by(ps.merges[:], proc(a, b: Parsed_Merge) -> bool {
+		base_sort.by(ps.merges[:], proc(a, b: Parsed_Merge) -> bool {
 			return a.row_lo < b.row_lo || (a.row_lo == b.row_lo && a.col_lo < b.col_lo)
 		})
 	}
 	if len(ps.links) > 1 {
-		slice.sort_by(ps.links[:], proc(a, b: Parsed_Link) -> bool {
+		base_sort.by(ps.links[:], proc(a, b: Parsed_Link) -> bool {
 			return a.row_num < b.row_num || (a.row_num == b.row_num && a.col < b.col)
 		})
 	}

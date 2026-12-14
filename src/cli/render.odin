@@ -4,7 +4,7 @@ import "base:runtime"
 import "core:fmt"
 import "core:io"
 import "core:math"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "stury:engine"
 import "stury:lang/jq"
@@ -605,7 +605,7 @@ open_render_container :: proc(h: ^query.Heap, out: ^[dynamic]u8, stack: ^[dynami
 				return .Error
 			}
 		}
-		slice.sort_by(f.sorted[:], proc(a, b: Key_Val) -> bool { return query.text_of(a.k) < query.text_of(b.k) })
+		base_sort.by(f.sorted[:], proc(a, b: Key_Val) -> bool { return query.text_of(a.k) < query.text_of(b.k) })
 	} else {
 		c, cs := query.cursor_open(h, v)
 		if cs != .Ok {

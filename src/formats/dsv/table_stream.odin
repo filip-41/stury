@@ -3,6 +3,7 @@ package dsv
 import "base:runtime"
 import "core:io"
 import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "stury:lib/base/kernel"
 import "stury:lib/core/tape"
@@ -285,7 +286,7 @@ table_stream_start :: proc(s: ^Table_Stream, header: []string, sort_keys: bool, 
 	if !sort_keys && len(header) > 1 {
 		copied := slice.clone(header, allocator) or_return
 		defer delete(copied, allocator)
-		slice.sort(copied)
+		base_sort.ordered(copied)
 		for i in 1 ..< len(copied) {
 			if copied[i] == copied[i - 1] {
 				return tape.Bad_Option{"header"}
@@ -299,7 +300,7 @@ table_stream_start :: proc(s: ^Table_Stream, header: []string, sort_keys: bool, 
 		stream_push_name(s, k) or_return
 	}
 	if sort_keys {
-		slice.sort(s.names[:])
+		base_sort.ordered(s.names[:])
 		for i in 1 ..< len(s.names) {
 			if s.names[i] == s.names[i - 1] {
 				return tape.Bad_Option{"header"}

@@ -1,6 +1,7 @@
 package ops_diff
 
 import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "core:strconv"
 import "core:strings"
 import "stury:lib/core/tape"
@@ -273,7 +274,7 @@ fact_texts :: proc(
 		}
 		out := spill[:] if len(spill) > 0 else buf[:n]
 		if len(out) > 1 {
-			slice.sort(out)
+			base_sort.ordered(out)
 		}
 		return out, nil
 	}

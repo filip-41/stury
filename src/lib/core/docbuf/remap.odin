@@ -1,7 +1,7 @@
 package docbuf
 
 import "base:runtime"
-import "core:slice"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/core/tape"
 
 // Fact and `Doc_Ext` index remapping (`Markup_Ext`, `Html_Ext`) when a subtree's nodes are renumbered or reordered.
@@ -61,7 +61,7 @@ remap_facts :: proc(doc: ^tape.Document, root, root_end: tape.Node_Index, old_to
 		}
 		if len(entries^) > 0 {
 			if needs_sort {
-				slice.sort_by(entries[:], proc(a, b: Remapped_Fact) -> bool {
+				base_sort.by(entries[:], proc(a, b: Remapped_Fact) -> bool {
 					return a.fact.node < b.fact.node || (a.fact.node == b.fact.node && a.order < b.order)
 				})
 			}
