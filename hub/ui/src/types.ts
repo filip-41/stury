@@ -339,7 +339,10 @@ export interface DirectoryBrowseResponse {
   parent?: string | null;
   home?: string | null;
   workspace_root?: string | null;
-  filter_prefix?: string | null;
+  workspace_parent?: string | null;
+  exists?: boolean;
+  prefix_filter?: string | null;
+  truncated?: boolean;
   entries: DirectoryEntry[];
 }
 

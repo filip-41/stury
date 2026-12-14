@@ -197,10 +197,13 @@ fn browse_directories_blocking(
             continue;
         }
         let entry_path = entry.path();
-        let Ok(meta) = fs::metadata(&entry_path) else {
-            continue;
+        let is_dir = match entry.file_type() {
+            Ok(ft) if ft.is_dir() => true,
+            Ok(ft) if ft.is_symlink() => fs::metadata(&entry_path).is_ok_and(|m| m.is_dir()),
+            Ok(_) => false,
+            Err(_) => fs::metadata(&entry_path).is_ok_and(|m| m.is_dir()),
         };
-        if !meta.is_dir() {
+        if !is_dir {
             continue;
         }
         matched.push((name_lower, name, entry_path));
@@ -241,6 +244,9 @@ pub(super) async fn browse_directories(
     State(state): State<AppState>,
     Query(params): Query<BrowseDirectoriesParams>,
 ) -> Result<Json<BrowseDirectoriesResponse>, ApiError> {
+    if state.workspace.is_read_only() {
+        return Err(crate::workspace::WorkspaceError::ReadOnly.into());
+    }
     let workspace_root = state.workspace.root_path().to_path_buf();
     let mounted_roots = state.workspace.mounted_canonical_roots();
     let show_hidden = params.show_hidden.unwrap_or(false);

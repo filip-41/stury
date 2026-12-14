@@ -4764,4 +4764,17 @@ async fn fs_browse_directories_autocomplete_hidden_mounted_and_errors() {
     )
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 10. Read-only mode blocks /api/v1/fs/browse to prevent host directory enumeration
+    let ro_ws = Arc::new(Workspace::open(&primary_dir, true).unwrap());
+    let ro_app = build_router(AppState::new(ro_ws, false, "127.0.0.1".into(), addr));
+    let (st, ro_err) = send_json(
+        &ro_app,
+        Request::builder()
+            .uri("/api/v1/fs/browse")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "expected 403 in read-only mode: {ro_err}");
 }

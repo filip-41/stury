@@ -401,33 +401,36 @@ function AppShell() {
     [],
   );
 
+  const pinnedShortcutsRef = useRef<PinnedShortcut[]>(pinnedShortcuts);
+  pinnedShortcutsRef.current = pinnedShortcuts;
+
   const handlePinShortcut = useCallback(
     (shortcut: PinnedShortcut) => {
       setIsDraggingShortcut(false);
-      setPinnedShortcuts((prev) => {
-        if (prev.some((s) => s.id === shortcut.id)) {
-          pushToast(`"${shortcut.label}" is already pinned`, undefined, 'info');
-          return prev;
-        }
-        const next = [...prev, shortcut];
-        if (workspaceKey) savePinnedShortcuts(workspaceKey, next);
-        pushToast(`Pinned "${shortcut.label}" to sidebar`, undefined, 'success');
-        return next;
-      });
+      const prev = pinnedShortcutsRef.current;
+      if (prev.some((s) => s.id === shortcut.id)) {
+        pushToast(`"${shortcut.label}" is already pinned`, undefined, 'info');
+        return;
+      }
+      const next = [...prev, shortcut];
+      pinnedShortcutsRef.current = next;
+      setPinnedShortcuts(next);
+      if (workspaceKey) savePinnedShortcuts(workspaceKey, next);
+      pushToast(`Pinned "${shortcut.label}" to sidebar`, undefined, 'success');
     },
     [workspaceKey, pushToast],
   );
 
   const handleUnpinShortcut = useCallback(
     (id: string) => {
-      setPinnedShortcuts((prev) => {
-        const target = prev.find((s) => s.id === id);
-        if (!target) return prev;
-        const next = prev.filter((s) => s.id !== id);
-        if (workspaceKey) savePinnedShortcuts(workspaceKey, next);
-        pushToast(`Unpinned "${target.label}"`, undefined, 'info');
-        return next;
-      });
+      const prev = pinnedShortcutsRef.current;
+      const target = prev.find((s) => s.id === id);
+      if (!target) return;
+      const next = prev.filter((s) => s.id !== id);
+      pinnedShortcutsRef.current = next;
+      setPinnedShortcuts(next);
+      if (workspaceKey) savePinnedShortcuts(workspaceKey, next);
+      pushToast(`Unpinned "${target.label}"`, undefined, 'info');
     },
     [workspaceKey, pushToast],
   );

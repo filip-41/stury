@@ -139,24 +139,21 @@ export function MountSourceModal({
   useEffect(() => {
     if (!open) {
       clearPendingBrowse();
+      setBrowseData(null);
+      setBrowseError(null);
       return;
     }
     setProvider('local');
     setError(null);
     setConnecting(false);
     setBrowseError(null);
-    void loadDirectory(undefined, showHidden);
+    if (!readOnly) {
+      void loadDirectory(undefined, showHidden);
+    }
     return clearPendingBrowse;
     // Intentionally only trigger initial browse on open state change
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open]);
-
-  // Fetch when switching back to local provider while open
-  useEffect(() => {
-    if (open && provider === 'local' && !browseData && !browseLoading) {
-      void loadDirectory(pathInput.trim() || undefined, showHidden);
-    }
-  }, [open, provider, browseData, browseLoading, pathInput, showHidden, loadDirectory]);
+  }, [open, readOnly]);
 
   const handlePathTyping = (nextValue: string) => {
     setPathInput(nextValue);
@@ -273,6 +270,15 @@ export function MountSourceModal({
                 onClick={() => {
                   setProvider(conn.id);
                   setError(null);
+                  if (
+                    conn.id === 'local' &&
+                    !readOnly &&
+                    !browseData &&
+                    !browseError &&
+                    !browseLoading
+                  ) {
+                    void loadDirectory(pathInput.trim() || undefined, showHidden);
+                  }
                 }}
                 className={`px-2.5 py-1 rounded-sm text-xs font-medium transition-colors inline-flex items-center gap-1.5 ${
                   active
@@ -444,48 +450,56 @@ export function MountSourceModal({
                   </div>
                 ) : entries.length === 0 ? (
                   <div className="px-3 py-8 text-center text-xs text-on-surface-variant">
-                    {browseData?.filter_prefix
-                      ? `No folders matching "${browseData.filter_prefix}"`
+                    {browseData?.prefix_filter
+                      ? `No folders matching "${browseData.prefix_filter}"`
                       : 'No subdirectories in this folder'}
                   </div>
                 ) : (
-                  entries.map((entry) => {
-                    const selected = pathInput.trim() === entry.path;
-                    return (
-                      <button
-                        key={entry.path}
-                        type="button"
-                        disabled={readOnly || connecting}
-                        onClick={() =>
-                          handleNavigateDirectory(entry.path, true)
-                        }
-                        title={entry.path}
-                        className={`w-full px-3 py-2 flex items-center justify-between gap-2 text-left text-xs transition-colors disabled:opacity-50 ${
-                          selected
-                            ? 'bg-surface-container text-primary'
-                            : 'text-on-surface hover:bg-surface-container-low/80'
-                        }`}
-                      >
-                        <span className="flex items-center gap-2 min-w-0">
-                          <Folder
-                            className={`w-3.5 h-3.5 shrink-0 ${
-                              selected
-                                ? 'text-primary'
-                                : 'text-on-surface-variant'
-                            }`}
-                          />
-                          <span className="font-mono text-xs truncate">
-                            {entry.name}
+                  <>
+                    {entries.map((entry) => {
+                      const selected = pathInput.trim() === entry.path;
+                      return (
+                        <button
+                          key={entry.path}
+                          type="button"
+                          disabled={readOnly || connecting}
+                          onClick={() =>
+                            handleNavigateDirectory(entry.path, true)
+                          }
+                          title={entry.path}
+                          className={`w-full px-3 py-2 flex items-center justify-between gap-2 text-left text-xs transition-colors disabled:opacity-50 ${
+                            selected
+                              ? 'bg-surface-container text-primary'
+                              : 'text-on-surface hover:bg-surface-container-low/80'
+                          }`}
+                        >
+                          <span className="flex items-center gap-2 min-w-0">
+                            <Folder
+                              className={`w-3.5 h-3.5 shrink-0 ${
+                                selected
+                                  ? 'text-primary'
+                                  : 'text-on-surface-variant'
+                              }`}
+                            />
+                            <span className="font-mono text-xs truncate">
+                              {entry.name}
+                            </span>
                           </span>
-                        </span>
-                        {entry.is_mounted && (
-                          <span className="font-mono text-[10.5px] text-on-surface-variant shrink-0">
-                            mounted
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })
+                          {entry.is_mounted && (
+                            <span className="font-mono text-[10.5px] text-on-surface-variant shrink-0">
+                              mounted
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                    {browseData?.truncated && (
+                      <div className="px-3 py-2 text-[11px] font-mono text-on-surface-variant/80 text-center bg-surface-container-low/40">
+                        Showing first {entries.length} folders — type above to
+                        filter
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
             </div>

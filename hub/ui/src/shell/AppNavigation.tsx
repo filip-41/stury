@@ -139,6 +139,13 @@ export function DesktopIconRail({
       e.preventDefault();
       const parsed = parseShortcutDrag(e.dataTransfer);
       if (parsed) onPinShortcut(parsed);
+    } else if (hasReorderPayload(e) && shortcuts.length > 0) {
+      e.preventDefault();
+      const fromId = e.dataTransfer.getData(SHORTCUT_REORDER_MIME);
+      const lastId = shortcuts[shortcuts.length - 1]?.id;
+      if (fromId && lastId && fromId !== lastId) {
+        onReorderShortcut(fromId, lastId);
+      }
     }
   };
 
@@ -233,7 +240,9 @@ export function DesktopIconRail({
                         if (reorderOverId !== sc.id) setReorderOverId(sc.id);
                       }
                     }}
-                    onDragLeave={() => {
+                    onDragLeave={(e) => {
+                      const next = e.relatedTarget as Node | null;
+                      if (next && e.currentTarget.contains(next)) return;
                       if (reorderOverId === sc.id) setReorderOverId(null);
                     }}
                     onDrop={(e) => {
