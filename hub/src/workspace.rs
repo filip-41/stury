@@ -424,6 +424,13 @@ impl Workspace {
         &self.primary_root
     }
 
+    pub fn mounted_canonical_roots(&self) -> HashSet<PathBuf> {
+        let srcs = self.sources.read().unwrap_or_else(|e| e.into_inner());
+        srcs.iter()
+            .filter_map(|s| s.root_path().map(Path::to_path_buf))
+            .collect()
+    }
+
     pub fn state_dir(&self) -> &Path {
         &self.state_dir
     }

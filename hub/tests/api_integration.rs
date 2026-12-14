@@ -4478,3 +4478,290 @@ async fn round2_secondary_protection_ipv6_origin_symmetry_ndjson_format_and_rpc_
         "expected batch cap error message, got: {err_batch}"
     );
 }
+
+#[tokio::test]
+async fn fs_browse_directories_autocomplete_hidden_mounted_and_errors() {
+    let container = TempDir::new().unwrap();
+    let container_canon = fs::canonicalize(container.path()).unwrap();
+
+    let primary_dir = container.path().join("primary-ws");
+    let secondary_dir = container.path().join("secondary-data");
+    let sub_alpha = container.path().join("sub-alpha");
+    let sub_beta = container.path().join("Sub-beta");
+    let hidden_dir = container.path().join(".hidden-vault");
+    fs::create_dir_all(&primary_dir).unwrap();
+    fs::create_dir_all(&secondary_dir).unwrap();
+    fs::create_dir_all(&sub_alpha).unwrap();
+    fs::create_dir_all(&sub_beta).unwrap();
+    fs::create_dir_all(&hidden_dir).unwrap();
+
+    // Regular files must never appear in directory browse results
+    fs::write(container.path().join("readme.txt"), "hello\n").unwrap();
+    fs::write(container.path().join("sub-file.csv"), "a,b\n1,2\n").unwrap();
+    fs::write(primary_dir.join("data.csv"), "id\n1\n").unwrap();
+    fs::write(secondary_dir.join("extra.csv"), "id\n2\n").unwrap();
+
+    #[cfg(unix)]
+    {
+        // Broken symlink must be skipped gracefully; symlink to dir should be included
+        std::os::unix::fs::symlink(
+            container.path().join("does-not-exist-target"),
+            container.path().join("broken-link"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&secondary_dir, container.path().join("link-to-secondary"))
+            .unwrap();
+    }
+
+    let ws = Arc::new(Workspace::open(&primary_dir, false).unwrap());
+    let addr: SocketAddr = "127.0.0.1:7420".parse().unwrap();
+    let app = build_router(AppState::new(ws, true, "127.0.0.1".into(), addr));
+
+    // 1. Default browse (no path param) starts at workspace parent, lists directories only,
+    //    skips hidden directories, sorts case-insensitively, and flags primary workspace as mounted.
+    let (st, def) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/fs/browse")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "default browse failed: {def}");
+    assert_eq!(def["current"], container_canon.display().to_string());
+    assert_eq!(
+        def["workspace_root"],
+        fs::canonicalize(&primary_dir)
+            .unwrap()
+            .display()
+            .to_string()
+    );
+    assert_eq!(
+        def["workspace_parent"],
+        container_canon.display().to_string()
+    );
+    assert_eq!(def["exists"], true);
+    assert!(def["prefix_filter"].is_null());
+    assert_eq!(def["truncated"], false);
+
+    let entries = def["entries"].as_array().unwrap();
+    let names: Vec<&str> = entries
+        .iter()
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"primary-ws"));
+    assert!(names.contains(&"secondary-data"));
+    assert!(names.contains(&"sub-alpha"));
+    assert!(names.contains(&"Sub-beta"));
+    assert!(!names.contains(&"readme.txt"));
+    assert!(!names.contains(&"sub-file.csv"));
+    assert!(!names.contains(&".hidden-vault"));
+    assert!(!names.contains(&"broken-link"));
+
+    // Verify case-insensitive alphabetical ordering (sub-alpha before Sub-beta)
+    let pos_alpha = names.iter().position(|n| *n == "sub-alpha").unwrap();
+    let pos_beta = names.iter().position(|n| *n == "Sub-beta").unwrap();
+    assert!(pos_alpha < pos_beta, "expected alphabetical sort: {names:?}");
+
+    // Primary workspace is mounted; secondary-data is not yet mounted
+    let primary_entry = entries.iter().find(|e| e["name"] == "primary-ws").unwrap();
+    assert_eq!(primary_entry["is_mounted"], true);
+    let secondary_entry = entries
+        .iter()
+        .find(|e| e["name"] == "secondary-data")
+        .unwrap();
+    assert_eq!(secondary_entry["is_mounted"], false);
+
+    // 2. Hidden directories returned with show_hidden=true
+    let (st, with_hidden) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!(
+                "/api/v1/fs/browse?path={}&show_hidden=true",
+                container_canon.display()
+            ))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let hidden_names: Vec<&str> = with_hidden["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        hidden_names.contains(&".hidden-vault"),
+        "expected .hidden-vault with show_hidden=true: {hidden_names:?}"
+    );
+
+    // 3. Dot prefix returns hidden matches even when show_hidden is false (default)
+    for (suffix, expected_prefix) in [("/.hid", ".hid"), ("/.", ".")] {
+        let (st, dot_res) = send_json(
+            &app,
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/fs/browse?path={}{suffix}",
+                    container_canon.display()
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "dot prefix {suffix} failed: {dot_res}");
+        assert_eq!(dot_res["exists"], false);
+        assert_eq!(dot_res["prefix_filter"], expected_prefix);
+        assert_eq!(dot_res["current"], container_canon.display().to_string());
+        let dot_names: Vec<&str> = dot_res["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(dot_names, vec![".hidden-vault"]);
+    }
+
+    // 4. Partial prefix autocomplete filters case-insensitively and populates prefix_filter
+    let (st, ac) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!(
+                "/api/v1/fs/browse?path={}/Sub",
+                container_canon.display()
+            ))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "autocomplete failed: {ac}");
+    assert_eq!(ac["exists"], false);
+    assert_eq!(ac["prefix_filter"], "Sub");
+    assert_eq!(ac["current"], container_canon.display().to_string());
+    let ac_names: Vec<&str> = ac["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(ac_names, vec!["sub-alpha", "Sub-beta"]);
+
+    // 5. Mount secondary source and verify is_mounted=true (including symlink to it)
+    let (st, created) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/sources")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "path": secondary_dir.display().to_string() }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "mount source failed: {created}");
+
+    let (st, after_mount) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!(
+                "/api/v1/fs/browse?path={}",
+                container_canon.display()
+            ))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let after_entries = after_mount["entries"].as_array().unwrap();
+    assert_eq!(
+        after_entries
+            .iter()
+            .find(|e| e["name"] == "secondary-data")
+            .unwrap()["is_mounted"],
+        true
+    );
+    assert_eq!(
+        after_entries
+            .iter()
+            .find(|e| e["name"] == "sub-alpha")
+            .unwrap()["is_mounted"],
+        false
+    );
+    #[cfg(unix)]
+    assert_eq!(
+        after_entries
+            .iter()
+            .find(|e| e["name"] == "link-to-secondary")
+            .unwrap()["is_mounted"],
+        true
+    );
+
+    // 6. Non-existent deep path and trailing-slash missing path return 404
+    for missing in [
+        format!("{}/does-not-exist/deep-child", container_canon.display()),
+        format!("{}/does-not-exist/", container_canon.display()),
+    ] {
+        let (st, err) = send_json(
+            &app,
+            Request::builder()
+                .uri(format!("/api/v1/fs/browse?path={missing}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "expected 404 for {missing}: {err}");
+        assert_eq!(err["error"], "not_found");
+    }
+
+    // 7. Truncation cap at 250 entries
+    let many_dir = TempDir::new().unwrap();
+    for i in 0..260 {
+        fs::create_dir(many_dir.path().join(format!("dir-{i:03}"))).unwrap();
+    }
+    let (st, many_res) = send_json(
+        &app,
+        Request::builder()
+            .uri(format!(
+                "/api/v1/fs/browse?path={}",
+                many_dir.path().display()
+            ))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(many_res["truncated"], true);
+    let many_entries = many_res["entries"].as_array().unwrap();
+    assert_eq!(many_entries.len(), 250);
+    assert_eq!(many_entries[0]["name"], "dir-000");
+    assert_eq!(many_entries[249]["name"], "dir-249");
+
+    // 8. Tilde expansion resolves HOME when set
+    if std::env::var_os("HOME").is_some_and(|v| !v.is_empty()) {
+        let (st, tilde_res) = send_json(
+            &app,
+            Request::builder()
+                .uri("/api/v1/fs/browse?path=~")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "tilde browse failed: {tilde_res}");
+        assert_eq!(tilde_res["current"], tilde_res["home"]);
+        assert_eq!(tilde_res["exists"], true);
+    }
+
+    // 9. Host/Origin CSRF guard applies to /api/v1/fs/browse
+    let (st, _) = send_json(
+        &app,
+        Request::builder()
+            .uri("/api/v1/fs/browse")
+            .header("host", "127.0.0.1:7420")
+            .header("origin", "https://evil.example")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+}

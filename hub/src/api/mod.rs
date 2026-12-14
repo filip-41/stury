@@ -4,6 +4,7 @@ mod mcp_http;
 mod pool;
 mod query;
 mod schema;
+mod sources;
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
@@ -347,6 +348,7 @@ pub fn build_router(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(MCP_BODY_LIMIT)),
         )
         .route("/api/v1/workspace", get(get_workspace))
+        .route("/api/v1/fs/browse", get(sources::browse_directories))
         .route("/api/v1/files", get(files::list_files))
         .route("/api/v1/events", get(sse_events))
         .route(
