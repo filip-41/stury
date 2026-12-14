@@ -982,8 +982,11 @@ impl Workspace {
             if is_shadowed_by_secondary_source(&self.sources, source_id, &meta.rel_path) {
                 continue;
             }
-            if let Some(existing) = self.index.get_entry(&meta.virtual_path)
-                && existing.source_id == source_id
+            let existing_pre = self
+                .index
+                .get_entry(&meta.virtual_path)
+                .filter(|e| e.source_id == source_id);
+            if let Some(existing) = existing_pre.as_ref()
                 && existing.matches_stamp(&meta.stamp, meta.mtime_ns)
                 && existing.inspect.is_some()
             {
@@ -991,6 +994,7 @@ impl Workspace {
                 live_paths.insert(meta.virtual_path);
                 continue;
             }
+            let mut pre_stamp = existing_pre.map(|e| e.stamp);
 
             let Ok((canon_rel, bytes, stamp, mtime_ns)) = src.read_object(&meta.rel_path) else {
                 continue;
@@ -999,6 +1003,13 @@ impl Workspace {
                 continue;
             }
             let canon_vpath = Self::make_virtual_path(&meta.source_id, &canon_rel);
+            if canon_vpath != meta.virtual_path {
+                pre_stamp = self
+                    .index
+                    .get_entry(&canon_vpath)
+                    .filter(|e| e.source_id == source_id)
+                    .map(|e| e.stamp);
+            }
             live_paths.insert(canon_vpath.clone());
             let etag = compute_etag(&bytes);
             let fmt = detect_format_for_file(&canon_vpath, &bytes);
@@ -1028,7 +1039,7 @@ impl Workspace {
                     MAX_WARM_CACHE_BYTES,
                 );
             }
-            to_upsert.push(indexed);
+            to_upsert.push((indexed, pre_stamp));
         }
 
         // Hold sync_lock only for the brief commit + stale-entry prune + flush.
@@ -1042,10 +1053,12 @@ impl Workspace {
             }
 
             let mut superseded = HashSet::new();
-            for indexed in to_upsert {
+            for (indexed, pre_stamp) in to_upsert {
                 if let Some(existing) = self.index.get_entry(&indexed.path)
                     && existing.stamp != indexed.stamp
-                    && existing.mtime_ns >= indexed.mtime_ns
+                    && (existing.mtime_ns > indexed.mtime_ns
+                        || (existing.mtime_ns == indexed.mtime_ns
+                            && pre_stamp.as_ref() != Some(&existing.stamp)))
                 {
                     superseded.insert(indexed.path);
                     continue;
@@ -2568,5 +2581,31 @@ mod tests {
             !ws.is_same_source_active(&old_src),
             "old Arc<dyn Source> must not match newly remounted source with same ID"
         );
+    }
+
+    #[test]
+    fn sync_source_updates_same_mtime_tick_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.json");
+        fs::write(&path, "{\"v\":1}\n").unwrap();
+        let orig_mtime = fs::metadata(&path).unwrap().modified().unwrap();
+
+        let ws = Workspace::open(dir.path(), false).unwrap();
+        let entry1 = ws.index.get_entry("data.json").unwrap();
+        assert_eq!(entry1.size, 8);
+
+        // Overwrite with different size while preserving exact same mtime tick.
+        fs::write(&path, "{\"v\":123456}\n").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(orig_mtime)
+            .unwrap();
+
+        ws.sync_source("primary").unwrap();
+        let entry2 = ws.index.get_entry("data.json").unwrap();
+        assert_eq!(entry2.size, 13, "same-mtime edit must update index");
+        assert_ne!(entry1.etag, entry2.etag, "same-mtime edit must update etag");
     }
 }
