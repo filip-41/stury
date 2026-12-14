@@ -34,7 +34,7 @@ emit_inspect_json :: proc(
 			return EXIT_RUNTIME, false
 		}
 		defer tape.destroy_document(&doc)
-		if werr := write_doc_render_to(out_stream_writer(osink), &doc, o.to_render, {sort_keys = o.sort_keys, compact = o.compact, no_header = o.dsv_out.no_header}, alloc); werr != nil {
+		if werr := write_doc_render_to(out_stream_writer(osink), &doc, o.to_render, cli_render_opts(o), alloc); werr != nil {
 			if ioe, is_io := werr.(io.Error); is_io {
 				osink.failed, osink.io_err = true, ioe
 				return EXIT_USAGE, true

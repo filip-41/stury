@@ -370,7 +370,16 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 				fmt.wprintln(stderr_w, "stury: budget exceeded: value nests past --max-depth")
 				return EXIT_RUNTIME
 			}
-			if len(patch.ops) > 0 { any_ops = true }
+			if len(o.diff_ignore_paths) > 0 {
+				for po in patch.ops {
+					if !pointer_matches_redact(po.path, o.diff_ignore_paths[:]) {
+						any_ops = true
+						break
+					}
+				}
+			} else if len(patch.ops) > 0 {
+				any_ops = true
+			}
 			pcode := print_rfc6902_patch(&osink, &patch, stderr_w, alloc, compact = len(ads) > 1, o = o)
 			if !fast_exit { engine.destroy_diff_patch(&patch) }
 			if pcode != EXIT_OK { return pcode }
@@ -439,10 +448,49 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	}
 	inferred_a := file_oa.infer && o.diff_facts && format_supports_infer(sp_a)
 	inferred_b := file_ob.infer && o.diff_facts && format_supports_infer(sp_b)
-	if !print_diff_changes(&osink, &da.doc, &db.doc, res.changes, o.report == .Ndjson, "", alloc, inferred_a = inferred_a, inferred_b = inferred_b) || !out_stream_flush(&osink) {
+	changes := res.changes
+	filtered_changes: [dynamic]engine.Diff_Change
+	if len(o.diff_ignore_paths) > 0 && len(res.changes) > 0 {
+		filtered_changes = make([dynamic]engine.Diff_Change, 0, len(res.changes), alloc)
+		ptr_sb := strings.builder_make(0, 64, alloc)
+		defer strings.builder_destroy(&ptr_sb)
+		for ch in res.changes {
+			strings.builder_reset(&ptr_sb)
+			ptr := steps_to_rfc6901_ptr(&ptr_sb, ch.path)
+			if !pointer_matches_redact(ptr, o.diff_ignore_paths[:]) {
+				append(&filtered_changes, ch)
+			}
+		}
+		changes = filtered_changes[:]
+	}
+	defer delete(filtered_changes)
+	use_color := o.color_mode == .Always && o.report != .Ndjson
+	if !print_diff_changes(&osink, &da.doc, &db.doc, changes, o.report == .Ndjson, "", alloc, inferred_a = inferred_a, inferred_b = inferred_b, color = use_color) || !out_stream_flush(&osink) {
 		return report_stdout_error(stderr_w, osink.io_err)
 	}
-	return EXIT_FALSY if len(res.changes) > 0 else EXIT_OK
+	return EXIT_FALSY if len(changes) > 0 else EXIT_OK
+}
+
+@(private)
+steps_to_rfc6901_ptr :: proc(sb: ^strings.Builder, steps: []tape.Step) -> string {
+	if len(steps) == 0 { return "" }
+	for s in steps {
+		strings.write_byte(sb, '/')
+		if v, ok := s.(tape.Name); ok {
+			for b in transmute([]u8)string(v) {
+				if b == '~' {
+					strings.write_string(sb, "~0")
+				} else if b == '/' {
+					strings.write_string(sb, "~1")
+				} else {
+					strings.write_byte(sb, b)
+				}
+			}
+		} else if iv, iok := s.(tape.Index); iok {
+			fmt.sbprintf(sb, "%d", int(iv))
+		}
+	}
+	return strings.to_string(sb^)
 }
 
 @(private = "file")
@@ -452,6 +500,9 @@ print_rfc6902_patch :: proc(osink: ^Out_Stream, patch: ^engine.Diff_Patch, stder
 	defer engine.token_tape_drop(&tt)
 	if engine.token_tape_take(&tt, .Array, "") != nil { return EXIT_RUNTIME }
 	for po in patch.ops {
+		if o != nil && len(o.diff_ignore_paths) > 0 && pointer_matches_redact(po.path, o.diff_ignore_paths[:]) {
+			continue
+		}
 		if engine.token_tape_take(&tt, .Object, "") != nil { return EXIT_RUNTIME }
 		if !tt_kv(&tt, "op", .String, "remove" if po.op == .Remove else "replace" if po.op == .Replace else "add") { return EXIT_RUNTIME }
 		if !tt_kv(&tt, "path", .String, po.path) { return EXIT_RUNTIME }
@@ -565,7 +616,10 @@ collect_node_attrs :: proc(doc: ^tape.Document, node: tape.Node_Index, out: ^[dy
 }
 
 @(private = "file")
-write_fact_diff_line :: proc(sb: ^strings.Builder, steps: []tape.Step, prefix, name, old_v, new_v: string, has_old, has_new: bool) {
+write_fact_diff_line :: proc(sb: ^strings.Builder, steps: []tape.Step, prefix, name, old_v, new_v: string, has_old, has_new: bool, color := false) {
+	if color {
+		strings.write_string(sb, "\x1b[33m" if (has_old && has_new) else "\x1b[31m" if has_old else "\x1b[32m")
+	}
 	strings.write_string(sb, "~ " if (has_old && has_new) else "- " if has_old else "+ ")
 	write_steps(sb, steps, false)
 	if len(steps) > 0 { strings.write_byte(sb, '.') }
@@ -581,6 +635,7 @@ write_fact_diff_line :: proc(sb: ^strings.Builder, steps: []tape.Step, prefix, n
 	} else {
 		write_json_escaped_string(sb, new_v)
 	}
+	if color { strings.write_string(sb, ANSI_RESET) }
 	strings.write_byte(sb, '\n')
 }
 
@@ -592,7 +647,7 @@ node_is_inferred_scalar :: proc "contextless" (doc: ^tape.Document, node: tape.N
 }
 
 @(private)
-print_diff_changes :: proc(osink: ^Out_Stream, doc_a, doc_b: ^tape.Document, changes: []engine.Diff_Change, as_json: bool, file: string, alloc: runtime.Allocator, inferred_a := false, inferred_b := false) -> bool {
+print_diff_changes :: proc(osink: ^Out_Stream, doc_a, doc_b: ^tape.Document, changes: []engine.Diff_Change, as_json: bool, file: string, alloc: runtime.Allocator, inferred_a := false, inferred_b := false, color := false) -> bool {
 	sb := strings.builder_make(alloc)
 	defer strings.builder_destroy(&sb)
 	old_attrs, new_attrs: [dynamic]Attr_KV
@@ -602,7 +657,11 @@ print_diff_changes :: proc(osink: ^Out_Stream, doc_a, doc_b: ^tape.Document, cha
 		free_attr_kvs(&new_attrs, alloc); delete(new_attrs)
 	}
 	if file != "" && len(changes) > 0 && !as_json {
-		fmt.sbprintf(&sb, "--- %s\n", file)
+		if color {
+			fmt.sbprintf(&sb, "\x1b[1m--- %s\x1b[0m\n", file)
+		} else {
+			fmt.sbprintf(&sb, "--- %s\n", file)
+		}
 		if !out_stream_write(osink, transmute([]u8)strings.to_string(sb)) { return false }
 	}
 	for c in changes {
@@ -650,7 +709,7 @@ print_diff_changes :: proc(osink: ^Out_Stream, doc_a, doc_b: ^tape.Document, cha
 					for end_b < len(new_attrs) && new_attrs[end_b].k == key { end_b += 1 }
 					if end_a - ia == 1 && end_b - ib == 1 {
 						if old_attrs[ia].v != new_attrs[ib].v {
-							write_fact_diff_line(&sb, c.path, "&", key, old_attrs[ia].v, new_attrs[ib].v, true, true)
+							write_fact_diff_line(&sb, c.path, "&", key, old_attrs[ia].v, new_attrs[ib].v, true, true, color)
 						}
 					} else {
 						pa, pb := ia, ib
@@ -658,36 +717,41 @@ print_diff_changes :: proc(osink: ^Out_Stream, doc_a, doc_b: ^tape.Document, cha
 							if pa < end_a && pb < end_b && old_attrs[pa].v == new_attrs[pb].v {
 								pa += 1; pb += 1
 							} else if pb >= end_b || (pa < end_a && old_attrs[pa].v < new_attrs[pb].v) {
-								write_fact_diff_line(&sb, c.path, "&", key, old_attrs[pa].v, "", true, false)
+								write_fact_diff_line(&sb, c.path, "&", key, old_attrs[pa].v, "", true, false, color)
 								pa += 1
 							} else {
-								write_fact_diff_line(&sb, c.path, "&", key, "", new_attrs[pb].v, false, true)
+								write_fact_diff_line(&sb, c.path, "&", key, "", new_attrs[pb].v, false, true, color)
 								pb += 1
 							}
 						}
 					}
 					ia, ib = end_a, end_b
 				} else if ib >= len(new_attrs) || (ia < len(old_attrs) && old_attrs[ia].k < new_attrs[ib].k) {
-					write_fact_diff_line(&sb, c.path, "&", old_attrs[ia].k, old_attrs[ia].v, "", true, false)
+					write_fact_diff_line(&sb, c.path, "&", old_attrs[ia].k, old_attrs[ia].v, "", true, false, color)
 					ia += 1
 				} else {
-					write_fact_diff_line(&sb, c.path, "&", new_attrs[ib].k, "", new_attrs[ib].v, false, true)
+					write_fact_diff_line(&sb, c.path, "&", new_attrs[ib].k, "", new_attrs[ib].v, false, true, color)
 					ib += 1
 				}
 			}
 		} else if c.op == .Fact {
 			step := FACT_STEP_NAMES[c.fact_kind]
-			write_fact_diff_line(&sb, c.path, "", step if step != "" else "@fact", ot, nt, ot != "", nt != "" || ot == "")
+			write_fact_diff_line(&sb, c.path, "", step if step != "" else "@fact", ot, nt, ot != "", nt != "" || ot == "", color)
 		} else {
 			is_inf := (inferred_a && c.op != .Added && node_is_inferred_scalar(doc_a, c.old_node)) || (inferred_b && c.op != .Removed && node_is_inferred_scalar(doc_b, c.new_node))
 			inf_sfx := " (inferred)" if is_inf else ""
+			if color {
+				strings.write_string(&sb, "\x1b[32m" if c.op == .Added else "\x1b[31m" if c.op == .Removed else "\x1b[33m")
+			}
 			fmt.sbprintf(&sb, "%c ", '+' if c.op == .Added else '-' if c.op == .Removed else '~')
 			write_steps(&sb, c.path, false)
 			#partial switch c.op {
-			case .Added:   fmt.sbprintf(&sb, ": %s%s\n", nt, inf_sfx)
-			case .Removed: fmt.sbprintf(&sb, ": %s%s\n", ot, inf_sfx)
-			case .Changed: fmt.sbprintf(&sb, ": %s -> %s%s\n", ot, nt, inf_sfx)
+			case .Added:   fmt.sbprintf(&sb, ": %s%s", nt, inf_sfx)
+			case .Removed: fmt.sbprintf(&sb, ": %s%s", ot, inf_sfx)
+			case .Changed: fmt.sbprintf(&sb, ": %s -> %s%s", ot, nt, inf_sfx)
 			}
+			if color { strings.write_string(&sb, ANSI_RESET) }
+			strings.write_byte(&sb, '\n')
 		}
 		if strings.builder_len(sb) > 0 && !out_stream_write(osink, transmute([]u8)strings.to_string(sb)) { return false }
 	}

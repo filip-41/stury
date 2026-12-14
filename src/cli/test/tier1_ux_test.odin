@@ -214,3 +214,71 @@ tier1_config_schema_init_and_introspection :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(r_js.stdout, `"from": "csv"`), r_js.stdout)
 	testing.expect(t, strings.contains(r_js.stdout, `"slurp": true`), r_js.stdout)
 }
+
+@(test)
+tier1_color_diff_ignore_path_and_responsive_table :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	a_f := write_tmp_file(t, dir, "a.json", transmute([]u8)string(`{"id":1,"updated_at":"2026-01-01","meta":{"rev":1,"note":"old"},"items":[{"id":1,"ts":10},{"id":2,"ts":20}]}`))
+	defer delete(a_f)
+	b_f := write_tmp_file(t, dir, "b.json", transmute([]u8)string(`{"id":1,"updated_at":"2026-12-01","meta":{"rev":2,"note":"old"},"items":[{"id":1,"ts":99},{"id":2,"ts":88}]}`))
+	defer delete(b_f)
+
+	// 1. Colorized `stury diff -C` and monochrome `stury diff -M`.
+	rc := invoke({"diff", "-C", a_f, b_f}); defer run_out_destroy(&rc)
+	testing.expect_value(t, rc.code, 1)
+	testing.expect(t, strings.contains(rc.stdout, "\x1b[33m~ "), rc.stdout)
+
+	rm := invoke({"diff", "-M", a_f, b_f}); defer run_out_destroy(&rm)
+	testing.expect_value(t, rm.code, 1)
+	testing.expect(t, !strings.contains(rm.stdout, "\x1b["), rm.stdout)
+
+	// 2. Colorized `stury fmt --diff -C`.
+	ugly_f := write_tmp_file(t, dir, "ugly.json", transmute([]u8)string(`{"a":1,"b":2}`))
+	defer delete(ugly_f)
+	rf := invoke({"fmt", "--diff", "-C", ugly_f}); defer run_out_destroy(&rf)
+	testing.expect_value(t, rf.code, 0)
+	testing.expect(t, strings.contains(rf.stdout, "\x1b[36m@@ "), rf.stdout)
+	testing.expect(t, strings.contains(rf.stdout, "\x1b[32m+"), rf.stdout)
+	testing.expect(t, strings.contains(rf.stdout, "\x1b[31m-"), rf.stdout)
+
+	// 3. `diff --ignore-path` filters exact, nested, and `*` wildcard pointers; exits 0 when all diffs are ignored.
+	ri := invoke({"diff", "--ignore-path", "/updated_at", "--ignore-path", "/items/*/ts", a_f, b_f}); defer run_out_destroy(&ri)
+	testing.expect_value(t, ri.code, 1)
+	testing.expect(t, !strings.contains(ri.stdout, "updated_at"), ri.stdout)
+	testing.expect(t, !strings.contains(ri.stdout, ".ts"), ri.stdout)
+	testing.expect(t, strings.contains(ri.stdout, ".meta.rev"), ri.stdout)
+
+	ri_all := invoke({"diff", "--ignore-path", "/updated_at", "--ignore-path", "/meta", "--ignore-path", "/items/*/ts", a_f, b_f}); defer run_out_destroy(&ri_all)
+	testing.expectf(t, ri_all.code == 0 && ri_all.stdout == "", "expected equal after ignoring all diffs: code=%d out=%q err=%s", ri_all.code, ri_all.stdout, ri_all.stderr)
+
+	// 4. `diff --emit-patch --ignore-path` omits ignored operations.
+	rp := invoke({"diff", "--emit-patch", "--ignore-path", "/updated_at", "--ignore-path", "/items/*/ts", a_f, b_f}); defer run_out_destroy(&rp)
+	testing.expect_value(t, rp.code, 1)
+	testing.expect(t, !strings.contains(rp.stdout, "updated_at"), rp.stdout)
+	testing.expect(t, strings.contains(rp.stdout, "/meta/rev"), rp.stdout)
+
+	// 5. `--max-width` truncates wide cells with `…` on both `--to table` and `--to markdown`.
+	wide_in := `[{"name":"alice","description":"a very long description that exceeds the requested terminal width","score":42,"ok":true,"extra":null}]`
+	rt_w := invoke_str({"--to", "table", "--max-width", "35", "."}, wide_in); defer run_out_destroy(&rt_w)
+	testing.expectf(t, rt_w.code == 0, "table --max-width failed: %s", rt_w.stderr)
+	testing.expect(t, strings.contains(rt_w.stdout, "…"), rt_w.stdout)
+	lines := strings.split_lines(strings.trim_right(rt_w.stdout, "\n")); defer delete(lines)
+	for line in lines {
+		// Verify visual width is bounded (each ellipsis is 3 UTF-8 bytes for 1 col, so byte len <= 35 + 4).
+		testing.expectf(t, len(line) <= 45, "table line too wide (%d): %q", len(line), line)
+	}
+
+	rmd_w := invoke_str({"--to", "markdown", "--max-width", "40", "."}, wide_in); defer run_out_destroy(&rmd_w)
+	testing.expectf(t, rmd_w.code == 0, "markdown --max-width failed: %s", rmd_w.stderr)
+	testing.expect(t, strings.contains(rmd_w.stdout, "…"), rmd_w.stdout)
+
+	// 6. Colorized `--to table -C` styles headers/numbers/booleans/nulls without breaking column layout.
+	rt_c := invoke_str({"--to", "table", "-C", "."}, `[{"name":"alice","score":42,"ok":true,"extra":null}]`); defer run_out_destroy(&rt_c)
+	testing.expectf(t, rt_c.code == 0, "table -C failed: %s", rt_c.stderr)
+	testing.expect(t, strings.contains(rt_c.stdout, "\x1b[1;36mname\x1b[0m"), rt_c.stdout)
+	testing.expect(t, strings.contains(rt_c.stdout, "\x1b[36m42\x1b[0m"), rt_c.stdout)
+	testing.expect(t, strings.contains(rt_c.stdout, "\x1b[33mtrue\x1b[0m"), rt_c.stdout)
+	testing.expect(t, strings.contains(rt_c.stdout, "\x1b[2mnull\x1b[0m"), rt_c.stdout)
+}

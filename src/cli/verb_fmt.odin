@@ -332,7 +332,7 @@ format_single_doc_to :: proc(
 			}
 		}
 		if o.to_render != .None {
-			if werr := write_doc_render_to(dst_w, &doc, o.to_render, {sort_keys = o.sort_keys, compact = o.compact, no_header = o.dsv_out.no_header}, alloc); werr != nil {
+			if werr := write_doc_render_to(dst_w, &doc, o.to_render, cli_render_opts(o), alloc); werr != nil {
 				return {}, false, werr
 			}
 			return doc_fact_kinds(&doc), false, nil
@@ -479,7 +479,7 @@ fmt_commit_output :: proc(
 	in_enc := engine.Encoding.Auto,
 	in_had_bom := false,
 ) -> (code: int, open_err: bool, io_fatal: bool) {
-	if o.diff_preview && !write_unified_diff(osink, disp, orig, formatted, diff_binary, diff_alloc, o.budget.memory) {
+	if o.diff_preview && !write_unified_diff(osink, disp, orig, formatted, diff_binary, diff_alloc, o.budget.memory, color = o.color_mode == .Always) {
 		if osink.failed { return EXIT_USAGE, false, true }
 		fmt.wprintln(stderr_w, "stury: error: out of memory")
 		return EXIT_RUNTIME, false, false

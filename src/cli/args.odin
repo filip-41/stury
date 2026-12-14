@@ -256,6 +256,7 @@ Options :: struct {
 	no_file_refs:         bool,
 	null_missing_columns: bool,
 	config_affected:      bool,
+	stdout_is_tty:        bool,
 	stderr_is_tty:        bool,
 	serve_allow_files:    bool,
 	serve_socket:         string,
@@ -280,6 +281,7 @@ Options :: struct {
 	dups:              tape.Duplicates,
 	budget:            tape.Budget,
 	threads:           int,
+	max_width:         int,
 	max_errors:        int,
 	count:             int,
 	sample:            int,
@@ -320,6 +322,7 @@ Options :: struct {
 	yaml_schema:       tape.Yaml_Dialect,
 	yaml_schema_set:   bool,
 	redact_paths:      [dynamic]string,
+	diff_ignore_paths: [dynamic]string,
 	diff_arrays:       engine.Diff_Arrays,
 	diff_keys_raw:     [dynamic]string,
 	diff_keys:         [dynamic]engine.Diff_Key_Rule,
@@ -347,6 +350,7 @@ options_destroy :: proc(o: ^Options) {
 	delete(o.diff_keys)
 	delete(o.diff_keys_raw)
 	delete(o.redact_paths)
+	delete(o.diff_ignore_paths)
 	delete(o.files)
 	delete(o.globs)
 	delete(o.vars)

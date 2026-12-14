@@ -375,6 +375,7 @@ run_with_options :: proc(
 	defer if !fast_exit { walk_result_destroy(&wr) }
 	eff := opts^
 	eff.project_config = &cfg if cfg.loaded else nil
+	eff.stdout_is_tty = eff_stdout_is_tty
 	eff.stderr_is_tty = stderr_is_tty
 	zdict: ^engine.Zstd_Dict
 	if eff.zstd_dict_path != "" {

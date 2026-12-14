@@ -196,7 +196,7 @@ root_flag_group :: proc "contextless" (f: Comp_Flag) -> Root_Help_Group {
 	case "encoding-lossy", "non-finite", "unread-entities", "ragged", "lazy-quotes":
 		return .Tolerances
 	case "to", "output", "compact-output", "indent", "tab", "sort-keys", "ascii-output",
-	     "color-output", "monochrome-output", "raw-output", "join-output",
+	     "color-output", "monochrome-output", "max-width", "raw-output", "join-output",
 	     "raw-output0", "unbuffered",
 	     "compress", "compress-level", "root", "xml-mixed", "facts",
 	     "out-delimiter", "out-comment", "out-no-header", "crlf", "grow-header":
@@ -216,7 +216,7 @@ root_flag_group :: proc "contextless" (f: Comp_Flag) -> Root_Help_Group {
 		return .Checks_CI
 	case "in-place", "recursive", "yes", "check", "diff", "range", "reflow", "edit-anchors", "overwrite-formulas", "edit-docs",
 	     "patch", "merge-patch", "emit-patch", "emit-merge-patch", "json",
-	     "set", "position", "key", "shape", "compat", "ranges", "filter",
+	     "set", "position", "key", "ignore-path", "shape", "compat", "ranges", "filter",
 	     "count", "invalid", "comments", "package":
 		return .Modes
 	case "socket", "max-cache", "max-request-bytes", "idle-timeout",

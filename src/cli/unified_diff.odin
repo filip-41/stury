@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:bytes"
 import cdiff "core:diff"
 import "core:fmt"
+import "core:io"
 
 // Unified diff emitter (`stury fmt --diff`).
 
@@ -74,6 +75,69 @@ write_diff_line :: proc(osink: ^Out_Stream, tag: u8, ln: Diff_Line) -> bool {
 	return true
 }
 
+@(private = "file")
+Color_Diff_Stream :: struct {
+	osink: ^Out_Stream,
+	line:  [dynamic]u8,
+}
+
+@(private = "file")
+color_diff_emit_line :: proc(s: ^Color_Diff_Stream, line: []u8, has_nl: bool) -> bool {
+	code := ""
+	if len(line) >= 4 && (string(line[:4]) == "--- " || string(line[:4]) == "+++ ") {
+		code = "\x1b[1m"
+	} else if len(line) >= 3 && string(line[:3]) == "@@ " {
+		code = "\x1b[36m"
+	} else if len(line) >= 1 && line[0] == '-' {
+		code = "\x1b[31m"
+	} else if len(line) >= 1 && line[0] == '+' {
+		code = "\x1b[32m"
+	} else if len(line) >= 2 && line[0] == '\\' && line[1] == ' ' {
+		code = "\x1b[2m"
+	}
+	if len(code) > 0 && !out_stream_write(s.osink, transmute([]u8)code) { return false }
+	if len(line) > 0 && !out_stream_write(s.osink, line) { return false }
+	if len(code) > 0 && !out_stream_write(s.osink, transmute([]u8)string(ANSI_RESET)) { return false }
+	if has_nl {
+		nl := [1]u8{'\n'}
+		if !out_stream_write(s.osink, nl[:]) { return false }
+	}
+	return true
+}
+
+@(private = "file")
+color_diff_stream_proc :: proc(stream_data: rawptr, mode: io.Stream_Mode, p: []byte, offset: i64, whence: io.Seek_From) -> (n: i64, err: io.Error) {
+	_ = offset
+	_ = whence
+	if mode != .Write {
+		return 0, .Empty
+	}
+	s := (^Color_Diff_Stream)(stream_data)
+	rem := p
+	for len(rem) > 0 {
+		nl := bytes.index_byte(rem, '\n')
+		if nl < 0 {
+			if _, aerr := append(&s.line, ..rem); aerr != nil { return 0, .Short_Write }
+			break
+		}
+		if len(s.line) == 0 {
+			if !color_diff_emit_line(s, rem[:nl], true) {
+				return 0, s.osink.io_err if s.osink.io_err != .None else .Short_Write
+			}
+		} else {
+			if nl > 0 {
+				if _, aerr := append(&s.line, ..rem[:nl]); aerr != nil { return 0, .Short_Write }
+			}
+			if !color_diff_emit_line(s, s.line[:], true) {
+				return 0, s.osink.io_err if s.osink.io_err != .None else .Short_Write
+			}
+			clear(&s.line)
+		}
+		rem = rem[nl + 1:]
+	}
+	return i64(len(p)), .None
+}
+
 // Writes a standard POSIX unified diff (`--- <display>\n+++ <display>\n@@ ... @@`) between `orig` and `data`.
 // Honors `budget_bytes` (when > 0) by capping Myers trace memory and streaming directly to `osink` with zero extra line buffering.
 write_unified_diff :: proc(
@@ -83,6 +147,7 @@ write_unified_diff :: proc(
 	is_binary: bool,
 	alloc: runtime.Allocator,
 	budget_bytes: u64 = 0,
+	color := false,
 ) -> bool {
 	if bytes.equal(orig, data) {
 		return true
@@ -104,6 +169,16 @@ write_unified_diff :: proc(
 		d, derr := cdiff.diff_text(string(orig), string(data), alloc, alloc)
 		if derr == nil {
 			defer cdiff.text_diff_destroy(d, alloc)
+			if color {
+				cs := Color_Diff_Stream{osink = osink, line = make([dynamic]u8, 0, 128, alloc)}
+				defer delete(cs.line)
+				cw := io.Writer{procedure = color_diff_stream_proc, data = &cs}
+				werr := cdiff.write_unified(cw, d, display, display, context_len = UNIFIED_CONTEXT)
+				if werr == nil && len(cs.line) > 0 {
+					if !color_diff_emit_line(&cs, cs.line[:], false) { return false }
+				}
+				return werr == nil && !osink.failed
+			}
 			w := out_stream_writer(osink)
 			werr := cdiff.write_unified(w, d, display, display, context_len = UNIFIED_CONTEXT)
 			return werr == nil && !osink.failed
@@ -133,11 +208,24 @@ write_unified_diff :: proc(
 		return true
 	}
 
-	if !out_stream_write(osink, transmute([]u8)string("--- ")) ||
-		!out_stream_write(osink, transmute([]u8)display) ||
-		!out_stream_write(osink, transmute([]u8)string("\n+++ ")) ||
-		!out_stream_write(osink, transmute([]u8)display) ||
-		!out_stream_write(osink, transmute([]u8)string("\n")) {
+	target_osink := osink
+	color_s: Color_Diff_Stream
+	color_osink: Out_Stream
+	if color {
+		color_s = Color_Diff_Stream{osink = osink, line = make([dynamic]u8, 0, 128, alloc)}
+		out_stream_init(&color_osink, io.Writer{procedure = color_diff_stream_proc, data = &color_s}, false, false)
+		target_osink = &color_osink
+	}
+	defer if color {
+		if len(color_s.line) > 0 { _ = color_diff_emit_line(&color_s, color_s.line[:], false) }
+		delete(color_s.line)
+	}
+
+	if !out_stream_write(target_osink, transmute([]u8)string("--- ")) ||
+		!out_stream_write(target_osink, transmute([]u8)display) ||
+		!out_stream_write(target_osink, transmute([]u8)string("\n+++ ")) ||
+		!out_stream_write(target_osink, transmute([]u8)display) ||
+		!out_stream_write(target_osink, transmute([]u8)string("\n")) {
 		return false
 	}
 
@@ -148,19 +236,22 @@ write_unified_diff :: proc(
 	old_start := (prefix - pre_ctx) + 1 if old_cnt > 0 else (prefix - pre_ctx)
 	new_start := (prefix - pre_ctx) + 1 if new_cnt > 0 else (prefix - pre_ctx)
 
-	if !write_hunk_header(osink, old_start, old_cnt, new_start, new_cnt) { return false }
+	if !write_hunk_header(target_osink, old_start, old_cnt, new_start, new_cnt) { return false }
 	for k in (prefix - pre_ctx) ..< prefix {
-		if !write_diff_line(osink, ' ', a[k]) { return false }
+		if !write_diff_line(target_osink, ' ', a[k]) { return false }
 	}
 	for ln in a_mid {
-		if !write_diff_line(osink, '-', ln) { return false }
+		if !write_diff_line(target_osink, '-', ln) { return false }
 	}
 	for ln in b_mid {
-		if !write_diff_line(osink, '+', ln) { return false }
+		if !write_diff_line(target_osink, '+', ln) { return false }
 	}
 	suf_start := len(a) - suffix
 	for k in 0 ..< suf_ctx {
-		if !write_diff_line(osink, ' ', a[suf_start + k]) { return false }
+		if !write_diff_line(target_osink, ' ', a[suf_start + k]) { return false }
 	}
-	return true
+	if color {
+		if !out_stream_flush(&color_osink) { return false }
+	}
+	return !osink.failed
 }

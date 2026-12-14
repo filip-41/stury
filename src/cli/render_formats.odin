@@ -211,6 +211,8 @@ Render_Table_Writer :: struct {
 	sort_keys: bool,
 	compact:   bool,
 	no_header: bool,
+	max_width: int,
+	color:     bool,
 	tokens:    engine.Write_Token_Tape,
 	count:     u64,
 	failed:    bool,
@@ -220,7 +222,8 @@ Render_Table_Writer :: struct {
 }
 
 render_table_writer_start :: proc(rtw: ^Render_Table_Writer, kind: Output_Render, o: ^Options, sink_w: io.Writer, alloc: runtime.Allocator) -> bool {
-	rtw^ = {kind = kind, sort_keys = o.sort_keys, compact = o.compact, no_header = o.dsv_out.no_header, sink = sink_w, allocator = alloc}
+	ro := cli_render_opts(o)
+	rtw^ = {kind = kind, sort_keys = ro.sort_keys, compact = ro.compact, no_header = ro.no_header, max_width = ro.max_width, color = ro.color, sink = sink_w, allocator = alloc}
 	if kind != .Table && kind != .Markdown {
 		rtw.err = tape.Bad_Option{"to"}
 		return false
@@ -313,7 +316,7 @@ render_table_writer_end :: proc(rtw: ^Render_Table_Writer) -> (err: engine.Write
 	doc, derr := engine.token_tape_document(&rtw.tokens)
 	if derr != nil { return derr, "" }
 	root := tape.Node_Index(1) if rtw.count == 1 else tape.ROOT
-	werr := write_doc_render_to(rtw.sink, &doc, rtw.kind, {node = root, sort_keys = rtw.sort_keys, compact = rtw.compact, no_header = rtw.no_header}, rtw.allocator)
+	werr := write_doc_render_to(rtw.sink, &doc, rtw.kind, {node = root, sort_keys = rtw.sort_keys, compact = rtw.compact, no_header = rtw.no_header, max_width = rtw.max_width, color = rtw.color}, rtw.allocator)
 	if werr != nil {
 		if _, is_io := werr.(io.Error); !is_io {
 			return werr, write_error_string_ctx(werr, &doc, nil, rtw.allocator, root)

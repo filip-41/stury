@@ -674,7 +674,7 @@ edit_one_file :: proc(
 			if ok_da && ok_db {
 				if dr, derr := engine.diff_documents(&da.doc, &db.doc, {facts = true, max_depth = int(o.budget.depth)}, alloc); derr == nil {
 					defer engine.destroy_diff_result(&dr)
-					if !print_diff_changes(osink, &da.doc, &db.doc, dr.changes, false, disp if multi_files else "", alloc) {
+					if !print_diff_changes(osink, &da.doc, &db.doc, dr.changes, false, disp if multi_files else "", alloc, color = o.color_mode == .Always) {
 						return EXIT_USAGE, false, false, true
 					}
 				}
@@ -980,7 +980,7 @@ edit_one_file :: proc(
 			if !ok_hdr { return EXIT_USAGE, false, false, true }
 		}
 		if o.raw_input {
-			if !write_unified_diff(osink, disp, src, edited, false, alloc, o.budget.memory) {
+			if !write_unified_diff(osink, disp, src, edited, false, alloc, o.budget.memory, color = o.color_mode == .Always) {
 				return EXIT_USAGE, false, false, true
 			}
 		} else {
@@ -992,7 +992,7 @@ edit_one_file :: proc(
 			if ok_da && ok_db {
 				if dr, derr := engine.diff_documents(&da.doc, &db.doc, {facts = true, max_depth = int(o.budget.depth)}, alloc); derr == nil {
 					defer engine.destroy_diff_result(&dr)
-					if !print_diff_changes(osink, &da.doc, &db.doc, dr.changes, false, disp if multi_files else "", alloc) {
+					if !print_diff_changes(osink, &da.doc, &db.doc, dr.changes, false, disp if multi_files else "", alloc, color = o.color_mode == .Always) {
 						return EXIT_USAGE, false, false, true
 					}
 				}

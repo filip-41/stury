@@ -63,10 +63,10 @@ is_option :: proc "contextless" (a: string) -> bool {
 @(private = "file")
 opt_arity :: proc(flag: string, cmd := Command.Run, schema_verb := Schema_Verb.None) -> int {
 	switch flag {
-	case "--indent", "--max-depth", "--max-memory", "--max-steps", "--max-nodes", "--expansion-limit", "--threads",
+	case "--indent", "--max-depth", "--max-memory", "--max-steps", "--max-nodes", "--expansion-limit", "--threads", "--max-width",
 	     "--from", "--to", "--output", "-o", "--dups", "--quarantine", "--plan-out", "--plan-file", "--path-out", "-L", "--library-path",
 	     "-g", "--glob", "--files-from", "--config", "--baseline-root",
-	     "--schema", "--schema-ref", "--schema-draft", "--no-format", "--max-errors", "--report", "--baseline", "--update-baseline", "--package", "--redact",
+	     "--schema", "--schema-ref", "--schema-draft", "--no-format", "--max-errors", "--report", "--baseline", "--update-baseline", "--package", "--redact", "--ignore-path",
 	     "--filter", "--seed", "--count", "--sample", "--old-schema", "--new-schema", "--compat", "--key", "--with",
 	     "--delimiter", "--comment", "--out-delimiter", "--out-comment", "--xml-arrays", "--xml-mixed", "--yaml-schema", "--sheet", "--header-row",
 	     "--root", "--xpath-ns", "--xinclude-base", "--compress", "--compress-level", "--decompress", "--zstd-dict", "--encoding", "--edit-docs", "--range", "--table",
@@ -424,9 +424,10 @@ parse_args :: proc(args: []string, allocator := context.allocator) -> (o: Option
 		with_sources  = make([dynamic]With_Spec, allocator),
 		positional    = make([dynamic]Pos_Spec, allocator),
 		lib_dirs      = make([dynamic]string, allocator),
-		diff_keys_raw = make([dynamic]string, allocator),
-		diff_keys     = make([dynamic]engine.Diff_Key_Rule, allocator),
-		redact_paths  = make([dynamic]string, allocator),
+		diff_keys_raw     = make([dynamic]string, allocator),
+		diff_keys         = make([dynamic]engine.Diff_Key_Rule, allocator),
+		redact_paths      = make([dynamic]string, allocator),
+		diff_ignore_paths = make([dynamic]string, allocator),
 		xpath_ns      = make([dynamic]stury.Xpath_Ns_Binding, allocator),
 		allocator     = allocator,
 	}
@@ -830,6 +831,15 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 			return fmt.aprintf("invalid --redact pointer %q: malformed RFC 6901 ~ escape", val, allocator = a)
 		}
 		append(&o.redact_paths, val)
+	case "ignore-path":
+		switch check_rfc6901_ptr(val) {
+		case .Ok:
+		case .Missing_Slash:
+			return strings.clone("--ignore-path takes an RFC 6901 JSON Pointer starting with /", a)
+		case .Bad_Escape:
+			return fmt.aprintf("invalid --ignore-path pointer %q: malformed RFC 6901 ~ escape", val, allocator = a)
+		}
+		append(&o.diff_ignore_paths, val)
 	case "with":
 		ws, werr := parse_with_spec(val, a)
 		if werr != "" { return werr }
@@ -873,11 +883,12 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		if !ok { return invalid_choice_err("invalid --dups", val, "default, last, first, all, refuse", DUPS_CHOICES[:], a) }
 		o.dups = tape.Duplicates(idx)
 		o.cli_set += {.Dups}
-	case "threads", "max-errors", "count", "sample":
+	case "threads", "max-width", "max-errors", "count", "sample":
 		n, ok := strconv.parse_int(val, 10)
 		if !ok || n < 1 { return fmt.aprintf("%s takes a positive integer", flag, allocator = a) }
 		switch flag {
 		case "--threads":    o.threads = n; o.cli_set += {.Threads}
+		case "--max-width":  o.max_width = n
 		case "--max-errors": o.max_errors = n; o.cli_set += {.Max_Errors}
 		case "--count":      o.count = n
 		case "--sample":     o.sample = n

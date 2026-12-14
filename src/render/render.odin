@@ -3,6 +3,7 @@ package render
 import "base:intrinsics"
 import "base:runtime"
 import "core:io"
+import "core:unicode/utf8"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
@@ -13,6 +14,8 @@ Options :: struct {
 	sort_keys: bool,
 	compact:   bool,
 	no_header: bool, // plain-text tables only; ignored by Markdown
+	max_width: int,  // 0 = unbounded; >0 shrinks widest columns and truncates overflow cells with `…`
+	color:     bool, // ANSI styling on plain-text tables only; ignored by Markdown
 }
 
 // Writes `doc` as an aligned plain-text table into a buffer owned by the caller.
@@ -257,6 +260,151 @@ column_metrics_compute :: proc(
 	return nil
 }
 
+@(private = "file")
+ELLIPSIS_STR :: "\xE2\x80\xA6" // U+2026 HORIZONTAL ELLIPSIS (display width 1)
+@(private = "file")
+ANSI_RESET :: "\x1b[0m"
+@(private = "file")
+ANSI_HEADER :: "\x1b[1;36m"
+@(private = "file")
+ANSI_DIM :: "\x1b[2m"
+@(private = "file")
+ANSI_NUM :: "\x1b[36m"
+@(private = "file")
+ANSI_BOOL :: "\x1b[33m"
+
+// Shrinks the widest columns proportionally (water-filling) until the rendered table fits `max_width`.
+@(private = "file")
+fit_widths_to_max :: proc "contextless" (widths: []int, right: []bool, max_width: int, is_markdown: bool) {
+	cols := len(widths)
+	if max_width <= 0 || cols == 0 {
+		return
+	}
+	overhead := (cols * 3 + 1) if is_markdown else ((cols - 1) * 2)
+	sum := 0
+	for w in widths { sum += w }
+	if sum + overhead <= max_width {
+		return
+	}
+	avail := max(max_width - overhead, cols)
+	for sum > avail {
+		mx := 0
+		second_mx := 0
+		mx_cnt := 0
+		for w, c in widths {
+			floor_w := (4 if right[c] else 3) if is_markdown else (min(w, 3) if avail >= cols * 3 else 1)
+			if w <= floor_w { continue }
+			if w > mx {
+				second_mx = mx
+				mx = w
+				mx_cnt = 1
+			} else if w == mx {
+				mx_cnt += 1
+			} else if w > second_mx {
+				second_mx = w
+			}
+		}
+		if mx_cnt == 0 {
+			break
+		}
+		// Compute max floor among columns currently at `mx` so we never dip below any column's floor.
+		target := second_mx
+		for w, c in widths {
+			if w != mx { continue }
+			floor_w := (4 if right[c] else 3) if is_markdown else (min(w, 3) if avail >= cols * 3 else 1)
+			if floor_w > target { target = floor_w }
+		}
+		excess := sum - avail
+		step := mx - target
+		if step * mx_cnt <= excess {
+			for &w in widths {
+				if w == mx { w = target }
+			}
+			sum -= step * mx_cnt
+		} else {
+			q := excess / mx_cnt
+			rem := excess % mx_cnt
+			for &w in widths {
+				if w != mx { continue }
+				drop := q + (1 if rem > 0 else 0)
+				if rem > 0 { rem -= 1 }
+				w -= drop
+				sum -= drop
+			}
+		}
+	}
+}
+
+@(private = "file", require_results)
+truncate_cell_utf8 :: proc "contextless" (s: string, max_w: int) -> (prefix: string, add_ellipsis: bool, vis_w: int) {
+	if max_w <= 0 {
+		return "", false, 0
+	}
+	if max_w == 1 {
+		return "", true, 1
+	}
+	limit := max_w - 1
+	w := 0
+	i := 0
+	for i < len(s) {
+		b := s[i]
+		if b < 0x80 {
+			if w + 1 > limit { break }
+			w += 1
+			i += 1
+		} else {
+			r, sz := utf8.decode_rune_in_string(s[i:])
+			rw := 1 if r < 0xA0 else rune_display_width(r)
+			if w + rw > limit { break }
+			w += rw
+			i += sz
+		}
+	}
+	return s[:i], true, w + 1
+}
+
+@(private = "file", require_results)
+cell_ansi_prefix :: proc "contextless" (text: string, kind: Cell_Kind, is_header: bool) -> string {
+	if is_header { return ANSI_HEADER }
+	switch kind {
+	case .Numeric: return ANSI_NUM
+	case .Empty:   return ANSI_DIM if len(text) > 0 else ""
+	case .Text:    return ANSI_BOOL if (text == "true" || text == "false") else ""
+	}
+	return ""
+}
+
+@(private = "file")
+emit_cell_styled :: proc(
+	out: ^write.Out,
+	buf: []u8,
+	cell: Cell_Span,
+	col_w: int,
+	align_right, pad_trailing, has_prefix, color, is_header: bool,
+	$PREFIX: string,
+	$SUFFIX: u8,
+) -> bool {
+	if out.err != nil { return false }
+	raw := string(buf[cell.lo:][:cell.n])
+	text := raw
+	add_ell := false
+	vis_w := cell.width
+	if cell.width > col_w {
+		text, add_ell, vis_w = truncate_cell_utf8(raw, col_w)
+	}
+	pad := max(col_w - vis_w, 0)
+	if has_prefix { put_str(out, PREFIX) }
+	if align_right && pad > 0 { put_repeat_fill(out, FILL_SPACES, pad) }
+	ansi := cell_ansi_prefix(raw, cell.kind, is_header) if color else ""
+	if len(ansi) > 0 { put_str(out, ansi) }
+	if len(text) > 0 { put_str(out, text) }
+	if add_ell { put_str(out, ELLIPSIS_STR) }
+	if len(ansi) > 0 { put_str(out, ANSI_RESET) }
+	if !align_right && pad_trailing && pad > 0 { put_repeat_fill(out, FILL_SPACES, pad) }
+	when SUFFIX != 0 { write.put_byte(out, SUFFIX) }
+	return out.err == nil
+}
+
 @(private = "file", require_results)
 emit_plain_table :: proc(out: ^write.Out, grid: ^Render_Grid, opts: Options, allocator: runtime.Allocator) -> write.Error {
 	cols := len(grid.headers)
@@ -266,9 +414,14 @@ emit_plain_table :: proc(out: ^write.Out, grid: ^Render_Grid, opts: Options, all
 		return merr
 	}
 	defer column_metrics_drop(&metrics)
+	if opts.max_width > 0 {
+		fit_widths_to_max(metrics.widths, metrics.right, opts.max_width, false)
+	}
+	styled := opts.color || opts.max_width > 0
 	if !opts.no_header {
-		emit_plain_row(out, grid.text_buf[:], grid.headers[:], metrics.widths, metrics.right, true)
+		emit_plain_row(out, grid.text_buf[:], grid.headers[:], metrics.widths, metrics.right, true, opts.color, styled)
 		if !opts.compact {
+			if opts.color { put_str(out, ANSI_DIM) }
 			for c in 0 ..< cols {
 				if out.err != nil {
 					return out.err
@@ -278,6 +431,7 @@ emit_plain_table :: proc(out: ^write.Out, grid: ^Render_Grid, opts: Options, all
 				}
 				put_repeat_fill(out, FILL_DASHES, metrics.widths[c])
 			}
+			if opts.color { put_str(out, ANSI_RESET) }
 			write.put_byte(out, '\n')
 		}
 	}
@@ -285,7 +439,7 @@ emit_plain_table :: proc(out: ^write.Out, grid: ^Render_Grid, opts: Options, all
 		if out.err != nil {
 			return out.err
 		}
-		emit_plain_row(out, grid.text_buf[:], grid.cells[r * cols:][:cols], metrics.widths, metrics.right, false)
+		emit_plain_row(out, grid.text_buf[:], grid.cells[r * cols:][:cols], metrics.widths, metrics.right, false, opts.color, styled)
 	}
 	return out.err
 }
@@ -343,7 +497,7 @@ emit_cell_padded :: #force_inline proc(
 
 // Invariant: `len(widths) >= len(cells)`, `len(right) >= len(cells)`, and every `Cell_Span` in `cells` lies in `buf`.
 @(private = "file")
-emit_plain_row :: proc(out: ^write.Out, buf: []u8, cells: []Cell_Span, widths: []int, right: []bool, is_header: bool) #no_bounds_check {
+emit_plain_row :: proc(out: ^write.Out, buf: []u8, cells: []Cell_Span, widths: []int, right: []bool, is_header: bool, color := false, styled := false) #no_bounds_check {
 	if out.err != nil {
 		return
 	}
@@ -359,12 +513,22 @@ emit_plain_row :: proc(out: ^write.Out, buf: []u8, cells: []Cell_Span, widths: [
 		write.put_byte(out, '\n')
 		return
 	}
-	for c in 0 ..= last_visible {
-		cell := cells[c]
-		pad := max(widths[c] - cell.width, 0)
-		align_right := right[c] && (is_header || cell.kind == .Numeric)
-		if !emit_cell_padded(out, buf, cell, pad, align_right, c < last_visible, c > 0, COLUMN_GAP_STR, 0) {
-			return
+	if !styled {
+		for c in 0 ..= last_visible {
+			cell := cells[c]
+			pad := max(widths[c] - cell.width, 0)
+			align_right := right[c] && (is_header || cell.kind == .Numeric)
+			if !emit_cell_padded(out, buf, cell, pad, align_right, c < last_visible, c > 0, COLUMN_GAP_STR, 0) {
+				return
+			}
+		}
+	} else {
+		for c in 0 ..= last_visible {
+			cell := cells[c]
+			align_right := right[c] && (is_header || cell.kind == .Numeric)
+			if !emit_cell_styled(out, buf, cell, widths[c], align_right, c < last_visible, c > 0, color, is_header, COLUMN_GAP_STR, 0) {
+				return
+			}
 		}
 	}
 	write.put_byte(out, '\n')
@@ -379,8 +543,12 @@ emit_markdown_table :: proc(out: ^write.Out, grid: ^Render_Grid, opts: Options, 
 		return merr
 	}
 	defer column_metrics_drop(&metrics)
+	if opts.max_width > 0 && !opts.compact {
+		fit_widths_to_max(metrics.widths, metrics.right, opts.max_width, true)
+	}
+	may_trunc := opts.max_width > 0 && !opts.compact
 
-	emit_markdown_row(out, grid.text_buf[:], grid.headers[:], metrics.widths, metrics.right, opts.compact)
+	emit_markdown_row(out, grid.text_buf[:], grid.headers[:], metrics.widths, metrics.right, opts.compact, may_trunc)
 	if out.err != nil {
 		return out.err
 	}
@@ -408,20 +576,26 @@ emit_markdown_table :: proc(out: ^write.Out, grid: ^Render_Grid, opts: Options, 
 		if out.err != nil {
 			return out.err
 		}
-		emit_markdown_row(out, grid.text_buf[:], grid.cells[r * cols:][:cols], metrics.widths, metrics.right, opts.compact)
+		emit_markdown_row(out, grid.text_buf[:], grid.cells[r * cols:][:cols], metrics.widths, metrics.right, opts.compact, may_trunc)
 	}
 	return out.err
 }
 
 // Invariant: when `!compact`, `len(widths) >= len(cells)` and `len(right) >= len(cells)`; every `Cell_Span` lies in `buf`.
 @(private = "file")
-emit_markdown_row :: proc(out: ^write.Out, buf: []u8, cells: []Cell_Span, widths: []int, right: []bool, compact: bool) #no_bounds_check {
+emit_markdown_row :: proc(out: ^write.Out, buf: []u8, cells: []Cell_Span, widths: []int, right: []bool, compact: bool, may_trunc := false) #no_bounds_check {
 	if out.err != nil {
 		return
 	}
 	if compact {
 		for cell in cells {
 			if !emit_cell_padded(out, buf, cell, 0, false, false, true, "| ", ' ') {
+				return
+			}
+		}
+	} else if may_trunc {
+		for cell, c in cells {
+			if !emit_cell_styled(out, buf, cell, widths[c], right[c], true, true, false, false, "| ", ' ') {
 				return
 			}
 		}

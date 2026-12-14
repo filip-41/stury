@@ -276,7 +276,9 @@ repl_render_doc :: proc(
 		w := cap_writer(&cap_w)
 		werr: engine.Write_Error
 		if o.to_render != .None {
-			werr = write_doc_render_to(w, doc, o.to_render, {node = target_node, sort_keys = o.sort_keys, compact = o.compact, no_header = o.dsv_out.no_header}, balloc)
+			ropts := cli_render_opts(o, target_node)
+			ropts.color = cfg.color && o.to_render == .Table
+			werr = write_doc_render_to(w, doc, o.to_render, ropts, balloc)
 		} else {
 			wopts := cfg.write_opts
 			wopts.node = target_node

@@ -534,7 +534,7 @@ in_rune_ranges :: proc "contextless" (ranges: []Rune_Range, r: rune) -> bool #no
 }
 
 // Terminal display width of Unicode code point `r` (0, 1, or 2). Invariant: caller filters `r < 0xA0`.
-@(private = "file", require_results)
+@(private, require_results)
 rune_display_width :: proc "contextless" (r: rune) -> int {
 	if r < 0x0300 {
 		return 1

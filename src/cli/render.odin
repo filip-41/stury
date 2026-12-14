@@ -166,6 +166,22 @@ dyn_bytes_writer :: proc(out: ^[dynamic]u8) -> io.Writer {
 	return {procedure = stream_proc, data = out}
 }
 
+@(private)
+cli_render_opts :: proc(o: ^Options, node := tape.ROOT) -> engine.Render_Options {
+	mw := o.max_width
+	if mw <= 0 && o.stdout_is_tty && o.to_render == .Table {
+		mw = stdout_terminal_width()
+	}
+	return {
+		node      = node,
+		sort_keys = o.sort_keys,
+		compact   = o.compact,
+		no_header = o.dsv_out.no_header,
+		max_width = mw,
+		color     = o.color_mode == .Always && o.to_render == .Table,
+	}
+}
+
 write_doc_render_to :: proc(sink_w: io.Writer, doc: ^tape.Document, kind: Output_Render, opts: engine.Render_Options, alloc: runtime.Allocator) -> engine.Write_Error {
 	switch kind {
 	case .Table:    return engine.write_table_to(sink_w, doc, opts, alloc)

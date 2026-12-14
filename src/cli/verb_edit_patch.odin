@@ -480,7 +480,7 @@ run_edit_patch :: proc(
 					return report_stdout_error(stderr_w, osink.io_err)
 				}
 				if file_o.to_render != .None {
-					if !write_unified_diff(osink, disp, src, out_bytes, false, alloc, o.budget.memory) {
+					if !write_unified_diff(osink, disp, src, out_bytes, false, alloc, o.budget.memory, color = o.color_mode == .Always) {
 						if osink.failed { return report_stdout_error(stderr_w, osink.io_err) }
 						fmt.wprintln(stderr_w, "stury: error: out of memory")
 						return EXIT_RUNTIME
@@ -495,7 +495,7 @@ run_edit_patch :: proc(
 					if ok_da && ok_db {
 						if dr, derr := engine.diff_documents(&da.doc, &db.doc, {facts = fm_same_fmt, max_depth = int(o.budget.depth)}, alloc); derr == nil {
 							defer engine.destroy_diff_result(&dr)
-							if !print_diff_changes(osink, &da.doc, &db.doc, dr.changes, false, disp if multi_files else "", alloc) {
+							if !print_diff_changes(osink, &da.doc, &db.doc, dr.changes, false, disp if multi_files else "", alloc, color = o.color_mode == .Always) {
 								return report_stdout_error(stderr_w, osink.io_err)
 							}
 						}
@@ -712,7 +712,7 @@ run_edit_patch :: proc(
 				return report_stdout_error(stderr_w, osink.io_err)
 			}
 			if file_o.to_render != .None {
-				if !write_unified_diff(osink, disp, src, edited, e.binary, alloc, o.budget.memory) {
+				if !write_unified_diff(osink, disp, src, edited, e.binary, alloc, o.budget.memory, color = o.color_mode == .Always) {
 					if osink.failed { return report_stdout_error(stderr_w, osink.io_err) }
 					fmt.wprintln(stderr_w, "stury: error: out of memory")
 					return EXIT_RUNTIME
@@ -727,7 +727,7 @@ run_edit_patch :: proc(
 				if ok_da && ok_db {
 					if dr, derr := engine.diff_documents(&da.doc, &db.doc, {facts = same_fmt, max_depth = int(o.budget.depth)}, alloc); derr == nil {
 						defer engine.destroy_diff_result(&dr)
-						if !print_diff_changes(osink, &da.doc, &db.doc, dr.changes, false, disp if multi_files else "", alloc) {
+						if !print_diff_changes(osink, &da.doc, &db.doc, dr.changes, false, disp if multi_files else "", alloc, color = o.color_mode == .Always) {
 							return report_stdout_error(stderr_w, osink.io_err)
 						}
 					}
