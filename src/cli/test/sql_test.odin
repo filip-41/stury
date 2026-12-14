@@ -131,7 +131,6 @@ cli_sql_queries_formats_and_routes :: proc(t: ^testing.T) {
 			{"schema", "infer", "--sql", orders},
 			{"--sql", "--raw-input", `SELECT * FROM _`, orders},
 			{"--sql", "--stream", `SELECT * FROM _`, orders},
-			{"--sql", "--each", `SELECT * FROM _`, orders},
 		}
 		for args in bad_cmds {
 			r := invoke(args)

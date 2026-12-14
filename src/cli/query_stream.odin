@@ -267,7 +267,13 @@ stream_stdin_dsv :: proc(
 		wex := cw_extra(worker)
 		meta := engine.Record_Meta{file_index = 0, file_path = "<stdin>", record_index = u64(rec_no - 1), raw_bytes = row_buf[:]}
 		wex.file_name, wex.hook_ctx.file_path, wex.hook_ctx.line_number = "<stdin>", "<stdin>", start_line + 1
-		ee := stury.session_run_jq_value(worker, &worker.run, row_val, meta, emit, true)
+		ee: engine.Exec_Error
+		if sh.lang == .Sql {
+			ee = stury.session_eval_sql_value(worker, row_val, true, meta, emit)
+			query.release(&worker.h, row_val)
+		} else {
+			ee = stury.session_run_jq_value(worker, &worker.run, row_val, meta, emit, true)
+		}
 		if ee != .None {
 			sync.mutex_lock(&sh.merge_lock)
 			if sh.merge.err_msg != "" { delete(sh.merge.err_msg, sh.locked_alloc) }
@@ -462,8 +468,11 @@ stream_stdin_delim :: proc(
 	e, _ := engine.entry_of_spec(sp)
 	is_pipe := !stdin_is_regular(alloc)
 	if e.tabular {
-		if !is_pipe || o.skip_bad || needs_provenance(o) || o.dsv_in.comment != 0 { return false, false, EXIT_OK }
+		if sh.lang == .Jsonpath || !is_pipe || o.skip_bad || needs_provenance(o) || o.dsv_in.comment != 0 { return false, false, EXIT_OK }
 		return stream_stdin_dsv(o, cfg, plan, worker, osink, emit, pin, sp, e, stderr_w, alloc)
+	}
+	if sh.lang == .Sql {
+		worker.sql_framed = true
 	}
 	is_json_pipe := e.id == .Json && fr == .Single && is_pipe && !needs_provenance(o)
 	if !(e.id == .Json && (fr == .Lines || fr == .Seq || is_json_pipe)) { return false, false, EXIT_OK }
@@ -586,7 +595,7 @@ stream_stdin_delim :: proc(
 	nl_inc := i64(1 if fr == .Lines else 0)
 	last_had_err := false
 	cur_runner := runner
-	can_par_batch := fr == .Lines && !is_json_pipe && (cur_runner != nil || (parallel_allowed && lazy_pool != nil)) &&
+	can_par_batch := sh.lang == .Jq && fr == .Lines && !is_json_pipe && (cur_runner != nil || (parallel_allowed && lazy_pool != nil)) &&
 		!needs_provenance(o) && !o.skip_bad && !o.unbuffered &&
 		o.dups != .All && o.dups != .Refuse && o.dups != .First &&
 		!cfg.to_tabular && cfg.to_render == .None && !cfg.to_columnar && !cfg.one_doc && !cfg.to_non_json &&

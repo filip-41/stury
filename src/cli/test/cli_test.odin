@@ -2158,7 +2158,6 @@ cli_flag_wiring_and_rejections :: proc(t: ^testing.T) {
 		{"diff", "--old-schema", sch_f, "--new-schema", sch_f, "--facts"},
 		{"schema", "diff", "--emit-patch", sch_f, sch_f},
 		{"--jsonpath", "-n", "$"},
-		{"--jsonpath", "--each", "$", ja},
 		{"--jsonpath", "--arg", "k", "v", "$"},
 		{"--sql", "-L", dir, "SELECT 1"},
 		{"--sql", "--args", "SELECT 1"},

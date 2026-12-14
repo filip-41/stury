@@ -35,6 +35,7 @@ Jq_Run_Options :: struct {
 	cancel:          ^u32, // optional external cancellation flag; non-zero aborts uncatchably (`err = .Stopped, cancelled = true`)
 	budget_exceeded: ^i32,
 	vars:            []Session_Var,
+	pos:             []Session_Pos,
 	aux:             []engine.Aux_Source,
 	build_config:    string,
 	hooks:           Session_Hooks,
@@ -62,12 +63,13 @@ jq_run_result_destroy :: proc(res: ^Jq_Run_Result) {
 }
 
 Jsonpath_Eval_Options :: struct {
-	want_paths: bool,
-	read:       tape.Options,
-	budget:     tape.Budget,
-	framing:    engine.Framing,
-	cancel:     ^u32,
-	hooks:      Session_Hooks,
+	want_paths:      bool,
+	read:            tape.Options,
+	budget:          tape.Budget,
+	framing:         engine.Framing,
+	cancel:          ^u32,
+	budget_exceeded: ^i32,
+	hooks:           Session_Hooks,
 }
 
 Jsonpath_Eval_Result :: struct {
@@ -81,14 +83,16 @@ Jq_Emit_Proc :: #type proc(ctx: rawptr, json_bytes: []u8) -> bool
 Jsonpath_Emit_Proc :: #type proc(ctx: rawptr, json_bytes: []u8, norm_path: string) -> bool
 
 Sql_Eval_Options :: struct {
-	want_paths: bool,
-	read:       tape.Options,
-	budget:     tape.Budget,
-	framing:    engine.Framing,
-	aux:        []engine.Aux_Source,
-	cancel:     ^u32,
-	embed_host: ^query.Embed_Host,
-	hooks:      Session_Hooks,
+	want_paths:      bool,
+	read:            tape.Options,
+	budget:          tape.Budget,
+	framing:         engine.Framing,
+	vars:            []Session_Var,
+	aux:             []engine.Aux_Source,
+	cancel:          ^u32,
+	budget_exceeded: ^i32,
+	embed_host:      ^query.Embed_Host,
+	hooks:           Session_Hooks,
 }
 
 Sql_Eval_Result :: struct {
@@ -266,6 +270,7 @@ jq_run :: proc(
 		budget_exceeded = opts.budget_exceeded,
 		cancel          = opts.cancel,
 		vars            = opts.vars,
+		pos             = opts.pos,
 		build_config    = opts.build_config,
 		hooks           = opts.hooks,
 		want_paths      = opts.want_paths,
@@ -377,10 +382,11 @@ jsonpath_eval :: proc(
 	s: Query_Session
 	hooks := Session_Hooks{ctx = &jctx, value_emit = jp_api_value_emit} if opts.want_paths else opts.hooks
 	session_init_jsonpath(&s, prog, {
-		budget     = merged_budget,
-		want_paths = opts.want_paths,
-		cancel     = opts.cancel,
-		hooks      = hooks,
+		budget          = merged_budget,
+		budget_exceeded = opts.budget_exceeded,
+		want_paths      = opts.want_paths,
+		cancel          = opts.cancel,
+		hooks           = hooks,
 	}, allocator)
 	defer session_destroy(&s)
 
@@ -437,11 +443,13 @@ sql_eval :: proc(
 
 	s: Query_Session
 	session_init_sql(&s, prog, {
-		budget     = merged_budget,
-		cancel     = opts.cancel,
-		embed_host = opts.embed_host,
-		hooks      = opts.hooks,
-		want_paths = opts.want_paths,
+		budget          = merged_budget,
+		budget_exceeded = opts.budget_exceeded,
+		vars            = opts.vars,
+		cancel          = opts.cancel,
+		embed_host      = opts.embed_host,
+		hooks           = opts.hooks,
+		want_paths      = opts.want_paths,
 	}, allocator)
 	defer session_destroy(&s)
 

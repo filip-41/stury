@@ -495,22 +495,9 @@ shared_query_init_jq :: proc(o: ^Options, cfg: ^Render_Config, prog: ^jq.Program
 		shared_query_destroy_uninit(sh, alloc)
 		return nil, verr
 	}
-	sh.cli_pos = make([]stury.Session_Pos, len(o.positional), alloc)
-	for ps, i in o.positional {
-		pp := stury.Session_Pos{text = ps.raw, is_doc = ps.is_json}
-		if ps.is_json {
-			raw_b := transmute([]u8)ps.raw
-			doc, derr := engine.build(raw_b, engine.spec_of_id(.Json), {budget = o.budget}, alloc)
-			if derr != nil {
-				sh.cli_pos[i] = pp
-				shared_query_destroy_uninit(sh, alloc)
-				lbl := fmt.aprintf("invalid JSON for --jsonargs: %s", ps.raw, allocator = alloc)
-				defer delete(lbl, alloc)
-				return nil, format_arg_parse_err(lbl, raw_b, derr, alloc)
-			}
-			pp.doc, pp.has_doc = doc, true
-		}
-		sh.cli_pos[i] = pp
+	if perr := preload_shared_pos(sh, o, alloc); perr != "" {
+		shared_query_destroy_uninit(sh, alloc)
+		return nil, perr
 	}
 	stury.session_init_jq(&sh.session, prog, plan, {
 		budget            = o.budget,

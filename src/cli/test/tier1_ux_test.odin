@@ -282,3 +282,111 @@ tier1_color_diff_ignore_path_and_responsive_table :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(rt_c.stdout, "\x1b[33mtrue\x1b[0m"), rt_c.stdout)
 	testing.expect(t, strings.contains(rt_c.stdout, "\x1b[2mnull\x1b[0m"), rt_c.stdout)
 }
+
+@(test)
+tier1_sql_and_jsonpath_each :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	f1 := write_tmp_file(t, dir, "a.json", transmute([]u8)string(`[{"dept":"eng","n":10},{"dept":"eng","n":20}]`))
+	defer delete(f1)
+	f2 := write_tmp_file(t, dir, "b.json", transmute([]u8)string(`[{"dept":"ops","n":5},{"dept":"ops","n":7},{"dept":"ops","n":8}]`))
+	defer delete(f2)
+
+	// 1. --sql --each with row-streaming SELECT labels each file.
+	r_sel := invoke({"--sql", "--each", "-c", "SELECT dept, n FROM _ WHERE n >= 8", f1, f2}); defer run_out_destroy(&r_sel)
+	testing.expectf(t, r_sel.code == 0, "sql --each SELECT failed: %s", r_sel.stderr)
+	w_sel1 := strings.concatenate({f1, `:{"dept":"eng","n":10}`}); defer delete(w_sel1)
+	w_sel2 := strings.concatenate({f2, `:{"dept":"ops","n":8}`}); defer delete(w_sel2)
+	testing.expect(t, strings.contains(r_sel.stdout, w_sel1), r_sel.stdout)
+	testing.expect(t, strings.contains(r_sel.stdout, w_sel2), r_sel.stdout)
+
+	// 2. --sql --each with pipeline GROUP BY resets state per file.
+	r_grp := invoke({"--sql", "--each", "-c", "SELECT dept, COUNT(*) AS cnt, SUM(n) AS total FROM _ GROUP BY dept", f1, f2}); defer run_out_destroy(&r_grp)
+	testing.expectf(t, r_grp.code == 0, "sql --each GROUP BY failed: %s", r_grp.stderr)
+	w_grp1 := strings.concatenate({f1, `:{"dept":"eng","cnt":2,"total":30}`}); defer delete(w_grp1)
+	w_grp2 := strings.concatenate({f2, `:{"dept":"ops","cnt":3,"total":20}`}); defer delete(w_grp2)
+	testing.expect(t, strings.contains(r_grp.stdout, w_grp1), r_grp.stdout)
+	testing.expect(t, strings.contains(r_grp.stdout, w_grp2), r_grp.stdout)
+
+	// 3. --sql --each --no-filename omits labels.
+	r_nf := invoke({"--sql", "--each", "--no-filename", "-c", "SELECT COUNT(*) AS c FROM _", f1, f2}); defer run_out_destroy(&r_nf)
+	testing.expectf(t, r_nf.code == 0, "sql --each --no-filename failed: %s", r_nf.stderr)
+	testing.expect_value(t, r_nf.stdout, "{\"c\":2}\n{\"c\":3}\n")
+
+	// 4. --jsonpath --each labels each file cleanly.
+	r_jp := invoke({"--jsonpath", "--each", "-c", "$[0].dept", f1, f2}); defer run_out_destroy(&r_jp)
+	testing.expectf(t, r_jp.code == 0, "jsonpath --each failed: %s", r_jp.stderr)
+	w_jp1 := strings.concatenate({f1, `:"eng"`}); defer delete(w_jp1)
+	w_jp2 := strings.concatenate({f2, `:"ops"`}); defer delete(w_jp2)
+	testing.expect(t, strings.contains(r_jp.stdout, w_jp1), r_jp.stdout)
+	testing.expect(t, strings.contains(r_jp.stdout, w_jp2), r_jp.stdout)
+}
+
+@(test)
+tier1_repl_upgrades :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// 1. Extensionless YAML file content-probed + --with auxiliary source + :mode + :raw + :compact + :history + :save + multiline.
+	extless_yaml := write_tmp_file(t, dir, "data_noext", transmute([]u8)string("name: alice\nid: 1\n"))
+	defer delete(extless_yaml)
+	aux_json := write_tmp_file(t, dir, "roles.json", transmute([]u8)string(`{"1":"admin"}`))
+	defer delete(aux_json)
+	saved_path := strings.concatenate({dir, "/repl_saved.txt"}); defer delete(saved_path)
+
+	with_arg := strings.concatenate({"roles=", aux_json}); defer delete(with_arg)
+	cmds := strings.concatenate({
+		"{ \\\n  who: .name, \\\n  role: $roles[(.id | tostring)] \\\n}\n",
+		":mode jsonpath\n",
+		"$.name\n",
+		":mode jq\n",
+		":raw\n",
+		".name\n",
+		":save ", saved_path, "\n",
+		":history\n",
+		":quit\n",
+	})
+	defer delete(cmds)
+
+	sb_out := strings.builder_make(); defer strings.builder_destroy(&sb_out)
+	sb_err := strings.builder_make(); defer strings.builder_destroy(&sb_err)
+	code := cli.run_cli(
+		{"--repl", "--with", with_arg, extless_yaml},
+		nil,
+		strings.to_writer(&sb_out),
+		strings.to_writer(&sb_err),
+		repl_input_override = transmute([]u8)cmds,
+	)
+	out_s := strings.to_string(sb_out)
+	err_s := strings.to_string(sb_err)
+	testing.expectf(t, code == 0, "repl upgrades failed: %s", err_s)
+	testing.expect_value(t, out_s, "alice\n")
+	testing.expect(t, strings.contains(err_s, `"role": "admin"`), err_s)
+	testing.expect(t, strings.contains(err_s, "mode: jsonpath"), err_s)
+	testing.expect(t, strings.contains(err_s, "raw: on"), err_s)
+	testing.expect(t, strings.contains(err_s, "saved 6 bytes"), err_s)
+	testing.expect(t, strings.contains(err_s, "  1  "), err_s)
+
+	saved_bytes, serr := os.read_entire_file_from_path(saved_path, context.allocator)
+	testing.expectf(t, serr == nil, "read :save file failed: %v", serr)
+	defer delete(saved_bytes)
+	testing.expect_value(t, string(saved_bytes), "alice\n")
+
+	// 2. Multi-output `--to yaml` in REPL emits `---` document separators rather than a synthetic JSON array.
+	{
+		sb_out2 := strings.builder_make(); defer strings.builder_destroy(&sb_out2)
+		sb_err2 := strings.builder_make(); defer strings.builder_destroy(&sb_err2)
+		in_arr := `[{"a":1},{"a":2}]`
+		repl_in := ".[]\n:quit\n"
+		code2 := cli.run_cli(
+			{"--repl", "--to", "yaml"},
+			transmute([]u8)in_arr,
+			strings.to_writer(&sb_out2),
+			strings.to_writer(&sb_err2),
+			repl_input_override = transmute([]u8)repl_in,
+		)
+		testing.expectf(t, code2 == 0, "repl --to yaml failed: %s", strings.to_string(sb_err2))
+		testing.expect_value(t, strings.to_string(sb_out2), "a: 1\n---\na: 2\n")
+	}
+}

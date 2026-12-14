@@ -531,12 +531,12 @@ run_query_into :: proc(
 		}
 		return EXIT_USAGE if qw.write_failed else code
 	}
+	if o.each {
+		code := run_jq_each_files(o, cfg, plan_ptr, &jq_plan if (!o.jsonpath && !o.sql) else nil, sh, worker, osink, emit, &qw, &pin, paths, stdin_override, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed, parallel_min_bytes, stderr_w, alloc, &xml_sc_cache)
+		if osink.failed || !out_stream_flush(osink) { return report_out_stream_error(osink, stderr_w) }
+		return EXIT_USAGE if qw.write_failed else code
+	}
 	if !o.jsonpath && !o.sql {
-		if o.each {
-			code := run_jq_each_files(o, cfg, plan_ptr, &jq_plan, sh, worker, osink, emit, &qw, &pin, paths, stdin_override, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed, parallel_min_bytes, stderr_w, alloc, &xml_sc_cache)
-			if osink.failed || !out_stream_flush(osink) { return report_out_stream_error(osink, stderr_w) }
-			return EXIT_USAGE if qw.write_failed else code
-		}
 		if o.null_input {
 			has_in_files := len(o.files) > 0 || o.walked || (.Inputs in jq_plan.serial) || (.Position in jq_plan.serial)
 			hpaths := paths if (has_in_files && (len(o.files) > 0 || o.walked)) else (fb[:] if (.Inputs in jq_plan.serial) else nil)
@@ -654,6 +654,20 @@ run_query_into :: proc(
 			maybe_emit_sql_csv_infer_hint(o, sh, worker, any_tab, sql_static_num_cmp, &csv_hint_emitted, stderr_w)
 		}
 		return EXIT_USAGE if qw.write_failed else code
+	} else if len(paths) == 1 && paths[0] == "-" && stdin_override == nil && !o.xinclude && (o.jsonpath || (o.sql && sql_prog != nil && sql_prog.exec_mode != .Pipeline && !sh.has_aux && !o.slurp && !o.null_input)) {
+		if handled, bad_s, scode := stream_stdin_delim(o, cfg, plan_ptr, worker, osink, emit, &qw, &pin, stderr_w, alloc, nil, runner, base_runner, &lazy_pool, &has_lazy_pool, parallel_allowed); handled {
+			scode = flush_and_teardown(worker, osink, stderr_w, alloc, scode, scode == EXIT_OK && !(bad_s && o.skip_bad))
+			if qw.write_failed { return EXIT_USAGE }
+			if scode != EXIT_OK { return scode }
+			if bad_s && o.skip_bad { return EXIT_RUNTIME }
+			final_code := finalize_shared_status(o, sh, osink, stderr_w)
+			if o.sql && (final_code == EXIT_OK || (o.exit_status && final_code == EXIT_FALSY)) {
+				sp_in, _ := detect_file_spec(o, "-")
+				fe_in, fe_ok := engine.entry_of_spec(sp_in)
+				maybe_emit_sql_csv_infer_hint(o, sh, worker, fe_ok && fe_in.tabular, sql_static_num_cmp, &csv_hint_emitted, stderr_w)
+			}
+			return final_code
+		}
 	} else if o.sql && !has_cfg_rules && !(o.xml_arrays == .Schema && o.schema_file == "") && sql_prog.exec_mode != .Pipeline && len(paths) > 1 {
 		base_sp, base_fr := detect_file_spec(o, paths[0])
 		if watch_facts_for(o, cfg, base_sp, aux_set_source_facts(sh)) == {} {

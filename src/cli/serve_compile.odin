@@ -217,20 +217,44 @@ serve_compile_or_get_sql :: proc(
 	srv: ^Serve_State,
 	source: string,
 	req_alloc: runtime.Allocator,
+	null_missing_columns := false,
+	var_names: []string = nil,
+	aux_names: []string = nil,
 ) -> (
 	entry: ^Serve_Cache_Entry,
 	cached: bool,
 	err_code, err_msg: string,
 	err_line, err_col: u64,
 ) {
-	opts_key := "sql"
+	sb := strings.builder_make(0, 32, req_alloc)
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, "sql:nmc" if null_missing_columns else "sql")
+	if len(var_names) > 0 {
+		strings.write_string(&sb, "|v:")
+		for vn, i in var_names {
+			if i > 0 { strings.write_byte(&sb, ',') }
+			strings.write_string(&sb, vn)
+		}
+	}
+	if len(aux_names) > 0 {
+		strings.write_string(&sb, "|a:")
+		for an, i in aux_names {
+			if i > 0 { strings.write_byte(&sb, ',') }
+			strings.write_string(&sb, an)
+		}
+	}
+	opts_key := strings.to_string(sb)
 	kh := fnv1a_u64(.Sql, opts_key, source)
 	if hit, ok := serve_cache_get(&srv.cache, .Sql, opts_key, source, kh); ok {
 		return hit, true, "", "", 0, 0
 	}
 
 	ca := srv.cache.alloc
-	prog, serr := stury.sql_compile(source, {}, ca)
+	prog, serr := stury.sql_compile(source, {
+		permissive   = null_missing_columns,
+		visible_vars = var_names,
+		aux_names    = aux_names,
+	}, ca)
 	if serr.kind != .None || prog == nil {
 		defer stury.sql_destroy_compile_error(&serr)
 		if prog != nil { stury.sql_destroy(prog) }

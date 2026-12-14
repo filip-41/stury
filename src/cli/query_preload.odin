@@ -104,6 +104,27 @@ preload_shared_vars :: proc(sh: ^Shared_Query_State, o: ^Options, alloc: runtime
 }
 
 @(private)
+preload_shared_pos :: proc(sh: ^Shared_Query_State, o: ^Options, alloc: runtime.Allocator) -> string {
+	sh.cli_pos = make([]stury.Session_Pos, len(o.positional), alloc)
+	for ps, i in o.positional {
+		pp := stury.Session_Pos{text = ps.raw, is_doc = ps.is_json}
+		if ps.is_json {
+			raw_b := transmute([]u8)ps.raw
+			doc, derr := engine.build(raw_b, engine.spec_of_id(.Json), {budget = o.budget}, alloc)
+			if derr != nil {
+				sh.cli_pos[i] = pp
+				lbl := fmt.aprintf("invalid JSON for --jsonargs: %s", ps.raw, allocator = alloc)
+				defer delete(lbl, alloc)
+				return format_arg_parse_err(lbl, raw_b, derr, alloc)
+			}
+			pp.doc, pp.has_doc = doc, true
+		}
+		sh.cli_pos[i] = pp
+	}
+	return ""
+}
+
+@(private)
 load_shared_aux :: proc(
 	sh: ^Shared_Query_State,
 	o: ^Options,

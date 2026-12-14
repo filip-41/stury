@@ -126,6 +126,11 @@ run_jq_each_one_file :: proc(
 	sync.mutex_unlock(&sh.merge_lock)
 	worker.has_ok_rec = false
 	cfg.docs_emitted = 0
+	if sh.lang == .Sql && sh.sql_prog != nil && file_idx > 0 {
+		if !stury.session_reset_sql_run(worker) {
+			return EXIT_RUNTIME, false, false, false
+		}
+	}
 
 	fcode = EXIT_OK
 	if o.null_input {
@@ -229,6 +234,18 @@ run_jq_each_one_file :: proc(
 			return pcode, false, false, true
 		}
 		fcode = handle_shared_result(file_o, sh, res, disp, b, sp, stderr_w, alloc)
+		if sh.lang == .Sql && sh.sql_prog != nil && sh.sql_prog.exec_mode == .Pipeline && (res.err == .None || res.err == .Stopped) && !osink.failed {
+			if cfg.to_tabular && !ensure_tab_writer(file_o, cfg, worker, osink, alloc) {
+				fcode = EXIT_RUNTIME
+			} else {
+				if _, fee := stury.session_finish_sql_pipeline(worker, emit, disp); fee != .None && fee != .Stopped {
+					_ = out_stream_flush(osink)
+					fcode = handle_shared_result(file_o, sh, {err = fee}, disp, b, sp, stderr_w, alloc)
+				} else {
+					fcode = finalize_shared_status(file_o, sh, osink, stderr_w)
+				}
+			}
+		}
 		input_view_release(&v)
 		if res.err == .Halted {
 			_ = finish_query_writers(worker, osink, stderr_w, alloc, flush_render = (fcode == EXIT_OK))

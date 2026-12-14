@@ -259,3 +259,28 @@ session_finish_sql_pipeline :: proc(w: ^Query_Worker, emit: engine.Emitter, file
 	session_merge_outcome(s, w, order_key_of(end_meta), ret, true)
 	return emitted, ret
 }
+
+// Re-initializes a SQL worker's run state so the same worker can evaluate an independent file (`--each`).
+session_reset_sql_run :: proc(w: ^Query_Worker) -> bool {
+	if w == nil || w.session == nil || w.session.sql_prog == nil {
+		return true
+	}
+	s := w.session
+	sql.run_destroy(&w.sql_run)
+	iend := sql.run_init(&w.sql_run, s.sql_prog, &w.h, w.sql_aux, {
+		budget       = s.budget,
+		params       = w.sql_params,
+		shared_joins = s.sql_shared_joins,
+		cancel       = s.cancel,
+		embed_host   = &w.embed_host,
+		keep_origins = s.want_paths,
+	})
+	if iend != .Done {
+		sql.run_destroy(&w.sql_run)
+		return false
+	}
+	w.sql_run.parallel_limit_mode = false
+	w.sql_run.parallel_limit_cap = 0
+	w.sql_run.parallel_worker_emitted = 0
+	return true
+}
