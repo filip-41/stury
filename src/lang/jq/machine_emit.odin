@@ -259,7 +259,7 @@ step_emit :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 			query.release(h, vp)
 		}
 		r.v = query.ABSENT
-	case .Label, .Out, .Comma, .Iter, .Range, .Cut, .Gen, .Css, .Embed, .Args, .Origin:
+	case .Label, .Out, .Comma, .Iter, .Range, .Cut, .Gen, .Css, .Embed, .Args, .Origin, .Join_Emit:
 		// These frames give their outputs straight to `k`: none is a `k` itself.
 		r.k = f.k
 	case .Limit:

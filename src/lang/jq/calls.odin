@@ -53,6 +53,10 @@ eval_call :: proc(m: ^Machine, r: ^Regs) {
 				if eval_paths_fast(m, r, n) {
 					return
 				}
+			} else if len(n.args) == 3 && (fn.name == "hash_join" || fn.name == "left_join" || fn.name == "semi_join" || fn.name == "anti_join") {
+				if eval_join_fast(m, r, fn, n) {
+					return
+				}
 			}
 		}
 		base := env_up(r.env, n.ref.hops)

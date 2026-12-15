@@ -7,13 +7,17 @@ import "stury:lib/query"
 @(private)
 Prepared_Join :: struct {
 	has_index:     bool,
+	swapped_left:  bool, // true when `index` is built on `left_slice` (ji == 0) instead of `rows`
 	shared_index:  ^query.Hash_Index, // borrowed frozen shared index (nil if local `index` used)
 	index:         query.Hash_Index,
 	rows:          [dynamic]query.Value, // worker-local right rows (for shared index ordinals, RIGHT/FULL tracking, or non-equi fallback)
 	right_matched: []bool,               // matched bitset for RIGHT / FULL OUTER joins
+	left_matched:  []bool,               // matched bitset for swapped LEFT join
+	left_pre_ok:   []bool,               // pre_where pass bitset when `swapped_left && s.pre_where != nil`
 	is_correlated: bool,                 // true for UNNEST / LATERAL subquery / LATERAL embed (evaluated per left tuple)
 }
 
+// Do NOT pre-filter UNNEST elements: dropping elements before emission shifts WITH ORDINALITY or misaligns zipped columns.
 @(private)
 eval_unnest_rows :: proc(ec: ^Eval_Ctx, tbl: Table_Ref, out: ^[dynamic]query.Value) -> Run_End {
 	h := ec.h
@@ -137,6 +141,8 @@ prepare_stmt_joins :: proc(
 	ctes: []Cte_Table,
 	shared: ^Shared_Join_Cache,
 	out_joins: ^[]Prepared_Join,
+	left_slice: []query.Value = nil,
+	allow_left_swap := false,
 ) -> Run_End {
 	h := run.h
 	alloc := query.heap_allocator(h)
@@ -206,24 +212,73 @@ prepare_stmt_joins :: proc(
 		}
 
 		// Build worker-local `query.Hash_Index` with 0-based row ordinals.
+		// Swap build side onto materialized `left_slice` when strictly smaller and profitable.
+		swap_left := ji == 0 && allow_left_swap && shared == nil &&
+			(j.kind == .Inner || j.kind == .Left || j.kind == .Right) &&
+			u64(len(left_slice)) * 2 < u64(len(rows)) && len(rows) > 64 &&
+			u64(len(left_slice)) <= u64(max(u32)) && u64(len(rows)) <= u64(max(u32))
+		left_matched: []bool
+		left_pre_ok: []bool
+		if swap_left {
+			if j.kind == .Left && len(left_slice) > 0 {
+				lm, lerr := make([]bool, len(left_slice), alloc)
+				if lerr != nil {
+					for r in rows { query.release(h, r) }
+					delete(rows)
+					delete(matched_bits, alloc)
+					run.err_msg = "memory budget exceeded"
+					return .Exceeded
+				}
+				left_matched = lm
+			}
+			if s.pre_where != nil && len(left_slice) > 0 {
+				lp, lperr := make([]bool, len(left_slice), alloc)
+				if lperr != nil {
+					for r in rows { query.release(h, r) }
+					delete(rows)
+					delete(matched_bits, alloc)
+					delete(left_matched, alloc)
+					run.err_msg = "memory budget exceeded"
+					return .Exceeded
+				}
+				left_pre_ok = lp
+			}
+		}
+
+		build_rows := left_slice if swap_left else rows[:]
+		key_slot := 0 if swap_left else right_idx
+		use_right := !swap_left
 		query.hash_index_init(&pjoins[ji].index, h)
 		pjoins[ji].has_index = true
+		pjoins[ji].swapped_left = swap_left
 		pjoins[ji].rows = rows
 		pjoins[ji].right_matched = matched_bits
+		pjoins[ji].left_matched = left_matched
+		pjoins[ji].left_pre_ok = left_pre_ok
 		run.ec.rows = tmp_tuple
 		run.ec.agg_vals = nil
 		run.ec.select_vals = nil
-		for r, ri in pjoins[ji].rows {
+		for row, idx in build_rows {
 			if !tick_step(&run.ec) {
 				return run.ec.end
 			}
-			tmp_tuple[right_idx] = r
-			k, kvalid, kok := eval_join_key(&run.ec, j.equi_keys, use_right = true)
+			tmp_tuple[key_slot] = row
+			if swap_left && s.pre_where != nil {
+				tb, pok := eval_predicate(&run.ec, s.pre_where)
+				if !pok {
+					return run.ec.end
+				}
+				if tb != .True {
+					continue
+				}
+				left_pre_ok[idx] = true
+			}
+			k, kvalid, kok := eval_join_key(&run.ec, j.equi_keys, use_right = use_right)
 			if !kok {
 				return run.ec.end
 			}
 			if kvalid {
-				ist := query.hash_index_add_ordinal(&pjoins[ji].index, k, query.ABSENT, u32(ri))
+				ist := query.hash_index_add_ordinal(&pjoins[ji].index, k, query.ABSENT, u32(idx))
 				query.release(h, k)
 				if ist != .Ok {
 					return map_heap_end(h)
@@ -236,6 +291,98 @@ prepare_stmt_joins :: proc(
 	}
 	out_joins^ = pjoins
 	ok = true
+	return .Done
+}
+
+@(private)
+exec_swapped_join_stmt :: proc(
+	sub: ^Run,
+	s: ^Select_Stmt,
+	ctes: []Cte_Table,
+	pjoins: []Prepared_Join,
+	left_slice: []query.Value,
+	need_buf: bool,
+	emit: Emit_Proc,
+	data: rawptr,
+) -> Run_End {
+	h := sub.h
+	j := &s.joins[0]
+	pj := &pjoins[0]
+	if len(left_slice) == 0 && j.kind != .Right {
+		return .Done
+	}
+	tuple := sub.row_scratch[:s.table_count]
+
+	if len(pj.index.groups) > 0 {
+		for rrow, ri in pj.rows {
+			if !tick_step(&sub.ec) {
+				return sub.ec.end
+			}
+			tuple[0] = query.NULL
+			tuple[1] = rrow
+			sub.ec.rows = tuple[:2]
+			sub.ec.agg_vals = nil
+			sub.ec.select_vals = nil
+			rkey, valid, ok := eval_join_key(&sub.ec, j.equi_keys, use_right = true)
+			if !ok {
+				return sub.ec.end
+			}
+			if !valid {
+				continue
+			}
+			cand_ords, mst := query.hash_index_lookup_indices(&pj.index, h, rkey)
+			query.release(h, rkey)
+			if mst != .Ok {
+				return map_heap_end(h)
+			}
+			for ci in 0 ..< len(cand_ords) {
+				if !tick_step(&sub.ec) {
+					return sub.ec.end
+				}
+				li := int(cand_ords[ci])
+				tuple[0] = left_slice[li]
+				tuple[1] = rrow
+				if j.residual != nil {
+					sub.ec.rows = tuple[:2]
+					tb, rok := eval_predicate(&sub.ec, j.residual)
+					if !rok {
+						return sub.ec.end
+					}
+					if tb != .True {
+						continue
+					}
+				}
+				if len(pj.left_matched) > li {
+					pj.left_matched[li] = true
+				}
+				if len(pj.right_matched) > ri {
+					pj.right_matched[ri] = true
+				}
+				if end := expand_joins(sub, s, ctes, pjoins, 1, tuple, need_buf, emit, data); end != .Done {
+					return end
+				}
+			}
+		}
+	}
+
+	if j.kind == .Left {
+		for lrow, li in left_slice {
+			if !tick_step(&sub.ec) {
+				return sub.ec.end
+			}
+			if s.pre_where != nil && (li >= len(pj.left_pre_ok) || !pj.left_pre_ok[li]) {
+				continue
+			}
+			if li < len(pj.left_matched) && pj.left_matched[li] {
+				continue
+			}
+			tuple[0] = lrow
+			tuple[1] = query.NULL
+			if end := expand_joins(sub, s, ctes, pjoins, 1, tuple, need_buf, emit, data); end != .Done {
+				return end
+			}
+		}
+	}
 	return .Done
 }
 
@@ -254,6 +401,8 @@ destroy_prepared_joins :: proc(h: ^query.Heap, pjoins: []Prepared_Join) {
 		}
 		delete(pj.rows)
 		delete(pj.right_matched, alloc)
+		delete(pj.left_matched, alloc)
+		delete(pj.left_pre_ok, alloc)
 	}
 	delete(pjoins, alloc)
 }

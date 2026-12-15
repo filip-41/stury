@@ -19,24 +19,29 @@ Join_Combine :: enum u8 {
 	Merge_Left,  // `right + left` (left preserves overlapping keys; `left` if unmatched `.Left`)
 }
 
+@(private = "file")
+join_combine_pair :: #force_inline proc(h: ^Heap, left, right: Value, has_right: bool) -> (res: Value, status: Status) {
+	arr := make_array(h, 2) or_return
+	defer if status != .Ok {
+		release(h, arr)
+	}
+	append_owned(h, &arr, retain(left)) or_return
+	append_owned(h, &arr, retain(right) if has_right else NULL) or_return
+	return arr, .Ok
+}
+
 // Combines a matched `(left, right)` pair (or `(left, NULL)` when `!has_right` under left outer join)
 // according to `combine`.
 @(require_results)
-join_combine_rows :: proc(h: ^Heap, left, right: Value, has_right: bool, combine: Join_Combine) -> (res: Value, status: Status) {
+join_combine_rows :: #force_inline proc(h: ^Heap, left, right: Value, has_right: bool, combine: Join_Combine) -> (res: Value, status: Status) {
 	if combine == .Pair {
-		arr := make_array(h, 2) or_return
-		defer if status != .Ok {
-			release(h, arr)
-		}
-		append_owned(h, &arr, retain(left)) or_return
-		append_owned(h, &arr, retain(right) if has_right else NULL) or_return
-		return arr, .Ok
+		return join_combine_pair(h, left, right, has_right)
 	}
 	if !has_right {
 		return retain(left), .Ok
 	}
 	if type_of(left) != .Object || type_of(right) != .Object {
-		return join_combine_rows(h, left, right, true, .Pair)
+		return join_combine_pair(h, left, right, true)
 	}
 	if combine == .Merge_Right {
 		return object_merge(h, left, right, deep = false)

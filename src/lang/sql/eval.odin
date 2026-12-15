@@ -134,6 +134,9 @@ Run :: struct {
 	row_scratch:             []query.Value,
 	select_scratch:          []query.Value,
 	agg_scratch:             []query.Value,
+	subquery_cache:          ^Subquery_Cache,
+	rec_cte_depth:           int,
+	top_cte_n:               int,
 	finished:                bool,
 	err_msg:                 string, // static error literal only; dynamic errors live in `ec.err_msg`
 }
@@ -488,6 +491,10 @@ run_reset_groups :: proc(run: ^Run) {
 	run.ec.join_expanded = 0
 	run.err_msg = ""
 	eval_ctx_destroy_err(&run.ec)
+	destroy_subquery_cache(h, run.subquery_cache)
+	run.subquery_cache = nil
+	run.rec_cte_depth = 0
+	run.top_cte_n = 0
 }
 
 // True when `prog` uses a non-deferred stateful streaming pipeline whose single framed record
@@ -638,6 +645,8 @@ run_destroy :: proc(run: ^Run) {
 	h := run.h
 	alloc := query.heap_allocator(h)
 	eval_ctx_destroy_err(&run.ec)
+	destroy_subquery_cache(h, run.subquery_cache)
+	run.subquery_cache = nil
 	destroy_prepared_joins(h, run.joins)
 	group_table_destroy(&run.groups)
 	value_set_destroy(&run.distinct_set)

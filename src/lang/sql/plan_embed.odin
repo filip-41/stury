@@ -285,12 +285,14 @@ flush_table_embed_demand :: proc(
 }
 
 // Builds a demand-narrowed plan for `sql.embed_provider().compose_plan`.
+// Because `Embed_Provider.run` evaluates all `SELECT` items without receiving `out_need`
+// (and SQL raises `unknown column` on missing fields under `!permissive`), only `out_need.facts`
+// is composed here to keep plan demands and runtime `build_select_row` accesses in sync.
 @(private)
 compose_sql_plan :: proc(prog: ^Program, out_need: query.Source_Demand, allocator: runtime.Allocator) -> (plan: query.Plan, ok: bool) {
 	if prog == nil || prog.stmt == nil {
 		return {}, false
 	}
-	_ = out_need
 	scratch_arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&scratch_arena, allocator, allocator, block_size = 4096, out_band_size = 1024)
 	defer mem.dynamic_arena_destroy(&scratch_arena)
@@ -302,10 +304,12 @@ compose_sql_plan :: proc(prog: ^Program, out_need: query.Source_Demand, allocato
 		query.destroy_plan(&plan)
 	}
 
+	facts := prog.plan.main.facts || prog.doc_plan.main.facts || out_need.facts
 	if prog.plan.main.mode == .Whole || prog.doc_plan.main.mode == .Whole {
-		plan.main = query.whole_demand(prog.plan.main.facts || prog.doc_plan.main.facts, .Identity)
+		reason := prog.plan.main.reason if (prog.plan.main.mode == .Whole && prog.plan.main.reason != .None) else (prog.doc_plan.main.reason if (prog.doc_plan.main.mode == .Whole && prog.doc_plan.main.reason != .None) else .Identity)
+		plan.main = query.whole_demand(facts, reason)
 	} else if prog.plan.main.mode == .None && prog.doc_plan.main.mode == .None {
-		plan.main = {mode = .None, allocator = allocator}
+		plan.main = {mode = .None, facts = facts, allocator = allocator}
 	} else {
 		n_raw := len(prog.plan.main.paths) + len(prog.doc_plan.main.paths)
 		union_paths, uerr := make([dynamic]query.Demand_Path, 0, n_raw, scratch)
@@ -326,7 +330,7 @@ compose_sql_plan :: proc(prog: ^Program, out_need: query.Source_Demand, allocato
 				}
 			}
 		}
-		plan.main = query.finalize_source_demand(union_paths[:], prog.plan.main.facts || prog.doc_plan.main.facts, allocator)
+		plan.main = query.finalize_source_demand(union_paths[:], facts, allocator)
 		if len(union_paths) > 0 && plan.main.mode == .None {
 			return {}, false
 		}

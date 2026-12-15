@@ -1,6 +1,7 @@
 package sql
 
 import "core:math"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 
@@ -700,7 +701,7 @@ topk_merge_into :: proc(dst, src: ^Run) -> Run_End {
 	s := dst.prog.stmt
 	order_by := s.order_by
 
-	// Sort indices of `src.out_rows` by ascending `orig_idx` (insertion sort over <= MAX_TOPK_HEAP rows).
+	// Sort indices of `src.out_rows` by ascending `orig_idx` (`O(K log K)` over <= MAX_TOPK_HEAP rows).
 	idx_stack: [64]int = ---
 	idx_heap: []int
 	idxs: []int
@@ -719,16 +720,10 @@ topk_merge_into :: proc(dst, src: ^Run) -> Run_End {
 	for i in 0 ..< n {
 		idxs[i] = i
 	}
-	for i in 1 ..< n {
-		key := idxs[i]
-		ko := src.out_rows[key].orig_idx
-		j := i - 1
-		for j >= 0 && src.out_rows[idxs[j]].orig_idx > ko {
-			idxs[j + 1] = idxs[j]
-			j -= 1
-		}
-		idxs[j + 1] = key
-	}
+	base_sort.by_with_data(idxs, proc(a, b: int, user: rawptr) -> bool {
+		rows := ([^]Output_Row)(user)
+		return rows[a].orig_idx < rows[b].orig_idx
+	}, raw_data(src.out_rows))
 
 	for si in idxs {
 		srow := &src.out_rows[si]

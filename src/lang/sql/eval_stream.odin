@@ -93,43 +93,35 @@ run_doc :: proc(run: ^Run, root: query.Value, is_framed_row: bool, emit: Emit_Pr
 			target = next
 		}
 		defer query.release(h, target)
-		Stream_Embed_Ctx :: struct {
-			run:      ^Run,
-			emit:     Emit_Proc,
-			data:     rawptr,
-			wrap_col: string,
-			end:      Run_End,
+		ectx := Embed_Row_Emit_Ctx{
+			run      = run,
+			filter   = s.embed_where,
+			wrap_col = s.from.col_aliases[0] if len(s.from.col_aliases) == 1 else "",
+			emit     = emit,
+			data     = data,
+			end      = .Done,
 		}
-		wrap_col := s.from.col_aliases[0] if len(s.from.col_aliases) == 1 else ""
-		sctx := Stream_Embed_Ctx{run = run, emit = emit, data = data, wrap_col = wrap_col, end = .Done}
-		scb :: proc(d: rawptr, v: query.Value) -> bool {
-			c := (^Stream_Embed_Ctx)(d)
-			row := v
-			if c.wrap_col != "" {
-				obj, ost := query.make_object(c.run.h, 1)
-				if ost != .Ok {
-					query.release(c.run.h, v)
-					c.end = map_heap_end(c.run.h)
-					return false
-				}
-				if query.object_put(c.run.h, &obj, query.text_borrowed(c.wrap_col), v) != .Ok {
-					query.release(c.run.h, obj)
-					c.end = map_heap_end(c.run.h)
-					return false
-				}
-				row = obj
-			}
-			end := run_row(c.run, row, c.emit, c.data)
-			query.release(c.run.h, row)
+		stream_embed_raw_cb :: proc(d: rawptr, v: query.Value) -> bool {
+			c := (^Embed_Row_Emit_Ctx)(d)
+			end := run_row(c.run, v, c.emit, c.data)
+			query.release(c.run.h, v)
 			if end != .Done {
 				c.end = end
 				return false
 			}
 			return true
 		}
-		eend := run_embed_program(&run.ec, s.from.embed_idx, target, max_outputs = 0, emit = scb, emit_data = &sctx)
-		if sctx.end != .Done {
-			return sctx.end
+		cb := stream_embed_raw_cb if (s.embed_where == nil && len(s.from.col_aliases) != 1) else embed_row_emit_cb
+		eend := run_embed_program(&run.ec, s.from.embed_idx, target, max_outputs = 0, emit = cb, emit_data = &ectx)
+		if h.tainted || ectx.tainted {
+			return .Tainted
+		}
+		if ectx.oom {
+			run.err_msg = "memory budget exceeded"
+			return .Exceeded
+		}
+		if ectx.end != .Done {
+			return ectx.end
 		}
 		if eend != .Done && eend != .Stopped {
 			return eend

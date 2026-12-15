@@ -775,7 +775,6 @@ build_plans :: proc(prog: ^Program) -> runtime.Allocator_Error {
 	}
 	apply_root_aux_record_caps(&ds, prog.stmt)
 
-	// 1. Record-level plan (`prog.plan`): for framed records (NDJSON, CSV, TSV) and single-object documents.
 	// Framed records that expand into multiple tuples inside a stateful streaming pipeline cannot safely
 	// roll back tuple #0 if tuple #1 taints on a partial document; request whole framed records for those.
 	if is_stateful_multi_row_pipeline(prog) {
@@ -784,6 +783,8 @@ build_plans :: proc(prog: ^Program) -> runtime.Allocator_Error {
 			ds.main.reason = .Whole_Op
 		}
 	}
+
+	// 1. Record-level plan (`prog.plan`): for framed records (NDJSON, CSV, TSV) and single-object documents.
 	if ds.main.facts || ds.main_doc.facts {
 		prog.uses_facts = true
 	}

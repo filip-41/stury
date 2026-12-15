@@ -595,16 +595,28 @@ extract_equi_keys :: proc(a: ^Analyzer, j: ^Join_Clause, right_idx: int) {
 	} else if len(resids) > 1 {
 		cur := resids[0]
 		for r in resids[1:] {
-			comb, err := new(Expr, a.prog.allocator)
-			if err != nil {
+			if !append_and_term(&cur, r, a.prog.allocator) {
 				a_fail(a, .Memory, r.offset, "out of memory")
 				return
 			}
-			comb^ = {kind = .Binary, offset = r.offset, binary_op = .And, a = cur, b = r, table_idx = -1, alias_ref = -1, agg_idx = -1, win_idx = -1, embed_idx = -1}
-			cur = comb
 		}
 		j.residual = cur
 	}
+}
+
+@(private = "file")
+append_and_term :: proc(cur: ^^Expr, term: ^Expr, alloc: runtime.Allocator) -> bool {
+	if cur^ == nil {
+		cur^ = term
+		return true
+	}
+	comb, err := new(Expr, alloc)
+	if err != nil {
+		return false
+	}
+	comb^ = {kind = .Binary, offset = term.offset, binary_op = .And, a = cur^, b = term, table_idx = -1, alias_ref = -1, agg_idx = -1, win_idx = -1, embed_idx = -1}
+	cur^ = comb
+	return true
 }
 
 @(private = "file")
@@ -617,13 +629,22 @@ expr_only_table0 :: proc(e: ^Expr, max_depth: int) -> bool {
 	}, nil, max_depth, on_depth = true)
 }
 
-// Partitions `stmt.where_expr` into pure table-0 conjuncts (`pre_where`, evaluated before
-// `expand_joins` to prune unmatched left rows before hash-join probing) and `post_where`.
+// Partitions a leading error-free table-0 prefix of `stmt.where_expr` into `embed_where`
+// (for `FROM ~jq(...)` / `FROM ~jsonpath(...)`) or `pre_where` (before `expand_joins`),
+// stopping pushdown at the first non-pushable conjunct to preserve left-to-right `AND` error order.
 @(private)
 split_join_where :: proc(a: ^Analyzer, stmt: ^Select_Stmt) {
+	stmt.embed_where = nil
 	stmt.pre_where = nil
 	stmt.post_where = stmt.where_expr
-	if stmt.where_expr == nil || len(stmt.joins) == 0 {
+	if stmt.where_expr == nil {
+		return
+	}
+	can_embed := len(a.prog.embeds) > 0 && stmt.from.source == .Embed && len(stmt.from.col_aliases) <= 1 &&
+		stmt.from.embed_idx >= 0 && stmt.from.embed_idx < len(a.prog.embeds) &&
+		(a.prog.embeds[stmt.from.embed_idx].lang == .Jq || a.prog.embeds[stmt.from.embed_idx].lang == .Jsonpath)
+	has_joins := len(stmt.joins) > 0
+	if !can_embed && !has_joins {
 		return
 	}
 	for j in stmt.joins {
@@ -640,36 +661,25 @@ split_join_where :: proc(a: ^Analyzer, stmt: ^Select_Stmt) {
 		a_fail(a, .Memory, stmt.where_expr.offset, "out of memory")
 		return
 	}
-	pre_cur: ^Expr
-	post_cur: ^Expr
+	embed_cur, pre_cur, post_cur: ^Expr
+	push_ok := true
 	for t in terms {
-		if expr_safe_for_offset_skip(t) && expr_only_table0(t, a.max_depth) {
-			if pre_cur == nil {
-				pre_cur = t
-			} else {
-				comb, cerr := new(Expr, a.prog.allocator)
-				if cerr != nil {
-					a_fail(a, .Memory, t.offset, "out of memory")
-					return
-				}
-				comb^ = {kind = .Binary, offset = t.offset, binary_op = .And, a = pre_cur, b = t, table_idx = -1, alias_ref = -1, agg_idx = -1, win_idx = -1, embed_idx = -1}
-				pre_cur = comb
+		if push_ok && expr_safe_for_offset_skip(t) && expr_only_table0(t, a.max_depth) {
+			target := &embed_cur if can_embed else &pre_cur
+			if !append_and_term(target, t, a.prog.allocator) {
+				a_fail(a, .Memory, t.offset, "out of memory")
+				return
 			}
 		} else {
-			if post_cur == nil {
-				post_cur = t
-			} else {
-				comb, cerr := new(Expr, a.prog.allocator)
-				if cerr != nil {
-					a_fail(a, .Memory, t.offset, "out of memory")
-					return
-				}
-				comb^ = {kind = .Binary, offset = t.offset, binary_op = .And, a = post_cur, b = t, table_idx = -1, alias_ref = -1, agg_idx = -1, win_idx = -1, embed_idx = -1}
-				post_cur = comb
+			push_ok = false
+			if !append_and_term(&post_cur, t, a.prog.allocator) {
+				a_fail(a, .Memory, t.offset, "out of memory")
+				return
 			}
 		}
 	}
-	if pre_cur != nil {
+	if embed_cur != nil || pre_cur != nil {
+		stmt.embed_where = embed_cur
 		stmt.pre_where = pre_cur
 		stmt.post_where = post_cur
 	}

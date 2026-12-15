@@ -32,8 +32,84 @@ lookup_aux_value :: proc(run: ^Run, name: string) -> (query.Value, bool) {
 	return query.ABSENT, false
 }
 
+@(private = "file")
+eval_embed_row_pred :: proc(ec: ^Eval_Ctx, pred: ^Expr, row: query.Value) -> (keep: bool, ok: bool) {
+	if pred == nil {
+		return true, true
+	}
+	prev_rows := ec.rows
+	prev_aggs := ec.agg_vals
+	prev_sel := ec.select_vals
+	defer {
+		ec.rows = prev_rows
+		ec.agg_vals = prev_aggs
+		ec.select_vals = prev_sel
+	}
+	local_row := [1]query.Value{row}
+	ec.rows = local_row[:]
+	ec.agg_vals = nil
+	ec.select_vals = nil
+	tb := eval_predicate(ec, pred) or_return
+	return tb == .True, true
+}
+
 @(private)
-run_table_embed_on_value :: proc(run: ^Run, tbl: Table_Ref, base: query.Value, out: ^[dynamic]query.Value) -> Run_End {
+Embed_Row_Emit_Ctx :: struct {
+	run:      ^Run,
+	filter:   ^Expr,
+	wrap_col: string,
+	dst:      ^[dynamic]query.Value,
+	emit:     Emit_Proc,
+	data:     rawptr,
+	end:      Run_End,
+	oom:      bool,
+	tainted:  bool,
+}
+
+@(private)
+embed_row_emit_cb :: proc(d: rawptr, v: query.Value) -> bool {
+	c := (^Embed_Row_Emit_Ctx)(d)
+	h := c.run.h
+	row := v
+	if c.wrap_col != "" {
+		wobj, wst := wrap_single_col_object(h, c.wrap_col, v)
+		if wst != .Ok {
+			if h.tainted { c.tainted = true } else { c.oom = true }
+			return false
+		}
+		row = wobj
+	}
+	if c.filter != nil {
+		keep, ok := eval_embed_row_pred(&c.run.ec, c.filter, row)
+		if !ok {
+			query.release(h, row)
+			c.end = c.run.ec.end
+			return false
+		}
+		if !keep {
+			query.release(h, row)
+			return true
+		}
+	}
+	if c.dst != nil {
+		if _, aerr := append(c.dst, row); aerr != nil {
+			query.release(h, row)
+			c.oom = true
+			return false
+		}
+		return true
+	}
+	end := run_row(c.run, row, c.emit, c.data)
+	query.release(h, row)
+	if end != .Done {
+		c.end = end
+		return false
+	}
+	return true
+}
+
+@(private)
+run_table_embed_on_value :: proc(run: ^Run, tbl: Table_Ref, base: query.Value, out: ^[dynamic]query.Value, filter: ^Expr = nil) -> Run_End {
 	h := run.h
 	src_in := query.retain(base)
 	if tbl.embed_src != nil && len(tbl.embed_src.path) > 0 {
@@ -44,19 +120,23 @@ run_table_embed_on_value :: proc(run: ^Run, tbl: Table_Ref, base: query.Value, o
 		src_in = next
 	}
 	defer query.release(h, src_in)
-	rcap := Row_Capture{
-		h           = h,
-		dst         = out,
-		col_aliases = tbl.col_aliases if len(tbl.col_aliases) == 1 else nil,
-		wrap_single = len(tbl.col_aliases) == 1,
+	ectx := Embed_Row_Emit_Ctx{
+		run      = run,
+		filter   = filter,
+		wrap_col = tbl.col_aliases[0] if len(tbl.col_aliases) == 1 else "",
+		dst      = out,
+		end      = .Done,
 	}
-	eend := run_embed_program(&run.ec, tbl.embed_idx, src_in, max_outputs = 0, emit = row_capture_emit, emit_data = &rcap)
-	if h.tainted || rcap.tainted {
+	eend := run_embed_program(&run.ec, tbl.embed_idx, src_in, max_outputs = 0, emit = embed_row_emit_cb, emit_data = &ectx)
+	if h.tainted || ectx.tainted {
 		return .Tainted
 	}
-	if rcap.oom {
+	if ectx.oom {
 		run.err_msg = "memory budget exceeded"
 		return .Exceeded
+	}
+	if ectx.end != .Done {
+		return ectx.end
 	}
 	if eend != .Done && eend != .Stopped {
 		return eend
@@ -71,6 +151,7 @@ collect_table_rows :: proc(
 	ctes: []Cte_Table,
 	out: ^[dynamic]query.Value,
 	depth := 0,
+	filter: ^Expr = nil,
 ) -> Run_End {
 	if depth > run.ec.max_depth {
 		run.err_msg = "maximum nesting depth exceeded"
@@ -244,7 +325,7 @@ collect_table_rows :: proc(
 				if !tick_step(&run.ec) {
 					return run.ec.end
 				}
-				if rend := run_table_embed_on_value(run, tbl, mr, out); rend != .Done {
+				if rend := run_table_embed_on_value(run, tbl, mr, out, filter); rend != .Done {
 					return rend
 				}
 			}
@@ -260,7 +341,7 @@ collect_table_rows :: proc(
 				run.err_msg = "unknown table in FROM/JOIN"
 				return .Failed
 			}
-			return run_table_embed_on_value(run, tbl, av, out)
+			return run_table_embed_on_value(run, tbl, av, out, filter)
 		}
 		if tbl.embed_src.source == .Cte && tbl.embed_src.cte_idx >= 0 && tbl.embed_src.cte_idx < len(ctes) {
 			arr, ast := query.make_array(h, len(ctes[tbl.embed_src.cte_idx].rows))
@@ -276,7 +357,7 @@ collect_table_rows :: proc(
 				}
 			}
 			defer query.release(h, arr)
-			return run_table_embed_on_value(run, tbl, arr, out)
+			return run_table_embed_on_value(run, tbl, arr, out, filter)
 		}
 		return .Done
 
@@ -541,7 +622,7 @@ exec_materialized_stmt :: proc(
 			left_slice = left_rows[:]
 		}
 	} else {
-		cend := collect_table_rows(run, s.from, local_ctes, &left_rows)
+		cend := collect_table_rows(run, s.from, local_ctes, &left_rows, filter = s.embed_where)
 		if cend != .Done {
 			return cend
 		}
@@ -549,7 +630,7 @@ exec_materialized_stmt :: proc(
 	}
 
 	pjoins: []Prepared_Join
-	if jend := prepare_stmt_joins(run, s, local_ctes, nil, &pjoins); jend != .Done {
+	if jend := prepare_stmt_joins(run, s, local_ctes, nil, &pjoins, left_slice, allow_left_swap = true); jend != .Done {
 		return jend
 	}
 	defer destroy_prepared_joins(h, pjoins)
@@ -566,6 +647,9 @@ exec_materialized_stmt :: proc(
 		use_groups     = sub_uses_groups,
 		use_windows    = sub_uses_windows,
 		stream_limit   = !sub_uses_groups && !sub_uses_windows && !s.is_distinct && len(s.order_by) == 0 && (s.has_limit || s.has_offset),
+		subquery_cache = run.subquery_cache,
+		rec_cte_depth  = run.rec_cte_depth,
+		top_cte_n      = sub_top_cte_count(run, s, len(ctes)),
 	}
 	if s != run.prog.stmt {
 		sub.opts.max_outputs = 0
@@ -578,6 +662,7 @@ exec_materialized_stmt :: proc(
 	sub.out_rows.allocator = alloc
 	sub.win_inputs.allocator = alloc
 	if lend := resolve_run_limit_offset(&sub, s); lend != .Done {
+		run.subquery_cache = sub.subquery_cache
 		run.ec = sub.ec
 		run.ec.run = run
 		run.ec.ctes = prev_ctes
@@ -588,6 +673,7 @@ exec_materialized_stmt :: proc(
 	}
 	configure_topk(&sub, s)
 	defer {
+		run.subquery_cache = sub.subquery_cache
 		run.ec = sub.ec
 		run.ec.run = run
 		run.ec.ctes = prev_ctes
@@ -631,34 +717,44 @@ exec_materialized_stmt :: proc(
 	}
 
 	need_buf := !sub.use_groups && !sub.stream_limit && (s.is_distinct || len(s.order_by) > 0)
-	// Expand every left row through all joins (recording `right_matched` for RIGHT/FULL joins).
-	for row in left_slice {
-		if !tick_step(&sub.ec) {
-			return sub.ec.end
-		}
-		sub.row_scratch[0] = row
-		end: Run_End
-		if len(s.joins) == 0 {
-			end = process_joined_tuple(&sub, s, sub.row_scratch[:1], need_buf, emit, data)
-		} else if s.pre_where != nil {
-			sub.ec.rows = sub.row_scratch[:1]
-			sub.ec.agg_vals = nil
-			sub.ec.select_vals = nil
-			tb, pok := eval_predicate(&sub.ec, s.pre_where)
-			if !pok {
-				return sub.ec.end
-			}
-			if tb == .True {
-				end = expand_joins(&sub, s, local_ctes, pjoins, 0, sub.row_scratch[:s.table_count], need_buf, emit, data)
-			}
-		} else {
-			end = expand_joins(&sub, s, local_ctes, pjoins, 0, sub.row_scratch[:s.table_count], need_buf, emit, data)
-		}
+	if len(pjoins) > 0 && pjoins[0].swapped_left {
+		end := exec_swapped_join_stmt(&sub, s, local_ctes, pjoins, left_slice, need_buf, emit, data)
 		if end != .Done {
 			if end == .Stopped && sub.limit_reached {
 				return .Done
 			}
 			return end
+		}
+	} else {
+		// Expand every left row through all joins (recording `right_matched` for RIGHT/FULL joins).
+		for row in left_slice {
+			if !tick_step(&sub.ec) {
+				return sub.ec.end
+			}
+			sub.row_scratch[0] = row
+			end: Run_End
+			if len(s.joins) == 0 {
+				end = process_joined_tuple(&sub, s, sub.row_scratch[:1], need_buf, emit, data)
+			} else if s.pre_where != nil {
+				sub.ec.rows = sub.row_scratch[:1]
+				sub.ec.agg_vals = nil
+				sub.ec.select_vals = nil
+				tb, pok := eval_predicate(&sub.ec, s.pre_where)
+				if !pok {
+					return sub.ec.end
+				}
+				if tb == .True {
+					end = expand_joins(&sub, s, local_ctes, pjoins, 0, sub.row_scratch[:s.table_count], need_buf, emit, data)
+				}
+			} else {
+				end = expand_joins(&sub, s, local_ctes, pjoins, 0, sub.row_scratch[:s.table_count], need_buf, emit, data)
+			}
+			if end != .Done {
+				if end == .Stopped && sub.limit_reached {
+					return .Done
+				}
+				return end
+			}
 		}
 	}
 

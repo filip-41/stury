@@ -184,6 +184,8 @@ step_ret :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 	case .Deltas:
 		drop_deltas_frame(m, (^Delta_Frame)(f))
 		pop_frame(m)
+	case .Join_Emit:
+		resume_join_emit(m, r, (^Join_Emit_Frame)(f), steps)
 	}
 }
 
@@ -222,6 +224,8 @@ drop_frame :: proc(m: ^Machine, f: ^Frame) {
 		drop_moving_avg_frame(m, (^Moving_Avg_Frame)(f))
 	case .Deltas:
 		drop_deltas_frame(m, (^Delta_Frame)(f))
+	case .Join_Emit:
+		drop_join_emit(m, (^Join_Emit_Frame)(f))
 	}
 }
 

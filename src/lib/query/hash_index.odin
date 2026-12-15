@@ -171,7 +171,7 @@ hash_index_insert :: proc(idx: ^Hash_Index, key, row: Value, has_ordinal: bool, 
 
 // Materializes contiguous per-group slices into `idx.packed` (and `idx.extra.packed_indices` when ordinals were recorded)
 // so lookups return direct slices without allocating. Calling `hash_index_seal` on an already sealed index is a no-op.
-hash_index_seal :: proc(idx: ^Hash_Index) -> Status {
+hash_index_seal :: #force_no_inline proc(idx: ^Hash_Index) -> Status {
 	if idx == nil || idx.h == nil || idx.sealed {
 		return .Ok
 	}
@@ -330,7 +330,7 @@ hash_index_build_field :: proc(h: ^Heap, collection: Value, key_field: string) -
 }
 
 @(private = "file")
-lookup_group_on :: proc(idx: ^Hash_Index, probe_h: ^Heap, key: Value, need_seal: bool) -> (gi: int, found: bool, status: Status) {
+lookup_group_on :: #force_inline proc(idx: ^Hash_Index, probe_h: ^Heap, key: Value, need_seal: bool) -> (gi: int, found: bool, status: Status) {
 	if idx == nil || len(idx.groups) == 0 {
 		return 0, false, .Ok
 	}
@@ -349,7 +349,7 @@ lookup_group_on :: proc(idx: ^Hash_Index, probe_h: ^Heap, key: Value, need_seal:
 
 // Looks up all right rows matching `key` in O(1) amortized time without allocating.
 @(require_results)
-hash_index_lookup :: proc(idx: ^Hash_Index, key: Value) -> (matches: []Value, status: Status) {
+hash_index_lookup :: #force_inline proc(idx: ^Hash_Index, key: Value) -> (matches: []Value, status: Status) {
 	gi, found := lookup_group_on(idx, nil, key, true) or_return
 	if !found || intrinsics.expect(len(idx.packed) == 0, false) {
 		return nil, .Ok
@@ -362,7 +362,7 @@ hash_index_lookup :: proc(idx: ^Hash_Index, key: Value) -> (matches: []Value, st
 // When `idx.frozen == true`, this does not write to `idx` or `idx.h` and is safe for
 // lock-free concurrent probing from any number of worker threads.
 @(require_results)
-hash_index_lookup_indices :: proc(idx: ^Hash_Index, probe_h: ^Heap, key: Value) -> (indices: []u32, status: Status) {
+hash_index_lookup_indices :: #force_inline proc(idx: ^Hash_Index, probe_h: ^Heap, key: Value) -> (indices: []u32, status: Status) {
 	if idx == nil || len(idx.groups) == 0 {
 		return nil, .Ok
 	}

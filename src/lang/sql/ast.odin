@@ -340,6 +340,7 @@ Select_Stmt :: struct {
 	has_windows:           bool,
 	has_expr_subquery:     bool,
 	select_aliases_unique: bool, // true iff all `items` are `.Expr` with distinct aliases (allows `object_put_fresh`)
+	embed_where:           ^Expr, // prefix of pure table-0 `WHERE` conjuncts pushed into `FROM ~jq(...)` / `FROM ~jsonpath(...)`
 	pre_where:             ^Expr, // pure table-0 `WHERE` conjuncts pushed down before `expand_joins` (nil if none/RIGHT/FULL)
 	post_where:            ^Expr, // remaining `WHERE` conjuncts evaluated after joins (`== where_expr` when `pre_where == nil`)
 	table_count:           int, // 1 (FROM) + len(joins)

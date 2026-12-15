@@ -9,7 +9,7 @@ import "stury:lib/query"
 @(private)
 MAX_RECURSIVE_CTE_DEPTH :: 1024
 
-@(private = "file")
+@(private)
 propagate_subquery_end :: proc "contextless" (ec: ^Eval_Ctx, run: ^Run, cend: Run_End) -> (query.Value, bool) {
 	if ec.end == .Done {
 		ec.end = cend
@@ -20,7 +20,7 @@ propagate_subquery_end :: proc "contextless" (ec: ^Eval_Ctx, run: ^Run, cend: Ru
 	return query.ABSENT, false
 }
 
-@(private = "file")
+@(private)
 extract_single_col :: proc(h: ^query.Heap, row: query.Value, is_in: bool) -> (val: query.Value, ok: bool, err_msg: string, heap_err: bool) {
 	if query.type_of(row) != .Object {
 		return query.retain(row), true, "", false
@@ -50,6 +50,59 @@ extract_single_col :: proc(h: ^query.Heap, row: query.Value, is_in: bool) -> (va
 		return query.NULL, true, "", false
 	}
 	return v, true, "", false
+}
+
+@(private)
+collect_exists_subquery :: proc(run: ^Run, s: ^Select_Stmt, saved_ctes: []Cte_Table, sub_outer: []query.Value) -> (hit: bool, end: Run_End) {
+	Exists_Sub_Sink :: struct {
+		h:   ^query.Heap,
+		hit: bool,
+	}
+	sink := Exists_Sub_Sink{h = run.h}
+	cb :: proc(d: rawptr, v: query.Value) -> bool {
+		s := (^Exists_Sub_Sink)(d)
+		query.release(s.h, v)
+		s.hit = true
+		return false
+	}
+	cend := exec_materialized_stmt(run, s, saved_ctes, sub_outer, cb, &sink)
+	return sink.hit, cend
+}
+
+@(private)
+collect_scalar_subquery :: proc(run: ^Run, s: ^Select_Stmt, saved_ctes: []Cte_Table, sub_outer: []query.Value) -> (val: query.Value, too_many: bool, err_msg: string, heap_err: bool, end: Run_End) {
+	Scalar_Sub_Sink :: struct {
+		h:        ^query.Heap,
+		val:      query.Value,
+		count:    int,
+		too_many: bool,
+		heap_err: bool,
+		err_msg:  string,
+	}
+	sink := Scalar_Sub_Sink{h = run.h, val = query.NULL}
+	cb :: proc(d: rawptr, v: query.Value) -> bool {
+		s := (^Scalar_Sub_Sink)(d)
+		defer query.release(s.h, v)
+		s.count += 1
+		if s.count > 1 {
+			s.too_many = true
+			return false
+		}
+		cv, cok, emsg, herr := extract_single_col(s.h, v, is_in = false)
+		if !cok {
+			s.err_msg = emsg
+			s.heap_err = herr
+			return false
+		}
+		s.val = cv
+		return true
+	}
+	cend := exec_materialized_stmt(run, s, saved_ctes, sub_outer, cb, &sink)
+	if sink.too_many || sink.err_msg != "" || sink.heap_err || (cend != .Done && cend != .Stopped) {
+		query.release(run.h, sink.val)
+		sink.val = query.ABSENT
+	}
+	return sink.val, sink.too_many, sink.err_msg, sink.heap_err, cend
 }
 
 @(private)
@@ -124,73 +177,33 @@ eval_subquery_expr :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 	ec.tab_doc = nil
 	ec.tab_cache_n = 0
 
+	if cached_val, handled, cok := eval_subquery_cached_or_decorr(ec, e, saved_ctes, sub_outer, lv, lv_null); handled {
+		return cached_val, cok
+	}
+
 	#partial switch e.kind {
 	case .Exists_Subquery:
-		Exists_Sub_Sink :: struct {
-			h:   ^query.Heap,
-			hit: bool,
-		}
-		sink := Exists_Sub_Sink{h = h}
-		cb :: proc(d: rawptr, v: query.Value) -> bool {
-			s := (^Exists_Sub_Sink)(d)
-			query.release(s.h, v)
-			s.hit = true
-			return false
-		}
-		cend := exec_materialized_stmt(run, e.subquery, saved_ctes, sub_outer, cb, &sink)
+		hit, cend := collect_exists_subquery(run, e.subquery, saved_ctes, sub_outer)
 		if cend != .Done && cend != .Stopped {
 			return propagate_subquery_end(ec, run, cend)
 		}
-		return query.bool_value(sink.hit), true
+		return query.bool_value(hit), true
 
 	case .Subquery:
-		Scalar_Sub_Sink :: struct {
-			h:        ^query.Heap,
-			val:      query.Value,
-			count:    int,
-			too_many: bool,
-			heap_err: bool,
-			err_msg:  string,
-		}
-		sink := Scalar_Sub_Sink{h = h, val = query.NULL}
-		cb :: proc(d: rawptr, v: query.Value) -> bool {
-			s := (^Scalar_Sub_Sink)(d)
-			defer query.release(s.h, v)
-			s.count += 1
-			if s.count > 1 {
-				s.too_many = true
-				return false
-			}
-			cv, cok, emsg, herr := extract_single_col(s.h, v, is_in = false)
-			if !cok {
-				s.err_msg = emsg
-				s.heap_err = herr
-				return false
-			}
-			s.val = cv
-			return true
-		}
-		cend := exec_materialized_stmt(run, e.subquery, saved_ctes, sub_outer, cb, &sink)
-		if sink.too_many {
-			query.release(h, sink.val)
+		val, too_many, emsg, herr, cend := collect_scalar_subquery(run, e.subquery, saved_ctes, sub_outer)
+		if too_many {
 			return ec_fail(ec, .Failed, "scalar subquery returned more than one row")
 		}
-		if sink.err_msg != "" {
-			query.release(h, sink.val)
-			return ec_fail(ec, .Failed, sink.err_msg)
+		if emsg != "" {
+			return ec_fail(ec, .Failed, emsg)
 		}
-		if sink.heap_err {
-			query.release(h, sink.val)
+		if herr {
 			return ec_fail_heap(ec)
 		}
 		if cend != .Done && cend != .Stopped {
-			query.release(h, sink.val)
 			return propagate_subquery_end(ec, run, cend)
 		}
-		if sink.count == 0 {
-			return query.NULL, true
-		}
-		return sink.val, true
+		return val, true
 
 	case .In_Subquery:
 		In_Sub_Sink :: struct {
@@ -551,6 +564,8 @@ learn_and_validate_rec_cols :: proc(
 
 @(private)
 exec_recursive_cte :: proc(run: ^Run, cte: Cte, ctes: []Cte_Table, self_idx: int) -> Run_End {
+	run.rec_cte_depth += 1
+	defer run.rec_cte_depth -= 1
 	h := run.h
 	alloc := query.heap_allocator(h)
 	q := cte.query

@@ -64,6 +64,22 @@ object_put_unique :: proc(h: ^query.Heap, dst: ^query.Value, k, v: query.Value) 
 // Output row projection (`build_select_row`, `SELECT *` / `table.*` expansion)
 // and `Row_Capture` column-alias projection for CTEs, subqueries, and table embeds.
 
+// Wraps `val` into a single-entry object `{col: val}`, consuming `val` on both success and failure.
+@(private)
+wrap_single_col_object :: proc(h: ^query.Heap, col: string, val: query.Value) -> (obj: query.Value, st: query.Status) {
+	obj, st = query.make_object(h, 1)
+	if st != .Ok {
+		query.release(h, val)
+		return query.ABSENT, st
+	}
+	st = query.object_put(h, &obj, query.text_borrowed(col), val)
+	if st != .Ok {
+		query.release(h, obj)
+		return query.ABSENT, st
+	}
+	return obj, .Ok
+}
+
 // Shared capture helper for CTEs, subqueries, LATERAL derived tables, and table-valued `~<lang>` embeds.
 @(private)
 Row_Capture :: struct {
@@ -83,18 +99,12 @@ row_capture_emit :: proc(raw: rawptr, v: query.Value) -> bool {
 	row := v
 	if len(c.col_aliases) > 0 {
 		if c.wrap_single && len(c.col_aliases) == 1 {
-			obj, ost := query.make_object(c.h, 1)
-			if ost != .Ok {
-				query.release(c.h, v)
+			wobj, wst := wrap_single_col_object(c.h, c.col_aliases[0], v)
+			if wst != .Ok {
 				if c.h.tainted { c.tainted = true } else { c.oom = true }
 				return false
 			}
-			if query.object_put(c.h, &obj, query.text_borrowed(c.col_aliases[0]), v) != .Ok {
-				query.release(c.h, obj)
-				if c.h.tainted { c.tainted = true } else { c.oom = true }
-				return false
-			}
-			row = obj
+			row = wobj
 		} else if query.type_of(v) == .Object {
 			n := query.length_of(c.h, v)
 			if c.h.tainted {
@@ -158,18 +168,12 @@ row_capture_emit :: proc(raw: rawptr, v: query.Value) -> bool {
 			c.col_mismatch = true
 			return false
 		} else if len(c.col_aliases) == 1 {
-			obj, ost := query.make_object(c.h, 1)
-			if ost != .Ok {
-				query.release(c.h, v)
+			wobj, wst := wrap_single_col_object(c.h, c.col_aliases[0], v)
+			if wst != .Ok {
 				if c.h.tainted { c.tainted = true } else { c.oom = true }
 				return false
 			}
-			if query.object_put(c.h, &obj, query.text_borrowed(c.col_aliases[0]), v) != .Ok {
-				query.release(c.h, obj)
-				if c.h.tainted { c.tainted = true } else { c.oom = true }
-				return false
-			}
-			row = obj
+			row = wobj
 		}
 	}
 	if _, err := append(c.dst, row); err != nil {

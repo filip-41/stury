@@ -187,6 +187,7 @@ Frame_Kind :: enum u8 {
 	Windows,
 	Moving_Avg,
 	Deltas,
+	Join_Emit,
 }
 
 // The header of every frame: what kind it is, where its outputs go and the frame below it.
