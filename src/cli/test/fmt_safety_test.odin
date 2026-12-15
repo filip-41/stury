@@ -88,8 +88,13 @@ cli_dotenv_reorder_with_duplicate_keys :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	r := invoke_str({"edit", "--from", "dotenv", "to_entries | reverse | from_entries"}, "A=1\nA=2\nB=3\n")
 	defer run_out_destroy(&r)
-	testing.expect_value(t, r.code, 0)
-	testing.expect_value(t, r.stdout, "B=3\nA=2\n")
+	testing.expect_value(t, r.code, 5)
+	testing.expect(t, strings.contains(r.stderr, "--reflow"), r.stderr)
+
+	rr := invoke_str({"edit", "--from", "dotenv", "--reflow", "to_entries | reverse | from_entries"}, "A=1\nA=2\nB=3\n")
+	defer run_out_destroy(&rr)
+	testing.expect_value(t, rr.code, 0)
+	testing.expect_value(t, rr.stdout, "B=3\nA=2\n")
 }
 
 @(test)

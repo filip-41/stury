@@ -195,7 +195,7 @@ write_value_to_handle :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, 
 	return write_container_to_handle(h, ov, target, root_v)
 }
 
-@(private = "file")
+@(private)
 overlay_same_base_ref :: proc "contextless" (ov: ^edit.Overlay, v: Value) -> (base: tape.Node_Index, src_n: ^edit.Edit_Node, ok: bool) {
 	if v.kind == .Overlay {
 		if ob, _, n, valid := resolve_overlay(v); valid && ob.ov.base == ov.base {
@@ -365,11 +365,7 @@ try_set_leaf_or_ref :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, v:
 	case .Bytes:         edit.set(ov, target, edit.val_bytes(bytes_of(v))) or_return
 	case .Array, .Object: return false, nil
 	}
-	if v.kind == .Overlay {
-		if _, _, sn, sok := resolve_overlay(v); sok && len(sn.facts) > 0 {
-			copy_overlay_node_facts(ov, target, sn) or_return
-		}
-	}
+	copy_value_facts(h, ov, target, v) or_return
 	return true, nil
 }
 
@@ -505,9 +501,10 @@ overlay_set_at :: proc(h: ^Heap, t: Value, key: string, idx: int, is_member: boo
 	ob, eh, tn, ok := resolve_overlay(t)
 	if !ok { return NULL, fail_fact_msg(h, "invalid overlay handle") }
 	cur_h: edit.Handle
+	cur_b := tape.NO_NODE
 	found: bool
 	if is_member {
-		cur_h, _, found = edit.lookup_member(ob.ov, eh, key)
+		cur_h, cur_b, found = edit.lookup_member(ob.ov, eh, key)
 		if bn := edit.node_base_container(tn); bn != tape.NO_NODE && groups_names(ob.doc_block, u32(bn)) {
 			alloc := heap_allocator(h)
 			members, owned_keys, merr := edit.effective_members(ob.ov, eh, alloc)
@@ -515,12 +512,12 @@ overlay_set_at :: proc(h: ^Heap, t: Value, key: string, idx: int, is_member: boo
 				return NULL, overlay_fail_edit(h, merr)
 			}
 			defer edit.destroy_effective_members(members, owned_keys, alloc)
-			sibs := make([dynamic]edit.Effective_Member, 0, 4, alloc)
+			sibs := make([dynamic]Grouped_Slot, 0, 4, alloc)
 			defer delete(sibs)
 			has_base, first_base_idx, rep_arr_h := false, -1, edit.NO_HANDLE
 			for m in members {
 				if m.key != key { continue }
-				if _, aerr := append(&sibs, m); aerr != nil {
+				if _, aerr := append(&sibs, Grouped_Slot{handle = m.handle, base_val = m.base_val}); aerr != nil {
 					return NULL, fail_memory(h)
 				}
 				if m.base_val != tape.NO_NODE && !m.is_inserted && !has_base { has_base, first_base_idx = true, m.base_idx }
@@ -528,36 +525,31 @@ overlay_set_at :: proc(h: ^Heap, t: Value, key: string, idx: int, is_member: boo
 					if _, is_arr := replaced_array_elems(ob.ov, m.handle); is_arr { rep_arr_h = m.handle }
 				}
 			}
-			has_rep_arr := rep_arr_h != edit.NO_HANDLE
-			if type_of(x) != .Array && (has_rep_arr || len(sibs) > 1) {
-				if key == tape.TEXT_KEY {
-					return NULL, overlay_fail_edit(h, edit.refuse(.Text_Markup, "element has multiple #text runs; index with .\"#text\"[i] or assign an array"))
-				}
-				if werr := collapse_grouped_xml_member(h, ob.ov, eh, key, first_base_idx, has_base, rep_arr_h, x); werr != nil {
-					return NULL, overlay_fail_edit(h, werr)
-				}
-				return t, .Ok
-			}
-			if type_of(x) == .Array && !has_rep_arr && len(sibs) > 1 && length_of(h, x) == len(sibs) {
-				for sm, i in sibs {
-					ev := element(h, x, i) or_return
-					defer release(h, ev)
-					if is_same_provenance(ob.ov, ev, sm.handle, sm.base_val) { continue }
-					sh := sm.handle
-					if sh == edit.NO_HANDLE {
-						herr: edit.Error
-						if sh, herr = edit.handle_for_base(ob.ov, sm.base_val, eh); herr != nil { return NULL, overlay_fail_edit(h, herr) }
-					}
-					if werr := write_handle_via_tmp(h, ob.ov, sh, ev); werr != nil { return NULL, overlay_fail_edit(h, werr) }
+			if rep_arr_h != edit.NO_HANDLE || len(sibs) > 1 {
+				if rerr := reconcile_grouped_slots(h, ob.ov, eh, key, x, sibs[:], has_base, first_base_idx, rep_arr_h, alloc); rerr != nil {
+					return NULL, overlay_fail_edit(h, rerr)
 				}
 				return t, .Ok
 			}
 		}
 	} else {
-		cur_h, _, found = edit.lookup_element(ob.ov, eh, idx)
+		cur_h, cur_b, found = edit.lookup_element(ob.ov, eh, idx)
 	}
 	if x.kind == .Overlay && (^Overlay_Block)(x.p).ov == ob.ov && found && cur_h != edit.NO_HANDLE && cur_h.idx == x.n {
 		return t, .Ok
+	}
+	if found {
+		sh := cur_h
+		if sh == edit.NO_HANDLE && cur_b != tape.NO_NODE {
+			step := tape.Step(tape.Name(key)) if is_member else tape.Step(tape.Index(idx))
+			herr: edit.Error
+			sh, herr = edit.child_handle_for_edit(ob.ov, eh, step, cur_h, cur_b)
+			if herr != nil { return NULL, overlay_fail_edit(h, herr) }
+		}
+		if sh != edit.NO_HANDLE {
+			if rerr := reconcile_node(h, ob.ov, sh, cur_b, x); rerr != nil { return NULL, overlay_fail_edit(h, rerr) }
+			return t, .Ok
+		}
 	}
 	tmp_h, terr := edit.new_node(ob.ov, edit.val_null())
 	if terr != nil { return NULL, overlay_fail_edit(h, terr) }

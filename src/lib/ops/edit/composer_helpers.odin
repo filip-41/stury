@@ -59,20 +59,31 @@ convert_tape_error :: proc "contextless" (err: tape.Error) -> Error {
 
 // Common line/whitespace/text utilities shared across composers.
 
-line_start :: proc "contextless" (src: []u8, p: u64) -> u64 {
+line_start :: proc "contextless" (src: []u8, p: u64) -> u64 #no_bounds_check {
 	i := min(p, u64(len(src)))
+	n := u64(len(src))
 	for i > 0 && src[i - 1] != '\n' {
+		if src[i - 1] == '\r' && (i >= n || src[i] != '\n') {
+			break
+		}
 		i -= 1
 	}
 	return i
 }
 
-next_line :: proc "contextless" (src: []u8, p: u64) -> u64 {
+next_line :: proc "contextless" (src: []u8, p: u64) -> u64 #no_bounds_check {
 	i := min(p, u64(len(src)))
-	for i < u64(len(src)) && src[i] != '\n' {
+	n := u64(len(src))
+	for i < n && src[i] != '\n' && src[i] != '\r' {
 		i += 1
 	}
-	return min(i + 1, u64(len(src)))
+	if i < n {
+		if src[i] == '\r' && i + 1 < n && src[i + 1] == '\n' {
+			return i + 2
+		}
+		return i + 1
+	}
+	return n
 }
 
 skip_hws :: proc "contextless" (src: []u8, p, hi: u64) -> u64 {
@@ -470,4 +481,152 @@ append_quoted_escaped :: proc(out: ^[dynamic]u8, s: string, quote: u8, escape_de
 	}
 	append(out, quote) or_return
 	return nil
+}
+
+// Reorder/insert slot reference used by flat/sectioned surgical `edit.Move` composers.
+Move_Slot :: struct {
+	is_ins:   bool,
+	base_idx: int,
+	ins_idx:  int,
+}
+
+range_only_ws :: proc "contextless" (src: []u8, lo, hi: u64) -> bool #no_bounds_check {
+	a := min(lo, u64(len(src)))
+	b := min(hi, u64(len(src)))
+	for i := a; i < b; i += 1 {
+		c := src[i]
+		if c != ' ' && c != '\t' && c != '\n' && c != '\r' {
+			return false
+		}
+	}
+	return true
+}
+
+// Walks backwards through leading `.Comment` facts attached to `target`, stopping at any blank line,
+// non-indent prefix content on the comment's line, or `min_bound`.
+leading_comment_line_lo :: proc "contextless" (
+	doc: ^tape.Document,
+	target: tape.Node_Index,
+	item_line_lo, min_bound: u64,
+) -> u64 #no_bounds_check {
+	if .Comment not_in doc.present {
+		return item_line_lo
+	}
+	del_lo := item_line_lo
+	#reverse for f in tape.facts_of(doc, target) {
+		if f.kind != .Comment {
+			continue
+		}
+		f_end := f.lo + u64(f.n)
+		if f_end > del_lo {
+			continue
+		}
+		breaks := 0
+		non_ws := false
+		for p := f_end; p < del_lo; p += 1 {
+			b := doc.src[p]
+			if b == '\n' || (b == '\r' && (p + 1 >= del_lo || doc.src[p + 1] != '\n')) {
+				breaks += 1
+				if breaks > 1 {
+					break
+				}
+			} else if b != ' ' && b != '\t' && b != '\r' {
+				non_ws = true
+				break
+			}
+		}
+		if breaks > 1 || non_ws {
+			break
+		}
+		cl := line_start(doc.src, f.lo)
+		if cl < min_bound || skip_hws(doc.src, cl, f.lo) != f.lo {
+			break
+		}
+		del_lo = cl
+	}
+	return del_lo
+}
+
+// Validates comment text lines for inserted nodes (rejecting disallowed control bytes, multi-line inline
+// comments, and invalid UTF-8).
+@(require_results)
+validate_comment_lines :: proc "contextless" (lines: []string, inline: bool) -> Error {
+	if inline && len(lines) > 1 {
+		return refuse(.Fact_No_Place, "inline comment cannot span multiple lines")
+	}
+	for fl in lines {
+		for c in transmute([]u8)fl {
+			if (c < 0x20 && c != '\t') || c == 0x7f {
+				return refuse(.Fact_No_Place, "comment contains disallowed control byte")
+			}
+		}
+		if valid, _ := kernel.utf8_valid(transmute([]u8)fl); !valid {
+			return refuse(.Fact_No_Place, "comment must be valid UTF-8")
+		}
+	}
+	return nil
+}
+
+// Appends all active `.Comment` lines from `facts` using `indent`, `prefix`, optional padding, and `eol`.
+append_line_comments :: proc(
+	out: ^[dynamic]u8,
+	facts: []Fact_Override,
+	prefix: string,
+	indent: []u8,
+	eol: string,
+) -> runtime.Allocator_Error {
+	for f in facts {
+		if f.deleted || f.kind != .Comment {
+			continue
+		}
+		for fl in f.values {
+			if len(indent) > 0 {
+				append(out, ..indent) or_return
+			}
+			append(out, prefix) or_return
+			if f.padded && len(fl) > 0 {
+				append(out, ' ') or_return
+			}
+			append(out, fl) or_return
+			append(out, eol) or_return
+		}
+	}
+	return nil
+}
+
+// Reports whether an insertion at `pos` needs a leading line break because `src[:pos]` ends mid-line
+// and no preceding deletion splice already removed the entire unterminated line ending at `pos`.
+need_leading_eol :: proc "contextless" (src: []u8, splices: []Splice, pos, bom_len: u64) -> bool #no_bounds_check {
+	if pos <= bom_len || pos > u64(len(src)) || src[pos - 1] == '\n' || src[pos - 1] == '\r' {
+		return false
+	}
+	for sp in splices {
+		if sp.hi == pos && len(sp.text) == 0 && len(sp.moves) == 0 && sp.lo < sp.hi {
+			if sp.lo <= bom_len || src[sp.lo - 1] == '\n' || src[sp.lo - 1] == '\r' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// Extracts zero-length non-move splices at exact offset `at` into `out` (in pushed order) and removes them
+// from `splices` so an enclosing `edit.Move` block ending at `at` retains trailing edits on the EOF item.
+extract_point_splices_suffix :: proc(
+	splices: ^[dynamic]Splice,
+	at: u64,
+	out: ^[dynamic]u8,
+) -> (has_suffix: bool, err: runtime.Allocator_Error) {
+	dst := 0
+	for sp in splices^ {
+		if sp.lo == at && sp.hi == at && len(sp.moves) == 0 && len(sp.text) > 0 {
+			append(out, ..sp.text) or_return
+			has_suffix = true
+		} else {
+			splices[dst] = sp
+			dst += 1
+		}
+	}
+	resize(splices, dst)
+	return has_suffix, nil
 }

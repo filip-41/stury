@@ -7,9 +7,11 @@ import "stury:lib/core/tape"
 
 // HCL2 token spelling flags, on-demand string/heredoc decoding, identifier checks, and container close offsets.
 
-// Private HCL string/heredoc spelling flags stored in format-defined bits of `tape.Token.spelling`.
+// Private HCL string/heredoc/key spelling flags stored in format-defined bits of `tape.Token.spelling`.
 @(private)
 SPELLING_CLEAN_QUOTED :: u16(1 << 5) // `"..."` string with pure clean ASCII (no `\`, `$`, `%`, control/DEL, or non-ASCII)
+@(private)
+SPELLING_EXPR_KEY :: u16(1 << 7) // computed object key expression (`(var.region)`, `local.k`, `fn()`, `-a`, `!a`)
 @(private)
 SPELLING_HEREDOC :: u16(1 << 14)
 @(private)
@@ -20,6 +22,11 @@ SPELLING_HEREDOC_MASK :: SPELLING_HEREDOC | SPELLING_HEREDOC_INDENT
 #assert(SPELLING_CLEAN_QUOTED & tape.SPELLING_SHARED == 0)
 #assert(SPELLING_CLEAN_QUOTED & tape.TEXT_STYLE == 0)
 #assert(SPELLING_CLEAN_QUOTED & SPELLING_HEREDOC_MASK == 0)
+#assert(SPELLING_EXPR_KEY & tape.SPELLING_SHARED == 0)
+#assert(SPELLING_EXPR_KEY & tape.SPELLING_TEMPLATE == 0)
+#assert(SPELLING_EXPR_KEY & tape.TEXT_STYLE == 0)
+#assert(SPELLING_EXPR_KEY & SPELLING_CLEAN_QUOTED == 0)
+#assert(SPELLING_EXPR_KEY & SPELLING_HEREDOC_MASK == 0)
 #assert(SPELLING_HEREDOC_MASK & tape.SPELLING_SHARED == 0)
 #assert(SPELLING_HEREDOC_MASK & tape.TEXT_STYLE == 0)
 

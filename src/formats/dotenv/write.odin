@@ -83,6 +83,7 @@ Member_Item :: struct {
 	buf_lo:   u32,
 	buf_n:    u32,
 	buffered: bool,
+	exported: bool,
 }
 
 @(private)
@@ -214,6 +215,8 @@ write_dotenv_fast :: proc(
 		}
 		klen := int(kn.n)
 		kptr := src[kn.lo:]
+		is_export := (kn.spelling & SPELLING_EXPORT) != 0
+		exp_len := 7 if is_export else 0
 
 		vsp := vn.spelling
 		if intrinsics.expect(vn.kind == .String && (vsp & (tape.SPELLING_DECODE | SPELLING_CLEAN_VAL)) == SPELLING_CLEAN_VAL && (!ascii || vsp & tape.SPELLING_ASCII != 0), true) {
@@ -221,13 +224,17 @@ write_dotenv_fast :: proc(
 			if intrinsics.expect(quoted || vn.n == 0 || src[vn.lo] != '#', true) {
 				vptr := src[vn.lo - 1:] if quoted else src[vn.lo:]
 				vlen := int(vn.n) + 2 if quoted else int(vn.n)
-				total := klen + vlen + 2
+				total := exp_len + klen + vlen + 2
 				if intrinsics.expect(total <= WRITE_SLOP, true) {
 					if intrinsics.expect(uintptr(p) > uintptr(limit), false) {
 						buf, p, limit = config.fast_buf_grow(out, oom, buf, p, WRITE_SLOP)
 						if out.err != nil {
 							return out.err
 						}
+					}
+					if is_export {
+						intrinsics.mem_copy_non_overlapping(p, raw_data(string("export ")), 7)
+						p = p[7:]
 					}
 					if klen > 0 {
 						intrinsics.mem_copy_non_overlapping(p, kptr, klen)
@@ -245,6 +252,9 @@ write_dotenv_fast :: proc(
 					continue
 				}
 				config.fast_buf_sync(out, buf, p)
+				if is_export {
+					write.put(out, transmute([]u8)string("export "))
+				}
 				write.put(out, kptr[:klen])
 				write.put_byte(out, '=')
 				if vlen > 0 {
@@ -261,7 +271,7 @@ write_dotenv_fast :: proc(
 		}
 
 		config.fast_buf_sync(out, buf, p)
-		write_member(w, out, string(kptr[:klen]), val, ascii, true, false) or_return
+		write_member(w, out, string(kptr[:klen]), val, ascii, true, false, is_export) or_return
 		buf, p, limit = config.fast_buf_reload(out, oom)
 		k = val + 1
 	}
@@ -367,7 +377,8 @@ write_unsorted :: proc(
 			append(&key_buf, kname) or_return
 			safe_key = string(key_buf[:])
 		}
-		write_member(w, out, safe_key, val, ascii, styled, has_comments) or_return
+		is_export := doc.format == &FORMATS[.Dotenv] && (kn.spelling & SPELLING_EXPORT) != 0
+		write_member(w, out, safe_key, val, ascii, styled, has_comments, is_export) or_return
 		k = tape.node_after(doc, val)
 	}
 	return nil
@@ -389,11 +400,11 @@ write_sorted :: proc(
 	key_buf: [dynamic]u8
 	defer delete(key_buf)
 
-	add_member :: proc(w: ^write.Tree, items: ^[dynamic]Member_Item, key_buf: ^[dynamic]u8, vn, ref_node: tape.Node_Index, kname: string, allocator: runtime.Allocator) -> write.Error {
+	add_member :: proc(w: ^write.Tree, items: ^[dynamic]Member_Item, key_buf: ^[dynamic]u8, vn, ref_node: tape.Node_Index, kname: string, exported: bool, allocator: runtime.Allocator) -> write.Error {
 		if !is_valid_key(kname) {
 			return write.Refused{ref_node, .No_Spelling}
 		}
-		item := Member_Item{key_node = ref_node, val_node = vn}
+		item := Member_Item{key_node = ref_node, val_node = vn, exported = exported}
 		if write.in_scratch(w, kname) {
 			if key_buf.allocator.procedure == nil {
 				key_buf.allocator = allocator
@@ -437,7 +448,7 @@ write_sorted :: proc(
 				if !kok {
 					return w.err if w.err != nil else write.Refused{ref_node, .No_Spelling}
 				}
-				add_member(w, &items, &key_buf, vn, ref_node, kname, allocator) or_return
+				add_member(w, &items, &key_buf, vn, ref_node, kname, false, allocator) or_return
 			}
 		}
 	}
@@ -452,7 +463,8 @@ write_sorted :: proc(
 			if !kok {
 				return w.err if w.err != nil else write.Refused{k, .No_Spelling}
 			}
-			add_member(w, &items, &key_buf, val, k, kname, allocator) or_return
+			is_export := doc.format == &FORMATS[.Dotenv] && (doc.nodes[k].spelling & SPELLING_EXPORT) != 0
+			add_member(w, &items, &key_buf, val, k, kname, is_export, allocator) or_return
 			k = tape.node_after(doc, val)
 		}
 	}
@@ -466,7 +478,7 @@ write_sorted :: proc(
 		return a.name < b.name
 	})
 	for it in items {
-		write_member(w, out, it.name, it.val_node, ascii, styled, has_comments) or_return
+		write_member(w, out, it.name, it.val_node, ascii, styled, has_comments, it.exported) or_return
 	}
 	return nil
 }
@@ -478,6 +490,7 @@ write_member :: proc(
 	key: string,
 	val_node: tape.Node_Index,
 	ascii, styled, has_comments: bool,
+	exported := false,
 ) -> write.Error {
 	vn := w.doc.nodes[val_node]
 	if vn.kind > .Plain {
@@ -491,6 +504,9 @@ write_member :: proc(
 		}
 	}
 
+	if exported {
+		write.put(out, transmute([]u8)string("export "))
+	}
 	write.put(out, transmute([]u8)key)
 	write.put_byte(out, '=')
 

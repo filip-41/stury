@@ -655,22 +655,7 @@ put_number :: #force_no_inline proc(out: ^write.Out, w: ^write.Tree, at: tape.No
 	return false
 }
 
-@(private = "file")
-put_jcs_int_checked :: #force_inline proc(out: ^write.Out, w: ^write.Tree, at: tape.Node_Index, exact: string, f: f64, exact_53: bool, buf: []u8) -> bool {
-	if exact_53 {
-		write.put(out, transmute([]u8)exact)
-		return true
-	}
-	if js, ok := spell.format_f64_jcs(f, buf); ok && js == exact {
-		write.put(out, transmute([]u8)js)
-		return true
-	}
-	w.err = write.Refused{at, .No_Spelling}
-	return false
-}
-
-// Writes number node `at` in RFC 8785 §3.2.2.3 ES6 `Number::toString` form; refuses non-finite values, overflow,
-// and 64-bit integers whose `f64` conversion loses precision.
+// Writes number node `at` in RFC 8785 §3.2.2.3 ES6 `Number::toString` form; refuses non-finite values and overflow.
 @(private = "file", cold)
 put_number_jcs :: #force_no_inline proc(out: ^write.Out, w: ^write.Tree, at: tape.Node_Index, t: tape.Node) -> bool {
 	doc := w.doc
@@ -679,16 +664,24 @@ put_number_jcs :: #force_no_inline proc(out: ^write.Out, w: ^write.Tree, at: tap
 	if num, nok := tape.node_number(doc, at); nok {
 		switch num.kind {
 		case .Int:
-			v := i64(num.bits)
-			abs := 0 - u64(v) if v < 0 else u64(v)
-			ibuf: [write.NUMBER_ROOM]u8
-			exact := string(ibuf[:spell.put_i64(&ibuf[0], v)])
-			return put_jcs_int_checked(out, w, at, exact, f64(v), abs <= (1 << 53), buf[:])
+			iv := i64(num.bits)
+			if iv >= -(1 << 53) && iv <= (1 << 53) {
+				if p := write.room(out, 24); p != nil {
+					out.cursor += spell.put_i64(p, iv)
+					return true
+				}
+				return false
+			}
+			f = f64(iv)
 		case .Uint:
-			v := num.bits
-			ibuf: [write.NUMBER_ROOM]u8
-			exact := string(ibuf[:spell.put_u64(&ibuf[0], v)])
-			return put_jcs_int_checked(out, w, at, exact, f64(v), v <= (1 << 53), buf[:])
+			if num.bits <= (1 << 53) {
+				if p := write.room(out, 24); p != nil {
+					out.cursor += spell.put_u64(p, num.bits)
+					return true
+				}
+				return false
+			}
+			f = f64(num.bits)
 		case .Float:
 			f = transmute(f64)num.bits
 		case .Wide:

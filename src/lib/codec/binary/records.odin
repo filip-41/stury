@@ -376,3 +376,45 @@ record_walk :: proc(
 	r.pos, r.at = walked.hi, .After
 	return
 }
+
+// Returns the exact source slice of a whole root item (`doc.src[start:doc.root_close]`) for zero-copy
+// same-format emission, accounting for scalar prefix bytes via `bounds_fn` and root `.Tag_Number` facts.
+verbatim_root :: #force_inline proc "contextless" (
+	doc: ^tape.Document,
+	allowed_flags: tape.Doc_Flags,
+	needs_root_tag: bool,
+	$bounds_fn: proc "contextless" (src: []u8, root: tape.Token) -> (head, tail: u8),
+) -> (span: []u8, ok: bool) {
+	if doc.partial != nil || len(doc.nodes) == 0 || (doc.ext != nil && doc.ext.format != nil) {
+		return nil, false
+	}
+	if doc.flags - allowed_flags != {} || doc.root_close == 0 || doc.root_close > u64(len(doc.src)) || doc.nodes[0].role != .Value {
+		return nil, false
+	}
+	root := doc.nodes[0]
+	head, _ := bounds_fn(doc.src, root)
+	if root.lo < u64(head) {
+		return nil, false
+	}
+	start := root.lo - u64(head)
+	if .Tag_Number in doc.present && (start > 0 || needs_root_tag) {
+		has_root_tag := false
+		for f in tape.facts_of(doc, tape.ROOT) {
+			if f.kind == .Tag_Number {
+				if f.lo < start {
+					start = f.lo
+				}
+				has_root_tag = true
+			}
+		}
+		if needs_root_tag && !has_root_tag {
+			return nil, false
+		}
+	} else if needs_root_tag {
+		return nil, false
+	}
+	if start >= doc.root_close {
+		return nil, false
+	}
+	return doc.src[start:doc.root_close], true
+}

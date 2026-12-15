@@ -325,6 +325,9 @@ same_key_str :: #force_inline proc "contextless" (t: ^Hcl_Tree, k: Key_Span, nam
 
 @(private)
 same_key_span :: #force_inline proc "contextless" (t: ^Hcl_Tree, a, b: Key_Span) -> bool #no_bounds_check {
+	if ((a.spelling ~ b.spelling) & SPELLING_EXPR_KEY) != 0 {
+		return false
+	}
 	if intrinsics.expect(((a.spelling | b.spelling) & tape.SPELLING_DECODE) == 0, true) {
 		if a.n != b.n {
 			return false

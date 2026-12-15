@@ -1461,7 +1461,7 @@ scan_object_key :: proc(p: ^Parser, depth: int) -> (k: Key_Span, ok: bool) #no_b
 		if !pok {
 			return {}, false
 		}
-		return {lo = u64(start), n = u32(end - start)}, true
+		return {lo = u64(start), n = u32(end - start), spelling = SPELLING_EXPR_KEY}, true
 	}
 	if c >= '0' && c <= '9' {
 		tok, nok := scan_number_literal(p)
@@ -1477,7 +1477,7 @@ scan_object_key :: proc(p: ^Parser, depth: int) -> (k: Key_Span, ok: bool) #no_b
 			if !pok {
 				return {}, false
 			}
-			return {lo = ik.lo, n = u32(end - int(ik.lo))}, true
+			return {lo = ik.lo, n = u32(end - int(ik.lo)), spelling = SPELLING_EXPR_KEY}, true
 		}
 		return ik, true
 	}

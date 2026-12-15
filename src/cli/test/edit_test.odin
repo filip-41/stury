@@ -1770,3 +1770,129 @@ edit_and_fmt_in_place_two_phase_rollback_and_digest_guard :: proc(t: ^testing.T)
 		testing.expect_value(t, string(bd), "id;val\n1;ok\n")
 	}
 }
+
+@(test)
+edit_markup_grouped_list_and_cross_ref :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Grouped XML/HTML element list reverse moves attributes, nested elements, and CDATA together.
+	xml_src := `<root><items><item id="1"><name>One</name></item><item id="2"><name>Two</name></item><item id="3" class="hi"><name>Three</name></item></items></root>` + "\n"
+	xml_want := `<root><items><item id="3" class="hi"><name>Three</name></item><item id="2"><name>Two</name></item><item id="1"><name>One</name></item></items></root>` + "\n"
+	rxml := invoke_str({"--from", "xml", "edit", ".root.items.item |= reverse"}, xml_src)
+	defer run_out_destroy(&rxml)
+	testing.expect_value(t, rxml.code, 0)
+	testing.expect_value(t, rxml.stdout, xml_want)
+
+	xml_cdata_src := `<items><item id="1"><![CDATA[<a&b>]]></item><item id="2">Two</item></items>` + "\n"
+	rxml_cd := invoke_str({"--from", "xml", "edit", ".items.item |= reverse"}, xml_cdata_src)
+	defer run_out_destroy(&rxml_cd)
+	testing.expect_value(t, rxml_cd.code, 0)
+	testing.expect_value(t, rxml_cd.stdout, `<items><item id="2">Two</item><item id="1"><![CDATA[<a&b>]]></item></items>` + "\n")
+
+	html_src := `<ul><li data-id="1"><a href="/one">One</a></li><li data-id="2"><a href="/two">Two</a></li></ul>` + "\n"
+	rhtml := invoke_str({"--from", "html", "edit", ".html.body.ul.li |= reverse"}, html_src)
+	defer run_out_destroy(&rhtml)
+	testing.expect_value(t, rhtml.code, 0)
+	testing.expect_value(t, rhtml.stdout, `<ul><li data-id="2"><a href="/two">Two</a></li><li data-id="1"><a href="/one">One</a></li></ul>` + "\n")
+
+	// Combined insert + child/attr edits keep existing attributes and sibling CDATA intact.
+	src_obj := `<root><items><item id="1" lang="en"><name>One</name></item><item id="2"><name>Two</name></item></items></root>` + "\n"
+	robj := invoke_str({"--from", "xml", "edit", `.root.items.item += [{"name":"Three"}] | .root.items.item[0].name = "Changed"`}, src_obj)
+	defer run_out_destroy(&robj)
+	testing.expect_value(t, robj.code, 0)
+	testing.expect_value(t, robj.stdout, `<root><items><item id="1" lang="en"><name>Changed</name></item><item id="2"><name>Two</name></item><item><name>Three</name></item></items></root>` + "\n")
+
+	src_sc := `<root><item a="1" b="2">One</item><item c="3"><![CDATA[<x>&y]]></item></root>` + "\n"
+	rsc := invoke_str({"--from", "xml", "edit", `.root.item += ["Three"] | .root.item[0].&id = "99"`}, src_sc)
+	defer run_out_destroy(&rsc)
+	testing.expect_value(t, rsc.code, 0)
+	testing.expect_value(t, rsc.stdout, `<root><item a="1" b="2" id="99">One</item><item c="3"><![CDATA[<x>&y]]></item><item>Three</item></root>` + "\n")
+
+	src_rep := `<root><item id="1">One</item><item id="2">Two</item></root>` + "\n"
+	rrep := invoke_str({"--from", "xml", "edit", `.root.item = ["A", "B", "C"]`}, src_rep)
+	defer run_out_destroy(&rrep)
+	testing.expect_value(t, rrep.code, 0)
+	testing.expect_value(t, rrep.stdout, `<root><item>A</item><item>B</item><item>C</item></root>` + "\n")
+
+	rmap := invoke_str({"--from", "xml", "edit", `.root.item |= map(ascii_upcase)`}, src_rep)
+	defer run_out_destroy(&rmap)
+	testing.expect_value(t, rmap.code, 0)
+	testing.expect_value(t, rmap.stdout, `<root><item id="1">ONE</item><item id="2">TWO</item></root>` + "\n")
+
+	// Editing grouped children after cross-element assignment leaves source branch intact.
+	src_clone := `<root><a><item>old</item></a><b><item id="1">one</item><item id="2">two</item></b></root>` + "\n"
+	rclone := invoke_str({"--from", "xml", "edit", `.root.a = .root.b | .root.a.item |= map(ascii_upcase)`}, src_clone)
+	defer run_out_destroy(&rclone)
+	testing.expect_value(t, rclone.code, 0)
+	testing.expect_value(t, rclone.stdout, `<root><a><item>ONE</item><item>TWO</item></a><b><item id="1">one</item><item id="2">two</item></b></root>` + "\n")
+
+	// Cross-element assignment reconciles differing attributes (direct, fact-edited, and child-edited).
+	cross_src := `<root><a id="1" old="x"><n>1</n></a><b id="2" extra="y"><n>2</n><raw><![CDATA[<z>&w]]></raw></b></root>` + "\n"
+	rc1 := invoke_str({"--from", "xml", "edit", `.root.a = .root.b`}, cross_src)
+	defer run_out_destroy(&rc1)
+	testing.expect_value(t, rc1.code, 0)
+	testing.expect_value(t, rc1.stdout, `<root><a id="2" extra="y"><n>2</n><raw><![CDATA[<z>&w]]></raw></a><b id="2" extra="y"><n>2</n><raw><![CDATA[<z>&w]]></raw></b></root>` + "\n")
+
+	rc2 := invoke_str({"--from", "xml", "edit", `.root.a = (.root.b | .&id = "99")`}, cross_src)
+	defer run_out_destroy(&rc2)
+	testing.expect_value(t, rc2.code, 0)
+	testing.expect_value(t, rc2.stdout, `<root><a id="99" extra="y"><n>2</n><raw><![CDATA[<z>&w]]></raw></a><b id="2" extra="y"><n>2</n><raw><![CDATA[<z>&w]]></raw></b></root>` + "\n")
+
+	rc3 := invoke_str({"--from", "xml", "edit", `.root.a = (.root.b | .n = "9")`}, cross_src)
+	defer run_out_destroy(&rc3)
+	testing.expect_value(t, rc3.code, 0)
+	testing.expect_value(t, rc3.stdout, `<root><a id="2" extra="y"><n>9</n><raw><![CDATA[<z>&w]]></raw></a><b id="2" extra="y"><n>2</n><raw><![CDATA[<z>&w]]></raw></b></root>` + "\n")
+
+	// Reordering/inserting alongside element edits on a non-live Base_Ref array stays valid.
+	arr_src := `{"a":[],"b":[{"x":1},{"x":2}]}` + "\n"
+	ra1 := invoke_str({"--from", "json", "edit", `.a = .b | .a |= (reverse | .[0].x = 99)`}, arr_src)
+	defer run_out_destroy(&ra1)
+	testing.expect_value(t, ra1.code, 0)
+	testing.expect_value(t, ra1.stdout, `{"a":[{"x":99},{"x":1}],"b":[{"x":1},{"x":2}]}` + "\n")
+
+	ra2 := invoke_str({"--from", "json", "edit", `.a = .b | .a |= ([.[1]] + [.[0] | .x = 99] + [{"x":100}])`}, arr_src)
+	defer run_out_destroy(&ra2)
+	testing.expect_value(t, ra2.code, 0)
+	testing.expect_value(t, ra2.stdout, `{"a":[{"x":2},{"x":99},{"x":100}],"b":[{"x":1},{"x":2}]}` + "\n")
+}
+
+@(test)
+edit_markup_cdata_preserved_on_attr_edit :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Sibling CDATA stays verbatim on attribute edit (both without and with initial attributes).
+	sib_no_attr := `<root><a>One</a><raw><![CDATA[<x>&y]]></raw></root>` + "\n"
+	rsib1 := invoke_str({"--from", "xml", "edit", `.root.a.&id = "2"`}, sib_no_attr)
+	defer run_out_destroy(&rsib1)
+	testing.expect_value(t, rsib1.code, 0)
+	testing.expect_value(t, rsib1.stdout, `<root><a id="2">One</a><raw><![CDATA[<x>&y]]></raw></root>` + "\n")
+
+	sib_with_attr := `<root><a id="1">One</a><raw><![CDATA[<x>&y]]></raw></root>` + "\n"
+	rsib2 := invoke_str({"--from", "xml", "edit", `.root.a.&id = "2"`}, sib_with_attr)
+	defer run_out_destroy(&rsib2)
+	testing.expect_value(t, rsib2.code, 0)
+	testing.expect_value(t, rsib2.stdout, `<root><a id="2">One</a><raw><![CDATA[<x>&y]]></raw></root>` + "\n")
+
+	// Direct attribute edit and combined edits on a CDATA element preserve CDATA verbatim.
+	rdir := invoke_str({"--from", "xml", "edit", `.raw.&id = "1"`}, `<raw><![CDATA[<x>&y]]></raw>` + "\n")
+	defer run_out_destroy(&rdir)
+	testing.expect_value(t, rdir.code, 0)
+	testing.expect_value(t, rdir.stdout, `<raw id="1"><![CDATA[<x>&y]]></raw>` + "\n")
+
+	comb_src := `<root><raw id="1"><![CDATA[<x>&y]]></raw><other>ok</other></root>` + "\n"
+	rcomb := invoke_str({"--from", "xml", "edit", `.root.raw.&id = "2" | .root.other = "done"`}, comb_src)
+	defer run_out_destroy(&rcomb)
+	testing.expect_value(t, rcomb.code, 0)
+	testing.expect_value(t, rcomb.stdout, `<root><raw id="2"><![CDATA[<x>&y]]></raw><other>done</other></root>` + "\n")
+
+	ins_cd_src := `<root><item id="1"><![CDATA[<x>&y]]></item><item id="2">Two</item></root>` + "\n"
+	rins_cd := invoke_str({"--from", "xml", "edit", `.root.item += ["Three"] | .root.item[0].&id = "99"`}, ins_cd_src)
+	defer run_out_destroy(&rins_cd)
+	testing.expect_value(t, rins_cd.code, 0)
+	testing.expect_value(t, rins_cd.stdout, `<root><item id="99"><![CDATA[<x>&y]]></item><item id="2">Two</item><item>Three</item></root>` + "\n")
+
+	rq := invoke_str({"--from", "xml", `.root.raw.&id = "2" | .root.raw`}, comb_src)
+	defer run_out_destroy(&rq)
+	testing.expect_value(t, rq.code, 0)
+	testing.expect_value(t, strings.trim_space(rq.stdout), `"<x>&y"`)
+}

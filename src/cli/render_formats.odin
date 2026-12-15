@@ -536,8 +536,8 @@ watch_facts_for :: proc "contextless" (o: ^Options, cfg: ^Render_Config, sp: eng
 	sheet_subset: tape.Facts
 	if o.has_to && cfg.to_spec != nil {
 		if te, ok := engine.entry_of_spec(cfg.to_spec); ok && te.family == .Sheet {
-			// Token-mediated query writes emit cell values only (stripping formulas, merges, styles, hidden).
-			sheet_subset = {.Formula, .Merge, .Style, .Hidden}
+			// Token-mediated query writes emit cell values only (stripping formulas, merges, styles, hidden, tables, defined names, auto-filters).
+			sheet_subset = {.Formula, .Merge, .Style, .Hidden, .Table, .Defined_Name, .Auto_Filter}
 		}
 	}
 	if o.facts {
@@ -584,6 +584,9 @@ doc_subtree_dropped_facts :: proc "contextless" (doc: ^tape.Document, at: tape.N
 	if .Merged_Cells in doc.flags && .Merge not_in target_facts { flag_drop += {.Merge} }
 	if .Styled_Cells in doc.flags && .Style not_in target_facts { flag_drop += {.Style} }
 	if .Hidden_Content in doc.flags && .Hidden not_in target_facts { flag_drop += {.Hidden} }
+	if .Tables in doc.flags && .Table not_in target_facts { flag_drop += {.Table} }
+	if .Defined_Names in doc.flags && .Defined_Name not_in target_facts { flag_drop += {.Defined_Name} }
+	if .Auto_Filter in doc.flags && .Auto_Filter not_in target_facts { flag_drop += {.Auto_Filter} }
 	cand := doc.present - target_facts
 	if cand == {} { return flag_drop }
 	if at == tape.ROOT { return cand + flag_drop }

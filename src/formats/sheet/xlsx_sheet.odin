@@ -313,6 +313,10 @@ xlsx_parse_worksheet :: proc(
 							}
 						}
 					}
+				} else if loc == "autoFilter" && (xr.depth + (1 if tok.self_closing else 0)) == 2 {
+					wb.has_autofilter = true
+				} else if loc == "tablePart" && (xr.depth + (1 if tok.self_closing else 0)) == 3 {
+					wb.has_tables = true
 				}
 				continue
 			}

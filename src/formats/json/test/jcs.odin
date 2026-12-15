@@ -29,11 +29,16 @@ jcs_write_rfc8785_vectors :: proc(t: ^testing.T) {
 			.Json,
 			`{"ctrl":"\u0000\b\t\n\u000b\f\r\u001f","del":"` + "\x7f" + `","slash":"a/b/c","unicode":"é🚀"}`,
 		},
-		// Numbers §3.2.2.3 & Appendix B.
+		// Numbers §3.2.2.3 & Appendix B, including finite integers past 2^53.
 		{
 			`{"a":1e-6,"b":5e-7,"c":1e20,"d":1e21,"e":-0,"f":-0.0,"g":4.50,"h":333333333.3333333,"i":1.7976931348623157e+308,"j":5e-324}`,
 			.Json,
 			`{"a":0.000001,"b":5e-7,"c":100000000000000000000,"d":1e+21,"e":0,"f":0,"g":4.5,"h":333333333.3333333,"i":1.7976931348623157e+308,"j":5e-324}`,
+		},
+		{
+			`{"a":1000000000000000128,"b":-9223372036854775808,"c":9007199254740993,"d":-9007199254740993,"e":18446744073709551615,"f":9223372036854775807}`,
+			.Json,
+			`{"a":1000000000000000100,"b":-9223372036854776000,"c":9007199254740992,"d":-9007199254740992,"e":18446744073709552000,"f":9223372036854776000}`,
 		},
 		// Nested objects & arrays from JSON5 with comments, single quotes, trailing commas, unquoted keys.
 		{
@@ -116,7 +121,7 @@ jcs_write_refuses_invalid_options_and_values :: proc(t: ^testing.T) {
 	_, arr_bad := arr_err.(tape.Bad_Option)
 	testing.expect(t, arr_bad)
 
-	// Refused values: non-finite, overflow, 64-bit precision-loss integer, duplicates, invalid UTF-8.
+	// Refused values: non-finite, overflow, duplicates, invalid UTF-8.
 	refused_cases := [?]struct {
 		src:  string,
 		spec: json.Spec,
@@ -127,10 +132,6 @@ jcs_write_refuses_invalid_options_and_values :: proc(t: ^testing.T) {
 		{`[-Infinity]`, .Json5, {}},
 		{`[1e309]`, .Json, {}},
 		{`[-1e309]`, .Json, {}},
-		{`[9007199254740993]`, .Json, {}},
-		{`[-9007199254740993]`, .Json, {}},
-		{`[-9223372036854775808]`, .Json, {}},
-		{`[18446744073709551615]`, .Json, {}},
 		{`{"a":1,"a":2}`, .Json, {}},
 		{`{"\n":1,"\u000a":2}`, .Json, {}},
 		{`["\uD800"]`, .Json, {tolerate = {.Lone_Surrogate}}},

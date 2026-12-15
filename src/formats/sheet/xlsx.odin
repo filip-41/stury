@@ -77,10 +77,11 @@ Xlsx_Open_Ctx :: struct {
 	lax_utf8:       bool,
 	steps:          u64,
 	step_limit:     u64,
-	inflated_total: u64,
-	date_1904:      bool,
-	tolerated:      bool,
-	allocator:      runtime.Allocator,
+	inflated_total:    u64,
+	date_1904:         bool,
+	tolerated:         bool,
+	has_defined_names: bool,
+	allocator:         runtime.Allocator,
 }
 
 @(private)
@@ -155,7 +156,7 @@ xlsx_open_ctx :: proc(
 	wb_meta: Xlsx_Workbook_Meta
 	xlsx_workbook_meta_init(&wb_meta, allocator)
 	defer xlsx_workbook_meta_destroy(&wb_meta)
-	wb_tol := xlsx_parse_workbook_xml(wb_bytes, &ctx.refs, &ctx.date_1904, ctx.max_depth, ctx.lax_utf8, &ctx.steps, ctx.step_limit, allocator, &wb_meta if sopts.selector == .Defined_Name else nil) or_return
+	wb_tol := xlsx_parse_workbook_xml(wb_bytes, &ctx.refs, &ctx.date_1904, ctx.max_depth, ctx.lax_utf8, &ctx.steps, ctx.step_limit, allocator, &wb_meta if sopts.selector == .Defined_Name else nil, &ctx.has_defined_names) or_return
 	if wb_tol { ctx.tolerated = true }
 
 	// 3. Parse `xl/_rels/workbook.xml.rels` and resolve sheet + sharedStrings + styles target paths.
@@ -473,6 +474,9 @@ xlsx_parse :: proc(
 
 	wb.date_1904 = ctx.date_1904
 	if ctx.tolerated { wb.tolerated = true }
+	if len(ctx.selected) > 0 && ctx.has_defined_names {
+		wb.has_defined_names = true
+	}
 	z := &ctx.z
 	entry_buf := &ctx.entry_buf
 	refs := ctx.refs[:]
@@ -674,6 +678,7 @@ xlsx_parse_workbook_xml :: proc(
 	step_limit: u64,
 	allocator: runtime.Allocator,
 	meta: ^Xlsx_Workbook_Meta = nil,
+	has_defined_names: ^bool = nil,
 ) -> (tolerated: bool, err: tape.Error) {
 	xr: Xml_Reader
 	xml_reader_init(&xr, xml_bytes, max_depth, lax_utf8, steps, step_limit, allocator) or_return
@@ -727,26 +732,31 @@ xlsx_parse_workbook_xml :: proc(
 					fv := xml_attr_value(fc_attr, &scratch) or_return
 					meta.full_calc_on_load = xml_bool_true(fv)
 				}
-			} else if meta != nil && !in_defined_names && loc == "definedNames" && !tok.self_closing && xr.depth == 2 {
+			} else if !in_defined_names && loc == "definedNames" && !tok.self_closing && xr.depth == 2 {
 				in_defined_names = true
 				dn_parent_depth = xr.depth
-			} else if meta != nil && in_defined_names && !in_dn && loc == "definedName" && !tok.self_closing && xr.depth == dn_parent_depth + 1 {
-				attrs := xml_attrs(&xr)
-				if na, has_n := xml_find_attr(attrs, "name"); has_n {
-					nv := xml_attr_value(na, &scratch) or_return
-					delete(dn_name, allocator)
-					dn_name = ""
-					dn_name = strings.clone(nv, allocator) or_return
-					dn_local_id = -1
-					if lsa, has_ls := xml_find_attr(attrs, "localSheetId"); has_ls {
-						lsv := xml_attr_value(lsa, &scratch) or_return
-						if id_v, id_ok := parse_uint_range(lsv, 0, u64(max(int))); id_ok {
-							dn_local_id = int(id_v)
+			} else if in_defined_names && !in_dn && loc == "definedName" && (xr.depth + (1 if tok.self_closing else 0)) == dn_parent_depth + 1 {
+				if has_defined_names != nil {
+					has_defined_names^ = true
+				}
+				if meta != nil && !tok.self_closing {
+					attrs := xml_attrs(&xr)
+					if na, has_n := xml_find_attr(attrs, "name"); has_n {
+						nv := xml_attr_value(na, &scratch) or_return
+						delete(dn_name, allocator)
+						dn_name = ""
+						dn_name = strings.clone(nv, allocator) or_return
+						dn_local_id = -1
+						if lsa, has_ls := xml_find_attr(attrs, "localSheetId"); has_ls {
+							lsv := xml_attr_value(lsa, &scratch) or_return
+							if id_v, id_ok := parse_uint_range(lsv, 0, u64(max(int))); id_ok {
+								dn_local_id = int(id_v)
+							}
 						}
+						clear(&dn_buf)
+						in_dn = true
+						dn_depth = xr.depth
 					}
-					clear(&dn_buf)
-					in_dn = true
-					dn_depth = xr.depth
 				}
 			} else if !in_sheets && loc == "sheets" && !tok.self_closing && xr.depth == 2 {
 				in_sheets = true

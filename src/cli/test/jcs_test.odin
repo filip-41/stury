@@ -62,6 +62,22 @@ cli_jcs_fmt_query_and_check :: proc(t: ^testing.T) {
 	rc_file := invoke({"check", "--canonical-jcs", p})
 	defer run_out_destroy(&rc_file)
 	testing.expect_value(t, rc_file.code, 0)
+
+	// 4. Finite integers > 2^53 (JSON, CBOR, MessagePack) canonicalize per RFC 8785 and pass `check --canonical-jcs`.
+	big_want := `[1000000000000000100,-9223372036854776000,9007199254740992,18446744073709552000]`
+	for bc in ([?]struct {
+		args: []string,
+		src:  []u8,
+	}{
+		{{"fmt", "--to", "json:jcs"}, transmute([]u8)string(`[1000000000000000128,-9223372036854775808,9007199254740993,18446744073709551615]`)},
+		{{"fmt", "--from", "cbor", "--to", "json:jcs"}, testkit.hex("84 1b 0de0b6b3a7640080 3b 7fffffffffffffff 1b 0020000000000001 1b ffffffffffffffff")},
+		{{"fmt", "--from", "msgpack", "--to", "json:jcs"}, testkit.hex("94 cf 0de0b6b3a7640080 d3 8000000000000000 cf 0020000000000001 cf ffffffffffffffff")},
+	}) {
+		r := invoke(bc.args, bc.src); defer run_out_destroy(&r)
+		testing.expectf(t, r.code == 0 && r.stdout == big_want, "%v: code=%d got=%s stderr=%s", bc.args, r.code, r.stdout, r.stderr)
+		rc := invoke({"check", "--canonical-jcs"}, transmute([]u8)r.stdout); defer run_out_destroy(&rc)
+		testing.expect_value(t, rc.code, 0)
+	}
 }
 
 @(test)

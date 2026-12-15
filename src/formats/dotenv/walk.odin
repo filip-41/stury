@@ -18,7 +18,10 @@ import "stury:lib/core/tape"
 // Set on dotenv `.String` value tokens that `write_dotenv_fast` can copy verbatim without re-scanning:
 // no control bytes (`< 0x20`) or DEL (`0x7F`) on bare/double values, and no DEL (`0x7F`) on literal-quoted values.
 @(private)
+SPELLING_EXPORT :: u16(1) << 7 // key line carried an `export ` prefix
+@(private)
 SPELLING_CLEAN_VAL :: u16(1) << 14
+#assert(SPELLING_EXPORT & (tape.SPELLING_SHARED | tape.TEXT_STYLE | SPELLING_CLEAN_VAL) == 0)
 #assert(SPELLING_CLEAN_VAL & (tape.SPELLING_SHARED | tape.TEXT_STYLE) == 0)
 
 @(private = "file", rodata)
@@ -467,6 +470,7 @@ scan_bare_value :: proc "contextless" (src: []u8, val_start: int, allow_invalid_
 scan_key_and_eq :: #force_inline proc "contextless" (src: []u8, line_pos: int) -> (key_tok: tape.Token, eq_after: int, v: Verdict) #no_bounds_check {
 	n := len(src)
 	pos := line_pos
+	has_export := false
 	// Recognize `export` prefix ONLY when followed by horizontal whitespace (`' '` or `'\t'`) and NOT followed by `=`.
 	if pos + 6 < n &&
 		src[pos] == 'e' && src[pos + 1] == 'x' && src[pos + 2] == 'p' &&
@@ -475,6 +479,7 @@ scan_key_and_eq :: #force_inline proc "contextless" (src: []u8, line_pos: int) -
 		next := config.skip_hws(src, pos + 6, n)
 		if next >= n || src[next] != '=' {
 			pos = next
+			has_export = true
 		}
 	}
 	if pos >= n || !KEY_START[src[pos]] {
@@ -493,7 +498,8 @@ scan_key_and_eq :: #force_inline proc "contextless" (src: []u8, line_pos: int) -
 		}
 		return {}, eq_pos, bad(eq_pos, .Bad_Char, .Expected_Equals)
 	}
-	return {lo = u64(key_lo), n = u32(key_hi - key_lo), kind = .String, role = .Key, spelling = tape.SPELLING_ASCII}, eq_pos + 1, 0
+	sp := tape.SPELLING_ASCII | (SPELLING_EXPORT if has_export else 0)
+	return {lo = u64(key_lo), n = u32(key_hi - key_lo), kind = .String, role = .Key, spelling = sp}, eq_pos + 1, 0
 }
 
 // Streams `src` in a single zero-allocation pass into hook `h` (`on`).

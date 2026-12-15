@@ -185,7 +185,7 @@ fast_put_obj_key :: #force_inline proc(
 	kn := &nodes[key]
 	if in_body || (kn.spelling & tape.SPELLING_DECODE) == 0 {
 		raw := string(doc.src[kn.lo:][:kn.n])
-		if in_body || is_hcl_ident(raw) {
+		if in_body || is_hcl_ident(raw) || (kn.spelling & SPELLING_EXPR_KEY) != 0 {
 			if intrinsics.expect(kn.n <= 200, true) {
 				if uintptr(p) > uintptr(limit) {
 					buf, p, limit = config.fast_buf_grow(out, oom, buf, p, config.FAST_WRITE_SLOP)

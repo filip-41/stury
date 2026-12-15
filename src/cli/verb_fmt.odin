@@ -164,10 +164,10 @@ maybe_write_dropped_facts :: proc(o: ^Options, ci_rep: ^CI_Report, stderr_w: io.
 			is_sheet_target = true
 		}
 	}
-	// Spreadsheet writes are value-only: formulas, merges, styles, and hidden state from a source
-	// workbook never reach the output. Warn loudly (even without `--facts`) whenever a write to a
-	// spreadsheet target drops any of them.
-	xl_subset := eff & {.Formula, .Merge, .Style, .Hidden}
+	// Spreadsheet writes are value-only: formulas, merges, styles, hidden state, tables, defined names,
+	// and auto-filters from a source workbook never reach the output. Warn loudly (even without `--facts`)
+	// whenever a write to a spreadsheet target drops any of them.
+	xl_subset := eff & {.Formula, .Merge, .Style, .Hidden, .Table, .Defined_Name, .Auto_Filter}
 	if ci_rep != nil {
 		if is_sheet_target && xl_subset != {} {
 			label_buf: [128]u8
@@ -222,6 +222,9 @@ format_dropped_facts_labels :: proc(dropped: tape.Facts, buf: []u8) -> string {
 		{{.Link}, "links"},
 		{{.Style}, "styles"},
 		{{.Hidden}, "hidden state"},
+		{{.Table}, "tables"},
+		{{.Defined_Name}, "defined names"},
+		{{.Auto_Filter}, "auto-filters"},
 		{{.Absent}, "missing fields"},
 	}
 	sb := strings.builder_from_bytes(buf)
@@ -1642,8 +1645,8 @@ fmt_one_file :: proc(
 		report_fmt_safety_refusal(ci_rep, stderr_w, disp, "yaml_data_facts", "YAML formatting would drop comments, tags, anchors, or aliases; refusing (use `edit` or an explicit conversion to drop them)")
 		return EXIT_RUNTIME, false, false
 	}
-	if o.in_place && e.family == .Sheet && to_e.family == .Sheet && o.to_render == .None && (dropped & {.Formula, .Merge, .Style, .Hidden} != {}) {
-		report_fmt_safety_refusal(ci_rep, stderr_w, disp, "sheet_lossy", "in-place fmt on this spreadsheet would drop styles, merges, hidden content, or formulas; use `stury edit -i` or write to a new file with `-o`")
+	if o.in_place && e.family == .Sheet && to_e.family == .Sheet && o.to_render == .None && (dropped & {.Formula, .Merge, .Style, .Hidden, .Table, .Defined_Name, .Auto_Filter} != {}) {
+		report_fmt_safety_refusal(ci_rep, stderr_w, disp, "sheet_lossy", "in-place fmt on this spreadsheet would drop styles, merges, hidden content, formulas, tables, defined names, or auto-filters; use `stury edit -i` or write to a new file with `-o`")
 		return EXIT_RUNTIME, false, false
 	}
 	after_bytes := osink.total_written if stream_direct else u64(bytes.buffer_length(&buf))

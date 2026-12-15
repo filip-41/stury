@@ -315,6 +315,9 @@ FACT_NAMES := [tape.Fact_Kind]string {
 	.Merge            = "merge",
 	.Hidden           = "hidden",
 	.Link             = "link",
+	.Table            = "table",
+	.Defined_Name     = "defined_name",
+	.Auto_Filter      = "auto_filter",
 }
 
 @(private = "file")

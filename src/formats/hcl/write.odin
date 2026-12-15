@@ -77,6 +77,7 @@ W_Member :: struct {
 	pool_lo:  u32,    // offset into `Writing.key_pool` when `in_pool`
 	pool_n:   u32,
 	in_pool:  bool,
+	is_expr:  bool,
 }
 
 @(private = "file")
@@ -456,7 +457,11 @@ collect_children :: proc(t: ^Writing, node: tape.Node_Index, is_object: bool, in
 		if np != .Found {
 			break
 		}
-		m := W_Member{key = kn, value = vn}
+		m := W_Member{
+			key     = kn,
+			value   = vn,
+			is_expr = is_object && !in_body && t.is_hcl && kn != tape.NO_NODE && (doc.nodes[kn].spelling & SPELLING_EXPR_KEY) != 0,
+		}
 		if is_object {
 			kstr: string
 			kok: bool
@@ -520,11 +525,14 @@ collect_children :: proc(t: ^Writing, node: tape.Node_Index, is_object: bool, in
 			if sa != sb {
 				return sa < sb
 			}
+			if a.is_expr != b.is_expr {
+				return !a.is_expr
+			}
 			return a.value < b.value
 		}, &sctx)
 		if !t.native_clean {
 			for i := lo + 1; i < hi; i += 1 {
-				if member_name(t, t.members[i]) == member_name(t, t.members[i - 1]) {
+				if member_name(t, t.members[i]) == member_name(t, t.members[i - 1]) && t.members[i].is_expr == t.members[i - 1].is_expr {
 					dup_node := t.members[i].key if t.members[i].key != tape.NO_NODE else t.members[i].value
 					t.w.err = write.Refused{dup_node, .No_Spelling}
 					return 0, 0, 0, false
@@ -541,8 +549,9 @@ collect_children :: proc(t: ^Writing, node: tape.Node_Index, is_object: bool, in
 	if count < INDEXED_AFTER {
 		for i := lo + 1; i < hi; i += 1 {
 			si := member_name(t, t.members[i])
+			ei := t.members[i].is_expr
 			for j := lo; j < i; j += 1 {
-				if member_name(t, t.members[j]) == si {
+				if member_name(t, t.members[j]) == si && t.members[j].is_expr == ei {
 					dup_node := t.members[i].key if t.members[i].key != tape.NO_NODE else t.members[i].value
 					t.w.err = write.Refused{dup_node, .No_Spelling}
 					return 0, 0, 0, false
@@ -571,7 +580,7 @@ collect_children :: proc(t: ^Writing, node: tape.Node_Index, is_object: bool, in
 		h := int(tape.text_hash(transmute([]u8)name)) & mask
 		for t.dup_slots[h] != 0 {
 			prev := t.members[lo + int(t.dup_slots[h] - 1)]
-			if member_name(t, prev) == name {
+			if member_name(t, prev) == name && prev.is_expr == m.is_expr {
 				dup_node := m.key if m.key != tape.NO_NODE else m.value
 				t.w.err = write.Refused{dup_node, .No_Spelling}
 				return 0, 0, 0, false
@@ -1374,7 +1383,11 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 		}
 		if cur_is_obj {
 			kstr := member_name(&t, m)
-			if cur_kind == .Body || (is_hcl_ident(kstr) && (!opts.ascii || is_ascii_str(kstr))) {
+			if m.is_expr && opts.ascii && !is_ascii_str(kstr) {
+				t.w.err = write.Refused{m.key, .No_Spelling}
+				break
+			}
+			if cur_kind == .Body || m.is_expr || (is_hcl_ident(kstr) && (!opts.ascii || is_ascii_str(kstr))) {
 				put_str(out, kstr)
 			} else {
 				write_quoted_node(&t, m.key, kstr)

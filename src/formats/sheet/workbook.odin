@@ -164,6 +164,9 @@ Parsed_Workbook :: struct {
 	// A hidden blank row was seen but never materialized (leading blanks before the header in
 	// headed mode, or trailing blanks dropped at sheet end); still counts as hidden content.
 	has_hidden_blanks: bool,
+	has_tables:        bool, // a parsed worksheet referenced Excel Tables (`<tableParts>`)
+	has_defined_names: bool, // source workbook carried `<definedNames>` or `<table:named-expressions>`
+	has_autofilter:    bool, // a parsed sheet carried `<autoFilter>` or filter-button `<table:database-range>`
 	allocator:         runtime.Allocator,
 }
 

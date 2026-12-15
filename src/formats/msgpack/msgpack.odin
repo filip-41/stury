@@ -111,7 +111,7 @@ reads :: proc "contextless" (spec: Spec) -> ^tape.Reads {
 
 // Authored `(head, tail)` bytes around scalar token `t`'s payload. Never reads `src` (callers may pass `nil`).
 // General `ext` (`STR_EXT` has bits 11..13 = 0) and Timestamp (`is_timestamp`) return `(0, 0)` because their `ext` head is held as a `.Tag_Number` fact.
-@(private = "file")
+@(private)
 bounds :: proc "contextless" (src: []u8, t: tape.Token) -> (head, tail: u8) {
 	_ = src
 	if (t.kind != .String && t.kind != .Bytes) || is_timestamp(t) {

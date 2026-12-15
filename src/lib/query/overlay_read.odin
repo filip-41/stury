@@ -321,18 +321,14 @@ overlay_wrap_child :: proc(h: ^Heap, ob: ^Overlay_Block, ch: edit.Handle, cb: ta
 		if edit.node_kind(ob.ov, ch) >= .Array { return overlay_child_ref(ob, ch), .Ok }
 		if cn.state == .Replaced {
 			if cn.val.kind == .Base_Ref && cn.val.base_ref != tape.NO_NODE {
-				if len(cn.facts) == 0 && cn.base == cn.val.base_ref {
+				if len(cn.facts) == 0 {
 					return node_value_pinned(h, ob.doc_block, cn.val.base_ref)
 				}
-				if bt, needed := base_needs_decode(&ob.doc_block.doc, cn.val.base_ref); needed {
-					alloc := heap_allocator(h)
-					tk, derr := edit.decode_node_text_tmp(ob.ov.base, cn.val.base_ref, alloc)
-					if derr != nil { return NULL, overlay_fail_edit(h, derr) }
-					defer edit.free_tmp_text(tk, alloc)
-					br := cn.val.base_ref
-					val := edit.val_bytes(transmute([]u8)tk.text) if bt.kind == .Bytes else edit.val_string(tk.text)
-					if serr := edit.set(ob.ov, ch, val); serr != nil { return NULL, overlay_fail_edit(h, serr) }
-					if cn2, ok2 := edit.get_node(ob.ov, ch); ok2 { cn2.base_ref = br }
+				if cn.base == cn.val.base_ref {
+					cn.state = .Ancestor
+					cn.val = {}
+					cn.base_ref = tape.NO_NODE
+					ensure_overlay_decoded_scalar(h, ob, ch) or_return
 				}
 			}
 			return overlay_child_ref(ob, ch), .Ok
@@ -360,7 +356,7 @@ overlay_wrap_child :: proc(h: ^Heap, ob: ^Overlay_Block, ch: edit.Handle, cb: ta
 
 @(private, require_results)
 overlay_promote_fact_target :: proc(h: ^Heap, parent_v, step, cur: Value) -> (res: Value, status: Status) {
-	ob, ph, pn, ok := resolve_overlay(parent_v)
+	ob, ph, _, ok := resolve_overlay(parent_v)
 	if !ok { return cur, .Ok }
 	if cur.kind == .Overlay && cur.p == parent_v.p { return cur, .Ok }
 	ch, cb, found, is_str, idx := edit.NO_HANDLE, tape.NO_NODE, false, type_of(step) == .String, 0
@@ -375,14 +371,9 @@ overlay_promote_fact_target :: proc(h: ^Heap, parent_v, step, cur: Value) -> (re
 	if !found { return cur, .Ok }
 	target_h := ch
 	if target_h == edit.NO_HANDLE && cb != tape.NO_NODE {
+		step_val := tape.Step(tape.Name(text_of(step))) if is_str else tape.Step(tape.Index(idx))
 		herr: edit.Error
-		if edit.is_live_base_node(pn) {
-			target_h, herr = edit.handle_for_base(ob.ov, cb, ph)
-		} else if is_str {
-			target_h, herr = edit.set_member(ob.ov, ph, text_of(step), edit.val_base_ref(cb))
-		} else {
-			target_h, herr = edit.set_element(ob.ov, ph, idx, edit.val_base_ref(cb))
-		}
+		target_h, herr = edit.child_handle_for_edit(ob.ov, ph, step_val, ch, cb)
 		if herr != nil { release(h, cur); return NULL, overlay_fail_edit(h, herr) }
 	}
 	if target_h == edit.NO_HANDLE { return cur, .Ok }

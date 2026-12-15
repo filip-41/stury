@@ -713,3 +713,64 @@ cli_review_regressions_fragments_serve_where_and_out_sheet :: proc(t: ^testing.T
 		}
 	}
 }
+
+@(test)
+cli_sheet_tables_defined_names_autofilter_drop_warnings :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	xlsx_bytes := make_test_xlsx({
+		sheets = {{
+			name = "Sales",
+			body = `<dimension ref="A1:B3"/><sheetData>` +
+				`<row r="1"><c r="A1" t="inlineStr"><is><t>item</t></is></c><c r="B1" t="inlineStr"><is><t>qty</t></is></c></row>` +
+				`<row r="2"><c r="A2" t="inlineStr"><is><t>apple</t></is></c><c r="B2"><v>5</v></c></row>` +
+				`<row r="3"><c r="A3" t="inlineStr"><is><t>pear</t></is></c><c r="B3"><v>7</v></c></row>` +
+				`</sheetData><autoFilter ref="A1:B3"/><tableParts count="1"><tablePart r:id="rId1"/></tableParts>`,
+			rels = `<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/>`,
+		}},
+		defined_names = `<definedName name="SalesArea">Sales!$A$1:$B$3</definedName>`,
+		table_xml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="SalesTbl" displayName="SalesTbl" ref="A1:B3" headerRowCount="1" totalsRowCount="0"><autoFilter ref="A1:B3"/><tableColumns count="2"><tableColumn id="1" name="item"/><tableColumn id="2" name="qty"/></tableColumns></table>`,
+	})
+	defer delete(xlsx_bytes)
+	xlsx_f := write_tmp_file(t, dir, "sales.xlsx", xlsx_bytes); defer delete(xlsx_f)
+
+	for args in ([5][]string{
+		{"fmt", "--to", "xlsx", xlsx_f},
+		{"fmt", xlsx_f},
+		{"fmt", "--to", "ods", xlsx_f},
+		{"--to", "xlsx", ".", xlsx_f},
+		{"--sql", "--to", "xlsx", "SELECT item, qty FROM _", xlsx_f},
+	}) {
+		r := invoke(args); defer run_out_destroy(&r)
+		testing.expectf(t, r.code == 0 && strings.contains(r.stderr, "value-only") && strings.contains(r.stderr, "tables") && strings.contains(r.stderr, "defined names") && strings.contains(r.stderr, "auto-filters"), "expected all 3 drops for %v, got code=%d stderr=%s", args, r.code, r.stderr)
+	}
+	r_in := invoke({"fmt", "-i", xlsx_f}); defer run_out_destroy(&r_in)
+	testing.expect(t, r_in.code != 0, "fmt -i must refuse when workbook extras would be dropped")
+
+	dnaf_bytes := make_test_xlsx({
+		sheets = {{name = "Sales", body = `<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>item</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>apple</t></is></c></row></sheetData><autoFilter ref="A1:A2"/>`}},
+		defined_names = `<definedName name="SalesArea">Sales!$A$1:$A$2</definedName>`,
+	})
+	defer delete(dnaf_bytes)
+	dnaf_f := write_tmp_file(t, dir, "dnaf.xlsx", dnaf_bytes); defer delete(dnaf_f)
+	r_lossy := invoke({"fmt", "-i", dnaf_f}); defer run_out_destroy(&r_lossy)
+	testing.expect(t, r_lossy.code != 0 && strings.contains(r_lossy.stderr, "defined names"), r_lossy.stderr)
+
+	edited_f := join_path(t, dir, "edited.xlsx"); defer delete(edited_f)
+	re := invoke({"edit", `if .item == "apple" then .qty = 99 else . end`, "-o", edited_f, xlsx_f}); defer run_out_destroy(&re)
+	testing.expectf(t, re.code == 0 && re.stderr == "", "surgical edit must succeed silently: %s", re.stderr)
+	rinsp := invoke({"inspect", edited_f}); defer run_out_destroy(&rinsp)
+	testing.expectf(t, rinsp.code == 0 && strings.contains(rinsp.stdout, `"SalesTbl"`) && strings.contains(rinsp.stdout, `"SalesArea"`) && strings.contains(rinsp.stdout, `"has_auto_filter": true`), "surgical edit must preserve extras: %s", rinsp.stdout)
+	expect_cli(t, {"-c", "--table", "SalesTbl", ".qty", edited_f}, want_stdout = "99\n7\n")
+
+	ods_bytes := make_test_ods(
+		`<table:table table:name="Main"><table:table-row><table:table-cell office:value-type="string"><text:p>k</text:p></table:table-cell></table:table-row><table:table-row><table:table-cell office:value-type="float" office:value="1"/></table:table-row></table:table>` +
+		`<table:named-expressions><table:named-range table:name="MyRange" table:cell-range-address="$Main.$A$1:$A$2"/></table:named-expressions>` +
+		`<table:database-ranges><table:database-range table:name="db1" table:display-filter-buttons="true" table:target-range-address="Main.A1:Main.A2"/></table:database-ranges>`,
+	)
+	defer delete(ods_bytes)
+	ods_f := write_tmp_file(t, dir, "drops.ods", ods_bytes); defer delete(ods_f)
+	ro := invoke({"fmt", "--to", "xlsx", ods_f}); defer run_out_destroy(&ro)
+	testing.expectf(t, ro.code == 0 && strings.contains(ro.stderr, "value-only") && strings.contains(ro.stderr, "defined names") && strings.contains(ro.stderr, "auto-filters"), "expected defined names + auto-filters drops on ods -> xlsx, got: %s", ro.stderr)
+}

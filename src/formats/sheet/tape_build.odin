@@ -73,6 +73,15 @@ workbook_doc_flags :: proc "contextless" (wb: ^Parsed_Workbook) -> (flags: tape.
 	if workbook_has_hidden(wb) {
 		flags += {.Hidden_Content}
 	}
+	if wb.has_tables {
+		flags += {.Tables}
+	}
+	if wb.has_defined_names {
+		flags += {.Defined_Names}
+	}
+	if wb.has_autofilter {
+		flags += {.Auto_Filter}
+	}
 	return flags, present
 }
 

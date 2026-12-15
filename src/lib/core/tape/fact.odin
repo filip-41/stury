@@ -76,6 +76,11 @@ Fact_Kind :: enum u8 {
 	// Spreadsheet hyperlink URL or internal sheet target (e.g. `https://example.com` or `#Sheet2!A1`),
 	// spanned in `doc.src` when stored as a fact. Readable/writable via `.@link`.
 	Link,
+	// Never stored on a document: used by writers to report Excel Tables, defined names, or
+	// auto-filter metadata that a value-only spreadsheet write does not spell.
+	Table,
+	Defined_Name,
+	Auto_Filter,
 }
 
 // Packs the opening (`lead`) and closing (`tail`) delimiter byte lengths of a fact span (e.g. `<!--` and `-->`).

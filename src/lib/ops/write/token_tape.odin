@@ -192,7 +192,7 @@ token_tape_fact :: proc(t: ^Token_Tape, kind: tape.Fact_Kind, text: string) -> E
 	}
 	f := tape.Fact{lo = u64(texts_len), node = tape.Node_Index(len(t.nodes)), n = u32(len(text)), kind = kind}
 	switch kind {
-	case .Style, .Template_Syntax, .Name, .Namespace, .Content, .Absent, .Attribute, .Hidden:
+	case .Style, .Template_Syntax, .Name, .Namespace, .Content, .Absent, .Attribute, .Hidden, .Table, .Defined_Name, .Auto_Filter:
 		return tape.Bad_Option{"fact"}
 	case .Tag_Number:
 		num, ok := spell.number_strict(transmute([]u8)text, 0, u64(len(text)))
@@ -307,10 +307,11 @@ is_nonfinite_text :: #force_no_inline proc "contextless" (text: string) -> bool 
 }
 
 // Absorbs the workbook-extra flags of a source document into `t` (spreadsheet formulas, merged
-// cells, styled cells, hidden content), so `token_tape_document` preserves them and a later
-// spreadsheet write reports those extras as dropped instead of losing the warning in the tape.
+// cells, styled cells, hidden content, tables, defined names, auto-filters), so
+// `token_tape_document` preserves them and a later spreadsheet write reports those extras as
+// dropped instead of losing the warning in the tape.
 token_tape_absorb_flags :: proc(t: ^Token_Tape, flags: tape.Doc_Flags) {
-	t.flags += flags & {.Formulas, .Merged_Cells, .Styled_Cells, .Hidden_Content}
+	t.flags += flags & {.Formulas, .Merged_Cells, .Styled_Cells, .Hidden_Content, .Tables, .Defined_Names, .Auto_Filter}
 }
 
 // Resets a framed `t` for reuse, retaining its backing capacity. Precondition: `t.seq.framed && cap(t.nodes) >= 1`.

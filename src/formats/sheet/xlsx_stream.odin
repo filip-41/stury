@@ -201,10 +201,38 @@ xlsx_stream_try_open :: proc(
 	}
 	ws_bytes := zip_extract(&ctx.z, ws_entry, &ctx.entry_buf, opts.budget, &ctx.inflated_total, allocator) or_return
 
-	// Fall back to full parse if the worksheet carries merges or hyperlinks anywhere in the XML.
-	if bytes.index(ws_bytes, transmute([]u8)string("mergeCell")) >= 0 ||
-	   bytes.index(ws_bytes, transmute([]u8)string("hyperlink")) >= 0 {
-		return nil, false, nil
+	// Single-pass SIMD scan: fall back to full parse on merges, hyperlinks, tables, autoFilters, comments, or CDATA.
+	for i := 0; i < len(ws_bytes); {
+		rel := bytes.index_byte(ws_bytes[i:], '<')
+		if rel < 0 { break }
+		p := i + rel + 1
+		if p >= len(ws_bytes) { break }
+		if ws_bytes[p] == '!' && ((p + 2 < len(ws_bytes) && ws_bytes[p + 1] == '-' && ws_bytes[p + 2] == '-') ||
+		   (p + 7 < len(ws_bytes) && string(ws_bytes[p + 1:p + 8]) == "[CDATA[")) {
+			return nil, false, nil
+		}
+		if ws_bytes[p] != '/' && ws_bytes[p] != '?' && ws_bytes[p] != '!' {
+			for k := p; k < len(ws_bytes); k += 1 {
+				c := ws_bytes[k]
+				if c == ':' { p = k + 1; break }
+				if c <= ' ' || c == '>' || c == '/' || c == '<' { break }
+			}
+			rem := ws_bytes[p:]
+			if len(rem) > 9 {
+				switch rem[0] {
+				case 'm', 'h', 't':
+					tag := string(rem[:9])
+					if (tag == "mergeCell" || tag == "hyperlink" || tag == "tablePart") && (rem[9] <= ' ' || rem[9] == '/' || rem[9] == '>' || rem[9] == 's') {
+						return nil, false, nil
+					}
+				case 'a':
+					if len(rem) > 10 && string(rem[:10]) == "autoFilter" && (rem[10] <= ' ' || rem[10] == '/' || rem[10] == '>') {
+						return nil, false, nil
+					}
+				}
+			}
+		}
+		i = p
 	}
 
 	st, nerr := new(Xlsx_Stream, allocator)
@@ -215,6 +243,7 @@ xlsx_stream_try_open :: proc(
 	workbook_init(&st.wb, allocator)
 	st.wb.date_1904 = ctx.date_1904
 	st.wb.tolerated = ctx.tolerated
+	st.wb.has_defined_names = ctx.has_defined_names
 	defer if !opened || err != nil {
 		xlsx_stream_destroy(st)
 	}
@@ -852,6 +881,9 @@ xlsx_stream_build_row_doc :: proc(
 	}
 	if s.wb.has_missing_cached_formulas {
 		row_flags += {.Missing_Cached_Formulas}
+	}
+	if s.wb.has_defined_names {
+		row_flags += {.Defined_Names}
 	}
 	row_present: tape.Facts
 	has_row_f := len(override_formulas) > 0 || (override_formulas == nil && len(s.row_formulas) > 0) || len(s.active_arrays) > 0

@@ -576,3 +576,64 @@ xml_edit_base_ref_moves_hoist_xmlns_and_verify :: proc(t: ^testing.T) {
 		testing.expect_value(t, extra_uri, "urn:one")
 	}
 }
+
+@(test)
+xml_edit_grouped_replace_drops_stale_attrs_and_fact_only_cdata :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Replacing grouped elements with fresh values (`len(tails_j) == 0`) drops stale attributes on `occ[0]`.
+	testkit.expect_edit(
+		t, XML_EDIT_OPS,
+		`<r><item id="1" extra="a">One</item><item id="2">Two</item></r>`,
+		`<r><item>X</item><item>Y</item></r>`,
+		proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+			i0, _ := xml_named_pair(doc, "r", "item")
+			h0, _ := edit.handle_for_base(ov, i0)
+			e0, _ := edit.new_node(ov, edit.val_string("X"))
+			e1, _ := edit.new_node(ov, edit.val_string("Y"))
+			testing.expect_value(t, edit.set(ov, h0, edit.val_array({e0, e1})), nil)
+		},
+	)
+
+	// Replacing single base element with fresh array also drops stale attributes on `occ[0]`.
+	testkit.expect_edit(
+		t, XML_EDIT_OPS,
+		`<r><item id="1">One</item></r>`,
+		`<r><item>X</item><item>Y</item></r>`,
+		proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+			i0 := xml_node(doc, "r", "item")
+			h0, _ := edit.handle_for_base(ov, i0)
+			e0, _ := edit.new_node(ov, edit.val_string("X"))
+			e1, _ := edit.new_node(ov, edit.val_string("Y"))
+			testing.expect_value(t, edit.set(ov, h0, edit.val_array({e0, e1})), nil)
+		},
+	)
+
+	// Fact-only edit on a CDATA element preserves CDATA verbatim and does not report subtree content edits.
+	testkit.expect_edit(
+		t, XML_EDIT_OPS,
+		`<r><raw><![CDATA[<x>&y]]></raw></r>`,
+		`<r><raw id="1"><![CDATA[<x>&y]]></raw></r>`,
+		proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+			rn := xml_node(doc, "r", "raw")
+			hr, _ := edit.handle_for_base(ov, rn)
+			testing.expect_value(t, edit.set_fact(ov, hr, .Attribute, {"1"}, "id"), nil)
+			testing.expect(t, !edit.base_subtree_has_edits(ov, rn))
+		},
+	)
+
+	// Cross-element Container_Delta `Base_Ref` syncs attribute additions/removals on `<a>`.
+	testkit.expect_edit(
+		t, XML_EDIT_OPS,
+		`<r><a id="1" old="x"><n>1</n></a><b id="2" extra="y"><n>2</n></b></r>`,
+		`<r><a id="2" extra="y"><n>9</n></a><b id="2" extra="y"><n>2</n></b></r>`,
+		proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+			an := xml_node(doc, "r", "a")
+			bn := xml_node(doc, "r", "b")
+			ha, _ := edit.handle_for_base(ov, an)
+			testing.expect_value(t, edit.set(ov, ha, edit.val_base_ref(bn)), nil)
+			_, serr := edit.set_member(ov, ha, "n", edit.val_string("9"))
+			testing.expect_value(t, serr, nil)
+		},
+	)
+}

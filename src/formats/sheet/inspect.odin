@@ -1425,11 +1425,7 @@ ods_inspect_content_xml :: proc(
 								tr_s := xml_attr_value(tr_a, &scratch) or_return
 								sh_buf := make([dynamic]u8, allocator)
 								defer delete(sh_buf)
-								sh_part, has_sh, _, _, _, _, rok := parse_ods_cell_range(tr_s, &sh_buf)
-								if !rok || !has_sh {
-									dot := strings.index_byte(tr_s, '.')
-									sh_part = strings.trim(tr_s[:dot] if dot > 0 else "", "'$")
-								}
+								sh_part := ods_range_sheet_name(tr_s, &sh_buf)
 								for &sh in sheets_dyn {
 									if sh.name == sh_part && !sh.has_auto_filter {
 										sh.has_auto_filter = true

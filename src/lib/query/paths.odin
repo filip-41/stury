@@ -280,7 +280,7 @@ set_path :: proc(h: ^Heap, v, path, x: Value) -> (res: Value, status: Status) {
 	cur_root := v
 	if cur_root.kind == .Overlay {
 		cs: Status
-		cur_root, cs = ensure_unique_overlay(h, cur_root, int(x.kind == .Overlay && x.p == cur_root.p))
+		cur_root, cs = ensure_unique_overlay(h, cur_root, overlay_item_refs(x, cur_root.p))
 		if cs != .Ok {
 			release(h, x)
 			return NULL, cs
@@ -399,12 +399,12 @@ set_one_key_owned :: proc(h: ^Heap, t, key, x: Value) -> (res: Value, status: St
 
 @(private)
 doc_has_styles :: #force_inline proc "contextless" (d: ^Doc_Block) -> bool {
-	return d != nil && (.Styles in d.doc.flags || .Style in d.doc.present)
+	return d != nil && (.Styles in d.doc.flags || d.doc.present & {.Style, .Attribute} != {})
 }
 
 @(private, cold, require_results)
 promote_styled_node :: #force_no_inline proc(h: ^Heap, v: Value) -> (Value, Status) {
-	if d := (^Doc_Block)(v.p); doc_has_styles(d) && d.doc.partial == nil && uint(v.n) < uint(len(d.doc.nodes)) && d.doc.nodes[v.n].kind >= .Array {
+	if d := (^Doc_Block)(v.p); doc_has_styles(d) && d.doc.partial == nil && .Cut not_in d.doc.flags && uint(v.n) < uint(len(d.doc.nodes)) && d.doc.nodes[v.n].kind >= .Array {
 		return overlay_from_doc_origin(h, d, tape.Node_Index(v.n), v)
 	}
 	return v, .Ok
@@ -425,7 +425,7 @@ set_styled_node :: #force_no_inline proc(h: ^Heap, t: Value, key: string, idx: i
 
 @(private = "file", require_results)
 set_overlay_unique :: proc(h: ^Heap, t: Value, key: string, idx: int, is_member: bool, x: Value, overlay_depth: int) -> (Value, Status) {
-	out_ov, cs := ensure_unique_overlay(h, t, overlay_depth + int(x.kind == .Overlay && x.p == t.p))
+	out_ov, cs := ensure_unique_overlay(h, t, overlay_depth + overlay_item_refs(x, t.p))
 	if cs != .Ok {
 		release(h, x)
 		return NULL, cs

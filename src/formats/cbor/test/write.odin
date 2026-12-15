@@ -781,3 +781,64 @@ sorted_plain_write_oom_and_writer_drop :: proc(t: ^testing.T) {
 	w2: cbor.Writer
 	testing.expect_value(t, cbor.writer_start(&w2, {}, {}, mem.nil_allocator()), cbor.Write_Error(runtime.Allocator_Error.Out_Of_Memory))
 }
+
+// Streamed CBOR records (`records_scan` with `.Concatenated`, `.Elements`, `.Members`) slice only the record's bytes in
+// `verbatim_item` rather than duplicating `doc.src[0:]` when `doc.root_close == len(doc.src)`.
+@(test)
+cbor_records_scan_verbatim_slice_and_framing :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	whole_path := [1][]tape.Step{nil}
+	dem, derr := cbor.demand_of(whole_path[:], facts = true)
+	testing.expect_value(t, derr, nil)
+	defer cbor.destroy(&dem)
+
+	scan_and_write :: proc(t: ^testing.T, dem: ^tape.Demand, src: []u8, framing: tape.Framing, read_spec, write_spec: cbor.Spec, want_parts: [][]u8, label: string) {
+		r := cbor.records_open(src, framing, read_spec)
+		defer cbor.destroy(&r)
+
+		out_recs: [8]tape.Record
+		docs: [8]tape.Document
+		n := cbor.records_scan(&r, dem, out_recs[:], docs[:])
+		testing.expectf(t, r.err == nil && n == len(want_parts), "%s: err=%v n=%d want=%d", label, r.err, n, len(want_parts))
+		for i in 0 ..< n {
+			testing.expectf(t, out_recs[i].err == nil, "%s[%d]: rec err=%v", label, i, out_recs[i].err)
+			d := docs[i]
+			d.partial = nil // mirrors `exec_stream.eval_serial_batch` whole-record evaluation
+			got, dropped, werr := cbor.write(&d, write_spec)
+			defer delete(got)
+			testing.expectf(t, werr == nil && dropped == {}, "%s[%d]: werr=%v dropped=%v", label, i, werr, dropped)
+			testing.expectf(t, bytes.equal(got, want_parts[i]), "%s[%d]: got=% x want=% x", label, i, got, want_parts[i])
+		}
+	}
+
+	// 1. Concatenated scalars: `01 02 03` -> each record emits its single byte, never `01 02 03` on the last record.
+	p_scalars := [?][]u8{{0x01}, {0x02}, {0x03}}
+	scan_and_write(t, &dem, []u8{0x01, 0x02, 0x03}, .Concatenated, .Cbor, .Cbor, p_scalars[:], "concat-scalars")
+
+	// 2. Tagged CBOR stream: tag 1, self-describing CBOR BOM (55799 = D9 D9 F7), folded bignum (tag 2), indefinite string, indefinite array.
+	tagged_src := testkit.hex("c1 01 d9 d9 f7 62 6f 6b c2 49 010000000000000000 7f 61 61 61 62 ff 9f 01 02 ff")
+	p_tagged := [?][]u8{
+		testkit.hex("c1 01"),
+		testkit.hex("d9 d9 f7 62 6f 6b"),
+		testkit.hex("c2 49 010000000000000000"),
+		testkit.hex("7f 61 61 61 62 ff"),
+		testkit.hex("9f 01 02 ff"),
+	}
+	scan_and_write(t, &dem, tagged_src, .Concatenated, .Cbor, .Cbor, p_tagged[:], "concat-tagged-indef")
+
+	// 3. `cbor:preferred` re-encodes non-preferred stream (`18 01 18 02` -> `01 02`), and preserves preferred verbatim.
+	p_pref := [?][]u8{{0x01}, {0x02}}
+	scan_and_write(t, &dem, []u8{0x18, 0x01, 0x18, 0x02}, .Concatenated, .Cbor, .Preferred, p_pref[:], "concat-preferred-reencode")
+	scan_and_write(t, &dem, []u8{0x01, 0x02}, .Concatenated, .Preferred, .Preferred, p_pref[:], "concat-preferred-verbatim")
+
+	// 4. `.Elements` framing over definite and tagged arrays.
+	elem_src := testkit.hex("83 01 c1 02 62 68 69")
+	p_elem := [?][]u8{{0x01}, {0xC1, 0x02}, {0x62, 'h', 'i'}}
+	scan_and_write(t, &dem, elem_src, .Elements, .Cbor, .Cbor, p_elem[:], "elements-framing")
+
+	// 5. `.Members` framing over maps (last member ends at `len(src)`).
+	mem_src := testkit.hex("a2 61 61 01 61 62 c1 02")
+	p_mem := [?][]u8{{0x01}, {0xC1, 0x02}}
+	scan_and_write(t, &dem, mem_src, .Members, .Cbor, .Cbor, p_mem[:], "members-framing")
+}

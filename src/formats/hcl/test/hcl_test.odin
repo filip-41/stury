@@ -1668,30 +1668,37 @@ hcl_round2_edit_nested_del_dup_keys_multiline_comments_and_heredoc :: proc(t: ^t
 		testing.expect_value(tt, edit.rename_member(ov, rh, "b", "a"), nil)
 	}, .Format_Impossible, .Bad_Name, {}, alloc)
 
-	// 3. Multi-line `/* ... */` comment on deleted attribute and deleted block falls back cleanly to valid HCL!
-	if new_doc, res, ok := testkit.run_edit_doc(t, ops, "a = 1 /* multi\nline */\nb = 2\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+	// 3. Multi-line `/* ... */` comment on deleted attribute and deleted block refuses without `--reflow` and falls back cleanly with `reflow = true`!
+	del_a_fn :: proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
 		rh, _ := edit.ensure_root(ov)
 		testing.expect_value(tt, edit.del_member(ov, rh, "a"), nil)
-	}, {}, alloc); ok {
+	}
+	testkit.expect_edit_refusal(t, ops, "a = 1 /* multi\nline */\nb = 2\n", del_a_fn, .Layout_Conflict, .Layout_Reflow_Needed, {}, alloc)
+	if new_doc, res, ok := testkit.run_edit_doc(t, ops, "a = 1 /* multi\nline */\nb = 2\n", del_a_fn, {reflow = true}, alloc); ok {
 		defer tape.destroy_document(&new_doc)
 		defer edit.destroy_commit_result(&res)
 		testing.expect_value(t, hcl.validate(res.bytes), nil)
 		testing.expect(t, !strings.contains(string(res.bytes), "a = 1") && strings.contains(string(res.bytes), "b = 2"))
 	}
-	if new_doc, res, ok := testkit.run_edit_doc(t, ops, "/* multi\nline */ resource \"aws_instance\" \"web\" {\n  ami = \"ami-1\"\n}\nresource \"aws_instance\" \"db\" {\n  ami = \"ami-2\"\n}\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+	del_web_fn :: proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
 		testing.expect_value(tt, edit.del_path(ov, {tape.Name("resource"), tape.Name("aws_instance"), tape.Name("web")}), nil)
-	}, {}, alloc); ok {
+	}
+	web_src := "/* multi\nline */ resource \"aws_instance\" \"web\" {\n  ami = \"ami-1\"\n}\nresource \"aws_instance\" \"db\" {\n  ami = \"ami-2\"\n}\n"
+	testkit.expect_edit_refusal(t, ops, web_src, del_web_fn, .Layout_Conflict, .Layout_Reflow_Needed, {}, alloc)
+	if new_doc, res, ok := testkit.run_edit_doc(t, ops, web_src, del_web_fn, {reflow = true}, alloc); ok {
 		defer tape.destroy_document(&new_doc)
 		defer edit.destroy_commit_result(&res)
 		testing.expect_value(t, hcl.validate(res.bytes), nil)
 		testing.expect(t, !strings.contains(string(res.bytes), `"web"`) && strings.contains(string(res.bytes), `"db"`))
 	}
 
-	// 4. Inserting a non-indented `<<EOF` heredoc into an indented block falls back cleanly without indenting the heredoc body/marker.
-	if new_doc, res, ok := testkit.run_edit_doc(t, ops, "locals {\n  env = \"prod\"\n}\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+	// 4. Inserting a non-indented `<<EOF` heredoc into an indented block refuses without `--reflow` and falls back cleanly with `reflow = true`.
+	ins_heredoc_fn :: proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
 		_, serr := edit.set_path(ov, {tape.Name("locals"), tape.Name("msg")}, edit.val_raw("<<EOF\nhello\nEOF"))
 		testing.expect_value(tt, serr, nil)
-	}, {}, alloc); ok {
+	}
+	testkit.expect_edit_refusal(t, ops, "locals {\n  env = \"prod\"\n}\n", ins_heredoc_fn, .Layout_Conflict, .Layout_Reflow_Needed, {}, alloc)
+	if new_doc, res, ok := testkit.run_edit_doc(t, ops, "locals {\n  env = \"prod\"\n}\n", ins_heredoc_fn, {reflow = true}, alloc); ok {
 		defer tape.destroy_document(&new_doc)
 		defer edit.destroy_commit_result(&res)
 		testing.expect_value(t, hcl.validate(res.bytes), nil)
@@ -2009,4 +2016,142 @@ hcledit_delete_leading_and_floating_comments :: proc(t: ^testing.T) {
 		},
 		{}, alloc,
 	)
+}
+
+@(test)
+hcl_computed_keys_and_literal_container_surgical_edits :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+	ops := hcl_ops()
+
+	// 1. Computed object keys stay unquoted across fast write, general write, and reflow edit,
+	//    while quoted `"(var.region)"` stays distinct from computed `(var.region)`.
+	{
+		src := "m = {\n  (var.region) = \"us-east-1\"\n  \"(var.region)\" = \"lit\"\n  local.k = 1\n  fn() = 2\n  -a = 3\n  !a = 4\n}\n"
+		doc, err := hcl.build(transmute([]u8)src, .Hcl, {}, alloc)
+		testing.expect_value(t, err, nil)
+		defer tape.destroy_document(&doc)
+
+		fast_out, _, fwerr := hcl.write(&doc, .Hcl, {}, alloc)
+		testing.expect_value(t, fwerr, nil)
+		defer delete(fast_out, alloc)
+		testing.expect_value(t, string(fast_out), src)
+
+		gen_out, _, gwerr := hcl.write(&doc, .Hcl, {sort_keys = true}, alloc)
+		testing.expect_value(t, gwerr, nil)
+		defer delete(gen_out, alloc)
+		gen_s := string(gen_out)
+		testing.expect(t, strings.contains(gen_s, "  (var.region) = \"us-east-1\"\n"), gen_s)
+		testing.expect(t, strings.contains(gen_s, "  \"(var.region)\" = \"lit\"\n"), gen_s)
+		testing.expect(t, strings.contains(gen_s, "  local.k = 1\n"), gen_s)
+		testing.expect(t, strings.contains(gen_s, "  fn() = 2\n"), gen_s)
+		testing.expect(t, strings.contains(gen_s, "  -a = 3\n"), gen_s)
+		testing.expect(t, strings.contains(gen_s, "  !a = 4\n"), gen_s)
+
+		// Reflow edit preserves computed key `(var.region)` unquoted.
+		src_expr := "m = {\n  (var.region) = \"us-east-1\"\n  local.k = 1\n  fn() = 2\n  -a = 3\n  !a = 4\n}\n"
+		if ndoc, res, ok := testkit.run_edit_doc(t, ops, src_expr, proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+			_, serr := edit.set_path(ov, {tape.Name("m"), tape.Name("env")}, edit.val_string("prod"))
+			testing.expect_value(tt, serr, nil)
+		}, {reflow = true}, alloc); ok {
+			defer tape.destroy_document(&ndoc)
+			defer edit.destroy_commit_result(&res)
+			rs := string(res.bytes)
+			testing.expect(t, strings.contains(rs, "  (var.region) = \"us-east-1\"\n"), rs)
+			testing.expect(t, strings.contains(rs, "  local.k = 1\n"), rs)
+			testing.expect(t, strings.contains(rs, "  fn() = 2\n"), rs)
+			testing.expect(t, strings.contains(rs, "  -a = 3\n"), rs)
+			testing.expect(t, strings.contains(rs, "  !a = 4\n"), rs)
+			testing.expect(t, strings.contains(rs, "  env = \"prod\"\n"), rs)
+		}
+	}
+
+	// 2. Surgical add and value edit inside multiline `tags = { ... }` preserves blank lines, `=` alignment, and computed keys.
+	{
+		src := "" +
+			"tags = {\n" +
+			"  Name        = \"web\"\n" +
+			"  Env         = \"prod\"\n" +
+			"\n" +
+			"  (var.extra) = \"dyn\"\n" +
+			"}\n"
+		want := "" +
+			"tags = {\n" +
+			"  Name        = \"web\"\n" +
+			"  Env         = \"staging\"\n" +
+			"\n" +
+			"  (var.extra) = \"dyn\"\n" +
+			"  Team = \"infra\"\n" +
+			"}\n"
+		testkit.expect_edit(t, ops, src, want, proc(tt: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+			_, e1 := edit.set_path(ov, {tape.Name("tags"), tape.Name("Env")}, edit.val_string("staging"))
+			testing.expect_value(tt, e1, nil)
+			_, e2 := edit.set_path(ov, {tape.Name("tags"), tape.Name("Team")}, edit.val_string("infra"))
+			testing.expect_value(tt, e2, nil)
+		}, {}, alloc)
+	}
+
+	// 3. Surgical edits inside single-line and multiline literal arrays & objects (comma preservation + reordering).
+	testkit.expect_edit(t, ops, "ports = [\n  80,\n  443\n]\n", "ports = [\n  80,\n  443,\n  8080\n]\n", proc(tt: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		pn, _ := hcl_at(doc, tape.Name("ports"))
+		ph, herr := edit.handle_for_base(ov, pn)
+		testing.expect_value(tt, herr, nil)
+		_, e1 := edit.insert_element(ov, ph, -1, edit.val_int(8080))
+		testing.expect_value(tt, e1, nil)
+	}, {}, alloc)
+	testkit.expect_edit(t, ops, "ports = [\n  80,\n  443,\n]\n", "ports = [\n  80,\n  443,\n  8080,\n]\n", proc(tt: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		pn, _ := hcl_at(doc, tape.Name("ports"))
+		ph, herr := edit.handle_for_base(ov, pn)
+		testing.expect_value(tt, herr, nil)
+		_, e1 := edit.insert_element(ov, ph, -1, edit.val_int(8080))
+		testing.expect_value(tt, e1, nil)
+	}, {}, alloc)
+	testkit.expect_edit(t, ops, "ports = [80, 443]\n", "ports = [443, 80]\n", proc(tt: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		pn, _ := hcl_at(doc, tape.Name("ports"))
+		ph, herr := edit.handle_for_base(ov, pn)
+		testing.expect_value(tt, herr, nil)
+		testing.expect_value(tt, edit.reorder(ov, ph, {1, 0}), nil)
+	}, {}, alloc)
+	testkit.expect_edit(t, ops, "tags = { a = 1, b = 2 }\n", "tags = { b = 2, a = 1 }\n", proc(tt: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		tn, _ := hcl_at(doc, tape.Name("tags"))
+		th, herr := edit.handle_for_base(ov, tn)
+		testing.expect_value(tt, herr, nil)
+		testing.expect_value(tt, edit.reorder(ov, th, {1, 0}), nil)
+	}, {}, alloc)
+
+	// 4. Replacing root requires `--reflow` (`.Layout_Reflow_Needed` when `!opts.reflow`).
+	testkit.expect_edit_refusal(t, ops, "a = 1\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, serr := edit.set_path(ov, nil, edit.val_object())
+		testing.expect_value(tt, serr, nil)
+	}, .Layout_Conflict, .Layout_Reflow_Needed, {}, alloc)
+
+	// 5. Coexisting computed `(var.region)` and quoted `"(var.region)"` succeed in non-reflow surgical edit,
+	//    and `hcl.write` with `opts.ascii` refuses non-ASCII computed expression keys with `.No_Spelling`.
+	{
+		co_src := "tags = {\n  (var.region) = \"us-east-1\"\n  \"(var.region)\" = \"lit\"\n  env = \"dev\"\n}\n"
+		co_want := "tags = {\n  (var.region) = \"us-east-1\"\n  \"(var.region)\" = \"lit\"\n  env = \"prod\"\n}\n"
+		testkit.expect_edit(t, ops, co_src, co_want, proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+			_, serr := edit.set_path(ov, {tape.Name("tags"), tape.Name("env")}, edit.val_string("prod"))
+			testing.expect_value(tt, serr, nil)
+		}, {}, alloc)
+
+		non_ascii_src := "m = {\n  (var.caf\xc3\xa9) = 1\n}\n"
+		ndoc, nerr := hcl.build(transmute([]u8)non_ascii_src, .Hcl, {}, alloc)
+		testing.expect_value(t, nerr, nil)
+		defer tape.destroy_document(&ndoc)
+		aout, _, aerr := hcl.write(&ndoc, .Hcl, {ascii = true}, alloc)
+		defer delete(aout, alloc)
+		ref, is_ref := aerr.(write.Refused)
+		testing.expect(t, is_ref && ref.why == .No_Spelling, "expected .No_Spelling under opts.ascii for non-ASCII computed key")
+
+		// Non-ASCII identifier key in a literal object quotes & `\uXXXX`-escapes under `opts.ascii = true`.
+		id_src := "m = {\n  caf\xc3\xa9 = 1\n}\n"
+		idoc, ierr := hcl.build(transmute([]u8)id_src, .Hcl, {}, alloc)
+		testing.expect_value(t, ierr, nil)
+		defer tape.destroy_document(&idoc)
+		iout, _, iwerr := hcl.write(&idoc, .Hcl, {ascii = true}, alloc)
+		testing.expect_value(t, iwerr, nil)
+		defer delete(iout, alloc)
+		testing.expect(t, strings.contains(string(iout), `"caf\u00e9" = 1`), string(iout))
+	}
 }

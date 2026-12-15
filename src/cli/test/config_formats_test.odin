@@ -172,3 +172,35 @@ cli_hcl_template_syntax_fact_and_roundtrip :: proc(t: ^testing.T) {
 
 	expect_cli(t, {"--from", "hcl", "--to", "json", "--facts", "."}, stdin_text = src, stderr_contains = "template syntax")
 }
+
+@(test)
+cli_hcl_ini_dotenv_surgical_edit_and_reflow_gates :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. HCL computed keys stay unquoted across `fmt`, surgical `edit`, and `edit --reflow`;
+	//    literal `{ ... }` / `[ ... ]` surgical edits preserve alignment, blank lines, and commas;
+	//    root-body reorder requires `--reflow`.
+	hcl_src := "# hdr\n\ntags = {\n  env          = \"dev\"\n  (var.region) = \"us-east-1\"\n  local.k      = \"v\"\n  fn()         = \"x\"\n  -a           = 1\n  !a           = true\n}\n\nports = [\n  80,\n  443,\n]\n"
+	expect_cli(t, {"fmt", "--from", "hcl"}, stdin_text = hcl_src, stdout_contains = "(var.region)")
+	expect_cli(t, {"edit", "--from", "hcl", `.tags.env = "prod" | .tags.team = "infra" | .ports += [8080]`},
+		stdin_text = hcl_src,
+		want_stdout = "# hdr\n\ntags = {\n  env          = \"prod\"\n  (var.region) = \"us-east-1\"\n  local.k      = \"v\"\n  fn()         = \"x\"\n  -a           = 1\n  !a           = true\n  team = \"infra\"\n}\n\nports = [\n  80,\n  443,\n  8080,\n]\n")
+	expect_cli(t, {"edit", "--from", "hcl", "--reflow", `.tags.team = "infra"`}, stdin_text = hcl_src, stdout_contains = "local.k = \"v\"")
+	expect_cli(t, {"edit", "--from", "hcl", `to_entries | reverse | from_entries`}, stdin_text = "a = 1\nb = 2\n", want_code = 5, stderr_contains = "--reflow")
+	expect_cli(t, {"edit", "--from", "hcl", "--reflow", `to_entries | reverse | from_entries`}, stdin_text = "a = 1\nb = 2\n", want_stdout = "b = 2\na = 1\n")
+
+	// 2. INI surgical reorder preserves `;`, `:`, indent, comments, and blank lines; reopened sections require `--reflow`.
+	ini_src := "; top\n  a: 1\n\n[s1]\n; k1 note\n  k1: v1\n  k2: v2\n"
+	expect_cli(t, {"edit", "--from", "ini", `.s1 |= (to_entries | reverse | from_entries)`},
+		stdin_text = ini_src,
+		want_stdout = "; top\n  a: 1\n\n[s1]\n  k2: v2\n; k1 note\n  k1: v1\n")
+	reopened := "[a]\nk1 = 1\n[b]\nk2 = 2\n[a]\nk3 = 3\n"
+	expect_cli(t, {"edit", "--from", "ini", `to_entries | reverse | from_entries`}, stdin_text = reopened, want_code = 5, stderr_contains = "--reflow")
+	expect_cli(t, {"edit", "--from", "ini", "--reflow", `to_entries | reverse | from_entries`}, stdin_text = reopened, stdout_contains = "[b]\n")
+
+	// 3. Dotenv preserves header comments, `export `, and earlier duplicates on append & non-duplicate reorder.
+	env_dup := "# header comment\nexport A=1\nexport B=2\nA=3\n"
+	expect_cli(t, {"fmt", "--from", "dotenv"}, stdin_text = env_dup, want_stdout = env_dup)
+	expect_cli(t, {"edit", "--from", "dotenv", `.C = "4"`}, stdin_text = env_dup, want_stdout = "# header comment\nexport A=1\nexport B=2\nA=3\nC=4\n")
+	expect_cli(t, {"edit", "--from", "dotenv", `to_entries | reverse | from_entries`}, stdin_text = "# hdr\n\nexport A=1\nB=2\n", want_stdout = "# hdr\n\nB=2\nexport A=1\n")
+}

@@ -1670,14 +1670,23 @@ engine_jcs_format_write_and_validate :: proc(t: ^testing.T) {
 	_, is_bad := bad_yaml.(tape.Bad_Option)
 	testing.expect(t, is_bad)
 
-	// 3. Refusal message for precision-loss integer and duplicate key under JCS.
-	pdoc, perr := engine.build(transmute([]u8)string(`[9007199254740993]`), json.Spec.Json)
+	// 3. Large finite integers canonicalize via ES6 `Number::toString` and pass `validate_jcs`; overflow refuses cleanly.
+	pdoc, perr := engine.build(transmute([]u8)string(`[9007199254740993,1000000000000000128,-9223372036854775808,18446744073709551615]`), json.Spec.Json)
 	testing.expect_value(t, perr, nil)
 	defer tape.destroy_document(&pdoc)
-	_, _, pwerr := engine.write(&pdoc, json.Spec.Json, {jcs = true})
-	pref, is_pref := pwerr.(write.Refused)
-	testing.expect(t, is_pref)
-	testing.expect(t, strings.contains(engine.write_refusal_message(pref, &pdoc, json.Spec.Json), "precision loss"))
+	pout, _, pwerr := engine.write(&pdoc, json.Spec.Json, {jcs = true})
+	testing.expect_value(t, pwerr, nil)
+	defer delete(pout)
+	testing.expect_value(t, string(pout), `[9007199254740992,1000000000000000100,-9223372036854776000,18446744073709552000]`)
+	testing.expect_value(t, engine.validate_jcs(pout), nil)
+
+	odoc, oerr := engine.build(transmute([]u8)string(`[1e309]`), json.Spec.Json)
+	testing.expect_value(t, oerr, nil)
+	defer tape.destroy_document(&odoc)
+	_, _, owerr := engine.write(&odoc, json.Spec.Json, {jcs = true})
+	oref, is_oref := owerr.(write.Refused)
+	testing.expect(t, is_oref)
+	testing.expect(t, strings.contains(engine.write_refusal_message(oref, &odoc, json.Spec.Json), "non-finite"))
 
 	// 4. `engine.validate_jcs` rejects uncanonical JSON.
 	testing.expect(t, engine.validate_jcs(transmute([]u8)string(`{"b":1,"a":2}`)) != nil)

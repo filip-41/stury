@@ -2257,3 +2257,124 @@ xlsx_col_missing_min_skip_hidden_cols_trim_and_explicit_tag_dropped :: proc(t: ^
 		testing.expectf(t, .Tag in dropped, "sheet.write %v must preserve .Tag in dropped when explicit non-date tags exist", sp)
 	}
 }
+
+@(test)
+workbook_tables_defined_names_and_autofilter_drop_flags :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. XLSX full build + write + token_tape + streaming records all surface `.Tables`,
+	//    `.Defined_Names`, `.Auto_Filter` (and report `.Table`, `.Defined_Name`, `.Auto_Filter`).
+	tbl_xml := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="SalesTbl" displayName="SalesTbl" ref="A1:B2" headerRowCount="1" totalsRowCount="0"><tableColumns count="2"><tableColumn id="1" name="item"/><tableColumn id="2" name="qty"/></tableColumns></table>`
+	s1_rels := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/></Relationships>`
+	ws_rich := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">` +
+		`<dimension ref="A1:B2"/><sheetData>` +
+		`<row r="1"><c r="A1" t="inlineStr"><is><t>item</t></is></c><c r="B1" t="inlineStr"><is><t>qty</t></is></c></row>` +
+		`<row r="2"><c r="A2" t="inlineStr"><is><t>apple</t></is></c><c r="B2"><v>5</v></c></row>` +
+		`</sheetData><autoFilter ref="A1:B2"/><tableParts count="1"><tablePart r:id="rId1"/></tableParts></worksheet>`
+	zb := make_minimal_xlsx(
+		ws_rich,
+		wb_extra = `<definedNames><definedName name="SalesArea">Sales!$A$1:$B$2</definedName></definedNames>`,
+		extra_entries = {
+			{name = "xl/worksheets/_rels/sheet1.xml.rels", data = transmute([]u8)s1_rels, deflate_entry = true},
+			{name = "xl/tables/table1.xml", data = transmute([]u8)tbl_xml, deflate_entry = true},
+		},
+		name = "Sales",
+	)
+	defer delete(zb)
+
+	doc, berr := sheet.build(zb, .Xlsx)
+	testing.expectf(t, berr == nil, "build failed: %v", berr)
+	defer tape.destroy(&doc)
+	testing.expect(t, .Tables in doc.flags && .Defined_Names in doc.flags && .Auto_Filter in doc.flags, "all 3 flags must be set")
+
+	for sp in ([2]sheet.Spec{.Xlsx, .Ods}) {
+		bin, dropped, werr := sheet.write(&doc, sp)
+		testing.expectf(t, werr == nil, "write %v failed: %v", sp, werr)
+		defer delete(bin)
+		testing.expect_value(t, dropped, tape.Facts{.Table, .Defined_Name, .Auto_Filter})
+	}
+	bin_af, dropped_af, werr_af := sheet.write(&doc, .Xlsx, {format = sheet.Sheet_Options{flags = {.Auto_Filter}}})
+	testing.expectf(t, werr_af == nil, "write xlsx with autofilter failed: %v", werr_af)
+	defer delete(bin_af)
+	testing.expect_value(t, dropped_af, tape.Facts{.Table, .Defined_Name, .Auto_Filter})
+
+	tt: ops_write.Token_Tape
+	testing.expect_value(t, ops_write.token_tape_start(&tt, false, 0, context.allocator), nil)
+	defer ops_write.token_tape_drop(&tt)
+	testing.expect_value(t, ops_write.tokens_of(&doc, tape.ROOT, &tt, ops_write.token_tape_take, context.allocator), nil)
+	ops_write.token_tape_absorb_flags(&tt, doc.flags)
+	tdoc, derr := ops_write.token_tape_document(&tt)
+	testing.expectf(t, derr == nil, "token_tape_document failed: %v", derr)
+	tbin, tdropped, twerr := sheet.write(&tdoc, .Xlsx)
+	defer delete(tbin)
+	testing.expectf(t, twerr == nil, "token tape write failed: %v", twerr)
+	testing.expect_value(t, tdropped, tape.Facts{.Table, .Defined_Name, .Auto_Filter})
+
+	// Streaming `records_open` preserves all 3 flags, ignores literal `"autoFilter"`/`"tablePart"` text,
+	// and does not leak hidden-sheet tables/autoFilter when `.Skip_Hidden_Sheets` is set.
+	rec := sheet.records_open(zb, .Elements, .Xlsx)
+	defer tape.destroy(&rec)
+	sdocs: [2]tape.Document
+	ssrc: [2]tape.Record
+	sn := sheet.records_scan(&rec, nil, ssrc[:], sdocs[:])
+	testing.expectf(t, rec.err == nil && sn == 1, "expected 1 streamed row, got sn=%d err=%v", sn, rec.err)
+	if sn >= 1 {
+		testing.expect(t, .Tables in sdocs[0].flags && .Defined_Names in sdocs[0].flags && .Auto_Filter in sdocs[0].flags, "streamed doc must carry all 3 flags")
+	}
+
+	zb_lit := make_minimal_xlsx(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:B2"/><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>col</t></is></c><c r="B1" t="inlineStr"><is><t>v</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>autoFilter</t></is></c><c r="B2" t="inlineStr"><is><t>tablePart</t></is></c></row></sheetData></worksheet>`)
+	defer delete(zb_lit)
+	rec_lit := sheet.records_open(zb_lit, .Elements, .Xlsx)
+	defer tape.destroy(&rec_lit)
+	sn_lit := sheet.records_scan(&rec_lit, nil, ssrc[:], sdocs[:])
+	testing.expect(t, rec_lit.err == nil && sn_lit == 1 && .Tables not_in sdocs[0].flags && .Auto_Filter not_in sdocs[0].flags, "literal text must not false-positive")
+
+	zb_cmt := make_minimal_xlsx(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:A2"/><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>k</t></is></c></row><row r="2"><c r="A2"><v>1</v></c></row></sheetData><autoFilter ref="A1:A2"/><!-- </sheetData> --></worksheet>`)
+	defer delete(zb_cmt)
+	rec_cmt := sheet.records_open(zb_cmt, .Elements, .Xlsx)
+	defer tape.destroy(&rec_cmt)
+	sn_cmt := sheet.records_scan(&rec_cmt, nil, ssrc[:], sdocs[:])
+	testing.expect(t, rec_cmt.err == nil && sn_cmt == 1 && .Auto_Filter in sdocs[0].flags, "trailing comment containing </sheetData> must still detect autoFilter")
+
+	ws_vis := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:A2"/><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>x</t></is></c></row><row r="2"><c r="A2"><v>1</v></c></row></sheetData></worksheet>`
+	zb_hid := make_xlsx_book({{name = "Hid", xml = ws_rich, state = "hidden"}, {name = "Vis", xml = ws_vis}})
+	defer delete(zb_hid)
+	hdoc, herr := sheet.build(zb_hid, .Xlsx, {format = sheet.Sheet_Options{all_sheets = true, flags = {.Skip_Hidden_Sheets}}})
+	testing.expectf(t, herr == nil, "hidden skip build failed: %v", herr)
+	defer tape.destroy(&hdoc)
+	testing.expect(t, .Tables not_in hdoc.flags && .Auto_Filter not_in hdoc.flags, "skipped hidden sheet must not leak flags")
+
+	rec_hid := sheet.records_open(zb_hid, .Elements, .Xlsx, {format = sheet.Sheet_Options{flags = {.Skip_Hidden_Sheets}}})
+	defer tape.destroy(&rec_hid)
+	sn_hid := sheet.records_scan(&rec_hid, nil, ssrc[:], sdocs[:])
+	testing.expect(t, rec_hid.err == nil && sn_hid == 1 && .Tables not_in sdocs[0].flags && .Auto_Filter not_in sdocs[0].flags, "streamed skip-hidden must not leak flags")
+
+	// 2. ODS `<table:named-expressions>` and `<table:database-ranges>` with filter buttons.
+	ozb := make_ods_book(
+		`<table:table table:name="Vis"><table:table-row><table:table-cell office:value-type="string"><text:p>k</text:p></table:table-cell></table:table-row><table:table-row><table:table-cell office:value-type="float" office:value="1"/></table:table-row></table:table>` +
+		`<table:table table:name="Hid" table:style-name="ta_hid"><table:table-row><table:table-cell office:value-type="string"><text:p>h</text:p></table:table-cell></table:table-row><table:table-row><table:table-cell office:value-type="float" office:value="2"/></table:table-row></table:table>` +
+		`<table:named-expressions><table:named-range table:name="MyRange" table:cell-range-address="$Vis.$A$1:$A$2"/></table:named-expressions>` +
+		`<table:database-ranges><table:database-range table:name="db_off" table:display-filter-buttons="false" table:target-range-address="Vis.A1:Vis.A2"/><table:database-range table:name="db_hid" table:display-filter-buttons="true" table:target-range-address="Hid.A1:Hid.A2"/></table:database-ranges>`,
+		auto_styles = `<style:style style:name="ta_hid" style:family="table"><style:table-properties table:display="false"/></style:style>`,
+	)
+	defer delete(ozb)
+	odoc_vis, oerr_vis := sheet.build(ozb, .Ods, {format = sheet.Sheet_Options{all_sheets = true, flags = {.Skip_Hidden_Sheets}}})
+	testing.expectf(t, oerr_vis == nil, "ods vis build failed: %v", oerr_vis)
+	defer tape.destroy(&odoc_vis)
+	testing.expect(t, .Defined_Names in odoc_vis.flags && .Auto_Filter not_in odoc_vis.flags, "ods skip-hidden must ignore disabled/hidden db ranges")
+
+	ozb_af := make_ods_book(
+		`<table:table table:name="Vis"><table:table-row><table:table-cell office:value-type="string"><text:p>k</text:p></table:table-cell></table:table-row><table:table-row><table:table-cell office:value-type="float" office:value="1"/></table:table-row></table:table>` +
+		`<table:named-expressions><table:named-expression table:name="Tax" table:expression="0.2"/></table:named-expressions>` +
+		`<table:database-ranges><table:database-range table:name="db_vis" table:display-filter-buttons="true" table:target-range-address="Vis.A1:Vis.A2"/></table:database-ranges>`,
+	)
+	defer delete(ozb_af)
+	odoc_af, oerr_af := sheet.build(ozb_af, .Ods)
+	testing.expectf(t, oerr_af == nil, "ods af build failed: %v", oerr_af)
+	defer tape.destroy(&odoc_af)
+	testing.expect(t, .Defined_Names in odoc_af.flags && .Auto_Filter in odoc_af.flags, "ods named-expression + filter-button range must flag")
+	obin, odropped, owerr := sheet.write(&odoc_af, .Xlsx)
+	defer delete(obin)
+	testing.expectf(t, owerr == nil, "ods -> xlsx write failed: %v", owerr)
+	testing.expect_value(t, odropped, tape.Facts{.Defined_Name, .Auto_Filter})
+}

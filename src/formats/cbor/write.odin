@@ -3,6 +3,7 @@ package cbor
 import "base:runtime"
 import "core:io"
 import "stury:lib/base/spell"
+import "stury:lib/codec/binary"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
@@ -104,20 +105,16 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 // held, dropped, subtree, or sorted writes.
 @(private = "file")
 verbatim_item :: proc "contextless" (doc: ^tape.Document, target: Spec, opts: Write_Options) -> (text: []u8, whole: bool) {
-	if !read_as_cbor(doc) || opts.node != tape.ROOT || opts.sort_keys || doc.partial != nil || len(doc.nodes) == 0 {
-		return nil, false
-	}
-	if doc.ext != nil && doc.ext.format != nil {
-		return nil, false
-	}
-	if doc.flags - {.Owns_Src, .Mapped_Nodes} != {} || doc.root_close != u64(len(doc.src)) || doc.nodes[0].role != .Value {
+	if !read_as_cbor(doc) || opts.node != tape.ROOT || opts.sort_keys || len(doc.nodes) == 0 {
 		return nil, false
 	}
 	src_spec := Spec(doc.format.id - ID)
 	if !(target == .Cbor || src_spec == target || (target == .Preferred && src_spec > .Preferred)) {
 		return nil, false
 	}
-	return doc.src, true
+	root := doc.nodes[0]
+	needs_root_tag := root.kind == .Number && (root.spelling & tape.NUMBER_KIND) >= NUMBER_BIG
+	return binary.verbatim_root(doc, {.Owns_Src, .Mapped_Nodes}, needs_root_tag, bounds)
 }
 
 @(private)

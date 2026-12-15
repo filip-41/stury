@@ -188,6 +188,15 @@ write_doc_to_out :: proc(
 	if .Hidden_Content in doc.flags {
 		drop += {.Hidden}
 	}
+	if .Tables in doc.flags {
+		drop += {.Table}
+	}
+	if .Defined_Names in doc.flags {
+		drop += {.Defined_Name}
+	}
+	if .Auto_Filter in doc.flags {
+		drop += {.Auto_Filter}
+	}
 	return drop, nil
 }
 
@@ -228,7 +237,8 @@ node_cell_facts :: proc(
 			case .Link:    link, has_l = s, true
 			case .Comment_Inline, .Comment_Foot, .Tag, .Tag_Number, .Anchor, .Alias,
 			     .Instruction, .Instruction_Foot, .Doctype, .Directive, .Attribute,
-			     .Namespace, .Style, .Name, .Content, .Merge, .Hidden, .Absent, .Template_Syntax:
+			     .Namespace, .Style, .Name, .Content, .Merge, .Hidden, .Absent, .Template_Syntax,
+			     .Table, .Defined_Name, .Auto_Filter:
 			}
 		}
 	}

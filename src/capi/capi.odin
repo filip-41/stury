@@ -114,7 +114,7 @@ Jsonpath_Emit_Fn :: #type proc "c" (ctx: rawptr, bytes: [^]u8, n: c.size_t, norm
 
 #assert(len(engine.Format_Id) == 27)
 #assert(len(tape.Cap) == 6)
-#assert(len(tape.Fact_Kind) == 22)
+#assert(len(tape.Fact_Kind) == 25)
 #assert(tape.COMMENTS == {.Comment, .Comment_Inline, .Comment_Foot})
 #assert(STURY_FACTS_COMMENTS == (STURY_FACT_COMMENT | STURY_FACT_COMMENT_INLINE | STURY_FACT_COMMENT_FOOT))
 

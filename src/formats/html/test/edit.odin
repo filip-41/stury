@@ -151,7 +151,7 @@ an_object_reads_back_in_its_element :: proc(t: ^testing.T) {
 set_array_text_base_ref_and_document :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
-	expect_edited(t, SRC, "<div id=a>\n  <p class=x>1</p>\n  <p></p>\n  <p><i>2</i></p>\n  <br>\n  <script>run()</script>\n</div>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+	expect_edited(t, SRC, "<div id=a>\n  <p>1</p>\n  <p></p>\n  <p><i>2</i></p>\n  <br>\n  <script>run()</script>\n</div>", proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
 		hp := edit.handle_for_base(ov, at_node(d, "div", "p")) or_return
 		e0 := edit.new_node(ov, edit.val_int(1)) or_return
 		e1 := edit.new_node(ov, edit.val_null()) or_return
@@ -737,6 +737,43 @@ html_edit_delete_mixed_content_child_and_attr_swap :: proc(t: ^testing.T) {
 		edit.set(ov, h0, edit.val_base_ref(v1)) or_return
 		return edit.set(ov, h1, edit.val_base_ref(v0))
 	})
+}
+
+@(test)
+html_edit_grouped_replace_and_li_reverse :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	// Reversing grouped `<li>` elements preserves attributes and nested `<a>` hrefs.
+	expect_edited(
+		t,
+		`<ul><li data-id="1"><a href="/one">One</a></li><li data-id="2"><a href="/two">Two</a></li></ul>`,
+		`<ul><li data-id="2"><a href="/two">Two</a></li><li data-id="1"><a href="/one">One</a></li></ul>`,
+		proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+			ul := at_node(d, "ul")
+			li0, _ := nth_member(d, ul, "li", 0)
+			li1, _ := nth_member(d, ul, "li", 1)
+			h0 := edit.handle_for_base(ov, li0) or_return
+			r0 := edit.new_node(ov, edit.val_base_ref(li0)) or_return
+			r1 := edit.new_node(ov, edit.val_base_ref(li1)) or_return
+			return edit.set(ov, h0, edit.val_array({r1, r0}))
+		},
+	)
+
+	// 2. Replacing grouped `<p class="x">` elements with fresh values drops stale base attributes on `occ[0]`.
+	expect_edited(
+		t,
+		`<div><p class="x">a</p><p class="y">b</p></div>`,
+		`<div><p>1</p><p>2</p></div>`,
+		proc(ov: ^html.Overlay, d: ^html.Document) -> html.Edit_Error {
+			div := at_node(d, "div")
+			p0, _ := nth_member(d, div, "p", 0)
+			h0 := edit.handle_for_base(ov, p0) or_return
+			e0 := edit.new_node(ov, edit.val_string("1")) or_return
+			e1 := edit.new_node(ov, edit.val_string("2")) or_return
+			return edit.set(ov, h0, edit.val_array({e0, e1}))
+		},
+	)
 }
 
 

@@ -93,22 +93,18 @@ emit_markup_replace :: proc(cx: ^Markup_Cx, h: edit.Handle, n: ^edit.Edit_Node) 
 				return edit.refuse(.Nested_Markup_Array, "markup does not support nested arrays", v)
 			}
 		}
-		e0_node, _ := edit.get_node(cx.ov, n.elems[0])
-		_, e0_has_foot := fact_override_state(e0_node, .Comment_Foot)
-		expanded = emit_element_content_splice(cx, v, el, tag_name, n.elems[0], e0_node if e0_has_foot else n) or_return
-		if needs_fact_emit(cx, e0_node, v) {
-			emit_markup_facts_for(cx, v, el, e0_node, skip_foot = expanded) or_return
-		}
+		buf := make([dynamic]u8, 0, 64, cx.allocator) or_return
+		spell_markup_element(cx, tag_name, n.elems[0], &buf, v, dest_include_self = false) or_return
 		if len(n.elems) > 1 {
-			lead, lo, hi := markup_extent(cx, v)
+			lead, lo, _ := markup_extent(cx, v)
 			sep := string(cx.src[lead:lo])
-			more := make([dynamic]u8, 0, 64, cx.allocator) or_return
 			for eh in n.elems[1:] {
-				append(&more, sep) or_return
-				spell_markup_element(cx, tag_name, eh, &more, v, dest_include_self = false) or_return
+				append(&buf, sep) or_return
+				spell_markup_element(cx, tag_name, eh, &buf, v, dest_include_self = false) or_return
 			}
-			edit.push_splice(cx.splices, hi, hi, more[:], v, full_rewalk = true) or_return
 		}
+		edit.push_splice(cx.splices, el.lo, el.hi, buf[:], v, full_rewalk = true) or_return
+		return nil
 	} else if cx.spec.is_void == nil && n.state == .Replaced && n.val.kind == .Object && cx.doc.nodes[v].kind == .Object && !el.empty && (emit_object_inplace_replace(cx, v, n) or_return) {
 		expanded = false
 	} else {

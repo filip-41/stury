@@ -1364,27 +1364,31 @@ regression_round2_edit_and_budget_parity :: proc(t: ^testing.T) {
 		expect_member_int(t, &ndoc, b_at, "y", 2)
 	}
 
-	// 2. Editing/deleting/renaming keys in a duplicate-key base document (`.Default` and `.Last` / `.Dropped`).
+	// 2. Editing/deleting/renaming keys in a duplicate-key base document (`.Default` and `.Last` / `.Dropped`) refuses without `--reflow` and succeeds with `reflow = true`.
 	for p in ([?]tape.Duplicates{.Default, .Last}) {
 		pol := p
 		pops := ini_ops(&pol)
 		orig := "a = 1\nb = 2\na = 3\n"
-		// Delete `a` must preserve `b = 2` and NOT resurrect `a = 1`.
-		if ndoc, res, ok := testkit.run_edit_doc(t, pops, orig, proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		del_a := proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
 			testing.expect_value(tt, edit.del_path(ov, {tape.Name("a")}), nil)
-		}); ok {
+		}
+		testkit.expect_edit_refusal(t, pops, orig, del_a, .Layout_Conflict, .Layout_Reflow_Needed)
+		// Delete `a` must preserve `b = 2` and NOT resurrect `a = 1`.
+		if ndoc, res, ok := testkit.run_edit_doc(t, pops, orig, del_a, {reflow = true}); ok {
 			defer ini.destroy(&ndoc)
 			defer edit.destroy_commit_result(&res)
 			_, ap := ini.member({doc = &ndoc}, tape.ROOT, "a")
 			testing.expect_value(t, ap, tape.Presence.Missing)
 			expect_member_int(t, &ndoc, tape.ROOT, "b", 2)
 		}
-		// Rename `a` -> `c` must keep `c = 3` and NOT resurrect `a = 1`.
-		if ndoc, res, ok := testkit.run_edit_doc(t, pops, orig, proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		ren_a := proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
 			rh, rerr := edit.handle_for_base(ov, tape.ROOT)
 			testing.expect_value(tt, rerr, nil)
 			testing.expect_value(tt, edit.rename_member(ov, rh, "a", "c"), nil)
-		}); ok {
+		}
+		testkit.expect_edit_refusal(t, pops, orig, ren_a, .Layout_Conflict, .Layout_Reflow_Needed)
+		// Rename `a` -> `c` must keep `c = 3` and NOT resurrect `a = 1`.
+		if ndoc, res, ok := testkit.run_edit_doc(t, pops, orig, ren_a, {reflow = true}); ok {
 			defer ini.destroy(&ndoc)
 			defer edit.destroy_commit_result(&res)
 			_, ap := ini.member({doc = &ndoc}, tape.ROOT, "a")
@@ -1393,10 +1397,12 @@ regression_round2_edit_and_budget_parity :: proc(t: ^testing.T) {
 		}
 	}
 
-	// Duplicate keys inside `[section]` also fall back cleanly on delete.
-	if ndoc, res, ok := testkit.run_edit_doc(t, ops, "[s]\nx = 1\ny = 2\nx = 3\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+	// Duplicate keys inside `[section]` also refuse without `--reflow` and fall back cleanly with `reflow = true`.
+	del_sx := proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
 		testing.expect_value(tt, edit.del_path(ov, {tape.Name("s"), tape.Name("x")}), nil)
-	}); ok {
+	}
+	testkit.expect_edit_refusal(t, ops, "[s]\nx = 1\ny = 2\nx = 3\n", del_sx, .Layout_Conflict, .Layout_Reflow_Needed)
+	if ndoc, res, ok := testkit.run_edit_doc(t, ops, "[s]\nx = 1\ny = 2\nx = 3\n", del_sx, {reflow = true}); ok {
 		defer ini.destroy(&ndoc)
 		defer edit.destroy_commit_result(&res)
 		s_at, _ := ini.member({doc = &ndoc}, tape.ROOT, "s")
@@ -1646,11 +1652,17 @@ test_edit_ini_reopened_comments_crlf_and_positional_section :: proc(t: ^testing.
 	testkit.deadline(t)
 	ops := ini_ops()
 
-	// 1. Interleaved reopened sections: deleting `[a]` removes both blocks, deleting `[b]` keeps both `[a]` blocks.
+	// 1. Interleaved reopened sections refuse without `--reflow` and reflow cleanly under `reflow = true`.
 	inter := "[a]\nx = 1\n[b]\ny = 2\n[a]\nz = 3\n"
-	if new_doc1, res1, ok := testkit.run_edit_doc(t, ops, inter, proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+	del_sec_a := proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
 		testing.expect_value(tt, edit.del_path(ov, {ini.Name("a")}), nil)
-	}); ok {
+	}
+	del_sec_b := proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		testing.expect_value(tt, edit.del_path(ov, {ini.Name("b")}), nil)
+	}
+	testkit.expect_edit_refusal(t, ops, inter, del_sec_a, .Layout_Conflict, .Layout_Reflow_Needed)
+	testkit.expect_edit_refusal(t, ops, inter, del_sec_b, .Layout_Conflict, .Layout_Reflow_Needed)
+	if new_doc1, res1, ok := testkit.run_edit_doc(t, ops, inter, del_sec_a, {reflow = true}); ok {
 		defer ini.destroy(&new_doc1)
 		defer edit.destroy_commit_result(&res1)
 		_, pa := tape.member({doc = &new_doc1}, tape.ROOT, "a")
@@ -1659,9 +1671,7 @@ test_edit_ini_reopened_comments_crlf_and_positional_section :: proc(t: ^testing.
 		testing.expect_value(t, pb, tape.Presence.Found)
 		expect_member_str(t, &new_doc1, b_at, "y", "2")
 	}
-	if new_doc2, res2, ok := testkit.run_edit_doc(t, ops, inter, proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
-		testing.expect_value(tt, edit.del_path(ov, {ini.Name("b")}), nil)
-	}); ok {
+	if new_doc2, res2, ok := testkit.run_edit_doc(t, ops, inter, del_sec_b, {reflow = true}); ok {
 		defer ini.destroy(&new_doc2)
 		defer edit.destroy_commit_result(&res2)
 		a_at, pa2 := tape.member({doc = &new_doc2}, tape.ROOT, "a")
@@ -1669,12 +1679,14 @@ test_edit_ini_reopened_comments_crlf_and_positional_section :: proc(t: ^testing.
 		expect_members_str(t, &new_doc2, a_at, {{"x", "1"}, {"z", "3"}})
 	}
 
-	// 2. Consecutive reopened sections `[a]\n...\n[a]\n`: renaming `[a]` renames all entries together without leaving a second `[a]`.
-	if new_doc, res, ok := testkit.run_edit_doc(t, ops, "[a]\nx = 1\n[a]\nz = 3\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+	// 2. Consecutive reopened sections `[a]\n...\n[a]\n`: renaming `[a]` refuses without `--reflow` and reflows cleanly with `reflow = true`.
+	ren_sec_a := proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
 		rh, herr := edit.ensure_root(ov)
 		testing.expect_value(tt, herr, nil)
 		testing.expect_value(tt, edit.rename_member(ov, rh, "a", "a2"), nil)
-	}); ok {
+	}
+	testkit.expect_edit_refusal(t, ops, "[a]\nx = 1\n[a]\nz = 3\n", ren_sec_a, .Layout_Conflict, .Layout_Reflow_Needed)
+	if new_doc, res, ok := testkit.run_edit_doc(t, ops, "[a]\nx = 1\n[a]\nz = 3\n", ren_sec_a, {reflow = true}); ok {
 		defer ini.destroy(&new_doc)
 		defer edit.destroy_commit_result(&res)
 		_, pa := tape.member({doc = &new_doc}, tape.ROOT, "a")
@@ -1715,5 +1727,88 @@ test_edit_ini_reopened_comments_crlf_and_positional_section :: proc(t: ^testing.
 		i_first := strings.index(string(res.bytes), "[first]")
 		i_second := strings.index(string(res.bytes), "[second]")
 		testing.expectf(t, i_first >= 0 && i_second > i_first, "expected [first] before [second], got %q", string(res.bytes))
+	}
+}
+
+@(test)
+test_edit_ini_surgical_reorder_and_reflow_gate :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	ops := ini_ops()
+
+	// 1. Scalar reorder inside `[section]` preserves `;` comments, `:` separators, indent, and inline comments.
+	{
+		src := "; section lead\n[server]\n  ; about host\n  host : 127.0.0.1 ; local\n  port = 8080\n"
+		want := "; section lead\n[server]\n  port = 8080\n  ; about host\n  host : 127.0.0.1 ; local\n"
+		testkit.expect_edit(t, ops, src, want, proc(tt: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+			sn, _ := ini.member({doc = doc}, tape.ROOT, "server")
+			sh, herr := edit.handle_for_base(ov, sn)
+			testing.expect_value(tt, herr, nil)
+			testing.expect_value(tt, edit.reorder(ov, sh, {1, 0}), nil)
+		})
+	}
+
+	// 2. Non-reopened `[section]` block reorder preserves `;`, `:`, indent, blank lines, and inner edits/appends.
+	{
+		src := "# Banner\n\n; Sec A\n[alpha]\n  a : 1 ; keep\n\n; Sec B\n[beta]\n  b : 2\n"
+		want := "# Banner\n\n; Sec B\n[beta]\n  b : 9\n\n; Sec A\n[alpha]\n  a : 1 ; keep\n  extra = true\n"
+		testkit.expect_edit(t, ops, src, want, proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+			rh, herr := edit.handle_for_base(ov, tape.ROOT)
+			testing.expect_value(tt, herr, nil)
+			testing.expect_value(tt, edit.reorder(ov, rh, {1, 0}), nil)
+			_, e1 := edit.set_path(ov, {ini.Name("beta"), ini.Name("b")}, edit.val_int(9))
+			testing.expect_value(tt, e1, nil)
+			_, e2 := edit.set_path(ov, {ini.Name("alpha"), ini.Name("extra")}, edit.val_bool(true))
+			testing.expect_value(tt, e2, nil)
+		})
+	}
+
+	// 3. Reopened `[section]` reorder refuses without `--reflow` and succeeds with `reflow = true`.
+	{
+		src := "[a]\nx = 1\n[b]\ny = 2\n[a]\nz = 3\n"
+		reord := proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+			rh, herr := edit.handle_for_base(ov, tape.ROOT)
+			testing.expect_value(tt, herr, nil)
+			testing.expect_value(tt, edit.reorder(ov, rh, {1, 0}), nil)
+		}
+		testkit.expect_edit_refusal(t, ops, src, reord, .Layout_Conflict, .Layout_Reflow_Needed)
+		if res, ok := testkit.run_edit(t, ops, src, reord, {reflow = true}); ok {
+			defer edit.destroy_commit_result(&res)
+			i_b := strings.index(string(res.bytes), "[b]")
+			i_a := strings.index(string(res.bytes), "[a]")
+			testing.expectf(t, i_b >= 0 && i_a > i_b, "expected [b] before [a], got %q", string(res.bytes))
+		}
+	}
+
+	// 4. Root scalar insert immediately before a reordered `[section]` emits ahead of the moved section.
+	{
+		src := "g = 1\n[alpha]\na = 1\n[beta]\nb = 2\n"
+		want := "g = 1\ng2 = 2\n[beta]\nb = 2\n[alpha]\na = 1\n"
+		testkit.expect_edit(t, ops, src, want, proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+			_, e1 := edit.set_path(ov, {ini.Name("g2")}, edit.val_int(2))
+			testing.expect_value(tt, e1, nil)
+			rh, herr := edit.handle_for_base(ov, tape.ROOT)
+			testing.expect_value(tt, herr, nil)
+			testing.expect_value(tt, edit.reorder(ov, rh, {0, 2, 1, 3}), nil)
+		})
+	}
+
+	// 5. EOF unterminated scalar with inline comment or empty-value edit retains suffix when reordered first.
+	{
+		testkit.expect_edit(t, ops, "[s]\na = 1\nb = 2", "[s]\nb = 2 # keep\na = 1\n", proc(tt: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+			sn, _ := ini.member({doc = doc}, tape.ROOT, "s")
+			sh, herr := edit.handle_for_base(ov, sn)
+			testing.expect_value(tt, herr, nil)
+			bh, berr := edit.set_path(ov, {ini.Name("s"), ini.Name("b")}, edit.val_int(2))
+			testing.expect_value(tt, berr, nil)
+			testing.expect_value(tt, edit.set_fact(ov, bh, .Comment_Inline, {"keep"}), nil)
+			testing.expect_value(tt, edit.reorder(ov, sh, {1, 0}), nil)
+		})
+		testkit.expect_edit(t, ops, "a = 1\nb =", "b = 2\na = 1\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+			_, serr := edit.set_path(ov, {ini.Name("b")}, edit.val_int(2))
+			testing.expect_value(tt, serr, nil)
+			rh, herr := edit.handle_for_base(ov, tape.ROOT)
+			testing.expect_value(tt, herr, nil)
+			testing.expect_value(tt, edit.reorder(ov, rh, {1, 0}), nil)
+		})
 	}
 }

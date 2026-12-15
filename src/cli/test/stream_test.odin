@@ -591,3 +591,30 @@ cli_seq_pipe_prefix_recovery_tail_offset_and_rec_no :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(r.stdout, `<stdin>:2:`), r.stdout)
 	testing.expect(t, strings.contains(r.stderr, `<stdin>:2:`), r.stderr)
 }
+
+@(test)
+cli_binary_stream_queries_emit_exact_records :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	for tc in ([?]struct {
+		args: []string,
+		src:  []u8,
+		want: []u8,
+	}{
+		{{"--from", "cbor", "--to", "cbor", "."}, {0x01, 0x02, 0x03}, {0x01, 0x02, 0x03}},
+		{{"--from", "cbor", "--to", "cbor", "if . == 3 then . else empty end"}, {0x01, 0x02, 0x03}, {0x03}},
+		{{"--from", "cbor", "--to", "cbor", "if . > 0 then . end"}, {0x01, 0x02, 0x03}, {0x01, 0x02, 0x03}},
+		{{"--from", "cbor", "--to", "cbor", "select(.v == 3)"}, testkit.hex("a1 61 76 01 a1 61 76 02 a1 61 76 03"), testkit.hex("a1 61 76 03")},
+		{{"--from", "cbor", "--to", "cbor", "."}, testkit.hex("c1 01 c1 02"), testkit.hex("c1 01 c1 02")},
+		{{"--from", "cbor", "--to", "cbor", "select(. + 0 == 2)"}, testkit.hex("c1 01 c1 02"), testkit.hex("c1 02")},
+		{{"--from", "cbor", "--to", "cbor:preferred", "."}, {0x18, 0x01, 0x18, 0x02}, {0x01, 0x02}},
+		{{"--from", "msgpack", "--to", "msgpack", "."}, {0x01, 0x02, 0x03}, {0x01, 0x02, 0x03}},
+		{{"--from", "msgpack", "--to", "msgpack", "if . == 3 then . else empty end"}, {0x01, 0x02, 0x03}, {0x03}},
+		{{"--from", "msgpack", "--to", "msgpack", "if . > 0 then . end"}, {0x01, 0x02, 0x03}, {0x01, 0x02, 0x03}},
+		{{"--from", "msgpack", "--to", "msgpack:compact", "."}, {0xCC, 0x01, 0xCC, 0x02}, {0x01, 0x02}},
+		{{"--from", "msgpack", "--to", "msgpack", "."}, testkit.hex("d4 07 42 d6 ff 51 4b 67 b0 c7 01 09 aa"), testkit.hex("d4 07 42 d6 ff 51 4b 67 b0 c7 01 09 aa")},
+	}) {
+		r := invoke(tc.args, tc.src); defer run_out_destroy(&r)
+		testing.expectf(t, r.code == 0 && r.stdout == string(tc.want), "%v: code=%d got=% x want=% x stderr=%s", tc.args, r.code, transmute([]u8)r.stdout, tc.want, r.stderr)
+	}
+}

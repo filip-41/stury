@@ -386,3 +386,64 @@ write_refuses_foreign_bad_keys_and_reports_exact_tag_drop :: proc(t: ^testing.T)
 	testing.expect(t, ts_ok && ts_val == "2013-03-21T20:04:00Z")
 	testing.expect_value(t, msgpack.date_kind(&dback, 2), msgpack.Date_Kind.None)
 }
+
+// Streamed MessagePack records (`records_scan` with `.Concatenated`, `.Elements`, `.Members`) slice only the
+// record's bytes in `verbatim_item` rather than duplicating `doc.src[0:]` when `doc.root_close == len(doc.src)`.
+@(test)
+msgpack_records_scan_verbatim_slice_and_framing :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	whole_path := [1][]tape.Step{nil}
+	dem, derr := msgpack.demand_of(whole_path[:], facts = true)
+	testing.expect_value(t, derr, nil)
+	defer msgpack.destroy(&dem)
+
+	scan_and_write :: proc(t: ^testing.T, dem: ^tape.Demand, src: []u8, framing: tape.Framing, read_spec, write_spec: msgpack.Spec, want_parts: [][]u8, label: string) {
+		r := msgpack.records_open(src, framing, read_spec)
+		defer msgpack.destroy(&r)
+
+		out_recs: [8]tape.Record
+		docs: [8]tape.Document
+		n := msgpack.records_scan(&r, dem, out_recs[:], docs[:])
+		testing.expectf(t, r.err == nil && n == len(want_parts), "%s: err=%v n=%d want=%d", label, r.err, n, len(want_parts))
+		for i in 0 ..< n {
+			testing.expectf(t, out_recs[i].err == nil, "%s[%d]: rec err=%v", label, i, out_recs[i].err)
+			d := docs[i]
+			d.partial = nil // mirrors `exec_stream.eval_serial_batch` whole-record evaluation
+			got, dropped, werr := msgpack.write(&d, write_spec)
+			defer delete(got)
+			testing.expectf(t, werr == nil && dropped == {}, "%s[%d]: werr=%v dropped=%v", label, i, werr, dropped)
+			testing.expectf(t, bytes.equal(got, want_parts[i]), "%s[%d]: got=% x want=% x", label, i, got, want_parts[i])
+		}
+	}
+
+	// 1. Concatenated fixints: `01 02 03` -> each record emits 1 byte.
+	p_scalars := [?][]u8{{0x01}, {0x02}, {0x03}}
+	scan_and_write(t, &dem, []u8{0x01, 0x02, 0x03}, .Concatenated, .Msgpack, .Msgpack, p_scalars[:], "concat-scalars")
+
+	// 2. Multi-byte string/bin heads, fixext, ext8, and timestamp (`ext -1`).
+	ext_src := testkit.hex("d9 02 68 69 c4 02 de ad d4 07 42 d6 ff 51 4b 67 b0 c7 01 09 aa")
+	p_ext := [?][]u8{
+		testkit.hex("d9 02 68 69"),
+		testkit.hex("c4 02 de ad"),
+		testkit.hex("d4 07 42"),
+		testkit.hex("d6 ff 51 4b 67 b0"),
+		testkit.hex("c7 01 09 aa"),
+	}
+	scan_and_write(t, &dem, ext_src, .Concatenated, .Msgpack, .Msgpack, p_ext[:], "concat-ext-ts")
+
+	// 3. `msgpack:compact` re-encodes non-compact stream (`cc 01 cc 02` -> `01 02`) and preserves compact verbatim.
+	p_compact := [?][]u8{{0x01}, {0x02}}
+	scan_and_write(t, &dem, []u8{0xCC, 0x01, 0xCC, 0x02}, .Concatenated, .Msgpack, .Compact, p_compact[:], "concat-compact-reencode")
+	scan_and_write(t, &dem, []u8{0x01, 0x02}, .Concatenated, .Compact, .Compact, p_compact[:], "concat-compact-verbatim")
+
+	// 4. `.Elements` framing over array with ext and timestamp.
+	elem_src := testkit.hex("93 01 d4 07 42 d6 ff 51 4b 67 b0")
+	p_elem := [?][]u8{{0x01}, testkit.hex("d4 07 42"), testkit.hex("d6 ff 51 4b 67 b0")}
+	scan_and_write(t, &dem, elem_src, .Elements, .Msgpack, .Msgpack, p_elem[:], "elements-framing")
+
+	// 5. `.Members` framing over map ending in timestamp.
+	mem_src := testkit.hex("82 a1 61 01 a1 62 d6 ff 51 4b 67 b0")
+	p_mem := [?][]u8{{0x01}, testkit.hex("d6 ff 51 4b 67 b0")}
+	scan_and_write(t, &dem, mem_src, .Members, .Msgpack, .Msgpack, p_mem[:], "members-framing")
+}

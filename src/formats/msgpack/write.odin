@@ -3,6 +3,7 @@ package msgpack
 import "base:runtime"
 import "core:io"
 import "stury:lib/base/spell"
+import "stury:lib/codec/binary"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
@@ -80,16 +81,12 @@ write_out :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Op
 
 @(private = "file")
 verbatim_item :: proc "contextless" (doc: ^tape.Document, opts: Write_Options) -> (text: []u8, whole: bool) {
-	if !read_as_msgpack(doc) || opts.node != tape.ROOT || opts.sort_keys || doc.partial != nil || len(doc.nodes) == 0 {
+	if !read_as_msgpack(doc) || opts.node != tape.ROOT || opts.sort_keys || len(doc.nodes) == 0 {
 		return nil, false
 	}
-	if doc.ext != nil && doc.ext.format != nil {
-		return nil, false
-	}
-	if doc.flags - {.Owns_Src, .Mapped_Nodes, .Dates} != {} || doc.root_close == 0 || doc.root_close != u64(len(doc.src)) || doc.nodes[0].role != .Value {
-		return nil, false
-	}
-	return doc.src, true
+	root := doc.nodes[0]
+	needs_root_tag := is_timestamp(root) || (root.kind == .Bytes && root.spelling & STR_EXT != 0)
+	return binary.verbatim_root(doc, {.Owns_Src, .Mapped_Nodes, .Dates}, needs_root_tag, bounds)
 }
 
 @(private)

@@ -384,6 +384,17 @@ parse_ods_cell_range :: proc(
 	return parse_a1_range(s, sheet_buf, allow_open = true)
 }
 
+// Extracts the sheet name prefix from an ODF range address (e.g. `"$Main.$A$1:$B$2"` -> `"Main"`).
+@(private)
+ods_range_sheet_name :: proc(raw: string, buf: ^[dynamic]u8) -> string {
+	sh_part, has_sh, _, _, _, _, rok := parse_ods_cell_range(raw, buf)
+	if !rok || !has_sh {
+		dot := strings.index_byte(raw, '.')
+		return strings.trim(raw[:dot] if dot > 0 else "", "'$")
+	}
+	return sh_part
+}
+
 // Scans `<table:named-expressions>` in ODS `content.xml` for a named range or named expression
 // matching `target_name` (ASCII case-insensitive).
 @(private = "file", require_results)
@@ -522,6 +533,7 @@ ods_parse_content_xml :: proc(
 	table_idx := 0
 	in_selected_table := false
 	table_depth := 0
+	saw_named_exprs := false
 	cur_sheet_idx := -1
 	pending_blanks := pending_blanks_make(allocator)
 	defer pending_blanks_destroy(&pending_blanks)
@@ -640,6 +652,9 @@ ods_parse_content_xml :: proc(
 			if !saw_spreadsheet {
 				return false, fault_at(0, .Bad_Workbook)
 			}
+			if saw_named_exprs && len(wb.sheets) > 0 {
+				wb.has_defined_names = true
+			}
 			// Resolve used cell styles: pure date styles (a date/time data style and no
 			// properties) are spelled by native date typing; anything else is dropped styling.
 			for nm in used_cell_styles {
@@ -675,7 +690,32 @@ ods_parse_content_xml :: proc(
 
 			if !in_selected_table {
 				cur_depth := xr.depth + (1 if tok.self_closing else 0)
-				if loc == "table" && cur_depth == ss_depth + 1 {
+				if (loc == "named-range" || loc == "named-expression") && cur_depth == ss_depth + 2 {
+					saw_named_exprs = true
+				} else if loc == "database-range" && cur_depth == ss_depth + 2 {
+					attrs := xml_attrs(&xr)
+					if df_a, has_df := ods_find_attr(attrs, "table:display-filter-buttons", "display-filter-buttons"); has_df {
+						df_s := xml_attr_value(df_a, &scratch) or_return
+						if xml_bool_true(df_s) && len(wb.sheets) > 0 {
+							if tr_a, has_tr := ods_find_attr(attrs, "table:target-range-address", "target-range-address"); has_tr {
+								tr_s := xml_attr_value(tr_a, &scratch) or_return
+								sh_part := ods_range_sheet_name(tr_s, &val_attr_buf)
+								if len(sh_part) == 0 {
+									wb.has_autofilter = true
+								} else {
+									for &sh in wb.sheets {
+										if wb_str(wb, sh.name_lo, sh.name_n) == sh_part {
+											wb.has_autofilter = true
+											break
+										}
+									}
+								}
+							} else {
+								wb.has_autofilter = true
+							}
+						}
+					}
+				} else if loc == "table" && cur_depth == ss_depth + 1 {
 					idx := table_idx
 					table_idx += 1
 					found_tables^ = table_idx
@@ -802,6 +842,8 @@ ods_parse_content_xml :: proc(
 						clear(&row_merges)
 						clear(&extra.row_links)
 					}
+				} else if loc == "named-range" || loc == "named-expression" {
+					saw_named_exprs = true
 				}
 				continue
 			}

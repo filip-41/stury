@@ -22,12 +22,14 @@ Materialize_Flag :: enum u8 {
 Materialize_Flags :: bit_set[Materialize_Flag; u8]
 
 Materialize_Options :: struct {
-	wrap_key:      string,
-	root_style:    tape.Style,
-	track_handle:  Handle,
-	tracked_node:  ^tape.Node_Index,
-	target_format: ^tape.Format,
-	flags:         Materialize_Flags,
+	wrap_key:                  string,
+	root_style:                tape.Style,
+	track_handle:              Handle,
+	tracked_node:              ^tape.Node_Index,
+	target_format:             ^tape.Format,
+	flags:                     Materialize_Flags,
+	key_spelling_mask:         u16,
+	keep_renamed_key_spelling: bool,
 }
 
 // Ownership invariant: `elems`, `members`, and `owned_keys` are only populated and owned when
@@ -50,6 +52,16 @@ Mat_Cx :: struct {
 	opts:           Materialize_Options,
 	stack:          [dynamic]Mat_Frame,
 	decode_scratch: [dynamic]u8,
+}
+
+@(private = "file")
+mat_key_spelling :: #force_inline proc "contextless" (ov: ^Overlay, opts: Materialize_Options, kn: tape.Node_Index, renamed := false, key_text := "") -> u16 #no_bounds_check {
+	has_kn := kn != tape.NO_NODE && uint(kn) < uint(len(ov.base.nodes))
+	ksp := tape.SPELLING_TEXT_KEY if (.Attributes in opts.flags && ((has_kn && tape.is_doc_text_key(ov.base, ov.base.nodes[kn])) || (!has_kn && key_text == tape.TEXT_KEY))) else u16(0)
+	if has_kn && opts.key_spelling_mask != 0 && (!renamed || opts.keep_renamed_key_spelling) && opts.target_format != nil && ov.base.format != nil && opts.target_format.id == ov.base.format.id {
+		ksp |= ov.base.nodes[kn].spelling & opts.key_spelling_mask
+	}
+	return ksp
 }
 
 // The text bytes a materialized node takes on average, which sizes the output's first allocation.
@@ -144,7 +156,7 @@ materialize_subtree :: proc(
 				} else if fr.children.keys_n != 0 {
 					kt = mat_decode_token(&cx, ov.base, tape.cell_key(base_reader(ov), fr.children)) or_return
 				}
-				ksp := tape.SPELLING_TEXT_KEY if (.Attributes in opts.flags && kn != tape.NO_NODE && tape.is_doc_text_key(ov.base, ov.base.nodes[kn])) else u16(0)
+				ksp := mat_key_spelling(ov, opts, kn)
 				docbuf.append_text_node(&cx.buf, kt, .String, .Key, ksp) or_return
 			}
 			ch := (ov.by_base[vn] or_else NO_HANDLE) if fr.check_by_base else NO_HANDLE
@@ -185,7 +197,7 @@ materialize_subtree :: proc(
 					fr.base_cur = tape.node_after(ov.base, vn)
 					if fr.is_obj {
 						kt := mat_decode_node(&cx, ov.base, kn) or_return
-						ksp := tape.SPELLING_TEXT_KEY if (.Attributes in opts.flags && tape.is_doc_text_key(ov.base, ov.base.nodes[kn])) else u16(0)
+						ksp := mat_key_spelling(ov, opts, kn)
 						docbuf.append_text_node(&cx.buf, kt, .String, .Key, ksp) or_return
 					}
 					ch := (ov.by_base[vn] or_else NO_HANDLE) if fr.check_by_base else NO_HANDLE
@@ -196,7 +208,7 @@ materialize_subtree :: proc(
 			fr.child_n += 1
 			m := fr.members[fr.idx]
 			fr.idx += 1
-			ksp := tape.SPELLING_TEXT_KEY if (.Attributes in opts.flags && m.key == tape.TEXT_KEY) else u16(0)
+			ksp := mat_key_spelling(ov, opts, m.base_key, m.renamed, m.key)
 			docbuf.append_text_node(&cx.buf, m.key, .String, .Key, ksp) or_return
 			mat_emit_one(&cx, m.handle, m.base_val, .Value, .None, false) or_return
 		} else {

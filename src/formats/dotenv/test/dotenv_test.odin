@@ -1418,3 +1418,84 @@ test_edit_duplicate_key_value_add_and_delete_preserve_export :: proc(t: ^testing
 		testkit.expect_edit(t, ops, tc.src, tc.want, tc.mutate)
 	}
 }
+
+@(test)
+test_dotenv_export_write_duplicate_append_reorder_and_reflow_gate :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	ops := dotenv_ops()
+
+	// 1. Appending to `# header comment\nexport A=1\nexport B=2\nA=3\n` keeps `A=1`, `# header comment`, and `export ` verbatim.
+	{
+		src := "# header comment\nexport A=1\nexport B=2\nA=3\n"
+		want := "# header comment\nexport A=1\nexport B=2\nA=3\nC=4\n"
+		testkit.expect_edit(t, ops, src, want, proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+			_, serr := edit.set_path(ov, {dotenv.Name("C")}, edit.val_int(4))
+			testing.expect_value(tt, serr, nil)
+		})
+	}
+
+	// 2. `dotenv.write` (fast, general, sorted) and `--reflow` preserve `export ` prefixes.
+	{
+		src := transmute([]u8)string("export B=2\nexport A=1\nC=3\n")
+		doc, err := dotenv.build(src)
+		testing.expect_value(t, err, nil)
+		defer dotenv.destroy(&doc)
+
+		fast_out, _, fwerr := dotenv.write(&doc)
+		testing.expect_value(t, fwerr, nil)
+		defer delete(fast_out)
+		testing.expect_value(t, string(fast_out), string(src))
+
+		sort_out, _, swerr := dotenv.write(&doc, .Dotenv, {sort_keys = true})
+		testing.expect_value(t, swerr, nil)
+		defer delete(sort_out)
+		testing.expect_value(t, string(sort_out), "export A=1\nexport B=2\nC=3\n")
+
+		testkit.expect_edit(t, ops, string(src), "export B=2\nexport A=1\nC=3\nD=4\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+			_, serr := edit.set_path(ov, {dotenv.Name("D")}, edit.val_int(4))
+			testing.expect_value(tt, serr, nil)
+		}, {reflow = true})
+	}
+
+	// 3. Surgical `edit.Move` line reordering preserves `export `, comments, quotes, and inner edits.
+	{
+		src := "# header\n\n# about A\nexport A='1'\nB=2 # inline B\n"
+		want := "# header\n\nB=2 # inline B\n# about A\nexport A='1'\n"
+		testkit.expect_edit(t, ops, src, want, proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+			rh, herr := edit.handle_for_base(ov, tape.ROOT)
+			testing.expect_value(tt, herr, nil)
+			testing.expect_value(tt, edit.reorder(ov, rh, {1, 0}), nil)
+		})
+	}
+
+	// 4. Reordering with duplicate keys refuses `.Layout_Reflow_Needed` unless `reflow = true`.
+	{
+		src := "A=1\nA=2\nB=3\n"
+		reord := proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+			rh, herr := edit.handle_for_base(ov, tape.ROOT)
+			testing.expect_value(tt, herr, nil)
+			testing.expect_value(tt, edit.reorder(ov, rh, {1, 0}), nil)
+		}
+		testkit.expect_edit_refusal(t, ops, src, reord, .Layout_Conflict, .Layout_Reflow_Needed)
+		testkit.expect_edit(t, ops, src, "B=3\nA=2\n", reord, {reflow = true})
+	}
+
+	// 5. Reordering an unterminated EOF empty-value or inline-comment entry retains its value/comment.
+	{
+		testkit.expect_edit(t, ops, "A=1\nB=", "B=2\nA=1\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+			_, serr := edit.set_path(ov, {dotenv.Name("B")}, edit.val_int(2))
+			testing.expect_value(tt, serr, nil)
+			rh, herr := edit.handle_for_base(ov, tape.ROOT)
+			testing.expect_value(tt, herr, nil)
+			testing.expect_value(tt, edit.reorder(ov, rh, {1, 0}), nil)
+		})
+		testkit.expect_edit(t, ops, "A=1\nB=", "B=2 # note\nA=1\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+			bh, serr := edit.set_path(ov, {dotenv.Name("B")}, edit.val_int(2))
+			testing.expect_value(tt, serr, nil)
+			testing.expect_value(tt, edit.set_fact(ov, bh, .Comment_Inline, {"note"}), nil)
+			rh, herr := edit.handle_for_base(ov, tape.ROOT)
+			testing.expect_value(tt, herr, nil)
+			testing.expect_value(tt, edit.reorder(ov, rh, {1, 0}), nil)
+		})
+	}
+}

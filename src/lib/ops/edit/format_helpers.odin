@@ -242,8 +242,9 @@ sync_base_ref_attrs :: proc(st: ^Base_Ref_Attr_Sync, ov: ^Overlay, case_fold: bo
 
 	it := handle_map.dynamic_iterator_make(&ov.nodes)
 	for n in dynamic_iter_next(&it) {
-		if !n.has_edits || n.state != .Replaced || n.val.kind != .Base_Ref { continue }
-		bv, rv := n.base, n.val.base_ref
+		if !n.has_edits { continue }
+		rv := n.val.base_ref if (n.state == .Replaced && n.val.kind == .Base_Ref) else (n.base_ref if n.state == .Container_Delta else tape.NO_NODE)
+		bv := n.base
 		if bv == tape.NO_NODE || bv == tape.ROOT || rv == tape.NO_NODE || rv == tape.ROOT || bv == rv { continue }
 		if uint(bv) >= uint(len(doc.nodes)) || uint(rv) >= uint(len(doc.nodes)) { continue }
 		if tape.is_text_key(doc.nodes[bv - 1]) || tape.is_text_key(doc.nodes[rv - 1]) { continue }

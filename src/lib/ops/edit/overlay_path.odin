@@ -220,26 +220,34 @@ base_subtree_has_edits :: proc "contextless" (ov: ^Overlay, base_node: tape.Node
 	if ov == nil || ov.base == nil || base_node == tape.NO_NODE || uint(base_node) >= uint(len(ov.base.nodes)) {
 		return false
 	}
-	if ch, has := ov.by_base[base_node]; has && node_dirty(ov, ch) {
-		return true
-	}
-	if !ov.unlinked_parents {
-		return false
-	}
 	bt := ov.base.nodes[base_node]
-	if bt.kind < .Array || bt.n <= 1 {
+	need_desc_scan := ov.unlinked_parents
+	if ch, has := ov.by_base[base_node]; has {
+		if cn, ok := get_node(ov, ch); ok {
+			if cn.state != .Ancestor {
+				return true
+			}
+			if cn.has_edits {
+				// Fact-only overrides on `base_node` itself do not alter its subtree content.
+				if len(cn.facts) == 0 {
+					return true
+				}
+				need_desc_scan = true
+			}
+		}
+	}
+	if !need_desc_scan || bt.kind < .Array || bt.n <= 1 {
 		return false
 	}
 	end := base_node + tape.Node_Index(bt.n)
 	for bn, h in ov.by_base {
-		if bn >= base_node && bn < end && node_dirty(ov, h) {
+		if bn > base_node && bn < end && node_dirty(ov, h) {
 			return true
 		}
 	}
 	return false
 }
 
-@(private = "file")
 child_handle_for_edit :: proc(ov: ^Overlay, parent: Handle, step: tape.Step, ch: Handle, cb: tape.Node_Index) -> (Handle, Error) {
 	if ch != NO_HANDLE {
 		return ch, nil
