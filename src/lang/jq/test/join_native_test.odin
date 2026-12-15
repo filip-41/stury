@@ -1,7 +1,6 @@
 package jq_tests
 
 import "core:mem"
-import "core:mem/virtual"
 import "core:testing"
 import "stury:lang/jq"
 import "stury:lib/query"
@@ -20,10 +19,10 @@ run_native_join :: proc(t: ^testing.T, src, input_json: string, steps := 0, want
 @(test)
 jq_native_hash_join_semantics_and_edge_cases :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 
 	// 1. Numeric normalization (`0 == -0.0 == 0.0`, `1 == 1.0`, `"1" != 1`), `+Inf` vs `-Inf`, `null == null`, `NaN` skipped.
 	testing.expect_value(
@@ -185,11 +184,11 @@ jq_native_hash_join_budgets_and_zero_leaks :: proc(t: ^testing.T) {
 
 	// 3. `join_hash_eval` direct API supports `.Anti` cleanly.
 	{
-		arena: virtual.Arena
+		arena: mem.Dynamic_Arena
 		testing.expect(t, suite_arena(&arena) == nil)
-		defer virtual.arena_destroy(&arena)
+		defer mem.dynamic_arena_destroy(&arena)
 		prev_alloc := context.allocator
-		context.allocator = virtual.arena_allocator(&arena)
+		context.allocator = mem.dynamic_arena_allocator(&arena)
 		defer context.allocator = prev_alloc
 
 		lk_prog, _ := jq.compile(`.uid`, {}, alloc)

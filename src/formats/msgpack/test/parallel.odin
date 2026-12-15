@@ -1,7 +1,6 @@
 package msgpack_tests
 
 import "core:math/rand"
-import "core:mem/virtual"
 import "core:testing"
 import "stury:host"
 import "stury:lib/core/tape"
@@ -114,18 +113,18 @@ builds_on_long_texts_and_pools_agree :: proc(t: ^testing.T) {
 	testing.expect_value(t, bmerr, nil)
 	testing.expect(t, len(big_encoded) >= 1 << 19)
 
-	va_one, va_par: virtual.Arena
-	_ = virtual.arena_init_growing(&va_one)
-	_ = virtual.arena_init_growing(&va_par)
-	defer virtual.arena_destroy(&va_one)
-	defer virtual.arena_destroy(&va_par)
+	va_one, va_par: testkit.Counting_Arena
+	testkit.counting_arena_init(&va_one)
+	testkit.counting_arena_init(&va_par)
+	defer testkit.counting_arena_destroy(&va_one)
+	defer testkit.counting_arena_destroy(&va_par)
 	u_serial, u_par: []Row
-	testing.expect_value(t, msgpack.unmarshal(big_encoded, &u_serial, .Compact, {borrow_strings = false}, {}, virtual.arena_allocator(&va_one)), nil)
+	testing.expect_value(t, msgpack.unmarshal(big_encoded, &u_serial, .Compact, {borrow_strings = false}, {}, testkit.counting_arena_allocator(&va_one)), nil)
 	u_calls := 0
 	u_runner := testkit.counting_runner(4, &u_calls)
-	testing.expect_value(t, msgpack.unmarshal(big_encoded, &u_par, .Compact, {borrow_strings = false}, {runner = &u_runner}, virtual.arena_allocator(&va_par)), nil)
+	testing.expect_value(t, msgpack.unmarshal(big_encoded, &u_par, .Compact, {borrow_strings = false}, {runner = &u_runner}, testkit.counting_arena_allocator(&va_par)), nil)
 	testing.expect_value(t, len(u_par), len(big_rows))
-	par_used, one_used := virtual.arena_total_used(&va_par), virtual.arena_total_used(&va_one)
+	par_used, one_used := va_par.used, va_one.used
 	testing.expectf(t, u_calls >= 2 && par_used > 0 && par_used * 10 < one_used * 18,
 		"msgpack parallel typed fell back to serial: calls=%d par_used=%d one_used=%d",
 		u_calls, par_used, one_used)

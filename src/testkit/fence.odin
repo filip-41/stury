@@ -1,7 +1,7 @@
 package testkit
 
 import "core:mem"
-import "core:mem/virtual"
+import "stury:testkit/util"
 
 // A mapping whose last page has no access, with texts copied to end at its last readable byte, so a read or a write
 // that loads a byte past the text it was given faults.
@@ -17,16 +17,11 @@ fence_copy :: proc(f: ^Fence, src: []u8) -> []u8 {
 	span := max((uint(len(src)) + page - 1) & ~(page - 1), page)
 	if f.base == nil || f.span < span {
 		fence_release(f)
-		size := span + page
-		mapped, err := virtual.reserve_and_commit(size)
-		if err != nil {
+		mapped, total, ok := util.map_guarded(span, page)
+		if !ok {
 			panic("the fence could not be mapped")
 		}
-		if !virtual.protect(rawptr(uintptr(raw_data(mapped)) + uintptr(span)), page, virtual.Protect_No_Access) {
-			virtual.release(raw_data(mapped), size)
-			panic("the fence guard page could not be protected")
-		}
-		f^ = {raw_data(mapped), span, size}
+		f^ = {raw_data(mapped), span, total}
 	}
 	dst := ([^]u8)(f.base)[f.span - uint(len(src)):f.span]
 	copy(dst, src)
@@ -35,7 +30,7 @@ fence_copy :: proc(f: ^Fence, src: []u8) -> []u8 {
 
 fence_release :: proc(f: ^Fence) {
 	if f.base != nil {
-		virtual.release(f.base, f.size)
+		util.unmap_guarded(f.base, f.size)
 	}
 	f^ = {}
 }

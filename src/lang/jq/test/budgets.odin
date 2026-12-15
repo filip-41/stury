@@ -4,7 +4,6 @@ import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
 import "core:mem"
-import "core:mem/virtual"
 import "core:strings"
 import "core:testing"
 import "stury:lang/jq"
@@ -81,10 +80,10 @@ expect_run_budget :: proc(t: ^testing.T, tc: Run_Budget_Case, loc := #caller_loc
 @(test)
 budget_and_memory_errors_are_uncatchable :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 
 	big_arr := strings.concatenate({"[", strings.repeat("1,", 500), "1]"})
 	deep_json := strings.concatenate({`"`, strings.repeat("[", 400), strings.repeat("]", 400), `"`})
@@ -111,10 +110,10 @@ budget_and_memory_errors_are_uncatchable :: proc(t: ^testing.T) {
 @(test)
 cancel_flag_aborts_uncatchably_and_preserves_steps :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 
 	// 1. Pre-set cancel flag, unset cancel flag + explicit step budget, and `update_next` step budget.
 	flag_on: u32 = 1
@@ -168,10 +167,10 @@ cancel_flag_aborts_uncatchably_and_preserves_steps :: proc(t: ^testing.T) {
 @(test)
 regex_builtins_respect_step_budget :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 
 	bad_input := strings.concatenate({"\"", strings.repeat("a", 40, context.temp_allocator), "b\""}, context.temp_allocator)
 	many_a := strings.concatenate({"\"", strings.repeat("a", 2000, context.temp_allocator), "\""}, context.temp_allocator)
@@ -228,10 +227,10 @@ unlimited_steps_never_decrements_and_bounded_tail_recursion_stops :: proc(t: ^te
 @(test)
 oom_guards_in_run_regex_format_and_parse_text :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 
 	// 1. `run_init` with failing heap allocator must not crash OOB when `run_value` reads `$ENV`.
 	expect_run_budget(t, {src = `$ENV`, input = query.NULL, nil_alloc = true, want_end = .Failed, want_err_kind = .Memory})

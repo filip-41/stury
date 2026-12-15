@@ -1,7 +1,7 @@
 package jq_tests
 
 import "base:runtime"
-import "core:mem/virtual"
+import "core:mem"
 import "core:testing"
 import "stury:formats/cbor"
 import "stury:lib/core/tape"
@@ -11,10 +11,10 @@ import "stury:testkit"
 @(test)
 jq_native_bytes_cbor_and_msgpack :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 
 	// CBOR object:
 	// {

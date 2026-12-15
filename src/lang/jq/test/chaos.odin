@@ -2,7 +2,7 @@ package jq_tests
 
 import "base:runtime"
 import "core:fmt"
-import "core:mem/virtual"
+import "core:mem"
 import "core:strings"
 import "core:testing"
 import "stury:lang/jq"
@@ -117,10 +117,10 @@ snapshots_match :: proc(a, b: Run_Snapshot) -> bool {
 @(test)
 corpus_under_real_demand_has_zero_taints :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 
 	mods := corpus_modules()
 	checked, partials, taints, mismatches := 0, 0, 0, 0
@@ -279,10 +279,10 @@ corpus_under_real_demand_has_zero_taints :: proc(t: ^testing.T) {
 @(test)
 chaos_demand_never_gives_wrong_answer :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 
 	// Rich JSONC input with comments, nested objects, arrays, and numbers.
 	input_src := `// head comment

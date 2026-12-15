@@ -22,10 +22,6 @@ SERVE_CONNECT_TIMEOUT_MS :: i64(30000) when (ODIN_SANITIZER_FLAGS != {} || ODIN_
 @(private = "file")
 SERVE_RPC_TIMEOUT_MS :: i32(30000) when (ODIN_SANITIZER_FLAGS != {} || ODIN_OPTIMIZATION_MODE == .Minimal || ODIN_OPTIMIZATION_MODE == .None) else i32(4000)
 
-// Serializes live `stury serve` tests that share the process-wide stop flag / signal handlers.
-@(private = "package")
-serve_test_lock: sync.Mutex
-
 @(private = "file")
 Serve_Null_Writer :: proc() -> io.Writer {
 	stream_proc :: proc(_: rawptr, mode: io.Stream_Mode, p: []u8, _: i64, _: io.Seek_From) -> (i64, io.Error) {
@@ -230,7 +226,7 @@ run_serve_live :: proc(
 	client_action: proc(sc: ^Serve_Client) = nil,
 	alloc := context.allocator,
 ) -> int {
-	sync.mutex_guard(&serve_test_lock)
+	sync.mutex_guard(&stop_signal_test_lock)
 	cli.serve_reset_stop()
 	defer cli.serve_reset_stop()
 
@@ -671,7 +667,7 @@ serve_concurrent_clients_and_idle_timeout :: proc(t: ^testing.T) {
 
 	// 2. `--idle-timeout` shuts server down automatically with exit 0 and unlinks socket.
 	{
-		sync.mutex_guard(&serve_test_lock)
+		sync.mutex_guard(&stop_signal_test_lock)
 		cli.serve_reset_stop()
 		defer cli.serve_reset_stop()
 		ic := cli.run_cli({"serve", "--socket", sock_path, "--idle-timeout", "80"}, nil, Serve_Null_Writer(), Serve_Null_Writer(), false, false, context.allocator)

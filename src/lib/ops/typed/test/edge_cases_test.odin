@@ -3,7 +3,6 @@ package typed_tests
 import "base:runtime"
 import "core:fmt"
 import "core:mem"
-import "core:mem/virtual"
 import "core:strings"
 import "core:testing"
 import "core:time"
@@ -391,9 +390,9 @@ unmarshal_safety_and_correctness_edge_cases :: proc(t: ^testing.T) {
 	}
 
 	// 11. Tight `Budget.memory` with arena caller returns `Exceeded{.Memory}` cleanly.
-	va: virtual.Arena
-	_ = virtual.arena_init_growing(&va)
-	defer virtual.arena_destroy(&va)
+	va: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&va)
+	defer mem.dynamic_arena_destroy(&va)
 	mb := strings.builder_make()
 	defer strings.builder_destroy(&mb)
 	strings.write_byte(&mb, '{')
@@ -403,7 +402,7 @@ unmarshal_safety_and_correctness_edge_cases :: proc(t: ^testing.T) {
 	}
 	strings.write_byte(&mb, '}')
 	m_out: map[string]string
-	m_err := mock_json_unmarshal(transmute([]u8)strings.to_string(mb), &m_out, opts = {budget = {memory = 512}}, allocator = virtual.arena_allocator(&va))
+	m_err := mock_json_unmarshal(transmute([]u8)strings.to_string(mb), &m_out, opts = {budget = {memory = 512}}, allocator = mem.dynamic_arena_allocator(&va))
 	m_ex, m_is_ex := m_err.(tape.Exceeded)
 	testing.expectf(t, m_is_ex && m_ex.kind == .Memory, "expected Memory exceeded, got %v", m_err)
 }
@@ -731,11 +730,11 @@ emit_doc_subtree_iterative_and_skip_rest :: proc(t: ^testing.T) {
 		typed.emit_doc_subtree(g_doc, tape.ROOT, h, regs, &act, mock_number, a, &emit_err)
 		return u64(len(src)), emit_err, false
 	}
-	arena: virtual.Arena
-	testing.expect(t, virtual.arena_init_growing(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
 	root_val: Rec_Arr
-	err := typed.read(doc.src, &root_val, Rec_Arr, &MOCK_JSON_FMT, "json", {}, {}, virtual.arena_allocator(&arena), typed.Text_Reader, walk_emit)
+	err := typed.read(doc.src, &root_val, Rec_Arr, &MOCK_JSON_FMT, "json", {}, {}, mem.dynamic_arena_allocator(&arena), typed.Text_Reader, walk_emit)
 	testing.expectf(t, err == nil, "deep emit_doc_subtree failed: %v", err)
 	cur := root_val
 	for _ in 0 ..< DEPTH {

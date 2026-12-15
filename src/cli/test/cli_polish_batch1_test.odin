@@ -429,8 +429,8 @@ batch1_budgets_decompress_pins_fmt_cap_redact_facts_and_yaml :: proc(t: ^testing
 
 	// 11: `serve` prints `listening on <socket>` to stderr right after bind.
 	when ODIN_OS == .Darwin || ODIN_OS == .Linux || ODIN_OS == .FreeBSD || ODIN_OS == .OpenBSD || ODIN_OS == .NetBSD {
-		sync.mutex_lock(&serve_test_lock)
-		defer sync.mutex_unlock(&serve_test_lock)
+		sync.mutex_lock(&stop_signal_test_lock)
+		defer sync.mutex_unlock(&stop_signal_test_lock)
 		cli.serve_reset_stop()
 		rv, seq := unique_tmp_tag()
 		sock_p := fmt.aprintf("/tmp/stury_b1_%x_%x.sock", rv, seq); defer delete(sock_p)

@@ -1,7 +1,7 @@
 package regex_tests
 
 import "core:math/rand"
-import "core:mem/virtual"
+import "core:mem"
 import "core:strings"
 import "core:testing"
 import regex "stury:lib/base/regex"
@@ -92,7 +92,7 @@ test_ecma_visited_set_keeps_the_matches :: proc(t: ^testing.T) {
 @(test)
 test_ecma_search_from_past_the_end :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	allocator := growing(&arena)
 	scratch := scratch_of(context.allocator)
 	defer regex.scratch_destroy(&scratch)
@@ -116,7 +116,7 @@ test_ecma_search_from_past_the_end :: proc(t: ^testing.T) {
 
 // The error and the steps taken of a search of `text` for `pattern` that is allowed `steps`.
 steps_of :: proc(pattern, text: string, flags: Mode, steps: int, whether := false) -> (err: regex.Error, spent: int) {
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	allocator := growing(&arena)
 	re, compile_err := compile(pattern, flags, allocator, context.allocator)
 	ensure(compile_err == "")
@@ -305,7 +305,7 @@ test_literal_prefix_cap_and_skip_exact_steps :: proc(t: ^testing.T) {
 	// 1. Chained counted literal repeats in `.Cat` must not blow up compile memory or time.
 	{
 		pat := strings.repeat("a{50000}", 32, context.temp_allocator)
-		arena: virtual.Arena
+		arena: mem.Dynamic_Arena
 		alloc := growing(&arena)
 		re, err := regex.compile(pat, .Oniguruma, {}, alloc, context.allocator)
 		testing.expect_value(t, err, regex.Error{})

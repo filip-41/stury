@@ -2,15 +2,14 @@ package regex_tests
 
 import "core:math/rand"
 import "core:mem"
-import "core:mem/virtual"
 import "core:strings"
 import regex "stury:lib/base/regex"
 
 // Returns an allocator over a growing arena kept in `arena`. The arena is destroyed when the caller's scope ends.
-@(deferred_in = virtual.arena_destroy)
-growing :: proc(arena: ^virtual.Arena, loc := #caller_location) -> mem.Allocator {
-	ensure(virtual.arena_init_growing(arena) == nil)
-	return virtual.arena_allocator(arena)
+@(deferred_in = mem.dynamic_arena_destroy)
+growing :: proc(arena: ^mem.Dynamic_Arena) -> mem.Allocator {
+	mem.dynamic_arena_init(arena)
+	return mem.dynamic_arena_allocator(arena)
 }
 
 // The result of `search`: the span of the first match and of group 1 (-1 for none), the error message and kind, the
@@ -60,7 +59,7 @@ sample :: proc(pattern: string, state: ^u64, extra, least: int, allocator: mem.A
 
 // Oniguruma's message for why `pattern` does not compile under `flags`, or "".
 compile_message :: proc(pattern: string, flags: Mode) -> string {
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	allocator := growing(&arena)
 	_, err := compile(pattern, flags, allocator, allocator, automaton = false)
 	return strings.clone(err, context.temp_allocator)
@@ -70,16 +69,13 @@ compile_message :: proc(pattern: string, flags: Mode) -> string {
 // automata and the visited set are off. With `whether` the search reads no bounds, and the span is 0..0 for a match.
 search :: proc(pattern, text: string, linear := true, flags := Mode{ecma = true}, whether := false) -> (f: Found) {
 	f = {-1, -1, -1, -1, "", .None, 0, false}
-	arena: virtual.Arena
-	if virtual.arena_init_growing(&arena) != nil {
-		f.err = "no memory"
-		return
-	}
-	defer virtual.arena_destroy(&arena)
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
 	re, err := compile(
 		pattern,
 		flags,
-		virtual.arena_allocator(&arena),
+		mem.dynamic_arena_allocator(&arena),
 		context.allocator,
 		automaton = linear,
 		spans = linear,

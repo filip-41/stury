@@ -1,6 +1,6 @@
 package jq_tests
 
-import "core:mem/virtual"
+import "core:mem"
 import "core:testing"
 import "stury:lang/jq"
 import "stury:testkit"
@@ -49,10 +49,10 @@ ZONE_CASES := [?][3]string {
 @(test)
 local_time_follows_the_zone_the_caller_names :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 	for c in ZONE_CASES {
 		got := run_in_zone(t, c[0], c[1], true)
 		testing.expectf(t, got == c[2], "%s on %s: got %s, want %s", c[0], c[1], got, c[2])
@@ -62,10 +62,10 @@ local_time_follows_the_zone_the_caller_names :: proc(t: ^testing.T) {
 @(test)
 local_time_is_utc_without_a_zone :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 	got := run_in_zone(t, `localtime, strflocaltime("%H %Z %z")`, "1700000000", false)
 	testing.expect_value(t, got, "[2023,10,14,22,13,20,2,317]\n\"22 UTC +0000\"")
 }
@@ -74,10 +74,10 @@ local_time_is_utc_without_a_zone :: proc(t: ^testing.T) {
 @(test)
 sub_millennium_and_negative_years_zero_pad_to_four_digits :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 
 	cases := [?][3]string{
 		{`[-62135596800, -62135596800 + 86400, -62167219200] | map(todate)`, `null`, `["0001-01-01T00:00:00Z","0001-01-02T00:00:00Z","0000-01-01T00:00:00Z"]`},

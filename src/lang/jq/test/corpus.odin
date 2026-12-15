@@ -1,6 +1,6 @@
 package jq_tests
 
-import "core:mem/virtual"
+import "core:mem"
 import "core:os"
 import "core:strings"
 
@@ -38,8 +38,9 @@ Fail :: enum u8 {
 }
 
 // An arena for a test's cases and what it makes of them, all freed at once.
-suite_arena :: proc(a: ^virtual.Arena) -> virtual.Allocator_Error {
-	return virtual.arena_init_growing(a)
+suite_arena :: proc(a: ^mem.Dynamic_Arena) -> mem.Allocator_Error {
+	mem.dynamic_arena_init(a)
+	return nil
 }
 
 read_suite :: proc(name: string) -> []Case {

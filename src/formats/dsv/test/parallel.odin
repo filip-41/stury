@@ -5,7 +5,6 @@ import "core:fmt"
 import "core:log"
 import "core:math/rand"
 import "core:mem"
-import "core:mem/virtual"
 import "core:slice"
 import "core:strings"
 import "core:testing"
@@ -449,11 +448,11 @@ parallel_dsv_typed_unmarshal :: proc(t: ^testing.T) {
 		src := make_large_dsv(14000, spec, false, false)
 		defer delete(src)
 
-		va_ref: virtual.Arena
-		_ = virtual.arena_init_growing(&va_ref)
-		defer virtual.arena_destroy(&va_ref)
+		va_ref: mem.Dynamic_Arena
+		mem.dynamic_arena_init(&va_ref)
+		defer mem.dynamic_arena_destroy(&va_ref)
 		want: []Csv_Row
-		testing.expect(t, dsv.unmarshal(src, &want, spec, allocator = virtual.arena_allocator(&va_ref)) == nil)
+		testing.expect(t, dsv.unmarshal(src, &want, spec, allocator = mem.dynamic_arena_allocator(&va_ref)) == nil)
 		testing.expectf(t, len(want) == 14000, "%v want len=%d", spec, len(want))
 
 		for workers in ([]int{1, 2, 4, 18}) {
@@ -463,11 +462,11 @@ parallel_dsv_typed_unmarshal :: proc(t: ^testing.T) {
 
 			for borrow in ([]bool{false, true}) {
 				// Arena (`.Blocks`)
-				va: virtual.Arena
-				_ = virtual.arena_init_growing(&va)
-				defer virtual.arena_destroy(&va)
+				va: mem.Dynamic_Arena
+				mem.dynamic_arena_init(&va)
+				defer mem.dynamic_arena_destroy(&va)
 				got: []Csv_Row
-				err := dsv.unmarshal(src, &got, spec, {borrow_strings = borrow}, {runner = &pool.runner}, virtual.arena_allocator(&va))
+				err := dsv.unmarshal(src, &got, spec, {borrow_strings = borrow}, {runner = &pool.runner}, mem.dynamic_arena_allocator(&va))
 				testing.expectf(t, err == nil && len(got) == len(want), "%v w=%d borrow=%v arena err=%v len=%d", spec, workers, borrow, err, len(got))
 				for i in 0 ..< min(len(got), len(want)) {
 					if got[i] != want[i] {
@@ -513,14 +512,14 @@ parallel_dsv_typed_unmarshal :: proc(t: ^testing.T) {
 	pool: host.Pool
 	_ = host.pool_init(&pool, 4)
 	defer host.pool_destroy(&pool)
-	va_s, va_p: virtual.Arena
-	_ = virtual.arena_init_growing(&va_s)
-	_ = virtual.arena_init_growing(&va_p)
-	defer virtual.arena_destroy(&va_s)
-	defer virtual.arena_destroy(&va_p)
+	va_s, va_p: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&va_s)
+	mem.dynamic_arena_init(&va_p)
+	defer mem.dynamic_arena_destroy(&va_s)
+	defer mem.dynamic_arena_destroy(&va_p)
 	srows, prows: []Csv_Row
-	serr := dsv.unmarshal(bad_csv, &srows, .Csv, allocator = virtual.arena_allocator(&va_s))
-	perr := dsv.unmarshal(bad_csv, &prows, .Csv, {}, {runner = &pool.runner}, virtual.arena_allocator(&va_p))
+	serr := dsv.unmarshal(bad_csv, &srows, .Csv, allocator = mem.dynamic_arena_allocator(&va_s))
+	perr := dsv.unmarshal(bad_csv, &prows, .Csv, {}, {runner = &pool.runner}, mem.dynamic_arena_allocator(&va_p))
 	testing.expectf(t, perr == serr && perr != nil, "dsv bad parallel typed: perr=%v serr=%v", perr, serr)
 }
 

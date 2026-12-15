@@ -1,6 +1,6 @@
 package regex_tests
 
-import "core:mem/virtual"
+import "core:mem"
 import "core:strconv"
 import "core:strings"
 import "core:testing"
@@ -193,7 +193,7 @@ test_ecma_group_names :: proc(t: ^testing.T) {
 		{`(?<a\u0062>x)(?<ab>y)`, ""}, // the same name twice
 	}
 	for c in cases {
-		arena: virtual.Arena
+		arena: mem.Dynamic_Arena
 		re, err := compile(c.pattern, {ecma = true}, growing(&arena), context.allocator)
 		if c.name == "" {
 			testing.expectf(t, err != "", "%q compiled", c.pattern)
@@ -260,7 +260,7 @@ test_jq_matches_where_oniguruma_does :: proc(t: ^testing.T) {
 @(test)
 test_sample_ends_an_empty_repeat :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	allocator := growing(&arena)
 	state := u64(1)
 	for pattern in ([?]string{`(?:){2000000000}`, `(?:){9007199254740991}`, `(?:(?:){100000}){100000}`}) {
@@ -423,7 +423,7 @@ test_parser_lookbehind_escape_and_backref_edges :: proc(t: ^testing.T) {
 @(test)
 test_iregexp_and_in_property :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	alloc := growing(&arena)
 	scratch := scratch_of(context.allocator)
 	defer regex.scratch_destroy(&scratch)
@@ -530,9 +530,9 @@ test_deep_call_and_lookbehind_chains :: proc(t: ^testing.T) {
 		}
 		pat := strings.to_string(b)
 		text := strings.repeat("a", CHAIN + 1, context.temp_allocator)
-		arena: virtual.Arena
+		arena: mem.Dynamic_Arena
 		alloc := growing(&arena)
-		defer virtual.arena_destroy(&arena)
+		defer mem.dynamic_arena_destroy(&arena)
 		re, err := regex.compile(pat, .Oniguruma, {}, alloc, alloc)
 		testing.expect_value(t, err, regex.Error{})
 		scratch := scratch_of(context.allocator)
@@ -583,9 +583,9 @@ test_deep_call_and_lookbehind_chains :: proc(t: ^testing.T) {
 		strings.write_string(&b, "))b")
 		pat := strings.to_string(b)
 		if fixed {
-			arena: virtual.Arena
+			arena: mem.Dynamic_Arena
 			alloc := growing(&arena)
-			defer virtual.arena_destroy(&arena)
+			defer mem.dynamic_arena_destroy(&arena)
 			re, err := regex.compile(pat, .Oniguruma, {}, alloc, alloc)
 			testing.expect_value(t, err, regex.Error{})
 			text := strings.concatenate({strings.repeat("a", CHAIN + 1, context.temp_allocator), "b"}, context.temp_allocator)
@@ -615,9 +615,9 @@ test_deep_call_and_lookbehind_chains :: proc(t: ^testing.T) {
 		strings.write_string(&b, ">)b")
 		pat := strings.to_string(b)
 		if fixed {
-			arena: virtual.Arena
+			arena: mem.Dynamic_Arena
 			alloc := growing(&arena)
-			defer virtual.arena_destroy(&arena)
+			defer mem.dynamic_arena_destroy(&arena)
 			re, err := regex.compile(pat, .Oniguruma, {}, alloc, alloc)
 			testing.expect_value(t, err, regex.Error{})
 			text := strings.concatenate({strings.repeat("a", BACKREF_CHAIN + 1, context.temp_allocator), "b"}, context.temp_allocator)
@@ -664,9 +664,9 @@ test_callouts_graphemes_absent_and_search_flags :: proc(t: ^testing.T) {
 @(test)
 test_conditional_utf8_callout_sample_and_spill_edges :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	alloc := growing(&arena)
-	defer virtual.arena_destroy(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
 	scratch := scratch_of(context.allocator)
 	defer regex.scratch_destroy(&scratch)
 
@@ -784,10 +784,10 @@ test_conditional_utf8_callout_sample_and_spill_edges :: proc(t: ^testing.T) {
 		sa := regex.Spill_Arena{fallback = context.allocator}
 		a := regex.spill_allocator(&sa)
 		p0, e0 := make([]byte, 0, a)
-		testing.expect_value(t, e0, virtual.Allocator_Error.None)
+		testing.expect_value(t, e0, mem.Allocator_Error.None)
 		delete(p0, a)
 		p1, e1 := make([]byte, 16, a)
-		testing.expect_value(t, e1, virtual.Allocator_Error.None)
+		testing.expect_value(t, e1, mem.Allocator_Error.None)
 		delete(p1, a)
 	}
 }

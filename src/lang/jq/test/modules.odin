@@ -2,7 +2,7 @@
 package jq_tests
 
 import "base:runtime"
-import "core:mem/virtual"
+import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:testing"
@@ -49,10 +49,10 @@ eval :: proc(t: ^testing.T, src: string, modules: jq.Modules, variables: []strin
 @(test)
 modules_bind_their_names :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 	files := Memory_Files {
 		"/m/a.jq"      = "def f: 1; def g: f + 1;",
 		"/m/b.jq"      = `import "a" as a; def h: a::g * 10;`,
@@ -90,10 +90,10 @@ modules_bind_their_names :: proc(t: ^testing.T) {
 @(test)
 cyclic_imports_are_refused :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 	files := Memory_Files {
 		"/m/p.jq" = `import "q" as q; def a: 1;`,
 		"/m/q.jq" = `import "p" as p; def b: 1;`,
@@ -108,10 +108,10 @@ cyclic_imports_are_refused :: proc(t: ^testing.T) {
 @(test)
 search_paths_are_expanded_as_jq_expands_them :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 	files := Memory_Files {
 		"/h/lib/x.jq"  = "def x: 1;",
 		"/lib/y.jq"    = "def y: 2;",
@@ -141,10 +141,10 @@ search_paths_are_expanded_as_jq_expands_them :: proc(t: ^testing.T) {
 @(test)
 callers_name_variables_programs_and_modules_see :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 	files := Memory_Files {
 		"/m/v.jq" = "def v: $x + $__prog_args[0] + $ENV.A;",
 	}
@@ -161,10 +161,10 @@ callers_name_variables_programs_and_modules_see :: proc(t: ^testing.T) {
 @(test)
 module_data_sequence_and_locate_error_ownership :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 
 	// import "data" as $d with multi-value JSON sequence.
 	files := Memory_Files {

@@ -1,7 +1,7 @@
 package jq_tests
 
 import "base:runtime"
-import "core:mem/virtual"
+import "core:mem"
 import "core:testing"
 import "stury:formats/cbor"
 import "stury:lang/jq"
@@ -40,10 +40,10 @@ eval_where :: proc(
 @(test)
 where_builtin_json_scalars_pipes_and_constructed :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 
 	alloc := runtime.heap_allocator()
 	src := transmute([]u8)string("{\n  \"items\": [\n    {\"id\": 1, \"p\": 10, \"s\": \"{\\\"a\\\": 5}\"},\n    {\"id\": 2, \"p\": 20, \"s\": \"{\\\"a\\\": 6}\"}\n  ],\n  \"b\": true,\n  \"f\": false,\n  \"n\": null,\n  \"e\": \"x\\ny\"\n}\n")
@@ -103,10 +103,10 @@ where_builtin_json_scalars_pipes_and_constructed :: proc(t: ^testing.T) {
 @(test)
 where_partial_scan_cbor_and_custom_hook :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 
 	alloc := runtime.heap_allocator()
 
@@ -176,10 +176,10 @@ where_partial_scan_cbor_and_custom_hook :: proc(t: ^testing.T) {
 @(test)
 where_origin_by_update_fold_and_tail_recursion :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 
 	alloc := runtime.heap_allocator()
 	src := transmute([]u8)string("{\n  \"items\": [\n    {\"id\": 1, \"p\": 30},\n    {\"id\": 2, \"p\": 10},\n    {\"id\": 3, \"p\": 20}\n  ]\n}\n")

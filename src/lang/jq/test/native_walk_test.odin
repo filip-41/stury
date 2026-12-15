@@ -1,6 +1,6 @@
 package jq_tests
 
-import "core:mem/virtual"
+import "core:mem"
 import "core:testing"
 import "stury:formats/json"
 import "stury:lang/jq"
@@ -18,10 +18,10 @@ analyze_walk_src :: proc(t: ^testing.T, src: string) -> (^jq.Program, jq.Plan) {
 @(test)
 plan_compound_conditional_ops :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 
 	// Single comparisons (including flipped and negative literals) promote directly into `cw.cmp`.
 	Single_Case :: struct {
@@ -90,10 +90,10 @@ plan_compound_conditional_ops :: proc(t: ^testing.T) {
 @(test)
 native_walk_semantics_and_edge_cases :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 
 	Case_Pair :: struct {
 		prog:  string,
@@ -225,10 +225,10 @@ native_walk_semantics_and_edge_cases :: proc(t: ^testing.T) {
 @(test)
 native_paths_semantics_and_edge_cases :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 
 	sample := `{"a":[1,false,null,true,"",0],"b":{"c":"hi","d":[]},"e":{}}`
 

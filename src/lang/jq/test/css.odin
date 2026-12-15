@@ -1,7 +1,7 @@
 package jq_tests
 
 import "base:runtime"
-import "core:mem/virtual"
+import "core:mem"
 import "core:strings"
 import "core:testing"
 import "stury:lang/jq"
@@ -88,10 +88,10 @@ css_selects_elements_of_xml_input_as_a_path_expression :: proc(t: ^testing.T) {
 @(test)
 css_matches_a_deep_document_without_recursion :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 	depth :: 10_000
 	text := strings.concatenate({strings.repeat("<a>", depth - 1), "<a/>", strings.repeat("</a>", depth - 1)})
 	for prog, i in ([]string{`[css("a a:empty") | 1] | length`, `[path(css(":empty"))[]] | length`, `[css("a:not(:empty) > a:empty") | 1] | length`}) {
@@ -104,10 +104,10 @@ css_matches_a_deep_document_without_recursion :: proc(t: ^testing.T) {
 @(test)
 css_on_partial_xml_taints_heap_uncatchably :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 
 	prog, perrs := jq.compile(`[try css("li") catch "err"]`)
 	defer jq.destroy_program(prog)

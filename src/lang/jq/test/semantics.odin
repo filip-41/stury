@@ -1,7 +1,7 @@
 package jq_tests
 
 import "base:runtime"
-import "core:mem/virtual"
+import "core:mem"
 import "core:strings"
 import "core:testing"
 import "stury:formats/json"
@@ -13,10 +13,10 @@ import "stury:testkit"
 @(test)
 destructuring_folds_shorthand_getpath_and_updates :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 
 	// Single-pattern key resolves in outer scope.
 	out, end, _ := eval_expr(t, `1 as $x | {"1": 2} as {($x|tostring): $x} | $x`, "null")
@@ -97,10 +97,10 @@ destructuring_folds_shorthand_getpath_and_updates :: proc(t: ^testing.T) {
 @(test)
 fast_paths_negative_zero_updates_and_partial_scan_parity :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 
 	// `int_to_text` + `object_put` + `native_update` fast paths across zero, negatives, int64 bounds, COW aliasing, and errors.
 	out_ts, end_ts, _ := eval_expr(t, `[0, -1, 42, -9223372036854775808, 9223372036854775807] | map(tostring)`, "null")
@@ -173,10 +173,10 @@ fast_paths_negative_zero_updates_and_partial_scan_parity :: proc(t: ^testing.T) 
 @(test)
 input_hook_depth_nan_break_paths_and_builtin_semantics :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 
 	// 1. `input_line_number` hook, and `try input catch .` EOF / parse errors.
 	{
@@ -396,10 +396,10 @@ input_hook_depth_nan_break_paths_and_builtin_semantics :: proc(t: ^testing.T) {
 @(test)
 neg_frac_update_delete_and_nan_self_equality :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 
 	cases := [?][3]string{
 		{`.[-0.5] |= . + 1`, `[10,20,30]`, `[11,20,30]`},
@@ -430,10 +430,10 @@ neg_frac_update_delete_and_nan_self_equality :: proc(t: ^testing.T) {
 @(test)
 builtin_docindex_fileindex_filename_variables :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 
 	// 1. Without hooks, defaults are 0, 0, null.
 	{

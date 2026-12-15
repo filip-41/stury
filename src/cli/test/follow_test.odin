@@ -11,10 +11,6 @@ import "core:time"
 import "stury:cli"
 import "stury:testkit"
 
-// Serializes `--follow` tests that share the process-wide stop flag / OS signal handlers.
-@(private = "file")
-follow_test_lock: sync.Mutex
-
 // Fixed-capacity synchronized byte sink so the test's main thread runs `cli.run_cli` under the per-test
 // tracking allocator while the driver thread observes live flushed output with zero cross-thread allocations.
 @(private = "file")
@@ -186,7 +182,7 @@ run_follow_live :: proc(
 	steps: []Follow_Step = nil,
 	alloc := context.allocator,
 ) -> (code: int, stdout: string, stderr: string) {
-	sync.mutex_guard(&follow_test_lock)
+	sync.mutex_guard(&stop_signal_test_lock)
 	cli.follow_reset_stop()
 	defer cli.follow_reset_stop()
 
@@ -264,7 +260,7 @@ run_follow_script :: proc(
 @(test)
 follow_refuses_invalid_options_and_formats :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	sync.mutex_guard(&follow_test_lock)
+	sync.mutex_guard(&stop_signal_test_lock)
 	cli.follow_reset_stop()
 	defer cli.follow_reset_stop()
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
@@ -671,7 +667,7 @@ when ODIN_OS != .Windows {
 	@(test)
 	follow_closed_anonymous_pipe_stops_at_eof :: proc(t: ^testing.T) {
 		testkit.deadline(t)
-		sync.mutex_guard(&follow_test_lock)
+		sync.mutex_guard(&stop_signal_test_lock)
 		cli.follow_reset_stop()
 		defer cli.follow_reset_stop()
 

@@ -1,7 +1,7 @@
 package jq_tests
 
 import "core:fmt"
-import "core:mem/virtual"
+import "core:mem"
 import "core:strings"
 import "core:testing"
 import "stury:formats/json"
@@ -29,10 +29,10 @@ has_path :: proc(s: ^query.Source_Demand, want_steps: []tape.Step, want_grain :=
 @(test)
 plan_demand_paths_grains_and_limits :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 
 	Path_Expect :: struct {
 		steps: []tape.Step,
@@ -98,10 +98,10 @@ plan_demand_paths_grains_and_limits :: proc(t: ^testing.T) {
 @(test)
 plan_sources_serial_hints_and_explain :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 
 	// `-n` (`null_input`) and `-s` (`slurp`) sources + serial flags.
 	{
@@ -390,10 +390,10 @@ plan_used_globals_iterative_deep_filter :: proc(t: ^testing.T) {
 @(test)
 plan_wide_75_field_projection_stays_partial :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 
 	sb := strings.builder_make()
 	strings.write_byte(&sb, '{')
@@ -416,10 +416,10 @@ plan_wide_75_field_projection_stays_partial :: proc(t: ^testing.T) {
 @(test)
 plan_conditional_numeric_pred_from_ast :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 
 	Case :: struct {
 		src, field: string,

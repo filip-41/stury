@@ -71,7 +71,7 @@ runs:
         # On cache hit only runtime/link libs are needed; llvm-N-dev is only required when building Odin.
         pkgs=("clang-${{ inputs.llvm }}" "libllvm${{ inputs.llvm }}")
         if [ "${{ inputs.need-sanitizers }}" = "true" ]; then
-          pkgs+=("libclang-rt-${{ inputs.llvm }}-dev")
+          pkgs+=("libclang-rt-${{ inputs.llvm }}-dev" "llvm-${{ inputs.llvm }}")
         fi
         if [ "${{ steps.cache.outputs.cache-hit }}" != "true" ]; then
           pkgs+=("lld-${{ inputs.llvm }}" "llvm-${{ inputs.llvm }}" "llvm-${{ inputs.llvm }}-dev")

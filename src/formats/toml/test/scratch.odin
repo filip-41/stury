@@ -5,7 +5,6 @@ package toml_tests
 import "base:runtime"
 import "core:fmt"
 import "core:mem"
-import "core:mem/virtual"
 import "core:strings"
 import "core:testing"
 import "stury:lib/core/hook"
@@ -69,24 +68,24 @@ scratch_moves_toml_tree_out_of_arena :: proc(t: ^testing.T) {
 	}
 
 	// 2. Arena build: a heap scratch sharply lowers arena peak against the opt-out, and frees all scratch blocks.
-	arena_no_scratch: virtual.Arena
-	testing.expect_value(t, virtual.arena_init_growing(&arena_no_scratch), nil)
-	defer virtual.arena_destroy(&arena_no_scratch)
-	doc_plain, err_plain := toml.build(src, opts = {scratch = virtual.arena_allocator(&arena_no_scratch)}, allocator = virtual.arena_allocator(&arena_no_scratch))
+	arena_no_scratch: testkit.Counting_Arena
+	testkit.counting_arena_init(&arena_no_scratch)
+	defer testkit.counting_arena_destroy(&arena_no_scratch)
+	doc_plain, err_plain := toml.build(src, opts = {scratch = testkit.counting_arena_allocator(&arena_no_scratch)}, allocator = testkit.counting_arena_allocator(&arena_no_scratch))
 	expect_nil(t, err_plain)
-	peak_plain := virtual.arena_total_used(&arena_no_scratch)
+	peak_plain := arena_no_scratch.used
 
-	arena_with_scratch: virtual.Arena
-	testing.expect_value(t, virtual.arena_init_growing(&arena_with_scratch), nil)
-	defer virtual.arena_destroy(&arena_with_scratch)
+	arena_with_scratch: testkit.Counting_Arena
+	testkit.counting_arena_init(&arena_with_scratch)
+	defer testkit.counting_arena_destroy(&arena_with_scratch)
 	scratch_track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&scratch_track, context.allocator)
 	defer mem.tracking_allocator_destroy(&scratch_track)
 	scratch_alloc := mem.tracking_allocator(&scratch_track)
 
-	doc_scratch, err_scratch := toml.build(src, opts = {scratch = scratch_alloc}, allocator = virtual.arena_allocator(&arena_with_scratch))
+	doc_scratch, err_scratch := toml.build(src, opts = {scratch = scratch_alloc}, allocator = testkit.counting_arena_allocator(&arena_with_scratch))
 	expect_nil(t, err_scratch)
-	peak_scratch := virtual.arena_total_used(&arena_with_scratch)
+	peak_scratch := arena_with_scratch.used
 	testing.expect_value(t, len(doc_scratch.nodes), len(doc_plain.nodes))
 	testing.expectf(t, peak_scratch * 2 < peak_plain, "expected arena peak with scratch (%d) < half of plain (%d)", peak_scratch, peak_plain)
 	testing.expect(t, scratch_track.peak_memory_allocated > 0)
@@ -96,23 +95,23 @@ scratch_moves_toml_tree_out_of_arena :: proc(t: ^testing.T) {
 	// 3. Typed unmarshal into an arena: a heap scratch lowers arena peak against the opt-out (borrowed & copied) with
 	// zero scratch leaks.
 	for borrow in ([]bool{true, false}) {
-		a_plain: virtual.Arena
-		testing.expect_value(t, virtual.arena_init_growing(&a_plain), nil)
-		defer virtual.arena_destroy(&a_plain)
+		a_plain: testkit.Counting_Arena
+		testkit.counting_arena_init(&a_plain)
+		defer testkit.counting_arena_destroy(&a_plain)
 		out_plain: Scratch_Doc
-		expect_nil(t, toml.unmarshal(src, &out_plain, read = {borrow_strings = borrow}, opts = {scratch = virtual.arena_allocator(&a_plain)}, allocator = virtual.arena_allocator(&a_plain)))
+		expect_nil(t, toml.unmarshal(src, &out_plain, read = {borrow_strings = borrow}, opts = {scratch = testkit.counting_arena_allocator(&a_plain)}, allocator = testkit.counting_arena_allocator(&a_plain)))
 
-		a_sc: virtual.Arena
-		testing.expect_value(t, virtual.arena_init_growing(&a_sc), nil)
-		defer virtual.arena_destroy(&a_sc)
+		a_sc: testkit.Counting_Arena
+		testkit.counting_arena_init(&a_sc)
+		defer testkit.counting_arena_destroy(&a_sc)
 		st: mem.Tracking_Allocator
 		mem.tracking_allocator_init(&st, context.allocator)
 		defer mem.tracking_allocator_destroy(&st)
 		out_sc: Scratch_Doc
-		expect_nil(t, toml.unmarshal(src, &out_sc, read = {borrow_strings = borrow}, opts = {scratch = mem.tracking_allocator(&st)}, allocator = virtual.arena_allocator(&a_sc)))
+		expect_nil(t, toml.unmarshal(src, &out_sc, read = {borrow_strings = borrow}, opts = {scratch = mem.tracking_allocator(&st)}, allocator = testkit.counting_arena_allocator(&a_sc)))
 		testing.expect_value(t, len(out_sc.rows), len(out_plain.rows))
 		testing.expect_value(t, out_sc.rows[399].value, i64(399 * 17))
-		sc_used, plain_used := virtual.arena_total_used(&a_sc), virtual.arena_total_used(&a_plain)
+		sc_used, plain_used := a_sc.used, a_plain.used
 		testing.expectf(t, sc_used < plain_used, "typed borrow=%v: scratch arena %d should be < plain %d", borrow, sc_used, plain_used)
 		testing.expect(t, st.peak_memory_allocated > 0)
 		testing.expect_value(t, len(st.allocation_map), 0)
@@ -191,11 +190,11 @@ scratch_respects_memory_budget_and_leaves_caller_budget_alone :: proc(t: ^testin
 	testing.expect(t, tree_peak > 0 && out_peak > 0)
 	between := max(tree_peak, out_peak) + min(tree_peak, out_peak) / 2
 	if between < tree_peak + out_peak {
-		a_comb: virtual.Arena
-		testing.expect_value(t, virtual.arena_init_growing(&a_comb), nil)
-		defer virtual.arena_destroy(&a_comb)
+		a_comb: mem.Dynamic_Arena
+		mem.dynamic_arena_init(&a_comb)
+		defer mem.dynamic_arena_destroy(&a_comb)
 		combined_out: Scratch_Doc
-		cerr := toml.unmarshal(src, &combined_out, opts = {budget = {memory = between}, scratch = context.allocator}, allocator = virtual.arena_allocator(&a_comb))
+		cerr := toml.unmarshal(src, &combined_out, opts = {budget = {memory = between}, scratch = context.allocator}, allocator = mem.dynamic_arena_allocator(&a_comb))
 		testing.expect_value(t, cerr, exceeded)
 	}
 

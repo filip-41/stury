@@ -3,7 +3,6 @@ package cbor_tests
 import "base:runtime"
 import "core:math/rand"
 import "core:mem"
-import "core:mem/virtual"
 import "core:testing"
 import "stury:formats/cbor"
 import "stury:host"
@@ -254,11 +253,11 @@ parallel_cbor_validate_and_typed :: proc(t: ^testing.T) {
 	testing.expectf(t, got_bad == want_bad && want_bad != nil, "cbor bad validate: got=%v want=%v", got_bad, want_bad)
 
 	// Parallel typed unmarshal (arena, heap, tracking)
-	va_ref: virtual.Arena
-	_ = virtual.arena_init_growing(&va_ref)
-	defer virtual.arena_destroy(&va_ref)
+	va_ref: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&va_ref)
+	defer mem.dynamic_arena_destroy(&va_ref)
 	want_items: []Cbor_Item
-	testing.expect(t, cbor.unmarshal(src, &want_items, .Cbor, allocator = virtual.arena_allocator(&va_ref)) == nil)
+	testing.expect(t, cbor.unmarshal(src, &want_items, .Cbor, allocator = mem.dynamic_arena_allocator(&va_ref)) == nil)
 	testing.expectf(t, len(want_items) == 14000, "cbor want len=%d", len(want_items))
 
 	for workers in ([]int{1, 2, 4, 18}) {
@@ -266,11 +265,11 @@ parallel_cbor_validate_and_typed :: proc(t: ^testing.T) {
 		_ = host.pool_init(&p, workers)
 		defer host.pool_destroy(&p)
 		for borrow in ([]bool{false, true}) {
-			va: virtual.Arena
-			_ = virtual.arena_init_growing(&va)
-			defer virtual.arena_destroy(&va)
+			va: mem.Dynamic_Arena
+			mem.dynamic_arena_init(&va)
+			defer mem.dynamic_arena_destroy(&va)
 			got: []Cbor_Item
-			err := cbor.unmarshal(src, &got, .Cbor, {borrow_strings = borrow}, {runner = &p.runner}, virtual.arena_allocator(&va))
+			err := cbor.unmarshal(src, &got, .Cbor, {borrow_strings = borrow}, {runner = &p.runner}, mem.dynamic_arena_allocator(&va))
 			testing.expectf(t, err == nil && len(got) == len(want_items), "cbor w=%d borrow=%v err=%v len=%d", workers, borrow, err, len(got))
 			for i in 0 ..< min(len(got), len(want_items)) {
 				if got[i] != want_items[i] {
@@ -303,31 +302,31 @@ parallel_cbor_validate_and_typed :: proc(t: ^testing.T) {
 	testing.expectf(t, len(track.allocation_map) == 0 && len(track.bad_free_array) == 0, "cbor tracking leaks=%d", len(track.allocation_map))
 
 	// Parallel typed unmarshal on an arena must complete on the runner without aborting and falling back to serial.
-	va_one, va_par: virtual.Arena
-	_ = virtual.arena_init_growing(&va_one)
-	_ = virtual.arena_init_growing(&va_par)
-	defer virtual.arena_destroy(&va_one)
-	defer virtual.arena_destroy(&va_par)
+	va_one, va_par: testkit.Counting_Arena
+	testkit.counting_arena_init(&va_one)
+	testkit.counting_arena_init(&va_par)
+	defer testkit.counting_arena_destroy(&va_one)
+	defer testkit.counting_arena_destroy(&va_par)
 	sgot, pgot: []Cbor_Item
-	testing.expect(t, cbor.unmarshal(src, &sgot, .Cbor, {borrow_strings = false}, {}, virtual.arena_allocator(&va_one)) == nil)
+	testing.expect(t, cbor.unmarshal(src, &sgot, .Cbor, {borrow_strings = false}, {}, testkit.counting_arena_allocator(&va_one)) == nil)
 	u_calls := 0
 	u_runner := testkit.counting_runner(4, &u_calls)
-	testing.expect(t, cbor.unmarshal(src, &pgot, .Cbor, {borrow_strings = false}, {runner = &u_runner}, virtual.arena_allocator(&va_par)) == nil)
+	testing.expect(t, cbor.unmarshal(src, &pgot, .Cbor, {borrow_strings = false}, {runner = &u_runner}, testkit.counting_arena_allocator(&va_par)) == nil)
 	testing.expect_value(t, len(pgot), len(sgot))
-	par_used, one_used := virtual.arena_total_used(&va_par), virtual.arena_total_used(&va_one)
+	par_used, one_used := va_par.used, va_one.used
 	testing.expectf(t, u_calls >= 2 && par_used > 0 && par_used * 10 < one_used * 18,
 		"cbor parallel typed fell back to serial: calls=%d par_used=%d one_used=%d", u_calls, par_used, one_used)
 
 	// M7: Budget.memory respected by `cbor.unmarshal` parallel plan_parts and matches serial behavior.
 	for lim in ([]u64{1024, 64 << 10, 64 << 20}) {
-		va_s, va_p: virtual.Arena
-		_ = virtual.arena_init_growing(&va_s)
-		_ = virtual.arena_init_growing(&va_p)
-		defer virtual.arena_destroy(&va_s)
-		defer virtual.arena_destroy(&va_p)
+		va_s, va_p: mem.Dynamic_Arena
+		mem.dynamic_arena_init(&va_s)
+		mem.dynamic_arena_init(&va_p)
+		defer mem.dynamic_arena_destroy(&va_s)
+		defer mem.dynamic_arena_destroy(&va_p)
 		s_got, p_got: []Cbor_Item
-		serr := cbor.unmarshal(src, &s_got, .Cbor, {}, {budget = {memory = lim}}, virtual.arena_allocator(&va_s))
-		perr := cbor.unmarshal(src, &p_got, .Cbor, {}, {budget = {memory = lim}, runner = &pool.runner}, virtual.arena_allocator(&va_p))
+		serr := cbor.unmarshal(src, &s_got, .Cbor, {}, {budget = {memory = lim}}, mem.dynamic_arena_allocator(&va_s))
+		perr := cbor.unmarshal(src, &p_got, .Cbor, {}, {budget = {memory = lim}, runner = &pool.runner}, mem.dynamic_arena_allocator(&va_p))
 		testing.expectf(t, perr == serr, "cbor budget %d: perr=%v serr=%v", lim, perr, serr)
 	}
 }

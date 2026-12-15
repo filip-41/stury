@@ -2,7 +2,6 @@ package jq_tests
 
 import "base:runtime"
 import "core:mem"
-import "core:mem/virtual"
 import "core:testing"
 import "stury:lang/jq"
 import "stury:lib/core/tape"
@@ -12,10 +11,10 @@ import "stury:testkit"
 @(test)
 analyze_with_vars_prunes_per_source_demand :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 
 	// 1. Dynamic join lookup `$users[.user_id].name`: `.Main` needs only `.user_id`, `$users` needs only `[].name`.
 	{
@@ -153,10 +152,10 @@ run_join_expr :: proc(t: ^testing.T, src, input_json: string, vars: []string = n
 @(test)
 jq_join_builtins_and_native_hash_join :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 
 	orders_json := `[{"oid":1,"uid":1},{"oid":2,"uid":"1"},{"oid":3,"uid":99}]`
 	users_json := `[{"id":1.0,"name":"ada"},{"id":1,"name":"ada-dup"},{"id":"1","name":"str-one"}]`
@@ -249,10 +248,10 @@ analyze_with_vars_oom_sweep :: proc(t: ^testing.T) {
 @(test)
 jq_join_nan_empty_inf_compound_and_preamble_edges :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 
 	// 1. NaN (`nan`) and `empty` keys NEVER wipe `reduce` accumulators or drop `left_join` rows.
 	testing.expect_value(

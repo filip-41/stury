@@ -293,10 +293,10 @@ typed_parallel_spine_specs_and_threads :: proc(t: ^testing.T) {
 		env_dups_src := make_rich_json(1200, comments, true, true)
 		defer delete(env_dups_src)
 
-		ref_va: virtual.Arena
-		_ = virtual.arena_init_growing(&ref_va)
-		defer virtual.arena_destroy(&ref_va)
-		ref_a := virtual.arena_allocator(&ref_va)
+		ref_va: mem.Dynamic_Arena
+		mem.dynamic_arena_init(&ref_va)
+		defer mem.dynamic_arena_destroy(&ref_va)
+		ref_a := mem.dynamic_arena_allocator(&ref_va)
 
 		for dups in ([]tape.Duplicates{.Last, .First, .Refuse}) {
 			want_root: []Rich_Item
@@ -314,10 +314,10 @@ typed_parallel_spine_specs_and_threads :: proc(t: ^testing.T) {
 				runner := mock_runner_init(&mr, workers)
 
 				for borrow in ([]bool{false, true}) {
-					va: virtual.Arena
-					_ = virtual.arena_init_growing(&va)
-					defer virtual.arena_destroy(&va)
-					alloc := virtual.arena_allocator(&va)
+					va: mem.Dynamic_Arena
+					mem.dynamic_arena_init(&va)
+					defer mem.dynamic_arena_destroy(&va)
+					alloc := mem.dynamic_arena_allocator(&va)
 
 					got_root: [dynamic]Rich_Item
 					perr_r := mock_json_unmarshal(root_src, &got_root, {borrow_strings = borrow}, {runner = &runner, dups = dups}, alloc)
@@ -354,10 +354,10 @@ typed_parallel_cells_list_variants :: proc(t: ^testing.T) {
 	for sep in ([]u8{',', '\t'}) {
 		src_eof := make_large_csv(4000, sep, true, true)
 		defer delete(src_eof)
-		ref_va: virtual.Arena
-		_ = virtual.arena_init_growing(&ref_va)
-		defer virtual.arena_destroy(&ref_va)
-		ref_a := virtual.arena_allocator(&ref_va)
+		ref_va: mem.Dynamic_Arena
+		mem.dynamic_arena_init(&ref_va)
+		defer mem.dynamic_arena_destroy(&ref_va)
+		ref_a := mem.dynamic_arena_allocator(&ref_va)
 
 		want: []Dsv_Row
 		testing.expect(t, mock_dsv_unmarshal(src_eof, &want, sep, false, allocator = ref_a) == nil)
@@ -375,10 +375,10 @@ typed_parallel_cells_list_variants :: proc(t: ^testing.T) {
 			mr: Mock_Runner
 			runner := mock_runner_init(&mr, workers)
 
-			va: virtual.Arena
-			_ = virtual.arena_init_growing(&va)
-			defer virtual.arena_destroy(&va)
-			a := virtual.arena_allocator(&va)
+			va: mem.Dynamic_Arena
+			mem.dynamic_arena_init(&va)
+			defer mem.dynamic_arena_destroy(&va)
+			a := mem.dynamic_arena_allocator(&va)
 
 			got_dyn: [dynamic]Dsv_Row
 			err := mock_dsv_unmarshal(src_eof, &got_dyn, sep, false, {borrow_strings = workers % 2 == 0}, {runner = &runner}, a)
@@ -404,22 +404,22 @@ typed_parallel_cells_list_variants :: proc(t: ^testing.T) {
 		mr: Mock_Runner
 		runner := mock_runner_init(&mr, 4)
 
-		ref_va, par_va: virtual.Arena
-		_ = virtual.arena_init_growing(&ref_va)
-		_ = virtual.arena_init_growing(&par_va)
-		defer virtual.arena_destroy(&ref_va)
-		defer virtual.arena_destroy(&par_va)
+		ref_va, par_va: mem.Dynamic_Arena
+		mem.dynamic_arena_init(&ref_va)
+		mem.dynamic_arena_init(&par_va)
+		defer mem.dynamic_arena_destroy(&ref_va)
+		defer mem.dynamic_arena_destroy(&par_va)
 
 		want_w, got_w: []Wide_Dsv
-		testing.expect(t, mock_dsv_unmarshal(wide_src, &want_w, allocator = virtual.arena_allocator(&ref_va)) == nil)
-		testing.expect(t, mock_dsv_unmarshal(wide_src, &got_w, opts = {runner = &runner}, allocator = virtual.arena_allocator(&par_va)) == nil)
+		testing.expect(t, mock_dsv_unmarshal(wide_src, &want_w, allocator = mem.dynamic_arena_allocator(&ref_va)) == nil)
+		testing.expect(t, mock_dsv_unmarshal(wide_src, &got_w, opts = {runner = &runner}, allocator = mem.dynamic_arena_allocator(&par_va)) == nil)
 		testing.expectf(t, len(got_w) == len(want_w) && got_w[0].c69 == want_w[0].c69 && got_w[len(got_w) - 1] == want_w[len(want_w) - 1], "wide csv mismatch")
 
 		multi_row := make_large_csv(10, ',', false, true)
 		defer delete(multi_row)
 		one_row, s_one: Dsv_Row
-		serr := mock_dsv_unmarshal(multi_row, &s_one, allocator = virtual.arena_allocator(&ref_va))
-		perr := mock_dsv_unmarshal(multi_row, &one_row, opts = {runner = &runner}, allocator = virtual.arena_allocator(&par_va))
+		serr := mock_dsv_unmarshal(multi_row, &s_one, allocator = mem.dynamic_arena_allocator(&ref_va))
+		perr := mock_dsv_unmarshal(multi_row, &one_row, opts = {runner = &runner}, allocator = mem.dynamic_arena_allocator(&par_va))
 		testing.expectf(t, perr == serr && perr != nil, "non-list dsv: perr=%v serr=%v", perr, serr)
 	}
 }
@@ -436,8 +436,6 @@ typed_parallel_ruling8_allocators_and_shared_scratch :: proc(t: ^testing.T) {
 	testing.expect(t, typed.parallel_alloc_class(context.temp_allocator, {}) == .Blocks)
 
 	va: virtual.Arena
-	_ = virtual.arena_init_growing(&va)
-	defer virtual.arena_destroy(&va)
 	testing.expect(t, typed.parallel_alloc_class(virtual.arena_allocator(&va), {}) == .Blocks)
 
 	da: mem.Dynamic_Arena
@@ -631,13 +629,13 @@ typed_parallel_target_preservation_and_budgets :: proc(t: ^testing.T) {
 
 	for dups in ([]tape.Duplicates{.Last, .First, .Refuse}) {
 		for bad_case in ([][]u8{bad_mid, bad_suf}) {
-			s_va, p_va: virtual.Arena
-			_ = virtual.arena_init_growing(&s_va)
-			_ = virtual.arena_init_growing(&p_va)
-			defer virtual.arena_destroy(&s_va)
-			defer virtual.arena_destroy(&p_va)
-			sa := virtual.arena_allocator(&s_va)
-			pa := virtual.arena_allocator(&p_va)
+			s_va, p_va: mem.Dynamic_Arena
+			mem.dynamic_arena_init(&s_va)
+			mem.dynamic_arena_init(&p_va)
+			defer mem.dynamic_arena_destroy(&s_va)
+			defer mem.dynamic_arena_destroy(&p_va)
+			sa := mem.dynamic_arena_allocator(&s_va)
+			pa := mem.dynamic_arena_allocator(&p_va)
 
 			init_env :: proc(a: runtime.Allocator) -> Envelope {
 				nd := new(TAG, a)
@@ -687,21 +685,21 @@ typed_parallel_target_preservation_and_budgets :: proc(t: ^testing.T) {
 
 	// Fresh-budget guarantee: parallel consumes blocks up to tight limit -> serial retry still sees FULL fresh `Budget.memory`.
 	{
-		va_s, va_p: virtual.Arena
-		_ = virtual.arena_init_growing(&va_s)
-		_ = virtual.arena_init_growing(&va_p)
-		defer virtual.arena_destroy(&va_s)
-		defer virtual.arena_destroy(&va_p)
+		va_s, va_p: mem.Dynamic_Arena
+		mem.dynamic_arena_init(&va_s)
+		mem.dynamic_arena_init(&va_p)
+		defer mem.dynamic_arena_destroy(&va_s)
+		defer mem.dynamic_arena_destroy(&va_p)
 
 		for lim in ([]u64{1024, 150 << 10, 400 << 10, 2 << 20, 32 << 20}) {
 			s_env, p_env: Envelope
-			serr := mock_json_unmarshal(src, &s_env, {}, {budget = {memory = lim}}, virtual.arena_allocator(&va_s))
-			perr := mock_json_unmarshal(src, &p_env, {}, {budget = {memory = lim}, runner = &runner}, virtual.arena_allocator(&va_p))
+			serr := mock_json_unmarshal(src, &s_env, {}, {budget = {memory = lim}}, mem.dynamic_arena_allocator(&va_s))
+			perr := mock_json_unmarshal(src, &p_env, {}, {budget = {memory = lim}, runner = &runner}, mem.dynamic_arena_allocator(&va_p))
 			testing.expectf(t, perr == serr, "budget %d valid: perr=%v serr=%v", lim, perr, serr)
 
 			sb_env, pb_env: Envelope
-			sberr := mock_json_unmarshal(bad_suf, &sb_env, {}, {budget = {memory = lim}}, virtual.arena_allocator(&va_s))
-			pberr := mock_json_unmarshal(bad_suf, &pb_env, {}, {budget = {memory = lim}, runner = &runner}, virtual.arena_allocator(&va_p))
+			sberr := mock_json_unmarshal(bad_suf, &sb_env, {}, {budget = {memory = lim}}, mem.dynamic_arena_allocator(&va_s))
+			pberr := mock_json_unmarshal(bad_suf, &pb_env, {}, {budget = {memory = lim}, runner = &runner}, mem.dynamic_arena_allocator(&va_p))
 			testing.expectf(t, pberr == sberr, "budget %d bad_suf: perr=%v serr=%v", lim, pberr, sberr)
 		}
 	}
@@ -721,13 +719,13 @@ typed_parallel_seeded_fuzz_parity :: proc(t: ^testing.T) {
 		mr: Mock_Runner
 		runner := mock_runner_init(&mr, workers)
 
-		va_s, va_p: virtual.Arena
-		_ = virtual.arena_init_growing(&va_s)
-		_ = virtual.arena_init_growing(&va_p)
-		defer virtual.arena_destroy(&va_s)
-		defer virtual.arena_destroy(&va_p)
-		sa := virtual.arena_allocator(&va_s)
-		pa := virtual.arena_allocator(&va_p)
+		va_s, va_p: mem.Dynamic_Arena
+		mem.dynamic_arena_init(&va_s)
+		mem.dynamic_arena_init(&va_p)
+		defer mem.dynamic_arena_destroy(&va_s)
+		defer mem.dynamic_arena_destroy(&va_p)
+		sa := mem.dynamic_arena_allocator(&va_s)
+		pa := mem.dynamic_arena_allocator(&va_p)
 
 		env := rand.int_max(2) == 1
 		jsrc := make_rich_json(1000, false, env, false)
@@ -891,11 +889,11 @@ typed_parallel_allocator_undo_and_plan_edges :: proc(t: ^testing.T) {
 		defer delete(bad_part_src)
 
 		for payload in ([][]u8{bad_split_src, bad_part_src}) {
-			va_s, va_p: virtual.Arena
-			_ = virtual.arena_init_growing(&va_s)
-			_ = virtual.arena_init_growing(&va_p)
-			defer virtual.arena_destroy(&va_s)
-			defer virtual.arena_destroy(&va_p)
+			va_s, va_p: mem.Dynamic_Arena
+			mem.dynamic_arena_init(&va_s)
+			mem.dynamic_arena_init(&va_p)
+			defer mem.dynamic_arena_destroy(&va_s)
+			defer mem.dynamic_arena_destroy(&va_p)
 
 			track: mem.Tracking_Allocator
 			mem.tracking_allocator_init(&track, runtime.heap_allocator())
@@ -903,8 +901,8 @@ typed_parallel_allocator_undo_and_plan_edges :: proc(t: ^testing.T) {
 			ta := mem.tracking_allocator(&track)
 
 			sd, pd: Wide_Prefix_Env
-			se := mock_json_unmarshal(payload, &sd, {}, {dups = .Refuse}, virtual.arena_allocator(&va_s))
-			pe := mock_json_unmarshal(payload, &pd, {}, {dups = .Refuse, runner = &runner, scratch = ta}, virtual.arena_allocator(&va_p))
+			se := mock_json_unmarshal(payload, &sd, {}, {dups = .Refuse}, mem.dynamic_arena_allocator(&va_s))
+			pe := mock_json_unmarshal(payload, &pd, {}, {dups = .Refuse, runner = &runner, scratch = ta}, mem.dynamic_arena_allocator(&va_p))
 			testing.expectf(t, se != nil && pe == se, "refuse spine err mismatch: pe=%v se=%v", pe, se)
 			testing.expectf(t, len(track.allocation_map) == 0 && len(track.bad_free_array) == 0,
 				"refuse spine leaked %d allocs, %d bad_frees", len(track.allocation_map), len(track.bad_free_array))
@@ -935,17 +933,17 @@ typed_parallel_allocator_undo_and_plan_edges :: proc(t: ^testing.T) {
 
 		for dups in ([]tape.Duplicates{.First, .Last, .Refuse}) {
 			for lim in ([]u64{128 << 10, 144 << 10, 192 << 10, 256 << 10}) {
-				va_s, va_p: virtual.Arena
-				_ = virtual.arena_init_growing(&va_s)
-				_ = virtual.arena_init_growing(&va_p)
-				defer virtual.arena_destroy(&va_s)
-				defer virtual.arena_destroy(&va_p)
+				va_s, va_p: mem.Dynamic_Arena
+				mem.dynamic_arena_init(&va_s)
+				mem.dynamic_arena_init(&va_p)
+				defer mem.dynamic_arena_destroy(&va_s)
+				defer mem.dynamic_arena_destroy(&va_p)
 
-				s_tgt := init_env(virtual.arena_allocator(&va_s))
-				p_tgt := init_env(virtual.arena_allocator(&va_p))
+				s_tgt := init_env(mem.dynamic_arena_allocator(&va_s))
+				p_tgt := init_env(mem.dynamic_arena_allocator(&va_p))
 
-				se := mock_json_unmarshal(src, &s_tgt, {}, {dups = dups, budget = {memory = lim}}, virtual.arena_allocator(&va_s))
-				pe := mock_json_unmarshal(src, &p_tgt, {}, {dups = dups, budget = {memory = lim}, runner = &runner}, virtual.arena_allocator(&va_p))
+				se := mock_json_unmarshal(src, &s_tgt, {}, {dups = dups, budget = {memory = lim}}, mem.dynamic_arena_allocator(&va_s))
+				pe := mock_json_unmarshal(src, &p_tgt, {}, {dups = dups, budget = {memory = lim}, runner = &runner}, mem.dynamic_arena_allocator(&va_p))
 				testing.expectf(t, pe == se, "undo budget dups=%v lim=%d: pe=%v se=%v", dups, lim, pe, se)
 				testing.expectf(t, p_tgt.node != nil && p_tgt.node.code == s_tgt.node.code && p_tgt.node.rank == s_tgt.node.rank,
 					"undo node mismatch dups=%v lim=%d: p=%v s=%v", dups, lim, p_tgt.node^, s_tgt.node^)
@@ -1024,10 +1022,10 @@ typed_parallel_allocator_undo_and_plan_edges :: proc(t: ^testing.T) {
 
 	// 5. Mismatched `uopts.plan` tag rejected upfront.
 	{
-		va: virtual.Arena
-		_ = virtual.arena_init_growing(&va)
-		defer virtual.arena_destroy(&va)
-		a := virtual.arena_allocator(&va)
+		va: mem.Dynamic_Arena
+		mem.dynamic_arena_init(&va)
+		defer mem.dynamic_arena_destroy(&va)
+		a := mem.dynamic_arena_allocator(&va)
 
 		jplan_dsv, jerr := typed.plan_make([]Dsv_Row, "json")
 		testing.expect(t, jerr == nil)

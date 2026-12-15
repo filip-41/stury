@@ -4,7 +4,6 @@ package xml_tests
 import "base:runtime"
 import "core:fmt"
 import "core:mem"
-import "core:mem/virtual"
 import "core:strings"
 import "core:testing"
 import "core:time"
@@ -172,31 +171,31 @@ budget_and_scratch_allocator :: proc(t: ^testing.T) {
 
 	// 2. Options.scratch: separates temporary document + walker scratch from persistent arena output with zero scratch leaks!
 	for borrow in ([]bool{true, false}) {
-		a_plain: virtual.Arena
-		testing.expect_value(t, virtual.arena_init_growing(&a_plain), nil)
-		defer virtual.arena_destroy(&a_plain)
+		a_plain: testkit.Counting_Arena
+		testkit.counting_arena_init(&a_plain)
+		defer testkit.counting_arena_destroy(&a_plain)
 		out_plain: Doc
 		testing.expect_value(
 			t,
-			xml.unmarshal(src, &out_plain, read = {borrow_strings = borrow}, opts = {scratch = virtual.arena_allocator(&a_plain)}, allocator = virtual.arena_allocator(&a_plain)),
+			xml.unmarshal(src, &out_plain, read = {borrow_strings = borrow}, opts = {scratch = testkit.counting_arena_allocator(&a_plain)}, allocator = testkit.counting_arena_allocator(&a_plain)),
 			nil,
 		)
 
-		a_sc: virtual.Arena
-		testing.expect_value(t, virtual.arena_init_growing(&a_sc), nil)
-		defer virtual.arena_destroy(&a_sc)
+		a_sc: testkit.Counting_Arena
+		testkit.counting_arena_init(&a_sc)
+		defer testkit.counting_arena_destroy(&a_sc)
 		st: mem.Tracking_Allocator
 		mem.tracking_allocator_init(&st, context.allocator)
 		defer mem.tracking_allocator_destroy(&st)
 		out_sc: Doc
 		testing.expect_value(
 			t,
-			xml.unmarshal(src, &out_sc, read = {borrow_strings = borrow}, opts = {scratch = mem.tracking_allocator(&st)}, allocator = virtual.arena_allocator(&a_sc)),
+			xml.unmarshal(src, &out_sc, read = {borrow_strings = borrow}, opts = {scratch = mem.tracking_allocator(&st)}, allocator = testkit.counting_arena_allocator(&a_sc)),
 			nil,
 		)
 		testing.expect_value(t, len(out_sc.root.row), 200)
 		testing.expect_value(t, out_sc.root.row[199].value, i64(199 * 17))
-		sc_used, plain_used := virtual.arena_total_used(&a_sc), virtual.arena_total_used(&a_plain)
+		sc_used, plain_used := a_sc.used, a_plain.used
 		testing.expectf(t, sc_used < plain_used, "borrow=%v: arena with scratch (%d) should be < plain (%d)", borrow, sc_used, plain_used)
 		testing.expect(t, st.peak_memory_allocated > 0)
 		testing.expect_value(t, len(st.allocation_map), 0)

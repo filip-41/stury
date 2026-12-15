@@ -162,6 +162,10 @@ write_tmp_str :: proc(t: ^testing.T, dir, name, text: string, alloc := context.a
 @(private = "package")
 pipe_stdin_lock: sync.Mutex
 
+// Serializes tests touching process-wide signal handlers (`SIGINT`/`SIGTERM`/`SIGPIPE`) or stop flags.
+@(private = "package")
+stop_signal_test_lock: sync.Mutex
+
 // Feeds `input` through a real anonymous OS pipe into `os.stdin` on a background thread
 // so large payloads never deadlock and unread bytes are drained before joining.
 invoke_pipe_stdin :: proc(

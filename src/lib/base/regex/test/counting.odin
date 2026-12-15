@@ -2,7 +2,6 @@ package regex_tests
 
 import "core:math/rand"
 import "core:mem"
-import "core:mem/virtual"
 import "core:strings"
 import "core:testing"
 import regex "stury:lib/base/regex"
@@ -184,7 +183,7 @@ test_ecma_nested_counts_are_bounded :: proc(t: ^testing.T) {
 	}
 	for c in cases {
 		program: mem.Tracking_Allocator
-		arena: virtual.Arena
+		arena: mem.Dynamic_Arena
 		mem.tracking_allocator_init(&program, growing(&arena))
 		defer mem.tracking_allocator_destroy(&program)
 		re, err := compile(c.pattern, {ecma = true}, mem.tracking_allocator(&program), context.allocator)
@@ -216,8 +215,8 @@ test_ecma_nested_counts_are_bounded :: proc(t: ^testing.T) {
 
 	// Zero-instruction ECMA counted repeats must break immediately instead of looping `n.max` / `n.min` times.
 	for pat in ([3]string{`(?:){2147483647}`, `(?:){2147483647,}`, `(?:(?:(?:){100000}){100000}){100000}`}) {
-		arena: virtual.Arena
-		defer virtual.arena_destroy(&arena)
+		arena: mem.Dynamic_Arena
+		defer mem.dynamic_arena_destroy(&arena)
 		re, err := compile(pat, {ecma = true}, growing(&arena), context.allocator)
 		testing.expectf(t, err == "", "%q failed to compile: %s", pat, err)
 		scratch := scratch_of(context.allocator)

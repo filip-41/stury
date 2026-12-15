@@ -1,7 +1,6 @@
 package regex_tests
 
 import "core:mem"
-import "core:mem/virtual"
 import "core:strings"
 import "core:testing"
 import regex "stury:lib/base/regex"
@@ -56,7 +55,7 @@ test_compile_survives_a_failing_allocator :: proc(t: ^testing.T) {
 		for spans in ([?]bool{false, true}) {
 			// The allocations of a compile that does not fail, which are those of the result and those of the scratch.
 			counted := [2]testkit.Failing{{fail_at = -1}, {fail_at = -1}}
-			arena, scratch_arena: virtual.Arena
+			arena, scratch_arena: mem.Dynamic_Arena
 			ok_re, ok_err := regex.compile(
 				subject.pattern,
 				syntax,
@@ -72,7 +71,7 @@ test_compile_survives_a_failing_allocator :: proc(t: ^testing.T) {
 					for at in 0 ..< counted[side].count {
 						fails := [2]testkit.Failing{{fail_at = -1}, {fail_at = -1}}
 						fails[side].fail_at, fails[side].sticky = at, sticky
-						a, b: virtual.Arena
+						a, b: mem.Dynamic_Arena
 						re, err := regex.compile(
 							subject.pattern,
 							syntax,
@@ -101,21 +100,21 @@ test_compile_survives_a_failing_allocator :: proc(t: ^testing.T) {
 								err,
 							)
 						}
-						virtual.arena_destroy(&a)
-						virtual.arena_destroy(&b)
+						mem.dynamic_arena_destroy(&a)
+						mem.dynamic_arena_destroy(&b)
 					}
 				}
 			}
-			virtual.arena_destroy(&arena)
-			virtual.arena_destroy(&scratch_arena)
+			mem.dynamic_arena_destroy(&arena)
+			mem.dynamic_arena_destroy(&scratch_arena)
 		}
 	}
 }
 
 // An allocator that counts and fails through `f`, over a growing arena kept in `arena`, which the caller destroys.
-failing_over :: proc(f: ^testkit.Failing, arena: ^virtual.Arena) -> mem.Allocator {
-	ensure(virtual.arena_init_growing(arena) == nil)
-	f.backing = virtual.arena_allocator(arena)
+failing_over :: proc(f: ^testkit.Failing, arena: ^mem.Dynamic_Arena) -> mem.Allocator {
+	mem.dynamic_arena_init(arena)
+	f.backing = mem.dynamic_arena_allocator(arena)
 	return testkit.failing_allocator(f)
 }
 
@@ -139,7 +138,7 @@ test_search_survives_a_failing_allocator :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	for subject in subjects() {
 		syntax, flags := split(subject.mode)
-		arena: virtual.Arena
+		arena: mem.Dynamic_Arena
 		allocator := growing(&arena)
 		re, err := regex.compile(subject.pattern, syntax, flags, allocator, allocator)
 		testing.expect_value(t, err, regex.Error{})
@@ -203,7 +202,7 @@ test_search_survives_a_failing_allocator :: proc(t: ^testing.T) {
 				}
 			}
 		}
-		virtual.arena_destroy(&arena)
+		mem.dynamic_arena_destroy(&arena)
 	}
 }
 
@@ -211,7 +210,7 @@ test_search_survives_a_failing_allocator :: proc(t: ^testing.T) {
 @(test)
 test_many_classes_compile_in_linear_time :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	allocator := growing(&arena)
 	pattern := strings.repeat("[ab]", 100_000, context.temp_allocator)
 	re, message := compile(pattern, {ecma = true}, allocator, allocator)
@@ -223,9 +222,9 @@ test_many_classes_compile_in_linear_time :: proc(t: ^testing.T) {
 @(test)
 test_regex_allocates_only_from_the_callers_allocators :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	allocator := growing(&arena)
-	scratch_arena: virtual.Arena
+	scratch_arena: mem.Dynamic_Arena
 	scratch_allocator := growing(&scratch_arena)
 	context.allocator, context.temp_allocator = mem.panic_allocator(), mem.panic_allocator()
 	scratch := scratch_of(allocator)
@@ -272,9 +271,9 @@ test_large_oom_and_sample_survive_failing_allocator :: proc(t: ^testing.T) {
 			mem.tracking_allocator_init(&track, context.allocator)
 			defer mem.tracking_allocator_destroy(&track)
 			fail := testkit.Failing{backing = mem.tracking_allocator(&track), fail_at = at, sticky = true}
-			a: virtual.Arena
+			a: mem.Dynamic_Arena
 			_, rerr := regex.compile(dots, .I_Regexp_Anchored, {}, growing(&a), testkit.failing_allocator(&fail))
-			virtual.arena_destroy(&a)
+			mem.dynamic_arena_destroy(&a)
 			testing.expectf(t, rerr.kind == .None || rerr.kind == .Memory, "iregexp resize OOM at=%d: %v", at, rerr)
 			testing.expect_value(t, len(track.allocation_map), 0)
 			testing.expect_value(t, len(track.bad_free_array), 0)
@@ -304,17 +303,17 @@ test_large_oom_and_sample_survive_failing_allocator :: proc(t: ^testing.T) {
 			for at in 0 ..< 16 {
 				fails := [2]testkit.Failing{{fail_at = -1}, {fail_at = -1}}
 				fails[side].fail_at, fails[side].sticky = at, true
-				a, b: virtual.Arena
+				a, b: mem.Dynamic_Arena
 				_, err := regex.compile(p.pattern, syntax, flags, failing_over(&fails[0], &a), failing_over(&fails[1], &b))
 				testing.expectf(t, err.kind == .None || err.kind == .Memory, "%q side=%d at=%d: %v", p.pattern[:min(len(p.pattern), 24)], side, at + 1, err)
-				virtual.arena_destroy(&a)
-				virtual.arena_destroy(&b)
+				mem.dynamic_arena_destroy(&a)
+				mem.dynamic_arena_destroy(&b)
 			}
 		}
 	}
 	// Subroutine call search must survive OOM without trapping on missing `.Call_Frame`.
 	{
-		arena: virtual.Arena
+		arena: mem.Dynamic_Arena
 		allocator := growing(&arena)
 		re, err := regex.compile(`(?<a>x\g<a>|y)`, .Oniguruma, {}, allocator, allocator)
 		testing.expect_value(t, err, regex.Error{})
@@ -363,9 +362,9 @@ test_large_oom_and_sample_survive_failing_allocator :: proc(t: ^testing.T) {
 @(test)
 test_zero_allocator_returns_oom_without_crashing :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	valid := growing(&arena)
-	defer virtual.arena_destroy(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
 	zero: mem.Allocator
 
 	for syntax in ([?]regex.Syntax{.Oniguruma, .Ecma, .I_Regexp, .I_Regexp_Anchored}) {
@@ -415,9 +414,9 @@ test_zero_allocator_returns_oom_without_crashing :: proc(t: ^testing.T) {
 	)
 	for at in 0 ..< 24 {
 		fail := testkit.Failing{fail_at = at, sticky = true}
-		a: virtual.Arena
+		a: mem.Dynamic_Arena
 		_, lerr := regex.compile(nested_look, .Oniguruma, {}, failing_over(&fail, &a), valid)
-		virtual.arena_destroy(&a)
+		mem.dynamic_arena_destroy(&a)
 		testing.expectf(t, lerr.kind == .None || lerr.kind == .Memory, "nested_look OOM at=%d: %v", at, lerr)
 	}
 }

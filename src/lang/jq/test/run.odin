@@ -3,7 +3,7 @@ package jq_tests
 import "base:runtime"
 import "core:fmt"
 import "core:os"
-import "core:mem/virtual"
+import "core:mem"
 import "core:strings"
 import "core:testing"
 import "core:time"
@@ -168,10 +168,10 @@ eval_expr :: proc(t: ^testing.T, src, input_json: string, hooks: ^jq.Hooks = nil
 }
 
 run_case_table :: proc(t: ^testing.T, file: string, cases: [][3]string, loc := #caller_location) {
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil, loc = loc)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 	for c, i in cases {
 		k := Case{file = file, line = i, prog = c[0], input = c[1], want = strings.split(c[2], "\n")}
 		testing.expectf(t, run_case(k, true) == .Pass, "%s", c[0], loc = loc)
@@ -355,10 +355,10 @@ run_case :: proc(c: Case, report: bool) -> Case_Result {
 
 @(private = "file")
 run_corpus_shard :: proc(t: ^testing.T, shard, shards: int) {
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 	counts: [Case_Result]int
 	ledger := read_divergences()
 	testing.expect(t, len(ledger) > 0, DIVERGENCES)
@@ -422,10 +422,10 @@ corpus_programs_give_jqs_outputs_3 :: proc(t: ^testing.T) {
 @(test)
 run_reuse_after_halt_error_does_not_leak :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	testing.expect(t, suite_arena(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
-	context.allocator = virtual.arena_allocator(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
 
 	prog, errors := jq.compile(`if . == 1 then "boom" | halt_error(7) else . + 10 end`)
 	defer jq.destroy_program(prog)

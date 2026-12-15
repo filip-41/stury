@@ -2,7 +2,6 @@ package kernel_tests
 
 import "base:intrinsics"
 import "core:math/rand"
-import "core:mem/virtual"
 import "core:testing"
 import k "stury:lib/base/kernel"
 import testkit "stury:testkit/util"
@@ -738,14 +737,11 @@ scans_ignore_bytes_around :: proc(t: ^testing.T) {
 scans_stop_at_unmapped_memory :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	SIZE :: 64 * 1024
-	region, err := virtual.reserve(2 * SIZE)
-	if !testing.expect_value(t, err, nil) {
+	region, total, ok := testkit.map_guarded(SIZE, SIZE)
+	if !testing.expect(t, ok) {
 		return
 	}
-	defer virtual.release(raw_data(region), 2 * SIZE)
-	if !testing.expect_value(t, virtual.commit(raw_data(region), SIZE), nil) {
-		return
-	}
+	defer testkit.unmap_guarded(raw_data(region), total)
 	state: rand.Default_Random_State
 	context.random_generator = testkit.seeded(t, &state, 17)
 	pieces := [?]string{"\"", "\\", "[", "]", "{", "}", ",", " ", "\xc3\xa9", "\xe2\x82\xac", "a", "b"}
@@ -789,14 +785,11 @@ scans_stop_at_unmapped_memory :: proc(t: ^testing.T) {
 reads_past_the_end_stay_in_the_page :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	PAGE :: 4096
-	region, err := virtual.reserve(2 * PAGE)
-	if !testing.expect_value(t, err, nil) {
+	region, total, map_ok := testkit.map_guarded(2 * PAGE, 0)
+	if !testing.expect(t, map_ok) {
 		return
 	}
-	defer virtual.release(raw_data(region), 2 * PAGE)
-	if !testing.expect_value(t, virtual.commit(raw_data(region), 2 * PAGE), nil) {
-		return
-	}
+	defer testkit.unmap_guarded(raw_data(region), total)
 	for &b, i in region {
 		b = u8(i % 251 + 1)
 	}

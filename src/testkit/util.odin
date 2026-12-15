@@ -21,3 +21,10 @@ rounds :: util.rounds
 seeded :: util.seeded
 
 thread_instructions :: util.thread_instructions
+
+Counting_Arena :: util.Counting_Arena
+counting_arena_init :: util.counting_arena_init
+counting_arena_destroy :: util.counting_arena_destroy
+counting_arena_allocator :: util.counting_arena_allocator
+map_guarded :: util.map_guarded
+unmap_guarded :: util.unmap_guarded

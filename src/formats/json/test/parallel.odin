@@ -5,7 +5,6 @@ import "core:fmt"
 import "core:log"
 import "core:math/rand"
 import "core:mem"
-import "core:mem/virtual"
 import "core:os"
 import "core:strings"
 import "core:testing"
@@ -664,10 +663,10 @@ parallel_json_typed_root_and_spine :: proc(t: ^testing.T) {
 		defer delete(env_src)
 
 		// Serial references (into virtual arena)
-		var_ref: virtual.Arena
-		_ = virtual.arena_init_growing(&var_ref)
-		defer virtual.arena_destroy(&var_ref)
-		ref_alloc := virtual.arena_allocator(&var_ref)
+		var_ref: mem.Dynamic_Arena
+		mem.dynamic_arena_init(&var_ref)
+		defer mem.dynamic_arena_destroy(&var_ref)
+		ref_alloc := mem.dynamic_arena_allocator(&var_ref)
 
 		want_root: []Log_Item
 		testing.expect(t, json.unmarshal(root_src, &want_root, spec, allocator = ref_alloc) == nil)
@@ -681,10 +680,10 @@ parallel_json_typed_root_and_spine :: proc(t: ^testing.T) {
 			defer host.pool_destroy(&pool)
 			for borrow in ([]bool{false, true}) {
 				// 1. Virtual Arena (`.Blocks` class)
-				va: virtual.Arena
-				_ = virtual.arena_init_growing(&va)
-				defer virtual.arena_destroy(&va)
-				a_alloc := virtual.arena_allocator(&va)
+				va: mem.Dynamic_Arena
+				mem.dynamic_arena_init(&va)
+				defer mem.dynamic_arena_destroy(&va)
+				a_alloc := mem.dynamic_arena_allocator(&va)
 
 				got_root: []Log_Item
 				err1 := json.unmarshal(root_src, &got_root, spec, {borrow_strings = borrow}, {runner = &pool.runner}, a_alloc)
@@ -764,21 +763,21 @@ parallel_json_typed_root_and_spine :: proc(t: ^testing.T) {
 		// Serial reference error + path
 		spath: [dynamic]tape.Step
 		defer delete(spath)
-		va_s: virtual.Arena
-		_ = virtual.arena_init_growing(&va_s)
-		defer virtual.arena_destroy(&va_s)
+		va_s: mem.Dynamic_Arena
+		mem.dynamic_arena_init(&va_s)
+		defer mem.dynamic_arena_destroy(&va_s)
 		stgt := Log_Envelope{version = 123, service = "keep", footer = 456}
-		serr := json.unmarshal(bad, &stgt, .Json, {path = &spath}, allocator = virtual.arena_allocator(&va_s))
+		serr := json.unmarshal(bad, &stgt, .Json, {path = &spath}, allocator = mem.dynamic_arena_allocator(&va_s))
 		testing.expect(t, serr != nil)
 
 		// Parallel on arena
 		ppath: [dynamic]tape.Step
 		defer delete(ppath)
-		va_p: virtual.Arena
-		_ = virtual.arena_init_growing(&va_p)
-		defer virtual.arena_destroy(&va_p)
+		va_p: mem.Dynamic_Arena
+		mem.dynamic_arena_init(&va_p)
+		defer mem.dynamic_arena_destroy(&va_p)
 		ptgt := Log_Envelope{version = 123, service = "keep", footer = 456}
-		perr := json.unmarshal(bad, &ptgt, .Json, {path = &ppath}, {runner = &pool.runner}, virtual.arena_allocator(&va_p))
+		perr := json.unmarshal(bad, &ptgt, .Json, {path = &ppath}, {runner = &pool.runner}, mem.dynamic_arena_allocator(&va_p))
 		testing.expectf(t, perr == serr && len(ppath) == len(spath), "refusal mismatch: perr=%v serr=%v ppath=%v spath=%v", perr, serr, ppath, spath)
 
 		// Parallel on heap (`.Direct`) with fault -> must free all worker allocations cleanly and match serial error!
@@ -796,31 +795,31 @@ parallel_json_typed_root_and_spine :: proc(t: ^testing.T) {
 		defer delete(bad_suf)
 		copy(bad_suf, src)
 		bad_suf[len(bad_suf) - 2] = '!'
-		va_s: virtual.Arena
-		_ = virtual.arena_init_growing(&va_s)
-		defer virtual.arena_destroy(&va_s)
+		va_s: mem.Dynamic_Arena
+		mem.dynamic_arena_init(&va_s)
+		defer mem.dynamic_arena_destroy(&va_s)
 		stgt := Log_Envelope{version = 1, service = "orig", footer = 55}
-		serr := json.unmarshal(bad_suf, &stgt, .Json, allocator = virtual.arena_allocator(&va_s))
+		serr := json.unmarshal(bad_suf, &stgt, .Json, allocator = mem.dynamic_arena_allocator(&va_s))
 
-		va_p: virtual.Arena
-		_ = virtual.arena_init_growing(&va_p)
-		defer virtual.arena_destroy(&va_p)
+		va_p: mem.Dynamic_Arena
+		mem.dynamic_arena_init(&va_p)
+		defer mem.dynamic_arena_destroy(&va_p)
 		ptgt := Log_Envelope{version = 1, service = "orig", footer = 55}
-		perr := json.unmarshal(bad_suf, &ptgt, .Json, {}, {runner = &pool.runner}, virtual.arena_allocator(&va_p))
+		perr := json.unmarshal(bad_suf, &ptgt, .Json, {}, {runner = &pool.runner}, mem.dynamic_arena_allocator(&va_p))
 		testing.expectf(t, perr == serr && ptgt.footer == stgt.footer, "suffix fault: perr=%v serr=%v", perr, serr)
 	}
 
 	// Edge Budget.memory with arena: tight budget triggers Exceeded{.Memory} matching serial.
 	{
-		va_s, va_p: virtual.Arena
-		_ = virtual.arena_init_growing(&va_s)
-		_ = virtual.arena_init_growing(&va_p)
-		defer virtual.arena_destroy(&va_s)
-		defer virtual.arena_destroy(&va_p)
+		va_s, va_p: mem.Dynamic_Arena
+		mem.dynamic_arena_init(&va_s)
+		mem.dynamic_arena_init(&va_p)
+		defer mem.dynamic_arena_destroy(&va_s)
+		defer mem.dynamic_arena_destroy(&va_p)
 		for lim in ([]u64{1024, 256 << 10, 64 << 20}) {
 			s_env, p_env: Log_Envelope
-			serr := json.unmarshal(src, &s_env, .Json, {}, {budget = {memory = lim}}, virtual.arena_allocator(&va_s))
-			perr := json.unmarshal(src, &p_env, .Json, {}, {budget = {memory = lim}, runner = &pool.runner}, virtual.arena_allocator(&va_p))
+			serr := json.unmarshal(src, &s_env, .Json, {}, {budget = {memory = lim}}, mem.dynamic_arena_allocator(&va_s))
+			perr := json.unmarshal(src, &p_env, .Json, {}, {budget = {memory = lim}, runner = &pool.runner}, mem.dynamic_arena_allocator(&va_p))
 			testing.expectf(t, perr == serr, "budget %d: perr=%v serr=%v", lim, perr, serr)
 		}
 	}

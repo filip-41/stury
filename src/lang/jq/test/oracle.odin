@@ -3,7 +3,7 @@ package jq_tests
 import "base:runtime"
 import "core:encoding/hex"
 import "core:fmt"
-import "core:mem/virtual"
+import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:testing"
@@ -37,15 +37,15 @@ oracle_cases :: proc(t: ^testing.T) {
 			continue
 		}
 		prog, _, input := strings.partition(line, " ")
-		arena: virtual.Arena
+		arena: mem.Dynamic_Arena
 		testing.expect(t, suite_arena(&arena) == nil)
-		context.allocator = virtual.arena_allocator(&arena)
+		context.allocator = mem.dynamic_arena_allocator(&arena)
 		started := time.tick_now()
 		oracle_case(&out, unhex(prog), unhex(input))
 		if took := time.tick_since(started); took > 2 * time.Second {
 			fmt.eprintfln("oracle: %v for %s", took, unhex(prog))
 		}
-		virtual.arena_destroy(&arena)
+		mem.dynamic_arena_destroy(&arena)
 		strings.write_byte(&out, '\n')
 	}
 	testing.expect(t, os.write_entire_file(out_path, out.buf[:]) == nil, out_path)

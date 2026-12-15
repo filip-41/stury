@@ -2,7 +2,6 @@ package regex_tests
 
 import "core:math/rand"
 import "core:mem"
-import "core:mem/virtual"
 import "core:strings"
 import "core:testing"
 import regex "stury:lib/base/regex"
@@ -100,7 +99,7 @@ test_ecma_automaton_build_is_bounded :: proc(t: ^testing.T) {
 		pattern, flags := patterns[k / 2], Mode{ecma = k % 2 == 0}
 		automata := 1 if flags.ecma else 3
 		program, scratch: mem.Tracking_Allocator
-		arena: virtual.Arena
+		arena: mem.Dynamic_Arena
 		mem.tracking_allocator_init(&program, growing(&arena))
 		defer mem.tracking_allocator_destroy(&program)
 		mem.tracking_allocator_init(&scratch, context.allocator)
@@ -381,7 +380,7 @@ test_ecma_set_prefilter_keeps_the_answers :: proc(t: ^testing.T) {
 @(test)
 test_search_takes_the_caps_it_documents :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	arena: virtual.Arena
+	arena: mem.Dynamic_Arena
 	allocator := growing(&arena)
 	re, message := compile(`(a)(?<n>b)?c`, {ecma = true}, allocator, allocator, spans = true)
 	testing.expect_value(t, message, "")
