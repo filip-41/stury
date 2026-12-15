@@ -87,17 +87,26 @@ exec_projection_direct :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 		has_last       = &res.has_last,
 		last_falsy     = &res.last_falsy,
 	}
+	track_stats := opts.stats != nil
 	if !framed {
+		t_parse := stats_tick_now() if track_stats else {}
 		doc, serr := scan(src, &dem, dec.spec, {}, build_tape_opts(opts, allow_parallel = false), opts.allocator)
+		if track_stats {
+			opts.stats.parse_ms += stats_tick_ms(t_parse)
+		}
 		if serr != nil {
 			return {err = .No_Memory if is_alloc_err(serr) else .Read_Error, read_err = serr}
 		}
 		defer tape.destroy(&doc)
-		if opts.stats != nil {
+		if track_stats {
 			stats_add_nodes(opts.stats, u64(len(doc.nodes)))
 		}
 
+		t_write := stats_tick_now() if track_stats else {}
 		ok, wrong, werr := emit_projected_doc(&emit_state, &doc)
+		if track_stats {
+			opts.stats.write_ms += stats_tick_ms(t_write)
+		}
 		if !ok {
 			if wrong && opts.eval != nil {
 				stats_set_fallback(opts.stats, "projection_type_mismatch")
@@ -154,20 +163,25 @@ exec_projection_direct :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 
 	out_recs: [RECORD_BATCH_SIZE]tape.Record
 	docs: [RECORD_BATCH_SIZE]tape.Document
-	track_stats := opts.stats != nil
 	tot_nodes, tot_scanned, tot_matched: u64
 	defer if track_stats {
 		stats_flush(opts.stats, tot_nodes, tot_scanned, tot_matched, 0)
 	}
 	for {
+		t_parse := stats_tick_now() if track_stats else {}
 		n := tape.records_scan(recs, &dem, out_recs[:], docs[:], {}, opts.allocator)
+		if track_stats {
+			opts.stats.parse_ms += stats_tick_ms(t_parse)
+		}
 		if n == 0 {
 			break
 		}
+		t_write := stats_tick_now() if track_stats else {}
 		for i in 0 ..< n {
 			r_info := out_recs[i]
 			if r_info.err != nil {
 				if !handle_bad_record(opts, src, r_info, &res) {
+					if track_stats { opts.stats.write_ms += stats_tick_ms(t_write) }
 					return res
 				}
 				continue
@@ -179,6 +193,7 @@ exec_projection_direct :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 			}
 			ok, wrong, werr := emit_projected_doc(&emit_state, &docs[i])
 			if !ok {
+				if track_stats { opts.stats.write_ms += stats_tick_ms(t_write) }
 				if wrong {
 					stats_set_fallback(opts.stats, "projection_type_mismatch")
 					if sub, fb_ok := exec_direct_wrong_kind(dec, src, dsv_header_end, &dsv_reb, r_info, raw, &docs[i], res.records - 1, opts); fb_ok {
@@ -193,6 +208,7 @@ exec_projection_direct :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 						if sub.err != .None {
 							return res
 						}
+						t_write = stats_tick_now() if track_stats else {}
 						continue
 					}
 				}
@@ -203,6 +219,9 @@ exec_projection_direct :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 				tot_scanned += 1
 				tot_matched += 1
 			}
+		}
+		if track_stats {
+			opts.stats.write_ms += stats_tick_ms(t_write)
 		}
 	}
 	if recs.err != nil {

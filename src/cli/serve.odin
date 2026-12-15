@@ -657,7 +657,7 @@ serve_handle_request :: proc(srv: ^Serve_State, line: []u8, w: ^Serve_Writer, re
 		depth  = max(srv.budget.depth, 128) if srv.budget.depth > 0 else 0,
 		memory = srv.budget.memory,
 	}
-	doc, berr := engine.build(line, engine.spec_of_id(.Json), {dups = .All, budget = parse_budget}, alloc)
+	doc, berr := engine.build(line, engine.spec_of_id(.Json), {dups = .All, budget = parse_budget, seed = tape.random_seed()}, alloc)
 	if berr != nil {
 		tc, tm, tl, tcol := format_tape_err_for_serve(line, berr, engine.spec_of_id(.Json), alloc)
 		defer delete(tm, alloc)

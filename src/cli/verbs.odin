@@ -23,9 +23,8 @@ commit_file_output :: proc(
 	ci_rule_id := "",
 	ci_rule_name := "",
 	is_binary := false,
-	in_comp := engine.Compression_Kind.None,
-	in_enc := engine.Encoding.Auto,
-	in_had_bom := false,
+	iv: ^Input_View = nil,
+	ip: In_Place_Target = {},
 ) -> int {
 	switch {
 	case o.check:
@@ -39,6 +38,11 @@ commit_file_output :: proc(
 			return EXIT_FALSY
 		}
 	case o.in_place:
+		in_comp := iv.compressed if iv != nil else .None
+		in_enc := iv.orig_encoding if iv != nil else .Auto
+		in_had_bom := iv.orig_had_bom if iv != nil else false
+		pre_digest := iv.pre_digest if iv != nil else {}
+		has_pre_digest := iv.has_pre_digest if iv != nil else false
 		out_comp := compress_mode_to_kind(o.compress)
 		if o.compress == .Auto && (in_comp == .Gzip || in_comp == .Zstd || in_comp == .Lz4) {
 			out_comp = in_comp
@@ -73,11 +77,30 @@ commit_file_output :: proc(
 				write_data = comp_buf
 			}
 			defer delete(comp_buf, alloc)
-			if err := atomic_write_file(path, write_data, alloc); err != nil {
+			if ip.batch != nil {
+				if !in_place_batch_stage(ip.batch, path, write_data, pre_digest, has_pre_digest, stderr_w) {
+					return EXIT_USAGE
+				}
+			} else if ip.stage != nil {
+				if err := in_place_stage_write(ip.stage, path, write_data, pre_digest, has_pre_digest, alloc); err != nil {
+					fmt.wprintf(stderr_w, "stury: error: Could not write %s: %s\n", path, os.error_string(err))
+					return EXIT_USAGE
+				}
+			} else if err := atomic_write_file(path, write_data, alloc); err != nil {
 				fmt.wprintf(stderr_w, "stury: error: Could not write %s: %s\n", path, os.error_string(err))
 				return EXIT_USAGE
 			}
 			if changed != nil { changed^ = true }
+		} else {
+			if ip.batch != nil {
+				if !in_place_batch_note_unchanged(ip.batch, path, pre_digest, has_pre_digest, stderr_w) {
+					return EXIT_RUNTIME
+				}
+			} else if ip.stage != nil {
+				if !in_place_stage_unchanged(ip.stage, path, pre_digest, has_pre_digest, stderr_w, alloc) {
+					return EXIT_RUNTIME
+				}
+			}
 		}
 	case !o.diff_preview:
 		if !out_stream_bytes(osink, data) { return EXIT_USAGE }

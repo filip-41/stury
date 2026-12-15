@@ -43,6 +43,22 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifndef STURY_API
+#  if defined(STURY_STATIC)
+#    define STURY_API
+#  elif defined(_WIN32) || defined(__CYGWIN__)
+#    if defined(STURY_BUILD_DLL)
+#      define STURY_API __declspec(dllexport)
+#    else
+#      define STURY_API __declspec(dllimport)
+#    endif
+#  elif defined(__GNUC__) && __GNUC__ >= 4
+#    define STURY_API __attribute__((visibility("default")))
+#  else
+#    define STURY_API
+#  endif
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -203,35 +219,35 @@ typedef bool (*stury_jsonpath_emit_fn)(
  * ------------------------------------------------------------------------- */
 
 /* Returns the NUL-terminated library version string (e.g. "0.4.4"). */
-const char *stury_version(void);
+STURY_API const char *stury_version(void);
 
 /* Returns the C ABI version number (STURY_ABI_VERSION). */
-uint32_t    stury_abi_version(void);
+STURY_API uint32_t    stury_abi_version(void);
 
 /* -------------------------------------------------------------------------
  * Arena lifecycle
  * ------------------------------------------------------------------------- */
 
-stury_arena_t *stury_arena_new(void);
-void           stury_arena_reset(stury_arena_t *a);
-void           stury_arena_free(stury_arena_t *a);
+STURY_API stury_arena_t *stury_arena_new(void);
+STURY_API void           stury_arena_reset(stury_arena_t *a);
+STURY_API void           stury_arena_free(stury_arena_t *a);
 
 /* -------------------------------------------------------------------------
  * Format lookup, detection, and capabilities
  * ------------------------------------------------------------------------- */
 
-stury_format_t stury_format_by_name(const char *name, size_t len);
-stury_format_t stury_format_of_path(const char *path, size_t len);
-stury_format_t stury_format_detect(const uint8_t *src, size_t len);
-stury_caps_t   stury_format_caps(stury_format_t fmt);
-stury_facts_t  stury_format_facts(stury_format_t fmt);
+STURY_API stury_format_t stury_format_by_name(const char *name, size_t len);
+STURY_API stury_format_t stury_format_of_path(const char *path, size_t len);
+STURY_API stury_format_t stury_format_detect(const uint8_t *src, size_t len);
+STURY_API stury_caps_t   stury_format_caps(stury_format_t fmt);
+STURY_API stury_facts_t  stury_format_facts(stury_format_t fmt);
 
 /* -------------------------------------------------------------------------
  * Validation, document building, inspection, writing, and conversion
  * ------------------------------------------------------------------------- */
 
 /* `a` is optional (used only for formatted error messages); `budget` is optional. */
-stury_err_t stury_validate(
+STURY_API stury_err_t stury_validate(
     stury_arena_t        *a,
     const uint8_t        *src,
     size_t                len,
@@ -243,7 +259,7 @@ stury_err_t stury_validate(
  * Builds an independent `stury_doc_t` (freed by `stury_doc_free`) borrowing `src`.
  * `a` is optional (used only for formatted error messages); `budget` is optional.
  */
-stury_err_t stury_build(
+STURY_API stury_err_t stury_build(
     stury_arena_t        *a,
     const uint8_t        *src,
     size_t                len,
@@ -252,12 +268,12 @@ stury_err_t stury_build(
     stury_doc_t         **out
 );
 
-void          stury_doc_free(stury_doc_t *doc);
-stury_facts_t stury_doc_facts(const stury_doc_t *doc);
-size_t        stury_doc_node_count(const stury_doc_t *doc);
+STURY_API void          stury_doc_free(stury_doc_t *doc);
+STURY_API stury_facts_t stury_doc_facts(const stury_doc_t *doc);
+STURY_API size_t        stury_doc_node_count(const stury_doc_t *doc);
 
 /* Requires non-NULL `a` (output buffer is allocated in `a`); `dropped` is optional. */
-stury_err_t stury_write(
+STURY_API stury_err_t stury_write(
     stury_arena_t     *a,
     const stury_doc_t *doc,
     stury_format_t     to,
@@ -308,7 +324,7 @@ typedef struct stury_write_opts {
 } stury_write_opts_t;
 
 /* Requires non-NULL `a` (output buffer is allocated in `a`); `opts` and `dropped` are optional. */
-stury_err_t stury_write_ex(
+STURY_API stury_err_t stury_write_ex(
     stury_arena_t            *a,
     const stury_doc_t        *doc,
     stury_format_t            to,
@@ -319,7 +335,7 @@ stury_err_t stury_write_ex(
 );
 
 /* Requires non-NULL `a` (output buffer is allocated in `a`); `budget` and `dropped` are optional. */
-stury_err_t stury_convert(
+STURY_API stury_err_t stury_convert(
     stury_arena_t        *a,
     const uint8_t        *src,
     size_t                len,
@@ -347,7 +363,7 @@ typedef struct stury_fmt_opts {
  * keeping bytes outside the formatted node(s) untouched.
  * Requires non-NULL `a` (output buffer is allocated in `a`); `opts` is optional.
  */
-stury_err_t stury_fmt_range(
+STURY_API stury_err_t stury_fmt_range(
     stury_arena_t          *a,
     const uint8_t          *src,
     size_t                  len,
@@ -366,17 +382,17 @@ stury_err_t stury_fmt_range(
  * ------------------------------------------------------------------------- */
 
 /* `a` is optional (used only for formatted error messages). */
-stury_err_t stury_schema_compile(
+STURY_API stury_err_t stury_schema_compile(
     stury_arena_t   *a,
     const uint8_t   *schema_src,
     size_t           schema_len,
     stury_schema_t **out
 );
 
-void stury_schema_free(stury_schema_t *schema);
+STURY_API void stury_schema_free(stury_schema_t *schema);
 
 /* `a`, `budget`, and `out_valid` are optional. */
-stury_err_t stury_schema_check(
+STURY_API stury_err_t stury_schema_check(
     stury_arena_t        *a,
     const stury_schema_t *schema,
     const uint8_t        *src,
@@ -391,15 +407,15 @@ stury_err_t stury_schema_check(
  * ------------------------------------------------------------------------- */
 
 /* `doc` must outlive the returned overlay; `a` is optional (error messages only). */
-stury_err_t stury_overlay_new(
+STURY_API stury_err_t stury_overlay_new(
     stury_arena_t     *a,
     const stury_doc_t *doc,
     stury_overlay_t  **out
 );
 
-void stury_overlay_free(stury_overlay_t *ov);
+STURY_API void stury_overlay_free(stury_overlay_t *ov);
 
-stury_err_t stury_overlay_set_raw(
+STURY_API stury_err_t stury_overlay_set_raw(
     stury_arena_t   *a,
     stury_overlay_t *ov,
     const char      *pointer,
@@ -408,7 +424,7 @@ stury_err_t stury_overlay_set_raw(
     size_t           raw_len
 );
 
-stury_err_t stury_overlay_set_string(
+STURY_API stury_err_t stury_overlay_set_string(
     stury_arena_t   *a,
     stury_overlay_t *ov,
     const char      *pointer,
@@ -417,7 +433,7 @@ stury_err_t stury_overlay_set_string(
     size_t           val_len
 );
 
-stury_err_t stury_overlay_set_int(
+STURY_API stury_err_t stury_overlay_set_int(
     stury_arena_t   *a,
     stury_overlay_t *ov,
     const char      *pointer,
@@ -426,7 +442,7 @@ stury_err_t stury_overlay_set_int(
 );
 
 /* Parses a single strict RFC 8259 JSON value and assigns it structurally at `pointer`. */
-stury_err_t stury_overlay_set_json(
+STURY_API stury_err_t stury_overlay_set_json(
     stury_arena_t   *a,
     stury_overlay_t *ov,
     const char      *pointer,
@@ -436,7 +452,7 @@ stury_err_t stury_overlay_set_json(
 );
 
 /* Deleting a missing path is an idempotent no-op and returns STURY_OK. */
-stury_err_t stury_overlay_del_path(
+STURY_API stury_err_t stury_overlay_del_path(
     stury_arena_t   *a,
     stury_overlay_t *ov,
     const char      *pointer,
@@ -448,7 +464,7 @@ stury_err_t stury_overlay_del_path(
  * Pass `target == STURY_FORMAT_UNKNOWN` to commit in the base document's own format.
  * `dropped` is optional.
  */
-stury_err_t stury_overlay_commit(
+STURY_API stury_err_t stury_overlay_commit(
     stury_arena_t   *a,
     stury_overlay_t *ov,
     stury_format_t   target,
@@ -463,17 +479,17 @@ stury_err_t stury_overlay_commit(
  * ------------------------------------------------------------------------- */
 
 /* `a` is optional (used only for formatted error messages). */
-stury_err_t stury_jq_compile(
+STURY_API stury_err_t stury_jq_compile(
     stury_arena_t *a,
     const char    *src,
     size_t         len,
     stury_jq_t   **out
 );
 
-void stury_jq_free(stury_jq_t *prog);
+STURY_API void stury_jq_free(stury_jq_t *prog);
 
 /* `a`, `budget`, and `emit` are optional. */
-stury_err_t stury_jq_eval(
+STURY_API stury_err_t stury_jq_eval(
     stury_arena_t        *a,
     const stury_jq_t     *prog,
     const uint8_t        *src,
@@ -489,17 +505,17 @@ stury_err_t stury_jq_eval(
  * ------------------------------------------------------------------------- */
 
 /* `a` is optional (used only for formatted error messages). */
-stury_err_t stury_jsonpath_compile(
+STURY_API stury_err_t stury_jsonpath_compile(
     stury_arena_t     *a,
     const char        *src,
     size_t             len,
     stury_jsonpath_t **out
 );
 
-void stury_jsonpath_free(stury_jsonpath_t *prog);
+STURY_API void stury_jsonpath_free(stury_jsonpath_t *prog);
 
 /* `a`, `budget`, and `emit` are optional. */
-stury_err_t stury_jsonpath_eval(
+STURY_API stury_err_t stury_jsonpath_eval(
     stury_arena_t          *a,
     const stury_jsonpath_t *prog,
     const uint8_t          *src,
@@ -516,17 +532,17 @@ stury_err_t stury_jsonpath_eval(
  * ------------------------------------------------------------------------- */
 
 /* `a` is optional (used only for formatted error messages). */
-stury_err_t stury_sql_compile(
+STURY_API stury_err_t stury_sql_compile(
     stury_arena_t *a,
     const char    *src,
     size_t         len,
     stury_sql_t  **out
 );
 
-void stury_sql_free(stury_sql_t *prog);
+STURY_API void stury_sql_free(stury_sql_t *prog);
 
 /* `a`, `budget`, and `emit` are optional. */
-stury_err_t stury_sql_eval(
+STURY_API stury_err_t stury_sql_eval(
     stury_arena_t        *a,
     const stury_sql_t    *prog,
     const uint8_t        *src,
@@ -542,17 +558,17 @@ stury_err_t stury_sql_eval(
  * ------------------------------------------------------------------------- */
 
 /* `a` is optional (used only for formatted error messages). */
-stury_err_t stury_xpath_compile(
+STURY_API stury_err_t stury_xpath_compile(
     stury_arena_t  *a,
     const char     *src,
     size_t          len,
     stury_xpath_t **out
 );
 
-void stury_xpath_free(stury_xpath_t *prog);
+STURY_API void stury_xpath_free(stury_xpath_t *prog);
 
 /* `a`, `budget`, and `emit` are optional. */
-stury_err_t stury_xpath_eval(
+STURY_API stury_err_t stury_xpath_eval(
     stury_arena_t        *a,
     const stury_xpath_t  *prog,
     const uint8_t        *src,
@@ -579,7 +595,7 @@ typedef bool (*stury_html_text_fn)(void *ctx, stury_html_text_t *tc);
 typedef bool (*stury_html_end_tag_fn)(void *ctx, stury_html_end_tag_t *et);
 
 /* `a` and `opts` are optional. `sink` receives rewritten HTML byte chunks. */
-stury_err_t stury_html_rewriter_new(
+STURY_API stury_err_t stury_html_rewriter_new(
     stury_arena_t                    *a,
     const stury_html_rewriter_opts_t *opts,
     stury_emit_fn                     sink,
@@ -587,10 +603,10 @@ stury_err_t stury_html_rewriter_new(
     stury_html_rewriter_t           **out
 );
 
-void stury_html_rewriter_free(stury_html_rewriter_t *rw);
+STURY_API void stury_html_rewriter_free(stury_html_rewriter_t *rw);
 
 /* Registers an element handler for a streamable CSS selector (rejects lookahead with STURY_ERR_UNSUPPORTED). */
-stury_err_t stury_html_rewriter_on_element(
+STURY_API stury_err_t stury_html_rewriter_on_element(
     stury_arena_t         *a,
     stury_html_rewriter_t *rw,
     const char            *selector,
@@ -600,7 +616,7 @@ stury_err_t stury_html_rewriter_on_element(
 );
 
 /* Registers a text handler for a streamable CSS selector (rejects lookahead with STURY_ERR_UNSUPPORTED). */
-stury_err_t stury_html_rewriter_on_text(
+STURY_API stury_err_t stury_html_rewriter_on_text(
     stury_arena_t         *a,
     stury_html_rewriter_t *rw,
     const char            *selector,
@@ -609,14 +625,14 @@ stury_err_t stury_html_rewriter_on_text(
     void                  *ctx
 );
 
-stury_err_t stury_html_rewriter_write(
+STURY_API stury_err_t stury_html_rewriter_write(
     stury_arena_t         *a,
     stury_html_rewriter_t *rw,
     const uint8_t         *chunk,
     size_t                 len
 );
 
-stury_err_t stury_html_rewriter_end(
+STURY_API stury_err_t stury_html_rewriter_end(
     stury_arena_t         *a,
     stury_html_rewriter_t *rw
 );
@@ -625,35 +641,35 @@ stury_err_t stury_html_rewriter_end(
  * Borrowed slices returned by `stury_html_el_tag_name` are invalidated immediately
  * by `stury_html_el_set_tag_name`; slices returned by `stury_html_el_get_attr` are
  * invalidated immediately by `stury_html_el_set_attr` or `stury_html_el_remove_attr`. */
-void        stury_html_el_tag_name(const stury_html_el_t *el, const char **out, size_t *out_len);
-stury_err_t stury_html_el_set_tag_name(stury_html_el_t *el, const char *name, size_t len);
-bool        stury_html_el_has_attr(const stury_html_el_t *el, const char *name, size_t len);
-bool        stury_html_el_get_attr(const stury_html_el_t *el, const char *name, size_t name_len, const char **val, size_t *val_len);
-stury_err_t stury_html_el_set_attr(stury_html_el_t *el, const char *name, size_t name_len, const char *val, size_t val_len);
-stury_err_t stury_html_el_remove_attr(stury_html_el_t *el, const char *name, size_t name_len);
-stury_err_t stury_html_el_before(stury_html_el_t *el, const char *content, size_t len, bool is_html);
-stury_err_t stury_html_el_after(stury_html_el_t *el, const char *content, size_t len, bool is_html);
-stury_err_t stury_html_el_prepend(stury_html_el_t *el, const char *content, size_t len, bool is_html);
-stury_err_t stury_html_el_append(stury_html_el_t *el, const char *content, size_t len, bool is_html);
-stury_err_t stury_html_el_set_inner(stury_html_el_t *el, const char *content, size_t len, bool is_html);
-stury_err_t stury_html_el_replace(stury_html_el_t *el, const char *content, size_t len, bool is_html);
-void        stury_html_el_remove(stury_html_el_t *el);
-void        stury_html_el_remove_and_keep_content(stury_html_el_t *el);
-stury_err_t stury_html_el_on_end_tag(stury_html_el_t *el, stury_html_end_tag_fn fn, void *ctx);
+STURY_API void        stury_html_el_tag_name(const stury_html_el_t *el, const char **out, size_t *out_len);
+STURY_API stury_err_t stury_html_el_set_tag_name(stury_html_el_t *el, const char *name, size_t len);
+STURY_API bool        stury_html_el_has_attr(const stury_html_el_t *el, const char *name, size_t len);
+STURY_API bool        stury_html_el_get_attr(const stury_html_el_t *el, const char *name, size_t name_len, const char **val, size_t *val_len);
+STURY_API stury_err_t stury_html_el_set_attr(stury_html_el_t *el, const char *name, size_t name_len, const char *val, size_t val_len);
+STURY_API stury_err_t stury_html_el_remove_attr(stury_html_el_t *el, const char *name, size_t name_len);
+STURY_API stury_err_t stury_html_el_before(stury_html_el_t *el, const char *content, size_t len, bool is_html);
+STURY_API stury_err_t stury_html_el_after(stury_html_el_t *el, const char *content, size_t len, bool is_html);
+STURY_API stury_err_t stury_html_el_prepend(stury_html_el_t *el, const char *content, size_t len, bool is_html);
+STURY_API stury_err_t stury_html_el_append(stury_html_el_t *el, const char *content, size_t len, bool is_html);
+STURY_API stury_err_t stury_html_el_set_inner(stury_html_el_t *el, const char *content, size_t len, bool is_html);
+STURY_API stury_err_t stury_html_el_replace(stury_html_el_t *el, const char *content, size_t len, bool is_html);
+STURY_API void        stury_html_el_remove(stury_html_el_t *el);
+STURY_API void        stury_html_el_remove_and_keep_content(stury_html_el_t *el);
+STURY_API stury_err_t stury_html_el_on_end_tag(stury_html_el_t *el, stury_html_end_tag_fn fn, void *ctx);
 
 /* Text chunk handle accessors and mutations (valid only during `stury_html_text_fn`). */
-void        stury_html_text_bytes(const stury_html_text_t *tc, const uint8_t **out, size_t *out_len);
-bool        stury_html_text_is_last(const stury_html_text_t *tc);
-stury_err_t stury_html_text_before(stury_html_text_t *tc, const char *content, size_t len, bool is_html);
-stury_err_t stury_html_text_after(stury_html_text_t *tc, const char *content, size_t len, bool is_html);
-stury_err_t stury_html_text_replace(stury_html_text_t *tc, const char *content, size_t len, bool is_html);
-void        stury_html_text_remove(stury_html_text_t *tc);
+STURY_API void        stury_html_text_bytes(const stury_html_text_t *tc, const uint8_t **out, size_t *out_len);
+STURY_API bool        stury_html_text_is_last(const stury_html_text_t *tc);
+STURY_API stury_err_t stury_html_text_before(stury_html_text_t *tc, const char *content, size_t len, bool is_html);
+STURY_API stury_err_t stury_html_text_after(stury_html_text_t *tc, const char *content, size_t len, bool is_html);
+STURY_API stury_err_t stury_html_text_replace(stury_html_text_t *tc, const char *content, size_t len, bool is_html);
+STURY_API void        stury_html_text_remove(stury_html_text_t *tc);
 
 /* End-tag handle accessors and mutations (valid only during `stury_html_end_tag_fn`). */
-void        stury_html_end_tag_name(const stury_html_end_tag_t *et, const char **out, size_t *out_len);
-stury_err_t stury_html_end_tag_before(stury_html_end_tag_t *et, const char *content, size_t len, bool is_html);
-stury_err_t stury_html_end_tag_after(stury_html_end_tag_t *et, const char *content, size_t len, bool is_html);
-void        stury_html_end_tag_remove(stury_html_end_tag_t *et);
+STURY_API void        stury_html_end_tag_name(const stury_html_end_tag_t *et, const char **out, size_t *out_len);
+STURY_API stury_err_t stury_html_end_tag_before(stury_html_end_tag_t *et, const char *content, size_t len, bool is_html);
+STURY_API stury_err_t stury_html_end_tag_after(stury_html_end_tag_t *et, const char *content, size_t len, bool is_html);
+STURY_API void        stury_html_end_tag_remove(stury_html_end_tag_t *et);
 
 /* -------------------------------------------------------------------------
  * Zstandard Dictionary, Decompression, and Compression (RFC 8878)
@@ -662,18 +678,18 @@ void        stury_html_end_tag_remove(stury_html_end_tag_t *et);
 /* Parses a formatted (RFC 8878 §5) or raw content Zstandard dictionary.
  * The returned handle is immutable, thread-safe, and freed with `stury_zstd_dict_free`.
  * `a` is optional (used only for formatted error messages). */
-stury_err_t stury_zstd_dict_new(
+STURY_API stury_err_t stury_zstd_dict_new(
     stury_arena_t      *a,
     const uint8_t      *dict_bytes,
     size_t              dict_len,
     stury_zstd_dict_t **out
 );
 
-void stury_zstd_dict_free(stury_zstd_dict_t *dict);
+STURY_API void stury_zstd_dict_free(stury_zstd_dict_t *dict);
 
 /* Decompresses one or more concatenated Zstandard frames into `a`.
  * `dict` and `budget` are optional (NULL = no dictionary / default 256 MiB output limit). */
-stury_err_t stury_zstd_decompress(
+STURY_API stury_err_t stury_zstd_decompress(
     stury_arena_t           *a,
     const uint8_t           *src,
     size_t                   len,
@@ -685,7 +701,7 @@ stury_err_t stury_zstd_decompress(
 
 /* Compresses `src` into a Zstandard frame allocated in `a`.
  * `level`: 0 = default (3), or 1..9. `dict` is optional (NULL = no dictionary). */
-stury_err_t stury_zstd_compress(
+STURY_API stury_err_t stury_zstd_compress(
     stury_arena_t           *a,
     const uint8_t           *src,
     size_t                   len,
@@ -751,7 +767,7 @@ typedef struct stury_build_opts {
  * (format, size, sheets/columns/row counts, facts, etc.) into `a`.
  * Requires non-NULL `a`; `budget` is optional.
  */
-stury_err_t stury_inspect(
+STURY_API stury_err_t stury_inspect(
     stury_arena_t        *a,
     const uint8_t        *src,
     size_t                len,
@@ -765,7 +781,7 @@ stury_err_t stury_inspect(
  * Builds an independent `stury_doc_t` (freed by `stury_doc_free`) with extended
  * format options (`opts` is optional).
  */
-stury_err_t stury_build_ex(
+STURY_API stury_err_t stury_build_ex(
     stury_arena_t            *a,
     const uint8_t            *src,
     size_t                    len,
@@ -782,7 +798,7 @@ stury_err_t stury_build_ex(
  * Requires non-NULL `a`; `out_total_rows` is optional; pass `STURY_PAGE_INCLUDE_FACTS` in `flags`
  * to include per-cell formulas, comments, and merges keyed by RFC 6901 JSON Pointer.
  */
-stury_err_t stury_doc_page_json(
+STURY_API stury_err_t stury_doc_page_json(
     stury_arena_t     *a,
     const stury_doc_t *doc,
     uint64_t           offset,
@@ -812,7 +828,7 @@ enum {
  * validates whole tabular documents (arrays of row objects) directly.
  * `a` is optional (used only for formatted error messages).
  */
-stury_err_t stury_schema_compile_ex(
+STURY_API stury_err_t stury_schema_compile_ex(
     stury_arena_t       *a,
     const uint8_t       *schema_src,
     size_t               schema_len,
@@ -828,7 +844,7 @@ stury_err_t stury_schema_compile_ex(
  * On schema validation failure, sets `*out_valid = false`, populates `out_errors_json`,
  * and returns `STURY_ERR_SCHEMA_INVALID`.
  */
-stury_err_t stury_schema_check_errors(
+STURY_API stury_err_t stury_schema_check_errors(
     stury_arena_t            *a,
     const stury_schema_t     *schema,
     const uint8_t            *src,
@@ -845,7 +861,7 @@ stury_err_t stury_schema_check_errors(
  * Infers a schema from `doc` in `target_lang` (STURY_SCHEMA_JSON or STURY_SCHEMA_DDL)
  * and writes UTF-8 text into `a`. Returns STURY_ERR_UNSUPPORTED for unsupported languages.
  */
-stury_err_t stury_schema_infer(
+STURY_API stury_err_t stury_schema_infer(
     stury_arena_t       *a,
     const stury_doc_t   *doc,
     stury_schema_lang_t  target_lang,
@@ -858,7 +874,7 @@ stury_err_t stury_schema_infer(
  * writes UTF-8 JSON `{ "backward", "forward", "changes", "witness_backward"?, "witness_forward"? }`
  * into `a`.
  */
-stury_err_t stury_schema_diff(
+STURY_API stury_err_t stury_schema_diff(
     stury_arena_t        *a,
     const stury_schema_t *old_schema,
     const stury_schema_t *new_schema,
@@ -910,7 +926,7 @@ typedef struct stury_eval_opts {
  * is permitted when the query reads exclusively from resolved external sources) and
  * sandboxed external source resolution via `opts->resolve`.
  */
-stury_err_t stury_sql_eval_ex(
+STURY_API stury_err_t stury_sql_eval_ex(
     stury_arena_t           *a,
     const stury_sql_t       *prog,
     const uint8_t           *src,
@@ -925,7 +941,7 @@ stury_err_t stury_sql_eval_ex(
  * Evaluates compiled jq `prog` with optional primary format options and sandboxed
  * external source resolution via `opts->resolve`.
  */
-stury_err_t stury_jq_eval_ex(
+STURY_API stury_err_t stury_jq_eval_ex(
     stury_arena_t           *a,
     const stury_jq_t        *prog,
     const uint8_t           *src,
@@ -952,7 +968,7 @@ enum {
  * Pass `target == STURY_FORMAT_UNKNOWN` to commit in the base document's own format.
  * `dropped` is optional.
  */
-stury_err_t stury_overlay_commit_ex(
+STURY_API stury_err_t stury_overlay_commit_ex(
     stury_arena_t   *a,
     stury_overlay_t *ov,
     stury_format_t   target,
@@ -967,7 +983,7 @@ stury_err_t stury_overlay_commit_ex(
  * single output value back onto `ov` while preserving document-origin formatting).
  * `a` and `budget` are optional.
  */
-stury_err_t stury_overlay_apply_jq(
+STURY_API stury_err_t stury_overlay_apply_jq(
     stury_arena_t        *a,
     stury_overlay_t      *ov,
     const stury_jq_t     *prog,
@@ -987,7 +1003,7 @@ enum {
  * - STURY_DIFF_SHAPE: JSON schema comparison `{backward, forward, changes, witness_backward?, witness_forward?}`
  * - STURY_DIFF_JSON_PATCH: RFC 6902 JSON Patch array `[{op, path, value?}]`
  */
-stury_err_t stury_diff(
+STURY_API stury_err_t stury_diff(
     stury_arena_t     *a,
     const stury_doc_t *old_doc,
     const stury_doc_t *new_doc,

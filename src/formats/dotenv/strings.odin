@@ -268,21 +268,21 @@ same_text :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.
 }
 
 @(private, require_results)
-key_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
+key_hash :: proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32 {
 	if t.lo > u64(len(src)) || u64(t.n) > u64(len(src)) - t.lo {
 		return 0
 	}
 	if t.spelling & (tape.SPELLING_DECODE | tape.SPELLING_LAX) == 0 {
-		return tape.text_hash(src[t.lo:][:t.n])
+		return tape.text_hash(src[t.lo:][:t.n], seed)
 	}
 	if t.spelling & tape.SPELLING_LAX != 0 {
 		if !is_double_quoted(t) || t.spelling & tape.SPELLING_DECODE == 0 {
-			return tape.lax_key_hash(src, t)
+			return tape.lax_key_hash(src, t, seed)
 		}
-		return tape.stream_key_hash(src, t, dotenv_stream_init, dotenv_stream_next)
+		return tape.stream_key_hash(src, t, dotenv_stream_init, dotenv_stream_next, seed)
 	}
 	if !is_double_quoted(t) {
-		return tape.text_hash(src[t.lo:][:t.n])
+		return tape.text_hash(src[t.lo:][:t.n], seed)
 	}
-	return config.stream_quoted_key_hash(src, t, .Dotenv)
+	return config.stream_quoted_key_hash(src, t, .Dotenv, seed)
 }

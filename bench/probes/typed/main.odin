@@ -113,15 +113,15 @@ mock_same :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.
 	sb, okb := mock_decode(other, o, bb[:], nil)
 	return oka && okb && sa == sb
 }
-mock_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
+mock_hash :: proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32 {
 	if t.spelling & tape.SPELLING_DECODE == 0 {
-		return tape.text_hash(src[t.lo:][:t.n])
+		return tape.text_hash(src[t.lo:][:t.n], seed)
 	}
 	buf: [256]u8 = ---
 	if s, ok := mock_decode(src, t, buf[:], nil); ok {
-		return tape.text_hash(transmute([]u8)s)
+		return tape.text_hash(transmute([]u8)s, seed)
 	}
-	return tape.text_hash(src[t.lo:][:t.n])
+	return tape.text_hash(src[t.lo:][:t.n], seed)
 }
 
 // ---------------------------------------------------------------------------

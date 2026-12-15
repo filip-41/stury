@@ -431,21 +431,22 @@ columnar_writer_end :: proc(cw: ^Columnar_Writer, stderr_w: io.Writer = {}) -> (
 		skip_fmts := cw.out_opts.no_formats if cw.out_opts != nil else {}
 		chk_budget := cw.out_opts.budget if cw.out_opts != nil else {}
 		valid_all := true
+		chk_seed := tape.random_seed()
 		if root_is_arr {
-			res := engine.check_document_node(&doc, table_root, &cw.out_schema.plan, {best_match = true, skip_formats = skip_fmts, budget = chk_budget}, &check_sink, cw.allocator)
+			res := engine.check_document_node(&doc, table_root, &cw.out_schema.plan, {best_match = true, skip_formats = skip_fmts, budget = chk_budget, seed = chk_seed}, &check_sink, cw.allocator)
 			valid_all = res.valid
 			engine.check_result_destroy(&res)
 		} else if int(table_root) < len(doc.nodes) && doc.nodes[table_root].kind == .Array {
 			cur := table_root + 1
 			end := tape.node_after(&doc, table_root)
 			for cur < end {
-				res := engine.check_document_node(&doc, cur, &cw.out_schema.plan, {best_match = true, skip_formats = skip_fmts, budget = chk_budget}, &check_sink, cw.allocator)
+				res := engine.check_document_node(&doc, cur, &cw.out_schema.plan, {best_match = true, skip_formats = skip_fmts, budget = chk_budget, seed = chk_seed}, &check_sink, cw.allocator)
 				if !res.valid { valid_all = false }
 				engine.check_result_destroy(&res)
 				cur = tape.node_after(&doc, cur)
 			}
 		} else {
-			res := engine.check_document_node(&doc, wopts.node, &cw.out_schema.plan, {best_match = true, skip_formats = skip_fmts, budget = chk_budget}, &check_sink, cw.allocator)
+			res := engine.check_document_node(&doc, wopts.node, &cw.out_schema.plan, {best_match = true, skip_formats = skip_fmts, budget = chk_budget, seed = chk_seed}, &check_sink, cw.allocator)
 			valid_all = res.valid
 			engine.check_result_destroy(&res)
 		}

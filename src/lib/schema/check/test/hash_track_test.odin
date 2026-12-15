@@ -3,6 +3,7 @@ package check_test
 import "core:fmt"
 import "core:strings"
 import "core:testing"
+import "stury:lib/core/tape"
 import "stury:lib/schema/check"
 import "stury:lib/schema/rules"
 import "stury:testkit/mock"
@@ -103,4 +104,26 @@ test_hash_tracker_large_then_small_objects :: proc(t: ^testing.T) {
 	dup_first := mock.check_text(build_seq(`{"x":"bad","x":2}`), &plan, nil, {dups = .First})
 	defer check.result_destroy(&dup_first)
 	testing.expectf(t, !dup_first.valid, "first-wins duplicate after large object unexpectedly passed")
+}
+
+@(test)
+test_seeded_key_tracker_check_options :: proc(t: ^testing.T) {
+	util.deadline(t)
+	b := mock.db_init()
+	int_n := mock.db_node(&b, mock.make_node({.Integer}))
+	b.d.root = mock.db_node(&b, mock.db_object(&b, {additional = int_n, keys = rules.NONE}))
+	plan := mock.db_compile(t, &b)
+	defer check.plan_destroy(&plan)
+
+	colliding := object_with_tail(`,"collisionkey0001":1,"5dxl3n7uhCETc09p":2`)
+	dup_obj := object_with_tail(`,"dup":1,"dup":2`)
+	for seed in ([]u64{0x9E3779B97F4A7C15, tape.random_seed()}) {
+		r_last := mock.check_text(colliding, &plan, nil, {dups = .Last, seed = seed})
+		defer check.result_destroy(&r_last)
+		testing.expectf(t, r_last.valid, "seeded colliding keys failed under .Last: %v", r_last.err.kind)
+
+		r_ref := mock.check_text(dup_obj, &plan, nil, {dups = .Refuse, seed = seed})
+		defer check.result_destroy(&r_ref)
+		testing.expect(t, !r_ref.valid)
+	}
 }

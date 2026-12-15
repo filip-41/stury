@@ -130,7 +130,7 @@ validate_stream_from :: proc "contextless" (src: []u8, lo, steps: u64, $S: Spec,
 	sink_data: rawptr = &w when LAX else nil
 	inline_blocks: [INLINE_BLOCKS]Block = ---
 	inline_flows: [INLINE_FLOWS]Flow = ---
-	parser_init(&w.p, src, opts.budget.depth, opts.budget.expansion, S == .Yaml_Merge && sink != nil, true, LAX, false, dialect_of(opts), scratch, sink, sink_data, &inline_blocks[0], &inline_flows[0])
+	parser_init(&w.p, src, opts.budget.depth, opts.budget.expansion, S == .Yaml_Merge && sink != nil, true, LAX, false, dialect_of(opts), scratch, sink, sink_data, &inline_blocks[0], &inline_flows[0], opts.seed)
 	defer parser_destroy(&w.p)
 	w.p.pos = lo
 	w.p.ls, w.p.start = lo, lo
@@ -171,7 +171,7 @@ probe_sealed_doc :: proc(
 	sink_data: rawptr = &w when LAX else nil
 	inline_blocks: [INLINE_BLOCKS]Block = ---
 	inline_flows: [INLINE_FLOWS]Flow = ---
-	parser_init(&w.p, src, opts.budget.depth, opts.budget.expansion, S == .Yaml_Merge && sink != nil, allow_complex, LAX, false, dialect_of(opts), scratch, sink, sink_data, &inline_blocks[0], &inline_flows[0])
+	parser_init(&w.p, src, opts.budget.depth, opts.budget.expansion, S == .Yaml_Merge && sink != nil, allow_complex, LAX, false, dialect_of(opts), scratch, sink, sink_data, &inline_blocks[0], &inline_flows[0], opts.seed)
 	defer parser_destroy(&w.p)
 	w.p.pos, w.p.ls, w.p.start = lo, lo, lo
 	ok: bool
@@ -249,7 +249,7 @@ walk_text :: proc "contextless" (
 	sink_data: rawptr = &w if sink != nil else nil
 	inline_blocks: [INLINE_BLOCKS]Block = ---
 	inline_flows: [INLINE_FLOWS]Flow = ---
-	parser_init(&w.p, src, opts.budget.depth, opts.budget.expansion, S == .Yaml_Merge && sink != nil, allow_complex, H != hook.No_Hooks || LAX, H != hook.No_Hooks, dialect_of(opts), scratch, sink, sink_data, &inline_blocks[0], &inline_flows[0])
+	parser_init(&w.p, src, opts.budget.depth, opts.budget.expansion, S == .Yaml_Merge && sink != nil, allow_complex, H != hook.No_Hooks || LAX, H != hook.No_Hooks, dialect_of(opts), scratch, sink, sink_data, &inline_blocks[0], &inline_flows[0], opts.seed)
 	defer parser_destroy(&w.p)
 	w.p.pos = lo
 	w.p.ls, w.p.start = lo, lo

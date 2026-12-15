@@ -77,7 +77,7 @@ Edit_Eval_Ctx :: struct {
 
 @(private)
 edit_eval_ctx_init :: proc(ev: ^Edit_Eval_Ctx, o: ^Options, sh: ^Shared_Query_State, worker: ^Query_Worker, disp: string, alloc: runtime.Allocator, doc_idx := 0, file_idx := 0) -> bool {
-	query.heap_init(&ev.h, alloc, memory_limit = o.budget.memory, depth = int(o.budget.depth))
+	query.heap_init(&ev.h, alloc, memory_limit = o.budget.memory, depth = int(o.budget.depth), seed = tape.random_seed())
 	globs, gok := stury.session_build_globals(&ev.h, sh.main_prog, &sh.session, alloc)
 	if !gok {
 		query.heap_destroy(&ev.h)
@@ -613,13 +613,15 @@ edit_one_file :: proc(
 	changed: ^bool = nil,
 	ci_rep: ^CI_Report = nil,
 	file_idx := 0,
+	ip_batch: ^In_Place_Batch = nil,
 ) -> (code: int, open_err, halted, io_fatal: bool) {
 	if walk_report_unlisted(o, p, stderr_w) { return EXIT_OK, true, false, false }
 	disp := "<stdin>" if p == "-" else p
 	explicit_spec := file_spec_is_explicit(o, p, alloc)
 	sp, fr := detect_file_spec(o, p, alloc)
 	e, _ := engine.entry_of_spec(sp)
-	v, rok := read_input_view_ci(ci_rep, p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(e), opts = o, spec_hint = sp if explicit_spec else nil)
+	read_override := in_place_batch_staged_path(ip_batch, p, alloc) if o.in_place else ""
+	v, rok := read_input_view_ci(ci_rep, p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(e), opts = o, spec_hint = sp if explicit_spec else nil, read_path_override = read_override)
 	if !rok { return EXIT_RUNTIME if v.data_err else EXIT_OK, !v.data_err, false, false }
 	defer if !skip_release { input_view_release(&v) }
 	src := v.data
@@ -672,7 +674,7 @@ edit_one_file :: proc(
 			db, ok_db := build_diff_document(o, edited_fm, disp, fm_sp, .Single, fm_ro, stderr_w, alloc)
 			defer if ok_db { diff_doc_destroy(&db) }
 			if ok_da && ok_db {
-				if dr, derr := engine.diff_documents(&da.doc, &db.doc, {facts = true, max_depth = int(o.budget.depth)}, alloc); derr == nil {
+				if dr, derr := engine.diff_documents(&da.doc, &db.doc, {facts = true, max_depth = int(o.budget.depth), seed = tape.random_seed()}, alloc); derr == nil {
 					defer engine.destroy_diff_result(&dr)
 					if !print_diff_changes(osink, &da.doc, &db.doc, dr.changes, false, disp if multi_files else "", alloc, color = o.color_mode == .Always) {
 						return EXIT_USAGE, false, false, true
@@ -680,7 +682,7 @@ edit_one_file :: proc(
 				}
 			}
 		}
-		out_code := commit_file_output(o, p, disp, src, out_bytes, "would change", osink, stderr_w, alloc, changed, ci_rep, "edit.changed", "File would change under edit", false, in_comp = v.compressed, in_enc = v.orig_encoding, in_had_bom = v.orig_had_bom)
+		out_code := commit_file_output(o, p, disp, src, out_bytes, "would change", osink, stderr_w, alloc, changed, ci_rep, "edit.changed", "File would change under edit", false, iv = &v, ip = {batch = ip_batch})
 		return out_code, false, false, out_code == EXIT_USAGE && osink.failed
 	}
 
@@ -971,7 +973,7 @@ edit_one_file :: proc(
 			return EXIT_USAGE, false, false, true
 		}
 	}
-	out_code := commit_file_output(o, p, disp, src, edited, "would change", osink, stderr_w, alloc, changed, ci_rep, "edit.changed", "File would change under edit", e.binary, in_comp = v.compressed, in_enc = v.orig_encoding, in_had_bom = v.orig_had_bom)
+	out_code := commit_file_output(o, p, disp, src, edited, "would change", osink, stderr_w, alloc, changed, ci_rep, "edit.changed", "File would change under edit", e.binary, iv = &v, ip = {batch = ip_batch})
 	return out_code, false, false, out_code == EXIT_USAGE && osink.failed
 }
 

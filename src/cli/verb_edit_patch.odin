@@ -377,6 +377,14 @@ run_edit_patch :: proc(
 	if !vci_ok { return EXIT_USAGE }
 	defer verb_ci_ctx_destroy(&vci, fast_exit)
 
+	ip_batch: In_Place_Batch
+	ip_ptr: ^In_Place_Batch = nil
+	if o.in_place {
+		in_place_batch_init(&ip_batch, alloc)
+		ip_ptr = &ip_batch
+	}
+	defer if o.in_place { in_place_batch_destroy(&ip_batch) }
+
 	for raw_p, pidx in paths {
 		if ci_ptr != nil && ci_ptr.oom { break }
 		p, frag_o, _ := resolve_file_sheet_fragment(o, raw_p)
@@ -395,7 +403,8 @@ run_edit_patch :: proc(
 		e, _ := engine.entry_of_spec(sp)
 		skip_rel := fast_exit && pidx == len(paths) - 1
 
-		v, rok := read_input_view_ci(ci_ptr, p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(e), opts = &file_o, spec_hint = sp if explicit_spec else nil)
+		read_override := in_place_batch_staged_path(ip_ptr, p, alloc) if o.in_place else ""
+		v, rok := read_input_view_ci(ci_ptr, p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(e), opts = &file_o, spec_hint = sp if explicit_spec else nil, read_path_override = read_override)
 		if !rok {
 			if v.data_err {
 				if ci_ptr != nil { _ = ci_report_add_target(ci_ptr, p, "<stdin>") }
@@ -491,7 +500,7 @@ run_edit_patch :: proc(
 			file_changed := false
 			out_e, _ := engine.entry_of_spec(fm_sp if fm_same_fmt else file_o.to_spec)
 			out_bin := out_e.binary if (!fm_same_fmt && file_o.to_render == .None) else false
-			out_code := commit_file_output(o, p, disp, src, out_bytes, "would change", osink, stderr_w, alloc, &file_changed, ci_ptr, "edit.changed", "File would change under edit", out_bin, in_comp = v.compressed, in_enc = v.orig_encoding, in_had_bom = v.orig_had_bom)
+			out_code := commit_file_output(o, p, disp, src, out_bytes, "would change", osink, stderr_w, alloc, &file_changed, ci_ptr, "edit.changed", "File would change under edit", out_bin, iv = &v, ip = {batch = ip_ptr})
 			if file_changed { changed_count += 1 }
 			if out_code == EXIT_USAGE && osink.failed {
 				return report_stdout_error(stderr_w, osink.io_err)
@@ -708,12 +717,16 @@ run_edit_patch :: proc(
 		if !same_fmt && file_o.to_render == .None {
 			out_e, _ = engine.entry_of_spec(file_o.to_spec)
 		}
-		out_code := commit_file_output(o, p, disp, src, edited, "would change", osink, stderr_w, alloc, &file_changed, ci_ptr, "edit.changed", "File would change under edit", out_e.binary, in_comp = v.compressed, in_enc = v.orig_encoding, in_had_bom = v.orig_had_bom)
+		out_code := commit_file_output(o, p, disp, src, edited, "would change", osink, stderr_w, alloc, &file_changed, ci_ptr, "edit.changed", "File would change under edit", out_e.binary, iv = &v, ip = {batch = ip_ptr})
 		if file_changed { changed_count += 1 }
 		if out_code == EXIT_USAGE && osink.failed {
 			return report_stdout_error(stderr_w, osink.io_err)
 		}
 		worst = max(worst, out_code)
+	}
+
+	if o.in_place {
+		in_place_batch_finish(&ip_batch, !has_open_err && worst == EXIT_OK, &worst, &changed_count, stderr_w, alloc)
 	}
 
 	return edit_finish_verb(o, vci.use_ci, &vci.ci, len(paths), changed_count, has_open_err, any_out, last_falsy, worst, osink, stderr_w, alloc)

@@ -378,36 +378,36 @@ same_text :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.
 // `tape.text_hash` of the text that string `t` of `src` reads as, decoding escapes as needed.
 // Walk tokens stay inside `src`: `t.lo + u64(t.n) <= len(src)`.
 @(private)
-key_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 #no_bounds_check {
+key_hash :: proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32 #no_bounds_check {
 	if t.spelling & tape.SPELLING_DECODE == 0 {
-		return tape.text_hash(src[t.lo:][:t.n])
+		return tape.text_hash(src[t.lo:][:t.n], seed)
 	}
-	return key_hash_decoded(src, t)
+	return key_hash_decoded(src, t, seed)
 }
 
 // `key_hash` of a key that decodes an escape, out of line so a plain key's hash takes no frame.
 @(private = "file", cold)
-key_hash_decoded :: #force_no_inline proc "contextless" (src: []u8, t: tape.Token) -> u32 #no_bounds_check {
+key_hash_decoded :: #force_no_inline proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32 #no_bounds_check {
 	buf: [256]u8 = ---
 	if t.spelling & tape.SPELLING_LAX == 0 {
 		if t.n <= len(buf) {
 			if t.spelling & SPELLING_JSON5 != 0 {
 				w := decode5(buf[:], src, t.lo, t.lo + u64(t.n))
-				return tape.text_hash(buf[:w])
+				return tape.text_hash(buf[:w], seed)
 			}
 			if t.n >= 16 {
 				s, _ := decode_vec16(src, t, buf[:])
-				return tape.text_hash(transmute([]u8)s)
+				return tape.text_hash(transmute([]u8)s, seed)
 			}
 			w := decode_bytes(buf[:], 0, src, t.lo, t.lo + u64(t.n), false, false)
-			return tape.text_hash(buf[:w])
+			return tape.text_hash(buf[:w], seed)
 		}
 	} else if t.n <= len(buf) / 3 {
 		if s, ok := text_lax(src, t, buf[:]); ok {
-			return tape.text_hash(transmute([]u8)s)
+			return tape.text_hash(transmute([]u8)s, seed)
 		}
 	}
-	x := tape.text_hasher()
+	x := tape.text_hasher(seed)
 	k := key_reader(src, t)
 	for {
 		if k.at == k.n {

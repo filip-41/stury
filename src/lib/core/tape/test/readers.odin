@@ -51,8 +51,8 @@ twice_same :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape
 	}
 }
 
-twice_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
-	x := tape.text_hasher()
+twice_hash :: proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32 {
+	x := tape.text_hasher(seed)
 	for i := 0; i < 2 * int(t.n); i += 1 {
 		b, more := twice_text(src, t, i)
 		if !more {
@@ -934,8 +934,8 @@ node_text_decode_and_small_key_clash_edges :: proc(t: ^testing.T) {
 		same_text = proc "contextless" (a: []u8, ta: tape.Token, b: []u8, tb: tape.Token) -> bool {
 			return ta.n == tb.n && string(a[ta.lo:][:ta.n]) == string(b[tb.lo:][:tb.n])
 		},
-		key_hash = proc "contextless" (a: []u8, ta: tape.Token) -> u32 {
-			return tape.text_hash(a[ta.lo:][:ta.n])
+		key_hash = proc "contextless" (a: []u8, ta: tape.Token, seed: u64 = 0) -> u32 {
+			return tape.text_hash(a[ta.lo:][:ta.n], seed)
 		},
 	}
 	wdoc := tape.Document{src = wide_src[:], nodes = wide_nodes[:], format = &wfmt}

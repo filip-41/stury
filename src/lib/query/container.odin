@@ -190,7 +190,7 @@ array_put :: proc(h: ^Heap, a: ^Value, i: int, x: Value) -> Status #no_bounds_ch
 
 // Fast word-at-a-time hash for short (`<= 8` byte) keys in built `Object_Block.slots` tables.
 @(private = "file")
-object_key_hash_short :: #force_inline proc "contextless" (p: [^]u8, n: int) -> u32 #no_bounds_check {
+object_key_hash_short :: #force_inline proc "contextless" (p: [^]u8, n: int, seed: u64 = 0) -> u32 #no_bounds_check {
 	w: u64
 	switch {
 	case n >= 4:
@@ -200,18 +200,18 @@ object_key_hash_short :: #force_inline proc "contextless" (p: [^]u8, n: int) -> 
 	case n == 1:
 		w = u64(p[0])
 	}
-	h := (u64(0x9E3779B97F4A7C15) ~ w ~ u64(n) << 56) * 0x9E3779B97F4A7C15
+	h := (u64(0x9E3779B97F4A7C15) ~ seed ~ w ~ (u64(n) << 56)) * 0x9E3779B97F4A7C15
 	h ~= h >> 32
 	return u32((h * 0x9E3779B97F4A7C15) >> 32)
 }
 
 @(private = "file")
-object_key_hash :: #force_inline proc "contextless" (s: string) -> u32 #no_bounds_check {
+object_key_hash :: #force_inline proc "contextless" (s: string, seed: u64 = 0) -> u32 #no_bounds_check {
 	n := len(s)
 	if intrinsics.expect(n <= 8, true) {
-		return object_key_hash_short(raw_data(s), n)
+		return object_key_hash_short(raw_data(s), n, seed)
 	}
-	return tape.text_hash(transmute([]u8)s)
+	return tape.text_hash(transmute([]u8)s, seed)
 }
 
 @(private = "file", cold)
@@ -271,7 +271,8 @@ find_key :: proc "contextless" (o: ^Object_Block, key: string) -> int #no_bounds
 		return -1
 	}
 	mask := object_slot_count(o) - 1
-	for at := object_key_hash(key) & mask; ; at = (at + 1) & mask {
+	seed := object_slot_seed(o)
+	for at := object_key_hash(key, seed) & mask; ; at = (at + 1) & mask {
 		k := slots[at]
 		if k == 0 {
 			return -1
@@ -290,29 +291,35 @@ index_keys :: proc(h: ^Heap, o: ^Object_Block) -> Status #no_bounds_check {
 		return .Ok
 	}
 	log2 := u8(4)
-	for (u32(1) << log2) < 2 * o.cap {
+	for log2 < 31 && (u64(1) << log2) < 2 * u64(o.cap) {
 		log2 += 1
 	}
 	count := u32(1) << log2
-	if h.limit != 0 && h.used + u64(count) * size_of(u32) > h.limit {
+	seed := h.seed
+	slots_bytes := u64(count) * size_of(u32)
+	bytes := slots_bytes + (u64(size_of(u64)) if seed != 0 else 0)
+	if h.limit != 0 && h.used + bytes > h.limit {
 		return fail_memory(h)
 	}
-	mem, err := runtime.mem_alloc(int(count) * size_of(u32), align_of(u32), h.allocator)
+	mem, err := runtime.mem_alloc(int(bytes), align_of(u64) if seed != 0 else align_of(u32), h.allocator)
 	if err != nil {
 		return fail_memory(h)
 	}
-	h.used += u64(count) * size_of(u32)
-	o.next_or_slots, o.slot_log2 = raw_data(mem), log2
+	h.used += bytes
+	if seed != 0 {
+		(^u64)(uintptr(raw_data(mem)) + uintptr(slots_bytes))^ = seed
+	}
+	o.next_or_slots, o.slot_log2, o.seeded = raw_data(mem), log2, seed != 0
 	entries := ([^]Entry)(uintptr(o) + size_of(Object_Block))
 	for i in 0 ..< o.len {
-		slot_put_hash(o, object_key_hash(entry_key_text(entries[i].key)), i)
+		slot_put_hash(o, object_key_hash(entry_key_text(entries[i].key), seed), i)
 	}
 	return .Ok
 }
 
 @(private = "file")
 slot_put_hash :: #force_inline proc "contextless" (o: ^Object_Block, kh: u32, i: u32) #no_bounds_check {
-	slots := ([^]u32)(o.next_or_slots)
+	slots := object_slots(o)
 	mask := (u32(1) << o.slot_log2) - 1
 	at := kh & mask
 	for slots[at] != 0 {
@@ -397,7 +404,7 @@ object_replace_at :: #force_no_inline proc(h: ^Heap, o: ^Value, k: int, key, x: 
 }
 
 @(private = "file", cold, require_results)
-object_insert_grow :: #force_no_inline proc(h: ^Heap, o: ^Value, key, x: Value, kh: u32) -> Status #no_bounds_check {
+object_insert_grow :: #force_no_inline proc(h: ^Heap, o: ^Value, key, x: Value, kh: u32 = 0, kh_seed: u64 = 0, has_kh := false) -> Status #no_bounds_check {
 	if s := own_object(h, o, 1); s != .Ok {
 		release(h, key)
 		release(h, x)
@@ -408,7 +415,9 @@ object_insert_grow :: #force_no_inline proc(h: ^Heap, o: ^Value, key, x: Value, 
 	b.len += 1
 	object_note_value(b, key, x)
 	if b.slot_log2 != 0 {
-		slot_put_hash(b, kh, b.len - 1)
+		cur_seed := object_slot_seed(b)
+		slot_kh := kh if (has_kh && cur_seed == kh_seed) else object_key_hash(entry_key_text(key), cur_seed)
+		slot_put_hash(b, slot_kh, b.len - 1)
 	} else if b.len > SMALL_ENTRIES {
 		return index_keys(h, b)
 	}
@@ -425,7 +434,7 @@ object_put_small :: #force_no_inline proc(h: ^Heap, o: ^Value, key, x: Value) ->
 		}
 	}
 	if intrinsics.expect(!(unique(o^) && b.len < b.cap), false) {
-		return object_insert_grow(h, o, key, x, 0)
+		return object_insert_grow(h, o, key, x)
 	}
 	([^]Entry)(uintptr(b) + size_of(Object_Block))[b.len] = {key, x}
 	b.len += 1
@@ -440,10 +449,11 @@ object_put_slow :: #force_no_inline proc(h: ^Heap, o: ^Value, key, x: Value) -> 
 		return object_put_small(h, o, key, x)
 	}
 	ks := entry_key_text(key)
-	slots := ([^]u32)(b.next_or_slots)
+	slots := object_slots(b)
 	entries := object_entries(b)
 	mask := (u32(1) << b.slot_log2) - 1
-	kh := object_key_hash(ks)
+	slot_seed := object_slot_seed(b)
+	kh := object_key_hash(ks, slot_seed)
 	at := kh & mask
 	for {
 		slot := slots[at]
@@ -456,7 +466,7 @@ object_put_slow :: #force_no_inline proc(h: ^Heap, o: ^Value, key, x: Value) -> 
 		at = (at + 1) & mask
 	}
 	if intrinsics.expect(!(unique(o^) && b.len < b.cap), false) {
-		return object_insert_grow(h, o, key, x, kh)
+		return object_insert_grow(h, o, key, x, kh, slot_seed, true)
 	}
 	([^]Entry)(uintptr(b) + size_of(Object_Block))[b.len] = {key, x}
 	b.len += 1
@@ -476,10 +486,11 @@ object_put :: proc(h: ^Heap, o: ^Value, key: Value, x: Value) -> Status #no_boun
 		return object_put_slow(h, o, key, x)
 	}
 	ks := string(key.s[:key.n])
-	slots := ([^]u32)(b.next_or_slots)
+	slots := object_slots(b)
 	entries := object_entries(b)
 	mask := (u32(1) << b.slot_log2) - 1
-	kh := object_key_hash_short(key.s, int(key.n))
+	slot_seed := object_slot_seed(b)
+	kh := object_key_hash_short(key.s, int(key.n), slot_seed)
 	at := kh & mask
 	for {
 		slot := slots[at]
@@ -496,7 +507,7 @@ object_put :: proc(h: ^Heap, o: ^Value, key: Value, x: Value) -> Status #no_boun
 		at = (at + 1) & mask
 	}
 	if intrinsics.expect(!(unique(o^) && b.len < b.cap), false) {
-		return object_insert_grow(h, o, key, x, kh)
+		return object_insert_grow(h, o, key, x, kh, slot_seed, true)
 	}
 	([^]Entry)(uintptr(b) + size_of(Object_Block))[b.len] = {key, x}
 	b.len += 1
@@ -515,13 +526,13 @@ object_put :: proc(h: ^Heap, o: ^Value, key: Value, x: Value) -> Status #no_boun
 object_put_fresh :: proc(h: ^Heap, o: ^Value, key: Value, x: Value) -> Status #no_bounds_check {
 	b := (^Object_Block)(o.p)
 	if !(unique(o^) && b.len < b.cap) {
-		return object_insert_grow(h, o, key, x, object_key_hash(entry_key_text(key)))
+		return object_insert_grow(h, o, key, x)
 	}
 	([^]Entry)(uintptr(b) + size_of(Object_Block))[b.len] = {key, x}
 	b.len += 1
 	object_note_value(b, key, x)
 	if b.slot_log2 != 0 {
-		slot_put_hash(b, object_key_hash(entry_key_text(key)), b.len - 1)
+		slot_put_hash(b, object_key_hash(entry_key_text(key), object_slot_seed(b)), b.len - 1)
 	} else if b.len > SMALL_ENTRIES {
 		return index_keys(h, b)
 	}

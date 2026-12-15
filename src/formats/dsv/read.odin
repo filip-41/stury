@@ -107,11 +107,11 @@ same_cells :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape
 
 // The `tape.text_hash` of the decoded text of cell `t` of `src`.
 @(private = "file")
-cell_hash :: proc "contextless" (src: []u8, t: tape.Token, $S: Spec) -> u32 {
+cell_hash :: proc "contextless" (src: []u8, t: tape.Token, $S: Spec, seed: u64 = 0) -> u32 {
 	if t.spelling & tape.SPELLING_DECODE == 0 {
-		return tape.text_hash(src[t.lo:][:t.n])
+		return tape.text_hash(src[t.lo:][:t.n], seed)
 	}
-	x := tape.text_hasher()
+	x := tape.text_hasher(seed)
 	r := cell_reader(src, t, S)
 	for {
 		b, more := cell_byte(&r)
@@ -225,10 +225,10 @@ same_tsv :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.T
 same_plain :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.Token) -> bool {return same_cells(src, t, other, o, .Plain)}
 
 @(private)
-hash_csv :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {return cell_hash(src, t, .Csv)}
+hash_csv :: proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32 {return cell_hash(src, t, .Csv, seed)}
 
 @(private)
-hash_tsv :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {return cell_hash(src, t, .Tsv)}
+hash_tsv :: proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32 {return cell_hash(src, t, .Tsv, seed)}
 
 @(private)
-hash_plain :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {return cell_hash(src, t, .Plain)}
+hash_plain :: proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32 {return cell_hash(src, t, .Plain, seed)}

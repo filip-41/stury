@@ -712,13 +712,20 @@ run_edit :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	has_open_err, any_out, last_falsy := false, false, false
 	worst := EXIT_OK
 	changed_count := 0
+	ip_batch: In_Place_Batch
+	ip_ptr: ^In_Place_Batch = nil
+	if o.in_place {
+		in_place_batch_init(&ip_batch, alloc)
+		ip_ptr = &ip_batch
+	}
+	defer if o.in_place { in_place_batch_destroy(&ip_batch) }
 
 	for raw_p, pidx in paths {
 		if ci_ptr != nil && ci_ptr.oom { break }
 		p, fpc := file_policy_ctx_resolve(o, raw_p, alloc)
 		defer file_policy_ctx_destroy(&fpc)
 		file_changed := false
-		code, oerr, hlt, io_fatal := edit_one_file(&fpc.opts, sh, worker, p, len(paths) > 1, stdin_override, &osink, stderr_w, runner, &any_out, &last_falsy, alloc, fast_exit && pidx == len(paths) - 1, &file_changed, ci_ptr, file_idx = pidx)
+		code, oerr, hlt, io_fatal := edit_one_file(&fpc.opts, sh, worker, p, len(paths) > 1, stdin_override, &osink, stderr_w, runner, &any_out, &last_falsy, alloc, fast_exit && pidx == len(paths) - 1, &file_changed, ci_ptr, file_idx = pidx, ip_batch = ip_ptr)
 		if hlt { return code }
 		if io_fatal { return report_stdout_error(stderr_w, osink.io_err) }
 		if file_changed { changed_count += 1 }
@@ -728,6 +735,9 @@ run_edit :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 			if ci_ptr.oom { break }
 		}
 		worst = max(worst, code)
+	}
+	if o.in_place {
+		in_place_batch_finish(&ip_batch, !has_open_err && worst == EXIT_OK, &worst, &changed_count, stderr_w, alloc)
 	}
 	return edit_finish_verb(o, vci.use_ci, &vci.ci, len(paths), changed_count, has_open_err, any_out, last_falsy, worst, &osink, stderr_w, alloc)
 }

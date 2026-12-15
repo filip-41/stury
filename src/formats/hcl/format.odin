@@ -364,14 +364,14 @@ same_text :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.
 }
 
 @(private)
-key_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
+key_hash :: proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32 {
 	if (t.spelling & SPELLING_HEREDOC_MASK) == 0 {
-		return config.stream_quoted_key_hash(src, t, .Hcl)
+		return config.stream_quoted_key_hash(src, t, .Hcl, seed)
 	}
 	if t.lo > u64(len(src)) || u64(t.n) > u64(len(src)) - t.lo {
 		return 0
 	}
-	return tape.stream_key_hash(src, t, hcl_stream_init, hcl_stream_next)
+	return tape.stream_key_hash(src, t, hcl_stream_init, hcl_stream_next, seed)
 }
 
 // Byte offset just past the closing delimiter of container node `at` of `doc`.

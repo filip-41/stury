@@ -184,8 +184,8 @@ mb_same_text :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: ta
 	return mt.same_text_with(src, t, other, o, mb_decode, fallback_raw = false)
 }
 
-mb_key_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
-	return mt.key_hash_with(src, t, mb_decode)
+mb_key_hash :: proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32 {
+	return mt.key_hash_with(src, t, mb_decode, seed = seed)
 }
 
 mb_close_end :: proc "contextless" (doc: ^tape.Document, at: tape.Node_Index) -> (u64, bool) {

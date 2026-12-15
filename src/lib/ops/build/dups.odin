@@ -12,7 +12,7 @@ import "stury:lib/core/tape"
 // at each reference to it. `.First` and `.Last` keep one member of each key and remove the other members with their
 // nodes and facts. Any other policy keeps every member. On an error `doc` is destroyed.
 @(require_results)
-builder_dups :: proc(doc: ^tape.Document, dups: tape.Duplicates, rules: ^tape.Rules) -> tape.Error {
+builder_dups :: proc(doc: ^tape.Document, dups: tape.Duplicates, rules: ^tape.Rules, seed: u64 = 0) -> tape.Error {
 	if !dups_apply(doc, dups) {
 		return nil
 	}
@@ -21,7 +21,7 @@ builder_dups :: proc(doc: ^tape.Document, dups: tape.Duplicates, rules: ^tape.Ru
 	// allocator and leak the bitmap.
 	allocator := doc.allocator
 	defer delete(r.drops, allocator)
-	refused := dups_scan(doc, dups, &r)
+	refused := dups_scan(doc, dups, &r, seed)
 	return dups_end(doc, &r, refused, rules)
 }
 
@@ -31,11 +31,11 @@ builder_dups :: proc(doc: ^tape.Document, dups: tape.Duplicates, rules: ^tape.Ru
 // `Format.key_hash` call per key.
 // `#no_bounds_check` invariant: `doc` is non-`.Held` and every key token satisfies `t.lo + u64(t.n) <= u64(len(doc.src))`.
 @(private)
-dup_key_hash :: #force_inline proc "contextless" (doc: ^tape.Document, t: tape.Token) -> u32 #no_bounds_check {
+dup_key_hash :: #force_inline proc "contextless" (doc: ^tape.Document, t: tape.Token, seed: u64 = 0) -> u32 #no_bounds_check {
 	if u8(t.kind) - u8(tape.Kind.String) <= 1 && t.spelling & tape.SPELLING_DECODE == 0 {
-		return tape.text_hash(doc.src[t.lo:][:t.n])
+		return tape.text_hash(doc.src[t.lo:][:t.n], seed)
 	}
-	return doc.format.key_hash(doc.src, t)
+	return tape.token_key_hash(doc.src, doc.format, t, seed)
 }
 
 // One slot of the table that finds repeated keys. `ref` locates the latest key of the slot's class and is zero when the
@@ -106,7 +106,7 @@ dup_table_spill :: #force_no_inline proc(room: []Dup_Slot, spill: ^[dynamic]Dup_
 // `#no_bounds_check` invariant: `at + Node_Index(obj.n) <= Node_Index(len(doc.nodes))` and every key at `m` has a value
 // node at `node_after(doc, m) < Node_Index(len(doc.nodes))`.
 @(private)
-dups_scan_object :: proc(doc: ^tape.Document, at: tape.Node_Index, obj: tape.Node, dups: tape.Duplicates, room: []Dup_Slot, spill: ^[dynamic]Dup_Slot, r: ^Repeats) -> runtime.Allocator_Error #no_bounds_check {
+dups_scan_object :: proc(doc: ^tape.Document, at: tape.Node_Index, obj: tape.Node, dups: tape.Duplicates, room: []Dup_Slot, spill: ^[dynamic]Dup_Slot, r: ^Repeats, seed: u64 = 0) -> runtime.Allocator_Error #no_bounds_check {
 	end := at + tape.Node_Index(obj.n)
 	// The count in `spelling` is exact for a closed object below `MAX_CHILDREN` members, and zero for one a fault left
 	// open.
@@ -123,7 +123,7 @@ dups_scan_object :: proc(doc: ^tape.Document, at: tape.Node_Index, obj: tape.Nod
 	span := obj.n - 1
 	scan_end := min(end, r.at) if dups == .Refuse else end
 	next_key: for m := first; m < scan_end; m = tape.node_after(doc, tape.node_after(doc, m)) {
-		h := dup_key_hash(doc, doc.nodes[m])
+		h := dup_key_hash(doc, doc.nodes[m], seed)
 		i := h & mask
 		for {
 			ref := table[i].ref
@@ -149,7 +149,7 @@ dups_scan_object :: proc(doc: ^tape.Document, at: tape.Node_Index, obj: tape.Nod
 
 // The repeated keys of every object of `doc` under policy `dups`, kept in `r`.
 @(private = "file")
-dups_scan :: proc(doc: ^tape.Document, dups: tape.Duplicates, r: ^Repeats) -> (refused: runtime.Allocator_Error) {
+dups_scan :: proc(doc: ^tape.Document, dups: tape.Duplicates, r: ^Repeats, seed: u64 = 0) -> (refused: runtime.Allocator_Error) {
 	room: [128]Dup_Slot
 	spill: [dynamic]Dup_Slot
 	spill.allocator = doc.allocator
@@ -158,7 +158,7 @@ dups_scan :: proc(doc: ^tape.Document, dups: tape.Duplicates, r: ^Repeats) -> (r
 	limit := min(r.at, tape.Node_Index(len(doc.nodes)))
 	for i := tape.Node_Index(0); i < limit; i += 1 {
 		if nodes[i].kind == .Object && nodes[i].n > 3 {
-			refused = dups_scan_object(doc, i, nodes[i], dups, room[:], &spill, r)
+			refused = dups_scan_object(doc, i, nodes[i], dups, room[:], &spill, r, seed)
 			if refused != nil {
 				return
 			}
@@ -172,7 +172,7 @@ dups_scan :: proc(doc: ^tape.Document, dups: tape.Duplicates, r: ^Repeats) -> (r
 // when a key repeats before the fault, as the first fault in the text wins. `regs` are the hook's registers at the end
 // of the walk, whose open containers the nodes' sizes are not yet set for.
 @(private)
-partial_repeat :: proc(h: ^Builder, regs: hook.Regs, fault: tape.Fault, rules: ^tape.Rules) -> tape.Error {
+partial_repeat :: proc(h: ^Builder, regs: hook.Regs, fault: tape.Fault, rules: ^tape.Rules, seed: u64 = 0) -> tape.Error {
 	count := int(builder_cursor(h, regs))
 	if count < 4 {
 		return fault
@@ -211,7 +211,7 @@ partial_repeat :: proc(h: ^Builder, regs: hook.Regs, fault: tape.Fault, rules: ^
 	view.facts = nil
 	view.allocator = scratch
 	r := Repeats{at = tape.NO_NODE}
-	if dups_scan(&view, .Refuse, &r) != nil || r.at == tape.NO_NODE {
+	if dups_scan(&view, .Refuse, &r, seed) != nil || r.at == tape.NO_NODE {
 		return fault
 	}
 	head, _ := view.format.bounds(view.src, view.nodes[r.at])

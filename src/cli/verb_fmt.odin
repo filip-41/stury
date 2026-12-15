@@ -483,6 +483,80 @@ fmt_docs_to_tabular :: proc(
 }
 
 @(private = "file")
+fmt_check_records_schema :: proc(
+	o: ^Options,
+	sc: ^schema.Compiled,
+	disp: string,
+	src: []u8,
+	sp: engine.Spec,
+	fr: engine.Framing,
+	ro: tape.Options,
+	osink: ^Out_Stream,
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+	ci_rep: ^CI_Report,
+	no_snip: bool,
+) -> int {
+	rec_err_w := io.Writer{} if ci_rep != nil else stderr_w
+	vit, vok := rec_loop_open(src, sp, fr, ro, false, disp, rec_err_w, alloc, no_snippet = no_snip)
+	if !vok {
+		if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, vit.open_err, src, sp, no_snippet = no_snip) }
+		return EXIT_RUNTIME
+	}
+	defer rec_loop_close(&vit)
+	vworst := EXIT_OK
+	vrec_no := i64(0)
+	errs_shown := 0
+	max_errs_noted := false
+	for rec, rinfo, err in rec_loop_next(&vit) {
+		if ci_rep != nil && ci_rep.oom { return EXIT_RUNTIME }
+		vrec_no += 1
+		if err != nil {
+			_ = report_tape_error(ci_rep, stderr_w, disp, err, src, sp, no_snippet = no_snip)
+			return EXIT_RUNTIME
+		}
+		rc := check_bytes_schema(o, sc, disp, rec, sp, vrec_no, nil, osink, stderr_w, alloc, src, rinfo.lo, &errs_shown, &max_errs_noted, ci_rep = ci_rep)
+		if ci_rep != nil && ci_rep.oom { return EXIT_RUNTIME }
+		vworst = max(vworst, rc)
+	}
+	if vit.tail_err != nil {
+		if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, vit.tail_err, src, sp, no_snippet = no_snip) }
+		return EXIT_RUNTIME
+	}
+	return vworst
+}
+
+@(private = "file")
+fmt_check_post_schema :: proc(
+	o: ^Options,
+	sc: ^schema.Compiled,
+	disp: string,
+	formatted: []u8,
+	to_sp: engine.Spec,
+	fr: engine.Framing,
+	ro: tape.Options,
+	osink: ^Out_Stream,
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+	ci_rep: ^CI_Report,
+	xml_transcoded := false,
+) -> int {
+	post_o := o^
+	post_ro := ro
+	e, _ := engine.entry_of_spec(to_sp)
+	if e.family == .Dsv || e.family == .Sheet {
+		post_o.dsv_in = o.dsv_out if o.dsv_out_set else {}
+		post_o.dsv_in.infer = o.dsv_in.infer || o.infer
+		post_o.dsv_in_set = o.dsv_out_set
+		post_ro = read_opts_of(&post_o, to_sp, ro.runner)
+	}
+	if !e.tabular && (fr == .Lines || fr == .Seq || fr == .Concatenated) {
+		return fmt_check_records_schema(&post_o, sc, disp, formatted, to_sp, fr, post_ro, osink, stderr_w, alloc, ci_rep, len(post_o.redact_paths) > 0)
+	}
+	return check_bytes_schema(&post_o, sc, disp, formatted, to_sp, 1, nil, osink, stderr_w, alloc, ci_rep = ci_rep, xml_transcoded = xml_transcoded)
+}
+
+@(private = "file")
 fmt_commit_output :: proc(
 	o: ^Options,
 	p, disp: string,
@@ -493,16 +567,26 @@ fmt_commit_output :: proc(
 	alloc, diff_alloc: runtime.Allocator,
 	changed: ^bool,
 	ci_rep: ^CI_Report,
-	in_comp := engine.Compression_Kind.None,
-	in_enc := engine.Encoding.Auto,
-	in_had_bom := false,
+	iv: ^Input_View = nil,
+	ip: In_Place_Target = {},
+	sc: ^schema.Compiled = nil,
+	out_sp: engine.Spec = nil,
+	out_fr := engine.Framing.Single,
+	ro: tape.Options = {},
+	validate_schema := false,
 ) -> (code: int, open_err: bool, io_fatal: bool) {
+	if o.in_place && validate_schema && sc != nil && out_sp != nil && !bytes.equal(formatted, orig) {
+		xt := iv.transcoded if iv != nil else false
+		if chk := fmt_check_post_schema(o, sc, disp, formatted, out_sp, out_fr, ro, osink, stderr_w, alloc, ci_rep, xml_transcoded = xt); chk != EXIT_OK {
+			return chk, false, false
+		}
+	}
 	if o.diff_preview && !write_unified_diff(osink, disp, orig, formatted, diff_binary, diff_alloc, o.budget.memory, color = o.color_mode == .Always) {
 		if osink.failed { return EXIT_USAGE, false, true }
 		fmt.wprintln(stderr_w, "stury: error: out of memory")
 		return EXIT_RUNTIME, false, false
 	}
-	ccode := commit_file_output(o, p, disp, orig, formatted, "is not formatted", osink, stderr_w, alloc, changed, ci_rep, "fmt.unformatted", "File is not formatted", is_binary, in_comp = in_comp, in_enc = in_enc, in_had_bom = in_had_bom)
+	ccode := commit_file_output(o, p, disp, orig, formatted, "is not formatted", osink, stderr_w, alloc, changed, ci_rep, "fmt.unformatted", "File is not formatted", is_binary, iv = iv, ip = ip)
 	return ccode, false, ccode == EXIT_USAGE && osink.failed
 }
 
@@ -1079,6 +1163,8 @@ fmt_one_file :: proc(
 	out_is_yaml: ^bool = nil,
 	qw: ^Quarantine_Writer = nil,
 	bad_cnt: ^int = nil,
+	ip_batch: ^In_Place_Batch = nil,
+	ip_stage: ^In_Place_Stage = nil,
 ) -> (code: int, open_err: bool, io_fatal: bool) {
 	if walk_report_unlisted(o, p, stderr_w) { return EXIT_OK, true, false }
 	disp := "<stdin>" if p == "-" else p
@@ -1098,7 +1184,8 @@ fmt_one_file :: proc(
 			return fmt_stream_stdin(o, sc, sp, to_sp, to_e, fr, is_pipe, osink, stderr_w, runner, to_one_doc, docs_written, alloc, ci_rep, validate_schema, qw, bad_cnt)
 		}
 	}
-	v, rok := read_input_view_ci(ci_rep, p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(e), opts = o, spec_hint = sp if explicit_spec else nil)
+	read_override := in_place_batch_staged_path(ip_batch, p, alloc) if (o.in_place && ip_batch != nil) else ""
+	v, rok := read_input_view_ci(ci_rep, p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(e), opts = o, spec_hint = sp if explicit_spec else nil, read_path_override = read_override)
 	if !rok { return EXIT_RUNTIME if v.data_err else EXIT_OK, !v.data_err, false }
 	defer if !skip_release { input_view_release(&v) }
 	src := v.data
@@ -1248,7 +1335,7 @@ fmt_one_file :: proc(
 			if osink.unbuffered && !out_stream_flush(osink) { return EXIT_USAGE, false, true }
 			return EXIT_OK, false, false
 		}
-		return fmt_commit_output(o, p, disp, src, rng_out, false, false, osink, stderr_w, alloc, dalloc, changed, ci_rep, in_comp = v.compressed, in_enc = v.orig_encoding, in_had_bom = v.orig_had_bom)
+		return fmt_commit_output(o, p, disp, src, rng_out, false, false, osink, stderr_w, alloc, dalloc, changed, ci_rep, iv = &v, ip = {ip_batch, ip_stage}, sc = sc, out_sp = to_sp, out_fr = .Single, ro = ro, validate_schema = validate_schema)
 	}
 	eff_fr := promote_single_framing(e, fr)
 
@@ -1280,32 +1367,9 @@ fmt_one_file :: proc(
 		// Validate all records against schema before writing anything (keeps `--in-place` untouched on failure).
 		// Under `--skip-bad`, per-record schema validation happens inside the conversion loop below so valid records still pass through.
 		if sc != nil && validate_schema && !o.skip_bad {
-			vit, vok := rec_loop_open(src, sp, iter_fr, ro, false, disp, rec_err_w, alloc, no_snippet = no_snip)
-			if !vok {
-				if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, vit.open_err, src, sp, no_snippet = no_snip) }
-				return EXIT_RUNTIME, false, false
+			if vworst := fmt_check_records_schema(o, sc, disp, src, sp, iter_fr, ro, osink, stderr_w, alloc, ci_rep, no_snip); vworst != EXIT_OK {
+				return vworst, false, false
 			}
-			defer rec_loop_close(&vit)
-			vworst := EXIT_OK
-			vrec_no := i64(0)
-			errs_shown := 0
-			max_errs_noted := false
-			for rec, rinfo, err in rec_loop_next(&vit) {
-				if ci_rep != nil && ci_rep.oom { return EXIT_RUNTIME, false, false }
-				vrec_no += 1
-				if err != nil {
-					_ = report_tape_error(ci_rep, stderr_w, disp, err, src, sp, no_snippet = no_snip)
-					return EXIT_RUNTIME, false, false
-				}
-				rc := check_bytes_schema(o, sc, disp, rec, sp, vrec_no, nil, osink, stderr_w, alloc, src, rinfo.lo, &errs_shown, &max_errs_noted, ci_rep = ci_rep)
-				if ci_rep != nil && ci_rep.oom { return EXIT_RUNTIME, false, false }
-				vworst = max(vworst, rc)
-			}
-			if vit.tail_err != nil {
-				if ci_rep != nil { _ = ci_record_tape_error(ci_rep, disp, vit.tail_err, src, sp, no_snippet = no_snip) }
-				return EXIT_RUNTIME, false, false
-			}
-			if vworst != EXIT_OK { return vworst, false, false }
 		}
 
 		if stream_parquet {
@@ -1461,7 +1525,7 @@ fmt_one_file :: proc(
 			}
 			maybe_write_dropped_facts(o, ci_rep, stderr_w, disp, wdr, to_sp)
 			maybe_write_inferred_facts_note(o, ci_rep, stderr_w, disp, sp)
-			return fmt_commit_output(o, p, disp, src, wtxt, to_e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep, in_comp = v.compressed, in_enc = v.orig_encoding, in_had_bom = v.orig_had_bom)
+			return fmt_commit_output(o, p, disp, src, wtxt, to_e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep, iv = &v, ip = {ip_batch, ip_stage}, sc = sc, out_sp = to_sp, out_fr = iter_fr, ro = ro, validate_schema = validate_schema)
 		}
 
 		// Stream directly to stdout when not `--check`/`--in-place`/`--diff`, so partial output flushes before a later parse error.
@@ -1530,7 +1594,7 @@ fmt_one_file :: proc(
 		maybe_write_dropped_facts(o, ci_rep, stderr_w, disp, dropped, to_sp)
 		maybe_write_inferred_facts_note(o, ci_rep, stderr_w, disp, sp)
 		if stream_direct { return EXIT_OK, false, false }
-		return fmt_commit_output(o, p, disp, src, bytes.buffer_to_bytes(&fb_buf), to_e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep, in_comp = v.compressed, in_enc = v.orig_encoding, in_had_bom = v.orig_had_bom)
+		return fmt_commit_output(o, p, disp, src, bytes.buffer_to_bytes(&fb_buf), to_e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep, iv = &v, ip = {ip_batch, ip_stage}, sc = sc, out_sp = to_sp, out_fr = iter_fr, ro = ro, validate_schema = validate_schema)
 		}
 	}
 
@@ -1598,5 +1662,5 @@ fmt_one_file :: proc(
 	maybe_write_inferred_facts_note(o, ci_rep, stderr_w, disp, sp)
 	docs_written^ += 1
 	if stream_direct { return EXIT_OK, false, false }
-	return fmt_commit_output(o, p, disp, src, bytes.buffer_to_bytes(&buf), to_e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep, in_comp = v.compressed, in_enc = v.orig_encoding, in_had_bom = v.orig_had_bom)
+	return fmt_commit_output(o, p, disp, src, bytes.buffer_to_bytes(&buf), to_e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep, iv = &v, ip = {ip_batch, ip_stage}, sc = sc, out_sp = to_sp, out_fr = .Single, ro = ro, validate_schema = validate_schema)
 }

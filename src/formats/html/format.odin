@@ -335,10 +335,10 @@ same_text :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.
 }
 
 @(private)
-key_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
-	if fixed := table_key_text(src, t); len(fixed) > 0 { return tape.text_hash(transmute([]u8)fixed) }
-	if t.spelling & tape.SPELLING_DECODE == 0 { return tape.text_hash(src[t.lo:][:t.n]) }
-	h := tape.text_hasher()
+key_hash :: proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32 {
+	if fixed := table_key_text(src, t); len(fixed) > 0 { return tape.text_hash(transmute([]u8)fixed, seed) }
+	if t.spelling & tape.SPELLING_DECODE == 0 { return tape.text_hash(src[t.lo:][:t.n], seed) }
+	h := tape.text_hasher(seed)
 	cur := name_cursor_init(src, t)
 	for b in name_cursor_next(&cur) { tape.text_hash_byte(&h, b) }
 	return tape.text_hasher_end(&h)

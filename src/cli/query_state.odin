@@ -420,6 +420,7 @@ shared_query_init_jsonpath :: proc(o: ^Options, cfg: ^Render_Config, prog: ^stur
 		track_exit_status = o.exit_status,
 		with_attrs        = o.with_attrs,
 		hooks             = cli_session_hooks(sh),
+		seed              = tape.random_seed(),
 	}, alloc)
 	zone_cache_init(&sh.zones, sh.locked_alloc)
 	return sh
@@ -449,6 +450,7 @@ shared_query_init_sql :: proc(o: ^Options, cfg: ^Render_Config, prog: ^stury.Sql
 		with_attrs        = o.with_attrs,
 		vars              = sh.cli_vars,
 		hooks             = cli_session_hooks(sh),
+		seed              = tape.random_seed(),
 	}, alloc)
 	zone_cache_init(&sh.zones, sh.locked_alloc)
 	if cfg.to_tabular && can_direct_tabular(o, cfg, cfg.to_spec) {
@@ -514,6 +516,7 @@ shared_query_finish_jq_session :: proc(sh: ^Shared_Query_State, o: ^Options, cfg
 		vars              = sh.cli_vars,
 		pos               = sh.cli_pos,
 		hooks             = cli_session_hooks(sh),
+		seed              = tape.random_seed(),
 	}, alloc)
 	zone_cache_init(&sh.zones, sh.locked_alloc)
 }

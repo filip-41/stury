@@ -149,6 +149,7 @@ parser_init :: proc(
 	sink_data: rawptr,
 	inline_blocks: [^]Block,
 	inline_flows: [^]Flow,
+	seed: u64 = 0,
 ) {
 	p.src = src
 	p.masks.at = NO_BLOCK
@@ -180,7 +181,7 @@ parser_init :: proc(
 	p.flows = inline_flows
 	p.flows_n = 0
 	p.flows_held = INLINE_FLOWS
-	keys_init(&p.keys, scratch)
+	keys_init(&p.keys, scratch, seed)
 }
 
 @(private)

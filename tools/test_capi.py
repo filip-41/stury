@@ -12,6 +12,7 @@ import pathlib
 import platform
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC_ROOT = REPO_ROOT / "src"
 CAPI_DIR = SRC_ROOT / "capi"
 HEADER_PATH = CAPI_DIR / "stury.h"
+DEF_PATH = CAPI_DIR / "stury.def"
 SMOKE_DIR = REPO_ROOT / "tools" / "capi_smoke"
 C_TEST_SRC = SMOKE_DIR / "c_consumer_test.c"
 PY_SMOKE = SMOKE_DIR / "test_pystury.py"
@@ -40,7 +42,7 @@ def shared_names() -> tuple[str, str, str]:
     if sys_name == "Darwin":
         return "libstury.0.dylib", "libstury.dylib", "@rpath/libstury.0.dylib"
     if sys_name == "Windows":
-        return "stury.dll", "stury.dll", "stury.dll"
+        return "stury.dll", "stury.lib", "stury.dll"
     return "libstury.so.0", "libstury.so", "libstury.so.0"
 
 
@@ -52,15 +54,18 @@ def shared_linker_flags(tmp: pathlib.Path, soname_id: str, *, hide_internal: boo
     sys_name = platform.system()
     if sys_name == "Darwin":
         if hide_internal:
-            return [f"-extra-linker-flags:-Wl,-exported_symbol,_stury_* -Wl,-install_name,{soname_id}"]
+            return [f"-extra-linker-flags:-Wl,-dead_strip -Wl,-dead_strip_dylibs -Wl,-exported_symbol,_stury_* -Wl,-install_name,{soname_id}"]
         return [f"-extra-linker-flags:-Wl,-install_name,{soname_id}"]
     if sys_name == "Linux":
         if hide_internal:
             vscript = tmp / "libstury.map"
             if not vscript.exists():
                 write_linux_version_script(vscript)
-            return [f"-extra-linker-flags:-Wl,--version-script={vscript} -Wl,-soname,{soname_id}"]
+            return [f"-extra-linker-flags:-Wl,--version-script={vscript} -Wl,-soname,{soname_id} -Wl,--gc-sections -Wl,--as-needed"]
         return [f"-extra-linker-flags:-Wl,-soname,{soname_id}"]
+    if sys_name == "Windows":
+        if hide_internal:
+            return [f"-extra-linker-flags:/DEF:{DEF_PATH}"]
     return []
 
 
@@ -94,6 +99,85 @@ def header_declared_symbols(header_path: pathlib.Path) -> set[str]:
     return syms
 
 
+def def_declared_symbols(def_path: pathlib.Path) -> set[str]:
+    """Extracts exported symbol names from src/capi/stury.def and verifies strict sync with stury.h."""
+    if not def_path.is_file():
+        raise SystemExit(f"FAILED: missing Windows module-definition file: {def_path}")
+    syms: set[str] = set()
+    in_exports = False
+    for raw_line in def_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.split(";", 1)[0].strip()
+        if not line:
+            continue
+        upper = line.upper()
+        if upper.startswith("LIBRARY ") or upper == "LIBRARY":
+            continue
+        if upper == "EXPORTS":
+            in_exports = True
+            continue
+        if in_exports:
+            name = line.split()[0].split("@", 1)[0]
+            syms.add(name)
+    if not syms:
+        raise SystemExit(f"FAILED: no EXPORTS parsed from {def_path}")
+    return syms
+
+
+def pe_exported_symbols(lib_path: pathlib.Path) -> list[str]:
+    """Reads the PE32/PE32+ Export Directory from a Windows DLL without external tools."""
+    data = lib_path.read_bytes()
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        raise SystemExit(f"FAILED: {lib_path} is not a valid PE image")
+    pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+    if pe_off + 24 > len(data) or data[pe_off:pe_off + 4] != b"PE\x00\x00":
+        raise SystemExit(f"FAILED: {lib_path} has invalid PE signature")
+    num_sections = struct.unpack_from("<H", data, pe_off + 6)[0]
+    opt_size = struct.unpack_from("<H", data, pe_off + 20)[0]
+    opt_off = pe_off + 24
+    if opt_off + opt_size > len(data) or opt_size < 2:
+        raise SystemExit(f"FAILED: {lib_path} has truncated PE optional header")
+    magic = struct.unpack_from("<H", data, opt_off)[0]
+    if magic == 0x20B:  # PE32+
+        min_opt, dd_off = 120, opt_off + 112
+    elif magic == 0x10B:  # PE32
+        min_opt, dd_off = 104, opt_off + 96
+    else:
+        raise SystemExit(f"FAILED: {lib_path} has unsupported PE magic 0x{magic:x}")
+    if opt_size < min_opt:
+        raise SystemExit(f"FAILED: {lib_path} PE optional header too small ({opt_size} < {min_opt})")
+    export_rva, export_size = struct.unpack_from("<II", data, dd_off)
+    if export_rva == 0 or export_size == 0:
+        return []
+    sec_off = opt_off + opt_size
+    if sec_off + num_sections * 40 > len(data):
+        raise SystemExit(f"FAILED: {lib_path} has truncated PE section table")
+    sections: list[tuple[int, int, int, int]] = []
+    for i in range(num_sections):
+        off = sec_off + i * 40
+        vsize, va, raw_size, raw_ptr = struct.unpack_from("<IIII", data, off + 8)
+        sections.append((va, max(vsize, raw_size), raw_size, raw_ptr))
+
+    def rva_to_off(rva: int) -> int:
+        for va, span, raw_size, raw_ptr in sections:
+            if va <= rva < va + span:
+                rel = rva - va
+                if rel < raw_size and raw_ptr + rel < len(data):
+                    return raw_ptr + rel
+        raise SystemExit(f"FAILED: unmapped export RVA 0x{rva:x} in {lib_path}")
+
+    exp_off = rva_to_off(export_rva)
+    num_names = struct.unpack_from("<I", data, exp_off + 24)[0]
+    names_rva = struct.unpack_from("<I", data, exp_off + 32)[0]
+    names_off = rva_to_off(names_rva)
+    exported: list[str] = []
+    for i in range(num_names):
+        name_rva = struct.unpack_from("<I", data, names_off + i * 4)[0]
+        s_off = rva_to_off(name_rva)
+        end = data.index(b"\x00", s_off)
+        exported.append(data[s_off:end].decode("ascii", errors="replace"))
+    return exported
+
+
 def verify_shared_library(lib_path: pathlib.Path, soname_id: str, header_syms: set[str]) -> set[str]:
     """Verifies SONAME/install_name and that libstury exports ONLY stury_* symbols matching stury.h."""
     sys_name = platform.system()
@@ -114,19 +198,9 @@ def verify_shared_library(lib_path: pathlib.Path, soname_id: str, header_syms: s
             if len(parts) < 3:
                 continue
             sym = parts[-1]
-            name = sym[1:] if sym.startswith("_") else sym
-            exported.append(name)
-        bad = [s for s in exported if not s.startswith("stury_")]
-        if not exported or bad:
-            raise SystemExit(f"FAILED: unexpected exported symbols in {lib_path.name}: {bad[:10]} (total={len(exported)})")
-        exp_set = set(exported)
-        if exp_set != header_syms:
-            missing = sorted(header_syms - exp_set)
-            extra = sorted(exp_set - header_syms)
-            raise SystemExit(f"FAILED: shared symbol mismatch vs stury.h: missing={missing}, extra={extra}")
-        print(f"== verified {lib_path.name}: {len(exp_set)} exported symbols (all stury_*), install_name={soname_id}")
-        return exp_set
-    if sys_name == "Linux":
+            exported.append(sym[1:] if sym.startswith("_") else sym)
+        meta = f", install_name={soname_id}"
+    elif sys_name == "Linux":
         readelf = shutil.which("readelf")
         if readelf:
             res = subprocess.run([readelf, "-d", str(lib_path)], capture_output=True, text=True, check=True)
@@ -136,24 +210,24 @@ def verify_shared_library(lib_path: pathlib.Path, soname_id: str, header_syms: s
         if not nm:
             raise SystemExit("FAILED: nm not found to verify exported symbols")
         res = subprocess.run([nm, "-D", "--defined-only", str(lib_path)], capture_output=True, text=True, check=True)
-        exported = []
-        for line in res.stdout.splitlines():
-            parts = line.split()
-            if len(parts) < 3:
-                continue
-            sym = parts[-1].split("@", 1)[0]
-            exported.append(sym)
-        bad = [s for s in exported if not s.startswith("stury_")]
-        if not exported or bad:
-            raise SystemExit(f"FAILED: unexpected exported symbols in {lib_path.name}: {bad[:10]} (total={len(exported)})")
-        exp_set = set(exported)
-        if exp_set != header_syms:
-            missing = sorted(header_syms - exp_set)
-            extra = sorted(exp_set - header_syms)
-            raise SystemExit(f"FAILED: shared symbol mismatch vs stury.h: missing={missing}, extra={extra}")
-        print(f"== verified {lib_path.name}: {len(exp_set)} exported symbols (all stury_*), SONAME={soname_id}")
-        return exp_set
-    return set()
+        exported = [parts[-1].split("@", 1)[0] for line in res.stdout.splitlines() if len(parts := line.split()) >= 3]
+        meta = f", SONAME={soname_id}"
+    elif sys_name == "Windows":
+        exported = pe_exported_symbols(lib_path)
+        meta = ""
+    else:
+        return set()
+
+    bad = [s for s in exported if not s.startswith("stury_")]
+    if not exported or bad:
+        raise SystemExit(f"FAILED: unexpected exported symbols in {lib_path.name}: {bad[:10]} (total={len(exported)})")
+    exp_set = set(exported)
+    if exp_set != header_syms:
+        missing = sorted(header_syms - exp_set)
+        extra = sorted(exp_set - header_syms)
+        raise SystemExit(f"FAILED: shared symbol mismatch vs stury.h: missing={missing}, extra={extra}")
+    print(f"== verified {lib_path.name}: {len(exp_set)} exported symbols (all stury_*){meta}")
+    return exp_set
 
 
 def verify_static_library(lib_path: pathlib.Path, expected_shared: set[str], header_syms: set[str]) -> int:
@@ -280,7 +354,21 @@ def main() -> int:
     parser.add_argument("--odin", default=default_odin(), help="Path to odin compiler (defaults to $ODIN or odin)")
     parser.add_argument("--skip-static", action="store_true", help="Skip static library build/verify/link checks")
     parser.add_argument("--skip-asan", action="store_true", help="Skip ASan build/run")
+    parser.add_argument("--verify-shared", type=pathlib.Path, default=None, help="Verify exports of an already-built shared library against stury.h and stury.def")
     args = parser.parse_args()
+
+    header_syms = header_declared_symbols(HEADER_PATH)
+    def_syms = def_declared_symbols(DEF_PATH)
+    if def_syms != header_syms:
+        missing = sorted(header_syms - def_syms)
+        extra = sorted(def_syms - header_syms)
+        raise SystemExit(f"FAILED: stury.def mismatch vs stury.h: missing={missing}, extra={extra}")
+    print(f"== verified stury.def matches stury.h ({len(def_syms)} symbols)")
+
+    soname_file, link_file, soname_id = shared_names()
+    if args.verify_shared is not None:
+        verify_shared_library(args.verify_shared, soname_id, header_syms)
+        return 0
 
     odin = shutil.which(args.odin) or args.odin
     if not (pathlib.Path(odin).is_file() and os.access(odin, os.X_OK)):
@@ -291,7 +379,6 @@ def main() -> int:
     if not cc or not cxx:
         raise SystemExit("C/C++ compiler (clang/clang++ or cc/c++) not found in PATH")
 
-    soname_file, link_file, soname_id = shared_names()
     collection = f"-collection:stury={SRC_ROOT}"
     BUILD_CAPI_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -300,8 +387,6 @@ def main() -> int:
         lib_plain = tmp / soname_file
         lib_link = tmp / link_file
         link_flags = shared_linker_flags(tmp, soname_id)
-
-        header_syms = header_declared_symbols(HEADER_PATH)
 
         # 1. Build plain libstury shared library with restricted stury_* visibility and SONAME/install_name
         run(
@@ -318,7 +403,7 @@ def main() -> int:
             ],
             label="build libstury (shared)",
         )
-        if lib_link != lib_plain:
+        if platform.system() != "Windows" and lib_link != lib_plain:
             lib_link.symlink_to(lib_plain.name)
         shared_syms = verify_shared_library(lib_plain, soname_id, header_syms)
 
@@ -422,6 +507,7 @@ def main() -> int:
                     "-Wextra",
                     "-Werror",
                     "-pedantic",
+                    "-DSTURY_STATIC",
                     str(C_TEST_SRC),
                     str(lib_static),
                     *static_link_libs(),
@@ -442,6 +528,7 @@ def main() -> int:
                     "-Wall",
                     "-Wextra",
                     "-Werror",
+                    "-DSTURY_STATIC",
                     str(C_TEST_SRC),
                     "-x",
                     "none",
@@ -491,7 +578,7 @@ def main() -> int:
                 env=asan_env,
                 label="build libstury (shared + ASan)",
             )
-            if lib_asan_link != lib_asan:
+            if platform.system() != "Windows" and lib_asan_link != lib_asan:
                 lib_asan_link.symlink_to(lib_asan.name)
 
             bin_asan = asan_dir / "c_consumer_asan"

@@ -11,10 +11,12 @@ from __future__ import annotations
 import bz2
 import gzip
 import io
+import json
 import lzma
 import pathlib
 import struct
 import subprocess
+import tempfile
 import zipfile
 import zlib
 
@@ -27,7 +29,13 @@ _PRUNED_TARGETS: set[str] = set()
 _CLI_GENERATED_SEEDS: dict[str, set[str]] = {
     "parquet": {"01_valid_parquet.seed"},
     "arrow": {"02_valid_arrow_file.seed", "03_valid_arrow_stream.seed"},
+    "schema_json": {"30_cli_sample_valid_00.seed", "30_cli_sample_valid_01.seed", "31_cli_sample_invalid_00.seed", "31_cli_sample_invalid_01.seed"},
+    "schema_ops": {"30_cli_infer_sample_00.seed", "30_cli_infer_sample_01.seed", "31_cli_diff_witness_00.seed", "31_cli_diff_witness_01.seed"},
 }
+
+
+def _preserve(target: str, cli: pathlib.Path | None) -> set[str]:
+    return set() if cli is not None else _CLI_GENERATED_SEEDS.get(target, set())
 
 
 def write_seed(target: str, name: str, data: bytes, *, preserve: set[str] = set()) -> None:
@@ -76,6 +84,13 @@ def _find_stury_cli() -> pathlib.Path | None:
 def _run_stury_convert(cli: pathlib.Path, args: list[str], payload: bytes) -> bytes | None:
     r = subprocess.run([str(cli), *args], input=payload, capture_output=True)
     return r.stdout if r.returncode == 0 and r.stdout else None
+
+
+def _run_stury_lines(cli: pathlib.Path, args: list[str], *, allow_exit_1: bool = False) -> list[bytes]:
+    r = subprocess.run([str(cli), *args], capture_output=True)
+    if r.returncode != 0 and not (allow_exit_1 and r.returncode == 1):
+        return []
+    return [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
 
 
 def make_min_xlsx() -> bytes:
@@ -275,7 +290,7 @@ def seed_codecs_and_formats() -> None:
     write_dict("sheet", [b"PK\x03\x04", b"PK\x01\x02", b"PK\x05\x06", b"xl/workbook.xml", b"xl/worksheets/sheet1.xml", b"xl/styles.xml", b"xl/sharedStrings.xml", b"content.xml", b"table:table-row", b"sheetData"])
 
 
-def seed_ops_query_schema() -> None:
+def seed_ops_query_schema(cli: pathlib.Path | None) -> None:
     # Ops: edit, diff_patch, fmt_range, html_rewrite
     write_seed("edit", "00_jsonc.seed", b'\x01\x01\x12\x60// keep\n{"a": 1, "b": [10, 20]}\n')
     write_seed("edit", "01_yaml.seed", b"\x03\x10\x50\x60# hdr\na: 1 # inline\nb:\n  - x\n  - y\n")
@@ -321,17 +336,36 @@ def seed_ops_query_schema() -> None:
     write_seed("css", "01_xml.seed", b'\x00feed > entry[id="7"] title\x00<feed><entry id="7"><title>Hi</title></entry></feed>')
 
     # Schema: schema_json, schema_ops, schema_ddl_xsd, typed_model
-    write_seed("schema_json", "00_obj.seed", b'\x00{"type":"object","required":["id"],"properties":{"id":{"type":"integer","minimum":0},"tags":{"type":"array","uniqueItems":true}}}\x00{"id":1,"tags":["a","b"]}')
-    write_seed("schema_json", "01_oneof_fmt.seed", b'\x08{"oneOf":[{"type":"string","format":"idn-email"},{"type":"string","format":"iri"},{"type":"integer","multipleOf":2}]}\x00"a@b.example"')
-    write_seed("schema_json", "02_yaml_inst.seed", b'\x20{"type":"object","properties":{"a":{"type":"integer"}}}\x00a: 42\n')
+    write_seed("schema_json", "00_obj.seed", b'\x00{"type":"object","required":["id"],"properties":{"id":{"type":"integer","minimum":0},"tags":{"type":"array","uniqueItems":true}}}\x00{"id":1,"tags":["a","b"]}', preserve=_preserve("schema_json", cli))
+    write_seed("schema_json", "01_oneof_fmt.seed", b'\x0a{"oneOf":[{"type":"string","format":"idn-email"},{"type":"string","format":"iri"},{"type":"integer","multipleOf":2}]}\x00"a@b.example"', preserve=_preserve("schema_json", cli))
+    write_seed("schema_json", "02_yaml_inst.seed", b'\x20{"type":"object","properties":{"a":{"type":"integer"}}}\x00a: 42\n', preserve=_preserve("schema_json", cli))
 
-    write_seed("schema_ops", "00_infer.seed", b'\x00{"id":1,"name":"ada","scores":[1,2,3],"meta":{"ok":true}}')
-    write_seed("schema_ops", "01_sample.seed", b'\x11{"type":"object","required":["a"],"properties":{"a":{"type":"integer","minimum":1,"maximum":10},"b":{"enum":["x","y"]}}}')
-    write_seed("schema_ops", "02_compat.seed", b'\x02{"type":"object","properties":{"id":{"type":"integer","minimum":0}}}\x00{"type":"object","properties":{"id":{"type":"integer","minimum":1}}}\x00{"id":0}')
+    write_seed("schema_ops", "00_infer.seed", b'\x00{"id":1,"name":"ada","scores":[1,2,3],"meta":{"ok":true}}', preserve=_preserve("schema_ops", cli))
+    write_seed("schema_ops", "01_sample.seed", b'\x11{"type":"object","required":["a"],"properties":{"a":{"type":"integer","minimum":1,"maximum":10},"b":{"enum":["x","y"]}}}', preserve=_preserve("schema_ops", cli))
+    write_seed("schema_ops", "02_compat.seed", b'\x02{"type":"object","properties":{"id":{"type":"integer","minimum":0}}}\x00{"type":"object","properties":{"id":{"type":"integer","minimum":1}}}\x00{"id":0}', preserve=_preserve("schema_ops", cli))
 
     write_seed("schema_ddl_xsd", "00_ddl_fk.seed", b'\x00CREATE TABLE users (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES users(id), name TEXT NOT NULL, age INT CHECK (age >= 0));\x00[{"id":1,"parent_id":1,"name":"ada","age":36}]')
     write_seed("schema_ddl_xsd", "01_xsd.seed", b'\x01<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="n" type="xs:integer"/></xs:schema>\x00<n>42</n>')
     write_seed("schema_ddl_xsd", "02_dtd.seed", b'\x02<!ELEMENT r (a+)><!ELEMENT a (#PCDATA)>\x00<r><a>ok</a></r>')
+    write_seed(
+        "schema_ddl_xsd",
+        "03_xsd_complex_ns.seed",
+        b'\x01<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:fuzz" elementFormDefault="qualified">'
+        b'<xs:complexType name="ItemType"><xs:sequence><xs:element name="code" type="xs:string"/><xs:choice><xs:element name="qty" type="xs:integer"/><xs:element name="amt" type="xs:decimal"/></xs:choice></xs:sequence>'
+        b'<xs:attribute name="cur" use="required"><xs:simpleType><xs:restriction base="xs:string"><xs:enumeration value="USD"/><xs:enumeration value="EUR"/></xs:restriction></xs:simpleType></xs:attribute>'
+        b'</xs:complexType><xs:element name="order" type="ItemType"/></xs:schema>'
+        b'\x00<order xmlns="urn:fuzz" cur="USD"><code>A1</code><qty>3</qty></order>',
+    )
+    write_seed(
+        "schema_ddl_xsd",
+        "04_dtd_attlist_entity.seed",
+        b'\x02<!ENTITY % yesno "(yes|no)"><!ELEMENT cfg (item*)><!ELEMENT item (#PCDATA)><!ATTLIST item id ID #REQUIRED active %yesno; "yes">\x00<cfg><item id="i1" active="no">ok</item></cfg>',
+    )
+    write_seed(
+        "schema_ddl_xsd",
+        "05_ddl_composite_check.seed",
+        b'\x00CREATE TABLE orders (org_id INT NOT NULL, ord_id INT NOT NULL, status TEXT CHECK (status IN (\'new\', \'paid\')), total NUMERIC(10,2), PRIMARY KEY (org_id, ord_id));\x00[{"org_id":1,"ord_id":7,"status":"paid","total":12.5}]',
+    )
 
     write_seed("typed_model", "00_json.seed", b'\x00{"id":7,"uid":9,"score":1.5,"name":"ada","active":true,"mode":"Alpha","pair":[1,2],"opt":3,"tags":["x"],"child":{"key":"k","count":2,"ok":true},"meta":{"a":1}}')
     write_seed("typed_model", "01_yaml.seed", b"\x01id: 7\nname: ada\nactive: true\ntags: [x, y]\nchild:\n  key: k\n  count: 2\n  ok: true\n")
@@ -428,8 +462,147 @@ def seed_runtime() -> None:
     write_dict("cli_config", [b"--from", b"--to", b"--schema", b"--report", b"--dups", b"--compact", b"--indent", b"--sort-keys", b"--max-depth", b"--max-memory", b"--threads", b"--skip-bad", b"--in-place", b"check", b"fmt", b"diff", b"edit", b"serve", b"schema", b"version = 1", b"[defaults]", b"[files]", b"[check]", b"[fmt]", b"[[rules]]", b"[[filters]]"])
 
 
+def _harvest_json_schema_suite() -> list[tuple[int, str, bytes, bytes, bytes]]:
+    """Harvests one compact representative (flags, tag, schema, valid, invalid) case per JSON Schema draft."""
+    suite_root = REPO_ROOT / "src" / "lib" / "schema" / "schema" / "test" / "conformance" / "JSON-Schema-Test-Suite" / "tests"
+    if not suite_root.is_dir():
+        return []
+    picks = (
+        ("draft2020-12", 0, "unevaluatedProperties.json", False),
+        ("draft2019-09", 1, "unevaluatedItems.json", False),
+        ("draft7", 2, "if-then-else.json", False),
+        ("draft6", 3, "contains.json", False),
+        ("draft4", 4, "oneOf.json", False),
+        ("draft2020-12", 0, "optional/format/date-time.json", True),
+    )
+    harvested: list[tuple[int, str, bytes, bytes, bytes]] = []
+    for draft_dir, draft_idx, rel_path, fmt_assert in picks:
+        fp = suite_root / draft_dir / rel_path
+        if not fp.is_file():
+            continue
+        try:
+            groups = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        for grp in groups:
+            schema_obj = grp.get("schema")
+            tests = grp.get("tests") or []
+            if schema_obj is None or not tests:
+                continue
+            schema_b = json.dumps(schema_obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            if len(schema_b) > 2048 or b"\x00" in schema_b:
+                continue
+            valid_b = next(
+                (json.dumps(t["data"], separators=(",", ":"), ensure_ascii=False).encode("utf-8") for t in tests if t.get("valid") is True),
+                None,
+            )
+            invalid_b = next(
+                (json.dumps(t["data"], separators=(",", ":"), ensure_ascii=False).encode("utf-8") for t in tests if t.get("valid") is False),
+                None,
+            )
+            if valid_b is None or invalid_b is None or len(valid_b) > 2048 or len(invalid_b) > 2048 or b"\x00" in valid_b or b"\x00" in invalid_b:
+                continue
+            # Schema harness reads drafts[flags % 5] and format_assert = (flags & 0x08) != 0; adding 10 preserves % 5 and sets 0x08.
+            flags = draft_idx + (10 if fmt_assert else 0)
+            tag = f"{draft_dir}_{fp.stem}".replace("-", "_")
+            harvested.append((flags, tag, schema_b, valid_b, invalid_b))
+            break
+    return harvested
+
+
+def _harvest_format_conformance() -> None:
+    """Adds compact vendored conformance seeds for json and toml."""
+    json_dir = REPO_ROOT / "src" / "formats" / "json" / "test" / "conformance" / "JSONTestSuite" / "test_parsing"
+    if json_dir.is_dir():
+        for idx, name in enumerate(("y_number_double_close_to_zero.json", "n_number_hex_1_digit.json")):
+            fp = json_dir / name
+            if fp.is_file():
+                raw = fp.read_bytes()
+                if len(raw) <= 4096:
+                    write_seed("json", f"10_conf_{idx:02d}_{fp.stem[:20]}.seed", b"\x00" + raw)
+
+    toml_dir = REPO_ROOT / "src" / "formats" / "toml" / "test" / "conformance" / "toml-test"
+    if toml_dir.is_dir():
+        for idx, rel in enumerate(("valid/datetime/edge.toml", "valid/array/nested-inline-table.toml")):
+            fp = toml_dir / rel
+            if fp.is_file():
+                raw = fp.read_bytes()
+                if len(raw) <= 4096:
+                    write_seed("toml", f"10_conf_{idx:02d}_{fp.stem[:20]}.seed", b"\x00" + raw)
+
+
+def seed_conformance_and_cli_schemas(cli: pathlib.Path | None) -> None:
+    _harvest_format_conformance()
+
+    harvested = _harvest_json_schema_suite()
+    sj_preserve = _preserve("schema_json", cli)
+    so_preserve = _preserve("schema_ops", cli)
+
+    for idx, (flag, tag, schema_b, valid_b, invalid_b) in enumerate(harvested):
+        write_seed("schema_json", f"10_suite_{idx:02d}_{tag[:18]}_v.seed", bytes([flag]) + schema_b + b"\x00" + valid_b, preserve=sj_preserve)
+        write_seed("schema_json", f"11_suite_{idx:02d}_{tag[:18]}_i.seed", bytes([flag]) + schema_b + b"\x00" + invalid_b, preserve=sj_preserve)
+        if idx < 2:
+            write_seed("schema_ops", f"10_suite_sample_{idx:02d}.seed", bytes([0x11 if (flag & 0x08) == 0 else 0x19]) + schema_b, preserve=so_preserve)
+
+    if cli is None:
+        return
+
+    sample_schemas: list[bytes] = [
+        b'{"type":"object","required":["id","kind"],"properties":{"id":{"type":"integer","minimum":1,"maximum":100},"kind":{"enum":["a","b","c"]},"tags":{"type":"array","items":{"type":"string"},"uniqueItems":true}}}',
+        b'{"oneOf":[{"type":"object","required":["x"],"properties":{"x":{"type":"integer"}}},{"type":"object","required":["y"],"properties":{"y":{"type":"string","minLength":2}}}]}',
+    ]
+
+    with tempfile.TemporaryDirectory(prefix="stury-seed-") as tmp_str:
+        tmp = pathlib.Path(tmp_str)
+        for idx, sb in enumerate(sample_schemas):
+            sp = tmp / f"s_{idx}.json"
+            sp.write_bytes(sb)
+            valid_lines = _run_stury_lines(cli, ["schema", "sample", "--seed", str(idx + 1), "--count", "1", "-c", str(sp)])
+            if valid_lines and b"\x00" not in valid_lines[0]:
+                write_seed("schema_json", f"30_cli_sample_valid_{idx:02d}.seed", b"\x00" + sb + b"\x00" + valid_lines[0])
+                write_seed("schema_ops", f"30_cli_infer_sample_{idx:02d}.seed", b"\x00" + valid_lines[0])
+            invalid_lines = _run_stury_lines(cli, ["schema", "sample", "--invalid", "--seed", str(idx + 1), "--count", "1", "-c", str(sp)])
+            if invalid_lines and b"\x00" not in invalid_lines[0]:
+                write_seed("schema_json", f"31_cli_sample_invalid_{idx:02d}.seed", b"\x00" + sb + b"\x00" + invalid_lines[0])
+
+        compat_pairs: list[tuple[bytes, bytes]] = [
+            (
+                b'{"type":"object","properties":{"id":{"type":"integer","minimum":0},"role":{"type":"string"}}}',
+                b'{"type":"object","required":["role"],"properties":{"id":{"type":"integer","minimum":1},"role":{"enum":["user","admin"]}}}',
+            ),
+            (
+                b'{"anyOf":[{"type":"integer"},{"type":"string"}]}',
+                b'{"type":"integer"}',
+            ),
+        ]
+        for idx, (old_b, new_b) in enumerate(compat_pairs):
+            p_old = tmp / f"old_{idx}.json"
+            p_new = tmp / f"new_{idx}.json"
+            p_old.write_bytes(old_b)
+            p_new.write_bytes(new_b)
+            lines = _run_stury_lines(cli, ["schema", "diff", "--compat", "backward", "--report", "ndjson", str(p_old), str(p_new)], allow_exit_1=True)
+            witness_b = b"{}"
+            for ln in lines:
+                try:
+                    obj = json.loads(ln)
+                except Exception:
+                    continue
+                for key in ("backward", "forward"):
+                    sub = obj.get(key)
+                    if isinstance(sub, dict) and "witness" in sub:
+                        wb = json.dumps(sub["witness"], separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                        if b"\x00" not in wb:
+                            witness_b = wb
+                            break
+                if witness_b != b"{}":
+                    break
+            write_seed("schema_ops", f"31_cli_diff_witness_{idx:02d}.seed", b"\x02" + old_b + b"\x00" + new_b + b"\x00" + witness_b)
+
+
 if __name__ == "__main__":
     seed_codecs_and_formats()
-    seed_ops_query_schema()
+    cli = _find_stury_cli()
+    seed_ops_query_schema(cli)
     seed_runtime()
+    seed_conformance_and_cli_schemas(cli)
     print("== seeded fuzz corpora and dictionaries across all suites")

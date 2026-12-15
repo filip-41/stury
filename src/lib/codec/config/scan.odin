@@ -623,12 +623,12 @@ stream_quoted_same_text :: proc "contextless" (src: []u8, t: tape.Token, other: 
 
 // Allocation-free, unbounded-length `Format.key_hash` for tokens decoded by `Quoted_Stream` under `$M`.
 @(require_results)
-stream_quoted_key_hash :: proc "contextless" (src: []u8, t: tape.Token, $M: Escape_Mode) -> u32 {
+stream_quoted_key_hash :: proc "contextless" (src: []u8, t: tape.Token, $M: Escape_Mode, seed: u64 = 0) -> u32 {
 	if t.lo > u64(len(src)) || u64(t.n) > u64(len(src)) - t.lo {
 		return 0
 	}
 	init :: #force_inline proc "contextless" (s: []u8, tok: tape.Token) -> Quoted_Stream {
 		return quoted_stream_init(s, tok, M)
 	}
-	return tape.stream_key_hash(src, t, init, quoted_stream_next)
+	return tape.stream_key_hash(src, t, init, quoted_stream_next, seed)
 }

@@ -202,7 +202,7 @@ build_as :: #force_no_inline proc(src: []u8, $S: Spec, $LAX: bool, opts: Options
 // The `finish` of a build: the repeated names as `opts.dups` says, then the elements that declare a namespace.
 @(private)
 build_finish :: proc(doc: ^tape.Document, opts: Options, rules: ^tape.Rules) -> tape.Error {
-	build.builder_dups(doc, opts.dups, rules) or_return
+	build.builder_dups(doc, opts.dups, rules, opts.seed) or_return
 	return keep_scopes(doc, true)
 }
 

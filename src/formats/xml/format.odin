@@ -113,8 +113,8 @@ same_text :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.
 
 // The hash of the text key `t` of `src` reads as.
 @(private)
-key_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
-	return tape.text_hash(transmute([]u8)key_text(src, t))
+key_hash :: proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32 {
+	return tape.text_hash(transmute([]u8)key_text(src, t), seed)
 }
 
 // The text key `t` of `src` reads as.

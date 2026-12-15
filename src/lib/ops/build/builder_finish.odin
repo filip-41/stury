@@ -365,9 +365,9 @@ builder_error :: proc "contextless" (h: ^Builder) -> tape.Error {
 // and takes precedence over the builder's. `regs` are the hook's registers at the walk's end and `root_close` is the
 // end of the root value.
 @(require_results)
-builder_end :: proc(h: ^Builder, regs: hook.Regs, root_close: u64, err: tape.Error, refuse := false, rules: ^tape.Rules = nil) -> (doc: tape.Document, e: tape.Error) {
+builder_end :: proc(h: ^Builder, regs: hook.Regs, root_close: u64, err: tape.Error, refuse := false, rules: ^tape.Rules = nil, seed: u64 = 0) -> (doc: tape.Document, e: tape.Error) {
 	if intrinsics.expect(err != nil || h.full != 0 || h.err != nil, false) {
-		return {}, builder_end_error(h, regs, err, refuse, rules)
+		return {}, builder_end_error(h, regs, err, refuse, rules, seed)
 	}
 	if intrinsics.expect(.Borrowed not_in h.flags, false) {
 		builder_free_stack(h)
@@ -469,13 +469,13 @@ builder_free_facts :: #force_no_inline proc(h: ^Builder) {
 // Cold error teardown for `builder_end`, keeping the 40-byte `Error` union and `partial_repeat`/`tape.destroy` out of
 // the clean success path.
 @(private = "file", cold)
-builder_end_error :: #force_no_inline proc(h: ^Builder, regs: hook.Regs, err: tape.Error, refuse: bool, rules: ^tape.Rules) -> tape.Error {
+builder_end_error :: #force_no_inline proc(h: ^Builder, regs: hook.Regs, err: tape.Error, refuse: bool, rules: ^tape.Rules, seed: u64 = 0) -> tape.Error {
 	e := err
 	if e == nil {
 		e = builder_error(h)
 	}
 	if fault, is_fault := e.(tape.Fault); is_fault && refuse {
-		e = partial_repeat(h, regs, fault, rules)
+		e = partial_repeat(h, regs, fault, rules, seed)
 	}
 	if .Borrowed not_in h.flags {
 		delete(h.stack, builder_scratch(h))

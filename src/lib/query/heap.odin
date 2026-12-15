@@ -35,6 +35,8 @@ Heap :: struct {
 	// Optional hook backing writes to fact paths.
 	write_fact:      Fact_Writer,
 	write_fact_data: rawptr,
+	// Keyed hash seed (`0` = deterministic default; non-zero mixes per-run entropy against HashDoS).
+	seed:            u64,
 }
 
 // What an operation gives beside its value: `.Error` with the error in `Heap.err`.
@@ -43,8 +45,8 @@ Status :: enum u8 {
 	Error,
 }
 
-heap_init :: proc(h: ^Heap, allocator: runtime.Allocator, memory_limit: u64 = 0, depth := 0) {
-	h^ = {allocator = allocator, limit = memory_limit, depth = depth}
+heap_init :: proc(h: ^Heap, allocator: runtime.Allocator, memory_limit: u64 = 0, depth := 0, seed: u64 = 0) {
+	h^ = {allocator = allocator, limit = memory_limit, depth = depth, seed = seed}
 }
 
 // The deepest level an operation of heap `h` goes down to.

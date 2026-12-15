@@ -517,11 +517,11 @@ same_text :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.
 
 // `tape.text_hash` of the text scalar `t` of `src` reads as, decoding an escape at a time.
 @(private)
-key_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
+key_hash :: proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32 {
 	if t.spelling & tape.SPELLING_DECODE == 0 {
-		return tape.text_hash(src[t.lo:][:t.n])
+		return tape.text_hash(src[t.lo:][:t.n], seed)
 	}
-	x := tape.text_hasher()
+	x := tape.text_hasher(seed)
 	r := text_reader(src, t)
 	for {
 		b, more := text_byte(&r)

@@ -264,8 +264,8 @@ plain_same_text :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o:
 	return t.n == o.n && string(src[t.lo:][:t.n]) == string(other[o.lo:][:o.n])
 }
 
-plain_key_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
-	return tape.text_hash(src[t.lo:][:t.n])
+plain_key_hash :: proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32 {
+	return tape.text_hash(src[t.lo:][:t.n], seed)
 }
 
 strict_number :: proc "contextless" (src: []u8, t: tape.Node) -> spell.Number {

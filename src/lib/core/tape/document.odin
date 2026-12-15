@@ -656,6 +656,7 @@ Markup_Dtd :: struct {
 	slots:    []u32,
 	bytes:    []u8,
 	flags:    Markup_Dtd_Flags,
+	seed:     u32,
 }
 
 Markup_Dtd_Flag :: enum u32 {
@@ -759,6 +760,7 @@ Tabular_Ext :: struct {
 	dups:    Duplicates,
 	// Effective DSV options used to parse the document (with `delimiter` resolved to the concrete byte).
 	options: Dsv_Options,
+	seed:    u64,
 }
 
 // A tabular array whose child objects are rows of scalar cells named positionally by `Tabular_Ext.keys`.

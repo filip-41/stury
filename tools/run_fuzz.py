@@ -604,7 +604,7 @@ def run_libfuzzer(
         if merged_dir.exists():
             shutil.rmtree(merged_dir)
         merged_dir.mkdir(parents=True, exist_ok=True)
-        cmd.extend(["-merge=1", str(merged_dir), str(seed_dir), str(work_dir)])
+        cmd.extend(["-set_cover_merge=1", str(merged_dir), str(seed_dir), str(work_dir)])
         if reg_dir.is_dir():
             cmd.append(str(reg_dir))
         test_capi.run(cmd, env=env, label=f"merge corpus for fuzz_{spec.name}")
@@ -642,6 +642,7 @@ def run_libfuzzer(
         f"-max_len={max_len}",
         f"-timeout={DEFAULT_TIMEOUT}",
         "-rss_limit_mb=2048",
+        "-use_value_profile=1",
         "-print_final_stats=1",
         f"-runs={runs}" if runs >= 0 else f"-max_total_time={seconds}",
     ])

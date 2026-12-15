@@ -75,7 +75,7 @@ read_build :: #force_inline proc(src: []u8, format: ^tape.Format, rules: ^tape.R
 	}
 	regs := builder_regs(b)
 	root_close, err, tolerated := walk(src, opts, b, &regs, allocator, &b.ctx)
-	doc, e := builder_end(b, regs, root_close, err, opts.dups == .Refuse, rules)
+	doc, e := builder_end(b, regs, root_close, err, opts.dups == .Refuse, rules, opts.seed)
 	if e == nil {
 		e = finish(&doc, opts, rules)
 	}
@@ -91,7 +91,7 @@ read_build :: #force_inline proc(src: []u8, format: ^tape.Format, rules: ^tape.R
 // The `finish` of a format whose objects hold keys: the document's repeated keys as `opts.dups` says.
 @(require_results)
 builder_finish_dups :: proc(doc: ^tape.Document, opts: tape.Options, rules: ^tape.Rules) -> tape.Error {
-	return builder_dups(doc, opts.dups, rules)
+	return builder_dups(doc, opts.dups, rules, opts.seed)
 }
 
 // Builds the document of the nodes of `src`, a text of `format`, that the paths of `demand` reach. `rewalk` walks a

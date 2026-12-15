@@ -594,13 +594,27 @@ doc_same_text :: #force_inline proc "contextless" (doc: ^Document, a, b: Token) 
 }
 
 @(private)
-doc_key_hash :: #force_inline proc "contextless" (doc: ^Document, t: Token) -> u32 {
+doc_key_hash :: #force_inline proc "contextless" (doc: ^Document, t: Token, seed: u64 = 0) -> u32 {
 	src, at := node_src(doc, t)
-	if doc.format == nil || doc.format.key_hash == nil {
-		if text_decodes(at) || at.lo > u64(len(src)) || u64(at.n) > u64(len(src)) - at.lo {
+	return token_key_hash(src, doc.format, at, seed)
+}
+
+// Keyed `text_hash` over key token `t` of `src` under `seed`.
+@(require_results)
+token_key_hash :: #force_inline proc "contextless" (
+	src: []u8,
+	format: ^Format,
+	t: Token,
+	seed: u64 = 0,
+) -> u32 #no_bounds_check {
+	if !text_decodes(t) && (t.kind == .String || t.kind == .Plain) {
+		if t.lo > u64(len(src)) || u64(t.n) > u64(len(src)) - t.lo {
 			return 0
 		}
-		return text_hash(src[at.lo:][:at.n])
+		return text_hash(src[t.lo:][:t.n], seed)
 	}
-	return doc.format.key_hash(src, at)
+	if format != nil && format.key_hash != nil {
+		return format.key_hash(src, t, seed)
+	}
+	return 0
 }

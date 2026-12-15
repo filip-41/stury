@@ -203,7 +203,7 @@ attr_repeats_table :: #force_no_inline proc "contextless" (w: ^Walk($H, $LAX), n
 		}
 		w.table_cap = 64
 		for j in 0 ..< ATTR_SLOTS {
-			table_put(w.table, 64, w.names[j].p, w.names[j].n)
+			table_put(w.table, 64, w.names[j].p, w.names[j].n, w.seed)
 		}
 	}
 	cap := w.table_cap
@@ -217,7 +217,7 @@ attr_repeats_table :: #force_no_inline proc "contextless" (w: ^Walk($H, $LAX), n
 		}
 		for j in 0 ..< cap {
 			if w.table[j].p != nil {
-				table_put(bigger, cap * 2, w.table[j].p, w.table[j].n)
+				table_put(bigger, cap * 2, w.table[j].p, w.table[j].n, w.seed)
 			}
 		}
 		table_free(w)
@@ -225,16 +225,13 @@ attr_repeats_table :: #force_no_inline proc "contextless" (w: ^Walk($H, $LAX), n
 		cap *= 2
 	}
 	w.nattr += 1
-	return .None if table_put(w.table, cap, name, n) else .Bad_Char
+	return .None if table_put(w.table, cap, name, n, w.seed) else .Bad_Char
 }
 
 // Puts a name in `table` of capacity `cap`. Returns false when it is already there.
 @(private = "file")
-table_put :: proc "contextless" (table: [^]Name_Ref, cap: u64, name: [^]u8, n: u64) -> bool #no_bounds_check {
-	h := u64(14695981039346656037)
-	for b in name[:n] {
-		h = (h ~ u64(b)) * 1099511628211
-	}
+table_put :: proc "contextless" (table: [^]Name_Ref, cap: u64, name: [^]u8, n: u64, seed: u64) -> bool #no_bounds_check {
+	h := u64(tape.text_hash(name[:n], seed))
 	for i := h & (cap - 1); ; i = (i + 1) & (cap - 1) {
 		if table[i].p == nil {
 			table[i] = Name_Ref{name, n}

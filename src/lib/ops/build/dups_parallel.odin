@@ -17,12 +17,12 @@ DUP_BUCKETS :: 1 << DUP_BUCKET_BITS
 DUP_BUCKET_SHIFT :: 32 - DUP_BUCKET_BITS
 
 @(require_results)
-segments_dups :: proc(doc: ^tape.Document, segs: []Segment, dups: tape.Duplicates, rules: ^tape.Rules, runner: ^tape.Runner) -> tape.Error {
+segments_dups :: proc(doc: ^tape.Document, segs: []Segment, dups: tape.Duplicates, rules: ^tape.Rules, runner: ^tape.Runner, seed: u64 = 0) -> tape.Error {
 	if !dups_apply(doc, dups) {
 		return nil
 	}
 	if len(segs) == 0 {
-		return builder_dups(doc, dups, rules)
+		return builder_dups(doc, dups, rules, seed)
 	}
 	allocator := doc.allocator
 	locked: hook.Locked_Allocator
@@ -63,6 +63,7 @@ segments_dups :: proc(doc: ^tape.Document, segs: []Segment, dups: tape.Duplicate
 		parts        = parts,
 		drops        = r.drops,
 		worker_alloc = worker_alloc,
+		seed         = seed,
 		refuse_limit = u32(tape.NO_NODE),
 	}
 	fan_job(runner, len(segs), &j, dup_scan_part)
@@ -142,6 +143,7 @@ Dup_Job :: struct {
 	keys:         []Hashed_Key,
 	drops:        []u64,
 	worker_alloc: runtime.Allocator,
+	seed:         u64,
 	b_ends:       [DUP_BUCKETS + 1]int,
 	next_bucket:  int,
 	refuse_limit: u32, // relaxed-atomic min `Node_Index` under `.Refuse`
@@ -193,7 +195,7 @@ dup_scan_part :: proc(j: ^Dup_Job, k: int) #no_bounds_check {
 		node := nodes[i]
 		if node.role == .Key && top > 0 && top_entry & 1 != 0 {
 			object := tape.Node_Index(top_entry >> 1)
-			h := dup_key_hash(doc, node)
+			h := dup_key_hash(doc, node, j.seed)
 			if p.err = try_append(&p.keys, Hashed_Key{h, object, tape.Node_Index(i)}); p.err != nil {
 				return
 			}
@@ -205,7 +207,7 @@ dup_scan_part :: proc(j: ^Dup_Job, k: int) #no_bounds_check {
 		end := i + int(node.n)
 		whole := end <= hi
 		if node.kind == .Object && whole && node.n > 3 {
-			if p.err = dups_scan_object(doc, tape.Node_Index(i), node, j.dups, room[:], &p.scratch, &p.r); p.err != nil {
+			if p.err = dups_scan_object(doc, tape.Node_Index(i), node, j.dups, room[:], &p.scratch, &p.r, j.seed); p.err != nil {
 				return
 			}
 		}

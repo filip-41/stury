@@ -48,8 +48,8 @@ mock_same :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.
 	return string(src[t.lo:][:t.n]) == string(other[o.lo:][:o.n])
 }
 
-mock_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
-	return tape.text_hash(src[t.lo:][:t.n])
+mock_hash :: proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32 {
+	return tape.text_hash(src[t.lo:][:t.n], seed)
 }
 
 Probe_Data :: struct {

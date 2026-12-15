@@ -531,7 +531,7 @@ dup_slots_pow2 :: proc "contextless" (n: int) -> int {
 
 // O(W) header duplicate detection run once per `Records` when parsing the header.
 @(private)
-detect_dup_headers :: proc(head: []u8, $S: Spec, keys: []tape.Token, alloc: runtime.Allocator) -> bool #no_bounds_check {
+detect_dup_headers :: proc(head: []u8, $S: Spec, keys: []tape.Token, alloc: runtime.Allocator, seed: u64 = 0) -> bool #no_bounds_check {
 	if len(keys) < 2 {
 		return false
 	}
@@ -563,7 +563,7 @@ detect_dup_headers :: proc(head: []u8, $S: Spec, keys: []tape.Token, alloc: runt
 		if k.spelling & tape.SPELLING_PLACED != 0 {
 			continue
 		}
-		i := f.key_hash(head, k) & mask
+		i := f.key_hash(head, k, seed) & mask
 		for ; slots[i] != 0; i = (i + 1) & mask {
 			if same_key(f, head, k, keys[slots[i] - 1]) {
 				return true
@@ -630,7 +630,7 @@ dedup_scanned_rows :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record
 			if k.spelling & tape.SPELLING_PLACED != 0 {
 				continue
 			}
-			i := f.key_hash(head, k) & mask
+			i := f.key_hash(head, k, r.opts.seed) & mask
 			for ; slots[i] != 0; i = (i + 1) & mask {
 				prev := int(slots[i] - 1)
 				if same_key(f, head, k, keys[prev]) {

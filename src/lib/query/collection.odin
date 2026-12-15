@@ -183,7 +183,7 @@ contains_large_arrays :: proc(h: ^Heap, a, b: Value) -> (res: bool, status: Stat
 		if t == .Number && is_nan_value(x) {
 			continue
 		}
-		hx := hash_scalar(x)
+		hx := hash_scalar(x, h.seed)
 		hashes[i] = hx
 		for at := int(hx) & mask; ; at = (at + 1) & mask {
 			j := int(slots[at]) - 1
@@ -219,7 +219,7 @@ contains_large_arrays :: proc(h: ^Heap, a, b: Value) -> (res: bool, status: Stat
 		if yt == .Number && is_nan_value(y) {
 			return false, .Ok
 		}
-		hy := hash_scalar(y)
+		hy := hash_scalar(y, h.seed)
 		found := false
 		for at := int(hy) & mask; ; at = (at + 1) & mask {
 			j := int(slots[at]) - 1

@@ -795,12 +795,14 @@ exec_columnar_records :: proc(
 		}
 		actx := Agg_Sink_Ctx{batch_proc = opts.agg_batch, ctx = opts.eval_ctx}
 		agg_scan_stats: tape.Agg_Scan_Stats
+		t_agg := stats_tick_now() if opts.stats != nil else {}
 		agg_handled, aerr := run_columnar_agg_range(src, dec.spec, 0, unit_count, agg_filter_ptr, ro, batch_cols_req, agg_sink, &actx, opts.allocator, &agg_scan_stats)
 		if agg_handled {
 			// The fused path builds no per-row documents, so the generic
 			// scan accounting never runs; feed --explain-analyze from
 			// the scan stats (nodes_built stays 0 by construction).
 			if opts.stats != nil {
+				opts.stats.parse_ms += stats_tick_ms(t_agg)
 				scanned := agg_scan_stats.total_rows if agg_scan_stats.total_rows > 0 else actx.records
 				pruned := scanned - actx.records if scanned >= actx.records else 0
 				stats_add_records(opts.stats, scanned, actx.records, pruned)
@@ -870,8 +872,13 @@ exec_columnar_records :: proc(
 				stats_add_nodes(opts.stats, local_nodes)
 			}
 			for {
+				t_parse := stats_tick_now() if track_stats else {}
 				n := scan_fn(recs, scan_dem, out_recs, docs, opts.allocator)
+				if track_stats {
+					opts.stats.parse_ms += stats_tick_ms(t_parse)
+				}
 				if n == 0 { return false, false }
+				t_eval := stats_tick_now() if track_stats else {}
 				for i in 0 ..< n {
 					r_info := out_recs[i]
 					meta := make_record_meta(opts, res.records, r_info, nil)
@@ -886,6 +893,7 @@ exec_columnar_records :: proc(
 					eval_err := opts.eval(opts.eval_ctx, &doc_val, meta, emit_w)
 					res.emitted = ce.emitted
 					if eval_err == .Tainted {
+						if track_stats { opts.stats.eval_ms += stats_tick_ms(t_eval) }
 						if res.emitted == 0 && scan_dem != nil && (opts.rerun_whole_on_taint || dec.rerun_safe) {
 							notify_worker_fallback(opts, opts.file_index, 0)
 							return true, true
@@ -894,9 +902,13 @@ exec_columnar_records :: proc(
 						return true, false
 					}
 					if eval_err != .None {
+						if track_stats { opts.stats.eval_ms += stats_tick_ms(t_eval) }
 						res.err = eval_err
 						return true, false
 					}
+				}
+				if track_stats {
+					opts.stats.eval_ms += stats_tick_ms(t_eval)
 				}
 			}
 		}

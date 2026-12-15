@@ -116,6 +116,6 @@ same_text :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.
 }
 
 @(private)
-key_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
-	return tape.stream_key_hash(src, t, text_run, text_next)
+key_hash :: proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32 {
+	return tape.stream_key_hash(src, t, text_run, text_next, seed)
 }

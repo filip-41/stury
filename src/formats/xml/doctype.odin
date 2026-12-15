@@ -52,7 +52,7 @@ doctype :: proc "contextless" (w: ^Walk($H, $LAX), src: []u8, q, end: [^]u8, sta
 	if !external && p[0] == '>' {
 		return p[1:], nil, .None, .None
 	}
-	d := dtd_make(src, w.unread, w.expansion, walk_grab(w))
+	d := dtd_make(src, w.unread, w.expansion, walk_grab(w), w.seed)
 	if d == nil {
 		return q, p, NO_MEMORY, .None
 	}
@@ -71,7 +71,7 @@ doctype :: proc "contextless" (w: ^Walk($H, $LAX), src: []u8, q, end: [^]u8, sta
 	}
 	if p[0] == '[' {
 		d.subset_lo = u64(intrinsics.ptr_sub(p[1:], raw_data(src)))
-		rw := Walk(hook.No_Hooks, false){base = w.base, tier = w.tier, dtd = d, xml_11 = w.xml_11}
+		rw := Walk(hook.No_Hooks, false){base = w.base, tier = w.tier, dtd = d, xml_11 = w.xml_11, seed = w.seed}
 		close, f := declarations(d, &rw, p[1:], end, true, false, 0)
 		if f.kind != .None {
 			return q, f.at if f.at != nil else p, f.kind, f.detail

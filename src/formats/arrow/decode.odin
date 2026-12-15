@@ -451,6 +451,7 @@ make_tabular_ext :: proc(
 	dups: tape.Duplicates,
 	nrows: int,
 	allocator: runtime.Allocator,
+	seed: u64 = 0,
 ) -> (ext: ^tape.Doc_Ext, err: runtime.Allocator_Error) {
 	ncols := len(schema.fields)
 	keys := alloc_slice(tape.Node, ncols, allocator) or_return
@@ -460,5 +461,5 @@ make_tabular_ext :: proc(
 		klo, kn := field_name_span(&fld, name_spans, col_offs[ci].node_lo)
 		keys[ci] = {lo = klo, n = kn, kind = .String, role = .Key, spelling = field_key_spelling(&fld)}
 	}
-	return tape.make_tabular_ext(backing, keys, dups, nrows, allocator)
+	return tape.make_tabular_ext(backing, keys, dups, nrows, allocator, seed = seed)
 }

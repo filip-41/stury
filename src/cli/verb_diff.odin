@@ -369,6 +369,7 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 		facts      = o.facts,
 		attributes = markup_attrs && !o.emit_patch && !o.emit_merge_patch,
 		max_depth  = int(o.budget.depth),
+		seed       = tape.random_seed(),
 	}
 	if o.emit_patch {
 		// Parse per-document directly so multi-document streams never build a
@@ -662,7 +663,7 @@ build_merge_patch_bytes :: proc(
 	alloc: runtime.Allocator,
 ) -> (out: []u8, equal: bool, err_msg: string, is_oom: bool) {
 	h: query.Heap
-	query.heap_init(&h, alloc, memory_limit = budget.memory, depth = int(budget.depth))
+	query.heap_init(&h, alloc, memory_limit = budget.memory, depth = int(budget.depth), seed = tape.random_seed())
 	defer query.heap_destroy(&h)
 	va, sa := query.document_value(&h, da, owned = false)
 	vb, sb := query.document_value(&h, db, owned = false)

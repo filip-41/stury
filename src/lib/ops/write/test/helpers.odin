@@ -78,8 +78,8 @@ mock_same_text :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: 
 	return mt.same_text_with(src, t, other, o, mock_text_decode, raw_if_undecoded = true, fallback_raw = false)
 }
 
-mock_key_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
-	return mt.key_hash_with(src, t, mock_text_decode, raw_if_undecoded = true)
+mock_key_hash :: proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32 {
+	return mt.key_hash_with(src, t, mock_text_decode, raw_if_undecoded = true, seed = seed)
 }
 
 @(rodata)

@@ -126,7 +126,7 @@ Block :: struct {
 	class:     u8, // its size class in the heap, `DIRECT` for one allocated on its own
 	flags:     u8, // `BLOCK_HAS_HELD`, `BLOCK_HAS_CONTAINER`, `BLOCK_HAS_PARTIAL`, `BLOCK_HAS_DOC`, `BLOCK_HAS_FACT`
 	slot_log2: u8, // for `Object_Block`: log2(slot_count), 0 when no table
-	_:         u8,
+	seeded:    bool, // for `Object_Block`: `seed: u64` follows `slots` when true
 }
 
 @(private)
@@ -157,7 +157,7 @@ Array_Block :: struct {
 
 // A built object's entries follow its header, in insertion order, with no key twice. Past `SMALL_ENTRIES` entries a
 // table of `slots` finds a key: each slot is an entry's index plus one, 0 for none, at most half full.
-// `next_or_slots` holds `[^]u32` while alive (`slot_log2 > 0`) and `^Block` while on `Heap.dying` (after slots are freed).
+// `next_or_slots` holds `[^]u32` (with trailing `seed: u64` when `seeded`) while alive (`slot_log2 > 0`) and `^Block` while on `Heap.dying`.
 @(private)
 Object_Block :: struct {
 	using block:   Block,
@@ -172,6 +172,14 @@ object_slots :: #force_inline proc "contextless" (o: ^Object_Block) -> [^]u32 {
 }
 
 @(private)
+object_slot_seed :: #force_inline proc "contextless" (o: ^Object_Block) -> u64 {
+	if intrinsics.expect(!o.seeded, true) {
+		return 0
+	}
+	return (^u64)(uintptr(o.next_or_slots) + (uintptr(1) << o.slot_log2) * size_of(u32))^
+}
+
+@(private)
 object_slot_count :: #force_inline proc "contextless" (o: ^Object_Block) -> u32 {
 	return u32(1) << o.slot_log2 if o.slot_log2 != 0 else 0
 }
@@ -179,11 +187,10 @@ object_slot_count :: #force_inline proc "contextless" (o: ^Object_Block) -> u32 
 @(private)
 free_object_slots :: #force_inline proc(h: ^Heap, o: ^Object_Block) {
 	if o.slot_log2 != 0 {
-		bytes := (u64(1) << o.slot_log2) * size_of(u32)
+		bytes := (u64(1) << o.slot_log2) * size_of(u32) + (u64(size_of(u64)) if o.seeded else 0)
 		runtime.mem_free_with_size(o.next_or_slots, int(bytes), h.allocator)
 		h.used -= bytes
-		o.next_or_slots = nil
-		o.slot_log2 = 0
+		o.next_or_slots, o.slot_log2, o.seeded = nil, 0, false
 	}
 }
 
@@ -455,7 +462,7 @@ write_document_node_json :: proc(h: ^Heap, out: ^[dynamic]u8, doc_val: Value, at
 // Sets the fresh block `d` to hold `doc`.
 @(private)
 init_doc_block :: proc "contextless" (h: ^Heap, d: ^Doc_Block, doc: tape.Document, owned: bool) {
-	d.doc, d.owned, d.index = doc, owned, {allocator = heap_allocator(h)}
+	d.doc, d.owned, d.index = doc, owned, {allocator = heap_allocator(h), seed = h.seed}
 	if doc.format != nil && doc.format.dups == .Group {
 		d.flags |= BLOCK_GROUPS_NAMES
 	}

@@ -114,7 +114,7 @@ handle_inspect :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 	}
 	defer delete(raw_data, balloc)
 
-	ro := tape.Options{budget = eff_budget, dups = dups}
+	ro := tape.Options{budget = eff_budget, dups = dups, seed = tape.random_seed()}
 	if eff_budget.memory > 0 { ro.scratch = balloc }
 	info_json, ierr := engine.inspect_to_json(raw_data, from_spec, ro, file_path if has_file else "", balloc, allow_generic = true, framing = from_framing)
 	if ierr != nil {
@@ -352,7 +352,7 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 	}
 	defer delete(new_raw, balloc)
 
-	ro_a := tape.Options{budget = eff_budget, dups = dups}
+	ro_a := tape.Options{budget = eff_budget, dups = dups, seed = tape.random_seed()}
 	if eff_budget.memory > 0 { ro_a.scratch = balloc }
 	ro_b := ro_a
 	ea, has_ea := engine.entry_of_spec(old_spec)
@@ -397,6 +397,7 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 		arrays    = arrays_mode,
 		facts     = diff_facts,
 		max_depth = int(eff_budget.depth),
+		seed      = tape.random_seed(),
 	}
 
 	if emit_patch {
@@ -640,7 +641,7 @@ handle_edit :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 	}
 	defer delete(raw_data, balloc)
 
-	ro := tape.Options{budget = eff_budget, dups = dups}
+	ro := tape.Options{budget = eff_budget, dups = dups, seed = tape.random_seed()}
 	if eff_budget.memory > 0 { ro.scratch = balloc }
 	in_doc, dok := serve_build_doc(raw_data, from_spec, ro, &bguard, w, id_raw, balloc, alloc)
 	if !dok { return }
@@ -652,7 +653,7 @@ handle_edit :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 	defer if has_pdoc { tape.destroy_document(&pdoc) }
 
 	h: query.Heap
-	query.heap_init(&h, balloc, memory_limit = eff_budget.memory, depth = int(eff_budget.depth))
+	query.heap_init(&h, balloc, memory_limit = eff_budget.memory, depth = int(eff_budget.depth), seed = tape.random_seed())
 	defer query.heap_destroy(&h)
 
 	inp, ov, ost := query.overlay_from_doc(&h, in_doc, doc_owned = true)
@@ -780,7 +781,7 @@ handle_edit :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 		}
 
 		pberr: tape.Error
-		pdoc, pberr = engine.build(patch_bytes, engine.spec_of_id(.Json), {budget = eff_budget}, balloc)
+		pdoc, pberr = engine.build(patch_bytes, engine.spec_of_id(.Json), {budget = eff_budget, seed = tape.random_seed()}, balloc)
 		if pberr != nil {
 			tc, tm, tl, tcol := format_tape_err_for_serve(patch_bytes, pberr, engine.spec_of_id(.Json), alloc)
 			defer delete(tm, alloc)

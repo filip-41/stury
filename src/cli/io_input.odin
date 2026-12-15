@@ -57,11 +57,13 @@ Input_View :: struct {
 	backing:       Input_Backing,
 	compressed:    engine.Compression_Kind,
 	orig_encoding: engine.Encoding,
-	orig_had_bom:  bool,
-	transcoded:    bool,
-	data_err:      bool,
-	map_handle:    rawptr,
-	alloc:         runtime.Allocator,
+	orig_had_bom:   bool,
+	transcoded:     bool,
+	data_err:       bool,
+	has_pre_digest: bool,
+	pre_digest:     [32]u8,
+	map_handle:     rawptr,
+	alloc:          runtime.Allocator,
 }
 
 input_view_release :: proc(v: ^Input_View) {
@@ -540,8 +542,10 @@ transcode_input_view :: proc(
 	did_transcode := detected != .Auto && detected != .Utf_8
 	if owned {
 		comp_keep := v.compressed
+		pre_d := v.pre_digest
+		has_pd := v.has_pre_digest
 		input_view_release(v)
-		v^ = {data = out, backing = .Heap, compressed = comp_keep, orig_encoding = detected, orig_had_bom = had_bom, transcoded = did_transcode, alloc = alloc}
+		v^ = {data = out, backing = .Heap, compressed = comp_keep, orig_encoding = detected, orig_had_bom = had_bom, transcoded = did_transcode, pre_digest = pre_d, has_pre_digest = has_pd, alloc = alloc}
 	} else if raw_data(out) != raw_data(v.data) || len(out) != len(v.data) {
 		// Zero-copy subslice (e.g., stripped BOM): clone so `v` retains valid release ownership.
 		cp, aerr := make([]u8, len(out), alloc)
@@ -555,8 +559,10 @@ transcode_input_view :: proc(
 		}
 		copy(cp, out)
 		comp_keep := v.compressed
+		pre_d := v.pre_digest
+		has_pd := v.has_pre_digest
 		input_view_release(v)
-		v^ = {data = cp, backing = .Heap, compressed = comp_keep, orig_encoding = detected, orig_had_bom = had_bom, transcoded = did_transcode, alloc = alloc}
+		v^ = {data = cp, backing = .Heap, compressed = comp_keep, orig_encoding = detected, orig_had_bom = had_bom, transcoded = did_transcode, pre_digest = pre_d, has_pre_digest = has_pd, alloc = alloc}
 	} else {
 		v.orig_encoding = detected
 		v.orig_had_bom = had_bom
@@ -611,34 +617,48 @@ finish_input_view :: proc(
 			comp = engine.detect_compression(v.data, allow_weak = false)
 		}
 		if comp != .None {
+			pre_d := v.pre_digest
+			has_pd := v.has_pre_digest
 			decomp, dok := decompress_input_slice(comp, v.data, disp, effective_decompress_limit(max_memory, opts), stderr_w, alloc, zdict)
 			input_view_release(v)
 			if !dok {
 				v.data_err = true
 				return false
 			}
-			v^ = {data = decomp, backing = .Heap, compressed = comp, alloc = alloc}
+			v^ = {data = decomp, backing = .Heap, compressed = comp, pre_digest = pre_d, has_pre_digest = has_pd, alloc = alloc}
 		}
 	}
 	// 2. Transcode to UTF-8
 	if !transcode_input_view(v, disp, effective_transcode_limit(max_memory, opts), opts, spec_hint, stderr_w, alloc) {
 		return false
 	}
-	// 3. XInclude (XML only, opt-in via `--xinclude`)
-	if opts != nil && opts.xinclude && len(v.data) > 0 && xinclude_is_xml_target(spec_hint, v.data) {
-		expanded, did_change, xok := expand_xinclude_input(v.data, path, opts, stderr_w, alloc)
-		if !xok {
+	// 3. XInclude (XML only, opt-in via `--xinclude`, explicitly refused under `edit`)
+	if opts != nil && opts.xinclude {
+		if opts.command == .Edit {
+			if stderr_w.procedure != nil {
+				fmt.wprintf(stderr_w, "stury: error (%s): --xinclude cannot be combined with edit\n", disp)
+			}
 			input_view_release(v)
 			v.data_err = true
 			return false
 		}
-		if did_change {
-			comp_keep := v.compressed
-			enc_keep := v.orig_encoding
-			bom_keep := v.orig_had_bom
-			trans_keep := v.transcoded
-			input_view_release(v)
-			v^ = {data = expanded, backing = .Heap, compressed = comp_keep, orig_encoding = enc_keep, orig_had_bom = bom_keep, transcoded = trans_keep, alloc = alloc}
+		if len(v.data) > 0 && xinclude_is_xml_target(spec_hint, v.data) {
+			expanded, did_change, xok := expand_xinclude_input(v.data, path, opts, stderr_w, alloc)
+			if !xok {
+				input_view_release(v)
+				v.data_err = true
+				return false
+			}
+			if did_change {
+				comp_keep := v.compressed
+				enc_keep := v.orig_encoding
+				bom_keep := v.orig_had_bom
+				trans_keep := v.transcoded
+				pre_d := v.pre_digest
+				has_pd := v.has_pre_digest
+				input_view_release(v)
+				v^ = {data = expanded, backing = .Heap, compressed = comp_keep, orig_encoding = enc_keep, orig_had_bom = bom_keep, transcoded = trans_keep, pre_digest = pre_d, has_pre_digest = has_pd, alloc = alloc}
+			}
 		}
 	}
 	return true
@@ -667,13 +687,15 @@ read_input_view :: proc(
 	is_binary := false,
 	opts: ^Options = nil,
 	spec_hint: engine.Spec = nil,
+	read_path_override := "",
 ) -> (view: Input_View, ok: bool) {
 	path_comp, skip_auto_sniff := auto_sniff_compression_policy(path, is_binary)
 	decomp_mode := opts.decompress if opts != nil else Decompress_Mode.Auto
 	zdict := opts.zstd_dict if opts != nil else nil
 	check_comp := allow_compressed && decomp_mode != .None && (decomp_mode != .Auto || !skip_auto_sniff)
+	want_digest := opts != nil && opts.in_place && path != "-" && read_path_override == ""
 
-	if path == "-" {
+	if path == "-" && read_path_override == "" {
 		if sb, has := stdin_override.?; has {
 			view = {data = sb, backing = .Borrowed, alloc = alloc}
 			if !finish_input_view(&view, path, max_memory, check_comp, decomp_mode, zdict, opts, spec_hint, stderr_w, alloc) {
@@ -682,13 +704,18 @@ read_input_view :: proc(
 			return view, true
 		}
 	}
-	f, close_f, size_hint, is_regular, fok := open_readable_file(path, true, stderr_w, alloc)
+	open_path := read_path_override if read_path_override != "" else path
+	f, close_f, size_hint, is_regular, fok := open_readable_file(open_path, read_path_override == "", stderr_w, alloc)
 	if !fok { return {}, false }
 	defer if close_f { os.close(f) }
 
 	if allow_mmap && path_comp == .None && decomp_mode == .Auto && close_f && is_regular && size_hint >= MMAP_MIN_BYTES {
 		if mapped, mh, mok := map_readonly_file(f, size_hint); mok {
 			view = {data = mapped, backing = .Mapped, map_handle = mh, alloc = alloc}
+			if want_digest {
+				view.pre_digest = sha256_bytes(view.data)
+				view.has_pre_digest = true
+			}
 			if !finish_input_view(&view, path, max_memory, check_comp, decomp_mode, zdict, opts, spec_hint, stderr_w, alloc) {
 				return view, false
 			}
@@ -696,7 +723,7 @@ read_input_view :: proc(
 		}
 	}
 	exceeded := false
-	b, rok := read_open_file_heap(f, path, size_hint, stderr_w, alloc, max_bytes = max_memory, budget_exceeded = &exceeded)
+	b, rok := read_open_file_heap(f, open_path, size_hint, stderr_w, alloc, max_bytes = max_memory, budget_exceeded = &exceeded)
 	if !rok {
 		if exceeded {
 			if stderr_w.procedure != nil {
@@ -708,6 +735,10 @@ read_input_view :: proc(
 		return view, false
 	}
 	view = {data = b, backing = .Heap, alloc = alloc}
+	if want_digest {
+		view.pre_digest = sha256_bytes(view.data)
+		view.has_pre_digest = true
+	}
 	if !finish_input_view(&view, path, max_memory, check_comp, decomp_mode, zdict, opts, spec_hint, stderr_w, alloc) {
 		return view, false
 	}

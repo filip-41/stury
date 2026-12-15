@@ -625,7 +625,7 @@ build_single_headed_table :: proc(
 	}
 	defer sheet_map_tmp_destroy(&sm_tmp)
 
-	ext, eerr := tape.make_tabular_ext(final_src, key_nodes, opts.dups, nrows, allocator, sm_ptr)
+	ext, eerr := tape.make_tabular_ext(final_src, key_nodes, opts.dups, nrows, allocator, sm_ptr, seed = opts.seed)
 	if eerr != nil { return {}, eerr }
 	defer if err != nil { free(ext, allocator) }
 

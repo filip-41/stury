@@ -187,7 +187,7 @@ build :: proc(src: []u8, spec := Spec.File, opts := Options{}, allocator := cont
 			}
 		}
 
-		ext, eerr := make_tabular_ext(backing, &info.schema, col_offs, name_spans, opts.dups, nrows, allocator)
+		ext, eerr := make_tabular_ext(backing, &info.schema, col_offs, name_spans, opts.dups, nrows, allocator, opts.seed)
 		if eerr != nil {
 			return {}, eerr
 		}
@@ -305,7 +305,7 @@ build :: proc(src: []u8, spec := Spec.File, opts := Options{}, allocator := cont
 		root_close = u64(len(backing)) if owns_src else u64(len(src)),
 		allocator  = allocator,
 	}
-	if derr := build.builder_dups(&doc, opts.dups, nil); derr != nil {
+	if derr := build.builder_dups(&doc, opts.dups, nil, opts.seed); derr != nil {
 		// `builder_dups` destroys `doc` on error (including `backing` when `.Owns_Src`), so clear `owns_src`.
 		owns_src = false
 		return {}, derr

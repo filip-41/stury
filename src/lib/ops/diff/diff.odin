@@ -42,13 +42,14 @@ Options :: struct {
 	max_edits:   int,    // per-array Myers edit cap; <= 0 defaults to `DEFAULT_MAX_EDITS`
 	max_changes: int,    // stop after this many emitted changes; <= 0 for unlimited
 	max_depth:   int,    // max nesting depth; <= 0 defaults to `tape.DEFAULT_DEPTH`
+	seed:        u64,    // keyed hash seed (`0` = deterministic default)
 	arrays:      Arrays,
 	facts:       bool,   // compare the comments, tags, anchors and attributes either document holds
 	attributes:  bool,   // compare markup attributes even when `facts` is false
 }
 
 when size_of(int) == 8 {
-	#assert(size_of(Options) == 48)
+	#assert(size_of(Options) == 56)
 }
 
 // One structural or fact change between two documents.
@@ -248,14 +249,14 @@ open_differ :: proc(d: ^Differ, a, b: ^tape.Document, opts: Options, allocator: 
 		d.active_facts = {.Attribute} & (a.present | b.present)
 	}
 	if a == b {
-		d.indexes[0] = {allocator = d.scratch}
+		d.indexes[0] = {allocator = d.scratch, seed = opts.seed}
 		d.readers[0] = {doc = a, index = &d.indexes[0]}
 		d.readers[1] = {doc = a, index = &d.indexes[0]}
 		d.hashes[0] = make([]u64, len(a.nodes), d.scratch) or_return
 		d.hashes[1] = d.hashes[0]
 	} else {
 		for side in 0 ..< 2 {
-			d.indexes[side] = {allocator = d.scratch}
+			d.indexes[side] = {allocator = d.scratch, seed = opts.seed}
 			d.readers[side] = {doc = d.docs[side], index = &d.indexes[side]}
 			d.hashes[side] = make([]u64, len(d.docs[side].nodes), d.scratch) or_return
 		}

@@ -123,11 +123,26 @@ jobs:
           set -euo pipefail
           if [ "$RUNNER_OS" = "Windows" ]; then
             mkdir -p build/capi
-            odin build src/capi -build-mode:shared -collection:stury=src -o:minimal -out:build/capi/stury.dll
+            odin build src/capi -build-mode:shared -collection:stury=src -o:minimal -extra-linker-flags:"/DEF:src/capi/stury.def" -out:build/capi/stury.dll
+            python tools/test_capi.py --verify-shared "$(cygpath -w "$(pwd)/build/capi/stury.dll")"
             python tools/capi_smoke/test_pystury.py --lib "$(cygpath -w "$(pwd)/build/capi/stury.dll")"
           else
             python3 tools/test_capi.py
           fi
+      - name: Check C ABI hygiene (Linux)
+        if: matrix.cli_capi && runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if apt-cache show abigail-tools >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends abigail-tools
+          fi
+          base_args=()
+          if [ -n "${STURY_ABI_BASE_REF:-}" ]; then
+            base_args=(--base-ref "$STURY_ABI_BASE_REF")
+          fi
+          python3 tools/check_capi_abi.py "${base_args[@]}"
       # `tools/gates/test` also runs multi-threaded inside `runner.cli test` above; running `make test-gates`
       # single-threaded (`ODIN_TEST_THREADS=1`) activates the deterministic POSIX `ru_maxrss` (`CHECK_OS_MAXRSS`) gate.
       - name: Run bounded-RSS OS maxrss gate

@@ -345,7 +345,7 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		if em_state.fmt_err_msg != "" { delete(em_state.fmt_err_msg, alloc) }
 	}
 
-	read_opts := tape.Options{budget = eff_budget, dups = dups}
+	read_opts := tape.Options{budget = eff_budget, dups = dups, seed = tape.random_seed()}
 	if eff_budget.memory > 0 {
 		read_opts.scratch = balloc
 	}
@@ -371,7 +371,7 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	}
 	if len(svars) > 0 {
 		for vn, idx in var_names {
-			vdoc, vderr := engine.build(var_raws[idx], engine.spec_of_id(.Json), {budget = eff_budget}, balloc)
+			vdoc, vderr := engine.build(var_raws[idx], engine.spec_of_id(.Json), {budget = eff_budget, seed = tape.random_seed()}, balloc)
 			if vderr != nil {
 				if sync.atomic_load(&bguard.exceeded) != 0 {
 					serve_write_error(w, id_raw, "BUDGET_EXCEEDED", "memory budget exceeded", alloc = alloc)

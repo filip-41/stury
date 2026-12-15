@@ -18,7 +18,7 @@ TEST_ARGS ?=
 RUNNER_FLAGS := $(if $(J),-j $(J),) $(if $(FORCE),--force,) $(if $(LIST),--list,) $(TEST_ARGS)
 
 .DEFAULT_GOAL := check
-.PHONY: help check lint gen test-runner test-packages test test-one test-wasm test-asan test-tsan test-deep gate bench-ab bench-fixtures bench-peer fuzz-smoke fuzz-replay build-cli build-cli-minimal build-cli-wasi build-capi-static playground playground-page test-capi test-gates release-check clean clean-stamps clean-all
+.PHONY: help check lint gen test-runner test-packages test test-one test-wasm test-asan test-tsan test-deep gate bench-ab bench-fixtures bench-peer fuzz-smoke fuzz-replay build-cli build-cli-minimal build-cli-wasi build-capi-static build-capi-shared playground playground-page test-capi test-gates release-check clean clean-stamps clean-all
 
 help:
 	@echo "make check [P=pkg]                fast edit loop (layers, due host tests, due cross-checks)"
@@ -123,18 +123,45 @@ TARGET_FLAGS ?=
 
 ODIN_BIN := $(if $(ODIN),$(ODIN),odin)
 UNAME_S := $(shell uname -s)
+comma := ,
+STURY_MAJOR := $(word 1,$(subst ., ,$(STURY_VERSION)))
+REQUIRE_WASM_OPT ?= 0
+ODIN_REL_FLAGS := -source-code-locations:none -strict-style -warnings-as-errors
 
+CLI_LINKER_FLAGS :=
+CLI_RELEASE_LINKER_FLAGS = $(CLI_LINKER_FLAGS)
 ifeq ($(UNAME_S),Darwin)
 CLI_LINKER_FLAGS := -extra-linker-flags:"-Wl,-dead_strip_dylibs -Wl,-dead_strip -Wl,-no_exported_symbols"
+CAPI_SHARED_PRE :=
+CAPI_SHARED_OUT := build/capi/libstury.$(STURY_MAJOR).dylib
+CAPI_SHARED_FLAGS := -extra-linker-flags:"-Wl,-dead_strip -Wl,-dead_strip_dylibs -Wl,-exported_symbol,_stury_* -Wl,-install_name,@rpath/libstury.$(STURY_MAJOR).dylib"
+define CAPI_SHARED_POST
+	@strip -x $(CAPI_SHARED_OUT)
+	@ln -sf libstury.$(STURY_MAJOR).dylib build/capi/libstury.dylib
+endef
 else ifeq ($(UNAME_S),Linux)
+HAS_LLD = $(shell command -v ld.lld >/dev/null 2>&1 && echo 1)
+HAS_RELR = $(shell getconf GNU_LIBC_VERSION 2>/dev/null | awk '{split($$2,v,"."); print (v[1]>2 || (v[1]==2 && v[2]>=36)) ? 1 : 0}')
+LLD_OPT = $(if $(HAS_LLD),-linker:lld,)
+LLD_EXTRA = $(if $(HAS_LLD),-Wl$(comma)--icf=safe$(if $(filter 1,$(HAS_RELR)), -Wl$(comma)--pack-dyn-relocs=relr,),)
 CLI_LINKER_FLAGS := -extra-linker-flags:"-Wl,--as-needed -Wl,--gc-sections"
+CLI_RELEASE_LINKER_FLAGS = $(LLD_OPT) -extra-linker-flags:"-Wl,--as-needed -Wl,--gc-sections -s $(LLD_EXTRA)"
+CAPI_SHARED_PRE = @printf '{\n  global:\n    stury_*;\n  local:\n    *;\n};\n' > build/capi/libstury.map
+CAPI_SHARED_OUT := build/capi/libstury.so.$(STURY_MAJOR)
+CAPI_SHARED_FLAGS = $(LLD_OPT) -extra-linker-flags:"-Wl,--version-script=build/capi/libstury.map -Wl,-soname,libstury.so.$(STURY_MAJOR) -Wl,--gc-sections -Wl,--as-needed -s $(LLD_EXTRA)"
+define CAPI_SHARED_POST
+	@ln -sf libstury.so.$(STURY_MAJOR) build/capi/libstury.so
+endef
 else
-CLI_LINKER_FLAGS :=
+CAPI_SHARED_PRE :=
+CAPI_SHARED_OUT := build/capi/stury.dll
+CAPI_SHARED_FLAGS := -extra-linker-flags:"/OPT:REF,ICF /DEF:src/capi/stury.def"
+CAPI_SHARED_POST :=
 endif
 
 build-cli:
 	@mkdir -p build
-	@$(ODIN_BIN) build src/cli -collection:stury=src -out:build/stury $(OPT) $(TARGET_FLAGS) -define:STURY_VERSION=$(STURY_VERSION) $(GIT_HASH_DEFINE) -strict-style -warnings-as-errors $(CLI_LINKER_FLAGS)
+	@$(ODIN_BIN) build src/cli -collection:stury=src -out:build/stury $(OPT) $(TARGET_FLAGS) $(ODIN_REL_FLAGS) -define:STURY_VERSION=$(STURY_VERSION) $(GIT_HASH_DEFINE) $(CLI_RELEASE_LINKER_FLAGS)
 ifeq ($(UNAME_S),Darwin)
 	@strip -x build/stury
 endif
@@ -148,7 +175,32 @@ WASM_ENV := $(if $(WASM_LD_DIR),PATH="$(WASM_LD_DIR):$$PATH",)
 
 build-cli-wasi:
 	@mkdir -p build
-	@$(WASM_ENV) $(ODIN_BIN) build src/cli -collection:stury=src -out:build/stury.wasm -o:size -target:wasi_wasm32 -target-features:tail-call,simd128 -define:STURY_VERSION=$(STURY_VERSION) $(GIT_HASH_DEFINE) -strict-style -warnings-as-errors -extra-linker-flags:"--strip-all"
+	@$(WASM_ENV) $(ODIN_BIN) build src/cli -collection:stury=src -out:build/stury.wasm -o:size $(ODIN_REL_FLAGS) -target:wasi_wasm32 -target-features:tail-call,simd128 -define:STURY_VERSION=$(STURY_VERSION) $(GIT_HASH_DEFINE) -extra-linker-flags:"--strip-all"
+	@if command -v wasm-opt >/dev/null 2>&1; then \
+		wasm-opt -Os --converge --duplicate-function-elimination --merge-similar-functions --memory-packing --dce --strip-debug --strip-producers --enable-simd --enable-tail-call --enable-bulk-memory --enable-mutable-globals build/stury.wasm -o build/stury.wasm.opt && mv build/stury.wasm.opt build/stury.wasm; \
+	elif [ "$(REQUIRE_WASM_OPT)" = "1" ] || [ "$(REQUIRE_WASM_OPT)" = "true" ]; then \
+		echo "error: wasm-opt is required (REQUIRE_WASM_OPT=$(REQUIRE_WASM_OPT))" >&2; exit 1; \
+	else \
+		echo "note: wasm-opt not found; skipping Wasm post-link optimization"; \
+	fi
+	@printf '%s\n' \
+		'import pathlib, sys' \
+		'b = pathlib.Path(sys.argv[1]).read_bytes()' \
+		'assert b[:8] == b"\x00asm\x01\x00\x00\x00", "bad wasm magic"' \
+		'def uleb(p):' \
+		'    v = s = 0' \
+		'    while True:' \
+		'        c = b[p]; p += 1; v |= (c & 0x7f) << s' \
+		'        if not (c & 0x80): return v, p' \
+		'        s += 7' \
+		'i, segs = 8, 0' \
+		'while i < len(b):' \
+		'    sid = b[i]; slen, i = uleb(i + 1)' \
+		'    if sid == 11: segs, _ = uleb(i); break' \
+		'    i += slen' \
+		'assert segs < 1000, f"stury.wasm has {segs} data segments (>= 1000)"' \
+		'print(f"stury.wasm: {segs} data segment(s) (< 1000), {len(b)} bytes")' \
+		| python3 - build/stury.wasm
 
 playground: build-cli-wasi
 	@$(MAKE) playground-page
@@ -176,7 +228,13 @@ playground-page:
 build-capi-static:
 	@mkdir -p build/capi
 	@rm -f build/capi/libstury.a
-	@$(ODIN_BIN) build src/capi -collection:stury=src -build-mode:static -no-entry-point -out:build/capi/libstury.a $(OPT) $(TARGET_FLAGS) -define:STURY_VERSION=$(STURY_VERSION) -strict-style -warnings-as-errors
+	@$(ODIN_BIN) build src/capi -collection:stury=src -build-mode:static -no-entry-point -out:build/capi/libstury.a $(OPT) $(TARGET_FLAGS) $(ODIN_REL_FLAGS) -define:STURY_VERSION=$(STURY_VERSION)
+
+build-capi-shared:
+	@mkdir -p build/capi
+	$(CAPI_SHARED_PRE)
+	@$(ODIN_BIN) build src/capi -build-mode:shared -no-entry-point -collection:stury=src $(OPT) $(TARGET_FLAGS) $(ODIN_REL_FLAGS) -define:STURY_VERSION=$(STURY_VERSION) $(CAPI_SHARED_FLAGS) -out:$(CAPI_SHARED_OUT)
+	$(CAPI_SHARED_POST)
 
 test-capi:
 	@python3 tools/test_capi.py

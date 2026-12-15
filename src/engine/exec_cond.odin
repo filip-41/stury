@@ -38,16 +38,25 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 	}
 
 	tf, framed := to_tape_framing(dec.framing)
+	track_stats := opts.stats != nil
 	if !framed {
+		t_parse := stats_tick_now() if track_stats else {}
 		pdoc, serr := scan(src, &dem, dec.spec, {}, build_tape_opts(opts, allow_parallel = false), opts.allocator)
+		if track_stats {
+			opts.stats.parse_ms += stats_tick_ms(t_parse)
+		}
 		if serr != nil {
 			return {err = .No_Memory if is_alloc_err(serr) else .Read_Error, read_err = serr}
 		}
-		if opts.stats != nil {
+		if track_stats {
 			stats_add_nodes(opts.stats, u64(len(pdoc.nodes)))
 		}
 		meta := Record_Meta{file_index = opts.file_index, file_path = opts.file_path, lo = 0, hi = u64(len(src)), raw_bytes = src}
+		t_eval := stats_tick_now() if track_stats else {}
 		matched, wrong, perr := eval_predicate_doc(&pdoc, cw, meta, opts, &pred_heap, &pred_heap_ready)
+		if track_stats {
+			opts.stats.eval_ms += stats_tick_ms(t_eval)
+		}
 		tape.destroy(&pdoc)
 		if wrong || perr == .Tainted {
 			if perr == .Tainted && !opts.rerun_whole_on_taint && !dec.rerun_safe {
@@ -119,20 +128,25 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 
 	out_recs: [RECORD_BATCH_SIZE]tape.Record
 	docs: [RECORD_BATCH_SIZE]tape.Document
-	track_stats := opts.stats != nil
 	tot_nodes, tot_scanned, tot_matched, tot_pruned: u64
 	defer if track_stats {
 		stats_flush(opts.stats, tot_nodes, tot_scanned, tot_matched, tot_pruned)
 	}
 	for {
+		t_parse := stats_tick_now() if track_stats else {}
 		n := tape.records_scan(recs, &dem, out_recs[:], docs[:], {}, opts.allocator)
+		if track_stats {
+			opts.stats.parse_ms += stats_tick_ms(t_parse)
+		}
 		if n == 0 {
 			break
 		}
+		t_eval := stats_tick_now() if track_stats else {}
 		for i in 0 ..< n {
 			r_info := out_recs[i]
 			if r_info.err != nil {
 				if !handle_bad_record(opts, src, r_info, &res) {
+					if track_stats { opts.stats.eval_ms += stats_tick_ms(t_eval) }
 					return res
 				}
 				continue
@@ -147,16 +161,19 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 			is_tainted := perr == .Tainted
 			if wrong || is_tainted {
 				if is_tainted && (res.emitted > 0 || (!opts.rerun_whole_on_taint && !dec.rerun_safe)) {
+					if track_stats { opts.stats.eval_ms += stats_tick_ms(t_eval) }
 					res.err = .Tainted
 					res.tainted = true
 					return res
 				}
 				if opts.eval == nil {
+					if track_stats { opts.stats.eval_ms += stats_tick_ms(t_eval) }
 					res.err = .Failed
 					return res
 				}
 				stats_set_fallback(opts.stats, "partial_scan_tainted" if is_tainted else "predicate_type_mismatch")
 			} else if perr != .None {
+				if track_stats { opts.stats.eval_ms += stats_tick_ms(t_eval) }
 				res.err = perr
 				return res
 			} else if !matched {
@@ -186,6 +203,7 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 				sub, ok = rerun_record_whole(dec, src, dsv_header_end, raw, nil, meta, eff_opts)
 			}
 			if !ok {
+				if track_stats { opts.stats.eval_ms += stats_tick_ms(t_eval) }
 				res.err = .Failed if (wrong || is_tainted) else .Unsupported
 				return res
 			}
@@ -194,8 +212,12 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 				res.reran_whole = true
 			}
 			if sub.err != .None {
+				if track_stats { opts.stats.eval_ms += stats_tick_ms(t_eval) }
 				return res
 			}
+		}
+		if track_stats {
+			opts.stats.eval_ms += stats_tick_ms(t_eval)
 		}
 	}
 	if recs.err != nil {
@@ -206,9 +228,9 @@ exec_conditional_whole :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opt
 }
 
 @(private = "file")
-ensure_pred_heap :: #force_inline proc(pred_heap: ^query.Heap, ready: ^bool, alloc: runtime.Allocator) {
+ensure_pred_heap :: #force_inline proc(pred_heap: ^query.Heap, ready: ^bool, alloc: runtime.Allocator, seed: u64 = 0) {
 	if !ready^ {
-		query.heap_init(pred_heap, alloc)
+		query.heap_init(pred_heap, alloc, seed = seed)
 		ready^ = true
 	}
 }
@@ -224,7 +246,7 @@ eval_compare_doc :: #force_inline proc(
 	if m, w, e, handled := eval_simple_compare_fast(doc, cmp, opts.read.dups, opts.allocator); handled {
 		return m, w, e
 	}
-	ensure_pred_heap(pred_heap, pred_heap_ready, opts.allocator)
+	ensure_pred_heap(pred_heap, pred_heap_ready, opts.allocator, opts.read.seed)
 	return eval_simple_compare(pred_heap, doc, cmp^)
 }
 

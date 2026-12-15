@@ -421,7 +421,7 @@ build_scan_full_doc :: proc(
 			}
 		}
 	}
-	ext, eerr := tape.make_tabular_ext(owned_src, key_nodes, opts.dups, total_surviving_rows, allocator)
+	ext, eerr := tape.make_tabular_ext(owned_src, key_nodes, opts.dups, total_surviving_rows, allocator, seed = opts.seed)
 	if eerr != nil { return {}, eerr }
 	flags := tape.Doc_Flags{.Owns_Src}
 	if tolerated { flags += {.Tolerated} }
@@ -543,7 +543,7 @@ build_scan_fallback_doc :: proc(
 		allocator  = allocator,
 	}
 	owned_src^ = nil // ownership transferred to `tmp_doc`
-	if derr := build.builder_dups(&tmp_doc, opts.dups, nil); derr != nil {
+	if derr := build.builder_dups(&tmp_doc, opts.dups, nil, opts.seed); derr != nil {
 		return {}, derr
 	}
 	saw_date, scan_dates := decoded_rgs_date_state(decoded_rgs, rows_pruned)

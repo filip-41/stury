@@ -1,6 +1,7 @@
 package engine
 
 import "base:runtime"
+import "core:time"
 import "stury:formats/json"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
@@ -129,6 +130,22 @@ Exec_Options :: struct {
 	allocator:               runtime.Allocator,
 }
 
+stats_tick_now :: #force_inline proc "contextless" () -> time.Tick {
+	when ODIN_ARCH == .wasm32 && ODIN_OS == .Freestanding {
+		return {}
+	} else {
+		return time.tick_now()
+	}
+}
+
+stats_tick_ms :: #force_inline proc "contextless" (t0: time.Tick) -> f64 {
+	when ODIN_ARCH == .wasm32 && ODIN_OS == .Freestanding {
+		return 0
+	} else {
+		return time.duration_milliseconds(time.tick_since(t0))
+	}
+}
+
 @(private)
 stats_add_nodes :: #force_inline proc "contextless" (s: ^Exec_Stats, n: u64) {
 	if s != nil {
@@ -155,7 +172,6 @@ stats_flush :: #force_inline proc "contextless" (s: ^Exec_Stats, nodes, scanned,
 	}
 }
 
-@(private)
 stats_merge :: proc "contextless" (dst: ^Exec_Stats, src: Exec_Stats) {
 	if dst == nil {
 		return
@@ -166,6 +182,11 @@ stats_merge :: proc "contextless" (dst: ^Exec_Stats, src: Exec_Stats) {
 	dst.records_scanned += src.records_scanned
 	dst.records_matched += src.records_matched
 	dst.rows_pruned += src.rows_pruned
+	dst.read_ms += src.read_ms
+	dst.plan_ms += src.plan_ms
+	dst.parse_ms += src.parse_ms
+	dst.eval_ms += src.eval_ms
+	dst.write_ms += src.write_ms
 	if dst.fallback_reason == "" && src.fallback_reason != "" {
 		dst.fallback_reason = src.fallback_reason
 	}

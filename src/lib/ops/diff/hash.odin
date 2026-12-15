@@ -11,10 +11,10 @@ import "stury:lib/core/tape"
 // Hashes eight bytes a step, the last step reading the final eight bytes again when `s` is longer than eight, and a
 // shorter `s` as up to three overlapping loads.
 @(private)
-hash_bytes :: proc "contextless" (s: string) -> u64 #no_bounds_check {
+hash_bytes :: proc "contextless" (s: string, seed: u64 = 0) -> u64 #no_bounds_check {
 	n := len(s)
 	p := raw_data(s)
-	h := u64(0xcbf29ce484222325) ~ u64(n)
+	h := (u64(0xcbf29ce484222325) ~ seed) ~ u64(n)
 	if n >= 8 {
 		for i := 0; i + 8 < n; i += 8 {
 			h = (h ~ kernel.load8(p[i:])) * 0x9E3779B97F4A7C15
@@ -81,7 +81,7 @@ push_hash :: proc(d: ^Differ, side: int, stack: ^[dynamic]Hash_Frame, at: tape.N
 		return false
 	}
 	is_obj := doc.nodes[at].kind == .Object
-	seed := HASH_SEED_OBJ if is_obj else HASH_SEED_ARR
+	seed := (HASH_SEED_OBJ if is_obj else HASH_SEED_ARR) ~ d.opts.seed
 	_, aerr := append(stack, Hash_Frame{node = at, c = ch, acc = seed, is_obj = is_obj})
 	if aerr != nil {
 		tape.destroy_children(&ch)
@@ -99,7 +99,7 @@ hash_val :: proc(d: ^Differ, side: int, v: Val, base_depth := 0) -> u64 {
 		d.too_deep = true
 		return 1
 	}
-	acc := HASH_SEED_ARR
+	acc := HASH_SEED_ARR ~ d.opts.seed
 	for elem in v.group {
 		vh := hash_node(d, side, elem, base_depth + 1)
 		if d.too_deep || d.scratch_gate.failed {
@@ -135,7 +135,7 @@ resolve_hash_node :: #force_inline proc(d: ^Differ, side: int, doc: ^tape.Docume
 		hashes[at] = h
 		return h, true
 	}
-	empty_hash := nonzero_hash(spell.mix64(HASH_SEED_OBJ if k == .Object else HASH_SEED_ARR))
+	empty_hash := nonzero_hash(spell.mix64((HASH_SEED_OBJ if k == .Object else HASH_SEED_ARR) ~ d.opts.seed))
 	if is_empty_container(doc, at) {
 		hashes[at] = empty_hash
 		return empty_hash, true
@@ -162,7 +162,7 @@ hash_member_slow :: #force_no_inline proc(
 	if !ok {
 		return 1, false, d.scratch_gate.failed
 	}
-	kh = hash_member_key(kk, ks)
+	kh = hash_member_key(kk, ks, d.opts.seed)
 	if grouped && !f.c.once {
 		mv, found, merr := member_val(d, side, f.node, ks, true, kk)
 		if merr != nil || !found {
@@ -174,7 +174,7 @@ hash_member_slow :: #force_no_inline proc(
 				return 1, false, true
 			}
 			f.key_hash = kh
-			if _, aerr := append(stack, Hash_Frame{node = tape.NO_NODE, group = mv.group, acc = HASH_SEED_ARR}); aerr != nil {
+			if _, aerr := append(stack, Hash_Frame{node = tape.NO_NODE, group = mv.group, acc = HASH_SEED_ARR ~ d.opts.seed}); aerr != nil {
 				return 1, false, true
 			}
 			return kh, true, false
@@ -250,7 +250,7 @@ hash_node :: proc(d: ^Differ, side: int, root: tape.Node_Index, base_depth := 0)
 			if intrinsics.expect(plain_doc && (!grouped || f.c.once) && k_node != tape.NO_NODE, true) &&
 				intrinsics.expect(u8(doc.nodes[k_node].kind) - u8(tape.Kind.String) <= 1 && doc.nodes[k_node].spelling & tape.SPELLING_DECODE == 0, true) {
 				kt := doc.nodes[k_node]
-				kh = hash_bytes(string(doc.src[kt.lo:][:kt.n]))
+				kh = hash_bytes(string(doc.src[kt.lo:][:kt.n]), d.opts.seed)
 			} else {
 				pushed, abort: bool
 				kh, pushed, abort = hash_member_slow(d, side, f, k_node, grouped, base_depth, stack, &v_node)
@@ -285,7 +285,7 @@ hash_text_slow :: #force_no_inline proc(d: ^Differ, doc: ^tape.Document, t: tape
 	if !ok {
 		return 1
 	}
-	h := hash_bytes(s)
+	h := hash_bytes(s, d.opts.seed)
 	return spell.mix64(h ~ 0x9E3779B97F4A7C15) if t.kind == .Bytes else h
 }
 
@@ -295,27 +295,27 @@ hash_scalar :: #force_no_inline proc(d: ^Differ, doc: ^tape.Document, at: tape.N
 	t := doc.nodes[at]
 	#partial switch t.kind {
 	case .Null:
-		return spell.mix64(1)
+		return spell.mix64(1 ~ d.opts.seed)
 	case .False:
-		return spell.mix64(2)
+		return spell.mix64(2 ~ d.opts.seed)
 	case .True:
-		return spell.mix64(3)
+		return spell.mix64(3 ~ d.opts.seed)
 	case .Number:
 		return hash_number(d, doc, at)
 	case .String, .Plain:
 		if intrinsics.expect(t.spelling & tape.SPELLING_DECODE == 0 && .Held not_in doc.flags, true) {
-			return hash_bytes(string(doc.src[t.lo:][:t.n]))
+			return hash_bytes(string(doc.src[t.lo:][:t.n]), d.opts.seed)
 		}
 		return hash_text_slow(d, doc, t)
 	case .Bytes:
 		return hash_text_slow(d, doc, t)
 	}
-	return spell.mix64(1)
+	return spell.mix64(1 ~ d.opts.seed)
 }
 
 @(private = "file")
-hash_member_key :: #force_inline proc "contextless" (kind: Class, ks: string) -> u64 {
-	h := hash_bytes(ks)
+hash_member_key :: #force_inline proc "contextless" (kind: Class, ks: string, seed: u64 = 0) -> u64 {
+	h := hash_bytes(ks, seed)
 	if intrinsics.expect(kind == .String, true) {
 		return h
 	}

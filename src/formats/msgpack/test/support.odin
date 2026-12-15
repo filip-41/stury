@@ -68,8 +68,8 @@ synth_same_text :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o:
 }
 
 @(private = "file")
-synth_key_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
-	return tape.text_hash(src[t.lo:][:t.n])
+synth_key_hash :: proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32 {
+	return tape.text_hash(src[t.lo:][:t.n], seed)
 }
 
 @(private = "file")

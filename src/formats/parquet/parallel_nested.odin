@@ -255,7 +255,7 @@ merge_nested_rg_results :: proc(
 		allocator  = allocator,
 	}
 	doc_built = true
-	if derr := build.builder_dups(&doc, opts.dups, nil); derr != nil {
+	if derr := build.builder_dups(&doc, opts.dups, nil, opts.seed); derr != nil {
 		return {}, derr
 	}
 	mark_parquet_dates(&doc, has_dates, saw_date && !filtered, saw_date && filtered)

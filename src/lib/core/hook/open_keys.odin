@@ -50,6 +50,7 @@ Open_Keys :: struct {
 	inline:    int,
 	allocator: runtime.Allocator,
 	ctx:       ^runtime.Context,
+	seed:      u64,
 }
 
 #assert(size_of(Open_Keys) % size_of(u64) == 0 && align_of(Open_Keys) <= align_of(u64))
@@ -57,7 +58,7 @@ Open_Keys :: struct {
 #assert(u8(tape.Kind.Plain) - u8(tape.Kind.String) == 1)
 
 // Initializes `k` backed by caller-owned inline slice `room` (may be nil to allocate on first spill).
-open_keys_init :: #force_inline proc "contextless" (k: ^Open_Keys, room: []Open_Key, src: []u8, format: ^tape.Format, allocator: runtime.Allocator, ctx: ^runtime.Context = nil) {
+open_keys_init :: #force_inline proc "contextless" (k: ^Open_Keys, room: []Open_Key, src: []u8, format: ^tape.Format, allocator: runtime.Allocator, ctx: ^runtime.Context = nil, seed: u64 = 0) {
 	k^ = {
 		room      = raw_data(room),
 		held      = len(room),
@@ -67,6 +68,7 @@ open_keys_init :: #force_inline proc "contextless" (k: ^Open_Keys, room: []Open_
 		allocator = allocator,
 		ctx       = ctx,
 		repeat    = NO_REPEAT,
+		seed      = seed,
 	}
 }
 
@@ -323,7 +325,7 @@ open_keys_hashed :: #force_no_inline proc "contextless" (k: ^Open_Keys, keys: []
 			ek := e.key
 			en := int(ek.n)
 			ep := base[ek.lo:]
-			at := tape.text_hash(ep[:en]) & mask
+			at := tape.text_hash(ep[:en], k.seed) & mask
 			dup := false
 			for ; slots[at] != 0; at = (at + 1) & mask {
 				prev := keys[slots[at] - 1].key
@@ -340,15 +342,14 @@ open_keys_hashed :: #force_no_inline proc "contextless" (k: ^Open_Keys, keys: []
 		return
 	}
 	fmt := k.format
-	has_hash := fmt != nil && fmt.key_hash != nil
 	has_same := fmt != nil && fmt.same_text != nil
 	for &e, i in keys {
 		ek := e.key
 		h: u32
-		if plain_key_fail(&ek) == 0 || !has_hash {
-			h = tape.text_hash(src[ek.lo:][:ek.n])
+		if plain_key_fail(&ek) == 0 {
+			h = tape.text_hash(src[ek.lo:][:ek.n], k.seed)
 		} else {
-			h = fmt.key_hash(src, ek)
+			h = tape.token_key_hash(src, fmt, ek, k.seed)
 		}
 		at := h & mask
 		dup := false

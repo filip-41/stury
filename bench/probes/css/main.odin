@@ -66,11 +66,11 @@ mock_same :: proc "contextless" (src: []u8, a: tape.Token, other: []u8, b: tape.
 	return a.n == b.n && string(src[a.lo:][:a.n]) == string(other[b.lo:][:b.n])
 }
 
-mock_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
+mock_hash :: proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32 {
 	if tape.is_text_key(t) {
-		return tape.text_hash(transmute([]u8)string(tape.TEXT_KEY))
+		return tape.text_hash(transmute([]u8)string(tape.TEXT_KEY), seed)
 	}
-	return tape.text_hash(src[t.lo:][:t.n])
+	return tape.text_hash(src[t.lo:][:t.n], seed)
 }
 
 

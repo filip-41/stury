@@ -465,7 +465,7 @@ eval_pivot_table :: proc(
 		local := [1]query.Value{row}
 		run.ec.rows = local[:]
 
-		kh := u64(0x9e3779b97f4a7c15)
+		kh := u64(0x9e3779b97f4a7c15) ~ h.seed
 		filled_k := 0
 		for gi in 0 ..< n_gcols {
 			kv: query.Value

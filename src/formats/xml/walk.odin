@@ -187,6 +187,8 @@ Walk :: struct($H: typeid, $LAX: bool) {
 	xml_11:            bool,
 	// The XML declaration said `standalone="yes"`.
 	standalone:        bool,
+	// Keyed hash seed from `tape.Options.seed` for attribute-name and DTD lookup tables.
+	seed:              u64,
 }
 
 
@@ -230,6 +232,7 @@ walk_init :: proc "contextless" (w: ^Walk($H, $LAX), opts: tape.Options, limit, 
 		unread     = .Unread_Entity in opts.tolerate,
 		infer      = x.infer,
 		transcoded = x.transcoded,
+		seed       = opts.seed,
 	}
 }
 

@@ -82,6 +82,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: ./.github/actions/setup-odin
+        with:
+          need-llvm-tools: ${{ runner.os == 'Linux' && !matrix.musl && 'true' || 'false' }}
       - name: Install musl toolchain
         if: matrix.musl
         run: |
@@ -97,23 +99,15 @@ jobs:
           maj="${ver%%.*}"
           mkdir -p build/capi
           if [ "$RUNNER_OS" = Windows ]; then
-            odin build src/cli -collection:stury=src -o:speed -strict-style -warnings-as-errors -resource:src/cli/stury.rc -extra-linker-flags:/STACK:8388608 -define:STURY_VERSION="$ver" -out:build/stury.exe
-            odin build src/capi -build-mode:shared -collection:stury=src -o:speed -strict-style -warnings-as-errors -define:STURY_VERSION="$ver" -out:build/capi/stury.dll
+            odin build src/cli -collection:stury=src -o:speed -source-code-locations:none -strict-style -warnings-as-errors -resource:src/cli/stury.rc -extra-linker-flags:"/STACK:8388608 /OPT:REF,ICF" -define:STURY_VERSION="$ver" -out:build/stury.exe
+            odin build src/capi -build-mode:shared -collection:stury=src -o:speed -source-code-locations:none -strict-style -warnings-as-errors -define:STURY_VERSION="$ver" -extra-linker-flags:"/OPT:REF,ICF /DEF:src/capi/stury.def" -out:build/capi/stury.dll
           elif [ "$IS_MUSL" = "true" ]; then
             mkdir -p build/musl-obj
-            odin build src/cli -build-mode:obj -collection:stury=src -o:speed $TARGET_FLAGS -strict-style -warnings-as-errors -define:STURY_VERSION="$ver" -out:build/musl-obj/stury.o
+            odin build src/cli -build-mode:obj -collection:stury=src -o:speed $TARGET_FLAGS -source-code-locations:none -strict-style -warnings-as-errors -define:STURY_VERSION="$ver" -out:build/musl-obj/stury.o
             musl-gcc -static -Wl,--as-needed -Wl,--gc-sections -s build/musl-obj/*.o -o build/stury -lm -lpthread
-            odin build src/capi -build-mode:static -no-entry-point -collection:stury=src -o:speed $TARGET_FLAGS -strict-style -warnings-as-errors -define:STURY_VERSION="$ver" -out:build/capi/libstury.a
+            make build-capi-static STURY_VERSION="$ver" TARGET_FLAGS="$TARGET_FLAGS"
           else
-            make build-cli STURY_VERSION="$ver" TARGET_FLAGS="$TARGET_FLAGS"
-            if [ "$RUNNER_OS" = macOS ]; then
-              odin build src/capi -build-mode:shared -no-entry-point -collection:stury=src -o:speed $TARGET_FLAGS -strict-style -warnings-as-errors -define:STURY_VERSION="$ver" -extra-linker-flags:"-Wl,-exported_symbol,_stury_* -Wl,-install_name,@rpath/libstury.${maj}.dylib" -out:"build/capi/libstury.${maj}.dylib"
-              ln -sf "libstury.${maj}.dylib" build/capi/libstury.dylib
-            else
-              printf '{\n  global:\n    stury_*;\n  local:\n    *;\n};\n' > build/capi/libstury.map
-              odin build src/capi -build-mode:shared -no-entry-point -collection:stury=src -o:speed $TARGET_FLAGS -strict-style -warnings-as-errors -define:STURY_VERSION="$ver" -extra-linker-flags:"-Wl,--version-script=build/capi/libstury.map -Wl,-soname,libstury.so.${maj}" -out:"build/capi/libstury.so.${maj}"
-              ln -sf "libstury.so.${maj}" build/capi/libstury.so
-            fi
+            make build-cli build-capi-shared STURY_VERSION="$ver" TARGET_FLAGS="$TARGET_FLAGS"
           fi
       - name: Sign and notarize macOS binaries
         if: runner.os == 'macOS'

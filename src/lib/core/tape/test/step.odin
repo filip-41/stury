@@ -1,6 +1,7 @@
 package tape_test
 
 import "base:runtime"
+import "core:fmt"
 import "core:mem"
 import "core:testing"
 import "stury:lib/core/tape"
@@ -617,4 +618,135 @@ format_options_refused_and_format_reads_guards :: proc(t: ^testing.T) {
 	testing.expect_value(t, reads.validate(&good_b, nil, {}, context.allocator), nil)
 	_, oom_rerr := reads.records(&good_b, nil, .Lines, {}, nil, runtime.nil_allocator())
 	testing.expect_value(t, oom_rerr, runtime.Allocator_Error.Out_Of_Memory)
+}
+
+@(test)
+keyed_text_hash_doc_index_and_tabular_seed :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// `random_seed` produces non-zero, distinct seeds on successive calls.
+	r1 := tape.random_seed()
+	r2 := tape.random_seed()
+	testing.expect(t, r1 != 0 && r2 != 0 && r1 != r2)
+
+	// Seeded text hash variants (`text_hash_short`, `text_hash`, `text_hash64`, `text_hasher`) stay mutually consistent
+	// across lengths and diverge across different seeds.
+	ALT_SEED :: u64(0x9E3779B97F4A7C15)
+	samples := []string{
+		"",
+		"a",
+		"alpha_key",
+		"medium_key_19_bytes",
+		"long_key_for_text_hash_spanning_more_than_thirty_two_bytes_0123456789",
+	}
+	for s in samples {
+		b := transmute([]u8)s
+		h0 := tape.text_hash(b, 0)
+		h1 := tape.text_hash(b, ALT_SEED)
+		hr := tape.text_hash(b, r1)
+		if len(b) > 0 {
+			testing.expect(t, h0 != h1 && h0 != hr)
+		}
+		tr := tape.text_hasher(ALT_SEED)
+		for ch in b {
+			tape.text_hash_byte(&tr, ch)
+		}
+		testing.expect_value(t, tape.text_hasher_end(&tr), h1)
+		testing.expect(t, tape.text_hash64(b, 0) != tape.text_hash64(b, ALT_SEED) || len(b) == 0)
+	}
+
+	// Adversarial HashDoS: 32 distinct keys colliding to bucket 0 mod 64 under seed=0 disperse under non-zero/random seeds.
+	BUCKET_MASK :: u32(63)
+	colliders: [32][16]u8
+	collider_lens: [32]int
+	found := 0
+	for n := 0; found < len(colliders) && n < 100_000; n += 1 {
+		formatted := fmt.bprintf(colliders[found][:], "k_%d", n)
+		if (tape.text_hash(transmute([]u8)formatted, 0) & BUCKET_MASK) == 0 {
+			collider_lens[found] = len(formatted)
+			found += 1
+		}
+	}
+	testing.expect_value(t, found, len(colliders))
+	seen_alt: u64
+	seen_rand: u64
+	for i in 0 ..< found {
+		key := colliders[i][:collider_lens[i]]
+		testing.expect_value(t, tape.text_hash(key, 0) & BUCKET_MASK, u32(0))
+		seen_alt |= u64(1) << (tape.text_hash(key, ALT_SEED) & BUCKET_MASK)
+		seen_rand |= u64(1) << (tape.text_hash(key, r1) & BUCKET_MASK)
+	}
+	pop_alt := 0
+	pop_rand := 0
+	for bit in u32(0) ..< 64 {
+		if (seen_alt >> bit) & 1 != 0 {
+			pop_alt += 1
+		}
+		if (seen_rand >> bit) & 1 != 0 {
+			pop_rand += 1
+		}
+	}
+	testing.expectf(t, pop_alt >= 16 && pop_rand >= 16, "expected bucket dispersal >= 16, got alt=%d rand=%d", pop_alt, pop_rand)
+
+	// `Doc_Index` with non-zero seed indexes both plain and escaped (`SPELLING_DECODE`) keys over `> SMALL_OBJECT` members.
+	doc_sb: [256]u8
+	pos := 0
+	nodes_arr: [1 + 2 * 10]tape.Node
+	nodes_arr[0] = container(0, len(nodes_arr), 10, .Object)
+	ni := 1
+	// Key 0 is a decoded key: `"x"` under `TWICE` decodes to `"xx"`.
+	doc_sb[pos] = 'x'
+	nodes_arr[ni] = tape.Node{lo = u64(pos), n = 1, kind = .String, role = .Key, spelling = tape.SPELLING_DECODE}
+	pos += 1
+	nodes_arr[ni + 1] = scalar(pos, 1, .Number)
+	doc_sb[pos] = '0'
+	pos += 1
+	ni += 2
+	for k in 1 ..< 10 {
+		ks := fmt.bprintf(doc_sb[pos:], "field_%02d", k)
+		nodes_arr[ni] = scalar(pos, len(ks), .String, .Key)
+		pos += len(ks)
+		vs := fmt.bprintf(doc_sb[pos:], "%d", k)
+		nodes_arr[ni + 1] = scalar(pos, len(vs), .Number)
+		pos += len(vs)
+		ni += 2
+	}
+	doc := tape.Document{src = doc_sb[:pos], nodes = nodes_arr[:], format = &TWICE}
+	for s in ([]u64{ALT_SEED, r1}) {
+		idx := tape.Doc_Index{allocator = context.allocator, seed = s}
+		defer tape.destroy_index(&idx)
+		rd := tape.Reader{doc = &doc, index = &idx}
+		v_dec, p_dec := tape.member(rd, 0, "xx")
+		testing.expect(t, p_dec == .Found && v_dec == 2)
+		v_plain, p_plain := tape.member(rd, 0, "field_07")
+		testing.expect(t, p_plain == .Found && v_plain == 16)
+		_, p_miss := tape.member(rd, 0, "missing")
+		testing.expect_value(t, p_miss, tape.Presence.Missing)
+	}
+
+	// `make_tabular_ext` preserves `ext.seed` and resolves `>= SMALL_OBJECT` row members via `tape.member`.
+	tab_keys: [10]tape.Node
+	tab_pos := 0
+	tab_buf: [256]u8
+	for k in 0 ..< 10 {
+		ks := fmt.bprintf(tab_buf[tab_pos:], "col_%02d", k)
+		tab_keys[k] = scalar(tab_pos, len(ks), .String, .Key)
+		tab_pos += len(ks)
+	}
+	tab_ext, tab_err := tape.make_tabular_ext(tab_buf[:tab_pos], tab_keys[:], .Last, 1, context.allocator, seed = r1)
+	testing.expect_value(t, tab_err, nil)
+	defer free(tab_ext, context.allocator)
+	// Layout: 0 = table Array (n = 1 + 11), 1 = row Object (n = 11), 2..11 = 10 cells.
+	tab_nodes: [12]tape.Node
+	tab_nodes[0] = container(0, 12, 1, .Array)
+	tab_nodes[1] = container(0, 11, 10, .Object)
+	for k in 0 ..< 10 {
+		tab_nodes[2 + k] = scalar(0, 1, .Number)
+	}
+	tab_doc := tape.Document{src = tab_buf[:tab_pos], nodes = tab_nodes[:], format = &TWICE, ext = tab_ext}
+	trd := tape.Reader{doc = &tab_doc}
+	col_node, col_p := tape.member(trd, 1, "col_08")
+	testing.expect(t, col_p == .Found && col_node == 10)
+	_, miss_p := tape.member(trd, 1, "col_99")
+	testing.expect_value(t, miss_p, tape.Presence.Missing)
 }

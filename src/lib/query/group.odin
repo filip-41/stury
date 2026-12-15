@@ -317,7 +317,7 @@ bucket_strings :: proc(h: ^Heap, keys: []Value, max_groups: int, chain: bool) ->
 		if !is_str {
 			return nil, nil, false, .Ok
 		}
-		hv := hash_text(s)
+		hv := hash_text(s, h.seed)
 		at := int(hv & mask)
 		found := -1
 		for slot := table[at]; slot != 0; slot = table[at] {

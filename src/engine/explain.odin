@@ -387,7 +387,7 @@ destroy_plan_pin :: proc(pin: ^Plan_Pin, allocator := context.allocator) {
 	pin^ = {}
 }
 
-// Runtime execution actuals collected ONLY when `--explain-analyze` is active.
+// Runtime execution actuals collected ONLY when `--explain-analyze` (or REPL `:analyze`) is active.
 Exec_Stats :: struct {
 	source:          string,
 	bytes_in:        u64,
@@ -397,6 +397,11 @@ Exec_Stats :: struct {
 	records_matched: u64,
 	rows_pruned:     u64,
 	elapsed_ms:      f64,
+	read_ms:         f64,
+	plan_ms:         f64,
+	parse_ms:        f64,
+	eval_ms:         f64,
+	write_ms:        f64,
 	fallback_reason: string,
 }
 
@@ -407,7 +412,7 @@ explain_analyze_to :: proc(b: ^strings.Builder, stats: ^Exec_Stats) {
 	src_label := stats.source if stats.source != "" else "<input>"
 	fmt.sbprintf(
 		b,
-		"analyze (%s): bytes_in=%d bytes_scanned=%d nodes_built=%d records_scanned=%d records_matched=%d rows_pruned=%d elapsed_ms=%.3f",
+		"analyze (%s): bytes_in=%d bytes_scanned=%d nodes_built=%d records_scanned=%d records_matched=%d rows_pruned=%d elapsed_ms=%.3f read_ms=%.3f plan_ms=%.3f parse_ms=%.3f eval_ms=%.3f write_ms=%.3f",
 		src_label,
 		stats.bytes_in,
 		stats.bytes_scanned,
@@ -416,6 +421,11 @@ explain_analyze_to :: proc(b: ^strings.Builder, stats: ^Exec_Stats) {
 		stats.records_matched,
 		stats.rows_pruned,
 		stats.elapsed_ms,
+		stats.read_ms,
+		stats.plan_ms,
+		stats.parse_ms,
+		stats.eval_ms,
+		stats.write_ms,
 	)
 	if stats.fallback_reason != "" {
 		fmt.sbprintf(b, " fallback=%s", stats.fallback_reason)
@@ -440,10 +450,10 @@ explain_pin_json :: proc(decision: ^Decision, allocator := context.allocator, st
 	if stats != nil {
 		append(&buf, `,"analyze":{"source":`)
 		_ = append_json_string(&buf, stats.source if stats.source != "" else "<input>")
-		num_buf: [192]u8
+		num_buf: [512]u8
 		append(&buf, fmt.bprintf(
 			num_buf[:],
-			`,"bytes_in":%d,"bytes_scanned":%d,"nodes_built":%d,"records_scanned":%d,"records_matched":%d,"rows_pruned":%d,"elapsed_ms":%.3f,"fallback_reason":`,
+			`,"bytes_in":%d,"bytes_scanned":%d,"nodes_built":%d,"records_scanned":%d,"records_matched":%d,"rows_pruned":%d,"elapsed_ms":%.3f`,
 			stats.bytes_in,
 			stats.bytes_scanned,
 			stats.nodes_built,
@@ -452,6 +462,17 @@ explain_pin_json :: proc(decision: ^Decision, allocator := context.allocator, st
 			stats.rows_pruned,
 			stats.elapsed_ms,
 		))
+		append(&buf, `,"stages_ms":{"read":`)
+		append(&buf, fmt.bprintf(
+			num_buf[:],
+			`%.3f,"plan":%.3f,"parse":%.3f,"eval":%.3f,"write":%.3f`,
+			stats.read_ms,
+			stats.plan_ms,
+			stats.parse_ms,
+			stats.eval_ms,
+			stats.write_ms,
+		))
+		append(&buf, `},"fallback_reason":`)
 		if stats.fallback_reason != "" {
 			_ = append_json_string(&buf, stats.fallback_reason)
 		} else {

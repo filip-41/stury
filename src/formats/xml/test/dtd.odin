@@ -553,3 +553,48 @@ unread_entity_tolerance_keeps_undeclared_entities_literal :: proc(t: ^testing.T)
 		}
 	}
 }
+
+@(test)
+dtd_and_wide_attrs_seeded :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Build XML with internal DTD (`<!ENTITY>` + `<!ATTLIST>`) and >16 attributes (wide attribute hash table).
+	sb: strings.Builder
+	strings.builder_init(&sb)
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, `<!DOCTYPE root [<!ENTITY greet "hi"><!ATTLIST item def CDATA "defaulted">]><root><item`)
+	for i in 0 ..< 20 {
+		fmt.sbprintf(&sb, ` a%02d="v%02d"`, i, i)
+	}
+	strings.write_string(&sb, `>&greet;</item></root>`)
+	ok_xml := transmute([]u8)strings.to_string(sb)
+
+	for seed in ([]u64{0xFACE_B00C_4242_1337, tape.random_seed()}) {
+		opts := tape.Options{seed = seed}
+		testing.expect_value(t, xml.validate(ok_xml, .Xml, opts), nil)
+		doc, err := xml.build(ok_xml, .Xml, opts)
+		testing.expect_value(t, err, nil)
+		defer xml.destroy(&doc)
+
+		txt, _ := testkit.text_at(&doc, "root", "item")
+		testing.expect_value(t, txt, "hi")
+		item_node, iok := testkit.member_at(&doc, {"root", "item"})
+		testing.expect(t, iok)
+		v_def, has_def := testkit.attribute_value(&doc, item_node, "def")
+		testing.expect(t, has_def && v_def == "defaulted")
+		v_18, has_18 := testkit.attribute_value(&doc, item_node, "a18")
+		testing.expect(t, has_18 && v_18 == "v18")
+
+		// Wide duplicate attribute (hashed table in `states.odin`) is still refused under seeded hashing.
+		sb_dup: strings.Builder
+		strings.builder_init(&sb_dup)
+		defer strings.builder_destroy(&sb_dup)
+		strings.write_string(&sb_dup, `<root><item`)
+		for i in 0 ..< 20 {
+			fmt.sbprintf(&sb_dup, ` a%02d="v%02d"`, i, i)
+		}
+		strings.write_string(&sb_dup, ` a12="dup"/></root>`)
+		got_dup := refusal(strings.to_string(sb_dup), opts)
+		testing.expectf(t, strings.has_prefix(got_dup, "duplicate_attribute@"), "got %q", got_dup)
+	}
+}

@@ -114,7 +114,7 @@ length :: proc(r: Reader, at: Node_Index, allocator: runtime.Allocator) -> (n: i
 	defer if len(slots) > len(room) {
 		delete(slots, allocator)
 	}
-	keys, _ := distinct_keys(doc, at, nil, slots, false)
+	keys, _ := distinct_keys(doc, at, nil, slots, false, r.index.seed if r.index != nil else 0)
 	return keys, .Found, nil
 }
 
@@ -222,7 +222,7 @@ children_slow :: #force_no_inline proc(r: Reader, at: Node_Index, allocator: run
 	}
 	room: []Distinct_Member
 	werr: runtime.Allocator_Error
-	c.members, room, werr = wide_members(doc, at, count, allocator)
+	c.members, room, werr = wide_members(doc, at, count, allocator, r.index.seed if r.index != nil else 0)
 	if werr != nil {
 		return {}, .Missing, werr
 	}

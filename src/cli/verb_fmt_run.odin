@@ -17,6 +17,14 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 	lalloc := locked_allocator_of(&par_guard, alloc)
 	defer if !fast_exit { locked_allocator_destroy(&par_guard) }
 
+	ip_batch: In_Place_Batch
+	ip_ptr: ^In_Place_Batch = nil
+	if o.in_place {
+		in_place_batch_init(&ip_batch, alloc)
+		ip_ptr = &ip_batch
+	}
+	defer if o.in_place { in_place_batch_destroy(&ip_batch) }
+
 	sc_cache: Schema_Cache
 	schema_cache_init(&sc_cache, lalloc)
 	defer if !fast_exit { schema_cache_destroy(&sc_cache) }
@@ -83,7 +91,7 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 	if can_par_files {
 		pcode, popen, pworst, pchanged, handled, fatal_ret := fmt_files_parallel(
 			o, &sc_cache, paths, stdin_override, target_osink, stderr_w, runner, alloc, lalloc,
-			ci_ptr, vci.base_dir, has_rules, fast_exit,
+			ci_ptr, vci.base_dir, has_rules, fast_exit, ip_ptr,
 		)
 		if fatal_ret { return pcode }
 		if handled {
@@ -107,7 +115,7 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 		sc, sc_ok := fmt_resolve_file_schema(file_o, &sc_cache, p, cli_schema, nil, stdin_override, stderr_w, alloc)
 		if !sc_ok { return EXIT_USAGE }
 		file_changed := false
-		code, oerr, io_fatal := fmt_one_file(file_o, sc, p, stdin_override, target_osink, stderr_w, runner, to_one_doc, &docs_written, alloc, fast_exit && pidx == len(paths) - 1, &file_changed, ci_ptr, vci.budget.alloc, validate_schema = cli_schema, qw = &qw, bad_cnt = &total_bad)
+		code, oerr, io_fatal := fmt_one_file(file_o, sc, p, stdin_override, target_osink, stderr_w, runner, to_one_doc, &docs_written, alloc, fast_exit && pidx == len(paths) - 1, &file_changed, ci_ptr, vci.budget.alloc, validate_schema = cli_schema, qw = &qw, bad_cnt = &total_bad, ip_batch = ip_ptr)
 		if io_fatal { return report_stdout_error(stderr_w, target_osink.io_err) }
 		if file_changed { changed_count += 1 }
 		if oerr { has_open_err = true; continue }
@@ -119,6 +127,9 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 		if code == EXIT_USAGE { return EXIT_USAGE }
 		if to_one_doc && code != EXIT_OK { break }
 	}
+	}
+	if o.in_place {
+		in_place_batch_finish(&ip_batch, !has_open_err && worst == EXIT_OK && !qw.write_failed, &worst, &changed_count, stderr_w, alloc)
 	}
 	if total_bad > 0 && stderr_w.procedure != nil {
 		fmt.wprintf(stderr_w, "stury: %d bad record%s skipped\n", total_bad, "" if total_bad == 1 else "s")
@@ -156,22 +167,8 @@ fmt_has_duplicate_targets :: proc(o: ^Options, paths: []string, alloc: runtime.A
 	}
 	for raw_p in paths {
 		p, _, _ := resolve_file_sheet_fragment(o, raw_p)
-		raw, ok := canonical_path_of(p, alloc)
-		if !ok {
-			cerr: runtime.Allocator_Error
-			raw, cerr = ci_resolve_abs_clean(p, alloc)
-			if cerr != nil { return true }
-		}
-		clean, clerr := ci_clean_slashes(raw, alloc)
-		delete(raw, alloc)
-		if clerr != nil { return true }
-		key := clean
-		when ODIN_OS == .Windows {
-			lower, lerr := strings.to_lower(clean, alloc)
-			delete(clean, alloc)
-			if lerr != nil { return true }
-			key = lower
-		}
+		key, ok := in_place_canon_key(p, alloc)
+		if !ok { return true }
 		if key in seen {
 			delete(key, alloc)
 			return true
@@ -220,6 +217,7 @@ Fmt_File_Slot :: struct {
 	changed:     bool,
 	local_docs:  int,
 	is_yaml_out: bool,
+	stage:       In_Place_Stage,
 }
 
 @(private = "file")
@@ -233,6 +231,7 @@ Fmt_Wave_Ctx :: struct {
 	shared_stdout:    bool,
 	par_docs_written: int,
 	changed_count:    int,
+	ip_batch:         ^In_Place_Batch,
 }
 
 @(private = "file")
@@ -249,6 +248,7 @@ fmt_files_parallel :: proc(
 	report_base_dir: string,
 	has_rules: bool,
 	fast_exit: bool,
+	ip_batch: ^In_Place_Batch,
 ) -> (fatal_code: int, has_open_err: bool, worst, changed_count: int, handled, fatal_ret: bool) {
 	if par_file_wave_cap(len(paths), runner) < 2 { return EXIT_OK, false, EXIT_OK, 0, false, false }
 
@@ -264,15 +264,19 @@ fmt_files_parallel :: proc(
 	w := Par_Wave_State{
 		osink = osink, stderr_w = stderr_w, alloc = alloc, lalloc = lalloc,
 		ci_ptr = ci_ptr, ci_suite = "stury fmt --check", report_base_dir = report_base_dir,
-		skip_cleanup = fast_exit, stop_on_usage = true,
+		skip_cleanup = false if o.in_place else fast_exit, stop_on_usage = true,
 	}
 	wctx := Fmt_Wave_Ctx{
 		o = o, sc_cache = sc_cache, stdin_override = stdin_override, base_sc = base_sc,
 		has_rules = has_rules, cli_schema = cli_schema, shared_stdout = !o.check && !o.in_place && !o.diff_preview,
+		ip_batch = ip_batch,
 	}
 	ops := Par_File_Wave_Ops(Fmt_File_Slot, Fmt_Wave_Ctx){
+		destroy_slot = proc(_: ^Fmt_Wave_Ctx, s: ^Fmt_File_Slot) {
+			in_place_stage_abort(&s.stage)
+		},
 		prepare_slot = proc(w: ^Par_Wave_State, c: ^Fmt_Wave_Ctx, s: ^Fmt_File_Slot, raw_path: string, _: int, usage_w: io.Writer) -> bool {
-			s.io_fatal, s.io_err, s.changed = false, .None, false
+			s.io_fatal, s.io_err, s.changed, s.stage = false, .None, false, {}
 			s.path, s.fpc = file_policy_ctx_resolve(c.o, raw_path, w.alloc)
 			if c.has_rules && schema_table_without_schema(&s.fpc.opts, s.path, usage_w) { return false }
 			sc_ok: bool
@@ -293,6 +297,7 @@ fmt_files_parallel :: proc(
 				skip_release = false, changed = &s.changed, ci_rep = slot_ci,
 				diff_alloc = w.lalloc, validate_schema = c.cli_schema,
 				out_is_yaml = &s.is_yaml_out,
+				ip_stage = &s.stage if c.o.in_place else nil,
 			)
 			if !out_stream_flush(&slot_osink) { s.io_fatal = true }
 			s.io_err = slot_osink.io_err
@@ -308,6 +313,12 @@ fmt_files_parallel :: proc(
 		},
 		on_drain = proc(w: ^Par_Wave_State, c: ^Fmt_Wave_Ctx, s: ^Fmt_File_Slot) -> bool {
 			c.par_docs_written += s.local_docs
+			if c.ip_batch != nil {
+				if !in_place_batch_adopt(c.ip_batch, &s.stage) {
+					w.fatal_code = EXIT_RUNTIME
+					return false
+				}
+			}
 			if s.io_fatal {
 				w.fatal_code = report_stdout_error(w.stderr_w, s.io_err if s.io_err != .None else w.osink.io_err)
 				return false

@@ -8,6 +8,19 @@ import "stury:lib/core/tape"
 
 @(require_results)
 hash :: proc(h: ^Heap, v: Value) -> (res: u64, status: Status) #no_bounds_check {
+	return hash_seeded(h, v, h.seed)
+}
+
+@(private, require_results)
+hash_seeded :: #force_inline proc(h: ^Heap, v: Value, seed: u64) -> (res: u64, status: Status) #no_bounds_check {
+	if t := type_of(v); t != .Array && t != .Object {
+		return hash_scalar(v, seed), .Ok
+	}
+	return hash_container(h, v, seed)
+}
+
+@(private = "file", require_results)
+hash_container :: #force_no_inline proc(h: ^Heap, v: Value, seed: u64) -> (res: u64, status: Status) #no_bounds_check {
 	Hash_Frame :: struct {
 		v:          Value,
 		c:          Cursor,
@@ -16,9 +29,6 @@ hash :: proc(h: ^Heap, v: Value) -> (res: u64, status: Status) #no_bounds_check 
 		i:          int,
 		is_obj:     bool,
 		has_cursor: bool,
-	}
-	if t := type_of(v); t != .Array && t != .Object {
-		return hash_scalar(v), .Ok
 	}
 	drop_hf :: proc(h: ^Heap, f: ^Hash_Frame) {
 		if f.has_cursor {
@@ -36,9 +46,9 @@ hash :: proc(h: ^Heap, v: Value) -> (res: u64, status: Status) #no_bounds_check 
 		}
 		delete(st.dyn)
 	}
-	open :: proc(h: ^Heap, st: ^Small_Stack(Hash_Frame, 8), v: Value) -> Status {
+	open :: proc(h: ^Heap, st: ^Small_Stack(Hash_Frame, 8), v: Value, seed: u64) -> Status {
 		is_obj := type_of(v) == .Object
-		hf := Hash_Frame{v = v, acc = u64(0x5A5A) if is_obj else u64(0xA5A5), is_obj = is_obj}
+		hf := Hash_Frame{v = v, acc = (u64(0x5A5A) if is_obj else u64(0xA5A5)) ~ seed, is_obj = is_obj}
 		if v.kind != .Array && v.kind != .Object {
 			c, s := cursor_open(h, v)
 			if s != .Ok {
@@ -64,7 +74,7 @@ hash :: proc(h: ^Heap, v: Value) -> (res: u64, status: Status) #no_bounds_check 
 			fold_hash(&parent.acc, done, parent.is_obj)
 		}
 	}
-	open(h, &st, retain(v)) or_return
+	open(h, &st, retain(v), seed) or_return
 	limit := depth_limit(h)
 	result: u64
 	for small_stack_len(&st) > 0 {
@@ -80,11 +90,11 @@ hash :: proc(h: ^Heap, v: Value) -> (res: u64, status: Status) #no_bounds_check 
 					if small_stack_len(&st) > limit {
 						return 0, fail(h, .Depth, .Equal)
 					}
-					open(h, &st, retain(x)) or_return
+					open(h, &st, retain(x), seed) or_return
 					pushed = true
 					break
 				}
-				fold_hash(&f.acc, hash_scalar(x), false)
+				fold_hash(&f.acc, hash_scalar(x, seed), false)
 			}
 			if !pushed {
 				finish(h, &st, f, &result)
@@ -98,17 +108,17 @@ hash :: proc(h: ^Heap, v: Value) -> (res: u64, status: Status) #no_bounds_check 
 				e := entries[f.i]
 				f.i += 1
 				f.count += 1
-				kh := hash_text(text_of(e.key))
+				kh := hash_text(text_of(e.key), seed)
 				if t := type_of(e.value); t == .Array || t == .Object {
 					fold_hash(&f.acc, kh, true)
 					if small_stack_len(&st) > limit {
 						return 0, fail(h, .Depth, .Equal)
 					}
-					open(h, &st, retain(e.value)) or_return
+					open(h, &st, retain(e.value), seed) or_return
 					pushed = true
 					break
 				}
-				fold_hash(&f.acc, spell.mix64(hash_scalar(e.value) ~ kh), true)
+				fold_hash(&f.acc, spell.mix64(hash_scalar(e.value, seed) ~ kh), true)
 			}
 			if !pushed {
 				finish(h, &st, f, &result)
@@ -131,10 +141,10 @@ hash :: proc(h: ^Heap, v: Value) -> (res: u64, status: Status) #no_bounds_check 
 					f.count += 1
 					kh: u64
 					if kt.role == .Key && u8(kt.kind) - u8(tape.Kind.String) <= 1 && kt.n > 0 && kt.spelling & tape.SPELLING_DECODE == 0 {
-						kh = hash_text(string(d.doc.src[kt.lo:][:kt.n]))
+						kh = hash_text(string(d.doc.src[kt.lo:][:kt.n]), seed)
 					} else {
 						kv := key_value(h, d, at) or_return
-						kh = hash_text(text_of(kv))
+						kh = hash_text(text_of(kv), seed)
 						release(h, kv)
 					}
 					if vt.kind == .Array || vt.kind == .Object {
@@ -143,31 +153,31 @@ hash :: proc(h: ^Heap, v: Value) -> (res: u64, status: Status) #no_bounds_check 
 							return 0, fail(h, .Depth, .Equal)
 						}
 						d.rc += 1
-						open(h, &st, {p = d, n = u32(val_at), kind = .Node, held = true}) or_return
+						open(h, &st, {p = d, n = u32(val_at), kind = .Node, held = true}, seed) or_return
 						pushed = true
 						break
 					}
 					hx: u64
 					#partial switch vt.kind {
 					case .Null:
-						hx = spell.mix64(u64(Type.Null) + 1)
+						hx = spell.mix64((u64(Type.Null) + 1) ~ seed)
 					case .False:
-						hx = spell.mix64(u64(Type.False) + 1)
+						hx = spell.mix64((u64(Type.False) + 1) ~ seed)
 					case .True:
-						hx = spell.mix64(u64(Type.True) + 1)
+						hx = spell.mix64((u64(Type.True) + 1) ~ seed)
 					case .Number:
-						hx = hash_number({p = d, n = u32(val_at), kind = .Node})
+						hx = hash_number({p = d, n = u32(val_at), kind = .Node}, seed)
 					case .String, .Plain:
 						if vt.spelling & tape.SPELLING_DECODE == 0 {
-							hx = hash_text(string(d.doc.src[vt.lo:][:vt.n]))
+							hx = hash_text(string(d.doc.src[vt.lo:][:vt.n]), seed)
 						} else {
 							xv := node_value(h, d, val_at) or_return
-							hx = hash_scalar(xv)
+							hx = hash_scalar(xv, seed)
 							release(h, xv)
 						}
 					case:
 						xv := node_value(h, d, val_at) or_return
-						hx = hash_scalar(xv)
+						hx = hash_scalar(xv, seed)
 						release(h, xv)
 					}
 					fold_hash(&f.acc, spell.mix64(hx ~ kh), true)
@@ -186,19 +196,19 @@ hash :: proc(h: ^Heap, v: Value) -> (res: u64, status: Status) #no_bounds_check 
 		f.count += 1
 		if t := type_of(x); t == .Array || t == .Object {
 			if k.kind != .Absent {
-				fold_hash(&f.acc, hash_text(text_of(k)), true)
+				fold_hash(&f.acc, hash_text(text_of(k), seed), true)
 			}
 			release(h, k)
 			if small_stack_len(&st) > limit {
 				release(h, x)
 				return 0, fail(h, .Depth, .Equal)
 			}
-			open(h, &st, x) or_return
+			open(h, &st, x, seed) or_return
 			continue
 		}
-		hx := hash_scalar(x)
+		hx := hash_scalar(x, seed)
 		if k.kind != .Absent {
-			hx = spell.mix64(hx ~ hash_text(text_of(k)))
+			hx = spell.mix64(hx ~ hash_text(text_of(k), seed))
 		}
 		fold_hash(&f.acc, hx, k.kind != .Absent)
 		release(h, k)
@@ -217,14 +227,14 @@ fold_hash :: #force_inline proc "contextless" (acc: ^u64, x: u64, unordered: boo
 }
 
 @(private)
-hash_scalar :: proc(v: Value) -> u64 {
+hash_scalar :: proc(v: Value, seed: u64 = 0) -> u64 {
 	t := type_of(v)
 	#partial switch t {
-	case .Number: return hash_number(v)
-	case .String: return hash_text(text_of(v))
-	case .Bytes:  return hash_bytes(bytes_of(v))
+	case .Number: return hash_number(v, seed)
+	case .String: return hash_text(text_of(v), seed)
+	case .Bytes:  return hash_bytes(bytes_of(v), seed)
 	}
-	return spell.mix64(u64(t) + 1)
+	return spell.mix64((u64(t) + 1) ~ seed)
 }
 
 @(private = "file")

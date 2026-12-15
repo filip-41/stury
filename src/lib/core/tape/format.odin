@@ -91,6 +91,8 @@ Options :: struct {
 	// Allocator for short-lived scratch freed before returning (e.g. TOML table trees). When unset, defaults to the
 	// runtime heap (or the result allocator on freestanding builds) so arena callers retain only the output.
 	scratch:    runtime.Allocator,
+	// Optional keyed hash seed (`0` = deterministic default; non-zero mixes per-run entropy against HashDoS).
+	seed:       u64,
 }
 
 // Options specific to one format family, shared by read (`Options.format`) and write (`write.Options.format`).
@@ -275,8 +277,8 @@ Format :: struct {
 	number:    proc "contextless" (src: []u8, t: Node) -> spell.Number,
 	// Allocation-free decoded-text equality between two keys (ignoring token kind).
 	same_text: proc "contextless" (src: []u8, t: Token, other: []u8, o: Token) -> bool,
-	// Allocation-free `text_hash` over a key's decoded text; must agree with `same_text` and raw `text_hash`.
-	key_hash:  proc "contextless" (src: []u8, t: Token) -> u32,
+	// Allocation-free `text_hash` over a key's decoded text under `seed`; must agree with `same_text` and `text_hash`.
+	key_hash:  proc "contextless" (src: []u8, t: Token, seed: u64 = 0) -> u32,
 	// Optional: upper bound in bytes required to decode scalar `t` (may exceed `t.n`, e.g. CBOR int keys or U+FFFD).
 	room:      proc "contextless" (src: []u8, t: Node, ext: ^Format_Ext) -> int,
 	// Optional: leading and trailing delimiter byte counts around a scalar token's payload (e.g. quotes).
@@ -403,7 +405,7 @@ Runner :: struct {
 
 when size_of(rawptr) == 8 {
 	#assert(size_of(Format_Options) == 32)
-	#assert(size_of(Options) == 104)
+	#assert(size_of(Options) == 112)
 	#assert(size_of(Format) == 96 && offset_of(Format, name) == 64)
 	#assert(size_of(Reads) == 40)
 	#assert(size_of(Runner) == 32)

@@ -169,9 +169,14 @@ exec_spine_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: 
 	docs: [RECORD_BATCH_SIZE]tape.Document
 	res: Exec_Result
 	downstream_emitted, length_total := u64(0), u64(0)
+	track_stats := opts.stats != nil
 
 	for {
+		t_parse := stats_tick_now() if track_stats else {}
 		n := tape.records_scan(recs, &dem, out_recs[:], docs[:], {}, opts.allocator)
+		if track_stats {
+			opts.stats.parse_ms += stats_tick_ms(t_parse)
+		}
 		if n == 0 {
 			break
 		}
@@ -184,8 +189,12 @@ exec_spine_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: 
 		}
 		valid_n := err_idx if err_idx >= 0 else n
 		if valid_n > 0 {
+			t_eval := stats_tick_now() if track_stats else {}
 			if is_length {
 				cnt, csub := eval_spine_count_batch(src, out_recs[:valid_n], docs[:valid_n], !use_partial, res.records, can_par_each, &each_opts)
+				if track_stats {
+					opts.stats.eval_ms += stats_tick_ms(t_eval)
+				}
 				res.records += csub.records
 				res.tainted ||= csub.tainted
 				if csub.err == .Tainted && (opts.rerun_whole_on_taint || dec.rerun_safe) {
@@ -202,6 +211,9 @@ exec_spine_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: 
 					sub = eval_record_batch_parallel(dec, src, out_recs[:valid_n], docs[:valid_n], !use_partial, res.records, downstream_emitted, sp.kind == .Stream, 0, &each_opts)
 				} else {
 					sub = eval_spine_batch_serial(dec, src, out_recs[:valid_n], docs[:valid_n], !use_partial, res.records, downstream_emitted, sp.kind == .Stream, &each_opts)
+				}
+				if track_stats {
+					opts.stats.eval_ms += stats_tick_ms(t_eval)
 				}
 				res.records += sub.records
 				if sp.kind == .Stream {
@@ -246,9 +258,13 @@ exec_spine_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: 
 		}
 	}
 	if is_length {
+		t_eval := stats_tick_now() if track_stats else {}
 		finish_spine_length(length_total, opts, &res)
+		if track_stats { opts.stats.eval_ms += stats_tick_ms(t_eval) }
 	} else if is_gather && gather_cb != nil {
+		t_eval := stats_tick_now() if track_stats else {}
 		finish_spine_gather(dec, src, collected[:], gather_cb, opts, &res)
+		if track_stats { opts.stats.eval_ms += stats_tick_ms(t_eval) }
 	}
 	return res
 }

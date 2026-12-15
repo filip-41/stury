@@ -515,7 +515,7 @@ run_xpath_css_query :: proc(
 		}
 
 		h: query.Heap
-		query.heap_init(&h, alloc, memory_limit = file_o.budget.memory, depth = int(file_o.budget.depth))
+		query.heap_init(&h, alloc, memory_limit = file_o.budget.memory, depth = int(file_o.budget.depth), seed = tape.random_seed())
 		doc_val, dst := query.document_value(&h, doc, owned = true)
 		if dst != .Ok {
 			tape.destroy_document(&doc)

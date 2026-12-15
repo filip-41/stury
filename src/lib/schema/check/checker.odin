@@ -73,6 +73,7 @@ flag_if :: #force_inline proc "contextless" (cond: bool, flag: Frame_Flag) -> Fr
 Key_Tracker :: struct {
 	small_n:    int,
 	hash_shift: int,
+	seed:       u64,
 	small:      [16]string,
 	hashes:     []u64,
 	names:   [dynamic]string,
@@ -135,6 +136,7 @@ Checker :: struct {
 	steps_used:        u64,
 	nodes_seen:        u64,
 	dup_at:            u64,
+	seed:              u64,
 	first_err:         Check_Error,
 	first_arena:       ^mem.Dynamic_Arena,
 	pool:              ^Pool,
@@ -215,6 +217,7 @@ checker_start :: #force_inline proc(h: ^Checker, plan: ^Plan, src: []u8, format:
 	h.sink, h.sink_from = sink, len(sink.entries) if sink != nil else 0
 	h.allocator, h.scratch, h.mem_budget, h.budget = allocator, scratch, mem_budget, opts.budget
 	h.steps_used, h.nodes_seen = 0, 0
+	h.seed = opts.seed
 	dups := opts.dups if opts.dups != .Default else (format.dups if format != nil else .Last)
 	h.dups = .Last if dups == .All else dups
 	h.judge_dups, h.hash_track, h.in_doc_group, h.on_doc, h.no_factor, h.quiet, h.failed = false, false, false, false, false, false, false
@@ -483,15 +486,18 @@ open_tracker :: proc(h: ^Checker) -> int {
 		} else {
 			reset_tracker(&h.tracker0, h.scratch)
 		}
+		h.tracker0.seed = h.seed
 		h.tracked = 1
 		return 0
 	}
 	if heap_idx := idx - 1; heap_idx == len(h.trackers) {
 		tr: Key_Tracker
 		tr.names.allocator, tr.owned.allocator, tr.table.allocator = h.scratch, h.scratch, h.scratch
+		tr.seed = h.seed
 		if _, err := append(&h.trackers, tr); err != nil { return -1 }
 	} else {
 		reset_tracker(&h.trackers[heap_idx], h.scratch)
+		h.trackers[heap_idx].seed = h.seed
 	}
 	h.tracked += 1
 	return idx
@@ -522,7 +528,7 @@ tracker_has :: proc(tr: ^Key_Tracker, name: string) -> bool #no_bounds_check {
 		return ok
 	}
 	if tr.hash_shift != 0 {
-		hv := member_hash64(name)
+		hv := member_hash64(name, tr.seed)
 		stored := hv if hv != 0 else 1
 		mask := u64(len(tr.hashes) - 1)
 		at := tracker_hash_at(stored, tr.hash_shift)
@@ -560,7 +566,7 @@ tracker_hash_spill :: proc(h: ^Checker, tr: ^Key_Tracker) -> bool #no_bounds_che
 	}
 	mask := u64(len(table) - 1)
 	for name in tr.small[:tr.small_n] {
-		hv := member_hash64(name)
+		hv := member_hash64(name, tr.seed)
 		stored := hv if hv != 0 else 1
 		at := tracker_hash_at(stored, tr.hash_shift)
 		for table[at] != 0 { at = (at + 1) & mask }
@@ -600,10 +606,10 @@ tracker_hash_add :: proc(h: ^Checker, tr: ^Key_Tracker, hv: u64) -> bool #no_bou
 
 @(private)
 tracker_add :: proc(h: ^Checker, tr: ^Key_Tracker, name: string, need_clone: bool) -> bool #no_bounds_check {
-	if tr.hash_shift != 0 { return tracker_hash_add(h, tr, member_hash64(name)) }
+	if tr.hash_shift != 0 { return tracker_hash_add(h, tr, member_hash64(name, tr.seed)) }
 	if len(tr.names) == 0 && tr.small_n == len(tr.small) && !h.judge_dups && h.hash_track {
 		if !tracker_hash_spill(h, tr) { return false }
-		return tracker_hash_add(h, tr, member_hash64(name))
+		return tracker_hash_add(h, tr, member_hash64(name, tr.seed))
 	}
 	stored := name
 	if need_clone {

@@ -707,6 +707,11 @@ explain_analyze_stats_and_pin_json_roundtrip :: proc(t: ^testing.T) {
 		records_matched = 7,
 		rows_pruned     = 93,
 		elapsed_ms      = 1.250,
+		read_ms         = 0.120,
+		plan_ms         = 0.080,
+		parse_ms        = 0.450,
+		eval_ms         = 0.500,
+		write_ms        = 0.100,
 		fallback_reason = "partial_scan_tainted",
 	}
 	sb := strings.builder_make()
@@ -721,9 +726,14 @@ explain_analyze_stats_and_pin_json_roundtrip :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(line, "records_matched=7"), line)
 	testing.expect(t, strings.contains(line, "rows_pruned=93"), line)
 	testing.expect(t, strings.contains(line, "elapsed_ms=1.250"), line)
+	testing.expect(t, strings.contains(line, "read_ms=0.120"), line)
+	testing.expect(t, strings.contains(line, "plan_ms=0.080"), line)
+	testing.expect(t, strings.contains(line, "parse_ms=0.450"), line)
+	testing.expect(t, strings.contains(line, "eval_ms=0.500"), line)
+	testing.expect(t, strings.contains(line, "write_ms=0.100"), line)
 	testing.expect(t, strings.contains(line, "fallback=partial_scan_tainted"), line)
 
-	// 2. `explain_pin_json` with `stats != nil` includes `"analyze"` AND `parse_plan_pin_json` still verifies cleanly.
+	// 2. `explain_pin_json` with `stats != nil` includes `"analyze"` + `"stages_ms"` AND `parse_plan_pin_json` still verifies cleanly.
 	p, pl := plan_for(t, `.a`)
 	defer jq.destroy_program(p)
 	defer jq.destroy_plan(&pl)
@@ -732,10 +742,93 @@ explain_analyze_stats_and_pin_json_roundtrip :: proc(t: ^testing.T) {
 	defer delete(pin_json)
 	testing.expect(t, strings.contains(pin_json, `"analyze":{`), pin_json)
 	testing.expect(t, strings.contains(pin_json, `"nodes_built":18`), pin_json)
+	testing.expect(t, strings.contains(pin_json, `"stages_ms":{"read":0.120,"plan":0.080,"parse":0.450,"eval":0.500,"write":0.100}`), pin_json)
 	testing.expect(t, strings.contains(pin_json, `"fallback_reason":"partial_scan_tainted"`), pin_json)
 
 	parsed, pok := engine.parse_plan_pin_json(pin_json)
 	defer engine.destroy_plan_pin(&parsed)
 	testing.expect(t, pok, "parse_plan_pin_json must accept pin JSON with analyze object")
 	testing.expect(t, engine.compare_plan_pin(parsed, engine.plan_pin_of(&dec)))
+}
+
+@(test)
+exec_stats_stage_breakdown_routes :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	eval_doc_id :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
+		_ = ctx
+		_ = meta
+		b, _, werr := json.write(doc, .Json, {}, context.allocator)
+		if werr != nil { return .Write_Error }
+		defer delete(b)
+		if !engine.emit_bytes(emit, b) { return .Stopped }
+		return .None
+	}
+	noop_emit :: proc(ctx: rawptr, b: []u8) -> bool {
+		cnt := (^u64)(ctx)
+		cnt^ += 1
+		_ = b
+		return true
+	}
+
+	// 1. `.Whole` populates `parse_ms` and `eval_ms` (and `write_ms` when `fast_json` is active).
+	{
+		p, pl := plan_for(t, `.`)
+		defer jq.destroy_program(p)
+		defer jq.destroy_plan(&pl)
+		src := transmute([]u8)string(`{"a":1,"b":[1,2,3]}`)
+		dec := engine.decide(&pl.contract, json.Spec.Json, .Single, {input_bytes = len(src)})
+		testing.expect_value(t, dec.kind, engine.Route_Kind.Whole)
+		st: engine.Exec_Stats
+		cnt := u64(0)
+		res := engine.execute(&pl.contract, &dec, src, {
+			eval  = eval_doc_id,
+			emit  = {fn = noop_emit, data = &cnt},
+			stats = &st,
+		})
+		testing.expect_value(t, res.err, engine.Exec_Error.None)
+		testing.expect_value(t, cnt, u64(1))
+		testing.expect(t, st.parse_ms > 0 && st.eval_ms > 0, fmt.tprintf("expected non-zero parse/eval: %#v", st))
+		testing.expect_value(t, st.nodes_built > 0, true)
+	}
+
+	// 2. `.Projection_Direct` populates `parse_ms` and `write_ms`.
+	{
+		p, pl := plan_for(t, `.a`)
+		defer jq.destroy_program(p)
+		defer jq.destroy_plan(&pl)
+		src := transmute([]u8)string(`{"a":42,"b":"skip"}`)
+		dec := engine.decide(&pl.contract, json.Spec.Json, .Single, {input_bytes = len(src)})
+		testing.expect_value(t, dec.kind, engine.Route_Kind.Projection_Direct)
+		st: engine.Exec_Stats
+		cnt := u64(0)
+		res := engine.execute(&pl.contract, &dec, src, {
+			eval  = eval_doc_id,
+			emit  = {fn = noop_emit, data = &cnt},
+			stats = &st,
+		})
+		testing.expect_value(t, res.err, engine.Exec_Error.None)
+		testing.expect_value(t, cnt, u64(1))
+		testing.expect(t, st.parse_ms > 0 && st.write_ms > 0, fmt.tprintf("expected non-zero parse/write: %#v", st))
+	}
+
+	// 3. `.Records_Serial` populates `parse_ms`, `eval_ms`, and `records_scanned`.
+	{
+		p, pl := plan_for(t, `.x + 1`)
+		defer jq.destroy_program(p)
+		defer jq.destroy_plan(&pl)
+		nd := transmute([]u8)string("{\"x\":1}\n{\"x\":2}\n")
+		dec := engine.decide(&pl.contract, json.Spec.Json, .Lines, {input_bytes = len(nd)})
+		testing.expect_value(t, dec.kind, engine.Route_Kind.Records_Serial)
+		st: engine.Exec_Stats
+		cnt := u64(0)
+		res := engine.execute(&pl.contract, &dec, nd, {
+			eval  = eval_doc_id,
+			emit  = {fn = noop_emit, data = &cnt},
+			stats = &st,
+		})
+		testing.expect_value(t, res.err, engine.Exec_Error.None)
+		testing.expect_value(t, st.records_scanned, u64(2))
+		testing.expect(t, st.parse_ms > 0 && st.eval_ms > 0, fmt.tprintf("expected non-zero parse/eval: %#v", st))
+	}
 }

@@ -234,20 +234,20 @@ text_append :: proc(h: ^Heap, acc: ^Value, b: string) -> Status {
 	return .Ok
 }
 
-// A hash of the bytes of `s`, FNV-1a widened by a final mix.
+// Keyed 64-bit hash of the bytes of `s`, FNV-1a widened by a final mix.
 @(private)
-hash_text :: proc "contextless" (s: string) -> u64 {
-	x := u64(0xCBF29CE484222325)
+hash_text :: proc "contextless" (s: string, seed: u64 = 0) -> u64 {
+	x := u64(0xCBF29CE484222325) ~ seed
 	for c in transmute([]u8)s {
 		x = (x ~ u64(c)) * 0x100000001B3
 	}
 	return spell.mix64(x)
 }
 
-// A deterministic hash of raw byte string `b`, domain-separated from `hash_text`.
+// Keyed 64-bit hash of raw byte string `b`, domain-separated from `hash_text`.
 @(private)
-hash_bytes :: proc "contextless" (b: []u8) -> u64 {
-	x := u64(0xCBF29CE484222325) ~ 0x9E3779B97F4A7C15
+hash_bytes :: proc "contextless" (b: []u8, seed: u64 = 0) -> u64 {
+	x := u64(0xCBF29CE484222325) ~ 0x9E3779B97F4A7C15 ~ seed
 	for c in b {
 		x = (x ~ u64(c)) * 0x100000001B3
 	}

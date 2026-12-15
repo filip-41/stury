@@ -9,6 +9,7 @@ import "core:slice"
 import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "core:sync"
+import "core:time"
 import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:lib/query"
@@ -714,6 +715,103 @@ repl_guarded_value_emit :: proc(
 }
 
 @(private = "file")
+repl_route_opts_for :: proc(
+	o: ^Options,
+	entry: ^Serve_Cache_Entry,
+	plan: ^query.Plan,
+	input_bytes: int,
+	ro: tape.Options,
+) -> engine.Route_Options {
+	guard_json_out := !o.has_to || (o.to_render == .None && o.to_spec == engine.spec_of_id(.Json))
+	has_vars_or_aux := len(o.vars) > 0 || len(o.with_sources) > 0
+	serial_eval := ro.budget.memory > 0 || ro.budget.steps > 0 || (entry.kind != .Jsonpath && has_vars_or_aux)
+	if entry.kind == .Sql && entry.sql_prog != nil && entry.sql_prog.exec_mode == .Pipeline {
+		serial_eval = true
+	}
+	has_pred_cb := entry.kind == .Sql || (entry.kind == .Jq && plan != nil && plan.hints.conditional.active && !query.conditional_has_fast_pred(&plan.hints.conditional) && entry.jq_prog.plan.pred_body != nil)
+	return {
+		runner                    = ro.runner,
+		dups                      = ro.dups,
+		input_bytes               = input_bytes,
+		serial_eval_ctx           = serial_eval,
+		allow_rerun_whole         = true,
+		disable_projection_direct = guard_json_out || ro.budget.steps > 0 || ro.budget.memory > 0 || (entry.kind != .Jsonpath && has_vars_or_aux),
+		disable_spine_parallel    = entry.kind != .Sql,
+		disable_conditional_whole = !has_pred_cb && plan != nil && !query.conditional_has_fast_pred(&plan.hints.conditional),
+	}
+}
+
+@(private = "file")
+repl_compile_entry :: proc(
+	eff_o: ^Options,
+	srv: ^Serve_State,
+	mode: Repl_Mode,
+	expr: string,
+	var_names, aux_names: []string,
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+) -> (entry: ^Serve_Cache_Entry, ok: bool) {
+	ec, em: string
+	el, ecol: u64
+	cached: bool
+	switch mode {
+	case .Jsonpath:
+		entry, cached, ec, em, el, ecol = serve_compile_or_get_jsonpath(srv, expr, alloc)
+	case .Sql:
+		entry, cached, ec, em, el, ecol = serve_compile_or_get_sql(srv, expr, alloc, null_missing_columns = eff_o.null_missing_columns, var_names = var_names, aux_names = aux_names)
+	case .Jq:
+		entry, cached, ec, em, el, ecol = serve_compile_or_get_jq(srv, expr, var_names, alloc)
+	}
+	_ = cached
+	if ec != "" {
+		if stderr_w.procedure != nil {
+			if el > 0 {
+				fmt.wprintf(stderr_w, "stury: compile error (%d:%d): %s\n", el, ecol, em)
+			} else {
+				fmt.wprintf(stderr_w, "stury: compile error: %s\n", em)
+			}
+			repl_flush_writer(stderr_w)
+		}
+		delete(em, alloc)
+		return nil, false
+	}
+	return entry, true
+}
+
+@(private = "file")
+repl_build_explain :: proc(
+	o: ^Options,
+	entry: ^Serve_Cache_Entry,
+	inputs: []Repl_Input,
+	alloc: runtime.Allocator,
+) -> string {
+	eb := strings.builder_make_len_cap(0, 256, alloc)
+	for &inp in inputs {
+		if len(inputs) > 1 {
+			fmt.sbprintf(&eb, "== %s ==\n", inp.disp)
+		}
+		plan: ^query.Plan
+		switch entry.kind {
+		case .Jq:
+			plan = &entry.jq_prog.plan.contract
+		case .Jsonpath:
+			plan = &entry.jp_prog.plan
+		case .Sql:
+			is_fr := inp.fr == .Lines || inp.fr == .Seq || inp.fr == .Elements || inp.fr == .Members
+			plan = stury.sql_plan_for_framing(entry.sql_prog, is_fr)
+		case .Schema:
+		}
+		inp_o := o^
+		if inp.has_sheet_in { inp_o.sheet_in = inp.sheet_in }
+		ro := read_opts_of(&inp_o, inp.sp, nil, xml_transcoded = inp.transcoded)
+		ro.budget = o.budget
+		dec := engine.decide(plan, inp.sp, inp.fr, repl_route_opts_for(&inp_o, entry, plan, len(inp.raw), ro))
+		engine.explain_to(&eb, plan, &dec)
+	}
+	return strings.to_string(eb)
+}
+
+@(private = "file")
 repl_eval_cached_entry :: proc(
 	o: ^Options,
 	entry: ^Serve_Cache_Entry,
@@ -726,6 +824,7 @@ repl_eval_cached_entry :: proc(
 	bguard: ^Locked_Allocator,
 	balloc: runtime.Allocator,
 	alloc: runtime.Allocator,
+	stats_out: ^engine.Exec_Stats = nil,
 ) -> (err_msg: string) {
 	guard_json_out := !o.has_to || (o.to_render == .None && o.to_spec == engine.spec_of_id(.Json))
 	guard_nf := guard_json_out && (.Non_Finite not_in o.json_tolerate)
@@ -733,6 +832,7 @@ repl_eval_cached_entry :: proc(
 		cfg       = {compact = true, join = true, guard_non_finite = guard_nf},
 		err_alloc = alloc,
 	}
+	agg_stats: engine.Exec_Stats
 	for &inp in inputs {
 		inp_o := o^
 		if inp.has_sheet_in { inp_o.sheet_in = inp.sheet_in }
@@ -745,6 +845,8 @@ repl_eval_cached_entry :: proc(
 		read_err: tape.Error
 		msg := ""
 		msg_owned := false
+		inp_stats: engine.Exec_Stats
+		inp_stats_ptr := &inp_stats if stats_out != nil else nil
 
 		switch entry.kind {
 		case .Jq:
@@ -758,6 +860,7 @@ repl_eval_cached_entry :: proc(
 				aux             = aux,
 				build_config    = BUILD_CONFIG,
 				hooks           = {ctx = &gctx, worker_setup = serve_jq_worker_setup, value_emit = repl_guarded_value_emit if guard_json_out else nil},
+				stats           = inp_stats_ptr,
 			}, balloc)
 			defer stury.jq_run_result_destroy(&jres)
 			qerr = jres.err
@@ -774,6 +877,7 @@ repl_eval_cached_entry :: proc(
 				framing         = inp.fr,
 				budget_exceeded = &bguard.exceeded if bguard != nil else nil,
 				hooks           = {ctx = &gctx, value_emit = repl_guarded_value_emit if guard_json_out else nil},
+				stats           = inp_stats_ptr,
 			}, balloc)
 			qerr = jpres.err
 			read_err = jpres.read_err
@@ -786,6 +890,7 @@ repl_eval_cached_entry :: proc(
 				aux             = aux,
 				budget_exceeded = &bguard.exceeded if bguard != nil else nil,
 				hooks           = {ctx = &gctx, value_emit = repl_guarded_value_emit if guard_json_out else nil},
+				stats           = inp_stats_ptr,
 			}, balloc)
 			defer stury.sql_eval_result_destroy(&sres)
 			qerr = sres.err
@@ -796,6 +901,9 @@ repl_eval_cached_entry :: proc(
 			}
 		case .Schema:
 			return strings.clone("internal error: unexpected schema cache entry", alloc)
+		}
+		if stats_out != nil {
+			engine.stats_merge(&agg_stats, inp_stats)
 		}
 
 		if gctx.nf_err != "" {
@@ -833,6 +941,14 @@ repl_eval_cached_entry :: proc(
 			return strings.clone("runtime error evaluating filter", alloc)
 		}
 		if msg_owned { delete(msg, alloc) }
+	}
+	if stats_out != nil {
+		if len(inputs) == 1 {
+			agg_stats.source = inputs[0].disp
+		} else if len(inputs) > 1 {
+			agg_stats.source = "<files>"
+		}
+		stats_out^ = agg_stats
 	}
 	return ""
 }
@@ -877,9 +993,138 @@ REPL_HELP_TEXT :: `REPL commands:
   :more                Show full output of the last preview
   :save <file>         Write the last successful output atomically to <file>
   :cache               Show compile cache statistics
+  :explain [filter]    Show execution plan and route (for last or given filter)
+  :analyze [filter]    Show execution actuals and stage timings
   :help, :h            Show this help
   :quit, :q            Exit and emit last successful result to stdout (or Ctrl-D)
 `
+
+@(private = "file")
+Repl_Ctx :: struct {
+	eff_o:        ^Options,
+	inputs:       []Repl_Input,
+	var_sh:       ^Shared_Query_State,
+	aux_sources:  []engine.Aux_Source,
+	preview_cfg:  ^Render_Config,
+	stdout_cfg:   ^Render_Config,
+	load_guard:   ^Locked_Allocator,
+	load_alloc:   runtime.Allocator,
+	input_bytes:  u64,
+	stderr_w:     io.Writer,
+	alloc:        runtime.Allocator,
+	preview_cap:  int,
+	last_stdout:  ^[]u8,
+	last_preview: ^[]u8,
+}
+
+@(private = "file")
+repl_run_filter :: proc(
+	rc: ^Repl_Ctx,
+	entry: ^Serve_Cache_Entry,
+	compile_ms: f64,
+	commit_outputs: bool,
+	out_count: ^u64 = nil,
+	out_falsy: ^bool = nil,
+	stats_out: ^engine.Exec_Stats = nil,
+) -> bool {
+	t_all := time.tick_now()
+	eval_budget := rc.eff_o.budget
+	eval_guard: Locked_Allocator
+	eval_alloc := rc.alloc
+	eval_guard_ptr: ^Locked_Allocator = nil
+	if rc.eff_o.budget.memory > 0 {
+		used_persist := locked_allocator_used(rc.load_guard)
+		if used_persist >= rc.eff_o.budget.memory {
+			if rc.stderr_w.procedure != nil {
+				fmt.wprintln(rc.stderr_w, "stury: error: memory limit exceeded (--max-memory)")
+				repl_flush_writer(rc.stderr_w)
+			}
+			return false
+		}
+		rem_mem := rc.eff_o.budget.memory - used_persist
+		eval_budget.memory = rem_mem
+		eval_alloc = locked_allocator_of(&eval_guard, rc.alloc, rem_mem)
+		eval_guard_ptr = &eval_guard
+	}
+	defer if rc.eff_o.budget.memory > 0 { locked_allocator_destroy(&eval_guard) }
+
+	out_limit, out_from_mem := query_output_limit_for(eval_budget.memory, rc.input_bytes)
+	col := Repl_Emit_Collector{
+		output_limit    = out_limit,
+		output_from_mem = out_from_mem,
+		bguard          = eval_guard_ptr,
+		balloc          = eval_alloc,
+	}
+	col.items_buf.allocator = eval_alloc
+	defer delete(col.items_buf)
+
+	eval_stats: engine.Exec_Stats
+	eval_err := repl_eval_cached_entry(rc.eff_o, entry, rc.inputs, rc.var_sh.cli_vars, rc.var_sh.cli_pos, rc.aux_sources, &col, eval_budget, eval_guard_ptr, eval_alloc, rc.alloc, &eval_stats)
+	if eval_err != "" {
+		if rc.stderr_w.procedure != nil {
+			fmt.wprintf(rc.stderr_w, "stury: error: %s\n", eval_err)
+			repl_flush_writer(rc.stderr_w)
+		}
+		delete(eval_err, rc.alloc)
+		return false
+	}
+
+	preview_buf := make([dynamic]u8, 0, 0 if eval_budget.memory > 0 else 1024, eval_alloc)
+	defer delete(preview_buf)
+	next_stdout := make([dynamic]u8, 0, 0 if eval_budget.memory > 0 else 1024, eval_alloc)
+	defer delete(next_stdout)
+	t_write := time.tick_now()
+	rerr := repl_render_outputs(rc.eff_o, rc.preview_cfg, rc.stdout_cfg, col.items_buf[:], col.count, &preview_buf, &next_stdout, eval_budget, eval_guard_ptr, eval_alloc, rc.input_bytes, rc.alloc)
+	write_ms := time.duration_milliseconds(time.tick_since(t_write))
+	if rerr != "" {
+		if rc.stderr_w.procedure != nil {
+			fmt.wprintf(rc.stderr_w, "stury: error: %s\n", rerr)
+			repl_flush_writer(rc.stderr_w)
+		}
+		delete(rerr, rc.alloc)
+		return false
+	}
+	if commit_outputs {
+		src_stdout := preview_buf[:] if rc.preview_cfg.color == rc.stdout_cfg.color else next_stdout[:]
+		new_stdout: []u8
+		if len(src_stdout) > 0 {
+			nerr: runtime.Allocator_Error
+			new_stdout, nerr = make([]u8, len(src_stdout), rc.load_alloc)
+			if nerr != nil {
+				if rc.eff_o.budget.memory > 0 {
+					sync.atomic_store(&rc.load_guard.exceeded, 0)
+				}
+				if rc.stderr_w.procedure != nil {
+					fmt.wprintln(rc.stderr_w, "stury: error: memory limit exceeded (--max-memory)")
+					repl_flush_writer(rc.stderr_w)
+				}
+				return false
+			}
+			copy(new_stdout, src_stdout)
+		}
+		delete(rc.last_stdout^, rc.load_alloc)
+		rc.last_stdout^ = new_stdout
+
+		delete(rc.last_preview^, rc.load_alloc)
+		rc.last_preview^ = nil
+		if len(preview_buf) > 0 && (rc.eff_o.budget.memory == 0 || u64(len(preview_buf)) <= rc.eff_o.budget.memory) {
+			if np, nperr := make([]u8, len(preview_buf), rc.load_alloc); nperr == nil {
+				copy(np, preview_buf[:])
+				rc.last_preview^ = np
+			} else if rc.eff_o.budget.memory > 0 {
+				sync.atomic_store(&rc.load_guard.exceeded, 0)
+			}
+		}
+		repl_write_preview(rc.stderr_w, preview_buf[:], rc.preview_cap)
+	}
+	eval_stats.plan_ms += compile_ms
+	eval_stats.write_ms += write_ms
+	eval_stats.elapsed_ms = compile_ms + time.duration_milliseconds(time.tick_since(t_all))
+	if out_count != nil { out_count^ = col.count }
+	if out_falsy != nil { out_falsy^ = col.last_falsy }
+	if stats_out != nil { stats_out^ = eval_stats }
+	return true
+}
 
 @(private)
 run_repl :: proc(
@@ -1062,10 +1307,29 @@ run_repl :: proc(
 
 	last_filter := ""
 	defer if last_filter != "" { delete(last_filter, alloc) }
+	last_mode := mode
+	last_stats: engine.Exec_Stats
+	has_last_stats := false
 	has_last_ok := false
 	last_count := u64(0)
 	last_falsy := false
 	preview_cap := REPL_PREVIEW_MAX_LINES if (stderr_is_tty && !has_override) else 0
+	rctx_eval := Repl_Ctx{
+		eff_o        = &eff_o,
+		inputs       = inputs[:],
+		var_sh       = &var_sh,
+		aux_sources  = aux_sources[:],
+		preview_cfg  = &preview_cfg,
+		stdout_cfg   = &stdout_cfg,
+		load_guard   = &load_guard,
+		load_alloc   = load_alloc,
+		input_bytes  = repl_input_bytes,
+		stderr_w     = stderr_w,
+		alloc        = alloc,
+		preview_cap  = preview_cap,
+		last_stdout  = &last_stdout,
+		last_preview = &last_preview,
+	}
 
 	for {
 		clear(&expr_buf)
@@ -1290,6 +1554,50 @@ run_repl :: proc(
 					repl_flush_writer(stderr_w)
 				}
 				continue
+			case ":explain":
+				target_expr := cmd_arg if cmd_arg != "" else last_filter
+				target_mode := mode if cmd_arg != "" else last_mode
+				if cmd_arg == "" && !has_last_ok {
+					if stderr_w.procedure != nil {
+						fmt.wprintln(stderr_w, "(none)")
+						repl_flush_writer(stderr_w)
+					}
+					continue
+				}
+				if exp_entry, eok := repl_compile_entry(&eff_o, &srv, target_mode, target_expr, var_names[:], aux_names[:], stderr_w, alloc); eok {
+					exp_str := repl_build_explain(&eff_o, exp_entry, inputs[:], alloc)
+					serve_cache_entry_release(exp_entry)
+					if stderr_w.procedure != nil {
+						_, _ = io.write_string(stderr_w, exp_str)
+						repl_flush_writer(stderr_w)
+					}
+					delete(exp_str, alloc)
+				}
+				continue
+			case ":analyze":
+				if cmd_arg == "" {
+					if stderr_w.procedure != nil {
+						if !has_last_ok || !has_last_stats {
+							fmt.wprintln(stderr_w, "(none)")
+						} else {
+							explain_analyze_print(stderr_w, &last_stats, alloc)
+						}
+						repl_flush_writer(stderr_w)
+					}
+					continue
+				}
+				t_comp := time.tick_now()
+				if ana_entry, aok := repl_compile_entry(&eff_o, &srv, mode, cmd_arg, var_names[:], aux_names[:], stderr_w, alloc); aok {
+					comp_ms := time.duration_milliseconds(time.tick_since(t_comp))
+					ana_stats: engine.Exec_Stats
+					run_ok := repl_run_filter(&rctx_eval, ana_entry, comp_ms, false, stats_out = &ana_stats)
+					serve_cache_entry_release(ana_entry)
+					if run_ok {
+						explain_analyze_print(stderr_w, &ana_stats, alloc)
+						repl_flush_writer(stderr_w)
+					}
+				}
+				continue
 			case:
 				if stderr_w.procedure != nil {
 					fmt.wprintf(stderr_w, "stury: repl: unknown command %q (type :help for commands)\n", expr)
@@ -1308,148 +1616,34 @@ run_repl :: proc(
 		}
 
 		// Compile or retrieve filter from `serve`'s LRU compile cache.
-		entry: ^Serve_Cache_Entry
-		cached: bool
-		ec, em: string
-		el, ecol: u64
-		switch mode {
-		case .Jsonpath:
-			entry, cached, ec, em, el, ecol = serve_compile_or_get_jsonpath(&srv, expr, alloc)
-		case .Sql:
-			entry, cached, ec, em, el, ecol = serve_compile_or_get_sql(&srv, expr, alloc, null_missing_columns = eff_o.null_missing_columns, var_names = var_names[:], aux_names = aux_names[:])
-		case .Jq:
-			entry, cached, ec, em, el, ecol = serve_compile_or_get_jq(&srv, expr, var_names[:], alloc)
-		}
-		_ = cached
-		if ec != "" {
-			if stderr_w.procedure != nil {
-				if el > 0 {
-					fmt.wprintf(stderr_w, "stury: compile error (%d:%d): %s\n", el, ecol, em)
-				} else {
-					fmt.wprintf(stderr_w, "stury: compile error: %s\n", em)
-				}
-				repl_flush_writer(stderr_w)
-			}
-			delete(em, alloc)
+		t_compile := time.tick_now()
+		entry, cok := repl_compile_entry(&eff_o, &srv, mode, expr, var_names[:], aux_names[:], stderr_w, alloc)
+		compile_ms := time.duration_milliseconds(time.tick_since(t_compile))
+		if !cok {
 			if eof_hit { break }
 			continue
 		}
 
-		// Evaluate against cached inputs under the remaining `--max-memory` budget after persistent allocations.
-		eval_budget := eff_o.budget
-		eval_guard: Locked_Allocator
-		eval_alloc := alloc
-		eval_guard_ptr: ^Locked_Allocator = nil
-		if eff_o.budget.memory > 0 {
-			used_persist := locked_allocator_used(&load_guard)
-			if used_persist >= eff_o.budget.memory {
-				serve_cache_entry_release(entry)
-				if stderr_w.procedure != nil {
-					fmt.wprintln(stderr_w, "stury: error: memory limit exceeded (--max-memory)")
-					repl_flush_writer(stderr_w)
-				}
-				if eof_hit { break }
-				continue
-			}
-			rem_mem := eff_o.budget.memory - used_persist
-			eval_budget.memory = rem_mem
-			eval_alloc = locked_allocator_of(&eval_guard, alloc, rem_mem)
-			eval_guard_ptr = &eval_guard
-		}
-		out_limit, out_from_mem := query_output_limit_for(eval_budget.memory, repl_input_bytes)
-		col := Repl_Emit_Collector{
-			output_limit    = out_limit,
-			output_from_mem = out_from_mem,
-			bguard          = eval_guard_ptr,
-			balloc          = eval_alloc,
-		}
-		col.items_buf.allocator = eval_alloc
-
-		eval_err := repl_eval_cached_entry(&eff_o, entry, inputs[:], var_sh.cli_vars, var_sh.cli_pos, aux_sources[:], &col, eval_budget, eval_guard_ptr, eval_alloc, alloc)
-		serve_cache_entry_release(entry)
-
-		if eval_err != "" {
-			delete(col.items_buf)
-			if eff_o.budget.memory > 0 { locked_allocator_destroy(&eval_guard) }
-			if stderr_w.procedure != nil {
-				fmt.wprintf(stderr_w, "stury: error: %s\n", eval_err)
-				repl_flush_writer(stderr_w)
-			}
-			delete(eval_err, alloc)
+		run_count := u64(0)
+		run_falsy := false
+		run_stats: engine.Exec_Stats
+		if !repl_run_filter(&rctx_eval, entry, compile_ms, true, &run_count, &run_falsy, &run_stats) {
+			serve_cache_entry_release(entry)
 			if eof_hit { break }
 			continue
 		}
 
-		preview_buf := make([dynamic]u8, 0, 0 if eval_budget.memory > 0 else 1024, eval_alloc)
-		next_stdout := make([dynamic]u8, 0, 0 if eval_budget.memory > 0 else 1024, eval_alloc)
-		rerr := repl_render_outputs(&eff_o, &preview_cfg, &stdout_cfg, col.items_buf[:], col.count, &preview_buf, &next_stdout, eval_budget, eval_guard_ptr, eval_alloc, repl_input_bytes, alloc)
-		if rerr != "" {
-			delete(preview_buf)
-			delete(next_stdout)
-			delete(col.items_buf)
-			if eff_o.budget.memory > 0 { locked_allocator_destroy(&eval_guard) }
-			if stderr_w.procedure != nil {
-				fmt.wprintf(stderr_w, "stury: error: %s\n", rerr)
-				repl_flush_writer(stderr_w)
-			}
-			delete(rerr, alloc)
-			if eof_hit { break }
-			continue
-		}
-
-		// Commit budgeted stdout bytes to persistent storage before tearing down `eval_guard`.
-		src_stdout := preview_buf[:] if preview_cfg.color == stdout_cfg.color else next_stdout[:]
-		new_stdout: []u8
-		if len(src_stdout) > 0 {
-			nerr: runtime.Allocator_Error
-			new_stdout, nerr = make([]u8, len(src_stdout), load_alloc)
-			if nerr != nil {
-				if eff_o.budget.memory > 0 {
-					sync.atomic_store(&load_guard.exceeded, 0)
-				}
-				delete(preview_buf)
-				delete(next_stdout)
-				delete(col.items_buf)
-				if eff_o.budget.memory > 0 { locked_allocator_destroy(&eval_guard) }
-				if stderr_w.procedure != nil {
-					fmt.wprintln(stderr_w, "stury: error: memory limit exceeded (--max-memory)")
-					repl_flush_writer(stderr_w)
-				}
-				if eof_hit { break }
-				continue
-			}
-			copy(new_stdout, src_stdout)
-		}
-		delete(last_stdout, load_alloc)
-		last_stdout = new_stdout
-
-		// Retain full preview bytes for `:more` when interactive preview truncation may apply.
-		delete(last_preview, load_alloc)
-		last_preview = nil
-		if len(preview_buf) > 0 && (eff_o.budget.memory == 0 || u64(len(preview_buf)) <= eff_o.budget.memory) {
-			if np, nperr := make([]u8, len(preview_buf), load_alloc); nperr == nil {
-				copy(np, preview_buf[:])
-				last_preview = np
-			} else if eff_o.budget.memory > 0 {
-				sync.atomic_store(&load_guard.exceeded, 0)
-			}
-		}
-
-		last_count = col.count
-		last_falsy = col.last_falsy
-
-		// Preview result to interactive terminal (stderr), keeping stdout clean until exit.
-		repl_write_preview(stderr_w, preview_buf[:], preview_cap)
-
-		delete(preview_buf)
-		delete(next_stdout)
-		delete(col.items_buf)
-		if eff_o.budget.memory > 0 { locked_allocator_destroy(&eval_guard) }
+		last_count = run_count
+		last_falsy = run_falsy
 
 		if last_filter != "" {
 			delete(last_filter, alloc)
 		}
 		last_filter = strings.clone(expr, alloc)
+		last_mode = mode
+		last_stats = run_stats
+		has_last_stats = true
+		serve_cache_entry_release(entry)
 		has_last_ok = true
 		if eof_hit { break }
 	}

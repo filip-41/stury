@@ -542,33 +542,30 @@ numbers_equal :: proc(h: ^Heap, a, b: Value) -> bool {
 // A value hashes by its residue modulo 2^61-1, so a double, a `Big` and a wide node of one value agree. The `as_i64`
 // return above the residue step is what keeps `e % 61` non-negative there.
 @(private)
-hash_number :: proc(v: Value) -> u64 {
+hash_number :: proc(v: Value, seed: u64 = 0) -> u64 {
+	h: u64
 	if i, ok := as_i64(v); ok {
-		return spell.mix64(u64(i))
-	}
-	if v.kind == .Big {
+		h = spell.mix64(u64(i))
+	} else if v.kind == .Big {
 		x := &(^Big_Block)(v.p).value
 		acc: u64
 		#reverse for d in x.digit[:x.used] {
 			acc = spell.residue((u128(acc) << big._DIGIT_BITS) + u128(d))
 		}
-		return spell.residue_hash(x.sign == .Negative, acc)
-	}
-	if u, is_uint, dec, is_big := node_big_int(v); is_big {
-		if is_uint {
-			return spell.residue_hash(false, spell.residue(u128(u)))
+		h = spell.residue_hash(x.sign == .Negative, acc)
+	} else if u, is_uint, dec, is_big := node_big_int(v); is_big {
+		h = spell.residue_hash(false, spell.residue(u128(u))) if is_uint else spell.decimal_hash(dec)
+	} else {
+		f := as_f64(v)
+		if math.is_nan(f) {
+			h = spell.mix64(0x7ff8000000000000 ~ 0x9E3779B97F4A7C15)
+		} else if f == 0 {
+			h = spell.mix64(0)
+		} else if is_integral_f64(f) {
+			h = spell.integral_double_hash(f)
+		} else {
+			h = spell.mix64(transmute(u64)f ~ 0x9E3779B97F4A7C15)
 		}
-		return spell.decimal_hash(dec)
 	}
-	f := as_f64(v)
-	if math.is_nan(f) {
-		return spell.mix64(0x7ff8000000000000 ~ 0x9E3779B97F4A7C15)
-	}
-	if f == 0 {
-		return spell.mix64(0)
-	}
-	if is_integral_f64(f) {
-		return spell.integral_double_hash(f)
-	}
-	return spell.mix64(transmute(u64)f ~ 0x9E3779B97F4A7C15)
+	return h if seed == 0 else spell.mix64(h ~ seed)
 }

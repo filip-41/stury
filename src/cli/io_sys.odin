@@ -654,7 +654,7 @@ maybe_write_inferred_facts_note :: proc(o: ^Options, ci_rep: ^CI_Report, stderr_
 // Attaches format-specific read options only to matching format families.
 @(private)
 read_opts_of :: proc(o: ^Options, sp: engine.Spec, runner: ^tape.Runner, xml_transcoded := false) -> tape.Options {
-	ro := tape.Options{budget = o.budget, dups = o.dups, runner = runner}
+	ro := tape.Options{budget = o.budget, dups = o.dups, runner = runner, seed = tape.random_seed()}
 	e, ok := engine.entry_of_spec(sp)
 	if !ok {
 		return ro

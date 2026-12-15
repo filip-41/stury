@@ -30,7 +30,7 @@ check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Xm
 
 @(private = "file")
 check_as :: #force_no_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Spec, $LAX, $REFUSE: bool, opts: schema_check.Options, xml_opts: tape.Xml_Options, sink: ^schema_check.Sink, allocator: runtime.Allocator) -> schema_check.Result {
-	walk_opts := Options{dups = opts.dups, budget = opts.budget, scratch = opts.scratch, format = xml_opts}
+	walk_opts := Options{dups = opts.dups, budget = opts.budget, scratch = opts.scratch, seed = opts.seed, format = xml_opts}
 	when REFUSE {
 		walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^schema_check.Refusing_Checker, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 			return walk_text(src, S, LAX, opts, h, regs, a, ctx, schema_check.refusing_hook)

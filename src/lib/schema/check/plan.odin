@@ -606,9 +606,9 @@ name_bit :: #force_inline proc "contextless" (name: string) -> u64 #no_bounds_ch
 }
 
 @(private)
-member_hash64 :: #force_inline proc "contextless" (name: string) -> u64 #no_bounds_check {
+member_hash64 :: #force_inline proc "contextless" (name: string, seed: u64 = 0) -> u64 #no_bounds_check {
 	p, n := raw_data(name), len(name)
-	h := u64(0x9E3779B97F4A7C15) ~ u64(n)
+	h := (u64(0x9E3779B97F4A7C15) ~ seed) ~ u64(n)
 	if n >= 8 {
 		if n <= 16 {
 			a := intrinsics.unaligned_load((^u64)(p))

@@ -329,7 +329,7 @@ check :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, spec := Spec.Cs
 
 @(private = "file")
 check_spec :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Spec, opts: schema_check.Options, sink: ^schema_check.Sink, allocator: runtime.Allocator, dsv_opts: tape.Dsv_Options) -> schema_check.Result {
-	walk_opts := Options{dups = opts.dups, budget = opts.budget, scratch = opts.scratch, format = dsv_opts}
+	walk_opts := Options{dups = opts.dups, budget = opts.budget, scratch = opts.scratch, seed = opts.seed, format = dsv_opts}
 	if _, refused := pass_options(S, walk_opts); refused != nil {
 		return {valid = false, err = {kind = .Bad_Option, walk_err = refused}}
 	}

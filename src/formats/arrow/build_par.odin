@@ -317,7 +317,7 @@ build_flat_parallel :: proc(
 		free(raw_data(counts), allocator)
 	}
 
-	ext, eerr := make_tabular_ext(backing, &info.schema, col_offs, name_spans, opts.dups, nrows, allocator)
+	ext, eerr := make_tabular_ext(backing, &info.schema, col_offs, name_spans, opts.dups, nrows, allocator, opts.seed)
 	if eerr != nil {
 		return {}, eerr
 	}

@@ -350,7 +350,7 @@ build_flat_parallel :: proc(
 	if cerr != nil { return {}, cerr }
 	defer if err != nil && raw_data(counts) != nil { free(raw_data(counts), allocator) }
 
-	ext, eerr := tape.make_tabular_ext(owned_src, key_nodes, opts.dups, nrows, allocator)
+	ext, eerr := tape.make_tabular_ext(owned_src, key_nodes, opts.dups, nrows, allocator, seed = opts.seed)
 	if eerr != nil { return {}, eerr }
 
 	flags := tape.Doc_Flags{.Owns_Src}

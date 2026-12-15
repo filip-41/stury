@@ -283,9 +283,9 @@ scalar_view :: proc(v: Value) -> Value {
 // shape is known.
 @(private = "file")
 intern_shape :: proc(o: ^Ordering, entries: []Entry) -> int {
-	hash := u64(len(entries))
+	hash := u64(len(entries)) ~ o.h.seed
 	for e in entries {
-		hash = spell.mix64(hash ~ hash_text(text_of(e.key)))
+		hash = spell.mix64(hash ~ hash_text(text_of(e.key), o.h.seed))
 	}
 	mask := len(o.table) - 1
 	at := int(hash) & mask

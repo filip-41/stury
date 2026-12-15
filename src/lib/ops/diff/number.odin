@@ -262,24 +262,27 @@ hash_plain_decimal :: #force_no_inline proc(d: ^Differ, doc: ^tape.Document, at:
 // Hash matching `numbers_equal`: `numbers_equal(a, b) => hash_number(a) == hash_number(b)`.
 @(private, require_results)
 hash_number :: proc(d: ^Differ, doc: ^tape.Document, at: tape.Node_Index) -> u64 #no_bounds_check {
+	h := u64(1)
 	// Plain decimal floats/exponents bypass `tape.node_number` (which would parse f64 only to discard it and re-parse decimal).
 	sp := doc.nodes[at].spelling
 	if intrinsics.expect(sp != 0, false) && sp & tape.NUMBER_KIND == 0 && sp & (tape.NUMBER_EXP | tape.NUMBER_POINT | (31 << 9)) != 0 && doc.format != nil && .Binary not_in doc.format.caps {
-		if h, ok := hash_plain_decimal(d, doc, at); ok {
-			return h
+		if dh, ok := hash_plain_decimal(d, doc, at); ok {
+			h = dh
+			return h if d.opts.seed == 0 else spell.mix64(h ~ d.opts.seed)
 		}
 	}
 	n, _ := tape.node_number(doc, at)
 	switch n.kind {
 	case .Int:
-		return spell.mix64(n.bits)
+		h = spell.mix64(n.bits)
 	case .Uint:
 		if n.bits <= u64(max(i64)) {
-			return spell.mix64(n.bits)
+			h = spell.mix64(n.bits)
+		} else {
+			h = spell.residue_hash(false, spell.residue(u128(n.bits)))
 		}
-		return spell.residue_hash(false, spell.residue(u128(n.bits)))
 	case .Float, .Wide:
-		return hash_number_slow(d, doc, at, n)
+		h = hash_number_slow(d, doc, at, n)
 	}
-	return 1
+	return h if d.opts.seed == 0 else spell.mix64(h ~ d.opts.seed)
 }

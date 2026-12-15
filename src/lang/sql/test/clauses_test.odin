@@ -1,6 +1,10 @@
 package sql_tests
 
 import "core:testing"
+import "stury:formats/json"
+import "stury:lang/sql"
+import "stury:lib/core/tape"
+import "stury:lib/query"
 import "stury:testkit"
 
 @(test)
@@ -214,4 +218,83 @@ sql_param_limit_offset_and_unknown_from :: proc(t: ^testing.T) {
 
 	// 2. Unknown table names in FROM fail instead of aliasing main input.
 	expect_sql_compile_err(t, {`SELECT id FROM nope`}, .Semantic)
+}
+
+@(test)
+sql_seeded_group_by_distinct_and_merge :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Single-run `GROUP BY` + `COUNT(DISTINCT v)` under randomized heap seed.
+	{
+		prog_d, cerr_d := sql.compile(`SELECT k, COUNT(DISTINCT v) AS dv, SUM(v) AS sv FROM _ GROUP BY k ORDER BY k`)
+		defer sql.destroy_compile_error(&cerr_d)
+		testing.expect_value(t, cerr_d.kind, sql.Error_Kind.None)
+		defer sql.destroy_program(prog_d)
+
+		hs: query.Heap
+		query.heap_init(&hs, context.allocator, seed = tape.random_seed())
+		defer {
+			testing.expect_value(t, query.heap_live(&hs), u64(0))
+			query.heap_destroy(&hs)
+		}
+		doc_s, err_s := json.build(transmute([]u8)string(`[{"k":"a","v":10},{"k":"b","v":1},{"k":"a","v":10},{"k":"a","v":20},{"k":"b","v":1}]`), .Json, {seed = hs.seed}, context.allocator)
+		testing.expect_value(t, err_s, nil)
+		val_s, _ := query.document_value(&hs, doc_s, true)
+		defer query.release(&hs, val_s)
+
+		rs: sql.Run
+		testing.expect_value(t, sql.run_init(&rs, prog_d, &hs, nil), sql.Run_End.Done)
+		defer sql.run_destroy(&rs)
+		testing.expect_value(t, sql.run_doc(&rs, val_s, is_framed_row = false, emit = nil, data = nil), sql.Run_End.Done)
+		cold := Collected{h = &hs, alloc = context.allocator}
+		defer destroy_collected(&cold)
+		testing.expect_value(t, sql.run_finish(&rs, collect_cb, &cold), sql.Run_End.Done)
+		testing.expect_value(t, len(cold.rows), 2)
+		if len(cold.rows) == 2 {
+			testing.expect_value(t, cold.rows[0], `{"k":"a","dv":2,"sv":40}`)
+			testing.expect_value(t, cold.rows[1], `{"k":"b","dv":1,"sv":2}`)
+		}
+	}
+
+	// 2. Parallel algebraic `Group_Table` merge (`run_merge_groups`) across heaps with DIFFERENT seeds.
+	prog, cerr := sql.compile(`SELECT k, COUNT(*) AS cnt, SUM(v) AS sv FROM _ GROUP BY k ORDER BY k`)
+	defer sql.destroy_compile_error(&cerr)
+	testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+	defer sql.destroy_program(prog)
+
+	h1, h2: query.Heap
+	query.heap_init(&h1, context.allocator, seed = 0x1111_2222_3333_4444)
+	query.heap_init(&h2, context.allocator, seed = tape.random_seed())
+	defer {
+		testing.expect_value(t, query.heap_live(&h1), u64(0))
+		testing.expect_value(t, query.heap_live(&h2), u64(0))
+		query.heap_destroy(&h1)
+		query.heap_destroy(&h2)
+	}
+
+	d1, e1 := json.build(transmute([]u8)string(`[{"k":"a","v":10},{"k":"b","v":1},{"k":"a","v":10}]`), .Json, {seed = h1.seed}, context.allocator)
+	d2, e2 := json.build(transmute([]u8)string(`[{"k":"a","v":20},{"k":"b","v":1},{"k":"c","v":5}]`), .Json, {seed = h2.seed}, context.allocator)
+	testing.expect(t, e1 == nil && e2 == nil)
+	v1, _ := query.document_value(&h1, d1, true); defer query.release(&h1, v1)
+	v2, _ := query.document_value(&h2, d2, true); defer query.release(&h2, v2)
+
+	r1, r2: sql.Run
+	testing.expect_value(t, sql.run_init(&r1, prog, &h1, nil), sql.Run_End.Done)
+	testing.expect_value(t, sql.run_init(&r2, prog, &h2, nil), sql.Run_End.Done)
+	defer sql.run_destroy(&r1)
+	defer sql.run_destroy(&r2)
+
+	testing.expect_value(t, sql.run_doc(&r1, v1, is_framed_row = false, emit = nil, data = nil), sql.Run_End.Done)
+	testing.expect_value(t, sql.run_doc(&r2, v2, is_framed_row = false, emit = nil, data = nil), sql.Run_End.Done)
+	testing.expect_value(t, sql.run_merge_groups(&r1, &r2), sql.Run_End.Done)
+
+	col := Collected{h = &h1, alloc = context.allocator}
+	defer destroy_collected(&col)
+	testing.expect_value(t, sql.run_finish(&r1, collect_cb, &col), sql.Run_End.Done)
+	testing.expect_value(t, len(col.rows), 3)
+	if len(col.rows) == 3 {
+		testing.expect_value(t, col.rows[0], `{"k":"a","cnt":3,"sv":40}`)
+		testing.expect_value(t, col.rows[1], `{"k":"b","cnt":2,"sv":2}`)
+		testing.expect_value(t, col.rows[2], `{"k":"c","cnt":1,"sv":5}`)
+	}
 }

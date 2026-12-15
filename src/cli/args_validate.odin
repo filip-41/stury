@@ -385,6 +385,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{cmd == .Run && o.jsonpath && !o.follow && (o.skip_bad || o.quarantine != ""), "--skip-bad and --quarantine cannot be combined with --jsonpath (except with --follow)"},
 		{cmd == .Run && o.jsonpath && (len(o.vars) > 0 || len(o.lib_dirs) > 0), "--arg/--argjson/--rawfile/--slurpfile and -L cannot be combined with --jsonpath"},
 		{o.xinclude_base != "" && !o.xinclude, "--xinclude-base requires --xinclude"},
+		{o.xinclude && cmd == .Edit, "--xinclude cannot be combined with edit (expanding external includes would flatten them into one output)"},
 		{o.xinclude && (has_cf || cmd == .Completions || cmd == .Config || cmd == .Serve || is_sample || cmd == .Inspect || (cmd == .Schema && sv == .Odin)), "--xinclude does not apply to this command"},
 		{o.compress_level_set && o.compress == .None, "--compress-level requires --compress"},
 		{o.compress != .None && (is_check || cmd == .Config || cmd == .Serve || cmd == .Completions), "--compress does not apply to this command"},

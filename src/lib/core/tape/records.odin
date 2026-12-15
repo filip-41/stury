@@ -105,7 +105,7 @@ Records :: struct {
 	allocator:  runtime.Allocator,
 }
 
-#assert(size_of(rawptr) != 8 || size_of(Records) == 384)
+#assert(size_of(rawptr) != 8 || size_of(Records) == 392)
 #assert(size_of(rawptr) != 8 || offset_of(Records, key) == 64)
 
 // The batch reads of the records of one spec of a format, as its own records reads read them.

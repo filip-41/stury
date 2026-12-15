@@ -959,3 +959,48 @@ builder_dups_partial_container_key_and_range_stamp :: proc(t: ^testing.T) {
 	testing.expect_value(t, build.builder_dups(&doc_last, .Last, &MOCK_RULES), nil)
 	testing.expect(t, .Dropped in doc_last.flags)
 }
+
+@(test)
+builder_dups_seeded_hash_semantics :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	sb: strings.Builder
+	strings.builder_init(&sb)
+	defer strings.builder_destroy(&sb)
+	strings.write_byte(&sb, '{')
+	for i in 0 ..< 40 {
+		if i > 0 {
+			strings.write_byte(&sb, ',')
+		}
+		fmt.sbprintf(&sb, `"k_%02d":%d`, i, i)
+	}
+	strings.write_string(&sb, `,"k_17":999}`)
+	text := strings.to_string(sb)
+
+	for seed in ([]u64{0xDEAD_BEEF_1122_3344, tape.random_seed()}) {
+		doc_ref, err_ref := mock_build_doc(text, tape.Options{seed = seed})
+		testing.expect_value(t, err_ref, nil)
+		defer tape.destroy(&doc_ref)
+		dup_err := build.builder_dups(&doc_ref, .Refuse, &MOCK_RULES, seed)
+		df, is_df := dup_err.(tape.Fault)
+		testing.expect(t, is_df && df.kind == .Duplicate_Key)
+
+		doc_first, err_first := mock_build_doc(text, tape.Options{dups = .First, seed = seed})
+		testing.expect_value(t, err_first, nil)
+		defer tape.destroy(&doc_first)
+		testing.expect_value(t, build.builder_dups(&doc_first, .First, &MOCK_RULES, seed), nil)
+		testing.expect(t, .Dropped in doc_first.flags)
+		first_n, first_p, first_aerr := tape.length(tape.Reader{doc = &doc_first}, 0, context.allocator)
+		testing.expect(t, first_aerr == nil && first_p == .Found && first_n == 40)
+		val_first, pres_first := tape.member(tape.Reader{doc = &doc_first}, 0, "k_17")
+		testing.expect(t, pres_first == .Found && node_text_raw(&doc_first, val_first) == "17")
+
+		doc_last, err_last := mock_build_doc(text, tape.Options{dups = .Last, seed = seed})
+		testing.expect_value(t, err_last, nil)
+		defer tape.destroy(&doc_last)
+		testing.expect_value(t, build.builder_dups(&doc_last, .Last, &MOCK_RULES, seed), nil)
+		testing.expect(t, .Dropped in doc_last.flags)
+		val_node, pres := tape.member(tape.Reader{doc = &doc_last}, 0, "k_17")
+		testing.expect(t, pres == .Found && node_text_raw(&doc_last, val_node) == "999")
+	}
+}

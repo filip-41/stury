@@ -191,7 +191,7 @@ row_member_ext :: #force_inline proc "contextless" (doc: ^Document, ext: ^Tabula
 			if intrinsics.expect(t.slots_len == 0, false) {
 				return row_member_linear(doc, t, at, name, dups)
 			}
-			h := text_hash_short(raw_data(name), len(name))
+			h := text_hash_short(raw_data(name), len(name), ext.seed)
 			slots := raw_data(ext.slots)[uint(t.slots_lo):]
 			keys := raw_data(ext.keys)[uint(t.keys_lo):]
 			src := raw_data(doc.src)
@@ -261,9 +261,10 @@ row_member :: proc "contextless" (doc: ^Document, t: Table, at: Node_Index, name
 	keys := table_keys_at(doc, t.keys_lo, t.keys_n)
 	// Hash slots map each distinct key to its first column; under `.Last` on duplicate headers, a hit bounds the reverse scan.
 	if t.slots_len != 0 {
-		slots := doc.ext.format.(Tabular_Ext).slots[t.slots_lo:][:t.slots_len]
+		ext := &doc.ext.format.(Tabular_Ext)
+		slots := ext.slots[t.slots_lo:][:t.slots_len]
 		mask := t.slots_len - 1
-		for i := text_hash(transmute([]u8)name) & mask; slots[i] != 0; i = (i + 1) & mask {
+		for i := text_hash(transmute([]u8)name, ext.seed) & mask; slots[i] != 0; i = (i + 1) & mask {
 			col := Node_Index(slots[i]) - 1
 			if doc_names(doc, keys[col], name) {
 				if int(col) >= cells {
@@ -409,6 +410,7 @@ make_tabular_ext :: proc(
 	nrows: int,
 	allocator: runtime.Allocator,
 	sheet: ^Sheet_Map = nil,
+	seed: u64 = 0,
 ) -> (ext: ^Doc_Ext, err: runtime.Allocator_Error) {
 	ncols := len(keys)
 	if u64(ncols) > u64(max(u32)) {
@@ -465,7 +467,7 @@ make_tabular_ext :: proc(
 	if slots_len > 0 {
 		mask := u32(slots_len - 1)
 		next_k: for k, ci in placed_keys {
-			h := lax_key_hash(backing, k) & mask
+			h := lax_key_hash(backing, k, seed) & mask
 			for ; placed_slots[h] != 0; h = (h + 1) & mask {
 				other := placed_keys[placed_slots[h] - 1]
 				if lax_same_text(backing, k, backing, other) {
@@ -502,6 +504,7 @@ make_tabular_ext :: proc(
 		keys   = placed_keys,
 		slots  = placed_slots,
 		dups   = dups,
+		seed   = seed,
 	}
 	return ext, nil
 }

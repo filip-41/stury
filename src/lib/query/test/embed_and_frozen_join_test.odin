@@ -1,6 +1,7 @@
 package query_test
 
 import "base:runtime"
+import "core:fmt"
 import "core:slice"
 import "core:strings"
 import "core:sync"
@@ -498,4 +499,142 @@ scan_embed_raw_profiles_raw_hashes_nesting_and_errors :: proc(t: ^testing.T) {
 	dres, dmatch := query.scan_embed_raw(transmute([]u8)deep, "jq", 3, false, max_depth = 2)
 	testing.expect(t, dmatch)
 	testing.expect_value(t, dres.err, query.Embed_Scan_Error.Depth_Exceeded)
+}
+
+@(test)
+keyed_heap_seed_objects_hashes_and_frozen_index :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	ALT_SEED :: u64(0xA5A5_5A5A_1234_5678)
+	RAND_SEED := tape.random_seed()
+	testing.expect(t, RAND_SEED != 0)
+
+	h0, h_alt, h_rand: query.Heap
+	query.heap_init(&h0, context.allocator, seed = 0)
+	query.heap_init(&h_alt, context.allocator, seed = ALT_SEED)
+	query.heap_init(&h_rand, context.allocator, seed = RAND_SEED)
+	defer {
+		testing.expect_value(t, query.heap_live(&h0), u64(0))
+		testing.expect_value(t, query.heap_live(&h_alt), u64(0))
+		testing.expect_value(t, query.heap_live(&h_rand), u64(0))
+		query.heap_destroy(&h0)
+		query.heap_destroy(&h_alt)
+		query.heap_destroy(&h_rand)
+	}
+
+	// 1. Scalar hashes vary by seed while preserving cross-numeric equality (`1 == 1.0`).
+	sv, sv_st := query.text_value(&h0, "collision_probe")
+	testing.expect_value(t, sv_st, query.Status.Ok)
+	defer query.release(&h0, sv)
+	h0_s, hs0 := query.hash(&h0, sv)
+	h_alt_s, hsa := query.hash(&h_alt, sv)
+	h_rand_s, hsr := query.hash(&h_rand, sv)
+	testing.expect(t, hs0 == .Ok && hsa == .Ok && hsr == .Ok)
+	testing.expect(t, h0_s != h_alt_s && h0_s != h_rand_s)
+
+	h1_i, st1i := query.hash(&h_alt, query.int_value(1))
+	h1_f, st1f := query.hash(&h_alt, query.double_value(1.0))
+	testing.expect(t, st1i == .Ok && st1f == .Ok && h1_i == h1_f)
+	h42_i, st42i := query.hash(&h_rand, query.int_value(42))
+	h42_f, st42f := query.hash(&h_rand, query.double_value(42.0))
+	testing.expect(t, st42i == .Ok && st42f == .Ok && h42_i == h42_f)
+
+	// 2. Adversarial keys colliding mod 32 under seed=0 disperse across >= 10 buckets under ALT_SEED & RAND_SEED.
+	colliders: [24][16]u8
+	collider_lens: [24]int
+	found := 0
+	for i := 0; found < len(colliders) && i < 100_000; i += 1 {
+		s := fmt.bprintf(colliders[found][:], "q_%d", i)
+		tv, tv_st := query.text_value(&h0, s)
+		testing.expect_value(t, tv_st, query.Status.Ok)
+		hv, h_st := query.hash(&h0, tv)
+		query.release(&h0, tv)
+		testing.expect_value(t, h_st, query.Status.Ok)
+		if (hv & 31) == 0 {
+			collider_lens[found] = len(s)
+			found += 1
+		}
+	}
+	testing.expect_value(t, found, len(colliders))
+	buckets_alt: u32
+	buckets_rand: u32
+	for i in 0 ..< found {
+		tv, tv_st := query.text_value(&h_alt, string(colliders[i][:collider_lens[i]]))
+		testing.expect_value(t, tv_st, query.Status.Ok)
+		ha, _ := query.hash(&h_alt, tv)
+		hr, _ := query.hash(&h_rand, tv)
+		query.release(&h_alt, tv)
+		buckets_alt |= u32(1) << (u32(ha) & 31)
+		buckets_rand |= u32(1) << (u32(hr) & 31)
+	}
+	pop_alt, pop_rand := 0, 0
+	for b in u32(0) ..< 32 {
+		if (buckets_alt >> b) & 1 != 0 {
+			pop_alt += 1
+		}
+		if (buckets_rand >> b) & 1 != 0 {
+			pop_rand += 1
+		}
+	}
+	testing.expectf(t, pop_alt >= 10 && pop_rand >= 10, "query hash dispersal too low: alt=%d rand=%d", pop_alt, pop_rand)
+
+	// 3. Object_Block (> SMALL_OBJECT) COW and cross-heap reads preserve object slot seeds.
+	obj, obj_st := query.make_object(&h_alt, 20)
+	testing.expect_value(t, obj_st, query.Status.Ok)
+	for i in 0 ..< 20 {
+		var_buf: [16]u8
+		ks := fmt.bprintf(var_buf[:], "k_%02d", i)
+		k_val, k_st := query.text_value(&h_alt, ks)
+		testing.expect_value(t, k_st, query.Status.Ok)
+		// `object_put` takes ownership of `k_val`.
+		put_st := query.object_put(&h_alt, &obj, k_val, query.int_value(i64(i)))
+		testing.expect_value(t, put_st, query.Status.Ok)
+	}
+	// Shared reference triggers `own_object` COW clone while preserving existing slot seed and keys.
+	cow := query.retain(obj)
+	k_extra, ke_st := query.text_value(&h_alt, "extra")
+	testing.expect_value(t, ke_st, query.Status.Ok)
+	testing.expect_value(t, query.object_put(&h_alt, &cow, k_extra, query.int_value(777)), query.Status.Ok)
+
+	v_orig, ok_orig := query.member(&h_alt, obj, "k_13")
+	n_orig, ok_ni := query.as_i64(v_orig)
+	testing.expect(t, ok_orig == .Ok && ok_ni && n_orig == 13)
+	query.release(&h_alt, v_orig)
+
+	// Cross-heap lookup on `obj` using `h_rand` (different heap seed) still uses `obj`'s own slot seed.
+	v_cross, ok_cross := query.member(&h_rand, obj, "k_19")
+	n_cross, ok_nc := query.as_i64(v_cross)
+	testing.expect(t, ok_cross == .Ok && ok_nc && n_cross == 19)
+	query.release(&h_alt, v_cross)
+
+	v_cow, ok_cow := query.member(&h_alt, cow, "k_13")
+	n_cow, ok_ncow := query.as_i64(v_cow)
+	testing.expect(t, ok_cow == .Ok && ok_ncow && n_cow == 13)
+	query.release(&h_alt, v_cow)
+	v_extra, ok_extra := query.member(&h_alt, cow, "extra")
+	n_extra, ok_ne := query.as_i64(v_extra)
+	testing.expect(t, ok_extra == .Ok && ok_ne && n_extra == 777)
+	query.release(&h_alt, v_extra)
+	v_miss, miss_st := query.member(&h_alt, obj, "extra")
+	testing.expect(t, miss_st == .Ok && v_miss.kind == .Absent)
+	query.release(&h_alt, obj)
+	query.release(&h_alt, cow)
+
+	// 4. Frozen `Hash_Index` built on `h_alt` probes accurately from a DIFFERENT-seed `h_rand`.
+	idx: query.Hash_Index
+	query.hash_index_init(&idx, &h_alt)
+	defer query.hash_index_destroy(&idx)
+	for i in 0 ..< 4 {
+		k_row, kr_st := query.text_value(&h_alt, i % 2 == 0 ? "even" : "odd")
+		testing.expect_value(t, kr_st, query.Status.Ok)
+		testing.expect_value(t, query.hash_index_add_ordinal(&idx, k_row, query.int_value(i64(i)), u32(i)), query.Status.Ok)
+		query.release(&h_alt, k_row)
+	}
+	testing.expect_value(t, query.hash_index_freeze(&idx, drop_packed_rows = true), query.Status.Ok)
+
+	probe_k, pk_st := query.text_value(&h_rand, "even")
+	testing.expect_value(t, pk_st, query.Status.Ok)
+	defer query.release(&h_rand, probe_k)
+	hits, hit_st := query.hash_index_lookup_indices(&idx, &h_rand, probe_k)
+	testing.expect(t, hit_st == .Ok && len(hits) == 2 && hits[0] == 0 && hits[1] == 2)
 }

@@ -272,12 +272,13 @@ key_hash_with :: proc "contextless" (
 	t: tape.Token,
 	$dec: proc "contextless" ([]u8, tape.Node, []u8, ^tape.Format_Ext) -> (string, bool),
 	raw_if_undecoded := false,
+	seed: u64 = 0,
 ) -> u32 {
 	buf: [512]u8 = ---
 	if s, ok := decode_token(src, t, buf[:], dec, raw_if_undecoded); ok {
-		return tape.text_hash(transmute([]u8)s)
+		return tape.text_hash(transmute([]u8)s, seed)
 	}
-	return tape.text_hash(src[t.lo:][:t.n])
+	return tape.text_hash(src[t.lo:][:t.n], seed)
 }
 
 // ---------------------------------------------------------------------------
@@ -301,8 +302,8 @@ same_text_raw :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: t
 	return t.n == o.n && string(src[t.lo:][:t.n]) == string(other[o.lo:][:o.n])
 }
 
-key_hash_raw :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
-	return tape.text_hash(src[t.lo:][:t.n])
+key_hash_raw :: proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32 {
+	return tape.text_hash(src[t.lo:][:t.n], seed)
 }
 
 // ---------------------------------------------------------------------------
@@ -328,8 +329,8 @@ same_text_json :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: 
 	return same_text_with(src, t, other, o, decode_json, false, false)
 }
 
-key_hash_json :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
-	return key_hash_with(src, t, decode_json, false)
+key_hash_json :: proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32 {
+	return key_hash_with(src, t, decode_json, false, seed)
 }
 
 // Locates the closing `}` or `]` byte offset (exclusive) for a JSON-like container node (skipping `//` comments).
@@ -407,9 +408,9 @@ same_text_markup :: proc "contextless" (src: []u8, a: tape.Token, other: []u8, b
 	return sa == sb
 }
 
-key_hash_markup :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
+key_hash_markup :: proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32 {
 	s := tape.TEXT_KEY if tape.is_text_key(t) else string(src[t.lo:][:t.n])
-	return tape.text_hash(transmute([]u8)s)
+	return tape.text_hash(transmute([]u8)s, seed)
 }
 
 same_text_markup_ci :: proc "contextless" (src: []u8, a: tape.Token, other: []u8, b: tape.Token) -> bool {
@@ -418,9 +419,9 @@ same_text_markup_ci :: proc "contextless" (src: []u8, a: tape.Token, other: []u8
 	return name_eq_ci(sa, sb)
 }
 
-key_hash_markup_ci :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
+key_hash_markup_ci :: proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32 {
 	if tape.is_text_key(t) {
-		return tape.text_hash(transmute([]u8)string(tape.TEXT_KEY))
+		return tape.text_hash(transmute([]u8)string(tape.TEXT_KEY), seed)
 	}
 	buf: [128]u8 = ---
 	raw := src[t.lo:][:t.n]
@@ -430,5 +431,5 @@ key_hash_markup_ci :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
 		if c >= 'A' && c <= 'Z' { c |= 0x20 }
 		buf[i] = c
 	}
-	return tape.text_hash(buf[:n])
+	return tape.text_hash(buf[:n], seed)
 }

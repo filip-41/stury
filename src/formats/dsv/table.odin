@@ -94,11 +94,11 @@ finish_table :: proc(doc: ^tape.Document, opts: Options, cut := false) -> tape.E
 			table.width = 0
 		}
 	}
-	repeat := fill_slots(doc, keys, ext.slots)
+	repeat := fill_slots(doc, keys, ext.slots, opts.seed)
 	table.unique_keys = b32(len(keys) > 0 && repeat < 0)
 	d, _ := opts.format.(tape.Dsv_Options)
 	d.delimiter = spec_delimiter(spec_of(doc.format), d.delimiter)
-	ext.dups, ext.options = dups, d
+	ext.dups, ext.options, ext.seed = dups, d, opts.seed
 	if (doc.format.dups if dups == .Default else dups) == .Refuse && repeat >= 0 && keys[repeat].spelling & tape.SPELLING_PLACED == 0 {
 		at := key_start(doc.src, keys[repeat])
 		tape.destroy(doc)
@@ -128,7 +128,7 @@ repeat_first :: proc(err: tape.Error, src: []u8, $S: Spec, p: Pass_Options, keys
 	if err_at <= u64(end) {
 		return err
 	}
-	at, found, oom := header_repeat(src, S, keys, allocator)
+	at, found, oom := header_repeat(src, S, keys, allocator, opts.seed)
 	if oom != nil {
 		return oom
 	}
@@ -137,8 +137,8 @@ repeat_first :: proc(err: tape.Error, src: []u8, $S: Spec, p: Pass_Options, keys
 
 // The duplicate-key fault (or OOM) among header `keys` of `src`, or nil.
 @(private, cold)
-repeat_fault :: proc(src: []u8, $S: Spec, keys: []tape.Token, allocator: runtime.Allocator) -> tape.Error {
-	at, found, oom := header_repeat(src, S, keys, allocator)
+repeat_fault :: proc(src: []u8, $S: Spec, keys: []tape.Token, allocator: runtime.Allocator, seed: u64 = 0) -> tape.Error {
+	at, found, oom := header_repeat(src, S, keys, allocator, seed)
 	if oom != nil {
 		return oom
 	}
@@ -148,7 +148,7 @@ repeat_fault :: proc(src: []u8, $S: Spec, keys: []tape.Token, allocator: runtime
 // Returns the offset of the first header key of `keys`, cells of `src`, that repeats an earlier one, and whether there
 // is one. A key named by its place repeats none.
 @(private = "file", cold)
-header_repeat :: proc(src: []u8, $S: Spec, keys: []tape.Token, allocator: runtime.Allocator) -> (at: u64, found: bool, err: runtime.Allocator_Error) {
+header_repeat :: proc(src: []u8, $S: Spec, keys: []tape.Token, allocator: runtime.Allocator, seed: u64 = 0) -> (at: u64, found: bool, err: runtime.Allocator_Error) {
 	n := slots_for(len(keys))
 	slots, e := make([]u32, n, allocator)
 	if err = hook.took(e, raw_data(slots), n); err != nil {
@@ -156,7 +156,7 @@ header_repeat :: proc(src: []u8, $S: Spec, keys: []tape.Token, allocator: runtim
 	}
 	defer delete(slots, allocator)
 	doc := tape.Document{src = src, format = &FORMATS[S]}
-	if r := fill_slots(&doc, keys, slots); r >= 0 && keys[r].spelling & tape.SPELLING_PLACED == 0 {
+	if r := fill_slots(&doc, keys, slots, seed); r >= 0 && keys[r].spelling & tape.SPELLING_PLACED == 0 {
 		return key_start(src, keys[r]), true, nil
 	}
 	return
@@ -167,13 +167,13 @@ header_repeat :: proc(src: []u8, $S: Spec, keys: []tape.Token, allocator: runtim
 @(private, cold)
 refuse_repeat :: proc(src: []u8, $S: Spec, opts: Options, allocator: runtime.Allocator) -> tape.Error {
 	p := options_resolved(S, opts)
-	return nil if !refuses_dups(S, opts.dups) || opts.pieces != nil || p.no_header else header_fault(src, S, p, allocator)
+	return nil if !refuses_dups(S, opts.dups) || opts.pieces != nil || p.no_header else header_fault(src, S, p, allocator, opts.seed)
 }
 
 // The fault of a repeated name among the header's keys of `src`, a text that holds the header's line, or nil. A header
 // that itself faults gives none, the read reporting that fault.
 @(private, cold)
-header_fault :: proc(src: []u8, $S: Spec, p: Pass_Options, allocator: runtime.Allocator) -> tape.Error {
+header_fault :: proc(src: []u8, $S: Spec, p: Pass_Options, allocator: runtime.Allocator, seed: u64 = 0) -> tape.Error {
 	room: [FRAME_KEYS]tape.Token
 	ctx := context
 	keys := header_keys(header_cells(src, S, p.delim, p.comment), room[:], allocator, &ctx) or_return
@@ -187,7 +187,7 @@ header_fault :: proc(src: []u8, $S: Spec, p: Pass_Options, allocator: runtime.Al
 	if err != nil || width < 2 {
 		return nil
 	}
-	return repeat_fault(src, S, keys[:min(width, len(keys))], allocator)
+	return repeat_fault(src, S, keys[:min(width, len(keys))], allocator, seed)
 }
 
 // The slots of a table of `keys` keys: a power of two at least twice them.
@@ -226,7 +226,7 @@ last_row :: proc(doc: ^tape.Document) -> tape.Node_Index {
 // Fills `slots`, a power of two of them or none, by hash with each key's column plus one, for the first column of each
 // key only. Returns the column of the first key that repeats an earlier one, or -1.
 @(private = "file")
-fill_slots :: proc(doc: ^tape.Document, keys: []tape.Node, slots: []u32) -> int {
+fill_slots :: proc(doc: ^tape.Document, keys: []tape.Node, slots: []u32, seed: u64 = 0) -> int {
 	f := doc.format
 	if len(slots) == 0 {
 		for k, i in keys {
@@ -241,7 +241,7 @@ fill_slots :: proc(doc: ^tape.Document, keys: []tape.Node, slots: []u32) -> int 
 	repeat := -1
 	mask := u32(len(slots) - 1)
 	next: for k, col in keys {
-		i := f.key_hash(doc.src, k) & mask
+		i := tape.token_key_hash(doc.src, f, k, seed) & mask
 		for ; slots[i] != 0; i = (i + 1) & mask {
 			if same_key(f, doc.src, k, keys[slots[i] - 1]) {
 				if repeat < 0 {

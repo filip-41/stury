@@ -208,13 +208,13 @@ radix_decimal_to :: proc "contextless" (digits: []u8, base: u64, neg: bool, buf:
 }
 
 @(private)
-key_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 #no_bounds_check {
-	if !tape.text_decodes(t) { return tape.text_hash(src[t.lo:][:t.n]) }
+key_hash :: proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32 #no_bounds_check {
+	if !tape.text_decodes(t) { return tape.text_hash(src[t.lo:][:t.n], seed) }
 	if t.kind != .Bytes && (t.kind != .String || t.n <= 256) && (t.kind != .Plain || t.n <= 256) && (t.kind != .Number || t.n <= 400) {
 		stack: [512]u8 = ---
-		if s, ok := text_decoded(src, t, stack[:], nil); ok { return tape.text_hash(transmute([]u8)s) }
+		if s, ok := text_decoded(src, t, stack[:], nil); ok { return tape.text_hash(transmute([]u8)s, seed) }
 	}
-	x := tape.text_hasher()
+	x := tape.text_hasher(seed)
 	emit_slice(src, t, &x, proc "contextless" (state: rawptr, b: u8) -> bool {
 		tape.text_hash_byte((^tape.Text_Hasher)(state), b)
 		return true

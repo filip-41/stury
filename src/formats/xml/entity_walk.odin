@@ -316,10 +316,7 @@ tag_has :: proc "contextless" (w: ^Walk($H, $LAX), name: [^]u8, n: u64) -> bool 
 		return false
 	}
 	cap := w.table_cap
-	h := u64(14695981039346656037)
-	for b in name[:n] {
-		h = (h ~ u64(b)) * 1099511628211
-	}
+	h := u64(tape.text_hash(name[:n], w.seed))
 	for i := h & (cap - 1); ; i = (i + 1) & (cap - 1) {
 		if w.table[i].p == nil {
 			return false

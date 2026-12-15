@@ -153,7 +153,7 @@ group_table_feed :: proc(run: ^Run, s: ^Select_Stmt, gt: ^Group_Table, tuple: []
 		}
 	}
 
-	kh := u64(0x9e3779b97f4a7c15)
+	kh := u64(0x9e3779b97f4a7c15) ~ h.seed
 	for ge, i in s.group_by {
 		kv, kok := eval_operand_borrowed(&run.ec, ge)
 		if !kok {

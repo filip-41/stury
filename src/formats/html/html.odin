@@ -183,7 +183,7 @@ build_finish :: proc(doc: ^tape.Document, opts: Options, rules: ^tape.Rules) -> 
 		orig = o
 		for en, i in bctx.kept.ends { orig[i] = {doc.nodes[en.node - 1].lo, doc.nodes[en.node].lo, doc.nodes[en.node - 1].spelling, en.end} }
 	}
-	if e := build.builder_dups(doc, opts.dups, rules); e != nil { return e }
+	if e := build.builder_dups(doc, opts.dups, rules, opts.seed); e != nil { return e }
 	if track_dups && .Dropped in doc.flags { remap_end_entries(doc, orig, &bctx.kept) }
 	if !seal_state(doc, &bctx.kept, doc.allocator) {
 		tape.destroy(doc)

@@ -187,7 +187,7 @@ build_parts :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocato
 		walk_part(src, parts, k, s, opts, (^Part_Plan)(data))
 	}
 	finish :: proc(doc: ^tape.Document, segs: []build.Segment, opts: Options, data: rawptr) -> tape.Error {
-		build.segments_dups(doc, segs, opts.dups, &RULES, opts.runner) or_return
+		build.segments_dups(doc, segs, opts.dups, &RULES, opts.runner, opts.seed) or_return
 		return keep_scopes(doc, true)
 	}
 	return build.parts_build(src, &FORMATS[S], &RULES, parts, opts, 0, allocator, caller, walk, finish, &plan)

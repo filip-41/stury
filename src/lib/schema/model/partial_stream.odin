@@ -1,6 +1,7 @@
 // Resumable incremental `Partial_Stream` lifecycle, state initialization, and streaming feed driver.
 package model
 
+import "base:intrinsics"
 import "base:runtime"
 import "stury:lib/base/regex"
 import "stury:lib/core/hook"
@@ -173,7 +174,7 @@ partial_feed_one :: proc(
 		if !st.mv.plan.can_stream || policy == .Group || policy == .Last || (policy == .First && plan_needs_fallback_non_refuse(st.mv.plan)) {
 			ps.flags += {.Use_Fallback}
 		}
-		partial_start_state(st, ps, format, policy, H)
+		partial_start_state(st, ps, format, policy, walk_opts, H)
 		ps.flags += {.Started}
 	} else if ps.format != format {
 		return partial_fail_stream(st, ps, true, Model_Error{kind = .Bad_Option, want = {text = "format"}})
@@ -200,7 +201,7 @@ plan_needs_fallback_non_refuse :: proc(plan: ^Type_Plan) -> bool {
 }
 
 @(private = "file")
-partial_start_state :: proc(st: ^Partial_Stream_Core, ps: ^Partial_State, format: ^tape.Format, policy: tape.Duplicates, $H: typeid) {
+partial_start_state :: proc(st: ^Partial_Stream_Core, ps: ^Partial_State, format: ^tape.Format, policy: tape.Duplicates, walk_opts: $WOpts, $H: typeid) {
 	if .Use_Fallback in ps.flags {
 		ps.out_alloc = st.caller_alloc
 		ps.scr_alloc = st.opts.scratch if st.opts.scratch.procedure != nil else st.caller_alloc
@@ -247,7 +248,11 @@ partial_start_state :: proc(st: ^Partial_Stream_Core, ps: ^Partial_State, format
 
 	when H == Partial_Refusing_Hook {
 		ps.refusing.expected = &ps.memo
-		hook.open_keys_init(&ps.refusing.open_keys, ps.ok_room[:], nil, format, scr_alloc, &h.ctx)
+		open_seed: u64
+		when intrinsics.type_has_field(WOpts, "seed") {
+			open_seed = walk_opts.seed
+		}
+		hook.open_keys_init(&ps.refusing.open_keys, ps.ok_room[:], nil, format, scr_alloc, &h.ctx, open_seed)
 		ps.refusing.saved_b, ps.refusing.done_saved_b, ps.refusing.passing, ps.refusing.done_sp, ps.refusing.mode = 0, 0, 0, 0, .Active
 		ps.flags += {.Open_Keys_Ready}
 	}
@@ -315,7 +320,7 @@ partial_feed_stream :: proc(
 			partial_rollback_stream(st, ps, true)
 			ps.flags -= {.Failed}
 			ps.flags += {.Use_Fallback}
-			partial_start_state(st, ps, ps.format, ps.policy, H)
+			partial_start_state(st, ps, ps.format, ps.policy, walk_opts, H)
 			st.pieces.from = from
 			st.pieces.last = last
 			return partial_feed_fallback(st, ps, src, from, last, walk_opts, build_pieces)

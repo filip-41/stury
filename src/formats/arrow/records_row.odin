@@ -100,7 +100,7 @@ build_row_doc :: proc(
 			root_close = u64(len(backing)),
 			allocator  = balloc,
 		}
-		if derr := build.builder_dups(&doc, r.opts.dups, nil); derr != nil {
+		if derr := build.builder_dups(&doc, r.opts.dups, nil, r.opts.seed); derr != nil {
 			return {}, derr
 		}
 		return doc, nil
@@ -161,7 +161,7 @@ build_row_doc :: proc(
 		root_close = u64(len(backing)),
 		allocator  = balloc,
 	}
-	if derr := build.builder_dups(&doc, r.opts.dups, nil); derr != nil {
+	if derr := build.builder_dups(&doc, r.opts.dups, nil, r.opts.seed); derr != nil {
 		return {}, derr
 	}
 	return doc, nil

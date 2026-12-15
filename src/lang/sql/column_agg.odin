@@ -265,7 +265,7 @@ feed_column_batch :: proc(run: ^Run, batch: ^tape.Column_Batch) -> Run_End {
 		if !tick_step(&run.ec) {
 			return run.ec.end
 		}
-		kh := u64(0x9e3779b97f4a7c15)
+		kh := u64(0x9e3779b97f4a7c15) ~ h.seed
 		for ci, gi2 in group_idx {
 			kv, kend := column_batch_scalar(run, batch, ci, r)
 			if kend != .Done {

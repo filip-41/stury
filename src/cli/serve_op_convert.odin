@@ -201,7 +201,7 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 	}
 	defer delete(raw_data, balloc)
 
-	ro := tape.Options{budget = eff_budget, dups = dups}
+	ro := tape.Options{budget = eff_budget, dups = dups, seed = tape.random_seed()}
 	if eff_budget.memory > 0 { ro.scratch = balloc }
 	if !serve_apply_sheet_opts(&sheet_opts, from_spec, nil, &ro, w, id_raw, alloc) { return }
 	in_doc, dok := serve_build_doc(raw_data, from_spec, ro, &bguard, w, id_raw, balloc, alloc)

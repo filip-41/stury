@@ -1608,3 +1608,136 @@ edit_multidoc_prefix_frontmatter_dots_patch_and_seq_guard :: proc(t: ^testing.T)
 		testing.expect(t, strings.contains(rp.stderr, "0x1E"), rp.stderr)
 	}
 }
+
+@(test)
+edit_and_fmt_in_place_two_phase_rollback_and_digest_guard :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	count_tmp_files :: proc(d: string) -> int {
+		entries, err := os.read_all_directory_by_path(d, context.allocator)
+		if err != nil { return -1 }
+		defer os.file_info_slice_delete(entries, context.allocator)
+		n := 0
+		for e in entries {
+			if strings.has_prefix(e.name, ".stury-") && strings.has_suffix(e.name, ".tmp") {
+				n += 1
+			}
+		}
+		return n
+	}
+
+	// 1. Multi-file `edit -i` mid-batch failure (parse error in 2nd file) leaves ALL files untouched and cleans `.tmp`.
+	{
+		sub := make_subdir(t, dir, "edit_roll"); defer delete(sub)
+		orig1 := "{\"a\": 1, \"keep\": true}\n"
+		orig2 := "{\"a\": 02}\n"
+		orig3 := "{\"a\": 3, \"keep\": true}\n"
+		f1 := write_tmp_str(t, sub, "f1.json", orig1); defer delete(f1)
+		f2 := write_tmp_str(t, sub, "f2.json", orig2); defer delete(f2)
+		f3 := write_tmp_str(t, sub, "f3.json", orig3); defer delete(f3)
+
+		re := invoke({"edit", "-i", `.a = 99`, f1, f2, f3}); defer run_out_destroy(&re)
+		testing.expect(t, re.code != 0, "expected mid-batch edit -i to fail")
+		testing.expect_value(t, count_tmp_files(sub), 0)
+
+		b1, e1 := os.read_entire_file(f1, context.allocator); testing.expect_value(t, e1, nil); defer delete(b1)
+		b2, e2 := os.read_entire_file(f2, context.allocator); testing.expect_value(t, e2, nil); defer delete(b2)
+		b3, e3 := os.read_entire_file(f3, context.allocator); testing.expect_value(t, e3, nil); defer delete(b3)
+		testing.expect_value(t, string(b1), orig1)
+		testing.expect_value(t, string(b2), orig2)
+		testing.expect_value(t, string(b3), orig3)
+	}
+
+	// 2. Multi-file `edit -i --patch` mid-batch failure (`test` op fails on 2nd file) rolls back 1st file cleanly.
+	{
+		sub := make_subdir(t, dir, "patch_roll"); defer delete(sub)
+		orig1 := "{\n  // keep\n  \"a\": 1,\n  \"ok\": true\n}\n"
+		orig2 := "{\n  \"a\": 1,\n  \"ok\": false\n}\n"
+		pf := write_tmp_str(t, sub, "p.json", `[{"op":"test","path":"/ok","value":true},{"op":"replace","path":"/a","value":42}]`); defer delete(pf)
+		f1 := write_tmp_str(t, sub, "p1.jsonc", orig1); defer delete(f1)
+		f2 := write_tmp_str(t, sub, "p2.jsonc", orig2); defer delete(f2)
+
+		rp := invoke({"edit", "-i", "--patch", pf, f1, f2}); defer run_out_destroy(&rp)
+		testing.expect(t, rp.code != 0, "expected mid-batch edit -i --patch to fail")
+		testing.expect_value(t, count_tmp_files(sub), 0)
+
+		b1, e1 := os.read_entire_file(f1, context.allocator); testing.expect_value(t, e1, nil); defer delete(b1)
+		b2, e2 := os.read_entire_file(f2, context.allocator); testing.expect_value(t, e2, nil); defer delete(b2)
+		testing.expect_value(t, string(b1), orig1)
+		testing.expect_value(t, string(b2), orig2)
+	}
+
+	// 3. Multi-file `fmt -i` (serial AND parallel `--threads 4`) mid-batch failure (parse & schema) leaves ALL files untouched.
+	for th in ([2]string{"1", "4"}) {
+		sub_name := strings.concatenate({"fmt_roll_", th}); defer delete(sub_name)
+		sub := make_subdir(t, dir, sub_name); defer delete(sub)
+		orig1 := "{\"b\":1,\"a\":2}\n"
+		orig2 := "{\"bad\": 01}\n"
+		orig3 := "{\"z\":9,\"a\":1}\n"
+		f1 := write_tmp_str(t, sub, "a1.json", orig1); defer delete(f1)
+		f2 := write_tmp_str(t, sub, "a2.json", orig2); defer delete(f2)
+		f3 := write_tmp_str(t, sub, "a3.json", orig3); defer delete(f3)
+
+		rf := invoke({"fmt", "--threads", th, "-i", "--sort-keys", f1, f2, f3}); defer run_out_destroy(&rf)
+		testing.expect(t, rf.code != 0, "expected mid-batch fmt -i to fail")
+		testing.expect_value(t, count_tmp_files(sub), 0)
+
+		b1, e1 := os.read_entire_file(f1, context.allocator); testing.expect_value(t, e1, nil); defer delete(b1)
+		b2, e2 := os.read_entire_file(f2, context.allocator); testing.expect_value(t, e2, nil); defer delete(b2)
+		b3, e3 := os.read_entire_file(f3, context.allocator); testing.expect_value(t, e3, nil); defer delete(b3)
+		testing.expect_value(t, string(b1), orig1)
+		testing.expect_value(t, string(b2), orig2)
+		testing.expect_value(t, string(b3), orig3)
+
+		// Schema failure on one file in batch also rolls back valid formatted files.
+		sch := write_tmp_str(t, sub, "sch.json", `{"type":"object","required":["id"],"properties":{"id":{"type":"integer"}}}`); defer delete(sch)
+		s1_orig := "{\"id\":1,\"a\":2}\n"
+		s2_orig := "{\"id\":\"oops\"}\n"
+		s1 := write_tmp_str(t, sub, "s1.json", s1_orig); defer delete(s1)
+		s2 := write_tmp_str(t, sub, "s2.json", s2_orig); defer delete(s2)
+
+		rs := invoke({"fmt", "--threads", th, "-i", "--schema", sch, s1, s2}); defer run_out_destroy(&rs)
+		testing.expect(t, rs.code != 0, "expected mid-batch fmt -i --schema to fail")
+		testing.expect_value(t, count_tmp_files(sub), 0)
+
+		sb1, se1 := os.read_entire_file(s1, context.allocator); testing.expect_value(t, se1, nil); defer delete(sb1)
+		sb2, se2 := os.read_entire_file(s2, context.allocator); testing.expect_value(t, se2, nil); defer delete(sb2)
+		testing.expect_value(t, string(sb1), s1_orig)
+		testing.expect_value(t, string(sb2), s2_orig)
+	}
+
+	// 4. Duplicate target in the same `edit -i` batch chains staged content cleanly and rolls back all writes on later failure.
+	{
+		sub := make_subdir(t, dir, "dup_roll"); defer delete(sub)
+		orig1 := `{"a":1}` + "\n"
+		orig2 := `{"bad":02}` + "\n"
+		f1 := write_tmp_str(t, sub, "d1.json", orig1); defer delete(f1)
+		f2 := write_tmp_str(t, sub, "d2.json", orig2); defer delete(f2)
+
+		rok := invoke({"edit", "-i", `.a += 1`, f1, f1}); defer run_out_destroy(&rok)
+		testing.expect_value(t, rok.code, 0)
+		testing.expect_value(t, count_tmp_files(sub), 0)
+		bok, eok := os.read_entire_file(f1, context.allocator); testing.expect_value(t, eok, nil); defer delete(bok)
+		testing.expect_value(t, string(bok), `{"a":3}` + "\n")
+
+		rfail := invoke({"edit", "-i", `.a += 1`, f1, f2}); defer run_out_destroy(&rfail)
+		testing.expect(t, rfail.code != 0, "expected mid-batch error on d2.json to roll back d1.json")
+		testing.expect_value(t, count_tmp_files(sub), 0)
+		baft, eaft := os.read_entire_file(f1, context.allocator); testing.expect_value(t, eaft, nil); defer delete(baft)
+		testing.expect_value(t, string(baft), `{"a":3}` + "\n")
+	}
+
+	// 5. Post-format schema check re-parses written DSV output with `--out-delimiter` / `--out-no-header`.
+	{
+		sub := make_subdir(t, dir, "fmt_post_dsv"); defer delete(sub)
+		sch := write_tmp_str(t, sub, "row.json", `{"type":"array","items":{"type":"object","required":["id"],"properties":{"id":{"type":"integer"}}}}`); defer delete(sch)
+		csv_orig := "id,val\n1,ok\n"
+		cf := write_tmp_str(t, sub, "d.csv", csv_orig); defer delete(cf)
+
+		rd := invoke({"fmt", "-i", "--infer", "--schema", sch, "--out-delimiter", ";", cf}); defer run_out_destroy(&rd)
+		testing.expectf(t, rd.code == 0, "expected fmt -i --schema --out-delimiter to pass, got %d (%s)", rd.code, rd.stderr)
+		bd, ed := os.read_entire_file(cf, context.allocator); testing.expect_value(t, ed, nil); defer delete(bd)
+		testing.expect_value(t, string(bd), "id;val\n1;ok\n")
+	}
+}

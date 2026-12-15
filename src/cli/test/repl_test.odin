@@ -254,3 +254,87 @@ repl_query_output_amplification_cap :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(rm.stderr, "--max-memory"), rm.stderr)
 	testing.expect(t, strings.contains(rm.stderr, "memory limit") || strings.contains(rm.stderr, "budget exceeded"), rm.stderr)
 }
+
+@(test)
+repl_explain_and_analyze_meta_commands_and_stages :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	data := `{"items":[{"name":"alpha","active":true},{"name":"beta","active":false}],"k":42}`
+
+	// 1. `:help` lists `:explain` & `:analyze`; before any filter both print `(none)`;
+	//    `:explain <expr>` and `:analyze <expr>` inspect without overwriting `last_filter`/`last_stdout`;
+	//    `:explain` & `:analyze` (no args) inspect the last successful filter and include stage timings.
+	{
+		cmds := strings.concatenate({
+			":help\n",
+			":explain\n",
+			":analyze\n",
+			".k\n",
+			":explain .items[] | .name\n",
+			":analyze .items[] | .name\n",
+			":filter\n",
+			":explain\n",
+			":analyze\n",
+			":quit\n",
+		})
+		defer delete(cmds)
+
+		r := invoke_str({"--repl", "-c"}, data, repl_input = cmds)
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		// `:explain <expr>` / `:analyze <expr>` did NOT overwrite `last_filter` (`.k`).
+		testing.expect_value(t, r.stdout, "42\n")
+		testing.expect(t, strings.contains(r.stderr, ":explain [filter]"), r.stderr)
+		testing.expect(t, strings.contains(r.stderr, ":analyze [filter]"), r.stderr)
+		testing.expect(t, strings.contains(r.stderr, "(none)\n"), r.stderr)
+		testing.expect(t, strings.contains(r.stderr, "format: JSON (json), framing:"), r.stderr)
+		testing.expect(t, strings.contains(r.stderr, "source main:"), r.stderr)
+		testing.expect(t, strings.contains(r.stderr, "route: records_serial"), r.stderr)
+		testing.expect(t, !strings.contains(r.stderr, "route: projection_direct"), r.stderr)
+		testing.expect(t, strings.contains(r.stderr, "why:"), r.stderr)
+		testing.expect(t, strings.contains(r.stderr, "analyze (<stdin>):"), r.stderr)
+		testing.expect(t, strings.contains(r.stderr, "elapsed_ms="), r.stderr)
+		testing.expect(t, strings.contains(r.stderr, "read_ms="), r.stderr)
+		testing.expect(t, strings.contains(r.stderr, "plan_ms="), r.stderr)
+		testing.expect(t, strings.contains(r.stderr, "parse_ms="), r.stderr)
+		testing.expect(t, strings.contains(r.stderr, "eval_ms="), r.stderr)
+		testing.expect(t, strings.contains(r.stderr, "write_ms="), r.stderr)
+	}
+
+	// 2. `:explain` matches the actual executed route under default JSON output (including `:mode sql` -> `:mode jsonpath` parity).
+	{
+		arr_data := `[{"id":1,"v":10},{"id":2,"v":30}]`
+		cmds := strings.concatenate({
+			":mode sql\n",
+			"SELECT id FROM _ WHERE v > 15\n",
+			":explain\n",
+			":analyze\n",
+			":mode jsonpath\n",
+			"$[?@.v > 15].id\n",
+			":explain\n",
+			":analyze\n",
+			":quit\n",
+		})
+		defer delete(cmds)
+
+		r := invoke_str({"--repl", "-c"}, arr_data, repl_input = cmds)
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "2\n")
+		testing.expect(t, strings.contains(r.stderr, "mode: sql\n"), r.stderr)
+		testing.expect(t, strings.contains(r.stderr, "mode: jsonpath\n"), r.stderr)
+		testing.expect(t, !strings.contains(r.stderr, "route: projection_direct"), r.stderr)
+		testing.expect(t, strings.contains(r.stderr, "route:"), r.stderr)
+		testing.expect(t, strings.contains(r.stderr, "parse_ms="), r.stderr)
+	}
+
+	// 3. `:explain .a` on default JSON REPL input reports the exact executed route (`records_serial`, not `projection_direct` under guarded JSON output).
+	{
+		r := invoke_str({"--repl", "-c"}, `{"a":1,"b":2}`, repl_input = ":explain .a\n:analyze .a\n:quit\n")
+		defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect(t, strings.contains(r.stderr, "route: records_serial"), r.stderr)
+		testing.expect(t, !strings.contains(r.stderr, "route: projection_direct"), r.stderr)
+		testing.expect(t, strings.contains(r.stderr, "read_ms="), r.stderr)
+	}
+}

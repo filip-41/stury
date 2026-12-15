@@ -349,13 +349,14 @@ read_input_view_ci :: proc(
 	suppressed: ^bool = nil,
 	opts: ^Options = nil,
 	spec_hint: engine.Spec = nil,
+	read_path_override := "",
 ) -> (view: Input_View, ok: bool) {
 	if ci_rep == nil && bl_filter == nil {
-		return read_input_view(path, stdin_override, stderr_w, alloc, allow_mmap = allow_mmap, max_memory = max_memory, is_binary = is_binary, opts = opts, spec_hint = spec_hint)
+		return read_input_view(path, stdin_override, stderr_w, alloc, allow_mmap = allow_mmap, max_memory = max_memory, is_binary = is_binary, opts = opts, spec_hint = spec_hint, read_path_override = read_path_override)
 	}
 	err_sb := strings.builder_make(0, 128, alloc)
 	defer strings.builder_destroy(&err_sb)
-	v, rok := read_input_view(path, stdin_override, strings.to_writer(&err_sb), alloc, allow_mmap = allow_mmap, max_memory = max_memory, is_binary = is_binary, opts = opts, spec_hint = spec_hint)
+	v, rok := read_input_view(path, stdin_override, strings.to_writer(&err_sb), alloc, allow_mmap = allow_mmap, max_memory = max_memory, is_binary = is_binary, opts = opts, spec_hint = spec_hint, read_path_override = read_path_override)
 	if rok { return v, true }
 	captured := strings.to_string(err_sb)
 	if v.data_err {

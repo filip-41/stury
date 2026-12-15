@@ -49,7 +49,7 @@ check_dispatch :: #force_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Sp
 
 @(private = "file")
 check_as :: #force_no_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Spec, fopts: Fragment_Options, $LAX, $REFUSE: bool, opts: schema_check.Options, xml_opts: tape.Xml_Options, sink: ^schema_check.Sink, allocator: runtime.Allocator) -> schema_check.Result {
-	walk_opts := Options{dups = opts.dups, budget = opts.budget, scratch = opts.scratch, format = xml_opts if xml_opts != {} else nil}
+	walk_opts := Options{dups = opts.dups, budget = opts.budget, scratch = opts.scratch, seed = opts.seed, format = xml_opts if xml_opts != {} else nil}
 	TREE_SPEC :: Tree_Spec.Fragment when S == .Fragment else Tree_Spec.Document
 	when S == .Fragment {
 		if fopts.context_name != "" || fopts.context_namespace != .Html || fopts.scripting {

@@ -4,6 +4,7 @@ import "core:os"
 import "core:path/filepath"
 import "core:strings"
 import "core:testing"
+import "stury:cli"
 import "stury:testkit"
 
 @(test)
@@ -405,4 +406,44 @@ html_fmt_with_attrs_materialized_round_trip :: proc(t: ^testing.T) {
 		stdin_text = `<p class="x">hi</p><img src="a.png">`, want_stdout = "<p class=\"x\">hi</p>\n<img src=\"a.png\">\n")
 	expect_cli(t, {"--from", "json", "--to", "html", "."},
 		stdin_text = `{"br":{"@class":"x","#text":"hi"}}`, want_code = 5, stderr_contains = "cannot be spelled")
+}
+
+@(test)
+edit_refuses_xinclude_safety_guard :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	inc_xml := `<part>secret</part>`
+	main_xml := `<root xmlns:xi="http://www.w3.org/2001/XInclude"><a/><xi:include href="inc.xml"/></root>` + "\n"
+	inc_f := write_tmp_str(t, dir, "inc.xml", inc_xml); defer delete(inc_f)
+	main_f := write_tmp_str(t, dir, "main.xml", main_xml); defer delete(main_f)
+	patch_f := write_tmp_str(t, dir, "patch.json", `[{"op":"replace","path":"/root/a","value":"x"}]`); defer delete(patch_f)
+
+	for args in ([?][]string{
+		{"edit", "--xinclude", `.root.a = "x"`, main_f},
+		{"--xinclude", "edit", "-i", `.root.a = "x"`, main_f},
+		{"--xinclude", "--xinclude-base", dir, "edit", `.root.a = "x"`, main_f},
+		{"edit", "-i", "--xinclude", `.root.a = "x"`, main_f},
+		{"edit", "-i", "--xinclude", "--xinclude-base", dir, `.root.a = "x"`, main_f},
+		{"edit", "-i", "--xinclude", "--patch", patch_f, main_f},
+	}) {
+		r := invoke(args); defer run_out_destroy(&r)
+		testing.expectf(t, r.code == 2, "args=%v expected exit 2, got %d (stderr=%q)", args, r.code, r.stderr)
+		testing.expect_value(t, r.stdout, "")
+		testing.expectf(t, strings.contains(r.stderr, "--xinclude") && strings.contains(r.stderr, "edit"), "args=%v stderr=%q", args, r.stderr)
+	}
+
+	// Both main and included files remain completely untouched.
+	got_main, e_m := os.read_entire_file(main_f, context.allocator); testing.expect_value(t, e_m, nil); defer delete(got_main)
+	got_inc, e_i := os.read_entire_file(inc_f, context.allocator); testing.expect_value(t, e_i, nil); defer delete(got_inc)
+	testing.expect_value(t, string(got_main), main_xml)
+	testing.expect_value(t, string(got_inc), inc_xml)
+
+	// Defense-in-depth in `read_input_view` also refuses `--xinclude` when `command == .Edit`.
+	err_sb := strings.builder_make(); defer strings.builder_destroy(&err_sb)
+	opts := cli.Options{command = .Edit, xinclude = true}
+	v, ok := cli.read_input_view(main_f, nil, strings.to_writer(&err_sb), context.allocator, opts = &opts)
+	defer cli.input_view_release(&v)
+	testing.expect(t, !ok && v.data_err, "read_input_view must refuse xinclude under Edit")
+	testing.expect(t, strings.contains(strings.to_string(err_sb), "--xinclude"), strings.to_string(err_sb))
 }

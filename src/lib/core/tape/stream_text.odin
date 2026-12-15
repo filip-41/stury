@@ -100,12 +100,13 @@ stream_key_hash :: #force_inline proc "contextless" (
 	t: Token,
 	$init: proc "contextless" (src: []u8, t: Token) -> $R,
 	$next: proc "contextless" (r: ^R) -> ([]u8, bool),
+	seed: u64 = 0,
 ) -> u32 {
 	if !text_decodes(t) {
-		return text_hash(src[t.lo:][:t.n])
+		return text_hash(src[t.lo:][:t.n], seed)
 	}
 	r := init(src, t)
-	x := text_hasher()
+	x := text_hasher(seed)
 	for piece in next(&r) {
 		for b in piece {
 			text_hash_byte(&x, b)
@@ -198,13 +199,13 @@ lax_same_text :: proc "contextless" (src: []u8, t: Token, other: []u8, o: Token)
 // Computes `text_hash` of scalar `t` of `src` for formats whose only decoding is `SPELLING_LAX`.
 // Assignable directly to `Format.key_hash`.
 @(require_results)
-lax_key_hash :: proc "contextless" (src: []u8, t: Token) -> u32 {
+lax_key_hash :: proc "contextless" (src: []u8, t: Token, seed: u64 = 0) -> u32 {
 	if t.lo > u64(len(src)) || u64(t.n) > u64(len(src)) - t.lo {
-		return text_hash(nil)
+		return text_hash(nil, seed)
 	}
 	if t.spelling & SPELLING_LAX == 0 {
-		return text_hash(src[t.lo:][:t.n])
+		return text_hash(src[t.lo:][:t.n], seed)
 	}
 	t_lax := Token{lo = t.lo, n = t.n, kind = .String, spelling = t.spelling | SPELLING_DECODE}
-	return stream_key_hash(src, t_lax, lax_text_run, lax_text_next)
+	return stream_key_hash(src, t_lax, lax_text_run, lax_text_next, seed)
 }

@@ -206,7 +206,7 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	defer delete(raw_data, balloc)
 
 	if !has_schema && !has_schema_file && !has_key {
-		ro := tape.Options{budget = eff_budget, dups = dups}
+		ro := tape.Options{budget = eff_budget, dups = dups, seed = tape.random_seed()}
 		if eff_budget.memory > 0 { ro.scratch = balloc }
 		if !serve_apply_sheet_opts(&sheet_opts, from_spec, nil, &ro, w, id_raw, alloc) { return }
 		vdoc, berr := stury.build(raw_data, from_spec, ro, balloc)
@@ -292,6 +292,7 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		skip_formats = srv.o.no_formats,
 		budget       = eff_budget,
 		scratch      = balloc if eff_budget.memory > 0 else {},
+		seed         = tape.random_seed(),
 	}, &sink, balloc, dsv_opts = chk_dsv_opts, sheet_opts = chk_sheet_opts)
 	defer stury.destroy_check_result(&res)
 

@@ -58,6 +58,7 @@ Options :: struct {
 	skip_formats: rules.String_Formats,
 	budget:       tape.Budget,
 	scratch:      runtime.Allocator,
+	seed:         u64,
 }
 
 sink_init :: proc(s: ^Sink, allocator := context.allocator) {

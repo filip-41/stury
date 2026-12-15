@@ -67,7 +67,7 @@ check_bytes_schema :: proc(
 	active_doc: ^tape.Document = pre_doc
 	if pre_doc != nil {
 		check_dups := tape.Duplicates.All if (is_xml && o.xml_arrays != .Auto && (o.dups == .Default || o.dups == .Group)) else o.dups
-		res = engine.check_document_node(pre_doc, pre_node, &sc.plan, {dups = check_dups, best_match = true, skip_formats = o.no_formats, budget = o.budget}, &sink, alloc)
+		res = engine.check_document_node(pre_doc, pre_node, &sc.plan, {dups = check_dups, best_match = true, skip_formats = o.no_formats, budget = o.budget, seed = tape.random_seed()}, &sink, alloc)
 		if pre_node == tape.ROOT && fk_self && res.err.walk_err == nil && res.err.kind != .No_Memory && res.err.kind != .Exceeded {
 			n_fk, fk_oom := stury.check_ddl_foreign_keys(pre_doc, sc.description, &sink, alloc)
 			if n_fk > 0 { res.valid = false }
@@ -91,7 +91,7 @@ check_bytes_schema :: proc(
 			}
 		}
 		check_dups := tape.Duplicates.All if (is_xml && o.xml_arrays != .Auto && (o.dups == .Default || o.dups == .Group)) else o.dups
-		res = engine.check_document(&kept_doc, &sc.plan, {dups = check_dups, best_match = true, skip_formats = o.no_formats, budget = o.budget}, &sink, alloc)
+		res = engine.check_document(&kept_doc, &sc.plan, {dups = check_dups, best_match = true, skip_formats = o.no_formats, budget = o.budget, seed = tape.random_seed()}, &sink, alloc)
 		if fk_self && res.err.walk_err == nil && res.err.kind != .No_Memory && res.err.kind != .Exceeded {
 			n_fk, fk_oom := stury.check_ddl_foreign_keys(&kept_doc, sc.description, &sink, alloc)
 			if n_fk > 0 { res.valid = false }
@@ -105,7 +105,7 @@ check_bytes_schema :: proc(
 		yopts := tape.Yaml_Options{dialect = o.yaml_schema} if (opt_fam == .Yaml && o.yaml_schema_set) else {}
 		xopts := tape.Xml_Options{infer = o.infer, transcoded = xml_transcoded} if (opt_fam == .Xml && (o.infer || xml_transcoded)) else {}
 		sopts := tape.Sheet_Options{sheet = o.sheet_in.sheet, no_header = o.dsv_in.no_header, all_sheets = o.sheet_in.all_sheets, header_row = o.sheet_in.header_row, flags = o.sheet_in.flags, selector = o.sheet_in.selector} if opt_fam == .Sheet else {}
-		res = engine.check_schema(src, sp, &sc.plan, {dups = o.dups, best_match = true, skip_formats = o.no_formats, budget = o.budget}, &sink, alloc, dopts, yopts, xopts, sopts)
+		res = engine.check_schema(src, sp, &sc.plan, {dups = o.dups, best_match = true, skip_formats = o.no_formats, budget = o.budget, seed = tape.random_seed()}, &sink, alloc, dopts, yopts, xopts, sopts)
 	}
 	defer engine.check_result_destroy(&res)
 

@@ -1,6 +1,7 @@
 package tape
 
 import "base:intrinsics"
+import "base:runtime"
 
 // Shared path-step math, key comparison, key hashing, and read-option/budget gates used by readers, `demand`, and `build`.
 
@@ -127,11 +128,33 @@ same_keys :: #force_inline proc "contextless" (f: ^Format, src: []u8, a: Token, 
 	return f.same_text(src, a, other, b)
 }
 
+// Returns a non-zero 64-bit hash seed from OS entropy when available, or `0` on targets without `rand_bytes`.
+@(require_results)
+random_seed :: proc "contextless" () -> u64 {
+	when runtime.HAS_RAND_BYTES {
+		x: u64
+		runtime.rand_bytes((^[8]u8)(&x)[:])
+		x ~= x >> 30
+		x *= 0xBF58476D1CE4E5B9
+		x ~= x >> 27
+		x *= 0x94D049BB133111EB
+		x ~= x >> 31
+		return x if x != 0 else 1
+	} else {
+		return 0
+	}
+}
+
 // Loop-free `text_hash` for short keys (`0 <= n <= 16`), keeping hot leaf lookup paths free of loop registers.
 // Caller guarantees `0 <= n <= 16` and that `p[:n]` is readable.
 @(private, require_results)
-text_hash_short :: #force_inline proc "contextless" (p: [^]u8, n: int) -> u32 #no_bounds_check {
-	h := TEXT_SEED
+text_hash_short :: #force_inline proc "contextless" (p: [^]u8, n: int, seed: u64 = 0) -> u32 #no_bounds_check {
+	return text_hash_short_init(p, n, text_hash_init(seed))
+}
+
+@(private, require_results)
+text_hash_short_init :: #force_inline proc "contextless" (p: [^]u8, n: int, h_init: u64) -> u32 #no_bounds_check {
+	h := h_init
 	tail: u64
 	if n >= 8 {
 		h = text_hash_word(h, u64(intrinsics.unaligned_load((^u64le)(p))))
@@ -157,9 +180,26 @@ text_hash_short :: #force_inline proc "contextless" (p: [^]u8, n: int) -> u32 #n
 // Hashes a key's decoded text (excluding kind, since `Name` matches any scalar kind by text and tables disambiguate
 // kinds via `same_keys`). `Format.key_hash` must agree with this function on decoded bytes.
 @(require_results)
-text_hash :: proc "contextless" (text: []u8) -> u32 #no_bounds_check {
+text_hash :: proc "contextless" (text: []u8, seed: u64 = 0) -> u32 #no_bounds_check {
+	return text_hash_with_init(text, text_hash_init(seed))
+}
+
+@(private, require_results)
+text_hash_with_init :: #force_inline proc "contextless" (text: []u8, h_init: u64) -> u32 #no_bounds_check {
+	return u32(text_hash_raw(text, h_init) >> 32)
+}
+
+// 64-bit keyed hash of `text` under `seed`, sharing the core compression of `text_hash`.
+@(require_results)
+text_hash64 :: proc "contextless" (text: []u8, seed: u64 = 0) -> u64 #no_bounds_check {
+	h := text_hash_raw(text, text_hash_init(seed))
+	return h ~ (h >> 32)
+}
+
+@(private = "file", require_results)
+text_hash_raw :: #force_inline proc "contextless" (text: []u8, h_init: u64) -> u64 #no_bounds_check {
 	p, n := raw_data(text), len(text)
-	h := TEXT_SEED
+	h := h_init
 	if n >= 8 {
 		i := 0
 		for {
@@ -173,7 +213,7 @@ text_hash :: proc "contextless" (text: []u8) -> u32 #no_bounds_check {
 		if rem := uint(n) & 7; rem != 0 {
 			tail = u64(intrinsics.unaligned_load((^u64le)(p[n - 8:]))) >> ((8 - rem) << 3)
 		}
-		return text_hash_end(h, tail, n)
+		return text_hash_end_raw(h, tail, n)
 	}
 	tail: u64
 	if n >= 4 {
@@ -183,7 +223,7 @@ text_hash :: proc "contextless" (text: []u8) -> u32 #no_bounds_check {
 	} else if n > 0 {
 		tail = u64(p[0]) | (u64(p[n >> 1]) << (8 * uint(n >> 1))) | (u64(p[n - 1]) << (8 * uint(n - 1)))
 	}
-	return text_hash_end(h, tail, n)
+	return text_hash_end_raw(h, tail, n)
 }
 
 // `text_hash` of a text given a byte at a time, for a format that decodes a key as it hashes it.
@@ -193,8 +233,8 @@ Text_Hasher :: struct {
 }
 
 @(require_results)
-text_hasher :: #force_inline proc "contextless" () -> Text_Hasher {
-	return {h = TEXT_SEED}
+text_hasher :: #force_inline proc "contextless" (seed: u64 = 0) -> Text_Hasher {
+	return {h = text_hash_init(seed)}
 }
 
 text_hash_byte :: #force_inline proc "contextless" (x: ^Text_Hasher, b: u8) {
@@ -213,18 +253,27 @@ text_hasher_end :: #force_inline proc "contextless" (x: ^Text_Hasher) -> u32 {
 @(private = "file")
 TEXT_SEED :: u64(0x9E3779B97F4A7C15)
 
+@(private, require_results)
+text_hash_init :: #force_inline proc "contextless" (seed: u64) -> u64 {
+	return TEXT_SEED ~ seed
+}
+
 @(private = "file", require_results)
 text_hash_word :: #force_inline proc "contextless" (seed, word: u64) -> u64 {
 	h := (seed ~ word) * TEXT_SEED
-	return h ~ h >> 29
+	return h ~ (h >> 29)
+}
+
+@(private = "file", require_results)
+text_hash_end_raw :: #force_inline proc "contextless" (seed, tail: u64, n: int) -> u64 {
+	h := (seed ~ tail ~ (u64(n) << 56)) * TEXT_SEED
+	h ~= h >> 32
+	return h * TEXT_SEED
 }
 
 @(private = "file", require_results)
 text_hash_end :: #force_inline proc "contextless" (seed, tail: u64, n: int) -> u32 {
-	h := (seed ~ tail ~ u64(n) << 56) * TEXT_SEED
-	h ~= h >> 32
-	h *= TEXT_SEED
-	return u32(h >> 32)
+	return u32(text_hash_end_raw(seed, tail, n) >> 32)
 }
 
 // Reports whether a read under `opts` needs the walk variant that counts `Budget.steps` or streams in pieces.

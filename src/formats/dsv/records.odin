@@ -97,9 +97,9 @@ records_start :: proc(r: ^Records, $S: Spec) -> tape.Error {
 	if err == nil {
 		hk := keys[:min(r.width, len(keys))]
 		if r.refuse {
-			err = repeat_fault(r.src, S, hk, context.allocator)
+			err = repeat_fault(r.src, S, hk, context.allocator, r.opts.seed)
 		} else {
-			r.has_dup_headers = detect_dup_headers(r.src, S, hk, context.allocator)
+			r.has_dup_headers = detect_dup_headers(r.src, S, hk, context.allocator, r.opts.seed)
 		}
 	}
 	return err
@@ -138,9 +138,9 @@ records_header_window :: proc(r: ^Records, $S: Spec) -> tape.Error {
 	r.head, r.head_lo = tape.piece_src(s.head[:], lo), lo
 	if err == nil {
 		if r.refuse {
-			err = repeat_fault(r.head, S, keys, lists)
+			err = repeat_fault(r.head, S, keys, lists, r.opts.seed)
 		} else {
-			r.has_dup_headers = detect_dup_headers(r.head, S, keys, lists)
+			r.has_dup_headers = detect_dup_headers(r.head, S, keys, lists, r.opts.seed)
 		}
 	}
 	return err

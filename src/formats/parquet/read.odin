@@ -279,7 +279,7 @@ build :: proc(src: []u8, spec := Spec.Parquet, opts := Options{}, allocator := c
 	slab = {} // ownership transferred to `doc.src` (freed via `free(raw_data(doc.src), allocator)`)
 	defer if err != nil && raw_data(owned_src) != nil { free(raw_data(owned_src), allocator) }
 
-	ext, eerr := tape.make_tabular_ext(owned_src, key_nodes, opts.dups, nrows, allocator)
+	ext, eerr := tape.make_tabular_ext(owned_src, key_nodes, opts.dups, nrows, allocator, seed = opts.seed)
 	if eerr != nil { return {}, eerr }
 
 	flags := tape.Doc_Flags{.Owns_Src}
@@ -400,7 +400,7 @@ finalize_nested_doc :: proc(
 		allocator  = allocator,
 	}
 	doc_built = true
-	if derr := build.builder_dups(&doc, opts.dups, nil); derr != nil {
+	if derr := build.builder_dups(&doc, opts.dups, nil, opts.seed); derr != nil {
 		return {}, derr
 	}
 	mark_parquet_dates(&doc, has_dates, saw_date, scan_needed)

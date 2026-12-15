@@ -31,19 +31,19 @@ Key_Slot :: struct {
 // The distinct keys of the whole object at `at` of `count` members, wider than `SMALL_OBJECT`, in `allocator`, or nil
 // for an object that holds each key once, whose keys are counted first so it lists none.
 @(private, require_results)
-wide_members :: proc(doc: ^Document, at: Node_Index, count: int, allocator: runtime.Allocator) -> (members: []Distinct_Member, room: []Distinct_Member, err: runtime.Allocator_Error) {
+wide_members :: proc(doc: ^Document, at: Node_Index, count: int, allocator: runtime.Allocator, seed: u64 = 0) -> (members: []Distinct_Member, room: []Distinct_Member, err: runtime.Allocator_Error) {
 	table_room: [WIDE_ROOM]Key_Slot = ---
 	slots := key_table(count, table_room[:], allocator) or_return
 	defer if len(slots) > len(table_room) {
 		delete(slots, allocator)
 	}
-	n, _ := distinct_keys(doc, at, nil, slots, false)
+	n, _ := distinct_keys(doc, at, nil, slots, false, seed)
 	if n == count {
 		return nil, nil, nil
 	}
 	made := alloc_slice(Distinct_Member, n, allocator) or_return
 	intrinsics.mem_zero(raw_data(slots), len(slots) * size_of(Key_Slot))
-	got, _ := distinct_keys(doc, at, made, slots, true)
+	got, _ := distinct_keys(doc, at, made, slots, true, seed)
 	return made[:got], made, nil
 }
 
@@ -249,25 +249,26 @@ small_repeats_slow :: #force_no_inline proc "contextless" (doc: ^Document, at: N
 // Invariant: `len(slots)` is a power of two strictly greater than the object's distinct key count, and when `HAS_MEM`
 // holds `len(members)` is at least the distinct key count.
 @(private, require_results)
-distinct_keys :: proc "contextless" (doc: ^Document, at: Node_Index, members: []Distinct_Member, slots: []Key_Slot, $HAS_MEM: bool) -> (n: int, clash: bool) #no_bounds_check {
+distinct_keys :: proc "contextless" (doc: ^Document, at: Node_Index, members: []Distinct_Member, slots: []Key_Slot, $HAS_MEM: bool, seed: u64 = 0) -> (n: int, clash: bool) #no_bounds_check {
 	if intrinsics.expect(.Held in doc.flags, false) {
-		return distinct_keys_slow(doc, at, members, slots)
+		return distinct_keys_slow(doc, at, members, slots, seed)
 	}
 	node := doc.nodes[at]
 	if intrinsics.expect(node.n == 1 + 2 * u32(node.spelling & MAX_CHILDREN), true) {
-		return distinct_keys_loop(doc, at, members, slots, HAS_MEM, true)
+		return distinct_keys_loop(doc, at, members, slots, HAS_MEM, true, seed)
 	}
-	return distinct_keys_loop(doc, at, members, slots, HAS_MEM, false)
+	return distinct_keys_loop(doc, at, members, slots, HAS_MEM, false, seed)
 }
 
 @(private = "file")
-distinct_keys_loop :: proc "contextless" (doc: ^Document, at: Node_Index, members: []Distinct_Member, slots: []Key_Slot, $HAS_MEM, $FLAT: bool) -> (n: int, clash: bool) #no_bounds_check {
+distinct_keys_loop :: proc "contextless" (doc: ^Document, at: Node_Index, members: []Distinct_Member, slots: []Key_Slot, $HAS_MEM, $FLAT: bool, seed: u64) -> (n: int, clash: bool) #no_bounds_check {
 	nodes := raw_data(doc.nodes)
 	src := raw_data(doc.src)
 	slot_p := raw_data(slots)
 	when HAS_MEM {
 		mem_p := raw_data(members)
 	}
+	h_init := text_hash_init(seed)
 	mask := u32(len(slots) - 1)
 	end := at + Node_Index(nodes[at].n)
 	for k := at + 1; k < end; {
@@ -276,12 +277,12 @@ distinct_keys_loop :: proc "contextless" (doc: ^Document, at: Node_Index, member
 		key_n, plain := plain_key_len(kp)
 		if intrinsics.expect(plain, true) {
 			if intrinsics.expect(key_n <= 16, true) {
-				h = text_hash_short(src[kp.lo:], int(key_n))
+				h = text_hash_short_init(src[kp.lo:], int(key_n), h_init)
 			} else {
-				h = text_hash(src[kp.lo:][:key_n])
+				h = text_hash_with_init(src[kp.lo:][:key_n], h_init)
 			}
 		} else {
-			h = distinct_key_hash_cold(doc, kp^)
+			h = distinct_key_hash_cold(doc, kp^, seed)
 		}
 		i := h & mask
 		for {
@@ -329,14 +330,8 @@ distinct_keys_loop :: proc "contextless" (doc: ^Document, at: Node_Index, member
 }
 
 @(private = "file", cold)
-distinct_key_hash_cold :: #force_no_inline proc "contextless" (doc: ^Document, t: Token) -> u32 {
-	if doc.format == nil || doc.format.key_hash == nil {
-		if text_decodes(t) || t.lo > u64(len(doc.src)) || u64(t.n) > u64(len(doc.src)) - t.lo {
-			return 0
-		}
-		return text_hash(doc.src[t.lo:][:t.n])
-	}
-	return doc.format.key_hash(doc.src, t)
+distinct_key_hash_cold :: #force_no_inline proc "contextless" (doc: ^Document, t: Token, seed: u64) -> u32 {
+	return token_key_hash(doc.src, doc.format, t, seed)
 }
 
 @(private = "file", cold)
@@ -365,13 +360,13 @@ distinct_key_match :: #force_no_inline proc "contextless" (doc: ^Document, ep, k
 }
 
 @(private = "file", cold)
-distinct_keys_slow :: #force_no_inline proc "contextless" (doc: ^Document, at: Node_Index, members: []Distinct_Member, slots: []Key_Slot) -> (n: int, clash: bool) #no_bounds_check {
+distinct_keys_slow :: #force_no_inline proc "contextless" (doc: ^Document, at: Node_Index, members: []Distinct_Member, slots: []Key_Slot, seed: u64) -> (n: int, clash: bool) #no_bounds_check {
 	mask := u32(len(slots) - 1)
 	end := at + Node_Index(doc.nodes[at].n)
 	for k := at + 1; k < end; k = node_after(doc, k + 1) {
 		value := k + 1
 		t := doc.nodes[k]
-		h := doc_key_hash(doc, t)
+		h := doc_key_hash(doc, t, seed)
 		i := h & mask
 		for {
 			s := &slots[i]

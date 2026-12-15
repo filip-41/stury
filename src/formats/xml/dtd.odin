@@ -74,7 +74,7 @@ Dtd :: struct {
 // Makes the DTD of a walk over `src` with memory from `g`, or nil when memory runs out. `limit` is
 // `Budget.expansion`.
 @(private)
-dtd_make :: proc "contextless" (src: []u8, tolerate: bool, limit: u64, g: Grab) -> ^Dtd {
+dtd_make :: proc "contextless" (src: []u8, tolerate: bool, limit: u64, g: Grab, seed: u64 = 0) -> ^Dtd {
 	d := (^Dtd)(grab(g, size_of(Dtd), true))
 	if d == nil {
 		return nil
@@ -83,6 +83,7 @@ dtd_make :: proc "contextless" (src: []u8, tolerate: bool, limit: u64, g: Grab) 
 	d.src = src
 	d.tolerate = tolerate
 	d.limit = limit if limit != 0 else tape.default_expansion(u64(len(src)))
+	d.seed = u32(seed ~ (seed >> 32))
 	return d
 }
 
@@ -133,12 +134,8 @@ dtd_keep :: proc "contextless" (d: ^Dtd, base: [^]u8, allocator: runtime.Allocat
 }
 
 @(private = "file")
-name_hash :: #force_inline proc "contextless" (kind: Slot_Kind, name: []u8) -> u32 {
-	h := u32(2166136261) ~ u32(kind)
-	for b in name {
-		h = (h ~ u32(b)) * 16777619
-	}
-	return h
+name_hash :: #force_inline proc "contextless" (kind: Slot_Kind, name: []u8, seed: u64 = 0) -> u32 {
+	return tape.text_hash(name, seed ~ (u64(kind) * 0x517CC1B727220A95))
 }
 
 // The name a slot's record has.
@@ -160,7 +157,7 @@ dtd_find :: proc "contextless" (v: ^Dtd_View, kind: Slot_Kind, name: []u8) -> u3
 		return NO_DECL
 	}
 	mask := u32(len(v.slots) - 1)
-	for i := name_hash(kind, name) & mask; ; i = (i + 1) & mask {
+	for i := name_hash(kind, name, u64(v.seed)) & mask; ; i = (i + 1) & mask {
 		s := v.slots[i]
 		if s == 0 {
 			return NO_DECL
@@ -201,7 +198,7 @@ dtd_put :: proc "contextless" (d: ^Dtd, kind: Slot_Kind, index: u32) -> bool #no
 @(private = "file")
 slot_insert :: proc "contextless" (v: ^Dtd_View, slots: []u32, kind: Slot_Kind, index: u32) #no_bounds_check {
 	mask := u32(len(slots) - 1)
-	for i := name_hash(kind, slot_name(v, kind, index)) & mask; ; i = (i + 1) & mask {
+	for i := name_hash(kind, slot_name(v, kind, index), u64(v.seed)) & mask; ; i = (i + 1) & mask {
 		if slots[i] == 0 {
 			slots[i] = u32(kind) << 30 | (index + 1)
 			return

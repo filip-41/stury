@@ -1296,3 +1296,35 @@ diff_key_rule_unmatched_member_reported_unused :: proc(t: ^testing.T) {
 	defer diff.destroy_result(&r_ok)
 	testing.expect(t, e_ok == nil && len(r_ok.changes) == 0 && len(r_ok.unused_keys) == 0)
 }
+
+@(test)
+diff_seeded_hash_preserves_semantics_and_disperses :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+
+	a, ok_a := parse_mock_json(`{"obj":{"x":1,"y":[10,20,30],"a\u0062":true},"arr":[{"k":1,"v":"one"},{"k":2,"v":"two"}],"drop":5}`)
+	b, ok_b := parse_mock_json(`{"obj":{"x":1.0,"y":[30,10,20],"ab":true},"arr":[{"k":2,"v":"two"},{"k":1,"v":"one"}],"add":6}`)
+	defer doc_store_destroy(&a)
+	defer doc_store_destroy(&b)
+	testing.expect(t, ok_a && ok_b)
+
+	seeds := [?]u64{0, 0x1234_5678_9ABC_DEF0, tape.random_seed()}
+	r0, e0 := diff.diff_documents(&a.doc, &b.doc, {arrays = .Set, seed = seeds[0]}, alloc)
+	defer diff.destroy_result(&r0)
+	testing.expect_value(t, e0, nil)
+	testing.expect_value(t, len(r0.changes), 2)
+
+	for s in seeds[1:] {
+		rs, es := diff.diff_documents(&a.doc, &b.doc, {arrays = .Set, seed = s}, alloc)
+		defer diff.destroy_result(&rs)
+		testing.expect_value(t, es, nil)
+		testing.expect_value(t, len(rs.changes), len(r0.changes))
+		for c, i in r0.changes {
+			testing.expect_value(t, rs.changes[i].op, c.op)
+			testing.expect_value(t, len(rs.changes[i].path), len(c.path))
+			for j in 0 ..< min(len(rs.changes[i].path), len(c.path)) {
+				testing.expect_value(t, rs.changes[i].path[j], c.path[j])
+			}
+		}
+	}
+}

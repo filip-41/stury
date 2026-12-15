@@ -150,7 +150,11 @@ stream_walk_load :: #force_no_inline proc(
 	when H == Refusing_Loader {
 		ok_room: [hook.OPEN_KEYS_INLINE]hook.Open_Key = ---
 		hk.expected = &memo
-		hook.open_keys_init(&hk.open_keys, ok_room[:], src, format, scr_alloc, &h.ctx)
+		open_seed: u64
+		when intrinsics.type_has_field(WOpts, "seed") {
+			open_seed = walk_opts.seed
+		}
+		hook.open_keys_init(&hk.open_keys, ok_room[:], src, format, scr_alloc, &h.ctx, open_seed)
 		hk.saved_b, hk.done_saved_b, hk.passing, hk.done_sp, hk.mode = 0, 0, 0, 0, .Active
 	}
 

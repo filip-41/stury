@@ -452,6 +452,7 @@ exec_query_on_bytes :: proc(
 	line_offset: i64 = 0,
 	xml_transcoded := false,
 	probed := false,
+	read_ms := f64(0),
 ) -> (res: engine.Exec_Result, pin_code: int) {
 	out_stream_note_input(osink, u64(len(b)))
 	ro := read_opts_of(o, sp, runner, xml_transcoded = xml_transcoded)
@@ -500,7 +501,9 @@ exec_query_on_bytes :: proc(
 	tab_headed := cfg.to_tabular && ex.tw != nil && engine.dsv_writer_headed(ex.tw)
 	is_par_sql_merge := sh.lang == .Sql && stury.sql_is_parallel_merge_pipeline(sh.sql_prog)
 	par_tab_ok := is_par_sql_merge || (!tab_headed && can_parallel_static_tab(o, cfg, sh, total_files))
+	t_plan := time.tick_now() if o.explain_analyze else {}
 	dec, eff_fr := decide_file_route(o, cfg, eff_plan, sp, fr, len(b), runner, 1, has_each_cb, has_pred_cb, stderr_w, alloc, total_files = total_files, disable_direct_extra = tab_headed, par_tabular_ok = par_tab_ok, probed = probed)
+	plan_ms := time.duration_milliseconds(time.tick_since(t_plan)) if o.explain_analyze else f64(0)
 	if sh.lang == .Sql {
 		worker.sql_framed = eff_fr == .Lines || eff_fr == .Seq || eff_fr == .Elements || eff_fr == .Members
 		worker.sql_reset_on_taint = eff_fr == .Single && fidx == 0
@@ -537,7 +540,7 @@ exec_query_on_bytes :: proc(
 	stats_ptr: ^engine.Exec_Stats = nil
 	if o.explain_analyze {
 		analyze_t0 = time.tick_now()
-		analyze_stats = {source = disp, bytes_in = u64(len(b))}
+		analyze_stats = {source = disp, bytes_in = u64(len(b)), read_ms = read_ms, plan_ms = plan_ms}
 		stats_ptr = &analyze_stats
 	}
 
@@ -655,7 +658,7 @@ exec_query_on_bytes :: proc(
 		}
 	}
 	if stats_ptr != nil {
-		stats_ptr.elapsed_ms = time.duration_milliseconds(time.tick_since(analyze_t0))
+		stats_ptr.elapsed_ms = read_ms + plan_ms + time.duration_milliseconds(time.tick_since(analyze_t0))
 		explain_analyze_print(stderr_w, stats_ptr, alloc)
 	}
 	if pin_active && !pin_applied {

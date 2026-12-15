@@ -1,6 +1,7 @@
 package sql
 
 import "base:runtime"
+import "stury:lib/base/spell"
 import "stury:lib/query"
 
 // Parallel algebraic `Group_Table` cross-heap reduction (`group_table_merge`).
@@ -441,16 +442,29 @@ group_table_merge :: proc(dst, src: ^Group_Table, err_msg: ^string = nil) -> Run
 			filled_keys = i + 1
 		}
 
+		kh := se.hash
+		if dst_h.seed != src_h.seed {
+			kh = u64(0x9e3779b97f4a7c15) ~ dst_h.seed
+			for dk in dst_keys {
+				vh, hst := query.hash(dst_h, dk)
+				if hst != .Ok {
+					release_tmp_keys(dst_h, dst_keys, heap_keys, filled_keys, alloc)
+					return map_heap_end(dst_h)
+				}
+				kh = spell.mix64(kh ~ vh)
+			}
+		}
+
 		gi := -1
 		if len(dst.buckets) > 0 {
 			mask := len(dst.buckets) - 1
-			for at := int(se.hash) & mask; ; at = (at + 1) & mask {
+			for at := int(kh) & mask; ; at = (at + 1) & mask {
 				slot := dst.buckets[at]
 				if slot == 0 {
 					break
 				}
 				cand := int(slot - 1)
-				if dst.entries[cand].hash == se.hash {
+				if dst.entries[cand].hash == kh {
 					eq, est := keys_equal(dst_h, dst.entries[cand].keys, dst_keys)
 					if est != .Ok {
 						release_tmp_keys(dst_h, dst_keys, heap_keys, filled_keys, alloc)
@@ -479,7 +493,7 @@ group_table_merge :: proc(dst, src: ^Group_Table, err_msg: ^string = nil) -> Run
 		}
 
 		// New group in `dst`: clone keys, sample_rows, and algebraic accumulators into `dst_h`.
-		entry := Group_Entry{hash = se.hash}
+		entry := Group_Entry{hash = kh}
 		if n_keys > 0 {
 			if heap_keys != nil {
 				entry.keys = heap_keys
@@ -599,7 +613,7 @@ group_table_merge :: proc(dst, src: ^Group_Table, err_msg: ^string = nil) -> Run
 			return .Exceeded
 		}
 		mask := len(dst.buckets) - 1
-		at := int(se.hash) & mask
+		at := int(kh) & mask
 		for dst.buckets[at] != 0 {
 			at = (at + 1) & mask
 		}

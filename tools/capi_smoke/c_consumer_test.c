@@ -121,6 +121,11 @@ static void test_abi_layout(void) {
     CHECK_EQ_U64(offsetof(stury_write_opts_t, xml_root_len), 24);
     CHECK_EQ_U64(offsetof(stury_write_opts_t, sheet_name), 32);
     CHECK_EQ_U64(offsetof(stury_write_opts_t, sheet_name_len), 40);
+
+    CHECK_EQ_U64(sizeof(stury_html_rewriter_opts_t), 24);
+    CHECK_EQ_U64(offsetof(stury_html_rewriter_opts_t, max_depth), 0);
+    CHECK_EQ_U64(offsetof(stury_html_rewriter_opts_t, max_buffer_bytes), 8);
+    CHECK_EQ_U64(offsetof(stury_html_rewriter_opts_t, max_memory), 16);
 #endif
 
     CHECK_EQ_U64(sizeof(stury_format_t), 4);

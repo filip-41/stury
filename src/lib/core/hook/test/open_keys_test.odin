@@ -59,9 +59,9 @@ test_same_text :: proc "contextless" (src: []u8, a: tape.Token, other: []u8, b: 
 }
 
 @(private = "file")
-test_key_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
+test_key_hash :: proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32 {
 	buf: [64]u8 = ---
-	return tape.text_hash(test_decode_bytes(src, t, buf[:]))
+	return tape.text_hash(test_decode_bytes(src, t, buf[:]), seed)
 }
 
 @(private = "file", rodata)
@@ -422,4 +422,133 @@ open_keys_length_boundaries_single_pop_and_check_open :: proc(t: ^testing.T) {
 	hook.open_keys_check_open(&ok2)
 	testing.expect_value(t, ok2.repeat, u64(8))
 	testing.expect_value(t, ok2.n, 2)
+}
+
+@(test)
+open_keys_seeded_hash_semantics :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	seeded_room :: proc "contextless" (src: []u8, tok: tape.Node, _: ^tape.Format_Ext) -> int {
+		_ = src
+		return int(tok.n)
+	}
+	seeded_decode :: proc "contextless" (src: []u8, tok: tape.Node, buf: []u8, _: ^tape.Format_Ext) -> (string, bool) {
+		raw := src[tok.lo:][:tok.n]
+		if len(buf) < len(raw) {
+			return "", false
+		}
+		out := 0
+		for i := 0; i < len(raw); i += 1 {
+			if raw[i] == '\\' && i + 1 < len(raw) {
+				i += 1
+			}
+			buf[out] = raw[i]
+			out += 1
+		}
+		return string(buf[:out]), true
+	}
+	seeded_same :: proc "contextless" (src: []u8, a: tape.Token, other: []u8, b: tape.Token) -> bool {
+		abuf, bbuf: [600]u8 = ---, ---
+		as, aok := seeded_decode(src, a, abuf[:], nil)
+		bs, bok := seeded_decode(other, b, bbuf[:], nil)
+		return aok && bok && as == bs
+	}
+	seeded_key_hash :: proc "contextless" (src: []u8, tok: tape.Token, seed: u64 = 0) -> u32 {
+		buf: [600]u8 = ---
+		if s, ok := seeded_decode(src, tok, buf[:], nil); ok {
+			return tape.text_hash(transmute([]u8)s, seed)
+		}
+		return tape.text_hash(src[tok.lo:][:tok.n], seed)
+	}
+	seeded_fmt := tape.Format{
+		name      = "test-seeded",
+		bounds    = test_bounds,
+		decode    = seeded_decode,
+		room      = seeded_room,
+		same_text = seeded_same,
+		key_hash  = seeded_key_hash,
+	}
+
+	for seed in ([]u64{0xCAFEBABE_12345678, tape.random_seed()}) {
+		// Wide object (> 12 keys, hashed): plain + escaped duplicates and >512 B decoded key.
+		sb: strings.Builder
+		strings.builder_init(&sb)
+		defer strings.builder_destroy(&sb)
+		strings.write_byte(&sb, '{')
+		spans: [18][2]u64
+		flags: [18]u16
+		n := 0
+		for i in 0 ..< 14 {
+			if i > 0 {
+				strings.write_byte(&sb, ',')
+			}
+			klo := u64(strings.builder_len(sb) + 1)
+			fmt.sbprintf(&sb, `"k_%02d"`, i)
+			khi := u64(strings.builder_len(sb) - 1)
+			spans[n] = {klo, khi - klo}
+			flags[n] = 0
+			n += 1
+			strings.write_string(&sb, ":1")
+		}
+		// Long (> 512 B) plain key followed by identical decoded key (trailing `\z` -> `z`).
+		long_raw := strings.repeat("z", 540)
+		defer delete(long_raw)
+		strings.write_byte(&sb, ',')
+		l1_lo := u64(strings.builder_len(sb) + 1)
+		strings.write_string(&sb, `"`)
+		strings.write_string(&sb, long_raw)
+		strings.write_string(&sb, `"`)
+		l1_hi := u64(strings.builder_len(sb) - 1)
+		spans[n] = {l1_lo, l1_hi - l1_lo}
+		flags[n] = 0
+		n += 1
+		strings.write_string(&sb, ":1,")
+
+		l2_lo := u64(strings.builder_len(sb) + 1)
+		strings.write_string(&sb, `"`)
+		strings.write_string(&sb, long_raw[:539])
+		strings.write_string(&sb, `\z"`)
+		l2_hi := u64(strings.builder_len(sb) - 1)
+		spans[n] = {l2_lo, l2_hi - l2_lo}
+		flags[n] = tape.SPELLING_DECODE
+		n += 1
+		strings.write_string(&sb, ":2,")
+
+		// Also verify plain `"k_05"` duplicates entry 5 even when hashed under non-zero seed.
+		dup_lo := u64(strings.builder_len(sb) + 1)
+		strings.write_string(&sb, `"k_05"`)
+		dup_hi := u64(strings.builder_len(sb) - 1)
+		spans[n] = {dup_lo, dup_hi - dup_lo}
+		flags[n] = 0
+		n += 1
+		strings.write_string(&sb, ":3}")
+
+		src := transmute([]u8)strings.to_string(sb)
+		room: [32]hook.Open_Key
+		ctx := runtime.default_context()
+		ok: hook.Open_Keys
+		hook.open_keys_init(&ok, room[:], src, &seeded_fmt, context.allocator, &ctx, seed)
+		defer hook.open_keys_destroy(&ok)
+
+		hook.open_keys_open(&ok)
+		for i in 0 ..< 16 {
+			hook.open_keys_key(&ok, key_tok(spans[i][0], spans[i][1], .String, flags[i]))
+		}
+		hook.open_keys_check_open(&ok)
+		// Duplicate >512 B decoded key matches entry 14's plain key (`bounds` adjusts by opening `"` = -1).
+		testing.expect_value(t, ok.repeat, u64(spans[15][0] - 1))
+		testing.expect_value(t, ok.n, 16)
+
+		// Also check plain duplicate `"k_05"` on a fresh Open_Keys without the >512 B duplicate masking it.
+		ok_plain: hook.Open_Keys
+		hook.open_keys_init(&ok_plain, room[:], src, &seeded_fmt, context.allocator, &ctx, seed)
+		defer hook.open_keys_destroy(&ok_plain)
+		hook.open_keys_open(&ok_plain)
+		for i in 0 ..< 15 {
+			hook.open_keys_key(&ok_plain, key_tok(spans[i][0], spans[i][1], .String, flags[i]))
+		}
+		hook.open_keys_key(&ok_plain, key_tok(spans[16][0], spans[16][1], .String, flags[16]))
+		hook.open_keys_check_open(&ok_plain)
+		testing.expect_value(t, ok_plain.repeat, u64(spans[16][0] - 1))
+	}
 }

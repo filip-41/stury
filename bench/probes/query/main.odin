@@ -102,9 +102,9 @@ mock_same_text :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: 
 	return string(mock_key_text(src, t, a_buf[:])) == string(mock_key_text(other, o, b_buf[:]))
 }
 
-mock_key_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
+mock_key_hash :: proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32 {
 	buf: [256]u8
-	return tape.text_hash(mock_key_text(src, t, buf[:]))
+	return tape.text_hash(mock_key_text(src, t, buf[:]), seed)
 }
 
 mock_bound :: proc "contextless" (src: []u8, _: u64) -> u64 {

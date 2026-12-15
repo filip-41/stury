@@ -1002,8 +1002,8 @@ to_buffer_groups_repeated_keys_for_group_formats :: proc(t: ^testing.T) {
 		same_text = proc "contextless" (src: []u8, a: tape.Token, other: []u8, b: tape.Token) -> bool {
 			return a.n == b.n && string(src[a.lo:][:a.n]) == string(other[b.lo:][:b.n])
 		},
-		key_hash  = proc "contextless" (src: []u8, k: tape.Token) -> u32 {
-			return tape.text_hash(src[k.lo:][:k.n])
+		key_hash  = proc "contextless" (src: []u8, k: tape.Token, seed: u64 = 0) -> u32 {
+			return tape.text_hash(src[k.lo:][:k.n], seed)
 		},
 	}
 

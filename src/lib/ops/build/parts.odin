@@ -235,7 +235,7 @@ parts_build :: proc(src: []u8, format: ^tape.Format, rules: ^tape.Rules, parts: 
 		tape.destroy(&doc)
 		return {}, nil, false
 	}
-	e := finish(&doc, segs, opts, data) if finish != nil else segments_dups(&doc, segs, opts.dups, rules, opts.runner)
+	e := finish(&doc, segs, opts, data) if finish != nil else segments_dups(&doc, segs, opts.dups, rules, opts.runner, opts.seed)
 	if e != nil {
 		tape.destroy(&doc)
 		if _, refused := e.(runtime.Allocator_Error); refused {

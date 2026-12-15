@@ -295,7 +295,7 @@ build_row_doc :: proc(
 			allocator  = balloc,
 		}
 		if r.has_dup_cols {
-			if derr := build.builder_dups(&doc, r.opts.dups, nil); derr != nil {
+			if derr := build.builder_dups(&doc, r.opts.dups, nil, r.opts.seed); derr != nil {
 				return {}, derr
 			}
 		}
@@ -330,7 +330,7 @@ build_row_doc :: proc(
 		root_close = u64(len(r.cur_slab)),
 		allocator  = balloc,
 	}
-	if derr := build.builder_dups(&doc, r.opts.dups, nil); derr != nil {
+	if derr := build.builder_dups(&doc, r.opts.dups, nil, r.opts.seed); derr != nil {
 		return {}, derr
 	}
 	mark_parquet_dates(&doc, tree_has_dates(&r.tree), false, r.cur_saw_date)

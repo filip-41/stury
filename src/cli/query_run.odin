@@ -741,7 +741,9 @@ run_query_into :: proc(
 		if explicit_spec && !check_xml_arrays_schema_binding(&file_o, sp, p, stderr_w) {
 			return flush_and_teardown(worker, osink, stderr_w, alloc, EXIT_USAGE, false)
 		}
+		t_read := time.tick_now() if file_o.explain_analyze else {}
 		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(fe), opts = &file_o, spec_hint = sp if explicit_spec else nil)
+		file_read_ms := time.duration_milliseconds(time.tick_since(t_read)) if file_o.explain_analyze else f64(0)
 		if !rok {
 			if v.data_err {
 				has_exec_err = true
@@ -794,7 +796,7 @@ run_query_into :: proc(
 
 		_ = take_dropped_facts(cfg)
 		releaser := mmap_releaser_init(&v)
-		res, pin_code := exec_query_on_bytes(&file_o, cfg, plan_ptr, sh, worker, osink, emit, &qw, cur_runner, b, disp, sp, fr, fidx, len(paths), &bad_ctx, &pin, stderr_w, alloc, releaser = &releaser, xml_transcoded = v.transcoded, probed = probed)
+		res, pin_code := exec_query_on_bytes(&file_o, cfg, plan_ptr, sh, worker, osink, emit, &qw, cur_runner, b, disp, sp, fr, fidx, len(paths), &bad_ctx, &pin, stderr_w, alloc, releaser = &releaser, xml_transcoded = v.transcoded, probed = probed, read_ms = file_read_ms)
 		if releaser.released > 0 && (want_tty_hint || (res.err != .None && res.err != .Stopped)) {
 			mmap_releaser_restore(&releaser)
 		}

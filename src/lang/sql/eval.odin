@@ -296,7 +296,7 @@ run_feed_count_star :: proc(run: ^Run, n: u64) -> Run_End {
 		for spec, ai in s.aggregates {
 			aggs[ai] = {spec = spec}
 		}
-		if _, perr := append(&gt.entries, Group_Entry{hash = 0x9e3779b97f4a7c15, aggs = aggs}); perr != nil {
+		if _, perr := append(&gt.entries, Group_Entry{hash = 0x9e3779b97f4a7c15 ~ run.h.seed, aggs = aggs}); perr != nil {
 			delete(aggs, alloc)
 			run.err_msg = "memory budget exceeded"
 			return .Exceeded

@@ -46,7 +46,11 @@ jobs:
       - uses: ./.github/actions/setup-odin
         with:
           need-llvm-tools: "true"
-      - run: make playground
+      - name: Install Binaryen
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends binaryen
+      - run: make playground REQUIRE_WASM_OPT=1
       - run: node playground/check.mjs
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:

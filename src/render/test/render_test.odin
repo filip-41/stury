@@ -87,8 +87,8 @@ MOCK_NONSTR_FMT := tape.Format {
 	same_text = proc "contextless" (src: []u8, a: tape.Token, other: []u8, b: tape.Token) -> bool {
 		return a.n == b.n && string(src[a.lo:][:a.n]) == string(other[b.lo:][:b.n])
 	},
-	key_hash = proc "contextless" (src: []u8, a: tape.Token) -> u32 {
-		return tape.text_hash(src[a.lo:][:a.n])
+	key_hash = proc "contextless" (src: []u8, a: tape.Token, seed: u64 = 0) -> u32 {
+		return tape.text_hash(src[a.lo:][:a.n], seed)
 	},
 }
 

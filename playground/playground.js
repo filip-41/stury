@@ -167,16 +167,32 @@ class Engine {
 async function loadModule() {
   const response = await fetch(new URL('stury.wasm', import.meta.url));
   if (!response.ok) throw new Error(`stury.wasm did not load (HTTP ${response.status})`);
-  let size = 0;
-  const counted = response.body.pipeThrough(new TransformStream({
-    transform(chunk, controller) {
-      size += chunk.length;
-      ui.timing.textContent = `Loading stury, ${(size / (1 << 20)).toFixed(1)} MB`;
-      controller.enqueue(chunk);
-    },
-  }));
-  const module = await WebAssembly.compileStreaming(new Response(counted, { headers: { 'content-type': 'application/wasm' } }));
-  return module;
+  let compiling = true;
+  let reader = null;
+  if (typeof response.clone === 'function' && response.body) {
+    const cloned = response.clone();
+    reader = cloned.body.getReader();
+    (async () => {
+      let size = 0;
+      try {
+        while (compiling) {
+          const { done, value } = await reader.read();
+          if (done || !compiling) break;
+          size += value.length;
+          ui.timing.textContent = `Loading stury, ${(size / (1 << 20)).toFixed(1)} MB`;
+        }
+      } catch {
+        // Progress tracking must never abort module compilation.
+      }
+    })();
+  }
+  try {
+    // Pass the original fetch Response so the browser preserves its URL for Wasm code caching across reloads.
+    return await WebAssembly.compileStreaming(response);
+  } finally {
+    compiling = false;
+    reader?.cancel().catch(() => {});
+  }
 }
 
 // ---------------------------------------------------------------------------------------------------------------

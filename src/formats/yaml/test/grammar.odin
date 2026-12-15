@@ -639,3 +639,33 @@ flow_closing_bracket_at_block_key_indent :: proc(t: ^testing.T) {
 	// Closing `}` less indented than its owning block key is still `.Bad_Indent`.
 	testing.expect(t, faults_with(yaml.validate(transmute([]u8)string("outer:\n  a: {\n    x: 1\n }\n")), .Bad_Indent))
 }
+
+@(test)
+yaml_merge_seeded_key_table :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	sb := strings.builder_make(context.temp_allocator)
+	strings.write_string(&sb, "base: &b\n")
+	for i in 0 ..< 40 {
+		fmt.sbprintf(&sb, "  k%02d: %d\n", i, i)
+	}
+	strings.write_string(&sb, "dst:\n  <<: *b\n  k07: 777\n  extra: 99\n")
+	src := transmute([]u8)strings.to_string(sb)
+
+	for seed in ([]u64{0xABCD_1234_5678_9EF0, tape.random_seed()}) {
+		doc, err := yaml.build(src, .Yaml_Merge, {seed = seed})
+		defer yaml.destroy(&doc)
+		expect_nil(t, err)
+		dst, pd := yaml.member({&doc, nil}, yaml.ROOT, "dst")
+		testing.expect_value(t, pd, yaml.Presence.Found)
+		k07, p7 := yaml.member({&doc, nil}, dst, "k07")
+		testing.expect_value(t, p7, yaml.Presence.Found)
+		nv, nok := yaml.node_number(&doc, k07)
+		testing.expect(t, nok && nv == (yaml.Number{777, .Int}))
+		k19, p19 := yaml.member({&doc, nil}, dst, "k19")
+		testing.expect_value(t, p19, yaml.Presence.Found)
+		nv19, nok19 := yaml.node_number(&doc, k19)
+		testing.expect(t, nok19 && nv19 == (yaml.Number{19, .Int}))
+	}
+}

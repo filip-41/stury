@@ -34,7 +34,7 @@ check_as :: #force_no_inline proc(src: []u8, plan: ^schema_check.Plan, $S: Spec,
 		refused := tape.Error(tape.Bad_Option{"dups"})
 		return {valid = false, err = {kind = .Bad_Option, keyword = "dups", walk_err = refused}}
 	}
-	walk_opts := Options{dups = opts.dups, budget = opts.budget, scratch = opts.scratch}
+	walk_opts := Options{dups = opts.dups, budget = opts.budget, scratch = opts.scratch, seed = opts.seed}
 	walk :: #force_inline proc "contextless" (src: []u8, opts: Options, h: ^schema_check.Checker, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
 		return walk_text(src, S, LAX, opts, h, regs, a, ctx, schema_check.checker_hook)
 	}

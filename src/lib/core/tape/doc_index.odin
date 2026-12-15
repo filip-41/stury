@@ -28,10 +28,11 @@ Doc_Index :: struct {
 	group_next: Node_Index,
 	group_end:  Node_Index,
 	lines:      Line_Index, // lazy block-checkpoint line table and cursor for `node_place`
+	seed:       u64,        // keyed hash seed (`0` = deterministic default)
 }
 
 when size_of(rawptr) == 8 {
-	#assert(size_of(Doc_Index) == 192 && offset_of(Doc_Index, lines) == 128)
+	#assert(size_of(Doc_Index) == 200 && offset_of(Doc_Index, lines) == 128)
 }
 
 // Per-container tables stored in a `Doc_Index` (either an array's element table or an object's distinct-key table).
@@ -42,8 +43,9 @@ Index_Entry :: struct {
 	members:   []Distinct_Member,
 	slots:     []Key_Slot,
 	using _: struct #raw_union {
-		elements: []Node_Index,
-		kept:     []Kept_Child, // for a partial array, kept direct children sorted by index
+		elements:  []Node_Index,
+		kept:      []Kept_Child, // for a partial array, kept direct children sorted by index
+		hash_init: u64,          // for an object (`block_len > 0`), pre-XORed `text_hash_init(seed)`
 	},
 	block_len: int, // total byte length of the combined `slots` + `members` allocation when > 0
 	node:      Node_Index,
@@ -212,8 +214,15 @@ object_entry :: proc(r: Reader, at: Node_Index, count: int) -> ^Index_Entry #no_
 	intrinsics.mem_zero(base, slots_bytes)
 	slots := ([^]Key_Slot)(base)[:slot_n]
 	members := ([^]Distinct_Member)(base[slots_bytes:])[:count]
-	n, clash := distinct_keys(r.doc, at, members, slots, true)
-	entry := Index_Entry{node = at, members = members[:n], slots = slots, block_len = total, clash = clash}
+	n, clash := distinct_keys(r.doc, at, members, slots, true, x.seed)
+	entry := Index_Entry {
+		node      = at,
+		members   = members[:n],
+		slots     = slots,
+		hash_init = text_hash_init(x.seed),
+		block_len = total,
+		clash     = clash,
+	}
 	if index_mark(r, at, n < count || clash) {
 		if added := index_add(x, entry); added != nil {
 			return added
@@ -237,7 +246,7 @@ index_member :: #force_inline proc "contextless" (doc: ^Document, e: ^Index_Entr
 	src := raw_data(doc.src)
 	name_len := len(name)
 	name_p := raw_data(name)
-	h := text_hash_short(name_p, name_len)
+	h := text_hash_short_init(name_p, name_len, e.hash_init)
 	mask := u32(len(e.slots) - 1)
 	for i := h & mask; ; i = (i + 1) & mask {
 		s := slots[i]
@@ -264,7 +273,7 @@ index_member :: #force_inline proc "contextless" (doc: ^Document, e: ^Index_Entr
 @(private = "file", cold, require_results)
 index_member_slow :: #force_no_inline proc "contextless" (doc: ^Document, e: ^Index_Entry, name: string, dups: Duplicates) -> (Node_Index, Presence) #no_bounds_check {
 	slots, members := e.slots, e.members
-	h := text_hash(transmute([]u8)name)
+	h := text_hash_with_init(transmute([]u8)name, e.hash_init)
 	mask := u32(len(slots) - 1)
 	policy := read_dups(doc.format, dups)
 	for i := h & mask; ; i = (i + 1) & mask {
@@ -311,7 +320,7 @@ index_entry :: #force_inline proc "contextless" (x: ^Doc_Index, at: Node_Index) 
 		return nil
 	}
 	mask := u32(len(x.table) - 1)
-	for h := node_hash(at) & mask; ; h = (h + 1) & mask {
+	for h := node_hash(at, x.seed) & mask; ; h = (h + 1) & mask {
 		e := x.table[h]
 		if e == 0 {
 			return nil
@@ -346,7 +355,7 @@ index_add :: proc(x: ^Doc_Index, e: Index_Entry) -> ^Index_Entry #no_bounds_chec
 		}
 		mask := u32(len(table) - 1)
 		for i in 0 ..< len(x.entries) {
-			h := node_hash(x.entries[i].node) & mask
+			h := node_hash(x.entries[i].node, x.seed) & mask
 			for table[h] != 0 {
 				h = (h + 1) & mask
 			}
@@ -363,7 +372,7 @@ index_add :: proc(x: ^Doc_Index, e: Index_Entry) -> ^Index_Entry #no_bounds_chec
 	}
 	if len(x.table) > 0 {
 		mask := u32(len(x.table) - 1)
-		h := node_hash(e.node) & mask
+		h := node_hash(e.node, x.seed) & mask
 		for x.table[h] != 0 {
 			h = (h + 1) & mask
 		}
@@ -374,8 +383,8 @@ index_add :: proc(x: ^Doc_Index, e: Index_Entry) -> ^Index_Entry #no_bounds_chec
 }
 
 @(private = "file", require_results)
-node_hash :: #force_inline proc "contextless" (at: Node_Index) -> u32 {
-	return u32((u64(at) * 0x9E3779B97F4A7C15) >> 32)
+node_hash :: #force_inline proc "contextless" (at: Node_Index, seed: u64 = 0) -> u32 {
+	return u32(((u64(at) ~ seed) * 0x9E3779B97F4A7C15) >> 32)
 }
 
 // Allocates at least `size` bytes aligned to `align`, zeroed when `zero`, treating a nil or short block as `.Out_Of_Memory`.

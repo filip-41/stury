@@ -37,6 +37,7 @@ Hash_Index :: struct {
 	packed:  []Value,           // contiguous retained rows grouped by distinct key after seal
 	buckets: []i32,             // open-addressing slots holding (group_idx + 1), 0 = empty
 	extra:   ^Hash_Index_Extra, // lazily allocated only for ordinal/frozen indexes
+	seed:    u64,
 	sealed:  bool,
 	frozen:  bool,              // immutable & safe for lock-free concurrent `hash_index_lookup_indices`
 }
@@ -46,7 +47,7 @@ hash_index_init :: proc(idx: ^Hash_Index, h: ^Heap) {
 	if idx == nil {
 		return
 	}
-	idx^ = {h = h}
+	idx^ = {h = h, seed = h.seed if h != nil else 0}
 	if h != nil {
 		alloc := heap_allocator(h)
 		idx.groups.allocator = alloc
@@ -132,7 +133,7 @@ hash_index_insert :: proc(idx: ^Hash_Index, key, row: Value, has_ordinal: bool, 
 			}
 		}
 	}
-	kh := hash(h, key) or_return
+	kh := hash_seeded(h, key, idx.seed) or_return
 	if (len(idx.groups) + 1) * 2 > len(idx.buckets) {
 		rehash_groups(idx, max(16, len(idx.buckets) * 2)) or_return
 	}
@@ -406,7 +407,7 @@ rehash_groups :: proc(idx: ^Hash_Index, new_cap: int) -> Status {
 
 @(private = "file")
 find_group_on :: #force_inline proc(idx: ^Hash_Index, probe_h: ^Heap, key: Value) -> (gi: int, found: bool, status: Status) {
-	kh := hash(probe_h, key) or_return
+	kh := hash_seeded(probe_h, key, idx.seed) or_return
 	if len(idx.buckets) == 0 {
 		return 0, false, .Ok
 	}

@@ -29,6 +29,9 @@ check_stream :: proc(
 	if opts.budget.steps > 0 { t_opts.budget.steps = opts.budget.steps }
 	if opts.budget.expansion > 0 { t_opts.budget.expansion = opts.budget.expansion }
 	if opts.scratch.procedure != nil { t_opts.scratch = opts.scratch }
+	if opts.seed != 0 && t_opts.seed == 0 { t_opts.seed = opts.seed }
+	chk_opts := opts
+	if chk_opts.seed == 0 { chk_opts.seed = t_opts.seed }
 
 	rb: hook.Read_Budget = ---
 	local_mb: hook.Memory_Budget = ---
@@ -58,7 +61,7 @@ check_stream :: proc(
 			}
 			checker_cleanup(chk)
 		}
-		regs := checker_start(chk, plan, src, format, opts, sink, &memo, allocator, scratch, mem_b, &ctx)
+		regs := checker_start(chk, plan, src, format, chk_opts, sink, &memo, allocator, scratch, mem_b, &ctx)
 		chk.hash_track = build_last != nil || chk.dups == .First
 		start_regs := regs
 		verdict_memo_start(chk, &verdicts, t_opts.budget)
@@ -70,7 +73,7 @@ check_stream :: proc(
 		load_xml_ext(chk, src, format, scratch)
 		when H == Refusing_Checker {
 			h.spent, h.held, h.nest, h.nest_open = false, {}, .None, 0
-			hook.open_keys_init(&h.open_keys, open_buf[:], src, format, scratch, &ctx)
+			hook.open_keys_init(&h.open_keys, open_buf[:], src, format, scratch, &ctx, t_opts.seed)
 		}
 		_, werr, _ := walk(src, t_opts, &h, &regs, scratch, &ctx)
 		when H == Refusing_Checker {
@@ -109,7 +112,7 @@ check_stream :: proc(
 				sink_restore(sink, from)
 				b_opts := t_opts
 				b_opts.dups = chk.dups
-				rem_opts := opts
+				rem_opts := chk_opts
 				rem_opts.scratch = t_opts.scratch
 				if t_opts.budget.steps > 0 {
 					if chk.steps_used >= t_opts.budget.steps {
@@ -170,7 +173,7 @@ probe_repeats :: #force_no_inline proc(
 	h.budget.nodes = 0
 	keys_room: [hook.OPEN_KEYS_INLINE]hook.Open_Key = ---
 	probe: Repeat_Probe
-	hook.open_keys_init(&probe.keys, keys_room[:], src, h.format, scratch, ctx)
+	hook.open_keys_init(&probe.keys, keys_room[:], src, h.format, scratch, ctx, t_opts.seed)
 	h.repeat_probe, h.capture_depth, h.direct = &probe, 1, false
 	regs := hook.Regs{start.a, u64(uintptr(&DEAD_RECORD)), start.c}
 	_, err, _ := walk(src, t_opts, hh, &regs, scratch, ctx)
@@ -207,7 +210,7 @@ install_subwalk :: #force_inline proc(
 			open_buf: [hook.OPEN_KEYS_INLINE]hook.Open_Key = ---
 			rc.open_keys = {}
 			rc.spent, rc.held, rc.nest, rc.nest_open = false, {}, .None, 0
-			hook.open_keys_init(&rc.open_keys, open_buf[:], sub_src, rc.checker.format, sub.scratch, ctx)
+			hook.open_keys_init(&rc.open_keys, open_buf[:], sub_src, rc.checker.format, sub.scratch, ctx, w_opts.seed)
 			defer hook.open_keys_destroy(&rc.open_keys)
 			n, werr, tol := walk(sub_src, w_opts, &rc, regs, a, ctx)
 			settle_refusing_keys(&rc, &rc.checker)

@@ -138,8 +138,8 @@ same_text :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.
 
 // `tape.text_hash` of the text scalar `t` of `src` reads as.
 @(private)
-key_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
-	return tape.stream_key_hash(src, t, text_run, text_next)
+key_hash :: proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32 {
+	return tape.stream_key_hash(src, t, text_run, text_next, seed)
 }
 
 // The reader of the payload of the byte string item that starts `span`, in chunks or not.

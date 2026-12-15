@@ -11,6 +11,7 @@ Key_Table :: struct {
 	frames: [dynamic]Key_Frame,
 	keys:   [dynamic]Key_Entry,
 	heads:  [dynamic]u32,
+	seed:   u64,
 }
 
 @(private)
@@ -35,10 +36,11 @@ NO_KEY :: max(u32)
 KEY_SLOTS :: 64
 
 @(private)
-keys_init :: proc "contextless" (k: ^Key_Table, a: runtime.Allocator) {
+keys_init :: proc "contextless" (k: ^Key_Table, a: runtime.Allocator, seed: u64 = 0) {
 	k.frames.allocator = a
 	k.keys.allocator = a
 	k.heads.allocator = a
+	k.seed = seed
 }
 
 @(private)
@@ -108,7 +110,7 @@ key_enter :: proc(k: ^Key_Table, t: tape.Token, src: []u8) -> (repeated, ok: boo
 			return false, false
 		}
 	}
-	h := key_hash(src, t)
+	h := key_hash(src, t, k.seed)
 	mask := u32(len(k.heads) - 1)
 	for i := k.heads[h & mask]; i != NO_KEY && i >= f.first; i = k.keys[i].next {
 		e := k.keys[i]

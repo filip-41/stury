@@ -122,6 +122,7 @@ Session_Config :: struct {
 	needs_overlay:     bool,
 	need_stream_prog:  bool,
 	with_attrs:        bool,
+	seed:              u64,
 }
 
 // Unified immutable-after-init shared session for jq, JSONPath, and SQL queries.
@@ -170,6 +171,7 @@ Query_Session :: struct {
 	has_aux:           bool,
 	init_oom:          bool,
 	with_attrs:        bool,
+	seed:              u64,
 }
 
 @(private)
@@ -277,6 +279,7 @@ session_init_common :: proc(s: ^Query_Session, lang: Query_Lang, cfg: Session_Co
 		with_attrs        = cfg.with_attrs,
 		hooks             = cfg.hooks,
 		alloc             = alloc,
+		seed              = cfg.seed,
 	}
 	if cfg.embed_host != nil {
 		s.default_host = cfg.embed_host^

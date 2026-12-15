@@ -250,11 +250,11 @@ same_text :: proc "contextless" (src: []u8, t: tape.Token, other: []u8, o: tape.
 }
 
 @(private)
-key_hash :: proc "contextless" (src: []u8, t: tape.Token) -> u32 {
+key_hash :: proc "contextless" (src: []u8, t: tape.Token, seed: u64 = 0) -> u32 {
 	if t.lo > u64(len(src)) || u64(t.n) > u64(len(src)) - t.lo {
 		return 0
 	}
-	return tape.stream_key_hash(src, t, ini_stream_init, ini_stream_next)
+	return tape.stream_key_hash(src, t, ini_stream_init, ini_stream_next, seed)
 }
 
 @(private)

@@ -688,3 +688,36 @@ scan_memory_budgets_are_monotonic_across_demands :: proc(t: ^testing.T) {
 		testing.expectf(t, first_ok > 0 && first_ok <= c.max_ok, "%v: first_ok=%d exceeds %d", c.steps, first_ok, c.max_ok)
 	}
 }
+
+@(test)
+seeded_key_hash_allocation_free_on_escaped_keys :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	f := json.as(.Json)
+	// >512 B escaped key (`\u0061` + 600 `'z'`) exercises streaming `Format.key_hash` with non-zero seed and zero allocs.
+	long_dec := strings.concatenate({"a", strings.repeat("z", 600, context.temp_allocator)}, context.temp_allocator)
+	long_esc := strings.concatenate({`\u0061`, strings.repeat("z", 600, context.temp_allocator)}, context.temp_allocator)
+	esc_tok := tape.Token{lo = 0, n = u32(len(long_esc)), kind = .String, role = .Key, spelling = tape.SPELLING_DECODE}
+
+	for seed in ([]u64{0, 0x1234_5678_9ABC_DEF0, tape.random_seed()}) {
+		h_dec := f.key_hash(transmute([]u8)long_esc, esc_tok, seed)
+		h_raw := tape.text_hash(transmute([]u8)long_dec, seed)
+		testing.expect_value(t, h_dec, h_raw)
+		if seed != 0 {
+			testing.expect(t, h_dec != f.key_hash(transmute([]u8)long_esc, esc_tok, 0))
+		}
+	}
+
+	// Build with >12 escaped keys + >512 B duplicate escaped key under non-zero seed detects duplicate without extra key_hash alloc.
+	sb := strings.builder_make(context.temp_allocator)
+	strings.write_byte(&sb, '{')
+	for i in 0 ..< 14 {
+		fmt.sbprintf(&sb, `"k%02d":%d,`, i, i)
+	}
+	fmt.sbprintf(&sb, `"%s":1,"%s":2}`, long_dec, long_esc)
+	doc, err := json.build(transmute([]u8)strings.to_string(sb), .Json, {dups = .Refuse, seed = tape.random_seed()}, context.allocator)
+	tape.destroy(&doc)
+	kind, _ := fault_of(err)
+	testing.expect_value(t, kind, json.Fault_Kind.Duplicate_Key)
+}
