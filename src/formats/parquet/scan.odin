@@ -328,13 +328,13 @@ scan_filtered :: proc(
 
 	if opts.runner != nil && opts.runner.threads > 0 && rgs_read >= 2 && opts.budget.steps == 0 {
 		owned_src, total_surviving_rows = decode_scan_rgs_parallel(
-			src, &meta, &tree, cols, decode_cols, sel_rg_indices[:], rg_starts,
+			src, &meta, &tree, cols, keep_cols, decode_cols, sel_rg_indices[:], rg_starts,
 			plan, filter, pred_cols, decoded_rgs, key_nodes, opts.budget,
 			mem_limit, total_cnodes_bytes, lax_utf8, &tolerated, stats, opts.runner, allocator,
 		) or_return
 	} else {
 		owned_src, total_surviving_rows = decode_scan_rgs_serial(
-			src, &meta, &tree, cols, decode_cols, sel_rg_indices[:], rg_starts,
+			src, &meta, &tree, cols, keep_cols, decode_cols, sel_rg_indices[:], rg_starts,
 			plan, filter, pred_cols, decoded_rgs, key_nodes, opts.budget,
 			mem_limit, total_cnodes_bytes, lax_utf8, &tolerated, stats, allocator,
 		) or_return

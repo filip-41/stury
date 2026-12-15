@@ -6,6 +6,7 @@ package regex
 // chosen by Oniguruma's own weights, and the anchors that bound the start. Distance-0 head extraction (`first_bytes`,
 // `literal_prefix`) and runtime prefiltering live in skip.odin.
 
+import "core:mem"
 import "core:strings"
 import "core:unicode/utf8"
 import "stury:lib/base/spell"
@@ -513,4 +514,240 @@ distance_multiply :: proc(d, m: int) -> int {
 		return 0
 	}
 	return d * m if d < INFINITE_LEN / m else INFINITE_LEN
+}
+
+// Fast zero-alloc precheck for `plan_reverse`: returns false for start-anchored patterns (`^`/`\A`/`\G`), and
+// returns true only if `root`'s top-level spine has >= 1 non-literal item together with a `>= 2`-byte trailing
+// suffix literal or a `>= 3`-byte interior literal run.
+@(private = "file", require_results)
+has_reverse_candidate :: proc(root: ^Node, called: []bool) -> bool {
+	anchored := false
+	cur := root
+	for cur != nil {
+		#partial switch cur.kind {
+		case .Assert:
+			anchored = cur.assert == .Begin_Buf || cur.assert == .Begin_Line || cur.assert == .Search_Start
+			cur = nil
+		case .Group:
+			if called != nil && called[cur.group] {
+				cur = nil
+			} else {
+				cur = cur.kids[0]
+			}
+		case .Look:
+			cur = cur.kids[0] if cur.look == .Atomic else nil
+		case .Cat:
+			next: ^Node
+			for k in cur.kids {
+				if k.kind != .Empty {
+					next = k
+					break
+				}
+			}
+			cur = next
+		case:
+			cur = nil
+		}
+	}
+	if anchored {
+		return false
+	}
+	has_non_lit := false
+	has_long_lit := false
+	trail_lit := 0
+	walk :: proc(n: ^Node, called: []bool, has_non_lit, has_long_lit: ^bool, trail_lit: ^int) {
+		#partial switch n.kind {
+		case .Empty:
+		case .Assert:
+			if n.assert >= .Fail {
+				has_non_lit^ = true
+				trail_lit^ = 0
+			}
+		case .Char, .Str:
+			if literal(n) {
+				lit_len := len(n.text) if n.kind == .Str else utf8.rune_size(n.r)
+				trail_lit^ += lit_len
+				if trail_lit^ >= 3 {
+					has_long_lit^ = true
+				}
+			} else {
+				has_non_lit^ = true
+				trail_lit^ = 0
+			}
+		case .Group:
+			if called == nil || !called[n.group] {
+				walk(n.kids[0], called, has_non_lit, has_long_lit, trail_lit)
+			} else {
+				has_non_lit^ = true
+				trail_lit^ = 0
+			}
+		case .Look:
+			if n.look == .Atomic {
+				walk(n.kids[0], called, has_non_lit, has_long_lit, trail_lit)
+			} else {
+				has_non_lit^ = true
+				trail_lit^ = 0
+			}
+		case .Cat:
+			for k in n.kids {
+				walk(k, called, has_non_lit, has_long_lit, trail_lit)
+			}
+		case:
+			has_non_lit^ = true
+			trail_lit^ = 0
+		}
+	}
+	walk(root, called, &has_non_lit, &has_long_lit, &trail_lit)
+	return has_non_lit && (trail_lit >= 2 || has_long_lit)
+}
+
+// Plans `ReverseSuffix` or `ReverseInner` when `root` has a mandatory suffix literal or mandatory inner literal run
+// along its top-level spine. Temporary structures use `tmp_alloc`; the returned literal is cloned into `out_alloc`.
+@(require_results)
+plan_reverse :: #force_inline proc(
+	root: ^Node,
+	called: []bool,
+	out_alloc, tmp_alloc: mem.Allocator,
+) -> (
+	kind: Reverse_Kind,
+	lit: string,
+	inner_target: ^Node,
+) {
+	if !has_reverse_candidate(root, called) {
+		return .None, "", nil
+	}
+	return plan_reverse_alloc(root, called, out_alloc, tmp_alloc)
+}
+
+@(private = "file", require_results)
+plan_reverse_alloc :: #force_no_inline proc(
+	root: ^Node,
+	called: []bool,
+	out_alloc, tmp_alloc: mem.Allocator,
+) -> (
+	kind: Reverse_Kind,
+	lit: string,
+	inner_target: ^Node,
+) {
+	initial: [2048]byte = ---
+	arena: Scratch_Arena
+	scratch_arena_init(&arena, tmp_alloc, block_size = 4096, initial = initial[:])
+	defer scratch_arena_destroy(&arena)
+	tmp := scratch_arena_allocator(&arena)
+
+	Spine_Item :: struct {
+		node:    ^Node, // literal leaf when `lo < 0`, or `.Cat` node whose kids[lo:hi] hold the literal run
+		lo, hi:  int,
+		lit_len: int,
+		is_lit:  bool,
+	}
+	node_lit_len :: #force_inline proc "contextless" (n: ^Node) -> int {
+		return len(n.text) if n.kind == .Str else utf8.rune_size(n.r)
+	}
+	write_item :: proc(dst: []byte, off: int, item: Spine_Item) -> int {
+		off := off
+		buf: [4]byte
+		if item.lo < 0 {
+			t := literal_text(item.node, &buf)
+			copy(dst[off:], t)
+			return off + len(t)
+		}
+		for k in item.node.kids[item.lo:item.hi] {
+			t := literal_text(k, &buf)
+			copy(dst[off:], t)
+			off += len(t)
+		}
+		return off
+	}
+	collect_spine :: proc(n: ^Node, called: []bool, out: ^[dynamic]Spine_Item) {
+		#partial switch n.kind {
+		case .Empty:
+		case .Assert:
+			if n.assert >= .Fail {
+				append(out, Spine_Item{})
+			}
+		case .Char, .Str:
+			if literal(n) {
+				append(out, Spine_Item{node = n, lo = -1, lit_len = node_lit_len(n), is_lit = true})
+			} else {
+				append(out, Spine_Item{})
+			}
+		case .Group:
+			if called == nil || !called[n.group] {
+				collect_spine(n.kids[0], called, out)
+			} else {
+				append(out, Spine_Item{})
+			}
+		case .Look:
+			if n.look == .Atomic {
+				collect_spine(n.kids[0], called, out)
+			} else {
+				append(out, Spine_Item{})
+			}
+		case .Cat:
+			for i := 0; i < len(n.kids); {
+				if j := literal_run_end(n.kids[:], i); j > i {
+					total := 0
+					for k in n.kids[i:j] {
+						total += node_lit_len(k)
+					}
+					append(out, Spine_Item{node = n, lo = i, hi = j, lit_len = total, is_lit = true})
+					i = j
+				} else {
+					collect_spine(n.kids[i], called, out)
+					i += 1
+				}
+			}
+		case:
+			append(out, Spine_Item{})
+		}
+	}
+
+	spine := make([dynamic]Spine_Item, 0, 16, tmp)
+	collect_spine(root, called, &spine)
+
+	// Trailing contiguous literals after a non-literal prefix give a ReverseSuffix candidate.
+	suf_start, suf_len := len(spine), 0
+	for suf_start > 0 && spine[suf_start - 1].is_lit {
+		suf_len += spine[suf_start - 1].lit_len
+		if suf_len > 64 {
+			suf_len = 0
+			break
+		}
+		suf_start -= 1
+	}
+	if suf_len >= 2 && suf_start > 0 {
+		suf := make([]byte, suf_len, out_alloc)
+		if len(suf) == suf_len && !gate_failed(out_alloc) {
+			off := 0
+			for item in spine[suf_start:] {
+				off = write_item(suf, off, item)
+			}
+			return .Suffix, string(suf), nil
+		}
+		return .None, "", nil
+	}
+
+	if len(spine) < 3 {
+		return .None, "", nil
+	}
+	best := -1
+	for i in 1 ..< len(spine) - 1 {
+		item := spine[i]
+		if item.is_lit && item.lit_len >= 3 {
+			if best < 0 || item.lit_len > spine[best].lit_len {
+				best = i
+			}
+		}
+	}
+	if best >= 0 {
+		item := spine[best]
+		inner := make([]byte, item.lit_len, out_alloc)
+		if len(inner) == item.lit_len && !gate_failed(out_alloc) {
+			_ = write_item(inner, 0, item)
+			target := item.node if item.lo < 0 else item.node.kids[item.lo]
+			return .Inner, string(inner), target
+		}
+	}
+	return .None, "", nil
 }

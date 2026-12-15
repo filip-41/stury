@@ -17,6 +17,8 @@ import "core:slice"
 @(private = "file")
 DFA_MAX_STATES :: 1024
 @(private = "file")
+DFA_INNER_MAX_STATES :: 256
+@(private = "file")
 DFA_MAX_TABLE :: 1 << 18 // entries of the table, its rows times their stride
 
 // Set on an entry of a `first` or `last` table while it is built, as an offset. The automaton keeps it as FIRST_ENDS.
@@ -86,7 +88,46 @@ build_dfa :: proc(re: ^Regex, spans: bool, out, tmp: ^Gate) -> ^Dfa {
 	if !ac_ok { return nil }
 	// A search starts with one thread at the program's start and adds another after each character it reads.
 	st, starts, start_end, rows_ok := build_rows(&b, u32(n), true, false, &alphabet, &ac)
-	if !rows_ok { return nil }
+	if !rows_ok {
+		if dfa_tmp.failed || len(b.looks) > 0 || re.counting != nil {
+			return nil
+		}
+		context.allocator = allocator
+		d := new(Dfa)
+		if d == nil { return nil }
+		l := new(Lazy_Dfa)
+		if l == nil { return nil }
+		l^ = {
+			insts        = re.insts,
+			items        = slice.clone(b.items[:]),
+			after        = slice.clone(b.after),
+			base         = slice.clone(b.base),
+			atom_syms    = slice.clone(alphabet.atom_syms),
+			used         = b.used,
+			asserts      = b.asserts,
+			lines        = b.lines,
+			word         = b.word,
+			ascii_word   = b.ascii_word,
+			semi_end     = b.semi_end,
+			restart_dies = b.restart_dies,
+		}
+		d^ = {
+			stride   = stride,
+			ascii    = alphabet.ascii,
+			bounds   = slice.clone(alphabet.bounds),
+			symbols  = raw_data(slice.clone(alphabet.symbols)),
+			classes  = slice.clone(alphabet.classes),
+			final    = alphabet.final,
+			head     = re.head,
+			anchored = b.restart_dies,
+			lazy     = l,
+		}
+		if out.failed { return nil }
+		if !re.ecma && !re.linear {
+			set_retry_bound(d, re.insts, &dfa_tmp)
+		}
+		return d
+	}
 	if len(b.looks) > 0 {
 		st, starts, ok = build_product(&b, st, starts, &alphabet, &ac)
 		if !ok { return nil }
@@ -97,12 +138,27 @@ build_dfa :: proc(re: ^Regex, spans: bool, out, tmp: ^Gate) -> ^Dfa {
 	first_end: u32
 	// Oniguruma ends an empty iteration by where it began and ECMA fails it, which the threads of a position do not
 	// record. The threads of a leading look-ahead's product are not ordered.
+	rev := re.reverse
 	has_first := spans && !b.empty_loops && !b.keeps && len(b.looks) == 0
+	has_last := false
 	if has_first {
 		first, first_starts, first_end, has_first = build_rows(&b, u32(n), true, true, &alphabet, &ac)
 	}
 	if has_first {
 		last, last_starts, has_first = build_last(&b, &alphabet)
+		has_last = has_first
+	} else if rev != nil && rev.kind == .Suffix && len(b.looks) == 0 {
+		last, last_starts, has_last = build_last(&b, &alphabet, -1, DFA_MAX_STATES)
+	}
+	fwd_suf, rev_pref: States
+	fwd_suf_starts, rev_pref_starts: [CLASSES]u32
+	has_inner := false
+	if rev != nil && rev.kind == .Inner && len(b.looks) == 0 && rev.inner_pc >= 0 {
+		inner_ok: bool
+		fwd_suf, fwd_suf_starts, _, inner_ok = build_rows(&b, u32(n) + u32(rev.inner_pc), false, false, &alphabet, &ac, DFA_INNER_MAX_STATES, true)
+		if inner_ok {
+			rev_pref, rev_pref_starts, has_inner = build_last(&b, &alphabet, int(rev.inner_pc + 1), DFA_INNER_MAX_STATES)
+		}
 	}
 	if dfa_tmp.failed { return nil }
 
@@ -122,14 +178,41 @@ build_dfa :: proc(re: ^Regex, spans: bool, out, tmp: ^Gate) -> ^Dfa {
 	}
 	d.starts, d.start_end = absolute_rows(d.table, starts), absolute_row(d.table, start_end)
 	if has_first {
-		d.first, d.last = absolute_table(first.table[:]), absolute_table(last.table[:])
+		d.first = absolute_table(first.table[:])
 		d.first_starts, d.first_end = absolute_rows(d.first, first_starts), absolute_row(d.first, first_end)
+	}
+	if has_last {
+		d.last = absolute_table(last.table[:])
 		d.last_starts = absolute_rows(d.last, last_starts)
 	}
 	// When `head` gives no first byte there is nothing to skip to, so no row is a start row and the search does not
 	// check for a skip at each byte.
 	if d.head.kind == .None {
 		d.start_end, d.first_end = 0, 0
+	}
+	if has_last && rev != nil && rev.kind == .Suffix {
+		r := new(Reverse_Dfa)
+		if r != nil {
+			r^ = {kind = .Suffix, lit = rev.lit}
+			d.reverse = r
+		}
+	} else if has_inner {
+		fwd := absolute_table(fwd_suf.table[:])
+		rev_t := absolute_table(rev_pref.table[:])
+		if fwd != nil && rev_t != nil {
+			r := new(Reverse_Dfa)
+			if r != nil {
+				r^ = {
+					kind            = .Inner,
+					lit             = rev.lit,
+					fwd_suf         = fwd,
+					fwd_suf_starts  = absolute_rows(fwd, fwd_suf_starts),
+					rev_pref        = rev_t,
+					rev_pref_starts = absolute_rows(rev_t, rev_pref_starts),
+				}
+				d.reverse = r
+			}
+		}
 	}
 	if out.failed { return nil }
 	if !re.ecma && !re.linear {
@@ -152,7 +235,10 @@ set_retry_bound :: proc(d: ^Dfa, insts: []Inst, tmp: ^Gate) {
 			}
 			splits += 1
 		case .Split_Head:
-			return
+			if int(ins.b) <= pc || splits >= 63 {
+				return
+			}
+			splits += 1
 		case .Jmp:
 			if int(ins.a) <= pc {
 				return
@@ -277,17 +363,17 @@ atom_columns :: proc(b: ^Builder, a: ^Alphabet) -> (ac: Atom_Columns, ok: bool) 
 // thread at the program's start that each character adds comes last, and only until a match has ended. The last match
 // end the search sees is the backtracker's: the first in its order to end, at the earliest start that has a match.
 @(private = "file", require_results)
-build_rows :: proc(b: ^Builder, start: u32, restart: bool, $first: bool, a: ^Alphabet, ac: ^Atom_Columns) -> (st: States, starts: [CLASSES]u32, start_end: u32, ok: bool) {
+build_rows :: proc(b: ^Builder, start: u32, restart: bool, $first: bool, a: ^Alphabet, ac: ^Atom_Columns, max_states := DFA_MAX_STATES, all_starts := false) -> (st: States, starts: [CLASSES]u32, start_end: u32, ok: bool) {
 	n := len(b.items)
 	stride := u32(a.syms + 2)
 	head := 1 when first else 2
 	st = init_states(b, stride, !first) or_return
-	if restart {
+	if restart || all_starts {
 		for c in 0 ..< CLASSES {
-			starts[c] = first_row(b, &st, {start}, c, false) or_return
+			starts[c] = first_row(b, &st, {start}, c, false, max_states) or_return
 		}
 	} else {
-		starts[EDGE] = first_row(b, &st, {start}, EDGE, false) or_return
+		starts[EDGE] = first_row(b, &st, {start}, EDGE, false, max_states) or_return
 	}
 	start_end = u32(len(st.table))
 	matched_row := BUILD_FIRST_ENDS when first else MATCHED * stride
@@ -351,7 +437,7 @@ build_rows :: proc(b: ^Builder, start: u32, restart: bool, $first: bool, a: ^Alp
 				}
 				// With `$first` the threads keep the backtracker's order. Without it they are a set and are sorted.
 				when !first { sort_runs(bucket[:]) }
-				target = first_row(b, &st, bucket[:], c, now_ended) or_return
+				target = first_row(b, &st, bucket[:], c, now_ended, max_states) or_return
 				if len(readers[col]) == 0 {
 					unread[c] = target
 				}
@@ -402,12 +488,12 @@ build_product :: proc(b: ^Builder, main: States, main_starts: [CLASSES]u32, a: ^
 // Returns the row of the state with `key`. A new state is queued for its transitions when none has the key. False past
 // a cap.
 @(private = "file", require_results)
-intern_row :: proc(b: ^Builder, st: ^States, key: []u32) -> (row: u32, ok: bool) {
+intern_row :: proc(b: ^Builder, st: ^States, key: []u32, max_states := DFA_MAX_STATES) -> (row: u32, ok: bool) {
 	if known, seen := st.ids[string(slice.to_bytes(key))]; seen {
 		return known, true
 	}
 	stride := int(st.stride)
-	if len(st.sets) >= DFA_MAX_STATES || len(st.table) + stride > DFA_MAX_TABLE || !charge(b, len(key) + stride) {
+	if len(st.sets) >= max_states || len(st.table) + stride > DFA_MAX_TABLE || !charge(b, len(key) + stride) {
 		return 0, false
 	}
 	owned := slice.clone(key)
@@ -448,7 +534,7 @@ product_row :: proc(b: ^Builder, st: ^States, rows: []u32) -> (row: u32, ok: boo
 // cap. A thread whose closure reaches nothing whatever comes next is left out, and so is the thread at the program's
 // start when it reaches nothing past the text's start. A state with no thread left is the dead row.
 @(private = "file", require_results)
-first_row :: proc(b: ^Builder, st: ^States, threads: []u32, read: int, ended: bool) -> (row: u32, ok: bool) {
+first_row :: proc(b: ^Builder, st: ^States, threads: []u32, read: int, ended: bool, max_states := DFA_MAX_STATES) -> (row: u32, ok: bool) {
 	before := seen_class(b, read)
 	n := len(b.items)
 	clear(&b.row_key)
@@ -470,26 +556,30 @@ first_row :: proc(b: ^Builder, st: ^States, threads: []u32, read: int, ended: bo
 		return DEAD, true
 	}
 	append(&b.row_key, u32(before) | u32(ended) << 8)
-	return intern_row(b, st, b.row_key[:])
+	return intern_row(b, st, b.row_key[:], max_states)
 }
 
-// Builds the automaton read backwards from a match's end. A state is the items that, at the place it has read back to,
-// read on to the end and reach Match there, with the class of the character after that place. An item is in the state
-// after a character when it reads that character and one item its next threads reach is in the previous state. A match
-// starts at a place when the program's start reaches one of the state's items there.
+// Builds the automaton read backwards from a match's end (or from `end_pc` when >= 0). A state is the items that, at
+// the place it has read back to, read on to the end and reach Match there, with the class of the character after that
+// place. An item is in the state after a character when it reads that character and one item its next threads reach is
+// in the previous state. A match starts at a place when the program's start reaches one of the state's items there.
 @(private = "file", require_results)
-build_last :: proc(b: ^Builder, a: ^Alphabet) -> (st: States, starts: [CLASSES]u32, ok: bool) {
+build_last :: proc(b: ^Builder, a: ^Alphabet, end_pc := -1, max_states := DFA_MAX_STATES) -> (st: States, starts: [CLASSES]u32, ok: bool) {
 	n := len(b.items)
 	stride := u32(a.syms + 2)
 	st = init_states(b, stride, false) or_return
 	ends := make([dynamic]u32)
-	for it in 0 ..< n {
-		if b.items[it].atom == MATCH_ITEM {
-			append(&ends, u32(it))
+	if end_pc >= 0 {
+		append(&ends, u32(n + end_pc))
+	} else {
+		for it in 0 ..< n {
+			if b.items[it].atom == MATCH_ITEM {
+				append(&ends, u32(it))
+			}
 		}
 	}
 	for c in 0 ..< CLASSES {
-		starts[c] = last_row(b, &st, ends[:], c) or_return
+		starts[c] = last_row(b, &st, ends[:], c, max_states) or_return
 	}
 	bucket := make([dynamic]u32)
 	reading: [CLASSES][dynamic]u32
@@ -517,16 +607,18 @@ build_last :: proc(b: ^Builder, a: ^Alphabet) -> (st: States, starts: [CLASSES]u
 				charge(b, 1 + int(af.len)) or_return
 				hit := false
 				for x in af.vals[:af.len] {
-					if int(x) < n {
-						hit = b.in_set[x] == mark
-					} else {
+					if b.in_set[x] == mark {
+						hit = true
+						break
+					}
+					if int(x) >= n {
 						reach := closure_of(b, int(x) - n, c, after) or_return
 						charge(b, len(reach)) or_return
 						for y in reach {
 							if hit = b.in_set[y] == mark; hit { break }
 						}
+						if hit { break }
 					}
-					if hit { break }
 				}
 				if hit {
 					append(found, u32(it))
@@ -553,7 +645,7 @@ build_last :: proc(b: ^Builder, a: ^Alphabet) -> (st: States, starts: [CLASSES]u
 					append(&bucket, it)
 				}
 			}
-			target := last_row(b, &st, bucket[:], c) or_return
+			target := last_row(b, &st, bucket[:], c, max_states) or_return
 			st.table[at + col] = target | (BUILD_FIRST_ENDS if starts_here[rc] else 0)
 		}
 		st.table[at + a.syms + 1] = BUILD_FIRST_ENDS if starts_here[EDGE] else DEAD
@@ -564,7 +656,7 @@ build_last :: proc(b: ^Builder, a: ^Alphabet) -> (st: States, starts: [CLASSES]u
 // Returns the row of the state of sorted `items` before a character of class `after`. A new state is queued when none
 // has it. False past a cap. A state with no item is the dead row.
 @(private = "file", require_results)
-last_row :: proc(b: ^Builder, st: ^States, items: []u32, after: int) -> (row: u32, ok: bool) {
+last_row :: proc(b: ^Builder, st: ^States, items: []u32, after: int, max_states := DFA_MAX_STATES) -> (row: u32, ok: bool) {
 	if len(items) == 0 {
 		return DEAD, true
 	}
@@ -575,5 +667,5 @@ last_row :: proc(b: ^Builder, st: ^States, items: []u32, after: int) -> (row: u3
 	clear(&b.row_key)
 	append(&b.row_key, ..items)
 	append(&b.row_key, u32(key_after))
-	return intern_row(b, st, b.row_key[:])
+	return intern_row(b, st, b.row_key[:], max_states)
 }

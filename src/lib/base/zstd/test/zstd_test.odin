@@ -2,6 +2,7 @@ package zstd_tests
 
 import "base:runtime"
 import "core:bytes"
+import "core:mem"
 import "core:testing"
 import "stury:lib/base/zstd"
 import testkit "stury:testkit/util"
@@ -787,5 +788,436 @@ zstd_adversarial_fse_and_huffman_headers :: proc(t: ^testing.T) {
 			_, err := zstd.decompress(buf[:])
 			testing.expect_value(t, err, zstd.Error.Malformed_Huffman)
 		}
+	}
+}
+
+@(private = "file")
+test_encode_ll :: proc(ll: int) -> (code: u8, bits: u8, extra: u64) {
+	if ll < 16 {
+		return u8(ll), 0, 0
+	}
+	if ll < 24 {
+		c := (ll - 16) >> 1
+		return u8(16 + c), 1, u64((ll - 16) & 1)
+	}
+	if ll < 32 {
+		c := (ll - 24) >> 2
+		return u8(20 + c), 2, u64((ll - 24) & 3)
+	}
+	return 22, 3, u64(ll - 32)
+}
+
+@(private = "file")
+test_encode_ml :: proc(ml: int) -> (code: u8, bits: u8, extra: u64) {
+	if ml <= 34 { return u8(ml - 3), 0, 0 }
+	if ml <= 42 { return u8(32 + ((ml - 35) >> 1)), 1, u64((ml - 35) & 1) }
+	if ml <= 50 { return u8(36 + ((ml - 43) >> 2)), 2, u64((ml - 43) & 3) }
+	if ml <= 66 { return u8(38 + ((ml - 51) >> 3)), 3, u64((ml - 51) & 7) }
+	if ml <= 98 { return u8(40 + ((ml - 67) >> 4)), 4, u64((ml - 67) & 15) }
+	if ml <= 130 { return 42, 5, u64(ml - 99) }
+	if ml <= 258 { return 43, 7, u64(ml - 131) }
+	return 44, 8, u64(ml - 259)
+}
+
+@(private = "file")
+test_encode_of :: proc(off: int) -> (code: u8, bits: u8, extra: u64) {
+	v := u64(off + 3)
+	c := u8(0)
+	for (u64(1) << (c + 1)) <= v {
+		c += 1
+	}
+	return c, c, v - (u64(1) << c)
+}
+
+@(private = "file")
+test_push_bits :: proc(acc: ^u64, bit_cnt: ^uint, val: u64, nbits: u8) {
+	if nbits == 0 {
+		return
+	}
+	acc^ |= (val & ((u64(1) << nbits) - 1)) << bit_cnt^
+	bit_cnt^ += uint(nbits)
+}
+
+@(test)
+zstd_short_offsets_all_1_to_16_and_slack_boundaries :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	ml_cases := [?]int{3, 4, 9, 15, 16, 17, 32, 65, 128, 129, 260}
+	slacks := [?]int{0, 1, 8, 15, 16}
+
+	frame := make([dynamic]u8)
+	defer delete(frame)
+	want := make([dynamic]u8)
+	defer delete(want)
+	exact := make([dynamic]u8)
+	defer delete(exact)
+
+	for prefix_len in ([?]int{-1, 24}) {
+		for off in 1 ..= 16 {
+			plen := off if prefix_len < 0 else prefix_len
+			ll_code, ll_bits, ll_extra := test_encode_ll(plen)
+			of_code, of_bits, of_extra := test_encode_of(off)
+
+			for ml in ml_cases {
+				ml_code, ml_bits, ml_extra := test_encode_ml(ml)
+
+				// 1. Single-sequence RLE block (`len(seq_src) < 8`).
+				clear(&frame)
+				clear(&want)
+				for i in 0 ..< plen {
+					b := u8(0x20 + ((i * 19 + off * 7) & 0x5F))
+					append(&want, b)
+				}
+				for i in 0 ..< ml {
+					append(&want, want[plen - off + (i % off)])
+				}
+
+				bit_acc := u64(0)
+				bit_cnt := uint(0)
+				test_push_bits(&bit_acc, &bit_cnt, ll_extra, ll_bits)
+				test_push_bits(&bit_acc, &bit_cnt, ml_extra, ml_bits)
+				test_push_bits(&bit_acc, &bit_cnt, of_extra, of_bits)
+				test_push_bits(&bit_acc, &bit_cnt, 1, 1) // sentinel
+				n_bs := (bit_cnt + 7) / 8
+
+				blk_sz := 1 + plen + 1 + 1 + 3 + int(n_bs)
+				append(&frame, 0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00) // streaming, 1 KiB window
+				bh := u32(1) | (u32(2) << 1) | (u32(blk_sz) << 3)
+				append(&frame, u8(bh), u8(bh >> 8), u8(bh >> 16))
+				append(&frame, u8(plen << 3)) // Raw_Literals, size_fmt=0
+				append(&frame, ..want[:plen])
+				append(&frame, 0x01, 0x54, ll_code, of_code, ml_code)
+				for bi in 0 ..< n_bs {
+					append(&frame, u8((bit_acc >> (bi * 8)) & 0xFF))
+				}
+
+				got, err := zstd.decompress(frame[:])
+				testing.expectf(t, err == .None, "off=%d ml=%d plen=%d err=%v", off, ml, plen, err)
+				testing.expectf(t, bytes.equal(got, want[:]), "mismatch off=%d ml=%d plen=%d", off, ml, plen)
+				delete(got)
+
+				// Boundary buffer slacks near end-of-block (0..16 bytes past want length).
+				for slack in slacks {
+					clear(&exact)
+					shrink(&exact)
+					reserve(&exact, len(want) + slack)
+					derr := zstd.decompress_exact(frame[:], len(want), &exact)
+					testing.expectf(t, derr == .None, "slack=%d off=%d ml=%d err=%v", slack, off, ml, derr)
+					testing.expect(t, bytes.equal(exact[:], want[:]))
+				}
+			}
+
+			// 2. Multi-sequence RLE block (`>= 8 B` sequence bitstream) exercising the `ml > 128` fallback path.
+			clear(&frame)
+			clear(&want)
+			ml_big :: 260
+			ml_code, ml_bits, ml_extra := test_encode_ml(ml_big)
+			n_seqs :: 8
+			for s in 0 ..< n_seqs {
+				base_idx := len(want)
+				for i in 0 ..< plen {
+					b := u8(0x21 + ((i * 23 + s * 11 + off) & 0x5E))
+					append(&want, b)
+				}
+				for i in 0 ..< ml_big {
+					append(&want, want[base_idx + plen - off + (i % off)])
+				}
+			}
+
+			// Build backward bitstream across 8 sequences (note: sequences consume bits in forward seq order,
+			// so sequence 0 sits at the top near the sentinel).
+			bs_words: [4]u64
+			bs_bits := uint(0)
+			push_wide :: proc(words: ^[4]u64, cnt: ^uint, val: u64, nbits: u8) {
+				for b in 0 ..< uint(nbits) {
+					if ((val >> b) & 1) != 0 {
+						idx := cnt^ >> 6
+						words[idx] |= u64(1) << (cnt^ & 63)
+					}
+					cnt^ += 1
+				}
+			}
+			for _ in 0 ..< n_seqs {
+				push_wide(&bs_words, &bs_bits, ll_extra, ll_bits)
+				push_wide(&bs_words, &bs_bits, ml_extra, ml_bits)
+				push_wide(&bs_words, &bs_bits, of_extra, of_bits)
+			}
+			push_wide(&bs_words, &bs_bits, 1, 1) // sentinel
+			n_bs2 := (bs_bits + 7) / 8
+			testing.expect(t, n_bs2 >= 8)
+
+			lit_len := n_seqs * plen
+			lit_hdr_len := 1 if lit_len < 32 else 2
+			blk_sz2 := lit_hdr_len + lit_len + 1 + 1 + 3 + int(n_bs2)
+			append(&frame, 0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x58) // streaming, 16 MiB window
+			bh2 := u32(1) | (u32(2) << 1) | (u32(blk_sz2) << 3)
+			append(&frame, u8(bh2), u8(bh2 >> 8), u8(bh2 >> 16))
+			if lit_len < 32 {
+				append(&frame, u8(lit_len << 3))
+			} else {
+				// Raw_Literals, size_fmt=1 (12-bit length).
+				append(&frame, u8(0x04 | ((lit_len & 0x0F) << 4)), u8(lit_len >> 4))
+			}
+			for s in 0 ..< n_seqs {
+				for i in 0 ..< plen {
+					append(&frame, u8(0x21 + ((i * 23 + s * 11 + off) & 0x5E)))
+				}
+			}
+			append(&frame, u8(n_seqs), 0x54, ll_code, of_code, ml_code)
+			for bi in 0 ..< n_bs2 {
+				w := bs_words[bi >> 3]
+				append(&frame, u8((w >> ((bi & 7) * 8)) & 0xFF))
+			}
+
+			got2, err2 := zstd.decompress(frame[:])
+			testing.expectf(t, err2 == .None, "multi off=%d plen=%d err=%v", off, plen, err2)
+			testing.expectf(t, bytes.equal(got2, want[:]), "multi mismatch off=%d plen=%d", off, plen)
+			delete(got2)
+
+			// Verify 0-slack exact buffer on the multi-sequence stream too.
+			clear(&exact)
+			shrink(&exact)
+			reserve(&exact, len(want))
+			testing.expect_value(t, zstd.decompress_exact(frame[:], len(want), &exact), zstd.Error.None)
+			testing.expect(t, bytes.equal(exact[:], want[:]))
+		}
+	}
+
+	// 3. Dictionary-straddling short matches exercising `ml = 1, 2, 3..20` in `copy_from_dict` -> `copy_match_slow`.
+	{
+		dict_raw := [16]u8{'D', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E'}
+		rdict, derr := zstd.dict_parse(dict_raw[:])
+		testing.expect_value(t, derr, zstd.Error.None)
+		defer zstd.dict_destroy(rdict)
+
+		for rem in 1 ..= 20 {
+			// Emit 1 literal 'X', then match offset=4, ml=3+rem -> 3 bytes from dict_raw[13..16] ('C','D','E'),
+			// followed by 'X' + remaining `rem - 1` bytes overlapping `offset=4`.
+			ml := 3 + rem
+			ml_code, ml_bits, ml_extra := test_encode_ml(ml)
+			of_code, of_bits, of_extra := test_encode_of(4)
+
+			bit_acc := u64(0)
+			bit_cnt := uint(0)
+			test_push_bits(&bit_acc, &bit_cnt, ml_extra, ml_bits)
+			test_push_bits(&bit_acc, &bit_cnt, of_extra, of_bits)
+			test_push_bits(&bit_acc, &bit_cnt, 1, 1)
+			n_bs := (bit_cnt + 7) / 8
+
+			clear(&frame)
+			blk_sz := 2 + 1 + 1 + 3 + int(n_bs)
+			append(&frame, 0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00)
+			bh := u32(1) | (u32(2) << 1) | (u32(blk_sz) << 3)
+			append(&frame, u8(bh), u8(bh >> 8), u8(bh >> 16))
+			append(&frame, 0x08, 'X', 0x01, 0x54, 0x01, of_code, ml_code)
+			for bi in 0 ..< n_bs {
+				append(&frame, u8((bit_acc >> (bi * 8)) & 0xFF))
+			}
+
+			clear(&want)
+			append(&want, 'X', 'C', 'D', 'E')
+			for i in 0 ..< rem {
+				append(&want, want[i])
+			}
+
+			got, gerr := zstd.decompress(frame[:], {dict = rdict})
+			testing.expectf(t, gerr == .None, "dict rem=%d err=%v", rem, gerr)
+			testing.expect(t, bytes.equal(got, want[:]))
+			delete(got)
+		}
+	}
+}
+
+@(test)
+zstd_repeat_offsets_and_tracking_allocator :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Level 1..9 roundtrips on interleaved short-offset runs (`1..16`) with `ll == 0` and `ll > 0` gaps.
+	{
+		src := make([dynamic]u8)
+		defer delete(src)
+		for round in 0 ..< 6 {
+			for i in 0 ..< 24 {
+				append(&src, u8('a' + ((i + round * 3) % 26)))
+			}
+			for off in 1 ..= 16 {
+				base := len(src)
+				for k in 0 ..< (12 + off * 3) {
+					append(&src, src[base - off + (k % off)])
+				}
+				if (off & 1) == 0 {
+					append(&src, u8('!' + off))
+				}
+			}
+		}
+
+		for lvl in ([?]int{1, 3, 6, 9}) {
+			comp, cerr := zstd.compress(src[:], {level = lvl, checksum = true})
+			testing.expectf(t, cerr == .None, "compress lvl=%d err=%v", lvl, cerr)
+			defer delete(comp)
+
+			dec, derr := zstd.decompress(comp)
+			testing.expectf(t, derr == .None, "decompress lvl=%d err=%v", lvl, derr)
+			defer delete(dec)
+			testing.expect(t, bytes.equal(dec, src[:]))
+		}
+	}
+
+	// Shared minimal formatted dictionary (`rep = {5, 4, 8}`, content = "0123456789ABCDEF") and `rep_idx == 4` frame.
+	fmt_dict := [?]u8{
+		0x37, 0xA4, 0x30, 0xEC, 0x44, 0x33, 0x22, 0x11,
+		0x80, 0x10,
+		0xF0, 0x03, 0xF0, 0x03, 0xF0, 0x03,
+		0x05, 0x00, 0x00, 0x00,
+		0x04, 0x00, 0x00, 0x00,
+		0x08, 0x00, 0x00, 0x00,
+		'0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
+	}
+	rep4_ok := [?]u8{
+		0x28, 0xB5, 0x2F, 0xFD, 0x03, 0x00,
+		0x44, 0x33, 0x22, 0x11,
+		0x05 | (7 << 3), 0x00, 0x00,
+		0x00, 0x01, 0x54, 0x00, 0x01, 0x00, 0x03,
+	}
+
+	// 2. Deterministic single-sequence repeat-offset edge checks:
+	// (a) `of_code=0, ll=1` -> `rep_idx=1` -> `rep0` (1 -> repeats 'Z' 3 times -> "ZZZZ").
+	// (b) `of_code=0, ll=0` -> `rep_idx=2` -> `rep1` (4 -> repeats "EFG").
+	// (c) `of_code=1, of_val=2, ll=1` -> `rep_idx=2` -> `rep1` (4 -> repeats "FGH").
+	// (d) `of_code=1, of_val=2, ll=0` -> `rep_idx=3` -> `rep2` (8 -> repeats "ABC").
+	// (e) `of_code=1, of_val=3, ll=1` -> `rep_idx=3` -> `rep2` (8 -> repeats "BCD").
+	// (f) `of_code=1, of_val=3, ll=0` with `rep0=5` -> `rep_idx=4` -> `rep0 - 1 = 4` ("CDE").
+	// (g) `of_bits > 24` in `< 8 B` and `>= 8 B` sequence bitstreams fails with `.Malformed_Sequences`.
+	{
+		build_2blk_rep :: proc(ll_bytes: []u8, of_code, of_extra, of_bits: u8, out: ^[dynamic]u8) {
+			clear(out)
+			append(out, 0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00)
+			bh0 := u32(0) | (u32(0) << 1) | (u32(8) << 3)
+			append(out, u8(bh0), u8(bh0 >> 8), u8(bh0 >> 16))
+			append(out, 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H')
+
+			bit_acc := u64(of_extra) | (u64(1) << uint(of_bits))
+			bit_cnt := uint(of_bits) + 1
+			n_bs := (bit_cnt + 7) / 8
+
+			blk_sz := 1 + len(ll_bytes) + 1 + 1 + 3 + int(n_bs)
+			bh1 := u32(1) | (u32(2) << 1) | (u32(blk_sz) << 3)
+			append(out, u8(bh1), u8(bh1 >> 8), u8(bh1 >> 16))
+			append(out, u8(len(ll_bytes) << 3))
+			append(out, ..ll_bytes)
+			append(out, 0x01, 0x54, u8(len(ll_bytes)), of_code, 0x00)
+			for bi in 0 ..< n_bs {
+				append(out, u8((bit_acc >> (bi * 8)) & 0xFF))
+			}
+		}
+
+		buf := make([dynamic]u8)
+		defer delete(buf)
+
+		build_2blk_rep({'Z'}, 0, 0, 0, &buf)
+		g_a, e_a := zstd.decompress(buf[:])
+		testing.expect_value(t, e_a, zstd.Error.None)
+		testing.expect_value(t, string(g_a), "ABCDEFGHZZZZ")
+		delete(g_a)
+
+		build_2blk_rep(nil, 0, 0, 0, &buf)
+		g_b, e_b := zstd.decompress(buf[:])
+		testing.expect_value(t, e_b, zstd.Error.None)
+		testing.expect_value(t, string(g_b), "ABCDEFGHEFG")
+		delete(g_b)
+
+		build_2blk_rep({'Z'}, 1, 0, 1, &buf)
+		g_c, e_c := zstd.decompress(buf[:])
+		testing.expect_value(t, e_c, zstd.Error.None)
+		testing.expect_value(t, string(g_c), "ABCDEFGHZFGH")
+		delete(g_c)
+
+		build_2blk_rep(nil, 1, 0, 1, &buf)
+		g_d, e_d := zstd.decompress(buf[:])
+		testing.expect_value(t, e_d, zstd.Error.None)
+		testing.expect_value(t, string(g_d), "ABCDEFGHABC")
+		delete(g_d)
+
+		build_2blk_rep({'Z'}, 1, 1, 1, &buf)
+		g_e, e_e := zstd.decompress(buf[:])
+		testing.expect_value(t, e_e, zstd.Error.None)
+		testing.expect_value(t, string(g_e), "ABCDEFGHZBCD")
+		delete(g_e)
+
+		fdict, fderr := zstd.dict_parse(fmt_dict[:])
+		testing.expect_value(t, fderr, zstd.Error.None)
+		defer zstd.dict_destroy(fdict)
+		g_f, e_f := zstd.decompress(rep4_ok[:], {dict = fdict})
+		testing.expect_value(t, e_f, zstd.Error.None)
+		testing.expect_value(t, string(g_f), "CDE")
+		delete(g_f)
+
+		// (g) `of_bits > 24` in `< 8 B` (1 byte, `of_bits = 30`) and `>= 8 B` (10 bytes, `of_bits = 25`) streams.
+		clear(&buf)
+		append(&buf, 0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00)
+		bh_tiny := u32(1) | (u32(2) << 1) | (u32(7) << 3)
+		append(&buf, u8(bh_tiny), u8(bh_tiny >> 8), u8(bh_tiny >> 16))
+		append(&buf, 0x00, 0x01, 0x54, 0x00, 30, 0x00, 0x80)
+		_, e_tiny := zstd.decompress(buf[:])
+		testing.expect_value(t, e_tiny, zstd.Error.Malformed_Sequences)
+
+		clear(&buf)
+		append(&buf, 0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00)
+		bh := u32(1) | (u32(2) << 1) | (u32(16) << 3)
+		append(&buf, u8(bh), u8(bh >> 8), u8(bh >> 16))
+		append(&buf, 0x00, 0x03, 0x54, 0x00, 25, 0x00)
+		append(&buf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x08)
+		_, e_g := zstd.decompress(buf[:])
+		testing.expect_value(t, e_g, zstd.Error.Malformed_Sequences)
+	}
+
+	// 3. Tracking_Allocator leak & bad-free verification across one-shot, reusable decoder, compress, dict, and error paths.
+	{
+		ta: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&ta, context.allocator)
+		defer mem.tracking_allocator_destroy(&ta)
+		alloc := mem.tracking_allocator(&ta)
+
+		sample := make([]u8, 4096, alloc)
+		for i in 0 ..< len(sample) {
+			sample[i] = u8('A' + ((i * 7 + (i >> 3)) & 15))
+		}
+		comp, cerr := zstd.compress(sample, {level = 3, checksum = true}, alloc)
+		testing.expect_value(t, cerr, zstd.Error.None)
+
+		dec1, derr1 := zstd.decompress(comp, {}, alloc)
+		testing.expect_value(t, derr1, zstd.Error.None)
+		testing.expect(t, bytes.equal(dec1, sample))
+		delete(dec1, alloc)
+
+		into := make([dynamic]u8, alloc)
+		testing.expect_value(t, zstd.decompress_into(&into, comp, {}, alloc), zstd.Error.None)
+		testing.expect(t, bytes.equal(into[:], sample))
+
+		d, iderr := zstd.decoder_init(alloc)
+		testing.expect_value(t, iderr, zstd.Error.None)
+		testing.expect_value(t, zstd.decoder_decompress_exact(&d, comp, len(sample), &into), zstd.Error.None)
+		testing.expect(t, bytes.equal(into[:], sample))
+
+		_, terr := zstd.decompress(comp[:len(comp) / 2], {}, alloc)
+		testing.expect(t, terr != .None)
+		testing.expect_value(t, zstd.decoder_decompress_into(&d, &into, comp[:3]), zstd.Error.Truncated_Input)
+		testing.expect_value(t, len(into), len(sample))
+
+		zstd.decoder_destroy(&d)
+		delete(into)
+		delete(comp, alloc)
+		delete(sample, alloc)
+
+		dict, dderr := zstd.dict_parse(fmt_dict[:], alloc)
+		testing.expect_value(t, dderr, zstd.Error.None)
+		ddec, dde := zstd.decompress(rep4_ok[:], {dict = dict}, alloc)
+		testing.expect_value(t, dde, zstd.Error.None)
+		testing.expect_value(t, string(ddec), "CDE")
+		delete(ddec, alloc)
+		zstd.dict_destroy(dict)
+
+		testing.expect_value(t, len(ta.allocation_map), 0)
+		testing.expect_value(t, len(ta.bad_free_array), 0)
 	}
 }

@@ -36,7 +36,9 @@ Compiler :: struct {
 	leftwards:  bool, // emitting an ECMA look-behind's body, which matches leftwards from where the look-behind is
 	in_behind:  bool, // emitting an Oniguruma look-behind's body, whose nested look-behinds are already tuned
 	// a repeat of more than one iteration, which an ECMA search that reads no bounds counts (`counting_of`)
-	counted:    bool,
+	counted:      bool,
+	inner_target: ^Node, // first node of the selected inner literal run (compile-time ReverseInner)
+	inner_pc:     i32, // instruction pc recorded when `inner_target` is emitted
 }
 
 // Compiles `pattern` under `syntax` and `flags`, or returns why not: `.Syntax` with Oniguruma's message for a pattern
@@ -76,7 +78,7 @@ compile :: proc(
 	}
 	message: string
 	ok: bool
-	re, message, ok = program(src, compile_syntax, flags, gate_allocator(&out))
+	re, message, ok = program(src, compile_syntax, flags, gate_allocator(&out), gate_allocator(&tmp))
 	strings.builder_destroy(&translated)
 	if ok && message == "" && automaton {
 		re.dfa, re.automaton_tried = build_dfa(&re, spans, &out, &tmp), true
@@ -137,6 +139,7 @@ program :: proc(
 	syntax: Syntax,
 	flags: Flags,
 	allocator: mem.Allocator,
+	scratch: mem.Allocator,
 ) -> (
 	re: Regex,
 	err: string,
@@ -161,6 +164,7 @@ program :: proc(
 		ecma       = options.ecma,
 		loop       = -1,
 		counter    = -1,
+		inner_pc   = -1,
 	}
 	if pat.has_calls {
 		c.called = gate_make([]bool, len(names)) or_return
@@ -178,24 +182,6 @@ program :: proc(
 	for g in 1 ..< len(names) {
 		c.groups[g].used = c.referenced[g] || (c.called != nil && c.called[g])
 	}
-	emit_program(&c, root, pat.has_calls)
-	if c.err != "" {
-		return {}, c.err, true
-	}
-	gate_ok() or_return
-	re = {
-		insts    = c.insts[:],
-		bytes    = string(c.bytes[:]),
-		classes  = c.classes[:],
-		refs     = c.refs[:],
-		callouts = pat.callouts,
-		names    = names,
-		slots    = c.slots,
-		opt      = new_clone(search_opt(root)),
-		head     = gate_new(Search_Opt) or_return,
-	}
-	// A callout that ends the search or counts the starts sees which starts are tried, so no head beyond Oniguruma's
-	// optimizer is built.
 	like_onig := false
 	for co in pat.callouts {
 		if co.kind == .Error || co.kind == .Total_Count {
@@ -203,26 +189,41 @@ program :: proc(
 			break
 		}
 	}
-	h := re.head
+	h := gate_new(Search_Opt) or_return
 	if !like_onig {
 		prefix: [dynamic]byte
 		if literal_prefix(root, &prefix); len(prefix) > 0 {
 			h.kind, h.exact = .Exact, string(prefix[:])
-		} else if empty, known := first_bytes(root, &h.set); known && !empty {
+		} else if teddy := build_teddy(root, allocator, scratch); teddy != nil {
+			h.kind, h.teddy = .Teddy, teddy
+		}
+	}
+	rev_kind := Reverse_Kind.None
+	rev_lit := ""
+	if !like_onig && h.kind != .Exact && h.kind != .Teddy {
+		rev_kind, rev_lit, c.inner_target = plan_reverse(root, c.called, allocator, scratch)
+	}
+	emit_program(&c, root, pat.has_calls)
+	if c.err != "" {
+		return {}, c.err, true
+	}
+	gate_ok() or_return
+	if !like_onig && h.kind == .None {
+		if empty, known := first_bytes(root, &h.set); known && !empty {
 			h.kind = .Map
 		}
 	}
+	o := new_clone(search_opt(root))
 	// A string or map that the optimizer finds at the start of every match is merged into the head. The head skips
 	// without windows, so the optimizer's kind and threshold are cleared.
-	o := re.opt
 	if o.dist_max == 0 {
 		#partial switch o.kind {
 		case .Exact:
 			if h.kind != .Exact || len(o.exact) > len(h.exact) {
-				h.kind, h.exact = .Exact, o.exact
+				h.kind, h.exact, h.teddy = .Exact, o.exact, nil
 			}
 		case .Map:
-			if h.kind != .Exact {
+			if h.kind != .Exact && h.kind != .Teddy {
 				h.set = h.set & o.set if h.kind == .Map else o.set
 				h.kind = .Map
 			}
@@ -234,6 +235,30 @@ program :: proc(
 			// Upper 128 bytes stay set so SIMD skipping stops at UTF-8 lead bytes (skip.odin).
 			opt.lead = kernel.byte_set([4]u64{opt.set[0], opt.set[1], max(u64), max(u64)})
 		}
+	}
+	rev_plan: ^Reverse_Plan
+	if rev_kind != .None && h.kind != .Exact && h.kind != .Teddy {
+		valid := true
+		if rev_kind == .Suffix && len(rev_lit) < (1 if h.kind == .None else 2) {
+			valid = false
+		} else if rev_kind == .Inner && (c.inner_pc < 0 || int(c.inner_pc) >= len(c.insts) || c.insts[c.inner_pc].op != .Str) {
+			valid = false
+		}
+		if valid {
+			rev_plan = new_clone(Reverse_Plan{kind = rev_kind, lit = rev_lit, inner_pc = c.inner_pc})
+		}
+	}
+	re = {
+		insts    = c.insts[:],
+		bytes    = string(c.bytes[:]),
+		classes  = c.classes[:],
+		refs     = c.refs[:],
+		callouts = pat.callouts,
+		names    = names,
+		slots    = c.slots,
+		opt      = o,
+		head     = h,
+		reverse  = rev_plan,
 	}
 	re.narrowed = o.kind != .None || o.anchored || o.end != .None
 	for ins in re.insts {

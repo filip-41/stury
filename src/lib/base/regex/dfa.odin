@@ -14,6 +14,7 @@ package regex
 
 import "base:intrinsics"
 import "core:unicode/utf8"
+import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 
 // Rows of the state with no match left and of the state with a match found, as offsets while the automaton is built. A search stops at either.
@@ -29,6 +30,15 @@ WORD :: 2
 OTHER :: 3
 FINAL :: 4
 CLASSES :: 5
+
+Reverse_Dfa :: struct {
+	kind:            Reverse_Kind,
+	lit:             string,
+	rev_pref:        [^]uintptr,
+	rev_pref_starts: [CLASSES]uintptr,
+	fwd_suf:         [^]uintptr,
+	fwd_suf_starts:  [CLASSES]uintptr,
+}
 
 Dfa :: struct {
 	// Each state's row has `stride` entries: the address of the next state's row for each symbol, then for a newline
@@ -62,10 +72,12 @@ Dfa :: struct {
 	last_starts:  [CLASSES]uintptr,
 	reps:         []i32, // each Rep's maximum count, -1 for unbounded
 	// Largest `left <= max(i32)` for which `retries_bounded(d, left, MAX_RETRIES)` holds, or -1 if none.
-	safe_left:    i32,
+	safe_left: i32,
+	reverse:   ^Reverse_Dfa,
+	lazy:      ^Lazy_Dfa,
 }
 
-#assert(size_of(int) != 8 || size_of(Dfa) == 368)
+#assert(size_of(int) != 8 || size_of(Dfa) == 384)
 #assert(size_of(int) != 8 || offset_of(Dfa, ascii) == 0x40)
 
 // Set on an entry of `Dfa.first` when a match ends where the character the entry reads begins. `Dfa.last` sets it when
@@ -93,7 +105,10 @@ matched_row :: #force_inline proc "contextless" (d: ^Dfa) -> uintptr {
 // Whether `d`'s program matches in `s` at or after byte `start`. `judged` is false when the text holds a byte that does
 // not begin a valid UTF-8 character there, or `start` is inside a character. The backtracker's steps decide then.
 @(require_results)
-dfa_search :: #force_no_inline proc(d: ^Dfa, s: string, start: int, $BUDGET: bool, budget: ^Step_Budget) -> (found: bool, judged: bool) {
+dfa_search :: #force_no_inline proc(d: ^Dfa, s: string, start: int, $BUDGET: bool, budget: ^Step_Budget, scratch: ^Scratch = nil) -> (found: bool, judged: bool) {
+	if d.lazy != nil {
+		return lazy_dfa_search(d, s, start, scratch, BUDGET, budget)
+	}
 	if start > len(s) {
 		return false, true
 	}
@@ -101,13 +116,22 @@ dfa_search :: #force_no_inline proc(d: ^Dfa, s: string, start: int, $BUDGET: boo
 	if !ok {
 		return false, false
 	}
+	if d.reverse != nil {
+		if _, hit, rev_judged, handled := reverse_scan(d, s, start, false, BUDGET, budget); handled {
+			return hit, rev_judged
+		}
+	}
 	end := len(s) - 1 if len(s) > start && s[len(s) - 1] == '\n' else len(s)
 	st: uintptr
 	read: bool
 	if d.start_end > 0 {
-		st, read = scan_whether(d, s, d.starts[before], start, end, true, BUDGET, budget)
+		if intrinsics.expect(d.head.kind == .Teddy, false) {
+			st, read = scan_whether(d, s, d.starts[before], start, end, true, true, BUDGET, budget)
+		} else {
+			st, read = scan_whether(d, s, d.starts[before], start, end, true, false, BUDGET, budget)
+		}
 	} else {
-		st, read = scan_whether(d, s, d.starts[before], start, end, false, false, nil)
+		st, read = scan_whether(d, s, d.starts[before], start, end, false, false, false, nil)
 	}
 	if !read {
 		return false, false
@@ -123,7 +147,7 @@ dfa_search :: #force_no_inline proc(d: ^Dfa, s: string, start: int, $BUDGET: boo
 // match is left or a match is found. With `$SKIP` it jumps from a start row to the next place a match can start.
 // `judged` is false as in `dfa_search`.
 @(private = "file", require_results)
-scan_whether :: #force_no_inline proc(d: ^Dfa, s: string, st: uintptr, i, end: int, $SKIP, $BUDGET: bool, budget: ^Step_Budget) -> (row: uintptr, judged: bool) {
+scan_whether :: #force_no_inline proc(d: ^Dfa, s: string, st: uintptr, i, end: int, $SKIP, $TEDDY, $BUDGET: bool, budget: ^Step_Budget) -> (row: uintptr, judged: bool) {
 	st, i := st, i
 	matched := matched_row(d)
 	floor := d.start_end if SKIP else matched + 1
@@ -132,7 +156,7 @@ scan_whether :: #force_no_inline proc(d: ^Dfa, s: string, st: uintptr, i, end: i
 		for st > matched && i < stop {
 			when SKIP {
 				if st < d.start_end {
-					if i = skip_to_lead(d, s, i, BUDGET, budget); i < 0 {
+					if i = skip_to_lead(d, s, i, TEDDY, BUDGET, budget); i < 0 {
 						when BUDGET {
 							if budget.exceeded {
 								return st, false
@@ -195,7 +219,15 @@ scan_whether :: #force_no_inline proc(d: ^Dfa, s: string, st: uintptr, i, end: i
 // search visits. `first` is the earliest byte where that match can start: the last skip landing before `end` (or
 // `start` if no skip occurred). `judged` is false as in `dfa_search`.
 @(require_results)
-dfa_first :: #force_no_inline proc(d: ^Dfa, s: string, start: int, $BUDGET: bool, budget: ^Step_Budget) -> (end, reach, first: int, judged: bool) {
+dfa_first :: #force_inline proc(d: ^Dfa, s: string, start: int, $BUDGET: bool, budget: ^Step_Budget) -> (end, reach, first: int, judged: bool) {
+	if intrinsics.expect(d.head.kind == .Teddy, false) {
+		return dfa_first_scan(d, s, start, true, BUDGET, budget)
+	}
+	return dfa_first_scan(d, s, start, false, BUDGET, budget)
+}
+
+@(private = "file", require_results)
+dfa_first_scan :: #force_no_inline proc(d: ^Dfa, s: string, start: int, $TEDDY, $BUDGET: bool, budget: ^Step_Budget) -> (end, reach, first: int, judged: bool) {
 	end, first = -1, start
 	landing := start
 	if start > len(s) {
@@ -214,7 +246,7 @@ dfa_first :: #force_no_inline proc(d: ^Dfa, s: string, start: int, $BUDGET: bool
 	i := start
 	for st != dead && i < last {
 		if st < first_end {
-			if i = skip_to_lead(d, s, i, BUDGET, budget); i < 0 {
+			if i = skip_to_lead(d, s, i, TEDDY, BUDGET, budget); i < 0 {
 				when BUDGET {
 					if budget.exceeded {
 						return -1, start, start, false
@@ -334,8 +366,11 @@ dfa_start :: proc "contextless" (d: ^Dfa, s: string, from, end: int) -> (start: 
 
 // Returns the next place from `i` where a match can start, or -1 for none (or budget exhaustion). Only a program with a
 // known head enters a start row (`start_end` / `first_end` is 0 otherwise).
-@(private = "file", require_results)
-skip_to_lead :: #force_inline proc(d: ^Dfa, s: string, i: int, $BUDGET: bool, budget: ^Step_Budget) -> int {
+@(require_results)
+skip_to_lead :: #force_inline proc(d: ^Dfa, s: string, i: int, $TEDDY, $BUDGET: bool, budget: ^Step_Budget) -> int {
+	when TEDDY {
+		return skip_teddy_lead(d.head, s, i, d.anchored, BUDGET, budget)
+	}
 	h := d.head
 	if d.anchored {
 		lead := h.exact[0] == s[i] if h.kind == .Exact else has_bit(h.set[:], int(s[i]))
@@ -350,7 +385,7 @@ skip_to_lead :: #force_inline proc(d: ^Dfa, s: string, i: int, $BUDGET: bool, bu
 
 // Returns the class of the character before byte `i` of `s`, EDGE at 0. `valid` is false when the bytes before `i` do
 // not end a valid character, which the backtracker reads by other rules.
-@(private = "file", require_results)
+@(require_results)
 class_before :: #force_inline proc "contextless" (d: ^Dfa, s: string, i: int) -> (class: int, valid: bool) {
 	if i == 0 {
 		return EDGE, true
@@ -364,7 +399,7 @@ class_before :: #force_inline proc "contextless" (d: ^Dfa, s: string, i: int) ->
 
 // Returns the class of the character before byte `start` of `s`, EDGE at 0, and the final class for a newline that ends
 // `s`. `ok` is false when `start` is inside a character or the text before it is not valid UTF-8.
-@(private = "file", require_results)
+@(require_results)
 start_class :: proc "contextless" (d: ^Dfa, s: string, start: int) -> (before: int, ok: bool) {
 	if start == 0 {
 		return EDGE, true
@@ -406,7 +441,7 @@ decode_non_ascii :: #force_inline proc "contextless" (s: string, i: int) -> (run
 	return utf8.decode_rune_in_string(s[i:])
 }
 
-@(private = "file", require_results)
+@(require_results)
 rune_symbol :: #force_inline proc "contextless" (d: ^Dfa, r: rune) -> u8 {
 	bounds, symbols := d.bounds, d.symbols
 	lo, n := 0, len(bounds) // alphabet always emits at least one non-ASCII run starting at 0x80
@@ -595,4 +630,198 @@ multi_lanes :: #force_no_inline proc "contextless" (d: ^Dfa, s: string, st: uint
 		}
 	}
 	return a, end, true, true
+}
+
+@(private = "file", require_results)
+valid_utf8_prefix :: #force_inline proc "contextless" (s: string) -> bool {
+	n := kernel.ascii_prefix(transmute([]u8)s)
+	return n == len(s) || utf8.valid_string(s[n:])
+}
+
+@(private = "file", require_results)
+rev_scan_start :: proc "contextless" (
+	rev_table: [^]uintptr,
+	rev_starts: [CLASSES]uintptr,
+	d: ^Dfa,
+	s: string,
+	from, end: int,
+) -> (
+	begin, steps: int,
+	judged: bool,
+) {
+	after := EDGE
+	if end < len(s) {
+		#no_bounds_check b := s[end]
+		if b < 0x80 {
+			#no_bounds_check after = int(d.classes[d.ascii[b]])
+			if end == len(s) - 1 && b == '\n' {
+				after = int(d.final)
+			}
+		} else {
+			r, w := utf8.decode_rune_in_string(s[end:])
+			if w == 1 {
+				return -1, steps, false
+			}
+			after = int(d.classes[rune_symbol(d, r)])
+		}
+	}
+	st := rev_starts[after]
+	dead := dead_row(rev_table)
+	begin = -1
+	for p := end; st != dead; {
+		if p == 0 {
+			if step(st, d.stride - 1) & FIRST_ENDS != 0 {
+				begin = 0
+			}
+			break
+		}
+		#no_bounds_check b := s[p - 1]
+		col: u32
+		w := 1
+		if b < 0x80 {
+			#no_bounds_check col = u32(d.ascii[b])
+			if p == len(s) && b == '\n' {
+				col = d.stride - 2
+			}
+		} else {
+			r: rune
+			if r, w = utf8.decode_last_rune_in_string(s[:p]); w == 1 {
+				return -1, steps, false
+			}
+			col = u32(rune_symbol(d, r))
+		}
+		t := step(st, col)
+		steps += w
+		if t & FIRST_ENDS != 0 {
+			begin = p
+		}
+		if p <= from {
+			break
+		}
+		st = t &~ FIRST_ENDS
+		p -= w
+	}
+	return begin, steps, true
+}
+
+@(private = "file", require_results)
+fwd_scan_whether :: proc "contextless" (
+	fwd_table: [^]uintptr,
+	fwd_starts: [CLASSES]uintptr,
+	d: ^Dfa,
+	s: string,
+	pos: int,
+) -> (
+	hit: bool,
+	steps: int,
+	judged: bool,
+) {
+	before, valid := class_before(d, s, pos)
+	if !valid {
+		return false, 0, false
+	}
+	st := fwd_starts[before]
+	matched := uintptr(fwd_table) + uintptr(MATCHED * d.stride) * size_of(uintptr)
+	end := len(s) - 1 if len(s) > pos && s[len(s) - 1] == '\n' else len(s)
+	i := pos
+	for st > matched && i < end {
+		#no_bounds_check b := s[i]
+		if intrinsics.expect(b < 0x80, true) {
+			#no_bounds_check st = step(st, u32(d.ascii[b]))
+			i += 1
+			steps += 1
+		} else {
+			r, w := utf8.decode_rune_in_string(s[i:])
+			if w == 1 {
+				return false, steps, false
+			}
+			st = step(st, u32(rune_symbol(d, r)))
+			i += w
+			steps += w
+		}
+	}
+	if st > matched && end < len(s) {
+		st = step(st, d.stride - 2)
+	}
+	if st > matched {
+		st = step(st, d.stride - 1)
+	}
+	return st == matched, steps, true
+}
+
+// Shared ReverseSuffix / ReverseInner scanner. With `$FIRST == false`, answers whether a match exists;
+// with `$FIRST == true` (`spans`), narrows `from` or proves non-match before handing off to `dfa_first`.
+@(require_results)
+reverse_scan :: #force_no_inline proc "contextless" (
+	d: ^Dfa,
+	s: string,
+	from: int,
+	$FIRST, $BUDGET: bool,
+	budget: ^Step_Budget,
+) -> (
+	new_from: int,
+	matched, judged, handled: bool,
+) {
+	rev := d.reverse
+	lit := rev.lit
+	bail := max(256, 2 * (len(s) - from))
+	total_steps := 0
+	scan := from
+	for scan + len(lit) <= len(s) {
+		k := skip_exact_budget(s[scan:], lit, budget) when BUDGET else skip_exact(s[scan:], lit)
+		if k < 0 {
+			when BUDGET {
+				if budget.exceeded {
+					return from, FIRST, false, !FIRST
+				}
+			}
+			return from, false, true, true
+		}
+		pos := scan + k
+		begin, steps: int
+		rev_ok: bool
+		if rev.kind == .Suffix {
+			begin, steps, rev_ok = rev_scan_start(d.last, d.last_starts, d, s, from, pos + len(lit))
+		} else {
+			begin, steps, rev_ok = rev_scan_start(rev.rev_pref, rev.rev_pref_starts, d, s, from, pos + len(lit))
+		}
+		if !rev_ok {
+			return from, FIRST, false, !FIRST
+		}
+		total_steps += steps
+		if begin >= 0 {
+			hit := true
+			if rev.kind == .Inner {
+				fwd_hit, fsteps, fwd_ok := fwd_scan_whether(rev.fwd_suf, rev.fwd_suf_starts, d, s, pos)
+				if !fwd_ok {
+					return from, FIRST, false, !FIRST
+				}
+				total_steps += fsteps
+				hit = fwd_hit
+			}
+			if hit {
+				if begin > from && !valid_utf8_prefix(s[from:begin]) {
+					return from, FIRST, false, !FIRST
+				}
+				when !FIRST {
+					return begin, true, true, true
+				}
+				if begin == from {
+					return begin, true, true, true
+				}
+				rem_k := skip_exact_budget(s[pos + 1:], lit, budget) when BUDGET else skip_exact(s[pos + 1:], lit)
+				when BUDGET {
+					if rem_k < 0 && budget.exceeded {
+						return from, true, false, true
+					}
+				}
+				return begin if rem_k < 0 else from, true, true, true
+			}
+		}
+		if total_steps > bail {
+			return from, FIRST, FIRST, false
+		}
+		scan = pos + 1
+	}
+	return from, false, true, true
 }

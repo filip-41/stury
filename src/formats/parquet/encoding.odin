@@ -13,6 +13,38 @@ rle_decode :: proc "contextless" (dst: []u32, src: []u8, bit_width: u8) -> bool 
 }
 
 @(private, require_results)
+rle_read_hdr :: #force_inline proc "contextless" (src_p: [^]u8, src_len: int, pos: ^int) -> (hdr: u64, ok: bool) #no_bounds_check {
+	shift := uint(0)
+	p := pos^
+	for {
+		if p >= src_len || shift >= 64 || (shift == 63 && src_p[p] > 1) {
+			return 0, false
+		}
+		b := src_p[p]
+		p += 1
+		hdr |= u64(b & 0x7F) << shift
+		if b & 0x80 == 0 {
+			pos^ = p
+			return hdr, true
+		}
+		shift += 7
+	}
+}
+
+@(private, require_results)
+rle_read_val :: #force_inline proc "contextless" (src_p: [^]u8, src_len: int, pos: ^int, byte_width: int) -> (val: u32, ok: bool) #no_bounds_check {
+	p := pos^
+	if byte_width > src_len - p {
+		return 0, false
+	}
+	for k in 0 ..< byte_width {
+		val |= u32(src_p[p + k]) << uint(8 * k)
+	}
+	pos^ = p + byte_width
+	return val, true
+}
+
+@(private, require_results)
 rle_decode_consumed :: proc "contextless" (dst: []u32, src: []u8, bit_width: u8) -> (consumed: int, ok: bool) #no_bounds_check {
 	count := len(dst)
 	if count == 0 {
@@ -30,35 +62,20 @@ rle_decode_consumed :: proc "contextless" (dst: []u32, src: []u8, bit_width: u8)
 	bw := uint(bit_width)
 	mask := u64(0xFFFF_FFFF) if bw == 32 else (u64(1) << bw) - 1
 	byte_width := int((bw + 7) >> 3)
+	src_p := raw_data(src)
+	src_len := len(src)
 
 	pos := 0
 	out := 0
 	for out < count {
-		hdr := u64(0)
-		shift := uint(0)
-		for {
-			if pos >= len(src) || shift >= 64 || (shift == 63 && src[pos] > 1) {
-				return 0, false
-			}
-			b := src[pos]
-			pos += 1
-			hdr |= u64(b & 0x7F) << shift
-			if b & 0x80 == 0 {
-				break
-			}
-			shift += 7
-		}
+		hdr := rle_read_hdr(src_p, src_len, &pos) or_return
 		if hdr & 1 == 0 {
 			// RLE run: `hdr >> 1` repetitions of `byte_width` little-endian bytes.
 			run_u64 := hdr >> 1
-			if run_u64 == 0 || byte_width > len(src) - pos {
+			if run_u64 == 0 {
 				return 0, false
 			}
-			val := u32(0)
-			for k in 0 ..< byte_width {
-				val |= u32(src[pos + k]) << uint(8 * k)
-			}
-			pos += byte_width
+			val := rle_read_val(src_p, src_len, &pos, byte_width) or_return
 			take := int(min(run_u64, u64(count - out)))
 			for i in 0 ..< take {
 				dst[out + i] = val
@@ -70,7 +87,7 @@ rle_decode_consumed :: proc "contextless" (dst: []u32, src: []u8, bit_width: u8)
 			if groups_u64 == 0 || groups_u64 > max(u64) / 8 {
 				return 0, false
 			}
-			if groups_u64 > u64(len(src) - pos) / u64(bw) {
+			if groups_u64 > u64(src_len - pos) / u64(bw) {
 				return 0, false
 			}
 			need_bytes := int(groups_u64 * u64(bw))
@@ -85,7 +102,7 @@ rle_decode_consumed :: proc "contextless" (dst: []u32, src: []u8, bit_width: u8)
 					if bp >= bp_end {
 						return 0, false
 					}
-					bit_buf |= u64(src[bp]) << bits_in
+					bit_buf |= u64(src_p[bp]) << bits_in
 					bp += 1
 					bits_in += 8
 				}
@@ -98,6 +115,141 @@ rle_decode_consumed :: proc "contextless" (dst: []u32, src: []u8, bit_width: u8)
 		}
 	}
 	return pos, true
+}
+
+// Evaluates an RLE/Bit-Packed dictionary ID stream directly against `dict_pass`:
+// RLE runs check `u32(val) < u32(len(dict_pass))` and `dict_pass[val]` once before
+// expanding; bit-packed runs check `u32(id) < u32(len(dict_pass))` and apply `dict_pass`.
+// Optionally skips storing `out_ids` when `out_ids == nil`.
+@(private, require_results)
+rle_filter_dict_stream :: proc "contextless" (
+	count: int,
+	src: []u8,
+	bit_width: u8,
+	dict_pass: []bool,
+	out_pass: []bool,
+	and_pass: bool,
+	out_ids: []u32,
+) -> (bad_rle: bool, bad_dict: bool) #no_bounds_check {
+	if count == 0 {
+		return false, false
+	}
+	d_len := u32(len(dict_pass))
+	if d_len == 0 {
+		return false, true
+	}
+	if bit_width == 0 {
+		p := dict_pass[0]
+		if out_pass != nil {
+			if !and_pass {
+				for i in 0 ..< count {
+					out_pass[i] = p
+				}
+			} else if !p {
+				for i in 0 ..< count {
+					out_pass[i] = false
+				}
+			}
+		}
+		if out_ids != nil {
+			for i in 0 ..< count {
+				out_ids[i] = 0
+			}
+		}
+		return false, false
+	}
+	if bit_width > 32 {
+		return true, false
+	}
+	bw := uint(bit_width)
+	mask := u64(0xFFFF_FFFF) if bw == 32 else (u64(1) << bw) - 1
+	byte_width := int((bw + 7) >> 3)
+	write_ids := out_ids != nil
+	write_pass := out_pass != nil
+
+	pos := 0
+	out := 0
+	src_p := raw_data(src)
+	src_len := len(src)
+	for out < count {
+		hdr, hok := rle_read_hdr(src_p, src_len, &pos)
+		if !hok {
+			return true, false
+		}
+		if hdr & 1 == 0 {
+			// RLE run: validate and check predicate ONCE before expanding `take` rows.
+			run_u64 := hdr >> 1
+			if run_u64 == 0 {
+				return true, false
+			}
+			val, vok := rle_read_val(src_p, src_len, &pos, byte_width)
+			if !vok {
+				return true, false
+			}
+			if u32(val) >= d_len {
+				return false, true
+			}
+			take := int(min(run_u64, u64(count - out)))
+			if write_pass {
+				p := dict_pass[val]
+				if !and_pass {
+					for i in 0 ..< take {
+						out_pass[out + i] = p
+					}
+				} else if !p {
+					for i in 0 ..< take {
+						out_pass[out + i] = false
+					}
+				}
+			}
+			if write_ids {
+				for i in 0 ..< take {
+					out_ids[out + i] = val
+				}
+			}
+			out += take
+		} else {
+			groups_u64 := hdr >> 1
+			if groups_u64 == 0 || groups_u64 > max(u64) / 8 || groups_u64 > u64(src_len - pos) / u64(bw) {
+				return true, false
+			}
+			need_bytes := int(groups_u64 * u64(bw))
+			take := int(min(groups_u64 * 8, u64(count - out)))
+			bit_buf := u64(0)
+			bits_in := uint(0)
+			bp := pos
+			bp_end := pos + need_bytes
+			for i in 0 ..< take {
+				for bits_in < bw {
+					if bp >= bp_end {
+						return true, false
+					}
+					bit_buf |= u64(src_p[bp]) << bits_in
+					bp += 1
+					bits_in += 8
+				}
+				id := u32(bit_buf & mask)
+				bit_buf >>= bw
+				bits_in -= bw
+				if id >= d_len {
+					return false, true
+				}
+				if write_pass {
+					if !and_pass {
+						out_pass[out + i] = dict_pass[id]
+					} else if !dict_pass[id] {
+						out_pass[out + i] = false
+					}
+				}
+				if write_ids {
+					out_ids[out + i] = id
+				}
+			}
+			out += take
+			pos += need_bytes
+		}
+	}
+	return false, false
 }
 
 // Decodes Parquet's deprecated `BIT_PACKED` (MSB-first) encoding for definition/repetition levels.

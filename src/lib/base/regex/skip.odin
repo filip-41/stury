@@ -11,7 +11,6 @@ import "stury:lib/base/spell"
 
 INFINITE_LEN :: max(int)
 
-@(private = "file")
 SKIP_BYTES_PER_STEP :: 64
 
 // Tracks byte-scanning / exact-prefix verification work against a caller-supplied step budget (`steps > 0`).
@@ -22,7 +21,6 @@ Step_Budget :: struct {
 	exceeded: bool,
 }
 
-@(private = "file")
 charge_skip_bytes :: #force_inline proc "contextless" (b: ^Step_Budget, work_bytes: u64) {
 	total := u64(b.sub) + work_bytes
 	steps := total / SKIP_BYTES_PER_STEP
@@ -37,11 +35,28 @@ charge_skip_bytes :: #force_inline proc "contextless" (b: ^Step_Budget, work_byt
 	}
 }
 
+// Computes the maximum byte-scanning work remaining under `budget` (`ok = false` when already exhausted).
+@(require_results)
+budget_max_work :: #force_inline proc "contextless" (budget: ^Step_Budget) -> (max_work: u64, ok: bool) {
+	if budget.spent > budget.limit {
+		budget.exceeded = true
+		return 0, false
+	}
+	MAX_WORK :: max(u64) - SKIP_BYTES_PER_STEP
+	rem_steps := u64(budget.limit - budget.spent)
+	max_work = u64(SKIP_BYTES_PER_STEP - budget.sub)
+	if rem_steps > (MAX_WORK - max_work) / SKIP_BYTES_PER_STEP {
+		return MAX_WORK, true
+	}
+	return max_work + rem_steps * SKIP_BYTES_PER_STEP, true
+}
+
 @(private = "file")
 Search_Kind :: enum u8 {
 	None,
 	Exact, // a match holds `exact` at a distance from its start
 	Map, // a match holds a byte of `set` at a distance from its start
+	Teddy, // a match holds one of `teddy`'s literals at distance 0
 }
 
 @(private = "file")
@@ -63,8 +78,9 @@ Search_Opt :: struct {
 	dist_min, dist_max: int, // least and greatest distance from the match start to the string or set, or INFINITE_LEN
 	anc_min, anc_max:   int, // under `end`, a match's least and most bytes
 	lead:               kernel.Byte_Set, // `set` as the kernel scans for it, filled in when kind == .Map
+	teddy:              ^Teddy, // filled in when kind == .Teddy
 }
-#assert(size_of(int) != 8 || size_of(Search_Opt) == 144)
+#assert(size_of(int) != 8 || size_of(Search_Opt) == 160)
 #assert(size_of(int) != 8 || offset_of(Search_Opt, dist_min) == 64)
 #assert(size_of(int) != 8 || offset_of(Search_Opt, lead) == 96)
 
@@ -167,17 +183,9 @@ skip_exact_budget :: #force_no_inline proc "contextless" (haystack, needle: stri
 	if nlen > len(haystack) {
 		return -1
 	}
-	if budget.spent > budget.limit {
-		budget.exceeded = true
+	max_work, work_ok := budget_max_work(budget)
+	if !work_ok {
 		return -1
-	}
-	MAX_WORK :: max(u64) - SKIP_BYTES_PER_STEP
-	rem_steps := u64(budget.limit - budget.spent)
-	max_work := u64(SKIP_BYTES_PER_STEP - budget.sub)
-	if rem_steps > (MAX_WORK - max_work) / SKIP_BYTES_PER_STEP {
-		max_work = MAX_WORK
-	} else {
-		max_work += rem_steps * SKIP_BYTES_PER_STEP
 	}
 	if nlen == 1 {
 		scan_end := len(haystack) if max_work >= u64(len(haystack)) else int(max_work)
@@ -231,12 +239,27 @@ skip_exact_budget :: #force_no_inline proc "contextless" (haystack, needle: stri
 
 // The next byte at or after `at` where a match of head `h` can start, or -1 for none (or budget exhaustion).
 @(require_results)
-skip_head :: #force_inline proc "contextless" (h: ^Search_Opt, s: string, at: int, budget: ^Step_Budget = nil) -> int {
-	if h.kind == .Exact {
+skip_head :: #force_inline proc "contextless" (h: ^Search_Opt, s: string, at: int, budget: ^Step_Budget, $TEDDY: bool) -> int {
+	when !TEDDY {
+		if h.kind == .Exact {
+			k := skip_exact(s[at:], h.exact) if budget == nil else skip_exact_budget(s[at:], h.exact, budget)
+			return at + k if k >= 0 else -1
+		}
+		return next_head_byte(h, s, at) if h.kind == .Map else at
+	}
+	switch h.kind {
+	case .Exact:
 		k := skip_exact(s[at:], h.exact) if budget == nil else skip_exact_budget(s[at:], h.exact, budget)
 		return at + k if k >= 0 else -1
+	case .Teddy:
+		k := skip_teddy(h.teddy, s[at:]) if budget == nil else skip_teddy_budget(h.teddy, s[at:], budget)
+		return at + k if k >= 0 else -1
+	case .Map:
+		return next_head_byte(h, s, at)
+	case .None:
+		return at
 	}
-	return next_head_byte(h, s, at) if h.kind == .Map else at
+	return at
 }
 
 // Computes the starts onig_search tries from `start`: `first` to `last`. `limit` is how far a string or map that the

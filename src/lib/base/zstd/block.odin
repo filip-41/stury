@@ -1,7 +1,43 @@
+// `core:simd` is unused when `!ZSTD_HAS_SHUFFLE`.
+#+vet !unused-imports
 package zstd
 
 import "base:intrinsics"
 import "base:runtime"
+import "core:simd"
+
+@(private = "file")
+ZSTD_IS_WASM :: ODIN_ARCH == .wasm32 || ODIN_ARCH == .wasm64p32
+@(private = "file")
+ZSTD_HAS_SHUFFLE :: ODIN_ENDIAN == .Little && (ODIN_ARCH == .arm64 || (ODIN_ARCH == .amd64 && intrinsics.has_target_feature("ssse3")) || (ZSTD_IS_WASM && intrinsics.has_target_feature("simd128")))
+
+when ZSTD_HAS_SHUFFLE {
+	// 16-entry periodic shuffle masks for `1 <= off < 16` short-offset match copies.
+	// Indexed over `[dst - 16, dst)` so `src[j % off]` maps to lane `(16 - off) + (j % off)` without reading ahead of `dst`.
+	@(private = "file", rodata)
+	SHORT_OFF_SHUF := [16]#simd[16]u8 {
+		{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+		{15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15},
+		{14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15},
+		{13, 14, 15, 13, 14, 15, 13, 14, 15, 13, 14, 15, 13, 14, 15, 13},
+		{12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15},
+		{11, 12, 13, 14, 15, 11, 12, 13, 14, 15, 11, 12, 13, 14, 15, 11},
+		{10, 11, 12, 13, 14, 15, 10, 11, 12, 13, 14, 15, 10, 11, 12, 13},
+		{9, 10, 11, 12, 13, 14, 15, 9, 10, 11, 12, 13, 14, 15, 9, 10},
+		{8, 9, 10, 11, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15},
+		{7, 8, 9, 10, 11, 12, 13, 14, 15, 7, 8, 9, 10, 11, 12, 13},
+		{6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 6, 7, 8, 9, 10, 11},
+		{5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 5, 6, 7, 8, 9},
+		{4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 4, 5, 6, 7},
+		{3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 3, 4, 5},
+		{2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 2, 3},
+		{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 1},
+	}
+
+	// Largest multiple of `off` <= 16 for each `1 <= off < 16` (`9..=16`).
+	@(private = "file", rodata)
+	SHORT_OFF_STEP := [16]u8{0, 16, 16, 15, 16, 15, 12, 14, 16, 9, 10, 11, 12, 13, 14, 15}
+}
 
 // Zstandard compressed block decoder: per-frame state, Sequences section, repeat-offset history,
 // and bounds-checked sequence execution (RFC 8878 §3.1.1.2 - §3.1.1.5).
@@ -409,19 +445,43 @@ execute_sequences :: #force_no_inline proc(
 					k += 16
 				}
 			}
-		} else if off_i >= 8 && dst_cap - dst_pos >= ml_i + 8 && ml_i <= 32 {
-			k := 0
-			for k < ml_i {
-				v := intrinsics.unaligned_load((^u64)(src[k:]))
-				intrinsics.unaligned_store((^u64)(dst[k:]), v)
-				k += 8
-			}
-		} else if off_i == 1 && ml_i <= 16 && dst_cap - dst_pos >= 16 {
-			w := u64(src[0]) * 0x0101010101010101
-			intrinsics.unaligned_store((^u64)(dst), w)
-			intrinsics.unaligned_store((^u64)(dst[8:]), w)
 		} else {
-			copy_match_slow(dst, src, off_i, ml_i)
+			when ZSTD_HAS_SHUFFLE {
+				if dst_pos >= 16 && ml_i <= 128 && dst_cap - dst_pos >= ml_i + 16 {
+					// Load strictly from initialized `[dst - 16, dst)` so we never read ahead of `dst` (MSan/poison safe).
+					v := intrinsics.unaligned_load((^#simd[16]u8)(dst_base[dst_pos - 16:]))
+					pat := simd.runtime_swizzle(v, SHORT_OFF_SHUF[off_i])
+					intrinsics.unaligned_store((^#simd[16]u8)(dst), pat)
+					if ml_i > 16 {
+						step := int(SHORT_OFF_STEP[off_i])
+						k := step
+						for {
+							intrinsics.unaligned_store((^#simd[16]u8)(dst[k:]), pat)
+							k += step
+							if k >= ml_i {
+								break
+							}
+						}
+					}
+				} else {
+					copy_match_slow(dst, src, off_i, ml_i)
+				}
+			} else {
+				if off_i >= 8 && dst_cap - dst_pos >= ml_i + 8 && ml_i <= 32 {
+					k := 0
+					for k < ml_i {
+						v := intrinsics.unaligned_load((^u64)(src[k:]))
+						intrinsics.unaligned_store((^u64)(dst[k:]), v)
+						k += 8
+					}
+				} else if off_i == 1 && ml_i <= 16 && dst_cap - dst_pos >= 16 {
+					w := u64(src[0]) * 0x0101010101010101
+					intrinsics.unaligned_store((^u64)(dst), w)
+					intrinsics.unaligned_store((^u64)(dst[8:]), w)
+				} else {
+					copy_match_slow(dst, src, off_i, ml_i)
+				}
+			}
 		}
 		dst_pos += ml_i
 	}

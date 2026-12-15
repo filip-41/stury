@@ -175,6 +175,431 @@ batch_scratch :: proc(stack: []$T, n: int, alloc: runtime.Allocator) -> (s: []T,
 	return heap, heap, nil
 }
 
+@(private = "file")
+DICT_DENSE_MAX :: 4096
+
+@(private = "file")
+DICT_SPARSE_MAX :: 65536
+
+@(private = "file")
+DICT_DENSE_MIN_ROWS :: 256
+
+@(private = "file")
+DICT_BYPASS_MIN_ROWS :: 100_000
+
+@(private = "file")
+Dict_Hash_Slot :: struct {
+	dict_id: u32,
+	slot_p1: u32,
+}
+
+@(private = "file", require_results)
+dict_hash_u32 :: #force_inline proc "contextless" (x: u32) -> u32 {
+	v := x ~ (x >> 16)
+	v *= 0x85ebca6b
+	v ~= v >> 13
+	v *= 0xc2b2ae35
+	return v ~ (v >> 16)
+}
+
+@(private = "file", require_results)
+read_batch_agg_args :: #force_inline proc(
+	run: ^Run,
+	batch: ^tape.Column_Batch,
+	hint: ^query.Column_Agg,
+	agg_idx: []int,
+	row: int,
+	arg_scratch: []query.Value,
+	any_arg_held: ^bool,
+) -> Run_End #no_bounds_check {
+	for asp, ai in hint.aggs {
+		arg_scratch[ai] = query.ABSENT
+		if asp.kind == .Count_Star {
+			continue
+		}
+		av, aend := column_batch_scalar(run, batch, agg_idx[ai], row)
+		if aend != .Done {
+			return aend
+		}
+		arg_scratch[ai] = av
+		if av.held {
+			any_arg_held^ = true
+		}
+		if (asp.kind == .Sum || asp.kind == .Avg) && !is_sql_null(av) && query.type_of(av) != .Number {
+			run.err_msg = "SUM/AVG requires numeric values"
+			return .Failed
+		}
+	}
+	return .Done
+}
+
+@(private = "file", require_results)
+merge_partial_dict_acc :: proc(run: ^Run, dacc, sacc: ^Agg_Acc) -> Run_End {
+	h := run.h
+	switch dacc.spec.kind {
+	case .Count_Star, .Count:
+		dacc.count += sacc.count
+		return .Done
+	case .Sum, .Avg:
+		if !sacc.has_val {
+			return .Done
+		}
+		dacc.count += sacc.count
+		if !dacc.has_val {
+			dacc.has_val = true
+			dacc.sum_int = sacc.sum_int
+			dacc.sum_dbl = sacc.sum_dbl
+			dacc.sum_is_dbl = sacc.sum_is_dbl
+			if sacc.sum_is_big {
+				dacc.sum_big = sacc.sum_big
+				dacc.sum_is_big = true
+				sacc.sum_big = {}
+				sacc.sum_is_big = false
+			}
+			return .Done
+		}
+		if !dacc.sum_is_dbl && !sacc.sum_is_dbl {
+			if !dacc.sum_is_big && !sacc.sum_is_big {
+				iv := sacc.sum_int
+				overflow := (iv > 0 && dacc.sum_int > max(i128) - iv) || (iv < 0 && dacc.sum_int < min(i128) - iv)
+				if !overflow {
+					dacc.sum_int += iv
+					return .Done
+				}
+			}
+			dv := query.retain(dacc.sum_big) if dacc.sum_is_big else i128_to_query_value_checked(h, dacc.sum_int) or_return
+			defer query.release(h, dv)
+			sv := sacc.sum_big if sacc.sum_is_big else i128_to_query_value_checked(h, sacc.sum_int) or_return
+			if sacc.sum_is_big {
+				sacc.sum_big = {}
+				sacc.sum_is_big = false
+			}
+			defer query.release(h, sv)
+			next, nst := query.num_add(h, dv, sv)
+			if nst != .Ok { return map_heap_end(h) }
+			if dacc.sum_is_big { query.release(h, dacc.sum_big) }
+			dacc.sum_big = next
+			dacc.sum_is_big = true
+			return .Done
+		}
+		if !dacc.sum_is_dbl {
+			if dacc.sum_is_big {
+				dacc.sum_dbl = query.as_f64(dacc.sum_big)
+				query.release(h, dacc.sum_big)
+				dacc.sum_big = {}
+				dacc.sum_is_big = false
+			} else {
+				dacc.sum_dbl = f64(dacc.sum_int)
+			}
+			dacc.sum_is_dbl = true
+		}
+		dacc.sum_dbl += agg_sum_as_f64(sacc)
+		if sacc.sum_is_big {
+			query.release(h, sacc.sum_big)
+			sacc.sum_big = {}
+			sacc.sum_is_big = false
+		}
+		return .Done
+	case .Min, .Max:
+		if !sacc.has_val {
+			return .Done
+		}
+		if uend := update_agg_acc(run, dacc, sacc.ext_val, query.ABSENT); uend != .Done {
+			return uend
+		}
+		if dacc.has_val && !dacc.ext_val.held {
+			return detach_borrowed_scalar(h, &dacc.ext_val)
+		}
+		return .Done
+	case .Array_Agg, .String_Agg, .Median:
+		run.err_msg = "column batch unsupported aggregate"
+		return .Failed
+	}
+	return .Done
+}
+
+@(private = "file", require_results)
+i128_to_query_value_checked :: #force_inline proc(h: ^query.Heap, v: i128) -> (query.Value, Run_End) {
+	qv, st := i128_to_query_value(h, v)
+	if st != .Ok {
+		return query.ABSENT, map_heap_end(h)
+	}
+	return qv, .Done
+}
+
+@(private = "file", require_results)
+dict_sparse_grow :: proc(buckets: ^[]Dict_Hash_Slot, new_cap: int, alloc: runtime.Allocator) -> bool {
+	next, err := make([]Dict_Hash_Slot, new_cap, alloc)
+	if err != nil {
+		return false
+	}
+	mask := u32(new_cap - 1)
+	for b in buckets^ {
+		if b.slot_p1 == 0 { continue }
+		at := dict_hash_u32(b.dict_id) & mask
+		for next[at].slot_p1 != 0 {
+			at = (at + 1) & mask
+		}
+		next[at] = b
+	}
+	delete(buckets^, alloc)
+	buckets^ = next
+	return true
+}
+
+@(private = "file", require_results)
+try_feed_dict_partial :: proc(
+	run: ^Run,
+	batch: ^tape.Column_Batch,
+	group_idx, agg_idx: []int,
+	arg_scratch: []query.Value,
+) -> (done_all: bool, resume_row: int, end: Run_End) {
+	if len(group_idx) != 1 || batch.dicts == nil {
+		return false, 0, .Done
+	}
+	gci := group_idx[0]
+	if gci < 0 || gci >= len(batch.dicts) {
+		return false, 0, .Done
+	}
+	d := batch.dicts[gci]
+	if d.nodes == nil || len(d.ids) < batch.nrows {
+		return false, 0, .Done
+	}
+	if batch.nrows == 0 {
+		return true, 0, .Done
+	}
+
+	hint := &run.prog.plan.hints.column_agg
+	for asp in hint.aggs {
+		#partial switch asp.kind {
+		case .Count_Star, .Count, .Sum, .Avg, .Min, .Max:
+		case: return false, 0, .Done
+		}
+	}
+
+	gt := &run.groups
+	if run.ec.join_expanded >= DICT_BYPASS_MIN_ROWS && u64(len(gt.entries)) * 5 > run.ec.join_expanded * 4 {
+		return false, 0, .Done
+	}
+
+	n_sel := batch.nrows
+	if batch.row_mask != nil {
+		n_sel = 0
+		#no_bounds_check for r in 0 ..< batch.nrows {
+			if batch.row_mask[r] { n_sel += 1 }
+		}
+	}
+	if n_sel == 0 {
+		return true, 0, .Done
+	}
+
+	dict_len := len(d.nodes)
+	if !(dict_len <= DICT_DENSE_MAX || (dict_len <= DICT_SPARSE_MAX && n_sel >= dict_len / 2)) {
+		return false, 0, .Done
+	}
+
+	h := run.h
+	alloc := query.heap_allocator(h)
+	n_aggs := len(hint.aggs)
+	use_dense := dict_len <= DICT_DENSE_MAX && n_sel >= DICT_DENSE_MIN_ROWS
+
+	dense: []i32
+	defer delete(dense, alloc)
+	sparse: []Dict_Hash_Slot
+	defer delete(sparse, alloc)
+
+	if use_dense {
+		dm, derr := make([]i32, dict_len + 1, alloc)
+		if derr != nil {
+			run.err_msg = "memory budget exceeded"
+			return false, 0, .Exceeded
+		}
+		for &v in dm { v = -1 }
+		dense = dm
+	} else {
+		cap := 32
+		want_cap := min(max(n_sel * 2, 32), (dict_len + 1) * 2)
+		for cap < want_cap && cap < (1 << 20) {
+			cap <<= 1
+		}
+		sp, serr := make([]Dict_Hash_Slot, cap, alloc)
+		if serr != nil {
+			run.err_msg = "memory budget exceeded"
+			return false, 0, .Exceeded
+		}
+		sparse = sp
+	}
+
+	partial_ids := make([dynamic]u32, alloc)
+	defer delete(partial_ids)
+	partial_accs := make([dynamic]Agg_Acc, alloc)
+	defer {
+		for &acc in partial_accs {
+			destroy_agg_acc(h, &acc)
+		}
+		delete(partial_accs)
+	}
+
+	any_arg_held := false
+	defer if any_arg_held {
+		release_scratch_values(h, arg_scratch)
+	}
+
+	s := run.prog.stmt
+	d_len_u32 := u32(dict_len)
+	rows_seen := 0
+	bypassed := false
+	next_row := batch.nrows
+
+	#no_bounds_check for r in 0 ..< batch.nrows {
+		if batch.row_mask != nil && !batch.row_mask[r] {
+			continue
+		}
+		if !tick_step(&run.ec) {
+			return false, 0, run.ec.end
+		}
+		id := d.ids[r]
+		if id != tape.DICT_NULL_ID && id >= d_len_u32 {
+			run.err_msg = "column batch invalid dictionary id"
+			return false, 0, .Failed
+		}
+
+		slot := -1
+		if use_dense {
+			di_idx := dict_len if id == tape.DICT_NULL_ID else int(id)
+			slot = int(dense[di_idx])
+			if slot < 0 {
+				slot = len(partial_ids)
+				dense[di_idx] = i32(slot)
+			}
+		} else {
+			if len(partial_ids) * 4 >= len(sparse) * 3 {
+				if !dict_sparse_grow(&sparse, len(sparse) * 2, alloc) {
+					run.err_msg = "memory budget exceeded"
+					return false, 0, .Exceeded
+				}
+			}
+			mask := u32(len(sparse) - 1)
+			at := dict_hash_u32(id) & mask
+			for sparse[at].slot_p1 != 0 {
+				if sparse[at].dict_id == id {
+					slot = int(sparse[at].slot_p1 - 1)
+					break
+				}
+				at = (at + 1) & mask
+			}
+			if slot < 0 {
+				slot = len(partial_ids)
+				sparse[at] = {dict_id = id, slot_p1 = u32(slot + 1)}
+			}
+		}
+
+		if slot == len(partial_ids) {
+			if _, aerr := append(&partial_ids, id); aerr != nil {
+				run.err_msg = "memory budget exceeded"
+				return false, 0, .Exceeded
+			}
+			if n_aggs > 0 {
+				old_len := len(partial_accs)
+				if rerr := resize(&partial_accs, old_len + n_aggs); rerr != nil {
+					run.err_msg = "memory budget exceeded"
+					return false, 0, .Exceeded
+				}
+				for ai in 0 ..< n_aggs {
+					partial_accs[old_len + ai].spec = {kind = s.aggregates[ai].kind}
+				}
+			}
+		}
+
+		if aend := read_batch_agg_args(run, batch, hint, agg_idx, r, arg_scratch, &any_arg_held); aend != .Done {
+			return false, 0, aend
+		}
+
+		base_acc := slot * n_aggs
+		for ai in 0 ..< n_aggs {
+			if uend := update_agg_acc(run, &partial_accs[base_acc + ai], arg_scratch[ai], query.ABSENT); uend != .Done {
+				return false, 0, uend
+			}
+		}
+		if any_arg_held {
+			release_scratch_values(h, arg_scratch)
+			any_arg_held = false
+		}
+
+		run.ec.join_expanded += 1
+		rows_seen += 1
+		if run.ec.join_expanded >= DICT_BYPASS_MIN_ROWS && rows_seen >= 8192 && (rows_seen & 1023) == 0 {
+			if len(partial_ids) * 5 > rows_seen * 4 {
+				bypassed = true
+				next_row = r + 1
+				break
+			}
+		}
+	}
+
+	// Flush accumulated per-dictionary partial groups into global `Group_Table` once per distinct dict ID.
+	key_arr: [1]query.Value = {query.ABSENT}
+	defer if key_arr[0].held {
+		query.release(h, key_arr[0])
+	}
+	for id, slot in partial_ids {
+		kv := query.NULL
+		if id != tape.DICT_NULL_ID {
+			kend: Run_End
+			kv, kend = column_batch_scalar_node(run, batch.format, batch.src, d.nodes[id])
+			if kend != .Done {
+				return false, 0, kend
+			}
+			if kv.kind == .Absent {
+				kv = query.NULL
+			}
+		}
+		key_arr[0] = kv
+		vh, hst := query.hash(h, kv)
+		if hst != .Ok {
+			return false, 0, map_heap_end(h)
+		}
+		kh := spell.mix64((u64(0x9e3779b97f4a7c15) ~ h.seed) ~ vh)
+		gi, fend := group_find(run, gt, kh, key_arr[:])
+		if fend != .Done {
+			return false, 0, fend
+		}
+		if gi < 0 {
+			if dend := detach_borrowed_scalar(h, &key_arr[0]); dend != .Done {
+				return false, 0, dend
+			}
+			sample, send := column_batch_sample_row(run, batch.names, group_idx, key_arr[:])
+			if send != .Done {
+				return false, 0, send
+			}
+			tuple := [1]query.Value{sample}
+			gi, send = group_create(run, s, gt, kh, key_arr[:], tuple[:])
+			query.release(h, sample)
+			if key_arr[0].held {
+				query.release(h, key_arr[0])
+			}
+			key_arr[0] = query.ABSENT
+			if send != .Done {
+				return false, 0, send
+			}
+		} else {
+			if key_arr[0].held {
+				query.release(h, key_arr[0])
+			}
+			key_arr[0] = query.ABSENT
+		}
+		entry := &gt.entries[gi]
+		base_acc := slot * n_aggs
+		for &dacc, ai in entry.aggs {
+			if mend := merge_partial_dict_acc(run, &dacc, &partial_accs[base_acc + ai]); mend != .Done {
+				return false, 0, mend
+			}
+		}
+	}
+
+	return !bypassed, next_row, .Done
+}
+
 feed_column_batch :: proc(run: ^Run, batch: ^tape.Column_Batch) -> Run_End {
 	h := run.h
 	s := run.prog.stmt
@@ -258,13 +683,22 @@ feed_column_batch :: proc(run: ^Run, batch: ^tape.Column_Batch) -> Run_End {
 	}
 
 	gt := &run.groups
-	for r in 0 ..< batch.nrows {
+	dict_done, start_row, dict_end := try_feed_dict_partial(run, batch, group_idx, agg_idx, arg_scratch)
+	if dict_end != .Done {
+		return dict_end
+	}
+	if dict_done {
+		return .Done
+	}
+
+	for r in start_row ..< batch.nrows {
 		if batch.row_mask != nil && !batch.row_mask[r] {
 			continue
 		}
 		if !tick_step(&run.ec) {
 			return run.ec.end
 		}
+		run.ec.join_expanded += 1
 		kh := u64(0x9e3779b97f4a7c15) ~ h.seed
 		for ci, gi2 in group_idx {
 			kv, kend := column_batch_scalar(run, batch, ci, r)
@@ -284,23 +718,8 @@ feed_column_batch :: proc(run: ^Run, batch: ^tape.Column_Batch) -> Run_End {
 			}
 			kh = spell.mix64(kh ~ vh)
 		}
-		for asp, ai in hint.aggs {
-			arg_scratch[ai] = query.ABSENT
-			if asp.kind == .Count_Star {
-				continue
-			}
-			av, aend := column_batch_scalar(run, batch, agg_idx[ai], r)
-			if aend != .Done {
-				return aend
-			}
-			arg_scratch[ai] = av
-			if av.held {
-				any_arg_held = true
-			}
-			if (asp.kind == .Sum || asp.kind == .Avg) && !is_sql_null(av) && query.type_of(av) != .Number {
-				run.err_msg = "SUM/AVG requires numeric values"
-				return .Failed
-			}
+		if aend := read_batch_agg_args(run, batch, hint, agg_idx, r, arg_scratch, &any_arg_held); aend != .Done {
+			return aend
 		}
 		gi, fend := group_find(run, gt, kh, key_scratch)
 		if fend != .Done {

@@ -13,7 +13,6 @@ DFA_MAX_LOOKS :: 8 // leading look-aheads, each a component of the product's sta
 // The atom of an item that is the program's Match, which no character test accepts.
 MATCH_ITEM :: -1
 
-@(private = "file")
 Item :: struct {
 	pc, atom: i32, // instruction and atom id (or MATCH_ITEM)
 }
@@ -57,14 +56,18 @@ Builder :: struct {
 	row_key:         [dynamic]u32,
 }
 
-// Returns class `c` of the character before a place, reduced to the classes the program's assertions read. A class
-// none of them reads (including FINAL, which no assertion distinguishes before a place) becomes OTHER, and EDGE stays.
+// Returns class `c` of the character before a place, reduced to the assertions read.
 @(require_results)
-seen_class :: proc "contextless" (b: ^Builder, c: int) -> int {
-	if c == EDGE || c == NEWLINE && b.lines || c == WORD && (b.word || b.ascii_word) {
+seen_class_for :: proc "contextless" (lines, word, ascii_word: bool, c: int) -> int {
+	if c == EDGE || c == NEWLINE && lines || c == WORD && (word || ascii_word) {
 		return c
 	}
 	return OTHER
+}
+
+@(require_results)
+seen_class :: proc "contextless" (b: ^Builder, c: int) -> int {
+	return seen_class_for(b.lines, b.word, b.ascii_word, c)
 }
 
 // Collects the look-aheads an ECMA program begins with after `^` into `b.looks`. False for a program with a look-around
@@ -195,7 +198,7 @@ add_item :: #force_inline proc(b: ^Builder, set: ^[dynamic]u32, it: u32) {
 }
 
 // Whether assertion `kind` holds between a character of class `before` and one of class `after`.
-@(private = "file", require_results)
+@(require_results)
 holds :: proc "contextless" (kind: Assert_Kind, before, after: int) -> bool {
 	#partial switch kind {
 	case .Begin_Buf:

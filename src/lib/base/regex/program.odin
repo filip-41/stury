@@ -123,6 +123,20 @@ Inst :: struct {
 }
 #assert(size_of(Inst) == 12)
 
+@(private)
+Reverse_Kind :: enum u8 {
+	None,
+	Suffix,
+	Inner,
+}
+
+@(private)
+Reverse_Plan :: struct {
+	kind:     Reverse_Kind,
+	lit:      string,
+	inner_pc: i32,
+}
+
 // A compiled pattern, which `search` runs. Hot dispatch fields stay in the first 64-byte cache line.
 Regex :: struct {
 	dfa:             ^Dfa, // the automaton that answers a search that reads no bounds, or nil (dfa.odin)
@@ -152,8 +166,9 @@ Regex :: struct {
 	callouts:        []^Callout, // those that keep data, each at its index
 	names:           []string, // group n's name at n, "" for none. Index 0 is the whole match
 	slots:           int, // two per group with the whole match, then empty-loop marks, counter slots, and absent limits
+	reverse:         ^Reverse_Plan, // nil unless ReverseSuffix / ReverseInner applies
 }
-#assert(size_of(int) != 8 || size_of(Regex) == 152)
+#assert(size_of(int) != 8 || size_of(Regex) == 160)
 #assert(size_of(int) != 8 || offset_of(Regex, bytes) == 64)
 
 // Each group's name at its number, "" for a group with none. The whole match is group 0.

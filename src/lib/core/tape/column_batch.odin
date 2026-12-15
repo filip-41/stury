@@ -2,6 +2,17 @@ package tape
 
 import "stury:lib/base/spell"
 
+// Sentinel dictionary ID representing a SQL/Parquet NULL entry in `Column_Dict.ids`.
+DICT_NULL_ID :: ~u32(0)
+
+// Optional dictionary table + per-row dictionary IDs (`DICT_NULL_ID` = NULL)
+// attached to `Column_Batch` when a column is decoded from a single dictionary.
+// Slices remain valid only for the duration of the batch sink call.
+Column_Dict :: struct {
+	nodes: []Node,
+	ids:   []u32,
+}
+
 // One decoded columnar batch (a Parquet RowGroup or Arrow RecordBatch) handed
 // to a batch sink instead of per-row documents. `cols` is parallel to
 // `names`. Valid only for the duration of the sink call.
@@ -10,6 +21,7 @@ Column_Batch :: struct {
 	src:      []u8,
 	names:    []string,
 	cols:     [][]Node,
+	dicts:    []Column_Dict, // optional parallel to `cols`; empty when unavailable
 	row_mask: []bool, // nil = every row passes
 	nrows:    int,
 }

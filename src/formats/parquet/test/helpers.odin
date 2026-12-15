@@ -1,6 +1,7 @@
 package parquet_tests
 
 import "base:intrinsics"
+import "core:hash"
 import "core:strings"
 import "stury:formats/parquet"
 
@@ -100,6 +101,81 @@ append_i64le :: proc(buf: ^[dynamic]u8, v: i64) {
 
 append_f32le :: proc(buf: ^[dynamic]u8, v: f32) {
 	append_u32le(buf, transmute(u32)v)
+}
+
+make_page_v1_raw :: proc(
+	payload: []u8,
+	num_values: i32,
+	enc: parquet.Encoding,
+	with_crc := false,
+	crc_xor: u32 = 0,
+	alloc := context.allocator,
+) -> []u8 {
+	out := make([dynamic]u8, alloc)
+	last := i16(0)
+	tw_i32(&out, &last, 1, i32(parquet.Page_Type.Data_Page))
+	tw_i32(&out, &last, 2, i32(len(payload)))
+	tw_i32(&out, &last, 3, i32(len(payload)))
+	if with_crc {
+		tw_i32(&out, &last, 4, i32(hash.crc32(payload) ~ crc_xor))
+	}
+	tw_fh(&out, &last, 5, 12)
+	dl := i16(0)
+	tw_i32(&out, &dl, 1, num_values)
+	tw_i32(&out, &dl, 2, i32(enc))
+	tw_i32(&out, &dl, 3, i32(parquet.Encoding.Rle))
+	tw_i32(&out, &dl, 4, i32(parquet.Encoding.Rle))
+	append(&out, 0, 0)
+	append(&out, ..payload)
+	return out[:]
+}
+
+make_dict_page_raw :: proc(payload: []u8, num_values: i32, alloc := context.allocator) -> []u8 {
+	out := make([dynamic]u8, alloc)
+	last := i16(0)
+	tw_i32(&out, &last, 1, i32(parquet.Page_Type.Dictionary_Page))
+	tw_i32(&out, &last, 2, i32(len(payload)))
+	tw_i32(&out, &last, 3, i32(len(payload)))
+	tw_fh(&out, &last, 7, 12)
+	dl := i16(0)
+	tw_i32(&out, &dl, 1, num_values)
+	tw_i32(&out, &dl, 2, i32(parquet.Encoding.Plain))
+	append(&out, 0, 0)
+	append(&out, ..payload)
+	return out[:]
+}
+
+append_rle_run_u32 :: proc(out: ^[dynamic]u8, count: int, val: u32, bw: u8) {
+	tw_uvarint(out, u64(count << 1))
+	byte_w := int((uint(bw) + 7) >> 3)
+	for k in 0 ..< byte_w {
+		append(out, u8((val >> uint(8 * k)) & 0xFF))
+	}
+}
+
+append_bitpack_run_u32 :: proc(out: ^[dynamic]u8, vals: []u32, bw: u8) {
+	if bw == 0 || len(vals) == 0 {
+		return
+	}
+	n := len(vals)
+	ng := (n + 7) / 8
+	tw_uvarint(out, u64((ng << 1) | 1))
+	acc: u64 = 0
+	bits: uint = 0
+	mask := (u64(1) << uint(bw)) - 1 if bw < 32 else u64(0xffff_ffff)
+	for i in 0 ..< ng * 8 {
+		v := u64(vals[i]) & mask if i < n else 0
+		acc |= v << bits
+		bits += uint(bw)
+		for bits >= 8 {
+			append(out, u8(acc & 0xFF))
+			acc >>= 8
+			bits -= 8
+		}
+	}
+	if bits > 0 {
+		append(out, u8(acc & 0xFF))
+	}
 }
 
 @(private = "file")

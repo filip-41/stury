@@ -2,6 +2,7 @@ package parquet
 
 import "base:intrinsics"
 import "base:runtime"
+import "core:hash"
 import "stury:lib/base/kernel"
 import "stury:lib/core/tape"
 
@@ -146,6 +147,9 @@ find_in_meta :: proc(
 		payload_off := pos
 		payload := src[pos:][:csize]
 		pos += csize
+		if ph.has_crc && hash.crc32(payload) != u32(ph.crc) {
+			return {}, fault_at(u64(payload_off), .Bad_Page)
+		}
 
 		nv: int
 		p := 0

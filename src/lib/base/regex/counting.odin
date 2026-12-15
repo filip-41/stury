@@ -517,7 +517,20 @@ Starts :: struct {
 
 // The next start of `st`, as `try_starts` takes them, past the text's end for none.
 @(private = "file", require_results)
-next_start :: proc(st: ^Starts, re: ^Regex, s: string, budget: ^Step_Budget = nil) -> int {
+next_start :: #force_inline proc(st: ^Starts, re: ^Regex, s: string, budget: ^Step_Budget = nil) -> int {
+	if intrinsics.expect(re.head.kind == .Teddy, false) {
+		return next_start_teddy(st, re, s, budget)
+	}
+	return next_start_scan(st, re, s, budget, false)
+}
+
+@(private = "file", cold, require_results)
+next_start_teddy :: #force_no_inline proc(st: ^Starts, re: ^Regex, s: string, budget: ^Step_Budget = nil) -> int {
+	return next_start_scan(st, re, s, budget, true)
+}
+
+@(private = "file", require_results)
+next_start_scan :: proc(st: ^Starts, re: ^Regex, s: string, budget: ^Step_Budget, $TEDDY: bool) -> int {
 	for st.at <= st.last {
 		if st.at > st.end {
 			if !st.windowed {
@@ -528,7 +541,7 @@ next_start :: proc(st: ^Starts, re: ^Regex, s: string, budget: ^Step_Budget = ni
 			}
 			st.end = min(st.high, st.last)
 		}
-		at := skip_head(re.head, s, st.at, budget)
+		at := skip_head(re.head, s, st.at, budget, TEDDY)
 		if at < 0 {
 			return len(s) + 1
 		}

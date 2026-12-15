@@ -83,7 +83,10 @@ emit_str :: proc(c: ^Compiler, run: []^Node) {
 			return
 		}
 	}
-	add(c, .Str, at, len(c.bytes) - at)
+	pc := add(c, .Str, at, len(c.bytes) - at)
+	if c.inner_target != nil && len(run) > 0 && run[0] == c.inner_target && c.inner_pc < 0 {
+		c.inner_pc = i32(pc)
+	}
 }
 
 @(private = "file")

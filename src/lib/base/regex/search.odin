@@ -78,8 +78,11 @@ search :: proc(
 	scratch.spent = 0
 	if intrinsics.expect(steps == 0, true) {
 		if len(caps) == 0 && re.dfa != nil && re.ecma {
-			if hit, judged := dfa_search(re.dfa, s, start, false, nil); judged {
+			if hit, judged := dfa_search(re.dfa, s, start, false, nil, scratch); judged {
 				return hit, {}
+			}
+			if scratch.held.gate.failed {
+				return false, MEMORY_OUT
 			}
 		}
 		return search_slow(re, s, start, caps, scratch)
@@ -124,9 +127,12 @@ search_body :: #force_inline proc(
 		budget := Step_Budget{limit = steps}
 		bp := &budget
 		if len(caps) == 0 && re.dfa != nil && re.ecma {
-			if hit, judged := dfa_search(re.dfa, s, start, true, bp); judged {
+			if hit, judged := dfa_search(re.dfa, s, start, true, bp, scratch); judged {
 				scratch.spent = u64(budget.spent)
 				return hit, {}
+			}
+			if scratch.held.gate.failed {
+				return false, MEMORY_OUT
 			}
 			if budget.exceeded {
 				scratch.spent = u64(budget.spent)
@@ -141,11 +147,14 @@ search_body :: #force_inline proc(
 		return false, {}
 	}
 	if len(caps) == 0 && jq_automaton && from >= 0 {
-		if hit, judged := dfa_search(re.dfa, s, from, LIMITED, bp); judged {
+		if hit, judged := dfa_search(re.dfa, s, from, LIMITED, bp, scratch); judged {
 			when LIMITED {
 				scratch.spent = u64(budget.spent)
 			}
 			return hit, {}
+		}
+		if scratch.held.gate.failed {
+			return false, MEMORY_OUT
 		}
 		when LIMITED {
 			if budget.exceeded {
@@ -158,6 +167,25 @@ search_body :: #force_inline proc(
 	// that start, for the groups, and its visited set covers only that range.
 	lo, width, first_start, last_start := 0, len(s) + 1, 0, len(s)
 	if len(caps) > 0 && re.dfa != nil && re.dfa.first != nil && (jq_automaton || re.ecma) && from >= 0 {
+		if re.dfa.reverse != nil {
+			rev_from, maybe_match, rev_judged, _ := reverse_scan(re.dfa, s, from, true, LIMITED, bp)
+			if rev_judged {
+				when LIMITED {
+					scratch.spent = u64(budget.spent)
+				}
+				if !maybe_match {
+					return false, {}
+				}
+				from = rev_from
+			} else {
+				when LIMITED {
+					if budget.exceeded {
+						scratch.spent = u64(budget.spent)
+						return false, STEPS_OUT
+					}
+				}
+			}
+		}
 		end, reach, thread, judged := dfa_first(re.dfa, s, from, LIMITED, bp)
 		if judged {
 			when LIMITED {
@@ -475,7 +503,7 @@ try_skip_limited :: #force_no_inline proc "contextless" (m: ^Matcher, re: ^Regex
 		return -1, true
 	}
 	sb := Step_Budget{limit = rem, sub = m.skip_sub}
-	k := skip_exact_budget(s[at:], re.head.exact, &sb)
+	k := skip_exact_budget(s[at:], re.head.exact, &sb) if re.head.kind == .Exact else skip_teddy_budget(re.head.teddy, s[at:], &sb)
 	next = at + k if k >= 0 else -1
 	m.skip_sub = sb.sub
 	delta := sb.spent
@@ -532,7 +560,7 @@ try_starts_in :: #force_inline proc(m: ^Matcher, $EXT, $SET, $LIMITED: bool) -> 
 		}
 		for at <= end {
 			when LIMITED {
-				if re.head.kind == .Exact {
+				if re.head.kind == .Exact || re.head.kind == .Teddy {
 					stop: bool
 					if at, stop = try_skip_limited(m, re, s, at, SET); stop {
 						if m.err.kind != .None {
@@ -540,11 +568,11 @@ try_starts_in :: #force_inline proc(m: ^Matcher, $EXT, $SET, $LIMITED: bool) -> 
 						}
 						break starts
 					}
-				} else if at = skip_head(re.head, s, at); at < 0 {
+				} else if at = skip_head(re.head, s, at, nil, true); at < 0 {
 					break starts
 				}
 			} else {
-				if at = skip_head(re.head, s, at); at < 0 {
+				if at = skip_head(re.head, s, at, nil, true); at < 0 {
 					break starts
 				}
 			}

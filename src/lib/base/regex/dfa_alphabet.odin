@@ -51,10 +51,14 @@ Alphabet :: struct {
 // The symbol and class that column `col` of a row reads: columns `0..<syms` are the symbols, and `syms` is a
 // newline that ends the text (column `syms + 1` is the text's end).
 column :: #force_inline proc(a: ^Alphabet, col: int) -> (sym, class: int) {
-	if col < a.syms {
-		return col, int(a.classes[col])
+	return table_column(a.syms, a.newline_sym, a.classes, a.final, col)
+}
+
+table_column :: #force_inline proc "contextless" (syms, newline_sym: int, classes: []u8, final: u8, col: int) -> (sym, class: int) {
+	if col < syms {
+		#no_bounds_check return col, int(classes[col])
 	}
-	return a.newline_sym, int(a.final)
+	return newline_sym, int(final)
 }
 
 // Adds `steps` to the build's work, false once it passes DFA_MAX_WORK or a scratch allocation has failed.
