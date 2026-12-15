@@ -7,6 +7,7 @@ import "core:sync"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
+import ops_build "stury:lib/ops/build"
 import "stury:lib/ops/write"
 
 // Shared coarse chunk slot buffers, worker merge/release helpers, and delimiter-aligned streaming
@@ -31,7 +32,7 @@ Coarse_Event :: struct {
 }
 
 @(private)
-Coarse_Chunk_Slot :: struct {
+Coarse_Chunk_Slot :: struct #align(tape.CACHE_LINE) {
 	base_idx:          u64,
 	out_buf:           [dynamic]u8,
 	offs, lens:        [dynamic]int,
@@ -73,7 +74,7 @@ slot_push_slice :: proc(slot: ^Coarse_Chunk_Slot, off, sz: int) -> bool {
 @(private)
 coarse_chunk_slot_reset :: proc(s: ^Coarse_Chunk_Slot, base_idx := u64(0)) {
 	s.base_idx = base_idx
-	reset_buf_capped(&s.out_buf)
+	ops_build.reset_buf_capped(&s.out_buf)
 	clear(&s.offs)
 	clear(&s.lens)
 	clear(&s.events)
@@ -230,7 +231,7 @@ delim_wave_next :: proc(w: ^Delim_Wave) -> (wave_chunks: []tape.Record_Chunk, wa
 	return w.chunks[:wave_n], wave_idx, chunk_base, true
 }
 
-// ---- Pipelined sliding-window parallel scheduler & per-worker arena helpers
+// ---- Pipelined sliding-window parallel scheduler
 
 @(private)
 PIPELINE_CHUNK_BYTES :: u64(1 << 20)
@@ -239,43 +240,7 @@ PIPELINE_MAX_WINDOW :: 64
 @(private)
 PIPELINE_MIN_WINDOW :: 8
 @(private)
-PIPELINE_RETAIN_CAP :: 4 << 20
-@(private)
 RELEASE_INPUT_STEP :: u64(8 << 20)
-
-@(private)
-WORKER_ARENA_BLOCK_SIZE :: 256 * 1024
-@(private)
-WORKER_ARENA_OUT_BAND :: 64 * 1024
-@(private)
-WORKER_ARENA_MAX_RETAIN :: 4
-
-@(private)
-reset_buf_capped :: #force_inline proc(buf: ^[dynamic]u8, cap_limit := PIPELINE_RETAIN_CAP) {
-	if cap(buf^) > cap_limit {
-		a := buf.allocator
-		delete(buf^)
-		buf^ = {}
-		buf.allocator = a
-	} else {
-		clear(buf)
-	}
-}
-
-@(private)
-worker_arena_init :: #force_inline proc(a: ^mem.Dynamic_Arena, backing: runtime.Allocator) {
-	mem.dynamic_arena_init(a, backing, backing, WORKER_ARENA_BLOCK_SIZE, WORKER_ARENA_OUT_BAND, 16)
-}
-
-// Resets `a` between chunks while keeping up to `WORKER_ARENA_MAX_RETAIN` warm blocks per worker.
-@(private)
-worker_arena_reset :: proc(a: ^mem.Dynamic_Arena) {
-	mem.dynamic_arena_reset(a)
-	for len(a.unused_blocks) > WORKER_ARENA_MAX_RETAIN {
-		blk := pop(&a.unused_blocks)
-		free(blk, a.block_allocator)
-	}
-}
 
 @(private = "file")
 PIPE_SLOT_FREE :: sync.Futex(0)
@@ -287,7 +252,7 @@ PIPE_SLOT_BUSY_WAIT :: sync.Futex(2)
 PIPE_SLOT_READY :: sync.Futex(3)
 
 @(private = "file")
-PIPE_CACHE_LINE :: 128 when ODIN_ARCH == .arm64 else 64
+PIPE_CACHE_LINE :: tape.CACHE_LINE
 
 @(private)
 Pipe_Slot :: struct #align(PIPE_CACHE_LINE) {
@@ -511,7 +476,7 @@ pipeline_run :: proc(
 		r := (^Pipe_Run_Ctx)(arg)
 		arena: mem.Dynamic_Arena
 		if r.use_arena {
-			worker_arena_init(&arena, r.lalloc)
+			ops_build.worker_arena_init(&arena, r.lalloc)
 		}
 		defer if r.use_arena {
 			mem.dynamic_arena_destroy(&arena)
@@ -524,7 +489,7 @@ pipeline_run :: proc(
 			}
 			fatal := process(r.ctx, slot_idx, chunk_idx, chunk, chunk_alloc)
 			if r.use_arena {
-				worker_arena_reset(&arena)
+				ops_build.worker_arena_reset(&arena)
 			}
 			pipeline_publish(r.p, slot_idx)
 			if fatal {
@@ -540,7 +505,7 @@ pipeline_run :: proc(
 
 	coord_arena: mem.Dynamic_Arena
 	if use_arena {
-		worker_arena_init(&coord_arena, lalloc)
+		ops_build.worker_arena_init(&coord_arena, lalloc)
 	}
 	defer if use_arena {
 		mem.dynamic_arena_destroy(&coord_arena)
@@ -572,7 +537,7 @@ pipeline_run :: proc(
 		if ok {
 			fatal := process(ctx, claim_s, claim_idx, claim_c, coord_alloc)
 			if use_arena {
-				worker_arena_reset(&coord_arena)
+				ops_build.worker_arena_reset(&coord_arena)
 			}
 			pipeline_publish(p, claim_s)
 			if fatal {

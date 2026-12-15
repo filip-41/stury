@@ -9,7 +9,7 @@ import "core:time"
 import "stury:lib/core/tape"
 
 @(private = "file")
-CACHE_LINE :: 128 when ODIN_ARCH == .arm64 else 64
+CACHE_LINE :: tape.CACHE_LINE
 
 // Helper threads kept between calls, so a caller that makes many calls starts the threads once. Pass `&pool.runner`.
 //

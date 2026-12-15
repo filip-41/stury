@@ -16,12 +16,13 @@ Write_Options :: ops_write.Options
 Write_Error :: ops_write.Error
 
 Encode_Options :: struct {
-	row_group_rows: int,               // rows per RowGroup (0 = default 65,536)
-	codec:          Compression_Codec, // .Uncompressed, .Snappy, .Gzip, .Lz4_Raw, or .Zstd
-	use_dictionary: bool,              // enable RLE_DICTIONARY for string/binary/int/float leaves when cardinality wins
-	use_delta:      bool,              // enable DELTA_BINARY_PACKED for INT32/INT64 leaves when beneficial
-	schema:         []Schema_Element,  // optional explicit Parquet schema (nil = infer from document; dictates column order over `opts.sort_keys`)
-	runner:         ^tape.Runner,      // optional thread pool for parallel multi-RowGroup encoding
+	row_group_rows:     int,               // rows per RowGroup (0 = default 65,536)
+	codec:              Compression_Codec, // .Uncompressed, .Snappy, .Gzip, .Lz4_Raw, or .Zstd
+	use_dictionary:     bool,              // enable RLE_DICTIONARY for string/binary/int/float leaves when cardinality wins
+	use_delta:          bool,              // enable DELTA_BINARY_PACKED for INT32/INT64 leaves when beneficial
+	schema:             []Schema_Element,  // optional explicit Parquet schema (nil = infer from document; dictates column order over `opts.sort_keys`)
+	key_value_metadata: []Key_Value,       // optional footer key_value_metadata entries (e.g. ARROW:schema, geo)
+	runner:             ^tape.Runner,      // optional thread pool for parallel multi-RowGroup encoding
 }
 
 // Recommended default encoding for CLI/engine Parquet output: Zstandard compression with dictionary + delta encoding.
@@ -306,13 +307,15 @@ write_parquet_footer :: proc(
 	schema: []Schema_Element,
 	num_rows: i64,
 	row_groups: []Row_Group,
+	key_value_metadata: []Key_Value = nil,
 ) -> Write_Error {
 	fmd := File_Meta_Data{
-		version    = 2,
-		schema     = schema,
-		num_rows   = num_rows,
-		row_groups = row_groups,
-		created_by = "stury",
+		version            = 2,
+		schema             = schema,
+		num_rows           = num_rows,
+		row_groups         = row_groups,
+		key_value_metadata = key_value_metadata,
+		created_by         = "stury",
 	}
 	tw_reset(tw)
 	encode_file_meta_data(tw, &fmd)
@@ -503,7 +506,7 @@ write_doc_to_out :: proc(
 			tab_stride,
 			a,
 		) or_return
-		write_parquet_footer(out, &tw, schema, i64(len(rows)), row_groups[:]) or_return
+		write_parquet_footer(out, &tw, schema, i64(len(rows)), row_groups[:], enc.key_value_metadata) or_return
 		return doc.present, nil
 	}
 
@@ -550,6 +553,6 @@ write_doc_to_out :: proc(
 		a,
 	) or_return
 
-	write_parquet_footer(out, &tw, schema, i64(len(rows)), row_groups[:]) or_return
+	write_parquet_footer(out, &tw, schema, i64(len(rows)), row_groups[:], enc.key_value_metadata) or_return
 	return doc.present, nil
 }

@@ -7,6 +7,9 @@ import "stury:lib/base/spell"
 // Format descriptors (`Format`), runtime read tables (`Reads`), unified read options (`Options`), and parallel
 // execution hooks (`Runner`). Each format specification (e.g. JSON, JSONC, JSON5) publishes one static `Format`.
 
+// Target cache-line size in bytes used to pad cross-thread slots, cursors, and slabs against false sharing.
+CACHE_LINE :: 128 when ODIN_ARCH == .arm64 else 64
+
 // Format capabilities beyond the metadata facts listed in `Format.facts`.
 Cap :: enum u8 {
 	// Any value can be re-walked standalone starting from its opening byte, letting from-end path queries skip
@@ -411,11 +414,13 @@ when size_of(rawptr) == 8 {
 	#assert(size_of(Runner) == 32)
 }
 
-// What `fan_each` shares: the next index to claim, the count of them and the argument given to each task.
+// What `fan_each` shares: the atomic claim cursor on its own cache line, followed by read-only count and arg.
 @(private = "file")
-Fan_Each :: struct {
-	next, count: uint,
-	arg:         rawptr,
+Fan_Each :: struct #align(CACHE_LINE) {
+	next:      uint,
+	_pad_next: [CACHE_LINE - size_of(uint)]u8,
+	count:     uint,
+	arg:       rawptr,
 }
 
 // Runs `task(arg, k)` once for each `k` below `count`, on the calling thread and on the threads of `runner`, each thread

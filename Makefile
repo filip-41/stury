@@ -177,7 +177,7 @@ build-cli-wasi:
 	@mkdir -p build
 	@$(WASM_ENV) $(ODIN_BIN) build src/cli -collection:stury=src -out:build/stury.wasm -o:size $(ODIN_REL_FLAGS) -target:wasi_wasm32 -target-features:tail-call,simd128 -define:STURY_VERSION=$(STURY_VERSION) $(GIT_HASH_DEFINE) -extra-linker-flags:"--strip-all"
 	@if command -v wasm-opt >/dev/null 2>&1; then \
-		wasm-opt -Os --converge --duplicate-function-elimination --merge-similar-functions --memory-packing --dce --strip-debug --strip-producers --enable-simd --enable-tail-call --enable-bulk-memory --enable-mutable-globals build/stury.wasm -o build/stury.wasm.opt && mv build/stury.wasm.opt build/stury.wasm; \
+		wasm-opt -Os --converge --skip-pass=memory-packing --duplicate-function-elimination --merge-similar-functions --dce --strip-debug --strip-producers --enable-simd --enable-tail-call --enable-bulk-memory --enable-mutable-globals --enable-sign-ext --enable-nontrapping-float-to-int --enable-multivalue --enable-reference-types build/stury.wasm -o build/stury.wasm.opt && mv build/stury.wasm.opt build/stury.wasm; \
 	elif [ "$(REQUIRE_WASM_OPT)" = "1" ] || [ "$(REQUIRE_WASM_OPT)" = "true" ]; then \
 		echo "error: wasm-opt is required (REQUIRE_WASM_OPT=$(REQUIRE_WASM_OPT))" >&2; exit 1; \
 	else \

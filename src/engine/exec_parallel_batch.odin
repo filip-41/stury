@@ -1,8 +1,10 @@
 package engine
 
 import "base:runtime"
+import "core:mem"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
+import ops_build "stury:lib/ops/build"
 
 // Slice-partitioned per-batch parallel record evaluation (both streaming and map-reduce merge).
 // Allocates at most `threads + 1` worker slots per batch, preserving deterministic output order,
@@ -68,7 +70,7 @@ eval_record_batch_slice_par :: proc(
 		delete(slots, opts.allocator)
 	}
 
-	Batch_Slot_Stats :: struct {
+	Batch_Slot_Stats :: struct #align(tape.CACHE_LINE) {
 		nodes_built: u64,
 		matched:     u64,
 	}
@@ -91,6 +93,7 @@ eval_record_batch_slice_par :: proc(
 		docs:           []tape.Document,
 		rec_ro:         tape.Options,
 		clear_partial:  bool,
+		build_use_arena: bool,
 		base_rec_idx:   u64,
 		nw:             int,
 		opts:           ^Exec_Options,
@@ -102,18 +105,20 @@ eval_record_batch_slice_par :: proc(
 	}
 
 	build_whole := docs == nil
+	use_arena := build_whole && rec_ro.budget.memory == 0 && hook.allocator_has_free(opts.allocator)
 	job := Slice_Job{
-		dec           = dec,
-		src           = src,
-		out_recs      = out_recs,
-		docs          = docs,
-		rec_ro        = rec_ro,
-		clear_partial = clear_partial,
-		base_rec_idx  = base_rec_idx,
-		nw            = nw,
-		opts          = opts,
-		slots         = slots,
-		slot_stats    = slot_stats,
+		dec             = dec,
+		src             = src,
+		out_recs        = out_recs,
+		docs            = docs,
+		rec_ro          = rec_ro,
+		clear_partial   = clear_partial,
+		build_use_arena = use_arena,
+		base_rec_idx    = base_rec_idx,
+		nw              = nw,
+		opts            = opts,
+		slots           = slots,
+		slot_stats      = slot_stats,
 	}
 	hook.locked_allocator_init(&job.alloc_wrap, opts.allocator)
 	if build_whole {
@@ -148,6 +153,15 @@ eval_record_batch_slice_par :: proc(
 			j.slot_stats[k] = {nodes_built = local_nodes, matched = local_matched}
 		}
 
+		arena: mem.Dynamic_Arena
+		if j.build_use_arena {
+			ops_build.worker_arena_init(&arena, lalloc)
+		}
+		defer if j.build_use_arena {
+			mem.dynamic_arena_destroy(&arena)
+		}
+		doc_alloc := mem.dynamic_arena_allocator(&arena) if j.build_use_arena else lalloc
+
 		for i in lo ..< hi {
 			r_info := j.out_recs[i]
 			if r_info.err != nil {
@@ -158,12 +172,8 @@ eval_record_batch_slice_par :: proc(
 			doc_val: tape.Document
 			built_doc := false
 			if j.docs == nil {
-				w_ro := j.rec_ro
-				w_ro.runner = nil
-				if j.locked_scratch.procedure != nil {
-					w_ro.scratch = j.locked_scratch
-				}
-				d, berr := build(raw, j.dec.spec, w_ro, lalloc)
+				w_ro := chunk_read_opts(j.rec_ro, j.locked_scratch, doc_alloc, j.build_use_arena)
+				d, berr := build(raw, j.dec.spec, w_ro, doc_alloc)
 				if berr != nil {
 					if is_alloc_err(berr) {
 						sb.err, sb.read_err = .No_Memory, berr
@@ -187,6 +197,9 @@ eval_record_batch_slice_par :: proc(
 			ret_err := j.opts.eval(wctx, &doc_val, meta, Emitter{fn = slot_emit_fn, data = sb})
 			if built_doc {
 				tape.destroy(&doc_val)
+				if j.build_use_arena {
+					ops_build.worker_arena_reset(&arena)
+				}
 			}
 			sb.res.records += 1
 			if track_stats && len(sb.offs) > before_offs {

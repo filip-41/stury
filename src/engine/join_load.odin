@@ -25,7 +25,7 @@ destroy_aux_binding :: proc(b: ^Aux_Binding) {
 	case .Record_Array:
 		if b.docs_in_blocks {
 			for &blk in b.blocks {
-				tape.record_block_free(&blk)
+				tape.record_block_free(&blk.block)
 			}
 			delete(b.blocks, alloc)
 		} else {
@@ -319,7 +319,7 @@ load_aux_json_lines_parallel :: proc(
 		return {}, false
 	}
 
-	Chunk_Out :: struct {
+	Chunk_Out :: struct #align(tape.CACHE_LINE) {
 		docs:     [dynamic]tape.Document,
 		err:      Exec_Error,
 		read_err: tape.Error,
@@ -332,7 +332,7 @@ load_aux_json_lines_parallel :: proc(
 		rec_dem:   ^tape.Demand,
 		chunks:    []tape.Record_Chunk,
 		outs:      []Chunk_Out,
-		blocks:    []tape.Record_Block,
+		blocks:    []tape.Worker_Record_Block,
 		alloc_w:   hook.Locked_Allocator,
 		scratch_w: hook.Locked_Allocator,
 		lscratch:  runtime.Allocator,
@@ -342,7 +342,7 @@ load_aux_json_lines_parallel :: proc(
 	if oerr != nil {
 		return {err = .No_Memory, read_err = oerr}, true
 	}
-	blocks, berr := make([]tape.Record_Block, nc, alloc)
+	blocks, berr := make([]tape.Worker_Record_Block, nc, alloc)
 	if berr != nil {
 		delete(outs, alloc)
 		return {err = .No_Memory, read_err = berr}, true
@@ -368,7 +368,7 @@ load_aux_json_lines_parallel :: proc(
 		delete(outs, alloc)
 		if !moved_blocks {
 			for &blk in blocks {
-				tape.record_block_free(&blk)
+				tape.record_block_free(&blk.block)
 			}
 			delete(blocks, alloc)
 		}
@@ -378,7 +378,7 @@ load_aux_json_lines_parallel :: proc(
 		j := (^Par_Aux_Job)(arg)
 		lalloc := hook.locked_allocator(&j.alloc_w)
 		co := &j.outs[k]
-		blk := &j.blocks[k]
+		blk := &j.blocks[k].block
 		co.docs.allocator = lalloc
 		blk.backing = lalloc
 		blk.outgrown.allocator = lalloc
@@ -551,22 +551,22 @@ load_aux_framed :: proc(b: ^Aux_Binding, entry: Format_Entry, s: Aux_Source, aux
 	docs_dyn: [dynamic]tape.Document
 	members_dyn: [dynamic]Aux_Member
 	docs_dyn.allocator, members_dyn.allocator = alloc, alloc
-	slab_blocks: []tape.Record_Block
+	slab_blocks: []tape.Worker_Record_Block
 	doc_alloc := alloc
 	if use_slab {
-		sb, sberr := make([]tape.Record_Block, 1, alloc)
+		sb, sberr := make([]tape.Worker_Record_Block, 1, alloc)
 		if sberr != nil {
 			return {err = .No_Memory, read_err = sberr}
 		}
 		sb[0].backing = alloc
 		sb[0].outgrown.allocator = alloc
 		slab_blocks = sb
-		doc_alloc = tape.record_block_allocator(&slab_blocks[0])
+		doc_alloc = tape.record_block_allocator(&slab_blocks[0].block)
 	}
 	clean_partial := true
 	defer if clean_partial {
 		if use_slab {
-			for &blk in slab_blocks { tape.record_block_free(&blk) }
+			for &blk in slab_blocks { tape.record_block_free(&blk.block) }
 			delete(slab_blocks, alloc)
 		} else {
 			for &d in docs_dyn { tape.destroy(&d) }

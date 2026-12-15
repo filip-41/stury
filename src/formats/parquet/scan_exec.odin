@@ -72,7 +72,7 @@ decode_scan_rgs_parallel :: proc(
 	allocator: runtime.Allocator,
 ) -> (owned_src: []u8, total_surviving_rows: int, err: tape.Error) {
 	rgs_read := len(sel_rgs)
-	Par_RG_Out :: struct {
+	Par_RG_Out :: struct #align(tape.CACHE_LINE) {
 		slab:      []u8,
 		stats:     Scan_Stats,
 		tolerated: bool,
@@ -126,8 +126,7 @@ decode_scan_rgs_parallel :: proc(
 		allocator   = w_alloc,
 	}
 
-	scan_worker :: proc(raw_ctx: rawptr, slot: int) {
-		c := (^Scan_Par_Ctx)(raw_ctx)
+	run_rg :: proc(c: ^Scan_Par_Ctx, slot: int, ps: ^Parquet_Page_Scratch, rg_alloc: runtime.Allocator) {
 		po := &c.outs[slot]
 		rgi := c.sel_rgs[slot]
 		rg := &c.meta.row_groups[rgi]
@@ -136,34 +135,27 @@ decode_scan_rgs_parallel :: proc(
 		po.stats.rows_scanned = rg.num_rows
 
 		col_slices, cserr := make([][]tape.Node, ncols, c.allocator)
-		if cserr != nil { po.err = cserr; return }
+		if cserr != nil {
+			po.err = cserr
+			return
+		}
 		drg := &c.decoded_rgs[slot]
 		drg^ = {rgi = rgi, start = c.rg_starts[rgi], num_rows = rg_rows, cols = col_slices}
 
-		slab := make([dynamic]u8, c.allocator)
-		defer delete(slab)
-		decomp_buf := make([dynamic]u8, c.allocator)
-		defer delete(decomp_buf)
-		def_buf := make([dynamic]u32, c.allocator)
-		defer delete(def_buf)
-		rep_buf := make([dynamic]u32, c.allocator)
-		defer delete(rep_buf)
-		idx_buf := make([dynamic]u32, c.allocator)
-		defer delete(idx_buf)
-		zdec: zstd.Decoder
-		defer zstd.decoder_destroy(&zdec)
-
 		tol := false
 		steps := u64(0)
-		mem_limit := effective_decomp_limit(c.budget)
+		rg_mem_limit := effective_decomp_limit(c.budget)
 		for &lf, ci in c.tree.leaves {
 			if !c.decode_cols[ci] { continue }
-			if u64(rg_rows) > mem_limit / size_of(tape.Node) {
+			if u64(rg_rows) > rg_mem_limit / size_of(tape.Node) {
 				po.err = tape.Exceeded{at = 0, kind = .Memory}
 				return
 			}
 			cnodes, cnerr := make([]tape.Node, rg_rows, c.allocator)
-			if cnerr != nil { po.err = cnerr; return }
+			if cnerr != nil {
+				po.err = cnerr
+				return
+			}
 			drg.cols[ci] = cnodes
 			if derr := decode_chunk_pages(
 				c.src,
@@ -172,7 +164,7 @@ decode_scan_rgs_parallel :: proc(
 				lf.max_def,
 				lf.max_rep,
 				rg_rows,
-				&slab,
+				&ps.slab,
 				cnodes,
 				nil,
 				nil,
@@ -180,35 +172,36 @@ decode_scan_rgs_parallel :: proc(
 				&tol,
 				c.budget,
 				&steps,
-				&decomp_buf,
-				&def_buf,
-				&rep_buf,
-				&idx_buf,
+				&ps.decomp_buf,
+				&ps.def_buf,
+				&ps.rep_buf,
+				&ps.idx_buf,
 				&po.stats,
-				c.allocator,
-				&zdec,
+				rg_alloc,
+				&ps.zdec,
 				&drg.saw_date,
 			); derr != nil {
 				po.err = derr
 				return
 			}
 		}
-
-		if ferr := filter_rg_rows(drg, slab[:], c.plan, c.filter, c.pred_cols, c.allocator); ferr != nil {
+		if ferr := filter_rg_rows(drg, ps.slab[:], c.plan, c.filter, c.pred_cols, c.allocator); ferr != nil {
 			po.err = ferr
 			return
 		}
-
 		po.tolerated = tol
-		if len(slab) > 0 {
-			exact, eerr := tape.alloc_exact(len(slab), 8, c.allocator)
-			if eerr != nil { po.err = eerr; return }
-			copy(exact, slab[:])
-			po.slab = exact[:len(slab)]
+		if len(ps.slab) > 0 {
+			exact, eerr := tape.alloc_exact(len(ps.slab), 8, c.allocator)
+			if eerr != nil {
+				po.err = eerr
+				return
+			}
+			copy(exact, ps.slab[:])
+			po.slab = exact[:len(ps.slab)]
 		}
 	}
 
-	tape.fan_each(runner, rgs_read, scan_worker, &sctx)
+	fan_rg_workers(runner, rgs_read, budget, allocator, w_alloc, &sctx, run_rg)
 
 	total_slab := u64(0)
 	for &se in cols { total_slab += u64(len(se.name)) }

@@ -126,7 +126,7 @@ segments_dups :: proc(doc: ^tape.Document, segs: []Segment, dups: tape.Duplicate
 Small_Crossing :: [16]Hashed_Key
 
 @(private = "file")
-Dup_Part :: struct {
+Dup_Part :: struct #align(tape.CACHE_LINE) {
 	r:       Repeats,
 	keys:    [dynamic]Hashed_Key,
 	scratch: [dynamic]Dup_Slot,
@@ -145,7 +145,9 @@ Dup_Job :: struct {
 	worker_alloc: runtime.Allocator,
 	seed:         u64,
 	b_ends:       [DUP_BUCKETS + 1]int,
+	_pad_bucket:  [tape.CACHE_LINE]u8,
 	next_bucket:  int,
+	_pad_tail:    [tape.CACHE_LINE - size_of(int)]u8,
 	refuse_limit: u32, // relaxed-atomic min `Node_Index` under `.Refuse`
 	dropped:      u32, // relaxed-atomic flag (non-zero if any worker marked a drop)
 	err:          u32, // relaxed-atomic `runtime.Allocator_Error` (0 for nil)

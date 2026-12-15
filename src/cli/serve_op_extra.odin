@@ -336,22 +336,6 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 	balloc := locked_allocator_of(&bguard, alloc, eff_budget.memory)
 	defer locked_allocator_destroy(&bguard)
 
-	old_raw, oc, om := resolve_input_data(srv, doc, has_old, old_node, has_old_file, old_file, has_from || has_old_from, old_spec, false, eff_budget, balloc, alloc, "old", "old_file")
-	if oc != "" {
-		defer delete(om, alloc)
-		serve_write_error(w, id_raw, oc, om, alloc = alloc)
-		return
-	}
-	defer delete(old_raw, balloc)
-
-	new_raw, nc, nm := resolve_input_data(srv, doc, has_new, new_node, has_new_file, new_file, has_from || has_new_from, new_spec, false, eff_budget, balloc, alloc, "new", "new_file")
-	if nc != "" {
-		defer delete(nm, alloc)
-		serve_write_error(w, id_raw, nc, nm, alloc = alloc)
-		return
-	}
-	defer delete(new_raw, balloc)
-
 	ro_a := tape.Options{budget = eff_budget, dups = dups, seed = tape.random_seed()}
 	if eff_budget.memory > 0 { ro_a.scratch = balloc }
 	ro_b := ro_a
@@ -385,13 +369,16 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 		ro_b.format = so
 	}
 
-	da, dok_a := serve_build_doc(old_raw, old_spec, ro_a, &bguard, w, id_raw, balloc, alloc)
+	da_h, dok_a := serve_acquire_doc(srv, doc, has_old, old_node, has_old_file, old_file, has_from || has_old_from, old_spec, false, ro_a, eff_budget, &bguard, w, id_raw, balloc, alloc, "old", "old_file")
 	if !dok_a { return }
-	defer tape.destroy_document(&da)
+	defer serve_doc_handle_release(&da_h, balloc)
 
-	db, dok_b := serve_build_doc(new_raw, new_spec, ro_b, &bguard, w, id_raw, balloc, alloc)
+	db_h, dok_b := serve_acquire_doc(srv, doc, has_new, new_node, has_new_file, new_file, has_from || has_new_from, new_spec, false, ro_b, eff_budget, &bguard, w, id_raw, balloc, alloc, "new", "new_file")
 	if !dok_b { return }
-	defer tape.destroy_document(&db)
+	defer serve_doc_handle_release(&db_h, balloc)
+
+	da := serve_doc_handle_doc(&da_h)
+	db := serve_doc_handle_doc(&db_h)
 
 	dopts := engine.Diff_Options{
 		arrays    = arrays_mode,
@@ -401,7 +388,7 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 	}
 
 	if emit_patch {
-		patch, perr := engine.diff_to_patch(&da, &db, dopts, balloc)
+		patch, perr := engine.diff_to_patch(da, db, dopts, balloc)
 		if perr != nil {
 			serve_write_error(w, id_raw, "BUDGET_EXCEEDED" if sync.atomic_load(&bguard.exceeded) != 0 else "RUNTIME_ERROR", "diff patch failed", alloc = alloc)
 			return
@@ -429,7 +416,7 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 	}
 
 	if emit_merge_patch {
-		mp_bytes, eq, emsg, is_oom := build_merge_patch_bytes(da, db, eff_budget, {indent = 0}, balloc)
+		mp_bytes, eq, emsg, is_oom := build_merge_patch_bytes(da^, db^, eff_budget, {indent = 0}, balloc)
 		if is_oom || sync.atomic_load(&bguard.exceeded) != 0 {
 			delete(emsg, balloc)
 			delete(mp_bytes, balloc)
@@ -453,7 +440,7 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 		return
 	}
 
-	res, derr := engine.diff_documents(&da, &db, dopts, balloc)
+	res, derr := engine.diff_documents(da, db, dopts, balloc)
 	if derr != nil {
 		serve_write_error(w, id_raw, "BUDGET_EXCEEDED" if sync.atomic_load(&bguard.exceeded) != 0 else "RUNTIME_ERROR", "diff failed", alloc = alloc)
 		return
@@ -480,14 +467,14 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 		ot, ow := c.old_text, false
 		nt, nw := c.new_text, false
 		if c.op != .Fact {
-			if c.op != .Added { ot, ow = node_json_text(&da, c.old_node, c.old_text, balloc) }
-			if c.op != .Removed { nt, nw = node_json_text(&db, c.new_node, c.new_text, balloc) }
+			if c.op != .Added { ot, ow = node_json_text(da, c.old_node, c.old_text, balloc) }
+			if c.op != .Removed { nt, nw = node_json_text(db, c.new_node, c.new_text, balloc) }
 		}
 		defer {
 			if ow { delete(ot, balloc) }
 			if nw { delete(nt, balloc) }
 		}
-		write_diff_change_json(&items_sb, &da, &db, c, ot, nt)
+		write_diff_change_json(&items_sb, da, db, c, ot, nt)
 	}
 
 	sb := strings.builder_make(0, 96 + strings.builder_len(items_sb), alloc)
@@ -633,18 +620,14 @@ handle_edit :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 
 	// Treat string "data" as raw formatted source text even when "from" is omitted so
 	// callers can send formatted JSON/JSONC directly and preserve comments/whitespace.
-	raw_data, dec_code, dec_msg := resolve_input_data(srv, doc, has_data, data_node, has_file, file_path, has_from, from_spec, true, eff_budget, balloc, alloc)
-	if dec_code != "" {
-		defer delete(dec_msg, alloc)
-		serve_write_error(w, id_raw, dec_code, dec_msg, alloc = alloc)
-		return
-	}
-	defer delete(raw_data, balloc)
-
 	ro := tape.Options{budget = eff_budget, dups = dups, seed = tape.random_seed()}
 	if eff_budget.memory > 0 { ro.scratch = balloc }
-	in_doc, dok := serve_build_doc(raw_data, from_spec, ro, &bguard, w, id_raw, balloc, alloc)
+	doc_h, dok := serve_acquire_doc(srv, doc, has_data, data_node, has_file, file_path, has_from, from_spec, true, ro, eff_budget, &bguard, w, id_raw, balloc, alloc)
 	if !dok { return }
+	defer serve_doc_handle_release(&doc_h, balloc)
+
+	in_doc := serve_doc_handle_doc(&doc_h)
+	raw_data := serve_doc_handle_raw(&doc_h)
 
 	patch_bytes: []u8
 	defer delete(patch_bytes, balloc)
@@ -656,9 +639,8 @@ handle_edit :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 	query.heap_init(&h, balloc, memory_limit = eff_budget.memory, depth = int(eff_budget.depth), seed = tape.random_seed())
 	defer query.heap_destroy(&h)
 
-	inp, ov, ost := query.overlay_from_doc(&h, in_doc, doc_owned = true)
+	inp, ov, ost := query.overlay_from_doc(&h, in_doc^, doc_owned = false)
 	if ost != .Ok {
-		tape.destroy_document(&in_doc)
 		serve_write_error(w, id_raw, "BUDGET_EXCEEDED" if sync.atomic_load(&bguard.exceeded) != 0 else "INTERNAL_ERROR", "out of memory", alloc = alloc)
 		return
 	}

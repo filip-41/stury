@@ -94,7 +94,8 @@ decompress_page :: proc(
 		zerr: zstd.Error
 		if zdec != nil {
 			if zdec.st == nil {
-				d, derr := zstd.decoder_init(allocator)
+				zalloc := zdec.allocator if zdec.allocator.procedure != nil else allocator
+				d, derr := zstd.decoder_init(zalloc)
 				if derr != .None {
 					return nil, runtime.Allocator_Error.Out_Of_Memory
 				}

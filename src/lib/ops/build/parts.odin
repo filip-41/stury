@@ -12,7 +12,7 @@ import "stury:lib/core/tape"
 
 // The text a part's walk reads, from a seam, or the text's start, to the next seam, or the text's end, and what its
 // walk gave.
-Part :: struct {
+Part :: struct #align(tape.CACHE_LINE) {
 	from, to:  int,
 	opens:     []tape.Kind, // the containers open at `from`, outermost first
 	// Where `opens` is in the plan's kinds, which `parts_opens` places once the plan is whole, as appending to them may

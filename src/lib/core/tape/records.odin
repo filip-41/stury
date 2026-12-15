@@ -320,7 +320,7 @@ chunk_count :: proc "contextless" (runner: ^Runner, n: int) -> int {
 }
 
 // One byte range of a parallel records batch and its per-chunk execution results.
-Record_Chunk :: struct {
+Record_Chunk :: struct #align(CACHE_LINE) {
 	lo, hi:  u64,
 	count:   u64, // records in chunk (or processed by validate)
 	offset:  int, // starting output slot for find/scan
@@ -331,7 +331,7 @@ Record_Chunk :: struct {
 	astray:  bool, // chunk boundary assumption failed (e.g. unclosed CSV quote); caller finishes serially from `lo`
 }
 
-#assert(size_of(rawptr) != 8 || size_of(Record_Chunk) == 104)
+#assert(size_of(rawptr) != 8 || size_of(Record_Chunk) == 128)
 
 // Returns how many chunks to split an `n`-byte record batch window (for up to `limit` records, <= 0 for unbounded)
 // across `runner`'s threads (< 2 stays single-threaded).

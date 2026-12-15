@@ -321,64 +321,81 @@ schema_vfs_resolve_uri :: proc(rc: ^Ref_Ctx, uri: string, alloc: runtime.Allocat
 }
 
 @(private)
-schema_vfs_read_contained :: proc(rc: ^Ref_Ctx, uri: string, alloc: runtime.Allocator, budget_exceeded: ^bool = nil, stat_only := false) -> (raw: []u8, ok: bool) {
+schema_vfs_open_contained :: proc(
+	rc: ^Ref_Ctx,
+	uri: string,
+	alloc: runtime.Allocator,
+) -> (
+	tf: ^os.File,
+	canon_path: string,
+	tfi: os.File_Info,
+	ok: bool,
+	budget_exceeded: bool,
+) {
 	meta_alloc := rc.alloc if rc.alloc.procedure != nil else alloc
 	cand, contain_dir, cand_owned, rok := schema_vfs_resolve_uri(rc, uri, meta_alloc)
-	if !rok { return nil, false }
+	if !rok { return nil, "", {}, false, false }
 	defer if cand_owned { delete(cand, meta_alloc) }
 
 	base := ""
 	if contain_dir != "" {
 		b, bok := canonical_path_of(contain_dir, meta_alloc)
-		if !bok { return nil, false }
+		if !bok { return nil, "", {}, false, false }
 		base = b
 	}
 	defer if base != "" { delete(base, meta_alloc) }
 
 	// Pre-open lexical containment check on ALL platforms (rejects UNC/device paths and `..` escapes before any syscall).
 	lex_cand, lex_ok := lexical_contain_path(base, contain_dir, cand, meta_alloc)
-	if !lex_ok { return nil, false }
-	defer delete(lex_cand, meta_alloc)
+	if !lex_ok { return nil, "", {}, false, false }
 
 	// Pre-open symlink-resolved canonical containment on ALL platforms before opening for reading.
 	open_path := lex_cand
-	real_cand := ""
 	if base != "" {
 		rc_path, rc_ok := canonical_path_of(lex_cand, meta_alloc)
-		if !rc_ok || rc_path == "" || is_unc_or_device_path(rc_path) && ODIN_OS != .Windows {
+		delete(lex_cand, meta_alloc)
+		if !rc_ok || rc_path == "" || (is_unc_or_device_path(rc_path) && ODIN_OS != .Windows) || !path_is_within(base, rc_path) {
 			if rc_path != "" { delete(rc_path, meta_alloc) }
-			return nil, false
+			return nil, "", {}, false, false
 		}
-		real_cand = rc_path
-		if !path_is_within(base, real_cand) {
-			delete(real_cand, meta_alloc)
-			return nil, false
-		}
-		open_path = real_cand
+		open_path = rc_path
 	}
-	defer if real_cand != "" { delete(real_cand, meta_alloc) }
 
 	// Open once non-blockingly (`O_NONBLOCK | O_CLOEXEC` on Unix so FIFOs/devices cannot block),
 	// then verify regular file + canonical symlink-resolved containment on the open fd (TOCTOU-safe).
 	open_flags := os.File_Flags{.Read, .Non_Blocking} when ODIN_OS != .Windows else os.O_RDONLY
-	tf, terr := os.open(open_path, open_flags)
-	if terr != nil { return nil, false }
+	f, ferr := os.open(open_path, open_flags)
+	if ferr != nil {
+		delete(open_path, meta_alloc)
+		return nil, "", {}, false, false
+	}
+	fi, fi_err := os.fstat(f, meta_alloc)
+	if fi_err != nil || fi.type != .Regular || (base != "" && (fi.fullpath == "" || !path_is_within(base, fi.fullpath))) {
+		if fi_err == nil { os.file_info_delete(fi, meta_alloc) }
+		_ = os.close(f)
+		delete(open_path, meta_alloc)
+		return nil, "", {}, false, false
+	}
+	if rc.budget.memory > 0 && fi.size > 0 && u64(fi.size) > rc.budget.memory {
+		os.file_info_delete(fi, meta_alloc)
+		_ = os.close(f)
+		delete(open_path, meta_alloc)
+		return nil, "", {}, false, true
+	}
+	return f, open_path, fi, true, false
+}
+
+@(private)
+schema_vfs_read_contained :: proc(rc: ^Ref_Ctx, uri: string, alloc: runtime.Allocator, budget_exceeded: ^bool = nil, stat_only := false) -> (raw: []u8, ok: bool) {
+	meta_alloc := rc.alloc if rc.alloc.procedure != nil else alloc
+	tf, open_path, tfi, o_ok, ex := schema_vfs_open_contained(rc, uri, alloc)
+	if !o_ok {
+		if ex && budget_exceeded != nil { budget_exceeded^ = true }
+		return nil, false
+	}
 	defer os.close(tf)
-	tfi, tferr := os.fstat(tf, meta_alloc)
-	if tferr != nil { return nil, false }
+	defer delete(open_path, meta_alloc)
 	defer os.file_info_delete(tfi, meta_alloc)
-	if tfi.type != .Regular {
-		return nil, false
-	}
-	if base != "" {
-		if tfi.fullpath == "" || !path_is_within(base, tfi.fullpath) {
-			return nil, false
-		}
-	}
-	if rc.budget.memory > 0 && tfi.size > 0 && u64(tfi.size) > rc.budget.memory {
-		if budget_exceeded != nil { budget_exceeded^ = true }
-		return nil, false
-	}
 	if stat_only {
 		return nil, true
 	}

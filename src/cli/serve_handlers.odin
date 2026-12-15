@@ -2,6 +2,7 @@ package cli
 
 import "base:runtime"
 import "core:fmt"
+import "core:os"
 import "core:slice"
 import base_sort "stury:lib/base/sort"
 import "core:strings"
@@ -33,23 +34,37 @@ handle_stats :: proc(srv: ^Serve_State, w: ^Serve_Writer, id_raw: string, alloc:
 	hits, misses, evictions: u64
 	{
 		sync.mutex_guard(&srv.cache.lock)
-		entries = srv.cache.count
-		max_e = srv.cache.max_entries
+		entries = srv.cache.s3.count
+		max_e = srv.cache.s3.max_entries
 		hits = srv.cache.hits
 		misses = srv.cache.misses
 		evictions = srv.cache.evictions
 	}
+	doc_entries, doc_max_e: int
+	doc_bytes, doc_max_b, doc_hits, doc_misses, doc_evictions: u64
+	{
+		sync.mutex_guard(&srv.doc_cache.lock)
+		doc_entries = srv.doc_cache.s3.count
+		doc_max_e = srv.doc_cache.s3.max_entries
+		doc_bytes = srv.doc_cache.cur_bytes
+		doc_max_b = srv.doc_cache.max_bytes
+		doc_hits = srv.doc_cache.hits
+		doc_misses = srv.doc_cache.misses
+		doc_evictions = srv.doc_cache.evictions
+	}
 	reqs := sync.atomic_load(&srv.total_requests)
 	conns := sync.atomic_load(&srv.active_conns)
 
-	sb := strings.builder_make(0, 192, alloc)
+	sb := strings.builder_make(0, 256, alloc)
 	defer strings.builder_destroy(&sb)
 	strings.write_byte(&sb, '{')
 	serve_write_id_prefix(&sb, id_raw)
 	fmt.sbprintf(
 		&sb,
-		`"ok":true,"cache":{{"entries":%d,"max":%d,"hits":%d,"misses":%d,"evictions":%d}},"requests":%d,"active_conns":%d}}` + "\n",
-		entries, max_e, hits, misses, evictions, reqs, conns,
+		`"ok":true,"cache":{{"entries":%d,"max":%d,"hits":%d,"misses":%d,"evictions":%d}},"doc_cache":{{"entries":%d,"max":%d,"bytes":%d,"max_bytes":%d,"hits":%d,"misses":%d,"evictions":%d}},"requests":%d,"active_conns":%d}}` + "\n",
+		entries, max_e, hits, misses, evictions,
+		doc_entries, doc_max_e, doc_bytes, doc_max_b, doc_hits, doc_misses, doc_evictions,
+		reqs, conns,
 	)
 	_ = serve_writer_send(w, transmute([]u8)strings.to_string(sb))
 }
@@ -833,4 +848,175 @@ serve_build_doc :: proc(
 		return {}, false
 	}
 	return doc, true
+}
+
+@(private = "file")
+serve_format_opts_key :: proc(ro: tape.Options, buf: []u8, alloc: runtime.Allocator) -> (key: string, owned: bool) {
+	sb := strings.builder_from_bytes(buf)
+	switch o in ro.format {
+	case nil:
+		return "", false
+	case tape.Dsv_Options:
+		fmt.sbprintf(&sb, "dsv:%d:%d:%d:%d:%d", o.delimiter, o.comment, 1 if o.no_header else 0, 1 if o.infer else 0, 1 if o.crlf else 0)
+		return strings.to_string(sb), false
+	case tape.Xml_Options:
+		if 32 + len(o.root) <= len(buf) {
+			fmt.sbprintf(&sb, "xml:%d:%d:%d:%d:%s", 1 if o.infer else 0, int(o.arrays), 1 if o.transcoded else 0, 1 if o.allow_mixed else 0, o.root)
+			return strings.to_string(sb), false
+		}
+		return fmt.aprintf("xml:%d:%d:%d:%d:%s", 1 if o.infer else 0, int(o.arrays), 1 if o.transcoded else 0, 1 if o.allow_mixed else 0, o.root, allocator = alloc), true
+	case tape.Yaml_Options:
+		fmt.sbprintf(&sb, "yaml:%d:%d", int(o.dialect), 1 if o.no_merge else 0)
+		return strings.to_string(sb), false
+	case tape.Sheet_Options:
+		if 48 + len(o.sheet) <= len(buf) {
+			fmt.sbprintf(&sb, "sheet:%d:%d:%d:%x:%d:%s", o.header_row, 1 if o.no_header else 0, 1 if o.all_sheets else 0, transmute(u8)o.flags, int(o.selector), o.sheet)
+			return strings.to_string(sb), false
+		}
+		return fmt.aprintf("sheet:%d:%d:%d:%x:%d:%s", o.header_row, 1 if o.no_header else 0, 1 if o.all_sheets else 0, transmute(u8)o.flags, int(o.selector), o.sheet, allocator = alloc), true
+	}
+	return "", false
+}
+
+@(private)
+Serve_Doc_Handle :: struct {
+	entry:    ^Serve_Doc_Entry,
+	doc:      tape.Document,
+	raw_data: []u8,
+}
+
+@(private)
+serve_doc_handle_doc :: proc "contextless" (h: ^Serve_Doc_Handle) -> ^tape.Document {
+	return &h.entry.doc if h.entry != nil else &h.doc
+}
+
+@(private)
+serve_doc_handle_raw :: proc "contextless" (h: ^Serve_Doc_Handle) -> []u8 {
+	return serve_doc_entry_raw_bytes(h.entry) if h.entry != nil else h.raw_data
+}
+
+@(private)
+serve_doc_handle_release :: proc(h: ^Serve_Doc_Handle, balloc: runtime.Allocator) {
+	if h == nil { return }
+	if h.entry != nil {
+		serve_doc_entry_release(h.entry)
+		h.entry = nil
+	} else {
+		tape.destroy_document(&h.doc)
+		delete(h.raw_data, balloc)
+		h.raw_data = nil
+	}
+}
+
+// Resolves input bytes (from contained file or inline data) and returns a parsed `tape.Document`,
+// hitting `srv.doc_cache` when format/options/budget match and caching safe parsed documents on miss.
+@(private)
+serve_acquire_doc :: proc(
+	srv: ^Serve_State,
+	req_doc: ^tape.Document,
+	has_data: bool,
+	data_node: tape.Node_Index,
+	has_file: bool,
+	file_path: string,
+	has_from: bool,
+	from_spec: engine.Spec,
+	string_is_raw_when_no_from: bool,
+	ro: tape.Options,
+	eff_budget: tape.Budget,
+	bguard: ^Locked_Allocator,
+	w: ^Serve_Writer,
+	id_raw: string,
+	balloc, alloc: runtime.Allocator,
+	data_field := "data",
+	file_field := "file",
+) -> (h: Serve_Doc_Handle, ok: bool) {
+	fe, has_fe := engine.entry_of_spec(from_spec)
+	fopts_buf: [256]u8
+	fmt_opts_key, fmt_opts_owned := serve_format_opts_key(ro, fopts_buf[:], alloc)
+	defer if fmt_opts_owned { delete(fmt_opts_key, alloc) }
+
+	can_cache := has_fe && (eff_budget == srv.budget) && (srv.doc_cache.s3.max_entries > 0) && (srv.doc_cache.max_bytes > 0)
+
+	raw_data: []u8
+	key_kind := Serve_Doc_Key_Kind.Content
+	canon_path := ""
+	defer if canon_path != "" { delete(canon_path, alloc) }
+	mtime_ns, file_size: i64
+	fid: Follow_File_Id
+
+	if !has_data && has_file {
+		tf, cp, mt, fsz, f_id, oc, om := serve_open_contained_file(srv, file_path, eff_budget, alloc)
+		if oc != "" {
+			defer delete(om, alloc)
+			serve_write_error(w, id_raw, oc, om, alloc = alloc)
+			return {}, false
+		}
+		canon_path = cp
+		mtime_ns, file_size, fid = mt, fsz, f_id
+		if can_cache && fid.valid && u64(max(file_size, 0)) <= srv.doc_cache.max_bytes {
+			if hit, hok := serve_doc_cache_get_file(&srv.doc_cache, canon_path, mtime_ns, file_size, fid.dev, fid.ino, fe.id, ro.dups, fmt_opts_key); hok {
+				_ = os.close(tf)
+				return {entry = hit}, true
+			}
+			key_kind = .File
+		} else {
+			can_cache = false
+		}
+		exceeded := false
+		fbytes, rok := read_open_file_heap(tf, canon_path, int(file_size), {}, balloc, eff_budget.memory, &exceeded)
+		_ = os.close(tf)
+		if !rok {
+			ec, em := serve_contained_io_err(file_path, exceeded || sync.atomic_load(&bguard.exceeded) != 0, alloc)
+			defer delete(em, alloc)
+			serve_write_error(w, id_raw, ec, em, alloc = alloc)
+			return {}, false
+		}
+		prep, pcode, pmsg := serve_prepare_file_bytes(fbytes, from_spec, eff_budget, balloc, alloc)
+		if pcode != "" {
+			defer delete(pmsg, alloc)
+			serve_write_error(w, id_raw, pcode, pmsg, alloc = alloc)
+			return {}, false
+		}
+		raw_data = prep
+	} else {
+		rdata, dcode, dmsg := resolve_input_data(srv, req_doc, has_data, data_node, has_file, file_path, has_from, from_spec, string_is_raw_when_no_from, eff_budget, balloc, alloc, data_field, file_field)
+		if dcode != "" {
+			defer delete(dmsg, alloc)
+			serve_write_error(w, id_raw, dcode, dmsg, alloc = alloc)
+			return {}, false
+		}
+		raw_data = rdata
+		if can_cache && u64(len(raw_data)) <= srv.doc_cache.max_bytes {
+			if hit, hok := serve_doc_cache_get_content(&srv.doc_cache, raw_data, fe.id, ro.dups, fmt_opts_key); hok {
+				delete(raw_data, balloc)
+				return {entry = hit}, true
+			}
+		} else {
+			can_cache = false
+		}
+	}
+
+	in_doc, dok := serve_build_doc(raw_data, from_spec, ro, bguard, w, id_raw, balloc, alloc)
+	if !dok {
+		delete(raw_data, balloc)
+		return {}, false
+	}
+
+	if can_cache {
+		needs_raw_extra := .Owns_Src not_in in_doc.flags && (in_doc.ext == nil || in_doc.ext.sheet.archive_mode != .Heap)
+		raw_extra := raw_data if needs_raw_extra else nil
+		if serve_doc_estimate_bytes(&in_doc, raw_extra) <= srv.doc_cache.max_bytes {
+			if ne, ok_mk := serve_doc_make_entry(&in_doc, raw_data, key_kind, canon_path, mtime_ns, file_size, fid.dev, fid.ino, fe.id, ro.dups, fmt_opts_key, srv.doc_cache.s3.alloc); ok_mk {
+				if live, ok_put := serve_doc_cache_put(&srv.doc_cache, ne); ok_put {
+					tape.destroy_document(&in_doc)
+					delete(raw_data, balloc)
+					return {entry = live}, true
+				} else {
+					serve_doc_entry_release(live)
+				}
+			}
+		}
+	}
+
+	return {doc = in_doc, raw_data = raw_data}, true
 }

@@ -2,6 +2,7 @@ package parquet_tests
 
 import "base:intrinsics"
 import "core:bytes"
+import "core:mem"
 import "core:strings"
 import "core:testing"
 import "stury:formats/cbor"
@@ -1039,4 +1040,112 @@ parquet_logical_types_and_extract_schema_roundtrip :: proc(t: ^testing.T) {
 	defer parquet.inspect_destroy(&ninfo)
 	testing.expect_value(t, ninfo.columns[1].logical_type, "TIMESTAMP(MICROS, UTC)")
 	testing.expect_value(t, ninfo.columns[2].logical_type, "DATE")
+}
+
+@(test)
+parquet_key_value_metadata_roundtrip :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	ta: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&ta, context.allocator)
+	defer {
+		testing.expect_value(t, len(ta.allocation_map), 0)
+		testing.expect_value(t, len(ta.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&ta)
+	}
+	a := mem.tracking_allocator(&ta)
+
+	// 1. Flat inferred write with KV metadata -> extract -> rewrite preserves all KV entries.
+	jdoc, jerr := json.build(transmute([]u8)string(`[{"id":1,"name":"ada"},{"id":2,"name":"grace"}]`), .Json, {}, a)
+	testing.expect_value(t, jerr, nil)
+	defer tape.destroy(&jdoc)
+
+	kvs := []parquet.Key_Value{
+		{key = "ARROW:schema", value = "dummy_arrow_b64=="},
+		{key = "geo", value = `{"version":"1.0.0"}`},
+		{key = "empty_val", value = ""},
+	}
+	pq_flat, _, werr := parquet.write(&jdoc, .Parquet, {}, {key_value_metadata = kvs}, a)
+	testing.expectf(t, werr == nil, "flat write with kv failed: %v", werr)
+	defer delete(pq_flat, a)
+
+	elems, ex_kvs, ex_err := parquet.extract_schema_and_metadata(pq_flat, a)
+	testing.expect_value(t, ex_err, nil)
+	defer parquet.destroy_schema_elements(elems, a)
+	defer parquet.destroy_key_value_metadata(ex_kvs, a)
+	testing.expect_value(t, len(ex_kvs), 3)
+	if len(ex_kvs) == 3 {
+		testing.expect_value(t, ex_kvs[0].key, "ARROW:schema")
+		testing.expect_value(t, ex_kvs[0].value, "dummy_arrow_b64==")
+		testing.expect_value(t, ex_kvs[1].key, "geo")
+		testing.expect_value(t, ex_kvs[1].value, `{"version":"1.0.0"}`)
+		testing.expect_value(t, ex_kvs[2].key, "empty_val")
+		testing.expect_value(t, ex_kvs[2].value, "")
+	}
+
+	pdoc, berr := parquet.build(pq_flat, .Parquet, {}, a)
+	testing.expect_value(t, berr, nil)
+	defer tape.destroy(&pdoc)
+
+	pq_rw, _, rw_err := parquet.write(&pdoc, .Parquet, {}, {schema = elems, key_value_metadata = ex_kvs}, a)
+	testing.expectf(t, rw_err == nil, "rewrite with kv failed: %v", rw_err)
+	defer delete(pq_rw, a)
+
+	info, ierr := parquet.inspect(pq_rw, {}, a)
+	testing.expect_value(t, ierr, nil)
+	defer parquet.inspect_destroy(&info)
+	testing.expect_value(t, len(info.key_value_metadata), 3)
+	if len(info.key_value_metadata) == 3 {
+		testing.expect_value(t, info.key_value_metadata[0].key, "ARROW:schema")
+		testing.expect_value(t, info.key_value_metadata[0].value, "dummy_arrow_b64==")
+		testing.expect_value(t, info.key_value_metadata[1].key, "geo")
+		testing.expect_value(t, info.key_value_metadata[1].value, `{"version":"1.0.0"}`)
+		testing.expect_value(t, info.key_value_metadata[2].key, "empty_val")
+		testing.expect_value(t, info.key_value_metadata[2].value, "")
+	}
+
+	// 2. Nested inferred write with KV metadata also preserves KV entries.
+	ndoc, nerr := json.build(transmute([]u8)string(`[{"id":1,"tags":["a","b"]},{"id":2,"tags":["c"]}]`), .Json, {}, a)
+	testing.expect_value(t, nerr, nil)
+	defer tape.destroy(&ndoc)
+
+	pq_nested, _, nw_err := parquet.write(&ndoc, .Parquet, {}, {key_value_metadata = kvs[:2]}, a)
+	testing.expectf(t, nw_err == nil, "nested write with kv failed: %v", nw_err)
+	defer delete(pq_nested, a)
+
+	n_elems, n_kvs, n_ex_err := parquet.extract_schema_and_metadata(pq_nested, a)
+	testing.expect_value(t, n_ex_err, nil)
+	defer parquet.destroy_schema_elements(n_elems, a)
+	defer parquet.destroy_key_value_metadata(n_kvs, a)
+	testing.expect_value(t, len(n_kvs), 2)
+
+	// 3. Empty/nil KV metadata stays absent after write and extract.
+	pq_empty, _, ew_err := parquet.write(&jdoc, .Parquet, {}, {key_value_metadata = []parquet.Key_Value{}}, a)
+	testing.expect_value(t, ew_err, nil)
+	defer delete(pq_empty, a)
+
+	e_elems, e_kvs, e_ex_err := parquet.extract_schema_and_metadata(pq_empty, a)
+	testing.expect_value(t, e_ex_err, nil)
+	defer parquet.destroy_schema_elements(e_elems, a)
+	defer parquet.destroy_key_value_metadata(e_kvs, a)
+	testing.expect_value(t, len(e_kvs), 0)
+
+	e_info, e_ierr := parquet.inspect(pq_empty, {}, a)
+	testing.expect_value(t, e_ierr, nil)
+	defer parquet.inspect_destroy(&e_info)
+	testing.expect_value(t, len(e_info.key_value_metadata), 0)
+
+	// 4. `stream_writer_begin_inferred` refuses non-empty `key_value_metadata` (`ok=false, err=nil`) for buffered fallback.
+	acc: parquet.Schema_Accum
+	parquet.schema_accum_init(&acc, a)
+	testing.expect_value(t, parquet.schema_accum_add(&acc, &jdoc, tape.ROOT), true)
+	sc := parquet.schema_accum_finish(&acc)
+	defer parquet.destroy_stream_schema(&sc)
+	sbuf: bytes.Buffer
+	bytes.buffer_init_allocator(&sbuf, 0, 64, a)
+	defer bytes.buffer_destroy(&sbuf)
+	sw: parquet.Stream_Writer
+	sok, serr := parquet.stream_writer_begin_inferred(&sw, bytes.buffer_to_stream(&sbuf), {}, {key_value_metadata = kvs[:1]}, &sc, a)
+	parquet.stream_writer_destroy(&sw)
+	testing.expect(t, !sok && serr == nil)
 }

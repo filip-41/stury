@@ -372,7 +372,7 @@ records_scan_parallel :: #force_no_inline proc(
 	}
 	run_worker :: proc(data: rawptr, w: ^build.Scan_Worker, wid: int) {
 		d := (^Scan_Data)(data)
-		block := &w.blocks[wid]
+		block := &w.blocks[wid].block
 		lr: Records = ---
 		inited := false
 		lent: []tape.Node

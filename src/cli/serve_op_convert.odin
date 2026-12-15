@@ -193,32 +193,28 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 	balloc := locked_allocator_of(&bguard, alloc, eff_budget.memory)
 	defer locked_allocator_destroy(&bguard)
 
-	raw_data, dec_code, dec_msg := resolve_input_data(srv, doc, has_data, data_node, has_file, file_path, has_from, from_spec, true, eff_budget, balloc, alloc)
-	if dec_code != "" {
-		defer delete(dec_msg, alloc)
-		serve_write_error(w, id_raw, dec_code, dec_msg, alloc = alloc)
-		return
-	}
-	defer delete(raw_data, balloc)
-
 	ro := tape.Options{budget = eff_budget, dups = dups, seed = tape.random_seed()}
 	if eff_budget.memory > 0 { ro.scratch = balloc }
 	if !serve_apply_sheet_opts(&sheet_opts, from_spec, nil, &ro, w, id_raw, alloc) { return }
-	in_doc, dok := serve_build_doc(raw_data, from_spec, ro, &bguard, w, id_raw, balloc, alloc)
-	if !dok { return }
-	defer tape.destroy_document(&in_doc)
 
-	init_cap := 0 if eff_budget.memory > 0 else max(len(raw_data), 64)
+	doc_h, dok := serve_acquire_doc(srv, doc, has_data, data_node, has_file, file_path, has_from, from_spec, true, ro, eff_budget, &bguard, w, id_raw, balloc, alloc)
+	if !dok { return }
+	defer serve_doc_handle_release(&doc_h, balloc)
+
+	in_doc := serve_doc_handle_doc(&doc_h)
+	raw_len := len(serve_doc_handle_raw(&doc_h))
+
+	init_cap := 0 if eff_budget.memory > 0 else max(raw_len, 64)
 	rendered := make([dynamic]u8, 0, init_cap, balloc)
 	defer delete(rendered)
 
-	out_cap := fmt_output_cap_bytes(eff_budget.memory, u64(len(raw_data)))
+	out_cap := fmt_output_cap_bytes(eff_budget.memory, u64(raw_len))
 	cap_w := Cap_Writer{dst = dyn_bytes_writer(&rendered), limit = out_cap, armed = true}
 	dst_w := cap_writer(&cap_w)
 
 	werr: engine.Write_Error
 	if to_render != .None {
-		werr = write_doc_render_to(dst_w, &in_doc, to_render, {sort_keys = sort_keys, compact = compact}, balloc)
+		werr = write_doc_render_to(dst_w, in_doc, to_render, {sort_keys = sort_keys, compact = compact}, balloc)
 	} else {
 		eff_indent := u8(0) if compact else u8(max(indent, 0))
 		eff_tab := tab && !compact
@@ -233,7 +229,7 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 			ascii     = ascii,
 			framing   = write_framing_of(to_framing),
 		}
-		_, werr = engine.write_to(dst_w, &in_doc, to_spec, wopts, balloc)
+		_, werr = engine.write_to(dst_w, in_doc, to_spec, wopts, balloc)
 	}
 	if werr != nil || cap_w.exceeded || sync.atomic_load(&bguard.exceeded) != 0 {
 		if cap_w.exceeded {
@@ -241,7 +237,7 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 		} else if sync.atomic_load(&bguard.exceeded) != 0 {
 			serve_write_error(w, id_raw, "BUDGET_EXCEEDED", "memory budget exceeded", alloc = alloc)
 		} else {
-			wm := write_error_string_ctx(werr, &in_doc, to_spec, alloc)
+			wm := write_error_string_ctx(werr, in_doc, to_spec, alloc)
 			defer delete(wm, alloc)
 			serve_write_error(w, id_raw, "RUNTIME_ERROR", wm, alloc = alloc)
 		}

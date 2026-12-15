@@ -101,11 +101,7 @@ inspect_destroy :: proc(info: ^Inspect_Info) {
 		delete(rg.columns, a)
 	}
 	delete(info.row_groups, a)
-	for kv in info.key_value_metadata {
-		delete(kv.key, a)
-		delete(kv.value, a)
-	}
-	delete(info.key_value_metadata, a)
+	destroy_key_value_metadata(info.key_value_metadata, a)
 	info^ = {}
 }
 

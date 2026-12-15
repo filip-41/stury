@@ -305,7 +305,7 @@ records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S
 						}
 						chunk := &w.chunks[k]
 						chunk_records_prepare(&lr, ctx, chunk, &inited, S, w.scratch)
-						bad_out := &w.bads[k]
+						bad_out := &w.bads[k].entries
 						astray := false
 						for len(bad_out) < w.max_bad && lr.at != .Done {
 							if records_run(&lr, S) || lr.at == .Done {
@@ -464,7 +464,7 @@ records_scan_as :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out:
 			}
 			run_worker :: proc(data: rawptr, w: ^build.Scan_Worker, wid: int) {
 				d := (^Scan_Data)(data)
-				block := &w.blocks[wid]
+				block := &w.blocks[wid].block
 				lr: Records = ---
 				inited := false
 				lent: []tape.Node

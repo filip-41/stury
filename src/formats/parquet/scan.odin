@@ -14,7 +14,7 @@ Demand_Plan :: struct {
 }
 
 @(private)
-Decoded_RG :: struct {
+Decoded_RG :: struct #align(tape.CACHE_LINE) {
 	rgi:      int,
 	start:    i64,
 	num_rows: int,

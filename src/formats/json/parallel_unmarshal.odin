@@ -91,7 +91,7 @@ split_json_list :: proc(src: []u8, open: int, $S: Spec, opts: Options, parts: []
 	}
 	defer delete(chunks, scratch)
 	// Chain lex state and relative bracket depth (0 = inside target array) in text order until the array closes.
-	Chunk_Seam :: struct {
+	Chunk_Seam :: struct #align(tape.CACHE_LINE) {
 		start_state: Lex,
 		start_depth: int,
 		find_close:  bool,

@@ -26,7 +26,7 @@ Dsv_Header_Info :: struct {
 }
 
 @(private)
-Dsv_Slot :: struct {
+Dsv_Slot :: struct #align(tape.CACHE_LINE) {
 	buf:         [dynamic]u8,
 	scratch:     [dynamic]u8,
 	cells:       []dsv.Cell,

@@ -606,23 +606,24 @@ parquet_preserved_encode :: proc(
 	enc: parquet.Encode_Options,
 	ok: bool,
 ) {
-	if _, pq_from := from.(parquet.Spec); !pq_from || opts.sort_keys {
+	if _, pq_from := from.(parquet.Spec); !pq_from {
 		return {}, {}, false
 	}
 	pq_to, ok = to.(parquet.Spec)
 	if !ok {
 		return {}, {}, false
 	}
-	elems, serr := parquet.extract_schema(src, allocator, read.budget)
+	elems, kvs, serr := parquet.extract_schema_and_metadata(src, allocator, read.budget)
 	if serr != nil {
-		return {}, {}, false
-	}
-	if !parquet_schema_writable(elems) {
-		parquet.destroy_schema_elements(elems, allocator)
 		return {}, {}, false
 	}
 	enc = parquet.DEFAULT_ENCODE_OPTIONS
 	enc.runner = read.runner
+	enc.key_value_metadata = kvs
+	if opts.sort_keys || !parquet_schema_writable(elems) {
+		parquet.destroy_schema_elements(elems, allocator)
+		return pq_to, enc, true
+	}
 	enc.schema = elems
 	return pq_to, enc, true
 }
@@ -635,7 +636,10 @@ format :: proc(src: []u8, from, to: Spec, read := tape.Options{}, opts := ops_wr
 	if rerr != nil { return nil, {}, rerr }
 	defer tape.destroy(&doc)
 	if pq_to, enc, ok := parquet_preserved_encode(src, from, to, read, opts, allocator); ok {
-		defer parquet.destroy_schema_elements(enc.schema, allocator)
+		defer {
+			parquet.destroy_schema_elements(enc.schema, allocator)
+			parquet.destroy_key_value_metadata(enc.key_value_metadata, allocator)
+		}
 		wtext, wdropped, werr := parquet.write(&doc, pq_to, opts, enc, allocator)
 		if werr != nil { return nil, {}, werr }
 		return wtext, wdropped, nil
@@ -653,7 +657,10 @@ format_to :: proc(sink: io.Writer, src: []u8, from, to: Spec, read := tape.Optio
 	if rerr != nil { return {}, rerr }
 	defer tape.destroy(&doc)
 	if pq_to, enc, ok := parquet_preserved_encode(src, from, to, read, opts, allocator); ok {
-		defer parquet.destroy_schema_elements(enc.schema, allocator)
+		defer {
+			parquet.destroy_schema_elements(enc.schema, allocator)
+			parquet.destroy_key_value_metadata(enc.key_value_metadata, allocator)
+		}
 		wdropped, werr := parquet.write_to(sink, &doc, pq_to, opts, enc, allocator)
 		if werr != nil { return {}, werr }
 		return wdropped, nil

@@ -2,6 +2,7 @@ package build
 
 import "base:intrinsics"
 import "base:runtime"
+import "core:mem"
 import "stury:lib/base/kernel"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
@@ -23,7 +24,9 @@ can_parallel_records :: #force_inline proc "contextless" (r: ^tape.Records, cap:
 }
 
 @(private = "file")
-CACHE_LINE :: 128 when ODIN_ARCH == .arm64 else 64
+CACHE_LINE :: tape.CACHE_LINE
+@(private = "file")
+CACHE_MASK :: CACHE_LINE - 1
 
 // A bad record captured by a parallel validate chunk, with exact cursor state right after it for partial-batch resume.
 Bad_Entry :: struct {
@@ -46,10 +49,15 @@ worker_cursor_next :: #force_inline proc "contextless" (c: ^Worker_Cursor, limit
 	return k, k < limit
 }
 
+// Cache-line-isolated per-chunk bad-record accumulator for parallel validate workers.
+Bad_Slot :: struct #align(CACHE_LINE) {
+	entries: [dynamic]Bad_Entry,
+}
+
 // Shared state handed to each parallel validate worker to claim and validate chunks in a loop.
 Validate_Worker :: struct {
 	chunks:  []tape.Record_Chunk,
-	bads:    [][dynamic]Bad_Entry,
+	bads:    []Bad_Slot,
 	max_bad: int,
 	alloc:   runtime.Allocator,
 	scratch: runtime.Allocator,
@@ -64,10 +72,10 @@ Find_Worker :: struct {
 	claim:   Worker_Cursor,
 }
 
-// Shared state handed to each parallel scan worker to claim and scan chunks into its own `Record_Block`.
+// Shared state handed to each parallel scan worker to claim and scan chunks into its own `Worker_Record_Block`.
 Scan_Worker :: struct {
 	chunks:      []tape.Record_Chunk,
-	blocks:      []tape.Record_Block,
+	blocks:      []tape.Worker_Record_Block,
 	batch_alloc: runtime.Allocator,
 	scratch:     runtime.Allocator,
 	claim:       Worker_Cursor,
@@ -88,10 +96,41 @@ Chunk_Job :: struct($Fn: typeid) {
 	fn:     Fn,
 }
 
+WORKER_ARENA_BLOCK_SIZE :: 256 * 1024
+WORKER_ARENA_OUT_BAND :: 64 * 1024
+WORKER_ARENA_MAX_RETAIN :: 4
+WORKER_BUF_RETAIN_CAP :: 4 << 20
+
+// Clears `buf` while releasing buffers that grew beyond `cap_bytes` back to their allocator.
+reset_buf_capped :: #force_inline proc(buf: ^[dynamic]$T, cap_bytes := WORKER_BUF_RETAIN_CAP) {
+	if cap(buf^) * size_of(T) > cap_bytes {
+		a := buf.allocator
+		delete(buf^)
+		buf^ = {}
+		buf.allocator = a
+	} else {
+		clear(buf)
+	}
+}
+
+worker_arena_init :: #force_inline proc(a: ^mem.Dynamic_Arena, backing: runtime.Allocator) {
+	mem.dynamic_arena_init(a, backing, backing, WORKER_ARENA_BLOCK_SIZE, WORKER_ARENA_OUT_BAND, 16)
+}
+
+// Resets `a` between tasks while retaining up to `WORKER_ARENA_MAX_RETAIN` warm blocks per worker.
+worker_arena_reset :: proc(a: ^mem.Dynamic_Arena) {
+	mem.dynamic_arena_reset(a)
+	for len(a.unused_blocks) > WORKER_ARENA_MAX_RETAIN {
+		blk := pop(&a.unused_blocks)
+		free(blk, a.block_allocator)
+	}
+}
+
 // Runs `worker(job, wid)` once per participating thread (up to `max_workers`, each receiving a unique `wid` in
 // `0 ..< max_workers`). Specializing on `$worker` gives `host.Pool` a distinct trampoline address per workload.
 fan_workers :: #force_inline proc(runner: ^tape.Runner, max_workers: int, job: ^$J, $worker: proc(j: ^J, wid: int)) {
-	if max_workers <= 1 || runner == nil || runner.threads <= 0 || runner.start == nil || runner.finish == nil {
+	threads := intrinsics.atomic_load_explicit(&runner.threads, .Relaxed) if runner != nil else 0
+	if max_workers <= 1 || threads <= 0 || runner.start == nil || runner.finish == nil {
 		worker(job, 0)
 		return
 	}
@@ -107,7 +146,7 @@ fan_workers :: #force_inline proc(runner: ^tape.Runner, max_workers: int, job: ^
 		}
 	}
 	w := Wrap{job = job, limit = max_workers}
-	runner.start(runner.data, min(runner.threads, max_workers - 1), run, &w)
+	runner.start(runner.data, min(threads, max_workers - 1), run, &w)
 	run(&w)
 	runner.finish(runner.data)
 }
@@ -155,14 +194,14 @@ records_validate_chunks :: proc(r: ^tape.Records, out: []tape.Record, chunks: []
 			}
 		}
 	}
-	bads: [tape.MAX_RECORD_CHUNKS][dynamic]Bad_Entry = ---
+	bads: [tape.MAX_RECORD_CHUNKS]Bad_Slot = ---
 	for k in 0 ..< nc {
 		bads[k] = {}
-		bads[k].allocator = bad_alloc
+		bads[k].entries.allocator = bad_alloc
 	}
 	defer {
 		for k in 0 ..< nc {
-			delete(bads[k])
+			delete(bads[k].entries)
 		}
 	}
 	vw := Validate_Worker{
@@ -188,7 +227,7 @@ records_validate_chunks :: proc(r: ^tape.Records, out: []tape.Record, chunks: []
 			r.at = .Open
 			return n, false
 		}
-		b := bads[k][:]
+		b := bads[k].entries[:]
 		take := min(len(b), len(out) - n)
 		base_index := r.index
 		for entry in b[:take] {
@@ -406,23 +445,23 @@ records_find_chunks :: proc(r: ^tape.Records, format: ^tape.Format, path: []tape
 }
 
 @(private = "file")
-SCAN_SLAB_OVERHEAD :: (SCAN_NODES * size_of(tape.Node) + 256) &~ 63
+SCAN_SLAB_OVERHEAD :: (SCAN_NODES * size_of(tape.Node) + 256 + CACHE_MASK) &~ CACHE_MASK
 
 // Ensures `b.chunk` holds a single caller-thread slab large enough to carve across `workers` parallel scan workers,
 // reusing `b.chunk` across batches whenever it already fits.
 @(private = "file", require_results)
 prepare_scan_slab :: proc(b: ^tape.Record_Block, demand: ^tape.Demand, workers, total: int, win_bytes: u64, backing: runtime.Allocator, whole_fast := false) -> []u8 {
 	n_paths := max(len(demand.paths), 1)
-	if workers <= 0 || total <= 0 || n_paths > (max(int) - 112) / 56 || workers > (max(int) - 64) / SCAN_SLAB_OVERHEAD {
+	if workers <= 0 || total <= 0 || n_paths > (max(int) - 112) / 56 || workers > (max(int) - CACHE_LINE) / SCAN_SLAB_OVERHEAD {
 		return b.chunk
 	}
 	per_rec := 112 + 56 * n_paths
 	over := workers * SCAN_SLAB_OVERHEAD
-	if total > (max(int) - over - 64) / per_rec {
+	if total > (max(int) - over - CACHE_LINE) / per_rec {
 		return b.chunk
 	}
 	body := total * per_rec
-	max_body := u64(max(int) - over - 64)
+	max_body := u64(max(int) - over - CACHE_LINE)
 	if whole_fast {
 		// Whole-root binary nodes with dynamic work stealing need headroom per worker so no worker overflows into `Locked_Allocator`.
 		whole_u := win_bytes * 2 + u64(total) * 64
@@ -432,12 +471,12 @@ prepare_scan_slab :: proc(b: ^tape.Record_Block, demand: ^tape.Demand, workers, 
 		body = max(body, int(min(whole_u, max_body)))
 	}
 	est := body + over
-	prev := b.want + b.want / 8 if b.want <= max(int) - b.want / 8 - 64 else max(int) - 64
-	want := (max(est, prev) + 63) &~ 63
-	if len(b.chunk) >= want {
+	prev := b.want + b.want / 8 if b.want <= max(int) - b.want / 8 - CACHE_LINE else max(int) - CACHE_LINE
+	want := (max(est, prev) + CACHE_MASK) &~ CACHE_MASK
+	if len(b.chunk) >= want && (uintptr(raw_data(b.chunk)) & uintptr(CACHE_MASK)) == 0 {
 		return b.chunk
 	}
-	data, err := runtime.mem_alloc_non_zeroed(want, 64, backing)
+	data, err := runtime.mem_alloc_non_zeroed(want, CACHE_LINE, backing)
 	if err != nil || len(data) < want {
 		if data != nil {
 			runtime.mem_free_with_size(raw_data(data), len(data), backing)
@@ -451,17 +490,25 @@ prepare_scan_slab :: proc(b: ^tape.Record_Block, demand: ^tape.Demand, workers, 
 	return b.chunk
 }
 
-// Carves 64-byte-aligned disjoint slices of `slab` evenly across per-worker `blocks`.
+// Carves cache-line-aligned disjoint slices of `slab` evenly across per-worker `blocks`.
 @(private = "file")
-carve_scan_slab :: proc "contextless" (slab: []u8, blocks: []tape.Record_Block) {
+carve_scan_slab :: proc "contextless" (slab: []u8, blocks: []tape.Worker_Record_Block) {
 	w := len(blocks)
-	slab_len := len(slab) &~ 63
-	if w <= 0 || slab_len < w * SCAN_SLAB_OVERHEAD {
+	if w <= 0 || len(slab) == 0 {
+		return
+	}
+	base := uintptr(raw_data(slab))
+	start := int(((base + uintptr(CACHE_MASK)) &~ uintptr(CACHE_MASK)) - base)
+	if start >= len(slab) {
+		return
+	}
+	slab_len := (len(slab) - start) &~ CACHE_MASK
+	if slab_len < w * SCAN_SLAB_OVERHEAD {
 		return
 	}
 	extra := slab_len - w * SCAN_SLAB_OVERHEAD
-	each := (extra / w) &~ 63
-	cursor := 0
+	each := (extra / w) &~ CACHE_MASK
+	cursor := start
 	for &b, i in blocks {
 		share := SCAN_SLAB_OVERHEAD + (extra if i == w - 1 else each)
 		b.chunk = slab[cursor : cursor + share]
@@ -494,9 +541,9 @@ records_scan_chunks :: proc(r: ^tape.Records, format: ^tape.Format, demand: ^tap
 	locked_scratch: hook.Locked_Allocator
 	workers := min(r.opts.runner.threads, active - 1) + 1
 	slab := prepare_scan_slab(&r.block, demand, workers, total, chunks[active - 1].hi - chunks[0].lo, block_backing, whole_fast)
-	blocks: [tape.MAX_RECORD_CHUNKS]tape.Record_Block = ---
+	blocks: [tape.MAX_RECORD_CHUNKS]tape.Worker_Record_Block = ---
 	for w in 0 ..< workers {
-		blocks[w] = {bump = {last = -1}, backing = backing}
+		blocks[w] = {block = {bump = {last = -1}, backing = backing}}
 		blocks[w].outgrown.allocator = backing
 	}
 	carve_scan_slab(slab, blocks[:workers])
@@ -515,7 +562,7 @@ records_scan_chunks :: proc(r: ^tape.Records, format: ^tape.Format, demand: ^tap
 	fan_workers(r.opts.runner, workers, &rj, proc(j: ^Job, wid: int) {
 		j.fn(j.data, j.sw, wid)
 	})
-	discard_workers :: proc(blocks: []tape.Record_Block, docs: []tape.Document, count: int, backing: runtime.Allocator) {
+	discard_workers :: proc(blocks: []tape.Worker_Record_Block, docs: []tape.Document, count: int, backing: runtime.Allocator) {
 		for &b in blocks {
 			if b.chunk != nil && !b.borrowed {
 				runtime.mem_free_with_size(raw_data(b.chunk), len(b.chunk), backing)

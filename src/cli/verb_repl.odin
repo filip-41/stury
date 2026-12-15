@@ -1548,7 +1548,7 @@ run_repl :: proc(
 			case ":cache":
 				if stderr_w.procedure != nil {
 					sync.mutex_lock(&srv.cache.lock)
-					hits, misses, entries := srv.cache.hits, srv.cache.misses, srv.cache.count
+					hits, misses, entries := srv.cache.hits, srv.cache.misses, srv.cache.s3.count
 					sync.mutex_unlock(&srv.cache.lock)
 					fmt.wprintf(stderr_w, "cache: hits=%d misses=%d entries=%d\n", hits, misses, entries)
 					repl_flush_writer(stderr_w)

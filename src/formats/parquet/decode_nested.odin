@@ -1,7 +1,6 @@
 package parquet
 
 import "base:runtime"
-import "stury:lib/base/zstd"
 import "stury:lib/core/tape"
 
 // Dremel nested RowGroup leaf decoding, iterative row assembly, and nested duplicate-key validation.
@@ -57,6 +56,7 @@ decode_nested_row_group_leaves :: proc(
 	stats: ^Scan_Stats,
 	allocator: runtime.Allocator,
 	saw_date: ^bool = nil,
+	scratch: ^Parquet_Page_Scratch = nil,
 ) -> (out: []Leaf_Stream, err: tape.Error) {
 	n_leaves := len(tree.leaves)
 	if len(rg.columns) != n_leaves {
@@ -66,16 +66,15 @@ decode_nested_row_group_leaves :: proc(
 	if aerr != nil { return nil, aerr }
 	defer if err != nil { destroy_leaf_streams(out_streams, allocator) }
 
-	decomp_buf := make([dynamic]u8, allocator)
-	defer delete(decomp_buf)
-	def_buf := make([dynamic]u32, allocator)
-	defer delete(def_buf)
-	rep_buf := make([dynamic]u32, allocator)
-	defer delete(rep_buf)
-	idx_buf := make([dynamic]u32, allocator)
-	defer delete(idx_buf)
-	zdec: zstd.Decoder
-	defer zstd.decoder_destroy(&zdec)
+	local_scratch: Parquet_Page_Scratch
+	sc := scratch
+	if sc == nil {
+		init_parquet_page_scratch(&local_scratch, allocator)
+		sc = &local_scratch
+	}
+	defer if scratch == nil {
+		destroy_parquet_page_scratch(&local_scratch)
+	}
 
 	mem_limit := effective_decomp_limit(budget)
 	stream_mem := u64(len(slab^))
@@ -140,13 +139,13 @@ decode_nested_row_group_leaves :: proc(
 			tolerated,
 			budget,
 			steps,
-			&decomp_buf,
-			&def_buf,
-			&rep_buf,
-			&idx_buf,
+			&sc.decomp_buf,
+			&sc.def_buf,
+			&sc.rep_buf,
+			&sc.idx_buf,
 			stats,
 			allocator,
-			&zdec,
+			&sc.zdec,
 			saw_date,
 		) or_return
 	}

@@ -6,7 +6,7 @@ import "stury:lib/core/tape"
 import "stury:lib/ops/build"
 
 // Multi-threaded nested-schema RowGroup workers for `validate`, `build_nested`, and `scan_nested`
-// using `opts.runner` (`tape.fan_each`) and `hook.Locked_Allocator`.
+// using `opts.runner` (`build.fan_workers`), per-worker `Dynamic_Arena`, and `hook.Locked_Allocator`.
 
 @(private, require_results)
 validate_nested_parallel :: proc(
@@ -40,7 +40,6 @@ validate_nested_parallel :: proc(
 		max_depth:      u64,
 		lax_utf8:       bool,
 		check_map_dups: bool,
-		allocator:      runtime.Allocator,
 	}
 	locked: hook.Locked_Allocator
 	hook.locked_allocator_init(&locked, allocator)
@@ -58,37 +57,32 @@ validate_nested_parallel :: proc(
 		max_depth      = max_depth,
 		lax_utf8       = lax_utf8,
 		check_map_dups = opts.dups == .Refuse && tree_has_str_map(tree),
-		allocator      = w_alloc,
 	}
 
-	worker :: proc(raw_ctx: rawptr, idx: int) {
-		c := (^Val_Nested_Ctx)(raw_ctx)
+	run_rg :: proc(c: ^Val_Nested_Ctx, idx: int, ps: ^Parquet_Page_Scratch, rg_alloc: runtime.Allocator) {
 		rg := &c.meta.row_groups[idx]
-
-		slab := make([dynamic]u8, c.allocator)
-		defer delete(slab)
 		if len(c.base_slab) > 0 {
-			if _, aerr := append(&slab, ..c.base_slab); aerr != nil {
+			if _, aerr := append(&ps.slab, ..c.base_slab); aerr != nil {
 				c.errs[idx] = aerr
 				return
 			}
 		}
-		nodes_tmp := make([dynamic]tape.Node, c.allocator)
-		defer delete(nodes_tmp)
-		counts_tmp := make([dynamic]tape.Child_Count, c.allocator)
-		defer delete(counts_tmp)
-		dup_spill := make([dynamic]Row_Dup_Slot, c.allocator)
-		defer delete(dup_spill)
-
 		tol := false
 		saw_date := false
 		steps := u64(0)
-		streams, serr := decode_nested_row_group_leaves(c.src, c.tree, rg, nil, &slab, c.lax_utf8, &tol, c.budget, &steps, nil, c.allocator, &saw_date)
+		streams, serr := decode_nested_row_group_leaves(c.src, c.tree, rg, nil, &ps.slab, c.lax_utf8, &tol, c.budget, &steps, nil, rg_alloc, &saw_date, ps)
 		if serr != nil {
 			c.errs[idx] = serr
 			return
 		}
-		defer destroy_leaf_streams(streams, c.allocator)
+		defer destroy_leaf_streams(streams, rg_alloc)
+
+		nodes_tmp := make([dynamic]tape.Node, rg_alloc)
+		defer delete(nodes_tmp)
+		counts_tmp := make([dynamic]tape.Child_Count, rg_alloc)
+		defer delete(counts_tmp)
+		dup_spill := make([dynamic]Row_Dup_Slot, rg_alloc)
+		defer delete(dup_spill)
 
 		for _ in 0 ..< int(rg.num_rows) {
 			clear(&nodes_tmp)
@@ -98,7 +92,7 @@ validate_nested_parallel :: proc(
 				return
 			}
 			if c.check_map_dups {
-				if derr := validate_row_no_dup_keys(slab[:], nodes_tmp[:], &steps, c.budget, &dup_spill); derr != nil {
+				if derr := validate_row_no_dup_keys(ps.slab[:], nodes_tmp[:], &steps, c.budget, &dup_spill); derr != nil {
 					c.errs[idx] = derr
 					return
 				}
@@ -106,11 +100,10 @@ validate_nested_parallel :: proc(
 		}
 		if verr := verify_streams_consumed(streams); verr != nil {
 			c.errs[idx] = verr
-			return
 		}
 	}
 
-	tape.fan_each(opts.runner, nrg, worker, &vctx)
+	fan_rg_workers(opts.runner, nrg, opts.budget, allocator, w_alloc, &vctx, run_rg)
 
 	for e in errs {
 		if e != nil {
@@ -121,7 +114,7 @@ validate_nested_parallel :: proc(
 }
 
 @(private = "file")
-Nested_RG_Result :: struct {
+Nested_RG_Result :: struct #align(tape.CACHE_LINE) {
 	slab:          []u8,
 	nodes:         [dynamic]tape.Node,
 	counts:        [dynamic]tape.Child_Count,
@@ -317,15 +310,11 @@ build_nested_parallel :: proc(
 		allocator  = w_alloc,
 	}
 
-	worker :: proc(raw_ctx: rawptr, idx: int) {
-		c := (^Par_Nested_Ctx)(raw_ctx)
+	run_rg :: proc(c: ^Par_Nested_Ctx, idx: int, ps: ^Parquet_Page_Scratch, rg_alloc: runtime.Allocator) {
 		res := &c.results[idx]
 		rg := &c.meta.row_groups[idx]
-
-		slab := make([dynamic]u8, c.allocator)
-		defer delete(slab)
 		if len(c.base_slab) > 0 {
-			if _, aerr := append(&slab, ..c.base_slab); aerr != nil {
+			if _, aerr := append(&ps.slab, ..c.base_slab); aerr != nil {
 				res.err = aerr
 				return
 			}
@@ -334,12 +323,12 @@ build_nested_parallel :: proc(
 		tol := false
 		saw_date := false
 		steps := u64(0)
-		streams, serr := decode_nested_row_group_leaves(c.src, c.tree, rg, nil, &slab, c.lax_utf8, &tol, c.budget, &steps, nil, c.allocator, &saw_date)
+		streams, serr := decode_nested_row_group_leaves(c.src, c.tree, rg, nil, &ps.slab, c.lax_utf8, &tol, c.budget, &steps, nil, rg_alloc, &saw_date, ps)
 		if serr != nil {
 			res.err = serr
 			return
 		}
-		defer destroy_leaf_streams(streams, c.allocator)
+		defer destroy_leaf_streams(streams, rg_alloc)
 
 		nodes_dyn := make([dynamic]tape.Node, c.allocator)
 		counts_dyn := make([dynamic]tape.Child_Count, c.allocator)
@@ -358,14 +347,14 @@ build_nested_parallel :: proc(
 			res.err = verr
 			return
 		}
-		rg_slab_len := len(slab) - len(c.base_slab)
+		rg_slab_len := len(ps.slab) - len(c.base_slab)
 		if rg_slab_len > 0 {
 			exact, eerr := tape.alloc_exact(rg_slab_len, 8, c.allocator)
 			if eerr != nil {
 				res.err = eerr
 				return
 			}
-			copy(exact, slab[len(c.base_slab):])
+			copy(exact, ps.slab[len(c.base_slab):])
 			res.slab = exact[:rg_slab_len]
 		}
 		res.nodes = nodes_dyn
@@ -375,7 +364,7 @@ build_nested_parallel :: proc(
 		ok = true
 	}
 
-	tape.fan_each(opts.runner, nrg, worker, &pctx)
+	fan_rg_workers(opts.runner, nrg, opts.budget, allocator, w_alloc, &pctx, run_rg)
 
 	return merge_nested_rg_results(results, base_slab[:], f, opts, max_nodes, schema_tolerated, tree_has_dates(tree), false, nrows, allocator)
 }
@@ -458,16 +447,13 @@ scan_nested_parallel :: proc(
 		allocator       = w_alloc,
 	}
 
-	worker :: proc(raw_ctx: rawptr, slot: int) {
-		c := (^Scan_Nested_Ctx)(raw_ctx)
+	run_rg :: proc(c: ^Scan_Nested_Ctx, slot: int, ps: ^Parquet_Page_Scratch, rg_alloc: runtime.Allocator) {
 		res := &c.results[slot]
 		rg := &c.meta.row_groups[c.sel_rgs[slot]]
 		res.stats.rows_scanned = rg.num_rows
 
-		slab := make([dynamic]u8, c.allocator)
-		defer delete(slab)
 		if len(c.base_slab) > 0 {
-			if _, aerr := append(&slab, ..c.base_slab); aerr != nil {
+			if _, aerr := append(&ps.slab, ..c.base_slab); aerr != nil {
 				res.err = aerr
 				return
 			}
@@ -476,12 +462,12 @@ scan_nested_parallel :: proc(
 		tol := false
 		saw_date := false
 		steps := u64(0)
-		streams, serr := decode_nested_row_group_leaves(c.src, c.tree, rg, c.decode_leaves, &slab, c.lax_utf8, &tol, c.budget, &steps, &res.stats, c.allocator, &saw_date)
+		streams, serr := decode_nested_row_group_leaves(c.src, c.tree, rg, c.decode_leaves, &ps.slab, c.lax_utf8, &tol, c.budget, &steps, &res.stats, rg_alloc, &saw_date, ps)
 		if serr != nil {
 			res.err = serr
 			return
 		}
-		defer destroy_leaf_streams(streams, c.allocator)
+		defer destroy_leaf_streams(streams, rg_alloc)
 
 		nodes_dyn := make([dynamic]tape.Node, c.allocator)
 		counts_dyn := make([dynamic]tape.Child_Count, c.allocator)
@@ -490,9 +476,9 @@ scan_nested_parallel :: proc(
 			delete(nodes_dyn)
 			delete(counts_dyn)
 		}
-		row_nodes := make([dynamic]tape.Node, c.allocator)
+		row_nodes := make([dynamic]tape.Node, rg_alloc)
 		defer delete(row_nodes)
-		row_counts := make([dynamic]tape.Child_Count, c.allocator)
+		row_counts := make([dynamic]tape.Child_Count, rg_alloc)
 		defer delete(row_counts)
 
 		rows_ret := 0
@@ -504,7 +490,7 @@ scan_nested_parallel :: proc(
 					res.err = eerr
 					return
 				}
-				if !nested_row_matches_filter(slab[:], row_nodes[:], c.filter, c.dups) {
+				if !nested_row_matches_filter(ps.slab[:], row_nodes[:], c.filter, c.dups) {
 					continue
 				}
 				base := u32(len(nodes_dyn))
@@ -534,14 +520,14 @@ scan_nested_parallel :: proc(
 			res.err = verr
 			return
 		}
-		rg_slab_len := len(slab) - len(c.base_slab)
+		rg_slab_len := len(ps.slab) - len(c.base_slab)
 		if rg_slab_len > 0 {
 			exact, eerr := tape.alloc_exact(rg_slab_len, 8, c.allocator)
 			if eerr != nil {
 				res.err = eerr
 				return
 			}
-			copy(exact, slab[len(c.base_slab):])
+			copy(exact, ps.slab[len(c.base_slab):])
 			res.slab = exact[:rg_slab_len]
 		}
 		res.nodes = nodes_dyn
@@ -552,7 +538,7 @@ scan_nested_parallel :: proc(
 		ok = true
 	}
 
-	tape.fan_each(opts.runner, nrg, worker, &sctx)
+	fan_rg_workers(opts.runner, nrg, opts.budget, allocator, w_alloc, &sctx, run_rg)
 
 	rows_returned := 0
 	for &rr in results {

@@ -277,6 +277,14 @@ destroy_row_group :: proc(rg: ^Row_Group, a: runtime.Allocator) {
 	rg^ = {}
 }
 
+destroy_key_value_metadata :: proc(kvs: []Key_Value, allocator := context.allocator) {
+	for kv in kvs {
+		delete(kv.key, allocator)
+		delete(kv.value, allocator)
+	}
+	delete(kvs, allocator)
+}
+
 @(private)
 destroy_file_meta :: proc(m: ^File_Meta_Data) {
 	if m == nil {
@@ -291,11 +299,7 @@ destroy_file_meta :: proc(m: ^File_Meta_Data) {
 		destroy_row_group(&rg, a)
 	}
 	delete(m.row_groups, a)
-	for kv in m.key_value_metadata {
-		delete(kv.key, a)
-		delete(kv.value, a)
-	}
-	delete(m.key_value_metadata, a)
+	destroy_key_value_metadata(m.key_value_metadata, a)
 	delete(m.created_by, a)
 	m^ = {}
 }

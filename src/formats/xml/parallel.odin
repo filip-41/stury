@@ -42,7 +42,7 @@ Part_Open :: struct {
 
 // What the scan of a part found, and where its seam's open elements lie in the plan's `opens`.
 @(private = "file")
-Part_Scan :: struct {
+Part_Scan :: struct #align(tape.CACHE_LINE) {
 	pops:     int, // the end tags that close elements open at its seam
 	locals:   int, // the start tags still open at its end, in its block of the plan's `locals`
 	deepest:  int, // the most elements it opens at once

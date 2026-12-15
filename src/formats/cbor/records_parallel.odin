@@ -288,7 +288,7 @@ records_scan_parallel :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand
 	}
 	run_worker :: proc(data: rawptr, sw: ^build.Scan_Worker, wid: int) {
 		d := (^Scan_Data)(data)
-		block := &sw.blocks[wid]
+		block := &sw.blocks[wid].block
 		if d.whole_fast {
 			when !LAX {
 				opts := d.ctx.opts

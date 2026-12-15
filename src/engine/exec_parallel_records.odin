@@ -1,9 +1,11 @@
 package engine
 
 import "base:runtime"
+import "core:mem"
 import "stury:formats/json"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
+import ops_build "stury:lib/ops/build"
 import "stury:lib/query"
 
 // Coarse chunk-level parallel record execution for strict JSON `.Lines` / `.Seq` streams,
@@ -588,6 +590,11 @@ exec_json_coarse_wave :: proc(
 	job.locked_scratch = locked_scratch_init(&job.alloc_wrap, &job.scratch_wrap, ro.scratch)
 	lalloc := hook.locked_allocator(&job.alloc_wrap)
 
+	pipe_process :: proc(ctx: rawptr, slot_idx, chunk_idx: int, chunk: tape.Record_Chunk, chunk_alloc: runtime.Allocator) -> bool {
+		j := (^Coarse_Rec_Job)(ctx)
+		return process_coarse_chunk(j, &j.slots[slot_idx], chunk, chunk_idx, chunk_alloc)
+	}
+
 	if !opts.need_record_index {
 		pipe: Pipeline
 		if !pipeline_open(&pipe, src, delim, ro.runner, opts.release_input, opts.release_input_ctx, release_minus) {
@@ -610,10 +617,6 @@ exec_json_coarse_wave :: proc(
 		}
 		job.slots = slots
 
-		pipe_process :: proc(ctx: rawptr, slot_idx, chunk_idx: int, chunk: tape.Record_Chunk, chunk_alloc: runtime.Allocator) -> bool {
-			j := (^Coarse_Rec_Job)(ctx)
-			return process_coarse_chunk(j, &j.slots[slot_idx], chunk, chunk_idx, chunk_alloc)
-		}
 		pipe_drain :: proc(ctx: rawptr, slot_idx, _: int, chunk: tape.Record_Chunk) -> (cont: bool, allow_release: bool) {
 			j := (^Coarse_Rec_Job)(ctx)
 			return drain_coarse_slot(j, &j.slots[slot_idx], chunk), true
@@ -628,7 +631,7 @@ exec_json_coarse_wave :: proc(
 	}
 
 	// `need_record_index` requires per-chunk starting record indices before workers evaluate records.
-	job.use_arena = false
+	job.use_arena = use_arena && cw != nil
 	wave, pok := delim_wave_open(src, delim, COARSE_WAVE_BYTES, ro.runner)
 	if !pok {
 		return {}, false
@@ -653,7 +656,18 @@ exec_json_coarse_wave :: proc(
 
 	run_wave_chunk :: proc(arg: rawptr, k: int) {
 		j := (^Coarse_Rec_Job)(arg)
-		_ = process_coarse_chunk(j, &j.slots[k], j.chunks[k], j.wave_base + k, hook.locked_allocator(&j.alloc_wrap))
+		lalloc := hook.locked_allocator(&j.alloc_wrap)
+		if j.use_arena {
+			arena: mem.Dynamic_Arena
+			ops_build.worker_arena_init(&arena, lalloc)
+			defer mem.dynamic_arena_destroy(&arena)
+			call :: #force_inline proc(fn: proc(rawptr, int, int, tape.Record_Chunk, runtime.Allocator) -> bool, ctx: rawptr, slot_idx, chunk_idx: int, chunk: tape.Record_Chunk, alloc: runtime.Allocator) {
+				_ = fn(ctx, slot_idx, chunk_idx, chunk, alloc)
+			}
+			call(pipe_process, j, k, j.wave_base + k, j.chunks[k], mem.dynamic_arena_allocator(&arena))
+			return
+		}
+		_ = process_coarse_chunk(j, &j.slots[k], j.chunks[k], j.wave_base + k, lalloc)
 	}
 
 	base_indices: [tape.MAX_RECORD_CHUNKS]u64

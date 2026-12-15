@@ -5,6 +5,7 @@ import "stury:formats/json"
 import "stury:lib/base/spell"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
+import ops_build "stury:lib/ops/build"
 import "stury:lib/ops/write"
 import "stury:lib/query"
 
@@ -29,7 +30,7 @@ Direct_Event :: struct {
 }
 
 @(private = "file")
-Direct_Chunk_Slot :: struct {
+Direct_Chunk_Slot :: struct #align(tape.CACHE_LINE) {
 	buf:          [dynamic]u8,
 	events:       [dynamic]Direct_Event,
 	scratch:      [dynamic]u8,
@@ -44,9 +45,9 @@ Direct_Chunk_Slot :: struct {
 
 @(private = "file")
 reset_direct_slot :: proc(s: ^Direct_Chunk_Slot) {
-	reset_buf_capped(&s.buf)
+	ops_build.reset_buf_capped(&s.buf)
 	clear(&s.events)
-	reset_buf_capped(&s.scratch)
+	ops_build.reset_buf_capped(&s.scratch)
 	s.records = 0
 	s.emitted_rows = 0
 	s.has_last = false

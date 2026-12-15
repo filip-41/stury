@@ -40,7 +40,7 @@ Aux_Binding :: struct {
 	group_dups:     bool,
 	doc:            tape.Document,
 	docs:           []tape.Document,
-	blocks:         []tape.Record_Block, // backing bump slabs for `docs` when `docs_in_blocks` is true
+	blocks:         []tape.Worker_Record_Block, // backing bump slabs for `docs` when `docs_in_blocks` is true
 	docs_in_blocks: bool,
 	members:        []Aux_Member,
 	partial:        bool,

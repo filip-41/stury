@@ -15,7 +15,7 @@ import "stury:lib/core/tape"
 // nodes. The builder writes into it the subtree size and child count of each container that closes in the segment. A
 // further node represents the value completed before the seam, which an inline comment at the segment's start belongs
 // to.
-Segment :: struct {
+Segment :: struct #align(tape.CACHE_LINE) {
 	b:          Builder,
 	regs:       hook.Regs, // the builder's registers at the end of its walk
 	depth:      int, // number of containers open at its seam

@@ -1270,7 +1270,7 @@ write_nested_doc_to_out :: proc(
 
 	if enc.runner != nil && enc.runner.threads > 0 && n_rgs >= 2 {
 		write_nested_row_groups_parallel(out, &file_pos, &row_groups, doc, rows, rg_size, n_rgs, tree, field_maps, leaf_paths, enc, a) or_return
-		write_parquet_footer(out, &tw, schema, i64(len(rows)), row_groups[:]) or_return
+		write_parquet_footer(out, &tw, schema, i64(len(rows)), row_groups[:], enc.key_value_metadata) or_return
 		return doc.present, nil
 	}
 
@@ -1325,7 +1325,7 @@ write_nested_doc_to_out :: proc(
 		start = end
 	}
 
-	write_parquet_footer(out, &tw, schema, i64(len(rows)), row_groups[:]) or_return
+	write_parquet_footer(out, &tw, schema, i64(len(rows)), row_groups[:], enc.key_value_metadata) or_return
 	return doc.present, nil
 }
 

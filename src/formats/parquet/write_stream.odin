@@ -105,7 +105,7 @@ stream_writer_begin_inferred :: proc(
 	case:
 		return false, tape.Bad_Option{"codec"}
 	}
-	if sc == nil || enc.row_group_rows < 0 || len(enc.schema) > 0 || len(sc.cols) == 0 {
+	if sc == nil || enc.row_group_rows < 0 || len(enc.schema) > 0 || len(enc.key_value_metadata) > 0 || len(sc.cols) == 0 {
 		return false, nil
 	}
 	sw^ = {}

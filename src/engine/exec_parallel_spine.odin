@@ -340,7 +340,7 @@ eval_spine_count_batch :: proc(
 		return total, res
 	}
 
-	Count_Slot :: struct {
+	Count_Slot :: struct #align(tape.CACHE_LINE) {
 		count: u64,
 		err:   Exec_Error,
 	}

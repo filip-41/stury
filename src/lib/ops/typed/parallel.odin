@@ -80,16 +80,16 @@ probe_hit :: #force_inline proc "contextless" (h: ^Probe_Reader($H), t: tape.Tok
 	return true
 }
 
-// Per-worker output for one chunk of elements (kept compact to minimize calling-thread stack under `READ_STACK`).
+// Per-worker output for one chunk of elements, padded to a cache line to avoid false sharing.
 @(private = "file")
-Worker_Out :: struct {
+Worker_Out :: struct #align(tape.CACHE_LINE) {
 	list:   runtime.Raw_Dynamic_Array,
 	offset: int,
 	failed: bool,
 }
 
 when size_of(uintptr) == 8 {
-	#assert(size_of(Worker_Out) == 56)
+	#assert(size_of(Worker_Out) == tape.CACHE_LINE)
 }
 
 // Outcome of walking one worker's part of a parallel list.

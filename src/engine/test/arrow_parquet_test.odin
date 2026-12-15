@@ -1,6 +1,8 @@
 package engine_tests
 
+import "core:bytes"
 import "core:fmt"
+import "core:mem"
 import "core:strings"
 import "core:testing"
 import "stury:formats/arrow"
@@ -266,4 +268,74 @@ columnar_pred_pushdown_serial_why_guard :: proc(t: ^testing.T) {
 		testing.expect_value(t, res_s.err, engine.Exec_Error.None)
 		testing.expect_value(t, cnt_s.seen, 0)
 	}
+}
+
+@(test)
+parquet_format_rewrite_preserves_kv_metadata :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	ta: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&ta, context.allocator)
+	defer {
+		testing.expect_value(t, len(ta.allocation_map), 0)
+		testing.expect_value(t, len(ta.bad_free_array), 0)
+		mem.tracking_allocator_destroy(&ta)
+	}
+	a := mem.tracking_allocator(&ta)
+
+	jdoc, jerr := json.build(transmute([]u8)string(`[{"b":2,"a":1},{"b":4,"a":3}]`), .Json, {}, a)
+	testing.expect_value(t, jerr, nil)
+	defer tape.destroy(&jdoc)
+
+	kvs := []parquet.Key_Value{
+		{key = "ARROW:schema", value = "arrow_schema_bytes"},
+		{key = "geo", value = `{"primary_column":"geom"}`},
+	}
+	pq_in, _, werr := parquet.write(&jdoc, .Parquet, {}, {key_value_metadata = kvs}, a)
+	testing.expect_value(t, werr, nil)
+	defer delete(pq_in, a)
+
+	// 1. `engine.format` parquet -> parquet preserves KV metadata.
+	pq_out, _, ferr := engine.format(pq_in, parquet.Spec.Parquet, parquet.Spec.Parquet, {}, {}, a)
+	testing.expect_value(t, ferr, nil)
+	defer delete(pq_out, a)
+
+	info1, ierr1 := parquet.inspect(pq_out, {}, a)
+	testing.expect_value(t, ierr1, nil)
+	defer parquet.inspect_destroy(&info1)
+	testing.expect_value(t, len(info1.key_value_metadata), 2)
+	if len(info1.key_value_metadata) == 2 {
+		testing.expect_value(t, info1.key_value_metadata[0].key, "ARROW:schema")
+		testing.expect_value(t, info1.key_value_metadata[0].value, "arrow_schema_bytes")
+		testing.expect_value(t, info1.key_value_metadata[1].key, "geo")
+		testing.expect_value(t, info1.key_value_metadata[1].value, `{"primary_column":"geom"}`)
+	}
+
+	// 2. `engine.format_to` with `sort_keys = true` also preserves KV metadata while sorting columns.
+	buf: bytes.Buffer
+	bytes.buffer_init_allocator(&buf, 0, 64, a)
+	defer bytes.buffer_destroy(&buf)
+	_, fterr := engine.format_to(bytes.buffer_to_stream(&buf), pq_in, parquet.Spec.Parquet, parquet.Spec.Parquet, {}, {sort_keys = true}, a)
+	testing.expect_value(t, fterr, nil)
+
+	info2, ierr2 := parquet.inspect(bytes.buffer_to_bytes(&buf), {}, a)
+	testing.expect_value(t, ierr2, nil)
+	defer parquet.inspect_destroy(&info2)
+	testing.expect_value(t, len(info2.key_value_metadata), 2)
+	testing.expect_value(t, info2.columns[0].path, "a")
+	testing.expect_value(t, info2.columns[1].path, "b")
+
+	// 3. Input without KV metadata produces empty KV metadata on rewrite.
+	pq_no_kv, _, nwerr := parquet.write(&jdoc, .Parquet, {}, {}, a)
+	testing.expect_value(t, nwerr, nil)
+	defer delete(pq_no_kv, a)
+
+	pq_no_kv_rw, _, nferr := engine.format(pq_no_kv, parquet.Spec.Parquet, parquet.Spec.Parquet, {}, {sort_keys = true}, a)
+	testing.expect_value(t, nferr, nil)
+	defer delete(pq_no_kv_rw, a)
+
+	info3, ierr3 := parquet.inspect(pq_no_kv_rw, {}, a)
+	testing.expect_value(t, ierr3, nil)
+	defer parquet.inspect_destroy(&info3)
+	testing.expect_value(t, len(info3.key_value_metadata), 0)
 }

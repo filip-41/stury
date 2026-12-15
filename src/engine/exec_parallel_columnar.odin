@@ -348,7 +348,7 @@ exec_columnar_projection_direct :: proc(
 	}
 	defer delete(col_names, opts.allocator)
 
-	Col_Direct_Slot :: struct {
+	Col_Direct_Slot :: struct #align(tape.CACHE_LINE) {
 		buf:          [dynamic]u8,
 		scratch:      [dynamic]u8,
 		records:      u64,
@@ -979,7 +979,7 @@ exec_columnar_records :: proc(
 		delete(slots, opts.allocator)
 	}
 
-	Col_Task_Stats :: struct {
+	Col_Task_Stats :: struct #align(tape.CACHE_LINE) {
 		nodes_built:  u64,
 		scanned:      u64,
 		matched:      u64,

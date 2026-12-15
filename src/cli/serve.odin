@@ -535,6 +535,42 @@ serve_infer_from_file :: proc "contextless" (has_file: bool, file_path: string, 
 }
 
 @(private)
+serve_prepare_file_bytes :: proc(
+	fbytes_in: []u8,
+	from_spec: engine.Spec,
+	budget: tape.Budget,
+	read_alloc, err_alloc: runtime.Allocator,
+) -> (
+	raw: []u8,
+	err_code, err_msg: string,
+) {
+	fbytes := fbytes_in
+	eff, _, owned_eff, derr := engine.maybe_decompress(fbytes, from_spec, {max_output = engine.decompress_limit(budget)}, read_alloc)
+	if derr != .None {
+		delete(fbytes, read_alloc)
+		switch derr {
+		case .None:
+		case .Limit_Exceeded: return nil, "BUDGET_EXCEEDED", strings.clone("decompression limit exceeded", err_alloc)
+		case .Out_Of_Memory:  return nil, "BUDGET_EXCEEDED" if budget.memory > 0 else "INTERNAL_ERROR", strings.clone("out of memory decompressing file", err_alloc)
+		case .Unsupported:    return nil, "UNSUPPORTED_FORMAT", strings.clone("unsupported compressed file", err_alloc)
+		case .Invalid:        return nil, "PARSE_ERROR", strings.clone("invalid compressed file", err_alloc)
+		}
+	}
+	if owned_eff {
+		delete(fbytes, read_alloc)
+		fbytes = eff
+	}
+	if fe, fok := engine.entry_of_spec(from_spec); fok && !fe.binary {
+		dec_bytes, _, owned_dec, eerr := engine.maybe_transcode_to_utf8(fbytes, from_spec, .Auto, {max_output_bytes = budget.memory}, read_alloc)
+		if eerr.kind == .None && owned_dec {
+			delete(fbytes, read_alloc)
+			fbytes = dec_bytes
+		}
+	}
+	return fbytes, "", ""
+}
+
+@(private)
 resolve_input_data :: proc(
 	srv: ^Serve_State,
 	doc: ^tape.Document,
@@ -562,29 +598,7 @@ resolve_input_data :: proc(
 	if has_file {
 		fbytes, fcode, fmsg := serve_read_contained_file(srv, file_path, budget, read_alloc, err_alloc)
 		if fcode != "" { return nil, fcode, fmsg }
-		eff, _, owned_eff, derr := engine.maybe_decompress(fbytes, from_spec, {max_output = engine.decompress_limit(budget)}, read_alloc)
-		if derr != .None {
-			delete(fbytes, read_alloc)
-			switch derr {
-			case .None:
-			case .Limit_Exceeded: return nil, "BUDGET_EXCEEDED", strings.clone("decompression limit exceeded", err_alloc)
-			case .Out_Of_Memory:  return nil, "BUDGET_EXCEEDED" if budget.memory > 0 else "INTERNAL_ERROR", strings.clone("out of memory decompressing file", err_alloc)
-			case .Unsupported:    return nil, "UNSUPPORTED_FORMAT", strings.clone("unsupported compressed file", err_alloc)
-			case .Invalid:        return nil, "PARSE_ERROR", strings.clone("invalid compressed file", err_alloc)
-			}
-		}
-		if owned_eff {
-			delete(fbytes, read_alloc)
-			fbytes = eff
-		}
-		if fe, fok := engine.entry_of_spec(from_spec); fok && !fe.binary {
-			dec_bytes, _, owned_dec, eerr := engine.maybe_transcode_to_utf8(fbytes, from_spec, .Auto, {max_output_bytes = budget.memory}, read_alloc)
-			if eerr.kind == .None && owned_dec {
-				delete(fbytes, read_alloc)
-				fbytes = dec_bytes
-			}
-		}
-		return fbytes, "", ""
+		return serve_prepare_file_bytes(fbytes, from_spec, budget, read_alloc, err_alloc)
 	}
 
 	fe, _ := engine.entry_of_spec(from_spec)

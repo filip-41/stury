@@ -69,11 +69,10 @@ build_schema_opts_key :: proc(
 serve_cache_finish_entry :: proc(
 	srv: ^Serve_State,
 	proto: Serve_Cache_Entry,
-	kh: u64,
 	opts_key, source: string,
 	req_alloc: runtime.Allocator,
 ) -> (entry: ^Serve_Cache_Entry, err_code, err_msg: string) {
-	ca := srv.cache.alloc
+	ca := srv.cache.s3.alloc
 	ne, aerr := new(Serve_Cache_Entry, ca)
 	if aerr != nil || ne == nil {
 		tmp := proto
@@ -81,6 +80,7 @@ serve_cache_finish_entry :: proc(
 		serve_cache_entry_destroy_fields(&tmp)
 		return nil, "INTERNAL_ERROR", strings.clone("out of memory", req_alloc)
 	}
+	kh := fnv1a_u64(proto.kind, opts_key, source)
 	ne^ = proto
 	ne.key_hash = kh
 	ne.key_hex = format_hex_u64(kh)
@@ -115,12 +115,11 @@ serve_compile_or_get_jq :: proc(
 ) {
 	opts_key := build_jq_opts_key(sorted_vars, srv.allow_files, srv.root_dir, req_alloc)
 	defer delete(opts_key, req_alloc)
-	kh := fnv1a_u64(.Jq, opts_key, source)
-	if hit, ok := serve_cache_get(&srv.cache, .Jq, opts_key, source, kh); ok {
+	if hit, ok := serve_cache_get(&srv.cache, .Jq, opts_key, source); ok {
 		return hit, true, "", "", 0, 0
 	}
 
-	ca := srv.cache.alloc
+	ca := srv.cache.s3.alloc
 	all_vars := make([dynamic]string, 0, len(sorted_vars) + 2, req_alloc)
 	defer delete(all_vars)
 	append(&all_vars, "ARGS", "JQ_BUILD_CONFIGURATION")
@@ -173,7 +172,7 @@ serve_compile_or_get_jq :: proc(
 		prog.prog.modules = {}
 	}
 
-	ne, ec, em := serve_cache_finish_entry(srv, {kind = .Jq, jq_prog = prog}, kh, opts_key, source, req_alloc)
+	ne, ec, em := serve_cache_finish_entry(srv, {kind = .Jq, jq_prog = prog}, opts_key, source, req_alloc)
 	if ec != "" { return nil, false, ec, em, 0, 0 }
 	return ne, false, "", "", 0, 0
 }
@@ -190,12 +189,11 @@ serve_compile_or_get_jsonpath :: proc(
 	err_line, err_col: u64,
 ) {
 	opts_key := "jp"
-	kh := fnv1a_u64(.Jsonpath, opts_key, source)
-	if hit, ok := serve_cache_get(&srv.cache, .Jsonpath, opts_key, source, kh); ok {
+	if hit, ok := serve_cache_get(&srv.cache, .Jsonpath, opts_key, source); ok {
 		return hit, true, "", "", 0, 0
 	}
 
-	ca := srv.cache.alloc
+	ca := srv.cache.s3.alloc
 	prog, jerr := stury.jsonpath_compile(source, {}, ca)
 	if jerr.kind != .None || prog == nil {
 		if prog != nil { stury.jsonpath_destroy(prog) }
@@ -207,7 +205,7 @@ serve_compile_or_get_jsonpath :: proc(
 		return nil, false, "COMPILE_ERROR", msg, pl.line, pl.col
 	}
 
-	ne, ec, em := serve_cache_finish_entry(srv, {kind = .Jsonpath, jp_prog = prog}, kh, opts_key, source, req_alloc)
+	ne, ec, em := serve_cache_finish_entry(srv, {kind = .Jsonpath, jp_prog = prog}, opts_key, source, req_alloc)
 	if ec != "" { return nil, false, ec, em, 0, 0 }
 	return ne, false, "", "", 0, 0
 }
@@ -244,12 +242,11 @@ serve_compile_or_get_sql :: proc(
 		}
 	}
 	opts_key := strings.to_string(sb)
-	kh := fnv1a_u64(.Sql, opts_key, source)
-	if hit, ok := serve_cache_get(&srv.cache, .Sql, opts_key, source, kh); ok {
+	if hit, ok := serve_cache_get(&srv.cache, .Sql, opts_key, source); ok {
 		return hit, true, "", "", 0, 0
 	}
 
-	ca := srv.cache.alloc
+	ca := srv.cache.s3.alloc
 	prog, serr := stury.sql_compile(source, {
 		permissive   = null_missing_columns,
 		visible_vars = var_names,
@@ -266,7 +263,7 @@ serve_compile_or_get_sql :: proc(
 		return nil, false, "COMPILE_ERROR", msg, pl.line, pl.col
 	}
 
-	ne, ec, em := serve_cache_finish_entry(srv, {kind = .Sql, sql_prog = prog}, kh, opts_key, source, req_alloc)
+	ne, ec, em := serve_cache_finish_entry(srv, {kind = .Sql, sql_prog = prog}, opts_key, source, req_alloc)
 	if ec != "" { return nil, false, ec, em, 0, 0 }
 	return ne, false, "", "", 0, 0
 }
@@ -289,12 +286,11 @@ serve_compile_or_get_schema :: proc(
 ) {
 	opts_key := build_schema_opts_key(sfmt, draft, format_assert, srv.o.no_formats, dups, srv.allow_files, srv.root_dir, req_alloc)
 	defer delete(opts_key, req_alloc)
-	kh := fnv1a_u64(.Schema, opts_key, source)
-	if hit, ok := serve_cache_get(&srv.cache, .Schema, opts_key, source, kh); ok {
+	if hit, ok := serve_cache_get(&srv.cache, .Schema, opts_key, source); ok {
 		return hit, true, "", "", 0, 0
 	}
 
-	ca := srv.cache.alloc
+	ca := srv.cache.s3.alloc
 	src_bytes := transmute([]u8)source
 	sc: ^schema.Compiled
 
@@ -380,7 +376,7 @@ serve_compile_or_get_schema :: proc(
 		}
 	}
 
-	ne, ec, em := serve_cache_finish_entry(srv, {kind = .Schema, schema_prog = sc}, kh, opts_key, source, req_alloc)
+	ne, ec, em := serve_cache_finish_entry(srv, {kind = .Schema, schema_prog = sc}, opts_key, source, req_alloc)
 	if ec != "" { return nil, false, ec, em, 0, 0 }
 	return ne, false, "", "", 0, 0
 }

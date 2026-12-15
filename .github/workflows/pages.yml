@@ -46,10 +46,24 @@ jobs:
       - uses: ./.github/actions/setup-odin
         with:
           need-llvm-tools: "true"
+      - name: Cache Binaryen
+        id: binaryen-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: build/tools/binaryen
+          key: binaryen-version_123-linux-x86_64
       - name: Install Binaryen
+        shell: bash
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends binaryen
+          set -euo pipefail
+          if [ ! -x build/tools/binaryen/bin/wasm-opt ]; then
+            mkdir -p build/tools/binaryen
+            curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/version_123/binaryen-version_123-x86_64-linux.tar.gz" -o build/tools/binaryen.tar.gz
+            echo "e959f2170af4c20c552e9de3a0253704d6a9d2766e8fdb88e4d6ac4bae9388fe  build/tools/binaryen.tar.gz" | sha256sum -c -
+            tar -xzf build/tools/binaryen.tar.gz --strip-components=1 -C build/tools/binaryen
+            rm -f build/tools/binaryen.tar.gz
+          fi
+          echo "$PWD/build/tools/binaryen/bin" >> "$GITHUB_PATH"
       - run: make playground REQUIRE_WASM_OPT=1
       - run: node playground/check.mjs
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0

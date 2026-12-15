@@ -6,6 +6,7 @@ import "core:c"
 import "core:fmt"
 import "core:io"
 import "core:os"
+import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:sys/posix"
@@ -14,6 +15,12 @@ import "core:thread"
 import "core:time"
 import "stury:cli"
 import "stury:testkit"
+
+@(private = "file")
+SERVE_CONNECT_TIMEOUT_MS :: i64(30000) when (ODIN_SANITIZER_FLAGS != {} || ODIN_OPTIMIZATION_MODE == .Minimal || ODIN_OPTIMIZATION_MODE == .None) else i64(4000)
+
+@(private = "file")
+SERVE_RPC_TIMEOUT_MS :: i32(30000) when (ODIN_SANITIZER_FLAGS != {} || ODIN_OPTIMIZATION_MODE == .Minimal || ODIN_OPTIMIZATION_MODE == .None) else i32(4000)
 
 // Serializes live `stury serve` tests that share the process-wide stop flag / signal handlers.
 @(private = "package")
@@ -54,7 +61,7 @@ cleanup_test_sock_path :: proc(sock_path: string, owned_in_tmp: bool, alloc := c
 }
 
 @(private = "file")
-unix_connect :: proc(sock_path: string, timeout_ms := i64(3000)) -> posix.FD {
+unix_connect :: proc(sock_path: string, timeout_ms := SERVE_CONNECT_TIMEOUT_MS) -> posix.FD {
 	addr: posix.sockaddr_un
 	addr.sun_family = .UNIX
 	copy(addr.sun_path[:], sock_path)
@@ -94,7 +101,7 @@ sock_send_all :: proc(fd: posix.FD, data: []u8) -> bool {
 }
 
 @(private = "file")
-sock_read_line :: proc(fd: posix.FD, buf: ^[dynamic]u8, timeout_ms := i32(4000), alloc := context.allocator) -> (line: string, ok: bool) {
+sock_read_line :: proc(fd: posix.FD, buf: ^[dynamic]u8, timeout_ms := SERVE_RPC_TIMEOUT_MS, alloc := context.allocator) -> (line: string, ok: bool) {
 	deadline := time.tick_now()
 	limit := time.Duration(timeout_ms) * time.Millisecond
 	tmp: [2048]u8
@@ -138,8 +145,7 @@ sock_rpc :: proc(fd: posix.FD, rbuf: ^[dynamic]u8, req_line: string, alloc := co
 	copy(frame, req_line)
 	frame[len(req_line)] = '\n'
 	sent_ok := sock_send_all(fd, frame)
-	timeout_ms :: 20000 when (ODIN_SANITIZER_FLAGS != {} || ODIN_OPTIMIZATION_MODE == .Minimal || ODIN_OPTIMIZATION_MODE == .None) else 4000
-	resp, ok = sock_read_line(fd, rbuf, timeout_ms, alloc)
+	resp, ok = sock_read_line(fd, rbuf, SERVE_RPC_TIMEOUT_MS, alloc)
 	if !ok && !sent_ok {
 		return "", false
 	}
@@ -467,12 +473,12 @@ serve_query_streaming_formats_and_errors :: proc(t: ^testing.T) {
 			`{"id":"s1","event":"item","value":20}`,
 			`{"id":"s1","event":"item","value":30}`,
 		}) {
-			line, okl := sock_read_line(sc.fd, &sc.rbuf, 4000, sc.ctx.alloc); defer delete(line, sc.ctx.alloc)
+			line, okl := sock_read_line(sc.fd, &sc.rbuf, SERVE_RPC_TIMEOUT_MS, sc.ctx.alloc); defer delete(line, sc.ctx.alloc)
 			if !okl || line != want {
 				serve_failf(sc.ctx, "bad stream frame: %q want %q", line, want); return
 			}
 		}
-		done, okd := sock_read_line(sc.fd, &sc.rbuf, 4000, sc.ctx.alloc); defer delete(done, sc.ctx.alloc)
+		done, okd := sock_read_line(sc.fd, &sc.rbuf, SERVE_RPC_TIMEOUT_MS, sc.ctx.alloc); defer delete(done, sc.ctx.alloc)
 		if !okd || !strings.contains(done, `"id":"s1","ok":true,"done":true,"count":3`) {
 			serve_failf(sc.ctx, "bad stream done: %q", done); return
 		}
@@ -627,6 +633,24 @@ serve_concurrent_clients_and_idle_timeout :: proc(t: ^testing.T) {
 					good3 := ok3 && strings.contains(r3, `"results":[{"x":5}]`)
 					delete(r3, alloc)
 					if !good3 { sync.atomic_store(&a.err, 4); return }
+
+					req4 := fmt.aprintf(`{{"id":4,"op":"fmt","data":{{"k":%d}},"compact":true}}`, iter % 5, allocator = alloc)
+					r4, ok4 := sock_rpc(fd, &rbuf, req4, alloc)
+					delete(req4, alloc)
+					want4 := fmt.aprintf(`"output":"{{\"k\":%d}}"`, iter % 5, allocator = alloc)
+					good4 := ok4 && strings.contains(r4, want4)
+					delete(r4, alloc)
+					delete(want4, alloc)
+					if !good4 { sync.atomic_store(&a.err, 5); return }
+
+					req5 := fmt.aprintf(`{{"id":5,"op":"edit","filter":".k = .k + 1","data":"{{\"k\":%d}}"}}`, a.id, allocator = alloc)
+					r5, ok5 := sock_rpc(fd, &rbuf, req5, alloc)
+					delete(req5, alloc)
+					want5 := fmt.aprintf(`{{\"k\":%d}}`, a.id + 1, allocator = alloc)
+					good5 := ok5 && strings.contains(r5, want5)
+					delete(r5, alloc)
+					delete(want5, alloc)
+					if !good5 { sync.atomic_store(&a.err, 6); return }
 				}
 			})
 			th.data = &args[i]
@@ -864,7 +888,8 @@ serve_request_timeout_cancels_and_recovers :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
 
-	with_serve_client(t, dir, {"--request-timeout", "50", "--max-steps", "10000000000"}, proc(sc: ^Serve_Client) {
+	req_timeout := "250" when (ODIN_SANITIZER_FLAGS != {} || ODIN_OPTIMIZATION_MODE == .Minimal || ODIN_OPTIMIZATION_MODE == .None) else "100"
+	with_serve_client(t, dir, {"--request-timeout", req_timeout, "--max-steps", "10000000000"}, proc(sc: ^Serve_Client) {
 		if !expect_rpc_err(sc, `{"id":1,"op":"query","lang":"jq","filter":"until(. < 0; . + 1)","data":0}`, "TIMEOUT") { return }
 		_ = check_rpc(sc, `{"id":2,"op":"query","lang":"jq","filter":". + 1","data":41}`, {`"ok":true`, `42`})
 	})
@@ -941,12 +966,12 @@ serve_query_output_amplification_cap :: proc(t: ^testing.T) {
 			`{"id":"s1","event":"item","value":20}`,
 			`{"id":"s1","event":"item","value":30}`,
 		}) {
-			line, okl := sock_read_line(sc.fd, &sc.rbuf, 4000, sc.ctx.alloc); defer delete(line, sc.ctx.alloc)
+			line, okl := sock_read_line(sc.fd, &sc.rbuf, SERVE_RPC_TIMEOUT_MS, sc.ctx.alloc); defer delete(line, sc.ctx.alloc)
 			if !okl || line != want {
 				serve_failf(sc.ctx, "bad stream item: %q want %q", line, want); return
 			}
 		}
-		done, okd := sock_read_line(sc.fd, &sc.rbuf, 4000, sc.ctx.alloc); defer delete(done, sc.ctx.alloc)
+		done, okd := sock_read_line(sc.fd, &sc.rbuf, SERVE_RPC_TIMEOUT_MS, sc.ctx.alloc); defer delete(done, sc.ctx.alloc)
 		if !okd || !strings.contains(done, `"ok":true,"done":true,"count":3`) {
 			serve_failf(sc.ctx, "bad stream done: %s", done); return
 		}
@@ -972,7 +997,7 @@ serve_query_output_amplification_cap :: proc(t: ^testing.T) {
 		}
 		saw_budget := false
 		for n := 0; n < 100000; n += 1 {
-			line, okl := sock_read_line(sc.fd, &sc.rbuf, 20000, sc.ctx.alloc)
+			line, okl := sock_read_line(sc.fd, &sc.rbuf, SERVE_RPC_TIMEOUT_MS, sc.ctx.alloc)
 			if !okl { break }
 			is_budget := strings.contains(line, `"code":"BUDGET_EXCEEDED"`) && strings.contains(line, "--max-memory")
 			is_done_ok := strings.contains(line, `"done":true`)
@@ -986,5 +1011,237 @@ serve_query_output_amplification_cap :: proc(t: ^testing.T) {
 		if !expect_rpc_err(sc, `{"id":55,"op":"query","lang":"jq","filter":".","dups":"all","data":{"a":1}}`, "INVALID_REQUEST") { return }
 		if !expect_rpc_err(sc, `{"id":56,"op":"query","lang":"jq","filter":"\"x\" * 100000","to":"yaml","data":null,"budget":{"max_memory":32768}}`, "BUDGET_EXCEEDED") { return }
 		_ = check_rpc(sc, `{"id":6,"op":"query","lang":"jq","filter":".a + 1","data":{"a":41}}`, {`"results":[42]`})
+	})
+}
+
+@(private = "file")
+extract_u64_field :: proc(json_str, prefix: string) -> (val: u64, ok: bool) {
+	idx := strings.index(json_str, prefix)
+	if idx < 0 { return 0, false }
+	rest := json_str[idx + len(prefix):]
+	end := 0
+	for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+		end += 1
+	}
+	if end == 0 { return 0, false }
+	return strconv.parse_u64_of_base(rest[:end], 10)
+}
+
+@(test)
+serve_s3fifo_scan_resistance_promotion_and_ghost :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// 1. O(1) lookup correctness by filter source and 16-hex compiled key across 64 programs.
+	with_serve_client(t, dir, {"--max-cache", "64"}, proc(sc: ^Serve_Client) {
+		N :: 64
+		keys := make([]string, N, sc.ctx.alloc)
+		defer {
+			for k in keys { delete(k, sc.ctx.alloc) }
+			delete(keys, sc.ctx.alloc)
+		}
+		for i in 0 ..< N {
+			req := fmt.aprintf(`{{"id":%d,"op":"compile","kind":"jq","source":". + %d"}}`, i + 1, i, allocator = sc.ctx.alloc)
+			resp, ok := sock_rpc(sc.fd, &sc.rbuf, req, sc.ctx.alloc)
+			delete(req, sc.ctx.alloc)
+			if !ok || !strings.contains(resp, `"cached":false`) {
+				delete(resp, sc.ctx.alloc)
+				serve_failf(sc.ctx, "compile %d failed", i); return
+			}
+			k := extract_json_key_str(resp, alloc = sc.ctx.alloc)
+			delete(resp, sc.ctx.alloc)
+			if len(k) != 16 {
+				delete(k, sc.ctx.alloc)
+				serve_failf(sc.ctx, "compile %d bad key len", i); return
+			}
+			keys[i] = k
+		}
+		for i in 0 ..< N {
+			req := fmt.aprintf(`{{"id":%d,"op":"query","key":"%s","data":10}}`, 100 + i, keys[i], allocator = sc.ctx.alloc)
+			want := fmt.aprintf(`"results":[%d]`, 10 + i, allocator = sc.ctx.alloc)
+			ok := check_rpc(sc, req, {`"ok":true`, `"cached":true`, want})
+			delete(req, sc.ctx.alloc)
+			delete(want, sc.ctx.alloc)
+			if !ok { return }
+		}
+		if !expect_rpc_err(sc, `{"id":900,"op":"query","key":"deadbeefdeadbeef","data":1}`, "CACHE_MISS") { return }
+		if !expect_rpc_err(sc, `{"id":901,"op":"query","key":"not-valid-hex-!!","data":1}`, "CACHE_MISS") { return }
+		_ = check_rpc(sc, `{"id":902,"op":"stats"}`, {`"entries":64`, `"max":64`, `"evictions":0`})
+	})
+
+	// 2. Small -> Main promotion and scan resistance (`max_cache=10` -> Small ~1, Main ~9).
+	with_serve_client(t, dir, {"--max-cache", "10"}, proc(sc: ^Serve_Client) {
+		// Insert hot filter and touch it once so it promotes from Small -> Main on scan eviction.
+		if !check_rpc(sc, `{"id":1,"op":"query","lang":"jq","filter":". + 7","data":1}`, {`"results":[8]`, `"cached":false`}) { return }
+		if !check_rpc(sc, `{"id":2,"op":"query","lang":"jq","filter":". + 7","data":2}`, {`"results":[9]`, `"cached":true`}) { return }
+
+		// Run a 30-item one-shot scan (3x cache capacity) — LRU/FIFO would evict `. + 7`, S3-FIFO keeps it in Main.
+		for i in 0 ..< 30 {
+			req := fmt.aprintf(`{{"id":%d,"op":"query","lang":"jq","filter":". + %d","data":1}}`, 100 + i, 100 + i, allocator = sc.ctx.alloc)
+			ok := check_rpc(sc, req, {`"cached":false`})
+			delete(req, sc.ctx.alloc)
+			if !ok { return }
+		}
+		if !check_rpc(sc, `{"id":3,"op":"query","lang":"jq","filter":". + 7","data":3}`, {`"results":[10]`, `"cached":true`}) { return }
+
+		// Run a second 20-item one-shot scan; `. + 7` still stays cached in Main.
+		for i in 0 ..< 20 {
+			req := fmt.aprintf(`{{"id":%d,"op":"query","lang":"jq","filter":". + %d","data":1}}`, 200 + i, 200 + i, allocator = sc.ctx.alloc)
+			ok := check_rpc(sc, req, {`"cached":false`})
+			delete(req, sc.ctx.alloc)
+			if !ok { return }
+		}
+		_ = check_rpc(sc, `{"id":4,"op":"query","lang":"jq","filter":". + 7","data":4}`, {`"results":[11]`, `"cached":true`})
+	})
+
+	// 3. Ghost re-admission (`max_cache=4` -> Small=1, Main=3, Ghost=3):
+	//    evict cold `. + 1` from Small into Ghost, re-insert on miss -> admitted directly to Main,
+	//    then verify it survives a subsequent one-shot scan that evicts from Small.
+	with_serve_client(t, dir, {"--max-cache", "4"}, proc(sc: ^Serve_Client) {
+		for f in ([?]int{1, 2, 3, 4, 5}) {
+			req := fmt.aprintf(`{{"id":%d,"op":"query","lang":"jq","filter":". + %d","data":0}}`, f, f, allocator = sc.ctx.alloc)
+			ok := check_rpc(sc, req, {`"cached":false`})
+			delete(req, sc.ctx.alloc)
+			if !ok { return }
+		}
+		// `. + 1` was evicted from Small into Ghost; this miss re-admits `. + 1` directly into Main!
+		if !check_rpc(sc, `{"id":10,"op":"query","lang":"jq","filter":". + 1","data":0}`, {`"results":[1]`, `"cached":false`}) { return }
+
+		// Subsequent 6-item cold scan churns Small without evicting `. + 1` from Main.
+		for s in 0 ..< 6 {
+			req := fmt.aprintf(`{{"id":%d,"op":"query","lang":"jq","filter":". + %d","data":0}}`, 50 + s, 50 + s, allocator = sc.ctx.alloc)
+			ok := check_rpc(sc, req, {`"cached":false`})
+			delete(req, sc.ctx.alloc)
+			if !ok { return }
+		}
+		_ = check_rpc(sc, `{"id":99,"op":"query","lang":"jq","filter":". + 1","data":5}`, {`"results":[6]`, `"cached":true`})
+	})
+}
+
+@(test)
+serve_doc_cache_bounds_and_eviction :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// 1. Entry count bound (`--max-cache 3`).
+	with_serve_client(t, dir, {"--max-cache", "3"}, proc(sc: ^Serve_Client) {
+		for i in 0 ..< 5 {
+			req := fmt.aprintf(`{{"id":%d,"op":"fmt","data":{{"k":%d}},"compact":true}}`, i + 1, i, allocator = sc.ctx.alloc)
+			ok := check_rpc(sc, req, {`"ok":true`})
+			delete(req, sc.ctx.alloc)
+			if !ok { return }
+		}
+		_ = check_rpc(sc, `{"id":10,"op":"stats"}`, {`"doc_cache":{"entries":3,"max":3`, `"evictions":2`})
+	})
+
+	// 2. `--max-cache 0` disables doc_cache completely.
+	with_serve_client(t, dir, {"--max-cache", "0"}, proc(sc: ^Serve_Client) {
+		for i in 0 ..< 2 {
+			req := fmt.aprintf(`{{"id":%d,"op":"fmt","data":{{"k":1}},"compact":true}}`, i + 1, allocator = sc.ctx.alloc)
+			ok := check_rpc(sc, req, {`"ok":true`})
+			delete(req, sc.ctx.alloc)
+			if !ok { return }
+		}
+		_ = check_rpc(sc, `{"id":3,"op":"stats"}`, {`"doc_cache":{"entries":0,"max":0,"bytes":0`})
+	})
+
+	// 3. Memory byte bound (`--max-memory 262144` caps `doc_cache.max_bytes = 262144` and evicts before `max_entries=16`).
+	with_serve_client(t, dir, {"--max-cache", "16", "--max-memory", "262144"}, proc(sc: ^Serve_Client) {
+		for i in 0 ..< 4 {
+			pad := strings.repeat("a", 80000, sc.ctx.alloc)
+			req := fmt.aprintf(`{{"id":%d,"op":"fmt","data":"{{\"i\":%d,\"s\":\"%s\"}}","compact":true}}`, i + 1, i, pad, allocator = sc.ctx.alloc)
+			delete(pad, sc.ctx.alloc)
+			ok := check_rpc(sc, req, {`"ok":true`})
+			delete(req, sc.ctx.alloc)
+			if !ok { return }
+		}
+		resp, ok := sock_rpc(sc.fd, &sc.rbuf, `{"id":10,"op":"stats"}`, sc.ctx.alloc)
+		defer delete(resp, sc.ctx.alloc)
+		if !ok { serve_fail(sc.ctx, "stats rpc failed"); return }
+		dc_idx := strings.index(resp, `"doc_cache":{`)
+		if dc_idx < 0 { serve_failf(sc.ctx, "missing doc_cache in %s", resp); return }
+		dc_sub := resp[dc_idx:]
+		entries, ok_e := extract_u64_field(dc_sub, `"entries":`)
+		cur_b, ok_b := extract_u64_field(dc_sub, `"bytes":`)
+		max_b, ok_mb := extract_u64_field(dc_sub, `"max_bytes":`)
+		evict, ok_ev := extract_u64_field(dc_sub, `"evictions":`)
+		if !ok_e || !ok_b || !ok_mb || !ok_ev || max_b != 262144 || cur_b > max_b || entries >= 4 || evict == 0 {
+			serve_failf(sc.ctx, "unexpected byte-bounded doc_cache stats: %s", resp)
+		}
+	})
+}
+
+@(test)
+serve_doc_cache_rpc_file_mtime_size_inode_and_content :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	p_cfg := write_tmp_str(t, dir, "cfg.json", `{"v":1}`); defer delete(p_cfg)
+	p_dup := write_tmp_str(t, dir, "dup.json", `{"a":1,"a":2}`); defer delete(p_dup)
+	p_arr := write_tmp_str(t, dir, "arr.json", `[1,2,3,4,5,6]`); defer delete(p_arr)
+	p_csv := write_tmp_str(t, dir, "rows.csv", "a,b\n1,2\n"); defer delete(p_csv)
+
+	t0 := time.Time{_nsec = 1_700_000_000_000_000_000}
+	testing.expect(t, os.chtimes(p_cfg, t0, t0) == nil, "chtimes t0")
+
+	with_serve_client(t, dir, {"--allow-files", "--schema-ref", dir}, proc(sc: ^Serve_Client) {
+		// 1. Initial miss on `fmt`, then hits on `fmt`, `edit`, syntax `check`, and `diff`.
+		if !check_rpc(sc, `{"id":1,"op":"fmt","file":"cfg.json","compact":true}`, {`"output":"{\"v\":1}"`}) { return }
+		if !check_rpc(sc, `{"id":2,"op":"fmt","file":"cfg.json","compact":true}`, {`"output":"{\"v\":1}"`}) { return }
+		if !check_rpc(sc, `{"id":3,"op":"edit","file":"cfg.json","filter":".v = 9"}`, {`"ok":true`, `\"v\":9`}) { return }
+		if !check_rpc(sc, `{"id":4,"op":"check","file":"cfg.json"}`, {`"valid":true`}) { return }
+		if !check_rpc(sc, `{"id":5,"op":"diff","old_file":"cfg.json","new_file":"cfg.json"}`, {`"equal":true`}) { return }
+		if !check_rpc(sc, `{"id":6,"op":"stats"}`, {`"doc_cache":{"entries":1`, `"hits":5`}) { return }
+
+		cfg_p := fmt.aprintf("%s/cfg.json", sc.ctx.dir, allocator = sc.ctx.alloc); defer delete(cfg_p, sc.ctx.alloc)
+		tmp_p := fmt.aprintf("%s/tmp.json", sc.ctx.dir, allocator = sc.ctx.alloc); defer delete(tmp_p, sc.ctx.alloc)
+		t1 := time.Time{_nsec = 1_700_000_005_000_000_000}
+
+		// 2. Same size + same inode + changed mtime -> cache invalidates and sees updated value!
+		if f, ferr := os.open(cfg_p, {.Write, .Trunc}); ferr == nil {
+			_, _ = os.write(f, transmute([]u8)string(`{"v":2}`))
+			_ = os.close(f)
+		} else {
+			serve_fail(sc.ctx, "failed to overwrite cfg.json"); return
+		}
+		_ = os.chtimes(cfg_p, t1, t1)
+		if !check_rpc(sc, `{"id":7,"op":"fmt","file":"cfg.json","compact":true}`, {`"output":"{\"v\":2}"`}) { return }
+
+		// 3. Same size + same mtime + new inode (atomic rename) -> cache invalidates!
+		if os.write_entire_file(tmp_p, transmute([]u8)string(`{"v":3}`)) != nil {
+			serve_fail(sc.ctx, "failed to write tmp.json"); return
+		}
+		_ = os.chtimes(tmp_p, t1, t1)
+		if os.rename(tmp_p, cfg_p) != nil {
+			serve_fail(sc.ctx, "failed to rename tmp.json"); return
+		}
+		if !check_rpc(sc, `{"id":8,"op":"fmt","file":"cfg.json","compact":true}`, {`"output":"{\"v\":3}"`}) { return }
+
+		// 4. Same mtime + size change -> cache invalidates!
+		if f, ferr := os.open(cfg_p, {.Write, .Trunc}); ferr == nil {
+			_, _ = os.write(f, transmute([]u8)string(`{"v":100}`))
+			_ = os.close(f)
+		} else {
+			serve_fail(sc.ctx, "failed to resize cfg.json"); return
+		}
+		_ = os.chtimes(cfg_p, t1, t1)
+		if !check_rpc(sc, `{"id":9,"op":"fmt","file":"cfg.json","compact":true}`, {`"output":"{\"v\":100}"`}) { return }
+
+		// 5. `dups` policy isolation on the same file.
+		if !check_rpc(sc, `{"id":10,"op":"fmt","file":"dup.json","dups":"first","compact":true}`, {`"output":"{\"a\":1}"`}) { return }
+		if !check_rpc(sc, `{"id":11,"op":"fmt","file":"dup.json","dups":"last","compact":true}`, {`"output":"{\"a\":2}"`}) { return }
+
+		// 6. Tighter per-request budget still enforces `BUDGET_EXCEEDED` even after default-budget cache population.
+		if !check_rpc(sc, `{"id":12,"op":"check","file":"arr.json"}`, {`"valid":true`}) { return }
+		if !expect_rpc_err(sc, `{"id":13,"op":"check","file":"arr.json","budget":{"max_nodes":2}}`, "BUDGET_EXCEEDED") { return }
+
+		// 7. Inline content cache hit and invalidation on content change.
+		if !check_rpc(sc, `{"id":14,"op":"fmt","data":"{\"x\":1}","compact":true}`, {`"output":"{\"x\":1}"`}) { return }
+		if !check_rpc(sc, `{"id":15,"op":"fmt","data":"{\"x\":1}","compact":true}`, {`"output":"{\"x\":1}"`}) { return }
+		if !check_rpc(sc, `{"id":16,"op":"fmt","data":"{\"x\":2}","compact":true}`, {`"output":"{\"x\":2}"`}) { return }
+
+		// 8. Format option isolation (`no_header` false vs true on the same CSV file).
+		if !check_rpc(sc, `{"id":17,"op":"convert","from":"csv","to":"json","file":"rows.csv","compact":true}`, {`"output":"[{\"a\":\"1\",\"b\":\"2\"}]"`}) { return }
+		_ = check_rpc(sc, `{"id":18,"op":"convert","from":"csv","to":"json","file":"rows.csv","no_header":true,"compact":true}`, {`"output":"[[\"a\",\"b\"],[\"1\",\"2\"]]"`})
 	})
 }

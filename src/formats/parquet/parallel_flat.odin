@@ -1,12 +1,111 @@
 package parquet
 
+import "base:intrinsics"
 import "base:runtime"
+import "core:mem"
 import "stury:lib/base/zstd"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
+import "stury:lib/ops/build"
 
 // Multi-threaded flat-table RowGroup workers for `validate` and `build`
-// using `opts.runner` (`tape.fan_each`) and `hook.Locked_Allocator`.
+// using `opts.runner` (`build.fan_workers`), per-worker `Dynamic_Arena`, and `hook.Locked_Allocator`.
+
+@(private)
+Parquet_Page_Scratch :: struct {
+	slab:       [dynamic]u8,
+	decomp_buf: [dynamic]u8,
+	def_buf:    [dynamic]u32,
+	rep_buf:    [dynamic]u32,
+	idx_buf:    [dynamic]u32,
+	zdec:       zstd.Decoder,
+}
+
+@(private)
+init_parquet_page_scratch :: proc(s: ^Parquet_Page_Scratch, backing: runtime.Allocator) {
+	s.slab.allocator = backing
+	s.decomp_buf.allocator = backing
+	s.def_buf.allocator = backing
+	s.rep_buf.allocator = backing
+	s.idx_buf.allocator = backing
+	s.zdec.allocator = backing
+}
+
+@(private)
+reset_parquet_page_scratch :: proc(s: ^Parquet_Page_Scratch) {
+	build.reset_buf_capped(&s.slab)
+	build.reset_buf_capped(&s.decomp_buf)
+	build.reset_buf_capped(&s.def_buf)
+	build.reset_buf_capped(&s.rep_buf)
+	build.reset_buf_capped(&s.idx_buf)
+}
+
+@(private)
+destroy_parquet_page_scratch :: proc(s: ^Parquet_Page_Scratch) {
+	delete(s.slab)
+	delete(s.decomp_buf)
+	delete(s.def_buf)
+	delete(s.rep_buf)
+	delete(s.idx_buf)
+	zstd.decoder_destroy(&s.zdec)
+}
+
+// Runs `run_rg(ctx, idx, &ps, rg_alloc)` across `0 ..< count` RowGroups, reusing one `Parquet_Page_Scratch`
+// and an optional per-worker `mem.Dynamic_Arena` across all RowGroups claimed by each worker.
+@(private)
+fan_rg_workers :: #force_inline proc(
+	runner: ^tape.Runner,
+	count: int,
+	budget: tape.Budget,
+	allocator: runtime.Allocator,
+	w_alloc: runtime.Allocator,
+	ctx: ^$C,
+	$run_rg: proc(c: ^C, idx: int, ps: ^Parquet_Page_Scratch, rg_alloc: runtime.Allocator),
+) {
+	if count <= 0 {
+		return
+	}
+	threads := intrinsics.atomic_load_explicit(&runner.threads, .Relaxed) if runner != nil else 0
+	workers := min(threads + 1, count)
+	Wrap :: struct {
+		ctx:       ^C,
+		count:     int,
+		use_arena: bool,
+		w_alloc:   runtime.Allocator,
+		claim:     build.Worker_Cursor,
+	}
+	wrap := Wrap{
+		ctx       = ctx,
+		count     = count,
+		use_arena = budget.memory == 0 && hook.allocator_has_free(allocator),
+		w_alloc   = w_alloc,
+	}
+	worker :: proc(w: ^Wrap, _: int) {
+		ps: Parquet_Page_Scratch
+		init_parquet_page_scratch(&ps, w.w_alloc)
+		defer destroy_parquet_page_scratch(&ps)
+		arena: mem.Dynamic_Arena
+		if w.use_arena {
+			build.worker_arena_init(&arena, w.w_alloc)
+		}
+		defer if w.use_arena {
+			mem.dynamic_arena_destroy(&arena)
+		}
+		rg_alloc := mem.dynamic_arena_allocator(&arena) if w.use_arena else w.w_alloc
+		for {
+			idx, ok := build.worker_cursor_next(&w.claim, w.count)
+			if !ok {
+				return
+			}
+			run_rg(w.ctx, idx, &ps, rg_alloc)
+			reset_parquet_page_scratch(&ps)
+			if w.use_arena {
+				build.worker_arena_reset(&arena)
+			}
+		}
+	}
+	build.fan_workers(runner, workers, &wrap, worker)
+}
 
 @(private, require_results)
 validate_flat_parallel :: proc(
@@ -23,30 +122,27 @@ validate_flat_parallel :: proc(
 	defer delete(errs, allocator)
 
 	Val_Flat_Ctx :: struct {
-		src:       []u8,
-		meta:      ^File_Meta_Data,
-		tree:      ^Schema_Tree,
-		errs:      []tape.Error,
-		budget:    tape.Budget,
-		lax_utf8:  bool,
-		allocator: runtime.Allocator,
+		src:      []u8,
+		meta:     ^File_Meta_Data,
+		tree:     ^Schema_Tree,
+		errs:     []tape.Error,
+		budget:   tape.Budget,
+		lax_utf8: bool,
 	}
 	locked: hook.Locked_Allocator
 	hook.locked_allocator_init(&locked, allocator)
 	w_alloc := hook.locked_allocator(&locked)
 
 	vctx := Val_Flat_Ctx{
-		src       = src,
-		meta      = meta,
-		tree      = tree,
-		errs      = errs,
-		budget    = opts.budget,
-		lax_utf8  = lax_utf8,
-		allocator = w_alloc,
+		src      = src,
+		meta     = meta,
+		tree     = tree,
+		errs     = errs,
+		budget   = opts.budget,
+		lax_utf8 = lax_utf8,
 	}
 
-	worker :: proc(raw_ctx: rawptr, idx: int) {
-		c := (^Val_Flat_Ctx)(raw_ctx)
+	run_rg :: proc(c: ^Val_Flat_Ctx, idx: int, ps: ^Parquet_Page_Scratch, rg_alloc: runtime.Allocator) {
 		rg := &c.meta.row_groups[idx]
 		if rg.num_rows < 0 || rg.num_rows > i64(max(int)) {
 			c.errs[idx] = tape.Exceeded{at = 0, kind = .Memory}
@@ -58,29 +154,17 @@ validate_flat_parallel :: proc(
 			c.errs[idx] = tape.Exceeded{at = 0, kind = .Memory}
 			return
 		}
-		slab := make([dynamic]u8, c.allocator)
-		defer delete(slab)
-		decomp_buf := make([dynamic]u8, c.allocator)
-		defer delete(decomp_buf)
-		def_buf := make([dynamic]u32, c.allocator)
-		defer delete(def_buf)
-		rep_buf := make([dynamic]u32, c.allocator)
-		defer delete(rep_buf)
-		idx_buf := make([dynamic]u32, c.allocator)
-		defer delete(idx_buf)
-		col_nodes, cnerr := make([]tape.Node, nrows, c.allocator)
+		col_nodes, cnerr := make([]tape.Node, nrows, rg_alloc)
 		if cnerr != nil {
 			c.errs[idx] = cnerr
 			return
 		}
-		defer delete(col_nodes, c.allocator)
-		zdec: zstd.Decoder
-		defer zstd.decoder_destroy(&zdec)
+		defer delete(col_nodes, rg_alloc)
 
 		tol := false
 		steps := u64(0)
 		for &lf, ci in c.tree.leaves {
-			clear(&slab)
+			clear(&ps.slab)
 			if derr := decode_chunk_pages(
 				c.src,
 				lf.elem,
@@ -88,7 +172,7 @@ validate_flat_parallel :: proc(
 				lf.max_def,
 				lf.max_rep,
 				nrows,
-				&slab,
+				&ps.slab,
 				col_nodes,
 				nil,
 				nil,
@@ -96,13 +180,13 @@ validate_flat_parallel :: proc(
 				&tol,
 				c.budget,
 				&steps,
-				&decomp_buf,
-				&def_buf,
-				&rep_buf,
-				&idx_buf,
+				&ps.decomp_buf,
+				&ps.def_buf,
+				&ps.rep_buf,
+				&ps.idx_buf,
 				nil,
-				c.allocator,
-				&zdec,
+				rg_alloc,
+				&ps.zdec,
 			); derr != nil {
 				c.errs[idx] = derr
 				return
@@ -110,7 +194,7 @@ validate_flat_parallel :: proc(
 		}
 	}
 
-	tape.fan_each(opts.runner, nrg, worker, &vctx)
+	fan_rg_workers(opts.runner, nrg, opts.budget, allocator, w_alloc, &vctx, run_rg)
 
 	for e in errs {
 		if e != nil {
@@ -120,7 +204,7 @@ validate_flat_parallel :: proc(
 	return nil
 }
 
-// Multi-threaded RowGroup build for flat tables using `opts.runner` (`tape.fan_each`).
+// Multi-threaded RowGroup build for flat tables using `opts.runner` (`build.fan_workers`).
 // Each worker independently decompresses & decodes its RowGroup into disjoint `nodes` ranges
 // and its own private slab, then slabs are merged deterministically in RowGroup order.
 @(private, require_results)
@@ -167,7 +251,7 @@ build_flat_parallel :: proc(
 	root_sp := u16(min(nrows, int(tape.MAX_CHILDREN)))
 	nodes[0] = {n = u32(total_nodes), kind = .Array, role = .Value, spelling = root_sp}
 
-	RG_Result :: struct {
+	RG_Result :: struct #align(tape.CACHE_LINE) {
 		slab:      []u8,
 		tolerated: bool,
 		saw_date:  bool,
@@ -211,8 +295,7 @@ build_flat_parallel :: proc(
 		allocator  = w_alloc,
 	}
 
-	worker :: proc(raw_ctx: rawptr, idx: int) {
-		c := (^Par_Ctx)(raw_ctx)
+	run_rg :: proc(c: ^Par_Ctx, idx: int, ps: ^Parquet_Page_Scratch, rg_alloc: runtime.Allocator) {
 		res := &c.results[idx]
 		rg := &c.meta.row_groups[idx]
 		ncols := len(c.tree.leaves)
@@ -224,24 +307,12 @@ build_flat_parallel :: proc(
 			c.nodes[1 + (row_base + r) * stride] = {n = u32(stride), kind = .Object, role = .Value, spelling = row_sp}
 		}
 
-		slab := make([dynamic]u8, c.allocator)
-		defer delete(slab)
-		decomp_buf := make([dynamic]u8, c.allocator)
-		defer delete(decomp_buf)
-		def_buf := make([dynamic]u32, c.allocator)
-		defer delete(def_buf)
-		rep_buf := make([dynamic]u32, c.allocator)
-		defer delete(rep_buf)
-		idx_buf := make([dynamic]u32, c.allocator)
-		defer delete(idx_buf)
-		zdec: zstd.Decoder
-		defer zstd.decoder_destroy(&zdec)
-		col_tmp, cerr := make([]tape.Node, rg_rows, c.allocator)
+		col_tmp, cerr := make([]tape.Node, rg_rows, rg_alloc)
 		if cerr != nil {
 			res.err = cerr
 			return
 		}
-		defer delete(col_tmp, c.allocator)
+		defer delete(col_tmp, rg_alloc)
 
 		tol := false
 		saw_date := false
@@ -254,7 +325,7 @@ build_flat_parallel :: proc(
 				lf.max_def,
 				lf.max_rep,
 				rg_rows,
-				&slab,
+				&ps.slab,
 				col_tmp,
 				nil,
 				nil,
@@ -262,13 +333,13 @@ build_flat_parallel :: proc(
 				&tol,
 				c.budget,
 				&steps,
-				&decomp_buf,
-				&def_buf,
-				&rep_buf,
-				&idx_buf,
+				&ps.decomp_buf,
+				&ps.def_buf,
+				&ps.rep_buf,
+				&ps.idx_buf,
 				nil,
-				c.allocator,
-				&zdec,
+				rg_alloc,
+				&ps.zdec,
 				&saw_date,
 			); derr != nil {
 				res.err = derr
@@ -280,18 +351,18 @@ build_flat_parallel :: proc(
 		}
 		res.tolerated = tol
 		res.saw_date = saw_date
-		if len(slab) > 0 {
-			exact, eerr := tape.alloc_exact(len(slab), 8, c.allocator)
+		if len(ps.slab) > 0 {
+			exact, eerr := tape.alloc_exact(len(ps.slab), 8, c.allocator)
 			if eerr != nil {
 				res.err = eerr
 				return
 			}
-			copy(exact, slab[:])
-			res.slab = exact[:len(slab)]
+			copy(exact, ps.slab[:])
+			res.slab = exact[:len(ps.slab)]
 		}
 	}
 
-	tape.fan_each(opts.runner, nrg, worker, &pctx)
+	fan_rg_workers(opts.runner, nrg, opts.budget, allocator, w_alloc, &pctx, run_rg)
 
 	tolerated := schema_tolerated
 	saw_date := false

@@ -197,30 +197,13 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	balloc := locked_allocator_of(&bguard, alloc, eff_budget.memory)
 	defer locked_allocator_destroy(&bguard)
 
-	raw_data, dec_code, dec_msg := resolve_input_data(srv, doc, has_data, data_node, has_file, file_path, has_from, from_spec, false, eff_budget, balloc, alloc)
-	if dec_code != "" {
-		defer delete(dec_msg, alloc)
-		serve_write_error(w, id_raw, dec_code, dec_msg, alloc = alloc)
-		return
-	}
-	defer delete(raw_data, balloc)
-
 	if !has_schema && !has_schema_file && !has_key {
 		ro := tape.Options{budget = eff_budget, dups = dups, seed = tape.random_seed()}
 		if eff_budget.memory > 0 { ro.scratch = balloc }
 		if !serve_apply_sheet_opts(&sheet_opts, from_spec, nil, &ro, w, id_raw, alloc) { return }
-		vdoc, berr := stury.build(raw_data, from_spec, ro, balloc)
-		if berr != nil {
-			if sync.atomic_load(&bguard.exceeded) != 0 {
-				serve_write_error(w, id_raw, "BUDGET_EXCEEDED", "memory budget exceeded", alloc = alloc)
-				return
-			}
-			tc, tm, tl, tcol := format_tape_err_for_serve(raw_data, berr, from_spec, alloc)
-			defer delete(tm, alloc)
-			serve_write_error(w, id_raw, tc, tm, tl, tcol, alloc)
-			return
-		}
-		tape.destroy_document(&vdoc)
+		doc_h, dok := serve_acquire_doc(srv, doc, has_data, data_node, has_file, file_path, has_from, from_spec, false, ro, eff_budget, &bguard, w, id_raw, balloc, alloc)
+		if !dok { return }
+		serve_doc_handle_release(&doc_h, balloc)
 		sb := strings.builder_make(0, 96, alloc)
 		defer strings.builder_destroy(&sb)
 		strings.write_byte(&sb, '{')
@@ -229,6 +212,14 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		_ = serve_writer_send(w, transmute([]u8)strings.to_string(sb))
 		return
 	}
+
+	raw_data, dec_code, dec_msg := resolve_input_data(srv, doc, has_data, data_node, has_file, file_path, has_from, from_spec, false, eff_budget, balloc, alloc)
+	if dec_code != "" {
+		defer delete(dec_msg, alloc)
+		serve_write_error(w, id_raw, dec_code, dec_msg, alloc = alloc)
+		return
+	}
+	defer delete(raw_data, balloc)
 
 	entry: ^Serve_Cache_Entry
 	cached := false

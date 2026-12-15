@@ -36,7 +36,7 @@ Reading :: struct {
 }
 
 @(private)
-Chunk :: struct {
+Chunk :: struct #align(tape.CACHE_LINE) {
 	lo, hi: int,
 	runs:   [Place]Reading,
 }

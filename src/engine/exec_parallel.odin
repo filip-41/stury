@@ -9,7 +9,7 @@ import "stury:lib/query"
 // Preserves deterministic output order, per-worker allocator/scratch locking, and OOM checks.
 
 @(private)
-Slot_Buffer :: struct {
+Slot_Buffer :: struct #align(tape.CACHE_LINE) {
 	chunks:      [dynamic]u8,
 	offs:        [dynamic]int,
 	lens:        [dynamic]int,

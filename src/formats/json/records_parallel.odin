@@ -116,7 +116,7 @@ records_validate_parallel :: #force_no_inline proc(r: ^Records, out: []tape.Reco
 			}
 			chunk := &w.chunks[k]
 			chunk_records_prepare(&lr, ctx, chunk, k, &inited, S, LAX, w.scratch)
-			bad_out := &w.bads[k]
+			bad_out := &w.bads[k].entries
 			for len(bad_out) < w.max_bad && lr.at != .Done {
 				buf: [1]tape.Record = ---
 				if records_validate_one(&lr, buf[:], S, LAX, w.alloc) == 0 {
@@ -234,7 +234,7 @@ records_scan_parallel :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand
 	}
 	run_worker :: proc(data: rawptr, w: ^build.Scan_Worker, wid: int) {
 		d := (^Scan_Data)(data)
-		block := &w.blocks[wid]
+		block := &w.blocks[wid].block
 		lr: Records = ---
 		inited := false
 		lent: []tape.Node

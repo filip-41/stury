@@ -32,6 +32,11 @@ Record_Block :: struct {
 	borrowed:   bool, // when true, `chunk` is a sub-slice of a parent slab and must not be freed or pushed to `outgrown`
 }
 
+// Cache-line-isolated `Record_Block` for parallel worker arrays, keeping `Record_Block` compact inside `Records`.
+Worker_Record_Block :: struct #align(CACHE_LINE) {
+	using block: Record_Block,
+}
+
 @(private = "file")
 record_block_release_chunks :: proc(b: ^Record_Block) {
 	for c in b.outgrown {
@@ -246,7 +251,7 @@ bump_take :: proc(b: ^$B, size, alignment: int, $grow: proc(b: ^B, size, align: 
 record_block_grow :: proc(b: ^Record_Block, size, align: int) -> ([]u8, runtime.Allocator_Error) {
 	doubled := max(int) if len(b.chunk) > max(int) / 2 else 2 * len(b.chunk)
 	grown := max(doubled, b.want, RECORD_CHUNK, size)
-	data, err := runtime.mem_alloc_non_zeroed(grown, max(align, 64), b.backing)
+	data, err := runtime.mem_alloc_non_zeroed(grown, max(align, CACHE_LINE), b.backing)
 	if err != nil || len(data) < size {
 		if data != nil {
 			runtime.mem_free_with_size(raw_data(data), len(data), b.backing)

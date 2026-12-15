@@ -10,7 +10,7 @@ import "stury:lib/query"
 // comma partitioning, and wave-bounded zero-copy chunk evaluation with deterministic ordered output.
 
 @(private = "file")
-Spine_Quote_Chunk :: struct {
+Spine_Quote_Chunk :: struct #align(tape.CACHE_LINE) {
 	lo, hi:          int,
 	q:               Spine_Quotes,
 	js:              Spine_Jsonc_Summary,
