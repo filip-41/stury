@@ -77,6 +77,7 @@ Inspect_Info :: struct {
 }
 
 // Frees all allocations owned by `info` and zeroes the struct.
+@(optimization_mode = "favor_size")
 inspect_destroy :: proc(info: ^Inspect_Info) {
 	if info == nil {
 		return
@@ -137,7 +138,7 @@ checked_add_i64 :: #force_inline proc "contextless" (a, b: i64) -> (sum: i64, ok
 	return a + b, true
 }
 
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 legacy_stat_unsafe :: proc "contextless" (se: ^Schema_Element) -> bool {
 	#partial switch se.phys_type {
 	case .Boolean:
@@ -155,7 +156,7 @@ stat_valid :: #force_inline proc "contextless" (se: ^Schema_Element, raw: []u8) 
 	return stat_bytes_len_ok(se, raw) && !stat_is_nan(se, raw)
 }
 
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 clone_budgeted_str :: proc(ctx: ^Inspect_Ctx, s: string) -> (out: string, err: tape.Error) {
 	if len(s) == 0 { return "", nil }
 	charge_inspect_mem(ctx, u64(len(s))) or_return
@@ -165,7 +166,7 @@ clone_budgeted_str :: proc(ctx: ^Inspect_Ctx, s: string) -> (out: string, err: t
 }
 
 // Inspects a Parquet buffer by reading only the Thrift footer and schema metadata (never decodes data pages).
-@(require_results)
+@(require_results, optimization_mode = "favor_size")
 inspect :: proc(
 	src: []u8,
 	opts := Options{},
@@ -231,7 +232,7 @@ inspect :: proc(
 	return info, nil
 }
 
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 inspect_build_columns :: proc(
 	meta: ^File_Meta_Data,
 	tree: ^Schema_Tree,
@@ -412,7 +413,7 @@ inspect_build_columns :: proc(
 	return nil
 }
 
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 inspect_build_row_groups :: proc(
 	meta: ^File_Meta_Data,
 	tree: ^Schema_Tree,
@@ -505,7 +506,7 @@ inspect_build_row_groups :: proc(
 	return nil
 }
 
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 join_dotted_path :: proc(ctx: ^Inspect_Ctx, parts: []string) -> (out: string, err: tape.Error) {
 	if len(parts) == 0 {
 		return "", nil
@@ -538,7 +539,7 @@ join_dotted_path :: proc(ctx: ^Inspect_Ctx, parts: []string) -> (out: string, er
 	return string(buf), nil
 }
 
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 format_logical_type :: proc(ctx: ^Inspect_Ctx, se: ^Schema_Element) -> (string, tape.Error) {
 	if se.logical.kind != .None {
 		switch se.logical.kind {
@@ -586,7 +587,7 @@ format_logical_type :: proc(ctx: ^Inspect_Ctx, se: ^Schema_Element) -> (string, 
 	return "", nil
 }
 
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 format_decimal_type :: proc(ctx: ^Inspect_Ctx, prec, sc: i32) -> (string, tape.Error) {
 	buf: [64]u8
 	w := 0
@@ -601,7 +602,7 @@ format_decimal_type :: proc(ctx: ^Inspect_Ctx, prec, sc: i32) -> (string, tape.E
 	return clone_budgeted_str(ctx, string(buf[:w]))
 }
 
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 format_time_type :: proc(ctx: ^Inspect_Ctx, prefix: string, unit: Time_Unit, is_utc: bool) -> (string, tape.Error) {
 	u_str := "MILLIS"
 	switch unit {
@@ -627,7 +628,7 @@ format_time_type :: proc(ctx: ^Inspect_Ctx, prefix: string, unit: Time_Unit, is_
 	return clone_budgeted_str(ctx, string(buf[:w]))
 }
 
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 format_int_type :: proc(ctx: ^Inspect_Ctx, bit_width: i8, is_signed: bool) -> (string, tape.Error) {
 	prefix := "INT" if is_signed else "UINT"
 	buf: [32]u8
@@ -642,7 +643,7 @@ format_int_type :: proc(ctx: ^Inspect_Ctx, bit_width: i8, is_signed: bool) -> (s
 	return clone_budgeted_str(ctx, string(buf[:w]))
 }
 
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 stat_bytes_len_ok :: proc "contextless" (se: ^Schema_Element, raw: []u8) -> bool {
 	#partial switch se.phys_type {
 	case .Boolean:              return len(raw) == 1
@@ -654,7 +655,7 @@ stat_bytes_len_ok :: proc "contextless" (se: ^Schema_Element, raw: []u8) -> bool
 	return false
 }
 
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 stat_is_nan :: proc "contextless" (se: ^Schema_Element, raw: []u8) -> bool #no_bounds_check {
 	// Invariant: exact length checks (`== 4` / `== 8`) dominate the unaligned loads below.
 	#partial switch se.phys_type {
@@ -669,7 +670,7 @@ stat_is_nan :: proc "contextless" (se: ^Schema_Element, raw: []u8) -> bool #no_b
 }
 
 // Invariant for `#no_bounds_check`: every unaligned load is dominated by an exact byte-length check (`== 1`/`== 4`/`== 8`).
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 compare_stat_bytes :: proc "contextless" (se: ^Schema_Element, is_legacy: bool, a_b, b_b: []u8) -> (cmp: int, ok: bool) #no_bounds_check {
 	if is_decimal_col(se) && (se.phys_type == .Byte_Array || se.phys_type == .Fixed_Len_Byte_Array) {
 		return 0, false
@@ -723,7 +724,7 @@ compare_stat_bytes :: proc "contextless" (se: ^Schema_Element, is_legacy: bool, 
 	return 0, false
 }
 
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 format_hex_bytes :: proc(ctx: ^Inspect_Ctx, raw: []u8) -> (out: string, err: tape.Error) {
 	if len(raw) > (max(int) - 2) / 2 {
 		return "", tape.Exceeded{at = 0, kind = .Memory}
@@ -743,7 +744,7 @@ format_hex_bytes :: proc(ctx: ^Inspect_Ctx, raw: []u8) -> (out: string, err: tap
 }
 
 // Invariant for `#no_bounds_check`: every unaligned load is dominated by an exact byte-length check (`== 1`/`== 4`/`== 8`).
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 format_stat_value :: proc(
 	ctx: ^Inspect_Ctx,
 	se: ^Schema_Element,

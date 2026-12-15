@@ -18,7 +18,7 @@ import ops_write "stury:lib/ops/write"
 @(private = "file")
 SHEET_NO_ARCHIVE_MSG :: "spreadsheet edit requires a document built from an .xlsx/.xlsm/.ods archive"
 
-@(require_results)
+@(require_results, optimization_mode = "favor_size")
 commit :: proc(
 	ov: ^edit.Overlay,
 	spec := Spec.Xlsx,
@@ -41,7 +41,7 @@ commit :: proc(
 	return {}, tape.Bad_Option{"spec"}
 }
 
-@(require_results)
+@(require_results, optimization_mode = "favor_size")
 commit_document :: proc(
 	ov: ^edit.Overlay,
 	spec := Spec.Xlsx,
@@ -96,7 +96,7 @@ sm_str :: #force_inline proc "contextless" (sm: ^tape.Sheet_Map_View, lo, n: u32
 	return string(sm.bytes[lo:][:n])
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 sheet_options_from_map :: proc "contextless" (sm: ^tape.Sheet_Map_View) -> Sheet_Options {
 	flags: Sheet_Flags
 	if .Skip_Hidden_Sheets in sm.flags { flags += {.Skip_Hidden_Sheets} }
@@ -120,7 +120,7 @@ entry_phys_col :: #force_inline proc "contextless" (sm: ^tape.Sheet_Map_View, en
 	return entry.col_offset + u32(ci)
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 find_sheet_formula :: proc "contextless" (formulas: []tape.Sheet_Formula, row_num, col: u32) -> (tape.Sheet_Formula, bool) {
 	lo, hi := 0, len(formulas)
 	for lo < hi {
@@ -138,7 +138,7 @@ find_sheet_formula :: proc "contextless" (formulas: []tape.Sheet_Formula, row_nu
 	return {}, false
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 sheet_row_has_formula :: proc "contextless" (formulas: []tape.Sheet_Formula, row_num: u32) -> (has_any, has_master: bool) {
 	lo, hi := 0, len(formulas)
 	for lo < hi {
@@ -158,7 +158,7 @@ sheet_row_has_formula :: proc "contextless" (formulas: []tape.Sheet_Formula, row
 	return has_any, has_master
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 sheet_row_overlaps_merge :: proc "contextless" (merges: []tape.Sheet_Merge, row_num: u32) -> bool {
 	for m in merges {
 		if row_num >= m.row_lo && row_num <= m.row_hi {
@@ -168,7 +168,7 @@ sheet_row_overlaps_merge :: proc "contextless" (merges: []tape.Sheet_Merge, row_
 	return false
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 date_kind_from_tag_name :: proc "contextless" (tag: string) -> tape.Date_Kind {
 	for name, dk in tape.DATE_NAMES {
 		if dk != .None && name == tag {
@@ -178,7 +178,7 @@ date_kind_from_tag_name :: proc "contextless" (tag: string) -> tape.Date_Kind {
 	return .None
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 extract_base_cell_val :: proc(
 	doc: ^tape.Document,
 	at: tape.Node_Index,
@@ -238,7 +238,7 @@ extract_base_cell_val :: proc(
 	return {}, edit.refuse(.Unspellable_Value, "unsupported spreadsheet cell value")
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 strip_formula_prefix :: proc "contextless" (raw: string) -> string {
 	s := strip_ods_formula_ns(raw)
 	if len(s) > 0 && s[0] == '=' {
@@ -247,7 +247,7 @@ strip_formula_prefix :: proc "contextless" (raw: string) -> string {
 	return s
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 extract_cell_patch :: proc(
 	ov: ^edit.Overlay,
 	h: edit.Handle,
@@ -388,7 +388,7 @@ extract_cell_patch :: proc(
 	return cp, nil
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 collect_sheet_headers :: proc(
 	doc: ^tape.Document,
 	sm: ^tape.Sheet_Map_View,
@@ -414,7 +414,7 @@ collect_sheet_headers :: proc(
 	return nil
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 handle_is_dirty :: proc(ov: ^edit.Overlay, h: edit.Handle) -> bool {
 	if h == edit.NO_HANDLE {
 		return false
@@ -426,7 +426,7 @@ handle_is_dirty :: proc(ov: ^edit.Overlay, h: edit.Handle) -> bool {
 	return n.state != .Ancestor || n.has_edits || len(n.facts) > 0
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 plan_sheet_edits :: proc(
 	ov: ^edit.Overlay,
 	sm: ^tape.Sheet_Map_View,
@@ -869,7 +869,7 @@ plan_sheet_edits :: proc(
 	return nil
 }
 
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 put_patched_part :: proc(
 	patched_parts: ^map[string][]u8,
 	name: string,
@@ -889,7 +889,7 @@ put_patched_part :: proc(
 	return nil
 }
 
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 extract_zip_part :: proc(
 	z: ^Zip_Archive,
 	e: ^Zip_Entry,
@@ -910,7 +910,7 @@ extract_zip_part :: proc(
 	return b, nil
 }
 
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 patch_xlsx_sheet_comments :: proc(
 	z: ^Zip_Archive,
 	sheet_target: string,
@@ -1152,7 +1152,7 @@ patch_xlsx_sheet_comments :: proc(
 	return nil
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 xlsx_sheet_has_unsafe_compact_rels :: proc(
 	z: ^Zip_Archive,
 	sheet_target: string,
@@ -1188,7 +1188,7 @@ xlsx_sheet_has_unsafe_compact_rels :: proc(
 	return false, nil
 }
 
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 validate_edit_sheet_name :: proc "contextless" (spec: Spec, name: string) -> edit.Error {
 	switch spec {
 	case .Xlsx:
@@ -1203,7 +1203,7 @@ validate_edit_sheet_name :: proc "contextless" (spec: Spec, name: string) -> edi
 	return nil
 }
 
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 build_sheet_patch_plans :: proc(
 	ov: ^edit.Overlay,
 	sm: ^tape.Sheet_Map_View,
@@ -1356,7 +1356,7 @@ build_sheet_patch_plans :: proc(
 	return false, nil
 }
 
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 commit_ods :: proc(
 	ov: ^edit.Overlay,
 	opts: edit.Options,
@@ -1469,7 +1469,7 @@ commit_ods :: proc(
 	return edit.Commit_Result{bytes = out_bytes, allocator = allocator}, nil
 }
 
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 commit_xlsx :: proc(
 	ov: ^edit.Overlay,
 	opts: edit.Options,

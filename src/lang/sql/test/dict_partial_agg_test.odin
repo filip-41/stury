@@ -7,6 +7,7 @@ import "stury:engine"
 import "stury:formats/json"
 import "stury:formats/parquet"
 import "stury:lang/sql"
+import "stury:host"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:stury"
@@ -199,10 +200,10 @@ sql_dict_partial_groupby_thresholds_and_parity :: proc(t: ^testing.T) {
 sql_dict_partial_groupby_bypass_past_080_after_100k_and_parquet_e2e :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// 1. Multi-batch > 0.80 distinct ratio bypass after 100k rows:
-	//    Batch 1: 50,000 rows, D = 45,000 keys ("g00000".."g44999") -> 0.90 distinct ratio (<100k rows).
-	//    Batch 2: 50,000 rows, D = 45,000 keys ("g45000".."g89999") -> crosses 100k rows with 0.90 distinct ratio -> triggers bypass!
-	//    Batch 3: 10,000 rows, D = 9,000 keys overlapping "g00000".."g00999" + new "g90000".."g97999" -> hits cross-batch bypass immediately
+	// 1. Multi-batch > 0.80 distinct ratio bypass after `dict_bypass_min_rows`:
+	//    Batch 1: 1,024 rows, D = 900 keys ("g000000".."g000899") -> 0.879 distinct ratio (< 2,000 rows).
+	//    Batch 2: 1,280 rows, D = 1,100 keys ("g000900".."g001999") -> crosses 2,000 rows with > 0.80 ratio -> mid-batch bailout at row 1,024!
+	//    Batch 3: 512 rows, D = 450 keys overlapping "g000000".."g000099" + new "g002000".."g002349" -> hits cross-batch bypass immediately
 	//             AND verifies global key merge (never retains narrow i8/i16 local dict IDs across batches!).
 	{
 		fmt_json := json.as(.Json)
@@ -220,6 +221,10 @@ sql_dict_partial_groupby_bypass_past_080_after_100k_and_parquet_e2e :: proc(t: ^
 		run: sql.Run
 		testing.expect_value(t, sql.run_init(&run, prog, &h), sql.Run_End.Done)
 		defer sql.run_destroy(&run)
+		when ODIN_TEST {
+			run.dict_bypass_min_rows = 2_000
+			run.dict_bypass_check_min = 256
+		}
 
 		make_and_feed :: proc(t: ^testing.T, r: ^sql.Run, f: ^tape.Format, nrows, dlen, base_idx: int, overlap_n: int) {
 			slab := make([dynamic]u8); defer delete(slab)
@@ -246,9 +251,9 @@ sql_dict_partial_groupby_bypass_past_080_after_100k_and_parquet_e2e :: proc(t: ^
 			testing.expect_value(t, sql.feed_column_batch(r, &b), sql.Run_End.Done)
 		}
 
-		make_and_feed(t, &run, fmt_json, 50_000, 45_000, 0, 0)
-		make_and_feed(t, &run, fmt_json, 50_000, 45_000, 45_000, 0)
-		make_and_feed(t, &run, fmt_json, 10_000, 9_000, 90_000, 1_000)
+		make_and_feed(t, &run, fmt_json, 1_024, 900, 0, 0)
+		make_and_feed(t, &run, fmt_json, 1_280, 1_100, 900, 0)
+		make_and_feed(t, &run, fmt_json, 512, 450, 2_000, 100)
 
 		Count_Ctx :: struct {
 			h:      ^query.Heap,
@@ -270,9 +275,9 @@ sql_dict_partial_groupby_bypass_past_080_after_100k_and_parquet_e2e :: proc(t: ^
 			return true
 		}
 		testing.expect_value(t, sql.run_finish(&run, cb, &cctx), sql.Run_End.Done)
-		// Total unique groups: 45,000 + 45,000 + 8,000 = 98,000; total rows: 110,000.
-		testing.expect_value(t, cctx.groups, 98_000)
-		testing.expect_value(t, cctx.total, i64(110_000))
+		// Total unique groups: 900 + 1,100 + 350 = 2,350; total rows: 1,024 + 1,280 + 512 = 2,816.
+		testing.expect_value(t, cctx.groups, 2_350)
+		testing.expect_value(t, cctx.total, i64(2_816))
 	}
 
 	// 2. End-to-end Parquet + SQL (`stury.sql_eval`) with dictionary-encoded columns across RowGroups + WHERE filter.
@@ -328,5 +333,135 @@ sql_dict_partial_groupby_bypass_past_080_after_100k_and_parquet_e2e :: proc(t: ^
 		for i in 0 ..< min(len(pq_rows), len(json_rows)) {
 			testing.expect_value(t, pq_rows[i], json_rows[i])
 		}
+	}
+}
+
+@(test)
+sql_column_batch_owned_names_and_parquet_groupby_uaf_regression :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Freed heap-allocated `batch.names` + `batch.src` before `sql.run_finish` (ASan UAF guard)
+	//    across long (>8 byte) and short column names on both dict and non-dict Column_Batches.
+	fmt_json := json.as(.Json)
+	for use_dicts in ([2]bool{false, true}) {
+		for col_name in ([2]string{"country_code", "cc"}) {
+			sql_text := fmt.aprintf("SELECT %s, COUNT(*) AS n FROM _ GROUP BY %s ORDER BY %s", col_name, col_name, col_name)
+			defer delete(sql_text)
+			prog, cerr := sql.compile(sql_text, {permissive = true})
+			testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+			defer sql.destroy_program(prog)
+			testing.expect(t, prog.plan.hints.column_agg.active)
+
+			h: query.Heap
+			query.heap_init(&h, context.allocator)
+			defer {
+				testing.expect_value(t, query.heap_live(&h), u64(0))
+				query.heap_destroy(&h)
+			}
+			run: sql.Run
+			testing.expect_value(t, sql.run_init(&run, prog, &h), sql.Run_End.Done)
+			defer sql.run_destroy(&run)
+
+			// Feed two batches whose `names` and `src` slabs are poisoned and freed before `run_finish`.
+			for batch_vals in ([2][3]string{{"US", "PL", "US"}, {"DE", "PL", "US"}}) {
+				slab := make([dynamic]u8)
+				dn := [3]tape.Node{
+					append_batch_str(&slab, "DE"),
+					append_batch_str(&slab, "PL"),
+					append_batch_str(&slab, "US"),
+				}
+				col_nodes := make([]tape.Node, len(batch_vals))
+				col_ids := make([]u32, len(batch_vals))
+				for s, ri in batch_vals {
+					id: u32 = 0 if s == "DE" else (1 if s == "PL" else 2)
+					col_ids[ri] = id
+					col_nodes[ri] = dn[id]
+				}
+				heap_name := strings.clone(col_name)
+				names := make([]string, 1)
+				names[0] = heap_name
+				cols := [1][]tape.Node{col_nodes}
+				dicts := [1]tape.Column_Dict{{nodes = dn[:], ids = col_ids}}
+				b := tape.Column_Batch{
+					format = fmt_json,
+					src    = slab[:],
+					names  = names,
+					cols   = cols[:],
+					dicts  = dicts[:] if use_dicts else nil,
+					nrows  = len(batch_vals),
+				}
+				testing.expect_value(t, sql.feed_column_batch(&run, &b), sql.Run_End.Done)
+
+				// Poison and free both `names` and `slab` BEFORE `sql.run_finish`.
+				for &ch in transmute([]u8)heap_name { ch = 'X' }
+				delete(heap_name)
+				delete(names)
+				for &ch in slab { ch = 0xAA }
+				delete(slab)
+				delete(col_nodes)
+				delete(col_ids)
+			}
+
+			col := Collected{h = &h, rows = make([dynamic]string), alloc = context.allocator}
+			defer destroy_collected(&col)
+			testing.expect_value(t, sql.run_finish(&run, collect_cb, &col), sql.Run_End.Done)
+			testing.expect_value(t, len(col.rows), 3)
+			if len(col.rows) == 3 {
+				want0 := fmt.aprintf(`{{"%s":"DE","n":1}}`, col_name); defer delete(want0)
+				want1 := fmt.aprintf(`{{"%s":"PL","n":2}}`, col_name); defer delete(want1)
+				want2 := fmt.aprintf(`{{"%s":"US","n":3}}`, col_name); defer delete(want2)
+				testing.expect_value(t, col.rows[0], want0)
+				testing.expect_value(t, col.rows[1], want1)
+				testing.expect_value(t, col.rows[2], want2)
+			}
+		}
+	}
+
+	// 2. End-to-end Parquet `GROUP BY` (no WHERE, multi-RG parallel, dict-encoded, long >8 byte column name `country_code`).
+	sb := strings.builder_make(); defer strings.builder_destroy(&sb)
+	strings.write_byte(&sb, '[')
+	codes := [4]string{"DE", "FR", "PL", "US"}
+	for i in 0 ..< 120 {
+		if i > 0 { strings.write_byte(&sb, ',') }
+		fmt.sbprintf(&sb, `{{"country_code":"%s","v":%d}}`, codes[i % 4], i + 1)
+	}
+	strings.write_byte(&sb, ']')
+	json_bytes := transmute([]u8)strings.to_string(sb)
+	jdoc, jerr := json.build(json_bytes)
+	testing.expect_value(t, jerr, nil)
+	defer tape.destroy(&jdoc)
+
+	pq, _, werr := parquet.write(&jdoc, .Parquet, {}, {row_group_rows = 30, use_dictionary = true})
+	testing.expect_value(t, werr, nil)
+	defer delete(pq)
+
+	pool: host.Pool
+	host.pool_init(&pool, 4)
+	defer host.pool_destroy(&pool)
+
+	emit_rows :: proc(data: rawptr, v: []u8) -> bool {
+		out := (^[dynamic]string)(data)
+		append(out, strings.clone(string(v)))
+		return true
+	}
+
+	prog, cerr := stury.sql_compile("SELECT country_code, COUNT(*) AS n FROM _ GROUP BY country_code ORDER BY country_code")
+	testing.expect_value(t, cerr.kind, sql.Error_Kind.None)
+	defer stury.sql_destroy(prog)
+
+	want := make([dynamic]string)
+	defer { for s in want { delete(s) }; delete(want) }
+	res_js := stury.sql_eval(prog, json_bytes, engine.spec_of_id(.Json), emit_rows, &want)
+	defer stury.sql_eval_result_destroy(&res_js)
+	testing.expect_value(t, res_js.err, stury.Query_Error.None)
+
+	got := make([dynamic]string)
+	defer { for s in got { delete(s) }; delete(got) }
+	res_pq := stury.sql_eval(prog, pq, engine.spec_of_id(.Parquet), emit_rows, &got, {framing = .Elements, read = {runner = &pool.runner}})
+	defer stury.sql_eval_result_destroy(&res_pq)
+	testing.expect_value(t, res_pq.err, stury.Query_Error.None)
+	testing.expect_value(t, len(got), len(want))
+	for i in 0 ..< min(len(got), len(want)) {
+		testing.expect_value(t, got[i], want[i])
 	}
 }

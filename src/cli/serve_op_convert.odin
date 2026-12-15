@@ -9,7 +9,7 @@ import "stury:lib/core/tape"
 
 // Convert and format (`convert` | `fmt`) for `stury serve`.
 
-@(private)
+@(private, optimization_mode = "favor_size")
 handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, is_fmt: bool, alloc: runtime.Allocator, req_cancel: ^u32 = nil, req_timed_out: ^u32 = nil) {
 	if req_timed_out != nil && sync.atomic_load(req_timed_out) != 0 {
 		serve_write_error(w, id_raw, "TIMEOUT", "convert execution deadline exceeded", alloc = alloc)

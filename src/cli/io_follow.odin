@@ -23,11 +23,13 @@ FOLLOW_POLL_MS :: i32(25)
 follow_stop_flag: i32
 
 // Signals an active `--follow` loop to stop (primarily for tests).
+@(optimization_mode = "favor_size")
 follow_request_stop :: proc() {
 	sync.atomic_store(&follow_stop_flag, 1)
 }
 
 // Clears the `--follow` stop flag.
+@(optimization_mode = "favor_size")
 follow_reset_stop :: proc() {
 	sync.atomic_store(&follow_stop_flag, 0)
 }
@@ -74,13 +76,13 @@ Follow_Source :: struct {
 	alloc:         runtime.Allocator,
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 follow_format_supported :: proc "contextless" (fe: engine.Format_Entry) -> bool {
 	return .Concat_Promote in fe.caps || .Tabular_Header in fe.caps
 }
 
 // Returns true when `path` contains glob metacharacters (`*`, `?`, or `[`).
-@(private)
+@(private, optimization_mode = "favor_size")
 follow_is_glob_pattern :: proc "contextless" (path: string) -> bool {
 	for b in transmute([]u8)path {
 		if b == '*' || b == '?' || b == '[' {
@@ -91,7 +93,7 @@ follow_is_glob_pattern :: proc "contextless" (path: string) -> bool {
 }
 
 // Validates `--follow` flag combinations, file/dir/glob targets, compression, and input format.
-@(private)
+@(private, optimization_mode = "favor_size")
 validate_follow_options :: proc(o: ^Options) -> string {
 	a := o.allocator
 	if o.command != .Run {
@@ -158,7 +160,7 @@ validate_follow_options :: proc(o: ^Options) -> string {
 	return ""
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 follow_pos_advance :: proc "contextless" (pos: Follow_Pos, span: []u8) -> Follow_Pos {
 	p := pos
 	for b in span {
@@ -172,7 +174,7 @@ follow_pos_advance :: proc "contextless" (pos: Follow_Pos, span: []u8) -> Follow
 	return p
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 follow_record_line :: proc "contextless" (win_pos: Follow_Pos, buf: []u8, rel_hi: int) -> i64 {
 	if rel_hi <= 0 {
 		return i64(win_pos.line) + 1
@@ -185,7 +187,7 @@ follow_record_line :: proc "contextless" (win_pos: Follow_Pos, buf: []u8, rel_hi
 	return i64(end_pos.line) + 1
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 adjust_window_err :: proc "contextless" (err: tape.Error, win_from: u64) -> tape.Error {
 	if f, is_f := err.(tape.Fault); is_f && f.at != tape.NO_BYTE && f.at >= win_from {
 		f.at -= win_from
@@ -198,7 +200,7 @@ adjust_window_err :: proc "contextless" (err: tape.Error, win_from: u64) -> tape
 	return err
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 set_doc_origin :: proc(doc: ^tape.Document, origin: tape.Origin) {
 	if doc.ext == nil {
 		ext, err := tape.ext_make({}, doc.allocator)
@@ -210,7 +212,7 @@ set_doc_origin :: proc(doc: ^tape.Document, origin: tape.Origin) {
 	doc.ext.origin = origin
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 follow_source_open :: proc(path: string, stderr_w: io.Writer, alloc: runtime.Allocator) -> (fs: Follow_Source, stopped, ok: bool) {
 	f, ferr := open_input_path(path, alloc)
 	if ferr != nil {
@@ -239,7 +241,7 @@ follow_source_open :: proc(path: string, stderr_w: io.Writer, alloc: runtime.All
 	return {path = path, file = f, is_regular = is_reg, is_named_fifo = is_fifo, id = id, alloc = alloc}, false, true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 follow_source_close :: proc(fs: ^Follow_Source) {
 	if fs != nil && fs.file != nil {
 		os.close(fs.file)
@@ -247,7 +249,7 @@ follow_source_close :: proc(fs: ^Follow_Source) {
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 follow_flush_outputs :: proc(worker: ^Query_Worker, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator) -> int {
 	if osink.failed {
 		return report_out_stream_error(osink, stderr_w)
@@ -267,7 +269,7 @@ follow_flush_outputs :: proc(worker: ^Query_Worker, osink: ^Out_Stream, stderr_w
 	return EXIT_OK
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 follow_try_read_chunk :: proc(fs: ^Follow_Source, buf: ^[dynamic]u8, chunk: []u8, osink: ^Out_Stream = nil) -> (got: bool, eof: bool, status: Follow_Fill_Status) {
 	for {
 		n, err := os.read(fs.file, chunk)
@@ -294,7 +296,7 @@ follow_try_read_chunk :: proc(fs: ^Follow_Source, buf: ^[dynamic]u8, chunk: []u8
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 follow_source_fill :: proc(
 	fs: ^Follow_Source,
 	buf: ^[dynamic]u8,
@@ -404,7 +406,7 @@ follow_source_fill :: proc(
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 follow_eval_outcome :: proc(
 	o: ^Options,
 	sh: ^Shared_Query_State,
@@ -434,7 +436,7 @@ follow_eval_outcome :: proc(
 }
 
 // Evaluates a single owned `val` across JQ, JSONPath, or SQL under `--follow` and handles outcomes.
-@(private)
+@(private, optimization_mode = "favor_size")
 follow_eval_value :: proc(
 	o: ^Options,
 	sh: ^Shared_Query_State,
@@ -480,7 +482,7 @@ follow_eval_value :: proc(
 	return follow_eval_outcome(o, sh, worker, osink, ee, disp, raw, sp, stderr_w, alloc)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 follow_eval_raw_line :: proc(
 	o: ^Options,
 	sh: ^Shared_Query_State,

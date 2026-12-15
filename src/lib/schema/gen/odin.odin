@@ -29,6 +29,7 @@ Error :: union {
 	runtime.Allocator_Error,
 }
 
+@(optimization_mode = "favor_size")
 error_destroy :: proc(err: Error, allocator := context.allocator) {
 	ge, ok := err.(Gen_Error)
 	if !ok || !ge.owned { return }
@@ -39,7 +40,7 @@ error_destroy :: proc(err: Error, allocator := context.allocator) {
 
 // The Odin source of package `package_name` holding the types of `d`'s values. A refusal is a `Gen_Error` with the
 // keyword as `operand` and the place in the schema as `pointer`, freed with `error_destroy(err, allocator)`.
-@(require_results)
+@(require_results, optimization_mode = "favor_size")
 write_odin :: proc(d: ^rules.Description, package_name: string, format_assert := false, allocator := context.allocator) -> (string, Error) {
 	watch := Refused_Memory{backing = allocator}
 	backing := runtime.Allocator{refused_memory_proc, &watch}
@@ -102,7 +103,7 @@ write_odin :: proc(d: ^rules.Description, package_name: string, format_assert :=
 @(private = "file")
 Refused_Memory :: struct { backing: runtime.Allocator, refused: bool }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 refused_memory_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
 	w := (^Refused_Memory)(data)
 	out, err := w.backing.procedure(w.backing.data, mode, size, alignment, old_memory, old_size, loc)
@@ -112,7 +113,7 @@ refused_memory_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, al
 	return out, err
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 generated_error :: proc(kind: Error_Kind, keyword, message: string, path: []tape.Step, allocator: runtime.Allocator) -> Error {
 	ptr, op, msg: string
 	err: runtime.Allocator_Error
@@ -220,7 +221,7 @@ Source :: struct {
 	memory:        ^Refused_Memory,
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 root_spelled :: proc(d: ^rules.Description, format_assert: bool, hint: string, a, backing: runtime.Allocator, memory: ^Refused_Memory) -> (s: Source, root: Spelled) {
 	s = Source {
 		d = d, format_assert = format_assert, has_bytes = rules.description_uses_bytes(d),
@@ -237,12 +238,12 @@ root_spelled :: proc(d: ^rules.Description, format_assert: bool, hint: string, a
 	return s, s.res
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 part_of :: proc "contextless" (s: ^Source, i: rules.Node_Index, kind: Maybe(rules.Kind) = nil) -> Odin_Part {
 	return {i, kind, s.whole > 0 && s.d.nodes[i].kinds & {.Array, .Object} != {}}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 odin_refuse :: proc(s: ^Source, keyword: string) {
 	if s.refused.kind == .None {
 		s.refused = {kind = .Unsupported, keyword = keyword, path = slice.clone(s.path[:], s.a)}
@@ -250,14 +251,14 @@ odin_refuse :: proc(s: ^Source, keyword: string) {
 }
 
 // Refuses `keyword` and ends the frame on top with no type.
-@(private)
+@(private, optimization_mode = "favor_size")
 frame_refused :: proc(s: ^Source, keyword: string) {
 	odin_refuse(s, keyword)
 	s.res = {decl = -1}
 	pop(&s.frames)
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 odin_run :: proc(s: ^Source) {
 	for len(s.frames) > 0 && !s.memory.refused {
 		fi := len(s.frames) - 1
@@ -273,7 +274,7 @@ odin_run :: proc(s: ^Source) {
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 null_type :: proc(s: ^Source) -> string {
 	if s.null_type == "" {
 		s.null_type = odin_unique(&s.taken, "Null", s.a)
@@ -288,17 +289,17 @@ CARRIED := #partial [rules.String_Format]string{.Date_Time = "time.Time", .Uuid 
 @(private, rodata)
 KIND_NAMES := [rules.Kind]string{.Null = "Null", .Bool = "Bool", .Integer = "Integer", .Number = "Number", .String = "String", .Bytes = "Bytes", .Array = "List", .Object = "Object"}
 
-@(private)
+@(private, optimization_mode = "favor_size")
 odin_member_type :: proc(s: ^Source, v: Spelled) -> string {
 	return strings.concatenate({"^", v.type}, s.a) if (v.decl >= 0 && s.decls[v.decl].open) else odin_held_type(v, s.a)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 odin_held_type :: proc(v: Spelled, a: runtime.Allocator) -> string {
 	return strings.concatenate({"Maybe(", v.type, ")"}, a) if v.null else v.type
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 odin_declare :: proc(s: ^Source, part: Odin_Part, hint: string) -> int {
 	name := spelled_as_is(s.d.names[part.node] or_else s.d.nodes[part.node].title, true, s.a) if part.kind == nil else ""
 	if _, err := append(&s.decls, Decl{name = odin_unique(&s.taken, name if name != "" else hint, s.a), open = true}); err != nil {
@@ -310,7 +311,7 @@ odin_declare :: proc(s: ^Source, part: Odin_Part, hint: string) -> int {
 	return idx
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 odin_unique :: proc(taken: ^map[string]bool, name: string, a: runtime.Allocator) -> string {
 	out := name
 	ibuf: [24]u8 = ---
@@ -323,7 +324,7 @@ odin_unique :: proc(taken: ^map[string]bool, name: string, a: runtime.Allocator)
 	return out
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 spelled_as_is :: proc(text: string, type: bool, a: runtime.Allocator) -> string {
 	b := strings.builder_make(a)
 	start, prev := true, u8(0)
@@ -348,7 +349,7 @@ spelled_as_is :: proc(text: string, type: bool, a: runtime.Allocator) -> string 
 // Converts `stem` to ASCII snake_case keeping `[a-zA-Z0-9_]`, collapsing runs of non-alphanumeric bytes to `_`,
 // trimming edge `_`, falling back to `"schema_types"` if empty/`"_"`, prefixing `"pkg_"` if starting with a digit,
 // and appending `"_types"` when the candidate collides with an Odin keyword or linked package name.
-@(require_results)
+@(require_results, optimization_mode = "favor_size")
 default_package_name :: proc(stem: string, allocator := context.allocator) -> (out: string, err: runtime.Allocator_Error) {
 	b, berr := strings.builder_make_len_cap(0, len(stem) * 2 + 16, allocator)
 	if berr != nil { return "", berr }
@@ -392,7 +393,7 @@ default_package_name :: proc(stem: string, allocator := context.allocator) -> (o
 	return full, nil
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 package_spelled :: proc(name: string) -> bool {
 	if name == "" || name == "_" || slice.contains(ODIN_KEYWORDS[:], name) || slice.contains(ODIN_PACKAGES[:], name) { return false }
 	for c, j in transmute([]u8)name {
@@ -422,7 +423,7 @@ ODIN_KEYWORDS := [?]string {
 	"transmute", "true", "typeid", "union", "using", "when", "where",
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 odin_comment :: proc(b: ^strings.Builder, indent, text: string, prefix := "") {
 	hex_digits := "0123456789abcdef"
 	rest, first := text, true
@@ -444,7 +445,7 @@ odin_comment :: proc(b: ^strings.Builder, indent, text: string, prefix := "") {
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 odin_put :: proc(b: ^strings.Builder, parts: ..string) {
 	for p in parts { strings.write_string(b, p) }
 }

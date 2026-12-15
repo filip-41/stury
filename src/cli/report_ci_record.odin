@@ -11,7 +11,7 @@ import "stury:lib/schema/schema"
 
 // Rule mapping and finding recorders.
 
-@(private)
+@(private, optimization_mode = "favor_size")
 ci_schema_rule :: proc(kind: model.Error_Kind, keyword: string) -> (code, rule_name: string) {
 	#partial switch kind {
 	case .Wrong_Kind:        return "schema.type", "Value does not match expected type"
@@ -45,7 +45,7 @@ ci_schema_rule :: proc(kind: model.Error_Kind, keyword: string) -> (code, rule_n
 	return "schema.check_failed", "Schema validation failed"
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 ci_filter_rule :: proc "contextless" (kind: engine.Filter_Error_Kind) -> (code, problem_code, rule_name: string) {
 	switch kind {
 	case .Unknown_Member:      return "filter.unknown_property", "unknown_property", "Filter references unknown property"
@@ -56,7 +56,7 @@ ci_filter_rule :: proc "contextless" (kind: engine.Filter_Error_Kind) -> (code, 
 }
 
 // Strips leading `"byte N: "` from binary parser messages so fingerprints stay offset-independent.
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 strip_byte_offset_prefix :: proc "contextless" (s: string) -> string {
 	if len(s) < 6 || s[:5] != "byte " { return s }
 	i := 5
@@ -69,7 +69,7 @@ strip_byte_offset_prefix :: proc "contextless" (s: string) -> string {
 }
 
 // Builds a line- and redaction-independent detail key for a schema error (never hashes instance values).
-@(private)
+@(private, optimization_mode = "favor_size")
 ci_schema_detail_key :: proc(kind: model.Error_Kind, keyword, expected: string, alloc: runtime.Allocator) -> (string, runtime.Allocator_Error) {
 	rhs := expected if expected != "" else model.error_code(kind)
 	if keyword == "" {
@@ -78,7 +78,7 @@ ci_schema_detail_key :: proc(kind: model.Error_Kind, keyword, expected: string, 
 	return strings.concatenate({keyword, ":", rhs}, alloc)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 ci_tape_finding_parts :: proc(
 	err: tape.Error,
 	src: []u8,
@@ -115,7 +115,7 @@ ci_tape_finding_parts :: proc(
 	return
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 ci_record_empty_json :: proc(r: ^CI_Report, file: string) -> bool {
 	return ci_report_push(r, {
 		code       = "parse.empty_input",
@@ -130,7 +130,7 @@ ci_record_empty_json :: proc(r: ^CI_Report, file: string) -> bool {
 	})
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 ci_record_tape_error :: proc(
 	r: ^CI_Report,
 	file: string,
@@ -180,7 +180,7 @@ ci_record_tape_error :: proc(
 	})
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 report_tape_error :: proc(
 	ci_rep: ^CI_Report,
 	stderr_w: io.Writer,
@@ -215,7 +215,7 @@ report_tape_error :: proc(
 	return true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 record_input_err_ci :: proc(
 	ci_rep: ^CI_Report,
 	bl_filter: ^Baseline_Filter,
@@ -259,7 +259,7 @@ record_input_err_ci :: proc(
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 report_stream_budget_ci :: proc(ci_rep: ^CI_Report, bl_filter: ^Baseline_Filter, stderr_w: io.Writer, alloc: runtime.Allocator) -> int {
 	msg := "stury: budget exceeded (<stdin>): input exceeds memory limit (--max-memory)\n"
 	if ci_rep != nil || bl_filter != nil {
@@ -271,7 +271,7 @@ report_stream_budget_ci :: proc(ci_rep: ^CI_Report, bl_filter: ^Baseline_Filter,
 	return EXIT_RUNTIME
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 open_stdin_byte_stream_ci :: proc(
 	ci_rep: ^CI_Report,
 	bl_filter: ^Baseline_Filter,
@@ -335,7 +335,7 @@ open_stdin_byte_stream_ci :: proc(
 	return bs, true, false
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 read_input_view_ci :: proc(
 	ci_rep: ^CI_Report,
 	path: string,
@@ -368,7 +368,7 @@ read_input_view_ci :: proc(
 	return v, false
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 ci_record_schema_errors :: proc(
 	r: ^CI_Report,
 	file: string,
@@ -466,7 +466,7 @@ ci_record_schema_errors :: proc(
 	return true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 ci_record_filter_errors :: proc(
 	r: ^CI_Report,
 	file: string,
@@ -510,7 +510,7 @@ ci_record_filter_errors :: proc(
 	return true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 ci_record_compat_findings :: proc(
 	r: ^CI_Report,
 	o: ^Options,
@@ -629,7 +629,7 @@ ci_record_compat_findings :: proc(
 }
 
 // Returns the 1-based `(line, col)` of the first byte where `orig` and `data` differ.
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 ci_first_diff_pos :: proc(orig, data: []u8) -> (line, col: int) {
 	n := min(len(orig), len(data))
 	diff := n
@@ -644,7 +644,7 @@ ci_first_diff_pos :: proc(orig, data: []u8) -> (line, col: int) {
 	return int(pl.line), int(pl.col)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 ci_record_check_diff :: proc(
 	r: ^CI_Report,
 	code, rule_name, file, display, check_msg: string,

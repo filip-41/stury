@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:strings"
 import "stury:engine"
 
+@(optimization_mode = "favor_size")
 glob_of :: proc(text: string) -> (g: Glob) {
 	p := text
 	if strings.has_prefix(p, "!") {
@@ -19,6 +20,7 @@ glob_of :: proc(text: string) -> (g: Glob) {
 	return g
 }
 
+@(optimization_mode = "favor_size")
 glob_matches :: proc(g: Glob, rel: string, dir: bool, ignore_case := DEFAULT_IGNORE_CASE) -> bool {
 	if g.pattern == "" {
 		return false
@@ -30,6 +32,7 @@ glob_matches :: proc(g: Glob, rel: string, dir: bool, ignore_case := DEFAULT_IGN
 	return glob_match(g.pattern, target, ignore_case)
 }
 
+@(optimization_mode = "favor_size")
 glob_match :: proc(p, s: string, ignore_case := DEFAULT_IGNORE_CASE) -> bool {
 	pi, si := 0, 0
 	seg := true
@@ -119,7 +122,7 @@ fold_ascii :: #force_inline proc "contextless" (c: byte) -> byte {
 
 // Length of a `[...]` class at the start of `p`, or 0 when unclosed.
 // `!` or `^` after `[` negates the class; a literal `]` right after `[` or `[!` is a member.
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 class_end :: proc(p: string) -> int {
 	if len(p) < 2 || p[0] != '[' {
 		return 0
@@ -143,7 +146,7 @@ class_end :: proc(p: string) -> int {
 	return 0
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 class_match :: proc(p: string, c: byte, ignore_case: bool) -> bool {
 	end := class_end(p) - 1
 	negated := p[1] == '!' || p[1] == '^'
@@ -184,7 +187,7 @@ class_match :: proc(p: string, c: byte, ignore_case: bool) -> bool {
 	return in_class != negated
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 glob_matches_dir_ancestor :: proc(g: Glob, rel: string, ignore_case: bool) -> bool {
 	for i := 0; i < len(rel); i += 1 {
 		if rel[i] == '/' && glob_matches(g, rel[:i], true, ignore_case) {
@@ -194,7 +197,7 @@ glob_matches_dir_ancestor :: proc(g: Glob, rel: string, ignore_case: bool) -> bo
 	return false
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 cfg_dir_excluded :: proc(excludes: []Glob, cfg_rel: string) -> bool {
 	for g in excludes {
 		if g.negated { return false }
@@ -214,7 +217,7 @@ cfg_dir_excluded :: proc(excludes: []Glob, cfg_rel: string) -> bool {
 	return false
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 cfg_file_excluded :: proc(excludes: []Glob, cfg_rel: string) -> bool {
 	#reverse for g in excludes {
 		if glob_matches(g, cfg_rel, false, DEFAULT_IGNORE_CASE) || (g.dir_only && glob_matches_dir_ancestor(g, cfg_rel, DEFAULT_IGNORE_CASE)) {
@@ -224,7 +227,7 @@ cfg_file_excluded :: proc(excludes: []Glob, cfg_rel: string) -> bool {
 	return false
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 cfg_file_included :: proc(includes: []Glob, cfg_rel: string) -> bool {
 	has_pos := false
 	for g in includes {
@@ -238,7 +241,7 @@ cfg_file_included :: proc(includes: []Glob, cfg_rel: string) -> bool {
 	return !has_pos
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 walk_cli_globs_allow :: proc(globs: []Glob, rel: string) -> bool {
 	#reverse for g in globs {
 		if glob_matches(g, rel, false, DEFAULT_IGNORE_CASE) {
@@ -251,7 +254,7 @@ walk_cli_globs_allow :: proc(globs: []Glob, rel: string) -> bool {
 	return false
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 walk_match_filter_rel :: proc(cfg: ^Project_Config, cfg_rel: string) -> (idx: int, ok: bool) {
 	if cfg == nil || !cfg.loaded || cfg_rel == "" { return -1, false }
 	#reverse for &fl, fi in cfg.filters {
@@ -277,7 +280,7 @@ walk_match_filter_rel :: proc(cfg: ^Project_Config, cfg_rel: string) -> (idx: in
 	return -1, false
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 walk_match_named_filter :: proc(cfg: ^Project_Config, path: string, alloc: runtime.Allocator) -> (idx: int, ok: bool) {
 	if cfg == nil || !cfg.loaded || len(cfg.filters) == 0 { return -1, false }
 	// If path is already a recognized data format or bound by a rule's format, treat it as data.
@@ -290,7 +293,7 @@ walk_match_named_filter :: proc(cfg: ^Project_Config, path: string, alloc: runti
 	return walk_match_filter_rel(cfg, rel)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 walk_reads :: proc(w: ^Walker, rel, name, cfg_rel: string) -> bool {
 	dir_matched := false
 	#reverse for g in w.globs {
@@ -342,7 +345,7 @@ walk_reads :: proc(w: ^Walker, rel, name, cfg_rel: string) -> bool {
 	return walk_matches_from(sp, fr, w.from_spec, w.from_framing, w.seq)
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 walk_matches_from :: proc(file_sp: engine.Spec, file_fr: engine.Framing, want_sp: engine.Spec, want_fr: engine.Framing, seq := false) -> bool {
 	fe, fok := engine.entry_of_spec(file_sp)
 	we, wok := engine.entry_of_spec(want_sp)
@@ -370,7 +373,7 @@ walk_matches_from :: proc(file_sp: engine.Spec, file_fr: engine.Framing, want_sp
 	return true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 last_negated :: proc(globs: []Glob, rel: string, dir: bool, ignore_case: bool) -> bool {
 	#reverse for g in globs {
 		if glob_matches(g, rel, dir, ignore_case) {

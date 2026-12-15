@@ -29,7 +29,7 @@ sub_checker_begin :: proc(
 	sub.buffering_choice, sub.choice_sink_fo = h.buffering_choice, -1
 	sub.parent, sub.parent_owner, sub.parent_inst_owner, sub.parent_extra = h, owner, inst_owner, extra_path
 	sub.sql_active = false
-	sub.nest_depth, sub.sub_level, sub.at_bias, sub.subwalk_fn, sub.verdicts, sub.repeat_probe = nest_depth, h.sub_level + 1, at_bias, h.subwalk_fn, h.verdicts, nil
+	sub.nest_depth, sub.sub_level, sub.at_bias, sub.subwalk_fn, sub.subwalk_target, sub.verdicts, sub.repeat_probe = nest_depth, h.sub_level + 1, at_bias, h.subwalk_fn, h.subwalk_target, h.verdicts, nil
 }
 
 @(private)

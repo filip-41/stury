@@ -12,7 +12,7 @@ import "stury:lib/schema/schema"
 
 // Model compilation and JSON Schema export for `stury.toml`.
 
-@(private)
+@(private, optimization_mode = "favor_size")
 compile_config_model :: proc(alloc: runtime.Allocator) -> (m: model.Model(Config_File), ok: bool) {
 	reg: model.Registry
 	defer model.destroy(&reg)
@@ -54,6 +54,7 @@ compile_config_model :: proc(alloc: runtime.Allocator) -> (m: model.Model(Config
 }
 
 // Generates the canonical JSON Schema document for `stury.toml` directly from `Config_File`.
+@(optimization_mode = "favor_size")
 config_schema_json :: proc(alloc := context.allocator) -> ([]u8, bool) {
 	m, mok := compile_config_model(alloc)
 	if !mok { return nil, false }
@@ -86,7 +87,7 @@ config_schema_json :: proc(alloc := context.allocator) -> ([]u8, bool) {
 
 // ---- Discovery
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 path_join_sep_cfg :: proc "contextless" (dir: string) -> string {
 	if len(dir) > 0 && (dir[len(dir) - 1] == '/' || dir[len(dir) - 1] == '\\') {
 		return ""
@@ -94,7 +95,7 @@ path_join_sep_cfg :: proc "contextless" (dir: string) -> string {
 	return "/"
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 probe_dir_entry :: proc(buf: []u8, dir, name: string, alloc: runtime.Allocator) -> (exists: bool) {
 	sep := path_join_sep_cfg(dir)
 	need := len(dir) + len(sep) + len(name)
@@ -110,7 +111,7 @@ probe_dir_entry :: proc(buf: []u8, dir, name: string, alloc: runtime.Allocator) 
 	return path_exists_fast(full, alloc)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 discover_config_path :: proc(
 	o: ^Options,
 	allow_discover: bool,

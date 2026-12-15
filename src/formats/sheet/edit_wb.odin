@@ -57,7 +57,7 @@ Workbook_Edits :: struct {
 	adds:    [dynamic]Sheet_Add,
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 workbook_edits_destroy :: proc(wb: ^Workbook_Edits) {
 	delete(wb.renames)
 	delete(wb.deletes)
@@ -65,13 +65,13 @@ workbook_edits_destroy :: proc(wb: ^Workbook_Edits) {
 	wb^ = {}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 workbook_edits_has_changes :: proc "contextless" (wb: ^Workbook_Edits) -> bool {
 	return len(wb.renames) > 0 || len(wb.deletes) > 0 || len(wb.adds) > 0
 }
 
 // Finds the smallest 1-based `<prefix><K><suffix>` path not present in `z` or `added_parts`.
-@(private, require_results)
+@(private, require_results, optimization_mode = "favor_size")
 pick_unused_zip_part :: proc(
 	z: ^Zip_Archive,
 	added_parts: []Added_Zip_Part,
@@ -107,7 +107,7 @@ pick_unused_zip_part :: proc(
 	}
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 count_deleted_before :: proc "contextless" (deleted_sorted: []u32, r: u32) -> u32 {
 	lo, hi := 0, len(deleted_sorted)
 	for lo < hi {
@@ -123,7 +123,7 @@ count_deleted_before :: proc "contextless" (deleted_sorted: []u32, r: u32) -> u3
 
 // Shifts physical `<row r="...">`, `<c r="...">`, and `<dimension ref="..."/>` upward after
 // mid-sheet rows in `deleted_rows` (sorted ascending) were removed by `xlsx_patch_worksheet_xml`.
-@(private, require_results)
+@(private, require_results, optimization_mode = "favor_size")
 xlsx_compact_rows_xml :: proc(
 	ws_bytes: []u8,
 	deleted_rows: []u32,
@@ -253,7 +253,7 @@ xlsx_compact_rows_xml :: proc(
 // Patches an OOXML `.rels` file: removes `/calcChain` (if `drop_calc_chain`), removes any
 // `<Relationship>` whose `Id` is in `drop_ids`, and appends `adds` with freshly allocated `rId<K>`
 // values (stored into `adds[i].out_id`, owned by `allocator`).
-@(private, require_results)
+@(private, require_results, optimization_mode = "favor_size")
 xlsx_patch_rels_multi_xml :: proc(
 	rels_bytes: []u8,
 	drop_calc_chain: bool,
@@ -411,7 +411,7 @@ xlsx_patch_rels_multi_xml :: proc(
 
 // Patches `[Content_Types].xml`: splices out `<Override>` entries matching `drop_parts`
 // (paths without leading `/`) and appends `add_overrides` before `</Types>`.
-@(private, require_results)
+@(private, require_results, optimization_mode = "favor_size")
 xlsx_patch_content_types_multi_xml :: proc(
 	ct_bytes: []u8,
 	drop_parts: []string,
@@ -533,7 +533,7 @@ Xlsx_Added_Sheet_Ref :: struct {
 
 // Patches `<sheets>` in `xl/workbook.xml`: renames, deletes, and appends `<sheet>` elements,
 // validating final uniqueness (including untouched hidden sheets) and returning deleted `r:id`s.
-@(private, require_results)
+@(private, require_results, optimization_mode = "favor_size")
 xlsx_patch_workbook_sheets_xml :: proc(
 	wb_bytes: []u8,
 	renames: []Sheet_Rename,
@@ -888,7 +888,7 @@ xlsx_patch_workbook_sheets_xml :: proc(
 
 // Collects rows from a newly added worksheet handle in `ov` into `(headers, rows_patches)` ready for
 // either XLSX or ODS encoding.
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 collect_added_sheet_rows :: proc(
 	ov: ^edit.Overlay,
 	sheet_h: edit.Handle,
@@ -1013,7 +1013,7 @@ collect_added_sheet_rows :: proc(
 }
 
 // Encodes a newly added worksheet from `ov` into standalone XLSX worksheet XML plus any comments.
-@(private, require_results)
+@(private, require_results, optimization_mode = "favor_size")
 encode_overlay_xlsx_sheet :: proc(
 	ov: ^edit.Overlay,
 	sheet_h: edit.Handle,
@@ -1089,7 +1089,7 @@ encode_overlay_xlsx_sheet :: proc(
 }
 
 // Encodes a newly added worksheet from `ov` into an ODS `<table:table>...</table:table>` fragment.
-@(private, require_results)
+@(private, require_results, optimization_mode = "favor_size")
 encode_overlay_ods_table :: proc(
 	dst: ^[dynamic]u8,
 	ov: ^edit.Overlay,
@@ -1146,7 +1146,7 @@ encode_overlay_ods_table :: proc(
 }
 
 // Applies `--all-sheets` worksheet rename, delete, and add edits onto ODS `content.xml`.
-@(private, require_results)
+@(private, require_results, optimization_mode = "favor_size")
 ods_patch_workbook_tables :: proc(
 	xml_bytes: []u8,
 	ov: ^edit.Overlay,

@@ -167,6 +167,7 @@ ERROR_META := [Error_Kind]struct { code, msg: string }{
 
 error_code :: proc "contextless" (kind: Error_Kind) -> string { return ERROR_META[kind].code if kind <= max(Error_Kind) else "unknown" }
 
+@(optimization_mode = "favor_size")
 entry_message :: proc(e: Error_Entry, allocator := context.allocator, opts := Problem_Opts{}) -> (msg: string, err: runtime.Allocator_Error) {
 	redacted := e.secret || redact_pointer_matches(e.pointer, opts.redact_paths)
 	if !redacted && e.kind == .Custom && len(e.want.text) > 0 { return strings.clone(e.want.text, allocator) }
@@ -184,6 +185,7 @@ entry_message :: proc(e: Error_Entry, allocator := context.allocator, opts := Pr
 Problem :: struct { type: string `stury:"type,omitempty"`, title: string, status: int, errors: []Problem_Error }
 Problem_Error :: struct { pointer, code, message: string }
 
+@(optimization_mode = "favor_size")
 problem :: proc(entries: []Error_Entry, title: string, status: int, type := "", allocator := context.allocator, opts := Problem_Opts{}) -> (p: Problem, err: runtime.Allocator_Error) {
 	p = {type = type, title = title, status = status, errors = make([]Problem_Error, len(entries), allocator) or_return}
 	defer if err != nil { problem_destroy(p, allocator) }
@@ -195,11 +197,13 @@ problem :: proc(entries: []Error_Entry, title: string, status: int, type := "", 
 	return p, nil
 }
 
+@(optimization_mode = "favor_size")
 problem_destroy :: proc(p: Problem, allocator := context.allocator) {
 	for e in p.errors { delete(e.pointer, allocator); delete(e.message, allocator) }
 	delete(p.errors, allocator)
 }
 
+@(optimization_mode = "favor_size")
 write_problem_tokens :: proc(t: ^write.Token_Tape, entries: []Error_Entry, title: string, status: int, type := "", truncated := false, scratch := context.allocator, opts := Problem_Opts{}) -> write.Error {
 	kv :: proc(t: ^write.Token_Tape, k: string, kind: write.Token_Kind, v: string) -> write.Error {
 		write.token_tape_take(t, .Key, k) or_return; return write.token_tape_take(t, kind, v)

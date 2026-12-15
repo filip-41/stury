@@ -22,7 +22,7 @@ Baseline :: struct {
 	alloc:  runtime.Allocator,
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 baseline_destroy :: proc(b: ^Baseline) {
 	if b == nil { return }
 	for k in b.counts {
@@ -34,7 +34,7 @@ baseline_destroy :: proc(b: ^Baseline) {
 
 // Resolves the normalized absolute parent directory of a baseline file so paths recorded in or
 // checked against the baseline are independent of the caller's working directory.
-@(private)
+@(private, optimization_mode = "favor_size")
 baseline_root_dir :: proc(path: string, alloc: runtime.Allocator) -> (string, runtime.Allocator_Error) {
 	dir := filepath.dir(path)
 	if dir == "" { dir = "." }
@@ -49,7 +49,7 @@ Baseline_Filter :: struct {
 	base_dir: string,
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 baseline_filter_init :: proc(bf: ^Baseline_Filter, b: ^Baseline, base_dir: string, alloc: runtime.Allocator) -> bool {
 	rem, merr := make(map[string]int, len(b.counts), alloc)
 	if merr != nil { return false }
@@ -58,14 +58,14 @@ baseline_filter_init :: proc(bf: ^Baseline_Filter, b: ^Baseline, base_dir: strin
 	return true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 baseline_filter_destroy :: proc(bf: ^Baseline_Filter) {
 	if bf == nil { return }
 	delete(bf.rem)
 	bf^ = {}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 baseline_filter_take :: proc(bf: ^Baseline_Filter, fp: string) -> (suppressed: bool) {
 	if cnt, found := bf.rem[fp]; found && cnt > 0 {
 		bf.rem[fp] = cnt - 1
@@ -76,7 +76,7 @@ baseline_filter_take :: proc(bf: ^Baseline_Filter, fp: string) -> (suppressed: b
 
 // Loads a versioned JSON baseline file via stury's JSON engine.
 // When `allow_missing` is true (used by `--update-baseline`), a non-existent file returns `(ok = true, existed = false)`.
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 baseline_load :: proc(
 	path: string,
 	allow_missing: bool,
@@ -223,7 +223,7 @@ baseline_load :: proc(
 	return b, true, true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 baseline_load_opts :: proc(
 	o: ^Options,
 	stderr_w: io.Writer,
@@ -246,7 +246,7 @@ baseline_load_opts :: proc(
 
 // Marks findings matching the baseline using count-aware fingerprint matching, then applies `max_errors`
 // (per target) only to remaining active findings while keeping `active` and `worst_active` exact.
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 baseline_apply :: proc(
 	r: ^CI_Report,
 	b: ^Baseline,
@@ -302,7 +302,7 @@ baseline_apply :: proc(
 	return baselined, active, worst_active, truncated, true
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 finding_less :: proc "contextless" (a, b: CI_Finding) -> bool {
 	if a.file != b.file { return a.file < b.file }
 	if a.pointer != b.pointer { return a.pointer < b.pointer }
@@ -313,7 +313,7 @@ finding_less :: proc "contextless" (a, b: CI_Finding) -> bool {
 }
 
 // Stable sort over `[]int` indices, avoiding monomorphizing `slice.sort_by` on 184+ byte structs.
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 sort_finding_indices :: proc(idxs: []int, findings: []CI_Finding) {
 	if len(idxs) < 2 { return }
 	fs := findings
@@ -325,7 +325,7 @@ sort_finding_indices :: proc(idxs: []int, findings: []CI_Finding) {
 
 // Writes all current findings in `r` to `path` as deterministic sorted JSON (collapsing identical
 // fingerprints with `"count": N` when `N > 1`) and computes how many occurrences from `prev` were pruned.
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 baseline_write :: proc(
 	path: string,
 	r: ^CI_Report,
@@ -431,7 +431,7 @@ baseline_write :: proc(
 	return unique_written, len(idxs), pruned, true, false
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 emit_baselined_lines :: proc(r: ^CI_Report, stderr_w: io.Writer, is_filter: bool, baselined, active, max_errors: int, truncated: bool) {
 	if stderr_w.procedure == nil { return }
 	for f in r.findings {
@@ -469,7 +469,7 @@ emit_baselined_lines :: proc(r: ^CI_Report, stderr_w: io.Writer, is_filter: bool
 }
 
 // Shared finisher for `--update-baseline` and `--baseline` (used by both `run_check` and `run_check_filter`).
-@(private)
+@(private, optimization_mode = "favor_size")
 baseline_finish_check :: proc(
 	o: ^Options,
 	ci_rep: ^CI_Report,

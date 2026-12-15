@@ -100,7 +100,7 @@ record_block_take :: #force_inline proc(b: ^tape.Record_Block, block: runtime.Al
 
 // Handles a framing or walk failure: resolves budget errors, checks streaming window width, and skips/quarantines bad
 // records when configured. When `KEEP_Q` is true (`records_validate`), skipped bad records are still emitted to `out`.
-@(private = "file", cold, require_results)
+@(private = "file", cold, require_results, optimization_mode = "favor_size")
 records_gap :: proc(r: ^tape.Records, m: ^hook.Memory_Budget, out: []tape.Record, vals: []$V, n: int, empty: V, $KEEP_Q: bool) -> (int, bool) {
 	r.err = hook.memory_budget_error(m, r.err)
 	if r.err == nil && r.max_bytes != 0 && r.opts.pieces != nil && r.at != .Done {
@@ -169,7 +169,7 @@ lent_keep :: #force_inline proc "contextless" (lent: []tape.Node, b: ^Builder) -
 }
 
 // Tears down an abandoned `Scanner` pass without finalizing partial lists and preserves any lent node room.
-@(private, cold, require_results)
+@(private, cold, require_results, optimization_mode = "favor_size")
 scanner_discard :: proc(h: ^Scanner, regs: hook.Regs, lent: []tape.Node) -> []tape.Node {
 	// Dummy non-nil error forces teardown without finalizing partial lists.
 	_, _ = scanner_end(h, regs, 0, runtime.Allocator_Error.Out_Of_Memory)
@@ -425,7 +425,7 @@ records_scan :: proc(r: ^tape.Records, demand: ^tape.Demand, out: []tape.Record,
 }
 
 // Appends `bad` to `r.quarantine` when set. On OOM stops `r` with the allocator error and returns false.
-@(private = "file", cold)
+@(private = "file", cold, optimization_mode = "favor_size")
 quarantine_add :: proc(r: ^tape.Records, bad: tape.Bad_Record) -> bool {
 	if r.quarantine == nil {
 		return true
@@ -438,7 +438,7 @@ quarantine_add :: proc(r: ^tape.Records, bad: tape.Bad_Record) -> bool {
 }
 
 // Appends `rec` (with its authored slice inside the active window) to `r.quarantine` when set.
-@(private, cold)
+@(private, cold, optimization_mode = "favor_size")
 quarantine_record :: proc(r: ^tape.Records, rec: tape.Record) -> bool {
 	if r.quarantine == nil {
 		return true
@@ -465,7 +465,7 @@ find_begin :: #force_inline proc(f: ^Finder, src: []u8, format: ^tape.Format, pa
 }
 
 // Ends the records with `err`, which no record holds.
-@(private, cold)
+@(private, cold, optimization_mode = "favor_size")
 records_stop :: proc "contextless" (r: ^tape.Records, err: tape.Error) {
 	r.err, r.at = err, .Done
 }

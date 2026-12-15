@@ -23,39 +23,39 @@ Inspect_Error :: union {
 	Inspect_Unsupported,
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 jb_str :: proc(b: ^[dynamic]u8, s: string) -> runtime.Allocator_Error {
 	if len(s) == 0 { return nil }
 	_, err := append(b, ..transmute([]u8)s)
 	return err
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 jb_byte :: proc(b: ^[dynamic]u8, c: u8) -> runtime.Allocator_Error {
 	_, err := append(b, c)
 	return err
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 jb_i64 :: proc(b: ^[dynamic]u8, v: i64) -> runtime.Allocator_Error {
 	tmp: [24]u8
 	k := spell.put_i64(raw_data(tmp[:]), v)
 	return jb_str(b, string(tmp[:k]))
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 jb_u64 :: proc(b: ^[dynamic]u8, v: u64) -> runtime.Allocator_Error {
 	tmp: [24]u8
 	k := spell.put_u64(raw_data(tmp[:]), v)
 	return jb_str(b, string(tmp[:k]))
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 jb_bool :: proc(b: ^[dynamic]u8, v: bool) -> runtime.Allocator_Error {
 	return jb_str(b, "true" if v else "false")
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 jb_json_string :: proc(b: ^[dynamic]u8, s: string) -> runtime.Allocator_Error {
 	hex := "0123456789abcdef"
 	jb_byte(b, '"') or_return
@@ -104,7 +104,7 @@ jb_json_string :: proc(b: ^[dynamic]u8, s: string) -> runtime.Allocator_Error {
 	return jb_byte(b, '"')
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 jb_key :: proc(b: ^[dynamic]u8, first: ^bool, key: string) -> runtime.Allocator_Error {
 	if !first^ {
 		jb_byte(b, ',') or_return
@@ -114,43 +114,43 @@ jb_key :: proc(b: ^[dynamic]u8, first: ^bool, key: string) -> runtime.Allocator_
 	return jb_byte(b, ':')
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 jb_field_str :: proc(b: ^[dynamic]u8, first: ^bool, key, val: string) -> runtime.Allocator_Error {
 	jb_key(b, first, key) or_return
 	return jb_json_string(b, val)
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 jb_field_opt_str :: proc(b: ^[dynamic]u8, first: ^bool, key: string, has: bool, val: string) -> runtime.Allocator_Error {
 	jb_key(b, first, key) or_return
 	return jb_json_string(b, val) if has else jb_str(b, "null")
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 jb_field_i64 :: proc(b: ^[dynamic]u8, first: ^bool, key: string, val: i64) -> runtime.Allocator_Error {
 	jb_key(b, first, key) or_return
 	return jb_i64(b, val)
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 jb_field_opt_i64 :: proc(b: ^[dynamic]u8, first: ^bool, key: string, has: bool, val: i64) -> runtime.Allocator_Error {
 	jb_key(b, first, key) or_return
 	return jb_i64(b, val) if has else jb_str(b, "null")
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 jb_field_u64 :: proc(b: ^[dynamic]u8, first: ^bool, key: string, val: u64) -> runtime.Allocator_Error {
 	jb_key(b, first, key) or_return
 	return jb_u64(b, val)
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 jb_field_bool :: proc(b: ^[dynamic]u8, first: ^bool, key: string, val: bool) -> runtime.Allocator_Error {
 	jb_key(b, first, key) or_return
 	return jb_bool(b, val)
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 jb_field_str_array :: proc(b: ^[dynamic]u8, first: ^bool, key: string, items: []string) -> runtime.Allocator_Error {
 	jb_key(b, first, key) or_return
 	jb_byte(b, '[') or_return
@@ -161,7 +161,7 @@ jb_field_str_array :: proc(b: ^[dynamic]u8, first: ^bool, key: string, items: []
 	return jb_byte(b, ']')
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 jb_open_inspect :: proc(b: ^[dynamic]u8, first: ^bool, file_label, fmt_name: string, size_bytes: int) -> runtime.Allocator_Error {
 	jb_byte(b, '{') or_return
 	first^ = true
@@ -201,7 +201,7 @@ SHEET_STATE_NAMES := [sheet.Sheet_State]string {
 	.Visible = "visible", .Hidden = "hidden", .Very_Hidden = "very_hidden",
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 enum_name :: proc "contextless" (tbl: ^[$E]string, v: E, fallback: string) -> string {
 	idx := int(v)
 	if idx >= 0 && idx < len(tbl) {
@@ -210,7 +210,7 @@ enum_name :: proc "contextless" (tbl: ^[$E]string, v: E, fallback: string) -> st
 	return fallback
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 parquet_enc_name :: proc "contextless" (enc: parquet.Encoding) -> string {
 	idx := int(enc)
 	if idx >= 0 && idx < len(PARQUET_ENC_NAMES) {
@@ -219,7 +219,7 @@ parquet_enc_name :: proc "contextless" (enc: parquet.Encoding) -> string {
 	return "UNKNOWN"
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 jb_parquet_encodings :: proc(b: ^[dynamic]u8, first: ^bool, encs: []parquet.Encoding) -> runtime.Allocator_Error {
 	jb_key(b, first, "encodings") or_return
 	jb_byte(b, '[') or_return
@@ -230,7 +230,7 @@ jb_parquet_encodings :: proc(b: ^[dynamic]u8, first: ^bool, encs: []parquet.Enco
 	return jb_byte(b, ']')
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 inspect_parquet_json :: proc(
 	b: ^[dynamic]u8,
 	src: []u8,
@@ -322,7 +322,7 @@ inspect_parquet_json :: proc(
 	return nil
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 inspect_arrow_json :: proc(
 	b: ^[dynamic]u8,
 	src: []u8,
@@ -374,7 +374,7 @@ inspect_arrow_json :: proc(
 	return nil
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 inspect_sheet_json :: proc(
 	b: ^[dynamic]u8,
 	src: []u8,
@@ -464,7 +464,7 @@ inspect_sheet_json :: proc(
 	return nil
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 inspect_dsv_json :: proc(
 	b: ^[dynamic]u8,
 	src: []u8,
@@ -620,7 +620,7 @@ INSPECT_KIND_NAMES := [tape.Kind]string {
 	.Bytes = "bytes", .String = "string", .Plain = "plain", .Array = "array", .Object = "object", .End = "unknown",
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 inspect_doc_max_depth :: proc(doc: ^tape.Document, alloc: runtime.Allocator) -> (max_d: int, aerr: runtime.Allocator_Error) {
 	if len(doc.nodes) == 0 { return 0, nil }
 	ends := make([dynamic]u32, 0, 32, alloc)
@@ -649,7 +649,7 @@ Inspect_Root_Meta :: struct {
 	columns:    [dynamic]string,
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 inspect_root_meta_destroy :: proc(m: ^Inspect_Root_Meta, alloc: runtime.Allocator) {
 	for s in m.keys { delete(s, alloc) }
 	delete(m.keys)
@@ -657,7 +657,7 @@ inspect_root_meta_destroy :: proc(m: ^Inspect_Root_Meta, alloc: runtime.Allocato
 	delete(m.columns)
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 inspect_collect_obj_keys :: proc(dst: ^[dynamic]string, r: tape.Reader, obj: tape.Node_Index, scratch: ^[dynamic]u8, alloc: runtime.Allocator) -> runtime.Allocator_Error {
 	it, _, cerr := tape.children(r, obj, alloc)
 	if cerr != nil { return cerr }
@@ -677,7 +677,7 @@ inspect_collect_obj_keys :: proc(dst: ^[dynamic]string, r: tape.Reader, obj: tap
 	return nil
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 inspect_collect_root_meta :: proc(m: ^Inspect_Root_Meta, doc: ^tape.Document, alloc: runtime.Allocator) -> runtime.Allocator_Error {
 	m.has_doc = true
 	if len(doc.nodes) == 0 {
@@ -702,7 +702,7 @@ inspect_collect_root_meta :: proc(m: ^Inspect_Root_Meta, doc: ^tape.Document, al
 	return nil
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 inspect_generic_json :: proc(
 	b: ^[dynamic]u8,
 	src: []u8,
@@ -818,7 +818,7 @@ inspect_generic_json :: proc(
 // Inspects `src` (in format `spec`) and emits a compact JSON metadata summary owned by `allocator`.
 // Supports Apache Parquet, Apache Arrow IPC File/Stream, Excel (XLSX), OpenDocument (ODS), and CSV/TSV/DSV natively;
 // when `allow_generic` is true, inspects all other supported formats (JSON, YAML, TOML, XML, HTML, CBOR, MessagePack, dotenv, INI, HCL, etc.).
-@(require_results)
+@(require_results, optimization_mode = "favor_size")
 inspect_to_json :: proc(
 	src: []u8,
 	spec: Spec,

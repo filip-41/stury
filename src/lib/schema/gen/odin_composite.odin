@@ -7,7 +7,7 @@ import "core:strings"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
-@(private)
+@(private, optimization_mode = "favor_size")
 step_array :: proc(s: ^Source, fi: int) {
 	f := &s.frames[fi]
 	n := &s.d.nodes[f.i]
@@ -51,7 +51,7 @@ step_array :: proc(s: ^Source, fi: int) {
 	finish_array(s, pop(&s.frames), a, out)
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 start_array_items :: proc(s: ^Source, fi: int, a: rules.Array) {
 	f := &s.frames[fi]
 	items := a.items
@@ -65,7 +65,7 @@ start_array_items :: proc(s: ^Source, fi: int, a: rules.Array) {
 	append(&s.frames, Odin_Frame{kind = .Type, i = items, hint = el, held = true})
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 finish_array :: proc(s: ^Source, f: Odin_Frame, a: rules.Array, out: Spelled) {
 	out := out
 	s.whole -= int(f.u.arr.whole_inc)
@@ -80,7 +80,7 @@ finish_array :: proc(s: ^Source, f: Odin_Frame, a: rules.Array, out: Spelled) {
 	s.res = out
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 step_object :: proc(s: ^Source, fi: int) {
 	f := &s.frames[fi]
 	if f.stage == 0 {
@@ -156,7 +156,7 @@ step_object :: proc(s: ^Source, fi: int) {
 	close_object_struct(s, pop(&s.frames))
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 push_object_member :: proc(s: ^Source, fi: int, o: rules.Object) {
 	f := &s.frames[fi]
 	m := o.members[f.u.obj.idx]
@@ -169,7 +169,7 @@ push_object_member :: proc(s: ^Source, fi: int, o: rules.Object) {
 	append(&s.frames, Odin_Frame{kind = .Type, i = node, hint = hint, held = false})
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 finish_object_members :: proc(s: ^Source, fi: int) {
 	f := &s.frames[fi]
 	odin_put(&f.u.obj.b, "\t", odin_unique(&f.u.obj.fields, "set", s.a), ": model.Fields_Set,\n")
@@ -183,7 +183,7 @@ finish_object_members :: proc(s: ^Source, fi: int) {
 	close_object_struct(s, pop(&s.frames))
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 close_object_struct :: proc(s: ^Source, f: Odin_Frame) {
 	b := f.u.obj.b
 	strings.write_string(&b, "}\n")
@@ -192,7 +192,7 @@ close_object_struct :: proc(s: ^Source, f: Odin_Frame) {
 	s.res = {type = f.u.obj.name, decl = f.u.obj.k}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 step_arms :: proc(s: ^Source, fi: int) {
 	f := &s.frames[fi]
 	if f.stage == 0 {
@@ -301,7 +301,7 @@ step_arms :: proc(s: ^Source, fi: int) {
 	s.res = {type = u.name, decl = u.k}
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 push_arm :: proc(s: ^Source, fi: int) {
 	f := &s.frames[fi]
 	a := f.u.arms.arms[f.u.arms.idx]

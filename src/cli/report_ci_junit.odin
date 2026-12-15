@@ -9,7 +9,7 @@ import "stury:engine"
 // Writes XML 1.0-safe UTF-8 text or attribute value, sanitizing invalid UTF-8 bytes,
 // illegal XML 1.0 codepoints (`< 0x20` except `\t\n\r`, plus `U+FFFE`/`U+FFFF`), and
 // escaping `\n`/`\r`/`\t` as character references inside attributes.
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 write_xml_escaped :: proc(sb: ^strings.Builder, s: string, is_attr: bool) {
 	b := transmute([]u8)s
 	i := 0
@@ -40,7 +40,7 @@ write_xml_escaped :: proc(sb: ^strings.Builder, s: string, is_attr: bool) {
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 emit_junit_report :: proc(r: ^CI_Report, osink: ^Out_Stream, alloc: runtime.Allocator) -> bool {
 	// Collect unique target cases + resolve synthetic stdin/filter/schema fallback once in O(T + F).
 	cases, cerr := make([dynamic]string, 0, max(len(r.targets), 4), alloc)
@@ -197,7 +197,7 @@ emit_junit_report :: proc(r: ^CI_Report, osink: ^Out_Stream, alloc: runtime.Allo
 
 // ---- RFC 9457 Problem Details emitter (normal and baselined)
 
-@(private)
+@(private, optimization_mode = "favor_size")
 emit_problem_object :: proc(
 	osink: ^Out_Stream,
 	display: string,
@@ -255,7 +255,7 @@ emit_problem_object :: proc(
 	return ok && tt_finish_json(&tt, osink, 0, alloc)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 emit_problem_report :: proc(
 	r: ^CI_Report,
 	osink: ^Out_Stream,

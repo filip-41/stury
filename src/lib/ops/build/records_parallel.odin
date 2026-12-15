@@ -165,11 +165,15 @@ locked_scratch_of :: proc "contextless" (r: ^tape.Records, alloc_wrap, l: ^hook.
 	return hook.locked_allocator(l)
 }
 
+// Optional coordinator callback invoked after chunk `k` finishes cleanly to repair any split-boundary state
+// in place and return the next chunk index to consume (`handled = false` falls back serially from updated `r.pos`).
+Repair_Split_Proc :: #type proc(r: ^tape.Records, out: []tape.Record, chunks: []tape.Record_Chunk, k: int, n: ^int, data: rawptr) -> (next_k: int, handled, stopped: bool)
+
 // Validates `chunks` in parallel and merges bad records into `out` in source order. Returns `(n, done)` where `done`
 // false means a chunk went `astray` or parallel preconditions were not met and the caller should finish serially from
 // the updated `r.pos`.
 @(require_results)
-records_validate_chunks :: proc(r: ^tape.Records, out: []tape.Record, chunks: []tape.Record_Chunk, caller: runtime.Allocator, data: rawptr, run_worker: proc(data: rawptr, w: ^Validate_Worker)) -> (n: int, done: bool) {
+records_validate_chunks :: proc(r: ^tape.Records, out: []tape.Record, chunks: []tape.Record_Chunk, caller: runtime.Allocator, data: rawptr, run_worker: proc(data: rawptr, w: ^Validate_Worker), repair_split: Repair_Split_Proc = nil) -> (n: int, done: bool) {
 	nc := len(chunks)
 	if nc < 2 || nc > tape.MAX_RECORD_CHUNKS || len(out) == 0 || r.at == .Done || r.opts.pieces != nil || r.opts.runner == nil {
 		return 0, false
@@ -221,7 +225,8 @@ records_validate_chunks :: proc(r: ^tape.Records, out: []tape.Record, chunks: []
 	fan_workers(r.opts.runner, workers, &job, proc(j: ^Job, _: int) {
 		j.fn(j.data, j.vw)
 	})
-	for &c, k in chunks {
+	for k := 0; k < nc; {
+		c := &chunks[k]
 		if c.astray {
 			r.pos = c.lo
 			r.at = .Open
@@ -244,11 +249,29 @@ records_validate_chunks :: proc(r: ^tape.Records, out: []tape.Record, chunks: []
 			return n, true
 		}
 		r.index = base_index + c.count
-		r.pos = c.end_pos
+		if c.lo < c.hi {
+			r.pos = c.end_pos
+		}
 		if c.fatal != nil {
 			records_stop(r, c.fatal)
 			return n, true
 		}
+		if repair_split != nil {
+			next_k, handled, stopped := repair_split(r, out, chunks, k, &n, data)
+			if !handled {
+				r.at = .Open
+				return n, false
+			}
+			if stopped || n == len(out) || r.at == .Done {
+				if n == len(out) && !stopped {
+					r.at = .Done if r.pos >= u64(len(r.src)) else .Open
+				}
+				return n, true
+			}
+			k = next_k
+			continue
+		}
+		k += 1
 	}
 	r.pos = u64(len(r.src))
 	r.at = .Done

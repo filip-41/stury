@@ -9,7 +9,7 @@ import "stury:lib/core/tape"
 import "stury:lib/schema/schema"
 import "stury:stury"
 
-@(private)
+@(private, optimization_mode = "favor_size")
 check_bytes_schema :: proc(
 	o: ^Options,
 	sc: ^schema.Compiled,
@@ -327,7 +327,7 @@ check_bytes_schema :: proc(
 }
 
 // Writes the Basic report of `entries` against `sc` as a line of JSON. A report that cannot be made writes nothing.
-@(private)
+@(private, optimization_mode = "favor_size")
 write_basic_report_line :: proc(osink: ^Out_Stream, sc: ^schema.Compiled, entries: []engine.Check_Error, ropts: schema.Report_Options, alloc: runtime.Allocator) -> bool {
 	with_schema := ropts
 	with_schema.schema = &sc.doc if sc.owns_doc else nil
@@ -341,7 +341,7 @@ write_basic_report_line :: proc(osink: ^Out_Stream, sc: ^schema.Compiled, entrie
 	return write_doc_line(osink, &doc, engine.spec_of_id(.Json), {}, alloc)
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 resolve_schema_error_sheet_coord :: proc(doc: ^tape.Document, ce: engine.Check_Error, sb: ^strings.Builder, root_node := tape.ROOT) -> (string, bool) {
 	if doc == nil || doc.ext == nil || len(doc.ext.sheet.meta) == 0 || len(doc.nodes) == 0 {
 		return "", false

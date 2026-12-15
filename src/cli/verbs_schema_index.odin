@@ -42,7 +42,7 @@ Schema_Ref_Index :: struct {
 	warned:   bool,
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 schema_ref_index_truncated :: proc(idx: ^Schema_Ref_Index) -> bool {
 	return idx != nil && idx.trunc != {}
 }
@@ -56,7 +56,7 @@ SCHEMA_REF_TRUNC_LABELS := [Schema_Ref_Trunc]string{
 }
 
 // Comma-joined names of the caps the scan hit, written into `buf` ("" when none).
-@(private)
+@(private, optimization_mode = "favor_size")
 schema_ref_truncation_parts :: proc(buf: []u8, idx: ^Schema_Ref_Index) -> string {
 	sb := strings.builder_from_bytes(buf)
 	for kind in Schema_Ref_Trunc {
@@ -72,7 +72,7 @@ schema_ref_truncation_parts :: proc(buf: []u8, idx: ^Schema_Ref_Index) -> string
 
 // Warns once (per index) when a scan was truncated by a cap, so a successful compile is
 // never silently missing `$id` entries beyond the cap.
-@(private)
+@(private, optimization_mode = "favor_size")
 schema_ref_index_maybe_warn :: proc(idx: ^Schema_Ref_Index, stderr_w: io.Writer, dir: string) {
 	if idx == nil || idx.warned || !schema_ref_index_truncated(idx) {
 		return
@@ -84,13 +84,13 @@ schema_ref_index_maybe_warn :: proc(idx: ^Schema_Ref_Index, stderr_w: io.Writer,
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 schema_ref_index_init :: proc(idx: ^Schema_Ref_Index, alloc: runtime.Allocator) {
 	idx^ = {alloc = alloc}
 	idx.by_id.allocator = alloc
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 schema_ref_index_destroy :: proc(idx: ^Schema_Ref_Index) {
 	if idx == nil || idx.alloc.procedure == nil {
 		return
@@ -107,7 +107,7 @@ schema_ref_index_destroy :: proc(idx: ^Schema_Ref_Index) {
 	idx^ = {}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 schema_ref_index_lookup :: proc(
 	idx: ^Schema_Ref_Index,
 	lock: ^sync.Mutex,
@@ -164,7 +164,7 @@ Ref_Scan_State :: struct {
 	alloc:           runtime.Allocator,
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 schema_ref_index_scan :: proc(
 	idx: ^Schema_Ref_Index,
 	dir: string,
@@ -203,7 +203,7 @@ schema_ref_index_scan :: proc(
 	scan_schema_dir(&st, base, 0)
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 is_indexable_schema_format :: proc(path: string) -> (engine.Format_Entry, bool) {
 	sp, _, ok := detect_path_format(path)
 	if !ok {
@@ -219,14 +219,14 @@ is_indexable_schema_format :: proc(path: string) -> (engine.Format_Entry, bool) 
 	return {}, false
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 scan_at_cap :: proc(st: ^Ref_Scan_State) -> bool {
 	if st.files_scanned >= SCHEMA_REF_INDEX_MAX_FILES { st.idx.trunc += {.Files}; return true }
 	if st.bytes_scanned >= SCHEMA_REF_INDEX_MAX_BYTES { st.idx.trunc += {.Bytes}; return true }
 	return false
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 scan_schema_dir :: proc(st: ^Ref_Scan_State, cur_dir: string, depth: int) {
 	if depth > SCHEMA_REF_INDEX_MAX_DEPTH {
 		st.idx.trunc += {.Depth}
@@ -299,7 +299,7 @@ scan_schema_dir :: proc(st: ^Ref_Scan_State, cur_dir: string, depth: int) {
 	}
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 scan_schema_file :: proc(st: ^Ref_Scan_State, path: string) {
 	if scan_at_cap(st) { return }
 	if is_unc_or_device_path(path) && ODIN_OS != .Windows {
@@ -389,7 +389,7 @@ scan_schema_file :: proc(st: ^Ref_Scan_State, path: string) {
 	index_schema_object(st.idx, &doc, tape.ROOT, "", tfi.fullpath, 0, a)
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 index_record_id :: proc(idx: ^Schema_Ref_Index, id_uri, file_path: string, alloc: runtime.Allocator) {
 	if id_uri == "" {
 		return
@@ -411,7 +411,7 @@ index_record_id :: proc(idx: ^Schema_Ref_Index, id_uri, file_path: string, alloc
 	}
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 index_schema_object :: proc(idx: ^Schema_Ref_Index, doc: ^tape.Document, at: tape.Node_Index, cur_base, file_path: string, depth: int, alloc: runtime.Allocator) {
 	if depth > 16 || at == tape.NO_NODE || uint(at) >= uint(len(doc.nodes)) || doc.nodes[at].kind != .Object {
 		return

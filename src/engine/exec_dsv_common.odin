@@ -100,22 +100,19 @@ dsv_fast_eligible :: proc "contextless" (dspec: dsv.Spec, ro: tape.Options, opts
 	return dspec == .Csv || dspec == .Tsv || dspec == .Plain
 }
 
-// Plans record-boundary chunks over `src[lo_start:hi_end]` via `dsv.plan_chunks`, capped at 4 chunks per worker.
+// Cuts LF-aligned wave chunks over `src[lo_start:hi_end]`, capped at 4 chunks per worker (zero body pre-scan).
 @(private)
-plan_dsv_coarse_chunks :: proc(
+cut_dsv_wave_chunks :: proc "contextless" (
 	src: []u8,
 	lo_start, hi_end: u64,
-	dspec: dsv.Spec,
 	runner: ^tape.Runner,
 	chunks: []tape.Record_Chunk,
-	partial: bool,
-	alloc: runtime.Allocator,
 ) -> int {
 	if hi_end <= lo_start || runner == nil || runner.threads <= 0 || int(hi_end - lo_start) < max(RECORDS_PARALLEL_FROM, 4096) {
 		return 0
 	}
 	want := min(len(chunks), (runner.threads + 1) * 4)
-	return dsv.plan_chunks(src[:hi_end], lo_start, dspec, runner, chunks[:want], partial, {}, alloc)
+	return tape.cut_delim_chunks(src[:hi_end], lo_start, '\n', runner, chunks[:want])
 }
 
 // Reserves room in `buf` for `extra` more bytes without zeroing the tail (safe under `nil_allocator`).

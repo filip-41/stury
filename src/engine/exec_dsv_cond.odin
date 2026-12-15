@@ -409,6 +409,10 @@ exec_dsv_conditional_parallel :: proc(
 		lalloc := j.alloc_wrap.backing if w.serial else hook.locked_allocator(&j.alloc_wrap)
 		slot := &w.slots[k]
 		c := w.chunks[k]
+		if c.lo >= c.hi {
+			slot.end_pos = c.lo
+			return
+		}
 		chunk_bytes := min(int(c.hi - c.lo), w.serial_step) if w.serial else int(c.hi - c.lo)
 		want_cap := max(chunk_bytes / 4, 256)
 		stack_cells: [64]dsv.Cell = ---
@@ -435,6 +439,7 @@ exec_dsv_conditional_parallel :: proc(
 				row, ok, astray = dsv.row_cursor_next_plain(&cur, j.src, &pos, end, j.dspec, j.delim, cells)
 			}
 			if astray {
+				slot.end_pos = u64(pos)
 				slot.astray = true
 				return
 			}
@@ -494,5 +499,5 @@ exec_dsv_conditional_parallel :: proc(
 		}
 	}
 
-	return run_dsv_slot_waves(src, hdr.data_start, dspec, ro.runner if dec.parallel else nil, opts, &job, run_cond_chunk, need_header, nil, hdr.keys)
+	return run_dsv_slot_waves(src, hdr.data_start, dspec, hdr.delim, ro.runner if dec.parallel else nil, opts, &job, run_cond_chunk, need_header, nil, hdr.keys)
 }

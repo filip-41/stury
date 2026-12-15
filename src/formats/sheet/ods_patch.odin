@@ -69,7 +69,7 @@ is_ods_value_attr_local :: #force_inline proc "contextless" (loc: string) -> boo
 }
 
 // Emits `elem_bytes` with its repeat attribute adjusted to `new_rep` (or stripped when `new_rep == 1`).
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 ods_emit_with_repeat :: proc(
 	dst: ^[dynamic]u8,
 	elem_bytes: []u8,
@@ -118,7 +118,7 @@ ods_emit_with_repeat :: proc(
 	return nil
 }
 
-@(private, require_results)
+@(private, require_results, optimization_mode = "favor_size")
 ods_append_p_lines :: proc(dst: ^[dynamic]u8, text: string) -> runtime.Allocator_Error {
 	rem := text
 	for {
@@ -143,7 +143,7 @@ ods_append_p_lines :: proc(dst: ^[dynamic]u8, text: string) -> runtime.Allocator
 
 // Rewrites an existing `<office:annotation>...</office:annotation>` preserving its opening tag
 // and non-`<text:p>`/`<text:h>` direct children (`<dc:creator>`, `<dc:date>`, etc.).
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 ods_rewrite_annotation :: proc(
 	dst: ^[dynamic]u8,
 	annot_bytes: []u8,
@@ -246,7 +246,7 @@ ods_rewrite_annotation :: proc(
 }
 
 // Formats a patched `<table:table-cell ...>...</table:table-cell>` (or fresh cell when `existing_xml` is empty).
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 ods_format_patched_cell :: proc(
 	dst: ^[dynamic]u8,
 	existing_xml: []u8,
@@ -486,7 +486,7 @@ ods_format_patched_cell :: proc(
 }
 
 // Formats a brand-new `<table:table-row>...</table:table-row>` for `cells` (sorted ascending by col).
-@(private, require_results)
+@(private, require_results, optimization_mode = "favor_size")
 ods_format_new_row :: proc(
 	dst: ^[dynamic]u8,
 	cells: []Cell_Patch,
@@ -525,7 +525,7 @@ ods_format_new_row :: proc(
 // Surgically patches one unrepeated `<table:table-row>...</table:table-row>` XML slice with `edits`
 // (sorted ascending by `col`), splitting `table:number-columns-repeated` spans in place and refusing
 // edits targeting `<table:covered-table-cell>`.
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 ods_patch_single_row :: proc(
 	dst: ^[dynamic]u8,
 	row_xml: []u8,
@@ -746,7 +746,7 @@ ods_patch_single_row :: proc(
 }
 
 // Surgically patches `content.xml` across all modified sheets in `plans`.
-@(private, require_results)
+@(private, require_results, optimization_mode = "favor_size")
 ods_patch_content_xml :: proc(
 	xml_bytes: []u8,
 	plans: []Sheet_Patch_Plan,

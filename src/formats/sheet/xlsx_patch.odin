@@ -84,7 +84,7 @@ Sheet_Patch_Plan :: struct {
 	table_new_rhi:        u32,
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 sheet_patch_plan_destroy :: proc(p: ^Sheet_Patch_Plan, allocator: runtime.Allocator) {
 	delete(p.cell_edits)
 	delete(p.deleted_rows)
@@ -121,7 +121,7 @@ Ss_Patcher :: struct {
 	allocator:        runtime.Allocator,
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 ss_patcher_destroy :: proc(p: ^Ss_Patcher) {
 	if p == nil {
 		return
@@ -140,7 +140,7 @@ ss_patcher_destroy :: proc(p: ^Ss_Patcher) {
 	p^ = {}
 }
 
-@(private, require_results)
+@(private, require_results, optimization_mode = "favor_size")
 ss_patcher_init :: proc(
 	p: ^Ss_Patcher,
 	xml_bytes: []u8,
@@ -287,7 +287,7 @@ ss_patcher_init :: proc(
 	}
 }
 
-@(private, require_results)
+@(private, require_results, optimization_mode = "favor_size")
 ss_patcher_intern :: proc(p: ^Ss_Patcher, text: string) -> (idx: int, err: runtime.Allocator_Error) {
 	if existing, ok := p.plain_map[text]; ok {
 		p.added_refs += 1
@@ -329,7 +329,7 @@ needs_xml_space_preserve :: #force_inline proc "contextless" (s: string) -> bool
 }
 
 // Clones `text` into `bufs` (freeing on error) and appends a splice `[lo, hi) -> copy`.
-@(private, require_results)
+@(private, require_results, optimization_mode = "favor_size")
 push_splice_copy :: proc(
 	splices: ^[dynamic]edit.Splice,
 	bufs: ^[dynamic][]u8,
@@ -349,7 +349,7 @@ push_splice_copy :: proc(
 	return nil
 }
 
-@(private, require_results)
+@(private, require_results, optimization_mode = "favor_size")
 ss_patcher_apply :: proc(p: ^Ss_Patcher, allocator: runtime.Allocator) -> (out: []u8, changed: bool, err: edit.Error) {
 	if !p.present || (len(p.new_strings) == 0 && p.added_refs == 0) {
 		return nil, false, nil
@@ -408,7 +408,7 @@ ss_patcher_apply :: proc(p: ^Ss_Patcher, allocator: runtime.Allocator) -> (out: 
 	return patched, true, nil
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 format_a1_ref :: proc "contextless" (col: u32, row_num: u32, buf: ^[32]u8) -> string {
 	letters := col_index_to_letters(int(col), buf[:8])
 	k := len(letters)
@@ -416,7 +416,7 @@ format_a1_ref :: proc "contextless" (col: u32, row_num: u32, buf: ^[32]u8) -> st
 	return string(buf[:k])
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 format_f64_for_xlsx :: proc "contextless" (v: f64, buf: ^[48]u8) -> (string, bool) {
 	if v >= -9007199254740992.0 && v <= 9007199254740992.0 && v == f64(i64(v)) {
 		k := spell.put_i64(raw_data(buf[:]), i64(v))
@@ -428,7 +428,7 @@ format_f64_for_xlsx :: proc "contextless" (v: f64, buf: ^[48]u8) -> (string, boo
 // Strict compatibility check between an `xl/styles.xml` date xf kind and a written `tape.Date_Kind`.
 // Never accepts `.Elapsed`; `.Local_Time` requires `.Time`; `.Local_Datetime`/`.Datetime` accepts `.Date`
 // only when the serial has zero fractional time (midnight).
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 date_style_matches :: proc "contextless" (xf_kind: Xlsx_Date_Kind, dk: tape.Date_Kind, serial: f64) -> bool {
 	switch dk {
 	case .Local_Time:
@@ -445,7 +445,7 @@ date_style_matches :: proc "contextless" (xf_kind: Xlsx_Date_Kind, dk: tape.Date
 
 // Formats a replacement `<c ...>...</c>` (or empty slice when clearing an unstyled cell unless `preserve_slot`).
 // Returns `used_date_style` (>= 0 when serialized as a numeric Excel date serial using that `s` index, else -1).
-@(private, require_results)
+@(private, require_results, optimization_mode = "favor_size")
 format_patched_cell :: proc(
 	dst: ^[dynamic]u8,
 	col: u32,
@@ -683,7 +683,7 @@ Ws_Row_Scan :: struct {
 
 // Surgically patches a single worksheet XML (`xl/worksheets/sheetN.xml`) using `edit.apply_splices`,
 // leaving every untargeted row, cell, style, comment ref, chart, drawing, and namespace byte-identical.
-@(private, require_results)
+@(private, require_results, optimization_mode = "favor_size")
 xlsx_patch_worksheet_xml :: proc(
 	ws_bytes: []u8,
 	plan: ^Sheet_Patch_Plan,
@@ -1571,7 +1571,7 @@ xlsx_patch_worksheet_xml :: proc(
 
 // Splices `fullCalcOnLoad="1"` onto `<calcPr>` in `xl/workbook.xml`, or inserts `<calcPr fullCalcOnLoad="1"/>`
 // before `<extLst>` / `</workbook>` when absent and `insert_if_missing` is true.
-@(private, require_results)
+@(private, require_results, optimization_mode = "favor_size")
 xlsx_patch_workbook_xml :: proc(
 	wb_bytes: []u8,
 	insert_if_missing: bool,
@@ -1674,7 +1674,7 @@ xlsx_patch_workbook_xml :: proc(
 }
 
 // Splices `refreshOnLoad="1"` onto root `<pivotCacheDefinition>`.
-@(private, require_results)
+@(private, require_results, optimization_mode = "favor_size")
 xlsx_patch_pivot_cache_xml :: proc(
 	pc_bytes: []u8,
 	allocator: runtime.Allocator,
@@ -1725,7 +1725,7 @@ xlsx_patch_pivot_cache_xml :: proc(
 }
 
 // Expands `ref` attribute on `<table>` and `<autoFilter>` in `xl/tables/table*.xml` to `new_rhi`.
-@(private, require_results)
+@(private, require_results, optimization_mode = "favor_size")
 xlsx_patch_table_xml :: proc(
 	tbl_bytes: []u8,
 	new_rhi: u32,
@@ -1800,7 +1800,7 @@ Comment_Coord :: struct {
 // Updating splices only `<text>` (touching zero VML); inserting appends `<comment>` into `<commentList>`;
 // deleting splices out `<comment>` and appends its `(row_num, col)` to `deleted_out` so the caller can
 // splice out the matching VML `<v:shape>`.
-@(private, require_results)
+@(private, require_results, optimization_mode = "favor_size")
 xlsx_patch_comments_xml :: proc(
 	xml_bytes: []u8,
 	edits: []Cell_Patch,
@@ -2055,7 +2055,7 @@ xlsx_patch_comments_xml :: proc(
 // `<x:Row>` == `row_num - 1` and `<x:Column>` == `col` for any deleted legacy comment, and appends
 // minimal note `<v:shape>` elements before `</xml>` for any newly inserted legacy comments.
 // Refuses cleanly if the VML drawing XML is malformed.
-@(private, require_results)
+@(private, require_results, optimization_mode = "favor_size")
 xlsx_patch_vml_drawing_xml :: proc(
 	vml_bytes: []u8,
 	deleted: []Comment_Coord,

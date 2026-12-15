@@ -7,14 +7,14 @@ import "core:strconv"
 import "core:strings"
 import "stury:lib/schema/rules"
 
-@(private)
+@(private, optimization_mode = "favor_size")
 odin_target :: proc(s: ^Source, i: rules.Node_Index) -> rules.Node_Index {
 	end, _ := rules.ref_end(s.d, i)
 	if end == rules.NONE && i != rules.NONE { odin_refuse(s, "$ref") }
 	return end
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 kinds_apart :: proc "contextless" (s: ^Source, kinds: rules.Kinds) -> rules.Kinds {
 	k := kinds - {.Null}
 	if !s.has_bytes { k -= {.Bytes} }
@@ -22,19 +22,19 @@ kinds_apart :: proc "contextless" (s: ^Source, kinds: rules.Kinds) -> rules.Kind
 }
 
 // `kinds` with `.Integer`, which every number may be.
-@(private)
+@(private, optimization_mode = "favor_size")
 widened :: proc "contextless" (kinds: rules.Kinds) -> rules.Kinds {
 	return kinds + {.Integer} if .Number in kinds else kinds
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 is_plain_node :: proc "contextless" (x: ^rules.Node) -> bool {
 	return x.rules == {} && x.array < 0 && x.object < 0 && !x.integer_spelled && !x.has_enum && x.const_of == nil &&
 		len(x.any_of) == 0 && len(x.all_of) == 0 && len(x.one_of) == 0 && x.not == nil && x.cond == {} &&
 		x.ref == nil && x.dynamic_ref == nil && x.unevaluated_items == nil && x.unevaluated_properties == nil
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 kinds_only :: proc(s: ^Source, at: rules.Node_Index) -> (rules.Kinds, bool) {
 	i := odin_target(s, at)
 	if i == rules.NONE { return {}, false }
@@ -42,7 +42,7 @@ kinds_only :: proc(s: ^Source, at: rules.Node_Index) -> (rules.Kinds, bool) {
 	return x.kinds, is_plain_node(x)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 unspelled :: proc "contextless" (n: ^rules.Node) -> string {
 	switch {
 	case n.integer_spelled: return "type"
@@ -57,13 +57,13 @@ unspelled :: proc "contextless" (n: ^rules.Node) -> string {
 }
 
 // Whether `pattern` has leading or trailing whitespace that `model`'s tag parser would strip.
-@(private)
+@(private, optimization_mode = "favor_size")
 pattern_judged :: proc(p: string) -> bool {
 	return p != "" && strings.trim_space(p) != p
 }
 
 // Whether `n` has non-enum rules that must be enforced by a registered schema fragment.
-@(private)
+@(private, optimization_mode = "favor_size")
 node_judged :: proc(s: ^Source, n: ^rules.Node) -> bool {
 	if n.not != nil || n.cond != {} || (.String in n.kinds && pattern_judged(n.rules.pattern)) { return true }
 	if n.array >= 0 && .Array in n.kinds && s.d.arrays[n.array].contains != nil { return true }
@@ -74,7 +74,7 @@ node_judged :: proc(s: ^Source, n: ^rules.Node) -> bool {
 	return false
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 names_node :: proc(s: ^Source, o: rules.Object) -> rules.Node_Index {
 	b := strings.builder_make(s.a)
 	emitted := 0
@@ -92,7 +92,7 @@ names_node :: proc(s: ^Source, o: rules.Object) -> rules.Node_Index {
 	return node_added(s, rules.Node{kinds = {.String}, array = -1, object = -1, rules = {pattern = strings.to_string(b)}})
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 settled :: proc(s: ^Source, i: rules.Node_Index) -> rules.Node_Index {
 	if i == rules.NONE || s.refused.kind != .None { return i }
 	n := &s.d.nodes[i]
@@ -136,7 +136,7 @@ settled :: proc(s: ^Source, i: rules.Node_Index) -> rules.Node_Index {
 	return j
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 dynamic_end :: proc(s: ^Source, n: ^rules.Node) -> rules.Node_Index {
 	end := n.dynamic_ref.?
 	if .Dynamic_Static in n.spelled { return end }
@@ -151,7 +151,7 @@ dynamic_end :: proc(s: ^Source, n: ^rules.Node) -> rules.Node_Index {
 	return end
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 joined_node :: proc(s: ^Source, top: rules.Node_Index, conjuncts: []rules.Node_Index, conjunction: bool) -> rules.Node_Index {
 	t := s.d.nodes[top]
 	out := rules.Node{kinds = rules.EVERY_KIND, array = -1, object = -1, any_of = nil if conjunction else t.any_of, description = t.description, title = t.title, resource = t.resource}
@@ -216,7 +216,7 @@ joined_node :: proc(s: ^Source, top: rules.Node_Index, conjuncts: []rules.Node_I
 	return idx
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 joined_object :: proc(s: ^Source, objects: []i32) -> i32 {
 	members := make([dynamic]rules.Member, s.a)
 	named := make(map[string]int, 16, s.a)
@@ -277,20 +277,20 @@ joined_object :: proc(s: ^Source, objects: []i32) -> i32 {
 	return add_block(&s.d.objects, out)
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 joined_of :: proc(s: ^Source, nodes: []rules.Node_Index) -> rules.Node_Index {
 	if len(nodes) == 0 { return rules.NONE }
 	if len(nodes) == 1 { return nodes[0] }
 	return node_added(s, rules.Node{kinds = rules.EVERY_KIND, array = -1, object = -1, all_of = slice.clone(nodes, s.a)})
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 node_added :: proc(s: ^Source, n: rules.Node) -> rules.Node_Index {
 	if _, err := append(&s.d.nodes, n); err != nil { return rules.NONE }
 	return rules.Node_Index(len(s.d.nodes) - 1)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 add_block :: proc(blocks: ^[dynamic]$T, x: T) -> i32 {
 	if _, err := append(blocks, x); err != nil { return -1 }
 	return i32(len(blocks) - 1)
@@ -305,7 +305,7 @@ Null_Frame :: struct { at, i: rules.Node_Index, k, taken: int, any_hit: bool }
 
 // Whether a value of `at` may be null, settled once per node on a heap stack. A node met again while its own answer
 // is pending (a cycle) is taken not to.
-@(private)
+@(private, optimization_mode = "favor_size")
 takes_null :: proc(s: ^Source, at: rules.Node_Index) -> bool {
 	push :: proc(s: ^Source, at: rules.Node_Index) {
 		s.nulls[at] = .Busy
@@ -327,7 +327,7 @@ takes_null :: proc(s: ^Source, at: rules.Node_Index) -> bool {
 
 // The answer of `f`, or a node it needs whose answer is not known yet. The questions before the arms are asked again
 // on each call, as their answers are known by then.
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 null_step :: proc(s: ^Source, f: ^Null_Frame) -> (need: rules.Node_Index, value, done: bool) {
 	if f.i == rules.NONE { return 0, true, true }
 	n := &s.d.nodes[f.i]

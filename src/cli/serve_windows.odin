@@ -45,7 +45,7 @@ Serve_Win_Ctrl_State :: struct {
 	installed: bool,
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 serve_win_ctrl_handler :: proc "system" (kind: windows.DWORD) -> windows.BOOL {
 	if kind != windows.CTRL_C_EVENT && kind != windows.CTRL_BREAK_EVENT {
 		return false
@@ -54,7 +54,7 @@ serve_win_ctrl_handler :: proc "system" (kind: windows.DWORD) -> windows.BOOL {
 	return true
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 serve_win_install_ctrl :: proc() -> (st: Serve_Win_Ctrl_State) {
 	if windows.SetConsoleCtrlHandler(serve_win_ctrl_handler, true) {
 		st.installed = true
@@ -62,7 +62,7 @@ serve_win_install_ctrl :: proc() -> (st: Serve_Win_Ctrl_State) {
 	return st
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 serve_win_restore_ctrl :: proc(st: ^Serve_Win_Ctrl_State) {
 	if st != nil && st.installed {
 		_ = windows.SetConsoleCtrlHandler(serve_win_ctrl_handler, false)
@@ -70,12 +70,12 @@ serve_win_restore_ctrl :: proc(st: ^Serve_Win_Ctrl_State) {
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_platform_supported :: proc "contextless" () -> bool {
 	return true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_max_socket_path_len :: proc "contextless" () -> int {
 	return SERVE_WINDOWS_MAX_PIPE_NAME
 }
@@ -86,7 +86,7 @@ Serve_Win_Owner_Security :: struct {
 	sd: windows.LPVOID,
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 serve_win_owner_security_destroy :: proc(sec: ^Serve_Win_Owner_Security) {
 	if sec != nil && sec.sd != nil {
 		_ = windows.LocalFree(sec.sd)
@@ -96,7 +96,7 @@ serve_win_owner_security_destroy :: proc(sec: ^Serve_Win_Owner_Security) {
 }
 
 // Builds a `SECURITY_ATTRIBUTES` restricting the named pipe to the current process owner SID only.
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 serve_win_make_owner_security :: proc(alloc: runtime.Allocator) -> (sec: Serve_Win_Owner_Security, ok: bool) {
 	tok: windows.HANDLE
 	if !windows.OpenProcessToken(windows.GetCurrentProcess(), windows.TOKEN_QUERY, &tok) {
@@ -156,7 +156,7 @@ serve_win_make_owner_security :: proc(alloc: runtime.Allocator) -> (sec: Serve_W
 	return sec, true
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 serve_win_create_pipe_instance :: proc(wname: windows.LPCWSTR, sa: windows.LPSECURITY_ATTRIBUTES, first: bool) -> windows.HANDLE {
 	open_mode := windows.PIPE_ACCESS_DUPLEX | windows.FILE_FLAG_OVERLAPPED
 	if first {
@@ -182,7 +182,7 @@ Serve_Win_Pipe_Ctx :: struct {
 	write_ev: windows.HANDLE,
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 serve_win_write_all :: proc(ctx_raw: rawptr, data: []u8) -> bool {
 	pc := (^Serve_Win_Pipe_Ctx)(ctx_raw)
 	left := data
@@ -233,7 +233,7 @@ serve_win_write_all :: proc(ctx_raw: rawptr, data: []u8) -> bool {
 	return true
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 serve_win_read_chunk :: proc(
 	srv: ^Serve_State,
 	pipe_h: windows.HANDLE,
@@ -285,7 +285,7 @@ serve_win_read_chunk :: proc(
 	return int(got), false, true
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 serve_win_conn_worker :: proc(th: ^thread.Thread) {
 	slot := (^Serve_Conn_Slot)(th.data)
 	srv := slot.srv
@@ -346,7 +346,7 @@ serve_win_conn_worker :: proc(th: ^thread.Thread) {
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 run_serve :: proc(o: ^Options, _: io.Writer, stderr_w: io.Writer, alloc: runtime.Allocator) -> int {
 	pipe_name, norm_ok := serve_normalize_pipe_name(o.serve_socket, alloc)
 	if !norm_ok {

@@ -24,7 +24,7 @@ Xinclude_Fs_Ctx :: struct {
 	alloc:            runtime.Allocator,
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 xi_has_forbidden_scheme_or_nul :: proc "contextless" (href: string) -> bool {
 	if len(href) == 0 {
 		return true
@@ -53,7 +53,7 @@ xi_has_forbidden_scheme_or_nul :: proc "contextless" (href: string) -> bool {
 	return false
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 xi_resolve_base_dir :: proc(ctx: ^Xinclude_Fs_Ctx, base_uri: string, alloc: runtime.Allocator) -> string {
 	if base_uri == "" {
 		return ctx.canon_root
@@ -72,7 +72,7 @@ xi_resolve_base_dir :: proc(ctx: ^Xinclude_Fs_Ctx, base_uri: string, alloc: runt
 	return d
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 xi_ancestors_within :: proc(canon_root, cand: string, alloc: runtime.Allocator) -> bool {
 	cur := filepath.dir(cand)
 	for cur != "" && cur != "/" && cur != "." {
@@ -101,7 +101,7 @@ xi_ancestors_within :: proc(canon_root, cand: string, alloc: runtime.Allocator) 
 	return true
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 xinclude_fs_load :: proc(
 	raw_ctx: rawptr,
 	base_uri: string,
@@ -234,7 +234,7 @@ xinclude_fs_load :: proc(
 	return raw, res_uri, .Ok
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 xinclude_fs_transcode :: proc(
 	raw_ctx: rawptr,
 	bytes: []u8,
@@ -278,7 +278,7 @@ xinclude_fs_transcode :: proc(
 	return out, true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 expand_xinclude_input :: proc(
 	src: []u8,
 	path: string,

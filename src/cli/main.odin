@@ -65,7 +65,7 @@ rctx_set_abort_output :: #force_inline proc "contextless" (rctx: ^Run_Ctx) {
 	if rctx != nil { rctx.abort_output = true }
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 auto_pool_workers :: proc(opts_threads: int, input_bytes: i64) -> int {
 	if opts_threads > 0 || input_bytes <= 0 || input_bytes >= 24 << 20 {
 		return opts_threads
@@ -78,7 +78,7 @@ auto_pool_workers :: proc(opts_threads: int, input_bytes: i64) -> int {
 	return clamp(want, 2, cores)
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 same_file_path :: proc(a, b: string, alloc: runtime.Allocator) -> bool {
 	if a == "" || b == "" { return false }
 	if ida, idb := follow_path_identity(a, alloc), follow_path_identity(b, alloc); ida.valid && idb.valid {
@@ -114,7 +114,7 @@ same_file_path :: proc(a, b: string, alloc: runtime.Allocator) -> bool {
 
 // An auxiliary output (`--quarantine`, `--plan-out`) must never point at an input:
 // the output is opened before the input is read, so a same-path typo destroys the source.
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 auxiliary_output_conflict :: proc(o: ^Options, path, flag: string, alloc: runtime.Allocator) -> string {
 	if path == "" || path == "-" || path == "/dev/stdout" || path == "/dev/stderr" { return "" }
 	for p in o.files {
@@ -127,7 +127,7 @@ auxiliary_output_conflict :: proc(o: ^Options, path, flag: string, alloc: runtim
 	return ""
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 check_stdout_write :: proc(ok: bool, w: io.Writer, stderr_w: io.Writer, wrote_flag: ^bool = nil) -> int {
 	if !ok {
 		return report_stdout_error(stderr_w, .Short_Write)
@@ -145,7 +145,7 @@ check_stdout_write :: proc(ok: bool, w: io.Writer, stderr_w: io.Writer, wrote_fl
 	return EXIT_OK
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 should_init_verb_pool :: proc(opts: ^Options, alloc: runtime.Allocator) -> (use_pool: bool, size_hint: i64) {
 	if opts.threads == 1 || opts.check_filter != nil || opts.command == .Completions || opts.command == .Config || opts.command == .Serve || opts.command == .Inspect {
 		return false, 0
@@ -190,7 +190,7 @@ should_init_verb_pool :: proc(opts: ^Options, alloc: runtime.Allocator) -> (use_
 	return max_sz > 0, max_sz
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 confirm_in_place_recursive :: proc(files: []string, stdin_kind: Stdin_Kind, stderr_w: io.Writer) -> bool {
 	if stderr_w.procedure != nil {
 		fmt.wprintf(stderr_w, "stury: --in-place --recursive targets %d %s:\n", len(files), "file" if len(files) == 1 else "files")
@@ -228,7 +228,7 @@ confirm_in_place_recursive :: proc(files: []string, stdin_kind: Stdin_Kind, stde
 	return false
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 apply_output_file_inferences :: proc(opts: ^Options) {
 	if opts.output_file == "" || opts.output_file == "-" { return }
 	stripped, comp := engine.strip_compression_suffix(opts.output_file)
@@ -274,7 +274,7 @@ apply_output_file_inferences :: proc(opts: ^Options) {
 	}
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 run_with_options :: proc(
 	opts: ^Options,
 	stdin_override: Maybe([]u8),
@@ -571,6 +571,7 @@ run_with_options :: proc(
 	return code
 }
 
+@(optimization_mode = "favor_size")
 run_cli :: proc(
 	args: []string,
 	stdin_override: Maybe([]u8),
@@ -606,6 +607,7 @@ run_cli :: proc(
 
 // Write-only `io.Writer` over an `*os.File` that does not advertise `.Flush`,
 // preventing `core:fmt.wprintf` from invoking `fsync()` on stderr/pipes.
+@(optimization_mode = "favor_size")
 stderr_file_writer :: proc(f: ^os.File) -> io.Writer {
 	stream_proc :: proc(data: rawptr, mode: io.Stream_Mode, p: []u8, _: i64, _: io.Seek_From) -> (i64, io.Error) {
 		file := (^os.File)(data)
@@ -626,7 +628,7 @@ stderr_file_writer :: proc(f: ^os.File) -> io.Writer {
 	return {procedure = stream_proc, data = f}
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 write_stdout_fast :: proc(s: string) -> int {
 	data := transmute([]u8)s
 	for len(data) > 0 {
@@ -642,7 +644,7 @@ write_stdout_fast :: proc(s: string) -> int {
 	return EXIT_OK
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 run_process :: proc() -> int {
 	cli_args := os.args[1:] if len(os.args) > 1 else nil
 	// base:runtime has no OS heap on WASI, where the default allocator grows linear memory.
@@ -684,6 +686,7 @@ run_process :: proc() -> int {
 	return code
 }
 
+@(optimization_mode = "favor_size")
 main :: proc() {
 	if len(os.args) == 2 {
 		switch os.args[1] {

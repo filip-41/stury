@@ -9,7 +9,7 @@ import "core:sys/posix"
 // Lightweight raw-mode line editor for interactive POSIX TTY REPL sessions.
 // Falls back cleanly to cooked line reading if termios cannot be configured.
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 repl_tty_redraw :: proc(out_w: io.Writer, prompt: string, buf: []u8, cursor: int) {
 	if out_w.procedure == nil { return }
 	_, _ = io.write_string(out_w, "\r")
@@ -29,7 +29,7 @@ repl_tty_redraw :: proc(out_w: io.Writer, prompt: string, buf: []u8, cursor: int
 	repl_flush_writer(out_w)
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 repl_tty_read_byte :: proc(f: ^os.File) -> (u8, bool) {
 	b: [1]u8
 	for {
@@ -40,7 +40,7 @@ repl_tty_read_byte :: proc(f: ^os.File) -> (u8, bool) {
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 repl_read_line_tty :: proc(
 	f: ^os.File,
 	out_w: io.Writer,

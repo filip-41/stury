@@ -14,6 +14,7 @@ import "stury:lib/query"
 @(private = "file")
 Dsv_Wave_State :: struct {
 	win_lo:   u64,
+	first_hi: u64,
 	first_nc: int,
 	wave_idx: int,
 }
@@ -22,17 +23,112 @@ Dsv_Wave_State :: struct {
 dsv_next_wave :: proc(
 	ws: ^Dsv_Wave_State,
 	src: []u8,
-	dspec: dsv.Spec,
 	runner: ^tape.Runner,
 	chunks: []tape.Record_Chunk,
-	alloc: runtime.Allocator,
-) -> (wave_n: int, ok: bool) {
+) -> (wave_n: int, win_hi: u64, ok: bool) {
 	if ws.wave_idx == 0 {
-		return ws.first_nc, true
+		return ws.first_nc, ws.first_hi, true
 	}
-	win_hi := next_delim_wave(src, ws.win_lo, '\n', DSV_WAVE_BYTES)
-	wave_n = plan_dsv_coarse_chunks(src, ws.win_lo, win_hi, dspec, runner, chunks, win_hi < u64(len(src)), alloc)
-	return wave_n, wave_n > 0
+	win_hi = next_delim_wave(src, ws.win_lo, '\n', DSV_WAVE_BYTES)
+	wave_n = cut_dsv_wave_chunks(src, ws.win_lo, win_hi, runner, chunks)
+	return wave_n, win_hi, wave_n > 0
+}
+
+// Resolves split multi-line quoted CSV cells after a speculative unquoted parallel wave pass,
+// extending only the split record's chunk to its unquoted LF seam and re-running at most the affected chunks.
+@(private = "file")
+resolve_csv_splits :: proc(
+	src: []u8,
+	win_hi: ^u64,
+	delim: u8,
+	chunks: []tape.Record_Chunk,
+	ctx: rawptr,
+	$is_bad: proc(ctx: rawptr, k: int) -> (bad: bool, fail_pos: u64),
+	$clear_slot: proc(ctx: rawptr, k: int),
+	$rerun_slot: proc(ctx: rawptr, k: int),
+) {
+	wave_n := len(chunks)
+	k := 0
+	for k < wave_n {
+		bad, fail_pos := is_bad(ctx, k)
+		if !bad {
+			k += 1
+			continue
+		}
+		if fail_pos < chunks[k].lo || fail_pos >= chunks[k].hi {
+			break
+		}
+		line_end := dsv.csv_record_end(src[:win_hi^], int(fail_pos), delim)
+		cross_wave := line_end >= int(win_hi^) && win_hi^ < u64(len(src))
+		seam: u64
+		m: int
+		if cross_wave {
+			full_end := dsv.csv_record_end(src, int(fail_pos), delim)
+			if full_end >= len(src) || u64(full_end + 1) - win_hi^ > DSV_WAVE_BYTES {
+				break
+			}
+			seam = u64(full_end + 1)
+			m = wave_n
+		} else {
+			if line_end < int(chunks[k].hi) || line_end >= int(win_hi^) {
+				break
+			}
+			seam = u64(line_end + 1)
+			m = k + 1
+			for m < wave_n && seam > chunks[m].hi {
+				m += 1
+			}
+			if m >= wave_n {
+				break
+			}
+		}
+		chunks[k].hi = seam
+		chunks[k].end_pos = seam
+		clear_slot(ctx, k)
+		rerun_slot(ctx, k)
+		if still_bad, _ := is_bad(ctx, k); still_bad {
+			break
+		}
+		for j in k + 1 ..< m {
+			chunks[j].lo, chunks[j].hi, chunks[j].end_pos = seam, seam, seam
+			clear_slot(ctx, j)
+		}
+		if cross_wave {
+			win_hi^ = seam
+			break
+		}
+		if seam < chunks[m].hi {
+			chunks[m].lo = seam
+			clear_slot(ctx, m)
+			rerun_slot(ctx, m)
+			k = m
+		} else {
+			chunks[m].lo, chunks[m].hi, chunks[m].end_pos = seam, seam, seam
+			clear_slot(ctx, m)
+			k = m + 1
+		}
+	}
+}
+
+@(private = "file")
+resolve_csv_wave_astray :: proc(
+	src: []u8,
+	win_hi: ^u64,
+	delim: u8,
+	ctx: ^Dsv_Wave_Ctx($J),
+	$WORKER: proc(arg: rawptr, k: int),
+) {
+	is_bad :: proc(raw: rawptr, k: int) -> (bool, u64) {
+		s := &(^Dsv_Wave_Ctx(J))(raw).slots[k]
+		return s.astray || s.err != .None, s.end_pos if s.astray else 0
+	}
+	clear_slot :: proc(raw: rawptr, k: int) {
+		dsv_slot_reset(&(^Dsv_Wave_Ctx(J))(raw).slots[k])
+	}
+	rerun_slot :: proc(raw: rawptr, k: int) {
+		WORKER(raw, k)
+	}
+	resolve_csv_splits(src, win_hi, delim, ctx.chunks, ctx, is_bad, clear_slot, rerun_slot)
 }
 
 @(private)
@@ -93,6 +189,7 @@ run_dsv_slot_waves :: proc(
 	src: []u8,
 	data_start: u64,
 	dspec: dsv.Spec,
+	delim: u8,
 	runner: ^tape.Runner,
 	opts: ^Exec_Options,
 	job: ^$J,
@@ -115,7 +212,7 @@ run_dsv_slot_waves :: proc(
 	nc := 0
 	if runner != nil && runner.threads > 0 && len(src) - int(data_start) >= max(RECORDS_PARALLEL_FROM, 4096) {
 		first_hi = next_delim_wave(src, data_start, '\n', DSV_WAVE_BYTES)
-		nc = plan_dsv_coarse_chunks(src, data_start, first_hi, dspec, runner, chunks[:], first_hi < u64(len(src)), opts.allocator)
+		nc = cut_dsv_wave_chunks(src, data_start, first_hi, runner, chunks[:])
 	}
 	if nc < 2 {
 		slots_one: [1]Dsv_Slot
@@ -153,9 +250,9 @@ run_dsv_slot_waves :: proc(
 	}
 
 	ctx := Dsv_Wave_Ctx(J){job = job, slots = slots}
-	ws := Dsv_Wave_State{win_lo = data_start, first_nc = nc}
+	ws := Dsv_Wave_State{win_lo = data_start, first_hi = first_hi, first_nc = nc}
 	for ws.win_lo < u64(len(src)) {
-		wave_n, ok := dsv_next_wave(&ws, src, dspec, runner, chunks[:], opts.allocator)
+		wave_n, win_hi, ok := dsv_next_wave(&ws, src, runner, chunks[:])
 		if !ok {
 			if res.emitted == 0 {
 				return {}, 0, false
@@ -170,6 +267,15 @@ run_dsv_slot_waves :: proc(
 		ctx.chunks = chunks[:wave_n]
 		tape.fan_each(runner, wave_n, WORKER, &ctx)
 
+		if dspec == .Csv {
+			for k in 0 ..< wave_n {
+				if slots[k].astray {
+					resolve_csv_wave_astray(src, &win_hi, delim, &ctx, WORKER)
+					break
+				}
+			}
+		}
+
 		if res.emitted == 0 {
 			for k in 0 ..< wave_n {
 				if slots[k].astray {
@@ -182,7 +288,7 @@ run_dsv_slot_waves :: proc(
 				return res if h else {}, tp, h
 			}
 		}
-		ws.win_lo = chunks[wave_n - 1].hi
+		ws.win_lo = win_hi
 		ws.wave_idx += 1
 	}
 	return res, 0, true
@@ -230,7 +336,7 @@ exec_dsv_records_coarse_parallel :: proc(
 
 	first_hi := next_delim_wave(src, hdr.data_start, '\n', DSV_WAVE_BYTES)
 	chunks: [tape.MAX_RECORD_CHUNKS]tape.Record_Chunk = ---
-	nc := plan_dsv_coarse_chunks(src, hdr.data_start, first_hi, dspec, ro.runner, chunks[:], first_hi < u64(len(src)), opts.allocator)
+	nc := cut_dsv_wave_chunks(src, hdr.data_start, first_hi, ro.runner, chunks[:])
 	if nc < 2 {
 		return {}, 0, false
 	}
@@ -294,10 +400,13 @@ exec_dsv_records_coarse_parallel :: proc(
 
 	run_gen_chunk :: proc(arg: rawptr, k: int) {
 		j := (^Dsv_Gen_Job)(arg)
-		lalloc := hook.locked_allocator(&j.alloc_wrap)
-		chunk_idx := j.wave_base + k
 		slot := &j.slots[k]
 		c := j.chunks[k]
+		if c.lo >= c.hi {
+			return
+		}
+		lalloc := hook.locked_allocator(&j.alloc_wrap)
+		chunk_idx := j.wave_base + k
 		if slot.out_buf.allocator.procedure == nil { slot.out_buf.allocator = lalloc }
 		if slot.offs.allocator.procedure == nil { slot.offs.allocator = lalloc }
 		if slot.lens.allocator.procedure == nil { slot.lens.allocator = lalloc }
@@ -345,6 +454,7 @@ exec_dsv_records_coarse_parallel :: proc(
 			for i in 0 ..< n {
 				r_info := out_recs[i]
 				if r_info.err != nil {
+					slot.item_count = r_info.lo
 					slot.read_err_fallback = true
 					return
 				}
@@ -375,14 +485,15 @@ exec_dsv_records_coarse_parallel :: proc(
 			}
 		}
 		if lr.err != nil {
+			slot.item_count = lr.pos
 			slot.read_err_fallback = true
 		}
 	}
 
-	ws := Dsv_Wave_State{win_lo = hdr.data_start, first_nc = nc}
+	ws := Dsv_Wave_State{win_lo = hdr.data_start, first_hi = first_hi, first_nc = nc}
 	wave_base := 0
 	for ws.win_lo < u64(len(src)) {
-		wave_n, ok := dsv_next_wave(&ws, src, dspec, ro.runner, chunks[:], opts.allocator)
+		wave_n, win_hi, ok := dsv_next_wave(&ws, src, ro.runner, chunks[:])
 		if !ok {
 			if res.emitted == 0 && res.records == 0 {
 				return {}, 0, false
@@ -398,6 +509,24 @@ exec_dsv_records_coarse_parallel :: proc(
 		job.wave_base = wave_base
 		tape.fan_each(ro.runner, wave_n, run_gen_chunk, &job)
 		defer release_coarse_slot_workers(slots[:wave_n], opts)
+
+		if dspec == .Csv {
+			for s in slots[:wave_n] {
+				if s.read_err_fallback {
+					is_bad :: proc(raw: rawptr, k: int) -> (bool, u64) {
+						s := &(^Dsv_Gen_Job)(raw).slots[k]
+						return s.read_err_fallback || s.err != .None, s.item_count if s.read_err_fallback else 0
+					}
+					clear_slot :: proc(raw: rawptr, k: int) {
+						j := (^Dsv_Gen_Job)(raw)
+						release_coarse_slot_workers(j.slots[k:k + 1], j.opts)
+						coarse_chunk_slot_reset(&j.slots[k])
+					}
+					resolve_csv_splits(src, &win_hi, hdr.delim, chunks[:wave_n], &job, is_bad, clear_slot, run_gen_chunk)
+					break
+				}
+			}
+		}
 
 		if res.emitted == 0 && res.records == 0 {
 			for k in 0 ..< wave_n {
@@ -436,7 +565,7 @@ exec_dsv_records_coarse_parallel :: proc(
 				}
 			}
 		}
-		ws.win_lo = chunks[wave_n - 1].hi
+		ws.win_lo = win_hi
 		wave_base += wave_n
 		ws.wave_idx += 1
 	}
@@ -512,6 +641,10 @@ exec_dsv_fast_json_parallel :: proc(
 		lalloc := j.alloc_wrap.backing if w.serial else hook.locked_allocator(&j.alloc_wrap)
 		slot := &w.slots[k]
 		c := w.chunks[k]
+		if c.lo >= c.hi {
+			slot.end_pos = c.lo
+			return
+		}
 		chunk_bytes := min(int(c.hi - c.lo), w.serial_step) if w.serial else int(c.hi - c.lo)
 		want_cap := max(chunk_bytes * 4 if j.pretty else chunk_bytes * 5 / 2, 1024)
 		stack_cells: [64]dsv.Cell = ---
@@ -528,6 +661,7 @@ exec_dsv_fast_json_parallel :: proc(
 		for pos < stop_at {
 			row, ok, astray := dsv.row_cursor_next_plain(&cur, j.src, &pos, end, j.dspec, j.delim, cells)
 			if astray {
+				slot.end_pos = u64(pos)
 				slot.astray = true
 				return
 			}
@@ -549,7 +683,7 @@ exec_dsv_fast_json_parallel :: proc(
 		}
 	}
 
-	return run_dsv_slot_waves(src, hdr.data_start, dspec, ro.runner, opts, &job, run_json_chunk, false, nil, nil)
+	return run_dsv_slot_waves(src, hdr.data_start, dspec, hdr.delim, ro.runner, opts, &job, run_json_chunk, false, nil, nil)
 }
 
 // Fast parallel DSV -> NDJSON formatting directly into `sink` without materializing a full DOM.

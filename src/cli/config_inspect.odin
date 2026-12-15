@@ -10,7 +10,7 @@ import "stury:lib/core/tape"
 
 // Explain and `stury config` introspection.
 
-@(private)
+@(private, optimization_mode = "favor_size")
 explain_print_config_header :: proc(stderr_w: io.Writer, cfg: ^Project_Config) {
 	if stderr_w.procedure == nil { return }
 	if cfg != nil && cfg.loaded {
@@ -20,7 +20,7 @@ explain_print_config_header :: proc(stderr_w: io.Writer, cfg: ^Project_Config) {
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 explain_print_file_policy :: proc(stderr_w: io.Writer, path: string, fp: ^File_Policy, for_fmt: bool) {
 	if stderr_w.procedure == nil { return }
 	disp := "<stdin>" if path == "-" else path
@@ -98,7 +98,7 @@ indent = 2
 # schema = "schemas/config.schema.json"
 `
 
-@(private)
+@(private, optimization_mode = "favor_size")
 run_config :: proc(
 	o: ^Options,
 	stdout_w, stderr_w: io.Writer,
@@ -238,7 +238,7 @@ run_config :: proc(
 	return EXIT_OK
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 format_cfg_byte :: proc(b: u8, buf: ^[2]u8) -> string {
 	switch b {
 	case '\t': return `\t`
@@ -249,7 +249,7 @@ format_cfg_byte :: proc(b: u8, buf: ^[2]u8) -> string {
 	return string(buf[:1])
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 sheet_selector_key :: proc "contextless" (sel: tape.Sheet_Selector) -> string {
 	switch sel {
 	case .Sheet:        return "sheet"
@@ -275,7 +275,7 @@ Cfg_Emitter :: struct {
 	first:  bool,
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 cfg_emit_key :: proc(em: ^Cfg_Emitter, k: string) {
 	switch em.mode {
 	case .Text_Lines:
@@ -292,7 +292,7 @@ cfg_emit_key :: proc(em: ^Cfg_Emitter, k: string) {
 	}
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 cfg_emit_str :: proc(em: ^Cfg_Emitter, k, v: string, quote_inline := false) {
 	cfg_emit_key(em, k)
 	if em.mode == .Json {
@@ -305,21 +305,21 @@ cfg_emit_str :: proc(em: ^Cfg_Emitter, k, v: string, quote_inline := false) {
 	if em.mode == .Text_Lines { strings.write_byte(em.sb, '\n') }
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 cfg_emit_bool :: proc(em: ^Cfg_Emitter, k: string, v: bool) {
 	cfg_emit_key(em, k)
 	strings.write_string(em.sb, "true" if v else "false")
 	if em.mode == .Text_Lines { strings.write_byte(em.sb, '\n') }
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 cfg_emit_u64 :: proc(em: ^Cfg_Emitter, k: string, v: u64) {
 	cfg_emit_key(em, k)
 	fmt.sbprintf(em.sb, "%d", v)
 	if em.mode == .Text_Lines { strings.write_byte(em.sb, '\n') }
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 cfg_emit_str_list :: proc(em: ^Cfg_Emitter, k: string, items: []string) {
 	cfg_emit_key(em, k)
 	switch em.mode {
@@ -341,7 +341,7 @@ cfg_emit_str_list :: proc(em: ^Cfg_Emitter, k: string, items: []string) {
 	}
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 cfg_write_json_str_array :: proc(sb: ^strings.Builder, items: []string) {
 	strings.write_byte(sb, '[')
 	for s, i in items {
@@ -351,7 +351,7 @@ cfg_write_json_str_array :: proc(sb: ^strings.Builder, items: []string) {
 	strings.write_byte(sb, ']')
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 emit_cfg_defaults :: proc(em: ^Cfg_Emitter, d: ^Compiled_Defaults) {
 	ch_buf: [2]u8
 	if d.has_dups { cfg_emit_str(em, "dups", DUPS_CHOICES[int(d.dups)]) }
@@ -378,7 +378,7 @@ emit_cfg_defaults :: proc(em: ^Cfg_Emitter, d: ^Compiled_Defaults) {
 	if em.mode != .Json && len(d.lib_dirs) > 0 { cfg_emit_str_list(em, "lib_dirs", d.lib_dirs) }
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 emit_cfg_check :: proc(em: ^Cfg_Emitter, ck: ^Compiled_Check) {
 	if ck.has_report { cfg_emit_str(em, "report", REPORT_CHOICES[int(ck.report)]) }
 	if ck.has_baseline { cfg_emit_str(em, "baseline", ck.baseline) }
@@ -391,7 +391,7 @@ emit_cfg_check :: proc(em: ^Cfg_Emitter, ck: ^Compiled_Check) {
 	if em.mode != .Json && len(ck.redact) > 0 { cfg_emit_str_list(em, "redact", ck.redact) }
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 emit_cfg_fmt :: proc(em: ^Cfg_Emitter, fm: ^Compiled_Fmt) {
 	ch_buf: [2]u8
 	if fm.has_indent { cfg_emit_u64(em, "indent", u64(fm.indent)) }
@@ -407,7 +407,7 @@ emit_cfg_fmt :: proc(em: ^Cfg_Emitter, fm: ^Compiled_Fmt) {
 	if fm.has_report { cfg_emit_str(em, "report", REPORT_CHOICES[int(fm.report)]) }
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 emit_cfg_rule :: proc(em: ^Cfg_Emitter, r: ^Compiled_Rule) {
 	ch_buf: [2]u8
 	cfg_emit_str_list(em, "files", r.files_raw)
@@ -457,7 +457,7 @@ emit_cfg_rule :: proc(em: ^Cfg_Emitter, r: ^Compiled_Rule) {
 	if r.has_fill_merged { cfg_emit_bool(em, "fill_merged", r.fill_merged) }
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 emit_cfg_filter :: proc(em: ^Cfg_Emitter, fl: ^Compiled_Filter) {
 	lang_s := "sql" if fl.lang == .Sql else ("jsonpath" if fl.lang == .Jsonpath else "jq")
 	if em.mode == .Json {
@@ -484,7 +484,7 @@ emit_cfg_filter :: proc(em: ^Cfg_Emitter, fl: ^Compiled_Filter) {
 	if fl.has_null_input { cfg_emit_bool(em, "null_input", fl.null_input) }
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 write_config_text :: proc(sb: ^strings.Builder, cfg: ^Project_Config) {
 	if cfg == nil || !cfg.loaded {
 		strings.write_string(sb, "config: none\n")
@@ -524,7 +524,7 @@ write_config_text :: proc(sb: ^strings.Builder, cfg: ^Project_Config) {
 	}
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 write_config_json :: proc(sb: ^strings.Builder, cfg: ^Project_Config) {
 	if cfg == nil || !cfg.loaded {
 		strings.write_string(sb, "{\n  \"loaded\": false,\n  \"path\": null,\n  \"root\": null\n}\n")

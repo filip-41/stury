@@ -36,7 +36,7 @@ Follow_Retired_Inode :: struct {
 }
 
 // Splits a path glob like `logs/*.ndjson` or `/var/log/**/*.log` into `(base_dir, rel_pat, recursive)`.
-@(private)
+@(private, optimization_mode = "favor_size")
 follow_split_glob :: proc(pattern: string, alloc: runtime.Allocator) -> (base_dir, rel_pat: string, recursive: bool) {
 	norm, nerr := strings.clone(pattern, alloc)
 	if nerr != nil {
@@ -108,7 +108,7 @@ follow_split_glob :: proc(pattern: string, alloc: runtime.Allocator) -> (base_di
 	return base_dir, rel_pat, recursive
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 follow_file_acceptable :: proc(o: ^Options, path: string, alloc: runtime.Allocator) -> bool {
 	if _, comp := engine.strip_compression_suffix(path); comp != .None {
 		return false
@@ -121,12 +121,12 @@ follow_file_acceptable :: proc(o: ^Options, path: string, alloc: runtime.Allocat
 	return ok && follow_format_supported(fe)
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 follow_is_vcs_name :: proc "contextless" (name: string) -> bool {
 	return name == ".git" || name == ".hg" || name == ".svn" || name == ".jj"
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 follow_scan_glob_dir :: proc(
 	dir: string,
 	rel_prefix: string,
@@ -239,7 +239,7 @@ follow_scan_glob_dir :: proc(
 	}
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 follow_scan_targets :: proc(
 	o: ^Options,
 	targets: []Follow_Watch_Target,
@@ -305,7 +305,7 @@ follow_scan_targets :: proc(
 	}
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 follow_tracked_read_and_eval :: proc(
 	ft: ^Follow_Tracked,
 	chunk: []u8,
@@ -397,7 +397,7 @@ follow_tracked_read_and_eval :: proc(
 	return did_work, false, EXIT_OK
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 follow_mark_retired_seen :: proc "contextless" (retired: []Follow_Retired_Inode, id: Follow_File_Id) -> bool {
 	if !id.valid {
 		return false
@@ -411,7 +411,7 @@ follow_mark_retired_seen :: proc "contextless" (retired: []Follow_Retired_Inode,
 	return false
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 follow_id_in_retired :: proc "contextless" (retired: []Follow_Retired_Inode, id: Follow_File_Id) -> bool {
 	if !id.valid {
 		return false
@@ -424,7 +424,7 @@ follow_id_in_retired :: proc "contextless" (retired: []Follow_Retired_Inode, id:
 	return false
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 follow_id_in_tracked :: proc "contextless" (tracked: []^Follow_Tracked, id: Follow_File_Id) -> bool {
 	if !id.valid {
 		return false
@@ -438,7 +438,7 @@ follow_id_in_tracked :: proc "contextless" (tracked: []^Follow_Tracked, id: Foll
 }
 
 // Multi-source entry point for `stury --follow` when following directories, globs, or multiple files.
-@(private)
+@(private, optimization_mode = "favor_size")
 run_follow_multi :: proc(
 	o: ^Options,
 	cfg: ^Render_Config,

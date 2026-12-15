@@ -14,7 +14,7 @@ import "stury:stury"
 
 // Compile and cache acquisition for `stury serve`.
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 build_jq_opts_key :: proc(var_names: []string, allow_files: bool, root_dir: string, alloc: runtime.Allocator) -> string {
 	sb := strings.builder_make(0, 64, alloc)
 	strings.write_string(&sb, "jq:")
@@ -34,7 +34,7 @@ build_jq_opts_key :: proc(var_names: []string, allow_files: bool, root_dir: stri
 	return strings.to_string(sb)
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 build_schema_opts_key :: proc(
 	sfmt: Serve_Schema_Fmt,
 	draft: Maybe(schema.Draft),
@@ -65,7 +65,7 @@ build_schema_opts_key :: proc(
 }
 
 // Allocates and populates a `Serve_Cache_Entry`, cloning keys with OOM cleanup, and inserts into `srv.cache`.
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 serve_cache_finish_entry :: proc(
 	srv: ^Serve_State,
 	proto: Serve_Cache_Entry,
@@ -101,7 +101,7 @@ serve_cache_finish_entry :: proc(
 	return serve_cache_put(&srv.cache, ne), "", ""
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_compile_or_get_jq :: proc(
 	srv: ^Serve_State,
 	source: string,
@@ -177,7 +177,7 @@ serve_compile_or_get_jq :: proc(
 	return ne, false, "", "", 0, 0
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_compile_or_get_jsonpath :: proc(
 	srv: ^Serve_State,
 	source: string,
@@ -210,7 +210,7 @@ serve_compile_or_get_jsonpath :: proc(
 	return ne, false, "", "", 0, 0
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_compile_or_get_sql :: proc(
 	srv: ^Serve_State,
 	source: string,
@@ -268,7 +268,7 @@ serve_compile_or_get_sql :: proc(
 	return ne, false, "", "", 0, 0
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_compile_or_get_schema :: proc(
 	srv: ^Serve_State,
 	source: string,

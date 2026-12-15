@@ -11,7 +11,7 @@ import "stury:stury"
 
 // Schema and syntax validation (`check`) for `stury serve`.
 
-@(private)
+@(private, optimization_mode = "favor_size")
 handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator, req_cancel: ^u32 = nil, req_timed_out: ^u32 = nil) {
 	if req_timed_out != nil && sync.atomic_load(req_timed_out) != 0 {
 		serve_write_error(w, id_raw, "TIMEOUT", "check execution deadline exceeded", alloc = alloc)

@@ -62,11 +62,12 @@ CI_Report :: struct {
 	alloc:           runtime.Allocator,
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 is_ci_report :: proc "contextless" (r: Report_Kind) -> bool {
 	return r == .Json || r == .Sarif || r == .Github || r == .Gitlab || r == .Junit
 }
 
+@(optimization_mode = "favor_size")
 ci_report_init :: proc(r: ^CI_Report, alloc: runtime.Allocator, suite_name := "stury", base_dir := "") {
 	r^ = {suite_name = suite_name, alloc = alloc}
 	r.targets.allocator = alloc
@@ -93,6 +94,7 @@ ci_report_init :: proc(r: ^CI_Report, alloc: runtime.Allocator, suite_name := "s
 	}
 }
 
+@(optimization_mode = "favor_size")
 ci_report_destroy :: proc(r: ^CI_Report) {
 	if r == nil { return }
 	delete(r.base_dir, r.alloc)
@@ -105,7 +107,7 @@ ci_report_destroy :: proc(r: ^CI_Report) {
 	r^ = {}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 ci_report_reset :: proc(r: ^CI_Report) {
 	if r == nil { return }
 	clear(&r.targets)
@@ -120,7 +122,7 @@ ci_report_reset :: proc(r: ^CI_Report) {
 	r.oom = false
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 ci_report_arena :: proc(r: ^CI_Report) -> runtime.Allocator {
 	if !r.arena_ready {
 		mem.dynamic_arena_init(&r.arena, r.alloc, r.alloc, block_size = 4096)
@@ -129,13 +131,13 @@ ci_report_arena :: proc(r: ^CI_Report) -> runtime.Allocator {
 	return mem.dynamic_arena_allocator(&r.arena)
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 ci_clone_opt :: proc(s: string, alloc: runtime.Allocator) -> (string, runtime.Allocator_Error) {
 	if s == "" { return "", nil }
 	return strings.clone(s, alloc)
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 ci_trim_trailing_slash :: proc "contextless" (s: string) -> string {
 	n := len(s)
 	for n > 1 && s[n - 1] == '/' {
@@ -145,7 +147,7 @@ ci_trim_trailing_slash :: proc "contextless" (s: string) -> string {
 	return s[:n]
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 ci_clean_slashes :: proc(raw: string, dst_alloc: runtime.Allocator, scratch_alloc := runtime.Allocator{}) -> (string, runtime.Allocator_Error) {
 	if raw == "" { return "", nil }
 	salloc := scratch_alloc if scratch_alloc.procedure != nil else dst_alloc
@@ -187,12 +189,12 @@ ci_clean_slashes :: proc(raw: string, dst_alloc: runtime.Allocator, scratch_allo
 	return shrunk, serr
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 ci_ascii_lower :: proc "contextless" (c: u8) -> u8 {
 	return c + ('a' - 'A') if (c >= 'A' && c <= 'Z') else c
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 ci_split_abs_root :: proc "contextless" (p: string) -> (drive: u8, rest: string, is_abs: bool) {
 	if len(p) >= 1 && p[0] == '/' {
 		return 0, p[1:], true
@@ -204,7 +206,7 @@ ci_split_abs_root :: proc "contextless" (p: string) -> (drive: u8, rest: string,
 	return 0, p, false
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 ci_next_seg :: proc "contextless" (s: string, pos: ^int) -> (seg: string, ok: bool) {
 	i := pos^
 	for i < len(s) && s[i] == '/' { i += 1 }
@@ -217,7 +219,7 @@ ci_next_seg :: proc "contextless" (s: string, pos: ^int) -> (seg: string, ok: bo
 
 // Clean forward-slash relative path from clean absolute `abs_base` to clean absolute `abs_target`.
 // Allocates a single result string on `dst_alloc` with no scratch allocations.
-@(private)
+@(private, optimization_mode = "favor_size")
 ci_rel_path :: proc(abs_base, abs_target: string, dst_alloc: runtime.Allocator) -> (string, runtime.Allocator_Error) {
 	b_clean := ci_trim_trailing_slash(abs_base)
 	t_clean := ci_trim_trailing_slash(abs_target)
@@ -280,7 +282,7 @@ ci_rel_path :: proc(abs_base, abs_target: string, dst_alloc: runtime.Allocator) 
 	return string(buf[:w]), nil
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 ci_resolve_abs_clean :: proc(raw: string, alloc: runtime.Allocator) -> (string, runtime.Allocator_Error) {
 	if abs, aerr := os.get_absolute_path(raw, alloc); aerr == nil && abs != "" {
 		defer delete(abs, alloc)
@@ -314,6 +316,7 @@ ci_resolve_abs_clean :: proc(raw: string, alloc: runtime.Allocator) -> (string, 
 // Normalizes file paths to forward slashes, collapses duplicate `//` and `/./` segments,
 // strips leading `./`, computes a root-relative path when `base_dir` is set, and returns `""` for stdin/empty.
 // Scratch temporaries use `scratch_alloc` (defaulting to `alloc`) so arenas never retain scratch garbage.
+@(optimization_mode = "favor_size")
 ci_normalize_path :: proc(
 	raw: string,
 	alloc: runtime.Allocator,
@@ -333,7 +336,7 @@ ci_normalize_path :: proc(
 	return ci_clean_slashes(raw, alloc, salloc)
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 ci_path_needs_norm :: proc "contextless" (s: string, base_dir: string) -> bool {
 	if base_dir != "" { return true }
 	for i := 0; i < len(s); i += 1 {
@@ -346,6 +349,7 @@ ci_path_needs_norm :: proc "contextless" (s: string, base_dir: string) -> bool {
 }
 
 // Records a checked target (file, `<stdin>`, `<filter>`, etc.) in O(1) so JUnit XML emits passing `<testcase>` entries.
+@(optimization_mode = "favor_size")
 ci_report_add_target :: proc(r: ^CI_Report, raw: string, fallback := "<stdin>", pre_normalized := false) -> bool {
 	if r == nil || r.oom { return false }
 	if !pre_normalized && (raw == "" || raw == "-" || raw == "<stdin>") {
@@ -392,6 +396,7 @@ ci_report_add_target :: proc(r: ^CI_Report, raw: string, fallback := "<stdin>", 
 
 // Computes a deterministic, line-, column-, and redaction-independent 64-hex SHA-256 fingerprint over
 // `(code, file, pointer, schema_path, detail_key)`.
+@(optimization_mode = "favor_size")
 ci_compute_fingerprint :: proc(f: CI_Finding, buf: ^[64]u8) -> string {
 	ctx: sha2.Context_256
 	sha2.init_256(&ctx)
@@ -416,6 +421,7 @@ ci_compute_fingerprint :: proc(f: CI_Finding, buf: ^[64]u8) -> string {
 	return string(buf[:])
 }
 
+@(optimization_mode = "favor_size")
 ci_report_push :: proc(r: ^CI_Report, f: CI_Finding, pre_normalized := false) -> bool {
 	if r == nil || r.oom { return false }
 	aa := ci_report_arena(r)
@@ -478,7 +484,7 @@ ci_report_push :: proc(r: ^CI_Report, f: CI_Finding, pre_normalized := false) ->
 	return true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 ci_report_merge :: proc(dst: ^CI_Report, src: ^CI_Report) -> bool {
 	if dst == nil || src == nil { return true }
 	if src.oom {

@@ -22,12 +22,12 @@ Diff_Doc :: struct {
 	using_tt: bool,
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 diff_doc_destroy :: proc(d: ^Diff_Doc) {
 	if d.using_tt { engine.token_tape_drop(&d.tt) } else { tape.destroy_document(&d.doc) }
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 build_diff_array_doc :: proc(
 	src: []u8, display: string, sp: engine.Spec, fr: engine.Framing, ro: tape.Options,
 	max_depth: int, stderr_w: io.Writer, alloc: runtime.Allocator, no_snip: bool, min_docs := 0,
@@ -63,7 +63,7 @@ build_diff_array_doc :: proc(
 	return out, true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 build_diff_document :: proc(o: ^Options, src: []u8, display: string, sp: engine.Spec, fr: engine.Framing, ro: tape.Options, stderr_w: io.Writer, alloc: runtime.Allocator, force_array := false) -> (res: Diff_Doc, ok: bool) {
 	no_snip := len(o.redact_paths) > 0
 	e, _ := engine.entry_of_spec(sp)
@@ -89,7 +89,7 @@ build_diff_document :: proc(o: ^Options, src: []u8, display: string, sp: engine.
 
 // Parses a multi-document stream into per-document `tape.Document`s in document order.
 // Shared by `diff --emit-patch` and `edit --patch`.
-@(private)
+@(private, optimization_mode = "favor_size")
 collect_record_docs :: proc(
 	src: []u8,
 	sp: engine.Spec,
@@ -129,7 +129,7 @@ collect_record_docs :: proc(
 	return {}, false
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 collect_diff_patch_docs :: proc(
 	o: ^Options,
 	src: []u8,
@@ -166,7 +166,7 @@ collect_diff_patch_docs :: proc(
 	return {}, false
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io.Writer, runner: ^tape.Runner, alloc: runtime.Allocator, rctx: ^Run_Ctx = nil) -> int {
 	fast_exit := rctx_fast_exit(rctx)
 	osink: Out_Stream
@@ -476,7 +476,7 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	return EXIT_FALSY if len(changes) > 0 else EXIT_OK
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 steps_to_rfc6901_ptr :: proc(sb: ^strings.Builder, steps: []tape.Step) -> string {
 	if len(steps) == 0 { return "" }
 	for s in steps {
@@ -489,14 +489,14 @@ steps_to_rfc6901_ptr :: proc(sb: ^strings.Builder, steps: []tape.Step) -> string
 	return strings.to_string(sb^)
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 patch_op_ignored :: proc(path, from: string, has_from: bool, ignore_paths: []string) -> bool {
 	if len(ignore_paths) == 0 { return false }
 	if pointer_matches_redact(path, ignore_paths) { return true }
 	return has_from && pointer_matches_redact(from, ignore_paths)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 build_rfc6902_patch_json :: proc(patch: ^engine.Diff_Patch, ignore_paths: []string, wopts: engine.Write_Options, alloc: runtime.Allocator) -> (txt: []u8, op_count: int, werr: engine.Write_Error, ok: bool) {
 	tt: engine.Write_Token_Tape
 	if engine.token_tape_start(&tt, false, 0, alloc) != nil { return nil, 0, nil, false }
@@ -546,7 +546,7 @@ build_rfc6902_patch_json :: proc(patch: ^engine.Diff_Patch, ignore_paths: []stri
 	return out, op_count, nil, true
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 print_rfc6902_patch :: proc(osink: ^Out_Stream, patch: ^engine.Diff_Patch, stderr_w: io.Writer, alloc: runtime.Allocator, compact := false, o: ^Options = nil) -> int {
 	wopts := engine.Write_Options{indent = 0 if compact else 2}
 	ignore_paths: []string
@@ -574,7 +574,7 @@ print_rfc6902_patch :: proc(osink: ^Out_Stream, patch: ^engine.Diff_Patch, stder
 	return EXIT_OK
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 node_json_text :: proc(doc: ^tape.Document, node: tape.Node_Index, fallback: string, alloc: runtime.Allocator) -> (string, bool) {
 	if doc == nil || node == tape.NO_NODE { return fallback if fallback != "" else "null", false }
 	if txt, _, werr := engine.write(doc, engine.spec_of_id(.Json), {node = node}, alloc); werr == nil {
@@ -612,7 +612,7 @@ Attr_KV :: struct {
 	k, v: string,
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 free_attr_kvs :: proc(attrs: ^[dynamic]Attr_KV, alloc: runtime.Allocator) {
 	for kv in attrs^ {
 		delete(kv.k, alloc)
@@ -621,7 +621,7 @@ free_attr_kvs :: proc(attrs: ^[dynamic]Attr_KV, alloc: runtime.Allocator) {
 	clear(attrs)
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 collect_node_attrs :: proc(doc: ^tape.Document, node: tape.Node_Index, out: ^[dynamic]Attr_KV, alloc: runtime.Allocator) {
 	free_attr_kvs(out, alloc)
 	if doc == nil || node == tape.NO_NODE || len(doc.facts) == 0 { return }
@@ -642,7 +642,7 @@ collect_node_attrs :: proc(doc: ^tape.Document, node: tape.Node_Index, out: ^[dy
 	})
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 write_fact_diff_line :: proc(sb: ^strings.Builder, steps: []tape.Step, prefix, name, old_v, new_v: string, has_old, has_new: bool, color := false) {
 	if color {
 		strings.write_string(sb, "\x1b[33m" if (has_old && has_new) else "\x1b[31m" if has_old else "\x1b[32m")
@@ -666,7 +666,7 @@ write_fact_diff_line :: proc(sb: ^strings.Builder, steps: []tape.Step, prefix, n
 	strings.write_byte(sb, '\n')
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 node_is_inferred_scalar :: proc "contextless" (doc: ^tape.Document, node: tape.Node_Index) -> bool {
 	if doc == nil || node == tape.NO_NODE || int(node) >= len(doc.nodes) { return false }
 	k := doc.nodes[node].kind
@@ -674,7 +674,7 @@ node_is_inferred_scalar :: proc "contextless" (doc: ^tape.Document, node: tape.N
 }
 
 // Computes an RFC 7396 JSON Merge Patch between `da` and `db` and serializes it as JSON.
-@(private)
+@(private, optimization_mode = "favor_size")
 build_merge_patch_bytes :: proc(
 	da, db: tape.Document,
 	budget: tape.Budget,
@@ -715,7 +715,7 @@ build_merge_patch_bytes :: proc(
 }
 
 // Writes one `engine.Diff_Change` entry as a JSON object (no trailing newline).
-@(private)
+@(private, optimization_mode = "favor_size")
 write_diff_change_json :: proc(
 	sb: ^strings.Builder,
 	doc_a, doc_b: ^tape.Document,
@@ -746,7 +746,7 @@ write_diff_change_json :: proc(
 	strings.write_byte(sb, '}')
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 print_diff_changes :: proc(osink: ^Out_Stream, doc_a, doc_b: ^tape.Document, changes: []engine.Diff_Change, as_json: bool, file: string, alloc: runtime.Allocator, inferred_a := false, inferred_b := false, color := false) -> bool {
 	sb := strings.builder_make(alloc)
 	defer strings.builder_destroy(&sb)
@@ -840,13 +840,13 @@ print_diff_changes :: proc(osink: ^Out_Stream, doc_a, doc_b: ^tape.Document, cha
 	return true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 write_json_escaped_string :: proc(sb: ^strings.Builder, s: string) {
 	h: query.Heap
 	_ = query.write_text(&h, &sb.buf, s)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 write_steps :: proc(sb: ^strings.Builder, steps: []tape.Step, as_json: bool) {
 	strings.write_byte(sb, '[' if as_json else '.')
 	for s, i in steps {

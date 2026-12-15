@@ -13,7 +13,7 @@ Follow_Sig_State :: struct {
 	installed: bool,
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 follow_ctrl_handler :: proc "system" (kind: windows.DWORD) -> windows.BOOL {
 	if kind != windows.CTRL_C_EVENT && kind != windows.CTRL_BREAK_EVENT {
 		return false
@@ -22,7 +22,7 @@ follow_ctrl_handler :: proc "system" (kind: windows.DWORD) -> windows.BOOL {
 	return true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 follow_install_stop_signals :: proc() -> (st: Follow_Sig_State) {
 	if windows.SetConsoleCtrlHandler(follow_ctrl_handler, true) {
 		st.installed = true
@@ -30,7 +30,7 @@ follow_install_stop_signals :: proc() -> (st: Follow_Sig_State) {
 	return st
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 follow_restore_stop_signals :: proc(st: ^Follow_Sig_State) {
 	if st != nil && st.installed {
 		_ = windows.SetConsoleCtrlHandler(follow_ctrl_handler, false)
@@ -38,14 +38,14 @@ follow_restore_stop_signals :: proc(st: ^Follow_Sig_State) {
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 follow_sleep_poll :: proc(ms: i32) {
 	if ms > 0 {
 		time.sleep(time.Duration(ms) * time.Millisecond)
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 follow_fd_ready :: proc(f: ^os.File, ms: i32) -> (ready, interrupted: bool) {
 	held: u32
 	h := windows.HANDLE(os.fd(f))
@@ -61,7 +61,7 @@ follow_fd_ready :: proc(f: ^os.File, ms: i32) -> (ready, interrupted: bool) {
 	return false, false
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 follow_handle_identity :: proc(h: windows.HANDLE) -> Follow_File_Id {
 	if h == nil || h == windows.INVALID_HANDLE_VALUE {
 		return {}
@@ -77,7 +77,7 @@ follow_handle_identity :: proc(h: windows.HANDLE) -> Follow_File_Id {
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 follow_fd_identity :: proc(f: ^os.File) -> Follow_File_Id {
 	if f == nil {
 		return {}
@@ -85,7 +85,7 @@ follow_fd_identity :: proc(f: ^os.File) -> Follow_File_Id {
 	return follow_handle_identity(windows.HANDLE(os.fd(f)))
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 follow_path_identity :: proc(path: string, alloc: runtime.Allocator) -> Follow_File_Id {
 	if path == "" || strings.index_byte(path, 0) >= 0 {
 		return {}
@@ -112,17 +112,17 @@ follow_path_identity :: proc(path: string, alloc: runtime.Allocator) -> Follow_F
 	return follow_handle_identity(h)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 follow_is_eintr :: proc(_: os.Error) -> bool {
 	return false
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 follow_is_named_fifo :: proc(_: string, _: ^os.File) -> bool {
 	return false
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 stdin_is_null_device :: proc(f: ^os.File) -> bool {
 	if f == nil {
 		return false

@@ -970,3 +970,30 @@ cli_sql_group_dup_keys_last_wins :: proc(t: ^testing.T) {
 		testing.expect_value(t, r.stdout, "{\"a\":1,\"n\":1,\"s\":1}\n{\"a\":3,\"n\":1,\"s\":3}\n")
 	}
 }
+
+@(test)
+cli_sql_parquet_groupby_long_col_name :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	src := `[` +
+		`{"country_code":"DE","v":1},` +
+		`{"country_code":"PL","v":2},` +
+		`{"country_code":"US","v":3},` +
+		`{"country_code":"DE","v":4},` +
+		`{"country_code":"US","v":5},` +
+		`{"country_code":"US","v":6}` +
+		`]`
+	rpq := invoke_str({"fmt", "--from", "json", "--to", "parquet"}, src); defer run_out_destroy(&rpq)
+	testing.expectf(t, rpq.code == 0, "fmt to parquet failed: %s", rpq.stderr)
+	pq_f := write_tmp_file(t, dir, "countries.parquet", transmute([]u8)rpq.stdout); defer delete(pq_f)
+
+	want := "{\"country_code\":\"DE\",\"n\":2}\n{\"country_code\":\"PL\",\"n\":1}\n{\"country_code\":\"US\",\"n\":3}\n"
+	for nmc in ([2]bool{false, true}) {
+		args := [?]string{"--sql", "-c", "SELECT country_code, COUNT(*) AS n FROM _ GROUP BY country_code ORDER BY country_code", pq_f}
+		nmc_args := [?]string{"--null-missing-columns", "--sql", "-c", "SELECT country_code, COUNT(*) AS n FROM _ GROUP BY country_code ORDER BY country_code", pq_f}
+		r := invoke(nmc_args[:] if nmc else args[:]); defer run_out_destroy(&r)
+		testing.expectf(t, r.code == 0, "nmc=%v failed: %s", nmc, r.stderr)
+		testing.expect_value(t, r.stdout, want)
+	}
+}

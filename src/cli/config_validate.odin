@@ -70,13 +70,13 @@ Config_Load_Ctx :: struct {
 	skip_fs:  bool,
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 cfg_did_you_mean_format :: proc(raw: string, alloc: runtime.Allocator) -> string {
 	_ = alloc
 	return suggest_format(raw, false)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 resolve_config_rel_path :: proc(root_dir, raw: string, alloc: runtime.Allocator, skip_fs := false) -> (string, runtime.Allocator_Error) {
 	if raw == "" { return "", nil }
 	target := raw
@@ -97,13 +97,13 @@ resolve_config_rel_path :: proc(root_dir, raw: string, alloc: runtime.Allocator,
 	return ci_resolve_abs_clean(target, alloc)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 is_remote_schema_uri :: proc(s: string) -> bool {
 	if strings.contains(s, "://") { return true }
 	return len(s) >= len("schemastore:") && strings.equal_fold(s[:len("schemastore:")], "schemastore:")
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 validate_glob_pattern :: proc(pat: string) -> string {
 	if pat == "" {
 		return "glob pattern must not be empty"
@@ -146,7 +146,7 @@ validate_glob_pattern :: proc(pat: string) -> string {
 @(private)
 Rfc6901_Ptr_Status :: enum u8 { Ok, Missing_Slash, Bad_Escape }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 check_rfc6901_ptr :: proc "contextless" (ptr: string) -> Rfc6901_Ptr_Status {
 	if ptr == "" || ptr[0] != '/' {
 		return .Missing_Slash
@@ -162,7 +162,7 @@ check_rfc6901_ptr :: proc "contextless" (ptr: string) -> Rfc6901_Ptr_Status {
 	return .Ok
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 validate_rfc6901_ptr :: proc(ptr: string) -> string {
 	switch check_rfc6901_ptr(ptr) {
 	case .Ok:            return ""
@@ -172,7 +172,7 @@ validate_rfc6901_ptr :: proc(ptr: string) -> string {
 	return ""
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 doc_node_at_ptr :: proc(doc: ^tape.Document, ptr: string) -> (idx: tape.Node_Index, exact: bool) {
 	if doc == nil || len(doc.nodes) == 0 { return 0, false }
 	if ptr == "" || ptr == "/" { return tape.ROOT, true }
@@ -206,7 +206,7 @@ doc_node_at_ptr :: proc(doc: ^tape.Document, ptr: string) -> (idx: tape.Node_Ind
 	return cur, true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 print_config_error_at :: proc(lc: ^Config_Load_Ctx, ptr, msg: string) {
 	off := u64(0)
 	if lc.doc != nil && len(lc.doc.nodes) > 0 {
@@ -216,7 +216,7 @@ print_config_error_at :: proc(lc: ^Config_Load_Ctx, ptr, msg: string) {
 	print_located_error(lc.stderr_w, "stury: config error", lc.path, lc.raw, off, msg)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 print_config_error_field :: proc(lc: ^Config_Load_Ctx, base_ptr, field, msg: string) {
 	ptr := fmt.aprintf("%s/%s", base_ptr, field, allocator = lc.alloc)
 	defer delete(ptr, lc.alloc)
@@ -225,7 +225,7 @@ print_config_error_field :: proc(lc: ^Config_Load_Ctx, base_ptr, field, msg: str
 
 // ---- Semantic field validators
 
-@(private)
+@(private, optimization_mode = "favor_size")
 validate_char_field :: proc(lc: ^Config_Load_Ctx, base_ptr, field, val: string) -> (u8, bool) {
 	b, ok := parse_char_arg(val)
 	if !ok {
@@ -237,7 +237,7 @@ validate_char_field :: proc(lc: ^Config_Load_Ctx, base_ptr, field, val: string) 
 	return b, true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 validate_schema_path_field :: proc(lc: ^Config_Load_Ctx, base_ptr, raw_schema: string) -> (string, bool) {
 	if is_remote_schema_uri(raw_schema) {
 		print_config_error_field(lc, base_ptr, "schema", "remote/catalog schemas are not enabled; point schema to a local file path")
@@ -261,7 +261,7 @@ validate_schema_path_field :: proc(lc: ^Config_Load_Ctx, base_ptr, raw_schema: s
 	return res_sc, true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 validate_schema_ref_field :: proc(lc: ^Config_Load_Ctx, base_ptr, raw_ref: string) -> (string, bool) {
 	if raw_ref == "" || strings.index_byte(raw_ref, 0) >= 0 {
 		print_config_error_field(lc, base_ptr, "schema_ref", "schema_ref must be a non-empty directory path")
@@ -281,7 +281,7 @@ validate_schema_ref_field :: proc(lc: ^Config_Load_Ctx, base_ptr, raw_ref: strin
 	return res_ref, true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 validate_format_field :: proc(lc: ^Config_Load_Ctx, base_ptr, field, raw_fmt: string) -> (engine.Spec, engine.Framing, bool) {
 	if raw_fmt == "" {
 		msg := fmt.aprintf("%s must not be empty", field, allocator = lc.alloc)
@@ -300,7 +300,7 @@ validate_format_field :: proc(lc: ^Config_Load_Ctx, base_ptr, field, raw_fmt: st
 	return sp, fr, true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 validate_redact_list :: proc(lc: ^Config_Load_Ctx, base_ptr: string, ptrs: []string) -> bool {
 	for rp, ri in ptrs {
 		if verr := validate_rfc6901_ptr(rp); verr != "" {
@@ -313,7 +313,7 @@ validate_redact_list :: proc(lc: ^Config_Load_Ctx, base_ptr: string, ptrs: []str
 	return true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 validate_layout_combo :: proc(lc: ^Config_Load_Ctx, base_ptr, scope_label: string, has_indent, has_tab, tab, has_compact, compact: bool) -> bool {
 	if has_tab && tab && has_indent {
 		msg := fmt.aprintf("tab and indent cannot both be set in %s", scope_label, allocator = lc.alloc)
@@ -330,7 +330,7 @@ validate_layout_combo :: proc(lc: ^Config_Load_Ctx, base_ptr, scope_label: strin
 	return true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 compile_glob_list :: proc(lc: ^Config_Load_Ctx, patterns: []string, ptr_prefix: string) -> (globs: []Glob, raw_copy: []string, ok: bool) {
 	if len(patterns) == 0 { return nil, nil, true }
 	gl, gerr := make([]Glob, len(patterns), lc.aa)
@@ -359,7 +359,7 @@ compile_glob_list :: proc(lc: ^Config_Load_Ctx, patterns: []string, ptr_prefix: 
 
 // ---- Model diagnostics
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 valid_keys_for_parent :: proc(parent_ptr: string) -> []string {
 	switch parent_ptr {
 	case "", "/":    return ROOT_KEYS[:]
@@ -373,7 +373,7 @@ valid_keys_for_parent :: proc(parent_ptr: string) -> []string {
 	return nil
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 enum_choices_for_ptr :: proc(ptr: string) -> []string {
 	last := ptr[strings.last_index_byte(ptr, '/') + 1:]
 	switch last {
@@ -390,7 +390,7 @@ enum_choices_for_ptr :: proc(ptr: string) -> []string {
 	return nil
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 report_model_errors :: proc(
 	stderr_w: io.Writer,
 	path: string,

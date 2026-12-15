@@ -8,7 +8,7 @@ import "core:strings"
 import "stury:engine"
 import "stury:lib/core/tape"
 
-@(private)
+@(private, optimization_mode = "favor_size")
 compile_key_rules :: proc(o: ^Options) -> string {
 	for spec in o.diff_keys_raw {
 		at, member := "", spec
@@ -31,7 +31,7 @@ compile_key_rules :: proc(o: ^Options) -> string {
 	return ""
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 parse_key_path :: proc(at: string, alloc: runtime.Allocator) -> ([]tape.Step, bool) {
 	steps := make([dynamic]tape.Step, alloc)
 	s := at[1:] if len(at) > 0 && at[0] == '$' else at
@@ -60,7 +60,7 @@ parse_key_path :: proc(at: string, alloc: runtime.Allocator) -> ([]tape.Step, bo
 	return steps[:], true
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 validate_input_families :: proc(o: ^Options, flag: string, fams: bit_set[engine.Family], label, from_hint: string, allow_null: bool, skip_globs := false) -> string {
 	a := o.allocator
 	if o.null_input {
@@ -141,7 +141,7 @@ validate_input_families :: proc(o: ^Options, flag: string, fams: bit_set[engine.
 	return ""
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 validate_input_family :: proc(o: ^Options, flag: string, fam: engine.Family, label, from_hint: string, allow_null: bool) -> string {
 	return validate_input_families(o, flag, {fam}, label, from_hint, allow_null)
 }
@@ -153,7 +153,7 @@ to_is_family :: #force_inline proc "contextless" (o: ^Options, fam: engine.Famil
 	return tok && te.family == fam
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 validate_resolved_input_families :: proc(o: ^Options) -> string {
 	if !o.walked && o.project_config == nil {
 		return ""
@@ -205,7 +205,7 @@ validate_resolved_input_families :: proc(o: ^Options) -> string {
 	return ""
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 	a := o.allocator
 	cmd, sv := o.command, o.schema_verb
@@ -915,7 +915,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 	return ""
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 has_var_spec :: proc(vars: []Var_Spec, name: string) -> bool {
 	for vs in vars {
 		if vs.name == name { return true }
@@ -923,7 +923,7 @@ has_var_spec :: proc(vars: []Var_Spec, name: string) -> bool {
 	return false
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 has_with_source :: proc(sources: []With_Spec, name: string) -> bool {
 	for ws in sources {
 		if ws.name == name { return true }
@@ -931,7 +931,7 @@ has_with_source :: proc(sources: []With_Spec, name: string) -> bool {
 	return false
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 is_jq_ident :: proc "contextless" (s: string) -> bool {
 	if len(s) == 0 { return false }
 	c0 := s[0]
@@ -942,7 +942,7 @@ is_jq_ident :: proc "contextless" (s: string) -> bool {
 	return true
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 has_path_sep :: proc "contextless" (s: string) -> bool {
 	for c in transmute([]u8)s {
 		if c == '/' || c == '\\' { return true }
@@ -950,7 +950,7 @@ has_path_sep :: proc "contextless" (s: string) -> bool {
 	return false
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 parse_with_spec :: proc(raw: string, a: runtime.Allocator, skip_fs := false) -> (ws: With_Spec, err: string) {
 	eq := strings.index_byte(raw, '=')
 	if eq <= 0 || eq + 1 >= len(raw) {

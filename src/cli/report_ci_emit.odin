@@ -29,7 +29,7 @@ CI_GITLAB_SEVERITIES := [CI_Level]string{
 	.Note    = "info",
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 is_rfc3986_path_safe :: proc "contextless" (c: u8) -> bool {
 	if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { return true }
 	switch c {
@@ -39,7 +39,7 @@ is_rfc3986_path_safe :: proc "contextless" (c: u8) -> bool {
 	return false
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 ci_sarif_uri :: proc(path: string, alloc: runtime.Allocator) -> (s: string, owned: bool, ok: bool) {
 	is_win_drive := len(path) >= 3 && ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) && path[1] == ':' && path[2] == '/'
 	first_slash := strings.index_byte(path, '/')
@@ -83,12 +83,12 @@ ci_sarif_uri :: proc(path: string, alloc: runtime.Allocator) -> (s: string, owne
 	return strings.to_string(sb), true, true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 finding_visible :: proc "contextless" (f: CI_Finding) -> bool {
 	return !f.baselined && !f.truncated_out
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 emit_json_report :: proc(r: ^CI_Report, osink: ^Out_Stream, alloc: runtime.Allocator) -> bool {
 	err_cnt, warn_cnt, new_cnt := 0, 0, 0
 	any_trunc := r.truncated
@@ -148,7 +148,7 @@ emit_json_report :: proc(r: ^CI_Report, osink: ^Out_Stream, alloc: runtime.Alloc
 	return ok && tt_finish_json(&tt, osink, 2, alloc)
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 emit_sarif_report :: proc(r: ^CI_Report, osink: ^Out_Stream, alloc: runtime.Allocator) -> bool {
 	CI_Rule :: struct { id, desc: string }
 	rules, rerr := make([dynamic]CI_Rule, 0, min(len(r.findings), 16), alloc)
@@ -249,7 +249,7 @@ emit_sarif_report :: proc(r: ^CI_Report, osink: ^Out_Stream, alloc: runtime.Allo
 	return ok && tt_finish_json(&tt, osink, 2, alloc)
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 write_github_escaped :: proc(sb: ^strings.Builder, s: string, is_prop: bool) {
 	for i in 0 ..< len(s) {
 		switch s[i] {
@@ -266,7 +266,7 @@ write_github_escaped :: proc(sb: ^strings.Builder, s: string, is_prop: bool) {
 	}
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 emit_github_report :: proc(r: ^CI_Report, osink: ^Out_Stream, alloc: runtime.Allocator) -> bool {
 	sb := strings.builder_make(0, 256, alloc)
 	defer strings.builder_destroy(&sb)
@@ -296,7 +296,7 @@ emit_github_report :: proc(r: ^CI_Report, osink: ^Out_Stream, alloc: runtime.All
 	return true
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 emit_gitlab_report :: proc(r: ^CI_Report, osink: ^Out_Stream, alloc: runtime.Allocator) -> bool {
 	visible := 0
 	for f in r.findings {
@@ -332,6 +332,7 @@ emit_gitlab_report :: proc(r: ^CI_Report, osink: ^Out_Stream, alloc: runtime.All
 	return ok && tt_finish_json(&tt, osink, 2, alloc)
 }
 
+@(optimization_mode = "favor_size")
 ci_report_emit :: proc(r: ^CI_Report, kind: Report_Kind, osink: ^Out_Stream, alloc: runtime.Allocator) -> bool {
 	if r == nil || r.oom { return false }
 	#partial switch kind {
@@ -345,7 +346,7 @@ ci_report_emit :: proc(r: ^CI_Report, kind: Report_Kind, osink: ^Out_Stream, all
 	return true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 ci_report_finish_emit :: proc(
 	r: ^CI_Report,
 	kind: Report_Kind,

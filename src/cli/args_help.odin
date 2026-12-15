@@ -5,13 +5,13 @@ import "core:io"
 import "core:strconv"
 import "core:strings"
 
-@(private)
+@(private, optimization_mode = "favor_size")
 write_version :: proc(w: io.Writer) -> bool {
 	_, err := io.write_string(w, VERSION_LINE)
 	return err == .None
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 flag_value_hint :: proc "contextless" (f: Comp_Flag, scope := Comp_Scope.Root) -> string {
 	switch f.val {
 	case .None:         return ""
@@ -66,7 +66,7 @@ HELP_DEFAULT_WIDTH :: 80
 @(private = "file")
 HELP_SPACES :: "                                        "
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 write_spaces :: proc(w: io.Writer, n: int) -> bool {
 	rem := n
 	spaces := HELP_SPACES
@@ -80,7 +80,7 @@ write_spaces :: proc(w: io.Writer, n: int) -> bool {
 	return true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 resolve_help_width :: proc(width := 0, use_tty := false) -> int {
 	if width > 0 {
 		return clamp(width, 40, 240)
@@ -99,7 +99,7 @@ resolve_help_width :: proc(width := 0, use_tty := false) -> int {
 	return HELP_DEFAULT_WIDTH
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 write_wrapped :: proc(w: io.Writer, text: string, start_col, cont_indent, width: int) -> bool {
 	col := start_col
 	s := text
@@ -134,7 +134,7 @@ write_wrapped :: proc(w: io.Writer, text: string, start_col, cont_indent, width:
 	return true
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 write_wrapped_lines :: proc(w: io.Writer, text: string, width: int) -> bool {
 	rem := text
 	for len(rem) > 0 {
@@ -183,7 +183,7 @@ ROOT_GROUP_TITLES := [Root_Help_Group]string{
 	.General    = "General:\n",
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 root_flag_group :: proc "contextless" (f: Comp_Flag) -> Root_Help_Group {
 	switch f.long {
 	case "from", "seq", "dups", "null-input", "raw-input", "slurp",
@@ -226,7 +226,7 @@ root_flag_group :: proc "contextless" (f: Comp_Flag) -> Root_Help_Group {
 	return .General
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 write_flag_row :: proc(w: io.Writer, f: Comp_Flag, col, width: int, scope := Comp_Scope.Root) -> bool {
 	buf: [64]u8
 	vh := flag_value_hint(f, scope)
@@ -259,7 +259,7 @@ write_flag_row :: proc(w: io.Writer, f: Comp_Flag, col, width: int, scope := Com
 	return io.write_byte(w, '\n') == .None
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 write_scope_flags :: proc(w: io.Writer, scope: Comp_Scope, width: int) -> bool {
 	col := min(30, max(20, width / 2))
 	for g in Root_Help_Group {
@@ -284,7 +284,7 @@ write_scope_flags :: proc(w: io.Writer, scope: Comp_Scope, width: int) -> bool {
 	return true
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 topic_flag_relevant :: proc "contextless" (topic: Help_Topic, long: string) -> bool {
 	switch long {
 	case "from", "to", "output", "dups", "config", "no-config", "decompress", "zstd-dict", "encoding",
@@ -351,7 +351,7 @@ topic_flag_relevant :: proc "contextless" (topic: Help_Topic, long: string) -> b
 	return false
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 write_format_topic :: proc(w: io.Writer, topic: Help_Topic, width: int) -> bool {
 	head := ""
 	#partial switch topic {
@@ -390,7 +390,7 @@ write_format_topic :: proc(w: io.Writer, topic: Help_Topic, width: int) -> bool 
 	return write_wrapped_lines(w, "Note: per-format options are accepted by query, check, fmt, edit, and diff where applicable; run 'stury <subcommand> --help' for the full list.\n", width)
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 write_cmd_table :: proc(w: io.Writer, heading: string, cmds: []Comp_Cmd, width: int) -> bool {
 	if _, err := io.write_string(w, heading); err != .None {
 		return false
@@ -412,7 +412,7 @@ write_cmd_table :: proc(w: io.Writer, heading: string, cmds: []Comp_Cmd, width: 
 	return true
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 write_concise_root_flags :: proc(w: io.Writer, width: int) -> bool {
 	col := min(30, max(20, width / 2))
 	if _, err := io.write_string(w, "Common options:\n"); err != .None { return false }
@@ -429,6 +429,7 @@ write_concise_root_flags :: proc(w: io.Writer, width: int) -> bool {
 	return true
 }
 
+@(optimization_mode = "favor_size")
 write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Schema_Verb.None, width := 0, use_tty := false, topic := Help_Topic.None, concise := false) -> bool {
 	if short {
 		#partial switch cmd {

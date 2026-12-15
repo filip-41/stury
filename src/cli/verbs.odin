@@ -108,7 +108,7 @@ commit_file_output :: proc(
 	return EXIT_OK
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 report_format_error :: proc(
 	ferr: engine.Format_Error,
 	display: string,
@@ -444,7 +444,7 @@ verb_ci_ctx_destroy :: proc(c: ^Verb_CI_Ctx, skip := false) {
 	c^ = {}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 preflight_schema_cache :: proc(sc_cache: ^Schema_Cache, o: ^Options, paths: []string, stdin_override: Maybe([]u8), stderr_w: io.Writer, alloc: runtime.Allocator, strict_ddl_checks := true) -> bool {
 	if o.schema_table != "" && o.schema_file == "" && !has_project_rules(o) {
 		may_probe_sheet := len(paths) == 0 && !o.has_from

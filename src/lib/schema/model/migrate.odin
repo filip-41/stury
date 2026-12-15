@@ -68,6 +68,7 @@ Schema_Compat :: struct {
 
 Versioned_Model :: struct($T: typeid) { target: ^Model(T), plan: ^Migration_Plan }
 
+@(optimization_mode = "favor_size")
 schema_compat_destroy :: proc(c: ^Schema_Compat) {
 	if c == nil { return }
 	jschema.comparison_destroy(&c.comparison)
@@ -76,6 +77,7 @@ schema_compat_destroy :: proc(c: ^Schema_Compat) {
 
 // The plan copies both field names. Passing `fallback_field = ""` disables the fallback field. After an allocation
 // failure it is left destroyed.
+@(optimization_mode = "favor_size")
 migration_plan_init :: proc(p: ^Migration_Plan, current_version: int, version_field := "schema_version", fallback_field := "version", allocator := context.allocator) -> (err: runtime.Allocator_Error) {
 	if p == nil { return .Invalid_Argument }
 	p^ = {current = current_version, version_field = version_field, fallback_field = fallback_field, fallback_set = true, allocator = allocator}
@@ -88,6 +90,7 @@ migration_plan_init :: proc(p: ^Migration_Plan, current_version: int, version_fi
 	return nil
 }
 
+@(optimization_mode = "favor_size")
 migration_plan_destroy :: proc(p: ^Migration_Plan) {
 	if p == nil { return }
 	for &vs in p.schemas { check.plan_destroy(&vs.plan) }
@@ -96,13 +99,13 @@ migration_plan_destroy :: proc(p: ^Migration_Plan) {
 	p^ = {}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 plan_arena :: proc(p: ^Migration_Plan) -> runtime.Allocator {
 	plan_ready(p)
 	return mem.dynamic_arena_allocator(&p.arena)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 plan_ready :: proc(p: ^Migration_Plan) {
 	if p.arena_ready { return }
 	alloc := p.allocator if p.allocator.procedure != nil else context.allocator
@@ -115,13 +118,14 @@ plan_ready :: proc(p: ^Migration_Plan) {
 }
 
 // Replaces how the version is read. `fn` reports `ok = false` when the document carries none.
+@(optimization_mode = "favor_size")
 set_version_extractor :: proc(p: ^Migration_Plan, fn: Version_Extract_Proc, data: rawptr = nil) {
 	if p != nil { p.extract, p.extract_data = fn, data }
 }
 
 register_migration :: proc { register_overlay_migration, register_doc_migration, register_typed_migration }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 add_migration_step :: proc(p: ^Migration_Plan, step: Migration_Step) -> Error {
 	if step.from == step.to { return Model_Error{kind = .Cyclic_Migration, want = {text = "self-loop"}} }
 	plan_ready(p)
@@ -134,13 +138,13 @@ add_migration_step :: proc(p: ^Migration_Plan, step: Migration_Step) -> Error {
 	return nil
 }
 
-@(require_results)
+@(require_results, optimization_mode = "favor_size")
 register_overlay_migration :: proc(p: ^Migration_Plan, from, to: int, fn: Overlay_Migrate_Proc, data: rawptr = nil) -> Error {
 	if p == nil || fn == nil { return Model_Error{kind = .Bad_Option, want = {text = "migration"}} }
 	return add_migration_step(p, {from = from, to = to, run = fn, data = data})
 }
 
-@(require_results)
+@(require_results, optimization_mode = "favor_size")
 register_doc_migration :: proc(p: ^Migration_Plan, from, to: int, fn: Doc_Migrate_Proc, data: rawptr = nil) -> Error {
 	if p == nil || fn == nil { return Model_Error{kind = .Bad_Option, want = {text = "migration"}} }
 	return add_migration_step(p, {from = from, to = to, run = fn, data = data})
@@ -148,7 +152,7 @@ register_doc_migration :: proc(p: ^Migration_Plan, from, to: int, fn: Doc_Migrat
 
 // Loads the document through `from_model`, runs `convert`, and dumps the result through `to_model`. `convert` copies
 // everything it keeps into `dst` with `allocator`, as both values are freed afterwards. Both models must outlive the plan.
-@(require_results)
+@(require_results, optimization_mode = "favor_size")
 register_typed_migration :: proc(p: ^Migration_Plan, from, to: int, from_model: ^Model($A), to_model: ^Model($B), convert: proc(src: ^A, dst: ^B, allocator: runtime.Allocator) -> Error) -> Error {
 	if p == nil || from_model == nil || to_model == nil || convert == nil { return Model_Error{kind = .Bad_Option, want = {text = "typed migration"}} }
 	Typed_Thunk :: struct { from_m: ^Model(A), to_m: ^Model(B), convert: proc(src: ^A, dst: ^B, allocator: runtime.Allocator) -> Error }
@@ -169,7 +173,7 @@ register_typed_migration :: proc(p: ^Migration_Plan, from, to: int, from_model: 
 }
 
 // Compiles `desc` into the schema that validates documents of `version`. A version registers once.
-@(require_results)
+@(require_results, optimization_mode = "favor_size")
 register_version_schema :: proc(p: ^Migration_Plan, version: int, desc: ^rules.Description) -> Error {
 	if p == nil || desc == nil || len(desc.nodes) == 0 { return Model_Error{kind = .Bad_Option, want = {text = "schema"}} }
 	if find_version_schema(p, version) != nil { return Model_Error{kind = .Bad_Option, want = {text = "version already registered"}} }
@@ -182,7 +186,7 @@ register_version_schema :: proc(p: ^Migration_Plan, version: int, desc: ^rules.D
 	return nil
 }
 
-@(require_results)
+@(require_results, optimization_mode = "favor_size")
 register_version_model :: proc(p: ^Migration_Plan, version: int, m: ^Model($T), direction := Direction.Load) -> Error {
 	if p == nil || m == nil { return Model_Error{kind = .Bad_Option, want = {text = "model"}} }
 	plan_ready(p)
@@ -190,14 +194,14 @@ register_version_model :: proc(p: ^Migration_Plan, version: int, m: ^Model($T), 
 	return register_version_schema(p, version, &desc)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 find_version_schema :: proc(p: ^Migration_Plan, version: int) -> ^Version_Schema {
 	if p == nil { return nil }
 	i, has := p.schema_of[version]
 	return &p.schemas[i] if has else nil
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 find_outgoing_step :: proc(p: ^Migration_Plan, from: int) -> (^Migration_Step, bool) {
 	if p == nil { return nil, false }
 	i, has := p.step_from[from]
@@ -205,7 +209,7 @@ find_outgoing_step :: proc(p: ^Migration_Plan, from: int) -> (^Migration_Step, b
 }
 
 // Refuses a step that goes back to an older version. Every step runs forward, so a plan that passes has no cycle.
-@(require_results)
+@(require_results, optimization_mode = "favor_size")
 migration_plan_validate :: proc(p: ^Migration_Plan) -> Error {
 	if p == nil { return Model_Error{kind = .Bad_Option, want = {text = "plan"}} }
 	if p.validated { return nil }
@@ -219,7 +223,7 @@ migration_plan_validate :: proc(p: ^Migration_Plan) -> Error {
 }
 
 // Whether the steps from `s.to` lead back to `s.from`. Each version has at most one outgoing step.
-@(private)
+@(private, optimization_mode = "favor_size")
 closes_cycle :: proc(p: ^Migration_Plan, s: Migration_Step) -> bool {
 	cur := s.to
 	for _ in 0 ..= len(p.steps) {
@@ -231,7 +235,7 @@ closes_cycle :: proc(p: ^Migration_Plan, s: Migration_Step) -> bool {
 	return false
 }
 
-@(require_results)
+@(require_results, optimization_mode = "favor_size")
 check_schema_compat :: proc(old_desc, new_desc: ^rules.Description, from_version := 0, to_version := 0, opts := jschema.Compare_Options{}, allocator := context.allocator) -> (c: Schema_Compat, err: runtime.Allocator_Error) {
 	if old_desc == nil || new_desc == nil { return {}, .Invalid_Argument }
 	comp := jschema.compare(old_desc, new_desc, opts, allocator) or_return
@@ -240,7 +244,7 @@ check_schema_compat :: proc(old_desc, new_desc: ^rules.Description, from_version
 }
 
 // `Unknown_Version` when either version has no registered schema.
-@(require_results)
+@(require_results, optimization_mode = "favor_size")
 check_version_compat :: proc(p: ^Migration_Plan, from_version, to_version: int, opts := jschema.Compare_Options{}, allocator := context.allocator) -> (c: Schema_Compat, err: Error) {
 	old_s, new_s := find_version_schema(p, from_version), find_version_schema(p, to_version)
 	if old_s == nil || new_s == nil { return {}, Model_Error{kind = .Unknown_Version, want = {text = "unregistered version schema"}} }
@@ -248,7 +252,7 @@ check_version_compat :: proc(p: ^Migration_Plan, from_version, to_version: int, 
 	return res, nil
 }
 
-@(require_results)
+@(require_results, optimization_mode = "favor_size")
 verify_migration_plan_compat :: proc(p: ^Migration_Plan, opts := jschema.Compare_Options{}, allocator := context.allocator) -> Error {
 	migration_plan_validate(p) or_return
 	if len(p.schemas) <= 1 { return nil }
@@ -265,7 +269,7 @@ verify_migration_plan_compat :: proc(p: ^Migration_Plan, opts := jschema.Compare
 	return nil
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 has_migration_path :: proc(p: ^Migration_Plan, from, to: int) -> bool {
 	if from == to { return true }
 	cur := from
@@ -278,7 +282,7 @@ has_migration_path :: proc(p: ^Migration_Plan, from, to: int) -> bool {
 	return false
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 version_field_pointer :: proc(p: ^Migration_Plan, field: string) -> string {
 	if field == "schema_version" { return "/schema_version" }
 	if field == "version" { return "/version" }
@@ -293,7 +297,7 @@ version_field_pointer :: proc(p: ^Migration_Plan, field: string) -> string {
 // The version of `doc`: the extractor's, else the plan's version field, else its fallback field (a number, or a string
 // such as "v2"). `dups` picks how a repeated field is handled, resolved against `doc.format` just as a load does.
 // Errors name the plan's pointer strings, which end with the plan.
-@(require_results)
+@(require_results, optimization_mode = "favor_size")
 extract_document_version :: proc(p: ^Migration_Plan, doc: ^tape.Document, dups := tape.Duplicates.Default) -> (version: int, err: Error) {
 	if doc == nil || len(doc.nodes) == 0 { return 0, Model_Error{kind = .Bad_Option, want = {text = "document"}} }
 	if doc.partial != nil { return 0, Model_Error{kind = .Unsupported, want = {text = "partial"}} }
@@ -327,7 +331,7 @@ extract_document_version :: proc(p: ^Migration_Plan, doc: ^tape.Document, dups :
 	return v, nil
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 parse_strict_version_digits :: proc "contextless" (s: string) -> (int, bool) {
 	if len(s) == 0 { return 0, false }
 	n, limit := u64(0), u64(max(int))
@@ -340,7 +344,7 @@ parse_strict_version_digits :: proc "contextless" (s: string) -> (int, bool) {
 	return int(n), true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 parse_version_token :: proc(doc: ^tape.Document, node: tape.Node_Index, scratch: runtime.Allocator) -> (int, bool) {
 	if node == tape.NO_NODE || int(node) >= len(doc.nodes) { return 0, false }
 	buf: [64]u8 = ---
@@ -362,7 +366,7 @@ parse_version_token :: proc(doc: ^tape.Document, node: tape.Node_Index, scratch:
 }
 
 // Validates `doc` against the schema registered for `version`. A version with no registered schema passes unchecked.
-@(private)
+@(private, optimization_mode = "favor_size")
 validate_doc_against_version :: proc(p: ^Migration_Plan, version: int, doc: ^tape.Document, policy: tape.Duplicates, budget: tape.Budget, sink: ^Sink, allocator: runtime.Allocator) -> Error {
 	vs := find_version_schema(p, version)
 	if vs == nil { return nil }
@@ -378,7 +382,7 @@ validate_doc_against_version :: proc(p: ^Migration_Plan, version: int, doc: ^tap
 // Rewrites `doc` to `target_version` (the plan's current one when `nil`) and returns the new document, which the caller
 // destroys. A document already at the target is cloned. `.All` is refused for `opts.dups`. On a failure
 // `res.steps_run` counts the steps that ran, so the step that failed is the one out of the version they reached.
-@(require_results)
+@(require_results, optimization_mode = "favor_size")
 migrate_document :: proc(p: ^Migration_Plan, doc: ^tape.Document, target_version: Maybe(int) = nil, opts := Migrate_Opts{}, sink: ^Sink = nil, allocator := context.allocator) -> (out_doc: tape.Document, res: Migration_Result, err: Error) {
 	if p == nil || doc == nil || len(doc.nodes) == 0 { return {}, {}, Model_Error{kind = .Bad_Option, want = {text = "document"}} }
 	if doc.partial != nil { return {}, {}, Model_Error{kind = .Unsupported, want = {text = "partial"}} }
@@ -435,7 +439,7 @@ migrate_document :: proc(p: ^Migration_Plan, doc: ^tape.Document, target_version
 
 // An overlay's error as a model error: a refusal is a failed migration that keeps its detail and place, and the rest
 // keep their own kind.
-@(private)
+@(private, optimization_mode = "favor_size")
 edit_failed :: proc(e: edit.Error) -> Error {
 	switch v in e {
 	case edit.Refusal:            return Model_Error{kind = .Migration_Failed, at = v.at, want = {text = v.detail}}
@@ -449,7 +453,7 @@ edit_failed :: proc(e: edit.Error) -> Error {
 
 // Migrates `doc` to the plan's current version when it is older, then loads it into `out`. The version read, the
 // validation and the typed steps take `migrate_opts.dups` and `.budget`, or `load_opts`' while those are unset.
-@(require_results)
+@(require_results, optimization_mode = "favor_size")
 versioned_load_document :: proc(vm: ^Versioned_Model($T), doc: ^tape.Document, out: ^T, sink: ^Sink = nil, load_opts := Load_Opts{}, migrate_opts := Migrate_Opts{}, allocator := context.allocator) -> (res: Migration_Result, err: Error) {
 	if vm == nil || vm.target == nil || vm.plan == nil || doc == nil || out == nil { return {}, Model_Error{kind = .Bad_Option, want = {text = "versioned_model"}} }
 	if doc.partial != nil { return {}, Model_Error{kind = .Unsupported, want = {text = "partial"}} }

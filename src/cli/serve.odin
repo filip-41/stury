@@ -21,11 +21,13 @@ import "stury:lib/schema/schema"
 serve_stop_flag: i32
 
 // Signals an active `stury serve` loop to stop (primarily for tests).
+@(optimization_mode = "favor_size")
 serve_request_stop :: proc() {
 	sync.atomic_store(&serve_stop_flag, 1)
 }
 
 // Clears the `stury serve` stop flag.
+@(optimization_mode = "favor_size")
 serve_reset_stop :: proc() {
 	sync.atomic_store(&serve_stop_flag, 0)
 }
@@ -41,7 +43,7 @@ SERVE_WINDOWS_MAX_PIPE_NAME :: 256
 @(private = "file")
 SERVE_WINDOWS_PIPE_PREFIX :: `\\.\pipe\`
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 is_valid_pipe_suffix_char :: proc "contextless" (b: u8) -> bool {
 	if b < 0x20 || b == 0x7f {
 		return false
@@ -54,6 +56,7 @@ is_valid_pipe_suffix_char :: proc "contextless" (b: u8) -> bool {
 }
 
 // Hermetic in-memory `stury serve --stdio` runner with bounded defaults and `serve_allow_files = false`.
+@(optimization_mode = "favor_size")
 serve_stdio_bytes :: proc(
 	src: []u8,
 	stdout_w, stderr_w: io.Writer,
@@ -75,7 +78,7 @@ serve_stdio_bytes :: proc(
 
 // Persistent NDJSON server over stdin/stdout (`stury serve --stdio`).
 // Works on all platforms (Unix, Windows, WASI) and supports `stdin_override` for direct unit testing.
-@(private)
+@(private, optimization_mode = "favor_size")
 run_serve_stdio :: proc(
 	o: ^Options,
 	stdin_override: Maybe([]u8),
@@ -149,6 +152,7 @@ run_serve_stdio :: proc(
 // Accepts explicit `\\.\pipe\<name>` (or `//./pipe/<name>`) directly; rejects remote UNC pipes
 // (`\\host\pipe\...`) and invalid names; sanitizes plain names or local paths (e.g. `stury.sock`
 // or `/tmp/stury.sock`) into `\\.\pipe\<sanitized-name>`.
+@(optimization_mode = "favor_size")
 serve_normalize_pipe_name :: proc(raw: string, alloc := context.allocator) -> (pipe_name: string, ok: bool) {
 	if len(raw) == 0 {
 		return "", false
@@ -227,7 +231,7 @@ Serve_Writer :: struct {
 	failed: bool,
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_writer_send :: proc(w: ^Serve_Writer, data: []u8) -> bool {
 	if w == nil || w.failed {
 		return false
@@ -242,7 +246,7 @@ serve_writer_send :: proc(w: ^Serve_Writer, data: []u8) -> bool {
 	return true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_write_id_prefix :: proc(sb: ^strings.Builder, id_raw: string) {
 	if len(id_raw) > 0 {
 		strings.write_string(sb, `"id":`)
@@ -251,7 +255,7 @@ serve_write_id_prefix :: proc(sb: ^strings.Builder, id_raw: string) {
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_write_error :: proc(w: ^Serve_Writer, id_raw, code, msg: string, line := u64(0), col := u64(0), alloc := context.allocator) {
 	sb := strings.builder_make(0, 128 + len(msg), alloc)
 	defer strings.builder_destroy(&sb)
@@ -270,14 +274,14 @@ serve_write_error :: proc(w: ^Serve_Writer, id_raw, code, msg: string, line := u
 
 // ---- Request decode and validation
 
-@(private)
+@(private, optimization_mode = "favor_size")
 is_tape_exceeded :: proc "contextless" (err: tape.Error) -> bool {
 	if err == nil { return false }
 	_, is_ex := err.(tape.Exceeded)
 	return is_ex
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 decode_node_str :: proc(doc: ^tape.Document, node: tape.Node_Index, alloc: runtime.Allocator) -> (s: string, ok: bool) {
 	if int(node) < 0 || int(node) >= len(doc.nodes) || doc.nodes[node].kind != .String {
 		return "", false
@@ -308,7 +312,7 @@ decode_node_str :: proc(doc: ^tape.Document, node: tape.Node_Index, alloc: runti
 	return cl, cerr == nil
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 decode_node_u64 :: proc(doc: ^tape.Document, node: tape.Node_Index) -> (val: u64, ok: bool) {
 	if int(node) < 0 || int(node) >= len(doc.nodes) || doc.nodes[node].kind != .Number {
 		return 0, false
@@ -326,7 +330,7 @@ decode_node_u64 :: proc(doc: ^tape.Document, node: tape.Node_Index) -> (val: u64
 	return strconv.parse_u64_of_base(txt, 10)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 decode_node_i64 :: proc(doc: ^tape.Document, node: tape.Node_Index) -> (val: i64, ok: bool) {
 	if int(node) < 0 || int(node) >= len(doc.nodes) || doc.nodes[node].kind != .Number {
 		return 0, false
@@ -348,7 +352,7 @@ decode_node_i64 :: proc(doc: ^tape.Document, node: tape.Node_Index) -> (val: i64
 	return strconv.parse_i64_of_base(txt, 10)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 decode_node_bool :: proc(doc: ^tape.Document, node: tape.Node_Index) -> (val: bool, ok: bool) {
 	if int(node) < 0 || int(node) >= len(doc.nodes) {
 		return false, false
@@ -360,7 +364,7 @@ decode_node_bool :: proc(doc: ^tape.Document, node: tape.Node_Index) -> (val: bo
 	return false, false
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 encode_node_json :: proc(doc: ^tape.Document, node: tape.Node_Index, alloc: runtime.Allocator) -> (raw: []u8, ok: bool) {
 	out, _, werr := engine.write(doc, engine.spec_of_id(.Json), {node = node}, alloc)
 	if werr != nil {
@@ -370,7 +374,7 @@ encode_node_json :: proc(doc: ^tape.Document, node: tape.Node_Index, alloc: runt
 	return out, true
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 extract_id_raw :: proc(doc: ^tape.Document, node: tape.Node_Index, alloc: runtime.Allocator) -> (raw: string, ok: bool) {
 	if int(node) < 0 || int(node) >= len(doc.nodes) {
 		return "", false
@@ -394,21 +398,21 @@ extract_id_raw :: proc(doc: ^tape.Document, node: tape.Node_Index, alloc: runtim
 	return "", false
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 clamp_u64_cap :: proc "contextless" (server_cap, req_val: u64) -> u64 {
 	if server_cap > 0 && req_val > 0 { return min(server_cap, req_val) }
 	if server_cap > 0 { return server_cap }
 	return req_val
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 clamp_u32_cap :: proc "contextless" (server_cap, req_val: u32) -> u32 {
 	if server_cap > 0 && req_val > 0 { return min(server_cap, req_val) }
 	if server_cap > 0 { return server_cap }
 	return req_val
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 parse_budget_obj :: proc(doc: ^tape.Document, node: tape.Node_Index, server_cap: tape.Budget, alloc: runtime.Allocator) -> (eff: tape.Budget, err_msg: string) {
 	if doc.nodes[node].kind != .Object {
 		return {}, strings.clone(`"budget" must be a JSON object`, alloc)
@@ -467,7 +471,7 @@ parse_budget_obj :: proc(doc: ^tape.Document, node: tape.Node_Index, server_cap:
 	}, ""
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 parse_dups_str :: proc(s: string) -> (tape.Duplicates, bool) {
 	if idx, ok := choice_idx(s, DUPS_CHOICES[:]); ok {
 		return tape.Duplicates(idx), true
@@ -475,7 +479,7 @@ parse_dups_str :: proc(s: string) -> (tape.Duplicates, bool) {
 	return .Default, false
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 parse_draft_str :: proc(s: string) -> (schema.Draft, bool) {
 	if idx, ok := choice_idx(s, SCHEMA_DRAFT_CHOICES[:]); ok {
 		return schema.Draft(idx), true
@@ -483,7 +487,7 @@ parse_draft_str :: proc(s: string) -> (schema.Draft, bool) {
 	return .D2020_12, false
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 parse_schema_fmt :: proc(s: string) -> (Serve_Schema_Fmt, bool) {
 	switch s {
 	case "json": return .Json, true
@@ -495,7 +499,7 @@ parse_schema_fmt :: proc(s: string) -> (Serve_Schema_Fmt, bool) {
 	return .Json, false
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 extract_schema_source_str :: proc(
 	doc: ^tape.Document,
 	node: tape.Node_Index,
@@ -524,7 +528,7 @@ extract_schema_source_str :: proc(
 	return "", "INVALID_REQUEST", fmt.aprintf("%q must be a string, object, or boolean", field_name, allocator = alloc)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_infer_from_file :: proc "contextless" (has_file: bool, file_path: string, has_from: bool, cur_spec: engine.Spec, cur_framing: engine.Framing) -> (engine.Spec, engine.Framing) {
 	if has_file && !has_from {
 		if fe, fr, ok := engine.format_of_path(file_path); ok {
@@ -534,7 +538,7 @@ serve_infer_from_file :: proc "contextless" (has_file: bool, file_path: string, 
 	return cur_spec, cur_framing
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_prepare_file_bytes :: proc(
 	fbytes_in: []u8,
 	from_spec: engine.Spec,
@@ -570,7 +574,7 @@ serve_prepare_file_bytes :: proc(
 	return fbytes, "", ""
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 resolve_input_data :: proc(
 	srv: ^Serve_State,
 	doc: ^tape.Document,
@@ -630,7 +634,7 @@ resolve_input_data :: proc(
 	return b, "", ""
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 format_tape_err_for_serve :: proc(src: []u8, err: tape.Error, sp: engine.Spec, alloc: runtime.Allocator) -> (code, msg: string, line, col: u64) {
 	if err == nil {
 		return "PARSE_ERROR", strings.clone("parse error", alloc), 0, 0
@@ -656,7 +660,7 @@ format_tape_err_for_serve :: proc(src: []u8, err: tape.Error, sp: engine.Spec, a
 
 // ---- Request dispatch
 
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_handle_request :: proc(srv: ^Serve_State, line: []u8, w: ^Serve_Writer, req_cancel: ^u32 = nil, req_timed_out: ^u32 = nil) {
 	alloc := srv.lalloc
 	sync.atomic_add(&srv.total_requests, 1)
@@ -787,7 +791,7 @@ serve_handle_request :: proc(srv: ^Serve_State, line: []u8, w: ^Serve_Writer, re
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_field_str :: proc(doc: ^tape.Document, cv: tape.Node_Index, name: string, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) -> (string, bool) {
 	s, ok := decode_node_str(doc, cv, alloc)
 	if !ok {
@@ -799,7 +803,7 @@ serve_field_str :: proc(doc: ^tape.Document, cv: tape.Node_Index, name: string, 
 	return s, true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_field_bool :: proc(doc: ^tape.Document, cv: tape.Node_Index, name: string, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) -> (bool, bool) {
 	b, ok := decode_node_bool(doc, cv)
 	if !ok {
@@ -811,7 +815,7 @@ serve_field_bool :: proc(doc: ^tape.Document, cv: tape.Node_Index, name: string,
 	return b, true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_field_dups :: proc(doc: ^tape.Document, cv: tape.Node_Index, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) -> (tape.Duplicates, bool) {
 	s, sok := serve_field_str(doc, cv, "dups", w, id_raw, alloc)
 	if !sok { return .Default, false }
@@ -826,7 +830,7 @@ serve_field_dups :: proc(doc: ^tape.Document, cv: tape.Node_Index, w: ^Serve_Wri
 	return dv, true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_resolve_budget :: proc(srv: ^Serve_State, doc: ^tape.Document, has_budget: bool, budget_node: tape.Node_Index, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) -> (tape.Budget, bool) {
 	if !has_budget { return srv.budget, true }
 	b, berr := parse_budget_obj(doc, budget_node, srv.budget, alloc)
@@ -854,7 +858,7 @@ Serve_Conn_Slot :: struct {
 	req_deadline_ns: i64,
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_dispatch_slot_line :: proc(slot: ^Serve_Conn_Slot, line: []u8, w: ^Serve_Writer) {
 	srv := slot.srv
 	{
@@ -881,7 +885,7 @@ serve_dispatch_slot_line :: proc(slot: ^Serve_Conn_Slot, line: []u8, w: ^Serve_W
 	serve_handle_request(srv, line, w, &slot.req_cancel, &slot.req_timed_out)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_check_slot_deadlines :: proc(srv: ^Serve_State, slots: []Serve_Conn_Slot) {
 	now := time.tick_now()._nsec
 	srv_cancelled := sync.atomic_load(&srv.cancel) != 0
@@ -900,7 +904,7 @@ serve_check_slot_deadlines :: proc(srv: ^Serve_State, slots: []Serve_Conn_Slot) 
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_reap_done_slots :: proc(slots: []Serve_Conn_Slot, invalid_handle: uintptr) {
 	for &s in slots {
 		if s.in_use && sync.atomic_load(&s.done) != 0 {
@@ -916,7 +920,7 @@ serve_reap_done_slots :: proc(slots: []Serve_Conn_Slot, invalid_handle: uintptr)
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_find_free_slot :: proc(slots: []Serve_Conn_Slot) -> ^Serve_Conn_Slot {
 	for &s in slots {
 		if !s.in_use {
@@ -926,7 +930,7 @@ serve_find_free_slot :: proc(slots: []Serve_Conn_Slot) -> ^Serve_Conn_Slot {
 	return nil
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_shutdown_slots :: proc(srv: ^Serve_State, slots: []Serve_Conn_Slot) {
 	sync.atomic_store(&srv.cancel, 1)
 	serve_check_slot_deadlines(srv, slots)
@@ -940,7 +944,7 @@ serve_shutdown_slots :: proc(srv: ^Serve_State, slots: []Serve_Conn_Slot) {
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_conn_flush_eof :: proc(slot: ^Serve_Conn_Slot, buf: []u8, w: ^Serve_Writer) {
 	if len(buf) == 0 {
 		return
@@ -957,7 +961,7 @@ serve_conn_flush_eof :: proc(slot: ^Serve_Conn_Slot, buf: []u8, w: ^Serve_Writer
 	serve_dispatch_slot_line(slot, line, w)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_conn_feed_chunk :: proc(slot: ^Serve_Conn_Slot, buf: ^[dynamic]u8, chunk: []u8, w: ^Serve_Writer) -> bool {
 	srv := slot.srv
 	max_req := srv.max_request_bytes

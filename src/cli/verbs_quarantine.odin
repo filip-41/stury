@@ -31,7 +31,7 @@ REDACTED_RECORD_FALLBACK :: "[REDACTED: unable to redact record]"
 @(private)
 MAX_QUARANTINE_TEXT_BYTES :: 64 * 1024
 
-@(private)
+@(private, optimization_mode = "favor_size")
 quarantine_open :: proc(qw: ^Quarantine_Writer, path: string, stderr_w: io.Writer, alloc: runtime.Allocator, redact := false) -> bool {
 	if path == "/dev/stdout" || path == "/dev/stderr" {
 		qw^ = {file = os.stdout if path == "/dev/stdout" else os.stderr, active = true, redact = redact, path = path, alloc = alloc}
@@ -54,7 +54,7 @@ quarantine_open :: proc(qw: ^Quarantine_Writer, path: string, stderr_w: io.Write
 	return true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 quarantine_close :: proc(qw: ^Quarantine_Writer, stderr_w: io.Writer) {
 	if qw == nil || !qw.active { return }
 	if qw.close_file {
@@ -76,47 +76,47 @@ quarantine_close :: proc(qw: ^Quarantine_Writer, stderr_w: io.Writer) {
 	qw.active, qw.file, qw.close_file = false, nil, false
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 tt_kv :: proc(tt: ^engine.Write_Token_Tape, k: string, kind: engine.Write_Token_Kind, v: string) -> bool {
 	return engine.token_tape_take(tt, .Key, k) == nil && engine.token_tape_take(tt, kind, v) == nil
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 tt_open :: proc(tt: ^engine.Write_Token_Tape, kind: engine.Write_Token_Kind) -> bool {
 	return engine.token_tape_take(tt, kind, "") == nil
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 tt_key_open :: proc(tt: ^engine.Write_Token_Tape, k: string, kind: engine.Write_Token_Kind) -> bool {
 	return engine.token_tape_take(tt, .Key, k) == nil && engine.token_tape_take(tt, kind, "") == nil
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 tt_close :: proc(tt: ^engine.Write_Token_Tape) -> bool {
 	return engine.token_tape_take(tt, .Close, "") == nil
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 tt_kv_safe :: proc(tt: ^engine.Write_Token_Tape, k, v: string, alloc: runtime.Allocator) -> bool {
 	s, owned := sanitize_utf8_text(transmute([]u8)v, alloc)
 	defer if owned { delete(s, alloc) }
 	return tt_kv(tt, k, .String, s)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 tt_kv_int :: proc(tt: ^engine.Write_Token_Tape, k: string, v: int) -> bool {
 	num_buf: [24]u8
 	return tt_kv(tt, k, .Number, strconv.write_int(num_buf[:], i64(v), 10))
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 tt_finish_json :: proc(tt: ^engine.Write_Token_Tape, osink: ^Out_Stream, indent: u8, alloc: runtime.Allocator) -> bool {
 	doc, derr := engine.token_tape_document(tt)
 	if derr != nil { return false }
 	return write_doc_line(osink, &doc, engine.spec_of_id(.Json), {indent = indent}, alloc)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 resolve_schema_error_msg :: proc(
 	e: model.Error_Entry,
 	entries: []engine.Check_Error,
@@ -136,7 +136,7 @@ resolve_schema_error_msg :: proc(
 	return msg
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 sanitize_utf8_text :: proc(text: []u8, alloc: runtime.Allocator) -> (s: string, owned: bool) {
 	raw := string(text)
 	if utf8.valid_string(raw) {
@@ -157,7 +157,7 @@ sanitize_utf8_text :: proc(text: []u8, alloc: runtime.Allocator) -> (s: string, 
 	return strings.to_string(sb), true
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 quarantine_begin_entry :: proc(tt: ^engine.Write_Token_Tape, rec_no: i64, at_str: string, text: []u8, alloc: runtime.Allocator) -> bool {
 	if engine.token_tape_start(tt, false, 0, alloc) != nil { return false }
 	truncated := len(text) > MAX_QUARANTINE_TEXT_BYTES
@@ -182,7 +182,7 @@ quarantine_begin_entry :: proc(tt: ^engine.Write_Token_Tape, rec_no: i64, at_str
 	return ok && engine.token_tape_take(tt, .Key, "problem") == nil
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 quarantine_emit_doc :: proc(qw: ^Quarantine_Writer, tt: ^engine.Write_Token_Tape, alloc: runtime.Allocator) -> bool {
 	if engine.token_tape_take(tt, .Close, "") != nil {
 		qw.write_failed = true
@@ -223,7 +223,7 @@ inband_stream_errors :: #force_inline proc "contextless" (o: ^Options) -> bool {
 
 // Formats a structured bad-record envelope (`{"record":N,"at":...,"text":...,"problem":...}\n`)
 // into an owned `[]u8` slice, shared by `--quarantine` (sidecar file) and `--stream-errors` (stdout).
-@(private)
+@(private, optimization_mode = "favor_size")
 quarantine_format_bad_line :: proc(
 	rec_no: i64,
 	display: string,
@@ -308,7 +308,7 @@ quarantine_format_bad_line :: proc(
 	return out, true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 quarantine_write_bad :: proc(
 	qw: ^Quarantine_Writer,
 	rec_no: i64,
@@ -338,7 +338,7 @@ quarantine_write_bad :: proc(
 }
 
 // Writes the structured bad-record envelope interleaved onto stdout (`osink`) for `--stream-errors`.
-@(private)
+@(private, optimization_mode = "favor_size")
 stream_error_write_bad :: proc(
 	osink: ^Out_Stream,
 	rec_no: i64,
@@ -366,7 +366,7 @@ stream_error_write_bad :: proc(
 	return out_stream_bytes(osink, line)
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 append_json_pointer_token :: proc(base, token: string, alloc: runtime.Allocator) -> (string, bool) {
 	sb := strings.builder_make(0, len(base) + len(token) + 4, alloc)
 	if _, err := strings.write_string(&sb, base); err != nil || !append_pointer_seg(&sb, token) {
@@ -376,7 +376,7 @@ append_json_pointer_token :: proc(base, token: string, alloc: runtime.Allocator)
 	return strings.to_string(sb), true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 make_problem_entries :: proc(entries: []engine.Check_Error, alloc: runtime.Allocator) -> ([]model.Error_Entry, []bool, bool) {
 	me, aerr := make([]model.Error_Entry, len(entries), alloc)
 	if aerr != nil {
@@ -416,7 +416,7 @@ make_problem_entries :: proc(entries: []engine.Check_Error, alloc: runtime.Alloc
 	return me, owned_ptrs, true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 free_problem_entries :: proc(me: []model.Error_Entry, owned_ptrs: []bool, alloc: runtime.Allocator) {
 	for item, i in me {
 		if i < len(owned_ptrs) && owned_ptrs[i] && item.pointer != "" { delete(item.pointer, alloc) }
@@ -427,7 +427,7 @@ free_problem_entries :: proc(me: []model.Error_Entry, owned_ptrs: []bool, alloc:
 	delete(owned_ptrs, alloc)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 pointer_matches_redact :: proc(pointer: string, patterns: []string) -> bool {
 	for pat in patterns {
 		if len(pat) == 0 { return true }
@@ -467,14 +467,14 @@ Redact_Spans :: struct {
 	spans:        [dynamic]Redact_Byte_Span,
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 redact_spans_destroy :: proc(rs: ^Redact_Spans) {
 	if rs == nil { return }
 	delete(rs.spans)
 	rs^ = {}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 redact_spans_collect :: proc(
 	src: []u8,
 	sp: engine.Spec,
@@ -628,7 +628,7 @@ redact_spans_collect :: proc(
 	return rs
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 snippet_overlaps_redacted :: proc "contextless" (rs: ^Redact_Spans, psrc: []u8, place_off, off: u64) -> bool {
 	if rs == nil || !rs.active { return false }
 	if rs.suppress_all { return true }
@@ -655,7 +655,7 @@ snippet_overlaps_redacted :: proc "contextless" (rs: ^Redact_Spans, psrc: []u8, 
 	return false
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 redact_record_bytes :: proc(src: []u8, sp: engine.Spec, ro: tape.Options, redact_paths: []string, alloc: runtime.Allocator) -> (out: []u8, owned: bool, ok: bool) {
 	if len(redact_paths) == 0 { return src, false, true }
 	doc, berr := engine.build(src, sp, ro, alloc)
@@ -764,7 +764,7 @@ redact_record_bytes :: proc(src: []u8, sp: engine.Spec, ro: tape.Options, redact
 	return txt, true, true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 quarantine_write_invalid :: proc(
 	qw: ^Quarantine_Writer,
 	rec_no: i64,

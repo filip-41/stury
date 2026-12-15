@@ -13,7 +13,7 @@ import "stury:lib/query"
 @(private = "file", rodata)
 PATH_OUT_HEX := "0123456789abcdef"
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 write_quoted_escaped :: proc(b: ^strings.Builder, s: string, quote: u8) {
 	for i := 0; i < len(s); i += 1 {
 		c := s[i]
@@ -40,18 +40,18 @@ write_quoted_escaped :: proc(b: ^strings.Builder, s: string, quote: u8) {
 	}
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 is_xpath_name_start :: proc "contextless" (c: u8) -> bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 0x80
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 is_xpath_name_char :: proc "contextless" (c: u8) -> bool {
 	return is_xpath_name_start(c) || (c >= '0' && c <= '9') || c == '-' || c == '.'
 }
 
 // Reports whether `s` is a valid XPath 1.0 QName (NCName or prefix:NCName).
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 is_xpath_qname :: proc "contextless" (s: string) -> bool {
 	if len(s) == 0 || !is_xpath_name_start(s[0]) {
 		return false
@@ -74,7 +74,7 @@ is_xpath_qname :: proc "contextless" (s: string) -> bool {
 	return true
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 write_xpath_string_lit :: proc(b: ^strings.Builder, s: string) {
 	if strings.index_byte(s, '\'') < 0 {
 		strings.write_byte(b, '\'')
@@ -112,7 +112,7 @@ write_xpath_string_lit :: proc(b: ^strings.Builder, s: string) {
 }
 
 // CSSOM `CSS.escape()` escaping for a single CSS identifier.
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 write_css_ident :: proc(b: ^strings.Builder, s: string) {
 	for i := 0; i < len(s); i += 1 {
 		c := s[i]
@@ -137,7 +137,7 @@ write_css_ident :: proc(b: ^strings.Builder, s: string) {
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 path_out_root :: proc "contextless" (dialect: Path_Out_Dialect) -> string {
 	switch dialect {
 	case .None:     return ""
@@ -150,6 +150,7 @@ path_out_root :: proc "contextless" (dialect: Path_Out_Dialect) -> string {
 }
 
 // Formats `path` (or the record root path when `!has_origin` or `path` is empty) into `b` (cleared first).
+@(optimization_mode = "favor_size")
 format_path_out :: proc(b: ^strings.Builder, dialect: Path_Out_Dialect, path: ^tape.Node_Path, has_origin: bool) {
 	strings.builder_reset(b)
 	if dialect == .None {
@@ -328,7 +329,7 @@ path_out_needs_siblings :: #force_inline proc "contextless" (dialect: Path_Out_D
 	return dialect != .None
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 append_each_join_label :: proc(b: ^strings.Builder, label: string, color: bool) {
 	if label == "" { return }
 	if color {
@@ -341,7 +342,7 @@ append_each_join_label :: proc(b: ^strings.Builder, label: string, color: bool) 
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 emit_path_only_value :: proc(
 	h: ^query.Heap,
 	v: query.Value,
@@ -384,7 +385,7 @@ emit_path_only_value :: proc(
 	return false, false
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 sheet_name_needs_quotes :: proc "contextless" (s: string) -> bool {
 	if len(s) == 0 { return true }
 	for i in 0 ..< len(s) {
@@ -396,7 +397,7 @@ sheet_name_needs_quotes :: proc "contextless" (s: string) -> bool {
 	return false
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 format_sheet_coord :: proc(sh_name: string, row_num: u32, phys_col: int, has_col: bool, sb: ^strings.Builder) -> (string, bool) {
 	strings.builder_reset(sb)
 	if sheet_name_needs_quotes(sh_name) {
@@ -423,7 +424,7 @@ format_sheet_coord :: proc(sh_name: string, row_num: u32, phys_col: int, has_col
 
 // Resolves a node inside a spreadsheet `tape.Document` (full workbook or streamed single row)
 // to a spreadsheet coordinate such as `Sheet1!B3`, `Sheet1!3`, or `'My Sheet'!A2`.
-@(private)
+@(private, optimization_mode = "favor_size")
 doc_node_sheet_coord :: proc(doc: ^tape.Document, at: tape.Node_Index, sb: ^strings.Builder) -> (string, bool) {
 	if doc == nil || doc.ext == nil || len(doc.ext.sheet.meta) == 0 {
 		return "", false
@@ -543,7 +544,7 @@ doc_node_sheet_coord :: proc(doc: ^tape.Document, at: tape.Node_Index, sb: ^stri
 	return "", false
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 value_sheet_coord :: proc(h: ^query.Heap, v: query.Value, sb: ^strings.Builder) -> (string, bool) {
 	_ = h
 	d, at, ok := query.value_origin_doc(v)
@@ -553,7 +554,7 @@ value_sheet_coord :: proc(h: ^query.Heap, v: query.Value, sb: ^strings.Builder) 
 	return doc_node_sheet_coord(d, at, sb)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 build_provenance_prefix :: proc(
 	h: ^query.Heap,
 	v: query.Value,

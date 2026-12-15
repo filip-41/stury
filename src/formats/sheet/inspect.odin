@@ -69,6 +69,7 @@ Workbook_Info :: struct {
 MAX_HEADER_PREVIEW :: 128
 
 // Frees all allocations owned by `info` and zeroes the struct.
+@(optimization_mode = "favor_size")
 workbook_info_destroy :: proc(info: ^Workbook_Info) {
 	if info == nil {
 		return
@@ -106,7 +107,7 @@ workbook_info_destroy :: proc(info: ^Workbook_Info) {
 // reports the 1-based max non-empty row index (accounting for sparse `<row r="...">` gaps
 // while omitting trailing empty rows), and counts rows containing uncached formula cells
 // (`has_formulas` / `missing_cached_formulas`).
-@(require_results)
+@(require_results, optimization_mode = "favor_size")
 inspect :: proc(
 	src: []u8,
 	spec: Spec,
@@ -150,7 +151,7 @@ sheet_charge_mem :: #force_inline proc "contextless" (used: ^u64, add: u64, limi
 	return nil
 }
 
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 sheet_clone_budgeted :: proc(s: string, meta_mem: ^u64, mem_limit: u64, a: runtime.Allocator) -> (out: string, err: tape.Error) {
 	if len(s) == 0 { return "", nil }
 	sheet_charge_mem(meta_mem, u64(len(s)), mem_limit) or_return
@@ -159,7 +160,7 @@ sheet_clone_budgeted :: proc(s: string, meta_mem: ^u64, mem_limit: u64, a: runti
 	return cp, nil
 }
 
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 finalize_inspect_headers :: proc(
 	si: ^Sheet_Info,
 	row_max_col: int,
@@ -217,7 +218,7 @@ finalize_inspect_headers :: proc(
 	return nil
 }
 
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 xlsx_inspect :: proc(
 	src: []u8,
 	opts: Options,
@@ -527,7 +528,7 @@ xlsx_inspect :: proc(
 	return nil
 }
 
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 xlsx_format_header_cell :: proc(
 	ss: ^Shared_Strings,
 	styles: ^Xlsx_Styles,
@@ -620,7 +621,7 @@ xlsx_format_header_cell :: proc(
 	return "", false, fault_at(0, .Bad_Cell)
 }
 
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 xlsx_inspect_worksheet :: proc(
 	xml_bytes: []u8,
 	ss: ^Shared_Strings,
@@ -1040,7 +1041,7 @@ xlsx_inspect_worksheet :: proc(
 	}
 }
 
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 ods_inspect :: proc(
 	src: []u8,
 	opts: Options,
@@ -1099,7 +1100,7 @@ Ods_Inspect_Row :: struct {
 	mem_limit:        u64,
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 ods_is_error_text :: proc "contextless" (s: string) -> bool {
 	if len(s) >= 4 && s[0] == 'E' && s[1] == 'r' && s[2] == 'r' && s[3] == ':' {
 		return true
@@ -1113,7 +1114,7 @@ ods_is_error_text :: proc "contextless" (s: string) -> bool {
 	return false
 }
 
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 finish_ods_inspect_cell :: proc(
 	row: ^Ods_Inspect_Row,
 	is_cov: bool,
@@ -1206,7 +1207,7 @@ ods_saturate_add_int :: #force_inline proc "contextless" (dst: ^int, add: u64) {
 	}
 }
 
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 ods_inspect_content_xml :: proc(
 	xml_bytes: []u8,
 	styles_bytes: []u8,

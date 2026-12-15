@@ -12,7 +12,7 @@ import "stury:lib/query"
 
 // Additional `stury serve` operations: `inspect`, `diff`, and `edit`.
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 serve_check_cancel_timeout :: proc(w: ^Serve_Writer, id_raw, op_name: string, alloc: runtime.Allocator, req_cancel, req_timed_out: ^u32) -> bool {
 	if req_timed_out != nil && sync.atomic_load(req_timed_out) != 0 {
 		msg := fmt.aprintf("%s execution deadline exceeded", op_name, allocator = alloc)
@@ -27,7 +27,7 @@ serve_check_cancel_timeout :: proc(w: ^Serve_Writer, id_raw, op_name: string, al
 	return true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 handle_inspect :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator, req_cancel: ^u32 = nil, req_timed_out: ^u32 = nil) {
 	if !serve_check_cancel_timeout(w, id_raw, "inspect", alloc, req_cancel, req_timed_out) { return }
 	r := tape.Reader{doc = doc}
@@ -147,7 +147,7 @@ handle_inspect :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 	_ = serve_writer_send(w, transmute([]u8)strings.to_string(sb))
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator, req_cancel: ^u32 = nil, req_timed_out: ^u32 = nil) {
 	if !serve_check_cancel_timeout(w, id_raw, "diff", alloc, req_cancel, req_timed_out) { return }
 	r := tape.Reader{doc = doc}
@@ -487,7 +487,7 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 	_ = serve_writer_send(w, transmute([]u8)strings.to_string(sb))
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 handle_edit :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator, req_cancel: ^u32 = nil, req_timed_out: ^u32 = nil) {
 	if !serve_check_cancel_timeout(w, id_raw, "edit", alloc, req_cancel, req_timed_out) { return }
 	r := tape.Reader{doc = doc}

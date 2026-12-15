@@ -148,7 +148,12 @@ column_batch_sample_row :: proc(run: ^Run, names: []string, group_idx: []int, ke
 		return query.ABSENT, map_heap_end(h)
 	}
 	for ci, i in group_idx {
-		if post := query.object_put(h, &obj, query.text_borrowed(names[ci]), query.retain(keys[i])); post != .Ok {
+		k, kst := query.text_value(h, names[ci])
+		if kst != .Ok {
+			query.release(h, obj)
+			return query.ABSENT, map_heap_end(h)
+		}
+		if post := query.object_put(h, &obj, k, query.retain(keys[i])); post != .Ok {
 			query.release(h, obj)
 			return query.ABSENT, map_heap_end(h)
 		}
@@ -378,7 +383,16 @@ try_feed_dict_partial :: proc(
 	}
 
 	gt := &run.groups
-	if run.ec.join_expanded >= DICT_BYPASS_MIN_ROWS && u64(len(gt.entries)) * 5 > run.ec.join_expanded * 4 {
+	when ODIN_TEST {
+		bypass_min_rows := run.dict_bypass_min_rows if run.dict_bypass_min_rows > 0 else u64(DICT_BYPASS_MIN_ROWS)
+		bypass_check_min := run.dict_bypass_check_min if run.dict_bypass_check_min > 0 else 8192
+		bypass_check_mask := (bypass_check_min - 1) if (run.dict_bypass_check_min > 0 && (bypass_check_min & (bypass_check_min - 1)) == 0) else 1023
+	} else {
+		bypass_min_rows :: u64(DICT_BYPASS_MIN_ROWS)
+		bypass_check_min :: 8192
+		bypass_check_mask :: 1023
+	}
+	if run.ec.join_expanded >= bypass_min_rows && u64(len(gt.entries)) * 5 > run.ec.join_expanded * 4 {
 		return false, 0, .Done
 	}
 
@@ -528,7 +542,7 @@ try_feed_dict_partial :: proc(
 
 		run.ec.join_expanded += 1
 		rows_seen += 1
-		if run.ec.join_expanded >= DICT_BYPASS_MIN_ROWS && rows_seen >= 8192 && (rows_seen & 1023) == 0 {
+		if run.ec.join_expanded >= bypass_min_rows && rows_seen >= bypass_check_min && (rows_seen & bypass_check_mask) == 0 {
 			if len(partial_ids) * 5 > rows_seen * 4 {
 				bypassed = true
 				next_row = r + 1

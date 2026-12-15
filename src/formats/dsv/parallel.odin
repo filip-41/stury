@@ -27,49 +27,55 @@ Part_Data :: struct {
 @(private = "file", rodata)
 SEAM_OPENS := [1]tape.Kind{.Array}
 
-// Plans record-boundary parts of `src` from `start`, with all seams past `head_end`. For non-CSV specs every LF ends
-// a record so no quote-tracking chunk scan is needed; CSV scans chunks in parallel from both quote states.
+// Cuts `[from, to)` record-boundary part spans of `src` past `head_end`, keeping seams strictly monotonic.
 @(private = "file")
-plan_dsv_parts :: proc(src: []u8, start, head_end, header: int, $S: Spec, p: Pass_Options, runner: ^tape.Runner, allocator: runtime.Allocator) -> (parts: []build.Part, ok: bool) {
+cut_part_spans :: proc(src: []u8, start, head_end: int, runner: ^tape.Runner, out: ^[dynamic]$P, $init_part: proc "contextless" (from: int) -> P) -> bool {
 	want := dsv_chunk_count(runner, len(src) - start, 12)
 	if want < 2 {
-		return nil, false
+		return false
 	}
 	chunks_buf: [tape.MAX_RECORD_CHUNKS]Chunk = ---
-	chunks, heap, alloc_ok := alloc_chunks(want, chunks_buf[:], allocator)
+	chunks, heap, alloc_ok := alloc_chunks(want, chunks_buf[:], out.allocator)
 	if !alloc_ok {
-		return nil, false
+		return false
 	}
 	defer if heap {
-		delete(chunks, allocator)
+		delete(chunks, out.allocator)
 	}
-	when S == .Csv {
-		scan_csv_chunks_into(src, start, S, p, runner, chunks, false)
-		parts = seam_plan(src, chunks, head_end, header, allocator)
-		return parts, len(parts) >= 2
-	} else {
-		cut_chunks(src, start, chunks)
-		list, lerr := make([dynamic]build.Part, 0, len(chunks) + 1, allocator)
-		if lerr != nil {
-			return nil, false
-		}
-		if _, err := append(&list, build.Part{from = 0, levels = 2}); err != nil {
-			delete(list)
-			return nil, false
-		}
-		for c, k in chunks {
-			if k > 0 && c.lo > head_end && c.lo > list[len(list) - 1].from && c.lo < len(src) {
-				list[len(list) - 1].to = c.lo
-				if _, err := append(&list, build.Part{from = c.lo, opens = SEAM_OPENS[:], levels = 2}); err != nil {
-					delete(list)
-					return nil, false
-				}
+	cut_chunks(src, start, chunks)
+	if reserve(out, len(chunks) + 1) != nil {
+		return false
+	}
+	if _, err := append(out, init_part(0)); err != nil {
+		return false
+	}
+	for c in chunks[1:] {
+		if c.lo > head_end && c.lo > out[len(out) - 1].from && c.lo < len(src) {
+			out[len(out) - 1].to = c.lo
+			if _, err := append(out, init_part(c.lo)); err != nil {
+				return false
 			}
 		}
-		list[len(list) - 1].to = len(src)
-		shrink(&list)
-		return list[:], len(list) >= 2
 	}
+	out[len(out) - 1].to = len(src)
+	return len(out^) >= 2
+}
+
+// Plans record-boundary parts of `src` from `start` with all seams past `head_end` (for non-CSV specs where every LF
+// ends a record).
+@(private = "file")
+plan_dsv_parts :: proc(src: []u8, start, head_end: int, runner: ^tape.Runner, allocator: runtime.Allocator) -> (parts: []build.Part, ok: bool) {
+	list: [dynamic]build.Part
+	list.allocator = allocator
+	init_build_part :: proc "contextless" (from: int) -> build.Part {
+		return {from = from, opens = SEAM_OPENS[:] if from > 0 else nil, levels = 2}
+	}
+	if !cut_part_spans(src, start, head_end, runner, &list, init_build_part) {
+		delete(list)
+		return nil, false
+	}
+	shrink(&list)
+	return list[:], true
 }
 
 // Plans the parts of the text from the chunks' readings, taking in text order the reading that each chunk's place
@@ -142,6 +148,107 @@ first_record_head :: proc "contextless" (src: []u8, $S: Spec, p: Pass_Options) -
 	return start, scan_record(src, first, 0, S, p.delim), true
 }
 
+@(private = "file")
+Csv_Val_Part :: struct #align(tape.CACHE_LINE) {
+	from, to:     int,
+	tail_lo:      int,
+	err:          tape.Error,
+	astray:       bool,
+	in_quote_out: bool,
+}
+
+@(private = "file")
+run_csv_val_part :: proc "contextless" (src: []u8, from, to: int, end: bool, p: Pass_Options, width: int) -> (err: tape.Error, astray, in_quote_out: bool, tail_lo: int) {
+	w: Pass(.Csv, hook.No_Hooks, false, hook.NO_HOOKS_CAPS)
+	none: hook.No_Hooks
+	regs: hook.Regs
+	pass_start(&w, to, &none, p, 0)
+	w.p = p
+	if from == 0 {
+		w.in_header = !p.no_header
+	} else {
+		w.opened, w.width = true, width
+	}
+	w.unclosed = !end
+	r := run(&w, src[:to], u64(from), p, &regs, hook.no_hook)
+	astray = part_astray(end, r, w.held, w.rec_lo, to)
+	in_quote_out = w.in_quote != 0
+	tail_lo = w.held - 1 if w.held != 0 else w.rec_lo
+	_, err, _ = hook.walk_error(r, &RULES)
+	return
+}
+
+// Validates CSV in a single speculative parallel pass (assuming unquoted chunk starts) and re-runs only chunks
+// whose boundary split a multi-line quoted cell.
+@(private = "file")
+validate_csv_speculative :: proc(src: []u8, start, head_end, width: int, p: Pass_Options, opts: Options, allocator: runtime.Allocator) -> (err: tape.Error, done: bool) {
+	parts: [dynamic]Csv_Val_Part
+	parts.allocator = allocator
+	defer delete(parts)
+	init_csv_part :: proc "contextless" (from: int) -> Csv_Val_Part { return {from = from} }
+	if !cut_part_spans(src, start, head_end, opts.runner, &parts, init_csv_part) {
+		return nil, false
+	}
+
+	Job :: struct {
+		src:   []u8,
+		parts: []Csv_Val_Part,
+		p:     Pass_Options,
+		width: int,
+	}
+	job := Job{src = src, parts = parts[:], p = p, width = width}
+	tape.fan_each(opts.runner, len(parts), proc(arg: rawptr, k: int) {
+		j := (^Job)(arg)
+		pt := &j.parts[k]
+		pt.err, pt.astray, pt.in_quote_out, pt.tail_lo = run_csv_val_part(j.src, pt.from, pt.to, k == len(j.parts) - 1, j.p, j.width)
+	}, &job)
+
+	k := 0
+	for k < len(parts) {
+		pt := &parts[k]
+		if !pt.astray {
+			if pt.err != nil {
+				if _, is_oom := pt.err.(runtime.Allocator_Error); is_oom {
+					return nil, false
+				}
+				return pt.err, true
+			}
+			k += 1
+			continue
+		}
+		seam := find_csv_seam_from(src, pt.to, pt.in_quote_out, p)
+		tail_err, tail_astray, _, _ := run_csv_val_part(src, pt.tail_lo, seam, seam == len(src), p, width)
+		if tail_astray {
+			return nil, false
+		}
+		if tail_err != nil {
+			if _, is_oom := tail_err.(runtime.Allocator_Error); is_oom {
+				return nil, false
+			}
+			return tail_err, true
+		}
+		if seam >= len(src) {
+			return nil, true
+		}
+		m := k + 1
+		for m < len(parts) && seam > parts[m].to {
+			m += 1
+		}
+		if m >= len(parts) {
+			return nil, true
+		}
+		if seam < parts[m].to {
+			next_pt := &parts[m]
+			next_pt.from = seam
+			next_pt.err, next_pt.astray, next_pt.in_quote_out, next_pt.tail_lo = run_csv_val_part(src, seam, next_pt.to, m == len(parts) - 1, p, width)
+			k = m
+		} else {
+			k = m + 1
+		}
+	}
+	return nil, true
+}
+
 // Validates `src` in parts on the threads of `opts.runner`, returning `done` false to fall back to one thread.
 @(private = "file")
 validate_parts :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocator) -> (err: tape.Error, done: bool) {
@@ -158,7 +265,10 @@ validate_parts :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Alloc
 	if !ok {
 		return nil, false
 	}
-	parts, planned := plan_dsv_parts(src, start, head.line_end + 1, head.cells + 1 if !p.no_header else 0, S, p, opts.runner, allocator)
+	when S == .Csv {
+		return validate_csv_speculative(src, start, head.line_end + 1, head.cells, p, opts, allocator)
+	}
+	parts, planned := plan_dsv_parts(src, start, head.line_end + 1, opts.runner, allocator)
 	defer delete(parts, allocator)
 	if !planned || len(parts) < 2 {
 		return nil, false

@@ -695,3 +695,151 @@ parallel_dsv_scan_fault_width_scratch_and_comments :: proc(t: ^testing.T) {
 		testing.expectf(t, rs.index == rp.index && f1 == f4, "1T(count=%d,faults=%d) != 4T(count=%d,faults=%d)", rs.index, f1, rp.index, f4)
 	}
 }
+
+@(test)
+validate_csv_speculative_stress :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	pool: host.Pool
+	testing.expect(t, host.pool_init(&pool, 4) == nil)
+	defer host.pool_destroy(&pool)
+	runner := &pool.runner
+
+	// Large CSV exceeding `PARALLEL_FROM` with:
+	// - custom `;` delimiter, CRLF & LF mixed, comments containing quotes (`# "ignored`),
+	// - dense multi-line quoted cells and a giant multi-line quoted cell spanning > 2 chunks,
+	// - strict vs `.Bare_Quote`/`.Ragged`/`.Invalid_Utf8` tolerances, and `budget.memory`.
+	giant_cell := strings.repeat("line_inside_quote\r\n", 3000)
+	defer delete(giant_cell)
+
+	build_csv :: proc(delim: u8, with_comments, with_bare, with_ragged: bool, giant: string) -> []u8 {
+		sb := strings.builder_make()
+		if with_comments {
+			strings.write_string(&sb, "# \"header comment\r\n")
+		}
+		fmt.sbprintf(&sb, "id%cname%cnote\n", delim, delim)
+		target := max(tape.PARALLEL_FROM * 2, 1 << 20)
+		i := 0
+		for strings.builder_len(sb) < target {
+			if with_comments && i % 23 == 0 {
+				strings.write_string(&sb, "# \"comment_quote;ignored\n")
+			}
+			if i == 400 {
+				fmt.sbprintf(&sb, "%d%c\"%s\"%ctail", i, delim, giant, delim)
+			} else if i % 5 == 0 {
+				fmt.sbprintf(&sb, "%d%c\"multi\nline\r\n\"\"quoted\"\"_\xf0\x9f\x98\x80\"%cplain", i, delim, delim)
+			} else if with_bare && i == 700 {
+				fmt.sbprintf(&sb, "%d%cbare\"quote%cok", i, delim, delim)
+			} else if with_ragged && i == 900 {
+				fmt.sbprintf(&sb, "%d%conly_two", i, delim)
+			} else {
+				fmt.sbprintf(&sb, "%d%crow_%d%cpayload_%d", i, delim, i, delim, i)
+			}
+			strings.write_string(&sb, "\r\n" if i % 3 == 0 else "\n")
+			i += 1
+		}
+		if with_comments {
+			strings.write_string(&sb, "# \"trailing comment")
+		}
+		return transmute([]u8)strings.to_string(sb)
+	}
+
+	cases := [?]struct {
+		opts:    dsv.Options,
+		comment: bool,
+		bare:    bool,
+		ragged:  bool,
+	}{
+		{{}, false, false, false},
+		{{format = dsv.Dsv_Options{delimiter = ';'}}, false, false, false},
+		{{format = dsv.Dsv_Options{delimiter = ';', comment = '#'}}, true, false, false},
+		{{format = dsv.Dsv_Options{delimiter = ';', comment = '#'}, tolerate = {.Bare_Quote, .Ragged}}, true, true, true},
+		{{tolerate = {.Bare_Quote}}, false, true, false},
+		{{budget = {memory = 64 * 1024}}, false, false, false},
+	}
+	for tc, ci in cases {
+		dopts, _ := tc.opts.format.(dsv.Dsv_Options)
+		delim := dopts.delimiter if dopts.delimiter != 0 else ','
+		src := build_csv(delim, tc.comment, tc.bare, tc.ragged, giant_cell)
+		defer delete(src)
+
+		ser := dsv.validate(src, .Csv, tc.opts)
+		par_opts := tc.opts
+		par_opts.runner = runner
+		par := dsv.validate(src, .Csv, par_opts)
+		testing.expectf(t, par == ser, "case %d validate mismatch: par=%v ser=%v", ci, par, ser)
+
+		// Also verify `records_validate` parity on multi-line quoted CSV (and with injected mid-stream fault).
+		if !tc.comment && tc.opts.budget.memory == 0 && delim == ',' {
+			rs := dsv.records_open(src, .Lines, .Csv, tc.opts)
+			rp := dsv.records_open(src, .Lines, .Csv, par_opts)
+			defer tape.destroy_records(&rs)
+			defer tape.destroy_records(&rp)
+			b1, b4: [32]tape.Record
+			f1, f4 := 0, 0
+			for {
+				n := dsv.records_validate(&rs, b1[:])
+				f1 += n
+				if n < len(b1) { break }
+			}
+			for {
+				n := dsv.records_validate(&rp, b4[:])
+				f4 += n
+				if n < len(b4) { break }
+			}
+			testing.expectf(t, rs.err == rp.err && rs.index == rp.index && rs.pos == rp.pos && f1 == f4, "case %d records_validate mismatch", ci)
+
+			if ci == 0 {
+				eof_bad := make([]u8, len(src) + 16, context.allocator)
+				defer delete(eof_bad)
+				copy(eof_bad, src)
+				copy(eof_bad[len(src):], "999999,\"unclosed")
+				eof_slice := eof_bad[:len(src) + 16]
+				re_s := dsv.records_open(eof_slice, .Lines, .Csv, tc.opts)
+				re_p := dsv.records_open(eof_slice, .Lines, .Csv, par_opts)
+				defer tape.destroy_records(&re_s)
+				defer tape.destroy_records(&re_p)
+				eb1, eb4: [8]tape.Record
+				n1 := dsv.records_validate(&re_s, eb1[:])
+				n4 := dsv.records_validate(&re_p, eb4[:])
+				testing.expectf(t, n1 == n4 && n1 == 1 && eb1[0] == eb4[0] && re_s.index == re_p.index && re_s.pos == re_p.pos,
+					"eof unclosed records_validate mismatch: n1=%d n4=%d s=%v p=%v", n1, n4, eb1[0], eb4[0])
+
+				// Verify in-place repair handles small `out` truncation mid-stream across multi-line splits and bad rows.
+				patched := make([]u8, len(src), context.allocator)
+				defer delete(patched)
+				copy(patched, src)
+				// Inject two genuine non-quote bad rows inside `src` (before and after `giant_cell`).
+				b_pos1 := strings.index(string(patched), "row_50")
+				if b_pos1 >= 0 { patched[b_pos1] = 0xff }
+				b_pos2 := strings.index(string(patched), "row_900")
+				if b_pos2 >= 0 { patched[b_pos2] = 0xff }
+				rs_small := dsv.records_open(patched, .Lines, .Csv, tc.opts)
+				rp_small := dsv.records_open(patched, .Lines, .Csv, par_opts)
+				defer tape.destroy_records(&rs_small)
+				defer tape.destroy_records(&rp_small)
+				sb1, sb4: [1]tape.Record
+				for {
+					ns := dsv.records_validate(&rs_small, sb1[:])
+					np := dsv.records_validate(&rp_small, sb4[:])
+					testing.expectf(t, ns == np && rs_small.index == rp_small.index && rs_small.pos == rp_small.pos,
+						"small-out repair mismatch: ns=%d np=%d idx=%d/%d pos=%d/%d", ns, np, rs_small.index, rp_small.index, rs_small.pos, rp_small.pos)
+					if ns == 1 {
+						testing.expect_value(t, sb4[0], sb1[0])
+					}
+					if ns == 0 {
+						break
+					}
+				}
+			}
+		}
+	}
+
+	// Unclipped `csv_record_end` must report `len(prefix)` when a multi-line quoted cell crosses the slice end,
+	// even with internal newlines inside the quoted prefix.
+	cross_csv := transmute([]u8)string("1;\"lineA\nlineB\nlineC\";tail\n2;ok;end\n")
+	split_at := strings.index(string(cross_csv), "lineC")
+	testing.expect(t, split_at > 0)
+	testing.expect_value(t, dsv.csv_record_end(cross_csv[:split_at], 0, ';'), split_at)
+	testing.expect_value(t, dsv.csv_record_end(cross_csv, 0, ';'), strings.index(string(cross_csv), ";tail\n") + len(";tail"))
+}

@@ -18,7 +18,7 @@ TTY_HINT_MAX_KEYS :: 256
 @(private = "file")
 TTY_HINT_MAX_KEY_LEN :: 96
 
-@(private)
+@(private, optimization_mode = "favor_size")
 should_emit_tty_field_hint :: proc "contextless" (o: ^Options) -> bool {
 	if o == nil { return false }
 	return o.stderr_is_tty && !o.raw && !o.exit_status &&
@@ -26,7 +26,7 @@ should_emit_tty_field_hint :: proc "contextless" (o: ^Options) -> bool {
 		!o.stream && !o.slurp && !o.explain && !needs_provenance(o) && !o.follow && !o.each
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 tty_hint_append_step :: proc(sb: ^strings.Builder, step: tape.Step) {
 	switch s in step {
 	case tape.Name:
@@ -47,7 +47,7 @@ tty_hint_append_step :: proc(sb: ^strings.Builder, step: tape.Step) {
 	}
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 tty_hint_format_path :: proc(prefix: []tape.Step, leaf_key: string, alloc: runtime.Allocator) -> string {
 	sb := strings.builder_make(0, 48, alloc)
 	need_dot := false
@@ -72,7 +72,7 @@ tty_hint_format_path :: proc(prefix: []tape.Step, leaf_key: string, alloc: runti
 	return strings.to_string(sb)
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 tty_hint_closest_key :: proc(r: tape.Reader, obj: tape.Node_Index, wanted: string, alloc: runtime.Allocator) -> (best: string, ok: bool) {
 	if len(wanted) == 0 || len(wanted) > TTY_HINT_MAX_KEY_LEN {
 		return "", false
@@ -122,7 +122,7 @@ tty_hint_closest_key :: proc(r: tape.Reader, obj: tape.Node_Index, wanted: strin
 	return cloned, true
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 find_missing_field_in_doc :: proc(paths: []query.Demand_Path, doc: ^tape.Document, start_root: tape.Node_Index, alloc: runtime.Allocator) -> (missing_path, suggested_path: string, found: bool) {
 	if doc == nil || len(doc.nodes) == 0 { return "", "", false }
 	r := tape.Reader{doc = doc}
@@ -169,7 +169,7 @@ find_missing_field_in_doc :: proc(paths: []query.Demand_Path, doc: ^tape.Documen
 
 // Inspects the first document of `src` against `paths` for a missing object key with a close
 // sibling key (edit distance <= 2). Returns owned `(missing_path, suggested_path)` when found.
-@(private)
+@(private, optimization_mode = "favor_size")
 find_missing_field_suggestion :: proc(
 	paths: []query.Demand_Path,
 	src: []u8,
@@ -216,7 +216,7 @@ find_missing_field_suggestion :: proc(
 	return find_missing_field_in_doc(paths, &doc, start_root, alloc)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 emit_tty_field_hint :: proc(
 	paths: []query.Demand_Path,
 	src: []u8,
@@ -236,7 +236,7 @@ emit_tty_field_hint :: proc(
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 should_emit_csv_infer_hint :: proc "contextless" (o: ^Options) -> bool {
 	if o == nil { return false }
 	return o.stderr_is_tty && !o.raw && !o.exit_status &&
@@ -245,7 +245,7 @@ should_emit_csv_infer_hint :: proc "contextless" (o: ^Options) -> bool {
 		!o.infer && !o.dsv_in.infer
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 maybe_emit_csv_infer_hint :: proc(
 	o: ^Options,
 	sp: engine.Spec,
@@ -262,7 +262,7 @@ maybe_emit_csv_infer_hint :: proc(
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 aux_set_has_tabular :: proc "contextless" (sh: ^Shared_Query_State) -> bool {
 	if sh == nil || !sh.has_aux { return false }
 	for &b in sh.aux_set.bindings {
@@ -275,7 +275,7 @@ aux_set_has_tabular :: proc "contextless" (sh: ^Shared_Query_State) -> bool {
 	return false
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 sql_saw_str_num_cmp :: proc(sh: ^Shared_Query_State, worker: ^Query_Worker) -> bool {
 	if worker != nil && worker.sql_run.ec.saw_str_num_cmp {
 		return true
@@ -286,7 +286,7 @@ sql_saw_str_num_cmp :: proc(sh: ^Shared_Query_State, worker: ^Query_Worker) -> b
 	return false
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 maybe_emit_sql_csv_infer_hint :: proc(
 	o: ^Options,
 	sh: ^Shared_Query_State,

@@ -10,7 +10,7 @@ import "stury:lib/core/tape"
 import "stury:lib/schema/model"
 import "stury:lib/schema/schema"
 
-@(private)
+@(private, optimization_mode = "favor_size")
 report_schema_compare :: proc(o: ^Options, old, new: ^engine.Schema_Description, new_path: string, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator) -> int {
 	c, err := schema.compare(old, new, {format_assert = o.format_assert}, alloc)
 	if err != nil { fmt.wprintln(stderr_w, "stury: error: out of memory"); return EXIT_RUNTIME }
@@ -79,7 +79,7 @@ report_schema_compare :: proc(o: ^Options, old, new: ^engine.Schema_Description,
 }
 
 // The compact JSON text of `v`, owned by the caller. False when `v` has no JSON spelling.
-@(private)
+@(private, optimization_mode = "favor_size")
 value_json_text :: proc(v: engine.Schema_Value, alloc: runtime.Allocator) -> (string, bool) {
 	doc, ok := schema.value_document(v, alloc)
 	if !ok { return "", false }
@@ -87,7 +87,7 @@ value_json_text :: proc(v: engine.Schema_Value, alloc: runtime.Allocator) -> (st
 	return json_text(&doc, alloc)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 json_text :: proc(doc: ^tape.Document, alloc: runtime.Allocator) -> (string, bool) {
 	text, _, err := engine.write(doc, engine.spec_of_id(.Json), {}, alloc)
 	if err != nil {
@@ -97,7 +97,7 @@ json_text :: proc(doc: ^tape.Document, alloc: runtime.Allocator) -> (string, boo
 	return string(text), true
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 print_inclusion :: proc(osink: ^Out_Stream, sb: ^strings.Builder, as_json: bool, name: string, inc: schema.Inclusion, from, to: string, alloc: runtime.Allocator) -> bool {
 	strings.builder_reset(sb)
 	witness_doc := inc.witness
@@ -133,7 +133,7 @@ print_inclusion :: proc(osink: ^Out_Stream, sb: ^strings.Builder, as_json: bool,
 
 // ---- `stury schema`
 
-@(private)
+@(private, optimization_mode = "favor_size")
 infer_one_desc :: proc(o: ^Options, path: string, stdin_override: Maybe([]u8), runner: ^tape.Runner, stderr_w: io.Writer, alloc: runtime.Allocator, xml_desc: ^engine.Schema_Description = nil, loaded_src: Maybe([]u8) = nil, xml_transcoded := false) -> (engine.Schema_Description, int) {
 	inf := schema.Inferred{ranges = o.ranges}
 	defer schema.inferred_destroy(&inf)
@@ -144,7 +144,7 @@ infer_one_desc :: proc(o: ^Options, path: string, stdin_override: Maybe([]u8), r
 	return out, EXIT_OK if ierr == nil else EXIT_RUNTIME
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, raw_path: string, stdin_override: Maybe([]u8), runner: ^tape.Runner, stderr_w: io.Writer, alloc: runtime.Allocator, xml_desc: ^engine.Schema_Description = nil, loaded_src: Maybe([]u8) = nil, xml_transcoded := false, qw: ^Quarantine_Writer = nil, bad_cnt: ^int = nil) -> int {
 	path, fpc := file_policy_ctx_resolve(o, raw_path, alloc)
 	defer file_policy_ctx_destroy(&fpc)
@@ -305,7 +305,7 @@ infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, raw_path: string, st
 // Writes schema document `doc` as the output format asks, or as JSON spelled by `json_opts` for none. `ind` is the indent
 // of another format's text. `formatted_ok` is false when the document cannot be spelled that way, and `io_ok` when
 // the output failed.
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 emit_schema_doc :: proc(osink: ^Out_Stream, doc: ^tape.Document, o: ^Options, json_opts: engine.Write_Options, ind: i8, alloc: runtime.Allocator) -> (formatted_ok, io_ok: bool) {
 	if o.to_render != .None {
 		ft, werr := write_doc_render(doc, o.to_render, {sort_keys = o.sort_keys, compact = o.compact, no_header = o.dsv_out.no_header}, alloc)
@@ -331,7 +331,7 @@ emit_schema_doc :: proc(osink: ^Out_Stream, doc: ^tape.Document, o: ^Options, js
 	return true, out_stream_bytes_nl(osink, ft)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io.Writer, runner: ^tape.Runner, alloc: runtime.Allocator, rctx: ^Run_Ctx = nil) -> int {
 	fast_exit := rctx_fast_exit(rctx)
 	osink: Out_Stream

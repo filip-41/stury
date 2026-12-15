@@ -292,7 +292,7 @@ COMP_FLAGS := [?]Comp_Flag{
 }
 
 // Collects deduplicated format (and optional renderer) names into `out`, returning the count written.
-@(private)
+@(private, optimization_mode = "favor_size")
 collect_format_names :: proc "contextless" (out: []string, include_renderers: bool) -> int {
 	n := 0
 	add :: proc "contextless" (buf: []string, n: ^int, w: string) {
@@ -329,7 +329,7 @@ collect_format_names :: proc "contextless" (out: []string, include_renderers: bo
 	return n
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 build_format_words :: proc(include_renderers: bool, alloc: runtime.Allocator) -> string {
 	names: [128]string = ---
 	n := collect_format_names(names[:], include_renderers)
@@ -341,7 +341,7 @@ build_format_words :: proc(include_renderers: bool, alloc: runtime.Allocator) ->
 	return strings.to_string(sb)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 scope_flag_words :: proc(scope: Comp_Scope, alloc: runtime.Allocator) -> string {
 	sb := strings.builder_make(0, 512, alloc)
 	for f in COMP_FLAGS {
@@ -361,7 +361,7 @@ scope_flag_words :: proc(scope: Comp_Scope, alloc: runtime.Allocator) -> string 
 	return strings.to_string(sb)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 flags_pattern_for_val :: proc(vals: bit_set[Comp_Val], include_short: bool, alloc: runtime.Allocator) -> string {
 	sb := strings.builder_make(0, 256, alloc)
 	seen := make(map[string]bool, 32, alloc)
@@ -405,7 +405,7 @@ Comp_Domains :: struct {
 	shells:            string,
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 run_completions :: proc(o: ^Options, stdout_w, stderr_w: io.Writer, alloc: runtime.Allocator, rctx: ^Run_Ctx = nil) -> int {
 	if len(o.files) != 1 {
 		fmt.wprintln(stderr_w, "stury: usage: stury completions <bash|zsh|fish>")

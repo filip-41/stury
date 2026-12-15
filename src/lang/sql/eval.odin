@@ -92,6 +92,15 @@ eval_where :: proc(
 
 // ---- Streaming / pipeline runner
 
+when ODIN_TEST {
+	Run_Dict_Bypass_Config :: struct {
+		dict_bypass_min_rows:  u64, // 0 => default DICT_BYPASS_MIN_ROWS (100_000)
+		dict_bypass_check_min: int, // 0 => default 8192 (cadence mask 1023)
+	}
+} else {
+	Run_Dict_Bypass_Config :: struct {}
+}
+
 Run :: struct {
 	prog:                    ^Program,
 	h:                       ^query.Heap,
@@ -123,6 +132,7 @@ Run :: struct {
 	// Streaming GROUP BY / aggregates & window buffering
 	use_groups:              bool,
 	groups:                  Group_Table,
+	using _:                 Run_Dict_Bypass_Config,
 	use_windows:             bool,
 	win_inputs:              [dynamic]Win_Row_Input,
 	// Buffering pipeline state (ORDER BY / DISTINCT / CTE / FROM aux / RIGHT/FULL join)

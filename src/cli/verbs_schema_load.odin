@@ -30,7 +30,7 @@ Ref_Ctx :: struct {
 	alloc:           runtime.Allocator,
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 path_to_file_uri :: proc(ap: string, alloc: runtime.Allocator) -> string {
 	norm, was_alloc := strings.replace_all(ap, "\\", "/", alloc)
 	defer if was_alloc { delete(norm, alloc) }
@@ -40,7 +40,7 @@ path_to_file_uri :: proc(ap: string, alloc: runtime.Allocator) -> string {
 	return strings.concatenate({"file:///", norm}, alloc)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 is_unc_or_device_path :: proc "contextless" (p: string) -> bool {
 	if len(p) < 2 {
 		return false
@@ -56,7 +56,7 @@ is_unc_or_device_path :: proc "contextless" (p: string) -> bool {
 	return false
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 parse_local_file_uri :: proc(uri: string) -> (path: string, is_file_uri: bool, ok: bool) {
 	if len(uri) == 0 || strings.index_byte(uri, 0) >= 0 {
 		return "", false, false
@@ -88,7 +88,7 @@ parse_local_file_uri :: proc(uri: string) -> (path: string, is_file_uri: bool, o
 	return uri, false, true
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 file_uri_to_path :: proc(uri: string) -> string {
 	p, _, ok := parse_local_file_uri(uri)
 	return p if ok else uri
@@ -96,7 +96,7 @@ file_uri_to_path :: proc(uri: string) -> string {
 
 // Lexically resolves `cand` against `base` (canonical `contain_dir`) without touching the target path,
 // rejecting UNC/device prefixes, drive-relative paths, and `..` escapes out of `base` on all platforms.
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 lexical_contain_path :: proc(base, contain_dir, cand: string, alloc: runtime.Allocator) -> (clean: string, ok: bool) {
 	if cand == "" || strings.index_byte(cand, 0) >= 0 || is_unc_or_device_path(cand) {
 		return "", false
@@ -176,7 +176,7 @@ lexical_contain_path :: proc(base, contain_dir, cand: string, alloc: runtime.All
 	return "", false
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 path_is_within :: proc(base_raw, target_raw: string) -> bool {
 	when ODIN_OS == .Windows {
 		strip_ext :: proc "contextless" (s: string) -> string {
@@ -211,7 +211,7 @@ path_is_within :: proc(base_raw, target_raw: string) -> bool {
 
 // Maps `uri` to a local candidate path and its containment directory.
 // Supports `file://` / relative paths (under `rc.dir`) and explicit `URL_PREFIX=DIR` mounts in `rc.mounts`.
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 schema_vfs_resolve_uri :: proc(rc: ^Ref_Ctx, uri: string, alloc: runtime.Allocator) -> (cand, base_dir: string, cand_owned, ok: bool) {
 	clean_uri, _, _ := strings.partition(uri, "#")
 	if len(rc.mounts) > 0 {
@@ -320,7 +320,7 @@ schema_vfs_resolve_uri :: proc(rc: ^Ref_Ctx, uri: string, alloc: runtime.Allocat
 	return lex_cand, rc.dir, true, true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 schema_vfs_open_contained :: proc(
 	rc: ^Ref_Ctx,
 	uri: string,
@@ -385,7 +385,7 @@ schema_vfs_open_contained :: proc(
 	return f, open_path, fi, true, false
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 schema_vfs_read_contained :: proc(rc: ^Ref_Ctx, uri: string, alloc: runtime.Allocator, budget_exceeded: ^bool = nil, stat_only := false) -> (raw: []u8, ok: bool) {
 	meta_alloc := rc.alloc if rc.alloc.procedure != nil else alloc
 	tf, open_path, tfi, o_ok, ex := schema_vfs_open_contained(rc, uri, alloc)
@@ -402,7 +402,7 @@ schema_vfs_read_contained :: proc(rc: ^Ref_Ctx, uri: string, alloc: runtime.Allo
 	return read_open_file_heap(tf, open_path, int(tfi.size), {}, alloc, rc.budget.memory, budget_exceeded)
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 ref_compile_error :: proc(msg: string, alloc: runtime.Allocator) -> schema.Error {
 	if msg == "" { return {} }
 	return schema.Error{
@@ -414,7 +414,7 @@ ref_compile_error :: proc(msg: string, alloc: runtime.Allocator) -> schema.Error
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 schema_vfs_load_doc :: proc(data: rawptr, uri: string, alloc: runtime.Allocator) -> (doc: tape.Document, owned: bool, found: bool, err: schema.Error) {
 	rc := (^Ref_Ctx)(data)
 	meta_alloc := rc.alloc if rc.alloc.procedure != nil else alloc
@@ -488,7 +488,7 @@ schema_vfs_load_doc :: proc(data: rawptr, uri: string, alloc: runtime.Allocator)
 	return built, true, true, {}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 schema_vfs_load_bytes :: proc(data: rawptr, uri: string, alloc: runtime.Allocator) -> ([]u8, bool, bool) {
 	rc := (^Ref_Ctx)(data)
 	raw, ok := schema_vfs_read_contained(rc, uri, alloc)
@@ -499,7 +499,7 @@ schema_vfs_load_bytes :: proc(data: rawptr, uri: string, alloc: runtime.Allocato
 // Sniffs XML/stdin schema bytes to distinguish W3C XSD (`<*:schema ... http://www.w3.org/2001/XMLSchema ...>`),
 // an XML document with an internal DTD subset (`<!DOCTYPE ... [...]>`), or standalone DTD declarations
 // (`<!ELEMENT` / `<!ATTLIST` / `<!ENTITY` / `<!NOTATION`).
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 sniff_xml_schema_kind :: proc(data: []u8) -> (is_xsd, is_dtd: bool) {
 	s := string(data)
 	i := 0
@@ -593,7 +593,7 @@ sniff_xml_schema_kind :: proc(data: []u8) -> (is_xsd, is_dtd: bool) {
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, alloc: runtime.Allocator, stdin_override: Maybe([]u8) = nil, ddl_table_out: ^string = nil, strict_ddl_checks := true, ref_index: ^Schema_Ref_Index = nil, stdin_capture: ^[]u8 = nil) -> (^schema.Compiled, Ref_Ctx, bool) {
 	if o.schema_ref != "" && !os.is_dir(o.schema_ref) {
 		fmt.wprintf(stderr_w, "stury: error: --schema-ref %s is not a directory\n", o.schema_ref)
@@ -884,7 +884,7 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 	return c, out_rc, true
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 schema_root_looks_valid :: proc(doc: ^tape.Document, draft: schema.Draft, alloc: runtime.Allocator) -> bool {
 	if doc == nil || len(doc.nodes) == 0 {
 		return true

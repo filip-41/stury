@@ -12,7 +12,7 @@ import "stury:lib/schema/schema"
 
 // Glob and rule matching helpers.
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 cfg_glob_matches_path :: proc(g: Glob, rel: string, outside_explicit: bool) -> bool {
 	if outside_explicit {
 		if g.anchored || g.dir_only { return false }
@@ -24,7 +24,7 @@ cfg_glob_matches_path :: proc(g: Glob, rel: string, outside_explicit: bool) -> b
 	return g.dir_only && glob_matches_dir_ancestor(g, rel, DEFAULT_IGNORE_CASE)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 config_path_rel :: proc(cfg: ^Project_Config, path: string, alloc: runtime.Allocator) -> (rel: string, outside: bool, ok: bool) {
 	if cfg == nil || !cfg.loaded || path == "" || path == "-" || path == "<stdin>" {
 		return "", true, false
@@ -43,7 +43,7 @@ config_path_rel :: proc(cfg: ^Project_Config, path: string, alloc: runtime.Alloc
 	return r, is_out, true
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 rule_matches_rel :: proc(files, exclude: []Glob, rel: string, outside_explicit: bool) -> bool {
 	matched := false
 	for g in files {
@@ -62,7 +62,7 @@ rule_matches_rel :: proc(files, exclude: []Glob, rel: string, outside_explicit: 
 }
 
 // Returns the last matching `[[rules]].format` for `path`, if any.
-@(private)
+@(private, optimization_mode = "favor_size")
 config_rule_format_for_path :: proc(cfg: ^Project_Config, path: string, alloc: runtime.Allocator) -> (sp: engine.Spec, fr: engine.Framing, ok: bool) {
 	if cfg == nil || !cfg.loaded || len(cfg.rules) == 0 { return nil, .Single, false }
 	rel, outside, rok := config_path_rel(cfg, path, alloc)
@@ -79,7 +79,7 @@ config_rule_format_for_path :: proc(cfg: ^Project_Config, path: string, alloc: r
 }
 
 // Returns the last matching `[[rules]].format` for `rel_from_root` (normalized relative to `cfg.root_dir`).
-@(private)
+@(private, optimization_mode = "favor_size")
 config_rule_format_for_rel :: proc(cfg: ^Project_Config, rel_from_root: string) -> (sp: engine.Spec, fr: engine.Framing, ok: bool) {
 	if cfg == nil || !cfg.loaded || len(cfg.rules) == 0 || rel_from_root == "" { return nil, .Single, false }
 	for &r in cfg.rules {
@@ -95,7 +95,7 @@ config_rule_format_for_rel :: proc(cfg: ^Project_Config, rel_from_root: string) 
 
 // Applies invocation-wide `[defaults]`, `[files]`, `[check]`, `[fmt]` settings onto `o`
 // for any option not explicitly set via CLI flags (`o.cli_set`).
-@(private)
+@(private, optimization_mode = "favor_size")
 apply_config_to_options :: proc(o: ^Options, cfg: ^Project_Config) {
 	if o == nil || cfg == nil || !cfg.loaded { return }
 	is_check := o.command == .Check || (o.command == .Schema && o.schema_verb == .Check)
@@ -230,7 +230,7 @@ apply_config_to_options :: proc(o: ^Options, cfg: ^Project_Config) {
 
 // ---- Per-file policy resolution (CLI > matching [[rules]] > section defaults > built-in defaults)
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 append_unique_str :: proc(list: ^[dynamic]string, val: string) {
 	for s in list^ {
 		if s == val { return }
@@ -238,7 +238,7 @@ append_unique_str :: proc(list: ^[dynamic]string, val: string) {
 	append(list, val)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 check_xml_arrays_schema_binding :: proc(o: ^Options, sp: engine.Spec, path: string, stderr_w: io.Writer) -> bool {
 	if o.xml_arrays != .Schema || o.schema_file != "" { return true }
 	if e, ok := engine.entry_of_spec(sp); ok && .Xml_Arrays in e.caps {
@@ -250,7 +250,7 @@ check_xml_arrays_schema_binding :: proc(o: ^Options, sp: engine.Spec, path: stri
 	return true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 resolve_file_policy :: proc(
 	o: ^Options,
 	path: string,
@@ -430,7 +430,7 @@ resolve_file_policy :: proc(
 }
 
 // Creates a shallow per-file `Options` copy with `File_Policy` fields applied (borrowing slices from `fp`).
-@(private)
+@(private, optimization_mode = "favor_size")
 options_with_policy :: proc(o: ^Options, fp: ^File_Policy) -> Options {
 	eff := o^
 	if fp.has_format {
@@ -470,7 +470,7 @@ options_with_policy :: proc(o: ^Options, fp: ^File_Policy) -> Options {
 	return eff
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 has_project_rules :: proc "contextless" (o: ^Options) -> bool {
 	return o != nil && o.project_config != nil && o.project_config.loaded && len(o.project_config.rules) > 0
 }
@@ -483,7 +483,7 @@ File_Policy_Ctx :: struct {
 	applied: bool,
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 file_policy_ctx_init :: proc(base: ^Options, path: string, alloc: runtime.Allocator, explain := false, explain_w: io.Writer = {}, for_fmt := false) -> (ctx: File_Policy_Ctx) {
 	ctx.opts = base^
 	if has_project_rules(base) || explain {
@@ -495,7 +495,7 @@ file_policy_ctx_init :: proc(base: ^Options, path: string, alloc: runtime.Alloca
 	return
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 file_policy_ctx_resolve :: proc(o: ^Options, raw_path: string, alloc: runtime.Allocator, explain := false, explain_w: io.Writer = {}, for_fmt := false) -> (path: string, ctx: File_Policy_Ctx) {
 	frag_o: Options
 	path, frag_o, _ = resolve_file_sheet_fragment(o, raw_path)
@@ -503,7 +503,7 @@ file_policy_ctx_resolve :: proc(o: ^Options, raw_path: string, alloc: runtime.Al
 	return
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 file_policy_ctx_destroy :: proc(ctx: ^File_Policy_Ctx) {
 	if ctx != nil && ctx.applied {
 		file_policy_destroy(&ctx.fp)
@@ -511,7 +511,7 @@ file_policy_ctx_destroy :: proc(ctx: ^File_Policy_Ctx) {
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 resolve_file_xml_schema_desc :: proc(
 	file_o, base_o: ^Options,
 	caps: engine.Format_Caps,
@@ -563,14 +563,14 @@ Schema_Cache :: struct {
 	alloc:               runtime.Allocator,
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 schema_cache_init :: proc(sc: ^Schema_Cache, alloc: runtime.Allocator) {
 	sc^ = {alloc = alloc}
 	sc.entries.allocator = alloc
 	sc.ref_indexes.allocator = alloc
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 schema_cache_destroy :: proc(sc: ^Schema_Cache) {
 	if sc == nil { return }
 	for k, v in sc.entries {
@@ -598,7 +598,7 @@ schema_cache_destroy :: proc(sc: ^Schema_Cache) {
 	sc^ = {}
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 schema_cache_ref_index :: proc(cache: ^Schema_Cache, o: ^Options, schema_path: string) -> ^Schema_Ref_Index {
 	dir := o.schema_ref if o.schema_ref != "" else filepath.dir(schema_path)
 	if dir == "" { dir = "." }
@@ -623,7 +623,7 @@ schema_cache_ref_index :: proc(cache: ^Schema_Cache, o: ^Options, schema_path: s
 	return idx
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 schema_cache_get :: proc(
 	cache: ^Schema_Cache,
 	o: ^Options,
@@ -706,7 +706,7 @@ schema_cache_get :: proc(
 }
 
 // Whether `path` names a SQL DDL schema by extension.
-@(private)
+@(private, optimization_mode = "favor_size")
 is_ddl_schema_path :: proc (path: string) -> bool {
 	ext := filepath.ext(path)
 	return strings.equal_fold(ext, ".sql") || strings.equal_fold(ext, ".ddl")
@@ -718,7 +718,7 @@ is_ddl_schema_path :: proc (path: string) -> bool {
 // inputs keep the row-object schema. A sheet counts only as a single
 // header-row table: `--all-sheets` (a workbook object) and `--no-header`
 // (rows are arrays) do not.
-@(private)
+@(private, optimization_mode = "favor_size")
 schema_array_for_file :: proc(o: ^Options, path: string, alloc: runtime.Allocator) -> bool {
 	sp, _ := detect_file_spec(o, path, alloc)
 	e, ok := engine.entry_of_spec(sp)
@@ -729,7 +729,7 @@ schema_array_for_file :: proc(o: ^Options, path: string, alloc: runtime.Allocato
 // (no CLI `--schema`, no config rule supplying one) would be silently
 // ignored, so it is a usage error naming the file. Writes the diagnostic
 // to `stderr_w` and returns true when it fires.
-@(private)
+@(private, optimization_mode = "favor_size")
 schema_table_without_schema :: proc(file_o: ^Options, path: string, stderr_w: io.Writer) -> bool {
 	if file_o.schema_table == "" || file_o.schema_file != "" { return false }
 	shown := path if path != "" else "-"
@@ -740,7 +740,7 @@ schema_table_without_schema :: proc(file_o: ^Options, path: string, stderr_w: io
 }
 
 // `schema_array_for_file` for an already-resolved entry.
-@(private)
+@(private, optimization_mode = "favor_size")
 schema_array_for_entry :: proc(o: ^Options, e: engine.Format_Entry) -> bool {
 	if o.records { return false }
 	if o.slurp { return true }
@@ -755,7 +755,7 @@ schema_array_for_entry :: proc(o: ^Options, e: engine.Format_Entry) -> bool {
 
 // ---- `base_dir` resolution (CLI `--baseline-root` > `config_dir` > `baseline_root_dir`)
 
-@(private)
+@(private, optimization_mode = "favor_size")
 resolve_report_base_dir :: proc(
 	o: ^Options,
 	bl_path: string,

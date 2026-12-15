@@ -763,7 +763,7 @@ write_all_to :: proc(w: io.Writer, b: []u8) -> bool {
 	return true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 append_pointer_seg :: proc(sb: ^strings.Builder, seg: string) -> bool {
 	if _, err := strings.write_byte(sb, '/'); err != nil { return false }
 	for i := 0; i < len(seg); i += 1 {
@@ -776,7 +776,7 @@ append_pointer_seg :: proc(sb: ^strings.Builder, seg: string) -> bool {
 	return true
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 append_doc_key_seg :: proc(sb: ^strings.Builder, doc: ^tape.Document, r: tape.Reader, it: ^tape.Children, ck: tape.Node_Index, alloc: runtime.Allocator) -> bool {
 	tok: tape.Token
 	if ck != tape.NO_NODE {
@@ -792,7 +792,7 @@ append_doc_key_seg :: proc(sb: ^strings.Builder, doc: ^tape.Document, r: tape.Re
 	return st == .Ok && append_pointer_seg(sb, txt)
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 node_pointer_path :: proc(doc: ^tape.Document, target: tape.Node_Index, alloc: runtime.Allocator, root := tape.ROOT) -> (path: string, owned: bool, depth: int) {
 	if doc == nil || target == tape.NO_NODE || int(target) >= len(doc.nodes) || int(root) >= len(doc.nodes) {
 		return "", false, 0
@@ -851,12 +851,12 @@ node_pointer_path :: proc(doc: ^tape.Document, target: tape.Node_Index, alloc: r
 @(private)
 NON_FINITE_JSON_MSG :: engine.NON_FINITE_JSON_MSG
 
-@(private)
+@(private, optimization_mode = "favor_size")
 format_non_finite_json_error :: proc(ptr: string, alloc: runtime.Allocator) -> string {
 	return fmt.aprintf("%s at %s", NON_FINITE_JSON_MSG, ptr if ptr != "" else "/", allocator = alloc)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 write_error_string_ctx :: proc(werr: engine.Write_Error, doc: ^tape.Document, to: engine.Spec, alloc: runtime.Allocator, root := tape.ROOT) -> string {
 	#partial switch e in werr {
 	case engine.Write_Refused:
@@ -877,7 +877,7 @@ write_error_string_ctx :: proc(werr: engine.Write_Error, doc: ^tape.Document, to
 	return strings.clone("write failed", alloc)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 write_error_string :: proc(werr: engine.Write_Error, alloc: runtime.Allocator) -> string {
 	return write_error_string_ctx(werr, nil, nil, alloc)
 }

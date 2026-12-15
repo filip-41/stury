@@ -31,6 +31,7 @@ Error :: struct {
 	owned:     bool,
 }
 
+@(optimization_mode = "favor_size")
 error_destroy :: proc(e: ^Error) {
 	if e == nil {
 		return
@@ -41,7 +42,7 @@ error_destroy :: proc(e: ^Error) {
 	e^ = {}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 make_error :: proc(
 	kind: Error_Kind,
 	message: string,
@@ -73,7 +74,7 @@ make_error :: proc(
 	return out
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 make_error_node :: proc(
 	kind: Error_Kind,
 	message: string,

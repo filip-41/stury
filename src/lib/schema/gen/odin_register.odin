@@ -12,7 +12,7 @@ import jschema "stury:lib/schema/schema"
 
 // Registers the schema of `f` on `type`, from the tokens of its document. The document is written on the backing
 // allocator and freed here, since the arena would keep every fragment's whole-description scratch.
-@(private)
+@(private, optimization_mode = "favor_size")
 fragment_registered :: proc(s: ^Source, type: string, f: rules.Node, first: string) {
 	root := node_added(s, f)
 	if root == rules.NONE { return }
@@ -46,7 +46,7 @@ Fragment_Literal :: struct {
 	asserts: bool,
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 fragment_token :: proc(w: ^Fragment_Literal, kind: write.Token_Kind, text: string) -> write.Error {
 	if w.dialect {
 		w.dialect, w.asserts = false, text != "https://json-schema.org/draft/2020-12/schema"
@@ -73,7 +73,7 @@ TOKEN_NAMES := [write.Token_Kind]string {
 	.True = "True", .False = "False", .Null = "Null", .Close = "Close",
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 odin_literal :: proc(b: ^strings.Builder, text: string, newline := false) {
 	raw := utf8.valid_string(text)
 	for c in transmute([]u8)text {
@@ -83,7 +83,7 @@ odin_literal :: proc(b: ^strings.Builder, text: string, newline := false) {
 	odin_put(b, "`", text, "`")
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 rules_on :: proc "contextless" (r: rules.Rules, kind: rules.Kind) -> (out: rules.Rules) {
 	#partial switch kind {
 	case .Integer, .Number:
@@ -101,7 +101,7 @@ rules_on :: proc "contextless" (r: rules.Rules, kind: rules.Kind) -> (out: rules
 	return
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 first_keyword :: proc "contextless" (r: rules.Rules) -> string {
 	switch {
 	case r.minimum != "":     return "exclusiveMinimum" if r.exclusive_minimum else "minimum"
@@ -117,7 +117,7 @@ first_keyword :: proc "contextless" (r: rules.Rules) -> string {
 	return ""
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 integer_spelled :: proc(s: ^Source, r: rules.Rules) -> (string, rules.Rules) {
 	out := r
 	out.minimum, out.maximum, out.multiple_of, out.exclusive_minimum, out.exclusive_maximum = "", "", "", false, false
@@ -147,7 +147,7 @@ integer_spelled :: proc(s: ^Source, r: rules.Rules) -> (string, rules.Rules) {
 @(private = "file")
 WIDE :: i128(1) << 80
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 whole_bound :: proc "contextless" (text: string, exclusive, up: bool) -> (v: i128, set: bool) {
 	if text == "" { return }
 	d := rules.decimal_of(text)
@@ -173,7 +173,7 @@ whole_bound :: proc "contextless" (text: string, exclusive, up: bool) -> (v: i12
 	return v, true
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 numerator :: proc "contextless" (d: rules.Decimal) -> (p: i128, held: bool) {
 	nd := len(d.head) + len(d.tail)
 	if d.head == "" || d.neg || d.wide != "" || nd > 20 || d.point > 20 { return 0, false }
@@ -190,7 +190,7 @@ numerator :: proc "contextless" (d: rules.Decimal) -> (p: i128, held: bool) {
 }
 
 // The decimal text of `v`, which lies within the 64-bit integers' range, signed or not.
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 whole_text :: proc(v: i128, a: runtime.Allocator) -> string {
 	assert(v >= i128(min(i64)) && v <= i128(max(u64)))
 	buf: [32]u8 = ---
@@ -198,7 +198,7 @@ whole_text :: proc(v: i128, a: runtime.Allocator) -> string {
 	return strings.clone(strconv.write_uint(buf[:], u64(v), 10), a)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 default_spelled :: proc(s: ^Source, owner, field, field_type: string, at: rules.Node_Index, v: Spelled) {
 	if at == rules.NONE { return }
 	x, has := s.d.nodes[at].default_of.?
@@ -233,7 +233,7 @@ default_spelled :: proc(s: ^Source, owner, field, field_type: string, at: rules.
 	odin_put(&s.registers, ", ", value, ") or_return\n")
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 odin_operand_key :: proc(x: rules.Value, a: runtime.Allocator) -> string {
 	buf: [256]u8 = ---
 	#partial switch rules.value_kind(x) {
@@ -250,7 +250,7 @@ odin_operand_key :: proc(x: rules.Value, a: runtime.Allocator) -> string {
 	return ""
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 scalar_literal :: proc(s: ^Source, v: Spelled, x: rules.Value) -> (string, bool) {
 	base := v.type
 	if v.decl >= 0 {
@@ -285,14 +285,14 @@ scalar_literal :: proc(s: ^Source, v: Spelled, x: rules.Value) -> (string, bool)
 @(private)
 NUMBER_TEXT :: "model.Number_Text"
 
-@(private)
+@(private, optimization_mode = "favor_size")
 f64_holds :: proc(r: rules.Rules) -> bool {
 	low, low_ok := strconv.parse_f64(r.minimum)
 	high, high_ok := strconv.parse_f64(r.maximum)
 	return low_ok && high_ok && abs(low) <= max(f64) && abs(high) <= max(f64) && (r.multiple_of == "" || f64_exact_decimal(r.multiple_of))
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 f64_exact_decimal :: proc "contextless" (text: string) -> bool {
 	if !rules.valid_decimal_text(text) { return false }
 	d := rules.decimal_of(text)
@@ -315,7 +315,7 @@ f64_exact_decimal :: proc "contextless" (text: string) -> bool {
 	return e + bits - 1 <= 1023
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 default_number :: proc(x: rules.Value, base: string, buf: []u8, a: runtime.Allocator) -> (string, bool) {
 	raw, _, ok := rules.value_number_text(x, buf, a)
 	if !ok { return "", false }
@@ -352,7 +352,7 @@ default_number :: proc(x: rules.Value, base: string, buf: []u8, a: runtime.Alloc
 	return "", false
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 member_tag :: proc(s: ^Source, b: ^strings.Builder, owner: string, m: rules.Member, field: string, r: rules.Rules, not_null: bool, omit := false, unset := false) {
 	r := r
 	if strings.contains_any(r.pattern, "\",") {
@@ -384,7 +384,7 @@ member_tag :: proc(s: ^Source, b: ^strings.Builder, owner: string, m: rules.Memb
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 tag_items :: proc(s: ^Source, r: rules.Rules, optional := false, not_null := false) -> string {
 	b := strings.builder_make(s.a)
 	item :: proc(b: ^strings.Builder, parts: ..string) {

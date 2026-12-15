@@ -13,7 +13,7 @@ COMP_HELP_TOPICS_ONLY_STR :: "sql jsonpath xpath css json jsonc json5 csv yaml x
 @(private = "file")
 COMP_HELP_ALL_STR :: "check validate fmt edit diff inspect schema config serve completions " + COMP_HELP_TOPICS_ONLY_STR
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 report_domain_for_scope :: proc "contextless" (dom: Comp_Domains, scope: Comp_Scope) -> string {
 	#partial switch scope {
 	case .Diff, .Schema_Diff: return dom.reports_diff
@@ -22,7 +22,7 @@ report_domain_for_scope :: proc "contextless" (dom: Comp_Domains, scope: Comp_Sc
 	return dom.reports_no_ndjson
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: runtime.Allocator) -> bool {
 	arity1_pat := flags_pattern_for_val({.Any, .File, .Dir, .Format_In, .Format_Out, .Report, .Compat, .Xml_Arrays, .Xml_Mixed, .Yaml_Schema, .Dups, .Schema_Draft, .Compress, .Decompress, .Encoding, .Path_Out}, true, alloc)
 	defer delete(arity1_pat, alloc)
@@ -188,7 +188,7 @@ write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 	return out_stream_write(osink, transmute([]u8)strings.to_string(sb))
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 write_zsh_val_suffix :: proc(sb: ^strings.Builder, val: Comp_Val, dom: Comp_Domains, scope: Comp_Scope) {
 	switch val {
 	case .None:
@@ -213,7 +213,7 @@ write_zsh_val_suffix :: proc(sb: ^strings.Builder, val: Comp_Val, dom: Comp_Doma
 	}
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 write_zsh_sq_escaped :: proc(sb: ^strings.Builder, s: string) {
 	for b in transmute([]u8)s {
 		if b == '\'' {
@@ -224,7 +224,7 @@ write_zsh_sq_escaped :: proc(sb: ^strings.Builder, s: string) {
 	}
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 write_zsh_scope_specs :: proc(sb: ^strings.Builder, scope: Comp_Scope, dom: Comp_Domains) {
 	for f in COMP_FLAGS {
 		if scope not_in f.scopes { continue }
@@ -248,7 +248,7 @@ write_zsh_scope_specs :: proc(sb: ^strings.Builder, scope: Comp_Scope, dom: Comp
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 write_completions_zsh :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: runtime.Allocator) -> bool {
 	sb := strings.builder_make(0, 8192, alloc)
 	defer strings.builder_destroy(&sb)
@@ -308,7 +308,7 @@ write_completions_zsh :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: runt
 	return out_stream_write(osink, transmute([]u8)strings.to_string(sb))
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 write_fish_sq_escaped :: proc(sb: ^strings.Builder, s: string) {
 	for b in transmute([]u8)s {
 		switch b {
@@ -319,7 +319,7 @@ write_fish_sq_escaped :: proc(sb: ^strings.Builder, s: string) {
 	}
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 write_fish_scope_flags :: proc(sb: ^strings.Builder, cond: string, scope: Comp_Scope, dom: Comp_Domains) {
 	for f in COMP_FLAGS {
 		if scope not_in f.scopes { continue }
@@ -355,7 +355,7 @@ write_fish_scope_flags :: proc(sb: ^strings.Builder, cond: string, scope: Comp_S
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 write_completions_fish :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: runtime.Allocator) -> bool {
 	SUBCMDS :: COMP_SUBCMDS_STR
 	SVERBS :: COMP_SCHEMA_VERBS_STR

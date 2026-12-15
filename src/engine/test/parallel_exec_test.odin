@@ -6,6 +6,7 @@ import "core:mem"
 import "core:strings"
 import "core:testing"
 import "stury:engine"
+import "stury:formats/dsv"
 import "stury:formats/json"
 import "stury:host"
 import "stury:lang/jq"
@@ -984,4 +985,241 @@ spine_coarse_parallel_json5_edges_parity :: proc(t: ^testing.T) {
 	for i in 0 ..< n_elems {
 		testing.expectf(t, lb_par.lines[i] == lb_1t.lines[i], "json5 elem %d: got %q want %q", i, lb_par.lines[i], lb_1t.lines[i])
 	}
+}
+
+@(test)
+dsv_speculative_wave_multiline_and_edges :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	pool: host.Pool
+	testing.expect(t, host.pool_init(&pool, 4) == nil)
+	defer host.pool_destroy(&pool)
+	runner := &pool.runner
+
+	// Build a CSV exceeding `RECORDS_PARALLEL_FROM` with custom `;` delimiter, CRLF/LF,
+	// escaped quotes, UTF-8, multi-line quoted cells at every stride (splitting chunk boundaries),
+	// and a large multi-line cell spanning multiple chunks.
+	giant := strings.repeat("nested_line\r\n", 1800)
+	defer delete(giant)
+
+	sb := strings.builder_make()
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, "id;val;note\n")
+	n_rows := 0
+	for strings.builder_len(sb) < max(tape.PARALLEL_FROM, 256 * 1024) || n_rows < 3000 {
+		if n_rows == 350 {
+			fmt.sbprintf(&sb, "%d;%d;\"%s\"\r\n", n_rows, n_rows % 10, giant)
+		} else if n_rows % 7 == 0 {
+			fmt.sbprintf(&sb, "%d;%d;\"a\nb\r\n\"\"q\"\"_\xf0\x9f\x98\x80\"\r\n", n_rows, n_rows % 10)
+		} else {
+			fmt.sbprintf(&sb, "%d;%d;plain_payload_%d\n", n_rows, n_rows % 10, n_rows)
+		}
+		n_rows += 1
+	}
+	csv_src := transmute([]u8)strings.to_string(sb)
+
+	ro_ser := tape.Options{format = tape.Dsv_Options{delimiter = ';'}}
+	ro_par := tape.Options{format = tape.Dsv_Options{delimiter = ';'}, runner = runner}
+
+	for expr in ([]string{`.`, `.id`, `select(.val == "3")`, `{id: .id, v: .val}`}) {
+		prog, perrs := jq.compile(expr)
+		testing.expect_value(t, len(perrs), 0)
+		defer jq.destroy_program(prog)
+		plan := jq.analyze(prog)
+		defer jq.destroy_plan(&plan)
+
+		st_ser: Jq_Eval_State
+		eval_state_init(&st_ser, prog, context.allocator)
+		defer eval_state_destroy(&st_ser)
+		lb_ser := Lines_Buf{alloc = context.allocator}
+		defer destroy_lines(&lb_ser)
+		dec_ser := engine.decide(&plan.contract, dsv.Spec.Csv, .Lines, {input_bytes = len(csv_src)})
+		r_ser := engine.execute(&plan.contract, &dec_ser, csv_src, {
+			read     = ro_ser,
+			eval     = jq_doc_eval,
+			eval_ctx = &st_ser,
+			emit     = {fn = lines_emit, data = &lb_ser},
+		})
+		testing.expectf(t, r_ser.err == .None, "expr %q serial err=%v", expr, r_ser.err)
+		s_ser := strings.join(lb_ser.lines[:], "", context.allocator)
+		defer delete(s_ser)
+
+		dec_par := engine.decide(&plan.contract, dsv.Spec.Csv, .Lines, {runner = runner, input_bytes = len(csv_src)})
+		lb_par := Lines_Buf{alloc = context.allocator}
+		defer destroy_lines(&lb_par)
+		parent_st: Jq_Eval_State
+		eval_state_init(&parent_st, prog, context.allocator)
+		defer eval_state_destroy(&parent_st)
+		r_par := engine.execute(&plan.contract, &dec_par, csv_src, {
+			read          = ro_par,
+			eval          = jq_doc_eval,
+			eval_ctx      = &parent_st,
+			workers       = {init = worker_eval_init, fini = worker_eval_fini},
+			runner        = runner,
+			coalesce_emit = true,
+			emit          = {fn = lines_emit, data = &lb_par},
+		})
+		testing.expectf(t, r_par.err == .None, "expr %q par err=%v", expr, r_par.err)
+		testing.expectf(t, r_par.records == r_ser.records, "expr %q records %d != %d", expr, r_par.records, r_ser.records)
+		testing.expectf(t, r_par.emitted == r_ser.emitted, "expr %q emitted %d != %d", expr, r_par.emitted, r_ser.emitted)
+		s_par := strings.join(lb_par.lines[:], "", context.allocator)
+		defer delete(s_par)
+		testing.expectf(t, s_ser == s_par, "expr %q output mismatch", expr)
+
+		if expr == "." || expr == `select(.val == "3")` {
+			lb_fast := Lines_Buf{alloc = context.allocator}
+			defer destroy_lines(&lb_fast)
+			parent_fast: Jq_Eval_State
+			eval_state_init(&parent_fast, prog, context.allocator)
+			defer eval_state_destroy(&parent_fast)
+			r_fast := engine.execute(&plan.contract, &dec_par, csv_src, {
+				read          = ro_par,
+				eval          = jq_doc_eval,
+				eval_ctx      = &parent_fast,
+				workers       = {init = worker_eval_init, fini = worker_eval_fini},
+				runner        = runner,
+				fast_json     = .Compact,
+				coalesce_emit = true,
+				emit          = {fn = lines_emit, data = &lb_fast},
+			})
+			testing.expectf(t, r_fast.err == .None, "fast_json par err=%v", r_fast.err)
+			testing.expectf(t, r_fast.records == r_ser.records, "fast_json records %d != %d", r_fast.records, r_ser.records)
+			testing.expectf(t, r_fast.emitted == r_ser.emitted, "fast_json emitted %d != %d", r_fast.emitted, r_ser.emitted)
+			s_ser_lines := strings.join(lb_ser.lines[:], "\n", context.allocator)
+			defer delete(s_ser_lines)
+			s_fast := strings.join(lb_fast.lines[:], "", context.allocator)
+			defer delete(s_fast)
+			s_ser_nd := strings.concatenate({s_ser_lines, "\n"}, context.allocator)
+			defer delete(s_ser_nd)
+			testing.expect(t, s_ser_nd == s_fast, "fast_json output mismatch")
+		}
+	}
+
+	// Faulty CSV with unclosed quote in the middle must match serial error & fault offset.
+	plain_rel := strings.index(string(csv_src[len(csv_src) / 2:]), "plain_payload_")
+	testing.expect(t, plain_rel >= 0)
+	cut_off := len(csv_src) / 2 + plain_rel
+	for cut_off < len(csv_src) && csv_src[cut_off - 1] != '\n' {
+		cut_off += 1
+	}
+	bad_csv := make([]u8, cut_off + 32, context.allocator)
+	defer delete(bad_csv)
+	copy(bad_csv, csv_src[:cut_off])
+	bad_tail := "99999;1;\"unclosed_at_mid\n"
+	copy(bad_csv[cut_off:], bad_tail)
+	bad_slice := bad_csv[:cut_off + len(bad_tail)]
+	prog_id, _ := jq.compile(`.id`)
+	defer jq.destroy_program(prog_id)
+	plan_id := jq.analyze(prog_id)
+	defer jq.destroy_plan(&plan_id)
+
+	st_ser: Jq_Eval_State
+	eval_state_init(&st_ser, prog_id, context.allocator)
+	defer eval_state_destroy(&st_ser)
+	lb_s := Lines_Buf{alloc = context.allocator}
+	defer destroy_lines(&lb_s)
+	dec_s := engine.decide(&plan_id.contract, dsv.Spec.Csv, .Lines, {input_bytes = len(bad_slice)})
+	rs := engine.execute(&plan_id.contract, &dec_s, bad_slice, {read = ro_ser, eval = jq_doc_eval, eval_ctx = &st_ser, emit = {fn = lines_emit, data = &lb_s}})
+
+	lb_p := Lines_Buf{alloc = context.allocator}
+	defer destroy_lines(&lb_p)
+	dec_p := engine.decide(&plan_id.contract, dsv.Spec.Csv, .Lines, {runner = runner, input_bytes = len(bad_slice)})
+	parent_st: Jq_Eval_State
+	eval_state_init(&parent_st, prog_id, context.allocator)
+	defer eval_state_destroy(&parent_st)
+	rp := engine.execute(&plan_id.contract, &dec_p, bad_slice, {
+		read          = ro_par,
+		eval          = jq_doc_eval,
+		eval_ctx      = &parent_st,
+		workers       = {init = worker_eval_init, fini = worker_eval_fini},
+		runner        = runner,
+		coalesce_emit = true,
+		emit          = {fn = lines_emit, data = &lb_p},
+	})
+	testing.expect_value(t, rp.err, rs.err)
+	testing.expect_value(t, rp.read_err, rs.read_err)
+}
+
+@(test)
+dsv_speculative_wave_cross_16m_boundary :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	pool: host.Pool
+	testing.expect(t, host.pool_init(&pool, 4) == nil)
+	defer host.pool_destroy(&pool)
+	runner := &pool.runner
+
+	pad_block := strings.repeat("1,a,ok_payload_padding_0123456789abcdef\n", 100)
+	defer delete(pad_block)
+	cross_pad := strings.repeat("nested_cross_wave_line\n", 120)
+	defer delete(cross_pad)
+
+	sb := strings.builder_make()
+	defer strings.builder_destroy(&sb)
+	strings.builder_grow(&sb, (17 << 20))
+	strings.write_string(&sb, "id,val,note\n")
+	for strings.builder_len(sb) < (16 << 20) - 512 {
+		strings.write_string(&sb, pad_block)
+	}
+	// Straddle the 16 MiB wave boundary with internal newlines both before and after `16 << 20`.
+	fmt.sbprintf(&sb, "999999,hit,\"before1\nbefore2\n%s\"\n", cross_pad)
+	for _ in 0 ..< 800 {
+		strings.write_string(&sb, "888888,tail,ok_after_wave\n")
+	}
+	csv_src := transmute([]u8)strings.to_string(sb)
+
+	Raw_Buf :: struct {
+		bytes: [dynamic]u8,
+	}
+	raw_emit :: proc(data: rawptr, bytes: []u8) -> bool {
+		rb := (^Raw_Buf)(data)
+		append(&rb.bytes, ..bytes)
+		return true
+	}
+
+	prog, perrs := jq.compile(`.id`)
+	testing.expect_value(t, len(perrs), 0)
+	defer jq.destroy_program(prog)
+	plan := jq.analyze(prog)
+	defer jq.destroy_plan(&plan)
+
+	ser_buf: Raw_Buf
+	ser_buf.bytes.allocator = context.allocator
+	defer delete(ser_buf.bytes)
+	st_ser: Jq_Eval_State
+	eval_state_init(&st_ser, prog, context.allocator)
+	defer eval_state_destroy(&st_ser)
+	dec_ser := engine.decide(&plan.contract, dsv.Spec.Csv, .Lines, {input_bytes = len(csv_src)})
+	r_ser := engine.execute(&plan.contract, &dec_ser, csv_src, {
+		eval          = jq_doc_eval,
+		eval_ctx      = &st_ser,
+		fast_json     = .Compact,
+		coalesce_emit = true,
+		emit          = {fn = raw_emit, data = &ser_buf},
+	})
+	testing.expect_value(t, r_ser.err, engine.Exec_Error.None)
+
+	par_buf: Raw_Buf
+	par_buf.bytes.allocator = context.allocator
+	defer delete(par_buf.bytes)
+	parent_st: Jq_Eval_State
+	eval_state_init(&parent_st, prog, context.allocator)
+	defer eval_state_destroy(&parent_st)
+	stats: engine.Exec_Stats
+	dec_par := engine.decide(&plan.contract, dsv.Spec.Csv, .Lines, {runner = runner, input_bytes = len(csv_src)})
+	r_par := engine.execute(&plan.contract, &dec_par, csv_src, {
+		eval          = jq_doc_eval,
+		eval_ctx      = &parent_st,
+		workers       = {init = worker_eval_init, fini = worker_eval_fini},
+		runner        = runner,
+		fast_json     = .Compact,
+		coalesce_emit = true,
+		stats         = &stats,
+		emit          = {fn = raw_emit, data = &par_buf},
+	})
+	testing.expect_value(t, r_par.err, engine.Exec_Error.None)
+	testing.expect_value(t, r_par.records, r_ser.records)
+	testing.expect_value(t, r_par.emitted, r_ser.emitted)
+	testing.expect_value(t, stats.fallback_reason, "")
+	testing.expect(t, string(par_buf.bytes[:]) == string(ser_buf.bytes[:]))
 }

@@ -341,7 +341,7 @@ value_is_non_finite_guarded :: #force_inline proc(h: ^query.Heap, v: query.Value
 	return false
 }
 
-@(private = "file", cold)
+@(private = "file", cold, optimization_mode = "favor_size")
 render_stack_pointer :: #force_no_inline proc(h: ^query.Heap, stack: []Render_Frame, alloc: runtime.Allocator) -> (ptr: string, owned: bool) {
 	if len(stack) == 0 {
 		return "/", false
@@ -380,7 +380,7 @@ render_stack_pointer :: #force_no_inline proc(h: ^query.Heap, stack: []Render_Fr
 	return strings.to_string(sb), true
 }
 
-@(private = "file", cold)
+@(private = "file", cold, optimization_mode = "favor_size")
 record_non_finite_error :: #force_no_inline proc(h: ^query.Heap, rs: ^Render_Scratch) {
 	if rs == nil { return }
 	ea := rs.err_alloc if rs.err_alloc.procedure != nil else h.allocator

@@ -371,7 +371,7 @@ Options :: struct {
 	allocator:         runtime.Allocator,
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 options_destroy :: proc(o: ^Options) {
 	if o == nil || o.allocator.procedure == nil {
 		return
@@ -407,7 +407,7 @@ Edit_Doc_Range :: struct {
 	lo, hi: int,
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 parse_fmt_range_spec :: proc(raw: string) -> (rs: engine.Range_Spec, ok: bool) {
 	parse_lc :: proc(part: string) -> (line, col: u32, lok: bool) {
 		colon := strings.index_byte(part, ':')
@@ -435,7 +435,7 @@ parse_fmt_range_spec :: proc(raw: string) -> (rs: engine.Range_Spec, ok: bool) {
 	return engine.Range_Spec{start_line = sl, start_col = sc, end_line = el, end_col = ec}, true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 parse_edit_docs_spec :: proc(raw: string, out: ^[dynamic]Edit_Doc_Range) -> (mode: Edit_Docs_Mode, ok: bool) {
 	s := strings.trim_space(raw)
 	if len(s) == 0 { return .Default, false }
@@ -470,7 +470,7 @@ parse_edit_docs_spec :: proc(raw: string, out: ^[dynamic]Edit_Doc_Range) -> (mod
 	return .Selected, len(out) > 0
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 edit_docs_includes :: proc "contextless" (o: ^Options, idx: int) -> bool {
 	if o.edit_docs_mode != .Selected { return true }
 	for r in o.edit_docs_ranges {
@@ -479,7 +479,7 @@ edit_docs_includes :: proc "contextless" (o: ^Options, idx: int) -> bool {
 	return false
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 edit_docs_check_bounds :: proc "contextless" (o: ^Options, doc_count: int) -> (bad_idx: int, ok: bool) {
 	if o.edit_docs_mode != .Selected { return 0, true }
 	for r in o.edit_docs_ranges {
@@ -490,13 +490,13 @@ edit_docs_check_bounds :: proc "contextless" (o: ^Options, doc_count: int) -> (b
 	return 0, true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 parse_format :: proc(raw: string) -> (spec: engine.Spec, framing: engine.Framing, ok: bool) {
 	e, fr, found := engine.format_and_framing_by_name(raw)
 	return e.spec, fr, found
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 parse_output_render :: proc(raw: string) -> (Output_Render, bool) {
 	if strings.equal_fold(raw, "table") { return .Table, true }
 	if strings.equal_fold(raw, "markdown") || strings.equal_fold(raw, "md") { return .Markdown, true }

@@ -334,6 +334,7 @@ exec_dsv_projection_direct_parallel :: proc(
 		for pos^ < stop_at {
 			row, ok, astray := dsv.row_cursor_next_plain(&cur, j.src, pos, end, j.dspec, j.delim, cells)
 			if astray {
+				slot.end_pos = u64(pos^)
 				slot.astray = true
 				return
 			}
@@ -413,6 +414,10 @@ exec_dsv_projection_direct_parallel :: proc(
 		lalloc := j.alloc_wrap.backing if w.serial else hook.locked_allocator(&j.alloc_wrap)
 		slot := &w.slots[k]
 		c := w.chunks[k]
+		if c.lo >= c.hi {
+			slot.end_pos = c.lo
+			return
+		}
 		chunk_bytes := min(int(c.hi - c.lo), w.serial_step) if w.serial else int(c.hi - c.lo)
 		want_cap := max(chunk_bytes * 2, 1024) if j.out_mode == .Json else max(chunk_bytes * (len(j.col_map) + 1) / max(j.width, 1) + 4096, 1024)
 		stack_cells: [64]dsv.Cell = ---
@@ -420,7 +425,6 @@ exec_dsv_projection_direct_parallel :: proc(
 		if !prep_ok {
 			return
 		}
-
 		stack_dec: [256]u8 = ---
 		pos := int(c.lo)
 		end := int(c.hi)
@@ -436,6 +440,7 @@ exec_dsv_projection_direct_parallel :: proc(
 		for pos < stop_at {
 			row, ok, astray := dsv.row_cursor_next(&cur, j.src, &pos, end, j.dspec, j.delim, cells)
 			if astray {
+				slot.end_pos = u64(pos)
 				slot.astray = true
 				return
 			}
@@ -498,5 +503,5 @@ exec_dsv_projection_direct_parallel :: proc(
 		}
 	}
 
-	return run_dsv_slot_waves(src, hdr.data_start, dspec, ro.runner if dec.parallel else nil, opts, &job, run_proj_chunk, need_header, pr, nil)
+	return run_dsv_slot_waves(src, hdr.data_start, dspec, hdr.delim, ro.runner if dec.parallel else nil, opts, &job, run_proj_chunk, need_header, pr, nil)
 }

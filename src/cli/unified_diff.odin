@@ -17,7 +17,7 @@ Diff_Line :: struct {
 	has_nl: bool,
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 split_diff_lines :: proc(data: []u8, alloc: runtime.Allocator) -> ([dynamic]Diff_Line, runtime.Allocator_Error) {
 	lines, err := make([dynamic]Diff_Line, 0, 16, alloc)
 	if err != nil { return nil, err }
@@ -41,12 +41,12 @@ split_diff_lines :: proc(data: []u8, alloc: runtime.Allocator) -> ([dynamic]Diff
 	return lines, nil
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 diff_line_equal :: proc "contextless" (a, b: Diff_Line) -> bool {
 	return a.has_nl == b.has_nl && a.text == b.text
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 write_hunk_header :: proc(osink: ^Out_Stream, old_start, old_cnt, new_start, new_cnt: int) -> bool {
 	buf: [96]u8
 	s: string
@@ -62,7 +62,7 @@ write_hunk_header :: proc(osink: ^Out_Stream, old_start, old_cnt, new_start, new
 	return out_stream_write(osink, transmute([]u8)s)
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 write_diff_line :: proc(osink: ^Out_Stream, tag: u8, ln: Diff_Line) -> bool {
 	t := [1]u8{tag}
 	nl := [1]u8{'\n'}
@@ -81,7 +81,7 @@ Color_Diff_Stream :: struct {
 	line:  [dynamic]u8,
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 color_diff_emit_line :: proc(s: ^Color_Diff_Stream, line: []u8, has_nl: bool) -> bool {
 	code := ""
 	if len(line) >= 4 && (string(line[:4]) == "--- " || string(line[:4]) == "+++ ") {
@@ -105,7 +105,7 @@ color_diff_emit_line :: proc(s: ^Color_Diff_Stream, line: []u8, has_nl: bool) ->
 	return true
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 color_diff_stream_proc :: proc(stream_data: rawptr, mode: io.Stream_Mode, p: []byte, offset: i64, whence: io.Seek_From) -> (n: i64, err: io.Error) {
 	_ = offset
 	_ = whence
@@ -140,6 +140,7 @@ color_diff_stream_proc :: proc(stream_data: rawptr, mode: io.Stream_Mode, p: []b
 
 // Writes a standard POSIX unified diff (`--- <display>\n+++ <display>\n@@ ... @@`) between `orig` and `data`.
 // Honors `budget_bytes` (when > 0) by capping Myers trace memory and streaming directly to `osink` with zero extra line buffering.
+@(optimization_mode = "favor_size")
 write_unified_diff :: proc(
 	osink: ^Out_Stream,
 	display: string,

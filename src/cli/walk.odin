@@ -100,6 +100,7 @@ Walker :: struct {
 	alloc:         runtime.Allocator,
 }
 
+@(optimization_mode = "favor_size")
 walk_result_destroy :: proc(wr: ^Walk_Result) {
 	if wr == nil || wr.alloc.procedure == nil {
 		return
@@ -116,7 +117,7 @@ walk_result_destroy :: proc(wr: ^Walk_Result) {
 	wr^ = {}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 can_walk_command :: proc "contextless" (cmd: Command, sv: Schema_Verb) -> bool {
 	#partial switch cmd {
 	case .Run, .Check, .Fmt, .Edit, .Inspect:
@@ -127,7 +128,7 @@ can_walk_command :: proc "contextless" (cmd: Command, sv: Schema_Verb) -> bool {
 	return false
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 walk_is_unlisted :: proc(o: ^Options, path: string) -> bool {
 	if o == nil || o.unlisted == nil {
 		return false
@@ -135,7 +136,7 @@ walk_is_unlisted :: proc(o: ^Options, path: string) -> bool {
 	return path in o.unlisted^
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 walk_report_unlisted :: proc(o: ^Options, path: string, stderr_w: io.Writer) -> bool {
 	if o == nil || o.unlisted == nil {
 		return false
@@ -151,7 +152,7 @@ walk_report_unlisted :: proc(o: ^Options, path: string, stderr_w: io.Writer) -> 
 
 // Resolves `o.files` and `--files-from` into `wr`, expanding directories recursively in deterministic
 // byte order. Returns false (having reported the error to `stderr_w`) on usage or list-open errors.
-@(private)
+@(private, optimization_mode = "favor_size")
 resolve_input_files :: proc(
 	o: ^Options,
 	wr: ^Walk_Result,
@@ -237,6 +238,7 @@ resolve_input_files :: proc(
 // Walks `named` paths, expanding directories recursively according to `globs`, `--from`, and
 // git ignore rules (when `use_ignore`). Every string in the returned `Walk_Result` is owned by it
 // and freed by `walk_result_destroy`.
+@(optimization_mode = "favor_size")
 walk_paths :: proc(
 	named: []string,
 	globs: []Glob,
@@ -347,7 +349,7 @@ walk_paths :: proc(
 	return wr
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 has_positive_glob :: proc(globs: []Glob) -> bool {
 	for g in globs {
 		if !g.negated {
@@ -358,7 +360,7 @@ has_positive_glob :: proc(globs: []Glob) -> bool {
 }
 
 // Uses `stat` (following symlinks) so a symlink to a directory named on the command line is walked.
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 is_named_dir :: proc(path: string, alloc: runtime.Allocator) -> bool {
 	fi, err := os.stat(path, alloc)
 	if err != nil {
@@ -369,7 +371,7 @@ is_named_dir :: proc(path: string, alloc: runtime.Allocator) -> bool {
 	return is_d
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 pop_ignores :: proc(w: ^Walker, rules_mark, files_mark: int) {
 	resize(&w.ignores, rules_mark)
 	for i in files_mark ..< len(w.ignore_files) {
@@ -381,7 +383,7 @@ pop_ignores :: proc(w: ^Walker, rules_mark, files_mark: int) {
 	resize(&w.ignore_files, files_mark)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 path_join_sep :: proc(dir: string) -> string {
 	if len(dir) > 0 && os.is_path_separator(dir[len(dir) - 1]) {
 		return ""
@@ -399,7 +401,7 @@ path_join_sep :: proc(dir: string) -> string {
 	return "/"
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 walk_dir :: proc(w: ^Walker, dir, rel: string, depth: int) {
 	if depth > MAX_WALK_DEPTH {
 		return
@@ -563,7 +565,7 @@ walk_dir :: proc(w: ^Walker, dir, rel: string, depth: int) {
 	}
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 is_vcs_dir :: proc "contextless" (name: string) -> bool {
 	for v in VCS_DIRS {
 		if name == v {
@@ -573,7 +575,7 @@ is_vcs_dir :: proc "contextless" (name: string) -> bool {
 	return false
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 join_rel :: proc(rel, name: string, alloc: runtime.Allocator) -> (string, bool) {
 	if rel == "" {
 		return name, false
@@ -583,7 +585,7 @@ join_rel :: proc(rel, name: string, alloc: runtime.Allocator) -> (string, bool) 
 
 // Byte-order comparator where directories compare as `name + "/"`, placing a directory's subtree
 // at its exact full-path byte order among siblings.
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 walk_before :: proc(a, b: Walk_Dir_Entry) -> bool {
 	n := min(len(a.name), len(b.name))
 	if a.name[:n] != b.name[:n] {

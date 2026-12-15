@@ -292,10 +292,17 @@ records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S
 			n += build.records_validate(r, out[n:n + 1], &FORMATS[S], &RULES, caller, frame, walk, true)
 		}
 		if n < len(out) && r.at != .Done && r.width > 0 && len(r.src) - int(r.pos) >= tape.PARALLEL_RECORDS_FROM {
+			Validate_Job :: struct {
+				ctx:         Chunk_Context,
+				caller:      runtime.Allocator,
+				split_quote: [tape.MAX_RECORD_CHUNKS]bool,
+			}
 			chunks: [tape.MAX_RECORD_CHUNKS]tape.Record_Chunk = ---
-			if nc := plan_dsv_records_chunks(r.src, r.pos, S, r.p, r.opts.runner, chunks[:], caller); nc >= 2 {
+			nc := tape.cut_delim_chunks(r.src, r.pos, '\n', r.opts.runner, chunks[:]) when S == .Csv else plan_dsv_records_chunks(r.src, r.pos, S, r.p, r.opts.runner, chunks[:], caller)
+			if nc >= 2 {
 				run_worker :: proc(data: rawptr, w: ^build.Validate_Worker) {
-					ctx := (^Chunk_Context)(data)^
+					vj := (^Validate_Job)(data)
+					ctx := vj.ctx
 					lr: Records = ---
 					inited := false
 					for {
@@ -304,9 +311,15 @@ records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S
 							break
 						}
 						chunk := &w.chunks[k]
+						if chunk.lo >= chunk.hi {
+							chunk.count = 0
+							chunk.end_pos = chunk.lo
+							continue
+						}
 						chunk_records_prepare(&lr, ctx, chunk, &inited, S, w.scratch)
 						bad_out := &w.bads[k].entries
 						astray := false
+						split := false
 						for len(bad_out) < w.max_bad && lr.at != .Done {
 							if records_run(&lr, S) || lr.at == .Done {
 								break
@@ -320,6 +333,13 @@ records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S
 							if got == 1 {
 								when S == .Csv {
 									if is_quote_fault(ctx.src, buf[0]) {
+										if f, ok_f := buf[0].err.(tape.Fault); ok_f && f.kind == .Truncated && Detail(f.detail) == .Open_Quote && chunk.hi < u64(len(ctx.src)) {
+											vj.split_quote[k] = true
+											chunk.count = read
+											chunk.end_pos = buf[0].lo
+											split = true
+											break
+										}
 										chunk.astray = true
 										astray = true
 										break
@@ -331,8 +351,13 @@ records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S
 								}
 							}
 						}
-						if astray {
-							return
+						if astray || split {
+							when S != .Csv {
+								if astray {
+									return
+								}
+							}
+							continue
 						}
 						chunk.count = lr.index
 						chunk.end_pos = lr.pos
@@ -341,8 +366,126 @@ records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S
 						}
 					}
 				}
-				ctx := chunk_context_of(r)
-				got, done := build.records_validate_chunks(r, out[n:], chunks[:nc], caller, &ctx, run_worker)
+				repair_csv_split :: proc(r: ^tape.Records, out: []tape.Record, chunks: []tape.Record_Chunk, k: int, n: ^int, data: rawptr) -> (next_k: int, handled, stopped: bool) {
+					when S != .Csv {
+						return k + 1, true, false
+					} else {
+						vj := (^Validate_Job)(data)
+						if !vj.split_quote[k] {
+							return k + 1, true, false
+						}
+						dr := container_of(r, Records, "records")
+						full_src := dr.src
+						nc := len(chunks)
+						advance_target :: proc "contextless" (src: []u8, pos: u64, p: Pass_Options, chunks: []tape.Record_Chunk, from_k: int) -> (target_hi: u64, next_k, cur_k: int, ok: bool) {
+							seam := u64(find_csv_seam_from(src, int(pos), false, p))
+							if seam < chunks[from_k].hi || seam > u64(len(src)) {
+								return 0, 0, 0, false
+							}
+							m := from_k + 1
+							for m < len(chunks) && seam >= chunks[m].hi {
+								m += 1
+							}
+							if m >= len(chunks) {
+								return u64(len(src)), len(chunks), len(chunks) - 1, true
+							}
+							if seam == chunks[m].lo {
+								return seam, m, m - 1, true
+							}
+							return chunks[m].hi, m + 1, m, true
+						}
+						target_hi, nxt, cur_k, ok := advance_target(full_src, dr.pos, dr.p, chunks, k)
+						if !ok {
+							return k, false, false
+						}
+						next_k = nxt
+
+						lr := dr^
+						lr.src = full_src[:target_hi]
+						lr.opts.runner = nil
+						lr.pos = dr.pos
+						lr.index = 0
+						lr.err = nil
+						lr.at = .Open
+						lr.open = false
+						lr.carried = false
+						lr.block = {}
+						for n^ < len(out) && lr.at != .Done {
+							if records_run(&lr, S) || lr.at == .Done {
+								break
+							}
+							read := lr.index
+							buf: [1]tape.Record = ---
+							got := build.records_validate(&lr, buf[:], &FORMATS[S], &RULES, vj.caller, frame, walk, true)
+							if lr.index == read {
+								break
+							}
+							if got == 1 {
+								if target_hi < u64(len(full_src)) && is_quote_fault(full_src, buf[0]) {
+									if f, ok_f := buf[0].err.(tape.Fault); ok_f && f.kind == .Truncated && Detail(f.detail) == .Open_Quote {
+										dr.index += read
+										dr.pos = buf[0].lo
+										new_hi, new_next, new_cur, adv_ok := advance_target(full_src, dr.pos, dr.p, chunks, cur_k)
+										if !adv_ok {
+											return next_k, false, false
+										}
+										target_hi = new_hi
+										next_k = new_next
+										cur_k = new_cur
+										lr.src = full_src[:target_hi]
+										lr.pos = dr.pos
+										lr.index = 0
+										lr.err = nil
+										lr.at = .Open
+										lr.open = false
+										lr.carried = false
+										continue
+									}
+									dr.index += read
+									dr.pos = buf[0].lo
+									return next_k, false, false
+								}
+								dr.index += read
+								dr.pos = buf[0].lo
+								dr.src = full_src[:target_hi]
+								dr.at = .Open
+								dr.open = false
+								dr.carried = false
+								got_r := build.records_validate(dr, out[n^:n^ + 1], &FORMATS[S], &RULES, vj.caller, frame, walk, true)
+								dr.src = full_src
+								if target_hi < u64(len(full_src)) && dr.err == nil && dr.at == .Done {
+									dr.at = .Open
+								}
+								n^ += got_r
+								if n^ == len(out) || dr.err != nil || dr.at == .Done {
+									return next_k, true, true
+								}
+								lr.pos = dr.pos
+								lr.index = 0
+								lr.err = nil
+								lr.at = .Open
+								lr.open = false
+								lr.carried = false
+							}
+						}
+						dr.index += lr.index
+						dr.pos = lr.pos
+						if lr.err != nil {
+							return next_k, false, false
+						}
+						if next_k >= nc {
+							dr.at = .Done
+							return nc, true, true
+						}
+						return next_k, true, false
+					}
+				}
+				vj := Validate_Job{ctx = chunk_context_of(r), caller = caller}
+				repair: build.Repair_Split_Proc
+				when S == .Csv {
+					repair = repair_csv_split
+				}
+				got, done := build.records_validate_chunks(r, out[n:], chunks[:nc], caller, &vj, run_worker, repair)
 				n += got
 				if done {
 					return n

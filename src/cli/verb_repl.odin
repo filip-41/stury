@@ -46,7 +46,7 @@ Repl_Input :: struct {
 	has_sheet_in: bool,
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 repl_input_destroy :: proc(ri: ^Repl_Input) {
 	if ri.has_view {
 		input_view_release(&ri.view)
@@ -82,7 +82,7 @@ Repl_Cmd_Reader :: struct {
 	buf_len:    int,
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 repl_cmd_reader_close :: proc(r: ^Repl_Cmd_Reader) {
 	if r != nil && r.close_file && r.file != nil {
 		os.close(r.file)
@@ -91,7 +91,7 @@ repl_cmd_reader_close :: proc(r: ^Repl_Cmd_Reader) {
 	}
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 repl_open_controlling_tty :: proc() -> (f: ^os.File, ok: bool) {
 	when ODIN_OS == .WASI {
 		return nil, false
@@ -118,7 +118,7 @@ repl_open_controlling_tty :: proc() -> (f: ^os.File, ok: bool) {
 	}
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 repl_read_line :: proc(r: ^Repl_Cmd_Reader, line_buf: ^[dynamic]u8) -> (line: string, st: Repl_Read_Status) {
 	clear(line_buf)
 	if r.from_mem {
@@ -193,7 +193,7 @@ repl_read_line :: proc(r: ^Repl_Cmd_Reader, line_buf: ^[dynamic]u8) -> (line: st
 	return string(line_buf^[:]), .Ok
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 repl_flush_writer :: proc(w: io.Writer) {
 	if w.procedure == nil {
 		return
@@ -216,13 +216,13 @@ Repl_Emit_Collector :: struct {
 	balloc:          runtime.Allocator,
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 repl_json_is_falsy :: proc(b: []u8) -> bool {
 	s := bytes.trim_space(b)
 	return string(s) == "false" || string(s) == "null"
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 repl_emit_collect_cb :: proc(ctx: rawptr, json_bytes: []u8) -> bool {
 	c := (^Repl_Emit_Collector)(ctx)
 	if c.oom || c.output_exceeded || (c.bguard != nil && sync.atomic_load(&c.bguard.exceeded) != 0) {
@@ -252,20 +252,20 @@ repl_emit_collect_cb :: proc(ctx: rawptr, json_bytes: []u8) -> bool {
 	return true
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 repl_jp_emit_cb :: proc(ctx: rawptr, json_bytes: []u8, _: string) -> bool {
 	return repl_emit_collect_cb(ctx, json_bytes)
 }
 
 // Budget diagnostic for a query-output amplification-cap exceed in preview/final
 // rendering (mirrors the CLI `report_out_stream_error` wording).
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 repl_query_output_cap_msg :: proc(from_mem: bool, alloc: runtime.Allocator) -> string {
 	return fmt.aprintf("budget exceeded: %s", query_output_cap_msg(from_mem), allocator = alloc)
 }
 
 // Formats a parsed array document of emitted values (`doc`) according to `cfg` into `out_buf`.
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 repl_render_doc :: proc(
 	o: ^Options,
 	cfg: ^Render_Config,
@@ -426,7 +426,7 @@ repl_render_doc :: proc(
 }
 
 // Parses collected JSON output items once and renders preview (and separate stdout if color differs).
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 repl_render_outputs :: proc(
 	o: ^Options,
 	preview_cfg, stdout_cfg: ^Render_Config,
@@ -476,7 +476,7 @@ repl_render_outputs :: proc(
 	return ""
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 repl_encode_raw_lines_json :: proc(raw: []u8, slurp: bool, load_guard: ^Locked_Allocator, alloc: runtime.Allocator) -> (out: []u8, ok: bool) {
 	buf, berr := make([dynamic]u8, 0, len(raw) + 32, alloc)
 	if berr != nil {
@@ -514,7 +514,7 @@ repl_encode_raw_lines_json :: proc(raw: []u8, slurp: bool, load_guard: ^Locked_A
 	return transmute([]u8)strings.to_string(sb), true
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 repl_load_inputs :: proc(
 	o: ^Options,
 	stdin_override: Maybe([]u8),
@@ -681,7 +681,7 @@ Repl_Emit_Guard_Ctx :: struct {
 	err_alloc: runtime.Allocator,
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 repl_guarded_value_emit :: proc(
 	ctx: rawptr,
 	w: ^Query_Worker,
@@ -714,7 +714,7 @@ repl_guarded_value_emit :: proc(
 	return .None
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 repl_route_opts_for :: proc(
 	o: ^Options,
 	entry: ^Serve_Cache_Entry,
@@ -741,7 +741,7 @@ repl_route_opts_for :: proc(
 	}
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 repl_compile_entry :: proc(
 	eff_o: ^Options,
 	srv: ^Serve_State,
@@ -778,7 +778,7 @@ repl_compile_entry :: proc(
 	return entry, true
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 repl_build_explain :: proc(
 	o: ^Options,
 	entry: ^Serve_Cache_Entry,
@@ -811,7 +811,7 @@ repl_build_explain :: proc(
 	return strings.to_string(eb)
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 repl_eval_cached_entry :: proc(
 	o: ^Options,
 	entry: ^Serve_Cache_Entry,
@@ -953,7 +953,7 @@ repl_eval_cached_entry :: proc(
 	return ""
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 repl_write_preview :: proc(w: io.Writer, preview: []u8, cap_lines: int) {
 	if w.procedure == nil || len(preview) == 0 { return }
 	if cap_lines <= 0 {
@@ -1017,7 +1017,7 @@ Repl_Ctx :: struct {
 	last_preview: ^[]u8,
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 repl_run_filter :: proc(
 	rc: ^Repl_Ctx,
 	entry: ^Serve_Cache_Entry,
@@ -1126,7 +1126,7 @@ repl_run_filter :: proc(
 	return true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 run_repl :: proc(
 	o: ^Options,
 	stdin_override: Maybe([]u8),

@@ -14,33 +14,33 @@ import "core:time"
 @(private = "file")
 SERVE_POLL_MS :: i32(25)
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 serve_sig_handler :: proc "c" (sig: posix.Signal) {
 	sync.atomic_store(&serve_stop_flag, i32(sig))
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 serve_install_signals :: proc() -> Follow_Sig_State {
 	// Ignore SIGPIPE so abrupt client disconnects return EPIPE instead of killing the server.
 	return posix_install_stop_signals(serve_sig_handler, ignore_sigpipe = true)
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 serve_restore_signals :: proc(st: ^Follow_Sig_State) {
 	posix_restore_stop_signals(st)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_platform_supported :: proc "contextless" () -> bool {
 	return true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_max_socket_path_len :: proc "contextless" () -> int {
 	return len(posix.sockaddr_un{}.sun_path) - 1
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 make_unix_addr :: proc(path: string) -> (addr: posix.sockaddr_un, addr_len: posix.socklen_t) {
 	addr.sun_family = .UNIX
 	copy(addr.sun_path[:], path)
@@ -50,7 +50,7 @@ make_unix_addr :: proc(path: string) -> (addr: posix.sockaddr_un, addr_len: posi
 	return addr, posix.socklen_t(size_of(addr))
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 set_fd_nonblock :: proc(fd: posix.FD) {
 	fl := posix.fcntl(fd, .GETFL)
 	if fl >= 0 {
@@ -67,7 +67,7 @@ Serve_Fd_Ctx :: struct {
 	fd:  posix.FD,
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 serve_fd_write_all :: proc(ctx_raw: rawptr, data: []u8) -> bool {
 	fc := (^Serve_Fd_Ctx)(ctx_raw)
 	left := data
@@ -115,7 +115,7 @@ serve_fd_write_all :: proc(ctx_raw: rawptr, data: []u8) -> bool {
 	return true
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 serve_conn_worker :: proc(th: ^thread.Thread) {
 	slot := (^Serve_Conn_Slot)(th.data)
 	srv := slot.srv
@@ -177,7 +177,7 @@ serve_conn_worker :: proc(th: ^thread.Thread) {
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 run_serve :: proc(o: ^Options, _: io.Writer, stderr_w: io.Writer, alloc: runtime.Allocator) -> int {
 	sock_path := o.serve_socket
 	if sock_path == "" || len(sock_path) > serve_max_socket_path_len() {

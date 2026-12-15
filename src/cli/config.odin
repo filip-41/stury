@@ -515,7 +515,7 @@ File_Policy :: struct {
 	alloc:          runtime.Allocator,
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 file_policy_destroy :: proc(fp: ^File_Policy) {
 	if fp == nil { return }
 	delete(fp.redact_paths)
@@ -523,7 +523,7 @@ file_policy_destroy :: proc(fp: ^File_Policy) {
 	fp^ = {}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 project_config_destroy :: proc(cfg: ^Project_Config) {
 	if cfg == nil { return }
 	if cfg.arena_ready {

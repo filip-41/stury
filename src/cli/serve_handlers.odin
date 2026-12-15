@@ -16,7 +16,7 @@ import "stury:stury"
 
 // Request operation handlers (`ping`, `stats`, `compile`, `query`, `check`, `convert`/`fmt`) for `stury serve`.
 
-@(private)
+@(private, optimization_mode = "favor_size")
 handle_ping :: proc(w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) {
 	sb := strings.builder_make(0, 96, alloc)
 	defer strings.builder_destroy(&sb)
@@ -28,7 +28,7 @@ handle_ping :: proc(w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) 
 	_ = serve_writer_send(w, transmute([]u8)strings.to_string(sb))
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 handle_stats :: proc(srv: ^Serve_State, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) {
 	entries, max_e: int
 	hits, misses, evictions: u64
@@ -69,7 +69,7 @@ handle_stats :: proc(srv: ^Serve_State, w: ^Serve_Writer, id_raw: string, alloc:
 	_ = serve_writer_send(w, transmute([]u8)strings.to_string(sb))
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 reject_non_empty_opts :: proc(doc: ^tape.Document, opts_node: tape.Node_Index, kind_label: string, alloc: runtime.Allocator) -> string {
 	r := tape.Reader{doc = doc}
 	och, _, ocerr := tape.children(r, opts_node, alloc, .Group)
@@ -86,7 +86,7 @@ reject_non_empty_opts :: proc(doc: ^tape.Document, opts_node: tape.Node_Index, k
 	return fmt.aprintf(`unknown compile option %q for %s`, ok_name, kind_label, allocator = alloc)
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 serve_parse_compile_vars :: proc(doc: ^tape.Document, arr_node: tape.Node_Index, dst: ^[dynamic]string, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) -> bool {
 	if doc.nodes[arr_node].kind != .Array {
 		serve_write_error(w, id_raw, "INVALID_REQUEST", `"opts.vars" must be an array of strings`, alloc = alloc)
@@ -117,7 +117,7 @@ serve_parse_compile_vars :: proc(doc: ^tape.Document, arr_node: tape.Node_Index,
 	return true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) {
 	r := tape.Reader{doc = doc}
 	ch, _, cerr := tape.children(r, tape.ROOT, alloc, .Group)
@@ -456,7 +456,7 @@ Serve_Query_Emit :: struct {
 
 // Counts `n` logical output bytes against the request cap; on exceed flags the
 // request and returns false so the caller stops emission without sending more.
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_output_note :: proc(em: ^Serve_Query_Emit, n: u64) -> bool {
 	if em.output_limit == 0 || n == 0 {
 		return true
@@ -470,14 +470,14 @@ serve_output_note :: proc(em: ^Serve_Query_Emit, n: u64) -> bool {
 	return true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 write_framing_of :: proc "contextless" (fr: engine.Framing) -> engine.Write_Record_Framing {
 	if fr == .Seq { return .Seq }
 	if fr == .Lines { return .Lines }
 	return .None
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_query_emit_cb :: proc(ctx: rawptr, json_bytes: []u8) -> bool {
 	em := (^Serve_Query_Emit)(ctx)
 	if em.write_failed || em.oom || em.output_exceeded || em.fmt_err_msg != "" {
@@ -564,12 +564,12 @@ serve_query_emit_cb :: proc(ctx: rawptr, json_bytes: []u8) -> bool {
 	return true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_jp_emit_cb :: proc(ctx: rawptr, json_bytes: []u8, _: string) -> bool {
 	return serve_query_emit_cb(ctx, json_bytes)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_jq_hooks_init :: proc(embed_host: ^query.Embed_Host, hooks: ^jq.Hooks, data: rawptr) {
 	embed_host^ = {
 		data       = data,
@@ -589,7 +589,7 @@ serve_jq_hooks_init :: proc(embed_host: ^query.Embed_Host, hooks: ^jq.Hooks, dat
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_jq_worker_setup :: proc(_: rawptr, w: ^stury.Query_Worker) -> bool {
 	serve_jq_hooks_init(&w.embed_host, &w.hooks, w)
 	return true
@@ -606,7 +606,7 @@ Serve_Sheet_Opts :: struct {
 	has_no_header:  bool,
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_sheet_opts_destroy :: proc(ss: ^Serve_Sheet_Opts, alloc: runtime.Allocator) {
 	delete(ss.owned, alloc)
 	ss^ = {}
@@ -614,7 +614,7 @@ serve_sheet_opts_destroy :: proc(ss: ^Serve_Sheet_Opts, alloc: runtime.Allocator
 
 // Parses optional spreadsheet request fields shared across `query`, `check`, and `convert`.
 // Returns `(matched, ok)`: when `matched && !ok`, an error response was already sent.
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_try_parse_sheet_field :: proc(
 	ss: ^Serve_Sheet_Opts,
 	doc: ^tape.Document,
@@ -715,7 +715,7 @@ serve_try_parse_sheet_field :: proc(
 	return true, true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_apply_sheet_opts :: proc(
 	ss: ^Serve_Sheet_Opts,
 	sp: engine.Spec,
@@ -757,7 +757,7 @@ serve_apply_sheet_opts :: proc(
 
 // Resolves an optional `"from"` format string plus filename inference for `serve` ops.
 // When `allow_framed` is false, rejects non-single framing unless tabular or columnar-buffered.
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_resolve_from_spec :: proc(
 	has_from: bool,
 	from_str: string,
@@ -797,7 +797,7 @@ serve_resolve_from_spec :: proc(
 }
 
 // Resolves a `"to"` format/renderer string for `serve` ops, refusing binary outputs over NDJSON.
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_resolve_to_spec :: proc(
 	to_str: string,
 	w: ^Serve_Writer,
@@ -828,7 +828,7 @@ serve_resolve_to_spec :: proc(
 }
 
 // Builds a tape document for a `serve` request and reports memory/parse errors directly to `w`.
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_build_doc :: proc(
 	raw: []u8,
 	sp: engine.Spec,
@@ -853,7 +853,7 @@ serve_build_doc :: proc(
 	return doc, true
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 serve_format_opts_key :: proc(ro: tape.Options, buf: []u8, alloc: runtime.Allocator) -> (key: string, owned: bool) {
 	sb := strings.builder_from_bytes(buf)
 	switch o in ro.format {
@@ -888,17 +888,17 @@ Serve_Doc_Handle :: struct {
 	raw_data: []u8,
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_doc_handle_doc :: proc "contextless" (h: ^Serve_Doc_Handle) -> ^tape.Document {
 	return &h.entry.doc if h.entry != nil else &h.doc
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_doc_handle_raw :: proc "contextless" (h: ^Serve_Doc_Handle) -> []u8 {
 	return serve_doc_entry_raw_bytes(h.entry) if h.entry != nil else h.raw_data
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_doc_handle_release :: proc(h: ^Serve_Doc_Handle, balloc: runtime.Allocator) {
 	if h == nil { return }
 	if h.entry != nil {
@@ -913,7 +913,7 @@ serve_doc_handle_release :: proc(h: ^Serve_Doc_Handle, balloc: runtime.Allocator
 
 // Resolves input bytes (from contained file or inline data) and returns a parsed `tape.Document`,
 // hitting `srv.doc_cache` when format/options/budget match and caching safe parsed documents on miss.
-@(private)
+@(private, optimization_mode = "favor_size")
 serve_acquire_doc :: proc(
 	srv: ^Serve_State,
 	req_doc: ^tape.Document,

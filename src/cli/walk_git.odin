@@ -8,7 +8,7 @@ import "core:strings"
 // Locates the git work tree containing `root` (a directory holding `.git` at or above `root`)
 // and loads global excludes, repository `info/exclude`, and `.gitignore` files from the work
 // tree root down to `root`'s parent. Returns true if `root` itself or an ancestor is ignored.
-@(private)
+@(private, optimization_mode = "favor_size")
 open_work_tree :: proc(w: ^Walker, root: string) -> (skipped: bool) {
 	abs, aerr := os.get_absolute_path(root, w.alloc)
 	if aerr != nil {
@@ -123,7 +123,7 @@ open_work_tree :: proc(w: ^Walker, root: string) -> (skipped: bool) {
 	return skipped || (w.above != "" && ignored(w, w.above, true))
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 read_git_core_value :: proc(config_path, want_key: string, alloc: runtime.Allocator) -> (val: string, found: bool) {
 	text, err := os.read_entire_file(config_path, alloc)
 	if err != nil {
@@ -171,7 +171,7 @@ read_git_core_value :: proc(config_path, want_key: string, alloc: runtime.Alloca
 	return strings.clone(last, alloc), true
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 read_git_core_ignorecase :: proc(config_path: string, alloc: runtime.Allocator) -> (val: bool, found: bool) {
 	tv, ok := read_git_core_value(config_path, "ignorecase", alloc)
 	if !ok {
@@ -187,7 +187,7 @@ read_git_core_ignorecase :: proc(config_path: string, alloc: runtime.Allocator) 
 	return false, false
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 read_git_excludesfile :: proc(config_path, home: string, alloc: runtime.Allocator) -> (string, bool) {
 	raw, ok := read_git_core_value(config_path, "excludesfile", alloc)
 	if !ok {
@@ -203,7 +203,7 @@ read_git_excludesfile :: proc(config_path, home: string, alloc: runtime.Allocato
 
 // User's global git excludes file: `core.excludesFile` from `$GIT_CONFIG_GLOBAL` or `~/.gitconfig`,
 // else `$XDG_CONFIG_HOME/git/ignore`, else `~/.config/git/ignore`.
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 global_excludes :: proc(alloc: runtime.Allocator) -> string {
 	home, has_home := os.lookup_env("HOME", alloc)
 	if !has_home {
@@ -241,7 +241,7 @@ global_excludes :: proc(alloc: runtime.Allocator) -> string {
 	return ""
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 trim_unescaped_trailing_spaces :: proc "contextless" (line: string) -> string {
 	end := len(line)
 	for end > 0 && line[end - 1] == ' ' {
@@ -258,7 +258,7 @@ trim_unescaped_trailing_spaces :: proc "contextless" (line: string) -> string {
 }
 
 // Loads ignore rules from `path` scoped to `base` (relative to git work tree root).
-@(private)
+@(private, optimization_mode = "favor_size")
 read_ignores :: proc(w: ^Walker, path, base: string) {
 	text, err := os.read_entire_file(path, w.alloc)
 	if err != nil {
@@ -283,7 +283,7 @@ read_ignores :: proc(w: ^Walker, path, base: string) {
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 under_work_tree :: proc(w: ^Walker, rel: string) -> (string, bool) {
 	if w.above == "" {
 		return rel, false
@@ -294,7 +294,7 @@ under_work_tree :: proc(w: ^Walker, rel: string) -> (string, bool) {
 	return strings.concatenate({w.above, "/", rel}, w.alloc), true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 ignored :: proc(w: ^Walker, path: string, dir: bool) -> bool {
 	if len(w.ignores) == 0 {
 		return false

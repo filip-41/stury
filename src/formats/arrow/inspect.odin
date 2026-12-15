@@ -35,6 +35,7 @@ Inspect_Info :: struct {
 }
 
 // Frees all allocations owned by `info` and zeroes the struct.
+@(optimization_mode = "favor_size")
 inspect_destroy :: proc(info: ^Inspect_Info) {
 	if info == nil {
 		return
@@ -71,7 +72,7 @@ bump_inspect_steps :: #force_inline proc "contextless" (ctx: ^Inspect_Ctx, n: u6
 
 // Inspects an Arrow IPC File or Stream buffer by reading only schema and RecordBatch headers.
 // Note: Arrow IPC inputs containing DictionaryBatches are rejected with `.Unsupported_Type` (matching `build`/`validate`).
-@(require_results)
+@(require_results, optimization_mode = "favor_size")
 inspect :: proc(
 	src: []u8,
 	opts := Options{},
@@ -179,7 +180,7 @@ sb_charge_growth :: #force_inline proc "contextless" (ctx: ^Inspect_Ctx, add: u6
 	return nil
 }
 
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 sb_put_str :: proc(ctx: ^Inspect_Ctx, s: string) -> tape.Error {
 	if len(s) == 0 { return nil }
 	sb_charge_growth(ctx, u64(len(s))) or_return
@@ -187,21 +188,21 @@ sb_put_str :: proc(ctx: ^Inspect_Ctx, s: string) -> tape.Error {
 	return nil
 }
 
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 sb_put_byte :: proc(ctx: ^Inspect_Ctx, b: u8) -> tape.Error {
 	sb_charge_growth(ctx, 1) or_return
 	append(&ctx.sb.buf, b) or_return
 	return nil
 }
 
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 sb_put_i64 :: proc(ctx: ^Inspect_Ctx, v: i64) -> tape.Error {
 	tmp: [24]u8
 	k := spell.put_i64(raw_data(tmp[:]), v)
 	return sb_put_str(ctx, string(tmp[:k]))
 }
 
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 time_unit_short :: proc "contextless" (u: Time_Unit) -> string {
 	switch u {
 	case .Second:      return "s"
@@ -213,7 +214,7 @@ time_unit_short :: proc "contextless" (u: Time_Unit) -> string {
 }
 
 // Formats an Arrow `Field` type signature into `ctx.sb` (hard-capped at depth 64).
-@(private = "file", require_results)
+@(private = "file", require_results, optimization_mode = "favor_size")
 format_arrow_type :: proc(ctx: ^Inspect_Ctx, f: ^Field, depth := 0) -> tape.Error {
 	bump_inspect_steps(ctx) or_return
 	if depth > 64 {

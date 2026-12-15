@@ -22,6 +22,7 @@ Error :: struct {
 	allocator:   runtime.Allocator,
 }
 
+@(optimization_mode = "favor_size")
 error_destroy :: proc(e: ^Error) {
 	if e == nil { return }
 	if e.owned {
@@ -37,7 +38,7 @@ error_destroy :: proc(e: ^Error) {
 
 // An error that owns copies of `keyword`, `message`, `file` and the names of `path`, since callers pass scratch strings. When
 // the copies fail it is a static out-of-memory error.
-@(private)
+@(private, optimization_mode = "favor_size")
 make_error :: proc(kind: Error_Kind, keyword, message: string, at: u64 = 0, path: []tape.Step = nil, allocator := context.allocator, file := "") -> Error {
 	if kind == .None { return {} }
 	if allocator.procedure == nil { return {kind = kind, at = at, keyword = keyword, message = message, file = file} }
@@ -59,7 +60,7 @@ make_error :: proc(kind: Error_Kind, keyword, message: string, at: u64 = 0, path
 }
 
 // The error of a failed read of schema text, keeping the reader's own error and its place.
-@(private)
+@(private, optimization_mode = "favor_size")
 read_error :: proc(keyword, message: string, terr: tape.Error, allocator: runtime.Allocator, file := "") -> Error {
 	kind := Error_Kind.Parse
 	at: u64
@@ -75,7 +76,7 @@ read_error :: proc(keyword, message: string, terr: tape.Error, allocator: runtim
 	return err
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 steps_clone :: proc(steps: []tape.Step, allocator: runtime.Allocator) -> []tape.Step {
 	if len(steps) == 0 { return nil }
 	out, err := make([]tape.Step, len(steps), allocator)
@@ -97,7 +98,7 @@ steps_clone :: proc(steps: []tape.Step, allocator: runtime.Allocator) -> []tape.
 }
 
 // The error of a description the plan refuses.
-@(private)
+@(private, optimization_mode = "favor_size")
 compile_failure :: proc(cerr: check.Compile_Error) -> Error {
 	return {kind = .Compile, keyword = cerr.keyword, message = reflect.enum_string(cerr.kind), compile_err = cerr}
 }

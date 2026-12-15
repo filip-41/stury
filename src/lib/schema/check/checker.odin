@@ -150,7 +150,8 @@ Checker :: struct {
 	nest_depth:        int,
 	sub_level:         int,
 	at_bias:           u64,
-	subwalk_fn:        proc(src: []u8, opts: tape.Options, sub: ^Checker, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool),
+	subwalk_fn:        proc(src: []u8, opts: tape.Options, sub: ^Checker, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context, target: rawptr) -> (u64, tape.Error, bool),
+	subwalk_target:    rawptr,
 	ctx:               ^runtime.Context,
 	verdicts:          ^Verdict_Memo,
 	xml_state:         ^Xml_State,
@@ -237,7 +238,7 @@ checker_start :: #force_inline proc(h: ^Checker, plan: ^Plan, src: []u8, format:
 	h.trackers.allocator = scratch
 	h.tracked, h.tracker0_used, h.arr_uniq_n = 0, false, 0
 	h.parent, h.parent_owner, h.parent_inst_owner, h.parent_extra = nil, nil, nil, nil
-	h.nest_depth, h.sub_level, h.at_bias, h.subwalk_fn, h.ctx, h.verdicts, h.repeat_probe = 0, 0, 0, nil, ctx, nil, nil
+	h.nest_depth, h.sub_level, h.at_bias, h.subwalk_fn, h.subwalk_target, h.ctx, h.verdicts, h.repeat_probe = 0, 0, 0, nil, nil, ctx, nil, nil
 	return {b = u64(uintptr(plan.root))}
 }
 

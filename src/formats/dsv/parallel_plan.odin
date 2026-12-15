@@ -536,3 +536,37 @@ tally :: #force_inline proc "contextless" (r: ^Reading, src: []u8, base: int, lf
 	r.post.nodes += int(intrinsics.count_ones(ds &~ before) + 2 * intrinsics.count_ones(records &~ before))
 	r.post.comments += int(intrinsics.count_ones(starts &~ before))
 }
+
+// Finds the first clean unquoted CSV record seam strictly past `pos` (given `in_quote` at `pos` right after an LF),
+// handling comments, `.Bare_Quote`, `CRLF`, and custom delimiters. Returns `len(src)` if EOF is reached first.
+@(private, enable_target_feature = PASS_FLOOR_FEATURES)
+find_csv_seam_from :: #force_no_inline proc "contextless" (src: []u8, pos: int, in_quote: bool, p: Pass_Options) -> int #no_bounds_check {
+	r := reading_from(pos, .Quoted if in_quote else .Line)
+	n := len(src)
+	bare := .Bare_Quote in p.tolerate
+	for base := pos; base < n; base += 64 {
+		b := kernel.load_block(src, base)
+		if p.comment != 0 || bare {
+			m := kernel.pack_n([4]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, p.delim), kernel.eq(b, '\n'), kernel.eq(b, p.comment)})
+			marks := m[3] if p.comment != 0 else 0
+			read_block(&r, src, base, m[0], m[1], m[2], marks, bare, PASS_FLOOR)
+		} else {
+			m := kernel.pack_n([2]kernel.Block{kernel.eq(b, '"'), kernel.eq(b, '\n')})
+			q, nl := m[0], m[1]
+			if intrinsics.expect(q == 0, true) {
+				if r.in_quote == 0 {
+					read_plain_block(&r, src, base, 0, nl, false)
+				} else {
+					r.line = nl >> 63
+				}
+			} else {
+				px := kernel.prefix_xor(PASS_FLOOR, q)
+				read_quoted_block(&r, src, base, px, 0, nl, false)
+			}
+		}
+		if r.seam >= 0 {
+			return r.seam
+		}
+	}
+	return n
+}

@@ -4,7 +4,7 @@ package gen
 import "core:strings"
 import "stury:lib/schema/rules"
 
-@(private)
+@(private, optimization_mode = "favor_size")
 step_type :: proc(s: ^Source, fi: int) {
 	f := &s.frames[fi]
 	if f.stage == 0 {
@@ -38,7 +38,7 @@ step_type :: proc(s: ^Source, fi: int) {
 	pop(&s.frames)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 step_node :: proc(s: ^Source, fi: int) {
 	f := s.frames[fi]
 	n := &s.d.nodes[f.i]
@@ -84,7 +84,7 @@ step_node :: proc(s: ^Source, fi: int) {
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 step_judged :: proc(s: ^Source, fi: int) {
 	if s.frames[fi].stage == 0 {
 		f := &s.frames[fi]
@@ -189,7 +189,7 @@ step_judged :: proc(s: ^Source, fi: int) {
 	s.res = out
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 step_kind :: proc(s: ^Source, fi: int) {
 	if s.frames[fi].stage == 1 {
 		f := pop(&s.frames)
@@ -238,7 +238,7 @@ step_kind :: proc(s: ^Source, fi: int) {
 	pop(&s.frames)
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 register_decl_rules :: proc(s: ^Source, k: int) {
 	d := &s.decls[k]
 	if items := tag_items(s, d.pending); items != "" {
@@ -249,7 +249,7 @@ register_decl_rules :: proc(s: ^Source, k: int) {
 	d.pending, d.has_pending = {}, false
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 distinct_spelled :: proc(s: ^Source, part: Odin_Part, spelled: Spelled, hint: string) -> Spelled {
 	k := odin_declare(s, part, hint)
 	if k < 0 { return {decl = -1} }

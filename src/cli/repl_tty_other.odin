@@ -8,7 +8,7 @@ package cli
 import "core:io"
 import "core:os"
 
-@(private)
+@(private, optimization_mode = "favor_size")
 repl_read_line_tty :: proc(
 	_: ^os.File,
 	_: io.Writer,

@@ -41,7 +41,7 @@ Follow_Tracked :: struct {
 	eof_closed:   bool,
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 follow_emit_notice :: proc(osink: ^Out_Stream, stderr_w: io.Writer, format: string, args: ..any) {
 	if osink != nil && osink.cursor > 0 {
 		_ = out_stream_flush(osink)
@@ -54,7 +54,7 @@ follow_emit_notice :: proc(osink: ^Out_Stream, stderr_w: io.Writer, format: stri
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 follow_note_active_source :: proc(
 	last_active: ^string,
 	cur_path: string,
@@ -75,7 +75,7 @@ follow_note_active_source :: proc(
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 follow_tracked_open :: proc(
 	o: ^Options,
 	sh: ^Shared_Query_State,
@@ -157,7 +157,7 @@ follow_tracked_open :: proc(
 	return ft, false, false, true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 follow_tracked_reset_stream :: proc(ft: ^Follow_Tracked, alloc: runtime.Allocator) {
 	if ft.recs != nil {
 		tape.destroy_records(ft.recs)
@@ -175,7 +175,7 @@ follow_tracked_reset_stream :: proc(ft: ^Follow_Tracked, alloc: runtime.Allocato
 	ft.gen_idx += 1
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 follow_tracked_destroy :: proc(ft: ^Follow_Tracked, alloc: runtime.Allocator) {
 	if ft == nil {
 		return
@@ -198,7 +198,7 @@ follow_tracked_destroy :: proc(ft: ^Follow_Tracked, alloc: runtime.Allocator) {
 	free(ft, alloc)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 follow_eval_record_doc :: proc(
 	o: ^Options,
 	sh: ^Shared_Query_State,
@@ -225,7 +225,7 @@ follow_eval_record_doc :: proc(
 	return follow_eval_outcome(o, sh, worker, osink, ee, disp, raw, sp, stderr_w, alloc)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 follow_report_bad :: proc(
 	o: ^Options,
 	qw: ^Quarantine_Writer,
@@ -253,7 +253,7 @@ follow_report_bad :: proc(
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 follow_tracked_process_raw :: proc(
 	ft: ^Follow_Tracked,
 	o: ^Options,
@@ -310,7 +310,7 @@ follow_tracked_process_raw :: proc(
 	return did_emit, false, EXIT_OK
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 follow_tracked_process_records :: proc(
 	ft: ^Follow_Tracked,
 	o: ^Options,
@@ -502,7 +502,7 @@ follow_tracked_process_records :: proc(
 	return did_emit, false, EXIT_OK
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 follow_finish_query :: proc(
 	o: ^Options,
 	sh: ^Shared_Query_State,
@@ -534,7 +534,7 @@ follow_finish_query :: proc(
 }
 
 // Entry point for `stury --follow`: installs stop signals, opens the followed path, and streams records live.
-@(private)
+@(private, optimization_mode = "favor_size")
 run_follow_query :: proc(
 	o: ^Options,
 	cfg: ^Render_Config,

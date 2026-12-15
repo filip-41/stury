@@ -15,7 +15,7 @@ check_stream :: proc(
 	sink: ^Sink,
 	allocator: runtime.Allocator,
 	$H: typeid,
-	$walk: proc "contextless" (src: []u8, opts: tape.Options, h: ^H, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool),
+	walk: proc "contextless" (src: []u8, opts: tape.Options, h: ^H, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool),
 	build_last: proc(src: []u8, opts: tape.Options, allocator: runtime.Allocator) -> (tape.Document, tape.Error) = nil,
 ) -> Result {
 	if plan == nil || len(plan.records) == 0 {
@@ -66,7 +66,7 @@ check_stream :: proc(
 		start_regs := regs
 		verdict_memo_start(chk, &verdicts, t_opts.budget)
 		switch mode {
-		case .Factored:   install_subwalk(chk, format, t_opts.pieces == nil, H, walk)
+		case .Factored:   install_subwalk(chk, format, t_opts.pieces == nil, H, rawptr(walk))
 		case .Runs:       chk.no_factor = true
 		case .First_Dups: chk.no_factor, chk.judge_dups = true, true
 		}
@@ -158,7 +158,7 @@ check_stream :: proc(
 
 // Walks `src` again for a repeated key in the containers a stopped check left open, setting `need_reread` when one
 // repeats or when the walk did not meet them all.
-@(private = "file")
+@(private = "file", cold, optimization_mode = "favor_size")
 probe_repeats :: #force_no_inline proc(
 	hh: ^$H,
 	src: []u8,
@@ -166,7 +166,7 @@ probe_repeats :: #force_no_inline proc(
 	start: hook.Regs,
 	scratch: runtime.Allocator,
 	ctx: ^runtime.Context,
-	$walk: proc "contextless" (src: []u8, opts: tape.Options, h: ^H, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool),
+	walk: proc "contextless" (src: []u8, opts: tape.Options, h: ^H, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool),
 ) -> tape.Error {
 	h := checker_ptr(hh)
 	saved_nodes, saved_budget := h.nodes_seen, h.budget.nodes
@@ -186,44 +186,53 @@ probe_repeats :: #force_no_inline proc(
 	return err
 }
 
+@(private = "file", optimization_mode = "favor_size")
+checker_subwalk_trampoline :: proc(sub_src: []u8, w_opts: tape.Options, sub: ^Checker, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context, target: rawptr) -> (u64, tape.Error, bool) {
+	fn := (proc "contextless" (src: []u8, opts: tape.Options, h: ^Checker, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool))(target)
+	return fn(sub_src, w_opts, sub, regs, a, ctx)
+}
+
+@(private = "file", optimization_mode = "favor_size")
+refusing_subwalk_trampoline :: proc(sub_src: []u8, w_opts: tape.Options, sub: ^Checker, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context, target: rawptr) -> (u64, tape.Error, bool) {
+	fn := (proc "contextless" (src: []u8, opts: tape.Options, h: ^Refusing_Checker, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool))(target)
+	rc: Refusing_Checker = ---
+	rc.checker = sub^
+	if !sub.frames_heap { rc.checker.frames = rc.checker.frames_buf[:] }
+	rc.checker.trackers.allocator, rc.checker.ctx = sub.scratch, ctx
+	open_buf: [hook.OPEN_KEYS_INLINE]hook.Open_Key = ---
+	rc.open_keys = {}
+	rc.spent, rc.held, rc.nest, rc.nest_open = false, {}, .None, 0
+	hook.open_keys_init(&rc.open_keys, open_buf[:], sub_src, rc.checker.format, sub.scratch, ctx, w_opts.seed)
+	defer hook.open_keys_destroy(&rc.open_keys)
+	n, werr, tol := fn(sub_src, w_opts, &rc, regs, a, ctx)
+	settle_refusing_keys(&rc, &rc.checker)
+	sub^ = rc.checker
+	sub.ctx = ctx
+	if !rc.checker.frames_heap { sub.frames = sub.frames_buf[:] }
+	return n, werr, tol
+}
+
 @(private = "file")
 install_subwalk :: #force_inline proc(
 	chk: ^Checker,
 	format: ^tape.Format,
 	allow_rewalk: bool,
 	$H: typeid,
-	$walk: proc "contextless" (src: []u8, opts: tape.Options, h: ^H, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool),
+	walk: rawptr,
 ) {
 	if format == nil || !allow_rewalk || .Walks_Alone not_in format.caps {
 		return
 	}
+	chk.subwalk_target = walk
 	when H == Checker {
-		chk.subwalk_fn = proc(sub_src: []u8, w_opts: tape.Options, sub: ^Checker, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-			return walk(sub_src, w_opts, sub, regs, a, ctx)
-		}
+		chk.subwalk_fn = checker_subwalk_trampoline
 	} else {
-		chk.subwalk_fn = proc(sub_src: []u8, w_opts: tape.Options, sub: ^Checker, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
-			rc: Refusing_Checker = ---
-			rc.checker = sub^
-			if !sub.frames_heap { rc.checker.frames = rc.checker.frames_buf[:] }
-			rc.checker.trackers.allocator, rc.checker.ctx = sub.scratch, ctx
-			open_buf: [hook.OPEN_KEYS_INLINE]hook.Open_Key = ---
-			rc.open_keys = {}
-			rc.spent, rc.held, rc.nest, rc.nest_open = false, {}, .None, 0
-			hook.open_keys_init(&rc.open_keys, open_buf[:], sub_src, rc.checker.format, sub.scratch, ctx, w_opts.seed)
-			defer hook.open_keys_destroy(&rc.open_keys)
-			n, werr, tol := walk(sub_src, w_opts, &rc, regs, a, ctx)
-			settle_refusing_keys(&rc, &rc.checker)
-			sub^ = rc.checker
-			sub.ctx = ctx
-			if !rc.checker.frames_heap { sub.frames = sub.frames_buf[:] }
-			return n, werr, tol
-		}
+		chk.subwalk_fn = refusing_subwalk_trampoline
 	}
 }
 
 // Unified local replay of a failed factored container from either an in-memory `doc` (`doc != nil`) or a JSON stream slice.
-@(private)
+@(private, cold, optimization_mode = "favor_size")
 replay_factored :: #force_no_inline proc(h: ^Checker, owner, inst_owner, orig_owner: ^Record, doc: ^tape.Document, node: tape.Node_Index, open_at, close_end: u64) -> bool {
 	is_doc := doc != nil
 	if h.sub_level >= MAX_SUB_LEVEL {
@@ -268,7 +277,7 @@ replay_factored :: #force_no_inline proc(h: ^Checker, owner, inst_owner, orig_ow
 			t_opts.budget.steps = h.budget.steps - h.steps_used
 		}
 		sub_regs := hook.Regs{b = u64(uintptr(&h.plan.solo[2 * int(owner.meta) + 1]))}
-		_, werr, _ := h.subwalk_fn(sub_src, t_opts, &sub, &sub_regs, h.scratch, &ctx)
+		_, werr, _ := h.subwalk_fn(sub_src, t_opts, &sub, &sub_regs, h.scratch, &ctx, h.subwalk_target)
 		if werr != nil {
 			if h.fatal == .None {
 				_, is_ex := werr.(tape.Exceeded)
@@ -316,7 +325,7 @@ is_mem_refused :: proc "contextless" (limit: u64, rb: ^hook.Read_Budget) -> bool
 	return limit > 0 && (rb.main.refused || (rb.main.peer != nil && rb.main.peer.refused))
 }
 
-@(private = "file")
+@(private = "file", cold, optimization_mode = "favor_size")
 fail_refuse_dup :: proc(chk: ^Checker, plan: ^Plan, sink: ^Sink, from: int, mem_refused: bool, allocator: runtime.Allocator) -> Result {
 	// The walk may have ended inside a value or a choice, and the repeat is named at the root.
 	saved_sp, saved_sink, saved_buffering := chk.sp, chk.sink, chk.buffering_choice

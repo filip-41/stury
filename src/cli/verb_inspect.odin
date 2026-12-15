@@ -8,7 +8,7 @@ import "stury:lib/core/tape"
 
 // Metadata and schema inspection (`stury inspect [FLAGS] [FILES...]`).
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 emit_inspect_json :: proc(
 	o: ^Options,
 	json_bytes: []u8,
@@ -78,7 +78,7 @@ emit_inspect_json :: proc(
 	return EXIT_OK, false
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 run_inspect :: proc(
 	o: ^Options,
 	stdin_override: Maybe([]u8),

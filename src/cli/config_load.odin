@@ -12,7 +12,7 @@ import "stury:lib/core/tape"
 import "stury:lib/schema/model"
 import "stury:lib/schema/schema"
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 map_fmt_report :: proc "contextless" (r: Config_Fmt_Report) -> Report_Kind {
 	switch r {
 	case .Lines:  return .Lines
@@ -27,7 +27,7 @@ map_fmt_report :: proc "contextless" (r: Config_Fmt_Report) -> Report_Kind {
 
 // Loads and validates a project config file into `cfg`.
 // Returns `ok = false` on read, syntax, schema, or semantic errors (already printed to `stderr_w`).
-@(private)
+@(private, optimization_mode = "favor_size")
 project_config_load :: proc(
 	cfg: ^Project_Config,
 	o: ^Options,
@@ -45,7 +45,7 @@ project_config_load :: proc(
 	return project_config_load_path(cfg, found_path, explicit, stderr_w, alloc)
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 project_config_load_path :: proc(
 	cfg: ^Project_Config,
 	config_path: string,
@@ -94,6 +94,7 @@ project_config_load_path :: proc(
 }
 
 // Parses and validates a `stury.toml` configuration directly from in-memory bytes without probing disk.
+@(optimization_mode = "favor_size")
 check_config_bytes :: proc(raw: []u8, config_path: string, stderr_w: io.Writer, alloc := context.allocator) -> bool {
 	cfg: Project_Config
 	ok := project_config_load_bytes_into(&cfg, raw, config_path, true, stderr_w, alloc, skip_fs = true)
@@ -101,7 +102,7 @@ check_config_bytes :: proc(raw: []u8, config_path: string, stderr_w: io.Writer, 
 	return ok
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 project_config_load_bytes_into :: proc(
 	cfg: ^Project_Config,
 	raw: []u8,
@@ -221,7 +222,7 @@ project_config_load_bytes_into :: proc(
 	return true
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 load_config_defaults :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), cf: ^Config_File, cd: ^Compiled_Defaults) -> bool {
 	if !model.was_set(m, Config_File, cf.set, "defaults") { return true }
 	d := &cf.defaults
@@ -278,7 +279,7 @@ load_config_defaults :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File),
 	return true
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 load_config_files :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), cf: ^Config_File, out: ^Compiled_Files) -> bool {
 	out.respect_gitignore = true
 	if !model.was_set(m, Config_File, cf.set, "files") { return true }
@@ -299,7 +300,7 @@ load_config_files :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), cf
 	return true
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 load_config_check :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), cf: ^Config_File, cc: ^Compiled_Check) -> bool {
 	if !model.was_set(m, Config_File, cf.set, "check") { return true }
 	ck := &cf.check
@@ -342,7 +343,7 @@ load_config_check :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), cf
 	return true
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 load_config_fmt :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), cf: ^Config_File, cfm: ^Compiled_Fmt) -> bool {
 	if !model.was_set(m, Config_File, cf.set, "fmt") { return true }
 	fm := &cf.fmt
@@ -369,7 +370,7 @@ load_config_fmt :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), cf: 
 	return true
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 load_config_rules :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), raw_rules: []Config_Rule, out: ^[]Compiled_Rule) -> bool {
 	if len(raw_rules) == 0 { return true }
 	rules_out, rerr := make([]Compiled_Rule, len(raw_rules), lc.aa)
@@ -556,7 +557,7 @@ load_config_rules :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), ra
 	return true
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 load_config_filters :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), raw_filters: []Config_Filter, out: ^[]Compiled_Filter) -> bool {
 	if len(raw_filters) == 0 { return true }
 	filters_out, ferr := make([]Compiled_Filter, len(raw_filters), lc.aa)

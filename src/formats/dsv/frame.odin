@@ -298,6 +298,11 @@ line_end_floor :: #force_no_inline proc "contextless" (src: []u8, start: int, $S
 // The `scan_record` result for a record's line end alone: its LF and the CR before it. Reads in blocks where it can.
 @(private)
 frame_line :: #force_inline proc "contextless" (src: []u8, start: int, $S: Spec, delim: u8) -> (line_end, line_end_lo: int) {
+	return frame_line_with(src, start, S, delim, true)
+}
+
+@(private = "file")
+frame_line_with :: #force_inline proc "contextless" (src: []u8, start: int, $S: Spec, delim: u8, $CLIP: bool) -> (line_end, line_end_lo: int) {
 	at := -1
 	when ODIN_ARCH == .amd64 {
 		if kernel.tier() == .V3 {
@@ -309,11 +314,22 @@ frame_line :: #force_inline proc "contextless" (src: []u8, start: int, $S: Spec,
 		at = line_end_floor(src, start, S, delim)
 	}
 	if at < 0 || at >= len(src) {
-		s := scan_record_clipped(src, start, 0, S, delim)
+		s := scan_record_with(src, start, 0, S, delim, CLIP)
 		return s.line_end, s.line_end_lo
 	}
 	if at > start && src[at - 1] == '\r' {
 		return at, at - 1
 	}
 	return at, at
+}
+
+// Returns the byte offset of the LF that ends the CSV record starting at `start` (or `len(src)` when unclosed or at EOF).
+// Scans unclipped so multi-line quoted records crossing a prefix slice boundary report `len(src)` instead of an internal LF.
+@(require_results)
+csv_record_end :: proc "contextless" (src: []u8, start: int, delim := u8(',')) -> int {
+	if start < 0 || start >= len(src) {
+		return len(src)
+	}
+	line_end, _ := frame_line_with(src, start, .Csv, delim, false)
+	return line_end
 }

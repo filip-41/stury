@@ -17,7 +17,7 @@ Follow_Sig_State :: struct {
 	has_pipe:  bool,
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 follow_sig_handler :: proc "c" (sig: posix.Signal) {
 	sync.atomic_store(&follow_stop_flag, i32(sig))
 }
@@ -31,7 +31,7 @@ to_u64 :: #force_inline proc "contextless" (v: $T) -> u64 {
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 posix_install_stop_signals :: proc(handler: proc "c" (posix.Signal), ignore_sigpipe := false) -> (st: Follow_Sig_State) {
 	// Omit SA_RESTART so blocking poll/accept/open/read wakes immediately with EINTR on SIGINT/SIGTERM.
 	act := posix.sigaction_t{sa_handler = handler}
@@ -50,7 +50,7 @@ posix_install_stop_signals :: proc(handler: proc "c" (posix.Signal), ignore_sigp
 	return st
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 posix_restore_stop_signals :: proc(st: ^Follow_Sig_State) {
 	if st == nil { return }
 	if st.has_int {
@@ -67,17 +67,17 @@ posix_restore_stop_signals :: proc(st: ^Follow_Sig_State) {
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 follow_install_stop_signals :: proc() -> Follow_Sig_State {
 	return posix_install_stop_signals(follow_sig_handler)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 follow_restore_stop_signals :: proc(st: ^Follow_Sig_State) {
 	posix_restore_stop_signals(st)
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 follow_sleep_poll :: proc(ms: i32) {
 	_ = posix.poll(nil, 0, ms)
 }
@@ -109,7 +109,7 @@ when ODIN_OS != .Linux {
 	}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 follow_path_identity :: proc(path: string, alloc: runtime.Allocator) -> Follow_File_Id {
 	if path == "" || strings.index_byte(path, 0) >= 0 {
 		return {}
@@ -126,7 +126,7 @@ follow_path_identity :: proc(path: string, alloc: runtime.Allocator) -> Follow_F
 	return {}
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 follow_is_eintr :: proc(err: os.Error) -> bool {
 	if pe, ok := err.(os.Platform_Error); ok {
 		return posix.Errno(i32(pe)) == .EINTR

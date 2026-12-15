@@ -95,7 +95,8 @@ sync_buf_expect_quiet :: proc(sb: ^Follow_Sync_Buf, prev_len: int, wait_ms: i64 
 
 @(private = "file")
 sync_buf_string :: proc(sb: ^Follow_Sync_Buf) -> string {
-	return string(sb.data[:sb.n])
+	n := sync_buf_len(sb)
+	return string(sb.data[:n])
 }
 
 @(private = "file")
@@ -946,6 +947,9 @@ follow_directory_glob_discovery_rotation_and_removal :: proc(t: ^testing.T) {
 		testing.expect_value(t, out, "\"alpha\"\n\"beta\"\n")
 		testing.expect(t, strings.contains(err, "following new file\n"), err)
 
+		sync.mutex_guard(&stop_signal_test_lock)
+		cli.follow_reset_stop()
+		defer cli.follow_reset_stop()
 		missing_glob := join_path(t, dir, "no_such_dir/*.ndjson"); defer delete(missing_glob)
 		rm := invoke({"--follow", ".", missing_glob}); defer run_out_destroy(&rm)
 		testing.expect_value(t, rm.code, 2)

@@ -12,7 +12,7 @@ import "stury:stury"
 @(private = "file")
 SCHEMA_FORMAT_LIST :: "date-time, date, time, duration, email, idn-email, hostname, idn-hostname, ipv4, ipv6, uri, uri-reference, iri, iri-reference, uri-template, uuid, json-pointer, relative-json-pointer, regex"
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 parse_no_format_list :: proc(raw: string, out: ^schema.String_Formats, a: runtime.Allocator) -> string {
 	s := strings.trim_space(raw)
 	if s == "" {
@@ -36,7 +36,7 @@ parse_no_format_list :: proc(raw: string, out: ^schema.String_Formats, a: runtim
 	return ""
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 choice_idx :: proc(val: string, choices: []string) -> (int, bool) {
 	for c, i in choices {
 		if val == c { return i, true }
@@ -44,7 +44,7 @@ choice_idx :: proc(val: string, choices: []string) -> (int, bool) {
 	return -1, false
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 parse_char_arg :: proc(s: string) -> (u8, bool) {
 	switch s {
 	case `\t`: return '\t', true
@@ -55,12 +55,12 @@ parse_char_arg :: proc(s: string) -> (u8, bool) {
 	return 0, false
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 is_option :: proc "contextless" (a: string) -> bool {
 	return len(a) >= 2 && a[0] == '-' && (a[1] == '-' || ('a' <= a[1] && a[1] <= 'z') || ('A' <= a[1] && a[1] <= 'Z'))
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 opt_arity :: proc(flag: string, cmd := Command.Run, schema_verb := Schema_Verb.None) -> int {
 	if flag == "--patch" || flag == "--merge-patch" {
 		return 0 if (cmd == .Diff || (cmd == .Schema && schema_verb == .Diff)) else 1
@@ -85,7 +85,7 @@ opt_arity :: proc(flag: string, cmd := Command.Run, schema_verb := Schema_Verb.N
 	return 0
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 is_known_bool_long_flag :: proc(name: string) -> bool {
 	for cf in COMP_FLAGS {
 		if cf.val == .None && cf.long == name {
@@ -95,7 +95,7 @@ is_known_bool_long_flag :: proc(name: string) -> bool {
 	return false
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 split_long_eq :: proc(a: string, cmd := Command.Run, schema_verb := Schema_Verb.None) -> (flag, val: string, has_eq: bool) {
 	if strings.has_prefix(a, "--") {
 		if eq := strings.index_byte(a, '='); eq > 2 && opt_arity(a[:eq], cmd, schema_verb) == 1 {
@@ -105,7 +105,7 @@ split_long_eq :: proc(a: string, cmd := Command.Run, schema_verb := Schema_Verb.
 	return a, "", false
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 comp_scope_of :: proc "contextless" (cmd: Command, sv: Schema_Verb) -> Comp_Scope {
 	switch cmd {
 	case .Run:         return .Root
@@ -129,7 +129,7 @@ comp_scope_of :: proc "contextless" (cmd: Command, sv: Schema_Verb) -> Comp_Scop
 	return .Root
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 suggest_flag_from_list :: proc(name: string, cands: []string) -> string {
 	if len(name) == 0 || len(cands) == 0 { return "" }
 	// 1. Prefer `<name>-output` (e.g. `--raw` -> `--raw-output`, `--compact` -> `--compact-output`).
@@ -181,7 +181,7 @@ suggest_flag_from_list :: proc(name: string, cands: []string) -> string {
 	return ""
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 suggest_long_flag :: proc(name: string, cmd: Command, sv: Schema_Verb) -> string {
 	// Tombstone: `--permissive` was removed; `--null-missing-columns` (with
 	// `--sql`) replaces it, not a fuzzy near-match.
@@ -217,7 +217,7 @@ suggest_long_flag :: proc(name: string, cmd: Command, sv: Schema_Verb) -> string
 	return suggest_flag_from_list(name, all_buf[:all_n])
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 usage_help_hint :: proc "contextless" (cmd: Command, sv: Schema_Verb) -> string {
 	switch cmd {
 	case .Run:         return "Use 'stury --help' for usage."
@@ -242,7 +242,7 @@ usage_help_hint :: proc "contextless" (cmd: Command, sv: Schema_Verb) -> string 
 	return "Use 'stury --help' for usage."
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 suggest_format :: proc "contextless" (val: string, include_renderers: bool) -> string {
 	cands: [128]string = ---
 	n := collect_format_names(cands[:], include_renderers)
@@ -261,7 +261,7 @@ SCHEMA_VERB_NAMES := [?]string{"infer", "sample", "odin", "check", "diff"}
 @(private = "file", rodata)
 CONFIG_ACTION_NAMES := [?]string{"schema", "init"}
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 parse_help_args :: proc(o: ^Options, args: []string, help_idx: int) -> string {
 	a := o.allocator
 	topics: [2]string
@@ -338,7 +338,7 @@ parse_help_args :: proc(o: ^Options, args: []string, help_idx: int) -> string {
 	return ""
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 detect_subcommand :: proc(args: []string) -> (cmd: Command, idx: int, is_help: bool) {
 	seen_from_file := false
 	for i := 0; i < len(args); i += 1 {
@@ -385,6 +385,7 @@ detect_subcommand :: proc(args: []string) -> (cmd: Command, idx: int, is_help: b
 }
 
 // Parses and validates a CLI argument slice without executing any verb or probing the filesystem.
+@(optimization_mode = "favor_size")
 check_args :: proc(args: []string, allocator := context.allocator) -> bool {
 	o, perr := parse_args(args, allocator, skip_fs = true)
 	defer options_destroy(&o)
@@ -395,7 +396,7 @@ check_args :: proc(args: []string, allocator := context.allocator) -> bool {
 	return true
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 parse_args :: proc(args: []string, allocator := context.allocator, skip_fs := false) -> (o: Options, err: string) {
 	o = {
 		skip_fs       = skip_fs,
@@ -501,7 +502,7 @@ parse_args :: proc(args: []string, allocator := context.allocator, skip_fs := fa
 	return o, err
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 invalid_choice_err :: proc(prefix, val, expected: string, choices: []string, a: runtime.Allocator) -> string {
 	if cand := engine.did_you_mean(val, choices); cand != "" {
 		return fmt.aprintf("%s %q (one of %s); did you mean %q?", prefix, val, expected, cand, allocator = a)
@@ -509,7 +510,7 @@ invalid_choice_err :: proc(prefix, val, expected: string, choices: []string, a: 
 	return fmt.aprintf("%s %q (one of %s)", prefix, val, expected, allocator = a)
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_Mode) -> string {
 	a := o.allocator
 	if flag == "--help" {
@@ -1023,7 +1024,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	return ""
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 parse_short :: proc(o: ^Options, args: []string, idx: ^int) -> string {
 	a := args[idx^]
 	for k := 1; k < len(a); k += 1 {

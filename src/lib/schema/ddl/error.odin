@@ -29,6 +29,7 @@ Error :: struct {
 	allocator: runtime.Allocator,
 }
 
+@(optimization_mode = "favor_size")
 error_destroy :: proc(e: ^Error) {
 	if e == nil {
 		return
@@ -41,7 +42,7 @@ error_destroy :: proc(e: ^Error) {
 }
 
 // An error at `offset` of `src`, or with no place when `src` is nil.
-@(private)
+@(private, optimization_mode = "favor_size")
 make_error :: proc(kind: Error_Kind, message: string, allocator: runtime.Allocator, src: []u8 = nil, offset: u64 = 0, table := "", column := "") -> Error {
 	out := Error{kind = kind, message = message}
 	if src != nil {

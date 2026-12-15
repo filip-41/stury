@@ -11,7 +11,7 @@ import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:stury"
 
-@(private)
+@(private, optimization_mode = "favor_size")
 handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator, req_cancel: ^u32 = nil, req_timed_out: ^u32 = nil) {
 	r := tape.Reader{doc = doc}
 	ch, _, cerr := tape.children(r, tape.ROOT, alloc, .Group)

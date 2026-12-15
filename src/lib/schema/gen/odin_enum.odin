@@ -18,7 +18,7 @@ Operands :: struct {
 	unspelled: rules.Kinds,
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 operands_of :: proc(s: ^Source, n: ^rules.Node) -> (o: Operands, refused: string) {
 	o.texts.allocator, o.numbers.allocator = s.a, s.a
 	values := n.enum_of if n.has_enum else []rules.Value{n.const_of.?}
@@ -92,7 +92,7 @@ operands_of :: proc(s: ^Source, n: ^rules.Node) -> (o: Operands, refused: string
 	return
 }
 
-@(private)
+@(private, optimization_mode = "favor_size")
 enum_spelled :: proc(s: ^Source, i: rules.Node_Index, hint: string, o: ^Operands) -> (out: Spelled) {
 	add_arm :: proc(s: ^Source, b: ^strings.Builder, literals: ^map[string]string, name: string, part: Odin_Part, texts: []string, numbers: []i64, suffix: string, sep: bool) -> bool {
 		arm := enum_declared(s, part, "", texts, numbers, strings.concatenate({name, suffix}, s.a))
@@ -132,7 +132,7 @@ enum_spelled :: proc(s: ^Source, i: rules.Node_Index, hint: string, o: ^Operands
 	return {type = name, decl = k}
 }
 
-@(private = "file")
+@(private = "file", optimization_mode = "favor_size")
 enum_declared :: proc(s: ^Source, part: Odin_Part, description: string, texts: []string, numbers: []i64, hint: string) -> int {
 	k := odin_declare(s, part, hint)
 	if k < 0 { return -1 }
