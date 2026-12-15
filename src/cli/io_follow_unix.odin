@@ -82,29 +82,31 @@ follow_sleep_poll :: proc(ms: i32) {
 	_ = posix.poll(nil, 0, ms)
 }
 
-@(private)
-follow_fd_ready :: proc(f: ^os.File, ms: i32) -> (ready, interrupted: bool) {
-	pfd := [1]posix.pollfd{{fd = posix.FD(os.fd(f)), events = {.IN}}}
-	n := posix.poll(raw_data(pfd[:]), 1, ms)
-	if n > 0 {
-		return true, false
-	}
-	if n < 0 {
-		if posix.errno() == .EINTR {
-			return false, true
+when ODIN_OS != .Linux {
+	@(private)
+	follow_fd_ready :: proc(f: ^os.File, ms: i32) -> (ready, interrupted: bool) {
+		pfd := [1]posix.pollfd{{fd = posix.FD(os.fd(f)), events = {.IN}}}
+		n := posix.poll(raw_data(pfd[:]), 1, ms)
+		if n > 0 {
+			return true, false
 		}
-		return true, false
+		if n < 0 {
+			if posix.errno() == .EINTR {
+				return false, true
+			}
+			return true, false
+		}
+		return false, false
 	}
-	return false, false
-}
 
-@(private)
-follow_fd_identity :: proc(f: ^os.File) -> Follow_File_Id {
-	st: posix.stat_t
-	if posix.fstat(posix.FD(os.fd(f)), &st) == .OK {
-		return {dev = to_u64(st.st_dev), ino = to_u64(st.st_ino), valid = true}
+	@(private)
+	follow_fd_identity :: proc(f: ^os.File) -> Follow_File_Id {
+		st: posix.stat_t
+		if posix.fstat(posix.FD(os.fd(f)), &st) == .OK {
+			return {dev = to_u64(st.st_dev), ino = to_u64(st.st_ino), valid = true}
+		}
+		return {}
 	}
-	return {}
 }
 
 @(private)
@@ -132,35 +134,37 @@ follow_is_eintr :: proc(err: os.Error) -> bool {
 	return false
 }
 
-@(private)
-follow_is_named_fifo :: proc(path: string, f: ^os.File) -> bool {
-	if f == nil || path == "/dev/stdin" || strings.has_prefix(path, "/dev/fd/") {
-		return false
+when ODIN_OS != .Linux {
+	@(private)
+	follow_is_named_fifo :: proc(path: string, f: ^os.File) -> bool {
+		if f == nil || path == "/dev/stdin" || strings.has_prefix(path, "/dev/fd/") {
+			return false
+		}
+		if strings.has_prefix(path, "/proc/") && strings.contains(path, "/fd/") {
+			return false
+		}
+		st: posix.stat_t
+		if posix.fstat(posix.FD(os.fd(f)), &st) != .OK {
+			return false
+		}
+		return posix.S_ISFIFO(st.st_mode) && st.st_nlink > 0
 	}
-	if strings.has_prefix(path, "/proc/") && strings.contains(path, "/fd/") {
-		return false
-	}
-	st: posix.stat_t
-	if posix.fstat(posix.FD(os.fd(f)), &st) != .OK {
-		return false
-	}
-	return posix.S_ISFIFO(st.st_mode) && st.st_nlink > 0
-}
 
-@(private)
-stdin_is_null_device :: proc(f: ^os.File) -> bool {
-	if f == nil {
-		return false
+	@(private)
+	stdin_is_null_device :: proc(f: ^os.File) -> bool {
+		if f == nil {
+			return false
+		}
+		fst, nst: posix.stat_t
+		if posix.fstat(posix.FD(os.fd(f)), &fst) != .OK {
+			return false
+		}
+		if !posix.S_ISCHR(fst.st_mode) {
+			return false
+		}
+		if posix.stat("/dev/null", &nst) != .OK {
+			return false
+		}
+		return (fst.st_dev == nst.st_dev && fst.st_ino == nst.st_ino) || (posix.S_ISCHR(nst.st_mode) && fst.st_rdev == nst.st_rdev)
 	}
-	fst, nst: posix.stat_t
-	if posix.fstat(posix.FD(os.fd(f)), &fst) != .OK {
-		return false
-	}
-	if !posix.S_ISCHR(fst.st_mode) {
-		return false
-	}
-	if posix.stat("/dev/null", &nst) != .OK {
-		return false
-	}
-	return (fst.st_dev == nst.st_dev && fst.st_ino == nst.st_ino) || (posix.S_ISCHR(nst.st_mode) && fst.st_rdev == nst.st_rdev)
 }

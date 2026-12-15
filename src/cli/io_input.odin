@@ -710,7 +710,7 @@ read_input_view :: proc(
 	defer if close_f { os.close(f) }
 
 	if allow_mmap && path_comp == .None && decomp_mode == .Auto && close_f && is_regular && size_hint >= MMAP_MIN_BYTES {
-		if mapped, mh, mok := map_readonly_file(f, size_hint); mok {
+		if mapped, mh, mok := map_readonly_file(open_path, f, size_hint, alloc); mok {
 			view = {data = mapped, backing = .Mapped, map_handle = mh, alloc = alloc}
 			if want_digest {
 				view.pre_digest = sha256_bytes(view.data)

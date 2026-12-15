@@ -96,17 +96,60 @@ unix_page_size :: proc() -> int {
 }
 
 @(private)
-map_readonly_file :: proc(f: ^os.File, size: int) -> (data: []u8, handle: rawptr, ok: bool) {
+map_readonly_file :: proc(path: string, f: ^os.File, size: int, alloc: runtime.Allocator) -> (data: []u8, handle: rawptr, ok: bool) {
 	if size <= 0 {
 		return nil, nil, false
 	}
-	fd := posix.FD(os.fd(f))
-	p := posix.mmap(nil, c.size_t(size), {.READ}, {.PRIVATE}, fd, 0)
-	if p == nil || p == posix.MAP_FAILED {
-		return nil, nil, false
+	when ODIN_OS == .Linux {
+		_ = f
+		if path == "" || strings.index_byte(path, 0) >= 0 {
+			return nil, nil, false
+		}
+		stack_buf: [1024]u8 = ---
+		cpath: cstring
+		owned_cpath: cstring
+		if len(path) < len(stack_buf) {
+			copy(stack_buf[:], path)
+			stack_buf[len(path)] = 0
+			cpath = cstring(&stack_buf[0])
+		} else {
+			cerr: runtime.Allocator_Error
+			owned_cpath, cerr = strings.clone_to_cstring(path, alloc)
+			if cerr != nil {
+				return nil, nil, false
+			}
+			cpath = owned_cpath
+		}
+		defer if owned_cpath != nil { delete(owned_cpath, alloc) }
+
+		// Open and close via libc so TSan sees a balanced fd lifecycle around `mmap`.
+		pfd := posix.open(cpath, {.NOCTTY, .CLOEXEC})
+		if pfd < 0 {
+			return nil, nil, false
+		}
+		defer posix.close(pfd)
+
+		st: posix.stat_t = ---
+		if posix.fstat(pfd, &st) != .OK || !posix.S_ISREG(st.st_mode) || int(st.st_size) != size {
+			return nil, nil, false
+		}
+		p := posix.mmap(nil, c.size_t(size), {.READ}, {.PRIVATE}, pfd, 0)
+		if p == nil || p == posix.MAP_FAILED {
+			return nil, nil, false
+		}
+		_ = posix.posix_madvise(p, c.size_t(size), .SEQUENTIAL)
+		return ([^]u8)(p)[:size], nil, true
+	} else {
+		_ = path
+		_ = alloc
+		fd := posix.FD(os.fd(f))
+		p := posix.mmap(nil, c.size_t(size), {.READ}, {.PRIVATE}, fd, 0)
+		if p == nil || p == posix.MAP_FAILED {
+			return nil, nil, false
+		}
+		_ = posix.posix_madvise(p, c.size_t(size), .SEQUENTIAL)
+		return ([^]u8)(p)[:size], nil, true
 	}
-	_ = posix.posix_madvise(p, c.size_t(size), .SEQUENTIAL)
-	return ([^]u8)(p)[:size], nil, true
 }
 
 @(private)
@@ -157,53 +200,60 @@ restore_readonly_file_prefix :: proc(data: []u8, released: u64) {
 	}
 }
 
-@(private)
-fd_has_buffered_data :: proc(f: ^os.File) -> bool {
-	if f == nil {
-		return false
+when ODIN_OS != .Linux {
+	@(private)
+	fd_has_buffered_data :: proc(f: ^os.File) -> bool {
+		if f == nil {
+			return false
+		}
+		pfd := posix.pollfd{fd = posix.FD(os.fd(f)), events = {.IN}}
+		r := posix.poll(&pfd, 1, 0)
+		return r > 0 && (.IN in pfd.revents || .HUP in pfd.revents)
 	}
-	pfd := posix.pollfd{fd = posix.FD(os.fd(f)), events = {.IN}}
-	r := posix.poll(&pfd, 1, 0)
-	return r > 0 && (.IN in pfd.revents || .HUP in pfd.revents)
 }
 
 // Opens a path for reading, handling pipes/sockets reached via `/dev/stdin` or `/dev/fd/N`
 // where `core:os.open` fails with `Invalid_File` on macOS (`F_GETPATH`).
 @(private)
 open_input_path :: proc(path: string, alloc: runtime.Allocator) -> (f: ^os.File, err: os.Error) {
-	if !strings.has_prefix(path, "/dev/") {
+	when ODIN_OS == .Linux {
+		_ = alloc
 		return os.open(path)
-	}
-	cpath, cerr := strings.clone_to_cstring(path, alloc)
-	if cerr != nil {
-		return nil, cerr
-	}
-	defer delete(cpath, alloc)
-	st: posix.stat_t
-	if posix.stat(cpath, &st) != .OK || !(posix.S_ISFIFO(st.st_mode) || posix.S_ISSOCK(st.st_mode)) {
-		f, err = os.open(path)
-		if err != os.General_Error.Invalid_File {
-			return f, err
-		}
-	}
-	fd := posix.open(cpath, {.NOCTTY, .CLOEXEC})
-	if fd < 0 {
-		return nil, os.Platform_Error(i32(posix.errno()))
-	}
-	if f, err = os.open("/dev/null"); err != nil {
-		posix.close(fd)
-		return nil, err
-	}
-	target := posix.FD(os.fd(f))
-	if posix.dup2(fd, target) < 0 {
-		err = os.Platform_Error(i32(posix.errno()))
-		os.close(f)
-		f = nil
 	} else {
-		_ = posix.fcntl(target, .SETFD, i32(posix.FD_CLOEXEC))
+		if !strings.has_prefix(path, "/dev/") {
+			return os.open(path)
+		}
+		cpath, cerr := strings.clone_to_cstring(path, alloc)
+		if cerr != nil {
+			return nil, cerr
+		}
+		defer delete(cpath, alloc)
+		st: posix.stat_t
+		if posix.stat(cpath, &st) != .OK || !(posix.S_ISFIFO(st.st_mode) || posix.S_ISSOCK(st.st_mode)) {
+			f, err = os.open(path)
+			if err != os.General_Error.Invalid_File {
+				return f, err
+			}
+		}
+		fd := posix.open(cpath, {.NOCTTY, .CLOEXEC})
+		if fd < 0 {
+			return nil, os.Platform_Error(i32(posix.errno()))
+		}
+		if f, err = os.open("/dev/null"); err != nil {
+			posix.close(fd)
+			return nil, err
+		}
+		target := posix.FD(os.fd(f))
+		if posix.dup2(fd, target) < 0 {
+			err = os.Platform_Error(i32(posix.errno()))
+			os.close(f)
+			f = nil
+		} else {
+			_ = posix.fcntl(target, .SETFD, i32(posix.FD_CLOEXEC))
+		}
+		posix.close(fd)
+		return f, err
 	}
-	posix.close(fd)
-	return f, err
 }
 
 // Writes all of `p` directly to `STDOUT_FILENO`, retrying `EINTR` and polling on `EAGAIN`/`EWOULDBLOCK`.

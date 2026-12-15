@@ -35,7 +35,7 @@ cwd_into_buf :: proc(_: []u8) -> (dir: string, ok: bool) {
 }
 
 @(private)
-map_readonly_file :: proc(f: ^os.File, size: int) -> (data: []u8, handle: rawptr, ok: bool) {
+map_readonly_file :: proc(_: string, f: ^os.File, size: int, _: runtime.Allocator) -> (data: []u8, handle: rawptr, ok: bool) {
 	if size <= 0 {
 		return nil, nil, false
 	}
