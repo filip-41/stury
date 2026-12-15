@@ -193,8 +193,18 @@ write_refusal_message :: proc(
 	case .Html:
 		if e.node == root && nk != .Object { return "HTML requires a root object" }
 	case .Json:
-		if nk == .Number { return NON_FINITE_JSON_MSG }
-		if nk == .String { return "invalid UTF-8 string cannot be spelled in JSON" }
+		if doc.nodes[e.node].role == .Key && ((nk != .String && nk != .Plain) || doc.nodes[e.node].spelling & tape.SPELLING_LAX == 0) {
+			return "duplicate or unspellable object key in JSON"
+		}
+		if nk == .Number {
+			if num, nok := tape.node_number(doc, e.node); nok && (num.kind == .Int || num.kind == .Uint) {
+				return "integer cannot be represented without precision loss in canonical JCS"
+			}
+			return NON_FINITE_JSON_MSG
+		}
+		if nk == .String || nk == .Plain {
+			return "invalid UTF-8 string cannot be spelled in JSON"
+		}
 	case .Yaml:
 		if nk == .Number { return "number cannot be spelled in target YAML dialect" }
 		if nk == .True || nk == .False || nk == .Null { return "non-string scalar cannot be spelled in target YAML dialect" }

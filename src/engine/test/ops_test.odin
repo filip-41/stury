@@ -1632,3 +1632,92 @@ cbor_integer_key_map_overlay_to_entries_yaml_and_deterministic_cbor :: proc(t: ^
 		testing.expect_value(t, cbor.validate(cbytes, .Deterministic), nil)
 	}
 }
+
+@(test)
+engine_jcs_format_write_and_validate :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Cross-format `engine.format` with `{jcs = true}`: JSON5 / YAML / TOML / CBOR -> RFC 8785 JCS.
+	j5 := transmute([]u8)string(`{b: 1.0, a: "\u007f\/", "\uF000": -0, "\uD800\uDC00": 1e21}`)
+	out, _, ferr := engine.format(j5, json.Spec.Json5, json.Spec.Json, {}, {jcs = true}, context.allocator)
+	testing.expect_value(t, ferr, nil)
+	defer delete(out)
+	want := `{"a":"` + "\x7f" + `/","b":1,"` + "\U00010000" + `":1e+21,"` + "\uF000" + `":0}`
+	testing.expect_value(t, string(out), want)
+	testing.expect_value(t, engine.validate_jcs(out), nil)
+
+	// YAML -> JCS sorts UTF-16 keys and converts floats/ints.
+	ym := transmute([]u8)string("z: -0.0\na: 1.0e-7\n")
+	yout, _, yerr := engine.format(ym, yaml.Spec.Yaml_1_2, json.Spec.Json, {}, {jcs = true}, context.allocator)
+	testing.expect_value(t, yerr, nil)
+	defer delete(yout)
+	testing.expect_value(t, string(yout), `{"a":1e-7,"z":0}`)
+	testing.expect_value(t, engine.validate_jcs(yout), nil)
+
+	// CBOR {"b": 1.0, "a": "ok"} -> JCS.
+	cbor_src := []u8{0xa2, 0x61, 'b', 0xf9, 0x3c, 0x00, 0x61, 'a', 0x62, 'o', 'k'}
+	cout, _, cerr := engine.format(cbor_src, cbor.Spec.Cbor, json.Spec.Json, {}, {jcs = true}, context.allocator)
+	testing.expect_value(t, cerr, nil)
+	defer delete(cout)
+	testing.expect_value(t, string(cout), `{"a":"ok","b":1}`)
+	testing.expect_value(t, engine.validate_jcs(cout), nil)
+
+	// 2. Non-JSON formats reject `{jcs = true}`.
+	jdoc, jerr := engine.build(transmute([]u8)string(`{"a":1}`), json.Spec.Json)
+	testing.expect_value(t, jerr, nil)
+	defer tape.destroy_document(&jdoc)
+	_, _, bad_yaml := engine.write(&jdoc, yaml.Spec.Yaml_1_2, {jcs = true})
+	_, is_bad := bad_yaml.(tape.Bad_Option)
+	testing.expect(t, is_bad)
+
+	// 3. Refusal message for precision-loss integer and duplicate key under JCS.
+	pdoc, perr := engine.build(transmute([]u8)string(`[9007199254740993]`), json.Spec.Json)
+	testing.expect_value(t, perr, nil)
+	defer tape.destroy_document(&pdoc)
+	_, _, pwerr := engine.write(&pdoc, json.Spec.Json, {jcs = true})
+	pref, is_pref := pwerr.(write.Refused)
+	testing.expect(t, is_pref)
+	testing.expect(t, strings.contains(engine.write_refusal_message(pref, &pdoc, json.Spec.Json), "precision loss"))
+
+	// 4. `engine.validate_jcs` rejects uncanonical JSON.
+	testing.expect(t, engine.validate_jcs(transmute([]u8)string(`{"b":1,"a":2}`)) != nil)
+	testing.expect(t, engine.validate_jcs(transmute([]u8)string(`[-0]`)) != nil)
+
+	// 5. Numeric keys with `NUMBER_KIND` bit 2 (`0b101` binary int in YAML 1.1, `!!float 1.0` Forced_Float) must NOT false-refuse as `SPELLING_LAX`.
+	ym_numkeys := transmute([]u8)string("0b101: \"a\"\n!!float 1.0: \"b\"\n")
+	ynout, _, ynerr := engine.format(ym_numkeys, yaml.Spec.Yaml_1_2, json.Spec.Json, {format = tape.Yaml_Options{dialect = .Yaml_1_1}}, {jcs = true}, context.allocator)
+	testing.expect_value(t, ynerr, nil)
+	defer delete(ynout)
+	testing.expect_value(t, string(ynout), `{"1.0":"b","5":"a"}`)
+
+	// 6. Duplicate YAML numeric key reports key refusal, not precision loss.
+	ym_dup := transmute([]u8)string("1: a\n1: b\n")
+	dup_doc, dup_berr := engine.build(ym_dup, yaml.Spec.Yaml_1_2)
+	testing.expect_value(t, dup_berr, nil)
+	defer tape.destroy_document(&dup_doc)
+	_, _, dwerr := engine.write(&dup_doc, json.Spec.Json, {jcs = true})
+	dref, is_dref := dwerr.(write.Refused)
+	testing.expect(t, is_dref)
+	dmsg := engine.write_refusal_message(dref, &dup_doc, json.Spec.Json)
+	testing.expect(t, strings.contains(dmsg, "object key"), dmsg)
+
+	// 7. Non-JSON `.Wide` numbers: underscored YAML 1.1 wide number decodes cleanly; unspellable `!!float "1e500"` refuses (never emits 0).
+	ym_wide := transmute([]u8)string("w: 1_000_000_000_000_000_000_000\n")
+	ywout, _, ywerr := engine.format(ym_wide, yaml.Spec.Yaml_1_2, json.Spec.Json, {format = tape.Yaml_Options{dialect = .Yaml_1_1}}, {jcs = true}, context.allocator)
+	testing.expect_value(t, ywerr, nil)
+	defer delete(ywout)
+	testing.expect_value(t, string(ywout), `{"w":1e+21}`)
+
+	ym_bigfloat := transmute([]u8)string("x: !!float 1e500\n")
+	_, _, bf_err := engine.format(ym_bigfloat, yaml.Spec.Yaml_1_2, json.Spec.Json, {}, {jcs = true}, context.allocator)
+	bf_we, is_bf_we := bf_err.(write.Error)
+	_, bf_ref := bf_we.(write.Refused)
+	testing.expect(t, is_bf_we && bf_ref)
+
+	// 8. Lax invalid UTF-8 DSV column header (`SPELLING_LAX`) is refused by JCS.
+	bad_csv := []u8{'a', ',', 0xff, '\n', '1', ',', '2', '\n'}
+	_, _, csv_err := engine.format(bad_csv, dsv.Spec.Csv, json.Spec.Json, {tolerate = {.Invalid_Utf8}}, {jcs = true}, context.allocator)
+	csv_we, is_csv_we := csv_err.(write.Error)
+	_, csv_ref := csv_we.(write.Refused)
+	testing.expect(t, is_csv_we && csv_ref)
+}

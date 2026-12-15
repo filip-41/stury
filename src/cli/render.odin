@@ -40,6 +40,7 @@ Render_Config :: struct {
 	to_tabular:   bool,
 	to_columnar:  bool,
 	to_render:    Output_Render,
+	to_jcs:       bool,
 	one_doc:      bool,
 	grow_header:  bool,
 	indent:       i8,
@@ -123,7 +124,8 @@ make_write_opts :: proc(o: ^Options, sp: engine.Spec, indent_val: i8) -> engine.
 	switch e.family {
 	case .Json:
 		fr := engine.Write_Record_Framing.Seq if (o.seq || o.to_framing == .Seq) else (.Lines if o.to_framing == .Lines else .None)
-		return {indent = 0 if fr == .Lines else ind, tab = false if fr == .Lines else tab, sort_keys = o.sort_keys, ascii = o.ascii, framing = fr}
+		jcs := o.to_jcs && e.id == .Json
+		return {indent = 0 if (fr == .Lines || jcs) else ind, tab = false if (fr == .Lines || jcs) else tab, sort_keys = o.sort_keys || jcs, ascii = false if jcs else o.ascii, framing = fr, jcs = jcs}
 	case .Toml:    return {indent = ind if (o.indent_set || o.tab) else 0, tab = tab, sort_keys = o.sort_keys, ascii = o.ascii}
 	case .Xml:
 		if o.xml_root != "" || o.xml_mixed_allow {

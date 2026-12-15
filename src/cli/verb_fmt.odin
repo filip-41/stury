@@ -324,7 +324,7 @@ format_single_doc_to :: proc(
 	need_yaml_materialize := o.to_render == .None && e.tabular && to_e.family == .Yaml
 	need_tabular_records := o.to_render == .None && (e.tabular || .Columnar_Buffered_Write in e.caps) && to_e.family == .Json && (o.to_framing == .Lines || o.to_framing == .Seq)
 	need_dsv_grow := o.to_render == .None && to_e.tabular && eff_wopts.grow_header
-	if need_tabular_records && e.tabular && to_e.id == .Json && o.to_framing == .Lines && !o.sort_keys && !o.ascii {
+	if need_tabular_records && e.tabular && to_e.id == .Json && o.to_framing == .Lines && !o.sort_keys && !o.ascii && !o.to_jcs {
 		if handled, ferr := engine.format_dsv_ndjson_to(eff_w, src, sp, ro, alloc); handled {
 			return {}, false, ferr
 		}
@@ -658,7 +658,7 @@ fmt_emit_record :: proc(
 	dropped^ += dr
 	after_bytes := osink.total_written if stream_direct else u64(bytes.buffer_length(fb_buf))
 	last_b := osink.last_byte if stream_direct else (bytes.buffer_to_bytes(fb_buf)[bytes.buffer_length(fb_buf) - 1] if bytes.buffer_length(fb_buf) > 0 else 0)
-	if !to_e.binary && (after_bytes == before_bytes || last_b != '\n') {
+	if !to_e.binary && !o.to_jcs && (after_bytes == before_bytes || last_b != '\n') {
 		nl := [1]u8{'\n'}
 		if !write_all_to(dst_w, nl[:]) {
 			fc, _, fio := fmt_write_fail(cap_w, stream_direct, osink, ci_rep, stderr_w, disp, cap_from_mem)
@@ -1176,7 +1176,7 @@ fmt_one_file :: proc(
 	preserve_yaml_merge := apply_yaml_merge_preserve(o, &sp, &to_sp, &e, &to_e)
 	stream_direct := !o.check && !o.in_place && !o.diff_preview
 	is_xml_root := o.to_render == .None && to_e.family == .Xml && o.xml_root != ""
-	if !o.has_range && p == "-" && stdin_override == nil && stream_direct && e.id == .Json &&
+	if !o.has_range && !o.to_jcs && p == "-" && stdin_override == nil && stream_direct && e.id == .Json &&
 	   !(o.schema_table != "" && o.schema_file == "") &&
 	   o.to_render == .None && !to_e.tabular && .Columnar_Buffered_Write not_in to_e.caps && !is_xml_root {
 		is_pipe := !stdin_is_regular(alloc)
@@ -1649,7 +1649,7 @@ fmt_one_file :: proc(
 	after_bytes := osink.total_written if stream_direct else u64(bytes.buffer_length(&buf))
 	last_b := osink.last_byte if stream_direct else (bytes.buffer_to_bytes(&buf)[bytes.buffer_length(&buf) - 1] if bytes.buffer_length(&buf) > 0 else 0)
 	is_tabular_records := o.to_render == .None && (e.tabular || .Columnar_Buffered_Write in e.caps) && to_e.family == .Json && (o.to_framing == .Lines || o.to_framing == .Seq)
-	if !to_e.binary && !(is_tabular_records && after_bytes == before_bytes) && (after_bytes == before_bytes || last_b != '\n') {
+	if !to_e.binary && !o.to_jcs && !(is_tabular_records && after_bytes == before_bytes) && (after_bytes == before_bytes || last_b != '\n') {
 		nl := [1]u8{'\n'}
 		if !write_all_to(dst_w, nl[:]) {
 			if cap_w.exceeded || stream_direct {

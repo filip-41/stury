@@ -1969,3 +1969,44 @@ regression_round3_fixes :: proc(t: ^testing.T) {
 	}
 	testkit.expect_edit_refusal(t, ops, "x = [1, 2]\n", &bad_note, set_e0_inline, .Format_Impossible, .Fact_No_Place, {}, alloc)
 }
+
+@(test)
+hcledit_delete_leading_and_floating_comments :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	alloc := runtime.heap_allocator()
+	ops := hcl_ops()
+
+	// 1. Deleting an attribute removes its contiguous leading comment(s) without orphaning them onto the next sibling.
+	testkit.expect_edit(t, ops, "# about a\na = 1\nb = 2\n", "b = 2\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		testing.expect_value(tt, edit.del_path(ov, {tape.Name("a")}), nil)
+	}, {}, alloc)
+	testkit.expect_edit(t, ops, "// c1\n# c2\na = 1\nb = 2\n", "b = 2\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		testing.expect_value(tt, edit.del_path(ov, {tape.Name("a")}), nil)
+	}, {}, alloc)
+
+	// 2. Blank-line-fenced floating comments survive attribute delete and block delete.
+	testkit.expect_edit(t, ops, "# floating\n\na = 1\nb = 2\n", "# floating\n\nb = 2\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		testing.expect_value(tt, edit.del_path(ov, {tape.Name("a")}), nil)
+	}, {}, alloc)
+	testkit.expect_edit(t, ops, "# floating\n\n# about a\na = 1\nb = 2\n", "# floating\n\nb = 2\n", proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		testing.expect_value(tt, edit.del_path(ov, {tape.Name("a")}), nil)
+	}, {}, alloc)
+	testkit.expect_edit(
+		t, ops,
+		"# floating\n\nresource \"r\" \"x\" {\n  k = 1\n}\nresource \"r\" \"y\" {\n  k = 2\n}\n",
+		"# floating\n\nresource \"r\" \"y\" {\n  k = 2\n}\n",
+		proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+			testing.expect_value(tt, edit.del_path(ov, {tape.Name("resource"), tape.Name("r"), tape.Name("x")}), nil)
+		},
+		{}, alloc,
+	)
+	testkit.expect_edit(
+		t, ops,
+		"# floating\n\n# about x\nresource \"r\" \"x\" {\n  k = 1\n}\n",
+		"# floating\n\n",
+		proc(tt: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+			testing.expect_value(tt, edit.del_path(ov, {tape.Name("resource")}), nil)
+		},
+		{}, alloc,
+	)
+}

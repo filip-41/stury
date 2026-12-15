@@ -55,12 +55,40 @@ emit_markup_facts :: proc(cx: ^Markup_Cx, n: ^edit.Edit_Node) -> edit.Error {
 }
 
 @(private)
+is_moved_base_ref :: #force_inline proc "contextless" (n: ^edit.Edit_Node, v: tape.Node_Index) -> bool {
+	if n == nil { return false }
+	if n.base_ref != tape.NO_NODE { return n.base_ref != v }
+	return n.state == .Replaced && n.val.kind == .Base_Ref && n.val.base_ref != tape.NO_NODE && n.val.base_ref != v
+}
+
+@(private)
+needs_fact_emit :: #force_inline proc "contextless" (cx: ^Markup_Cx, n: ^edit.Edit_Node, v: tape.Node_Index) -> bool {
+	return n != nil && (len(n.facts) > 0 || (cx.spec.hoist_xmlns && v != tape.ROOT && is_moved_base_ref(n, v)))
+}
+
+@(private)
 emit_markup_facts_for :: proc(cx: ^Markup_Cx, v: tape.Node_Index, el: Element, n: ^edit.Edit_Node, skip_foot: bool) -> edit.Error {
+	hoisted: [dynamic]Xmlns_Binding
+	hoisted.allocator = cx.allocator
+	defer delete(hoisted)
+	if cx.spec.hoist_xmlns && v != tape.ROOT && is_moved_base_ref(n, v) {
+		bv := n.base_ref if n.base_ref != tape.NO_NODE else n.val.base_ref
+		dest_ns := active_xmlns_bindings(cx, v, include_self = false) or_return
+		collect_inherited_xmlns(cx, bv, n, dest_ns, &hoisted) or_return
+		for hb in hoisted {
+			emit_markup_attribute_fact(cx, v, el, edit.Fact_Override{kind = .Attribute, attr = hb.name, values = {hb.val}}) or_return
+		}
+	}
 	for f in n.facts {
 		#partial switch f.kind {
 		case .Attribute:
 			if v == tape.ROOT {
 				return edit.refuse(.Fact_No_Place, "document root has no attributes (target the root element instead)", v)
+			}
+			if (f.deleted || len(f.values) == 0) && len(hoisted) > 0 {
+				if _, hoisted_skip := find_xmlns_binding(hoisted[:], f.attr); hoisted_skip {
+					continue
+				}
 			}
 			emit_markup_attribute_fact(cx, v, el, f) or_return
 		case .Comment, .Comment_Inline:
@@ -319,7 +347,7 @@ emit_markup_reorder :: proc(cx: ^Markup_Cx, base_c: tape.Node_Index, d: ^edit.Co
 		} else {
 			ins := d.inserted_members[k - len(items)]
 			b := make([dynamic]u8, 0, 64, cx.allocator) or_return
-			spell_markup_element(cx, ins.key, ins.value, &b) or_return
+			spell_markup_element(cx, ins.key, ins.value, &b, base_c) or_return
 			append(&moves, edit.Move{text = b[:], written = true}) or_return
 		}
 	}
@@ -388,7 +416,7 @@ spell_markup_insert :: proc(cx: ^Markup_Cx, base_c: tape.Node_Index, ins: edit.M
 		}
 		return cx.spec.spell_content(cx.spec.data, cx.ov, ins.value, tape.NO_NODE, out)
 	}
-	return spell_markup_element(cx, ins.key, ins.value, out)
+	return spell_markup_element(cx, ins.key, ins.value, out, base_c)
 }
 
 @(private = "file")
@@ -396,7 +424,7 @@ emit_markup_reflow :: proc(cx: ^Markup_Cx, h: edit.Handle, n: ^edit.Edit_Node, b
 	el := cx.spec.element(cx.doc, base_c)
 	edit.drop_splices_in_range(cx.splices, el.open, el.close)
 	buf := make([dynamic]u8, 0, 64, cx.allocator) or_return
-	spell_markup_content(cx, h, tape.NO_NODE, &buf) or_return
+	spell_markup_content(cx, h, tape.NO_NODE, &buf, base_c) or_return
 	foot_present, foot_active := fact_override_state(n, .Comment_Foot)
 	if foot_active {
 		spell_node_markup_comments(cx, n, .Comment_Foot, &buf) or_return

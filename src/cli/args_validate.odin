@@ -394,8 +394,24 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{len(o.with_sources) > 0 && cmd != .Run && !(is_check && has_cf), "--with can only be used with query execution or check --filter"},
 		{len(o.with_sources) > 0 && o.jsonpath, "--with cannot be combined with --jsonpath"},
 		{len(o.with_sources) > 0 && o.stream, "--with cannot be combined with --stream"},
+		{o.canonical_jcs && !is_check, "--canonical-jcs only applies to check"},
+		{o.canonical_jcs && o.schema_file != "", "--canonical-jcs cannot be combined with --schema"},
+		{o.canonical_jcs && has_cf, "--canonical-jcs cannot be combined with --filter"},
+		{o.canonical_jcs && o.records, "--canonical-jcs cannot be combined with --records"},
+		{o.canonical_jcs && o.seq, "--canonical-jcs cannot be combined with --seq"},
+		{o.canonical_jcs && (.Non_Finite in o.cli_set), "--canonical-jcs cannot be combined with --non-finite"},
+		{o.canonical_jcs && (.Dups in o.cli_set), "--canonical-jcs cannot be combined with --dups"},
+		{o.canonical_jcs && (o.skip_bad || o.quarantine != ""), "--canonical-jcs cannot be combined with --skip-bad or --quarantine"},
+		{o.canonical_jcs && o.slurp, "--canonical-jcs cannot be combined with -s/--slurp"},
+		{o.canonical_jcs && (o.encoding_set || o.encoding != .Auto || o.encoding_lossy), "--canonical-jcs cannot be combined with --encoding or --encoding-lossy"},
 	}
 	for r in rules { if r.bad { return strings.clone(r.msg, a) } }
+	if o.canonical_jcs && o.has_from {
+		fe, fok := engine.entry_of_spec(o.from_spec)
+		if !fok || fe.id != .Json || o.from_framing != .Single {
+			return strings.clone("--canonical-jcs only validates JSON input", a)
+		}
+	}
 	to_col_schema := false
 	if o.has_to {
 		if te, tok := engine.entry_of_spec(o.to_spec); tok && (te.family == .Parquet || te.family == .Arrow) {
@@ -851,7 +867,11 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 			bad_r := "-r" if (o.raw && !o.join && !o.raw0) else "-j" if (o.join && !o.raw0) else "--raw-output0" if o.raw0 else "-a" if o.ascii else "-C" if (o.color_mode == .Always && o.to_render != .Table) else "--tab" if o.tab else "--indent" if o.indent_set else "--seq" if o.seq else "--out-delimiter" if o.dsv_out.delimiter != 0 else "--out-comment" if o.dsv_out.comment != 0 else "--crlf" if o.dsv_out.crlf else "--grow-header" if o.grow_header else ""
 			if bad_r != "" { return fmt.aprintf("%s cannot be combined with --to %s", bad_r, o.to_name, allocator = a) }
 		} else if te, tok := engine.entry_of_spec(o.to_spec); tok {
-			is_single_json := te.id == .Json && o.to_framing == .Single
+			is_single_json := te.id == .Json && o.to_framing == .Single && !o.to_jcs
+			if o.to_jcs {
+				bad_jcs := "--indent" if o.indent_set else "--tab" if o.tab else "-a/--ascii-output" if o.ascii else "--seq" if o.seq else "-C/--color-output" if (o.color_mode == .Always && !(cmd == .Fmt && o.diff_preview)) else ""
+				if bad_jcs != "" { return fmt.aprintf("%s cannot be combined with --to json:jcs", bad_jcs, allocator = a) }
+			}
 			if o.where_mode && !is_single_json {
 				return fmt.aprintf("--where cannot be combined with --to %s", o.to_name, allocator = a)
 			}
@@ -870,7 +890,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 				}
 			} else {
 				if !is_single_json {
-					bad_nj := "-r" if (o.raw && !o.join && !o.raw0) else "-j" if (o.join && !o.raw0) else "--raw-output0" if o.raw0 else "-C" if o.color_mode == .Always else ""
+					bad_nj := "-r" if (o.raw && !o.join && !o.raw0) else "-j" if (o.join && !o.raw0) else "--raw-output0" if o.raw0 else "-C" if (o.color_mode == .Always && !(cmd == .Fmt && o.diff_preview)) else ""
 					if bad_nj != "" { return fmt.aprintf("%s cannot be combined with --to %s", bad_nj, o.to_name, allocator = a) }
 				}
 				if te.id == .Json && o.to_framing == .Lines && (o.tab || (o.indent_set && o.indent > 0)) {

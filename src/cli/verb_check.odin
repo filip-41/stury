@@ -395,7 +395,7 @@ check_one_file :: proc(
 	explicit_spec := file_spec_is_explicit(o, p, alloc)
 	sp, fr := detect_file_spec(o, p, alloc)
 	e, _ := engine.entry_of_spec(sp)
-	if p == "-" && stdin_override == nil && e.id == .Json && !(o.schema_table != "" && o.schema_file == "") {
+	if p == "-" && stdin_override == nil && e.id == .Json && !o.canonical_jcs && !(o.schema_table != "" && o.schema_file == "") {
 		is_pipe := !stdin_is_regular(alloc)
 		if fr == .Lines || fr == .Seq || (fr == .Single && is_pipe) {
 			return check_stream_stdin(o, sc, sp, e, fr, is_pipe, qw, osink, stderr_w, runner, lazy_pool, has_lazy_pool, bad_cnt, alloc, single_file, ci_rep, bl_filter, unrecorded_worst)
@@ -448,18 +448,18 @@ check_one_file :: proc(
 	file_lidx := tape.Line_Index{allocator = alloc}
 	defer tape.destroy_line_index(&file_lidx)
 
-	if e.family == .Json && fr == .Single && is_empty_after_bom(src) {
+	if !o.canonical_jcs && e.family == .Json && fr == .Single && is_empty_after_bom(src) {
 		return report_empty_json_check(o, ci_rep, bl_filter, disp, stderr_w, alloc), false
 	}
 	eff_fr := promote_single_framing(e, fr)
-	if e.tabular && !(o.skip_bad && sc == nil) {
+	if !o.canonical_jcs && e.tabular && !(o.skip_bad && sc == nil) {
 		eff_fr = .Single
 	}
 	// Plain validate only: schema, skip-bad, quarantine and dups-refuse need per-record documents, so they keep the records route (complex keys refused there). Trade-off: multi-doc YAML is validated whole-stream (first fault only, no per-record continuation).
 	if e.family == .Yaml && fr == .Single && sc == nil && !o.skip_bad && !qw.active && o.dups != .Refuse {
 		eff_fr = .Single
 	}
-	if eff_fr == .Lines || eff_fr == .Seq || eff_fr == .Concatenated {
+	if !o.canonical_jcs && (eff_fr == .Lines || eff_fr == .Seq || eff_fr == .Concatenated) {
 		if eff_fr == .Seq && !o.skip_bad && !seq_has_valid_leading_rs(src) {
 			_ = out_stream_flush(osink)
 			return report_seq_missing_rs(stderr_w, disp), false
@@ -575,7 +575,11 @@ check_one_file :: proc(
 		return rc, false
 	}
 	err: tape.Error
-	if o.dups != .Default && (e.format == nil || !tape.validate_dups(e.format, ro)) {
+	err_sp := sp
+	if o.canonical_jcs {
+		err_sp = engine.spec_of_id(.Json)
+		err = engine.validate_jcs(src, ro, alloc)
+	} else if o.dups != .Default && (e.format == nil || !tape.validate_dups(e.format, ro)) {
 		doc, berr := engine.build(src, sp, ro, alloc)
 		err = berr
 		tape.destroy_document(&doc)
@@ -585,9 +589,9 @@ check_one_file :: proc(
 	if err != nil {
 		no_snip := len(o.redact_paths) > 0
 		if bl_filter != nil {
-			return bl_filter_tape_error(bl_filter, stderr_w, disp, err, src, sp, alloc = alloc, no_snippet = no_snip), false
+			return bl_filter_tape_error(bl_filter, stderr_w, disp, err, src, err_sp, alloc = alloc, no_snippet = no_snip), false
 		}
-		_ = report_tape_error(ci_rep, stderr_w, disp, err, src, sp, false, nil, 0, &file_lidx, no_snippet = no_snip)
+		_ = report_tape_error(ci_rep, stderr_w, disp, err, src, err_sp, false, nil, 0, &file_lidx, no_snippet = no_snip)
 		return EXIT_RUNTIME, false
 	}
 	return EXIT_OK, false

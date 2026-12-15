@@ -167,8 +167,8 @@ node_num_from :: #force_inline proc(doc: ^tape.Document, at: tape.Node_Index, n:
 // with no decoding. A leading digit rules out `nan`, whose spelling alone does not make two NaNs equal.
 // Invariant: `a` and `b` are valid indices in `d.docs[0].nodes` and `d.docs[1].nodes`.
 @(private = "file", require_results)
-same_digit_text :: #force_inline proc "contextless" (d: ^Differ, a, b: tape.Node_Index) -> bool #no_bounds_check {
-	da, db := d.docs[0], d.docs[1]
+same_digit_text :: #force_inline proc "contextless" (d: ^Differ, a, b: tape.Node_Index, $SA, $SB: int) -> bool #no_bounds_check {
+	da, db := d.docs[SA], d.docs[SB]
 	ta, tb := da.nodes[a], db.nodes[b]
 	if da.format == nil || da.format != db.format || ta.n != tb.n || ta.spelling != tb.spelling || ta.n == 0 || .Binary in da.format.caps {
 		return false
@@ -178,9 +178,9 @@ same_digit_text :: #force_inline proc "contextless" (d: ^Differ, a, b: tape.Node
 }
 
 @(private = "file", cold, require_results)
-numbers_equal_slow :: #force_no_inline proc(d: ^Differ, a, b: tape.Node_Index, na, nb: spell.Number) -> bool {
-	va := node_num_from(d.docs[0], a, na, d.scratch)
-	vb := node_num_from(d.docs[1], b, nb, d.scratch)
+numbers_equal_slow :: #force_no_inline proc(d: ^Differ, a, b: tape.Node_Index, na, nb: spell.Number, $SA, $SB: int) -> bool {
+	va := node_num_from(d.docs[SA], a, na, d.scratch)
+	vb := node_num_from(d.docs[SB], b, nb, d.scratch)
 	if va.kind != vb.kind {
 		return false
 	}
@@ -202,12 +202,12 @@ numbers_equal_slow :: #force_no_inline proc(d: ^Differ, a, b: tape.Node_Index, n
 }
 
 @(private, require_results)
-numbers_equal :: proc(d: ^Differ, a, b: tape.Node_Index) -> bool {
-	if same_digit_text(d, a, b) {
+numbers_equal :: proc(d: ^Differ, a, b: tape.Node_Index, $SA, $SB: int) -> bool {
+	if same_digit_text(d, a, b, SA, SB) {
 		return true
 	}
-	na, _ := tape.node_number(d.docs[0], a)
-	nb, _ := tape.node_number(d.docs[1], b)
+	na, _ := tape.node_number(d.docs[SA], a)
+	nb, _ := tape.node_number(d.docs[SB], b)
 	if na.kind == .Int && nb.kind == .Int {
 		return na.bits == nb.bits
 	}
@@ -219,7 +219,7 @@ numbers_equal :: proc(d: ^Differ, a, b: tape.Node_Index) -> bool {
 			return false
 		}
 	}
-	return numbers_equal_slow(d, a, b, na, nb)
+	return numbers_equal_slow(d, a, b, na, nb, SA, SB)
 }
 
 @(private = "file", require_results)

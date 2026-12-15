@@ -32,6 +32,11 @@ Detail :: enum u8 {
 	Expected_Value, // `Bad_Char`: any other byte where a value must start
 	Unframed, // `Bad_Char`: RFC 7464 `.Seq` bytes before the first 0x1E record separator
 	Cut_Number, // `Bad_Number`: RFC 7464 `.Seq` top-level number with no white space after it
+	Jcs_Bom, // `Bad_Char`: RFC 8785 forbids a UTF-8 BOM
+	Jcs_Whitespace, // `Bad_Char`: RFC 8785 forbids whitespace outside strings
+	Jcs_Escape, // `Bad_Escape`: RFC 8785 requires shortest lowercase escapes and raw UTF-8/DEL
+	Jcs_Number, // `Bad_Number`: RFC 8785 requires ECMAScript `Number::toString` spelling
+	Jcs_Key_Order, // `Bad_Char`: RFC 8785 requires object keys sorted by UTF-16 code units
 }
 
 // JSON's `tape.Rules`, one rule per `Detail` in its order.
@@ -59,6 +64,11 @@ RULES := tape.Rules{"json", {
 	{"expected_value", "Expected a value"},
 	{"unframed", "Text before the first record separator"},
 	{"cut_number", "Number in a text sequence has no whitespace after it"},
+	{"jcs_bom", "UTF-8 BOM is not allowed in canonical JCS"},
+	{"jcs_whitespace", "Whitespace outside strings is not allowed in canonical JCS"},
+	{"jcs_escape", "Non-canonical string escape in canonical JCS"},
+	{"jcs_number", "Number is not in canonical ECMAScript JCS form"},
+	{"jcs_key_order", "Object keys are not in canonical UTF-16 order"},
 }}
 
 // The detail for the byte at `p` where a value must start and none does, in the container `d` names. A close of its

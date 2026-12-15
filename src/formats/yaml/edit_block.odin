@@ -200,6 +200,35 @@ reorder_block :: proc(cx: ^Cx, h: Handle, n: ^edit.Edit_Node, c: u32, items: []I
 }
 
 @(private = "file")
+first_comment_line :: proc "contextless" (src: []u8, lo, hi: u64) -> (c_ls: u64, found: bool) #no_bounds_check {
+	p := lo
+	if p > 0 && p < hi && src[p - 1] != '\n' {
+		p = edit.next_line(src, p)
+	}
+	for p < hi {
+		q := edit.skip_hws(src, p, hi)
+		if q < hi && src[q] == '#' { return p, true }
+		nl := edit.next_line(src, p)
+		if nl <= p { break }
+		p = nl
+	}
+	return 0, false
+}
+
+@(private = "file")
+blank_or_block_start :: proc "contextless" (cx: ^Cx, c: u32, run_start: u64) -> bool #no_bounds_check {
+	src := cx.src
+	if run_start == 0 { return true }
+	prev_ls := yaml_line_start(src, run_start - 1)
+	if c != 0 && prev_ls < yaml_line_start(src, cx.lo[c]) { return true }
+	for i := prev_ls; i < run_start; i += 1 {
+		b := src[i]
+		if b != ' ' && b != '\t' && b != '\r' && b != '\n' { return false }
+	}
+	return true
+}
+
+@(private = "file")
 regroup_block :: proc(cx: ^Cx, c: u32, items: []Item, removed: []bool, d: ^edit.Container_Delta) -> Edit_Error {
 	src, num_items, is_obj := cx.src, len(items), cx.doc.nodes[c].kind == .Object
 	left := num_items
@@ -228,7 +257,9 @@ regroup_block :: proc(cx: ^Cx, c: u32, items: []Item, removed: []bool, d: ^edit.
 	if compact && removed[0] {
 		has_at_1 := false
 		for bi in sorted_ins { if bi.at == 1 { has_at_1 = true; break } }
-		joined = num_items > 1 && !removed[1] && head_of(cx, items, 1) == items[1].start && !has_at_1
+		has_gap_c := false
+		if num_items > 1 { _, has_gap_c = first_comment_line(src, items[0].end, items[1].start) }
+		joined = num_items > 1 && !removed[1] && head_of(cx, items, 1) == items[1].start && !has_at_1 && !has_gap_c
 		if joined {
 			add_splice(cx, items[0].start, items[1].start, nil, tape.Node_Index(c), false) or_return
 		} else {
@@ -242,9 +273,28 @@ regroup_block :: proc(cx: ^Cx, c: u32, items: []Item, removed: []bool, d: ^edit.
 			add_splice(cx, lead_end(src, items[0].start), q, nil, tape.Node_Index(c), false) or_return
 		}
 	}
+	run_start, run_end := u64(0), u64(0)
+	has_run := false
 	for j in 0 ..< num_items {
-		if !removed[j] || (j == 0 && compact) { continue }
-		add_splice(cx, slot_at(cx, items, j, compact), slot_at(cx, items, j + 1, compact), nil, tape.Node_Index(c), false) or_return
+		if !removed[j] || (j == 0 && compact) {
+			has_run = false
+			continue
+		}
+		from := slot_at(cx, items, j, compact)
+		next_slot := slot_at(cx, items, j + 1, compact)
+		if !has_run || from != run_end {
+			run_start = from
+		}
+		del_hi := next_slot
+		if j + 1 < num_items {
+			mend := min(member_end(cx, items[j], col), next_slot)
+			if c_ls, has_c := first_comment_line(src, mend, next_slot); has_c {
+				del_hi = c_ls if blank_or_block_start(cx, c, run_start) else mend
+			}
+		}
+		run_end = del_hi
+		has_run = del_hi == next_slot
+		add_splice(cx, from, del_hi, nil, tape.Node_Index(c), false) or_return
 	}
 	for idx := 0; idx < len(sorted_ins); {
 		at := sorted_ins[idx].at

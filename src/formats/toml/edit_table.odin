@@ -15,9 +15,12 @@ leaf_line_range :: proc(cx: ^Section_Cx, kn, vn: tape.Node_Index) -> (Member_Ran
 		return {}, false
 	}
 	ls := edit.line_start(cx.src, klo)
-	for f in tape.facts_of(cx.doc, vn) {
+	#reverse for f in tape.facts_of(cx.doc, vn) {
 		if f.kind == .Comment {
-			ls = min(ls, edit.line_start(cx.src, f.lo))
+			fls := edit.line_start(cx.src, f.lo)
+			if fls < ls && edit.next_line(cx.src, f.lo + u64(f.n)) == ls {
+				ls = fls
+			}
 		}
 	}
 	return {lo = ls, hi = edit.next_line(cx.src, vhi), key_lo = klo, is_section = false}, true

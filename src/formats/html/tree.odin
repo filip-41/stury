@@ -78,6 +78,7 @@ Tree_Node :: struct {
 	tag:                             Tag,
 	name_mode:                       Mode,
 	name_flags:                      Span_Flags,
+	elem_c:                          u8, // direct `.Element` child count (`255` = overflow in `t.elem_overflow`)
 }
 #assert(size_of(Tree_Node) == 64)
 
@@ -251,6 +252,7 @@ Html_Tree :: struct {
 	attrs_floor:     u32,
 	attrs_trunc_at:  u32,
 	reclaim_from:    int,
+	elem_overflow:   map[u32]u32,
 	flush_ctx:       rawptr,
 	flush_cb:        proc "contextless" (ctx: rawptr) -> bool,
 }
@@ -338,6 +340,7 @@ tree_init :: proc(
 	t.scratch.allocator = allocator
 	t.errors.allocator = allocator
 	t.owned.allocator = allocator
+	t.elem_overflow.allocator = allocator
 	if t.pieces == nil || t.attrs == nil || t.stack == nil || !alloc_node_chunk(t, 0) {
 		tree_destroy(t)
 		return .Data, runtime.Allocator_Error.Out_Of_Memory
@@ -498,6 +501,7 @@ tree_destroy :: proc(t: ^Html_Tree) {
 	delete(t.pending)
 	delete(t.scratch)
 	delete(t.owned)
+	delete(t.elem_overflow)
 	t^ = {}
 }
 

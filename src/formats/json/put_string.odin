@@ -70,8 +70,12 @@ JSON_ESC_SEQ := [256]u64le{
 
 // Whether byte `c` requires escaping inside a JSON string.
 @(private)
-needs_escape :: #force_inline proc "contextless" (c: u8) -> bool {
-	return c < 0x20 || c == '"' || c == '\\' || c == 0x7f
+needs_escape :: #force_inline proc "contextless" (c: u8, $ESCAPE_DEL: bool) -> bool {
+	when ESCAPE_DEL {
+		return c < 0x20 || c == '"' || c == '\\' || c == 0x7f
+	} else {
+		return c < 0x20 || c == '"' || c == '\\'
+	}
 }
 
 // Writes the `\u` escapes of code point `r`, past ASCII, at `p`: a surrogate pair past U+FFFF. Returns their length.
@@ -103,7 +107,7 @@ escape_into :: #force_inline proc "contextless" (p: [^]u8, c: u8) -> int #no_bou
 // The first offset from `i` of a byte of `s` that a JSON string cannot hold as itself, a quote, a backslash or a control
 // byte, and with `past_ascii` set to `ASCII_BYTES` a byte past 0x7F too, else `len(s)`.
 @(private)
-escape_from :: #force_inline proc "contextless" (s: []u8, i: int, past_ascii: u64) -> int #no_bounds_check {
+escape_from :: #force_inline proc "contextless" (s: []u8, i: int, past_ascii: u64, $ESCAPE_DEL: bool) -> int #no_bounds_check {
 	i := i
 	// Eight bytes at a time while none needs an escape. A byte past 0x7F never flags unless `past_ascii` says so, and the
 	// lowest flagged byte is a byte below 0x20, a quote or a backslash, as a borrow only flags bytes above a true one.
@@ -112,15 +116,19 @@ escape_from :: #force_inline proc "contextless" (s: []u8, i: int, past_ascii: u6
 		ONES :: u64(0x0101010101010101)
 		quote := v ~ (ONES * '"')
 		slash := v ~ (ONES * '\\')
-		del := v ~ (ONES * 0x7f)
-		hit := ((v - ONES * 0x20) | (quote - ONES) | (slash - ONES) | (del - ONES)) & ~v & ASCII_BYTES | v & past_ascii
+		low := (v - ONES * 0x20) | (quote - ONES) | (slash - ONES)
+		when ESCAPE_DEL {
+			del := v ~ (ONES * 0x7f)
+			low |= (del - ONES)
+		}
+		hit := low & ~v & ASCII_BYTES | v & past_ascii
 		if hit != 0 {
 			i += int(intrinsics.count_trailing_zeros(hit) >> 3)
 			break
 		}
 		i += 8
 	}
-	for i < len(s) && !needs_escape(s[i]) && (s[i] < 0x80 || past_ascii == 0) {
+	for i < len(s) && !needs_escape(s[i], ESCAPE_DEL) && (s[i] < 0x80 || past_ascii == 0) {
 		i += 1
 	}
 	return i
@@ -218,6 +226,23 @@ fast_put_string_inline :: #force_inline proc "contextless" (p: [^]u8, s: string)
 	}
 }
 
+// Writes valid UTF-8 `s` per RFC 8785 §3.2.2.2 (shortest escapes, raw U+007F and non-ASCII UTF-8); false on invalid UTF-8.
+@(private, require_results)
+put_string_jcs :: proc(out: ^write.Out, s: string) -> bool {
+	if out.err != nil {
+		return true
+	}
+	if p := write.room(out, 64); p != nil {
+		if wrote := fast_put_string_inline(p, s); wrote > 0 {
+			out.cursor += wrote
+			return true
+		}
+	} else {
+		return true
+	}
+	return put_string_slow(out, s, 0, false, true, false)
+}
+
 // Writes valid UTF-8 `s` as a JSON string, escaping non-ASCII code points under `ascii`.
 @(private)
 put_string :: #force_inline proc(out: ^write.Out, ascii: bool, s: string) {
@@ -287,7 +312,7 @@ put_string_long_fast :: #force_no_inline proc(out: ^write.Out, s: string, $ASCII
 	when !ASCII && !NO_SIMD && ODIN_ENDIAN == .Little {
 		return put_string_mixed(out, s, i, VALIDATE_UTF8)
 	} else {
-		return put_string_slow(out, s, i, ASCII, VALIDATE_UTF8)
+		return put_string_slow(out, s, i, ASCII, VALIDATE_UTF8, true)
 	}
 }
 
@@ -402,7 +427,7 @@ when !NO_SIMD && ODIN_ENDIAN == .Little {
 // Validates UTF-8 of `s[i0:]` (when `VALIDATE_UTF8`) and writes the string, reusing the clean ASCII prefix `s[:i0]`
 // already copied past `out.cursor` when `i0 > 0`.
 @(private, cold)
-put_string_slow :: #force_no_inline proc(out: ^write.Out, s: string, i0: int, $ASCII: bool, $VALIDATE_UTF8: bool) -> bool #no_bounds_check {
+put_string_slow :: #force_no_inline proc(out: ^write.Out, s: string, i0: int, $ASCII: bool, $VALIDATE_UTF8: bool, $ESCAPE_DEL: bool) -> bool #no_bounds_check {
 	when VALIDATE_UTF8 {
 		if !kernel.utf8_valid((transmute([]u8)s)[i0:]) {
 			return false
@@ -421,17 +446,17 @@ put_string_slow :: #force_no_inline proc(out: ^write.Out, s: string, i0: int, $A
 	when ASCII {
 		put_ascii_body(out, s[i0:])
 	} else {
-		put_escaped_body_scalar(out, (transmute([]u8)s)[i0:])
+		put_escaped_body_scalar(out, (transmute([]u8)s)[i0:], ESCAPE_DEL)
 	}
 	write.put_byte(out, '"')
 	return true
 }
 
 @(private)
-put_escaped_body_scalar :: proc(out: ^write.Out, b: []u8) #no_bounds_check {
+put_escaped_body_scalar :: proc(out: ^write.Out, b: []u8, $ESCAPE_DEL: bool) #no_bounds_check {
 	run, i := 0, 0
 	for out.err == nil {
-		i = escape_from(b, i, 0)
+		i = escape_from(b, i, 0, ESCAPE_DEL)
 		if i >= len(b) {
 			break
 		}
@@ -452,7 +477,7 @@ put_ascii_body :: proc(out: ^write.Out, s: string) #no_bounds_check {
 	b := transmute([]u8)s
 	run, i := 0, 0
 	for out.err == nil {
-		i = escape_from(b, i, ASCII_BYTES)
+		i = escape_from(b, i, ASCII_BYTES, true)
 		if i >= len(b) {
 			break
 		}

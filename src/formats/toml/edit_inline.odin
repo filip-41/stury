@@ -95,13 +95,51 @@ collect_toml_inline_items :: proc(cx: ^Section_Cx, base_c: tape.Node_Index, d: ^
 	return items, nil
 }
 
+@(private = "file")
+Inline_Gap :: struct {
+	lo, hi:          u64,
+	has_lead_blank:  bool,
+	has_trail_blank: bool,
+}
+
+@(private = "file")
+scan_inline_gap :: proc "contextless" (src: []u8, g_lo, g_hi: u64) -> Inline_Gap {
+	if g_lo >= g_hi {
+		return {}
+	}
+	c_lo, c_hi := u64(0), u64(0)
+	p := g_lo
+	for p < g_hi {
+		nl := min(edit.next_line(src, p), g_hi)
+		if pq := edit.skip_hws(src, p, nl); pq < nl && src[pq] == '#' {
+			if c_hi == 0 {
+				c_lo = p
+			}
+			c_hi = nl
+		}
+		if nl <= p {
+			break
+		}
+		p = nl
+	}
+	if c_hi == 0 {
+		return {}
+	}
+	return {
+		lo              = c_lo,
+		hi              = c_hi,
+		has_lead_blank  = c_lo > g_lo,
+		has_trail_blank = c_hi < g_hi,
+	}
+}
+
 // Detects multiline layout from structural gaps outside item spans (so multiline strings inside
 // single-line `{ a = """\nhi\n""", b = 2 }` stay single-line) and attaches leading `#` comment lines.
 @(private = "file")
-detect_toml_inline_layout :: proc(cx: ^Section_Cx, c_lo, c_hi: u64, is_obj: bool, items: []Toml_Inline_Item) -> (multiline: bool, item_indent: string, splice_lo, foot_lo, foot_hi: u64) {
+detect_toml_inline_layout :: proc(cx: ^Section_Cx, c_lo, c_hi: u64, is_obj: bool, items: []Toml_Inline_Item) -> (multiline: bool, item_indent: string, splice_lo: u64, gaps: []Inline_Gap, err: runtime.Allocator_Error) {
 	splice_lo = c_lo + 1
-	if len(items) == 0 || (is_obj && cx.spec != .Toml_1_1) {
-		return false, "", splice_lo, 0, 0
+	if is_obj && cx.spec != .Toml_1_1 {
+		return false, "", splice_lo, nil, nil
 	}
 	prev_hi := c_lo + 1
 	for it in items {
@@ -117,10 +155,7 @@ detect_toml_inline_layout :: proc(cx: ^Section_Cx, c_lo, c_hi: u64, is_obj: bool
 		multiline = true
 	}
 	if !multiline {
-		return false, "", splice_lo, 0, 0
-	}
-	if len(item_indent) == 0 {
-		item_indent = edit.line_indent(cx.src, items[0].lo) if edit.first_on_line(cx.src, items[0].lo) else edit.line_indent(cx.src, c_hi - 1)
+		return false, "", splice_lo, nil, nil
 	}
 	// Preserve any inline `#` comment sitting on the opening `[` / `{` line.
 	q := edit.skip_hws(cx.src, splice_lo, c_hi - 1)
@@ -130,8 +165,28 @@ detect_toml_inline_layout :: proc(cx: ^Section_Cx, c_lo, c_hi: u64, is_obj: bool
 		}
 		splice_lo = q
 	}
-	// Attach preceding `#` comment lines to each item that starts its own line.
 	open_next := edit.next_line(cx.src, c_lo)
+	close_ls := edit.line_start(cx.src, c_hi - 1)
+	has_hash := bytes.index_byte(cx.src[splice_lo : c_hi - 1], '#') >= 0
+	if len(items) == 0 {
+		if has_hash {
+			gaps = make([]Inline_Gap, 1, cx.allocator) or_return
+			gaps[0] = scan_inline_gap(cx.src, open_next, close_ls)
+		}
+		if len(gaps) > 0 && gaps[0].hi > gaps[0].lo {
+			item_indent = edit.line_indent(cx.src, gaps[0].lo)
+		} else {
+			item_indent = edit.line_indent(cx.src, c_hi - 1)
+		}
+		return true, item_indent, splice_lo, gaps, nil
+	}
+	if len(item_indent) == 0 {
+		item_indent = edit.line_indent(cx.src, items[0].lo) if edit.first_on_line(cx.src, items[0].lo) else edit.line_indent(cx.src, c_hi - 1)
+	}
+	if !has_hash {
+		return true, item_indent, splice_lo, nil, nil
+	}
+	// Attach preceding `#` comment lines to each item that starts its own line.
 	for &it, idx in items {
 		if !edit.first_on_line(cx.src, it.lo) {
 			continue
@@ -155,26 +210,14 @@ detect_toml_inline_layout :: proc(cx: ^Section_Cx, c_lo, c_hi: u64, is_obj: bool
 			it.has_head = true
 		}
 	}
-	// Preserve trailing `#` foot comment lines between the last item and the closing `]` / `}`.
-	after_last := edit.next_line(cx.src, items[len(items) - 1].hi)
-	close_ls := edit.line_start(cx.src, c_hi - 1)
-	if after_last < close_ls {
-		p := after_last
-		for p < close_ls {
-			nl := edit.next_line(cx.src, p)
-			if pq := edit.skip_hws(cx.src, p, nl); pq < nl && cx.src[pq] == '#' {
-				if foot_hi == 0 {
-					foot_lo = p
-				}
-				foot_hi = min(nl, close_ls)
-			}
-			if nl <= p {
-				break
-			}
-			p = nl
-		}
+	// Capture blank-line-fenced floating `#` comments before/between/after items.
+	gaps = make([]Inline_Gap, len(items) + 1, cx.allocator) or_return
+	gaps[0] = scan_inline_gap(cx.src, open_next, edit.line_start(cx.src, items[0].head_lo))
+	for i in 1 ..< len(items) {
+		gaps[i] = scan_inline_gap(cx.src, edit.next_line(cx.src, items[i - 1].hi), edit.line_start(cx.src, items[i].head_lo))
 	}
-	return true, item_indent, splice_lo, foot_lo, foot_hi
+	gaps[len(items)] = scan_inline_gap(cx.src, edit.next_line(cx.src, items[len(items) - 1].hi), close_ls)
+	return true, item_indent, splice_lo, gaps, nil
 }
 
 @(private = "file")
@@ -232,7 +275,8 @@ emit_toml_inline_delta :: proc(cx: ^Section_Cx, n: ^edit.Edit_Node, fr: Section_
 	items := collect_toml_inline_items(cx, base_c, d, is_obj) or_return
 	defer delete(items)
 
-	multiline, item_indent, splice_lo, foot_lo, foot_hi := detect_toml_inline_layout(cx, c_lo, c_hi, is_obj, items[:])
+	multiline, item_indent, splice_lo, gaps := detect_toml_inline_layout(cx, c_lo, c_hi, is_obj, items[:]) or_return
+	defer delete(gaps, cx.allocator)
 
 	for it in items {
 		if !it.deleted {
@@ -277,19 +321,87 @@ emit_toml_inline_delta :: proc(cx: ^Section_Cx, n: ^edit.Edit_Node, fr: Section_
 		inline_sep = make_sep_bytes({", "}, cx.allocator) or_return
 	}
 
-	moves := make([dynamic]edit.Move, 0, len(order) * 4 + 4, cx.allocator) or_return
+	moves := make([dynamic]edit.Move, 0, len(order) * 4 + len(gaps) * 3 + 4, cx.allocator) or_return
 	if is_obj && len(order) > 0 && !multiline {
 		edit.push_move_str(&moves, " ", cx.allocator) or_return
 	}
-	prev_had_comma := false
+	Gap_Flag :: enum u8 { Emitted, At_Line_Start, Last_Blank, Prev_Comma }
+	Gap_State :: bit_set[Gap_Flag; u8]
+	gs: Gap_State
+	next_gap := 0
+	is_in_order := true
+	last_base := -1
+	for raw in order {
+		if raw < len(items) {
+			if raw < last_base {
+				is_in_order = false
+				break
+			}
+			last_base = raw
+		}
+	}
+	last_nonempty_gap := -1
+	for g, i in gaps {
+		if g.hi > g.lo {
+			last_nonempty_gap = i
+		}
+	}
+	emit_gap :: proc(moves: ^[dynamic]edit.Move, g: Inline_Gap, has_more: bool, nl_only, comma_tok: []u8, gs: ^Gap_State) -> runtime.Allocator_Error {
+		if g.hi <= g.lo {
+			return nil
+		}
+		if .Emitted not_in gs^ {
+			append(moves, edit.Move{text = nl_only, written = true}) or_return
+		} else if .At_Line_Start not_in gs^ {
+			if has_more && .Prev_Comma not_in gs^ {
+				append(moves, edit.Move{text = comma_tok, written = true}) or_return
+				gs^ += {.Prev_Comma}
+			}
+			append(moves, edit.Move{text = nl_only, written = true}) or_return
+			if g.has_lead_blank {
+				append(moves, edit.Move{text = nl_only, written = true}) or_return
+			}
+		} else if g.has_lead_blank && .Last_Blank not_in gs^ {
+			append(moves, edit.Move{text = nl_only, written = true}) or_return
+		}
+		append(moves, edit.Move{lo = g.lo, hi = g.hi}) or_return
+		gs^ -= {.Last_Blank}
+		if has_more && g.has_trail_blank {
+			append(moves, edit.Move{text = nl_only, written = true}) or_return
+			gs^ += {.Last_Blank}
+		}
+		gs^ += {.Emitted, .At_Line_Start}
+		return nil
+	}
+
+	if multiline && len(gaps) > 0 {
+		emit_gap(&moves, gaps[0], len(order) > 0 || last_nonempty_gap > 0, nl_only, comma_tok, &gs) or_return
+		next_gap = 1
+	}
+
 	for k, pos in order {
+		if multiline && len(gaps) > 0 {
+			if is_in_order && k < len(items) {
+				for next_gap <= k {
+					emit_gap(&moves, gaps[next_gap], true, nl_only, comma_tok, &gs) or_return
+					next_gap += 1
+				}
+			} else if !is_in_order && pos > 0 && next_gap < len(items) {
+				emit_gap(&moves, gaps[next_gap], true, nl_only, comma_tok, &gs) or_return
+				next_gap += 1
+			}
+		}
 		item_has_head := k < len(items) && items[k].has_head
-		if pos > 0 {
+		if .At_Line_Start in gs {
+			if !item_has_head && len(item_indent) > 0 {
+				edit.push_move_str(&moves, item_indent, cx.allocator) or_return
+			}
+		} else if pos > 0 {
 			if multiline {
 				if item_has_head {
-					append(&moves, edit.Move{text = nl_only if prev_had_comma else comma_nl, written = true}) or_return
+					append(&moves, edit.Move{text = nl_only if .Prev_Comma in gs else comma_nl, written = true}) or_return
 				} else {
-					append(&moves, edit.Move{text = nl_indent if prev_had_comma else comma_nl_indent, written = true}) or_return
+					append(&moves, edit.Move{text = nl_indent if .Prev_Comma in gs else comma_nl_indent, written = true}) or_return
 				}
 			} else {
 				append(&moves, edit.Move{text = inline_sep, written = true}) or_return
@@ -297,7 +409,7 @@ emit_toml_inline_delta :: proc(cx: ^Section_Cx, n: ^edit.Edit_Node, fr: Section_
 		} else if multiline {
 			append(&moves, edit.Move{text = nl_only if item_has_head else nl_indent, written = true}) or_return
 		}
-		prev_had_comma = false
+		gs = gs + {.Emitted} - {.At_Line_Start, .Last_Blank, .Prev_Comma}
 		if k < len(items) {
 			it := items[k]
 			if len(it.renamed_to) > 0 && it.key_hi > it.key_lo {
@@ -324,7 +436,7 @@ emit_toml_inline_delta :: proc(cx: ^Section_Cx, n: ^edit.Edit_Node, fr: Section_
 					}
 					if pos + 1 < len(order) {
 						append(&moves, edit.Move{text = comma_tok, written = true}) or_return
-						prev_had_comma = true
+						gs += {.Prev_Comma}
 					}
 					// Clamp to `it.hi` so `trim_left_hws` never reaches back onto the value or comma.
 					ws_lo := max(it.hi, edit.trim_left_hws(cx.src, q))
@@ -335,18 +447,21 @@ emit_toml_inline_delta :: proc(cx: ^Section_Cx, n: ^edit.Edit_Node, fr: Section_
 			append(&moves, edit.Move{text = ins_texts[k - len(items)], written = true}) or_return
 		}
 	}
+	if multiline {
+		for g_idx := next_gap; g_idx < len(gaps); g_idx += 1 {
+			emit_gap(&moves, gaps[g_idx], g_idx < last_nonempty_gap, nl_only, comma_tok, &gs) or_return
+		}
+	}
 	if is_obj && len(order) > 0 && !multiline {
 		edit.push_move_str(&moves, " ", cx.allocator) or_return
-	} else if multiline && (len(order) > 0 || foot_hi > foot_lo) {
-		if foot_hi > foot_lo {
-			append(&moves, edit.Move{text = nl_only, written = true}) or_return
-			append(&moves, edit.Move{lo = foot_lo, hi = foot_hi}) or_return
-			close_indent := edit.line_indent(cx.src, c_hi - 1)
+	} else if multiline && .Emitted in gs {
+		close_indent := edit.line_indent(cx.src, c_hi - 1)
+		if .At_Line_Start in gs {
 			if len(close_indent) > 0 {
 				edit.push_move_str(&moves, close_indent, cx.allocator) or_return
 			}
 		} else {
-			edit.push_move_nl_indent(&moves, cx.eol, edit.line_indent(cx.src, c_hi - 1), false, cx.allocator) or_return
+			edit.push_move_nl_indent(&moves, cx.eol, close_indent, false, cx.allocator) or_return
 		}
 	}
 	edit.push_splice(cx.splices, splice_lo, c_hi - 1, base_node = base_c, moves = moves[:]) or_return

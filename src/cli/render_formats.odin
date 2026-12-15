@@ -707,7 +707,7 @@ write_value_as_format :: proc(
 							return dok, dmsg
 						}
 					}
-				} else if !wopts.sort_keys && !wopts.ascii && entry.format == ov.base.format {
+				} else if !wopts.sort_keys && !wopts.ascii && !wopts.jcs && entry.format == ov.base.format {
 					yopts, _ := wopts.format.(tape.Yaml_Options)
 					if cres, cerr := engine.reconcile_edit(h, ov, v, to, {indent = wopts.indent, tab = wopts.tab}, alloc, yopts); cerr == nil {
 						defer engine.destroy_commit_result(&cres)

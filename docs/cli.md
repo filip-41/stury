@@ -39,7 +39,7 @@ stury [-c] [-r] [-j] [--raw-output0] [-a] [-S] [-C|-M] [--tab|--indent N] [--unb
       [FORMAT OPTIONS] [--arg NAME VALUE] [--argjson NAME JSON] [--rawfile NAME FILE]
       [--slurpfile NAME FILE] [FILTER] [FILE...] [--args STRING...|--jsonargs JSON...]
 
-stury check [--from FORMAT|--seq] [--xml-arrays auto|always|schema] [--dups POLICY]
+stury check [--from FORMAT|--seq] [--canonical-jcs] [--xml-arrays auto|always|schema] [--dups POLICY]
             [--schema FILE [--table NAME] [--schema-ref DIR] [--schema-draft D] [--format-assert]
              [--no-format NAME[,NAME...]]... [--max-errors N] [--redact /PTR]...]
             [--report lines|basic|problem|json|sarif|github|gitlab|junit]
@@ -193,7 +193,7 @@ jq's deprecated `--argfile` flag and internal test/debug flags (`--run-tests`, `
 | Option | Behaviour |
 | --- | --- |
 | `--from FORMAT` | Input format (default `json`, or inferred from file extension). |
-| `--to FORMAT` | Output format (default `json`; `fmt` defaults to the input format). Also accepts `table` and `markdown` (`md`). |
+| `--to FORMAT` | Output format (default `json`; `fmt` defaults to the input format). Also accepts `json:jcs` (RFC 8785 JCS canonical output), `table`, and `markdown` (`md`). |
 | `-o FILE`, `--output FILE` | Write stdout atomically to `FILE` via a temporary file and rename (removing the temporary file on error). When `--to` or `--compress` is omitted, infers the output format and/or compression codec (`.gz`, `.zst`, `.lz4`) from `FILE`'s extension, and bypasses terminal binary/compression refusal. Refuses targeting an input file (use `--in-place` for in-place rewrites). |
 | `--max-width N` | Cap total line width (in terminal columns) for `--to table` and `--to markdown` (`N >= 1`), shrinking wide columns proportionally with `…` truncation while preserving column structure. On a TTY without `--max-width`, `--to table` fits the terminal width automatically. |
 | `--seq` | Read/write RFC 7464 JSON text sequences (`0x1E`-delimited records). Applies to JSON input and JSON output only (combining `--seq` with a non-JSON `--to` target exits `2`, suggesting `--from json-seq --to FMT`). Non-empty inputs must start with ASCII RS (`0x1E`) after an optional UTF-8 BOM and whitespace (exits `2` otherwise unless `--skip-bad` or `--stream-errors` is set). Matching RFC 7464 and `jq --seq`, query mode warns and ignores malformed/abandoned records (exit `0`, or `4` under `-e` with no output), whereas `stury check --seq` strictly validates and exits `5`. |
@@ -206,6 +206,7 @@ Format names are case-insensitive. When `--from` is omitted, each named file's e
 | Format | `--from` / `--to` names & aliases | Extensions | Notes |
 | --- | --- | --- | --- |
 | JSON | `json` | `.json` | Strict RFC 8259 per document (concatenated multi-document streams accepted). |
+| JSON Canonical (JCS) | `json:jcs` (`--to` only) | — | RFC 8785 canonical JSON output (no whitespace or trailing newline, UTF-16 sorted keys, ES6 `Number::toString`, minimal lowercase escapes, raw UTF-8/DEL). Validate with `stury check --canonical-jcs`. |
 | NDJSON | `ndjson`, `jsonl`, `ldjson`, `jsonlines` | `.ndjson`, `.jsonl`, `.ldjson`, `.jsonlines` | Line-delimited JSON records. |
 | JSON-seq | `json-seq`, `jsonseq`, `rfc7464` | `.jsonseq` | RFC 7464 `0x1E`-framed JSON records. |
 | JSONC | `jsonc`, `json-c`, `json_c`, `json+comments` | `.jsonc` | JSON with `//` and `/* */` comments and trailing commas. |
@@ -347,6 +348,7 @@ Passing `--xml-arrays`, `--unread-entities`, `--yaml-schema`, or `--seq` with an
 | `--explain` | Print the resolved format, framing, demand analysis, chosen execution route, active optimization hint, and routing reasons to stderr, then run normally (queries only; `check`/`fmt` use `--explain-config`). |
 | `--explain-analyze` | Implies `--explain` and appends runtime execution actuals (`bytes_in`, `bytes_scanned`, `nodes_built`, `records_scanned`, `records_matched`, `rows_pruned`, `elapsed_ms`, and any fallback reason) to stderr after execution. When combined with `--plan-out`, also writes an `"analyze"` section into the pin file. |
 | `--explain-config` | Print the active config path/root and per-file matched rules (`[[rules]]` and `[[filters]]`) to stderr (`check` and `fmt` only). |
+| `--canonical-jcs` | In `check`: strictly validate that each input is an RFC 8785 JCS canonical JSON document (no BOM, no insignificant whitespace, UTF-16 sorted unique keys, ES6 `Number::toString` numbers, minimal lowercase escapes, raw UTF-8/DEL). Refuses `--schema`, `--filter`, `--records`, `--seq`, `--non-finite`, `--dups`, `--skip-bad`, `--quarantine`, `-s`, and non-JSON `--from`. |
 | `--skip-bad` | In filter runs and `check`: report bad records to stderr, skip them, continue processing, print a summary count to stderr, and exit `5` if any record was bad. Cannot combine with `--stream --stream-errors` (combining `--skip-bad` with standalone `--stream-errors` is allowed). |
 | `--stream-errors` | Without `--stream`, combines with `--skip-bad`, `--follow`, `--sample`, `--quarantine`, and framed NDJSON/`--seq` inputs to emit in-band structured `{"record":N,"at":"...","text":"...","problem":{...}}` error envelopes on stdout for bad records (exit `5` if any record was bad, as with `--skip-bad`). With `--stream` — which standalone `--stream-errors` implies on non-framed input — emits jq-compatible `["error", ...]` stream events (and conflicts with `--skip-bad` and `--quarantine`); such a run exits `5` when error events were emitted and no valid stream event was seen, while a run with at least one valid event (e.g. `[1,x]`) keeps exit `0`. |
 | `--quarantine FILE` | Implies `--skip-bad`. Write each rejected record (parse error or schema validation failure) as one JSONL object (`{"record":N,"at":"...","text":"...","problem":{...}}`) to `FILE`, slicing only the bad record and capping `"text"` at 64 KiB (with `"truncated": true` on oversized records). In `check --schema --quarantine FILE`, valid records are passed through to stdout. |

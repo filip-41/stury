@@ -27,6 +27,8 @@ Compose_Spec :: struct {
 	case_fold:      bool,
 	// When true, root replacements may emit multiple elements or `#text` runs (HTML5 fragments).
 	multi_root:     bool,
+	// When true, moving a `Base_Ref` element hoists inherited `xmlns` / `xmlns:prefix` bindings (XML).
+	hoist_xmlns:    bool,
 	// Returns the `Element` offsets of node `v` (`tape.ROOT` returns the root element or fragment range).
 	element:        proc "contextless" (doc: ^tape.Document, v: tape.Node_Index) -> Element,
 	is_name:        proc "contextless" (name: []u8) -> bool,

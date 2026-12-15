@@ -31,9 +31,9 @@ hash_bytes :: proc "contextless" (s: string, seed: u64 = 0) -> u64 #no_bounds_ch
 	return spell.mix64(h)
 }
 
-@(private = "file")
+@(private)
 HASH_SEED_OBJ :: u64(0x5A5A5A5A)
-@(private = "file")
+@(private)
 HASH_SEED_ARR :: u64(0xA5A5A5A5)
 
 @(private)
@@ -311,6 +311,28 @@ hash_scalar :: #force_no_inline proc(d: ^Differ, doc: ^tape.Document, at: tape.N
 		return hash_text_slow(d, doc, t)
 	}
 	return spell.mix64(1 ~ d.opts.seed)
+}
+
+@(private, require_results)
+member_key_hash :: #force_inline proc(
+	d: ^Differ,
+	side: int,
+	c: tape.Children,
+	k_node: tape.Node_Index,
+	grouped, plain_doc: bool,
+) -> (kh: u64, ok: bool) #no_bounds_check {
+	doc := d.docs[side]
+	if intrinsics.expect(plain_doc && (!grouped || c.once) && k_node != tape.NO_NODE, true) &&
+		intrinsics.expect(u8(doc.nodes[k_node].kind) - u8(tape.Kind.String) <= 1 && doc.nodes[k_node].spelling & tape.SPELLING_DECODE == 0, true) {
+		kt := doc.nodes[k_node]
+		return hash_bytes(string(doc.src[kt.lo:][:kt.n]), d.opts.seed), true
+	}
+	buf: [256]u8 = ---
+	ks, _, kk, read_ok := read_member_key(d, side, c, k_node, buf[:])
+	if !read_ok {
+		return 1, false
+	}
+	return hash_member_key(kk, ks, d.opts.seed), true
 }
 
 @(private = "file")

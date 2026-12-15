@@ -387,6 +387,7 @@ stream_flush :: proc(
 				when !EOF {
 					parent_node.first = nxt
 					tree_node(t, nxt).prev = 0
+					dec_elem_count(t, parent, parent_node, false)
 					reclaim_elem_slot(t, f.prev_child, prev_node)
 				}
 				f.prev_child = 0
@@ -511,6 +512,7 @@ stream_flush :: proc(
 							when !EOF {
 								parent_node.first = nxt
 								tree_node(t, nxt).prev = 0
+								dec_elem_count(t, parent, parent_node, false)
 								reclaim_elem_slot(t, end, end_node)
 							}
 							from = nxt
@@ -575,6 +577,7 @@ stream_flush :: proc(
 					when !EOF {
 						parent_node.first = nxt
 						tree_node(t, nxt).prev = 0
+						dec_elem_count(t, parent, parent_node, false)
 						reclaim_elem_slot(t, end, end_node)
 					}
 					from = nxt

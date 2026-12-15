@@ -739,6 +739,48 @@ append_inserted_label_tree :: proc(
 	return true, nil
 }
 
+// Walks backwards through leading `.Comment` facts attached to `target`, stopping at any blank line
+// (`breaks > 1`), inline content on the same line, or enclosing `parent_body` header.
+@(private = "file")
+hcl_leading_comment_lo :: proc "contextless" (doc: ^tape.Document, target: tape.Node_Index, item_line_lo: u64, parent_body: tape.Node_Index, bom_len: u64) -> u64 {
+	if .Comment not_in doc.present {
+		return item_line_lo
+	}
+	del_lo := item_line_lo
+	#reverse for f in tape.facts_of(doc, target) {
+		if f.kind != .Comment {
+			continue
+		}
+		f_end := f.lo + u64(f.n)
+		if f_end > del_lo {
+			continue
+		}
+		breaks := 0
+		non_ws := false
+		for p := f_end; p < del_lo; p += 1 {
+			b := doc.src[p]
+			if b == '\n' {
+				breaks += 1
+				if breaks > 1 {
+					break
+				}
+			} else if b != ' ' && b != '\t' && b != '\r' {
+				non_ws = true
+				break
+			}
+		}
+		if breaks > 1 || non_ws {
+			break
+		}
+		cl := max(edit.line_start(doc.src, f.lo), bom_len)
+		if !only_hws(doc.src, cl, f.lo) || (parent_body != tape.ROOT && cl <= doc.nodes[parent_body].lo) {
+			break
+		}
+		del_lo = cl
+	}
+	return del_lo
+}
+
 // Emits deletion splice(s) for a `STYLE_BLOCK` or `STYLE_IMPLICIT` block subtree rooted at `node` inside `parent_body`.
 @(private = "file")
 collect_delete_block_tree :: proc(scx: ^Splice_Ctx, node: tape.Node_Index, parent_body: tape.Node_Index) -> (can_splice: bool, err: Edit_Error) {
@@ -770,22 +812,7 @@ collect_delete_block_tree :: proc(scx: ^Splice_Ctx, node: tape.Node_Index, paren
 		if !cok || close_hi <= nd.lo || !line_tail_clean(doc.src, close_hi) {
 			return false, nil
 		}
-		del_lo := block_line_lo
-		// Include leading `.Comment` facts attached to this block so deletion leaves no orphaned block header comments.
-		if .Comment in doc.present {
-			for f in tape.facts_of(doc, node) {
-				if f.kind == .Comment {
-					cl := max(edit.line_start(doc.src, f.lo), bom_len)
-					if !only_hws(doc.src, cl, f.lo) || (parent_body != tape.ROOT && cl <= doc.nodes[parent_body].lo) {
-						continue
-					}
-					if cl < del_lo {
-						del_lo = cl
-					}
-					break
-				}
-			}
-		}
+		del_lo := hcl_leading_comment_lo(doc, node, block_line_lo, parent_body, bom_len)
 		del_hi := edit.next_line(doc.src, close_hi)
 		edit.push_splice(&scx.splices, del_lo, del_hi, base_node = node, full_rewalk = true) or_return
 		return true, nil
@@ -1220,7 +1247,8 @@ collect_body_delta_splices :: proc(
 						return false, nil
 					}
 					line_hi := edit.next_line(doc.src, val_hi)
-					edit.push_splice(&scx.splices, line_lo, line_hi, base_node = vn, full_rewalk = true) or_return
+					del_lo := hcl_leading_comment_lo(doc, vn, line_lo, body_node, bom_len)
+					edit.push_splice(&scx.splices, del_lo, line_hi, base_node = vn, full_rewalk = true) or_return
 				}
 			}
 			idx += 1

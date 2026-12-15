@@ -60,7 +60,7 @@ emit_markup_replace :: proc(cx: ^Markup_Cx, h: edit.Handle, n: ^edit.Edit_Node) 
 			} else {
 				if !cx.spec.is_name(transmute([]u8)m.key) { return edit.refuse(.Bad_Name, "invalid markup root element name", v) }
 				if m.handle != edit.NO_HANDLE {
-					spell_markup_element(cx, m.key, m.handle, &buf) or_return
+					spell_markup_element(cx, m.key, m.handle, &buf, tape.ROOT) or_return
 				} else {
 					spell_markup_run(cx, {op = .Element_One, name = m.key, val_h = edit.NO_HANDLE, base_node = m.base_val}, &buf) or_return
 				}
@@ -96,7 +96,7 @@ emit_markup_replace :: proc(cx: ^Markup_Cx, h: edit.Handle, n: ^edit.Edit_Node) 
 		e0_node, _ := edit.get_node(cx.ov, n.elems[0])
 		_, e0_has_foot := fact_override_state(e0_node, .Comment_Foot)
 		expanded = emit_element_content_splice(cx, v, el, tag_name, n.elems[0], e0_node if e0_has_foot else n) or_return
-		if e0_node != nil && len(e0_node.facts) > 0 {
+		if needs_fact_emit(cx, e0_node, v) {
 			emit_markup_facts_for(cx, v, el, e0_node, skip_foot = expanded) or_return
 		}
 		if len(n.elems) > 1 {
@@ -105,7 +105,7 @@ emit_markup_replace :: proc(cx: ^Markup_Cx, h: edit.Handle, n: ^edit.Edit_Node) 
 			more := make([dynamic]u8, 0, 64, cx.allocator) or_return
 			for eh in n.elems[1:] {
 				append(&more, sep) or_return
-				spell_markup_element(cx, tag_name, eh, &more) or_return
+				spell_markup_element(cx, tag_name, eh, &more, v, dest_include_self = false) or_return
 			}
 			edit.push_splice(cx.splices, hi, hi, more[:], v, full_rewalk = true) or_return
 		}
@@ -114,7 +114,9 @@ emit_markup_replace :: proc(cx: ^Markup_Cx, h: edit.Handle, n: ^edit.Edit_Node) 
 	} else {
 		expanded = emit_element_content_splice(cx, v, el, tag_name, h, n) or_return
 	}
-	if len(n.facts) > 0 { emit_markup_facts_for(cx, v, el, n, skip_foot = expanded) or_return }
+	if needs_fact_emit(cx, n, v) {
+		emit_markup_facts_for(cx, v, el, n, skip_foot = expanded) or_return
+	}
 	return nil
 }
 
@@ -181,7 +183,9 @@ emit_object_inplace_replace :: proc(cx: ^Markup_Cx, v: tape.Node_Index, n: ^edit
 			continue
 		}
 		cexp := emit_element_content_splice(cx, f.vn, cel, ctag, f.h, f.mn) or_return
-		if len(f.mn.facts) > 0 { emit_markup_facts_for(cx, f.vn, cel, f.mn, skip_foot = cexp) or_return }
+		if needs_fact_emit(cx, f.mn, f.vn) {
+			emit_markup_facts_for(cx, f.vn, cel, f.mn, skip_foot = cexp) or_return
+		}
 	}
 	return true, nil
 }
@@ -189,7 +193,7 @@ emit_object_inplace_replace :: proc(cx: ^Markup_Cx, v: tape.Node_Index, n: ^edit
 @(private = "file")
 emit_element_content_splice :: proc(cx: ^Markup_Cx, v: tape.Node_Index, el: Element, tag_name: string, val_h: edit.Handle, foot_owner: ^edit.Edit_Node) -> (expanded: bool, err: edit.Error) {
 	buf := make([dynamic]u8, 0, 64, cx.allocator) or_return
-	spell_markup_content(cx, val_h, tape.NO_NODE, &buf) or_return
+	spell_markup_content(cx, val_h, tape.NO_NODE, &buf, v) or_return
 	if len(buf) > 0 && cx.spec.is_void != nil && cx.spec.is_void(tag_name) {
 		return false, edit.refuse(.Void_Content, "void element cannot hold content", v, el.lo)
 	}
@@ -287,7 +291,9 @@ emit_markup_array_group :: proc(
 				} else {
 					el := cx.spec.element(cx.doc, vn)
 					exp := emit_element_content_splice(cx, vn, el, tag_name, eh, en) or_return if en.state == .Container_Delta else false
-					if len(en.facts) > 0 { emit_markup_facts_for(cx, vn, el, en, skip_foot = exp) or_return }
+					if needs_fact_emit(cx, en, vn) {
+						emit_markup_facts_for(cx, vn, el, en, skip_foot = exp) or_return
+					}
 				}
 			}
 		}
@@ -307,7 +313,7 @@ emit_markup_array_group :: proc(
 			vn := occ[oi_lo + k]
 			el := cx.spec.element(cx.doc, vn)
 			buf := make([dynamic]u8, 0, 64, cx.allocator) or_return
-			spell_markup_element(cx, tag_name, cn.elems[ej_lo + k], &buf) or_return
+			spell_markup_element(cx, tag_name, cn.elems[ej_lo + k], &buf, base_c) or_return
 			edit.push_splice(cx.splices, el.lo, el.hi, buf[:], base_c, full_rewalk = true) or_return
 		}
 		for k in paired ..< del_n {
@@ -322,7 +328,7 @@ emit_markup_array_group :: proc(
 			sep := string(cx.src[lead:lo])
 			for eh in cn.elems[ej_lo + paired : ej_hi] {
 				if after { append(&more, sep) or_return }
-				spell_markup_element(cx, tag_name, eh, &more) or_return
+				spell_markup_element(cx, tag_name, eh, &more, base_c) or_return
 				if !after { append(&more, sep) or_return }
 			}
 			pos := hi if after else lo

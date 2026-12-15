@@ -157,6 +157,11 @@ validate :: proc(src: []u8, spec: Spec, opts := tape.Options{}, allocator := con
 	return r.validate(f, src, opts, allocator) if f != nil && r != nil else tape.Bad_Option{"spec"}
 }
 
+@(require_results)
+validate_jcs :: proc(src: []u8, opts := tape.Options{}, allocator := context.allocator) -> tape.Error {
+	return json.validate_jcs(src, opts, allocator)
+}
+
 // Counts rows directly from columnar container metadata (Parquet footer / Arrow IPC batches)
 // without materializing row documents. Returns `supported = false` for non-columnar specs.
 @(require_results)

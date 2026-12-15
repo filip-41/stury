@@ -18,6 +18,7 @@ Options :: struct {
 	ascii:       bool,              // escape non-ASCII code points in JSON, YAML, XML, and HTML
 	framing:     Record_Framing,    // record framing for root values (`.Lines` = NDJSON, `.Seq` = RFC 7464)
 	grow_header: bool,              // buffer streaming delimited rows to emit the union of all keys as header at end
+	jcs:         bool,              // canonical RFC 8785 JSON Serialization (JSON only)
 }
 
 when size_of(int) == 8 {
@@ -82,9 +83,10 @@ Option_Flag :: enum u8 {
 	Sheet_Format, // `tape.Sheet_Options` in `opts.format`
 	Xml_Format,   // `tape.Xml_Options` (write-only fields) in `opts.format`
 	Node,         // non-zero `opts.node` (allowed by `write`, refused by `marshal` / `Writer`)
+	Jcs,          // `opts.jcs` (RFC 8785 JSON Canonicalization Scheme; JSON only)
 }
 
-Option_Flags :: bit_set[Option_Flag; u8]
+Option_Flags :: bit_set[Option_Flag; u16]
 
 // Validates `spec <= max_spec` and checks `opts` against `allowed`, returning `tape.Bad_Option` on refusal.
 @(require_results)
@@ -122,6 +124,9 @@ check_options :: #force_inline proc "contextless" (spec, max_spec: u8, opts: Opt
 		return tape.Bad_Option{"options"}
 	}
 	if .Sort_Keys not_in allowed && opts.sort_keys {
+		return tape.Bad_Option{"options"}
+	}
+	if .Jcs not_in allowed && opts.jcs {
 		return tape.Bad_Option{"options"}
 	}
 	if opts.framing != .None {

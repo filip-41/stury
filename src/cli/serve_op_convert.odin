@@ -137,13 +137,14 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 	to_spec := from_spec if is_fmt else engine.spec_of_id(.Json)
 	to_framing := engine.Framing.Single
 	to_render := Output_Render.None
+	to_jcs := false
 	if !has_to && !is_fmt {
 		serve_write_error(w, id_raw, "INVALID_REQUEST", `missing required "to" field for convert`, alloc = alloc)
 		return
 	}
 	if has_to {
 		to_ok: bool
-		to_spec, to_framing, to_render, _, to_ok = serve_resolve_to_spec(to_str, w, id_raw, alloc)
+		to_spec, to_framing, to_render, _, to_jcs, to_ok = serve_resolve_to_spec(to_str, w, id_raw, alloc)
 		if !to_ok { return }
 	} else if is_fmt {
 		if te, tok := engine.entry_of_spec(to_spec); tok && te.binary {
@@ -167,6 +168,10 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 		tab = true
 	} else if has_indent && tab {
 		serve_write_error(w, id_raw, "INVALID_REQUEST", `"tab": true conflicts with non-negative "indent"`, alloc = alloc)
+		return
+	}
+	if to_jcs && (has_indent || tab || ascii) {
+		serve_write_error(w, id_raw, "INVALID_REQUEST", `"indent", "tab", and "ascii" cannot be combined with "to": "json:jcs"`, alloc = alloc)
 		return
 	}
 	if to_render != .None {
@@ -223,11 +228,12 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 			eff_indent = 0
 		}
 		wopts := engine.Write_Options{
-			indent    = eff_indent,
-			tab       = eff_tab,
-			sort_keys = sort_keys,
-			ascii     = ascii,
+			indent    = 0 if to_jcs else eff_indent,
+			tab       = false if to_jcs else eff_tab,
+			sort_keys = sort_keys || to_jcs,
+			ascii     = false if to_jcs else ascii,
 			framing   = write_framing_of(to_framing),
+			jcs       = to_jcs,
 		}
 		_, werr = engine.write_to(dst_w, in_doc, to_spec, wopts, balloc)
 	}

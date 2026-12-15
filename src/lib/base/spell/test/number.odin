@@ -708,3 +708,53 @@ zmij_and_integer_formatting :: proc(t: ^testing.T) {
 	testing.expect_value(t, spell.wide_double(transmute([]u8)string("-not_a_number")), 0.0)
 	testing.expect_value(t, spell.wide_double(transmute([]u8)string("0xGGGG")), 0.0)
 }
+
+@(test)
+test_format_f64_jcs :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	Case_Jcs :: struct {
+		bits: u64,
+		want: string,
+	}
+	cases := [?]Case_Jcs{
+		{transmute(u64)f64(0.0), "0"},
+		{0x8000_0000_0000_0000, "0"}, // -0.0 -> "0"
+		{transmute(u64)f64(1.0), "1"},
+		{transmute(u64)f64(-1.0), "-1"},
+		{transmute(u64)f64(4.5), "4.5"},
+		{transmute(u64)f64(0.002), "0.002"},
+		{transmute(u64)f64(333333333.3333333), "333333333.3333333"},
+		{0x3eb0_c6f7_a0b5_ed8d, "0.000001"},    // 1e-6 (plain lower bound)
+		{0x3ea0_c6f7_a0b5_ed8d, "5e-7"},        // 5e-7 (scientific)
+		{transmute(u64)f64(9e-7), "9e-7"},
+		{transmute(u64)f64(1e20), "100000000000000000000"},
+		{0x444b_1ae4_d6e2_ef50, "1e+21"},       // 1e21 (scientific upper bound)
+		{transmute(u64)f64(-1e21), "-1e+21"},
+		{0x44b5_2d02_c7e1_4af6, "1e+23"},
+		{0x44b5_2d02_c7e1_4af7, "1.0000000000000001e+23"},
+		{0x4340_0000_0000_0000, "9007199254740992"},
+		{0x43e1_58e4_6091_3d00, "10000000000000000000"},
+		{0xc3d3_f751_0114_6b31, "-5754830684190197000"},
+		{0x0000_0000_0000_0001, "5e-324"},      // smallest subnormal
+		{0x7fef_ffff_ffff_ffff, "1.7976931348623157e+308"}, // max finite f64
+		{0xffef_ffff_ffff_ffff, "-1.7976931348623157e+308"},
+	}
+	buf: [40]u8
+	for c in cases {
+		for &b in buf {
+			b = 0xAA
+		}
+		f := transmute(f64)c.bits
+		s, ok := spell.format_f64_jcs(f, buf[:26])
+		testing.expectf(t, ok && s == c.want, "format_f64_jcs(0x%016x): got %q (ok=%v), want %q", c.bits, s, ok, c.want)
+		testing.expect_value(t, buf[26], u8(0xAA))
+	}
+
+	// Non-finite values and short buffers are refused.
+	for bad in ([?]f64{math.nan_f64(), math.inf_f64(1), math.inf_f64(-1)}) {
+		s, ok := spell.format_f64_jcs(bad, buf[:])
+		testing.expect(t, !ok && s == "")
+	}
+	s_short, ok_short := spell.format_f64_jcs(1.0, buf[:25])
+	testing.expect(t, !ok_short && s_short == "")
+}

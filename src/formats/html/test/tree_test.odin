@@ -443,6 +443,50 @@ when ODIN_TEST || #config(STURY_HTML_INTERNALS, false) {
 			testing.expect_value(t, err_a, html.Error(runtime.Allocator_Error.Out_Of_Memory))
 		}
 	}
+
+	@(test)
+	tree_adoption_agency_many_children_unlink :: proc(t: ^testing.T) {
+		testkit.deadline(t)
+
+		// 1. Adoption agency moving the sole element child out of `<b>` clears `.Has_Elem` so `<b>` becomes empty.
+		{
+			tree, fault := html.internal_build(transmute([]u8)string("<b><p>x</b>y</p>"), .Fragment)
+			testing.expect_value(t, fault, nil)
+			defer html.internal_tree_destroy(&tree)
+			doc_node := html.internal_node(&tree, 1)
+			html_node := html.internal_node(&tree, doc_node.first)
+			b_node := html.internal_node(&tree, html_node.first)
+			testing.expect(t, .Has_Elem not_in b_node.flags)
+			testing.expect_value(t, b_node.elem_c, u8(0))
+		}
+
+		// 2. Adoption agency over > 254 direct element children crosses the overflow map threshold cleanly in O(N) with zero leaks.
+		N :: 400
+		b := strings.builder_make(context.allocator)
+		defer strings.builder_destroy(&b)
+		strings.write_string(&b, "<b><p>")
+		for i in 0 ..< N {
+			fmt.sbprintf(&b, "<i>%d</i>", i)
+		}
+		strings.write_string(&b, "</b></p>")
+		src := transmute([]u8)strings.to_string(b)
+
+		tree, fault := html.internal_build(src, .Fragment)
+		testing.expect_value(t, fault, nil)
+		defer html.internal_tree_destroy(&tree)
+		doc_node := html.internal_node(&tree, 1)
+		html_node := html.internal_node(&tree, doc_node.first)
+		b_node := html.internal_node(&tree, html_node.first)
+		p_node := html.internal_node(&tree, b_node.next)
+		testing.expect_value(t, p_node.elem_c, u8(1))
+		fresh_b := html.internal_node(&tree, p_node.first)
+		testing.expect_value(t, fresh_b.elem_c, u8(255))
+		testing.expect_value(t, len(tree.elem_overflow), 1)
+
+		doc, berr := html.build(src, .Fragment)
+		testing.expect_value(t, berr, nil)
+		defer html.destroy(&doc)
+	}
 } else {
 	_ :: runtime
 	_ :: fmt

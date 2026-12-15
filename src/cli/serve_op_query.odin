@@ -170,12 +170,17 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	to_framing := engine.Framing.Single
 	to_render := Output_Render.None
 	to_is_json := true
+	to_jcs := false
 	if has_to {
 		to_ok: bool
-		to_spec, to_framing, to_render, to_is_json, to_ok = serve_resolve_to_spec(to_str, w, id_raw, alloc)
+		to_spec, to_framing, to_render, to_is_json, to_jcs, to_ok = serve_resolve_to_spec(to_str, w, id_raw, alloc)
 		if !to_ok { return }
 	}
 	if stream && !to_is_json {
+		if to_jcs {
+			serve_write_error(w, id_raw, "INVALID_REQUEST", `streaming is not supported with "to": "json:jcs"`, alloc = alloc)
+			return
+		}
 		if to_render != .None {
 			serve_write_error(w, id_raw, "INVALID_REQUEST", `streaming is not supported with table/markdown output`, alloc = alloc)
 			return
@@ -533,8 +538,9 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	} else {
 		te, _ := engine.entry_of_spec(to_spec)
 		no_indent := to_framing == .Lines || te.family == .Toml || te.family == .Dotenv || te.family == .Ini || te.family == .Dsv
-		if em_state.count > 1 && .Single_Doc_Write in te.caps {
-			msg := fmt.aprintf("format %q can only hold one document (query emitted %d results)", te.name, em_state.count, allocator = alloc)
+		if em_state.count > 1 && (.Single_Doc_Write in te.caps || to_jcs) {
+			to_disp := "json:jcs" if to_jcs else te.name
+			msg := fmt.aprintf("format %q can only hold one document (query emitted %d results)", to_disp, em_state.count, allocator = alloc)
 			defer delete(msg, alloc)
 			serve_write_error(w, id_raw, "RUNTIME_ERROR", msg, alloc = alloc)
 			return
@@ -564,9 +570,11 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 			}
 		} else {
 			wopts := engine.Write_Options{
-				indent  = 0 if no_indent else 2,
-				node    = target_node,
-				framing = write_framing_of(to_framing),
+				indent    = 0 if (no_indent || to_jcs) else 2,
+				node      = target_node,
+				framing   = write_framing_of(to_framing),
+				sort_keys = to_jcs,
+				jcs       = to_jcs,
 			}
 			_, werr = engine.write_to(out_w, &out_doc, to_spec, wopts, balloc)
 		}

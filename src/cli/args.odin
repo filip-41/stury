@@ -251,6 +251,8 @@ Options :: struct {
 	walked_dir:        bool,
 	has_from:          bool,
 	has_to:            bool,
+	to_jcs:            bool,
+	canonical_jcs:     bool,
 	skip_bad:          bool,
 	infer:             bool,
 	grow_header:       bool,

@@ -2,9 +2,9 @@ package xml
 
 import "base:runtime"
 import "core:container/handle_map"
-import "core:slice"
 import base_sort "stury:lib/base/sort"
 import "core:strings"
+import "stury:lib/codec/markup"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 
@@ -65,11 +65,12 @@ xml_reread_verify :: proc(ov: ^Overlay, spec: Spec, out: []u8, opts: Edit_Option
 		delete(sc.buf_b)
 		delete(sc.buf_c)
 	}
-	ok := xml_verify_docs(&exp, &built, &sc, allocator) or_return
+	has_base_ref, has_xmlns := xml_edit_ns_flags(ov)
+	ok := xml_verify_docs(&exp, &built, &sc, has_base_ref, allocator) or_return
 	if !ok {
 		return true, edit.refuse(.Invalid_Result, "edited XML reads back as a different tree structure")
 	}
-	if xml_has_xmlns_edit(ov) {
+	if has_base_ref || has_xmlns {
 		ns_ok := xml_verify_namespaces(ov, &built, &sc, allocator) or_return
 		if !ns_ok {
 			return false, edit.refuse(.Invalid_Result, "edited XML changes namespace semantics")
@@ -97,7 +98,7 @@ xml_node_scalar_text :: proc(doc: ^tape.Document, idx: tape.Node_Index, buf: ^[d
 }
 
 @(private = "file")
-xml_same_attrs :: proc(exp: ^tape.Document, ea: tape.Node_Index, built: ^tape.Document, ba: tape.Node_Index, sc: ^Xml_Verify_Scratch, alloc: runtime.Allocator) -> (same: bool, err: runtime.Allocator_Error) {
+xml_same_attrs :: proc(exp: ^tape.Document, ea: tape.Node_Index, built: ^tape.Document, ba: tape.Node_Index, sc: ^Xml_Verify_Scratch, allow_hoisted_xmlns: bool, alloc: runtime.Allocator) -> (same: bool, err: runtime.Allocator_Error) {
 	Attr_KV :: struct { k, v: string }
 	collect :: proc(doc: ^tape.Document, idx: tape.Node_Index, buf: ^[dynamic]u8, alloc: runtime.Allocator) -> (out: [dynamic]Attr_KV, err: runtime.Allocator_Error) {
 		out = make([dynamic]Attr_KV, 0, 4, alloc) or_return
@@ -131,16 +132,31 @@ xml_same_attrs :: proc(exp: ^tape.Document, ea: tape.Node_Index, built: ^tape.Do
 	defer destroy_attrs(&ea_list, alloc)
 	ba_list := collect(built, ba, &sc.buf_b, alloc) or_return
 	defer destroy_attrs(&ba_list, alloc)
-	if len(ea_list) != len(ba_list) { return false, nil }
 	less_attr :: proc(a, b: Attr_KV) -> bool {
 		return a.k < b.k || (a.k == b.k && a.v < b.v)
 	}
 	base_sort.by(ea_list[:], less_attr)
 	base_sort.by(ba_list[:], less_attr)
-	for a, i in ea_list {
-		if a.k != ba_list[i].k || a.v != ba_list[i].v { return false, nil }
+	if !allow_hoisted_xmlns {
+		if len(ea_list) != len(ba_list) { return false, nil }
+		for a, i in ea_list {
+			if a.k != ba_list[i].k || a.v != ba_list[i].v { return false, nil }
+		}
+		return true, nil
 	}
-	return true, nil
+	// When `Base_Ref` moves hoist inherited `xmlns` bindings onto `ba`, `ba_list` may carry
+	// extra `xmlns` / `xmlns:*` attrs not materialized on `ea` (checked by `xml_verify_namespaces`).
+	ei := 0
+	for b in ba_list {
+		if ei < len(ea_list) && ea_list[ei].k == b.k && ea_list[ei].v == b.v {
+			ei += 1
+		} else if markup.is_xmlns_attr(b.k) {
+			continue
+		} else {
+			return false, nil
+		}
+	}
+	return ei == len(ea_list), nil
 }
 
 @(private = "file")
@@ -184,7 +200,7 @@ xml_destroy_kvs :: proc(kvs: ^[dynamic]Xml_KV, alloc: runtime.Allocator) {
 }
 
 @(private = "file")
-xml_verify_docs :: proc(exp, built: ^tape.Document, sc: ^Xml_Verify_Scratch, alloc: runtime.Allocator) -> (ok: bool, err: runtime.Allocator_Error) {
+xml_verify_docs :: proc(exp, built: ^tape.Document, sc: ^Xml_Verify_Scratch, allow_hoisted_xmlns: bool, alloc: runtime.Allocator) -> (ok: bool, err: runtime.Allocator_Error) {
 	if len(exp.nodes) == 0 || len(built.nodes) == 0 {
 		return len(exp.nodes) == len(built.nodes), nil
 	}
@@ -201,7 +217,7 @@ xml_verify_docs :: proc(exp, built: ^tape.Document, sc: ^Xml_Verify_Scratch, all
 			continue
 		}
 		if !it.skip_attrs {
-			same_a := xml_same_attrs(exp, it.ea, built, it.ba, sc, alloc) or_return
+			same_a := xml_same_attrs(exp, it.ea, built, it.ba, sc, allow_hoisted_xmlns, alloc) or_return
 			if !same_a { return false, nil }
 		}
 		if en.kind == .Object && bn.kind < .Array {
@@ -339,22 +355,22 @@ xml_verify_docs :: proc(exp, built: ^tape.Document, sc: ^Xml_Verify_Scratch, all
 }
 
 @(private = "file")
-is_xmlns_attr_name :: proc "contextless" (name: string) -> bool {
-	return name == "xmlns" || (len(name) > 6 && name[:6] == "xmlns:")
-}
-
-@(private = "file")
-xml_has_xmlns_edit :: proc(ov: ^Overlay) -> bool {
+xml_edit_ns_flags :: proc(ov: ^Overlay) -> (has_base_ref, has_xmlns: bool) {
 	it := handle_map.dynamic_iterator_make(&ov.nodes)
 	for n in edit.dynamic_iter_next(&it) {
 		if !n.has_edits { continue }
+		if n.base_ref != tape.NO_NODE || (n.state == .Replaced && n.val.kind == .Base_Ref) {
+			has_base_ref = true
+		}
 		for f in n.facts {
-			if f.kind == .Attribute && is_xmlns_attr_name(f.attr) {
-				return true
+			if f.kind == .Attribute && markup.is_xmlns_attr(f.attr) {
+				has_xmlns = true
+				break
 			}
 		}
+		if has_base_ref && has_xmlns { break }
 	}
-	return false
+	return has_base_ref, has_xmlns
 }
 
 @(private = "file")
@@ -365,9 +381,11 @@ Ns_Binding :: struct {
 @(private = "file")
 Ns_Frame :: struct {
 	bn, ba:        tape.Node_Index,
+	h:             edit.Handle,
 	base_ns_mark:  int,
 	built_ns_mark: int,
 	skip_self_ns:  bool,
+	moved:         bool,
 	entered:       bool,
 }
 
@@ -455,6 +473,174 @@ xml_same_attr_namespaces :: proc(
 	return true, nil
 }
 
+// Pushes ancestor `xmlns:*` bindings of `node` onto `stack` from outermost to nearest.
+@(private = "file")
+push_ancestor_xmlns_bindings :: proc(doc: ^tape.Document, node: tape.Node_Index, buf: ^[dynamic]u8, stack: ^[dynamic]Ns_Binding, alloc: runtime.Allocator) -> runtime.Allocator_Error {
+	ancs := make([dynamic]tape.Node_Index, 0, 8, alloc) or_return
+	defer delete(ancs)
+	if doc.ext != nil {
+		if m, ok := &doc.ext.format.(tape.Markup_Ext); ok && len(m.scopes) > 0 {
+			lo, hi := 0, len(m.scopes)
+			for lo < hi {
+				mid := lo + (hi - lo) >> 1
+				if m.scopes[mid].node < node { lo = mid + 1 } else { hi = mid }
+			}
+			for sc := u32(lo) - 1 if lo > 0 else tape.NO_SCOPE; sc != tape.NO_SCOPE; sc = m.scopes[sc].parent {
+				s := m.scopes[sc]
+				if s.end > node && s.node != tape.ROOT {
+					append(&ancs, s.node) or_return
+				}
+			}
+			#reverse for anc in ancs {
+				push_xmlns_bindings(doc, anc, buf, stack, alloc) or_return
+			}
+			return nil
+		}
+	}
+	for cur := int(node) - 1; cur >= 1; cur -= 1 {
+		cn := tape.Node_Index(cur)
+		nd := doc.nodes[cn]
+		if nd.kind > .Plain && u64(cn) + u64(nd.n) > u64(node) {
+			if nd.kind == .Array && cur > 0 && doc.nodes[cur - 1].role == .Key { continue }
+			append(&ancs, cn) or_return
+		}
+	}
+	#reverse for anc in ancs {
+		push_xmlns_bindings(doc, anc, buf, stack, alloc) or_return
+	}
+	return nil
+}
+
+// Collects non-`#text` child elements of `obj`, unwrapping grouped `.Array` wrappers in group order.
+@(private = "file")
+xml_collect_elements :: proc(doc: ^tape.Document, obj: tape.Node_Index, buf: ^[dynamic]u8, alloc: runtime.Allocator) -> (out: [dynamic]Xml_KV, err: runtime.Allocator_Error) {
+	out = make([dynamic]Xml_KV, 0, 8, alloc) or_return
+	defer if err != nil { xml_destroy_kvs(&out, alloc) }
+	r := tape.Reader{doc = doc}
+	it, p, cerr := tape.children(r, obj, alloc, .Group)
+	if cerr != nil { return out, cerr }
+	defer tape.destroy_children(&it)
+	if p != .Found { return out, nil }
+	for {
+		kn, vn, np := tape.next_child(r, &it, .Group)
+		if np != .Found { break }
+		ks := ""
+		if kn != tape.NO_NODE {
+			s, st := tape.decode_text_into(doc, doc.nodes[kn], buf)
+			if st == .Out_Of_Memory { return out, .Out_Of_Memory }
+			if st == .Ok { ks = s }
+		}
+		if ks == tape.TEXT_KEY { continue }
+		if doc.nodes[vn].kind == .Array {
+			ait, ap, acerr := tape.children(r, vn, alloc, .Group)
+			if acerr != nil { return out, acerr }
+			defer tape.destroy_children(&ait)
+			if ap == .Found {
+				for {
+					_, ev, anp := tape.next_child(r, &ait, .Group)
+					if anp != .Found { break }
+					cp, aerr := strings.clone(ks, alloc)
+					if aerr != nil { return out, aerr }
+					if _, perr := append(&out, Xml_KV{cp, ev}); perr != nil {
+						delete(cp, alloc)
+						return out, perr
+					}
+				}
+			}
+		} else {
+			cp, aerr := strings.clone(ks, alloc)
+			if aerr != nil { return out, aerr }
+			if _, perr := append(&out, Xml_KV{cp, vn}); perr != nil {
+				delete(cp, alloc)
+				return out, perr
+			}
+		}
+	}
+	return out, nil
+}
+
+@(private = "file")
+Ns_Exp_Elem :: struct {
+	key:          string,
+	bn:           tape.Node_Index,
+	h:            edit.Handle,
+	skip_self_ns: bool,
+	moved:        bool,
+}
+
+@(private = "file")
+ns_add_handle_child :: proc(
+	ov: ^Overlay,
+	key: string,
+	ch: edit.Handle,
+	base_val: tape.Node_Index,
+	skip_self: bool,
+	expected: ^[dynamic]Ns_Exp_Elem,
+) -> runtime.Allocator_Error {
+	if key == tape.TEXT_KEY { return nil }
+	if ch == edit.NO_HANDLE {
+		append(expected, Ns_Exp_Elem{key = key, bn = base_val, skip_self_ns = skip_self}) or_return
+		return nil
+	}
+	cn, cok := edit.get_node(ov, ch)
+	if !cok {
+		append(expected, Ns_Exp_Elem{key = key, bn = tape.NO_NODE}) or_return
+		return nil
+	}
+	if cn.state == .Replaced && cn.val.kind == .Array {
+		for eh in cn.elems {
+			en, eok := edit.get_node(ov, eh)
+			if !eok {
+				append(expected, Ns_Exp_Elem{key = key, bn = tape.NO_NODE}) or_return
+				continue
+			}
+			src_bn := edit.node_base_container(en)
+			append(expected, Ns_Exp_Elem{key = key, bn = src_bn, h = eh, moved = src_bn != tape.NO_NODE}) or_return
+		}
+		return nil
+	}
+	src_bn := edit.node_base_container(cn)
+	moved := src_bn != tape.NO_NODE && (cn.base_ref != tape.NO_NODE || (cn.state == .Replaced && cn.val.kind == .Base_Ref)) && src_bn != cn.base
+	append(expected, Ns_Exp_Elem{key = key, bn = src_bn, h = ch, skip_self_ns = skip_self, moved = moved}) or_return
+	return nil
+}
+
+@(private = "file")
+ns_add_base_child :: proc(
+	ov: ^Overlay,
+	base: ^tape.Document,
+	kv: Xml_KV,
+	eff_key: string,
+	renamed: bool,
+	expected: ^[dynamic]Ns_Exp_Elem,
+	alloc: runtime.Allocator,
+) -> runtime.Allocator_Error {
+	if eff_key == tape.TEXT_KEY { return nil }
+	if ch, ch_n, has_ch := edit.find_edited_child(ov, kv.node); has_ch && (ch_n.state == .Replaced || ch_n.base_ref != tape.NO_NODE) {
+		return ns_add_handle_child(ov, eff_key, ch, kv.node, renamed, expected)
+	}
+	if base.nodes[kv.node].kind == .Array {
+		ar := tape.Reader{doc = base}
+		ait, ap, acerr := tape.children(ar, kv.node, alloc, .Group)
+		if acerr != nil { return acerr }
+		defer tape.destroy_children(&ait)
+		if ap == .Found {
+			for {
+				_, ev, anp := tape.next_child(ar, &ait, .Group)
+				if anp != .Found { break }
+				if ev_h, _, has_ev := edit.find_edited_child(ov, ev); has_ev {
+					ns_add_handle_child(ov, eff_key, ev_h, ev, renamed, expected) or_return
+				} else {
+					append(expected, Ns_Exp_Elem{key = eff_key, bn = ev, skip_self_ns = renamed}) or_return
+				}
+			}
+		}
+		return nil
+	}
+	append(expected, Ns_Exp_Elem{key = eff_key, bn = kv.node, skip_self_ns = renamed}) or_return
+	return nil
+}
+
 // Verifies that every surviving base element and surviving prefixed attribute resolves to the exact same
 // namespace URI in `built` as in `ov.base`.
 @(private = "file")
@@ -478,12 +664,6 @@ xml_verify_namespaces :: proc(ov: ^Overlay, built: ^tape.Document, sc: ^Xml_Veri
 	defer delete(work)
 	append(&work, Ns_Frame{bn = tape.ROOT, ba = tape.ROOT}) or_return
 
-	Exp_Elem :: struct {
-		key:          string,
-		bn:           tape.Node_Index,
-		skip_self_ns: bool,
-	}
-
 	for len(work) > 0 {
 		top := &work[len(work) - 1]
 		if top.entered {
@@ -496,158 +676,131 @@ xml_verify_namespaces :: proc(ov: ^Overlay, built: ^tape.Document, sc: ^Xml_Veri
 		top.base_ns_mark = len(base_ns)
 		top.built_ns_mark = len(built_ns)
 
-		bn, ba, skip_self := top.bn, top.ba, top.skip_self_ns
+		bn, ba, h, skip_self := top.bn, top.ba, top.h, top.skip_self_ns
 		if bn != tape.ROOT {
-			push_xmlns_bindings(base, bn, &sc.buf_a, &base_ns, alloc) or_return
+			if top.moved && bn != tape.NO_NODE {
+				push_ancestor_xmlns_bindings(base, bn, &sc.buf_a, &base_ns, alloc) or_return
+			}
+			if bn != tape.NO_NODE {
+				push_xmlns_bindings(base, bn, &sc.buf_a, &base_ns, alloc) or_return
+			}
 			push_xmlns_bindings(built, ba, &sc.buf_b, &built_ns, alloc) or_return
-			if !skip_self {
-				bu, bp := tape.namespace(base, bn)
-				au, ap := tape.namespace(built, ba)
-				if bp != ap || bu != au {
+			if bn != tape.NO_NODE {
+				if !skip_self {
+					bu, bp := tape.namespace(base, bn)
+					au, ap := tape.namespace(built, ba)
+					if bp != ap || bu != au {
+						return false, nil
+					}
+				}
+				attrs_ok := xml_same_attr_namespaces(base, built, bn, ba, base_ns[:], built_ns[:], sc) or_return
+				if !attrs_ok {
 					return false, nil
 				}
 			}
-			attrs_ok := xml_same_attr_namespaces(base, built, bn, ba, base_ns[:], built_ns[:], sc) or_return
-			if !attrs_ok {
-				return false, nil
-			}
 		}
 
-		if base.nodes[bn].kind != .Object || built.nodes[ba].kind != .Object {
+		if (bn != tape.NO_NODE && base.nodes[bn].kind != .Object) || built.nodes[ba].kind != .Object {
+			continue
+		}
+		if bn == tape.NO_NODE && (h == edit.NO_HANDLE || edit.node_kind(ov, h) != .Object) {
 			continue
 		}
 
-		base_kids := xml_collect_children(base, bn, &sc.buf_a, alloc) or_return
-		defer xml_destroy_kvs(&base_kids, alloc)
-		built_kids := xml_collect_children(built, ba, &sc.buf_b, alloc) or_return
+		built_kids := xml_collect_elements(built, ba, &sc.buf_b, alloc) or_return
 		defer xml_destroy_kvs(&built_kids, alloc)
 
-		d: ^edit.Container_Delta
-		if _, cn, has_ed := edit.find_edited_child(ov, bn); has_ed && cn.state == .Container_Delta {
-			d = cn.delta
-		}
-
-		expected := make([dynamic]Exp_Elem, 0, len(base_kids), alloc) or_return
+		expected := make([dynamic]Ns_Exp_Elem, 0, len(built_kids), alloc) or_return
 		defer delete(expected)
-		replaced_groups := make([dynamic]string, 0, 2, alloc) or_return
-		defer delete(replaced_groups)
 
-		add_base_child :: proc(
-			ov: ^Overlay,
-			base: ^tape.Document,
-			kv: Xml_KV,
-			eff_key: string,
-			renamed: bool,
-			expected: ^[dynamic]Exp_Elem,
-			replaced_groups: ^[dynamic]string,
-			alloc: runtime.Allocator,
-		) -> runtime.Allocator_Error {
-			if eff_key == tape.TEXT_KEY { return nil }
-			if slice.contains(replaced_groups[:], eff_key) { return nil }
-			if _, ch_n, has_ch := edit.find_edited_child(ov, kv.node); has_ch && ch_n.state == .Replaced {
-				if ch_n.val.kind == .Array {
-					append(replaced_groups, eff_key) or_return
-					return nil
-				}
-				append(expected, Exp_Elem{key = eff_key, bn = tape.NO_NODE}) or_return
-				return nil
-			}
-			if base.nodes[kv.node].kind == .Array {
-				ar := tape.Reader{doc = base}
-				ait, ap, acerr := tape.children(ar, kv.node, alloc, .Group)
-				if acerr != nil { return acerr }
-				defer tape.destroy_children(&ait)
-				if ap == .Found {
-					for {
-						_, ev, anp := tape.next_child(ar, &ait, .Group)
-						if anp != .Found { break }
-						ev_bn := ev
-						if _, ev_n, has_ev := edit.find_edited_child(ov, ev); has_ev && ev_n.state == .Replaced {
-							ev_bn = tape.NO_NODE
-						}
-						append(expected, Exp_Elem{key = eff_key, bn = ev_bn, skip_self_ns = renamed}) or_return
-					}
-				}
-				return nil
-			}
-			append(expected, Exp_Elem{key = eff_key, bn = kv.node, skip_self_ns = renamed}) or_return
-			return nil
-		}
+		ms: []edit.Effective_Member
+		owned_keys: []string
+		defer edit.destroy_effective_members(ms, owned_keys, alloc)
+		base_kids: [dynamic]Xml_KV
+		defer xml_destroy_kvs(&base_kids, alloc)
 
-		add_ins_child :: proc(
-			ov: ^Overlay,
-			ins: edit.Member_Insert,
-			expected: ^[dynamic]Exp_Elem,
-			replaced_groups: ^[dynamic]string,
-		) -> runtime.Allocator_Error {
-			if ins.key == tape.TEXT_KEY { return nil }
-			if ins_n, ok_in := edit.get_node(ov, ins.value); ok_in && ins_n.state == .Replaced && ins_n.val.kind == .Array {
-				if !slice.contains(replaced_groups[:], ins.key) {
-					append(replaced_groups, ins.key) or_return
-				}
-				return nil
-			}
-			append(expected, Exp_Elem{key = ins.key, bn = tape.NO_NODE}) or_return
-			return nil
-		}
-
-		if d != nil && len(d.order) > 0 {
-			n_base := len(base_kids)
-			for slot in d.order {
-				si := int(slot)
-				if si < n_base {
-					kv := base_kids[si]
-					del, ren_to, ren := edit.base_delta_status(d, kv.key, slot, true)
-					if del { continue }
-					eff_key := ren_to if ren else kv.key
-					add_base_child(ov, base, kv, eff_key, ren, &expected, &replaced_groups, alloc) or_return
-				} else {
-					ii := si - n_base
-					if ii < len(d.inserted_members) {
-						add_ins_child(ov, d.inserted_members[ii], &expected, &replaced_groups) or_return
-					}
-				}
+		if bn == tape.NO_NODE {
+			ms, owned_keys = edit.effective_members(ov, h, alloc) or_return
+			for m in ms {
+				ns_add_handle_child(ov, m.key, m.handle, m.base_val, false, &expected) or_return
 			}
 		} else {
-			for kv, bi in base_kids {
-				if d != nil {
-					for ins in d.inserted_members {
-						if ins.at == bi {
-							add_ins_child(ov, ins, &expected, &replaced_groups) or_return
+			base_kids = xml_collect_children(base, bn, &sc.buf_a, alloc) or_return
+
+			d: ^edit.Container_Delta
+			if h != edit.NO_HANDLE {
+				if hn, hok := edit.get_node(ov, h); hok && hn.state == .Container_Delta {
+					d = hn.delta
+				}
+			} else if _, cn, has_ed := edit.find_edited_child(ov, bn); has_ed && cn.state == .Container_Delta {
+				d = cn.delta
+			}
+
+			if d != nil && len(d.order) > 0 {
+				n_base := len(base_kids)
+				for slot in d.order {
+					si := int(slot)
+					if si < n_base {
+						kv := base_kids[si]
+						del, ren_to, ren := edit.base_delta_status(d, kv.key, slot, true)
+						if del { continue }
+						eff_key := ren_to if ren else kv.key
+						ns_add_base_child(ov, base, kv, eff_key, ren, &expected, alloc) or_return
+					} else {
+						ii := si - n_base
+						if ii < len(d.inserted_members) {
+							ins := d.inserted_members[ii]
+							ns_add_handle_child(ov, ins.key, ins.value, tape.NO_NODE, false, &expected) or_return
 						}
 					}
-					del, ren_to, ren := edit.base_delta_status(d, kv.key, u32(bi), true)
-					if del { continue }
-					eff_key := ren_to if ren else kv.key
-					add_base_child(ov, base, kv, eff_key, ren, &expected, &replaced_groups, alloc) or_return
-				} else {
-					add_base_child(ov, base, kv, kv.key, false, &expected, &replaced_groups, alloc) or_return
 				}
-			}
-			if d != nil {
-				for ins in d.inserted_members {
-					if ins.at < 0 || ins.at >= len(base_kids) {
-						add_ins_child(ov, ins, &expected, &replaced_groups) or_return
+			} else {
+				for kv, bi in base_kids {
+					if d != nil {
+						for ins in d.inserted_members {
+							if ins.at == bi {
+								ns_add_handle_child(ov, ins.key, ins.value, tape.NO_NODE, false, &expected) or_return
+							}
+						}
+						del, ren_to, ren := edit.base_delta_status(d, kv.key, u32(bi), true)
+						if del { continue }
+						eff_key := ren_to if ren else kv.key
+						ns_add_base_child(ov, base, kv, eff_key, ren, &expected, alloc) or_return
+					} else {
+						ns_add_base_child(ov, base, kv, kv.key, false, &expected, alloc) or_return
+					}
+				}
+				if d != nil {
+					for ins in d.inserted_members {
+						if ins.at < 0 || ins.at >= len(base_kids) {
+							ns_add_handle_child(ov, ins.key, ins.value, tape.NO_NODE, false, &expected) or_return
+						}
 					}
 				}
 			}
 		}
 
-		// Pair `expected` elements with non-`#text`, non-replaced-group elements of `built_kids`.
+		// Pair each `expected` element with the next unused `built_kids` element of the same tag name in O(M).
+		head_by_key := make(map[string]int, len(built_kids), alloc) or_return
+		defer delete(head_by_key)
+		next_same := make([]int, len(built_kids), alloc) or_return
+		defer delete(next_same, alloc)
+		for i := len(built_kids) - 1; i >= 0; i -= 1 {
+			k := built_kids[i].key
+			prev_head, has := head_by_key[k]
+			next_same[i] = prev_head if has else -1
+			if _, merr := map_insert(&head_by_key, k, i); merr != nil {
+				return false, merr
+			}
+		}
 		pairs := make([dynamic]Ns_Frame, 0, len(expected), alloc) or_return
 		defer delete(pairs)
-		ei := 0
-		for bkv in built_kids {
-			if bkv.key == tape.TEXT_KEY || slice.contains(replaced_groups[:], bkv.key) {
-				continue
-			}
-			if ei >= len(expected) || expected[ei].key != bkv.key {
-				break
-			}
-			ex := expected[ei]
-			ei += 1
-			if ex.bn != tape.NO_NODE {
-				append(&pairs, Ns_Frame{bn = ex.bn, ba = bkv.node, skip_self_ns = ex.skip_self_ns}) or_return
+		for ex in expected {
+			if idx, has := head_by_key[ex.key]; has && idx >= 0 {
+				head_by_key[ex.key] = next_same[idx]
+				if ex.bn != tape.NO_NODE || ex.h != edit.NO_HANDLE {
+					append(&pairs, Ns_Frame{bn = ex.bn, ba = built_kids[idx].node, h = ex.h, skip_self_ns = ex.skip_self_ns, moved = ex.moved}) or_return
+				}
 			}
 		}
 		for i := len(pairs) - 1; i >= 0; i -= 1 {

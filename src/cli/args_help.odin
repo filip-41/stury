@@ -212,7 +212,7 @@ root_flag_group :: proc "contextless" (f: Comp_Flag) -> Root_Help_Group {
 		return .Budgets
 	case "schema", "schema-ref", "schema-draft", "format-assert", "no-format", "config", "no-config",
 	     "report", "redact", "baseline", "update-baseline", "no-baseline", "baseline-root",
-	     "max-errors", "old-schema", "new-schema", "table", "explain-config":
+	     "max-errors", "old-schema", "new-schema", "table", "explain-config", "canonical-jcs":
 		return .Checks_CI
 	case "in-place", "recursive", "yes", "check", "diff", "range", "reflow", "edit-anchors", "overwrite-formulas", "edit-docs",
 	     "patch", "merge-patch", "emit-patch", "emit-merge-patch", "json",
@@ -297,7 +297,7 @@ topic_flag_relevant :: proc "contextless" (topic: Help_Topic, long: string) -> b
 		switch long {
 		case "seq", "non-finite", "encoding-lossy", "compact-output", "indent", "tab",
 		     "sort-keys", "ascii-output", "color-output", "monochrome-output", "raw-output",
-		     "join-output", "raw-output0", "unbuffered", "with", "where", "path-out", "stream", "stream-errors":
+		     "join-output", "raw-output0", "unbuffered", "with", "where", "path-out", "stream", "stream-errors", "canonical-jcs":
 			return true
 		}
 	case .Csv:
@@ -355,7 +355,7 @@ topic_flag_relevant :: proc "contextless" (topic: Help_Topic, long: string) -> b
 write_format_topic :: proc(w: io.Writer, topic: Help_Topic, width: int) -> bool {
 	head := ""
 	#partial switch topic {
-	case .Json:     head = "JSON / JSONC / JSON5 / NDJSON input and output\n"
+	case .Json:     head = "JSON / JSONC / JSON5 / NDJSON / JCS input and output\n"
 	case .Csv:      head = "CSV / TSV / plain delimited input and output\n"
 	case .Yaml:     head = "YAML 1.2 input and output (merge keys via --from yaml:merge or --yaml-schema 1.1)\n"
 	case .Xml:      head = "XML 1.0 input and output\n"

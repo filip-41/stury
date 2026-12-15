@@ -803,25 +803,28 @@ serve_resolve_to_spec :: proc(
 	w: ^Serve_Writer,
 	id_raw: string,
 	alloc: runtime.Allocator,
-) -> (sp: engine.Spec, fr: engine.Framing, rend: Output_Render, is_json: bool, ok: bool) {
+) -> (sp: engine.Spec, fr: engine.Framing, rend: Output_Render, is_json: bool, to_jcs: bool, ok: bool) {
+	if strings.equal_fold(to_str, "json:jcs") {
+		return engine.spec_of_id(.Json), .Single, .None, false, true, true
+	}
 	if rk, is_r := parse_output_render(to_str); is_r {
-		return nil, .Single, rk, false, true
+		return nil, .Single, rk, false, false, true
 	}
 	psp, pfr, pok := parse_format(to_str)
 	if !pok {
 		msg := fmt.aprintf("unsupported output format %q", to_str, allocator = alloc)
 		defer delete(msg, alloc)
 		serve_write_error(w, id_raw, "UNSUPPORTED_FORMAT", msg, alloc = alloc)
-		return nil, .Single, .None, false, false
+		return nil, .Single, .None, false, false, false
 	}
 	te, _ := engine.entry_of_spec(psp)
 	if te.binary {
 		msg := fmt.aprintf("binary output format %q is not supported over NDJSON", to_str, allocator = alloc)
 		defer delete(msg, alloc)
 		serve_write_error(w, id_raw, "UNSUPPORTED_FORMAT", msg, alloc = alloc)
-		return nil, .Single, .None, false, false
+		return nil, .Single, .None, false, false, false
 	}
-	return psp, pfr, .None, te.id == .Json && pfr == .Single, true
+	return psp, pfr, .None, te.id == .Json && pfr == .Single, false, true
 }
 
 // Builds a tape document for a `serve` request and reports memory/parse errors directly to `w`.

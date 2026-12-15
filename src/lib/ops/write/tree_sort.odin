@@ -3,6 +3,7 @@ package write
 import "base:intrinsics"
 import "base:runtime"
 import "core:slice"
+import "core:unicode/utf8"
 import "stury:lib/core/tape"
 
 // Object key sorting for `Tree` (`sort_keys`, CBOR `length_first`, and `no_dups`).
@@ -25,6 +26,51 @@ name_less :: #force_inline proc "contextless" (a, b: string) -> bool #no_bounds_
 		}
 	}
 	return len(a) < len(b)
+}
+
+@(private = "file", require_results)
+utf16_sort_key :: #force_inline proc "contextless" (r: rune) -> u32 {
+	if u32(r) < 0x10000 {
+		return u32(r) << 16
+	}
+	cp := u32(r) - 0x10000
+	return ((0xD800 + (cp >> 10)) << 16) | (0xDC00 + (cp & 0x3FF))
+}
+
+// RFC 8785 §3.2.3 UTF-16 code-unit order directly over UTF-8 key bytes without allocation.
+@(require_results)
+name_less_utf16 :: proc "contextless" (a, b: string) -> bool #no_bounds_check {
+	n := min(len(a), len(b))
+	i := 0
+	for ; i + 8 <= n; i += 8 {
+		x := intrinsics.unaligned_load((^u64be)(raw_data(a)[i:]))
+		y := intrinsics.unaligned_load((^u64be)(raw_data(b)[i:]))
+		if x != y {
+			break
+		}
+	}
+	for i < n && a[i] == b[i] {
+		i += 1
+	}
+	if i == n {
+		return len(a) < len(b)
+	}
+	// Rewind to the shared UTF-8 starter byte so multi-byte and surrogate boundaries align.
+	for i > 0 && (a[i] & 0xC0) == 0x80 {
+		i -= 1
+	}
+	ia, ib := i, i
+	for ia < len(a) && ib < len(b) {
+		ra, sa := utf8.decode_rune_in_string(a[ia:])
+		rb, sb := utf8.decode_rune_in_string(b[ib:])
+		ka, kb := utf16_sort_key(ra), utf16_sort_key(rb)
+		if ka != kb {
+			return ka < kb
+		}
+		ia += sa
+		ib += sb
+	}
+	return len(a) - ia < len(b) - ib
 }
 
 // A member's place in a sort: the first eight bytes of its name, big-endian and zero-padded, decide most compares.
@@ -54,21 +100,29 @@ name_prefix :: #force_inline proc "contextless" (s: string) -> u64 #no_bounds_ch
 }
 
 @(private = "file")
-rank_less :: #force_inline proc "contextless" (a, b: Rank, $LENGTH_FIRST: bool) -> bool {
+rank_less :: #force_inline proc "contextless" (a, b: Rank, $LENGTH_FIRST: bool, $UTF16: bool) -> bool {
 	when LENGTH_FIRST {
 		if len(a.name) != len(b.name) {
 			return len(a.name) < len(b.name)
 		}
 	}
-	if a.key != b.key {
-		return a.key < b.key
+	when UTF16 {
+		// Byte-prefix comparison matches UTF-16 order only while both prefixes are pure ASCII.
+		if ((a.key | b.key) & 0x8080_8080_8080_8080) == 0 && a.key != b.key {
+			return a.key < b.key
+		}
+		return name_less_utf16(a.name, b.name)
+	} else {
+		if a.key != b.key {
+			return a.key < b.key
+		}
+		return name_less(a.name, b.name)
 	}
-	return name_less(a.name, b.name)
 }
 
 @(private = "file")
-sort_ranks :: #force_inline proc(order: []Rank, $LENGTH_FIRST: bool) {
-	slice.stable_sort_by(order, proc(a, b: Rank) -> bool { return rank_less(a, b, LENGTH_FIRST) })
+sort_ranks :: #force_inline proc(order: []Rank, $LENGTH_FIRST: bool, $UTF16: bool) {
+	slice.stable_sort_by(order, proc(a, b: Rank) -> bool { return rank_less(a, b, LENGTH_FIRST, UTF16) })
 }
 
 // Collects and sorts object members of `f` into `w.pairs[f.pairs_lo:]`; sets `w.err` and halts walk on failure.
@@ -178,9 +232,11 @@ sort_members :: #force_no_inline proc(w: ^Tree, f: ^Frame) -> bool {
 		}
 	}
 	if w.length_first {
-		sort_ranks(order, true)
+		sort_ranks(order, true, false)
+	} else if w.utf16_sort {
+		sort_ranks(order, false, true)
 	} else {
-		sort_ranks(order, false)
+		sort_ranks(order, false, false)
 	}
 	// Reorder `members` in place by following permutation cycles in `order[i].at`.
 	for i in 0 ..< n {

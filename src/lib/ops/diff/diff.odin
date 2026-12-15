@@ -143,10 +143,11 @@ Differ :: struct {
 	eq_stack:      [dynamic]Eq_Frame,
 	named:         []bool,
 	work:          int,
-	active_facts:  tape.Facts,
-	truncated:     bool,
-	too_deep:      bool,
-	has_nan:       bool,
+	active_facts:       tape.Facts,
+	truncated:          bool,
+	too_deep:           bool,
+	has_nan:            bool,
+	explicit_max_edits: bool,
 }
 
 @(private = "file")
@@ -232,6 +233,7 @@ open_differ :: proc(d: ^Differ, a, b: ^tape.Document, opts: Options, allocator: 
 	d.scratch_gate = {inner = mem.dynamic_arena_allocator(&d.scratch_arena)}
 	d.scratch = {procedure = scratch_gate_proc, data = &d.scratch_gate}
 
+	d.explicit_max_edits = opts.max_edits > 0
 	if d.opts.max_edits <= 0 {
 		d.opts.max_edits = DEFAULT_MAX_EDITS
 	}
@@ -415,7 +417,7 @@ walk_diff :: proc(d: ^Differ, root_a, root_b: tape.Node_Index) -> Error {
 				return nil
 			}
 			push_array_tasks(d, &stack, a, b, depth, rule, rule_idx, keyed) or_return
-		case !vals_equal_exact(d, a, b, depth):
+		case !vals_equal_exact(d, a, b, depth, 0, 1):
 			if d.scratch_gate.failed {
 				return .Out_Of_Memory
 			}
@@ -528,7 +530,7 @@ push_array_tasks :: proc(d: ^Differ, stack: ^[dynamic]Walk_Task, a, b: Val, dept
 		for i := max(len(xs), len(ys)) - 1; i >= 0; i -= 1 {
 			if i < len(xs) && i < len(ys) {
 				x, y := xs[i], ys[i]
-				if ha := h0[x]; ha != 0 && ha == h1[y] && vals_equal_exact(d, val_node(x), val_node(y), depth + 1) && (d.active_facts == {} || quiet(d, val_node(x), val_node(y))) {
+				if ha := h0[x]; ha != 0 && ha == h1[y] && vals_equal_exact(d, val_node(x), val_node(y), depth + 1, 0, 1) && (d.active_facts == {} || quiet(d, val_node(x), val_node(y))) {
 					continue
 				}
 				if d.scratch_gate.failed {
@@ -541,7 +543,9 @@ push_array_tasks :: proc(d: ^Differ, stack: ^[dynamic]Walk_Task, a, b: Val, dept
 			push_elem_pair(stack, xs, ys, i if i < len(xs) else -1, i if i < len(ys) else -1, depth) or_return
 		}
 	case:
-		removed, added, ok := sequence_edits(d, xs, ys, depth) or_return
+		rem_buf: [HIGH_FANOUT_CUTOFF]bool
+		add_buf: [HIGH_FANOUT_CUTOFF]bool
+		removed, added, seq, has_seq, ok := sequence_edits(d, xs, ys, depth, rem_buf[:], add_buf[:]) or_return
 		if d.too_deep {
 			return nil
 		}
@@ -550,28 +554,65 @@ push_array_tasks :: proc(d: ^Differ, stack: ^[dynamic]Walk_Task, a, b: Val, dept
 			d.truncated = true
 			return nil
 		}
+		if len(xs) == 0 {
+			for j := len(ys) - 1; j >= 0; j -= 1 {
+				push_elem_pair(stack, xs, ys, -1, j, depth) or_return
+			}
+			return nil
+		}
+		if len(ys) == 0 {
+			for i := len(xs) - 1; i >= 0; i -= 1 {
+				push_elem_pair(stack, xs, ys, i, -1, depth) or_return
+			}
+			return nil
+		}
 		base := len(stack)
 		i, j := 0, 0
-		for i < len(xs) || j < len(ys) {
-			if i < len(xs) && j < len(ys) && !removed[i] && !added[j] {
-				if d.active_facts != {} && !quiet(d, val_node(xs[i]), val_node(ys[j])) {
-					push_elem_pair(stack, xs, ys, i, j, depth) or_return
+		if !has_seq {
+			for i < len(xs) || j < len(ys) {
+				if i < len(xs) && j < len(ys) && !removed[i] && !added[j] {
+					if d.active_facts != {} && !quiet(d, val_node(xs[i]), val_node(ys[j])) {
+						push_elem_pair(stack, xs, ys, i, j, depth) or_return
+					}
+					i, j = i + 1, j + 1
+					continue
 				}
-				i, j = i + 1, j + 1
-				continue
+				lo_i, lo_j := i, j
+				for i < len(xs) && removed[i] {
+					i += 1
+				}
+				for j < len(ys) && added[j] {
+					j += 1
+				}
+				if i == lo_i && j == lo_j {
+					break
+				}
+				for k in 0 ..< max(i - lo_i, j - lo_j) {
+					push_elem_pair(stack, xs, ys, lo_i + k if lo_i + k < i else -1, lo_j + k if lo_j + k < j else -1, depth) or_return
+				}
 			}
-			lo_i, lo_j := i, j
-			for i < len(xs) && removed[i] {
-				i += 1
-			}
-			for j < len(ys) && added[j] {
-				j += 1
-			}
-			if i == lo_i && j == lo_j {
-				break
-			}
-			for k in 0 ..< max(i - lo_i, j - lo_j) {
-				push_elem_pair(stack, xs, ys, lo_i + k if lo_i + k < i else -1, lo_j + k if lo_j + k < j else -1, depth) or_return
+		} else {
+			for i < len(xs) || j < len(ys) {
+				if i < len(xs) && j < len(ys) && seq.pair_y[i] == j && seq.pair_x[j] == i {
+					if !seq.exact[j] || (d.active_facts != {} && !quiet(d, val_node(xs[i]), val_node(ys[j]))) {
+						push_elem_pair(stack, xs, ys, i, j, depth) or_return
+					}
+					i, j = i + 1, j + 1
+					continue
+				}
+				lo_i, lo_j := i, j
+				for i < len(xs) && seq.pair_y[i] < 0 {
+					i += 1
+				}
+				for j < len(ys) && seq.pair_x[j] < 0 {
+					j += 1
+				}
+				if i == lo_i && j == lo_j {
+					break
+				}
+				for k in 0 ..< max(i - lo_i, j - lo_j) {
+					push_elem_pair(stack, xs, ys, lo_i + k if lo_i + k < i else -1, lo_j + k if lo_j + k < j else -1, depth) or_return
+				}
 			}
 		}
 		slice.reverse(stack[base:])

@@ -252,7 +252,7 @@ member_end :: proc "contextless" (cx: ^Cx, it: Item, col: int) -> u64 #no_bounds
 		for r < u64(len(src)) && blank_line(src, r) { r = edit.next_line(src, r) }
 		i := r
 		for i < u64(len(src)) && (src[i] == ' ' || src[i] == '\t') { i += 1 }
-		if r >= u64(len(src)) || i >= u64(len(src)) || src[i] != '#' || int(i - r) <= col { return q }
+		if r >= u64(len(src)) || i >= u64(len(src)) || src[i] != '#' || int(i - r) <= col || (r > q && !is_block(cx, it.value)) { return q }
 		q = edit.next_line(src, r)
 	}
 }

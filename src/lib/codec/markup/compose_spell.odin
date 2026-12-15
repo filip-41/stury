@@ -30,6 +30,11 @@ Spell_Flag :: enum u8 {
 Spell_Flags :: bit_set[Spell_Flag; u8]
 
 @(private)
+Xmlns_Binding :: struct {
+	name, val: string,
+}
+
+@(private)
 Spell_Frame :: struct {
 	op:            Spell_Op,
 	flags:         Spell_Flags,
@@ -38,7 +43,252 @@ Spell_Frame :: struct {
 	base_node:     tape.Node_Index,
 	vn:            ^edit.Edit_Node,
 	bv:            tape.Node_Index,
-	content_start: int,
+	content_start:     int,
+	dest_parent:       tape.Node_Index,
+	dest_include_self: bool,
+	dest_ns_ready:     bool,
+	dest_ns:           []Xmlns_Binding,
+}
+
+// True for `xmlns` and `xmlns:*` namespace binding attribute names.
+is_xmlns_attr :: proc "contextless" (name: string) -> bool {
+	return name == "xmlns" || (len(name) > 6 && name[:6] == "xmlns:")
+}
+
+@(private = "file")
+decode_fact_attr :: proc(cx: ^Markup_Cx, bf: tape.Fact) -> (name, val: string, err: edit.Error) {
+	kt, vt := tape.attribute(cx.doc, bf)
+	an_tmp := edit.decode_token_text_tmp(cx.doc, kt, cx.allocator) or_return
+	av_tmp := edit.decode_token_text_tmp(cx.doc, vt, cx.allocator) or_return
+	return an_tmp.text, av_tmp.text, nil
+}
+
+@(private)
+find_xmlns_binding :: proc "contextless" (list: []Xmlns_Binding, name: string) -> (int, bool) {
+	for b, i in list {
+		if b.name == name { return i, true }
+	}
+	return 0, false
+}
+
+@(private = "file")
+node_has_fact_attr :: proc "contextless" (vn: ^edit.Edit_Node, name: string) -> (present, deleted: bool, val: string) {
+	if vn == nil { return false, false, "" }
+	for f in vn.facts {
+		if f.kind == .Attribute && f.attr == name {
+			if f.deleted || len(f.values) == 0 {
+				return true, true, ""
+			}
+			return true, false, f.values[0]
+		}
+	}
+	return false, false, ""
+}
+
+@(private = "file")
+add_scope_xmlns :: proc(cx: ^Markup_Cx, anc: tape.Node_Index, on: ^edit.Edit_Node, out: ^[dynamic]Xmlns_Binding) -> edit.Error {
+	if on != nil {
+		for nf in on.facts {
+			if nf.kind == .Attribute && is_xmlns_attr(nf.attr) && !nf.deleted && len(nf.values) > 0 {
+				if _, exists := find_xmlns_binding(out^[:], nf.attr); !exists {
+					append(out, Xmlns_Binding{name = nf.attr, val = nf.values[0]}) or_return
+				}
+			}
+		}
+	}
+	for bf in tape.facts_of(cx.doc, anc) {
+		if bf.kind != .Attribute { continue }
+		an, av := decode_fact_attr(cx, bf) or_return
+		if !is_xmlns_attr(an) { continue }
+		if pres, del, _ := node_has_fact_attr(on, an); pres && del { continue }
+		if _, exists := find_xmlns_binding(out^[:], an); !exists {
+			append(out, Xmlns_Binding{name = an, val = av}) or_return
+		}
+	}
+	return nil
+}
+
+@(private = "file")
+collect_doc_xmlns_scopes :: proc(
+	cx: ^Markup_Cx,
+	node: tape.Node_Index,
+	include_self: bool,
+	ov_ancs: []tape.Node_Index,
+	out: ^[dynamic]Xmlns_Binding,
+) -> edit.Error {
+	oi := 0
+	flush_ov_above :: proc(cx: ^Markup_Cx, min_node: tape.Node_Index, ov_ancs: []tape.Node_Index, oi: ^int, out: ^[dynamic]Xmlns_Binding) -> edit.Error {
+		for oi^ < len(ov_ancs) && ov_ancs[oi^] > min_node {
+			anc := ov_ancs[oi^]
+			oi^ += 1
+			_, on, _ := edit.find_edited_child(cx.ov, anc)
+			add_scope_xmlns(cx, anc, on, out) or_return
+		}
+		return nil
+	}
+
+	if cx.doc.ext != nil {
+		if m, ok := &cx.doc.ext.format.(tape.Markup_Ext); ok && len(m.scopes) > 0 {
+			lo, hi := 0, len(m.scopes)
+			for lo < hi {
+				mid := lo + (hi - lo) >> 1
+				if (m.scopes[mid].node <= node if include_self else m.scopes[mid].node < node) {
+					lo = mid + 1
+				} else {
+					hi = mid
+				}
+			}
+			for sc := u32(lo) - 1 if lo > 0 else tape.NO_SCOPE; sc != tape.NO_SCOPE; sc = m.scopes[sc].parent {
+				s := m.scopes[sc]
+				if (s.node == node || s.end > node) && s.node != tape.ROOT {
+					flush_ov_above(cx, s.node, ov_ancs, &oi, out) or_return
+					on: ^edit.Edit_Node
+					if oi < len(ov_ancs) && ov_ancs[oi] == s.node {
+						_, on, _ = edit.find_edited_child(cx.ov, s.node)
+						oi += 1
+					}
+					add_scope_xmlns(cx, s.node, on, out) or_return
+				}
+			}
+			flush_ov_above(cx, 0, ov_ancs, &oi, out) or_return
+			return nil
+		}
+	}
+	if .Attribute in cx.doc.present {
+		// Fallback when `Markup_Ext.scopes` is absent: scan `cx.doc.facts` backwards by node.
+		i := len(cx.doc.facts)
+		for lo := 0; lo < i; {
+			mid := lo + (i - lo) >> 1
+			if (cx.doc.facts[mid].node <= node if include_self else cx.doc.facts[mid].node < node) {
+				lo = mid + 1
+			} else {
+				i = mid
+			}
+		}
+		for i > 0 {
+			fn := cx.doc.facts[i - 1].node
+			first := i - 1
+			for first > 0 && cx.doc.facts[first - 1].node == fn { first -= 1 }
+			if fn != tape.ROOT && (fn == node || node < tape.node_after(cx.doc, fn)) {
+				flush_ov_above(cx, fn, ov_ancs, &oi, out) or_return
+				on: ^edit.Edit_Node
+				if oi < len(ov_ancs) && ov_ancs[oi] == fn {
+					_, on, _ = edit.find_edited_child(cx.ov, fn)
+					oi += 1
+				}
+				add_scope_xmlns(cx, fn, on, out) or_return
+			}
+			i = first
+		}
+	}
+	flush_ov_above(cx, 0, ov_ancs, &oi, out) or_return
+	return nil
+}
+
+@(private)
+active_xmlns_bindings :: proc(cx: ^Markup_Cx, node: tape.Node_Index, include_self := true) -> (out: []Xmlns_Binding, err: edit.Error) {
+	if node == tape.NO_NODE || node == tape.ROOT || uint(node) >= uint(len(cx.doc.nodes)) {
+		return nil, nil
+	}
+	ov_ancs := make([dynamic]tape.Node_Index, 0, 4, cx.allocator) or_return
+	defer delete(ov_ancs)
+	if cx.ov != nil && .Attribute in cx.ov.present {
+		for bn, h in cx.ov.by_base {
+			if bn == tape.ROOT || (bn > node) || (!include_self && bn == node) { continue }
+			if bn != node {
+				nd := cx.doc.nodes[bn]
+				if nd.kind <= .Plain || u64(bn) + u64(nd.n) <= u64(node) { continue }
+			}
+			if en, ok := edit.get_node(cx.ov, h); ok && len(en.facts) > 0 {
+				has_ns := false
+				for nf in en.facts {
+					if nf.kind == .Attribute && is_xmlns_attr(nf.attr) {
+						has_ns = true
+						break
+					}
+				}
+				if has_ns {
+					append(&ov_ancs, bn) or_return
+				}
+			}
+		}
+		for i in 1 ..< len(ov_ancs) {
+			key := ov_ancs[i]
+			j := i - 1
+			for j >= 0 && ov_ancs[j] < key {
+				ov_ancs[j + 1] = ov_ancs[j]
+				j -= 1
+			}
+			ov_ancs[j + 1] = key
+		}
+	}
+	res := make([dynamic]Xmlns_Binding, 0, 4, cx.allocator) or_return
+	collect_doc_xmlns_scopes(cx, node, include_self, ov_ancs[:], &res) or_return
+	return res[:], nil
+}
+
+@(private = "file")
+append_child_dest_ns :: proc(
+	list: ^[dynamic]Xmlns_Binding,
+	base: []Xmlns_Binding,
+	name, val: string,
+) -> runtime.Allocator_Error {
+	if len(list^) == 0 && len(base) > 0 {
+		append(list, ..base) or_return
+	}
+	if idx, ok := find_xmlns_binding(list^[:], name); ok {
+		list^[idx].val = val
+	} else {
+		append(list, Xmlns_Binding{name = name, val = val}) or_return
+	}
+	return nil
+}
+
+@(private)
+collect_inherited_xmlns :: proc(
+	cx: ^Markup_Cx,
+	bv: tape.Node_Index,
+	vn: ^edit.Edit_Node,
+	dest_ns: []Xmlns_Binding,
+	out: ^[dynamic]Xmlns_Binding,
+) -> edit.Error {
+	clear(out)
+	if bv == tape.NO_NODE || uint(bv) >= uint(len(cx.doc.nodes)) {
+		return nil
+	}
+	// 1. Collect nearest inherited `xmlns` / `xmlns:prefix` bindings from `bv`'s ancestors.
+	anc_ns := make([dynamic]Xmlns_Binding, 0, 4, cx.allocator) or_return
+	defer delete(anc_ns)
+	collect_doc_xmlns_scopes(cx, bv, false, nil, &anc_ns) or_return
+
+	// 2. Collect `bv`'s own active `xmlns` / `xmlns:prefix` bindings in one pass.
+	own_ns := make([dynamic]Xmlns_Binding, 0, 4, cx.allocator) or_return
+	defer delete(own_ns)
+	add_scope_xmlns(cx, bv, vn, &own_ns) or_return
+
+	dest_default_ns := ""
+	if didx, dok := find_xmlns_binding(dest_ns, "xmlns"); dok {
+		dest_default_ns = dest_ns[didx].val
+	}
+	_, has_own_default := find_xmlns_binding(own_ns[:], "xmlns")
+
+	has_anc_default := false
+	for b in anc_ns {
+		if b.name == "xmlns" {
+			has_anc_default = true
+			if has_own_default || b.val == dest_default_ns { continue }
+		} else {
+			if didx, dok := find_xmlns_binding(dest_ns, b.name); dok && dest_ns[didx].val == b.val {
+				continue
+			}
+			if _, has_own := find_xmlns_binding(own_ns[:], b.name); has_own { continue }
+		}
+		append(out, b) or_return
+	}
+	if !has_anc_default && !has_own_default && dest_default_ns != "" {
+		append(out, Xmlns_Binding{name = "xmlns", val = ""}) or_return
+	}
+	return nil
 }
 
 @(private = "file")
@@ -61,19 +311,22 @@ try_copy_base_content :: proc(cx: ^Markup_Cx, bv: tape.Node_Index, out: ^[dynami
 }
 
 @(private)
-spell_markup_content :: #force_inline proc(cx: ^Markup_Cx, val_h: edit.Handle, base_node: tape.Node_Index, out: ^[dynamic]u8) -> edit.Error {
-	return spell_markup_run(cx, {op = .Content, val_h = val_h, base_node = base_node}, out)
+spell_markup_content :: #force_inline proc(cx: ^Markup_Cx, val_h: edit.Handle, base_node: tape.Node_Index, out: ^[dynamic]u8, dest_parent: tape.Node_Index = tape.NO_NODE, dest_include_self := true) -> edit.Error {
+	return spell_markup_run(cx, {op = .Content, val_h = val_h, base_node = base_node, dest_parent = dest_parent, dest_include_self = dest_include_self}, out)
 }
 
 @(private)
-spell_markup_element :: #force_inline proc(cx: ^Markup_Cx, name: string, val_h: edit.Handle, out: ^[dynamic]u8) -> edit.Error {
-	return spell_markup_run(cx, {op = .Element, name = name, val_h = val_h}, out)
+spell_markup_element :: #force_inline proc(cx: ^Markup_Cx, name: string, val_h: edit.Handle, out: ^[dynamic]u8, dest_parent: tape.Node_Index = tape.NO_NODE, dest_include_self := true) -> edit.Error {
+	return spell_markup_run(cx, {op = .Element, name = name, val_h = val_h, dest_parent = dest_parent, dest_include_self = dest_include_self}, out)
 }
 
 @(private)
 spell_markup_run :: proc(cx: ^Markup_Cx, initial: Spell_Frame, out: ^[dynamic]u8) -> edit.Error {
 	stack := make([dynamic]Spell_Frame, 0, 16, cx.allocator) or_return
 	append(&stack, initial) or_return
+	hoisted: [dynamic]Xmlns_Binding
+	hoisted.allocator = cx.allocator
+	defer delete(hoisted)
 
 	for len(stack) > 0 {
 		f := pop(&stack)
@@ -106,9 +359,9 @@ spell_markup_run :: proc(cx: ^Markup_Cx, initial: Spell_Frame, out: ^[dynamic]u8
 										append(&stack, Spell_Frame{op = .Content, val_h = m.handle, base_node = m.base_val}) or_return
 									}
 								} else if m.handle != edit.NO_HANDLE {
-									append(&stack, Spell_Frame{op = .Element, name = m.key, val_h = m.handle}) or_return
+									append(&stack, Spell_Frame{op = .Element, name = m.key, val_h = m.handle, dest_parent = f.dest_parent, dest_include_self = f.dest_include_self, dest_ns_ready = f.dest_ns_ready, dest_ns = f.dest_ns}) or_return
 								} else {
-									append(&stack, Spell_Frame{op = .Element_One, flags = {.Check_Name}, name = m.key, val_h = edit.NO_HANDLE, base_node = m.base_val}) or_return
+									append(&stack, Spell_Frame{op = .Element_One, flags = {.Check_Name}, name = m.key, val_h = edit.NO_HANDLE, base_node = m.base_val, dest_parent = f.dest_parent, dest_include_self = f.dest_include_self, dest_ns_ready = f.dest_ns_ready, dest_ns = f.dest_ns}) or_return
 								}
 							}
 							continue
@@ -130,7 +383,7 @@ spell_markup_run :: proc(cx: ^Markup_Cx, initial: Spell_Frame, out: ^[dynamic]u8
 					return edit.refuse(.Empty_Markup_Array, "markup element cannot be replaced by an empty array")
 				}
 				#reverse for e in elems {
-					append(&stack, Spell_Frame{op = .Element_One, flags = {.Disallow_Array}, name = f.name, val_h = e.handle, base_node = e.base}) or_return
+					append(&stack, Spell_Frame{op = .Element_One, flags = {.Disallow_Array}, name = f.name, val_h = e.handle, base_node = e.base, dest_parent = f.dest_parent, dest_include_self = f.dest_include_self, dest_ns_ready = f.dest_ns_ready, dest_ns = f.dest_ns}) or_return
 				}
 				continue
 			}
@@ -147,13 +400,30 @@ spell_markup_run :: proc(cx: ^Markup_Cx, initial: Spell_Frame, out: ^[dynamic]u8
 			vn, _ := edit.get_node(cx.ov, f.val_h)
 			bv := edit.node_base_container(vn) if vn != nil else f.base_node
 			valid_bv := bv != tape.NO_NODE && uint(bv) < uint(len(cx.doc.nodes))
+			is_moved_ref := cx.spec.hoist_xmlns && valid_bv && !is_text_run(cx.doc, bv) && vn != nil && is_moved_base_ref(vn, vn.base)
+			clear(&hoisted)
+			if is_moved_ref {
+				if !f.dest_ns_ready && f.dest_parent != tape.NO_NODE {
+					f.dest_ns = active_xmlns_bindings(cx, f.dest_parent, f.dest_include_self) or_return
+					f.dest_ns_ready = true
+				}
+				collect_inherited_xmlns(cx, bv, vn, f.dest_ns, &hoisted) or_return
+			}
 			// Untouched base element with matching tag name copies verbatim to preserve attributes, quotes, and bytes.
 			if valid_bv && !is_text_run(cx.doc, bv) && !edit.base_subtree_has_edits(cx.ov, bv) {
 				verbatim := vn == nil || (len(vn.facts) == 0 && ((vn.state == .Replaced && vn.val.kind == .Base_Ref) || (vn.state == .Ancestor && !vn.has_edits)))
 				if verbatim {
 					el := cx.spec.element(cx.doc, bv)
 					if el.lo < el.name && el.name <= u64(len(cx.src)) && el.hi <= u64(len(cx.src)) && markup_name_eq(string(cx.src[el.lo + 1 : el.name]), f.name, cx.spec.case_fold) {
-						append(out, ..cx.src[el.lo:el.hi]) or_return
+						if len(hoisted) == 0 {
+							append(out, ..cx.src[el.lo:el.hi]) or_return
+						} else {
+							append(out, ..cx.src[el.lo:el.name]) or_return
+							for hb in hoisted {
+								append_markup_attr(cx, hb.name, hb.val, out) or_return
+							}
+							append(out, ..cx.src[el.name:el.hi]) or_return
+						}
 						continue
 					}
 				}
@@ -173,6 +443,16 @@ spell_markup_run :: proc(cx: ^Markup_Cx, initial: Spell_Frame, out: ^[dynamic]u8
 			spell_node_markup_comments(cx, vn, .Comment, out) or_return
 			append(out, '<') or_return
 			append(out, f.name) or_return
+			child_ns_buf: [dynamic]Xmlns_Binding
+			child_ns_buf.allocator = cx.allocator
+			ensure_child_dest_ns :: proc(cx: ^Markup_Cx, f: ^Spell_Frame, child_ns_buf: ^[dynamic]Xmlns_Binding, name, val: string) -> edit.Error {
+				if !f.dest_ns_ready && f.dest_parent != tape.NO_NODE {
+					f.dest_ns = active_xmlns_bindings(cx, f.dest_parent, f.dest_include_self) or_return
+					f.dest_ns_ready = true
+				}
+				append_child_dest_ns(child_ns_buf, f.dest_ns, name, val) or_return
+				return nil
+			}
 			// Preserve non-overridden base attributes from `bv` before emitting added/overridden attributes on `vn`.
 			if valid_bv {
 				for bf in tape.facts_of(cx.doc, bv) {
@@ -189,6 +469,10 @@ spell_markup_run :: proc(cx: ^Markup_Cx, initial: Spell_Frame, out: ^[dynamic]u8
 						}
 					}
 					if overridden { continue }
+					if cx.spec.hoist_xmlns && is_xmlns_attr(an_tmp.text) {
+						av_tmp := edit.decode_token_text_tmp(cx.doc, vt, cx.allocator) or_return
+						ensure_child_dest_ns(cx, &f, &child_ns_buf, an_tmp.text, av_tmp.text) or_return
+					}
 					if .Decodes not_in bf.marks && .Name_Decodes not_in bf.marks {
 						append(out, ' ') or_return
 						append(out, ..tape.span_bytes(cx.doc, bf.lo, bf.n)) or_return
@@ -202,6 +486,9 @@ spell_markup_run :: proc(cx: ^Markup_Cx, initial: Spell_Frame, out: ^[dynamic]u8
 				for nf in vn.facts {
 					if nf.kind == .Attribute && !nf.deleted && len(nf.values) > 0 {
 						attr_name := nf.attr
+						if cx.spec.hoist_xmlns && is_xmlns_attr(attr_name) {
+							ensure_child_dest_ns(cx, &f, &child_ns_buf, attr_name, nf.values[0]) or_return
+						}
 						if cx.spec.case_fold && valid_bv {
 							for bf in tape.facts_of(cx.doc, bv) {
 								if bf.kind != .Attribute { continue }
@@ -214,9 +501,15 @@ spell_markup_run :: proc(cx: ^Markup_Cx, initial: Spell_Frame, out: ^[dynamic]u8
 					}
 				}
 			}
+			for hb in hoisted {
+				ensure_child_dest_ns(cx, &f, &child_ns_buf, hb.name, hb.val) or_return
+				append_markup_attr(cx, hb.name, hb.val, out) or_return
+			}
+			child_dest_ns := child_ns_buf[:] if len(child_ns_buf) > 0 else f.dest_ns
+			child_ns_ready := len(child_ns_buf) > 0 || f.dest_ns_ready
 			append(out, '>') or_return
 			append(&stack, Spell_Frame{op = .Close_Element, flags = cflags, name = f.name, vn = vn, bv = bv, content_start = len(out)}) or_return
-			append(&stack, Spell_Frame{op = .Content, val_h = f.val_h, base_node = f.base_node}) or_return
+			append(&stack, Spell_Frame{op = .Content, val_h = f.val_h, base_node = f.base_node, dest_parent = f.dest_parent, dest_include_self = f.dest_include_self, dest_ns_ready = child_ns_ready, dest_ns = child_dest_ns}) or_return
 
 		case .Close_Element:
 			has_content := len(out) > f.content_start

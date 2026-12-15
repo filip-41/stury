@@ -213,7 +213,7 @@ clone_node :: proc(t: ^Html_Tree, n: u32) -> u32 {
 	if c.b > 0 {
 		t.attrs_floor = max(t.attrs_floor, c.a + c.b)
 	}
-	c.parent, c.first, c.last, c.prev, c.next = 0, 0, 0, 0, 0
+	c.parent, c.first, c.last, c.prev, c.next, c.elem_c = 0, 0, 0, 0, 0, 0
 	c.flags = c.flags - {.Open, .Moved, .Has_Elem, .In_Active} + {.Cloned}
 	return new_node(t, c)
 }
@@ -225,6 +225,11 @@ link :: proc(t: ^Html_Tree, parent, n, before: u32) {
 	if nn.kind == .Element {
 		taken(t)
 		pn.flags += {.Has_Elem}
+		if intrinsics.expect(pn.elem_c < 254, true) {
+			pn.elem_c += 1
+		} else {
+			elem_count_inc_slow(t, parent, pn)
+		}
 	}
 	nn.parent = parent
 	nn.next = before
@@ -240,6 +245,56 @@ link :: proc(t: ^Html_Tree, parent, n, before: u32) {
 		bn.prev = n
 	} else {
 		pn.last = n
+	}
+}
+
+@(private = "file", cold)
+elem_count_inc_slow :: #force_no_inline proc(t: ^Html_Tree, parent: u32, pn: ^Tree_Node) {
+	if pn.elem_c == 254 {
+		if _, err := map_insert(&t.elem_overflow, parent, u32(255)); err != nil {
+			t.oom = true
+			return
+		}
+		pn.elem_c = 255
+		return
+	}
+	if cnt, ok := t.elem_overflow[parent]; ok {
+		t.elem_overflow[parent] = cnt + 1
+	}
+}
+
+@(private = "file", cold)
+elem_count_dec_slow :: #force_no_inline proc "contextless" (t: ^Html_Tree, parent: u32, pn: ^Tree_Node, $CLEAR_HAS_ELEM: bool) {
+	context = t.ctx
+	if cnt, ok := t.elem_overflow[parent]; ok {
+		cnt -= 1
+		if cnt <= 254 {
+			pn.elem_c = u8(cnt)
+			delete_key(&t.elem_overflow, parent)
+			when CLEAR_HAS_ELEM {
+				if cnt == 0 {
+					pn.flags -= {.Has_Elem}
+				}
+			}
+		} else {
+			t.elem_overflow[parent] = cnt
+		}
+	}
+}
+
+@(private)
+dec_elem_count :: #force_inline proc "contextless" (t: ^Html_Tree, parent: u32, pn: ^Tree_Node, $CLEAR_HAS_ELEM: bool) {
+	if intrinsics.expect(pn.elem_c < 255, true) {
+		if pn.elem_c > 0 {
+			pn.elem_c -= 1
+		}
+		when CLEAR_HAS_ELEM {
+			if pn.elem_c == 0 {
+				pn.flags -= {.Has_Elem}
+			}
+		}
+	} else {
+		elem_count_dec_slow(t, parent, pn, CLEAR_HAS_ELEM)
 	}
 }
 
@@ -265,16 +320,7 @@ unlink :: proc(t: ^Html_Tree, n: u32) {
 	}
 	node.parent, node.prev, node.next = 0, 0, 0
 	if is_elem {
-		has_elem := false
-		for c := pn.first; c != 0; c = tree_node(t, c).next {
-			if tree_node(t, c).kind == .Element {
-				has_elem = true
-				break
-			}
-		}
-		if !has_elem {
-			pn.flags -= {.Has_Elem}
-		}
+		dec_elem_count(t, parent, pn, true)
 	}
 }
 

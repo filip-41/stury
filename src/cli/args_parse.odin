@@ -647,6 +647,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	case "recursive":           o.recursive = true
 	case "yes":                 o.yes = true
 	case "check":               o.check = true
+	case "canonical-jcs":       o.canonical_jcs = true
 	case "reflow":              o.reflow = true
 	case "edit-anchors":        o.edit_anchors = true
 	case "overwrite-formulas":  o.overwrite_formulas = true
@@ -870,9 +871,16 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		o.cli_set += {.Indent}
 	case "from", "to":
 		is_to := flag == "--to"
+		if strings.equal_fold(val, "json:jcs") {
+			if !is_to {
+				return strings.clone("--from json:jcs is not supported (json:jcs is output-only; use 'stury check --canonical-jcs')", a)
+			}
+			o.has_to, o.to_spec, o.to_framing, o.to_name, o.to_render, o.to_jcs = true, engine.spec_of_id(.Json), .Single, "json:jcs", .None, true
+			return ""
+		}
 		if r, is_r := parse_output_render(val); is_r {
 			if !is_to { return fmt.aprintf("--from %s is not supported (%s is output-only)", val, val, allocator = a) }
-			o.has_to, o.to_spec, o.to_framing, o.to_render = true, nil, .Single, r
+			o.has_to, o.to_spec, o.to_framing, o.to_render, o.to_jcs = true, nil, .Single, r, false
 			o.to_name = "table" if r == .Table else "markdown"
 			return ""
 		}
@@ -884,7 +892,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 			return fmt.aprintf("unknown format %q", val, allocator = a)
 		}
 		if is_to {
-			o.has_to, o.to_spec, o.to_framing, o.to_name, o.to_render = true, sp, fr, val, .None
+			o.has_to, o.to_spec, o.to_framing, o.to_name, o.to_render, o.to_jcs = true, sp, fr, val, .None, false
 		} else {
 			o.has_from, o.from_spec, o.from_framing = true, sp, fr
 			o.cli_set += {.From}

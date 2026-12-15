@@ -1194,3 +1194,66 @@ toml_edit_float_coercion_skips_radix_and_large_ints :: proc(t: ^testing.T) {
 		testing.expect_value(t, e6, nil)
 	})
 }
+
+@(test)
+toml_floating_comments_and_section_fencing :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Multiline inline array preserves blank-line-fenced floating comments across delete, insert, and reorder.
+	arr_src := "arr = [\n  # banner\n\n  1,\n\n  # floating\n\n  2\n]\n"
+	testkit.expect_edit(t, toml_ops(), arr_src, "arr = [\n  # banner\n\n  # floating\n\n  2\n]\n", proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		testing.expect_value(t, edit.del_element(ov, handle_at(t, ov, doc, {tape.Name("arr")}), 0), nil)
+	})
+	testkit.expect_edit(t, toml_ops(), arr_src, "arr = [\n  # banner\n\n  1\n\n  # floating\n]\n", proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		testing.expect_value(t, edit.del_element(ov, handle_at(t, ov, doc, {tape.Name("arr")}), 1), nil)
+	})
+	testkit.expect_edit(t, toml_ops(), arr_src, "arr = [\n  # banner\n\n  1,\n\n  # floating\n\n  2,\n  3\n]\n", proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		_, ierr := edit.insert_element(ov, handle_at(t, ov, doc, {tape.Name("arr")}), -1, edit.val_int(3))
+		testing.expect_value(t, ierr, nil)
+	})
+	testkit.expect_edit(t, toml_ops(), arr_src, "arr = [\n  # banner\n\n  2,\n\n  # floating\n\n  1\n]\n", proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		testing.expect_value(t, edit.reorder(ov, handle_at(t, ov, doc, {tape.Name("arr")}), {1, 0}), nil)
+	})
+	testkit.expect_edit(t, toml_ops(), "arr = [\n  1, # inline\n\n  # floating\n\n  2\n]\n", "arr = [\n  1, # inline\n\n  # floating\n\n  2,\n  3\n]\n", proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		_, ierr := edit.insert_element(ov, handle_at(t, ov, doc, {tape.Name("arr")}), -1, edit.val_int(3))
+		testing.expect_value(t, ierr, nil)
+	})
+
+	// 2. TOML 1.1 multiline inline table preserves blank-line-fenced floating comments.
+	tbl_src := "t = {\n  a = 1,\n\n  # floating\n\n  b = 2\n}\n"
+	testkit.expect_edit(t, toml_ops(.Toml_1_1), tbl_src, "t = {\n  # floating\n\n  b = 2\n}\n", proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		testing.expect_value(t, edit.del_member(ov, handle_at(t, ov, doc, {tape.Name("t")}), "a"), nil)
+	})
+	testkit.expect_edit(t, toml_ops(.Toml_1_1), tbl_src, "t = {\n  a = 1,\n\n  # floating\n\n  b = 2,\n  c = 3\n}\n", proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		_, ierr := edit.insert_member(ov, handle_at(t, ov, doc, {tape.Name("t")}), -1, "c", edit.val_int(3))
+		testing.expect_value(t, ierr, nil)
+	})
+
+	// 3. `leaf_line_range` and `scan_toml_sections` blank-line fences preserve floating comments on delete & insert.
+	testkit.expect_edit(t, toml_ops(), "a = 1\n\n# floating\n\nb = 2\n", "a = 1\n\n# floating\n\n", proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		testing.expect_value(t, edit.del_path(ov, {tape.Name("b")}), nil)
+	})
+	testkit.expect_edit(t, toml_ops(), "# banner\n\n# about a\na = 1\nb = 2\n", "# banner\n\nb = 2\n", proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		testing.expect_value(t, edit.del_path(ov, {tape.Name("a")}), nil)
+	})
+	sec_src := "[a]\nx = 1\n\n# floating\n\n[b]\ny = 2\n"
+	testkit.expect_edit(t, toml_ops(), sec_src, "# floating\n\n[b]\ny = 2\n", proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		testing.expect_value(t, edit.del_path(ov, {tape.Name("a")}), nil)
+	})
+	testkit.expect_edit(t, toml_ops(), sec_src, "[a]\nx = 1\nz = 2\n\n# floating\n\n[b]\ny = 2\n", proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, serr := edit.set_path(ov, {tape.Name("a"), tape.Name("z")}, edit.val_int(2))
+		testing.expect_value(t, serr, nil)
+	})
+	testkit.expect_edit(t, toml_ops(), "[a]\nx = 1\n\n# eof floating\n", "# eof floating\n", proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		testing.expect_value(t, edit.del_path(ov, {tape.Name("a")}), nil)
+	})
+
+	// 4. Multiline string ending with blank line + `# inside` must not be trimmed as a floating comment.
+	ml_hash_src := "[a]\ns = \"\"\"\nline1\n\n# inside\n\"\"\"\n\n[b]\ny = 2\n"
+	testkit.expect_edit(t, toml_ops(), ml_hash_src, "[a]\ns = \"\"\"\nline1\n\n# inside\n\"\"\"\n", proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		testing.expect_value(t, edit.del_path(ov, {tape.Name("b")}), nil)
+	})
+	testkit.expect_edit(t, toml_ops(), ml_hash_src, "[b]\ny = 2\n", proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		testing.expect_value(t, edit.del_path(ov, {tape.Name("a")}), nil)
+	})
+}

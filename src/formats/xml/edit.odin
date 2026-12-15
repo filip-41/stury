@@ -32,6 +32,7 @@ commit :: proc(
 	mspec := markup.Compose_Spec {
 		target         = as(resolved),
 		self_closing   = true,
+		hoist_xmlns    = true,
 		element        = xml_element_of,
 		is_name        = xml_is_name_bytes,
 		is_void        = nil,

@@ -734,6 +734,35 @@ edit_and_diff_patch_and_merge_patch :: proc(t: ^testing.T) {
 	rverify2 := invoke_str({"diff", db, "-"}, rapplied2.stdout); defer run_out_destroy(&rverify2)
 	testing.expect_value(t, rverify2.code, 0)
 
+	// End-to-end CLI `diff --emit-patch` emits `"op": "move"` + `"from"` (without `"value"`), honors `--ignore-path` on `from`,
+	// and `edit --patch` relocates commented YAML/JSONC blocks intact.
+	{
+		ya := write_tmp_file(t, dir, "mv_a.yaml", transmute([]u8)string("# hdr\nold_svc:\n  # svc comment\n  port: 8080\n  tls: true # inline\nkeep: 1\n")); defer delete(ya)
+		yb := write_tmp_file(t, dir, "mv_b.yaml", transmute([]u8)string("keep: 1\nnew_svc:\n  port: 8080\n  tls: true\n")); defer delete(yb)
+
+		dpm := invoke({"diff", "--emit-patch", "-c", ya, yb}); defer run_out_destroy(&dpm)
+		testing.expect_value(t, dpm.code, 1)
+		testing.expect(t, strings.contains(dpm.stdout, `"op":"move"`), dpm.stdout)
+		testing.expect(t, strings.contains(dpm.stdout, `"from":"/old_svc"`), dpm.stdout)
+		testing.expect(t, strings.contains(dpm.stdout, `"path":"/new_svc"`), dpm.stdout)
+		testing.expect(t, !strings.contains(dpm.stdout, `"value"`), dpm.stdout)
+
+		// `--ignore-path` matches `po.from` consistently on `.Move`.
+		dp_ign := invoke({"diff", "--emit-patch", "--ignore-path", "/old_svc", ya, yb}); defer run_out_destroy(&dp_ign)
+		testing.expect_value(t, dp_ign.code, 0)
+		testing.expect_value(t, strings.trim_space(dp_ign.stdout), "[]")
+
+		pm_f := write_tmp_file(t, dir, "mv_patch.json", transmute([]u8)dpm.stdout); defer delete(pm_f)
+		epm := invoke({"edit", "--patch", pm_f, ya}); defer run_out_destroy(&epm)
+		testing.expect_value(t, epm.code, 0)
+		testing.expect(t, strings.contains(epm.stdout, "# hdr"), epm.stdout)
+		testing.expect(t, strings.contains(epm.stdout, "# svc comment"), epm.stdout)
+		testing.expect(t, strings.contains(epm.stdout, "# inline"), epm.stdout)
+		testing.expect(t, strings.contains(epm.stdout, "new_svc:"), epm.stdout)
+		rchk := invoke_str({"diff", yb, "-"}, epm.stdout); defer run_out_destroy(&rchk)
+		testing.expect_value(t, rchk.code, 0)
+	}
+
 	// Help text mentions `--patch` and `--merge-patch`.
 	rh1 := invoke({"edit", "--help"}); defer run_out_destroy(&rh1)
 	testing.expect(t, strings.contains(rh1.stdout, "--patch") && strings.contains(rh1.stdout, "--merge-patch"), rh1.stdout)

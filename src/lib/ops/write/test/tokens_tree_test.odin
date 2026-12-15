@@ -1218,3 +1218,105 @@ group_members_scalar_root_and_short_allocator :: proc(t: ^testing.T) {
 	_, serr := write.group_members(&doc, {root = tape.ROOT}, context.allocator, testkit.short_resize_allocator(&sa))
 	testing.expect_value(t, serr, tape.Error(runtime.Allocator_Error.Out_Of_Memory))
 }
+
+@(test)
+utf16_key_sort_matches_rfc8785 :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// RFC 8785 §3.2.3 order: U+0080 < U+D7FF < U+10000 (surrogate 0xD800) < U+10FFFF (0xDBFF) < U+E000 < U+F000 < U+FFFF.
+	keys_sorted := [?]string{
+		"",
+		"a",
+		"a\x00",
+		"abcdefgh",
+		"abcdefg\U00010000",
+		"a\U00010000",
+		"b",
+		"\u0080",
+		"\uD7FF",
+		"\U00010000",
+		"\U0001F600",
+		"\U0001F601",
+		"\U0010FFFF",
+		"\uE000",
+		"\uF000",
+		"\uFFFF",
+	}
+	for i in 0 ..< len(keys_sorted) {
+		for j in 0 ..< len(keys_sorted) {
+			testing.expectf(
+				t,
+				write.name_less_utf16(keys_sorted[i], keys_sorted[j]) == (i < j),
+				"name_less_utf16(%q, %q) != (%v < %v)",
+				keys_sorted[i], keys_sorted[j], i, j,
+			)
+		}
+	}
+
+	// Verify `tree_start` with `{jcs = true}` sorts object keys in UTF-16 order (astral before E000..FFFF).
+	b: Doc_Builder
+	db_init(&b)
+	defer db_destroy(&b)
+	obj := db_open(&b, .Object)
+	db_scalar(&b, .String, "\uF000", .Key)
+	db_scalar(&b, .String, "f000")
+	db_scalar(&b, .String, "\uE000", .Key)
+	db_scalar(&b, .String, "e000")
+	db_scalar(&b, .String, "\U0010FFFF", .Key)
+	db_scalar(&b, .String, "max")
+	db_scalar(&b, .String, "\U0001F601", .Key)
+	db_scalar(&b, .String, "emoji2")
+	db_scalar(&b, .String, "\U0001F600", .Key)
+	db_scalar(&b, .String, "emoji1")
+	db_scalar(&b, .String, "\U00010000", .Key)
+	db_scalar(&b, .String, "astral")
+	db_scalar(&b, .String, "\uD7FF", .Key)
+	db_scalar(&b, .String, "d7ff")
+	db_scalar(&b, .String, "a", .Key)
+	db_scalar(&b, .String, "a")
+	db_close(&b, obj, 8)
+	doc := db_doc(&b)
+
+	w: write.Tree
+	frames: write.Tree_Frames
+	testing.expect_value(t, write.tree_start(&w, &doc, {jcs = true}, {}, context.allocator, frames[:]), nil)
+	defer write.tree_end(&w)
+
+	got: [dynamic]string
+	defer delete(got)
+	for {
+		s := write.tree_next(&w, false, false)
+		if s.kind == .Done {
+			break
+		}
+		if s.kind == .Scalar {
+			k, ok := write.text_of(&w, s.key)
+			testing.expect(t, ok)
+			append(&got, k)
+		}
+	}
+	testing.expect_value(t, w.err, nil)
+	want := [?]string{"a", "\uD7FF", "\U00010000", "\U0001F600", "\U0001F601", "\U0010FFFF", "\uE000", "\uF000"}
+	testing.expect_value(t, len(got), len(want))
+	for k, idx in want {
+		testing.expect_value(t, got[idx], k)
+	}
+
+	// `jcs = true` enables `no_dups` and refuses duplicate keys.
+	b2: Doc_Builder
+	db_init(&b2)
+	defer db_destroy(&b2)
+	obj2 := db_open(&b2, .Object)
+	db_scalar(&b2, .String, "dup", .Key)
+	db_scalar(&b2, .Number, "1")
+	db_scalar(&b2, .String, "dup", .Key)
+	db_scalar(&b2, .Number, "2")
+	db_close(&b2, obj2, 2)
+	doc2 := db_doc(&b2)
+	w2: write.Tree
+	testing.expect_value(t, write.tree_start(&w2, &doc2, {jcs = true}, {}, context.allocator, frames[:]), nil)
+	defer write.tree_end(&w2)
+	for write.tree_next(&w2, false, false).kind != .Done {}
+	_, refused := w2.err.(write.Refused)
+	testing.expect(t, refused)
+}

@@ -1242,6 +1242,11 @@ serve_doc_cache_rpc_file_mtime_size_inode_and_content :: proc(t: ^testing.T) {
 
 		// 8. Format option isolation (`no_header` false vs true on the same CSV file).
 		if !check_rpc(sc, `{"id":17,"op":"convert","from":"csv","to":"json","file":"rows.csv","compact":true}`, {`"output":"[{\"a\":\"1\",\"b\":\"2\"}]"`}) { return }
-		_ = check_rpc(sc, `{"id":18,"op":"convert","from":"csv","to":"json","file":"rows.csv","no_header":true,"compact":true}`, {`"output":"[[\"a\",\"b\"],[\"1\",\"2\"]]"`})
+		if !check_rpc(sc, `{"id":18,"op":"convert","from":"csv","to":"json","file":"rows.csv","no_header":true,"compact":true}`, {`"output":"[[\"a\",\"b\"],[\"1\",\"2\"]]"`}) { return }
+
+		// 9. `json:jcs` in `convert` and `query` (single output canonicalizes; >1 outputs refused instead of wrapping in `[...]`).
+		if !check_rpc(sc, `{"id":19,"op":"convert","from":"json","to":"json:jcs","data":"{\"b\":1.0,\"a\":-0}"}`, {`"output":"{\"a\":0,\"b\":1}"`}) { return }
+		if !check_rpc(sc, `{"id":20,"op":"query","lang":"jq","filter":"{b:1.0,a:-0}","to":"json:jcs","data":"null"}`, {`"output":"{\"a\":0,\"b\":1}"`}) { return }
+		_ = expect_rpc_err(sc, `{"id":21,"op":"query","lang":"jq","filter":".[]","to":"json:jcs","data":"[1,2]"}`, "RUNTIME_ERROR")
 	})
 }

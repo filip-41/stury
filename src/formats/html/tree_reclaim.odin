@@ -24,11 +24,20 @@ reclaim_slot :: #force_inline proc "contextless" (t: ^Html_Tree, n: u32, node: ^
 	}
 }
 
+@(private = "file", cold)
+elem_overflow_delete :: #force_no_inline proc "contextless" (t: ^Html_Tree, n: u32) {
+	context = t.ctx
+	delete_key(&t.elem_overflow, n)
+}
+
 // Reclaims a finalized detached element node slot unless still referenced by `t.form`, `t.head`, or `t.active`.
 @(private)
 reclaim_elem_slot :: #force_inline proc "contextless" (t: ^Html_Tree, n: u32, node: ^Tree_Node) {
 	if intrinsics.expect(n == t.form || n == t.head || .In_Active in node.flags, false) {
 		return
+	}
+	if intrinsics.expect(node.elem_c == 255, false) {
+		elem_overflow_delete(t, n)
 	}
 	reclaim_slot(t, n, node)
 }
@@ -251,6 +260,7 @@ reclaim_stack_from :: proc "contextless" (t: ^Html_Tree, start: int) {
 			}
 			cn.parent, cn.prev, cn.next = 0, 0, 0
 			if cn.kind == .Element {
+				dec_elem_count(t, t.stack[i], pn, false)
 				if cn.first != 0 {
 					first := tree_node(t, cn.first)
 					if cn.first == cn.last && first.kind == .Text && first.a == first.b {

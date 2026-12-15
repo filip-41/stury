@@ -194,32 +194,32 @@ member_val_by_kind :: #force_no_inline proc "contextless" (d: ^Differ, side: int
 // Scalar exact equality.
 
 @(private = "file", cold, require_results)
-strings_equal_slow :: #force_no_inline proc(d: ^Differ, ta, tb: tape.Token) -> bool {
+strings_equal_slow :: #force_no_inline proc(d: ^Differ, ta, tb: tape.Token, $SA, $SB: int) -> bool {
 	ba, bb: [256]u8 = ---, ---
-	sa, _, oka := read_token_text(d.docs[0], ta, ba[:], d.scratch)
-	sb, _, okb := read_token_text(d.docs[1], tb, bb[:], d.scratch)
-	return oka && okb && sa == sb
+	ta_s, _, oka := read_token_text(d.docs[SA], ta, ba[:], d.scratch)
+	tb_s, _, okb := read_token_text(d.docs[SB], tb, bb[:], d.scratch)
+	return oka && okb && ta_s == tb_s
 }
 
-// Invariant: `a` and `b` are valid scalar indices of semantic class `kind` in `d.docs[0].nodes` and `d.docs[1].nodes`.
+// Invariant: `a` and `b` are valid scalar indices of semantic class `kind` in `d.docs[SA].nodes` and `d.docs[SB].nodes`.
 @(private, require_results)
-scalars_equal :: proc(d: ^Differ, a, b: tape.Node_Index, kind: Class) -> bool #no_bounds_check {
-	da, db := d.docs[0], d.docs[1]
+scalars_equal :: proc(d: ^Differ, a, b: tape.Node_Index, kind: Class, $SA, $SB: int) -> bool #no_bounds_check {
+	da, db := d.docs[SA], d.docs[SB]
 	#partial switch kind {
 	case .Null:
 		return true
 	case .Bool:
 		return da.nodes[a].kind == db.nodes[b].kind
 	case .Number:
-		return numbers_equal(d, a, b)
+		return numbers_equal(d, a, b, SA, SB)
 	case .String:
 		ta, tb := da.nodes[a], db.nodes[b]
 		if intrinsics.expect(((ta.spelling | tb.spelling) & tape.SPELLING_DECODE == 0) && (.Held not_in da.flags) && (.Held not_in db.flags), true) {
 			return ta.n == tb.n && string(da.src[ta.lo:][:ta.n]) == string(db.src[tb.lo:][:tb.n])
 		}
-		return strings_equal_slow(d, ta, tb)
+		return strings_equal_slow(d, ta, tb, SA, SB)
 	case .Bytes:
-		return strings_equal_slow(d, da.nodes[a], db.nodes[b])
+		return strings_equal_slow(d, da.nodes[a], db.nodes[b], SA, SB)
 	}
 	return false
 }
@@ -379,11 +379,11 @@ val_len :: proc(d: ^Differ, side: int, v: Val) -> (int, bool) {
 	return n, err == nil && p == .Found
 }
 
-// Invariant: `x` and `y` hold valid container nodes in `d.docs[0]` and `d.docs[1]`.
+// Invariant: `x` and `y` hold valid container nodes in `d.docs[sa]` and `d.docs[sb]`.
 @(private = "file")
-open_eq :: proc(d: ^Differ, stack: ^[dynamic]Eq_Frame, x, y: Val, depth: int) -> (equal_so_far, opened: bool) #no_bounds_check {
-	na, oka := val_len(d, 0, x)
-	nb, okb := val_len(d, 1, y)
+open_eq :: proc(d: ^Differ, stack: ^[dynamic]Eq_Frame, x, y: Val, depth: int, $SA, $SB: int) -> (equal_so_far, opened: bool) #no_bounds_check {
+	na, oka := val_len(d, SA, x)
+	nb, okb := val_len(d, SB, y)
 	if !oka || !okb || na != nb {
 		return false, false
 	}
@@ -395,17 +395,17 @@ open_eq :: proc(d: ^Differ, stack: ^[dynamic]Eq_Frame, x, y: Val, depth: int) ->
 		d.too_deep = true
 		return false, false
 	}
-	is_obj := len(x.group) == 0 && d.docs[0].nodes[x.node].kind == .Object
+	is_obj := len(x.group) == 0 && d.docs[SA].nodes[x.node].kind == .Object
 	f := Eq_Frame{a = x.node, b = y.node, ga = x.group, gb = y.group, is_obj = is_obj}
 	if len(x.group) == 0 {
-		ch_a, p1, e1 := tape.children(d.readers[0], x.node, d.scratch)
+		ch_a, p1, e1 := tape.children(d.readers[SA], x.node, d.scratch)
 		if e1 != nil || p1 != .Found {
 			return false, false
 		}
 		f.ca, f.has_ca = ch_a, true
 	}
-	if len(y.group) == 0 && (!is_obj || (f.ca.fast != .Slow && !is_grouped(d.docs[0]) && !is_grouped(d.docs[1]))) {
-		ch_b, p2, e2 := tape.children(d.readers[1], y.node, d.scratch)
+	if len(y.group) == 0 && (!is_obj || (f.ca.fast != .Slow && !is_grouped(d.docs[SA]) && !is_grouped(d.docs[SB]))) {
+		ch_b, p2, e2 := tape.children(d.readers[SB], y.node, d.scratch)
 		if e2 != nil || p2 != .Found {
 			destroy_eq_frame(&f)
 			return false, false
@@ -434,7 +434,7 @@ vals_equal :: proc(d: ^Differ, a, b: Val, base_depth := 0) -> bool {
 	if d.too_deep {
 		return false
 	}
-	return vals_equal_exact(d, a, b, base_depth)
+	return vals_equal_exact(d, a, b, base_depth, 0, 1)
 }
 
 @(private = "file")
@@ -466,24 +466,24 @@ same_plain_key :: #force_inline proc "contextless" (da: ^tape.Document, ka: tape
 	return string(da.src[ta.lo:][:ta.n]) == string(db.src[tb.lo:][:tb.n])
 }
 
-// Invariant: `a` and `b` hold valid nodes in `d.docs[0]` and `d.docs[1]`; non-reentrant (reuses `d.eq_stack`).
+// Invariant: `a` and `b` hold valid nodes in `d.docs[SA]` and `d.docs[SB]`; non-reentrant (reuses `d.eq_stack`).
 @(private, require_results)
-vals_equal_exact :: proc(d: ^Differ, a, b: Val, base_depth := 0) -> bool #no_bounds_check {
-	if d.docs[0] == d.docs[1] && len(a.group) == 0 && len(b.group) == 0 && a.node == b.node && !d.has_nan && d.hashes[0][a.node] != 0 {
+vals_equal_exact :: proc(d: ^Differ, a, b: Val, base_depth: int, $SA, $SB: int) -> bool #no_bounds_check {
+	if d.docs[SA] == d.docs[SB] && len(a.group) == 0 && len(b.group) == 0 && a.node == b.node && !d.has_nan && d.hashes[SA][a.node] != 0 {
 		return true
 	}
-	ca, cb := val_class(d.docs[0], a), val_class(d.docs[1], b)
+	ca, cb := val_class(d.docs[SA], a), val_class(d.docs[SB], b)
 	if ca != cb {
 		return false
 	}
 	if ca != .Array && ca != .Object {
-		return scalars_equal(d, a.node, b.node, ca)
+		return scalars_equal(d, a.node, b.node, ca, SA, SB)
 	}
-	return vals_equal_containers(d, a, b, base_depth)
+	return vals_equal_containers(d, a, b, base_depth, SA, SB)
 }
 
 @(private = "file", require_results)
-vals_equal_containers :: #force_no_inline proc(d: ^Differ, a, b: Val, base_depth: int) -> bool #no_bounds_check {
+vals_equal_containers :: #force_no_inline proc(d: ^Differ, a, b: Val, base_depth: int, $SA, $SB: int) -> bool #no_bounds_check {
 	stack := &d.eq_stack
 	defer {
 		for &f in stack {
@@ -492,19 +492,19 @@ vals_equal_containers :: #force_no_inline proc(d: ^Differ, a, b: Val, base_depth
 		clear(stack)
 	}
 
-	eq0, opened0 := open_eq(d, stack, a, b, base_depth)
+	eq0, opened0 := open_eq(d, stack, a, b, base_depth, SA, SB)
 	if !eq0 || !opened0 {
 		return eq0
 	}
 
-	grouped0 := is_grouped(d.docs[0])
+	grouped0 := is_grouped(d.docs[SA])
 	buf: [256]u8 = ---
 	for len(stack) > 0 {
 		f := &stack[len(stack) - 1]
 		va, vb: Val
 		if !f.is_obj {
-			x, px := next_eq_elem(d.readers[0], f.ga, &f.gia, &f.ca)
-			y, py := next_eq_elem(d.readers[1], f.gb, &f.gib, &f.cb)
+			x, px := next_eq_elem(d.readers[SA], f.ga, &f.gia, &f.ca)
+			y, py := next_eq_elem(d.readers[SB], f.gb, &f.gib, &f.cb)
 			if px != .Found || py != .Found {
 				if px != py {
 					return false
@@ -516,15 +516,15 @@ vals_equal_containers :: #force_no_inline proc(d: ^Differ, a, b: Val, base_depth
 			va, vb = val_node(x), val_node(y)
 		} else {
 			dups := tape.Duplicates.First if grouped0 else tape.Duplicates.Default
-			kn, x, px := tape.next_child(d.readers[0], &f.ca, dups)
+			kn, x, px := tape.next_child(d.readers[SA], &f.ca, dups)
 			if px != .Found {
 				destroy_eq_frame(f)
 				pop(stack)
 				continue
 			}
 			if f.has_cb {
-				kn_b, y, py := tape.next_child(d.readers[1], &f.cb)
-				if intrinsics.expect(py == .Found && same_plain_key(d.docs[0], kn, d.docs[1], kn_b), true) {
+				kn_b, y, py := tape.next_child(d.readers[SB], &f.cb)
+				if intrinsics.expect(py == .Found && same_plain_key(d.docs[SA], kn, d.docs[SB], kn_b), true) {
 					va, vb = val_node(x), val_node(y)
 				} else {
 					tape.destroy_children(&f.cb)
@@ -532,18 +532,18 @@ vals_equal_containers :: #force_no_inline proc(d: ^Differ, a, b: Val, base_depth
 				}
 			}
 			if !f.has_cb {
-				ks, _, kk, ok := read_member_key(d, 0, f.ca, kn, buf[:])
+				ks, _, kk, ok := read_member_key(d, SA, f.ca, kn, buf[:])
 				matched := ok
 				if matched {
 					if grouped0 && !f.ca.once {
-						mva, found_a, erra := member_val(d, 0, f.a, ks, true, kk)
+						mva, found_a, erra := member_val(d, SA, f.a, ks, true, kk)
 						va, matched = mva, erra == nil && found_a
 					} else {
 						va = val_node(x)
 					}
 				}
 				if matched {
-					mvb, found_b, errb := member_val(d, 1, f.b, ks, true, kk)
+					mvb, found_b, errb := member_val(d, SB, f.b, ks, true, kk)
 					vb, matched = mvb, errb == nil && found_b
 				}
 				if !matched {
@@ -552,22 +552,22 @@ vals_equal_containers :: #force_no_inline proc(d: ^Differ, a, b: Val, base_depth
 			}
 		}
 
-		c1, c2 := val_class(d.docs[0], va), val_class(d.docs[1], vb)
+		c1, c2 := val_class(d.docs[SA], va), val_class(d.docs[SB], vb)
 		if c1 != c2 {
 			return false
 		}
 		if c1 != .Array && c1 != .Object {
-			if !scalars_equal(d, va.node, vb.node, c1) {
+			if !scalars_equal(d, va.node, vb.node, c1, SA, SB) {
 				return false
 			}
 			continue
 		}
 		if len(va.group) == 0 && len(vb.group) == 0 {
-			if ha, hb := d.hashes[0][va.node], d.hashes[1][vb.node]; ha != 0 && hb != 0 && ha != hb {
+			if ha, hb := d.hashes[SA][va.node], d.hashes[SB][vb.node]; ha != 0 && hb != 0 && ha != hb {
 				return false
 			}
 		}
-		eq, _ := open_eq(d, stack, va, vb, base_depth + len(stack))
+		eq, _ := open_eq(d, stack, va, vb, base_depth + len(stack), SA, SB)
 		if !eq {
 			return false
 		}

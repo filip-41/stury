@@ -447,7 +447,7 @@ cli_value_emit :: proc(
 		if val_dropped != {} && (sh.o.facts || query.type_of(v) == .Object || query.type_of(v) == .Array) {
 			record_dropped_facts(cfg, val_dropped)
 		}
-		if !e.binary && (!ew.wrote_any || ew.last_byte != '\n') {
+		if !e.binary && !cfg.to_jcs && (!ew.wrote_any || ew.last_byte != '\n') {
 			nl := [1]u8{'\n'}
 			if _, werr := io.write(emit_writer_io(&ew), nl[:]); werr != .None { return .Stopped }
 		}

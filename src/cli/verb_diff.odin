@@ -405,7 +405,7 @@ run_diff :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 			}
 			if len(o.diff_ignore_paths) > 0 {
 				for po in patch.ops {
-					if !pointer_matches_redact(po.path, o.diff_ignore_paths[:]) {
+					if !patch_op_ignored(po.path, po.from, po.op == .Move || po.op == .Copy, o.diff_ignore_paths[:]) {
 						any_ops = true
 						break
 					}
@@ -489,6 +489,13 @@ steps_to_rfc6901_ptr :: proc(sb: ^strings.Builder, steps: []tape.Step) -> string
 	return strings.to_string(sb^)
 }
 
+@(private = "file")
+patch_op_ignored :: proc(path, from: string, has_from: bool, ignore_paths: []string) -> bool {
+	if len(ignore_paths) == 0 { return false }
+	if pointer_matches_redact(path, ignore_paths) { return true }
+	return has_from && pointer_matches_redact(from, ignore_paths)
+}
+
 @(private)
 build_rfc6902_patch_json :: proc(patch: ^engine.Diff_Patch, ignore_paths: []string, wopts: engine.Write_Options, alloc: runtime.Allocator) -> (txt: []u8, op_count: int, werr: engine.Write_Error, ok: bool) {
 	tt: engine.Write_Token_Tape
@@ -496,13 +503,25 @@ build_rfc6902_patch_json :: proc(patch: ^engine.Diff_Patch, ignore_paths: []stri
 	defer engine.token_tape_drop(&tt)
 	if engine.token_tape_take(&tt, .Array, "") != nil { return nil, 0, nil, false }
 	for po in patch.ops {
-		if len(ignore_paths) > 0 && pointer_matches_redact(po.path, ignore_paths) {
+		if patch_op_ignored(po.path, po.from, po.op == .Move || po.op == .Copy, ignore_paths) {
 			continue
 		}
+		op_name: string
+		switch po.op {
+		case .Add:     op_name = "add"
+		case .Remove:  op_name = "remove"
+		case .Replace: op_name = "replace"
+		case .Move:    op_name = "move"
+		case .Copy:    op_name = "copy"
+		case .Test:    op_name = "test"
+		}
 		if engine.token_tape_take(&tt, .Object, "") != nil { return nil, 0, nil, false }
-		if !tt_kv(&tt, "op", .String, "remove" if po.op == .Remove else "replace" if po.op == .Replace else "add") { return nil, 0, nil, false }
+		if !tt_kv(&tt, "op", .String, op_name) { return nil, 0, nil, false }
+		if po.op == .Move || po.op == .Copy {
+			if !tt_kv(&tt, "from", .String, po.from) { return nil, 0, nil, false }
+		}
 		if !tt_kv(&tt, "path", .String, po.path) { return nil, 0, nil, false }
-		if po.op != .Remove {
+		if po.op == .Add || po.op == .Replace || po.op == .Test {
 			if engine.token_tape_take(&tt, .Key, "value") != nil { return nil, 0, nil, false }
 			if po.doc != nil && po.node != tape.NO_NODE {
 				if engine.tokens_of(po.doc, po.node, &tt, engine.token_tape_take, alloc) != nil { return nil, 0, nil, false }

@@ -518,3 +518,22 @@ yaml_edit_ancestor_style_set_reset_and_validation :: proc(t: ^testing.T) {
 		testing.expect_value(t, yaml.validate(res.bytes), nil)
 	}
 }
+
+@(test)
+yaml_delete_preserves_floating_comments :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	expect_edit_rules(t, {
+		// 1. Blank-line-fenced floating comment between deleted item and next sibling survives.
+		{src = "a: 1\n\n# floating\n\nb: 2\n", op = .Remove, path = "a", want = "# floating\n\nb: 2\n"},
+		{src = "z: 0\na: 1\n\n# floating\n\nb: 2\n", op = .Remove, path = "a", want = "z: 0\n\n# floating\n\nb: 2\n"},
+		{src = "z: 0\n\na: 1\n\n# float1\n\n# float2\n\nb: 2\n", op = .Remove, path = "a", want = "z: 0\n\n# float1\n\n# float2\n\nb: 2\n"},
+		// 2. Nested block mapping and compact sequence entry preserve blank-line-fenced floating comments.
+		{src = "m:\n  a: 1\n\n  # floating\n\n  b: 2\n", op = .Remove, path = "m.a", want = "m:\n  # floating\n\n  b: 2\n"},
+		{src = "- a: 1\n\n  # floating\n\n  b: 2\n", op = .Remove, path = "0.a", want = "-\n\n  # floating\n\n  b: 2\n"},
+		// 3. Blank-line-fenced indented floating comment after scalar is neither swallowed by `a` nor `b`.
+		{src = "a: 1\n\n  # indented floating\n\nb: 2\n", op = .Remove, path = "a", want = "  # indented floating\n\nb: 2\n"},
+		{src = "a: 1\n\n  # indented floating\n\nb: 2\n", op = .Remove, path = "b", want = "a: 1\n\n  # indented floating\n\n"},
+	})
+}

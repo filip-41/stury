@@ -374,6 +374,7 @@ validate_steps_flush :: proc(s: ^Validate_State, $EOF: bool) {
 				when !EOF {
 					parent_node.first = nxt
 					tree_node(t, nxt).prev = 0
+					dec_elem_count(t, parent, parent_node, false)
 					reclaim_elem_slot(t, f.prev_child, prev_node)
 				}
 				f.prev_child = 0
@@ -536,6 +537,7 @@ validate_steps_flush :: proc(s: ^Validate_State, $EOF: bool) {
 					when !EOF {
 						parent_node.first = nxt
 						tree_node(t, nxt).prev = 0
+						dec_elem_count(t, parent, parent_node, false)
 						reclaim_elem_slot(t, end, end_node)
 					}
 					from = nxt

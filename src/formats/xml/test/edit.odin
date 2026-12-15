@@ -457,3 +457,122 @@ xml_edit_mixed_text_coalesce_and_attr_swap_reflow :: proc(t: ^testing.T) {
 		)
 	}
 }
+
+@(test)
+xml_edit_base_ref_moves_hoist_xmlns_and_verify :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. Moving `<p:item>` from `<a xmlns:p="urn:one">` into `<b>` (no `xmlns:p`) hoists `xmlns:p="urn:one"`.
+	src1 := `<root><a xmlns:p="urn:one"><p:item k="1">hi</p:item></a><b><keep/></b></root>`
+	if d1, res1, ok1 := testkit.run_edit_doc(t, XML_EDIT_OPS, src1, proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		item := xml_node(doc, "root", "a", "p:item")
+		_, err := edit.set_path(ov, {tape.Name("root"), tape.Name("b"), tape.Name("p:item")}, edit.val_base_ref(item))
+		testing.expect_value(t, err, nil)
+	}); ok1 {
+		defer tape.destroy_document(&d1)
+		defer edit.destroy_commit_result(&res1)
+		testing.expect_value(t, xml.validate(res1.bytes), nil)
+		testing.expectf(t, strings.contains(string(res1.bytes), `xmlns:p="urn:one"`), "expected hoisted xmlns:p: %s", string(res1.bytes))
+		moved_n := xml_node(&d1, "root", "b", "p:item")
+		uri, pres := tape.namespace(&d1, moved_n)
+		testing.expect_value(t, pres, tape.Presence.Found)
+		testing.expect_value(t, uri, "urn:one")
+	}
+
+	// 2. Moving unprefixed `<item>` from `<a xmlns="urn:one" xmlns:q="urn:q">` into `<b xmlns="urn:two">` hoists both.
+	src2 := `<root><a xmlns="urn:one" xmlns:q="urn:q"><item q:x="1"><sub/></item></a><b xmlns="urn:two"><keep/></b></root>`
+	if d2, res2, ok2 := testkit.run_edit_doc(t, XML_EDIT_OPS, src2, proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		item := xml_node(doc, "root", "a", "{urn:one}item")
+		_, err := edit.set_path(ov, {tape.Name("root"), tape.Name("b"), tape.Name("item")}, edit.val_base_ref(item))
+		testing.expect_value(t, err, nil)
+	}); ok2 {
+		defer tape.destroy_document(&d2)
+		defer edit.destroy_commit_result(&res2)
+		testing.expect_value(t, xml.validate(res2.bytes), nil)
+		moved_item := xml_node(&d2, "root", "b", "{urn:one}item")
+		uri, pres := tape.namespace(&d2, moved_item)
+		testing.expect_value(t, pres, tape.Presence.Found)
+		testing.expect_value(t, uri, "urn:one")
+		sub_n, sub_p := tape.member({doc = &d2}, moved_item, "{urn:one}sub")
+		testing.expect_value(t, sub_p, tape.Presence.Found)
+		sub_uri, sub_np := tape.namespace(&d2, sub_n)
+		testing.expect_value(t, sub_np, tape.Presence.Found)
+		testing.expect_value(t, sub_uri, "urn:one")
+	}
+
+	// 3. Moving unprefixed `<item>` from no-namespace `<a>` into `<b xmlns="urn:two">` hoists `xmlns=""`.
+	src3 := `<root><a><item>plain</item></a><b xmlns="urn:two"><keep/></b></root>`
+	if d3, res3, ok3 := testkit.run_edit_doc(t, XML_EDIT_OPS, src3, proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		item := xml_node(doc, "root", "a", "item")
+		_, err := edit.set_path(ov, {tape.Name("root"), tape.Name("b"), tape.Name("item")}, edit.val_base_ref(item))
+		testing.expect_value(t, err, nil)
+	}); ok3 {
+		defer tape.destroy_document(&d3)
+		defer edit.destroy_commit_result(&res3)
+		testing.expect_value(t, xml.validate(res3.bytes), nil)
+		testing.expectf(t, strings.contains(string(res3.bytes), `xmlns=""`), "expected xmlns=\"\" undeclaration: %s", string(res3.bytes))
+		moved_item := xml_node(&d3, "root", "b", "{}item")
+		uri, pres := tape.namespace(&d3, moved_item)
+		testing.expect_value(t, pres, tape.Presence.Missing)
+		testing.expect_value(t, uri, "")
+	}
+
+	// 4. In-place replacement of `<b xmlns:p="urn:two"><p:item>old</p:item></b>` with `val_base_ref(a/p:item)` hoists `xmlns:p="urn:one"`.
+	src4 := `<root><a xmlns:p="urn:one"><p:item><p:sub>ok</p:sub></p:item></a><b xmlns:p="urn:two"><p:item>old</p:item></b></root>`
+	if d4, res4, ok4 := testkit.run_edit_doc(t, XML_EDIT_OPS, src4, proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		a_item := xml_node(doc, "root", "a", "p:item")
+		b_item := xml_node(doc, "root", "b", "p:item")
+		hb, err := edit.handle_for_base(ov, b_item)
+		testing.expect_value(t, err, nil)
+		testing.expect_value(t, edit.set(ov, hb, edit.val_base_ref(a_item)), nil)
+	}); ok4 {
+		defer tape.destroy_document(&d4)
+		defer edit.destroy_commit_result(&res4)
+		testing.expect_value(t, xml.validate(res4.bytes), nil)
+		b_item := xml_node(&d4, "root", "b", "p:item")
+		uri, pres := tape.namespace(&d4, b_item)
+		testing.expect_value(t, pres, tape.Presence.Found)
+		testing.expect_value(t, uri, "urn:one")
+	}
+
+	// 5. Moving `Base_Ref` inside a `val_object` wrapper also hoists and verifies.
+	if d5, res5, ok5 := testkit.run_edit_doc(t, XML_EDIT_OPS, src1, proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		item := xml_node(doc, "root", "a", "p:item")
+		ih, herr := edit.new_node(ov, edit.val_base_ref(item))
+		testing.expect_value(t, herr, nil)
+		entries := [1]edit.Object_Entry{{key = "p:item", value = ih}}
+		_, err := edit.set_path(ov, {tape.Name("root"), tape.Name("b"), tape.Name("wrap")}, edit.val_object(entries[:]))
+		testing.expect_value(t, err, nil)
+	}); ok5 {
+		defer tape.destroy_document(&d5)
+		defer edit.destroy_commit_result(&res5)
+		testing.expect_value(t, xml.validate(res5.bytes), nil)
+		moved_n := xml_node(&d5, "root", "b", "wrap", "p:item")
+		uri, pres := tape.namespace(&d5, moved_n)
+		testing.expect_value(t, pres, tape.Presence.Found)
+		testing.expect_value(t, uri, "urn:one")
+	}
+
+	// 6. Moved `Base_Ref` that enters `.Container_Delta` (child added/edited) still hoists inherited `xmlns`.
+	if d6, res6, ok6 := testkit.run_edit_doc(t, XML_EDIT_OPS, src4, proc(t: ^testing.T, ov: ^edit.Overlay, doc: ^tape.Document) {
+		a_item := xml_node(doc, "root", "a", "p:item")
+		b_item := xml_node(doc, "root", "b", "p:item")
+		hb, err := edit.handle_for_base(ov, b_item)
+		testing.expect_value(t, err, nil)
+		testing.expect_value(t, edit.set(ov, hb, edit.val_base_ref(a_item)), nil)
+		_, serr := edit.set_member(ov, hb, "p:extra", edit.val_string("delta"))
+		testing.expect_value(t, serr, nil)
+	}); ok6 {
+		defer tape.destroy_document(&d6)
+		defer edit.destroy_commit_result(&res6)
+		testing.expect_value(t, xml.validate(res6.bytes), nil)
+		b_item := xml_node(&d6, "root", "b", "p:item")
+		uri, pres := tape.namespace(&d6, b_item)
+		testing.expect_value(t, pres, tape.Presence.Found)
+		testing.expect_value(t, uri, "urn:one")
+		extra := xml_node(&d6, "root", "b", "p:item", "p:extra")
+		extra_uri, extra_pres := tape.namespace(&d6, extra)
+		testing.expect_value(t, extra_pres, tape.Presence.Found)
+		testing.expect_value(t, extra_uri, "urn:one")
+	}
+}

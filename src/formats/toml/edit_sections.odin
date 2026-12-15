@@ -153,6 +153,7 @@ scan_toml_sections :: proc(cx: ^Section_Cx) -> edit.Error {
 			root_comment_hi = max(root_comment_hi, edit.next_line(src, f.lo + u64(f.n)))
 		}
 	}
+	last_content_end := u64(0)
 	for p := u64(0); p < n; {
 		ls := p
 		if q := edit.skip_hws(src, ls, n); in_bracket == 0 && q < n && src[q] == '[' {
@@ -176,7 +177,9 @@ scan_toml_sections :: proc(cx: ^Section_Cx) -> edit.Error {
 				}
 			}
 			if len(cx.sections) > 0 {
-				cx.sections[len(cx.sections) - 1].body_hi = head_lo
+				prev := &cx.sections[len(cx.sections) - 1]
+				floor := edit.next_line(src, last_content_end) if last_content_end > prev.body_lo else prev.body_lo
+				prev.body_hi = trim_trailing_fenced_comments(src, max(prev.body_lo, floor), head_lo)
 			}
 			nl := edit.next_line(src, r)
 			if _, aerr := append(&cx.sections, Toml_Section{ls, start, r, nl, n, head_lo, norm, is_arr}); aerr != nil {
@@ -185,6 +188,7 @@ scan_toml_sections :: proc(cx: ^Section_Cx) -> edit.Error {
 				}
 				return aerr
 			}
+			last_content_end = nl
 			p = nl
 			continue
 		}
@@ -198,6 +202,7 @@ scan_toml_sections :: proc(cx: ^Section_Cx) -> edit.Error {
 			}
 			if c == '"' || c == '\'' {
 				p = skip_toml_quoted(src, p, n, allow_multiline = true)
+				last_content_end = p
 				continue
 			}
 			if c == '[' || c == '{' {
@@ -206,12 +211,44 @@ scan_toml_sections :: proc(cx: ^Section_Cx) -> edit.Error {
 				in_bracket -= 1
 			}
 			p += 1
+			if c != ' ' && c != '\t' && c != '\r' {
+				last_content_end = p
+			}
 		}
 		if p < n && src[p] == '\n' {
 			p += 1
 		}
 	}
+	if len(cx.sections) > 0 {
+		last := &cx.sections[len(cx.sections) - 1]
+		floor := edit.next_line(src, last_content_end) if last_content_end > last.body_lo else last.body_lo
+		last.body_hi = trim_trailing_fenced_comments(src, max(last.body_lo, floor), last.body_hi)
+	}
 	return nil
+}
+
+@(private = "file")
+trim_trailing_fenced_comments :: proc "contextless" (src: []u8, floor_lo, end_hi: u64) -> u64 #no_bounds_check {
+	p := end_hi
+	for p > floor_lo {
+		q := toml_trim_blank_tail(src, floor_lo, p)
+		c_lo := q
+		for c_lo > floor_lo {
+			ls := edit.line_start(src, c_lo - 1)
+			if ls < floor_lo { break }
+			r := edit.skip_hws(src, ls, c_lo)
+			if r < c_lo && src[r] == '#' {
+				c_lo = ls
+			} else {
+				break
+			}
+		}
+		if c_lo == q || c_lo <= floor_lo || !toml_ends_with_blank_line(src, floor_lo, c_lo) {
+			break
+		}
+		p = c_lo
+	}
+	return p
 }
 
 // Binary-searches `cx.sections` (sorted by `head_lo`) for the first section with `head_lo >= span_lo`.

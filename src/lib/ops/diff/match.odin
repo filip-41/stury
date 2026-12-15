@@ -214,7 +214,7 @@ collect_matched :: #force_no_inline proc(d: ^Differ, xs, ys: []tape.Node_Index, 
 				}
 				d.work -= 1
 			}
-			if vals_equal_exact(d, kx[i], ky, kdepth) {
+			if vals_equal_exact(d, kx[i], ky, kdepth, 0, 1) {
 				partner[j], exact[j], taken[i] = i, !hy[j], true
 				if prev < 0 {
 					chain[h] = next[i]

@@ -220,6 +220,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"grow-header",     "",  "Allow new CSV/TSV columns while streaming", .None, {.Root, .Fmt}, false, false},
 	// Schema, check, baselines & CI reporting
 	{"filter",          "",  "Statically check filter against --schema", .Any, {.Check}, false, false},
+	{"canonical-jcs",   "",  "Validate strict RFC 8785 canonical JSON (JCS)", .None, {.Check}, false, false},
 	{"schema",          "",  "Schema file (JSON Schema, SQL DDL, XSD, DTD)", .File, {.Root, .Check, .Fmt, .Sample, .Odin}, false, false},
 	{"old-schema",      "",  "Old schema file for comparison", .File, {.Diff, .Schema_Diff}, false, false},
 	{"new-schema",      "",  "New schema file for comparison", .File, {.Diff, .Schema_Diff}, false, false},
@@ -313,6 +314,9 @@ collect_format_names :: proc "contextless" (out: []string, include_renderers: bo
 			add(out, &n, "jsonl")
 			add(out, &n, "json-seq")
 			add(out, &n, "jsonseq")
+			if include_renderers {
+				add(out, &n, "json:jcs")
+			}
 		} else if id == .Plain {
 			add(out, &n, "dsv")
 		}

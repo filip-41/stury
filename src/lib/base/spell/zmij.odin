@@ -472,3 +472,18 @@ float64_text :: proc "contextless" (f: f64, buf: []u8) -> (string, bool) {
 		keep_neg_zero      = true,
 	})
 }
+
+// Shortest round-trip decimal text in ECMAScript / RFC 8785 JCS layout (`len(buf) >= 26`; false on NaN/Inf).
+@(cold, require_results)
+format_f64_jcs :: proc "contextless" (f: f64, buf: []u8) -> (string, bool) {
+	if f - f != 0 || len(buf) < 26 {
+		return "", false
+	}
+	return format_f64_layout(f, buf, {
+		min_plain_point   = -5,
+		max_plain_point   = 21,
+		min_exp_digits    = 1,
+		trailing_dot_zero = false,
+		keep_neg_zero     = false,
+	})
+}

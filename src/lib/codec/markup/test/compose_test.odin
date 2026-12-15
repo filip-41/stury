@@ -450,4 +450,33 @@ compose_markup_edge_cases_and_deep_iterative :: proc(t: ^testing.T) {
 		// Expected length: `<r><a>` (6) + (DEPTH+1)*`<n>` (3) + `leaf` (4) + (DEPTH+1)*`</n>` (4) + `</a></r>` (8)
 		testing.expect_value(t, len(res.bytes), 6 + (DEPTH + 1) * 7 + 4 + 8)
 	}
+
+	// 4. With `hoist_xmlns = true`, moving a `Base_Ref` element into another scope hoists inherited `xmlns:prefix`.
+	{
+		xsrc := transmute([]u8)string(`<r><a xmlns:p="urn:one"><p:x k="1">v</p:x></a><b/></r>`)
+		xdoc, xerr := mm_build(xsrc, false, alloc)
+		testing.expect(t, xerr == nil)
+		defer tape.destroy_document(&xdoc)
+
+		ov: edit.Overlay
+		testing.expect(t, edit.init(&ov, &xdoc, alloc) == nil)
+		defer edit.destroy(&ov)
+
+		rd := tape.Reader{doc = &xdoc}
+		rn, _ := tape.member(rd, tape.ROOT, "r")
+		an, _ := tape.member(rd, rn, "a")
+		px_b, _ := tape.member(rd, an, "p:x")
+		bn, _ := tape.member(rd, rn, "b")
+		hb, _ := edit.handle_for_base(&ov, bn)
+		ih, _ := edit.new_node(&ov, edit.val_base_ref(px_b))
+		entries := [1]edit.Object_Entry{{key = "p:x", value = ih}}
+		testing.expect_value(t, edit.set(&ov, hb, edit.val_object(entries[:])), nil)
+
+		spec := mm_spec(false)
+		spec.hoist_xmlns = true
+		res, cerr := markup.commit(&ov, &spec, {}, alloc)
+		testing.expectf(t, cerr == nil, "hoist_xmlns commit failed: %v", cerr)
+		defer edit.destroy_commit_result(&res)
+		testing.expect_value(t, string(res.bytes), `<r><a xmlns:p="urn:one"><p:x k="1">v</p:x></a><b><p:x xmlns:p="urn:one" k="1">v</p:x></b></r>`)
+	}
 }

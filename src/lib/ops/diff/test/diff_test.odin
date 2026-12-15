@@ -1004,11 +1004,11 @@ diff_sequence_work_bounds_common_end_trimming :: proc(t: ^testing.T) {
 	util.deadline(t)
 	alloc := context.allocator
 
-	// Exhaust almost all of `MAX_WORK` (67,108,864) on `"burn"` (8191 * 8192 = 67,100,672 checks, leaving ~8,190),
-	// then diff `"trim"` (8,200 shared prefix elements + 1 appended element, edit distance = 1).
-	// Without the `d.work > 0` guard in common-end trimming, `"trim"` trims all 8,200 elements and succeeds without
+	// Exhaust `MAX_WORK` (67,108,864) on `"burn"` (8193 NaNs in `collect_matched` colliding on one bucket),
+	// then diff `"trim"` (8,200 shared prefix elements + 1 appended element).
+	// Without the `d.work <= 0` guard in sequence matching, `"trim"` trims all 8,200 elements and succeeds without
 	// setting `truncated`; with the guard, `"trim"` stops at `d.work <= 0` and emits a truncated whole-array change.
-	BURN_N :: 8200
+	BURN_N :: 8193
 	TRIM_N :: 8200
 	build_doc :: proc(variant: bool) -> Doc_Store {
 		ds: Doc_Store
@@ -1017,9 +1017,8 @@ diff_sequence_work_bounds_common_end_trimming :: proc(t: ^testing.T) {
 
 		doc_str(&ds, .Key, "burn")
 		b_arr := doc_open(&ds, .Array)
-		base := 100_000 if variant else 0
-		for i in 0 ..< BURN_N {
-			doc_num(&ds, fmt.bprintf(nbuf[:], "%d", base + i))
+		for _ in 0 ..< BURN_N {
+			doc_num(&ds, "NaN")
 		}
 		doc_close(&ds, b_arr, BURN_N, .Array)
 
@@ -1043,13 +1042,12 @@ diff_sequence_work_bounds_common_end_trimming :: proc(t: ^testing.T) {
 	defer doc_store_destroy(&da)
 	defer doc_store_destroy(&db)
 
-	r, err := diff.diff_documents(&da.doc, &db.doc, {max_edits = 16380}, alloc)
+	rules := []diff.Key_Rule{{at = {tape.Name("burn")}, member = "id"}}
+	r, err := diff.diff_documents(&da.doc, &db.doc, {keys = rules}, alloc)
 	defer diff.destroy_result(&r)
 	defer free_all(context.temp_allocator)
 	testing.expect(t, err == nil)
 	testing.expect(t, r.truncated)
-	// Both `"burn"` (hit `max_edits` at 16380 < 16400) and `"trim"` (hit `d.work <= 0` during common-end trimming)
-	// must emit whole-array `.Changed` entries rather than trimming past the work cap.
 	testing.expect_value(t, len(r.changes), 2)
 	if len(r.changes) == 2 {
 		testing.expect(t, r.changes[0].op == .Changed && format_path(r.changes[0].path) == ".burn")
@@ -1222,20 +1220,18 @@ diff_set_collision_work_bound :: proc(t: ^testing.T) {
 	util.deadline(t)
 	alloc := context.allocator
 
-	// Burn nearly all of `MAX_WORK` in `"burn"` (same pattern as sequence work test), then diff `"nans"`
-	// (200 NaNs in `.Set` mode, which collide on one hash bucket and probe ~20,000 chain entries).
-	BURN_N :: 8200
+	// Burn `MAX_WORK` in `"burn"` (8193 NaNs in `collect_matched`), then diff `"nans"`
+	// (200 NaNs in `collect_matched`) so `"nans"` hits `d.work <= 0` and emits `.Changed`.
+	BURN_N :: 8193
 	NAN_N :: 200
-	build_doc :: proc(variant: bool) -> Doc_Store {
+	build_doc :: proc() -> Doc_Store {
 		ds: Doc_Store
-		nbuf: [24]u8 = ---
 		root := doc_open(&ds, .Object)
 
 		doc_str(&ds, .Key, "burn")
 		b_arr := doc_open(&ds, .Array)
-		base := 100_000 if variant else 0
-		for i in 0 ..< BURN_N {
-			doc_num(&ds, fmt.bprintf(nbuf[:], "%d", base + i))
+		for _ in 0 ..< BURN_N {
+			doc_num(&ds, "NaN")
 		}
 		doc_close(&ds, b_arr, BURN_N, .Array)
 
@@ -1251,15 +1247,16 @@ diff_set_collision_work_bound :: proc(t: ^testing.T) {
 		return ds
 	}
 
-	da := build_doc(false)
-	db := build_doc(true)
+	da := build_doc()
+	db := build_doc()
 	defer doc_store_destroy(&da)
 	defer doc_store_destroy(&db)
 
-	// Use a key rule on `"nans"` (unkeyed fallback) or `.Set`? Use `arrays = .Sequence` for `"burn"` and a
-	// keyed rule on `"nans"` so `"burn"` runs Myers (exhausting `d.work`) and `"nans"` enters `collect_matched`.
-	rules := []diff.Key_Rule{{at = {tape.Name("nans")}, member = "id"}}
-	r, err := diff.diff_documents(&da.doc, &db.doc, {max_edits = 16380, keys = rules}, alloc)
+	rules := []diff.Key_Rule{
+		{at = {tape.Name("burn")}, member = "id"},
+		{at = {tape.Name("nans")}, member = "id"},
+	}
+	r, err := diff.diff_documents(&da.doc, &db.doc, {keys = rules}, alloc)
 	defer diff.destroy_result(&r)
 	defer free_all(context.temp_allocator)
 	testing.expect(t, err == nil && r.truncated)
@@ -1326,5 +1323,407 @@ diff_seeded_hash_preserves_semantics_and_disperses :: proc(t: ^testing.T) {
 				testing.expect_value(t, rs.changes[i].path[j], c.path[j])
 			}
 		}
+	}
+}
+
+@(test)
+diff_patch_move_emission_and_guards :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+
+	// 1. Object subtree move (`/a/b` -> `/c~d`, escaped keys) and `max_changes = 1` collapsing.
+	{
+		a, oka := parse_mock_json(`{"a/b":{"k":[1,2],"m":true},"keep":1}`)
+		b, okb := parse_mock_json(`{"keep":1,"c~d":{"m":true,"k":[1.0,2]}}`)
+		defer doc_store_destroy(&a)
+		defer doc_store_destroy(&b)
+		testing.expect(t, oka && okb)
+
+		p, err := diff.diff_to_patch(&a.doc, &b.doc, {max_changes = 1}, alloc)
+		defer diff.destroy_patch(&p)
+		testing.expect(t, err == nil && !p.truncated)
+		testing.expect_value(t, len(p.ops), 1)
+		if len(p.ops) == 1 {
+			testing.expect_value(t, p.ops[0].op, diff.Patch_Op_Kind.Move)
+			testing.expect_value(t, p.ops[0].from, "/a~1b")
+			testing.expect_value(t, p.ops[0].path, "/c~0d")
+		}
+	}
+
+	// 2. Intra-array move (`[A,B,C] -> [C,A,B]` and `[A,B,C] -> [B,C,A]`) emits one `.Move`.
+	{
+		a, _ := parse_mock_json(`[{"x":1},{"y":2},{"z":3}]`)
+		b1, _ := parse_mock_json(`[{"z":3},{"x":1},{"y":2}]`)
+		b2, _ := parse_mock_json(`[{"y":2},{"z":3},{"x":1}]`)
+		defer doc_store_destroy(&a)
+		defer doc_store_destroy(&b1)
+		defer doc_store_destroy(&b2)
+
+		p1, e1 := diff.diff_to_patch(&a.doc, &b1.doc, {}, alloc)
+		defer diff.destroy_patch(&p1)
+		testing.expect(t, e1 == nil && len(p1.ops) == 1)
+		if len(p1.ops) == 1 {
+			testing.expect_value(t, p1.ops[0].op, diff.Patch_Op_Kind.Move)
+			testing.expect_value(t, p1.ops[0].from, "/2")
+			testing.expect_value(t, p1.ops[0].path, "/0")
+		}
+
+		p2, e2 := diff.diff_to_patch(&a.doc, &b2.doc, {}, alloc)
+		defer diff.destroy_patch(&p2)
+		testing.expect(t, e2 == nil && len(p2.ops) == 1)
+		if len(p2.ops) == 1 {
+			testing.expect_value(t, p2.ops[0].op, diff.Patch_Op_Kind.Move)
+			testing.expect_value(t, p2.ops[0].from, "/0")
+			testing.expect_value(t, p2.ops[0].path, "/2")
+		}
+	}
+
+	// 3. Cross-container moves: array -> object and array1 -> array2 (reversed `[X,Y] -> [Y,X]`).
+	{
+		a, _ := parse_mock_json(`{"src":[{"id":1},{"id":2}],"dst":[]}`)
+		b, _ := parse_mock_json(`{"src":[],"dst":[{"id":2},{"id":1}]}`)
+		defer doc_store_destroy(&a)
+		defer doc_store_destroy(&b)
+
+		p, err := diff.diff_to_patch(&a.doc, &b.doc, {}, alloc)
+		defer diff.destroy_patch(&p)
+		testing.expect(t, err == nil && len(p.ops) == 2)
+		for po in p.ops {
+			testing.expect_value(t, po.op, diff.Patch_Op_Kind.Move)
+		}
+	}
+
+	// 4. Proper-prefix guard: `from` must never be a proper prefix of `path`.
+	{
+		a, _ := parse_mock_json(`{"arr":[{"x":1},{"y":2}]}`)
+		b, _ := parse_mock_json(`{"arr":[{"y":2,"sub":{"x":1}}]}`)
+		defer doc_store_destroy(&a)
+		defer doc_store_destroy(&b)
+
+		p, err := diff.diff_to_patch(&a.doc, &b.doc, {}, alloc)
+		defer diff.destroy_patch(&p)
+		testing.expect(t, err == nil)
+		for po in p.ops {
+			if po.op == .Move {
+				is_pref := len(po.path) > len(po.from) && po.path[:len(po.from)] == po.from && po.path[len(po.from)] == '/'
+				testing.expect(t, !is_pref)
+			}
+		}
+	}
+
+	// 5. `NaN` values must never match for `.Move`.
+	{
+		mk_nan_obj :: proc(key: string) -> Doc_Store {
+			ds: Doc_Store
+			r := doc_open(&ds, .Object)
+			doc_str(&ds, .Key, key)
+			doc_num(&ds, "NaN")
+			doc_close(&ds, r, 1, .Object)
+			doc_finalize(&ds)
+			return ds
+		}
+		da := mk_nan_obj("old")
+		db := mk_nan_obj("new")
+		defer doc_store_destroy(&da)
+		defer doc_store_destroy(&db)
+
+		p, err := diff.diff_to_patch(&da.doc, &db.doc, {}, alloc)
+		defer diff.destroy_patch(&p)
+		testing.expect(t, err == nil && len(p.ops) == 2)
+		for po in p.ops {
+			testing.expect(t, po.op != .Move)
+		}
+	}
+
+	// 6. Regression: repeated `0 (x30)` before `"U1", "U2".."U35"` must not ping-pong in `push_patch_array`.
+	{
+		mk_rep :: proc(lead_u1: bool) -> Doc_Store {
+			ds: Doc_Store
+			buf: [16]u8 = ---
+			r := doc_open(&ds, .Array)
+			if lead_u1 {
+				doc_str(&ds, .Value, "U1")
+			}
+			for _ in 0 ..< 30 {
+				doc_num(&ds, "0")
+			}
+			if !lead_u1 {
+				doc_str(&ds, .Value, "U1")
+			}
+			for u in 2 ..= 35 {
+				doc_str(&ds, .Value, fmt.bprintf(buf[:], "U%d", u))
+			}
+			doc_close(&ds, r, 65, .Array)
+			doc_finalize(&ds)
+			return ds
+		}
+		da := mk_rep(false)
+		db := mk_rep(true)
+		defer doc_store_destroy(&da)
+		defer doc_store_destroy(&db)
+
+		p, err := diff.diff_to_patch(&da.doc, &db.doc, {}, alloc)
+		defer diff.destroy_patch(&p)
+		testing.expect(t, err == nil && !p.truncated && len(p.ops) == 1)
+		if len(p.ops) == 1 {
+			testing.expect_value(t, p.ops[0].op, diff.Patch_Op_Kind.Move)
+			testing.expect_value(t, p.ops[0].from, "/30")
+			testing.expect_value(t, p.ops[0].path, "/0")
+		}
+	}
+
+	// 7. Regression: ancestor-array index shifts must not emit invalid cross-container moves.
+	{
+		a1, _ := parse_mock_json(`{"arr":[{"a":2,"sub":{"k":1}}]}`)
+		b1, _ := parse_mock_json(`{"arr":[{"k":1},{"a":2}]}`)
+		defer doc_store_destroy(&a1)
+		defer doc_store_destroy(&b1)
+		p1, e1 := diff.diff_to_patch(&a1.doc, &b1.doc, {}, alloc)
+		defer diff.destroy_patch(&p1)
+		testing.expect(t, e1 == nil && !p1.truncated)
+		for po in p1.ops {
+			testing.expect(t, po.op != .Move)
+		}
+
+		a2, _ := parse_mock_json(`{"arr":[{"k":1},{"x":2},{"y":3}]}`)
+		b2, _ := parse_mock_json(`{"arr":[{"x":2},{"w":0},{"y":3,"sub":{"k":1}}]}`)
+		defer doc_store_destroy(&a2)
+		defer doc_store_destroy(&b2)
+		p2, e2 := diff.diff_to_patch(&a2.doc, &b2.doc, {}, alloc)
+		defer diff.destroy_patch(&p2)
+		testing.expect(t, e2 == nil && !p2.truncated)
+		for po in p2.ops {
+			testing.expect(t, po.op != .Move)
+		}
+
+		// Intervening nested Replace on `/arr/1/x` must not let `Remove /arr/0` defer past it.
+		a3, _ := parse_mock_json(`{"arr":[{"x":1},{"z":3},{"x":2}]}`)
+		b3, _ := parse_mock_json(`{"arr":[{"z":3},{"x":99}],"moved":{"x":1}}`)
+		defer doc_store_destroy(&a3)
+		defer doc_store_destroy(&b3)
+		p3, e3 := diff.diff_to_patch(&a3.doc, &b3.doc, {}, alloc)
+		defer diff.destroy_patch(&p3)
+		testing.expect(t, e3 == nil && !p3.truncated && len(p3.ops) == 2)
+		if len(p3.ops) == 2 {
+			testing.expect_value(t, p3.ops[0].op, diff.Patch_Op_Kind.Move)
+			testing.expect_value(t, p3.ops[0].from, "/arr/0")
+			testing.expect_value(t, p3.ops[0].path, "/moved")
+			testing.expect_value(t, p3.ops[1].op, diff.Patch_Op_Kind.Replace)
+			testing.expect_value(t, p3.ops[1].path, "/arr/1/x")
+		}
+	}
+
+	// 8. Regression: `recover_lcse` multiset child overlap on nested arrays with duplicate elements (`[[1],[9]]` vs `[[1,1,1],[9,9]]` in >64 array).
+	{
+		build_nested_dups :: proc(dup_count: int) -> Doc_Store {
+			ds: Doc_Store
+			buf: [16]u8 = ---
+			r := doc_open(&ds, .Array)
+			for i in 0 ..< 70 {
+				inner := doc_open(&ds, .Array)
+				n := dup_count if i < 2 else 1
+				for _ in 0 ..< n {
+					doc_num(&ds, fmt.bprintf(buf[:], "%d", i))
+				}
+				doc_close(&ds, inner, n, .Array)
+			}
+			doc_close(&ds, r, 70, .Array)
+			doc_finalize(&ds)
+			return ds
+		}
+		da := build_nested_dups(1)
+		db := build_nested_dups(3)
+		defer doc_store_destroy(&da)
+		defer doc_store_destroy(&db)
+		r, err := diff.diff_documents(&da.doc, &db.doc, {}, alloc)
+		defer diff.destroy_result(&r)
+		testing.expect(t, err == nil && !r.truncated && len(r.changes) == 4)
+	}
+}
+
+@(test)
+diff_high_fanout_arrays_and_gumtree_recovery :: proc(t: ^testing.T) {
+	util.deadline(t)
+	alloc := context.allocator
+
+	// 1. > 2,500 elements with insertions, deletions, and reorders (rotations + scattered moves):
+	//    must NOT collapse into coarse root `.Replace`/`.Changed` past `DEFAULT_MAX_EDITS`.
+	{
+		N :: 3000
+		build_seq :: proc(vals: []int) -> Doc_Store {
+			ds: Doc_Store
+			nbuf: [24]u8 = ---
+			r := doc_open(&ds, .Array)
+			for v in vals {
+				doc_num(&ds, fmt.bprintf(nbuf[:], "%d", v))
+			}
+			doc_close(&ds, r, len(vals), .Array)
+			doc_finalize(&ds)
+			return ds
+		}
+
+		defer free_all(context.temp_allocator)
+		xs := make([]int, N, context.temp_allocator)
+		ys := make([dynamic]int, 0, N + 16, context.temp_allocator)
+		for i in 0 ..< N {
+			xs[i] = i
+		}
+		// Insert 120 items at front, rotate [1500..N) before [0..1500), and drop every 30th item.
+		for i in 0 ..< 120 {
+			append(&ys, 100_000 + i)
+		}
+		for i in 1500 ..< N {
+			if i % 30 == 0 {
+				continue
+			}
+			append(&ys, xs[i])
+		}
+		for i in 0 ..< 1500 {
+			if i % 30 == 0 {
+				continue
+			}
+			append(&ys, xs[i])
+		}
+
+		da := build_seq(xs)
+		db := build_seq(ys[:])
+		defer doc_store_destroy(&da)
+		defer doc_store_destroy(&db)
+
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, alloc)
+		defer {
+			testing.expect_value(t, len(track.allocation_map), 0)
+			testing.expect_value(t, len(track.bad_free_array), 0)
+			mem.tracking_allocator_destroy(&track)
+		}
+		ta := mem.tracking_allocator(&track)
+
+		for seed in ([?]u64{0, 0xCAFE_BABE_1234_5678}) {
+			r, err := diff.diff_documents(&da.doc, &db.doc, {seed = seed}, ta)
+			testing.expect(t, err == nil && !r.truncated && !r.too_deep)
+			testing.expect(t, len(r.changes) > 10)
+			for c in r.changes {
+				testing.expect(t, len(c.path) > 0)
+			}
+			diff.destroy_result(&r)
+
+			p, perr := diff.diff_to_patch(&da.doc, &db.doc, {seed = seed}, ta)
+			testing.expect(t, perr == nil && !p.truncated && !p.too_deep)
+			moves, adds, removes := 0, 0, 0
+			for po in p.ops {
+				testing.expect(t, po.path != "")
+				switch po.op {
+				case .Move:   moves += 1
+				case .Add:    adds += 1
+				case .Remove: removes += 1
+				case .Replace, .Copy, .Test:
+				}
+			}
+			testing.expect(t, moves > 100 && adds > 50 && removes > 50)
+			diff.destroy_patch(&p)
+		}
+	}
+
+	// 2. GumTree 3 Simple Recovery (`lcse` + `lcss` + `uniqueType`) on 2,600 modified object elements
+	//    with insertions and deletions: modified objects align in-place and emit leaf `.Replace`, not coarse whole-object `.Replace`.
+	{
+		N :: 2600
+		build_objs :: proc(n: int, variant: bool) -> Doc_Store {
+			ds: Doc_Store
+			buf: [32]u8 = ---
+			r := doc_open(&ds, .Array)
+			cnt := 0
+			if variant {
+				// Inserted header object at index 0 to shift subsequent indices.
+				o := doc_open(&ds, .Object)
+				doc_str(&ds, .Key, "id"); doc_num(&ds, "999999")
+				doc_str(&ds, .Key, "tag"); doc_str(&ds, .Value, "inserted")
+				doc_str(&ds, .Key, "v"); doc_num(&ds, "0")
+				doc_close(&ds, o, 3, .Object)
+				cnt += 1
+			}
+			for i in 0 ..< n {
+				if variant && i == 1200 {
+					continue // deleted element
+				}
+				o := doc_open(&ds, .Object)
+				doc_str(&ds, .Key, "id"); doc_num(&ds, fmt.bprintf(buf[:], "%d", i))
+				doc_str(&ds, .Key, "tag"); doc_str(&ds, .Value, fmt.bprintf(buf[:], "t%d", i))
+				doc_str(&ds, .Key, "v"); doc_num(&ds, fmt.bprintf(buf[:], "%d", i + (1 if variant && i % 40 == 0 else 0)))
+				doc_close(&ds, o, 3, .Object)
+				cnt += 1
+			}
+			if variant {
+				// Unique scalar string at the end to exercise `uniqueType`.
+				doc_str(&ds, .Value, "tail-marker")
+				cnt += 1
+			} else {
+				doc_str(&ds, .Value, "old-marker")
+				cnt += 1
+			}
+			doc_close(&ds, r, cnt, .Array)
+			doc_finalize(&ds)
+			return ds
+		}
+
+		da := build_objs(N, false)
+		db := build_objs(N, true)
+		defer doc_store_destroy(&da)
+		defer doc_store_destroy(&db)
+
+		r, err := diff.diff_documents(&da.doc, &db.doc, {}, alloc)
+		defer diff.destroy_result(&r)
+		testing.expect(t, err == nil && !r.truncated && !r.too_deep)
+		leaf_changes := 0
+		for c in r.changes {
+			if len(c.path) == 2 {
+				leaf_changes += 1
+			}
+		}
+		// 65 modified objects (every 40th of 2600, minus deleted 1200 -> 64) should align to `/idx/v`!
+		testing.expectf(t, leaf_changes >= 60, "expected >= 60 leaf /idx/v changes via GumTree recovery, got %d", leaf_changes)
+
+		p, perr := diff.diff_to_patch(&da.doc, &db.doc, {}, alloc)
+		defer diff.destroy_patch(&p)
+		testing.expect(t, perr == nil && !p.truncated && !p.too_deep)
+		leaf_replaces := 0
+		for po in p.ops {
+			if po.op == .Replace && strings.has_suffix(po.path, "/v") {
+				leaf_replaces += 1
+			}
+		}
+		testing.expectf(t, leaf_replaces >= 60, "expected >= 60 leaf /idx/v replaces, got %d", leaf_replaces)
+	}
+
+	// 3. Low-cardinality Histogram fallback (2,600 elements from alphabet {1, 2, 3}) + 150 NaNs (`HIST_PROBE_LIMIT`).
+	{
+		N :: 2600
+		build_low_card :: proc(shift: int) -> Doc_Store {
+			ds: Doc_Store
+			buf: [16]u8 = ---
+			r := doc_open(&ds, .Array)
+			for i in 0 ..< N {
+				doc_num(&ds, fmt.bprintf(buf[:], "%d", (i + shift) % 3))
+			}
+			for _ in 0 ..< 150 {
+				doc_num(&ds, "NaN")
+			}
+			doc_close(&ds, r, N + 150, .Array)
+			doc_finalize(&ds)
+			return ds
+		}
+		da := build_low_card(0)
+		db := build_low_card(1)
+		defer doc_store_destroy(&da)
+		defer doc_store_destroy(&db)
+
+		r, err := diff.diff_documents(&da.doc, &db.doc, {}, alloc)
+		defer diff.destroy_result(&r)
+		testing.expect(t, err == nil && !r.truncated && !r.too_deep)
+
+		p, perr := diff.diff_to_patch(&da.doc, &db.doc, {}, alloc)
+		defer diff.destroy_patch(&p)
+		testing.expect(t, perr == nil && !p.truncated && !p.too_deep)
 	}
 }
