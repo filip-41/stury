@@ -11,7 +11,7 @@ Besides running filters, `stury` has ten subcommands:
 - **`stury inspect`**: prints schema, column, sheet, batch, row-group, or structural document metadata as JSON across all supported formats (Parquet, Arrow IPC, XLSX, ODS, CSV/TSV/DSV, JSON, NDJSON, YAML, TOML, XML, HTML, CBOR, MessagePack, dotenv, INI, HCL, JSONC, JSON5).
 - **`stury schema`**: infers a JSON Schema from data (`infer`), generates valid or invalid samples (`sample`), generates Odin types (`odin`), or runs `check` and `diff`.
 - **`stury config`**: prints or validates the active project configuration (`stury.toml` / `.stury.toml`), prints the bundled JSON Schema (`stury config schema`), or scaffolds a starter file (`stury config init`).
-- **`stury serve`**: runs a persistent line-delimited JSON (NDJSON) server over a local Unix domain socket (Unix), named pipe (Windows), or `--stdio` (all platforms) with LRU caching for compiled filters and schemas.
+- **`stury serve`**: runs a persistent line-delimited JSON (NDJSON) server over a local Unix domain socket (Unix), named pipe (Windows), or `--stdio` (all platforms) with S3-FIFO caching for compiled filters, schemas, and parsed documents.
 - **`stury completions`**: prints shell completion scripts for `bash`, `zsh`, or `fish` to stdout.
 - **`stury help`**: prints top-level or per-subcommand usage (`stury help [subcommand]`, `stury help schema <verb>`).
 
@@ -339,7 +339,7 @@ Passing `--xml-arrays`, `--unread-entities`, `--yaml-schema`, or `--seq` with an
 | `--where` | Prefix each output value with its source provenance (`file:line:col: ` for text formats, `file:byte N: ` for binary formats; under `--jsonpath`, also includes the RFC 9535 normalized path `$[...]`). Supported across all five query modes (`jq`, `--jsonpath`, `--sql`, `--xpath`, `--css`) producing single-document JSON output. Computed/synthesized values fall back to their record-level origin (`file:line:col (computed): `, `file:record N (computed): `, or `file:byte N (computed): `), and `--explain` notes `where: computed value (record-level origin)` when fallback triggers. Refused with `--sample`, `--repl`, and non-JSON `--to` targets. |
 | `--path-out DIALECT` | Emit each matched value's origin path formatted in `jq`, `jsonpath`, `xpath`, or `css` dialect. Works standalone (printing paths only) or combined with `--where` across all five query modes (`jq`, `--jsonpath`, `--sql`, `--xpath`, `--css`). Refused with `--sample`, `--repl`, and non-JSON `--to` targets. |
 | `--follow` | Live-tail one or more growing record-framed files, directories, or glob patterns (`ndjson`, `json`, `--seq`, `csv`, `tsv`, `plain`, `-R`, `yaml`, `cbor`, `msgpack`), holding incomplete trailing records until completed, dynamically discovering newly created matching files, handling truncation, log rotation/rename-reopen, and deletion draining, printing source-switch notices on stderr, and flushing output before waiting. Implies `--unbuffered` and `--skip-bad`, and supports `--stream-errors`. |
-| `--repl` | Interactive TTY-gated pipeline REPL (`stury --repl [options] [file...]`). Re-evaluates jq, `--jsonpath`, or `--sql` filters against piped or file input (with content probing, `--with` auxiliary sources, and `--args`/`--jsonargs`) using an in-session compile cache. Supports raw-mode POSIX terminal line editing (arrow keys, Home/End/Ctrl-A/E/K/U, history navigation), trailing `\` multi-line continuation, 40-line TTY preview capping (`:more` to show full output), `:mode jq|jsonpath|sql`, `:raw`, `:compact`, `:history`, `:save PATH`, `:filter`, `:cache`, `:help`/`:h`, and `:quit`/`:q` (or EOF), writing the last successful filter's output to stdout on clean exit. Refuses non-TTY sessions and cannot combine with `--follow`, `--stream`, `--stream-errors`, `--each`, `-f`, `--sample`, `--xpath`, `--css`, `--where`, `--path-out`, or `--explain`. |
+| `--repl` | Interactive TTY-gated pipeline REPL (`stury --repl [options] [file...]`). Re-evaluates jq, `--jsonpath`, or `--sql` filters against piped or file input (with content probing, `--with` auxiliary sources, and `--args`/`--jsonargs`) using an in-session compile cache. Supports raw-mode POSIX terminal line editing (arrow keys, Home/End/Ctrl-A/E/K/U, history navigation), trailing `\` multi-line continuation, 40-line TTY preview capping (`:more` to show full output), `:mode jq|jsonpath|sql`, `:raw`, `:compact`, `:history`, `:save PATH`, `:filter`, `:cache`, `:explain [filter]`, `:analyze [filter]`, `:help`/`:h`, and `:quit`/`:q` (or EOF), writing the last successful filter's output to stdout on clean exit. Refuses non-TTY sessions and cannot combine with `--follow`, `--stream`, `--stream-errors`, `--each`, `-f`, `--sample`, `--xpath`, `--css`, `--where`, `--path-out`, or `--explain`. |
 | `--each` | Run the query independently on each file and prefix each output line with `FILE:` (colored when color output is active). With `-e`, exits non-zero if any file fails. Combining `--each` with binary (`cbor`, `msgpack`, `arrow`, `parquet`, `xlsx`, `ods`), tabular DSV (`csv`, `tsv`, `plain`), or rendered (`table`, `markdown`) `--to` targets requires `--no-filename`. |
 | `--no-filename` | Suppress the `FILE:` prefix of `--each` (required when combining `--each` with binary, tabular DSV, or `table`/`markdown` `--to` targets). |
 | `-g GLOB`, `--glob GLOB` | Repeatable gitignore-syntax glob filter when walking directories (`*`, `?`, `[...]`, `**`, leading `!` to exclude, trailing `/` for directories only, leading/internal `/` anchored to the walk root). Positive globs override extension filtering; excluding globs skip matching files or whole directories. |
@@ -432,10 +432,10 @@ Validates every named file (or stdin) without running a filter. Prints nothing o
 
 `--report json|sarif|github|gitlab|junit` is supported across `check`, `check --filter` (`schema check`), `diff --compat` (`schema diff --compat`, `diff --shape --compat`), `fmt --check`, and `edit --check`. Passing `--report` on unsupported combinations (such as `fmt` or `edit` without `--check`, `--report` values other than `ndjson` on `diff` without `--compat`, `--diff` with structured CI reports, or `basic`/`problem` on `fmt`/`edit`/`diff`) exits `2`. `diff --report ndjson` (any diff mode) emits NDJSON change/inclusion lines instead of the human lines.
 
-**GitHub Action (`action.yml`):** Pin to a release tag (e.g. `v0.4.4`):
+**GitHub Action (`action.yml`):** Pin to a release tag (e.g. `v0.4.5`):
 
 ```yaml
-- uses: filip-41/stury@v0.4.4
+- uses: filip-41/stury@v0.4.5
   with:
     command: check                 # omit to only install stury on PATH
     args: --schema schemas/config.json config/
@@ -450,12 +450,12 @@ Validates every named file (or stdin) without running a filter. Prints nothing o
 ```yaml
 repos:
   - repo: https://github.com/filip-41/stury
-    rev: v0.4.4
+    rev: v0.4.5
     hooks:
       - id: stury-check
       - id: stury-fmt-check
       - id: stury-edit-check
-        args: ['.version = "0.4.4"']
+        args: ['.version = "0.4.5"']
 ```
 
 ### `fmt`
@@ -502,7 +502,7 @@ Applies a jq filter to each input and reconciles the result back onto the origin
 Four modes:
 
 1. **Value diff** (`stury diff OLD NEW`): prints human-readable `+`, `-`, `~` lines (or NDJSON with `--report ndjson`), exiting `0` if identical and `1` if differences exist.
-   - `--emit-patch` emits an RFC 6902 JSON Patch array (`add`, `remove`, `replace`). For multi-document streams (NDJSON/`--seq` records, multi-document YAML, concatenated JSON) whose two sides have the same number of documents, it instead emits one compact RFC 6902 array per document, one per line in document order, with paths relative to each document; `stury edit --patch FILE` applies such a sequence positionally, so `stury diff --emit-patch OLD NEW > PATCH; stury edit --patch PATCH OLD` round-trips. A document-count mismatch (including a single-document side) is refused with exit `2` instead of emitting an unapplicable patch. (Plain `diff` output still shows paths into the synthetic document array, e.g. `.[0].a`.)
+   - `--emit-patch` emits an RFC 6902 JSON Patch array (`add`, `remove`, `replace`, `move`). For multi-document streams (NDJSON/`--seq` records, multi-document YAML, concatenated JSON) whose two sides have the same number of documents, it instead emits one compact RFC 6902 array per document, one per line in document order, with paths relative to each document; `stury edit --patch FILE` applies such a sequence positionally, so `stury diff --emit-patch OLD NEW > PATCH; stury edit --patch PATCH OLD` round-trips. A document-count mismatch (including a single-document side) is refused with exit `2` instead of emitting an unapplicable patch. (Plain `diff` output still shows paths into the synthetic document array, e.g. `.[0].a`.)
    - `--emit-merge-patch` emits an RFC 7396 JSON Merge Patch object (mutually exclusive with `--emit-patch`, `--set`, `--position`, `--key`, `--facts`, and `--report ndjson`). Limitation: for multi-document inputs it still emits a single merge patch for the synthetic document array, which does not round-trip through `edit --merge-patch` (a single merge patch applies to every document); use `--emit-patch` for multi-document round-trips.
    - `--set` compares arrays as unordered sets; `--position` compares strictly by index (mutually exclusive; default is sequence LCS).
    - `--key [PATH=]MEMBER` (repeatable) matches array elements by object member `MEMBER` (optionally scoped to `PATH`, e.g. `--key .users=id`). Exits `2` if a `--key` rule matches no array element.
@@ -611,7 +611,7 @@ Runs a persistent line-delimited JSON (NDJSON) server over a local Unix domain s
 **Options:**
 
 - `--socket PATH` / `--stdio` (exactly one required): `--stdio` serves NDJSON directly over stdin/stdout (flushing each response line). `--socket PATH` binds a Unix domain socket on Unix (`0600` permissions, unlinks only stale sockets, cleans up on `SIGINT`/`SIGTERM` or `--idle-timeout`) or a local Windows named pipe (`\\.\pipe\<name>`, current-user DACL, `PIPE_REJECT_REMOTE_CLIENTS`).
-- `--max-cache N` (default `128`): total refcounted LRU cache entries shared across compiled jq, JSONPath, SQL, and schema programs (`0` disables caching).
+- `--max-cache N` (default `128`): total refcounted S3-FIFO cache entries shared across compiled jq, JSONPath, SQL, and schema programs (`0` disables caching compiled programs and parsed documents).
 - `--max-request-bytes N` (default `16777216`, 16 MiB): maximum NDJSON request line length before returning `REQUEST_TOO_LARGE` and closing the connection.
 - `--request-timeout MS` (default `10000`, 10s; `0` disables): per-request evaluation timeout in milliseconds, returning `TIMEOUT` on expiry.
 - `--idle-timeout MS` (default `0`, disabled): exit cleanly after `MS` milliseconds with zero active connections.
@@ -623,7 +623,7 @@ Runs a persistent line-delimited JSON (NDJSON) server over a local Unix domain s
 **NDJSON protocol** (1 UTF-8 JSON object per `\n`-terminated line; unknown or duplicate request fields are rejected with `INVALID_REQUEST`; optional string/integer `"id"` is echoed on all response lines):
 
 - `{"id":..., "op":"ping"}` -> `{"id":..., "ok":true, "version":"..."}`
-- `{"id":..., "op":"stats"}` -> `{"id":..., "ok":true, "cache":{"entries":N,"max":M,"hits":H,"misses":K,"evictions":E},"requests":R,"active_conns":C}`
+- `{"id":..., "op":"stats"}` -> `{"id":..., "ok":true, "cache":{"entries":N,"max":M,"hits":H,"misses":K,"evictions":E},"doc_cache":{"entries":N,"max":M,"bytes":B,"max_bytes":M,"hits":H,"misses":K,"evictions":E},"requests":R,"active_conns":C}`
 - `{"id":..., "op":"compile", "kind":"jq"|"jsonpath"|"sql"|"schema", "source":..., "opts":{...}?}` -> `{"id":..., "ok":true, "key":"<hex>", "cached":bool}`
   - `opts` for `jq`: `{"vars":["name", ...]}`. `opts` for `sql`: `{"vars":["name", ...], "null_missing_columns":bool}`. `opts` for `schema`: `{"schema_format":"json"|"yaml"|"ddl"|"xsd"|"dtd", "draft":"4"|"6"|"7"|"2019-09"|"2020-12", "format_assert":bool, "dups":"..."}`. `jsonpath` accepts no compile options.
 - `{"id":..., "op":"query", "lang":"jq"|"jsonpath"|"sql"?, "filter":"..."|"key":"<hex>", "data":<val|str>|"file":"...", "from":"json"?, "to":"json"?, "vars":{...}?, "null_missing_columns":bool?, "dups":"default"?, "stream":false?, "budget":{...}?}`

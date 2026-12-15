@@ -40,5 +40,5 @@ Include where possible:
 GitHub Release archives and Linux packages ship with `.sha256` checksums and GitHub Artifact Attestations:
 
 ```sh
-gh attestation verify stury-0.4.4-linux-amd64-musl.tar.gz --repo filip-41/stury
+gh attestation verify stury-0.4.5-linux-amd64-musl.tar.gz --repo filip-41/stury
 ```

@@ -10,7 +10,7 @@ import "stury:lib/schema/schema"
 import "stury:stury"
 
 @(private)
-VERSION_DEFINE :: #config(STURY_VERSION, "0.4.4")
+VERSION_DEFINE :: #config(STURY_VERSION, "0.4.5")
 VERSION :: VERSION_DEFINE[1:len(VERSION_DEFINE) - 1] when len(VERSION_DEFINE) >= 2 && (VERSION_DEFINE[0] == '"' || VERSION_DEFINE[0] == '\'') && VERSION_DEFINE[len(VERSION_DEFINE) - 1] == VERSION_DEFINE[0] else VERSION_DEFINE
 @(private)
 GIT_HASH_DEFINE :: #config(STURY_GIT_HASH, "")

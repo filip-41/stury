@@ -1,4 +1,4 @@
-.TH STURY 1 "2026-12-11" "stury 0.4.4" "General Commands Manual"
+.TH STURY 1 "2026-12-15" "stury 0.4.5" "General Commands Manual"
 .SH NAME
 stury \- multi\-format data processor for JSON, YAML, TOML, dotenv, INI, HCL, XML, HTML,
 CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
@@ -71,6 +71,7 @@ CSV/TSV, CBOR, MessagePack, Arrow IPC, Parquet, XLSX, and ODS
 .B stury check
 [\-\-from
 .IR format |\-\-seq]
+[\-\-canonical\-jcs]
 [\-\-xml\-arrays auto|always|schema] [\-\-dups
 .IR policy ]
 [\-\-schema
@@ -557,13 +558,12 @@ effective section settings, and rule counts (\fB\-\-json\fR for JSON output),
 or validates the config, schemas, and configured baseline (\fB\-\-check\fR,
 exiting 0 or 2).
 .TP
-.B serve \fR\-\-socket \fIpath\fR
+.B serve \fR(\fB\-\-socket \fIpath\fR | \fB\-\-stdio\fR)
 Runs a persistent line\-delimited JSON (NDJSON) server over a local Unix
-domain socket (Unix) or named pipe (Windows; \fB\\\\.\\pipe\\<name>\fR,
-auto\-normalizing plain names/paths) with a shared refcounted LRU cache
-(experimental; the protocol and flags may change before 1.0) for compiled jq,
-JSONPath, SQL, and schema programs (\fB\-\-max\-cache\fR, default 128; 0
-disables).
+domain socket (Unix), named pipe (Windows; \fB\\\\.\\pipe\\<name>\fR,
+auto\-normalizing plain names/paths), or \fB\-\-stdio\fR with shared S3\-FIFO
+caching for compiled jq, JSONPath, SQL, and schema programs and parsed
+documents (\fB\-\-max\-cache\fR, default 128; 0 disables; experimental).
 Once bound, prints \fBlistening on \fIpath\fR to standard error.
 It binds owner\-only (\fB0600\fR on Unix; current\-user DACL plus
 \fBPIPE_REJECT_REMOTE_CLIENTS\fR on Windows), refuses to clobber non\-socket
@@ -585,7 +585,7 @@ rejected with \fBFORBIDDEN_IO\fR).
 Supported operations are \fBping\fR, \fBstats\fR, \fBcompile\fR,
 \fBquery\fR (including streaming \fB"stream":true\fR emitting \fB"value"\fR
 for JSON or \fB"output"\fR for non\-tabular text formats), \fBcheck\fR,
-\fBconvert\fR, and \fBfmt\fR.
+\fBconvert\fR, \fBfmt\fR, \fBinspect\fR, \fBdiff\fR, and \fBedit\fR.
 .TP
 .B completions \fIbash|zsh|fish\fR
 Prints shell completion scripts for \fBbash\fR, \fBzsh\fR, or \fBfish\fR
@@ -646,6 +646,11 @@ Binary output (\fBcbor*\fR, \fBmsgpack*\fR, \fBarrow*\fR, \fBparquet\fR,
 \fBxlsx\fR, \fBods\fR) is refused with exit 2 when
 stdout is a terminal, and \fB\-\-to ndjson\fR refuses \fB\-\-tab\fR or
 \fB\-\-indent\fR values greater than 0.
+Accepts \fB\-\-to json:jcs\fR for strict RFC 8785 JCS canonical JSON output.
+.TP
+.B \-\-canonical\-jcs
+In \fBcheck\fR, strictly validate that each input conforms to RFC 8785
+JCS canonical JSON.
 .TP
 .B \-\-seq
 Read and write RFC 7464 JSON text sequences (0x1E\-delimited records).
@@ -765,9 +770,11 @@ Implies \fB\-\-unbuffered\fR and \fB\-\-skip\-bad\fR, and supports
 .TP
 .B \-\-repl
 Interactive TTY\-gated pipeline REPL for \fBjq\fR, \fB\-\-jsonpath\fR, and
-\fB\-\-sql\fR filters over piped or file input with an in\-session compile
-cache, supporting \fB:help\fR/\fB:h\fR, \fB:filter\fR, \fB:cache\fR, and
-\fB:quit\fR/\fB:q\fR (or EOF), and emitting the final successful output to
+\fB\-\-sql\fR filters over piped or file input with raw\-mode line editing and an
+in\-session compile cache, supporting \fB:mode\fR, \fB:raw\fR, \fB:compact\fR,
+\fB:history\fR, \fB:save\fR, \fB:more\fR, \fB:explain\fR, \fB:analyze\fR,
+\fB:help\fR/\fB:h\fR, \fB:filter\fR, \fB:cache\fR, and
+\fB:quit\fR/\fB:q\fR (or EOF), emitting the final successful output to
 stdout on clean exit.
 .TP
 .B \-\-each
