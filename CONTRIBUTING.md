@@ -4,7 +4,7 @@ Contributions, bug reports, and small focused pull requests are welcome.
 
 ## Toolchain Requirements
 
-- **Odin `dev-2026-12` built against LLVM 22** (older Odin checkouts fail to build). Set `ODIN=/path/to/odin` if it is not on `PATH`, and ensure LLVM 22 tools (`llvm-objdump`, `wasm-ld`) are available when running `make lint` or Wasm targets.
+- **Odin `dev-2026-12-bf8d7f893` built against LLVM 22** (older Odin checkouts fail to build). Set `ODIN=/path/to/odin` if it is not on `PATH`, and ensure LLVM 22 tools (`llvm-objdump`, `wasm-ld`) are available when running `make lint` or Wasm targets.
 - **Python 3** and **[`uv`](https://docs.astral.sh/uv/)** for the test, benchmark, and generator runners.
 
 ## Building & Testing

@@ -1,7 +1,6 @@
 package cli_tests
 
 import "core:fmt"
-import "core:math/rand"
 import "core:os"
 import "core:strings"
 import "core:sync"
@@ -433,14 +432,14 @@ batch1_budgets_decompress_pins_fmt_cap_redact_facts_and_yaml :: proc(t: ^testing
 		sync.mutex_lock(&serve_test_lock)
 		defer sync.mutex_unlock(&serve_test_lock)
 		cli.serve_reset_stop()
-		sock_p := fmt.aprintf("/tmp/stury_b1_%x.sock", rand.uint64()); defer delete(sock_p)
+		rv, seq := unique_tmp_tag()
+		sock_p := fmt.aprintf("/tmp/stury_b1_%x_%x.sock", rv, seq); defer delete(sock_p)
 		defer os.remove(sock_p)
 		rsrv := invoke({"serve", "--socket", sock_p, "--idle-timeout", "10"}); defer run_out_destroy(&rsrv)
 		testing.expect_value(t, rsrv.code, 0)
 		want_line := fmt.aprintf("listening on %s\n", sock_p); defer delete(want_line)
 		testing.expect_value(t, rsrv.stderr, want_line)
 	} else {
-		_ = rand.uint64
 		_ = os.remove
 		_ = sync.mutex_lock
 	}

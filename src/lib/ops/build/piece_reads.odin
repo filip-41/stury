@@ -119,7 +119,8 @@ read_build_pieces :: proc(src: []u8, format: ^tape.Format, rules: ^tape.Rules, o
 		if err == nil && so_far != nil {
 			err = so_far(&doc, opts, rules)
 		}
-		return doc, read_end(&doc, err, budget_ref, tolerated, caller)
+		err = read_end(&doc, err, budget_ref, tolerated, caller)
+		return doc, err
 	}
 	defer {
 		free(blk, p.allocator)
@@ -130,7 +131,8 @@ read_build_pieces :: proc(src: []u8, format: ^tape.Format, rules: ^tape.Rules, o
 	if err == nil {
 		err = finish(&doc, opts, rules)
 	}
-	return doc, read_end(&doc, err, piece_budget(&blk.scratch_budget, &s.blocks), tolerated, caller)
+	err = read_end(&doc, err, piece_budget(&blk.scratch_budget, &s.blocks), tolerated, caller)
+	return doc, err
 }
 
 // The find's hook state kept between windows.
@@ -281,7 +283,8 @@ read_scan_pieces :: proc(src: []u8, demand: ^tape.Demand, format: ^tape.Format, 
 		// Cast through `rawptr` so Odin's escape analysis does not flag `doc.allocator`, which `read_end` overwrites with `caller`.
 		so_far_alloc, budget_ref := so_far_budget_init((^hook.Memory_Budget)(rawptr(&so_far_budget)), &s.blocks, opts.budget.memory, caller)
 		doc, err = scanner_so_far(&blk.h, regs, p.at, so_far_alloc)
-		return doc, read_end(&doc, err, budget_ref, tolerated, caller)
+		err = read_end(&doc, err, budget_ref, tolerated, caller)
+		return doc, err
 	}
 	defer {
 		free(blk, p.allocator)
@@ -289,7 +292,8 @@ read_scan_pieces :: proc(src: []u8, demand: ^tape.Demand, format: ^tape.Format, 
 		p.more, p.open = false, nil
 	}
 	doc, err = scanner_end(&blk.h, regs, root_close, werr)
-	return doc, read_end(&doc, err, piece_budget(&blk.scratch_budget, &s.blocks), tolerated, caller)
+	err = read_end(&doc, err, piece_budget(&blk.scratch_budget, &s.blocks), tolerated, caller)
+	return doc, err
 }
 
 @(private = "file", require_results)

@@ -426,7 +426,8 @@ parse_args :: proc(args: []string, allocator := context.allocator, skip_fs := fa
 	}
 	sub_cmd, sub_idx, is_help_cmd := detect_subcommand(args)
 	if is_help_cmd {
-		return o, parse_help_args(&o, args, sub_idx)
+		err = parse_help_args(&o, args, sub_idx)
+		return o, err
 	}
 	o.command = sub_cmd
 	rest_mode := Rest_Mode.Files
@@ -496,7 +497,8 @@ parse_args :: proc(args: []string, allocator := context.allocator, skip_fs := fa
 		return o, ""
 	}
 	apply_output_file_inferences(&o)
-	return o, validate_options(&o, rest_mode != .Files)
+	err = validate_options(&o, rest_mode != .Files)
+	return o, err
 }
 
 @(private = "file")

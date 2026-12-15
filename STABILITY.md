@@ -28,7 +28,7 @@
 
 - `stury:stury` is the primary high-level entry point; format packages (`stury:formats/*`) and language packages (`stury:lang/*`) may also be imported directly for dead-stripping.
 - Before `1.0.0`, unused or awkward public symbols may be trimmed, renamed, or reorganized across `0.x` minor releases without shims. Internal `lib/` packages carry no compatibility guarantee.
-- Minimum Odin toolchain: tracks the Odin version pinned in [README.md](README.md#development) and CI (`dev-2026-12` on LLVM 22).
+- Minimum Odin toolchain: tracks the Odin version pinned in [README.md](README.md#development) and CI (`dev-2026-12-bf8d7f893` on LLVM 22).
 
 ## Deprecations
 

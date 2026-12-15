@@ -1,6 +1,6 @@
 package cli_tests
 
-import "core:math/rand"
+import "base:runtime"
 import "core:os"
 import "core:path/filepath"
 import "core:strconv"
@@ -91,6 +91,16 @@ invoke_str :: proc(
 	)
 }
 
+@(private = "file")
+tmp_dir_seq: u64
+
+@(private = "package")
+unique_tmp_tag :: proc() -> (rv: u64, seq: u64) {
+	seq = sync.atomic_add(&tmp_dir_seq, 1) + 1
+	runtime.rand_bytes((^[8]u8)(&rv)[:])
+	return rv, seq
+}
+
 make_tmp_dir :: proc(t: ^testing.T, alloc := context.allocator) -> string {
 	base, ok := os.lookup_env("TMPDIR", alloc)
 	if !ok { base, ok = os.lookup_env("TEMP", alloc) }
@@ -99,14 +109,19 @@ make_tmp_dir :: proc(t: ^testing.T, alloc := context.allocator) -> string {
 		if ok { delete(base, alloc) }
 		base = strings.clone("/tmp", alloc)
 	}
-	digits: [24]u8
+	rv_buf: [16]u8
+	seq_buf: [16]u8
 	found: string
 	for _ in 0 ..< 32 {
-		num := strconv.write_uint(digits[:], rand.uint64(), 10)
-		name := strings.concatenate({"stury-cli-test-", num}, alloc)
+		rv, seq := unique_tmp_tag()
+		name := strings.concatenate({"stury-cli-", strconv.write_uint(rv_buf[:], rv, 16), "-", strconv.write_uint(seq_buf[:], seq, 16)}, alloc)
 		cand, jerr := filepath.join({base, name}, alloc)
 		delete(name, alloc)
 		if jerr != nil { continue }
+		if os.exists(cand) {
+			delete(cand, alloc)
+			continue
+		}
 		if err := os.make_directory(cand); err == nil { found = cand; break }
 		delete(cand, alloc)
 	}

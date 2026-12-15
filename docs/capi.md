@@ -4,7 +4,7 @@
 
 ## Building `libstury`
 
-Build a native shared library with Odin (requires Odin `dev-2026-12` / LLVM 22):
+Build a native shared library with Odin (requires Odin `dev-2026-12-bf8d7f893` / LLVM 22):
 
 ```sh
 # macOS

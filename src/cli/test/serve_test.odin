@@ -5,7 +5,6 @@ import "base:runtime"
 import "core:c"
 import "core:fmt"
 import "core:io"
-import "core:math/rand"
 import "core:os"
 import "core:strings"
 import "core:sync"
@@ -39,7 +38,8 @@ make_test_sock_path :: proc(t: ^testing.T, dir: string, alloc := context.allocat
 		return cand, false
 	}
 	delete(cand, alloc)
-	p := fmt.aprintf("/tmp/stury_srv_%x.sock", rand.uint64(), allocator = alloc)
+	rv, seq := unique_tmp_tag()
+	p := fmt.aprintf("/tmp/stury_srv_%x_%x.sock", rv, seq, allocator = alloc)
 	return p, true
 }
 
@@ -138,7 +138,7 @@ sock_rpc :: proc(fd: posix.FD, rbuf: ^[dynamic]u8, req_line: string, alloc := co
 	copy(frame, req_line)
 	frame[len(req_line)] = '\n'
 	sent_ok := sock_send_all(fd, frame)
-	timeout_ms :: 20000 when ODIN_SANITIZER_FLAGS != {} else 4000
+	timeout_ms :: 20000 when (ODIN_SANITIZER_FLAGS != {} || ODIN_OPTIMIZATION_MODE == .Minimal || ODIN_OPTIMIZATION_MODE == .None) else 4000
 	resp, ok = sock_read_line(fd, rbuf, timeout_ms, alloc)
 	if !ok && !sent_ok {
 		return "", false
@@ -340,7 +340,8 @@ serve_socket_hygiene_clobber_stale_and_perms :: proc(t: ^testing.T) {
 	reg_in_tmp := false
 	if len(reg_file) > 95 {
 		delete(reg_file)
-		reg_file = fmt.aprintf("/tmp/stury_keep_%x.txt", rand.uint64())
+		rv, seq := unique_tmp_tag()
+		reg_file = fmt.aprintf("/tmp/stury_keep_%x_%x.txt", rv, seq)
 		reg_in_tmp = true
 		testing.expect(t, os.write_entire_file(reg_file, transmute([]u8)string("important-data")) == nil, "write tmp keep file")
 	}

@@ -74,21 +74,20 @@ detect_tier :: #force_no_inline proc "contextless" () -> u8 {
 @(private, require_results)
 lookup :: #force_inline proc "contextless" ($T: Tier, t: V, i: #simd[VECTOR_BYTES[T]]u8) -> #simd[VECTOR_BYTES[T]]u8 {
 	when T == .V3 {
-		return transmute(#simd[32]u8)lookup_v3(t, transmute([2]V)i)
+		return lookup_v3(t, i)
 	} else {
 		return lookup_v2(t, i)
 	}
 }
 
-// 16-byte vector args keep the ABI identical across feature boundaries at `-o:none`.
 @(private = "file", require_results, enable_target_feature = FEATURES[.V2])
 lookup_v2 :: proc "contextless" (t, i: V) -> V {
 	return transmute(V)x86._mm_shuffle_epi8(transmute(x86.__m128i)t, transmute(x86.__m128i)i)
 }
 
 @(private = "file", require_results, enable_target_feature = FEATURES[.V3])
-lookup_v3 :: proc "contextless" (t: V, i: [2]V) -> [2]V {
-	return transmute([2]V)x86._mm256_shuffle_epi8(transmute(x86.__m256i)[2]V{t, t}, transmute(x86.__m256i)i)
+lookup_v3 :: proc "contextless" (t: V, i: #simd[32]u8) -> #simd[32]u8 {
+	return transmute(#simd[32]u8)x86._mm256_shuffle_epi8(transmute(x86.__m256i)[2]V{t, t}, transmute(x86.__m256i)i)
 }
 
 // `"avx,pclmul"` keeps out-of-line builds VEX-encoded so .V3 callers take no SSE transition penalty.

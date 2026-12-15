@@ -12,7 +12,7 @@
 ARG VERSION=0.4.4
 ARG REVISION=""
 ARG CREATED=""
-ARG ODIN_COMMIT=709b1cf510c95f4890976aae2f57e06e2efde230
+ARG ODIN_COMMIT=bf8d7f8930418a4dffa2c93ef05a3a5fa37869c6
 ARG LLVM_VERSION=22
 
 # ---------------------------------------------------------------------------

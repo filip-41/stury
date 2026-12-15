@@ -166,7 +166,7 @@ gh attestation verify stury-0.4.4-linux-amd64-musl.tar.gz --repo filip-41/stury
 
 ### Building from source
 
-Install [Odin](https://odin-lang.org/docs/install/) `dev-2026-12` built against LLVM 22, then run:
+Install [Odin](https://odin-lang.org/docs/install/) `dev-2026-12-bf8d7f893` built against LLVM 22, then run:
 
 ```sh
 make build-cli

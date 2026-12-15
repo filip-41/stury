@@ -187,15 +187,13 @@ string_probe :: #force_inline proc "contextless" ($T: kernel.Tier, p, end: [^]u8
 		if intrinsics.ptr_sub(end, p) <= PROBE_MAX {
 			return nil, nil, false, false
 		}
-		probe_offset :: #force_inline proc "contextless" (p: [^]u8) -> int #no_bounds_check {
-			#unroll for k in 1 ..= PROBE_MAX {
-				if intrinsics.expect(STOP[p[k]] != 0, false) {
-					return k
-				}
+		k := 0
+		#unroll for i in 1 ..= PROBE_MAX {
+			if intrinsics.expect(STOP[p[i]] != 0, false) {
+				k = i
+				break
 			}
-			return 0
 		}
-		k := probe_offset(p)
 		if k == 0 {
 			return nil, nil, false, false
 		}

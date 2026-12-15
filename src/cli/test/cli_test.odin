@@ -2,7 +2,6 @@ package cli_tests
 
 import "core:fmt"
 import "core:io"
-import "core:math/rand"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
@@ -1354,9 +1353,9 @@ cli_with_relational_joins_and_aux_demand :: proc(t: ^testing.T) {
 	}
 
 	// 6. Relative Unix paths containing colons (`dir:1/users.json` and `v1:users.json`) resolve when existing on disk.
-	tag := rand.uint64(); _ = tag
+	rv, seq := unique_tmp_tag(); _, _ = rv, seq
 	when ODIN_OS != .Windows {
-		colon_dir := fmt.aprintf(".stury-colon-%d:1", tag); defer delete(colon_dir)
+		colon_dir := fmt.aprintf(".stury-colon-%x-%x:1", rv, seq); defer delete(colon_dir)
 		if os.make_directory(colon_dir) == nil {
 			defer _ = os.remove_all(colon_dir)
 			colon_sub := fmt.aprintf("%s/users.json", colon_dir); defer delete(colon_sub)
@@ -1366,7 +1365,7 @@ cli_with_relational_joins_and_aux_demand :: proc(t: ^testing.T) {
 			testing.expect_value(t, rcd.code, 0)
 			testing.expect_value(t, rcd.stdout, "\"ada\"\n")
 		}
-		colon_file := fmt.aprintf(".stury-colon-%d:users.json", tag); defer delete(colon_file)
+		colon_file := fmt.aprintf(".stury-colon-%x-%x:users.json", rv, seq); defer delete(colon_file)
 		if os.write_entire_file(colon_file, transmute([]u8)string(`[{"id":2,"name":"bob"}]`)) == nil {
 			defer _ = os.remove(colon_file)
 			w_cfile := strings.concatenate({"users=", colon_file}); defer delete(w_cfile)

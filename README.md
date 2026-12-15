@@ -456,7 +456,7 @@ Core and format packages build for freestanding `wasm32` with SIMD128 (`make tes
 
 ## Development
 
-Requires Odin `dev-2026-12` on LLVM 22 (`ODIN=/path/to/odin` when not on `PATH`). See [CONTRIBUTING.md](CONTRIBUTING.md) for workflow details and run `make help` for all targets.
+Requires Odin `dev-2026-12-bf8d7f893` on LLVM 22 (`ODIN=/path/to/odin` when not on `PATH`). See [CONTRIBUTING.md](CONTRIBUTING.md) for workflow details and run `make help` for all targets.
 
 ```sh
 make build-cli       # build build/stury (-o:speed)

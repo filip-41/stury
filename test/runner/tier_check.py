@@ -10,7 +10,7 @@ import sys
 FILE_HEADER = re.compile(r"^(.+):\tfile format ")
 SECTION_HEADER = re.compile(r"^Disassembly of section (.+):$")
 SYMBOL = re.compile(r"^[0-9a-f]+ <(.+)>:$")
-SYMTAB_ENTRY = re.compile(r"^([0-9a-f]+)\s(.{7})\s(\S+)\t([0-9a-f]+)\s+(.+)$")
+SYMTAB_ENTRY = re.compile(r"^([0-9a-f]+)\s(.{7})\s(\S+)\t([0-9a-f]+)\s+(?:\.(?:hidden|protected|internal)\s+)?(.+)$")
 RELOC_SECTION = re.compile(r"^RELOCATION RECORDS FOR \[(.+)\]:$")
 RELOC_TABLE_ENTRY = re.compile(r"^[0-9a-f]+\s+(\S+)\s+(.+)$")
 DIS_RELOC = re.compile(r"^\s+[0-9a-f]+:\s+(R_X86_64_\S+)\s+(.+)$")

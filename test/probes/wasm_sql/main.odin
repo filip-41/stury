@@ -100,7 +100,7 @@ eval_sql_expect :: proc(
 
 @(private = "file")
 check_power_and_clauses :: proc() -> i32 {
-	// Exercises `POWER` (weak freestanding Wasm `pow` shim), `GROUP BY`, `ORDER BY`, `DATE_TRUNC`.
+	// Exercises `POWER` (Odin `core:math` pure transcendentals on freestanding Wasm), `GROUP BY`, `ORDER BY`, `DATE_TRUNC`.
 	if !eval_sql_expect(
 		`SELECT dept, SUM(v) AS s, POWER(2, 10) AS p FROM _ WHERE v > 0 GROUP BY dept ORDER BY dept`,
 		`[{"dept":"b","v":3},{"dept":"a","v":10},{"dept":"b","v":2},{"dept":"a","v":-1}]`,
@@ -147,6 +147,22 @@ check_cross_lang_embeds :: proc() -> i32 {
 		copts = {embed = &reg},
 	) {
 		return 30
+	}
+	if !eval_sql_expect(
+		`SELECT ~jq('fma(0.1; 10; -1)') AS f, ~jq('pow(2; 10)') AS p, ~jq('0 | exp') AS e, ~jq('0 | sin') AS s, ~jq('0 | cos') AS c FROM _`,
+		`[{}]`,
+		`{"f":5.551115123125783e-17,"p":1024,"e":1,"s":0,"c":1}`,
+		copts = {embed = &reg},
+	) {
+		return 31
+	}
+	if !eval_sql_expect(
+		`SELECT ~jq('((1 | sin) * (1 | sin) + (1 | cos) * (1 | cos) - 1 | fabs) < 1e-15') AS pyth, ~jq('(((1 | exp) - 2.718281828459045) | fabs) < 1e-14') AS e1 FROM _`,
+		`[{}]`,
+		`{"pyth":true,"e1":true}`,
+		copts = {embed = &reg},
+	) {
+		return 32
 	}
 	return 0
 }

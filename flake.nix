@@ -26,7 +26,7 @@
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f system nixpkgs.legacyPackages.${system});
 
-      # Builds stury from source using Odin (requires Odin dev-2026-12 on LLVM 22).
+      # Builds stury from source using Odin (requires Odin dev-2026-12-bf8d7f893 on LLVM 22).
       # Override `odin` via `stury.override { odin = myOdin; }` if your nixpkgs channel
       # ships an older Odin release.
       mkStury = pkgs: { odin ? pkgs.odin }:

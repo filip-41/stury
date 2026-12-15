@@ -172,7 +172,8 @@ analyze_plan_with_vars :: proc(prog: ^Program, ext_vars: []string, opts := Analy
 			}
 		}
 		finalize_ext_aux(&a, &plan.contract, allocator)
-		return plan, seal_listing(&plan)
+		ok = seal_listing(&plan)
+		return plan, ok
 	}
 
 	root_need := demand_node(&a, prog.body, whole_need(.Identity), nil)
@@ -196,7 +197,8 @@ analyze_plan_with_vars :: proc(prog: ^Program, ext_vars: []string, opts := Analy
 	if !opts.null_input && !opts.slurp && !opts.raw_input {
 		extract_hints(&a, prog.body, &plan, opts.materialize_each, allocator)
 	}
-	return plan, seal_listing(&plan)
+	ok = seal_listing(&plan)
+	return plan, ok
 }
 
 // Fills `contract.extra` and `contract.serial_why` from `sources` and `serial`. On an allocation failure the plan is

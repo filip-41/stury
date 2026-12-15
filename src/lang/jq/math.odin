@@ -1,5 +1,6 @@
 package jq
 
+import "base:intrinsics"
 import "core:math"
 import "stury:lib/query"
 
@@ -100,7 +101,7 @@ v_math :: proc(m: ^Machine, b: ^Builtin, x: query.Value, args: []query.Value) ->
 		}
 	case "jn": r = bessel_jn(int_of(a), c)
 	case "yn": r = bessel_yn(int_of(a), c)
-	case "fma": r = math_fma(a, c, d)
+	case "fma": r = intrinsics.fused_mul_add(a, c, d)
 	case:
 		return query.NULL, raise_text(m, "math function not available")
 	}

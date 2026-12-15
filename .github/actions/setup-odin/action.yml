@@ -1,9 +1,9 @@
 name: Set up Odin
-description: Odin at a pinned release, built against a pinned LLVM on Linux/macOS (Windows downloads the release archive)
+description: Odin at a pinned release or commit, built against a pinned LLVM on Linux/macOS (Windows downloads release archives for tags or builds from source for commit pins)
 inputs:
   version:
-    description: Odin release tag
-    default: dev-2026-12
+    description: Odin release tag or pinned commit label
+    default: dev-2026-12-bf8d7f893
   llvm:
     default: "22"
   need-llvm-tools:
@@ -26,11 +26,12 @@ runs:
           Windows-X64) os=windows-amd64 ;;
           *) echo "no Odin build for ${{ runner.os }}-${{ runner.arch }}"; exit 1 ;;
         esac
-        # The commit each release tag names, and the SHA-256 of its Windows asset from the release's published
-        # digests. Linux and macOS build from source against the pinned LLVM, since official release tarballs ship
-        # an older LLVM; Windows bundles LLVM 22 in its release archive.
+        # The commit each release tag or pinned snapshot names, and the SHA-256 of its Windows release asset when one
+        # exists (empty windows_sha256 builds from source on Windows via build.bat). Linux and macOS always build from
+        # source against the pinned LLVM, since official release tarballs ship an older LLVM.
         case "${{ inputs.version }}" in
           dev-2026-12) commit=709b1cf510c95f4890976aae2f57e06e2efde230 windows=d2eb99e47200927217e45a7be8de807178bf635111ff43041795290fa2ddaea8 ;;
+          dev-2026-12-bf8d7f893) commit=bf8d7f8930418a4dffa2c93ef05a3a5fa37869c6 windows= ;;
           *) echo "no pinned commit for ${{ inputs.version }}: add it to .github/actions/setup-odin/action.yml"; exit 1 ;;
         esac
         # The OS release is in the key: an Odin built on a newer Ubuntu needs a newer glibc than an older one has.
@@ -114,7 +115,7 @@ runs:
         rm -rf .git src tests examples proposals *.o *.obj *.pdb
 
     - name: Download Odin (Windows)
-      if: runner.os == 'Windows' && steps.cache.outputs.cache-hit != 'true'
+      if: runner.os == 'Windows' && steps.cache.outputs.cache-hit != 'true' && steps.source.outputs.windows_sha256 != ''
       shell: bash
       run: |
         mkdir -p ~/odin
@@ -126,6 +127,28 @@ runs:
           { echo "sha256 of ${{ steps.source.outputs.asset }} is $got, expected ${{ steps.source.outputs.windows_sha256 }}"; exit 1; }
         unzip -q "$archive" -d ~/odin
         find ~/odin -maxdepth 2 -type d -name examples -exec rm -rf {} +
+
+    - name: Fetch Odin (Windows source build)
+      if: runner.os == 'Windows' && steps.cache.outputs.cache-hit != 'true' && steps.source.outputs.windows_sha256 == ''
+      shell: bash
+      run: |
+        git init -q ~/odin
+        cd ~/odin
+        git fetch -q --depth 1 https://github.com/odin-lang/Odin.git "${{ steps.source.outputs.commit }}"
+        git checkout -q FETCH_HEAD
+
+    - name: Build Odin (Windows)
+      if: runner.os == 'Windows' && steps.cache.outputs.cache-hit != 'true' && steps.source.outputs.windows_sha256 == ''
+      shell: cmd
+      run: |
+        cd /d "%USERPROFILE%\odin" && call build.bat release
+
+    - name: Slim Odin (Windows source build)
+      if: runner.os == 'Windows' && steps.cache.outputs.cache-hit != 'true' && steps.source.outputs.windows_sha256 == ''
+      shell: bash
+      run: |
+        cd ~/odin
+        rm -rf .git src tests examples proposals *.o *.obj *.pdb
 
     - name: Save Odin cache
       if: steps.cache.outputs.cache-hit != 'true'
