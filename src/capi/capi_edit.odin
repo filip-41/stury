@@ -6,22 +6,28 @@ import "stury:engine"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
+import "stury:lib/query"
+import "stury:stury"
 
-// Format-preserving overlay editing C ABI entry points over RFC 6901 JSON Pointer paths.
+// Format-preserving overlay editing C ABI entry points over RFC 6901 JSON Pointer paths and jq updates.
 
-@(private)
+STURY_COMMIT_REFLOW             :: u32(1) << 0
+STURY_COMMIT_EDIT_ANCHORS       :: u32(1) << 1
+STURY_COMMIT_OVERWRITE_FORMULAS :: u32(1) << 2
+
+@(private = "file")
 err_from_edit :: proc(a: ^Arena, e: edit.Error) -> Err {
 	switch v in e {
 	case edit.Refusal:
 		return {code = .Edit_Refused, at = v.at, message = arena_cstring(a, v.detail, "edit refused")}
 	case tape.Fault:
-		return {code = .Syntax, at = v.at, message = arena_cstring(a, tape.fault_rule(v).message, "syntax error")}
+		return err_from_tape(a, v, nil, {}, has_fmt = false)
 	case tape.Exceeded:
-		return {code = .Budget, at = v.at, message = "budget exceeded"}
+		return err_from_tape(a, v, nil, {}, has_fmt = false)
 	case tape.Bad_Option:
-		return {code = .Invalid_Arg, at = tape.NO_BYTE, message = arena_cstring(a, v.option, "invalid edit option")}
+		return err_from_tape(a, v, nil, {}, has_fmt = false)
 	case runtime.Allocator_Error:
-		return err_static(.No_Memory, "out of memory")
+		return err_from_tape(a, v, nil, {}, has_fmt = false)
 	}
 	return err_static(.Edit_Refused, "edit refused")
 }
@@ -37,35 +43,42 @@ follow_base_lookup :: proc "contextless" (ov: ^edit.Overlay, nb: tape.Node_Index
 // Parses an RFC 6901 JSON Pointer (`""` for root, `"/a/0/b"`, `"/a/-"` for array append) into concrete
 // `tape.Step`s, resolving array indices, `-` append targets, and object keys against `ov`'s current structure.
 @(private = "file")
-resolve_pointer_steps :: proc(
+resolve_overlay_pointer :: proc(
 	ov: ^edit.Overlay,
-	pointer: string,
+	pointer: [^]u8,
+	pointer_len: c.size_t,
 	for_delete: bool,
 	alloc: runtime.Allocator,
 ) -> (
 	steps: []tape.Step,
 	parsed: spell.Pointer,
-	err_code: Err_Code,
-	err_msg: cstring,
+	err: Err,
 ) {
+	if ov == nil {
+		return nil, {}, err_static(.Invalid_Arg, "null overlay")
+	}
+	ptr, ok := c_string(pointer, pointer_len)
+	if !ok {
+		return nil, {}, err_static(.Invalid_Arg, "invalid pointer buffer or length")
+	}
 	perr: spell.Pointer_Error
-	parsed, perr = spell.pointer_split(pointer, alloc)
+	parsed, perr = spell.pointer_split(ptr, alloc)
 	switch perr {
 	case .None:
 	case .Out_Of_Memory:
-		return nil, {}, .No_Memory, "out of memory"
+		return nil, {}, err_static(.No_Memory, "out of memory")
 	case .Missing_Slash, .Bad_Escape:
-		return nil, {}, .Invalid_Arg, "invalid JSON Pointer"
+		return nil, {}, err_static(.Invalid_Arg, "invalid JSON Pointer")
 	}
 	if len(parsed.tokens) == 0 {
-		return nil, parsed, .Ok, nil
+		return nil, parsed, err_ok()
 	}
 	out_steps, serr := make([]tape.Step, len(parsed.tokens), alloc)
 	if serr != nil {
 		spell.pointer_destroy(parsed, alloc)
-		return nil, {}, .No_Memory, "out of memory"
+		return nil, {}, err_static(.No_Memory, "out of memory")
 	}
-	defer if err_code != .Ok {
+	defer if err.code != .Ok {
 		delete(out_steps, alloc)
 		spell.pointer_destroy(parsed, alloc)
 		parsed = {}
@@ -91,7 +104,7 @@ resolve_pointer_steps :: proc(
 			idx, append_end, is_idx := spell.array_index(seg)
 			if append_end {
 				if for_delete {
-					return nil, parsed, .Edit_Refused, "cannot delete RFC 6901 '-' array append target"
+					return nil, parsed, err_static(.Edit_Refused, "cannot delete RFC 6901 '-' array append target")
 				}
 				arr_len := 0
 				if cur_h != edit.NO_HANDLE {
@@ -111,7 +124,7 @@ resolve_pointer_steps :: proc(
 					cur_h, cur_base, have_cur = follow_base_lookup(ov, nb, p)
 				}
 			} else {
-				return nil, parsed, .Edit_Refused, "array pointer segment must be a non-negative integer or '-'"
+				return nil, parsed, err_static(.Edit_Refused, "array pointer segment must be a non-negative integer or '-'")
 			}
 		} else if have_cur && cur_kind == .Object {
 			out_steps[i] = tape.Name(seg)
@@ -125,17 +138,17 @@ resolve_pointer_steps :: proc(
 		} else if have_cur {
 			if seg == "-" {
 				if for_delete {
-					return nil, parsed, .Edit_Refused, "cannot delete RFC 6901 '-' array append target"
+					return nil, parsed, err_static(.Edit_Refused, "cannot delete RFC 6901 '-' array append target")
 				}
-				return nil, parsed, .Edit_Refused, "cannot append with '-' to non-array"
+				return nil, parsed, err_static(.Edit_Refused, "cannot append with '-' to non-array")
 			}
-			return nil, parsed, .Edit_Refused, "cannot traverse or edit child of non-container"
+			return nil, parsed, err_static(.Edit_Refused, "cannot traverse or edit child of non-container")
 		} else {
 			out_steps[i] = tape.Index(0) if (seg == "-" && !for_delete) else tape.Name(seg)
 		}
 	}
 
-	return out_steps, parsed, .Ok, nil
+	return out_steps, parsed, err_ok()
 }
 
 @(private = "file")
@@ -179,34 +192,6 @@ stury_overlay_free :: proc "c" (ov: ^edit.Overlay) {
 	free(ov, runtime.default_allocator())
 }
 
-@(private = "file")
-overlay_set_value :: proc(
-	a: ^Arena,
-	ov: ^edit.Overlay,
-	pointer: [^]u8,
-	pointer_len: c.size_t,
-	val: edit.Edit_Value,
-) -> Err {
-	if ov == nil {
-		return err_static(.Invalid_Arg, "null overlay")
-	}
-	ptr, ok := c_string(pointer, pointer_len)
-	if !ok {
-		return err_static(.Invalid_Arg, "invalid pointer buffer or length")
-	}
-	alloc := runtime.default_allocator()
-	steps, owned, perr, pmsg := resolve_pointer_steps(ov, ptr, false, alloc)
-	if perr != .Ok {
-		return err_static(perr, pmsg)
-	}
-	defer free_pointer_steps(steps, &owned, alloc)
-
-	if _, serr := edit.set_path(ov, steps, val); serr != nil {
-		return err_from_edit(a, serr)
-	}
-	return err_ok()
-}
-
 @(export)
 stury_overlay_set_raw :: proc "c" (
 	a: ^Arena,
@@ -221,299 +206,14 @@ stury_overlay_set_raw :: proc "c" (
 	if !ok {
 		return err_static(.Invalid_Arg, "invalid raw value buffer or length")
 	}
-	return overlay_set_value(a, ov, pointer, pointer_len, edit.val_raw(raw_str))
-}
-
-@(export)
-stury_overlay_set_string :: proc "c" (
-	a: ^Arena,
-	ov: ^edit.Overlay,
-	pointer: [^]u8,
-	pointer_len: c.size_t,
-	val: [^]u8,
-	val_len: c.size_t,
-) -> Err {
-	context = runtime.default_context()
-	val_str, ok := c_string(val, val_len)
-	if !ok {
-		return err_static(.Invalid_Arg, "invalid string buffer or length")
+	alloc := runtime.default_allocator()
+	steps, owned, perr := resolve_overlay_pointer(ov, pointer, pointer_len, false, alloc)
+	if perr.code != .Ok { return perr }
+	defer free_pointer_steps(steps, &owned, alloc)
+	if _, serr := edit.set_path(ov, steps, edit.val_raw(raw_str)); serr != nil {
+		return err_from_edit(a, serr)
 	}
-	return overlay_set_value(a, ov, pointer, pointer_len, edit.val_string(val_str))
-}
-
-@(export)
-stury_overlay_set_int :: proc "c" (
-	a: ^Arena,
-	ov: ^edit.Overlay,
-	pointer: [^]u8,
-	pointer_len: c.size_t,
-	val: i64,
-) -> Err {
-	context = runtime.default_context()
-	return overlay_set_value(a, ov, pointer, pointer_len, edit.val_int(val))
-}
-
-@(private = "file")
-Json_Overlay_Frame :: struct {
-	is_object:   bool,
-	is_root:     bool,
-	has_iter:    bool,
-	iter:        tape.Children,
-	elems:       [dynamic]edit.Handle,
-	entries:     [dynamic]edit.Object_Entry,
-	owned_keys:  [dynamic][]u8,
-	pending_key: string,
-}
-
-@(private = "file")
-destroy_json_overlay_frame :: proc(f: ^Json_Overlay_Frame, alloc: runtime.Allocator) {
-	if f.has_iter {
-		tape.destroy_children(&f.iter)
-		f.has_iter = false
-	}
-	delete(f.elems)
-	delete(f.entries)
-	for kb in f.owned_keys {
-		delete(kb, alloc)
-	}
-	delete(f.owned_keys)
-}
-
-@(private = "file")
-json_node_to_overlay :: proc(
-	a: ^Arena,
-	ov: ^edit.Overlay,
-	doc: ^tape.Document,
-	root_at: tape.Node_Index,
-	steps: []tape.Step,
-	created: ^[dynamic]edit.Handle,
-	alloc: runtime.Allocator,
-) -> (
-	h: edit.Handle,
-	err: Err,
-) {
-	apply_val :: proc(
-		a: ^Arena,
-		ov: ^edit.Overlay,
-		is_root: bool,
-		steps: []tape.Step,
-		val: edit.Edit_Value,
-		created: ^[dynamic]edit.Handle,
-	) -> (
-		edit.Handle,
-		Err,
-	) {
-		if is_root {
-			res, serr := edit.set_path(ov, steps, val)
-			if serr != nil {
-				return edit.NO_HANDLE, err_from_edit(a, serr)
-			}
-			return res, err_ok()
-		}
-		nh, nerr := edit.new_node(ov, val)
-		if nerr != nil {
-			return edit.NO_HANDLE, err_from_edit(a, nerr)
-		}
-		if _, aerr := append(created, nh); aerr != nil {
-			edit.discard_node(ov, nh)
-			return edit.NO_HANDLE, err_static(.No_Memory, "out of memory")
-		}
-		return nh, err_ok()
-	}
-
-	start_node :: proc(
-		a: ^Arena,
-		ov: ^edit.Overlay,
-		doc: ^tape.Document,
-		reader: tape.Reader,
-		at: tape.Node_Index,
-		is_root: bool,
-		steps: []tape.Step,
-		created: ^[dynamic]edit.Handle,
-		frames: ^[dynamic]Json_Overlay_Frame,
-		alloc: runtime.Allocator,
-	) -> (
-		res: edit.Handle,
-		done: bool,
-		err: Err,
-	) {
-		if len(frames) > int(tape.DEFAULT_DEPTH) {
-			return edit.NO_HANDLE, false, err_static(.Budget, "JSON value exceeds maximum nesting depth")
-		}
-		if uint(at) >= uint(len(doc.nodes)) {
-			return edit.NO_HANDLE, false, err_static(.Syntax, "invalid JSON document node")
-		}
-		t := doc.nodes[at]
-		#partial switch t.kind {
-		case .Null:
-			nh, nerr := apply_val(a, ov, is_root, steps, edit.val_null(), created)
-			return nh, true, nerr
-		case .False:
-			nh, nerr := apply_val(a, ov, is_root, steps, edit.val_bool(false), created)
-			return nh, true, nerr
-		case .True:
-			nh, nerr := apply_val(a, ov, is_root, steps, edit.val_bool(true), created)
-			return nh, true, nerr
-		case .Number:
-			val: edit.Edit_Value
-			if i, u, unsigned, exact := tape.number_exact(doc, at); exact {
-				if unsigned {
-					val = edit.Edit_Value{kind = .Uint, u = u}
-				} else {
-					val = edit.val_int(i)
-				}
-			} else {
-				val = edit.val_number_text(string(tape.span_bytes(doc, t.lo, t.n)))
-			}
-			nh, nerr := apply_val(a, ov, is_root, steps, val, created)
-			return nh, true, nerr
-		case .String:
-			s, owned, st := tape.decode_text(doc, at, nil, alloc)
-			if st == .Out_Of_Memory {
-				return edit.NO_HANDLE, false, err_static(.No_Memory, "out of memory")
-			}
-			if st != .Ok {
-				return edit.NO_HANDLE, false, err_static(.Syntax, "invalid JSON string")
-			}
-			defer delete(owned, alloc)
-			nh, nerr := apply_val(a, ov, is_root, steps, edit.val_string(s), created)
-			return nh, true, nerr
-		case .Array:
-			f := Json_Overlay_Frame{is_object = false, is_root = is_root}
-			cap_hint := max(0, tape.child_count(doc, at, t))
-			elems, eerr := make([dynamic]edit.Handle, 0, cap_hint, alloc)
-			if eerr != nil {
-				return edit.NO_HANDLE, false, err_static(.No_Memory, "out of memory")
-			}
-			f.elems = elems
-			c, p, cerr := tape.children(reader, at, alloc)
-			if cerr != nil {
-				destroy_json_overlay_frame(&f, alloc)
-				return edit.NO_HANDLE, false, err_static(.No_Memory, "out of memory")
-			}
-			if p == .Found {
-				f.iter = c
-				f.has_iter = true
-			} else {
-				tape.destroy_children(&c)
-			}
-			if _, aerr := append(frames, f); aerr != nil {
-				destroy_json_overlay_frame(&f, alloc)
-				return edit.NO_HANDLE, false, err_static(.No_Memory, "out of memory")
-			}
-			return edit.NO_HANDLE, false, err_ok()
-		case .Object:
-			f := Json_Overlay_Frame{is_object = true, is_root = is_root}
-			cap_hint := max(0, tape.child_count(doc, at, t))
-			entries, eerr := make([dynamic]edit.Object_Entry, 0, cap_hint, alloc)
-			if eerr != nil {
-				return edit.NO_HANDLE, false, err_static(.No_Memory, "out of memory")
-			}
-			f.entries = entries
-			f.owned_keys = make([dynamic][]u8, 0, 0, alloc)
-			c, p, cerr := tape.children(reader, at, alloc)
-			if cerr != nil {
-				destroy_json_overlay_frame(&f, alloc)
-				return edit.NO_HANDLE, false, err_static(.No_Memory, "out of memory")
-			}
-			if p == .Found {
-				f.iter = c
-				f.has_iter = true
-			} else {
-				tape.destroy_children(&c)
-			}
-			if _, aerr := append(frames, f); aerr != nil {
-				destroy_json_overlay_frame(&f, alloc)
-				return edit.NO_HANDLE, false, err_static(.No_Memory, "out of memory")
-			}
-			return edit.NO_HANDLE, false, err_ok()
-		}
-		return edit.NO_HANDLE, false, err_static(.Syntax, "unsupported JSON node kind")
-	}
-
-	frames := make([dynamic]Json_Overlay_Frame, 0, 16, alloc)
-	defer {
-		for &f in frames {
-			destroy_json_overlay_frame(&f, alloc)
-		}
-		delete(frames)
-	}
-
-	reader := tape.Reader{doc = doc}
-	root_h, root_done, root_err := start_node(a, ov, doc, reader, root_at, true, steps, created, &frames, alloc)
-	if root_err.code != .Ok {
-		return edit.NO_HANDLE, root_err
-	}
-	if root_done {
-		return root_h, err_ok()
-	}
-
-	for len(frames) > 0 {
-		top_idx := len(frames) - 1
-		has_next := false
-		kn, vn: tape.Node_Index
-		if frames[top_idx].has_iter {
-			np: tape.Presence
-			kn, vn, np = tape.next_child(reader, &frames[top_idx].iter)
-			has_next = (np == .Found)
-		}
-		if has_next {
-			if frames[top_idx].is_object {
-				ks, kowned, kst := tape.decode_text(doc, kn, nil, alloc)
-				if kst == .Out_Of_Memory {
-					return edit.NO_HANDLE, err_static(.No_Memory, "out of memory")
-				}
-				if kst != .Ok {
-					return edit.NO_HANDLE, err_static(.Syntax, "invalid JSON object key")
-				}
-				if kowned != nil {
-					if _, aerr := append(&frames[top_idx].owned_keys, kowned); aerr != nil {
-						delete(kowned, alloc)
-						return edit.NO_HANDLE, err_static(.No_Memory, "out of memory")
-					}
-				}
-				frames[top_idx].pending_key = ks
-			}
-			ch, ch_done, ch_err := start_node(a, ov, doc, reader, vn, false, nil, created, &frames, alloc)
-			if ch_err.code != .Ok {
-				return edit.NO_HANDLE, ch_err
-			}
-			if ch_done {
-				if frames[top_idx].is_object {
-					if _, aerr := append(&frames[top_idx].entries, edit.Object_Entry{key = frames[top_idx].pending_key, value = ch}); aerr != nil {
-						return edit.NO_HANDLE, err_static(.No_Memory, "out of memory")
-					}
-				} else {
-					if _, aerr := append(&frames[top_idx].elems, ch); aerr != nil {
-						return edit.NO_HANDLE, err_static(.No_Memory, "out of memory")
-					}
-				}
-			}
-			continue
-		}
-
-		f := pop(&frames)
-		val := edit.val_object(f.entries[:]) if f.is_object else edit.val_array(f.elems[:])
-		ch, ch_err := apply_val(a, ov, f.is_root, steps, val, created)
-		destroy_json_overlay_frame(&f, alloc)
-		if ch_err.code != .Ok {
-			return edit.NO_HANDLE, ch_err
-		}
-		if f.is_root {
-			return ch, err_ok()
-		}
-		parent := &frames[len(frames) - 1]
-		if parent.is_object {
-			if _, aerr := append(&parent.entries, edit.Object_Entry{key = parent.pending_key, value = ch}); aerr != nil {
-				return edit.NO_HANDLE, err_static(.No_Memory, "out of memory")
-			}
-		} else {
-			if _, aerr := append(&parent.elems, ch); aerr != nil {
-				return edit.NO_HANDLE, err_static(.No_Memory, "out of memory")
-			}
-		}
-	}
-	return edit.NO_HANDLE, err_static(.Syntax, "invalid JSON document node")
+	return err_ok()
 }
 
 @(export)
@@ -526,13 +226,10 @@ stury_overlay_set_json :: proc "c" (
 	json_len: c.size_t,
 ) -> Err {
 	context = runtime.default_context()
-	if ov == nil {
-		return err_static(.Invalid_Arg, "null overlay")
-	}
-	ptr, pok := c_string(pointer, pointer_len)
-	if !pok {
-		return err_static(.Invalid_Arg, "invalid pointer buffer or length")
-	}
+	alloc := runtime.default_allocator()
+	steps, owned, perr := resolve_overlay_pointer(ov, pointer, pointer_len, false, alloc)
+	if perr.code != .Ok { return perr }
+	defer free_pointer_steps(steps, &owned, alloc)
 	if json == nil && json_len == 0 {
 		return err_static(.Invalid_Arg, "null JSON buffer")
 	}
@@ -540,31 +237,40 @@ stury_overlay_set_json :: proc "c" (
 	if !jok {
 		return err_static(.Invalid_Arg, "invalid JSON buffer or length")
 	}
-	alloc := runtime.default_allocator()
 	doc, berr := engine.build(json_bytes, engine.spec_of_id(.Json), {scratch = alloc}, alloc)
 	if berr != nil {
-		return err_from_tape(a, berr, json_bytes, engine.format_handle_of_id(.Json))
+		return err_from_tape(a, berr, json_bytes, .Json, decompressed = true)
 	}
 	defer tape.destroy_document(&doc)
 	if len(doc.nodes) == 0 {
 		return err_static(.Syntax, "empty JSON value")
 	}
 
-	steps, owned, perr, pmsg := resolve_pointer_steps(ov, ptr, false, alloc)
-	if perr != .Ok {
-		return err_static(perr, pmsg)
+	h: query.Heap
+	query.heap_init(&h, alloc)
+	defer query.heap_destroy(&h)
+	doc_val, dst := query.document_value(&h, doc, owned = false)
+	if dst != .Ok {
+		return err_static(.No_Memory, "out of memory")
 	}
-	defer free_pointer_steps(steps, &owned, alloc)
+	defer query.release(&h, doc_val)
 
-	created := make([dynamic]edit.Handle, 0, 0, alloc)
-	defer delete(created)
-
-	_, jerr := json_node_to_overlay(a, ov, &doc, tape.ROOT, steps, &created, alloc)
-	if jerr.code != .Ok {
-		for ch in created {
-			edit.discard_node(ov, ch)
-		}
-		return jerr
+	tmp_h, terr := edit.new_node(ov, edit.val_null())
+	if terr != nil {
+		return err_from_edit(a, terr)
+	}
+	if werr := query.write_value_to_handle(&h, ov, tmp_h, doc_val); werr != nil {
+		edit.discard_node(ov, tmp_h)
+		return err_from_edit(a, werr)
+	}
+	dst_h, serr := edit.set_path(ov, steps, edit.val_null())
+	if serr != nil {
+		edit.discard_node(ov, tmp_h)
+		return err_from_edit(a, serr)
+	}
+	if merr := edit.move_node_payload(ov, dst_h, tmp_h); merr != nil {
+		edit.discard_node(ov, tmp_h)
+		return err_from_edit(a, merr)
 	}
 	return err_ok()
 }
@@ -577,18 +283,9 @@ stury_overlay_del_path :: proc "c" (
 	pointer_len: c.size_t,
 ) -> Err {
 	context = runtime.default_context()
-	if ov == nil {
-		return err_static(.Invalid_Arg, "null overlay")
-	}
-	ptr, ok := c_string(pointer, pointer_len)
-	if !ok {
-		return err_static(.Invalid_Arg, "invalid pointer buffer or length")
-	}
 	alloc := runtime.default_allocator()
-	steps, owned, perr, pmsg := resolve_pointer_steps(ov, ptr, true, alloc)
-	if perr != .Ok {
-		return err_static(perr, pmsg)
-	}
+	steps, owned, perr := resolve_overlay_pointer(ov, pointer, pointer_len, true, alloc)
+	if perr.code != .Ok { return perr }
 	defer free_pointer_steps(steps, &owned, alloc)
 
 	if derr := edit.del_path(ov, steps); derr != nil {
@@ -602,11 +299,64 @@ stury_overlay_commit :: proc "c" (
 	a: ^Arena,
 	ov: ^edit.Overlay,
 	target: u32,
-	reflow: bool,
+	flags: u32,
 	out: ^[^]u8,
 	out_len: ^c.size_t,
 	dropped: ^u32,
 ) -> Err {
-	flags := STURY_COMMIT_REFLOW if reflow else u32(0)
-	return stury_overlay_commit_ex(a, ov, target, flags, out, out_len, dropped)
+	context = runtime.default_context()
+	if perr := prepare_arena_out(a, out, out_len, dropped); perr.code != .Ok {
+		return perr
+	}
+	if ov == nil {
+		return err_static(.Invalid_Arg, "null overlay")
+	}
+	known_flags := STURY_COMMIT_REFLOW | STURY_COMMIT_EDIT_ANCHORS | STURY_COMMIT_OVERWRITE_FORMULAS
+	if flags & ~known_flags != 0 {
+		return err_static(.Invalid_Arg, "unknown commit flags")
+	}
+	target_spec: engine.Spec = nil
+	if target != FORMAT_UNKNOWN {
+		id, fmt_ok := format_id_from_c(target)
+		if !fmt_ok { return err_static(.Invalid_Arg, "unknown target format id") }
+		target_spec = engine.spec_of_id(id)
+	}
+	eopts := edit.Options {
+		reflow             = (flags & STURY_COMMIT_REFLOW) != 0,
+		edit_anchors       = (flags & STURY_COMMIT_EDIT_ANCHORS) != 0,
+		overwrite_formulas = (flags & STURY_COMMIT_OVERWRITE_FORMULAS) != 0,
+	}
+	cres, cerr := engine.edit_commit(ov, target_spec, eopts, runtime.default_allocator())
+	if cerr != nil {
+		return err_from_edit(a, cerr)
+	}
+	defer edit.destroy_commit_result(&cres)
+
+	return finish_arena_out(a, cres.bytes, cres.dropped, out, out_len, dropped)
+}
+
+@(export)
+stury_overlay_apply_jq :: proc "c" (
+	a: ^Arena,
+	ov: ^edit.Overlay,
+	prog: ^stury.Jq_Program,
+	budget: ^Budget,
+) -> Err {
+	context = runtime.default_context()
+	if ov == nil {
+		return err_static(.Invalid_Arg, "null overlay")
+	}
+	if prog == nil {
+		return err_static(.Invalid_Arg, "null jq program")
+	}
+	res := stury.overlay_apply_jq(ov, prog, budget_from_c(budget), runtime.default_allocator())
+	defer stury.query_result_destroy(&res)
+
+	if res.edit_err != nil {
+		return err_from_edit(a, res.edit_err)
+	}
+	if res.err != .None {
+		return err_from_query(a, res.err, nil, res.message, nil, .Json, "jq update program halted", "jq update runtime error", false)
+	}
+	return err_ok()
 }

@@ -44,6 +44,10 @@ Step :: union #no_nil {
 
 #assert(size_of(Step) == (24 when size_of(rawptr) == 8 else 20))
 
+pointer_split :: spell.pointer_split
+pointer_destroy :: spell.pointer_destroy
+array_index :: spell.array_index
+
 // Formats an RFC 6901 pointer for `steps` (`""` when empty), owned by the caller.
 // Escapes `~` and `/` in `Name`, formats `Index` as signed decimal, and emits an empty `"/"` segment for other steps.
 @(require_results)
@@ -82,6 +86,40 @@ pointer_of :: proc(steps: []Step, allocator: runtime.Allocator) -> (ptr: string,
 		}
 	}
 	return string(buf[:w]), nil
+}
+
+// Appends an RFC 6901 escaped reference token (`~` -> `~0`, `/` -> `~1`) without a leading '/'.
+append_pointer_token :: proc(dst: ^[dynamic]u8, seg: string) -> runtime.Allocator_Error {
+	if len(seg) == 0 { return nil }
+	esc_len := spell.token_escaped_len(seg)
+	if esc_len < len(seg) { return .Out_Of_Memory }
+	old_len := len(dst)
+	if esc_len > max(int) - old_len { return .Out_Of_Memory }
+	resize(dst, old_len + esc_len) or_return
+	_ = spell.token_escape(dst[old_len:], seg)
+	return nil
+}
+
+// Appends `/` followed by an RFC 6901 escaped reference token to `dst`.
+append_pointer_seg :: proc(dst: ^[dynamic]u8, seg: string) -> runtime.Allocator_Error {
+	append(dst, '/') or_return
+	return append_pointer_token(dst, seg)
+}
+
+// Appends an RFC 6901 pointer for `steps` onto `dst` (writing nothing when `steps` is empty).
+append_pointer :: proc(dst: ^[dynamic]u8, steps: []Step) -> runtime.Allocator_Error {
+	ibuf: [24]u8 = ---
+	for s in steps {
+		#partial switch v in s {
+		case Name:
+			append_pointer_seg(dst, string(v)) or_return
+		case Index:
+			append(dst, '/') or_return
+			n := spell.put_i64(&ibuf[0], i64(v))
+			append(dst, ..ibuf[:n]) or_return
+		}
+	}
+	return nil
 }
 
 // Deep-copies `steps` (cloning every `Name` string) using `allocator`, rolling back partial allocations on OOM.
@@ -281,7 +319,7 @@ append_token_key_text :: proc(doc: ^Document, t: Token, text: ^[dynamic]u8, allo
 // Handles full and partial containers, tabular rows/tables, markup `#text` keys, and optional repeated-key sibling counts.
 // Returns `ok = false` when `target` is out of bounds or unreachable from `ROOT`.
 @(require_results)
-node_path :: proc(doc: ^Document, target: Node_Index, out: ^Node_Path, allocator := context.allocator, count_siblings := false, group_same_keys := false) -> (ok: bool, err: runtime.Allocator_Error) {
+node_path :: proc(doc: ^Document, target: Node_Index, out: ^Node_Path, allocator := context.allocator, count_siblings := false, group_same_keys := false, root := ROOT) -> (ok: bool, err: runtime.Allocator_Error) {
 	if out == nil {
 		return false, nil
 	}
@@ -294,11 +332,11 @@ node_path :: proc(doc: ^Document, target: Node_Index, out: ^Node_Path, allocator
 	clear(&out.segs)
 	clear(&out.text)
 	out.same_keys_grouped = group_same_keys
-	if doc == nil || uint(target) >= uint(len(doc.nodes)) {
+	if doc == nil || uint(target) >= uint(len(doc.nodes)) || uint(root) >= uint(len(doc.nodes)) {
 		return false, nil
 	}
 
-	cur := ROOT
+	cur := root
 	for cur != target {
 		node := doc.nodes[cur]
 		if node.kind < .Array {

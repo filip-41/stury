@@ -499,11 +499,11 @@ format_options_isolation_and_edges :: proc(t: ^testing.T) {
 		defer cli.byte_stream_close(&bs)
 		sbuf := make([dynamic]u8); defer delete(sbuf)
 		span: []u8
-		has1, d1, e1 := cli.byte_stream_next_delim_span(&bs, '\n', &span, &sbuf, true)
+		has1, d1, e1 := cli.byte_stream_next_delim_span(&bs, '\n', &span, &sbuf)
 		testing.expect(t, has1 && d1 && e1 == nil && string(span) == "{\"x\":1}", string(span))
-		has2, d2, e2 := cli.byte_stream_next_delim_span(&bs, '\n', &span, &sbuf, true)
+		has2, d2, e2 := cli.byte_stream_next_delim_span(&bs, '\n', &span, &sbuf)
 		testing.expect(t, has2 && !d2 && e2 == nil && string(span) == "tru", string(span))
-		has3, _, e3 := cli.byte_stream_next_delim_span(&bs, '\n', &span, &sbuf, true)
+		has3, _, e3 := cli.byte_stream_next_delim_span(&bs, '\n', &span, &sbuf)
 		testing.expect(t, !has3 && e3 == nil, "EOF")
 	}
 }
@@ -628,9 +628,9 @@ parallel_streaming_and_seq_behavior :: proc(t: ^testing.T) {
 		defer cli.byte_stream_close(&bs)
 		sbuf := make([dynamic]u8); defer delete(sbuf)
 		span: []u8
-		h1, d1, e1 := cli.byte_stream_next_delim_span(&bs, 0x1e, &span, &sbuf, false)
+		h1, d1, e1 := cli.byte_stream_next_delim_span(&bs, 0x1e, &span, &sbuf)
 		testing.expect(t, h1 && d1 && e1 == nil && string(span) == "[1]", string(span))
-		h2, _, e2 := cli.byte_stream_next_delim_span(&bs, 0x1e, &span, &sbuf, false)
+		h2, _, e2 := cli.byte_stream_next_delim_span(&bs, 0x1e, &span, &sbuf)
 		testing.expect(t, !h2 && e2 == nil, "trailing RS consumed cleanly")
 
 		// Non-stdin `.Seq` ignores parse errors cleanly with exit 0, while filter runtime error aborts with exit 5.
@@ -1596,7 +1596,7 @@ cli_flag_validation_yaml_output_and_help_parity :: proc(t: ^testing.T) {
 	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
 	dummy := write_tmp_file(t, dir, "d.json", transmute([]u8)string(`{"a":1}`)); defer delete(dummy)
 
-	// 1. `--yaml-schema` allowed when `--to` is YAML (even with `--from json`); removed `--merge-keys` is rejected with a migration hint.
+	// 1. `--yaml-schema` allowed when `--to` is YAML (even with `--from json`).
 	{
 		r := invoke_str({"fmt", "--from", "json", "--to", "yaml", "--yaml-schema", "failsafe"}, `{"a":"1","b":"true"}`); defer run_out_destroy(&r)
 		testing.expectf(t, r.code == 0, "stderr=%q", r.stderr)
@@ -1604,10 +1604,6 @@ cli_flag_validation_yaml_output_and_help_parity :: proc(t: ^testing.T) {
 
 		r_num := invoke_str({"fmt", "--from", "json", "--to", "yaml", "--yaml-schema", "failsafe"}, `{"a":1}`); defer run_out_destroy(&r_num)
 		testing.expect_value(t, r_num.code, 5)
-
-		rm := invoke_str({"fmt", "--from", "json", "--to", "yaml", "--yaml-schema", "failsafe", "--merge-keys"}, `{"a":"1"}`); defer run_out_destroy(&rm)
-		testing.expect_value(t, rm.code, 2)
-		testing.expect(t, strings.contains(rm.stderr, "--from yaml:merge"), rm.stderr)
 	}
 
 	// 2. `--redact` rejected outside `check` / `schema check`, and `-0` / `-r0` rejected as unknown short flags.

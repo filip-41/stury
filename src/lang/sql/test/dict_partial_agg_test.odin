@@ -320,13 +320,13 @@ sql_dict_partial_groupby_bypass_past_080_after_100k_and_parquet_e2e :: proc(t: ^
 		pq_rows := make([dynamic]string)
 		defer { for s in pq_rows { delete(s) }; delete(pq_rows) }
 		res_pq := stury.sql_eval(prog, pq, engine.spec_of_id(.Parquet), emit_rows, &pq_rows)
-		defer stury.sql_eval_result_destroy(&res_pq)
+		defer stury.query_result_destroy(&res_pq)
 		testing.expect_value(t, res_pq.err, stury.Query_Error.None)
 
 		json_rows := make([dynamic]string)
 		defer { for s in json_rows { delete(s) }; delete(json_rows) }
 		res_js := stury.sql_eval(prog, json_bytes, engine.spec_of_id(.Json), emit_rows, &json_rows)
-		defer stury.sql_eval_result_destroy(&res_js)
+		defer stury.query_result_destroy(&res_js)
 		testing.expect_value(t, res_js.err, stury.Query_Error.None)
 
 		testing.expect_value(t, len(pq_rows), len(json_rows))
@@ -452,13 +452,13 @@ sql_column_batch_owned_names_and_parquet_groupby_uaf_regression :: proc(t: ^test
 	want := make([dynamic]string)
 	defer { for s in want { delete(s) }; delete(want) }
 	res_js := stury.sql_eval(prog, json_bytes, engine.spec_of_id(.Json), emit_rows, &want)
-	defer stury.sql_eval_result_destroy(&res_js)
+	defer stury.query_result_destroy(&res_js)
 	testing.expect_value(t, res_js.err, stury.Query_Error.None)
 
 	got := make([dynamic]string)
 	defer { for s in got { delete(s) }; delete(got) }
 	res_pq := stury.sql_eval(prog, pq, engine.spec_of_id(.Parquet), emit_rows, &got, {framing = .Elements, read = {runner = &pool.runner}})
-	defer stury.sql_eval_result_destroy(&res_pq)
+	defer stury.query_result_destroy(&res_pq)
 	testing.expect_value(t, res_pq.err, stury.Query_Error.None)
 	testing.expect_value(t, len(got), len(want))
 	for i in 0 ..< min(len(got), len(want)) {

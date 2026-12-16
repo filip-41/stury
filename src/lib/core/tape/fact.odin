@@ -1,5 +1,6 @@
 package tape
 
+import "base:runtime"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 
@@ -417,6 +418,68 @@ date_kind :: proc "contextless" (doc: ^Document, at: Node_Index) -> Date_Kind #n
 		return .None
 	}
 	return Date_Kind(u16(Date_Kind.Datetime) + (t.spelling >> DATE_SHIFT))
+}
+
+// Resolves a date tag name (`"datetime"`, `"date-local"`, etc.) to its `Date_Kind`, or `.None`.
+@(require_results)
+date_kind_from_tag :: proc "contextless" (tag: string) -> Date_Kind {
+	for name, dk in DATE_NAMES {
+		if dk != .None && name == tag {
+			return dk
+		}
+	}
+	return .None
+}
+
+// Decoded attribute name/value pair owned by the caller's allocator.
+Attr_KV :: struct {
+	name, val: string,
+}
+
+// Collects all `.Attribute` facts of `node` as owned decoded `(name, val)` pairs.
+collect_doc_attrs :: proc(
+	doc: ^Document,
+	node: Node_Index,
+	buf: ^[dynamic]u8,
+	alloc: runtime.Allocator,
+) -> (
+	out: [dynamic]Attr_KV,
+	err: runtime.Allocator_Error,
+) {
+	clone_str :: proc(s: string, alloc: runtime.Allocator) -> (res: string, cerr: runtime.Allocator_Error) {
+		if len(s) == 0 { return "", nil }
+		b := alloc_exact(len(s), 1, alloc) or_return
+		copy(b, s)
+		return string(b), nil
+	}
+	out = make([dynamic]Attr_KV, 0, 4, alloc) or_return
+	for f in facts_of(doc, node) {
+		if f.kind != .Attribute { continue }
+		nk, nv := attribute(doc, f)
+		k, kst := decode_text_into(doc, nk, buf)
+		if kst == .Out_Of_Memory { return out, .Out_Of_Memory }
+		if kst != .Ok { continue }
+		ks := clone_str(k, alloc) or_return
+		v, vst := decode_text_into(doc, nv, buf)
+		if vst == .Out_Of_Memory { delete(ks, alloc); return out, .Out_Of_Memory }
+		if vst != .Ok { delete(ks, alloc); continue }
+		vs, vaerr := clone_str(v, alloc)
+		if vaerr != nil { delete(ks, alloc); return out, vaerr }
+		if _, aerr := append(&out, Attr_KV{ks, vs}); aerr != nil {
+			delete(ks, alloc)
+			delete(vs, alloc)
+			return out, aerr
+		}
+	}
+	return out, nil
+}
+
+destroy_attr_kvs :: proc(list: ^[dynamic]Attr_KV, alloc: runtime.Allocator) {
+	for kv in list^ {
+		delete(kv.name, alloc)
+		delete(kv.val, alloc)
+	}
+	delete(list^)
 }
 
 // Reports whether string value `at` of `doc` contains live template/interpolation syntax. A `.Templates` document

@@ -35,7 +35,7 @@ etl_int_str :: proc(n: int) -> string {
 
 @(private = "file")
 make_etl_xlsx :: proc(t: ^testing.T, dir, name: string, sheets: []struct{name: string, xml: string, state: string}, styles_xml := "") -> string {
-	entries := make([dynamic]Zip_Entry, context.allocator)
+	entries := make([dynamic]testkit.Stored_Zip_Entry, context.allocator)
 	defer delete(entries)
 
 	ct_sb := strings.builder_make(context.allocator)
@@ -92,17 +92,17 @@ make_etl_xlsx :: proc(t: ^testing.T, dir, name: string, sheets: []struct{name: s
 	strings.write_string(&rels_sb, `</Relationships>`)
 
 	root_rels := `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`
-	append(&entries, Zip_Entry{name = "[Content_Types].xml", data = strings.to_string(ct_sb)})
-	append(&entries, Zip_Entry{name = "_rels/.rels", data = root_rels})
-	append(&entries, Zip_Entry{name = "xl/workbook.xml", data = strings.to_string(wb_sb)})
-	append(&entries, Zip_Entry{name = "xl/_rels/workbook.xml.rels", data = strings.to_string(rels_sb)})
+	append(&entries, testkit.Stored_Zip_Entry{name = "[Content_Types].xml", data = strings.to_string(ct_sb)})
+	append(&entries, testkit.Stored_Zip_Entry{name = "_rels/.rels", data = root_rels})
+	append(&entries, testkit.Stored_Zip_Entry{name = "xl/workbook.xml", data = strings.to_string(wb_sb)})
+	append(&entries, testkit.Stored_Zip_Entry{name = "xl/_rels/workbook.xml.rels", data = strings.to_string(rels_sb)})
 	if styles_xml != "" {
-		append(&entries, Zip_Entry{name = "xl/styles.xml", data = styles_xml})
+		append(&entries, testkit.Stored_Zip_Entry{name = "xl/styles.xml", data = styles_xml})
 	}
 	for sh, i in sheets {
-		append(&entries, Zip_Entry{name = sheet_paths[i], data = sh.xml})
+		append(&entries, testkit.Stored_Zip_Entry{name = sheet_paths[i], data = sh.xml})
 	}
-	zb := cli_p1_store_zip(entries[:])
+	zb := testkit.build_stored_zip(entries[:])
 	defer delete(zb)
 	return write_tmp_file(t, dir, name, zb)
 }

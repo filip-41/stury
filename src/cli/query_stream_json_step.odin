@@ -4,9 +4,10 @@ import "base:runtime"
 import "core:fmt"
 import "core:io"
 import "core:slice"
-import "core:strconv"
 import "core:strings"
 import "stury:engine"
+import "stury:lib/base/spell"
+import "stury:lib/core/tape"
 import "stury:lib/query"
 
 @(private = "file")
@@ -16,77 +17,70 @@ js_is_delim :: proc "contextless" (c: u8) -> bool {
 }
 
 @(private = "file")
-js_parse_number :: proc(h: ^query.Heap, tok: []u8, alloc: runtime.Allocator) -> (val: query.Value, ok: bool) {
-	if len(tok) == 0 { return query.NULL, false }
-	i := 0
-	if tok[i] == '-' {
-		i += 1
-		if i >= len(tok) { return query.NULL, false }
-	}
-	if tok[i] == '0' {
-		i += 1
-		if i < len(tok) && tok[i] >= '0' && tok[i] <= '9' { return query.NULL, false }
-	} else if tok[i] >= '1' && tok[i] <= '9' {
-		for i < len(tok) && tok[i] >= '0' && tok[i] <= '9' { i += 1 }
-	} else {
-		return query.NULL, false
-	}
-	is_float := false
-	if i < len(tok) && tok[i] == '.' {
-		is_float = true
-		i += 1
-		if i >= len(tok) || tok[i] < '0' || tok[i] > '9' { return query.NULL, false }
-		for i < len(tok) && tok[i] >= '0' && tok[i] <= '9' { i += 1 }
-	}
-	if i < len(tok) && (tok[i] == 'e' || tok[i] == 'E') {
-		is_float = true
-		i += 1
-		if i < len(tok) && (tok[i] == '+' || tok[i] == '-') { i += 1 }
-		if i >= len(tok) || tok[i] < '0' || tok[i] > '9' { return query.NULL, false }
-		for i < len(tok) && tok[i] >= '0' && tok[i] <= '9' { i += 1 }
-	}
-	if i != len(tok) { return query.NULL, false }
-	s := string(tok)
-	if !is_float && s != "-0" {
-		if iv, iok := strconv.parse_i64_of_base(s, 10); iok {
-			return query.int_value(iv), true
-		}
+js_parse_number :: proc(h: ^query.Heap, tok: []u8, alloc: runtime.Allocator) -> (val: query.Value, ok: bool, oom: bool) {
+	num, valid := spell.number_strict(tok, 0, u64(len(tok)))
+	if !valid { return query.NULL, false, false }
+	if num.kind == .Int && string(tok) != "-0" {
+		return query.int_value(i64(num.bits)), true, false
 	}
 	// Preserve exact big integers, `-0`, and decimal/exponent spelling via a JSON tape `.Node`.
 	tok_copy, cerr := slice.clone(tok, alloc)
-	if cerr != nil { return query.NULL, false }
+	if cerr != nil { return query.NULL, false, true }
 	dv, berr, mem_ok := build_doc_val(h, tok_copy, engine.spec_of_id(.Json), {}, alloc, owns_src = true)
 	if berr != nil || !mem_ok {
 		delete(tok_copy, alloc)
-		return query.NULL, false
+		return query.NULL, false, !mem_ok
 	}
-	return dv, true
+	return dv, true, false
 }
 
 @(private = "file")
 js_after_value :: proc(js: ^Json_Streamer) {
 	if len(js.stack) > 0 {
-		top := &js.stack[len(js.stack) - 1]
-		top.has_elem = true
-		top.state = .After_Val
+		js.stack[len(js.stack) - 1].state = .After_Val
 	}
+}
+
+@(private = "file")
+js_fail_oom :: proc(js: ^Json_Streamer, h: ^query.Heap, stderr_w: io.Writer, osink: ^Out_Stream) -> (query.Value, bool, bool) {
+	js.eof = true
+	js.oom = true
+	if osink != nil { _ = out_stream_flush(osink) }
+	if stderr_w.procedure != nil {
+		_ = print_tape_error(stderr_w, js.display, tape.Exceeded{at = tape.NO_BYTE, kind = .Memory}, nil, nil)
+	}
+	if h != nil { _ = query.fail(h, .Memory, .None) }
+	return query.NULL, false, true
 }
 
 @(private = "file")
 js_record_obj_key :: proc(js: ^Json_Streamer, top: ^Stream_Frame, raw_key: string) -> (dup: bool) {
 	if js.refuse_dups {
 		if top.seen_keys == nil {
-			top.seen_keys = make(map[string]struct{}, 8, js.alloc)
+			m, merr := make(map[string]struct{}, 8, js.alloc)
+			if merr != nil { js.oom = true; return false }
+			top.seen_keys = m
 		}
 		if raw_key in top.seen_keys {
-			top.key = strings.clone(raw_key, js.alloc)
+			k, err := strings.clone(raw_key, js.alloc)
+			if err != nil { js.oom = true; return false }
+			top.key = k
 			top.has_key = true
 			top.state = .Expect_Val
 			return true
 		}
-		top.seen_keys[strings.clone(raw_key, js.alloc)] = {}
+		sk, serr := strings.clone(raw_key, js.alloc)
+		if serr != nil { js.oom = true; return false }
+		if rerr := reserve(&top.seen_keys, len(top.seen_keys) + 1); rerr != nil {
+			delete(sk, js.alloc)
+			js.oom = true
+			return false
+		}
+		top.seen_keys[sk] = {}
 	}
-	top.key = strings.clone(raw_key, js.alloc)
+	k, kerr := strings.clone(raw_key, js.alloc)
+	if kerr != nil { js.oom = true; return false }
+	top.key = k
 	top.has_key = true
 	top.state = .After_Key
 	return false
@@ -107,7 +101,11 @@ json_streamer_next :: proc(
 		js.started = true
 		// Check/strip leading UTF-8 BOM at byte 0 of stream.
 		b0, ok0 := js_next_byte(js)
-		if !ok0 { js.eof = true; return query.ABSENT, false, false }
+		if !ok0 {
+			if js.bs.budget_exceeded { return js_fail_oom(js, h, stderr_w, osink) }
+			js.eof = true
+			return query.ABSENT, false, false
+		}
 		if b0 == 0xEF {
 			b1, ok1 := js_next_byte(js)
 			b2, ok2 := js_next_byte(js)
@@ -152,10 +150,8 @@ json_streamer_next :: proc(
 			if js.seq && c == 0x1e {
 				if len(js.stack) > 0 {
 					e, eh, ef := js_fail(js, h, "Truncated value", stderr_w, osink, false)
-					js.seq_need_rs = false
-					js.in_seq_rec = true
-					if ef { js.eof = true; return query.NULL, false, true }
-					if eh { return e, true, false }
+					js.seq_need_rs, js.in_seq_rec = false, true
+					if ef || eh { return e, eh, ef }
 					continue
 				}
 				js.in_seq_rec = true
@@ -175,13 +171,11 @@ json_streamer_next :: proc(
 					if !nok {
 						e, eh, ef := js_fail(js, h, "Unfinished abandoned text", stderr_w, osink, true)
 						js.eof = true
-						if ef { return query.NULL, false, true }
-						if eh { return e, true, false }
+						if ef || eh { return e, eh, ef }
 						return query.ABSENT, false, false
 					}
 					if nx == 0x1e {
-						js.seq_need_rs = false
-						js.in_seq_rec = true
+						js.seq_need_rs, js.in_seq_rec = false, true
 						break
 					}
 				}
@@ -191,11 +185,11 @@ json_streamer_next :: proc(
 		}
 
 		if !ok {
+			if js.bs.budget_exceeded { return js_fail_oom(js, h, stderr_w, osink) }
 			js.eof = true
 			if len(js.stack) > 0 {
 				e, eh, ef := js_fail(js, h, "Unfinished JSON term", stderr_w, osink, true)
-				if ef { return query.NULL, false, true }
-				if eh { return e, true, false }
+				if ef || eh { return e, eh, ef }
 			}
 			return query.ABSENT, false, false
 		}
@@ -208,8 +202,7 @@ json_streamer_next :: proc(
 				if c == ',' {
 					if top.is_obj {
 						if top.has_key && top.key != "" { delete(top.key, js.alloc); top.key = "" }
-						top.has_key = false
-						top.state = .Expect_Key
+						top.has_key, top.state = false, .Expect_Key
 					} else {
 						top.index += 1
 						top.state = .Expect_Val
@@ -221,16 +214,14 @@ json_streamer_next :: proc(
 					js_destroy_frame(js, top)
 					pop(&js.stack)
 					js_after_value(js)
-					if cst != .Ok { return query.NULL, false, true }
+					if cst != .Ok { return js_fail_oom(js, h, stderr_w, osink) }
 					return cev, true, false
 				}
 				msg := "Unmatched ']' in the middle of an object" if (c == ']' && top.is_obj) else
 					"Unmatched '}' in the middle of an array" if (c == '}' && !top.is_obj) else
 					"Object keys must be strings" if (c == ':' && top.is_obj) else
 					"Expected separator between values"
-				e, eh, ef := js_fail(js, h, msg, stderr_w, osink, false)
-				if ef { js.eof = true; return query.NULL, false, true }
-				if eh { return e, true, false }
+				if e, eh, ef := js_fail(js, h, msg, stderr_w, osink, false); ef || eh { return e, eh, ef }
 				continue
 
 			case .After_Key:
@@ -239,103 +230,69 @@ json_streamer_next :: proc(
 					continue
 				}
 				msg := "Objects must consist of key:value pairs" if c == '}' else "Expected separator between values"
-				e, eh, ef := js_fail(js, h, msg, stderr_w, osink, false)
-				if ef { js.eof = true; return query.NULL, false, true }
-				if eh { return e, true, false }
+				if e, eh, ef := js_fail(js, h, msg, stderr_w, osink, false); ef || eh { return e, eh, ef }
 				continue
 
-			case .Start:
-				if c == ']' && !top.is_obj {
-					js_destroy_frame(js, top)
-					pop(&js.stack)
-					empty_arr, st := query.make_array(h, 0)
-					if st != .Ok { return query.NULL, false, true }
-					lev, lst := js_make_leaf_event(js, h, empty_arr)
-					js_after_value(js)
-					if lst != .Ok { return query.NULL, false, true }
-					return lev, true, false
+			case .Start, .Expect_Key:
+				if top.state == .Start {
+					if (c == ']' && !top.is_obj) || (c == '}' && top.is_obj) {
+						is_obj := top.is_obj
+						js_destroy_frame(js, top)
+						pop(&js.stack)
+						empty: query.Value
+						st: query.Status
+						if is_obj { empty, st = query.make_object(h, 0) } else { empty, st = query.make_array(h, 0) }
+						if st != .Ok { return js_fail_oom(js, h, stderr_w, osink) }
+						lev, lst := js_make_leaf_event(js, h, empty)
+						js_after_value(js)
+						if lst != .Ok { return js_fail_oom(js, h, stderr_w, osink) }
+						return lev, true, false
+					}
+					if !top.is_obj {
+						// Array .Start with non-']': fall through to parse element value.
+						break
+					}
 				}
-				if c == '}' && top.is_obj {
-					js_destroy_frame(js, top)
-					pop(&js.stack)
-					empty_obj, st := query.make_object(h, 0)
-					if st != .Ok { return query.NULL, false, true }
-					lev, lst := js_make_leaf_event(js, h, empty_obj)
-					js_after_value(js)
-					if lst != .Ok { return query.NULL, false, true }
-					return lev, true, false
-				}
-				if top.is_obj {
-					if c != '"' {
-						msg := "Expected value before ','" if c == ',' else
+				if c != '"' {
+					msg: string
+					if top.state == .Start {
+						msg = "Expected value before ','" if c == ',' else
 							"Expected string key after '{', not '['" if c == '[' else
 							"Expected string key after '{', not '{'" if c == '{' else
 							"Object keys must be strings"
-						e, eh, ef := js_fail(js, h, msg, stderr_w, osink, false)
-						if ef { js.eof = true; return query.NULL, false, true }
-						if eh { return e, true, false }
-						continue
+					} else {
+						msg = "Expected another key:value pair" if c == '}' else
+							"Expected string key after ',' in object, not '['" if c == '[' else
+							"Expected string key after ',' in object, not '{'" if c == '{' else
+							"Object keys must be strings"
 					}
-					serr, seof := js_read_string(js)
-					if serr != "" {
-						e, eh, ef := js_fail(js, h, serr, stderr_w, osink, seof)
-						if ef { js.eof = true; return query.NULL, false, true }
-						if eh { return e, true, false }
-						continue
-					}
-					_ = js_record_obj_key(js, top, string(js.str_buf[:]))
-					continue
-				}
-				// Array .Start with non-']': fall through to parse element value.
-
-			case .Expect_Key:
-				if c == '}' {
-					e, eh, ef := js_fail(js, h, "Expected another key:value pair", stderr_w, osink, false)
-					if ef { js.eof = true; return query.NULL, false, true }
-					if eh { return e, true, false }
-					continue
-				}
-				if c != '"' {
-					msg := "Expected string key after ',' in object, not '['" if c == '[' else
-						"Expected string key after ',' in object, not '{'" if c == '{' else
-						"Object keys must be strings"
-					e, eh, ef := js_fail(js, h, msg, stderr_w, osink, false)
-					if ef { js.eof = true; return query.NULL, false, true }
-					if eh { return e, true, false }
+					if e, eh, ef := js_fail(js, h, msg, stderr_w, osink, false); ef || eh { return e, eh, ef }
 					continue
 				}
 				serr, seof := js_read_string(js)
+				if js.oom || js.bs.budget_exceeded { return js_fail_oom(js, h, stderr_w, osink) }
 				if serr != "" {
-					e, eh, ef := js_fail(js, h, serr, stderr_w, osink, seof)
-					if ef { js.eof = true; return query.NULL, false, true }
-					if eh { return e, true, false }
+					if e, eh, ef := js_fail(js, h, serr, stderr_w, osink, seof); ef || eh { return e, eh, ef }
 					continue
 				}
-				if js_record_obj_key(js, top, string(js.str_buf[:])) {
-					e, eh, ef := js_fail(js, h, "Duplicate key", stderr_w, osink, false)
-					if ef { js.eof = true; return query.NULL, false, true }
-					if eh { return e, true, false }
-					continue
+				dup := js_record_obj_key(js, top, string(js.str_buf[:]))
+				if js.oom { return js_fail_oom(js, h, stderr_w, osink) }
+				if dup {
+					if e, eh, ef := js_fail(js, h, "Duplicate key", stderr_w, osink, false); ef || eh { return e, eh, ef }
 				}
 				continue
 
 			case .Expect_Val:
+				msg: string
 				if c == ']' && !top.is_obj {
-					e, eh, ef := js_fail(js, h, "Expected another array element", stderr_w, osink, false)
-					if ef { js.eof = true; return query.NULL, false, true }
-					if eh { return e, true, false }
-					continue
+					msg = "Expected another array element"
+				} else if c == '}' && top.is_obj {
+					msg = "Missing value in key:value pair"
+				} else if c == ',' {
+					msg = "Expected value before ','"
 				}
-				if c == '}' && top.is_obj {
-					e, eh, ef := js_fail(js, h, "Missing value in key:value pair", stderr_w, osink, false)
-					if ef { js.eof = true; return query.NULL, false, true }
-					if eh { return e, true, false }
-					continue
-				}
-				if c == ',' {
-					e, eh, ef := js_fail(js, h, "Expected value before ','", stderr_w, osink, false)
-					if ef { js.eof = true; return query.NULL, false, true }
-					if eh { return e, true, false }
+				if msg != "" {
+					if e, eh, ef := js_fail(js, h, msg, stderr_w, osink, false); ef || eh { return e, eh, ef }
 					continue
 				}
 			}
@@ -343,74 +300,48 @@ json_streamer_next :: proc(
 
 		// Parse a JSON value starting with byte `c`.
 		switch c {
-		case '[':
+		case '[', '{':
 			if len(js.stack) >= js.max_depth {
-				e, eh, ef := js_fail(js, h, "Exceeds depth limit for parsing", stderr_w, osink, false)
-				if ef { js.eof = true; return query.NULL, false, true }
-				if eh { return e, true, false }
+				if e, eh, ef := js_fail(js, h, "Exceeds depth limit for parsing", stderr_w, osink, false); ef || eh { return e, eh, ef }
 				continue
 			}
-			append(&js.stack, Stream_Frame{is_obj = false, index = 0, state = .Start})
-			continue
-
-		case '{':
-			if len(js.stack) >= js.max_depth {
-				e, eh, ef := js_fail(js, h, "Exceeds depth limit for parsing", stderr_w, osink, false)
-				if ef { js.eof = true; return query.NULL, false, true }
-				if eh { return e, true, false }
-				continue
+			if _, aerr := append(&js.stack, Stream_Frame{is_obj = (c == '{'), state = .Start}); aerr != nil {
+				return js_fail_oom(js, h, stderr_w, osink)
 			}
-			append(&js.stack, Stream_Frame{is_obj = true, state = .Start})
 			continue
 
 		case '"':
 			serr, seof := js_read_string(js)
+			if js.oom || js.bs.budget_exceeded { return js_fail_oom(js, h, stderr_w, osink) }
 			if serr != "" {
-				e, eh, ef := js_fail(js, h, serr, stderr_w, osink, seof)
-				if ef { js.eof = true; return query.NULL, false, true }
-				if eh { return e, true, false }
+				if e, eh, ef := js_fail(js, h, serr, stderr_w, osink, seof); ef || eh { return e, eh, ef }
 				continue
 			}
 			sv, st := query.text_value(h, string(js.str_buf[:]))
-			if st != .Ok { return query.NULL, false, true }
+			if st != .Ok { return js_fail_oom(js, h, stderr_w, osink) }
 			lev, lst := js_make_leaf_event(js, h, sv)
 			js_after_value(js)
-			if lst != .Ok { return query.NULL, false, true }
+			if lst != .Ok { return js_fail_oom(js, h, stderr_w, osink) }
 			return lev, true, false
 
-		case ']':
-			e, eh, ef := js_fail(js, h, "Unmatched ']' at the top-level", stderr_w, osink, false)
-			if ef { js.eof = true; return query.NULL, false, true }
-			if eh { return e, true, false }
-			continue
-
-		case '}':
-			e, eh, ef := js_fail(js, h, "Unmatched '}' at the top-level", stderr_w, osink, false)
-			if ef { js.eof = true; return query.NULL, false, true }
-			if eh { return e, true, false }
-			continue
-
-		case ':':
-			e, eh, ef := js_fail(js, h, "':' not as part of an object", stderr_w, osink, false)
-			if ef { js.eof = true; return query.NULL, false, true }
-			if eh { return e, true, false }
-			continue
-
-		case ',':
-			e, eh, ef := js_fail(js, h, "Expected value before ','", stderr_w, osink, false)
-			if ef { js.eof = true; return query.NULL, false, true }
-			if eh { return e, true, false }
+		case ']', '}', ':', ',':
+			msg := "Unmatched ']' at the top-level" if c == ']' else
+				"Unmatched '}' at the top-level" if c == '}' else
+				"':' not as part of an object" if c == ':' else
+				"Expected value before ','"
+			if e, eh, ef := js_fail(js, h, msg, stderr_w, osink, false); ef || eh { return e, eh, ef }
 			continue
 
 		case:
 			// Primitive token: number, true, false, null, or invalid token.
 			clear(&js.tok_buf)
-			append(&js.tok_buf, c)
+			if _, aerr := append(&js.tok_buf, c); aerr != nil { return js_fail_oom(js, h, stderr_w, osink) }
 			hit_eof := false
 			ended_ws := false
 			for {
 				nx, nok := js_next_byte(js)
 				if !nok {
+					if js.bs.budget_exceeded { return js_fail_oom(js, h, stderr_w, osink) }
 					hit_eof = true
 					break
 				}
@@ -419,7 +350,7 @@ json_streamer_next :: proc(
 					js_unread_byte(js, nx)
 					break
 				}
-				append(&js.tok_buf, nx)
+				if _, aerr := append(&js.tok_buf, nx); aerr != nil { return js_fail_oom(js, h, stderr_w, osink) }
 			}
 			ts := string(js.tok_buf[:])
 			val: query.Value
@@ -430,23 +361,19 @@ json_streamer_next :: proc(
 			case "true":  val, valid = query.TRUE, true
 			case "false": val, valid = query.FALSE, true
 			case:
-				if nv, nok := js_parse_number(h, js.tok_buf[:], js.alloc); nok {
-					val, valid, is_num = nv, true, true
-				}
+				nv, nok, noom := js_parse_number(h, js.tok_buf[:], js.alloc)
+				if noom { return js_fail_oom(js, h, stderr_w, osink) }
+				if nok { val, valid, is_num = nv, true, true }
 			}
 			if !valid {
 				msg := "Invalid literal" if (c == 't' || c == 'f' || c == 'n') else "Invalid numeric literal"
 				tok_back := len(js.tok_buf) + (0 if (hit_eof || js.line_reset_next) else 1)
-				e, eh, ef := js_fail(js, h, msg, stderr_w, osink, hit_eof, caret_back = tok_back)
-				if ef { js.eof = true; return query.NULL, false, true }
-				if eh { return e, true, false }
+				if e, eh, ef := js_fail(js, h, msg, stderr_w, osink, hit_eof, caret_back = tok_back); ef || eh { return e, eh, ef }
 				continue
 			}
 			if js.seq && is_num && len(js.stack) == 0 && !ended_ws {
 				tok_back := len(js.tok_buf) + (0 if (hit_eof || js.line_reset_next) else 1)
-				e, eh, ef := js_fail(js, h, "Potentially truncated top-level numeric value", stderr_w, osink, hit_eof, caret_back = tok_back)
-				if ef { js.eof = true; return query.NULL, false, true }
-				if eh { return e, true, false }
+				if e, eh, ef := js_fail(js, h, "Potentially truncated top-level numeric value", stderr_w, osink, hit_eof, caret_back = tok_back); ef || eh { return e, eh, ef }
 				continue
 			}
 			if hit_eof && len(js.stack) > 0 {
@@ -454,9 +381,7 @@ json_streamer_next :: proc(
 				// fabricates a value that was never valid (e.g. `[1,2` -> `[[1],2]`, `{"a":1` -> `[["a"],1]`).
 				query.release(h, val)
 				js.eof = true
-				e, eh, ef := js_fail(js, h, "Unfinished JSON term", stderr_w, osink, true)
-				if ef { return query.NULL, false, true }
-				if eh { return e, true, false }
+				if e, eh, ef := js_fail(js, h, "Unfinished JSON term", stderr_w, osink, true); ef || eh { return e, eh, ef }
 				return query.ABSENT, false, false
 			}
 			if len(js.stack) > 0 && ended_ws {
@@ -469,9 +394,7 @@ json_streamer_next :: proc(
 					js_unread_byte(js, nx)
 					if nx != ',' && nx != ']' && nx != '}' {
 						query.release(h, val)
-						e, eh, ef := js_fail(js, h, "Expected separator between values", stderr_w, osink, false, caret_back = 1)
-						if ef { js.eof = true; return query.NULL, false, true }
-						if eh { return e, true, false }
+						if e, eh, ef := js_fail(js, h, "Expected separator between values", stderr_w, osink, false, caret_back = 1); ef || eh { return e, eh, ef }
 						continue loop
 					}
 					break
@@ -479,7 +402,7 @@ json_streamer_next :: proc(
 			}
 			lev, lst := js_make_leaf_event(js, h, val)
 			js_after_value(js)
-			if lst != .Ok { return query.NULL, false, true }
+			if lst != .Ok { return js_fail_oom(js, h, stderr_w, osink) }
 			return lev, true, false
 		}
 	}

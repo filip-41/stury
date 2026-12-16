@@ -251,12 +251,7 @@ scan_schema_dir :: proc(st: ^Ref_Scan_State, cur_dir: string, depth: int) {
 	if err != nil {
 		return
 	}
-	defer {
-		for e in entries {
-			delete(e.name, a)
-		}
-		delete(entries)
-	}
+	defer walk_entries_delete(&entries, a)
 	base_sort.by(entries[:], proc(x, y: Walk_Dir_Entry) -> bool {
 		return x.name < y.name
 	})
@@ -266,8 +261,7 @@ scan_schema_dir :: proc(st: ^Ref_Scan_State, cur_dir: string, depth: int) {
 		if e.name == "" || e.name == "." || e.name == ".." {
 			continue
 		}
-		switch e.name {
-		case ".git", ".hg", ".svn", ".jj", "node_modules":
+		if is_vcs_dir(e.name) || e.name == "node_modules" {
 			continue
 		}
 		full, jerr := filepath.join({real_dir, e.name}, a)

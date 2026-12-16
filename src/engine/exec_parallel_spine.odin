@@ -91,7 +91,7 @@ exec_spine_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: 
 	is_length := sp.kind == .Length && sp.has_each
 	is_gather := sp.kind == .Collect || sp.kind == .Reduce
 	gather_cb := spine_gather_cb(sp.kind, opts)
-	if dups_needs_build(dec.entry, opts.read.dups) || opts.eval_each == nil {
+	if dups_needs_build(dec.entry, opts.read.dups) || opts.read.dups == .First || opts.eval_each == nil {
 		return spine_fallback_whole(dec, src, opts)
 	}
 	if opts.runner == nil || opts.runner.threads <= 0 || len(src) < SPINE_PARALLEL_FROM ||

@@ -112,50 +112,46 @@ session_run_jq_value :: proc(
 @(private = "file")
 eval_jq_with :: proc(w: ^Query_Worker, use_each: bool, doc: ^tape.Document, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
 	s := w.session
-	cur_w, acquired, perr := prepare_worker_doc(w, doc, meta)
-	if cur_w == nil { return perr }
-	defer if acquired { session_release_worker(s, cur_w) }
-
 	count_e := !(use_each && s.collect_each)
-	if perr != .None {
-		session_merge_outcome(s, cur_w, order_key_of(meta), perr, count_e)
+	if perr := prepare_worker_doc(w, doc, meta); perr != .None {
+		session_merge_outcome(s, w, order_key_of(meta), perr, count_e)
 		return perr
 	}
-	run_ptr := &cur_w.each_run if (use_each && cur_w.has_each_run) else &cur_w.run
+	run_ptr := &w.each_run if (use_each && w.has_each_run) else &w.run
 	compact_ovr := use_each && s.collect_each
-	was_unwritten := s.hooks.pre_eval_mark(s.hooks.ctx, cur_w) if s.hooks.pre_eval_mark != nil else false
+	was_unwritten := s.hooks.pre_eval_mark(s.hooks.ctx, w) if s.hooks.pre_eval_mark != nil else false
 
 	ee: engine.Exec_Error
 	if doc == nil || len(doc.nodes) == 0 {
-		ee = session_run_jq_value(cur_w, run_ptr, query.NULL, meta, emit, count_e, compact_ovr)
+		ee = session_run_jq_value(w, run_ptr, query.NULL, meta, emit, count_e, compact_ovr)
 	} else if !use_each && s.needs_overlay && doc.partial == nil {
-		inp, _, ost := query.overlay_from_doc(&cur_w.h, doc^, doc_owned = false)
+		inp, _, ost := query.overlay_from_doc(&w.h, doc^, doc_owned = false)
 		if ost != .Ok {
-			cur_w.err_query_kind = .Exceeded if s.budget.memory > 0 else .No_Memory
+			w.err_query_kind = .Exceeded if s.budget.memory > 0 else .No_Memory
 			ee = .No_Memory if s.budget.memory == 0 else .Failed
 		} else {
 			_ = query.retain(inp)
-			ee = session_run_jq_value(cur_w, run_ptr, inp, meta, emit, count_e, compact_ovr)
-			query.release(&cur_w.h, inp)
+			ee = session_run_jq_value(w, run_ptr, inp, meta, emit, count_e, compact_ovr)
+			query.release(&w.h, inp)
 		}
 	} else {
-		inp, st := query.document_value(&cur_w.h, doc^, owned = false)
+		inp, st := query.document_value(&w.h, doc^, owned = false)
 		if st != .Ok {
-			cur_w.err_query_kind = .Exceeded if s.budget.memory > 0 else .No_Memory
+			w.err_query_kind = .Exceeded if s.budget.memory > 0 else .No_Memory
 			ee = .No_Memory if s.budget.memory == 0 else .Failed
 		} else {
-			ee = session_run_jq_value(cur_w, run_ptr, inp, meta, emit, count_e, compact_ovr)
+			ee = session_run_jq_value(w, run_ptr, inp, meta, emit, count_e, compact_ovr)
 		}
 	}
 	if s.hooks.post_eval != nil {
-		s.hooks.post_eval(s.hooks.ctx, cur_w, was_unwritten, &ee)
+		s.hooks.post_eval(s.hooks.ctx, w, was_unwritten, &ee)
 	}
 	if ee == .Failed && !use_each && s.lang == .Jq && s.hooks.on_record_err != nil {
-		if s.hooks.on_record_err(s.hooks.ctx, cur_w, meta, count_e) {
+		if s.hooks.on_record_err(s.hooks.ctx, w, meta, count_e) {
 			return .None
 		}
 	}
-	record_eval_outcome(s, cur_w, meta, ee, count_e)
+	record_eval_outcome(s, w, meta, ee, count_e)
 	return ee
 }
 
@@ -176,26 +172,23 @@ session_eval_jq_each_count :: proc(ctx: rawptr, doc: ^tape.Document, meta: engin
 	w := (^Query_Worker)(ctx)
 	if w == nil { return 0, .No_Memory }
 	s := w.session
-	cur_w, acquired, perr := prepare_worker_doc(w, doc, meta)
-	if cur_w == nil { return 0, perr }
-	defer if acquired { session_release_worker(s, cur_w) }
-	if perr != .None {
-		session_merge_outcome(s, cur_w, order_key_of(meta), perr, false)
+	if perr := prepare_worker_doc(w, doc, meta); perr != .None {
+		session_merge_outcome(s, w, order_key_of(meta), perr, false)
 		return 0, perr
 	}
 	inp := query.NULL
 	if doc != nil && len(doc.nodes) > 0 {
 		st: query.Status
-		inp, st = query.document_value(&cur_w.h, doc^, owned = false)
+		inp, st = query.document_value(&w.h, doc^, owned = false)
 		if st != .Ok {
-			return 0, doc_value_fail(s, cur_w, order_key_of(meta), false)
+			return 0, doc_value_fail(s, w, order_key_of(meta), false)
 		}
 	}
-	run_ptr := &cur_w.each_run if cur_w.has_each_run else &cur_w.run
+	run_ptr := &w.each_run if w.has_each_run else &w.run
 	cnt, end := jq.run_count(run_ptr, inp)
-	ee := finish_jq_end(cur_w, run_ptr, end)
+	ee := finish_jq_end(w, run_ptr, end)
 	if ee != .None {
-		session_merge_outcome(s, cur_w, order_key_of(meta), ee, false)
+		session_merge_outcome(s, w, order_key_of(meta), ee, false)
 		return 0, ee
 	}
 	return cnt, .None
@@ -203,22 +196,19 @@ session_eval_jq_each_count :: proc(ctx: rawptr, doc: ^tape.Document, meta: engin
 
 @(private)
 session_emit_jq_spine_length :: proc(ctx: rawptr, total: u64, emit: engine.Emitter) -> engine.Exec_Error {
-	pw := (^Query_Worker)(ctx)
-	if pw == nil || pw.session == nil { return .No_Memory }
-	s := pw.session
-	cur_w, acquired, perr := prepare_worker_doc(pw, nil, {})
-	if cur_w == nil { return perr }
-	defer if acquired { session_release_worker(s, cur_w) }
+	w := (^Query_Worker)(ctx)
+	if w == nil || w.session == nil { return .No_Memory }
+	s := w.session
 	end_key := Order_Key{file_idx = max(int), lo = max(u64), rec_idx = max(u64)}
-	if perr != .None {
-		session_merge_outcome(s, cur_w, end_key, perr, true)
+	if perr := prepare_worker_doc(w, nil, {}); perr != .None {
+		session_merge_outcome(s, w, end_key, perr, true)
 		return perr
 	}
-	cur_w.out_count = 1
+	w.out_count = 1
 	val := query.int_value(i64(total)) if total <= u64(max(i64)) else query.double_value(f64(total))
-	ee := emit_session_value(cur_w, val, {}, emit)
-	if !((ee == .None || ee == .Stopped) && !s.track_exit_status && !cur_w.nul_err) {
-		session_merge_outcome(s, cur_w, end_key, ee, true)
+	ee := emit_session_value(w, val, {}, emit)
+	if !((ee == .None || ee == .Stopped) && !s.track_exit_status && !w.nul_err) {
+		session_merge_outcome(s, w, end_key, ee, true)
 	}
 	return ee
 }
@@ -233,46 +223,43 @@ eval_jq_pred_with :: proc(w: ^Query_Worker, doc: ^tape.Document, meta: engine.Re
 	if w == nil { return false, .No_Memory }
 	s := w.session
 	if s == nil || s.pred_prog == nil { return false, .Unsupported }
-	cur_w, acquired, perr := prepare_worker_doc(w, doc, meta)
-	if cur_w == nil { return false, perr }
-	defer if acquired { session_release_worker(s, cur_w) }
-	if perr != .None {
-		session_merge_outcome(s, cur_w, order_key_of(meta), perr, false)
+	if perr := prepare_worker_doc(w, doc, meta); perr != .None {
+		session_merge_outcome(s, w, order_key_of(meta), perr, false)
 		return false, perr
 	}
 	inp := query.NULL
 	if doc != nil && len(doc.nodes) > 0 {
 		st: query.Status
-		inp, st = query.document_value(&cur_w.h, doc^, owned = false)
+		inp, st = query.document_value(&w.h, doc^, owned = false)
 		if st != .Ok {
-			return false, doc_value_fail(s, cur_w, order_key_of(meta), false)
+			return false, doc_value_fail(s, w, order_key_of(meta), false)
 		}
 	}
 	ps := Jq_Pred_State{}
-	end := jq.run_value(&cur_w.pred_run, inp, proc(d: rawptr, v: query.Value, h: ^query.Heap) -> bool {
+	end := jq.run_value(&w.pred_run, inp, proc(d: rawptr, v: query.Value, h: ^query.Heap) -> bool {
 		p := (^Jq_Pred_State)(d)
 		defer query.release(h, v)
 		vt := query.type_of(v)
 		if vt != .Null && vt != .False && vt != .Absent { p.matched = true }
 		return !p.matched
-	}, &ps)
-	ee := finish_jq_end(cur_w, &cur_w.pred_run, end)
-	if cur_w.cancelled {
-		session_merge_outcome(s, cur_w, order_key_of(meta), .Stopped, false)
+	}, rawptr(&ps))
+	ee := finish_jq_end(w, &w.pred_run, end)
+	if w.cancelled {
+		session_merge_outcome(s, w, order_key_of(meta), .Stopped, false)
 		return false, .Stopped
 	}
 	if ee == .None || ee == .Stopped {
 		if sync.atomic_load(&s.had_any_err) != 0 {
-			session_merge_outcome(s, cur_w, order_key_of(meta), .None, true, rec_failed = false, rec_hi = meta.hi)
+			session_merge_outcome(s, w, order_key_of(meta), .None, true, rec_failed = false, rec_hi = meta.hi)
 		}
 		return ps.matched, .None
 	}
 	if ee == .Failed && s.lang == .Jq && s.hooks.on_record_err != nil {
-		if s.hooks.on_record_err(s.hooks.ctx, cur_w, meta, true) {
+		if s.hooks.on_record_err(s.hooks.ctx, w, meta, true) {
 			return false, .None
 		}
 	}
-	session_merge_outcome(s, cur_w, order_key_of(meta), ee, false)
+	session_merge_outcome(s, w, order_key_of(meta), ee, false)
 	return false, ee
 }
 
@@ -365,6 +352,7 @@ session_eval_spine_collect :: proc(ctx: rawptr, _: ^tape.Document, item_outputs:
 // ---- JSONPath evaluation
 
 session_eval_jp_value :: proc(cur_w: ^Query_Worker, inp: query.Value, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
+	session_reset_worker_errs(cur_w)
 	s := cur_w.session
 	was_unwritten := s.hooks.pre_eval_mark(s.hooks.ctx, cur_w) if s.hooks.pre_eval_mark != nil else false
 	cur_w.jp_bridge = {w = cur_w, meta = meta, emit = emit}
@@ -419,21 +407,18 @@ session_eval_jp_doc :: proc(ctx: rawptr, doc: ^tape.Document, meta: engine.Recor
 	w := (^Query_Worker)(ctx)
 	if w == nil { return .No_Memory }
 	s := w.session
-	cur_w, acquired, perr := prepare_worker_doc(w, doc, meta)
-	if cur_w == nil { return perr }
-	defer if acquired { session_release_worker(s, cur_w) }
-	if perr != .None {
-		session_merge_outcome(s, cur_w, order_key_of(meta), perr, true)
+	if perr := prepare_worker_doc(w, doc, meta); perr != .None {
+		session_merge_outcome(s, w, order_key_of(meta), perr, true)
 		return perr
 	}
 	inp := query.ABSENT
 	if doc != nil {
 		st: query.Status
-		inp, st = query.document_value(&cur_w.h, doc^, owned = false)
+		inp, st = query.document_value(&w.h, doc^, owned = false)
 		if st != .Ok {
-			return doc_value_fail(s, cur_w, order_key_of(meta), true)
+			return doc_value_fail(s, w, order_key_of(meta), true)
 		}
 	}
-	defer query.release(&cur_w.h, inp)
-	return session_eval_jp_value(cur_w, inp, meta, emit)
+	defer query.release(&w.h, inp)
+	return session_eval_jp_value(w, inp, meta, emit)
 }

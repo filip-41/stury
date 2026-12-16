@@ -7,9 +7,7 @@ import "core:os"
 import "core:strings"
 import "core:sync"
 import "stury:engine"
-import "stury:lib/core/tape"
 import "stury:lib/query"
-import "stury:stury"
 
 // Live-tailing (`--follow`) implementation: option validation, cross-platform stop signal state,
 // polling/truncation/rotation file source, and incremental record streaming across supported formats.
@@ -41,10 +39,15 @@ follow_is_stopped :: #force_inline proc() -> bool {
 }
 
 @(private)
-Follow_File_Id :: struct {
+File_Identity :: struct {
 	dev:   u64,
 	ino:   u64,
 	valid: bool,
+}
+
+@(private)
+same_file_id :: #force_inline proc "contextless" (a, b: File_Identity) -> bool {
+	return a.valid && b.valid && a.dev == b.dev && a.ino == b.ino
 }
 
 @(private)
@@ -58,12 +61,6 @@ Follow_Fill_Status :: enum u8 {
 }
 
 @(private)
-Follow_Pos :: struct {
-	line: u64, // 0-based count of '\n'
-	col:  u64, // 0-based UTF-8 codepoint count since last '\n'
-}
-
-@(private)
 Follow_Source :: struct {
 	path:          string,
 	file:          ^os.File,
@@ -71,8 +68,24 @@ Follow_Source :: struct {
 	is_named_fifo: bool,
 	file_offset:   i64,
 	max_chunk:     int,
-	id:            Follow_File_Id,
+	id:            File_Identity,
 	err:           os.Error,
+}
+
+@(private)
+Follow_Run_Ctx :: struct {
+	o:             ^Options,
+	sh:            ^Shared_Query_State,
+	worker:        ^Query_Worker,
+	osink:         ^Out_Stream,
+	emit:          engine.Emitter,
+	qw:            ^Quarantine_Writer,
+	dsv_comb:      [dynamic]u8,
+	total_rec_idx: u64,
+	bad_cnt:       u64,
+	track_active:  bool,
+	last_active:   string,
+	stderr_w:      io.Writer,
 	alloc:         runtime.Allocator,
 }
 
@@ -96,21 +109,11 @@ follow_is_glob_pattern :: proc "contextless" (path: string) -> bool {
 @(private, optimization_mode = "favor_size")
 validate_follow_options :: proc(o: ^Options) -> string {
 	a := o.allocator
+	cannot_combine :: proc(what: string, a: runtime.Allocator) -> string {
+		return fmt.aprintf("--follow answers each record of a file as it is appended: it cannot be combined with %s", what, allocator = a)
+	}
 	if o.command != .Run {
-		cmd_name: string
-		switch o.command {
-		case .Run:
-		case .Check:       cmd_name = "check"
-		case .Fmt:         cmd_name = "fmt"
-		case .Edit:        cmd_name = "edit"
-		case .Diff:        cmd_name = "diff"
-		case .Inspect:     cmd_name = "inspect"
-		case .Schema:      cmd_name = "schema"
-		case .Completions: cmd_name = "completions"
-		case .Config:      cmd_name = "config"
-		case .Serve:       cmd_name = "serve"
-		}
-		return fmt.aprintf("--follow answers each record of a file as it is appended: it cannot be combined with %s", cmd_name, allocator = a)
+		return cannot_combine(CMD_NAMES[o.command], a)
 	}
 	other := "--each" if o.each else
 		"--repl" if o.repl else
@@ -120,22 +123,17 @@ validate_follow_options :: proc(o: ^Options) -> string {
 		"--grow-header" if o.grow_header else
 		"--files-from" if o.files_from != "" else ""
 	if other != "" {
-		return fmt.aprintf("--follow answers each record of a file as it is appended: it cannot be combined with %s", other, allocator = a)
+		return cannot_combine(other, a)
 	}
-	if o.to_render != .None {
+	te, tok := engine.entry_of_spec(o.to_spec)
+	if o.to_render != .None || (o.has_to && tok && .Columnar_Buffered_Write in te.caps) {
 		return fmt.aprintf("--follow answers each record of a file as it is appended: it cannot be combined with --to %s", o.to_name, allocator = a)
-	}
-	if o.has_to {
-		if te, tok := engine.entry_of_spec(o.to_spec); tok && .Columnar_Buffered_Write in te.caps {
-			return fmt.aprintf("--follow answers each record of a file as it is appended: it cannot be combined with --to %s", o.to_name, allocator = a)
-		}
 	}
 	if len(o.files) == 0 {
 		return strings.clone("--follow follows named files, directories, or globs, and none was given", a)
 	}
 	if !o.raw_input && o.has_from {
-		fe, _ := engine.entry_of_spec(o.from_spec)
-		if !follow_format_supported(fe) {
+		if fe, _ := engine.entry_of_spec(o.from_spec); !follow_format_supported(fe) {
 			return fmt.aprintf("--follow reads records: %s makes one text of a file", fe.name, allocator = a)
 		}
 	}
@@ -143,7 +141,7 @@ validate_follow_options :: proc(o: ^Options) -> string {
 		if p == "-" {
 			return strings.clone("--follow follows named files, directories, or globs, not stdin", a)
 		}
-		if follow_is_glob_pattern(p) || os.is_dir(p) {
+		if follow_is_glob_pattern(p) || (!o.skip_fs && os.is_dir(p)) {
 			continue
 		}
 		if _, comp := engine.strip_compression_suffix(p); comp != .None {
@@ -151,8 +149,7 @@ validate_follow_options :: proc(o: ^Options) -> string {
 		}
 		if !o.raw_input && !o.has_from {
 			sp, _ := detect_file_spec(o, p)
-			fe, _ := engine.entry_of_spec(sp)
-			if !follow_format_supported(fe) {
+			if fe, _ := engine.entry_of_spec(sp); !follow_format_supported(fe) {
 				return fmt.aprintf("--follow reads records: %s makes one text of a file", fe.name, allocator = a)
 			}
 		}
@@ -161,84 +158,23 @@ validate_follow_options :: proc(o: ^Options) -> string {
 }
 
 @(private, optimization_mode = "favor_size")
-follow_pos_advance :: proc "contextless" (pos: Follow_Pos, span: []u8) -> Follow_Pos {
-	p := pos
-	for b in span {
-		if b == '\n' {
-			p.line += 1
-			p.col = 0
-		} else if b & 0xC0 != 0x80 {
-			p.col += 1
-		}
-	}
-	return p
-}
-
-@(private, optimization_mode = "favor_size")
-follow_record_line :: proc "contextless" (win_pos: Follow_Pos, buf: []u8, rel_hi: int) -> i64 {
-	if rel_hi <= 0 {
-		return i64(win_pos.line) + 1
-	}
-	clamped := min(rel_hi, len(buf))
-	end_pos := follow_pos_advance(win_pos, buf[:clamped])
-	if clamped > 0 && buf[clamped - 1] == '\n' {
-		return max(i64(end_pos.line), 1)
-	}
-	return i64(end_pos.line) + 1
-}
-
-@(private, optimization_mode = "favor_size")
-adjust_window_err :: proc "contextless" (err: tape.Error, win_from: u64) -> tape.Error {
-	if f, is_f := err.(tape.Fault); is_f && f.at != tape.NO_BYTE && f.at >= win_from {
-		f.at -= win_from
-		return f
-	}
-	if ex, is_ex := err.(tape.Exceeded); is_ex && ex.at != tape.NO_BYTE && ex.at >= win_from {
-		ex.at -= win_from
-		return ex
-	}
-	return err
-}
-
-@(private, optimization_mode = "favor_size")
-set_doc_origin :: proc(doc: ^tape.Document, origin: tape.Origin) {
-	if doc.ext == nil {
-		ext, err := tape.ext_make({}, doc.allocator)
-		if err != nil {
-			return
-		}
-		doc.ext = ext
-	}
-	doc.ext.origin = origin
-}
-
-@(private, optimization_mode = "favor_size")
-follow_source_open :: proc(path: string, stderr_w: io.Writer, alloc: runtime.Allocator) -> (fs: Follow_Source, stopped, ok: bool) {
+follow_open_classified :: proc(path: string, alloc: runtime.Allocator) -> (fs: Follow_Source, is_dir: bool, err: os.Error) {
 	f, ferr := open_input_path(path, alloc)
 	if ferr != nil {
-		if follow_is_stopped() {
-			return {}, true, false
-		}
-		if stderr_w.procedure != nil {
-			fmt.wprintf(stderr_w, "stury: error: Could not open %s: %s\n", path, format_os_error(ferr))
-		}
-		return {}, false, false
+		return {}, false, ferr
 	}
 	is_reg := false
 	if fi, serr := os.fstat(f, alloc); serr == nil {
 		defer os.file_info_delete(fi, alloc)
 		if fi.type == .Directory {
 			os.close(f)
-			if stderr_w.procedure != nil {
-				fmt.wprintf(stderr_w, "stury: error: %s: Is a directory\n", path)
-			}
-			return {}, false, false
+			return {}, true, nil
 		}
 		is_reg = fi.type == .Regular
 	}
-	id := follow_fd_identity(f) if is_reg else {}
+	id := fd_identity(f) if is_reg else {}
 	is_fifo := !is_reg && follow_is_named_fifo(path, f)
-	return {path = path, file = f, is_regular = is_reg, is_named_fifo = is_fifo, id = id, alloc = alloc}, false, true
+	return {path = path, file = f, is_regular = is_reg, is_named_fifo = is_fifo, id = id}, false, nil
 }
 
 @(private, optimization_mode = "favor_size")
@@ -254,14 +190,8 @@ follow_flush_outputs :: proc(worker: ^Query_Worker, osink: ^Out_Stream, stderr_w
 	if osink.failed {
 		return report_out_stream_error(osink, stderr_w)
 	}
-	ex := cw_extra(worker)
-	if ex.tw != nil && ex.pipe_tab_dirty {
-		code := finish_tab_writer(worker, osink, stderr_w, alloc)
-		ex.pipe_tab_dirty = false
-		if code != EXIT_OK {
-			return code
-		}
-		ex.pipe_tab_headed = true
+	if code := flush_pipe_tab(worker, osink, stderr_w, alloc); code != EXIT_OK {
+		return code
 	}
 	if osink.cursor > 0 && !out_stream_flush(osink) {
 		return report_out_stream_error(osink, stderr_w)
@@ -270,7 +200,7 @@ follow_flush_outputs :: proc(worker: ^Query_Worker, osink: ^Out_Stream, stderr_w
 }
 
 @(private, optimization_mode = "favor_size")
-follow_try_read_chunk :: proc(fs: ^Follow_Source, buf: ^[dynamic]u8, chunk: []u8, osink: ^Out_Stream = nil) -> (got: bool, eof: bool, status: Follow_Fill_Status) {
+follow_try_read_chunk :: proc(fs: ^Follow_Source, buf: ^[dynamic]u8, chunk: []u8, osink: ^Out_Stream) -> (got: bool, eof: bool, status: Follow_Fill_Status) {
 	for {
 		n, err := os.read(fs.file, chunk)
 		if n > 0 {
@@ -288,7 +218,7 @@ follow_try_read_chunk :: proc(fs: ^Follow_Source, buf: ^[dynamic]u8, chunk: []u8
 		if follow_is_stopped() {
 			return false, false, .Stopped
 		}
-		if follow_is_eintr(err) {
+		if os_is_eintr(err) {
 			continue
 		}
 		fs.err = err
@@ -319,41 +249,21 @@ follow_source_fill :: proc(
 			if follow_is_stopped() {
 				return .Stopped, EXIT_OK
 			}
-			if size, serr := os.file_size(fs.file); serr == nil && size < fs.file_offset {
-				if stderr_w.procedure != nil {
-					fmt.wprintf(stderr_w, "stury: %s: file truncated\n", fs.path)
-				}
-				_, _ = os.seek(fs.file, 0, .Start)
-				fs.file_offset = 0
+			if follow_check_truncated(fs, osink, stderr_w) {
 				return .Truncated, EXIT_OK
 			}
 			if fs.id.valid {
-				cur_id := follow_path_identity(fs.path, alloc)
-				if cur_id.valid && (cur_id.dev != fs.id.dev || cur_id.ino != fs.id.ino) {
+				cur_id := path_identity(fs.path, alloc)
+				if cur_id.valid && !same_file_id(cur_id, fs.id) {
 					// Drain any final bytes written to the old inode before switching.
 					dgot, deof, dst := follow_try_read_chunk(fs, buf, read_buf, osink)
 					if dgot { return .Got_Bytes, EXIT_OK }
 					if !deof { return dst, EXIT_OK }
-					if nf, nerr := open_input_path(fs.path, alloc); nerr == nil {
-						is_dir, nreg := false, false
-						if nfi, nserr := os.fstat(nf, alloc); nserr == nil {
-							is_dir = nfi.type == .Directory
-							nreg = nfi.type == .Regular
-							os.file_info_delete(nfi, alloc)
-						}
-						if !is_dir {
-							os.close(fs.file)
-							fs.file = nf
-							fs.is_regular = nreg
-							fs.is_named_fifo = !nreg && follow_is_named_fifo(fs.path, nf)
-							fs.file_offset = 0
-							fs.id = follow_fd_identity(nf) if nreg else {}
-							if stderr_w.procedure != nil {
-								fmt.wprintf(stderr_w, "stury: %s: file replaced\n", fs.path)
-							}
-							return .Rotated, EXIT_OK
-						}
-						os.close(nf)
+					if nfs, is_dir, nerr := follow_open_classified(fs.path, alloc); nerr == nil && !is_dir {
+						nfs.max_chunk = fs.max_chunk
+						os.close(fs.file)
+						fs^ = nfs
+						return .Rotated, EXIT_OK
 					}
 				}
 			}
@@ -407,42 +317,40 @@ follow_source_fill :: proc(
 }
 
 @(private, optimization_mode = "favor_size")
-follow_eval_outcome :: proc(
-	o: ^Options,
-	sh: ^Shared_Query_State,
-	worker: ^Query_Worker,
-	osink: ^Out_Stream,
-	ee: engine.Exec_Error,
-	disp: string,
-	raw: []u8,
-	sp: engine.Spec,
-	stderr_w: io.Writer,
-	alloc: runtime.Allocator,
-) -> (stop: bool, code: int) {
+follow_eval_outcome :: proc(rc: ^Follow_Run_Ctx, ee: engine.Exec_Error, disp: string, raw: []u8, sp: engine.Spec) -> (stop: bool, code: int) {
 	if ee == .Halted {
-		return true, emit_halt_outcome(sh, worker, osink, stderr_w)
+		return true, emit_halt_outcome(rc.sh, rc.worker, rc.osink, rc.stderr_w)
 	}
-	if osink.failed {
-		return true, report_out_stream_error(osink, stderr_w)
+	if rc.osink.failed {
+		return true, report_out_stream_error(rc.osink, rc.stderr_w)
 	}
 	if ee == .Stopped {
 		return true, EXIT_OK
 	}
 	if ee != .None {
-		_ = out_stream_flush(osink)
-		return true, handle_shared_result(o, sh, {err = ee}, disp, raw, sp, stderr_w, alloc)
+		_ = out_stream_flush(rc.osink)
+		return true, handle_shared_result(rc.o, rc.sh, {err = ee}, disp, raw, sp, rc.stderr_w, rc.alloc)
 	}
 	return false, EXIT_OK
+}
+
+// Allocates the next follow record index, builds `Record_Meta`, and sets per-record worker hook metadata.
+@(private, optimization_mode = "favor_size")
+follow_begin_record :: proc(
+	rc: ^Follow_Run_Ctx, disp: string, raw: []u8, lo, hi: u64, line_no: i64, gen_idx: int,
+) -> (meta: engine.Record_Meta, ex: ^Cli_Worker_Extra) {
+	rec_i := rc.total_rec_idx
+	rc.total_rec_idx += 1
+	meta = engine.Record_Meta{file_index = gen_idx, file_path = disp, lo = lo, hi = hi, record_index = rec_i, raw_bytes = raw}
+	ex = cw_extra(rc.worker)
+	ex.file_name, ex.hook_ctx.file_path, ex.hook_ctx.line_number = disp, disp, line_no
+	return meta, ex
 }
 
 // Evaluates a single owned `val` across JQ, JSONPath, or SQL under `--follow` and handles outcomes.
 @(private, optimization_mode = "favor_size")
 follow_eval_value :: proc(
-	o: ^Options,
-	sh: ^Shared_Query_State,
-	worker: ^Query_Worker,
-	osink: ^Out_Stream,
-	emit: engine.Emitter,
+	rc: ^Follow_Run_Ctx,
 	val: query.Value,
 	disp: string,
 	raw: []u8,
@@ -450,56 +358,14 @@ follow_eval_value :: proc(
 	lo, hi: u64,
 	line_no: i64,
 	gen_idx: int,
-	total_rec_idx: ^u64,
-	stderr_w: io.Writer,
-	alloc: runtime.Allocator,
 ) -> (stop: bool, code: int) {
-	rec_i := total_rec_idx^
-	total_rec_idx^ += 1
-	meta := engine.Record_Meta{file_index = gen_idx, file_path = disp, lo = lo, hi = hi, record_index = rec_i, raw_bytes = raw}
-	ex := cw_extra(worker)
-	ex.file_name, ex.hook_ctx.file_path, ex.hook_ctx.line_number = disp, disp, line_no
-	ex.rec_index, ex.rec_is_framed = rec_i, true
-	if needs_provenance(o) {
-		ex.rec_place, _ = query.value_place(&worker.h, val)
+	meta, ex := follow_begin_record(rc, disp, raw, lo, hi, line_no, gen_idx)
+	ex.rec_index, ex.rec_is_framed = meta.record_index, true
+	if needs_provenance(rc.o) {
+		ex.rec_place, _ = query.value_place(&rc.worker.h, val)
 		if ex.rec_place.ok && !ex.first_rec_place.ok { ex.first_rec_place = ex.rec_place }
 	}
-	ee: engine.Exec_Error
-	if sh.lang == .Jsonpath {
-		ee = stury.session_eval_jp_value(worker, val, meta, emit)
-		query.release(&worker.h, val)
-	} else if sh.lang == .Sql {
-		ee = stury.session_eval_sql_value(worker, val, true, meta, emit)
-		query.release(&worker.h, val)
-	} else {
-		ee = stury.session_run_jq_value(worker, &worker.run, val, meta, emit, true)
-		if ee == .Failed {
-			report_jq_record_error(sh, worker, meta, true)
-			return false, EXIT_OK
-		}
-		stury.session_merge_outcome(&sh.session, worker, stury.order_key_of(meta), ee, true, rec_failed = false)
-	}
-	return follow_eval_outcome(o, sh, worker, osink, ee, disp, raw, sp, stderr_w, alloc)
-}
-
-@(private, optimization_mode = "favor_size")
-follow_eval_raw_line :: proc(
-	o: ^Options,
-	sh: ^Shared_Query_State,
-	worker: ^Query_Worker,
-	osink: ^Out_Stream,
-	emit: engine.Emitter,
-	disp: string,
-	line_bytes: []u8,
-	line_no: i64,
-	gen_idx: int,
-	total_rec_idx: ^u64,
-	stderr_w: io.Writer,
-	alloc: runtime.Allocator,
-) -> (stop: bool, code: int) {
-	sv, st := make_sanitized_text_val(&worker.h, line_bytes, alloc)
-	if st != .Ok {
-		return true, EXIT_RUNTIME
-	}
-	return follow_eval_value(o, sh, worker, osink, emit, sv, disp, line_bytes, engine.spec_of_id(.Json), 0, 0, line_no, gen_idx, total_rec_idx, stderr_w, alloc)
+	ee, jq_failed := eval_session_value_owned(rc.sh, rc.worker, val, true, meta, rc.emit)
+	if jq_failed { return false, EXIT_OK }
+	return follow_eval_outcome(rc, ee, disp, raw, sp)
 }

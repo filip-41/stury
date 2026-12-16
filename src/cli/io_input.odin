@@ -144,21 +144,20 @@ rec_loop_close :: proc(it: ^Rec_Loop) {
 	}
 }
 
-// Checks RFC 7464 leading RS (0x1E) framing on non-empty input bytes.
-// Skips optional leading UTF-8 BOM (when `allow_bom` is true) and ASCII whitespace.
-// Returns `true` if the input is empty/whitespace-only OR its first non-whitespace byte is `0x1E`.
-@(private)
-seq_has_valid_leading_rs :: proc "contextless" (src: []u8, allow_bom := true) -> bool {
-	i := 3 if (allow_bom && has_utf8_bom(src)) else 0
-	for i < len(src) {
-		b := src[i]
-		if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
-			i += 1
-			continue
-		}
-		return b == 0x1e
+@(private = "file")
+first_non_ws_byte :: proc "contextless" (src: []u8, strip_bom := false) -> (u8, bool) {
+	i := 3 if (strip_bom && has_utf8_bom(src)) else 0
+	for b in src[i:] {
+		if b != ' ' && b != '\t' && b != '\r' && b != '\n' { return b, true }
 	}
-	return true
+	return 0, false
+}
+
+// Checks RFC 7464 leading RS (0x1E) framing on non-empty input bytes (skipping optional UTF-8 BOM and ASCII whitespace).
+@(private)
+seq_has_valid_leading_rs :: proc "contextless" (src: []u8) -> bool {
+	b, ok := first_non_ws_byte(src, strip_bom = true)
+	return !ok || b == 0x1e
 }
 
 // Stateful streaming check for RFC 7464 leading RS (0x1E) across arbitrary chunk boundaries
@@ -166,17 +165,10 @@ seq_has_valid_leading_rs :: proc "contextless" (src: []u8, allow_bom := true) ->
 @(private)
 seq_check_leading_rs_chunk :: proc "contextless" (chunk: []u8, seen_rs: ^bool) -> bool {
 	if seen_rs^ { return true }
-	for b in chunk {
-		if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
-			continue
-		}
-		if b == 0x1e {
-			seen_rs^ = true
-			return true
-		}
-		return false
-	}
-	return true
+	b, ok := first_non_ws_byte(chunk)
+	if !ok { return true }
+	if b == 0x1e { seen_rs^ = true; return true }
+	return false
 }
 
 @(private)
@@ -248,8 +240,9 @@ read_open_file_heap :: proc(f: ^os.File, path: string, size_hint: int, stderr_w:
 	}
 	buf, berr := make([dynamic]u8, 0, cap_hint, alloc)
 	if berr != nil {
-		if budget_exceeded != nil && max_bytes > 0 { budget_exceeded^ = true }
-		if stderr_w.procedure != nil {
+		if budget_exceeded != nil && max_bytes > 0 {
+			budget_exceeded^ = true
+		} else if stderr_w.procedure != nil {
 			fmt.wprintf(stderr_w, "stury: error: Could not read %s: out of memory\n", path)
 		}
 		return nil, false
@@ -283,8 +276,9 @@ read_open_file_heap :: proc(f: ^os.File, path: string, size_hint: int, stderr_w:
 			want = cap(buf) - old_len
 		}
 		if rerr := non_zero_reserve(&buf, old_len + want); rerr != nil {
-			if budget_exceeded != nil && max_bytes > 0 { budget_exceeded^ = true }
-			if stderr_w.procedure != nil {
+			if budget_exceeded != nil && max_bytes > 0 {
+				budget_exceeded^ = true
+			} else if stderr_w.procedure != nil {
 				fmt.wprintf(stderr_w, "stury: error: Could not read %s: out of memory\n", path)
 			}
 			delete(buf)
@@ -307,16 +301,21 @@ read_open_file_heap :: proc(f: ^os.File, path: string, size_hint: int, stderr_w:
 	return buf[:], true
 }
 
+@(private = "file")
+read_open_file_budgeted :: proc(f: ^os.File, open_path, disp_path: string, size_hint: int, stderr_w: io.Writer, alloc: runtime.Allocator, max_memory: u64) -> (data: []u8, ok: bool, exceeded: bool) {
+	data, ok = read_open_file_heap(f, open_path, size_hint, stderr_w, alloc, max_bytes = max_memory, budget_exceeded = &exceeded)
+	if !ok && exceeded && stderr_w.procedure != nil {
+		fmt.wprintf(stderr_w, "stury: budget exceeded (%s): input exceeds memory limit (--max-memory)\n", "<stdin>" if disp_path == "-" else disp_path)
+	}
+	return
+}
+
 @(private)
 read_path_or_stdin :: proc(path: string, allow_stdin: bool, stderr_w: io.Writer, alloc: runtime.Allocator, max_memory: u64 = 0) -> ([]u8, bool) {
 	f, close_f, size_hint, _, ok := open_readable_file(path, allow_stdin, stderr_w, alloc)
 	if !ok { return nil, false }
 	defer if close_f { os.close(f) }
-	exceeded := false
-	data, rok := read_open_file_heap(f, path, size_hint, stderr_w, alloc, max_bytes = max_memory, budget_exceeded = &exceeded)
-	if !rok && exceeded && stderr_w.procedure != nil {
-		fmt.wprintf(stderr_w, "stury: budget exceeded (%s): input exceeds memory limit (--max-memory)\n", "<stdin>" if path == "-" else path)
-	}
+	data, rok, _ := read_open_file_budgeted(f, path, path, size_hint, stderr_w, alloc, max_memory)
 	return data, rok
 }
 
@@ -348,7 +347,7 @@ compress_mode_to_kind :: proc "contextless" (m: Compress_Mode) -> engine.Compres
 @(private)
 compress_opts_of :: proc "contextless" (o: ^Options, comp: engine.Compression_Kind) -> engine.Compress_Options {
 	level := 0
-	if o != nil && o.compress_level_set {
+	if o != nil && o.compress_level > 0 {
 		level = o.compress_level
 	} else {
 		#partial switch comp {
@@ -407,25 +406,6 @@ decompress_input_dyn :: proc(
 		}
 	}
 	return nil, false
-}
-
-@(private = "file")
-decompress_input_slice :: proc(
-	comp: engine.Compression_Kind,
-	src: []u8,
-	disp: string,
-	max_memory: u64,
-	stderr_w: io.Writer,
-	alloc: runtime.Allocator,
-	zstd_dict: ^engine.Zstd_Dict = nil,
-	no_ratio_cap := false,
-) -> (out: []u8, ok: bool) {
-	buf, dok := decompress_input_dyn(comp, src, disp, max_memory, stderr_w, alloc, zstd_dict, no_ratio_cap)
-	if !dok {
-		return nil, false
-	}
-	shrink(&buf)
-	return buf[:], true
 }
 
 @(private)
@@ -495,7 +475,7 @@ transcode_input_view :: proc(
 	eff_spec := spec_hint
 	if eff_spec == nil && disp != "" && disp != "<stdin>" {
 		if e, _, ok := engine.format_of_path(disp); ok {
-			eff_spec = engine.spec_of_id(e.id)
+			eff_spec = e.spec
 		}
 	}
 	bom_enc, bom_len0 := engine.detect_bom(v.data)
@@ -543,11 +523,7 @@ transcode_input_view :: proc(
 	}
 	did_transcode := detected != .Auto && detected != .Utf_8
 	if owned {
-		comp_keep := v.compressed
-		pre_d := v.pre_digest
-		has_pd := v.has_pre_digest
-		input_view_release(v)
-		v^ = {data = out, backing = .Heap, compressed = comp_keep, orig_encoding = detected, orig_had_bom = had_bom, transcoded = did_transcode, pre_digest = pre_d, has_pre_digest = has_pd, alloc = alloc}
+		input_view_replace_heap(v, out, alloc)
 	} else if raw_data(out) != raw_data(v.data) || len(out) != len(v.data) {
 		// Zero-copy subslice (e.g., stripped BOM): clone so `v` retains valid release ownership.
 		cp, aerr := make([]u8, len(out), alloc)
@@ -560,17 +536,20 @@ transcode_input_view :: proc(
 			return false
 		}
 		copy(cp, out)
-		comp_keep := v.compressed
-		pre_d := v.pre_digest
-		has_pd := v.has_pre_digest
-		input_view_release(v)
-		v^ = {data = cp, backing = .Heap, compressed = comp_keep, orig_encoding = detected, orig_had_bom = had_bom, transcoded = did_transcode, pre_digest = pre_d, has_pre_digest = has_pd, alloc = alloc}
-	} else {
-		v.orig_encoding = detected
-		v.orig_had_bom = had_bom
-		v.transcoded = did_transcode
+		input_view_replace_heap(v, cp, alloc)
 	}
+	v.orig_encoding = detected
+	v.orig_had_bom = had_bom
+	v.transcoded = did_transcode
 	return true
+}
+
+@(private = "file")
+input_view_replace_heap :: proc(v: ^Input_View, data: []u8, alloc: runtime.Allocator) {
+	keep := v^
+	input_view_release(v)
+	keep.data, keep.backing, keep.map_handle, keep.alloc = data, .Heap, nil, alloc
+	v^ = keep
 }
 
 @(private = "file")
@@ -580,16 +559,8 @@ xinclude_is_xml_target :: proc(spec_hint: engine.Spec, data: []u8) -> bool {
 			return e.family == .Xml
 		}
 	}
-	i := 3 if has_utf8_bom(data) else 0
-	for i < len(data) {
-		b := data[i]
-		if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
-			i += 1
-			continue
-		}
-		return b == '<'
-	}
-	return false
+	b, ok := first_non_ws_byte(data, strip_bom = true)
+	return ok && b == '<'
 }
 
 @(private = "file")
@@ -619,16 +590,16 @@ finish_input_view :: proc(
 			comp = engine.detect_compression(v.data, allow_weak = false)
 		}
 		if comp != .None {
-			pre_d := v.pre_digest
-			has_pd := v.has_pre_digest
 			no_ratio := opts != nil && opts.budget.expansion > 0
-			decomp, dok := decompress_input_slice(comp, v.data, disp, effective_decompress_limit(max_memory, opts), stderr_w, alloc, zdict, no_ratio_cap = no_ratio)
-			input_view_release(v)
+			buf, dok := decompress_input_dyn(comp, v.data, disp, effective_decompress_limit(max_memory, opts), stderr_w, alloc, zdict, no_ratio_cap = no_ratio)
 			if !dok {
+				input_view_release(v)
 				v.data_err = true
 				return false
 			}
-			v^ = {data = decomp, backing = .Heap, compressed = comp, pre_digest = pre_d, has_pre_digest = has_pd, alloc = alloc}
+			shrink(&buf)
+			input_view_replace_heap(v, buf[:], alloc)
+			v.compressed = comp
 		}
 	}
 	// 2. Transcode to UTF-8
@@ -653,14 +624,7 @@ finish_input_view :: proc(
 				return false
 			}
 			if did_change {
-				comp_keep := v.compressed
-				enc_keep := v.orig_encoding
-				bom_keep := v.orig_had_bom
-				trans_keep := v.transcoded
-				pre_d := v.pre_digest
-				has_pd := v.has_pre_digest
-				input_view_release(v)
-				v^ = {data = expanded, backing = .Heap, compressed = comp_keep, orig_encoding = enc_keep, orig_had_bom = bom_keep, transcoded = trans_keep, pre_digest = pre_d, has_pre_digest = has_pd, alloc = alloc}
+				input_view_replace_heap(v, expanded, alloc)
 			}
 		}
 	}
@@ -701,10 +665,8 @@ read_input_view :: proc(
 	if path == "-" && read_path_override == "" {
 		if sb, has := stdin_override.?; has {
 			view = {data = sb, backing = .Borrowed, alloc = alloc}
-			if !finish_input_view(&view, path, max_memory, check_comp, decomp_mode, zdict, opts, spec_hint, stderr_w, alloc) {
-				return view, false
-			}
-			return view, true
+			ok = finish_input_view(&view, path, max_memory, check_comp, decomp_mode, zdict, opts, spec_hint, stderr_w, alloc)
+			return
 		}
 	}
 	open_path := read_path_override if read_path_override != "" else path
@@ -712,38 +674,26 @@ read_input_view :: proc(
 	if !fok { return {}, false }
 	defer if close_f { os.close(f) }
 
-	if allow_mmap && path_comp == .None && decomp_mode == .Auto && close_f && is_regular && size_hint >= MMAP_MIN_BYTES {
+	mapped_ok := false
+	want_mmap := size_hint >= MMAP_MIN_BYTES || (max_memory > 0 && size_hint > 0 && u64(size_hint) > max_memory)
+	if allow_mmap && path_comp == .None && decomp_mode == .Auto && close_f && is_regular && want_mmap {
 		if mapped, mh, mok := map_readonly_file(open_path, f, size_hint, alloc); mok {
 			view = {data = mapped, backing = .Mapped, map_handle = mh, alloc = alloc}
-			if want_digest {
-				view.pre_digest = sha256_bytes(view.data)
-				view.has_pre_digest = true
-			}
-			if !finish_input_view(&view, path, max_memory, check_comp, decomp_mode, zdict, opts, spec_hint, stderr_w, alloc) {
-				return view, false
-			}
-			return view, true
+			mapped_ok = true
 		}
 	}
-	exceeded := false
-	b, rok := read_open_file_heap(f, open_path, size_hint, stderr_w, alloc, max_bytes = max_memory, budget_exceeded = &exceeded)
-	if !rok {
-		if exceeded {
-			if stderr_w.procedure != nil {
-				disp := "<stdin>" if path == "-" else path
-				fmt.wprintf(stderr_w, "stury: budget exceeded (%s): input exceeds memory limit (--max-memory)\n", disp)
-			}
-			view.data_err = true
+	if !mapped_ok {
+		b, rok, exceeded := read_open_file_budgeted(f, open_path, path, size_hint, stderr_w, alloc, max_memory)
+		if !rok {
+			if exceeded { view.data_err = true }
+			return view, false
 		}
-		return view, false
+		view = {data = b, backing = .Heap, alloc = alloc}
 	}
-	view = {data = b, backing = .Heap, alloc = alloc}
 	if want_digest {
 		view.pre_digest = sha256_bytes(view.data)
 		view.has_pre_digest = true
 	}
-	if !finish_input_view(&view, path, max_memory, check_comp, decomp_mode, zdict, opts, spec_hint, stderr_w, alloc) {
-		return view, false
-	}
-	return view, true
+	ok = finish_input_view(&view, path, max_memory, check_comp, decomp_mode, zdict, opts, spec_hint, stderr_w, alloc)
+	return
 }

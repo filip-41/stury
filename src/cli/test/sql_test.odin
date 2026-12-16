@@ -702,13 +702,6 @@ cli_sql_strictness_and_duckdb_parity :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(r.stderr, "unknown table"), r.stderr)
 	}
 
-	{
-		// Removed `--permissive` suggests its replacement (with `--sql`), not a fuzzy near-match.
-		r := invoke_str({"--sql", "--permissive", "-c", "SELECT nope FROM _"}, `{"id":1}`); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 2)
-		testing.expect(t, strings.contains(r.stderr, "Unknown option --permissive; did you mean --null-missing-columns with --sql?"), r.stderr)
-	}
-
 	// 2. Case-insensitive unquoted identifiers, alias visibility in WHERE, NULLS LAST default, round-on-cast.
 	{
 		r := invoke({"--sql", "-c", "SELECT ID, NAME FROM _ WHERE ID = '1'", emp_f}); defer run_out_destroy(&r)

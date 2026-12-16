@@ -11,48 +11,53 @@ import "stury:lib/schema/schema"
 
 // Rule mapping and finding recorders.
 
+@(private = "file", rodata)
+CI_SCHEMA_CODES := #partial [model.Error_Kind]string{
+	.Wrong_Kind        = "schema.type",
+	.Missing_Field     = "schema.required",
+	.Not_Allowed       = "schema.additional_properties",
+	.Not_A_Member      = "schema.enum",
+	.Below_Minimum     = "schema.minimum",
+	.Above_Maximum     = "schema.maximum",
+	.Not_Multiple      = "schema.multiple_of",
+	.Too_Short         = "schema.min_length",
+	.Too_Long          = "schema.max_length",
+	.No_Match          = "schema.pattern",
+	.Pattern_Undecided = "schema.pattern_limit",
+	.Bad_Format        = "schema.format",
+	.Too_Few           = "schema.min_items",
+	.Too_Many          = "schema.max_items",
+	.Not_Unique        = "schema.unique_items",
+	.No_Arm            = "schema.union",
+	.Many_Arms         = "schema.one_of_many",
+	.Duplicate_Key     = "parse.duplicate_key",
+	.Foreign_Key       = "schema.foreign_key",
+	.Non_Finite        = "schema.number",
+}
+
 @(private, optimization_mode = "favor_size")
 ci_schema_rule :: proc(kind: model.Error_Kind, keyword: string) -> (code, rule_name: string) {
-	#partial switch kind {
-	case .Wrong_Kind:        return "schema.type", "Value does not match expected type"
-	case .Missing_Field:     return "schema.required", "Required field is missing"
-	case .Not_Allowed:       return "schema.additional_properties", "Property is not allowed"
-	case .Not_A_Member:      return "schema.enum", "Value is not an allowed enum or const member"
-	case .Below_Minimum:     return "schema.minimum", "Number is below minimum"
-	case .Above_Maximum:     return "schema.maximum", "Number is above maximum"
-	case .Not_Multiple:      return "schema.multiple_of", "Number is not a multiple"
-	case .Too_Short:         return "schema.min_length", "String is too short"
-	case .Too_Long:          return "schema.max_length", "String is too long"
-	case .No_Match:          return "schema.pattern", "String does not match pattern"
-	case .Pattern_Undecided: return "schema.pattern_limit", "Pattern evaluation exceeded step limit"
-	case .Bad_Format:        return "schema.format", "String does not match required format"
-	case .Too_Few:           return "schema.min_items", "Too few items"
-	case .Too_Many:          return "schema.max_items", "Too many items"
-	case .Not_Unique:        return "schema.unique_items", "Items must be unique"
-	case .No_Arm:
-		if keyword == "anyOf" {
-			return "schema.any_of", "Value matches no anyOf branch"
-		}
-		if keyword == "oneOf" {
-			return "schema.one_of", "Value matches no oneOf branch"
-		}
-		return "schema.union", "Value matches no union arm"
-	case .Many_Arms:         return "schema.one_of_many", "Value matches more than one union arm"
-	case .Duplicate_Key:     return "parse.duplicate_key", "Duplicate key"
-	case .Foreign_Key:       return "schema.foreign_key", "Foreign key value is not present in the referenced table"
-	case .Non_Finite:        return "schema.number", "Number is not finite"
+	if kind == .No_Arm {
+		if keyword == "anyOf" { return "schema.any_of", "Value matches no anyOf branch" }
+		if keyword == "oneOf" { return "schema.one_of", "Value matches no oneOf branch" }
+	}
+	if kind <= max(model.Error_Kind) && CI_SCHEMA_CODES[kind] != "" {
+		return CI_SCHEMA_CODES[kind], model.error_msg(kind)
 	}
 	return "schema.check_failed", "Schema validation failed"
 }
 
+@(private = "file", rodata)
+CI_FILTER_RULES := [engine.Filter_Error_Kind]struct{ code, pcode, rule: string }{
+	.Unknown_Member      = {"filter.unknown_property", "unknown_property", "Filter references unknown property"},
+	.Wrong_Type          = {"filter.wrong_type", "wrong_type", "Filter operation incompatible with schema type"},
+	.Index_Out_Of_Bounds = {"filter.index_out_of_bounds", "index_out_of_bounds", "Filter tuple index is out of bounds"},
+}
+
 @(private = "file", optimization_mode = "favor_size")
 ci_filter_rule :: proc "contextless" (kind: engine.Filter_Error_Kind) -> (code, problem_code, rule_name: string) {
-	switch kind {
-	case .Unknown_Member:      return "filter.unknown_property", "unknown_property", "Filter references unknown property"
-	case .Wrong_Type:          return "filter.wrong_type", "wrong_type", "Filter operation incompatible with schema type"
-	case .Index_Out_Of_Bounds: return "filter.index_out_of_bounds", "index_out_of_bounds", "Filter tuple index is out of bounds"
-	}
-	return "filter.error", "filter_error", "Static filter check error"
+	r := CI_FILTER_RULES[kind]
+	return r.code, r.pcode, r.rule
 }
 
 // Strips leading `"byte N: "` from binary parser messages so fingerprints stay offset-independent.
@@ -155,15 +160,7 @@ ci_record_tape_error :: proc(
 	snip_buf: [1024]u8
 	snippet := ""
 	if has_place && at != tape.NO_BYTE && !e.binary && len(psrc) > 0 {
-		off := min(place_off + at, u64(len(psrc)))
-		pl := tape.offset_place(psrc, lidx, off, 0, 1, r.alloc if lidx != nil else context.allocator)
-		line = int(pl.line) + int(line_offset)
-		col = int(pl.col) + (int(col_offset) if pl.line == 1 else 0)
-		if r.keep_snippets && !no_snippet {
-			if s, sok := tape.error_snippet(snip_buf[:], psrc, off); sok {
-				snippet = s
-			}
-		}
+		line, col, snippet = locate_error_snippet(psrc, lidx, place_off + at, line_offset, col_offset, r.keep_snippets && !no_snippet, snip_buf[:], r.alloc if lidx != nil else context.allocator)
 	}
 
 	return ci_report_push(r, {
@@ -260,11 +257,12 @@ record_input_err_ci :: proc(
 }
 
 @(private, optimization_mode = "favor_size")
-report_stream_budget_ci :: proc(ci_rep: ^CI_Report, bl_filter: ^Baseline_Filter, stderr_w: io.Writer, alloc: runtime.Allocator) -> int {
+report_stream_budget_ci :: proc(ci_rep: ^CI_Report, bl_filter: ^Baseline_Filter, stderr_w: io.Writer, alloc: runtime.Allocator, suppressed: ^bool = nil) -> int {
 	msg := "stury: budget exceeded (<stdin>): input exceeds memory limit (--max-memory)\n"
 	if ci_rep != nil || bl_filter != nil {
 		sup := false
 		record_input_err_ci(ci_rep, bl_filter, "<stdin>", msg, stderr_w, alloc, &sup)
+		if suppressed != nil { suppressed^ = sup }
 		return EXIT_OK if sup else EXIT_RUNTIME
 	}
 	if stderr_w.procedure != nil { _, _ = io.write_string(stderr_w, msg) }
@@ -299,37 +297,26 @@ open_stdin_byte_stream_ci :: proc(
 	}
 	if is_pipe { bs.flush_before_read = osink }
 	if o.budget.memory > 0 { bs.max_buf = o.budget.memory }
-	if dok, comp_err := byte_stream_decompress_if_needed(&bs, "<stdin>", o.budget.memory, err_w, false, "-", opts = o, spec_hint = sp); !dok {
+	if dok, comp_err := byte_stream_decompress_if_needed(&bs, "<stdin>", o.budget.memory, err_w, "-", opts = o, spec_hint = sp); !dok {
 		read_err := bs.err
 		byte_stream_close(&bs)
-		if capture {
-			if comp_err {
-				record_input_err_ci(ci_rep, bl_filter, "<stdin>", strings.to_string(err_sb), stderr_w, alloc, suppressed)
-			} else if strings.builder_len(err_sb) > 0 && stderr_w.procedure != nil {
-				_, _ = io.write_string(stderr_w, strings.to_string(err_sb))
-			} else if read_err != nil && stderr_w.procedure != nil {
-				fmt.wprintf(stderr_w, "stury: error: reading stdin: %s\n", format_os_error(read_err))
-			}
-		} else if !comp_err && read_err != nil && stderr_w.procedure != nil {
-			fmt.wprintf(stderr_w, "stury: error: reading stdin: %s\n", format_os_error(read_err))
+		if capture && comp_err {
+			record_input_err_ci(ci_rep, bl_filter, "<stdin>", strings.to_string(err_sb), stderr_w, alloc, suppressed)
+		} else if capture && strings.builder_len(err_sb) > 0 && stderr_w.procedure != nil {
+			_, _ = io.write_string(stderr_w, strings.to_string(err_sb))
+		} else if !comp_err && read_err != nil {
+			report_stdin_read_error(nil, stderr_w, read_err)
 		}
 		return {}, false, comp_err
 	}
 	if berr := byte_stream_strip_leading_bom(&bs); berr != nil {
 		byte_stream_close(&bs)
-		if stderr_w.procedure != nil {
-			fmt.wprintf(stderr_w, "stury: error: reading stdin: %s\n", format_os_error(berr))
-		}
+		report_stdin_read_error(nil, stderr_w, berr)
 		return {}, false, false
 	}
 	if bs.budget_exceeded {
 		byte_stream_close(&bs)
-		msg := "stury: budget exceeded (<stdin>): input exceeds memory limit (--max-memory)\n"
-		if capture {
-			record_input_err_ci(ci_rep, bl_filter, "<stdin>", msg, stderr_w, alloc, suppressed)
-		} else if stderr_w.procedure != nil {
-			_, _ = io.write_string(stderr_w, msg)
-		}
+		_ = report_stream_budget_ci(ci_rep, bl_filter, stderr_w, alloc, suppressed)
 		return {}, false, true
 	}
 	return bs, true, false
@@ -402,43 +389,25 @@ ci_record_schema_errors :: proc(
 
 	snip_buf: [1024]u8
 	for e, idx in me {
+		ce := entries[idx]
+		inst_loc := ce.instance_location if ce.instance_location != "" else "/"
 		line, col := 0, 0
-		keyword, schema_path, expected := "", "", ""
 		snippet := ""
-		inst_loc := e.pointer
-		if idx < len(entries) {
-			ce := entries[idx]
-			keyword = ce.keyword
-			schema_path = ce.keyword_location
-			expected = ce.expected
-			inst_loc = ce.instance_location if ce.instance_location != "" else "/"
-			if !is_binary && len(psrc) > 0 {
-				off := min(place_off + ce.at, u64(len(psrc)))
-				pl := tape.offset_place(psrc, use_lidx, off, 0, 1, alloc)
-				line = int(pl.line) + int(line_offset)
-				col = int(pl.col) + (int(col_offset) if pl.line == 1 else 0)
-				if r.keep_snippets && !(len(redact_paths) > 0 && pointer_matches_redact(inst_loc, redact_paths)) && !snippet_overlaps_redacted(redact_spans, psrc, place_off, off) {
-					if s, sok := tape.error_snippet(snip_buf[:], psrc, off); sok {
-						snippet = s
-					}
-				}
-			}
+		if !is_binary && len(psrc) > 0 {
+			off := min(place_off + ce.at, u64(len(psrc)))
+			want_snip := r.keep_snippets && !(len(redact_paths) > 0 && pointer_matches_redact(inst_loc, redact_paths)) && !snippet_overlaps_redacted(redact_spans, psrc, place_off, off)
+			line, col, snippet = locate_error_snippet(psrc, use_lidx, off, line_offset, col_offset, want_snip, snip_buf[:], alloc)
 		}
 		base_msg := resolve_schema_error_msg(e, entries, idx, redact_paths, alloc)
-		full_msg := base_msg
-		full_owned := false
-		if inst_loc != "" {
-			full_msg = fmt.aprintf("%s at %s", base_msg, inst_loc, allocator = alloc)
-			full_owned = true
-		}
-		detail_key, dk_err := ci_schema_detail_key(e.kind, keyword, expected, alloc)
+		full_msg := fmt.aprintf("%s at %s", base_msg, inst_loc, allocator = alloc)
+		detail_key, dk_err := ci_schema_detail_key(e.kind, ce.keyword, ce.expected, alloc)
 		if dk_err != nil {
-			if full_owned { delete(full_msg, alloc) }
+			delete(full_msg, alloc)
 			delete(base_msg, alloc)
 			r.oom = true
 			return false
 		}
-		code, rule_name := ci_schema_rule(e.kind, keyword)
+		code, rule_name := ci_schema_rule(e.kind, ce.keyword)
 		ok := ci_report_push(r, {
 			code                = code,
 			problem_code        = model.error_code(e.kind),
@@ -450,7 +419,7 @@ ci_record_schema_errors :: proc(
 			pointer             = inst_loc,
 			problem_pointer     = e.pointer,
 			has_problem_pointer = true,
-			schema_path         = schema_path,
+			schema_path         = ce.keyword_location,
 			detail_key          = detail_key,
 			message             = full_msg,
 			raw_message         = base_msg,
@@ -459,7 +428,7 @@ ci_record_schema_errors :: proc(
 			exit_code           = EXIT_FALSY,
 		})
 		delete(detail_key, alloc)
-		if full_owned { delete(full_msg, alloc) }
+		delete(full_msg, alloc)
 		delete(base_msg, alloc)
 		if !ok { return false }
 	}
@@ -592,13 +561,11 @@ ci_record_compat_findings :: proc(
 			code = "compat.breaking" if dir == "backward" else "compat.forward_breaking"
 			rule_name = "Backward-incompatible schema change" if dir == "backward" else "Forward-incompatible schema change"
 			witness_doc := inc.witness
-			if len(witness_doc.nodes) > 0 {
-				if w, wok := json_text(&witness_doc, alloc); wok {
-					fmt.sbprintf(sb, "%s compatibility broken: witness %s passes %s and fails %s", dir, w, from, to)
-					delete(w, alloc)
-				} else {
-					fmt.sbprintf(sb, "%s compatibility broken: %s schema is not a subset of %s schema", dir, from, to)
-				}
+			w, wok := "", false
+			if len(witness_doc.nodes) > 0 { w, wok = json_text(&witness_doc, alloc) }
+			if wok {
+				fmt.sbprintf(sb, "%s compatibility broken: witness %s passes %s and fails %s", dir, w, from, to)
+				delete(w, alloc)
 			} else {
 				fmt.sbprintf(sb, "%s compatibility broken: %s schema is not a subset of %s schema", dir, from, to)
 			}

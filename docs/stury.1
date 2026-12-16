@@ -568,7 +568,7 @@ types.
 \-\-old\-schema\fR/\fB\-\-new\-schema\fR is the explicit-file form.
 .TP
 .B config \fR[\fB\-\-check\fR|\fB\-\-json\fR]
-Prints the resolved project configuration (\fIstury.toml\fR / \fI.stury.toml\fR),
+Prints the resolved project configuration (\fIstury.toml\fR),
 effective section settings, and rule counts (\fB\-\-json\fR for JSON output),
 or validates the config, schemas, and configured baseline (\fB\-\-check\fR,
 exiting 0 or 2).
@@ -1064,10 +1064,9 @@ memory\-mapped (\fBmmap\fR) input files do not count toward the heap
 budget.
 .SH PROJECT CONFIGURATION
 .B stury
-automatically discovers a strict TOML 1.1 \fIstury.toml\fR (or
-\fI.stury.toml\fR) file by walking upward from the working directory and
-stopping at \fI.git\fR or the filesystem root (refusing when both files exist
-in the same directory).
+automatically discovers a strict TOML 1.1 \fIstury.toml\fR file by walking
+upward from the working directory and stopping at \fI.git\fR or the filesystem
+root.
 Use \fB\-\-config\fR \fIFILE\fR (or \fBSTURY_CONFIG\fR) to load an explicit
 path, \fB\-\-no\-config\fR to disable discovery, \fB\-\-no\-baseline\fR to
 bypass \fI[check].baseline\fR for one run, \fB\-\-baseline\-root\fR \fIDIR\fR

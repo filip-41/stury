@@ -753,7 +753,7 @@ oracle_jq_vs_jsonpath_shared_queries :: proc(t: ^testing.T) {
 				jq_out: Oracle_Query_Out
 				defer destroy_oracle_out(&jq_out)
 				jq_res := stury.jq_run(jq_prog, inputs[idx], s, oracle_jq_emit, &jq_out)
-				defer stury.jq_run_result_destroy(&jq_res)
+				defer stury.query_result_destroy(&jq_res)
 				testing.expect_value(t, jq_res.err, stury.Query_Error.None)
 
 				jp_out: Oracle_Query_Out

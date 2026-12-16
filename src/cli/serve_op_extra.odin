@@ -14,31 +14,17 @@ import "stury:lib/query"
 
 @(private, optimization_mode = "favor_size")
 handle_inspect :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) {
-	r := tape.Reader{doc = doc}
-	ch, _, cerr := tape.children(r, tape.ROOT, alloc, .Group)
-	if cerr != nil {
-		serve_write_error(w, id_raw, "INVALID_REQUEST", "failed to inspect request", alloc = alloc)
-		return
-	}
-	defer tape.destroy_children(&ch)
+	it, iok := serve_obj_open(doc, tape.ROOT, w, id_raw, "failed to inspect request", alloc)
+	if !iok { return }
+	defer serve_obj_close(&it)
 
 	inp := serve_input_fields_init(srv.o.dups)
 	defer serve_input_fields_destroy(&inp, alloc)
 
 	for {
-		ck, cv, p := tape.next_child(r, &ch, .Group)
-		if p != .Found { break }
-		k, kok := decode_node_str(doc, ck, alloc)
-		if !kok { serve_write_error(w, id_raw, "INVALID_REQUEST", "invalid request key", alloc = alloc); return }
-		defer delete(k, alloc)
-		if cm, cok := serve_try_parse_common_field(&inp, doc, k, cv, w, id_raw, alloc); cm {
-			if !cok { return }
-			continue
-		}
-		msg := fmt.aprintf("unknown field %q", k, allocator = alloc)
-		defer delete(msg, alloc)
-		serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
-		return
+		_, _, more, ok := serve_req_next_field(&it, &inp, nil, nil, w, id_raw)
+		if !ok { return }
+		if !more { break }
 	}
 
 	eff_budget, bok := serve_resolve_budget(srv, doc, inp.has_budget, inp.budget_node, w, id_raw, alloc)
@@ -51,19 +37,15 @@ handle_inspect :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 	balloc := locked_allocator_of(&bguard, alloc, eff_budget.memory)
 	defer locked_allocator_destroy(&bguard)
 
-	raw_data, dec_code, dec_msg := resolve_input_data(srv, doc, inp.has_data, inp.data_node, inp.has_file, inp.file_path, inp.has_from, from_spec, false, eff_budget, balloc, alloc)
-	if dec_code != "" {
-		defer delete(dec_msg, alloc)
-		serve_write_error(w, id_raw, dec_code, dec_msg, alloc = alloc)
-		return
-	}
+	raw_data, rok := serve_resolve_input_or_err(srv, doc, inp.has_data, inp.data_node, inp.has_file, inp.file_path, inp.has_from, from_spec, false, eff_budget, w, id_raw, balloc, alloc)
+	if !rok { return }
 	defer delete(raw_data, balloc)
 
 	ro := tape.Options{budget = eff_budget, dups = inp.dups, seed = tape.random_seed()}
 	if eff_budget.memory > 0 { ro.scratch = balloc }
 	info_json, ierr := engine.inspect_to_json(raw_data, from_spec, ro, inp.file_path if inp.has_file else "", balloc, allow_generic = true, framing = from_framing)
 	if ierr != nil {
-		if sync.atomic_load(&bguard.exceeded) != 0 {
+		if locked_allocator_exceeded(&bguard) {
 			serve_write_error(w, id_raw, "BUDGET_EXCEEDED", "memory budget exceeded", alloc = alloc)
 			return
 		}
@@ -105,17 +87,11 @@ SERVE_DIFF_FIELDS := [?]Serve_Field_Bit{
 
 @(private, optimization_mode = "favor_size")
 handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) {
-	r := tape.Reader{doc = doc}
-	ch, _, cerr := tape.children(r, tape.ROOT, alloc, .Group)
-	if cerr != nil {
-		serve_write_error(w, id_raw, "INVALID_REQUEST", "failed to inspect request", alloc = alloc)
-		return
-	}
-	defer tape.destroy_children(&ch)
+	it, iok := serve_obj_open(doc, tape.ROOT, w, id_raw, "failed to inspect request", alloc)
+	if !iok { return }
+	defer serve_obj_close(&it)
 
 	inp := serve_input_fields_init(srv.o.dups)
-	has_old, has_old_file, has_new, has_new_file := false, false, false, false
-	has_old_from, has_new_from := false, false
 	old_node, new_node := tape.NO_NODE, tape.NO_NODE
 	old_file, new_file, old_from_str, new_from_str := "", "", "", ""
 	emit_patch, emit_merge_patch, diff_facts := false, false, false
@@ -133,49 +109,31 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 	}
 
 	for {
-		ck, cv, p := tape.next_child(r, &ch, .Group)
-		if p != .Found { break }
-		k, kok := decode_node_str(doc, ck, alloc)
-		if !kok { serve_write_error(w, id_raw, "INVALID_REQUEST", "invalid request key", alloc = alloc); return }
-		defer delete(k, alloc)
-		if cm, cok := serve_try_parse_common_field(&inp, doc, k, cv, w, id_raw, alloc, allow_sheet = true, allow_data_file = false); cm {
-			if !cok { return }
-			continue
-		}
-		if _, cok := serve_claim_field(SERVE_DIFF_FIELDS[:], &seen, k, w, id_raw, alloc); !cok { return }
+		k, cv, more, ok := serve_req_next_field(&it, &inp, SERVE_DIFF_FIELDS[:], &seen, w, id_raw, allow_sheet = true, allow_data_file = false)
+		if !ok { return }
+		if !more { break }
 		switch k {
 		case "old":
-			has_old, old_node = true, cv
-		case "old_file":
-			s, sok := serve_field_str(doc, cv, "old_file", w, id_raw, alloc)
-			if !sok { return }
-			old_file, has_old_file = s, true
+			old_node = cv
 		case "new":
-			has_new, new_node = true, cv
-		case "new_file":
-			s, sok := serve_field_str(doc, cv, "new_file", w, id_raw, alloc)
+			new_node = cv
+		case "old_file", "new_file", "old_from", "new_from":
+			s, sok := serve_field_str(doc, cv, k, w, id_raw, alloc)
 			if !sok { return }
-			new_file, has_new_file = s, true
-		case "old_from":
-			s, sok := serve_field_str(doc, cv, "old_from", w, id_raw, alloc)
-			if !sok { return }
-			old_from_str, has_old_from = s, true
-		case "new_from":
-			s, sok := serve_field_str(doc, cv, "new_from", w, id_raw, alloc)
-			if !sok { return }
-			new_from_str, has_new_from = s, true
-		case "emit_patch":
-			b, bok := serve_field_bool(doc, cv, "emit_patch", w, id_raw, alloc)
+			switch k {
+			case "old_file": old_file = s
+			case "new_file": new_file = s
+			case "old_from": old_from_str = s
+			case "new_from": new_from_str = s
+			}
+		case "emit_patch", "emit_merge_patch", "facts":
+			b, bok := serve_field_bool(doc, cv, k, w, id_raw, alloc)
 			if !bok { return }
-			emit_patch = b
-		case "emit_merge_patch":
-			b, bok := serve_field_bool(doc, cv, "emit_merge_patch", w, id_raw, alloc)
-			if !bok { return }
-			emit_merge_patch = b
-		case "facts":
-			b, bok := serve_field_bool(doc, cv, "facts", w, id_raw, alloc)
-			if !bok { return }
-			diff_facts = b
+			switch k {
+			case "emit_patch":       emit_patch = b
+			case "emit_merge_patch": emit_merge_patch = b
+			case "facts":            diff_facts = b
+			}
 		case "arrays":
 			s, sok := serve_field_str(doc, cv, "arrays", w, id_raw, alloc)
 			if !sok { return }
@@ -185,9 +143,7 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 			case "set":      arrays_mode = .Set
 			case "position": arrays_mode = .Position
 			case:
-				msg := fmt.aprintf(`invalid "arrays" mode %q (expected "sequence", "set", or "position")`, s, allocator = alloc)
-				defer delete(msg, alloc)
-				serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
+				serve_write_errorf(w, id_raw, "INVALID_REQUEST", alloc, `invalid "arrays" mode %q (expected "sequence", "set", or "position")`, s)
 				return
 			}
 		case "ignore_paths":
@@ -195,28 +151,33 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 				serve_write_error(w, id_raw, "INVALID_REQUEST", `"ignore_paths" must be an array of JSON Pointer strings`, alloc = alloc)
 				return
 			}
-			ach, _, acerr := tape.children(r, cv, alloc, .All)
+			ach, _, acerr := tape.children(it.r, cv, alloc, .All)
 			if acerr != nil {
 				serve_write_error(w, id_raw, "INVALID_REQUEST", `failed to read "ignore_paths"`, alloc = alloc)
 				return
 			}
 			defer tape.destroy_children(&ach)
 			for {
-				_, elem, ep := tape.next_child(r, &ach, .All)
+				_, elem, ep := tape.next_child(it.r, &ach, .All)
 				if ep != .Found { break }
 				ps, pok := serve_field_str(doc, elem, "ignore_paths[]", w, id_raw, alloc)
 				if !pok { return }
 				if st := check_rfc6901_ptr(ps); st != .Ok {
-					msg := fmt.aprintf("invalid JSON Pointer %q in ignore_paths", ps, allocator = alloc)
+					serve_write_errorf(w, id_raw, "INVALID_REQUEST", alloc, "invalid JSON Pointer %q in ignore_paths", ps)
 					delete(ps, alloc)
-					defer delete(msg, alloc)
-					serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
 					return
 				}
 				append(&ignore_paths, ps)
 			}
 		}
 	}
+
+	has_old      := (seen & (1 << 0)) != 0
+	has_old_file := (seen & (1 << 1)) != 0
+	has_new      := (seen & (1 << 2)) != 0
+	has_new_file := (seen & (1 << 3)) != 0
+	has_old_from := (seen & (1 << 4)) != 0
+	has_new_from := (seen & (1 << 5)) != 0
 
 	if emit_patch && emit_merge_patch {
 		serve_write_error(w, id_raw, "INVALID_REQUEST", `"emit_patch" and "emit_merge_patch" are mutually exclusive`, alloc = alloc)
@@ -252,30 +213,10 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 	ro_a := tape.Options{budget = eff_budget, dups = inp.dups, seed = tape.random_seed()}
 	if eff_budget.memory > 0 { ro_a.scratch = balloc }
 	ro_b := ro_a
+	if !serve_apply_sheet_opts(&inp.sheet_opts, old_spec, nil, &ro_a, w, id_raw, alloc, new_spec, &ro_b) { return }
 	ea, has_ea := engine.entry_of_spec(old_spec)
 	eb, has_eb := engine.entry_of_spec(new_spec)
-	a_sheet := has_ea && ea.family == .Sheet
-	b_sheet := has_eb && eb.family == .Sheet
-	if inp.sheet_opts.any_set {
-		if inp.sheet_opts.sel_cnt > 1 {
-			serve_write_error(w, id_raw, "INVALID_REQUEST", `"sheet", "table", "range", "defined_name", and "all_sheets" are mutually exclusive`, alloc = alloc)
-			return
-		}
-		if a_sheet { ro_a.format = inp.sheet_opts.so }
-		if b_sheet { ro_b.format = inp.sheet_opts.so }
-		if !a_sheet && !b_sheet {
-			a_tab := has_ea && ea.tabular
-			b_tab := has_eb && eb.tabular
-			if inp.sheet_opts.has_no_header && !inp.sheet_opts.has_sheet_only && (a_tab || b_tab) {
-				if a_tab { ro_a.format = tape.Dsv_Options{no_header = inp.sheet_opts.so.no_header} }
-				if b_tab { ro_b.format = tape.Dsv_Options{no_header = inp.sheet_opts.so.no_header} }
-			} else {
-				serve_write_error(w, id_raw, "INVALID_REQUEST", "spreadsheet options apply only to XLSX/ODS input", alloc = alloc)
-				return
-			}
-		}
-	}
-	if a_sheet && b_sheet && inp.sheet_opts.so.sheet == "" && !inp.sheet_opts.so.all_sheets {
+	if has_ea && ea.family == .Sheet && has_eb && eb.family == .Sheet && inp.sheet_opts.so.sheet == "" && !inp.sheet_opts.so.all_sheets {
 		so := inp.sheet_opts.so
 		so.all_sheets = true
 		ro_a.format = so
@@ -303,7 +244,7 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 	if emit_patch {
 		patch, perr := engine.diff_to_patch(da, db, dopts, balloc)
 		if perr != nil {
-			serve_write_error(w, id_raw, "BUDGET_EXCEEDED" if sync.atomic_load(&bguard.exceeded) != 0 else "RUNTIME_ERROR", "diff patch failed", alloc = alloc)
+			serve_write_error(w, id_raw, "BUDGET_EXCEEDED" if locked_allocator_exceeded(&bguard) else "RUNTIME_ERROR", "diff patch failed", alloc = alloc)
 			return
 		}
 		defer engine.destroy_diff_patch(&patch)
@@ -313,7 +254,7 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 		}
 		pjson, op_count, _, pok := build_rfc6902_patch_json(&patch, ignore_paths[:], {indent = 0}, balloc)
 		if !pok {
-			serve_write_error(w, id_raw, "BUDGET_EXCEEDED" if sync.atomic_load(&bguard.exceeded) != 0 else "INTERNAL_ERROR", "failed to serialize patch", alloc = alloc)
+			serve_write_error(w, id_raw, "BUDGET_EXCEEDED" if locked_allocator_exceeded(&bguard) else "INTERNAL_ERROR", "failed to serialize patch", alloc = alloc)
 			return
 		}
 		defer delete(pjson, balloc)
@@ -326,10 +267,10 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 
 	if emit_merge_patch {
 		mp_bytes, eq, emsg, is_oom := build_merge_patch_bytes(da^, db^, eff_budget, {indent = 0}, balloc)
-		if is_oom || sync.atomic_load(&bguard.exceeded) != 0 {
+		if is_oom || locked_allocator_exceeded(&bguard) {
 			delete(emsg, balloc)
 			delete(mp_bytes, balloc)
-			serve_write_error(w, id_raw, "BUDGET_EXCEEDED" if sync.atomic_load(&bguard.exceeded) != 0 else "INTERNAL_ERROR", "out of memory", alloc = alloc)
+			serve_write_error(w, id_raw, "BUDGET_EXCEEDED" if locked_allocator_exceeded(&bguard) else "INTERNAL_ERROR", "out of memory", alloc = alloc)
 			return
 		}
 		if emsg != "" {
@@ -347,7 +288,7 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 
 	res, derr := engine.diff_documents(da, db, dopts, balloc)
 	if derr != nil {
-		serve_write_error(w, id_raw, "BUDGET_EXCEEDED" if sync.atomic_load(&bguard.exceeded) != 0 else "RUNTIME_ERROR", "diff failed", alloc = alloc)
+		serve_write_error(w, id_raw, "BUDGET_EXCEEDED" if locked_allocator_exceeded(&bguard) else "RUNTIME_ERROR", "diff failed", alloc = alloc)
 		return
 	}
 	defer engine.destroy_diff_result(&res)
@@ -401,16 +342,11 @@ SERVE_EDIT_FIELDS := [?]Serve_Field_Bit{
 
 @(private, optimization_mode = "favor_size")
 handle_edit :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator, req_cancel: ^u32 = nil, req_timed_out: ^u32 = nil) {
-	r := tape.Reader{doc = doc}
-	ch, _, cerr := tape.children(r, tape.ROOT, alloc, .Group)
-	if cerr != nil {
-		serve_write_error(w, id_raw, "INVALID_REQUEST", "failed to inspect request", alloc = alloc)
-		return
-	}
-	defer tape.destroy_children(&ch)
+	it, iok := serve_obj_open(doc, tape.ROOT, w, id_raw, "failed to inspect request", alloc)
+	if !iok { return }
+	defer serve_obj_close(&it)
 
 	inp := serve_input_fields_init(srv.o.dups)
-	has_filter, has_key, has_patch, has_merge_patch := false, false, false, false
 	patch_node := tape.NO_NODE
 	filter_str, key_str := "", ""
 	reflow, edit_anchors := false, false
@@ -422,44 +358,31 @@ handle_edit :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 	}
 
 	for {
-		ck, cv, p := tape.next_child(r, &ch, .Group)
-		if p != .Found { break }
-		k, kok := decode_node_str(doc, ck, alloc)
-		if !kok { serve_write_error(w, id_raw, "INVALID_REQUEST", "invalid request key", alloc = alloc); return }
-		defer delete(k, alloc)
-		if cm, cok := serve_try_parse_common_field(&inp, doc, k, cv, w, id_raw, alloc); cm {
-			if !cok { return }
-			continue
-		}
-		if _, cok := serve_claim_field(SERVE_EDIT_FIELDS[:], &seen, k, w, id_raw, alloc); !cok { return }
+		k, cv, more, ok := serve_req_next_field(&it, &inp, SERVE_EDIT_FIELDS[:], &seen, w, id_raw)
+		if !ok { return }
+		if !more { break }
 		switch k {
 		case "filter":
 			s, sok := serve_field_str(doc, cv, "filter", w, id_raw, alloc)
 			if !sok { return }
-			filter_str, has_filter = s, true
+			filter_str = s
 		case "key":
-			s, sok := serve_field_str(doc, cv, "key", w, id_raw, alloc)
+			s, sok := serve_field_nonempty_str(doc, cv, "key", w, id_raw, alloc)
 			if !sok { return }
-			if len(s) == 0 {
-				delete(s, alloc)
-				serve_write_error(w, id_raw, "INVALID_REQUEST", `"key" must be a non-empty string`, alloc = alloc)
-				return
-			}
-			key_str, has_key = s, true
-		case "patch":
-			has_patch, patch_node = true, cv
-		case "merge_patch":
-			has_merge_patch, patch_node = true, cv
-		case "reflow":
-			b, bok := serve_field_bool(doc, cv, "reflow", w, id_raw, alloc)
+			key_str = s
+		case "patch", "merge_patch":
+			patch_node = cv
+		case "reflow", "edit_anchors":
+			b, bok := serve_field_bool(doc, cv, k, w, id_raw, alloc)
 			if !bok { return }
-			reflow = b
-		case "edit_anchors":
-			b, bok := serve_field_bool(doc, cv, "edit_anchors", w, id_raw, alloc)
-			if !bok { return }
-			edit_anchors = b
+			if k == "reflow" { reflow = b } else { edit_anchors = b }
 		}
 	}
+
+	has_filter      := (seen & (1 << 0)) != 0
+	has_key         := (seen & (1 << 1)) != 0
+	has_patch       := (seen & (1 << 2)) != 0
+	has_merge_patch := (seen & (1 << 3)) != 0
 
 	mode_count := (1 if has_filter else 0) + (1 if has_key else 0) + (1 if has_patch else 0) + (1 if has_merge_patch else 0)
 	if mode_count != 1 {
@@ -473,9 +396,7 @@ handle_edit :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 	from_spec, from_fr, from_ok := serve_resolve_from_spec(inp.has_from, inp.from_str, inp.has_file, inp.file_path, true, "edit", w, id_raw, alloc)
 	if !from_ok { return }
 	if inp.has_from && from_fr != .Single {
-		msg := fmt.aprintf("framed input format %q is not supported for edit", inp.from_str, allocator = alloc)
-		defer delete(msg, alloc)
-		serve_write_error(w, id_raw, "UNSUPPORTED_FORMAT", msg, alloc = alloc)
+		serve_write_errorf(w, id_raw, "UNSUPPORTED_FORMAT", alloc, "framed input format %q is not supported for edit", inp.from_str)
 		return
 	}
 	fe, _ := engine.entry_of_spec(from_spec)
@@ -511,7 +432,7 @@ handle_edit :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 
 	ov_inp, ov, ost := query.overlay_from_doc(&h, in_doc^, doc_owned = false)
 	if ost != .Ok {
-		serve_write_error(w, id_raw, "BUDGET_EXCEEDED" if sync.atomic_load(&bguard.exceeded) != 0 else "INTERNAL_ERROR", "out of memory", alloc = alloc)
+		serve_write_error(w, id_raw, "BUDGET_EXCEEDED" if locked_allocator_exceeded(&bguard) else "INTERNAL_ERROR", "out of memory", alloc = alloc)
 		return
 	}
 	defer query.release(&h, ov_inp)
@@ -528,16 +449,8 @@ handle_edit :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 	if has_filter || has_key {
 		entry: ^Serve_Cache_Entry
 		if has_key {
-			hit, ok_k := serve_cache_get_by_key(&srv.cache, key_str)
-			if !ok_k {
-				serve_write_error(w, id_raw, "CACHE_MISS", "compiled jq filter key not found in cache", alloc = alloc)
-				return
-			}
-			if hit.kind != .Jq {
-				serve_cache_entry_release(hit)
-				serve_write_error(w, id_raw, "INVALID_REQUEST", `compiled "key" is not a jq filter`, alloc = alloc)
-				return
-			}
+			hit, ok_k := serve_cache_take_key(srv, key_str, {.Jq}, "compiled jq filter key not found in cache", `compiled "key" is not a jq filter`, w, id_raw, alloc)
+			if !ok_k { return }
 			entry, cached = hit, true
 		} else {
 			ec, em := "", ""
@@ -584,7 +497,7 @@ handle_edit :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 			}
 			return true
 		}, rawptr(&eouts))
-		if eouts.oom || sync.atomic_load(&bguard.exceeded) != 0 {
+		if eouts.oom || locked_allocator_exceeded(&bguard) {
 			serve_write_error(w, id_raw, "BUDGET_EXCEEDED", "memory budget exceeded", alloc = alloc)
 			return
 		}
@@ -606,9 +519,7 @@ handle_edit :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 			return
 		}
 		if len(eouts.vals) != 1 {
-			msg := fmt.aprintf("edit filter must emit exactly 1 output, got %d", len(eouts.vals), allocator = alloc)
-			defer delete(msg, alloc)
-			serve_write_error(w, id_raw, "RUNTIME_ERROR", msg, alloc = alloc)
+			serve_write_errorf(w, id_raw, "RUNTIME_ERROR", alloc, "edit filter must emit exactly 1 output, got %d", len(eouts.vals))
 			return
 		}
 		out_val = eouts.vals[0]
@@ -645,7 +556,7 @@ handle_edit :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 		pvst: query.Status
 		pval, pvst = query.document_value(&h, pdoc, owned = false)
 		if pvst != .Ok {
-			serve_write_error(w, id_raw, "BUDGET_EXCEEDED" if sync.atomic_load(&bguard.exceeded) != 0 else "INTERNAL_ERROR", "out of memory", alloc = alloc)
+			serve_write_error(w, id_raw, "BUDGET_EXCEEDED" if locked_allocator_exceeded(&bguard) else "INTERNAL_ERROR", "out of memory", alloc = alloc)
 			return
 		}
 
@@ -668,7 +579,7 @@ handle_edit :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 	cres, rerr := engine.reconcile_edit(&h, ov, out_val, from_spec, eopts, balloc)
 	defer engine.destroy_commit_result(&cres)
 	if rerr != nil {
-		if sync.atomic_load(&bguard.exceeded) != 0 {
+		if locked_allocator_exceeded(&bguard) {
 			serve_write_error(w, id_raw, "BUDGET_EXCEEDED", "memory budget exceeded", alloc = alloc)
 			return
 		}
@@ -687,6 +598,6 @@ handle_edit :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 	sb := serve_ok_begin(id_raw, 64 + len(cres.bytes), alloc)
 	strings.write_string(&sb, `"output":`)
 	write_json_escaped_string(&sb, string(cres.bytes))
-	fmt.sbprintf(&sb, `,"changed":%s,"cached":%s`, "true" if changed else "false", "true" if cached else "false")
-	serve_ok_finish(w, &sb)
+	strings.write_string(&sb, `,"changed":true` if changed else `,"changed":false`)
+	serve_ok_finish_cached(w, &sb, cached)
 }

@@ -37,15 +37,6 @@ check_bytes_schema :: proc(
 ) -> int {
 	cap_ci_errs := o.max_errors if (ci_rep != nil && o.baseline_file == "" && o.update_baseline_file == "") else 0
 	no_snip := len(o.redact_paths) > 0
-	fail_walk :: proc(err: tape.Error, display: string, src: []u8, sp: engine.Spec, rec_no: i64, qw: ^Quarantine_Writer, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator, place_src: []u8, place_off: u64, ignoring: bool, ci_rep: ^CI_Report, lidx: ^tape.Line_Index, bl_filter: ^Baseline_Filter, cap_ci_errs: int, errs_shown: ^int, no_snippet: bool, line_offset: i64, col_offset: i64) -> int {
-		if osink != nil { _ = out_stream_flush(osink) }
-		if bl_filter != nil {
-			return bl_filter_tape_error(bl_filter, stderr_w, display, err, src, sp, ignoring, place_src, place_off, alloc, no_snippet = no_snippet, line_offset = line_offset, col_offset = col_offset)
-		}
-		_ = report_tape_error(ci_rep, stderr_w, display, err, src, sp, ignoring, place_src, place_off, lidx, cap_ci_errs, errs_shown, no_snippet = no_snippet, line_offset = line_offset, col_offset = col_offset)
-		if qw != nil && qw.active { _ = quarantine_write_bad(qw, rec_no, display, err, src, sp, alloc, place_src, place_off, line_offset = line_offset, col_offset = col_offset, lidx = lidx) }
-		return EXIT_RUNTIME
-	}
 
 	sink: engine.Check_Sink
 	engine.check_sink_init(&sink, alloc)
@@ -65,73 +56,73 @@ check_bytes_schema :: proc(
 	has_kept_doc := false
 	defer if has_kept_doc { tape.destroy_document(&kept_doc) }
 	active_doc: ^tape.Document = pre_doc
+	check_dups := tape.Duplicates.All if (is_xml && o.xml_arrays != .Auto && (o.dups == .Default || o.dups == .Group)) else o.dups
+	copts := engine.Check_Options{dups = check_dups, best_match = true, skip_formats = o.no_formats, budget = o.budget, seed = tape.random_seed()}
+	walk_err: tape.Error
 	if pre_doc != nil {
-		check_dups := tape.Duplicates.All if (is_xml && o.xml_arrays != .Auto && (o.dups == .Default || o.dups == .Group)) else o.dups
-		res = engine.check_document_node(pre_doc, pre_node, &sc.plan, {dups = check_dups, best_match = true, skip_formats = o.no_formats, budget = o.budget, seed = tape.random_seed()}, &sink, alloc)
-		if pre_node == tape.ROOT && fk_self && res.err.walk_err == nil && res.err.kind != .No_Memory && res.err.kind != .Exceeded {
-			n_fk, fk_oom := stury.check_ddl_foreign_keys(pre_doc, sc.description, &sink, alloc)
-			if n_fk > 0 { res.valid = false }
-			if fk_oom {
-				res.valid = false
-				if res.err.kind == .None { res.err = {kind = .No_Memory} }
-			}
-		}
+		res = engine.check_document_node(pre_doc, pre_node, &sc.plan, copts, &sink, alloc)
 	} else if use_doc {
 		doc, berr := engine.build(src, sp, read_opts_of(o, sp, nil, xml_transcoded = xml_transcoded), alloc)
-		if berr != nil { return fail_walk(berr, display, src, sp, rec_no, qw, osink, stderr_w, alloc, place_src, place_off, o.skip_bad, ci_rep, lidx, bl_filter, cap_ci_errs, errs_shown, no_snip, line_offset, col_offset) }
-		kept_doc = doc
-		has_kept_doc = true
-		active_doc = &kept_doc
-		if e.family == .Sheet {
-			maybe_warn_missing_cached_formulas(stderr_w, display, kept_doc.flags)
-		}
-		if is_xml && o.xml_arrays == .Schema {
-			if nerr := engine.apply_xml_arrays(&kept_doc, .Schema, sc.description, alloc); nerr != nil {
-				return fail_walk(nerr, display, src, sp, rec_no, qw, osink, stderr_w, alloc, place_src, place_off, o.skip_bad, ci_rep, lidx, bl_filter, cap_ci_errs, errs_shown, no_snip, line_offset, col_offset)
+		if berr != nil {
+			walk_err = berr
+		} else {
+			kept_doc, has_kept_doc, active_doc = doc, true, &kept_doc
+			if e.family == .Sheet {
+				maybe_warn_missing_cached_formulas(stderr_w, display, kept_doc.flags)
 			}
-		}
-		check_dups := tape.Duplicates.All if (is_xml && o.xml_arrays != .Auto && (o.dups == .Default || o.dups == .Group)) else o.dups
-		res = engine.check_document(&kept_doc, &sc.plan, {dups = check_dups, best_match = true, skip_formats = o.no_formats, budget = o.budget, seed = tape.random_seed()}, &sink, alloc)
-		if fk_self && res.err.walk_err == nil && res.err.kind != .No_Memory && res.err.kind != .Exceeded {
-			n_fk, fk_oom := stury.check_ddl_foreign_keys(&kept_doc, sc.description, &sink, alloc)
-			if n_fk > 0 { res.valid = false }
-			if fk_oom {
-				res.valid = false
-				if res.err.kind == .None { res.err = {kind = .No_Memory} }
+			if is_xml && o.xml_arrays == .Schema {
+				walk_err = engine.apply_xml_arrays(&kept_doc, .Schema, sc.description, alloc)
+			}
+			if walk_err == nil {
+				res = engine.check_document(&kept_doc, &sc.plan, copts, &sink, alloc)
 			}
 		}
 	} else {
 		dopts := o.dsv_in if (opt_fam == .Dsv && (o.dsv_in_set || o.infer)) else {}
 		yopts := tape.Yaml_Options{dialect = o.yaml_schema} if (opt_fam == .Yaml && o.yaml_schema_set) else {}
 		xopts := tape.Xml_Options{infer = o.infer, transcoded = xml_transcoded} if (opt_fam == .Xml && (o.infer || xml_transcoded)) else {}
-		sopts := tape.Sheet_Options{sheet = o.sheet_in.sheet, no_header = o.dsv_in.no_header, all_sheets = o.sheet_in.all_sheets, header_row = o.sheet_in.header_row, flags = o.sheet_in.flags, selector = o.sheet_in.selector} if opt_fam == .Sheet else {}
-		res = engine.check_schema(src, sp, &sc.plan, {dups = o.dups, best_match = true, skip_formats = o.no_formats, budget = o.budget, seed = tape.random_seed()}, &sink, alloc, dopts, yopts, xopts, sopts)
+		res = engine.check_schema(src, sp, &sc.plan, copts, &sink, alloc, dopts, yopts, xopts)
 	}
 	defer engine.check_result_destroy(&res)
 
-	if res.err.walk_err != nil {
-		return fail_walk(res.err.walk_err, display, src, sp, rec_no, qw, osink, stderr_w, alloc, place_src, place_off, o.skip_bad, ci_rep, lidx, bl_filter, cap_ci_errs, errs_shown, no_snip, line_offset, col_offset)
+	if walk_err == nil && active_doc != nil && pre_node == tape.ROOT && fk_self && res.err.walk_err == nil && res.err.kind != .No_Memory && res.err.kind != .Exceeded {
+		n_fk, fk_oom := stury.check_ddl_foreign_keys(active_doc, sc.description, &sink, alloc)
+		if n_fk > 0 { res.valid = false }
+		if fk_oom {
+			res.valid = false
+			if res.err.kind == .None { res.err = {kind = .No_Memory} }
+		}
 	}
-	if res.err.kind != .None {
-		err_val: tape.Error
-		#partial switch res.err.kind {
-		case .No_Memory:
-			err_val = runtime.Allocator_Error.Out_Of_Memory
-		case .Exceeded:
-			ek := tape.Budget_Kind.Memory
-			switch res.err.expected {
-			case "steps":     ek = .Steps
-			case "depth":     ek = .Depth
-			case "nodes":     ek = .Nodes
-			case "expansion": ek = .Expansion
+
+	if walk_err == nil {
+		if res.err.walk_err != nil {
+			walk_err = res.err.walk_err
+		} else if res.err.kind != .None {
+			#partial switch res.err.kind {
+			case .No_Memory:
+				walk_err = runtime.Allocator_Error.Out_Of_Memory
+			case .Exceeded:
+				ek := tape.Budget_Kind.Memory
+				switch res.err.expected {
+				case "steps":     ek = .Steps
+				case "depth":     ek = .Depth
+				case "nodes":     ek = .Nodes
+				case "expansion": ek = .Expansion
+				}
+				walk_err = tape.Exceeded{at = res.err.at, kind = ek}
+			case .Bad_Option:
+				walk_err = tape.Bad_Option{res.err.keyword}
 			}
-			err_val = tape.Exceeded{at = res.err.at, kind = ek}
-		case .Bad_Option:
-			err_val = tape.Bad_Option{res.err.keyword}
 		}
-		if err_val != nil {
-			return fail_walk(err_val, display, src, sp, rec_no, qw, osink, stderr_w, alloc, place_src, place_off, o.skip_bad, ci_rep, lidx, bl_filter, cap_ci_errs, errs_shown, no_snip, line_offset, col_offset)
+	}
+	if walk_err != nil {
+		if osink != nil { _ = out_stream_flush(osink) }
+		if bl_filter != nil {
+			return bl_filter_tape_error(bl_filter, stderr_w, display, walk_err, src, sp, o.skip_bad, place_src, place_off, alloc, no_snippet = no_snip, line_offset = line_offset, col_offset = col_offset)
 		}
+		_ = report_tape_error(ci_rep, stderr_w, display, walk_err, src, sp, o.skip_bad, place_src, place_off, lidx, cap_ci_errs, errs_shown, no_snippet = no_snip, line_offset = line_offset, col_offset = col_offset)
+		if qw != nil && qw.active { _ = quarantine_write_bad(qw, rec_no, display, walk_err, src, sp, alloc, place_src, place_off, line_offset = line_offset, col_offset = col_offset, lidx = lidx) }
+		return EXIT_RUNTIME
 	}
 	if res.valid {
 		if o.report == .Basic && ci_rep == nil && !write_basic_report_line(osink, sc, nil, {file = display if include_file else ""}, alloc) { return EXIT_USAGE }
@@ -167,33 +158,25 @@ check_bytes_schema :: proc(
 	// `--baseline --report basic`: filter `Check_Error` entries by line-independent fingerprint
 	// before applying `--max-errors` and delegating to `schema.write_basic_report`.
 	if bl_filter != nil {
-		me, owned_ptrs, me_ok := make_problem_entries(sink.entries[:], alloc)
-		if !me_ok {
+		bl_oom :: proc(stderr_w: io.Writer) -> int {
 			fmt.wprintln(stderr_w, "stury: error: out of memory")
 			return EXIT_RUNTIME
 		}
+		me, owned_ptrs, me_ok := make_problem_entries(sink.entries[:], alloc)
+		if !me_ok { return bl_oom(stderr_w) }
 		defer free_problem_entries(me, owned_ptrs, alloc)
 
 		norm_file, norm_err := ci_normalize_path(display, alloc, bl_filter.base_dir)
-		if norm_err != nil {
-			fmt.wprintln(stderr_w, "stury: error: out of memory")
-			return EXIT_RUNTIME
-		}
+		if norm_err != nil { return bl_oom(stderr_w) }
 		defer delete(norm_file, alloc)
 		kept, kerr := make([dynamic]engine.Check_Error, 0, len(sink.entries), alloc)
-		if kerr != nil {
-			fmt.wprintln(stderr_w, "stury: error: out of memory")
-			return EXIT_RUNTIME
-		}
+		if kerr != nil { return bl_oom(stderr_w) }
 		defer delete(kept)
 		for me_item, idx in me {
 			ce := sink.entries[idx]
 			code, _ := ci_schema_rule(me_item.kind, ce.keyword)
 			dk, dk_err := ci_schema_detail_key(me_item.kind, ce.keyword, ce.expected, alloc)
-			if dk_err != nil {
-				fmt.wprintln(stderr_w, "stury: error: out of memory")
-				return EXIT_RUNTIME
-			}
+			if dk_err != nil { return bl_oom(stderr_w) }
 			fp_buf: [64]u8
 			inst_loc := ce.instance_location if ce.instance_location != "" else "/"
 			fp := ci_compute_fingerprint({
@@ -205,10 +188,7 @@ check_bytes_schema :: proc(
 			}, &fp_buf)
 			delete(dk, alloc)
 			if !baseline_filter_take(bl_filter, fp) {
-				if _, aerr := append(&kept, ce); aerr != nil {
-					fmt.wprintln(stderr_w, "stury: error: out of memory")
-					return EXIT_RUNTIME
-				}
+				if _, aerr := append(&kept, ce); aerr != nil { return bl_oom(stderr_w) }
 			}
 		}
 		if len(kept) == 0 {
@@ -238,7 +218,7 @@ check_bytes_schema :: proc(
 		}
 		return EXIT_FALSY
 	}
-	switch o.report {
+	#partial switch o.report {
 	// .Ndjson reaches here only from diff drift; diagnostics print as lines to stderr.
 	case .Lines, .Ndjson:
 		if len(entries) > 0 {
@@ -288,17 +268,13 @@ check_bytes_schema :: proc(
 					continue
 				}
 				off := min(place_off + ce.at, u64(len(psrc)))
-				pl := tape.offset_place(psrc, use_lidx, off, 0, 1, alloc)
-				disp_line := pl.line + u64(line_offset)
-				disp_col := pl.col + (u64(col_offset) if pl.line == 1 else 0)
-				if !redacted && !snippet_overlaps_redacted(&rs, psrc, place_off, off) && len(psrc) > 0 {
-					if snip, has_snip := tape.error_snippet(snip_buf[:], psrc, off); has_snip {
-						fmt.wprintf(stderr_w, "%s:%d:%d: %s at %s\n%s", display, disp_line, disp_col, msg, loc, snip)
-						delete(msg, alloc)
-						continue
-					}
+				want_snip := !redacted && !snippet_overlaps_redacted(&rs, psrc, place_off, off)
+				disp_line, disp_col, snip := locate_error_snippet(psrc, use_lidx, off, line_offset, col_offset, want_snip, snip_buf[:], alloc)
+				if snip != "" {
+					fmt.wprintf(stderr_w, "%s:%d:%d: %s at %s\n%s", display, disp_line, disp_col, msg, loc, snip)
+				} else {
+					fmt.wprintf(stderr_w, "%s:%d:%d: %s at %s\n", display, disp_line, disp_col, msg, loc)
 				}
-				fmt.wprintf(stderr_w, "%s:%d:%d: %s at %s\n", display, disp_line, disp_col, msg, loc)
 				delete(msg, alloc)
 			}
 		}
@@ -321,7 +297,6 @@ check_bytes_schema :: proc(
 			fmt.wprintln(stderr_w, "stury: error: out of memory")
 			return EXIT_RUNTIME
 		}
-	case .Json, .Sarif, .Github, .Gitlab, .Junit:
 	}
 	return EXIT_FALSY
 }

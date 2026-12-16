@@ -5,58 +5,13 @@ import "core:fmt"
 import "core:io"
 import "core:os"
 import "core:path/filepath"
+import "core:reflect"
 import "core:strings"
 import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:lib/schema/model"
 
 // Project configuration loading, validation, and diagnostics.
-
-@(private = "file", rodata)
-ROOT_KEYS := [?]string{"version", "defaults", "files", "check", "fmt", "rules", "filters"}
-
-@(private = "file", rodata)
-DEFAULTS_KEYS := [?]string{
-	"dups", "yaml_schema", "xml_arrays", "unread_entities", "non_finite",
-	"infer", "delimiter", "comment", "no_header", "ragged", "lazy_quotes",
-	"encoding", "encoding_lossy",
-	"color", "lib_dirs", "threads", "max_depth", "max_memory", "max_steps",
-	"max_nodes", "expansion_limit",
-}
-
-@(private = "file", rodata)
-FILES_KEYS := [?]string{"include", "exclude", "respect_gitignore"}
-
-@(private = "file", rodata)
-CHECK_KEYS := [?]string{
-	"report", "baseline", "max_errors", "schema_ref", "schema_draft",
-	"format_assert", "redact", "skip_bad",
-}
-
-@(private = "file", rodata)
-FMT_KEYS := [?]string{
-	"indent", "tab", "compact", "sort_keys", "ascii",
-	"out_delimiter", "out_comment", "out_no_header", "crlf", "grow_header", "report",
-}
-
-@(private = "file", rodata)
-RULE_KEYS := [?]string{
-	"files", "exclude", "format", "schema", "schema_ref", "schema_draft", "format_assert",
-	"dups", "yaml_schema", "xml_arrays", "unread_entities", "non_finite",
-	"infer", "delimiter", "comment", "no_header", "ragged", "lazy_quotes",
-	"encoding", "encoding_lossy",
-	"redact", "skip_bad",
-	"indent", "tab", "compact", "sort_keys", "ascii",
-	"out_delimiter", "out_comment", "out_no_header", "crlf", "grow_header",
-	"sheet", "all_sheets", "header_row", "table", "range", "defined_name",
-	"skip_hidden_sheets", "skip_hidden_rows", "skip_hidden_cols", "fill_merged",
-}
-
-@(private = "file", rodata)
-FILTER_KEYS := [?]string{
-	"files", "exclude", "schema", "schema_ref", "schema_draft", "format_assert",
-	"lang", "from", "infer", "no_header", "slurp", "raw_input", "null_input",
-}
 
 @(private)
 Config_Load_Ctx :: struct {
@@ -68,12 +23,6 @@ Config_Load_Ctx :: struct {
 	aa:       runtime.Allocator,
 	alloc:    runtime.Allocator,
 	skip_fs:  bool,
-}
-
-@(private = "file", optimization_mode = "favor_size")
-cfg_did_you_mean_format :: proc(raw: string, alloc: runtime.Allocator) -> string {
-	_ = alloc
-	return suggest_format(raw, false)
 }
 
 @(private, optimization_mode = "favor_size")
@@ -89,15 +38,12 @@ resolve_config_rel_path :: proc(root_dir, raw: string, alloc: runtime.Allocator,
 	}
 	defer if joined != "" { delete(joined, alloc) }
 	if skip_fs {
-		cleaned, cerr := filepath.clean(target, alloc)
-		if cerr != nil { return ci_clean_slashes(target, alloc) }
-		defer delete(cleaned, alloc)
-		return ci_clean_slashes(cleaned, alloc)
+		return ci_clean_path(target, alloc)
 	}
 	return ci_resolve_abs_clean(target, alloc)
 }
 
-@(private, optimization_mode = "favor_size")
+@(private = "file", optimization_mode = "favor_size")
 is_remote_schema_uri :: proc(s: string) -> bool {
 	if strings.contains(s, "://") { return true }
 	return len(s) >= len("schemastore:") && strings.equal_fold(s[:len("schemastore:")], "schemastore:")
@@ -108,10 +54,8 @@ validate_glob_pattern :: proc(pat: string) -> string {
 	if pat == "" {
 		return "glob pattern must not be empty"
 	}
-	for i := 0; i < len(pat); i += 1 {
-		if pat[i] == 0 {
-			return "glob pattern must not contain NUL bytes"
-		}
+	if strings.index_byte(pat, 0) >= 0 {
+		return "glob pattern must not contain NUL bytes"
 	}
 	p := pat[1:] if strings.has_prefix(pat, "!") else pat
 	for i := 0; i < len(p); {
@@ -120,22 +64,11 @@ validate_glob_pattern :: proc(pat: string) -> string {
 			continue
 		}
 		if p[i] == '[' {
-			j := i + 1
-			if j < len(p) && (p[j] == '!' || p[j] == '^') { j += 1 }
-			first, closed := true, false
-			for j < len(p) {
-				if p[j] == ']' && !first {
-					closed = true
-					j += 1
-					break
-				}
-				j += 2 if (p[j] == '\\' && j + 1 < len(p)) else 1
-				first = false
-			}
-			if !closed {
+			n := class_end(p[i:])
+			if n == 0 {
 				return "unclosed character class '[' in glob pattern"
 			}
-			i = j
+			i += n
 			continue
 		}
 		i += 1
@@ -163,43 +96,27 @@ check_rfc6901_ptr :: proc "contextless" (ptr: string) -> Rfc6901_Ptr_Status {
 }
 
 @(private = "file", optimization_mode = "favor_size")
-validate_rfc6901_ptr :: proc(ptr: string) -> string {
-	switch check_rfc6901_ptr(ptr) {
-	case .Ok:            return ""
-	case .Missing_Slash: return "redact pointer must be an RFC 6901 JSON Pointer starting with '/'"
-	case .Bad_Escape:    return "malformed RFC 6901 '~' escape in redact pointer"
-	}
-	return ""
-}
-
-@(private = "file", optimization_mode = "favor_size")
-doc_node_at_ptr :: proc(doc: ^tape.Document, ptr: string) -> (idx: tape.Node_Index, exact: bool) {
+doc_node_at_ptr :: proc(doc: ^tape.Document, ptr: string, alloc: runtime.Allocator) -> (idx: tape.Node_Index, exact: bool) {
 	if doc == nil || len(doc.nodes) == 0 { return 0, false }
 	if ptr == "" || ptr == "/" { return tape.ROOT, true }
+	parsed, perr := tape.pointer_split(ptr, alloc)
+	if perr != .None { return tape.ROOT, false }
+	defer tape.pointer_destroy(parsed, alloc)
 	r := tape.Reader{doc = doc}
 	cur := tape.Node_Index(tape.ROOT)
-	rem := ptr[1:] if ptr[0] == '/' else ptr
-	for len(rem) > 0 {
-		slash := strings.index_byte(rem, '/')
-		seg := rem[:slash] if slash >= 0 else rem
-		rem = rem[slash + 1:] if slash >= 0 else ""
-		kind := doc.nodes[cur].kind
-		if kind == .Object {
+	for seg in parsed.tokens {
+		switch doc.nodes[cur].kind {
+		case .Object:
 			next, p := tape.member(r, cur, seg)
 			if p != .Found { return cur, false }
 			cur = next
-		} else if kind == .Array {
-			idx_n := 0
-			ok := len(seg) > 0
-			for b in transmute([]u8)seg {
-				if b < '0' || b > '9' { ok = false; break }
-				idx_n = idx_n * 10 + int(b - '0')
-			}
+		case .Array:
+			idx_n, _, ok := tape.array_index(seg)
 			if !ok { return cur, false }
 			next, p := tape.element(r, cur, idx_n)
 			if p != .Found { return cur, false }
 			cur = next
-		} else {
+		case .Null, .False, .True, .Number, .String, .Plain, .Bytes, .End:
 			return cur, false
 		}
 	}
@@ -210,16 +127,22 @@ doc_node_at_ptr :: proc(doc: ^tape.Document, ptr: string) -> (idx: tape.Node_Ind
 print_config_error_at :: proc(lc: ^Config_Load_Ctx, ptr, msg: string) {
 	off := u64(0)
 	if lc.doc != nil && len(lc.doc.nodes) > 0 {
-		idx, _ := doc_node_at_ptr(lc.doc, ptr)
+		idx, _ := doc_node_at_ptr(lc.doc, ptr, lc.alloc)
 		off = lc.doc.nodes[idx].lo
 	}
 	print_located_error(lc.stderr_w, "stury: config error", lc.path, lc.raw, off, msg)
 }
 
 @(private, optimization_mode = "favor_size")
-print_config_error_field :: proc(lc: ^Config_Load_Ctx, base_ptr, field, msg: string) {
+print_config_error_field :: proc(lc: ^Config_Load_Ctx, base_ptr, field, format: string, args: ..any) {
 	ptr := fmt.aprintf("%s/%s", base_ptr, field, allocator = lc.alloc)
 	defer delete(ptr, lc.alloc)
+	if len(args) == 0 {
+		print_config_error_at(lc, ptr, format)
+		return
+	}
+	msg := fmt.aprintf(format, ..args, allocator = lc.alloc)
+	defer delete(msg, lc.alloc)
 	print_config_error_at(lc, ptr, msg)
 }
 
@@ -229,36 +152,43 @@ print_config_error_field :: proc(lc: ^Config_Load_Ctx, base_ptr, field, msg: str
 validate_char_field :: proc(lc: ^Config_Load_Ctx, base_ptr, field, val: string) -> (u8, bool) {
 	b, ok := parse_char_arg(val)
 	if !ok {
-		msg := fmt.aprintf("%s must be a single ASCII byte (or \\t, \\r, \\n)", field, allocator = lc.alloc)
-		print_config_error_field(lc, base_ptr, field, msg)
-		delete(msg, lc.alloc)
+		print_config_error_field(lc, base_ptr, field, "%s must be a single ASCII byte (or \\t, \\r, \\n)", field)
 		return 0, false
 	}
 	return b, true
 }
 
 @(private, optimization_mode = "favor_size")
-validate_schema_path_field :: proc(lc: ^Config_Load_Ctx, base_ptr, raw_schema: string) -> (string, bool) {
-	if is_remote_schema_uri(raw_schema) {
-		print_config_error_field(lc, base_ptr, "schema", "remote/catalog schemas are not enabled; point schema to a local file path")
+validate_local_file_path :: proc(lc: ^Config_Load_Ctx, base_ptr, field, raw: string, must_exist: bool) -> (string, bool) {
+	if raw == "" || strings.index_byte(raw, 0) >= 0 {
+		if raw == "" {
+			print_config_error_field(lc, base_ptr, field, "%s path must be a non-empty local file path", field)
+		} else {
+			print_config_error_field(lc, base_ptr, field, "%s path must not contain NUL bytes", field)
+		}
 		return "", false
 	}
-	if strings.index_byte(raw_schema, 0) >= 0 {
-		print_config_error_field(lc, base_ptr, "schema", "schema path must not contain NUL bytes")
+	if is_remote_schema_uri(raw) {
+		if must_exist {
+			print_config_error_field(lc, base_ptr, field, "remote/catalog schemas are not enabled; point schema to a local file path")
+		} else {
+			print_config_error_field(lc, base_ptr, field, "%s must be a local file path, not a URI", field)
+		}
 		return "", false
 	}
-	res_sc, scerr := resolve_config_rel_path(lc.root_dir, raw_schema, lc.aa, lc.skip_fs)
-	if scerr != nil {
-		if lc.stderr_w.procedure != nil { fmt.wprintln(lc.stderr_w, "stury: error: out of memory") }
-		return "", false
+	res, rerr := resolve_config_rel_path(lc.root_dir, raw, lc.aa, lc.skip_fs)
+	if rerr != nil { return "", cfg_oom(lc.stderr_w) }
+	if !lc.skip_fs {
+		if must_exist && (!os.exists(res) || os.is_dir(res)) {
+			print_config_error_field(lc, base_ptr, field, "%s file %q not found (resolved to %s)", field, raw, res)
+			return "", false
+		}
+		if !must_exist && os.is_dir(res) {
+			print_config_error_field(lc, base_ptr, field, "%s %q resolves to a directory (%s)", field, raw, res)
+			return "", false
+		}
 	}
-	if !lc.skip_fs && (!os.exists(res_sc) || os.is_dir(res_sc)) {
-		msg := fmt.aprintf("schema file %q not found (resolved to %s)", raw_schema, res_sc, allocator = lc.alloc)
-		print_config_error_field(lc, base_ptr, "schema", msg)
-		delete(msg, lc.alloc)
-		return "", false
-	}
-	return res_sc, true
+	return res, true
 }
 
 @(private, optimization_mode = "favor_size")
@@ -268,14 +198,9 @@ validate_schema_ref_field :: proc(lc: ^Config_Load_Ctx, base_ptr, raw_ref: strin
 		return "", false
 	}
 	res_ref, rferr := resolve_config_rel_path(lc.root_dir, raw_ref, lc.aa, lc.skip_fs)
-	if rferr != nil {
-		if lc.stderr_w.procedure != nil { fmt.wprintln(lc.stderr_w, "stury: error: out of memory") }
-		return "", false
-	}
+	if rferr != nil { return "", cfg_oom(lc.stderr_w) }
 	if !lc.skip_fs && !os.is_dir(res_ref) {
-		msg := fmt.aprintf("schema_ref %q is not a directory (resolved to %s)", raw_ref, res_ref, allocator = lc.alloc)
-		print_config_error_field(lc, base_ptr, "schema_ref", msg)
-		delete(msg, lc.alloc)
+		print_config_error_field(lc, base_ptr, "schema_ref", "schema_ref %q is not a directory (resolved to %s)", raw_ref, res_ref)
 		return "", false
 	}
 	return res_ref, true
@@ -284,17 +209,16 @@ validate_schema_ref_field :: proc(lc: ^Config_Load_Ctx, base_ptr, raw_ref: strin
 @(private, optimization_mode = "favor_size")
 validate_format_field :: proc(lc: ^Config_Load_Ctx, base_ptr, field, raw_fmt: string) -> (engine.Spec, engine.Framing, bool) {
 	if raw_fmt == "" {
-		msg := fmt.aprintf("%s must not be empty", field, allocator = lc.alloc)
-		print_config_error_field(lc, base_ptr, field, msg)
-		delete(msg, lc.alloc)
+		print_config_error_field(lc, base_ptr, field, "%s must not be empty", field)
 		return nil, .Single, false
 	}
 	sp, fr, ok := parse_format(raw_fmt)
 	if !ok {
-		sug := cfg_did_you_mean_format(raw_fmt, lc.alloc)
-		msg := fmt.aprintf("unknown format %q; did you mean %q?", raw_fmt, sug, allocator = lc.alloc) if sug != "" else fmt.aprintf("unknown format %q", raw_fmt, allocator = lc.alloc)
-		print_config_error_field(lc, base_ptr, field, msg)
-		delete(msg, lc.alloc)
+		if sug := suggest_format(raw_fmt, false); sug != "" {
+			print_config_error_field(lc, base_ptr, field, "unknown format %q; did you mean %q?", raw_fmt, sug)
+		} else {
+			print_config_error_field(lc, base_ptr, field, "unknown format %q", raw_fmt)
+		}
 		return nil, .Single, false
 	}
 	return sp, fr, true
@@ -303,12 +227,16 @@ validate_format_field :: proc(lc: ^Config_Load_Ctx, base_ptr, field, raw_fmt: st
 @(private, optimization_mode = "favor_size")
 validate_redact_list :: proc(lc: ^Config_Load_Ctx, base_ptr: string, ptrs: []string) -> bool {
 	for rp, ri in ptrs {
-		if verr := validate_rfc6901_ptr(rp); verr != "" {
-			ptr := fmt.aprintf("%s/redact/%d", base_ptr, ri, allocator = lc.alloc)
-			print_config_error_at(lc, ptr, verr)
-			delete(ptr, lc.alloc)
-			return false
+		verr: string
+		switch check_rfc6901_ptr(rp) {
+		case .Ok:            continue
+		case .Missing_Slash: verr = "redact pointer must be an RFC 6901 JSON Pointer starting with '/'"
+		case .Bad_Escape:    verr = "malformed RFC 6901 '~' escape in redact pointer"
 		}
+		ptr := fmt.aprintf("%s/redact/%d", base_ptr, ri, allocator = lc.alloc)
+		print_config_error_at(lc, ptr, verr)
+		delete(ptr, lc.alloc)
+		return false
 	}
 	return true
 }
@@ -316,60 +244,55 @@ validate_redact_list :: proc(lc: ^Config_Load_Ctx, base_ptr: string, ptrs: []str
 @(private, optimization_mode = "favor_size")
 validate_layout_combo :: proc(lc: ^Config_Load_Ctx, base_ptr, scope_label: string, has_indent, has_tab, tab, has_compact, compact: bool) -> bool {
 	if has_tab && tab && has_indent {
-		msg := fmt.aprintf("tab and indent cannot both be set in %s", scope_label, allocator = lc.alloc)
-		print_config_error_field(lc, base_ptr, "tab", msg)
-		delete(msg, lc.alloc)
+		print_config_error_field(lc, base_ptr, "tab", "tab and indent cannot both be set in %s", scope_label)
 		return false
 	}
 	if has_compact && compact && (has_indent || (has_tab && tab)) {
-		msg := fmt.aprintf("compact cannot be combined with indent or tab in %s", scope_label, allocator = lc.alloc)
-		print_config_error_field(lc, base_ptr, "compact", msg)
-		delete(msg, lc.alloc)
+		print_config_error_field(lc, base_ptr, "compact", "compact cannot be combined with indent or tab in %s", scope_label)
 		return false
 	}
 	return true
 }
 
 @(private, optimization_mode = "favor_size")
-compile_glob_list :: proc(lc: ^Config_Load_Ctx, patterns: []string, ptr_prefix: string) -> (globs: []Glob, raw_copy: []string, ok: bool) {
-	if len(patterns) == 0 { return nil, nil, true }
+compile_glob_list :: proc(lc: ^Config_Load_Ctx, patterns: []string, base_ptr, field: string) -> (globs: []Glob, ok: bool) {
+	if len(patterns) == 0 { return nil, true }
 	gl, gerr := make([]Glob, len(patterns), lc.aa)
-	rc, rerr := make([]string, len(patterns), lc.aa)
-	if gerr != nil || rerr != nil {
-		if lc.stderr_w.procedure != nil { fmt.wprintln(lc.stderr_w, "stury: error: out of memory") }
-		return nil, nil, false
-	}
+	if gerr != nil { return nil, cfg_oom(lc.stderr_w) }
 	for p, i in patterns {
 		if verr := validate_glob_pattern(p); verr != "" {
-			ptr := fmt.aprintf("%s/%d", ptr_prefix, i, allocator = lc.alloc)
+			ptr := fmt.aprintf("%s/%s/%d", base_ptr, field, i, allocator = lc.alloc)
 			print_config_error_at(lc, ptr, verr)
 			delete(ptr, lc.alloc)
-			return nil, nil, false
+			return nil, false
 		}
-		cloned, cerr := strings.clone(p, lc.aa)
-		if cerr != nil {
-			if lc.stderr_w.procedure != nil { fmt.wprintln(lc.stderr_w, "stury: error: out of memory") }
-			return nil, nil, false
-		}
-		rc[i] = cloned
-		gl[i] = glob_of(cloned)
+		gl[i] = glob_of(p)
 	}
-	return gl, rc, true
+	return gl, true
 }
 
 // ---- Model diagnostics
 
 @(private = "file", optimization_mode = "favor_size")
+struct_config_keys :: proc($T: typeid) -> []string {
+	names := reflect.struct_field_names(T)
+	if len(names) > 0 && names[len(names) - 1] == "set" {
+		return names[:len(names) - 1]
+	}
+	return names
+}
+
+@(private = "file", optimization_mode = "favor_size")
 valid_keys_for_parent :: proc(parent_ptr: string) -> []string {
 	switch parent_ptr {
-	case "", "/":    return ROOT_KEYS[:]
-	case "/defaults": return DEFAULTS_KEYS[:]
-	case "/files":    return FILES_KEYS[:]
-	case "/check":    return CHECK_KEYS[:]
-	case "/fmt":      return FMT_KEYS[:]
+	case "", "/":    return struct_config_keys(Config_File)
+	case "/defaults": return struct_config_keys(Config_Defaults)
+	case "/files":    return struct_config_keys(Config_Files)
+	case "/check":    return struct_config_keys(Config_Check)
+	case "/fmt":      return struct_config_keys(Config_Fmt)
 	}
-	if strings.has_prefix(parent_ptr, "/rules/") { return RULE_KEYS[:] }
-	if strings.has_prefix(parent_ptr, "/filters/") { return FILTER_KEYS[:] }
+	if strings.has_prefix(parent_ptr, "/rules/") { return struct_config_keys(Config_Rule) }
+	if strings.has_prefix(parent_ptr, "/filters/") { return struct_config_keys(Config_Filter) }
 	return nil
 }
 
@@ -426,18 +349,18 @@ report_model_errors :: proc(
 			} else {
 				msg = fmt.aprintf("unknown key %q at %s", key, ptr, allocator = alloc)
 			}
-				if key == "merge_keys" {
-					hint := "; use format = \"yaml:merge\" in this rule instead"
-					if strings.has_prefix(ptr, "/defaults/") { hint = "; in defaults use a [[rules]] format = \"yaml:merge\" entry instead" }
-					msg2 := fmt.aprintf("%s%s", msg, hint, allocator = alloc)
-					delete(msg, alloc)
-					msg = msg2
-				}
+			if key == "merge_keys" {
+				hint := "; use format = \"yaml:merge\" in this rule instead"
+				if strings.has_prefix(ptr, "/defaults/") { hint = "; in defaults use a [[rules]] format = \"yaml:merge\" entry instead" }
+				msg2 := fmt.aprintf("%s%s", msg, hint, allocator = alloc)
+				delete(msg, alloc)
+				msg = msg2
+			}
 		case .Not_A_Member:
 			bad_val := e.operand
 			val_buf: [128]u8
 			if bad_val == "" && doc != nil {
-				if nidx, exact := doc_node_at_ptr(doc, ptr); exact && doc.nodes[nidx].kind == .String {
+				if nidx, exact := doc_node_at_ptr(doc, ptr, alloc); exact {
 					if s, sok := tape.node_text(doc, nidx, val_buf[:]); sok {
 						bad_val = s
 					}
@@ -473,7 +396,9 @@ report_model_errors :: proc(
 		case .Duplicate_Key:
 			msg = fmt.aprintf("duplicate key at %s", ptr, allocator = alloc)
 		case:
-			msg = fmt.aprintf("invalid configuration at %s (%v)", ptr, e.kind, allocator = alloc)
+			em, _ := model.entry_message(e, alloc)
+			msg = fmt.aprintf("invalid configuration at %s: %s", ptr, em, allocator = alloc)
+			delete(em, alloc)
 		}
 		print_located_error(stderr_w, "stury: config error", path, raw, off, msg)
 		delete(msg, alloc)

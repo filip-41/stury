@@ -42,16 +42,13 @@ Render_Config :: struct {
 	to_render:    Output_Render,
 	to_jcs:       bool,
 	one_doc:      bool,
-	grow_header:  bool,
 	indent:       i8,
 	colors:       [8]string,
 	colors_owned: [8]bool,
 	to_spec:      engine.Spec,
-	to_framing:   engine.Framing,
 	to_name:      string,
 	write_opts:          engine.Write_Options,
 	render_opts:         engine.Render_Options,
-	dsv_out:             tape.Dsv_Options,
 	docs_emitted:        u64,
 	non_clamping_json:   bool,
 	guard_non_finite:    bool,
@@ -126,7 +123,7 @@ make_write_opts :: proc(o: ^Options, sp: engine.Spec, indent_val: i8) -> engine.
 		fr := engine.Write_Record_Framing.Seq if (o.seq || o.to_framing == .Seq) else (.Lines if o.to_framing == .Lines else .None)
 		jcs := o.to_jcs && e.id == .Json
 		return {indent = 0 if (fr == .Lines || jcs) else ind, tab = false if (fr == .Lines || jcs) else tab, sort_keys = o.sort_keys || jcs, ascii = false if jcs else o.ascii, framing = fr, jcs = jcs}
-	case .Toml:    return {indent = ind if (o.indent_set || o.tab) else 0, tab = tab, sort_keys = o.sort_keys, ascii = o.ascii}
+	case .Toml, .Ini: return {indent = ind if (o.indent_set || o.tab) else 0, tab = tab, sort_keys = o.sort_keys, ascii = o.ascii}
 	case .Xml:
 		if o.xml_root != "" || o.xml_mixed_allow {
 			return {indent = ind, tab = tab, ascii = o.ascii, format = tape.Xml_Options{root = o.xml_root, allow_mixed = o.xml_mixed_allow}}
@@ -139,8 +136,7 @@ make_write_opts :: proc(o: ^Options, sp: engine.Spec, indent_val: i8) -> engine.
 			return {sort_keys = o.sort_keys, grow_header = o.grow_header, format = dout}
 		}
 		return {sort_keys = o.sort_keys, grow_header = o.grow_header}
-	case .Cbor, .Msgpack: return {sort_keys = o.sort_keys}
-	case .Arrow, .Parquet: return {sort_keys = o.sort_keys}
+	case .Cbor, .Msgpack, .Arrow, .Parquet: return {sort_keys = o.sort_keys}
 	case .Sheet:
 		sh_name := o.out_sheet
 		if sh_name == "" && o.sheet_in.selector == .Sheet && o.sheet_in.sheet != "" && !is_pure_ascii_digits(o.sheet_in.sheet) {
@@ -154,10 +150,9 @@ make_write_opts :: proc(o: ^Options, sp: engine.Spec, indent_val: i8) -> engine.
 	case .Yaml:
 		out_ydialect, out_yset := effective_out_yaml_schema(o)
 		return {indent = ind, tab = tab, sort_keys = o.sort_keys, ascii = o.ascii, format = tape.Yaml_Options{dialect = out_ydialect} if out_yset else nil}
-	case .Html:    return {indent = ind, tab = tab, ascii = o.ascii}
-	case .Dotenv:  return {sort_keys = o.sort_keys, ascii = o.ascii}
-	case .Ini:     return {indent = ind if (o.indent_set || o.tab) else 0, tab = tab, sort_keys = o.sort_keys, ascii = o.ascii}
-	case .Hcl:     return {indent = ind, tab = tab, sort_keys = o.sort_keys, ascii = o.ascii}
+	case .Html:        return {indent = ind, tab = tab, ascii = o.ascii}
+	case .Hcl:         return {indent = ind, tab = tab, sort_keys = o.sort_keys, ascii = o.ascii}
+	case .Dotenv:      return {sort_keys = o.sort_keys, ascii = o.ascii}
 	}
 	return {}
 }
@@ -177,13 +172,13 @@ dyn_bytes_writer :: proc(out: ^[dynamic]u8) -> io.Writer {
 }
 
 @(private)
-cli_render_opts :: proc(o: ^Options, node := tape.ROOT) -> engine.Render_Options {
+cli_render_opts :: proc(o: ^Options) -> engine.Render_Options {
 	mw := o.max_width
 	if mw <= 0 && o.stdout_is_tty && o.to_render == .Table {
 		mw = stdout_terminal_width()
 	}
 	return {
-		node      = node,
+		node      = tape.ROOT,
 		sort_keys = o.sort_keys,
 		compact   = o.compact,
 		no_header = o.dsv_out.no_header,
@@ -242,39 +237,26 @@ render_config_destroy :: proc(cfg: ^Render_Config, alloc: runtime.Allocator) {
 }
 
 @(private)
-where_prefix :: proc(b: ^strings.Builder, file: string, p: tape.Place) {
-	if file != "" {
-		strings.write_string(b, file)
-		strings.write_byte(b, ':')
-	}
-	if p.line == 0 {
-		fmt.sbprintf(b, "byte %d: ", p.byte)
-	} else {
-		fmt.sbprintf(b, "%d:%d: ", p.line, p.col)
-	}
-}
-
-@(private)
-where_computed_prefix :: proc(b: ^strings.Builder, file: string, p: tape.Place, rec_index: u64, is_framed: bool) {
-	if p.ok {
+where_prefix :: proc(b: ^strings.Builder, file: string, p: tape.Place, computed := false, rec_index := u64(0), is_framed := false) {
+	if computed && !p.ok {
 		if file != "" {
 			strings.write_string(b, file)
-			strings.write_byte(b, ':')
+			strings.write_byte(b, ' ')
 		}
-		if p.line > 0 {
-			fmt.sbprintf(b, "%d:%d (computed): ", p.line, p.col)
-		} else if p.byte == 0 && is_framed {
-			fmt.sbprintf(b, "record %d (computed): ", rec_index + 1)
-		} else {
-			fmt.sbprintf(b, "byte %d (computed): ", p.byte)
-		}
+		strings.write_string(b, "(computed): ")
 		return
 	}
 	if file != "" {
 		strings.write_string(b, file)
-		strings.write_string(b, " (computed): ")
+		strings.write_byte(b, ':')
+	}
+	suffix := " (computed): " if computed else ": "
+	if p.line > 0 {
+		fmt.sbprintf(b, "%d:%d%s", p.line, p.col, suffix)
+	} else if computed && p.byte == 0 && is_framed {
+		fmt.sbprintf(b, "record %d%s", rec_index + 1, suffix)
 	} else {
-		strings.write_string(b, "(computed): ")
+		fmt.sbprintf(b, "byte %d%s", p.byte, suffix)
 	}
 }
 
@@ -389,13 +371,16 @@ render_stack_pointer :: #force_no_inline proc(h: ^query.Heap, stack: []Render_Fr
 }
 
 @(private = "file", cold, optimization_mode = "favor_size")
-record_non_finite_error :: #force_no_inline proc(h: ^query.Heap, rs: ^Render_Scratch) {
-	if rs == nil { return }
+clear_nf_err :: #force_no_inline proc(h: ^query.Heap, rs: ^Render_Scratch) {
 	ea := rs.err_alloc if rs.err_alloc.procedure != nil else h.allocator
-	if rs.nf_err != "" {
-		delete(rs.nf_err, ea)
-		rs.nf_err = ""
-	}
+	delete(rs.nf_err, ea)
+	rs.nf_err = ""
+}
+
+@(private = "file", cold, optimization_mode = "favor_size")
+record_non_finite_error :: #force_no_inline proc(h: ^query.Heap, rs: ^Render_Scratch) {
+	if rs.nf_err != "" { clear_nf_err(h, rs) }
+	ea := rs.err_alloc if rs.err_alloc.procedure != nil else h.allocator
 	ptr, owned := render_stack_pointer(h, rs.frames[:], ea)
 	rs.nf_err = format_non_finite_json_error(ptr, ea)
 	if owned { delete(ptr, ea) }
@@ -407,7 +392,7 @@ write_json_scalar :: proc(
 	out: ^[dynamic]u8,
 	v: query.Value,
 	cfg: ^Render_Config,
-	rs: ^Render_Scratch = nil,
+	rs: ^Render_Scratch,
 ) -> query.Status {
 	#partial switch query.type_of(v) {
 	case .Absent, .Null: append_colored(out, cfg, 0, "null")
@@ -451,17 +436,11 @@ render_value_to_emitter :: proc(
 	emit: engine.Emitter,
 	stream_chunks: bool,
 	nul_err: ^bool,
-	rs: ^Render_Scratch = nil,
+	rs: ^Render_Scratch,
 ) -> (st: query.Status, stopped: bool) {
 	clear(scratch)
-	if rs != nil {
-		if rs.nf_err != "" {
-			ea := rs.err_alloc if rs.err_alloc.procedure != nil else h.allocator
-			delete(rs.nf_err, ea)
-			rs.nf_err = ""
-		}
-		clear(&rs.frames)
-	}
+	if rs.nf_err != "" { clear_nf_err(h, rs) }
+	clear(&rs.frames)
 	if len(prefix) > 0 { append(scratch, ..prefix) }
 	if cfg.raw && query.type_of(v) == .String {
 		txt := query.text_of(v)
@@ -482,22 +461,11 @@ render_value_to_emitter :: proc(
 		          engine.append_fast_json_node(scratch, &(^query.Doc_Block)(v.p).doc, int(v.n), .Compact if cfg.compact else .Pretty2, false, &(^query.Doc_Block)(v.p).index, h.allocator) {
 			// Rendered directly from strict JSON tape in a single pass.
 		} else {
-			local_stack: [dynamic]Render_Frame
-			stack: ^[dynamic]Render_Frame
-			if rs != nil {
-				if rs.frames.allocator.procedure == nil { rs.frames.allocator = h.allocator }
-				stack = &rs.frames
-			} else {
-				local_stack = make([dynamic]Render_Frame, 0, 8, h.allocator)
-				stack = &local_stack
-			}
+			if rs.frames.allocator.procedure == nil { rs.frames.allocator = h.allocator }
+			stack := &rs.frames
 			defer {
 				for &f in stack^ { drop_render_frame(h, &f) }
-				if rs != nil {
-					clear(&rs.frames)
-				} else {
-					delete(local_stack)
-				}
+				clear(stack)
 			}
 			if st = open_render_container(h, scratch, stack, query.retain(v), cfg); st != .Ok { return st, false }
 			depth_cap := query.depth_limit(h)
@@ -586,21 +554,22 @@ drop_render_frame :: proc(h: ^query.Heap, f: ^Render_Frame) {
 open_render_container :: proc(h: ^query.Heap, out: ^[dynamic]u8, stack: ^[dynamic]Render_Frame, v: query.Value, cfg: ^Render_Config) -> query.Status {
 	object := query.type_of(v) == .Object
 	cslot := 6 if object else 5
-	if query.length_of(h, v) == 0 {
+	n := query.length_of(h, v)
+	if n == 0 {
 		query.release(h, v)
 		append_colored(out, cfg, cslot, "{}" if object else "[]")
 		return .Ok
 	}
 	append_colored(out, cfg, cslot, "{" if object else "[")
 	f := Render_Frame{v = v, first = true, object = object}
+	c, cs := query.cursor_open(h, v)
+	if cs != .Ok {
+		drop_render_frame(h, &f)
+		return cs
+	}
 	if object && cfg.sort_keys {
-		c, cs := query.cursor_open(h, v)
-		if cs != .Ok {
-			drop_render_frame(h, &f)
-			return cs
-		}
 		defer query.cursor_close(&c)
-		f.sorted = make([dynamic]Key_Val, 0, max(query.length_of(h, v), 0), h.allocator)
+		f.sorted = make([dynamic]Key_Val, 0, max(n, 0), h.allocator)
 		for {
 			k, x, more, ns := query.cursor_next(h, &c)
 			if ns != .Ok {
@@ -617,11 +586,6 @@ open_render_container :: proc(h: ^query.Heap, out: ^[dynamic]u8, stack: ^[dynami
 		}
 		base_sort.by(f.sorted[:], proc(a, b: Key_Val) -> bool { return query.text_of(a.k) < query.text_of(b.k) })
 	} else {
-		c, cs := query.cursor_open(h, v)
-		if cs != .Ok {
-			drop_render_frame(h, &f)
-			return cs
-		}
 		f.c = c
 	}
 	if _, aerr := append(stack, f); aerr != nil {

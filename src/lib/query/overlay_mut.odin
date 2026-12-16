@@ -187,7 +187,7 @@ overlay_write_fact :: #force_no_inline proc(h: ^Heap, v: Value, kind: tape.Fact_
 	return cur_v, .Ok
 }
 
-@(private, require_results)
+@(require_results)
 write_value_to_handle :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, root_v: Value) -> edit.Error {
 	if done, err := try_set_leaf_or_ref(h, ov, target, root_v); done || err != nil {
 		return err

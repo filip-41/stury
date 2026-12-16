@@ -153,8 +153,7 @@ infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, raw_path: string, st
 	file_o := fpc.opts
 
 	display := "<stdin>" if path == "-" else path
-	explicit_spec := file_spec_is_explicit(&file_o, path, alloc)
-	sp, fr := detect_file_spec(&file_o, path, alloc)
+	sp, fr, explicit_spec := detect_file_spec_info(&file_o, path, alloc)
 	se, ok_e := engine.entry_of_spec(sp)
 
 	v: Input_View
@@ -345,9 +344,6 @@ run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w:
 	case .Check:
 		return run_check(o, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
 	case .Diff:
-		if !o.diff_shape && o.old_schema == "" && o.new_schema == "" {
-			o.schema_diff_mode = true
-		}
 		return run_diff(o, stdin_override, stdout_w, stderr_w, runner, alloc, rctx)
 	case .Infer:
 		inf := schema.Inferred{ranges = o.ranges}
@@ -373,9 +369,7 @@ run_schema :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w:
 				}
 			}
 		}
-		if total_bad > 0 && stderr_w.procedure != nil {
-			fmt.wprintf(stderr_w, "stury: %d bad record%s skipped\n", total_bad, "" if total_bad == 1 else "s")
-		}
+		print_bad_records_skipped(&osink, stderr_w, u64(total_bad))
 		if has_open_err || qw.write_failed { return EXIT_USAGE }
 		if has_fault { return EXIT_RUNTIME }
 		desc, ierr := schema.inferred(&inf, alloc)

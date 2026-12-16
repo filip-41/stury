@@ -122,6 +122,13 @@ hook_enqueue_stream_doc :: proc(hc: ^Hook_Ctx, h: ^query.Heap, dv: query.Value) 
 }
 
 @(private = "file")
+hook_open_fail_data :: proc(hc: ^Hook_Ctx) -> bool {
+	hc.open_err_msg = strings.clone("compressed input error", hc.alloc)
+	hook_ctx_close_file(hc)
+	return false
+}
+
+@(private = "file")
 hook_open_next_file :: proc(hc: ^Hook_Ctx) -> bool {
 	if hc.open_err_msg != "" { delete(hc.open_err_msg, hc.alloc); hc.open_err_msg = "" }
 	for hc.file_idx < len(hc.paths) {
@@ -146,15 +153,9 @@ hook_open_next_file :: proc(hc: ^Hook_Ctx) -> bool {
 			bs, ok := open_query_byte_stream(p, hc.stdin_override, hc.osink, hc.stderr_w, hc.alloc)
 			if !ok { hc.has_open_err = true; continue }
 			bs.max_buf = co.budget.memory
-			dok, comp_err := byte_stream_decompress_if_needed(&bs, disp, co.budget.memory, hc.stderr_w, false, p, opts = co)
-			if !dok {
+			if dok, comp_err := byte_stream_decompress_if_needed(&bs, disp, co.budget.memory, hc.stderr_w, p, opts = co); !dok {
 				byte_stream_close(&bs)
-				if comp_err {
-					hc.has_data_err = true
-					hc.open_err_msg = strings.clone("compressed input error", hc.alloc)
-					hook_ctx_close_file(hc)
-					return false
-				}
+				if comp_err { return hook_open_fail_data(hc) }
 				hc.has_open_err = true
 				continue
 			}
@@ -174,19 +175,13 @@ hook_open_next_file :: proc(hc: ^Hook_Ctx) -> bool {
 		}
 		hc.cur_xml_desc = xml_desc
 		if co.stream && e.id == .Json && co.json_tolerate == {} {
-			jok, jdata_err := open_json_streamer(&hc.json_streamer, co, p, disp, fr, hc.stdin_override, hc.osink, hc.stderr_w, hc.alloc)
-			if !jok {
-				if jdata_err {
-					hc.has_data_err = true
-					hc.open_err_msg = strings.clone("compressed input error", hc.alloc)
-					hook_ctx_close_file(hc)
-					return false
-				}
+			js_alloc := hc.budget_alloc if hc.budget_alloc.procedure != nil else hc.alloc
+			if jok, jdata_err := open_json_streamer(&hc.json_streamer, co, p, disp, fr, hc.stdin_override, hc.osink, hc.stderr_w, js_alloc); !jok {
+				if jdata_err { return hook_open_fail_data(hc) }
 				hc.has_open_err = true
 				continue
 			}
-			hc.json_streamer_open = true
-			hc.js_prev_bytes = 0
+			hc.json_streamer_open, hc.js_prev_bytes = true, 0
 			hc.file_path, hc.line_number, hc.cur_spec, hc.cur_framing, hc.cur_tabular = disp, 0, sp, fr, false
 			return true
 		}
@@ -195,15 +190,9 @@ hook_open_next_file :: proc(hc: ^Hook_Ctx) -> bool {
 			if !ok { hc.has_open_err = true; continue }
 			bs.max_buf = co.budget.memory
 			bs.flush_before_read = hc.osink
-			dok, comp_err := byte_stream_decompress_if_needed(&bs, disp, co.budget.memory, hc.stderr_w, false, p, opts = co, spec_hint = sp)
-			if !dok {
+			if dok, comp_err := byte_stream_decompress_if_needed(&bs, disp, co.budget.memory, hc.stderr_w, p, opts = co, spec_hint = sp); !dok {
 				byte_stream_close(&bs)
-				if comp_err {
-					hc.has_data_err = true
-					hc.open_err_msg = strings.clone("compressed input error", hc.alloc)
-					hook_ctx_close_file(hc)
-					return false
-				}
+				if comp_err { return hook_open_fail_data(hc) }
 				hc.has_open_err = true
 				continue
 			}
@@ -215,12 +204,7 @@ hook_open_next_file :: proc(hc: ^Hook_Ctx) -> bool {
 		}
 		v, ok := read_input_view(p, hc.stdin_override, hc.stderr_w, hc.alloc, max_memory = co.budget.memory, is_binary = entry_skips_magic_decomp(e), opts = co, spec_hint = sp)
 		if !ok {
-			if v.data_err {
-				hc.has_data_err = true
-				hc.open_err_msg = strings.clone("compressed input error", hc.alloc)
-				hook_ctx_close_file(hc)
-				return false
-			}
+			if v.data_err { return hook_open_fail_data(hc) }
 			hc.has_open_err = true
 			continue
 		}
@@ -276,13 +260,13 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 				v, rok := read_input_view(p, hc.stdin_override, hc.stderr_w, hc.alloc, max_memory = hc.o.budget.memory, opts = hc.o)
 				if !rok {
 					if v.data_err {
-						hc.has_data_err = true
 						hook_raise_msg(h, "compressed input error")
 						return query.NULL, true, .Error
 					}
 					hc.has_open_err = true
 					continue
 				}
+				out_stream_note_input(hc.osink, u64(len(v.data)))
 				hc.file_path = disp
 				hc.cur_file_index = i64(hc.base_file_index + pi)
 				hc.doc_index = 0
@@ -379,6 +363,10 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 			out_stream_note_input(hc.osink, hc.json_streamer.bytes_read - hc.js_prev_bytes)
 			hc.js_prev_bytes = hc.json_streamer.bytes_read
 			if fatal {
+				if hc.json_streamer.oom {
+					hook_ctx_close_file(hc)
+					return query.NULL, true, .Error
+				}
 				if hc.json_streamer.framing_err {
 					hc.has_open_err = true
 					hook_ctx_close_file(hc)
@@ -418,7 +406,12 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 				hook_ctx_close_file(hc)
 				return query.NULL, true, .Error
 			}
-			buf_copy := slice.clone(rec, hc.alloc)
+			buf_copy, cerr := slice.clone(rec, hc.alloc)
+			if cerr != nil {
+				_ = query.fail(h, .Memory, .None)
+				hook_ctx_close_file(hc)
+				return query.NULL, true, .Error
+			}
 			v, berr, mem_ok := build_doc_val(h, buf_copy, hc.cur_spec, read_opts_of(&hc.cur_policy.opts, hc.cur_spec, nil, xml_transcoded = hc.raw_stream.transcoded), hc.alloc, owns_src = true)
 			if berr != nil || !mem_ok {
 				delete(buf_copy, hc.alloc)
@@ -492,12 +485,24 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 			co := &hc.cur_policy.opts
 			ro := read_opts_of(co, hc.cur_spec, nil, xml_transcoded = hc.file_view.transcoded)
 			buf_copy: []u8
+			alloc_ok := false
 			if hc.cur_tabular {
-				buf_copy = make([]u8, len(hc.dsv_header) + len(rec), hc.alloc)
-				copy(buf_copy, hc.dsv_header)
-				copy(buf_copy[len(hc.dsv_header):], rec)
+				if tmp, aerr := make([]u8, len(hc.dsv_header) + len(rec), hc.alloc); aerr == nil {
+					buf_copy = tmp
+					copy(buf_copy, hc.dsv_header)
+					copy(buf_copy[len(hc.dsv_header):], rec)
+					alloc_ok = true
+				}
 			} else {
-				buf_copy = slice.clone(rec, hc.alloc)
+				if tmp, aerr := slice.clone(rec, hc.alloc); aerr == nil {
+					buf_copy = tmp
+					alloc_ok = true
+				}
+			}
+			if !alloc_ok {
+				_ = query.fail(h, .Memory, .None)
+				hook_ctx_close_file(hc)
+				return query.NULL, true, .Error
 			}
 			v, berr, mem_ok := build_doc_val(h, buf_copy, hc.cur_spec, ro, hc.alloc, owns_src = true, xml_arrays = co.xml_arrays, xml_desc = hc.cur_xml_desc, with_attrs = co.with_attrs)
 			if berr != nil || !mem_ok {
@@ -509,7 +514,7 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 				}
 				if berr != nil {
 					if hc.cur_tabular {
-						adj_err, use_row := adjust_dsv_hdr_err(berr, u64(len(hc.dsv_header)))
+						adj_err, use_row := rebase_tape_err(berr, u64(len(hc.dsv_header)))
 						if !hc.quiet_parse_err {
 							_ = print_tape_error(err_w, hc.file_path, adj_err, rec if use_row else hc.dsv_header, hc.cur_spec, false, hc.file_buf, rinfo.lo if use_row else 0)
 						}
@@ -577,6 +582,7 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 			hc.next_doc_index += 1
 			if is_col && query.type_of(dv) == .Array {
 				if hc.stream_events.allocator.procedure == nil { hc.stream_events.allocator = hc.alloc }
+				hc.stream_heap = h
 				c, cs := query.cursor_open(h, dv)
 				if cs != .Ok {
 					query.release(h, dv)

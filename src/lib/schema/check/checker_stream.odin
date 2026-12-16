@@ -23,11 +23,7 @@ check_stream :: proc(
 	}
 
 	t_opts := walk_opts
-	if opts.budget.depth > 0 { t_opts.budget.depth = opts.budget.depth }
-	if opts.budget.nodes > 0 { t_opts.budget.nodes = opts.budget.nodes }
-	if opts.budget.memory > 0 { t_opts.budget.memory = opts.budget.memory }
-	if opts.budget.steps > 0 { t_opts.budget.steps = opts.budget.steps }
-	if opts.budget.expansion > 0 { t_opts.budget.expansion = opts.budget.expansion }
+	t_opts.budget = tape.merge_budget(t_opts.budget, opts.budget)
 	if opts.scratch.procedure != nil { t_opts.scratch = opts.scratch }
 	if opts.seed != 0 && t_opts.seed == 0 { t_opts.seed = opts.seed }
 	chk_opts := opts

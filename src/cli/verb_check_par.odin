@@ -72,7 +72,6 @@ check_lines_parallel :: proc(
 
 	guard: Locked_Allocator
 	lalloc := locked_allocator_of(&guard, alloc)
-	defer if !skip_release { locked_allocator_destroy(&guard) }
 	// When `ci_rep != nil && o.budget.memory > 0`, `ci_rep.alloc` is already the caller's thread-safe
 	// budgeted allocator; reuse it so parallel chunks share one `--max-memory` cap instead of 2x.
 	vb: Verb_Budget
@@ -340,8 +339,8 @@ check_prepare_file_schema :: proc(
 	file_o := &fpc.opts
 	sc = base_sc
 	if fpc.applied {
-		if e, eok := engine.entry_of_spec(fpc.fp.spec); eok {
-			if !check_xml_arrays_schema_binding(file_o, fpc.fp.spec, path, err_w) { return nil, false }
+		if e, eok := engine.entry_of_spec(fpc.spec); eok {
+			if !check_xml_arrays_schema_binding(file_o, fpc.spec, path, err_w) { return nil, false }
 			if file_o.quarantine != "" && file_o.schema_file != "" && e.tabular && !file_o.records {
 				fmt.wprintln(err_w, "stury: --quarantine splits an input into records, and a CSV or TSV table is judged as one whole against a schema (pass --records for per-row checking)")
 				return nil, false

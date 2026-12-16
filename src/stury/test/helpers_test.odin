@@ -1,56 +1,17 @@
 package stury_tests
 
-import "core:strings"
 import "core:testing"
 import "stury:host"
 import "stury:lib/core/tape"
 import "stury:stury"
+import "stury:testkit"
 
-@(private = "package")
-Test_Collect :: struct {
-	items: [dynamic]string,
-	paths: [dynamic]string,
-	limit: int,
-}
-
-@(private = "package")
-test_emit :: proc(ctx: rawptr, b: []u8) -> bool {
-	c := (^Test_Collect)(ctx)
-	append(&c.items, strings.clone(string(b)))
-	return c.limit <= 0 || len(c.items) < c.limit
-}
-
-@(private = "package")
-test_jp_emit :: proc(ctx: rawptr, b: []u8, norm_path: string) -> bool {
-	c := (^Test_Collect)(ctx)
-	append(&c.items, strings.clone(string(b)))
-	if len(norm_path) > 0 {
-		append(&c.paths, strings.clone(norm_path))
-	}
-	return c.limit <= 0 || len(c.items) < c.limit
-}
-
-@(private = "package")
-test_collect_destroy :: proc(c: ^Test_Collect) {
-	for s in c.items {
-		delete(s)
-	}
-	delete(c.items)
-	for p in c.paths {
-		delete(p)
-	}
-	delete(c.paths)
-}
-
-@(private = "package")
-test_noop_emit :: proc(_: rawptr, _: []u8) -> bool {
-	return true
-}
-
-@(private = "package")
-test_stop_emit :: proc(_: rawptr, _: []u8) -> bool {
-	return false
-}
+Test_Collect :: testkit.Emit_Collect
+test_emit :: testkit.emit_collect
+test_jp_emit :: testkit.emit_collect_jp
+test_collect_destroy :: testkit.emit_collect_destroy
+test_noop_emit :: testkit.emit_noop
+test_stop_emit :: testkit.emit_stop
 
 @(private = "package")
 Stop_After :: struct {
@@ -140,10 +101,10 @@ check_framed_parallel_parity :: proc(
 		testing.expect(t, prog != nil, loc = loc)
 		defer stury.sql_destroy(prog)
 		rs := stury.sql_eval(prog, data, spec, test_emit, &ser_out, {framing = .Lines})
-		defer stury.sql_eval_result_destroy(&rs)
+		defer stury.query_result_destroy(&rs)
 		testing.expect_value(t, rs.err, stury.Query_Error.None, loc = loc)
 		rp := stury.sql_eval(prog, data, spec, test_emit, &par_out, {read = {runner = &runner}, framing = .Lines})
-		defer stury.sql_eval_result_destroy(&rp)
+		defer stury.query_result_destroy(&rp)
 		testing.expect_value(t, rp.err, stury.Query_Error.None, loc = loc)
 	}
 	testing.expectf(t, spy.starts > 0, "%s did not invoke caller read.runner", label, loc = loc)

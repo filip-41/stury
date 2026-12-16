@@ -160,7 +160,7 @@ library_query_uses_caller_read_runner :: proc(t: ^testing.T) {
 			read    = {runner = &runner_sql_stop},
 			framing = .Lines,
 		})
-		defer stury.sql_eval_result_destroy(&rs_stop)
+		defer stury.query_result_destroy(&rs_stop)
 		testing.expect(t, spy_sql_stop.starts > 0, "sql_eval early-stop did not invoke caller read.runner")
 		testing.expect_value(t, rs_stop.err, stury.Query_Error.Stopped)
 		testing.expect_value(t, rs_stop.message, "")
@@ -174,7 +174,7 @@ library_query_uses_caller_read_runner :: proc(t: ^testing.T) {
 			read    = {runner = &runner_sql_read},
 			framing = .Lines,
 		})
-		defer stury.sql_eval_result_destroy(&rs_read)
+		defer stury.query_result_destroy(&rs_read)
 		testing.expect(t, spy_sql_read.starts > 0, "sql_eval earlier Read_Error did not invoke caller read.runner")
 		testing.expect_value(t, rs_read.err, stury.Query_Error.Read_Error)
 		testing.expect_value(t, rs_read.message, "")
@@ -188,7 +188,7 @@ library_query_uses_caller_read_runner :: proc(t: ^testing.T) {
 
 		sa_pipe := Stop_After{limit = 1}
 		rs_pipe := stury.sql_eval(pipe_prog, transmute([]u8)string("{\"id\":3}\n{\"id\":1}\n{\"id\":2}\n"), json.Spec.Json, stop_after_emit, &sa_pipe, {framing = .Lines})
-		defer stury.sql_eval_result_destroy(&rs_pipe)
+		defer stury.query_result_destroy(&rs_pipe)
 		testing.expect_value(t, rs_pipe.err, stury.Query_Error.Stopped)
 
 		// 6e: `stury.jq_run` `.Conditional_Whole` predicate honors external `cancel`.
@@ -268,7 +268,7 @@ sql_parallel_algebraic_group_by_and_wave_limit_parity :: proc(t: ^testing.T) {
 		defer test_collect_destroy(&par_out)
 
 		r_ser := stury.sql_eval(prog, data, spec, test_emit, &ser_out, {read = read_opts, framing = .Lines})
-		defer stury.sql_eval_result_destroy(&r_ser)
+		defer stury.query_result_destroy(&r_ser)
 		testing.expectf(t, r_ser.err == .None, "%s: serial err=%v msg=%s", label, r_ser.err, r_ser.message)
 
 		spy: Spy_Runner
@@ -276,7 +276,7 @@ sql_parallel_algebraic_group_by_and_wave_limit_parity :: proc(t: ^testing.T) {
 		par_read := read_opts
 		par_read.runner = &runner
 		r_par := stury.sql_eval(prog, data, spec, test_emit, &par_out, {read = par_read, framing = .Lines})
-		defer stury.sql_eval_result_destroy(&r_par)
+		defer stury.query_result_destroy(&r_par)
 		testing.expectf(t, r_par.err == .None, "%s: parallel err=%v msg=%s", label, r_par.err, r_par.message)
 
 		if expect_parallel {
@@ -316,7 +316,7 @@ sql_parallel_algebraic_group_by_and_wave_limit_parity :: proc(t: ^testing.T) {
 		spy: Spy_Runner
 		runner := spy_runner_init(&spy, &pool.runner)
 		r := stury.sql_eval(prog, big_ndjson, json.Spec.Json, test_emit, &out, {read = {runner = &runner}, framing = .Lines})
-		defer stury.sql_eval_result_destroy(&r)
+		defer stury.query_result_destroy(&r)
 		testing.expect_value(t, r.err, stury.Query_Error.None)
 		testing.expect(t, spy.starts > 0)
 		testing.expect_value(t, len(out.items), 1)
@@ -349,13 +349,13 @@ sql_parallel_algebraic_group_by_and_wave_limit_parity :: proc(t: ^testing.T) {
 		defer test_collect_destroy(&ser_mw)
 		defer test_collect_destroy(&par_mw)
 		r_s := stury.sql_eval(prog, multi_wave, json.Spec.Json, test_emit, &ser_mw, {framing = .Lines})
-		defer stury.sql_eval_result_destroy(&r_s)
+		defer stury.query_result_destroy(&r_s)
 		testing.expect_value(t, r_s.err, stury.Query_Error.None)
 
 		spy_mw: Spy_Runner
 		runner_mw := spy_runner_init(&spy_mw, &pool.runner)
 		r_p := stury.sql_eval(prog, multi_wave, json.Spec.Json, test_emit, &par_mw, {read = {runner = &runner_mw}, framing = .Lines})
-		defer stury.sql_eval_result_destroy(&r_p)
+		defer stury.query_result_destroy(&r_p)
 		testing.expect_value(t, r_p.err, stury.Query_Error.None)
 		testing.expect_value(t, spy_mw.starts, 1)
 		testing.expect_value(t, len(par_mw.items), 25)
@@ -371,7 +371,7 @@ sql_parallel_algebraic_group_by_and_wave_limit_parity :: proc(t: ^testing.T) {
 		spy: Spy_Runner
 		runner := spy_runner_init(&spy, &pool.runner)
 		r := stury.sql_eval(prog, big_ndjson, json.Spec.Json, stop_after_emit, &sn, {read = {runner = &runner}, framing = .Lines})
-		defer stury.sql_eval_result_destroy(&r)
+		defer stury.query_result_destroy(&r)
 		testing.expect(t, spy.starts > 0)
 		testing.expect_value(t, r.err, stury.Query_Error.Stopped)
 		testing.expect_value(t, sn.count, 5)
@@ -408,13 +408,13 @@ sql_parallel_algebraic_group_by_and_wave_limit_parity :: proc(t: ^testing.T) {
 		defer test_collect_destroy(&ser_out)
 		defer test_collect_destroy(&par_out)
 		r_ser := stury.sql_eval(prog, big_ndjson, json.Spec.Json, test_emit, &ser_out, {framing = .Lines})
-		defer stury.sql_eval_result_destroy(&r_ser)
+		defer stury.query_result_destroy(&r_ser)
 		testing.expect_value(t, r_ser.err, stury.Query_Error.None)
 
 		s: stury.Query_Session
 		stury.session_init_sql(&s, prog, {}, context.allocator)
 		defer stury.session_destroy(&s)
-		w, wok := stury.session_new_worker(&s, context.allocator, true)
+		w, wok := stury.session_new_worker(&s, context.allocator)
 		testing.expect(t, wok)
 		defer stury.session_free_worker(w)
 		w.sql_framed = true
@@ -475,7 +475,7 @@ sql_parallel_wave_fallback_offset_and_taint :: proc(t: ^testing.T) {
 		defer test_collect_destroy(&par_out)
 
 		r_ser := stury.sql_eval(prog, big_csv, dsv.Spec.Csv, test_emit, &ser_out, {framing = .Lines})
-		defer stury.sql_eval_result_destroy(&r_ser)
+		defer stury.query_result_destroy(&r_ser)
 		testing.expect_value(t, r_ser.err, stury.Query_Error.None)
 
 		spy: Spy_Runner
@@ -484,7 +484,7 @@ sql_parallel_wave_fallback_offset_and_taint :: proc(t: ^testing.T) {
 			framing = .Lines,
 			read    = {runner = &runner},
 		})
-		defer stury.sql_eval_result_destroy(&r_par)
+		defer stury.query_result_destroy(&r_par)
 		testing.expect_value(t, r_par.err, stury.Query_Error.None)
 		testing.expect(t, spy.starts > 0, "multi-wave CSV GROUP BY did not run in parallel")
 		testing.expect_value(t, len(par_out.items), len(ser_out.items))
@@ -514,7 +514,7 @@ sql_parallel_wave_fallback_offset_and_taint :: proc(t: ^testing.T) {
 		defer test_collect_destroy(&par_out)
 
 		r_ser := stury.sql_eval(prog, ndjson, json.Spec.Json, test_emit, &ser_out, {framing = .Lines})
-		defer stury.sql_eval_result_destroy(&r_ser)
+		defer stury.query_result_destroy(&r_ser)
 		testing.expect_value(t, r_ser.err, stury.Query_Error.None)
 
 		spy: Spy_Runner
@@ -523,7 +523,7 @@ sql_parallel_wave_fallback_offset_and_taint :: proc(t: ^testing.T) {
 			framing = .Lines,
 			read    = {runner = &runner},
 		})
-		defer stury.sql_eval_result_destroy(&r_par)
+		defer stury.query_result_destroy(&r_par)
 		testing.expect_value(t, r_par.err, stury.Query_Error.None)
 		testing.expect_value(t, spy.starts, 0)
 		testing.expect_value(t, len(ser_out.items), 1)
@@ -546,7 +546,7 @@ sql_parallel_wave_fallback_offset_and_taint :: proc(t: ^testing.T) {
 		defer test_collect_destroy(&ser_out)
 		defer test_collect_destroy(&par_out)
 		r_ser := stury.sql_eval(prog, doc, json.Spec.Json, test_emit, &ser_out, {framing = .Single})
-		defer stury.sql_eval_result_destroy(&r_ser)
+		defer stury.query_result_destroy(&r_ser)
 		testing.expect_value(t, r_ser.err, stury.Query_Error.None)
 
 		// Pruned `.Partial` plan omits `"v"` so element 0 is skipped by OFFSET 1 and element 1 triggers real `.Tainted`.
@@ -563,7 +563,7 @@ sql_parallel_wave_fallback_offset_and_taint :: proc(t: ^testing.T) {
 		s: stury.Query_Session
 		stury.session_init_sql(&s, prog, {}, context.allocator)
 		defer stury.session_destroy(&s)
-		w, wok := stury.session_new_worker(&s, context.allocator, true)
+		w, wok := stury.session_new_worker(&s, context.allocator)
 		testing.expect(t, wok)
 		defer stury.session_free_worker(w)
 		w.sql_framed = false
@@ -606,7 +606,7 @@ sql_parallel_wave_fallback_offset_and_taint :: proc(t: ^testing.T) {
 		defer test_collect_destroy(&ser_out)
 		defer test_collect_destroy(&par_out)
 		r_ser := stury.sql_eval(prog, ndjson, json.Spec.Json, test_emit, &ser_out, {framing = .Lines})
-		defer stury.sql_eval_result_destroy(&r_ser)
+		defer stury.query_result_destroy(&r_ser)
 		testing.expect_value(t, r_ser.err, stury.Query_Error.None)
 
 		p_ok := [1]tape.Step{tape.Name("ok")}
@@ -622,7 +622,7 @@ sql_parallel_wave_fallback_offset_and_taint :: proc(t: ^testing.T) {
 		s: stury.Query_Session
 		stury.session_init_sql(&s, prog, {}, context.allocator)
 		defer stury.session_destroy(&s)
-		w, wok := stury.session_new_worker(&s, context.allocator, true)
+		w, wok := stury.session_new_worker(&s, context.allocator)
 		testing.expect(t, wok)
 		defer stury.session_free_worker(w)
 		w.sql_framed = true
@@ -670,7 +670,7 @@ sql_parallel_wave_fallback_offset_and_taint :: proc(t: ^testing.T) {
 		s: stury.Query_Session
 		stury.session_init_sql(&s, prog, {}, context.allocator)
 		defer stury.session_destroy(&s)
-		w, wok := stury.session_new_worker(&s, context.allocator, true)
+		w, wok := stury.session_new_worker(&s, context.allocator)
 		testing.expect(t, wok)
 		defer stury.session_free_worker(w)
 		w.sql_framed = false
@@ -729,7 +729,7 @@ sql_parallel_wave_fallback_offset_and_taint :: proc(t: ^testing.T) {
 			ss: stury.Query_Session
 			stury.session_init_sql(&ss, prog, {}, context.allocator)
 			defer stury.session_destroy(&ss)
-			ws, wsok := stury.session_new_worker(&ss, context.allocator, true)
+			ws, wsok := stury.session_new_worker(&ss, context.allocator)
 			testing.expect(t, wsok)
 			defer stury.session_free_worker(ws)
 			ws.sql_framed = false
@@ -745,7 +745,7 @@ sql_parallel_wave_fallback_offset_and_taint :: proc(t: ^testing.T) {
 		s: stury.Query_Session
 		stury.session_init_sql(&s, prog, {}, context.allocator)
 		defer stury.session_destroy(&s)
-		w, wok := stury.session_new_worker(&s, context.allocator, true)
+		w, wok := stury.session_new_worker(&s, context.allocator)
 		testing.expect(t, wok)
 		defer stury.session_free_worker(w)
 		w.sql_framed = false
@@ -802,7 +802,7 @@ parallel_spine_collect_and_sql_pred_tsan :: proc(t: ^testing.T) {
 		res := stury.jq_run(jp, arr_src, json.Spec.Json, test_emit, &col, {
 			read = {runner = runner},
 		})
-		defer stury.jq_run_result_destroy(&res)
+		defer stury.query_result_destroy(&res)
 		testing.expect_value(t, res.err, stury.Query_Error.None)
 		testing.expect_value(t, len(col.items), 1)
 		if len(col.items) == 1 {
@@ -817,7 +817,7 @@ parallel_spine_collect_and_sql_pred_tsan :: proc(t: ^testing.T) {
 			read   = {runner = runner},
 			budget = {nodes = 5},
 		})
-		defer stury.jq_run_result_destroy(&res_exc)
+		defer stury.query_result_destroy(&res_exc)
 		testing.expect_value(t, res_exc.err, stury.Query_Error.Exceeded)
 	}
 
@@ -844,7 +844,7 @@ parallel_spine_collect_and_sql_pred_tsan :: proc(t: ^testing.T) {
 			read    = {runner = runner},
 			framing = .Lines,
 		})
-		defer stury.sql_eval_result_destroy(&sres)
+		defer stury.query_result_destroy(&sres)
 		testing.expect_value(t, sres.err, stury.Query_Error.None)
 
 		want := 0
@@ -866,7 +866,7 @@ parallel_spine_collect_and_sql_pred_tsan :: proc(t: ^testing.T) {
 			read    = {runner = runner},
 			framing = .Lines,
 		})
-		defer stury.jq_run_result_destroy(&jres)
+		defer stury.query_result_destroy(&jres)
 		testing.expect_value(t, jres.err, stury.Query_Error.None)
 		testing.expect_value(t, len(jcol.items), want)
 	}

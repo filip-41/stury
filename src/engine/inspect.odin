@@ -88,6 +88,32 @@ jb_json_string :: proc(b: ^[dynamic]u8, s: string) -> runtime.Allocator_Error {
 	return jb_byte(b, '"')
 }
 
+// Exact encoded byte length produced by `jb_json_string(b, s)` (including `\uFFFD` for invalid UTF-8 bytes).
+@(optimization_mode = "favor_size")
+jb_json_string_len :: proc "contextless" (s: string) -> u64 {
+	total := u64(2)
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < 0x80 {
+			switch b {
+			case '"', '\\', '\b', '\f', '\n', '\r', '\t': total += 2
+			case: total += 6 if b < 0x20 else 1
+			}
+			i += 1
+			continue
+		}
+		r, w := utf8.decode_rune_in_string(s[i:])
+		if r == utf8.RUNE_ERROR && w == 1 {
+			total += 6 // `\uFFFD`
+			i += 1
+		} else {
+			total += u64(w)
+			i += w
+		}
+	}
+	return total
+}
+
 @(optimization_mode = "favor_size")
 jb_key :: proc(b: ^[dynamic]u8, first: ^bool, key: string) -> runtime.Allocator_Error {
 	if !first^ {
@@ -98,7 +124,7 @@ jb_key :: proc(b: ^[dynamic]u8, first: ^bool, key: string) -> runtime.Allocator_
 	return jb_byte(b, ':')
 }
 
-@(private = "file", optimization_mode = "favor_size")
+@(optimization_mode = "favor_size")
 jb_field_str :: proc(b: ^[dynamic]u8, first: ^bool, key, val: string) -> runtime.Allocator_Error {
 	jb_key(b, first, key) or_return
 	return jb_json_string(b, val)
@@ -110,7 +136,7 @@ jb_field_opt_str :: proc(b: ^[dynamic]u8, first: ^bool, key: string, has: bool, 
 	return jb_json_string(b, val) if has else jb_str(b, "null")
 }
 
-@(private = "file", optimization_mode = "favor_size")
+@(optimization_mode = "favor_size")
 jb_field_i64 :: proc(b: ^[dynamic]u8, first: ^bool, key: string, val: i64) -> runtime.Allocator_Error {
 	jb_key(b, first, key) or_return
 	return jb_i64(b, val)
@@ -122,16 +148,31 @@ jb_field_opt_i64 :: proc(b: ^[dynamic]u8, first: ^bool, key: string, has: bool, 
 	return jb_i64(b, val) if has else jb_str(b, "null")
 }
 
-@(private = "file", optimization_mode = "favor_size")
+@(optimization_mode = "favor_size")
 jb_field_u64 :: proc(b: ^[dynamic]u8, first: ^bool, key: string, val: u64) -> runtime.Allocator_Error {
 	jb_key(b, first, key) or_return
 	return jb_u64(b, val)
 }
 
-@(private = "file", optimization_mode = "favor_size")
+@(optimization_mode = "favor_size")
 jb_field_bool :: proc(b: ^[dynamic]u8, first: ^bool, key: string, val: bool) -> runtime.Allocator_Error {
 	jb_key(b, first, key) or_return
 	return jb_bool(b, val)
+}
+
+@(optimization_mode = "favor_size")
+jb_steps :: proc(b: ^[dynamic]u8, steps: []tape.Step) -> runtime.Allocator_Error {
+	jb_byte(b, '[') or_return
+	for s, i in steps {
+		if i > 0 { jb_byte(b, ',') or_return }
+		#partial switch v in s {
+		case tape.Name:  jb_json_string(b, string(v)) or_return
+		case tape.Index: jb_i64(b, i64(v)) or_return
+		case tape.All:   jb_json_string(b, "*") or_return
+		case:            jb_str(b, "null") or_return
+		}
+	}
+	return jb_byte(b, ']')
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -574,8 +615,8 @@ inspect_dsv_json :: proc(
 	return nil
 }
 
-@(private = "file", rodata)
-INSPECT_FACT_NAMES := [tape.Fact_Kind]string{
+@(rodata)
+FACT_NAMES := [tape.Fact_Kind]string{
 	.Comment          = "comment",
 	.Comment_Inline   = "comment_inline",
 	.Comment_Foot     = "comment_foot",
@@ -800,7 +841,7 @@ inspect_generic_json :: proc(
 	for fk in tape.Fact_Kind {
 		if fk in present {
 			if fi > 0 { jb_byte(b, ',') or_return }
-			jb_json_string(b, INSPECT_FACT_NAMES[fk]) or_return
+			jb_json_string(b, FACT_NAMES[fk]) or_return
 			fi += 1
 		}
 	}

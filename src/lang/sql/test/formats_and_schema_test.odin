@@ -56,7 +56,7 @@ cross_format_stury_sql_eval :: proc(t: ^testing.T) {
 		buf := Str_Buf{rows = make([dynamic]string), alloc = context.allocator}
 		defer destroy_str_buf(&buf)
 		res := stury.sql_eval(prog, transmute([]u8)src, engine.spec_of_id(.Json), str_buf_emit, &buf)
-		defer stury.sql_eval_result_destroy(&res)
+		defer stury.query_result_destroy(&res)
 		testing.expect_value(t, res.err, stury.Query_Error.None)
 		testing.expect_value(t, len(buf.rows), len(want))
 		for w, i in want {
@@ -72,7 +72,7 @@ cross_format_stury_sql_eval :: proc(t: ^testing.T) {
 		buf := Str_Buf{rows = make([dynamic]string), alloc = context.allocator}
 		defer destroy_str_buf(&buf)
 		res := stury.sql_eval(prog, transmute([]u8)src, engine.spec_of_id(.Json), str_buf_emit, &buf, {framing = .Lines})
-		defer stury.sql_eval_result_destroy(&res)
+		defer stury.query_result_destroy(&res)
 		testing.expect_value(t, res.err, stury.Query_Error.None)
 		testing.expect_value(t, len(buf.rows), len(want))
 		for w, i in want {
@@ -88,7 +88,7 @@ cross_format_stury_sql_eval :: proc(t: ^testing.T) {
 		buf := Str_Buf{rows = make([dynamic]string), alloc = context.allocator}
 		defer destroy_str_buf(&buf)
 		res := stury.sql_eval(prog, transmute([]u8)src, engine.spec_of_id(.Csv), str_buf_emit, &buf, {framing = .Lines})
-		defer stury.sql_eval_result_destroy(&res)
+		defer stury.query_result_destroy(&res)
 		testing.expect_value(t, res.err, stury.Query_Error.None)
 		testing.expect_value(t, len(buf.rows), len(want))
 		for w, i in want {
@@ -104,7 +104,7 @@ cross_format_stury_sql_eval :: proc(t: ^testing.T) {
 		buf := Str_Buf{rows = make([dynamic]string), alloc = context.allocator}
 		defer destroy_str_buf(&buf)
 		res := stury.sql_eval(prog, transmute([]u8)src, engine.spec_of_id(.Yaml), str_buf_emit, &buf)
-		defer stury.sql_eval_result_destroy(&res)
+		defer stury.query_result_destroy(&res)
 		testing.expect_value(t, res.err, stury.Query_Error.None)
 		testing.expect_value(t, len(buf.rows), len(want))
 		for w, i in want {
@@ -124,7 +124,7 @@ cross_format_stury_sql_eval :: proc(t: ^testing.T) {
 		buf := Str_Buf{rows = make([dynamic]string), alloc = context.allocator}
 		defer destroy_str_buf(&buf)
 		res := stury.sql_eval(tprog, transmute([]u8)src, engine.spec_of_id(.Toml_1_0), str_buf_emit, &buf)
-		defer stury.sql_eval_result_destroy(&res)
+		defer stury.query_result_destroy(&res)
 		testing.expect_value(t, res.err, stury.Query_Error.None)
 		testing.expect_value(t, len(buf.rows), len(want))
 		for w, i in want {
@@ -144,7 +144,7 @@ cross_format_stury_sql_eval :: proc(t: ^testing.T) {
 		buf := Str_Buf{rows = make([dynamic]string), alloc = context.allocator}
 		defer destroy_str_buf(&buf)
 		res := stury.sql_eval(xprog, transmute([]u8)src, engine.spec_of_id(.Xml), str_buf_emit, &buf)
-		defer stury.sql_eval_result_destroy(&res)
+		defer stury.query_result_destroy(&res)
 		testing.expect_value(t, res.err, stury.Query_Error.None)
 		testing.expect_value(t, len(buf.rows), len(want))
 		for w, i in want {
@@ -167,7 +167,7 @@ cross_format_stury_sql_eval :: proc(t: ^testing.T) {
 		buf_cb := Str_Buf{rows = make([dynamic]string), alloc = context.allocator}
 		defer destroy_str_buf(&buf_cb)
 		res_cb := stury.sql_eval(prog, cb_bytes, engine.spec_of_id(.Cbor), str_buf_emit, &buf_cb)
-		defer stury.sql_eval_result_destroy(&res_cb)
+		defer stury.query_result_destroy(&res_cb)
 		testing.expect_value(t, res_cb.err, stury.Query_Error.None)
 		testing.expect_value(t, len(buf_cb.rows), len(want))
 
@@ -178,7 +178,7 @@ cross_format_stury_sql_eval :: proc(t: ^testing.T) {
 		buf_mp := Str_Buf{rows = make([dynamic]string), alloc = context.allocator}
 		defer destroy_str_buf(&buf_mp)
 		res_mp := stury.sql_eval(prog, mp_bytes, engine.spec_of_id(.Msgpack), str_buf_emit, &buf_mp)
-		defer stury.sql_eval_result_destroy(&res_mp)
+		defer stury.query_result_destroy(&res_mp)
 		testing.expect_value(t, res_mp.err, stury.Query_Error.None)
 		testing.expect_value(t, len(buf_mp.rows), len(want))
 	}
@@ -304,7 +304,7 @@ sql_columnar_agg_ci_errors_float_exact_and_unpivot_budget :: proc(t: ^testing.T)
 			buf := Str_Buf{rows = make([dynamic]string), alloc = context.allocator}
 			defer destroy_str_buf(&buf)
 			res := stury.sql_eval(prog, item.data, item.spec, str_buf_emit, &buf, {framing = .Elements})
-			defer stury.sql_eval_result_destroy(&res)
+			defer stury.query_result_destroy(&res)
 			testing.expect_value(t, res.err, stury.Query_Error.None)
 			testing.expect_value(t, len(buf.rows), len(want))
 			for w, i in want {
@@ -337,7 +337,7 @@ sql_columnar_agg_ci_errors_float_exact_and_unpivot_budget :: proc(t: ^testing.T)
 			buf := Str_Buf{rows = make([dynamic]string), alloc = context.allocator}
 			defer destroy_str_buf(&buf)
 			res := stury.sql_eval(prog, item.data, item.spec, str_buf_emit, &buf, {framing = .Elements})
-			defer stury.sql_eval_result_destroy(&res)
+			defer stury.query_result_destroy(&res)
 			testing.expect_value(t, res.err, stury.Query_Error.Failed)
 			testing.expectf(t, strings.contains(res.message, "SUM/AVG requires numeric values"), "got message %q", res.message)
 		}
@@ -369,14 +369,14 @@ sql_columnar_agg_ci_errors_float_exact_and_unpivot_budget :: proc(t: ^testing.T)
 			buf_eq := Str_Buf{rows = make([dynamic]string), alloc = context.allocator}
 			defer destroy_str_buf(&buf_eq)
 			res_eq := stury.sql_eval(prog_eq, item.data, item.spec, str_buf_emit, &buf_eq, {framing = .Elements})
-			defer stury.sql_eval_result_destroy(&res_eq)
+			defer stury.query_result_destroy(&res_eq)
 			testing.expect_value(t, res_eq.err, stury.Query_Error.None)
 			testing.expect_value(t, len(buf_eq.rows), 0)
 
 			buf_lt := Str_Buf{rows = make([dynamic]string), alloc = context.allocator}
 			defer destroy_str_buf(&buf_lt)
 			res_lt := stury.sql_eval(prog_lt, item.data, item.spec, str_buf_emit, &buf_lt, {framing = .Elements})
-			defer stury.sql_eval_result_destroy(&res_lt)
+			defer stury.query_result_destroy(&res_lt)
 			testing.expect_value(t, res_lt.err, stury.Query_Error.None)
 			testing.expect_value(t, len(buf_lt.rows), 2)
 		}
@@ -392,7 +392,7 @@ sql_columnar_agg_ci_errors_float_exact_and_unpivot_budget :: proc(t: ^testing.T)
 		buf := Str_Buf{rows = make([dynamic]string), alloc = context.allocator}
 		defer destroy_str_buf(&buf)
 		res := stury.sql_eval(prog, transmute([]u8)src, engine.spec_of_id(.Json), str_buf_emit, &buf, {budget = {steps = 5}})
-		defer stury.sql_eval_result_destroy(&res)
+		defer stury.query_result_destroy(&res)
 		testing.expect_value(t, res.err, stury.Query_Error.Exceeded)
 	}
 
@@ -422,7 +422,7 @@ sql_columnar_agg_ci_errors_float_exact_and_unpivot_budget :: proc(t: ^testing.T)
 			want_buf := Str_Buf{rows = make([dynamic]string), alloc = context.allocator}
 			defer destroy_str_buf(&want_buf)
 			jres := stury.sql_eval(prog, transmute([]u8)src, engine.spec_of_id(.Json), str_buf_emit, &want_buf)
-			defer stury.sql_eval_result_destroy(&jres)
+			defer stury.query_result_destroy(&jres)
 			testing.expect_value(t, jres.err, stury.Query_Error.None)
 			testing.expect(t, len(want_buf.rows) >= 2)
 
@@ -430,7 +430,7 @@ sql_columnar_agg_ci_errors_float_exact_and_unpivot_budget :: proc(t: ^testing.T)
 				got_buf := Str_Buf{rows = make([dynamic]string), alloc = context.allocator}
 				defer destroy_str_buf(&got_buf)
 				res := stury.sql_eval(prog, item.data, item.spec, str_buf_emit, &got_buf, {framing = .Elements})
-				defer stury.sql_eval_result_destroy(&res)
+				defer stury.query_result_destroy(&res)
 				testing.expect_value(t, res.err, stury.Query_Error.None)
 				testing.expect_value(t, len(got_buf.rows), len(want_buf.rows))
 				for w, i in want_buf.rows {

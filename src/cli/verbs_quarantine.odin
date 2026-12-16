@@ -849,3 +849,15 @@ quarantine_write_invalid :: proc(
 	}
 	return quarantine_emit_doc(qw, &tt, alloc)
 }
+
+@(private, optimization_mode = "favor_size")
+print_bad_records_skipped :: proc(osink: ^Out_Stream, stderr_w: io.Writer, count: u64, disp := "") {
+	if count == 0 || stderr_w.procedure == nil { return }
+	if osink != nil { _ = out_stream_flush(osink) }
+	s := "" if count == 1 else "s"
+	if disp != "" {
+		fmt.wprintf(stderr_w, "stury: %s: %d bad record%s skipped\n", disp, count, s)
+	} else {
+		fmt.wprintf(stderr_w, "stury: %d bad record%s skipped\n", count, s)
+	}
+}

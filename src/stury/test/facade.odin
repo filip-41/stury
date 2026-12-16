@@ -307,14 +307,14 @@ universal_diff_schema_and_edit :: proc(t: ^testing.T) {
 }
 
 @(private = "file")
-expect_jq :: proc(t: ^testing.T, expr: string, src: []u8, spec: stury.Spec, want: []string, opts := stury.Jq_Run_Options{}, want_err := stury.Query_Error.None, loc := #caller_location) {
+expect_jq :: proc(t: ^testing.T, expr: string, src: []u8, spec: stury.Spec, want: []string, opts := stury.Query_Options{}, want_err := stury.Query_Error.None, loc := #caller_location) {
 	prog, errs := stury.jq_compile(expr)
 	testing.expect_value(t, len(errs), 0, loc = loc)
 	defer stury.jq_destroy(prog)
 	col: Test_Collect
 	defer test_collect_destroy(&col)
 	res := stury.jq_run(prog, src, spec, test_emit, &col, opts)
-	defer stury.jq_run_result_destroy(&res)
+	defer stury.query_result_destroy(&res)
 	testing.expect_value(t, res.err, want_err, loc = loc)
 	if want_err == .None {
 		assert_items_equal(t, col.items[:], want, loc = loc)
@@ -322,7 +322,7 @@ expect_jq :: proc(t: ^testing.T, expr: string, src: []u8, spec: stury.Spec, want
 }
 
 @(private = "file")
-expect_jp :: proc(t: ^testing.T, expr: string, src: []u8, spec: stury.Spec, want: []string, want_paths: []string = nil, opts := stury.Jsonpath_Eval_Options{}, limit := 0, want_err := stury.Query_Error.None, want_emitted := u64(0), check_emitted := false, loc := #caller_location) {
+expect_jp :: proc(t: ^testing.T, expr: string, src: []u8, spec: stury.Spec, want: []string, want_paths: []string = nil, opts := stury.Query_Options{}, limit := 0, want_err := stury.Query_Error.None, want_emitted := u64(0), check_emitted := false, loc := #caller_location) {
 	prog, cerr := stury.jsonpath_compile(expr)
 	testing.expect_value(t, cerr.kind, .None, loc = loc)
 	defer stury.jsonpath_destroy(prog)
@@ -561,7 +561,7 @@ facade_unified_destroy_overlay_helpers_and_emit_types :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	// Exported emit proc types and unified `stury.destroy` across query, schema, diff, and overlay handles.
-	jq_fn: stury.Jq_Emit_Proc = proc(_: rawptr, _: []u8) -> bool { return true }
+	jq_fn: stury.Query_Emit_Proc = proc(_: rawptr, _: []u8) -> bool { return true }
 	jp_fn: stury.Jsonpath_Emit_Proc = proc(_: rawptr, _: []u8, _: string) -> bool { return true }
 
 	jqp, jq_errs := stury.jq_compile(".")

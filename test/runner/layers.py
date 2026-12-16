@@ -44,6 +44,7 @@ TOP_EDGES = {
 }
 CLI_ALLOWED_LIB = {
     "lib/base/sort",
+    "lib/base/spell",
     "lib/core/tape",
     "lib/query",
     "lib/schema/schema",

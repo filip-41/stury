@@ -260,7 +260,6 @@ help_topics_hidden_flags_and_flag_migrations :: proc(t: ^testing.T) {
 			want:  string,
 		}
 		for mc in ([?]Mig_Case{
-			{{"--merge-keys", "-c", "."}, "a: 1\n", "--from yaml:merge"},
 			{{"diff", "--patch", a_p, b_p}, nil, "--emit-patch"},
 			{{"diff", "--merge-patch", a_p, b_p}, nil, "--emit-merge-patch"},
 			{{"diff", "--schema", a_p, b_p}, nil, "schema diff"},

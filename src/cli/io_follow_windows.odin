@@ -6,10 +6,9 @@ import "core:os"
 import "core:strings"
 import "core:sync"
 import "core:sys/windows"
-import "core:time"
 
 @(private)
-Follow_Sig_State :: struct {
+Stop_Sig_State :: struct {
 	installed: bool,
 }
 
@@ -23,37 +22,41 @@ follow_ctrl_handler :: proc "system" (kind: windows.DWORD) -> windows.BOOL {
 }
 
 @(private, optimization_mode = "favor_size")
-follow_install_stop_signals :: proc() -> (st: Follow_Sig_State) {
-	if windows.SetConsoleCtrlHandler(follow_ctrl_handler, true) {
+win_install_ctrl :: proc(handler: windows.PHANDLER_ROUTINE) -> (st: Stop_Sig_State) {
+	if windows.SetConsoleCtrlHandler(handler, true) {
 		st.installed = true
 	}
 	return st
 }
 
 @(private, optimization_mode = "favor_size")
-follow_restore_stop_signals :: proc(st: ^Follow_Sig_State) {
+win_restore_ctrl :: proc(st: ^Stop_Sig_State, handler: windows.PHANDLER_ROUTINE) {
 	if st != nil && st.installed {
-		_ = windows.SetConsoleCtrlHandler(follow_ctrl_handler, false)
+		_ = windows.SetConsoleCtrlHandler(handler, false)
 		st.installed = false
 	}
 }
 
 @(private, optimization_mode = "favor_size")
-follow_sleep_poll :: proc(ms: i32) {
-	if ms > 0 {
-		time.sleep(time.Duration(ms) * time.Millisecond)
-	}
+follow_install_stop_signals :: proc() -> Stop_Sig_State {
+	return win_install_ctrl(follow_ctrl_handler)
+}
+
+@(private, optimization_mode = "favor_size")
+follow_restore_stop_signals :: proc(st: ^Stop_Sig_State) {
+	win_restore_ctrl(st, follow_ctrl_handler)
 }
 
 @(private, optimization_mode = "favor_size")
 follow_fd_ready :: proc(f: ^os.File, ms: i32) -> (ready, interrupted: bool) {
+	if f == nil { return false, false }
 	held: u32
 	h := windows.HANDLE(os.fd(f))
 	if !windows.PeekNamedPipe(h, nil, 0, nil, &held, nil) || held > 0 {
 		return true, false
 	}
 	if ms > 0 {
-		time.sleep(time.Duration(ms) * time.Millisecond)
+		follow_sleep_poll(ms)
 		if !windows.PeekNamedPipe(h, nil, 0, nil, &held, nil) || held > 0 {
 			return true, false
 		}
@@ -62,7 +65,7 @@ follow_fd_ready :: proc(f: ^os.File, ms: i32) -> (ready, interrupted: bool) {
 }
 
 @(private = "file", optimization_mode = "favor_size")
-follow_handle_identity :: proc(h: windows.HANDLE) -> Follow_File_Id {
+follow_handle_identity :: proc(h: windows.HANDLE) -> File_Identity {
 	if h == nil || h == windows.INVALID_HANDLE_VALUE {
 		return {}
 	}
@@ -78,7 +81,7 @@ follow_handle_identity :: proc(h: windows.HANDLE) -> Follow_File_Id {
 }
 
 @(private, optimization_mode = "favor_size")
-follow_fd_identity :: proc(f: ^os.File) -> Follow_File_Id {
+fd_identity :: proc(f: ^os.File) -> File_Identity {
 	if f == nil {
 		return {}
 	}
@@ -86,7 +89,7 @@ follow_fd_identity :: proc(f: ^os.File) -> Follow_File_Id {
 }
 
 @(private, optimization_mode = "favor_size")
-follow_path_identity :: proc(path: string, alloc: runtime.Allocator) -> Follow_File_Id {
+path_identity :: proc(path: string, alloc: runtime.Allocator) -> File_Identity {
 	if path == "" || strings.index_byte(path, 0) >= 0 {
 		return {}
 	}
@@ -110,16 +113,6 @@ follow_path_identity :: proc(path: string, alloc: runtime.Allocator) -> Follow_F
 	}
 	defer windows.CloseHandle(h)
 	return follow_handle_identity(h)
-}
-
-@(private, optimization_mode = "favor_size")
-follow_is_eintr :: proc(_: os.Error) -> bool {
-	return false
-}
-
-@(private, optimization_mode = "favor_size")
-follow_is_named_fifo :: proc(_: string, _: ^os.File) -> bool {
-	return false
 }
 
 @(private, optimization_mode = "favor_size")

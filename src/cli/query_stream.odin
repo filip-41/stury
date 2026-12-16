@@ -26,7 +26,8 @@ open_query_byte_stream :: proc(p: string, stdin_override: Maybe([]u8), osink: ^O
 open_json_streamer :: proc(js: ^Json_Streamer, o: ^Options, p, disp: string, fr: engine.Framing, stdin_override: Maybe([]u8), osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator) -> (ok: bool, data_err: bool) {
 	bs, bok := open_query_byte_stream(p, stdin_override, osink, stderr_w, alloc)
 	if !bok { return false, false }
-	dok, comp_err := byte_stream_decompress_if_needed(&bs, disp, o.budget.memory, stderr_w, false, p, opts = o, spec_hint = engine.spec_of_id(.Json))
+	bs.max_buf = o.budget.memory
+	dok, comp_err := byte_stream_decompress_if_needed(&bs, disp, o.budget.memory, stderr_w, p, opts = o, spec_hint = engine.spec_of_id(.Json))
 	if !dok {
 		byte_stream_close(&bs)
 		return false, comp_err
@@ -43,19 +44,64 @@ make_sanitized_text_val :: proc(h: ^query.Heap, raw: []u8, alloc: runtime.Alloca
 	return v, st
 }
 
+// Rebuilds one DSV data row against its header inside reusable `comb_buf`, rebasing any tape error.
+@(private, optimization_mode = "favor_size")
+build_dsv_row_doc :: proc(
+	comb_buf: ^[dynamic]u8, hdr, row: []u8, sp: engine.Spec, ro: tape.Options, alloc: runtime.Allocator,
+) -> (doc: tape.Document, err: tape.Error, in_row, oom: bool) {
+	clear(comb_buf)
+	hdr_len := len(hdr)
+	if hdr_len > 0 {
+		if _, aerr := append(comb_buf, ..hdr); aerr != nil { return {}, nil, false, true }
+		if hdr[hdr_len - 1] != '\n' {
+			if _, aerr := append(comb_buf, '\n'); aerr != nil { return {}, nil, false, true }
+			hdr_len += 1
+		}
+	}
+	if _, aerr := append(comb_buf, ..row); aerr != nil { return {}, nil, false, true }
+	d, berr := engine.build(comb_buf[:], sp, ro, alloc)
+	if berr != nil {
+		adj_err, row_hit := rebase_tape_err(berr, u64(hdr_len))
+		return {}, adj_err, row_hit, false
+	}
+	return d, nil, false, false
+}
+
 @(private)
-adjust_dsv_hdr_err :: proc "contextless" (err: tape.Error, hdr_len: u64) -> (adj: tape.Error, in_row: bool) {
-	if f, is_f := err.(tape.Fault); is_f && f.at != tape.NO_BYTE {
-		if f.at < hdr_len { return err, false }
-		f.at -= hdr_len
-		return f, true
+validate_or_refuse_dups :: proc(src: []u8, sp: engine.Spec, ro: tape.Options, alloc: runtime.Allocator) -> tape.Error {
+	if ro.dups == .Refuse {
+		doc, berr := engine.build(src, sp, ro, alloc)
+		if berr == nil { tape.destroy_document(&doc) }
+		return berr
 	}
-	if ex, is_ex := err.(tape.Exceeded); is_ex && ex.at != tape.NO_BYTE {
-		if ex.at < hdr_len { return err, false }
-		ex.at -= hdr_len
-		return ex, true
+	return engine.validate(src, sp, ro, alloc)
+}
+
+@(private)
+rebase_tape_err :: proc "contextless" (err: tape.Error, base: u64) -> (adj: tape.Error, in_range: bool) {
+	adj = err
+	at: ^u64
+	#partial switch &e in adj {
+	case tape.Fault:    at = &e.at
+	case tape.Exceeded: at = &e.at
 	}
-	return err, true
+	if at != nil && at^ != tape.NO_BYTE {
+		if at^ < base { return err, false }
+		at^ -= base
+	}
+	return adj, true
+}
+
+@(private, optimization_mode = "favor_size")
+set_doc_origin :: proc(doc: ^tape.Document, origin: tape.Origin) {
+	if doc.ext == nil {
+		ext, err := tape.ext_make({}, doc.allocator)
+		if err != nil {
+			return
+		}
+		doc.ext = ext
+	}
+	doc.ext.origin = origin
 }
 
 @(private)
@@ -91,7 +137,7 @@ explain_and_pin_serial_records :: proc(
 	dec.whys += {.Records_Framing}
 	if dec_out != nil { dec_out^ = dec }
 	if o.explain { explain_decision(stderr_w, plan, &dec, alloc) }
-	return plan_pin_apply(pin, &dec, stderr_w, alloc, defer_write = o.explain_analyze && pin != nil && pin.out_path != "")
+	return plan_pin_apply(pin, &dec, stderr_w, alloc, defer_write = dec_out != nil && o.explain_analyze && pin != nil && pin.out_path != "")
 }
 
 // Evaluates one streamed record `raw` with optional partial `demand` (staging output so `.Tainted`
@@ -144,6 +190,56 @@ exec_record_staged :: proc(
 }
 
 @(private = "file")
+report_stdin_read_err :: proc(osink: ^Out_Stream, stderr_w: io.Writer, err: os.Error) -> int {
+	if osink != nil { _ = out_stream_flush(osink) }
+	if stderr_w.procedure != nil {
+		fmt.wprintf(stderr_w, "stury: error: reading stdin: %s\n", format_os_error(err))
+	}
+	return EXIT_USAGE
+}
+
+@(private = "file")
+report_stream_mem_budget :: proc(osink: ^Out_Stream, stderr_w: io.Writer) -> int {
+	if osink != nil { _ = out_stream_flush(osink) }
+	if stderr_w.procedure != nil {
+		fmt.wprintln(stderr_w, "stury: budget exceeded: memory limit exceeded (--max-memory)")
+	}
+	return EXIT_RUNTIME
+}
+
+@(private)
+open_stdin_byte_stream :: proc(
+	o: ^Options,
+	sp: engine.Spec,
+	strip_bom: bool,
+	osink: ^Out_Stream,
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+) -> (bs: Byte_Stream, ok: bool, data_err: bool) {
+	bs, ok = byte_stream_open("-", nil, stderr_w, alloc)
+	if !ok { return {}, false, false }
+	bs.flush_before_read = osink
+	bs.max_buf = o.budget.memory
+	if dok, cerr := byte_stream_decompress_if_needed(&bs, "<stdin>", o.budget.memory, stderr_w, "-", opts = o, spec_hint = sp); !dok {
+		byte_stream_close(&bs)
+		return {}, false, cerr
+	}
+	if strip_bom {
+		if berr := byte_stream_strip_leading_bom(&bs); berr != nil {
+			byte_stream_close(&bs)
+			_ = report_stdin_read_err(osink, stderr_w, berr)
+			return {}, false, false
+		}
+		if bs.budget_exceeded {
+			byte_stream_close(&bs)
+			_ = report_stream_mem_budget(osink, stderr_w)
+			return {}, false, true
+		}
+	}
+	return bs, true, false
+}
+
+@(private = "file")
 stream_stdin_dsv :: proc(
 	o: ^Options,
 	cfg: ^Render_Config,
@@ -157,24 +253,13 @@ stream_stdin_dsv :: proc(
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
 ) -> (handled, had_bad: bool, exit_code: int) {
-	if !ensure_tab_writer(o, cfg, worker, osink, alloc) { return true, false, EXIT_RUNTIME }
-	bs, ok := byte_stream_open("-", nil, stderr_w, alloc)
-	if !ok { return true, false, EXIT_USAGE }
-	defer byte_stream_close(&bs)
-	bs.max_buf = o.budget.memory
-	bs.flush_before_read = osink
-
+	if !ensure_tab_writer(o, cfg, worker, alloc) { return true, false, EXIT_RUNTIME }
 	if pcode := explain_and_pin_serial_records(o, plan, sp, .Lines, false, pin, stderr_w, alloc); pcode != EXIT_OK {
 		return true, false, pcode
 	}
-
-	if dok, comp_err := byte_stream_decompress_if_needed(&bs, "<stdin>", o.budget.memory, stderr_w, false, "-", opts = o, spec_hint = sp); !dok {
-		return true, false, EXIT_RUNTIME if comp_err else EXIT_USAGE
-	}
-	if berr := byte_stream_strip_leading_bom(&bs); berr != nil {
-		fmt.wprintf(stderr_w, "stury: error: reading stdin: %s\n", format_os_error(berr))
-		return true, false, EXIT_USAGE
-	}
+	bs, ok, comp_err := open_stdin_byte_stream(o, sp, true, osink, stderr_w, alloc)
+	if !ok { return true, false, EXIT_RUNTIME if comp_err else EXIT_USAGE }
+	defer byte_stream_close(&bs)
 
 	is_csv := e.id == .Csv
 	row_buf := make([dynamic]u8, 0, 1024, alloc)
@@ -184,73 +269,51 @@ stream_stdin_dsv :: proc(
 	comb_buf := make([dynamic]u8, 0, 1024, alloc)
 	defer delete(comb_buf)
 
+	sh := sh_of(worker)
+	wex := cw_extra(worker)
 	lines_before := i64(0)
 	hdr_start_line := i64(0)
 	ro := read_opts_of(o, sp, nil, xml_transcoded = bs.transcoded)
+	if o.budget.memory > 0 { ro.scratch = sh.budget_alloc }
 	lazy_q := .Bare_Quote in o.dsv_tolerate
 	dsv_delim := o.dsv_in.delimiter if o.dsv_in.delimiter != 0 else (u8('\t') if e.id == .Tsv else u8(','))
-	if !o.dsv_in.no_header {
-		for {
-			has, hstart, rerr := byte_stream_next_dsv_row(&bs, is_csv, &row_buf, &lines_before, lazy_quotes = lazy_q, delim = dsv_delim, comment = o.dsv_in.comment)
-			if bs.budget_exceeded {
-				_ = out_stream_flush(osink)
-				fmt.wprintln(stderr_w, "stury: budget exceeded: memory limit exceeded (--max-memory)")
-				return true, false, EXIT_RUNTIME
-			}
-			if rerr != nil {
-				fmt.wprintf(stderr_w, "stury: error: reading stdin: %s\n", format_os_error(rerr))
-				return true, false, EXIT_USAGE
-			}
-			if !has { return true, false, EXIT_OK }
-			out_stream_note_input(osink, u64(len(row_buf)))
-			if len(bytes.trim_space(row_buf[:])) == 0 { continue }
-			if o.dsv_in.comment != 0 && len(row_buf) > 0 && row_buf[0] == o.dsv_in.comment {
-				continue
-			}
-			hdr_start_line = hstart
-			append(&hdr_buf, ..row_buf[:])
-			if len(hdr_buf) == 0 || hdr_buf[len(hdr_buf) - 1] != '\n' {
-				append(&hdr_buf, '\n')
-			}
-			if ro.dups == .Refuse {
-				hdoc, hberr := engine.build(hdr_buf[:], sp, ro, alloc)
-				if hberr != nil {
-					_ = out_stream_flush(osink)
-					_ = print_tape_error(stderr_w, "<stdin>", hberr, hdr_buf[:], sp, line_offset = hdr_start_line)
-					return true, false, EXIT_RUNTIME
-				}
-				tape.destroy_document(&hdoc)
-			}
-			break
-		}
-	}
+	need_hdr := !o.dsv_in.no_header
 
 	rec_no := i64(0)
 	had_runtime_err := false
 	for {
-		has, start_line, rerr := byte_stream_next_dsv_row(&bs, is_csv, &row_buf, &lines_before, lazy_quotes = lazy_q, delim = dsv_delim, comment = o.dsv_in.comment)
-		if bs.budget_exceeded {
-			_ = out_stream_flush(osink)
-			fmt.wprintln(stderr_w, "stury: budget exceeded: memory limit exceeded (--max-memory)")
-			return true, false, EXIT_RUNTIME
-		}
-		if rerr != nil {
-			_ = out_stream_flush(osink)
-			fmt.wprintf(stderr_w, "stury: error: reading stdin: %s\n", format_os_error(rerr))
-			return true, false, EXIT_USAGE
-		}
+		has, start_line, rerr := byte_stream_next_dsv_row(&bs, is_csv, &row_buf, &lines_before, lazy_quotes = lazy_q, delim = dsv_delim)
+		if bs.budget_exceeded { return true, false, report_stream_mem_budget(osink, stderr_w) }
+		if rerr != nil { return true, false, report_stdin_read_err(osink, stderr_w, rerr) }
 		if !has { break }
 		out_stream_note_input(osink, u64(len(row_buf)))
 		if len(bytes.trim_space(row_buf[:])) == 0 { continue }
-		if o.dsv_in.comment != 0 && row_buf[0] == o.dsv_in.comment { continue }
+		if need_hdr {
+			need_hdr = false
+			hdr_start_line = start_line
+			if _, aerr := append(&hdr_buf, ..row_buf[:]); aerr != nil {
+				_ = out_stream_flush(osink)
+				fmt.wprintln(stderr_w, "stury: error: out of memory")
+				return true, false, EXIT_RUNTIME
+			}
+			if ro.dups == .Refuse {
+				if hberr := validate_or_refuse_dups(hdr_buf[:], sp, ro, alloc); hberr != nil {
+					_ = out_stream_flush(osink)
+					_ = print_tape_error(stderr_w, "<stdin>", hberr, hdr_buf[:], sp, line_offset = hdr_start_line)
+					return true, false, EXIT_RUNTIME
+				}
+			}
+			continue
+		}
 
-		clear(&comb_buf)
-		if len(hdr_buf) > 0 { append(&comb_buf, ..hdr_buf[:]) }
-		append(&comb_buf, ..row_buf[:])
-		doc, berr := engine.build(comb_buf[:], sp, ro, alloc)
-		if berr != nil {
+		doc, adj_err, in_row, comb_oom := build_dsv_row_doc(&comb_buf, hdr_buf[:], row_buf[:], sp, ro, alloc)
+		if comb_oom {
 			_ = out_stream_flush(osink)
-			adj_err, in_row := adjust_dsv_hdr_err(berr, u64(len(hdr_buf)))
+			fmt.wprintln(stderr_w, "stury: error: out of memory")
+			return true, false, EXIT_RUNTIME
+		}
+		if adj_err != nil {
+			_ = out_stream_flush(osink)
 			_ = print_tape_error(stderr_w, "<stdin>", adj_err, row_buf[:] if in_row else hdr_buf[:], sp, line_offset = start_line if in_row else hdr_start_line)
 			return true, false, EXIT_RUNTIME
 		}
@@ -258,13 +321,13 @@ stream_stdin_dsv :: proc(
 		dv, ds := query.document_value(&worker.h, doc, owned = true)
 		if ds != .Ok {
 			tape.destroy_document(&doc)
+			_ = out_stream_flush(osink)
+			if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
 			return true, false, EXIT_RUNTIME
 		}
 		row_val, has_row := take_first_row(&worker.h, dv)
 		if !has_row { continue }
 
-		sh := sh_of(worker)
-		wex := cw_extra(worker)
 		meta := engine.Record_Meta{file_index = 0, file_path = "<stdin>", record_index = u64(rec_no - 1), raw_bytes = row_buf[:]}
 		wex.file_name, wex.hook_ctx.file_path, wex.hook_ctx.line_number = "<stdin>", "<stdin>", start_line + 1
 		ee: engine.Exec_Error
@@ -273,25 +336,13 @@ stream_stdin_dsv :: proc(
 			query.release(&worker.h, row_val)
 		} else {
 			ee = stury.session_run_jq_value(worker, &worker.run, row_val, meta, emit, true)
+			stury.session_merge_outcome(&sh.session, worker, stury.order_key_of(meta), ee, true)
 		}
-		if ee != .None {
-			sync.mutex_lock(&sh.merge_lock)
-			if sh.merge.err_msg != "" { delete(sh.merge.err_msg, sh.locked_alloc) }
-			sh.merge.has_err, sh.merge.err_msg = false, ""
-			sync.mutex_unlock(&sh.merge_lock)
+		row_err := false
+		if stop, scode := handle_stream_exec_outcome(o, sh, worker, osink, ee, row_buf[:], sp, &row_err, stderr_w, alloc); stop {
+			return true, false, scode
 		}
-		stury.session_merge_outcome(&sh.session, worker, stury.order_key_of(meta), ee, true)
-		if ee == .Halted { return true, false, emit_halt_outcome(sh, worker, osink, stderr_w) }
-		if osink.failed { return true, false, report_out_stream_error(osink, stderr_w) }
-		if ee == .Stopped { return true, false, EXIT_OK }
-		if ee != .None {
-			_ = out_stream_flush(osink)
-			_ = handle_shared_result(o, sh, {err = ee}, "<stdin>", row_buf[:], sp, stderr_w, alloc)
-			if ee == .Write_Error || ee == .No_Memory {
-				return true, false, EXIT_RUNTIME
-			}
-			had_runtime_err = true
-		}
+		if row_err { had_runtime_err = true }
 	}
 	return true, false, EXIT_RUNTIME if had_runtime_err else EXIT_OK
 }
@@ -311,25 +362,12 @@ seq_is_cut_number :: proc(span: []u8, sp: engine.Spec, ro: tape.Options, alloc: 
 	if last_b == ' ' || last_b == '\t' || last_b == '\r' || last_b == '\n' { return false }
 	trimmed := bytes.trim_left_space(span)
 	if len(trimmed) == 0 { return false }
-	if already_valid {
-		s := string(trimmed)
-		if s == "Infinity" || s == "+Infinity" || s == "-Infinity" || s == "NaN" || s == "+NaN" || s == "-NaN" {
-			return true
-		}
-		first := trimmed[0]
-		if first != '-' && first != '+' && (first < '0' || first > '9') { return false }
-		for c in trimmed {
-			switch c {
-			case '0' ..= '9', '-', '+', '.', 'e', 'E', 'a' ..= 'f', 'A' ..= 'F', 'x', 'X':
-			case:
-				return false
-			}
-		}
-		return true
-	}
 	first := trimmed[0]
-	if first != '-' && (first < '0' || first > '9') { return false }
-	return engine.validate(span, sp, ro, alloc) == nil
+	if first != '-' && first != '+' && (first < '0' || first > '9') && first != 'N' && first != 'I' { return false }
+	if already_valid { return true }
+	vro := ro
+	vro.dups = .Default
+	return engine.validate(span, sp, vro, alloc) == nil
 }
 
 // Collects the complete leading values of a `--seq` span via concatenated records, stopping at the first
@@ -384,6 +422,7 @@ report_stream_bad_record :: proc(
 	located_off: u64 = 0,
 	err_src: []u8 = nil,
 	err_line_offset_override: Maybe(i64) = nil,
+	flush_inband := false,
 ) {
 	if osink != nil { _ = out_stream_flush(osink) }
 	psrc_print := err_src if len(err_src) > 0 else rec
@@ -399,6 +438,7 @@ report_stream_bad_record :: proc(
 	}
 	if inband_stream_errors(o) {
 		_ = stream_error_write_bad(osink, rec_no, disp, err, rec, sp, alloc, redact = len(o.redact_paths) > 0, seq = seq_out, place_src = place_src, place_off = place_off, line_offset = line_offset, col_offset = col_offset)
+		if flush_inband && osink != nil { _ = out_stream_flush(osink) }
 	}
 }
 
@@ -464,11 +504,11 @@ stream_stdin_delim :: proc(
 	sh := sh_of(worker)
 	wex := cw_extra(worker)
 	if plan != nil && .Inputs in sh.serial_flags { return false, false, EXIT_OK }
-	sp, fr := detect_file_spec(o, "-")
+	sp, fr, explicit_spec := detect_file_spec_info(o, "-", alloc)
 	e, _ := engine.entry_of_spec(sp)
 	is_pipe := !stdin_is_regular(alloc)
 	if e.tabular {
-		if sh.lang == .Jsonpath || !is_pipe || o.skip_bad || needs_provenance(o) || o.dsv_in.comment != 0 { return false, false, EXIT_OK }
+		if sh.lang == .Jsonpath || !is_pipe || o.skip_bad || o.explain_analyze || needs_provenance(o) || o.dsv_in.comment != 0 { return false, false, EXIT_OK }
 		return stream_stdin_dsv(o, cfg, plan, worker, osink, emit, pin, sp, e, stderr_w, alloc)
 	}
 	is_json_pipe := e.id == .Json && fr == .Single && is_pipe && !needs_provenance(o)
@@ -476,7 +516,7 @@ stream_stdin_delim :: proc(
 	if sh.lang == .Sql {
 		worker.sql_framed = fr == .Lines || fr == .Seq
 	}
-	if !ensure_tab_writer(o, cfg, worker, osink, alloc) { return true, false, EXIT_RUNTIME }
+	if !ensure_tab_writer(o, cfg, worker, alloc) { return true, false, EXIT_RUNTIME }
 	bs, ok := byte_stream_open("-", nil, stderr_w, alloc)
 	if !ok { return true, false, EXIT_USAGE }
 	defer byte_stream_close(&bs)
@@ -485,15 +525,8 @@ stream_stdin_delim :: proc(
 	tab_flush_ctx := Tab_Flush_Ctx{w = worker, osink = osink, stderr_w = stderr_w, alloc = alloc}
 	tab_flush_fn :: proc(d: rawptr) {
 		tc := (^Tab_Flush_Ctx)(d)
-		tex := cw_extra(tc.w)
-		if tex.tw != nil && tex.pipe_tab_dirty {
-			code := finish_tab_writer(tc.w, tc.osink, tc.stderr_w, tc.alloc)
-			tex.pipe_tab_dirty = false
-			if code != EXIT_OK {
-				if tc.err_code == EXIT_OK { tc.err_code = code }
-			} else {
-				tex.pipe_tab_headed = true
-			}
+		if code := flush_pipe_tab(tc.w, tc.osink, tc.stderr_w, tc.alloc); code != EXIT_OK && tc.err_code == EXIT_OK {
+			tc.err_code = code
 		}
 	}
 	if is_pipe {
@@ -508,16 +541,14 @@ stream_stdin_delim :: proc(
 		!needs_provenance(o) && o.dups != .All && o.dups != .Refuse && o.dups != .First && !sh.needs_overlay &&
 		len(plan.serial_why) == 0 && !cfg.to_tabular && cfg.to_render == .None
 
-	need_pipe_probe := is_json_pipe && !file_spec_is_explicit(o, "-", alloc)
+	need_pipe_probe := is_json_pipe && !explicit_spec
 	if need_pipe_probe {
-		if dok, comp_err := byte_stream_decompress_if_needed(&bs, "<stdin>", o.budget.memory, stderr_w, false, "-", opts = o, spec_hint = nil); !dok {
+		if dok, comp_err := byte_stream_decompress_if_needed(&bs, "<stdin>", o.budget.memory, stderr_w, "-", opts = o, spec_hint = nil); !dok {
 			return true, false, EXIT_RUNTIME if comp_err else EXIT_USAGE
 		}
 		pe, pfr, was_probed, perr := byte_stream_probe_format(&bs, alloc)
-		if perr != nil {
-			fmt.wprintf(stderr_w, "stury: error: reading stdin: %s\n", format_os_error(perr))
-			return true, false, EXIT_USAGE
-		}
+		if bs.budget_exceeded { return true, false, report_stream_mem_budget(osink, stderr_w) }
+		if perr != nil { return true, false, report_stdin_read_err(osink, stderr_w, perr) }
 		if was_probed {
 			b, drain_ok, drain_data_err := byte_stream_take_drained(&bs, "<stdin>", o.budget.memory, stderr_w, alloc)
 			if !drain_ok {
@@ -546,9 +577,7 @@ stream_stdin_delim :: proc(
 				fcode := handle_shared_result(o, sh, res, "<stdin>", b, probed_sp, stderr_w, alloc)
 				return true, res.bad_records > 0, fcode
 			}
-			if res.bad_records > 0 && o.skip_bad && stderr_w.procedure != nil {
-				fmt.wprintf(stderr_w, "stury: %d bad record%s skipped\n", res.bad_records, "" if res.bad_records == 1 else "s")
-			}
+			if o.skip_bad { print_bad_records_skipped(osink, stderr_w, u64(res.bad_records)) }
 			return true, res.bad_records > 0, EXIT_OK
 		}
 	}
@@ -570,14 +599,17 @@ stream_stdin_delim :: proc(
 	// Strip a single leading UTF-8 BOM at byte 0 of the stream (for NDJSON, --seq, and JSON pipe).
 	// Any BOM appearing later in the stream is rejected as invalid JSON.
 	if !need_pipe_probe {
-		if dok, comp_err := byte_stream_decompress_if_needed(&bs, "<stdin>", o.budget.memory, stderr_w, false, "-", opts = o, spec_hint = sp); !dok {
+		if dok, comp_err := byte_stream_decompress_if_needed(&bs, "<stdin>", o.budget.memory, stderr_w, "-", opts = o, spec_hint = sp); !dok {
 			return true, false, EXIT_RUNTIME if comp_err else EXIT_USAGE
 		}
 	}
 	if berr := byte_stream_strip_leading_bom(&bs); berr != nil {
-		fmt.wprintf(stderr_w, "stury: error: reading stdin: %s\n", format_os_error(berr))
-		return true, false, EXIT_USAGE
+		return true, false, report_stdin_read_err(osink, stderr_w, berr)
 	}
+	if bs.budget_exceeded { return true, false, report_stream_mem_budget(osink, stderr_w) }
+
+	ro := read_opts_of(o, sp, nil, xml_transcoded = bs.transcoded)
+	if o.budget.memory > 0 { ro.scratch = sh.budget_alloc }
 
 	delim := u8(0x1e) if fr == .Seq else '\n'
 	span_buf := make([dynamic]u8, 0, 1024, alloc)
@@ -595,7 +627,7 @@ stream_stdin_delim :: proc(
 	nl_inc := i64(1 if fr == .Lines else 0)
 	last_had_err := false
 	cur_runner := runner
-	can_par_batch := sh.lang == .Jq && fr == .Lines && !is_json_pipe && (cur_runner != nil || (parallel_allowed && lazy_pool != nil)) &&
+	can_par_batch := sh.lang == .Jq && fr == .Lines && (cur_runner != nil || (parallel_allowed && lazy_pool != nil)) &&
 		!needs_provenance(o) && !o.skip_bad && !o.unbuffered &&
 		o.dups != .All && o.dups != .Refuse && o.dups != .First &&
 		!cfg.to_tabular && cfg.to_render == .None && !cfg.to_columnar && !cfg.one_doc && !cfg.to_non_json &&
@@ -617,13 +649,8 @@ stream_stdin_delim :: proc(
 					break
 				}
 			}
-			if tab_flush_ctx.err_code != EXIT_OK {
-				return true, bad_cnt > 0, tab_flush_ctx.err_code
-			}
 			if bs.err != nil {
-				_ = out_stream_flush(osink)
-				fmt.wprintf(stderr_w, "stury: error: reading stdin: %s\n", format_os_error(bs.err))
-				return true, bad_cnt > 0, EXIT_USAGE
+				return true, bad_cnt > 0, report_stdin_read_err(osink, stderr_w, bs.err)
 			}
 			rem := byte_stream_unread(&bs)
 			if len(rem) == 0 && bs.eof {
@@ -708,15 +735,16 @@ stream_stdin_delim :: proc(
 			span = span_buf[:]
 			had_delim = true
 		} else {
-			has, had_delim, rerr = byte_stream_next_delim_span(&bs, delim, &span, &span_buf, false)
+			has, had_delim, rerr = byte_stream_next_delim_span(&bs, delim, &span, &span_buf)
 		}
 		if tab_flush_ctx.err_code != EXIT_OK {
 			return true, bad_cnt > 0, tab_flush_ctx.err_code
 		}
+		if bs.budget_exceeded {
+			return true, bad_cnt > 0, report_stream_mem_budget(osink, stderr_w)
+		}
 		if rerr != nil {
-			_ = out_stream_flush(osink)
-			fmt.wprintf(stderr_w, "stury: error: reading stdin: %s\n", format_os_error(rerr))
-			return true, bad_cnt > 0, EXIT_USAGE
+			return true, bad_cnt > 0, report_stdin_read_err(osink, stderr_w, rerr)
 		}
 		if !has { break }
 		if !is_json_pipe && len(bytes.trim_space(span)) == 0 && (fr == .Lines || !had_delim) {
@@ -762,7 +790,7 @@ stream_stdin_delim :: proc(
 		wex.has_pipe_line = true
 		wex.file_name, wex.hook_ctx.file_path, wex.hook_ctx.line_number = "<stdin>", "<stdin>", cur_line
 
-		if fr == .Seq && seq_is_cut_number(span, sp, read_opts_of(o, sp, nil, xml_transcoded = bs.transcoded), alloc) {
+		if fr == .Seq && seq_is_cut_number(span, sp, ro, alloc) {
 			f := tape.Fault{at = u64(len(span)), kind = .Bad_Number}
 			report_stream_bad_record(o, osink, qw, stderr_w, "<stdin>", rec_no, f, span, sp, alloc, ignoring = true, seq_out = cfg.seq, line_offset = err_line_off, col_offset = err_col_off, located_msg = "Number in a text sequence has no whitespace after it", located_off = u64(len(span)))
 			if o.skip_bad { bad_cnt += 1 }
@@ -780,7 +808,7 @@ stream_stdin_delim :: proc(
 			stream_stats_ptr.bytes_scanned += u64(len(span))
 			stream_stats_ptr.records_scanned += 1
 		}
-		ee, read_err := exec_record_staged(span, sp, dem_ptr, read_opts_of(o, sp, nil, xml_transcoded = bs.transcoded), meta, eval_cb, worker, emit, &stage_buf, alloc, origin_line = u64(max(err_line_off, 0)), set_origin = needs_provenance(o), stats = stream_stats_ptr)
+		ee, read_err := exec_record_staged(span, sp, dem_ptr, ro, meta, eval_cb, worker, emit, &stage_buf, alloc, origin_line = u64(max(err_line_off, 0)), set_origin = needs_provenance(o), stats = stream_stats_ptr)
 		if stream_stats_ptr != nil && read_err == nil && worker.out_count > 0 {
 			stream_stats_ptr.records_matched += 1
 		}
@@ -794,8 +822,7 @@ stream_stdin_delim :: proc(
 				// Prefix recovery: emit every complete leading value of the span (jq `--seq` behavior),
 				// then report the bad tail below span as one ignored record. No leading value: fall
 				// through to the whole-span error handling.
-				ro_v := read_opts_of(o, sp, nil, xml_transcoded = bs.transcoded)
-				vals, remainder_bad := seq_pipe_leading_values(span, sp, ro_v, alloc)
+				vals, remainder_bad := seq_pipe_leading_values(span, sp, ro, alloc)
 				if len(vals) > 0 {
 					exit_now := false
 					rec_exit := EXIT_OK
@@ -809,7 +836,7 @@ stream_stdin_delim :: proc(
 						meta_v.raw_bytes = sub
 						wex.hook_ctx.line_number = cur_line + count_newlines(span[:v.lo])
 						if stream_stats_ptr != nil && vi > 0 { stream_stats_ptr.records_scanned += 1 }
-						ee_v, rerr_v := exec_record_staged(sub, sp, dem_ptr, ro_v, meta_v, eval_cb, worker, emit, &stage_buf, alloc, origin_line = u64(max(sub_line_off, 0)), set_origin = needs_provenance(o), stats = stream_stats_ptr)
+						ee_v, rerr_v := exec_record_staged(sub, sp, dem_ptr, ro, meta_v, eval_cb, worker, emit, &stage_buf, alloc, origin_line = u64(max(sub_line_off, 0)), set_origin = needs_provenance(o), stats = stream_stats_ptr)
 						if rerr_v != nil {
 							if ee_v == .No_Memory {
 								fmt.wprintln(stderr_w, "stury: error: out of memory")
@@ -836,17 +863,8 @@ stream_stdin_delim :: proc(
 						qlo := rem_lo
 						for qlo < len(span) && (span[qlo] == ' ' || span[qlo] == '\t' || span[qlo] == '\r' || span[qlo] == '\n') { qlo += 1 }
 						tail := span[qlo:]
-						tail_err: tape.Error
-						if ro_v.dups == .Refuse {
-							if tdoc, tberr := engine.build(tail, sp, ro_v, alloc); tberr != nil {
-								tail_err = tberr
-							} else {
-								tape.destroy_document(&tdoc)
-							}
-						} else {
-							tail_err = engine.validate(tail, sp, ro_v, alloc)
-						}
-						if tail_err == nil && seq_is_cut_number(tail, sp, ro_v, alloc, already_valid = true) {
+						tail_err := validate_or_refuse_dups(tail, sp, ro, alloc)
+						if tail_err == nil && seq_is_cut_number(tail, sp, ro, alloc, already_valid = true) {
 							tail_err = tape.Fault{at = u64(len(tail)), kind = .Bad_Number}
 						}
 						if tail_err != nil {
@@ -880,8 +898,6 @@ stream_stdin_delim :: proc(
 			}
 		}
 	}
-	if bad_cnt > 0 && o.skip_bad && stderr_w.procedure != nil {
-		fmt.wprintf(stderr_w, "stury: %d bad record%s skipped\n", bad_cnt, "" if bad_cnt == 1 else "s")
-	}
+	if o.skip_bad { print_bad_records_skipped(osink, stderr_w, u64(bad_cnt)) }
 	return true, bad_cnt > 0, EXIT_RUNTIME if last_had_err else EXIT_OK
 }

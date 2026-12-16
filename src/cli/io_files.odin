@@ -20,7 +20,7 @@ write_all_os_file :: proc(f: ^os.File, data: []u8) -> os.Error {
 			if err == nil { continue }
 		}
 		if err != nil {
-			if follow_is_eintr(err) { continue }
+			if os_is_eintr(err) { continue }
 			return err
 		}
 		return io.Error.Short_Write
@@ -52,7 +52,7 @@ atomic_open_impl :: proc(path: string, require_existing: bool, preserve_mode: bo
 		if ftype != .Regular {
 			return {}, os.General_Error.Invalid_File
 		}
-	} else if require_existing || (lerr != os.General_Error.Not_Exist && lerr != .Not_Exist) {
+	} else if require_existing || lerr != .Not_Exist {
 		return {}, lerr
 	}
 
@@ -69,7 +69,7 @@ atomic_open_impl :: proc(path: string, require_existing: bool, preserve_mode: bo
 		runtime.rand_bytes((^[8]u8)(&rv)[:])
 		tmp = strings.concatenate({dir_stem, "/", tmp_prefix, strconv.write_uint(digits[:], rv, 10), ".tmp"}, alloc)
 		f, err = os.open(tmp, {.Read, .Write, .Create, .Excl}, perm)
-		if err != os.General_Error.Exist && err != .Exist {
+		if err != .Exist {
 			break
 		}
 		delete(tmp, alloc)
@@ -115,7 +115,7 @@ atomic_write_impl :: proc(path: string, data: []u8, preserve_mode: bool, tmp_pre
 	return atomic_commit_staged(&af)
 }
 
-@(private)
+@(private = "file")
 atomic_stage_file :: proc(path: string, data: []u8, alloc: runtime.Allocator) -> (af: Atomic_Output_File, err: os.Error) {
 	af, err = atomic_open_impl(path, true, true, ".stury-", alloc)
 	if err != nil { return {}, err }
@@ -130,7 +130,7 @@ atomic_stage_file :: proc(path: string, data: []u8, alloc: runtime.Allocator) ->
 	return af, nil
 }
 
-@(private)
+@(private = "file")
 atomic_commit_staged :: proc(af: ^Atomic_Output_File, sync_dir := true) -> (err: os.Error) {
 	if af == nil || af.tmp_path == "" { return nil }
 	if af.file != nil {
@@ -150,11 +150,6 @@ atomic_commit_staged :: proc(af: ^Atomic_Output_File, sync_dir := true) -> (err:
 }
 
 @(private)
-atomic_write_file :: proc(path: string, data: []u8, alloc: runtime.Allocator) -> os.Error {
-	return atomic_write_impl(path, data, true, ".stury-", alloc)
-}
-
-@(private)
 sha256_bytes :: proc(data: []u8) -> (digest: [sha2.DIGEST_SIZE_256]u8) {
 	ctx: sha2.Context_256
 	sha2.init_256(&ctx)
@@ -165,7 +160,7 @@ sha256_bytes :: proc(data: []u8) -> (digest: [sha2.DIGEST_SIZE_256]u8) {
 	return digest
 }
 
-@(private)
+@(private = "file")
 sha256_file_stream :: proc(path: string, alloc: runtime.Allocator) -> (digest: [sha2.DIGEST_SIZE_256]u8, is_regular: bool, err: os.Error) {
 	info, lerr := os.lstat(path, alloc)
 	if lerr != nil {
@@ -212,10 +207,9 @@ In_Place_Stage :: struct {
 
 @(private)
 In_Place_Batch :: struct {
-	entries:   [dynamic]In_Place_Stage,
-	by_canon:  map[string]int,
-	alloc:     runtime.Allocator,
-	committed: bool,
+	entries:  [dynamic]In_Place_Stage,
+	by_canon: map[string]int,
+	alloc:    runtime.Allocator,
 }
 
 @(private)
@@ -321,7 +315,7 @@ in_place_stage_unchanged :: proc(
 	stage, err := in_place_stage_make(path, nil, false, pre_digest, true, alloc)
 	if err != nil {
 		if stderr_w.procedure != nil {
-			fmt.wprintf(stderr_w, "stury: error: Could not verify %s: %s\n", path, os.error_string(err))
+			fmt.wprintf(stderr_w, "stury: error: Could not verify %s: %s\n", path, format_os_error(err))
 		}
 		return false
 	}
@@ -336,7 +330,7 @@ in_place_batch_init :: proc(b: ^In_Place_Batch, alloc: runtime.Allocator) {
 	b.by_canon.allocator = alloc
 }
 
-@(private)
+@(private = "file")
 in_place_batch_abort :: proc(b: ^In_Place_Batch) {
 	if b == nil { return }
 	for &e in b.entries {
@@ -379,6 +373,9 @@ in_place_batch_adopt :: proc(b: ^In_Place_Batch, s: ^In_Place_Stage) -> bool {
 		if s.has_af {
 			if e.has_af { atomic_output_abort(&e.af) }
 			e.af = s.af
+			e.af.final_path = e.path
+			d := os.dir(e.path)
+			e.af.dir = d if d != "" else "."
 			e.has_af = true
 			s.has_af = false
 		}
@@ -413,7 +410,7 @@ in_place_batch_add :: proc(
 	stage, err := in_place_stage_make(path, data, stage_file, pre_digest, has_pre_digest, b.alloc)
 	if err != nil {
 		if stderr_w.procedure != nil {
-			fmt.wprintf(stderr_w, "stury: error: Could not write %s: %s\n", path, os.error_string(err))
+			fmt.wprintf(stderr_w, "stury: error: Could not write %s: %s\n", path, format_os_error(err))
 		}
 		return false
 	}
@@ -450,7 +447,7 @@ in_place_batch_note_unchanged :: proc(
 	return in_place_batch_add(b, path, nil, false, pre_digest, true, stderr_w)
 }
 
-@(private)
+@(private = "file")
 in_place_batch_commit :: proc(b: ^In_Place_Batch, stderr_w: io.Writer, alloc: runtime.Allocator) -> (code: int, committed: int) {
 	if b == nil || len(b.entries) == 0 { return EXIT_OK, 0 }
 	has_any_stage := false
@@ -469,7 +466,7 @@ in_place_batch_commit :: proc(b: ^In_Place_Batch, stderr_w: io.Writer, alloc: ru
 		cur_digest, is_reg, serr := sha256_file_stream(e.path, alloc)
 		if serr != nil {
 			if stderr_w.procedure != nil {
-				fmt.wprintf(stderr_w, "stury: error: Could not verify %s: %s (aborting --in-place batch)\n", e.path, os.error_string(serr))
+				fmt.wprintf(stderr_w, "stury: error: Could not verify %s: %s (aborting --in-place batch)\n", e.path, format_os_error(serr))
 			}
 			in_place_batch_abort(b)
 			return EXIT_USAGE, 0
@@ -498,7 +495,7 @@ in_place_batch_commit :: proc(b: ^In_Place_Batch, stderr_w: io.Writer, alloc: ru
 		if rerr := atomic_commit_staged(&e.af, sync_dir = sd_err != nil); rerr != nil {
 			e.has_af = false
 			if stderr_w.procedure != nil {
-				fmt.wprintf(stderr_w, "stury: error: Could not write %s: %s\n", e.path, os.error_string(rerr))
+				fmt.wprintf(stderr_w, "stury: error: Could not write %s: %s\n", e.path, format_os_error(rerr))
 			}
 			in_place_batch_abort(b)
 			return EXIT_USAGE, committed
@@ -514,7 +511,6 @@ in_place_batch_commit :: proc(b: ^In_Place_Batch, stderr_w: io.Writer, alloc: ru
 			sync_parent_dir(d, alloc)
 		}
 	}
-	b.committed = true
 	return EXIT_OK, committed
 }
 
@@ -533,27 +529,31 @@ in_place_batch_finish :: proc(b: ^In_Place_Batch, ok: bool, worst, changed_count
 }
 
 @(private = "file")
+report_atomic_write_err :: proc(stderr_w: io.Writer, label, path: string, err: os.Error) {
+	if stderr_w.procedure == nil { return }
+	if err == os.General_Error.Invalid_File {
+		fmt.wprintf(stderr_w, "stury: error: Could not write %s %s: not a regular file\n", label, path)
+	} else {
+		fmt.wprintf(stderr_w, "stury: error: Could not write %s %s: %s\n", label, path, format_os_error(err))
+	}
+}
+
+@(private)
 write_atomic_artifact :: proc(path: string, data: []u8, tmp_prefix, label: string, stderr_w: io.Writer, alloc: runtime.Allocator) -> bool {
 	if err := atomic_write_impl(path, data, false, tmp_prefix, alloc); err != nil {
-		if stderr_w.procedure != nil {
-			if err == os.General_Error.Invalid_File {
-				fmt.wprintf(stderr_w, "stury: error: Could not write %s %s: not a regular file\n", label, path)
-			} else {
-				fmt.wprintf(stderr_w, "stury: error: Could not write %s %s: %s\n", label, path, os.error_string(err))
-			}
-		}
+		report_atomic_write_err(stderr_w, label, path, err)
 		return false
 	}
 	return true
 }
 
-@(private)
+@(private = "file")
 write_plan_pin_file :: proc(path: string, data: []u8, stderr_w: io.Writer, alloc: runtime.Allocator) -> bool {
 	if path == "/dev/stdout" || path == "/dev/stderr" {
 		target := os.stdout if path == "/dev/stdout" else os.stderr
 		if werr := write_all_os_file(target, data); werr != nil {
 			if stderr_w.procedure != nil {
-				fmt.wprintf(stderr_w, "stury: error: Could not write plan file %s: %s\n", path, os.error_string(werr))
+				fmt.wprintf(stderr_w, "stury: error: Could not write plan file %s: %s\n", path, format_os_error(werr))
 			}
 			return false
 		}
@@ -572,13 +572,7 @@ atomic_output_open :: proc(path: string, stderr_w: io.Writer, alloc: runtime.All
 	err: os.Error
 	af, err = atomic_open_impl(path, false, true, ".stury-out-", alloc)
 	if err != nil {
-		if stderr_w.procedure != nil {
-			if err == os.General_Error.Invalid_File {
-				fmt.wprintf(stderr_w, "stury: error: Could not write output file %s: not a regular file\n", path)
-			} else {
-				fmt.wprintf(stderr_w, "stury: error: Could not write output file %s: %s\n", path, os.error_string(err))
-			}
-		}
+		report_atomic_write_err(stderr_w, "output file", path, err)
 		return {}, false
 	}
 	return af, true
@@ -588,7 +582,7 @@ atomic_output_open :: proc(path: string, stderr_w: io.Writer, alloc: runtime.All
 atomic_output_commit :: proc(af: ^Atomic_Output_File, stderr_w: io.Writer) -> bool {
 	if err := atomic_commit_staged(af); err != nil {
 		if stderr_w.procedure != nil {
-			fmt.wprintf(stderr_w, "stury: error: Could not write output file %s: %s\n", af.final_path, os.error_string(err))
+			fmt.wprintf(stderr_w, "stury: error: Could not write output file %s: %s\n", af.final_path, format_os_error(err))
 		}
 		return false
 	}
@@ -646,7 +640,7 @@ plan_pin_destroy :: proc(ps: ^Plan_Pin_State) {
 }
 
 @(private)
-plan_pin_apply :: proc(ps: ^Plan_Pin_State, dec: ^engine.Decision, stderr_w: io.Writer, alloc: runtime.Allocator, defer_write := false, stats: ^engine.Exec_Stats = nil) -> int {
+plan_pin_apply :: proc(ps: ^Plan_Pin_State, dec: ^engine.Decision, stderr_w: io.Writer, alloc: runtime.Allocator, defer_write := false) -> int {
 	if ps == nil || dec == nil { return EXIT_OK }
 	if ps.has_expected {
 		diff_sb := strings.builder_make(alloc)
@@ -659,7 +653,7 @@ plan_pin_apply :: proc(ps: ^Plan_Pin_State, dec: ^engine.Decision, stderr_w: io.
 		}
 	}
 	if !defer_write && ps.out_path != "" && !ps.written {
-		return plan_pin_write(ps, dec, stats, stderr_w, alloc)
+		return plan_pin_write(ps, dec, nil, stderr_w, alloc)
 	}
 	return EXIT_OK
 }
@@ -711,7 +705,7 @@ preflight_in_place :: proc(o: ^Options, check_same_to: bool, stderr_w: io.Writer
 		if walk_is_unlisted(&frag_o, p) { continue }
 		info, lerr := os.lstat(p, alloc)
 		if lerr != nil {
-			fmt.wprintf(stderr_w, "stury: error: Could not stat %s: %s\n", p, os.error_string(lerr))
+			fmt.wprintf(stderr_w, "stury: error: Could not stat %s: %s\n", p, format_os_error(lerr))
 			return false
 		}
 		t := info.type
@@ -720,7 +714,7 @@ preflight_in_place :: proc(o: ^Options, check_same_to: bool, stderr_w: io.Writer
 			fmt.wprintf(stderr_w, "stury: error: %s: not a regular file (refusing --in-place on symlink or special file)\n", p)
 			return false
 		}
-		sp, fr := detect_file_spec(&frag_o, p)
+		sp, fr := detect_file_spec(&frag_o, p, alloc)
 		e, _ := engine.entry_of_spec(sp)
 		_, path_comp := engine.strip_compression_suffix(p)
 		in_comp := engine.Compression_Kind.None
@@ -729,12 +723,9 @@ preflight_in_place :: proc(o: ^Options, check_same_to: bool, stderr_w: io.Writer
 				in_comp = decompress_mode_to_kind(o.decompress)
 			} else if !entry_skips_magic_decomp(e) || path_comp != .None {
 				in_comp = probe_file_compression(p, alloc)
-				if in_comp == .None {
-					in_comp = path_comp
-				}
 			}
 		}
-		if in_comp != .None && o.decompress != .None {
+		if in_comp != .None {
 			if o.compress == .None {
 				fmt.wprintf(stderr_w, "stury: error: %s: --in-place is not supported on compressed files (pass --compress auto)\n", p)
 				return false
@@ -802,26 +793,24 @@ locked_allocator_used :: proc(l: ^Locked_Allocator) -> u64 {
 }
 
 @(private)
+locked_allocator_exceeded :: proc(l: ^Locked_Allocator) -> bool {
+	return l != nil && sync.atomic_load(&l.exceeded) != 0
+}
+
+@(private)
 locked_allocator_of :: proc(l: ^Locked_Allocator, inner: runtime.Allocator, memory_limit: u64 = 0) -> runtime.Allocator {
-	l.inner = inner
-	l.limit = memory_limit
-	l.used = 0
-	l.exceeded = 0
-	when ODIN_OS == .WASI {
-		if memory_limit == 0 { return inner }
-	} else {
-		if memory_limit == 0 && inner.procedure == runtime.heap_allocator().procedure {
-			return inner
-		}
-	}
-	if memory_limit > 0 {
-		l.sizes = make(map[rawptr]int, 64, inner)
-	}
 	alloc_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_ptr: rawptr, old_size: int, loc := #caller_location) -> ([]u8, runtime.Allocator_Error) {
 		g := (^Locked_Allocator)(data)
 		sync.mutex_guard(&g.lock)
 		if g.limit == 0 {
 			return g.inner.procedure(g.inner.data, mode, size, alignment, old_ptr, old_size, loc)
+		}
+		reclaim :: proc(g: ^Locked_Allocator, p: rawptr) {
+			if p == nil { return }
+			if sz, ok := g.sizes[p]; ok {
+				delete_key(&g.sizes, p)
+				g.used -= min(g.used, u64(max(sz, 0)))
+			}
 		}
 		switch mode {
 		case .Alloc, .Alloc_Non_Zeroed:
@@ -855,12 +844,7 @@ locked_allocator_of :: proc(l: ^Locked_Allocator, inner: runtime.Allocator, memo
 			}
 			res, err := g.inner.procedure(g.inner.data, mode, size, alignment, old_ptr, old_size, loc)
 			if err == nil {
-				if old_ptr != nil {
-					if sz, ok := g.sizes[old_ptr]; ok {
-						delete_key(&g.sizes, old_ptr)
-						g.used -= min(g.used, u64(max(sz, 0)))
-					}
-				}
+				reclaim(g, old_ptr)
 				if len(res) > 0 {
 					g.sizes[raw_data(res)] = len(res)
 					g.used += u64(len(res))
@@ -868,21 +852,31 @@ locked_allocator_of :: proc(l: ^Locked_Allocator, inner: runtime.Allocator, memo
 			}
 			return res, err
 		case .Free:
-			if old_ptr != nil {
-				if sz, ok := g.sizes[old_ptr]; ok {
-					delete_key(&g.sizes, old_ptr)
-					g.used -= min(g.used, u64(max(sz, 0)))
-				}
-			}
-			return g.inner.procedure(g.inner.data, mode, size, alignment, old_ptr, old_size, loc)
+			reclaim(g, old_ptr)
 		case .Free_All:
 			clear(&g.sizes)
 			g.used = 0
-			return g.inner.procedure(g.inner.data, mode, size, alignment, old_ptr, old_size, loc)
 		case .Query_Features, .Query_Info:
-			return g.inner.procedure(g.inner.data, mode, size, alignment, old_ptr, old_size, loc)
 		}
 		return g.inner.procedure(g.inner.data, mode, size, alignment, old_ptr, old_size, loc)
+	}
+	l.inner = inner
+	l.limit = memory_limit
+	l.used = 0
+	l.exceeded = 0
+	if memory_limit == 0 {
+		when ODIN_OS == .WASI {
+			return inner
+		} else {
+			if inner.procedure == nil || inner.procedure == alloc_proc || inner.procedure == runtime.heap_allocator_proc {
+				return inner
+			}
+			when !ODIN_DEFAULT_TO_NIL_ALLOCATOR && !ODIN_DEFAULT_TO_PANIC_ALLOCATOR {
+				if inner.procedure == runtime.default_allocator_proc { return inner }
+			}
+		}
+	} else {
+		l.sizes = make(map[rawptr]int, 64, inner)
 	}
 	return {procedure = alloc_proc, data = l}
 }

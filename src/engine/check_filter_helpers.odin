@@ -265,14 +265,15 @@ damerau_levenshtein :: proc "contextless" (a, b: string, fold_case: bool) -> int
 }
 
 // Closest candidate to `key` under Damerau-Levenshtein distance, or `""` if none is close.
-did_you_mean :: proc "contextless" (key: string, candidates: []string) -> string {
+// When `max_dist <= 0`, uses a length-scaled threshold (1 for <=2, 2 for <=5, up to 3).
+did_you_mean :: proc "contextless" (key: string, candidates: []string, max_dist := 0) -> string {
 	if len(key) == 0 || len(candidates) == 0 || len(key) > EDIT_DIST_MAX_LEN { return "" }
-	max_dist := 1 if len(key) <= 2 else (2 if len(key) <= 5 else min(3, len(key) / 2))
-	best, best_ci, best_cs := "", max_dist + 1, max_dist + 2
+	lim := max_dist if max_dist > 0 else (1 if len(key) <= 2 else (2 if len(key) <= 5 else min(3, len(key) / 2)))
+	best, best_ci, best_cs := "", lim + 1, lim + 2
 	for cand in candidates {
-		if len(cand) == 0 || len(cand) > EDIT_DIST_MAX_LEN || abs(len(key) - len(cand)) > max_dist { continue }
+		if len(cand) == 0 || len(cand) > EDIT_DIST_MAX_LEN || abs(len(key) - len(cand)) > lim { continue }
 		ci := damerau_levenshtein(key, cand, fold_case = true)
-		if ci > max_dist { continue }
+		if ci > lim { continue }
 		cs := damerau_levenshtein(key, cand, fold_case = false)
 		if best == "" || ci < best_ci || (ci == best_ci && (cs < best_cs || (cs == best_cs && cand < best))) {
 			best, best_ci, best_cs = cand, ci, cs
@@ -284,7 +285,6 @@ did_you_mean :: proc "contextless" (key: string, candidates: []string) -> string
 // ---- Error formatting and deduplication
 
 // Whether `s` reads back as a bare `.name` identifier: ASCII letter or `_` first, then letters, digits, or `_`.
-@(private)
 is_simple_ident :: proc "contextless" (s: string) -> bool {
 	if len(s) == 0 { return false }
 	for c, i in transmute([]u8)s {

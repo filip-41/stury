@@ -46,7 +46,7 @@ exec_whole :: proc(dec: ^Decision, src: []u8, opts: ^Exec_Options) -> Exec_Resul
 @(private)
 exec_scan :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: ^Exec_Options) -> Exec_Result {
 	main := &plan.main if plan != nil else nil
-	if !dec.entry.supports_scan || (main != nil && main.mode == .Whole) || dups_needs_build(dec.entry, opts.read.dups) {
+	if !dec.entry.supports_scan || (main != nil && main.mode == .Whole) || dups_needs_build(dec.entry, opts.read.dups) || opts.read.dups == .First {
 		return exec_whole(dec, src, opts)
 	}
 	dem, dem_owned, derr := prepare_demand(main, dec.keep_facts, opts.allocator)
@@ -209,7 +209,8 @@ exec_records :: proc(
 	ro := build_tape_opts(opts, allow_parallel = parallel && opts.runner != nil && opts.runner.threads > 0)
 	is_columnar := .Columnar_Buffered_Write in dec.entry.caps
 	force_whole_recs := force_whole
-	if dups_needs_build(dec.entry, ro.dups) {
+	has_rec_budget := ro.budget.depth > 0 || ro.budget.nodes > 0 || ro.budget.steps > 0 || ro.budget.expansion > 0
+	if dups_needs_build(dec.entry, ro.dups) || ro.dups == .First {
 		if .Tabular_Header in dec.entry.caps {
 			return exec_whole(dec, src, opts)
 		}
@@ -219,6 +220,8 @@ exec_records :: proc(
 		} else {
 			return exec_records_find_whole(plan, dec, src, tf, ro, opts, parallel)
 		}
+	} else if opts.skip_budget_errors && has_rec_budget && !is_columnar && .Tabular_Header not_in dec.entry.caps {
+		return exec_records_find_whole(plan, dec, src, tf, ro, opts, parallel)
 	}
 
 	main := &plan.main if plan != nil else nil
@@ -371,6 +374,9 @@ exec_records_find_whole :: proc(
 ) -> Exec_Result {
 	frame_ro := ro
 	frame_ro.dups = .Last
+	if opts.skip_budget_errors {
+		frame_ro.budget = {}
+	}
 	recs, open_err_res, open_ok := open_framed_records(src, dec.spec, tf, frame_ro, nil, opts)
 	if !open_ok {
 		return open_err_res

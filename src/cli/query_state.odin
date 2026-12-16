@@ -167,7 +167,6 @@ Hook_Ctx :: struct {
 	slurp_inputs:       bool,
 	slurp_done:         bool,
 	quiet_parse_err:    bool,
-	has_data_err:       bool,
 	open_err_msg:       string,
 	json_streamer:      Json_Streamer,
 	json_streamer_open: bool,
@@ -199,6 +198,7 @@ Hook_Ctx :: struct {
 	cur_xml_desc:       ^engine.Schema_Description,
 	stderr_w:           io.Writer,
 	alloc:              runtime.Allocator,
+	budget_alloc:       runtime.Allocator,
 }
 
 @(private)
@@ -258,7 +258,7 @@ cli_worker_setup :: proc(ctx: rawptr, w: ^Query_Worker) -> bool {
 	if aerr != nil || ex == nil { return false }
 	ex^ = {
 		where_sb = strings.builder_make(w.alloc),
-		hook_ctx = {o = sh.o, stderr_w = sh.stderr_w, alloc = w.alloc},
+		hook_ctx = {o = sh.o, stderr_w = sh.stderr_w, alloc = w.alloc, budget_alloc = sh.budget_alloc},
 	}
 	if sh.o.path_out != .None {
 		ex.path_sb = strings.builder_make(w.alloc)
@@ -315,28 +315,9 @@ cli_worker_drop :: proc(_: rawptr, w: ^Query_Worker) {
 	strings.builder_destroy(&ex.sql_sheet_sb)
 	tape.destroy_node_path(&ex.path_scratch)
 	tape.destroy_line_index(&ex.rec_lines)
-	if ex.tw != nil {
-		ta := ex.tw_alloc if ex.tw_alloc.procedure != nil else a
-		engine.dsv_writer_drop(ex.tw)
-		free(ex.tw, ta)
-	}
-	if ex.tw_stage != nil {
-		ta := ex.tw_alloc if ex.tw_alloc.procedure != nil else a
-		delete(ex.tw_stage^)
-		free(ex.tw_stage, ta)
-	}
+	drop_query_writers(w, a)
 	for hname in ex.pipe_tab_header { delete(hname, a) }
 	delete(ex.pipe_tab_header)
-	if ex.rtw != nil {
-		ra := ex.rtw.allocator if ex.rtw.allocator.procedure != nil else a
-		render_table_writer_drop(ex.rtw)
-		free(ex.rtw, ra)
-	}
-	if ex.cw != nil {
-		ca := ex.cw.allocator if ex.cw.allocator.procedure != nil else a
-		columnar_writer_drop(ex.cw)
-		free(ex.cw, ca)
-	}
 	free(ex, a)
 	w.user_data = nil
 }
@@ -371,6 +352,12 @@ cli_session_hooks :: proc(sh: ^Shared_Query_State) -> stury.Session_Hooks {
 	}
 }
 
+@(private)
+clear_deferred_errs :: proc(sh: ^Shared_Query_State) {
+	for d in sh.deferred_errs { delete(d.msg, sh.locked_alloc) }
+	clear(&sh.deferred_errs)
+}
+
 @(private = "file")
 cli_on_fallback :: proc(ctx: rawptr, discard_file_idx: int, discard_from_lo: u64) {
 	sh := (^Shared_Query_State)(ctx)
@@ -378,8 +365,7 @@ cli_on_fallback :: proc(ctx: rawptr, discard_file_idx: int, discard_from_lo: u64
 	cutoff := Order_Key{file_idx = discard_file_idx, lo = discard_from_lo, rec_idx = 0}
 	sync.mutex_lock(&sh.merge_lock)
 	if discard_file_idx == 0 && discard_from_lo == 0 {
-		for d in sh.deferred_errs { delete(d.msg, sh.locked_alloc) }
-		clear(&sh.deferred_errs)
+		clear_deferred_errs(sh)
 	} else {
 		dst := 0
 		for d in sh.deferred_errs {
@@ -409,10 +395,17 @@ shared_query_alloc_base :: proc(o: ^Options, cfg: ^Render_Config, osink: ^Out_St
 	return sh, balloc
 }
 
-@(private)
-shared_query_init_jsonpath :: proc(o: ^Options, cfg: ^Render_Config, prog: ^stury.Jsonpath_Program, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator) -> ^Shared_Query_State {
-	sh, balloc := shared_query_alloc_base(o, cfg, osink, stderr_w, alloc)
-	stury.session_init_jsonpath(&sh.session, prog, {
+@(private = "file")
+fast_json_mode_of :: proc "contextless" (o: ^Options, cfg: ^Render_Config) -> engine.Fast_Json_Mode {
+	if !o.raw && !o.skip_bad && o.budget == {} && (o.dups == .Default || o.dups == .Last) && is_plain_json_output(o, cfg) {
+		return .Compact if cfg.compact else (.Pretty2 if (!cfg.tab && cfg.indent == 2) else .None)
+	}
+	return .None
+}
+
+@(private = "file")
+base_session_config :: proc(sh: ^Shared_Query_State, o: ^Options, balloc: runtime.Allocator) -> stury.Session_Config {
+	return {
 		budget            = o.budget,
 		budget_alloc      = balloc,
 		budget_exceeded   = &sh.budget_guard.exceeded if o.budget.memory > 0 else nil,
@@ -421,8 +414,13 @@ shared_query_init_jsonpath :: proc(o: ^Options, cfg: ^Render_Config, prog: ^stur
 		with_attrs        = o.with_attrs,
 		hooks             = cli_session_hooks(sh),
 		seed              = tape.random_seed(),
-	}, alloc)
-	zone_cache_init(&sh.zones, sh.locked_alloc)
+	}
+}
+
+@(private)
+shared_query_init_jsonpath :: proc(o: ^Options, cfg: ^Render_Config, prog: ^stury.Jsonpath_Program, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator) -> ^Shared_Query_State {
+	sh, balloc := shared_query_alloc_base(o, cfg, osink, stderr_w, alloc)
+	stury.session_init_jsonpath(&sh.session, prog, base_session_config(sh, o, balloc), alloc)
 	return sh
 }
 
@@ -436,24 +434,11 @@ shared_query_init_sql :: proc(o: ^Options, cfg: ^Render_Config, prog: ^stury.Sql
 			return nil, verr
 		}
 	}
-	fast_json := engine.Fast_Json_Mode.None
-	if prog.is_select_star && !o.raw && !o.skip_bad && o.budget == {} && (o.dups == .Default || o.dups == .Last) && is_plain_json_output(o, cfg) {
-		fast_json = .Compact if cfg.compact else (.Pretty2 if (!cfg.tab && cfg.indent == 2) else .None)
-	}
-	stury.session_init_sql(&sh.session, prog, {
-		budget            = o.budget,
-		budget_alloc      = balloc,
-		budget_exceeded   = &sh.budget_guard.exceeded if o.budget.memory > 0 else nil,
-		want_paths        = needs_provenance(o),
-		track_exit_status = o.exit_status,
-		fast_json         = fast_json,
-		with_attrs        = o.with_attrs,
-		vars              = sh.cli_vars,
-		hooks             = cli_session_hooks(sh),
-		seed              = tape.random_seed(),
-	}, alloc)
-	zone_cache_init(&sh.zones, sh.locked_alloc)
-	if cfg.to_tabular && can_direct_tabular(o, cfg, cfg.to_spec) {
+	scfg := base_session_config(sh, o, balloc)
+	scfg.fast_json = fast_json_mode_of(o, cfg) if prog.is_select_star else .None
+	scfg.vars = sh.cli_vars
+	stury.session_init_sql(&sh.session, prog, scfg, alloc)
+	if can_direct_tabular(o, cfg, cfg.to_spec) {
 		if cols, cok := stury.sql_static_select_columns(prog, alloc); cok {
 			delim := u8('\t')
 			if te, tok := engine.entry_of_spec(cfg.to_spec); tok && te.id == .Csv {
@@ -497,27 +482,15 @@ shared_query_finish_jq_session :: proc(sh: ^Shared_Query_State, o: ^Options, cfg
 			to_needs_overlay = true
 		}
 	}
-	fast_json := engine.Fast_Json_Mode.None
-	if !o.raw && !o.skip_bad && o.budget == {} && (o.dups == .Default || o.dups == .Last) && is_plain_json_output(o, cfg) {
-		fast_json = .Compact if cfg.compact else (.Pretty2 if (!cfg.tab && cfg.indent == 2) else .None)
-	}
-	stury.session_init_jq(&sh.session, prog, plan, {
-		budget            = o.budget,
-		budget_alloc      = balloc,
-		budget_exceeded   = &sh.budget_guard.exceeded if o.budget.memory > 0 else nil,
-		want_paths        = needs_provenance(o),
-		track_exit_status = o.exit_status,
-		needs_overlay     = to_needs_overlay,
-		need_stream_prog  = o.stream,
-		with_attrs        = o.with_attrs,
-		fast_json         = fast_json,
-		build_config      = BUILD_CONFIG,
-		env_entries       = sh.cli_env,
-		vars              = sh.cli_vars,
-		pos               = sh.cli_pos,
-		hooks             = cli_session_hooks(sh),
-		seed              = tape.random_seed(),
-	}, alloc)
+	scfg := base_session_config(sh, o, balloc)
+	scfg.needs_overlay = to_needs_overlay
+	scfg.need_stream_prog = o.stream
+	scfg.fast_json = fast_json_mode_of(o, cfg)
+	scfg.build_config = BUILD_CONFIG
+	scfg.env_entries = sh.cli_env
+	scfg.vars = sh.cli_vars
+	scfg.pos = sh.cli_pos
+	stury.session_init_jq(&sh.session, prog, plan, scfg, alloc)
 	zone_cache_init(&sh.zones, sh.locked_alloc)
 }
 
@@ -560,8 +533,8 @@ shared_query_init_jq_borrowed :: proc(
 	sh.cli_vars = parent.cli_vars
 	sh.cli_pos = parent.cli_pos
 	sh.cli_env = parent.cli_env
-	sh.xml_schema_desc = parent.xml_schema_desc
 	shared_query_finish_jq_session(sh, o, cfg, parent.main_prog, plan, balloc, alloc)
+	sh.xml_schema_desc = parent.xml_schema_desc
 	return sh
 }
 
@@ -577,8 +550,7 @@ shared_query_destroy_uninit :: proc(sh: ^Shared_Query_State, a: runtime.Allocato
 shared_query_destroy :: proc(sh: ^Shared_Query_State) {
 	if sh == nil { return }
 	a := sh.alloc
-	lalloc := sh.locked_alloc
-	for de in sh.deferred_errs { delete(de.msg, lalloc) }
+	clear_deferred_errs(sh)
 	delete(sh.deferred_errs)
 	zone_cache_destroy(&sh.zones)
 	stury.session_destroy(&sh.session)
@@ -589,14 +561,4 @@ shared_query_destroy :: proc(sh: ^Shared_Query_State) {
 	delete(sh.static_tab_header, a)
 	destroy_cli_preloaded(sh, a)
 	free(sh, a)
-}
-
-@(private)
-new_query_worker :: proc(sh: ^Shared_Query_State, alloc: runtime.Allocator, exclusive: bool) -> (^Query_Worker, bool) {
-	return stury.session_new_worker(&sh.session, alloc, exclusive)
-}
-
-@(private)
-free_query_worker :: proc(w: ^Query_Worker) {
-	stury.session_free_worker(w)
 }

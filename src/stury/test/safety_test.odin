@@ -146,7 +146,7 @@ nil_and_failing_allocator_safety :: proc(t: ^testing.T) {
 		}
 
 		// `session_new_worker` with `mem.nil_allocator()`.
-		w_nil, wok_nil := stury.session_new_worker(&s, mem.nil_allocator(), true)
+		w_nil, wok_nil := stury.session_new_worker(&s, mem.nil_allocator())
 		testing.expect(t, !wok_nil && w_nil == nil)
 	}
 }

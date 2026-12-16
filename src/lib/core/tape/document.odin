@@ -555,6 +555,14 @@ Sheet_Map_Entry :: struct {
 	table_totals_rows:               u16,
 }
 
+// Resolves a 0-based logical column index `ci` inside `entry` to its 0-based physical spreadsheet column.
+sheet_entry_phys_col :: #force_inline proc "contextless" (sm: ^Sheet_Map_View, entry: ^Sheet_Map_Entry, ci: int) -> u32 #no_bounds_check {
+	if ci >= 0 && u32(ci) < entry.col_n {
+		return sm.col_map[entry.col_lo + u32(ci)]
+	}
+	return entry.col_offset + u32(ci)
+}
+
 // Compact 40-byte handle stored on `Doc_Ext` with only POD slices (`archive` + packed 4-byte-aligned `meta`).
 Sheet_Map :: struct {
 	archive:      []u8,

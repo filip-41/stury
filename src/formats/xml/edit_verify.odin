@@ -98,10 +98,10 @@ xml_node_scalar_text :: proc(doc: ^tape.Document, idx: tape.Node_Index, buf: ^[d
 
 @(private = "file")
 xml_same_attrs :: proc(exp: ^tape.Document, ea: tape.Node_Index, built: ^tape.Document, ba: tape.Node_Index, sc: ^Xml_Verify_Scratch, allow_hoisted_xmlns: bool, alloc: runtime.Allocator) -> (same: bool, err: runtime.Allocator_Error) {
-	ea_list := markup.collect_doc_attrs(exp, ea, &sc.buf_a, alloc) or_return
-	defer markup.destroy_attr_kvs(&ea_list, alloc)
-	ba_list := markup.collect_doc_attrs(built, ba, &sc.buf_b, alloc) or_return
-	defer markup.destroy_attr_kvs(&ba_list, alloc)
+	ea_list := tape.collect_doc_attrs(exp, ea, &sc.buf_a, alloc) or_return
+	defer tape.destroy_attr_kvs(&ea_list, alloc)
+	ba_list := tape.collect_doc_attrs(built, ba, &sc.buf_b, alloc) or_return
+	defer tape.destroy_attr_kvs(&ba_list, alloc)
 	return markup.same_sorted_attrs(ea_list[:], ba_list[:], allow_hoisted_xmlns), nil
 }
 

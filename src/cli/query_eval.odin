@@ -111,19 +111,9 @@ build_doc_val :: proc(
 	if src_taken != nil { src_taken^ = false }
 	doc, err := engine.build(bytes, sp, ro, alloc)
 	if err != nil { return query.NULL, err, true }
-	if xml_arrays == .Schema && xml_desc != nil {
-		if e, ok := engine.entry_of_spec(sp); ok && .Xml_Arrays in e.caps {
-			if nerr := engine.apply_xml_arrays(&doc, .Schema, xml_desc, alloc); nerr != nil {
-				tape.destroy_document(&doc)
-				return query.NULL, nerr, true
-			}
-		}
-	}
-	if with_attrs && doc.format != nil && .Attribute in doc.format.facts {
-		if aerr := engine.materialize_attrs(&doc, alloc); aerr != nil {
-			tape.destroy_document(&doc)
-			return query.NULL, aerr, true
-		}
+	if perr := engine.postprocess_xml_doc(&doc, xml_arrays, xml_desc, with_attrs, alloc); perr != nil {
+		tape.destroy_document(&doc)
+		return query.NULL, perr, true
 	}
 	transferred := owns_src && tape.adopt_src(&doc, bytes)
 	if owns_src && !transferred && src_taken == nil {
@@ -174,44 +164,34 @@ flush_deferred_errs :: proc(sh: ^Shared_Query_State, osink: ^Out_Stream, stderr_
 			_, _ = io.write_string(stderr_w, de.msg)
 		}
 	}
-	for de in sh.deferred_errs { delete(de.msg, sh.locked_alloc) }
-	clear(&sh.deferred_errs)
+	clear_deferred_errs(sh)
 }
 
 @(private)
 emit_halt_outcome :: proc(sh: ^Shared_Query_State, w: ^Query_Worker, osink: ^Out_Stream, stderr_w: io.Writer) -> int {
 	if osink != nil { _ = out_stream_flush(osink) }
-	code := 0
-	if sh != nil {
-		sync.mutex_guard(&sh.merge_lock)
-		m := &sh.merge
-		if m.halt_msg != "" {
-			if stderr_w.procedure != nil {
-				sync.mutex_guard(&sh.stderr_lock)
-				_, _ = io.write_string(stderr_w, m.halt_msg)
-			}
-			delete(m.halt_msg, sh.locked_alloc)
-			m.halt_msg = ""
-		} else if w != nil && w.halt_msg != "" {
-			if stderr_w.procedure != nil {
-				sync.mutex_guard(&sh.stderr_lock)
-				_, _ = io.write_string(stderr_w, w.halt_msg)
-			}
-		}
-		if w != nil && w.halt_msg != "" {
-			delete(w.halt_msg, w.alloc)
-			w.halt_msg = ""
-		}
-		code = m.halt_code if (m.has_err && m.err_kind == .Halted) else (w.halt_code if (w != nil && w.has_halt) else m.halt_code)
-	} else if w != nil {
-		if w.halt_msg != "" {
-			if stderr_w.procedure != nil { _, _ = io.write_string(stderr_w, w.halt_msg) }
-			delete(w.halt_msg, w.alloc)
-			w.halt_msg = ""
-		}
-		code = w.halt_code
+	sync.mutex_guard(&sh.merge_lock)
+	m := &sh.merge
+	msg := m.halt_msg if m.halt_msg != "" else (w.halt_msg if w != nil else "")
+	if msg != "" && stderr_w.procedure != nil {
+		sync.mutex_guard(&sh.stderr_lock)
+		_, _ = io.write_string(stderr_w, msg)
 	}
-	return code
+	if m.halt_msg != "" {
+		delete(m.halt_msg, sh.locked_alloc)
+		m.halt_msg = ""
+	}
+	if w != nil && w.halt_msg != "" {
+		delete(w.halt_msg, w.alloc)
+		w.halt_msg = ""
+	}
+	return m.halt_code if (m.has_err && m.err_kind == .Halted) else (w.halt_code if (w != nil && w.has_halt) else m.halt_code)
+}
+
+@(private = "file")
+tab_fail :: proc(w: ^Query_Worker) -> engine.Exec_Error {
+	drop_tab_writer(w)
+	return .Tainted if w.h.tainted else .Write_Error
 }
 
 @(private = "file")
@@ -219,18 +199,12 @@ emit_tabular_row :: proc(w: ^Query_Worker, sh: ^Shared_Query_State, row: query.V
 	ex := cw_extra(w)
 	if !ex.pipe_tab_headed && len(ex.pipe_tab_header) == 0 && query.type_of(row) == .Object {
 		c, cs := query.cursor_open(&w.h, row)
-		if cs != .Ok {
-			drop_tab_writer(w, w.alloc)
-			return .Tainted if w.h.tainted else .Write_Error
-		}
+		if cs != .Ok { return tab_fail(w) }
 		defer query.cursor_close(&c)
 		if ex.pipe_tab_header.allocator.procedure == nil { ex.pipe_tab_header.allocator = w.alloc }
 		for {
 			ck, cv, more, ns := query.cursor_next(&w.h, &c)
-			if ns != .Ok {
-				drop_tab_writer(w, w.alloc)
-				return .Tainted if w.h.tainted else .Write_Error
-			}
+			if ns != .Ok { return tab_fail(w) }
 			if !more { break }
 			append(&ex.pipe_tab_header, strings.clone(query.text_of(ck), w.alloc))
 			query.release(&w.h, ck)
@@ -241,12 +215,12 @@ emit_tabular_row :: proc(w: ^Query_Worker, sh: ^Shared_Query_State, row: query.V
 		}
 	}
 	if ok, werr := write_table_row(&w.h, row, ex.tw, &ex.render_scratch); !ok {
-		drop_tab_writer(w, w.alloc)
+		drop_tab_writer(w)
 		return eval_write_fail(w, sh, werr, engine.Write_Refused{why = .Not_A_Table})
 	}
 	if ex.tw_stage != nil && len(ex.tw_stage^) > 0 {
 		if !out_stream_bytes(sh.osink, ex.tw_stage[:]) {
-			drop_tab_writer(w, w.alloc)
+			drop_tab_writer(w)
 			return .Stopped
 		}
 		clear(ex.tw_stage)
@@ -283,19 +257,19 @@ emit_static_tabular_row :: proc(w: ^Query_Worker, sh: ^Shared_Query_State, row: 
 			if query.write_json(&w.h, &w.buf, val, {double = jq.jq_double}) != .Ok {
 				return .Tainted if w.h.tainted else .Write_Error
 			}
-		case .String:
-			if cerr := engine.append_dsv_cell_text(&w.buf, query.text_of(val), delim, is_hdr = false, at_start = ci == 0 && no_hdr); cerr != nil {
-				if _, is_a := cerr.(runtime.Allocator_Error); is_a { return .No_Memory }
-				w.err_msg = write_error_string(cerr, w.alloc)
-				return .Write_Error
+		case .String, .Bytes:
+			b64 := query.ABSENT
+			defer if b64.kind != .Absent { query.release(&w.h, b64) }
+			cell: string
+			if query.type_of(val) == .Bytes {
+				bst: query.Status
+				b64, bst = query.encode_base(&w.h, string(query.bytes_of(val)), .Base64, true)
+				if bst != .Ok { return .Tainted if w.h.tainted else .Write_Error }
+				cell = query.text_of(b64)
+			} else {
+				cell = query.text_of(val)
 			}
-		case .Bytes:
-			b64, bst := query.encode_base(&w.h, string(query.bytes_of(val)), .Base64, true)
-			if bst != .Ok {
-				return .Tainted if w.h.tainted else .Write_Error
-			}
-			defer query.release(&w.h, b64)
-			if cerr := engine.append_dsv_cell_text(&w.buf, query.text_of(b64), delim, is_hdr = false, at_start = ci == 0 && no_hdr); cerr != nil {
+			if cerr := engine.append_dsv_cell_text(&w.buf, cell, delim, is_hdr = false, at_start = ci == 0 && no_hdr); cerr != nil {
 				if _, is_a := cerr.(runtime.Allocator_Error); is_a { return .No_Memory }
 				w.err_msg = write_error_string(cerr, w.alloc)
 				return .Write_Error
@@ -308,6 +282,27 @@ emit_static_tabular_row :: proc(w: ^Query_Worker, sh: ^Shared_Query_State, row: 
 	if _, aerr := append(&w.buf, '\n'); aerr != nil { return .No_Memory }
 	if !engine.emit_bytes(emit, w.buf[:]) {
 		return .Stopped
+	}
+	return .None
+}
+
+@(private = "file")
+maybe_record_dropped_facts :: #force_inline proc(cfg: ^Render_Config, o: ^Options, v: query.Value) {
+	if cfg.watch_dropped_facts != {} {
+		record_dropped_facts(cfg, value_dropped_facts(v, cfg.target_facts, o.facts))
+	}
+}
+
+@(private = "file")
+ensure_serial_buffered_writer :: proc(sh: ^Shared_Query_State, w: ^Query_Worker, serial_msg, start_msg: string, started: bool) -> engine.Exec_Error {
+	if w != sh.serial_worker || w.alloc.procedure == nil {
+		w.err_msg = strings.clone(serial_msg, w.alloc)
+		return .Write_Error
+	}
+	if !started {
+		if eval_budget_exceeded(sh) { return .No_Memory }
+		w.err_msg = strings.clone(start_msg, w.alloc)
+		return .Write_Error
 	}
 	return .None
 }
@@ -327,48 +322,30 @@ cli_value_emit :: proc(
 	cfg := &sh.compact_cfg if compact_override else sh.cfg
 	ex := cw_extra(w)
 	if allow_tabular && cfg.to_tabular {
-		if cfg.watch_dropped_facts != {} {
-			record_dropped_facts(cfg, value_dropped_facts(&w.h, v, cfg.target_facts, sh.o.facts))
-		}
-		if sh != nil && sh.static_tab_active {
+		maybe_record_dropped_facts(cfg, sh.o, v)
+		if sh.static_tab_active {
 			return emit_static_tabular_row(w, sh, v, emit)
 		}
 		if ex.tw == nil {
-			if sh == nil || w != sh.serial_worker || w.alloc.procedure == nil {
-				w.err_msg = strings.clone("tabular output requires serial execution", w.alloc)
-				return .Write_Error
-			}
 			no_hdr := sh.direct_tab_active && sh.osink.total_written > sh.direct_tab_bytes
-			if !ensure_tab_writer(sh.o, cfg, w, sh.osink, w.alloc, force_no_header = no_hdr) {
-				if eval_budget_exceeded(sh) {
-					return .No_Memory
-				}
-				w.err_msg = strings.clone("cannot start tabular writer", w.alloc)
-				return .Write_Error
+			ok := w == sh.serial_worker && w.alloc.procedure != nil && ensure_tab_writer(sh.o, cfg, w, w.alloc, force_no_header = no_hdr)
+			if ee := ensure_serial_buffered_writer(sh, w, "tabular output requires serial execution", "cannot start tabular writer", ok); ee != .None {
+				return ee
 			}
 		}
 		if query.type_of(v) == .Array {
 			first, es := query.element(&w.h, v, 0)
-			if es != .Ok {
-				drop_tab_writer(w, w.alloc)
-				return .Tainted if w.h.tainted else .Write_Error
-			}
+			if es != .Ok { return tab_fail(w) }
 			ft := query.type_of(first)
 			query.release(&w.h, first)
 			if ft == .Absent { return .None }
 			if ft == .Object || ft == .Array {
 				c, cs := query.cursor_open(&w.h, v)
-				if cs != .Ok {
-					drop_tab_writer(w, w.alloc)
-					return .Tainted if w.h.tainted else .Write_Error
-				}
+				if cs != .Ok { return tab_fail(w) }
 				defer query.cursor_close(&c)
 				for {
 					ek, elem, more, ens := query.cursor_next(&w.h, &c)
-					if ens != .Ok {
-						drop_tab_writer(w, w.alloc)
-						return .Tainted if w.h.tainted else .Write_Error
-					}
+					if ens != .Ok { return tab_fail(w) }
 					if !more { break }
 					query.release(&w.h, ek)
 					eerr := emit_tabular_row(w, sh, elem)
@@ -380,47 +357,28 @@ cli_value_emit :: proc(
 		}
 		return emit_tabular_row(w, sh, v)
 	}
-	if allow_tabular && cfg.to_render != .None {
-		if cfg.watch_dropped_facts != {} {
-			record_dropped_facts(cfg, value_dropped_facts(&w.h, v, cfg.target_facts, sh.o.facts))
-		}
-		if ex.rtw == nil {
-			if sh == nil || w != sh.serial_worker || w.alloc.procedure == nil {
-				w.err_msg = strings.clone("table/markdown output requires serial execution", w.alloc)
-				return .Write_Error
-			}
-			if !ensure_render_writer(sh.o, cfg, w, sh.osink, w.alloc) {
-				if eval_budget_exceeded(sh) {
-					return .No_Memory
+	if allow_tabular && (cfg.to_render != .None || cfg.to_columnar) {
+		maybe_record_dropped_facts(cfg, sh.o, v)
+		if cfg.to_render != .None {
+			if ex.rtw == nil {
+				ok := w == sh.serial_worker && w.alloc.procedure != nil && ensure_render_writer(sh.o, cfg, w, sh.osink, w.alloc)
+				if ee := ensure_serial_buffered_writer(sh, w, "table/markdown output requires serial execution", "cannot start table renderer", ok); ee != .None {
+					return ee
 				}
-				w.err_msg = strings.clone("cannot start table renderer", w.alloc)
-				return .Write_Error
 			}
-		}
-		if !render_table_writer_value(ex.rtw, &w.h, v, &ex.render_scratch) {
-			return eval_write_fail(w, sh, ex.rtw.err, engine.Write_Refused{why = .No_Spelling})
-		}
-		return .None
-	}
-	if allow_tabular && cfg.to_columnar {
-		if cfg.watch_dropped_facts != {} {
-			record_dropped_facts(cfg, value_dropped_facts(&w.h, v, cfg.target_facts, sh.o.facts))
-		}
-		if ex.cw == nil {
-			if sh == nil || w != sh.serial_worker || w.alloc.procedure == nil {
-				w.err_msg = strings.clone("columnar output requires serial execution", w.alloc)
-				return .Write_Error
+			if !render_table_writer_value(ex.rtw, &w.h, v, &ex.render_scratch) {
+				return eval_write_fail(w, sh, ex.rtw.err, engine.Write_Refused{why = .No_Spelling})
 			}
-			if !ensure_columnar_writer(sh.o, cfg, w, sh.osink, w.alloc) {
-				if eval_budget_exceeded(sh) {
-					return .No_Memory
+		} else {
+			if ex.cw == nil {
+				ok := w == sh.serial_worker && w.alloc.procedure != nil && ensure_columnar_writer(sh.o, cfg, w, sh.osink, w.alloc)
+				if ee := ensure_serial_buffered_writer(sh, w, "columnar output requires serial execution", "cannot start columnar writer", ok); ee != .None {
+					return ee
 				}
-				w.err_msg = strings.clone("cannot start columnar writer", w.alloc)
-				return .Write_Error
 			}
-		}
-		if !columnar_writer_value(ex.cw, &w.h, v, &ex.render_scratch) {
-			return eval_write_fail(w, sh, ex.cw.err, engine.Write_Refused{why = .No_Spelling})
+			if !columnar_writer_value(ex.cw, &w.h, v, &ex.render_scratch) {
+				return eval_write_fail(w, sh, ex.cw.err, engine.Write_Refused{why = .No_Spelling})
+			}
 		}
 		return .None
 	}
@@ -432,33 +390,26 @@ cli_value_emit :: proc(
 		e, _ := engine.entry_of_spec(cfg.to_spec)
 		clear(&w.buf)
 		ew := Emit_Writer{emit = emit}
+		ew_w := emit_writer_io(&ew)
 		val_dropped: tape.Facts
 		balloc := sh.budget_alloc if sh.budget_alloc.procedure != nil else w.alloc
-		if e.family == .Yaml && sync.atomic_load(&cfg.docs_emitted) >= 1 {
-			ok, emsg := write_value_as_format(&w.h, v, cfg.to_spec, cfg.write_opts, &w.buf, {}, int(sh.budget.depth), balloc, no_doc_bypass = cfg.dedup_all, dropped_out = &val_dropped, to_render = cfg.to_render, render_opts = cfg.render_opts)
-			if !ok {
-				if w.h.tainted { delete(emsg, balloc); return .Tainted }
-				if eval_budget_exceeded(sh) { delete(emsg, balloc); return .No_Memory }
-				w.err_msg = strings.clone(emsg, w.alloc)
-				delete(emsg, balloc)
-				return .Write_Error
-			}
+		buf_yaml := e.family == .Yaml && sync.atomic_load(&cfg.docs_emitted) >= 1
+		ok, emsg := write_value_as_format(&w.h, v, cfg.to_spec, cfg.write_opts, &w.buf, {} if buf_yaml else ew_w, int(sh.budget.depth), balloc, no_doc_bypass = cfg.dedup_all, dropped_out = &val_dropped, to_render = cfg.to_render, render_opts = cfg.render_opts)
+		if !ok {
+			defer delete(emsg, balloc)
+			if w.h.tainted { return .Tainted }
+			if ew.stopped { return .Stopped }
+			if eval_budget_exceeded(sh) { return .No_Memory }
+			w.err_msg = strings.clone(emsg, w.alloc)
+			return .Write_Error
+		}
+		if buf_yaml {
 			if !yaml_has_doc_start(w.buf[:]) {
 				sep := "---\n"
-				if _, werr := io.write(emit_writer_io(&ew), transmute([]u8)sep); werr != .None { return .Stopped }
+				if _, werr := io.write(ew_w, transmute([]u8)sep); werr != .None { return .Stopped }
 			}
 			if len(w.buf) > 0 {
-				if _, werr := io.write(emit_writer_io(&ew), w.buf[:]); werr != .None { return .Stopped }
-			}
-		} else {
-			ok, emsg := write_value_as_format(&w.h, v, cfg.to_spec, cfg.write_opts, &w.buf, emit_writer_io(&ew), int(sh.budget.depth), balloc, no_doc_bypass = cfg.dedup_all, dropped_out = &val_dropped, to_render = cfg.to_render, render_opts = cfg.render_opts)
-			if !ok {
-				if w.h.tainted { delete(emsg, balloc); return .Tainted }
-				if ew.stopped { delete(emsg, balloc); return .Stopped }
-				if eval_budget_exceeded(sh) { delete(emsg, balloc); return .No_Memory }
-				w.err_msg = strings.clone(emsg, w.alloc)
-				delete(emsg, balloc)
-				return .Write_Error
+				if _, werr := io.write(ew_w, w.buf[:]); werr != .None { return .Stopped }
 			}
 		}
 		if val_dropped != {} && (sh.o.facts || query.type_of(v) == .Object || query.type_of(v) == .Array) {
@@ -466,7 +417,7 @@ cli_value_emit :: proc(
 		}
 		if !e.binary && !cfg.to_jcs && (!ew.wrote_any || ew.last_byte != '\n') {
 			nl := [1]u8{'\n'}
-			if _, werr := io.write(emit_writer_io(&ew), nl[:]); werr != .None { return .Stopped }
+			if _, werr := io.write(ew_w, nl[:]); werr != .None { return .Stopped }
 		}
 		if !emit_writer_flush(&ew) { return .Stopped }
 		if cfg.one_doc || e.family == .Yaml { _ = sync.atomic_add(&cfg.docs_emitted, 1) }
@@ -483,13 +434,13 @@ cli_value_emit :: proc(
 		fb_pl: tape.Place
 		fb_sheet := ""
 		if sh.o.where_mode {
-			if sh.lang == .Sql && !w.sql_run.finished && len(w.sql_run.ec.rows) > 0 {
+			if row_v, ok := stury.worker_origin_value(w, query.ABSENT, sh.lang == .Sql); ok {
 				if ex.sql_sheet_sb.buf.allocator.procedure == nil {
 					ex.sql_sheet_sb.buf.allocator = w.alloc
 				}
-				if rsc, rscok := value_sheet_coord(&w.h, w.sql_run.ec.rows[0], &ex.sql_sheet_sb); rscok {
+				if rsc, rscok := value_sheet_coord(row_v, &ex.sql_sheet_sb); rscok {
 					fb_sheet = rsc
-				} else if rpl, rok := query.value_place(&w.h, w.sql_run.ec.rows[0]); rok {
+				} else if rpl, rok := query.value_place(&w.h, row_v); rok {
 					fb_pl = rpl
 				}
 			}
@@ -507,8 +458,8 @@ cli_value_emit :: proc(
 		prefix, oom = build_provenance_prefix(&w.h, v, sh.o, cfg, sh.each_join_label, wfile, norm_path, fb_pl, ex.rec_index, ex.rec_is_framed, &ex.where_sb, &ex.path_sb, &ex.path_scratch, &sh.where_used_fallback, fb_sheet)
 		if oom { return .No_Memory }
 	}
-	if allow_tabular && cfg.watch_dropped_facts != {} {
-		record_dropped_facts(cfg, value_dropped_facts(&w.h, v, cfg.target_facts, sh.o.facts))
+	if allow_tabular {
+		maybe_record_dropped_facts(cfg, sh.o, v)
 	}
 	st, stopped := render_value_to_emitter(&w.h, v, cfg, prefix, &w.buf, emit, allow_tabular, &w.nul_err, &ex.render_scratch)
 	if stopped {
@@ -679,6 +630,15 @@ record_error_line_no :: proc(sh: ^Shared_Query_State, cur_w: ^Query_Worker, meta
 }
 
 @(private)
+write_jq_error_line :: proc(w: io.Writer, disp: string, loc: i64, msg: string) {
+	if disp != "<null>" && loc > 0 {
+		fmt.wprintf(w, "jq: error (at %s:%d): %s\n", disp, loc, msg)
+	} else {
+		fmt.wprintf(w, "jq: error (at %s): %s\n", disp, msg)
+	}
+}
+
+@(private)
 report_jq_record_error :: proc(sh: ^Shared_Query_State, cur_w: ^Query_Worker, meta: engine.Record_Meta, count_e: bool) {
 	sync.atomic_store(&sh.had_any_err, 1)
 	ex := cw_extra(cur_w)
@@ -690,17 +650,14 @@ report_jq_record_error :: proc(sh: ^Shared_Query_State, cur_w: ^Query_Worker, me
 		if sh.osink != nil { _ = out_stream_flush(sh.osink) }
 		if sh.stderr_w.procedure != nil {
 			sync.mutex_guard(&sh.stderr_lock)
-			if fdisp != "<null>" && loc_num > 0 {
-				fmt.wprintf(sh.stderr_w, "jq: error (at %s:%d): %s\n", fdisp, loc_num, msg)
-			} else {
-				fmt.wprintf(sh.stderr_w, "jq: error (at %s): %s\n", fdisp, msg)
-			}
+			write_jq_error_line(sh.stderr_w, fdisp, loc_num, msg)
 		}
 	} else {
-		line := fmt.aprintf("jq: error (at %s:%d): %s\n", fdisp, loc_num, msg, allocator = sh.locked_alloc) if (fdisp != "<null>" && loc_num > 0) else fmt.aprintf("jq: error (at %s): %s\n", fdisp, msg, allocator = sh.locked_alloc)
+		sb := strings.builder_make(sh.locked_alloc)
+		write_jq_error_line(strings.to_writer(&sb), fdisp, loc_num, msg)
 		sync.mutex_lock(&sh.merge_lock)
 		if sh.deferred_errs.allocator.procedure == nil { sh.deferred_errs.allocator = sh.locked_alloc }
-		append(&sh.deferred_errs, Deferred_Err{key = stury.order_key_of(meta), msg = line})
+		append(&sh.deferred_errs, Deferred_Err{key = stury.order_key_of(meta), msg = strings.to_string(sb)})
 		sync.mutex_unlock(&sh.merge_lock)
 	}
 	stury.session_merge_outcome(&sh.session, cur_w, stury.order_key_of(meta), .None, count_e, rec_failed = true, rec_hi = meta.hi)

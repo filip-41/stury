@@ -5,12 +5,6 @@ import "core:io"
 import "core:strconv"
 import "core:strings"
 
-@(private, optimization_mode = "favor_size")
-write_version :: proc(w: io.Writer) -> bool {
-	_, err := io.write_string(w, VERSION_LINE)
-	return err == .None
-}
-
 @(private = "file", optimization_mode = "favor_size")
 flag_value_hint :: proc "contextless" (f: Comp_Flag, scope := Comp_Scope.Root) -> string {
 	if f.long == "range" && scope == .Fmt {
@@ -20,24 +14,21 @@ flag_value_hint :: proc "contextless" (f: Comp_Flag, scope := Comp_Scope.Root) -
 		return f.hint
 	}
 	switch f.val {
-	case .None:         return ""
-	case .File:         return "<file>"
-	case .Dir:          return "<dir>"
-	case .Format_In, .Format_Out: return "<fmt>"
-	case .Report:       return "<fmt>"
-	case .Compat:       return "<mode>"
-	case .Xml_Arrays:   return "<mode>"
-	case .Xml_Mixed:    return "<reject|allow>"
-	case .Yaml_Schema, .Out_Yaml_Schema: return "<schema>"
-	case .Dups:         return "<policy>"
-	case .Schema_Draft: return "<draft>"
-	case .Compress:     return "<codec>"
-	case .Decompress:   return "<codec>"
-	case .Encoding:     return "<enc>"
-	case .Path_Out:     return "<dialect>"
-	case .Pair_Any:     return "<k> <v>"
-	case .Pair_File:    return "<k> <file>"
-	case .Any:          return "<val>"
+	case .None:                            return ""
+	case .File:                            return "<file>"
+	case .Dir:                             return "<dir>"
+	case .Format_In, .Format_Out, .Report: return "<fmt>"
+	case .Compat, .Xml_Arrays:             return "<mode>"
+	case .Xml_Mixed:                       return "<reject|allow>"
+	case .Yaml_Schema, .Out_Yaml_Schema:   return "<schema>"
+	case .Dups:                            return "<policy>"
+	case .Schema_Draft:                    return "<draft>"
+	case .Compress, .Decompress:           return "<codec>"
+	case .Encoding:                        return "<enc>"
+	case .Path_Out:                        return "<dialect>"
+	case .Pair_Any:                        return "<k> <v>"
+	case .Pair_File:                       return "<k> <file>"
+	case .Any:                             return "<val>"
 	}
 	return ""
 }
@@ -62,7 +53,7 @@ write_spaces :: proc(w: io.Writer, n: int) -> bool {
 	return true
 }
 
-@(private, optimization_mode = "favor_size")
+@(private = "file", optimization_mode = "favor_size")
 resolve_help_width :: proc(width := 0, use_tty := false) -> int {
 	if width > 0 {
 		return clamp(width, 40, 240)
@@ -82,10 +73,9 @@ resolve_help_width :: proc(width := 0, use_tty := false) -> int {
 }
 
 @(private = "file", optimization_mode = "favor_size")
-write_wrapped :: proc(w: io.Writer, text: string, start_col, cont_indent, width: int) -> bool {
-	col := start_col
+write_wrapped :: proc(w: io.Writer, text: string, indent, width: int) -> bool {
+	col := indent
 	s := text
-	first := true
 	for len(s) > 0 {
 		for len(s) > 0 && s[0] == ' ' { s = s[1:] }
 		if len(s) == 0 { break }
@@ -93,25 +83,18 @@ write_wrapped :: proc(w: io.Writer, text: string, start_col, cont_indent, width:
 		for end < len(s) && s[end] != ' ' { end += 1 }
 		word := s[:end]
 		s = s[end:]
-		if first {
-			if col > cont_indent && col + len(word) > width {
+		if col > indent {
+			if col + 1 + len(word) > width {
 				if err := io.write_byte(w, '\n'); err != .None { return false }
-				if !write_spaces(w, cont_indent) { return false }
-				col = cont_indent
+				if !write_spaces(w, indent) { return false }
+				col = indent
+			} else {
+				if err := io.write_byte(w, ' '); err != .None { return false }
+				col += 1
 			}
-			if _, err := io.write_string(w, word); err != .None { return false }
-			col += len(word)
-			first = false
-		} else if col + 1 + len(word) > width && col > cont_indent {
-			if err := io.write_byte(w, '\n'); err != .None { return false }
-			if !write_spaces(w, cont_indent) { return false }
-			if _, err := io.write_string(w, word); err != .None { return false }
-			col = cont_indent + len(word)
-		} else {
-			if err := io.write_byte(w, ' '); err != .None { return false }
-			if _, err := io.write_string(w, word); err != .None { return false }
-			col += 1 + len(word)
 		}
+		if _, err := io.write_string(w, word); err != .None { return false }
+		col += len(word)
 	}
 	return true
 }
@@ -130,7 +113,7 @@ write_wrapped_lines :: proc(w: io.Writer, text: string, width: int) -> bool {
 			indent := 0
 			for indent < len(line) && line[indent] == ' ' && indent < 12 { indent += 1 }
 			if !write_spaces(w, indent) { return false }
-			if !write_wrapped(w, line[indent:], indent, indent, width) { return false }
+			if !write_wrapped(w, line[indent:], indent, width) { return false }
 		}
 		if has_nl {
 			if err := io.write_byte(w, '\n'); err != .None { return false }
@@ -153,56 +136,48 @@ ROOT_GROUP_TITLES := [Root_Help_Group]string{
 }
 
 @(private = "file", optimization_mode = "favor_size")
-write_flag_row :: proc(w: io.Writer, f: Comp_Flag, col, width: int, scope := Comp_Scope.Root) -> bool {
-	buf: [64]u8
-	vh := flag_value_hint(f, scope)
-	lhs: string
-	if f.short != "" && f.long != "" {
-		if vh != "" {
-			lhs = fmt.bprintf(buf[:], "  -%s, --%s %s", f.short, f.long, vh)
-		} else {
-			lhs = fmt.bprintf(buf[:], "  -%s, --%s", f.short, f.long)
-		}
-	} else if f.long != "" {
-		if vh != "" {
-			lhs = fmt.bprintf(buf[:], "      --%s %s", f.long, vh)
-		} else {
-			lhs = fmt.bprintf(buf[:], "      --%s", f.long)
-		}
-	} else {
-		return true
-	}
-	if _, err := io.write_string(w, lhs); err != .None {
-		return false
-	}
+write_table_row :: proc(w: io.Writer, lhs, desc: string, col, width: int) -> bool {
+	if _, err := io.write_string(w, lhs); err != .None { return false }
 	if len(lhs) + 2 <= col {
 		if !write_spaces(w, col - len(lhs)) { return false }
 	} else {
 		if err := io.write_byte(w, '\n'); err != .None { return false }
 		if !write_spaces(w, col) { return false }
 	}
-	if !write_wrapped(w, f.desc, col, col, width) { return false }
+	if !write_wrapped(w, desc, col, width) { return false }
 	return io.write_byte(w, '\n') == .None
 }
 
 @(private = "file", optimization_mode = "favor_size")
-write_scope_flags :: proc(w: io.Writer, scope: Comp_Scope, width: int) -> bool {
+write_flag_row :: proc(w: io.Writer, f: Comp_Flag, col, width: int, scope := Comp_Scope.Root) -> bool {
+	if f.long == "" { return true }
+	buf: [64]u8
+	vh := flag_value_hint(f, scope)
+	sep := " " if vh != "" else ""
+	lhs: string
+	if f.short != "" {
+		lhs = fmt.bprintf(buf[:], "  -%s, --%s%s%s", f.short, f.long, sep, vh)
+	} else {
+		lhs = fmt.bprintf(buf[:], "      --%s%s%s", f.long, sep, vh)
+	}
+	return write_table_row(w, lhs, f.desc, col, width)
+}
+
+@(private = "file", optimization_mode = "favor_size")
+write_scope_flags :: proc(w: io.Writer, scope: Comp_Scope, width: int, topic := Help_Topic.None) -> bool {
 	col := min(30, max(20, width / 2))
 	for g in Root_Help_Group {
-		any_in_group := false
+		wrote_head := false
 		for f in COMP_FLAGS {
-			if scope in f.scopes && !f.hidden && f.group == g {
-				any_in_group = true
-				break
-			}
-		}
-		if !any_in_group { continue }
-		if _, err := io.write_string(w, ROOT_GROUP_TITLES[g]); err != .None {
-			return false
-		}
-		for f in COMP_FLAGS {
-			if scope not_in f.scopes || f.hidden || f.group != g {
+			if f.hidden || f.group != g { continue }
+			if topic != .None {
+				if !topic_flag_relevant(topic, f.long) { continue }
+			} else if scope not_in f.scopes {
 				continue
+			}
+			if !wrote_head {
+				if _, err := io.write_string(w, ROOT_GROUP_TITLES[g]); err != .None { return false }
+				wrote_head = true
 			}
 			if !write_flag_row(w, f, col, width, scope) { return false }
 		}
@@ -217,62 +192,42 @@ topic_flag_relevant :: proc "contextless" (topic: Help_Topic, long: string) -> b
 	     "glob", "files-from", "no-ignore", "compress", "compress-level",
 	     "threads", "max-depth", "max-memory", "max-nodes", "expansion-limit", "help":
 		return true
+	case "encoding-lossy":
+		return topic in (bit_set[Help_Topic]{.Json, .Csv, .Yaml, .Xml, .Html, .Toml, .Dotenv, .Ini, .Hcl})
+	case "compact-output", "indent", "tab", "sort-keys", "ascii-output":
+		return topic in (bit_set[Help_Topic]{.Json, .Yaml, .Xml, .Html, .Toml, .Dotenv, .Ini, .Hcl})
+	case "facts":
+		return topic in (bit_set[Help_Topic]{.Csv, .Yaml, .Xml, .Html, .Toml, .Dotenv, .Ini, .Hcl, .Cbor, .Msgpack, .Columnar})
+	case "where", "path-out":
+		return topic in (bit_set[Help_Topic]{.Json, .Xml, .Html, .Cbor, .Msgpack})
 	}
-	switch topic {
+	#partial switch topic {
 	case .Json:
 		switch long {
-		case "seq", "non-finite", "encoding-lossy", "compact-output", "indent", "tab",
-		     "sort-keys", "ascii-output", "color-output", "monochrome-output", "raw-output",
-		     "join-output", "raw-output0", "unbuffered", "with", "where", "path-out", "stream", "stream-errors", "canonical-jcs":
+		case "seq", "non-finite", "color-output", "monochrome-output", "raw-output",
+		     "join-output", "raw-output0", "unbuffered", "with", "stream", "stream-errors", "canonical-jcs":
 			return true
 		}
 	case .Csv:
 		switch long {
-		case "delimiter", "comment", "no-header", "infer", "ragged", "lazy-quotes", "encoding-lossy",
-		     "out-delimiter", "out-comment", "out-no-header", "crlf", "grow-header", "facts":
+		case "delimiter", "comment", "no-header", "infer", "ragged", "lazy-quotes",
+		     "out-delimiter", "out-comment", "out-no-header", "crlf", "grow-header":
 			return true
 		}
 	case .Yaml:
-		switch long {
-		case "yaml-schema", "out-yaml-schema", "encoding-lossy", "compact-output", "indent", "tab", "sort-keys", "ascii-output", "facts":
-			return true
-		}
+		return long == "yaml-schema" || long == "out-yaml-schema"
 	case .Xml:
 		switch long {
-		case "xml-arrays", "with-attrs", "xinclude", "xinclude-base", "unread-entities", "infer", "root", "xml-mixed", "encoding-lossy", "compact-output", "indent", "tab", "sort-keys", "ascii-output", "facts", "where", "path-out":
+		case "xml-arrays", "with-attrs", "xinclude", "xinclude-base", "unread-entities", "infer", "root", "xml-mixed":
 			return true
 		}
 	case .Html:
-		switch long {
-		case "with-attrs", "infer", "facts", "encoding-lossy", "compact-output", "indent", "tab", "sort-keys", "ascii-output", "where", "path-out":
-			return true
-		}
-	case .Toml:
-		switch long {
-		case "indent", "tab", "compact-output", "sort-keys", "ascii-output", "encoding-lossy", "facts":
-			return true
-		}
-	case .Dotenv, .Ini, .Hcl:
-		switch long {
-		case "indent", "tab", "compact-output", "sort-keys", "ascii-output", "encoding-lossy", "facts":
-			return true
-		}
-	case .Cbor, .Msgpack:
-		switch long {
-		case "facts", "where", "path-out":
-			return true
-		}
-	case .Columnar:
-		switch long {
-		case "facts":
-			return true
-		}
+		return long == "with-attrs" || long == "infer"
 	case .Sheet:
 		switch long {
 		case "sheet", "defined-name", "out-sheet", "all-sheets", "header-row", "table", "range", "overwrite-formulas", "skip-hidden-sheets", "skip-hidden-rows", "skip-hidden-cols", "fill-merged", "xlsx-freeze-header", "xlsx-autofilter", "xlsx-auto-width", "xlsx-shared-strings", "no-header", "out-no-header":
 			return true
 		}
-	case .None, .Sql, .Jsonpath, .Xpath, .Css:
 	}
 	return false
 }
@@ -297,43 +252,16 @@ write_format_topic :: proc(w: io.Writer, topic: Help_Topic, width: int) -> bool 
 	}
 	if head == "" { return true }
 	if !write_wrapped_lines(w, head, width) { return false }
-	col := min(30, max(20, width / 2))
-	for g in Root_Help_Group {
-		any_in_group := false
-		for f in COMP_FLAGS {
-			if (.Root in f.scopes || .Edit in f.scopes) && !f.hidden && topic_flag_relevant(topic, f.long) && f.group == g {
-				any_in_group = true
-				break
-			}
-		}
-		if !any_in_group { continue }
-		if _, err := io.write_string(w, ROOT_GROUP_TITLES[g]); err != .None { return false }
-		for f in COMP_FLAGS {
-			if (.Root not_in f.scopes && .Edit not_in f.scopes) || f.hidden || !topic_flag_relevant(topic, f.long) || f.group != g { continue }
-			if !write_flag_row(w, f, col, width, .Root) { return false }
-		}
-	}
+	if !write_scope_flags(w, .Root, width, topic) { return false }
 	return write_wrapped_lines(w, "Note: per-format options are accepted by query, check, fmt, edit, and diff where applicable; run 'stury <subcommand> --help' for the full list.\n", width)
 }
 
 @(private = "file", optimization_mode = "favor_size")
 write_cmd_table :: proc(w: io.Writer, heading: string, cmds: []Comp_Cmd, width: int) -> bool {
-	if _, err := io.write_string(w, heading); err != .None {
-		return false
-	}
-	col :: 16
+	if _, err := io.write_string(w, heading); err != .None { return false }
+	buf: [32]u8
 	for c in cmds {
-		if _, err := io.write_string(w, "  "); err != .None { return false }
-		if _, err := io.write_string(w, c.name); err != .None { return false }
-		lhs_len := 2 + len(c.name)
-		if lhs_len + 2 <= col {
-			if !write_spaces(w, col - lhs_len) { return false }
-		} else {
-			if err := io.write_byte(w, '\n'); err != .None { return false }
-			if !write_spaces(w, col) { return false }
-		}
-		if !write_wrapped(w, c.desc, col, col, width) { return false }
-		if err := io.write_byte(w, '\n'); err != .None { return false }
+		if !write_table_row(w, fmt.bprintf(buf[:], "  %s", c.name), c.desc, 16, width) { return false }
 	}
 	return true
 }
@@ -358,85 +286,51 @@ write_concise_root_flags :: proc(w: io.Writer, width: int) -> bool {
 @(optimization_mode = "favor_size")
 write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Schema_Verb.None, width := 0, use_tty := false, topic := Help_Topic.None, concise := false) -> bool {
 	if short {
+		sub := ""
 		#partial switch cmd {
-		case .Check:
-			SHORT_CHECK :: "Usage: stury check [options] [file...]\nPass files/directories, pipe input, or use '-' to read from stdin.\nRun 'stury check --help' for all options.\n"
-			_, err := io.write_string(w, SHORT_CHECK)
-			return err == .None
+		case .Check: sub = "check"
+		case .Fmt:   sub = "fmt"
 		case .Schema:
 			if schema_verb == .Check {
-				SHORT_SCHEMA_CHECK :: "Usage: stury schema check [options] [file...]\nPass files/directories, pipe input, or use '-' to read from stdin.\nRun 'stury schema check --help' for all options.\n"
-				_, err := io.write_string(w, SHORT_SCHEMA_CHECK)
-				return err == .None
+				sub = "schema check"
+			} else if schema_verb == .Infer {
+				sub = "schema infer"
 			}
-			if schema_verb == .Infer {
-				SHORT_SCHEMA_INFER :: "Usage: stury schema infer [options] [file...]\nPass files/directories, pipe input, or use '-' to read from stdin.\nRun 'stury schema infer --help' for all options.\n"
-				_, err := io.write_string(w, SHORT_SCHEMA_INFER)
-				return err == .None
-			}
-		case .Fmt:
-			SHORT_FMT :: "Usage: stury fmt [options] [file...]\nPass files/directories, pipe input, or use '-' to read from stdin.\nRun 'stury fmt --help' for all options.\n"
-			_, err := io.write_string(w, SHORT_FMT)
-			return err == .None
 		}
-		SHORT_HELP :: "stury - data processor [" + VERSION + "]\nUsage: stury [options] <jq filter> [file...]\nUse stury --help or stury help <subcommand>.\n"
-		_, err := io.write_string(w, SHORT_HELP)
+		buf: [256]u8
+		msg := "stury - data processor [" + VERSION + "]\nUsage: stury [options] <jq filter> [file...]\nUse stury --help or stury help <subcommand>.\n"
+		if sub != "" {
+			msg = fmt.bprintf(buf[:], "Usage: stury %s [options] [file...]\nPass files/directories, pipe input, or use '-' to read from stdin.\nRun 'stury %s --help' for all options.\n", sub, sub)
+		}
+		_, err := io.write_string(w, msg)
 		return err == .None
+	}
+	write_scoped_help :: proc(w: io.Writer, head: string, scope: Comp_Scope, foot: string, width: int) -> bool {
+		if !write_wrapped_lines(w, head, width) { return false }
+		if !write_scope_flags(w, scope, width) { return false }
+		return foot == "" || write_wrapped_lines(w, foot, width)
 	}
 	eff_w := resolve_help_width(width, use_tty)
 	switch cmd {
-	case .Check:
-		if !write_wrapped_lines(w, HELP_CHECK_HEAD, eff_w) { return false }
-		if !write_scope_flags(w, .Check, eff_w) { return false }
-		return write_wrapped_lines(w, HELP_CHECK_FOOT, eff_w)
-	case .Fmt:
-		if !write_wrapped_lines(w, HELP_FMT_HEAD, eff_w) { return false }
-		return write_scope_flags(w, .Fmt, eff_w)
-	case .Edit:
-		if !write_wrapped_lines(w, HELP_EDIT_HEAD, eff_w) { return false }
-		if !write_scope_flags(w, .Edit, eff_w) { return false }
-		return write_wrapped_lines(w, HELP_EDIT_FOOT, eff_w)
-	case .Diff:
-		if !write_wrapped_lines(w, HELP_DIFF_HEAD, eff_w) { return false }
-		if !write_scope_flags(w, .Diff, eff_w) { return false }
-		return write_wrapped_lines(w, HELP_DIFF_FOOT, eff_w)
-	case .Inspect:
-		if !write_wrapped_lines(w, HELP_INSPECT_HEAD, eff_w) { return false }
-		return write_scope_flags(w, .Inspect, eff_w)
-	case .Completions:
-		return write_wrapped_lines(w, HELP_COMPLETIONS, eff_w)
-	case .Config:
-		if !write_wrapped_lines(w, HELP_CONFIG_HEAD, eff_w) { return false }
-		return write_scope_flags(w, .Config, eff_w)
-	case .Serve:
-		if !write_wrapped_lines(w, HELP_SERVE_HEAD, eff_w) { return false }
-		if !write_scope_flags(w, .Serve, eff_w) { return false }
-		return write_wrapped_lines(w, HELP_SERVE_FOOT, eff_w)
+	case .Check:       return write_scoped_help(w, HELP_CHECK_HEAD, .Check, HELP_CHECK_FOOT, eff_w)
+	case .Fmt:         return write_scoped_help(w, HELP_FMT_HEAD, .Fmt, "", eff_w)
+	case .Edit:        return write_scoped_help(w, HELP_EDIT_HEAD, .Edit, HELP_EDIT_FOOT, eff_w)
+	case .Diff:        return write_scoped_help(w, HELP_DIFF_HEAD, .Diff, HELP_DIFF_FOOT, eff_w)
+	case .Inspect:     return write_scoped_help(w, HELP_INSPECT_HEAD, .Inspect, "", eff_w)
+	case .Completions: return write_wrapped_lines(w, HELP_COMPLETIONS, eff_w)
+	case .Config:      return write_scoped_help(w, HELP_CONFIG_HEAD, .Config, "", eff_w)
+	case .Serve:       return write_scoped_help(w, HELP_SERVE_HEAD, .Serve, HELP_SERVE_FOOT, eff_w)
 	case .Schema:
 		switch schema_verb {
 		case .None:
 			if !write_wrapped_lines(w, "Usage: stury schema <infer|sample|odin|check|diff> [options] ...\n", eff_w) { return false }
 			if !write_cmd_table(w, "Subcommands:\n", COMP_SCHEMA_VERBS[:], eff_w) { return false }
 			return write_wrapped_lines(w, "Use stury help schema <subcommand> or stury schema <subcommand> --help.\n", eff_w)
-		case .Infer:
-			if !write_wrapped_lines(w, HELP_SCHEMA_INFER_HEAD, eff_w) { return false }
-			if !write_scope_flags(w, .Infer, eff_w) { return false }
-			return write_wrapped_lines(w, HELP_CSV_NOTE, eff_w)
-		case .Sample:
-			if !write_wrapped_lines(w, HELP_SCHEMA_SAMPLE_HEAD, eff_w) { return false }
-			return write_scope_flags(w, .Sample, eff_w)
-		case .Odin:
-			if !write_wrapped_lines(w, HELP_SCHEMA_ODIN_HEAD, eff_w) { return false }
-			return write_scope_flags(w, .Odin, eff_w)
-		case .Check:
-			if !write_wrapped_lines(w, "Alias of 'stury check'.\n", eff_w) { return false }
-			if !write_wrapped_lines(w, HELP_CHECK_HEAD, eff_w) { return false }
-			if !write_scope_flags(w, .Check, eff_w) { return false }
-			return write_wrapped_lines(w, HELP_CHECK_FOOT, eff_w)
-		case .Diff:
-			if !write_wrapped_lines(w, HELP_SCHEMA_DIFF_HEAD, eff_w) { return false }
-			if !write_scope_flags(w, .Schema_Diff, eff_w) { return false }
-			return write_wrapped_lines(w, HELP_SCHEMA_DIFF_FOOT, eff_w)
+		case .Infer:  return write_scoped_help(w, HELP_SCHEMA_INFER_HEAD, .Infer, HELP_CSV_NOTE, eff_w)
+		case .Sample: return write_scoped_help(w, HELP_SCHEMA_SAMPLE_HEAD, .Sample, "", eff_w)
+		case .Odin:   return write_scoped_help(w, HELP_SCHEMA_ODIN_HEAD, .Odin, "", eff_w)
+		case .Check:  return write_scoped_help(w, "Alias of 'stury check'.\n" + HELP_CHECK_HEAD, .Check, HELP_CHECK_FOOT, eff_w)
+		case .Diff:   return write_scoped_help(w, HELP_SCHEMA_DIFF_HEAD, .Schema_Diff, HELP_SCHEMA_DIFF_FOOT, eff_w)
 		}
 	case .Run:
 		switch topic {
@@ -477,10 +371,10 @@ HELP_MAIN_HEAD :: "stury - JSON, JSONC, JSON5, TOML, dotenv, INI, HCL, XML, CSV/
 `
 
 @(private = "file")
-HELP_MAIN_FOOT :: `Notes:
-  --schema accepts JSON Schema, SQL DDL (.sql/.ddl), XML Schema (.xsd), and DTD (.dtd or .xml with internal DOCTYPE).
-  CSV/TSV cells are strings by default; pass --infer for numeric/boolean/null typing.
-`
+HELP_CSV_LINE :: "CSV/TSV cells are strings by default; pass --infer for numeric/boolean/null typing.\n"
+
+@(private = "file")
+HELP_MAIN_FOOT :: "Notes:\n  --schema accepts JSON Schema, SQL DDL (.sql/.ddl), XML Schema (.xsd), and DTD (.dtd or .xml with internal DOCTYPE).\n  " + HELP_CSV_LINE
 
 @(private = "file")
 HELP_CHECK_HEAD :: `Usage: stury check [options] [file...]
@@ -490,11 +384,7 @@ HELP_CHECK_HEAD :: `Usage: stury check [options] [file...]
 `
 
 @(private = "file")
-HELP_CHECK_FOOT :: `Notes:
-  --schema accepts JSON Schema, SQL DDL (.sql/.ddl), XML Schema (.xsd), and DTD (.dtd or .xml with internal DOCTYPE).
-  CSV/TSV cells are strings by default; pass --infer for numeric/boolean/null typing.
-  With -f / --from-file (--filter -f FILE or -f --filter FILE), --filter reads the filter from a file (or - for stdin).
-`
+HELP_CHECK_FOOT :: HELP_MAIN_FOOT + "  With -f / --from-file (--filter -f FILE or -f --filter FILE), --filter reads the filter from a file (or - for stdin).\n"
 
 @(private = "file")
 HELP_FMT_HEAD :: "Usage: stury fmt [options] [file...]\n"
@@ -529,7 +419,7 @@ Inspect schema and metadata of any supported format (Parquet, Arrow, XLSX, ODS, 
 HELP_SCHEMA_INFER_HEAD :: "Usage: stury schema infer [options] [file...]\n"
 
 @(private = "file")
-HELP_CSV_NOTE :: "Note: CSV/TSV cells are strings by default; pass --infer for numeric/boolean/null typing.\n"
+HELP_CSV_NOTE :: "Note: " + HELP_CSV_LINE
 
 @(private = "file")
 HELP_SCHEMA_SAMPLE_HEAD :: "Usage: stury schema sample [options] <schema>\n"
@@ -558,7 +448,7 @@ Examples:
 HELP_CONFIG_HEAD :: `Usage: stury config [--check|--json] [options]
        stury config schema [-o <file>]
        stury config init [-o <file>]
-Print, validate, initialize, or export the JSON Schema for stury.toml / .stury.toml.
+Print, validate, initialize, or export the JSON Schema for stury.toml.
 `
 
 @(private = "file")

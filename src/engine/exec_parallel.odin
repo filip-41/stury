@@ -209,6 +209,7 @@ execute_files_parallel :: proc(
 		if sb.err == .No_Memory || sb.res.err == .No_Memory {
 			if k + 1 < len(slots) { notify_worker_fallback(&job.opts, k + 1, 0) }
 			total.err = .No_Memory
+			total.err_file_index = k
 			total.read_err = sb.read_err if sb.read_err != nil else sb.res.read_err
 			return total
 		}
@@ -216,6 +217,7 @@ execute_files_parallel :: proc(
 		total.reran_whole ||= sb.res.reran_whole
 		if !drain_slot_chunks(&sb, opts.emit, &total) {
 			if k + 1 < len(slots) { notify_worker_fallback(&job.opts, k + 1, 0) }
+			total.err_file_index = k
 			return total
 		}
 		total.records += sb.res.records
@@ -226,12 +228,13 @@ execute_files_parallel :: proc(
 		}
 		if sb.res.err != .None {
 			if k + 1 < len(slots) { notify_worker_fallback(&job.opts, k + 1, 0) }
-			total.err, total.read_err, total.write_err = sb.res.err, sb.res.read_err, sb.res.write_err
+			total.err, total.err_file_index, total.read_err, total.write_err = sb.res.err, k, sb.res.read_err, sb.res.write_err
 			return total
 		}
 		if merr := merge_slot_worker(&sb, k, &job.opts); merr != .None {
 			if k + 1 < len(slots) { notify_worker_fallback(&job.opts, k + 1, 0) }
 			total.err = merr
+			total.err_file_index = k
 			return total
 		}
 	}

@@ -10,29 +10,11 @@ import ops_write "stury:lib/ops/write"
 Spec :: engine.Spec
 Format_Error :: engine.Format_Error
 Diff_Error :: engine.Diff_Error
-Compression_Kind :: engine.Compression_Kind
 
-// Query routing and explain types.
-Route_Options :: engine.Route_Options
-Decision :: engine.Decision
-
-// Format lookup, compression detection, and content sniffing.
+// Format lookup and content sniffing.
 format_by_name :: engine.format_by_name
 format_of_path :: engine.format_of_path
 detect_format :: engine.detect_format
-detect_compression :: engine.detect_compression
-strip_compression_suffix :: engine.strip_compression_suffix
-
-// Route planning and human/JSON explain formatting.
-decide :: engine.decide
-explain :: engine.explain
-explain_plan :: engine.explain_plan
-route_kind_name :: engine.route_kind_name
-route_why_text :: engine.route_why_text
-plan_pin_of :: engine.plan_pin_of
-explain_pin_json :: engine.explain_pin_json
-parse_plan_pin_json :: engine.parse_plan_pin_json
-compare_plan_pin :: engine.compare_plan_pin
 
 // Cross-format conversion (buffer or streaming `io.Writer`), with transparent gzip/zstd decompression.
 format :: proc {

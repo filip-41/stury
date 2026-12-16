@@ -1,7 +1,6 @@
 package cli
 
 import "base:runtime"
-import "core:fmt"
 import "core:io"
 import "core:strings"
 import "stury:engine"
@@ -47,13 +46,11 @@ SC_WALK :: Comp_Scopes{.Root, .Check, .Fmt, .Edit, .Inspect, .Infer}
 @(private = "file")
 SC_DSV_IN :: Comp_Scopes{.Root, .Check, .Fmt, .Edit, .Diff, .Inspect, .Infer}
 @(private = "file")
-SC_DSV_OUT :: Comp_Scopes{.Root, .Fmt, .Sample}
+SC_DSV_OUT :: Comp_Scopes{.Root, .Fmt, .Edit, .Inspect, .Infer, .Sample}
 @(private = "file")
 SC_YAML_IN :: Comp_Scopes{.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer, .Sample, .Odin}
 @(private = "file")
-SC_LAYOUT :: Comp_Scopes{.Root, .Fmt, .Edit, .Inspect, .Infer, .Sample}
-@(private = "file")
-SC_BUDGET :: Comp_Scopes{.Root, .Check, .Fmt, .Edit, .Diff, .Inspect, .Schema_Diff, .Infer, .Sample, .Odin}
+SC_LAYOUT :: Comp_Scopes{.Root, .Fmt, .Edit, .Diff, .Inspect, .Infer, .Sample}
 @(private)
 SC_SCHEMA_OPTS :: Comp_Scopes{.Root, .Check, .Fmt, .Diff, .Schema_Diff, .Sample, .Odin}
 @(private = "file")
@@ -134,8 +131,8 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"from",            "",  "Input format", .Format_In, SC_ALL, .Input, "", false, false},
 	{"to",              "",  "Output format", .Format_Out, {.Root, .Fmt, .Edit, .Inspect, .Infer, .Sample}, .Output, "", false, false},
 	{"output",          "o", "Write output atomically to file (infers format/compression from extension)", .File, SC_COMPRESS_OUT + {.Check, .Config}, .Output, "", false, false},
-	{"seq",             "",  "Use RFC 7464 JSON text sequences", .None, {.Root, .Check, .Fmt, .Edit, .Diff}, .Input, "", false, false},
-	{"dups",            "",  "Duplicate object key policy (default, last, first, all, refuse)", .Dups, SC_BUDGET + {.Serve}, .Input, "", false, false},
+	{"seq",             "",  "Use RFC 7464 JSON text sequences", .None, {.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer}, .Input, "", false, false},
+	{"dups",            "",  "Duplicate object key policy (default, last, first, all, refuse)", .Dups, SC_ALL + {.Serve}, .Input, "", false, false},
 	// Query & input modes
 	{"null-input",      "n", "Use null as single input", .None, {.Root, .Check}, .Input, "", false, false},
 	{"raw-input",       "R", "Read lines as raw strings", .None, {.Root, .Check, .Edit}, .Input, "", false, false},
@@ -175,15 +172,15 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"compact-output",  "c", "Compact output", .None, SC_LAYOUT, .Output, "", false, false},
 	{"indent",          "",  "Spaces per indent level (0..7, or -1 for tabs)", .Any, SC_LAYOUT, .Output, "<N>", false, false},
 	{"tab",             "",  "Use tabs for indentation", .None, SC_LAYOUT, .Output, "", false, false},
-	{"sort-keys",       "S", "Sort object keys on output", .None, {.Root, .Fmt, .Edit, .Inspect, .Infer, .Sample}, .Output, "", false, false},
-	{"ascii-output",    "a", "Escape non-ASCII characters in output", .None, {.Root, .Fmt, .Edit, .Inspect, .Infer, .Sample}, .Output, "", false, false},
+	{"sort-keys",       "S", "Sort object keys on output", .None, SC_LAYOUT, .Output, "", false, false},
+	{"ascii-output",    "a", "Escape non-ASCII characters in output", .None, SC_LAYOUT, .Output, "", false, false},
 	{"color-output",    "C", "Colorize output (JSON, diff, --diff, --to table)", .None, {.Root, .Fmt, .Edit, .Diff, .Inspect}, .Output, "", false, false},
 	{"monochrome-output", "M", "Disable colored output", .None, {.Root, .Fmt, .Edit, .Diff, .Inspect}, .Output, "", false, false},
 	{"max-width",       "",  "Maximum display width for --to table and --to markdown", .Any, {.Root, .Fmt, .Inspect}, .Output, "", false, false},
 	{"raw-output",      "r", "Output raw strings without JSON quotes", .None, {.Root}, .Output, "", false, false},
 	{"join-output",     "j", "Raw output without trailing newline", .None, {.Root}, .Output, "", false, false},
 	{"raw-output0",     "",  "Raw output terminated by NUL byte", .None, {.Root}, .Output, "", false, false},
-	{"unbuffered",      "",  "Flush output after each value", .None, {.Root, .Inspect}, .Output, "", false, false},
+	{"unbuffered",      "",  "Flush output after each value", .None, {.Root, .Check, .Fmt, .Edit, .Diff, .Inspect}, .Output, "", false, false},
 	{"binary",          "b", "No-op compatibility flag", .None, {.Root}, .General, "", false, true},
 	// Compression & character encoding
 	{"compress",        "",  "Compress output stream (none, auto, gz, zst, lz4)", .Compress, SC_COMPRESS_OUT, .Output, "", false, false},
@@ -202,7 +199,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"no-ignore",       "",  "Do not honor .gitignore, .ignore, or .sturyignore when walking", .None, SC_WALK, .Input, "", false, false},
 	// Format-specific options
 	{"non-finite",      "",  "Tolerate NaN and Infinity in JSON/JSONC input", .None, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer}, .Tolerances, "", false, false},
-	{"xml-arrays",      "",  "XML repeated-element array policy (auto, always, schema)", .Xml_Arrays, {.Root, .Check, .Fmt, .Diff, .Infer}, .Input, "", false, false},
+	{"xml-arrays",      "",  "XML repeated-element array policy (auto, always, schema)", .Xml_Arrays, {.Root, .Check, .Fmt, .Diff}, .Input, "", false, false},
 	{"with-attrs",      "",  "Materialize XML/HTML attributes as @attr object keys", .None, {.Root, .Fmt, .Infer}, .Input, "", false, false},
 	{"root",            "",  "Wrap XML output in synthetic <NAME> root element", .Any, {.Root, .Fmt, .Edit, .Inspect, .Sample}, .Output, "<name>", false, false},
 	{"xml-mixed",       "",  "Allow lossy mixed-content projection (reject, allow)", .Xml_Mixed, {.Root, .Fmt}, .Output, "", false, false},
@@ -234,7 +231,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"out-comment",     "",  "Output DSV comment character", .Any, SC_DSV_OUT, .Output, "<c>", false, false},
 	{"out-no-header",   "",  "Omit header row on CSV/TSV/table output", .None, SC_DSV_OUT, .Output, "", false, false},
 	{"crlf",            "",  "Use CRLF line endings on CSV/TSV output", .None, SC_DSV_OUT, .Output, "", false, false},
-	{"grow-header",     "",  "Allow new CSV/TSV columns while streaming", .None, {.Root, .Fmt}, .Output, "", false, false},
+	{"grow-header",     "",  "Allow new CSV/TSV columns while streaming", .None, {.Root, .Fmt, .Edit}, .Output, "", false, false},
 	// Schema, check, baselines & CI reporting
 	{"filter",          "",  "Statically check filter against --schema", .Any, {.Check}, .Modes, "<expr>", false, false},
 	{"canonical-jcs",   "",  "Validate strict RFC 8785 canonical JSON (JCS)", .None, {.Check}, .Checks_CI, "", false, false},
@@ -299,11 +296,11 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"skip-bad",        "",  "Skip malformed records", .None, {.Root, .Check, .Fmt, .Infer}, .Budgets, "", false, false},
 	{"quarantine",      "",  "Write bad or invalid records to JSONL file", .File, {.Root, .Check, .Fmt, .Infer}, .Budgets, "", false, false},
 	{"threads",         "",  "Number of worker threads", .Any, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer}, .Budgets, "<N>", false, false},
-	{"max-depth",       "",  "Maximum container nesting depth", .Any, SC_BUDGET + {.Serve}, .Budgets, "<N>", false, false},
-	{"max-memory",      "",  "Maximum memory budget in bytes", .Any, SC_BUDGET + {.Serve}, .Budgets, "<N>", false, false},
+	{"max-depth",       "",  "Maximum container nesting depth", .Any, SC_ALL + {.Serve}, .Budgets, "<N>", false, false},
+	{"max-memory",      "",  "Maximum memory budget in bytes", .Any, SC_ALL + {.Serve}, .Budgets, "<N>", false, false},
 	{"max-steps",       "",  "Maximum jq execution steps", .Any, {.Root, .Check, .Edit, .Serve}, .Budgets, "<N>", false, false},
-	{"max-nodes",       "",  "Maximum tape node budget", .Any, SC_BUDGET + {.Serve}, .Budgets, "<N>", false, false},
-	{"expansion-limit", "",  "Maximum YAML alias or XML entity expansion budget", .Any, SC_BUDGET + {.Serve}, .Budgets, "<N>", false, false},
+	{"max-nodes",       "",  "Maximum tape node budget", .Any, SC_ALL + {.Serve}, .Budgets, "<N>", false, false},
+	{"expansion-limit", "",  "Maximum YAML alias or XML entity expansion budget", .Any, SC_ALL + {.Serve}, .Budgets, "<N>", false, false},
 	// Meta
 	{"build-configuration", "", "Print build configuration", .None, {.Root}, .General, "", false, false},
 	{"version",         "V", "Print version", .None, {.Root}, .General, "", false, false},
@@ -315,29 +312,16 @@ COMP_FLAGS := [?]Comp_Flag{
 collect_format_names :: proc "contextless" (out: []string, include_renderers: bool) -> int {
 	n := 0
 	add :: proc "contextless" (buf: []string, n: ^int, w: string) {
-		for k in 0 ..< n^ {
-			if buf[k] == w { return }
-		}
-		if n^ < len(buf) {
-			buf[n^] = w
-			n^ += 1
-		}
+		for v in buf[:n^] { if v == w { return } }
+		if n^ < len(buf) { buf[n^] = w; n^ += 1 }
 	}
 	for id in engine.Format_Id {
 		e, ok := engine.entry_of_id(id)
 		if !ok || e.name == "" { continue }
 		add(out, &n, e.name)
 		for a in e.aliases { add(out, &n, a) }
-		if id == .Json {
-			add(out, &n, "ndjson")
-			add(out, &n, "jsonl")
-			add(out, &n, "json-seq")
-			add(out, &n, "jsonseq")
-			if include_renderers {
-				add(out, &n, "json:jcs")
-			}
-		} else if id == .Plain {
-			add(out, &n, "dsv")
+		if id == .Json && include_renderers {
+			add(out, &n, "json:jcs")
 		}
 	}
 	if include_renderers {
@@ -352,12 +336,7 @@ collect_format_names :: proc "contextless" (out: []string, include_renderers: bo
 build_format_words :: proc(include_renderers: bool, alloc: runtime.Allocator) -> string {
 	names: [128]string = ---
 	n := collect_format_names(names[:], include_renderers)
-	sb := strings.builder_make(0, 256, alloc)
-	for w, i in names[:n] {
-		if i > 0 { strings.write_byte(&sb, ' ') }
-		strings.write_string(&sb, w)
-	}
-	return strings.to_string(sb)
+	return strings.join(names[:n], " ", alloc)
 }
 
 @(private, optimization_mode = "favor_size")
@@ -407,7 +386,6 @@ flags_pattern_for_val :: proc(vals: bit_set[Comp_Val], include_short: bool, allo
 Comp_Domains :: struct {
 	from_fmts:         string,
 	to_fmts:           string,
-	reports:           string,
 	reports_no_ndjson: string,
 	reports_ci_only:   string,
 	reports_diff:      string,
@@ -423,20 +401,42 @@ Comp_Domains :: struct {
 	encodings:         string,
 	path_outs:         string,
 	shells:            string,
+	subcmds:           string,
+	subcmds_pat:       string,
+	sverbs:            string,
+	sverbs_pat:        string,
+	help_topics:       string,
+}
+
+@(private = "file", optimization_mode = "favor_size")
+join_cmd_names :: proc(cmds: []Comp_Cmd, sep: u8, alloc: runtime.Allocator) -> string {
+	sb := strings.builder_make(0, 128, alloc)
+	for c in cmds {
+		if strings.builder_len(sb) > 0 { strings.write_byte(&sb, sep) }
+		strings.write_string(&sb, c.name)
+	}
+	return strings.to_string(sb)
+}
+
+@(private = "file", optimization_mode = "favor_size")
+build_help_topics_words :: proc(alloc: runtime.Allocator) -> string {
+	sb := strings.builder_make(0, 256, alloc)
+	for c in COMP_SUBCOMMANDS {
+		if c.name == "help" { continue }
+		if strings.builder_len(sb) > 0 { strings.write_byte(&sb, ' ') }
+		strings.write_string(&sb, c.name)
+	}
+	for e in HELP_TOPICS { if e.complete { strings.write_byte(&sb, ' '); strings.write_string(&sb, e.name) } }
+	return strings.to_string(sb)
 }
 
 @(private, optimization_mode = "favor_size")
 run_completions :: proc(o: ^Options, stdout_w, stderr_w: io.Writer, alloc: runtime.Allocator, rctx: ^Run_Ctx = nil) -> int {
-	if len(o.files) != 1 {
-		fmt.wprintln(stderr_w, "stury: usage: stury completions <bash|zsh|fish>")
-		return EXIT_USAGE
-	}
 	shell := o.files[0]
 	reports_ci_only := strings.join(FMT_REPORT_CHOICES[:], " ", alloc)
 	dom := Comp_Domains{
 		from_fmts         = build_format_words(false, alloc),
 		to_fmts           = build_format_words(true, alloc),
-		reports           = strings.join(REPORT_CHOICES[:], " ", alloc),
 		reports_no_ndjson = strings.join(REPORT_CHOICES[:len(Config_Check_Report)], " ", alloc),
 		reports_ci_only   = reports_ci_only,
 		reports_diff      = strings.concatenate({reports_ci_only, " ndjson"}, alloc),
@@ -452,26 +452,19 @@ run_completions :: proc(o: ^Options, stdout_w, stderr_w: io.Writer, alloc: runti
 		encodings         = strings.join(ENCODING_CHOICES[:], " ", alloc),
 		path_outs         = strings.join(PATH_OUT_CHOICES[:], " ", alloc),
 		shells            = strings.join(SHELL_CHOICES[:], " ", alloc),
+		subcmds           = join_cmd_names(COMP_SUBCOMMANDS[:], ' ', alloc),
+		subcmds_pat       = join_cmd_names(COMP_SUBCOMMANDS[:], '|', alloc),
+		sverbs            = join_cmd_names(COMP_SCHEMA_VERBS[:], ' ', alloc),
+		sverbs_pat        = join_cmd_names(COMP_SCHEMA_VERBS[:], '|', alloc),
+		help_topics       = build_help_topics_words(alloc),
 	}
 	defer {
-		delete(dom.from_fmts, alloc)
-		delete(dom.to_fmts, alloc)
-		delete(dom.reports, alloc)
-		delete(dom.reports_no_ndjson, alloc)
-		delete(dom.reports_ci_only, alloc)
-		delete(dom.reports_diff, alloc)
-		delete(dom.compats, alloc)
-		delete(dom.xml_arrays, alloc)
-		delete(dom.xml_mixed, alloc)
-		delete(dom.yaml_schemas, alloc)
-		delete(dom.out_yaml_schemas, alloc)
-		delete(dom.dups, alloc)
-		delete(dom.drafts, alloc)
-		delete(dom.compress, alloc)
-		delete(dom.decompress, alloc)
-		delete(dom.encodings, alloc)
-		delete(dom.path_outs, alloc)
-		delete(dom.shells, alloc)
+		for s in ([?]string{
+			dom.from_fmts, dom.to_fmts, dom.reports_no_ndjson, dom.reports_ci_only, dom.reports_diff,
+			dom.compats, dom.xml_arrays, dom.xml_mixed, dom.yaml_schemas, dom.out_yaml_schemas,
+			dom.dups, dom.drafts, dom.compress, dom.decompress, dom.encodings, dom.path_outs, dom.shells,
+			dom.subcmds, dom.subcmds_pat, dom.sverbs, dom.sverbs_pat, dom.help_topics,
+		}) { delete(s, alloc) }
 	}
 
 	osink: Out_Stream
@@ -481,13 +474,6 @@ run_completions :: proc(o: ^Options, stdout_w, stderr_w: io.Writer, alloc: runti
 	case "bash": ok = write_completions_bash(&osink, dom, alloc)
 	case "zsh":  ok = write_completions_zsh(&osink, dom, alloc)
 	case "fish": ok = write_completions_fish(&osink, dom, alloc)
-	case:
-		if cand := engine.did_you_mean(shell, SHELL_CHOICES[:]); cand != "" {
-			fmt.wprintf(stderr_w, "stury: unknown shell %q (one of bash, zsh, fish); did you mean %q?\n", shell, cand)
-		} else {
-			fmt.wprintf(stderr_w, "stury: unknown shell %q (one of bash, zsh, fish)\n", shell)
-		}
-		return EXIT_USAGE
 	}
 	if !ok || !out_stream_flush(&osink) {
 		return report_stdout_error(stderr_w, osink.io_err)

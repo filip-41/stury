@@ -81,7 +81,6 @@ when ODIN_OS == .Windows {
 @(private)
 local_zone_at :: proc(data: rawptr, secs: i64) -> (jq.Zone, bool) {
 	zc := (^Zone_Cache)(data)
-	if zc == nil { return {offset = 0, name = "UTC"}, true }
 	sync.mutex_guard(&zc.lock)
 	when ODIN_OS == .Windows {
 		WIN_MAX_TIME :: i64(32535215999)
@@ -111,12 +110,8 @@ local_zone_at :: proc(data: rawptr, secs: i64) -> (jq.Zone, bool) {
 		t := libc.time_t(secs)
 		tm_buf: libc.tm
 		if posix_localtime_r(&t, &tm_buf) == nil { return {}, false }
-		zstr := "UTC"
-		if tm_buf.tm_zone != nil {
-			if zs := string(cstring(tm_buf.tm_zone)); zs != "" {
-				zstr = intern_zone_name_locked(zc, zs)
-			}
-		}
+		zs := string(cstring(tm_buf.tm_zone)) if tm_buf.tm_zone != nil else ""
+		zstr := intern_zone_name_locked(zc, zs) if zs != "" else "UTC"
 		return {offset = i64(tm_buf.tm_gmtoff), name = zstr}, true
 	}
 }

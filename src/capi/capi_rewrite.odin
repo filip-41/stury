@@ -13,49 +13,28 @@ C_Html_Rewriter_Opts :: struct {
 	max_buffer_bytes: c.size_t,
 	max_memory:       c.size_t,
 }
-#assert(size_of(C_Html_Rewriter_Opts) == 3 * size_of(c.size_t))
 
-C_Html_El_Fn :: #type proc "c" (ctx: rawptr, el: ^C_Html_El) -> bool
+STURY_HTML_POS_BEFORE    :: u32(0)
+STURY_HTML_POS_AFTER     :: u32(1)
+STURY_HTML_POS_PREPEND   :: u32(2)
+STURY_HTML_POS_APPEND    :: u32(3)
+STURY_HTML_POS_SET_INNER :: u32(4)
+STURY_HTML_POS_REPLACE   :: u32(5)
+
+C_Html_El_Fn :: #type proc "c" (ctx: rawptr, el: ^engine.Html_Rewriter_Element) -> bool
 C_Html_Text_Fn :: #type proc "c" (ctx: rawptr, tc: ^engine.Html_Rewriter_Text) -> bool
 C_Html_End_Tag_Fn :: #type proc "c" (ctx: rawptr, et: ^engine.Html_Rewriter_End_Tag) -> bool
 
 @(private = "file")
-C_El_Bridge :: struct {
-	rw:  ^C_Html_Rewriter,
-	fn:  C_Html_El_Fn,
+C_Bridge :: struct($F: typeid) {
+	fn:  F,
 	ctx: rawptr,
-}
-
-@(private = "file")
-C_Text_Bridge :: struct {
-	fn:  C_Html_Text_Fn,
-	ctx: rawptr,
-}
-
-@(private = "file")
-C_End_Bridge :: struct {
-	rw:   ^C_Html_Rewriter,
-	prev: ^C_End_Bridge,
-	next: ^C_End_Bridge,
-	fn:   C_Html_End_Tag_Fn,
-	ctx:  rawptr,
-}
-
-// Element wrapper passed to C callbacks so `stury_html_el_on_end_tag` can attach bridged C end-tag handlers
-// whose memory is tracked and freed by `C_Html_Rewriter`.
-C_Html_El :: struct {
-	rw: ^C_Html_Rewriter,
-	el: ^engine.Html_Rewriter_Element,
 }
 
 C_Html_Rewriter :: struct {
-	inner:        ^engine.Html_Rewriter,
-	sink:         Emit_Fn,
-	sink_ctx:     rawptr,
-	el_bridges:   [dynamic]^C_El_Bridge,
-	text_bridges: [dynamic]^C_Text_Bridge,
-	end_head:     ^C_End_Bridge, // intrusive list of active end-tag bridges (unlinked on fire or free)
-	alloc:        runtime.Allocator,
+	inner:   ^engine.Html_Rewriter,
+	sink:    Emit_Bridge,
+	bridges: [dynamic]rawptr,
 }
 
 @(private = "file")
@@ -82,59 +61,82 @@ err_from_rewriter :: proc(a: ^Arena, e: engine.Html_Rewriter_Error) -> Err {
 }
 
 @(private = "file")
-c_rw_sink :: proc(ctx: rawptr, bytes: []u8) -> bool {
-	rw := (^C_Html_Rewriter)(ctx)
-	if rw == nil || rw.sink == nil {
-		return true
-	}
-	return rw.sink(rw.sink_ctx, raw_data(bytes), c.size_t(len(bytes)))
-}
-
-@(private = "file")
 c_rw_el_trampoline :: proc(ctx: rawptr, el: ^engine.Html_Rewriter_Element) -> bool {
-	b := (^C_El_Bridge)(ctx)
-	wrap := C_Html_El{rw = b.rw, el = el}
-	return b.fn(b.ctx, &wrap)
+	b := (^C_Bridge(C_Html_El_Fn))(ctx)
+	return b.fn(b.ctx, el)
 }
 
 @(private = "file")
 c_rw_text_trampoline :: proc(ctx: rawptr, tc: ^engine.Html_Rewriter_Text) -> bool {
-	b := (^C_Text_Bridge)(ctx)
+	b := (^C_Bridge(C_Html_Text_Fn))(ctx)
 	return b.fn(b.ctx, tc)
 }
 
-@(private = "file")
-c_rw_end_unlink :: proc "contextless" (b: ^C_End_Bridge) {
-	rw := b.rw
-	if b.prev != nil {
-		b.prev.next = b.next
-	} else if rw != nil && rw.end_head == b {
-		rw.end_head = b.next
-	}
-	if b.next != nil {
-		b.next.prev = b.prev
-	}
-	b.prev = nil
-	b.next = nil
-}
-
+// Pass `runtime.default_allocator()` explicitly because the HTML rewriter invokes
+// callbacks with its memory-tracked allocator in `context.allocator`.
 @(private = "file")
 c_rw_end_drop :: proc(ctx: rawptr) {
-	b := (^C_End_Bridge)(ctx)
-	rw := b.rw
-	c_rw_end_unlink(b)
-	free(b, rw.alloc)
+	free((^C_Bridge(C_Html_End_Tag_Fn))(ctx), runtime.default_allocator())
 }
 
 @(private = "file")
 c_rw_end_trampoline :: proc(ctx: rawptr, et: ^engine.Html_Rewriter_End_Tag) -> bool {
-	b := (^C_End_Bridge)(ctx)
-	rw := b.rw
-	fn := b.fn
-	user_ctx := b.ctx
-	c_rw_end_unlink(b)
-	free(b, rw.alloc)
+	b := (^C_Bridge(C_Html_End_Tag_Fn))(ctx)
+	fn, user_ctx := b.fn, b.ctx
+	free(b, runtime.default_allocator())
 	return fn(user_ctx, et)
+}
+
+@(private = "file")
+set_bytes_out :: proc "contextless" (out: ^[^]u8, out_len: ^c.size_t, data: [^]u8, n: int) {
+	if out != nil { out^ = data }
+	if out_len != nil { out_len^ = c.size_t(n) }
+}
+
+@(private = "file")
+rw_register_bridge :: proc(
+	a: ^Arena,
+	rw: ^C_Html_Rewriter,
+	selector: [^]u8,
+	selector_len: c.size_t,
+	fn: $F,
+	ctx: rawptr,
+	reg: proc(^engine.Html_Rewriter, string, $T, rawptr) -> engine.Html_Rewriter_Error,
+	tramp: T,
+) -> Err {
+	sel, ok := c_string(selector, selector_len)
+	if !ok { return err_static(.Invalid_Arg, "invalid selector buffer or length") }
+	if rerr := reserve(&rw.bridges, len(rw.bridges) + 1); rerr != nil {
+		return err_static(.No_Memory, "out of memory")
+	}
+	alloc := runtime.default_allocator()
+	b, aerr := new(C_Bridge(F), alloc)
+	if aerr != nil || b == nil {
+		return err_static(.No_Memory, "out of memory")
+	}
+	b^ = {fn = fn, ctx = ctx}
+	if rerr := reg(rw.inner, sel, tramp, b); rerr.kind != .None {
+		free(b, alloc)
+		return err_from_rewriter(a, rerr)
+	}
+	_, _ = append(&rw.bridges, b)
+	return err_ok()
+}
+
+@(private = "file")
+rw_content_op :: proc "c" (
+	handle: ^$H,
+	null_msg: cstring,
+	content: [^]u8,
+	n: c.size_t,
+	is_html: bool,
+	op: proc(^H, string, bool) -> engine.Html_Rewriter_Error,
+) -> Err {
+	context = runtime.default_context()
+	if handle == nil { return err_static(.Invalid_Arg, null_msg) }
+	s, ok := c_string(content, n)
+	if !ok { return err_static(.Invalid_Arg, "invalid content") }
+	return err_from_rewriter(nil, op(handle, s, is_html))
 }
 
 @(export)
@@ -168,13 +170,10 @@ stury_html_rewriter_new :: proc "c" (
 	if aerr != nil || rw == nil {
 		return err_static(.No_Memory, "out of memory")
 	}
-	rw.sink = sink
-	rw.sink_ctx = sink_ctx
-	rw.alloc = alloc
-	rw.el_bridges.allocator = alloc
-	rw.text_bridges.allocator = alloc
+	rw.sink = {fn = sink, ctx = sink_ctx}
+	rw.bridges.allocator = alloc
 
-	inner, rerr := engine.html_rewriter_new(c_rw_sink, rw, ropts, alloc)
+	inner, rerr := engine.html_rewriter_new(c_emit_bridge, &rw.sink, ropts, alloc)
 	if rerr.kind != .None {
 		free(rw, alloc)
 		return err_from_rewriter(a, rerr)
@@ -190,17 +189,10 @@ stury_html_rewriter_free :: proc "c" (rw: ^C_Html_Rewriter) {
 		return
 	}
 	context = runtime.default_context()
-	alloc := rw.alloc
+	alloc := runtime.default_allocator()
 	engine.html_rewriter_free(rw.inner)
-	for b in rw.el_bridges { free(b, alloc) }
-	delete(rw.el_bridges)
-	for b in rw.text_bridges { free(b, alloc) }
-	delete(rw.text_bridges)
-	for b := rw.end_head; b != nil; {
-		next := b.next
-		free(b, alloc)
-		b = next
-	}
+	for b in rw.bridges { free(b, alloc) }
+	delete(rw.bridges)
 	free(rw, alloc)
 }
 
@@ -217,25 +209,7 @@ stury_html_rewriter_on_element :: proc "c" (
 	if rw == nil || fn == nil {
 		return err_static(.Invalid_Arg, "null rewriter or element handler")
 	}
-	sel, ok := c_string(selector, selector_len)
-	if !ok {
-		return err_static(.Invalid_Arg, "invalid selector buffer or length")
-	}
-	if rerr := reserve(&rw.el_bridges, len(rw.el_bridges) + 1); rerr != nil {
-		return err_static(.No_Memory, "out of memory")
-	}
-	b, aerr := new(C_El_Bridge, rw.alloc)
-	if aerr != nil || b == nil {
-		return err_static(.No_Memory, "out of memory")
-	}
-	b^ = {rw = rw, fn = fn, ctx = ctx}
-	rerr := engine.html_rewriter_on_element(rw.inner, sel, c_rw_el_trampoline, b)
-	if rerr.kind != .None {
-		free(b, rw.alloc)
-		return err_from_rewriter(a, rerr)
-	}
-	_, _ = append(&rw.el_bridges, b)
-	return err_ok()
+	return rw_register_bridge(a, rw, selector, selector_len, fn, ctx, engine.html_rewriter_on_element, c_rw_el_trampoline)
 }
 
 @(export)
@@ -251,25 +225,7 @@ stury_html_rewriter_on_text :: proc "c" (
 	if rw == nil || fn == nil {
 		return err_static(.Invalid_Arg, "null rewriter or text handler")
 	}
-	sel, ok := c_string(selector, selector_len)
-	if !ok {
-		return err_static(.Invalid_Arg, "invalid selector buffer or length")
-	}
-	if rerr := reserve(&rw.text_bridges, len(rw.text_bridges) + 1); rerr != nil {
-		return err_static(.No_Memory, "out of memory")
-	}
-	b, aerr := new(C_Text_Bridge, rw.alloc)
-	if aerr != nil || b == nil {
-		return err_static(.No_Memory, "out of memory")
-	}
-	b^ = {fn = fn, ctx = ctx}
-	rerr := engine.html_rewriter_on_text(rw.inner, sel, c_rw_text_trampoline, b)
-	if rerr.kind != .None {
-		free(b, rw.alloc)
-		return err_from_rewriter(a, rerr)
-	}
-	_, _ = append(&rw.text_bridges, b)
-	return err_ok()
+	return rw_register_bridge(a, rw, selector, selector_len, fn, ctx, engine.html_rewriter_on_text, c_rw_text_trampoline)
 }
 
 @(export)
@@ -305,152 +261,90 @@ stury_html_rewriter_end :: proc "c" (
 // ---- Element handle C ABI
 
 @(export)
-stury_html_el_tag_name :: proc "c" (el: ^C_Html_El, out: ^[^]u8, out_len: ^c.size_t) {
-	if out != nil { out^ = nil }
-	if out_len != nil { out_len^ = 0 }
-	if el == nil || el.el == nil { return }
-	s := engine.html_element_tag_name(el.el)
-	if out != nil { out^ = raw_data(s) }
-	if out_len != nil { out_len^ = c.size_t(len(s)) }
+stury_html_el_tag_name :: proc "c" (el: ^engine.Html_Rewriter_Element, out: ^[^]u8, out_len: ^c.size_t) {
+	set_bytes_out(out, out_len, nil, 0)
+	if el == nil { return }
+	s := engine.html_element_tag_name(el)
+	set_bytes_out(out, out_len, raw_data(s), len(s))
 }
 
 @(export)
-stury_html_el_set_tag_name :: proc "c" (el: ^C_Html_El, name: [^]u8, n: c.size_t) -> Err {
+stury_html_el_set_tag_name :: proc "c" (el: ^engine.Html_Rewriter_Element, name: [^]u8, n: c.size_t) -> Err {
 	context = runtime.default_context()
-	if el == nil || el.el == nil { return err_static(.Invalid_Arg, "null element") }
+	if el == nil { return err_static(.Invalid_Arg, "null element") }
 	s, ok := c_string(name, n)
 	if !ok { return err_static(.Invalid_Arg, "invalid tag name") }
-	return err_from_rewriter(nil, engine.html_element_set_tag_name(el.el, s))
+	return err_from_rewriter(nil, engine.html_element_set_tag_name(el, s))
 }
 
 @(export)
-stury_html_el_has_attr :: proc "c" (el: ^C_Html_El, name: [^]u8, n: c.size_t) -> bool {
-	if el == nil || el.el == nil { return false }
-	s, ok := c_string(name, n)
-	if !ok { return false }
-	return engine.html_element_has_attr(el.el, s)
-}
-
-@(export)
-stury_html_el_get_attr :: proc "c" (el: ^C_Html_El, name: [^]u8, name_len: c.size_t, val: ^[^]u8, val_len: ^c.size_t) -> bool {
-	if val != nil { val^ = nil }
-	if val_len != nil { val_len^ = 0 }
-	if el == nil || el.el == nil { return false }
+stury_html_el_get_attr :: proc "c" (el: ^engine.Html_Rewriter_Element, name: [^]u8, name_len: c.size_t, val: ^[^]u8, val_len: ^c.size_t) -> bool {
+	set_bytes_out(val, val_len, nil, 0)
+	if el == nil { return false }
 	ns, ok := c_string(name, name_len)
 	if !ok { return false }
-	v, found := engine.html_element_get_attr(el.el, ns)
+	v, found := engine.html_element_get_attr(el, ns)
 	if !found { return false }
-	if val != nil { val^ = raw_data(v) }
-	if val_len != nil { val_len^ = c.size_t(len(v)) }
+	set_bytes_out(val, val_len, raw_data(v), len(v))
 	return true
 }
 
 @(export)
-stury_html_el_set_attr :: proc "c" (el: ^C_Html_El, name: [^]u8, name_len: c.size_t, val: [^]u8, val_len: c.size_t) -> Err {
+stury_html_el_set_attr :: proc "c" (el: ^engine.Html_Rewriter_Element, name: [^]u8, name_len: c.size_t, val: [^]u8, val_len: c.size_t) -> Err {
 	context = runtime.default_context()
-	if el == nil || el.el == nil { return err_static(.Invalid_Arg, "null element") }
+	if el == nil { return err_static(.Invalid_Arg, "null element") }
 	ns, nok := c_string(name, name_len)
 	vs, vok := c_string(val, val_len)
 	if !nok || !vok { return err_static(.Invalid_Arg, "invalid attribute name or value") }
-	return err_from_rewriter(nil, engine.html_element_set_attr(el.el, ns, vs))
+	return err_from_rewriter(nil, engine.html_element_set_attr(el, ns, vs))
 }
 
 @(export)
-stury_html_el_remove_attr :: proc "c" (el: ^C_Html_El, name: [^]u8, name_len: c.size_t) -> Err {
+stury_html_el_remove_attr :: proc "c" (el: ^engine.Html_Rewriter_Element, name: [^]u8, name_len: c.size_t) -> Err {
 	context = runtime.default_context()
-	if el == nil || el.el == nil { return err_static(.Invalid_Arg, "null element") }
+	if el == nil { return err_static(.Invalid_Arg, "null element") }
 	ns, nok := c_string(name, name_len)
 	if !nok { return err_static(.Invalid_Arg, "invalid attribute name") }
-	return err_from_rewriter(nil, engine.html_element_remove_attr(el.el, ns))
+	return err_from_rewriter(nil, engine.html_element_remove_attr(el, ns))
 }
 
 @(export)
-stury_html_el_before :: proc "c" (el: ^C_Html_El, content: [^]u8, n: c.size_t, is_html: bool) -> Err {
+stury_html_el_insert :: proc "c" (el: ^engine.Html_Rewriter_Element, pos: u32, content: [^]u8, n: c.size_t, is_html: bool) -> Err {
+	switch pos {
+	case STURY_HTML_POS_BEFORE:    return rw_content_op(el, "null element", content, n, is_html, engine.html_element_before)
+	case STURY_HTML_POS_AFTER:     return rw_content_op(el, "null element", content, n, is_html, engine.html_element_after)
+	case STURY_HTML_POS_PREPEND:   return rw_content_op(el, "null element", content, n, is_html, engine.html_element_prepend)
+	case STURY_HTML_POS_APPEND:    return rw_content_op(el, "null element", content, n, is_html, engine.html_element_append)
+	case STURY_HTML_POS_SET_INNER: return rw_content_op(el, "null element", content, n, is_html, engine.html_element_set_inner)
+	case STURY_HTML_POS_REPLACE:   return rw_content_op(el, "null element", content, n, is_html, engine.html_element_replace)
+	}
+	return err_static(.Invalid_Arg, "invalid HTML insert position")
+}
+
+@(export)
+stury_html_el_remove :: proc "c" (el: ^engine.Html_Rewriter_Element) {
+	engine.html_element_remove(el)
+}
+
+@(export)
+stury_html_el_remove_and_keep_content :: proc "c" (el: ^engine.Html_Rewriter_Element) {
+	engine.html_element_remove_and_keep_content(el)
+}
+
+@(export)
+stury_html_el_on_end_tag :: proc "c" (el: ^engine.Html_Rewriter_Element, fn: C_Html_End_Tag_Fn, ctx: rawptr) -> Err {
 	context = runtime.default_context()
-	if el == nil || el.el == nil { return err_static(.Invalid_Arg, "null element") }
-	s, ok := c_string(content, n)
-	if !ok { return err_static(.Invalid_Arg, "invalid content") }
-	return err_from_rewriter(nil, engine.html_element_before(el.el, s, is_html))
-}
-
-@(export)
-stury_html_el_after :: proc "c" (el: ^C_Html_El, content: [^]u8, n: c.size_t, is_html: bool) -> Err {
-	context = runtime.default_context()
-	if el == nil || el.el == nil { return err_static(.Invalid_Arg, "null element") }
-	s, ok := c_string(content, n)
-	if !ok { return err_static(.Invalid_Arg, "invalid content") }
-	return err_from_rewriter(nil, engine.html_element_after(el.el, s, is_html))
-}
-
-@(export)
-stury_html_el_prepend :: proc "c" (el: ^C_Html_El, content: [^]u8, n: c.size_t, is_html: bool) -> Err {
-	context = runtime.default_context()
-	if el == nil || el.el == nil { return err_static(.Invalid_Arg, "null element") }
-	s, ok := c_string(content, n)
-	if !ok { return err_static(.Invalid_Arg, "invalid content") }
-	return err_from_rewriter(nil, engine.html_element_prepend(el.el, s, is_html))
-}
-
-@(export)
-stury_html_el_append :: proc "c" (el: ^C_Html_El, content: [^]u8, n: c.size_t, is_html: bool) -> Err {
-	context = runtime.default_context()
-	if el == nil || el.el == nil { return err_static(.Invalid_Arg, "null element") }
-	s, ok := c_string(content, n)
-	if !ok { return err_static(.Invalid_Arg, "invalid content") }
-	return err_from_rewriter(nil, engine.html_element_append(el.el, s, is_html))
-}
-
-@(export)
-stury_html_el_set_inner :: proc "c" (el: ^C_Html_El, content: [^]u8, n: c.size_t, is_html: bool) -> Err {
-	context = runtime.default_context()
-	if el == nil || el.el == nil { return err_static(.Invalid_Arg, "null element") }
-	s, ok := c_string(content, n)
-	if !ok { return err_static(.Invalid_Arg, "invalid content") }
-	return err_from_rewriter(nil, engine.html_element_set_inner(el.el, s, is_html))
-}
-
-@(export)
-stury_html_el_replace :: proc "c" (el: ^C_Html_El, content: [^]u8, n: c.size_t, is_html: bool) -> Err {
-	context = runtime.default_context()
-	if el == nil || el.el == nil { return err_static(.Invalid_Arg, "null element") }
-	s, ok := c_string(content, n)
-	if !ok { return err_static(.Invalid_Arg, "invalid content") }
-	return err_from_rewriter(nil, engine.html_element_replace(el.el, s, is_html))
-}
-
-@(export)
-stury_html_el_remove :: proc "c" (el: ^C_Html_El) {
-	if el == nil || el.el == nil { return }
-	engine.html_element_remove(el.el)
-}
-
-@(export)
-stury_html_el_remove_and_keep_content :: proc "c" (el: ^C_Html_El) {
-	if el == nil || el.el == nil { return }
-	engine.html_element_remove_and_keep_content(el.el)
-}
-
-@(export)
-stury_html_el_on_end_tag :: proc "c" (el: ^C_Html_El, fn: C_Html_End_Tag_Fn, ctx: rawptr) -> Err {
-	context = runtime.default_context()
-	if el == nil || el.el == nil || el.rw == nil || fn == nil {
+	if el == nil || fn == nil {
 		return err_static(.Invalid_Arg, "null element or end-tag handler")
 	}
-	rw := el.rw
-	b, aerr := new(C_End_Bridge, rw.alloc)
+	alloc := runtime.default_allocator()
+	b, aerr := new(C_Bridge(C_Html_End_Tag_Fn), alloc)
 	if aerr != nil || b == nil {
 		return err_static(.No_Memory, "out of memory")
 	}
-	b^ = {rw = rw, fn = fn, ctx = ctx}
-	b.next = rw.end_head
-	if rw.end_head != nil {
-		rw.end_head.prev = b
-	}
-	rw.end_head = b
-	rerr := engine.html_element_on_end_tag(el.el, c_rw_end_trampoline, b, c_rw_end_drop)
-	if rerr.kind != .None {
-		c_rw_end_unlink(b)
-		free(b, rw.alloc)
+	b^ = {fn = fn, ctx = ctx}
+	if rerr := engine.html_element_on_end_tag(el, c_rw_end_trampoline, b, c_rw_end_drop); rerr.kind != .None {
+		free(b, alloc)
 		return err_from_rewriter(nil, rerr)
 	}
 	return err_ok()
@@ -460,12 +354,10 @@ stury_html_el_on_end_tag :: proc "c" (el: ^C_Html_El, fn: C_Html_End_Tag_Fn, ctx
 
 @(export)
 stury_html_text_bytes :: proc "c" (tc: ^engine.Html_Rewriter_Text, out: ^[^]u8, out_len: ^c.size_t) {
-	if out != nil { out^ = nil }
-	if out_len != nil { out_len^ = 0 }
+	set_bytes_out(out, out_len, nil, 0)
 	if tc == nil { return }
 	b := engine.html_text_bytes(tc)
-	if out != nil { out^ = raw_data(b) }
-	if out_len != nil { out_len^ = c.size_t(len(b)) }
+	set_bytes_out(out, out_len, raw_data(b), len(b))
 }
 
 @(export)
@@ -474,30 +366,13 @@ stury_html_text_is_last :: proc "c" (tc: ^engine.Html_Rewriter_Text) -> bool {
 }
 
 @(export)
-stury_html_text_before :: proc "c" (tc: ^engine.Html_Rewriter_Text, content: [^]u8, n: c.size_t, is_html: bool) -> Err {
-	context = runtime.default_context()
-	if tc == nil { return err_static(.Invalid_Arg, "null text chunk") }
-	s, ok := c_string(content, n)
-	if !ok { return err_static(.Invalid_Arg, "invalid content") }
-	return err_from_rewriter(nil, engine.html_text_before(tc, s, is_html))
-}
-
-@(export)
-stury_html_text_after :: proc "c" (tc: ^engine.Html_Rewriter_Text, content: [^]u8, n: c.size_t, is_html: bool) -> Err {
-	context = runtime.default_context()
-	if tc == nil { return err_static(.Invalid_Arg, "null text chunk") }
-	s, ok := c_string(content, n)
-	if !ok { return err_static(.Invalid_Arg, "invalid content") }
-	return err_from_rewriter(nil, engine.html_text_after(tc, s, is_html))
-}
-
-@(export)
-stury_html_text_replace :: proc "c" (tc: ^engine.Html_Rewriter_Text, content: [^]u8, n: c.size_t, is_html: bool) -> Err {
-	context = runtime.default_context()
-	if tc == nil { return err_static(.Invalid_Arg, "null text chunk") }
-	s, ok := c_string(content, n)
-	if !ok { return err_static(.Invalid_Arg, "invalid content") }
-	return err_from_rewriter(nil, engine.html_text_replace(tc, s, is_html))
+stury_html_text_insert :: proc "c" (tc: ^engine.Html_Rewriter_Text, pos: u32, content: [^]u8, n: c.size_t, is_html: bool) -> Err {
+	switch pos {
+	case STURY_HTML_POS_BEFORE:  return rw_content_op(tc, "null text chunk", content, n, is_html, engine.html_text_before)
+	case STURY_HTML_POS_AFTER:   return rw_content_op(tc, "null text chunk", content, n, is_html, engine.html_text_after)
+	case STURY_HTML_POS_REPLACE: return rw_content_op(tc, "null text chunk", content, n, is_html, engine.html_text_replace)
+	}
+	return err_static(.Invalid_Arg, "invalid HTML insert position")
 }
 
 @(export)
@@ -509,30 +384,19 @@ stury_html_text_remove :: proc "c" (tc: ^engine.Html_Rewriter_Text) {
 
 @(export)
 stury_html_end_tag_name :: proc "c" (et: ^engine.Html_Rewriter_End_Tag, out: ^[^]u8, out_len: ^c.size_t) {
-	if out != nil { out^ = nil }
-	if out_len != nil { out_len^ = 0 }
+	set_bytes_out(out, out_len, nil, 0)
 	if et == nil { return }
 	s := engine.html_end_tag_name(et)
-	if out != nil { out^ = raw_data(s) }
-	if out_len != nil { out_len^ = c.size_t(len(s)) }
+	set_bytes_out(out, out_len, raw_data(s), len(s))
 }
 
 @(export)
-stury_html_end_tag_before :: proc "c" (et: ^engine.Html_Rewriter_End_Tag, content: [^]u8, n: c.size_t, is_html: bool) -> Err {
-	context = runtime.default_context()
-	if et == nil { return err_static(.Invalid_Arg, "null end tag") }
-	s, ok := c_string(content, n)
-	if !ok { return err_static(.Invalid_Arg, "invalid content") }
-	return err_from_rewriter(nil, engine.html_end_tag_before(et, s, is_html))
-}
-
-@(export)
-stury_html_end_tag_after :: proc "c" (et: ^engine.Html_Rewriter_End_Tag, content: [^]u8, n: c.size_t, is_html: bool) -> Err {
-	context = runtime.default_context()
-	if et == nil { return err_static(.Invalid_Arg, "null end tag") }
-	s, ok := c_string(content, n)
-	if !ok { return err_static(.Invalid_Arg, "invalid content") }
-	return err_from_rewriter(nil, engine.html_end_tag_after(et, s, is_html))
+stury_html_end_tag_insert :: proc "c" (et: ^engine.Html_Rewriter_End_Tag, pos: u32, content: [^]u8, n: c.size_t, is_html: bool) -> Err {
+	switch pos {
+	case STURY_HTML_POS_BEFORE: return rw_content_op(et, "null end tag", content, n, is_html, engine.html_end_tag_before)
+	case STURY_HTML_POS_AFTER:  return rw_content_op(et, "null end tag", content, n, is_html, engine.html_end_tag_after)
+	}
+	return err_static(.Invalid_Arg, "invalid HTML insert position")
 }
 
 @(export)

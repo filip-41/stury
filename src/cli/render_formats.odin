@@ -42,13 +42,7 @@ value_date_kind :: proc(h: ^query.Heap, v: query.Value) -> tape.Date_Kind {
 	if !query.is_text(tv) {
 		return .None
 	}
-	tag := query.text_of(tv)
-	for dk in tape.Date_Kind.Datetime ..= tape.Date_Kind.Local_Time {
-		if tag == tape.DATE_NAMES[dk] {
-			return dk
-		}
-	}
-	return .None
+	return tape.date_kind_from_tag(query.text_of(tv))
 }
 
 // Unified iterative walker emitting tokens from `root` to `sink`.
@@ -130,28 +124,20 @@ value_emit_tokens :: proc(
 				if take(sink, .String, query.text_of(b64)) != nil { return false }
 			}
 		case .Number:
+			nonfinite_text :: #force_inline proc "contextless" (f: f64) -> string {
+				if math.is_nan(f) { return "NaN" }
+				if math.is_inf(f, 1) { return "Infinity" }
+				if math.is_inf(f, -1) { return "-Infinity" }
+				return ""
+			}
 			nf_text := ""
 			if allow_nonfinite {
 				if v.kind == .Double {
-					if math.is_nan(v.f) {
-						nf_text = "NaN"
-					} else if math.is_inf(v.f, 1) {
-						nf_text = "Infinity"
-					} else if math.is_inf(v.f, -1) {
-						nf_text = "-Infinity"
-					}
+					nf_text = nonfinite_text(v.f)
 				} else if v.kind == .Node || v.kind == .Overlay {
 					nv, nst := query.number_of(h, v)
 					if nst != .Ok { return false }
-					if nv.kind == .Double {
-						if math.is_nan(nv.f) {
-							nf_text = "NaN"
-						} else if math.is_inf(nv.f, 1) {
-							nf_text = "Infinity"
-						} else if math.is_inf(nv.f, -1) {
-							nf_text = "-Infinity"
-						}
-					}
+					if nv.kind == .Double { nf_text = nonfinite_text(nv.f) }
 					query.release(h, nv)
 				}
 			}
@@ -428,27 +414,25 @@ columnar_writer_end :: proc(cw: ^Columnar_Writer, stderr_w: io.Writer = {}) -> (
 		check_sink: engine.Check_Sink
 		engine.check_sink_init(&check_sink, cw.allocator)
 		defer engine.check_sink_destroy(&check_sink)
-		skip_fmts := cw.out_opts.no_formats if cw.out_opts != nil else {}
-		chk_budget := cw.out_opts.budget if cw.out_opts != nil else {}
-		valid_all := true
 		chk_seed := tape.random_seed()
-		if root_is_arr {
-			res := engine.check_document_node(&doc, table_root, &cw.out_schema.plan, {best_match = true, skip_formats = skip_fmts, budget = chk_budget, seed = chk_seed}, &check_sink, cw.allocator)
-			valid_all = res.valid
+		check_one :: proc(cw: ^Columnar_Writer, doc: ^tape.Document, at: tape.Node_Index, chk_seed: u64, sink: ^engine.Check_Sink) -> bool {
+			skip_fmts := cw.out_opts.no_formats if cw.out_opts != nil else {}
+			chk_budget := cw.out_opts.budget if cw.out_opts != nil else {}
+			res := engine.check_document_node(doc, at, &cw.out_schema.plan, {best_match = true, skip_formats = skip_fmts, budget = chk_budget, seed = chk_seed}, sink, cw.allocator)
+			ok := res.valid
 			engine.check_result_destroy(&res)
+			return ok
+		}
+		valid_all := true
+		if root_is_arr {
+			valid_all = check_one(cw, &doc, table_root, chk_seed, &check_sink)
 		} else if int(table_root) < len(doc.nodes) && doc.nodes[table_root].kind == .Array {
-			cur := table_root + 1
 			end := tape.node_after(&doc, table_root)
-			for cur < end {
-				res := engine.check_document_node(&doc, cur, &cw.out_schema.plan, {best_match = true, skip_formats = skip_fmts, budget = chk_budget, seed = chk_seed}, &check_sink, cw.allocator)
-				if !res.valid { valid_all = false }
-				engine.check_result_destroy(&res)
-				cur = tape.node_after(&doc, cur)
+			for cur := table_root + 1; cur < end; cur = tape.node_after(&doc, cur) {
+				if !check_one(cw, &doc, cur, chk_seed, &check_sink) { valid_all = false }
 			}
 		} else {
-			res := engine.check_document_node(&doc, wopts.node, &cw.out_schema.plan, {best_match = true, skip_formats = skip_fmts, budget = chk_budget, seed = chk_seed}, &check_sink, cw.allocator)
-			valid_all = res.valid
-			engine.check_result_destroy(&res)
+			valid_all = check_one(cw, &doc, wopts.node, chk_seed, &check_sink)
 		}
 		if !valid_all {
 			if stderr_w.procedure != nil {
@@ -613,8 +597,7 @@ doc_subtree_dropped_facts :: proc "contextless" (doc: ^tape.Document, at: tape.N
 }
 
 @(private)
-value_dropped_facts :: proc(h: ^query.Heap, v: query.Value, target_facts: tape.Facts, explicit_facts := false) -> (dropped: tape.Facts) {
-	_ = h
+value_dropped_facts :: proc(v: query.Value, target_facts: tape.Facts, explicit_facts := false) -> (dropped: tape.Facts) {
 	if v.kind != .Node && v.kind != .Overlay && v.kind != .Array && v.kind != .Object {
 		return {}
 	}
@@ -768,31 +751,7 @@ write_all_to :: proc(w: io.Writer, b: []u8) -> bool {
 
 @(private, optimization_mode = "favor_size")
 append_pointer_seg :: proc(sb: ^strings.Builder, seg: string) -> bool {
-	if _, err := strings.write_byte(sb, '/'); err != nil { return false }
-	for i := 0; i < len(seg); i += 1 {
-		switch seg[i] {
-		case '~': if _, err := strings.write_string(sb, "~0"); err != nil { return false }
-		case '/': if _, err := strings.write_string(sb, "~1"); err != nil { return false }
-		case:     if _, err := strings.write_byte(sb, seg[i]); err != nil { return false }
-		}
-	}
-	return true
-}
-
-@(private = "file", optimization_mode = "favor_size")
-append_doc_key_seg :: proc(sb: ^strings.Builder, doc: ^tape.Document, r: tape.Reader, it: ^tape.Children, ck: tape.Node_Index, alloc: runtime.Allocator) -> bool {
-	tok: tape.Token
-	if ck != tape.NO_NODE {
-		tok = doc.nodes[ck]
-	} else if it.keys_n != 0 {
-		tok = tape.cell_key(r, it^)
-	} else {
-		return false
-	}
-	stack: [128]u8
-	txt, owned, st := tape.decode_text(doc, tok, stack[:], alloc)
-	defer if owned != nil { delete(owned, alloc) }
-	return st == .Ok && append_pointer_seg(sb, txt)
+	return tape.append_pointer_seg(&sb.buf, seg) == nil
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -800,63 +759,24 @@ node_pointer_path :: proc(doc: ^tape.Document, target: tape.Node_Index, alloc: r
 	if doc == nil || target == tape.NO_NODE || int(target) >= len(doc.nodes) || int(root) >= len(doc.nodes) {
 		return "", false, 0
 	}
-	if target == root {
-		return "/", false, 0
-	}
+	if target == root { return "/", false, 0 }
+	np: tape.Node_Path
+	defer tape.destroy_node_path(&np)
+	ok, err := tape.node_path(doc, target, &np, alloc, root = root)
+	if err != nil || !ok || len(np.segs) == 0 { return "/", false, 0 }
 	sb := strings.builder_make(alloc)
-	r := tape.Reader{doc = doc}
-	cur := root
-	for cur != target && int(cur) < len(doc.nodes) {
-		n := doc.nodes[cur]
-		if n.kind != .Array && n.kind != .Object { break }
-		it, _, cerr := tape.children(r, cur, alloc)
-		if cerr != nil { break }
-		found := false
-		idx := 0
-		for {
-			ck, cv, p := tape.next_child(r, &it, .All)
-			if p != .Found { break }
-			if ck == target {
-				if n.kind == .Object {
-					_ = append_doc_key_seg(&sb, doc, r, &it, ck, alloc)
-				}
-				found = true
-				cur = target
-				depth += 1
-				break
-			}
-			after := tape.node_after(doc, cv)
-			if cv <= target && target < after {
-				if n.kind == .Object {
-					if !append_doc_key_seg(&sb, doc, r, &it, ck, alloc) {
-						fmt.sbprintf(&sb, "/%d", idx)
-					}
-				} else {
-					fmt.sbprintf(&sb, "/%d", idx)
-				}
-				cur = cv
-				found = true
-				depth += 1
-				break
-			}
-			idx += 1
+	for seg in np.segs {
+		#partial switch seg.kind {
+		case .Index: fmt.sbprintf(&sb, "/%d", seg.index)
+		case .Key, .Text: _ = append_pointer_seg(&sb, tape.node_path_seg_key(&np, seg))
 		}
-		tape.destroy_children(&it)
-		if !found { break }
 	}
-	if strings.builder_len(sb) == 0 {
-		strings.builder_destroy(&sb)
-		return "/", false, 0
-	}
-	return strings.to_string(sb), true, depth
+	return strings.to_string(sb), true, len(np.segs)
 }
-
-@(private)
-NON_FINITE_JSON_MSG :: engine.NON_FINITE_JSON_MSG
 
 @(private, optimization_mode = "favor_size")
 format_non_finite_json_error :: proc(ptr: string, alloc: runtime.Allocator) -> string {
-	return fmt.aprintf("%s at %s", NON_FINITE_JSON_MSG, ptr if ptr != "" else "/", allocator = alloc)
+	return fmt.aprintf("%s at %s", engine.NON_FINITE_JSON_MSG, ptr if ptr != "" else "/", allocator = alloc)
 }
 
 @(private, optimization_mode = "favor_size")

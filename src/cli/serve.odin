@@ -16,6 +16,27 @@ import "stury:lib/schema/schema"
 
 // Persistent NDJSON protocol helpers, stop hooks, and request dispatcher for `stury serve`.
 
+@(private)
+SERVE_PLATFORM_SUPPORTED :: ODIN_OS == .Darwin || ODIN_OS == .Linux || ODIN_OS == .FreeBSD || ODIN_OS == .OpenBSD || ODIN_OS == .NetBSD || ODIN_OS == .Windows
+
+@(private, optimization_mode = "favor_size")
+serve_platform_supported :: proc "contextless" () -> bool {
+	return SERVE_PLATFORM_SUPPORTED
+}
+
+when !SERVE_PLATFORM_SUPPORTED {
+	@(private)
+	serve_max_socket_path_len :: proc "contextless" () -> int {
+		return 103
+	}
+
+	@(private)
+	run_serve :: proc(_: ^Options, _: io.Writer, stderr_w: io.Writer, _: runtime.Allocator) -> int {
+		fmt.wprintln(stderr_w, "stury: error: serve is only supported on Unix (domain sockets) and Windows (named pipes)")
+		return EXIT_USAGE
+	}
+}
+
 // Process-wide atomic stop flag set by OS signal handlers (or tests via `serve_request_stop`).
 @(private)
 serve_stop_flag: i32
@@ -55,6 +76,17 @@ is_valid_pipe_suffix_char :: proc "contextless" (b: u8) -> bool {
 	return true
 }
 
+@(private = "file", optimization_mode = "favor_size")
+is_valid_pipe_suffix :: proc "contextless" (suffix: string) -> bool {
+	if len(suffix) == 0 || suffix == "." || suffix == ".." || len(SERVE_WINDOWS_PIPE_PREFIX) + len(suffix) > SERVE_WINDOWS_MAX_PIPE_NAME {
+		return false
+	}
+	for b in transmute([]u8)suffix {
+		if !is_valid_pipe_suffix_char(b) { return false }
+	}
+	return true
+}
+
 // Hermetic in-memory `stury serve --stdio` runner with bounded defaults and `serve_allow_files = false`.
 @(optimization_mode = "favor_size")
 serve_stdio_bytes :: proc(
@@ -62,6 +94,7 @@ serve_stdio_bytes :: proc(
 	stdout_w, stderr_w: io.Writer,
 	alloc := context.allocator,
 ) -> int {
+	_ = stderr_w
 	o := Options{
 		command                 = .Serve,
 		serve_stdio             = true,
@@ -73,7 +106,7 @@ serve_stdio_bytes :: proc(
 		budget                  = {depth = 64, memory = 4 * 1024 * 1024, steps = 25000},
 		allocator               = alloc,
 	}
-	return run_serve_stdio(&o, src, stdout_w, stderr_w, alloc)
+	return run_serve_stdio(&o, src, stdout_w, alloc)
 }
 
 // Persistent NDJSON server over stdin/stdout (`stury serve --stdio`).
@@ -82,10 +115,9 @@ serve_stdio_bytes :: proc(
 run_serve_stdio :: proc(
 	o: ^Options,
 	stdin_override: Maybe([]u8),
-	stdout_w, stderr_w: io.Writer,
+	stdout_w: io.Writer,
 	alloc: runtime.Allocator,
 ) -> int {
-	_ = stderr_w
 	_, has_override := stdin_override.?
 	if !has_override {
 		serve_reset_stop()
@@ -137,7 +169,7 @@ run_serve_stdio :: proc(
 			continue
 		}
 		if rerr != nil {
-			if follow_is_eintr(rerr) { continue }
+			if os_is_eintr(rerr) { continue }
 			break
 		}
 		break
@@ -168,16 +200,8 @@ serve_normalize_pipe_name :: proc(raw: string, alloc := context.allocator) -> (p
 	   (strings.equal_fold(raw[:len(SERVE_WINDOWS_PIPE_PREFIX)], SERVE_WINDOWS_PIPE_PREFIX) ||
 	    strings.equal_fold(raw[:len(SERVE_WINDOWS_PIPE_PREFIX)], "//./pipe/")) {
 		suffix := raw[len(SERVE_WINDOWS_PIPE_PREFIX):]
-		if len(suffix) == 0 || suffix == "." || suffix == ".." {
+		if !is_valid_pipe_suffix(suffix) {
 			return "", false
-		}
-		if len(SERVE_WINDOWS_PIPE_PREFIX) + len(suffix) > SERVE_WINDOWS_MAX_PIPE_NAME {
-			return "", false
-		}
-		for b in transmute([]u8)suffix {
-			if !is_valid_pipe_suffix_char(b) {
-				return "", false
-			}
 		}
 		return strings.concatenate({SERVE_WINDOWS_PIPE_PREFIX, suffix}, alloc), true
 	}
@@ -211,8 +235,7 @@ serve_normalize_pipe_name :: proc(raw: string, alloc := context.allocator) -> (p
 		pop(&sb.buf)
 		res = strings.to_string(sb)
 	}
-	suffix := res[len(SERVE_WINDOWS_PIPE_PREFIX):]
-	if !wrote_non_sep || len(suffix) == 0 || suffix == "." || suffix == ".." || len(res) > SERVE_WINDOWS_MAX_PIPE_NAME {
+	if !wrote_non_sep || !is_valid_pipe_suffix(res[len(SERVE_WINDOWS_PIPE_PREFIX):]) {
 		strings.builder_destroy(&sb)
 		return "", false
 	}
@@ -273,6 +296,13 @@ serve_write_error :: proc(w: ^Serve_Writer, id_raw, code, msg: string, line := u
 }
 
 @(private, optimization_mode = "favor_size")
+serve_write_errorf :: proc(w: ^Serve_Writer, id_raw, code: string, alloc: runtime.Allocator, format: string, args: ..any) {
+	msg := fmt.aprintf(format, ..args, allocator = alloc)
+	defer delete(msg, alloc)
+	serve_write_error(w, id_raw, code, msg, alloc = alloc)
+}
+
+@(private, optimization_mode = "favor_size")
 serve_ok_begin :: proc(id_raw: string, cap_hint: int, alloc: runtime.Allocator) -> strings.Builder {
 	sb := strings.builder_make(0, cap_hint + len(id_raw) + 32, alloc)
 	strings.write_byte(&sb, '{')
@@ -289,11 +319,15 @@ serve_ok_finish :: proc(w: ^Serve_Writer, sb: ^strings.Builder) {
 }
 
 @(private, optimization_mode = "favor_size")
+serve_ok_finish_cached :: proc(w: ^Serve_Writer, sb: ^strings.Builder, cached: bool) {
+	strings.write_string(sb, `,"cached":true` if cached else `,"cached":false`)
+	serve_ok_finish(w, sb)
+}
+
+@(private, optimization_mode = "favor_size")
 serve_check_cancel_timeout :: proc(w: ^Serve_Writer, id_raw, op_name: string, alloc: runtime.Allocator, req_cancel, req_timed_out: ^u32) -> bool {
 	if req_timed_out != nil && sync.atomic_load(req_timed_out) != 0 {
-		msg := fmt.aprintf("%s execution deadline exceeded", op_name, allocator = alloc)
-		defer delete(msg, alloc)
-		serve_write_error(w, id_raw, "TIMEOUT", msg, alloc = alloc)
+		serve_write_errorf(w, id_raw, "TIMEOUT", alloc, "%s execution deadline exceeded", op_name)
 		return false
 	}
 	if req_cancel != nil && sync.atomic_load(req_cancel) != 0 {
@@ -336,18 +370,87 @@ serve_claim_field :: proc(
 ) -> (bit: u32, ok: bool) {
 	b, matched, dup := serve_match_field_bit(table, seen, k)
 	if !matched {
-		msg := fmt.aprintf(unknown_fmt, k, allocator = alloc)
-		defer delete(msg, alloc)
-		serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
+		serve_write_errorf(w, id_raw, "INVALID_REQUEST", alloc, unknown_fmt, k)
 		return 0, false
 	}
 	if dup {
-		msg := fmt.aprintf(dup_fmt, k, allocator = alloc)
-		defer delete(msg, alloc)
-		serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
+		serve_write_errorf(w, id_raw, "INVALID_REQUEST", alloc, dup_fmt, k)
 		return 0, false
 	}
 	return b, true
+}
+
+@(private)
+Serve_Obj_Iter :: struct {
+	r:     tape.Reader,
+	ch:    tape.Children,
+	key:   string,
+	alloc: runtime.Allocator,
+}
+
+@(private, optimization_mode = "favor_size")
+serve_obj_open :: proc(doc: ^tape.Document, node: tape.Node_Index, w: ^Serve_Writer, id_raw, open_err: string, alloc: runtime.Allocator) -> (it: Serve_Obj_Iter, ok: bool) {
+	it = {r = {doc = doc}, alloc = alloc}
+	cerr: runtime.Allocator_Error
+	it.ch, _, cerr = tape.children(it.r, node, alloc, .Group)
+	if cerr != nil {
+		serve_write_error(w, id_raw, "INVALID_REQUEST", open_err, alloc = alloc)
+		return {}, false
+	}
+	return it, true
+}
+
+@(private, optimization_mode = "favor_size")
+serve_obj_close :: proc(it: ^Serve_Obj_Iter) {
+	delete(it.key, it.alloc)
+	it.key = ""
+	tape.destroy_children(&it.ch)
+}
+
+@(private, optimization_mode = "favor_size")
+serve_obj_next :: proc(it: ^Serve_Obj_Iter, w: ^Serve_Writer, id_raw: string, key_err := "invalid request key") -> (k: string, cv: tape.Node_Index, more: bool, ok: bool) {
+	delete(it.key, it.alloc)
+	it.key = ""
+	ck, val, p := tape.next_child(it.r, &it.ch, .Group)
+	if p != .Found { return "", tape.NO_NODE, false, true }
+	ks, kok := decode_node_str(it.r.doc, ck, it.alloc)
+	if !kok {
+		serve_write_error(w, id_raw, "INVALID_REQUEST", key_err, alloc = it.alloc)
+		return "", tape.NO_NODE, false, false
+	}
+	it.key = ks
+	return ks, val, true, true
+}
+
+@(private, optimization_mode = "favor_size")
+serve_req_next_field :: proc(
+	it: ^Serve_Obj_Iter,
+	inp: ^Serve_Input_Fields,
+	fields: []Serve_Field_Bit,
+	seen: ^u32,
+	w: ^Serve_Writer,
+	id_raw: string,
+	allow_sheet := false,
+	allow_data_file := true,
+	forbid_dups_all := false,
+	key_err := "invalid request key",
+	unknown_fmt := "unknown field %q",
+	dup_fmt := "duplicate field %q",
+) -> (k: string, cv: tape.Node_Index, more: bool, ok: bool) {
+	for {
+		fk, fv, fmore, fok := serve_obj_next(it, w, id_raw, key_err)
+		if !fok || !fmore { return "", tape.NO_NODE, false, fok }
+		if inp != nil {
+			if cm, cok := serve_try_parse_common_field(inp, it.r.doc, fk, fv, w, id_raw, it.alloc, allow_sheet, allow_data_file, forbid_dups_all); cm {
+				if !cok { return "", tape.NO_NODE, false, false }
+				continue
+			}
+		}
+		if _, cok := serve_claim_field(fields, seen, fk, w, id_raw, it.alloc, unknown_fmt, dup_fmt); !cok {
+			return "", tape.NO_NODE, false, false
+		}
+		return fk, fv, true, true
+	}
 }
 
 // ---- Request decode and validation
@@ -390,43 +493,39 @@ decode_node_str :: proc(doc: ^tape.Document, node: tape.Node_Index, alloc: runti
 	return cl, cerr == nil
 }
 
-@(private, optimization_mode = "favor_size")
-decode_node_u64 :: proc(doc: ^tape.Document, node: tape.Node_Index) -> (val: u64, ok: bool) {
+@(private = "file", optimization_mode = "favor_size")
+decode_int_text :: proc(doc: ^tape.Document, node: tape.Node_Index, allow_neg: bool, buf: []u8) -> (txt: string, ok: bool) {
 	if int(node) < 0 || int(node) >= len(doc.nodes) || doc.nodes[node].kind != .Number {
-		return 0, false
+		return "", false
 	}
-	buf: [64]u8
-	txt, fits := tape.node_text(doc, node, buf[:])
+	fits: bool
+	txt, fits = tape.node_text(doc, node, buf)
 	if !fits || len(txt) == 0 {
-		return 0, false
+		return "", false
 	}
-	for b in transmute([]u8)txt {
+	start := 1 if (allow_neg && txt[0] == '-') else 0
+	if start >= len(txt) {
+		return "", false
+	}
+	for b in transmute([]u8)txt[start:] {
 		if b < '0' || b > '9' {
-			return 0, false
+			return "", false
 		}
 	}
+	return txt, true
+}
+
+@(private, optimization_mode = "favor_size")
+decode_node_u64 :: proc(doc: ^tape.Document, node: tape.Node_Index) -> (val: u64, ok: bool) {
+	buf: [64]u8
+	txt := decode_int_text(doc, node, false, buf[:]) or_return
 	return strconv.parse_u64_of_base(txt, 10)
 }
 
 @(private, optimization_mode = "favor_size")
 decode_node_i64 :: proc(doc: ^tape.Document, node: tape.Node_Index) -> (val: i64, ok: bool) {
-	if int(node) < 0 || int(node) >= len(doc.nodes) || doc.nodes[node].kind != .Number {
-		return 0, false
-	}
 	buf: [64]u8
-	txt, fits := tape.node_text(doc, node, buf[:])
-	if !fits || len(txt) == 0 {
-		return 0, false
-	}
-	start := 1 if txt[0] == '-' else 0
-	if start >= len(txt) {
-		return 0, false
-	}
-	for b in transmute([]u8)txt[start:] {
-		if b < '0' || b > '9' {
-			return 0, false
-		}
-	}
+	txt := decode_int_text(doc, node, true, buf[:]) or_return
 	return strconv.parse_i64_of_base(txt, 10)
 }
 
@@ -458,10 +557,8 @@ extract_id_raw :: proc(doc: ^tape.Document, node: tape.Node_Index, alloc: runtim
 		return "", false
 	}
 	k := doc.nodes[node].kind
-	if k == .String {
-		b, bok := encode_node_json(doc, node, alloc)
-		if !bok { return "", false }
-		return string(b), true
+	if k != .String && k != .Number {
+		return "", false
 	}
 	if k == .Number {
 		if _, iok := decode_node_i64(doc, node); !iok {
@@ -469,22 +566,14 @@ extract_id_raw :: proc(doc: ^tape.Document, node: tape.Node_Index, alloc: runtim
 				return "", false
 			}
 		}
-		b, bok := encode_node_json(doc, node, alloc)
-		if !bok { return "", false }
-		return string(b), true
 	}
-	return "", false
+	b, bok := encode_node_json(doc, node, alloc)
+	if !bok { return "", false }
+	return string(b), true
 }
 
 @(private = "file", optimization_mode = "favor_size")
-clamp_u64_cap :: proc "contextless" (server_cap, req_val: u64) -> u64 {
-	if server_cap > 0 && req_val > 0 { return min(server_cap, req_val) }
-	if server_cap > 0 { return server_cap }
-	return req_val
-}
-
-@(private = "file", optimization_mode = "favor_size")
-clamp_u32_cap :: proc "contextless" (server_cap, req_val: u32) -> u32 {
+clamp_cap :: proc "contextless" (server_cap, req_val: $T) -> T {
 	if server_cap > 0 && req_val > 0 { return min(server_cap, req_val) }
 	if server_cap > 0 { return server_cap }
 	return req_val
@@ -543,11 +632,11 @@ parse_budget_obj :: proc(doc: ^tape.Document, node: tape.Node_Index, server_cap:
 		}
 	}
 	return {
-		depth     = clamp_u32_cap(server_cap.depth, req.depth),
-		nodes     = clamp_u32_cap(server_cap.nodes, req.nodes),
-		memory    = clamp_u64_cap(server_cap.memory, req.memory),
-		steps     = clamp_u64_cap(server_cap.steps, req.steps),
-		expansion = clamp_u64_cap(server_cap.expansion, req.expansion),
+		depth     = clamp_cap(server_cap.depth, req.depth),
+		nodes     = clamp_cap(server_cap.nodes, req.nodes),
+		memory    = clamp_cap(server_cap.memory, req.memory),
+		steps     = clamp_cap(server_cap.steps, req.steps),
+		expansion = clamp_cap(server_cap.expansion, req.expansion),
 	}, ""
 }
 
@@ -606,16 +695,6 @@ extract_schema_source_str :: proc(
 		return string(raw), "", ""
 	}
 	return "", "INVALID_REQUEST", fmt.aprintf("%q must be a string, object, or boolean", field_name, allocator = alloc)
-}
-
-@(private, optimization_mode = "favor_size")
-serve_infer_from_file :: proc "contextless" (has_file: bool, file_path: string, has_from: bool, cur_spec: engine.Spec, cur_framing: engine.Framing) -> (engine.Spec, engine.Framing) {
-	if has_file && !has_from {
-		if fe, fr, ok := engine.format_of_path(file_path); ok {
-			return fe.spec, fr
-		}
-	}
-	return cur_spec, cur_framing
 }
 
 @(private, optimization_mode = "favor_size")
@@ -691,28 +770,48 @@ resolve_input_data :: proc(
 		return nil, "UNSUPPORTED_FORMAT", fmt.aprintf("binary input format requires --allow-files and %q", file_field, allocator = err_alloc)
 	}
 	dk := doc.nodes[data_node].kind
-	if dk == .String {
-		if has_from || string_is_raw_when_no_from {
-			s, sok := decode_node_str(doc, data_node, read_alloc)
-			if !sok {
-				return nil, "BUDGET_EXCEEDED" if budget.memory > 0 else "INVALID_REQUEST", fmt.aprintf("failed to decode %q string", data_field, allocator = err_alloc)
-			}
-			return transmute([]u8)s, "", ""
+	if dk == .String && (has_from || string_is_raw_when_no_from) {
+		s, sok := decode_node_str(doc, data_node, read_alloc)
+		if !sok {
+			return nil, "BUDGET_EXCEEDED" if budget.memory > 0 else "INVALID_REQUEST", fmt.aprintf("failed to decode %q string", data_field, allocator = err_alloc)
 		}
-		b, bok := encode_node_json(doc, data_node, read_alloc)
-		if !bok {
-			return nil, "BUDGET_EXCEEDED" if budget.memory > 0 else "INTERNAL_ERROR", fmt.aprintf("failed to encode %q", data_field, allocator = err_alloc)
-		}
-		return b, "", ""
+		return transmute([]u8)s, "", ""
 	}
-	if has_from && fe.id != .Json {
+	if dk != .String && has_from && fe.id != .Json {
 		return nil, "INVALID_REQUEST", fmt.aprintf(`%q must be a string when "from" is %q`, data_field, fe.name, allocator = err_alloc)
 	}
 	b, bok := encode_node_json(doc, data_node, read_alloc)
 	if !bok {
-		return nil, "BUDGET_EXCEEDED" if budget.memory > 0 else "INTERNAL_ERROR", fmt.aprintf("failed to encode inline %q", data_field, allocator = err_alloc)
+		return nil, "BUDGET_EXCEEDED" if budget.memory > 0 else "INTERNAL_ERROR", fmt.aprintf("failed to encode %q", data_field, allocator = err_alloc)
 	}
 	return b, "", ""
+}
+
+@(private, optimization_mode = "favor_size")
+serve_resolve_input_or_err :: proc(
+	srv: ^Serve_State,
+	doc: ^tape.Document,
+	has_data: bool,
+	data_node: tape.Node_Index,
+	has_file: bool,
+	file_path: string,
+	has_from: bool,
+	from_spec: engine.Spec,
+	string_is_raw_when_no_from: bool,
+	budget: tape.Budget,
+	w: ^Serve_Writer,
+	id_raw: string,
+	read_alloc, err_alloc: runtime.Allocator,
+	data_field := "data",
+	file_field := "file",
+) -> (raw: []u8, ok: bool) {
+	raw_data, dec_code, dec_msg := resolve_input_data(srv, doc, has_data, data_node, has_file, file_path, has_from, from_spec, string_is_raw_when_no_from, budget, read_alloc, err_alloc, data_field, file_field)
+	if dec_code != "" {
+		defer delete(dec_msg, err_alloc)
+		serve_write_error(w, id_raw, dec_code, dec_msg, alloc = err_alloc)
+		return nil, false
+	}
+	return raw_data, true
 }
 
 @(private, optimization_mode = "favor_size")
@@ -720,18 +819,15 @@ format_tape_err_for_serve :: proc(src: []u8, err: tape.Error, sp: engine.Spec, a
 	if err == nil {
 		return "PARSE_ERROR", strings.clone("parse error", alloc), 0, 0
 	}
-	if _, is_ex := err.(tape.Exceeded); is_ex {
-		err_buf: [512]u8
-		note_buf: [1024]u8
-		_, m, _, _ := tape_error_parts(src, err, sp, &err_buf, &note_buf)
-		return "BUDGET_EXCEEDED", strings.clone(m if m != "" else "budget exceeded", alloc), 0, 0
-	}
 	if _, is_oom := err.(runtime.Allocator_Error); is_oom {
 		return "BUDGET_EXCEEDED", strings.clone("memory limit exceeded", alloc), 0, 0
 	}
 	err_buf: [512]u8
 	note_buf: [1024]u8
 	at, m, _, has_place := tape_error_parts(src, err, sp, &err_buf, &note_buf)
+	if _, is_ex := err.(tape.Exceeded); is_ex {
+		return "BUDGET_EXCEEDED", strings.clone(m if m != "" else "budget exceeded", alloc), 0, 0
+	}
 	if has_place && len(src) > 0 {
 		pl := tape.offset_place(src, nil, min(at, u64(len(src))))
 		line, col = pl.line, pl.col
@@ -844,18 +940,16 @@ serve_handle_request :: proc(srv: ^Serve_State, line: []u8, w: ^Serve_Writer, re
 	}
 
 	switch op_str {
-	case "ping":
+	case "ping", "stats":
 		if extra_fields {
-			serve_write_error(w, id_raw, "INVALID_REQUEST", `unknown field for op "ping"`, alloc = alloc)
+			serve_write_errorf(w, id_raw, "INVALID_REQUEST", alloc, "unknown field for op %q", op_str)
 			return
 		}
-		handle_ping(w, id_raw, alloc)
-	case "stats":
-		if extra_fields {
-			serve_write_error(w, id_raw, "INVALID_REQUEST", `unknown field for op "stats"`, alloc = alloc)
-			return
+		if op_str == "ping" {
+			handle_ping(w, id_raw, alloc)
+		} else {
+			handle_stats(srv, w, id_raw, alloc)
 		}
-		handle_stats(srv, w, id_raw, alloc)
 	case "compile":
 		handle_compile(srv, &doc, w, id_raw, alloc)
 	case "query":
@@ -873,9 +967,7 @@ serve_handle_request :: proc(srv: ^Serve_State, line: []u8, w: ^Serve_Writer, re
 	case "edit":
 		handle_edit(srv, &doc, w, id_raw, alloc, req_cancel, req_timed_out)
 	case:
-		msg := fmt.aprintf("unknown op %q", op_str, allocator = alloc)
-		defer delete(msg, alloc)
-		serve_write_error(w, id_raw, "UNKNOWN_OP", msg, alloc = alloc)
+		serve_write_errorf(w, id_raw, "UNKNOWN_OP", alloc, "unknown op %q", op_str)
 	}
 }
 
@@ -883,9 +975,19 @@ serve_handle_request :: proc(srv: ^Serve_State, line: []u8, w: ^Serve_Writer, re
 serve_field_str :: proc(doc: ^tape.Document, cv: tape.Node_Index, name: string, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) -> (string, bool) {
 	s, ok := decode_node_str(doc, cv, alloc)
 	if !ok {
-		msg := fmt.aprintf("%q must be a string", name, allocator = alloc)
-		defer delete(msg, alloc)
-		serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
+		serve_write_errorf(w, id_raw, "INVALID_REQUEST", alloc, "%q must be a string", name)
+		return "", false
+	}
+	return s, true
+}
+
+@(private, optimization_mode = "favor_size")
+serve_field_nonempty_str :: proc(doc: ^tape.Document, cv: tape.Node_Index, name: string, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) -> (string, bool) {
+	s, ok := serve_field_str(doc, cv, name, w, id_raw, alloc)
+	if !ok { return "", false }
+	if len(s) == 0 {
+		delete(s, alloc)
+		serve_write_errorf(w, id_raw, "INVALID_REQUEST", alloc, "%q must be a non-empty string", name)
 		return "", false
 	}
 	return s, true
@@ -895,9 +997,7 @@ serve_field_str :: proc(doc: ^tape.Document, cv: tape.Node_Index, name: string, 
 serve_field_bool :: proc(doc: ^tape.Document, cv: tape.Node_Index, name: string, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) -> (bool, bool) {
 	b, ok := decode_node_bool(doc, cv)
 	if !ok {
-		msg := fmt.aprintf("%q must be a boolean", name, allocator = alloc)
-		defer delete(msg, alloc)
-		serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
+		serve_write_errorf(w, id_raw, "INVALID_REQUEST", alloc, "%q must be a boolean", name)
 		return false, false
 	}
 	return b, true
@@ -910,12 +1010,59 @@ serve_field_dups :: proc(doc: ^tape.Document, cv: tape.Node_Index, w: ^Serve_Wri
 	defer delete(s, alloc)
 	dv, dok := parse_dups_str(s)
 	if !dok {
-		msg := fmt.aprintf("invalid dups policy %q", s, allocator = alloc)
-		defer delete(msg, alloc)
-		serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
+		serve_write_errorf(w, id_raw, "INVALID_REQUEST", alloc, "invalid dups policy %q", s)
 		return .Default, false
 	}
 	return dv, true
+}
+
+@(private, optimization_mode = "favor_size")
+serve_field_schema_fmt :: proc(doc: ^tape.Document, cv: tape.Node_Index, name: string, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) -> (Serve_Schema_Fmt, bool) {
+	s, sok := serve_field_str(doc, cv, name, w, id_raw, alloc)
+	if !sok { return .Json, false }
+	defer delete(s, alloc)
+	sf, sfok := parse_schema_fmt(s)
+	if !sfok {
+		serve_write_errorf(w, id_raw, "UNSUPPORTED_FORMAT", alloc, "unsupported schema_format %q", s)
+		return .Json, false
+	}
+	return sf, true
+}
+
+@(private, optimization_mode = "favor_size")
+serve_field_draft :: proc(doc: ^tape.Document, cv: tape.Node_Index, name: string, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) -> (schema.Draft, bool) {
+	s, sok := serve_field_str(doc, cv, name, w, id_raw, alloc)
+	if !sok { return .D2020_12, false }
+	defer delete(s, alloc)
+	dv, dok := parse_draft_str(s)
+	if !dok {
+		serve_write_errorf(w, id_raw, "INVALID_REQUEST", alloc, "invalid schema draft %q", s)
+		return .D2020_12, false
+	}
+	return dv, true
+}
+
+@(private, optimization_mode = "favor_size")
+serve_cache_take_key :: proc(
+	srv: ^Serve_State,
+	key_str: string,
+	want_kinds: bit_set[Serve_Cache_Kind],
+	miss_msg, wrong_msg: string,
+	w: ^Serve_Writer,
+	id_raw: string,
+	alloc: runtime.Allocator,
+) -> (entry: ^Serve_Cache_Entry, ok: bool) {
+	hit, found := serve_cache_get_by_key(&srv.cache, key_str)
+	if !found {
+		serve_write_error(w, id_raw, "CACHE_MISS", miss_msg, alloc = alloc)
+		return nil, false
+	}
+	if hit.kind not_in want_kinds {
+		serve_cache_entry_release(hit)
+		serve_write_error(w, id_raw, "INVALID_REQUEST", wrong_msg, alloc = alloc)
+		return nil, false
+	}
+	return hit, true
 }
 
 @(private, optimization_mode = "favor_size")
@@ -1033,20 +1180,122 @@ serve_shutdown_slots :: proc(srv: ^Serve_State, slots: []Serve_Conn_Slot) {
 }
 
 @(private, optimization_mode = "favor_size")
-serve_conn_flush_eof :: proc(slot: ^Serve_Conn_Slot, buf: []u8, w: ^Serve_Writer) {
-	if len(buf) == 0 {
-		return
+serve_conn_aborted :: proc(srv: ^Serve_State) -> bool {
+	return (!srv.ignore_global_stop && serve_is_stopped()) || sync.atomic_load(&srv.cancel) != 0
+}
+
+@(private, optimization_mode = "favor_size")
+serve_conn_timed_out :: proc(srv: ^Serve_State, start: time.Tick) -> bool {
+	return srv.conn_timeout_ms > 0 && time.tick_since(start) >= time.Duration(srv.conn_timeout_ms) * time.Millisecond
+}
+
+@(private, optimization_mode = "favor_size")
+serve_announce_listening :: proc(stderr_w: io.Writer, endpoint: string) {
+	if stderr_w.procedure == nil { return }
+	fmt.wprintf(stderr_w, "listening on %s\n", endpoint)
+	if f, has_f := io.to_flusher(stderr_w); has_f {
+		_ = io.flush(f)
 	}
+}
+
+@(private, optimization_mode = "favor_size")
+serve_alloc_slots :: proc(srv: ^Serve_State, invalid_handle: uintptr, stderr_w: io.Writer) -> ([]Serve_Conn_Slot, bool) {
+	slots, serr := make([]Serve_Conn_Slot, srv.max_conns, srv.lalloc)
+	if serr != nil {
+		fmt.wprintln(stderr_w, "stury: error: out of memory")
+		return nil, false
+	}
+	for &s in slots {
+		s.handle = invalid_handle
+	}
+	return slots, true
+}
+
+@(private, optimization_mode = "favor_size")
+serve_loop_tick :: proc(srv: ^Serve_State, slots: []Serve_Conn_Slot, invalid_handle: uintptr, last_activity: ^time.Tick) -> bool {
+	serve_reap_done_slots(slots, invalid_handle)
+	serve_check_slot_deadlines(srv, slots)
+	if sync.atomic_load(&srv.active_conns) > 0 {
+		last_activity^ = time.tick_now()
+		return true
+	}
+	return !(srv.idle_timeout_ms > 0 && time.tick_since(last_activity^) >= time.Duration(srv.idle_timeout_ms) * time.Millisecond)
+}
+
+@(private, optimization_mode = "favor_size")
+serve_spawn_conn :: proc(srv: ^Serve_State, slot: ^Serve_Conn_Slot, handle: uintptr, worker: thread.Thread_Proc, invalid_handle: uintptr, last_activity: ^time.Tick) -> bool {
+	slot^ = {srv = srv, handle = handle, in_use = true}
+	sync.atomic_add(&srv.active_conns, 1)
+	th := thread.create(worker)
+	if th == nil {
+		sync.atomic_sub(&srv.active_conns, 1)
+		slot.handle = invalid_handle
+		slot.in_use = false
+		return false
+	}
+	th.data = slot
+	slot.th = th
+	last_activity^ = time.tick_now()
+	thread.start(th)
+	return true
+}
+
+@(private)
+Serve_Read_Status :: enum u8 {
+	Data,
+	Retry,
+	Eof,
+	Error,
+}
+
+@(private)
+Serve_Read_Fn :: #type proc(ctx: rawptr, dst: []u8, idle_start: time.Tick) -> (n: int, st: Serve_Read_Status)
+
+@(private, optimization_mode = "favor_size")
+serve_conn_read_loop :: proc(slot: ^Serve_Conn_Slot, writer: ^Serve_Writer, read_fn: Serve_Read_Fn, read_ctx: rawptr) {
 	srv := slot.srv
-	if u64(len(buf)) > srv.max_request_bytes {
-		serve_write_error(w, "", "REQUEST_TOO_LARGE", "request exceeds --max-request-bytes limit", alloc = srv.lalloc)
-		return
+	buf := make([dynamic]u8, 0, 4096, srv.lalloc)
+	defer delete(buf)
+	tmp: [4096]u8
+	idle_start := time.tick_now()
+	for !writer.failed && !serve_conn_aborted(srv) {
+		n, st := read_fn(read_ctx, tmp[:], idle_start)
+		switch st {
+		case .Retry:
+			continue
+		case .Error:
+			return
+		case .Eof:
+			serve_conn_flush_eof(slot, buf[:], writer)
+			return
+		case .Data:
+			idle_start = time.tick_now()
+			if !serve_conn_feed_chunk(slot, &buf, tmp[:n], writer) {
+				return
+			}
+		}
 	}
-	line := buf
-	if len(line) > 0 && line[len(line) - 1] == '\r' {
-		line = line[:len(line) - 1]
+}
+
+@(private = "file")
+SERVE_REQ_TOO_LARGE_MSG :: "request exceeds --max-request-bytes limit"
+
+@(private = "file", optimization_mode = "favor_size")
+serve_dispatch_trimmed_line :: proc(slot: ^Serve_Conn_Slot, line: []u8, w: ^Serve_Writer) -> bool {
+	srv := slot.srv
+	if u64(len(line)) > srv.max_request_bytes {
+		serve_write_error(w, "", "REQUEST_TOO_LARGE", SERVE_REQ_TOO_LARGE_MSG, alloc = srv.lalloc)
+		return false
 	}
-	serve_dispatch_slot_line(slot, line, w)
+	l := line[:len(line) - 1] if (len(line) > 0 && line[len(line) - 1] == '\r') else line
+	serve_dispatch_slot_line(slot, l, w)
+	return !w.failed
+}
+
+@(private, optimization_mode = "favor_size")
+serve_conn_flush_eof :: proc(slot: ^Serve_Conn_Slot, buf: []u8, w: ^Serve_Writer) {
+	if len(buf) == 0 { return }
+	_ = serve_dispatch_trimmed_line(slot, buf, w)
 }
 
 @(private, optimization_mode = "favor_size")
@@ -1056,42 +1305,28 @@ serve_conn_feed_chunk :: proc(slot: ^Serve_Conn_Slot, buf: ^[dynamic]u8, chunk: 
 
 	// Check framing overflow before appending unbounded bytes.
 	nl_in_chunk := bytes.index_byte(chunk, '\n')
-	if nl_in_chunk < 0 {
-		if u64(len(buf^)) + u64(len(chunk)) > max_req {
-			serve_write_error(w, "", "REQUEST_TOO_LARGE", "request exceeds --max-request-bytes limit", alloc = srv.lalloc)
-			return false
-		}
-		if _, aerr := append(buf, ..chunk); aerr != nil {
-			serve_write_error(w, "", "INTERNAL_ERROR", "out of memory reading request", alloc = srv.lalloc)
-			return false
-		}
-		return true
+	if nl_in_chunk < 0 && u64(len(buf^)) + u64(len(chunk)) > max_req {
+		serve_write_error(w, "", "REQUEST_TOO_LARGE", SERVE_REQ_TOO_LARGE_MSG, alloc = srv.lalloc)
+		return false
 	}
-
 	if _, aerr := append(buf, ..chunk); aerr != nil {
 		serve_write_error(w, "", "INTERNAL_ERROR", "out of memory reading request", alloc = srv.lalloc)
 		return false
+	}
+	if nl_in_chunk < 0 {
+		return true
 	}
 
 	for {
 		nl := bytes.index_byte(buf^[:], '\n')
 		if nl < 0 {
 			if u64(len(buf^)) > max_req {
-				serve_write_error(w, "", "REQUEST_TOO_LARGE", "request exceeds --max-request-bytes limit", alloc = srv.lalloc)
+				serve_write_error(w, "", "REQUEST_TOO_LARGE", SERVE_REQ_TOO_LARGE_MSG, alloc = srv.lalloc)
 				return false
 			}
 			break
 		}
-		line := buf^[:nl]
-		if u64(len(line)) > max_req {
-			serve_write_error(w, "", "REQUEST_TOO_LARGE", "request exceeds --max-request-bytes limit", alloc = srv.lalloc)
-			return false
-		}
-		if len(line) > 0 && line[len(line) - 1] == '\r' {
-			line = line[:len(line) - 1]
-		}
-		serve_dispatch_slot_line(slot, line, w)
-		if w.failed {
+		if !serve_dispatch_trimmed_line(slot, buf^[:nl], w) {
 			return false
 		}
 		rem := len(buf^) - (nl + 1)
@@ -1104,7 +1339,7 @@ serve_conn_feed_chunk :: proc(slot: ^Serve_Conn_Slot, buf: ^[dynamic]u8, chunk: 
 		} else {
 			clear(buf)
 		}
-		if (!srv.ignore_global_stop && serve_is_stopped()) || sync.atomic_load(&srv.cancel) != 0 {
+		if serve_conn_aborted(srv) {
 			return false
 		}
 	}

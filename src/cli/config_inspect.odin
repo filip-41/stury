@@ -99,6 +99,17 @@ indent = 2
 # schema = "schemas/config.schema.json"
 `
 
+@(private = "file", optimization_mode = "favor_size")
+write_config_stdout :: proc(stdout_w, stderr_w: io.Writer, rctx: ^Run_Ctx, data: []u8, nl := false) -> int {
+	osink: Out_Stream
+	out_stream_init_stdout(&osink, stdout_w, nil, rctx)
+	ok := out_stream_bytes_nl(&osink, data) if nl else out_stream_bytes(&osink, data)
+	if !ok || !out_stream_flush(&osink) {
+		return report_stdout_error(stderr_w, osink.io_err)
+	}
+	return EXIT_OK
+}
+
 @(private, optimization_mode = "favor_size")
 run_config :: proc(
 	o: ^Options,
@@ -116,56 +127,25 @@ run_config :: proc(
 			return EXIT_RUNTIME
 		}
 		defer delete(schema_bytes, alloc)
-		osink: Out_Stream
-		out_stream_init_stdout(&osink, stdout_w, nil, rctx)
-		if !out_stream_bytes(&osink, schema_bytes) || !out_stream_flush(&osink) {
-			return report_stdout_error(stderr_w, osink.io_err)
-		}
-		return EXIT_OK
+		return write_config_stdout(stdout_w, stderr_w, rctx, schema_bytes, nl = true)
 	}
 	if o.config_action == .Init {
-		if o.output_file != "" && o.output_file != "-" {
-			if os.exists(o.output_file) {
-				if stderr_w.procedure != nil {
-					fmt.wprintf(stderr_w, "stury: config error: %s already exists\n", o.output_file)
-				}
-				return EXIT_USAGE
-			}
-			osink: Out_Stream
-			out_stream_init_stdout(&osink, stdout_w, nil, rctx)
-			if !out_stream_bytes(&osink, transmute([]u8)string(CONFIG_INIT_TEMPLATE)) || !out_stream_flush(&osink) {
-				return report_stdout_error(stderr_w, osink.io_err)
-			}
-			return EXIT_OK
+		if o.output_file != "" {
+			return write_config_stdout(stdout_w, stderr_w, rctx, transmute([]u8)string(CONFIG_INIT_TEMPLATE))
 		}
 		dir := config_cwd if config_cwd != "" else "."
-		sep := "" if (len(dir) > 0 && (dir[len(dir) - 1] == '/' || dir[len(dir) - 1] == '\\')) else "/"
+		sep := path_join_sep(dir)
 		target := "stury.toml" if dir == "." else strings.concatenate({dir, sep, "stury.toml"}, alloc)
 		defer if dir != "." { delete(target, alloc) }
-		dot_target := ".stury.toml" if dir == "." else strings.concatenate({dir, sep, ".stury.toml"}, alloc)
-		defer if dir != "." { delete(dot_target, alloc) }
 		if os.exists(target) {
 			if stderr_w.procedure != nil {
 				fmt.wprintf(stderr_w, "stury: config error: %s already exists\n", target)
 			}
 			return EXIT_USAGE
 		}
-		if os.exists(dot_target) {
-			if stderr_w.procedure != nil {
-				fmt.wprintf(stderr_w, "stury: config error: %s already exists\n", dot_target)
-			}
+		if !write_atomic_artifact(target, transmute([]u8)string(CONFIG_INIT_TEMPLATE), ".stury-out-", "output file", stderr_w, alloc) {
 			return EXIT_USAGE
 		}
-		af, aok := atomic_output_open(target, stderr_w, alloc)
-		if !aok { return EXIT_USAGE }
-		if werr := write_all_os_file(af.file, transmute([]u8)string(CONFIG_INIT_TEMPLATE)); werr != nil {
-			atomic_output_abort(&af)
-			if stderr_w.procedure != nil {
-				fmt.wprintf(stderr_w, "stury: error: Could not write %s: %s\n", target, os.error_string(werr))
-			}
-			return EXIT_USAGE
-		}
-		if !atomic_output_commit(&af, stderr_w) { return EXIT_USAGE }
 		if stderr_w.procedure != nil {
 			fmt.wprintf(stderr_w, "created %s\n", target)
 		}
@@ -177,7 +157,7 @@ run_config :: proc(
 	if o.check {
 		if !loaded {
 			if stderr_w.procedure != nil {
-				fmt.wprintln(stderr_w, "stury: config error: no stury.toml or .stury.toml found")
+				fmt.wprintln(stderr_w, "stury: config error: no stury.toml found")
 			}
 			return EXIT_USAGE
 		}
@@ -190,53 +170,28 @@ run_config :: proc(
 		cache: Schema_Cache
 		schema_cache_init(&cache, alloc)
 		defer schema_cache_destroy(&cache)
+		base_ro := o^
+		apply_compiled_schema_opts(&base_ro, &cfg.check.schema_opts, {})
 		for &r in cfg.rules {
 			if !r.has_schema || r.schema_path == "" { continue }
-			ro := o^
-			if cfg.defaults.has_dups { ro.dups = cfg.defaults.dups }
+			ro := base_ro
 			if r.has_dups { ro.dups = r.dups }
-			if cfg.defaults.has_yaml_schema { ro.yaml_schema, ro.yaml_schema_set = cfg.defaults.yaml_schema, true }
 			if r.has_yaml_schema { ro.yaml_schema, ro.yaml_schema_set = r.yaml_schema, true }
-			if cfg.check.has_schema_ref { ro.schema_ref = cfg.check.schema_ref }
-			if r.has_schema_ref { ro.schema_ref = r.schema_ref }
-			if cfg.check.has_schema_draft { ro.schema_draft = cfg.check.schema_draft }
-			if r.has_schema_draft { ro.schema_draft = r.schema_draft }
-			if cfg.check.has_format_assert { ro.format_assert = cfg.check.format_assert }
-			if r.has_format_assert { ro.format_assert = r.format_assert }
-			if _, ok := schema_cache_get(&cache, &ro, r.schema_path, stderr_w); !ok {
-				return EXIT_USAGE
-			}
+			apply_compiled_schema_opts(&ro, &r.schema_opts, {})
+			if _, ok := schema_cache_get(&cache, &ro, r.schema_path, stderr_w); !ok { return EXIT_USAGE }
 		}
 		for &fl in cfg.filters {
-			ro := o^
-			if cfg.defaults.has_dups { ro.dups = cfg.defaults.dups }
-			if cfg.check.has_schema_ref { ro.schema_ref = cfg.check.schema_ref }
-			if fl.has_schema_ref { ro.schema_ref = fl.schema_ref }
-			if cfg.check.has_schema_draft { ro.schema_draft = cfg.check.schema_draft }
-			if fl.has_schema_draft { ro.schema_draft = fl.schema_draft }
-			if cfg.check.has_format_assert { ro.format_assert = cfg.check.format_assert }
-			if fl.has_format_assert { ro.format_assert = fl.format_assert }
-			if _, ok := schema_cache_get(&cache, &ro, fl.schema_path, stderr_w); !ok {
-				return EXIT_USAGE
-			}
+			ro := base_ro
+			apply_compiled_schema_opts(&ro, &fl.schema_opts, {})
+			if _, ok := schema_cache_get(&cache, &ro, fl.schema_path, stderr_w); !ok { return EXIT_USAGE }
 		}
 		return EXIT_OK
 	}
 
-	osink: Out_Stream
-	out_stream_init_stdout(&osink, stdout_w, nil, rctx)
 	sb := strings.builder_make(alloc)
 	defer strings.builder_destroy(&sb)
-
-	if o.config_json {
-		write_config_json(&sb, cfg)
-	} else {
-		write_config_text(&sb, cfg)
-	}
-	if !out_stream_bytes(&osink, transmute([]u8)strings.to_string(sb)) || !out_stream_flush(&osink) {
-		return report_stdout_error(stderr_w, osink.io_err)
-	}
-	return EXIT_OK
+	if o.config_json { write_config_json(&sb, cfg) } else { write_config_text(&sb, cfg) }
+	return write_config_stdout(stdout_w, stderr_w, rctx, transmute([]u8)strings.to_string(sb))
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -323,23 +278,16 @@ cfg_emit_u64 :: proc(em: ^Cfg_Emitter, k: string, v: u64) {
 @(private = "file", optimization_mode = "favor_size")
 cfg_emit_str_list :: proc(em: ^Cfg_Emitter, k: string, items: []string) {
 	cfg_emit_key(em, k)
-	switch em.mode {
-	case .Text_Lines:
-		for s, i in items {
-			if i > 0 { strings.write_string(em.sb, ", ") }
-			strings.write_string(em.sb, s)
-		}
-		strings.write_byte(em.sb, '\n')
-	case .Text_Inline:
-		strings.write_byte(em.sb, '[')
-		for s, i in items {
-			if i > 0 { strings.write_string(em.sb, ", ") }
-			strings.write_string(em.sb, s)
-		}
-		strings.write_byte(em.sb, ']')
-	case .Json:
+	if em.mode == .Json {
 		cfg_write_json_str_array(em.sb, items)
+		return
 	}
+	if em.mode == .Text_Inline { strings.write_byte(em.sb, '[') }
+	for s, i in items {
+		if i > 0 { strings.write_string(em.sb, ", ") }
+		strings.write_string(em.sb, s)
+	}
+	strings.write_byte(em.sb, ']' if em.mode == .Text_Inline else '\n')
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -396,14 +344,13 @@ emit_cfg_fmt_opts :: proc(em: ^Cfg_Emitter, fo: ^Compiled_Fmt_Opts) {
 emit_cfg_defaults :: proc(em: ^Cfg_Emitter, d: ^Compiled_Defaults) {
 	emit_cfg_read_opts(em, &d.read)
 	if d.has_color { cfg_emit_str(em, "color", COLOR_CHOICES[int(d.color)]) }
-	if em.mode == .Json && len(d.lib_dirs) > 0 { cfg_emit_str_list(em, "lib_dirs", d.lib_dirs) }
+	if len(d.lib_dirs) > 0 { cfg_emit_str_list(em, "lib_dirs", d.lib_dirs) }
 	if d.has_threads { cfg_emit_u64(em, "threads", u64(d.threads)) }
 	if d.has_max_depth { cfg_emit_u64(em, "max_depth", u64(d.max_depth)) }
 	if d.has_max_memory { cfg_emit_u64(em, "max_memory", d.max_memory) }
 	if d.has_max_steps { cfg_emit_u64(em, "max_steps", d.max_steps) }
 	if d.has_max_nodes { cfg_emit_u64(em, "max_nodes", u64(d.max_nodes)) }
 	if d.has_expansion_limit { cfg_emit_u64(em, "expansion_limit", d.expansion_limit) }
-	if em.mode != .Json && len(d.lib_dirs) > 0 { cfg_emit_str_list(em, "lib_dirs", d.lib_dirs) }
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -412,9 +359,8 @@ emit_cfg_check :: proc(em: ^Cfg_Emitter, ck: ^Compiled_Check) {
 	if ck.has_baseline { cfg_emit_str(em, "baseline", ck.baseline) }
 	if ck.has_max_errors { cfg_emit_u64(em, "max_errors", u64(ck.max_errors)) }
 	emit_cfg_schema_opts(em, &ck.schema_opts)
-	if em.mode == .Json && len(ck.redact) > 0 { cfg_emit_str_list(em, "redact", ck.redact) }
+	if len(ck.redact) > 0 { cfg_emit_str_list(em, "redact", ck.redact) }
 	if ck.has_skip_bad { cfg_emit_bool(em, "skip_bad", ck.skip_bad) }
-	if em.mode != .Json && len(ck.redact) > 0 { cfg_emit_str_list(em, "redact", ck.redact) }
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -443,15 +389,15 @@ emit_cfg_rule :: proc(em: ^Cfg_Emitter, r: ^Compiled_Rule) {
 	if r.has_sheet { cfg_emit_str(em, sheet_selector_key(r.sheet_selector), r.sheet, quote_inline = true) }
 	if r.has_all_sheets { cfg_emit_bool(em, "all_sheets", r.all_sheets) }
 	if r.has_header_row { cfg_emit_u64(em, "header_row", u64(r.header_row)) }
-	if r.has_skip_hidden_sheets { cfg_emit_bool(em, "skip_hidden_sheets", r.skip_hidden_sheets) }
-	if r.has_skip_hidden_rows { cfg_emit_bool(em, "skip_hidden_rows", r.skip_hidden_rows) }
-	if r.has_skip_hidden_cols { cfg_emit_bool(em, "skip_hidden_cols", r.skip_hidden_cols) }
-	if r.has_fill_merged { cfg_emit_bool(em, "fill_merged", r.fill_merged) }
+	if .Skip_Hidden_Sheets in r.sheet_flags_set { cfg_emit_bool(em, "skip_hidden_sheets", .Skip_Hidden_Sheets in r.sheet_flags) }
+	if .Skip_Hidden_Rows   in r.sheet_flags_set { cfg_emit_bool(em, "skip_hidden_rows",   .Skip_Hidden_Rows   in r.sheet_flags) }
+	if .Skip_Hidden_Cols   in r.sheet_flags_set { cfg_emit_bool(em, "skip_hidden_cols",   .Skip_Hidden_Cols   in r.sheet_flags) }
+	if .Fill_Merged        in r.sheet_flags_set { cfg_emit_bool(em, "fill_merged",        .Fill_Merged        in r.sheet_flags) }
 }
 
 @(private = "file", optimization_mode = "favor_size")
 emit_cfg_filter :: proc(em: ^Cfg_Emitter, fl: ^Compiled_Filter) {
-	lang_s := "sql" if fl.lang == .Sql else ("jsonpath" if fl.lang == .Jsonpath else "jq")
+	lang_s := FILTER_LANG_CHOICES[int(fl.lang)]
 	if em.mode == .Json {
 		cfg_emit_str_list(em, "files", fl.files_raw)
 		if len(fl.exclude_raw) > 0 { cfg_emit_str_list(em, "exclude", fl.exclude_raw) }
@@ -461,11 +407,7 @@ emit_cfg_filter :: proc(em: ^Cfg_Emitter, fl: ^Compiled_Filter) {
 		cfg_emit_str(em, "lang", lang_s)
 		cfg_emit_str(em, "schema", fl.schema_raw)
 	}
-	if fl.has_from {
-		if fe, fok := engine.entry_of_spec(fl.from_spec); fok {
-			cfg_emit_str(em, "from", fe.name)
-		}
-	}
+	if fl.has_from { cfg_emit_str(em, "from", fl.from_name) }
 	emit_cfg_schema_opts(em, &fl.schema_opts)
 	if fl.has_infer { cfg_emit_bool(em, "infer", fl.infer) }
 	if fl.has_no_header { cfg_emit_bool(em, "no_header", fl.no_header) }

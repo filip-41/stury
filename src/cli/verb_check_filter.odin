@@ -10,6 +10,120 @@ import "stury:stury"
 
 // Static filter checking (`stury check --filter`).
 
+@(private = "file")
+make_filter_check_opts :: proc(o: ^Options, cli_set: Cli_Flags, bl_mode: bool, extra_dsv := false) -> stury.Filter_Check_Options {
+	fe, has_fe := engine.entry_of_spec(o.from_spec)
+	cli_dsv := (cli_set & {.Delimiter, .Comment, .No_Header, .Ragged, .Lazy_Quotes}) != {}
+	return {
+		null_input = o.null_input,
+		raw_input  = o.raw_input,
+		slurp      = o.slurp,
+		cells      = (o.has_from && has_fe && fe.tabular) || (!o.has_from && (cli_dsv || extra_dsv)),
+		no_header  = o.dsv_in.no_header,
+		infer      = o.infer,
+		max_steps  = int(min(o.budget.steps, u64(max(int)))) if o.budget.steps > 0 else 0,
+		max_errors = 0 if bl_mode else o.max_errors,
+	}
+}
+
+@(private = "file")
+compile_and_check_filter :: proc(
+	fo: ^Options,
+	src_or_path: string,
+	default_src: string,
+	ddl_table: string,
+	sc: ^schema.Compiled,
+	fopts: stury.Filter_Check_Options,
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+	stdin_override: Maybe([]u8) = nil,
+	ci_rep: ^CI_Report = nil,
+	fast_exit := false,
+) -> (res: stury.Filter_Check_Result, code: int, ok: bool) {
+	cerr: runtime.Allocator_Error
+	if fo.jsonpath {
+		jp_prog, jp_ok, jp_code := compile_jsonpath_cmd(fo, src_or_path, stderr_w, alloc, default_src = default_src, stdin_override = stdin_override, ci_rep = ci_rep)
+		if !jp_ok { return {}, jp_code, false }
+		defer if !fast_exit { stury.jsonpath_destroy(jp_prog) }
+		res, cerr = stury.check_jsonpath_filter(jp_prog, sc, fopts, alloc)
+	} else if fo.sql {
+		allow_tbls := [1]string{ddl_table}
+		allow_slice := allow_tbls[:] if ddl_table != "" else nil
+		sql_prog, sql_ok, sql_code := compile_sql_cmd(fo, src_or_path, stderr_w, alloc, default_src = default_src, stdin_override = stdin_override, ci_rep = ci_rep, allow_main_tables = allow_slice)
+		if !sql_ok { return {}, sql_code, false }
+		defer if !fast_exit { stury.sql_destroy(sql_prog) }
+		res, cerr = stury.check_sql_filter(sql_prog, sc, fopts, alloc)
+	} else {
+		jq_prog, cok, ccode := compile_jq_cmd(fo, stderr_w, alloc, stdin_override)
+		if !cok {
+			if ci_rep != nil && ccode == EXIT_COMPILE {
+				_ = ci_report_push(ci_rep, {
+					code       = "filter.compile",
+					rule_name  = "Filter compile error",
+					level      = .Error,
+					file       = src_or_path,
+					detail_key = "jq compile error",
+					message    = "jq compile error",
+					exit_code  = EXIT_COMPILE,
+				})
+			}
+			return {}, ccode, false
+		}
+		defer if !fast_exit { jq.destroy_program(jq_prog) }
+		wrap := stury.Jq_Program{prog = jq_prog}
+		res, cerr = stury.check_jq_filter(&wrap, sc, fopts, alloc)
+	}
+	if cerr != nil {
+		if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
+		return {}, EXIT_RUNTIME, false
+	}
+	return res, EXIT_OK, true
+}
+
+@(private = "file")
+emit_filter_problem :: proc(osink: ^Out_Stream, file_path: string, res: ^stury.Filter_Check_Result, flush: bool, stderr_w: io.Writer, alloc: runtime.Allocator) -> int {
+	local_ci: CI_Report
+	ci_report_init(&local_ci, alloc)
+	defer ci_report_destroy(&local_ci)
+	if !ci_record_filter_errors(&local_ci, file_path, res.errors, alloc) ||
+	   !emit_problem_object(osink, file_path, local_ci.findings[:], res.truncated, true, alloc) ||
+	   (flush && !out_stream_flush(osink)) {
+		if osink.failed {
+			return report_stdout_error(stderr_w, osink.io_err) if flush else EXIT_USAGE
+		}
+		if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
+		return EXIT_RUNTIME
+	}
+	return EXIT_FALSY
+}
+
+@(private = "file")
+emit_filter_errors_text :: proc(res: ^stury.Filter_Check_Result, file_path: string, max_errors: int, stderr_w: io.Writer, alloc: runtime.Allocator) -> int {
+	for e in res.errors {
+		msg, merr := engine.check_filter_error_message(e, alloc)
+		if merr != nil {
+			if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
+			return EXIT_RUNTIME
+		}
+		if stderr_w.procedure != nil {
+			if file_path != "" {
+				fmt.wprintf(stderr_w, "stury: filter error (%s): %s\n", file_path, msg)
+			} else {
+				fmt.wprintf(stderr_w, "stury: filter error: %s\n", msg)
+			}
+		}
+		delete(msg, alloc)
+	}
+	if res.truncated && max_errors > 0 && len(res.errors) >= max_errors && stderr_w.procedure != nil {
+		if file_path != "" {
+			fmt.wprintf(stderr_w, "stury: %s: more filter errors past --max-errors %d\n", file_path, max_errors)
+		} else {
+			fmt.wprintf(stderr_w, "stury: more filter errors past --max-errors %d\n", max_errors)
+		}
+	}
+	return EXIT_FALSY
+}
+
 @(private)
 run_check_filter :: proc(
 	o: ^Options,
@@ -36,62 +150,16 @@ run_check_filter :: proc(
 		schema.destroy(sc)
 	}
 
-	bl, bl_base_dir, bl_existed, bl_mode, bl_ok := baseline_load_opts(o, stderr_w, alloc)
+	bl, report_base_dir, bl_existed, bl_mode, bl_ok := baseline_load_opts(o, stderr_w, alloc)
 	if !bl_ok { return EXIT_USAGE }
 	defer if bl_mode && !fast_exit { baseline_destroy(&bl) }
-	defer if bl_base_dir != "" && !fast_exit { delete(bl_base_dir, alloc) }
+	defer if report_base_dir != "" && !fast_exit { delete(report_base_dir, alloc) }
 
-	report_base_dir := bl_base_dir
-	report_base_owned := false
-	if !bl_mode {
-		rbd, rbd_ok := resolve_report_base_dir(o, "", stderr_w, alloc)
-		if !rbd_ok { return EXIT_USAGE }
-		report_base_dir = rbd
-		report_base_owned = rbd != ""
-	}
-	defer if report_base_owned && !fast_exit { delete(report_base_dir, alloc) }
-
-	fe, has_fe := engine.entry_of_spec(o.from_spec)
-	cli_dsv := (o.cli_set & {.Delimiter, .Comment, .No_Header, .Ragged, .Lazy_Quotes}) != {}
-	cells := (o.has_from && has_fe && fe.tabular) || (!o.has_from && cli_dsv)
-	fopts := stury.Filter_Check_Options {
-		null_input = o.null_input,
-		raw_input  = o.raw_input,
-		slurp      = o.slurp,
-		cells      = cells,
-		no_header  = o.dsv_in.no_header,
-		infer      = o.infer,
-		max_steps  = int(min(o.budget.steps, u64(max(int)))) if o.budget.steps > 0 else 0,
-		max_errors = 0 if bl_mode else o.max_errors,
-	}
-
-	res: stury.Filter_Check_Result
-	cerr: runtime.Allocator_Error
-	if o.jsonpath {
-		jp_prog, jp_ok, jp_code := compile_jsonpath_cmd(o, ft, stderr_w, alloc, default_src = ft, stdin_override = stdin_override)
-		if !jp_ok { return jp_code }
-		defer if !fast_exit { stury.jsonpath_destroy(jp_prog) }
-		res, cerr = stury.check_jsonpath_filter(jp_prog, sc, fopts, alloc)
-	} else if o.sql {
-		allow_tbls := [1]string{ddl_table}
-		allow_slice := allow_tbls[:] if ddl_table != "" else nil
-		sql_prog, sql_ok, sql_code := compile_sql_cmd(o, ft, stderr_w, alloc, default_src = ft, stdin_override = stdin_override, allow_main_tables = allow_slice)
-		if !sql_ok { return sql_code }
-		defer if !fast_exit { stury.sql_destroy(sql_prog) }
-		res, cerr = stury.check_sql_filter(sql_prog, sc, fopts, alloc)
-	} else {
-		fo := o^
-		fo.filter = o.check_filter
-		jq_prog, cok, ccode := compile_jq_cmd(&fo, stderr_w, alloc, stdin_override)
-		if !cok { return ccode }
-		defer if !fast_exit { jq.destroy_program(jq_prog) }
-		wrap := stury.Jq_Program{prog = jq_prog}
-		res, cerr = stury.check_jq_filter(&wrap, sc, fopts, alloc)
-	}
-	if cerr != nil {
-		fmt.wprintln(stderr_w, "stury: error: out of memory")
-		return EXIT_RUNTIME
-	}
+	fopts := make_filter_check_opts(o, o.cli_set, bl_mode)
+	fo := o^
+	fo.filter = o.check_filter
+	res, ccode, cok := compile_and_check_filter(&fo, ft, ft, ddl_table, sc, fopts, stderr_w, alloc, stdin_override = stdin_override, fast_exit = fast_exit)
+	if !cok { return ccode }
 	defer if !fast_exit { stury.filter_check_result_destroy(&res) }
 
 	if is_ci_report(o.report) || bl_mode {
@@ -125,34 +193,12 @@ run_check_filter :: proc(
 	}
 
 	if o.report == .Problem {
-		ci_rep: CI_Report
-		ci_report_init(&ci_rep, alloc)
-		defer ci_report_destroy(&ci_rep)
 		osink: Out_Stream
 		out_stream_init_stdout(&osink, stdout_w, o, rctx)
-		if !ci_record_filter_errors(&ci_rep, "", res.errors, alloc) ||
-		   !emit_problem_object(&osink, "", ci_rep.findings[:], res.truncated, true, alloc) ||
-		   !out_stream_flush(&osink) {
-			if osink.failed { return report_stdout_error(stderr_w, osink.io_err) }
-			fmt.wprintln(stderr_w, "stury: error: out of memory")
-			return EXIT_RUNTIME
-		}
-		return EXIT_FALSY
+		return emit_filter_problem(&osink, "", &res, true, stderr_w, alloc)
 	}
 
-	for e in res.errors {
-		msg, merr := engine.check_filter_error_message(e, alloc)
-		if merr != nil {
-			fmt.wprintln(stderr_w, "stury: error: out of memory")
-			return EXIT_RUNTIME
-		}
-		fmt.wprintf(stderr_w, "stury: filter error: %s\n", msg)
-		delete(msg, alloc)
-	}
-	if res.truncated && o.max_errors > 0 && len(res.errors) >= o.max_errors {
-		fmt.wprintf(stderr_w, "stury: more filter errors past --max-errors %d\n", o.max_errors)
-	}
-	return EXIT_FALSY
+	return emit_filter_errors_text(&res, "", o.max_errors, stderr_w, alloc)
 }
 
 // Static filter check for one file matched by a `[[filters]]` rule in `stury.toml`.
@@ -178,13 +224,10 @@ check_config_filter_file :: proc(
 	schema_path := o.schema_file if .Schema in o.cli_set else fl.schema_path
 	schema_disp := o.schema_file if .Schema in o.cli_set else fl.schema_raw
 	if o.explain_config && stderr_w.procedure != nil {
-		lang_s := "sql" if fl.lang == .Sql else ("jsonpath" if fl.lang == .Jsonpath else "jq")
-		fmt.wprintf(stderr_w, "%s: filter lang=%s, schema=%s (filter #%d)\n", hit.path, lang_s, schema_disp, hit.filter_idx + 1)
+		fmt.wprintf(stderr_w, "%s: filter lang=%s, schema=%s (filter #%d)\n", hit.path, FILTER_LANG_CHOICES[int(fl.lang)], schema_disp, hit.filter_idx + 1)
 	}
 	fo.schema_file = schema_path
-	if fl.has_schema_ref && .Schema_Ref not_in o.cli_set { fo.schema_ref = fl.schema_ref }
-	if fl.has_schema_draft && .Schema_Draft not_in o.cli_set { fo.schema_draft = fl.schema_draft }
-	if fl.has_format_assert && .Format_Assert not_in o.cli_set { fo.format_assert = fl.format_assert }
+	apply_compiled_schema_opts(&fo, &fl.schema_opts, o.cli_set)
 	fo.jsonpath = o.jsonpath || (fl.lang == .Jsonpath)
 	fo.sql = o.sql || (fl.lang == .Sql)
 	fo.from_file = true
@@ -225,59 +268,10 @@ check_config_filter_file :: proc(
 		if sc_owned && sc != nil { schema.destroy(sc) }
 	}
 
-	fe, has_fe := engine.entry_of_spec(fo.from_spec)
-	cli_dsv := (o.cli_set & {.Delimiter, .Comment, .No_Header, .Ragged, .Lazy_Quotes}) != {}
-	cells := (fo.has_from && has_fe && fe.tabular) || (!fo.has_from && (cli_dsv || (fl.has_no_header && fl.no_header)))
 	bl_mode := o.baseline_file != "" || o.update_baseline_file != ""
-	fopts := stury.Filter_Check_Options{
-		null_input = fo.null_input,
-		raw_input  = fo.raw_input,
-		slurp      = fo.slurp,
-		cells      = cells,
-		no_header  = fo.dsv_in.no_header,
-		infer      = fo.infer,
-		max_steps  = int(min(fo.budget.steps, u64(max(int)))) if fo.budget.steps > 0 else 0,
-		max_errors = 0 if bl_mode else fo.max_errors,
-	}
-
-	res: stury.Filter_Check_Result
-	cerr: runtime.Allocator_Error
-	if fo.jsonpath {
-		jp_prog, jp_ok, jp_code := compile_jsonpath_cmd(&fo, hit.path, stderr_w, alloc, ci_rep = ci_rep)
-		if !jp_ok { return jp_code, jp_code == EXIT_USAGE }
-		defer stury.jsonpath_destroy(jp_prog)
-		res, cerr = stury.check_jsonpath_filter(jp_prog, sc, fopts, alloc)
-	} else if fo.sql {
-		ddl_tbls := [1]string{ddl_table}
-		allow_tbls := ddl_tbls[:] if ddl_table != "" else nil
-		sql_prog, sql_ok, sql_code := compile_sql_cmd(&fo, hit.path, stderr_w, alloc, ci_rep = ci_rep, allow_main_tables = allow_tbls)
-		if !sql_ok { return sql_code, sql_code == EXIT_USAGE }
-		defer stury.sql_destroy(sql_prog)
-		res, cerr = stury.check_sql_filter(sql_prog, sc, fopts, alloc)
-	} else {
-		jq_prog, cok, ccode := compile_jq_cmd(&fo, stderr_w, alloc)
-		if !cok {
-			if ci_rep != nil && ccode == EXIT_COMPILE {
-				_ = ci_report_push(ci_rep, {
-					code       = "filter.compile",
-					rule_name  = "Filter compile error",
-					level      = .Error,
-					file       = hit.path,
-					detail_key = "jq compile error",
-					message    = "jq compile error",
-					exit_code  = EXIT_COMPILE,
-				})
-			}
-			return ccode, ccode == EXIT_USAGE
-		}
-		defer jq.destroy_program(jq_prog)
-		wrap := stury.Jq_Program{prog = jq_prog}
-		res, cerr = stury.check_jq_filter(&wrap, sc, fopts, alloc)
-	}
-	if cerr != nil {
-		if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
-		return EXIT_RUNTIME, false
-	}
+	fopts := make_filter_check_opts(&fo, o.cli_set, bl_mode, extra_dsv = fl.has_no_header && fl.no_header)
+	res, ccode, cok := compile_and_check_filter(&fo, hit.path, "", ddl_table, sc, fopts, stderr_w, alloc, ci_rep = ci_rep)
+	if !cok { return ccode, ccode == EXIT_USAGE }
 	defer stury.filter_check_result_destroy(&res)
 
 	if ci_rep != nil {
@@ -311,31 +305,8 @@ check_config_filter_file :: proc(
 	}
 
 	if o.report == .Problem {
-		local_ci: CI_Report
-		ci_report_init(&local_ci, alloc)
-		defer ci_report_destroy(&local_ci)
-		if !ci_record_filter_errors(&local_ci, hit.path, res.errors, alloc) ||
-		   !emit_problem_object(osink, hit.path, local_ci.findings[:], res.truncated, true, alloc) {
-			if osink.failed { return EXIT_USAGE, false }
-			if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
-			return EXIT_RUNTIME, false
-		}
-		return EXIT_FALSY, false
+		return emit_filter_problem(osink, hit.path, &res, false, stderr_w, alloc), false
 	}
 
-	for e in res.errors {
-		msg, merr := engine.check_filter_error_message(e, alloc)
-		if merr != nil {
-			if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
-			return EXIT_RUNTIME, false
-		}
-		if stderr_w.procedure != nil {
-			fmt.wprintf(stderr_w, "stury: filter error (%s): %s\n", hit.path, msg)
-		}
-		delete(msg, alloc)
-	}
-	if res.truncated && o.max_errors > 0 && len(res.errors) >= o.max_errors && stderr_w.procedure != nil {
-		fmt.wprintf(stderr_w, "stury: %s: more filter errors past --max-errors %d\n", hit.path, o.max_errors)
-	}
-	return EXIT_FALSY, false
+	return emit_filter_errors_text(&res, hit.path, o.max_errors, stderr_w, alloc), false
 }

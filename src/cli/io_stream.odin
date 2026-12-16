@@ -173,9 +173,20 @@ byte_stream_strip_leading_bom :: proc(bs: ^Byte_Stream) -> os.Error {
 	return nil
 }
 
+@(private = "file")
+byte_stream_take_eof :: proc(bs: ^Byte_Stream, out: ^[dynamic]u8, col_before: ^i64 = nil) -> (has: bool, err: os.Error) {
+	if bs.err != nil || bs.budget_exceeded { return false, bs.err }
+	rem := byte_stream_unread(bs)
+	if len(rem) == 0 { return false, nil }
+	if _, aerr := append(out, ..rem); aerr != nil { return false, aerr }
+	if col_before != nil { col_before^ += i64(len(rem)) }
+	byte_stream_consume(bs, len(rem))
+	return true, nil
+}
+
 // Reads one complete JSON value from a streaming byte source, returning its raw slice in `out`
 // and updating `lines_before` (0-based newline count) and `col_before` (0-based column on the current line).
-byte_stream_next_json_value :: proc(bs: ^Byte_Stream, out: ^[dynamic]u8, lines_before: ^i64, col_before: ^i64 = nil) -> (has: bool, start_line: i64, start_col: i64, err: os.Error) {
+byte_stream_next_json_value :: proc(bs: ^Byte_Stream, out: ^[dynamic]u8, lines_before, col_before: ^i64) -> (has: bool, start_line: i64, start_col: i64, err: os.Error) {
 	byte_stream_compact(bs)
 	clear(out)
 	// Skip leading JSON whitespace.
@@ -185,11 +196,11 @@ byte_stream_next_json_value :: proc(bs: ^Byte_Stream, out: ^[dynamic]u8, lines_b
 		for ws < len(rem) {
 			c := rem[ws]
 			if c == ' ' || c == '\t' || c == '\r' {
-				if col_before != nil { col_before^ += 1 }
+				col_before^ += 1
 				ws += 1
 			} else if c == '\n' {
 				lines_before^ += 1
-				if col_before != nil { col_before^ = 0 }
+				col_before^ = 0
 				ws += 1
 			} else {
 				break
@@ -199,20 +210,17 @@ byte_stream_next_json_value :: proc(bs: ^Byte_Stream, out: ^[dynamic]u8, lines_b
 			byte_stream_consume(bs, ws)
 			rem = byte_stream_unread(bs)
 		}
-		if len(rem) > 0 {
-			break
-		}
+		if len(rem) > 0 { break }
 		if !byte_stream_fill(bs) {
-			return false, lines_before^, col_before^ if col_before != nil else 0, bs.err
+			return false, lines_before^, col_before^, bs.err
 		}
 	}
 
 	start_line = lines_before^
-	start_col = col_before^ if col_before != nil else 0
+	start_col = col_before^
 	first := byte_stream_unread(bs)[0]
 	is_json_delim :: proc "contextless" (c: u8) -> bool {
-		return c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
-			c == '{' || c == '[' || c == '"'
+		return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '{' || c == '[' || c == '"'
 	}
 
 	scan_pos := 0
@@ -227,8 +235,8 @@ byte_stream_next_json_value :: proc(bs: ^Byte_Stream, out: ^[dynamic]u8, lines_b
 				scan_pos += 1
 				if c == '\n' {
 					lines_before^ += 1
-					if col_before != nil { col_before^ = 0 }
-				} else if col_before != nil {
+					col_before^ = 0
+				} else {
 					col_before^ += 1
 				}
 				if in_str {
@@ -258,18 +266,13 @@ byte_stream_next_json_value :: proc(bs: ^Byte_Stream, out: ^[dynamic]u8, lines_b
 				}
 			}
 			if !byte_stream_fill(bs) {
-				if bs.err != nil || bs.budget_exceeded { return false, start_line, start_col, bs.err }
-				rem = byte_stream_unread(bs)
-				if _, aerr := append(out, ..rem); aerr != nil {
-					return false, start_line, start_col, aerr
-				}
-				byte_stream_consume(bs, len(rem))
-				return true, start_line, start_col, nil
+				eof_has, eof_err := byte_stream_take_eof(bs, out)
+				return eof_has, start_line, start_col, eof_err
 			}
 		}
 	} else if first == '"' {
 		scan_pos = 1
-		if col_before != nil { col_before^ += 1 }
+		col_before^ += 1
 		esc := false
 		for {
 			rem := byte_stream_unread(bs)
@@ -278,8 +281,8 @@ byte_stream_next_json_value :: proc(bs: ^Byte_Stream, out: ^[dynamic]u8, lines_b
 				scan_pos += 1
 				if c == '\n' {
 					lines_before^ += 1
-					if col_before != nil { col_before^ = 0 }
-				} else if col_before != nil {
+					col_before^ = 0
+				} else {
 					col_before^ += 1
 				}
 				if esc {
@@ -295,20 +298,15 @@ byte_stream_next_json_value :: proc(bs: ^Byte_Stream, out: ^[dynamic]u8, lines_b
 				}
 			}
 			if !byte_stream_fill(bs) {
-				if bs.err != nil || bs.budget_exceeded { return false, start_line, start_col, bs.err }
-				rem = byte_stream_unread(bs)
-				if _, aerr := append(out, ..rem); aerr != nil {
-					return false, start_line, start_col, aerr
-				}
-				byte_stream_consume(bs, len(rem))
-				return true, start_line, start_col, nil
+				eof_has, eof_err := byte_stream_take_eof(bs, out)
+				return eof_has, start_line, start_col, eof_err
 			}
 		}
 	} else if first == '}' || first == ']' || first == ':' || first == ',' {
 		if _, aerr := append(out, first); aerr != nil {
 			return false, start_line, start_col, aerr
 		}
-		if col_before != nil { col_before^ += 1 }
+		col_before^ += 1
 		byte_stream_consume(bs, 1)
 		return true, start_line, start_col, nil
 	} else {
@@ -322,21 +320,15 @@ byte_stream_next_json_value :: proc(bs: ^Byte_Stream, out: ^[dynamic]u8, lines_b
 					if _, aerr := append(out, ..rem[:scan_pos]); aerr != nil {
 						return false, start_line, start_col, aerr
 					}
-					if col_before != nil { col_before^ += i64(scan_pos) }
+					col_before^ += i64(scan_pos)
 					byte_stream_consume(bs, scan_pos)
 					return true, start_line, start_col, nil
 				}
 				scan_pos += 1
 			}
 			if !byte_stream_fill(bs) {
-				if bs.err != nil || bs.budget_exceeded { return false, start_line, start_col, bs.err }
-				rem = byte_stream_unread(bs)
-				if _, aerr := append(out, ..rem); aerr != nil {
-					return false, start_line, start_col, aerr
-				}
-				if col_before != nil { col_before^ += i64(len(rem)) }
-				byte_stream_consume(bs, len(rem))
-				return true, start_line, start_col, nil
+				eof_has, eof_err := byte_stream_take_eof(bs, out, col_before)
+				return eof_has, start_line, start_col, eof_err
 			}
 		}
 	}
@@ -410,14 +402,8 @@ byte_stream_next_dsv_row :: proc(
 			}
 		}
 		if !byte_stream_fill(bs) {
-			if bs.err != nil || bs.budget_exceeded { return false, start_line, bs.err }
-			rem = byte_stream_unread(bs)
-			if len(rem) == 0 { return false, start_line, nil }
-			if _, aerr := append(out, ..rem); aerr != nil {
-				return false, start_line, aerr
-			}
-			byte_stream_consume(bs, len(rem))
-			return true, start_line, nil
+			eof_has, eof_err := byte_stream_take_eof(bs, out)
+			return eof_has, start_line, eof_err
 		}
 	}
 }
@@ -450,7 +436,7 @@ byte_stream_next_raw_line :: proc(bs: ^Byte_Stream, line_out: ^string) -> (has: 
 }
 
 // Reads next LF- or RS-bounded span for streaming NDJSON/`.Seq` in bounded O(record) memory.
-byte_stream_next_delim_span :: proc(bs: ^Byte_Stream, delim: u8, span_out: ^[]u8, copy_buf: ^[dynamic]u8, skip_blank_leading := false) -> (has: bool, had_delim: bool, err: os.Error) {
+byte_stream_next_delim_span :: proc(bs: ^Byte_Stream, delim: u8, span_out: ^[]u8, copy_buf: ^[dynamic]u8) -> (has: bool, had_delim: bool, err: os.Error) {
 	byte_stream_compact(bs)
 	take_span :: proc(bs: ^Byte_Stream, copy_buf: ^[dynamic]u8, span_out: ^[]u8, data: []u8, consume: int) -> bool {
 		clear(copy_buf)
@@ -464,11 +450,6 @@ byte_stream_next_delim_span :: proc(bs: ^Byte_Stream, delim: u8, span_out: ^[]u8
 	scan_pos := 0
 	for {
 		rem := byte_stream_unread(bs)
-		if skip_blank_leading && scan_pos == 0 {
-			ws := 0
-			for ws < len(rem) && (rem[ws] == ' ' || rem[ws] == '\t' || rem[ws] == '\r' || rem[ws] == '\n') { ws += 1 }
-			if ws > 0 { byte_stream_consume(bs, ws); rem = byte_stream_unread(bs) }
-		}
 		if len(rem) > 0 {
 			if delim == '\n' {
 				if rel := bytes.index_byte(rem[scan_pos:], '\n'); rel >= 0 {
@@ -669,12 +650,11 @@ byte_stream_decompress_if_needed :: proc(
 	disp: string,
 	max_memory: u64,
 	stderr_w: io.Writer,
-	is_binary := false,
 	path := "",
 	opts: ^Options = nil,
 	spec_hint: engine.Spec = nil,
 ) -> (ok: bool, comp_err: bool) {
-	path_comp, skip_auto_sniff := auto_sniff_compression_policy(path, is_binary)
+	path_comp, skip_auto_sniff := auto_sniff_compression_policy(path, false)
 	decomp_mode := opts.decompress if opts != nil else Decompress_Mode.Auto
 	zstd_dict := opts.zstd_dict if opts != nil else nil
 	enc := opts.encoding if opts != nil else engine.Encoding.Auto

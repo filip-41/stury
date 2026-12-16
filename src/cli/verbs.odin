@@ -4,7 +4,6 @@ import "base:runtime"
 import "core:bytes"
 import "core:fmt"
 import "core:io"
-import "core:os"
 import "core:strings"
 import "stury:engine"
 import "stury:lib/core/tape"
@@ -83,12 +82,9 @@ commit_file_output :: proc(
 				}
 			} else if ip.stage != nil {
 				if err := in_place_stage_write(ip.stage, path, write_data, pre_digest, has_pre_digest, alloc); err != nil {
-					fmt.wprintf(stderr_w, "stury: error: Could not write %s: %s\n", path, os.error_string(err))
+					fmt.wprintf(stderr_w, "stury: error: Could not write %s: %s\n", path, format_os_error(err))
 					return EXIT_USAGE
 				}
-			} else if err := atomic_write_file(path, write_data, alloc); err != nil {
-				fmt.wprintf(stderr_w, "stury: error: Could not write %s: %s\n", path, os.error_string(err))
-				return EXIT_USAGE
 			}
 			if changed != nil { changed^ = true }
 		} else {

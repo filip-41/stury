@@ -8,6 +8,7 @@ import "stury:engine"
 import "stury:lang/jq"
 import "stury:lib/core/tape"
 import "stury:lib/query"
+import "stury:stury"
 
 @(private)
 edit_raw_file :: proc(
@@ -621,8 +622,7 @@ edit_slurp_records :: proc(
 				if len(gap) > 0 {
 					append(&out, ..gap)
 				} else if e.family == .Yaml {
-					if len(out) > 0 && out[len(out) - 1] != '\n' { append(&out, '\n') }
-					if !yaml_has_doc_start(pt.bytes) { append(&out, "---\n") }
+					_ = append_yaml_doc_sep(&out, pt.bytes, check_end = false)
 				} else if eff_fr == .Concatenated && e.family == .Json && json_needs_sep(out[:], pt.bytes) {
 					append(&out, ' ')
 				}
@@ -638,8 +638,7 @@ edit_slurp_records :: proc(
 					if len(out) > 0 && out[len(out) - 1] != '\n' { append(&out, '\n') }
 					append(&out, 0x1e)
 				} else if e.family == .Yaml {
-					if len(out) > 0 && out[len(out) - 1] != '\n' { append(&out, '\n') }
-					if !yaml_has_doc_start(pt.bytes) { append(&out, "---\n") }
+					_ = append_yaml_doc_sep(&out, pt.bytes, check_end = false)
 				} else if !e.binary {
 					if len(out) > 0 && out[len(out) - 1] != '\n' { append(&out, sep_nl) }
 				}
@@ -700,12 +699,12 @@ run_edit :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 	}
 	defer if !fast_exit { shared_query_destroy(sh) }
 
-	worker, wok := new_query_worker(sh, alloc, true)
+	worker, wok := stury.session_new_worker(&sh.session, alloc)
 	if !wok {
 		fmt.wprintln(stderr_w, "stury: error: out of memory")
 		return EXIT_RUNTIME
 	}
-	defer if !fast_exit { free_query_worker(worker) }
+	defer if !fast_exit { stury.session_free_worker(worker) }
 
 	vci: Verb_CI_Ctx
 	ci_ptr, vci_ok := verb_ci_ctx_init(&vci, o, o.check && is_ci_report(o.report), "stury edit --check", stderr_w, alloc)

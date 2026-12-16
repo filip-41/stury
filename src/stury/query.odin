@@ -27,7 +27,7 @@ Query_Error :: enum u8 {
 	Bad_Option,
 }
 
-Jq_Run_Options :: struct {
+Query_Options :: struct {
 	want_paths:      bool,
 	read:            tape.Options,
 	budget:          tape.Budget,
@@ -38,14 +38,18 @@ Jq_Run_Options :: struct {
 	pos:             []Session_Pos,
 	aux:             []engine.Aux_Source,
 	build_config:    string,
+	embed_host:      ^query.Embed_Host,
+	namespaces:      []Xpath_Ns_Binding,
+	fold:            bool,
 	hooks:           Session_Hooks,
 	stats:           ^engine.Exec_Stats,
 }
 
-Jq_Run_Result :: struct {
+Query_Result :: struct {
 	err:           Query_Error,
 	emitted:       u64,
 	read_err:      tape.Error,
+	edit_err:      ops_edit.Error,
 	message:       string,
 	message_owned: bool,
 	cancelled:     bool,
@@ -53,7 +57,7 @@ Jq_Run_Result :: struct {
 	allocator:     runtime.Allocator,
 }
 
-jq_run_result_destroy :: proc(res: ^Jq_Run_Result) {
+query_result_destroy :: proc(res: ^Query_Result) {
 	if res == nil {
 		return
 	}
@@ -63,111 +67,9 @@ jq_run_result_destroy :: proc(res: ^Jq_Run_Result) {
 	res^ = {}
 }
 
-Jsonpath_Eval_Options :: struct {
-	want_paths:      bool,
-	read:            tape.Options,
-	budget:          tape.Budget,
-	framing:         engine.Framing,
-	cancel:          ^u32,
-	budget_exceeded: ^i32,
-	hooks:           Session_Hooks,
-	stats:           ^engine.Exec_Stats,
-}
-
-Jsonpath_Eval_Result :: struct {
-	err:      Query_Error,
-	emitted:  u64,
-	read_err: tape.Error,
-}
-
-Jq_Emit_Proc :: #type proc(ctx: rawptr, json_bytes: []u8) -> bool
+Query_Emit_Proc :: #type proc(ctx: rawptr, json_bytes: []u8) -> bool
 
 Jsonpath_Emit_Proc :: #type proc(ctx: rawptr, json_bytes: []u8, norm_path: string) -> bool
-
-Sql_Eval_Options :: struct {
-	want_paths:      bool,
-	read:            tape.Options,
-	budget:          tape.Budget,
-	framing:         engine.Framing,
-	vars:            []Session_Var,
-	aux:             []engine.Aux_Source,
-	cancel:          ^u32,
-	budget_exceeded: ^i32,
-	embed_host:      ^query.Embed_Host,
-	hooks:           Session_Hooks,
-	stats:           ^engine.Exec_Stats,
-}
-
-Sql_Eval_Result :: struct {
-	err:           Query_Error,
-	emitted:       u64,
-	read_err:      tape.Error,
-	message:       string,
-	message_owned: bool,
-	allocator:     runtime.Allocator,
-}
-
-sql_eval_result_destroy :: proc(res: ^Sql_Eval_Result) {
-	if res == nil {
-		return
-	}
-	if res.message_owned && len(res.message) > 0 {
-		delete(res.message, res.allocator)
-	}
-	res^ = {}
-}
-
-Sql_Emit_Proc :: #type proc(ctx: rawptr, json_bytes: []u8) -> bool
-
-Xpath_Eval_Options :: struct {
-	read:       tape.Options,
-	budget:     tape.Budget,
-	namespaces: []Xpath_Ns_Binding,
-	fold:       bool,
-	cancel:     ^u32,
-}
-
-Xpath_Eval_Result :: struct {
-	err:           Query_Error,
-	emitted:       u64,
-	read_err:      tape.Error,
-	message:       string,
-	message_owned: bool,
-	allocator:     runtime.Allocator,
-}
-
-xpath_eval_result_destroy :: proc(res: ^Xpath_Eval_Result) {
-	if res == nil {
-		return
-	}
-	if res.message_owned && len(res.message) > 0 {
-		delete(res.message, res.allocator)
-	}
-	res^ = {}
-}
-
-Xpath_Emit_Proc :: #type proc(ctx: rawptr, json_bytes: []u8) -> bool
-
-@(private)
-merge_budget :: proc "contextless" (base, override: tape.Budget) -> tape.Budget {
-	b := base
-	if override.depth != 0 {
-		b.depth = override.depth
-	}
-	if override.nodes != 0 {
-		b.nodes = override.nodes
-	}
-	if override.memory != 0 {
-		b.memory = override.memory
-	}
-	if override.steps != 0 {
-		b.steps = override.steps
-	}
-	if override.expansion != 0 {
-		b.expansion = override.expansion
-	}
-	return b
-}
 
 @(private)
 clamp_depth :: #force_inline proc "contextless" (d: u32) -> int {
@@ -189,7 +91,7 @@ query_route :: proc(
 	where_mode := false,
 ) -> (eff_read: tape.Options, dec: engine.Decision) {
 	eff_read = read
-	eff_read.budget = merge_budget(read.budget, budget)
+	eff_read.budget = tape.merge_budget(read.budget, budget)
 	route_opts := engine.Route_Options {
 		runner                    = eff_read.runner,
 		dups                      = eff_read.dups,
@@ -233,17 +135,17 @@ extract_query_outcome :: proc(
 }
 
 // Runs compiled jq program `prog` against `src` in `spec` using `Query_Session` routing and emits compact JSON outputs to `emit`.
-// Caller frees any owned error message with `jq_run_result_destroy(&res)`.
+// Caller frees any owned error message with `query_result_destroy(&res)`.
 @(require_results)
 jq_run :: proc(
 	prog: ^Jq_Program,
 	src: []u8,
 	spec: Spec,
-	emit: Jq_Emit_Proc,
+	emit: Query_Emit_Proc,
 	emit_ctx: rawptr = nil,
-	opts := Jq_Run_Options{},
+	opts := Query_Options{},
 	allocator := context.allocator,
-) -> (res: Jq_Run_Result) {
+) -> (res: Query_Result) {
 	res.allocator = allocator
 	if prog == nil || prog.prog == nil || !prog.has_plan {
 		res.err, res.message = .Bad_Option, "nil jq program"
@@ -260,9 +162,9 @@ jq_run :: proc(
 
 	track_stats := opts.stats != nil
 	t_all := engine.stats_tick_now() if track_stats else {}
-	merged_budget := merge_budget(opts.read.budget, opts.budget)
+	merged_budget := tape.merge_budget(opts.read.budget, opts.budget)
 	t_read := engine.stats_tick_now() if track_stats else {}
-	eff_src, _, owned_src, derr := engine.maybe_decompress(src, spec, {max_output = engine.decompress_limit(merged_budget)}, allocator)
+	eff_src, _, owned_src, derr := engine.maybe_decompress(src, spec, engine.decompress_opts_for_budget(merged_budget), allocator)
 	if derr != .None {
 		res.err, res.read_err = decompress_query_err(derr)
 		return res
@@ -315,7 +217,7 @@ jq_run :: proc(
 		opts.stats.plan_ms += engine.stats_tick_ms(t_plan)
 	}
 
-	w, wok := session_new_worker(&s, s.locked_alloc, true)
+	w, wok := session_new_worker(&s, s.locked_alloc)
 	if !wok {
 		res.err = .Exceeded if merged_budget.memory > 0 else .No_Memory
 		return res
@@ -372,23 +274,24 @@ jsonpath_eval :: proc(
 	spec: Spec,
 	emit: Jsonpath_Emit_Proc,
 	emit_ctx: rawptr = nil,
-	opts := Jsonpath_Eval_Options{},
+	opts := Query_Options{},
 	allocator := context.allocator,
-) -> (res: Jsonpath_Eval_Result) {
+) -> (res: Query_Result) {
+	res.allocator = allocator
 	if _, ok := engine.entry_of_spec(spec); prog == nil || !ok {
-		res.err = .Bad_Option
+		res.err, res.message = .Bad_Option, "invalid jsonpath program or format spec"
 		return res
 	}
 	if opts.cancel != nil && intrinsics.atomic_load_explicit(opts.cancel, .Relaxed) != 0 {
-		res.err = .Stopped
+		res.err, res.cancelled = .Stopped, true
 		return res
 	}
 
 	track_stats := opts.stats != nil
 	t_all := engine.stats_tick_now() if track_stats else {}
-	merged_budget := merge_budget(opts.read.budget, opts.budget)
+	merged_budget := tape.merge_budget(opts.read.budget, opts.budget)
 	t_read := engine.stats_tick_now() if track_stats else {}
-	eff_src, _, owned_src, derr := engine.maybe_decompress(src, spec, {max_output = engine.decompress_limit(merged_budget)}, allocator)
+	eff_src, _, owned_src, derr := engine.maybe_decompress(src, spec, engine.decompress_opts_for_budget(merged_budget), allocator)
 	if derr != .None {
 		res.err, res.read_err = decompress_query_err(derr)
 		return res
@@ -419,7 +322,7 @@ jsonpath_eval :: proc(
 	}, allocator)
 	defer session_destroy(&s)
 
-	w, wok := session_new_worker(&s, s.locked_alloc, true)
+	w, wok := session_new_worker(&s, s.locked_alloc)
 	if !wok {
 		res.err = .Exceeded if merged_budget.memory > 0 else .No_Memory
 		return res
@@ -436,29 +339,33 @@ jsonpath_eval :: proc(
 	if track_stats {
 		opts.stats.elapsed_ms += engine.stats_tick_ms(t_all)
 	}
-	qerr, rerr, _, _ := extract_query_outcome(&s, w, eres, merged_budget, allocator, want_msg = false)
-	return {err = qerr, emitted = eres.emitted, read_err = rerr}
+	res.emitted = eres.emitted
+	res.err, res.read_err, res.message, res.message_owned = extract_query_outcome(&s, w, eres, merged_budget, allocator)
+	if eres.err == .Stopped {
+		res.cancelled = (s.merge.cancelled || w.cancelled) && opts.cancel != nil && intrinsics.atomic_load_explicit(opts.cancel, .Relaxed) != 0
+	}
+	return res
 }
 
 // Evaluates compiled stateless SQL `prog` against `src` in `spec` using `Query_Session` routing,
-// emitting compact JSON row objects to `emit`. Caller frees owned error text with `sql_eval_result_destroy(&res)`.
+// emitting compact JSON row objects to `emit`. Caller frees owned error text with `query_result_destroy(&res)`.
 @(require_results)
 sql_eval :: proc(
 	prog: ^Sql_Program,
 	src: []u8,
 	spec: Spec,
-	emit: Sql_Emit_Proc,
+	emit: Query_Emit_Proc,
 	emit_ctx: rawptr = nil,
-	opts := Sql_Eval_Options{},
+	opts := Query_Options{},
 	allocator := context.allocator,
-) -> (res: Sql_Eval_Result) {
+) -> (res: Query_Result) {
 	res.allocator = allocator
 	if _, ok := engine.entry_of_spec(spec); prog == nil || !ok {
 		res.err, res.message = .Bad_Option, "invalid sql program or format spec"
 		return res
 	}
 	if opts.cancel != nil && intrinsics.atomic_load_explicit(opts.cancel, .Relaxed) != 0 {
-		res.err = .Stopped
+		res.err, res.cancelled = .Stopped, true
 		return res
 	}
 
@@ -468,9 +375,9 @@ sql_eval :: proc(
 	is_framed := opts.framing == .Lines || opts.framing == .Seq || opts.framing == .Elements || opts.framing == .Members
 	plan := sql.plan_for_framing(prog, is_framed)
 
-	merged_budget := merge_budget(opts.read.budget, opts.budget)
+	merged_budget := tape.merge_budget(opts.read.budget, opts.budget)
 	t_read := engine.stats_tick_now() if track_stats else {}
-	eff_src, _, owned_src, derr := engine.maybe_decompress(src, spec, {max_output = engine.decompress_limit(merged_budget)}, allocator)
+	eff_src, _, owned_src, derr := engine.maybe_decompress(src, spec, engine.decompress_opts_for_budget(merged_budget), allocator)
 	if derr != .None {
 		res.err, res.read_err = decompress_query_err(derr)
 		return res
@@ -514,7 +421,7 @@ sql_eval :: proc(
 		opts.stats.plan_ms += engine.stats_tick_ms(t_plan)
 	}
 
-	w, wok := session_new_worker(&s, s.locked_alloc, true)
+	w, wok := session_new_worker(&s, s.locked_alloc)
 	if !wok {
 		res.err = s.merge.err_query_kind if (s.merge.has_err && s.merge.err_query_kind != .None) else (.Exceeded if merged_budget.memory > 0 else .No_Memory)
 		if s.merge.err_msg != "" {
@@ -576,7 +483,7 @@ sql_eval :: proc(
 Xpath_Api_Bridge :: struct {
 	h:       ^query.Heap,
 	buf:     [dynamic]u8,
-	emit:    Xpath_Emit_Proc,
+	emit:    Query_Emit_Proc,
 	ctx:     rawptr,
 	emitted: u64,
 	werr:    Query_Error,
@@ -607,29 +514,29 @@ xpath_api_cb :: proc(data: rawptr, v: query.Value) -> bool {
 }
 
 // Evaluates compiled XPath 1.0 `prog` against `src` in `spec`, emitting compact JSON values to `emit`.
-// Caller frees any owned error message with `xpath_eval_result_destroy(&res)`.
+// Caller frees any owned error message with `query_result_destroy(&res)`.
 @(require_results)
 xpath_eval :: proc(
 	prog: ^Xpath_Program,
 	src: []u8,
 	spec: Spec,
-	emit: Xpath_Emit_Proc,
+	emit: Query_Emit_Proc,
 	emit_ctx: rawptr = nil,
-	opts := Xpath_Eval_Options{},
+	opts := Query_Options{},
 	allocator := context.allocator,
-) -> (res: Xpath_Eval_Result) {
+) -> (res: Query_Result) {
 	res.allocator = allocator
 	if _, ok := engine.entry_of_spec(spec); prog == nil || !ok {
 		res.err, res.message = .Bad_Option, "invalid xpath program or format spec"
 		return res
 	}
 	if opts.cancel != nil && intrinsics.atomic_load_explicit(opts.cancel, .Relaxed) != 0 {
-		res.err = .Stopped
+		res.err, res.cancelled = .Stopped, true
 		return res
 	}
 
-	merged_budget := merge_budget(opts.read.budget, opts.budget)
-	eff_src, _, owned_src, derr := engine.maybe_decompress(src, spec, {max_output = engine.decompress_limit(merged_budget)}, allocator)
+	merged_budget := tape.merge_budget(opts.read.budget, opts.budget)
+	eff_src, _, owned_src, derr := engine.maybe_decompress(src, spec, engine.decompress_opts_for_budget(merged_budget), allocator)
 	if derr != .None {
 		res.err, res.read_err = decompress_query_err(derr)
 		return res
@@ -674,7 +581,7 @@ xpath_eval :: proc(
 	bridge.buf.allocator = query.heap_allocator(&h)
 	defer delete(bridge.buf)
 
-	end, emsg := xpath.eval(prog, &h, &doc, d_block, tape.ROOT, xpath_api_cb, &bridge, {
+	qerr, emsg := xpath_eval_doc(prog, &h, &doc, d_block, xpath_api_cb, &bridge, {
 		fold       = opts.fold,
 		namespaces = opts.namespaces,
 		budget     = merged_budget,
@@ -685,28 +592,14 @@ xpath_eval :: proc(
 		res.err = bridge.werr
 		return res
 	}
-	switch end {
-	case .Done:    res.err = .None
-	case .Stopped: res.err = .Stopped
-	case .Tainted: res.err = .Tainted
-	case .Exceeded:
-		if (h.err.kind == .Memory || emsg == "out of memory") && merged_budget.memory == 0 {
-			res.err = .No_Memory
-		} else {
-			res.err = .Exceeded
+	res.err = qerr
+	if (qerr == .Exceeded || qerr == .Failed) && len(emsg) > 0 {
+		if cl, cerr := strings.clone(emsg, allocator); cerr == nil && len(cl) > 0 {
+			res.message, res.message_owned = cl, true
 		}
-		if len(emsg) > 0 {
-			if cl, cerr := strings.clone(emsg, allocator); cerr == nil && len(cl) > 0 {
-				res.message, res.message_owned = cl, true
-			}
-		}
-	case .Failed:
-		res.err = .Failed
-		if len(emsg) > 0 {
-			if cl, cerr := strings.clone(emsg, allocator); cerr == nil && len(cl) > 0 {
-				res.message, res.message_owned = cl, true
-			}
-		}
+	}
+	if qerr == .Stopped && opts.cancel != nil && intrinsics.atomic_load_explicit(opts.cancel, .Relaxed) != 0 {
+		res.cancelled = true
 	}
 	return res
 }
@@ -724,7 +617,7 @@ xpath_eval_doc :: proc(
 	d_block: ^query.Doc_Block,
 	emit: Xpath_Value_Emit_Proc,
 	emit_ctx: rawptr = nil,
-	opts := Xpath_Eval_Options{},
+	opts := Query_Options{},
 ) -> (err: Query_Error, msg: string) {
 	if prog == nil || h == nil || doc == nil {
 		return .Bad_Option, "invalid xpath evaluation arguments"
@@ -808,24 +701,6 @@ map_exec_error :: proc "contextless" (eres: engine.Exec_Result, inner: Query_Err
 	return .Failed
 }
 
-Overlay_Apply_Jq_Result :: struct {
-	qerr:          Query_Error,
-	edit_err:      ops_edit.Error,
-	message:       string,
-	message_owned: bool,
-	allocator:     runtime.Allocator,
-}
-
-overlay_apply_jq_result_destroy :: proc(res: ^Overlay_Apply_Jq_Result) {
-	if res == nil {
-		return
-	}
-	if res.message_owned && len(res.message) > 0 {
-		delete(res.message, res.allocator)
-	}
-	res^ = {}
-}
-
 // Evaluates compiled jq update program `prog` against the current state of `ov` (preserving document-origin
 // provenance) and reconciles the single resulting value back onto `ov`.
 @(require_results)
@@ -834,14 +709,14 @@ overlay_apply_jq :: proc(
 	prog: ^Jq_Program,
 	budget := tape.Budget{},
 	allocator := context.allocator,
-) -> (res: Overlay_Apply_Jq_Result) {
+) -> (res: Query_Result) {
 	res.allocator = allocator
 	if ov == nil || ov.base == nil {
-		res.qerr, res.message = .Bad_Option, "overlay_apply_jq requires an initialized overlay"
+		res.err, res.message = .Bad_Option, "overlay_apply_jq requires an initialized overlay"
 		return res
 	}
 	if prog == nil || prog.prog == nil {
-		res.qerr, res.message = .Bad_Option, "nil jq program"
+		res.err, res.message = .Bad_Option, "nil jq program"
 		return res
 	}
 
@@ -851,7 +726,7 @@ overlay_apply_jq :: proc(
 
 	orig_base := ov.base
 	if len(orig_base.nodes) == 0 {
-		res.qerr, res.message = .Failed, "overlay base document is empty"
+		res.err, res.message = .Failed, "overlay base document is empty"
 		return res
 	}
 
@@ -869,13 +744,13 @@ overlay_apply_jq :: proc(
 		if ost != .Ok {
 			e := query.take_error(&h)
 			defer query.destroy_error(&h, &e)
-			res.qerr = .Exceeded if (e.kind == .Memory && budget.memory > 0) else (.No_Memory if e.kind == .Memory else .Failed)
+			res.err = .Exceeded if (e.kind == .Memory && budget.memory > 0) else (.No_Memory if e.kind == .Memory else .Failed)
 			return res
 		}
 		db_keep, dok := query.overlay_base_root(ov_val)
 		if !dok {
 			query.release(&h, ov_val)
-			res.qerr, res.message = .Failed, "failed to prepare overlay evaluation view"
+			res.err, res.message = .Failed, "failed to prepare overlay evaluation view"
 			return res
 		}
 		keep_ref = db_keep
@@ -884,13 +759,13 @@ overlay_apply_jq :: proc(
 	} else {
 		ov_val, tmp_ov, ost := query.overlay_from_doc(&h, orig_base^, doc_owned = false)
 		if ost != .Ok {
-			res.qerr = .Exceeded if budget.memory > 0 else .No_Memory
+			res.err = .Exceeded if budget.memory > 0 else .No_Memory
 			return res
 		}
 		keep_ref = ov_val
 		doc_inp, dok := query.overlay_base_root(ov_val)
 		if !dok {
-			res.qerr, res.message = .Failed, "failed to prepare base document view"
+			res.err, res.message = .Failed, "failed to prepare base document view"
 			return res
 		}
 		inp = doc_inp
@@ -928,20 +803,20 @@ overlay_apply_jq :: proc(
 
 	end := jq.run_value(&run, inp, collect_cb, &cctx)
 	if cctx.oom {
-		res.qerr = .No_Memory
+		res.err = .No_Memory
 		return res
 	}
 	switch end {
 	case .Done:
 	case .Stopped:
 		if len(cctx.outs) > 1 {
-			res.qerr, res.message = .Failed, "jq update filter must produce exactly 1 output"
+			res.err, res.message = .Failed, "jq update filter must produce exactly 1 output"
 			return res
 		}
-		res.qerr = .Stopped
+		res.err = .Stopped
 		return res
 	case .Halted:
-		res.qerr = .Halted
+		res.err = .Halted
 		hs := jq.run_halt(&run)
 		if msg := session_format_halt_text(&h, hs, allocator); len(msg) > 0 {
 			res.message, res.message_owned = msg, true
@@ -950,17 +825,17 @@ overlay_apply_jq :: proc(
 		}
 		return res
 	case .Tainted:
-		res.qerr, res.message = .Tainted, "partial document read miss"
+		res.err, res.message = .Tainted, "partial document read miss"
 		return res
 	case .Failed:
 		e := query.take_error(&h)
 		defer query.destroy_error(&h, &e)
 		if e.kind == .Budget || e.kind == .Depth || (e.kind == .Memory && budget.memory > 0) {
-			res.qerr = .Exceeded
+			res.err = .Exceeded
 		} else if e.kind == .Memory {
-			res.qerr = .No_Memory
+			res.err = .No_Memory
 		} else {
-			res.qerr = .Failed
+			res.err = .Failed
 		}
 		if msg := jq.error_message(&h, &e, allocator); len(msg) > 0 {
 			res.message, res.message_owned = msg, true
@@ -973,7 +848,7 @@ overlay_apply_jq :: proc(
 	}
 
 	if len(cctx.outs) != 1 {
-		res.qerr, res.message = .Failed, "jq update filter must produce exactly 1 output"
+		res.err, res.message = .Failed, "jq update filter must produce exactly 1 output"
 		return res
 	}
 	ov.base = reconcile_base

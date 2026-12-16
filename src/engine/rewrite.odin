@@ -21,7 +21,6 @@ html_rewriter_end :: html.rewriter_end
 
 html_element_tag_name :: html.element_tag_name
 html_element_set_tag_name :: html.element_set_tag_name
-html_element_has_attr :: html.element_has_attr
 html_element_get_attr :: html.element_get_attr
 html_element_set_attr :: html.element_set_attr
 html_element_remove_attr :: html.element_remove_attr

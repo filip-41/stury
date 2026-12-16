@@ -65,10 +65,6 @@ jq_compile :: proc(src: string, opts: jq.Compile_Options = {}, allocator := cont
 	return wrap_jq_program(inner, errs, allocator)
 }
 
-jq_compile_with_joins :: proc(src: string, opts: jq.Compile_Options = {}, allocator := context.allocator) -> (prog: ^Jq_Program, errors: []jq.Compile_Error) {
-	return jq_compile(src, opts, allocator)
-}
-
 jq_destroy :: proc(prog: ^Jq_Program) {
 	if prog == nil {
 		return

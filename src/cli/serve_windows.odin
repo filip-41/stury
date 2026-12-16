@@ -40,38 +40,12 @@ SERVE_WIN_SDDL_REVISION_1 :: windows.DWORD(1)
 @(private = "file")
 SERVE_WIN_ERROR_OPERATION_ABORTED :: windows.DWORD(995)
 
-@(private = "file")
-Serve_Win_Ctrl_State :: struct {
-	installed: bool,
-}
-
 @(private = "file", optimization_mode = "favor_size")
 serve_win_ctrl_handler :: proc "system" (kind: windows.DWORD) -> windows.BOOL {
 	if kind != windows.CTRL_C_EVENT && kind != windows.CTRL_BREAK_EVENT {
 		return false
 	}
 	sync.atomic_store(&serve_stop_flag, 1)
-	return true
-}
-
-@(private = "file", optimization_mode = "favor_size")
-serve_win_install_ctrl :: proc() -> (st: Serve_Win_Ctrl_State) {
-	if windows.SetConsoleCtrlHandler(serve_win_ctrl_handler, true) {
-		st.installed = true
-	}
-	return st
-}
-
-@(private = "file", optimization_mode = "favor_size")
-serve_win_restore_ctrl :: proc(st: ^Serve_Win_Ctrl_State) {
-	if st != nil && st.installed {
-		_ = windows.SetConsoleCtrlHandler(serve_win_ctrl_handler, false)
-		st.installed = false
-	}
-}
-
-@(private, optimization_mode = "favor_size")
-serve_platform_supported :: proc "contextless" () -> bool {
 	return true
 }
 
@@ -179,7 +153,31 @@ serve_win_create_pipe_instance :: proc(wname: windows.LPCWSTR, sa: windows.LPSEC
 Serve_Win_Pipe_Ctx :: struct {
 	srv:      ^Serve_State,
 	pipe_h:   windows.HANDLE,
+	read_ev:  windows.HANDLE,
 	write_ev: windows.HANDLE,
+}
+
+@(private = "file", optimization_mode = "favor_size")
+serve_win_wait_overlapped :: proc(
+	srv: ^Serve_State,
+	pipe_h, ev: windows.HANDLE,
+	ov: ^windows.OVERLAPPED,
+	start: time.Tick,
+) -> (transferred: windows.DWORD, err: windows.DWORD, ok: bool) {
+	for {
+		wr := windows.WaitForSingleObject(ev, SERVE_WIN_POLL_MS)
+		if wr == windows.WAIT_OBJECT_0 {
+			if windows.GetOverlappedResult(pipe_h, ov, &transferred, false) {
+				return transferred, 0, true
+			}
+			return 0, windows.GetLastError(), false
+		}
+		if wr != windows.WAIT_TIMEOUT || serve_conn_aborted(srv) || serve_conn_timed_out(srv, start) {
+			_ = windows.CancelIoEx(pipe_h, ov)
+			_ = windows.GetOverlappedResult(pipe_h, ov, &transferred, true)
+			return 0, 0, false
+		}
+	}
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -187,41 +185,23 @@ serve_win_write_all :: proc(ctx_raw: rawptr, data: []u8) -> bool {
 	pc := (^Serve_Win_Pipe_Ctx)(ctx_raw)
 	left := data
 	write_start := time.tick_now()
-	conn_timeout := time.Duration(pc.srv.conn_timeout_ms) * time.Millisecond
 
 	for len(left) > 0 {
-		if serve_is_stopped() || sync.atomic_load(&pc.srv.cancel) != 0 {
+		if serve_conn_aborted(pc.srv) {
 			return false
 		}
 		chunk_len := windows.DWORD(min(len(left), 1 << 20))
 		ov := windows.OVERLAPPED{hEvent = pc.write_ev}
 		_ = windows.ResetEvent(pc.write_ev)
 		wrote: windows.DWORD
-		ok := windows.WriteFile(pc.pipe_h, raw_data(left), chunk_len, &wrote, &ov)
-		if !ok {
-			err := windows.GetLastError()
-			if err != windows.ERROR_IO_PENDING {
+		if !windows.WriteFile(pc.pipe_h, raw_data(left), chunk_len, &wrote, &ov) {
+			if windows.GetLastError() != windows.ERROR_IO_PENDING {
 				return false
 			}
-			for {
-				wr := windows.WaitForSingleObject(pc.write_ev, SERVE_WIN_POLL_MS)
-				if wr == windows.WAIT_OBJECT_0 {
-					if !windows.GetOverlappedResult(pc.pipe_h, &ov, &wrote, false) {
-						return false
-					}
-					break
-				}
-				if wr != windows.WAIT_TIMEOUT {
-					_ = windows.CancelIoEx(pc.pipe_h, &ov)
-					_ = windows.GetOverlappedResult(pc.pipe_h, &ov, &wrote, true)
-					return false
-				}
-				if serve_is_stopped() || sync.atomic_load(&pc.srv.cancel) != 0 ||
-				   (pc.srv.conn_timeout_ms > 0 && time.tick_since(write_start) >= conn_timeout) {
-					_ = windows.CancelIoEx(pc.pipe_h, &ov)
-					_ = windows.GetOverlappedResult(pc.pipe_h, &ov, &wrote, true)
-					return false
-				}
+			ok: bool
+			wrote, _, ok = serve_win_wait_overlapped(pc.srv, pc.pipe_h, pc.write_ev, &ov, write_start)
+			if !ok {
+				return false
 			}
 		}
 		if wrote == 0 {
@@ -234,55 +214,33 @@ serve_win_write_all :: proc(ctx_raw: rawptr, data: []u8) -> bool {
 }
 
 @(private = "file", optimization_mode = "favor_size")
-serve_win_read_chunk :: proc(
-	srv: ^Serve_State,
-	pipe_h: windows.HANDLE,
-	read_ev: windows.HANDLE,
-	dst: []u8,
-	idle_start: time.Tick,
-	conn_timeout: time.Duration,
-) -> (n: int, eof: bool, ok: bool) {
-	ov := windows.OVERLAPPED{hEvent = read_ev}
-	_ = windows.ResetEvent(read_ev)
+serve_win_read_chunk :: proc(ctx_raw: rawptr, dst: []u8, idle_start: time.Tick) -> (n: int, st: Serve_Read_Status) {
+	pc := (^Serve_Win_Pipe_Ctx)(ctx_raw)
+	ov := windows.OVERLAPPED{hEvent = pc.read_ev}
+	_ = windows.ResetEvent(pc.read_ev)
 	got: windows.DWORD
-	rok := windows.ReadFile(pipe_h, raw_data(dst), windows.DWORD(len(dst)), &got, &ov)
-	if !rok {
+	if !windows.ReadFile(pc.pipe_h, raw_data(dst), windows.DWORD(len(dst)), &got, &ov) {
 		err := windows.GetLastError()
 		if err == windows.ERROR_BROKEN_PIPE || err == windows.ERROR_NO_DATA {
-			return 0, true, true
+			return 0, .Eof
 		}
 		if err != windows.ERROR_IO_PENDING {
-			return 0, false, false
+			return 0, .Error
 		}
-		for {
-			wr := windows.WaitForSingleObject(read_ev, SERVE_WIN_POLL_MS)
-			if wr == windows.WAIT_OBJECT_0 {
-				if !windows.GetOverlappedResult(pipe_h, &ov, &got, false) {
-					gerr := windows.GetLastError()
-					if gerr == windows.ERROR_BROKEN_PIPE || gerr == windows.ERROR_NO_DATA {
-						return 0, true, true
-					}
-					return 0, false, false
-				}
-				break
+		werr: windows.DWORD
+		ok: bool
+		got, werr, ok = serve_win_wait_overlapped(pc.srv, pc.pipe_h, pc.read_ev, &ov, idle_start)
+		if !ok {
+			if werr == windows.ERROR_BROKEN_PIPE || werr == windows.ERROR_NO_DATA {
+				return 0, .Eof
 			}
-			if wr != windows.WAIT_TIMEOUT {
-				_ = windows.CancelIoEx(pipe_h, &ov)
-				_ = windows.GetOverlappedResult(pipe_h, &ov, &got, true)
-				return 0, false, false
-			}
-			if serve_is_stopped() || sync.atomic_load(&srv.cancel) != 0 ||
-			   (srv.conn_timeout_ms > 0 && time.tick_since(idle_start) >= conn_timeout) {
-				_ = windows.CancelIoEx(pipe_h, &ov)
-				_ = windows.GetOverlappedResult(pipe_h, &ov, &got, true)
-				return 0, false, false
-			}
+			return 0, .Error
 		}
 	}
 	if got == 0 {
-		return 0, true, true
+		return 0, .Eof
 	}
-	return int(got), false, true
+	return int(got), .Data
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -315,35 +273,9 @@ serve_win_conn_worker :: proc(th: ^thread.Thread) {
 	}
 	defer windows.CloseHandle(write_ev)
 
-	pctx := Serve_Win_Pipe_Ctx{srv = srv, pipe_h = pipe_h, write_ev = write_ev}
+	pctx := Serve_Win_Pipe_Ctx{srv = srv, pipe_h = pipe_h, read_ev = read_ev, write_ev = write_ev}
 	writer := Serve_Writer{fn = serve_win_write_all, ctx = &pctx}
-
-	buf := make([dynamic]u8, 0, 4096, srv.lalloc)
-	defer delete(buf)
-
-	tmp: [4096]u8
-	idle_start := time.tick_now()
-	conn_timeout := time.Duration(srv.conn_timeout_ms) * time.Millisecond
-
-	for {
-		if writer.failed || serve_is_stopped() || sync.atomic_load(&srv.cancel) != 0 {
-			return
-		}
-
-		n, eof, rok := serve_win_read_chunk(srv, pipe_h, read_ev, tmp[:], idle_start, conn_timeout)
-		if !rok {
-			return
-		}
-		if eof {
-			serve_conn_flush_eof(slot, buf[:], &writer)
-			return
-		}
-
-		idle_start = time.tick_now()
-		if !serve_conn_feed_chunk(slot, &buf, tmp[:n], &writer) {
-			return
-		}
-	}
+	serve_conn_read_loop(slot, &writer, serve_win_read_chunk, &pctx)
 }
 
 @(private, optimization_mode = "favor_size")
@@ -391,15 +323,10 @@ run_serve :: proc(o: ^Options, _: io.Writer, stderr_w: io.Writer, alloc: runtime
 	}
 	defer windows.CloseHandle(connect_ev)
 
-	if stderr_w.procedure != nil {
-		fmt.wprintf(stderr_w, "listening on %s\n", pipe_name)
-		if f, has_f := io.to_flusher(stderr_w); has_f {
-			_ = io.flush(f)
-		}
-	}
+	serve_announce_listening(stderr_w, pipe_name)
 
-	ctrl_state := serve_win_install_ctrl()
-	defer serve_win_restore_ctrl(&ctrl_state)
+	ctrl_state := win_install_ctrl(serve_win_ctrl_handler)
+	defer win_restore_ctrl(&ctrl_state, serve_win_ctrl_handler)
 
 	srv: Serve_State
 	serve_state_init(&srv, o, alloc)
@@ -410,14 +337,10 @@ run_serve :: proc(o: ^Options, _: io.Writer, stderr_w: io.Writer, alloc: runtime
 	defer context.allocator = old_alloc
 
 	invalid_handle := uintptr(windows.INVALID_HANDLE_VALUE)
-	slots, serr := make([]Serve_Conn_Slot, srv.max_conns, srv.lalloc)
-	if serr != nil {
+	slots, slots_ok := serve_alloc_slots(&srv, invalid_handle, stderr_w)
+	if !slots_ok {
 		windows.CloseHandle(listen_h)
-		fmt.wprintln(stderr_w, "stury: error: out of memory")
 		return EXIT_RUNTIME
-	}
-	for &s in slots {
-		s.handle = invalid_handle
 	}
 
 	connect_ov := windows.OVERLAPPED{hEvent = connect_ev}
@@ -454,6 +377,18 @@ run_serve :: proc(o: ^Options, _: io.Writer, stderr_w: io.Writer, alloc: runtime
 		return false, false, false
 	}
 
+	open_next_pipe :: proc(wname: windows.LPCWSTR, sa: windows.LPSECURITY_ATTRIBUTES, ev: windows.HANDLE, ov: ^windows.OVERLAPPED) -> (h: windows.HANDLE, is_conn, is_pending: bool) {
+		h = serve_win_create_pipe_instance(wname, sa, first = false)
+		if h == windows.INVALID_HANDLE_VALUE { return h, false, false }
+		cok: bool
+		is_conn, is_pending, cok = start_connect(h, ev, ov)
+		if !cok {
+			windows.CloseHandle(h)
+			return windows.INVALID_HANDLE_VALUE, false, false
+		}
+		return h, is_conn, is_pending
+	}
+
 	{
 		is_c, is_p, cok := start_connect(listen_h, connect_ev, &connect_ov)
 		if !cok {
@@ -463,33 +398,18 @@ run_serve :: proc(o: ^Options, _: io.Writer, stderr_w: io.Writer, alloc: runtime
 	}
 
 	last_activity := time.tick_now()
-	idle_limit := time.Duration(srv.idle_timeout_ms) * time.Millisecond
 
 	for !serve_is_stopped() {
-		serve_reap_done_slots(slots, invalid_handle)
-		serve_check_slot_deadlines(&srv, slots)
-
-		active := sync.atomic_load(&srv.active_conns)
-		if active > 0 {
-			last_activity = time.tick_now()
-		} else if srv.idle_timeout_ms > 0 && time.tick_since(last_activity) >= idle_limit {
+		if !serve_loop_tick(&srv, slots, invalid_handle, &last_activity) {
 			break
 		}
 
 		if listen_h == windows.INVALID_HANDLE_VALUE {
-			listen_h = serve_win_create_pipe_instance(wname_ptr, &sec.sa, first = false)
+			listen_h, connected, connect_pending = open_next_pipe(wname_ptr, &sec.sa, connect_ev, &connect_ov)
 			if listen_h == windows.INVALID_HANDLE_VALUE {
 				time.sleep(time.Duration(SERVE_WIN_POLL_MS) * time.Millisecond)
 				continue
 			}
-			is_c, is_p, cok := start_connect(listen_h, connect_ev, &connect_ov)
-			if !cok {
-				windows.CloseHandle(listen_h)
-				listen_h = windows.INVALID_HANDLE_VALUE
-				time.sleep(time.Duration(SERVE_WIN_POLL_MS) * time.Millisecond)
-				continue
-			}
-			connected, connect_pending = is_c, is_p
 		}
 
 		if !connected && connect_pending {
@@ -503,8 +423,7 @@ run_serve :: proc(o: ^Options, _: io.Writer, stderr_w: io.Writer, alloc: runtime
 				if windows.GetOverlappedResult(listen_h, &connect_ov, &transferred, false) {
 					connected = true
 				} else {
-					err := windows.GetLastError()
-					if err == SERVE_WIN_ERROR_OPERATION_ABORTED {
+					if windows.GetLastError() == SERVE_WIN_ERROR_OPERATION_ABORTED {
 						break
 					}
 					windows.CloseHandle(listen_h)
@@ -529,39 +448,13 @@ run_serve :: proc(o: ^Options, _: io.Writer, stderr_w: io.Writer, alloc: runtime
 		// Create the next listening pipe instance BEFORE handing off `client_h` so there is
 		// never a zero-instance gap where concurrent clients observe `ERROR_FILE_NOT_FOUND`.
 		client_h := listen_h
-		listen_h = serve_win_create_pipe_instance(wname_ptr, &sec.sa, first = false)
-		connected = false
-		connect_pending = false
-		if listen_h != windows.INVALID_HANDLE_VALUE {
-			is_c, is_p, cok := start_connect(listen_h, connect_ev, &connect_ov)
-			if cok {
-				connected, connect_pending = is_c, is_p
-			} else {
-				windows.CloseHandle(listen_h)
-				listen_h = windows.INVALID_HANDLE_VALUE
-			}
-		}
+		listen_h, connected, connect_pending = open_next_pipe(wname_ptr, &sec.sa, connect_ev, &connect_ov)
 
-		slot^ = {
-			srv    = &srv,
-			handle = uintptr(client_h),
-			in_use = true,
-			done   = 0,
-		}
-		sync.atomic_add(&srv.active_conns, 1)
-		th := thread.create(serve_win_conn_worker)
-		if th == nil {
-			sync.atomic_sub(&srv.active_conns, 1)
+		if !serve_spawn_conn(&srv, slot, uintptr(client_h), serve_win_conn_worker, invalid_handle, &last_activity) {
 			_ = windows.DisconnectNamedPipe(client_h)
 			windows.CloseHandle(client_h)
-			slot.handle = invalid_handle
-			slot.in_use = false
 			continue
 		}
-		th.data = slot
-		slot.th = th
-		last_activity = time.tick_now()
-		thread.start(th)
 	}
 
 	return EXIT_OK

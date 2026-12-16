@@ -553,12 +553,12 @@ run_facade_and_capi_100k :: proc(op: int, _: []u8) -> bool {
 	if capi.stury_validate(a, raw_data(data), c.size_t(len(data)), u32(f.fid), nil).code != .Budget {
 		return false
 	}
-	b := capi.Budget{depth = DEEP_LIMIT}
-	if capi.stury_validate(a, raw_data(data), c.size_t(len(data)), u32(f.fid), &b).code != .Ok {
+	bo := capi.Build_Opts{budget = {depth = DEEP_LIMIT}}
+	if capi.stury_validate(a, raw_data(data), c.size_t(len(data)), u32(f.fid), &bo).code != .Ok {
 		return false
 	}
 	doc: ^tape.Document
-	if capi.stury_build(a, raw_data(data), c.size_t(len(data)), u32(f.fid), &b, &doc).code != .Ok || doc == nil {
+	if capi.stury_build(a, raw_data(data), c.size_t(len(data)), u32(f.fid), &bo, &doc).code != .Ok || doc == nil {
 		return false
 	}
 	nodes := capi.stury_doc_node_count(doc)

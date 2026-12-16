@@ -3,7 +3,6 @@ package cli
 import "base:runtime"
 import "core:fmt"
 import "core:strings"
-import "core:sync"
 import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:lib/schema/model"
@@ -25,17 +24,11 @@ SERVE_CHECK_FIELDS := [?]Serve_Field_Bit{
 
 @(private, optimization_mode = "favor_size")
 handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) {
-	r := tape.Reader{doc = doc}
-	ch, _, cerr := tape.children(r, tape.ROOT, alloc, .Group)
-	if cerr != nil {
-		serve_write_error(w, id_raw, "INVALID_REQUEST", "failed to inspect request", alloc = alloc)
-		return
-	}
-	defer tape.destroy_children(&ch)
+	it, iok := serve_obj_open(doc, tape.ROOT, w, id_raw, "failed to inspect request", alloc)
+	if !iok { return }
+	defer serve_obj_close(&it)
 
 	inp := serve_input_fields_init(srv.o.dups)
-	has_schema, has_schema_file, has_key, has_schema_fmt := false, false, false, false
-	has_max_errors, has_draft, has_format_assert := false, false, false
 	schema_node := tape.NO_NODE
 	schema_file, key_str := "", ""
 	sfmt := Serve_Schema_Fmt.Json
@@ -51,69 +44,49 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	}
 
 	for {
-		ck, cv, p := tape.next_child(r, &ch, .Group)
-		if p != .Found { break }
-		k, kok := decode_node_str(doc, ck, alloc)
-		if !kok { serve_write_error(w, id_raw, "INVALID_REQUEST", "invalid request key", alloc = alloc); return }
-		defer delete(k, alloc)
-		if cm, cok := serve_try_parse_common_field(&inp, doc, k, cv, w, id_raw, alloc, allow_sheet = true); cm {
-			if !cok { return }
-			continue
-		}
-		if _, cok := serve_claim_field(SERVE_CHECK_FIELDS[:], &seen, k, w, id_raw, alloc); !cok { return }
+		k, cv, more, ok := serve_req_next_field(&it, &inp, SERVE_CHECK_FIELDS[:], &seen, w, id_raw, allow_sheet = true)
+		if !ok { return }
+		if !more { break }
 		switch k {
 		case "schema":
-			has_schema, schema_node = true, cv
+			schema_node = cv
 		case "schema_file":
 			s, sok := serve_field_str(doc, cv, "schema_file", w, id_raw, alloc)
 			if !sok { return }
-			schema_file, has_schema_file = s, true
+			schema_file = s
 		case "key":
-			s, sok := serve_field_str(doc, cv, "key", w, id_raw, alloc)
+			s, sok := serve_field_nonempty_str(doc, cv, "key", w, id_raw, alloc)
 			if !sok { return }
-			if len(s) == 0 {
-				delete(s, alloc)
-				serve_write_error(w, id_raw, "INVALID_REQUEST", `"key" must be a non-empty string`, alloc = alloc)
-				return
-			}
-			key_str, has_key = s, true
+			key_str = s
 		case "schema_format":
-			s, sok := serve_field_str(doc, cv, "schema_format", w, id_raw, alloc)
-			if !sok { return }
-			defer delete(s, alloc)
-			sf, sfok := parse_schema_fmt(s)
-			if !sfok {
-				msg := fmt.aprintf("unsupported schema_format %q", s, allocator = alloc)
-				defer delete(msg, alloc)
-				serve_write_error(w, id_raw, "UNSUPPORTED_FORMAT", msg, alloc = alloc)
-				return
-			}
-			sfmt, has_schema_fmt = sf, true
+			sf, sfok := serve_field_schema_fmt(doc, cv, "schema_format", w, id_raw, alloc)
+			if !sfok { return }
+			sfmt = sf
 		case "max_errors":
 			v, vok := decode_node_u64(doc, cv)
 			if !vok || v == 0 || v > u64(max(int)) {
 				serve_write_error(w, id_raw, "INVALID_REQUEST", `"max_errors" must be a positive integer`, alloc = alloc)
 				return
 			}
-			max_errors, has_max_errors = int(v), true
+			max_errors = int(v)
 		case "draft", "schema_draft":
-			s, sok := serve_field_str(doc, cv, k, w, id_raw, alloc)
-			if !sok { return }
-			defer delete(s, alloc)
-			dv, dok := parse_draft_str(s)
-			if !dok {
-				msg := fmt.aprintf("invalid schema draft %q", s, allocator = alloc)
-				defer delete(msg, alloc)
-				serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
-				return
-			}
-			draft, has_draft = dv, true
+			dv, dok := serve_field_draft(doc, cv, k, w, id_raw, alloc)
+			if !dok { return }
+			draft = dv
 		case "format_assert":
 			b, bok := serve_field_bool(doc, cv, "format_assert", w, id_raw, alloc)
 			if !bok { return }
-			format_assert, has_format_assert = b, true
+			format_assert = b
 		}
 	}
+
+	has_schema        := (seen & (1 << 0)) != 0
+	has_schema_file   := (seen & (1 << 1)) != 0
+	has_key           := (seen & (1 << 2)) != 0
+	has_schema_fmt    := (seen & (1 << 3)) != 0
+	has_max_errors    := (seen & (1 << 4)) != 0
+	has_draft         := (seen & (1 << 5)) != 0
+	has_format_assert := (seen & (1 << 6)) != 0
 
 	if (has_schema && has_schema_file) || (has_key && (has_schema || has_schema_file)) {
 		serve_write_error(w, id_raw, "INVALID_REQUEST", `"schema", "schema_file", and "key" are mutually exclusive`, alloc = alloc)
@@ -162,32 +135,20 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		if !dok { return }
 		serve_doc_handle_release(&doc_h, balloc)
 		sb := serve_ok_begin(id_raw, 48, alloc)
-		strings.write_string(&sb, `"valid":true,"errors":[],"cached":false`)
-		serve_ok_finish(w, &sb)
+		strings.write_string(&sb, `"valid":true,"errors":[]`)
+		serve_ok_finish_cached(w, &sb, false)
 		return
 	}
 
-	raw_data, dec_code, dec_msg := resolve_input_data(srv, doc, inp.has_data, inp.data_node, inp.has_file, inp.file_path, inp.has_from, from_spec, false, eff_budget, balloc, alloc)
-	if dec_code != "" {
-		defer delete(dec_msg, alloc)
-		serve_write_error(w, id_raw, dec_code, dec_msg, alloc = alloc)
-		return
-	}
+	raw_data, rok := serve_resolve_input_or_err(srv, doc, inp.has_data, inp.data_node, inp.has_file, inp.file_path, inp.has_from, from_spec, false, eff_budget, w, id_raw, balloc, alloc)
+	if !rok { return }
 	defer delete(raw_data, balloc)
 
 	entry: ^Serve_Cache_Entry
 	cached := false
 	if has_key {
-		hit, ok_k := serve_cache_get_by_key(&srv.cache, key_str)
-		if !ok_k {
-			serve_write_error(w, id_raw, "CACHE_MISS", "compiled schema key not found in cache", alloc = alloc)
-			return
-		}
-		if hit.kind != .Schema {
-			serve_cache_entry_release(hit)
-			serve_write_error(w, id_raw, "INVALID_REQUEST", `compiled "key" is not a schema`, alloc = alloc)
-			return
-		}
+		hit, ok_k := serve_cache_take_key(srv, key_str, {.Schema}, "compiled schema key not found in cache", `compiled "key" is not a schema`, w, id_raw, alloc)
+		if !ok_k { return }
 		entry, cached = hit, true
 	} else {
 		schema_src := ""
@@ -241,7 +202,7 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	}, &sink, balloc, dsv_opts = chk_dsv_opts, sheet_opts = chk_sheet_opts)
 	defer stury.destroy_check_result(&res)
 
-	if sync.atomic_load(&bguard.exceeded) != 0 || res.err.kind == .No_Memory || res.err.kind == .Exceeded {
+	if locked_allocator_exceeded(&bguard) || res.err.kind == .No_Memory || res.err.kind == .Exceeded {
 		serve_write_error(w, id_raw, "BUDGET_EXCEEDED", "validation budget exceeded", alloc = alloc)
 		return
 	}
@@ -303,10 +264,9 @@ handle_check :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		}
 	}
 
+	strings.write_byte(&sb, ']')
 	if truncated {
-		fmt.sbprintf(&sb, `],"truncated":true,"cached":%s`, "true" if cached else "false")
-	} else {
-		fmt.sbprintf(&sb, `],"cached":%s`, "true" if cached else "false")
+		strings.write_string(&sb, `,"truncated":true`)
 	}
-	serve_ok_finish(w, &sb)
+	serve_ok_finish_cached(w, &sb, cached)
 }

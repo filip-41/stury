@@ -12,16 +12,13 @@ import "stury:lib/schema/schema"
 
 // Glob and rule matching helpers.
 
-@(private = "file", optimization_mode = "favor_size")
+@(private, optimization_mode = "favor_size")
 cfg_glob_matches_path :: proc(g: Glob, rel: string, outside_explicit: bool) -> bool {
 	if outside_explicit {
 		if g.anchored || g.dir_only { return false }
 		return glob_matches(g, rel, false, DEFAULT_IGNORE_CASE)
 	}
-	if glob_matches(g, rel, false, DEFAULT_IGNORE_CASE) {
-		return true
-	}
-	return g.dir_only && glob_matches_dir_ancestor(g, rel, DEFAULT_IGNORE_CASE)
+	return glob_matches(g, rel, false, DEFAULT_IGNORE_CASE) || (g.dir_only && glob_matches_dir_ancestor(g, rel, DEFAULT_IGNORE_CASE))
 }
 
 @(private, optimization_mode = "favor_size")
@@ -43,7 +40,7 @@ config_path_rel :: proc(cfg: ^Project_Config, path: string, alloc: runtime.Alloc
 	return r, is_out, true
 }
 
-@(private = "file", optimization_mode = "favor_size")
+@(private, optimization_mode = "favor_size")
 rule_matches_rel :: proc(files, exclude: []Glob, rel: string, outside_explicit: bool) -> bool {
 	matched := false
 	for g in files {
@@ -69,22 +66,16 @@ config_rule_format_for_path :: proc(cfg: ^Project_Config, path: string, alloc: r
 	if !rok { return nil, .Single, false }
 	defer delete(rel, alloc)
 	if outside && !cfg.explicit { return nil, .Single, false }
-	for &r in cfg.rules {
-		if !r.has_format { continue }
-		if rule_matches_rel(r.files, r.exclude, rel, outside) {
-			sp, fr, ok = r.spec, r.framing, true
-		}
-	}
-	return sp, fr, ok
+	return config_rule_format_for_rel(cfg, rel, outside)
 }
 
 // Returns the last matching `[[rules]].format` for `rel_from_root` (normalized relative to `cfg.root_dir`).
 @(private, optimization_mode = "favor_size")
-config_rule_format_for_rel :: proc(cfg: ^Project_Config, rel_from_root: string) -> (sp: engine.Spec, fr: engine.Framing, ok: bool) {
+config_rule_format_for_rel :: proc(cfg: ^Project_Config, rel_from_root: string, outside := false) -> (sp: engine.Spec, fr: engine.Framing, ok: bool) {
 	if cfg == nil || !cfg.loaded || len(cfg.rules) == 0 || rel_from_root == "" { return nil, .Single, false }
 	for &r in cfg.rules {
 		if !r.has_format { continue }
-		if rule_matches_rel(r.files, r.exclude, rel_from_root, false) {
+		if rule_matches_rel(r.files, r.exclude, rel_from_root, outside) {
 			sp, fr, ok = r.spec, r.framing, true
 		}
 	}
@@ -94,102 +85,83 @@ config_rule_format_for_rel :: proc(cfg: ^Project_Config, rel_from_root: string) 
 // ---- Shared option-group application (defaults + per-file rules)
 
 @(private = "file", optimization_mode = "favor_size")
-apply_compiled_read_opts :: proc(o: ^Options, ro: ^Compiled_Read_Opts, cli_set: bit_set[Cli_Flag; u128], is_rule: bool) -> (enc_set: bool) {
-	mark :: proc "contextless" (o: ^Options, is_rule: bool) {
-		if !is_rule { o.config_affected = true }
-	}
+apply_compiled_read_opts :: proc(o: ^Options, ro: ^Compiled_Read_Opts, cli_set: Cli_Flags, is_rule: bool) -> (enc_set: bool) {
 	if ro.has_dups && .Dups not_in cli_set && (is_rule || !(o.command == .Run && ro.dups == .All)) {
-		o.dups = ro.dups
-		mark(o, is_rule)
+		o.dups, o.config_affected = ro.dups, true
 	}
-	if ro.has_yaml_schema && .Yaml_Schema not_in cli_set { o.yaml_schema, o.yaml_schema_set = ro.yaml_schema, true; mark(o, is_rule) }
-	if ro.has_xml_arrays && .Xml_Arrays not_in cli_set { o.xml_arrays = ro.xml_arrays; if !is_rule { o.xml_arrays_set = true }; mark(o, is_rule) }
+	if ro.has_yaml_schema && .Yaml_Schema not_in cli_set { o.yaml_schema, o.yaml_schema_set, o.config_affected = ro.yaml_schema, true, true }
+	if ro.has_xml_arrays && .Xml_Arrays not_in cli_set { o.xml_arrays, o.config_affected = ro.xml_arrays, true }
 	if ro.has_unread_entities && .Unread_Entities not_in cli_set {
 		if ro.unread_entities { o.xml_tolerate += {.Unread_Entity} } else { o.xml_tolerate -= {.Unread_Entity} }
-		mark(o, is_rule)
+		o.config_affected = true
 	}
 	if ro.has_non_finite && .Non_Finite not_in cli_set {
 		if ro.non_finite { o.json_tolerate += {.Non_Finite} } else { o.json_tolerate -= {.Non_Finite} }
-		mark(o, is_rule)
+		o.config_affected = true
 	}
-	if ro.has_infer && .Infer not_in cli_set { o.infer, o.dsv_in.infer, o.dsv_out.infer = ro.infer, ro.infer, ro.infer; mark(o, is_rule) }
-	if ro.has_delimiter && .Delimiter not_in cli_set { o.dsv_in.delimiter, o.dsv_in_set = ro.delimiter, true; mark(o, is_rule) }
-	if ro.has_comment && .Comment not_in cli_set { o.dsv_in.comment, o.dsv_in_set = ro.comment, true; mark(o, is_rule) }
+	if ro.has_infer && .Infer not_in cli_set { o.infer, o.dsv_in.infer, o.dsv_out.infer, o.config_affected = ro.infer, ro.infer, ro.infer, true }
+	if ro.has_delimiter && .Delimiter not_in cli_set { o.dsv_in.delimiter, o.dsv_in_set, o.config_affected = ro.delimiter, true, true }
+	if ro.has_comment && .Comment not_in cli_set { o.dsv_in.comment, o.dsv_in_set, o.config_affected = ro.comment, true, true }
 	if ro.has_no_header && .No_Header not_in cli_set {
-		o.dsv_in.no_header = ro.no_header
+		o.dsv_in.no_header, o.config_affected = ro.no_header, true
 		if ro.no_header { o.dsv_in_set = true }
-		mark(o, is_rule)
 	}
 	if ro.has_ragged && .Ragged not_in cli_set {
 		if ro.ragged { o.dsv_tolerate += {.Ragged}; o.dsv_in_set = true } else { o.dsv_tolerate -= {.Ragged} }
-		mark(o, is_rule)
+		o.config_affected = true
 	}
 	if ro.has_lazy_quotes && .Lazy_Quotes not_in cli_set {
 		if ro.lazy_quotes { o.dsv_tolerate += {.Bare_Quote}; o.dsv_in_set = true } else { o.dsv_tolerate -= {.Bare_Quote} }
-		mark(o, is_rule)
+		o.config_affected = true
 	}
 	if ro.has_encoding && .Encoding not_in cli_set {
-		o.encoding, o.encoding_set = ro.encoding, ro.encoding != .Auto
+		o.encoding, o.config_affected = ro.encoding, true
 		enc_set = true
-		mark(o, is_rule)
 	}
 	if ro.has_encoding_lossy && .Encoding_Lossy not_in cli_set {
-		o.encoding_lossy = ro.encoding_lossy
-		mark(o, is_rule)
+		o.encoding_lossy, o.config_affected = ro.encoding_lossy, true
+		enc_set = true
 	}
 	return enc_set
 }
 
-@(private = "file", optimization_mode = "favor_size")
-apply_compiled_schema_opts :: proc(o: ^Options, so: ^Compiled_Schema_Opts, cli_set: bit_set[Cli_Flag; u128], is_rule: bool) {
-	if so.has_schema_ref && .Schema_Ref not_in cli_set { o.schema_ref = so.schema_ref; if !is_rule { o.config_affected = true } }
-	if so.has_schema_draft && .Schema_Draft not_in cli_set { o.schema_draft = so.schema_draft; if !is_rule { o.config_affected = true } }
-	if so.has_format_assert && .Format_Assert not_in cli_set { o.format_assert = so.format_assert; if !is_rule { o.config_affected = true } }
+@(private, optimization_mode = "favor_size")
+apply_compiled_schema_opts :: proc(o: ^Options, so: ^Compiled_Schema_Opts, cli_set: Cli_Flags) {
+	if so.has_schema_ref && .Schema_Ref not_in cli_set { o.schema_ref, o.config_affected = so.schema_ref, true }
+	if so.has_schema_draft && .Schema_Draft not_in cli_set { o.schema_draft, o.config_affected = so.schema_draft, true }
+	if so.has_format_assert && .Format_Assert not_in cli_set { o.format_assert, o.config_affected = so.format_assert, true }
 }
 
 @(private = "file", optimization_mode = "favor_size")
-apply_compiled_fmt_opts :: proc(o: ^Options, fo: ^Compiled_Fmt_Opts, cli_set: bit_set[Cli_Flag; u128], is_fmt, is_rule: bool) {
-	mark :: proc "contextless" (o: ^Options, is_rule: bool) {
-		if !is_rule { o.config_affected = true }
-	}
-	if (cli_set & bit_set[Cli_Flag; u128]{.Indent, .Tab, .Compact}) == {} {
-		if is_rule {
-			if fo.has_compact {
-				o.compact = fo.compact
-				if fo.compact { o.tab, o.indent_set = false, false }
-			}
-			if fo.has_tab {
-				o.tab = fo.tab
-				if fo.tab {
-					o.compact, o.indent, o.indent_set = false, -1, true
-				} else if o.indent < 0 {
-					o.indent, o.indent_set = 2, false
-				}
-			}
-			if fo.has_indent {
-				o.compact, o.tab, o.indent, o.indent_set = false, false, fo.indent, true
-			}
-		} else {
-			if fo.has_compact && fo.compact {
-				o.compact, o.tab, o.indent_set = true, false, false
-				o.config_affected = true
-			} else if fo.has_tab && fo.tab {
-				o.compact, o.tab, o.indent, o.indent_set = false, true, -1, true
-				o.config_affected = true
-			} else if fo.has_indent {
-				o.compact, o.tab, o.indent, o.indent_set = false, false, fo.indent, true
-				o.config_affected = true
+apply_compiled_fmt_opts :: proc(o: ^Options, fo: ^Compiled_Fmt_Opts, cli_set: Cli_Flags, is_fmt: bool) {
+	if (cli_set & Cli_Flags{.Indent, .Tab, .Compact}) == {} {
+		if fo.has_compact {
+			o.compact = fo.compact
+			if fo.compact {
+				o.tab, o.indent_set, o.config_affected = false, false, true
+				if o.indent < 0 { o.indent = 2 }
 			}
 		}
+		if fo.has_tab {
+			o.tab = fo.tab
+			if fo.tab {
+				o.compact, o.indent, o.indent_set, o.config_affected = false, -1, true, true
+			} else if o.indent < 0 {
+				o.indent, o.indent_set = 2, false
+			}
+		}
+		if fo.has_indent {
+			o.compact, o.tab, o.indent, o.indent_set, o.config_affected = false, false, fo.indent, true, true
+		}
 	}
-	if fo.has_sort_keys && .Sort_Keys not_in cli_set { o.sort_keys = fo.sort_keys; mark(o, is_rule) }
-	if fo.has_ascii && .Ascii not_in cli_set { o.ascii = fo.ascii; mark(o, is_rule) }
+	if fo.has_sort_keys && .Sort_Keys not_in cli_set { o.sort_keys, o.config_affected = fo.sort_keys, true }
+	if fo.has_ascii && .Ascii not_in cli_set { o.ascii, o.config_affected = fo.ascii, true }
 	if is_fmt {
-		if fo.has_out_delimiter && .Out_Delimiter not_in cli_set { o.dsv_out.delimiter, o.dsv_out_set = fo.out_delimiter, true; mark(o, is_rule) }
-		if fo.has_out_comment && .Out_Comment not_in cli_set { o.dsv_out.comment, o.dsv_out_set = fo.out_comment, true; mark(o, is_rule) }
-		if fo.has_out_no_header && .Out_No_Header not_in cli_set { o.dsv_out.no_header, o.dsv_out_set = fo.out_no_header, true; mark(o, is_rule) }
-		if fo.has_crlf && .Crlf not_in cli_set { o.dsv_out.crlf, o.dsv_out_set = fo.crlf, true; mark(o, is_rule) }
-		if fo.has_grow_header && .Grow_Header not_in cli_set { o.grow_header = fo.grow_header; mark(o, is_rule) }
+		if fo.has_out_delimiter && .Out_Delimiter not_in cli_set { o.dsv_out.delimiter, o.dsv_out_set, o.config_affected = fo.out_delimiter, true, true }
+		if fo.has_out_comment && .Out_Comment not_in cli_set { o.dsv_out.comment, o.dsv_out_set, o.config_affected = fo.out_comment, true, true }
+		if fo.has_out_no_header && .Out_No_Header not_in cli_set { o.dsv_out.no_header, o.dsv_out_set, o.config_affected = fo.out_no_header, true, true }
+		if fo.has_crlf && .Crlf not_in cli_set { o.dsv_out.crlf, o.dsv_out_set, o.config_affected = fo.crlf, true, true }
+		if fo.has_grow_header && .Grow_Header not_in cli_set { o.grow_header, o.config_affected = fo.grow_header, true }
 	}
 }
 
@@ -232,7 +204,7 @@ apply_config_to_options :: proc(o: ^Options, cfg: ^Project_Config) {
 	// when compiling schemas for `fmt`, `run` (`xml_arrays = "schema"`), `diff`, `schema`, or `serve`.
 	ck := &cfg.check
 	if is_check || is_fmt || o.command == .Run || o.command == .Diff || o.command == .Schema || o.command == .Serve {
-		apply_compiled_schema_opts(o, &ck.schema_opts, o.cli_set, is_rule = false)
+		apply_compiled_schema_opts(o, &ck.schema_opts, o.cli_set)
 	}
 	if is_check {
 		if ck.has_report && .Report not_in o.cli_set && o.update_baseline_file == "" {
@@ -259,7 +231,7 @@ apply_config_to_options :: proc(o: ^Options, cfg: ^Project_Config) {
 	// [fmt]: applies to `fmt` and newly inserted values in `edit`, never plain `run` queries.
 	if is_fmt || is_edit {
 		fm := &cfg.fmt
-		apply_compiled_fmt_opts(o, &fm.fmt_opts, o.cli_set, is_fmt, is_rule = false)
+		apply_compiled_fmt_opts(o, &fm.fmt_opts, o.cli_set, is_fmt)
 		if o.check && fm.has_report && .Report not_in o.cli_set && !(o.diff_preview && is_ci_report(fm.report)) {
 			o.report, o.report_set = fm.report, true
 			o.config_affected = true
@@ -289,7 +261,7 @@ check_xml_arrays_schema_binding :: proc(o: ^Options, sp: engine.Spec, path: stri
 	return true
 }
 
-@(private, optimization_mode = "favor_size")
+@(private = "file", optimization_mode = "favor_size")
 resolve_file_policy :: proc(
 	o: ^Options,
 	path: string,
@@ -299,16 +271,22 @@ resolve_file_policy :: proc(
 	fp = {
 		schema_display = o.schema_file,
 		opts           = o^,
-		redact_paths   = make([dynamic]string, 0, len(o.redact_paths), alloc),
 		matched_rules  = make([dynamic]int, 0, 4 if track_rules else 0, alloc),
-		alloc          = alloc,
 	}
+	fp.opts.redact_paths = make([dynamic]string, 0, len(o.redact_paths), alloc)
 	for rp in o.redact_paths {
-		append_unique_str(&fp.redact_paths, rp)
+		append_unique_str(&fp.opts.redact_paths, rp)
 	}
 
 	cfg := o.project_config
 	is_fmt_or_edit := o.command == .Fmt || o.command == .Edit
+	cli_sheet_sel := (o.cli_set & {.Sheet, .Sheet_Range, .Defined_Name, .All_Sheets}) != {} || (.Table in o.cli_set && o.sheet_in.selector == .Table)
+	cli_sheet_flags: tape.Sheet_Flags
+	if .Skip_Hidden_Sheets in o.cli_set { cli_sheet_flags += {.Skip_Hidden_Sheets} }
+	if .Skip_Hidden_Rows in o.cli_set   { cli_sheet_flags += {.Skip_Hidden_Rows} }
+	if .Skip_Hidden_Cols in o.cli_set   { cli_sheet_flags += {.Skip_Hidden_Cols} }
+	if .Fill_Merged in o.cli_set        { cli_sheet_flags += {.Fill_Merged} }
+	encoding_from_rule := false
 
 	if cfg != nil && cfg.loaded && len(cfg.rules) > 0 {
 		if rel, outside, rok := config_path_rel(cfg, path, alloc); rok {
@@ -325,13 +303,12 @@ resolve_file_policy :: proc(
 						fp.opts.schema_file = r.schema_path
 						fp.schema_display = r.schema_raw
 					}
-					apply_compiled_schema_opts(&fp.opts, &r.schema_opts, o.cli_set, is_rule = true)
+					apply_compiled_schema_opts(&fp.opts, &r.schema_opts, o.cli_set)
 					if apply_compiled_read_opts(&fp.opts, &r.read, o.cli_set, is_rule = true) {
-						fp.encoding_from_rule = true
+						encoding_from_rule = true
 					}
-					for rp in r.redact { append_unique_str(&fp.redact_paths, rp) }
+					for rp in r.redact { append_unique_str(&fp.opts.redact_paths, rp) }
 					if r.has_skip_bad && .Skip_Bad not_in o.cli_set { fp.opts.skip_bad = r.skip_bad }
-					cli_sheet_sel := (o.cli_set & {.Sheet, .Table, .Sheet_Range, .Defined_Name, .All_Sheets}) != {}
 					if !cli_sheet_sel {
 						if r.has_sheet {
 							fp.opts.sheet_in.sheet = r.sheet
@@ -344,20 +321,11 @@ resolve_file_policy :: proc(
 						}
 					}
 					if r.has_header_row && .Header_Row not_in o.cli_set { fp.opts.sheet_in.header_row = r.header_row }
-					if r.has_skip_hidden_sheets && .Skip_Hidden_Sheets not_in o.cli_set {
-						if r.skip_hidden_sheets { fp.opts.sheet_in.flags += {.Skip_Hidden_Sheets} } else { fp.opts.sheet_in.flags -= {.Skip_Hidden_Sheets} }
-					}
-					if r.has_skip_hidden_rows && .Skip_Hidden_Rows not_in o.cli_set {
-						if r.skip_hidden_rows { fp.opts.sheet_in.flags += {.Skip_Hidden_Rows} } else { fp.opts.sheet_in.flags -= {.Skip_Hidden_Rows} }
-					}
-					if r.has_skip_hidden_cols && .Skip_Hidden_Cols not_in o.cli_set {
-						if r.skip_hidden_cols { fp.opts.sheet_in.flags += {.Skip_Hidden_Cols} } else { fp.opts.sheet_in.flags -= {.Skip_Hidden_Cols} }
-					}
-					if r.has_fill_merged && .Fill_Merged not_in o.cli_set {
-						if r.fill_merged { fp.opts.sheet_in.flags += {.Fill_Merged} } else { fp.opts.sheet_in.flags -= {.Fill_Merged} }
+					if mask := r.sheet_flags_set - cli_sheet_flags; mask != {} {
+						fp.opts.sheet_in.flags = (fp.opts.sheet_in.flags - mask) + (r.sheet_flags & mask)
 					}
 					if is_fmt_or_edit {
-						apply_compiled_fmt_opts(&fp.opts, &r.fmt_opts, o.cli_set, o.command == .Fmt, is_rule = true)
+						apply_compiled_fmt_opts(&fp.opts, &r.fmt_opts, o.cli_set, o.command == .Fmt)
 					}
 				}
 			}
@@ -376,26 +344,16 @@ resolve_file_policy :: proc(
 			}
 		}
 	}
-	if !fp.encoding_from_rule && .Encoding not_in o.cli_set && .Encoding_Lossy not_in o.cli_set {
-		if fe, fe_ok := engine.entry_of_spec(fp.spec); fe_ok && fe.binary {
-			fp.opts.encoding, fp.opts.encoding_set, fp.opts.encoding_lossy = .Auto, false, false
-		}
-	}
+	strip_binary_encoding(&fp.opts, fp.spec, o.cli_set, encoding_from_rule)
 	return fp
 }
 
-// Creates a shallow per-file `Options` copy with `File_Policy` fields applied (borrowing slices from `fp`).
-@(private, optimization_mode = "favor_size")
-options_with_policy :: proc(o: ^Options, fp: ^File_Policy) -> Options {
-	_ = o
-	eff := fp.opts
-	eff.redact_paths = fp.redact_paths
-	if fp.has_format {
-		eff.has_from = true
-		eff.from_spec = fp.spec
-		eff.from_framing = fp.framing
+@(private = "file", optimization_mode = "favor_size")
+strip_binary_encoding :: proc(o: ^Options, sp: engine.Spec, cli_set: Cli_Flags, from_rule: bool) {
+	if from_rule || .Encoding in cli_set || .Encoding_Lossy in cli_set { return }
+	if fe, fe_ok := engine.entry_of_spec(sp); fe_ok && fe.binary {
+		o.encoding, o.encoding_lossy = .Auto, false
 	}
-	return eff
 }
 
 @(private, optimization_mode = "favor_size")
@@ -406,7 +364,7 @@ has_project_rules :: proc "contextless" (o: ^Options) -> bool {
 // Per-file resolved policy and derived `Options` copy; destroy via `file_policy_ctx_destroy`.
 @(private)
 File_Policy_Ctx :: struct {
-	fp:      File_Policy,
+	spec:    engine.Spec,
 	opts:    Options,
 	applied: bool,
 }
@@ -415,10 +373,20 @@ File_Policy_Ctx :: struct {
 file_policy_ctx_init :: proc(base: ^Options, path: string, alloc: runtime.Allocator, explain := false, explain_w: io.Writer = {}, for_fmt := false) -> (ctx: File_Policy_Ctx) {
 	ctx.opts = base^
 	if has_project_rules(base) || explain {
-		ctx.fp = resolve_file_policy(base, path, alloc, track_rules = explain)
+		fp := resolve_file_policy(base, path, alloc, track_rules = explain)
+		defer delete(fp.matched_rules)
+		if explain { explain_print_file_policy(explain_w, path, &fp, for_fmt = for_fmt) }
+		ctx.spec = fp.spec
+		ctx.opts = fp.opts
+		if fp.has_format {
+			ctx.opts.has_from = true
+			ctx.opts.from_spec = fp.spec
+			ctx.opts.from_framing = fp.framing
+		}
 		ctx.applied = true
-		if explain { explain_print_file_policy(explain_w, path, &ctx.fp, for_fmt = for_fmt) }
-		ctx.opts = options_with_policy(base, &ctx.fp)
+	} else if (base.encoding != .Auto || base.encoding_lossy) && .Encoding not_in base.cli_set && .Encoding_Lossy not_in base.cli_set {
+		sp, _ := detect_file_spec(&ctx.opts, path, alloc)
+		strip_binary_encoding(&ctx.opts, sp, base.cli_set, false)
 	}
 	return
 }
@@ -434,7 +402,8 @@ file_policy_ctx_resolve :: proc(o: ^Options, raw_path: string, alloc: runtime.Al
 @(private, optimization_mode = "favor_size")
 file_policy_ctx_destroy :: proc(ctx: ^File_Policy_Ctx) {
 	if ctx != nil && ctx.applied {
-		file_policy_destroy(&ctx.fp)
+		delete(ctx.opts.redact_paths)
+		ctx.opts.redact_paths = nil
 		ctx.applied = false
 	}
 }
@@ -474,21 +443,20 @@ Schema_Cache_Key :: struct {
 	dups:            tape.Duplicates,
 	yaml_schema_set: bool,
 	yaml_schema:    tape.Yaml_Dialect,
-	yaml_merge:     bool,
-	as_array:     bool, // DDL compiled as an array of rows (tabular validation)
+	yaml_merge:        bool,
+	as_array:          bool, // DDL compiled as an array of rows (tabular validation)
+	strict_ddl_checks: bool,
 }
 
 @(private)
 Schema_Cache :: struct {
-	entries:             map[Schema_Cache_Key]^schema.Compiled,
-	ref_indexes:         map[string]^Schema_Ref_Index,
-	stdin_compiled:      ^schema.Compiled,
-	stdin_array_compiled: ^schema.Compiled,
-	// Bytes of the first stdin read, retained so a mixed-shape run (JSON
-	// plus CSV inputs) compiles the second stdin slot from them instead of
-	// re-reading an exhausted stdin pipe.
-	stdin_bytes:         []u8,
-	alloc:               runtime.Allocator,
+	entries:     map[Schema_Cache_Key]^schema.Compiled,
+	ref_indexes: map[string]^Schema_Ref_Index,
+	// Bytes of the first stdin read, retained so subsequent compilations with
+	// different options (e.g. mixed-shape runs or per-file rules) reuse them
+	// instead of re-reading an exhausted stdin pipe.
+	stdin_bytes: []u8,
+	alloc:       runtime.Allocator,
 }
 
 @(private, optimization_mode = "favor_size")
@@ -514,12 +482,6 @@ schema_cache_destroy :: proc(sc: ^Schema_Cache) {
 		free(idx, sc.alloc)
 	}
 	delete(sc.ref_indexes)
-	if sc.stdin_compiled != nil {
-		schema.destroy(sc.stdin_compiled)
-	}
-	if sc.stdin_array_compiled != nil {
-		schema.destroy(sc.stdin_array_compiled)
-	}
 	if sc.stdin_bytes != nil {
 		delete(sc.stdin_bytes, sc.alloc)
 	}
@@ -537,17 +499,13 @@ schema_cache_ref_index :: proc(cache: ^Schema_Cache, o: ^Options, schema_path: s
 	if err != nil || idx == nil { return nil }
 	schema_ref_index_init(idx, cache.alloc)
 	dk, dkerr := strings.clone(dir, cache.alloc)
-	if dkerr != nil {
-		schema_ref_index_destroy(idx)
-		free(idx, cache.alloc)
-		return nil
-	}
-	if _, merr := map_insert(&cache.ref_indexes, dk, idx); merr != nil {
+	if dkerr != nil || reserve(&cache.ref_indexes, len(cache.ref_indexes) + 1) != nil {
 		delete(dk, cache.alloc)
 		schema_ref_index_destroy(idx)
 		free(idx, cache.alloc)
 		return nil
 	}
+	cache.ref_indexes[dk] = idx
 	return idx
 }
 
@@ -561,16 +519,29 @@ schema_cache_get :: proc(
 	strict_ddl_checks := true,
 ) -> (^schema.Compiled, bool) {
 	if schema_path == "" { return nil, true }
+	dr, has_dr := o.schema_draft.?
+	lookup := Schema_Cache_Key{
+		path            = schema_path,
+		ref_dir         = o.schema_ref,
+		table           = o.schema_table,
+		has_draft       = has_dr,
+		draft           = dr if has_dr else .D2020_12,
+		format_assert   = o.format_assert,
+		no_formats      = o.no_formats,
+		dups            = o.dups,
+		yaml_schema_set = o.yaml_schema_set,
+		yaml_schema     = o.yaml_schema,
+		yaml_merge        = o.has_from && o.from_spec == engine.spec_of_id(.Yaml_Merge),
+		as_array          = o.schema_as_array,
+		strict_ddl_checks = strict_ddl_checks,
+	}
+	if cached, found := cache.entries[lookup]; found {
+		return cached, true
+	}
+	eff_override := stdin_override
+	captured: []u8
+	capture: ^[]u8 = nil
 	if schema_path == "-" {
-		slot := &cache.stdin_array_compiled if o.schema_as_array else &cache.stdin_compiled
-		if slot^ != nil {
-			return slot^, true
-		}
-		// A mixed-shape run needs both slots, but stdin can be read once:
-		// compile the second slot from the bytes retained by the first.
-		eff_override := stdin_override
-		captured: []u8
-		capture: ^[]u8 = nil
 		if _, has_ov := stdin_override.?; !has_ov {
 			if cache.stdin_bytes != nil {
 				eff_override = cache.stdin_bytes
@@ -578,57 +549,26 @@ schema_cache_get :: proc(
 				capture = &captured
 			}
 		}
-		compiled, _, ok := compile_schema_file(o, schema_path, stderr_w, cache.alloc, eff_override, strict_ddl_checks = strict_ddl_checks, ref_index = schema_cache_ref_index(cache, o, schema_path), stdin_capture = capture)
-		if captured != nil {
-			cache.stdin_bytes = captured
-		}
-		if !ok { return nil, false }
-		slot^ = compiled
-		return compiled, true
 	}
-	dr, has_dr := o.schema_draft.?
-	lookup := Schema_Cache_Key{
-		path          = schema_path,
-		ref_dir       = o.schema_ref,
-		table         = o.schema_table,
-		has_draft     = has_dr,
-		draft         = dr if has_dr else .D2020_12,
-		format_assert   = o.format_assert,
-		no_formats      = o.no_formats,
-		dups            = o.dups,
-		yaml_schema_set = o.yaml_schema_set,
-		yaml_schema   = o.yaml_schema,
-		yaml_merge    = o.has_from && o.from_spec == engine.spec_of_id(.Yaml_Merge),
-		as_array      = o.schema_as_array,
+	compiled, _, ok := compile_schema_file(o, schema_path, stderr_w, cache.alloc, eff_override, strict_ddl_checks = strict_ddl_checks, ref_index = schema_cache_ref_index(cache, o, schema_path), stdin_capture = capture)
+	if captured != nil {
+		cache.stdin_bytes = captured
 	}
-	if cached, found := cache.entries[lookup]; found {
-		return cached, true
-	}
-	compiled, _, ok := compile_schema_file(o, schema_path, stderr_w, cache.alloc, stdin_override, strict_ddl_checks = strict_ddl_checks, ref_index = schema_cache_ref_index(cache, o, schema_path))
 	if !ok { return nil, false }
 	kp, kperr := strings.clone(schema_path, cache.alloc)
 	kr, krerr := strings.clone(o.schema_ref, cache.alloc)
 	kt, kterr := strings.clone(o.schema_table, cache.alloc)
-	if kperr != nil || krerr != nil || kterr != nil {
+	if kperr != nil || krerr != nil || kterr != nil || reserve(&cache.entries, len(cache.entries) + 1) != nil {
 		delete(kp, cache.alloc)
 		delete(kr, cache.alloc)
 		delete(kt, cache.alloc)
 		schema.destroy(compiled)
-		if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
-		return nil, false
+		return nil, cfg_oom(stderr_w)
 	}
 	owned_key := lookup
 	owned_key.path = kp
 	owned_key.ref_dir = kr
 	owned_key.table = kt
-	if rerr := reserve(&cache.entries, len(cache.entries) + 1); rerr != nil {
-		delete(kp, cache.alloc)
-		delete(kr, cache.alloc)
-		delete(kt, cache.alloc)
-		schema.destroy(compiled)
-		if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
-		return nil, false
-	}
 	cache.entries[owned_key] = compiled
 	return compiled, true
 }
@@ -690,6 +630,7 @@ resolve_report_base_dir :: proc(
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
 ) -> (base_dir: string, ok: bool) {
+	err: runtime.Allocator_Error
 	if o.baseline_root != "" {
 		if !os.is_dir(o.baseline_root) {
 			if stderr_w.procedure != nil {
@@ -697,28 +638,16 @@ resolve_report_base_dir :: proc(
 			}
 			return "", false
 		}
-		bd, err := ci_resolve_abs_clean(o.baseline_root, alloc)
-		if err != nil {
-			if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
-			return "", false
-		}
-		return bd, true
+		base_dir, err = ci_resolve_abs_clean(o.baseline_root, alloc)
+	} else if o.project_config != nil && o.project_config.loaded {
+		base_dir, err = strings.clone(o.project_config.root_dir, alloc)
+	} else if bl_path != "" {
+		dir := filepath.dir(bl_path)
+		if dir == "" { dir = "." }
+		base_dir, err = ci_resolve_abs_clean(dir, alloc)
+	} else {
+		return "", true
 	}
-	if o.project_config != nil && o.project_config.loaded {
-		bd, err := strings.clone(o.project_config.root_dir, alloc)
-		if err != nil {
-			if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
-			return "", false
-		}
-		return bd, true
-	}
-	if bl_path != "" {
-		bd, err := baseline_root_dir(bl_path, alloc)
-		if err != nil {
-			if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
-			return "", false
-		}
-		return bd, true
-	}
-	return "", true
+	if err != nil { return "", cfg_oom(stderr_w) }
+	return base_dir, true
 }

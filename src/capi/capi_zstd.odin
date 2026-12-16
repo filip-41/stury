@@ -8,7 +8,6 @@ import "stury:engine"
 
 @(export)
 stury_zstd_dict_new :: proc "c" (
-	a: ^Arena,
 	dict_bytes: [^]u8,
 	dict_len: c.size_t,
 	out: ^^engine.Zstd_Dict,
@@ -24,7 +23,6 @@ stury_zstd_dict_new :: proc "c" (
 	}
 	dict, derr := engine.zstd_dict_parse(bytes, runtime.default_allocator())
 	if derr != .None || dict == nil {
-		_ = a
 		if derr == .Out_Of_Memory {
 			return err_static(.No_Memory, "out of memory")
 		}
@@ -65,25 +63,12 @@ stury_zstd_decompress :: proc "c" (
 	buf := make([dynamic]u8, heap_alloc)
 	defer delete(buf)
 
-	b := budget_from_c(budget)
-	dopts := engine.Decompress_Options{
-		max_output = engine.decompress_limit(b),
-		zstd_dict  = dict,
+	detail: string
+	derr := engine.decompress_into(&buf, .Zstd, bytes, engine.decompress_opts_for_budget(budget_from_c(budget), dict), heap_alloc, &detail)
+	if derr != .None {
+		return err_from_decompress(derr, "zstd output exceeds budget limit", "unsupported zstd feature", "invalid zstd frame", a, detail)
 	}
-	derr := engine.decompress_into(&buf, .Zstd, bytes, dopts, heap_alloc)
-	switch derr {
-	case .None:
-		return finish_arena_out(a, buf[:], {}, out, out_len, nil)
-	case .Limit_Exceeded:
-		return err_static(.Budget, "zstd output exceeds budget limit")
-	case .Out_Of_Memory:
-		return err_static(.No_Memory, "out of memory")
-	case .Unsupported:
-		return err_static(.Unsupported, "unsupported zstd feature")
-	case .Invalid:
-		return err_static(.Syntax, "invalid zstd frame")
-	}
-	return err_static(.Syntax, "invalid zstd frame")
+	return finish_arena_out(a, buf[:], {}, out, out_len, nil)
 }
 
 @(export)
@@ -104,27 +89,16 @@ stury_zstd_compress :: proc "c" (
 	if !ok {
 		return err_static(.Invalid_Arg, "invalid input buffer or length")
 	}
-	if level < 0 || level > 9 {
-		return err_static(.Invalid_Arg, "zstd compression level must be 0..9")
-	}
 	heap_alloc := runtime.default_allocator()
-	copts := engine.Compress_Options{
-		level     = int(level),
-		zstd_dict = dict,
-	}
-	res, cerr := engine.compress_bytes(.Zstd, bytes, copts, heap_alloc)
+	res, cerr := engine.compress_bytes(.Zstd, bytes, {level = int(level), zstd_dict = dict}, heap_alloc)
 	defer delete(res, heap_alloc)
-	switch cerr {
+	#partial switch cerr {
 	case .None:
 		return finish_arena_out(a, res, {}, out, out_len, nil)
 	case .Invalid_Level:
 		return err_static(.Invalid_Arg, "zstd compression level must be 0..9")
 	case .Out_Of_Memory:
 		return err_static(.No_Memory, "out of memory")
-	case .Unsupported:
-		return err_static(.Unsupported, "unsupported compression codec")
-	case .Io_Error, .Failed:
-		return err_static(.Query_Runtime, "zstd compression failed")
 	}
 	return err_static(.Query_Runtime, "zstd compression failed")
 }

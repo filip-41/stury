@@ -9,14 +9,14 @@ import "stury:lib/core/tape"
 import "stury:lib/schema/schema"
 import "stury:stury"
 
-@(private)
-VERSION_DEFINE :: #config(STURY_VERSION, "0.4.5")
-VERSION :: VERSION_DEFINE[1:len(VERSION_DEFINE) - 1] when len(VERSION_DEFINE) >= 2 && (VERSION_DEFINE[0] == '"' || VERSION_DEFINE[0] == '\'') && VERSION_DEFINE[len(VERSION_DEFINE) - 1] == VERSION_DEFINE[0] else VERSION_DEFINE
-@(private)
+VERSION :: engine.STURY_VERSION
+@(private = "file")
 GIT_HASH_DEFINE :: #config(STURY_GIT_HASH, "")
 when len(GIT_HASH_DEFINE) >= 2 {
+	@(private = "file")
 	GIT_HASH :: GIT_HASH_DEFINE[1:len(GIT_HASH_DEFINE) - 1] when (GIT_HASH_DEFINE[0] == '"' || GIT_HASH_DEFINE[0] == '\'') && GIT_HASH_DEFINE[len(GIT_HASH_DEFINE) - 1] == GIT_HASH_DEFINE[0] else GIT_HASH_DEFINE
 } else {
+	@(private = "file")
 	GIT_HASH :: GIT_HASH_DEFINE
 }
 @(private = "file")
@@ -139,7 +139,6 @@ Cli_Flag :: enum u8 {
 	Schema_Ref,
 	Schema_Draft,
 	Format_Assert,
-	No_Format,
 	Skip_Bad,
 	No_Ignore,
 	Threads,
@@ -149,11 +148,8 @@ Cli_Flag :: enum u8 {
 	Max_Nodes,
 	Expansion_Limit,
 	Yaml_Schema,
-	Out_Yaml_Schema,
 	Xml_Arrays,
 	Xml_Mixed,
-	With_Attrs,
-	Null_Missing_Columns,
 	Unread_Entities,
 	Non_Finite,
 	Infer,
@@ -173,18 +169,16 @@ Cli_Flag :: enum u8 {
 	Skip_Hidden_Sheets,
 	Skip_Hidden_Rows,
 	Skip_Hidden_Cols,
-	Xinclude,
-	Compress,
-	Decompress,
-	Zstd_Dict,
 	Encoding,
 	Encoding_Lossy,
 	Table,
 	Sheet_Range,
 	Defined_Name,
-	Out_Sheet,
 	Fill_Merged,
 }
+
+@(private)
+Cli_Flags :: bit_set[Cli_Flag; u64]
 
 @(private)
 Schema_Ref_Map :: struct {
@@ -207,12 +201,10 @@ Options :: struct {
 	xinclude_base:     string,
 	compress:          Compress_Mode,
 	compress_level:    int,
-	compress_level_set: bool,
 	decompress:        Decompress_Mode,
 	zstd_dict_path:    string,
 	zstd_dict:         ^engine.Zstd_Dict, // non-owning; loaded and freed in `run_with_options`
 	encoding:          engine.Encoding,
-	encoding_set:      bool,
 	encoding_lossy:    bool,
 	compact:           bool,
 	indent_set:        bool,
@@ -263,7 +255,6 @@ Options :: struct {
 	grow_header:       bool,
 	dsv_in_set:        bool,
 	dsv_out_set:       bool,
-	schema_diff_mode:  bool,
 	format_assert:     bool,
 	no_formats:        schema.String_Formats,
 	ranges:            bool,
@@ -300,7 +291,7 @@ Options :: struct {
 	serve_conn_timeout_ms:    u64,
 	serve_request_timeout_ms: u64,
 	serve_max_conns:          int,
-	cli_set:              bit_set[Cli_Flag; u128],
+	cli_set:              Cli_Flags,
 	config_file:          string,
 	baseline_root:        string,
 	project_config:       ^Project_Config,
@@ -335,7 +326,6 @@ Options :: struct {
 	schema_ref:        string,
 	schema_ref_maps:   [dynamic]Schema_Ref_Map,
 	schema_package:    string,
-	schema_package_set: bool,
 	old_schema:        string,
 	new_schema:        string,
 	schema_draft:      Maybe(schema.Draft),
@@ -354,7 +344,6 @@ Options :: struct {
 	xml_tolerate:      tape.Tolerances,
 	json_tolerate:     tape.Tolerances,
 	xml_arrays:        tape.Xml_Arrays,
-	xml_arrays_set:    bool,
 	xml_mixed_allow:   bool,
 	yaml_schema:         tape.Yaml_Dialect,
 	yaml_schema_set:     bool,
@@ -422,7 +411,6 @@ parse_fmt_range_spec :: proc(raw: string) -> (rs: engine.Range_Spec, ok: bool) {
 		colon := strings.index_byte(part, ':')
 		if colon <= 0 || colon + 1 >= len(part) { return 0, 0, false }
 		ls, cs := part[:colon], part[colon + 1:]
-		if strings.index_byte(cs, ':') >= 0 { return 0, 0, false }
 		for b in transmute([]u8)ls { if b < '0' || b > '9' { return 0, 0, false } }
 		for b in transmute([]u8)cs { if b < '0' || b > '9' { return 0, 0, false } }
 		lv, l_ok := strconv.parse_u64_of_base(ls, 10)
@@ -448,33 +436,21 @@ parse_fmt_range_spec :: proc(raw: string) -> (rs: engine.Range_Spec, ok: bool) {
 parse_edit_docs_spec :: proc(raw: string, out: ^[dynamic]Edit_Doc_Range) -> (mode: Edit_Docs_Mode, ok: bool) {
 	s := strings.trim_space(raw)
 	if len(s) == 0 { return .Default, false }
+	clear(out)
 	if s == "all" {
-		clear(out)
 		return .All, true
 	}
-	clear(out)
-	rest := s
-	for {
-		comma := strings.index_byte(rest, ',')
-		part := rest[:comma] if comma >= 0 else rest
-		part = strings.trim_space(part)
+	if s[len(s) - 1] == ',' { return .Default, false }
+	for part_raw in strings.split_iterator(&s, ",") {
+		part := strings.trim_space(part_raw)
 		if len(part) == 0 { return .Default, false }
 		dash := strings.index_byte(part, '-')
-		if dash >= 0 {
-			lo_s := strings.trim_space(part[:dash])
-			hi_s := strings.trim_space(part[dash + 1:])
-			if len(lo_s) == 0 || len(hi_s) == 0 { return .Default, false }
-			lo, lok := strconv.parse_int(lo_s, 10)
-			hi, hok := strconv.parse_int(hi_s, 10)
-			if !lok || !hok || lo < 0 || hi < lo { return .Default, false }
-			append(out, Edit_Doc_Range{lo = lo, hi = hi})
-		} else {
-			idx, iok := strconv.parse_int(part, 10)
-			if !iok || idx < 0 { return .Default, false }
-			append(out, Edit_Doc_Range{lo = idx, hi = idx})
-		}
-		if comma < 0 { break }
-		rest = rest[comma + 1:]
+		lo_s := strings.trim_space(part[:dash] if dash >= 0 else part)
+		hi_s := strings.trim_space(part[dash + 1:]) if dash >= 0 else lo_s
+		lo, lok := strconv.parse_int(lo_s, 10)
+		hi, hok := strconv.parse_int(hi_s, 10)
+		if len(lo_s) == 0 || len(hi_s) == 0 || !lok || !hok || lo < 0 || hi < lo { return .Default, false }
+		append(out, Edit_Doc_Range{lo = lo, hi = hi})
 	}
 	return .Selected, len(out) > 0
 }

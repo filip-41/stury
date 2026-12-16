@@ -19,22 +19,6 @@ serve_sig_handler :: proc "c" (sig: posix.Signal) {
 	sync.atomic_store(&serve_stop_flag, i32(sig))
 }
 
-@(private = "file", optimization_mode = "favor_size")
-serve_install_signals :: proc() -> Follow_Sig_State {
-	// Ignore SIGPIPE so abrupt client disconnects return EPIPE instead of killing the server.
-	return posix_install_stop_signals(serve_sig_handler, ignore_sigpipe = true)
-}
-
-@(private = "file", optimization_mode = "favor_size")
-serve_restore_signals :: proc(st: ^Follow_Sig_State) {
-	posix_restore_stop_signals(st)
-}
-
-@(private, optimization_mode = "favor_size")
-serve_platform_supported :: proc "contextless" () -> bool {
-	return true
-}
-
 @(private, optimization_mode = "favor_size")
 serve_max_socket_path_len :: proc "contextless" () -> int {
 	return len(posix.sockaddr_un{}.sun_path) - 1
@@ -72,7 +56,6 @@ serve_fd_write_all :: proc(ctx_raw: rawptr, data: []u8) -> bool {
 	fc := (^Serve_Fd_Ctx)(ctx_raw)
 	left := data
 	write_start := time.tick_now()
-	conn_timeout := time.Duration(fc.srv.conn_timeout_ms) * time.Millisecond
 	for len(left) > 0 {
 		n := posix.send(fc.fd, raw_data(left), c.size_t(len(left)), {})
 		if n > 0 {
@@ -85,27 +68,18 @@ serve_fd_write_all :: proc(ctx_raw: rawptr, data: []u8) -> bool {
 		}
 		err := posix.errno()
 		if err == .EINTR {
-			if serve_is_stopped() || sync.atomic_load(&fc.srv.cancel) != 0 {
-				return false
-			}
-			if fc.srv.conn_timeout_ms > 0 && time.tick_since(write_start) >= conn_timeout {
+			if serve_conn_aborted(fc.srv) || serve_conn_timed_out(fc.srv, write_start) {
 				return false
 			}
 			continue
 		}
 		if err == .EAGAIN || err == .EWOULDBLOCK {
-			if fc.srv.conn_timeout_ms > 0 && time.tick_since(write_start) >= conn_timeout {
+			if serve_conn_timed_out(fc.srv, write_start) {
 				return false
 			}
 			pfd := [1]posix.pollfd{{fd = fc.fd, events = {.OUT}}}
 			pr := posix.poll(raw_data(pfd[:]), 1, SERVE_POLL_MS)
-			if pr < 0 && posix.errno() != .EINTR {
-				return false
-			}
-			if serve_is_stopped() || sync.atomic_load(&fc.srv.cancel) != 0 {
-				return false
-			}
-			if fc.srv.conn_timeout_ms > 0 && time.tick_since(write_start) >= conn_timeout {
+			if (pr < 0 && posix.errno() != .EINTR) || serve_conn_aborted(fc.srv) || serve_conn_timed_out(fc.srv, write_start) {
 				return false
 			}
 			continue
@@ -113,6 +87,28 @@ serve_fd_write_all :: proc(ctx_raw: rawptr, data: []u8) -> bool {
 		return false
 	}
 	return true
+}
+
+@(private = "file", optimization_mode = "favor_size")
+serve_fd_read_chunk :: proc(ctx_raw: rawptr, dst: []u8, idle_start: time.Tick) -> (n: int, st: Serve_Read_Status) {
+	fc := (^Serve_Fd_Ctx)(ctx_raw)
+	pfd := [1]posix.pollfd{{fd = fc.fd, events = {.IN}}}
+	pr := posix.poll(raw_data(pfd[:]), 1, SERVE_POLL_MS)
+	if pr < 0 {
+		return 0, .Retry if posix.errno() == .EINTR else .Error
+	}
+	if pr == 0 {
+		return 0, .Error if serve_conn_timed_out(fc.srv, idle_start) else .Retry
+	}
+	got := posix.recv(fc.fd, raw_data(dst), c.size_t(len(dst)), {})
+	if got < 0 {
+		err := posix.errno()
+		return 0, .Retry if (err == .EINTR || err == .EAGAIN || err == .EWOULDBLOCK) else .Error
+	}
+	if got == 0 {
+		return 0, .Eof
+	}
+	return int(got), .Data
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -129,52 +125,7 @@ serve_conn_worker :: proc(th: ^thread.Thread) {
 
 	fctx := Serve_Fd_Ctx{srv = srv, fd = fd}
 	writer := Serve_Writer{fn = serve_fd_write_all, ctx = &fctx}
-
-	buf := make([dynamic]u8, 0, 4096, srv.lalloc)
-	defer delete(buf)
-
-	tmp: [4096]u8
-	idle_start := time.tick_now()
-	conn_timeout := time.Duration(srv.conn_timeout_ms) * time.Millisecond
-
-	for {
-		if writer.failed || serve_is_stopped() || sync.atomic_load(&srv.cancel) != 0 {
-			return
-		}
-
-		pfd := [1]posix.pollfd{{fd = fd, events = {.IN}}}
-		pr := posix.poll(raw_data(pfd[:]), 1, SERVE_POLL_MS)
-		if pr < 0 {
-			if posix.errno() == .EINTR {
-				continue
-			}
-			return
-		}
-		if pr == 0 {
-			if srv.conn_timeout_ms > 0 && time.tick_since(idle_start) >= conn_timeout {
-				return
-			}
-			continue
-		}
-
-		n := posix.recv(fd, raw_data(tmp[:]), c.size_t(len(tmp)), {})
-		if n < 0 {
-			err := posix.errno()
-			if err == .EINTR || err == .EAGAIN || err == .EWOULDBLOCK {
-				continue
-			}
-			return
-		}
-		if n == 0 {
-			serve_conn_flush_eof(slot, buf[:], &writer)
-			return
-		}
-
-		idle_start = time.tick_now()
-		if !serve_conn_feed_chunk(slot, &buf, tmp[:int(n)], &writer) {
-			return
-		}
-	}
+	serve_conn_read_loop(slot, &writer, serve_fd_read_chunk, &fctx)
 }
 
 @(private, optimization_mode = "favor_size")
@@ -259,20 +210,16 @@ run_serve :: proc(o: ^Options, _: io.Writer, stderr_w: io.Writer, alloc: runtime
 	}
 	set_fd_nonblock(listen_fd)
 
-	if stderr_w.procedure != nil {
-		fmt.wprintf(stderr_w, "listening on %s\n", sock_path)
-		if f, has_f := io.to_flusher(stderr_w); has_f {
-			_ = io.flush(f)
-		}
-	}
+	serve_announce_listening(stderr_w, sock_path)
 
 	defer {
 		posix.close(listen_fd)
 		_ = posix.unlink(cpath)
 	}
 
-	sig_state := serve_install_signals()
-	defer serve_restore_signals(&sig_state)
+	// Ignore SIGPIPE so abrupt client disconnects return EPIPE instead of killing the server.
+	sig_state := posix_install_stop_signals(serve_sig_handler, ignore_sigpipe = true)
+	defer posix_restore_stop_signals(&sig_state)
 
 	srv: Serve_State
 	serve_state_init(&srv, o, alloc)
@@ -283,35 +230,21 @@ run_serve :: proc(o: ^Options, _: io.Writer, stderr_w: io.Writer, alloc: runtime
 	context.allocator = srv.lalloc
 	defer context.allocator = old_alloc
 
-	slots, serr := make([]Serve_Conn_Slot, srv.max_conns, srv.lalloc)
-	if serr != nil {
-		fmt.wprintln(stderr_w, "stury: error: out of memory")
-		return EXIT_RUNTIME
-	}
-	for &s in slots {
-		s.handle = SERVE_UNIX_INVALID_HANDLE
-	}
+	slots, slots_ok := serve_alloc_slots(&srv, SERVE_UNIX_INVALID_HANDLE, stderr_w)
+	if !slots_ok { return EXIT_RUNTIME }
 	defer {
 		serve_shutdown_slots(&srv, slots)
 		delete(slots, srv.lalloc)
 	}
 
 	last_activity := time.tick_now()
-	idle_limit := time.Duration(srv.idle_timeout_ms) * time.Millisecond
 
 	for !serve_is_stopped() {
-		serve_reap_done_slots(slots, SERVE_UNIX_INVALID_HANDLE)
-		serve_check_slot_deadlines(&srv, slots)
-
-		active := sync.atomic_load(&srv.active_conns)
-		if active > 0 {
-			last_activity = time.tick_now()
-		} else if srv.idle_timeout_ms > 0 && time.tick_since(last_activity) >= idle_limit {
+		if !serve_loop_tick(&srv, slots, SERVE_UNIX_INVALID_HANDLE, &last_activity) {
 			break
 		}
 
-		free_slot := serve_find_free_slot(slots)
-		if free_slot == nil {
+		if serve_find_free_slot(slots) == nil {
 			// At `--max-conns` capacity: wait briefly before re-checking for completed workers.
 			_ = posix.poll(nil, 0, SERVE_POLL_MS)
 			continue
@@ -337,33 +270,14 @@ run_serve :: proc(o: ^Options, _: io.Writer, stderr_w: io.Writer, alloc: runtime
 			}
 			cfd := posix.accept(listen_fd, nil, nil)
 			if cfd < 0 {
-				err := posix.errno()
-				if err == .EAGAIN || err == .EWOULDBLOCK || err == .EINTR {
-					break
-				}
 				break
 			}
 			set_fd_nonblock(cfd)
 
-			slot^ = {
-				srv    = &srv,
-				handle = uintptr(int(cfd)),
-				in_use = true,
-				done   = 0,
-			}
-			sync.atomic_add(&srv.active_conns, 1)
-			th := thread.create(serve_conn_worker)
-			if th == nil {
-				sync.atomic_sub(&srv.active_conns, 1)
+			if !serve_spawn_conn(&srv, slot, uintptr(int(cfd)), serve_conn_worker, SERVE_UNIX_INVALID_HANDLE, &last_activity) {
 				posix.close(cfd)
-				slot.handle = SERVE_UNIX_INVALID_HANDLE
-				slot.in_use = false
 				break
 			}
-			th.data = slot
-			slot.th = th
-			last_activity = time.tick_now()
-			thread.start(th)
 		}
 	}
 

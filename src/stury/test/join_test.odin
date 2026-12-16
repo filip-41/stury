@@ -14,7 +14,7 @@ native_multi_source_joins_and_hash_joins :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	// 1. `jq_compile_with_joins` (`hash_join`, `left_join`, `semi_join`, `anti_join`).
-	jprog, jerrs := stury.jq_compile_with_joins(`hash_join([{"id":1,"name":"Ada"},{"id":2,"name":"Bob"}]; .uid; .id) | map({order: .[0].oid, user: .[1].name})`)
+	jprog, jerrs := stury.jq_compile(`hash_join([{"id":1,"name":"Ada"},{"id":2,"name":"Bob"}]; .uid; .id) | map({order: .[0].oid, user: .[1].name})`)
 	testing.expect_value(t, len(jerrs), 0)
 	defer stury.destroy(jprog)
 

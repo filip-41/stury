@@ -33,6 +33,12 @@ Walk_Dir_Entry :: struct {
 	kind: Walk_Entry_Kind,
 }
 
+@(private)
+walk_entries_delete :: proc(entries: ^[dynamic]Walk_Dir_Entry, alloc: runtime.Allocator) {
+	for e in entries^ { delete(e.name, alloc) }
+	delete(entries^)
+}
+
 // A glob in gitignore(5) syntax: `*` and `?` within a segment, `[...]` a character class,
 // `**` across directories. Leading `!` negates, trailing `/` matches directories only, and a
 // leading or internal `/` anchors the pattern to the walk root (or ignore file's directory).
@@ -63,6 +69,14 @@ Walk_Result :: struct {
 @(private = "file", rodata)
 VCS_DIRS := [4]string{".git", ".hg", ".svn", ".jj"}
 
+@(private, optimization_mode = "favor_size")
+is_vcs_dir :: proc "contextless" (name: string) -> bool {
+	for v in VCS_DIRS {
+		if name == v { return true }
+	}
+	return false
+}
+
 @(private)
 Ignore_Rule :: struct {
 	glob: Glob,
@@ -82,9 +96,10 @@ Walker :: struct {
 	has_from:      bool,
 	from_spec:     engine.Spec,
 	from_framing:  engine.Framing,
-	seq:           bool,
-	in_place:      bool,
-	compress:      Compress_Mode,
+	seq:            bool,
+	in_place:       bool,
+	accept_any_ext: bool,
+	compress:       Compress_Mode,
 	use_ignore:    bool,
 	ignore_case:   bool,
 	in_work_tree:  bool,
@@ -226,6 +241,16 @@ resolve_input_files :: proc(
 		}
 	}
 
+	if o.in_place && !o.recursive {
+		for p in named {
+			if p != "-" && os.is_dir(p) {
+				if stderr_w.procedure != nil {
+					fmt.wprintln(stderr_w, "stury: error: --in-place on a directory requires --recursive (pass --yes to skip confirmation)")
+				}
+				return false
+			}
+		}
+	}
 	is_check := o.command == .Check || (o.command == .Schema && o.schema_verb == .Check)
 	// `--no-ignore` disables gitignore/ignore files only; `[files].exclude` from `stury.toml` stays active.
 	wr^ = walk_paths(named[:], o.globs[:], o.has_from, o.from_spec, o.from_framing, !o.no_ignore, alloc, o.seq, o.in_place, o.project_config, true, is_check, o.compress)
@@ -253,6 +278,7 @@ walk_paths :: proc(
 	use_cfg_excl := true,
 	collect_filters := false,
 	compress := Compress_Mode.None,
+	accept_any_ext := false,
 ) -> (wr: Walk_Result) {
 	wr = {
 		files        = make([dynamic]string, 0, len(named), alloc),
@@ -267,9 +293,10 @@ walk_paths :: proc(
 		has_from      = has_from,
 		from_spec     = from_spec,
 		from_framing  = from_framing,
-		seq           = seq,
-		in_place      = in_place,
-		compress      = compress,
+		seq            = seq,
+		in_place       = in_place,
+		accept_any_ext = accept_any_ext,
+		compress       = compress,
 		use_ignore    = use_ignore,
 		ignore_case   = DEFAULT_IGNORE_CASE,
 		cfg           = cfg if has_cfg else nil,
@@ -349,16 +376,6 @@ walk_paths :: proc(
 	return wr
 }
 
-@(private = "file", optimization_mode = "favor_size")
-has_positive_glob :: proc(globs: []Glob) -> bool {
-	for g in globs {
-		if !g.negated {
-			return true
-		}
-	}
-	return false
-}
-
 // Uses `stat` (following symlinks) so a symlink to a directory named on the command line is walked.
 @(private = "file", optimization_mode = "favor_size")
 is_named_dir :: proc(path: string, alloc: runtime.Allocator) -> bool {
@@ -401,6 +418,30 @@ path_join_sep :: proc(dir: string) -> string {
 	return "/"
 }
 
+@(private, optimization_mode = "favor_size")
+walk_resolve_unknown_kinds :: proc(dir, sep: string, entries: []Walk_Dir_Entry, alloc: runtime.Allocator) {
+	for &e in entries {
+		if e.kind != .Unknown { continue }
+		full, cerr := strings.concatenate({dir, sep, e.name}, alloc)
+		if cerr != nil {
+			e.kind = .Other
+			continue
+		}
+		info, lerr := os.lstat(full, alloc)
+		delete(full, alloc)
+		if lerr != nil {
+			e.kind = .Other
+		} else {
+			#partial switch info.type {
+			case .Regular:   e.kind = .File
+			case .Directory: e.kind = .Dir
+			case:            e.kind = .Other
+			}
+			os.file_info_delete(info, alloc)
+		}
+	}
+}
+
 @(private = "file", optimization_mode = "favor_size")
 walk_dir :: proc(w: ^Walker, dir, rel: string, depth: int) {
 	if depth > MAX_WALK_DEPTH {
@@ -415,34 +456,13 @@ walk_dir :: proc(w: ^Walker, dir, rel: string, depth: int) {
 		append(&w.out.files, kept)
 		return
 	}
-	defer {
-		for e in entries {
-			delete(e.name, w.alloc)
-		}
-		delete(entries)
-	}
+	defer walk_entries_delete(&entries, w.alloc)
 
 	sep := path_join_sep(dir)
 
 	// Resolve DT_UNKNOWN entries via lstat (no symlink following) before sorting so directory
 	// entries always sort with their trailing `/` byte.
-	for &e in entries {
-		if e.kind == .Unknown {
-			full := strings.concatenate({dir, sep, e.name}, w.alloc)
-			info, lerr := os.lstat(full, w.alloc)
-			delete(full, w.alloc)
-			if lerr != nil {
-				e.kind = .Other
-			} else {
-				#partial switch info.type {
-				case .Regular:   e.kind = .File
-				case .Directory: e.kind = .Dir
-				case:            e.kind = .Other
-				}
-				os.file_info_delete(info, w.alloc)
-			}
-		}
-	}
+	walk_resolve_unknown_kinds(dir, sep, entries[:], w.alloc)
 
 	base_sort.by(entries[:], walk_before)
 
@@ -547,7 +567,7 @@ walk_dir :: proc(w: ^Walker, dir, rel: string, depth: int) {
 			if w.collect_fltrs && w.in_cfg_root && w.cfg != nil {
 				_, _, is_rule_fmt := config_rule_format_for_rel(w.cfg, cfg_sub)
 				_, _, is_data_fmt := detect_path_format(e.name)
-				if !is_rule_fmt && !is_data_fmt && !last_negated(w.globs, sub, false, DEFAULT_IGNORE_CASE) && (!w.includes || walk_cli_globs_allow(w.globs, sub)) {
+				if !is_rule_fmt && !is_data_fmt && walk_cli_globs_allow(w.globs, sub, w.includes) {
 					if fidx, matched := walk_match_filter_rel(w.cfg, cfg_sub); matched {
 						append(&w.out.filter_files, Walk_Filter_Hit{
 							path       = strings.concatenate({dir, sep, e.name}, w.alloc),
@@ -563,16 +583,6 @@ walk_dir :: proc(w: ^Walker, dir, rel: string, depth: int) {
 			append(&w.out.files, strings.concatenate({dir, sep, e.name}, w.alloc))
 		}
 	}
-}
-
-@(private = "file", optimization_mode = "favor_size")
-is_vcs_dir :: proc "contextless" (name: string) -> bool {
-	for v in VCS_DIRS {
-		if name == v {
-			return true
-		}
-	}
-	return false
 }
 
 @(private = "file", optimization_mode = "favor_size")

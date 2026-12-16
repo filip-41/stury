@@ -166,6 +166,7 @@ ERROR_META := [Error_Kind]struct { code, msg: string }{
 }
 
 error_code :: proc "contextless" (kind: Error_Kind) -> string { return ERROR_META[kind].code if kind <= max(Error_Kind) else "unknown" }
+error_msg :: proc "contextless" (kind: Error_Kind) -> string { return ERROR_META[kind].msg if kind <= max(Error_Kind) else "Validation failed" }
 
 @(optimization_mode = "favor_size")
 entry_message :: proc(e: Error_Entry, allocator := context.allocator, opts := Problem_Opts{}) -> (msg: string, err: runtime.Allocator_Error) {

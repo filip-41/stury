@@ -255,8 +255,7 @@ errs = []; \
 check = lambda p, pat_re, desc: (errs.append(f"missing file: {p}") if not pathlib.Path(p).is_file() else (errs.append(f"{p}: expected {desc}") if not re.search(pat_re, pathlib.Path(p).read_text(encoding="utf-8"), re.M) else None)); \
 check_absent = lambda p, pat_re, desc: (errs.append(f"missing file: {p}") if not pathlib.Path(p).is_file() else (errs.append(f"{p}: unexpected {desc}") if re.search(pat_re, pathlib.Path(p).read_text(encoding="utf-8"), re.M) else None)); \
 check_all = lambda p, pat_re, desc: (errs.append(f"missing file: {p}") if not pathlib.Path(p).is_file() else (lambda ms: errs.append(f"{p}: expected {desc}") if not ms else (errs.append(f"{p}: {desc} has stale version(s) {sorted(set(m for m in ms if m != ver))}") if any(m != ver for m in ms) else None))(re.findall(pat_re, pathlib.Path(p).read_text(encoding="utf-8"), re.M))); \
-check("src/cli/args.odin", rf"#config\(STURY_VERSION,\s*\"{re.escape(ver)}\"\)", f"STURY_VERSION default {ver}"); \
-check("src/capi/capi.odin", rf"#config\(STURY_VERSION,\s*\"{re.escape(ver)}\"\)", f"STURY_VERSION default {ver}"); \
+check("src/engine/ops.odin", rf"#config\(STURY_VERSION,\s*\"{re.escape(ver)}\"\)", f"STURY_VERSION default {ver}"); \
 check("src/capi/stury.h", rf"#define\s+STURY_VERSION_MAJOR\s+{maj}\b", f"STURY_VERSION_MAJOR {maj}"); \
 check("src/capi/stury.h", rf"#define\s+STURY_VERSION_MINOR\s+{minor}\b", f"STURY_VERSION_MINOR {minor}"); \
 check("src/capi/stury.h", rf"#define\s+STURY_VERSION_PATCH\s+{pat}\b", f"STURY_VERSION_PATCH {pat}"); \

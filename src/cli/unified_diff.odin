@@ -138,6 +138,13 @@ color_diff_stream_proc :: proc(stream_data: rawptr, mode: io.Stream_Mode, p: []b
 	return i64(len(p)), .None
 }
 
+@(private = "file", optimization_mode = "favor_size")
+color_diff_finish :: proc(cs: ^Color_Diff_Stream, ok: bool) -> bool {
+	if !ok { return false }
+	if len(cs.line) > 0 && !color_diff_emit_line(cs, cs.line[:], false) { return false }
+	return !cs.osink.failed
+}
+
 // Writes a standard POSIX unified diff (`--- <display>\n+++ <display>\n@@ ... @@`) between `orig` and `data`.
 // Honors `budget_bytes` (when > 0) by capping Myers trace memory and streaming directly to `osink` with zero extra line buffering.
 @(optimization_mode = "favor_size")
@@ -163,26 +170,25 @@ write_unified_diff :: proc(
 
 	// Fast path: `core:diff` matches POSIX unified output and fits normal budgets; tight budgets or OOM
 	// fall through to the streaming single-hunk fallback below.
-	nt_a := cdiff.token_count(string(orig), .Line)
-	nt_b := cdiff.token_count(string(data), .Line)
-	est_bytes := u64(cdiff.changes_size(nt_a, nt_b)) * 8 + u64(cdiff.scratch_size_text(nt_a, nt_b))
-	if budget_bytes == 0 || est_bytes <= budget_bytes {
+	fits_budget := true
+	if budget_bytes > 0 {
+		nt_a := cdiff.token_count(string(orig), .Line)
+		nt_b := cdiff.token_count(string(data), .Line)
+		est_bytes := u64(cdiff.changes_size(nt_a, nt_b)) * 8 + u64(cdiff.scratch_size_text(nt_a, nt_b))
+		fits_budget = est_bytes <= budget_bytes
+	}
+	if fits_budget {
 		d, derr := cdiff.diff_text(string(orig), string(data), alloc, alloc)
 		if derr == nil {
 			defer cdiff.text_diff_destroy(d, alloc)
+			cs: Color_Diff_Stream
 			if color {
-				cs := Color_Diff_Stream{osink = osink, line = make([dynamic]u8, 0, 128, alloc)}
-				defer delete(cs.line)
-				cw := io.Writer{procedure = color_diff_stream_proc, data = &cs}
-				werr := cdiff.write_unified(cw, d, display, display, context_len = UNIFIED_CONTEXT)
-				if werr == nil && len(cs.line) > 0 {
-					if !color_diff_emit_line(&cs, cs.line[:], false) { return false }
-				}
-				return werr == nil && !osink.failed
+				cs = {osink = osink, line = make([dynamic]u8, 0, 128, alloc)}
 			}
-			w := out_stream_writer(osink)
+			defer delete(cs.line)
+			w := io.Writer{procedure = color_diff_stream_proc, data = &cs} if color else out_stream_writer(osink)
 			werr := cdiff.write_unified(w, d, display, display, context_len = UNIFIED_CONTEXT)
-			return werr == nil && !osink.failed
+			return color_diff_finish(&cs, werr == nil) if color else (werr == nil && !osink.failed)
 		}
 	}
 
@@ -205,22 +211,16 @@ write_unified_diff :: proc(
 
 	a_mid := a[prefix:len(a) - suffix]
 	b_mid := b[prefix:len(b) - suffix]
-	if len(a_mid) == 0 && len(b_mid) == 0 {
-		return true
-	}
 
 	target_osink := osink
 	color_s: Color_Diff_Stream
 	color_osink: Out_Stream
 	if color {
-		color_s = Color_Diff_Stream{osink = osink, line = make([dynamic]u8, 0, 128, alloc)}
+		color_s = {osink = osink, line = make([dynamic]u8, 0, 128, alloc)}
 		out_stream_init(&color_osink, io.Writer{procedure = color_diff_stream_proc, data = &color_s}, false, false)
 		target_osink = &color_osink
 	}
-	defer if color {
-		if len(color_s.line) > 0 { _ = color_diff_emit_line(&color_s, color_s.line[:], false) }
-		delete(color_s.line)
-	}
+	defer delete(color_s.line)
 
 	if !out_stream_write(target_osink, transmute([]u8)string("--- ")) ||
 		!out_stream_write(target_osink, transmute([]u8)display) ||
@@ -252,7 +252,7 @@ write_unified_diff :: proc(
 		if !write_diff_line(target_osink, ' ', a[suf_start + k]) { return false }
 	}
 	if color {
-		if !out_stream_flush(&color_osink) { return false }
+		return color_diff_finish(&color_s, out_stream_flush(&color_osink))
 	}
 	return !osink.failed
 }

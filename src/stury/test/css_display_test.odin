@@ -18,7 +18,7 @@ css_pup_display_functions :: proc(t: ^testing.T) {
 		col: Test_Collect
 		defer test_collect_destroy(&col)
 		res := stury.jq_run(prog, transmute([]u8)doc_src, spec, test_emit, &col)
-		defer stury.jq_run_result_destroy(&res)
+		defer stury.query_result_destroy(&res)
 		testing.expectf(t, res.err == .None, "run %q: err=%v msg=%q", query_src, res.err, res.message, loc = loc)
 		assert_items_equal(t, col.items[:], want, loc = loc)
 	}
@@ -59,7 +59,7 @@ css_pup_display_rawtext_and_deep_nesting :: proc(t: ^testing.T) {
 			col: Test_Collect
 			defer test_collect_destroy(&col)
 			res := stury.jq_run(prog, transmute([]u8)doc, html.Spec.Html, test_emit, &col)
-			defer stury.jq_run_result_destroy(&res)
+			defer stury.query_result_destroy(&res)
 			testing.expect_value(t, res.err, stury.Query_Error.None)
 			assert_items_equal(t, col.items[:], {tc[1]})
 		}
@@ -84,7 +84,7 @@ css_pup_display_rawtext_and_deep_nesting :: proc(t: ^testing.T) {
 			col: Test_Collect
 			defer test_collect_destroy(&col)
 			res := stury.jq_run(prog, transmute([]u8)deep, html.Spec.Html, test_emit, &col)
-			defer stury.jq_run_result_destroy(&res)
+			defer stury.query_result_destroy(&res)
 			testing.expectf(t, res.err == .None, "%s: got %v (%q)", q, res.err, res.message)
 			testing.expect_value(t, len(col.items), 1)
 
@@ -92,7 +92,7 @@ css_pup_display_rawtext_and_deep_nesting :: proc(t: ^testing.T) {
 			col2: Test_Collect
 			defer test_collect_destroy(&col2)
 			res2 := stury.jq_run(prog, transmute([]u8)deep, html.Spec.Html, test_emit, &col2, {budget = {depth = 10}})
-			defer stury.jq_run_result_destroy(&res2)
+			defer stury.query_result_destroy(&res2)
 			testing.expect_value(t, res2.err, stury.Query_Error.Exceeded)
 		}
 	}

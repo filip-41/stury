@@ -1,7 +1,7 @@
 /*
  * fuzz_capi_hostile.c — Hostile C-ABI fuzzer for `src/capi/stury.h`.
  *
- * Probes hostile FFI edge cases (NULL pointers, out-of-range format IDs, mismatched struct_size,
+ * Probes hostile FFI edge cases (NULL pointers, out-of-range format IDs, unknown flags,
  * NULL vs real arena, arena resets while handles stay live, early-stop callbacks, sandboxed
  * external source resolver) and verifies JSON output validity across the C ABI surface.
  */
@@ -32,7 +32,12 @@ static void assert_valid_json(stury_arena_t *a, const uint8_t *buf, size_t len, 
     if (buf == NULL || len == 0 || len > 65536) {
         return;
     }
-    stury_err_t e = stury_validate(a, buf, len, STURY_FORMAT_JSON, budget);
+    stury_build_opts_t bopts;
+    memset(&bopts, 0, sizeof(bopts));
+    if (budget != NULL) {
+        bopts.budget = *budget;
+    }
+    stury_err_t e = stury_validate(a, buf, len, STURY_FORMAT_JSON, &bopts);
     if (e.code == STURY_ERR_SYNTAX) {
         abort();
     }
@@ -79,7 +84,7 @@ static bool capi_source_resolve_cb(
         *out_bytes = r->aux_bytes;
         *out_len = r->aux_len;
         *out_fmt = r->aux_fmt;
-        if (out_build_opts != NULL && out_build_opts->struct_size >= sizeof(stury_build_opts_t)) {
+        if (out_build_opts != NULL) {
             out_build_opts->flags = 0;
         }
         return true;
@@ -100,12 +105,12 @@ static bool capi_html_end_tag_cb(void *ctx, stury_html_end_tag_t *et) {
     size_t nm_len = 0;
     stury_html_end_tag_name(et, &nm, &nm_len);
     if ((c->op & 0x01u) != 0) {
-        (void)stury_html_end_tag_before(et, "<!--e-->", 8, true);
+        (void)stury_html_end_tag_insert(et, STURY_HTML_POS_BEFORE, "<!--e-->", 8, true);
     }
     if ((c->op & 0x02u) != 0) {
         stury_html_end_tag_remove(et);
     } else {
-        (void)stury_html_end_tag_after(et, "!", 1, false);
+        (void)stury_html_end_tag_insert(et, STURY_HTML_POS_AFTER, "!", 1, false);
     }
     return true;
 }
@@ -115,7 +120,7 @@ static bool capi_html_el_cb(void *ctx, stury_html_el_t *el) {
     const char *tag = NULL, *aval = NULL;
     size_t tag_len = 0, aval_len = 0;
     stury_html_el_tag_name(el, &tag, &tag_len);
-    (void)stury_html_el_has_attr(el, "class", 5);
+    (void)stury_html_el_get_attr(el, "class", 5, NULL, NULL);
     (void)stury_html_el_get_attr(el, "href", 4, &aval, &aval_len);
     switch (c->op & 0x07u) {
     case 0:
@@ -124,18 +129,18 @@ static bool capi_html_el_cb(void *ctx, stury_html_el_t *el) {
         break;
     case 1:
         (void)stury_html_el_set_tag_name(el, "section", 7);
-        (void)stury_html_el_prepend(el, "<b>", 3, true);
-        (void)stury_html_el_append(el, "</b>", 4, true);
+        (void)stury_html_el_insert(el, STURY_HTML_POS_PREPEND, "<b>", 3, true);
+        (void)stury_html_el_insert(el, STURY_HTML_POS_APPEND, "</b>", 4, true);
         break;
     case 2:
-        (void)stury_html_el_before(el, "[", 1, false);
-        (void)stury_html_el_after(el, "]", 1, false);
+        (void)stury_html_el_insert(el, STURY_HTML_POS_BEFORE, "[", 1, false);
+        (void)stury_html_el_insert(el, STURY_HTML_POS_AFTER, "]", 1, false);
         break;
     case 3:
-        (void)stury_html_el_set_inner(el, "txt", 3, false);
+        (void)stury_html_el_insert(el, STURY_HTML_POS_SET_INNER, "txt", 3, false);
         break;
     case 4:
-        (void)stury_html_el_replace(el, "<i/>", 4, true);
+        (void)stury_html_el_insert(el, STURY_HTML_POS_REPLACE, "<i/>", 4, true);
         break;
     case 5:
         stury_html_el_remove(el);
@@ -159,12 +164,12 @@ static bool capi_html_text_cb(void *ctx, stury_html_text_t *tc) {
         stury_html_text_remove(tc);
     } else if (stury_html_text_is_last(tc)) {
         if ((c->op & 0x10u) != 0) {
-            (void)stury_html_text_before(tc, "(", 1, false);
+            (void)stury_html_text_insert(tc, STURY_HTML_POS_BEFORE, "(", 1, false);
         }
         if ((c->op & 0x20u) != 0) {
-            (void)stury_html_text_replace(tc, "T", 1, false);
+            (void)stury_html_text_insert(tc, STURY_HTML_POS_REPLACE, "T", 1, false);
         } else {
-            (void)stury_html_text_after(tc, ".", 1, false);
+            (void)stury_html_text_insert(tc, STURY_HTML_POS_AFTER, ".", 1, false);
         }
     }
     return true;
@@ -208,21 +213,23 @@ void stury_fuzz_capi_hostile(const uint8_t *data, size_t size) {
 
     if ((mode & 0x40u) != 0) {
         (void)stury_version();
-        (void)stury_abi_version();
-        stury_err_t e_bad = stury_validate(a, NULL, 16, STURY_FORMAT_JSON, &budget);
+        stury_build_opts_t b_only;
+        memset(&b_only, 0, sizeof(b_only));
+        b_only.budget = budget;
+        stury_err_t e_bad = stury_validate(a, NULL, 16, STURY_FORMAT_JSON, &b_only);
         if (e_bad.code != STURY_ERR_INVALID_ARG) {
             abort();
         }
-        stury_err_t e_fmt = stury_validate(a, payload, plen, (stury_format_t)(FUZZ_FORMAT_COUNT + (fmt_b & 0x7Fu)), &budget);
+        stury_err_t e_fmt = stury_validate(a, payload, plen, (stury_format_t)(FUZZ_FORMAT_COUNT + (fmt_b & 0x7Fu)), &b_only);
         if (e_fmt.code != STURY_ERR_INVALID_ARG) {
             abort();
         }
-        /* Reject invalid struct_size on stury_build_ex. */
+        /* Reject unknown flags on stury_build. */
         stury_build_opts_t bad_bo;
         memset(&bad_bo, 0, sizeof(bad_bo));
-        bad_bo.struct_size = 7u;
+        bad_bo.flags = 1u << 31;
         stury_doc_t *tmp_doc = NULL;
-        if (stury_build_ex(a, payload, plen, STURY_FORMAT_JSON, &bad_bo, &tmp_doc).code != STURY_ERR_INVALID_ARG) {
+        if (stury_build(a, payload, plen, STURY_FORMAT_JSON, &bad_bo, &tmp_doc).code != STURY_ERR_INVALID_ARG) {
             abort();
         }
         (void)stury_format_by_name((const char *)payload, plen > 32 ? 32 : plen);
@@ -236,18 +243,15 @@ void stury_fuzz_capi_hostile(const uint8_t *data, size_t size) {
 
     switch (mode & 0x07u) {
     case 0: {
-        /* Validate + build_ex + arena reset while doc stays live + write_ex/page/inspect/convert + JSON validation. */
-        (void)stury_validate(a, payload, plen, fmt, &budget);
+        /* Validate + build + arena reset while doc stays live + write/inspect/convert + JSON validation. */
         stury_build_opts_t bopts;
         memset(&bopts, 0, sizeof(bopts));
-        bopts.struct_size = (uint32_t)sizeof(bopts);
         bopts.budget = budget;
         bopts.dups_policy = (uint8_t)(fmt_b % 6u);
         bopts.flags = (uint32_t)(mode & 0x3Fu);
+        (void)stury_validate(a, payload, plen, fmt, &bopts);
         stury_doc_t *doc = NULL;
-        stury_err_t be = ((mode & 0x08u) != 0)
-            ? stury_build_ex(a, payload, plen, fmt, &bopts, &doc)
-            : stury_build(a, payload, plen, fmt, &budget, &doc);
+        stury_err_t be = stury_build(a, payload, plen, fmt, &bopts, &doc);
         if (be.code == STURY_OK && doc != NULL) {
             if (a != NULL) {
                 stury_arena_reset(a);
@@ -260,10 +264,9 @@ void stury_fuzz_capi_hostile(const uint8_t *data, size_t size) {
             stury_facts_t dropped = 0;
             stury_write_opts_t wopts;
             memset(&wopts, 0, sizeof(wopts));
-            wopts.struct_size = (uint32_t)sizeof(wopts);
             wopts.indent = (mode & 0x08u) ? 2 : 0;
             wopts.flags = (mode & 0x10u) ? STURY_WRITE_SORT_KEYS : 0;
-            stury_err_t we = stury_write_ex(a, doc, STURY_FORMAT_JSON, &wopts, &out, &out_len, &dropped);
+            stury_err_t we = stury_write(a, doc, STURY_FORMAT_JSON, &wopts, &out, &out_len, &dropped);
             if (a == NULL && we.code != STURY_ERR_INVALID_ARG) {
                 abort();
             }
@@ -274,7 +277,7 @@ void stury_fuzz_capi_hostile(const uint8_t *data, size_t size) {
             if (a != NULL) {
                 uint8_t *insp = NULL;
                 size_t insp_len = 0;
-                if (stury_inspect(a, payload, plen, fmt, &budget, &insp, &insp_len).code == STURY_OK) {
+                if (stury_inspect(a, payload, plen, fmt, &bopts, &insp, &insp_len).code == STURY_OK) {
                     assert_valid_json(a, insp, insp_len, &budget);
                 }
             }
@@ -285,7 +288,7 @@ void stury_fuzz_capi_hostile(const uint8_t *data, size_t size) {
             uint8_t *conv = NULL;
             size_t conv_len = 0;
             stury_facts_t dropped = 0;
-            stury_err_t ce = stury_convert(a, payload, plen, fmt, dst, &budget, &conv, &conv_len, &dropped);
+            stury_err_t ce = stury_write(a, doc, dst, NULL, &conv, &conv_len, &dropped);
             if (a == NULL && ce.code != STURY_ERR_INVALID_ARG) {
                 abort();
             }
@@ -294,22 +297,25 @@ void stury_fuzz_capi_hostile(const uint8_t *data, size_t size) {
     }
 
     case 1: {
-        /* Overlay edit (`set_raw`, `apply_jq`, `commit_ex`) + format_range. */
+        /* Overlay edit (`set_raw`, `apply_jq`, `commit`) + format_range. */
         const uint8_t *q_b = NULL, *doc_b = payload;
         size_t qlen = 0, dlen = plen;
         if ((mode & 0x10u) != 0) {
             split_nul(payload, plen, &q_b, &qlen, &doc_b, &dlen);
         }
+        stury_build_opts_t bopts;
+        memset(&bopts, 0, sizeof(bopts));
+        bopts.budget = budget;
         stury_doc_t *doc = NULL;
-        stury_err_t be = stury_build(a, doc_b, dlen, fmt, &budget, &doc);
+        stury_err_t be = stury_build(a, doc_b, dlen, fmt, &bopts, &doc);
         if (be.code == STURY_OK && doc != NULL) {
             stury_overlay_t *ov = NULL;
             if (stury_overlay_new(a, doc, &ov).code == STURY_OK && ov != NULL) {
                 if (a != NULL) {
                     stury_arena_reset(a);
                 }
-                (void)stury_overlay_set_int(a, ov, "/id", 3, 42);
-                (void)stury_overlay_set_string(a, ov, "/name", 5, "capi", 4);
+                (void)stury_overlay_set_json(a, ov, "/id", 3, (const uint8_t *)"42", 2);
+                (void)stury_overlay_set_json(a, ov, "/name", 5, (const uint8_t *)"\"capi\"", 6);
                 (void)stury_overlay_set_json(a, ov, "/arr", 4, (const uint8_t *)"[1,2]", 5);
                 (void)stury_overlay_set_raw(a, ov, "/raw", 4, (const uint8_t *)"true", 4);
                 (void)stury_overlay_del_path(a, ov, "/drop", 5);
@@ -327,26 +333,25 @@ void stury_fuzz_capi_hostile(const uint8_t *data, size_t size) {
                     uint32_t cflags = ((mode & 0x08u) ? STURY_COMMIT_REFLOW : 0u) |
                                       ((mode & 0x20u) ? STURY_COMMIT_EDIT_ANCHORS : 0u) |
                                       ((fmt_b & 0x80u) ? STURY_COMMIT_OVERWRITE_FORMULAS : 0u);
-                    (void)stury_overlay_commit_ex(a, ov, STURY_FORMAT_UNKNOWN, cflags, &out, &out_len, &dropped);
+                    (void)stury_overlay_commit(a, ov, STURY_FORMAT_UNKNOWN, cflags, &out, &out_len, &dropped);
                 }
                 stury_overlay_free(ov);
             }
             stury_doc_free(doc);
         }
         if (a != NULL) {
-            stury_fmt_opts_t fopts;
+            stury_write_opts_t fopts;
             memset(&fopts, 0, sizeof(fopts));
             fopts.indent = 2;
-            fopts.budget = budget;
             uint8_t *rout = NULL;
             size_t rlen = 0;
-            (void)stury_fmt_range(a, payload, plen, fmt, 1, 1, 2, 16, &fopts, &rout, &rlen);
+            (void)stury_fmt_range(a, payload, plen, fmt, 1, 1, 2, 16, &fopts, &budget, &rout, &rlen);
         }
         break;
     }
 
     case 2: {
-        /* jq compile + eval / eval_ex (with sandboxed resolver + STURY_EVAL_WHERE + early-stop). */
+        /* jq compile + eval (with sandboxed resolver + STURY_EVAL_WHERE + early-stop). */
         const uint8_t *q, *doc_b;
         size_t qlen, dlen;
         split_nul(payload, plen, &q, &qlen, &doc_b, &dlen);
@@ -356,26 +361,23 @@ void stury_fuzz_capi_hostile(const uint8_t *data, size_t size) {
                 stury_arena_reset(a);
             }
             capi_emit_ctx_t ectx = {0, (mode & 0x08u) != 0 ? 1 : 16, 0};
+            capi_resolve_ctx_t rctx = {doc_b, dlen, STURY_FORMAT_JSON};
+            stury_eval_opts_t eopts;
+            memset(&eopts, 0, sizeof(eopts));
+            eopts.budget = budget;
             if ((mode & 0x10u) != 0) {
-                capi_resolve_ctx_t rctx = {doc_b, dlen, STURY_FORMAT_JSON};
-                stury_eval_opts_t eopts;
-                memset(&eopts, 0, sizeof(eopts));
-                eopts.struct_size = (uint32_t)sizeof(eopts);
                 eopts.flags = (mode & 0x20u) ? STURY_EVAL_WHERE : 0u;
-                eopts.budget = budget;
                 eopts.resolve = capi_source_resolve_cb;
                 eopts.resolve_ctx = &rctx;
-                (void)stury_jq_eval_ex(a, prog, doc_b, dlen, fmt, &eopts, capi_emit_cb, &ectx);
-            } else {
-                (void)stury_jq_eval(a, prog, doc_b, dlen, fmt, &budget, capi_emit_cb, &ectx);
             }
+            (void)stury_jq_eval(a, prog, doc_b, dlen, fmt, &eopts, capi_emit_cb, &ectx);
             stury_jq_free(prog);
         }
         break;
     }
 
     case 3: {
-        /* SQL (including `stury_sql_eval_ex` with resolver + WHERE) + JSONPath. */
+        /* SQL (including `stury_sql_eval` with resolver + WHERE) + JSONPath. */
         const uint8_t *q, *doc_b;
         size_t qlen, dlen;
         split_nul(payload, plen, &q, &qlen, &doc_b, &dlen);
@@ -383,19 +385,16 @@ void stury_fuzz_capi_hostile(const uint8_t *data, size_t size) {
             stury_sql_t *sp = NULL;
             if (stury_sql_compile(a, (const char *)q, qlen, &sp).code == STURY_OK && sp != NULL) {
                 capi_emit_ctx_t ectx = {0, 16, 0};
+                capi_resolve_ctx_t rctx = {doc_b, dlen, STURY_FORMAT_JSON};
+                stury_eval_opts_t eopts;
+                memset(&eopts, 0, sizeof(eopts));
+                eopts.budget = budget;
                 if ((mode & 0x10u) != 0) {
-                    capi_resolve_ctx_t rctx = {doc_b, dlen, STURY_FORMAT_JSON};
-                    stury_eval_opts_t eopts;
-                    memset(&eopts, 0, sizeof(eopts));
-                    eopts.struct_size = (uint32_t)sizeof(eopts);
                     eopts.flags = (mode & 0x20u) ? STURY_EVAL_WHERE : 0u;
-                    eopts.budget = budget;
                     eopts.resolve = capi_source_resolve_cb;
                     eopts.resolve_ctx = &rctx;
-                    (void)stury_sql_eval_ex(a, sp, doc_b, dlen, fmt, &eopts, capi_emit_cb, &ectx);
-                } else {
-                    (void)stury_sql_eval(a, sp, doc_b, dlen, fmt, &budget, capi_emit_cb, &ectx);
                 }
+                (void)stury_sql_eval(a, sp, doc_b, dlen, fmt, &eopts, capi_emit_cb, &ectx);
                 stury_sql_free(sp);
             }
         } else {
@@ -425,28 +424,27 @@ void stury_fuzz_capi_hostile(const uint8_t *data, size_t size) {
     }
 
     case 5: {
-        /* Schema compile_ex + check/check_errors parity + schema_diff + infer + diff + JSON output checks. */
+        /* Schema compile + check fast/diagnostics parity + schema_diff + infer + diff + JSON output checks. */
         const uint8_t *s_b, *i_b;
         size_t slen, ilen;
         split_nul(payload, plen, &s_b, &slen, &i_b, &ilen);
         stury_schema_lang_t lang = (stury_schema_lang_t)(fmt_b & 0x03u);
         stury_format_t inst_fmt = (lang == STURY_SCHEMA_XSD || lang == STURY_SCHEMA_DTD) ? STURY_FORMAT_XML : STURY_FORMAT_JSON;
         stury_schema_t *sc = NULL;
-        if (stury_schema_compile_ex(a, s_b, slen, lang, &sc).code == STURY_OK && sc != NULL) {
+        if (stury_schema_compile(a, s_b, slen, lang, &sc).code == STURY_OK && sc != NULL) {
             if (a != NULL) {
                 stury_arena_reset(a);
             }
+            stury_build_opts_t bopts;
+            memset(&bopts, 0, sizeof(bopts));
+            bopts.budget = budget;
             bool valid1 = false;
-            stury_err_t ce1 = stury_schema_check(a, sc, i_b, ilen, inst_fmt, &budget, &valid1);
+            stury_err_t ce1 = stury_schema_check(a, sc, i_b, ilen, inst_fmt, &bopts, 0, &valid1, NULL, NULL);
             if (a != NULL) {
-                stury_build_opts_t bopts;
-                memset(&bopts, 0, sizeof(bopts));
-                bopts.struct_size = (uint32_t)sizeof(bopts);
-                bopts.budget = budget;
                 bool valid2 = false;
                 uint8_t *errs = NULL;
                 size_t errs_len = 0;
-                stury_err_t ce2 = stury_schema_check_errors(a, sc, i_b, ilen, inst_fmt, &bopts, 16, &valid2, &errs, &errs_len);
+                stury_err_t ce2 = stury_schema_check(a, sc, i_b, ilen, inst_fmt, &bopts, 16, &valid2, &errs, &errs_len);
                 if ((ce1.code == STURY_OK || ce1.code == STURY_ERR_SCHEMA_INVALID) &&
                     (ce2.code == STURY_OK || ce2.code == STURY_ERR_SCHEMA_INVALID) &&
                     valid1 != valid2) {
@@ -465,14 +463,17 @@ void stury_fuzz_capi_hostile(const uint8_t *data, size_t size) {
             stury_schema_free(sc);
         }
         if (a != NULL) {
+            stury_build_opts_t bopts;
+            memset(&bopts, 0, sizeof(bopts));
+            bopts.budget = budget;
             stury_doc_t *d1 = NULL, *d2 = NULL;
-            if (stury_build(a, s_b, slen, STURY_FORMAT_JSON, &budget, &d1).code == STURY_OK && d1 != NULL) {
+            if (stury_build(a, s_b, slen, STURY_FORMAT_JSON, &bopts, &d1).code == STURY_OK && d1 != NULL) {
                 uint8_t *inf = NULL;
                 size_t inf_len = 0;
-                if (stury_schema_infer(a, d1, STURY_SCHEMA_JSON, &inf, &inf_len).code == STURY_OK) {
+                if (stury_schema_infer(a, d1, &inf, &inf_len).code == STURY_OK) {
                     assert_valid_json(a, inf, inf_len, &budget);
                 }
-                if (stury_build(a, i_b, ilen, STURY_FORMAT_JSON, &budget, &d2).code == STURY_OK && d2 != NULL) {
+                if (stury_build(a, i_b, ilen, STURY_FORMAT_JSON, &bopts, &d2).code == STURY_OK && d2 != NULL) {
                     uint8_t *diff_out = NULL;
                     size_t diff_len = 0;
                     if (stury_diff(a, d1, d2, (stury_diff_mode_t)(fmt_b % 3u), &diff_out, &diff_len).code == STURY_OK) {
@@ -534,7 +535,7 @@ void stury_fuzz_capi_hostile(const uint8_t *data, size_t size) {
                 }
             }
             stury_zstd_dict_t *dict = NULL;
-            if (stury_zstd_dict_new(a, payload, plen, &dict).code == STURY_OK && dict != NULL) {
+            if (stury_zstd_dict_new(payload, plen, &dict).code == STURY_OK && dict != NULL) {
                 stury_zstd_dict_free(dict);
             }
         }

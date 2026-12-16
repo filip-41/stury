@@ -95,6 +95,99 @@ check_record_err :: proc(
 }
 
 @(private = "file")
+Check_Caps :: struct {
+	include_file: bool,
+	cap_errs:     int,
+	cap_ci_errs:  int,
+	can_parallel: bool,
+}
+
+@(private = "file")
+check_caps_of :: proc "contextless" (o: ^Options, e: engine.Format_Entry, single_file: bool, qw: ^Quarantine_Writer, ci_rep: ^CI_Report, bl_filter: ^Baseline_Filter) -> Check_Caps {
+	unbounded_ci := o.baseline_file != "" || o.update_baseline_file != ""
+	cap_errs := o.max_errors if !unbounded_ci else 0
+	return {
+		include_file = !single_file || o.walked || (o.each && !o.no_filename),
+		cap_errs     = cap_errs,
+		cap_ci_errs  = cap_errs if ci_rep != nil else 0,
+		can_parallel = bl_filter == nil && .Parallel_Check_Lines in e.caps && !o.unbuffered && !qw.active && !o.skip_bad && cap_errs == 0,
+	}
+}
+
+@(private = "file")
+check_report_fatal_err :: proc(
+	o: ^Options,
+	ci_rep: ^CI_Report,
+	bl_filter: ^Baseline_Filter,
+	stderr_w: io.Writer,
+	disp: string,
+	err: tape.Error,
+	src: []u8,
+	sp: engine.Spec,
+	file_lidx: ^tape.Line_Index,
+	alloc: runtime.Allocator,
+	cap_errs := 0,
+	cap_ci_errs := 0,
+	errs_shown: ^int = nil,
+	unrecorded_worst: ^int = nil,
+	line_offset: i64 = 0,
+	already_printed := false,
+) -> int {
+	no_snip := len(o.redact_paths) > 0
+	if bl_filter != nil {
+		return bl_filter_tape_error(bl_filter, stderr_w, disp, err, src, sp, alloc = alloc, no_snippet = no_snip, line_offset = line_offset)
+	}
+	prev_f := len(ci_rep.findings) if ci_rep != nil else 0
+	rep_w := (stderr_w if (ci_rep == nil && no_snip) else io.Writer{}) if already_printed else stderr_w
+	if !report_tape_error(ci_rep, rep_w, disp, err, src, sp, false, nil, 0, file_lidx, cap_errs, errs_shown, no_snippet = no_snip, line_offset = line_offset) {
+		return EXIT_RUNTIME
+	}
+	note_check_unrecorded(ci_rep, cap_ci_errs, prev_f, EXIT_RUNTIME, unrecorded_worst)
+	return EXIT_RUNTIME
+}
+
+@(private = "file")
+check_schema_record :: proc(
+	st: ^Check_Rec_State,
+	o: ^Options,
+	sc: ^schema.Compiled,
+	disp: string,
+	rec: []u8,
+	sp: engine.Spec,
+	e: engine.Format_Entry,
+	fr: engine.Framing,
+	qw: ^Quarantine_Writer,
+	osink: ^Out_Stream,
+	stderr_w: io.Writer,
+	bad_cnt: ^i64,
+	alloc: runtime.Allocator,
+	include_file: bool,
+	cap_ci_errs: int,
+	ci_rep: ^CI_Report,
+	bl_filter: ^Baseline_Filter,
+	unrecorded_worst: ^int,
+	file_lidx: ^tape.Line_Index,
+	place_src: []u8 = nil,
+	place_off: u64 = 0,
+	line_offset: i64 = 0,
+	col_offset: i64 = 0,
+) -> (rc: int, stop: bool) {
+	prev_f := len(ci_rep.findings) if ci_rep != nil else 0
+	rc = check_bytes_schema(o, sc, disp, rec, sp, st.rec_no, qw, osink, stderr_w, alloc, place_src, place_off, &st.errs_shown, &st.max_errs_noted, include_file, ci_rep, file_lidx, bl_filter, line_offset = line_offset, col_offset = col_offset)
+	if rc == EXIT_USAGE { return EXIT_USAGE, true }
+	if ci_rep != nil && ci_rep.oom { return EXIT_RUNTIME, true }
+	note_check_unrecorded(ci_rep, cap_ci_errs, prev_f, rc, unrecorded_worst)
+	if rc == EXIT_OK && qw.active {
+		if !check_pass_through_record(osink, rec, e, fr) { return EXIT_USAGE, true }
+		if qw.path == "/dev/stdout" { _ = out_stream_flush(osink) }
+	} else if rc == EXIT_RUNTIME && o.skip_bad && bad_cnt != nil {
+		bad_cnt^ += 1
+	}
+	st.worst = max(st.worst, rc)
+	return rc, false
+}
+
+@(private = "file")
 check_rec_batch :: proc(
 	st: ^Check_Rec_State,
 	o: ^Options,
@@ -123,11 +216,7 @@ check_rec_batch :: proc(
 	rec_err_w := io.Writer{} if (ci_rep != nil || bl_filter != nil || no_snip) else stderr_w
 	it, ok := rec_loop_open(src, sp, eff_fr, ro, o.skip_bad, disp, rec_err_w, alloc, no_snippet = no_snip, line_offset = line_offset, allow_bom = allow_bom)
 	if !ok {
-		if bl_filter != nil {
-			return bl_filter_tape_error(bl_filter, stderr_w, disp, it.open_err, src, sp, alloc = alloc, no_snippet = no_snip, line_offset = line_offset), true
-		}
-		_ = report_tape_error(ci_rep, stderr_w if (ci_rep == nil && no_snip) else io.Writer{}, disp, it.open_err, src, sp, false, nil, 0, file_lidx, no_snippet = no_snip, line_offset = line_offset)
-		return EXIT_RUNTIME, true
+		return check_report_fatal_err(o, ci_rep, bl_filter, stderr_w, disp, it.open_err, src, sp, file_lidx, alloc, line_offset = line_offset, already_printed = true), true
 	}
 	defer rec_loop_close(&it)
 	for rec, rinfo, err in rec_loop_next(&it) {
@@ -141,18 +230,9 @@ check_rec_batch :: proc(
 			continue
 		}
 		if sc != nil {
-			prev_f := len(ci_rep.findings) if ci_rep != nil else 0
-			rc := check_bytes_schema(o, sc, disp, rec, sp, st.rec_no, qw, osink, stderr_w, alloc, src, rinfo.lo, &st.errs_shown, &st.max_errs_noted, include_file, ci_rep, file_lidx, bl_filter, line_offset = line_offset)
-			if rc == EXIT_USAGE { return EXIT_USAGE, true }
-			if ci_rep != nil && ci_rep.oom { return EXIT_RUNTIME, true }
-			note_check_unrecorded(ci_rep, cap_ci_errs, prev_f, rc, unrecorded_worst)
-			if rc == EXIT_OK && qw.active {
-				if !check_pass_through_record(osink, rec, e, eff_fr) { return EXIT_USAGE, true }
-				if qw.path == "/dev/stdout" { _ = out_stream_flush(osink) }
-			} else if rc == EXIT_RUNTIME && o.skip_bad && bad_cnt != nil {
-				bad_cnt^ += 1
+			if rc, sstop := check_schema_record(st, o, sc, disp, rec, sp, e, eff_fr, qw, osink, stderr_w, bad_cnt, alloc, include_file, cap_ci_errs, ci_rep, bl_filter, unrecorded_worst, file_lidx, src, rinfo.lo, line_offset = line_offset); sstop {
+				return rc, true
 			}
-			st.worst = max(st.worst, rc)
 		} else if o.dups == .Refuse && !e.tabular {
 			if doc, berr := engine.build(rec, sp, ro, alloc); berr != nil {
 				if check_record_err(st, o, disp, berr, rec, sp, qw, osink, stderr_w, bad_cnt, alloc, cap_errs, cap_ci_errs, ci_rep, bl_filter, unrecorded_worst, file_lidx, src, rinfo.lo, line_offset = line_offset) {
@@ -164,16 +244,7 @@ check_rec_batch :: proc(
 		}
 	}
 	if it.tail_err != nil {
-		if bl_filter != nil {
-			st.worst = max(st.worst, bl_filter_tape_error(bl_filter, stderr_w, disp, it.tail_err, src, sp, alloc = alloc, no_snippet = no_snip, line_offset = line_offset))
-		} else {
-			prev_f := len(ci_rep.findings) if ci_rep != nil else 0
-			if !report_tape_error(ci_rep, stderr_w if (ci_rep == nil && no_snip) else io.Writer{}, disp, it.tail_err, src, sp, false, nil, 0, file_lidx, cap_errs, &st.errs_shown, no_snippet = no_snip, line_offset = line_offset) {
-				return EXIT_RUNTIME, true
-			}
-			note_check_unrecorded(ci_rep, cap_ci_errs, prev_f, EXIT_RUNTIME, unrecorded_worst)
-			st.worst = max(st.worst, EXIT_RUNTIME)
-		}
+		st.worst = max(st.worst, check_report_fatal_err(o, ci_rep, bl_filter, stderr_w, disp, it.tail_err, src, sp, file_lidx, alloc, cap_errs, cap_ci_errs, &st.errs_shown, unrecorded_worst, line_offset = line_offset, already_printed = true))
 		return st.worst, true
 	}
 	return st.worst, false
@@ -222,21 +293,14 @@ check_stream_stdin :: proc(
 	}
 	defer byte_stream_close(&bs)
 
-	include_file := !single_file || o.walked || (o.each && !o.no_filename)
-	unbounded_ci := o.baseline_file != "" || o.update_baseline_file != ""
-	cap_errs := o.max_errors if !unbounded_ci else 0
-	cap_ci_errs := cap_errs if ci_rep != nil else 0
-	can_parallel := bl_filter == nil && .Parallel_Check_Lines in e.caps && !o.unbuffered && !qw.active && !o.skip_bad && cap_errs == 0
+	caps := check_caps_of(o, e, single_file, qw, ci_rep, bl_filter)
 	cur_runner := runner
 	ro := read_opts_of(o, sp, cur_runner, xml_transcoded = bs.transcoded)
 	is_json_pipe := fr == .Single
 	if is_json_pipe && !file_spec_is_explicit(o, "-", alloc) {
 		_, _, was_probed, perr := byte_stream_probe_format(&bs, alloc)
 		if perr != nil {
-			_ = out_stream_flush(osink)
-			if stderr_w.procedure != nil {
-				fmt.wprintf(stderr_w, "stury: error: reading stdin: %s\n", format_os_error(perr))
-			}
+			report_stdin_read_error(osink, stderr_w, perr)
 			return EXIT_OK, true
 		}
 		if was_probed {
@@ -265,10 +329,7 @@ check_stream_stdin :: proc(
 			batch, has := byte_stream_next_delim_batch(&bs, delim)
 			if bs.budget_exceeded { return report_stream_budget_ci(ci_rep, bl_filter, stderr_w, alloc), false }
 			if bs.err != nil {
-				_ = out_stream_flush(osink)
-				if stderr_w.procedure != nil {
-					fmt.wprintf(stderr_w, "stury: error: reading stdin: %s\n", format_os_error(bs.err))
-				}
+				report_stdin_read_error(osink, stderr_w, bs.err)
 				return EXIT_OK, true
 			}
 			if !has { break }
@@ -277,7 +338,7 @@ check_stream_stdin :: proc(
 				return report_seq_missing_rs(stderr_w, disp), false
 			}
 
-			if fr == .Lines && can_parallel && len(batch) >= CHECK_PARALLEL_MIN_BYTES && (cur_runner != nil || o.threads != 1) {
+			if fr == .Lines && caps.can_parallel && len(batch) >= CHECK_PARALLEL_MIN_BYTES && (cur_runner != nil || o.threads != 1) {
 				if cur_runner == nil {
 					cur_runner = ensure_lazy_pool(nil, lazy_pool, has_lazy_pool, o, 0)
 					ro.runner = cur_runner
@@ -286,9 +347,9 @@ check_stream_stdin :: proc(
 					prev_f := len(ci_rep.findings) if ci_rep != nil else 0
 					batch_had_recs := false
 					batch_stopped_fatal := false
-					if pcode, handled := check_lines_parallel(o, sc, disp, batch, sp, ro, osink, stderr_w, cur_runner, alloc, include_file, false, ci_rep, is_mapped = false, line_offset = line_base - 1, byte_offset = byte_base, allow_bom = false, had_records_out = &batch_had_recs, stopped_fatal_out = &batch_stopped_fatal); handled {
+					if pcode, handled := check_lines_parallel(o, sc, disp, batch, sp, ro, osink, stderr_w, cur_runner, alloc, caps.include_file, false, ci_rep, is_mapped = false, line_offset = line_base - 1, byte_offset = byte_base, allow_bom = false, had_records_out = &batch_had_recs, stopped_fatal_out = &batch_stopped_fatal); handled {
 						if batch_had_recs { st.had_records = true }
-						note_check_unrecorded(ci_rep, cap_ci_errs, prev_f, pcode, unrecorded_worst)
+						note_check_unrecorded(ci_rep, caps.cap_ci_errs, prev_f, pcode, unrecorded_worst)
 						st.worst = max(st.worst, pcode)
 						if pcode == EXIT_USAGE || (ci_rep != nil && ci_rep.oom) { return pcode, false }
 						if batch_stopped_fatal { return st.worst, false }
@@ -302,7 +363,7 @@ check_stream_stdin :: proc(
 			}
 
 			batch_lidx := tape.Line_Index{allocator = alloc}
-			rc, stop := check_rec_batch(&st, o, sc, disp, batch, sp, e, fr, ro, qw, osink, stderr_w, bad_cnt, alloc, include_file, cap_errs, cap_ci_errs, ci_rep, bl_filter, unrecorded_worst, &batch_lidx, line_offset = line_base - 1, allow_bom = false)
+			rc, stop := check_rec_batch(&st, o, sc, disp, batch, sp, e, fr, ro, qw, osink, stderr_w, bad_cnt, alloc, caps.include_file, caps.cap_errs, caps.cap_ci_errs, ci_rep, bl_filter, unrecorded_worst, &batch_lidx, line_offset = line_base - 1, allow_bom = false)
 			tape.destroy_line_index(&batch_lidx)
 			if stop { return rc, false }
 			line_base += count_newlines(batch)
@@ -314,10 +375,7 @@ check_stream_stdin :: proc(
 			has, start_line, start_col, rerr := byte_stream_next_json_value(&bs, &span_buf, &lines_before, &col_before)
 			if bs.budget_exceeded { return report_stream_budget_ci(ci_rep, bl_filter, stderr_w, alloc), false }
 			if rerr != nil {
-				_ = out_stream_flush(osink)
-				if stderr_w.procedure != nil {
-					fmt.wprintf(stderr_w, "stury: error: reading stdin: %s\n", format_os_error(rerr))
-				}
+				report_stdin_read_error(osink, stderr_w, rerr)
 				return EXIT_OK, true
 			}
 			if !has { break }
@@ -330,18 +388,8 @@ check_stream_stdin :: proc(
 			if has_utf8_bom(span) {
 				err = tape.Fault{at = 0, kind = .Bad_Char}
 			} else if sc != nil {
-				prev_f := len(ci_rep.findings) if ci_rep != nil else 0
-				rc := check_bytes_schema(o, sc, disp, span, sp, st.rec_no, qw, osink, stderr_w, alloc, nil, 0, &st.errs_shown, &st.max_errs_noted, include_file, ci_rep, nil, bl_filter, line_offset = start_line, col_offset = start_col)
-				if rc == EXIT_USAGE { return EXIT_USAGE, false }
-				if ci_rep != nil && ci_rep.oom { return EXIT_RUNTIME, false }
-				note_check_unrecorded(ci_rep, cap_ci_errs, prev_f, rc, unrecorded_worst)
-				if rc == EXIT_OK && qw.active {
-					if !check_pass_through_record(osink, span, e, fr) { return EXIT_USAGE, false }
-					if qw.path == "/dev/stdout" { _ = out_stream_flush(osink) }
-				} else if rc == EXIT_RUNTIME && o.skip_bad && bad_cnt != nil {
-					bad_cnt^ += 1
-				}
-				st.worst = max(st.worst, rc)
+				rc, sstop := check_schema_record(&st, o, sc, disp, span, sp, e, fr, qw, osink, stderr_w, bad_cnt, alloc, caps.include_file, caps.cap_ci_errs, ci_rep, bl_filter, unrecorded_worst, nil, line_offset = start_line, col_offset = start_col)
+				if sstop { return rc, false }
 				if rc == EXIT_RUNTIME && !o.skip_bad { return st.worst, false }
 				continue
 			} else if o.dups == .Refuse {
@@ -352,7 +400,7 @@ check_stream_stdin :: proc(
 				err = engine.validate(span, sp, ro, alloc)
 			}
 			if err != nil {
-				if check_record_err(&st, o, disp, err, span, sp, qw, osink, stderr_w, bad_cnt, alloc, cap_errs, cap_ci_errs, ci_rep, bl_filter, unrecorded_worst, nil, line_offset = start_line, col_offset = start_col) {
+				if check_record_err(&st, o, disp, err, span, sp, qw, osink, stderr_w, bad_cnt, alloc, caps.cap_errs, caps.cap_ci_errs, ci_rep, bl_filter, unrecorded_worst, nil, line_offset = start_line, col_offset = start_col) {
 					return EXIT_RUNTIME, false
 				}
 				if !o.skip_bad { return st.worst, false }
@@ -365,7 +413,7 @@ check_stream_stdin :: proc(
 			return report_empty_json_check(o, ci_rep, bl_filter, disp, stderr_w, alloc), false
 		}
 		if sc != nil && o.report == .Basic && ci_rep == nil {
-			if !write_basic_report_line(osink, sc, nil, {file = disp if include_file else ""}, alloc) { return EXIT_USAGE, false }
+			if !write_basic_report_line(osink, sc, nil, {file = disp if caps.include_file else ""}, alloc) { return EXIT_USAGE, false }
 		}
 	}
 	return st.worst, false
@@ -392,8 +440,7 @@ check_one_file :: proc(
 	unrecorded_worst: ^int = nil,
 ) -> (code: int, open_err: bool) {
 	if walk_report_unlisted(o, p, stderr_w) { return EXIT_OK, true }
-	explicit_spec := file_spec_is_explicit(o, p, alloc)
-	sp, fr := detect_file_spec(o, p, alloc)
+	sp, fr, explicit_spec := detect_file_spec_info(o, p, alloc)
 	e, _ := engine.entry_of_spec(sp)
 	if p == "-" && stdin_override == nil && e.id == .Json && !o.canonical_jcs && !(o.schema_table != "" && o.schema_file == "") {
 		is_pipe := !stdin_is_regular(alloc)
@@ -434,13 +481,9 @@ check_one_file :: proc(
 		}
 	}
 
-	include_file := !single_file || o.walked || (o.each && !o.no_filename)
-	unbounded_ci := o.baseline_file != "" || o.update_baseline_file != ""
-	cap_errs := o.max_errors if !unbounded_ci else 0
-	cap_ci_errs := cap_errs if ci_rep != nil else 0
-	can_parallel := bl_filter == nil && .Parallel_Check_Lines in e.caps && !o.unbuffered && !qw.active && !o.skip_bad && cap_errs == 0
+	caps := check_caps_of(o, e, single_file, qw, ci_rep, bl_filter)
 	cur_runner := runner
-	if cur_runner == nil && o.threads != 1 && fr == .Lines && len(src) >= CHECK_PARALLEL_MIN_BYTES && can_parallel {
+	if cur_runner == nil && o.threads != 1 && fr == .Lines && len(src) >= CHECK_PARALLEL_MIN_BYTES && caps.can_parallel {
 		cur_runner = ensure_lazy_pool(nil, lazy_pool, has_lazy_pool, o, i64(len(src)) if single_file else 0)
 	}
 	ro := read_opts_of(&eff_o, sp, cur_runner, xml_transcoded = v.transcoded)
@@ -474,11 +517,7 @@ check_one_file :: proc(
 			rec_err_w := io.Writer{} if (ci_rep != nil || bl_filter != nil || no_snip) else stderr_w
 			it, ok := rec_loop_open(src, sp, eff_fr, ro, o.skip_bad, disp, rec_err_w, alloc, no_snippet = no_snip)
 			if !ok {
-				if bl_filter != nil {
-					return bl_filter_tape_error(bl_filter, stderr_w, disp, it.open_err, src, sp, alloc = alloc, no_snippet = no_snip), false
-				}
-				_ = report_tape_error(ci_rep, stderr_w if (ci_rep == nil && no_snip) else io.Writer{}, disp, it.open_err, src, sp, false, nil, 0, &file_lidx, no_snippet = no_snip)
-				return EXIT_RUNTIME, false
+				return check_report_fatal_err(o, ci_rep, bl_filter, stderr_w, disp, it.open_err, src, sp, &file_lidx, alloc, already_printed = true), false
 			}
 			defer rec_loop_close(&it)
 			tt: engine.Write_Token_Tape
@@ -491,14 +530,14 @@ check_one_file :: proc(
 				st.had_records = true
 				st.rec_no += 1
 				if err != nil {
-					if check_record_err(&st, o, disp, err, src, sp, qw, osink, stderr_w, bad_cnt, alloc, cap_errs, cap_ci_errs, ci_rep, bl_filter, unrecorded_worst, &file_lidx, place_src = src, quar_text = rec) {
+					if check_record_err(&st, o, disp, err, src, sp, qw, osink, stderr_w, bad_cnt, alloc, caps.cap_errs, caps.cap_ci_errs, ci_rep, bl_filter, unrecorded_worst, &file_lidx, place_src = src, quar_text = rec) {
 						return EXIT_RUNTIME, false
 					}
 					continue
 				}
 				d, berr := engine.build(rec, sp, ro, alloc)
 				if berr != nil {
-					if check_record_err(&st, o, disp, berr, rec, sp, qw, osink, stderr_w, bad_cnt, alloc, cap_errs, cap_ci_errs, ci_rep, bl_filter, unrecorded_worst, &file_lidx, src, rinfo.lo) {
+					if check_record_err(&st, o, disp, berr, rec, sp, qw, osink, stderr_w, bad_cnt, alloc, caps.cap_errs, caps.cap_ci_errs, ci_rep, bl_filter, unrecorded_worst, &file_lidx, src, rinfo.lo) {
 						return EXIT_RUNTIME, false
 					}
 					continue
@@ -508,49 +547,34 @@ check_one_file :: proc(
 				if terr != nil { return EXIT_RUNTIME, false }
 			}
 			if it.tail_err != nil {
-				if bl_filter != nil {
-					return bl_filter_tape_error(bl_filter, stderr_w, disp, it.tail_err, src, sp, alloc = alloc, no_snippet = no_snip), false
-				}
-				_ = report_tape_error(ci_rep, stderr_w if (ci_rep == nil && no_snip) else io.Writer{}, disp, it.tail_err, src, sp, false, nil, 0, &file_lidx, no_snippet = no_snip)
-				return EXIT_RUNTIME, false
+				return check_report_fatal_err(o, ci_rep, bl_filter, stderr_w, disp, it.tail_err, src, sp, &file_lidx, alloc, cap_ci_errs = caps.cap_ci_errs, unrecorded_worst = unrecorded_worst, already_printed = true), false
 			}
 			if !st.had_records && eff_fr == .Concatenated && fr == .Single && .Concat_Try_Single in e.caps {
-				eof_err := tape.Fault{at = u64(len(src)), kind = .Truncated}
-				if bl_filter != nil {
-					return bl_filter_tape_error(bl_filter, stderr_w, disp, eof_err, src, sp, alloc = alloc, no_snippet = no_snip), false
-				}
-				_ = report_tape_error(ci_rep, stderr_w, disp, eof_err, src, sp, false, nil, 0, &file_lidx, no_snippet = no_snip)
-				return EXIT_RUNTIME, false
+				return check_report_fatal_err(o, ci_rep, bl_filter, stderr_w, disp, tape.Fault{at = u64(len(src)), kind = .Truncated}, src, sp, &file_lidx, alloc), false
 			}
 			if !engine.token_tape_done(&tt) { return EXIT_RUNTIME, false }
 			tdoc, tderr := engine.token_tape_document(&tt)
 			if tderr != nil { return EXIT_RUNTIME, false }
 			prev_f := len(ci_rep.findings) if ci_rep != nil else 0
-			rc := check_bytes_schema(o, sc, disp, src, sp, 1, qw, osink, stderr_w, alloc, place_src = nil, include_file = include_file, ci_rep = ci_rep, lidx = &file_lidx, bl_filter = bl_filter, pre_doc = &tdoc)
-			note_check_unrecorded(ci_rep, cap_ci_errs, prev_f, rc, unrecorded_worst)
+			rc := check_bytes_schema(o, sc, disp, src, sp, 1, qw, osink, stderr_w, alloc, place_src = nil, include_file = caps.include_file, ci_rep = ci_rep, lidx = &file_lidx, bl_filter = bl_filter, pre_doc = &tdoc)
+			note_check_unrecorded(ci_rep, caps.cap_ci_errs, prev_f, rc, unrecorded_worst)
 			return max(st.worst, rc), false
 		}
-		if eff_fr == .Lines && can_parallel && cur_runner != nil && cur_runner.threads > 0 {
+		if eff_fr == .Lines && caps.can_parallel && cur_runner != nil && cur_runner.threads > 0 {
 			prev_f := len(ci_rep.findings) if ci_rep != nil else 0
-			if pcode, handled := check_lines_parallel(o, sc, disp, src, sp, ro, osink, stderr_w, cur_runner, alloc, include_file, skip_release, ci_rep, is_mapped = v.backing == .Mapped); handled {
-				note_check_unrecorded(ci_rep, cap_ci_errs, prev_f, pcode, unrecorded_worst)
+			if pcode, handled := check_lines_parallel(o, sc, disp, src, sp, ro, osink, stderr_w, cur_runner, alloc, caps.include_file, skip_release, ci_rep, is_mapped = v.backing == .Mapped); handled {
+				note_check_unrecorded(ci_rep, caps.cap_ci_errs, prev_f, pcode, unrecorded_worst)
 				return pcode, false
 			}
 		}
 		st: Check_Rec_State
-		rc, stop := check_rec_batch(&st, o, sc, disp, src, sp, e, eff_fr, ro, qw, osink, stderr_w, bad_cnt, alloc, include_file, cap_errs, cap_ci_errs, ci_rep, bl_filter, unrecorded_worst, &file_lidx)
+		rc, stop := check_rec_batch(&st, o, sc, disp, src, sp, e, eff_fr, ro, qw, osink, stderr_w, bad_cnt, alloc, caps.include_file, caps.cap_errs, caps.cap_ci_errs, ci_rep, bl_filter, unrecorded_worst, &file_lidx)
 		if stop { return rc, false }
 		if !st.had_records && eff_fr == .Concatenated && fr == .Single && .Concat_Try_Single in e.caps {
-			no_snip := len(o.redact_paths) > 0
-			eof_err := tape.Fault{at = u64(len(src)), kind = .Truncated}
-			if bl_filter != nil {
-				return bl_filter_tape_error(bl_filter, stderr_w, disp, eof_err, src, sp, alloc = alloc, no_snippet = no_snip), false
-			}
-			_ = report_tape_error(ci_rep, stderr_w, disp, eof_err, src, sp, false, nil, 0, &file_lidx, no_snippet = no_snip)
-			return EXIT_RUNTIME, false
+			return check_report_fatal_err(o, ci_rep, bl_filter, stderr_w, disp, tape.Fault{at = u64(len(src)), kind = .Truncated}, src, sp, &file_lidx, alloc), false
 		}
 		if st.rec_no == 0 && sc != nil && o.report == .Basic && ci_rep == nil && st.worst == EXIT_OK {
-			if !write_basic_report_line(osink, sc, nil, {file = disp if include_file else ""}, alloc) { return EXIT_USAGE, false }
+			if !write_basic_report_line(osink, sc, nil, {file = disp if caps.include_file else ""}, alloc) { return EXIT_USAGE, false }
 		}
 		return st.worst, false
 	}
@@ -558,12 +582,7 @@ check_one_file :: proc(
 		if o.records {
 			doc, berr := engine.build(src, sp, ro, alloc)
 			if berr != nil {
-				no_snip := len(o.redact_paths) > 0
-				if bl_filter != nil {
-					return bl_filter_tape_error(bl_filter, stderr_w, disp, berr, src, sp, alloc = alloc, no_snippet = no_snip), false
-				}
-				_ = report_tape_error(ci_rep, stderr_w, disp, berr, src, sp, false, nil, 0, &file_lidx, no_snippet = no_snip)
-				return EXIT_RUNTIME, false
+				return check_report_fatal_err(o, ci_rep, bl_filter, stderr_w, disp, berr, src, sp, &file_lidx, alloc), false
 			}
 			defer tape.destroy_document(&doc)
 			if e.family == .Sheet {
@@ -579,22 +598,22 @@ check_one_file :: proc(
 				for cur < end {
 					rec_no += 1
 					prev_f := len(ci_rep.findings) if ci_rep != nil else 0
-					rc := check_bytes_schema(o, sc, disp, src, sp, rec_no, qw, osink, stderr_w, alloc, place_src = src, errs_shown = &errs_shown, max_errs_noted = &max_errs_noted, include_file = include_file, ci_rep = ci_rep, lidx = &file_lidx, bl_filter = bl_filter, xml_transcoded = v.transcoded, pre_doc = &doc, pre_node = cur)
-					note_check_unrecorded(ci_rep, cap_ci_errs, prev_f, rc, unrecorded_worst)
+					rc := check_bytes_schema(o, sc, disp, src, sp, rec_no, qw, osink, stderr_w, alloc, place_src = src, errs_shown = &errs_shown, max_errs_noted = &max_errs_noted, include_file = caps.include_file, ci_rep = ci_rep, lidx = &file_lidx, bl_filter = bl_filter, xml_transcoded = v.transcoded, pre_doc = &doc, pre_node = cur)
+					note_check_unrecorded(ci_rep, caps.cap_ci_errs, prev_f, rc, unrecorded_worst)
 					if rc == EXIT_USAGE { return EXIT_USAGE, false }
 					if ci_rep != nil && ci_rep.oom { return EXIT_RUNTIME, false }
 					worst = max(worst, rc)
 					cur = tape.node_after(&doc, cur)
 				}
 				if rec_no == 0 && o.report == .Basic && ci_rep == nil {
-					if !write_basic_report_line(osink, sc, nil, {file = disp if include_file else ""}, alloc) { return EXIT_USAGE, false }
+					if !write_basic_report_line(osink, sc, nil, {file = disp if caps.include_file else ""}, alloc) { return EXIT_USAGE, false }
 				}
 				return worst, false
 			}
 		}
 		prev_f := len(ci_rep.findings) if ci_rep != nil else 0
-		rc := check_bytes_schema(o, sc, disp, src, sp, 1, qw, osink, stderr_w, alloc, include_file = include_file, ci_rep = ci_rep, lidx = &file_lidx, bl_filter = bl_filter, xml_transcoded = v.transcoded)
-		note_check_unrecorded(ci_rep, cap_ci_errs, prev_f, rc, unrecorded_worst)
+		rc := check_bytes_schema(o, sc, disp, src, sp, 1, qw, osink, stderr_w, alloc, include_file = caps.include_file, ci_rep = ci_rep, lidx = &file_lidx, bl_filter = bl_filter, xml_transcoded = v.transcoded)
+		note_check_unrecorded(ci_rep, caps.cap_ci_errs, prev_f, rc, unrecorded_worst)
 		return rc, false
 	}
 	err: tape.Error
@@ -610,12 +629,7 @@ check_one_file :: proc(
 		err = engine.validate(src, sp, ro, alloc)
 	}
 	if err != nil {
-		no_snip := len(o.redact_paths) > 0
-		if bl_filter != nil {
-			return bl_filter_tape_error(bl_filter, stderr_w, disp, err, src, err_sp, alloc = alloc, no_snippet = no_snip), false
-		}
-		_ = report_tape_error(ci_rep, stderr_w, disp, err, src, err_sp, false, nil, 0, &file_lidx, no_snippet = no_snip)
-		return EXIT_RUNTIME, false
+		return check_report_fatal_err(o, ci_rep, bl_filter, stderr_w, disp, err, src, err_sp, &file_lidx, alloc), false
 	}
 	return EXIT_OK, false
 }
@@ -630,7 +644,6 @@ run_check :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: 
 
 	par_guard: Locked_Allocator
 	lalloc := locked_allocator_of(&par_guard, alloc)
-	defer if !fast_exit { locked_allocator_destroy(&par_guard) }
 
 	sc_cache: Schema_Cache
 	schema_cache_init(&sc_cache, lalloc)
@@ -639,20 +652,10 @@ run_check :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: 
 		return EXIT_USAGE
 	}
 
-	bl, bl_base_dir, bl_existed, bl_mode, bl_ok := baseline_load_opts(o, stderr_w, alloc)
+	bl, report_base_dir, bl_existed, bl_mode, bl_ok := baseline_load_opts(o, stderr_w, alloc)
 	if !bl_ok { return EXIT_USAGE }
 	defer if bl_mode && !fast_exit { baseline_destroy(&bl) }
-	defer if bl_base_dir != "" && !fast_exit { delete(bl_base_dir, alloc) }
-
-	report_base_dir := bl_base_dir
-	report_base_owned := false
-	if !bl_mode {
-		rbd, rbd_ok := resolve_report_base_dir(o, "", stderr_w, alloc)
-		if !rbd_ok { return EXIT_USAGE }
-		report_base_dir = rbd
-		report_base_owned = rbd != ""
-	}
-	defer if report_base_owned && !fast_exit { delete(report_base_dir, alloc) }
+	defer if report_base_dir != "" && !fast_exit { delete(report_base_dir, alloc) }
 
 	use_baseline := o.baseline_file != ""
 	update_baseline := o.update_baseline_file != ""
@@ -768,8 +771,6 @@ run_check :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: 
 		if ecode, eok := ci_report_finish_emit(&ci_rep, o.report, &osink, stderr_w, alloc); !eok { return ecode }
 	}
 	if !out_stream_flush(&osink) { return report_stdout_error(stderr_w, osink.io_err) }
-	if !use_ci && total_bad > 0 && stderr_w.procedure != nil {
-		fmt.wprintf(stderr_w, "stury: %d bad record%s skipped\n", total_bad, "" if total_bad == 1 else "s")
-	}
+	if !use_ci { print_bad_records_skipped(nil, stderr_w, u64(total_bad)) }
 	return worst
 }

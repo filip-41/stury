@@ -14,23 +14,39 @@ import "stury:lang/sql"
 // Query session worker pool, globals/aux/join-cache construction, engine worker hooks,
 // and per-document worker preparation.
 
+@(private)
+session_sql_run_init :: proc(w: ^Query_Worker) -> sql.Run_End {
+	s := w.session
+	return sql.run_init(&w.sql_run, s.sql_prog, &w.h, w.sql_aux, {
+		budget       = s.budget,
+		params       = w.sql_params,
+		shared_joins = s.sql_shared_joins,
+		cancel       = s.cancel,
+		embed_host   = &w.embed_host,
+		keep_origins = s.want_paths,
+	})
+}
+
 @(private = "file")
-load_sql_aux_tables :: proc(aset: ^engine.Aux_Set, h: ^query.Heap, a: runtime.Allocator) -> ([]sql.Aux_Table, bool) {
+load_aux_entries :: proc($T: typeid, aset: ^engine.Aux_Set, h: ^query.Heap, a: runtime.Allocator, $make_entry: proc(name: string, v: query.Value) -> T, $entry_val: proc(e: T) -> query.Value) -> ([]T, bool) {
 	n := len(aset.bindings)
-	tbls, terr := make([]sql.Aux_Table, n, a)
-	if terr != nil || len(tbls) < n {
-		return nil, false
-	}
+	out, err := make([]T, n, a)
+	if err != nil || len(out) < n { return nil, false }
 	for &b, i in aset.bindings {
 		v, vs := engine.aux_binding_to_value(&b, h)
 		if vs != .Ok {
-			for j in 0 ..< i { query.release(h, tbls[j].value) }
-			delete(tbls, a)
+			for j in 0 ..< i { query.release(h, entry_val(out[j])) }
+			delete(out, a)
 			return nil, false
 		}
-		tbls[i] = {name = b.name, value = v}
+		out[i] = make_entry(b.name, v)
 	}
-	return tbls, true
+	return out, true
+}
+
+@(private = "file")
+load_sql_aux_tables :: proc(aset: ^engine.Aux_Set, h: ^query.Heap, a: runtime.Allocator) -> ([]sql.Aux_Table, bool) {
+	return load_aux_entries(sql.Aux_Table, aset, h, a, proc(name: string, v: query.Value) -> sql.Aux_Table { return {name = name, value = v} }, proc(e: sql.Aux_Table) -> query.Value { return e.value })
 }
 
 session_build_sql_join_cache :: proc(s: ^Query_Session, alloc: runtime.Allocator) {
@@ -264,14 +280,7 @@ init_sql_worker :: proc(w: ^Query_Worker, s: ^Query_Session, alloc: runtime.Allo
 		}
 		w.sql_aux = tbls
 	}
-	if end := sql.run_init(&w.sql_run, s.sql_prog, &w.h, w.sql_aux, {
-		budget       = s.budget,
-		params       = w.sql_params,
-		shared_joins = s.sql_shared_joins,
-		cancel       = s.cancel,
-		embed_host   = &w.embed_host,
-		keep_origins = s.want_paths,
-	}); end != .Done {
+	if end := session_sql_run_init(w); end != .Done {
 		msg := sql.run_error_message(&w.sql_run)
 		sync.mutex_lock(&s.merge_lock)
 		if !s.merge.has_err {
@@ -302,18 +311,8 @@ init_jq_worker :: proc(w: ^Query_Worker, s: ^Query_Session, alloc: runtime.Alloc
 		w.globals = nil
 	}
 	if s.has_aux && len(s.aux_set.bindings) > 0 && (len(s.main_prog.embeds) > 0 || (s.tail_prog != nil && len(s.tail_prog.embeds) > 0)) {
-		nb := len(s.aux_set.bindings)
-		eaux, earr_err := make([]query.Embed_Var, nb, alloc)
-		if earr_err != nil || len(eaux) < nb { return false }
-		for &b, i in s.aux_set.bindings {
-			v, vs := engine.aux_binding_to_value(&b, &w.h)
-			if vs != .Ok {
-				for j in 0 ..< i { query.release(&w.h, eaux[j].value) }
-				delete(eaux, alloc)
-				return false
-			}
-			eaux[i] = {name = b.name, value = v, is_aux = true}
-		}
+		eaux, eok := load_aux_entries(query.Embed_Var, &s.aux_set, &w.h, alloc, proc(name: string, v: query.Value) -> query.Embed_Var { return {name = name, value = v, is_aux = true} }, proc(e: query.Embed_Var) -> query.Value { return e.value })
+		if !eok { return false }
 		w.jq_embed_aux = eaux
 	}
 	steps := int(min(s.budget.steps, u64(max(int))))
@@ -331,7 +330,7 @@ init_jq_worker :: proc(w: ^Query_Worker, s: ^Query_Session, alloc: runtime.Alloc
 	return true
 }
 
-session_new_worker :: proc(s: ^Query_Session, alloc: runtime.Allocator, exclusive: bool) -> (^Query_Worker, bool) {
+session_new_worker :: proc(s: ^Query_Session, alloc: runtime.Allocator) -> (^Query_Worker, bool) {
 	if s == nil || s.init_oom || is_budget_exceeded(s) { return nil, false }
 	w, werr := new(Query_Worker, alloc)
 	if werr != nil || w == nil { return nil, false }
@@ -341,13 +340,11 @@ session_new_worker :: proc(s: ^Query_Session, alloc: runtime.Allocator, exclusiv
 		return nil, false
 	}
 	w^ = {
-		session      = s,
-		buf          = buf,
-		is_exclusive = exclusive,
-		alloc        = alloc,
+		session = s,
+		buf     = buf,
+		alloc   = alloc,
 	}
-	heap_alloc := s.budget_alloc if s.budget_alloc.procedure != nil else alloc
-	query.heap_init(&w.h, heap_alloc, memory_limit = s.budget.memory, depth = clamp_depth(s.budget.depth), seed = s.seed)
+	query.heap_init(&w.h, s.budget_alloc, memory_limit = s.budget.memory, depth = clamp_depth(s.budget.depth), seed = s.seed)
 
 	w.embed_host = s.default_host if s.has_default_host else query.Embed_Host{
 		parse_json = engine.parse_json_hook,
@@ -449,7 +446,7 @@ session_acquire_worker :: proc(s: ^Query_Session) -> (^Query_Worker, bool) {
 		return w, true
 	}
 	sync.mutex_unlock(&s.pool_lock)
-	return session_new_worker(s, s.locked_alloc, true)
+	return session_new_worker(s, s.locked_alloc)
 }
 
 @(private)
@@ -540,33 +537,19 @@ session_worker_hook_fallback :: proc(pctx: rawptr, discard_file_idx: int, discar
 }
 
 @(private)
-prepare_worker_doc :: proc(w: ^Query_Worker, doc: ^tape.Document, meta: engine.Record_Meta) -> (cur_w: ^Query_Worker, acquired: bool, err: engine.Exec_Error) {
+prepare_worker_doc :: proc(w: ^Query_Worker, doc: ^tape.Document, meta: engine.Record_Meta) -> engine.Exec_Error {
 	s := w.session
-	cur_w = w
-	if !w.is_exclusive {
-		cw, ok := session_acquire_worker(s)
-		if !ok { return nil, false, .No_Memory }
-		cur_w, acquired = cw, true
-	}
-	cur_w.h.tainted = false
-	query.clear_error(&cur_w.h)
-	session_reset_worker_errs(cur_w)
+	w.h.tainted = false
+	query.clear_error(&w.h)
+	session_reset_worker_errs(w)
 	if s.hooks.worker_prep != nil {
-		if perr := s.hooks.worker_prep(s.hooks.ctx, cur_w, doc, meta); perr != .None {
-			return cur_w, acquired, perr
+		if perr := s.hooks.worker_prep(s.hooks.ctx, w, doc, meta); perr != .None {
+			return perr
 		}
 	}
-	if doc != nil && len(doc.nodes) > 0 && s.xml_schema_desc != nil && doc.format != nil && doc.format.id == tape.FORMAT_ID_XML {
-		if nerr := engine.apply_xml_arrays(doc, .Schema, s.xml_schema_desc, cur_w.alloc); nerr != nil {
-			cur_w.err_msg = strings.clone("XML array normalization failed", cur_w.alloc)
-			return cur_w, acquired, .Failed
-		}
+	if perr := engine.postprocess_xml_doc(doc, .Schema if s.xml_schema_desc != nil else .Auto, s.xml_schema_desc, s.with_attrs, w.alloc); perr != nil {
+		w.err_msg = strings.clone("document postprocessing failed", w.alloc)
+		return .No_Memory if perr == runtime.Allocator_Error.Out_Of_Memory else .Failed
 	}
-	if doc != nil && len(doc.nodes) > 0 && s.with_attrs && doc.format != nil && .Attribute in doc.format.facts {
-		if aerr := engine.materialize_attrs(doc, cur_w.alloc); aerr != nil {
-			cur_w.err_msg = strings.clone("attribute materialization failed", cur_w.alloc)
-			return cur_w, acquired, .No_Memory if aerr == runtime.Allocator_Error.Out_Of_Memory else .Failed
-		}
-	}
-	return cur_w, acquired, .None
+	return .None
 }

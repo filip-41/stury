@@ -28,14 +28,12 @@ Stream_Frame :: struct {
 	has_key:   bool,
 	key:       string,
 	seen_keys: map[string]struct{},
-	has_elem:  bool,
 	state:     Stream_Frame_State,
 }
 
 @(private)
 Json_Streamer :: struct {
 	bs:            Byte_Stream,
-	bs_owned:      bool,
 	seq:           bool,
 	stream_errors: bool,
 	skip_bad:      bool,
@@ -62,9 +60,8 @@ Json_Streamer :: struct {
 	had_err:       bool,
 	last_was_error: bool,
 	framing_err:   bool,
+	oom:           bool,
 	err_msg:       string,
-	err_line:      i64,
-	err_col:       i64,
 	alloc:         runtime.Allocator,
 }
 
@@ -80,7 +77,6 @@ json_streamer_init :: proc(
 ) {
 	js^ = {
 		bs            = bs,
-		bs_owned      = true,
 		seq           = seq,
 		stream_errors = stream_errors,
 		skip_bad      = skip_bad,
@@ -127,7 +123,7 @@ json_streamer_destroy :: proc(js: ^Json_Streamer) {
 	delete(js.str_buf)
 	delete(js.tok_buf)
 	if js.err_msg != "" { delete(js.err_msg, js.alloc) }
-	if js.bs_owned { byte_stream_close(&js.bs) }
+	byte_stream_close(&js.bs)
 	js^ = {}
 }
 
@@ -142,11 +138,7 @@ js_reset_line_buf :: proc "contextless" (js: ^Json_Streamer) {
 @(private = "file")
 js_record_line_byte :: proc "contextless" (js: ^Json_Streamer, b: u8) {
 	if b == '\n' {
-		if js.line_reset_next {
-			js.line_head = 0
-			js.line_len = 0
-			js.line_dropped = 0
-		}
+		if js.line_reset_next { js_reset_line_buf(js) }
 		js.line_reset_next = true
 		return
 	}
@@ -369,67 +361,53 @@ js_make_error_event :: proc(js: ^Json_Streamer, h: ^query.Heap, msg: string) -> 
 
 @(private)
 js_fail :: proc(js: ^Json_Streamer, h: ^query.Heap, raw_msg: string, stderr_w: io.Writer, osink: ^Out_Stream, at_eof := false, caret_back := -1) -> (ev: query.Value, has: bool, fatal: bool) {
-	l := js.line
-	c := js.col
+	l, c := js.line, js.col
 	if js.err_msg != "" { delete(js.err_msg, js.alloc); js.err_msg = "" }
-	suffix := " (need RS to resync)" if js.seq else ""
-	full_msg: string
-	if at_eof {
-		full_msg = fmt.aprintf("%s at EOF at line %d, column %d%s", raw_msg, l, c, suffix, allocator = js.alloc)
-	} else {
-		full_msg = fmt.aprintf("%s at line %d, column %d%s", raw_msg, l, c, suffix, allocator = js.alloc)
+	resync :: proc(js: ^Json_Streamer) {
+		json_streamer_clear_stack(js)
+		if js.seq {
+			js.seq_need_rs = true
+			return
+		}
+		// Resync to the next line so trailing tokens from the broken line don't cascade errors.
+		for {
+			nx, nok := js_next_byte(js)
+			if !nok || nx == '\n' { break }
+		}
+	}
+	fmt_full :: proc(js: ^Json_Streamer, raw_msg: string, l, c: i64, at_eof: bool) -> string {
+		eof_s := " at EOF" if at_eof else ""
+		suffix := " (need RS to resync)" if js.seq else ""
+		return fmt.aprintf("%s%s at line %d, column %d%s", raw_msg, eof_s, l, c, suffix, allocator = js.alloc)
 	}
 	if js.stream_errors {
 		js.last_was_error = true
+		full_msg := fmt_full(js, raw_msg, l, c, at_eof)
 		res, st := js_make_error_event(js, h, full_msg)
 		delete(full_msg, js.alloc)
-		json_streamer_clear_stack(js)
-		if js.seq {
-			js.seq_need_rs = true
-		} else {
-			// Resync to the next line so trailing tokens from the broken line don't cascade errors.
-			for {
-				nx, nok := js_next_byte(js)
-				if !nok || nx == '\n' { break }
-			}
-		}
+		resync(js)
 		if st != .Ok { return query.NULL, false, true }
 		return res, true, false
 	}
-	if js.seq || js.skip_bad {
-		if osink != nil { _ = out_stream_flush(osink) }
-		if stderr_w.procedure != nil {
-			snip_buf: [1024]u8
-			if snip, has_snip := js_format_snippet(js, snip_buf[:], at_eof, caret_back); has_snip {
-				fmt.wprintf(stderr_w, "stury: ignoring parse error: %s:%d:%d: %s\n%s", js.display, l, c, raw_msg, snip)
-			} else {
-				fmt.wprintf(stderr_w, "stury: ignoring parse error: %s:%d:%d: %s\n", js.display, l, c, raw_msg)
-			}
-		}
-		delete(full_msg, js.alloc)
-		json_streamer_clear_stack(js)
-		if js.seq {
-			js.seq_need_rs = true
-		} else {
-			for {
-				nx, nok := js_next_byte(js)
-				if !nok || nx == '\n' { break }
-			}
-		}
-		js.had_err = true
-		return query.ABSENT, false, false
-	}
+	ignoring := js.seq || js.skip_bad
 	if osink != nil { _ = out_stream_flush(osink) }
 	if stderr_w.procedure != nil {
+		prefix := "ignoring parse error" if ignoring else "parse error"
 		snip_buf: [1024]u8
 		if snip, has_snip := js_format_snippet(js, snip_buf[:], at_eof, caret_back); has_snip {
-			fmt.wprintf(stderr_w, "stury: parse error: %s:%d:%d: %s\n%s", js.display, l, c, raw_msg, snip)
+			fmt.wprintf(stderr_w, "stury: %s: %s:%d:%d: %s\n%s", prefix, js.display, l, c, raw_msg, snip)
 		} else {
-			fmt.wprintf(stderr_w, "stury: parse error: %s:%d:%d: %s\n", js.display, l, c, raw_msg)
+			fmt.wprintf(stderr_w, "stury: %s: %s:%d:%d: %s\n", prefix, js.display, l, c, raw_msg)
 		}
 	}
-	js.err_msg, js.err_line, js.err_col, js.had_err = full_msg, l, c, true
+	js.had_err = true
+	if ignoring {
+		resync(js)
+		return query.ABSENT, false, false
+	}
+	js.err_msg = fmt_full(js, raw_msg, l, c, at_eof)
 	json_streamer_clear_stack(js)
+	js.eof = true
 	return query.NULL, false, true
 }
 
@@ -444,17 +422,50 @@ js_hex_val :: proc "contextless" (c: u8) -> (u32, bool) {
 }
 
 @(private = "file")
-js_read_hex4 :: proc(js: ^Json_Streamer) -> (u32, bool, bool) {
+Js_Hex_Status :: enum u8 { Ok, Eof, Seq_Rs, Bad }
+
+@(private = "file")
+js_read_hex4 :: proc(js: ^Json_Streamer) -> (u32, Js_Hex_Status) {
 	val := u32(0)
 	for _ in 0 ..< 4 {
 		c, ok := js_next_byte(js)
-		if !ok { return 0, false, true }
-		if js.seq && c == 0x1e { js_unread_byte(js, c); return 0, false, true }
+		if !ok { return 0, .Eof }
+		if js.seq && c == 0x1e { js_unread_byte(js, c); return 0, .Seq_Rs }
 		d, dok := js_hex_val(c)
-		if !dok { return 0, false, false }
+		if !dok {
+			if c == '\n' { js_unread_byte(js, c) }
+			return 0, .Bad
+		}
 		val = (val << 4) | d
 	}
-	return val, true, false
+	return val, .Ok
+}
+
+@(private = "file")
+js_hex_err :: proc "contextless" (st: Js_Hex_Status) -> (string, bool) {
+	#partial switch st {
+	case .Eof:    return "Unfinished string", true
+	case .Seq_Rs: return "Truncated value", false
+	}
+	return "Invalid escape", false
+}
+
+@(private = "file")
+js_append_byte :: #force_inline proc(js: ^Json_Streamer, b: u8) -> bool {
+	if _, err := append(&js.str_buf, b); err != nil {
+		js.oom = true
+		return false
+	}
+	return true
+}
+
+@(private = "file")
+js_append_bytes :: #force_inline proc(js: ^Json_Streamer, data: []u8) -> bool {
+	if _, err := append(&js.str_buf, ..data); err != nil {
+		js.oom = true
+		return false
+	}
+	return true
 }
 
 // Reads a JSON string after the opening '"', writing decoded UTF-8 into `js.str_buf`.
@@ -474,23 +485,17 @@ js_read_string :: proc(js: ^Json_Streamer) -> (err_msg: string, at_eof: bool) {
 					i += 1
 				}
 				if i > 0 {
-					append(&js.str_buf, ..rem[:i])
+					if !js_append_bytes(js, rem[:i]) { return "", false }
 				}
-				if i < len(rem) && rem[i] == '"' {
-					span := rem[:i + 1]
-					byte_stream_consume(&js.bs, i + 1)
-					js.bytes_read += u64(i + 1)
-					js.col += i64(i + 1)
-					js_record_line_span(js, span)
-					return "", false
+				closed := i < len(rem) && rem[i] == '"'
+				adv := i + (1 if closed else 0)
+				if adv > 0 {
+					byte_stream_consume(&js.bs, adv)
+					js.bytes_read += u64(adv)
+					js.col += i64(adv)
+					js_record_line_span(js, rem[:adv])
 				}
-				if i > 0 {
-					span := rem[:i]
-					byte_stream_consume(&js.bs, i)
-					js.bytes_read += u64(i)
-					js.col += i64(i)
-					js_record_line_span(js, span)
-				}
+				if closed { return "", false }
 			}
 		}
 		c, ok := js_next_byte(js)
@@ -503,6 +508,7 @@ js_read_string :: proc(js: ^Json_Streamer) -> (err_msg: string, at_eof: bool) {
 			return "", false
 		}
 		if c < 0x20 {
+			if c == '\n' { js_unread_byte(js, c) }
 			return "Invalid string: control characters from U+0000 through U+001F must be escaped", false
 		}
 		if c == '\\' {
@@ -510,17 +516,17 @@ js_read_string :: proc(js: ^Json_Streamer) -> (err_msg: string, at_eof: bool) {
 			if !eok { return "Unfinished string", true }
 			if js.seq && e == 0x1e { js_unread_byte(js, e); return "Truncated value", false }
 			switch e {
-			case '"':  append(&js.str_buf, '"')
-			case '\\': append(&js.str_buf, '\\')
-			case '/':  append(&js.str_buf, '/')
-			case 'b':  append(&js.str_buf, '\b')
-			case 'f':  append(&js.str_buf, '\f')
-			case 'n':  append(&js.str_buf, '\n')
-			case 'r':  append(&js.str_buf, '\r')
-			case 't':  append(&js.str_buf, '\t')
+			case '"':  if !js_append_byte(js, '"')  { return "", false }
+			case '\\': if !js_append_byte(js, '\\') { return "", false }
+			case '/':  if !js_append_byte(js, '/')  { return "", false }
+			case 'b':  if !js_append_byte(js, '\b') { return "", false }
+			case 'f':  if !js_append_byte(js, '\f') { return "", false }
+			case 'n':  if !js_append_byte(js, '\n') { return "", false }
+			case 'r':  if !js_append_byte(js, '\r') { return "", false }
+			case 't':  if !js_append_byte(js, '\t') { return "", false }
 			case 'u':
-				cp, hok, heof := js_read_hex4(js)
-				if !hok { return "Unfinished string" if heof else "Invalid escape", heof }
+				cp, hst := js_read_hex4(js)
+				if hst != .Ok { return js_hex_err(hst) }
 				r := rune(cp)
 				if cp >= 0xD800 && cp <= 0xDBFF {
 					// High surrogate MUST be paired with low surrogate `\uDC00..\uDFFF`.
@@ -538,8 +544,8 @@ js_read_string :: proc(js: ^Json_Streamer) -> (err_msg: string, at_eof: bool) {
 						if c2 == '\n' { js_unread_byte(js, c2) }
 						return "Invalid escape", false
 					}
-					cp2, hok2, heof2 := js_read_hex4(js)
-					if !hok2 { return "Unfinished string" if heof2 else "Invalid escape", heof2 }
+					cp2, hst2 := js_read_hex4(js)
+					if hst2 != .Ok { return js_hex_err(hst2) }
 					if cp2 < 0xDC00 || cp2 > 0xDFFF {
 						return "Invalid escape", false
 					}
@@ -548,8 +554,9 @@ js_read_string :: proc(js: ^Json_Streamer) -> (err_msg: string, at_eof: bool) {
 					return "Invalid escape", false
 				}
 				eb, en := utf8.encode_rune(r)
-				append(&js.str_buf, ..eb[:en])
+				if !js_append_bytes(js, eb[:en]) { return "", false }
 			case:
+				if e == '\n' { js_unread_byte(js, e) }
 				return "Invalid escape", false
 			}
 			continue
@@ -579,9 +586,9 @@ js_read_string :: proc(js: ^Json_Streamer) -> (err_msg: string, at_eof: bool) {
 			if !utf8.valid_string(string(seq_b[:need + 1])) {
 				return "Invalid UTF-8", false
 			}
-			append(&js.str_buf, ..seq_b[:need + 1])
+			if !js_append_bytes(js, seq_b[:need + 1]) { return "", false }
 			continue
 		}
-		append(&js.str_buf, c)
+		if !js_append_byte(js, c) { return "", false }
 	}
 }

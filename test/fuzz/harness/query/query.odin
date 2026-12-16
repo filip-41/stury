@@ -145,7 +145,7 @@ run_jq :: proc(cur: ^fc.Cursor, alloc: runtime.Allocator) {
 	}
 	defer delete(ctx_whole.stream)
 
-	ropts_whole := stury.Jq_Run_Options{
+	ropts_whole := stury.Query_Options{
 		want_paths = want_paths,
 		read       = tape.Options{budget = budget, scratch = alloc},
 		budget     = budget,
@@ -153,7 +153,7 @@ run_jq :: proc(cur: ^fc.Cursor, alloc: runtime.Allocator) {
 		aux        = aux_slice,
 	}
 	res_whole := stury.jq_run(prog, src, spec, emit_validate_json, &ctx_whole, ropts_whole, alloc)
-	defer stury.jq_run_result_destroy(&res_whole)
+	defer stury.query_result_destroy(&res_whole)
 
 	// 2. Unlocked fast-path / projection-direct run (`steps = 0, memory = 0`) + differential check!
 	// Only run when whole run finished cleanly without hitting cap/budget (protects against infinite loops).
@@ -167,13 +167,13 @@ run_jq :: proc(cur: ^fc.Cursor, alloc: runtime.Allocator) {
 		}
 		defer delete(ctx_fast.stream)
 
-		ropts_fast := stury.Jq_Run_Options{
+		ropts_fast := stury.Query_Options{
 			read    = tape.Options{budget = {depth = 64}, scratch = alloc},
 			budget  = {depth = 64},
 			framing = framing,
 		}
 		res_fast := stury.jq_run(prog, src, spec, emit_validate_json, &ctx_fast, ropts_fast, alloc)
-		defer stury.jq_run_result_destroy(&res_fast)
+		defer stury.query_result_destroy(&res_fast)
 		if res_fast.err == .None && !ctx_fast.hit_cap && !bytes.equal(ctx_whole.stream[:], ctx_fast.stream[:]) {
 			fc.fuzz_abort(
 				"jq(%v, framing=%v): fast-path vs serial-whole mismatch (fast=%d vs whole=%d bytes)",
@@ -279,7 +279,7 @@ run_sql :: proc(cur: ^fc.Cursor, alloc: runtime.Allocator) {
 	}
 	defer delete(ctx_whole.stream)
 
-	ropts_whole := stury.Sql_Eval_Options{
+	ropts_whole := stury.Query_Options{
 		want_paths = want_paths,
 		read       = tape.Options{budget = budget, scratch = alloc},
 		budget     = budget,
@@ -287,7 +287,7 @@ run_sql :: proc(cur: ^fc.Cursor, alloc: runtime.Allocator) {
 		aux        = aux_slice,
 	}
 	res_whole := stury.sql_eval(prog, eff_src, spec, emit_validate_json, &ctx_whole, ropts_whole, alloc)
-	defer stury.sql_eval_result_destroy(&res_whole)
+	defer stury.query_result_destroy(&res_whole)
 
 	// 2. Unlocked fast-path / columnar-agg / DSV-fast run (`steps = 0, memory = 0`) + differential oracle!
 	if len(eff_src) <= 8192 && !has_aux && !want_paths && res_whole.err == .None && !ctx_whole.hit_cap {
@@ -300,13 +300,13 @@ run_sql :: proc(cur: ^fc.Cursor, alloc: runtime.Allocator) {
 		}
 		defer delete(ctx_fast.stream)
 
-		ropts_fast := stury.Sql_Eval_Options{
+		ropts_fast := stury.Query_Options{
 			read    = tape.Options{budget = {depth = 64}, scratch = alloc},
 			budget  = {depth = 64},
 			framing = framing,
 		}
 		res_fast := stury.sql_eval(prog, eff_src, spec, emit_validate_json, &ctx_fast, ropts_fast, alloc)
-		defer stury.sql_eval_result_destroy(&res_fast)
+		defer stury.query_result_destroy(&res_fast)
 		if res_fast.err == .None && !ctx_fast.hit_cap && !bytes.equal(ctx_whole.stream[:], ctx_fast.stream[:]) {
 			fc.fuzz_abort(
 				"sql(%v, framing=%v): fast-path vs serial-whole mismatch (fast=%d vs whole=%d bytes)",

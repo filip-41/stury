@@ -52,11 +52,11 @@ check_schema_plan :: proc(
 	if spec == nil {
 		return {valid = false, err = {kind = .Bad_Option, keyword = "spec"}}
 	}
-	eff, _, owned, derr := engine.maybe_decompress(src, spec, {max_output = engine.decompress_limit(opts.budget)}, allocator)
+	eff, _, owned, derr := engine.maybe_decompress(src, spec, engine.decompress_opts_for_budget(opts.budget), allocator)
 	if derr != .None {
 		switch derr {
 		case .None:
-		case .Limit_Exceeded: return {valid = false, err = {kind = .Exceeded, expected = "memory"}}
+		case .Limit_Exceeded: return {valid = false, err = {kind = .Exceeded, at = tape.NO_BYTE, expected = "memory"}}
 		case .Out_Of_Memory:  return {valid = false, err = {kind = .No_Memory}}
 		case .Unsupported:    return {valid = false, err = {kind = .Bad_Option, keyword = "compression"}}
 		case .Invalid:        return {valid = false, err = {kind = .Walk, walk_err = tape.Fault{at = 0, kind = .Bad_Char}}}

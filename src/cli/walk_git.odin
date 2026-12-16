@@ -37,11 +37,7 @@ open_work_tree :: proc(w: ^Walker, root: string) -> (skipped: bool) {
 	top := trimmed
 	found := false
 	for {
-		sep := path_join_sep(top)
-		cand := strings.concatenate({top, sep, ".git"}, w.alloc)
-		exists := os.exists(cand)
-		delete(cand, w.alloc)
-		if exists {
+		if probe_dir_entry(top, ".git", w.alloc) {
 			found = true
 			break
 		}

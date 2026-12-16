@@ -19,22 +19,6 @@ stdout_terminal_width :: proc() -> int {
 }
 
 @(private)
-env_lookup_fast :: proc(key: cstring, alloc: runtime.Allocator) -> (val: string, owned: bool, ok: bool) {
-	v, found := os.lookup_env(string(key), alloc)
-	return v, found, found
-}
-
-@(private)
-path_exists_fast :: proc(path: string, _: runtime.Allocator) -> bool {
-	return os.exists(path)
-}
-
-@(private)
-cwd_into_buf :: proc(_: []u8) -> (dir: string, ok: bool) {
-	return "", false
-}
-
-@(private)
 map_readonly_file :: proc(_: string, f: ^os.File, size: int, _: runtime.Allocator) -> (data: []u8, handle: rawptr, ok: bool) {
 	if size <= 0 {
 		return nil, nil, false
@@ -62,58 +46,24 @@ unmap_readonly_file :: proc(data: []u8, handle: rawptr) {
 	}
 }
 
-@(private)
-release_readonly_file_prefix :: proc(_: []u8, _: ^u64, _: u64) {}
-
-@(private)
-restore_readonly_file_prefix :: proc(_: []u8, _: u64) {}
-
-@(private)
-fd_has_buffered_data :: proc(_: ^os.File) -> bool {
-	return false
-}
-
-@(private)
-open_input_path :: proc(path: string, _: runtime.Allocator) -> (^os.File, os.Error) {
-	return os.open(path)
-}
-
-@(private)
-write_stdout_direct :: proc(_: []u8) -> (bool, os.Error) {
-	return false, nil
-}
-
-@(private)
-sync_parent_dir :: proc(_: string, _: runtime.Allocator) {}
-
-format_os_error :: proc(err: os.Error) -> string {
-	if ge, is_ge := err.(os.General_Error); is_ge {
-		#partial switch ge {
-		case .Broken_Pipe:  return "Broken pipe"
-		case .Invalid_File: return "Bad file descriptor"
-		}
-	}
-	return os.error_string(err)
-}
-
 @(private = "file")
 win_find_pattern :: proc(path: string, alloc: runtime.Allocator) -> (pat: string, err: runtime.Allocator_Error) {
 	// `FindFirstFileW` fails past MAX_PATH (260 UTF-16 units) unless prefixed with `\\?\` and `\` separators.
 	base := path
-	owned_abs := false
+	owned_abs := ""
+	defer if owned_abs != "" { delete(owned_abs, alloc) }
 	is_ext := strings.has_prefix(path, `\\?\`)
 	is_drive := len(path) >= 3 && path[1] == ':' && os.is_path_separator(path[2])
 	is_unc := !is_ext && strings.has_prefix(path, `\\`)
 	if len(path) >= 200 && !is_ext && !is_drive && !is_unc {
 		if abs, aerr := os.get_absolute_path(path, alloc); aerr == nil && len(abs) > 0 {
+			owned_abs = abs
 			base = abs
-			owned_abs = true
 			is_ext = strings.has_prefix(base, `\\?\`)
 			is_drive = len(base) >= 3 && base[1] == ':' && os.is_path_separator(base[2])
 			is_unc = !is_ext && strings.has_prefix(base, `\\`)
 		}
 	}
-	defer if owned_abs { delete(base, alloc) }
 
 	needs_prefix := len(base) >= 200 && !is_ext && (is_drive || is_unc)
 	sb: strings.Builder
@@ -167,48 +117,40 @@ canonical_path_of :: proc(path: string, alloc: runtime.Allocator) -> (real: stri
 	}
 	defer windows.CloseHandle(h)
 
-	strip_win_ext_drive :: proc(s: string, alloc: runtime.Allocator) -> (string, bool) {
-		if len(s) >= 6 && s[0] == '\\' && s[1] == '\\' && s[2] == '?' && s[3] == '\\' && s[5] == ':' {
-			trimmed, cerr := strings.clone(s[4:], alloc)
-			delete(s, alloc)
-			if cerr != nil {
-				return "", false
-			}
-			return trimmed, true
-		}
-		return s, true
-	}
-
 	FILE_NAME_NORMALIZED :: windows.DWORD(0)
 
 	stack_buf: [512]u16 = ---
-	n := windows.GetFinalPathNameByHandleW(h, windows.wstring(raw_data(stack_buf[:])), u32(len(stack_buf)), FILE_NAME_NORMALIZED)
+	heap_buf: []u16
+	defer delete(heap_buf, alloc)
+	out_w := stack_buf[:]
+	n := windows.GetFinalPathNameByHandleW(h, windows.wstring(raw_data(out_w)), u32(len(out_w)), FILE_NAME_NORMALIZED)
 	if n == 0 {
 		return "", false
 	}
-	if int(n) < len(stack_buf) {
-		s, err := windows.utf16_to_utf8_alloc(stack_buf[:n], alloc)
-		if err != nil || s == "" {
-			delete(s, alloc)
-			return "", false
-		}
-		return strip_win_ext_drive(s, alloc)
+	if int(n) >= len(out_w) {
+		herr: runtime.Allocator_Error
+		heap_buf, herr = make([]u16, int(n) + 1, alloc)
+		if herr != nil { return "", false }
+		out_w = heap_buf
+		n = windows.GetFinalPathNameByHandleW(h, windows.wstring(raw_data(out_w)), u32(len(out_w)), FILE_NAME_NORMALIZED)
+		if n == 0 || int(n) >= len(out_w) { return "", false }
 	}
-	heap_buf, herr := make([]u16, int(n) + 1, alloc)
-	if herr != nil {
-		return "", false
-	}
-	defer delete(heap_buf, alloc)
-	n2 := windows.GetFinalPathNameByHandleW(h, windows.wstring(raw_data(heap_buf)), u32(len(heap_buf)), FILE_NAME_NORMALIZED)
-	if n2 == 0 || int(n2) >= len(heap_buf) {
-		return "", false
-	}
-	s, err := windows.utf16_to_utf8_alloc(heap_buf[:n2], alloc)
-	if err != nil || s == "" {
+	s, uerr := windows.utf16_to_utf8_alloc(out_w[:n], alloc)
+	if uerr != nil || s == "" {
 		delete(s, alloc)
 		return "", false
 	}
-	return strip_win_ext_drive(s, alloc)
+	if strings.has_prefix(s, `\\?\UNC\`) {
+		trimmed, cerr := strings.concatenate({`\\`, s[8:]}, alloc)
+		delete(s, alloc)
+		return trimmed, cerr == nil
+	}
+	if len(s) >= 6 && strings.has_prefix(s, `\\?\`) && s[5] == ':' {
+		trimmed, cerr := strings.clone(s[4:], alloc)
+		delete(s, alloc)
+		return trimmed, cerr == nil
+	}
+	return s, true
 }
 
 @(private)
@@ -248,19 +190,18 @@ walk_list_dir :: proc(path: string, alloc: runtime.Allocator) -> (entries: [dyna
 			if attrs & (windows.FILE_ATTRIBUTE_REPARSE_POINT | windows.FILE_ATTRIBUTE_DEVICE) == 0 {
 				kind := Walk_Entry_Kind.Dir if (attrs & windows.FILE_ATTRIBUTE_DIRECTORY != 0) else Walk_Entry_Kind.File
 				name, uerr := windows.utf16_to_utf8_alloc(data.cFileName[:nlen], alloc)
+				if uerr == nil { _, uerr = append(&entries, Walk_Dir_Entry{name = name, kind = kind}) }
 				if uerr != nil {
-					for item in entries { delete(item.name, alloc) }
-					delete(entries)
+					delete(name, alloc)
+					walk_entries_delete(&entries, alloc)
 					return nil, uerr
 				}
-				append(&entries, Walk_Dir_Entry{name = name, kind = kind})
 			}
 		}
 		if !windows.FindNextFileW(h, &data) {
 			werr := windows.GetLastError()
 			if werr != windows.ERROR_NO_MORE_FILES {
-				for item in entries { delete(item.name, alloc) }
-				delete(entries)
+				walk_entries_delete(&entries, alloc)
 				return nil, os.Platform_Error(i32(werr))
 			}
 			break

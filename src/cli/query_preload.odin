@@ -22,7 +22,7 @@ destroy_cli_preloaded :: proc(sh: ^Shared_Query_State, a: runtime.Allocator) {
 		if pv.has_doc { tape.destroy_document(&pv.doc) }
 		for &sd in pv.doc_list { tape.destroy_document(&sd) }
 		delete(pv.doc_list, a)
-		if i < len(sh.cli_var_owned) && sh.cli_var_owned[i] { delete(pv.text, a) }
+		if sh.cli_var_owned[i] { delete(pv.text, a) }
 	}
 	delete(sh.cli_vars, a)
 	delete(sh.cli_var_owned, a)
@@ -32,6 +32,18 @@ destroy_cli_preloaded :: proc(sh: ^Shared_Query_State, a: runtime.Allocator) {
 	delete(sh.cli_pos, a)
 	for e in sh.cli_env { delete(e, a) }
 	delete(sh.cli_env, a)
+}
+
+@(private = "file")
+build_json_arg :: proc(raw, lbl_prefix: string, budget: tape.Budget, alloc: runtime.Allocator) -> (tape.Document, string) {
+	raw_b := transmute([]u8)raw
+	doc, derr := engine.build(raw_b, engine.spec_of_id(.Json), {budget = budget}, alloc)
+	if derr != nil {
+		lbl := fmt.aprintf("%s: %s", lbl_prefix, raw, allocator = alloc)
+		defer delete(lbl, alloc)
+		return {}, format_arg_parse_err(lbl, raw_b, derr, alloc)
+	}
+	return doc, ""
 }
 
 @(private)
@@ -46,50 +58,43 @@ preload_shared_vars :: proc(sh: ^Shared_Query_State, o: ^Options, alloc: runtime
 			pv.text = vs.raw
 		case .Arg_Json:
 			pv.kind = .Document
-			raw_b := transmute([]u8)vs.raw
-			doc, derr := engine.build(raw_b, engine.spec_of_id(.Json), {budget = o.budget}, alloc)
-			if derr != nil {
-				sh.cli_vars[i] = pv
-				lbl := fmt.aprintf("invalid JSON text passed to --argjson: %s", vs.raw, allocator = alloc)
-				defer delete(lbl, alloc)
-				return format_arg_parse_err(lbl, raw_b, derr, alloc)
-			}
+			doc, err := build_json_arg(vs.raw, "invalid JSON text passed to --argjson", o.budget, alloc)
+			if err != "" { return err }
 			pv.doc, pv.has_doc = doc, true
 		case .Raw_File, .Slurp_File:
+			flag_s := "--rawfile" if vs.kind == .Raw_File else "--slurpfile"
 			f_var, ferr_var := open_input_path(vs.raw, alloc)
 			if ferr_var != nil {
-				sh.cli_vars[i] = pv
-				flag_s := "--rawfile" if vs.kind == .Raw_File else "--slurpfile"
 				return fmt.aprintf("%s %s %s: Could not open %s: %s", flag_s, vs.name, vs.raw, vs.raw, format_os_error(ferr_var), allocator = alloc)
 			}
-			data, rok_var := read_open_file_heap(f_var, vs.raw, 0, io.Writer{}, alloc)
+			size_hint := 0
+			if fi, serr := os.fstat(f_var, alloc); serr == nil {
+				defer os.file_info_delete(fi, alloc)
+				if fi.type == .Directory {
+					os.close(f_var)
+					return fmt.aprintf("%s %s %s: Could not read %s: Is a directory", flag_s, vs.name, vs.raw, vs.raw, allocator = alloc)
+				}
+				if fi.type == .Regular && fi.size > 0 && fi.size <= i64(max(int)) {
+					size_hint = int(fi.size)
+				}
+			}
+			exceeded := false
+			data, rok_var := read_open_file_heap(f_var, vs.raw, size_hint, io.Writer{}, alloc, max_bytes = o.budget.memory, budget_exceeded = &exceeded)
 			os.close(f_var)
 			if !rok_var {
-				sh.cli_vars[i] = pv
-				flag_s := "--rawfile" if vs.kind == .Raw_File else "--slurpfile"
+				if exceeded {
+					return fmt.aprintf("%s %s %s: input exceeds memory limit (--max-memory)", flag_s, vs.name, vs.raw, allocator = alloc)
+				}
 				return fmt.aprintf("%s %s %s: Could not read %s", flag_s, vs.name, vs.raw, vs.raw, allocator = alloc)
 			}
 			pv.kind = .Text if vs.kind == .Raw_File else .Doc_List
 			pv.text = string(data)
 			sh.cli_var_owned[i] = true
 			if vs.kind == .Slurp_File {
-				docs := make([dynamic]tape.Document, alloc)
-				it, ok := rec_loop_open(data, engine.spec_of_id(.Json), .Concatenated, {budget = o.budget}, false, vs.raw, io.Writer{}, alloc)
-				bad_err: tape.Error = it.open_err if !ok else nil
-				bad_src: []u8 = data
-				if ok {
-					for rec, _, rec_err in rec_loop_next(&it) {
-						if rec_err != nil { bad_err, bad_src = rec_err, data; break }
-						doc, berr := engine.build(rec, engine.spec_of_id(.Json), {budget = o.budget}, alloc)
-						if berr != nil { bad_err, bad_src = berr, rec; break }
-						append(&docs, doc)
-					}
-					if bad_err == nil && it.tail_err != nil { bad_err, bad_src = it.tail_err, data }
-					rec_loop_close(&it)
-				}
-				if bad_err != nil {
-					for &d in docs { tape.destroy_document(&d) }
-					delete(docs)
+				bad_err: tape.Error
+				bad_src: []u8
+				docs, ok := collect_record_docs(data, engine.spec_of_id(.Json), .Concatenated, {budget = o.budget}, alloc, vs.raw, err_out = &bad_err, err_src_out = &bad_src)
+				if !ok {
 					sh.cli_vars[i] = pv
 					lbl := fmt.aprintf("parse error in --slurpfile %s", vs.raw, allocator = alloc)
 					defer delete(lbl, alloc)
@@ -109,14 +114,8 @@ preload_shared_pos :: proc(sh: ^Shared_Query_State, o: ^Options, alloc: runtime.
 	for ps, i in o.positional {
 		pp := stury.Session_Pos{text = ps.raw, is_doc = ps.is_json}
 		if ps.is_json {
-			raw_b := transmute([]u8)ps.raw
-			doc, derr := engine.build(raw_b, engine.spec_of_id(.Json), {budget = o.budget}, alloc)
-			if derr != nil {
-				sh.cli_pos[i] = pp
-				lbl := fmt.aprintf("invalid JSON for --jsonargs: %s", ps.raw, allocator = alloc)
-				defer delete(lbl, alloc)
-				return format_arg_parse_err(lbl, raw_b, derr, alloc)
-			}
+			doc, err := build_json_arg(ps.raw, "invalid JSON for --jsonargs", o.budget, alloc)
+			if err != "" { return err }
 			pp.doc, pp.has_doc = doc, true
 		}
 		sh.cli_pos[i] = pp
@@ -146,11 +145,8 @@ load_one_aux_source :: proc(
 			sp, fr = dsp, ffr
 			explicit_aux = true
 		} else if open_path == "-" && o.has_from {
-			sp = o.from_spec
+			sp, fr = o.from_spec, o.from_framing
 			explicit_aux = true
-			if fe_in, ok_in := engine.entry_of_spec(sp); ok_in && (fe_in.tabular || .Columnar_Buffered_Write in fe_in.caps) {
-				fr = fe_in.default_framing
-			}
 		}
 	}
 	sp = promote_yaml_spec(o, sp)
@@ -186,12 +182,13 @@ load_shared_aux :: proc(
 	parallel_min_bytes: int = 0,
 ) -> int {
 	Aux_Spec_Item :: struct {
-		name:    string,
-		path:    string,
-		has_fmt: bool,
-		spec:    engine.Spec,
-		framing: engine.Framing,
-		is_uri:  bool,
+		name:     string,
+		path:     string,
+		has_fmt:  bool,
+		spec:     engine.Spec,
+		framing:  engine.Framing,
+		is_uri:   bool,
+		uncapped: bool,
 	}
 	items := make([dynamic]Aux_Spec_Item, 0, len(o.with_sources) + (len(plan.aux) if plan != nil else 0), alloc)
 	defer delete(items)
@@ -227,16 +224,19 @@ load_shared_aux :: proc(
 	if n == 0 { return EXIT_OK }
 
 	views := make([]Input_View, n, alloc)
+	views_owned := true
+	defer if views_owned {
+		for &v in views { input_view_release(&v) }
+		delete(views, alloc)
+	}
 	aux_list := make([]engine.Aux_Source, n, alloc)
 	defer delete(aux_list, alloc)
 
 	total_uncapped_bytes := 0
 	stdin_used := main_reads_stdin
-	for it, i in items {
+	for &it, i in items {
 		if it.path == "-" {
 			if stdin_used {
-				for k in 0 ..< i { input_view_release(&views[k]) }
-				delete(views, alloc)
 				if stderr_w.procedure != nil {
 					fmt.wprintln(stderr_w, "stury: error: cannot read stdin '-' more than once across main input and --with sources")
 				}
@@ -246,15 +246,12 @@ load_shared_aux :: proc(
 		}
 		v, aux_src, acode := load_one_aux_source(o, it.name, it.path, it.has_fmt, it.spec, it.framing, stdin_override, true, stderr_w, alloc, alloc)
 		if acode != EXIT_OK {
-			for k in 0 ..< i { input_view_release(&views[k]) }
-			delete(views, alloc)
 			return acode
 		}
 		views[i] = v
 		aux_named, has_named := query.aux_named_for(plan, it.name)
-		if !(has_named && aux_named.has_max_records) {
-			total_uncapped_bytes += len(v.data)
-		}
+		it.uncapped = !(has_named && aux_named.has_max_records)
+		if it.uncapped { total_uncapped_bytes += len(v.data) }
 		aux_list[i] = aux_src
 	}
 	if o.threads != 1 && total_uncapped_bytes >= parallel_min_bytes {
@@ -264,14 +261,11 @@ load_shared_aux :: proc(
 		}
 		if aux_runner != nil {
 			for it, i in items {
-				aux_named, has_named := query.aux_named_for(plan, it.name)
-				if !(has_named && aux_named.has_max_records) {
-					aux_list[i].opts.runner = aux_runner
-				}
+				if it.uncapped { aux_list[i].opts.runner = aux_runner }
 			}
 		}
 	}
-	sh.aux_views = views
+	sh.aux_views, views_owned = views, false
 	aux_set, lres := engine.load_aux_sources(plan, aux_list, alloc)
 	if lres.err != .None {
 		fail_idx := 0

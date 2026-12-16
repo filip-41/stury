@@ -66,7 +66,7 @@ rw_on_el :: proc(ctx: rawptr, el: ^html.Rewriter_Element) -> bool {
 		return true
 	}
 	_ = html.element_tag_name(el)
-	_ = html.element_has_attr(el, "class")
+	_, _ = html.element_get_attr(el, "class")
 	_, _ = html.element_get_attr(el, "href")
 
 	switch c_ctx.op & 0x07 {

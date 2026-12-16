@@ -10,7 +10,7 @@ Besides running filters, `stury` has ten subcommands:
 - **`stury diff`**: compares two documents (structural diff, RFC 6902 JSON Patch, RFC 7396 Merge Patch, or inferred `--shape`), compares two schemas for compatibility (`--compat`), or checks data drift against a schema.
 - **`stury inspect`**: prints schema, column, sheet, batch, row-group, or structural document metadata as JSON across all supported formats (Parquet, Arrow IPC, XLSX, ODS, CSV/TSV/DSV, JSON, NDJSON, YAML, TOML, XML, HTML, CBOR, MessagePack, dotenv, INI, HCL, JSONC, JSON5).
 - **`stury schema`**: infers a JSON Schema from data (`infer`), generates valid or invalid samples (`sample`), generates Odin types (`odin`), or runs `check` and `diff`.
-- **`stury config`**: prints or validates the active project configuration (`stury.toml` / `.stury.toml`), prints the bundled JSON Schema (`stury config schema`), or scaffolds a starter file (`stury config init`).
+- **`stury config`**: prints or validates the active project configuration (`stury.toml`), prints the bundled JSON Schema (`stury config schema`), or scaffolds a starter file (`stury config init`).
 - **`stury serve`**: runs a persistent line-delimited JSON (NDJSON) server over a local Unix domain socket (Unix), named pipe (Windows), or `--stdio` (all platforms) with S3-FIFO caching for compiled filters, schemas, and parsed documents.
 - **`stury completions`**: prints shell completion scripts for `bash`, `zsh`, or `fish` to stdout.
 - **`stury help`**: prints top-level or per-subcommand usage (`stury help [subcommand]`, `stury help schema <verb>`).
@@ -539,16 +539,16 @@ Inspects structural and storage metadata across all supported formats, emitting 
 
 ### `config`
 
-Inspects, validates, or scaffolds the project configuration (`stury.toml` or `.stury.toml`):
+Inspects, validates, or scaffolds the project configuration (`stury.toml`):
 
 - `stury config`: prints the resolved config path, project root, effective section settings (including `defaults.lib_dirs` and `check.redact`), and full details of all `[[rules]]` and `[[filters]]` entries (or `config: none`). Pass `--json` for structured JSON output.
 - `stury config --check`: strictly validates the active config file, verifies all referenced schemas compile and any configured baseline exists, and exits `0` or `2`.
 - `stury config schema`: prints the bundled JSON Schema for `stury.toml` to stdout (supports `-o`).
 - `stury config init`: writes a commented starter `stury.toml` (refusing to overwrite an existing file unless written via `-o`).
 
-### Project configuration (`stury.toml` / `.stury.toml`)
+### Project configuration (`stury.toml`)
 
-Place a strict TOML 1.1 `stury.toml` (or `.stury.toml`) at your project root so `stury check`, `stury fmt --check`, `stury fmt --diff`, `stury edit`, `stury diff`, `stury schema infer`, and queries pick up per-glob schemas, formats, dialects, ignores, redaction, and baselines automatically. Editor autocomplete is available via the generated JSON Schema at [docs/schemas/stury.schema.json](schemas/stury.schema.json):
+Place a strict TOML 1.1 `stury.toml` at your project root (or point to another path with `--config PATH` / `STURY_CONFIG`) so `stury check`, `stury fmt --check`, `stury fmt --diff`, `stury edit`, `stury diff`, `stury schema infer`, and queries pick up per-glob schemas, formats, dialects, ignores, redaction, and baselines automatically. Editor autocomplete is available via the generated JSON Schema at [docs/schemas/stury.schema.json](schemas/stury.schema.json):
 
 ```toml
 #:schema https://raw.githubusercontent.com/filip-41/stury/main/docs/schemas/stury.schema.json
@@ -586,7 +586,7 @@ schema = "schemas/event.json"
 lang = "jq"
 ```
 
-- **Discovery & precedence:** `--no-config` > `--config PATH` > `STURY_CONFIG` env var > upward walk from `cwd` stopping at `.git` or filesystem root (nearest config wins; having both `stury.toml` and `.stury.toml` in the same directory exits `2`). Option precedence is CLI flags > ordered matching `[[rules]]` (last matching rule wins per field; `schema = ""` clears an earlier rule's schema; `redact` unions; `[[filters]]` also uses last-match-wins) > `[defaults]`/`[files]`/`[check]`/`[fmt]` > built-in defaults.
+- **Discovery & precedence:** `--no-config` > `--config PATH` > `STURY_CONFIG` env var > upward walk from `cwd` stopping at `.git` or filesystem root (nearest `stury.toml` wins). Option precedence is CLI flags > ordered matching `[[rules]]` (last matching rule wins per field; `schema = ""` clears an earlier rule's schema; `redact` unions; `[[filters]]` also uses last-match-wins) > `[defaults]`/`[files]`/`[check]`/`[fmt]` > built-in defaults.
 - **Root anchoring:** All relative paths and globs inside `stury.toml` anchor to the config file's directory (`config_dir`), which also anchors baseline fingerprints and CI report paths (`sarif`, `json`, `github`, `gitlab`, `junit`). Pass `--baseline-root DIR` to override the report/baseline root explicitly.
 - **No-arg project walk:** When a config is loaded and stdin is a terminal or `/dev/null` (CI runners), `stury check`, `stury fmt --check`, and `stury fmt --diff` walk `.` automatically; piped stdin (`echo '{}' | stury check`) continues validating stdin, and `stury fmt -i` still requires an explicit path.
 - **Strict validation:** Unknown keys are refused with `"did you mean"` suggestions and `file:line:col` snippets; remote schema URIs (`http://`, `https://`, `schemastore:`) are refused in favor of local paths. The removed `merge_keys` key maps to `format = "yaml:merge"` in a rule (or `yaml_schema = "1.1"` in defaults).

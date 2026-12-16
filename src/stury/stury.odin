@@ -50,7 +50,7 @@ maybe_decompress_opt :: proc(src: []u8, spec: Spec, opts: tape.Options, allocato
 	if spec == nil {
 		return nil, false, tape.Bad_Option{"spec"}
 	}
-	dec, _, is_owned, derr := engine.maybe_decompress(src, spec, {max_output = engine.decompress_limit(opts.budget)}, allocator)
+	dec, _, is_owned, derr := engine.maybe_decompress(src, spec, engine.decompress_opts_for_budget(opts.budget), allocator)
 	if derr != .None {
 		return nil, false, decompress_tape_err(derr)
 	}
@@ -220,7 +220,7 @@ destroy :: proc {
 	xsd_pkg.schema_meta_destroy,
 	xsd_pkg.error_destroy,
 	jq_destroy,
-	jq_run_result_destroy,
+	query_result_destroy,
 	jsonpath_destroy,
 	engine.destroy_aux_set,
 	query.hash_index_destroy,

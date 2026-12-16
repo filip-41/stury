@@ -100,6 +100,7 @@ map_readonly_file :: proc(path: string, f: ^os.File, size: int, alloc: runtime.A
 	if size <= 0 {
 		return nil, nil, false
 	}
+	fd: posix.FD
 	when ODIN_OS == .Linux {
 		_ = f
 		if path == "" || strings.index_byte(path, 0) >= 0 {
@@ -123,33 +124,27 @@ map_readonly_file :: proc(path: string, f: ^os.File, size: int, alloc: runtime.A
 		defer if owned_cpath != nil { delete(owned_cpath, alloc) }
 
 		// Open and close via libc so TSan sees a balanced fd lifecycle around `mmap`.
-		pfd := posix.open(cpath, {.NOCTTY, .CLOEXEC})
-		if pfd < 0 {
+		fd = posix.open(cpath, {.NOCTTY, .CLOEXEC})
+		if fd < 0 {
 			return nil, nil, false
 		}
-		defer posix.close(pfd)
+		defer posix.close(fd)
 
 		st: posix.stat_t = ---
-		if posix.fstat(pfd, &st) != .OK || !posix.S_ISREG(st.st_mode) || int(st.st_size) != size {
+		if posix.fstat(fd, &st) != .OK || !posix.S_ISREG(st.st_mode) || int(st.st_size) != size {
 			return nil, nil, false
 		}
-		p := posix.mmap(nil, c.size_t(size), {.READ}, {.PRIVATE}, pfd, 0)
-		if p == nil || p == posix.MAP_FAILED {
-			return nil, nil, false
-		}
-		_ = posix.posix_madvise(p, c.size_t(size), .SEQUENTIAL)
-		return ([^]u8)(p)[:size], nil, true
 	} else {
 		_ = path
 		_ = alloc
-		fd := posix.FD(os.fd(f))
-		p := posix.mmap(nil, c.size_t(size), {.READ}, {.PRIVATE}, fd, 0)
-		if p == nil || p == posix.MAP_FAILED {
-			return nil, nil, false
-		}
-		_ = posix.posix_madvise(p, c.size_t(size), .SEQUENTIAL)
-		return ([^]u8)(p)[:size], nil, true
+		fd = posix.FD(os.fd(f))
 	}
+	p := posix.mmap(nil, c.size_t(size), {.READ}, {.PRIVATE}, fd, 0)
+	if p == nil || p == posix.MAP_FAILED {
+		return nil, nil, false
+	}
+	_ = posix.posix_madvise(p, c.size_t(size), .SEQUENTIAL)
+	return ([^]u8)(p)[:size], nil, true
 }
 
 @(private)
@@ -197,18 +192,6 @@ restore_readonly_file_prefix :: proc(data: []u8, released: u64) {
 		}
 		n := min(released, u64(len(data)))
 		_ = posix.mprotect(raw_data(data), c.size_t(n), {.READ})
-	}
-}
-
-when ODIN_OS != .Linux {
-	@(private)
-	fd_has_buffered_data :: proc(f: ^os.File) -> bool {
-		if f == nil {
-			return false
-		}
-		pfd := posix.pollfd{fd = posix.FD(os.fd(f)), events = {.IN}}
-		r := posix.poll(&pfd, 1, 0)
-		return r > 0 && (.IN in pfd.revents || .HUP in pfd.revents)
 	}
 }
 
@@ -303,26 +286,7 @@ format_os_error :: proc(err: os.Error) -> string {
 			return string(s)
 		}
 	}
-	if ge, is_ge := err.(os.General_Error); is_ge {
-		#partial switch ge {
-		case .Broken_Pipe:  return "Broken pipe"
-		case .Invalid_File: return "Bad file descriptor"
-		}
-	}
-	return os.error_string(err)
-}
-
-@(private)
-canonical_path_of :: proc(path: string, alloc: runtime.Allocator) -> (real: string, ok: bool) {
-	if path == "" || strings.index_byte(path, 0) >= 0 {
-		return "", false
-	}
-	// Resolve symlinks before opening the target (`os.get_absolute_path` uses `realpath` / `O_PATH`,
-	// never `open(O_RDONLY)` on untrusted targets).
-	if ap, aerr := os.get_absolute_path(path, alloc); aerr == nil && ap != "" {
-		return ap, true
-	}
-	return "", false
+	return format_os_error_common(err)
 }
 
 @(private)
@@ -343,8 +307,7 @@ walk_list_dir :: proc(path: string, alloc: runtime.Allocator) -> (entries: [dyna
 		e := posix.readdir(dir)
 		if e == nil {
 			if errno := posix.errno(); errno != .NONE {
-				for item in entries { delete(item.name, alloc) }
-				delete(entries)
+				walk_entries_delete(&entries, alloc)
 				return nil, os.Platform_Error(i32(errno))
 			}
 			return entries, nil
@@ -363,11 +326,11 @@ walk_list_dir :: proc(path: string, alloc: runtime.Allocator) -> (entries: [dyna
 			continue
 		}
 		cloned, aerr := strings.clone(name, alloc)
+		if aerr == nil { _, aerr = append(&entries, Walk_Dir_Entry{name = cloned, kind = kind}) }
 		if aerr != nil {
-			for item in entries { delete(item.name, alloc) }
-			delete(entries)
+			delete(cloned, alloc)
+			walk_entries_delete(&entries, alloc)
 			return nil, aerr
 		}
-		append(&entries, Walk_Dir_Entry{name = cloned, kind = kind})
 	}
 }

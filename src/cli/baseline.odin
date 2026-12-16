@@ -5,7 +5,6 @@ import "core:bytes"
 import "core:fmt"
 import "core:io"
 import "core:os"
-import "core:path/filepath"
 import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "stury:engine"
@@ -30,15 +29,6 @@ baseline_destroy :: proc(b: ^Baseline) {
 	}
 	delete(b.counts)
 	b^ = {}
-}
-
-// Resolves the normalized absolute parent directory of a baseline file so paths recorded in or
-// checked against the baseline are independent of the caller's working directory.
-@(private, optimization_mode = "favor_size")
-baseline_root_dir :: proc(path: string, alloc: runtime.Allocator) -> (string, runtime.Allocator_Error) {
-	dir := filepath.dir(path)
-	if dir == "" { dir = "." }
-	return ci_resolve_abs_clean(dir, alloc)
 }
 
 // Streaming count-aware baseline filter for `--baseline --report basic` so filtered `Check_Error`
@@ -67,8 +57,8 @@ baseline_filter_destroy :: proc(bf: ^Baseline_Filter) {
 
 @(private, optimization_mode = "favor_size")
 baseline_filter_take :: proc(bf: ^Baseline_Filter, fp: string) -> (suppressed: bool) {
-	if cnt, found := bf.rem[fp]; found && cnt > 0 {
-		bf.rem[fp] = cnt - 1
+	if ptr, found := &bf.rem[fp]; found && ptr^ > 0 {
+		ptr^ -= 1
 		return true
 	}
 	return false
@@ -82,43 +72,43 @@ baseline_load :: proc(
 	allow_missing: bool,
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
-) -> (b: Baseline, existed: bool, ok: bool) {
-	b.alloc = alloc
+) -> (Baseline, bool, bool) {
+	b := Baseline{alloc = alloc}
+	keep := false
+	defer if !keep { baseline_destroy(&b) }
+	fail_invalid :: proc(w: io.Writer, path, detail: string) -> (Baseline, bool, bool) {
+		if w.procedure != nil { fmt.wprintf(w, "stury: error: invalid baseline file %s: %s\n", path, detail) }
+		return {}, true, false
+	}
+	fail_oom :: proc(w: io.Writer) -> (Baseline, bool, bool) {
+		if w.procedure != nil { fmt.wprintln(w, "stury: error: out of memory") }
+		return {}, true, false
+	}
 	raw, rerr := os.read_entire_file(path, alloc)
 	if rerr != nil {
 		if allow_missing && rerr == .Not_Exist {
+			keep = true
 			return b, false, true
 		}
 		if stderr_w.procedure != nil {
-			fmt.wprintf(stderr_w, "stury: error: Could not open baseline file %s: %s\n", path, os.error_string(rerr))
+			fmt.wprintf(stderr_w, "stury: error: Could not open baseline file %s: %s\n", path, format_os_error(rerr))
 		}
 		return {}, false, false
 	}
 	defer delete(raw, alloc)
 
 	doc, berr := engine.build(raw, engine.spec_of_id(.Json), {}, alloc)
-	if berr != nil {
-		if stderr_w.procedure != nil {
-			fmt.wprintf(stderr_w, "stury: error: invalid baseline file %s: malformed JSON\n", path)
-		}
-		return {}, true, false
-	}
+	if berr != nil { return fail_invalid(stderr_w, path, "malformed JSON") }
 	defer tape.destroy_document(&doc)
 
 	if len(doc.nodes) == 0 || doc.nodes[tape.ROOT].kind != .Object {
-		if stderr_w.procedure != nil {
-			fmt.wprintf(stderr_w, "stury: error: invalid baseline file %s: root must be a JSON object\n", path)
-		}
-		return {}, true, false
+		return fail_invalid(stderr_w, path, "root must be a JSON object")
 	}
 
 	r := tape.Reader{doc = &doc}
 	vn, vp := tape.member(r, tape.ROOT, "version")
 	if vp != .Found || doc.nodes[vn].kind != .Number {
-		if stderr_w.procedure != nil {
-			fmt.wprintf(stderr_w, "stury: error: invalid baseline file %s: missing integer \"version\"\n", path)
-		}
-		return {}, true, false
+		return fail_invalid(stderr_w, path, "missing integer \"version\"")
 	}
 	ver, _, unsigned, vok := tape.number_exact(&doc, vn)
 	if !vok || unsigned || ver != BASELINE_VERSION {
@@ -130,25 +120,15 @@ baseline_load :: proc(
 
 	en, ep := tape.member(r, tape.ROOT, "entries")
 	if ep != .Found || doc.nodes[en].kind != .Array {
-		if stderr_w.procedure != nil {
-			fmt.wprintf(stderr_w, "stury: error: invalid baseline file %s: missing \"entries\" array\n", path)
-		}
-		return {}, true, false
+		return fail_invalid(stderr_w, path, "missing \"entries\" array")
 	}
 
 	counts, merr := make(map[string]int, 16, alloc)
-	if merr != nil {
-		if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
-		return {}, true, false
-	}
+	if merr != nil { return fail_oom(stderr_w) }
 	b.counts = counts
 
 	it, _, cerr := tape.children(r, en, alloc)
-	if cerr != nil {
-		baseline_destroy(&b)
-		if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
-		return {}, true, false
-	}
+	if cerr != nil { return fail_oom(stderr_w) }
 	defer tape.destroy_children(&it)
 
 	stack_buf: [128]u8
@@ -156,70 +136,39 @@ baseline_load :: proc(
 		_, elem, cp := tape.next_child(r, &it, .All)
 		if cp != .Found { break }
 		if doc.nodes[elem].kind != .Object {
-			baseline_destroy(&b)
-			if stderr_w.procedure != nil {
-				fmt.wprintf(stderr_w, "stury: error: invalid baseline file %s: every entry must be an object\n", path)
-			}
-			return {}, true, false
+			return fail_invalid(stderr_w, path, "every entry must be an object")
 		}
 		fn, fp := tape.member(r, elem, "fingerprint")
 		if fp != .Found || doc.nodes[fn].kind != .String {
-			baseline_destroy(&b)
-			if stderr_w.procedure != nil {
-				fmt.wprintf(stderr_w, "stury: error: invalid baseline file %s: entry missing string \"fingerprint\"\n", path)
-			}
-			return {}, true, false
+			return fail_invalid(stderr_w, path, "entry missing string \"fingerprint\"")
 		}
 		fstr, heap_buf, fstat := tape.decode_text(&doc, fn, stack_buf[:], alloc)
 		defer if heap_buf != nil { delete(heap_buf, alloc) }
-		if fstat == .Out_Of_Memory {
-			baseline_destroy(&b)
-			if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
-			return {}, true, false
-		}
+		if fstat == .Out_Of_Memory { return fail_oom(stderr_w) }
 		if fstat != .Ok || fstr == "" {
-			baseline_destroy(&b)
-			if stderr_w.procedure != nil {
-				fmt.wprintf(stderr_w, "stury: error: invalid baseline file %s: entry \"fingerprint\" must be a non-empty string\n", path)
-			}
-			return {}, true, false
+			return fail_invalid(stderr_w, path, "entry \"fingerprint\" must be a non-empty string")
 		}
 		entry_count := 1
 		if cn, cnt_p := tape.member(r, elem, "count"); cnt_p == .Found {
 			if doc.nodes[cn].kind != .Number {
-				baseline_destroy(&b)
-				if stderr_w.procedure != nil {
-					fmt.wprintf(stderr_w, "stury: error: invalid baseline file %s: entry \"count\" must be a positive integer\n", path)
-				}
-				return {}, true, false
+				return fail_invalid(stderr_w, path, "entry \"count\" must be a positive integer")
 			}
 			cv, _, cuns, cok := tape.number_exact(&doc, cn)
 			if !cok || cuns || cv < 1 || cv > i64(max(i32)) {
-				baseline_destroy(&b)
-				if stderr_w.procedure != nil {
-					fmt.wprintf(stderr_w, "stury: error: invalid baseline file %s: entry \"count\" must be a positive integer\n", path)
-				}
-				return {}, true, false
+				return fail_invalid(stderr_w, path, "entry \"count\" must be a positive integer")
 			}
 			entry_count = int(cv)
 		}
-		if prev, exists := b.counts[fstr]; exists {
-			b.counts[fstr] = prev + entry_count
+		if ptr, exists := &b.counts[fstr]; exists {
+			ptr^ += entry_count
 		} else {
-			if rerr2 := reserve(&b.counts, len(b.counts) + 1); rerr2 != nil {
-				baseline_destroy(&b)
-				if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
-				return {}, true, false
-			}
+			if reserve(&b.counts, len(b.counts) + 1) != nil { return fail_oom(stderr_w) }
 			cloned, cl_err := strings.clone(fstr, alloc)
-			if cl_err != nil {
-				baseline_destroy(&b)
-				if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
-				return {}, true, false
-			}
+			if cl_err != nil { return fail_oom(stderr_w) }
 			b.counts[cloned] = entry_count
 		}
 	}
+	keep = true
 	return b, true, true
 }
 
@@ -230,18 +179,17 @@ baseline_load_opts :: proc(
 	alloc: runtime.Allocator,
 ) -> (b: Baseline, base_dir: string, existed, active_mode, ok: bool) {
 	bl_path := o.baseline_file if o.baseline_file != "" else o.update_baseline_file
-	if bl_path == "" {
-		return {}, "", false, false, true
+	if bl_path != "" {
+		allow_missing := o.baseline_file == ""
+		b, existed, ok = baseline_load(bl_path, allow_missing, stderr_w, alloc)
+		if !ok { return {}, "", existed, true, false }
 	}
-	allow_missing := o.baseline_file == ""
-	b, existed, ok = baseline_load(bl_path, allow_missing, stderr_w, alloc)
-	if !ok { return {}, "", existed, true, false }
 	bd, bd_ok := resolve_report_base_dir(o, bl_path, stderr_w, alloc)
 	if !bd_ok {
 		baseline_destroy(&b)
-		return {}, "", existed, true, false
+		return {}, "", existed, bl_path != "", false
 	}
-	return b, bd, existed, true, true
+	return b, bd, existed, bl_path != "", true
 }
 
 // Marks findings matching the baseline using count-aware fingerprint matching, then applies `max_errors`
@@ -253,12 +201,9 @@ baseline_apply :: proc(
 	alloc: runtime.Allocator,
 	max_errors := 0,
 ) -> (baselined, active, worst_active: int, truncated: bool, ok: bool) {
-	rem, merr := make(map[string]int, len(b.counts), alloc)
-	if merr != nil { return 0, 0, EXIT_RUNTIME, false, false }
-	defer delete(rem)
-	for k, v in b.counts {
-		rem[k] = v
-	}
+	bf: Baseline_Filter
+	if !baseline_filter_init(&bf, b, "", alloc) { return 0, 0, EXIT_RUNTIME, false, false }
+	defer baseline_filter_destroy(&bf)
 
 	per_file: map[string]int
 	if max_errors > 0 {
@@ -270,8 +215,7 @@ baseline_apply :: proc(
 
 	worst_active = EXIT_OK
 	for &f in r.findings {
-		if cnt, found := rem[f.fingerprint]; found && cnt > 0 {
-			rem[f.fingerprint] = cnt - 1
+		if baseline_filter_take(&bf, f.fingerprint) {
 			f.baselined = true
 			f.truncated_out = false
 			baselined += 1
@@ -334,52 +278,30 @@ baseline_write :: proc(
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
 ) -> (written, total_findings, pruned: int, ok: bool, oom: bool) {
-	idxs, ierr := make([]int, len(r.findings), alloc)
-	if ierr != nil {
-		if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
+	fail_oom :: proc(w: io.Writer) -> (int, int, int, bool, bool) {
+		if w.procedure != nil { fmt.wprintln(w, "stury: error: out of memory") }
 		return 0, 0, 0, false, true
 	}
+	idxs, ierr := make([]int, len(r.findings), alloc)
+	if ierr != nil { return fail_oom(stderr_w) }
 	defer delete(idxs, alloc)
 	for i in 0 ..< len(idxs) { idxs[i] = i }
 	sort_finding_indices(idxs, r.findings[:])
 
+	total_prev := 0
 	if had_prev && prev != nil {
-		curr_counts, cmerr := make(map[string]int, len(idxs), alloc)
-		if cmerr != nil {
-			if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
-			return 0, 0, 0, false, true
-		}
-		defer delete(curr_counts)
-		for idx in idxs {
-			fp := r.findings[idx].fingerprint
-			if fp not_in curr_counts {
-				if rerr := reserve(&curr_counts, len(curr_counts) + 1); rerr != nil {
-					if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
-					return 0, 0, 0, false, true
-				}
-			}
-			curr_counts[fp] = curr_counts[fp] + 1
-		}
-		for fp, pcnt in prev.counts {
-			ccnt := curr_counts[fp]
-			if pcnt > ccnt {
-				pruned += pcnt - ccnt
-			}
-		}
+		for _, pcnt in prev.counts { total_prev += pcnt }
 	}
 
 	tt: engine.Write_Token_Tape
-	if engine.token_tape_start(&tt, false, 0, alloc) != nil {
-		if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
-		return 0, 0, 0, false, true
-	}
+	if engine.token_tape_start(&tt, false, 0, alloc) != nil { return fail_oom(stderr_w) }
 	defer engine.token_tape_drop(&tt)
 
 	tok_ok := tt_open(&tt, .Object) &&
-		tt_kv(&tt, "version", .Number, "1") &&
+		tt_kv_int(&tt, "version", BASELINE_VERSION) &&
 		tt_key_open(&tt, "entries", .Array)
 
-	unique_written := 0
+	unique_written, kept := 0, 0
 	i := 0
 	for i < len(idxs) && tok_ok {
 		f := r.findings[idxs[i]]
@@ -388,6 +310,9 @@ baseline_write :: proc(
 			j += 1
 		}
 		cnt := j - i
+		if had_prev && prev != nil {
+			kept += min(prev.counts[f.fingerprint], cnt)
+		}
 		tok_ok = tt_open(&tt, .Object) &&
 			tt_kv(&tt, "fingerprint", .String, f.fingerprint) &&
 			tt_kv_safe(&tt, "code", f.code, alloc) &&
@@ -402,28 +327,19 @@ baseline_write :: proc(
 		unique_written += 1
 		i = j
 	}
+	pruned = total_prev - kept
 	tok_ok = tok_ok && tt_close(&tt) && tt_close(&tt)
-	if !tok_ok {
-		if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
-		return 0, 0, 0, false, true
-	}
+	if !tok_ok { return fail_oom(stderr_w) }
 
 	doc, derr := engine.token_tape_document(&tt)
-	if derr != nil {
-		if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
-		return 0, 0, 0, false, true
-	}
+	if derr != nil { return fail_oom(stderr_w) }
 	out_buf: bytes.Buffer
 	bytes.buffer_init_allocator(&out_buf, 0, 256, alloc)
 	defer bytes.buffer_destroy(&out_buf)
 	if _, werr := engine.write_to(bytes.buffer_to_stream(&out_buf), &doc, engine.spec_of_id(.Json), {indent = 2}, alloc); werr != nil {
-		if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
-		return 0, 0, 0, false, true
+		return fail_oom(stderr_w)
 	}
-	if nlerr := bytes.buffer_write_byte(&out_buf, '\n'); nlerr != nil {
-		if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
-		return 0, 0, 0, false, true
-	}
+	if bytes.buffer_write_byte(&out_buf, '\n') != nil { return fail_oom(stderr_w) }
 
 	if !write_baseline_file(path, bytes.buffer_to_bytes(&out_buf), stderr_w, alloc) {
 		return 0, 0, 0, false, false
@@ -483,7 +399,7 @@ baseline_finish_check :: proc(
 	alloc: runtime.Allocator,
 ) -> int {
 	if ci_rep.oom {
-		fmt.wprintln(stderr_w, "stury: error: out of memory")
+		if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
 		return EXIT_RUNTIME
 	}
 	if o.update_baseline_file != "" {
@@ -491,25 +407,17 @@ baseline_finish_check :: proc(
 		written, total_findings, pruned, wok, woom := baseline_write(o.update_baseline_file, ci_rep, bl, bl_existed, stderr_w, alloc)
 		if !wok { return EXIT_RUNTIME if woom else EXIT_USAGE }
 		if stderr_w.procedure != nil {
-			entry_word := "entry" if written == 1 else "entries"
-			if total_findings > written {
-				if bl_existed {
-					fmt.wprintf(stderr_w, "stury: baseline updated (%d %s, %d findings, %d pruned)\n", written, entry_word, total_findings, pruned)
-				} else {
-					fmt.wprintf(stderr_w, "stury: baseline updated (%d %s, %d findings)\n", written, entry_word, total_findings)
-				}
-			} else if bl_existed {
-				fmt.wprintf(stderr_w, "stury: baseline updated (%d %s, %d pruned)\n", written, entry_word, pruned)
-			} else {
-				fmt.wprintf(stderr_w, "stury: baseline updated (%d %s)\n", written, entry_word)
-			}
+			fmt.wprintf(stderr_w, "stury: baseline updated (%d %s", written, "entry" if written == 1 else "entries")
+			if total_findings > written { fmt.wprintf(stderr_w, ", %d findings", total_findings) }
+			if bl_existed { fmt.wprintf(stderr_w, ", %d pruned", pruned) }
+			fmt.wprintln(stderr_w, ")")
 		}
 		return EXIT_OK
 	}
 
 	baselined, active, worst_active, truncated, aok := baseline_apply(ci_rep, bl, alloc, o.max_errors)
 	if !aok {
-		fmt.wprintln(stderr_w, "stury: error: out of memory")
+		if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
 		return EXIT_RUNTIME
 	}
 	if extra_trunc { ci_rep.truncated = true }
@@ -524,7 +432,7 @@ baseline_finish_check :: proc(
 	}
 	if !emit_ok {
 		if osink.failed { return report_stdout_error(stderr_w, osink.io_err) }
-		fmt.wprintln(stderr_w, "stury: error: out of memory")
+		if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
 		return EXIT_RUNTIME
 	}
 	if !out_stream_flush(osink) { return report_stdout_error(stderr_w, osink.io_err) }

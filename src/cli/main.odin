@@ -81,8 +81,8 @@ auto_pool_workers :: proc(opts_threads: int, input_bytes: i64) -> int {
 @(private = "file", optimization_mode = "favor_size")
 same_file_path :: proc(a, b: string, alloc: runtime.Allocator) -> bool {
 	if a == "" || b == "" { return false }
-	if ida, idb := follow_path_identity(a, alloc), follow_path_identity(b, alloc); ida.valid && idb.valid {
-		return ida.dev == idb.dev && ida.ino == idb.ino
+	if ida, idb := path_identity(a, alloc), path_identity(b, alloc); ida.valid && idb.valid {
+		return same_file_id(ida, idb)
 	}
 	paths_equal :: proc(x, y: string) -> bool {
 		when ODIN_OS == .Windows {
@@ -147,7 +147,7 @@ check_stdout_write :: proc(ok: bool, w: io.Writer, stderr_w: io.Writer, wrote_fl
 
 @(private = "file", optimization_mode = "favor_size")
 should_init_verb_pool :: proc(opts: ^Options, alloc: runtime.Allocator) -> (use_pool: bool, size_hint: i64) {
-	if opts.threads == 1 || opts.check_filter != nil || opts.command == .Completions || opts.command == .Config || opts.command == .Serve || opts.command == .Inspect {
+	if opts.threads == 1 || opts.check_filter != nil || opts.command == .Serve || opts.command == .Inspect {
 		return false, 0
 	}
 	if opts.command == .Schema && (opts.schema_verb == .Sample || opts.schema_verb == .Odin) {
@@ -228,50 +228,11 @@ confirm_in_place_recursive :: proc(files: []string, stdin_kind: Stdin_Kind, stde
 	return false
 }
 
-@(private, optimization_mode = "favor_size")
-apply_output_file_inferences :: proc(opts: ^Options) {
-	if opts.output_file == "" || opts.output_file == "-" { return }
-	stripped, comp := engine.strip_compression_suffix(opts.output_file)
-	if opts.compress == .None && comp != .None && opts.command != .Check && opts.command != .Config && opts.command != .Serve && opts.command != .Completions && !opts.check && !opts.diff_preview {
-		#partial switch comp {
-		case .Gzip: opts.compress = .Gzip
-		case .Zstd: opts.compress = .Zstd
-		case .Lz4:  opts.compress = .Lz4
-		}
-	}
-	if opts.has_to || opts.to_render != .None || opts.raw || opts.check || opts.diff_preview || opts.where_mode || opts.path_out != .None {
-		return
-	}
-	can_infer_to := opts.command == .Run || (opts.command == .Fmt && !opts.has_range) || opts.command == .Inspect || (opts.command == .Schema && (opts.schema_verb == .Infer || opts.schema_verb == .Sample))
-	if !can_infer_to { return }
-	if opts.command != .Schema {
-		if dot := strings.last_index_byte(stripped, '.'); dot >= 0 && dot + 1 < len(stripped) {
-			ext := stripped[dot + 1:]
-			if strings.equal_fold(ext, "md") || strings.equal_fold(ext, "markdown") {
-				if !opts.ascii && opts.color_mode != .Always && !opts.tab && !opts.indent_set && !opts.seq && opts.dsv_out.delimiter == 0 && opts.dsv_out.comment == 0 && !opts.dsv_out.crlf && !opts.grow_header {
-					opts.has_to = true
-					opts.to_render = .Markdown
-					opts.to_name = "markdown"
-					return
-				}
-			}
-		}
-	}
-	if e, fr, ok := engine.format_of_path(stripped); ok {
-		if (e.binary || e.tabular) && (opts.ascii || opts.color_mode == .Always || opts.tab || opts.indent_set || opts.compact || opts.seq) {
-			return
-		}
-		if opts.seq && !(e.id == .Json && (fr == .Single || fr == .Seq)) {
-			return
-		}
-		if e.id == .Json && fr == .Lines && (opts.tab || (opts.indent_set && opts.indent > 0)) {
-			return
-		}
-		opts.has_to = true
-		opts.to_spec = e.spec
-		opts.to_framing = fr
-		opts.to_name = "ndjson" if (e.id == .Json && fr == .Lines) else "json-seq" if (e.id == .Json && fr == .Seq) else e.name
-	}
+@(private = "file", optimization_mode = "favor_size")
+atomic_output_finish :: proc(af: ^Atomic_Output_File, commit: bool, stderr_w: io.Writer) -> bool {
+	if commit { return atomic_output_commit(af, stderr_w) }
+	atomic_output_abort(af)
+	return true
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -301,11 +262,8 @@ run_with_options :: proc(
 		}
 		return check_stdout_write(write_help(stdout_w, opts.command, false, opts.schema_verb, use_tty = stdout_is_tty, topic = topic, concise = opts.concise_help), stdout_w, stderr_w, wrote_ptr)
 	}
-	if opts.show_version {
-		return check_stdout_write(write_version(stdout_w), stdout_w, stderr_w, wrote_ptr)
-	}
-	if opts.show_build_config {
-		_, werr := io.write_string(stdout_w, BUILD_CONFIG_LINE)
+	if opts.show_version || opts.show_build_config {
+		_, werr := io.write_string(stdout_w, VERSION_LINE if opts.show_version else BUILD_CONFIG_LINE)
 		return check_stdout_write(werr == .None, stdout_w, stderr_w, wrote_ptr)
 	}
 	if opts.command == .Completions {
@@ -334,11 +292,7 @@ run_with_options :: proc(
 			out_af, ok := atomic_output_open(cfg_eff.output_file, stderr_w, alloc)
 			if !ok { return EXIT_USAGE }
 			code := run_config(&cfg_eff, os.to_writer(out_af.file), stderr_w, alloc, rctx, config_cwd)
-			if code == EXIT_OK {
-				if !atomic_output_commit(&out_af, stderr_w) { return EXIT_USAGE }
-			} else {
-				atomic_output_abort(&out_af)
-			}
+			if !atomic_output_finish(&out_af, code == EXIT_OK, stderr_w) { return EXIT_USAGE }
 			return code
 		}
 		return run_config(&cfg_eff, stdout_w, stderr_w, alloc, rctx, config_cwd)
@@ -384,7 +338,7 @@ run_with_options :: proc(
 		}
 	}
 	out_comp := compress_mode_to_kind(opts.compress)
-	compress_stdout := out_comp != .None && !opts.in_place && !opts.check && !opts.diff_preview && opts.command != .Check && opts.command != .Config && opts.command != .Serve && opts.command != .Completions
+	compress_stdout := out_comp != .None && !opts.in_place && !opts.check && !opts.diff_preview && opts.command != .Check && opts.command != .Serve
 	if compress_stdout && eff_stdout_is_tty {
 		fmt.wprintf(stderr_w, "stury: refusing to write compressed %s output to a terminal; redirect stdout or pipe to a file/command\n", engine.compression_name(out_comp))
 		return EXIT_USAGE
@@ -428,14 +382,6 @@ run_with_options :: proc(
 		engine.zstd_dict_destroy(zdict)
 	}
 	if can_walk_command(eff.command, eff.schema_verb) && !eff.follow && eff.check_filter == nil {
-		if eff.in_place && !eff.recursive {
-			for p in eff.files {
-				if p != "-" && os.is_dir(p) {
-					fmt.wprintln(stderr_w, "stury: error: --in-place on a directory requires --recursive (pass --yes to skip confirmation)")
-					return EXIT_USAGE
-				}
-			}
-		}
 		if !resolve_input_files(&eff, &wr, stdin_override, stderr_w, alloc) {
 			return EXIT_USAGE
 		}
@@ -452,14 +398,8 @@ run_with_options :: proc(
 			delete(ferr, alloc)
 			return EXIT_USAGE
 		}
-		if eff.in_place && eff.walked_dir {
-			if !eff.recursive {
-				fmt.wprintln(stderr_w, "stury: error: --in-place on a directory requires --recursive (pass --yes to skip confirmation)")
-				return EXIT_USAGE
-			}
-			if !eff.yes && len(eff.files) > 0 && !confirm_in_place_recursive(eff.files[:], stdin_kind, stderr_w) {
-				return EXIT_USAGE
-			}
+		if eff.in_place && eff.walked_dir && !eff.yes && len(eff.files) > 0 && !confirm_in_place_recursive(eff.files[:], stdin_kind, stderr_w) {
+			return EXIT_USAGE
 		}
 	}
 	for aux in ([?]struct{path, flag: string}{{eff.quarantine, "--quarantine"}, {eff.plan_out, "--plan-out"}, {eff.output_file, "-o/--output"}}) {
@@ -511,7 +451,7 @@ run_with_options :: proc(
 	local_rctx: Run_Ctx
 	eff_rctx := rctx if rctx != nil else &local_rctx
 	code := EXIT_USAGE
-	switch eff.command {
+	#partial switch eff.command {
 	case .Check:
 		code = run_check(&eff, stdin_override, eff_stdout_w, stderr_w, runner, alloc, eff_rctx)
 	case .Fmt:
@@ -524,19 +464,15 @@ run_with_options :: proc(
 		code = run_inspect(&eff, stdin_override, eff_stdout_w, stderr_w, runner, alloc, eff_rctx)
 	case .Schema:
 		code = run_schema(&eff, stdin_override, eff_stdout_w, stderr_w, runner, alloc, eff_rctx)
-	case .Completions:
-		code = run_completions(&eff, eff_stdout_w, stderr_w, alloc, eff_rctx)
-	case .Config:
-		code = run_config(&eff, eff_stdout_w, stderr_w, alloc, eff_rctx)
 	case .Serve:
 		if eff.serve_stdio {
-			code = run_serve_stdio(&eff, stdin_override, eff_stdout_w, stderr_w, alloc)
+			code = run_serve_stdio(&eff, stdin_override, eff_stdout_w, alloc)
 		} else {
 			code = run_serve(&eff, eff_stdout_w, stderr_w, alloc)
 		}
 	case .Run:
 		if eff.repl {
-			code = run_repl(&eff, stdin_override, eff_stdout_w, stderr_w, stdin_kind, stdout_is_tty, stderr_is_tty, alloc, eff_rctx)
+			code = run_repl(&eff, stdin_override, eff_stdout_w, stderr_w, stdin_kind, stderr_is_tty, alloc, eff_rctx)
 		} else {
 			code = run_query(&eff, stdin_override, eff_stdout_w, stderr_w, runner, alloc, eff_rctx)
 			if eff.walked_dir && len(eff.files) > 0 && !eff.each && !eff.jsonpath && !eff.sql && !eff.xpath && !eff.css && code == EXIT_RUNTIME && stderr_w.procedure != nil {
@@ -545,28 +481,19 @@ run_with_options :: proc(
 		}
 	}
 	commit_ok := !rctx_abort_output(eff_rctx) && (code == EXIT_OK || code == EXIT_FALSY || (eff.exit_status && code == EXIT_NO_OUTPUT) || (eff.skip_bad && code == EXIT_RUNTIME && rctx_commit_on_skip_bad(eff_rctx)))
-	if compress_stdout {
-		if commit_ok {
-			if cerr := engine.compress_writer_close(&comp_cw); cerr != .None {
-				if comp_cw.io_err != nil {
-					return report_stdout_error(stderr_w, comp_cw.io_err)
-				}
-				fmt.wprintf(stderr_w, "stury: error: Could not finish %s stream\n", engine.compression_name(out_comp))
-				return EXIT_RUNTIME
+	if compress_stdout && commit_ok {
+		if cerr := engine.compress_writer_close(&comp_cw); cerr != .None {
+			if comp_cw.io_err != nil {
+				return report_stdout_error(stderr_w, comp_cw.io_err)
 			}
-			if wrote_ptr != nil { wrote_ptr^ = true }
+			fmt.wprintf(stderr_w, "stury: error: Could not finish %s stream\n", engine.compression_name(out_comp))
+			return EXIT_RUNTIME
 		}
+		if wrote_ptr != nil { wrote_ptr^ = true }
 	}
 	if use_out_file {
-		if commit_ok {
-			out_committed = true
-			if !atomic_output_commit(&out_af, stderr_w) {
-				return EXIT_USAGE
-			}
-		} else {
-			atomic_output_abort(&out_af)
-			out_committed = true
-		}
+		out_committed = true
+		if !atomic_output_finish(&out_af, commit_ok, stderr_w) { return EXIT_USAGE }
 	}
 	return code
 }

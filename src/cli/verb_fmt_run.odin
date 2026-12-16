@@ -16,7 +16,6 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 	fast_exit := rctx_fast_exit(rctx)
 	par_guard: Locked_Allocator
 	lalloc := locked_allocator_of(&par_guard, alloc)
-	defer if !fast_exit { locked_allocator_destroy(&par_guard) }
 
 	ip_batch: In_Place_Batch
 	ip_ptr: ^In_Place_Batch = nil
@@ -134,9 +133,7 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 	if o.in_place {
 		in_place_batch_finish(&ip_batch, !has_open_err && worst == EXIT_OK && !qw.write_failed, &worst, &changed_count, stderr_w, alloc)
 	}
-	if total_bad > 0 && stderr_w.procedure != nil {
-		fmt.wprintf(stderr_w, "stury: %d bad record%s skipped\n", total_bad, "" if total_bad == 1 else "s")
-	}
+	print_bad_records_skipped(&osink, stderr_w, u64(total_bad))
 	if to_one_doc && !stream_to_file {
 		if worst == EXIT_OK && !has_open_err && !qw.write_failed {
 			if !out_stream_flush(&one_doc_osink) { return report_out_stream_error(&one_doc_osink, stderr_w) }

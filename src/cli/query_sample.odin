@@ -9,9 +9,9 @@ import "core:os"
 import "core:slice"
 import "stury:engine"
 import base_sort "stury:lib/base/sort"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/query"
-import "stury:stury"
 
 // Reservoir sampling (`--sample N`, with optional `--seed N`) via Li's optimal Algorithm L.
 // For framed text/binary streams (NDJSON, CSV/TSV, YAML multi-doc, CBOR, MessagePack, --seq, -R),
@@ -52,15 +52,22 @@ Reservoir :: struct {
 	slots:  [dynamic]Sample_Slot,
 	alloc:  runtime.Allocator,
 	h:      ^query.Heap,
+	sh:     ^Shared_Query_State,
+}
+
+@(private = "file")
+report_sample_oom :: proc(sh: ^Shared_Query_State, stderr_w: io.Writer) -> int {
+	if eval_budget_exceeded(sh) {
+		return print_tape_error(stderr_w, "", tape.Exceeded{at = tape.NO_BYTE, kind = .Memory}, nil, nil)
+	}
+	if stderr_w.procedure != nil { fmt.wprintln(stderr_w, "stury: error: out of memory") }
+	return EXIT_RUNTIME
 }
 
 @(private = "file")
 splitmix64 :: #force_inline proc "contextless" (state: ^u64) -> u64 {
 	state^ += 0x9e3779b97f4a7c15
-	z := state^
-	z = (z ~ (z >> 30)) * 0xbf58476d1ce4e5b9
-	z = (z ~ (z >> 27)) * 0x94d049bb133111eb
-	return z ~ (z >> 31)
+	return spell.mix64(state^)
 }
 
 // Uniform float strictly inside [2^-53, 1 - 2^-53] (52-bit exact, never 0.0 or 1.0).
@@ -111,7 +118,7 @@ reservoir_advance_skip :: proc "contextless" (r: ^Reservoir) {
 }
 
 @(private = "file")
-reservoir_init :: proc(r: ^Reservoir, k: int, seed: u64, seed_set: bool, h: ^query.Heap, alloc: runtime.Allocator) -> bool {
+reservoir_init :: proc(r: ^Reservoir, k: int, seed: u64, seed_set: bool, h: ^query.Heap, sh: ^Shared_Query_State, alloc: runtime.Allocator) -> bool {
 	s := seed
 	if !seed_set {
 		buf: [8]u8
@@ -129,6 +136,7 @@ reservoir_init :: proc(r: ^Reservoir, k: int, seed: u64, seed_set: bool, h: ^que
 		slots = slots,
 		alloc = alloc,
 		h     = h,
+		sh    = sh,
 	}
 	return true
 }
@@ -239,7 +247,7 @@ reservoir_put_value :: proc(
 	disp: string,
 	sp: engine.Spec,
 	val: query.Value,
-) -> bool {
+) {
 	slot := &r.slots[slot_idx]
 	slot_clear(r, slot)
 	slot^ = {
@@ -251,7 +259,6 @@ reservoir_put_value :: proc(
 		sp       = sp,
 		val      = val,
 	}
-	return true
 }
 
 @(private = "file")
@@ -348,32 +355,6 @@ Sample_Pipe_Ctx :: struct {
 }
 
 @(private = "file")
-sample_open_stdin_stream :: proc(
-	o: ^Options,
-	sp: engine.Spec,
-	strip_bom: bool,
-	osink: ^Out_Stream,
-	stderr_w: io.Writer,
-	alloc: runtime.Allocator,
-) -> (bs: Byte_Stream, ok: bool, data_err: bool) {
-	bs, ok = byte_stream_open("-", nil, stderr_w, alloc)
-	if !ok {
-		return {}, false, false
-	}
-	bs.flush_before_read = osink
-	if o.budget.memory > 0 { bs.max_buf = o.budget.memory }
-	dok, cerr := byte_stream_decompress_if_needed(&bs, "<stdin>", o.budget.memory, stderr_w, false, "-", opts = o, spec_hint = sp)
-	if !dok {
-		byte_stream_close(&bs)
-		return {}, false, cerr
-	}
-	if strip_bom {
-		_ = byte_stream_strip_leading_bom(&bs)
-	}
-	return bs, true, false
-}
-
-@(private = "file")
 sample_check_read_err :: proc(bs: ^Byte_Stream, rerr: os.Error, stderr_w: io.Writer) -> (ok: bool, data_err: bool) {
 	if rerr != nil {
 		if _, is_oom := rerr.(runtime.Allocator_Error); is_oom {
@@ -431,7 +412,7 @@ sample_admit_raw :: proc(
 ) -> bool {
 	take, slot, seq, dok := reservoir_decide(r)
 	if !dok || (take && !reservoir_put_raw(r, slot, kind, seq, line_no, fidx, disp, sp, raw, hdr, ro, xml_desc, xml_arr)) {
-		fmt.wprintln(stderr_w, "stury: error: out of memory")
+		_ = report_sample_oom(r.sh, stderr_w)
 		return false
 	}
 	return true
@@ -442,12 +423,7 @@ sample_validate_json_record :: proc(span: []u8, sp: engine.Spec, ro: tape.Option
 	if has_utf8_bom(span) {
 		return tape.Fault{at = 0, kind = .Bad_Char}
 	}
-	if ro.dups == .Refuse {
-		doc, berr := engine.build(span, sp, ro, alloc)
-		if berr == nil { tape.destroy_document(&doc) }
-		return berr
-	}
-	return engine.validate(span, sp, ro, alloc)
+	return validate_or_refuse_dups(span, sp, ro, alloc)
 }
 
 @(private = "file")
@@ -475,7 +451,7 @@ sample_scan_piped_stdin :: proc(
 	mode: Sample_Pipe_Mode,
 	fallback_view: ^Input_View,
 ) -> (handled: bool, ok: bool, data_err: bool) {
-	bs, bok, oerr := sample_open_stdin_stream(p.o, p.sp, mode != .Raw_Lines, p.osink, p.stderr_w, p.alloc)
+	bs, bok, oerr := open_stdin_byte_stream(p.o, p.sp, mode != .Raw_Lines, p.osink, p.stderr_w, p.alloc)
 	if !bok {
 		return true, false, oerr
 	}
@@ -490,7 +466,7 @@ sample_scan_piped_stdin :: proc(
 		line_no := i64(1)
 		for {
 			line: []u8
-			has, _, rerr := byte_stream_next_delim_span(&bs, '\n', &line, &buf, false)
+			has, _, rerr := byte_stream_next_delim_span(&bs, '\n', &line, &buf)
 			if rok, derr := sample_check_read_err(&bs, rerr, p.stderr_w); !rok {
 				return true, false, derr
 			}
@@ -531,17 +507,15 @@ sample_scan_piped_stdin :: proc(
 			if p.o.dsv_in.comment != 0 && len(buf) > 0 && buf[0] == p.o.dsv_in.comment { continue }
 			if need_hdr {
 				if p.ro.dups == .Refuse {
-					if hdoc, hberr := engine.build(buf[:], p.sp, p.ro, p.alloc); hberr != nil {
+					if hberr := validate_or_refuse_dups(buf[:], p.sp, p.ro, p.alloc); hberr != nil {
 						_ = out_stream_flush(p.osink)
 						_ = print_tape_error(p.stderr_w, "<stdin>", hberr, buf[:], p.sp, line_offset = start_line)
 						return true, false, true
-					} else {
-						tape.destroy_document(&hdoc)
 					}
 				}
 				hc, herr := slice.clone(buf[:], p.alloc)
 				if herr != nil {
-					fmt.wprintln(p.stderr_w, "stury: error: out of memory")
+					_ = report_sample_oom(p.r.sh, p.stderr_w)
 					return true, false, true
 				}
 				hdr = hc
@@ -549,20 +523,12 @@ sample_scan_piped_stdin :: proc(
 				continue
 			}
 			rec_no += 1
-			clear(&comb_buf)
-			if len(hdr) > 0 {
-				if _, aerr := append(&comb_buf, ..hdr); aerr != nil {
-					fmt.wprintln(p.stderr_w, "stury: error: out of memory")
-					return true, false, true
-				}
-			}
-			if _, aerr := append(&comb_buf, ..buf[:]); aerr != nil {
-				fmt.wprintln(p.stderr_w, "stury: error: out of memory")
+			doc, adj_err, in_row, comb_oom := build_dsv_row_doc(&comb_buf, hdr, buf[:], p.sp, p.ro, p.alloc)
+			if comb_oom {
+				_ = report_sample_oom(p.r.sh, p.stderr_w)
 				return true, false, true
 			}
-			doc, berr := engine.build(comb_buf[:], p.sp, p.ro, p.alloc)
-			if berr != nil {
-				adj_err, in_row := adjust_dsv_hdr_err(berr, u64(len(hdr)))
+			if adj_err != nil {
 				sample_report_bad(p, rec_no, adj_err, buf[:], start_line, ignoring = p.o.skip_bad, seq = false, err_src = buf[:] if in_row else hdr, err_line_offset_override = start_line if in_row else i64(0))
 				if p.o.skip_bad { continue }
 				return true, false, true
@@ -578,7 +544,7 @@ sample_scan_piped_stdin :: proc(
 		cur_line := i64(1)
 		for {
 			span: []u8
-			has, had_delim, rerr := byte_stream_next_delim_span(&bs, 0x1e, &span, &buf, false)
+			has, had_delim, rerr := byte_stream_next_delim_span(&bs, 0x1e, &span, &buf)
 			if rok, derr := sample_check_read_err(&bs, rerr, p.stderr_w); !rok {
 				return true, false, derr
 			}
@@ -658,7 +624,7 @@ sample_scan_piped_stdin :: proc(
 					// first: the peek reuses `buf`, which `span` currently aliases.
 					fc, fcerr := slice.clone(span, p.alloc)
 					if fcerr != nil {
-						fmt.wprintln(p.stderr_w, "stury: error: out of memory")
+						_ = report_sample_oom(p.r.sh, p.stderr_w)
 						return true, false, true
 					}
 					span, own_span = fc, true
@@ -675,14 +641,14 @@ sample_scan_piped_stdin :: proc(
 						sok, doc_taken := sample_scan_document(p.r, &doc, nil, p.fidx, "<stdin>", p.sp, p.r.h)
 						if !doc_taken { tape.destroy_document(&doc) }
 						if !sok {
-							fmt.wprintln(p.stderr_w, "stury: error: out of memory")
+							_ = report_sample_oom(p.r.sh, p.stderr_w)
 							return true, false, true
 						}
 						break
 					}
 					pc, pcerr := slice.clone(buf[:], p.alloc)
 					if pcerr != nil {
-						fmt.wprintln(p.stderr_w, "stury: error: out of memory")
+						_ = report_sample_oom(p.r.sh, p.stderr_w)
 						return true, false, true
 					}
 					pending, pending_line, have_pending = pc, sl2, true
@@ -758,27 +724,22 @@ sample_scan_framed_records :: proc(
 			break
 		}
 		rec_no += 1
-		if nerr != nil {
-			report_stream_bad_record(o, osink, qw, stderr_w, disp, rec_no, nerr, rec, sp, alloc, ignoring = eff_skip, seq_out = seq_out, place_src = data, err_src = data)
+		rec_err := nerr
+		err_src := data
+		place_off := u64(0)
+		if rec_err == nil && ro.dups == .Refuse && !is_tabular {
+			if berr := validate_or_refuse_dups(rec, sp, ro, alloc); berr != nil {
+				rec_err, err_src, place_off = berr, nil, rinfo.lo
+			}
+		}
+		if rec_err != nil {
+			report_stream_bad_record(o, osink, qw, stderr_w, disp, rec_no, rec_err, rec, sp, alloc, ignoring = eff_skip, seq_out = seq_out, place_src = data, place_off = place_off, err_src = err_src)
 			if skip_bad {
 				if skipped_bad != nil { skipped_bad^ += 1 }
 				continue
 			}
 			if fr == .Seq { continue }
 			return false, true
-		}
-		if ro.dups == .Refuse && !is_tabular {
-			if doc, berr := engine.build(rec, sp, ro, alloc); berr != nil {
-				report_stream_bad_record(o, osink, qw, stderr_w, disp, rec_no, berr, rec, sp, alloc, ignoring = eff_skip, seq_out = seq_out, place_src = data, place_off = rinfo.lo)
-				if skip_bad {
-					if skipped_bad != nil { skipped_bad^ += 1 }
-					continue
-				}
-				if fr == .Seq { continue }
-				return false, true
-			} else {
-				tape.destroy_document(&doc)
-			}
 		}
 		line_no := compute_input_line_number(data, rinfo.hi, file_last_nl, &scan_pos, &scan_nl)
 		if !sample_admit_raw(r, .Raw_Record, line_no, fidx, disp, sp, rec, hdr, ro, stderr_w, xml_desc, xml_arr) {
@@ -794,6 +755,41 @@ sample_scan_framed_records :: proc(
 }
 
 @(private = "file")
+sample_own_doc_src :: proc(doc: ^tape.Document, src: []u8, can_adopt: bool) -> (adopted, ok: bool) {
+	if can_adopt && tape.adopt_src(doc, src) {
+		return true, true
+	}
+	tape.clear_borrowed_archive(doc, src)
+	if .Owns_Src not_in doc.flags && len(doc.src) > 0 {
+		cloned, cerr := slice.clone(doc.src, doc.allocator)
+		if cerr != nil { return false, false }
+		doc.src = cloned
+		doc.flags += {.Owns_Src}
+	}
+	return false, true
+}
+
+@(private = "file")
+sample_postprocess_doc :: proc(
+	doc: ^tape.Document,
+	xml_arr: tape.Xml_Arrays,
+	xml_desc: ^engine.Schema_Description,
+	with_attrs: bool,
+	disp: string,
+	src: []u8,
+	sp: engine.Spec,
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+) -> bool {
+	if perr := engine.postprocess_xml_doc(doc, xml_arr, xml_desc, with_attrs, alloc); perr != nil {
+		tape.destroy_document(doc)
+		_ = print_tape_error(stderr_w, disp, perr, src, sp)
+		return false
+	}
+	return true
+}
+
+@(private = "file")
 sample_ensure_owned_doc :: proc(
 	h: ^query.Heap,
 	doc: ^tape.Document,
@@ -804,19 +800,12 @@ sample_ensure_owned_doc :: proc(
 	if dv.kind != .Absent {
 		return true
 	}
-	if view != nil && view.backing == .Heap && view.alloc == doc.allocator && tape.adopt_src(doc, view.data) {
+	can_adopt := view != nil && view.backing == .Heap && view.alloc == doc.allocator
+	adopted, ok := sample_own_doc_src(doc, view.data if view != nil else nil, can_adopt)
+	if !ok { return false }
+	if adopted {
 		view.backing = .Borrowed
 		view.data = nil
-	} else {
-		tape.clear_borrowed_archive(doc)
-	}
-	if .Owns_Src not_in doc.flags && len(doc.src) > 0 {
-		cloned, cerr := slice.clone(doc.src, doc.allocator)
-		if cerr != nil {
-			return false
-		}
-		doc.src = cloned
-		doc.flags += {.Owns_Src}
 	}
 	v, st := query.document_value(h, doc^, owned = true)
 	if st != .Ok {
@@ -853,10 +842,7 @@ sample_scan_document :: proc(
 		if !sample_ensure_owned_doc(h, doc, view, &dv, &doc_taken) {
 			return false, doc_taken
 		}
-		if !reservoir_put_value(r, slot, seq, 1, fidx, disp, sp, dv) {
-			query.release(h, dv)
-			return false, doc_taken
-		}
+		reservoir_put_value(r, slot, seq, 1, fidx, disp, sp, dv)
 		return true, doc_taken
 	}
 
@@ -882,10 +868,7 @@ sample_scan_document :: proc(
 			}
 			tr.doc = &(^query.Doc_Block)(dv.p).doc
 			nv := query.retain(query.Value{p = dv.p, n = u32(cur), kind = .Node, held = dv.held})
-			if !reservoir_put_value(r, slot, seq, elem_idx + 1, fidx, disp, sp, nv) {
-				query.release(h, nv)
-				return false, doc_taken
-			}
+			reservoir_put_value(r, slot, seq, elem_idx + 1, fidx, disp, sp, nv)
 		}
 		elem_idx += 1
 	}
@@ -896,9 +879,10 @@ sample_scan_document :: proc(
 build_slot_value :: proc(
 	slot: ^Sample_Slot,
 	h: ^query.Heap,
+	sh: ^Shared_Query_State,
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
-	with_attrs := false,
+	with_attrs: bool,
 ) -> (val: query.Value, ok: bool) {
 	switch slot.kind {
 	case .Empty:
@@ -911,94 +895,60 @@ build_slot_value :: proc(
 	case .Raw_Line:
 		tv, st := query.text_value(h, string(slot.raw))
 		if st != .Ok {
-			fmt.wprintln(stderr_w, "stury: error: out of memory")
+			_ = report_sample_oom(sh, stderr_w)
 			return query.ABSENT, false
 		}
 		return tv, true
 	case .Raw_Record:
 		fe, _ := engine.entry_of_spec(slot.sp)
+		comb_buf: [dynamic]u8
+		comb_buf.allocator = alloc
+		defer delete(comb_buf)
+		doc: tape.Document
+		berr: tape.Error
 		src := slot.raw
-		joined: []u8
 		if len(slot.header) > 0 {
-			need_nl := slot.header[len(slot.header) - 1] != '\n'
-			jlen := len(slot.header) + (1 if need_nl else 0) + len(slot.raw)
-			jbuf, jerr := make([]u8, jlen, alloc)
-			if jerr != nil {
-				fmt.wprintln(stderr_w, "stury: error: out of memory")
+			in_row, oom: bool
+			doc, berr, in_row, oom = build_dsv_row_doc(&comb_buf, slot.header, slot.raw, slot.sp, slot.ro, alloc)
+			if oom {
+				_ = report_sample_oom(sh, stderr_w)
 				return query.ABSENT, false
 			}
-			copy(jbuf[:len(slot.header)], slot.header)
-			pos := len(slot.header)
-			if need_nl {
-				jbuf[pos] = '\n'
-				pos += 1
-			}
-			copy(jbuf[pos:], slot.raw)
-			joined = jbuf
-			src = joined
+			src = slot.raw if in_row else comb_buf[:]
+		} else {
+			doc, berr = engine.build(slot.raw, slot.sp, slot.ro, alloc)
 		}
-		defer if len(joined) > 0 { delete(joined, alloc) }
-
-		doc, berr := engine.build(src, slot.sp, slot.ro, alloc)
 		if berr != nil {
 			_ = print_tape_error(stderr_w, slot.disp, berr, src, slot.sp)
 			return query.ABSENT, false
 		}
-		if slot.xml_arr == .Schema && slot.xml_desc != nil {
-			if aerr := engine.apply_xml_arrays(&doc, .Schema, slot.xml_desc, alloc); aerr != nil {
-				tape.destroy_document(&doc)
-				_ = print_tape_error(stderr_w, slot.disp, aerr, src, slot.sp)
-				return query.ABSENT, false
-			}
-		}
-		if with_attrs && doc.format != nil && .Attribute in doc.format.facts {
-			if aerr := engine.materialize_attrs(&doc, alloc); aerr != nil {
-				tape.destroy_document(&doc)
-				_ = print_tape_error(stderr_w, slot.disp, aerr, src, slot.sp)
-				return query.ABSENT, false
-			}
+		if !sample_postprocess_doc(&doc, slot.xml_arr, slot.xml_desc, with_attrs, slot.disp, src, slot.sp, stderr_w, alloc) {
+			return query.ABSENT, false
 		}
 
 		// Transfer `src` ownership to `doc` when borrowed so `dv` stays an owned `.Node`
 		// (preserving format provenance for non-finite guards without deep-copy detachment).
-		if tape.adopt_src(&doc, src) {
-			if len(joined) > 0 {
-				joined = nil
-			} else {
-				slot.raw = nil
-			}
-		} else {
-			tape.clear_borrowed_archive(&doc, src)
-			if .Owns_Src not_in doc.flags && len(doc.src) > 0 {
-				cloned, cerr := slice.clone(doc.src, doc.allocator)
-				if cerr != nil {
-					tape.destroy_document(&doc)
-					fmt.wprintln(stderr_w, "stury: error: out of memory")
-					return query.ABSENT, false
-				}
-				doc.src = cloned
-				doc.flags += {.Owns_Src}
-			}
+		adopted, own_ok := sample_own_doc_src(&doc, src, len(slot.header) == 0)
+		if !own_ok {
+			tape.destroy_document(&doc)
+			_ = report_sample_oom(sh, stderr_w)
+			return query.ABSENT, false
 		}
+		if adopted { slot.raw = nil }
 		is_arr := len(doc.nodes) > 0 && doc.nodes[tape.ROOT].kind == .Array
 		dv, dst := query.document_value(h, doc, owned = true)
 		if dst != .Ok {
 			tape.destroy_document(&doc)
-			fmt.wprintln(stderr_w, "stury: error: out of memory")
+			_ = report_sample_oom(sh, stderr_w)
 			return query.ABSENT, false
 		}
 		// Tabular formats (headed OR `--no-header` CSV/TSV) build a 1-element array `[row]`.
 		if fe.tabular && is_arr {
-			row_v, es := query.element(h, dv, 0)
-			if es != .Ok {
-				query.release(h, dv)
-				fmt.wprintln(stderr_w, "stury: error: out of memory")
-				return query.ABSENT, false
-			}
-			if row_v.kind != .Absent {
-				query.release(h, dv)
+			if row_v, has_row := take_first_row(h, dv); has_row {
 				return row_v, true
 			}
+			_ = report_sample_oom(sh, stderr_w)
+			return query.ABSENT, false
 		}
 		return dv, true
 	}
@@ -1013,25 +963,8 @@ sample_eval_one :: proc(
 	is_slurp, has_open_err: bool, has_exec_err: ^bool,
 	stderr_w: io.Writer, alloc: runtime.Allocator,
 ) -> (done: bool, stopped: bool, exit_code: int) {
-	ee: engine.Exec_Error
-	if !is_slurp && sh.lang == .Jsonpath {
-		ee = stury.session_eval_jp_value(worker, v, meta, emit)
-		query.release(&worker.h, v)
-	} else if sh.lang == .Sql {
-		ee = stury.session_eval_sql_value(worker, v, !is_slurp, meta, emit)
-		query.release(&worker.h, v)
-	} else {
-		ee = stury.session_run_jq_value(worker, &worker.run, v, meta, emit, true)
-		if ee == .Failed {
-			report_jq_record_error(sh, worker, meta, true)
-			if !is_slurp {
-				has_exec_err^ = true
-				ee = .None
-			}
-		} else {
-			stury.session_merge_outcome(&sh.session, worker, stury.order_key_of(meta), ee, true, rec_failed = false)
-		}
-	}
+	ee, jq_failed := eval_session_value_owned(sh, worker, v, !is_slurp, meta, emit, keep_jq_failed = is_slurp)
+	if jq_failed && !is_slurp { has_exec_err^ = true }
 	if ee == .Halted {
 		code := emit_halt_outcome(sh, worker, osink, stderr_w)
 		return true, false, flush_and_teardown(worker, osink, stderr_w, alloc, code, code == EXIT_OK && !has_open_err)
@@ -1065,27 +998,25 @@ run_sampled_query :: proc(
 	rctx: ^Run_Ctx = nil,
 ) -> int {
 	resv: Reservoir
-	if !reservoir_init(&resv, o.sample, o.seed, o.seed_set, &worker.h, alloc) {
-		fmt.wprintln(stderr_w, "stury: error: out of memory")
-		return EXIT_RUNTIME
+	if !reservoir_init(&resv, o.sample, o.seed, o.seed_set, &worker.h, sh, sh.budget_alloc) {
+		return report_sample_oom(sh, stderr_w)
 	}
 	defer reservoir_destroy(&resv)
 
 	has_open_err := false
 	skipped_bad := i64(0)
 
-	for p, fidx in paths {
+	for raw_p, fidx in paths {
+		p, fpc := file_policy_ctx_resolve(o, raw_p, alloc)
+		defer file_policy_ctx_destroy(&fpc)
 		if walk_report_unlisted(o, p, stderr_w) {
 			has_open_err = true
 			continue
 		}
 		disp := "<stdin>" if p == "-" else p
-		fpc := file_policy_ctx_init(o, p, alloc)
-		defer file_policy_ctx_destroy(&fpc)
 		file_o := fpc.opts
 
-		explicit_spec := file_spec_is_explicit(&file_o, p, alloc)
-		sp, fr := detect_file_spec(&file_o, p, alloc)
+		sp, fr, explicit_spec := detect_file_spec_info(&file_o, p, alloc)
 		fe, _ := engine.entry_of_spec(sp)
 
 		// O(k)-memory streaming path for stdin (pipe or redirected file) on record-framed
@@ -1103,7 +1034,7 @@ run_sampled_query :: proc(
 				mode = .Ndjson
 			} else if fe.tabular && fr == .Lines {
 				if want_csv_hint && !csv_hint_emitted^ {
-					maybe_emit_csv_infer_hint(&file_o, sp, true, csv_hint_emitted, stderr_w)
+					maybe_emit_csv_infer_hint(&file_o, sp, csv_hint_emitted, stderr_w)
 				}
 				mode = .Dsv
 			} else if fr == .Seq {
@@ -1114,11 +1045,13 @@ run_sampled_query :: proc(
 				use_pipe = false
 			}
 			if use_pipe {
+				pipe_ro := read_opts_of(&file_o, sp, nil)
+				if file_o.budget.memory > 0 { pipe_ro.scratch = sh.budget_alloc }
 				pctx := Sample_Pipe_Ctx{
 					r           = &resv,
 					o           = &file_o,
-					sp          = engine.spec_of_id(.Json) if mode == .Json_Values else sp,
-					ro          = read_opts_of(&file_o, sp, nil),
+					sp          = sp,
+					ro          = pipe_ro,
 					fidx        = fidx,
 					seq_out     = cfg.seq,
 					qw          = qw,
@@ -1157,16 +1090,13 @@ run_sampled_query :: proc(
 			fe, _ = engine.entry_of_spec(sp)
 		}
 		if want_csv_hint && !csv_hint_emitted^ {
-			maybe_emit_csv_infer_hint(&file_o, sp, true, csv_hint_emitted, stderr_w)
+			maybe_emit_csv_infer_hint(&file_o, sp, csv_hint_emitted, stderr_w)
 		}
 
 		if o.raw_input {
 			ok := sample_scan_lines(&resv, v.data, fidx, disp, sp)
 			input_view_release(&v)
-			if !ok {
-				fmt.wprintln(stderr_w, "stury: error: out of memory")
-				return EXIT_RUNTIME
-			}
+			if !ok { return report_sample_oom(sh, stderr_w) }
 			continue
 		}
 
@@ -1174,12 +1104,13 @@ run_sampled_query :: proc(
 			input_view_release(&v)
 			return EXIT_USAGE
 		}
-		file_xml_desc, xml_ok := resolve_file_xml_schema_desc(&file_o, o, fe.caps, nil, xml_sc_cache, stdin_override, stderr_w)
+		file_xml_desc, xml_ok := resolve_file_xml_schema_desc(&file_o, o, fe.caps, sh.xml_schema_desc, xml_sc_cache, stdin_override, stderr_w)
 		if !xml_ok {
 			input_view_release(&v)
 			return EXIT_USAGE
 		}
 		ro := read_opts_of(&file_o, sp, nil, xml_transcoded = v.transcoded)
+		if file_o.budget.memory > 0 { ro.scratch = sh.budget_alloc }
 
 		is_framed := fr == .Lines || fr == .Seq || fr == .Concatenated || fe.tabular
 		if is_framed {
@@ -1208,21 +1139,9 @@ run_sampled_query :: proc(
 			input_view_release(&v)
 			return EXIT_RUNTIME
 		}
-		if file_o.xml_arrays == .Schema && file_xml_desc != nil {
-			if aerr := engine.apply_xml_arrays(&doc, .Schema, file_xml_desc, alloc); aerr != nil {
-				tape.destroy_document(&doc)
-				_ = print_tape_error(stderr_w, disp, aerr, v.data, sp)
-				input_view_release(&v)
-				return EXIT_RUNTIME
-			}
-		}
-		if file_o.with_attrs && doc.format != nil && .Attribute in doc.format.facts {
-			if aerr := engine.materialize_attrs(&doc, alloc); aerr != nil {
-				tape.destroy_document(&doc)
-				_ = print_tape_error(stderr_w, disp, aerr, v.data, sp)
-				input_view_release(&v)
-				return EXIT_RUNTIME
-			}
+		if !sample_postprocess_doc(&doc, file_o.xml_arrays, file_xml_desc, file_o.with_attrs, disp, v.data, sp, stderr_w, alloc) {
+			input_view_release(&v)
+			return EXIT_RUNTIME
 		}
 		if wdf := watch_facts_for(&file_o, cfg, sp, aux_set_source_facts(sh)); wdf != {} {
 			if doc_dr := doc_subtree_dropped_facts(&doc, tape.ROOT, cfg.target_facts); (doc_dr & wdf) != {} {
@@ -1235,10 +1154,7 @@ run_sampled_query :: proc(
 			tape.destroy_document(&doc)
 		}
 		input_view_release(&v)
-		if !sok {
-			fmt.wprintln(stderr_w, "stury: error: out of memory")
-			return EXIT_RUNTIME
-		}
+		if !sok { return report_sample_oom(sh, stderr_w) }
 	}
 
 	filled := len(resv.slots)
@@ -1248,12 +1164,9 @@ run_sampled_query :: proc(
 	has_exec_err := false
 	if o.slurp {
 		arr, ast := query.make_array(&worker.h, filled)
-		if ast != .Ok {
-			fmt.wprintln(stderr_w, "stury: error: out of memory")
-			return EXIT_RUNTIME
-		}
+		if ast != .Ok { return report_sample_oom(sh, stderr_w) }
 		for i in 0 ..< filled {
-			v, vok := build_slot_value(&resv.slots[i], &worker.h, stderr_w, alloc, o.with_attrs)
+			v, vok := build_slot_value(&resv.slots[i], &worker.h, sh, stderr_w, resv.alloc, o.with_attrs)
 			if !vok {
 				if o.skip_bad {
 					skipped_bad += 1
@@ -1264,8 +1177,7 @@ run_sampled_query :: proc(
 			}
 			if pst := query.append_owned(&worker.h, &arr, v); pst != .Ok {
 				query.release(&worker.h, arr)
-				fmt.wprintln(stderr_w, "stury: error: out of memory")
-				return EXIT_RUNTIME
+				return report_sample_oom(sh, stderr_w)
 			}
 		}
 		disp := resv.slots[0].disp if filled > 0 else "<stdin>"
@@ -1277,7 +1189,7 @@ run_sampled_query :: proc(
 	} else {
 		for i in 0 ..< filled {
 			slot := &resv.slots[i]
-			v, vok := build_slot_value(slot, &worker.h, stderr_w, alloc, o.with_attrs)
+			v, vok := build_slot_value(slot, &worker.h, sh, stderr_w, resv.alloc, o.with_attrs)
 			if !vok {
 				if o.skip_bad {
 					skipped_bad += 1
@@ -1294,40 +1206,13 @@ run_sampled_query :: proc(
 	}
 
 	if sh.lang == .Sql && sh.sql_prog != nil && sh.sql_prog.exec_mode == .Pipeline && (o.slurp || (!has_open_err && !has_exec_err)) && !osink.failed {
-		if cfg.to_tabular && !ensure_tab_writer(o, cfg, worker, osink, alloc) {
+		pcode, pstop, tab_err := finish_sql_pipeline_cli(o, cfg, sh, worker, osink, emit, stderr_w, alloc, has_open_err = has_open_err)
+		if pstop { return pcode }
+		if tab_err {
 			if o.slurp { return flush_and_teardown(worker, osink, stderr_w, alloc, EXIT_RUNTIME, false) }
 			has_exec_err = true
-		} else {
-			wfn := ex.file_name if ex != nil else ""
-			_, fee := stury.session_finish_sql_pipeline(worker, emit, wfn)
-			if fee == .Halted {
-				code := emit_halt_outcome(sh, worker, osink, stderr_w)
-				return flush_and_teardown(worker, osink, stderr_w, alloc, code, code == EXIT_OK && !has_open_err)
-			}
-			if osink.failed { return report_out_stream_error(osink, stderr_w) }
-			if fee != .None && fee != .Stopped {
-				_ = out_stream_flush(osink)
-				fcode := handle_shared_result(o, sh, {err = fee}, wfn if wfn != "" else "<sql>", nil, engine.spec_of_id(.Json), stderr_w, alloc)
-				return flush_and_teardown(worker, osink, stderr_w, alloc, fcode, false)
-			}
 		}
 	}
 
-	had_bad := skipped_bad > 0
-	if had_bad && stderr_w.procedure != nil {
-		fmt.wprintf(stderr_w, "stury: %d bad record%s skipped\n", skipped_bad, "" if skipped_bad == 1 else "s")
-	}
-	flush_end := !has_open_err && !has_exec_err && !(qw != nil && qw.write_failed)
-	if tcode := finish_query_writers(worker, osink, stderr_w, alloc, flush_render = flush_end); tcode != EXIT_OK {
-		if osink.failed || !out_stream_flush(osink) { return report_out_stream_error(osink, stderr_w) }
-		return tcode
-	}
-	if !out_stream_flush(osink) { return report_out_stream_error(osink, stderr_w) }
-	if has_open_err || (qw != nil && qw.write_failed) { return EXIT_USAGE }
-	if has_exec_err { return EXIT_RUNTIME }
-	if had_bad {
-		rctx_set_commit_on_skip_bad(rctx)
-		return EXIT_RUNTIME
-	}
-	return finalize_shared_status(o, sh, osink, stderr_w)
+	return finish_query_loop(o, sh, worker, osink, qw, u64(skipped_bad), has_open_err, has_exec_err, stderr_w, alloc, rctx)
 }

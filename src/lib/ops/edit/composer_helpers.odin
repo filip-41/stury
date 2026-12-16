@@ -483,13 +483,15 @@ HEX_DIGITS := "0123456789abcdef"
 @(private, rodata)
 HEX_DIGITS_UPPER := "0123456789ABCDEF"
 
-// Appends a quoted escaped string (JSON or TOML basic string) to `out`.
-append_quoted_escaped :: proc(out: ^[dynamic]u8, s: string, quote: u8, escape_del := true) -> runtime.Allocator_Error {
-	if len(s) > max(int) - len(out) - 2 {
+// Appends an escaped string (JSON/TOML basic string or query path literal) to `out`,
+// wrapped in `quote` when `emit_quotes` is true.
+append_quoted_escaped :: proc(out: ^[dynamic]u8, s: string, quote: u8, escape_del := true, emit_quotes := true) -> runtime.Allocator_Error {
+	extra := 2 if emit_quotes else 0
+	if len(s) > max(int) - len(out) - extra {
 		return .Out_Of_Memory
 	}
-	non_zero_reserve(out, len(out) + len(s) + 2) or_return
-	append(out, quote) or_return
+	non_zero_reserve(out, len(out) + len(s) + extra) or_return
+	if emit_quotes { append(out, quote) or_return }
 	bytes := transmute([]u8)s
 	run := 0
 	for c, i in bytes {
@@ -522,7 +524,7 @@ append_quoted_escaped :: proc(out: ^[dynamic]u8, s: string, quote: u8, escape_de
 	if run < len(bytes) {
 		append(out, ..bytes[run:]) or_return
 	}
-	append(out, quote) or_return
+	if emit_quotes { append(out, quote) or_return }
 	return nil
 }
 

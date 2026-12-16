@@ -160,13 +160,7 @@ sheet_options_from_map :: proc "contextless" (sm: ^tape.Sheet_Map_View) -> Sheet
 	}
 }
 
-@(private = "file")
-entry_phys_col :: #force_inline proc "contextless" (sm: ^tape.Sheet_Map_View, entry: ^tape.Sheet_Map_Entry, ci: int) -> u32 #no_bounds_check {
-	if ci >= 0 && u32(ci) < entry.col_n {
-		return sm.col_map[entry.col_lo + u32(ci)]
-	}
-	return entry.col_offset + u32(ci)
-}
+entry_phys_col :: tape.sheet_entry_phys_col
 
 @(private = "file", optimization_mode = "favor_size")
 find_sheet_formula :: proc "contextless" (formulas: []tape.Sheet_Formula, row_num, col: u32) -> (tape.Sheet_Formula, bool) {
@@ -214,16 +208,6 @@ sheet_row_overlaps_merge :: proc "contextless" (merges: []tape.Sheet_Merge, row_
 		}
 	}
 	return false
-}
-
-@(private = "file", optimization_mode = "favor_size")
-date_kind_from_tag_name :: proc "contextless" (tag: string) -> tape.Date_Kind {
-	for name, dk in tape.DATE_NAMES {
-		if dk != .None && name == tag {
-			return dk
-		}
-	}
-	return .None
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -327,7 +311,7 @@ extract_cell_patch :: proc(
 			if f.deleted || len(f.values) == 0 {
 				has_tag_override = true
 				tag_override = .None
-			} else if dk := date_kind_from_tag_name(f.values[0]); dk != .None {
+			} else if dk := tape.date_kind_from_tag(f.values[0]); dk != .None {
 				has_tag_override = true
 				tag_override = dk
 			} else {

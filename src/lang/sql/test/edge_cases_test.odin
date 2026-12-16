@@ -300,7 +300,7 @@ sql_nan_math_dates_groupby_and_detach :: proc(t: ^testing.T) {
 				return true
 			}
 			sres := stury.sql_eval(p, transmute([]u8)pc.src, json.Spec.Json, emit_json, &col, {framing = pc.framing})
-			defer stury.sql_eval_result_destroy(&sres)
+			defer stury.query_result_destroy(&sres)
 			testing.expect_value(t, sres.err, stury.Query_Error.None)
 			testing.expect_value(t, len(col), len(pc.want))
 			for i in 0 ..< min(len(col), len(pc.want)) { testing.expect_value(t, col[i], pc.want[i]) }
@@ -485,7 +485,7 @@ sql_spine_demand_atomic_taint_and_semantics :: proc(t: ^testing.T) {
 		}
 		nd := "{\"arr\":[10,20,30,40],\"meta\":{\"present\":1},\"drop\":99}\n{\"arr\":[5,15,25],\"meta\":{\"present\":2},\"drop\":88}\n"
 		sres := stury.sql_eval(p_neg, transmute([]u8)nd, json.Spec.Json, emit_s, &col, {framing = .Lines})
-		defer stury.sql_eval_result_destroy(&sres)
+		defer stury.query_result_destroy(&sres)
 		testing.expect_value(t, sres.err, stury.Query_Error.None)
 		testing.expect_value(t, len(col), 2)
 		if len(col) == 2 {

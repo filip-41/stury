@@ -229,7 +229,7 @@ out_stream_note_input :: proc(s: ^Out_Stream, n: u64) {
 	s.output_limit, s.output_from_mem = query_output_limit_for(s.output_mem_cap, max(s.input_bytes, s.input_preloaded))
 }
 
-@(private)
+@(private = "file")
 out_stream_write_raw :: proc(s: ^Out_Stream, p: []u8) -> bool {
 	if s.failed {
 		return false
@@ -242,13 +242,11 @@ out_stream_write_raw :: proc(s: ^Out_Stream, p: []u8) -> bool {
 			// the exceed before the partial emit so a failed flush (e.g. a buffered
 			// sink hitting its own budget) still reports the cap, not a write error.
 			s.output_exceeded = true
-			if room > 0 {
-				if !out_stream_write_raw_inner(s, p[:int(room)]) {
-					return false
-				}
-				if !out_stream_flush(s) {
-					return false
-				}
+			if room > 0 && !out_stream_write_raw_inner(s, p[:int(room)]) {
+				return false
+			}
+			if s.cursor > 0 && !out_stream_flush(s) {
+				return false
 			}
 			s.failed = true
 			if s.io_err == .None {
@@ -260,7 +258,7 @@ out_stream_write_raw :: proc(s: ^Out_Stream, p: []u8) -> bool {
 	return out_stream_write_raw_inner(s, p)
 }
 
-@(private)
+@(private = "file")
 out_stream_write_raw_inner :: proc(s: ^Out_Stream, p: []u8) -> bool {
 	if s.failed {
 		return false
@@ -284,10 +282,8 @@ out_stream_write_raw_inner :: proc(s: ^Out_Stream, p: []u8) -> bool {
 		take := min(space, len(rem))
 		copy(s.buf[s.cursor:], rem[:take])
 		s.cursor += take
-		if take > 0 {
-			s.total_written += u64(take)
-			s.last_byte = rem[take - 1]
-		}
+		s.total_written += u64(take)
+		s.last_byte = rem[take - 1]
 		rem = rem[take:]
 	}
 	return true
@@ -388,29 +384,21 @@ report_stdout_error :: proc(stderr_w: io.Writer, err: io.Error) -> int {
 
 @(private)
 report_out_stream_error :: proc(osink: ^Out_Stream, stderr_w: io.Writer) -> int {
-	if osink != nil && osink.output_exceeded {
+	if osink == nil { return EXIT_USAGE }
+	budget_hit := osink.budget_exceeded != nil && sync.atomic_load(osink.budget_exceeded) != 0
+	if osink.output_exceeded || budget_hit {
 		if !osink.reported {
 			osink.reported = true
 			if stderr_w.procedure != nil {
-				fmt.wprintf(stderr_w, "stury: budget exceeded: %s\n", query_output_cap_msg(osink.output_from_mem))
+				msg := query_output_cap_msg(osink.output_from_mem) if osink.output_exceeded else "Exceeds the memory limit (--max-memory)"
+				fmt.wprintf(stderr_w, "stury: budget exceeded: %s\n", msg)
 			}
 		}
 		return EXIT_RUNTIME
 	}
-	if osink != nil && osink.budget_exceeded != nil && sync.atomic_load(osink.budget_exceeded) != 0 {
-		if !osink.reported {
-			osink.reported = true
-			if stderr_w.procedure != nil {
-				fmt.wprintln(stderr_w, "stury: budget exceeded: Exceeds the memory limit (--max-memory)")
-			}
-		}
-		return EXIT_RUNTIME
-	}
-	if osink != nil && !osink.reported {
+	if !osink.reported {
 		osink.reported = true
-		if osink.os_err != nil {
-			return report_stdout_os_error(stderr_w, osink.os_err)
-		}
+		if osink.os_err != nil { return report_stdout_os_error(stderr_w, osink.os_err) }
 		return report_stdout_error(stderr_w, osink.io_err)
 	}
 	return EXIT_USAGE
@@ -468,36 +456,22 @@ split_sheet_fragment :: proc(raw: string, allow_any_ext := false) -> (file_path,
 // or bare sheet name/index (including sheet names like `Q1` or `FY2025`).
 @(private)
 sheet_opts_from_fragment :: proc(frag: string) -> tape.Sheet_Options {
-	if len(frag) > 6 && frag[:6] == "table:" {
-		return {sheet = frag[6:], selector = .Table}
-	}
-	if len(frag) > 5 && frag[:5] == "name:" {
-		return {sheet = frag[5:], selector = .Defined_Name}
-	}
-	if len(frag) > 13 && frag[:13] == "defined_name:" {
-		return {sheet = frag[13:], selector = .Defined_Name}
-	}
-	if len(frag) > 6 && frag[:6] == "range:" {
-		return {sheet = frag[6:], selector = .Range}
-	}
-	if len(frag) > 6 && frag[:6] == "sheet:" {
-		return {sheet = frag[6:], selector = .Sheet}
+	Prefix :: struct { tag: string, sel: tape.Sheet_Selector }
+	for p in ([?]Prefix{
+		{"table:",        .Table},
+		{"name:",         .Defined_Name},
+		{"defined_name:", .Defined_Name},
+		{"range:",        .Range},
+		{"sheet:",        .Sheet},
+	}) {
+		if len(frag) > len(p.tag) && strings.has_prefix(frag, p.tag) {
+			return {sheet = frag[len(p.tag):], selector = p.sel}
+		}
 	}
 	if (strings.index_byte(frag, ':') >= 0 || strings.index_byte(frag, '!') >= 0) && engine.is_valid_a1_range(frag) {
 		return {sheet = frag, selector = .Range}
 	}
 	return {sheet = frag, selector = .Sheet}
-}
-
-@(private)
-cli_flag_for_sheet_selector :: proc "contextless" (sel: tape.Sheet_Selector) -> Cli_Flag {
-	switch sel {
-	case .Table:        return .Table
-	case .Range:        return .Sheet_Range
-	case .Defined_Name: return .Defined_Name
-	case .Sheet:        return .Sheet
-	}
-	return .Sheet
 }
 
 // Resolves an optional per-file `path#fragment` spreadsheet address into `(open_path, eff_o, has_frag)`.
@@ -514,6 +488,14 @@ split_sheet_fragment_for_spec :: proc(raw: string, has_spec: bool, spec: engine.
 	return split_sheet_fragment(raw, allow_any)
 }
 
+@(private, rodata)
+SHEET_SEL_FLAGS := [tape.Sheet_Selector]Cli_Flag{
+	.Sheet        = .Sheet,
+	.Table        = .Table,
+	.Range        = .Sheet_Range,
+	.Defined_Name = .Defined_Name,
+}
+
 @(private)
 resolve_file_sheet_fragment :: proc(o: ^Options, raw_path: string) -> (open_path: string, eff_o: Options, has_frag: bool) {
 	eff_o = o^
@@ -525,7 +507,7 @@ resolve_file_sheet_fragment :: proc(o: ^Options, raw_path: string) -> (open_path
 	eff_o.sheet_in.sheet = fso.sheet
 	eff_o.sheet_in.selector = fso.selector
 	eff_o.sheet_in.all_sheets = false
-	eff_o.cli_set += {cli_flag_for_sheet_selector(fso.selector)}
+	eff_o.cli_set += {SHEET_SEL_FLAGS[fso.selector]}
 	return fp, eff_o, true
 }
 
@@ -560,25 +542,26 @@ promote_yaml_spec :: #force_inline proc "contextless" (o: ^Options, sp: engine.S
 }
 
 // Resolves input `(spec, framing)` without sniffing invalid JSON as CSV/JSON5.
+// `explicit` is true when `--from`, `--seq`, a project-config rule, or a recognized file extension determined the format.
 @(private)
-detect_file_spec :: proc(o: ^Options, path: string, alloc := context.allocator) -> (engine.Spec, engine.Framing) {
-	sp, fr := engine.spec_of_id(.Json), engine.Framing.Single
+detect_file_spec_info :: proc(o: ^Options, path: string, alloc := context.allocator) -> (sp: engine.Spec, fr: engine.Framing, explicit: bool) {
+	sp, fr = engine.spec_of_id(.Json), engine.Framing.Single
 	if o.has_from {
 		sp = o.from_spec
 		fr = .Seq if (o.seq && o.from_framing == .Single) else o.from_framing
+		explicit = true
 	} else if o.seq {
 		fr = .Seq
+		explicit = true
 	} else if path != "-" && path != "" {
-		matched_rule := false
 		if o.project_config != nil && o.project_config.loaded {
 			if rsp, rfr, rok := config_rule_format_for_path(o.project_config, path, alloc); rok {
-				sp, fr = rsp, rfr
-				matched_rule = true
+				sp, fr, explicit = rsp, rfr, true
 			}
 		}
-		if !matched_rule {
+		if !explicit {
 			if dsp, ffr, ok := detect_path_format(path); ok {
-				sp, fr = dsp, ffr
+				sp, fr, explicit = dsp, ffr, true
 			}
 		}
 	}
@@ -588,35 +571,28 @@ detect_file_spec :: proc(o: ^Options, path: string, alloc := context.allocator) 
 			fr = .Single
 		}
 	}
+	return sp, fr, explicit
+}
+
+@(private)
+detect_file_spec :: proc(o: ^Options, path: string, alloc := context.allocator) -> (engine.Spec, engine.Framing) {
+	sp, fr, _ := detect_file_spec_info(o, path, alloc)
 	return sp, fr
 }
 
-// Reports whether `path` has an explicit format via `--from`, `--seq`, a project-config rule,
-// or a recognized file extension.
 @(private)
 file_spec_is_explicit :: proc(o: ^Options, path: string, alloc := context.allocator) -> bool {
-	if o.has_from || o.seq {
-		return true
-	}
-	if path != "-" && path != "" {
-		if o.project_config != nil && o.project_config.loaded {
-			if _, _, rok := config_rule_format_for_path(o.project_config, path, alloc); rok {
-				return true
-			}
-		}
-		if _, _, ok := detect_path_format(path); ok {
-			return true
-		}
-	}
-	return false
+	_, _, explicit := detect_file_spec_info(o, path, alloc)
+	return explicit
 }
 
 // Resolves input `(spec, framing)` with bounded content probing (first `<= 8 KiB` after BOM)
 // when no explicit `--from`, `--seq`, project-config rule, or recognized extension applies.
 @(private)
 resolve_input_spec :: proc(o: ^Options, path: string, data: []u8, alloc := context.allocator) -> (sp: engine.Spec, fr: engine.Framing, probed: bool) {
-	sp, fr = detect_file_spec(o, path, alloc)
-	if !file_spec_is_explicit(o, path, alloc) && len(data) > 0 {
+	explicit: bool
+	sp, fr, explicit = detect_file_spec_info(o, path, alloc)
+	if !explicit && len(data) > 0 {
 		if pe, pfr, ok := engine.probe_content_format(data, alloc); ok {
 			sp = promote_yaml_spec(o, pe.spec)
 			fr = pfr
@@ -699,34 +675,55 @@ budget_flag_hint :: proc(b: tape.Budget, msg: string) -> string {
 	if strings.contains(msg, "--max-") || strings.contains(msg, "--expansion-limit") {
 		return ""
 	}
-	if strings.contains(msg, "memory") || strings.contains(msg, "Memory") {
-		return " (--max-memory)"
+	Msg_Hint :: struct { needle, alt, flag: string }
+	for h in ([?]Msg_Hint{
+		{"memory", "Memory", " (--max-memory)"},
+		{"depth", "deep", " (--max-depth)"},
+		{"node", "", " (--max-nodes)"},
+		{"expansion", "", " (--expansion-limit)"},
+		{"step", "", " (--max-steps)"},
+	}) {
+		if strings.contains(msg, h.needle) || (h.alt != "" && strings.contains(msg, h.alt)) {
+			return h.flag
+		}
 	}
-	if strings.contains(msg, "depth") || strings.contains(msg, "deep") {
-		return " (--max-depth)"
-	}
-	if strings.contains(msg, "node") {
-		return " (--max-nodes)"
-	}
-	if strings.contains(msg, "expansion") {
-		return " (--expansion-limit)"
-	}
-	if strings.contains(msg, "step") || b.steps > 0 {
-		return " (--max-steps)"
-	}
-	if b.memory > 0 {
-		return " (--max-memory)"
-	}
-	if b.depth > 0 {
-		return " (--max-depth)"
-	}
-	if b.nodes > 0 {
-		return " (--max-nodes)"
-	}
-	if b.expansion > 0 {
-		return " (--expansion-limit)"
-	}
+	if b.steps > 0 { return " (--max-steps)" }
+	if b.memory > 0 { return " (--max-memory)" }
+	if b.depth > 0 { return " (--max-depth)" }
+	if b.nodes > 0 { return " (--max-nodes)" }
+	if b.expansion > 0 { return " (--expansion-limit)" }
 	return ""
+}
+
+@(private, optimization_mode = "favor_size")
+locate_error_snippet :: proc(
+	psrc: []u8,
+	lidx: ^tape.Line_Index,
+	off: u64,
+	line_offset, col_offset: i64,
+	want_snip: bool,
+	snip_buf: []u8,
+	alloc := runtime.Allocator{},
+) -> (line, col: int, snippet: string) {
+	clamped := min(off, u64(len(psrc)))
+	lalloc := alloc if alloc.procedure != nil else (lidx.allocator if lidx != nil else runtime.Allocator{})
+	pl := tape.offset_place(psrc, lidx, clamped, 0, 1, lalloc) if lidx != nil else tape.offset_place(psrc, nil, clamped)
+	line = int(pl.line) + int(line_offset)
+	col = int(pl.col) + (int(col_offset) if pl.line == 1 else 0)
+	if want_snip && len(psrc) > 0 {
+		if s, ok := tape.error_snippet(snip_buf, psrc, clamped); ok {
+			snippet = s
+		}
+	}
+	return
+}
+
+@(private, optimization_mode = "favor_size")
+report_stdin_read_error :: proc(osink: ^Out_Stream, stderr_w: io.Writer, err: os.Error) {
+	if osink != nil { _ = out_stream_flush(osink) }
+	if stderr_w.procedure != nil {
+		fmt.wprintf(stderr_w, "stury: error: reading stdin: %s\n", format_os_error(err))
+	}
 }
 
 @(private)
@@ -734,16 +731,11 @@ print_located_error :: proc(stderr_w: io.Writer, prefix, file: string, src: []u8
 	if stderr_w.procedure == nil {
 		return
 	}
-	clamped := min(off, u64(len(src)))
-	pl := tape.offset_place(src, lidx, clamped, 0, 1, lidx.allocator) if lidx != nil else tape.offset_place(src, nil, clamped)
-	line := i64(pl.line) + line_offset
-	col := i64(pl.col) + (col_offset if pl.line == 1 else 0)
-	if !binary && !no_snippet && len(src) > 0 {
-		snip_buf: [1024]u8
-		if snip, has_snip := tape.error_snippet(snip_buf[:], src, min(off, u64(len(src)))); has_snip {
-			fmt.wprintf(stderr_w, "%s: %s:%d:%d: %s\n%s", prefix, file, line, col, msg, snip)
-			return
-		}
+	snip_buf: [1024]u8
+	line, col, snip := locate_error_snippet(src, lidx, off, line_offset, col_offset, !binary && !no_snippet, snip_buf[:])
+	if snip != "" {
+		fmt.wprintf(stderr_w, "%s: %s:%d:%d: %s\n%s", prefix, file, line, col, msg, snip)
+		return
 	}
 	fmt.wprintf(stderr_w, "%s: %s:%d:%d: %s\n", prefix, file, line, col, msg)
 }
@@ -776,7 +768,7 @@ tape_error_parts :: proc(src: []u8, err: tape.Error, sp: engine.Spec, err_buf: ^
 	return
 }
 
-@(private = "file")
+@(private)
 fault_sentence :: proc(buf: []u8, f: tape.Fault, src: []u8, fmt_ptr: ^tape.Format) -> string {
 	full := tape.error_message(buf, f, src, fmt_ptr)
 	if f.at == tape.NO_BYTE || full == "" {
@@ -870,13 +862,10 @@ print_tape_error :: proc(
 	}
 	if at != tape.NO_BYTE && !e.binary && len(psrc) > 0 {
 		print_located_error(stderr_w, prefix, file, psrc, place_off + at, sent, line_offset = line_offset, col_offset = col_offset, no_snippet = no_snippet, lidx = lidx)
-		if hint != "" {
-			fmt.wprintf(stderr_w, "stury: %s\n", hint)
-		}
-		return EXIT_RUNTIME
+	} else {
+		msg := sent if is_ex else tape.error_message(err_buf[:], err, msg_src, e.format)
+		fmt.wprintf(stderr_w, "%s (%s): %s\n", prefix, file, msg if msg != "" else "parse error")
 	}
-	msg := sent if is_ex else tape.error_message(err_buf[:], err, msg_src, e.format)
-	fmt.wprintf(stderr_w, "%s (%s): %s\n", prefix, file, msg if msg != "" else "parse error")
 	if hint != "" {
 		fmt.wprintf(stderr_w, "stury: %s\n", hint)
 	}
@@ -893,4 +882,30 @@ count_newlines :: proc "contextless" (b: []u8) -> i64 {
 		rem = rem[rel + 1:]
 	}
 	return n
+}
+
+@(private)
+format_os_error_common :: proc(err: os.Error) -> string {
+	if ge, is_ge := err.(os.General_Error); is_ge {
+		#partial switch ge {
+		case .Broken_Pipe:  return "Broken pipe"
+		case .Invalid_File: return "Bad file descriptor"
+		}
+	}
+	return os.error_string(err)
+}
+
+when ODIN_OS != .Windows {
+	@(private)
+	canonical_path_of :: proc(path: string, alloc: runtime.Allocator) -> (real: string, ok: bool) {
+		if path == "" || strings.index_byte(path, 0) >= 0 {
+			return "", false
+		}
+		// Resolve symlinks before opening the target (`os.get_absolute_path` uses `realpath` / `O_PATH`,
+		// never `open(O_RDONLY)` on untrusted targets).
+		if ap, aerr := os.get_absolute_path(path, alloc); aerr == nil && ap != "" {
+			return ap, true
+		}
+		return "", false
+	}
 }

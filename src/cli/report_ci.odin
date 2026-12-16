@@ -75,21 +75,13 @@ ci_report_init :: proc(r: ^CI_Report, alloc: runtime.Allocator, suite_name := "s
 	r.findings.allocator = alloc
 	if base_dir != "" {
 		norm_bd, berr := ci_clean_slashes(base_dir, alloc)
+		defer delete(norm_bd, alloc)
 		if berr != nil {
 			r.oom = true
+		} else if cloned, cerr := strings.clone(ci_trim_trailing_slash(norm_bd), alloc); cerr != nil {
+			r.oom = true
 		} else {
-			trimmed := ci_trim_trailing_slash(norm_bd)
-			if len(trimmed) == len(norm_bd) {
-				r.base_dir = norm_bd
-			} else {
-				cloned, cerr := strings.clone(trimmed, alloc)
-				delete(norm_bd, alloc)
-				if cerr != nil {
-					r.oom = true
-				} else {
-					r.base_dir = cloned
-				}
-			}
+			r.base_dir = cloned
 		}
 	}
 }
@@ -190,18 +182,13 @@ ci_clean_slashes :: proc(raw: string, dst_alloc: runtime.Allocator, scratch_allo
 }
 
 @(private = "file", optimization_mode = "favor_size")
-ci_ascii_lower :: proc "contextless" (c: u8) -> u8 {
-	return c + ('a' - 'A') if (c >= 'A' && c <= 'Z') else c
-}
-
-@(private = "file", optimization_mode = "favor_size")
 ci_split_abs_root :: proc "contextless" (p: string) -> (drive: u8, rest: string, is_abs: bool) {
 	if len(p) >= 1 && p[0] == '/' {
 		return 0, p[1:], true
 	}
 	if len(p) >= 2 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' {
-		if len(p) == 2 { return ci_ascii_lower(p[0]), "", true }
-		if p[2] == '/' { return ci_ascii_lower(p[0]), p[3:], true }
+		if len(p) == 2 { return p[0] | 0x20, "", true }
+		if p[2] == '/' { return p[0] | 0x20, p[3:], true }
 	}
 	return 0, p, false
 }
@@ -283,28 +270,30 @@ ci_rel_path :: proc(abs_base, abs_target: string, dst_alloc: runtime.Allocator) 
 }
 
 @(private, optimization_mode = "favor_size")
+ci_clean_path :: proc(raw: string, alloc: runtime.Allocator) -> (string, runtime.Allocator_Error) {
+	cleaned, cerr := filepath.clean(raw, alloc)
+	if cerr != nil { return ci_clean_slashes(raw, alloc) }
+	defer delete(cleaned, alloc)
+	return ci_clean_slashes(cleaned, alloc)
+}
+
+@(private, optimization_mode = "favor_size")
 ci_resolve_abs_clean :: proc(raw: string, alloc: runtime.Allocator) -> (string, runtime.Allocator_Error) {
 	if abs, aerr := os.get_absolute_path(raw, alloc); aerr == nil && abs != "" {
 		defer delete(abs, alloc)
 		return ci_clean_slashes(abs, alloc)
 	}
 	if filepath.is_abs(raw) {
-		cleaned, cerr := filepath.clean(raw, alloc)
-		if cerr != nil { return ci_clean_slashes(raw, alloc) }
-		defer delete(cleaned, alloc)
-		return ci_clean_slashes(cleaned, alloc)
+		return ci_clean_path(raw, alloc)
 	}
 	cwd, cwerr := os.get_working_directory(alloc)
 	if cwerr != nil { return ci_clean_slashes(raw, alloc) }
-	defer delete(cwd, alloc)
-	cwd_real := cwd
-	cwd_real_owned := false
 	if rabs, rerr := os.get_absolute_path(cwd, alloc); rerr == nil && rabs != "" {
-		cwd_real = rabs
-		cwd_real_owned = true
+		delete(cwd, alloc)
+		cwd = rabs
 	}
-	defer if cwd_real_owned { delete(cwd_real, alloc) }
-	joined, jerr := filepath.join({cwd_real, raw}, alloc)
+	defer delete(cwd, alloc)
+	joined, jerr := filepath.join({cwd, raw}, alloc)
 	if jerr != nil { return "", jerr }
 	defer delete(joined, alloc)
 	cleaned, cerr := filepath.clean(joined, alloc)
@@ -337,61 +326,35 @@ ci_normalize_path :: proc(
 }
 
 @(private = "file", optimization_mode = "favor_size")
-ci_path_needs_norm :: proc "contextless" (s: string, base_dir: string) -> bool {
-	if base_dir != "" { return true }
-	for i := 0; i < len(s); i += 1 {
-		c := s[i]
-		if c == '\\' { return true }
-		if c == '/' && i + 1 < len(s) && s[i + 1] == '/' { return true }
-		if c == '.' && (i == 0 || s[i - 1] == '/') && (i + 1 == len(s) || s[i + 1] == '/') { return true }
-	}
-	return false
+ci_add_target_label :: proc(r: ^CI_Report, lbl_src: string) -> bool {
+	if lbl_src in r.target_idx { return true }
+	if rerr := reserve(&r.target_idx, len(r.target_idx) + 1); rerr != nil { r.oom = true; return false }
+	lbl, cerr := ci_clone_opt(lbl_src, ci_report_arena(r))
+	if cerr != nil { r.oom = true; return false }
+	idx := len(r.targets)
+	if _, aerr := append(&r.targets, lbl); aerr != nil { r.oom = true; return false }
+	r.target_idx[lbl] = idx
+	return true
 }
 
 // Records a checked target (file, `<stdin>`, `<filter>`, etc.) in O(1) so JUnit XML emits passing `<testcase>` entries.
 @(optimization_mode = "favor_size")
 ci_report_add_target :: proc(r: ^CI_Report, raw: string, fallback := "<stdin>", pre_normalized := false) -> bool {
 	if r == nil || r.oom { return false }
-	if !pre_normalized && (raw == "" || raw == "-" || raw == "<stdin>") {
-		if fallback in r.target_idx { return true }
-		if rerr := reserve(&r.target_idx, len(r.target_idx) + 1); rerr != nil { r.oom = true; return false }
-		aa := ci_report_arena(r)
-		lbl, err := ci_clone_opt(fallback, aa)
-		if err != nil { r.oom = true; return false }
-		idx := len(r.targets)
-		if _, aerr := append(&r.targets, lbl); aerr != nil { r.oom = true; return false }
-		r.target_idx[lbl] = idx
-		return true
-	}
 	if pre_normalized {
-		lbl_src := raw if raw != "" else fallback
-		if lbl_src in r.target_idx { return true }
-		if rerr := reserve(&r.target_idx, len(r.target_idx) + 1); rerr != nil { r.oom = true; return false }
-		aa := ci_report_arena(r)
-		lbl, cerr := ci_clone_opt(lbl_src, aa)
-		if cerr != nil { r.oom = true; return false }
-		idx := len(r.targets)
-		if _, aerr := append(&r.targets, lbl); aerr != nil { r.oom = true; return false }
-		r.target_idx[lbl] = idx
-		return true
+		return ci_add_target_label(r, raw if raw != "" else fallback)
 	}
-	// Fast O(1) hit without arena allocation when path is already clean.
-	if !ci_path_needs_norm(raw, r.base_dir) && raw in r.target_idx {
+	if raw == "" || raw == "-" || raw == "<stdin>" {
+		return ci_add_target_label(r, fallback)
+	}
+	// Fast O(1) hit without allocation when `base_dir` is unset (stored keys are already slash-cleaned).
+	if r.base_dir == "" && raw in r.target_idx {
 		return true
 	}
 	norm, nerr := ci_normalize_path(raw, r.alloc, r.base_dir, r.alloc)
 	if nerr != nil { r.oom = true; return false }
 	defer delete(norm, r.alloc)
-	lbl_src := norm if norm != "" else fallback
-	if lbl_src in r.target_idx { return true }
-	if rerr := reserve(&r.target_idx, len(r.target_idx) + 1); rerr != nil { r.oom = true; return false }
-	aa := ci_report_arena(r)
-	lbl, cerr := ci_clone_opt(lbl_src, aa)
-	if cerr != nil { r.oom = true; return false }
-	idx := len(r.targets)
-	if _, aerr := append(&r.targets, lbl); aerr != nil { r.oom = true; return false }
-	r.target_idx[lbl] = idx
-	return true
+	return ci_add_target_label(r, norm if norm != "" else fallback)
 }
 
 // Computes a deterministic, line-, column-, and redaction-independent 64-hex SHA-256 fingerprint over
@@ -425,58 +388,50 @@ ci_compute_fingerprint :: proc(f: CI_Finding, buf: ^[64]u8) -> string {
 ci_report_push :: proc(r: ^CI_Report, f: CI_Finding, pre_normalized := false) -> bool {
 	if r == nil || r.oom { return false }
 	aa := ci_report_arena(r)
-	code, e1 := ci_clone_opt(f.code, aa)
-	pcode, e1b := ci_clone_opt(f.problem_code, aa)
-	rule_name, e2 := ci_clone_opt(f.rule_name, aa)
+	clone_field :: proc(r: ^CI_Report, s: string, aa: runtime.Allocator) -> string {
+		if r.oom { return "" }
+		out, err := ci_clone_opt(s, aa)
+		if err != nil { r.oom = true; return "" }
+		return out
+	}
 	file: string
-	e3: runtime.Allocator_Error
 	if pre_normalized {
-		file, e3 = ci_clone_opt(f.file, aa)
+		file = clone_field(r, f.file, aa)
 	} else {
-		file, e3 = ci_normalize_path(f.file, aa, r.base_dir, r.alloc)
+		f_norm, ferr := ci_normalize_path(f.file, aa, r.base_dir, r.alloc)
+		if ferr != nil { r.oom = true; return false }
+		file = f_norm
 	}
-	pointer, e4 := ci_clone_opt(f.pointer, aa)
-	pptr, e4b := ci_clone_opt(f.problem_pointer, aa)
-	schema_path, e5 := ci_clone_opt(f.schema_path, aa)
-	detail_key, e6 := ci_clone_opt(f.detail_key, aa)
-	message, e7 := ci_clone_opt(f.message, aa)
-	raw_msg, e7b := ci_clone_opt(f.raw_message, aa)
-	suggestion, e8 := ci_clone_opt(f.suggestion, aa)
-	snippet, e8b := ci_clone_opt(f.snippet, aa)
-	if e1 != nil || e1b != nil || e2 != nil || e3 != nil || e4 != nil || e4b != nil || e5 != nil || e6 != nil || e7 != nil || e7b != nil || e8 != nil || e8b != nil {
-		r.oom = true
-		return false
-	}
+	code := clone_field(r, f.code, aa)
+	pcode := clone_field(r, f.problem_code, aa)
+	message := clone_field(r, f.message, aa)
+	raw_msg := clone_field(r, f.raw_message, aa)
 	stored := CI_Finding{
 		code                = code,
 		problem_code        = pcode if pcode != "" else code,
-		rule_name           = rule_name,
+		rule_name           = clone_field(r, f.rule_name, aa),
 		level               = f.level,
 		file                = file,
-		line                = f.line if f.line > 0 else 0,
+		line                = max(f.line, 0),
 		col                 = f.col if (f.line > 0 && f.col > 0) else 0,
-		pointer             = pointer,
-		problem_pointer     = pptr,
+		pointer             = clone_field(r, f.pointer, aa),
+		problem_pointer     = clone_field(r, f.problem_pointer, aa),
 		has_problem_pointer = f.has_problem_pointer,
-		schema_path         = schema_path,
-		detail_key    = detail_key,
-		message       = message,
-		raw_message   = raw_msg if raw_msg != "" else message,
-		suggestion    = suggestion,
-		snippet       = snippet,
-		record_id     = f.record_id,
-		exit_code     = f.exit_code if f.exit_code != 0 else EXIT_FALSY,
-		baselined     = f.baselined,
-		truncated_out = f.truncated_out,
+		schema_path         = clone_field(r, f.schema_path, aa),
+		detail_key          = clone_field(r, f.detail_key, aa),
+		message             = message,
+		raw_message         = raw_msg if raw_msg != "" else message,
+		suggestion          = clone_field(r, f.suggestion, aa),
+		snippet             = clone_field(r, f.snippet, aa),
+		record_id           = f.record_id,
+		exit_code           = f.exit_code if f.exit_code != 0 else EXIT_FALSY,
+		baselined           = f.baselined,
+		truncated_out       = f.truncated_out,
 	}
+	if r.oom { return false }
 	fp_buf: [64]u8
-	fp_str := f.fingerprint if f.fingerprint != "" else ci_compute_fingerprint(stored, &fp_buf)
-	fp_cloned, e9 := strings.clone(fp_str, aa)
-	if e9 != nil {
-		r.oom = true
-		return false
-	}
-	stored.fingerprint = fp_cloned
+	stored.fingerprint = clone_field(r, f.fingerprint if f.fingerprint != "" else ci_compute_fingerprint(stored, &fp_buf), aa)
+	if r.oom { return false }
 	if _, aerr := append(&r.findings, stored); aerr != nil {
 		r.oom = true
 		return false

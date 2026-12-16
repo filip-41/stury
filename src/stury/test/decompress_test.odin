@@ -102,7 +102,7 @@ stury_transparent_gzip_and_zstd_decompression :: proc(t: ^testing.T) {
 		o3: Test_Collect; defer test_collect_destroy(&o3)
 		sqlres := stury.sql_eval(sqlp, p.data, json.Spec.Json, test_emit, &o3)
 		testing.expectf(t, sqlres.err == .None && len(o3.items) == 1 && strings.contains(o3.items[0], `"alice"`), "%s sql_eval: %v", p.label, sqlres.err)
-		stury.sql_eval_result_destroy(&sqlres)
+		stury.query_result_destroy(&sqlres)
 
 		big_verr := stury.validate(p.data, json.Spec.Json, {budget = {memory = 8}})
 		_, is_exc := big_verr.(tape.Exceeded)

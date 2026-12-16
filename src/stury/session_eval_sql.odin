@@ -39,14 +39,7 @@ finish_sql_run_end :: proc(cur_w: ^Query_Worker, end: sql.Run_End, bridge_err: e
 			prev_par_lim := cur_w.sql_run.parallel_limit_mode
 			prev_par_cap := cur_w.sql_run.parallel_limit_cap
 			sql.run_destroy(&cur_w.sql_run)
-			if iend := sql.run_init(&cur_w.sql_run, s.sql_prog, &cur_w.h, cur_w.sql_aux, {
-				budget       = s.budget,
-				params       = cur_w.sql_params,
-				shared_joins = s.sql_shared_joins,
-				cancel       = s.cancel,
-				embed_host   = &cur_w.embed_host,
-				keep_origins = s.want_paths,
-			}); iend != .Done {
+			if iend := session_sql_run_init(cur_w); iend != .Done {
 				if is_budget_exceeded(s) {
 					cur_w.err_query_kind = .Exceeded if s.budget.memory > 0 else .No_Memory
 					return .No_Memory
@@ -83,6 +76,7 @@ finish_sql_run_end :: proc(cur_w: ^Query_Worker, end: sql.Run_End, bridge_err: e
 }
 
 session_eval_sql_value :: proc(cur_w: ^Query_Worker, inp: query.Value, is_framed: bool, meta: engine.Record_Meta, emit: engine.Emitter, as_row := false) -> engine.Exec_Error {
+	session_reset_worker_errs(cur_w)
 	s := cur_w.session
 	was_unwritten := s.hooks.pre_eval_mark(s.hooks.ctx, cur_w) if s.hooks.pre_eval_mark != nil else false
 	cur_w.sql_bridge = {w = cur_w, meta = meta, emit = emit}
@@ -127,21 +121,18 @@ sql_doc_input :: proc(h: ^query.Heap, doc: ^tape.Document, prog: ^sql.Program) -
 eval_sql_with :: proc(w: ^Query_Worker, as_row: bool, doc: ^tape.Document, meta: engine.Record_Meta, emit: engine.Emitter) -> engine.Exec_Error {
 	if w == nil { return .No_Memory }
 	s := w.session
-	cur_w, acquired, perr := prepare_worker_doc(w, doc, meta)
-	if cur_w == nil { return perr }
-	defer if acquired { session_release_worker(s, cur_w) }
-	if perr != .None {
-		session_merge_outcome(s, cur_w, order_key_of(meta), perr, true)
+	if perr := prepare_worker_doc(w, doc, meta); perr != .None {
+		session_merge_outcome(s, w, order_key_of(meta), perr, true)
 		return perr
 	}
-	inp, ierr := sql_doc_input(&cur_w.h, doc, s.sql_prog)
+	inp, ierr := sql_doc_input(&w.h, doc, s.sql_prog)
 	if ierr != .None {
-		cur_w.err_query_kind = .Exceeded if (ierr == .No_Memory && s.budget.memory > 0) else .No_Memory if ierr == .No_Memory else .Failed
-		session_merge_outcome(s, cur_w, order_key_of(meta), ierr, true)
+		w.err_query_kind = .Exceeded if (ierr == .No_Memory && s.budget.memory > 0) else .No_Memory if ierr == .No_Memory else .Failed
+		session_merge_outcome(s, w, order_key_of(meta), ierr, true)
 		return ierr
 	}
-	defer query.release(&cur_w.h, inp)
-	return session_eval_sql_value(cur_w, inp, true if as_row else cur_w.sql_framed, meta, emit, as_row = as_row)
+	defer query.release(&w.h, inp)
+	return session_eval_sql_value(w, inp, true if as_row else w.sql_framed, meta, emit, as_row = as_row)
 }
 
 @(private)
@@ -178,27 +169,24 @@ eval_sql_pred_with :: proc(w: ^Query_Worker, doc: ^tape.Document, meta: engine.R
 	if w == nil { return false, .No_Memory }
 	s := w.session
 	if s == nil || s.sql_prog == nil { return false, .Unsupported }
-	cur_w, acquired, perr := prepare_worker_doc(w, doc, meta)
-	if cur_w == nil { return false, perr }
-	defer if acquired { session_release_worker(s, cur_w) }
-	if perr != .None {
-		session_merge_outcome(s, cur_w, order_key_of(meta), perr, false)
+	if perr := prepare_worker_doc(w, doc, meta); perr != .None {
+		session_merge_outcome(s, w, order_key_of(meta), perr, false)
 		return false, perr
 	}
 	inp := query.NULL
 	if doc != nil && len(doc.nodes) > 0 {
 		st: query.Status
-		inp, st = query.document_value(&cur_w.h, doc^, owned = false)
+		inp, st = query.document_value(&w.h, doc^, owned = false)
 		if st != .Ok {
-			return false, doc_value_fail(s, cur_w, order_key_of(meta), false)
+			return false, doc_value_fail(s, w, order_key_of(meta), false)
 		}
 	}
-	defer query.release(&cur_w.h, inp)
-	m, end := sql.eval_where(s.sql_prog, &cur_w.h, inp, {
+	defer query.release(&w.h, inp)
+	m, end := sql.eval_where(s.sql_prog, &w.h, inp, {
 		budget     = s.budget,
-		params     = cur_w.sql_params,
+		params     = w.sql_params,
 		cancel     = s.cancel,
-		embed_host = &cur_w.embed_host,
+		embed_host = &w.embed_host,
 	})
 	ee: engine.Exec_Error
 	switch end {
@@ -209,17 +197,17 @@ eval_sql_pred_with :: proc(w: ^Query_Worker, doc: ^tape.Document, meta: engine.R
 	case .Tainted:
 		return false, .Tainted
 	case .Exceeded:
-		cur_w.err_query_kind = .Exceeded
+		w.err_query_kind = .Exceeded
 		ee = .No_Memory if is_budget_exceeded(s) else .Failed
 		if ee == .Failed {
-			cur_w.err_msg = strings.clone("SQL budget exceeded", cur_w.alloc)
+			w.err_msg = strings.clone("SQL budget exceeded", w.alloc)
 		}
 	case .Failed:
-		cur_w.err_query_kind = .Failed
-		cur_w.err_msg = strings.clone("SQL runtime error", cur_w.alloc)
+		w.err_query_kind = .Failed
+		w.err_msg = strings.clone("SQL runtime error", w.alloc)
 		ee = .Failed
 	}
-	session_merge_outcome(s, cur_w, order_key_of(meta), ee, false)
+	session_merge_outcome(s, w, order_key_of(meta), ee, false)
 	return false, ee
 }
 
@@ -265,16 +253,8 @@ session_reset_sql_run :: proc(w: ^Query_Worker) -> bool {
 	if w == nil || w.session == nil || w.session.sql_prog == nil {
 		return true
 	}
-	s := w.session
 	sql.run_destroy(&w.sql_run)
-	iend := sql.run_init(&w.sql_run, s.sql_prog, &w.h, w.sql_aux, {
-		budget       = s.budget,
-		params       = w.sql_params,
-		shared_joins = s.sql_shared_joins,
-		cancel       = s.cancel,
-		embed_host   = &w.embed_host,
-		keep_origins = s.want_paths,
-	})
+	iend := session_sql_run_init(w)
 	if iend != .Done {
 		sql.run_destroy(&w.sql_run)
 		return false

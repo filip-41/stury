@@ -825,10 +825,7 @@ fmt_stream_stdin :: proc(
 	if is_json_pipe && !file_spec_is_explicit(o, "-", alloc) {
 		_, _, was_probed, perr := byte_stream_probe_format(&bs, alloc)
 		if perr != nil {
-			_ = out_stream_flush(osink)
-			if stderr_w.procedure != nil {
-				fmt.wprintf(stderr_w, "stury: error: reading stdin: %s\n", format_os_error(perr))
-			}
+			report_stdin_read_error(osink, stderr_w, perr)
 			return EXIT_USAGE, false, false
 		}
 		if was_probed {
@@ -861,10 +858,7 @@ fmt_stream_stdin :: proc(
 			batch, has := byte_stream_next_delim_batch(&bs, delim)
 			if bs.budget_exceeded { _ = out_stream_flush(osink); return report_stream_budget_ci(ci_rep, nil, stderr_w, alloc), false, false }
 			if bs.err != nil {
-				_ = out_stream_flush(osink)
-				if stderr_w.procedure != nil {
-					fmt.wprintf(stderr_w, "stury: error: reading stdin: %s\n", format_os_error(bs.err))
-				}
+				report_stdin_read_error(osink, stderr_w, bs.err)
 				return EXIT_USAGE, false, false
 			}
 			if !has { break }
@@ -908,10 +902,7 @@ fmt_stream_stdin :: proc(
 			has, start_line, start_col, rerr := byte_stream_next_json_value(&bs, &span_buf, &lines_before, &col_before)
 			if bs.budget_exceeded { _ = out_stream_flush(osink); return report_stream_budget_ci(ci_rep, nil, stderr_w, alloc), false, false }
 			if rerr != nil {
-				_ = out_stream_flush(osink)
-				if stderr_w.procedure != nil {
-					fmt.wprintf(stderr_w, "stury: error: reading stdin: %s\n", format_os_error(rerr))
-				}
+				report_stdin_read_error(osink, stderr_w, rerr)
 				return EXIT_USAGE, false, false
 			}
 			if !has { break }
@@ -1250,8 +1241,7 @@ fmt_one_file :: proc(
 ) -> (code: int, open_err: bool, io_fatal: bool) {
 	if walk_report_unlisted(o, p, stderr_w) { return EXIT_OK, true, false }
 	disp := "<stdin>" if p == "-" else p
-	explicit_spec := file_spec_is_explicit(o, p, alloc)
-	sp, fr := detect_file_spec(o, p, alloc)
+	sp, fr, explicit_spec := detect_file_spec_info(o, p, alloc)
 	e, _ := engine.entry_of_spec(sp)
 	to_sp := o.to_spec if o.has_to else sp
 	to_e, _ := engine.entry_of_spec(to_sp)

@@ -1,9 +1,7 @@
 package cli
 
 import "base:runtime"
-import "core:fmt"
 import "core:strings"
-import "core:sync"
 import "stury:engine"
 import "stury:lib/core/tape"
 
@@ -21,13 +19,9 @@ SERVE_CONVERT_FIELDS := [?]Serve_Field_Bit{
 
 @(private, optimization_mode = "favor_size")
 handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, is_fmt: bool, alloc: runtime.Allocator) {
-	r := tape.Reader{doc = doc}
-	ch, _, cerr := tape.children(r, tape.ROOT, alloc, .Group)
-	if cerr != nil {
-		serve_write_error(w, id_raw, "INVALID_REQUEST", "failed to inspect request", alloc = alloc)
-		return
-	}
-	defer tape.destroy_children(&ch)
+	it, iok := serve_obj_open(doc, tape.ROOT, w, id_raw, "failed to inspect request", alloc)
+	if !iok { return }
+	defer serve_obj_close(&it)
 
 	inp := serve_input_fields_init(srv.o.dups)
 	has_to, has_indent := false, false
@@ -42,16 +36,9 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 	}
 
 	for {
-		ck, cv, p := tape.next_child(r, &ch, .Group)
-		if p != .Found { break }
-		k, kok := decode_node_str(doc, ck, alloc)
-		if !kok { serve_write_error(w, id_raw, "INVALID_REQUEST", "invalid request key", alloc = alloc); return }
-		defer delete(k, alloc)
-		if cm, cok := serve_try_parse_common_field(&inp, doc, k, cv, w, id_raw, alloc, allow_sheet = true); cm {
-			if !cok { return }
-			continue
-		}
-		if _, cok := serve_claim_field(SERVE_CONVERT_FIELDS[:], &seen, k, w, id_raw, alloc); !cok { return }
+		k, cv, more, ok := serve_req_next_field(&it, &inp, SERVE_CONVERT_FIELDS[:], &seen, w, id_raw, allow_sheet = true)
+		if !ok { return }
+		if !more { break }
 		switch k {
 		case "to":
 			s, sok := serve_field_str(doc, cv, "to", w, id_raw, alloc)
@@ -64,22 +51,15 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 				return
 			}
 			indent, has_indent = i8(v), true
-		case "compact":
-			b, bok := serve_field_bool(doc, cv, "compact", w, id_raw, alloc)
+		case "compact", "sort_keys", "ascii", "tab":
+			b, bok := serve_field_bool(doc, cv, k, w, id_raw, alloc)
 			if !bok { return }
-			compact = b
-		case "sort_keys":
-			b, bok := serve_field_bool(doc, cv, "sort_keys", w, id_raw, alloc)
-			if !bok { return }
-			sort_keys = b
-		case "ascii":
-			b, bok := serve_field_bool(doc, cv, "ascii", w, id_raw, alloc)
-			if !bok { return }
-			ascii = b
-		case "tab":
-			b, bok := serve_field_bool(doc, cv, "tab", w, id_raw, alloc)
-			if !bok { return }
-			tab = b
+			switch k {
+			case "compact":   compact = b
+			case "sort_keys": sort_keys = b
+			case "ascii":     ascii = b
+			case "tab":       tab = b
+			}
 		}
 	}
 
@@ -89,7 +69,7 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 	from_spec, _, from_ok := serve_resolve_from_spec(inp.has_from, inp.from_str, inp.has_file, inp.file_path, false, "fmt" if is_fmt else "convert", w, id_raw, alloc)
 	if !from_ok { return }
 
-	to_spec := from_spec if is_fmt else engine.spec_of_id(.Json)
+	to_spec := from_spec
 	to_framing := engine.Framing.Single
 	to_render := Output_Render.None
 	to_jcs := false
@@ -101,13 +81,11 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 		to_ok: bool
 		to_spec, to_framing, to_render, _, to_jcs, to_ok = serve_resolve_to_spec(to_str, w, id_raw, alloc)
 		if !to_ok { return }
-	} else if is_fmt {
-		if te, tok := engine.entry_of_spec(to_spec); tok && te.binary {
-			msg := fmt.aprintf("binary output format %q is not supported over NDJSON", te.name, allocator = alloc)
-			defer delete(msg, alloc)
-			serve_write_error(w, id_raw, "UNSUPPORTED_FORMAT", msg, alloc = alloc)
-			return
-		}
+	}
+	te, has_te := engine.entry_of_spec(to_spec)
+	if !has_to && is_fmt && has_te && te.binary {
+		serve_write_errorf(w, id_raw, "UNSUPPORTED_FORMAT", alloc, "binary output format %q is not supported over NDJSON", te.name)
+		return
 	}
 
 	has_tab := (seen & (1 << 5)) != 0
@@ -134,7 +112,7 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 			serve_write_error(w, id_raw, "INVALID_REQUEST", `"indent", "tab", and "ascii" cannot be combined with table/markdown output`, alloc = alloc)
 			return
 		}
-	} else if te, tok := engine.entry_of_spec(to_spec); tok {
+	} else if has_te {
 		if te.tabular && (has_indent || tab || compact || ascii) {
 			serve_write_error(w, id_raw, "INVALID_REQUEST", `"indent", "tab", "compact", and "ascii" cannot be combined with tabular output`, alloc = alloc)
 			return
@@ -178,7 +156,6 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 	} else {
 		eff_indent := u8(0) if compact else u8(max(indent, 0))
 		eff_tab := tab && !compact
-		te, _ := engine.entry_of_spec(to_spec)
 		if (te.family == .Toml || te.family == .Dotenv || te.family == .Ini || te.family == .Dsv) && !has_indent && !tab {
 			eff_indent = 0
 		}
@@ -192,10 +169,10 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 		}
 		_, werr = engine.write_to(dst_w, in_doc, to_spec, wopts, balloc)
 	}
-	if werr != nil || cap_w.exceeded || sync.atomic_load(&bguard.exceeded) != 0 {
+	if werr != nil || cap_w.exceeded || locked_allocator_exceeded(&bguard) {
 		if cap_w.exceeded {
 			serve_write_error(w, id_raw, "BUDGET_EXCEEDED", "output exceeds amplification limit", alloc = alloc)
-		} else if sync.atomic_load(&bguard.exceeded) != 0 {
+		} else if locked_allocator_exceeded(&bguard) {
 			serve_write_error(w, id_raw, "BUDGET_EXCEEDED", "memory budget exceeded", alloc = alloc)
 		} else {
 			wm := write_error_string_ctx(werr, in_doc, to_spec, alloc)

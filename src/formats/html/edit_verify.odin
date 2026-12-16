@@ -631,8 +631,8 @@ has_attr_fact :: proc "contextless" (cn: ^edit.Edit_Node) -> bool {
 verify_edited_attributes :: proc(orig: ^tape.Document, a: tape.Node_Index, cn: ^edit.Edit_Node, built: ^tape.Document, b: tape.Node_Index, sc: runtime.Allocator) -> bool {
 	buf, berr := make([dynamic]u8, 0, 64, sc)
 	if berr != nil { return false }
-	expected, eerr := markup.collect_doc_attrs(orig, a, &buf, sc)
-	got, gerr := markup.collect_doc_attrs(built, b, &buf, sc)
+	expected, eerr := tape.collect_doc_attrs(orig, a, &buf, sc)
+	got, gerr := tape.collect_doc_attrs(built, b, &buf, sc)
 	if eerr != nil || gerr != nil { return false }
 	html_ns := a > 0 && a != tape.ROOT && orig.nodes[a - 1].role == .Key && key_namespace(orig.nodes[a - 1]) == .Html
 	if markup.apply_attr_fact_edits(&expected, cn.facts[:], html_ns, sc) != nil { return false }

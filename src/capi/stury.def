@@ -1,12 +1,9 @@
 LIBRARY stury
 EXPORTS
-  stury_abi_version
   stury_arena_free
   stury_arena_new
   stury_arena_reset
   stury_build
-  stury_build_ex
-  stury_convert
   stury_diff
   stury_doc_facts
   stury_doc_free
@@ -17,23 +14,16 @@ EXPORTS
   stury_format_detect
   stury_format_facts
   stury_format_of_path
-  stury_html_el_after
-  stury_html_el_append
-  stury_html_el_before
   stury_html_el_get_attr
-  stury_html_el_has_attr
+  stury_html_el_insert
   stury_html_el_on_end_tag
-  stury_html_el_prepend
   stury_html_el_remove
   stury_html_el_remove_and_keep_content
   stury_html_el_remove_attr
-  stury_html_el_replace
   stury_html_el_set_attr
-  stury_html_el_set_inner
   stury_html_el_set_tag_name
   stury_html_el_tag_name
-  stury_html_end_tag_after
-  stury_html_end_tag_before
+  stury_html_end_tag_insert
   stury_html_end_tag_name
   stury_html_end_tag_remove
   stury_html_rewriter_end
@@ -42,45 +32,35 @@ EXPORTS
   stury_html_rewriter_on_element
   stury_html_rewriter_on_text
   stury_html_rewriter_write
-  stury_html_text_after
-  stury_html_text_before
   stury_html_text_bytes
+  stury_html_text_insert
   stury_html_text_is_last
   stury_html_text_remove
-  stury_html_text_replace
   stury_inspect
   stury_jq_compile
   stury_jq_eval
-  stury_jq_eval_ex
   stury_jq_free
   stury_jsonpath_compile
   stury_jsonpath_eval
   stury_jsonpath_free
   stury_overlay_apply_jq
   stury_overlay_commit
-  stury_overlay_commit_ex
   stury_overlay_del_path
   stury_overlay_free
   stury_overlay_new
-  stury_overlay_set_int
   stury_overlay_set_json
   stury_overlay_set_raw
-  stury_overlay_set_string
   stury_schema_check
-  stury_schema_check_errors
   stury_schema_compile
-  stury_schema_compile_ex
   stury_schema_diff
   stury_schema_free
   stury_schema_infer
   stury_sql_compile
   stury_sql_eval
-  stury_sql_eval_ex
   stury_sql_free
   stury_validate
   stury_version
   stury_write
-  stury_write_ex
   stury_xpath_compile
   stury_xpath_eval
   stury_xpath_free

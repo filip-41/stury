@@ -53,6 +53,16 @@ decompress_limit :: proc "contextless" (budget: tape.Budget) -> u64 {
 	return lim if lim > 0 else DEFAULT_MAX_DECOMPRESS_BYTES
 }
 
+// Builds `Decompress_Options` from `budget`: bounds output by `decompress_limit(budget)` and
+// disables the default expansion-ratio cap whenever `budget.expansion > 0` (explicit expansion limit).
+decompress_opts_for_budget :: proc "contextless" (budget: tape.Budget, zstd_dict: ^Zstd_Dict = nil) -> Decompress_Options {
+	return {
+		max_output   = decompress_limit(budget),
+		no_ratio_cap = budget.expansion > 0,
+		zstd_dict    = zstd_dict,
+	}
+}
+
 compression_name :: proc "contextless" (k: Compression_Kind) -> string {
 	switch k {
 	case .None:   return "none"

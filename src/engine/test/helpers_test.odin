@@ -7,6 +7,7 @@ import "stury:engine"
 import "stury:lang/jq"
 import "stury:lib/core/tape"
 import "stury:lib/query"
+import "stury:testkit"
 
 @(private = "package")
 Byte_Sink :: struct {
@@ -30,10 +31,7 @@ sb_emit :: proc(data: rawptr, bytes: []u8) -> bool {
 	return true
 }
 
-@(private = "package")
-noop_sink :: proc(_: rawptr, _: []u8) -> bool {
-	return true
-}
+noop_sink :: testkit.emit_noop
 
 @(private = "package")
 Count_Lines_Emit :: struct {

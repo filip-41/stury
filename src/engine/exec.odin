@@ -200,16 +200,17 @@ stats_set_fallback :: #force_inline proc "contextless" (s: ^Exec_Stats, reason: 
 }
 
 Exec_Result :: struct {
-	err:         Exec_Error,
-	read_err:    tape.Error,
-	write_err:   write.Error,
-	emitted:     u64,
-	records:     u64,
-	bad_records: u64,
-	tainted:     bool,
-	reran_whole: bool,
-	has_last:    bool,
-	last_falsy:  bool,
+	err:            Exec_Error,
+	err_file_index: int,
+	read_err:       tape.Error,
+	write_err:      write.Error,
+	emitted:        u64,
+	records:        u64,
+	bad_records:    u64,
+	tainted:        bool,
+	reran_whole:    bool,
+	has_last:       bool,
+	last_falsy:     bool,
 }
 
 // Executes a single input `src` according to `decision` and `plan`.
@@ -307,6 +308,7 @@ execute_files :: proc(
 		sub := execute(plan, &dec, f.src, f_opts)
 		merge_result(&total, sub)
 		if sub.err != .None {
+			total.err_file_index = idx
 			return total
 		}
 	}
@@ -338,6 +340,7 @@ merge_result :: proc "contextless" (dst: ^Exec_Result, src: Exec_Result) {
 	}
 	if src.err != .None {
 		dst.err = src.err
+		dst.err_file_index = src.err_file_index
 		dst.read_err = src.read_err
 		dst.write_err = src.write_err
 	}

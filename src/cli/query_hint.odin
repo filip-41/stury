@@ -18,12 +18,18 @@ TTY_HINT_MAX_KEYS :: 256
 @(private = "file")
 TTY_HINT_MAX_KEY_LEN :: 96
 
+@(private = "file")
+CSV_INFER_HINT_MSG :: "stury: hint: CSV/TSV cells are strings by default; pass --infer for numeric comparisons"
+
 @(private, optimization_mode = "favor_size")
-should_emit_tty_field_hint :: proc "contextless" (o: ^Options) -> bool {
+should_emit_tty_hint :: proc "contextless" (o: ^Options, csv_infer := false) -> bool {
 	if o == nil { return false }
-	return o.stderr_is_tty && !o.raw && !o.exit_status &&
-		!o.jsonpath && !o.sql && !o.null_input && !o.raw_input &&
-		!o.stream && !o.slurp && !o.explain && !needs_provenance(o) && !o.follow && !o.each
+	if !o.stderr_is_tty || o.raw || o.exit_status || o.jsonpath || o.null_input || o.raw_input ||
+		o.stream || o.explain || needs_provenance(o) || o.follow || o.each {
+		return false
+	}
+	if csv_infer { return !o.infer && !o.dsv_in.infer }
+	return !o.sql && !o.slurp
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -31,7 +37,7 @@ tty_hint_append_step :: proc(sb: ^strings.Builder, step: tape.Step) {
 	switch s in step {
 	case tape.Name:
 		name := string(s)
-		if is_jq_ident(name) {
+		if engine.is_simple_ident(name) {
 			fmt.sbprintf(sb, ".%s", name)
 		} else {
 			fmt.sbprintf(sb, "[%q]", name)
@@ -50,17 +56,13 @@ tty_hint_append_step :: proc(sb: ^strings.Builder, step: tape.Step) {
 @(private = "file", optimization_mode = "favor_size")
 tty_hint_format_path :: proc(prefix: []tape.Step, leaf_key: string, alloc: runtime.Allocator) -> string {
 	sb := strings.builder_make(0, 48, alloc)
-	need_dot := false
+	need_dot := !engine.is_simple_ident(leaf_key)
 	if len(prefix) > 0 {
-		switch s0 in prefix[0] {
-		case tape.Name:
-			need_dot = !is_jq_ident(string(s0))
-		case tape.Index, tape.All, tape.Slice:
-			need_dot = true
-		case tape.Descend:
+		#partial switch s0 in prefix[0] {
+		case tape.Name:   need_dot = !engine.is_simple_ident(string(s0))
+		case tape.Descend: need_dot = false
+		case:             need_dot = true
 		}
-	} else {
-		need_dot = !is_jq_ident(leaf_key)
 	}
 	if need_dot {
 		strings.write_byte(&sb, '.')
@@ -129,8 +131,8 @@ find_missing_field_in_doc :: proc(paths: []query.Demand_Path, doc: ^tape.Documen
 	for dp in paths {
 		cur := start_root
 		for step, si in dp.steps {
-			if int(cur) >= len(doc.nodes) { break }
-			switch s in step {
+			if uint(cur) >= uint(len(doc.nodes)) { break }
+			#partial switch s in step {
 			case tape.Name:
 				if doc.nodes[cur].kind != .Object { break }
 				wanted := string(s)
@@ -142,14 +144,12 @@ find_missing_field_in_doc :: proc(paths: []query.Demand_Path, doc: ^tape.Documen
 					defer delete(best_key, alloc)
 					return tty_hint_format_path(dp.steps[:si], wanted, alloc), tty_hint_format_path(dp.steps[:si], best_key, alloc), true
 				}
-				break
 			case tape.Index:
 				if doc.nodes[cur].kind != .Array { break }
 				if elem, pres := tape.element(r, cur, int(s)); pres == .Found {
 					cur = elem
 					continue
 				}
-				break
 			case tape.All:
 				if doc.nodes[cur].kind == .Array {
 					if elem, pres := tape.element(r, cur, 0); pres == .Found {
@@ -157,9 +157,6 @@ find_missing_field_in_doc :: proc(paths: []query.Demand_Path, doc: ^tape.Documen
 						continue
 					}
 				}
-				break
-			case tape.Slice, tape.Descend:
-				break
 			}
 			break
 		}
@@ -228,41 +225,37 @@ emit_tty_field_hint :: proc(
 ) {
 	if stderr_w.procedure == nil { return }
 	if hm, hs, hok := find_missing_field_suggestion(paths, src, sp, fr, ro, alloc); hok {
-		defer {
-			delete(hm, alloc)
-			delete(hs, alloc)
-		}
-		fmt.wprintf(stderr_w, "stury: hint: field %q not found; did you mean %q?\n", hm, hs)
+		flush_tty_field_hint(&hm, &hs, stderr_w, alloc)
 	}
 }
 
 @(private, optimization_mode = "favor_size")
-should_emit_csv_infer_hint :: proc "contextless" (o: ^Options) -> bool {
-	if o == nil { return false }
-	return o.stderr_is_tty && !o.raw && !o.exit_status &&
-		!o.jsonpath && !o.null_input && !o.raw_input &&
-		!o.stream && !o.explain && !needs_provenance(o) && !o.follow && !o.each &&
-		!o.infer && !o.dsv_in.infer
+flush_tty_field_hint :: proc(missing, suggest: ^string, stderr_w: io.Writer, alloc: runtime.Allocator) {
+	if suggest^ == "" { return }
+	if stderr_w.procedure != nil {
+		fmt.wprintf(stderr_w, "stury: hint: field %q not found; did you mean %q?\n", missing^, suggest^)
+	}
+	delete(missing^, alloc); missing^ = ""
+	delete(suggest^, alloc); suggest^ = ""
 }
 
 @(private, optimization_mode = "favor_size")
 maybe_emit_csv_infer_hint :: proc(
 	o: ^Options,
 	sp: engine.Spec,
-	has_num_cmp: bool,
 	emitted: ^bool,
 	stderr_w: io.Writer,
 ) {
-	if emitted^ || !has_num_cmp || stderr_w.procedure == nil || !should_emit_csv_infer_hint(o) {
+	if emitted^ || stderr_w.procedure == nil || !should_emit_tty_hint(o, csv_infer = true) {
 		return
 	}
 	if fe, ok := engine.entry_of_spec(sp); ok && fe.tabular {
 		emitted^ = true
-		fmt.wprintln(stderr_w, "stury: hint: CSV/TSV cells are strings by default; pass --infer for numeric comparisons")
+		fmt.wprintln(stderr_w, CSV_INFER_HINT_MSG)
 	}
 }
 
-@(private, optimization_mode = "favor_size")
+@(private = "file", optimization_mode = "favor_size")
 aux_set_has_tabular :: proc "contextless" (sh: ^Shared_Query_State) -> bool {
 	if sh == nil || !sh.has_aux { return false }
 	for &b in sh.aux_set.bindings {
@@ -276,12 +269,12 @@ aux_set_has_tabular :: proc "contextless" (sh: ^Shared_Query_State) -> bool {
 }
 
 @(private, optimization_mode = "favor_size")
-sql_saw_str_num_cmp :: proc(sh: ^Shared_Query_State, worker: ^Query_Worker) -> bool {
-	if worker != nil && worker.sql_run.ec.saw_str_num_cmp {
-		return true
-	}
-	if sh != nil && sh.cfg != nil && sync.atomic_load(&sh.cfg.sql_saw_str_num_cmp) != 0 {
-		return true
+paths_any_tabular :: proc(o: ^Options, paths: []string, alloc: runtime.Allocator) -> bool {
+	for p in paths {
+		psp, _ := detect_file_spec(o, p, alloc)
+		if pfe, pok := engine.entry_of_spec(psp); pok && pfe.tabular {
+			return true
+		}
 	}
 	return false
 }
@@ -302,8 +295,9 @@ maybe_emit_sql_csv_infer_hint :: proc(
 	if !(has_tabular_input || aux_set_has_tabular(sh)) {
 		return
 	}
-	if sql_saw_str_num_cmp(sh, worker) || (static_num_cmp && should_emit_csv_infer_hint(o)) {
+	saw_cmp := (worker != nil && worker.sql_run.ec.saw_str_num_cmp) || (sh != nil && sh.cfg != nil && sync.atomic_load(&sh.cfg.sql_saw_str_num_cmp) != 0)
+	if saw_cmp || (static_num_cmp && should_emit_tty_hint(o, csv_infer = true)) {
 		emitted^ = true
-		fmt.wprintln(stderr_w, "stury: hint: CSV/TSV cells are strings by default; pass --infer for numeric comparisons")
+		fmt.wprintln(stderr_w, CSV_INFER_HINT_MSG)
 	}
 }

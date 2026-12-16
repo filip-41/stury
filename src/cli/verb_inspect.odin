@@ -112,8 +112,7 @@ run_inspect :: proc(
 		file_o := fpc.opts
 
 		disp := "<stdin>" if p == "-" else p
-		explicit_spec := file_spec_is_explicit(&file_o, p, alloc)
-		sp, fr := detect_file_spec(&file_o, p, alloc)
+		sp, fr, explicit_spec := detect_file_spec_info(&file_o, p, alloc)
 		fe, _ := engine.entry_of_spec(sp)
 		v, rok := read_input_view(p, stdin_override, stderr_w, alloc, max_memory = file_o.budget.memory, is_binary = entry_skips_magic_decomp(fe), opts = &file_o, spec_hint = sp if explicit_spec else nil)
 		if !rok {

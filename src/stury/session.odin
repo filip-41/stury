@@ -99,11 +99,8 @@ Session_Hooks :: struct {
 	post_eval:     proc(ctx: rawptr, w: ^Query_Worker, was_unwritten: bool, ee: ^engine.Exec_Error),
 	pre_eval_mark: proc(ctx: rawptr, w: ^Query_Worker) -> bool,
 	on_fallback:   proc(ctx: rawptr, discard_file_idx: int, discard_from_lo: u64),
-	on_bad_record: engine.Bad_Record_Proc,
-	bad_ctx:       rawptr,
 }
 
-@(private)
 Session_Config :: struct {
 	budget:            tape.Budget,
 	budget_alloc:      runtime.Allocator,
@@ -228,16 +225,12 @@ Query_Worker :: struct {
 	has_ok_rec:         bool,
 	nul_err:            bool,
 	cancelled:          bool,
-	is_exclusive:       bool,
 }
 
-sql_uses_main_input :: proc "contextless" (prog: ^Sql_Program) -> bool {
-	return sql.uses_main_input(prog)
-}
-
-sql_plan_for_framing :: proc "contextless" (prog: ^Sql_Program, framed: bool) -> ^query.Plan {
-	return sql.plan_for_framing(prog, framed)
-}
+sql_uses_main_input :: sql.uses_main_input
+sql_plan_for_framing :: sql.plan_for_framing
+sql_static_select_columns :: sql.static_select_columns
+sql_has_field_num_cmp :: sql.program_has_field_num_cmp
 
 sql_is_parallel_pipeline :: proc(prog: ^Sql_Program) -> bool {
 	return sql.is_parallel_algebraic_group(prog) || sql.is_parallel_topk(prog) || sql.is_parallel_stream_limit(prog)
@@ -245,14 +238,6 @@ sql_is_parallel_pipeline :: proc(prog: ^Sql_Program) -> bool {
 
 sql_is_parallel_merge_pipeline :: proc(prog: ^Sql_Program) -> bool {
 	return sql.is_parallel_algebraic_group(prog) || sql.is_parallel_topk(prog)
-}
-
-sql_static_select_columns :: proc(prog: ^Sql_Program, alloc: runtime.Allocator) -> ([]string, bool) {
-	return sql.static_select_columns(prog, alloc)
-}
-
-sql_has_field_num_cmp :: proc "contextless" (prog: ^Sql_Program) -> bool {
-	return sql.program_has_field_num_cmp(prog)
 }
 
 @(private)
@@ -403,21 +388,26 @@ session_destroy :: proc(s: ^Query_Session) {
 }
 
 @(private)
+session_clear_merge_err :: proc(s: ^Query_Session) {
+	m := &s.merge
+	if m.err_msg != "" { delete(m.err_msg, s.locked_alloc); m.err_msg = "" }
+	if m.halt_msg != "" { delete(m.halt_msg, s.locked_alloc); m.halt_msg = "" }
+	m.has_err, m.err_kind, m.err_query_kind, m.read_err, m.halt_code = false, .None, .None, nil, 0
+}
+
+@(private)
 session_discard_from :: proc(s: ^Query_Session, discard_file_idx: int, discard_from_lo: u64) {
 	if s == nil { return }
 	cutoff := Order_Key{file_idx = discard_file_idx, lo = discard_from_lo, rec_idx = 0}
 	sync.mutex_lock(&s.merge_lock)
 	m := &s.merge
 	if discard_file_idx == 0 && discard_from_lo == 0 {
-		if m.err_msg != "" { delete(m.err_msg, s.locked_alloc) }
-		if m.halt_msg != "" { delete(m.halt_msg, s.locked_alloc) }
+		session_clear_merge_err(s)
 		m^ = {}
 		sync.atomic_store(&s.had_any_err, 0)
 	} else {
 		if m.has_err && !order_key_lt(m.err_key, cutoff) {
-			if m.err_msg != "" { delete(m.err_msg, s.locked_alloc); m.err_msg = "" }
-			if m.halt_msg != "" { delete(m.halt_msg, s.locked_alloc); m.halt_msg = "" }
-			m.has_err, m.err_kind, m.err_query_kind, m.read_err, m.halt_code = false, .None, .None, nil, 0
+			session_clear_merge_err(s)
 		}
 		if m.has_last && !order_key_lt(m.last_key, cutoff) {
 			m.has_last, m.last_falsy = false, false
@@ -474,10 +464,12 @@ session_format_halt_text :: proc(h: ^query.Heap, hs: jq.Halt_State, alloc: runti
 	return strings.clone(string(buf[:]), alloc)
 }
 
-@(private)
-emit_compact_json_value :: proc(w: ^Query_Worker, v: query.Value, emit: engine.Emitter) -> engine.Exec_Error {
+worker_write_json :: proc(w: ^Query_Worker, v: query.Value) -> engine.Exec_Error {
 	clear(&w.buf)
 	if query.write_json(&w.h, &w.buf, v) != .Ok {
+		if w.h.tainted {
+			return .Tainted
+		}
 		e := query.take_error(&w.h)
 		defer query.destroy_error(&w.h, &e)
 		if e.kind == .Memory {
@@ -494,6 +486,26 @@ emit_compact_json_value :: proc(w: ^Query_Worker, v: query.Value, emit: engine.E
 		}
 		w.err_query_kind = .Write_Error
 		return .Write_Error
+	}
+	return .None
+}
+
+// Returns the value carrying document-origin provenance for `v`, falling back to the
+// active SQL input row when SQL projection constructed a fresh row object.
+worker_origin_value :: proc "contextless" (w: ^Query_Worker, v: query.Value, is_sql: bool) -> (query.Value, bool) {
+	if query.has_doc_origin(v) {
+		return v, true
+	}
+	if is_sql && !w.sql_run.finished && len(w.sql_run.ec.rows) > 0 && query.has_doc_origin(w.sql_run.ec.rows[0]) {
+		return w.sql_run.ec.rows[0], true
+	}
+	return v, false
+}
+
+@(private)
+emit_compact_json_value :: proc(w: ^Query_Worker, v: query.Value, emit: engine.Emitter) -> engine.Exec_Error {
+	if ee := worker_write_json(w, v); ee != .None {
+		return ee
 	}
 	if !engine.emit_bytes(emit, w.buf[:]) {
 		return .Stopped

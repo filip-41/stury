@@ -1,11 +1,9 @@
 package cli_tests
 
-import "core:bytes"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
 import "core:testing"
-import "stury:cli"
 import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:testkit"
@@ -29,15 +27,14 @@ config_discovery_precedence_and_conflicts :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(r.stdout, "defaults.dups: refuse"), r.stdout)
 	}
 
-	// 2. `.stury.toml` alias works when `stury.toml` is absent.
+	// 2. `.stury.toml` is not auto-discovered (only `stury.toml`); explicit `--config` / `STURY_CONFIG` still loads it.
 	dot_repo := make_subdir(t, root, "dot_repo"); defer delete(dot_repo)
 	dot_sub := make_subdir(t, dot_repo, "sub"); defer delete(dot_sub)
 	dot_cfg := write_tmp_file(t, dot_repo, ".stury.toml", transmute([]u8)string("[defaults]\nthreads = 2\n")); defer delete(dot_cfg)
 	{
 		r := invoke({"config"}, discover_config = true, config_cwd = dot_sub); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 0)
-		testing.expect(t, strings.contains(r.stdout, ".stury.toml"), r.stdout)
-		testing.expect(t, strings.contains(r.stdout, "defaults.threads: 2"), r.stdout)
+		testing.expect_value(t, r.stdout, "config: none\n")
 	}
 
 	// 3. Discovery stops at `.git` (directory or file) and does NOT climb past it.
@@ -65,17 +62,7 @@ config_discovery_precedence_and_conflicts :: proc(t: ^testing.T) {
 		testing.expect(t, !strings.contains(r.stdout, "defaults.dups:"), r.stdout)
 	}
 
-	// 5. Dual-file conflict (`stury.toml` + `.stury.toml` in same dir) refuses with exit 2.
-	both := make_subdir(t, root, "both"); defer delete(both)
-	plain_both := write_tmp_file(t, both, "stury.toml", transmute([]u8)string("version = 1\n")); defer delete(plain_both)
-	dot_both := write_tmp_file(t, both, ".stury.toml", transmute([]u8)string("version = 1\n")); defer delete(dot_both)
-	{
-		r := invoke({"config"}, discover_config = true, config_cwd = both); defer run_out_destroy(&r)
-		testing.expect_value(t, r.code, 2)
-		testing.expect(t, strings.contains(r.stderr, "both stury.toml and .stury.toml exist"), r.stderr)
-	}
-
-	// 6. Precedence: `--no-config` > `--config PATH` > `STURY_CONFIG` > upward discovery.
+	// 5. Precedence: `--no-config` > `--config PATH` > `STURY_CONFIG` > upward discovery.
 	{
 		// STURY_CONFIG overrides upward discovery.
 		r := invoke({"config"}, env_config = dot_cfg, discover_config = true, config_cwd = sub); defer run_out_destroy(&r)
@@ -543,11 +530,10 @@ config_subcommand_explain_and_schema_parity :: proc(t: ^testing.T) {
 		testing.expect(t, !strings.contains(r_q_nocfg.stderr, "config: "), r_q_nocfg.stderr)
 	}
 
-	// 4. Parity test: `docs/schemas/stury.schema.json` stays byte-identical to `cli.config_schema_json()`.
+	// 4. Parity test: `docs/schemas/stury.schema.json` stays byte-identical to `stury config schema`.
 	{
-		generated, gok := cli.config_schema_json(context.allocator)
-		testing.expect(t, gok, "config_schema_json failed")
-		defer delete(generated)
+		r_sc := invoke({"config", "schema"}); defer run_out_destroy(&r_sc)
+		testing.expect_value(t, r_sc.code, 0)
 
 		schema_file, jerr := filepath.join({#directory, "..", "..", "..", "docs", "schemas", "stury.schema.json"}, context.allocator)
 		testing.expect_value(t, jerr, nil)
@@ -560,7 +546,7 @@ config_subcommand_explain_and_schema_parity :: proc(t: ^testing.T) {
 		committed_lf, was_alloc := strings.replace_all(string(committed), "\r\n", "\n", context.allocator)
 		defer if was_alloc { delete(committed_lf) }
 
-		testing.expect(t, bytes.equal(generated, transmute([]u8)committed_lf), "docs/schemas/stury.schema.json is out of sync with cli.config_schema_json()")
+		testing.expect(t, r_sc.stdout == committed_lf, "docs/schemas/stury.schema.json is out of sync with `stury config schema`")
 	}
 }
 
@@ -1042,5 +1028,59 @@ config_no_ignore_preserves_exclude :: proc(t: ^testing.T) {
 		r := invoke({"check", "--no-ignore", "--no-config", repo}, discover_config = true, config_cwd = repo); defer run_out_destroy(&r)
 		testing.expect_value(t, r.code, 5)
 		testing.expect(t, strings.contains(r.stderr, "vendored.json"), r.stderr)
+	}
+}
+
+@(test)
+config_policy_audit_regressions :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 1. `--schema -` caches by full Schema_Cache_Key (e.g. per-file `format_assert` rules).
+	{
+		dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+		delete(write_tmp_file(t, dir, "stury.toml", transmute([]u8)string(
+			"version = 1\n" +
+			"[[rules]]\nfiles = [\"loose.json\"]\nformat_assert = false\n" +
+			"[[rules]]\nfiles = [\"strict.json\"]\nformat_assert = true\n",
+		)))
+		loose_f := write_tmp_file(t, dir, "loose.json", transmute([]u8)string(`"not-an-email"`)); defer delete(loose_f)
+		strict_f := write_tmp_file(t, dir, "strict.json", transmute([]u8)string(`"not-an-email"`)); defer delete(strict_f)
+		schema_src := `{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"string","format":"email"}`
+
+		r := invoke({"check", "--schema", "-", loose_f, strict_f}, transmute([]u8)schema_src, discover_config = true, config_cwd = dir); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 1)
+		testing.expect(t, strings.contains(r.stderr, "strict.json"), r.stderr)
+		testing.expect(t, !strings.contains(r.stderr, "loose.json"), r.stderr)
+	}
+
+	// 2. `[fmt] tab = true` -> rule `compact = true` -> later rule `compact = false` resets indent to 2 (not -1 / 0).
+	{
+		dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+		delete(write_tmp_file(t, dir, "stury.toml", transmute([]u8)string(
+			"version = 1\n[fmt]\ntab = true\n" +
+			"[[rules]]\nfiles = [\"*.json\"]\ncompact = true\n" +
+			"[[rules]]\nfiles = [\"a.json\"]\ncompact = false\n",
+		)))
+		af := write_tmp_file(t, dir, "a.json", transmute([]u8)string(`{"a":1}`)); defer delete(af)
+		r := invoke({"fmt", af}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "{\n  \"a\": 1\n}\n")
+	}
+
+	// 3. `[defaults] encoding` without any `[[rules]]` is still stripped for binary formats.
+	{
+		dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+		delete(write_tmp_file(t, dir, "stury.toml", transmute([]u8)string("version = 1\n[defaults]\nencoding = \"windows-1252\"\n")))
+		cbor_f := write_tmp_file(t, dir, "a.cbor", []u8{0xa1, 0x61, 'a', 0x01}); defer delete(cbor_f)
+		r := invoke({".a", cbor_f}, discover_config = true, config_cwd = dir); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect_value(t, r.stdout, "1\n")
+	}
+
+	// 4. `stury help json` includes `--canonical-jcs`.
+	{
+		r := invoke({"help", "json"}); defer run_out_destroy(&r)
+		testing.expect_value(t, r.code, 0)
+		testing.expect(t, strings.contains(r.stdout, "--canonical-jcs"), r.stdout)
 	}
 }

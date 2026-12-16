@@ -10,36 +10,6 @@ import "stury:lib/query"
 // Formats reconstructed `tape.Node_Path` origins in copy-pasteable query dialects
 // (`--path-out jq|jsonpath|xpath|css`).
 
-@(private = "file", rodata)
-PATH_OUT_HEX := "0123456789abcdef"
-
-@(private = "file", optimization_mode = "favor_size")
-write_quoted_escaped :: proc(b: ^strings.Builder, s: string, quote: u8) {
-	for i := 0; i < len(s); i += 1 {
-		c := s[i]
-		if c == quote {
-			strings.write_byte(b, '\\')
-			strings.write_byte(b, quote)
-			continue
-		}
-		switch c {
-		case '\\': strings.write_string(b, `\\`)
-		case '\b': strings.write_string(b, `\b`)
-		case '\f': strings.write_string(b, `\f`)
-		case '\n': strings.write_string(b, `\n`)
-		case '\r': strings.write_string(b, `\r`)
-		case '\t': strings.write_string(b, `\t`)
-		case:
-			if c < 0x20 {
-				esc := [6]u8{'\\', 'u', '0', '0', PATH_OUT_HEX[(c >> 4) & 0xF], PATH_OUT_HEX[c & 0xF]}
-				strings.write_bytes(b, esc[:])
-			} else {
-				strings.write_byte(b, c)
-			}
-		}
-	}
-}
-
 @(private = "file", optimization_mode = "favor_size")
 is_xpath_name_start :: proc "contextless" (c: u8) -> bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 0x80
@@ -97,7 +67,7 @@ write_xpath_string_lit :: proc(b: ^strings.Builder, s: string) {
 		}
 		first = false
 		if rem[0] == '\'' {
-			strings.write_string(b, `"'""`[:3])
+			strings.write_string(b, `"'"`)
 			rem = rem[1:]
 		} else {
 			q := strings.index_byte(rem, '\'')
@@ -137,18 +107,6 @@ write_css_ident :: proc(b: ^strings.Builder, s: string) {
 	}
 }
 
-@(private, optimization_mode = "favor_size")
-path_out_root :: proc "contextless" (dialect: Path_Out_Dialect) -> string {
-	switch dialect {
-	case .None:     return ""
-	case .Jq:       return "."
-	case .Jsonpath: return "$"
-	case .Xpath:    return "/"
-	case .Css:      return ":root"
-	}
-	return ""
-}
-
 // Formats `path` (or the record root path when `!has_origin` or `path` is empty) into `b` (cleared first).
 @(optimization_mode = "favor_size")
 format_path_out :: proc(b: ^strings.Builder, dialect: Path_Out_Dialect, path: ^tape.Node_Path, has_origin: bool) {
@@ -157,27 +115,26 @@ format_path_out :: proc(b: ^strings.Builder, dialect: Path_Out_Dialect, path: ^t
 		return
 	}
 	if !has_origin || path == nil || len(path.segs) == 0 {
-		strings.write_string(b, path_out_root(dialect))
+		roots := [Path_Out_Dialect]string{.None = "", .Jq = ".", .Jsonpath = "$", .Xpath = "/", .Css = ":root"}
+		strings.write_string(b, roots[dialect])
 		return
 	}
 
-	switch dialect {
-	case .None:
-		return
+	#partial switch dialect {
 	case .Jq:
 		started := false
 		for seg in path.segs {
 			switch seg.kind {
 			case .Key:
 				k := tape.node_path_seg_key(path, seg)
-				if is_jq_ident(k) {
+				if engine.is_simple_ident(k) {
 					strings.write_byte(b, '.')
 					strings.write_string(b, k)
 				} else {
 					if !started { strings.write_byte(b, '.') }
-					strings.write_string(b, `["`)
-					write_quoted_escaped(b, k, '"')
-					strings.write_string(b, `"]`)
+					strings.write_byte(b, '[')
+					_ = engine.append_quoted_escaped(&b.buf, k, '"', escape_del = false)
+					strings.write_byte(b, ']')
 				}
 				// Repeated keys read as arrays under `.Group`: jq indexes them from 0.
 				if path.same_keys_grouped && seg.same_key_total > 1 {
@@ -195,12 +152,12 @@ format_path_out :: proc(b: ^strings.Builder, dialect: Path_Out_Dialect, path: ^t
 			case .Attribute:
 				a := tape.node_path_seg_key(path, seg)
 				strings.write_string(b, ".&")
-				if is_jq_ident(a) {
+				if engine.is_simple_ident(a) {
 					strings.write_string(b, a)
 				} else {
-					strings.write_string(b, `["`)
-					write_quoted_escaped(b, a, '"')
-					strings.write_string(b, `"]`)
+					strings.write_byte(b, '[')
+					_ = engine.append_quoted_escaped(&b.buf, a, '"', escape_del = false)
+					strings.write_byte(b, ']')
 				}
 				started = true
 			}
@@ -212,13 +169,13 @@ format_path_out :: proc(b: ^strings.Builder, dialect: Path_Out_Dialect, path: ^t
 			switch seg.kind {
 			case .Key:
 				k := tape.node_path_seg_key(path, seg)
-				if is_jq_ident(k) {
+				if engine.is_simple_ident(k) {
 					strings.write_byte(b, '.')
 					strings.write_string(b, k)
 				} else {
-					strings.write_string(b, "['")
-					write_quoted_escaped(b, k, '\'')
-					strings.write_string(b, "']")
+					strings.write_byte(b, '[')
+					_ = engine.append_quoted_escaped(&b.buf, k, '\'', escape_del = false)
+					strings.write_byte(b, ']')
 				}
 				// Repeated keys read as arrays under `.Group`: JSONPath indexes them from 0.
 				if path.same_keys_grouped && seg.same_key_total > 1 {
@@ -231,7 +188,7 @@ format_path_out :: proc(b: ^strings.Builder, dialect: Path_Out_Dialect, path: ^t
 			case .Attribute:
 				a := tape.node_path_seg_key(path, seg)
 				strings.write_string(b, "['@")
-				write_quoted_escaped(b, a, '\'')
+				_ = engine.append_quoted_escaped(&b.buf, a, '\'', escape_del = false, emit_quotes = false)
 				strings.write_string(b, "']")
 			}
 		}
@@ -323,23 +280,28 @@ format_path_out :: proc(b: ^strings.Builder, dialect: Path_Out_Dialect, path: ^t
 	}
 }
 
-@(private)
-path_out_needs_siblings :: #force_inline proc "contextless" (dialect: Path_Out_Dialect) -> bool {
-	// xpath/css always carry positions; jq/jsonpath need them for repeated keys read as arrays.
-	return dialect != .None
+@(private = "file", optimization_mode = "favor_size")
+append_each_join_label :: proc(buf: ^[dynamic]u8, label: string, color: bool) {
+	if label == "" { return }
+	if color {
+		append(buf, "\e[35m")
+		append(buf, label)
+		append(buf, "\e[0m:")
+	} else {
+		append(buf, label)
+		append(buf, ':')
+	}
 }
 
 @(private = "file", optimization_mode = "favor_size")
-append_each_join_label :: proc(b: ^strings.Builder, label: string, color: bool) {
-	if label == "" { return }
-	if color {
-		strings.write_string(b, "\e[35m")
-		strings.write_string(b, label)
-		strings.write_string(b, "\e[0m:")
-	} else {
-		strings.write_string(b, label)
-		strings.write_byte(b, ':')
+format_value_path_out :: proc(h: ^query.Heap, v: query.Value, dialect: Path_Out_Dialect, path_scratch: ^tape.Node_Path, path_sb: ^strings.Builder) -> bool {
+	if path_sb.buf.allocator.procedure == nil {
+		path_sb.buf.allocator = h.allocator
 	}
+	path_ok, perr := query.value_origin_path(h, v, path_scratch, count_siblings = true)
+	if perr != nil { return false }
+	format_path_out(path_sb, dialect, path_scratch, path_ok)
+	return true
 }
 
 @(private, optimization_mode = "favor_size")
@@ -354,25 +316,11 @@ emit_path_only_value :: proc(
 	buf: ^[dynamic]u8,
 	emit: engine.Emitter,
 ) -> (stopped: bool, oom: bool) {
-	if path_sb.buf.allocator.procedure == nil {
-		path_sb.buf.allocator = h.allocator
-	}
-	path_ok, perr := query.value_origin_path(h, v, path_scratch, count_siblings = path_out_needs_siblings(dialect))
-	if perr != nil {
+	if !format_value_path_out(h, v, dialect, path_scratch, path_sb) {
 		return false, true
 	}
-	format_path_out(path_sb, dialect, path_scratch, path_ok)
 	clear(buf)
-	if each_join != "" {
-		if cfg.color {
-			append(buf, "\e[35m")
-			append(buf, each_join)
-			append(buf, "\e[0m:")
-		} else {
-			append(buf, each_join)
-			append(buf, ':')
-		}
-	}
+	append_each_join_label(buf, each_join, cfg.color)
 	append(buf, strings.to_string(path_sb^))
 	if cfg.raw0 {
 		append(buf, 0)
@@ -450,39 +398,28 @@ doc_node_sheet_coord :: proc(doc: ^tape.Document, at: tape.Node_Index, sb: ^stri
 		// Locate logical column index `ci` inside `row_node`.
 		rk := doc.nodes[row_node].kind
 		ci := -1
-		cur := row_node + 1
-		end := tape.node_after(doc, row_node)
-		if rk == .Object && cur < end && doc.nodes[cur].role == .Key {
-			idx := 0
-			for cur < end {
-				// Inline key token followed by value token.
-				val_n := tape.node_after(doc, cur)
-				if val_n >= end { break }
-				nxt := tape.node_after(doc, val_n)
-				if at >= cur && at < nxt {
-					ci = idx
-					break
-				}
-				cur = nxt
-				idx += 1
-			}
-		} else if rk == .Array || rk == .Object {
-			// `.Array` rows or tabular `.Object` rows (value-only children; keys live in `Tabular_Ext`).
-			idx := 0
-			for cur < end {
+		if rk == .Array || rk == .Object {
+			cur := row_node + 1
+			end := tape.node_after(doc, row_node)
+			has_keys := rk == .Object && cur < end && doc.nodes[cur].role == .Key
+			for idx := 0; cur < end; idx += 1 {
 				nxt := tape.node_after(doc, cur)
+				if has_keys {
+					if nxt >= end { break }
+					nxt = tape.node_after(doc, nxt)
+				}
 				if at >= cur && at < nxt {
 					ci = idx
 					break
 				}
 				cur = nxt
-				idx += 1
 			}
 		}
 		if ci < 0 {
 			return format_sheet_coord(sh_name, row_num, -1, false, sb)
 		}
-		phys_col := int(v.col_map[entry.col_lo + u32(ci)]) if (entry.col_n > 0 && u32(ci) < entry.col_n) else int(entry.col_offset) + ci
+		e_copy := entry
+		phys_col := int(tape.sheet_entry_phys_col(v, &e_copy, ci))
 		return format_sheet_coord(sh_name, row_num, phys_col, true, sb)
 	}
 
@@ -545,8 +482,7 @@ doc_node_sheet_coord :: proc(doc: ^tape.Document, at: tape.Node_Index, sb: ^stri
 }
 
 @(private, optimization_mode = "favor_size")
-value_sheet_coord :: proc(h: ^query.Heap, v: query.Value, sb: ^strings.Builder) -> (string, bool) {
-	_ = h
+value_sheet_coord :: proc(v: query.Value, sb: ^strings.Builder) -> (string, bool) {
 	d, at, ok := query.value_origin_doc(v)
 	if !ok || d == nil {
 		return "", false
@@ -570,44 +506,35 @@ build_provenance_prefix :: proc(
 	fb_sheet_coord := "",
 ) -> (prefix: []u8, oom: bool) {
 	strings.builder_reset(prefix_sb)
-	append_each_join_label(prefix_sb, each_join, cfg.color)
+	append_each_join_label(&prefix_sb.buf, each_join, cfg.color)
 	if o.where_mode {
 		disp_file := "" if (o.each && o.no_filename) else file
 		val_coord_sb: strings.Builder
 		val_coord_sb.buf.allocator = h.allocator
 		defer strings.builder_destroy(&val_coord_sb)
-		if coord, cok := value_sheet_coord(h, v, &val_coord_sb); cok {
+		write_coord :: proc(b: ^strings.Builder, disp_file, coord: string) {
 			if disp_file != "" {
-				fmt.sbprintf(prefix_sb, "%s:%s: ", disp_file, coord)
+				fmt.sbprintf(b, "%s:%s: ", disp_file, coord)
 			} else {
-				fmt.sbprintf(prefix_sb, "%s: ", coord)
-			}
-		} else if pl, pok := query.value_place(h, v); pok {
-			where_prefix(prefix_sb, disp_file, pl)
-		} else if fb_sheet_coord != "" {
-			if disp_file != "" {
-				fmt.sbprintf(prefix_sb, "%s:%s: ", disp_file, fb_sheet_coord)
-			} else {
-				fmt.sbprintf(prefix_sb, "%s: ", fb_sheet_coord)
-			}
-			if used_fallback != nil {
-				sync.atomic_store(used_fallback, 1)
-			}
-		} else {
-			where_computed_prefix(prefix_sb, disp_file, fb_pl, rec_index, rec_is_framed)
-			if used_fallback != nil {
-				sync.atomic_store(used_fallback, 1)
+				fmt.sbprintf(b, "%s: ", coord)
 			}
 		}
-		if o.path_out != .None {
-			if path_sb.buf.allocator.procedure == nil {
-				path_sb.buf.allocator = h.allocator
+		if coord, cok := value_sheet_coord(v, &val_coord_sb); cok {
+			write_coord(prefix_sb, disp_file, coord)
+		} else if pl, pok := query.value_place(h, v); pok {
+			where_prefix(prefix_sb, disp_file, pl)
+		} else {
+			if fb_sheet_coord != "" {
+				write_coord(prefix_sb, disp_file, fb_sheet_coord)
+			} else {
+				where_prefix(prefix_sb, disp_file, fb_pl, computed = true, rec_index = rec_index, is_framed = rec_is_framed)
 			}
-			path_ok, perr := query.value_origin_path(h, v, path_scratch, count_siblings = path_out_needs_siblings(o.path_out))
-			if perr != nil {
+			if used_fallback != nil { sync.atomic_store(used_fallback, 1) }
+		}
+		if o.path_out != .None {
+			if !format_value_path_out(h, v, o.path_out, path_scratch, path_sb) {
 				return nil, true
 			}
-			format_path_out(path_sb, o.path_out, path_scratch, path_ok)
 			strings.write_string(prefix_sb, strings.to_string(path_sb^))
 			strings.write_byte(prefix_sb, ' ')
 		} else if norm_path != "" {

@@ -1,73 +1,12 @@
 package cli_tests
 
-import "base:intrinsics"
 import "core:fmt"
-import "core:hash"
 import "core:os"
 import "core:strings"
 import "core:testing"
 import "stury:testkit"
 
-// Minimal stored-ZIP builder + OOXML/ODS helpers for hand-crafted spreadsheet fixtures.
-@(private = "file")
-cli_p1_put16 :: proc(buf: ^[dynamic]u8, v: u16) {
-	b: [2]u8
-	intrinsics.unaligned_store((^u16le)(&b[0]), u16le(v))
-	append(buf, ..b[:])
-}
-
-@(private = "file")
-cli_p1_put32 :: proc(buf: ^[dynamic]u8, v: u32) {
-	b: [4]u8
-	intrinsics.unaligned_store((^u32le)(&b[0]), u32le(v))
-	append(buf, ..b[:])
-}
-
-@(private)
-Zip_Entry :: struct {
-	name: string,
-	data: string,
-}
-
-@(private)
-cli_p1_store_zip :: proc(entries: []Zip_Entry) -> []u8 {
-	out := make([dynamic]u8)
-	Rec :: struct{name: string, crc: u32, sz: u32, loc_off: u32}
-	recs := make([dynamic]Rec)
-	defer delete(recs)
-	for e in entries {
-		raw := transmute([]u8)e.data
-		crc := hash.crc32(raw)
-		sz := u32(len(raw))
-		off := u32(len(out))
-		cli_p1_put32(&out, 0x04034b50)
-		cli_p1_put16(&out, 20)
-		cli_p1_put16(&out, 0); cli_p1_put16(&out, 0); cli_p1_put16(&out, 0); cli_p1_put16(&out, 0)
-		cli_p1_put32(&out, crc); cli_p1_put32(&out, sz); cli_p1_put32(&out, sz)
-		cli_p1_put16(&out, u16(len(e.name))); cli_p1_put16(&out, 0)
-		append(&out, ..transmute([]u8)e.name)
-		append(&out, ..raw)
-		append(&recs, Rec{name = e.name, crc = crc, sz = sz, loc_off = off})
-	}
-	cd_off := u32(len(out))
-	for r in recs {
-		cli_p1_put32(&out, 0x02014b50)
-		cli_p1_put16(&out, 20); cli_p1_put16(&out, 20)
-		cli_p1_put16(&out, 0); cli_p1_put16(&out, 0); cli_p1_put16(&out, 0); cli_p1_put16(&out, 0)
-		cli_p1_put32(&out, r.crc); cli_p1_put32(&out, r.sz); cli_p1_put32(&out, r.sz)
-		cli_p1_put16(&out, u16(len(r.name)))
-		cli_p1_put16(&out, 0); cli_p1_put16(&out, 0); cli_p1_put16(&out, 0); cli_p1_put16(&out, 0)
-		cli_p1_put32(&out, 0); cli_p1_put32(&out, r.loc_off)
-		append(&out, ..transmute([]u8)r.name)
-	}
-	cd_sz := u32(len(out)) - cd_off
-	cli_p1_put32(&out, 0x06054b50)
-	cli_p1_put16(&out, 0); cli_p1_put16(&out, 0)
-	cli_p1_put16(&out, u16(len(recs))); cli_p1_put16(&out, u16(len(recs)))
-	cli_p1_put32(&out, cd_sz); cli_p1_put32(&out, cd_off)
-	cli_p1_put16(&out, 0)
-	return out[:]
-}
+// OOXML/ODS helpers for hand-crafted spreadsheet fixtures (using `testkit.build_stored_zip`).
 
 @(private = "file")
 Test_Xlsx_Sheet :: struct {
@@ -101,7 +40,7 @@ make_test_xlsx :: proc(spec: Test_Xlsx_Spec) -> []u8 {
 	strings.write_string(&wb, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>`)
 	strings.write_string(&rels, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">`)
 
-	entries := make([dynamic]Zip_Entry); defer delete(entries)
+	entries := make([dynamic]testkit.Stored_Zip_Entry); defer delete(entries)
 	owned := make([dynamic]string); defer { for s in owned { delete(s) }; delete(owned) }
 
 	for s, idx in spec.sheets {
@@ -112,12 +51,12 @@ make_test_xlsx :: proc(spec: Test_Xlsx_Spec) -> []u8 {
 
 		ws_name := fmt.aprintf("xl/worksheets/sheet%d.xml", n); append(&owned, ws_name)
 		ws_xml := fmt.aprintf(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">%s</worksheet>`, s.body); append(&owned, ws_xml)
-		append(&entries, Zip_Entry{ws_name, ws_xml})
+		append(&entries, testkit.Stored_Zip_Entry{ws_name, ws_xml})
 
 		if s.rels != "" {
 			r_name := fmt.aprintf("xl/worksheets/_rels/sheet%d.xml.rels", n); append(&owned, r_name)
 			r_xml := fmt.aprintf(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">%s</Relationships>`, s.rels); append(&owned, r_xml)
-			append(&entries, Zip_Entry{r_name, r_xml})
+			append(&entries, testkit.Stored_Zip_Entry{r_name, r_xml})
 		}
 	}
 	strings.write_string(&wb, `</sheets>`)
@@ -128,27 +67,27 @@ make_test_xlsx :: proc(spec: Test_Xlsx_Spec) -> []u8 {
 
 	if spec.table_xml != "" {
 		strings.write_string(&ct, `<Override PartName="/xl/tables/table1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/>`)
-		append(&entries, Zip_Entry{"xl/tables/table1.xml", spec.table_xml})
+		append(&entries, testkit.Stored_Zip_Entry{"xl/tables/table1.xml", spec.table_xml})
 	}
 	if spec.comments_xml != "" {
 		strings.write_string(&ct, `<Override PartName="/xl/comments1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml"/>`)
-		append(&entries, Zip_Entry{"xl/comments1.xml", spec.comments_xml})
+		append(&entries, testkit.Stored_Zip_Entry{"xl/comments1.xml", spec.comments_xml})
 	}
 	if spec.vba_payload != "" {
 		fmt.sbprintf(&rels, `<Relationship Id="rId%d" Type="http://schemas.microsoft.com/office/2006/relationships/vbaProject" Target="vbaProject.bin"/>`, len(spec.sheets) + 1)
-		append(&entries, Zip_Entry{"xl/vbaProject.bin", spec.vba_payload})
+		append(&entries, testkit.Stored_Zip_Entry{"xl/vbaProject.bin", spec.vba_payload})
 	}
 	strings.write_string(&ct, `</Types>`)
 	strings.write_string(&rels, `</Relationships>`)
 
-	all := make([dynamic]Zip_Entry, 0, len(entries) + 3); defer delete(all)
+	all := make([dynamic]testkit.Stored_Zip_Entry, 0, len(entries) + 3); defer delete(all)
 	append(&all,
-		Zip_Entry{"[Content_Types].xml", strings.to_string(ct)},
-		Zip_Entry{"xl/workbook.xml", strings.to_string(wb)},
-		Zip_Entry{"xl/_rels/workbook.xml.rels", strings.to_string(rels)},
+		testkit.Stored_Zip_Entry{"[Content_Types].xml", strings.to_string(ct)},
+		testkit.Stored_Zip_Entry{"xl/workbook.xml", strings.to_string(wb)},
+		testkit.Stored_Zip_Entry{"xl/_rels/workbook.xml.rels", strings.to_string(rels)},
 	)
 	append(&all, ..entries[:])
-	return cli_p1_store_zip(all[:])
+	return testkit.build_stored_zip(all[:])
 }
 
 @(private = "file")
@@ -161,7 +100,7 @@ make_test_ods :: proc(spreadsheet_body: string) -> []u8 {
 		`</office:spreadsheet></office:body></office:document-content>`,
 	})
 	defer delete(content)
-	return cli_p1_store_zip({
+	return testkit.build_stored_zip({
 		{name = "mimetype", data = "application/vnd.oasis.opendocument.spreadsheet"},
 		{name = "content.xml", data = content},
 	})

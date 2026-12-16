@@ -102,11 +102,9 @@ unique_tmp_tag :: proc() -> (rv: u64, seq: u64) {
 }
 
 make_tmp_dir :: proc(t: ^testing.T, alloc := context.allocator) -> string {
-	base, ok := os.lookup_env("TMPDIR", alloc)
-	if !ok { base, ok = os.lookup_env("TEMP", alloc) }
-	if !ok { base, ok = os.lookup_env("TMP", alloc) }
-	if !ok || base == "" {
-		if ok { delete(base, alloc) }
+	base, terr := os.temp_dir(alloc)
+	if terr != nil || base == "" {
+		delete(base, alloc)
 		base = strings.clone("/tmp", alloc)
 	}
 	rv_buf: [16]u8
@@ -187,20 +185,9 @@ invoke_pipe_stdin :: proc(
 		pf := (^Pipe_Feed)(th.data)
 		cs := pf.chunk_size if pf.chunk_size > 0 else 64 * 1024
 		off := 0
-		if pf.first_chunk_size > 0 && len(pf.data) > 0 {
-			end := min(pf.first_chunk_size, len(pf.data))
-			n, werr := os.write(pf.w, pf.data[0:end])
-			if werr != nil || n <= 0 {
-				_ = os.close(pf.w)
-				return
-			}
-			off = n
-			if pf.chunk_delay > 0 && off < len(pf.data) {
-				time.sleep(pf.chunk_delay)
-			}
-		}
 		for off < len(pf.data) {
-			end := min(off + cs, len(pf.data))
+			step := pf.first_chunk_size if (off == 0 && pf.first_chunk_size > 0) else cs
+			end := min(off + step, len(pf.data))
 			n, werr := os.write(pf.w, pf.data[off:end])
 			if werr != nil || n <= 0 { break }
 			off += n

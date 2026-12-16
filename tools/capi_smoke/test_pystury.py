@@ -64,7 +64,15 @@ STURY_FACT_NAMESPACE = 1 << 12
 STURY_FACT_STYLE = 1 << 13
 STURY_FACT_NAME = 1 << 14
 STURY_FACT_CONTENT = 1 << 15
-STURY_FACT_ABSENT = 1 << 16
+STURY_FACT_FORMULA = 1 << 16
+STURY_FACT_MERGE = 1 << 17
+STURY_FACT_HIDDEN = 1 << 18
+STURY_FACT_ABSENT = 1 << 19
+STURY_FACT_TEMPLATE_SYNTAX = 1 << 20
+STURY_FACT_LINK = 1 << 21
+STURY_FACT_TABLE = 1 << 22
+STURY_FACT_DEFINED_NAME = 1 << 23
+STURY_FACT_AUTO_FILTER = 1 << 24
 
 STURY_OK = 0
 STURY_ERR_INVALID_ARG = 1
@@ -98,6 +106,19 @@ class SturyBudget(ctypes.Structure):
     ]
 
 
+class SturyBuildOpts(ctypes.Structure):
+    _fields_ = [
+        ("flags", ctypes.c_uint32),
+        ("budget", SturyBudget),
+        ("sheet_selector", ctypes.c_int32),
+        ("header_row", ctypes.c_uint32),
+        ("csv_delim", ctypes.c_uint8),
+        ("dups_policy", ctypes.c_uint8),
+        ("sheet_name", ctypes.c_char_p),
+        ("sheet_name_len", ctypes.c_size_t),
+    ]
+
+
 EMIT_FN = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t)
 JSONPATH_EMIT_FN = ctypes.CFUNCTYPE(
     ctypes.c_bool,
@@ -121,8 +142,6 @@ def bind_lib(path: str) -> ctypes.CDLL:
     # Version
     lib.stury_version.argtypes = []
     lib.stury_version.restype = cp
-    lib.stury_abi_version.argtypes = []
-    lib.stury_abi_version.restype = u32
 
     # Arena lifecycle
     lib.stury_arena_new.argtypes = []
@@ -145,9 +164,9 @@ def bind_lib(path: str) -> ctypes.CDLL:
     lib.stury_format_facts.restype = u32
 
     # Validate, build, inspect, write, convert
-    lib.stury_validate.argtypes = [vp, cp, sz, u32, bp]
+    lib.stury_validate.argtypes = [vp, cp, sz, u32, vp]
     lib.stury_validate.restype = SturyErr
-    lib.stury_build.argtypes = [vp, cp, sz, u32, bp, ctypes.POINTER(vp)]
+    lib.stury_build.argtypes = [vp, cp, sz, u32, vp, ctypes.POINTER(vp)]
     lib.stury_build.restype = SturyErr
     lib.stury_doc_free.argtypes = [vp]
     lib.stury_doc_free.restype = None
@@ -155,17 +174,26 @@ def bind_lib(path: str) -> ctypes.CDLL:
     lib.stury_doc_facts.restype = u32
     lib.stury_doc_node_count.argtypes = [vp]
     lib.stury_doc_node_count.restype = sz
-    lib.stury_write.argtypes = [vp, vp, u32, ctypes.POINTER(u8p), ctypes.POINTER(sz), ctypes.POINTER(u32)]
+    lib.stury_write.argtypes = [vp, vp, u32, vp, ctypes.POINTER(u8p), ctypes.POINTER(sz), ctypes.POINTER(u32)]
     lib.stury_write.restype = SturyErr
-    lib.stury_convert.argtypes = [vp, cp, sz, u32, u32, bp, ctypes.POINTER(u8p), ctypes.POINTER(sz), ctypes.POINTER(u32)]
-    lib.stury_convert.restype = SturyErr
 
     # Schema
-    lib.stury_schema_compile.argtypes = [vp, cp, sz, ctypes.POINTER(vp)]
+    lib.stury_schema_compile.argtypes = [vp, cp, sz, u32, ctypes.POINTER(vp)]
     lib.stury_schema_compile.restype = SturyErr
     lib.stury_schema_free.argtypes = [vp]
     lib.stury_schema_free.restype = None
-    lib.stury_schema_check.argtypes = [vp, vp, cp, sz, u32, bp, ctypes.POINTER(ctypes.c_bool)]
+    lib.stury_schema_check.argtypes = [
+        vp,
+        vp,
+        cp,
+        sz,
+        u32,
+        vp,
+        u32,
+        ctypes.POINTER(ctypes.c_bool),
+        ctypes.POINTER(u8p),
+        ctypes.POINTER(sz),
+    ]
     lib.stury_schema_check.restype = SturyErr
 
     # Overlay
@@ -175,17 +203,15 @@ def bind_lib(path: str) -> ctypes.CDLL:
     lib.stury_overlay_free.restype = None
     lib.stury_overlay_set_raw.argtypes = [vp, vp, cp, sz, cp, sz]
     lib.stury_overlay_set_raw.restype = SturyErr
-    lib.stury_overlay_set_string.argtypes = [vp, vp, cp, sz, cp, sz]
-    lib.stury_overlay_set_string.restype = SturyErr
-    lib.stury_overlay_set_int.argtypes = [vp, vp, cp, sz, ctypes.c_int64]
-    lib.stury_overlay_set_int.restype = SturyErr
+    lib.stury_overlay_set_json.argtypes = [vp, vp, cp, sz, cp, sz]
+    lib.stury_overlay_set_json.restype = SturyErr
     lib.stury_overlay_del_path.argtypes = [vp, vp, cp, sz]
     lib.stury_overlay_del_path.restype = SturyErr
     lib.stury_overlay_commit.argtypes = [
         vp,
         vp,
         u32,
-        ctypes.c_bool,
+        u32,
         ctypes.POINTER(u8p),
         ctypes.POINTER(sz),
         ctypes.POINTER(u32),
@@ -197,7 +223,7 @@ def bind_lib(path: str) -> ctypes.CDLL:
     lib.stury_jq_compile.restype = SturyErr
     lib.stury_jq_free.argtypes = [vp]
     lib.stury_jq_free.restype = None
-    lib.stury_jq_eval.argtypes = [vp, vp, cp, sz, u32, bp, EMIT_FN, vp]
+    lib.stury_jq_eval.argtypes = [vp, vp, cp, sz, u32, vp, EMIT_FN, vp]
     lib.stury_jq_eval.restype = SturyErr
 
     # JSONPath
@@ -213,11 +239,30 @@ def bind_lib(path: str) -> ctypes.CDLL:
     lib.stury_sql_compile.restype = SturyErr
     lib.stury_sql_free.argtypes = [vp]
     lib.stury_sql_free.restype = None
-    lib.stury_sql_eval.argtypes = [vp, vp, cp, sz, u32, bp, EMIT_FN, vp]
+    lib.stury_sql_eval.argtypes = [vp, vp, cp, sz, u32, vp, EMIT_FN, vp]
     lib.stury_sql_eval.restype = SturyErr
 
     return lib
 
+
+
+def _test_convert(lib, arena, src, n, from_fmt, to_fmt, ro, wo, out, out_len, dropped):
+    doc = ctypes.c_void_p()
+    err = lib.stury_build(arena, src, n, from_fmt, ro, ctypes.byref(doc))
+    if err.code != STURY_OK:
+        return err
+    try:
+        return lib.stury_write(arena, doc, to_fmt, wo, out, out_len, dropped)
+    finally:
+        lib.stury_doc_free(doc)
+
+def _test_set_string(lib, arena, ov, ptr, plen, val, vlen):
+    js = b"\"" + val[:vlen].replace(b"\\", b"\\\\").replace(b"\"", b"\\\"") + b"\""
+    return lib.stury_overlay_set_json(arena, ov, ptr, plen, js, len(js))
+
+def _test_set_int(lib, arena, ov, ptr, plen, val):
+    js = str(val).encode("ascii")
+    return lib.stury_overlay_set_json(arena, ov, ptr, plen, js, len(js))
 
 def run_smoke(lib_path: str) -> None:
     # 1. Verify ABI layout matches stury.h / capi.odin asserts
@@ -230,7 +275,6 @@ def run_smoke(lib_path: str) -> None:
     lib = bind_lib(lib_path)
 
     assert lib.stury_version() == b"0.4.5", f"unexpected stury_version: {lib.stury_version()!r}"
-    assert lib.stury_abi_version() == 1, f"unexpected stury_abi_version: {lib.stury_abi_version()!r}"
 
     arena = lib.stury_arena_new()
     assert arena, "stury_arena_new returned NULL"
@@ -280,9 +324,9 @@ def run_smoke(lib_path: str) -> None:
         assert err.at != STURY_NO_BYTE
         assert err.message
 
-        depth_budget = SturyBudget(depth=2)
+        depth_opts = SturyBuildOpts(budget=SturyBudget(depth=2))
         nested = b"[[[[1]]]]"
-        err = lib.stury_validate(arena, nested, len(nested), STURY_FORMAT_JSON, ctypes.byref(depth_budget))
+        err = lib.stury_validate(arena, nested, len(nested), STURY_FORMAT_JSON, ctypes.byref(depth_opts))
         assert err.code == STURY_ERR_BUDGET
 
         # 4. Build, inspect, write (with dropped comment fact), free
@@ -298,7 +342,7 @@ def run_smoke(lib_path: str) -> None:
         out_len = ctypes.c_size_t()
         dropped = ctypes.c_uint32()
         err = lib.stury_write(
-            arena, doc, STURY_FORMAT_JSON, ctypes.byref(out_p), ctypes.byref(out_len), ctypes.byref(dropped)
+            arena, doc, STURY_FORMAT_JSON, None, ctypes.byref(out_p), ctypes.byref(out_len), ctypes.byref(dropped)
         )
         assert err.code == STURY_OK
         written = ctypes.string_at(out_p, out_len.value)
@@ -311,14 +355,14 @@ def run_smoke(lib_path: str) -> None:
         err = lib.stury_overlay_new(arena, doc, ctypes.byref(ov))
         assert err.code == STURY_OK and ov.value
         try:
-            assert lib.stury_overlay_set_string(arena, ov, b"/user/name", 10, b"ada", 3).code == STURY_OK
-            assert lib.stury_overlay_set_int(arena, ov, b"/user/age", 9, 36).code == STURY_OK
+            assert _test_set_string(lib, arena, ov, b"/user/name", 10, b"ada", 3).code == STURY_OK
+            assert _test_set_int(lib, arena, ov, b"/user/age", 9, 36).code == STURY_OK
             assert lib.stury_overlay_set_raw(arena, ov, b"/items/1", 8, b"[9,8]", 5).code == STURY_OK
             assert lib.stury_overlay_del_path(arena, ov, b"/items/2", 8).code == STURY_OK
 
             lib.stury_arena_reset(arena)
             err = lib.stury_overlay_commit(
-                arena, ov, STURY_FORMAT_UNKNOWN, False, ctypes.byref(out_p), ctypes.byref(out_len), ctypes.byref(dropped)
+                arena, ov, STURY_FORMAT_UNKNOWN, 0, ctypes.byref(out_p), ctypes.byref(out_len), ctypes.byref(dropped)
             )
             assert err.code == STURY_OK
             committed = ctypes.string_at(out_p, out_len.value)
@@ -331,15 +375,16 @@ def run_smoke(lib_path: str) -> None:
             lib.stury_overlay_free(ov)
             lib.stury_doc_free(doc)
 
-        # 6. Cross-format conversion (TOML -> JSON -> CBOR -> JSON, CSV -> JSON, sparse JSON -> CSV bit 16)
+        # 6. Cross-format conversion (TOML -> JSON -> CBOR -> JSON, CSV -> JSON, sparse JSON -> CSV bit 19)
         lib.stury_arena_reset(arena)
         toml_in = b'# cfg\nhost = "db"\nport = 5432\n'
-        err = lib.stury_convert(
+        err = _test_convert(lib, 
             arena,
             toml_in,
             len(toml_in),
             STURY_FORMAT_TOML_1_0,
             STURY_FORMAT_JSON,
+            None,
             None,
             ctypes.byref(out_p),
             ctypes.byref(out_len),
@@ -350,12 +395,13 @@ def run_smoke(lib_path: str) -> None:
         assert json_bytes == b'{"host":"db","port":5432}'
         assert (dropped.value & STURY_FACT_COMMENT) != 0
 
-        err = lib.stury_convert(
+        err = _test_convert(lib, 
             arena,
             json_bytes,
             len(json_bytes),
             STURY_FORMAT_JSON,
             STURY_FORMAT_CBOR,
+            None,
             None,
             ctypes.byref(out_p),
             ctypes.byref(out_len),
@@ -364,12 +410,13 @@ def run_smoke(lib_path: str) -> None:
         assert err.code == STURY_OK and out_len.value > 0
         cbor_bytes = ctypes.string_at(out_p, out_len.value)
 
-        err = lib.stury_convert(
+        err = _test_convert(lib, 
             arena,
             cbor_bytes,
             len(cbor_bytes),
             STURY_FORMAT_CBOR,
             STURY_FORMAT_JSON,
+            None,
             None,
             ctypes.byref(out_p),
             ctypes.byref(out_len),
@@ -379,12 +426,13 @@ def run_smoke(lib_path: str) -> None:
         assert ctypes.string_at(out_p, out_len.value) == json_bytes
 
         csv_in = b"k,v\na,1\nb,2\n"
-        err = lib.stury_convert(
+        err = _test_convert(lib, 
             arena,
             csv_in,
             len(csv_in),
             STURY_FORMAT_CSV,
             STURY_FORMAT_JSON,
+            None,
             None,
             ctypes.byref(out_p),
             ctypes.byref(out_len),
@@ -394,12 +442,13 @@ def run_smoke(lib_path: str) -> None:
         assert b'"a"' in ctypes.string_at(out_p, out_len.value)
 
         sparse_json = b'[{"a":1,"b":2},{"a":3}]'
-        err = lib.stury_convert(
+        err = _test_convert(lib, 
             arena,
             sparse_json,
             len(sparse_json),
             STURY_FORMAT_JSON,
             STURY_FORMAT_CSV,
+            None,
             None,
             ctypes.byref(out_p),
             ctypes.byref(out_len),
@@ -414,27 +463,27 @@ def run_smoke(lib_path: str) -> None:
             b'"properties":{"host":{"type":"string","minLength":1},"port":{"type":"integer","minimum":1}}}'
         )
         schema = ctypes.c_void_p()
-        err = lib.stury_schema_compile(arena, schema_src, len(schema_src), ctypes.byref(schema))
+        err = lib.stury_schema_compile(arena, schema_src, len(schema_src), 0, ctypes.byref(schema))
         assert err.code == STURY_OK and schema.value
         try:
             valid = ctypes.c_bool(False)
             assert (
                 lib.stury_schema_check(
-                    arena, schema, json_bytes, len(json_bytes), STURY_FORMAT_JSON, None, ctypes.byref(valid)
+                    arena, schema, json_bytes, len(json_bytes), STURY_FORMAT_JSON, None, 0, ctypes.byref(valid), None, None
                 ).code
                 == STURY_OK
                 and valid.value
             )
             assert (
                 lib.stury_schema_check(
-                    arena, schema, toml_in, len(toml_in), STURY_FORMAT_TOML_1_0, None, ctypes.byref(valid)
+                    arena, schema, toml_in, len(toml_in), STURY_FORMAT_TOML_1_0, None, 0, ctypes.byref(valid), None, None
                 ).code
                 == STURY_OK
                 and valid.value
             )
             assert (
                 lib.stury_schema_check(
-                    arena, schema, cbor_bytes, len(cbor_bytes), STURY_FORMAT_CBOR, None, ctypes.byref(valid)
+                    arena, schema, cbor_bytes, len(cbor_bytes), STURY_FORMAT_CBOR, None, 0, ctypes.byref(valid), None, None
                 ).code
                 == STURY_OK
                 and valid.value
@@ -442,7 +491,7 @@ def run_smoke(lib_path: str) -> None:
 
             bad_port = b'{"host":"db","port":0}'
             err = lib.stury_schema_check(
-                arena, schema, bad_port, len(bad_port), STURY_FORMAT_JSON, None, ctypes.byref(valid)
+                arena, schema, bad_port, len(bad_port), STURY_FORMAT_JSON, None, 0, ctypes.byref(valid), None, None
             )
             assert err.code == STURY_ERR_SCHEMA_INVALID and not valid.value
         finally:
@@ -553,7 +602,7 @@ def run_smoke(lib_path: str) -> None:
         assert (lib.stury_doc_facts(ydoc) & STURY_FACT_COMMENT) != 0
         try:
             err = lib.stury_write(
-                arena, ydoc, STURY_FORMAT_MSGPACK_COMPACT, ctypes.byref(out_p), ctypes.byref(out_len), ctypes.byref(dropped)
+                arena, ydoc, STURY_FORMAT_MSGPACK_COMPACT, None, ctypes.byref(out_p), ctypes.byref(out_len), ctypes.byref(dropped)
             )
             assert err.code == STURY_OK and out_len.value > 0
             mp_bytes = ctypes.string_at(out_p, out_len.value)
@@ -563,10 +612,10 @@ def run_smoke(lib_path: str) -> None:
             yov = ctypes.c_void_p()
             assert lib.stury_overlay_new(arena, ydoc, ctypes.byref(yov)).code == STURY_OK
             try:
-                assert lib.stury_overlay_set_int(arena, yov, b"/port", 5, 5433).code == STURY_OK
+                assert _test_set_int(lib, arena, yov, b"/port", 5, 5433).code == STURY_OK
                 assert (
                     lib.stury_overlay_commit(
-                        arena, yov, STURY_FORMAT_UNKNOWN, False, ctypes.byref(out_p), ctypes.byref(out_len), None
+                        arena, yov, STURY_FORMAT_UNKNOWN, 0, ctypes.byref(out_p), ctypes.byref(out_len), None
                     ).code
                     == STURY_OK
                 )
@@ -580,12 +629,13 @@ def run_smoke(lib_path: str) -> None:
         # YAML merge key dialect
         yaml_merge_in = b"base: &b\n  x: 1\nchild:\n  <<: *b\n  y: 2\n"
         assert (
-            lib.stury_convert(
+            _test_convert(lib, 
                 arena,
                 yaml_merge_in,
                 len(yaml_merge_in),
                 STURY_FORMAT_YAML_MERGE,
                 STURY_FORMAT_JSON,
+                None,
                 None,
                 ctypes.byref(out_p),
                 ctypes.byref(out_len),
@@ -607,7 +657,7 @@ def run_smoke(lib_path: str) -> None:
         try:
             assert (
                 lib.stury_write(
-                    arena, mdoc, STURY_FORMAT_JSON, ctypes.byref(out_p), ctypes.byref(out_len), None
+                    arena, mdoc, STURY_FORMAT_JSON, None, ctypes.byref(out_p), ctypes.byref(out_len), None
                 ).code
                 == STURY_OK
             )
@@ -616,22 +666,23 @@ def run_smoke(lib_path: str) -> None:
             mov = ctypes.c_void_p()
             assert lib.stury_overlay_new(arena, mdoc, ctypes.byref(mov)).code == STURY_OK
             try:
-                assert lib.stury_overlay_set_int(arena, mov, b"/port", 5, 6432).code == STURY_OK
+                assert _test_set_int(lib, arena, mov, b"/port", 5, 6432).code == STURY_OK
                 assert (
                     lib.stury_overlay_commit(
-                        arena, mov, STURY_FORMAT_MSGPACK_COMPACT, False, ctypes.byref(out_p), ctypes.byref(out_len), None
+                        arena, mov, STURY_FORMAT_MSGPACK_COMPACT, 0, ctypes.byref(out_p), ctypes.byref(out_len), None
                     ).code
                     == STURY_OK
                 )
                 mp_edited = ctypes.string_at(out_p, out_len.value)
                 assert lib.stury_validate(arena, mp_edited, len(mp_edited), STURY_FORMAT_MSGPACK_COMPACT, None).code == STURY_OK
                 assert (
-                    lib.stury_convert(
+                    _test_convert(lib, 
                         arena,
                         mp_edited,
                         len(mp_edited),
                         STURY_FORMAT_MSGPACK,
                         STURY_FORMAT_JSON,
+                        None,
                         None,
                         ctypes.byref(out_p),
                         ctypes.byref(out_len),
@@ -659,14 +710,14 @@ def run_smoke(lib_path: str) -> None:
         try:
             assert (
                 lib.stury_write(
-                    arena, hdoc, STURY_FORMAT_HTML, ctypes.byref(out_p), ctypes.byref(out_len), None
+                    arena, hdoc, STURY_FORMAT_HTML, None, ctypes.byref(out_p), ctypes.byref(out_len), None
                 ).code
                 == STURY_OK
             )
             assert ctypes.string_at(out_p, out_len.value) == html_in
             assert (
                 lib.stury_write(
-                    arena, hdoc, STURY_FORMAT_JSON, ctypes.byref(out_p), ctypes.byref(out_len), None
+                    arena, hdoc, STURY_FORMAT_JSON, None, ctypes.byref(out_p), ctypes.byref(out_len), None
                 ).code
                 == STURY_OK
             )
@@ -686,10 +737,10 @@ def run_smoke(lib_path: str) -> None:
             fov = ctypes.c_void_p()
             assert lib.stury_overlay_new(arena, fdoc, ctypes.byref(fov)).code == STURY_OK
             try:
-                assert lib.stury_overlay_set_string(arena, fov, b"/div/p", 6, b"grace", 5).code == STURY_OK
+                assert _test_set_string(lib, arena, fov, b"/div/p", 6, b"grace", 5).code == STURY_OK
                 assert (
                     lib.stury_overlay_commit(
-                        arena, fov, STURY_FORMAT_HTML_FRAGMENT, False, ctypes.byref(out_p), ctypes.byref(out_len), None
+                        arena, fov, STURY_FORMAT_HTML_FRAGMENT, 0, ctypes.byref(out_p), ctypes.byref(out_len), None
                     ).code
                     == STURY_OK
                 )
@@ -739,12 +790,13 @@ def run_smoke(lib_path: str) -> None:
             lib.stury_jsonpath_free(q_jp)
 
         # 11. NULL arena rejection on output-allocating call
-        err = lib.stury_convert(
+        err = _test_convert(lib, 
             None,
             json_bytes,
             len(json_bytes),
             STURY_FORMAT_JSON,
             STURY_FORMAT_TOML_1_0,
+            None,
             None,
             ctypes.byref(out_p),
             ctypes.byref(out_len),

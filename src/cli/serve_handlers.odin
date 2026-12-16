@@ -64,23 +64,6 @@ handle_stats :: proc(srv: ^Serve_State, w: ^Serve_Writer, id_raw: string, alloc:
 }
 
 @(private = "file", optimization_mode = "favor_size")
-reject_non_empty_opts :: proc(doc: ^tape.Document, opts_node: tape.Node_Index, kind_label: string, alloc: runtime.Allocator) -> string {
-	r := tape.Reader{doc = doc}
-	och, _, ocerr := tape.children(r, opts_node, alloc, .Group)
-	if ocerr != nil {
-		return strings.clone(`invalid "opts" object`, alloc)
-	}
-	defer tape.destroy_children(&och)
-	ock, _, op := tape.next_child(r, &och, .Group)
-	if op != .Found {
-		return ""
-	}
-	ok_name, _ := decode_node_str(doc, ock, alloc)
-	defer delete(ok_name, alloc)
-	return fmt.aprintf(`unknown compile option %q for %s`, ok_name, kind_label, allocator = alloc)
-}
-
-@(private = "file", optimization_mode = "favor_size")
 serve_parse_compile_vars :: proc(doc: ^tape.Document, arr_node: tape.Node_Index, dst: ^[dynamic]string, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) -> bool {
 	if doc.nodes[arr_node].kind != .Array {
 		serve_write_error(w, id_raw, "INVALID_REQUEST", `"opts.vars" must be an array of strings`, alloc = alloc)
@@ -97,7 +80,7 @@ serve_parse_compile_vars :: proc(doc: ^tape.Document, arr_node: tape.Node_Index,
 		_, vnode, vp := tape.next_child(r, &vch, .Group)
 		if vp != .Found { break }
 		vn, vnok := decode_node_str(doc, vnode, alloc)
-		if !vnok || !is_jq_ident(vn) {
+		if !vnok || !engine.is_simple_ident(vn) {
 			delete(vn, alloc)
 			serve_write_error(w, id_raw, "INVALID_REQUEST", `"opts.vars" entries must be valid variable names`, alloc = alloc)
 			return false
@@ -137,13 +120,9 @@ SERVE_COMPILE_SCHEMA_OPTS := [?]Serve_Field_Bit{
 
 @(private, optimization_mode = "favor_size")
 handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) {
-	r := tape.Reader{doc = doc}
-	ch, _, cerr := tape.children(r, tape.ROOT, alloc, .Group)
-	if cerr != nil {
-		serve_write_error(w, id_raw, "INVALID_REQUEST", "failed to inspect request", alloc = alloc)
-		return
-	}
-	defer tape.destroy_children(&ch)
+	it, iok := serve_obj_open(doc, tape.ROOT, w, id_raw, "failed to inspect request", alloc)
+	if !iok { return }
+	defer serve_obj_close(&it)
 
 	kind_str := ""
 	has_kind, has_source, has_opts := false, false, false
@@ -152,15 +131,9 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 	defer delete(kind_str, alloc)
 
 	for {
-		ck, cv, p := tape.next_child(r, &ch, .Group)
-		if p != .Found { break }
-		k, kok := decode_node_str(doc, ck, alloc)
-		if !kok {
-			serve_write_error(w, id_raw, "INVALID_REQUEST", "invalid request key", alloc = alloc)
-			return
-		}
-		defer delete(k, alloc)
-		if _, cok := serve_claim_field(SERVE_COMPILE_FIELDS[:], &seen, k, w, id_raw, alloc); !cok { return }
+		k, cv, more, ok := serve_req_next_field(&it, nil, SERVE_COMPILE_FIELDS[:], &seen, w, id_raw)
+		if !ok { return }
+		if !more { break }
 		switch k {
 		case "kind":
 			s, sok := serve_field_str(doc, cv, "kind", w, id_raw, alloc)
@@ -193,94 +166,46 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 	defer if em != "" { delete(em, alloc) }
 
 	switch kind_str {
-	case "jq":
+	case "jq", "jsonpath", "sql":
 		src, sok := decode_node_str(doc, source_node, alloc)
 		if !sok {
-			serve_write_error(w, id_raw, "INVALID_REQUEST", `"source" must be a string for kind "jq"`, alloc = alloc)
+			serve_write_errorf(w, id_raw, "INVALID_REQUEST", alloc, `"source" must be a string for kind %q`, kind_str)
 			return
 		}
 		defer delete(src, alloc)
+		null_missing := false
 		vars := make([dynamic]string, alloc)
 		defer {
 			for v in vars { delete(v, alloc) }
 			delete(vars)
 		}
 		if has_opts {
-			och, _, ocerr := tape.children(r, opts_node, alloc, .Group)
-			if ocerr != nil {
-				serve_write_error(w, id_raw, "INVALID_REQUEST", `invalid "opts" object`, alloc = alloc)
-				return
-			}
-			defer tape.destroy_children(&och)
+			oit, oiok := serve_obj_open(doc, opts_node, w, id_raw, `invalid "opts" object`, alloc)
+			if !oiok { return }
+			defer serve_obj_close(&oit)
 			oseen: u32
+			fields := SERVE_COMPILE_SQL_OPTS[:1] if kind_str == "jq" else (SERVE_COMPILE_SQL_OPTS[:] if kind_str == "sql" else nil)
+			unk_fmt := `unknown compile option %q for jq` if kind_str == "jq" else (`unknown compile option %q for sql` if kind_str == "sql" else `unknown compile option %q for jsonpath`)
+			dup_fmt := `duplicate option %q` if kind_str == "jq" else `duplicate compile option %q`
 			for {
-				ock, ocv, op := tape.next_child(r, &och, .Group)
-				if op != .Found { break }
-				ok_name, ok_ok := decode_node_str(doc, ock, alloc)
-				if !ok_ok { serve_write_error(w, id_raw, "INVALID_REQUEST", `invalid key in "opts"`, alloc = alloc); return }
-				defer delete(ok_name, alloc)
-				if _, cok := serve_claim_field(SERVE_COMPILE_SQL_OPTS[:1], &oseen, ok_name, w, id_raw, alloc, `unknown compile option %q for jq`, `duplicate option %q`); !cok { return }
-				if !serve_parse_compile_vars(doc, ocv, &vars, w, id_raw, alloc) { return }
-			}
-			base_sort.ordered(vars[:])
-		}
-		entry, cached, ec, em, el, ecol = serve_compile_or_get_jq(srv, src, vars[:], alloc)
-
-	case "jsonpath":
-		src, sok := decode_node_str(doc, source_node, alloc)
-		if !sok {
-			serve_write_error(w, id_raw, "INVALID_REQUEST", `"source" must be a string for kind "jsonpath"`, alloc = alloc)
-			return
-		}
-		defer delete(src, alloc)
-		if has_opts {
-			if oerr := reject_non_empty_opts(doc, opts_node, kind_str, alloc); oerr != "" {
-				defer delete(oerr, alloc)
-				serve_write_error(w, id_raw, "INVALID_REQUEST", oerr, alloc = alloc)
-				return
-			}
-		}
-		entry, cached, ec, em, el, ecol = serve_compile_or_get_jsonpath(srv, src, alloc)
-
-	case "sql":
-		src, sok := decode_node_str(doc, source_node, alloc)
-		if !sok {
-			serve_write_error(w, id_raw, "INVALID_REQUEST", `"source" must be a string for kind "sql"`, alloc = alloc)
-			return
-		}
-		defer delete(src, alloc)
-		null_missing := false
-		svars := make([dynamic]string, alloc)
-		defer {
-			for v in svars { delete(v, alloc) }
-			delete(svars)
-		}
-		if has_opts {
-			och, _, ocerr := tape.children(r, opts_node, alloc, .Group)
-			if ocerr != nil {
-				serve_write_error(w, id_raw, "INVALID_REQUEST", `invalid "opts" object`, alloc = alloc)
-				return
-			}
-			defer tape.destroy_children(&och)
-			oseen: u32
-			for {
-				ock, ocv, op := tape.next_child(r, &och, .Group)
-				if op != .Found { break }
-				ok_name, ok_ok := decode_node_str(doc, ock, alloc)
-				if !ok_ok { serve_write_error(w, id_raw, "INVALID_REQUEST", `invalid key in "opts"`, alloc = alloc); return }
-				defer delete(ok_name, alloc)
-				if _, cok := serve_claim_field(SERVE_COMPILE_SQL_OPTS[:], &oseen, ok_name, w, id_raw, alloc, `unknown compile option %q for sql`, `duplicate compile option %q`); !cok { return }
+				ok_name, ocv, more, ok := serve_req_next_field(&oit, nil, fields, &oseen, w, id_raw, key_err = `invalid key in "opts"`, unknown_fmt = unk_fmt, dup_fmt = dup_fmt)
+				if !ok { return }
+				if !more { break }
 				if ok_name == "null_missing_columns" {
 					b, bok := serve_field_bool(doc, ocv, "opts.null_missing_columns", w, id_raw, alloc)
 					if !bok { return }
 					null_missing = b
 				} else {
-					if !serve_parse_compile_vars(doc, ocv, &svars, w, id_raw, alloc) { return }
+					if !serve_parse_compile_vars(doc, ocv, &vars, w, id_raw, alloc) { return }
 				}
 			}
-			base_sort.ordered(svars[:])
+			base_sort.ordered(vars[:])
 		}
-		entry, cached, ec, em, el, ecol = serve_compile_or_get_sql(srv, src, alloc, null_missing_columns = null_missing, var_names = svars[:])
+		switch kind_str {
+		case "jq":       entry, cached, ec, em, el, ecol = serve_compile_or_get_jq(srv, src, vars[:], alloc)
+		case "jsonpath": entry, cached, ec, em, el, ecol = serve_compile_or_get_jsonpath(srv, src, alloc)
+		case "sql":      entry, cached, ec, em, el, ecol = serve_compile_or_get_sql(srv, src, alloc, null_missing_columns = null_missing, var_names = vars[:])
+		}
 
 	case "schema":
 		sfmt := Serve_Schema_Fmt.Json
@@ -288,44 +213,22 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 		format_assert := srv.o.format_assert
 		dups := srv.o.dups
 		if has_opts {
-			och, _, ocerr := tape.children(r, opts_node, alloc, .Group)
-			if ocerr != nil {
-				serve_write_error(w, id_raw, "INVALID_REQUEST", `invalid "opts" object`, alloc = alloc)
-				return
-			}
-			defer tape.destroy_children(&och)
+			oit, oiok := serve_obj_open(doc, opts_node, w, id_raw, `invalid "opts" object`, alloc)
+			if !oiok { return }
+			defer serve_obj_close(&oit)
 			oseen: u32
 			for {
-				ock, ocv, op := tape.next_child(r, &och, .Group)
-				if op != .Found { break }
-				ok_name, ok_ok := decode_node_str(doc, ock, alloc)
-				if !ok_ok { serve_write_error(w, id_raw, "INVALID_REQUEST", `invalid key in "opts"`, alloc = alloc); return }
-				defer delete(ok_name, alloc)
-				if _, cok := serve_claim_field(SERVE_COMPILE_SCHEMA_OPTS[:], &oseen, ok_name, w, id_raw, alloc, `unknown compile option %q for schema`, `duplicate compile option %q`); !cok { return }
+				ok_name, ocv, more, ok := serve_req_next_field(&oit, nil, SERVE_COMPILE_SCHEMA_OPTS[:], &oseen, w, id_raw, key_err = `invalid key in "opts"`, unknown_fmt = `unknown compile option %q for schema`, dup_fmt = `duplicate compile option %q`)
+				if !ok { return }
+				if !more { break }
 				switch ok_name {
 				case "schema_format":
-					s, sok := serve_field_str(doc, ocv, "opts.schema_format", w, id_raw, alloc)
-					if !sok { return }
-					defer delete(s, alloc)
-					sf, sfok := parse_schema_fmt(s)
-					if !sfok {
-						msg := fmt.aprintf(`unsupported schema_format %q`, s, allocator = alloc)
-						defer delete(msg, alloc)
-						serve_write_error(w, id_raw, "UNSUPPORTED_FORMAT", msg, alloc = alloc)
-						return
-					}
+					sf, sfok := serve_field_schema_fmt(doc, ocv, "opts.schema_format", w, id_raw, alloc)
+					if !sfok { return }
 					sfmt = sf
 				case "draft", "schema_draft":
-					s, sok := serve_field_str(doc, ocv, "opts.draft", w, id_raw, alloc)
-					if !sok { return }
-					defer delete(s, alloc)
-					dv, dok := parse_draft_str(s)
-					if !dok {
-						msg := fmt.aprintf(`invalid schema draft %q`, s, allocator = alloc)
-						defer delete(msg, alloc)
-						serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
-						return
-					}
+					dv, dok := serve_field_draft(doc, ocv, "opts.draft", w, id_raw, alloc)
+					if !dok { return }
 					draft = dv
 				case "format_assert":
 					b, bok := serve_field_bool(doc, ocv, "opts.format_assert", w, id_raw, alloc)
@@ -358,9 +261,7 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 		entry, cached, ec, em, el, ecol = serve_compile_or_get_schema(srv, src_str, sfmt, draft, format_assert, dups, srv.budget, alloc)
 
 	case:
-		msg := fmt.aprintf(`invalid compile kind %q (expected jq, jsonpath, sql, or schema)`, kind_str, allocator = alloc)
-		defer delete(msg, alloc)
-		serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
+		serve_write_errorf(w, id_raw, "INVALID_REQUEST", alloc, `invalid compile kind %q (expected jq, jsonpath, sql, or schema)`, kind_str)
 		return
 	}
 
@@ -371,8 +272,8 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 	defer serve_cache_entry_release(entry)
 
 	sb := serve_ok_begin(id_raw, 64, alloc)
-	fmt.sbprintf(&sb, `"key":"%s","cached":%s`, string(entry.key_hex[:]), "true" if cached else "false")
-	serve_ok_finish(w, &sb)
+	fmt.sbprintf(&sb, `"key":"%s"`, string(entry.key_hex[:]))
+	serve_ok_finish_cached(w, &sb, cached)
 }
 
 // ---- Query execution
@@ -449,9 +350,8 @@ serve_query_emit_cb :: proc(ctx: rawptr, json_bytes: []u8) -> bool {
 		} else {
 			doc, berr := engine.build(json_bytes, engine.spec_of_id(.Json), {budget = em.budget}, em.balloc)
 			if berr != nil {
-				if (em.bguard != nil && sync.atomic_load(&em.bguard.exceeded) != 0) || is_tape_exceeded(berr) {
-					em.oom = true
-				} else if _, is_a := berr.(runtime.Allocator_Error); is_a {
+				_, is_a := berr.(runtime.Allocator_Error)
+				if locked_allocator_exceeded(em.bguard) || is_tape_exceeded(berr) || is_a {
 					em.oom = true
 				} else {
 					em.fmt_err_msg = strings.clone("failed to decode emitted value for output format", em.alloc)
@@ -473,9 +373,8 @@ serve_query_emit_cb :: proc(ctx: rawptr, json_bytes: []u8) -> bool {
 				return false
 			}
 			if werr != nil {
-				if em.bguard != nil && sync.atomic_load(&em.bguard.exceeded) != 0 {
-					em.oom = true
-				} else if _, is_a := werr.(runtime.Allocator_Error); is_a {
+				_, is_a := werr.(runtime.Allocator_Error)
+				if locked_allocator_exceeded(em.bguard) || is_a {
 					em.oom = true
 				} else {
 					em.fmt_err_msg = write_error_string_ctx(werr, &doc, em.to_spec, em.alloc)
@@ -595,9 +494,7 @@ serve_try_parse_sheet_field :: proc(
 	_, m, dup := serve_match_field_bit(SERVE_SHEET_FIELDS[:], &ss.seen, k)
 	if !m { return false, true }
 	if dup {
-		msg := fmt.aprintf("duplicate field %q", k, allocator = alloc)
-		defer delete(msg, alloc)
-		serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
+		serve_write_errorf(w, id_raw, "INVALID_REQUEST", alloc, "duplicate field %q", k)
 		return true, false
 	}
 	ss.any_set = true
@@ -608,15 +505,8 @@ serve_try_parse_sheet_field :: proc(
 	}
 	switch k {
 	case "sheet", "table", "range", "defined_name":
-		s, sok := serve_field_str(doc, cv, k, w, id_raw, alloc)
+		s, sok := serve_field_nonempty_str(doc, cv, k, w, id_raw, alloc)
 		if !sok { return true, false }
-		if len(s) == 0 {
-			delete(s, alloc)
-			msg := fmt.aprintf("%q must be a non-empty string", k, allocator = alloc)
-			defer delete(msg, alloc)
-			serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
-			return true, false
-		}
 		if k == "range" && !engine.is_valid_a1_range(s) {
 			delete(s, alloc)
 			serve_write_error(w, id_raw, "INVALID_REQUEST", `invalid "range" A1 syntax`, alloc = alloc)
@@ -632,11 +522,6 @@ serve_try_parse_sheet_field :: proc(
 		case "defined_name": ss.so.selector = .Defined_Name
 		}
 		ss.sel_cnt += 1
-	case "all_sheets":
-		b, bok := serve_field_bool(doc, cv, k, w, id_raw, alloc)
-		if !bok { return true, false }
-		ss.so.all_sheets = b
-		if b { ss.sel_cnt += 1 }
 	case "header_row":
 		v, vok := decode_node_i64(doc, cv)
 		if !vok || v < 1 || v > i64(max(u16)) {
@@ -644,26 +529,19 @@ serve_try_parse_sheet_field :: proc(
 			return true, false
 		}
 		ss.so.header_row = u16(v)
-	case "skip_hidden_sheets":
+	case "all_sheets", "skip_hidden_sheets", "skip_hidden_rows", "skip_hidden_cols", "fill_merged", "no_header":
 		b, bok := serve_field_bool(doc, cv, k, w, id_raw, alloc)
 		if !bok { return true, false }
-		if b { ss.so.flags += {.Skip_Hidden_Sheets} }
-	case "skip_hidden_rows":
-		b, bok := serve_field_bool(doc, cv, k, w, id_raw, alloc)
-		if !bok { return true, false }
-		if b { ss.so.flags += {.Skip_Hidden_Rows} }
-	case "skip_hidden_cols":
-		b, bok := serve_field_bool(doc, cv, k, w, id_raw, alloc)
-		if !bok { return true, false }
-		if b { ss.so.flags += {.Skip_Hidden_Cols} }
-	case "fill_merged":
-		b, bok := serve_field_bool(doc, cv, k, w, id_raw, alloc)
-		if !bok { return true, false }
-		if b { ss.so.flags += {.Fill_Merged} }
-	case "no_header":
-		b, bok := serve_field_bool(doc, cv, k, w, id_raw, alloc)
-		if !bok { return true, false }
-		ss.so.no_header = b
+		switch k {
+		case "all_sheets":
+			ss.so.all_sheets = b
+			if b { ss.sel_cnt += 1 }
+		case "skip_hidden_sheets": if b { ss.so.flags += {.Skip_Hidden_Sheets} }
+		case "skip_hidden_rows":   if b { ss.so.flags += {.Skip_Hidden_Rows} }
+		case "skip_hidden_cols":   if b { ss.so.flags += {.Skip_Hidden_Cols} }
+		case "fill_merged":        if b { ss.so.flags += {.Fill_Merged} }
+		case "no_header":          ss.so.no_header = b
+		}
 	}
 	return true, true
 }
@@ -677,35 +555,48 @@ serve_apply_sheet_opts :: proc(
 	w: ^Serve_Writer,
 	id_raw: string,
 	alloc: runtime.Allocator,
+	sp2: engine.Spec = nil,
+	ro2: ^tape.Options = nil,
 ) -> bool {
 	if !ss.any_set { return true }
 	if ss.sel_cnt > 1 {
 		serve_write_error(w, id_raw, "INVALID_REQUEST", `"sheet", "table", "range", "defined_name", and "all_sheets" are mutually exclusive`, alloc = alloc)
 		return false
 	}
-	if fe, ok := engine.entry_of_spec(sp); ok {
-		if fe.family == .Sheet {
-			ro.format = ss.so
-			if ss.so.all_sheets && fr != nil {
-				fr^ = .Single
-			}
-			return true
+	apply_dsv :: proc(dst: ^tape.Options, no_header: bool) {
+		if d, is_dsv := dst.format.(tape.Dsv_Options); is_dsv {
+			d.no_header = no_header
+			dst.format = d
+		} else {
+			dst.format = tape.Dsv_Options{no_header = no_header}
 		}
-		if fe.tabular && ss.has_no_header && !ss.has_sheet_only {
-			if d, is_dsv := ro.format.(tape.Dsv_Options); is_dsv {
-				d.no_header = ss.so.no_header
-				ro.format = d
-			} else {
-				ro.format = tape.Dsv_Options{no_header = ss.so.no_header}
-			}
-			return true
-		}
-		msg := fmt.aprintf("spreadsheet options apply only to XLSX/ODS input, not %s", fe.name, allocator = alloc)
-		defer delete(msg, alloc)
-		serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
-		return false
 	}
-	return true
+	e1, ok1 := engine.entry_of_spec(sp)
+	e2, ok2 := engine.entry_of_spec(sp2)
+	s1 := ok1 && e1.family == .Sheet
+	s2 := sp2 != nil && ok2 && e2.family == .Sheet
+	if s1 || s2 {
+		if s1 {
+			ro.format = ss.so
+			if ss.so.all_sheets && fr != nil { fr^ = .Single }
+		}
+		if s2 && ro2 != nil { ro2.format = ss.so }
+		return true
+	}
+	if !ok1 && sp2 == nil { return true }
+	t1 := ok1 && e1.tabular
+	t2 := sp2 != nil && ok2 && e2.tabular
+	if ss.has_no_header && !ss.has_sheet_only && (t1 || t2) {
+		if t1 { apply_dsv(ro, ss.so.no_header) }
+		if t2 && ro2 != nil { apply_dsv(ro2, ss.so.no_header) }
+		return true
+	}
+	if sp2 != nil {
+		serve_write_error(w, id_raw, "INVALID_REQUEST", "spreadsheet options apply only to XLSX/ODS input", alloc = alloc)
+	} else {
+		serve_write_errorf(w, id_raw, "INVALID_REQUEST", alloc, "spreadsheet options apply only to XLSX/ODS input, not %s", e1.name)
+	}
+	return false
 }
 
 // Resolves an optional `"from"` format string plus filename inference for `serve` ops.
@@ -729,23 +620,23 @@ serve_resolve_from_spec :: proc(
 	if has_from {
 		psp, pfr, pok := parse_format(from_str)
 		if !pok {
-			msg := fmt.aprintf("unsupported %s format %q", field_label, from_str, allocator = alloc)
-			defer delete(msg, alloc)
-			serve_write_error(w, id_raw, "UNSUPPORTED_FORMAT", msg, alloc = alloc)
+			serve_write_errorf(w, id_raw, "UNSUPPORTED_FORMAT", alloc, "unsupported %s format %q", field_label, from_str)
 			return nil, .Single, false
 		}
 		if !allow_framed && pfr != .Single {
 			fe, _ := engine.entry_of_spec(psp)
 			if !fe.tabular && .Columnar_Buffered_Write not_in fe.caps {
-				msg := fmt.aprintf("framed input format %q is not supported for %s", from_str, op_name, allocator = alloc)
-				defer delete(msg, alloc)
-				serve_write_error(w, id_raw, "UNSUPPORTED_FORMAT", msg, alloc = alloc)
+				serve_write_errorf(w, id_raw, "UNSUPPORTED_FORMAT", alloc, "framed input format %q is not supported for %s", from_str, op_name)
 				return nil, .Single, false
 			}
 		}
-		sp, fr = psp, pfr
+		return psp, pfr, true
 	}
-	sp, fr = serve_infer_from_file(has_file, file_path, has_from, sp, fr)
+	if has_file {
+		if fe, ffr, fok := engine.format_of_path(file_path); fok {
+			return fe.spec, ffr, true
+		}
+	}
 	return sp, fr, true
 }
 
@@ -765,16 +656,12 @@ serve_resolve_to_spec :: proc(
 	}
 	psp, pfr, pok := parse_format(to_str)
 	if !pok {
-		msg := fmt.aprintf("unsupported output format %q", to_str, allocator = alloc)
-		defer delete(msg, alloc)
-		serve_write_error(w, id_raw, "UNSUPPORTED_FORMAT", msg, alloc = alloc)
+		serve_write_errorf(w, id_raw, "UNSUPPORTED_FORMAT", alloc, "unsupported output format %q", to_str)
 		return nil, .Single, .None, false, false, false
 	}
 	te, _ := engine.entry_of_spec(psp)
 	if te.binary {
-		msg := fmt.aprintf("binary output format %q is not supported over NDJSON", to_str, allocator = alloc)
-		defer delete(msg, alloc)
-		serve_write_error(w, id_raw, "UNSUPPORTED_FORMAT", msg, alloc = alloc)
+		serve_write_errorf(w, id_raw, "UNSUPPORTED_FORMAT", alloc, "binary output format %q is not supported over NDJSON", to_str)
 		return nil, .Single, .None, false, false, false
 	}
 	return psp, pfr, .None, te.id == .Json && pfr == .Single, false, true
@@ -794,7 +681,7 @@ serve_build_doc :: proc(
 	berr: tape.Error
 	doc, berr = engine.build(raw, sp, ro, balloc)
 	if berr != nil {
-		if bguard != nil && sync.atomic_load(&bguard.exceeded) != 0 {
+		if locked_allocator_exceeded(bguard) {
 			serve_write_error(w, id_raw, "BUDGET_EXCEEDED", "memory budget exceeded", alloc = alloc)
 			return {}, false
 		}
@@ -816,20 +703,22 @@ serve_format_opts_key :: proc(ro: tape.Options, buf: []u8, alloc: runtime.Alloca
 		fmt.sbprintf(&sb, "dsv:%d:%d:%d:%d:%d", o.delimiter, o.comment, 1 if o.no_header else 0, 1 if o.infer else 0, 1 if o.crlf else 0)
 		return strings.to_string(sb), false
 	case tape.Xml_Options:
+		XML_FMT :: "xml:%d:%d:%d:%d:%s"
 		if 32 + len(o.root) <= len(buf) {
-			fmt.sbprintf(&sb, "xml:%d:%d:%d:%d:%s", 1 if o.infer else 0, int(o.arrays), 1 if o.transcoded else 0, 1 if o.allow_mixed else 0, o.root)
+			fmt.sbprintf(&sb, XML_FMT, 1 if o.infer else 0, int(o.arrays), 1 if o.transcoded else 0, 1 if o.allow_mixed else 0, o.root)
 			return strings.to_string(sb), false
 		}
-		return fmt.aprintf("xml:%d:%d:%d:%d:%s", 1 if o.infer else 0, int(o.arrays), 1 if o.transcoded else 0, 1 if o.allow_mixed else 0, o.root, allocator = alloc), true
+		return fmt.aprintf(XML_FMT, 1 if o.infer else 0, int(o.arrays), 1 if o.transcoded else 0, 1 if o.allow_mixed else 0, o.root, allocator = alloc), true
 	case tape.Yaml_Options:
 		fmt.sbprintf(&sb, "yaml:%d:%d", int(o.dialect), 1 if o.no_merge else 0)
 		return strings.to_string(sb), false
 	case tape.Sheet_Options:
+		SHEET_FMT :: "sheet:%d:%d:%d:%x:%d:%s"
 		if 48 + len(o.sheet) <= len(buf) {
-			fmt.sbprintf(&sb, "sheet:%d:%d:%d:%x:%d:%s", o.header_row, 1 if o.no_header else 0, 1 if o.all_sheets else 0, transmute(u8)o.flags, int(o.selector), o.sheet)
+			fmt.sbprintf(&sb, SHEET_FMT, o.header_row, 1 if o.no_header else 0, 1 if o.all_sheets else 0, transmute(u8)o.flags, int(o.selector), o.sheet)
 			return strings.to_string(sb), false
 		}
-		return fmt.aprintf("sheet:%d:%d:%d:%x:%d:%s", o.header_row, 1 if o.no_header else 0, 1 if o.all_sheets else 0, transmute(u8)o.flags, int(o.selector), o.sheet, allocator = alloc), true
+		return fmt.aprintf(SHEET_FMT, o.header_row, 1 if o.no_header else 0, 1 if o.all_sheets else 0, transmute(u8)o.flags, int(o.selector), o.sheet, allocator = alloc), true
 	}
 	return "", false
 }
@@ -898,7 +787,7 @@ serve_acquire_doc :: proc(
 	canon_path := ""
 	defer if canon_path != "" { delete(canon_path, alloc) }
 	mtime_ns, file_size: i64
-	fid: Follow_File_Id
+	fid: File_Identity
 
 	if !has_data && has_file {
 		tf, cp, mt, fsz, f_id, oc, om := serve_open_contained_file(srv, file_path, eff_budget, alloc)
@@ -922,7 +811,7 @@ serve_acquire_doc :: proc(
 		fbytes, rok := read_open_file_heap(tf, canon_path, int(file_size), {}, balloc, eff_budget.memory, &exceeded)
 		_ = os.close(tf)
 		if !rok {
-			ec, em := serve_contained_io_err(file_path, exceeded || sync.atomic_load(&bguard.exceeded) != 0, alloc)
+			ec, em := serve_contained_io_err(file_path, exceeded || locked_allocator_exceeded(bguard), alloc)
 			defer delete(em, alloc)
 			serve_write_error(w, id_raw, ec, em, alloc = alloc)
 			return {}, false
@@ -935,12 +824,8 @@ serve_acquire_doc :: proc(
 		}
 		raw_data = prep
 	} else {
-		rdata, dcode, dmsg := resolve_input_data(srv, req_doc, has_data, data_node, has_file, file_path, has_from, from_spec, string_is_raw_when_no_from, eff_budget, balloc, alloc, data_field, file_field)
-		if dcode != "" {
-			defer delete(dmsg, alloc)
-			serve_write_error(w, id_raw, dcode, dmsg, alloc = alloc)
-			return {}, false
-		}
+		rdata, rok := serve_resolve_input_or_err(srv, req_doc, has_data, data_node, has_file, file_path, has_from, from_spec, string_is_raw_when_no_from, eff_budget, w, id_raw, balloc, alloc, data_field, file_field)
+		if !rok { return {}, false }
 		raw_data = rdata
 		if can_cache && u64(len(raw_data)) <= srv.doc_cache.max_bytes {
 			if hit, hok := serve_doc_cache_get_content(&srv.doc_cache, raw_data, fe.id, ro.dups, fmt_opts_key); hok {
@@ -1045,9 +930,7 @@ serve_try_parse_common_field :: proc(
 		return false, true
 	}
 	if dup {
-		msg := fmt.aprintf("duplicate field %q", k, allocator = alloc)
-		defer delete(msg, alloc)
-		serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
+		serve_write_errorf(w, id_raw, "INVALID_REQUEST", alloc, "duplicate field %q", k)
 		return true, false
 	}
 	switch k {
@@ -1084,13 +967,13 @@ build_collected_json_doc :: proc(
 	budget: tape.Budget,
 	balloc: runtime.Allocator,
 ) -> (doc: tape.Document, err: tape.Error) {
-	arr, aerr := make([dynamic]u8, 0, len(items_buf) + 2, balloc)
+	arr, aerr := make([]u8, len(items_buf) + 2, balloc)
 	if aerr != nil { return {}, aerr }
-	defer delete(arr)
-	if _, e := append(&arr, '['); e != nil { return {}, e }
-	if _, e := append(&arr, ..items_buf); e != nil { return {}, e }
-	if _, e := append(&arr, ']'); e != nil { return {}, e }
-	return engine.build(arr[:], engine.spec_of_id(.Json), {budget = budget}, balloc)
+	defer delete(arr, balloc)
+	arr[0] = '['
+	copy(arr[1:], items_buf)
+	arr[len(arr) - 1] = ']'
+	return engine.build(arr, engine.spec_of_id(.Json), {budget = budget}, balloc)
 }
 
 // Renders a collected-items array document to a non-JSON target (`to_render` or `to_spec`),

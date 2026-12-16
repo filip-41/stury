@@ -35,7 +35,7 @@ repl_tty_read_byte :: proc(f: ^os.File) -> (u8, bool) {
 	for {
 		n, err := os.read(f, b[:])
 		if n == 1 { return b[0], true }
-		if err != nil && follow_is_eintr(err) { continue }
+		if err != nil && os_is_eintr(err) { continue }
 		return 0, false
 	}
 }
@@ -65,6 +65,25 @@ repl_read_line_tty :: proc(
 	}
 	defer _ = posix.tcsetattr(fd, .TCSANOW, &orig)
 
+	tty_newline :: proc(out_w: io.Writer) {
+		if out_w.procedure != nil { _, _ = io.write_string(out_w, "\n"); repl_flush_writer(out_w) }
+	}
+	utf8_next :: proc "contextless" (buf: []u8, pos: int) -> int {
+		p := pos + 1
+		for p < len(buf) && (buf[p] & 0xC0) == 0x80 { p += 1 }
+		return p
+	}
+	utf8_prev :: proc "contextless" (buf: []u8, pos: int) -> int {
+		p := pos - 1
+		for p > 0 && (buf[p] & 0xC0) == 0x80 { p -= 1 }
+		return p
+	}
+	del_forward :: proc(buf: ^[dynamic]u8, cursor: int) -> bool {
+		if cursor >= len(buf^) { return false }
+		remove_range(buf, cursor, utf8_next(buf^[:], cursor))
+		return true
+	}
+
 	clear(line_buf)
 	cursor := 0
 	hist_idx := len(history)
@@ -73,58 +92,40 @@ repl_read_line_tty :: proc(
 	for {
 		c, ok := repl_tty_read_byte(f)
 		if !ok {
-			if len(line_buf^) == 0 {
-				return "", .Eof, true
-			}
-			if out_w.procedure != nil { _, _ = io.write_string(out_w, "\n"); repl_flush_writer(out_w) }
+			if len(line_buf^) == 0 { return "", .Eof, true }
+			tty_newline(out_w)
 			return string(line_buf^[:]), .Ok, true
 		}
+		dirty := false
 		switch c {
 		case '\r', '\n':
-			if out_w.procedure != nil { _, _ = io.write_string(out_w, "\n"); repl_flush_writer(out_w) }
+			tty_newline(out_w)
 			return string(line_buf^[:]), .Ok, true
 		case 0x03: // Ctrl-C: clear line
 			clear(line_buf)
-			cursor = 0
-			hist_idx = len(history)
+			cursor, hist_idx, dirty = 0, len(history), true
 			if out_w.procedure != nil { _, _ = io.write_string(out_w, "^C\n") }
-			repl_tty_redraw(out_w, prompt, line_buf^[:], cursor)
 		case 0x04: // Ctrl-D: EOF on empty line, otherwise forward-delete
 			if len(line_buf^) == 0 {
-				if out_w.procedure != nil { _, _ = io.write_string(out_w, "\n"); repl_flush_writer(out_w) }
+				tty_newline(out_w)
 				return "", .Eof, true
 			}
-			if cursor < len(line_buf^) {
-				del_hi := cursor + 1
-				for del_hi < len(line_buf^) && (line_buf^[del_hi] & 0xC0) == 0x80 {
-					del_hi += 1
-				}
-				remove_range(line_buf, cursor, del_hi)
-				repl_tty_redraw(out_w, prompt, line_buf^[:], cursor)
-			}
+			dirty = del_forward(line_buf, cursor)
 		case 0x01: // Ctrl-A: Home
-			cursor = 0
-			repl_tty_redraw(out_w, prompt, line_buf^[:], cursor)
+			cursor, dirty = 0, true
 		case 0x05: // Ctrl-E: End
-			cursor = len(line_buf^)
-			repl_tty_redraw(out_w, prompt, line_buf^[:], cursor)
+			cursor, dirty = len(line_buf^), true
 		case 0x0b: // Ctrl-K: kill to end of line
 			resize(line_buf, cursor)
-			repl_tty_redraw(out_w, prompt, line_buf^[:], cursor)
+			dirty = true
 		case 0x15: // Ctrl-U: kill whole line
 			clear(line_buf)
-			cursor = 0
-			repl_tty_redraw(out_w, prompt, line_buf^[:], cursor)
+			cursor, dirty = 0, true
 		case 0x08, 0x7f: // Backspace
 			if cursor > 0 {
-				// Step back across UTF-8 continuation bytes so backspace removes a whole codepoint.
-				del_lo := cursor - 1
-				for del_lo > 0 && (line_buf^[del_lo] & 0xC0) == 0x80 {
-					del_lo -= 1
-				}
+				del_lo := utf8_prev(line_buf^[:], cursor)
 				remove_range(line_buf, del_lo, cursor)
-				cursor = del_lo
-				repl_tty_redraw(out_w, prompt, line_buf^[:], cursor)
+				cursor, dirty = del_lo, true
 			}
 		case 0x1b: // Escape sequence (CSI arrows / Home / End / Delete)
 			b1, ok1 := repl_tty_read_byte(f)
@@ -136,33 +137,16 @@ repl_read_line_tty :: proc(
 			for {
 				bx, okx := repl_tty_read_byte(f)
 				if !okx { break }
-				if bx >= 0x40 && bx <= 0x7E {
-					final_b = bx
-					break
-				}
+				if bx >= 0x40 && bx <= 0x7E { final_b = bx; break }
 				if bx < 0x20 || bx > 0x3F { break }
-				if plen < len(params) {
-					params[plen] = bx
-					plen += 1
-				}
+				if plen < len(params) { params[plen] = bx; plen += 1 }
 			}
 			if final_b == 0 { continue }
 			pstr := string(params[:plen])
 			switch final_b {
-			case 'A': // Up: older history (unmodified)
-				if plen == 0 && hist_idx > 0 {
-					hist_idx -= 1
-					clear(line_buf)
-					if _, aerr := append(line_buf, ..transmute([]u8)history[hist_idx]); aerr != nil {
-						clear(line_buf)
-						return "", .Out_Of_Memory, true
-					}
-					cursor = len(line_buf^)
-					repl_tty_redraw(out_w, prompt, line_buf^[:], cursor)
-				}
-			case 'B': // Down: newer history (unmodified)
-				if plen == 0 && hist_idx < len(history) {
-					hist_idx += 1
+			case 'A', 'B': // Up (older) / Down (newer) history (unmodified)
+				if plen == 0 && ((final_b == 'A' && hist_idx > 0) || (final_b == 'B' && hist_idx < len(history))) {
+					hist_idx += -1 if final_b == 'A' else 1
 					clear(line_buf)
 					if hist_idx < len(history) {
 						if _, aerr := append(line_buf, ..transmute([]u8)history[hist_idx]); aerr != nil {
@@ -170,59 +154,32 @@ repl_read_line_tty :: proc(
 							return "", .Out_Of_Memory, true
 						}
 					}
-					cursor = len(line_buf^)
-					repl_tty_redraw(out_w, prompt, line_buf^[:], cursor)
+					cursor, dirty = len(line_buf^), true
 				}
 			case 'C': // Right (unmodified)
 				if plen == 0 && cursor < len(line_buf^) {
-					cursor += 1
-					for cursor < len(line_buf^) && (line_buf^[cursor] & 0xC0) == 0x80 {
-						cursor += 1
-					}
-					repl_tty_redraw(out_w, prompt, line_buf^[:], cursor)
+					cursor, dirty = utf8_next(line_buf^[:], cursor), true
 				}
 			case 'D': // Left (unmodified)
 				if plen == 0 && cursor > 0 {
-					cursor -= 1
-					for cursor > 0 && (line_buf^[cursor] & 0xC0) == 0x80 {
-						cursor -= 1
-					}
-					repl_tty_redraw(out_w, prompt, line_buf^[:], cursor)
+					cursor, dirty = utf8_prev(line_buf^[:], cursor), true
 				}
 			case 'H': // Home
-				if plen == 0 {
-					cursor = 0
-					repl_tty_redraw(out_w, prompt, line_buf^[:], cursor)
-				}
+				if plen == 0 { cursor, dirty = 0, true }
 			case 'F': // End
-				if plen == 0 {
-					cursor = len(line_buf^)
-					repl_tty_redraw(out_w, prompt, line_buf^[:], cursor)
-				}
+				if plen == 0 { cursor, dirty = len(line_buf^), true }
 			case '~': // VT sequence (`1~`/`7~` Home, `4~`/`8~` End, `3~` Delete)
 				switch pstr {
-				case "1", "7":
-					cursor = 0
-					repl_tty_redraw(out_w, prompt, line_buf^[:], cursor)
-				case "4", "8":
-					cursor = len(line_buf^)
-					repl_tty_redraw(out_w, prompt, line_buf^[:], cursor)
-				case "3":
-					if cursor < len(line_buf^) {
-						del_hi := cursor + 1
-						for del_hi < len(line_buf^) && (line_buf^[del_hi] & 0xC0) == 0x80 {
-							del_hi += 1
-						}
-						remove_range(line_buf, cursor, del_hi)
-						repl_tty_redraw(out_w, prompt, line_buf^[:], cursor)
-					}
+				case "1", "7": cursor, dirty = 0, true
+				case "4", "8": cursor, dirty = len(line_buf^), true
+				case "3":      dirty = del_forward(line_buf, cursor)
 				}
 			}
 		case:
 			if c >= 0x20 || c == '\t' {
 				if len(line_buf^) + 1 > REPL_MAX_LINE_BYTES {
 					clear(line_buf)
-					if out_w.procedure != nil { _, _ = io.write_string(out_w, "\n"); repl_flush_writer(out_w) }
+					tty_newline(out_w)
 					return "", .Too_Long, true
 				}
 				if _, aerr := inject_at(line_buf, cursor, c); aerr != nil {
@@ -230,8 +187,9 @@ repl_read_line_tty :: proc(
 					return "", .Out_Of_Memory, true
 				}
 				cursor += 1
-				repl_tty_redraw(out_w, prompt, line_buf^[:], cursor)
+				dirty = true
 			}
 		}
+		if dirty { repl_tty_redraw(out_w, prompt, line_buf^[:], cursor) }
 	}
 }

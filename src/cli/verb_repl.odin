@@ -32,6 +32,19 @@ Repl_Mode :: enum u8 {
 REPL_PREVIEW_MAX_LINES :: 40
 
 @(private = "file")
+REPL_MEM_ERR :: "memory limit exceeded (--max-memory)"
+
+@(private = "file")
+REPL_MEM_BUDGET_ERR :: "stury: budget exceeded: Exceeds the memory limit (--max-memory)"
+
+@(private = "file", rodata)
+REPL_MODE_NAMES := [Repl_Mode]string {
+	.Jq       = "jq",
+	.Sql      = "sql",
+	.Jsonpath = "jsonpath",
+}
+
+@(private = "file")
 Repl_Input :: struct {
 	disp:       string,
 	raw:        []u8,
@@ -95,18 +108,9 @@ repl_cmd_reader_close :: proc(r: ^Repl_Cmd_Reader) {
 repl_open_controlling_tty :: proc() -> (f: ^os.File, ok: bool) {
 	when ODIN_OS == .WASI {
 		return nil, false
-	} else when ODIN_OS == .Windows {
-		tf, err := os.open("CONIN$", {.Read})
-		if err != nil {
-			return nil, false
-		}
-		if !os.is_tty(tf) {
-			os.close(tf)
-			return nil, false
-		}
-		return tf, true
 	} else {
-		tf, err := os.open("/dev/tty", {.Read})
+		path :: "CONIN$" when ODIN_OS == .Windows else "/dev/tty"
+		tf, err := os.open(path, {.Read})
 		if err != nil {
 			return nil, false
 		}
@@ -204,6 +208,20 @@ repl_flush_writer :: proc(w: io.Writer) {
 }
 
 @(private = "file")
+repl_errln :: proc(w: io.Writer, msg: string, flush := true) {
+	if w.procedure == nil { return }
+	fmt.wprintln(w, msg)
+	if flush { repl_flush_writer(w) }
+}
+
+@(private = "file")
+repl_errf :: proc(w: io.Writer, format: string, args: ..any, flush := true) {
+	if w.procedure == nil { return }
+	fmt.wprintf(w, format, ..args)
+	if flush { repl_flush_writer(w) }
+}
+
+@(private = "file")
 Repl_Emit_Collector :: struct {
 	items_buf:       [dynamic]u8,
 	count:           u64,
@@ -225,7 +243,7 @@ repl_json_is_falsy :: proc(b: []u8) -> bool {
 @(private = "file", optimization_mode = "favor_size")
 repl_emit_collect_cb :: proc(ctx: rawptr, json_bytes: []u8) -> bool {
 	c := (^Repl_Emit_Collector)(ctx)
-	if c.oom || c.output_exceeded || (c.bguard != nil && sync.atomic_load(&c.bguard.exceeded) != 0) {
+	if c.oom || c.output_exceeded || locked_allocator_exceeded(c.bguard) {
 		if !c.output_exceeded { c.oom = true }
 		return false
 	}
@@ -292,14 +310,11 @@ repl_render_doc :: proc(
 			out_buf, doc, count, o.to_spec, o.to_render, ropts, cfg.write_opts,
 			count > 1 && cfg.to_non_json, true, out_limit, balloc,
 		)
-		if ch_oom {
-			return strings.clone("memory limit exceeded (--max-memory)", alloc)
+		if ch_oom || (!cap_ex && locked_allocator_exceeded(bguard)) {
+			return strings.clone(REPL_MEM_ERR, alloc)
 		}
 		if cap_ex {
 			return repl_query_output_cap_msg(from_mem, alloc)
-		}
-		if bguard != nil && sync.atomic_load(&bguard.exceeded) != 0 {
-			return strings.clone("memory limit exceeded (--max-memory)", alloc)
 		}
 		if werr != nil {
 			return write_error_string_ctx(werr, doc, o.to_spec, alloc)
@@ -313,16 +328,13 @@ repl_render_doc :: proc(
 	defer query.heap_destroy(&h)
 	dv, ds := query.document_value(&h, doc^, owned = false)
 	if ds != .Ok {
-		return strings.clone("memory limit exceeded (--max-memory)", alloc)
+		return strings.clone(REPL_MEM_ERR, alloc)
 	}
 	defer query.release(&h, dv)
 
 	cur, cs := query.cursor_open(&h, dv)
 	if cs != .Ok {
-		if bguard != nil && sync.atomic_load(&bguard.exceeded) != 0 {
-			return strings.clone("memory limit exceeded (--max-memory)", alloc)
-		}
-		return strings.clone("failed to iterate output values", alloc)
+		return strings.clone(REPL_MEM_ERR if locked_allocator_exceeded(bguard) else "failed to iterate output values", alloc)
 	}
 	defer query.cursor_close(&cur)
 
@@ -333,7 +345,7 @@ repl_render_doc :: proc(
 	init_scratch := 0 if eval_budget.memory > 0 else 256
 	scratch, serr := make([dynamic]u8, 0, init_scratch, balloc)
 	if serr != nil {
-		return strings.clone("memory limit exceeded (--max-memory)", alloc)
+		return strings.clone(REPL_MEM_ERR, alloc)
 	}
 	defer delete(scratch)
 	rs: Render_Scratch
@@ -345,19 +357,13 @@ repl_render_doc :: proc(
 		if s.output_exceeded {
 			return repl_query_output_cap_msg(s.output_from_mem, a)
 		}
-		if bg != nil && sync.atomic_load(&bg.exceeded) != 0 {
-			return strings.clone("memory limit exceeded (--max-memory)", a)
-		}
-		return strings.clone("failed to format output value", a)
+		return strings.clone(REPL_MEM_ERR if locked_allocator_exceeded(bg) else "failed to format output value", a)
 	}
 
 	for {
 		_, item, more, ns := query.cursor_next(&h, &cur)
 		if ns != .Ok {
-			if bguard != nil && sync.atomic_load(&bguard.exceeded) != 0 {
-				return strings.clone("memory limit exceeded (--max-memory)", alloc)
-			}
-			return strings.clone("failed to iterate output values", alloc)
+			return strings.clone(REPL_MEM_ERR if locked_allocator_exceeded(bguard) else "failed to iterate output values", alloc)
 		}
 		if !more {
 			break
@@ -366,7 +372,7 @@ repl_render_doc :: proc(
 		rst, _ := render_value_to_emitter(&h, item, cfg, nil, &scratch, emit, false, &nul_err, &rs)
 		query.release(&h, item)
 		if rst != .Ok {
-			if osink.output_exceeded || (bguard != nil && sync.atomic_load(&bguard.exceeded) != 0) {
+			if osink.output_exceeded || locked_allocator_exceeded(bguard) {
 				return repl_stream_fail(&osink, bguard, alloc)
 			}
 			if rs.nf_err != "" {
@@ -383,7 +389,7 @@ repl_render_doc :: proc(
 			return repl_stream_fail(&osink, bguard, alloc)
 		}
 	}
-	if !out_stream_flush(&osink) || (bguard != nil && sync.atomic_load(&bguard.exceeded) != 0) {
+	if !out_stream_flush(&osink) || locked_allocator_exceeded(bguard) {
 		return repl_stream_fail(&osink, bguard, alloc)
 	}
 	return ""
@@ -410,11 +416,9 @@ repl_render_outputs :: proc(
 	}
 	doc, berr := build_collected_json_doc(items_buf, eval_budget, balloc)
 	if berr != nil {
-		if (bguard != nil && sync.atomic_load(&bguard.exceeded) != 0) || is_tape_exceeded(berr) {
-			return strings.clone("memory limit exceeded (--max-memory)", alloc)
-		}
-		if _, is_oom := berr.(runtime.Allocator_Error); is_oom {
-			return strings.clone("memory limit exceeded (--max-memory)", alloc)
+		_, is_oom := berr.(runtime.Allocator_Error)
+		if locked_allocator_exceeded(bguard) || is_tape_exceeded(berr) || is_oom {
+			return strings.clone(REPL_MEM_ERR, alloc)
 		}
 		return strings.clone("failed to build evaluation output", alloc)
 	}
@@ -440,7 +444,7 @@ repl_encode_raw_lines_json :: proc(raw: []u8, slurp: bool, load_guard: ^Locked_A
 	sb := strings.Builder{buf = buf}
 	if slurp {
 		write_json_escaped_string(&sb, string(raw))
-		if _, werr := strings.write_byte(&sb, '\n'); werr != nil || (load_guard != nil && sync.atomic_load(&load_guard.exceeded) != 0) {
+		if _, werr := strings.write_byte(&sb, '\n'); werr != nil || locked_allocator_exceeded(load_guard) {
 			strings.builder_destroy(&sb)
 			return nil, false
 		}
@@ -461,7 +465,7 @@ repl_encode_raw_lines_json :: proc(raw: []u8, slurp: bool, load_guard: ^Locked_A
 			line = line[:len(line) - 1]
 		}
 		write_json_escaped_string(&sb, line)
-		if _, werr := strings.write_byte(&sb, '\n'); werr != nil || (load_guard != nil && sync.atomic_load(&load_guard.exceeded) != 0) {
+		if _, werr := strings.write_byte(&sb, '\n'); werr != nil || locked_allocator_exceeded(load_guard) {
 			strings.builder_destroy(&sb)
 			return nil, false
 		}
@@ -506,15 +510,14 @@ repl_load_inputs :: proc(
 		defer file_policy_ctx_destroy(&fpc)
 		file_o := fpc.opts
 
-		explicit_spec := file_spec_is_explicit(&file_o, p, alloc)
-		sp, fr := detect_file_spec(&file_o, p, alloc)
+		sp, fr, explicit_spec := detect_file_spec_info(&file_o, p, alloc)
 		fe, _ := engine.entry_of_spec(sp)
 		disp := "<stdin>" if p == "-" else p
 		view, vok := read_input_view(p, stdin_override, stderr_w, load_alloc, allow_mmap = false, max_memory = file_o.budget.memory, allow_compressed = true, is_binary = entry_skips_magic_decomp(fe), opts = &file_o, spec_hint = sp if explicit_spec else nil)
 		if !vok {
-			if load_guard != nil && sync.atomic_load(&load_guard.exceeded) != 0 {
-				if !view.data_err && stderr_w.procedure != nil {
-					fmt.wprintln(stderr_w, "stury: budget exceeded: Exceeds the memory limit (--max-memory)")
+			if locked_allocator_exceeded(load_guard) {
+				if !view.data_err {
+					repl_errln(stderr_w, REPL_MEM_BUDGET_ERR, flush = false)
 				}
 				return inputs, EXIT_RUNTIME
 			}
@@ -523,11 +526,9 @@ repl_load_inputs :: proc(
 		if o.raw_input {
 			enc, eok := repl_encode_raw_lines_json(view.data, o.slurp, load_guard if o.budget.memory > 0 else nil, load_alloc)
 			input_view_release(&view)
-			if !eok || (load_guard != nil && sync.atomic_load(&load_guard.exceeded) != 0) {
+			if !eok || locked_allocator_exceeded(load_guard) {
 				delete(enc, load_alloc)
-				if stderr_w.procedure != nil {
-					fmt.wprintln(stderr_w, "stury: budget exceeded: Exceeds the memory limit (--max-memory)")
-				}
+				repl_errln(stderr_w, REPL_MEM_BUDGET_ERR, flush = false)
 				return inputs, EXIT_RUNTIME
 			}
 			append(&inputs, Repl_Input{
@@ -584,18 +585,16 @@ repl_load_inputs :: proc(
 				budget_exceeded = &load_guard.exceeded if o.budget.memory > 0 else nil,
 				build_config    = BUILD_CONFIG,
 			}, load_alloc)
-			defer stury.jq_run_result_destroy(&jres)
-			if col.oom || (load_guard != nil && sync.atomic_load(&load_guard.exceeded) != 0) {
-				if stderr_w.procedure != nil {
-					fmt.wprintln(stderr_w, "stury: budget exceeded: Exceeds the memory limit (--max-memory)")
-				}
+			defer stury.query_result_destroy(&jres)
+			if col.oom || locked_allocator_exceeded(load_guard) {
+				repl_errln(stderr_w, REPL_MEM_BUDGET_ERR, flush = false)
 				return inputs, EXIT_RUNTIME
 			}
 			if jres.err != .None {
 				if jres.err == .Read_Error {
 					_ = print_tape_error(stderr_w, inp.disp, jres.read_err, inp.raw, inp.sp)
-				} else if stderr_w.procedure != nil {
-					fmt.wprintf(stderr_w, "stury: error (%s): %s\n", inp.disp, jres.message if jres.message != "" else "failed to read input")
+				} else {
+					repl_errf(stderr_w, "stury: error (%s): %s\n", inp.disp, jres.message if jres.message != "" else "failed to read input", flush = false)
 				}
 				return inputs, EXIT_RUNTIME
 			}
@@ -607,9 +606,7 @@ repl_load_inputs :: proc(
 		_, a3 := append(&slurped, ']')
 		if a1 != nil || a2 != nil || a3 != nil {
 			delete(slurped)
-			if stderr_w.procedure != nil {
-				fmt.wprintln(stderr_w, "stury: budget exceeded: Exceeds the memory limit (--max-memory)")
-			}
+			repl_errln(stderr_w, REPL_MEM_BUDGET_ERR, flush = false)
 			return inputs, EXIT_RUNTIME
 		}
 		for &inp in inputs {
@@ -708,24 +705,19 @@ repl_compile_entry :: proc(
 ) -> (entry: ^Serve_Cache_Entry, ok: bool) {
 	ec, em: string
 	el, ecol: u64
-	cached: bool
 	switch mode {
 	case .Jsonpath:
-		entry, cached, ec, em, el, ecol = serve_compile_or_get_jsonpath(srv, expr, alloc)
+		entry, _, ec, em, el, ecol = serve_compile_or_get_jsonpath(srv, expr, alloc)
 	case .Sql:
-		entry, cached, ec, em, el, ecol = serve_compile_or_get_sql(srv, expr, alloc, null_missing_columns = eff_o.null_missing_columns, var_names = var_names, aux_names = aux_names)
+		entry, _, ec, em, el, ecol = serve_compile_or_get_sql(srv, expr, alloc, null_missing_columns = eff_o.null_missing_columns, var_names = var_names, aux_names = aux_names)
 	case .Jq:
-		entry, cached, ec, em, el, ecol = serve_compile_or_get_jq(srv, expr, var_names, alloc)
+		entry, _, ec, em, el, ecol = serve_compile_or_get_jq(srv, expr, var_names, alloc)
 	}
-	_ = cached
 	if ec != "" {
-		if stderr_w.procedure != nil {
-			if el > 0 {
-				fmt.wprintf(stderr_w, "stury: compile error (%d:%d): %s\n", el, ecol, em)
-			} else {
-				fmt.wprintf(stderr_w, "stury: compile error: %s\n", em)
-			}
-			repl_flush_writer(stderr_w)
+		if el > 0 {
+			repl_errf(stderr_w, "stury: compile error (%d:%d): %s\n", el, ecol, em)
+		} else {
+			repl_errf(stderr_w, "stury: compile error: %s\n", em)
 		}
 		delete(em, alloc)
 		return nil, false
@@ -803,26 +795,33 @@ repl_eval_cached_entry :: proc(
 		inp_stats: engine.Exec_Stats
 		inp_stats_ptr := &inp_stats if stats_out != nil else nil
 
+		qopts := stury.Query_Options{
+			read            = ro,
+			budget          = eval_budget,
+			framing         = inp.fr,
+			budget_exceeded = &bguard.exceeded if bguard != nil else nil,
+			vars            = svars,
+			aux             = aux,
+			hooks           = {ctx = &gctx, value_emit = repl_guarded_value_emit if guard_json_out else nil},
+			stats           = inp_stats_ptr,
+		}
 		switch entry.kind {
-		case .Jq:
-			jres := stury.jq_run(entry.jq_prog, inp.raw, inp.sp, repl_emit_collect_cb, col, {
-				read            = ro,
-				budget          = eval_budget,
-				framing         = inp.fr,
-				budget_exceeded = &bguard.exceeded if bguard != nil else nil,
-				vars            = svars,
-				pos             = spos,
-				aux             = aux,
-				build_config    = BUILD_CONFIG,
-				hooks           = {ctx = &gctx, worker_setup = serve_jq_worker_setup, value_emit = repl_guarded_value_emit if guard_json_out else nil},
-				stats           = inp_stats_ptr,
-			}, balloc)
-			defer stury.jq_run_result_destroy(&jres)
-			qerr = jres.err
-			halt_code = jres.halt_code
-			read_err = jres.read_err
-			if jres.message != "" {
-				msg = strings.clone(jres.message, alloc)
+		case .Jq, .Sql:
+			qres: stury.Query_Result
+			if entry.kind == .Jq {
+				qopts.pos = spos
+				qopts.build_config = BUILD_CONFIG
+				qopts.hooks.worker_setup = serve_jq_worker_setup
+				qres = stury.jq_run(entry.jq_prog, inp.raw, inp.sp, repl_emit_collect_cb, col, qopts, balloc)
+				halt_code = qres.halt_code
+			} else {
+				qres = stury.sql_eval(entry.sql_prog, inp.raw, inp.sp, repl_emit_collect_cb, col, qopts, balloc)
+			}
+			defer stury.query_result_destroy(&qres)
+			qerr = qres.err
+			read_err = qres.read_err
+			if qres.message != "" {
+				msg = strings.clone(qres.message, alloc)
 				msg_owned = true
 			}
 		case .Jsonpath:
@@ -830,30 +829,12 @@ repl_eval_cached_entry :: proc(
 				read            = ro,
 				budget          = eval_budget,
 				framing         = inp.fr,
-				budget_exceeded = &bguard.exceeded if bguard != nil else nil,
-				hooks           = {ctx = &gctx, value_emit = repl_guarded_value_emit if guard_json_out else nil},
+				budget_exceeded = qopts.budget_exceeded,
+				hooks           = qopts.hooks,
 				stats           = inp_stats_ptr,
 			}, balloc)
 			qerr = jpres.err
 			read_err = jpres.read_err
-		case .Sql:
-			sres := stury.sql_eval(entry.sql_prog, inp.raw, inp.sp, repl_emit_collect_cb, col, {
-				read            = ro,
-				budget          = eval_budget,
-				framing         = inp.fr,
-				vars            = svars,
-				aux             = aux,
-				budget_exceeded = &bguard.exceeded if bguard != nil else nil,
-				hooks           = {ctx = &gctx, value_emit = repl_guarded_value_emit if guard_json_out else nil},
-				stats           = inp_stats_ptr,
-			}, balloc)
-			defer stury.sql_eval_result_destroy(&sres)
-			qerr = sres.err
-			read_err = sres.read_err
-			if sres.message != "" {
-				msg = strings.clone(sres.message, alloc)
-				msg_owned = true
-			}
 		case .Schema:
 			return strings.clone("internal error: unexpected schema cache entry", alloc)
 		}
@@ -870,9 +851,9 @@ repl_eval_cached_entry :: proc(
 			if msg_owned { delete(msg, alloc) }
 			return repl_query_output_cap_msg(col.output_from_mem, alloc)
 		}
-		if col.oom || (bguard != nil && sync.atomic_load(&bguard.exceeded) != 0) {
+		if col.oom || locked_allocator_exceeded(bguard) {
 			if msg_owned { delete(msg, alloc) }
-			return strings.clone("memory limit exceeded (--max-memory)", alloc)
+			return strings.clone(REPL_MEM_ERR, alloc)
 		}
 		if qerr != .None && qerr != .Stopped && !(qerr == .Halted && halt_code == 0) {
 			if qerr == .Read_Error {
@@ -990,10 +971,7 @@ repl_run_filter :: proc(
 	if rc.eff_o.budget.memory > 0 {
 		used_persist := locked_allocator_used(rc.load_guard)
 		if used_persist >= rc.eff_o.budget.memory {
-			if rc.stderr_w.procedure != nil {
-				fmt.wprintln(rc.stderr_w, "stury: error: memory limit exceeded (--max-memory)")
-				repl_flush_writer(rc.stderr_w)
-			}
+			repl_errln(rc.stderr_w, "stury: error: " + REPL_MEM_ERR)
 			return false
 		}
 		rem_mem := rc.eff_o.budget.memory - used_persist
@@ -1016,10 +994,7 @@ repl_run_filter :: proc(
 	eval_stats: engine.Exec_Stats
 	eval_err := repl_eval_cached_entry(rc.eff_o, entry, rc.inputs, rc.var_sh.cli_vars, rc.var_sh.cli_pos, rc.aux_sources, &col, eval_budget, eval_guard_ptr, eval_alloc, rc.alloc, &eval_stats)
 	if eval_err != "" {
-		if rc.stderr_w.procedure != nil {
-			fmt.wprintf(rc.stderr_w, "stury: error: %s\n", eval_err)
-			repl_flush_writer(rc.stderr_w)
-		}
+		repl_errf(rc.stderr_w, "stury: error: %s\n", eval_err)
 		delete(eval_err, rc.alloc)
 		return false
 	}
@@ -1032,10 +1007,7 @@ repl_run_filter :: proc(
 	rerr := repl_render_outputs(rc.eff_o, rc.preview_cfg, rc.stdout_cfg, col.items_buf[:], col.count, &preview_buf, &next_stdout, eval_budget, eval_guard_ptr, eval_alloc, rc.input_bytes, rc.alloc)
 	write_ms := time.duration_milliseconds(time.tick_since(t_write))
 	if rerr != "" {
-		if rc.stderr_w.procedure != nil {
-			fmt.wprintf(rc.stderr_w, "stury: error: %s\n", rerr)
-			repl_flush_writer(rc.stderr_w)
-		}
+		repl_errf(rc.stderr_w, "stury: error: %s\n", rerr)
 		delete(rerr, rc.alloc)
 		return false
 	}
@@ -1049,10 +1021,7 @@ repl_run_filter :: proc(
 				if rc.eff_o.budget.memory > 0 {
 					sync.atomic_store(&rc.load_guard.exceeded, 0)
 				}
-				if rc.stderr_w.procedure != nil {
-					fmt.wprintln(rc.stderr_w, "stury: error: memory limit exceeded (--max-memory)")
-					repl_flush_writer(rc.stderr_w)
-				}
+				repl_errln(rc.stderr_w, "stury: error: " + REPL_MEM_ERR)
 				return false
 			}
 			copy(new_stdout, src_stdout)
@@ -1081,32 +1050,16 @@ repl_run_filter :: proc(
 	return true
 }
 
-@(private = "file")
-repl_errln :: proc(w: io.Writer, msg: string, flush := true) {
-	if w.procedure == nil { return }
-	fmt.wprintln(w, msg)
-	if flush { repl_flush_writer(w) }
-}
-
-@(private = "file")
-repl_errf :: proc(w: io.Writer, format: string, args: ..any, flush := true) {
-	if w.procedure == nil { return }
-	fmt.wprintf(w, format, ..args)
-	if flush { repl_flush_writer(w) }
-}
-
 @(private, optimization_mode = "favor_size")
 run_repl :: proc(
 	o: ^Options,
 	stdin_override: Maybe([]u8),
 	stdout_w, stderr_w: io.Writer,
 	stdin_kind: Stdin_Kind,
-	stdout_is_tty: bool,
 	stderr_is_tty: bool,
 	alloc: runtime.Allocator,
 	rctx: ^Run_Ctx = nil,
 ) -> int {
-	_ = stdout_is_tty
 
 	cmd_reader: Repl_Cmd_Reader
 	defer repl_cmd_reader_close(&cmd_reader)
@@ -1198,12 +1151,9 @@ run_repl :: proc(
 		repl_input_bytes += u64(len(av.data))
 	}
 
-	aux_names := make([dynamic]string, 0, len(o.with_sources), alloc)
-	defer delete(aux_names)
-	for ws in o.with_sources {
-		append(&aux_names, ws.name)
-	}
-	base_sort.ordered(aux_names[:])
+	aux_names := collect_names(o.with_sources[:], alloc)
+	defer delete(aux_names, alloc)
+	base_sort.ordered(aux_names)
 
 	var_names := make([dynamic]string, 0, len(o.vars) + len(o.with_sources), alloc)
 	defer delete(var_names)
@@ -1297,6 +1247,10 @@ run_repl :: proc(
 				}
 				raw_line, read_st = repl_read_line(&cmd_reader, &line_buf)
 			}
+			report_line_oom :: proc(w: io.Writer, has_budget: bool, lg: ^Locked_Allocator) {
+				if has_budget { sync.atomic_store(&lg.exceeded, 0) }
+				repl_errln(w, "stury: error: " + REPL_MEM_ERR if has_budget else "stury: error: out of memory")
+			}
 			switch read_st {
 			case .Eof:
 				if stderr_w.procedure != nil && !has_override && !used_tty {
@@ -1305,32 +1259,16 @@ run_repl :: proc(
 				}
 				eof_hit = true
 			case .Too_Long:
-				if stderr_w.procedure != nil {
-					fmt.wprintln(stderr_w, "stury: error: input line exceeds maximum length")
-					repl_flush_writer(stderr_w)
-				}
+				repl_errln(stderr_w, "stury: error: input line exceeds maximum length")
 				line_err = true
 			case .Out_Of_Memory:
-				if o.budget.memory > 0 {
-					sync.atomic_store(&load_guard.exceeded, 0)
-				}
-				if stderr_w.procedure != nil {
-					if o.budget.memory > 0 {
-						fmt.wprintln(stderr_w, "stury: error: memory limit exceeded (--max-memory)")
-					} else {
-						fmt.wprintln(stderr_w, "stury: error: out of memory")
-					}
-					repl_flush_writer(stderr_w)
-				}
+				report_line_oom(stderr_w, o.budget.memory > 0, &load_guard)
 				line_err = true
 			case .Ok:
 			}
 			if eof_hit || line_err { break }
 			if len(expr_buf) == 0 && len(strings.trim_space(raw_line)) == 0 {
 				break
-			}
-			if len(expr_buf) > 0 {
-				if _, aerr := append(&expr_buf, '\n'); aerr != nil { line_err = true; break }
 			}
 			// Strip trailing line-continuation backslash when continuing a line.
 			chunk := raw_line
@@ -1339,18 +1277,23 @@ run_repl :: proc(
 				has_bs = true
 				chunk = tr[:len(tr) - 1]
 			}
-			if len(expr_buf) + len(chunk) > REPL_MAX_LINE_BYTES {
+			sep_len := 1 if len(expr_buf) > 0 else 0
+			if len(expr_buf) + sep_len + len(chunk) > REPL_MAX_LINE_BYTES {
 				repl_errln(stderr_w, "stury: error: input line exceeds maximum length")
 				line_err = true
 				break
 			}
-			if len(chunk) > 0 {
-				if _, aerr := append(&expr_buf, ..transmute([]u8)chunk); aerr != nil {
-					if o.budget.memory > 0 { sync.atomic_store(&load_guard.exceeded, 0) }
-					repl_errln(stderr_w, "stury: error: memory limit exceeded (--max-memory)" if o.budget.memory > 0 else "stury: error: out of memory")
-					line_err = true
-					break
-				}
+			aerr: runtime.Allocator_Error
+			if sep_len > 0 {
+				_, aerr = append(&expr_buf, '\n')
+			}
+			if aerr == nil && len(chunk) > 0 {
+				_, aerr = append(&expr_buf, ..transmute([]u8)chunk)
+			}
+			if aerr != nil {
+				report_line_oom(stderr_w, o.budget.memory > 0, &load_guard)
+				line_err = true
+				break
 			}
 			if !has_bs {
 				break
@@ -1380,25 +1323,25 @@ run_repl :: proc(
 			case ":quit", ":q":
 				break
 			case ":help", ":h":
-				if stderr_w.procedure != nil {
-					_, _ = io.write_string(stderr_w, REPL_HELP_TEXT)
-					repl_flush_writer(stderr_w)
-				}
+				repl_errf(stderr_w, "%s", REPL_HELP_TEXT)
 				continue
 			case ":filter":
 				repl_errln(stderr_w, last_filter if has_last_ok else "(none)")
 				continue
 			case ":mode":
 				if cmd_arg == "" {
-					mname := "sql" if mode == .Sql else ("jsonpath" if mode == .Jsonpath else "jq")
-					repl_errf(stderr_w, "mode: %s\n", mname)
+					repl_errf(stderr_w, "mode: %s\n", REPL_MODE_NAMES[mode])
 					continue
 				}
-				switch cmd_arg {
-				case "jq":       mode = .Jq
-				case "sql":      mode = .Sql
-				case "jsonpath": mode = .Jsonpath
-				case:
+				matched := false
+				for name, m in REPL_MODE_NAMES {
+					if cmd_arg == name {
+						mode = m
+						matched = true
+						break
+					}
+				}
+				if !matched {
 					repl_errf(stderr_w, "stury: repl: unknown mode %q (expected jq, sql, or jsonpath)\n", cmd_arg)
 					continue
 				}
@@ -1445,14 +1388,8 @@ run_repl :: proc(
 					repl_errln(stderr_w, "stury: repl: no evaluated output to save")
 					continue
 				}
-				af, aok := atomic_output_open(cmd_arg, stderr_w, alloc)
-				if aok {
-					if werr := write_all_os_file(af.file, last_stdout); werr != nil {
-						atomic_output_abort(&af)
-						repl_errf(stderr_w, "stury: error: Could not write %s: %s\n", cmd_arg, os.error_string(werr), flush = false)
-					} else if atomic_output_commit(&af, stderr_w) {
-						repl_errf(stderr_w, "saved %d bytes to %s\n", len(last_stdout), cmd_arg, flush = false)
-					}
+				if write_atomic_artifact(cmd_arg, last_stdout, ".stury-out-", "output file", stderr_w, alloc) {
+					repl_errf(stderr_w, "saved %d bytes to %s\n", len(last_stdout), cmd_arg, flush = false)
 				}
 				repl_flush_writer(stderr_w)
 				continue
@@ -1474,10 +1411,7 @@ run_repl :: proc(
 				if exp_entry, eok := repl_compile_entry(&eff_o, &srv, target_mode, target_expr, var_names[:], aux_names[:], stderr_w, alloc); eok {
 					exp_str := repl_build_explain(&eff_o, exp_entry, inputs[:], alloc)
 					serve_cache_entry_release(exp_entry)
-					if stderr_w.procedure != nil {
-						_, _ = io.write_string(stderr_w, exp_str)
-						repl_flush_writer(stderr_w)
-					}
+					repl_errf(stderr_w, "%s", exp_str)
 					delete(exp_str, alloc)
 				}
 				continue
@@ -1499,7 +1433,7 @@ run_repl :: proc(
 					ana_stats: engine.Exec_Stats
 					run_ok := repl_run_filter(&rctx_eval, ana_entry, comp_ms, false, stats_out = &ana_stats)
 					serve_cache_entry_release(ana_entry)
-					if run_ok {
+					if run_ok && stderr_w.procedure != nil {
 						explain_analyze_print(stderr_w, &ana_stats, alloc)
 						repl_flush_writer(stderr_w)
 					}

@@ -41,25 +41,26 @@ build_schema_opts_key :: proc(
 	format_assert: bool,
 	skip_formats: schema.String_Formats,
 	dups: tape.Duplicates,
+	budget: tape.Budget,
 	allow_files: bool,
 	root_dir: string,
 	alloc: runtime.Allocator,
 ) -> string {
-	sb := strings.builder_make(0, 64, alloc)
+	sb := strings.builder_make(0, 80, alloc)
 	sf_bits := transmute(u32)skip_formats
 	switch sfmt {
 	case .Json, .Yaml:
 		d_int := -1
 		if dv, has_d := draft.?; has_d { d_int = int(dv) }
-		fmt.sbprintf(&sb, "sc:%d:%d:%d:%x:%d:%d", int(sfmt), d_int, 1 if format_assert else 0, sf_bits, int(dups), 1 if allow_files else 0)
+		fmt.sbprintf(&sb, "sc:%d:%d:%d:%x:%d:%d:%d:%d:%d:%d:%d", int(sfmt), d_int, 1 if format_assert else 0, sf_bits, int(dups), budget.depth, budget.nodes, budget.memory, budget.steps, budget.expansion, 1 if allow_files else 0)
 		if allow_files {
 			strings.write_byte(&sb, ':')
 			strings.write_string(&sb, root_dir)
 		}
-	case .Ddl, .Xsd:
+	case .Ddl:
 		fmt.sbprintf(&sb, "sc:%d:%d:%x", int(sfmt), 1 if format_assert else 0, sf_bits)
-	case .Dtd:
-		fmt.sbprintf(&sb, "sc:%d", int(sfmt))
+	case .Xsd, .Dtd:
+		fmt.sbprintf(&sb, "sc:%d:%d:%x:%d:%d:%d:%d:%d", int(sfmt), 1 if format_assert else 0, sf_bits, budget.depth, budget.nodes, budget.memory, budget.steps, budget.expansion)
 	}
 	return strings.to_string(sb)
 }
@@ -71,14 +72,14 @@ serve_cache_finish_entry :: proc(
 	proto: Serve_Cache_Entry,
 	opts_key, source: string,
 	req_alloc: runtime.Allocator,
-) -> (entry: ^Serve_Cache_Entry, err_code, err_msg: string) {
+) -> (entry: ^Serve_Cache_Entry, cached: bool, err_code, err_msg: string, err_line, err_col: u64) {
 	ca := srv.cache.s3.alloc
 	ne, aerr := new(Serve_Cache_Entry, ca)
 	if aerr != nil || ne == nil {
 		tmp := proto
 		tmp.allocator = ca
 		serve_cache_entry_destroy_fields(&tmp)
-		return nil, "INTERNAL_ERROR", strings.clone("out of memory", req_alloc)
+		return nil, false, "INTERNAL_ERROR", strings.clone("out of memory", req_alloc), 0, 0
 	}
 	kh := fnv1a_u64(proto.kind, opts_key, source)
 	ne^ = proto
@@ -89,16 +90,31 @@ serve_cache_finish_entry :: proc(
 	ok_key, kerr := strings.clone(opts_key, ca)
 	if kerr != nil {
 		serve_cache_entry_destroy(ne)
-		return nil, "INTERNAL_ERROR", strings.clone("out of memory", req_alloc)
+		return nil, false, "INTERNAL_ERROR", strings.clone("out of memory", req_alloc), 0, 0
 	}
 	ne.opts_key = ok_key
 	ok_src, serr := strings.clone(source, ca)
 	if serr != nil {
 		serve_cache_entry_destroy(ne)
-		return nil, "INTERNAL_ERROR", strings.clone("out of memory", req_alloc)
+		return nil, false, "INTERNAL_ERROR", strings.clone("out of memory", req_alloc), 0, 0
 	}
 	ne.source = ok_src
-	return serve_cache_put(&srv.cache, ne), "", ""
+	return serve_cache_put(&srv.cache, ne), false, "", "", 0, 0
+}
+
+@(private = "file", optimization_mode = "favor_size")
+serve_compile_offset_err :: proc(
+	has_err: bool,
+	source: string,
+	offset: int,
+	msg, fallback_msg, oom_msg: string,
+	req_alloc: runtime.Allocator,
+) -> (entry: ^Serve_Cache_Entry, cached: bool, err_code, err_msg: string, err_line, err_col: u64) {
+	if !has_err {
+		return nil, false, "INTERNAL_ERROR", strings.clone(oom_msg, req_alloc), 0, 0
+	}
+	pl := tape.offset_place(transmute([]u8)source, nil, u64(max(offset, 0)))
+	return nil, false, "COMPILE_ERROR", strings.clone(msg if msg != "" else fallback_msg, req_alloc), pl.line, pl.col
 }
 
 @(private, optimization_mode = "favor_size")
@@ -172,9 +188,7 @@ serve_compile_or_get_jq :: proc(
 		prog.prog.modules = {}
 	}
 
-	ne, ec, em := serve_cache_finish_entry(srv, {kind = .Jq, jq_prog = prog}, opts_key, source, req_alloc)
-	if ec != "" { return nil, false, ec, em, 0, 0 }
-	return ne, false, "", "", 0, 0
+	return serve_cache_finish_entry(srv, {kind = .Jq, jq_prog = prog}, opts_key, source, req_alloc)
 }
 
 @(private, optimization_mode = "favor_size")
@@ -197,17 +211,10 @@ serve_compile_or_get_jsonpath :: proc(
 	prog, jerr := stury.jsonpath_compile(source, {}, ca)
 	if jerr.kind != .None || prog == nil {
 		if prog != nil { stury.jsonpath_destroy(prog) }
-		if jerr.kind == .None {
-			return nil, false, "INTERNAL_ERROR", strings.clone("out of memory compiling JSONPath query", req_alloc), 0, 0
-		}
-		pl := tape.offset_place(transmute([]u8)source, nil, u64(max(jerr.offset, 0)))
-		msg := strings.clone(jerr.message if jerr.message != "" else "invalid JSONPath expression", req_alloc)
-		return nil, false, "COMPILE_ERROR", msg, pl.line, pl.col
+		return serve_compile_offset_err(jerr.kind != .None, source, jerr.offset, jerr.message, "invalid JSONPath expression", "out of memory compiling JSONPath query", req_alloc)
 	}
 
-	ne, ec, em := serve_cache_finish_entry(srv, {kind = .Jsonpath, jp_prog = prog}, opts_key, source, req_alloc)
-	if ec != "" { return nil, false, ec, em, 0, 0 }
-	return ne, false, "", "", 0, 0
+	return serve_cache_finish_entry(srv, {kind = .Jsonpath, jp_prog = prog}, opts_key, source, req_alloc)
 }
 
 @(private, optimization_mode = "favor_size")
@@ -255,17 +262,10 @@ serve_compile_or_get_sql :: proc(
 	if serr.kind != .None || prog == nil {
 		defer stury.sql_destroy_compile_error(&serr)
 		if prog != nil { stury.sql_destroy(prog) }
-		if serr.kind == .None {
-			return nil, false, "INTERNAL_ERROR", strings.clone("out of memory compiling SQL query", req_alloc), 0, 0
-		}
-		pl := tape.offset_place(transmute([]u8)source, nil, u64(max(serr.offset, 0)))
-		msg := strings.clone(serr.message if serr.message != "" else "invalid SQL query", req_alloc)
-		return nil, false, "COMPILE_ERROR", msg, pl.line, pl.col
+		return serve_compile_offset_err(serr.kind != .None, source, serr.offset, serr.message, "invalid SQL query", "out of memory compiling SQL query", req_alloc)
 	}
 
-	ne, ec, em := serve_cache_finish_entry(srv, {kind = .Sql, sql_prog = prog}, opts_key, source, req_alloc)
-	if ec != "" { return nil, false, ec, em, 0, 0 }
-	return ne, false, "", "", 0, 0
+	return serve_cache_finish_entry(srv, {kind = .Sql, sql_prog = prog}, opts_key, source, req_alloc)
 }
 
 @(private, optimization_mode = "favor_size")
@@ -284,7 +284,7 @@ serve_compile_or_get_schema :: proc(
 	err_code, err_msg: string,
 	err_line, err_col: u64,
 ) {
-	opts_key := build_schema_opts_key(sfmt, draft, format_assert, srv.o.no_formats, dups, srv.allow_files, srv.root_dir, req_alloc)
+	opts_key := build_schema_opts_key(sfmt, draft, format_assert, srv.o.no_formats, dups, budget, srv.allow_files, srv.root_dir, req_alloc)
 	defer delete(opts_key, req_alloc)
 	if hit, ok := serve_cache_get(&srv.cache, .Schema, opts_key, source); ok {
 		return hit, true, "", "", 0, 0
@@ -353,30 +353,21 @@ serve_compile_or_get_schema :: proc(
 			return nil, false, code, msg, u64(derr.line), u64(derr.col)
 		}
 
-	case .Xsd:
+	case .Xsd, .Dtd:
 		xerr: xsd.Error
-		sc, xerr = stury.schema_compile_xsd(src_bytes, {assert_format = format_assert, budget = budget}, ca)
-		if xerr.kind != .None || sc == nil {
-			defer xsd.error_destroy(&xerr)
-			if sc != nil { stury.schema_destroy(sc) }
-			code := "BUDGET_EXCEEDED" if (xerr.kind == .Budget_Exceeded || xerr.kind == .No_Memory) else "COMPILE_ERROR"
-			msg := strings.clone(xerr.message if xerr.message != "" else "invalid XSD schema", req_alloc)
-			return nil, false, code, msg, u64(xerr.line), u64(xerr.col)
+		if sfmt == .Xsd {
+			sc, xerr = stury.schema_compile_xsd(src_bytes, {assert_format = format_assert, budget = budget}, ca)
+		} else {
+			sc, xerr = stury.schema_compile_dtd(src_bytes, {budget = budget}, ca)
 		}
-
-	case .Dtd:
-		xerr: xsd.Error
-		sc, xerr = stury.schema_compile_dtd(src_bytes, {budget = budget}, ca)
 		if xerr.kind != .None || sc == nil {
 			defer xsd.error_destroy(&xerr)
 			if sc != nil { stury.schema_destroy(sc) }
 			code := "BUDGET_EXCEEDED" if (xerr.kind == .Budget_Exceeded || xerr.kind == .No_Memory) else "COMPILE_ERROR"
-			msg := strings.clone(xerr.message if xerr.message != "" else "invalid DTD schema", req_alloc)
-			return nil, false, code, msg, u64(xerr.line), u64(xerr.col)
+			fallback := "invalid XSD schema" if sfmt == .Xsd else "invalid DTD schema"
+			return nil, false, code, strings.clone(xerr.message if xerr.message != "" else fallback, req_alloc), u64(xerr.line), u64(xerr.col)
 		}
 	}
 
-	ne, ec, em := serve_cache_finish_entry(srv, {kind = .Schema, schema_prog = sc}, opts_key, source, req_alloc)
-	if ec != "" { return nil, false, ec, em, 0, 0 }
-	return ne, false, "", "", 0, 0
+	return serve_cache_finish_entry(srv, {kind = .Schema, schema_prog = sc}, opts_key, source, req_alloc)
 }

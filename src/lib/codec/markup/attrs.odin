@@ -1,7 +1,6 @@
 package markup
 
 import "base:runtime"
-import "core:strings"
 import base_sort "stury:lib/base/sort"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
@@ -87,55 +86,10 @@ attr_pair_push :: proc(
 	return false, nil
 }
 
-// Decoded attribute name/value pair owned by the caller's allocator.
-Attr_KV :: struct {
-	name, val: string,
-}
-
-// Collects all `.Attribute` facts of `node` as owned decoded `(name, val)` pairs.
-collect_doc_attrs :: proc(
-	doc: ^tape.Document,
-	node: tape.Node_Index,
-	buf: ^[dynamic]u8,
-	alloc: runtime.Allocator,
-) -> (
-	out: [dynamic]Attr_KV,
-	err: runtime.Allocator_Error,
-) {
-	out = make([dynamic]Attr_KV, 0, 4, alloc) or_return
-	for f in tape.facts_of(doc, node) {
-		if f.kind != .Attribute { continue }
-		nk, nv := tape.attribute(doc, f)
-		k, kst := tape.decode_text_into(doc, nk, buf)
-		if kst == .Out_Of_Memory { return out, .Out_Of_Memory }
-		if kst != .Ok { continue }
-		ks := strings.clone(k, alloc) or_return
-		v, vst := tape.decode_text_into(doc, nv, buf)
-		if vst == .Out_Of_Memory { delete(ks, alloc); return out, .Out_Of_Memory }
-		if vst != .Ok { delete(ks, alloc); continue }
-		vs, vaerr := strings.clone(v, alloc)
-		if vaerr != nil { delete(ks, alloc); return out, vaerr }
-		if _, aerr := append(&out, Attr_KV{ks, vs}); aerr != nil {
-			delete(ks, alloc)
-			delete(vs, alloc)
-			return out, aerr
-		}
-	}
-	return out, nil
-}
-
-destroy_attr_kvs :: proc(list: ^[dynamic]Attr_KV, alloc: runtime.Allocator) {
-	for kv in list^ {
-		delete(kv.name, alloc)
-		delete(kv.val, alloc)
-	}
-	delete(list^)
-}
-
 // Compares two attribute lists modulo ordering; when `allow_extra_xmlns` is true, extra `xmlns` / `xmlns:*`
 // attributes in `got` (hoisted during `Base_Ref` moves) are ignored.
-same_sorted_attrs :: proc(exp, got: []Attr_KV, allow_extra_xmlns := false) -> bool {
-	less_attr :: proc(a, b: Attr_KV) -> bool {
+same_sorted_attrs :: proc(exp, got: []tape.Attr_KV, allow_extra_xmlns := false) -> bool {
+	less_attr :: proc(a, b: tape.Attr_KV) -> bool {
 		return a.name < b.name || (a.name == b.name && a.val < b.val)
 	}
 	base_sort.by(exp, less_attr)
@@ -162,7 +116,7 @@ same_sorted_attrs :: proc(exp, got: []Attr_KV, allow_extra_xmlns := false) -> bo
 
 // Applies attribute `Fact_Override`s from an overlay edit node to an ordered attribute list (arena-allocated).
 apply_attr_fact_edits :: proc(
-	expected: ^[dynamic]Attr_KV,
+	expected: ^[dynamic]tape.Attr_KV,
 	facts: []edit.Fact_Override,
 	case_fold: bool,
 	sc: runtime.Allocator,
@@ -189,7 +143,7 @@ apply_attr_fact_edits :: proc(
 				}
 				aname = string(buf)
 			}
-			append(expected, Attr_KV{aname, f.values[0]}) or_return
+			append(expected, tape.Attr_KV{aname, f.values[0]}) or_return
 		}
 	}
 	return nil

@@ -9,6 +9,7 @@ import "core:strings"
 import "core:sync"
 import "core:time"
 import "stury:engine"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/schema/schema"
 import "stury:stury"
@@ -38,17 +39,9 @@ Serve_Schema_Fmt :: enum u8 {
 }
 
 @(private)
-S3_Queue :: enum u8 {
-	None,
-	Small,
-	Main,
-}
-
-@(private)
 S3_Link :: struct {
 	prev:        ^S3_Link,
 	next:        ^S3_Link,
-	queue:       S3_Queue,
 	freq:        u8, // saturated 2-bit access counter (0..3)
 	refcount:    i32,
 	seeded_hash: u64,
@@ -199,26 +192,15 @@ Serve_State :: struct {
 // ---- Seeded hashing & open-addressed O(1) index tables
 
 @(private = "file", optimization_mode = "favor_size")
-serve_mix64 :: proc "contextless" (x: u64) -> u64 {
-	v := x
-	v ~= v >> 30
-	v *= 0xBF58476D1CE4E5B9
-	v ~= v >> 27
-	v *= 0x94D049BB133111EB
-	v ~= v >> 31
-	return v
-}
-
-@(private = "file", optimization_mode = "favor_size")
 serve_u64_seeded_hash :: proc "contextless" (seed, v: u64) -> u64 {
-	return serve_mix64(v ~ seed)
+	return spell.mix64(v ~ seed)
 }
 
 @(private = "file", optimization_mode = "favor_size")
 serve_prog_seeded_hash :: proc "contextless" (seed: u64, kind: Serve_Cache_Kind, opts_key, source: string) -> u64 {
 	h := tape.text_hash64(transmute([]u8)opts_key, seed ~ (u64(kind) * 0x9E3779B97F4A7C15))
 	h = tape.text_hash64(transmute([]u8)source, h ~ u64(len(opts_key)))
-	return serve_mix64(h ~ (u64(len(source)) * 0xBF58476D1CE4E5B9))
+	return spell.mix64(h ~ (u64(len(source)) * 0xBF58476D1CE4E5B9))
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -232,12 +214,12 @@ serve_doc_file_seeded_hash :: proc "contextless" (
 	fmt_opts_key: string,
 ) -> u64 {
 	h := seed ~ (u64(format_id) * 0x9E3779B97F4A7C15) ~ (u64(dups) * 0xBF58476D1CE4E5B9)
-	h = serve_mix64(h ~ u64(mtime_ns))
-	h = serve_mix64(h ~ u64(file_size))
-	h = serve_mix64(h ~ dev)
-	h = serve_mix64(h ~ ino)
+	h = spell.mix64(h ~ u64(mtime_ns))
+	h = spell.mix64(h ~ u64(file_size))
+	h = spell.mix64(h ~ dev)
+	h = spell.mix64(h ~ ino)
 	h = tape.text_hash64(transmute([]u8)fmt_opts_key, h)
-	return serve_mix64(tape.text_hash64(transmute([]u8)canon_path, h))
+	return spell.mix64(tape.text_hash64(transmute([]u8)canon_path, h))
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -250,7 +232,7 @@ serve_doc_content_seeded_hash :: proc "contextless" (
 ) -> u64 {
 	h := seed ~ (u64(format_id) * 0x9E3779B97F4A7C15) ~ (u64(dups) * 0xBF58476D1CE4E5B9)
 	h = tape.text_hash64(transmute([]u8)fmt_opts_key, h ~ u64(len(raw_bytes)))
-	return serve_mix64(tape.text_hash64(raw_bytes, h))
+	return spell.mix64(tape.text_hash64(raw_bytes, h))
 }
 
 @(private, optimization_mode = "favor_size")
@@ -311,11 +293,8 @@ s3_table_destroy :: proc(t: ^S3_Hash_Table) {
 }
 
 @(private = "file", optimization_mode = "favor_size")
-s3_table_grow :: proc(t: ^S3_Hash_Table, min_cap := 16) -> bool {
-	new_cap := max(min_cap, 16)
-	if len(t.slots) > 0 {
-		new_cap = max(new_cap, len(t.slots) * 2)
-	}
+s3_table_grow :: proc(t: ^S3_Hash_Table) -> bool {
+	new_cap := max(16, len(t.slots) * 2)
 	nslots, err := make([]S3_Hash_Slot, new_cap, t.alloc)
 	if err != nil { return false }
 	mask := new_cap - 1
@@ -341,7 +320,7 @@ s3_table_find :: proc(t: ^S3_Hash_Table, hash: u64, match: S3_Match_Proc, ctx: r
 	for {
 		s := slots[idx]
 		if s.ptr == nil { return nil }
-		if s.hash == hash && match(s.ptr, ctx) { return s.ptr }
+		if s.hash == hash && (match == nil || match(s.ptr, ctx)) { return s.ptr }
 		idx = (idx + 1) & mask
 	}
 }
@@ -401,19 +380,6 @@ ghost_norm_hash :: proc "contextless" (h: u64) -> u64 {
 	return h if h != 0 else 1
 }
 
-@(private = "file")
-Ghost_Find_Ctx :: struct {
-	g:  ^S3_Ghost,
-	nh: u64,
-}
-
-@(private = "file", optimization_mode = "favor_size")
-ghost_match_proc :: proc(ptr: rawptr, ctx: rawptr) -> bool {
-	c := (^Ghost_Find_Ctx)(ctx)
-	idx := i32(uintptr(ptr) - 1)
-	return c.g.nodes[idx].hash == c.nh
-}
-
 @(private = "file", optimization_mode = "favor_size")
 s3_ghost_init :: proc(g: ^S3_Ghost, cap_max: int, alloc: runtime.Allocator) {
 	g^ = {
@@ -457,8 +423,7 @@ s3_ghost_unlink :: proc(g: ^S3_Ghost, idx: i32) {
 s3_ghost_take :: proc(g: ^S3_Ghost, raw_hash: u64) -> bool {
 	if g.cap_max <= 0 || g.count == 0 { return false }
 	nh := ghost_norm_hash(raw_hash)
-	fctx := Ghost_Find_Ctx{g = g, nh = nh}
-	ptr := s3_table_find(&g.table, nh, ghost_match_proc, &fctx)
+	ptr := s3_table_find(&g.table, nh, nil, nil)
 	if ptr == nil { return false }
 	s3_table_remove(&g.table, nh, ptr)
 	s3_ghost_unlink(g, i32(uintptr(ptr) - 1))
@@ -469,17 +434,15 @@ s3_ghost_take :: proc(g: ^S3_Ghost, raw_hash: u64) -> bool {
 s3_ghost_push :: proc(g: ^S3_Ghost, raw_hash: u64) {
 	if g.cap_max <= 0 { return }
 	nh := ghost_norm_hash(raw_hash)
-	fctx := Ghost_Find_Ctx{g = g, nh = nh}
-	if s3_table_find(&g.table, nh, ghost_match_proc, &fctx) != nil { return }
-	idx: i32
+	if s3_table_find(&g.table, nh, nil, nil) != nil { return }
 	if g.count >= g.cap_max {
 		ev := g.tail
 		if ev < 0 { return }
 		s3_table_remove(&g.table, g.nodes[ev].hash, rawptr(uintptr(ev + 1)))
 		s3_ghost_unlink(g, ev)
-		idx = g.free_head
-		g.free_head = g.nodes[idx].next
-	} else if g.free_head >= 0 {
+	}
+	idx: i32
+	if g.free_head >= 0 {
 		idx = g.free_head
 		g.free_head = g.nodes[idx].next
 	} else {
@@ -504,7 +467,7 @@ s3_ghost_push :: proc(g: ^S3_Ghost, raw_hash: u64) {
 // ---- S3-FIFO core queues (Small ~10%, Main ~90%, Ghost for Small evictions)
 
 @(private = "file", optimization_mode = "favor_size")
-s3_push_head :: proc "contextless" (q: ^S3_Queue_List, n: ^S3_Link, kind: S3_Queue) {
+s3_push_head :: proc "contextless" (q: ^S3_Queue_List, n: ^S3_Link) {
 	n.prev = nil
 	n.next = q.head
 	if q.head != nil {
@@ -513,7 +476,6 @@ s3_push_head :: proc "contextless" (q: ^S3_Queue_List, n: ^S3_Link, kind: S3_Que
 		q.tail = n
 	}
 	q.head = n
-	n.queue = kind
 	q.count += 1
 }
 
@@ -575,10 +537,9 @@ s3_evict_one :: proc(s: ^S3_State) -> ^S3_Link {
 			t := s3_pop_tail(&s.small)
 			if t.freq > 0 && s.main_cap > 0 {
 				t.freq = 0
-				s3_push_head(&s.main, t, .Main)
+				s3_push_head(&s.main, t)
 				continue
 			}
-			t.queue = .None
 			s.count -= 1
 			s3_table_remove(&s.by_entry, t.seeded_hash, t)
 			s3_ghost_push(&s.ghost, t.seeded_hash)
@@ -588,10 +549,9 @@ s3_evict_one :: proc(s: ^S3_State) -> ^S3_Link {
 			t := s3_pop_tail(&s.main)
 			if t.freq > 0 {
 				t.freq -= 1
-				s3_push_head(&s.main, t, .Main)
+				s3_push_head(&s.main, t)
 				continue
 			}
-			t.queue = .None
 			s.count -= 1
 			s3_table_remove(&s.by_entry, t.seeded_hash, t)
 			return t
@@ -607,9 +567,9 @@ s3_insert :: proc(s: ^S3_State, n: ^S3_Link, seeded_hash: u64) {
 	n.freq = 0
 	from_ghost := s3_ghost_take(&s.ghost, seeded_hash)
 	if from_ghost && s.main_cap > 0 {
-		s3_push_head(&s.main, n, .Main)
+		s3_push_head(&s.main, n)
 	} else {
-		s3_push_head(&s.small, n, .Small)
+		s3_push_head(&s.small, n)
 	}
 	s.count += 1
 	_ = s3_table_insert(&s.by_entry, seeded_hash, n)
@@ -619,7 +579,7 @@ s3_insert :: proc(s: ^S3_State, n: ^S3_Link, seeded_hash: u64) {
 s3_release_list :: proc(head: ^S3_Link, release_fn: proc(^S3_Link)) {
 	for cur := head; cur != nil; {
 		nxt := cur.next
-		cur.prev, cur.next, cur.queue = nil, nil, .None
+		cur.prev, cur.next = nil, nil
 		release_fn(cur)
 		cur = nxt
 	}
@@ -664,12 +624,6 @@ s3_cache_drain :: proc(s: ^S3_State, lock: ^sync.Mutex, release_fn: proc(^S3_Lin
 }
 
 // ---- Compiled program cache (`Serve_Cache`)
-
-@(private, optimization_mode = "favor_size")
-serve_cache_init :: proc(c: ^Serve_Cache, max_entries: int, alloc: runtime.Allocator) {
-	c^ = {by_key = {alloc = alloc}}
-	s3_state_init(&c.s3, max_entries, alloc)
-}
 
 @(private, optimization_mode = "favor_size")
 serve_cache_entry_destroy_fields :: proc(e: ^Serve_Cache_Entry) {
@@ -717,19 +671,6 @@ prog_match_proc :: proc(ptr: rawptr, ctx: rawptr) -> bool {
 	return e.kind == c.kind && e.opts_key == c.opts_key && e.source == c.source
 }
 
-@(private = "file")
-Key_Find_Ctx :: struct {
-	key_id:  u64,
-	key_hex: string,
-}
-
-@(private = "file", optimization_mode = "favor_size")
-key_match_proc :: proc(ptr: rawptr, ctx: rawptr) -> bool {
-	e := (^Serve_Cache_Entry)(ptr)
-	c := (^Key_Find_Ctx)(ctx)
-	return e.key_hash == c.key_id && strings.equal_fold(string(e.key_hex[:]), c.key_hex)
-}
-
 @(private, optimization_mode = "favor_size")
 serve_cache_get :: proc(c: ^Serve_Cache, kind: Serve_Cache_Kind, opts_key, source: string) -> (^Serve_Cache_Entry, bool) {
 	enabled := c.s3.max_entries > 0
@@ -744,9 +685,9 @@ serve_cache_get :: proc(c: ^Serve_Cache, kind: Serve_Cache_Kind, opts_key, sourc
 serve_cache_get_by_key :: proc(c: ^Serve_Cache, key_hex: string) -> (^Serve_Cache_Entry, bool) {
 	key_id, valid_hex := parse_hex_u64(key_hex)
 	enabled := c.s3.max_entries > 0 && valid_hex
+	// `serve_u64_seeded_hash` is a bijection on `u64`, so hash equality proves `e.key_hash == key_id`.
 	kh := serve_u64_seeded_hash(c.s3.seed, key_id) if enabled else 0
-	fctx := Key_Find_Ctx{key_id = key_id, key_hex = key_hex}
-	ptr := s3_locked_get(&c.lock, &c.by_key, &c.hits, &c.misses, enabled, kh, key_match_proc, &fctx)
+	ptr := s3_locked_get(&c.lock, &c.by_key, &c.hits, &c.misses, enabled, kh, nil, nil)
 	return (^Serve_Cache_Entry)(ptr), ptr != nil
 }
 
@@ -786,18 +727,7 @@ serve_cache_put :: proc(c: ^Serve_Cache, e: ^Serve_Cache_Entry) -> ^Serve_Cache_
 	return e
 }
 
-@(private, optimization_mode = "favor_size")
-serve_cache_destroy :: proc(c: ^Serve_Cache) {
-	s3_cache_drain(&c.s3, &c.lock, serve_cache_release_link, &c.by_key)
-}
-
 // ---- Bounded parsed-Document entry cache (`Serve_Doc_Cache`)
-
-@(private, optimization_mode = "favor_size")
-serve_doc_cache_init :: proc(dc: ^Serve_Doc_Cache, max_entries: int, max_bytes: u64, alloc: runtime.Allocator) {
-	dc^ = {max_bytes = max_bytes}
-	s3_state_init(&dc.s3, max_entries, alloc)
-}
 
 @(private, optimization_mode = "favor_size")
 serve_doc_entry_raw_bytes :: proc "contextless" (e: ^Serve_Doc_Entry) -> []u8 {
@@ -1067,14 +997,6 @@ serve_doc_cache_put :: proc(dc: ^Serve_Doc_Cache, e: ^Serve_Doc_Entry) -> (entry
 	return e, true
 }
 
-@(private, optimization_mode = "favor_size")
-serve_doc_cache_destroy :: proc(dc: ^Serve_Doc_Cache) {
-	s3_cache_drain(&dc.s3, &dc.lock, serve_doc_release_link)
-	sync.mutex_lock(&dc.lock)
-	dc.cur_bytes = 0
-	sync.mutex_unlock(&dc.lock)
-}
-
 // ---- Serve state lifecycle
 
 @(private, optimization_mode = "favor_size")
@@ -1089,11 +1011,7 @@ serve_state_init :: proc(
 	if bo, has_bo := budget_override.?; has_bo {
 		eff_budget = bo
 	} else {
-		eff_budget = o.budget
-		if eff_budget.memory == 0    { eff_budget.memory = SERVE_DEFAULT_MAX_MEMORY }
-		if eff_budget.nodes == 0     { eff_budget.nodes = u32(SERVE_DEFAULT_MAX_NODES) }
-		if eff_budget.steps == 0     { eff_budget.steps = SERVE_DEFAULT_MAX_STEPS }
-		if eff_budget.expansion == 0 { eff_budget.expansion = SERVE_DEFAULT_EXPANSION }
+		eff_budget = tape.merge_budget({nodes = u32(SERVE_DEFAULT_MAX_NODES), memory = SERVE_DEFAULT_MAX_MEMORY, steps = SERVE_DEFAULT_MAX_STEPS, expansion = SERVE_DEFAULT_EXPANSION}, o.budget)
 	}
 	eff_allow := allow_files_override.? or_else o.serve_allow_files
 	srv^ = {
@@ -1107,9 +1025,11 @@ serve_state_init :: proc(
 		budget            = eff_budget,
 	}
 	srv.lalloc = locked_allocator_of(&srv.alloc_guard, alloc)
-	serve_cache_init(&srv.cache, o.serve_max_cache, srv.lalloc)
+	srv.cache = {by_key = {alloc = srv.lalloc}}
+	s3_state_init(&srv.cache.s3, o.serve_max_cache, srv.lalloc)
 	doc_max_bytes := min(eff_budget.memory, SERVE_DOC_CACHE_DEFAULT_MAX_BYTES) if eff_budget.memory > 0 else SERVE_DOC_CACHE_DEFAULT_MAX_BYTES
-	serve_doc_cache_init(&srv.doc_cache, o.serve_max_cache, doc_max_bytes, srv.lalloc)
+	srv.doc_cache = {max_bytes = doc_max_bytes}
+	s3_state_init(&srv.doc_cache.s3, o.serve_max_cache, srv.lalloc)
 	if o.schema_ref != "" {
 		srv.root_dir = o.schema_ref
 	} else if cwd, cerr := os.get_working_directory(srv.lalloc); cerr == nil && cwd != "" {
@@ -1135,14 +1055,13 @@ serve_state_init :: proc(
 @(private, optimization_mode = "favor_size")
 serve_state_destroy :: proc(srv: ^Serve_State) {
 	if srv == nil { return }
-	serve_cache_destroy(&srv.cache)
-	serve_doc_cache_destroy(&srv.doc_cache)
+	s3_cache_drain(&srv.cache.s3, &srv.cache.lock, serve_cache_release_link, &srv.cache.by_key)
+	s3_cache_drain(&srv.doc_cache.s3, &srv.doc_cache.lock, serve_doc_release_link)
 	schema_ref_index_destroy(&srv.ref_index)
 	delete(srv.mod_search_dirs)
 	if srv.root_dir_owned && srv.root_dir != "" {
 		delete(srv.root_dir, srv.lalloc)
 	}
-	locked_allocator_destroy(&srv.alloc_guard)
 	srv^ = {}
 }
 
@@ -1232,7 +1151,7 @@ serve_open_contained_file :: proc(
 	canon_path: string,
 	mtime_ns: i64,
 	file_size: i64,
-	fid: Follow_File_Id,
+	fid: File_Identity,
 	err_code, err_msg: string,
 ) {
 	if !srv.allow_files {
@@ -1249,7 +1168,7 @@ serve_open_contained_file :: proc(
 	}
 	mtime_ns = time.time_to_unix_nano(tfi.modification_time)
 	file_size = tfi.size
-	fid = follow_fd_identity(tf)
+	fid = fd_identity(tf)
 	os.file_info_delete(tfi, alloc)
 	return tf, cp, mtime_ns, file_size, fid, "", ""
 }

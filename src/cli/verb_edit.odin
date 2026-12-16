@@ -182,7 +182,7 @@ edit_doc_where_init :: proc(o: ^Options, osink: ^Out_Stream, stderr_w: io.Writer
 		jq.destroy_program(prog)
 		return {}, false, EXIT_USAGE
 	}
-	worker, wok := new_query_worker(sh, alloc, true)
+	worker, wok := stury.session_new_worker(&sh.session, alloc)
 	if !wok {
 		fmt.wprintln(stderr_w, "stury: error: out of memory")
 		shared_query_destroy(sh)
@@ -196,7 +196,7 @@ edit_doc_where_init :: proc(o: ^Options, osink: ^Out_Stream, stderr_w: io.Writer
 @(private)
 edit_doc_where_destroy :: proc(dw: ^Edit_Doc_Where_State, fast_exit := false) {
 	if dw == nil || !dw.active || fast_exit { return }
-	free_query_worker(dw.worker)
+	stury.session_free_worker(dw.worker)
 	shared_query_destroy(dw.sh)
 	jq.destroy_plan(&dw.plan)
 	jq.destroy_program(dw.prog)
@@ -985,8 +985,7 @@ edit_one_file :: proc(
 ) -> (code: int, open_err, halted, io_fatal: bool) {
 	if walk_report_unlisted(o, p, stderr_w) { return EXIT_OK, true, false, false }
 	disp := "<stdin>" if p == "-" else p
-	explicit_spec := file_spec_is_explicit(o, p, alloc)
-	sp, fr := detect_file_spec(o, p, alloc)
+	sp, fr, explicit_spec := detect_file_spec_info(o, p, alloc)
 	e, _ := engine.entry_of_spec(sp)
 	read_override := in_place_batch_staged_path(ip_batch, p, alloc) if o.in_place else ""
 	v, rok := read_input_view_ci(ci_rep, p, stdin_override, stderr_w, alloc, allow_mmap = !o.in_place, max_memory = o.budget.memory, is_binary = entry_skips_magic_decomp(e), opts = o, spec_hint = sp if explicit_spec else nil, read_path_override = read_override)
@@ -1009,10 +1008,7 @@ edit_one_file :: proc(
 		if !fm_ok {
 			return EXIT_RUNTIME, false, false, false
 		}
-		if bad_idx, ok_b := edit_docs_check_bounds(o, 1); !ok_b {
-			msg := fmt.aprintf("document index %d out of range (file has 1 document)", bad_idx, allocator = alloc)
-			edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", msg)
-			delete(msg, alloc)
+		if !edit_check_doc_bounds(o, 1, ci_rep, stderr_w, disp, alloc) {
 			return EXIT_RUNTIME, false, false, false
 		}
 		fm_ro := read_opts_of(o, fm_sp, runner, xml_transcoded = v.transcoded)
@@ -1056,23 +1052,10 @@ edit_one_file :: proc(
 		defer if !skip_release { delete(out_bytes, balloc) }
 		edit_emit_unshare_notes(unshared[:], disp, stderr_w, ci_rep, alloc)
 		if o.diff_preview {
-			if !edit_emit_unshare_diff(unshared[:], osink, alloc) {
-				return EXIT_USAGE, false, false, true
-			}
-			db_eff, db_prefix, db_owned, _ := markdown_fm_build_bytes(fm.kind, fm.eol, stripped_fm, alloc)
+			db_eff, _, db_owned, _ := markdown_fm_build_bytes(fm.kind, fm.eol, stripped_fm, alloc)
 			defer if db_owned { delete(db_eff, alloc) }
-			_ = db_prefix
-			da, ok_da := build_diff_document(o, fm_eff, disp, fm_sp, .Single, fm_ro, stderr_w, alloc)
-			defer if ok_da { diff_doc_destroy(&da) }
-			db, ok_db := build_diff_document(o, db_eff, disp, fm_sp, .Single, fm_ro, stderr_w, alloc)
-			defer if ok_db { diff_doc_destroy(&db) }
-			if ok_da && ok_db {
-				if dr, derr := engine.diff_documents(&da.doc, &db.doc, {facts = true, max_depth = int(o.budget.depth), seed = tape.random_seed()}, alloc); derr == nil {
-					defer engine.destroy_diff_result(&dr)
-					if !print_diff_changes(osink, &da.doc, &db.doc, dr.changes, false, disp if multi_files else "", alloc, color = o.color_mode == .Always) {
-						return EXIT_USAGE, false, false, true
-					}
-				}
+			if !edit_emit_diff_preview(o, fm_eff, db_eff, disp, fm_sp, .Single, fm_sp, .Single, fm_ro, runner, unshared[:], multi_files, false, false, true, false, 1, 1, osink, stderr_w, alloc) {
+				return EXIT_USAGE, false, false, true
 			}
 		}
 		out_code := commit_file_output(o, p, disp, src, out_bytes, "would change", osink, stderr_w, alloc, changed, ci_rep, "edit.changed", "File would change under edit", false, iv = &v, ip = {batch = ip_batch})
@@ -1138,10 +1121,7 @@ edit_one_file :: proc(
 			for pt in outs { delete(pt.bytes, alloc) }
 			delete(outs)
 		}
-		if bad_idx, ok_b := edit_docs_check_bounds(o, len(spans)); !ok_b {
-			msg := fmt.aprintf("document index %d out of range (file has %d %s)", bad_idx, len(spans), "document" if len(spans) == 1 else "documents", allocator = alloc)
-			edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", msg)
-			delete(msg, alloc)
+		if !edit_check_doc_bounds(o, len(spans), ci_rep, stderr_w, disp, alloc) {
 			return EXIT_RUNTIME, false, false, false
 		}
 		in_doc_count = len(spans)
@@ -1220,10 +1200,7 @@ edit_one_file :: proc(
 		recs, recs_ok := edit_collect_record_spans(src, sp, .Concatenated, ro, disp, stderr_w, ci_rep, alloc, no_snippet = no_snip)
 		if !recs_ok { return EXIT_RUNTIME, false, false, false }
 		defer delete(recs)
-		if bad_idx, ok_b := edit_docs_check_bounds(o, len(recs)); !ok_b {
-			msg := fmt.aprintf("document index %d out of range (file has %d %s)", bad_idx, len(recs), "document" if len(recs) == 1 else "documents", allocator = alloc)
-			edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", msg)
-			delete(msg, alloc)
+		if !edit_check_doc_bounds(o, len(recs), ci_rep, stderr_w, disp, alloc) {
 			return EXIT_RUNTIME, false, false, false
 		}
 		if len(recs) <= 1 && o.edit_docs_mode != .All {
@@ -1260,8 +1237,7 @@ edit_one_file :: proc(
 				for pt, idx in outs {
 					if idx == 0 && recs[0].lo > 0 { append(&out, ..src[:recs[0].lo]) }
 					if e.family == .Yaml && idx > 0 {
-						if len(out) > 0 && out[len(out) - 1] != '\n' { append(&out, '\n') }
-						if !yaml_has_doc_start(pt.bytes) && !yaml_ends_with_doc_end(out[:]) { append(&out, "---\n") }
+						_ = append_yaml_doc_sep(&out, pt.bytes)
 					}
 					append(&out, ..pt.bytes)
 					if pt.passthrough {
@@ -1281,10 +1257,7 @@ edit_one_file :: proc(
 		need_single_doc = true
 	}
 	if need_single_doc {
-		if bad_idx, ok_b := edit_docs_check_bounds(o, 1); !ok_b {
-			msg := fmt.aprintf("document index %d out of range (file has 1 document)", bad_idx, allocator = alloc)
-			edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", msg)
-			delete(msg, alloc)
+		if !edit_check_doc_bounds(o, 1, ci_rep, stderr_w, disp, alloc) {
 			return EXIT_RUNTIME, false, false, false
 		}
 		skip_single, dw_hlt, dw_ec := edit_should_skip_doc(dw, o, 0, src, sp, ro, disp, stderr_w, alloc, ci_rep = ci_rep, file_idx = file_idx, bguard = bguard, check_edit_docs = false)
@@ -1319,6 +1292,28 @@ edit_one_file :: proc(
 	}
 	out_code := commit_file_output(o, p, disp, src, edited, "would change", osink, stderr_w, alloc, changed, ci_rep, "edit.changed", "File would change under edit", e.binary, iv = &v, ip = {batch = ip_batch})
 	return out_code, false, false, out_code == EXIT_USAGE && osink.failed
+}
+
+@(private)
+edit_check_doc_bounds :: proc(o: ^Options, n: int, ci_rep: ^CI_Report, stderr_w: io.Writer, disp: string, alloc: runtime.Allocator) -> bool {
+	if bad_idx, ok_b := edit_docs_check_bounds(o, n); !ok_b {
+		msg := fmt.aprintf("document index %d out of range (file has %d %s)", bad_idx, n, "document" if n == 1 else "documents", allocator = alloc)
+		edit_fail_msg(ci_rep, stderr_w, disp, "stury: edit", msg)
+		delete(msg, alloc)
+		return false
+	}
+	return true
+}
+
+@(private)
+append_yaml_doc_sep :: proc(out: ^[dynamic]u8, next: []u8, check_end := true) -> runtime.Allocator_Error {
+	if len(out^) > 0 && out^[len(out^) - 1] != '\n' {
+		append(out, '\n') or_return
+	}
+	if !yaml_has_doc_start(next) && (!check_end || !yaml_ends_with_doc_end(out^[:])) {
+		append(out, "---\n") or_return
+	}
+	return nil
 }
 
 // Emits `--diff` preview output for `edit` (filter and patch modes). Returns false on stdout write failure or OOM.
@@ -1364,7 +1359,7 @@ edit_emit_diff_preview :: proc(
 	db, ok_db := build_diff_document(o, edited, disp, out_sp, out_fr, edit_diff_read_opts(o, out_sp, runner), stderr_w, alloc, force_array = force_array)
 	defer if ok_db { diff_doc_destroy(&db) }
 	if ok_da && ok_db {
-		if dr, derr := engine.diff_documents(&da.doc, &db.doc, {facts = include_facts, max_depth = int(o.budget.depth)}, alloc); derr == nil {
+		if dr, derr := engine.diff_documents(&da.doc, &db.doc, {facts = include_facts, max_depth = int(o.budget.depth), seed = tape.random_seed()}, alloc); derr == nil {
 			defer engine.destroy_diff_result(&dr)
 			if !print_diff_changes(osink, &da.doc, &db.doc, dr.changes, false, disp if multi_files else "", alloc, color = o.color_mode == .Always) {
 				return false

@@ -42,9 +42,6 @@ session_make_exec_opts :: proc(
 	opts: Session_Exec_Options,
 ) -> engine.Exec_Options {
 	wh := engine.Worker_Hooks{on_fallback = session_worker_hook_fallback} if opts.disable_workers else engine.Worker_Hooks{init = session_worker_hook_init, fini = session_worker_hook_fini, on_fallback = session_worker_hook_fallback}
-	exec_alloc := s.budget_alloc if s.budget_alloc.procedure != nil else s.locked_alloc
-	bad_cb := opts.on_bad_record if opts.on_bad_record != nil else s.hooks.on_bad_record
-	bad_ctx := opts.bad_ctx if opts.bad_ctx != nil else s.hooks.bad_ctx
 
 	eopts := engine.Exec_Options {
 		eval_ctx             = worker,
@@ -57,23 +54,23 @@ session_make_exec_opts :: proc(
 		direct_out           = opts.direct_out,
 		direct_csv_header    = opts.direct_csv_header,
 		direct_append_nl     = opts.direct_append_nl,
+		direct_tabular_cond  = opts.direct_tabular_cond,
+		on_bad_record        = opts.on_bad_record if opts.skip_bad else nil,
+		bad_ctx              = opts.bad_ctx,
+		skip_bad             = opts.skip_bad,
+		coalesce_emit        = opts.coalesce_emit,
 		eval_ctx_thread_safe = !opts.disable_workers,
 		rerun_whole_on_taint = true,
 		file_index           = opts.file_index,
 		file_path            = opts.file_path,
 		stats                = opts.stats,
 		skip_budget_errors   = opts.skip_budget_errors,
-		allocator            = exec_alloc,
+		allocator            = s.budget_alloc,
 	}
 
 	switch s.lang {
 	case .Jsonpath:
 		eopts.eval = session_eval_jp_doc
-		eopts.direct_tabular_cond = opts.direct_tabular_cond
-		eopts.on_bad_record = bad_cb if opts.skip_bad else nil
-		eopts.bad_ctx = bad_ctx
-		eopts.skip_bad = opts.skip_bad
-		eopts.coalesce_emit = opts.coalesce_emit
 
 	case .Sql:
 		has_each := s.sql_prog != nil && s.sql_prog.doc_plan.hints.split.kind == .Stream
@@ -93,12 +90,10 @@ session_make_exec_opts :: proc(
 		eopts.pred_eval = session_eval_sql_pred if has_pred else nil
 		eopts.pred_ctx = s if has_pred else nil
 		eopts.pred_eval_worker = session_eval_sql_pred_worker if (has_pred && !opts.disable_workers) else nil
-		eopts.direct_tabular_cond = opts.direct_tabular_cond
-		eopts.on_bad_record = bad_cb if opts.skip_bad else nil
-		eopts.bad_ctx = bad_ctx
-		eopts.skip_bad = opts.skip_bad
 		eopts.fast_json = s.fast_json if (s.sql_prog != nil && s.sql_prog.is_select_star && plan != nil && plan.hints.conditional.active && query.conditional_has_fast_pred(&plan.hints.conditional)) else .None
-		eopts.coalesce_emit = false if is_par_lim else opts.coalesce_emit
+		if is_par_lim {
+			eopts.coalesce_emit = false
+		}
 
 	case .Jq:
 		sp_hint := &plan.hints.split if plan != nil else nil
@@ -111,14 +106,9 @@ session_make_exec_opts :: proc(
 		eopts.pred_eval = session_eval_jq_pred if s.pred_prog != nil else nil
 		eopts.pred_ctx = s if s.pred_prog != nil else nil
 		eopts.pred_eval_worker = session_eval_jq_pred_worker if (s.pred_prog != nil && !opts.disable_workers) else nil
-		eopts.direct_tabular_cond = opts.direct_tabular_cond
 		eopts.spine_collect = session_eval_spine_collect if s.tail_prog != nil else nil
-		eopts.on_bad_record = bad_cb if opts.skip_bad else nil
-		eopts.bad_ctx = bad_ctx
-		eopts.skip_bad = opts.skip_bad
 		eopts.fast_json = s.fast_json if (s.ident_main || (plan != nil && plan.hints.conditional.active && (query.conditional_has_fast_pred(&plan.hints.conditional) || plan.hints.conditional.num_pred.active))) else .None
 		eopts.fast_json_each = s.fast_json if (sp_hint != nil && (sp_hint.kind == .Stream || (sp_hint.kind == .Collect && !sp_hint.has_tail)) && !sp_hint.has_each) else .None
-		eopts.coalesce_emit = opts.coalesce_emit
 		eopts.spine_collect_compact = opts.spine_collect_compact
 		eopts.need_record_index = s.need_record_index
 	}
@@ -269,8 +259,7 @@ session_execute_bytes :: proc(
 		   !eff_dec.keep_origins &&
 		   s.budget.steps == 0 &&
 		   !opts.skip_bad {
-			exec_alloc := s.budget_alloc if s.budget_alloc.procedure != nil else s.locked_alloc
-			n, supported, cerr := engine.count_rows(src, eff_dec.spec, opts.read, exec_alloc)
+			n, supported, cerr := engine.count_rows(src, eff_dec.spec, opts.read, s.budget_alloc)
 			if supported {
 				if cerr != nil {
 					_, is_oom := cerr.(runtime.Allocator_Error)
@@ -313,9 +302,7 @@ session_execute_bytes :: proc(
 	if res.err == .None || res.err == .Stopped {
 		sync.mutex_lock(&s.merge_lock)
 		if s.merge.has_err && s.merge.err_key.file_idx >= opts.file_index {
-			if s.merge.err_msg != "" { delete(s.merge.err_msg, s.locked_alloc); s.merge.err_msg = "" }
-			if s.merge.halt_msg != "" { delete(s.merge.halt_msg, s.locked_alloc); s.merge.halt_msg = "" }
-			s.merge.has_err, s.merge.err_kind, s.merge.err_query_kind, s.merge.read_err, s.merge.halt_code = false, .None, .None, nil, 0
+			session_clear_merge_err(s)
 		}
 		sync.mutex_unlock(&s.merge_lock)
 	}

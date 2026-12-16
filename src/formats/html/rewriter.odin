@@ -460,16 +460,6 @@ element_set_tag_name :: proc(el: ^Rewriter_Element, name: string) -> Rewriter_Er
 	return {}
 }
 
-element_has_attr :: proc "contextless" (el: ^Rewriter_Element, name: string) -> bool {
-	if el == nil { return false }
-	for a in el.attrs {
-		if spell.ascii_eq_fold(a.name, name) {
-			return true
-		}
-	}
-	return false
-}
-
 element_get_attr :: proc "contextless" (el: ^Rewriter_Element, name: string) -> (val: string, ok: bool) {
 	if el == nil { return "", false }
 	for a in el.attrs {

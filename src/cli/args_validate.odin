@@ -53,6 +53,11 @@ parse_key_path :: proc(at: string, alloc: runtime.Allocator) -> ([]tape.Step, bo
 			if len(s) == 0 { delete(steps); return nil, false }
 			e := 0
 			for e < len(s) && s[e] != '.' && s[e] != '[' { e += 1 }
+			if e == 0 {
+				if len(steps) == 0 && s[0] == '[' { continue }
+				delete(steps)
+				return nil, false
+			}
 			append(&steps, tape.Step(tape.Name(s[:e])))
 			s = s[e:]
 		}
@@ -153,59 +158,107 @@ to_is_family :: #force_inline proc "contextless" (o: ^Options, fam: engine.Famil
 	return tok && te.family == fam
 }
 
-@(private, optimization_mode = "favor_size")
-validate_resolved_input_families :: proc(o: ^Options) -> string {
-	if !o.walked && o.project_config == nil {
-		return ""
+@(private = "file")
+sheet_selector_flag :: proc "contextless" (sel: tape.Sheet_Selector) -> string {
+	switch sel {
+	case .Sheet:        return "--sheet"
+	case .Table:        return "--table"
+	case .Range:        return "--range"
+	case .Defined_Name: return "--defined-name"
 	}
+	return "--sheet"
+}
+
+@(private = "file", optimization_mode = "favor_size")
+validate_sheet_input_families :: proc(o: ^Options, cli_only: bool) -> string {
+	Sheet_Check :: struct { flag: Cli_Flag, set: bool, name: string }
+	for sc in ([?]Sheet_Check{
+		{.All_Sheets,         o.sheet_in.all_sheets,                   "--all-sheets"},
+		{.Header_Row,         o.sheet_in.header_row != 0,              "--header-row"},
+		{.Skip_Hidden_Sheets, .Skip_Hidden_Sheets in o.sheet_in.flags, "--skip-hidden-sheets"},
+		{.Skip_Hidden_Rows,   .Skip_Hidden_Rows in o.sheet_in.flags,   "--skip-hidden-rows"},
+		{.Skip_Hidden_Cols,   .Skip_Hidden_Cols in o.sheet_in.flags,   "--skip-hidden-cols"},
+		{.Fill_Merged,        .Fill_Merged in o.sheet_in.flags,        "--fill-merged"},
+	}) {
+		if (sc.flag in o.cli_set) if cli_only else sc.set {
+			if e := validate_input_family(o, sc.name, .Sheet, "XLSX/ODS", "xlsx", allow_null = false); e != "" { return e }
+		}
+	}
+	if cli_only {
+		for sc in ([?]Sheet_Check{
+			{.Defined_Name, true,                          "--defined-name"},
+			{.Table,        o.sheet_in.selector == .Table, "--table"},
+			{.Sheet,        !to_is_family(o, .Sheet),      "--sheet"},
+			{.Sheet_Range,  true,                          "--range"},
+		}) {
+			if sc.flag in o.cli_set && sc.set {
+				if e := validate_input_family(o, sc.name, .Sheet, "XLSX/ODS", "xlsx", allow_null = false); e != "" { return e }
+			}
+		}
+	} else if o.sheet_in.sheet != "" && (!to_is_family(o, .Sheet) || o.sheet_in.selector != .Sheet) {
+		if e := validate_input_family(o, sheet_selector_flag(o.sheet_in.selector), .Sheet, "XLSX/ODS", "xlsx", allow_null = false); e != "" { return e }
+	}
+	return ""
+}
+
+@(private = "file", optimization_mode = "favor_size")
+validate_markup_yaml_input_families :: proc(o: ^Options, cli_only: bool) -> string {
 	if .Xml_Arrays in o.cli_set {
 		if e := validate_input_family(o, "--xml-arrays", .Xml, "XML", "xml", allow_null = true); e != "" { return e }
 	}
-	if .With_Attrs in o.cli_set {
+	if o.with_attrs {
 		if e := validate_input_families(o, "--with-attrs", {.Xml, .Html}, "XML/HTML", "xml or --from html", allow_null = true, skip_globs = true); e != "" { return e }
 	}
 	if .Unread_Entities in o.cli_set {
 		if e := validate_input_family(o, "--unread-entities", .Xml, "XML", "xml", allow_null = false); e != "" { return e }
 	}
-	if .Yaml_Schema in o.cli_set && !to_is_family(o, .Yaml) {
+	if ((.Yaml_Schema in o.cli_set) if cli_only else o.yaml_schema_set) && !to_is_family(o, .Yaml) {
 		if e := validate_input_family(o, "--yaml-schema", .Yaml, "YAML", "yaml", allow_null = false); e != "" { return e }
 	}
-	if .Out_Yaml_Schema in o.cli_set && !to_is_family(o, .Yaml) {
+	if o.out_yaml_schema_set && (cli_only || !o.has_to) && !to_is_family(o, .Yaml) {
 		if e := validate_input_family(o, "--out-yaml-schema", .Yaml, "YAML", "yaml", allow_null = false); e != "" { return e }
 	}
-	Sheet_Flag :: struct {
-		flag: Cli_Flag,
-		name: string,
-	}
-	for sf in ([?]Sheet_Flag{
-		{.All_Sheets, "--all-sheets"},
-		{.Header_Row, "--header-row"},
-		{.Skip_Hidden_Sheets, "--skip-hidden-sheets"},
-		{.Skip_Hidden_Rows, "--skip-hidden-rows"},
-		{.Skip_Hidden_Cols, "--skip-hidden-cols"},
-		{.Fill_Merged, "--fill-merged"},
-		{.Defined_Name, "--defined-name"},
-	}) {
-		if sf.flag in o.cli_set {
-			if e := validate_input_family(o, sf.name, .Sheet, "XLSX/ODS", "xlsx", allow_null = false); e != "" { return e }
-		}
-	}
-	if .Table in o.cli_set && o.sheet_in.selector == .Table {
-		if e := validate_input_family(o, "--table", .Sheet, "XLSX/ODS", "xlsx", allow_null = false); e != "" { return e }
-	}
-	if .Sheet in o.cli_set && !to_is_family(o, .Sheet) {
-		if e := validate_input_family(o, "--sheet", .Sheet, "XLSX/ODS", "xlsx", allow_null = false); e != "" { return e }
-	}
-	if .Sheet_Range in o.cli_set {
-		if e := validate_input_family(o, "--range", .Sheet, "XLSX/ODS", "xlsx", allow_null = false); e != "" { return e }
-	}
-	if .Xinclude in o.cli_set {
+	if o.xinclude {
 		if e := validate_input_family(o, "--xinclude", .Xml, "XML", "xml", allow_null = false); e != "" { return e }
 	}
 	if o.xml_root != "" && o.command == .Fmt && !o.has_to {
 		if e := validate_input_family(o, "--root", .Xml, "XML", "xml", allow_null = false); e != "" { return e }
 	}
 	return ""
+}
+
+@(private = "file", optimization_mode = "favor_size")
+output_matches_sheet :: proc(o: ^Options, xlsx_only: bool) -> bool {
+	matches :: proc "contextless" (e: engine.Format_Entry, xlsx_only: bool) -> bool {
+		return e.id == .Xlsx if xlsx_only else e.family == .Sheet
+	}
+	if o.has_to {
+		if o.to_render != .None { return false }
+		te, tok := engine.entry_of_spec(o.to_spec)
+		return tok && matches(te, xlsx_only)
+	}
+	if o.output_file != "" {
+		if oe, _, ok := engine.format_of_path(o.output_file); ok && matches(oe, xlsx_only) { return true }
+	}
+	if o.command == .Fmt {
+		if o.has_from {
+			fe, ok := engine.entry_of_spec(o.from_spec)
+			return ok && matches(fe, xlsx_only)
+		}
+		if len(o.files) > 0 {
+			fe, _, ok := engine.format_of_path(o.files[0])
+			return ok && matches(fe, xlsx_only)
+		}
+		return true // stdin fmt may probe as .Sheet
+	}
+	return false
+}
+
+@(private, optimization_mode = "favor_size")
+validate_resolved_input_families :: proc(o: ^Options) -> string {
+	if !o.walked && o.project_config == nil { return "" }
+	if e := validate_markup_yaml_input_families(o, cli_only = true); e != "" { return e }
+	return validate_sheet_input_families(o, cli_only = true)
 }
 
 @(private, optimization_mode = "favor_size")
@@ -245,11 +298,8 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		if len(o.files) != 1 {
 			return strings.clone("usage: stury completions <bash|zsh|fish>", a)
 		}
-		if o.files[0] != "bash" && o.files[0] != "zsh" && o.files[0] != "fish" {
-			if cand := engine.did_you_mean(o.files[0], SHELL_CHOICES[:]); cand != "" {
-				return fmt.aprintf("unknown shell %q (one of bash, zsh, fish); did you mean %q?", o.files[0], cand, allocator = a)
-			}
-			return fmt.aprintf("unknown shell %q (one of bash, zsh, fish)", o.files[0], allocator = a)
+		if _, ok := choice_idx(o.files[0], SHELL_CHOICES[:]); !ok {
+			return invalid_choice_err("unknown shell", o.files[0], SHELL_CHOICES[:], a)
 		}
 	}
 	if cmd == .Config {
@@ -266,6 +316,9 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		} else {
 			if o.check && o.config_json {
 				return strings.clone("--check and --json are mutually exclusive for config", a)
+			}
+			if o.check && o.output_file != "" {
+				return strings.clone("--check and -o/--output are mutually exclusive for config", a)
 			}
 			if len(o.files) > 0 || o.filter != nil {
 				return strings.clone("config takes no positional arguments", a)
@@ -295,10 +348,8 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 			return strings.clone("serve requires --socket <path> or --stdio", a)
 		}
 		if !o.serve_stdio {
-			for b in transmute([]u8)o.serve_socket {
-				if b == 0 {
-					return strings.clone("--socket path must not contain NUL bytes", a)
-				}
+			if strings.index_byte(o.serve_socket, 0) >= 0 {
+				return strings.clone("--socket path must not contain NUL bytes", a)
 			}
 			max_len := serve_max_socket_path_len()
 			if len(o.serve_socket) > max_len {
@@ -338,10 +389,8 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{has_cf && o.seq, "--seq cannot be combined with check --filter"},
 		{has_cf && (.Unread_Entities in o.cli_set), "--unread-entities cannot be combined with check --filter"},
 		{has_cf && (.Non_Finite in o.cli_set), "--non-finite cannot be combined with check --filter"},
-		{has_cf && o.xml_arrays_set, "--xml-arrays cannot be combined with check --filter"},
+		{has_cf && .Xml_Arrays in o.cli_set, "--xml-arrays cannot be combined with check --filter"},
 		{has_cf && (o.sheet_in.sheet != "" || o.sheet_in.all_sheets || o.sheet_in.header_row != 0 || o.sheet_in.flags != {}), "--sheet/--all-sheets/--header-row/--skip-hidden-* cannot be combined with check --filter"},
-		{has_cf && o.jsonpath && (len(o.vars) > 0 || len(o.lib_dirs) > 0), "--arg/--argjson/--rawfile/--slurpfile and -L cannot be combined with --jsonpath"},
-		{has_cf && o.sql && len(o.lib_dirs) > 0, "-L/--library-path cannot be combined with --sql"},
 		{has_cf && o.report == .Basic, "--report basic does not apply to check --filter; use lines, problem, json, sarif, github, gitlab, or junit"},
 		{is_check && o.quarantine != "" && is_ci_report(o.report), "--quarantine cannot be combined with --report json, sarif, github, gitlab, or junit"},
 		{(o.baseline_file != "" || o.update_baseline_file != "") && !is_check, "--baseline and --update-baseline only apply to check"},
@@ -385,11 +434,11 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.dups == .All && (cmd == .Run || (is_check && has_cf)), "--dups all is not supported in query mode or check --filter (duplicates would be lost); use fmt, check, or edit to preserve them"},
 		{cmd == .Run && o.jsonpath && (o.null_input || (o.raw_input && !o.follow) || o.slurp || o.stream || (o.stream_errors && !o.follow)), "--jsonpath cannot be combined with -n, -R, -s, or --stream"},
 		{cmd == .Run && o.jsonpath && !o.follow && (o.skip_bad || o.quarantine != ""), "--skip-bad and --quarantine cannot be combined with --jsonpath (except with --follow)"},
-		{cmd == .Run && o.jsonpath && (len(o.vars) > 0 || len(o.lib_dirs) > 0), "--arg/--argjson/--rawfile/--slurpfile and -L cannot be combined with --jsonpath"},
+		{o.jsonpath && (len(o.vars) > 0 || len(o.lib_dirs) > 0), "--arg/--argjson/--rawfile/--slurpfile and -L cannot be combined with --jsonpath"},
 		{o.xinclude_base != "" && !o.xinclude, "--xinclude-base requires --xinclude"},
 		{o.xinclude && cmd == .Edit, "--xinclude cannot be combined with edit (expanding external includes would flatten them into one output)"},
 		{o.xinclude && (has_cf || cmd == .Completions || cmd == .Config || cmd == .Serve || is_sample || cmd == .Inspect || (cmd == .Schema && sv == .Odin)), "--xinclude does not apply to this command"},
-		{o.compress_level_set && o.compress == .None, "--compress-level requires --compress"},
+		{o.compress_level > 0 && o.compress == .None, "--compress-level requires --compress"},
 		{o.compress != .None && (is_check || cmd == .Config || cmd == .Serve || cmd == .Completions), "--compress does not apply to this command"},
 		{o.compress != .None && (o.check || o.diff_preview), "--compress cannot be combined with --check or --diff"},
 		{o.compress == .Auto && !o.in_place, "--compress auto requires --in-place"},
@@ -405,7 +454,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.canonical_jcs && (.Dups in o.cli_set), "--canonical-jcs cannot be combined with --dups"},
 		{o.canonical_jcs && (o.skip_bad || o.quarantine != ""), "--canonical-jcs cannot be combined with --skip-bad or --quarantine"},
 		{o.canonical_jcs && o.slurp, "--canonical-jcs cannot be combined with -s/--slurp"},
-		{o.canonical_jcs && (o.encoding_set || o.encoding != .Auto || o.encoding_lossy), "--canonical-jcs cannot be combined with --encoding or --encoding-lossy"},
+		{o.canonical_jcs && (.Encoding in o.cli_set || o.encoding != .Auto || o.encoding_lossy), "--canonical-jcs cannot be combined with --encoding or --encoding-lossy"},
 	}
 	for r in rules { if r.bad { return strings.clone(r.msg, a) } }
 	if o.canonical_jcs && o.has_from {
@@ -414,12 +463,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 			return strings.clone("--canonical-jcs only validates JSON input", a)
 		}
 	}
-	to_col_schema := false
-	if o.has_to {
-		if te, tok := engine.entry_of_spec(o.to_spec); tok && (te.family == .Parquet || te.family == .Arrow) {
-			to_col_schema = true
-		}
-	}
+	to_col_schema := to_is_family(o, .Parquet) || to_is_family(o, .Arrow)
 	allow_run_schema := o.xml_arrays == .Schema || to_col_schema
 	if cmd == .Run && o.schema_file != "" && !allow_run_schema {
 		return strings.clone("--schema on query runs requires --to parquet|arrow or --xml-arrays schema (use check --schema to validate)", a)
@@ -428,7 +472,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		return strings.clone("--schema-ref, --schema-draft, --format-assert, and --no-format on query runs require --to parquet|arrow or --xml-arrays schema with --schema <file>", a)
 	}
 	for ws in o.with_sources {
-		if has_var_spec(o.vars[:], ws.name) {
+		if has_named(o.vars[:], ws.name) {
 			return fmt.aprintf("--with variable %q conflicts with --arg/--argjson/--rawfile/--slurpfile", ws.name, allocator = a)
 		}
 	}
@@ -443,25 +487,17 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 	// `diff` handles per-side fragments in `verb_diff.odin`; `--with` / SQL URIs handle theirs in `query_preload.odin`.
 	if len(o.files) > 0 && cmd != .Diff {
 		sheet_table_conflict := o.schema_table != "" && !(o.schema_file != "" && is_ddl_schema_path(o.schema_file))
-		if len(o.files) == 1 {
-			if fpath, frag, has_frag := split_sheet_fragment_for_spec(o.files[0], o.has_from, o.from_spec); has_frag {
+		for p in o.files {
+			if fpath, frag, has_frag := split_sheet_fragment_for_spec(p, o.has_from, o.from_spec); has_frag {
 				if o.sheet_in.sheet != "" || o.sheet_in.all_sheets || sheet_table_conflict {
-					return strings.clone("cannot combine a path#sheet fragment with --sheet, --all-sheets, --table, --range, or --defined-name", a)
+					return strings.clone(SHEET_FRAG_CONFLICT_MSG, a)
 				}
-				fso := sheet_opts_from_fragment(frag)
-				o.files[0] = fpath
-				o.sheet_in.sheet = fso.sheet
-				o.sheet_in.selector = fso.selector
-				o.cli_set += {cli_flag_for_sheet_selector(fso.selector)}
-			}
-		} else {
-			for p in o.files {
-				if _, _, has_frag := split_sheet_fragment_for_spec(p, o.has_from, o.from_spec); has_frag {
-					if o.sheet_in.sheet != "" || o.sheet_in.all_sheets || sheet_table_conflict {
-						return strings.clone("cannot combine a path#sheet fragment with --sheet, --all-sheets, --table, --range, or --defined-name", a)
-					}
-					break
+				if len(o.files) == 1 {
+					fso := sheet_opts_from_fragment(frag)
+					o.files[0], o.sheet_in.sheet, o.sheet_in.selector = fpath, fso.sheet, fso.selector
+					o.cli_set += {SHEET_SEL_FLAGS[fso.selector]}
 				}
+				break
 			}
 		}
 	}
@@ -522,13 +558,12 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.emit_patch && cmd != .Diff && !(cmd == .Schema && sv == .Diff), "--emit-patch only applies to diff"},
 		{o.emit_merge_patch && cmd != .Diff && !(cmd == .Schema && sv == .Diff), "--emit-merge-patch only applies to diff"},
 		{o.emit_patch && o.emit_merge_patch, "--emit-patch and --emit-merge-patch are mutually exclusive"},
-		{(o.emit_patch || o.emit_merge_patch) && (o.diff_arrays != .Sequence || len(o.diff_keys_raw) > 0 || o.facts || o.report == .Ndjson), "--set, --position, --key, --facts, and --report ndjson cannot be combined with --emit-patch or --emit-merge-patch"},
+		{(o.emit_patch || o.emit_merge_patch) && (o.diff_arrays != .Sequence || len(o.diff_keys_raw) > 0 || o.facts), "--set, --position, --key, --facts, and --report ndjson cannot be combined with --emit-patch or --emit-merge-patch"},
 		{is_diff_two_schema && (o.emit_patch || o.emit_merge_patch || o.diff_arrays != .Sequence || len(o.diff_keys_raw) > 0 || o.facts || o.diff_shape || o.ranges || o.seq), "--emit-patch, --emit-merge-patch, --set, --position, --key, --facts, --shape, --ranges, and --seq cannot be combined with two-schema diff"},
 		{o.diff_shape && (o.emit_patch || o.emit_merge_patch || o.diff_arrays != .Sequence || len(o.diff_keys_raw) > 0 || o.old_schema != "" || o.new_schema != ""), "--shape cannot be combined with --emit-patch, --emit-merge-patch, --set, --position, --key, --old-schema or --new-schema"},
 		{single_schema_drift && (o.emit_patch || o.emit_merge_patch || o.diff_arrays != .Sequence || len(o.diff_keys_raw) > 0 || o.facts), "--emit-patch, --emit-merge-patch, --set, --position, --key and --facts cannot be combined with single-schema drift"},
 		{single_schema_drift && len(o.files) != 1, "--old-schema/--new-schema drift takes exactly one data file"},
 		{o.old_schema != "" && o.new_schema != "" && len(o.files) != 0, "--old-schema/--new-schema takes no positional files"},
-		{(o.patch_file != "" || o.merge_patch_file != "") && cmd != .Edit, "--patch/--merge-patch file only applies to edit"},
 		{o.patch_file != "" && o.merge_patch_file != "", "--patch and --merge-patch are mutually exclusive"},
 		{(o.patch_file != "" || o.merge_patch_file != "") && (o.filter != nil || o.from_file), "--patch/--merge-patch cannot be combined with a jq filter"},
 		{o.diff_arrays != .Sequence && cmd != .Diff, "--set only applies to diff" if o.diff_arrays == .Set else "--position only applies to diff"},
@@ -547,7 +582,6 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.sample > 0 && cmd != .Run, "--sample only applies to query execution"},
 		{o.sample > 0 && o.follow, "--sample cannot be combined with --follow"},
 		{o.repl && cmd != .Run, "--repl only applies to query execution"},
-		{o.repl && o.follow, "--repl cannot be combined with --follow"},
 		{o.repl && (o.stream || o.stream_errors), "--repl cannot be combined with --stream"},
 		{o.repl && o.each, "--repl cannot be combined with --each"},
 		{o.repl && o.from_file, "--repl cannot be combined with -f/--from-file"},
@@ -563,7 +597,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.sample > 0 && (o.explain || o.plan_out != "" || o.plan_file != ""), "--sample cannot be combined with --explain, --plan-out, or --plan-file"},
 		{o.seed_set && !is_sample && !(cmd == .Run && o.sample > 0), "--seed only applies to schema sample and --sample"},
 		{o.invalid && !is_sample, "--invalid only applies to schema sample"},
-		{o.schema_package_set && !is_odin, "--package only applies to schema odin"},
+		{o.schema_package != "" && !is_odin, "--package only applies to schema odin"},
 		{cmd == .Fmt && o.color_mode != .Auto && !o.diff_preview && o.to_render != .Table, "--color-output/--monochrome-output only apply to fmt with --diff or --to table"},
 		{cmd == .Edit && has_edit_patch && (o.seq || len(o.vars) > 0 || len(o.lib_dirs) > 0), "--seq, -L, and --arg/--argjson/--rawfile/--slurpfile cannot be combined with edit --patch/--merge-patch"},
 		{o.schema_table != "" && !is_check && cmd != .Fmt && cmd != .Diff && !(cmd == .Schema && (sv == .Sample || sv == .Odin || sv == .Diff)) && !(cmd == .Run && o.schema_file != "" && is_ddl_schema_path(o.schema_file)), "--table only applies to check, fmt, diff, schema sample/odin/diff, and query --to parquet|arrow with a SQL DDL schema"},
@@ -604,13 +638,12 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 			{"--to",                                  o.has_to,                                                     {.Root, .Fmt, .Edit, .Inspect, .Infer, .Sample}},
 			{"-C/-M",                                 o.color_mode != .Auto && !(cmd == .Edit && (o.color_mode != .Never || o.diff_preview)) && !(cmd == .Inspect && o.to_render == .Table), {.Root, .Fmt, .Diff, .Schema_Diff}},
 			{"--schema",                              o.schema_file != "",                                          {.Root, .Check, .Fmt, .Diff, .Schema_Diff, .Sample, .Odin}},
-			{"--table",                               o.schema_table != "",                                         {.Root, .Check, .Fmt, .Diff, .Schema_Diff, .Sample, .Odin}},
 			{"--schema-ref",                          o.schema_ref != "" || len(o.schema_ref_maps) > 0,             SC_SCHEMA_OPTS},
 			{"--schema-draft",                        o.schema_draft != nil,                                        SC_SCHEMA_OPTS},
 			{"--format-assert",                       o.format_assert,                                              SC_SCHEMA_OPTS},
 			{"--no-format",                           o.no_formats != {},                                           SC_SCHEMA_OPTS},
 			{"--seq",                                 o.seq,                                                        {.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer}},
-			{"--xml-arrays",                          o.xml_arrays_set,                                             {.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer, .Sample, .Odin}},
+			{"--xml-arrays",                          .Xml_Arrays in o.cli_set,                                       {.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer, .Sample, .Odin}},
 			{"--unread-entities",                     .Unread_Entities in o.cli_set,                                {.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer}},
 			{"--non-finite",                          .Non_Finite in o.cli_set,                                     {.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer}},
 			{"--yaml-schema",                         o.yaml_schema_set,                                            {.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer, .Sample, .Odin}},
@@ -681,97 +714,33 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		}
 	}
 	if o.sheet_in.sheet != "" && o.sheet_in.all_sheets {
-		sel_flag := "--table" if o.sheet_in.selector == .Table else "--range" if o.sheet_in.selector == .Range else "--defined-name" if o.sheet_in.selector == .Defined_Name else "--sheet"
-		return fmt.aprintf("%s and --all-sheets are mutually exclusive", sel_flag, allocator = a)
+		return fmt.aprintf("%s and --all-sheets are mutually exclusive", sheet_selector_flag(o.sheet_in.selector), allocator = a)
 	}
 	if o.dsv_in_set && o.has_from {
 		if fe, ok := engine.entry_of_spec(o.from_spec); ok && !fe.tabular {
-			if fe.family == .Sheet {
-				dsv_only := "--delimiter" if o.dsv_in.delimiter != 0 else
-					"--comment" if o.dsv_in.comment != 0 else
-					"--ragged" if .Ragged in o.dsv_tolerate else
-					"--lazy-quotes" if .Bare_Quote in o.dsv_tolerate else ""
-				if dsv_only != "" {
-					return fmt.aprintf("%s applies to CSV/TSV/DSV input, not --from %s", dsv_only, fe.name, allocator = a)
-				}
-			} else {
-				flag := "--no-header" if o.dsv_in.no_header else
-					"--delimiter" if o.dsv_in.delimiter != 0 else
-					"--comment" if o.dsv_in.comment != 0 else
-					"--ragged" if .Ragged in o.dsv_tolerate else
-					"--lazy-quotes"
+			flag := "--no-header" if (fe.family != .Sheet && o.dsv_in.no_header) else
+				"--delimiter" if o.dsv_in.delimiter != 0 else
+				"--comment" if o.dsv_in.comment != 0 else
+				"--ragged" if .Ragged in o.dsv_tolerate else
+				"--lazy-quotes" if .Bare_Quote in o.dsv_tolerate else ""
+			if flag != "" {
 				return fmt.aprintf("%s applies to CSV/TSV/DSV input, not --from %s", flag, fe.name, allocator = a)
 			}
 		}
 	}
-	Sheet_Check :: struct { set: bool, flag: string }
-	for sc in ([?]Sheet_Check{
-		{o.sheet_in.all_sheets,                   "--all-sheets"},
-		{o.sheet_in.header_row != 0,              "--header-row"},
-		{.Skip_Hidden_Sheets in o.sheet_in.flags, "--skip-hidden-sheets"},
-		{.Skip_Hidden_Rows in o.sheet_in.flags,   "--skip-hidden-rows"},
-		{.Skip_Hidden_Cols in o.sheet_in.flags,   "--skip-hidden-cols"},
-		{.Fill_Merged in o.sheet_in.flags,        "--fill-merged"},
-	}) {
-		if sc.set {
-			if e := validate_input_family(o, sc.flag, .Sheet, "XLSX/ODS", "xlsx", allow_null = false); e != "" { return e }
-		}
-	}
-	if o.sheet_in.sheet != "" && (!to_is_family(o, .Sheet) || o.sheet_in.selector != .Sheet) {
-		flag_name := "--sheet"
-		if o.sheet_in.selector == .Table {
-			flag_name = "--table"
-		} else if o.sheet_in.selector == .Range {
-			flag_name = "--range"
-		} else if o.sheet_in.selector == .Defined_Name {
-			flag_name = "--defined-name"
-		}
-		if e := validate_input_family(o, flag_name, .Sheet, "XLSX/ODS", "xlsx", allow_null = false); e != "" { return e }
-	}
+	if e := validate_sheet_input_families(o, cli_only = false); e != "" { return e }
 	if o.out_sheet != "" {
 		if o.sheet_in.all_sheets {
 			return strings.clone("--out-sheet and --all-sheets are mutually exclusive", a)
 		}
-		out_is_sheet := to_is_family(o, .Sheet)
-		if !out_is_sheet && !o.has_to && o.output_file != "" {
-			if oe, _, ok := engine.format_of_path(o.output_file); ok && oe.family == .Sheet {
-				out_is_sheet = true
-			}
-		}
-		if !out_is_sheet && cmd == .Fmt && !o.has_to {
-			if o.has_from {
-				if fe, ok := engine.entry_of_spec(o.from_spec); ok && fe.family == .Sheet { out_is_sheet = true }
-			} else if len(o.files) > 0 {
-				if fe, _, ok := engine.format_of_path(o.files[0]); ok && fe.family == .Sheet { out_is_sheet = true }
-			} else {
-				out_is_sheet = true // stdin fmt may probe as .Sheet
-			}
-		}
-		if !out_is_sheet {
+		if !output_matches_sheet(o, xlsx_only = false) {
 			return strings.clone("--out-sheet requires XLSX/ODS output (--to xlsx, --to ods, or -o *.xlsx/*.ods)", a)
 		}
 	}
-	if o.sheet_out_flags != {} {
-		out_is_xlsx := o.has_to && o.to_render == .None && o.to_spec == engine.spec_of_id(.Xlsx)
-		if !out_is_xlsx && !o.has_to && o.output_file != "" {
-			if oe, _, ok := engine.format_of_path(o.output_file); ok && oe.id == .Xlsx {
-				out_is_xlsx = true
-			}
-		}
-		if !out_is_xlsx && cmd == .Fmt && !o.has_to {
-			if o.has_from {
-				if fe, ok := engine.entry_of_spec(o.from_spec); ok && fe.id == .Xlsx { out_is_xlsx = true }
-			} else if len(o.files) > 0 {
-				if fe, _, ok := engine.format_of_path(o.files[0]); ok && fe.id == .Xlsx { out_is_xlsx = true }
-			} else {
-				out_is_xlsx = true
-			}
-		}
-		if !out_is_xlsx {
-			return strings.clone("--xlsx-* options require XLSX output (--to xlsx or -o *.xlsx)", a)
-		}
+	if o.sheet_out_flags != {} && !output_matches_sheet(o, xlsx_only = true) {
+		return strings.clone("--xlsx-* options require XLSX output (--to xlsx or -o *.xlsx)", a)
 	}
-	if o.xml_arrays_set {
+	if .Xml_Arrays in o.cli_set {
 		has_one_diff_schema := (o.old_schema != "") != (o.new_schema != "")
 		diff_single_schema := is_diff && o.xml_arrays == .Schema && has_one_diff_schema && len(o.files) == 1
 		if (cmd == .Diff && !diff_single_schema) || cmd == .Edit || (cmd == .Schema && sv != .Check && !diff_single_schema) {
@@ -780,30 +749,14 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		if o.xml_arrays == .Schema && o.schema_file == "" && !diff_single_schema {
 			return strings.clone("--xml-arrays=schema requires --schema <file>", a)
 		}
-		if e := validate_input_family(o, "--xml-arrays", .Xml, "XML", "xml", allow_null = true); e != "" { return e }
-	}
-	if .Unread_Entities in o.cli_set {
-		if e := validate_input_family(o, "--unread-entities", .Xml, "XML", "xml", allow_null = false); e != "" { return e }
-	}
-	if .With_Attrs in o.cli_set {
-		if e := validate_input_families(o, "--with-attrs", {.Xml, .Html}, "XML/HTML", "xml or --from html", allow_null = true, skip_globs = true); e != "" { return e }
-	}
-	if o.yaml_schema_set && !to_is_family(o, .Yaml) {
-		if e := validate_input_family(o, "--yaml-schema", .Yaml, "YAML", "yaml", allow_null = false); e != "" { return e }
 	}
 	if o.out_yaml_schema_set {
 		if o.to_render != .None || (o.has_to && !to_is_family(o, .Yaml)) {
 			return strings.clone("--out-yaml-schema requires YAML output (--to yaml or YAML input)", a)
 		}
-		if !o.has_to {
-			if cmd != .Fmt && cmd != .Edit {
-				return strings.clone("--out-yaml-schema requires YAML output (--to yaml)", a)
-			}
-			if e := validate_input_family(o, "--out-yaml-schema", .Yaml, "YAML", "yaml", allow_null = false); e != "" { return e }
+		if !o.has_to && cmd != .Fmt && cmd != .Edit {
+			return strings.clone("--out-yaml-schema requires YAML output (--to yaml)", a)
 		}
-	}
-	if o.xinclude {
-		if e := validate_input_family(o, "--xinclude", .Xml, "XML", "xml", allow_null = false); e != "" { return e }
 	}
 	if o.xml_root != "" {
 		if !engine.xml_is_valid_name(o.xml_root) {
@@ -816,12 +769,11 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 			if !to_is_family(o, .Xml) {
 				return fmt.aprintf("--root only applies to XML output, not --to %s", o.to_name, allocator = a)
 			}
-		} else if cmd == .Fmt {
-			if e := validate_input_family(o, "--root", .Xml, "XML", "xml", allow_null = false); e != "" { return e }
-		} else {
+		} else if cmd != .Fmt {
 			return strings.clone("--root requires XML output (--to xml)", a)
 		}
 	}
+	if e := validate_markup_yaml_input_families(o, cli_only = false); e != "" { return e }
 	if o.encoding != .Auto || o.encoding_lossy {
 		if o.has_from {
 			if fe, ok := engine.entry_of_spec(o.from_spec); ok && fe.binary {
@@ -833,7 +785,9 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		} else {
 			for p in o.files {
 				if p == "-" || walk_is_unlisted(o, p) { continue }
-				if fe, _, ok := engine.format_of_path(p); ok && fe.binary {
+				chk_p := p
+				if fp, _, has_frag := split_sheet_fragment(p, false); has_frag { chk_p = fp }
+				if fe, _, ok := engine.format_of_path(chk_p); ok && fe.binary {
 					if o.encoding != .Auto {
 						return fmt.aprintf("--encoding %s cannot be combined with binary file %s (%s)", engine.encoding_name(o.encoding), p, fe.name, allocator = a)
 					}
@@ -870,11 +824,22 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{cmd == .Edit && has_edit_patch && (o.raw_input || o.slurp), "--raw-input and --slurp cannot be combined with edit --patch/--merge-patch"},
 	}
 	for r in tail_rules { if r.bad { return strings.clone(r.msg, a) } }
+	first_raw_out_flag :: proc "contextless" (o: ^Options) -> string {
+		return "-r" if (o.raw && !o.join && !o.raw0) else "-j" if (o.join && !o.raw0) else "--raw-output0" if o.raw0 else ""
+	}
+	first_text_out_flag :: proc "contextless" (o: ^Options, allow_color, forbid_compact: bool) -> string {
+		if f := first_raw_out_flag(o); f != "" { return f }
+		return "-a" if o.ascii else "-C" if (o.color_mode == .Always && !allow_color) else "--tab" if o.tab else "--indent" if o.indent_set else "-c" if (forbid_compact && o.compact) else "--seq" if o.seq else ""
+	}
+	first_dsv_out_flag :: proc "contextless" (o: ^Options) -> string {
+		return "--out-delimiter" if o.dsv_out.delimiter != 0 else "--out-comment" if o.dsv_out.comment != 0 else "--crlf" if o.dsv_out.crlf else "--grow-header" if o.grow_header else ""
+	}
 	if o.has_to {
 		if o.to_render != .None {
 			if o.where_mode { return fmt.aprintf("--where cannot be combined with --to %s", o.to_name, allocator = a) }
 			if o.path_out != .None { return fmt.aprintf("--path-out cannot be combined with --to %s", o.to_name, allocator = a) }
-			bad_r := "-r" if (o.raw && !o.join && !o.raw0) else "-j" if (o.join && !o.raw0) else "--raw-output0" if o.raw0 else "-a" if o.ascii else "-C" if (o.color_mode == .Always && o.to_render != .Table) else "--tab" if o.tab else "--indent" if o.indent_set else "--seq" if o.seq else "--out-delimiter" if o.dsv_out.delimiter != 0 else "--out-comment" if o.dsv_out.comment != 0 else "--crlf" if o.dsv_out.crlf else "--grow-header" if o.grow_header else ""
+			bad_r := first_text_out_flag(o, allow_color = o.to_render == .Table, forbid_compact = false)
+			if bad_r == "" { bad_r = first_dsv_out_flag(o) }
 			if bad_r != "" { return fmt.aprintf("%s cannot be combined with --to %s", bad_r, o.to_name, allocator = a) }
 		} else if te, tok := engine.entry_of_spec(o.to_spec); tok {
 			is_single_json := te.id == .Json && o.to_framing == .Single && !o.to_jcs
@@ -892,15 +857,17 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 				return fmt.aprintf("--path-out cannot be combined with --to %s", o.to_name, allocator = a)
 			}
 			if te.tabular {
-				bad := "-r" if (o.raw && !o.join && !o.raw0) else "-j" if (o.join && !o.raw0) else "--raw-output0" if o.raw0 else "-a" if o.ascii else "-C" if o.color_mode == .Always else "--tab" if o.tab else "--indent" if o.indent_set else "-c" if o.compact else "--seq" if o.seq else ""
-				if bad != "" { return fmt.aprintf("%s cannot be combined with --to %s", bad, o.to_name, allocator = a) }
+				if bad := first_text_out_flag(o, allow_color = false, forbid_compact = true); bad != "" {
+					return fmt.aprintf("%s cannot be combined with --to %s", bad, o.to_name, allocator = a)
+				}
 			} else if te.binary {
-				if o.raw || o.join || o.raw0 || o.ascii || o.color_mode == .Always || o.tab || o.indent_set || o.compact || o.seq {
+				if first_text_out_flag(o, allow_color = false, forbid_compact = true) != "" {
 					return fmt.aprintf("text formatting options cannot be combined with --to %s", o.to_name, allocator = a)
 				}
 			} else {
 				if !is_single_json {
-					bad_nj := "-r" if (o.raw && !o.join && !o.raw0) else "-j" if (o.join && !o.raw0) else "--raw-output0" if o.raw0 else "-C" if (o.color_mode == .Always && !(cmd == .Fmt && o.diff_preview)) else ""
+					bad_nj := first_raw_out_flag(o)
+					if bad_nj == "" && o.color_mode == .Always && !(cmd == .Fmt && o.diff_preview) { bad_nj = "-C" }
 					if bad_nj != "" { return fmt.aprintf("%s cannot be combined with --to %s", bad_nj, o.to_name, allocator = a) }
 				}
 				if te.id == .Json && o.to_framing == .Lines && (o.tab || (o.indent_set && o.indent > 0)) {
@@ -908,16 +875,18 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 				}
 			}
 			if !te.tabular {
-				bad_dsv := "--out-delimiter" if o.dsv_out.delimiter != 0 else "--out-comment" if o.dsv_out.comment != 0 else "--crlf" if o.dsv_out.crlf else "--grow-header" if o.grow_header else ""
-				if bad_dsv != "" { return fmt.aprintf("%s applies to CSV/TSV/DSV output, not --to %s", bad_dsv, o.to_name, allocator = a) }
+				if bad_dsv := first_dsv_out_flag(o); bad_dsv != "" {
+					return fmt.aprintf("%s applies to CSV/TSV/DSV output, not --to %s", bad_dsv, o.to_name, allocator = a)
+				}
 				if o.dsv_out.no_header && te.family != .Sheet {
 					return fmt.aprintf("--out-no-header applies to CSV/TSV/DSV/XLSX/ODS/table output, not --to %s", o.to_name, allocator = a)
 				}
 			}
 		}
 	} else if cmd == .Run {
-		bad_dsv := "--out-delimiter" if o.dsv_out.delimiter != 0 else "--out-comment" if o.dsv_out.comment != 0 else "--crlf" if o.dsv_out.crlf else "--grow-header" if o.grow_header else ""
-		if bad_dsv != "" { return fmt.aprintf("%s applies to CSV/TSV/DSV output (pass --to csv/tsv/dsv)", bad_dsv, allocator = a) }
+		if bad_dsv := first_dsv_out_flag(o); bad_dsv != "" {
+			return fmt.aprintf("%s applies to CSV/TSV/DSV output (pass --to csv/tsv/dsv)", bad_dsv, allocator = a)
+		}
 		if o.dsv_out.no_header {
 			return strings.clone("--out-no-header applies to CSV/TSV/DSV/XLSX/ODS/table output (pass --to csv/tsv/dsv/xlsx/ods/table)", a)
 		}
@@ -926,36 +895,9 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 }
 
 @(private, optimization_mode = "favor_size")
-has_var_spec :: proc(vars: []Var_Spec, name: string) -> bool {
-	for vs in vars {
-		if vs.name == name { return true }
-	}
-	return false
-}
-
-@(private, optimization_mode = "favor_size")
-has_with_source :: proc(sources: []With_Spec, name: string) -> bool {
-	for ws in sources {
-		if ws.name == name { return true }
-	}
-	return false
-}
-
-@(private, optimization_mode = "favor_size")
-is_jq_ident :: proc "contextless" (s: string) -> bool {
-	if len(s) == 0 { return false }
-	c0 := s[0]
-	if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_') { return false }
-	for c in transmute([]u8)s[1:] {
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') { return false }
-	}
-	return true
-}
-
-@(private = "file", optimization_mode = "favor_size")
-has_path_sep :: proc "contextless" (s: string) -> bool {
-	for c in transmute([]u8)s {
-		if c == '/' || c == '\\' { return true }
+has_named :: proc(items: []$T, name: string) -> bool {
+	for it in items {
+		if it.name == name { return true }
 	}
 	return false
 }
@@ -967,7 +909,7 @@ parse_with_spec :: proc(raw: string, a: runtime.Allocator, skip_fs := false) -> 
 		return {}, fmt.aprintf("invalid --with %q (expected NAME=[FORMAT:]PATH)", raw, allocator = a)
 	}
 	name, rhs := raw[:eq], raw[eq + 1:]
-	if !is_jq_ident(name) {
+	if !engine.is_simple_ident(name) {
 		return {}, fmt.aprintf("invalid --with variable name %q (must be a valid jq identifier)", name, allocator = a)
 	}
 	if name == "ARGS" || name == "ENV" || name == "JQ_BUILD_CONFIGURATION" || name == "__prog_args" {
@@ -982,11 +924,11 @@ parse_with_spec :: proc(raw: string, a: runtime.Allocator, skip_fs := false) -> 
 		if !skip_fs && os.exists(rhs) { return {name = name, path = rhs}, "" }
 		return {}, fmt.aprintf("invalid --with %q: empty format prefix", raw, allocator = a)
 	}
-	if colon1 > 0 && !is_win_drive && !has_path_sep(rhs[:colon1]) {
+	if colon1 > 0 && !is_win_drive && !strings.contains_any(rhs[:colon1], "/\\") {
 		// Check multi-colon format specifiers first (e.g. `yaml:merge:file.yaml`, `cbor:preferred:file.cbor`).
 		if colon2_rel := strings.index_byte(colon_search[colon1 + 1:], ':'); colon2_rel > 0 {
 			colon2 := colon1 + 1 + colon2_rel
-			if !has_path_sep(rhs[colon1 + 1:colon2]) {
+			if !strings.contains_any(rhs[colon1 + 1:colon2], "/\\") {
 				if sp2, fr2, ok2 := parse_format(rhs[:colon2]); ok2 {
 					p2 := rhs[colon2 + 1:]
 					if p2 == "" { return {}, fmt.aprintf("invalid --with %q: missing file path", raw, allocator = a) }

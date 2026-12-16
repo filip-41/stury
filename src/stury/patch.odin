@@ -180,7 +180,7 @@ patch_bytes_common :: proc(
 	}
 	defer tape.destroy_document(&doc_b)
 
-	budget := merge_budget(read_a.budget, read_b.budget)
+	budget := tape.merge_budget(read_a.budget, read_b.budget)
 	return patch_two_docs_common(&doc_a, &doc_b, "doc", "patch", eff_to, fallback_to_doc, op, opts, budget, allocator)
 }
 

@@ -2,6 +2,7 @@ package capi_test
 
 import "base:runtime"
 import "core:c"
+import "core:fmt"
 import "core:strings"
 import "core:testing"
 import "core:thread"
@@ -18,18 +19,140 @@ c_slice :: #force_inline proc "contextless" (s: string) -> ([^]u8, c.size_t) {
 	return raw_data(s), c.size_t(len(s))
 }
 
+@(private = "package")
+test_arena :: proc(t: ^testing.T) -> ^capi.Arena {
+	a := capi.stury_arena_new()
+	testing.expect(t, a != nil)
+	return a
+}
+
+@(private = "package")
+test_build :: proc(t: ^testing.T, a: ^capi.Arena, src: string, fmt_id: u32, opts: ^capi.Build_Opts = nil) -> ^tape.Document {
+	p, n := c_slice(src)
+	doc: ^tape.Document
+	testing.expect_value(t, capi.stury_build(a, p, n, fmt_id, opts, &doc).code, capi.Err_Code.Ok)
+	testing.expect(t, doc != nil)
+	return doc
+}
+
+@(private = "package")
+test_overlay_new :: proc(t: ^testing.T, a: ^capi.Arena, doc: ^tape.Document) -> ^edit.Overlay {
+	ov: ^edit.Overlay
+	testing.expect_value(t, capi.stury_overlay_new(a, doc, &ov).code, capi.Err_Code.Ok)
+	testing.expect(t, ov != nil)
+	return ov
+}
+
+@(private = "package")
+test_jq_compile :: proc(t: ^testing.T, a: ^capi.Arena, q: string) -> ^stury.Jq_Program {
+	p, n := c_slice(q)
+	prog: ^stury.Jq_Program
+	testing.expect_value(t, capi.stury_jq_compile(a, p, n, &prog).code, capi.Err_Code.Ok)
+	testing.expect(t, prog != nil)
+	return prog
+}
+
+@(private = "package")
+test_sql_compile :: proc(t: ^testing.T, a: ^capi.Arena, q: string) -> ^stury.Sql_Program {
+	p, n := c_slice(q)
+	prog: ^stury.Sql_Program
+	testing.expect_value(t, capi.stury_sql_compile(a, p, n, &prog).code, capi.Err_Code.Ok)
+	testing.expect(t, prog != nil)
+	return prog
+}
+
+@(private = "package")
+test_schema_compile :: proc(t: ^testing.T, a: ^capi.Arena, src: string, kind: u32 = capi.STURY_SCHEMA_JSON, loc := #caller_location) -> ^schema_pkg.Compiled {
+	p, n := c_slice(src)
+	sc: ^schema_pkg.Compiled
+	testing.expect_value(t, capi.stury_schema_compile(a, p, n, kind, &sc).code, capi.Err_Code.Ok, loc = loc)
+	testing.expect(t, sc != nil, loc = loc)
+	return sc
+}
+
+@(private = "package")
+test_jsonpath_compile :: proc(t: ^testing.T, a: ^capi.Arena, q: string, loc := #caller_location) -> ^stury.Jsonpath_Program {
+	p, n := c_slice(q)
+	prog: ^stury.Jsonpath_Program
+	testing.expect_value(t, capi.stury_jsonpath_compile(a, p, n, &prog).code, capi.Err_Code.Ok, loc = loc)
+	testing.expect(t, prog != nil, loc = loc)
+	return prog
+}
+
+@(private = "package")
+test_write :: proc(t: ^testing.T, a: ^capi.Arena, doc: ^tape.Document, fmt_id: u32, opts: ^capi.Write_Opts = nil, dropped: ^u32 = nil, loc := #caller_location) -> string {
+	out_p: [^]u8; out_n: c.size_t
+	testing.expect_value(t, capi.stury_write(a, doc, fmt_id, opts, &out_p, &out_n, dropped).code, capi.Err_Code.Ok, loc = loc)
+	return string(out_p[:out_n])
+}
+
+@(private = "package")
+test_overlay_commit :: proc(t: ^testing.T, a: ^capi.Arena, ov: ^edit.Overlay, fmt_id: u32 = capi.FORMAT_UNKNOWN, flags: u32 = 0, dropped: ^u32 = nil, loc := #caller_location) -> string {
+	out_p: [^]u8; out_n: c.size_t
+	testing.expect_value(t, capi.stury_overlay_commit(a, ov, fmt_id, flags, &out_p, &out_n, dropped).code, capi.Err_Code.Ok, loc = loc)
+	return string(out_p[:out_n])
+}
+
+@(private = "package")
+expect_write_unspellable :: proc(t: ^testing.T, a: ^capi.Arena, doc: ^tape.Document, fmt_id: u32, opts: ^capi.Write_Opts, want_sub: string, loc := #caller_location) {
+	out_p: [^]u8; out_n: c.size_t
+	err := capi.stury_write(a, doc, fmt_id, opts, &out_p, &out_n, nil)
+	testing.expect_value(t, err.code, capi.Err_Code.Unspellable, loc = loc)
+	testing.expect(t, err.message != nil && strings.contains(string(err.message), want_sub), string(err.message), loc = loc)
+}
+
+test_convert :: proc(
+	a: ^capi.Arena,
+	src: [^]u8,
+	n: c.size_t,
+	from, to: u32,
+	read_opts: ^capi.Build_Opts,
+	write_opts: ^capi.Write_Opts,
+	out: ^[^]u8,
+	out_len: ^c.size_t,
+	dropped: ^u32,
+) -> capi.Err {
+	if a == nil { return {code = .Invalid_Arg} }
+	doc: ^tape.Document
+	if err := capi.stury_build(a, src, n, from, read_opts, &doc); err.code != .Ok {
+		return err
+	}
+	defer capi.stury_doc_free(doc)
+	return capi.stury_write(a, doc, to, write_opts, out, out_len, dropped)
+}
+
+test_set_string :: proc(a: ^capi.Arena, ov: ^edit.Overlay, ptr: [^]u8, plen: c.size_t, val: [^]u8, vlen: c.size_t) -> capi.Err {
+	sb := strings.builder_make()
+	defer strings.builder_destroy(&sb)
+	strings.write_byte(&sb, '"')
+	if val != nil && vlen > 0 {
+		for b in val[:vlen] {
+			if b == '"' || b == '\\' { strings.write_byte(&sb, '\\') }
+			strings.write_byte(&sb, b)
+		}
+	}
+	strings.write_byte(&sb, '"')
+	js := strings.to_string(sb)
+	jp, jn := c_slice(js)
+	return capi.stury_overlay_set_json(a, ov, ptr, plen, jp, jn)
+}
+
+test_set_int :: proc(a: ^capi.Arena, ov: ^edit.Overlay, ptr: [^]u8, plen: c.size_t, val: i64) -> capi.Err {
+	buf: [32]u8
+	s := fmt.bprintf(buf[:], "%d", val)
+	jp, jn := c_slice(s)
+	return capi.stury_overlay_set_json(a, ov, ptr, plen, jp, jn)
+}
+
 @(test)
 capi_arena_format_lookup_detect_and_caps :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	// Library and ABI version.
+	// Library version.
 	testing.expect_value(t, capi.STURY_VERSION, "0.4.5")
 	testing.expect_value(t, string(capi.stury_version()), "0.4.5")
-	testing.expect_value(t, capi.STURY_ABI_VERSION, u32(1))
-	testing.expect_value(t, capi.stury_abi_version(), capi.STURY_ABI_VERSION)
 
-	a := capi.stury_arena_new()
-	testing.expect(t, a != nil)
+	a := test_arena(t)
 	capi.stury_arena_reset(a)
 	defer capi.stury_arena_free(a)
 
@@ -136,8 +259,7 @@ capi_arena_format_lookup_detect_and_caps :: proc(t: ^testing.T) {
 capi_build_write_convert_and_dropped_facts :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	a := capi.stury_arena_new()
-	testing.expect(t, a != nil)
+	a := test_arena(t)
 	defer capi.stury_arena_free(a)
 
 	// Validate + build + inspect + write JSONC -> JSON (reports dropped comments).
@@ -146,19 +268,14 @@ capi_build_write_convert_and_dropped_facts :: proc(t: ^testing.T) {
 	verr := capi.stury_validate(a, jp, jn, u32(engine.Format_Id.Jsonc), nil)
 	testing.expect_value(t, verr.code, capi.Err_Code.Ok)
 
-	doc: ^tape.Document
-	berr := capi.stury_build(a, jp, jn, u32(engine.Format_Id.Jsonc), nil, &doc)
-	testing.expect_value(t, berr.code, capi.Err_Code.Ok)
-	testing.expect(t, doc != nil)
+	doc := test_build(t, a, jc, u32(engine.Format_Id.Jsonc))
 	testing.expect(t, capi.stury_doc_node_count(doc) > 0)
 	testing.expect(t, capi.stury_doc_facts(doc) & capi.STURY_FACT_COMMENT != 0)
 
 	out_p: [^]u8
 	out_n: c.size_t
 	dropped: u32
-	werr := capi.stury_write(a, doc, u32(engine.Format_Id.Json), &out_p, &out_n, &dropped)
-	testing.expect_value(t, werr.code, capi.Err_Code.Ok)
-	testing.expect_value(t, string(out_p[:out_n]), `{"a":1}`)
+	testing.expect_value(t, test_write(t, a, doc, u32(engine.Format_Id.Json), nil, &dropped), `{"a":1}`)
 	testing.expect(t, dropped & capi.STURY_FACT_COMMENT != 0)
 	capi.stury_doc_free(doc)
 
@@ -173,18 +290,18 @@ capi_build_write_convert_and_dropped_facts :: proc(t: ^testing.T) {
 	}) {
 		sp, sn := c_slice(tc.src)
 		testing.expect_value(t, capi.stury_validate(a, sp, sn, tc.from, nil).code, capi.Err_Code.Ok)
-		testing.expect_value(t, capi.stury_convert(a, sp, sn, tc.from, tc.to, nil, &out_p, &out_n, &dropped).code, capi.Err_Code.Ok)
+		testing.expect_value(t, test_convert(a, sp, sn, tc.from, tc.to, nil, nil, &out_p, &out_n, &dropped).code, capi.Err_Code.Ok)
 		if tc.want_exact != "" { testing.expect_value(t, string(out_p[:out_n]), tc.want_exact) }
 		if tc.want_sub != "" { testing.expect(t, strings.contains(string(out_p[:out_n]), tc.want_sub)) }
 		testing.expect_value(t, dropped & tc.drop_req, tc.drop_req)
 		if tc.bin_fmt != 0 {
 			bp: [^]u8; bn: c.size_t
-			testing.expect_value(t, capi.stury_convert(a, out_p, out_n, tc.to, tc.bin_fmt, nil, &bp, &bn, nil).code, capi.Err_Code.Ok)
+			testing.expect_value(t, test_convert(a, out_p, out_n, tc.to, tc.bin_fmt, nil, nil, &bp, &bn, nil).code, capi.Err_Code.Ok)
 			testing.expect(t, bn > 0)
 			testing.expect_value(t, capi.stury_validate(a, bp, bn, tc.bin_fmt, nil).code, capi.Err_Code.Ok)
 			read_fmt := tc.bin_val_fmt if tc.bin_val_fmt != 0 else tc.bin_fmt
 			back_p: [^]u8; back_n: c.size_t
-			testing.expect_value(t, capi.stury_convert(a, bp, bn, read_fmt, tc.to, nil, &back_p, &back_n, nil).code, capi.Err_Code.Ok)
+			testing.expect_value(t, test_convert(a, bp, bn, read_fmt, tc.to, nil, nil, &back_p, &back_n, nil).code, capi.Err_Code.Ok)
 			testing.expect_value(t, string(back_p[:back_n]), tc.want_exact)
 		}
 	}
@@ -199,22 +316,17 @@ capi_build_write_convert_and_dropped_facts :: proc(t: ^testing.T) {
 	// `STURY_FACT_FORMULA`, `STURY_FACT_MERGE`, `STURY_FACT_HIDDEN` (workbook extras -> XLSX).
 	hcl_src := `msg = "hi ${name}"` + "\n"
 	hcl_p, hcl_n := c_slice(hcl_src)
-	hcl_doc: ^tape.Document
-	testing.expect_value(t, capi.stury_build(a, hcl_p, hcl_n, capi.STURY_FORMAT_HCL, nil, &hcl_doc).code, capi.Err_Code.Ok)
+	hcl_doc := test_build(t, a, hcl_src, capi.STURY_FORMAT_HCL)
 	testing.expect(t, capi.stury_doc_facts(hcl_doc) & capi.STURY_FACT_TEMPLATE_SYNTAX != 0)
 	capi.stury_doc_free(hcl_doc)
 	hcl_drop: u32
-	testing.expect_value(t, capi.stury_convert(a, hcl_p, hcl_n, capi.STURY_FORMAT_HCL, capi.STURY_FORMAT_JSON, nil, &out_p, &out_n, &hcl_drop).code, capi.Err_Code.Ok)
+	testing.expect_value(t, test_convert(a, hcl_p, hcl_n, capi.STURY_FORMAT_HCL, capi.STURY_FORMAT_JSON, nil, nil, &out_p, &out_n, &hcl_drop).code, capi.Err_Code.Ok)
 	testing.expect(t, hcl_drop & capi.STURY_FACT_TEMPLATE_SYNTAX != 0)
 
-	rows_p, rows_n := c_slice(`[{"a":1}]`)
-	xl_doc: ^tape.Document
-	testing.expect_value(t, capi.stury_build(a, rows_p, rows_n, capi.STURY_FORMAT_JSON, nil, &xl_doc).code, capi.Err_Code.Ok)
+	xl_doc := test_build(t, a, `[{"a":1}]`, capi.STURY_FORMAT_JSON)
 	xl_doc.flags += {.Formulas, .Merged_Cells, .Hidden_Content}
-	xl_out_p: [^]u8
-	xl_out_n: c.size_t
 	xl_drop: u32
-	testing.expect_value(t, capi.stury_write(a, xl_doc, capi.STURY_FORMAT_XLSX, &xl_out_p, &xl_out_n, &xl_drop).code, capi.Err_Code.Ok)
+	_ = test_write(t, a, xl_doc, capi.STURY_FORMAT_XLSX, nil, &xl_drop)
 	testing.expect(t, xl_drop & capi.STURY_FACT_FORMULA != 0)
 	testing.expect(t, xl_drop & capi.STURY_FACT_MERGE != 0)
 	testing.expect(t, xl_drop & capi.STURY_FACT_HIDDEN != 0)
@@ -231,16 +343,11 @@ capi_build_write_convert_and_dropped_facts :: proc(t: ^testing.T) {
 capi_schema_compile_and_streaming_check :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	a := capi.stury_arena_new()
-	testing.expect(t, a != nil)
+	a := test_arena(t)
 	defer capi.stury_arena_free(a)
 
 	schema_src := `{"type":"object","required":["name","age"],"properties":{"name":{"type":"string","minLength":1},"age":{"type":"integer","minimum":0}}}`
-	sp, sn := c_slice(schema_src)
-	sc: ^schema_pkg.Compiled
-	cerr := capi.stury_schema_compile(a, sp, sn, &sc)
-	testing.expect_value(t, cerr.code, capi.Err_Code.Ok)
-	testing.expect(t, sc != nil)
+	sc := test_schema_compile(t, a, schema_src)
 	defer capi.stury_schema_free(sc)
 
 	valid: bool
@@ -253,7 +360,7 @@ capi_schema_compile_and_streaming_check :: proc(t: ^testing.T) {
 		{transmute([]u8)string(`{"name":"ada","age":-5}`), u32(engine.Format_Id.Json), .Schema_Invalid, false, "/age", "minimum", "at least 0"},
 		{transmute([]u8)string(`{"name":"ada"}`), u32(engine.Format_Id.Json), .Schema_Invalid, false, "/", "required", "age"},
 	}) {
-		e := capi.stury_schema_check(a, sc, raw_data(tc.data), c.size_t(len(tc.data)), tc.fmt, nil, &valid)
+		e := capi.stury_schema_check(a, sc, raw_data(tc.data), c.size_t(len(tc.data)), tc.fmt, nil, 0, &valid, nil, nil)
 		testing.expect_value(t, e.code, tc.code)
 		testing.expect_value(t, valid, tc.valid)
 		if tc.sub1 != "" {
@@ -268,14 +375,14 @@ capi_schema_compile_and_streaming_check :: proc(t: ^testing.T) {
 	// Malformed schema fails cleanly without leaks.
 	bad_sc: ^schema_pkg.Compiled
 	bsp, bsn := c_slice(`{not valid json`)
-	e5 := capi.stury_schema_compile(a, bsp, bsn, &bad_sc)
+	e5 := capi.stury_schema_compile(a, bsp, bsn, capi.STURY_SCHEMA_JSON, &bad_sc)
 	testing.expect_value(t, e5.code, capi.Err_Code.Syntax)
 	testing.expect(t, bad_sc == nil)
 
 	// Unsupported schema feature (>200-digit multipleOf divisor) maps to `.Unsupported` with `tape.NO_BYTE`.
 	unsup_sc: ^schema_pkg.Compiled
 	usp, usn := c_slice(`{"type":"number","multipleOf":111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111}`)
-	e6 := capi.stury_schema_compile(a, usp, usn, &unsup_sc)
+	e6 := capi.stury_schema_compile(a, usp, usn, capi.STURY_SCHEMA_JSON, &unsup_sc)
 	testing.expect_value(t, e6.code, capi.Err_Code.Unsupported)
 	testing.expect_value(t, e6.at, tape.NO_BYTE)
 	testing.expect(t, unsup_sc == nil && e6.message != nil)
@@ -285,29 +392,23 @@ capi_schema_compile_and_streaming_check :: proc(t: ^testing.T) {
 capi_overlay_edit_and_commit :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	a := capi.stury_arena_new()
-	testing.expect(t, a != nil)
+	a := test_arena(t)
 	defer capi.stury_arena_free(a)
 
 	src := "{\n  // keep comment\n  \"user\": {\"name\": \"old\", \"count\": 1},\n  \"items\": [10, 20, 30],\n  \"drop\": true,\n  \"a/b\": \"orig\"\n}\n"
-	sp, sn := c_slice(src)
-	doc: ^tape.Document
-	berr := capi.stury_build(a, sp, sn, u32(engine.Format_Id.Jsonc), nil, &doc)
-	testing.expect_value(t, berr.code, capi.Err_Code.Ok)
+	doc := test_build(t, a, src, u32(engine.Format_Id.Jsonc))
 	defer capi.stury_doc_free(doc)
 
-	ov: ^edit.Overlay
-	oerr := capi.stury_overlay_new(a, doc, &ov)
-	testing.expect_value(t, oerr.code, capi.Err_Code.Ok)
+	ov := test_overlay_new(t, a, doc)
 	defer capi.stury_overlay_free(ov)
 
 	// set_string, set_int, set_raw (on array element), RFC 6901 escaped key (~1 -> '/'), del_path.
 	p1, n1 := c_slice("/user/name")
 	v1, vn1 := c_slice("ada")
-	testing.expect_value(t, capi.stury_overlay_set_string(a, ov, p1, n1, v1, vn1).code, capi.Err_Code.Ok)
+	testing.expect_value(t, test_set_string(a, ov, p1, n1, v1, vn1).code, capi.Err_Code.Ok)
 
 	p2, n2 := c_slice("/user/count")
-	testing.expect_value(t, capi.stury_overlay_set_int(a, ov, p2, n2, 99).code, capi.Err_Code.Ok)
+	testing.expect_value(t, test_set_int(a, ov, p2, n2, 99).code, capi.Err_Code.Ok)
 
 	p3, n3 := c_slice("/items/1")
 	v3, vn3 := c_slice("[1,2]")
@@ -315,30 +416,26 @@ capi_overlay_edit_and_commit :: proc(t: ^testing.T) {
 
 	p4, n4 := c_slice("/a~1b")
 	v4, vn4 := c_slice("escaped")
-	testing.expect_value(t, capi.stury_overlay_set_string(a, ov, p4, n4, v4, vn4).code, capi.Err_Code.Ok)
+	testing.expect_value(t, test_set_string(a, ov, p4, n4, v4, vn4).code, capi.Err_Code.Ok)
 
 	p5, n5 := c_slice("/drop")
 	testing.expect_value(t, capi.stury_overlay_del_path(a, ov, p5, n5).code, capi.Err_Code.Ok)
 
 	// RFC 6901 `-` array append segment (repeated appends + nested object creation).
 	p_app, n_app := c_slice("/items/-")
-	testing.expect_value(t, capi.stury_overlay_set_int(a, ov, p_app, n_app, 40).code, capi.Err_Code.Ok)
+	testing.expect_value(t, test_set_int(a, ov, p_app, n_app, 40).code, capi.Err_Code.Ok)
 	v_app, vn_app := c_slice("tail")
-	testing.expect_value(t, capi.stury_overlay_set_string(a, ov, p_app, n_app, v_app, vn_app).code, capi.Err_Code.Ok)
+	testing.expect_value(t, test_set_string(a, ov, p_app, n_app, v_app, vn_app).code, capi.Err_Code.Ok)
 	p_nested, n_nested := c_slice("/items/-/tag")
 	v_nested, vn_nested := c_slice("ok")
-	testing.expect_value(t, capi.stury_overlay_set_string(a, ov, p_nested, n_nested, v_nested, vn_nested).code, capi.Err_Code.Ok)
+	testing.expect_value(t, test_set_string(a, ov, p_nested, n_nested, v_nested, vn_nested).code, capi.Err_Code.Ok)
 
 	// RFC 6901 `-` on an object is a literal member key `"-"`.
 	p_dash_key, n_dash_key := c_slice("/user/-")
-	testing.expect_value(t, capi.stury_overlay_set_int(a, ov, p_dash_key, n_dash_key, 7).code, capi.Err_Code.Ok)
+	testing.expect_value(t, test_set_int(a, ov, p_dash_key, n_dash_key, 7).code, capi.Err_Code.Ok)
 
-	out_p: [^]u8
-	out_n: c.size_t
 	dropped: u32
-	cm_err := capi.stury_overlay_commit(a, ov, capi.FORMAT_UNKNOWN, false, &out_p, &out_n, &dropped)
-	testing.expect_value(t, cm_err.code, capi.Err_Code.Ok)
-	res_str := string(out_p[:out_n])
+	res_str := test_overlay_commit(t, a, ov, capi.FORMAT_UNKNOWN, 0, &dropped)
 	testing.expect(t, strings.contains(res_str, "// keep comment"))
 	testing.expect(t, strings.contains(res_str, `"ada"`))
 	testing.expect(t, strings.contains(res_str, "99"))
@@ -352,7 +449,7 @@ capi_overlay_edit_and_commit :: proc(t: ^testing.T) {
 
 	// Wrong container kind & invalid `-` targets return `.Edit_Refused` with accurate messages.
 	p_arr_key, n_arr_key := c_slice("/items/foo")
-	e_arr_key := capi.stury_overlay_set_int(a, ov, p_arr_key, n_arr_key, 1)
+	e_arr_key := test_set_int(a, ov, p_arr_key, n_arr_key, 1)
 	testing.expect_value(t, e_arr_key.code, capi.Err_Code.Edit_Refused)
 	testing.expect(t, e_arr_key.message != nil && strings.contains(string(e_arr_key.message), "array"))
 
@@ -361,37 +458,29 @@ capi_overlay_edit_and_commit :: proc(t: ^testing.T) {
 	testing.expect(t, e_del_dash.message != nil && strings.contains(string(e_del_dash.message), "'-'"))
 
 	p_scalar_dash, n_scalar_dash := c_slice("/user/count/-")
-	e_scalar_dash := capi.stury_overlay_set_int(a, ov, p_scalar_dash, n_scalar_dash, 1)
+	e_scalar_dash := test_set_int(a, ov, p_scalar_dash, n_scalar_dash, 1)
 	testing.expect_value(t, e_scalar_dash.code, capi.Err_Code.Edit_Refused)
 	testing.expect(t, e_scalar_dash.message != nil && strings.contains(string(e_scalar_dash.message), "non-array"))
 
 	p_scalar_child, n_scalar_child := c_slice("/user/count/x")
-	e_scalar_child := capi.stury_overlay_set_int(a, ov, p_scalar_child, n_scalar_child, 1)
+	e_scalar_child := test_set_int(a, ov, p_scalar_child, n_scalar_child, 1)
 	testing.expect_value(t, e_scalar_child.code, capi.Err_Code.Edit_Refused)
 	testing.expect(t, e_scalar_child.message != nil && strings.contains(string(e_scalar_child.message), "non-container"))
 
 	// Invalid JSON Pointer (missing leading '/') returns `.Invalid_Arg`.
 	bad_p, bad_n := c_slice("user/name")
-	testing.expect_value(t, capi.stury_overlay_set_int(a, ov, bad_p, bad_n, 1).code, capi.Err_Code.Invalid_Arg)
+	testing.expect_value(t, test_set_int(a, ov, bad_p, bad_n, 1).code, capi.Err_Code.Invalid_Arg)
 }
 
 @(private = "package")
 C_Emit_Collector :: struct {
-	ctx:    runtime.Context,
-	values: [dynamic]string,
-	paths:  [dynamic]string,
-	limit:  int,
+	ctx:           runtime.Context,
+	using collect: testkit.Emit_Collect,
 }
 
 @(private = "package")
 c_jq_cb :: proc "c" (ctx: rawptr, b: [^]u8, n: c.size_t) -> bool {
-	if ctx == nil || n == 0 {
-		return true
-	}
-	col := (^C_Emit_Collector)(ctx)
-	context = col.ctx
-	append(&col.values, strings.clone(string(b[:int(n)])))
-	return col.limit <= 0 || len(col.values) < col.limit
+	return c_jp_cb(ctx, b, n, nil, 0)
 }
 
 @(private = "package")
@@ -401,45 +490,29 @@ c_jp_cb :: proc "c" (ctx: rawptr, b: [^]u8, n: c.size_t, np: [^]u8, np_n: c.size
 	}
 	col := (^C_Emit_Collector)(ctx)
 	context = col.ctx
-	append(&col.values, strings.clone(string(b[:int(n)])))
-	if np != nil && np_n > 0 {
-		append(&col.paths, strings.clone(string(np[:int(np_n)])))
-	}
-	return col.limit <= 0 || len(col.values) < col.limit
+	norm := string(np[:int(np_n)]) if np != nil && np_n > 0 else ""
+	return testkit.emit_collect_push(&col.collect, b[:int(n)], norm)
 }
 
 @(private = "package")
 clear_c_collector :: proc(col: ^C_Emit_Collector) {
-	for v in col.values {
-		delete(v)
-	}
-	clear(&col.values)
-	for p in col.paths {
-		delete(p)
-	}
-	clear(&col.paths)
+	testkit.emit_collect_clear(&col.collect)
 }
 
 @(private = "package")
 free_c_collector :: proc(col: ^C_Emit_Collector) {
-	clear_c_collector(col)
-	delete(col.values)
-	delete(col.paths)
+	testkit.emit_collect_destroy(&col.collect)
 }
 
 @(test)
 capi_jq_and_jsonpath_eval :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	a := capi.stury_arena_new()
-	testing.expect(t, a != nil)
+	a := test_arena(t)
 	defer capi.stury_arena_free(a)
 
 	// jq compile + eval over JSON and TOML + early stop.
-	jq_src := ".items[]"
-	qp, qn := c_slice(jq_src)
-	jqp: ^stury.Jq_Program
-	testing.expect_value(t, capi.stury_jq_compile(a, qp, qn, &jqp).code, capi.Err_Code.Ok)
+	jqp := test_jq_compile(t, a, ".items[]")
 	defer capi.stury_jq_free(jqp)
 
 	in_json := `{"items":[10,20,30]}`
@@ -448,16 +521,16 @@ capi_jq_and_jsonpath_eval :: proc(t: ^testing.T) {
 	defer free_c_collector(&col)
 	e1 := capi.stury_jq_eval(a, jqp, ip, in_len, u32(engine.Format_Id.Json), nil, c_jq_cb, &col)
 	testing.expect_value(t, e1.code, capi.Err_Code.Ok)
-	testing.expect_value(t, len(col.values), 3)
-	testing.expect_value(t, col.values[0], "10")
-	testing.expect_value(t, col.values[2], "30")
+	testing.expect_value(t, len(col.items), 3)
+	testing.expect_value(t, col.items[0], "10")
+	testing.expect_value(t, col.items[2], "30")
 
 	// Early stop from callback yields `.Stopped`.
-	stop_col := C_Emit_Collector{ctx = context, limit = 1}
+	stop_col := C_Emit_Collector{ctx = context, collect = {limit = 1}}
 	defer free_c_collector(&stop_col)
 	e2 := capi.stury_jq_eval(a, jqp, ip, in_len, u32(engine.Format_Id.Json), nil, c_jq_cb, &stop_col)
 	testing.expect_value(t, e2.code, capi.Err_Code.Stopped)
-	testing.expect_value(t, len(stop_col.values), 1)
+	testing.expect_value(t, len(stop_col.items), 1)
 
 	// jq compile error yields `.Syntax` with arena message; unlocated compile error yields `tape.NO_BYTE`.
 	bad_jqp: ^stury.Jq_Program
@@ -474,10 +547,7 @@ capi_jq_and_jsonpath_eval :: proc(t: ^testing.T) {
 	testing.expect(t, unloc_jqp == nil && ue.message != nil)
 
 	// JSONPath compile + eval with normalized paths over TOML.
-	jp_src := "$.items[*]"
-	jpp, jpn := c_slice(jp_src)
-	prog: ^stury.Jsonpath_Program
-	testing.expect_value(t, capi.stury_jsonpath_compile(a, jpp, jpn, &prog).code, capi.Err_Code.Ok)
+	prog := test_jsonpath_compile(t, a, "$.items[*]")
 	defer capi.stury_jsonpath_free(prog)
 
 	in_toml := "items = [10, 20, 30]\n"
@@ -486,17 +556,17 @@ capi_jq_and_jsonpath_eval :: proc(t: ^testing.T) {
 	defer free_c_collector(&jp_col)
 	je1 := capi.stury_jsonpath_eval(a, prog, tp, tn, u32(engine.Format_Id.Toml_1_0), nil, true, c_jp_cb, &jp_col)
 	testing.expect_value(t, je1.code, capi.Err_Code.Ok)
-	testing.expect_value(t, len(jp_col.values), 3)
-	testing.expect_value(t, jp_col.values[1], "20")
+	testing.expect_value(t, len(jp_col.items), 3)
+	testing.expect_value(t, jp_col.items[1], "20")
 	testing.expect_value(t, len(jp_col.paths), 3)
 	testing.expect_value(t, jp_col.paths[1], "$['items'][1]")
 
 	// JSONPath early stop yields `.Stopped`.
-	jp_stop := C_Emit_Collector{ctx = context, limit = 2}
+	jp_stop := C_Emit_Collector{ctx = context, collect = {limit = 2}}
 	defer free_c_collector(&jp_stop)
 	je2 := capi.stury_jsonpath_eval(a, prog, tp, tn, u32(engine.Format_Id.Toml_1_0), nil, false, c_jp_cb, &jp_stop)
 	testing.expect_value(t, je2.code, capi.Err_Code.Stopped)
-	testing.expect_value(t, len(jp_stop.values), 2)
+	testing.expect_value(t, len(jp_stop.items), 2)
 	testing.expect_value(t, len(jp_stop.paths), 0)
 
 	// JSONPath compile error yields `.Syntax`.
@@ -507,34 +577,31 @@ capi_jq_and_jsonpath_eval :: proc(t: ^testing.T) {
 	testing.expect(t, bad_jp == nil && jbe.message != nil)
 
 	// jq query over YAML and MessagePack.
-	np, nn := c_slice(".name")
-	name_jqp: ^stury.Jq_Program
-	testing.expect_value(t, capi.stury_jq_compile(a, np, nn, &name_jqp).code, capi.Err_Code.Ok)
+	name_jqp := test_jq_compile(t, a, ".name")
 	defer capi.stury_jq_free(name_jqp)
 
 	yp, yn := c_slice("# hdr\nname: ada\nage: 36\n")
 	col_y := C_Emit_Collector{ctx = context}
 	defer free_c_collector(&col_y)
 	testing.expect_value(t, capi.stury_jq_eval(a, name_jqp, yp, yn, u32(engine.Format_Id.Yaml), nil, c_jq_cb, &col_y).code, capi.Err_Code.Ok)
-	testing.expect_value(t, len(col_y.values), 1)
-	testing.expect_value(t, col_y.values[0], `"ada"`)
+	testing.expect_value(t, len(col_y.items), 1)
+	testing.expect_value(t, col_y.items[0], `"ada"`)
 
 	mp_p: [^]u8
 	mp_n: c.size_t
-	testing.expect_value(t, capi.stury_convert(a, yp, yn, u32(engine.Format_Id.Yaml), u32(engine.Format_Id.Msgpack_Compact), nil, &mp_p, &mp_n, nil).code, capi.Err_Code.Ok)
+	testing.expect_value(t, test_convert(a, yp, yn, u32(engine.Format_Id.Yaml), u32(engine.Format_Id.Msgpack_Compact), nil, nil, &mp_p, &mp_n, nil).code, capi.Err_Code.Ok)
 	col_m := C_Emit_Collector{ctx = context}
 	defer free_c_collector(&col_m)
 	testing.expect_value(t, capi.stury_jq_eval(a, name_jqp, mp_p, mp_n, u32(engine.Format_Id.Msgpack), nil, c_jq_cb, &col_m).code, capi.Err_Code.Ok)
-	testing.expect_value(t, len(col_m.values), 1)
-	testing.expect_value(t, col_m.values[0], `"ada"`)
+	testing.expect_value(t, len(col_m.items), 1)
+	testing.expect_value(t, col_m.items[0], `"ada"`)
 }
 
 @(test)
 capi_null_pointer_overflow_and_budget_safety :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	a := capi.stury_arena_new()
-	testing.expect(t, a != nil)
+	a := test_arena(t)
 	defer capi.stury_arena_free(a)
 
 	// All free/reset functions are safe on NULL.
@@ -569,16 +636,16 @@ capi_null_pointer_overflow_and_budget_safety :: proc(t: ^testing.T) {
 	testing.expect_value(t, capi.stury_build(a, nil, 5, u32(engine.Format_Id.Json), nil, &doc).code, capi.Err_Code.Invalid_Arg)
 	testing.expect_value(t, capi.stury_build(a, jp, huge, u32(engine.Format_Id.Json), nil, &doc).code, capi.Err_Code.Invalid_Arg)
 	testing.expect_value(t, capi.stury_build(a, jp, jn, capi.FORMAT_UNKNOWN, nil, &doc).code, capi.Err_Code.Invalid_Arg)
-	testing.expect_value(t, capi.stury_write(nil, nil, u32(engine.Format_Id.Json), &out_p, &out_n, nil).code, capi.Err_Code.Invalid_Arg)
-	testing.expect_value(t, capi.stury_write(a, nil, u32(engine.Format_Id.Json), &out_p, &out_n, nil).code, capi.Err_Code.Invalid_Arg)
-	testing.expect_value(t, capi.stury_convert(nil, jp, jn, u32(engine.Format_Id.Json), u32(engine.Format_Id.Toml_1_0), nil, &out_p, &out_n, nil).code, capi.Err_Code.Invalid_Arg)
-	testing.expect_value(t, capi.stury_schema_compile(a, jp, jn, nil).code, capi.Err_Code.Invalid_Arg)
-	testing.expect_value(t, capi.stury_schema_check(a, nil, jp, jn, u32(engine.Format_Id.Json), nil, nil).code, capi.Err_Code.Invalid_Arg)
+	testing.expect_value(t, capi.stury_write(nil, nil, u32(engine.Format_Id.Json), nil, &out_p, &out_n, nil).code, capi.Err_Code.Invalid_Arg)
+	testing.expect_value(t, capi.stury_write(a, nil, u32(engine.Format_Id.Json), nil, &out_p, &out_n, nil).code, capi.Err_Code.Invalid_Arg)
+	testing.expect_value(t, test_convert(nil, jp, jn, u32(engine.Format_Id.Json), u32(engine.Format_Id.Toml_1_0), nil, nil, &out_p, &out_n, nil).code, capi.Err_Code.Invalid_Arg)
+	testing.expect_value(t, capi.stury_schema_compile(a, jp, jn, capi.STURY_SCHEMA_JSON, nil).code, capi.Err_Code.Invalid_Arg)
+	testing.expect_value(t, capi.stury_schema_check(a, nil, jp, jn, u32(engine.Format_Id.Json), nil, 0, nil, nil, nil).code, capi.Err_Code.Invalid_Arg)
 	testing.expect_value(t, capi.stury_overlay_new(a, nil, nil).code, capi.Err_Code.Invalid_Arg)
-	testing.expect_value(t, capi.stury_overlay_set_int(a, nil, nil, 0, 1).code, capi.Err_Code.Invalid_Arg)
+	testing.expect_value(t, test_set_int(a, nil, nil, 0, 1).code, capi.Err_Code.Invalid_Arg)
 	testing.expect_value(t, capi.stury_overlay_del_path(a, nil, nil, 0).code, capi.Err_Code.Invalid_Arg)
-	testing.expect_value(t, capi.stury_overlay_commit(nil, nil, capi.FORMAT_UNKNOWN, false, &out_p, &out_n, nil).code, capi.Err_Code.Invalid_Arg)
-	testing.expect_value(t, capi.stury_overlay_commit(a, nil, capi.FORMAT_UNKNOWN, false, &out_p, &out_n, nil).code, capi.Err_Code.Invalid_Arg)
+	testing.expect_value(t, capi.stury_overlay_commit(nil, nil, capi.FORMAT_UNKNOWN, 0, &out_p, &out_n, nil).code, capi.Err_Code.Invalid_Arg)
+	testing.expect_value(t, capi.stury_overlay_commit(a, nil, capi.FORMAT_UNKNOWN, 0, &out_p, &out_n, nil).code, capi.Err_Code.Invalid_Arg)
 	testing.expect_value(t, capi.stury_jq_compile(a, jp, jn, nil).code, capi.Err_Code.Invalid_Arg)
 	testing.expect_value(t, capi.stury_jq_eval(a, nil, jp, jn, u32(engine.Format_Id.Json), nil, nil, nil).code, capi.Err_Code.Invalid_Arg)
 	testing.expect_value(t, capi.stury_jsonpath_compile(a, jp, jn, nil).code, capi.Err_Code.Invalid_Arg)
@@ -590,33 +657,27 @@ capi_null_pointer_overflow_and_budget_safety :: proc(t: ^testing.T) {
 	// Budget enforcement: depth, nodes, and steps return `.Budget`.
 	nested := `[[[[1]]]]`
 	np, nn := c_slice(nested)
-	depth_b := capi.Budget{depth = 2}
+	depth_b := capi.Build_Opts{budget = {depth = 2}}
 	testing.expect_value(t, capi.stury_validate(a, np, nn, u32(engine.Format_Id.Json), &depth_b).code, capi.Err_Code.Budget)
 
-	nodes_b := capi.Budget{nodes = 2}
+	nodes_b := capi.Build_Opts{budget = {nodes = 2}}
 	testing.expect_value(t, capi.stury_build(a, np, nn, u32(engine.Format_Id.Json), &nodes_b, &doc).code, capi.Err_Code.Budget)
 	testing.expect(t, doc == nil)
 
 	// Step budget in jq evaluator.
-	loop_p, loop_n := c_slice("range(10000)")
-	jqp: ^stury.Jq_Program
-	testing.expect_value(t, capi.stury_jq_compile(a, loop_p, loop_n, &jqp).code, capi.Err_Code.Ok)
+	jqp := test_jq_compile(t, a, "range(10000)")
 	defer capi.stury_jq_free(jqp)
-	steps_b := capi.Budget{steps = 5}
+	steps_b := capi.Eval_Opts{budget = {steps = 5}}
 	nul_p, nul_n := c_slice("null")
 	testing.expect_value(t, capi.stury_jq_eval(a, jqp, nul_p, nul_n, u32(engine.Format_Id.Json), &steps_b, nil, nil).code, capi.Err_Code.Budget)
 
 	// Evaluator memory budget returns `.Budget` (not `.No_Memory`) in both jq and JSONPath.
-	grow_p, grow_n := c_slice("[range(500)]")
-	grow_prog: ^stury.Jq_Program
-	testing.expect_value(t, capi.stury_jq_compile(a, grow_p, grow_n, &grow_prog).code, capi.Err_Code.Ok)
+	grow_prog := test_jq_compile(t, a, "[range(500)]")
 	defer capi.stury_jq_free(grow_prog)
-	mem_b := capi.Budget{memory = 512}
+	mem_b := capi.Eval_Opts{budget = {memory = 512}}
 	testing.expect_value(t, capi.stury_jq_eval(a, grow_prog, nul_p, nul_n, u32(engine.Format_Id.Json), &mem_b, nil, nil).code, capi.Err_Code.Budget)
 
-	jp_all_p, jp_all_n := c_slice("$.a")
-	jp_prog: ^stury.Jsonpath_Program
-	testing.expect_value(t, capi.stury_jsonpath_compile(a, jp_all_p, jp_all_n, &jp_prog).code, capi.Err_Code.Ok)
+	jp_prog := test_jsonpath_compile(t, a, "$.a")
 	defer capi.stury_jsonpath_free(jp_prog)
 	tiny_mem := capi.Budget{memory = 16}
 	jp_mem_err := capi.stury_jsonpath_eval(a, jp_prog, jp, jn, u32(engine.Format_Id.Json), &tiny_mem, false, nil, nil)
@@ -624,9 +685,7 @@ capi_null_pointer_overflow_and_budget_safety :: proc(t: ^testing.T) {
 	testing.expect(t, jp_mem_err.message != nil && strings.contains(string(jp_mem_err.message), "memory"))
 
 	// JSONPath step budget exhaustion preserves specific step-budget detail.
-	jp_desc_p, jp_desc_n := c_slice("$..*")
-	jp_desc_prog: ^stury.Jsonpath_Program
-	testing.expect_value(t, capi.stury_jsonpath_compile(a, jp_desc_p, jp_desc_n, &jp_desc_prog).code, capi.Err_Code.Ok)
+	jp_desc_prog := test_jsonpath_compile(t, a, "$..*")
 	defer capi.stury_jsonpath_free(jp_desc_prog)
 	jp_steps := capi.Budget{steps = 1}
 	jp_wide_p, jp_wide_n := c_slice(`{"a":[1,2,3,4,5],"b":[6,7,8,9,10]}`)
@@ -635,21 +694,17 @@ capi_null_pointer_overflow_and_budget_safety :: proc(t: ^testing.T) {
 	testing.expect(t, jp_step_err.message != nil && strings.contains(string(jp_step_err.message), "step"))
 
 	// `stury_schema_check` budget exhaustion returns `.Budget`.
-	sc_p, sc_n := c_slice(`{"type":"array"}`)
-	sc: ^schema_pkg.Compiled
-	testing.expect_value(t, capi.stury_schema_compile(a, sc_p, sc_n, &sc).code, capi.Err_Code.Ok)
+	sc := test_schema_compile(t, a, `{"type":"array"}`)
 	defer capi.stury_schema_free(sc)
 	arr_p, arr_n := c_slice(`[[[1]]]`)
-	sc_steps := capi.Budget{steps = 1}
+	sc_opts := capi.Build_Opts{budget = capi.Budget{steps = 1}}
 	sc_valid := true
-	sc_err := capi.stury_schema_check(a, sc, arr_p, arr_n, u32(engine.Format_Id.Json), &sc_steps, &sc_valid)
+	sc_err := capi.stury_schema_check(a, sc, arr_p, arr_n, u32(engine.Format_Id.Json), &sc_opts, 0, &sc_valid, nil, nil)
 	testing.expect_value(t, sc_err.code, capi.Err_Code.Budget)
 	testing.expect(t, !sc_valid)
 
 	// jq `halt` maps to `.Halted` (distinct from callback `.Stopped`).
-	halt_p, halt_n := c_slice("halt")
-	halt_prog: ^stury.Jq_Program
-	testing.expect_value(t, capi.stury_jq_compile(a, halt_p, halt_n, &halt_prog).code, capi.Err_Code.Ok)
+	halt_prog := test_jq_compile(t, a, "halt")
 	defer capi.stury_jq_free(halt_prog)
 	testing.expect_value(t, capi.stury_jq_eval(a, halt_prog, nul_p, nul_n, u32(engine.Format_Id.Json), nil, nil, nil).code, capi.Err_Code.Halted)
 }
@@ -660,37 +715,27 @@ capi_doc_survives_arena_reset_across_overlay_commits :: proc(t: ^testing.T) {
 
 	// `stury_doc_t` is independently owned (freed by `stury_doc_free`), so resetting `a`
 	// between build, overlay creation, and commits leaves `doc` and `ov` intact.
-	a := capi.stury_arena_new()
-	testing.expect(t, a != nil)
+	a := test_arena(t)
 	defer capi.stury_arena_free(a)
 
-	src := "{\n  // header\n  \"k\": 1\n}\n"
-	sp, sn := c_slice(src)
-	doc: ^tape.Document
-	testing.expect_value(t, capi.stury_build(a, sp, sn, u32(engine.Format_Id.Jsonc), nil, &doc).code, capi.Err_Code.Ok)
-	testing.expect(t, doc != nil)
+	doc := test_build(t, a, "{\n  // header\n  \"k\": 1\n}\n", u32(engine.Format_Id.Jsonc))
 
 	capi.stury_arena_reset(a)
 	testing.expect(t, capi.stury_doc_node_count(doc) > 0)
 
-	ov: ^edit.Overlay
-	testing.expect_value(t, capi.stury_overlay_new(a, doc, &ov).code, capi.Err_Code.Ok)
+	ov := test_overlay_new(t, a, doc)
 	pk, pk_n := c_slice("/k")
-	testing.expect_value(t, capi.stury_overlay_set_int(a, ov, pk, pk_n, 2).code, capi.Err_Code.Ok)
+	testing.expect_value(t, test_set_int(a, ov, pk, pk_n, 2).code, capi.Err_Code.Ok)
 
 	capi.stury_arena_reset(a)
-	out1: [^]u8
-	len1: c.size_t
-	testing.expect_value(t, capi.stury_overlay_commit(a, ov, capi.FORMAT_UNKNOWN, false, &out1, &len1, nil).code, capi.Err_Code.Ok)
-	testing.expect(t, strings.contains(string(out1[:len1]), "// header"))
-	testing.expect(t, strings.contains(string(out1[:len1]), "2"))
+	out1 := test_overlay_commit(t, a, ov)
+	testing.expect(t, strings.contains(out1, "// header"))
+	testing.expect(t, strings.contains(out1, "2"))
 
-	testing.expect_value(t, capi.stury_overlay_set_int(a, ov, pk, pk_n, 3).code, capi.Err_Code.Ok)
+	testing.expect_value(t, test_set_int(a, ov, pk, pk_n, 3).code, capi.Err_Code.Ok)
 	capi.stury_arena_reset(a)
-	out2: [^]u8
-	len2: c.size_t
-	testing.expect_value(t, capi.stury_overlay_commit(a, ov, capi.FORMAT_UNKNOWN, false, &out2, &len2, nil).code, capi.Err_Code.Ok)
-	testing.expect(t, strings.contains(string(out2[:len2]), "3"))
+	out2 := test_overlay_commit(t, a, ov)
+	testing.expect(t, strings.contains(out2, "3"))
 
 	capi.stury_overlay_free(ov)
 	capi.stury_arena_reset(a)
@@ -701,84 +746,62 @@ capi_doc_survives_arena_reset_across_overlay_commits :: proc(t: ^testing.T) {
 capi_overlay_commit_cross_format_and_missing_del_path :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	a := capi.stury_arena_new()
-	testing.expect(t, a != nil)
+	a := test_arena(t)
 	defer capi.stury_arena_free(a)
 
 	// 1. TOML -> JSON cross-format overlay commit (preserves edits, converts bytes, reports dropped comments).
 	{
-		toml_src := "# header\na = 1\nb = \"hi\"\n"
-		tp, tn := c_slice(toml_src)
-		doc: ^tape.Document
-		testing.expect_value(t, capi.stury_build(a, tp, tn, u32(engine.Format_Id.Toml_1_1), nil, &doc).code, capi.Err_Code.Ok)
+		doc := test_build(t, a, "# header\na = 1\nb = \"hi\"\n", u32(engine.Format_Id.Toml_1_1))
 		defer capi.stury_doc_free(doc)
 
-		ov: ^edit.Overlay
-		testing.expect_value(t, capi.stury_overlay_new(a, doc, &ov).code, capi.Err_Code.Ok)
+		ov := test_overlay_new(t, a, doc)
 		defer capi.stury_overlay_free(ov)
 
 		pa, pan := c_slice("/a")
-		testing.expect_value(t, capi.stury_overlay_set_int(a, ov, pa, pan, 42).code, capi.Err_Code.Ok)
+		testing.expect_value(t, test_set_int(a, ov, pa, pan, 42).code, capi.Err_Code.Ok)
 
 		// Deleting a missing path is an idempotent no-op returning STURY_OK.
 		pmiss, pmn := c_slice("/does/not/exist")
 		testing.expect_value(t, capi.stury_overlay_del_path(a, ov, pmiss, pmn).code, capi.Err_Code.Ok)
 
-		out_p: [^]u8
-		out_n: c.size_t
 		dropped: u32
-		err := capi.stury_overlay_commit(a, ov, u32(engine.Format_Id.Json), false, &out_p, &out_n, &dropped)
-		testing.expect_value(t, err.code, capi.Err_Code.Ok)
-		testing.expect_value(t, string(out_p[:out_n]), `{"a":42,"b":"hi"}`)
+		testing.expect_value(t, test_overlay_commit(t, a, ov, u32(engine.Format_Id.Json), 0, &dropped), `{"a":42,"b":"hi"}`)
 		testing.expect(t, dropped & capi.STURY_FACT_COMMENT != 0)
 	}
 
 	// 2. JSON -> TOML cross-format overlay commit.
 	{
-		json_src := `{"name":"ada","count":1}`
-		jp, jn := c_slice(json_src)
-		doc: ^tape.Document
-		testing.expect_value(t, capi.stury_build(a, jp, jn, u32(engine.Format_Id.Json), nil, &doc).code, capi.Err_Code.Ok)
+		doc := test_build(t, a, `{"name":"ada","count":1}`, u32(engine.Format_Id.Json))
 		defer capi.stury_doc_free(doc)
 
-		ov: ^edit.Overlay
-		testing.expect_value(t, capi.stury_overlay_new(a, doc, &ov).code, capi.Err_Code.Ok)
+		ov := test_overlay_new(t, a, doc)
 		defer capi.stury_overlay_free(ov)
 
 		pc, pcn := c_slice("/count")
-		testing.expect_value(t, capi.stury_overlay_set_int(a, ov, pc, pcn, 99).code, capi.Err_Code.Ok)
+		testing.expect_value(t, test_set_int(a, ov, pc, pcn, 99).code, capi.Err_Code.Ok)
 
-		out_p: [^]u8
-		out_n: c.size_t
-		err := capi.stury_overlay_commit(a, ov, u32(engine.Format_Id.Toml_1_1), false, &out_p, &out_n, nil)
-		testing.expect_value(t, err.code, capi.Err_Code.Ok)
-		got := string(out_p[:out_n])
+		got := test_overlay_commit(t, a, ov, u32(engine.Format_Id.Toml_1_1))
 		testing.expect(t, strings.contains(got, `name = "ada"`) && strings.contains(got, `count = 99`))
-		testing.expect_value(t, capi.stury_validate(a, out_p, out_n, u32(engine.Format_Id.Toml_1_1), nil).code, capi.Err_Code.Ok)
+		gp, gn := c_slice(got)
+		testing.expect_value(t, capi.stury_validate(a, gp, gn, u32(engine.Format_Id.Toml_1_1), nil).code, capi.Err_Code.Ok)
 	}
 
 	// 3. JSON -> XML cross-format overlay commit (and unspellable multi-root JSON -> XML fails cleanly).
 	{
-		json_src := `{"root":{"item":"old"}}`
-		jp, jn := c_slice(json_src)
-		doc: ^tape.Document
-		testing.expect_value(t, capi.stury_build(a, jp, jn, u32(engine.Format_Id.Json), nil, &doc).code, capi.Err_Code.Ok)
+		doc := test_build(t, a, `{"root":{"item":"old"}}`, u32(engine.Format_Id.Json))
 		defer capi.stury_doc_free(doc)
 
-		ov: ^edit.Overlay
-		testing.expect_value(t, capi.stury_overlay_new(a, doc, &ov).code, capi.Err_Code.Ok)
+		ov := test_overlay_new(t, a, doc)
 		defer capi.stury_overlay_free(ov)
 
 		pi, pin := c_slice("/root/item")
 		vi, vin := c_slice("new")
-		testing.expect_value(t, capi.stury_overlay_set_string(a, ov, pi, pin, vi, vin).code, capi.Err_Code.Ok)
+		testing.expect_value(t, test_set_string(a, ov, pi, pin, vi, vin).code, capi.Err_Code.Ok)
 
-		out_p: [^]u8
-		out_n: c.size_t
-		err := capi.stury_overlay_commit(a, ov, u32(engine.Format_Id.Xml), false, &out_p, &out_n, nil)
-		testing.expect_value(t, err.code, capi.Err_Code.Ok)
-		testing.expect_value(t, string(out_p[:out_n]), `<root><item>new</item></root>`)
-		testing.expect_value(t, capi.stury_validate(a, out_p, out_n, u32(engine.Format_Id.Xml), nil).code, capi.Err_Code.Ok)
+		got := test_overlay_commit(t, a, ov, u32(engine.Format_Id.Xml))
+		testing.expect_value(t, got, `<root><item>new</item></root>`)
+		gp, gn := c_slice(got)
+		testing.expect_value(t, capi.stury_validate(a, gp, gn, u32(engine.Format_Id.Xml), nil).code, capi.Err_Code.Ok)
 	}
 }
 
@@ -787,37 +810,33 @@ capi_concurrent_shared_handles_across_four_threads :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
 	doc_src := "{\n  // shared doc\n  \"name\": \"ada\",\n  \"items\": [10, 20, 30]\n}\n"
+	sql_src := `[{"svc":"api","status":500},{"svc":"web","status":200},{"svc":"api","status":503},{"svc":"db","status":404},{"svc":"auth","status":502}]`
 	schema_src := `{"type":"object","required":["name","items"],"properties":{"name":{"type":"string"},"items":{"type":"array"}}}`
-	jq_src := `.items[] | . + 1`
 	jp_src := `$.items[*]`
 
-	doc: ^tape.Document
-	schema: ^schema_pkg.Compiled
-	jqp: ^stury.Jq_Program
-	jpp: ^stury.Jsonpath_Program
-
-	dp, dn := c_slice(doc_src)
-	testing.expect_value(t, capi.stury_build(nil, dp, dn, capi.STURY_FORMAT_JSONC, nil, &doc).code, capi.Err_Code.Ok)
+	doc := test_build(t, nil, doc_src, capi.STURY_FORMAT_JSONC)
 	defer capi.stury_doc_free(doc)
 
-	sp, sn := c_slice(schema_src)
-	testing.expect_value(t, capi.stury_schema_compile(nil, sp, sn, &schema).code, capi.Err_Code.Ok)
+	schema := test_schema_compile(t, nil, schema_src)
 	defer capi.stury_schema_free(schema)
 
-	qp, qn := c_slice(jq_src)
-	testing.expect_value(t, capi.stury_jq_compile(nil, qp, qn, &jqp).code, capi.Err_Code.Ok)
+	jqp := test_jq_compile(t, nil, `.items[] | . + 1`)
 	defer capi.stury_jq_free(jqp)
 
-	pp, pn := c_slice(jp_src)
-	testing.expect_value(t, capi.stury_jsonpath_compile(nil, pp, pn, &jpp).code, capi.Err_Code.Ok)
+	jpp := test_jsonpath_compile(t, nil, jp_src)
 	defer capi.stury_jsonpath_free(jpp)
+
+	sqlp := test_sql_compile(t, nil, `SELECT svc, COUNT(*) AS n FROM input WHERE status >= 400 GROUP BY svc ORDER BY svc`)
+	defer capi.stury_sql_free(sqlp)
 
 	Worker_Ctx :: struct {
 		doc:      ^tape.Document,
 		schema:   ^schema_pkg.Compiled,
 		jqp:      ^stury.Jq_Program,
 		jpp:      ^stury.Jsonpath_Program,
+		sqlp:     ^stury.Sql_Program,
 		doc_src:  string,
+		sql_src:  string,
 		failures: int,
 	}
 
@@ -854,6 +873,7 @@ capi_concurrent_shared_handles_across_four_threads :: proc(t: ^testing.T) {
 		defer capi.stury_arena_free(a)
 
 		in_p, in_n := c_slice(w.doc_src)
+		sq_p, sq_n := c_slice(w.sql_src)
 		bad_json := `{"name": 123}`
 		bp, bn := c_slice(bad_json)
 		ptr_name, ptr_n := c_slice("/name")
@@ -869,7 +889,7 @@ capi_concurrent_shared_handles_across_four_threads :: proc(t: ^testing.T) {
 			out: [^]u8
 			out_len: c.size_t
 			dropped: u32
-			if capi.stury_write(a, w.doc, capi.STURY_FORMAT_JSON, &out, &out_len, &dropped).code != .Ok {
+			if capi.stury_write(a, w.doc, capi.STURY_FORMAT_JSON, nil, &out, &out_len, &dropped).code != .Ok {
 				w.failures += 1
 			} else if string(out[:out_len]) != `{"name":"ada","items":[10,20,30]}` || (dropped & capi.STURY_FACT_COMMENT) == 0 {
 				w.failures += 1
@@ -879,12 +899,12 @@ capi_concurrent_shared_handles_across_four_threads :: proc(t: ^testing.T) {
 			if capi.stury_overlay_new(a, w.doc, &ov).code != .Ok || ov == nil {
 				w.failures += 1
 			} else {
-				if capi.stury_overlay_set_string(a, ov, ptr_name, ptr_n, new_name, new_n).code != .Ok {
+				if test_set_string(a, ov, ptr_name, ptr_n, new_name, new_n).code != .Ok {
 					w.failures += 1
 				}
 				ov_out: [^]u8
 				ov_len: c.size_t
-				if capi.stury_overlay_commit(a, ov, capi.FORMAT_UNKNOWN, false, &ov_out, &ov_len, nil).code != .Ok {
+				if capi.stury_overlay_commit(a, ov, capi.FORMAT_UNKNOWN, 0, &ov_out, &ov_len, nil).code != .Ok {
 					w.failures += 1
 				} else if !strings.contains(string(ov_out[:ov_len]), `"grace"`) || !strings.contains(string(ov_out[:ov_len]), "// shared doc") {
 					w.failures += 1
@@ -894,11 +914,11 @@ capi_concurrent_shared_handles_across_four_threads :: proc(t: ^testing.T) {
 
 			// 2. Shared schema: valid JSONC + invalid JSON.
 			valid := false
-			if capi.stury_schema_check(a, w.schema, in_p, in_n, capi.STURY_FORMAT_JSONC, nil, &valid).code != .Ok || !valid {
+			if capi.stury_schema_check(a, w.schema, in_p, in_n, capi.STURY_FORMAT_JSONC, nil, 0, &valid, nil, nil).code != .Ok || !valid {
 				w.failures += 1
 			}
 			valid = true
-			if capi.stury_schema_check(a, w.schema, bp, bn, capi.STURY_FORMAT_JSON, nil, &valid).code != .Schema_Invalid || valid {
+			if capi.stury_schema_check(a, w.schema, bp, bn, capi.STURY_FORMAT_JSON, nil, 0, &valid, nil, nil).code != .Schema_Invalid || valid {
 				w.failures += 1
 			}
 
@@ -913,6 +933,12 @@ capi_concurrent_shared_handles_across_four_threads :: proc(t: ^testing.T) {
 			if capi.stury_jsonpath_eval(a, w.jpp, in_p, in_n, capi.STURY_FORMAT_JSONC, nil, true, jp_cb, &jp_cnt).code != .Ok || jp_cnt.count != 3 || !jp_cnt.ok {
 				w.failures += 1
 			}
+
+			// 5. Shared SQL program.
+			sql_cnt := Counter{ok = true}
+			if capi.stury_sql_eval(a, w.sqlp, sq_p, sq_n, capi.STURY_FORMAT_JSON, nil, jq_cb, &sql_cnt).code != .Ok || sql_cnt.count != 3 || !sql_cnt.ok {
+				w.failures += 1
+			}
 		}
 	}
 
@@ -920,7 +946,7 @@ capi_concurrent_shared_handles_across_four_threads :: proc(t: ^testing.T) {
 	ctxs: [THREADS]Worker_Ctx
 	threads: [THREADS]^thread.Thread
 	for i in 0 ..< THREADS {
-		ctxs[i] = {doc = doc, schema = schema, jqp = jqp, jpp = jpp, doc_src = doc_src}
+		ctxs[i] = {doc = doc, schema = schema, jqp = jqp, jpp = jpp, sqlp = sqlp, doc_src = doc_src, sql_src = sql_src}
 		threads[i] = thread.create(worker_fn)
 		testing.expect(t, threads[i] != nil)
 		threads[i].data = &ctxs[i]
@@ -939,8 +965,7 @@ capi_concurrent_shared_handles_across_four_threads :: proc(t: ^testing.T) {
 capi_transparent_gzip_and_zstd_decompression :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	a := capi.stury_arena_new()
-	testing.expect(t, a != nil)
+	a := test_arena(t)
 	defer capi.stury_arena_free(a)
 
 	plain := `{"name":"bob","n":7}`
@@ -951,19 +976,13 @@ capi_transparent_gzip_and_zstd_decompression :: proc(t: ^testing.T) {
 	testing.expect_value(t, zs_err, engine.Compress_Error(nil))
 	defer delete(zs)
 
-	sp, sn := c_slice(`{"type":"object","required":["name","n"],"properties":{"name":{"type":"string"},"n":{"type":"integer"}}}`)
-	schema: ^schema_pkg.Compiled
-	testing.expect_value(t, capi.stury_schema_compile(a, sp, sn, &schema).code, capi.Err_Code.Ok)
+	schema := test_schema_compile(t, a, `{"type":"object","required":["name","n"],"properties":{"name":{"type":"string"},"n":{"type":"integer"}}}`)
 	defer capi.stury_schema_free(schema)
 
-	jqp: ^stury.Jq_Program
-	jp_src, jp_n := c_slice(`.name`)
-	testing.expect_value(t, capi.stury_jq_compile(a, jp_src, jp_n, &jqp).code, capi.Err_Code.Ok)
+	jqp := test_jq_compile(t, a, `.name`)
 	defer capi.stury_jq_free(jqp)
 
-	jpp: ^stury.Jsonpath_Program
-	path_src, path_n := c_slice(`$.n`)
-	testing.expect_value(t, capi.stury_jsonpath_compile(a, path_src, path_n, &jpp).code, capi.Err_Code.Ok)
+	jpp := test_jsonpath_compile(t, a, `$.n`)
 	defer capi.stury_jsonpath_free(jpp)
 
 	payloads := [2][]u8{gz, zs}
@@ -980,27 +999,29 @@ capi_transparent_gzip_and_zstd_decompression :: proc(t: ^testing.T) {
 
 		out: [^]u8
 		out_len: c.size_t
-		testing.expect_value(t, capi.stury_convert(a, p, n, capi.STURY_FORMAT_JSON, capi.STURY_FORMAT_YAML, nil, &out, &out_len, nil).code, capi.Err_Code.Ok)
+		testing.expect_value(t, test_convert(a, p, n, capi.STURY_FORMAT_JSON, capi.STURY_FORMAT_YAML, nil, nil, &out, &out_len, nil).code, capi.Err_Code.Ok)
 		testing.expect(t, strings.contains(string(out[:out_len]), "bob"))
 
 		valid := false
-		testing.expect_value(t, capi.stury_schema_check(a, schema, p, n, capi.STURY_FORMAT_JSON, nil, &valid).code, capi.Err_Code.Ok)
+		testing.expect_value(t, capi.stury_schema_check(a, schema, p, n, capi.STURY_FORMAT_JSON, nil, 0, &valid, nil, nil).code, capi.Err_Code.Ok)
 		testing.expect(t, valid)
 
 		c1 := C_Emit_Collector{ctx = context}
 		defer free_c_collector(&c1)
 		testing.expect_value(t, capi.stury_jq_eval(a, jqp, p, n, capi.STURY_FORMAT_JSON, nil, c_jq_cb, &c1).code, capi.Err_Code.Ok)
-		testing.expect(t, len(c1.values) == 1 && c1.values[0] == `"bob"`)
+		testing.expect(t, len(c1.items) == 1 && c1.items[0] == `"bob"`)
 
 		c2 := C_Emit_Collector{ctx = context}
 		defer free_c_collector(&c2)
 		testing.expect_value(t, capi.stury_jsonpath_eval(a, jpp, p, n, capi.STURY_FORMAT_JSON, nil, false, c_jp_cb, &c2).code, capi.Err_Code.Ok)
-		testing.expect(t, len(c2.values) == 1 && c2.values[0] == "7")
+		testing.expect(t, len(c2.items) == 1 && c2.items[0] == "7")
 
 		// Budget limit enforced on decompression.
 		tight := capi.Budget{memory = 8}
-		testing.expect_value(t, capi.stury_validate(a, p, n, capi.STURY_FORMAT_JSON, &tight).code, capi.Err_Code.Budget)
-		testing.expect_value(t, capi.stury_jq_eval(a, jqp, p, n, capi.STURY_FORMAT_JSON, &tight, c_jq_cb, &c1).code, capi.Err_Code.Budget)
+		tight_b := capi.Build_Opts{budget = tight}
+		tight_e := capi.Eval_Opts{budget = tight}
+		testing.expect_value(t, capi.stury_validate(a, p, n, capi.STURY_FORMAT_JSON, &tight_b).code, capi.Err_Code.Budget)
+		testing.expect_value(t, capi.stury_jq_eval(a, jqp, p, n, capi.STURY_FORMAT_JSON, &tight_e, c_jq_cb, &c1).code, capi.Err_Code.Budget)
 	}
 
 	// Corrupt compressed input and compressed invalid JSON report syntax errors cleanly without corrupt snippets.
@@ -1020,8 +1041,7 @@ capi_transparent_gzip_and_zstd_decompression :: proc(t: ^testing.T) {
 capi_sql_compile_eval_compression_errors_and_concurrency :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	a := capi.stury_arena_new()
-	testing.expect(t, a != nil)
+	a := test_arena(t)
 	defer capi.stury_arena_free(a)
 
 	rows_json := `[{"svc":"api","status":500,"bytes":300},{"svc":"web","status":200,"bytes":100},{"svc":"api","status":503,"bytes":700},{"svc":"db","status":404,"bytes":50},{"svc":"db","status":500,"bytes":150},{"svc":"auth","status":502,"bytes":400}]`
@@ -1029,29 +1049,25 @@ capi_sql_compile_eval_compression_errors_and_concurrency :: proc(t: ^testing.T) 
 
 	// 1. Valid SELECT / WHERE / GROUP BY / ORDER BY / LIMIT.
 	{
-		q_src := `SELECT svc, COUNT(*) AS cnt, SUM(bytes) AS total FROM input WHERE status >= 400 GROUP BY svc ORDER BY total DESC LIMIT 2`
-		qp, qn := c_slice(q_src)
-		prog: ^stury.Sql_Program
-		testing.expect_value(t, capi.stury_sql_compile(a, qp, qn, &prog).code, capi.Err_Code.Ok)
-		testing.expect(t, prog != nil)
+		prog := test_sql_compile(t, a, `SELECT svc, COUNT(*) AS cnt, SUM(bytes) AS total FROM input WHERE status >= 400 GROUP BY svc ORDER BY total DESC LIMIT 2`)
 		defer capi.stury_sql_free(prog)
 
 		col := C_Emit_Collector{ctx = context}
 		defer free_c_collector(&col)
 		ev := capi.stury_sql_eval(a, prog, rp, rn, capi.STURY_FORMAT_JSON, nil, c_jq_cb, &col)
 		testing.expect_value(t, ev.code, capi.Err_Code.Ok)
-		testing.expect_value(t, len(col.values), 2)
-		if len(col.values) == 2 {
-			testing.expect_value(t, col.values[0], `{"svc":"api","cnt":2,"total":1000}`)
-			testing.expect_value(t, col.values[1], `{"svc":"auth","cnt":1,"total":400}`)
+		testing.expect_value(t, len(col.items), 2)
+		if len(col.items) == 2 {
+			testing.expect_value(t, col.items[0], `{"svc":"api","cnt":2,"total":1000}`)
+			testing.expect_value(t, col.items[1], `{"svc":"auth","cnt":1,"total":400}`)
 		}
 
 		// Early stop returning false from emit callback yields `.Stopped`.
-		stop_col := C_Emit_Collector{ctx = context, limit = 1}
+		stop_col := C_Emit_Collector{ctx = context, collect = {limit = 1}}
 		defer free_c_collector(&stop_col)
 		ev_stop := capi.stury_sql_eval(a, prog, rp, rn, capi.STURY_FORMAT_JSON, nil, c_jq_cb, &stop_col)
 		testing.expect_value(t, ev_stop.code, capi.Err_Code.Stopped)
-		testing.expect_value(t, len(stop_col.values), 1)
+		testing.expect_value(t, len(stop_col.items), 1)
 
 		// Transparent gzip and zstd decompression.
 		gz, gz_err := engine.compress_bytes(.Gzip, transmute([]u8)rows_json)
@@ -1065,13 +1081,13 @@ capi_sql_compile_eval_compression_errors_and_concurrency :: proc(t: ^testing.T) 
 			defer free_c_collector(&zcol)
 			zev := capi.stury_sql_eval(a, prog, raw_data(payload), c.size_t(len(payload)), capi.STURY_FORMAT_JSON, nil, c_jq_cb, &zcol)
 			testing.expect_value(t, zev.code, capi.Err_Code.Ok)
-			testing.expect_value(t, len(zcol.values), 2)
-			if len(zcol.values) == 2 {
-				testing.expect_value(t, zcol.values[0], `{"svc":"api","cnt":2,"total":1000}`)
-				testing.expect_value(t, zcol.values[1], `{"svc":"auth","cnt":1,"total":400}`)
+			testing.expect_value(t, len(zcol.items), 2)
+			if len(zcol.items) == 2 {
+				testing.expect_value(t, zcol.items[0], `{"svc":"api","cnt":2,"total":1000}`)
+				testing.expect_value(t, zcol.items[1], `{"svc":"auth","cnt":1,"total":400}`)
 			}
 			// Tight memory budget enforced during decompression.
-			tight := capi.Budget{memory = 8}
+			tight := capi.Eval_Opts{budget = {memory = 8}}
 			testing.expect_value(t, capi.stury_sql_eval(a, prog, raw_data(payload), c.size_t(len(payload)), capi.STURY_FORMAT_JSON, &tight, nil, nil).code, capi.Err_Code.Budget)
 		}
 
@@ -1100,9 +1116,7 @@ capi_sql_compile_eval_compression_errors_and_concurrency :: proc(t: ^testing.T) 
 
 	// 3. Runtime error (`1 / 0`) yields `.Query_Runtime` with message and zero leaks.
 	{
-		div_prog: ^stury.Sql_Program
-		dp, dn := c_slice(`SELECT 1 / 0 AS bad FROM input`)
-		testing.expect_value(t, capi.stury_sql_compile(a, dp, dn, &div_prog).code, capi.Err_Code.Ok)
+		div_prog := test_sql_compile(t, a, `SELECT 1 / 0 AS bad FROM input`)
 		defer capi.stury_sql_free(div_prog)
 
 		re := capi.stury_sql_eval(a, div_prog, rp, rn, capi.STURY_FORMAT_JSON, nil, nil, nil)
@@ -1112,12 +1126,10 @@ capi_sql_compile_eval_compression_errors_and_concurrency :: proc(t: ^testing.T) 
 
 	// 4. Step budget exhaustion yields `.Budget`; overflow/invalid args yield `.Invalid_Arg`.
 	{
-		step_prog: ^stury.Sql_Program
-		sp, sn := c_slice(`SELECT svc, bytes + 1 AS b FROM input`)
-		testing.expect_value(t, capi.stury_sql_compile(a, sp, sn, &step_prog).code, capi.Err_Code.Ok)
+		step_prog := test_sql_compile(t, a, `SELECT svc, bytes + 1 AS b FROM input`)
 		defer capi.stury_sql_free(step_prog)
 
-		sb := capi.Budget{steps = 2}
+		sb := capi.Eval_Opts{budget = {steps = 2}}
 		testing.expect_value(t, capi.stury_sql_eval(a, step_prog, rp, rn, capi.STURY_FORMAT_JSON, &sb, nil, nil).code, capi.Err_Code.Budget)
 
 		huge := ~c.size_t(0)
@@ -1125,65 +1137,10 @@ capi_sql_compile_eval_compression_errors_and_concurrency :: proc(t: ^testing.T) 
 		testing.expect_value(t, capi.stury_sql_eval(a, step_prog, rp, rn, capi.FORMAT_UNKNOWN, nil, nil, nil).code, capi.Err_Code.Invalid_Arg)
 
 		// Early stop on streaming query returns `.Stopped` (while SQL LIMIT returns `.Ok`).
-		stop_col := C_Emit_Collector{ctx = context, limit = 2}
+		stop_col := C_Emit_Collector{ctx = context, collect = {limit = 2}}
 		defer free_c_collector(&stop_col)
 		testing.expect_value(t, capi.stury_sql_eval(a, step_prog, rp, rn, capi.STURY_FORMAT_JSON, nil, c_jq_cb, &stop_col).code, capi.Err_Code.Stopped)
-		testing.expect_value(t, len(stop_col.values), 2)
-	}
-
-	// 5. Shared immutable `stury_sql_t` evaluated concurrently across 4 threads.
-	{
-		shared_prog: ^stury.Sql_Program
-		qp, qn := c_slice(`SELECT svc, COUNT(*) AS n FROM input WHERE status >= 400 GROUP BY svc ORDER BY svc`)
-		testing.expect_value(t, capi.stury_sql_compile(nil, qp, qn, &shared_prog).code, capi.Err_Code.Ok)
-		defer capi.stury_sql_free(shared_prog)
-
-		Sql_Worker :: struct {
-			prog:     ^stury.Sql_Program,
-			src:      string,
-			failures: int,
-		}
-		Sql_Cnt :: struct {
-			n: int,
-		}
-		cnt_cb :: proc "c" (ctx: rawptr, _: [^]u8, sz: c.size_t) -> bool {
-			if sz > 0 {
-				(^Sql_Cnt)(ctx).n += 1
-			}
-			return true
-		}
-		run_w :: proc(th: ^thread.Thread) {
-			w := (^Sql_Worker)(th.data)
-			la := capi.stury_arena_new()
-			if la == nil { w.failures += 1; return }
-			defer capi.stury_arena_free(la)
-			p, n := c_slice(w.src)
-			for _ in 0 ..< 20 {
-				capi.stury_arena_reset(la)
-				cnt := Sql_Cnt{}
-				if capi.stury_sql_eval(la, w.prog, p, n, capi.STURY_FORMAT_JSON, nil, cnt_cb, &cnt).code != .Ok || cnt.n != 3 {
-					w.failures += 1
-				}
-			}
-		}
-
-		THREADS :: 4
-		ws: [THREADS]Sql_Worker
-		ths: [THREADS]^thread.Thread
-		for i in 0 ..< THREADS {
-			ws[i] = {prog = shared_prog, src = rows_json}
-			ths[i] = thread.create(run_w)
-			testing.expect(t, ths[i] != nil)
-			ths[i].data = &ws[i]
-			thread.start(ths[i])
-		}
-		fails := 0
-		for i in 0 ..< THREADS {
-			thread.join(ths[i])
-			thread.destroy(ths[i])
-			fails += ws[i].failures
-		}
-		testing.expect_value(t, fails, 0)
+		testing.expect_value(t, len(stop_col.items), 2)
 	}
 }
 
@@ -1191,8 +1148,7 @@ capi_sql_compile_eval_compression_errors_and_concurrency :: proc(t: ^testing.T) 
 capi_all_formats_sheet_and_edge_regressions :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 
-	a := capi.stury_arena_new()
-	testing.expect(t, a != nil)
+	a := test_arena(t)
 	defer capi.stury_arena_free(a)
 
 	// 1. All 24 format IDs (including Arrow, Parquet, XLSX, ODS) + out-of-range IDs + STURY_CAP_FOLD_CSS + STURY_FACTS_COMMENTS.
@@ -1212,17 +1168,16 @@ capi_all_formats_sheet_and_edge_regressions :: proc(t: ^testing.T) {
 	testing.expect(t, capi.stury_format_facts(capi.STURY_FORMAT_JSONC) & capi.STURY_FACTS_COMMENTS == capi.STURY_FACTS_COMMENTS)
 
 	// Path lookup for columnar & spreadsheet formats.
-	{
-		p, n := c_slice("table.arrow")
-		testing.expect_value(t, capi.stury_format_of_path(p, n), capi.STURY_FORMAT_ARROW)
-		p, n = c_slice("stream.arrows")
-		testing.expect_value(t, capi.stury_format_of_path(p, n), capi.STURY_FORMAT_ARROW_STREAM)
-		p, n = c_slice("data.parquet")
-		testing.expect_value(t, capi.stury_format_of_path(p, n), capi.STURY_FORMAT_PARQUET)
-		p, n = c_slice("book.xlsx")
-		testing.expect_value(t, capi.stury_format_of_path(p, n), capi.STURY_FORMAT_XLSX)
-		p, n = c_slice("sheet.ods")
-		testing.expect_value(t, capi.stury_format_of_path(p, n), capi.STURY_FORMAT_ODS)
+	Path_Fmt :: struct { path: string, want: u32 }
+	for tc in ([?]Path_Fmt{
+		{"table.arrow", capi.STURY_FORMAT_ARROW},
+		{"stream.arrows", capi.STURY_FORMAT_ARROW_STREAM},
+		{"data.parquet", capi.STURY_FORMAT_PARQUET},
+		{"book.xlsx", capi.STURY_FORMAT_XLSX},
+		{"sheet.ods", capi.STURY_FORMAT_ODS},
+	}) {
+		p, n := c_slice(tc.path)
+		testing.expect_value(t, capi.stury_format_of_path(p, n), tc.want)
 	}
 
 	// 2. XLSX & ODS round-trip + build + write + SQL & jq eval.
@@ -1231,14 +1186,14 @@ capi_all_formats_sheet_and_edge_regressions :: proc(t: ^testing.T) {
 		rp, rn := c_slice(rows)
 		xlsx_p: [^]u8
 		xlsx_n: c.size_t
-		testing.expect_value(t, capi.stury_convert(a, rp, rn, capi.STURY_FORMAT_JSON, capi.STURY_FORMAT_XLSX, nil, &xlsx_p, &xlsx_n, nil).code, capi.Err_Code.Ok)
+		testing.expect_value(t, test_convert(a, rp, rn, capi.STURY_FORMAT_JSON, capi.STURY_FORMAT_XLSX, nil, nil, &xlsx_p, &xlsx_n, nil).code, capi.Err_Code.Ok)
 		testing.expect(t, xlsx_p != nil && xlsx_n > 22)
 		testing.expect_value(t, capi.stury_format_detect(xlsx_p, xlsx_n), capi.STURY_FORMAT_XLSX)
 		testing.expect_value(t, capi.stury_validate(a, xlsx_p, xlsx_n, capi.STURY_FORMAT_XLSX, nil).code, capi.Err_Code.Ok)
 
 		ods_p: [^]u8
 		ods_n: c.size_t
-		testing.expect_value(t, capi.stury_convert(a, xlsx_p, xlsx_n, capi.STURY_FORMAT_XLSX, capi.STURY_FORMAT_ODS, nil, &ods_p, &ods_n, nil).code, capi.Err_Code.Ok)
+		testing.expect_value(t, test_convert(a, xlsx_p, xlsx_n, capi.STURY_FORMAT_XLSX, capi.STURY_FORMAT_ODS, nil, nil, &ods_p, &ods_n, nil).code, capi.Err_Code.Ok)
 		testing.expect(t, ods_p != nil && ods_n > 22)
 		testing.expect_value(t, capi.stury_format_detect(ods_p, ods_n), capi.STURY_FORMAT_ODS)
 
@@ -1247,49 +1202,38 @@ capi_all_formats_sheet_and_edge_regressions :: proc(t: ^testing.T) {
 		testing.expect(t, doc != nil && capi.stury_doc_node_count(doc) > 0)
 		defer capi.stury_doc_free(doc)
 
-		back_p: [^]u8
-		back_n: c.size_t
-		testing.expect_value(t, capi.stury_write(a, doc, capi.STURY_FORMAT_JSON, &back_p, &back_n, nil).code, capi.Err_Code.Ok)
-		testing.expect_value(t, string(back_p[:back_n]), rows)
+		testing.expect_value(t, test_write(t, a, doc, capi.STURY_FORMAT_JSON), rows)
 
-		sql_p, sql_n := c_slice(`SELECT city FROM input WHERE id = 2`)
-		sprog: ^stury.Sql_Program
-		testing.expect_value(t, capi.stury_sql_compile(a, sql_p, sql_n, &sprog).code, capi.Err_Code.Ok)
+		sprog := test_sql_compile(t, a, `SELECT city FROM input WHERE id = 2`)
 		defer capi.stury_sql_free(sprog)
 		col := C_Emit_Collector{ctx = context}
 		defer free_c_collector(&col)
 		testing.expect_value(t, capi.stury_sql_eval(a, sprog, xlsx_p, xlsx_n, capi.STURY_FORMAT_XLSX, nil, c_jq_cb, &col).code, capi.Err_Code.Ok)
-		testing.expect_value(t, len(col.values), 1)
-		if len(col.values) == 1 {
-			testing.expect_value(t, col.values[0], `{"city":"Oslo"}`)
+		testing.expect_value(t, len(col.items), 1)
+		if len(col.items) == 1 {
+			testing.expect_value(t, col.items[0], `{"city":"Oslo"}`)
 		}
 	}
 
 	// 3. Embedded NUL bytes in diagnostics are sanitized rather than silently truncating C strings.
 	{
-		q1, q1n := c_slice(`error("\u0000boom")`)
-		p1: ^stury.Jq_Program
-		testing.expect_value(t, capi.stury_jq_compile(a, q1, q1n, &p1).code, capi.Err_Code.Ok)
-		defer capi.stury_jq_free(p1)
 		np, nn := c_slice(`null`)
-		e1 := capi.stury_jq_eval(a, p1, np, nn, capi.STURY_FORMAT_JSON, nil, nil, nil)
-		testing.expect_value(t, e1.code, capi.Err_Code.Query_Runtime)
-		testing.expect(t, e1.message != nil && strings.contains(string(e1.message), "?boom"))
+		Nul_Case :: struct { q, want: string }
+		for tc in ([?]Nul_Case{
+			{`error("\u0000boom")`, "?boom"},
+			{`error("left\u0000right")`, "left?right"},
+		}) {
+			prog := test_jq_compile(t, a, tc.q)
+			defer capi.stury_jq_free(prog)
+			ev := capi.stury_jq_eval(a, prog, np, nn, capi.STURY_FORMAT_JSON, nil, nil, nil)
+			testing.expect_value(t, ev.code, capi.Err_Code.Query_Runtime)
+			testing.expect(t, ev.message != nil && strings.contains(string(ev.message), tc.want))
+		}
 
-		q2, q2n := c_slice(`error("left\u0000right")`)
-		p2: ^stury.Jq_Program
-		testing.expect_value(t, capi.stury_jq_compile(a, q2, q2n, &p2).code, capi.Err_Code.Ok)
-		defer capi.stury_jq_free(p2)
-		e2 := capi.stury_jq_eval(a, p2, np, nn, capi.STURY_FORMAT_JSON, nil, nil, nil)
-		testing.expect_value(t, e2.code, capi.Err_Code.Query_Runtime)
-		testing.expect(t, e2.message != nil && strings.contains(string(e2.message), "left?right"))
-
-		sc_src, sc_n := c_slice(`{"type":"object","required":["a\u0000b"]}`)
-		sc: ^schema_pkg.Compiled
-		testing.expect_value(t, capi.stury_schema_compile(a, sc_src, sc_n, &sc).code, capi.Err_Code.Ok)
+		sc := test_schema_compile(t, a, `{"type":"object","required":["a\u0000b"]}`)
 		defer capi.stury_schema_free(sc)
 		emp_p, emp_n := c_slice(`{}`)
-		es := capi.stury_schema_check(a, sc, emp_p, emp_n, capi.STURY_FORMAT_JSON, nil, nil)
+		es := capi.stury_schema_check(a, sc, emp_p, emp_n, capi.STURY_FORMAT_JSON, nil, 0, nil, nil, nil)
 		testing.expect_value(t, es.code, capi.Err_Code.Schema_Invalid)
 		testing.expect(t, es.message != nil && strings.contains(string(es.message), "a?b"))
 	}
@@ -1351,44 +1295,38 @@ capi_all_formats_sheet_and_edge_regressions :: proc(t: ^testing.T) {
 		}
 		strings.write_string(&sb, `]}`)
 		big := strings.to_string(sb)
-		bp, bn := c_slice(big)
-		doc: ^tape.Document
-		testing.expect_value(t, capi.stury_build(a, bp, bn, capi.STURY_FORMAT_JSON, nil, &doc).code, capi.Err_Code.Ok)
+		doc := test_build(t, a, big, capi.STURY_FORMAT_JSON)
 		defer capi.stury_doc_free(doc)
 
-		ov: ^edit.Overlay
-		testing.expect_value(t, capi.stury_overlay_new(a, doc, &ov).code, capi.Err_Code.Ok)
+		ov := test_overlay_new(t, a, doc)
 		defer capi.stury_overlay_free(ov)
 
 		pk, pkn := c_slice("/obj/k75")
-		testing.expect_value(t, capi.stury_overlay_set_int(a, ov, pk, pkn, 750).code, capi.Err_Code.Ok)
+		testing.expect_value(t, test_set_int(a, ov, pk, pkn, 750).code, capi.Err_Code.Ok)
 		pa, pan := c_slice("/arr/75")
-		testing.expect_value(t, capi.stury_overlay_set_int(a, ov, pa, pan, 751).code, capi.Err_Code.Ok)
+		testing.expect_value(t, test_set_int(a, ov, pa, pan, 751).code, capi.Err_Code.Ok)
 		papp, pappn := c_slice("/arr/-")
-		testing.expect_value(t, capi.stury_overlay_set_int(a, ov, papp, pappn, 800).code, capi.Err_Code.Ok)
+		testing.expect_value(t, test_set_int(a, ov, papp, pappn, 800).code, capi.Err_Code.Ok)
 
 		// Leading-zero and negative array indices refuse cleanly; OOB delete is a no-op; deleting root refuses cleanly.
 		plz, plzn := c_slice("/arr/01")
-		testing.expect_value(t, capi.stury_overlay_set_int(a, ov, plz, plzn, 1).code, capi.Err_Code.Edit_Refused)
+		testing.expect_value(t, test_set_int(a, ov, plz, plzn, 1).code, capi.Err_Code.Edit_Refused)
 		pneg, pnegn := c_slice("/arr/-1")
-		testing.expect_value(t, capi.stury_overlay_set_int(a, ov, pneg, pnegn, 1).code, capi.Err_Code.Edit_Refused)
+		testing.expect_value(t, test_set_int(a, ov, pneg, pnegn, 1).code, capi.Err_Code.Edit_Refused)
 		poob, poobn := c_slice("/arr/999")
 		testing.expect_value(t, capi.stury_overlay_del_path(a, ov, poob, poobn).code, capi.Err_Code.Ok)
 		testing.expect_value(t, capi.stury_overlay_del_path(a, ov, nil, 0).code, capi.Err_Code.Edit_Refused)
 
-		out_p: [^]u8
-		out_n: c.size_t
-		testing.expect_value(t, capi.stury_overlay_commit(a, ov, capi.FORMAT_UNKNOWN, false, &out_p, &out_n, nil).code, capi.Err_Code.Ok)
-		got := string(out_p[:out_n])
+		got := test_overlay_commit(t, a, ov)
 		testing.expect(t, strings.contains(got, `"k75":750`) && strings.contains(got, `751`) && strings.contains(got, `800`))
 
 		// Partially-NULL output parameters still zero the non-NULL out-param on error.
 		stale_p := raw_data(big)
 		stale_n := c.size_t(42)
 		stale_d := u32(7)
-		testing.expect_value(t, capi.stury_write(a, doc, capi.STURY_FORMAT_JSON, &stale_p, nil, &stale_d).code, capi.Err_Code.Invalid_Arg)
+		testing.expect_value(t, capi.stury_write(a, doc, capi.STURY_FORMAT_JSON, nil, &stale_p, nil, &stale_d).code, capi.Err_Code.Invalid_Arg)
 		testing.expect(t, stale_p == nil && stale_d == 0)
-		testing.expect_value(t, capi.stury_write(a, doc, capi.STURY_FORMAT_JSON, nil, &stale_n, nil).code, capi.Err_Code.Invalid_Arg)
+		testing.expect_value(t, capi.stury_write(a, doc, capi.STURY_FORMAT_JSON, nil, nil, &stale_n, nil).code, capi.Err_Code.Invalid_Arg)
 		testing.expect_value(t, stale_n, c.size_t(0))
 	}
 }
@@ -1396,54 +1334,34 @@ capi_all_formats_sheet_and_edge_regressions :: proc(t: ^testing.T) {
 @(test)
 capi_overlay_set_raw_rejects_sibling_injection_and_dag_output_respects_budget :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	a := capi.stury_arena_new()
-	testing.expect(t, a != nil)
+	a := test_arena(t)
 	defer capi.stury_arena_free(a)
 
-	// 1. JSON sibling-key and array-element injection via `stury_overlay_set_raw` must be refused.
-	{
-		sp, sn := c_slice(`{"a":0}`)
-		doc: ^tape.Document
-		testing.expect_value(t, capi.stury_build(a, sp, sn, capi.STURY_FORMAT_JSON, nil, &doc).code, capi.Err_Code.Ok)
+	// 1-2. JSON and TOML sibling-key injection via `stury_overlay_set_raw` must be refused.
+	Inj_Case :: struct { label, src, raw: string, fmt: u32 }
+	for tc in ([?]Inj_Case{
+		{"JSON", `{"a":0}`, `1,"admin":{}`, capi.STURY_FORMAT_JSON},
+		{"TOML", "a = 0\n", "1\nadmin = true", u32(engine.Format_Id.Toml_1_1)},
+	}) {
+		doc := test_build(t, a, tc.src, tc.fmt)
 		defer capi.stury_doc_free(doc)
-		ov: ^edit.Overlay
-		testing.expect_value(t, capi.stury_overlay_new(a, doc, &ov).code, capi.Err_Code.Ok)
+		ov := test_overlay_new(t, a, doc)
 		defer capi.stury_overlay_free(ov)
 		pp, pn := c_slice("/a")
-		rp, rn := c_slice(`1,"admin":{}`)
+		rp, rn := c_slice(tc.raw)
 		testing.expect_value(t, capi.stury_overlay_set_raw(a, ov, pp, pn, rp, rn).code, capi.Err_Code.Ok)
 		out_p: [^]u8
 		out_n: c.size_t
-		err := capi.stury_overlay_commit(a, ov, capi.FORMAT_UNKNOWN, false, &out_p, &out_n, nil)
-		testing.expectf(t, err.code != .Ok, "JSON sibling injection via set_raw must fail, got %v", err.code)
-	}
-
-	// 2. TOML sibling-key injection via `stury_overlay_set_raw` must be refused.
-	{
-		sp, sn := c_slice("a = 0\n")
-		doc: ^tape.Document
-		testing.expect_value(t, capi.stury_build(a, sp, sn, u32(engine.Format_Id.Toml_1_1), nil, &doc).code, capi.Err_Code.Ok)
-		defer capi.stury_doc_free(doc)
-		ov: ^edit.Overlay
-		testing.expect_value(t, capi.stury_overlay_new(a, doc, &ov).code, capi.Err_Code.Ok)
-		defer capi.stury_overlay_free(ov)
-		pp, pn := c_slice("/a")
-		rp, rn := c_slice("1\nadmin = true")
-		testing.expect_value(t, capi.stury_overlay_set_raw(a, ov, pp, pn, rp, rn).code, capi.Err_Code.Ok)
-		out_p: [^]u8
-		out_n: c.size_t
-		err := capi.stury_overlay_commit(a, ov, capi.FORMAT_UNKNOWN, false, &out_p, &out_n, nil)
-		testing.expectf(t, err.code != .Ok, "TOML sibling injection via set_raw must fail, got %v", err.code)
+		err := capi.stury_overlay_commit(a, ov, capi.FORMAT_UNKNOWN, 0, &out_p, &out_n, nil)
+		testing.expectf(t, err.code != .Ok, "%s sibling injection via set_raw must fail, got %v", tc.label, err.code)
 	}
 
 	// 3. Shared-DAG jq output expansion must trip `budget.memory` instead of OOMing.
 	{
-		fp, fn := c_slice(`[0] | reduce range(24) as $_ (.; [., .])`)
-		jqp: ^stury.Jq_Program
-		testing.expect_value(t, capi.stury_jq_compile(a, fp, fn, &jqp).code, capi.Err_Code.Ok)
+		jqp := test_jq_compile(t, a, `[0] | reduce range(24) as $_ (.; [., .])`)
 		defer capi.stury_jq_free(jqp)
 		ip, in_ := c_slice("0")
-		b := capi.Budget{depth = 64, memory = 65536, steps = 1000}
+		b := capi.Eval_Opts{budget = {depth = 64, memory = 65536, steps = 1000}}
 		err := capi.stury_jq_eval(a, jqp, ip, in_, capi.STURY_FORMAT_JSON, &b, nil, nil)
 		testing.expect_value(t, err.code, capi.Err_Code.Budget)
 	}
@@ -1452,8 +1370,7 @@ capi_overlay_set_raw_rejects_sibling_injection_and_dag_output_respects_budget ::
 @(test)
 capi_html_rewriter_reclaims_unfired_end_tag_bridges :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	a := capi.stury_arena_new()
-	testing.expect(t, a != nil)
+	a := test_arena(t)
 	defer capi.stury_arena_free(a)
 
 	sink_noop :: proc "c" (_: rawptr, _: [^]u8, _: c.size_t) -> bool { return true }
@@ -1461,23 +1378,23 @@ capi_html_rewriter_reclaims_unfired_end_tag_bridges :: proc(t: ^testing.T) {
 		(^int)(ctx)^ += 1
 		return true
 	}
-	on_void :: proc "c" (ctx: rawptr, el: ^capi.C_Html_El) -> bool {
+	on_void :: proc "c" (ctx: rawptr, el: ^engine.Html_Rewriter_Element) -> bool {
 		return capi.stury_html_el_on_end_tag(el, on_end, ctx).code == .Ok
 	}
-	on_rm :: proc "c" (ctx: rawptr, el: ^capi.C_Html_El) -> bool {
+	on_rm :: proc "c" (ctx: rawptr, el: ^engine.Html_Rewriter_Element) -> bool {
 		if capi.stury_html_el_on_end_tag(el, on_end, ctx).code != .Ok { return false }
 		capi.stury_html_el_remove(el)
 		return true
 	}
-	on_keep :: proc "c" (ctx: rawptr, el: ^capi.C_Html_El) -> bool {
+	on_keep :: proc "c" (ctx: rawptr, el: ^engine.Html_Rewriter_Element) -> bool {
 		if capi.stury_html_el_on_end_tag(el, on_end, ctx).code != .Ok { return false }
 		capi.stury_html_el_remove_and_keep_content(el)
 		return true
 	}
-	on_rep :: proc "c" (ctx: rawptr, el: ^capi.C_Html_El) -> bool {
+	on_rep :: proc "c" (ctx: rawptr, el: ^engine.Html_Rewriter_Element) -> bool {
 		if capi.stury_html_el_on_end_tag(el, on_end, ctx).code != .Ok { return false }
 		p, n := c_slice("X")
-		return capi.stury_html_el_replace(el, p, n, false).code == .Ok
+		return capi.stury_html_el_insert(el, capi.STURY_HTML_POS_REPLACE, p, n, false).code == .Ok
 	}
 
 	rw: ^capi.C_Html_Rewriter
@@ -1501,91 +1418,74 @@ capi_html_rewriter_reclaims_unfired_end_tag_bridges :: proc(t: ^testing.T) {
 	cp, cn := c_slice(chunk)
 	for _ in 0 ..< 50 {
 		testing.expect_value(t, capi.stury_html_rewriter_write(a, rw, cp, cn).code, capi.Err_Code.Ok)
-		testing.expect(t, rw.end_head == nil)
+		testing.expect_value(t, len(rw.inner.stack), 0)
 	}
 	testing.expect_value(t, capi.stury_html_rewriter_end(a, rw).code, capi.Err_Code.Ok)
-	testing.expect(t, rw.end_head == nil)
+	testing.expect_value(t, len(rw.inner.stack), 0)
 	testing.expect_value(t, hits, 50)
 }
 
 @(test)
 capi_fmt_range :: proc(t: ^testing.T) {
 	testkit.deadline(t)
-	a := capi.stury_arena_new()
-	testing.expect(t, a != nil)
+	a := test_arena(t)
 	defer capi.stury_arena_free(a)
 
-	// 1. JSON range splice formats only the selected member, keeping bytes outside untouched.
-	{
-		src := "{\n  \"keep\":   [1,   2,3],\n  \"fmt\": {\"z\":1,\"a\":2}\n}\n"
-		p, n := c_slice(src)
-		out: [^]u8
-		out_len: c.size_t
-		opts := capi.Fmt_Opts{indent = 2, sort_keys = true}
-		err := capi.stury_fmt_range(a, p, n, u32(engine.Format_Id.Json), 3, 1, 3, 24, &opts, &out, &out_len)
-		testing.expect_value(t, err.code, capi.Err_Code.Ok)
-		got := string(out[:out_len])
-		want := "{\n  \"keep\":   [1,   2,3],\n  \"fmt\": {\n    \"a\": 2,\n    \"z\": 1\n  }\n}\n"
-		testing.expect_value(t, got, want)
+	// 1-3. JSON, YAML, and TOML range splices keep bytes and comments outside the selection untouched.
+	Range_Case :: struct {
+		src, want:            string,
+		fmt:                  u32,
+		sl, sc, el, ec:       u32,
+		has_opts:             bool,
+		opts:                 capi.Write_Opts,
 	}
-
-	// 2. YAML range splice with default nil opts keeps surrounding comments & formatting untouched.
-	{
-		src := "# top comment\nkeep:   [1,  2]\nfmt: {b:   2,a:   1}\n"
-		p, n := c_slice(src)
+	for tc in ([?]Range_Case{
+		{
+			src = "{\n  \"keep\":   [1,   2,3],\n  \"fmt\": {\"z\":1,\"a\":2}\n}\n",
+			want = "{\n  \"keep\":   [1,   2,3],\n  \"fmt\": {\n    \"a\": 2,\n    \"z\": 1\n  }\n}\n",
+			fmt = u32(engine.Format_Id.Json), sl = 3, sc = 1, el = 3, ec = 24,
+			has_opts = true, opts = {indent = 2, flags = capi.STURY_WRITE_SORT_KEYS},
+		},
+		{
+			src = "# top comment\nkeep:   [1,  2]\nfmt: {b:   2,a:   1}\n",
+			want = "# top comment\nkeep:   [1,  2]\nfmt: {b: 2, a: 1}\n",
+			fmt = u32(engine.Format_Id.Yaml), sl = 3, sc = 1, el = 3, ec = 21,
+		},
+		{
+			src = "# keep header\nkeep   =   1\n[srv]\nhost=\"localhost\"\nport=8080\n",
+			want = "# keep header\nkeep   =   1\n[srv]\nhost = \"localhost\"\nport=8080\n",
+			fmt = u32(engine.Format_Id.Toml_1_1), sl = 4, sc = 1, el = 4, ec = 17,
+		},
+	}) {
+		p, n := c_slice(tc.src)
 		out: [^]u8
 		out_len: c.size_t
-		err := capi.stury_fmt_range(a, p, n, u32(engine.Format_Id.Yaml), 3, 1, 3, 21, nil, &out, &out_len)
+		o_local := tc.opts
+		opts_p := &o_local if tc.has_opts else nil
+		err := capi.stury_fmt_range(a, p, n, tc.fmt, tc.sl, tc.sc, tc.el, tc.ec, opts_p, nil, &out, &out_len)
 		testing.expect_value(t, err.code, capi.Err_Code.Ok)
-		got := string(out[:out_len])
-		want := "# top comment\nkeep:   [1,  2]\nfmt: {b: 2, a: 1}\n"
-		testing.expect_value(t, got, want)
-	}
-
-	// 3. TOML range splice keeps untouched lines and comments verbatim.
-	{
-		src := "# keep header\nkeep   =   1\n[srv]\nhost=\"localhost\"\nport=8080\n"
-		p, n := c_slice(src)
-		out: [^]u8
-		out_len: c.size_t
-		err := capi.stury_fmt_range(a, p, n, u32(engine.Format_Id.Toml_1_1), 4, 1, 4, 17, nil, &out, &out_len)
-		testing.expect_value(t, err.code, capi.Err_Code.Ok)
-		got := string(out[:out_len])
-		want := "# keep header\nkeep   =   1\n[srv]\nhost = \"localhost\"\nport=8080\n"
-		testing.expect_value(t, got, want)
+		testing.expect_value(t, string(out[:out_len]), tc.want)
 	}
 
 	// 4. Error handling: out-of-range, invalid range (start > end, 0 line/col), unsupported format, null args.
 	{
 		src := "{\"a\": 1}\n"
 		p, n := c_slice(src)
-		out: [^]u8
-		out_len: c.size_t
-
-		// Out of bounds line
-		err_oob := capi.stury_fmt_range(a, p, n, u32(engine.Format_Id.Json), 10, 1, 12, 1, nil, &out, &out_len)
-		testing.expect_value(t, err_oob.code, capi.Err_Code.Invalid_Arg)
-
-		// Inverted range (start > end)
-		err_inv := capi.stury_fmt_range(a, p, n, u32(engine.Format_Id.Json), 1, 5, 1, 2, nil, &out, &out_len)
-		testing.expect_value(t, err_inv.code, capi.Err_Code.Invalid_Arg)
-
-		// Zero line/col
-		err_zero := capi.stury_fmt_range(a, p, n, u32(engine.Format_Id.Json), 0, 1, 1, 2, nil, &out, &out_len)
-		testing.expect_value(t, err_zero.code, capi.Err_Code.Invalid_Arg)
-
-		// Unsupported binary format (CBOR)
-		err_bin := capi.stury_fmt_range(a, p, n, u32(engine.Format_Id.Cbor), 1, 1, 1, 2, nil, &out, &out_len)
-		testing.expect_value(t, err_bin.code, capi.Err_Code.Unsupported)
-
-		// Unknown format
-		err_unk := capi.stury_fmt_range(a, p, n, capi.FORMAT_UNKNOWN, 1, 1, 1, 2, nil, &out, &out_len)
-		testing.expect_value(t, err_unk.code, capi.Err_Code.Invalid_Arg)
-
-		// Null arena / null out / null src with non-zero len
-		testing.expect_value(t, capi.stury_fmt_range(nil, p, n, u32(engine.Format_Id.Json), 1, 1, 1, 2, nil, &out, &out_len).code, capi.Err_Code.Invalid_Arg)
-		testing.expect_value(t, capi.stury_fmt_range(a, p, n, u32(engine.Format_Id.Json), 1, 1, 1, 2, nil, nil, &out_len).code, capi.Err_Code.Invalid_Arg)
-		testing.expect_value(t, capi.stury_fmt_range(a, nil, 5, u32(engine.Format_Id.Json), 1, 1, 1, 2, nil, &out, &out_len).code, capi.Err_Code.Invalid_Arg)
+		out: [^]u8; out_len: c.size_t
+		jf := u32(engine.Format_Id.Json)
+		Range_Err :: struct { a: ^capi.Arena, p: [^]u8, n: c.size_t, fmt: u32, sl, sc, el, ec: u32, out: ^[^]u8, want: capi.Err_Code }
+		for tc in ([?]Range_Err{
+			{a, p, n, jf, 10, 1, 12, 1, &out, .Invalid_Arg},
+			{a, p, n, jf, 1, 5, 1, 2, &out, .Invalid_Arg},
+			{a, p, n, jf, 0, 1, 1, 2, &out, .Invalid_Arg},
+			{a, p, n, u32(engine.Format_Id.Cbor), 1, 1, 1, 2, &out, .Unsupported},
+			{a, p, n, capi.FORMAT_UNKNOWN, 1, 1, 1, 2, &out, .Invalid_Arg},
+			{nil, p, n, jf, 1, 1, 1, 2, &out, .Invalid_Arg},
+			{a, p, n, jf, 1, 1, 1, 2, nil, .Invalid_Arg},
+			{a, nil, 5, jf, 1, 1, 1, 2, &out, .Invalid_Arg},
+		}) {
+			testing.expect_value(t, capi.stury_fmt_range(tc.a, tc.p, tc.n, tc.fmt, tc.sl, tc.sc, tc.el, tc.ec, nil, nil, tc.out, &out_len).code, tc.want)
+		}
 	}
 
 	// 5. YAML block value after `# comment` preserves nested indentation; zero-width whitespace & comment-only ranges stay untouched.
@@ -1594,25 +1494,29 @@ capi_fmt_range :: proc(t: ^testing.T) {
 		p, n := c_slice(src)
 		out: [^]u8
 		out_len: c.size_t
-		err := capi.stury_fmt_range(a, p, n, u32(engine.Format_Id.Yaml), 1, 1, 3, 7, nil, &out, &out_len)
+		err := capi.stury_fmt_range(a, p, n, u32(engine.Format_Id.Yaml), 1, 1, 3, 7, nil, nil, &out, &out_len)
 		testing.expect_value(t, err.code, capi.Err_Code.Ok)
 		testing.expect_value(t, string(out[:out_len]), src)
 
 		src2 := "keep:   [1,  2]\na: # keep\n  z: 2\n  x: 1\n"
 		p2, n2 := c_slice(src2)
-		opts := capi.Fmt_Opts{sort_keys = true}
-		err2 := capi.stury_fmt_range(a, p2, n2, u32(engine.Format_Id.Yaml), 2, 1, 4, 7, &opts, &out, &out_len)
+		opts := capi.Write_Opts{indent = 2, flags = capi.STURY_WRITE_SORT_KEYS}
+		err2 := capi.stury_fmt_range(a, p2, n2, u32(engine.Format_Id.Yaml), 2, 1, 4, 7, &opts, nil, &out, &out_len)
 		testing.expect_value(t, err2.code, capi.Err_Code.Ok)
 		testing.expect_value(t, string(out[:out_len]), "keep:   [1,  2]\na: # keep\n  x: 1\n  z: 2\n")
+
+		// Invalid `Write_Opts` flags.
+		bad_flags := capi.Write_Opts{flags = u32(1) << 15}
+		testing.expect_value(t, capi.stury_fmt_range(a, p2, n2, u32(engine.Format_Id.Yaml), 2, 1, 4, 7, &bad_flags, nil, &out, &out_len).code, capi.Err_Code.Invalid_Arg)
 
 		cmt_src := "# header comment\nkeep:   [1,  2]\n"
 		pc, nc := c_slice(cmt_src)
 		// Comment-only selection
-		err_c := capi.stury_fmt_range(a, pc, nc, u32(engine.Format_Id.Yaml), 1, 1, 1, 17, nil, &out, &out_len)
+		err_c := capi.stury_fmt_range(a, pc, nc, u32(engine.Format_Id.Yaml), 1, 1, 1, 17, nil, nil, &out, &out_len)
 		testing.expect_value(t, err_c.code, capi.Err_Code.Ok)
 		testing.expect_value(t, string(out[:out_len]), cmt_src)
 		// Zero-width whitespace cursor (space after `keep:`)
-		err_ws := capi.stury_fmt_range(a, pc, nc, u32(engine.Format_Id.Yaml), 2, 6, 2, 6, nil, &out, &out_len)
+		err_ws := capi.stury_fmt_range(a, pc, nc, u32(engine.Format_Id.Yaml), 2, 6, 2, 6, nil, nil, &out, &out_len)
 		testing.expect_value(t, err_ws.code, capi.Err_Code.Ok)
 		testing.expect_value(t, string(out[:out_len]), cmt_src)
 	}

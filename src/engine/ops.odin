@@ -93,6 +93,10 @@ dsv_writer_end :: dsv.writer_end
 dsv_writer_drop :: dsv.writer_drop
 dsv_writer_headed :: dsv.writer_headed
 
+@(private = "file")
+VERSION_DEFINE :: #config(STURY_VERSION, "0.4.5")
+STURY_VERSION :: VERSION_DEFINE[1:len(VERSION_DEFINE) - 1] when len(VERSION_DEFINE) >= 2 && (VERSION_DEFINE[0] == '"' || VERSION_DEFINE[0] == '\'') && VERSION_DEFINE[len(VERSION_DEFINE) - 1] == VERSION_DEFINE[0] else VERSION_DEFINE
+
 Diff_Arrays :: diff.Arrays
 Diff_Key_Rule :: diff.Key_Rule
 Diff_Options :: diff.Options
@@ -103,6 +107,73 @@ diff_to_patch :: diff.diff_to_patch
 destroy_diff_result :: diff.destroy_result
 destroy_diff_patch :: diff.destroy_patch
 
+@(rodata)
+DIFF_OP_NAMES := [diff.Op]string{
+	.Added   = "added",
+	.Removed = "removed",
+	.Changed = "changed",
+	.Fact    = "fact",
+}
+
+@(rodata)
+PATCH_OP_NAMES := [diff.Patch_Op_Kind]string{
+	.Add     = "add",
+	.Remove  = "remove",
+	.Replace = "replace",
+	.Move    = "move",
+	.Copy    = "copy",
+	.Test    = "test",
+}
+
+// Serializes an RFC 6902 JSON Patch document using `wopts`, optionally filtering ops via `ignore_fn`.
+@(optimization_mode = "favor_size")
+write_rfc6902_patch_json :: proc(
+	patch: ^Diff_Patch,
+	wopts: Write_Options,
+	alloc: runtime.Allocator,
+	ignore_fn: proc(path, from: string, has_from: bool, ctx: rawptr) -> bool = nil,
+	ignore_ctx: rawptr = nil,
+) -> (txt: []u8, op_count: int, werr: Write_Error, ok: bool) {
+	tt: Write_Token_Tape
+	if token_tape_start(&tt, false, 0, alloc) != nil { return nil, 0, nil, false }
+	defer token_tape_drop(&tt)
+	if token_tape_take(&tt, .Array, "") != nil { return nil, 0, nil, false }
+	for po in patch.ops {
+		has_from := po.op == .Move || po.op == .Copy
+		if ignore_fn != nil && ignore_fn(po.path, po.from, has_from, ignore_ctx) {
+			continue
+		}
+		if token_tape_take(&tt, .Object, "") != nil { return nil, 0, nil, false }
+		if token_tape_take(&tt, .Key, "op") != nil || token_tape_take(&tt, .String, PATCH_OP_NAMES[po.op]) != nil { return nil, 0, nil, false }
+		if has_from {
+			if token_tape_take(&tt, .Key, "from") != nil || token_tape_take(&tt, .String, po.from) != nil { return nil, 0, nil, false }
+		}
+		if token_tape_take(&tt, .Key, "path") != nil || token_tape_take(&tt, .String, po.path) != nil { return nil, 0, nil, false }
+		if po.op == .Add || po.op == .Replace || po.op == .Test {
+			if token_tape_take(&tt, .Key, "value") != nil { return nil, 0, nil, false }
+			if po.doc != nil && len(po.nodes) > 0 {
+				if token_tape_take(&tt, .Array, "") != nil { return nil, 0, nil, false }
+				for n in po.nodes {
+					if tokens_of(po.doc, n, &tt, token_tape_take, alloc) != nil { return nil, 0, nil, false }
+				}
+				if token_tape_take(&tt, .Close, "") != nil { return nil, 0, nil, false }
+			} else if po.doc != nil && po.node != tape.NO_NODE {
+				if tokens_of(po.doc, po.node, &tt, token_tape_take, alloc) != nil { return nil, 0, nil, false }
+			} else {
+				if token_tape_take(&tt, .Null, "") != nil { return nil, 0, nil, false }
+			}
+		}
+		if token_tape_take(&tt, .Close, "") != nil { return nil, 0, nil, false }
+		op_count += 1
+	}
+	if token_tape_take(&tt, .Close, "") != nil { return nil, 0, nil, false }
+	doc, derr := token_tape_document(&tt)
+	if derr != nil { return nil, 0, nil, false }
+	out, _, err := write(&doc, spec_of_id(.Json), wopts, alloc)
+	if err != nil { return nil, 0, err, false }
+	return out, op_count, nil, true
+}
+
 Edit_Options :: edit.Options
 Edit_Error :: edit.Error
 Edit_Refusal :: edit.Refusal
@@ -111,6 +182,7 @@ edit_init :: edit.init
 edit_get_node_by_idx :: edit.get_node_by_idx
 destroy_commit_result :: edit.destroy_commit_result
 
+Check_Options :: schema_check.Options
 Check_Sink :: schema_check.Sink
 Check_Error :: schema_check.Check_Error
 Check_Result :: schema_check.Result
@@ -139,6 +211,7 @@ expand_xinclude               :: xml.expand_xinclude
 DEFAULT_XINCLUDE_MAX_DEPTH    :: xml.DEFAULT_XINCLUDE_MAX_DEPTH
 DEFAULT_XINCLUDE_MAX_INCLUDES :: xml.DEFAULT_XINCLUDE_MAX_INCLUDES
 DEFAULT_XINCLUDE_MAX_BYTES    :: xml.DEFAULT_XINCLUDE_MAX_BYTES
+append_quoted_escaped         :: edit.append_quoted_escaped
 
 // Strict JSON parser hook for `jq.Hooks.parse_json` and `query.Embed_Host.parse_json`.
 parse_json_hook :: proc(_: rawptr, src: []u8, budget: tape.Budget, allocator: runtime.Allocator) -> (tape.Document, tape.Error) {
@@ -202,6 +275,30 @@ scan :: proc(src: []u8, demand: ^tape.Demand, spec: Spec, read := tape.Read_Opti
 		return {}, tape.Bad_Option{"spec"}
 	}
 	return r.scan(f, src, demand, read, opts, allocator)
+}
+
+// Applies optional XML schema-guided array normalization and attribute materialization in place.
+postprocess_xml_doc :: proc(
+	doc: ^tape.Document,
+	xml_arrays: tape.Xml_Arrays,
+	xml_desc: ^Schema_Description,
+	with_attrs: bool,
+	allocator := context.allocator,
+) -> tape.Error {
+	if doc == nil || len(doc.nodes) == 0 || doc.format == nil {
+		return nil
+	}
+	if xml_arrays == .Schema && xml_desc != nil && doc.format.id == tape.FORMAT_ID_XML {
+		if err := apply_xml_arrays(doc, .Schema, xml_desc, allocator); err != nil {
+			return err
+		}
+	}
+	if with_attrs && .Attribute in doc.format.facts {
+		if err := materialize_attrs(doc, allocator); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 @(require_results)

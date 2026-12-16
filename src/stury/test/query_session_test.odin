@@ -91,7 +91,7 @@ jsonpath_cancel_bad_records_and_jq_embed_host :: proc(t: ^testing.T) {
 		sess_c: stury.Query_Session
 		stury.session_init_jsonpath(&sess_c, jp, {cancel = &cancel_flag}, context.allocator)
 		defer stury.session_destroy(&sess_c)
-		wc, wcok := stury.session_new_worker(&sess_c, sess_c.locked_alloc, true)
+		wc, wcok := stury.session_new_worker(&sess_c, sess_c.locked_alloc)
 		testing.expect(t, wcok && wc != nil)
 		defer stury.session_free_worker(wc)
 
@@ -111,7 +111,7 @@ jsonpath_cancel_bad_records_and_jq_embed_host :: proc(t: ^testing.T) {
 		sess_vm: stury.Query_Session
 		stury.session_init_jsonpath(&sess_vm, jp_vm, {cancel = &cancel_flag}, context.allocator)
 		defer stury.session_destroy(&sess_vm)
-		wvm, wvmok := stury.session_new_worker(&sess_vm, sess_vm.locked_alloc, true)
+		wvm, wvmok := stury.session_new_worker(&sess_vm, sess_vm.locked_alloc)
 		testing.expect(t, wvmok && wvm != nil)
 		defer stury.session_free_worker(wvm)
 		vdoc, vberr := engine.build(transmute([]u8)string(`[{"v":1},{"v":2}]`), json.Spec.Json)
@@ -125,7 +125,7 @@ jsonpath_cancel_bad_records_and_jq_embed_host :: proc(t: ^testing.T) {
 		sess_b: stury.Query_Session
 		stury.session_init_jsonpath(&sess_b, jp, {}, context.allocator)
 		defer stury.session_destroy(&sess_b)
-		wb, wbok := stury.session_new_worker(&sess_b, sess_b.locked_alloc, true)
+		wb, wbok := stury.session_new_worker(&sess_b, sess_b.locked_alloc)
 		testing.expect(t, wbok && wb != nil)
 		defer stury.session_free_worker(wb)
 
@@ -169,7 +169,7 @@ jsonpath_cancel_bad_records_and_jq_embed_host :: proc(t: ^testing.T) {
 		sess: stury.Query_Session
 		stury.session_init_jq(&sess, prog, &plan, {embed_host = &eh}, context.allocator)
 		defer stury.session_destroy(&sess)
-		w, wok := stury.session_new_worker(&sess, sess.locked_alloc, true)
+		w, wok := stury.session_new_worker(&sess, sess.locked_alloc)
 		testing.expect(t, wok && w != nil)
 		defer stury.session_free_worker(w)
 

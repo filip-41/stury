@@ -38,6 +38,18 @@ default_expansion :: proc "contextless" (n: u64) -> u64 {
 	return max(1 << 20, n * 100 if n <= max(u64) / 100 else max(u64))
 }
 
+// Returns `base` with each non-zero limit from `override` applied on top.
+@(require_results)
+merge_budget :: proc "contextless" (base, override: Budget) -> Budget {
+	b := base
+	if override.depth != 0     { b.depth = override.depth }
+	if override.nodes != 0     { b.nodes = override.nodes }
+	if override.memory != 0    { b.memory = override.memory }
+	if override.steps != 0     { b.steps = override.steps }
+	if override.expansion != 0 { b.expansion = override.expansion }
+	return b
+}
+
 // Sentinel byte offset for errors not tied to a specific input position.
 NO_BYTE :: max(u64)
 

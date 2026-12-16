@@ -24,7 +24,7 @@ xpath_embed_in_jq_and_sql_and_facade :: proc(t: ^testing.T) {
 		col: Test_Collect
 		defer test_collect_destroy(&col)
 		res := stury.xpath_eval(xp, transmute([]u8)doc, xml.Spec.Xml, test_emit, &col)
-		defer stury.xpath_eval_result_destroy(&res)
+		defer stury.query_result_destroy(&res)
 		testing.expect_value(t, res.err, stury.Query_Error.None)
 		assert_items_equal(t, col.items[:], {`"Neuromancer"`})
 	}
@@ -38,7 +38,7 @@ xpath_embed_in_jq_and_sql_and_facade :: proc(t: ^testing.T) {
 		col: Test_Collect
 		defer test_collect_destroy(&col)
 		res := stury.jq_run(jp, transmute([]u8)doc, xml.Spec.Xml, test_emit, &col)
-		defer stury.jq_run_result_destroy(&res)
+		defer stury.query_result_destroy(&res)
 		testing.expectf(t, res.err == .None, "jq run: %v %q", res.err, res.message)
 		assert_items_equal(t, col.items[:], {`["Dune","Neuromancer"]`})
 	}
@@ -52,7 +52,7 @@ xpath_embed_in_jq_and_sql_and_facade :: proc(t: ^testing.T) {
 		col: Test_Collect
 		defer test_collect_destroy(&col)
 		res := stury.jq_run(jp, transmute([]u8)doc, xml.Spec.Xml, test_emit, &col)
-		defer stury.jq_run_result_destroy(&res)
+		defer stury.query_result_destroy(&res)
 		testing.expectf(t, res.err == .None, "jq run: %v %q", res.err, res.message)
 		assert_items_equal(t, col.items[:], {`{"id":"1","title":"Dune"}`, `{"id":"2","title":"Neuromancer"}`})
 	}
@@ -66,7 +66,7 @@ xpath_embed_in_jq_and_sql_and_facade :: proc(t: ^testing.T) {
 		col: Test_Collect
 		defer test_collect_destroy(&col)
 		res := stury.sql_eval(sp, transmute([]u8)doc, xml.Spec.Xml, test_emit, &col)
-		defer stury.sql_eval_result_destroy(&res)
+		defer stury.query_result_destroy(&res)
 		testing.expectf(t, res.err == .None, "sql eval: %v %q", res.err, res.message)
 		assert_items_equal(t, col.items[:], {`{"title":"Dune","price":"15"}`, `{"title":"Neuromancer","price":"25"}`})
 	}
@@ -81,7 +81,7 @@ xpath_embed_in_jq_and_sql_and_facade :: proc(t: ^testing.T) {
 		defer test_collect_destroy(&col)
 		hdoc := `<ul><LI>a</LI><LI>b</LI></ul>`
 		res := stury.xpath_eval(xp, transmute([]u8)hdoc, html.Spec.Html, test_emit, &col)
-		defer stury.xpath_eval_result_destroy(&res)
+		defer stury.query_result_destroy(&res)
 		testing.expect_value(t, res.err, stury.Query_Error.None)
 		assert_items_equal(t, col.items[:], {`2`})
 	}
@@ -129,7 +129,7 @@ xpath_eval_budget_and_oom_classification :: proc(t: ^testing.T) {
 	strings.write_string(&b, "</item></root>")
 
 	res_mem := stury.xpath_eval(xp, b.buf[:], xml.Spec.Xml, test_noop_emit, nil, {budget = {memory = 256}})
-	defer stury.xpath_eval_result_destroy(&res_mem)
+	defer stury.query_result_destroy(&res_mem)
 	testing.expect_value(t, res_mem.err, stury.Query_Error.Exceeded)
 
 	// 3. Step budget exhaustion returns `.Exceeded`, and `.Exceeded` from `xpath.eval` preserves diagnostic text.
@@ -137,7 +137,7 @@ xpath_eval_budget_and_oom_classification :: proc(t: ^testing.T) {
 	testing.expect_value(t, serr.kind, stury.Xpath_Compile_Error{}.kind)
 	defer stury.xpath_destroy(xp_steps)
 	res_steps := stury.xpath_eval(xp_steps, b.buf[:], xml.Spec.Xml, test_noop_emit, nil, {budget = {steps = 1}})
-	defer stury.xpath_eval_result_destroy(&res_steps)
+	defer stury.query_result_destroy(&res_steps)
 	testing.expect_value(t, res_steps.err, stury.Query_Error.Exceeded)
 
 	// Tight memory budget that passes `engine.build` and trips inside `xpath.eval` preserves `res.message`.
@@ -145,7 +145,7 @@ xpath_eval_budget_and_oom_classification :: proc(t: ^testing.T) {
 	saw_exc_msg := false
 	for mem in ([]u64{1024, 2048, 3072, 4096}) {
 		r := stury.xpath_eval(xp, transmute([]u8)doc_msg, xml.Spec.Xml, test_noop_emit, nil, {budget = {memory = mem}})
-		defer stury.xpath_eval_result_destroy(&r)
+		defer stury.query_result_destroy(&r)
 		if r.err == .Exceeded && len(r.message) > 0 {
 			saw_exc_msg = true
 			break
@@ -159,7 +159,7 @@ xpath_eval_budget_and_oom_classification :: proc(t: ^testing.T) {
 	for limit in 0 ..< 40 {
 		fa := testkit.Failing{backing = context.allocator, fail_at = limit, sticky = true}
 		r := stury.xpath_eval(xp, transmute([]u8)doc_small, xml.Spec.Xml, test_noop_emit, nil, {}, testkit.failing_allocator(&fa))
-		defer stury.xpath_eval_result_destroy(&r)
+		defer stury.query_result_destroy(&r)
 		if r.err == .None {
 			break
 		}

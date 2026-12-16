@@ -154,8 +154,8 @@ run_edit :: proc(cur: ^fc.Cursor, alloc: runtime.Allocator) {
 		}
 		defer edit.destroy(&ov)
 		ares := stury.overlay_apply_jq(&ov, prog, fc.fuzz_budget(op2, query_mode = true), alloc)
-		defer stury.overlay_apply_jq_result_destroy(&ares)
-		if ares.qerr == .None {
+		defer stury.query_result_destroy(&ares)
+		if ares.err == .None {
 			verify_commit_both(&ov, fid, spec, src_valid, is_html, (op2 & 0x01) != 0, alloc)
 		}
 		return
