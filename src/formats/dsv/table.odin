@@ -25,7 +25,7 @@ SLOTTED_KEYS :: 8
 // named by its place for each column past them, and room for the key slots, which `finish_table` fills. A refused
 // allocation is the error.
 @(private = "file", cold)
-table_ext :: proc(allocator: runtime.Allocator, keys: []tape.Token, wide: int) -> (ext: ^tape.Doc_Ext, err: runtime.Allocator_Error) {
+table_ext :: proc(allocator: runtime.Allocator, head_src: []u8, keys: []tape.Token, wide: int, spec: Spec) -> (ext: ^tape.Doc_Ext, err: runtime.Allocator_Error) {
 	slots_len := slots_for(wide) if wide >= SLOTTED_KEYS else 0
 	table_at := size_of(tape.Doc_Ext) + wide * size_of(tape.Node)
 	slots_at := table_at + size_of(tape.Table)
@@ -36,8 +36,17 @@ table_ext :: proc(allocator: runtime.Allocator, keys: []tape.Token, wide: int) -
 	}
 	ext = (^tape.Doc_Ext)(raw_data(raw))
 	list := ([^]tape.Node)(raw_data(raw[size_of(tape.Doc_Ext):]))[:wide]
-	for c in 0 ..< wide {
-		list[c] = column_key(keys, c)
+	n_keys := min(len(keys), wide)
+	for c in 0 ..< n_keys {
+		list[c] = key_at(keys, c)
+	}
+	if wide > n_keys {
+		cand := u64(n_keys + 1)
+		for c in n_keys ..< wide {
+			cand = placed_key_next(head_src, keys, cand, spec)
+			list[c] = {cand, 0, .String, .Key, tape.SPELLING_DECODE | tape.SPELLING_PLACED}
+			cand += 1
+		}
 	}
 	table := (^tape.Table)(raw_data(raw[table_at:]))
 	table^ = {keys_n = u32(wide), slots_len = u32(slots_len)}
@@ -47,17 +56,17 @@ table_ext :: proc(allocator: runtime.Allocator, keys: []tape.Token, wide: int) -
 
 // Gives the build `h` the table of the header of `head`, which `finish_built` completes.
 @(private, cold)
-store_header :: proc(h: ^build.Builder, allocator: runtime.Allocator, head: Head) -> tape.Error {
-	ext := table_ext(allocator, head.keys, max(head.widest, len(head.keys))) or_return
+store_header :: proc(h: ^build.Builder, allocator: runtime.Allocator, head: Head, head_src: []u8, spec: Spec) -> tape.Error {
+	ext := table_ext(allocator, head_src, head.keys, max(head.widest, len(head.keys)), spec) or_return
 	h.doc.ext = ext
 	return nil
 }
 
 // Attaches header `keys` (widened to `wide`) when non-empty, then finishes `doc`'s table.
 @(private, cold)
-attach_and_finish_table :: proc(doc: ^tape.Document, keys: []tape.Token, wide: int, opts: Options, cut := false) -> tape.Error {
+attach_and_finish_table :: proc(doc: ^tape.Document, keys: []tape.Token, wide: int, head_src: []u8, opts: Options, cut := false) -> tape.Error {
 	if len(keys) > 0 {
-		ext, err := table_ext(doc.allocator, keys, max(wide, len(keys)))
+		ext, err := table_ext(doc.allocator, head_src, keys, max(wide, len(keys)), spec_of(doc.format))
 		if err != nil {
 			tape.destroy(doc)
 			return err
@@ -76,7 +85,7 @@ attach_and_finish_table :: proc(doc: ^tape.Document, keys: []tape.Token, wide: i
 finish_table :: proc(doc: ^tape.Document, opts: Options, cut := false) -> tape.Error {
 	dups := opts.dups
 	if doc.ext == nil {
-		ext, err := table_ext(doc.allocator, nil, 0)
+		ext, err := table_ext(doc.allocator, doc.src, nil, 0, spec_of(doc.format))
 		if err != nil {
 			tape.destroy(doc)
 			return err
@@ -99,7 +108,7 @@ finish_table :: proc(doc: ^tape.Document, opts: Options, cut := false) -> tape.E
 	d, _ := opts.format.(tape.Dsv_Options)
 	d.delimiter = spec_delimiter(spec_of(doc.format), d.delimiter)
 	ext.dups, ext.options, ext.seed = dups, d, opts.seed
-	if (doc.format.dups if dups == .Default else dups) == .Refuse && repeat >= 0 && keys[repeat].spelling & tape.SPELLING_PLACED == 0 {
+	if (doc.format.dups if dups == .Default else dups) == .Refuse && repeat >= 0 {
 		at := key_start(doc.src, keys[repeat])
 		tape.destroy(doc)
 		return tape.Fault{at = at, rules = &RULES, kind = .Duplicate_Key}
@@ -156,7 +165,7 @@ header_repeat :: proc(src: []u8, $S: Spec, keys: []tape.Token, allocator: runtim
 	}
 	defer delete(slots, allocator)
 	doc := tape.Document{src = src, format = &FORMATS[S]}
-	if r := fill_slots(&doc, keys, slots, seed); r >= 0 && keys[r].spelling & tape.SPELLING_PLACED == 0 {
+	if r := fill_slots(&doc, keys, slots, seed); r >= 0 {
 		return key_start(src, keys[r]), true, nil
 	}
 	return

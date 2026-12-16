@@ -72,6 +72,7 @@ Comp_Val :: enum u8 {
 	Xml_Arrays,
 	Xml_Mixed,
 	Yaml_Schema,
+	Out_Yaml_Schema,
 	Dups,
 	Schema_Draft,
 	Compress,
@@ -209,6 +210,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"xinclude-base",   "",  "Sandbox root directory for --xinclude resolution", .Dir, {.Root, .Check, .Fmt, .Diff, .Schema_Diff, .Infer}, .Input, "", false, false},
 	{"unread-entities", "",  "Tolerate unknown XML entities", .None, {.Root, .Check, .Fmt, .Edit, .Diff, .Infer}, .Tolerances, "", false, false},
 	{"yaml-schema",     "",  "YAML tag resolution dialect (core, json, failsafe, 1.1)", .Yaml_Schema, SC_YAML_IN, .Input, "", false, false},
+	{"out-yaml-schema", "",  "Output YAML tag resolution dialect (core, json, 1.1)", .Out_Yaml_Schema, {.Root, .Fmt, .Edit, .Infer, .Sample}, .Output, "", false, false},
 	{"delimiter",       "",  "Input DSV field delimiter", .Any, SC_DSV_IN, .Input, "<c>", false, false},
 	{"comment",         "",  "Input DSV comment character", .Any, SC_DSV_IN, .Input, "<c>", false, false},
 	{"no-header",       "",  "Treat CSV/TSV/XLSX/ODS input as headerless", .None, SC_DSV_IN, .Input, "", false, false},
@@ -263,6 +265,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"edit-anchors",    "",  "Edit YAML anchor definitions in place so aliases follow", .None, {.Edit}, .Modes, "", false, false},
 	{"overwrite-formulas", "", "Allow overwriting spreadsheet formula cells with literal values", .None, {.Edit}, .Modes, "", false, false},
 	{"edit-docs",       "",  "Select multi-doc targets (all, N, or A-B,C); 'all' permits doc-count changes", .Any, {.Edit}, .Modes, "<spec>", false, false},
+	{"doc-where",       "",  "Apply edit only to documents where jq predicate EXPR is truthy", .Any, {.Edit}, .Modes, "<expr>", false, false},
 	{"patch",           "",  "Apply RFC 6902 JSON Patch file", .File, {.Edit}, .Modes, "", false, false},
 	{"merge-patch",     "",  "Apply RFC 7396 JSON Merge Patch file", .File, {.Edit}, .Modes, "", false, false},
 	{"emit-patch",      "",  "Emit RFC 6902 JSON Patch", .None, {.Diff}, .Modes, "", false, false},
@@ -412,6 +415,7 @@ Comp_Domains :: struct {
 	xml_arrays:        string,
 	xml_mixed:         string,
 	yaml_schemas:      string,
+	out_yaml_schemas:  string,
 	dups:              string,
 	drafts:            string,
 	compress:          string,
@@ -440,6 +444,7 @@ run_completions :: proc(o: ^Options, stdout_w, stderr_w: io.Writer, alloc: runti
 		xml_arrays        = strings.join(XML_ARRAYS_CHOICES[:], " ", alloc),
 		xml_mixed         = strings.join(XML_MIXED_CHOICES[:], " ", alloc),
 		yaml_schemas      = strings.join(YAML_SCHEMA_CHOICES[:], " ", alloc),
+		out_yaml_schemas  = strings.join(OUT_YAML_SCHEMA_CHOICES[:], " ", alloc),
 		dups              = strings.join(DUPS_CHOICES[:], " ", alloc),
 		drafts            = strings.join(SCHEMA_DRAFT_CHOICES[:], " ", alloc),
 		compress          = strings.join(COMPRESS_CHOICES[:], " ", alloc),
@@ -459,6 +464,7 @@ run_completions :: proc(o: ^Options, stdout_w, stderr_w: io.Writer, alloc: runti
 		delete(dom.xml_arrays, alloc)
 		delete(dom.xml_mixed, alloc)
 		delete(dom.yaml_schemas, alloc)
+		delete(dom.out_yaml_schemas, alloc)
 		delete(dom.dups, alloc)
 		delete(dom.drafts, alloc)
 		delete(dom.compress, alloc)

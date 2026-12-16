@@ -89,10 +89,11 @@ doc_has_yaml_key_fact :: proc "contextless" (d: ^tape.Document) -> bool {
 
 @(private = "file")
 apply_yaml_merge_preserve :: proc(o: ^Options, sp, to_sp: ^engine.Spec, e, to_e: ^engine.Format_Entry) -> bool {
-	if e.family == .Yaml && to_e.family == .Yaml && o.yaml_schema_set && o.yaml_schema == .Yaml_1_1 {
+	if e.family == .Yaml && to_e.family == .Yaml && o.to_render == .None &&
+	   (e.id == .Yaml_Merge || (o.yaml_schema_set && o.yaml_schema == .Yaml_1_1)) {
 		sp^ = engine.spec_of_id(.Yaml)
 		e^, _ = engine.entry_of_spec(sp^)
-		if !o.has_to {
+		if !o.has_to || to_e.id == .Yaml_Merge {
 			to_sp^ = sp^
 			to_e^ = e^
 		}
@@ -593,6 +594,9 @@ fmt_check_post_schema :: proc(
 		post_o.dsv_in.infer = o.dsv_in.infer || o.infer
 		post_o.dsv_in_set = o.dsv_out_set
 		post_ro = read_opts_of(&post_o, to_sp, ro.runner)
+	} else if e.family == .Yaml && o.out_yaml_schema_set {
+		post_o.yaml_schema, post_o.yaml_schema_set = o.out_yaml_schema, true
+		post_ro = read_opts_of(&post_o, to_sp, ro.runner)
 	}
 	if !e.tabular && (fr == .Lines || fr == .Seq || fr == .Concatenated) {
 		return fmt_check_records_schema(&post_o, sc, disp, formatted, to_sp, fr, post_ro, osink, stderr_w, alloc, ci_rep, len(post_o.redact_paths) > 0)
@@ -749,7 +753,7 @@ fmt_prepare_framed_record :: proc(
 	osink: ^Out_Stream, stderr_w: io.Writer, ci_rep: ^CI_Report,
 	errs_shown: ^int, max_errs_noted: ^bool,
 	flush_osink, schema_always, validate_when_skip_bad, no_snip: bool,
-	alloc: runtime.Allocator, line_offset: i64 = 0,
+	alloc: runtime.Allocator, line_offset: i64 = 0, schema_sp: engine.Spec = nil,
 ) -> (action: Fmt_Rec_Action, exit_code: int) {
 	if err != nil {
 		if o.skip_bad {
@@ -761,7 +765,8 @@ fmt_prepare_framed_record :: proc(
 		return .Fail, EXIT_RUNTIME
 	}
 	if sc != nil && validate_schema && (o.skip_bad || schema_always) {
-		rc := check_bytes_schema(o, sc, disp, rec, sp, rec_no, qw, osink, stderr_w, alloc, place_src, place_off, errs_shown, max_errs_noted, ci_rep = ci_rep, line_offset = line_offset)
+		chk_sp := schema_sp if schema_sp != nil else sp
+		rc := check_bytes_schema(o, sc, disp, rec, chk_sp, rec_no, qw, osink, stderr_w, alloc, place_src, place_off, errs_shown, max_errs_noted, ci_rep = ci_rep, line_offset = line_offset)
 		if rc != EXIT_OK || (ci_rep != nil && ci_rep.oom) {
 			if o.skip_bad && (rc == EXIT_FALSY || rc == EXIT_RUNTIME) && (ci_rep == nil || !ci_rep.oom) {
 				if bad_cnt != nil { bad_cnt^ += 1 }
@@ -1250,6 +1255,7 @@ fmt_one_file :: proc(
 	e, _ := engine.entry_of_spec(sp)
 	to_sp := o.to_spec if o.has_to else sp
 	to_e, _ := engine.entry_of_spec(to_sp)
+	schema_in_sp, schema_out_sp := sp, to_sp
 	preserve_yaml_merge := apply_yaml_merge_preserve(o, &sp, &to_sp, &e, &to_e)
 	stream_direct := !o.check && !o.in_place && !o.diff_preview
 	is_xml_root := o.to_render == .None && to_e.family == .Xml && o.xml_root != ""
@@ -1279,6 +1285,7 @@ fmt_one_file :: proc(
 				to_sp = sp
 				to_e = e
 			}
+			schema_in_sp, schema_out_sp = sp, to_sp
 			preserve_yaml_merge = apply_yaml_merge_preserve(o, &sp, &to_sp, &e, &to_e)
 		}
 	}
@@ -1332,8 +1339,12 @@ fmt_one_file :: proc(
 	want_compact_default := !eff_o.indent_set && (eff_o.to_framing == .Lines || (!eff_o.has_to && fr == .Lines))
 	wopts := make_write_opts(&eff_o, to_sp, 0 if want_compact_default else eff_o.indent)
 	if preserve_yaml_merge {
-		ro.format = tape.Yaml_Options{dialect = .Yaml_1_1, no_merge = true}
-		wopts.format = tape.Yaml_Options{dialect = .Yaml_1_1, no_merge = true}
+		ro_y, _ := ro.format.(tape.Yaml_Options)
+		ro_y.no_merge = true
+		ro.format = ro_y
+		w_y, _ := wopts.format.(tape.Yaml_Options)
+		w_y.no_merge = true
+		wopts.format = w_y
 	}
 	if e.family == .Sheet && to_e.family == .Sheet && eff_o.sheet_in.sheet == "" && !eff_o.sheet_in.all_sheets && eff_o.out_sheet == "" {
 		fr = .Single
@@ -1356,7 +1367,7 @@ fmt_one_file :: proc(
 	out_cap, cap_from_mem := fmt_output_cap(o, u64(len(src)))
 	if o.has_range {
 		if sc != nil && validate_schema {
-			if chk := check_bytes_schema(o, sc, disp, src, sp, 1, nil, osink, stderr_w, alloc, ci_rep = ci_rep, xml_transcoded = v.transcoded); chk != EXIT_OK {
+			if chk := check_bytes_schema(o, sc, disp, src, schema_in_sp, 1, nil, osink, stderr_w, alloc, ci_rep = ci_rep, xml_transcoded = v.transcoded); chk != EXIT_OK {
 				return chk, false, false
 			}
 		}
@@ -1413,7 +1424,7 @@ fmt_one_file :: proc(
 			if osink.unbuffered && !out_stream_flush(osink) { return EXIT_USAGE, false, true }
 			return EXIT_OK, false, false
 		}
-		return fmt_commit_output(o, p, disp, src, rng_out, false, false, osink, stderr_w, alloc, dalloc, changed, ci_rep, iv = &v, ip = {ip_batch, ip_stage}, sc = sc, out_sp = to_sp, out_fr = .Single, ro = ro, validate_schema = validate_schema)
+		return fmt_commit_output(o, p, disp, src, rng_out, false, false, osink, stderr_w, alloc, dalloc, changed, ci_rep, iv = &v, ip = {ip_batch, ip_stage}, sc = sc, out_sp = schema_out_sp, out_fr = .Single, ro = ro, validate_schema = validate_schema)
 	}
 	eff_fr := promote_single_framing(e, fr)
 	if fr == .Single && eff_fr == .Concatenated && .Concat_Try_Single in e.caps && !o.skip_bad {
@@ -1450,7 +1461,7 @@ fmt_one_file :: proc(
 		// Validate all records against schema before writing anything (keeps `--in-place` untouched on failure).
 		// Under `--skip-bad`, per-record schema validation happens inside the conversion loop below so valid records still pass through.
 		if sc != nil && validate_schema && !o.skip_bad {
-			if vworst := fmt_check_records_schema(o, sc, disp, src, sp, iter_fr, ro, osink, stderr_w, alloc, ci_rep, no_snip); vworst != EXIT_OK {
+			if vworst := fmt_check_records_schema(o, sc, disp, src, schema_in_sp, iter_fr, ro, osink, stderr_w, alloc, ci_rep, no_snip); vworst != EXIT_OK {
 				return vworst, false, false
 			}
 		}
@@ -1485,7 +1496,7 @@ fmt_one_file :: proc(
 			max_errs_noted := false
 			for rec, rinfo, err in rec_loop_next(&it) {
 				rec_no += 1
-				act, arc := fmt_prepare_framed_record(o, sc, validate_schema, disp, rec, rinfo.lo, err, src, sp, ro, rec_no, qw, bad_cnt, osink, stderr_w, ci_rep, &errs_shown, &max_errs_noted, flush_osink = false, schema_always = false, validate_when_skip_bad = false, no_snip = no_snip, alloc = alloc)
+				act, arc := fmt_prepare_framed_record(o, sc, validate_schema, disp, rec, rinfo.lo, err, src, sp, ro, rec_no, qw, bad_cnt, osink, stderr_w, ci_rep, &errs_shown, &max_errs_noted, flush_osink = false, schema_always = false, validate_when_skip_bad = false, no_snip = no_snip, alloc = alloc, schema_sp = schema_in_sp)
 				if act == .Skip { continue }
 				if act == .Fail { return arc, false, false }
 				d, berr := engine.build(rec, sp, ro, dalloc)
@@ -1595,7 +1606,7 @@ fmt_one_file :: proc(
 			}
 			maybe_write_dropped_facts(o, ci_rep, stderr_w, disp, wdr, to_sp)
 			maybe_write_inferred_facts_note(o, ci_rep, stderr_w, disp, sp)
-			return fmt_commit_output(o, p, disp, src, wtxt, to_e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep, iv = &v, ip = {ip_batch, ip_stage}, sc = sc, out_sp = to_sp, out_fr = iter_fr, ro = ro, validate_schema = validate_schema)
+			return fmt_commit_output(o, p, disp, src, wtxt, to_e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep, iv = &v, ip = {ip_batch, ip_stage}, sc = sc, out_sp = schema_out_sp, out_fr = iter_fr, ro = ro, validate_schema = validate_schema)
 		}
 
 		// Stream directly to stdout when not `--check`/`--in-place`/`--diff`, so partial output flushes before a later parse error.
@@ -1616,7 +1627,7 @@ fmt_one_file :: proc(
 		max_errs_noted := false
 		for rec, rinfo, err in rec_loop_next(&it) {
 			rec_no += 1
-			act, arc := fmt_prepare_framed_record(o, sc, validate_schema, disp, rec, rinfo.lo, err, src, sp, ro, rec_no, qw, bad_cnt, osink, stderr_w, ci_rep, &errs_shown, &max_errs_noted, flush_osink = stream_direct, schema_always = false, validate_when_skip_bad = true, no_snip = no_snip, alloc = alloc)
+			act, arc := fmt_prepare_framed_record(o, sc, validate_schema, disp, rec, rinfo.lo, err, src, sp, ro, rec_no, qw, bad_cnt, osink, stderr_w, ci_rep, &errs_shown, &max_errs_noted, flush_osink = stream_direct, schema_always = false, validate_when_skip_bad = true, no_snip = no_snip, alloc = alloc, schema_sp = schema_in_sp)
 			if act == .Skip { continue }
 			if act == .Fail { return arc, false, false }
 			ecode, eok, eio := fmt_emit_record(dst_w, &cap_w, stream_direct, &fb_buf, o, sc, disp, rec, src, rinfo.lo, sp, to_sp, to_e, eff_fr, ro, wopts, to_one_doc, docs_written, &rec_emitted, &dropped, osink, stderr_w, ci_rep, cap_from_mem, no_snip, alloc, dalloc, guard_yaml_fmt = guard_yaml_fmt, bguard = bguard)
@@ -1642,12 +1653,12 @@ fmt_one_file :: proc(
 		maybe_write_dropped_facts(o, ci_rep, stderr_w, disp, dropped, to_sp)
 		maybe_write_inferred_facts_note(o, ci_rep, stderr_w, disp, sp)
 		if stream_direct { return EXIT_OK, false, false }
-		return fmt_commit_output(o, p, disp, src, bytes.buffer_to_bytes(&fb_buf), to_e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep, iv = &v, ip = {ip_batch, ip_stage}, sc = sc, out_sp = to_sp, out_fr = iter_fr, ro = ro, validate_schema = validate_schema)
+		return fmt_commit_output(o, p, disp, src, bytes.buffer_to_bytes(&fb_buf), to_e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep, iv = &v, ip = {ip_batch, ip_stage}, sc = sc, out_sp = schema_out_sp, out_fr = iter_fr, ro = ro, validate_schema = validate_schema)
 		}
 	}
 
 	if sc != nil && validate_schema {
-		if chk := check_bytes_schema(o, sc, disp, src, sp, 1, nil, osink, stderr_w, alloc, ci_rep = ci_rep, xml_transcoded = v.transcoded); chk != EXIT_OK {
+		if chk := check_bytes_schema(o, sc, disp, src, schema_in_sp, 1, nil, osink, stderr_w, alloc, ci_rep = ci_rep, xml_transcoded = v.transcoded); chk != EXIT_OK {
 			return chk, false, false
 		}
 	}
@@ -1710,5 +1721,5 @@ fmt_one_file :: proc(
 	maybe_write_inferred_facts_note(o, ci_rep, stderr_w, disp, sp)
 	docs_written^ += 1
 	if stream_direct { return EXIT_OK, false, false }
-	return fmt_commit_output(o, p, disp, src, bytes.buffer_to_bytes(&buf), to_e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep, iv = &v, ip = {ip_batch, ip_stage}, sc = sc, out_sp = to_sp, out_fr = .Single, ro = ro, validate_schema = validate_schema)
+	return fmt_commit_output(o, p, disp, src, bytes.buffer_to_bytes(&buf), to_e.binary, e.binary || to_e.binary, osink, stderr_w, alloc, dalloc, changed, ci_rep, iv = &v, ip = {ip_batch, ip_stage}, sc = sc, out_sp = schema_out_sp, out_fr = .Single, ro = ro, validate_schema = validate_schema)
 }

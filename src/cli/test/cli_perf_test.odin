@@ -589,15 +589,23 @@ dsv_direct_projection_fallback_matches_ndjson :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(r_tsv.stderr, ":3):"), r_tsv.stderr)
 	}
 
-	// 2. Without `--infer`, direct route emits real per-row errors with line numbers (never generic `execution failed`).
+	// 2. Without `--infer`, CSV reads unquoted empty cells as `""` (all 3 rows fail `.a.x`),
+	// while TSV still reads empty cells as `null` (emits null, error at line 3, null, exit 0).
 	{
 		r_m := invoke({"-c", ".a.x", csv_path})
 		defer run_out_destroy(&r_m)
-		testing.expect_value(t, r_m.code, 0)
-		testing.expect_value(t, r_m.stdout, "null\nnull\n")
-		testing.expect(t, strings.contains(r_m.stderr, `Cannot index string with string ("x")`), r_m.stderr)
+		testing.expect_value(t, r_m.code, 5)
+		testing.expect_value(t, r_m.stdout, "")
+		testing.expect_value(t, strings.count(r_m.stderr, `Cannot index string with string ("x")`), 3)
 		testing.expect(t, strings.contains(r_m.stderr, ":3):"), r_m.stderr)
 		testing.expect(t, !strings.contains(r_m.stderr, "execution failed"), r_m.stderr)
+
+		r_tsv_raw := invoke({"-c", ".a.x", tsv_path})
+		defer run_out_destroy(&r_tsv_raw)
+		testing.expect_value(t, r_tsv_raw.code, 0)
+		testing.expect_value(t, r_tsv_raw.stdout, "null\nnull\n")
+		testing.expect(t, strings.contains(r_tsv_raw.stderr, `Cannot index string with string ("x")`), r_tsv_raw.stderr)
+		testing.expect(t, strings.contains(r_tsv_raw.stderr, ":3):"), r_tsv_raw.stderr)
 
 		all_str_path := write_tmp_file(t, td, "s.csv", transmute([]u8)string("a,b\nx,1\ny,2\nz,3\n"))
 		defer delete(all_str_path)

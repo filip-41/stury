@@ -1975,3 +1975,115 @@ edit_markdown_empty_comment_frontmatter_multidoc_json5_and_budget :: proc(t: ^te
 	testing.expect_value(t, re_mem.code, 5)
 	testing.expect(t, strings.contains(re_mem.stderr, "memory") || strings.contains(re_mem.stderr, "budget"), re_mem.stderr)
 }
+
+@(test)
+edit_doc_where_predicate_and_out_yaml_schema :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// 1. Multi-doc YAML Deployment + Service: `--doc-where '.kind == "Deployment"'` modifies only the Deployment
+	//    and leaves the Service byte-for-byte untouched (in both doc orders).
+	dep_doc :=
+		"apiVersion: apps/v1\n" +
+		"kind: Deployment\n" +
+		"metadata:\n" +
+		"  name: web\n" +
+		"spec:\n" +
+		"  replicas: 2\n"
+	svc_doc :=
+		"# keep service untouched\n" +
+		"apiVersion: v1\n" +
+		"kind:   Service\n" +
+		"metadata:\n" +
+		"  name:   web-svc\n" +
+		"spec:\n" +
+		"  type: ClusterIP\n"
+	want_dep :=
+		"apiVersion: apps/v1\n" +
+		"kind: Deployment\n" +
+		"metadata:\n" +
+		"  name: web\n" +
+		"spec:\n" +
+		"  replicas: 4\n"
+
+	dep_first := strings.concatenate({dep_doc, "---\n", svc_doc}); defer delete(dep_first)
+	r1 := invoke_str({"edit", "--from", "yaml", "--doc-where", `.kind == "Deployment"`, `.spec.replicas = 4`}, dep_first); defer run_out_destroy(&r1)
+	testing.expectf(t, r1.code == 0, "stderr=%q", r1.stderr)
+	testing.expect_value(t, r1.stdout, strings.concatenate({want_dep, "---\n", svc_doc}, context.temp_allocator))
+
+	svc_first := strings.concatenate({svc_doc, "---\n", dep_doc}); defer delete(svc_first)
+	r2 := invoke_str({"edit", "--from", "yaml", "--doc-where", `.kind == "Deployment"`, `.spec.replicas = 4`}, svc_first); defer run_out_destroy(&r2)
+	testing.expectf(t, r2.code == 0, "stderr=%q", r2.stderr)
+	testing.expect_value(t, r2.stdout, strings.concatenate({svc_doc, "---\n", want_dep}, context.temp_allocator))
+
+	// 2. `--doc-where` with `--merge-patch` and `--patch` on multi-doc YAML leaves non-matching Service byte-identical.
+	{
+		k8s_f := write_tmp_str(t, dir, "k8s.yaml", dep_first); defer delete(k8s_f)
+		mp_f := write_tmp_str(t, dir, "mp.json", `{"spec":{"replicas":4}}`); defer delete(mp_f)
+		rmp := invoke({"edit", "--merge-patch", mp_f, "--doc-where", `.kind == "Deployment"`, k8s_f}); defer run_out_destroy(&rmp)
+		testing.expectf(t, rmp.code == 0, "stderr=%q", rmp.stderr)
+		testing.expect_value(t, rmp.stdout, strings.concatenate({want_dep, "---\n", svc_doc}, context.temp_allocator))
+
+		p_f := write_tmp_str(t, dir, "patch.json", `[{"op":"replace","path":"/spec/replicas","value":4}]`); defer delete(p_f)
+		rp := invoke({"edit", "--patch", p_f, "--doc-where", `.kind == "Deployment"`, k8s_f}); defer run_out_destroy(&rp)
+		testing.expectf(t, rp.code == 0, "stderr=%q", rp.stderr)
+		testing.expect_value(t, rp.stdout, strings.concatenate({want_dep, "---\n", svc_doc}, context.temp_allocator))
+	}
+
+	// 3. NDJSON and JSONC multi-doc streams leave non-matching records byte-for-byte untouched.
+	{
+		nd_src :=
+			"{\"kind\":\"Deployment\",\"spec\":{\"replicas\":2}}\n" +
+			"{\"kind\":  \"Service\" ,  \"spec\": { \"type\": \"ClusterIP\" } }\n"
+		rnd := invoke_str({"edit", "--from", "ndjson", "--doc-where", `.kind == "Deployment"`, `.spec.replicas = 4`}, nd_src); defer run_out_destroy(&rnd)
+		testing.expectf(t, rnd.code == 0, "stderr=%q", rnd.stderr)
+		testing.expect_value(t, rnd.stdout,
+			"{\"kind\":\"Deployment\",\"spec\":{\"replicas\":4}}\n" +
+			"{\"kind\":  \"Service\" ,  \"spec\": { \"type\": \"ClusterIP\" } }\n")
+
+		jc_src :=
+			"/* dep */ {\"kind\":\"Deployment\",\"spec\":{\"replicas\":2}}\n" +
+			"/* svc */ { \"kind\" : \"Service\" , \"spec\" : { \"type\" : \"ClusterIP\" } }\n"
+		jc_f := write_tmp_str(t, dir, "stream.jsonc", jc_src); defer delete(jc_f)
+		rjc := invoke({"edit", "--doc-where", `.kind == "Deployment"`, `.spec.replicas = 4`, jc_f}); defer run_out_destroy(&rjc)
+		testing.expectf(t, rjc.code == 0, "stderr=%q", rjc.stderr)
+		testing.expect_value(t, rjc.stdout,
+			"/* dep */ {\"kind\":\"Deployment\",\"spec\":{\"replicas\":4}}\n" +
+			"/* svc */ { \"kind\" : \"Service\" , \"spec\" : { \"type\" : \"ClusterIP\" } }\n")
+	}
+
+	// 4. `--doc-where` with no matching docs leaves `-i` / `--check` clean, and invalid flags/exprs report expected errors.
+	{
+		f_no := write_tmp_str(t, dir, "svc.yaml", svc_doc); defer delete(f_no)
+		rchk := invoke({"edit", "--check", "--doc-where", `.kind == "Deployment"`, `.spec.replicas = 4`, f_no}); defer run_out_destroy(&rchk)
+		testing.expect_value(t, rchk.code, 0)
+
+		rcomp := invoke_str({"edit", "--doc-where", `[`, `.`}, `{}`); defer run_out_destroy(&rcomp)
+		testing.expect_value(t, rcomp.code, 3)
+
+		for bad in ([?][]string{
+			{"fmt", "--doc-where", `.a`},
+			{"edit", "--doc-where", "", `.`},
+			{"edit", "--doc-where", `.a`, "-s", `.`},
+			{"edit", "--doc-where", `.a`, "-R", `.`},
+		}) {
+			rb := invoke_str(bad, "{}\n"); defer run_out_destroy(&rb)
+			testing.expectf(t, rb.code == 2, "expected exit 2 for %v, got %d (stderr=%q)", bad, rb.code, rb.stderr)
+		}
+	}
+
+	// 5. `edit` (including `edit -s`) with `--out-yaml-schema` independently sets write dialect.
+	{
+		re := invoke_str({"edit", "--from", "yaml", "--yaml-schema", "core", "--out-yaml-schema", "1.1", `.tag = "yes"`}, "tag: v1\n"); defer run_out_destroy(&re)
+		testing.expectf(t, re.code == 0, "stderr=%q", re.stderr)
+		rchk := invoke_str({"fmt", "--from", "yaml", "--yaml-schema", "1.1", "--to", "json", "-c"}, re.stdout); defer run_out_destroy(&rchk)
+		testing.expectf(t, rchk.code == 0, "stderr=%q", rchk.stderr)
+		testing.expect_value(t, rchk.stdout, "{\"tag\":\"yes\"}\n")
+
+		rs := invoke_str({"edit", "-s", "--from", "yaml", "--yaml-schema", "core", "--out-yaml-schema", "1.1", `.[0].tag = "yes"`}, "tag: v1\n"); defer run_out_destroy(&rs)
+		testing.expectf(t, rs.code == 0, "stderr=%q", rs.stderr)
+		rchk_s := invoke_str({"fmt", "--from", "yaml", "--yaml-schema", "1.1", "--to", "json", "-c"}, rs.stdout); defer run_out_destroy(&rchk_s)
+		testing.expectf(t, rchk_s.code == 0, "stderr=%q", rchk_s.stderr)
+		testing.expect_value(t, rchk_s.stdout, "{\"tag\":\"yes\"}\n")
+	}
+}

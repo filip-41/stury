@@ -240,9 +240,8 @@ scans_keep_what_their_path_reaches :: proc(t: ^testing.T) {
 	testing.expect_value(t, bp, tape.Presence.Not_Loaded)
 }
 
-// Under `.Ragged` a path names a wide record's cell past the header's last by its 1-based position, and a header cell
-// of that name repeats it. A path takes the last of a repeated name, and the answers of several paths come in the
-// text's order.
+// Under `.Ragged` a path names a wide record's cell past the header's last by an unused 1-based position, never
+// overwriting a numeric header column like `"3"`, and the answers of several paths come in the text's order.
 @(test)
 scans_name_the_cells_past_the_header_by_place :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -250,8 +249,8 @@ scans_name_the_cells_past_the_header_by_place :: proc(t: ^testing.T) {
 	ragged := dsv.Options {
 		tolerate = {.Ragged},
 	}
-	paths := [][]tape.Step{{tape.Index(1), tape.Name("4")}, {tape.Index(0), tape.Name("3")}, {tape.Index(1), tape.Name("3")}}
-	want := []string{"7", "1", "6"}
+	paths := [][]tape.Step{{tape.Index(1), tape.Name("5")}, {tape.Index(1), tape.Name("4")}, {tape.Index(0), tape.Name("3")}, {tape.Index(1), tape.Name("3")}}
+	want := []string{"7", "6", "1", "4"}
 	for path, i in paths {
 		demand, _ := dsv.demand_of({path})
 		defer dsv.destroy(&demand)
@@ -261,12 +260,12 @@ scans_name_the_cells_past_the_header_by_place :: proc(t: ^testing.T) {
 		text, _ := text_of(&doc, node)
 		testing.expectf(t, err == nil && text == want[i], "path %d: %v %q", i, err, text)
 	}
-	many, _ := dsv.demand_of({paths[0], paths[1], paths[2]})
+	many, _ := dsv.demand_of({paths[0], paths[1], paths[2], paths[3]})
 	defer dsv.destroy(&many)
 	doc, err := dsv.scan(src, &many, .Csv, {}, ragged)
 	defer dsv.destroy(&doc)
 	testing.expect_value(t, err, nil)
-	for i in 0 ..< 3 {
+	for i in 0 ..< 4 {
 		node, _, _ := dsv.answer({&doc, nil}, i, 0)
 		text, _ := text_of(&doc, node)
 		testing.expectf(t, text == want[i], "path %d of many: %q", i, text)

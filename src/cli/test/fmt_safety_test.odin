@@ -234,3 +234,80 @@ cli_max_memory_grow_header_render_fmt_and_ratio_cap :: proc(t: ^testing.T) {
 		testing.expect(t, !strings.contains(rp_exp.stderr, "ratio"), rp_exp.stderr)
 	}
 }
+
+@(test)
+cli_yaml_merge_fmt_preserve_and_out_yaml_schema :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// `fmt --from yaml:merge` preserves `<<: *base` on YAML->YAML, while `--to json` expands merges.
+	merge_yml := "base: &base\n  x: 1\nchild:\n  <<: *base\n  y: 2\n"
+	{
+		ry := invoke_str({"fmt", "--from", "yaml:merge"}, merge_yml); defer run_out_destroy(&ry)
+		testing.expectf(t, ry.code == 0, "stderr=%q", ry.stderr)
+		testing.expect_value(t, ry.stdout, merge_yml)
+
+		ry2 := invoke_str({"fmt", "--from", "yaml:merge", "--to", "yaml"}, merge_yml); defer run_out_destroy(&ry2)
+		testing.expectf(t, ry2.code == 0, "stderr=%q", ry2.stderr)
+		testing.expect_value(t, ry2.stdout, merge_yml)
+
+		rj := invoke_str({"fmt", "--from", "yaml:merge", "--to", "json", "-c"}, merge_yml); defer run_out_destroy(&rj)
+		testing.expectf(t, rj.code == 0, "stderr=%q", rj.stderr)
+		testing.expect_value(t, rj.stdout, "{\"base\":{\"x\":1},\"child\":{\"y\":2,\"x\":1}}\n")
+
+		// Schema validation under `fmt --from yaml:merge --schema` still validates merged keys while preserving `<<: *base`.
+		sch := write_tmp_str(t, dir, "merge_sch.json", `{"type":"object","properties":{"child":{"type":"object","required":["x","y"]}}}`); defer delete(sch)
+		rs := invoke_str({"fmt", "--from", "yaml:merge", "--schema", sch}, merge_yml); defer run_out_destroy(&rs)
+		testing.expectf(t, rs.code == 0, "stderr=%q", rs.stderr)
+		testing.expect_value(t, rs.stdout, merge_yml)
+	}
+
+	// Independent `--out-yaml-schema core|json|1.1` overrides write dialect separately from read `--yaml-schema`.
+	{
+		// Read YAML 1.1 (`yes`/`no`/`0755`), write YAML 1.2 Core (`true`/`false`/`0o755`).
+		r11_to_core := invoke_str({"fmt", "--from", "yaml", "--yaml-schema", "1.1", "--out-yaml-schema", "core"}, "a: yes\nb: no\nc: 0755\n"); defer run_out_destroy(&r11_to_core)
+		testing.expectf(t, r11_to_core.code == 0, "stderr=%q", r11_to_core.stderr)
+		testing.expect_value(t, r11_to_core.stdout, "a: true\nb: false\nc: 0o755\n")
+		rback_core := invoke_str({"fmt", "--from", "yaml", "--yaml-schema", "core", "--to", "json", "-c"}, r11_to_core.stdout); defer run_out_destroy(&rback_core)
+		testing.expectf(t, rback_core.code == 0, "stderr=%q", rback_core.stderr)
+		testing.expect_value(t, rback_core.stdout, "{\"a\":true,\"b\":false,\"c\":493}\n")
+
+		// Vice versa: read YAML 1.2 Core (`yes`/`no` as strings), write YAML 1.1 (quoted `'yes'`/`'no'`).
+		rcore_to_11 := invoke_str({"fmt", "--from", "yaml", "--yaml-schema", "core", "--out-yaml-schema", "1.1"}, "a: yes\nb: no\nc: true\n"); defer run_out_destroy(&rcore_to_11)
+		testing.expectf(t, rcore_to_11.code == 0, "stderr=%q", rcore_to_11.stderr)
+		testing.expect_value(t, rcore_to_11.stdout, "a: 'yes'\nb: 'no'\nc: true\n")
+		// Re-reading the YAML 1.1 output under 1.1 preserves strings `"yes"`/`"no"` and boolean `true`.
+		rback := invoke_str({"fmt", "--from", "yaml", "--yaml-schema", "1.1", "--to", "json", "-c"}, rcore_to_11.stdout); defer run_out_destroy(&rback)
+		testing.expectf(t, rback.code == 0, "stderr=%q", rback.stderr)
+		testing.expect_value(t, rback.stdout, "{\"a\":\"yes\",\"b\":\"no\",\"c\":true}\n")
+
+		// Query mode `--to yaml --out-yaml-schema core` with `--yaml-schema 1.1`.
+		rq := invoke_str({"--from", "yaml", "--yaml-schema", "1.1", "--to", "yaml", "--out-yaml-schema", "core", "."}, "a: yes\nb: 0755\n"); defer run_out_destroy(&rq)
+		testing.expectf(t, rq.code == 0, "stderr=%q", rq.stderr)
+		testing.expect_value(t, rq.stdout, "a: true\nb: 0o755\n")
+
+		// Merge preservation with cross-dialect `--yaml-schema 1.1 --out-yaml-schema core`.
+		rm_cross := invoke_str({"fmt", "--from", "yaml", "--yaml-schema", "1.1", "--out-yaml-schema", "core"}, "base: &b\n  ok: yes\nchild:\n  <<: *b\n  mode: 0755\n"); defer run_out_destroy(&rm_cross)
+		testing.expectf(t, rm_cross.code == 0, "stderr=%q", rm_cross.stderr)
+		testing.expect_value(t, rm_cross.stdout, "base: &b\n  ok: true\nchild:\n  <<: *b\n  mode: 0o755\n")
+
+		// Usage errors for invalid values / non-YAML output.
+		for bad in ([?][]string{
+			{"fmt", "--from", "yaml", "--out-yaml-schema", "failsafe"},
+			{"fmt", "--from", "json", "--to", "json", "--out-yaml-schema", "core"},
+			{"check", "--from", "yaml", "--out-yaml-schema", "core"},
+			{"inspect", "--from", "yaml", "--out-yaml-schema", "core"},
+			{"--from", "yaml", "--out-yaml-schema", "core", "."},
+		}) {
+			rb := invoke_str(bad, "a: 1\n"); defer run_out_destroy(&rb)
+			testing.expectf(t, rb.code == 2, "expected exit 2 for %v, got %d (stderr=%q)", bad, rb.code, rb.stderr)
+		}
+	}
+
+	// `fmt --infer --to csv` forwards `infer = true` to CSV output options.
+	{
+		rcsv := invoke_str({"fmt", "--from", "json", "--infer", "--to", "csv"}, `[{"a":"","b":null,"c":"123","d":true}]`); defer run_out_destroy(&rcsv)
+		testing.expectf(t, rcsv.code == 0, "stderr=%q", rcsv.stderr)
+		testing.expect_value(t, rcsv.stdout, "a,b,c,d\n\"\",,\"123\",true\n")
+	}
+}

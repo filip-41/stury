@@ -170,6 +170,9 @@ validate_resolved_input_families :: proc(o: ^Options) -> string {
 	if .Yaml_Schema in o.cli_set && !to_is_family(o, .Yaml) {
 		if e := validate_input_family(o, "--yaml-schema", .Yaml, "YAML", "yaml", allow_null = false); e != "" { return e }
 	}
+	if .Out_Yaml_Schema in o.cli_set && !to_is_family(o, .Yaml) {
+		if e := validate_input_family(o, "--out-yaml-schema", .Yaml, "YAML", "yaml", allow_null = false); e != "" { return e }
+	}
 	Sheet_Flag :: struct {
 		flag: Cli_Flag,
 		name: string,
@@ -489,6 +492,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		}
 	}
 
+	has_dw := o.doc_where != nil
 	rules2 := [?]Rule{
 		{used_pos_args && !((cmd == .Run && !o.sql && !o.jsonpath && !o.xpath && !o.css) || (cmd == .Edit && !has_edit_patch)), "--args and --jsonargs only apply to jq query and jq edit"},
 		{(o.plan_out != "" || o.plan_file != "") && cmd != .Run, "--plan-out/--plan-file can only be used with query execution"},
@@ -508,6 +512,9 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.edit_docs_mode != .Default && cmd != .Edit, "--edit-docs only applies to edit"},
 		{cmd == .Edit && o.edit_docs_mode != .Default && o.slurp, "--edit-docs cannot be combined with --slurp"},
 		{cmd == .Edit && o.edit_docs_mode != .Default && o.raw_input, "--edit-docs cannot be combined with --raw-input"},
+		{has_dw && cmd != .Edit, "--doc-where only applies to edit"},
+		{cmd == .Edit && has_dw && o.slurp, "--doc-where cannot be combined with --slurp"},
+		{cmd == .Edit && has_dw && o.raw_input, "--doc-where cannot be combined with --raw-input"},
 		{o.has_range && cmd != .Fmt, "--range only applies to fmt"},
 		{cmd == .Fmt && o.has_range && o.to_render != .None, "--range cannot be combined with --to table or --to markdown"},
 		{cmd == .Fmt && o.has_range && o.has_to, "--range cannot be combined with --to format conversion"},
@@ -607,6 +614,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 			{"--unread-entities",                     .Unread_Entities in o.cli_set,                                {.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer}},
 			{"--non-finite",                          .Non_Finite in o.cli_set,                                     {.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer}},
 			{"--yaml-schema",                         o.yaml_schema_set,                                            {.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer, .Sample, .Odin}},
+			{"--out-yaml-schema",                     o.out_yaml_schema_set,                                        {.Root, .Fmt, .Edit, .Infer, .Sample}},
 			{"--sheet/--table/--range/--defined-name", o.sheet_in.selector != .Sheet,                               {.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer, .Sample, .Odin}},
 			{"--out-sheet",                           o.out_sheet != "",                                            {.Root, .Fmt}},
 			{"--xlsx-*",                              o.sheet_out_flags != {},                                      {.Root, .Fmt}},
@@ -782,6 +790,17 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 	}
 	if o.yaml_schema_set && !to_is_family(o, .Yaml) {
 		if e := validate_input_family(o, "--yaml-schema", .Yaml, "YAML", "yaml", allow_null = false); e != "" { return e }
+	}
+	if o.out_yaml_schema_set {
+		if o.to_render != .None || (o.has_to && !to_is_family(o, .Yaml)) {
+			return strings.clone("--out-yaml-schema requires YAML output (--to yaml or YAML input)", a)
+		}
+		if !o.has_to {
+			if cmd != .Fmt && cmd != .Edit {
+				return strings.clone("--out-yaml-schema requires YAML output (--to yaml)", a)
+			}
+			if e := validate_input_family(o, "--out-yaml-schema", .Yaml, "YAML", "yaml", allow_null = false); e != "" { return e }
+		}
 	}
 	if o.xinclude {
 		if e := validate_input_family(o, "--xinclude", .Xml, "XML", "xml", allow_null = false); e != "" { return e }

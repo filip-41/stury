@@ -533,7 +533,8 @@ engine_conditional_whole_sql_nulls_ndjson_and_csv :: proc(t: ^testing.T) {
 		}
 	}
 
-	// 3. CSV direct `Conditional_Whole`: `status != 'paid'` MUST drop empty (NULL) cells!
+	// 3. CSV direct `Conditional_Whole`: without `--infer`, unquoted empty cell `3,` is `""` (so `status != 'paid'` matches it as `3,""`).
+	// Under `--infer`, unquoted empty cell `3,` is NULL and dropped by `status != 'paid'`.
 	{
 		csv_src := "id,status\n1,paid\n2,open\n3,\n"
 		prog, cerr := sql.compile(`SELECT * FROM _ WHERE "status" != 'paid'`, {permissive = true})
@@ -555,7 +556,18 @@ engine_conditional_whole_sql_nulls_ndjson_and_csv :: proc(t: ^testing.T) {
 			emit                = {fn = byte_sink_emit, data = &out},
 		})
 		testing.expect_value(t, res.err, engine.Exec_Error.None)
-		testing.expect_value(t, string(out.buf[:]), "id,status\n2,open\n")
+		testing.expect_value(t, string(out.buf[:]), "id,status\n2,open\n3,\"\"\n")
+
+		// With `infer = true` on `read`, unquoted empty `3,` is NULL and dropped by SQL `status != 'paid'`.
+		out_inf := Byte_Sink{alloc = context.allocator}
+		defer delete(out_inf.buf)
+		res_inf := engine.execute(plan, &dec, transmute([]u8)csv_src, {
+			read          = {format = dsv.Dsv_Options{infer = true}},
+			coalesce_emit = true,
+			emit          = {fn = byte_sink_emit, data = &out_inf},
+		})
+		testing.expect_value(t, res_inf.err, engine.Exec_Error.None)
+		testing.expect_value(t, string(out_inf.buf[:]), `{"id":2,"status":"open"}`)
 	}
 
 	// 4. HTML `FROM ~css('li')`: both implicit `value` column and explicit `AS t(item)` work on scalar nodes.
@@ -731,7 +743,8 @@ conditional_compare_differential_parity_against_query_compare :: proc(t: ^testin
 		}
 	}
 
-	// 2. CSV direct `Conditional_Whole` (`eval_dsv_cmp_cell`) differential parity across string, empty quoted, and NULL cells.
+	// 2. CSV direct `Conditional_Whole` (`eval_dsv_cmp_cell`) differential parity across unquoted empty `""`, quoted `""`, and strings
+	// (and with `infer = true` where unquoted empty cell is NULL).
 	csv_rows := [?]string{
 		"0,",
 		`1,""`,
@@ -747,6 +760,92 @@ conditional_compare_differential_parity_against_query_compare :: proc(t: ^testin
 		strings.write_byte(&csv_sb, '\n')
 	}
 	csv_src := strings.to_string(csv_sb)
+
+	build_csv_cmp_expected :: proc(
+		t: ^testing.T,
+		h: ^query.Heap,
+		csv_rows: []string,
+		lit_v: query.Value,
+		op: query.Compare_Op,
+		sql_nulls: bool,
+		infer: bool,
+		sb: ^strings.Builder,
+	) {
+		any_match := false
+		for row in csv_rows {
+			row_doc_src := fmt.aprintf("id,v\n%s\n", row)
+			defer delete(row_doc_src)
+			read_opts := tape.Options{format = dsv.Dsv_Options{infer = infer}}
+			rdoc, rerr := engine.build(transmute([]u8)row_doc_src, dsv.Spec.Csv, read_opts)
+			testing.expect_value(t, rerr, tape.Error(nil))
+			root, _ := query.document_value(h, rdoc, owned = false)
+			elem, _ := query.element(h, root, 0)
+			cur, _ := query.member(h, elem, "v")
+			if cur.kind == .Absent { cur = query.NULL }
+			matched := false
+			if sql_nulls {
+				ct, lt := query.type_of(cur), query.type_of(lit_v)
+				if ct != .Null && ct != .Absent && lt != .Null && lt != .Absent {
+					if op == .Eq || op == .Ne {
+						eq, _ := query.equal(h, cur, lit_v)
+						matched = eq if op == .Eq else !eq
+					} else if ct == lt {
+						c, _ := query.compare(h, cur, lit_v, query.JSON_ORDER)
+						#partial switch op {
+						case .Lt: matched = c < 0
+						case .Le: matched = c <= 0
+						case .Gt: matched = c > 0
+						case .Ge: matched = c >= 0
+						}
+					}
+				}
+			} else {
+				if op == .Eq || op == .Ne {
+					eq, _ := query.equal(h, cur, lit_v)
+					matched = eq if op == .Eq else !eq
+				} else {
+					c, _ := query.compare(h, cur, lit_v, query.JSON_ORDER)
+					#partial switch op {
+					case .Lt: matched = c < 0
+					case .Le: matched = c <= 0
+					case .Gt: matched = c > 0
+					case .Ge: matched = c >= 0
+					}
+				}
+			}
+			query.release(h, cur)
+			query.release(h, elem)
+			query.release(h, root)
+			tape.destroy_document(&rdoc)
+			if !matched {
+				continue
+			}
+			if !infer {
+				if !any_match {
+					strings.write_string(sb, "id,v\n")
+					any_match = true
+				}
+				strings.write_string(sb, `0,""` if row == "0," else row)
+				strings.write_byte(sb, '\n')
+			} else {
+				comma := strings.index_byte(row, ',')
+				id_tok := row[:comma]
+				raw_v := row[comma + 1:]
+				strings.write_string(sb, `{"id":`)
+				strings.write_string(sb, id_tok)
+				strings.write_string(sb, `,"v":`)
+				if row == "0," {
+					strings.write_string(sb, "null}")
+				} else if row == `1,""` {
+					strings.write_string(sb, `""}`)
+				} else if row == `4,"a""b"` {
+					strings.write_string(sb, `"a\"b"}`)
+				} else {
+					fmt.sbprintf(sb, "%q}", raw_v)
+				}
+			}
+		}
+	}
 
 	for ls in ([3]struct{ jq_lit, sql_lit: string }{{"null", "NULL"}, {`""`, `''`}, {`"alpha"`, `'alpha'`}}) {
 		ldoc, lerr := engine.build(transmute([]u8)ls.jq_lit, engine.spec_of_id(.Json))
@@ -787,65 +886,26 @@ conditional_compare_differential_parity_against_query_compare :: proc(t: ^testin
 
 				want_sb := strings.builder_make()
 				defer strings.builder_destroy(&want_sb)
-				any_match := false
-				for row in csv_rows {
-					row_doc_src := fmt.aprintf("id,v\n%s\n", row)
-					defer delete(row_doc_src)
-					rdoc, rerr := engine.build(transmute([]u8)row_doc_src, dsv.Spec.Csv)
-					testing.expect_value(t, rerr, tape.Error(nil))
-					root, _ := query.document_value(&h, rdoc, owned = false)
-					elem, _ := query.element(&h, root, 0)
-					cur, _ := query.member(&h, elem, "v")
-					if cur.kind == .Absent { cur = query.NULL }
-					matched := false
-					if sql_nulls {
-						ct, lt := query.type_of(cur), query.type_of(lit_v)
-						if ct != .Null && ct != .Absent && lt != .Null && lt != .Absent {
-							if op_info.op == .Eq || op_info.op == .Ne {
-								eq, _ := query.equal(&h, cur, lit_v)
-								matched = eq if op_info.op == .Eq else !eq
-							} else if ct == lt {
-								c, _ := query.compare(&h, cur, lit_v, query.JSON_ORDER)
-								#partial switch op_info.op {
-								case .Lt: matched = c < 0
-								case .Le: matched = c <= 0
-								case .Gt: matched = c > 0
-								case .Ge: matched = c >= 0
-								}
-							}
-						}
-					} else {
-						if op_info.op == .Eq || op_info.op == .Ne {
-							eq, _ := query.equal(&h, cur, lit_v)
-							matched = eq if op_info.op == .Eq else !eq
-						} else {
-							c, _ := query.compare(&h, cur, lit_v, query.JSON_ORDER)
-							#partial switch op_info.op {
-							case .Lt: matched = c < 0
-							case .Le: matched = c <= 0
-							case .Gt: matched = c > 0
-							case .Ge: matched = c >= 0
-							}
-						}
-					}
-					query.release(&h, cur)
-					query.release(&h, elem)
-					query.release(&h, root)
-					tape.destroy_document(&rdoc)
-					if matched {
-						if !any_match {
-							strings.write_string(&want_sb, "id,v\n")
-							any_match = true
-						}
-						strings.write_string(&want_sb, row)
-						strings.write_byte(&want_sb, '\n')
-					}
-				}
+				build_csv_cmp_expected(t, &h, csv_rows[:], lit_v, op_info.op, sql_nulls, false, &want_sb)
 				// For jq non-Eq/Ne on NULL cells, `eval_dsv_cmp_cell` falls back to generic `exec_conditional_whole` which emits JSON unless `eval` is set.
 				if !sql_nulls && (op_info.op != .Eq && op_info.op != .Ne) {
 					continue
 				}
 				testing.expectf(t, string(out.buf[:]) == strings.to_string(want_sb), "csv sql=%v %s %s: got=%q want=%q", sql_nulls, op_info.sym, ls.jq_lit, string(out.buf[:]), strings.to_string(want_sb))
+
+				// With `infer = true`, `0,` is NULL and compares identically against `engine.build(..., {infer = true})`.
+				out_inf := Byte_Sink{alloc = context.allocator}
+				defer delete(out_inf.buf)
+				ires := engine.execute(&splan, &sdec, transmute([]u8)csv_src, {
+					read          = {format = dsv.Dsv_Options{infer = true}},
+					coalesce_emit = true,
+					emit          = {fn = byte_sink_emit, data = &out_inf},
+				})
+				testing.expect_value(t, ires.err, engine.Exec_Error.None)
+				iwant_sb := strings.builder_make()
+				defer strings.builder_destroy(&iwant_sb)
+				build_csv_cmp_expected(t, &h, csv_rows[:], lit_v, op_info.op, sql_nulls, true, &iwant_sb)
+				testing.expectf(t, string(out_inf.buf[:]) == strings.to_string(iwant_sb), "csv infer sql=%v %s %s: got=%q want=%q", sql_nulls, op_info.sym, ls.jq_lit, string(out_inf.buf[:]), strings.to_string(iwant_sb))
 			}
 		}
 	}

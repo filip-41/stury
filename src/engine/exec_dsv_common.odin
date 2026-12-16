@@ -59,13 +59,13 @@ dsv_slot_reset :: proc(s: ^Dsv_Slot) {
 }
 
 @(private)
-dsv_cell_is_null :: #force_inline proc "contextless" (ci: int, cells: []dsv.Cell) -> bool #no_bounds_check {
-	return ci < 0 || (cells[ci].lo == cells[ci].hi && !cells[ci].quoted)
+dsv_cell_is_null :: #force_inline proc "contextless" (ci: int, cells: []dsv.Cell, dspec := dsv.Spec.Tsv, infer := false) -> bool #no_bounds_check {
+	return ci < 0 || ((dspec != .Csv || infer) && cells[ci].lo == cells[ci].hi && !cells[ci].quoted)
 }
 
 @(private)
-dsv_cell_is_empty_str :: #force_inline proc "contextless" (ci: int, cells: []dsv.Cell) -> bool #no_bounds_check {
-	return ci >= 0 && cells[ci].lo == cells[ci].hi && cells[ci].quoted
+dsv_cell_is_empty_str :: #force_inline proc "contextless" (ci: int, cells: []dsv.Cell, dspec := dsv.Spec.Tsv, infer := false) -> bool #no_bounds_check {
+	return ci >= 0 && cells[ci].lo == cells[ci].hi && (cells[ci].quoted || (dspec == .Csv && !infer))
 }
 
 @(private)
@@ -277,6 +277,16 @@ append_dsv_cell_as_csv :: #force_inline proc(
 	quote_empty_string := false,
 ) -> runtime.Allocator_Error #no_bounds_check {
 	if dspec == .Csv {
+		if c.lo == c.hi {
+			if quote_empty_string {
+				buf_ensure(buf, 2) or_return
+				cur := len(buf^)
+				dst := raw_data(buf^)
+				dst[cur], dst[cur + 1] = '"', '"'
+				(^runtime.Raw_Dynamic_Array)(buf).len = cur + 2
+			}
+			return nil
+		}
 		if !c.quoted {
 			raw := src[c.lo:c.hi]
 			if in_delim == ',' {
@@ -289,16 +299,6 @@ append_dsv_cell_as_csv :: #force_inline proc(
 			return append_dsv_escaped(buf, string(raw), ',')
 		}
 		inner := src[c.lo:c.hi]
-		if len(inner) == 0 {
-			if quote_empty_string {
-				buf_ensure(buf, 2) or_return
-				cur := len(buf^)
-				dst := raw_data(buf^)
-				dst[cur], dst[cur + 1] = '"', '"'
-				(^runtime.Raw_Dynamic_Array)(buf).len = cur + 2
-			}
-			return nil
-		}
 		if c.has_esc || find_dsv_special(inner, ',') >= 0 {
 			// Original quoted slice is already RFC 4180 canonical with enclosing quotes and `""` escapes.
 			full := src[c.lo - 1 : c.hi + 1]
@@ -350,7 +350,7 @@ append_dsv_cell_as_json :: #force_inline proc(
 	scratch: ^[dynamic]u8,
 	infer := false,
 ) -> runtime.Allocator_Error #no_bounds_check {
-	if c.lo == c.hi && !c.quoted {
+	if c.lo == c.hi && !c.quoted && (dspec != .Csv || infer) {
 		buf_ensure(buf, 4) or_return
 		cur := len(buf^)
 		intrinsics.unaligned_store((^u32le)(&raw_data(buf^)[cur]), 0x6c6c756e) // "null"
@@ -382,8 +382,9 @@ append_dsv_cell_as_raw :: #force_inline proc(
 	c: dsv.Cell,
 	stack: []u8,
 	scratch: ^[dynamic]u8,
+	infer := false,
 ) -> runtime.Allocator_Error #no_bounds_check {
-	if c.lo == c.hi && !c.quoted {
+	if c.lo == c.hi && !c.quoted && (dspec != .Csv || infer) {
 		buf_ensure(buf, 4) or_return
 		cur := len(buf^)
 		intrinsics.unaligned_store((^u32le)(&raw_data(buf^)[cur]), 0x6c6c756e) // "null"
@@ -469,7 +470,7 @@ append_dsv_row_as_json_obj :: #force_inline proc(
 			cur += ln
 			cell := cells[ci]
 			clen := cell.hi - cell.lo
-			if clen == 0 {
+			if clen == 0 && (dspec != .Csv || infer) {
 				intrinsics.unaligned_store((^u32le)(&dst[cur]), 0x6c6c756e) // "null"
 				cur += 4
 			} else if infer && tape.infer_token(raw_src, u64(cell.lo), u32(clen)).kind != .String {
@@ -478,8 +479,10 @@ append_dsv_row_as_json_obj :: #force_inline proc(
 			} else {
 				dst[cur] = '"'
 				cur += 1
-				kernel.copy_short(&dst[cur], &raw_src[cell.lo], clen)
-				cur += clen
+				if clen > 0 {
+					kernel.copy_short(&dst[cur], &raw_src[cell.lo], clen)
+					cur += clen
+				}
 				dst[cur] = '"'
 				cur += 1
 			}

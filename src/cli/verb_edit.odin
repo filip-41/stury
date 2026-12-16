@@ -23,12 +23,16 @@ Edit_Part :: struct { span_idx: int, bytes: []u8, passthrough: bool }
 @(private = "file", optimization_mode = "favor_size")
 edit_record_slice :: proc(
 	o: ^Options, sh: ^Shared_Query_State, worker: ^Query_Worker,
+	dw: ^Edit_Doc_Where_State,
 	rec: []u8, span_idx: int, rlo: u64, strict_one: bool,
 	sp: engine.Spec, ro: tape.Options, disp: string, stderr_w: io.Writer,
 	alloc: runtime.Allocator, src: []u8, ci_rep: ^CI_Report, file_idx: int,
+	bguard: ^Locked_Allocator,
 	outs: ^[dynamic]Edit_Part, any_out, last_falsy: ^bool, unshared: ^[dynamic]engine.Edit_Unshare_Event,
 ) -> (exit_code: int, halted: bool) {
-	if !edit_docs_includes(o, span_idx) {
+	skip_doc, dw_hlt, dw_ec := edit_should_skip_doc(dw, o, span_idx, rec, sp, ro, disp, stderr_w, alloc, src, rlo, ci_rep, file_idx, bguard)
+	if dw_hlt || dw_ec != EXIT_OK { return dw_ec, dw_hlt }
+	if skip_doc {
 		cloned, cl_err := slice.clone(rec, alloc)
 		if cl_err != nil {
 			fmt.wprintln(stderr_w, "stury: error: out of memory")
@@ -142,6 +146,206 @@ edit_collect_record_spans :: proc(
 		return nil, false
 	}
 	return spans, true
+}
+
+@(private)
+Edit_Doc_Where_State :: struct {
+	active: bool,
+	prog:   ^jq.Program,
+	plan:   jq.Plan,
+	sh:     ^Shared_Query_State,
+	worker: ^Query_Worker,
+}
+
+@(private = "file")
+edit_compile_doc_where :: proc(o: ^Options, stderr_w: io.Writer, alloc: runtime.Allocator) -> (prog: ^jq.Program, ok: bool, code: int) {
+	dw_expr, has_dw := o.doc_where.?
+	if !has_dw { return nil, true, EXIT_OK }
+	dw_o := o^
+	dw_o.filter = dw_expr
+	dw_o.from_file = false
+	return compile_jq_cmd(&dw_o, stderr_w, alloc)
+}
+
+@(private)
+edit_doc_where_init :: proc(o: ^Options, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator) -> (dw: Edit_Doc_Where_State, ok: bool, code: int) {
+	if o.doc_where == nil { return {}, true, EXIT_OK }
+	prog, cok, ccode := edit_compile_doc_where(o, stderr_w, alloc)
+	if !cok { return {}, false, ccode }
+	plan := jq.analyze(prog, {}, alloc)
+	cfg := Render_Config{}
+	sh, serr := shared_query_init_jq(o, &cfg, prog, &plan, osink, stderr_w, alloc)
+	if serr != "" {
+		fmt.wprintf(stderr_w, "stury: error: %s\n", serr)
+		delete(serr, alloc)
+		jq.destroy_plan(&plan)
+		jq.destroy_program(prog)
+		return {}, false, EXIT_USAGE
+	}
+	worker, wok := new_query_worker(sh, alloc, true)
+	if !wok {
+		fmt.wprintln(stderr_w, "stury: error: out of memory")
+		shared_query_destroy(sh)
+		jq.destroy_plan(&plan)
+		jq.destroy_program(prog)
+		return {}, false, EXIT_RUNTIME
+	}
+	return Edit_Doc_Where_State{active = true, prog = prog, plan = plan, sh = sh, worker = worker}, true, EXIT_OK
+}
+
+@(private)
+edit_doc_where_destroy :: proc(dw: ^Edit_Doc_Where_State, fast_exit := false) {
+	if dw == nil || !dw.active || fast_exit { return }
+	free_query_worker(dw.worker)
+	shared_query_destroy(dw.sh)
+	jq.destroy_plan(&dw.plan)
+	jq.destroy_program(dw.prog)
+	dw^ = {}
+}
+
+@(private)
+edit_eval_doc_where :: proc(
+	dw: ^Edit_Doc_Where_State,
+	o: ^Options,
+	src: []u8,
+	sp: engine.Spec,
+	ro: tape.Options,
+	display: string,
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+	place_src: []u8 = nil,
+	place_off: u64 = 0,
+	ci_rep: ^CI_Report = nil,
+	doc_index := 0,
+	file_idx := 0,
+	bguard: ^Locked_Allocator = nil,
+) -> (matched, halted: bool, code: int) {
+	if dw == nil || !dw.active { return true, false, EXIT_OK }
+	no_snip := len(o.redact_paths) > 0
+	balloc := edit_budget_alloc(dw.sh, alloc)
+	dw_bguard := &dw.sh.budget_guard if (dw.sh != nil && o.budget.memory > 0) else bguard
+	doc, berr := engine.build(src, sp, ro, balloc)
+	if berr != nil {
+		if edit_budget_exceeded(dw_bguard, o, tape_err_is_alloc(berr)) {
+			edit_report_oom(ci_rep, stderr_w, display, o, dw_bguard, tape_err_is_alloc(berr))
+		} else {
+			_ = report_tape_error(ci_rep, stderr_w, display, berr, src, sp, false, place_src, place_off, no_snippet = no_snip)
+		}
+		return false, false, EXIT_RUNTIME
+	}
+	ev: Edit_Eval_Ctx
+	if !edit_eval_ctx_init(&ev, o, dw.sh, dw.worker, display, alloc, doc_idx = max(doc_index, 0), file_idx = file_idx) {
+		tape.destroy_document(&doc)
+		return false, false, EXIT_RUNTIME
+	}
+	defer edit_eval_ctx_destroy(&ev)
+
+	inp := query.NULL
+	if len(doc.nodes) > 0 {
+		st: query.Status
+		inp, st = query.document_value(&ev.h, doc, owned = true)
+		if st != .Ok {
+			tape.destroy_document(&doc)
+			edit_report_oom(ci_rep, stderr_w, display, o, dw_bguard, true)
+			return false, false, EXIT_RUNTIME
+		}
+	} else {
+		tape.destroy_document(&doc)
+	}
+
+	jrun: jq.Run
+	jq.run_init(&jrun, dw.sh.main_prog, &ev.h, ev.globs, &dw.worker.hooks, steps = int(min(o.budget.steps, u64(max(int)))))
+	defer jq.run_destroy(&jrun)
+
+	Pred_State :: struct { matched: bool }
+	ps := Pred_State{}
+	end := jq.run_value(&jrun, inp, proc(d: rawptr, v: query.Value, h_ptr: ^query.Heap) -> bool {
+		p := (^Pred_State)(d)
+		defer query.release(h_ptr, v)
+		vt := query.type_of(v)
+		if vt != .Null && vt != .False && vt != .Absent {
+			p.matched = true
+		}
+		return !p.matched
+	}, &ps)
+
+	if end == .Halted {
+		hs := jq.run_halt(&jrun)
+		if msg := stury.session_format_halt_text(&ev.h, hs, alloc, TOO_DEEP_TEXT); msg != "" {
+			_, _ = io.write_string(stderr_w, msg)
+			delete(msg, alloc)
+		}
+		return false, true, hs.code
+	}
+	if end != .Done && !(end == .Stopped && ps.matched) {
+		e := query.take_error(&ev.h)
+		if e.kind == .None && edit_budget_exceeded(dw_bguard, o, ev.h.tainted) {
+			query.destroy_error(&ev.h, &e)
+			edit_report_oom(ci_rep, stderr_w, display, o, dw_bguard, true)
+			return false, false, EXIT_RUNTIME
+		}
+		is_budget := e.kind == .Budget || e.kind == .Depth || (e.kind == .Memory && o.budget.memory > 0)
+		msg := jq.error_message(&ev.h, &e, alloc)
+		query.destroy_error(&ev.h, &e)
+		if ci_rep != nil {
+			_ = ci_report_push(ci_rep, {
+				code       = "edit.budget_exceeded" if is_budget else "edit.error",
+				rule_name  = "Edit budget exceeded" if is_budget else "Edit execution error",
+				level      = .Error,
+				file       = display,
+				detail_key = msg,
+				message    = msg,
+				exit_code  = EXIT_RUNTIME,
+			})
+		} else if is_budget {
+			fmt.wprintf(stderr_w, "stury: budget exceeded (%s): %s%s\n", display, msg, budget_flag_hint(o.budget, msg))
+		} else {
+			fmt.wprintf(stderr_w, "jq: error (at %s): %s\n", display, msg)
+		}
+		delete(msg, alloc)
+		return false, false, EXIT_RUNTIME
+	}
+	return ps.matched, false, EXIT_OK
+}
+
+@(private)
+edit_should_skip_doc :: proc(
+	dw: ^Edit_Doc_Where_State,
+	o: ^Options,
+	doc_idx: int,
+	rec: []u8,
+	sp: engine.Spec,
+	ro: tape.Options,
+	disp: string,
+	stderr_w: io.Writer,
+	alloc: runtime.Allocator,
+	place_src: []u8 = nil,
+	place_off: u64 = 0,
+	ci_rep: ^CI_Report = nil,
+	file_idx := 0,
+	bguard: ^Locked_Allocator = nil,
+	check_edit_docs := true,
+) -> (skip, halted: bool, code: int) {
+	if check_edit_docs && !edit_docs_includes(o, doc_idx) {
+		return true, false, EXIT_OK
+	}
+	if dw == nil || !dw.active {
+		return false, false, EXIT_OK
+	}
+	matched, hlt, ec := edit_eval_doc_where(dw, o, rec, sp, ro, disp, stderr_w, alloc, place_src, place_off, ci_rep, doc_index = doc_idx, file_idx = file_idx, bguard = bguard)
+	if hlt || ec != EXIT_OK {
+		return false, hlt, ec
+	}
+	return !matched, false, EXIT_OK
+}
+
+@(private)
+edit_diff_read_opts :: proc(o: ^Options, out_sp: engine.Spec, runner: ^tape.Runner) -> tape.Options {
+	out_ro := read_opts_of(o, out_sp, runner)
+	if out_e, ok_oe := engine.entry_of_spec(out_sp); ok_oe && out_e.family == .Yaml && o.out_yaml_schema_set {
+		out_ro.format = tape.Yaml_Options{dialect = o.out_yaml_schema}
+	}
+	return out_ro
 }
 
 @(private)
@@ -353,7 +557,8 @@ edit_run_doc :: proc(
 		vt := query.type_of(v)
 		last_falsy = (vt == .Null || vt == .False)
 		if i == 0 {
-			yopts := tape.Yaml_Options{dialect = o.yaml_schema} if o.yaml_schema_set else {}
+			out_ydialect, out_yset := effective_out_yaml_schema(o)
+			yopts := tape.Yaml_Options{dialect = out_ydialect} if out_yset else {}
 			cres, cerr := engine.reconcile_edit(&ev.h, ov, v, sp, eopts, balloc, yopts)
 			if cerr != nil {
 				engine.destroy_commit_result(&cres)
@@ -776,6 +981,7 @@ edit_one_file :: proc(
 	ci_rep: ^CI_Report = nil,
 	file_idx := 0,
 	ip_batch: ^In_Place_Batch = nil,
+	dw: ^Edit_Doc_Where_State = nil,
 ) -> (code: int, open_err, halted, io_fatal: bool) {
 	if walk_report_unlisted(o, p, stderr_w) { return EXIT_OK, true, false, false }
 	disp := "<stdin>" if p == "-" else p
@@ -818,6 +1024,13 @@ edit_one_file :: proc(
 			return EXIT_RUNTIME, false, false, false
 		}
 		defer if fm_eff_owned { delete(fm_eff, balloc) }
+		skip_fm, dw_hlt, dw_ec := edit_should_skip_doc(dw, o, 0, fm_eff, fm_sp, fm_ro, disp, stderr_w, alloc, nil if fm_eff_owned else src, 0 if fm_eff_owned else u64(fm.fm_lo), ci_rep, file_idx, bguard, check_edit_docs = false)
+		if dw_hlt || dw_ec != EXIT_OK { return dw_ec, false, dw_hlt, false }
+		if skip_fm {
+			any_out^ = true
+			out_code := commit_file_output(o, p, disp, src, src, "would change", osink, stderr_w, alloc, changed, ci_rep, "edit.changed", "File would change under edit", false, iv = &v, ip = {batch = ip_batch})
+			return out_code, false, false, out_code == EXIT_USAGE && osink.failed
+		}
 		parts, lf, hlt, ec := edit_run_doc(o, sh, worker, fm_eff, fm_sp, fm_ro, true, disp, stderr_w, alloc, nil if fm_eff_owned else src, 0 if fm_eff_owned else u64(fm.fm_lo), ci_rep, doc_index = 0, unshared_out = &unshared, file_idx = file_idx)
 		defer {
 			for pt in parts { delete(pt, alloc) }
@@ -895,7 +1108,19 @@ edit_one_file :: proc(
 		if o.raw_input {
 			ed, hlt, ec = edit_raw_file(o, sh, worker, src, disp, stderr_w, any_out, last_falsy, alloc, ci_rep, file_idx = file_idx)
 		} else if use_tabular_edit {
-			ed, hlt, ec = edit_tabular_file(o, sh, worker, src, sp, ro, disp, stderr_w, any_out, last_falsy, alloc, ci_rep, file_idx = file_idx)
+			skip_tab, dw_hlt, dw_ec := edit_should_skip_doc(dw, o, 0, src, sp, ro, disp, stderr_w, alloc, ci_rep = ci_rep, file_idx = file_idx, bguard = bguard, check_edit_docs = false)
+			if dw_hlt || dw_ec != EXIT_OK { return dw_ec, false, dw_hlt, false }
+			if skip_tab {
+				any_out^ = true
+				cl_ed, cl_err := slice.clone(src, alloc)
+				if cl_err != nil {
+					edit_report_oom(ci_rep, stderr_w, disp, o, bguard, true)
+					return EXIT_RUNTIME, false, false, false
+				}
+				ed, hlt, ec = cl_ed, false, EXIT_OK
+			} else {
+				ed, hlt, ec = edit_tabular_file(o, sh, worker, src, sp, ro, disp, stderr_w, any_out, last_falsy, alloc, ci_rep, file_idx = file_idx)
+			}
 		} else {
 			ed, hlt, ec = edit_slurp_records(o, sh, worker, src, sp, fr, ro, disp, stderr_w, any_out, last_falsy, alloc, ci_rep, &unshared, &in_doc_count, &out_doc_count, file_idx = file_idx)
 		}
@@ -979,7 +1204,7 @@ edit_one_file :: proc(
 			rec := rec_slices[span_idx]
 			rlo := spans[span_idx].lo
 			rc.idx += 1
-			ec, hlt := edit_record_slice(o, sh, worker, rec, span_idx, rlo, o.edit_docs_mode == .Selected, sp, ro, disp, stderr_w, alloc, src, ci_rep, file_idx, &outs, any_out, last_falsy, &unshared)
+			ec, hlt := edit_record_slice(o, sh, worker, dw, rec, span_idx, rlo, o.edit_docs_mode == .Selected, sp, ro, disp, stderr_w, alloc, src, ci_rep, file_idx, bguard, &outs, any_out, last_falsy, &unshared)
 			if hlt { return ec, false, true, false }
 			if ec != EXIT_OK { return ec, false, false, false }
 		}
@@ -1012,7 +1237,7 @@ edit_one_file :: proc(
 				delete(outs)
 			}
 			for spn, sp_idx in recs {
-				ec, hlt := edit_record_slice(o, sh, worker, src[spn.lo:spn.end], sp_idx, spn.lo, strict_one, sp, ro, disp, stderr_w, alloc, src, ci_rep, file_idx, &outs, any_out, last_falsy, &unshared)
+				ec, hlt := edit_record_slice(o, sh, worker, dw, src[spn.lo:spn.end], sp_idx, spn.lo, strict_one, sp, ro, disp, stderr_w, alloc, src, ci_rep, file_idx, bguard, &outs, any_out, last_falsy, &unshared)
 				if hlt { return ec, false, true, false }
 				if ec != EXIT_OK { return ec, false, false, false }
 			}
@@ -1062,14 +1287,26 @@ edit_one_file :: proc(
 			delete(msg, alloc)
 			return EXIT_RUNTIME, false, false, false
 		}
-		parts, lf, hlt, ec := edit_run_doc(o, sh, worker, src, sp, ro, true, disp, stderr_w, alloc, ci_rep = ci_rep, unshared_out = &unshared, file_idx = file_idx)
-		defer delete(parts)
-		if hlt { return ec, false, true, false }
-		if ec != EXIT_OK || len(parts) == 0 {
-			return ec if ec != EXIT_OK else EXIT_RUNTIME, false, false, false
+		skip_single, dw_hlt, dw_ec := edit_should_skip_doc(dw, o, 0, src, sp, ro, disp, stderr_w, alloc, ci_rep = ci_rep, file_idx = file_idx, bguard = bguard, check_edit_docs = false)
+		if dw_hlt || dw_ec != EXIT_OK { return dw_ec, false, dw_hlt, false }
+		if skip_single {
+			cl_ed, cl_err := slice.clone(src, alloc)
+			if cl_err != nil {
+				edit_report_oom(ci_rep, stderr_w, disp, o, bguard, true)
+				return EXIT_RUNTIME, false, false, false
+			}
+			any_out^ = true
+			edited = cl_ed
+		} else {
+			parts, lf, hlt, ec := edit_run_doc(o, sh, worker, src, sp, ro, true, disp, stderr_w, alloc, ci_rep = ci_rep, unshared_out = &unshared, file_idx = file_idx)
+			defer delete(parts)
+			if hlt { return ec, false, true, false }
+			if ec != EXIT_OK || len(parts) == 0 {
+				return ec if ec != EXIT_OK else EXIT_RUNTIME, false, false, false
+			}
+			any_out^, last_falsy^ = true, lf
+			edited = parts[0]
 		}
-		any_out^, last_falsy^ = true, lf
-		edited = parts[0]
 	}
 
 	edit_emit_unshare_notes(unshared[:], disp, stderr_w, ci_rep, alloc)
@@ -1124,7 +1361,7 @@ edit_emit_diff_preview :: proc(
 	}
 	da, ok_da := build_diff_document(o, src, disp, in_sp, in_fr, ro, stderr_w, alloc, force_array = force_array)
 	defer if ok_da { diff_doc_destroy(&da) }
-	db, ok_db := build_diff_document(o, edited, disp, out_sp, out_fr, read_opts_of(o, out_sp, runner), stderr_w, alloc, force_array = force_array)
+	db, ok_db := build_diff_document(o, edited, disp, out_sp, out_fr, edit_diff_read_opts(o, out_sp, runner), stderr_w, alloc, force_array = force_array)
 	defer if ok_db { diff_doc_destroy(&db) }
 	if ok_da && ok_db {
 		if dr, derr := engine.diff_documents(&da.doc, &db.doc, {facts = include_facts, max_depth = int(o.budget.depth)}, alloc); derr == nil {

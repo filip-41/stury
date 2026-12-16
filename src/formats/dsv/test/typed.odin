@@ -74,8 +74,9 @@ cells_empty_and_quoted_rules :: proc(t: ^testing.T) {
 	small: []Cell_Row
 	testkit.expect_typed_refusal(t, read_rows("small\n+7\n", &small), .Expected_Integer, 6)
 
-	// 2. Unquoted empty cell is absent; quoted `""` is present and empty.
-	testing.expect_value(t, read_rows("id,name,may,text\n,,,\n,\"\",,\"\"\n", &rows), nil)
+	// 2. Without `infer`, unquoted empty CSV cell is `""` (empty string); under `infer`, it is absent (`null`), while `""` is empty string.
+	infer_opts := dsv.Options{format = dsv.Dsv_Options{infer = true}}
+	testing.expect_value(t, read_rows("id,name,may,text\n,,,\n,\"\",,\"\"\n", &rows, opts = infer_opts), nil)
 	if testing.expect_value(t, len(rows), 2) {
 		testing.expect_value(t, rows[0].id, 0)
 		_, some0 := rows[0].text.?
@@ -85,12 +86,13 @@ cells_empty_and_quoted_rules :: proc(t: ^testing.T) {
 		_, some1 := rows[1].may.?
 		testing.expect(t, !some1)
 	}
+	testkit.expect_typed_refusal(t, read_rows("id,name,may,text\n,,,\n", &rows), .Expected_Integer, 17)
 
-	// 3. Absent cells keep new-row defaults; quoted numbers and doubled quotes decode identically borrowed or copied.
+	// 3. Absent cells (under `infer`) keep new-row defaults; quoted numbers and doubled quotes decode identically borrowed or copied.
 	Pair :: struct { a: i64, b: string }
 	pairs := make([]Pair, 2, context.temp_allocator)
 	pairs[0], pairs[1] = {7, "kept"}, {8, "kept"}
-	testing.expect_value(t, read_rows("a,b\n,x\n3,\n", &pairs), nil)
+	testing.expect_value(t, read_rows("a,b\n,x\n3,\n", &pairs, opts = infer_opts), nil)
 	if testing.expect_value(t, len(pairs), 2) {
 		testing.expect_value(t, pairs[0], Pair{0, "x"})
 		testing.expect_value(t, pairs[1], Pair{3, ""})
@@ -213,14 +215,18 @@ a_wide_record_names_its_cells_by_position :: proc(t: ^testing.T) {
 	// A cell no field names is refused when the read asks for it.
 	e := read_rows("a\n1,2\n", &rows, {refuse_unknown = true}, opts)
 	testkit.expect_typed_refusal(t, e, .Unknown_Field, 2)
-	// A header cell of that name repeats the position, so the duplicate policy decides the wide record's cell.
+	// A numeric header cell (`"3"`) is never overwritten by trailing ragged cells; extra cells use unused positions (`"4"`, ...).
 	src := "3,a\n1,2\n4,5,6\n"
 	testing.expect_value(t, read_rows(src, &rows, opts = opts), nil)
-	testing.expect(t, len(rows) == 2 && rows[0].three == 1 && rows[1].three == 6)
-	first := opts
-	first.dups = .First
-	testing.expect_value(t, read_rows(src, &rows, opts = first), nil)
 	testing.expect(t, len(rows) == 2 && rows[0].three == 1 && rows[1].three == 4)
+	Row4 :: struct {
+		a:     i64,
+		three: i64 `csv:"3"`,
+		four:  i64 `csv:"4"`,
+	}
+	rows4: []Row4
+	testing.expect_value(t, read_rows(src, &rows4, opts = opts), nil)
+	testing.expect(t, len(rows4) == 2 && rows4[0].three == 1 && rows4[0].four == 0 && rows4[1].three == 4 && rows4[1].four == 6)
 	// A refused cell of a wide record names the position as the field.
 	maps: []map[string]i64
 	e = read_rows("rap\r\n1,x\r\n", &maps, opts = opts)
@@ -302,8 +308,9 @@ a_required_field_refuses_at_the_header_or_the_cell :: proc(t: ^testing.T) {
 	e = read_rows("b\n\"", &rows)
 	f, is_fault := e.(tape.Fault)
 	testing.expectf(t, is_fault && f.kind != .Refused, "got %v", e)
-	// An empty cell of a required column is absent.
-	e = read_rows("b,a\nx,1\ny,\n", &rows, {path = &path})
+	// An empty cell of a required column is absent under `infer = true`.
+	infer_opts := dsv.Options{format = dsv.Dsv_Options{infer = true}}
+	e = read_rows("b,a\nx,1\ny,\n", &rows, {path = &path}, infer_opts)
 	testkit.expect_typed_refusal(t, e, .Missing_Field, 10)
 	testkit.expect_path(t, path[:], {1, "a"})
 	// In either order of the columns a present cell reads.
@@ -326,17 +333,23 @@ list_and_map_rows :: proc(t: ^testing.T) {
 		testing.expect_value(t, lists[1][1], "")
 	}
 	maybes: [][]Maybe(i32)
-	testing.expect_value(t, read_rows("1,\n", &maybes, opts = {format = dsv.Dsv_Options{no_header = true}}), nil)
+	testing.expect_value(t, read_rows("1,\n", &maybes, opts = {format = dsv.Dsv_Options{no_header = true, infer = true}}), nil)
 	if testing.expect_value(t, len(maybes), 1) && testing.expect_value(t, len(maybes[0]), 2) {
 		_, some := maybes[0][1].?
 		testing.expect(t, !some)
 	}
 	maps: []map[string]string
-	testing.expect_value(t, read_rows("a,\"b\"\"\"\n1,\n", &maps), nil)
+	testing.expect_value(t, read_rows("a,\"b\"\"\"\n1,\n", &maps, opts = {format = dsv.Dsv_Options{infer = true}}), nil)
 	if testing.expect_value(t, len(maps), 1) {
 		testing.expect_value(t, maps[0]["a"], "1")
 		_, has := maps[0][`b"`]
 		testing.expect(t, !has)
+	}
+	// Without `infer`, an unquoted empty CSV cell is present as `""`.
+	testing.expect_value(t, read_rows("a,\"b\"\"\"\n1,\n", &maps), nil)
+	if testing.expect_value(t, len(maps), 1) {
+		val, has := maps[0][`b"`]
+		testing.expect(t, has && val == "")
 	}
 	ints: []map[string]i64
 	path := make([dynamic]tape.Step, context.temp_allocator)
@@ -437,13 +450,14 @@ a_text_with_no_record_empties_the_target :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(rows), 0)
 }
 
-// An unquoted empty cell is absent whatever holds it, so a map has no entry for it and a required column refuses it.
+// Under `infer = true`, an unquoted empty cell is absent, so a map has no entry for it and a required column refuses it.
 @(test)
 an_absent_cell_leaves_no_entry_and_fails_a_required_column :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	defer free_all(context.temp_allocator)
+	infer_opts := dsv.Options{format = dsv.Dsv_Options{infer = true}}
 	maps: []map[string]i64
-	testing.expect_value(t, read_rows("a,b\n1,\n,2\n", &maps), nil)
+	testing.expect_value(t, read_rows("a,b\n1,\n,2\n", &maps, opts = infer_opts), nil)
 	if testing.expect_value(t, len(maps), 2) {
 		_, has_b := maps[0]["b"]
 		_, has_a := maps[1]["a"]
@@ -452,10 +466,10 @@ an_absent_cell_leaves_no_entry_and_fails_a_required_column :: proc(t: ^testing.T
 	}
 	rows: []Required_Row
 	path := make([dynamic]tape.Step, context.temp_allocator)
-	e := read_rows("b,a\nx,\ny,1\n", &rows, {path = &path})
+	e := read_rows("b,a\nx,\ny,1\n", &rows, {path = &path}, infer_opts)
 	testkit.expect_typed_refusal(t, e, .Missing_Field, 6)
 	testkit.expect_path(t, path[:], {0, "a"})
-	e = read_rows("a,b\n1,x\n,y\n", &rows, {path = &path})
+	e = read_rows("a,b\n1,x\n,y\n", &rows, {path = &path}, infer_opts)
 	testkit.expect_typed_refusal(t, e, .Missing_Field, 8)
 	testkit.expect_path(t, path[:], {1, "a"})
 }

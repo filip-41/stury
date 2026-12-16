@@ -10,9 +10,10 @@ import "stury:lib/ops/build"
 // The token of the cell from `field_lo` to `hi` with role `role`: its span, kind and spelling. `esc` says the span
 // holds a TSV backslash or a CSV `""`. `lax` says it holds an ill-formed sequence that `.Invalid_Utf8` tolerated,
 // whose decode may be longer than its span. A CSV cell is quoted when its first byte is a quote. A quote at any other
-// byte is refused or, under `.Bare_Quote`, is a cell byte. An empty value cell is null. Under `infer` a value cell that
-// needs no decode and is `true`, `false` or a JSON number has that kind. With `quoted` false no quote has been read, so
-// no cell is quoted.
+// byte is refused or, under `.Bare_Quote`, is a cell byte. An empty value cell is null for TSV/Plain, and for CSV only
+// under `infer` (otherwise unquoted empty CSV cells are empty strings `""`). Under `infer` a value cell that needs no
+// decode and is `true`, `false` or a JSON number has that kind. With `quoted` false no quote has been read, so no cell
+// is quoted.
 @(private)
 cell_token :: #force_inline proc "contextless" ($S: Spec, base: [^]u8, field_lo, hi: int, esc, lax: bool, role: tape.Role, infer, quoted: bool) -> tape.Token {
 	spelling := tape.SPELLING_DECODE | tape.SPELLING_LAX if lax else 0
@@ -30,18 +31,25 @@ cell_token :: #force_inline proc "contextless" ($S: Spec, base: [^]u8, field_lo,
 		}
 	}
 	kind := tape.Kind.String
-	if role == .Value && hi == field_lo {
-		kind = .Null
-	} else if role == .Value && infer && spelling == 0 {
-		c := base[lo]
-		if c - '0' <= 9 || c == '-' {
-			return infer_cell(base, u64(lo), u32(n))
+	if role == .Value {
+		when S == .Csv {
+			if !infer {
+				return {u64(lo), u32(n), .String, .Value, spelling}
+			}
 		}
-		if c == 't' && n == 4 && intrinsics.unaligned_load((^u32le)(base[lo:])) == 0x65757274 {
-			return {u64(lo), 4, .True, .Value, 0}
-		}
-		if c == 'f' && n == 5 && intrinsics.unaligned_load((^u32le)(base[lo:])) == 0x736c6166 && base[lo + 4] == 'e' {
-			return {u64(lo), 5, .False, .Value, 0}
+		if hi == field_lo {
+			kind = .Null
+		} else if infer && spelling == 0 {
+			c := base[lo]
+			if c - '0' <= 9 || c == '-' {
+				return infer_cell(base, u64(lo), u32(n))
+			}
+			if c == 't' && n == 4 && intrinsics.unaligned_load((^u32le)(base[lo:])) == 0x65757274 {
+				return {u64(lo), 4, .True, .Value, 0}
+			}
+			if c == 'f' && n == 5 && intrinsics.unaligned_load((^u32le)(base[lo:])) == 0x736c6166 && base[lo + 4] == 'e' {
+				return {u64(lo), 5, .False, .Value, 0}
+			}
 		}
 	}
 	return {u64(lo), u32(n), kind, role, spelling}
@@ -65,7 +73,16 @@ infer_cell :: #force_no_inline proc "contextless" (base: [^]u8, lo: u64, n: u32)
 // below the header's width.
 @(private)
 put_key :: #force_inline proc "contextless" ($PAST: bool, w: ^Pass($S, $H, $LAX, $C), hs: ^hook.Regs, cells: int, field_lo, hi: int, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> (a: hook.Action, lo: u64, n: u32) {
-	k := column_key(w.keys, cells) when PAST else key_at(w.keys, cells)
+	k: tape.Token
+	when PAST {
+		when .Unkeyed in C {
+			k = column_key(nil, w.keys, cells, S)
+		} else {
+			k = column_key(w.head_src, w.keys, cells, S)
+		}
+	} else {
+		k = key_at(w.keys, cells)
+	}
 	// The kind and role are constants, so a hook that tells tokens apart by them folds its whole call away for a key.
 	return emit(w, hs, k.lo, k.n, .String, .Key, k.spelling, on), u64(field_lo), u32(hi - field_lo)
 }
@@ -114,26 +131,100 @@ put_cell :: #force_inline proc "contextless" (w: ^Pass($S, $H, $LAX, $C), opts: 
 }
 
 // `keys[i]` with no bounds check, for a caller that has proven `i < len(keys)`.
-@(private = "file")
+@(private)
 key_at :: #force_inline proc "contextless" (keys: []tape.Token, i: int) -> tape.Token #no_bounds_check {
 	return keys[i]
 }
 
 // The `Key` token of column `c`: its header cell, or for a column past the header's last, which only `.Ragged` reads, a
-// key whose `lo` is the 1-based position and holds no bytes of the text.
+// key whose `lo` is a 1-based position that avoids colliding with any numeric header name and holds no bytes of the text.
 @(private)
-column_key :: #force_inline proc "contextless" (keys: []tape.Token, c: int) -> tape.Token {
+column_key :: #force_inline proc "contextless" (head_src: []u8, keys: []tape.Token, c: int, spec: Spec) -> tape.Token {
 	if c < len(keys) {
 		return key_at(keys, c)
 	}
-	return placed_key(c)
+	return placed_key_in(head_src, keys, c, spec)
 }
 
-// The key of column `c` past the header's last, out of line because only `.Ragged` reads one. Its `lo` is the 1-based
-// position, not an offset. `SPELLING_PLACED` with `n` 0 tells every reader this, so it never reads as text bytes.
+// Parses a positive base-10 integer without leading zeros from `s`, or returns `(0, false)`.
+@(private = "file")
+parse_pos_col_num :: #force_inline proc "contextless" (s: []u8) -> (u64, bool) #no_bounds_check {
+	if len(s) == 0 || len(s) > 20 || s[0] < '1' || s[0] > '9' {
+		return 0, false
+	}
+	v := u64(0)
+	for b in s {
+		if b < '0' || b > '9' {
+			return 0, false
+		}
+		d := u64(b - '0')
+		if v > (max(u64) - d) / 10 {
+			return 0, false
+		}
+		v = v * 10 + d
+	}
+	return v, true
+}
+
+// Whether any non-placed header key in `keys` (whose bytes live in `head_src`) decodes to integer `target`.
+@(private = "file")
+header_has_num :: proc "contextless" (head_src: []u8, keys: []tape.Token, target: u64, spec: Spec) -> bool #no_bounds_check {
+	if raw_data(head_src) == nil {
+		return false
+	}
+	buf: [24]u8 = ---
+	for k in keys {
+		if k.n == 0 || k.spelling & tape.SPELLING_PLACED != 0 {
+			continue
+		}
+		if k.lo + u64(k.n) > u64(len(head_src)) {
+			continue
+		}
+		if k.spelling & tape.SPELLING_DECODE == 0 {
+			if v, ok := parse_pos_col_num(head_src[k.lo:][:k.n]); ok && v == target {
+				return true
+			}
+			continue
+		}
+		s: string
+		ok: bool
+		switch spec {
+		case .Csv:   s, ok = decode_cell(head_src, k, buf[:], .Csv)
+		case .Tsv:   s, ok = decode_cell(head_src, k, buf[:], .Tsv)
+		case .Plain: s, ok = decode_cell(head_src, k, buf[:], .Plain)
+		}
+		if ok {
+			if v, num_ok := parse_pos_col_num(transmute([]u8)s); num_ok && v == target {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Advances `cand` past any positive integer already claimed by a header key in `keys`.
+@(private)
+placed_key_next :: proc "contextless" (head_src: []u8, keys: []tape.Token, cand: u64, spec: Spec) -> u64 {
+	v := cand
+	for header_has_num(head_src, keys, v, spec) {
+		v += 1
+	}
+	return v
+}
+
+// The key of column `c` past the header's last, out of line because only `.Ragged` reads one. Its `lo` is a 1-based
+// position (not an offset) chosen to never collide with any existing numeric header name. `SPELLING_PLACED` with `n` 0
+// tells every reader this, so it never reads as text bytes.
 @(private = "file", cold)
-placed_key :: #force_no_inline proc "contextless" (c: int) -> tape.Token {
-	return {u64(c + 1), 0, .String, .Key, tape.SPELLING_DECODE | tape.SPELLING_PLACED}
+placed_key_in :: #force_no_inline proc "contextless" (head_src: []u8, keys: []tape.Token, c: int, spec: Spec) -> tape.Token {
+	cand := u64(len(keys) + 1)
+	for step := len(keys); step <= c; step += 1 {
+		cand = placed_key_next(head_src, keys, cand, spec)
+		if step < c {
+			cand += 1
+		}
+	}
+	return {cand, 0, .String, .Key, tape.SPELLING_DECODE | tape.SPELLING_PLACED}
 }
 
 // A run of a record's cells in the block at `pos` of the text at `base`. `d` holds the delimiters that end the run's

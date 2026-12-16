@@ -349,8 +349,8 @@ record_cells_take_the_inferred_kinds :: proc(t: ^testing.T) {
 	}
 }
 
-// Under `.Ragged` a record wider than the header names its cells past the header's last by position, and a header cell
-// of that name takes the same path, which reads the record's last cell of it.
+// Under `.Ragged` a record wider than the header names its cells past the header's last by position, skipping numeric
+// header names so an existing column `"3"` is never overwritten by extra trailing cells.
 @(test)
 records_name_the_cells_past_the_header_by_place :: proc(t: ^testing.T) {
 	testkit.deadline(t)
@@ -363,7 +363,7 @@ records_name_the_cells_past_the_header_by_place :: proc(t: ^testing.T) {
 	for c in ([]struct {
 			name: string,
 			want: [2]string,
-		}{{"4", {"", "7"}}, {"3", {"1", "6"}}, {"b", {"2", "5"}}}) {
+		}{{"5", {"", "7"}}, {"4", {"", "6"}}, {"3", {"1", "4"}}, {"b", {"2", "5"}}}) {
 		r := dsv.records_open(src, .Lines, .Csv, opts)
 		defer tape.destroy_records(&r)
 		n := dsv.records_find(&r, []tape.Step{tape.Name(c.name)}, out[:], answers[:])

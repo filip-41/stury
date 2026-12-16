@@ -308,7 +308,7 @@ build_walk :: #force_inline proc(src: []u8, $S: Spec, $LAX: bool, opts: Options,
 		}
 		root_close, err, tolerated := walk_text(src, S, LAX, p, ops_build.rows_of(h), regs, a, ctx, ops_build.builder_hook_rows, &head, opts.budget.steps)
 		if err == nil && len(head.keys) > 0 {
-			err = store_header(h, a, head)
+			err = store_header(h, a, head, src, S)
 		}
 		return root_close, repeat_first(err, src, S, p, head.keys, opts, a), tolerated
 	}

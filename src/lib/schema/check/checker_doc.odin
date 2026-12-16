@@ -327,7 +327,7 @@ walk_document_node_impl :: #force_inline proc($XML: bool, h: ^Checker, doc: ^tap
 					regs.b = u64(uintptr(&h.plan.solo[2 * int(wc_rec.meta) + 1]))
 				}
 			}
-			if !skip_xsi && !(h.sp > 0 && .Is_Factored in h.frames[h.sp - 1].flags) {
+			if !skip_xsi && h.capture_depth == 0 && regs.b != 0 && regs.b != u64(uintptr(&DEAD_RECORD)) && !(h.sp > 0 && .Is_Factored in h.frames[h.sp - 1].flags) {
 				target_rec := (^Record)(uintptr(regs.b) - size_of(Record))
 				if handled, stop_now := xml_check_node_xsi(h, cur_doc, node, n, target_rec, regs); stop_now {
 					return true, false
@@ -475,49 +475,51 @@ walk_document_node_impl :: #force_inline proc($XML: bool, h: ^Checker, doc: ^tap
 					return open_doc_container(h, r, cur_doc, node, n.kind == .Object, pre_nf, pre_sp, sl, is_heap, sn, owns_doc)
 				}
 
-				rec := (^Record)(uintptr(regs.b) - size_of(Record))
-				eff := rec
-				if .Held in eff.flags && (h.sink == nil || h.quiet) {
-					eff, _ = redirect_held(h.plan, eff, n.kind, true)
-				}
-				if .Held in eff.flags && !(factor_for_token(&h.plan.uses[eff.meta], n.kind) != nil && !h.no_factor && !h.judge_dups) {
-					when XML {
-						if !xml_check_pending_ns(h, n.lo) {
-							h.failed = true
+				if regs.b != 0 && regs.b != u64(uintptr(&DEAD_RECORD)) {
+					rec := (^Record)(uintptr(regs.b) - size_of(Record))
+					eff := rec
+					if .Held in eff.flags && (h.sink == nil || h.quiet) {
+						eff, _ = redirect_held(h.plan, eff, n.kind, true)
+					}
+					if .Held in eff.flags && !(factor_for_token(&h.plan.uses[eff.meta], n.kind) != nil && !h.no_factor && !h.judge_dups) {
+						when XML {
+							if !xml_check_pending_ns(h, n.lo) {
+								h.failed = true
+								xml_clear_pending_attrs(h)
+								xml_pop_ns(h)
+								if h.fatal != .None || can_stop_early(h) { return true, false }
+							}
 							xml_clear_pending_attrs(h)
+						}
+						if h.budget.nodes > 0 {
+							h.nodes_seen += 1
+							if h.nodes_seen > u64(h.budget.nodes) {
+								when XML { xml_pop_ns(h) }
+								h.fatal = .Exceeded
+								return true, false
+							}
+						}
+						if h.sp > 0 && .Is_Object not_in h.frames[h.sp - 1].flags { h.frames[h.sp - 1].count += 1 }
+						when XML {
+							held_ok := eval_held_node_xml_scoped(h, cur_doc, node, rec, n.lo)
 							xml_pop_ns(h)
-							if h.fatal != .None || can_stop_early(h) { return true, false }
+							if !held_ok {
+								h.failed = true
+								if can_stop_early(h) { return true, false }
+							}
+						} else {
+							if !eval_held_node(h, cur_doc, node, rec, n.lo) {
+								h.failed = true
+								if can_stop_early(h) { return true, false }
+							}
 						}
-						xml_clear_pending_attrs(h)
+						if h.fatal != .None { return true, false }
+						regs^ = after_value(h, regs^)
+						return false, false
 					}
-					if h.budget.nodes > 0 {
-						h.nodes_seen += 1
-						if h.nodes_seen > u64(h.budget.nodes) {
-							when XML { xml_pop_ns(h) }
-							h.fatal = .Exceeded
-							return true, false
-						}
-					}
-					if h.sp > 0 && .Is_Object not_in h.frames[h.sp - 1].flags { h.frames[h.sp - 1].count += 1 }
-					when XML {
-						held_ok := eval_held_node_xml_scoped(h, cur_doc, node, rec, n.lo)
-						xml_pop_ns(h)
-						if !held_ok {
-							h.failed = true
-							if can_stop_early(h) { return true, false }
-						}
-					} else {
-						if !eval_held_node(h, cur_doc, node, rec, n.lo) {
-							h.failed = true
-							if can_stop_early(h) { return true, false }
-						}
-					}
-					if h.fatal != .None { return true, false }
-					regs^ = after_value(h, regs^)
-					return false, false
 				}
 			}
-		} else if !XML && h.direct && h.nf == 0 {
+		} else if !XML && h.direct && h.nf == 0 && regs.b != 0 && regs.b != u64(uintptr(&DEAD_RECORD)) {
 			rec := (^Record)(uintptr(regs.b) - size_of(Record))
 			if .Held not_in rec.flags && fast_scalar_ok(rec, tok, h.is_binary) {
 				if h.sp > 0 && .Is_Object not_in h.frames[h.sp - 1].flags { h.frames[h.sp - 1].count += 1 }
@@ -529,14 +531,15 @@ walk_document_node_impl :: #force_inline proc($XML: bool, h: ^Checker, doc: ^tap
 		act: hook.Action
 		when XML {
 			id_role := rules.Xml_Id_Role.None
-			cur_rec := (^Record)(uintptr(regs.b) - size_of(Record))
-			if h.plan.has_xml_ids && n.kind != .Null {
+			cur_rec: ^Record
+			if h.plan.has_xml_ids && n.kind != .Null && h.capture_depth == 0 && regs.b != 0 && regs.b != u64(uintptr(&DEAD_RECORD)) && !(h.sp > 0 && .Is_Factored in h.frames[h.sp - 1].flags) {
+				cur_rec = (^Record)(uintptr(regs.b) - size_of(Record))
 				eval_rec := cur_rec
 				if .Held in eval_rec.flags && (h.sink == nil || h.quiet) {
 					redir, dmiss := redirect_held(h.plan, eval_rec, tok.kind, true)
 					if !dmiss { eval_rec = redir }
 				}
-				if .Held not_in eval_rec.flags && eval_rec.rule_set > 0 {
+				if .Held not_in eval_rec.flags && eval_rec.rule_set > 0 && int(eval_rec.rule_set - 1) < len(h.plan.leaves) {
 					id_role = rules.leaf_id_role(&h.plan.leaves[eval_rec.rule_set - 1])
 				}
 			}

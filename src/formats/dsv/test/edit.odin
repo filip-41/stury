@@ -470,3 +470,25 @@ dsv_edit_column_delete_reorder_and_reflow_add_rename :: proc(t: ^testing.T) {
 	dsv_expect_refusal(t, "a,b\n1,2\n3,4\n", rename_col, .Bad_Name, .Csv, {}, {reflow = false})
 	dsv_expect(t, "a,b\n1,2\n3,4\n", "x,b\n1,2\n3,4\n", rename_col, .Csv, {}, {reflow = true})
 }
+
+// Setting `""` on CSV without `infer` writes an unquoted empty cell with `.String` kind;
+// with `infer = true`, `""` writes quoted `""` (`.String`) while `null` writes unquoted `,` (`.Null`).
+@(test)
+dsv_edit_empty_cell_csv_default_vs_infer :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	defer free_all(context.temp_allocator)
+
+	set_a_empty :: proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, err := edit.set_path(ov, {tape.Index(0), tape.Name("a")}, edit.val_string(""))
+		testing.expect_value(t, err, nil)
+	}
+	set_a_null :: proc(t: ^testing.T, ov: ^edit.Overlay, _: ^tape.Document) {
+		_, err := edit.set_path(ov, {tape.Index(0), tape.Name("a")}, edit.val_null())
+		testing.expect_value(t, err, nil)
+	}
+
+	dsv_expect_doc(t, "a,b\nx,y\n", "a,b\n,y\n", set_a_empty, .Csv, {}, check_kinds = true)
+	dsv_expect_doc(t, "a,b\nx,y\n", "a,b\n\"\",y\n", set_a_empty, .Csv, {format = dsv.Dsv_Options{infer = true}}, check_kinds = true)
+	dsv_expect_doc(t, "a,b\nx,y\n", "a,b\n,y\n", set_a_null, .Csv, {format = dsv.Dsv_Options{infer = true}}, check_kinds = true)
+	dsv_expect_refusal(t, "a\tb\nx\ty\n", set_a_empty, .Unspellable_Value, .Tsv)
+}

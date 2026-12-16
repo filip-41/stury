@@ -38,8 +38,10 @@ can_fast_records :: #force_inline proc "contextless" (r: ^Records, read: tape.Re
 @(private = "file")
 cell_node :: #force_inline proc "contextless" ($S: Spec, base: [^]u8, c: Cell, infer: bool) -> tape.Node #no_bounds_check {
 	n := c.hi - c.lo
-	if n == 0 && !c.quoted {
-		return {u64(c.lo), 0, .Null, .Value, 0}
+	when S != .Csv {
+		if n == 0 && !c.quoted {
+			return {u64(c.lo), 0, .Null, .Value, 0}
+		}
 	}
 	spelling := u16(0)
 	if c.has_esc {
@@ -51,6 +53,11 @@ cell_node :: #force_inline proc "contextless" ($S: Spec, base: [^]u8, c: Cell, i
 		}
 	}
 	if infer && spelling == 0 {
+		when S == .Csv {
+			if n == 0 {
+				return {u64(c.lo), 0, .Null, .Value, 0}
+			}
+		}
 		ch := base[c.lo]
 		if ch - '0' <= 9 || ch == '-' {
 			return infer_cell(base, u64(c.lo), u32(n))

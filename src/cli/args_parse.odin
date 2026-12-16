@@ -678,6 +678,9 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 			return fmt.aprintf("invalid --edit-docs %q (expected \"all\" or 0-based indices/ranges like \"0\", \"0,2\", \"1-3\")", val, allocator = a)
 		}
 		o.edit_docs_mode = mode
+	case "doc-where":
+		if val == "" { return strings.clone("--doc-where takes a non-empty jq predicate expression", a) }
+		o.doc_where = val
 	case "range":
 		if rs, rok := parse_fmt_range_spec(val); rok {
 			o.has_range = true
@@ -757,7 +760,7 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	case "xlsx-autofilter":     o.sheet_out_flags += {.Auto_Filter}
 	case "xlsx-auto-width":     o.sheet_out_flags += {.Auto_Width}
 	case "xlsx-shared-strings": o.sheet_out_flags += {.Shared_Strings}
-	case "infer":               o.infer, o.dsv_in.infer = true, true; o.cli_set += {.Infer}
+	case "infer":               o.infer, o.dsv_in.infer, o.dsv_out.infer = true, true, true; o.cli_set += {.Infer}
 	case "ragged":              o.dsv_tolerate += {.Ragged}; o.dsv_in_set = true; o.cli_set += {.Ragged}
 	case "lazy-quotes":         o.dsv_tolerate += {.Bare_Quote}; o.dsv_in_set = true; o.cli_set += {.Lazy_Quotes}
 	case "unread-entities":     o.xml_tolerate += {.Unread_Entity}; o.cli_set += {.Unread_Entities}
@@ -854,6 +857,11 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		if !ok { return invalid_choice_err("invalid --yaml-schema", val, "core, json, failsafe, 1.1", YAML_SCHEMA_CHOICES[:], a) }
 		o.yaml_schema, o.yaml_schema_set = tape.Yaml_Dialect(idx), true
 		o.cli_set += {.Yaml_Schema}
+	case "out-yaml-schema":
+		idx, ok := choice_idx(val, OUT_YAML_SCHEMA_CHOICES[:])
+		if !ok { return invalid_choice_err("invalid --out-yaml-schema", val, "core, json, 1.1", OUT_YAML_SCHEMA_CHOICES[:], a) }
+		o.out_yaml_schema, o.out_yaml_schema_set = OUT_YAML_SCHEMA_DIALECTS[idx], true
+		o.cli_set += {.Out_Yaml_Schema}
 	case "redact":
 		if e := validate_rfc6901_flag("--redact", val, a); e != "" { return e }
 		append(&o.redact_paths, val)

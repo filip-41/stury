@@ -498,3 +498,56 @@ cli_sql_and_ddl_bugfix_regressions :: proc(t: ^testing.T) {
 		expect_cli(t, {"check", "--from", "ndjson", "--schema", dp}, stdin_text = rs.stdout)
 	}
 }
+
+@(test)
+cli_csv_empty_cells_infer_roundtrip_and_ragged_numeric_headers :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// Unquoted empty CSV cell is `""` by default and `null` only under `--infer`.
+	{
+		ddl := write_tmp_str(t, dir, "req.sql", "CREATE TABLE items (code TEXT NOT NULL, note TEXT NOT NULL);\n"); defer delete(ddl)
+		csv_empty := write_tmp_str(t, dir, "empty_unquoted.csv", "code,note\na,\n"); defer delete(csv_empty)
+		csv_quoted := write_tmp_str(t, dir, "empty_quoted.csv", "code,note\na,\"\"\n"); defer delete(csv_quoted)
+
+		// Without `--infer`, unquoted empty cell is `""`, satisfying `TEXT NOT NULL`.
+		expect_cli(t, {"check", "--schema", ddl, csv_empty}, want_code = 0)
+		// With `--infer`, unquoted empty cell is `null`, failing `TEXT NOT NULL`, while quoted `""` still passes.
+		expect_cli(t, {"check", "--schema", ddl, "--infer", csv_empty}, want_code = 1)
+		expect_cli(t, {"check", "--schema", ddl, "--infer", csv_quoted}, want_code = 0)
+
+		csv_mix := write_tmp_str(t, dir, "mix.csv", "a,b\n,1\n\"\",\"\"\n"); defer delete(csv_mix)
+		expect_cli(t, {"fmt", "-c", "--to", "json", csv_mix}, want_stdout = "[{\"a\":\"\",\"b\":\"1\"},{\"a\":\"\",\"b\":\"\"}]\n")
+		expect_cli(t, {"fmt", "-c", "--infer", "--to", "json", csv_mix}, want_stdout = "[{\"a\":null,\"b\":1},{\"a\":\"\",\"b\":\"\"}]\n")
+	}
+
+	// Policy `infer = true` propagates to `dsv_out.infer` so `--to csv` preserves `null` vs `""`,
+	// numbers/bools vs `"123"`/`"true"`, and round-trips through `--infer --to json`.
+	{
+		cfg := write_tmp_str(t, dir, "stury.toml", "version = 1\n[defaults]\ninfer = true\n"); defer delete(cfg)
+		in_json := write_tmp_str(t, dir, "typed.json", `[{"nul":null,"emp":"","bt":true,"st":"true","ni":42,"si":"42"}]`); defer delete(in_json)
+		r_csv := invoke({"--config", cfg, "--to", "csv", ".", in_json}); defer run_out_destroy(&r_csv)
+		testing.expectf(t, r_csv.code == 0, "config --to csv failed (%d): %s", r_csv.code, r_csv.stderr)
+		testing.expect_value(t, r_csv.stdout, "nul,emp,bt,st,ni,si\n,\"\",true,\"true\",42,\"42\"\n")
+
+		rt := write_tmp_str(t, dir, "rt.csv", r_csv.stdout); defer delete(rt)
+		expect_cli(t, {"fmt", "-c", "--infer", "--to", "json", rt}, want_stdout = "[{\"nul\":null,\"emp\":\"\",\"bt\":true,\"st\":\"true\",\"ni\":42,\"si\":\"42\"}]\n")
+	}
+
+	// `--ragged` trailing cells never overwrite numeric header columns (`"0"`, `"1"`, `"2"`, `"3"`)
+	// and honor `--dups refuse` cleanly.
+	{
+		c01 := write_tmp_str(t, dir, "c01.csv", "0,1\nx,y,extra\n"); defer delete(c01)
+		expect_cli(t, {"fmt", "-c", "--ragged", "--dups", "refuse", "--to", "json", c01}, want_stdout = "[{\"0\":\"x\",\"1\":\"y\",\"3\":\"extra\"}]\n")
+
+		c012 := write_tmp_str(t, dir, "c012.csv", "0,1,2\na,b,c,d,e\n"); defer delete(c012)
+		expect_cli(t, {"fmt", "-c", "--ragged", "--dups", "refuse", "--to", "json", c012}, want_stdout = "[{\"0\":\"a\",\"1\":\"b\",\"2\":\"c\",\"4\":\"d\",\"5\":\"e\"}]\n")
+
+		c1n := write_tmp_str(t, dir, "c1n.csv", "1,name\nv1,ada,extra\n"); defer delete(c1n)
+		expect_cli(t, {"fmt", "-c", "--ragged", "--dups", "refuse", "--to", "json", c1n}, want_stdout = "[{\"1\":\"v1\",\"name\":\"ada\",\"3\":\"extra\"}]\n")
+
+		cdup := write_tmp_str(t, dir, "cdup.csv", "3,3,b\n1,2,x,y\n"); defer delete(cdup)
+		r_dup := invoke({"fmt", "--ragged", "--dups", "refuse", "--to", "json", cdup}); defer run_out_destroy(&r_dup)
+		testing.expect(t, r_dup.code != 0)
+	}
+}

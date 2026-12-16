@@ -28,7 +28,7 @@ flag_value_hint :: proc "contextless" (f: Comp_Flag, scope := Comp_Scope.Root) -
 	case .Compat:       return "<mode>"
 	case .Xml_Arrays:   return "<mode>"
 	case .Xml_Mixed:    return "<reject|allow>"
-	case .Yaml_Schema:  return "<schema>"
+	case .Yaml_Schema, .Out_Yaml_Schema: return "<schema>"
 	case .Dups:         return "<policy>"
 	case .Schema_Draft: return "<draft>"
 	case .Compress:     return "<codec>"
@@ -234,7 +234,7 @@ topic_flag_relevant :: proc "contextless" (topic: Help_Topic, long: string) -> b
 		}
 	case .Yaml:
 		switch long {
-		case "yaml-schema", "encoding-lossy", "compact-output", "indent", "tab", "sort-keys", "ascii-output", "facts":
+		case "yaml-schema", "out-yaml-schema", "encoding-lossy", "compact-output", "indent", "tab", "sort-keys", "ascii-output", "facts":
 			return true
 		}
 	case .Xml:

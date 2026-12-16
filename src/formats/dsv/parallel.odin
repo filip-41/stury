@@ -368,7 +368,7 @@ build_parts :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocato
 		for w in d.widest {
 			wide = max(wide, w)
 		}
-		return attach_and_finish_table(doc, d.keys, wide, opts)
+		return attach_and_finish_table(doc, d.keys, wide, doc.src, opts)
 	}
 	doc, err, built = build.parts_build(src, &FORMATS[S], &RULES, parts, opts, 0, allocator, caller, walk, finish, &data)
 	err = repeat_first(err, src, S, p, data.keys, opts, allocator)
@@ -446,7 +446,7 @@ unmarshal_parallel :: #force_no_inline proc(src: []u8, target: rawptr, T: typeid
 		C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(typed.Cells_Reader, hook.PROTOCOL_FIELD), 0)
 		w: Pass(S, typed.Cells_Reader, false, C)
 		pass_start(&w, part.to, hk, d.p, 0)
-		w.p, w.keys, w.width = d.p, d.keys, d.width
+		w.p, w.keys, w.head_src, w.width = d.p, d.keys, d.src, d.width
 		w.in_header, w.opened, w.unclosed = false, true, k != d.n_parts - 1
 		cells: [hook.COLUMN_BITS]tape.Token = ---
 		hk.replay.fixed, hk.replay.cells = .Ragged not_in d.p.tolerate, cells[:]

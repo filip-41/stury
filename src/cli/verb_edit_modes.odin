@@ -517,7 +517,8 @@ edit_slurp_records :: proc(
 	}
 
 	eopts := engine.Edit_Options{budget = o.budget, reflow = o.reflow, edit_anchors = o.edit_anchors, overwrite_formulas = o.overwrite_formulas, indent = 0 if o.compact else u8(max(o.indent, 0)), tab = o.tab && !o.compact}
-	yopts := tape.Yaml_Options{dialect = o.yaml_schema} if o.yaml_schema_set else {}
+	out_ydialect, out_yset := effective_out_yaml_schema(o)
+	yopts := tape.Yaml_Options{dialect = out_ydialect} if out_yset else {}
 	wopts := make_write_opts(o, sp, 0 if (o.compact || (!o.indent_set && (fr == .Lines || fr == .Seq))) else o.indent)
 	wopts.framing = .None
 
@@ -687,6 +688,9 @@ run_edit :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 
 	osink: Out_Stream
 	out_stream_init_stdout(&osink, stdout_w, o, rctx)
+	dw, dw_ok, dw_code := edit_doc_where_init(o, &osink, stderr_w, alloc)
+	if !dw_ok { return dw_code }
+	defer edit_doc_where_destroy(&dw, fast_exit)
 	cfg := Render_Config{compact = o.compact, indent = o.indent, tab = o.tab, sort_keys = o.sort_keys, ascii = o.ascii, colors = DEFAULT_COLORS}
 	sh, serr := shared_query_init_jq(o, &cfg, prog, &plan, &osink, stderr_w, alloc)
 	if serr != "" {
@@ -725,7 +729,7 @@ run_edit :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: i
 		p, fpc := file_policy_ctx_resolve(o, raw_p, alloc)
 		defer file_policy_ctx_destroy(&fpc)
 		file_changed := false
-		code, oerr, hlt, io_fatal := edit_one_file(&fpc.opts, sh, worker, p, len(paths) > 1, stdin_override, &osink, stderr_w, runner, &any_out, &last_falsy, alloc, fast_exit && pidx == len(paths) - 1, &file_changed, ci_ptr, file_idx = pidx, ip_batch = ip_ptr)
+		code, oerr, hlt, io_fatal := edit_one_file(&fpc.opts, sh, worker, p, len(paths) > 1, stdin_override, &osink, stderr_w, runner, &any_out, &last_falsy, alloc, fast_exit && pidx == len(paths) - 1, &file_changed, ci_ptr, file_idx = pidx, ip_batch = ip_ptr, dw = &dw)
 		if hlt { return code }
 		if io_fatal { return report_stdout_error(stderr_w, osink.io_err) }
 		if file_changed { changed_count += 1 }

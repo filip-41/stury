@@ -81,6 +81,7 @@ Pass :: struct($S: Spec, $H: typeid, $LAX: bool, $C: hook.Capabilities) {
 	// High 192 bits (columns 64..254, plus bit 255 overflow) of the `.Columns` masks, kept cold at the end of `Pass`.
 	columns_hi: [3]u64,
 	taken_hi:   [3]u64,
+	head_src:   []u8, // bytes indexed by `keys`; cold (only read under `.Ragged` past header width)
 }
 
 // The bit a read of one record sets in its pass's capabilities. Such a pass starts at the record's first byte in the

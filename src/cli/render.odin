@@ -132,7 +132,13 @@ make_write_opts :: proc(o: ^Options, sp: engine.Spec, indent_val: i8) -> engine.
 			return {indent = ind, tab = tab, ascii = o.ascii, format = tape.Xml_Options{root = o.xml_root, allow_mixed = o.xml_mixed_allow}}
 		}
 		return {indent = ind, tab = tab, ascii = o.ascii}
-	case .Dsv:     return {sort_keys = o.sort_keys, grow_header = o.grow_header, format = o.dsv_out if o.dsv_out_set else nil}
+	case .Dsv:
+		if o.dsv_out_set || o.infer {
+			dout := o.dsv_out
+			if o.infer { dout.infer = true }
+			return {sort_keys = o.sort_keys, grow_header = o.grow_header, format = dout}
+		}
+		return {sort_keys = o.sort_keys, grow_header = o.grow_header}
 	case .Cbor, .Msgpack: return {sort_keys = o.sort_keys}
 	case .Arrow, .Parquet: return {sort_keys = o.sort_keys}
 	case .Sheet:
@@ -145,7 +151,9 @@ make_write_opts :: proc(o: ^Options, sp: engine.Spec, indent_val: i8) -> engine.
 			return {sort_keys = o.sort_keys, format = so}
 		}
 		return {sort_keys = o.sort_keys}
-	case .Yaml:    return {indent = ind, tab = tab, sort_keys = o.sort_keys, ascii = o.ascii, format = tape.Yaml_Options{dialect = o.yaml_schema} if o.yaml_schema_set else nil}
+	case .Yaml:
+		out_ydialect, out_yset := effective_out_yaml_schema(o)
+		return {indent = ind, tab = tab, sort_keys = o.sort_keys, ascii = o.ascii, format = tape.Yaml_Options{dialect = out_ydialect} if out_yset else nil}
 	case .Html:    return {indent = ind, tab = tab, ascii = o.ascii}
 	case .Dotenv:  return {sort_keys = o.sort_keys, ascii = o.ascii}
 	case .Ini:     return {indent = ind if (o.indent_set || o.tab) else 0, tab = tab, sort_keys = o.sort_keys, ascii = o.ascii}

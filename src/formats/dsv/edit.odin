@@ -82,7 +82,7 @@ dsv_walk_fragment_cb :: proc(data: rawptr, src: []u8, range: edit.Byte_Range, ct
 		if aerr = hook.took(aerr, raw_data(out_nodes), 1); aerr != nil {
 			return {}, aerr
 		}
-		out_nodes[0] = tape.Node{lo = range.lo, kind = .Null if dc.dopts.infer else .String, role = .Value}
+		out_nodes[0] = tape.Node{lo = range.lo, kind = .Null if (dc.spec != .Csv || dc.dopts.infer) else .String, role = .Value}
 		return {nodes = out_nodes, allocator = allocator}, nil
 	}
 	cell_opts := dc.dopts
@@ -169,7 +169,7 @@ dsv_spell_cell :: proc(cx: ^Dsv_Compose_Cx, h: Handle, col: int, out: ^[dynamic]
 				typed_bytes, is_typed = b, true
 			}
 		case .String:
-			if !cx.dopts.infer && len(n.val.text) == 0 {
+			if cx.spec == .Csv && !cx.dopts.infer && len(n.val.text) == 0 {
 				return nil
 			}
 			b := transmute([]u8)n.val.text

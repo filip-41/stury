@@ -639,3 +639,38 @@ dsv_projection_direct_repeated_wide_column_does_not_overflow :: proc(t: ^testing
 	expected_row_len := 4 * 5000 + 3 + 1
 	testing.expect_value(t, len(out.buf), 25 * expected_row_len)
 }
+
+@(test)
+dsv_projection_direct_repeated_empty_column_does_not_overflow :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	sb := strings.builder_make()
+	defer strings.builder_destroy(&sb)
+	strings.write_string(&sb, "a,b\n")
+	for _ in 0 ..< 500 {
+		strings.write_string(&sb, ",y\n")
+	}
+	csv_bytes := transmute([]u8)strings.to_string(sb)
+
+	prog, perrs := jq.compile(`[.a, .a, .a, .a]`)
+	testing.expect_value(t, len(perrs), 0)
+	defer jq.destroy_program(prog)
+	plan := jq.analyze(prog)
+	defer jq.destroy_plan(&plan)
+
+	dec := engine.decide(&plan.contract, dsv.Spec.Csv, .Lines, {input_bytes = len(csv_bytes)})
+	testing.expect_value(t, dec.kind, engine.Route_Kind.Projection_Direct)
+
+	out := Byte_Sink{alloc = context.allocator}
+	defer delete(out.buf)
+	res := engine.execute(&plan.contract, &dec, csv_bytes, {
+		direct_out       = .Csv,
+		direct_append_nl = true,
+		coalesce_emit    = true,
+		emit             = {fn = byte_sink_emit, data = &out},
+	})
+	testing.expect_value(t, res.err, engine.Exec_Error.None)
+	testing.expect_value(t, res.emitted, u64(500))
+	expected_row := "\"\",\"\",\"\",\"\"\n"
+	testing.expect_value(t, len(out.buf), 500 * len(expected_row))
+	testing.expect_value(t, string(out.buf[:len(expected_row)]), expected_row)
+}

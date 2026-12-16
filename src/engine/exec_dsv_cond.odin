@@ -109,7 +109,7 @@ eval_dsv_cmp_cell :: proc(
 	scratch: ^[dynamic]u8,
 ) -> (matched, astray: bool, aerr: runtime.Allocator_Error) {
 	lit_type := query.type_of(cmp.literal)
-	if nm, slow, nh := compare_null_prologue(!has_col || (c.lo == c.hi && !c.quoted), lit_type, cmp); nh {
+	if nm, slow, nh := compare_null_prologue(!has_col || ((dspec != .Csv || infer) && c.lo == c.hi && !c.quoted), lit_type, cmp); nh {
 		return nm, slow, nil
 	}
 	if infer && !c.quoted && !c.has_esc {
@@ -166,6 +166,16 @@ eval_dsv_cmp_cell :: proc(
 }
 
 @(private = "file")
+dsv_row_has_empty :: #force_inline proc "contextless" (cells: []dsv.Cell) -> bool #no_bounds_check {
+	for c in cells {
+		if c.lo == c.hi {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file")
 append_dsv_full_row_as_tabular :: #force_inline proc(
 	buf: ^[dynamic]u8,
 	src: []u8,
@@ -177,8 +187,9 @@ append_dsv_full_row_as_tabular :: #force_inline proc(
 	stack: []u8,
 	scratch: ^[dynamic]u8,
 ) -> runtime.Allocator_Error #no_bounds_check {
-	// Zero-copy raw row shortcut: strict unquoted CSV->CSV or TSV->TSV row is already canonical.
-	if !row.had_quoted && ((dspec == .Csv && out_mode == .Csv && in_delim == ',') || (dspec == .Tsv && out_mode == .Tsv && in_delim == '\t')) {
+	// Zero-copy raw row shortcut: strict unquoted CSV->CSV or TSV->TSV row is already canonical,
+	// except CSV empty cells without `--infer` are `""` which `dsv.Writer` quotes as `""`.
+	if !row.had_quoted && ((dspec == .Csv && out_mode == .Csv && in_delim == ',' && !dsv_row_has_empty(cells)) || (dspec == .Tsv && out_mode == .Tsv && in_delim == '\t')) {
 		row_len := row.hi - row.lo
 		buf_ensure(buf, row_len + 1) or_return
 		dst := raw_data(buf^)
@@ -372,13 +383,13 @@ exec_dsv_conditional_parallel :: proc(
 		stack_dec: []u8,
 	) -> bool #no_bounds_check {
 		if j.direct_tab {
-			if j.width == 1 && dsv_cell_is_null(0, cells) {
+			if j.width == 1 && dsv_cell_is_null(0, cells, j.dspec, j.infer) {
 				slot.astray = true
 				return false
 			}
-			if j.out_mode == .Tsv && row.had_quoted {
+			if j.out_mode == .Tsv && (row.had_quoted || (j.dspec == .Csv && !j.infer)) {
 				for ci in 0 ..< j.width {
-					if dsv_cell_is_empty_str(ci, cells) {
+					if dsv_cell_is_empty_str(ci, cells, j.dspec, j.infer) {
 						slot.astray = true
 						return false
 					}

@@ -38,7 +38,8 @@ completions_bash_zsh_fish_and_errors :: proc(t: ^testing.T) {
 			"arrow", "arrow:stream", "parquet",
 			"xlsx", "ods", "sheet", "all-sheets",
 			"dotenv", "ini", "hcl",
-			"edit-anchors", "edit-docs", "range",
+			"edit-anchors", "edit-docs", "doc-where", "range",
+			"yaml-schema", "out-yaml-schema",
 			"with-attrs", "reject allow", "explain-analyze",
 			"no-format",
 		}) {
@@ -51,6 +52,7 @@ completions_bash_zsh_fish_and_errors :: proc(t: ^testing.T) {
 		case "bash":
 			for tok in ([?]string{
 				"_stury_completions()", "--sql", "--path-out", "--table", "--edit-anchors",
+				"--out-yaml-schema", "--doc-where", `local out_yaml_schemas="core json 1.1"`,
 				"__ltrim_colon_completions", "--emit-patch", "--patch", "--merge-patch",
 				"complete -o default -F _stury_completions stury",
 			}) {
@@ -66,6 +68,7 @@ completions_bash_zsh_fish_and_errors :: proc(t: ^testing.T) {
 				":format:_stury_from_formats", ":format:_stury_to_formats",
 				"*--glob=", "*--arg[", "_stury()",
 				`'\''all'\'' permits doc-count changes`,
+				"--out-yaml-schema=[", ":dialect:(core json 1.1)",
 				"in-band structured error envelopes",
 			}) {
 				testing.expectf(t, strings.contains(r.stdout, tok), "zsh missing %q", tok)
@@ -89,6 +92,7 @@ completions_bash_zsh_fish_and_errors :: proc(t: ^testing.T) {
 				"check validate; and not __fish_seen_subcommand_from schema",
 				`\'all\' permits doc-count changes`,
 				`(\\\\.\\pipe\\<name>)`,
+				"-l out-yaml-schema -x -a 'core json 1.1'",
 				"in-band structured error envelopes",
 				"__fish_seen_subcommand_from help; and not __fish_seen_subcommand_from check validate fmt edit diff inspect schema config serve completions sql jsonpath xpath css json jsonc json5 csv yaml xml html toml dotenv ini hcl cbor msgpack columnar sheet'",
 			}) {
@@ -157,7 +161,7 @@ help_topics_hidden_flags_and_flag_migrations :: proc(t: ^testing.T) {
 	}
 	for tc in ([?]Topic_Case{
 		{"csv",      {"--delimiter"}, {"--xinclude", "--yaml-schema"}},
-		{"yaml",     {"--yaml-schema", "--encoding-lossy"}, {"--delimiter"}},
+		{"yaml",     {"--yaml-schema", "--out-yaml-schema", "--encoding-lossy"}, {"--delimiter"}},
 		{"xml",      {"--xinclude"}, {"--delimiter", "--xpath-ns"}},
 		{"html",     {"--infer"}, {"--root"}},
 		{"sheet",    {"--sheet", "--table", "--range", "--overwrite-formulas"}, {"--infer", "--encoding-lossy"}},
@@ -209,7 +213,7 @@ help_topics_hidden_flags_and_flag_migrations :: proc(t: ^testing.T) {
 	for sh in ([?]Sub_Help{
 		{{"check", "--help"}, {"Tolerances:\n", "Checks/CI:\n", "--table"}, nil},
 		{{"fmt", "--help"},   {"Modes:\n"}, nil},
-		{{"edit", "--help"},  {"--edit-anchors", "--edit-docs"}, nil},
+		{{"edit", "--help"},  {"--edit-anchors", "--edit-docs", "--doc-where"}, nil},
 		{{"diff", "--help"},  {"--emit-patch", "--emit-merge-patch"}, {"--patch", "--merge-patch"}},
 	}) {
 		r := invoke(sh.args); defer run_out_destroy(&r)

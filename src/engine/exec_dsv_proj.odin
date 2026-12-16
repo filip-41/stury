@@ -170,7 +170,7 @@ exec_dsv_projection_direct_parallel :: proc(
 		if j.pr.shape == .Stream {
 			for fi in 0 ..< n_fields {
 				ci := j.col_map[fi]
-				if dsv_cell_is_null(ci, cells) || (IS_TSV && dsv_cell_is_empty_str(ci, cells)) {
+				if dsv_cell_is_null(ci, cells, j.dspec) || (IS_TSV && dsv_cell_is_empty_str(ci, cells, j.dspec)) {
 					slot.astray = true
 					return false
 				}
@@ -195,7 +195,7 @@ exec_dsv_projection_direct_parallel :: proc(
 			slot.has_last, slot.last_falsy = true, false
 			return true
 		}
-		if n_fields == 1 && dsv_cell_is_null(j.col_map[0], cells) {
+		if n_fields == 1 && dsv_cell_is_null(j.col_map[0], cells, j.dspec) {
 			slot.astray = true
 			return false
 		}
@@ -207,9 +207,9 @@ exec_dsv_projection_direct_parallel :: proc(
 		when !IS_TSV {
 			// Single-reserve zero-escape fast path for unquoted CSV -> CSV rows (`cols_raw`).
 			if j.dspec == .Csv && j.delim == ',' && !row.had_quoted {
-				need := (row.hi - row.lo) + n_fields + 2
+				need := (row.hi - row.lo) + n_fields * 2 + 2
 				if intrinsics.expect(j.has_dup_cols, false) {
-					need_u := u64(n_fields) + 2
+					need_u := u64(n_fields) * 3 + 2
 					for fi in 0 ..< n_fields {
 						if ci := j.col_map[fi]; ci >= 0 {
 							need_u += u64(cells[ci].hi - cells[ci].lo)
@@ -240,6 +240,9 @@ exec_dsv_projection_direct_parallel :: proc(
 						if clen > 0 {
 							kernel.copy_short(&dst[cur], &raw_src[cell.lo], clen)
 							cur += clen
+						} else {
+							dst[cur], dst[cur + 1] = '"', '"'
+							cur += 2
 						}
 					}
 				}
@@ -260,7 +263,7 @@ exec_dsv_projection_direct_parallel :: proc(
 			}
 			ci := j.col_map[fi]
 			when IS_TSV {
-				if dsv_cell_is_empty_str(ci, cells) {
+				if dsv_cell_is_empty_str(ci, cells, j.dspec) {
 					slot.astray = true
 					return false
 				}
@@ -316,7 +319,7 @@ exec_dsv_projection_direct_parallel :: proc(
 			}
 		}
 		slot.emitted += u64(n_fields)
-		slot.has_last, slot.last_falsy = true, dsv_cell_is_null(j.col_map[n_fields - 1], cells)
+		slot.has_last, slot.last_falsy = true, dsv_cell_is_null(j.col_map[n_fields - 1], cells, j.dspec)
 		return true
 	}
 
@@ -365,7 +368,7 @@ exec_dsv_projection_direct_parallel :: proc(
 					kernel.copy_short(&dst[cur_len], raw_data(lead), ln)
 					cur_len += ln
 					ci := j.col_map[fi]
-					if ci < 0 || cells[ci].lo == cells[ci].hi {
+					if ci < 0 || (j.dspec != .Csv && cells[ci].lo == cells[ci].hi) {
 						intrinsics.unaligned_store((^u32le)(&dst[cur_len]), 0x6c6c756e) // "null"
 						cur_len += 4
 					} else {
@@ -373,8 +376,10 @@ exec_dsv_projection_direct_parallel :: proc(
 						clen := cell.hi - cell.lo
 						dst[cur_len] = '"'
 						cur_len += 1
-						kernel.copy_short(&dst[cur_len], &raw_src[cell.lo], clen)
-						cur_len += clen
+						if clen > 0 {
+							kernel.copy_short(&dst[cur_len], &raw_src[cell.lo], clen)
+							cur_len += clen
+						}
 						dst[cur_len] = '"'
 						cur_len += 1
 					}

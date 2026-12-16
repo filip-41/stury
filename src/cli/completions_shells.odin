@@ -24,7 +24,7 @@ report_domain_for_scope :: proc "contextless" (dom: Comp_Domains, scope: Comp_Sc
 
 @(private, optimization_mode = "favor_size")
 write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: runtime.Allocator) -> bool {
-	arity1_pat := flags_pattern_for_val({.Any, .File, .Dir, .Format_In, .Format_Out, .Report, .Compat, .Xml_Arrays, .Xml_Mixed, .Yaml_Schema, .Dups, .Schema_Draft, .Compress, .Decompress, .Encoding, .Path_Out}, true, alloc)
+	arity1_pat := flags_pattern_for_val({.Any, .File, .Dir, .Format_In, .Format_Out, .Report, .Compat, .Xml_Arrays, .Xml_Mixed, .Yaml_Schema, .Out_Yaml_Schema, .Dups, .Schema_Draft, .Compress, .Decompress, .Encoding, .Path_Out}, true, alloc)
 	defer delete(arity1_pat, alloc)
 	arity2_pat := flags_pattern_for_val({.Pair_Any, .Pair_File}, false, alloc)
 	defer delete(arity2_pat, alloc)
@@ -38,6 +38,10 @@ write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 	defer delete(pair_file_pat, alloc)
 	pair_any_pat := flags_pattern_for_val({.Pair_Any}, false, alloc)
 	defer delete(pair_any_pat, alloc)
+	yaml_schema_pat := flags_pattern_for_val({.Yaml_Schema}, false, alloc)
+	defer delete(yaml_schema_pat, alloc)
+	out_yaml_schema_pat := flags_pattern_for_val({.Out_Yaml_Schema}, false, alloc)
+	defer delete(out_yaml_schema_pat, alloc)
 
 	scope_w: [Comp_Scope]string
 	for sc in Comp_Scope { scope_w[sc] = scope_flag_words(sc, alloc) }
@@ -64,6 +68,7 @@ write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 	fmt.sbprintf(&sb, "  local xml_arrays=\"%s\"\n", dom.xml_arrays)
 	fmt.sbprintf(&sb, "  local xml_mixed=\"%s\"\n", dom.xml_mixed)
 	fmt.sbprintf(&sb, "  local yaml_schemas=\"%s\"\n", dom.yaml_schemas)
+	fmt.sbprintf(&sb, "  local out_yaml_schemas=\"%s\"\n", dom.out_yaml_schemas)
 	fmt.sbprintf(&sb, "  local dups=\"%s\"\n", dom.dups)
 	fmt.sbprintf(&sb, "  local drafts=\"%s\"\n", dom.drafts)
 	fmt.sbprintf(&sb, "  local compress_modes=\"%s\"\n", dom.compress)
@@ -110,7 +115,8 @@ write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 		{"--compat",       "compats",          false},
 		{"--xml-arrays",   "xml_arrays",       false},
 		{"--xml-mixed",    "xml_mixed",        false},
-		{"--yaml-schema",  "yaml_schemas",     false},
+		{"--yaml-schema",     "yaml_schemas",     false},
+		{"--out-yaml-schema", "out_yaml_schemas", false},
 		{"--dups",         "dups",             false},
 		{"--schema-draft", "drafts",           false},
 		{"--compress",     "compress_modes",   false},
@@ -203,7 +209,8 @@ write_zsh_val_suffix :: proc(sb: ^strings.Builder, val: Comp_Val, dom: Comp_Doma
 	case .Compat:       fmt.sbprintf(sb, ":compat:(%s)", dom.compats)
 	case .Xml_Arrays:   fmt.sbprintf(sb, ":mode:(%s)", dom.xml_arrays)
 	case .Xml_Mixed:    fmt.sbprintf(sb, ":mode:(%s)", dom.xml_mixed)
-	case .Yaml_Schema:  fmt.sbprintf(sb, ":dialect:(%s)", dom.yaml_schemas)
+	case .Yaml_Schema:     fmt.sbprintf(sb, ":dialect:(%s)", dom.yaml_schemas)
+	case .Out_Yaml_Schema: fmt.sbprintf(sb, ":dialect:(%s)", dom.out_yaml_schemas)
 	case .Dups:         fmt.sbprintf(sb, ":policy:(%s)", dom.dups)
 	case .Schema_Draft: fmt.sbprintf(sb, ":draft:(%s)", dom.drafts)
 	case .Compress:     fmt.sbprintf(sb, ":codec:(%s)", dom.compress)
@@ -343,7 +350,8 @@ write_fish_scope_flags :: proc(sb: ^strings.Builder, cond: string, scope: Comp_S
 		case .Compat:       fmt.sbprintf(sb, " -x -a '%s'", dom.compats)
 		case .Xml_Arrays:   fmt.sbprintf(sb, " -x -a '%s'", dom.xml_arrays)
 		case .Xml_Mixed:    fmt.sbprintf(sb, " -x -a '%s'", dom.xml_mixed)
-		case .Yaml_Schema:  fmt.sbprintf(sb, " -x -a '%s'", dom.yaml_schemas)
+		case .Yaml_Schema:     fmt.sbprintf(sb, " -x -a '%s'", dom.yaml_schemas)
+		case .Out_Yaml_Schema: fmt.sbprintf(sb, " -x -a '%s'", dom.out_yaml_schemas)
 		case .Dups:         fmt.sbprintf(sb, " -x -a '%s'", dom.dups)
 		case .Schema_Draft: fmt.sbprintf(sb, " -x -a '%s'", dom.drafts)
 		case .Compress:     fmt.sbprintf(sb, " -x -a '%s'", dom.compress)

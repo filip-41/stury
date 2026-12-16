@@ -50,6 +50,7 @@ walk_text :: #force_inline proc "contextless" (src: []u8, $S: Spec, $LAX: bool, 
 	C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
 	w: Pass(S, H, LAX, C)
 	pass_start(&w, len(src), h, p, steps)
+	w.head_src = src
 	w.in_header = !p.no_header
 	owned: []tape.Token
 	when H != hook.No_Hooks || LAX {
@@ -111,7 +112,7 @@ walk_text :: #force_inline proc "contextless" (src: []u8, $S: Spec, $LAX: bool, 
 @(private)
 walk_record_again :: proc "contextless" (w: ^Pass($S, $H, $LAX, $C), src: []u8, lo: u64, regs: ^hook.Regs, $on: proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action)) -> hook.Walk_Result {
 	v: Pass(S, H, LAX, C)
-	v.n, v.h, v.delim, v.tolerate, v.start, v.line, v.width, v.keys, v.p = len(src), w.h, w.delim, w.tolerate, 1, 1, w.width, w.keys, w.p
+	v.n, v.h, v.delim, v.tolerate, v.start, v.line, v.width, v.keys, v.head_src, v.p = len(src), w.h, w.delim, w.tolerate, 1, 1, w.width, w.keys, w.head_src, w.p
 	v.opened, v.unclosed, v.again = true, true, true
 	v.steps[0] = max(u64)
 	p := w.p

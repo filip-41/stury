@@ -50,7 +50,10 @@ xinclude_entities_percent_decoding_and_fragment_rejection :: proc(t: ^testing.T)
 
 	// 3. Percent-encoded traversal (`%2e%2e`), encoded root escape (`%2f`), encoded scheme (`file%3a`),
 	//    and `%00` NUL byte MUST be rejected as forbidden and NEVER trigger `<xi:fallback>`.
-	abs_secret_esc, _ := strings.replace_all(secret, "/", "%2f", context.allocator); defer delete(abs_secret_esc)
+	abs_secret_tmp, abs_tmp_alloc := strings.replace_all(secret, "/", "%2f", context.allocator)
+	defer if abs_tmp_alloc { delete(abs_secret_tmp) }
+	abs_secret_esc, abs_esc_alloc := strings.replace_all(abs_secret_tmp, "\\", "%5c", context.allocator)
+	defer if abs_esc_alloc { delete(abs_secret_esc) }
 	for bad_href in ([?]string{
 		"%2e%2e/secret.xml",
 		"%2e%2e%2fsecret.xml",

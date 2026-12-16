@@ -431,6 +431,7 @@ record_walked :: #force_inline proc(r: ^Records, $S: Spec, $LAX, $ONE: bool, lo,
 	}
 	pass_start(&w, int(cut), h, r.p, r.opts.budget.steps)
 	w.width, w.opened, w.unclosed, w.keys = r.width, true, true, r.held
+	w.head_src = r.head if r.opts.pieces != nil else r.src
 	when H == build.Scanner {
 		if r.p.comment != 0 && r.comment_lo != 0 {
 			w.held = r.comment_lo

@@ -1547,14 +1547,14 @@ xml_resolve_xsi_type :: proc(
 	resolved_rec: ^Record,
 	ok: bool,
 ) {
-	decl_info := h.plan.xml_rec_info[target_rec.meta] if len(h.plan.xml_rec_info) > 0 else Xml_Rec_Info{}
+	decl_info := h.plan.xml_rec_info[target_rec.meta] if len(h.plan.xml_rec_info) > 0 && int(target_rec.meta) < len(h.plan.xml_rec_info) else Xml_Rec_Info{}
 	return xml_resolve_xsi_type_info(h, decl_info, target_rec, raw_qname, at, emit = true)
 }
 
 @(private)
 xml_needs_xsi_check :: proc "contextless" (h: ^Checker, target_rec: ^Record) -> bool {
 	if xs := h.xml_state; xs != nil && len(xs.pending_attrs) > 0 { return true }
-	if len(h.plan.xml_rec_info) > 0 && .Abstract in h.plan.xml_rec_info[target_rec.meta].flags { return true }
+	if len(h.plan.xml_rec_info) > 0 && int(target_rec.meta) < len(h.plan.xml_rec_info) && .Abstract in h.plan.xml_rec_info[target_rec.meta].flags { return true }
 	return false
 }
 
@@ -1604,7 +1604,7 @@ xml_check_node_xsi :: #force_no_inline proc(
 	}
 	if !scan_ok { return false, true }
 
-	decl_info := h.plan.xml_rec_info[target_rec.meta] if len(h.plan.xml_rec_info) > 0 else Xml_Rec_Info{}
+	decl_info := h.plan.xml_rec_info[target_rec.meta] if len(h.plan.xml_rec_info) > 0 && int(target_rec.meta) < len(h.plan.xml_rec_info) else Xml_Rec_Info{}
 
 	if !has_type && .Abstract in decl_info.flags {
 		return xml_xsi_fail_and_advance(h, target_rec, regs, n.lo, "xsi:type", "abstract", .Not_Allowed)

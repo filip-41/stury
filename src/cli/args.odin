@@ -82,6 +82,10 @@ XML_MIXED_CHOICES := [?]string{"reject", "allow"}
 @(private, rodata)
 YAML_SCHEMA_CHOICES := [?]string{"core", "json", "failsafe", "1.1"}
 @(private, rodata)
+OUT_YAML_SCHEMA_CHOICES := [?]string{"core", "json", "1.1"}
+@(private, rodata)
+OUT_YAML_SCHEMA_DIALECTS := [?]tape.Yaml_Dialect{.Core, .Json, .Yaml_1_1}
+@(private, rodata)
 DUPS_CHOICES := [?]string{"default", "last", "first", "all", "refuse"}
 @(private, rodata)
 SCHEMA_DRAFT_CHOICES := [?]string{"4", "6", "7", "2019-09", "2020-12"}
@@ -145,6 +149,7 @@ Cli_Flag :: enum u8 {
 	Max_Nodes,
 	Expansion_Limit,
 	Yaml_Schema,
+	Out_Yaml_Schema,
 	Xml_Arrays,
 	Xml_Mixed,
 	With_Attrs,
@@ -351,8 +356,11 @@ Options :: struct {
 	xml_arrays:        tape.Xml_Arrays,
 	xml_arrays_set:    bool,
 	xml_mixed_allow:   bool,
-	yaml_schema:       tape.Yaml_Dialect,
-	yaml_schema_set:   bool,
+	yaml_schema:         tape.Yaml_Dialect,
+	yaml_schema_set:     bool,
+	out_yaml_schema:     tape.Yaml_Dialect,
+	out_yaml_schema_set: bool,
+	doc_where:           Maybe(string),
 	redact_paths:      [dynamic]string,
 	diff_ignore_paths: [dynamic]string,
 	diff_arrays:       engine.Diff_Arrays,
@@ -489,6 +497,13 @@ edit_docs_check_bounds :: proc "contextless" (o: ^Options, doc_count: int) -> (b
 		}
 	}
 	return 0, true
+}
+
+@(private)
+effective_out_yaml_schema :: proc "contextless" (o: ^Options) -> (dialect: tape.Yaml_Dialect, set: bool) {
+	if o.out_yaml_schema_set { return o.out_yaml_schema, true }
+	if o.yaml_schema_set { return o.yaml_schema, true }
+	return .Core, false
 }
 
 @(private, optimization_mode = "favor_size")

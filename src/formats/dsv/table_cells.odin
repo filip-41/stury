@@ -175,9 +175,9 @@ put_verbatim_run :: proc(t: ^Table_Write, first: tape.Node_Index, left, row_cell
 				gap = c.lo + u64(c.n)
 				continue
 			}
-			// Cold path: multi-cell nulls, quoted CSV cells (including `""` escapes), and escaped TSV cells.
+			// Cold path: multi-cell nulls, unquoted empty CSV cells under `!infer`, quoted CSV cells (including `""` escapes), and escaped TSV cells.
 			spelling := word >> 16
-			if kind == u32(tape.Kind.Null) {
+			if kind == u32(tape.Kind.Null) || (t.cells == .Quoted && !t.d.infer && kind == u32(tape.Kind.String) && spelling == 0 && c.n == 0) {
 				if row_cells <= 1 || spelling != 0 || c.n != 0 || c.lo != gap + 1 {
 					break
 				}
@@ -234,7 +234,7 @@ put_verbatim_run :: proc(t: ^Table_Write, first: tape.Node_Index, left, row_cell
 			gap = c.lo + u64(c.n)
 			continue
 		}
-		if kind == u32(tape.Kind.Null) && row_cells > 1 && word >> 16 == 0 && c.n == 0 && c.lo - lo <= write.ROOM_MAX {
+		if (kind == u32(tape.Kind.Null) || (t.cells == .Quoted && !t.d.infer && kind == u32(tape.Kind.String))) && row_cells > 1 && word >> 16 == 0 && c.n == 0 && c.lo - lo <= write.ROOM_MAX {
 			gap = c.lo
 			continue
 		}

@@ -112,7 +112,7 @@ apply_compiled_read_opts :: proc(o: ^Options, ro: ^Compiled_Read_Opts, cli_set: 
 		if ro.non_finite { o.json_tolerate += {.Non_Finite} } else { o.json_tolerate -= {.Non_Finite} }
 		mark(o, is_rule)
 	}
-	if ro.has_infer && .Infer not_in cli_set { o.infer, o.dsv_in.infer = ro.infer, ro.infer; mark(o, is_rule) }
+	if ro.has_infer && .Infer not_in cli_set { o.infer, o.dsv_in.infer, o.dsv_out.infer = ro.infer, ro.infer, ro.infer; mark(o, is_rule) }
 	if ro.has_delimiter && .Delimiter not_in cli_set { o.dsv_in.delimiter, o.dsv_in_set = ro.delimiter, true; mark(o, is_rule) }
 	if ro.has_comment && .Comment not_in cli_set { o.dsv_in.comment, o.dsv_in_set = ro.comment, true; mark(o, is_rule) }
 	if ro.has_no_header && .No_Header not_in cli_set {

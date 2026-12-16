@@ -133,6 +133,7 @@ piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs,
 	}
 	w := (^W)(s.memo)
 	w.n, w.h, w.p, w.piece[0] = int(to), h, po, s
+	w.head_src = piece_keys(p, text)
 	s.more = more
 	when .Rooms in C {
 		w.rooms = hook.rooms_end(h)
@@ -150,7 +151,7 @@ piece_read :: proc(src: []u8, $S: Spec, opts: Options, h: ^$H, regs: ^hook.Regs,
 			if u8(r) == hook.WALK_STOPPED && w.steps[0] != 0 {
 				w^ = {}
 				pass_start(w, int(to), h, po, opts.budget.steps)
-				w.in_header, w.p, w.piece[0], w.keys = true, po, s, s.keys[:]
+				w.in_header, w.p, w.piece[0], w.keys, w.head_src = true, po, s, s.keys[:], piece_keys(p, text)
 				s.keyed, s.records = true, 0
 				r = run(w, text, 0, po, regs, on)
 			}
@@ -267,7 +268,7 @@ piece_open :: proc(p: ^tape.Pieces, s: ^Piece, w: ^Pass($S, $H, $LAX, $C), text:
 	if w.open && !w.in_header {
 		lv := hook.Open_Level{key = {kind = .End}, count = u64(w.cells), object = !w.p.no_header, name = -1}
 		if lv.object {
-			lv.key = column_key(w.keys, w.cells)
+			lv.key = column_key(piece_keys(p, text), w.keys, w.cells, S)
 		}
 		append(&s.opened, lv) or_return
 	}
@@ -364,7 +365,9 @@ build_pieces :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Allocat
 		head: Head
 		root_close, err, tolerated := piece_read(src, S, opts, build.rows_of(h), regs, ctx, build.builder_hook_rows, &head)
 		if err == nil && !opts.pieces.more && len(head.keys) > 0 {
-			err = store_header(h, a, head)
+			s := (^Piece)(opts.pieces.state)
+			head_src := tape.piece_src(s.head[:], s.head_lo) if s != nil && len(s.head) > 0 else h.doc.src
+			err = store_header(h, a, head, head_src, S)
 		}
 		if s := (^Piece)(opts.pieces.state); err != nil && s != nil && len(s.head) > 0 {
 			head_end := int(s.head_lo) + len(s.head)
@@ -387,7 +390,8 @@ table_so_far :: proc(doc: ^tape.Document, opts: Options, rules: ^tape.Rules) -> 
 		return nil
 	}
 	s := (^Piece)(opts.pieces.state)
-	return attach_and_finish_table(doc, s.keys[:] if s.headed else nil, s.widest, opts, true)
+	head_src := tape.piece_src(s.head[:], s.head_lo) if s != nil && len(s.head) > 0 else doc.src
+	return attach_and_finish_table(doc, s.keys[:] if s.headed else nil, s.widest, head_src, opts, true)
 }
 
 @(private)
