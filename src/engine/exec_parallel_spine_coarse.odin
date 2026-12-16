@@ -1,5 +1,6 @@
 package engine
 
+import "base:runtime"
 import "stury:formats/json"
 import "stury:lib/base/kernel"
 import "stury:lib/core/hook"
@@ -252,16 +253,23 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 		return {}, false
 	}
 
-	use_partial := dec.entry.supports_scan && sp.each_demand.mode == .Partial
-	dem, dem_owned, derr := prepare_demand(&sp.each_demand if use_partial else nil, dec.keep_facts || !use_partial, opts.allocator)
-	if derr != nil {
-		return {err = .No_Memory, read_err = derr}, true
+	is_length := sp.kind == .Length
+	is_count := is_length && !sp.has_each
+	use_partial := false
+	dem: tape.Demand
+	dem_owned := false
+	if !is_count {
+		use_partial = dec.entry.supports_scan && sp.each_demand.mode == .Partial
+		derr: runtime.Allocator_Error
+		dem, dem_owned, derr = prepare_demand(&sp.each_demand if use_partial else nil, dec.keep_facts || !use_partial, opts.allocator)
+		if derr != nil {
+			return {err = .No_Memory, read_err = derr}, true
+		}
 	}
 	defer if dem_owned {
 		tape.destroy_demand(&dem)
 	}
 
-	is_length := sp.kind == .Length && sp.has_each
 	gather_cb := spine_gather_cb(sp.kind, opts)
 	collect_compact := sp.kind == .Collect && opts.spine_collect_compact && !sp.has_tail
 	// Stream balanced waves incrementally for `.Stream` and `.Length` to bound peak RSS while keeping full per-wave parallelism.
@@ -293,6 +301,7 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 		wave_base:       int,
 		total_parts:     int,
 		is_length:       bool,
+		is_count:        bool,
 		is_gather:       bool,
 		collect_compact: bool,
 		alloc_wrap:      hook.Locked_Allocator,
@@ -310,6 +319,7 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 		slots           = slots,
 		total_parts     = np,
 		is_length       = is_length,
+		is_count        = is_count,
 		is_gather       = is_gather,
 		collect_compact = collect_compact,
 	}
@@ -388,6 +398,24 @@ exec_spine_coarse_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8,
 			return
 		}
 		defer tape.destroy_records(&lr)
+
+		if j.is_count {
+			bad: [1]tape.Record = ---
+			nbad := json.records_validate(&lr, bad[:], lalloc)
+			count := u64(lr.index)
+			slot.records = count
+			slot.item_count = count
+			if nbad > 0 {
+				slot.read_err_fallback = true
+				slot.read_err = bad[0].err
+				return
+			}
+			if !spine_part_ended_cleanly(j.src, &lr, p.hi, is_last, count, j.jspec) {
+				slot.read_err_fallback = true
+				slot.read_err = lr.err
+			}
+			return
+		}
 
 		wctx := j.opts.eval_each_ctx
 		has_wctx := false

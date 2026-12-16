@@ -407,6 +407,13 @@ parity_records :: proc(c: ^Records_Case) -> string {
 // Group 3: Parallel Spine Execution (Large JSON Array 1T & 6T)
 // ---------------------------------------------------------------------------
 
+@(private = "file")
+spine_emit_total :: proc(_: rawptr, total: u64, emit: engine.Emitter) -> engine.Exec_Error {
+	buf: [32]u8 = ---
+	s := fmt.bprintf(buf[:], "%d\n", total)
+	return .None if engine.emit_bytes(emit, transmute([]u8)s) else .Stopped
+}
+
 Spine_Case :: struct {
 	src:             []u8,
 	pl:              jq.Plan,
@@ -417,6 +424,7 @@ Spine_Case :: struct {
 	runner:          ^tape.Runner,
 	collect_compact: bool,
 	fast_json_each:  engine.Fast_Json_Mode,
+	emit_total:      bool,
 }
 
 @(private = "file")
@@ -432,6 +440,7 @@ bench_spine :: proc(c: ^Spine_Case) -> u64 {
 		coalesce_emit         = true,
 		spine_collect_compact = c.collect_compact,
 		fast_json_each        = c.fast_json_each,
+		emit_spine_length     = spine_emit_total if c.emit_total else nil,
 		emit                  = {fn = hash_emit_fn, data = &sink},
 	}
 	res := engine.execute(&c.pl.contract, &c.dec, c.src, opts)
@@ -454,6 +463,7 @@ parity_spine :: proc(c: ^Spine_Case) -> string {
 		coalesce_emit         = true,
 		spine_collect_compact = c.collect_compact,
 		fast_json_each        = c.fast_json_each,
+		emit_spine_length     = spine_emit_total if c.emit_total else nil,
 		emit                  = {fn = hash_emit_fn, data = &sink},
 	}
 	res := engine.execute(&c.pl.contract, &c.dec, c.src, opts)
@@ -844,7 +854,10 @@ main :: proc() {
 		"records_par_1t_no_pos",
 		"records_par_6t_no_pos",
 		"records_par_6t_pos",
+		"records_par_6t_json5",
 		"exec_cond_whole_ndjson",
+		"exec_cond_whole_ndjson_strcmp",
+		"exec_cond_whole_ndjson_float",
 	}
 	if any_selected(ndjson_names[:]) {
 		nd := build_ndjson(NDJSON_ROWS)
@@ -891,7 +904,7 @@ main :: proc() {
 			}
 		}
 
-		if any_selected({"records_par_1t_no_pos", "records_par_6t_no_pos", "records_par_6t_pos"}) {
+		if any_selected({"records_par_1t_no_pos", "records_par_6t_no_pos", "records_par_6t_pos", "records_par_6t_json5"}) {
 			prog, pl := must_compile_plan(`select(.status >= 400) | {id: .id, service: .service, status: .status}`)
 			defer jq.destroy_program(prog)
 			defer jq.destroy_plan(&pl)
@@ -911,17 +924,30 @@ main :: proc() {
 				c := Records_Case{src = nd, pl = pl, dec = engine.decide(&pl.contract, json.Spec.Json, .Lines, {runner = runner, input_bytes = len(nd)}), parent = parent, runner = runner, need_pos = true}
 				bench.run_with("records_par_6t_pos", len(nd), &c, bench_records, parity_records)
 			}
+			if bench.selected("records_par_6t_json5") {
+				c := Records_Case{src = nd, pl = pl, dec = engine.decide(&pl.contract, json.Spec.Json5, .Lines, {runner = runner, input_bytes = len(nd)}), parent = parent, runner = runner, need_pos = false}
+				bench.run_with("records_par_6t_json5", len(nd), &c, bench_records, parity_records)
+			}
 		}
 
-		if bench.selected("exec_cond_whole_ndjson") {
-			prog, pl := must_compile_plan(`select(.status == 503)`)
+		Cond_Case_Def :: struct {
+			name, filter: string,
+		}
+		cond_cases := [?]Cond_Case_Def{
+			{"exec_cond_whole_ndjson", `select(.status == 503)`},
+			{"exec_cond_whole_ndjson_strcmp", `select(.service >= "search-index")`},
+			{"exec_cond_whole_ndjson_float", `select(.latency_ms > 450.5)`},
+		}
+		for cc in cond_cases {
+			if !bench.selected(cc.name) { continue }
+			prog, pl := must_compile_plan(cc.filter)
 			defer jq.destroy_program(prog)
 			defer jq.destroy_plan(&pl)
 			parent := Jq_Eval_Parent{prog = prog, append_nl = true}
 			sw := (^Jq_Eval_Worker)(jq_worker_init(&parent, 0, context.allocator))
 			defer jq_worker_fini(&parent, 0, sw)
 			c := Single_Exec_Case{src = nd, pl = pl, dec = engine.decide(&pl.contract, json.Spec.Json, .Lines, {input_bytes = len(nd)}), serial_w = sw}
-			bench.run_with("exec_cond_whole_ndjson", len(nd), &c, bench_single_exec, parity_single_exec)
+			bench.run_with(cc.name, len(nd), &c, bench_single_exec, parity_single_exec)
 		}
 	}
 
@@ -937,10 +963,22 @@ main :: proc() {
 	}
 
 	// Group 3 & 4: Large JSON/JSON5 array spine parallel + single-doc partial scan
-	spine_names := [?]string{"spine_par_1t", "spine_par_6t", "spine_par_6t_collect", "spine_json5_1t", "spine_json5_6t", "exec_single_scan"}
+	spine_names := [?]string{"spine_par_1t", "spine_par_6t", "spine_par_6t_collect", "spine_json5_1t", "spine_json5_6t", "exec_single_scan", "spine_par_6t_length"}
 	if any_selected(spine_names[:]) {
 		arr := build_spine_array(SPINE_ROWS)
 		defer delete(arr)
+
+		if bench.selected("spine_par_6t_length") {
+			prog, pl := must_compile_plan(`.items | length`)
+			defer jq.destroy_program(prog)
+			defer jq.destroy_plan(&pl)
+			p_full := Jq_Eval_Parent{prog = prog, append_nl = true}
+			p_each := Jq_Eval_Parent{prog = prog, append_nl = true}
+			sw_full := (^Jq_Eval_Worker)(jq_worker_init(&p_full, 0, context.allocator))
+			defer jq_worker_fini(&p_full, 0, sw_full)
+			c := Spine_Case{src = arr, pl = pl, dec = engine.decide(&pl.contract, json.Spec.Json, .Single, {runner = runner, input_bytes = len(arr)}), parent_full = p_full, parent_each = p_each, serial_full = sw_full, runner = runner, emit_total = true}
+			bench.run_with("spine_par_6t_length", len(arr), &c, bench_spine, parity_spine)
+		}
 
 		if any_selected({"spine_par_1t", "spine_par_6t"}) {
 			prog_full, pl := must_compile_plan(`.items[] | select(.status >= 500) | {id: .id, svc: .service}`, {materialize_each = true})

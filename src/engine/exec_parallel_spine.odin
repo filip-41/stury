@@ -88,29 +88,68 @@ exec_spine_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: 
 		return spine_fallback_whole(dec, src, opts)
 	}
 	sp := &plan.hints.split
-	is_length := sp.kind == .Length && sp.has_each
+	is_length := sp.kind == .Length
+	is_count := is_length && !sp.has_each
 	is_gather := sp.kind == .Collect || sp.kind == .Reduce
 	gather_cb := spine_gather_cb(sp.kind, opts)
-	if dups_needs_build(dec.entry, opts.read.dups) || opts.read.dups == .First || opts.eval_each == nil {
+	if dups_needs_build(dec.entry, opts.read.dups) || opts.read.dups == .First || (!is_count && opts.eval_each == nil) {
 		return spine_fallback_whole(dec, src, opts)
 	}
 	if opts.runner == nil || opts.runner.threads <= 0 || len(src) < SPINE_PARALLEL_FROM ||
 	   opts.read.budget.nodes != 0 ||
 	   (sp.kind == .Collect && gather_cb == nil && !opts.spine_collect_compact) ||
 	   (sp.kind == .Reduce && gather_cb == nil) ||
-	   (is_length && (opts.eval_each_count == nil || opts.emit_spine_length == nil)) {
+	   (is_length && (opts.emit_spine_length == nil || (!is_count && opts.eval_each_count == nil))) {
 		return spine_fallback(plan, dec, src, opts)
 	}
 
 	can_par_each := can_parallel_eval(opts.workers.init != nil, opts.eval_each_ctx, true, opts.eval_ctx_thread_safe)
 	if .Coarse_Spine_Json in dec.entry.caps && opts.read.pieces == nil && opts.read.tolerate == {} && opts.read.budget == {} &&
-	   opts.max_bytes == 0 && len(src) >= max(SPINE_PARALLEL_FROM, 4096) && can_par_each && opts.workers.merge == nil {
+	   opts.max_bytes == 0 && len(src) >= max(SPINE_PARALLEL_FROM, 4096) && (can_par_each || is_count) && opts.workers.merge == nil {
 		if cres, handled := exec_spine_coarse_parallel(plan, dec, src, opts); handled {
 			return cres
 		}
 	}
 	if is_gather && gather_cb == nil {
 		return spine_fallback(plan, dec, src, opts)
+	}
+
+	recs, open_err_res, open_ok := open_framed_records(src, dec.spec, .Elements, build_tape_opts(opts, false), sp.prefix, opts)
+	if !open_ok {
+		return open_err_res if open_err_res.err == .No_Memory else spine_fallback_whole(dec, src, opts)
+	}
+	defer tape.destroy_records(recs)
+
+	if is_count {
+		res: Exec_Result
+		bad: [1]tape.Record = ---
+		t_parse := stats_tick_now() if opts.stats != nil else {}
+		nbad := tape.records_validate(recs, bad[:], opts.allocator)
+		if opts.stats != nil { opts.stats.parse_ms += stats_tick_ms(t_parse) }
+		count := u64(recs.index)
+		if nbad > 0 {
+			res.err = .No_Memory if is_alloc_err(bad[0].err) else .Read_Error
+			res.read_err = bad[0].err
+			return res
+		}
+		if recs.err != nil {
+			if bo, is_bo := recs.err.(tape.Bad_Option); is_bo && bo.option == "framing" && count == 0 {
+				return spine_fallback_whole(dec, src, opts)
+			}
+			res.err = .No_Memory if is_alloc_err(recs.err) else .Read_Error
+			res.read_err = recs.err
+			return res
+		}
+		if count == 0 {
+			if ans, ferr := find(src, sp.prefix, dec.spec, {stop_early = true}, build_tape_opts(opts, false), opts.allocator); ferr != nil || ans.outcome != .Found || ans.kind != .Array {
+				return spine_fallback_whole(dec, src, opts)
+			}
+		}
+		res.records = count
+		t_eval := stats_tick_now() if opts.stats != nil else {}
+		finish_spine_length(count, opts, &res)
+		if opts.stats != nil { opts.stats.eval_ms += stats_tick_ms(t_eval) }
+		return res
 	}
 
 	use_partial := dec.entry.supports_scan && sp.each_demand.mode == .Partial
@@ -121,12 +160,6 @@ exec_spine_parallel :: proc(plan: ^query.Plan, dec: ^Decision, src: []u8, opts: 
 	defer if dem_owned {
 		tape.destroy_demand(&dem)
 	}
-
-	recs, open_err_res, open_ok := open_framed_records(src, dec.spec, .Elements, build_tape_opts(opts, false), sp.prefix, opts)
-	if !open_ok {
-		return open_err_res if open_err_res.err == .No_Memory else spine_fallback_whole(dec, src, opts)
-	}
-	defer tape.destroy_records(recs)
 
 	collected: [dynamic][]u8
 	collected.allocator = opts.allocator

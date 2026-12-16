@@ -8,13 +8,14 @@ import "stury:lib/core/tape"
 import ops_build "stury:lib/ops/build"
 import "stury:lib/query"
 
-// Coarse chunk-level parallel record execution for strict JSON `.Lines` / `.Seq` streams,
+// Coarse chunk-level parallel record execution for JSON/JSONC/JSON5 `.Lines` / `.Seq` streams,
 // using a pipelined sliding-window scheduler (and counted waves when `need_record_index` is set).
 
 @(private = "file")
 Count_Rec_Job :: struct {
 	src:    []u8,
 	tf:     tape.Framing,
+	spec:   json.Spec,
 	chunks: []tape.Record_Chunk,
 	counts: []u64,
 }
@@ -88,11 +89,15 @@ rec_emit_fn :: proc(data: rawptr, bytes: []u8) -> bool {
 }
 
 @(private = "file")
-compute_wave_base_indices :: proc(src: []u8, tf: tape.Framing, wave_chunks: []tape.Record_Chunk, runner: ^tape.Runner, start_records: u64, base_indices: []u64) {
-	cjob := Count_Rec_Job{src = src, tf = tf, chunks = wave_chunks, counts = base_indices[:len(wave_chunks)]}
+compute_wave_base_indices :: proc(src: []u8, tf: tape.Framing, spec: json.Spec, wave_chunks: []tape.Record_Chunk, runner: ^tape.Runner, start_records: u64, base_indices: []u64) {
+	cjob := Count_Rec_Job{src = src, tf = tf, spec = spec, chunks = wave_chunks, counts = base_indices[:len(wave_chunks)]}
 	tape.fan_each(runner, len(wave_chunks), proc(arg: rawptr, k: int) {
 		cj := (^Count_Rec_Job)(arg)
-		cj.counts[k] = json.count_delim_records(cj.src, cj.chunks[k].lo, cj.chunks[k].hi, cj.tf, .Json)
+		switch cj.spec {
+		case .Json:  cj.counts[k] = json.count_delim_records(cj.src, cj.chunks[k].lo, cj.chunks[k].hi, cj.tf, .Json)
+		case .Jsonc: cj.counts[k] = json.count_delim_records(cj.src, cj.chunks[k].lo, cj.chunks[k].hi, cj.tf, .Jsonc)
+		case .Json5: cj.counts[k] = json.count_delim_records(cj.src, cj.chunks[k].lo, cj.chunks[k].hi, cj.tf, .Json5)
+		}
 	}, &cjob)
 	running_idx := start_records
 	for k in 0 ..< len(wave_chunks) {
@@ -217,7 +222,7 @@ drain_coarse_slot :: proc(j: ^Coarse_Rec_Job, slot: ^Coarse_Chunk_Slot, c: tape.
 					// Slice from `tail_pos` so consumed prefixes released via `release_input` are never re-read.
 					tail_src := j.src[tail_pos:c.hi]
 					sub: Exec_Result
-					if j.tf == .Lines && len(tail_src) >= 3 && tail_src[0] == 0xEF && tail_src[1] == 0xBB && tail_src[2] == 0xBF {
+					if j.tf == .Lines && j.jspec != .Json5 && len(tail_src) >= 3 && tail_src[0] == 0xEF && tail_src[1] == 0xBB && tail_src[2] == 0xBF {
 						sub = {err = .Read_Error, read_err = tape.Fault{at = tail_pos, kind = .Bad_Char}}
 					} else {
 						sub = exec_conditional_whole(j.plan, &tail_dec, tail_src, &tail_opts, start_pos = 0)
@@ -566,7 +571,7 @@ exec_json_coarse_wave :: proc(
 	opts: ^Exec_Options,
 ) -> (res: Exec_Result, handled: bool) {
 	jspec, is_json := dec.spec.(json.Spec)
-	if !is_json || jspec != .Json {
+	if !is_json {
 		return {}, false
 	}
 	delim := u8('\n') if tf == .Lines else 0x1e
@@ -673,7 +678,7 @@ exec_json_coarse_wave :: proc(
 	base_indices: [tape.MAX_RECORD_CHUNKS]u64
 	for wave_chunks, _, wave_chunk_base in delim_wave_next(&wave) {
 		wave_n := len(wave_chunks)
-		compute_wave_base_indices(src, tf, wave_chunks, ro.runner, job.res.records, base_indices[:])
+		compute_wave_base_indices(src, tf, jspec, wave_chunks, ro.runner, job.res.records, base_indices[:])
 		for k in 0 ..< wave_n {
 			coarse_chunk_slot_reset(&slots[k], base_indices[k])
 		}

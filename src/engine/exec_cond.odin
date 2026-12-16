@@ -558,44 +558,115 @@ eval_simple_compare_fast :: proc(
 			if lit_type != .String {
 				return cmp.op == .Ne, false, .None, true
 			}
+			lit_s := query.text_of(cmp.literal)
 			if t.spelling & tape.SPELLING_DECODE == 0 {
-				eq := string(tape.span_bytes(doc, t.lo, t.n)) == query.text_of(cmp.literal)
+				eq := string(tape.span_bytes(doc, t.lo, t.n)) == lit_s
 				return eq if cmp.op == .Eq else !eq, false, .None, true
+			}
+			if m, ok_esc := compare_escaped_str(doc, cur, lit_s, cmp.op); ok_esc {
+				return m, false, .None, true
 			}
 		case .Number:
 			if lit_type != .Number {
 				return cmp.op == .Ne, false, .None, true
 			}
-			if lit_i, ok_lit := query.as_i64(cmp.literal); ok_lit {
-				if num, ok_num := tape.node_number(doc, cur); ok_num {
-					if num.kind == .Int {
-						eq := i64(num.bits) == lit_i
-						return eq if cmp.op == .Eq else !eq, false, .None, true
-					}
-					if num.kind == .Uint {
-						eq := lit_i >= 0 && num.bits == u64(lit_i)
-						return eq if cmp.op == .Eq else !eq, false, .None, true
-					}
-				}
+			if res, rok := compare_number_node_literal(doc, cur, cmp.literal); rok {
+				eq := res == 0
+				return eq if cmp.op == .Eq else !eq, false, .None, true
 			}
 		}
 		return false, false, .None, false
 	}
 
-	// Numeric ordering fast path (`<`, `<=`, `>`, `>=`) for signed/unsigned integers.
+	// String ordering fast path (`<`, `<=`, `>`, `>=`) without heap values.
+	if (t.kind == .String || t.kind == .Plain) && lit_type == .String {
+		lit_s := query.text_of(cmp.literal)
+		if t.spelling & tape.SPELLING_DECODE == 0 {
+			res := query.compare_bytes(tape.span_bytes(doc, t.lo, t.n), transmute([]u8)lit_s)
+			return compare_ord_op(res, 0, cmp.op), false, .None, true
+		}
+		if m, ok_esc := compare_escaped_str(doc, cur, lit_s, cmp.op); ok_esc {
+			return m, false, .None, true
+		}
+	}
+
+	// Numeric ordering fast path (`<`, `<=`, `>`, `>=`) for signed/unsigned integers and exact float comparison.
 	if t.kind == .Number && lit_type == .Number {
-		if lit_i, ok_lit := query.as_i64(cmp.literal); ok_lit {
-			if num, ok_num := tape.node_number(doc, cur); ok_num {
-				if num.kind == .Int {
-					return compare_ord_op(i64(num.bits), lit_i, cmp.op), false, .None, true
-				}
-				if num.kind == .Uint && lit_i >= 0 {
-					return compare_ord_op(num.bits, u64(lit_i), cmp.op), false, .None, true
-				}
-			}
+		if res, rok := compare_number_node_literal(doc, cur, cmp.literal); rok {
+			return compare_ord_op(res, 0, cmp.op), false, .None, true
 		}
 	}
 	return false, false, .None, false
+}
+
+// Cold out-of-line helper keeps the 256-byte decode buffer off `eval_simple_compare_fast`'s hot stack frame.
+@(private = "file", cold)
+compare_escaped_str :: #force_no_inline proc(doc: ^tape.Document, cur: tape.Node_Index, lit_s: string, op: query.Compare_Op) -> (matched: bool, handled: bool) {
+	stack_buf: [256]u8 = ---
+	s, dok := tape.node_text(doc, cur, stack_buf[:])
+	if !dok { return false, false }
+	if op == .Eq || op == .Ne {
+		return (s == lit_s) == (op == .Eq), true
+	}
+	return compare_ord_op(query.compare_bytes(transmute([]u8)s, transmute([]u8)lit_s), 0, op), true
+}
+
+// Compares a number node against a numeric literal, returning -1, 0, 1, or `ok = false` for wide/NaN/big-int cases.
+@(private = "file")
+compare_number_node_literal :: #force_inline proc(doc: ^tape.Document, cur: tape.Node_Index, lit: query.Value) -> (res: int, ok: bool) {
+	num, nok := tape.node_number(doc, cur)
+	if !nok { return 0, false }
+	if num.kind == .Float && (doc.format == nil || .Binary not_in doc.format.caps) {
+		// Plain integer tokens that overflowed `u64` decode as `.Float`; defer to exact big-int comparison.
+		form, _ := tape.number_form(doc, cur)
+		if form.frac_digits == 0 && !form.exponent && !form.point && form.kind == 0 {
+			return 0, false
+		}
+	}
+	if lit.kind == .Int {
+		lit_i := lit.i
+		#partial switch num.kind {
+		case .Int:
+			ni := i64(num.bits)
+			return int(ni > lit_i) - int(ni < lit_i), true
+		case .Uint:
+			if lit_i < 0 { return 1, true }
+			return int(num.bits > u64(lit_i)) - int(num.bits < u64(lit_i)), true
+		case .Float:
+			f := transmute(f64)num.bits
+			if f != f { return 0, false }
+			return query.int_against_double(f, lit_i), true
+		}
+		return 0, false
+	}
+	if lit.kind == .Double {
+		lit_f := lit.f
+		if lit_f != lit_f { return 0, false }
+		#partial switch num.kind {
+		case .Int:
+			return -query.int_against_double(lit_f, i64(num.bits)), true
+		case .Float:
+			f := transmute(f64)num.bits
+			if f != f { return 0, false }
+			return int(f > lit_f) - int(f < lit_f), true
+		}
+		return 0, false
+	}
+	if lit_i, lok := query.as_i64(lit); lok {
+		#partial switch num.kind {
+		case .Int:
+			ni := i64(num.bits)
+			return int(ni > lit_i) - int(ni < lit_i), true
+		case .Uint:
+			if lit_i < 0 { return 1, true }
+			return int(num.bits > u64(lit_i)) - int(num.bits < u64(lit_i)), true
+		case .Float:
+			f := transmute(f64)num.bits
+			if f != f { return 0, false }
+			return query.int_against_double(f, lit_i), true
+		}
+	}
+	return 0, false
 }
 
 @(private = "file")

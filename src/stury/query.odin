@@ -210,7 +210,7 @@ jq_run :: proc(
 		disable_direct_extra = opts.want_paths || opts.cancel != nil || len(opts.vars) > 0 || len(opts.aux) > 0 || opts.hooks.value_emit != nil,
 		has_pred_cb = s.pred_prog != nil,
 		serial_eval_ctx = serial_eval,
-		disable_spine_parallel = s.each_prog == nil,
+		disable_spine_parallel = s.each_prog == nil && prog.plan.contract.hints.split.kind != .Length,
 		where_mode = opts.want_paths,
 	)
 	if track_stats {

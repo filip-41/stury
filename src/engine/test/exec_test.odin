@@ -2333,7 +2333,7 @@ exec_budget_nodes_enforced_on_flat_arrays :: proc(t: ^testing.T) {
 
 		r_len, d_len, l_len := run_jq_engine(t, `length`, json.Spec.Json, .Single, big, ro, eo)
 		defer destroy_lines(&l_len)
-		testing.expect_value(t, d_len.kind, engine.Route_Kind.Scan)
+		testing.expect_value(t, d_len.kind, engine.Route_Kind.Spine_Parallel)
 		expect_nodes_exceeded(t, r_len, "big length")
 
 		r_idx, d_idx, l_idx := run_jq_engine(t, `.[0]`, json.Spec.Json, .Single, big, ro, eo)
@@ -2593,5 +2593,116 @@ exec_pipeline_release_input_early_stop_and_pred_worker :: proc(t: ^testing.T) {
 		testing.expect_value(t, res_stop.err, engine.Exec_Error.Stopped)
 		testing.expect_value(t, se.emits, 5)
 		testing.expect_value(t, pw2.init_calls, pw2.fini_calls)
+	}
+}
+
+@(test)
+exec_length_compare_and_json5_regressions :: proc(t: ^testing.T) {
+	pool: host.Pool
+	testing.expect(t, host.pool_init(&pool, 4) == nil)
+	defer host.pool_destroy(&pool)
+	runner := &pool.runner
+
+	emit_total :: proc(_: rawptr, total: u64, emit: engine.Emitter) -> engine.Exec_Error {
+		buf: [32]u8 = ---
+		s := fmt.bprintf(buf[:], "%d", total)
+		return .None if engine.emit_bytes(emit, transmute([]u8)s) else .Stopped
+	}
+
+	// 1. Parallel `length` on a >256 KiB JSON array counts accurately AND rejects a strict-JSON trailing comma.
+	{
+		b := strings.builder_make()
+		defer strings.builder_destroy(&b)
+		strings.write_string(&b, `{"items":[`)
+		n_items := 20000
+		for i in 0 ..< n_items {
+			if i > 0 { strings.write_byte(&b, ',') }
+			fmt.sbprintf(&b, `{{"id":%d,"tag":"item-%d"}}`, i, i)
+		}
+		strings.write_string(&b, `]}`)
+		valid_arr := transmute([]u8)strings.to_string(b)
+
+		ro := engine.Route_Options{runner = runner, input_bytes = len(valid_arr)}
+		eo := engine.Exec_Options{runner = runner, emit_spine_length = emit_total}
+		res, dec, lines := run_jq_engine(t, `.items | length`, json.Spec.Json, .Single, valid_arr, ro, eo)
+		defer destroy_lines(&lines)
+		testing.expect_value(t, dec.kind, engine.Route_Kind.Spine_Parallel)
+		testing.expect_value(t, res.err, engine.Exec_Error.None)
+		testing.expect_value(t, len(lines.lines), 1)
+		testing.expect_value(t, lines.lines[0], "20000")
+
+		// Trailing comma in strict JSON must still fail even on the coarse parallel length route.
+		bad_arr := make([]u8, len(valid_arr) + 1)
+		defer delete(bad_arr)
+		cut := len(valid_arr) - 2 // before `]}`
+		copy(bad_arr[:cut], valid_arr[:cut])
+		bad_arr[cut] = ','
+		copy(bad_arr[cut + 1:], valid_arr[cut:])
+
+		ro_bad := engine.Route_Options{runner = runner, input_bytes = len(bad_arr)}
+		res_bad, _, lines_bad := run_jq_engine(t, `.items | length`, json.Spec.Json, .Single, bad_arr, ro_bad, eo)
+		defer destroy_lines(&lines_bad)
+		testing.expect_value(t, res_bad.err, engine.Exec_Error.Read_Error)
+	}
+
+	// 2. Conditional compare fast paths: exact big-int vs float, escaped/unescaped strings, and float ordering.
+	{
+		nd := transmute([]u8)string(
+			"{\"x\":18446744073709551617,\"s\":\"b\\nc\",\"v\":450.75}\n" +
+			"{\"x\":18446744073709551616,\"s\":\"a\\tb\",\"v\":450.25}\n" +
+			"{\"x\":42,\"s\":\"z\",\"v\":1000.0}\n",
+		)
+		// 18446744073709551617 rounds to 18446744073709551616.0 as f64; equality must stay exact (1 match, not 2).
+		r_eq, d_eq, l_eq := run_jq_engine(t, `select(.x == 18446744073709551616.0)`, json.Spec.Json, .Lines, nd)
+		defer destroy_lines(&l_eq)
+		testing.expect_value(t, d_eq.kind, engine.Route_Kind.Conditional_Whole)
+		testing.expect_value(t, r_eq.err, engine.Exec_Error.None)
+		testing.expect_value(t, len(l_eq.lines), 1)
+		testing.expect(t, strings.contains(l_eq.lines[0], "450.25"))
+
+		r_gt, d_gt, l_gt := run_jq_engine(t, `select(.x > 18446744073709551616.0)`, json.Spec.Json, .Lines, nd)
+		defer destroy_lines(&l_gt)
+		testing.expect_value(t, d_gt.kind, engine.Route_Kind.Conditional_Whole)
+		testing.expect_value(t, r_gt.err, engine.Exec_Error.None)
+		testing.expect_value(t, len(l_gt.lines), 1)
+		testing.expect(t, strings.contains(l_gt.lines[0], "450.75"))
+
+		r_str, d_str, l_str := run_jq_engine(t, `select(.s >= "b\nc")`, json.Spec.Json, .Lines, nd)
+		defer destroy_lines(&l_str)
+		testing.expect_value(t, d_str.kind, engine.Route_Kind.Conditional_Whole)
+		testing.expect_value(t, r_str.err, engine.Exec_Error.None)
+		testing.expect_value(t, len(l_str.lines), 2)
+
+		r_esc, d_esc, l_esc := run_jq_engine(t, `select(.s == "a\tb")`, json.Spec.Json, .Lines, nd)
+		defer destroy_lines(&l_esc)
+		testing.expect_value(t, d_esc.kind, engine.Route_Kind.Conditional_Whole)
+		testing.expect_value(t, r_esc.err, engine.Exec_Error.None)
+		testing.expect_value(t, len(l_esc.lines), 1)
+		testing.expect(t, strings.contains(l_esc.lines[0], "450.25"))
+
+		r_flt, d_flt, l_flt := run_jq_engine(t, `select(.v > 450.5)`, json.Spec.Json, .Lines, nd)
+		defer destroy_lines(&l_flt)
+		testing.expect_value(t, d_flt.kind, engine.Route_Kind.Conditional_Whole)
+		testing.expect_value(t, r_flt.err, engine.Exec_Error.None)
+		testing.expect_value(t, len(l_flt.lines), 2)
+	}
+
+	// 3. Coarse parallel JSON5 `.Lines` records with comments and trailing commas.
+	{
+		b := strings.builder_make()
+		defer strings.builder_destroy(&b)
+		n_recs := 6000
+		for i in 0 ..< n_recs {
+			fmt.sbprintf(&b, "{{id:%d,status:%d,}} // row %d\n", i, 500 if i % 10 == 0 else 200, i)
+		}
+		j5 := transmute([]u8)strings.to_string(b)
+		ro := engine.Route_Options{runner = runner, input_bytes = len(j5)}
+		eo := engine.Exec_Options{runner = runner}
+		r5, d5, l5 := run_jq_engine(t, `select(.status >= 500) | .id`, json.Spec.Json5, .Lines, j5, ro, eo)
+		defer destroy_lines(&l5)
+		testing.expect(t, d5.parallel)
+		testing.expect_value(t, r5.err, engine.Exec_Error.None)
+		testing.expect_value(t, r5.records, u64(n_recs))
+		testing.expect_value(t, len(l5.lines), n_recs / 10)
 	}
 }

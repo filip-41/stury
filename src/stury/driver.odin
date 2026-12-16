@@ -102,7 +102,7 @@ session_make_exec_opts :: proc(
 		eopts.eval_each = session_eval_jq_each if s.each_prog != nil else nil
 		eopts.eval_each_ctx = worker if s.each_prog != nil else nil
 		eopts.eval_each_count = session_eval_jq_each_count if has_count else nil
-		eopts.emit_spine_length = session_emit_jq_spine_length if has_count else nil
+		eopts.emit_spine_length = session_emit_jq_spine_length if (sp_hint != nil && sp_hint.kind == .Length) else nil
 		eopts.pred_eval = session_eval_jq_pred if s.pred_prog != nil else nil
 		eopts.pred_ctx = s if s.pred_prog != nil else nil
 		eopts.pred_eval_worker = session_eval_jq_pred_worker if (s.pred_prog != nil && !opts.disable_workers) else nil

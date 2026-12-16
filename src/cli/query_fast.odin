@@ -124,7 +124,7 @@ route_opts_for :: proc "contextless" (
 		allow_rerun_whole         = true,
 		serial_eval_ctx           = cfg.one_doc || cfg.to_columnar || to_is_yaml || cfg.to_render != .None || (cfg.to_tabular && !par_tabular_ok && !can_direct_tabular_route(o, cfg, plan, sp, total_files)) || (o.sql && (o.budget.steps > 0 || o.budget.memory > 0)),
 		disable_projection_direct = disable_direct_extra || need_facts_whole || need_with_attrs || watch_attrs || projection_direct_blocked(o, cfg, total_files),
-		disable_spine_parallel    = !has_each_cb,
+		disable_spine_parallel    = !has_each_cb && !(plan != nil && !o.sql && !o.jsonpath && plan.hints.split.kind == .Length),
 		disable_conditional_whole = plan != nil && !query.conditional_has_fast_pred(&plan.hints.conditional) && !has_pred_cb,
 	}
 }

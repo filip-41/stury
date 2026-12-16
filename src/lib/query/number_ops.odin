@@ -358,10 +358,9 @@ compare_numbers :: proc(h: ^Heap, a, b: Value) -> int {
 	return compare_wide(h, a, b)
 }
 
-@(private = "file")
-int_against_double :: proc(f: f64, i: i64) -> int {
-	if math.is_nan(f) || f < -TWO_63 { return -1 }
-	if f >= TWO_63                   { return 1 }
+int_against_double :: #force_inline proc "contextless" (f: f64, i: i64) -> int {
+	if f != f || f < -TWO_63 { return -1 }
+	if f >= TWO_63           { return 1 }
 	t := math.trunc(f)
 	if ti := i64(t); ti != i {
 		return int(ti > i) - int(ti < i)
