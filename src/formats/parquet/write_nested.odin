@@ -1,319 +1,30 @@
 package parquet
 
-import "base:intrinsics"
 import "base:runtime"
-import base_sort "stury:lib/base/sort"
 import "core:strings"
-import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
 
-// Nested Parquet schema inference (Struct / 3-level List), explicit schema validation (Struct / List / Map),
+// Nested Parquet schema materialization (Struct / 3-level List), explicit schema validation (Struct / List / Map),
 // iterative Dremel definition/repetition level shredding, and serial + parallel nested RowGroup writing.
 
 @(private = "file")
-Inferred_Kind :: enum u8 {
-	Null,
-	Boolean,
-	Int64,
-	Double,
-	Utf8,
-	Binary,
-	List,
-	Struct,
-}
-
-@(private = "file")
-Inferred_Node :: struct {
-	name:           string,
-	kind:           Inferred_Kind,
-	num:            tape.Number_Domain,
-	nullable:       bool,
-	seen:           bool,
-	date_kind:      tape.Date_Kind,
-	time_utc:       bool,
-	non_null_count: int,
-	occ_count:      int,
-	last_visit:     u64,
-	first_at:       tape.Node_Index,
-	elem:           ^Inferred_Node,
-	next_free:      ^Inferred_Node, // intrusive LIFO link used only by `destroy_inferred_node`
-	children:       [dynamic]^Inferred_Node,
-	child_map:      map[string]int, // lazily built when `len(children) > 16`
-}
-
-// Iterative intrusive-stack tree destruction (zero recursion, zero allocation).
-@(private = "file")
-destroy_inferred_node :: proc(root: ^Inferred_Node, a: runtime.Allocator) {
-	head := root
-	for head != nil {
-		n := head
-		head = n.next_free
-		if n.elem != nil {
-			n.elem.next_free = head
-			head = n.elem
-		}
-		for c in n.children {
-			if c != nil {
-				c.next_free = head
-				head = c
-			}
-		}
-		delete(n.name, a)
-		delete(n.children)
-		delete(n.child_map)
-		free(n, a)
-	}
-}
-
-@(private = "file", require_results)
-alloc_inferred_node :: proc(name: string, nullable: bool, a: runtime.Allocator) -> (^Inferred_Node, runtime.Allocator_Error) {
-	nf, aerr := new(Inferred_Node, a)
-	if aerr != nil || nf == nil {
-		return nil, aerr if aerr != nil else .Out_Of_Memory
-	}
-	if len(name) > 0 {
-		cl, cerr := strings.clone(name, a)
-		if cerr != nil {
-			free(nf, a)
-			return nil, cerr
-		}
-		nf.name = cl
-	}
-	nf.nullable = nullable
-	nf.children.allocator = a
-	nf.child_map.allocator = a
-	return nf, nil
-}
-
-@(private = "file")
-Infer_Frame :: struct {
-	dst:       ^Inferred_Node,
-	iter:      tape.Children,
-	is_obj:    bool,
-	cur_visit: u64,
-	hint:      int,
-	depth:     u64,
-}
-
-@(private = "file", require_results)
-infer_push_value :: proc(
-	doc: ^tape.Document,
-	r: tape.Reader,
-	at: tape.Node_Index,
-	dst: ^Inferred_Node,
-	fast_text_num: bool,
-	visit_seq: ^u64,
-	stack: ^[dynamic]Infer_Frame,
-	text_scratch: ^[dynamic]u8,
-	a: runtime.Allocator,
-	depth: u64,
-) -> Write_Error {
-	if depth > u64(tape.DEFAULT_DEPTH) {
-		return ops_write.Refused{at, .Malformed}
-	}
-	t := doc.nodes[at]
-	#partial switch t.kind {
-	case .Null:
-		dst.nullable = true
-		return nil
-	case .True, .False:
-		if !dst.seen || dst.kind == .Null {
-			dst.kind, dst.seen = .Boolean, true
-		} else if dst.kind != .Boolean {
-			return ops_write.Refused{at, .No_Spelling}
-		}
-		return nil
-	case .Number:
-		cur := dst.num
-		if intrinsics.expect(cur == .None && dst.seen, false) {
-			return ops_write.Refused{at, .No_Spelling}
-		}
-		next, ok := tape.widen_number_node(cur, doc, doc.src, at, t, fast_text_num)
-		if intrinsics.expect(!ok, false) {
-			return ops_write.Refused{at, .No_Spelling}
-		}
-		if intrinsics.expect(next != cur, false) {
-			dst.num = next
-			dst.kind = .Double if next == .Float else .Int64
-			dst.seen = true
-		}
-		return nil
-	case .String, .Plain:
-		if !dst.seen || dst.kind == .Null {
-			dst.kind, dst.seen = .Utf8, true
-			if .Dates in doc.flags {
-				if dk, tu, dok := infer_node_date_kind(doc, at, text_scratch); dok {
-					dst.date_kind = dk
-					dst.time_utc = tu
-				}
-			}
-		} else if dst.kind != .Utf8 {
-			return ops_write.Refused{at, .No_Spelling}
-		} else if dst.date_kind != .None && .Dates in doc.flags {
-			dk, tu, dok := infer_node_date_kind(doc, at, text_scratch)
-			if !dok || dk != dst.date_kind || (dk == .Local_Time && tu != dst.time_utc) {
-				dst.date_kind = .None
-				dst.time_utc = false
-			}
-		}
-		return nil
-	case .Bytes:
-		if !dst.seen || dst.kind == .Null {
-			dst.kind, dst.seen = .Binary, true
-		} else if dst.kind != .Binary {
-			return ops_write.Refused{at, .No_Spelling}
-		}
-		return nil
-	case .Array:
-		// Each inferred JSON array materializes two Parquet schema groups (`<name>` + `list`) plus its `element`.
-		if depth + 2 > u64(tape.DEFAULT_DEPTH) {
-			return ops_write.Refused{at, .Malformed}
-		}
-		if !dst.seen || dst.kind == .Null {
-			dst.kind, dst.seen = .List, true
-			if dst.elem == nil {
-				ef, aerr := alloc_inferred_node("element", false, a)
-				if aerr != nil { return aerr }
-				dst.elem = ef
-			}
-		} else if dst.kind != .List {
-			return ops_write.Refused{at, .No_Spelling}
-		}
-		if t.spelling & tape.CONTAINER_PARTIAL != 0 {
-			return ops_write.Refused{at, .Partial}
-		}
-		c, p, cerr := tape.children(r, at, a)
-		if cerr != nil { return cerr }
-		if p != .Found { return ops_write.Refused{at, .Partial} }
-		if _, aerr := append(stack, Infer_Frame{
-			dst    = dst.elem,
-			iter   = c,
-			is_obj = false,
-			depth  = depth + 2,
-		}); aerr != nil {
-			tape.destroy_children(&c)
-			return aerr
-		}
-		return nil
-	case .Object:
-		if !dst.seen || dst.kind == .Null {
-			dst.kind, dst.seen, dst.first_at = .Struct, true, at
-		} else if dst.kind != .Struct {
-			return ops_write.Refused{at, .No_Spelling}
-		}
-		if t.spelling & tape.CONTAINER_PARTIAL != 0 {
-			return ops_write.Refused{at, .Partial}
-		}
-		c, p, cerr := tape.children(r, at, a)
-		if cerr != nil { return cerr }
-		if p != .Found { return ops_write.Refused{at, .Partial} }
-		visit_seq^ += 1
-		dst.non_null_count += 1
-		if _, aerr := append(stack, Infer_Frame{
-			dst       = dst,
-			iter      = c,
-			is_obj    = true,
-			cur_visit = visit_seq^,
-			hint      = 0,
-			depth     = depth + 1,
-		}); aerr != nil {
-			tape.destroy_children(&c)
-			return aerr
-		}
-		return nil
-	}
-	return ops_write.Refused{at, .No_Spelling}
-}
-
-@(private = "file", require_results)
-infer_lookup_or_add_child :: proc(
-	dst: ^Inferred_Node,
-	kname: string,
-	hint: ^int,
-	a: runtime.Allocator,
-) -> (child: ^Inferred_Node, err: runtime.Allocator_Error) {
-	if hint^ < len(dst.children) && dst.children[hint^].name == kname {
-		child = dst.children[hint^]
-		hint^ += 1
-		return child, nil
-	}
-	if len(dst.child_map) > 0 {
-		if j, ok := dst.child_map[kname]; ok {
-			hint^ = j + 1
-			return dst.children[j], nil
-		}
-	} else {
-		for existing, j in dst.children {
-			if existing.name == kname {
-				hint^ = j + 1
-				return existing, nil
-			}
-		}
-	}
-	nf := alloc_inferred_node(kname, false, a) or_return
-	if _, perr := append(&dst.children, nf); perr != nil {
-		destroy_inferred_node(nf, a)
-		return nil, perr
-	}
-	new_idx := len(dst.children) - 1
-	if len(dst.child_map) > 0 {
-		reserve(&dst.child_map, len(dst.child_map) + 1) or_return
-		dst.child_map[nf.name] = new_idx
-	} else if len(dst.children) > 16 {
-		reserve(&dst.child_map, len(dst.children)) or_return
-		for c, j in dst.children {
-			dst.child_map[c.name] = j
-		}
-	}
-	hint^ = len(dst.children)
-	return nf, nil
-}
-
-@(private = "file", require_results)
-finalize_inferred_nullability :: proc(root: ^Inferred_Node, work: ^[dynamic]^Inferred_Node) -> runtime.Allocator_Error {
-	clear(work)
-	append(work, root) or_return
-	for len(work^) > 0 {
-		n := pop(work)
-		if n.kind == .Struct {
-			for c in n.children {
-				if c.occ_count < n.non_null_count {
-					c.nullable = true
-				}
-				append(work, c) or_return
-			}
-		} else if n.kind == .List && n.elem != nil {
-			append(work, n.elem) or_return
-		}
-	}
-	return nil
-}
-
-@(private = "file", require_results)
-sort_inferred_nodes :: proc(root: ^Inferred_Node, work: ^[dynamic]^Inferred_Node) -> runtime.Allocator_Error {
-	clear(work)
-	append(work, root) or_return
-	for len(work^) > 0 {
-		n := pop(work)
-		if len(n.children) > 1 {
-			base_sort.by(n.children[:], proc(a, b: ^Inferred_Node) -> bool { return a.name < b.name })
-		}
-		for c in n.children {
-			append(work, c) or_return
-		}
-		if n.elem != nil {
-			append(work, n.elem) or_return
-		}
-	}
-	return nil
+PARQUET_NESTED_INFER_CFG :: ops_write.Columnar_Infer_Config{
+	elem_name              = "element",
+	max_depth              = u64(tape.DEFAULT_DEPTH),
+	list_depth_step        = 2,
+	start_depth            = 1,
+	depth_refusal          = .Malformed,
+	nested_struct_nullable = false,
+	check_time_utc         = true,
+	allow_nested           = true,
 }
 
 @(private = "file", require_results)
 materialize_inferred_children :: proc(
-	root: ^Inferred_Node,
+	root: ^ops_write.Columnar_Node,
 	out: ^[dynamic]Schema_Element,
-	work: ^[dynamic]^Inferred_Node,
+	work: ^[dynamic]^ops_write.Columnar_Node,
 	a: runtime.Allocator,
 ) -> Write_Error {
 	clear(work)
@@ -463,61 +174,31 @@ infer_nested_parquet_schema :: proc(
 	key_scratch: ^[dynamic]u8,
 	a: runtime.Allocator,
 ) -> (schema: []Schema_Element, err: Write_Error) {
-	fast_text_num := tape.has_fast_text_numbers(doc)
-	root, rerr := alloc_inferred_node("schema", false, a)
-	if rerr != nil { return nil, rerr }
-	root.kind = .Struct
-	root.seen = true
-	defer destroy_inferred_node(root, a)
+	root := ops_write.Columnar_Node{kind = .Struct, seen = true}
+	root.children.allocator = a
+	root.child_map.allocator = a
+	defer ops_write.columnar_root_destroy(&root, a)
 
-	infer_stack := make([dynamic]Infer_Frame, 0, 16, a) or_return
+	row_vals := make([dynamic]tape.Node_Index, a)
+	defer delete(row_vals)
+	infer_stack := make([dynamic]ops_write.Columnar_Infer_Frame, 0, 16, a) or_return
 	defer {
-		for &fr in infer_stack {
-			tape.destroy_children(&fr.iter)
-		}
+		for &fr in infer_stack { tape.destroy_children(&fr.iter) }
 		delete(infer_stack)
 	}
 
-	r := tape.Reader{doc = doc}
-	visit_seq := u64(0)
-	for row_at in rows {
-		if doc.nodes[row_at].kind != .Object {
-			return nil, ops_write.Refused{row_at, .Not_A_Table}
-		}
-		infer_push_value(doc, r, row_at, root, fast_text_num, &visit_seq, &infer_stack, key_scratch, a, 0) or_return
-		for len(infer_stack) > 0 {
-			top := &infer_stack[len(infer_stack) - 1]
-			key, val, cp := tape.next_child(r, &top.iter)
-			if cp == .Missing {
-				tape.destroy_children(&top.iter)
-				pop(&infer_stack)
-				continue
-			}
-			if cp != .Found {
-				return nil, ops_write.Refused{row_at, .Partial}
-			}
-			depth := top.depth
-			if top.is_obj {
-				kname := read_key_into(doc, r, top.iter, key, key_scratch) or_return
-				child := infer_lookup_or_add_child(top.dst, kname, &top.hint, a) or_return
-				if child.last_visit != top.cur_visit {
-					child.last_visit = top.cur_visit
-					child.occ_count += 1
-				}
-				infer_push_value(doc, r, val, child, fast_text_num, &visit_seq, &infer_stack, key_scratch, a, depth) or_return
-			} else {
-				elem_dst := top.dst
-				infer_push_value(doc, r, val, elem_dst, fast_text_num, &visit_seq, &infer_stack, key_scratch, a, depth) or_return
-			}
-		}
-	}
+	rows_seen, visit_seq: u64
+	_ = ops_write.columnar_infer_object_rows(
+		doc, rows, &root, &row_vals, &rows_seen,
+		PARQUET_NESTED_INFER_CFG, &visit_seq, &infer_stack, key_scratch, a,
+	) or_return
 
-	work := make([dynamic]^Inferred_Node, 0, 16, a) or_return
+	work := make([dynamic]^ops_write.Columnar_Node, 0, 16, a) or_return
 	defer delete(work)
 
-	finalize_inferred_nullability(root, &work) or_return
+	ops_write.columnar_finalize_nullability(&root, &work) or_return
 	if sort_keys && len(root.children) > 0 {
-		sort_inferred_nodes(root, &work) or_return
+		ops_write.columnar_sort_tree(&root, &work) or_return
 	}
 	if len(root.children) > int(max(i32)) {
 		return nil, ops_write.Refused{0, .No_Spelling}
@@ -540,7 +221,7 @@ infer_nested_parquet_schema :: proc(
 		delete(rname, a)
 		return nil, aerr
 	}
-	materialize_inferred_children(root, &list, &work, a) or_return
+	materialize_inferred_children(&root, &list, &work, a) or_return
 	shrink(&list)
 	return list[:], nil
 }
@@ -742,7 +423,7 @@ destroy_struct_field_maps :: proc(maps: []Struct_Field_Map, a: runtime.Allocator
 	delete(maps, a)
 }
 
-@(private = "file")
+@(private)
 destroy_written_row_group :: proc(rg: ^Row_Group, a: runtime.Allocator) {
 	for cc in rg.columns {
 		delete(cc.meta_data.statistics.min_value, a)
@@ -832,7 +513,7 @@ collect_struct_fields :: proc(
 		key, val, cp := tape.next_child(r, &c)
 		if cp == .Missing { break }
 		if cp != .Found { return ops_write.Refused{val_idx, .Partial} }
-		kname := read_key_into(doc, r, c, key, key_scratch) or_return
+		kname := ops_write.columnar_read_key_into(doc, r, c, key, key_scratch) or_return
 		if hint < nch && tree.nodes[sn.children[hint]].name == kname {
 			dst_vals[hint] = val
 			hint += 1
@@ -1344,27 +1025,7 @@ write_nested_row_groups_parallel :: proc(
 	enc: Encode_Options,
 	a: runtime.Allocator,
 ) -> Write_Error {
-	Par_Nested_RG :: struct {
-		out: ops_write.Out,
-		rg:  Row_Group,
-		err: Write_Error,
-	}
-
-	locked: hook.Locked_Allocator
-	hook.locked_allocator_init(&locked, a)
-	w_alloc := hook.locked_allocator(&locked)
-
-	results, rerr := make([]Par_Nested_RG, n_rgs, a)
-	if rerr != nil { return rerr }
-	defer {
-		for &rr in results {
-			ops_write.out_drop(&rr.out)
-			destroy_written_row_group(&rr.rg, a)
-		}
-		delete(results, a)
-	}
-
-	Par_Nested_Ctx :: struct {
+	Nested_Ctx :: struct {
 		doc:        ^tape.Document,
 		rows:       []tape.Node_Index,
 		rg_size:    int,
@@ -1372,11 +1033,8 @@ write_nested_row_groups_parallel :: proc(
 		field_maps: []Struct_Field_Map,
 		leaf_paths: [][]string,
 		enc:        Encode_Options,
-		results:    []Par_Nested_RG,
-		allocator:  runtime.Allocator,
 	}
-
-	wctx := Par_Nested_Ctx{
+	wctx := Nested_Ctx{
 		doc        = doc,
 		rows       = rows,
 		rg_size    = rg_size,
@@ -1384,52 +1042,43 @@ write_nested_row_groups_parallel :: proc(
 		field_maps = field_maps,
 		leaf_paths = leaf_paths,
 		enc        = enc,
-		results    = results,
-		allocator  = w_alloc,
 	}
 
-	worker :: proc(raw_ctx: rawptr, rgi: int) {
-		c := (^Par_Nested_Ctx)(raw_ctx)
-		res := &c.results[rgi]
+	encode_nested :: proc(c: ^Nested_Ctx, rgi: int, rg_out: ^ops_write.Out, wa: runtime.Allocator) -> (rg: Row_Group, err: Write_Error) {
 		start := rgi * c.rg_size
 		rg_rows := min(c.rg_size, len(c.rows) - start)
 		end := start + rg_rows
 
-		if serr := ops_write.out_start(&res.out, c.allocator, {}, 4096); serr != nil {
-			res.err = serr
-			return
-		}
-		leaf_bufs, lberr := make([]Leaf_Buf, len(c.tree.leaves), c.allocator)
-		if lberr != nil { res.err = lberr; return }
+		leaf_bufs := make([]Leaf_Buf, len(c.tree.leaves), wa) or_return
 		for &lb in leaf_bufs {
-			lb.defs.allocator = c.allocator
-			lb.reps.allocator = c.allocator
-			lb.vals.allocator = c.allocator
+			lb.defs.allocator = wa
+			lb.reps.allocator = wa
+			lb.vals.allocator = wa
 		}
-		defer destroy_leaf_bufs(leaf_bufs, c.allocator)
+		defer destroy_leaf_bufs(leaf_bufs, wa)
 
 		shred_scratch: Shred_Scratch
-		shred_scratch_init(&shred_scratch, c.allocator)
+		shred_scratch_init(&shred_scratch, wa)
 		defer shred_scratch_destroy(&shred_scratch)
 
-		comp_scratch := make([dynamic]u8, c.allocator)
+		comp_scratch := make([dynamic]u8, wa)
 		defer delete(comp_scratch)
-		page_buf := make([dynamic]u8, c.allocator)
+		page_buf := make([dynamic]u8, wa)
 		defer delete(page_buf)
-		level_rle := make([dynamic]u8, c.allocator)
+		level_rle := make([dynamic]u8, wa)
 		defer delete(level_rle)
-		text_scratch := make([dynamic]u8, c.allocator)
+		text_scratch := make([dynamic]u8, wa)
 		defer delete(text_scratch)
 		dict_scratch: Dict_Scratch
-		dict_scratch_init(&dict_scratch, c.allocator)
+		dict_scratch_init(&dict_scratch, wa)
 		defer dict_scratch_destroy(&dict_scratch)
 		tw: Thrift_Writer
-		tw_init(&tw, c.allocator)
+		tw_init(&tw, wa)
 		defer tw_destroy(&tw)
 
 		local_pos := i64(0)
-		rg, werr := encode_nested_row_group(
-			&res.out,
+		return encode_nested_row_group(
+			rg_out,
 			&local_pos,
 			c.doc,
 			c.rows[start:end],
@@ -1445,42 +1094,9 @@ write_nested_row_groups_parallel :: proc(
 			&page_buf,
 			&comp_scratch,
 			&level_rle,
-			c.allocator,
+			wa,
 		)
-		if werr != nil {
-			res.err = werr
-			return
-		}
-		res.rg = rg
 	}
 
-	tape.fan_each(enc.runner, n_rgs, worker, &wctx)
-
-	for &rr in results {
-		if rr.err != nil { return rr.err }
-	}
-
-	for &rr in results {
-		rg_base := file_pos^
-		if rr.out.cursor > 0 {
-			ops_write.put(out, rr.out.buf[:rr.out.cursor])
-			if out.err != nil { return out.err }
-			file_pos^ += i64(rr.out.cursor)
-		}
-		ops_write.out_drop(&rr.out)
-
-		rr.rg.file_offset = rg_base
-		for &cc in rr.rg.columns {
-			cc.file_offset += rg_base
-			cc.meta_data.data_page_offset += rg_base
-			if cc.meta_data.has_dictionary_page {
-				cc.meta_data.dictionary_page_offset += rg_base
-			}
-		}
-		if _, aerr := append(row_groups, rr.rg); aerr != nil {
-			return aerr
-		}
-		rr.rg.columns = nil
-	}
-	return nil
+	return fan_write_row_groups(out, file_pos, row_groups, enc.runner, n_rgs, &wctx, encode_nested, a)
 }

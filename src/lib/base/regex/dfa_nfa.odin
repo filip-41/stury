@@ -220,6 +220,93 @@ holds :: proc "contextless" (kind: Assert_Kind, before, after: int) -> bool {
 	return false
 }
 
+// Walks epsilon-reachable items from `pc` between classes `before` and `after`, appending unique item indices to `out`.
+@(require_results)
+closure_walk :: proc(
+	insts: []Inst,
+	base: []i32,
+	pc, before, after: int,
+	walk: u32,
+	pc_seen, item_seen: []u32,
+	todo: ^[dynamic]int,
+	out: ^[dynamic]u32,
+	$LAZY: bool,
+	b: ^Builder = nil,
+	gate: ^Gate = nil,
+) -> bool {
+	take :: #force_inline proc(out: ^[dynamic]u32, item_seen: []u32, walk: u32, it: i32, $LAZY: bool) -> bool {
+		if item_seen[it] != walk {
+			item_seen[it] = walk
+			when LAZY {
+				return gate_append(out, u32(it))
+			} else {
+				append(out, u32(it))
+			}
+		}
+		return true
+	}
+	// The instructions are visited in the order of their alternatives, so the items come out in that order. An entry
+	// past the program is a lazy Rep's first item, taken after its exit.
+	clear(todo)
+	append(todo, pc)
+	when LAZY {
+		if gate.failed {
+			return false
+		}
+	}
+	for len(todo) > 0 {
+		at := pop(todo)
+		if at >= len(insts) {
+			take(out, item_seen, walk, base[at - len(insts)], LAZY) or_return
+			continue
+		}
+		if pc_seen[at] == walk {
+			continue
+		}
+		pc_seen[at] = walk
+		when !LAZY {
+			charge(b, 1) or_return
+		}
+		ins := insts[at]
+		#partial switch ins.op {
+		case .Match, .Str, .Class, .Any, .Any_All, .Char_Fold, .Look_End:
+			take(out, item_seen, walk, base[at], LAZY) or_return
+		case .Assert:
+			if holds(Assert_Kind(ins.a), before, after) {
+				append(todo, at + 1)
+			}
+		case .Split:
+			append(todo, int(ins.b), int(ins.a))
+		case .Split_Head:
+			append(todo, int(ins.b), at + 1)
+		case .Jmp:
+			append(todo, int(ins.a))
+		case .Look:
+			// Only a leading look-ahead reaches here. Its body is a part of the product, so the thread skips it.
+			append(todo, int(ins.b) + 1)
+		case .Save, .Set, .Unset, .Check:
+			// An empty iteration that Check ends or fails is a path the loop's exit already takes.
+			append(todo, at + 1)
+		case .Rep:
+			take(out, item_seen, walk, base[at], LAZY) or_return
+			if ins.a == 0 {
+				append(todo, at + 2)
+			}
+		case .Rep_Lazy:
+			append(todo, len(insts) + at)
+			if ins.a == 0 {
+				append(todo, at + 2)
+			}
+		}
+		when LAZY {
+			if gate.failed {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // Returns the items, Match among them, that a thread at instruction `pc` reaches through instructions that read
 // nothing, between a character of class `before` and one of class `after`. Each visited instruction is charged. The
 // result is cached in `b.closures`.
@@ -233,65 +320,53 @@ closure_of :: proc(b: ^Builder, pc, before, after: int) -> (reach: []u32, ok: bo
 	if cached, seen := b.closures[key]; seen {
 		return cached, true
 	}
-	insts := b.re.insts
 	b.walk += 1
 	set := make([dynamic]u32)
-	take :: #force_inline proc(b: ^Builder, set: ^[dynamic]u32, it: i32) {
-		if b.item_seen[it] != b.walk {
-			b.item_seen[it] = b.walk
-			append(set, u32(it))
-		}
-	}
-	// The instructions are visited in the order of their alternatives, so the items come out in that order. An entry
-	// past the program is a lazy Rep's first item, taken after its exit.
-	clear(&b.todo)
-	append(&b.todo, pc)
-	for len(b.todo) > 0 {
-		at := pop(&b.todo)
-		if at >= len(insts) {
-			take(b, &set, b.base[at - len(insts)])
-			continue
-		}
-		if b.pc_seen[at] == b.walk {
-			continue
-		}
-		b.pc_seen[at] = b.walk
-		charge(b, 1) or_return
-		ins := insts[at]
-		#partial switch ins.op {
-		case .Match, .Str, .Class, .Any, .Any_All, .Char_Fold, .Look_End:
-			take(b, &set, b.base[at])
-		case .Assert:
-			if holds(Assert_Kind(ins.a), before, after) {
-				append(&b.todo, at + 1)
-			}
-		case .Split:
-			append(&b.todo, int(ins.b), int(ins.a))
-		case .Split_Head:
-			append(&b.todo, int(ins.b), at + 1)
-		case .Jmp:
-			append(&b.todo, int(ins.a))
-		case .Look:
-			// Only a leading look-ahead reaches here. Its body is a part of the product, so the thread skips it.
-			append(&b.todo, int(ins.b) + 1)
-		case .Save, .Set, .Unset, .Check:
-			// An empty iteration that Check ends or fails is a path the loop's exit already takes.
-			append(&b.todo, at + 1)
-		case .Rep:
-			take(b, &set, b.base[at])
-			if ins.a == 0 {
-				append(&b.todo, at + 2)
-			}
-		case .Rep_Lazy:
-			append(&b.todo, len(insts) + at)
-			if ins.a == 0 {
-				append(&b.todo, at + 2)
-			}
-		}
-	}
+	closure_walk(b.re.insts, b.base, pc, before, after, b.walk, b.pc_seen, b.item_seen, &b.todo, &set, false, b = b) or_return
 	charge(b, 0) or_return
 	b.closures[key] = set[:]
 	return set[:], charge(b, 0)
+}
+
+@(require_results)
+expand_threads :: proc(
+	items: []Item,
+	in_set: []u32,
+	stamp: u32,
+	set: ^[dynamic]u32,
+	threads: []u32,
+	before, after: int,
+	$STOP: bool,
+	ctx: $C,
+	$get_closure: proc(ctx: C, pc, before, after: int) -> ([]u32, bool),
+) -> (
+	matched: bool,
+	ok: bool,
+) {
+	n := len(items)
+	clear(set)
+	walk: for x in threads {
+		if int(x) < n {
+			if in_set[x] != stamp {
+				in_set[x] = stamp
+				append(set, x)
+			}
+			continue
+		}
+		reach := get_closure(ctx, int(x) - n, before, after) or_return
+		for it in reach {
+			if items[it].atom == MATCH_ITEM {
+				matched = true
+				when STOP {
+					break walk
+				}
+			} else if in_set[it] != stamp {
+				in_set[it] = stamp
+				append(set, it)
+			}
+		}
+	}
+	return matched, true
 }
 
 // Fills `set` with the reading items `threads` reach, in order, between a character of class `before` and one of class
@@ -307,28 +382,12 @@ expand :: proc(
 	matched: bool,
 	ok: bool,
 ) {
-	n := len(b.items)
 	b.stamp += 1
-	clear(set)
-	walk: for x in threads {
-		if int(x) < n {
-			add_item(b, set, x)
-			continue
-		}
-		reach := closure_of(b, int(x) - n, before, after) or_return
+	return expand_threads(b.items[:], b.in_set, b.stamp, set, threads, before, after, stop, b, proc(b: ^Builder, pc, before, after: int) -> (reach: []u32, ok: bool) {
+		reach = closure_of(b, pc, before, after) or_return
 		charge(b, len(reach)) or_return
-		for it in reach {
-			if b.items[it].atom == MATCH_ITEM {
-				matched = true
-				when stop {
-					break walk
-				}
-			} else {
-				add_item(b, set, it)
-			}
-		}
-	}
-	return matched, true
+		return reach, true
+	})
 }
 
 // Returns the threads after reading item `it`'s character, in the order of their alternatives: the next item of the

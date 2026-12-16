@@ -62,14 +62,14 @@ text_loop :: #force_inline proc "contextless" (p, end: [^]u8, t: ^Tokenizer($H, 
 			when K == .Data {
 				t.text_hi = at(t, q)
 				when STREAM {
-					t.text_err_len = len(t.h.errors)
+					t.text_err_len = stream_err_len(t.h)
 					t.text_judged = t.judged
 				}
 				return q[1:], 1, 0
 			} else when K == .Rcdata || K == .Rawtext {
 				t.text_hi = at(t, q)
 				when STREAM {
-					t.text_err_len = len(t.h.errors)
+					t.text_err_len = stream_err_len(t.h)
 					t.text_judged = t.judged
 				}
 				q = q[1:]
@@ -84,7 +84,7 @@ text_loop :: #force_inline proc "contextless" (p, end: [^]u8, t: ^Tokenizer($H, 
 			} else when K == .Script_Data {
 				t.text_hi = at(t, q)
 				when STREAM {
-					t.text_err_len = len(t.h.errors)
+					t.text_err_len = stream_err_len(t.h)
 					t.text_judged = t.judged
 				}
 				return q[1:], 1, 0

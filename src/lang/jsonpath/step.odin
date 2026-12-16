@@ -38,7 +38,7 @@ deliver_inline :: proc(m: ^Machine, dest: Query_Dest, owner_idx: int, val: query
 // Returns true if a new frame was pushed onto `m.run.frames`.
 @(private = "file")
 push_child_frame :: proc(m: ^Machine, f: ^Eval_Frame, kind: Eval_Frame_Kind, next_seg: int, child, key: query.Value, idx: i64, is_obj: bool) -> bool {
-	if kind == .Seg_Step && (!m.want_paths || f.dest != .Emit) && !m.has_steps {
+	if kind == .Seg_Step && (!m.want_paths || f.dest != .Emit) && !m.steps.active {
 		if key.kind != .Absent {
 			query.release(m.h, key)
 		}
@@ -190,12 +190,9 @@ step_seg :: proc(m: ^Machine, f: ^Eval_Frame) {
 	// Collapse consecutive static single-selector `.Name`/`.Index` chains in place when paths are not tracked.
 	if f.stage == 0 && f.sel_idx == 0 && (!m.want_paths || f.dest != .Emit) {
 		for f.seg_idx < len(f.segs) && is_static_seg(f.segs[f.seg_idx]) {
-			if m.has_steps {
-				if m.steps_left == 0 && !refill_steps(m) {
-					abort_run(m, .Exceeded)
-					return
-				}
-				m.steps_left -= 1
+			if query.step_budget_take(&m.steps) != .Ok {
+				abort_run(m, .Exceeded)
+				return
 			}
 			next, ok, hop_end := step_static_once(m.h, f.val, f.segs[f.seg_idx].selectors[0])
 			query.release(m.h, f.val)
@@ -302,7 +299,7 @@ step_seg :: proc(m: ^Machine, f: ^Eval_Frame) {
 			push_child_frame(m, f, .Seg_Step, f.seg_idx + 1, child, key, idx, vtype == .Object)
 			return
 		}
-		if !m.has_steps && is_simple_bool_expr(sel.filter) {
+		if !m.steps.active && is_simple_bool_expr(sel.filter) {
 			hit, eval_ok := eval_simple_bool(m, sel.filter, child)
 			if !eval_ok {
 				query.release(m.h, child)
@@ -423,12 +420,9 @@ step_descend :: proc(m: ^Machine, f: ^Eval_Frame) {
 				query.release(m.h, key)
 			}
 			query.release(m.h, child)
-			if m.has_steps {
-				if m.steps_left == 0 && !refill_steps(m) {
-					abort_run(m, .Exceeded)
-					return
-				}
-				m.steps_left -= 1
+			if query.step_budget_take(&m.steps) != .Ok {
+				abort_run(m, .Exceeded)
+				return
 			}
 			continue
 		}

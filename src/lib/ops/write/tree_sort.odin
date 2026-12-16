@@ -2,8 +2,8 @@ package write
 
 import "base:intrinsics"
 import "base:runtime"
-import "core:slice"
 import "core:unicode/utf8"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/core/tape"
 
 // Object key sorting for `Tree` (`sort_keys`, CBOR `length_first`, and `no_dups`).
@@ -122,7 +122,7 @@ rank_less :: #force_inline proc "contextless" (a, b: Rank, $LENGTH_FIRST: bool, 
 
 @(private = "file")
 sort_ranks :: #force_inline proc(order: []Rank, $LENGTH_FIRST: bool, $UTF16: bool) {
-	slice.stable_sort_by(order, proc(a, b: Rank) -> bool { return rank_less(a, b, LENGTH_FIRST, UTF16) })
+	base_sort.stable_by(order, proc(a, b: Rank) -> bool { return rank_less(a, b, LENGTH_FIRST, UTF16) })
 }
 
 // Collects and sorts object members of `f` into `w.pairs[f.pairs_lo:]`; sets `w.err` and halts walk on failure.

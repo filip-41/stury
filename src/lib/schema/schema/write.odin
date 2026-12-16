@@ -2,8 +2,8 @@
 package schema
 
 import "base:runtime"
-import "core:slice"
 import "core:strings"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
@@ -83,7 +83,7 @@ write_schema :: proc(d: ^rules.Description, allocator := context.allocator) -> (
 	if w.oom { return {}, make_error(.No_Memory, "", "out of memory", allocator = allocator) }
 	if w.refused != "" { return {}, make_error(.Unsupported, w.refused, "unsupported schema feature for 2020-12 writer", allocator = allocator) }
 	if len(w.defs) > 0 {
-		slice.sort(w.defs[:])
+		base_sort.ordered(w.defs[:])
 		if len(d.nodes) <= INLINE_SPANS {
 			w.ref_spans = spans_inline[:len(d.nodes)]
 		} else {

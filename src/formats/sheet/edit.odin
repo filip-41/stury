@@ -34,9 +34,57 @@ commit :: proc(
 	if ov.base.ext == nil || len(ov.base.ext.sheet.archive) == 0 || len(ov.base.ext.sheet.meta) == 0 {
 		return {}, edit.refuse(.Unsupported, SHEET_NO_ARCHIVE_MSG)
 	}
+	sm_raw := &ov.base.ext.sheet
+	sm_view, sm_ok := tape.sheet_map_view(sm_raw)
+	if !sm_ok {
+		return {}, edit.refuse(.Unsupported, SHEET_NO_ARCHIVE_MSG)
+	}
+	archive := sm_raw.archive
+	// Clean overlay -> byte-identical verbatim copy of original archive.
+	if !ov.dirty {
+		cp := slice.clone(archive, allocator) or_return
+		return edit.Commit_Result{bytes = cp, allocator = allocator}, nil
+	}
+	edit.ensure_linked(ov) or_return
+
+	str_pool := make([dynamic]string, allocator)
+	defer {
+		for s in str_pool { delete(s, allocator) }
+		delete(str_pool)
+	}
+	plans := make([dynamic]Sheet_Patch_Plan, 0, len(sm_view.sheets), allocator)
+	defer {
+		for &pl in plans { sheet_patch_plan_destroy(&pl, allocator) }
+		delete(plans)
+	}
+	wb_edits := Workbook_Edits{
+		renames = make([dynamic]Sheet_Rename, allocator),
+		deletes = make([dynamic]Sheet_Delete, allocator),
+		adds    = make([dynamic]Sheet_Add, allocator),
+	}
+	defer workbook_edits_destroy(&wb_edits)
+
+	any_changes := build_sheet_patch_plans(ov, &sm_view, spec, opts, &plans, &wb_edits, &str_pool, allocator) or_return
+	if !any_changes {
+		cp := slice.clone(archive, allocator) or_return
+		return edit.Commit_Result{bytes = cp, allocator = allocator}, nil
+	}
+
+	z, zerr := zip_open(archive, opts.budget, allocator)
+	if zerr != nil {
+		return {}, edit.refuse(.Invalid_Result, "cannot reopen source spreadsheet archive")
+	}
+	defer zip_destroy(&z)
+
+	entry_buf := make([dynamic]u8, allocator)
+	defer delete(entry_buf)
+	inflated := u64(0)
+
 	switch spec {
-	case .Xlsx: return commit_xlsx(ov, opts, allocator)
-	case .Ods:  return commit_ods(ov, opts, allocator)
+	case .Xlsx:
+		return commit_xlsx(ov, &sm_view, &z, len(archive), plans[:], &wb_edits, &str_pool, &entry_buf, &inflated, opts, allocator)
+	case .Ods:
+		return commit_ods(ov, &sm_view, &z, len(archive), plans[:], &wb_edits, &str_pool, &entry_buf, &inflated, opts, allocator)
 	}
 	return {}, tape.Bad_Option{"spec"}
 }
@@ -1357,73 +1405,17 @@ build_sheet_patch_plans :: proc(
 }
 
 @(private = "file", require_results, optimization_mode = "favor_size")
-commit_ods :: proc(
-	ov: ^edit.Overlay,
-	opts: edit.Options,
+reassemble_zip_archive :: proc(
+	z: ^Zip_Archive,
+	archive_len: int,
+	patched_parts: ^map[string][]u8,
+	dropped_parts: []string,
+	added_parts: []Added_Zip_Part,
+	ods_content: []u8,
 	allocator: runtime.Allocator,
 ) -> (res: edit.Commit_Result, err: edit.Error) {
-	sm_raw := &ov.base.ext.sheet
-	sm_view, sm_ok := tape.sheet_map_view(sm_raw)
-	if !sm_ok {
-		return {}, edit.refuse(.Unsupported, SHEET_NO_ARCHIVE_MSG)
-	}
-	sm := &sm_view
-	archive := sm_raw.archive
-	if !ov.dirty {
-		cp := slice.clone(archive, allocator) or_return
-		return edit.Commit_Result{bytes = cp, allocator = allocator}, nil
-	}
-	edit.ensure_linked(ov) or_return
-
-	str_pool := make([dynamic]string, allocator)
-	defer {
-		for s in str_pool { delete(s, allocator) }
-		delete(str_pool)
-	}
-	plans := make([dynamic]Sheet_Patch_Plan, 0, len(sm.sheets), allocator)
-	defer {
-		for &pl in plans { sheet_patch_plan_destroy(&pl, allocator) }
-		delete(plans)
-	}
-	wb_edits := Workbook_Edits{
-		renames = make([dynamic]Sheet_Rename, allocator),
-		deletes = make([dynamic]Sheet_Delete, allocator),
-		adds    = make([dynamic]Sheet_Add, allocator),
-	}
-	defer workbook_edits_destroy(&wb_edits)
-
-	any_changes := build_sheet_patch_plans(ov, sm, .Ods, opts, &plans, &wb_edits, &str_pool, allocator) or_return
-	if !any_changes {
-		cp := slice.clone(archive, allocator) or_return
-		return edit.Commit_Result{bytes = cp, allocator = allocator}, nil
-	}
-
-	z, zerr := zip_open(archive, opts.budget, allocator)
-	if zerr != nil {
-		return {}, edit.refuse(.Invalid_Result, "cannot reopen source ODS archive")
-	}
-	defer zip_destroy(&z)
-
-	content_entry, has_content := zip_find(&z, "content.xml")
-	if !has_content {
-		return {}, edit.refuse(.Invalid_Result, "ODS archive missing content.xml")
-	}
-	entry_buf := make([dynamic]u8, allocator)
-	defer delete(entry_buf)
-	inflated := u64(0)
-	content_bytes := extract_zip_part(&z, content_entry, &entry_buf, opts.budget, &inflated, "failed to extract ODS content.xml", allocator) or_return
-	patched_content := ods_patch_content_xml(content_bytes, plans[:], allocator) or_return
-	defer delete(patched_content, allocator)
-
-	if workbook_edits_has_changes(&wb_edits) {
-		wb_patched := ods_patch_workbook_tables(patched_content, ov, &wb_edits, .No_Header in sm.flags, sm.header_row, &str_pool, allocator) or_return
-		delete(patched_content, allocator)
-		patched_content = wb_patched
-	}
-
-	// Reassemble ZIP enforcing ODF 1.2 §3.3: `mimetype` first, STORE, zero extra field.
 	out: ops_write.Out
-	if serr := ops_write.out_start(&out, allocator, {}, max(len(archive), 4096)); serr != nil {
+	if serr := ops_write.out_start(&out, allocator, {}, max(archive_len, 4096)); serr != nil {
 		return {}, serr
 	}
 	zw: Zip_Writer
@@ -1435,95 +1427,114 @@ commit_ods :: proc(
 		ops_write.out_drop(&out)
 	}
 
-	if werr := zip_writer_add(&zw, "mimetype", transmute([]u8)string(ODS_MIMETYPE), false, orig = nil); werr != nil {
-		if ae, is_ae := werr.(runtime.Allocator_Error); is_ae { return {}, ae }
-		return {}, edit.refuse(.Invalid_Result, "failed to write ODS mimetype entry")
+	is_ods := ods_content != nil
+	if is_ods {
+		// Enforce ODF 1.2 §3.3: `mimetype` first, STORE, zero extra field.
+		if werr := zip_writer_add(&zw, "mimetype", transmute([]u8)string(ODS_MIMETYPE), false, orig = nil); werr != nil {
+			if ae, is_ae := werr.(runtime.Allocator_Error); is_ae { return {}, ae }
+			return {}, edit.refuse(.Invalid_Result, "failed to write ODS mimetype entry")
+		}
 	}
+
 	for &e in z.entries {
-		if e.name == "mimetype" {
+		if is_ods && e.name == "mimetype" {
 			continue
 		}
-		if e.name == "content.xml" {
-			if werr := zip_writer_add(&zw, e.name, patched_content, e.method != ZIP_METHOD_STORE, orig = &e); werr != nil {
+		is_dropped := false
+		for dp in dropped_parts {
+			if spell.ascii_eq_fold(e.name, dp) {
+				is_dropped = true
+				break
+			}
+		}
+		if is_dropped {
+			continue
+		}
+		pbytes: []u8
+		is_patched := false
+		if is_ods && e.name == "content.xml" {
+			pbytes = ods_content
+			is_patched = true
+		} else if patched_parts != nil {
+			pbytes, is_patched = patched_parts^[e.name]
+		}
+		if is_patched {
+			if werr := zip_writer_add(&zw, e.name, pbytes, e.method != ZIP_METHOD_STORE, orig = &e); werr != nil {
 				if ae, is_ae := werr.(runtime.Allocator_Error); is_ae { return {}, ae }
-				return {}, edit.refuse(.Invalid_Result, "failed to write patched ODS content.xml")
+				return {}, edit.refuse(.Invalid_Result, "failed to write patched ZIP entry")
 			}
 		} else {
-			if werr := zip_writer_copy_entry(&zw, &z, &e); werr != nil {
+			if werr := zip_writer_copy_entry(&zw, z, &e); werr != nil {
 				if ae, is_ae := werr.(runtime.Allocator_Error); is_ae { return {}, ae }
-				return {}, edit.refuse(.Invalid_Result, "failed to copy untouched ODS ZIP entry")
+				return {}, edit.refuse(.Invalid_Result, "failed to copy untouched ZIP entry")
 			}
+		}
+	}
+	for ap in added_parts {
+		if werr := zip_writer_add(&zw, ap.name, ap.data, true); werr != nil {
+			if ae, is_ae := werr.(runtime.Allocator_Error); is_ae { return {}, ae }
+			return {}, edit.refuse(.Invalid_Result, "failed to write new ZIP entry")
 		}
 	}
 	if ferr := zip_writer_finish(&zw, z.comment); ferr != nil {
 		if ae, is_ae := ferr.(runtime.Allocator_Error); is_ae { return {}, ae }
-		return {}, edit.refuse(.Invalid_Result, "failed to finalize patched ODS archive")
+		return {}, edit.refuse(.Invalid_Result, "failed to finalize patched ZIP archive")
 	}
 
 	out_bytes, oerr := ops_write.out_finish(&out)
 	if oerr != nil {
 		if ae, is_ae := oerr.(runtime.Allocator_Error); is_ae { return {}, ae }
-		return {}, edit.refuse(.Invalid_Result, "failed to finish ODS output buffer")
+		return {}, edit.refuse(.Invalid_Result, "failed to finish output buffer")
 	}
 	write_ok = true
 	return edit.Commit_Result{bytes = out_bytes, allocator = allocator}, nil
 }
 
 @(private = "file", require_results, optimization_mode = "favor_size")
-commit_xlsx :: proc(
+commit_ods :: proc(
 	ov: ^edit.Overlay,
+	sm: ^tape.Sheet_Map_View,
+	z: ^Zip_Archive,
+	archive_len: int,
+	plans: []Sheet_Patch_Plan,
+	wb_edits: ^Workbook_Edits,
+	str_pool: ^[dynamic]string,
+	entry_buf: ^[dynamic]u8,
+	inflated: ^u64,
 	opts: edit.Options,
 	allocator: runtime.Allocator,
 ) -> (res: edit.Commit_Result, err: edit.Error) {
-	sm_raw := &ov.base.ext.sheet
-	sm_view, sm_ok := tape.sheet_map_view(sm_raw)
-	if !sm_ok {
-		return {}, edit.refuse(.Unsupported, SHEET_NO_ARCHIVE_MSG)
+	content_entry, has_content := zip_find(z, "content.xml")
+	if !has_content {
+		return {}, edit.refuse(.Invalid_Result, "ODS archive missing content.xml")
 	}
-	sm := &sm_view
-	archive := sm_raw.archive
-	// Clean overlay -> byte-identical verbatim copy of original archive.
-	if !ov.dirty {
-		cp := slice.clone(archive, allocator) or_return
-		return edit.Commit_Result{bytes = cp, allocator = allocator}, nil
-	}
-	edit.ensure_linked(ov) or_return
+	content_bytes := extract_zip_part(z, content_entry, entry_buf, opts.budget, inflated, "failed to extract ODS content.xml", allocator) or_return
+	patched_content := ods_patch_content_xml(content_bytes, plans, allocator) or_return
+	defer delete(patched_content, allocator)
 
-	str_pool := make([dynamic]string, allocator)
-	defer {
-		for s in str_pool { delete(s, allocator) }
-		delete(str_pool)
+	if workbook_edits_has_changes(wb_edits) {
+		wb_patched := ods_patch_workbook_tables(patched_content, ov, wb_edits, .No_Header in sm.flags, sm.header_row, str_pool, allocator) or_return
+		delete(patched_content, allocator)
+		patched_content = wb_patched
 	}
 
-	plans := make([dynamic]Sheet_Patch_Plan, 0, len(sm.sheets), allocator)
-	defer {
-		for &pl in plans { sheet_patch_plan_destroy(&pl, allocator) }
-		delete(plans)
-	}
-	wb_edits := Workbook_Edits{
-		renames = make([dynamic]Sheet_Rename, allocator),
-		deletes = make([dynamic]Sheet_Delete, allocator),
-		adds    = make([dynamic]Sheet_Add, allocator),
-	}
-	defer workbook_edits_destroy(&wb_edits)
+	return reassemble_zip_archive(z, archive_len, nil, nil, nil, patched_content, allocator)
+}
 
-	any_changes := build_sheet_patch_plans(ov, sm, .Xlsx, opts, &plans, &wb_edits, &str_pool, allocator) or_return
-	if !any_changes {
-		cp := slice.clone(archive, allocator) or_return
-		return edit.Commit_Result{bytes = cp, allocator = allocator}, nil
-	}
-
-	// Open original ZIP archive.
-	z, zerr := zip_open(archive, opts.budget, allocator)
-	if zerr != nil {
-		return {}, edit.refuse(.Invalid_Result, "cannot reopen source XLSX archive")
-	}
-	defer zip_destroy(&z)
-
-	entry_buf := make([dynamic]u8, allocator)
-	defer delete(entry_buf)
-	inflated := u64(0)
-
+@(private = "file", require_results, optimization_mode = "favor_size")
+commit_xlsx :: proc(
+	ov: ^edit.Overlay,
+	sm: ^tape.Sheet_Map_View,
+	z: ^Zip_Archive,
+	archive_len: int,
+	plans: []Sheet_Patch_Plan,
+	wb_edits: ^Workbook_Edits,
+	str_pool: ^[dynamic]string,
+	entry_buf: ^[dynamic]u8,
+	inflated: ^u64,
+	opts: edit.Options,
+	allocator: runtime.Allocator,
+) -> (res: edit.Commit_Result, err: edit.Error) {
 	// Parse `xl/_rels/workbook.xml.rels` to locate sharedStrings, styles, calcChain, and pivotCaches.
 	ss_target := ""
 	defer delete(ss_target, allocator)
@@ -1540,9 +1551,9 @@ commit_xlsx :: proc(
 	rels_owned_buf := make([dynamic]u8, allocator)
 	defer delete(rels_owned_buf)
 	rels_bytes: []u8
-	rels_entry, has_rels := zip_find(&z, "xl/_rels/workbook.xml.rels")
+	rels_entry, has_rels := zip_find(z, "xl/_rels/workbook.xml.rels")
 	if has_rels {
-		rels_bytes = extract_zip_part(&z, rels_entry, &rels_owned_buf, opts.budget, &inflated, "failed to extract workbook.xml.rels", allocator) or_return
+		rels_bytes = extract_zip_part(z, rels_entry, &rels_owned_buf, opts.budget, inflated, "failed to extract workbook.xml.rels", allocator) or_return
 		rels := make([dynamic]Xlsx_Rel, allocator)
 		defer {
 			for r in rels {
@@ -1578,7 +1589,7 @@ commit_xlsx :: proc(
 		}
 	}
 	if len(calc_chain_target) == 0 {
-		if _, has_cc := zip_find(&z, "xl/calcChain.xml"); has_cc {
+		if _, has_cc := zip_find(z, "xl/calcChain.xml"); has_cc {
 			calc_chain_target = strings.clone("xl/calcChain.xml", allocator) or_return
 		}
 	}
@@ -1594,13 +1605,13 @@ commit_xlsx :: proc(
 	st_entry: ^Zip_Entry
 	has_st: bool
 	if len(styles_target) > 0 {
-		st_entry, has_st = zip_find(&z, styles_target)
+		st_entry, has_st = zip_find(z, styles_target)
 	}
 	if !has_st {
-		st_entry, has_st = zip_find(&z, "xl/styles.xml")
+		st_entry, has_st = zip_find(z, "xl/styles.xml")
 	}
 	if has_st {
-		st_bytes := extract_zip_part(&z, st_entry, &entry_buf, opts.budget, &inflated, "failed to extract styles.xml", allocator) or_return
+		st_bytes := extract_zip_part(z, st_entry, entry_buf, opts.budget, inflated, "failed to extract styles.xml", allocator) or_return
 		if _, sperr := xlsx_parse_styles_xml(st_bytes, &styles, 64, true, nil, 0, allocator); sperr != nil {
 			if ae, is_ae := sperr.(runtime.Allocator_Error); is_ae { return {}, ae }
 			if ex, is_ex := sperr.(tape.Exceeded); is_ex { return {}, ex }
@@ -1617,14 +1628,14 @@ commit_xlsx :: proc(
 	ss_entry: ^Zip_Entry
 	has_ss: bool
 	if len(ss_target) > 0 {
-		ss_entry, has_ss = zip_find(&z, ss_target)
+		ss_entry, has_ss = zip_find(z, ss_target)
 	}
 	if !has_ss {
-		ss_entry, has_ss = zip_find(&z, "xl/sharedStrings.xml")
+		ss_entry, has_ss = zip_find(z, "xl/sharedStrings.xml")
 	}
 	if has_ss {
 		ss_entry_name = ss_entry.name
-		ss_bytes := extract_zip_part(&z, ss_entry, &ss_owned_buf, opts.budget, &inflated, "failed to extract sharedStrings.xml", allocator) or_return
+		ss_bytes := extract_zip_part(z, ss_entry, &ss_owned_buf, opts.budget, inflated, "failed to extract sharedStrings.xml", allocator) or_return
 		ss_patcher_init(&ss_patcher, ss_bytes, opts.budget, allocator) or_return
 	}
 
@@ -1655,7 +1666,7 @@ commit_xlsx :: proc(
 		}
 
 		if pl.compact_deleted_rows {
-			if unsafe_rel := xlsx_sheet_has_unsafe_compact_rels(&z, pl.target, &entry_buf, opts.budget, &inflated, allocator) or_return; unsafe_rel {
+			if unsafe_rel := xlsx_sheet_has_unsafe_compact_rels(z, pl.target, entry_buf, opts.budget, inflated, allocator) or_return; unsafe_rel {
 				return {}, edit.refuse(.Bad_Order, "mid-sheet row delete is unsupported on worksheets with tables, comments, drawings, hyperlinks, or pivot tables")
 			}
 		}
@@ -1688,18 +1699,18 @@ commit_xlsx :: proc(
 		}
 		if len(comment_edits) > 0 {
 			patch_xlsx_sheet_comments(
-				&z, pl.target, comment_edits[:], &patched_parts, &added_parts, &added_overrides,
-				&str_pool, &entry_buf, opts.budget, &inflated, allocator,
+				z, pl.target, comment_edits[:], &patched_parts, &added_parts, &added_overrides,
+				str_pool, entry_buf, opts.budget, inflated, allocator,
 			) or_return
 		}
 
 		if sheet_ws_dirty {
 			any_ws_changes = true
-			ws_entry, has_ws := zip_find(&z, pl.target)
+			ws_entry, has_ws := zip_find(z, pl.target)
 			if !has_ws {
 				return {}, edit.refuse(.Invalid_Result, "target worksheet entry missing from archive")
 			}
-			ws_bytes := extract_zip_part(&z, ws_entry, &entry_buf, opts.budget, &inflated, "failed to extract worksheet XML", allocator) or_return
+			ws_bytes := extract_zip_part(z, ws_entry, entry_buf, opts.budget, inflated, "failed to extract worksheet XML", allocator) or_return
 			ws_patched := xlsx_patch_worksheet_xml(ws_bytes, &pl, &styles, &ss_patcher if has_ss else nil, date_1904, allocator) or_return
 			if pl.compact_deleted_rows {
 				compacted, cerr := xlsx_compact_rows_xml(ws_patched, pl.deleted_rows[:], allocator)
@@ -1712,8 +1723,8 @@ commit_xlsx :: proc(
 			put_patched_part(&patched_parts, ws_entry.name, ws_patched, allocator) or_return
 
 			if pl.table_new_rhi > 0 && len(pl.table_target) > 0 {
-				if te, has_te := zip_find(&z, pl.table_target); has_te {
-					tbytes := extract_zip_part(&z, te, &entry_buf, opts.budget, &inflated, "failed to extract table XML", allocator) or_return
+				if te, has_te := zip_find(z, pl.table_target); has_te {
+					tbytes := extract_zip_part(z, te, entry_buf, opts.budget, inflated, "failed to extract table XML", allocator) or_return
 					if t_patched, t_changed := xlsx_patch_table_xml(tbytes, pl.table_new_rhi, allocator) or_return; t_changed {
 						put_patched_part(&patched_parts, te.name, t_patched, allocator) or_return
 					}
@@ -1723,7 +1734,7 @@ commit_xlsx :: proc(
 	}
 
 	// 1b. Encode newly added worksheets (`--all-sheets`) and mark deleted worksheets for removal.
-	wb_has_struct := workbook_edits_has_changes(&wb_edits)
+	wb_has_struct := workbook_edits_has_changes(wb_edits)
 	added_wb_rels := make([dynamic]Added_Rel, allocator)
 	defer {
 		for ar in added_wb_rels { delete(ar.out_id, allocator) }
@@ -1735,18 +1746,12 @@ commit_xlsx :: proc(
 			if len(d.target) > 0 {
 				append(&dropped_parts, d.target) or_return
 				d_rels := xlsx_rels_path_for(d.target, allocator) or_return
-				if d_rels_entry, has_dr := zip_find(&z, d_rels); has_dr {
+				if d_rels_entry, has_dr := zip_find(z, d_rels); has_dr {
 					d_rels_pushed := false
 					defer if !d_rels_pushed { delete(d_rels, allocator) }
-					d_rels_bytes := extract_zip_part(&z, d_rels_entry, &entry_buf, opts.budget, &inflated, "failed to extract deleted worksheet rels", allocator) or_return
+					d_rels_bytes := extract_zip_part(z, d_rels_entry, entry_buf, opts.budget, inflated, "failed to extract deleted worksheet rels", allocator) or_return
 					dsrels := make([dynamic]Xlsx_Sheet_Rel, allocator)
-					defer {
-						for sr in dsrels {
-							delete(sr.id, allocator)
-							delete(sr.target, allocator)
-						}
-						delete(dsrels)
-					}
+					defer xlsx_destroy_sheet_rels(&dsrels, allocator)
 					if _, perr := xlsx_parse_sheet_rels_xml(d_rels_bytes, xlsx_dir_of(d.target), &dsrels, 64, true, nil, 0, allocator); perr != nil {
 						return {}, edit.refuse(.Invalid_Result, "malformed deleted worksheet rels")
 					}
@@ -1757,7 +1762,7 @@ commit_xlsx :: proc(
 						case .Table, .Comments, .Threaded_Comments, .Vml_Drawing:
 							if len(sr.target) > 0 {
 								tcp := strings.clone(sr.target, allocator) or_return
-								if _, aerr := append(&str_pool, tcp); aerr != nil {
+								if _, aerr := append(str_pool, tcp); aerr != nil {
 									delete(tcp, allocator)
 									return {}, aerr
 								}
@@ -1765,7 +1770,7 @@ commit_xlsx :: proc(
 							}
 						}
 					}
-					append(&str_pool, d_rels) or_return
+					append(str_pool, d_rels) or_return
 					d_rels_pushed = true
 					append(&dropped_parts, d_rels) or_return
 				} else {
@@ -1774,12 +1779,12 @@ commit_xlsx :: proc(
 			}
 		}
 		for ad in wb_edits.adds {
-			spath := pick_unused_zip_part(&z, added_parts[:], "xl/worksheets/sheet", ".xml", allocator) or_return
+			spath := pick_unused_zip_part(z, added_parts[:], "xl/worksheets/sheet", ".xml", allocator) or_return
 			sheet_comments := make([dynamic]Xlsx_Write_Comment, allocator)
 			defer delete(sheet_comments)
 			sxml, serr := encode_overlay_xlsx_sheet(
 				ov, ad.handle, .No_Header in sm.flags, sm.header_row, &styles, &ss_patcher if has_ss else nil,
-				date_1904, &str_pool, &sheet_comments, allocator,
+				date_1904, str_pool, &sheet_comments, allocator,
 			)
 			if serr != nil {
 				delete(spath, allocator)
@@ -1792,7 +1797,7 @@ commit_xlsx :: proc(
 			}
 
 			ov_part := strings.concatenate({"/", spath}, allocator) or_return
-			if _, aerr := append(&str_pool, ov_part); aerr != nil {
+			if _, aerr := append(str_pool, ov_part); aerr != nil {
 				delete(ov_part, allocator)
 				return {}, aerr
 			}
@@ -1808,7 +1813,7 @@ commit_xlsx :: proc(
 			}) or_return
 
 			if len(sheet_comments) > 0 {
-				cpath := pick_unused_zip_part(&z, added_parts[:], "xl/comments", ".xml", allocator) or_return
+				cpath := pick_unused_zip_part(z, added_parts[:], "xl/comments", ".xml", allocator) or_return
 				cxml := make([dynamic]u8, 0, 512, allocator)
 				if cerr := xlsx_encode_comments_xml(&cxml, sheet_comments[:]); cerr != nil {
 					delete(cpath, allocator)
@@ -1821,7 +1826,7 @@ commit_xlsx :: proc(
 					return {}, aerr
 				}
 				cov_part := strings.concatenate({"/", cpath}, allocator) or_return
-				if _, aerr := append(&str_pool, cov_part); aerr != nil {
+				if _, aerr := append(str_pool, cov_part); aerr != nil {
 					delete(cov_part, allocator)
 					return {}, aerr
 				}
@@ -1888,8 +1893,8 @@ commit_xlsx :: proc(
 		delete(deleted_rids)
 	}
 	if any_ws_changes || wb_has_struct {
-		if wb_entry, has_wb := zip_find(&z, "xl/workbook.xml"); has_wb {
-			cur_wb := extract_zip_part(&z, wb_entry, &entry_buf, opts.budget, &inflated, "failed to extract workbook.xml", allocator) or_return
+		if wb_entry, has_wb := zip_find(z, "xl/workbook.xml"); has_wb {
+			cur_wb := extract_zip_part(z, wb_entry, entry_buf, opts.budget, inflated, "failed to extract workbook.xml", allocator) or_return
 			if wb_has_struct {
 				add_refs := make([]Xlsx_Added_Sheet_Ref, len(wb_edits.adds), allocator) or_return
 				defer delete(add_refs, allocator)
@@ -1918,8 +1923,8 @@ commit_xlsx :: proc(
 
 		//    c) Pivot caches (`xl/pivotCache/pivotCacheDefinition*.xml`): `refreshOnLoad="1"`.
 		for pt in pivot_targets {
-			if pe, has_pe := zip_find(&z, pt); has_pe {
-				pb := extract_zip_part(&z, pe, &entry_buf, opts.budget, &inflated, "failed to extract pivotCacheDefinition XML", allocator) or_return
+			if pe, has_pe := zip_find(z, pt); has_pe {
+				pb := extract_zip_part(z, pe, entry_buf, opts.budget, inflated, "failed to extract pivotCacheDefinition XML", allocator) or_return
 				if pp, pch := xlsx_patch_pivot_cache_xml(pb, allocator) or_return; pch {
 					put_patched_part(&patched_parts, pe.name, pp, allocator) or_return
 				}
@@ -1929,8 +1934,8 @@ commit_xlsx :: proc(
 
 	//    d) `[Content_Types].xml`: drop calcChain / deleted worksheets and add Overrides for new parts.
 	if len(dropped_parts) > 0 || len(added_overrides) > 0 {
-		if ct_entry, has_ct := zip_find(&z, "[Content_Types].xml"); has_ct {
-			ctb := extract_zip_part(&z, ct_entry, &entry_buf, opts.budget, &inflated, "failed to extract [Content_Types].xml", allocator) or_return
+		if ct_entry, has_ct := zip_find(z, "[Content_Types].xml"); has_ct {
+			ctb := extract_zip_part(z, ct_entry, entry_buf, opts.budget, inflated, "failed to extract [Content_Types].xml", allocator) or_return
 			if ctp, ctch := xlsx_patch_content_types_multi_xml(ctb, dropped_parts[:], added_overrides[:], allocator) or_return; ctch {
 				put_patched_part(&patched_parts, ct_entry.name, ctp, allocator) or_return
 			}
@@ -1938,68 +1943,5 @@ commit_xlsx :: proc(
 	}
 
 	// 4. Reassemble ZIP archive preserving untouched entries raw-compressed byte-identically.
-	out: ops_write.Out
-	if serr := ops_write.out_start(&out, allocator, {}, max(len(archive), 4096)); serr != nil {
-		return {}, serr
-	}
-	zw: Zip_Writer
-	zip_writer_init(&zw, &out, allocator)
-	defer zip_writer_destroy(&zw)
-
-	write_ok := false
-	defer if !write_ok {
-		ops_write.out_drop(&out)
-	}
-
-	for &e in z.entries {
-		is_dropped := false
-		for dp in dropped_parts {
-			if spell.ascii_eq_fold(e.name, dp) {
-				is_dropped = true
-				break
-			}
-		}
-		if is_dropped {
-			continue
-		}
-		if pbytes, is_patched := patched_parts[e.name]; is_patched {
-			if werr := zip_writer_add(&zw, e.name, pbytes, e.method != ZIP_METHOD_STORE, orig = &e); werr != nil {
-				if ae, is_ae := werr.(runtime.Allocator_Error); is_ae {
-					return {}, ae
-				}
-				return {}, edit.refuse(.Invalid_Result, "failed to write patched ZIP entry")
-			}
-		} else {
-			if werr := zip_writer_copy_entry(&zw, &z, &e); werr != nil {
-				if ae, is_ae := werr.(runtime.Allocator_Error); is_ae {
-					return {}, ae
-				}
-				return {}, edit.refuse(.Invalid_Result, "failed to copy untouched ZIP entry")
-			}
-		}
-	}
-	for ap in added_parts {
-		if werr := zip_writer_add(&zw, ap.name, ap.data, true); werr != nil {
-			if ae, is_ae := werr.(runtime.Allocator_Error); is_ae {
-				return {}, ae
-			}
-			return {}, edit.refuse(.Invalid_Result, "failed to write new ZIP entry")
-		}
-	}
-	if ferr := zip_writer_finish(&zw, z.comment); ferr != nil {
-		if ae, is_ae := ferr.(runtime.Allocator_Error); is_ae {
-			return {}, ae
-		}
-		return {}, edit.refuse(.Invalid_Result, "failed to finalize patched ZIP archive")
-	}
-
-	out_bytes, oerr := ops_write.out_finish(&out)
-	if oerr != nil {
-		if ae, is_ae := oerr.(runtime.Allocator_Error); is_ae {
-			return {}, ae
-		}
-		return {}, edit.refuse(.Invalid_Result, "failed to finish output buffer")
-	}
-	write_ok = true
-	return edit.Commit_Result{bytes = out_bytes, allocator = allocator}, nil
+	return reassemble_zip_archive(z, archive_len, &patched_parts, dropped_parts[:], added_parts[:], nil, allocator)
 }

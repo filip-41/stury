@@ -1,17 +1,13 @@
 package parquet
 
 import "stury:lib/core/tape"
+import ops_build "stury:lib/ops/build"
 
 // Demand-driven column-pruned `scan` / `scan_with_stats`, RowGroup min/max statistics pushdown
 // (`scan_filtered`), and parallel RowGroup scans via `opts.runner` (`tape.fan_each`).
 
 @(private)
-Demand_Plan :: struct {
-	all_cols: bool,
-	all_rows: bool,
-	row_lo:   i64,
-	row_hi:   i64,
-}
+Demand_Plan :: ops_build.Columnar_Demand_Plan
 
 @(private)
 Decoded_RG :: struct #align(tape.CACHE_LINE) {
@@ -22,85 +18,6 @@ Decoded_RG :: struct #align(tape.CACHE_LINE) {
 	row_mask: []bool,
 	kept_n:   int,
 	saw_date: bool,
-}
-
-@(private)
-analyze_demand_names :: proc(demand: ^tape.Demand, col_names: []string, total_rows: i64, keep_cols: []bool) -> (plan: Demand_Plan) {
-	if demand == nil || len(demand.nodes) == 0 || demand.deep {
-		plan.all_cols, plan.all_rows = true, true
-		plan.row_lo, plan.row_hi = 0, total_rows
-		for i in 0 ..< len(keep_cols) { keep_cols[i] = true }
-		return
-	}
-	root := &demand.nodes[0]
-	if root.n_ends > 0 || root.descend != 0 || root.n_edges == 0 {
-		plan.all_cols, plan.all_rows = true, true
-		plan.row_lo, plan.row_hi = 0, total_rows
-		for i in 0 ..< len(keep_cols) { keep_cols[i] = true }
-		return
-	}
-	plan.row_lo = total_rows
-	plan.row_hi = 0
-	for ei in root.edges ..< root.edges + root.n_edges {
-		e := demand.edges[ei]
-		switch s in e.step {
-		case tape.All:
-			if s.limit > 0 {
-				plan.row_lo = min(plan.row_lo, 0)
-				plan.row_hi = max(plan.row_hi, min(i64(s.limit), total_rows))
-			} else {
-				plan.all_rows = true
-			}
-		case tape.Index:
-			if idx, ok := tape.index_in(i64(s), u64(total_rows)); ok {
-				plan.row_lo = min(plan.row_lo, i64(idx))
-				plan.row_hi = max(plan.row_hi, i64(idx) + 1)
-			}
-		case tape.Slice:
-			lo := i64(s.lo)
-			if lo < 0 { lo = max(total_rows + lo, 0) }
-			hi := total_rows
-			if h, ok := s.hi.?; ok {
-				hi = i64(h)
-				if hi < 0 { hi = max(total_rows + hi, 0) }
-			}
-			hi = min(hi, total_rows)
-			if s.limit > 0 && hi > lo { hi = min(hi, lo + i64(s.limit)) }
-			if lo < hi {
-				plan.row_lo = min(plan.row_lo, lo)
-				plan.row_hi = max(plan.row_hi, hi)
-			}
-		case tape.Name, tape.Descend:
-			plan.all_rows, plan.all_cols = true, true
-		}
-
-		rn := &demand.nodes[e.to]
-		if rn.n_ends > 0 || rn.descend != 0 {
-			plan.all_cols = true
-		} else {
-			for cei in rn.edges ..< rn.edges + rn.n_edges {
-				ce := demand.edges[cei]
-				if name, ok := ce.step.(tape.Name); ok {
-					for cname, ci in col_names {
-						if cname == string(name) {
-							keep_cols[ci] = true
-						}
-					}
-				} else {
-					plan.all_cols = true
-				}
-			}
-		}
-	}
-	if plan.all_cols {
-		for i in 0 ..< len(keep_cols) { keep_cols[i] = true }
-	}
-	if plan.all_rows {
-		plan.row_lo, plan.row_hi = 0, total_rows
-	} else if plan.row_lo > plan.row_hi {
-		plan.row_lo, plan.row_hi = 0, 0
-	}
-	return plan
 }
 
 // Standard stury `scan`: demand-driven column pruning + row-group range skipping.
@@ -179,16 +96,14 @@ scan_filtered :: proc(
 	ncols := len(cols)
 	dups := tape.read_dups(f, opts.dups)
 	has_filter := filter != nil && len(filter.preds) > 0
-	col_names, cnerr := make([]string, ncols, allocator)
-	if cnerr != nil { return {}, cnerr }
-	defer delete(col_names, allocator)
-	for &se, ci in cols { col_names[ci] = se.name }
-
 	keep_cols, kerr := make([]bool, ncols, allocator)
 	if kerr != nil { return {}, kerr }
 	defer delete(keep_cols, allocator)
 
-	plan := analyze_demand_names(demand, col_names, meta.num_rows, keep_cols)
+	col_match :: proc "contextless" (cs: []Schema_Element, ci: int, name: string) -> bool {
+		return cs[ci].name == name
+	}
+	plan := ops_build.analyze_columnar_demand(demand, meta.num_rows, keep_cols, cols, col_match)
 	for &se, ci in cols {
 		if se.name_invalid_utf8 {
 			keep_cols[ci] = true

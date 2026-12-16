@@ -1,6 +1,7 @@
 package arrow
 
 import "stury:lib/core/tape"
+import ops_build "stury:lib/ops/build"
 
 // Demand-driven column-pruned and batch-skipping `scan` / `scan_with_stats` for Apache Arrow IPC.
 
@@ -16,12 +17,7 @@ Scan_Stats :: struct {
 }
 
 @(private)
-Demand_Plan :: struct {
-	all_cols: bool,
-	all_rows: bool,
-	row_lo:   i64,
-	row_hi:   i64,
-}
+Demand_Plan :: ops_build.Columnar_Demand_Plan
 
 @(private)
 analyze_demand :: proc(
@@ -30,95 +26,16 @@ analyze_demand :: proc(
 	total_rows: i64,
 	keep_cols: []bool,
 ) -> (plan: Demand_Plan) {
-	if demand == nil || len(demand.nodes) == 0 || demand.deep {
-		plan.all_cols = true
-		plan.all_rows = true
-		plan.row_lo, plan.row_hi = 0, total_rows
-		for i in 0 ..< len(keep_cols) { keep_cols[i] = true }
-		return
+	match :: proc "contextless" (fields: []Field, ci: int, name: string) -> bool {
+		return field_name_equals(&fields[ci], name)
 	}
-	root := &demand.nodes[0]
-	if root.n_ends > 0 || root.descend != 0 || root.n_edges == 0 {
-		plan.all_cols = true
-		plan.all_rows = true
-		plan.row_lo, plan.row_hi = 0, total_rows
-		for i in 0 ..< len(keep_cols) { keep_cols[i] = true }
-		return
-	}
-
-	plan.row_lo = total_rows
-	plan.row_hi = 0
-
-	for ei in root.edges ..< root.edges + root.n_edges {
-		e := demand.edges[ei]
-		switch s in e.step {
-		case tape.All:
-			if s.limit > 0 {
-				plan.row_lo = min(plan.row_lo, 0)
-				plan.row_hi = max(plan.row_hi, min(i64(s.limit), total_rows))
-			} else {
-				plan.all_rows = true
-			}
-		case tape.Index:
-			idx, ok := tape.index_in(i64(s), u64(total_rows))
-			if ok {
-				plan.row_lo = min(plan.row_lo, i64(idx))
-				plan.row_hi = max(plan.row_hi, i64(idx) + 1)
-			}
-		case tape.Slice:
-			lo := i64(s.lo)
-			if lo < 0 { lo = max(total_rows + lo, 0) }
-			hi := total_rows
-			if h, has_hi := s.hi.?; has_hi {
-				hi = i64(h)
-				if hi < 0 { hi = max(total_rows + hi, 0) }
-			}
-			hi = min(hi, total_rows)
-			if s.limit > 0 && hi > lo {
-				hi = min(hi, lo + i64(s.limit))
-			}
-			if lo < hi {
-				plan.row_lo = min(plan.row_lo, lo)
-				plan.row_hi = max(plan.row_hi, hi)
-			}
-		case tape.Name, tape.Descend:
-			plan.all_rows = true
-			plan.all_cols = true
-		}
-
-		row_node := &demand.nodes[e.to]
-		if row_node.n_ends > 0 || row_node.descend != 0 {
-			plan.all_cols = true
-		} else {
-			for &fld, ci in schema.fields {
-				if fld.name_invalid_utf8 {
-					keep_cols[ci] = true
-				}
-			}
-			for cei in row_node.edges ..< row_node.edges + row_node.n_edges {
-				ce := demand.edges[cei]
-				if name, is_name := ce.step.(tape.Name); is_name {
-					for &fld, ci in schema.fields {
-						if field_name_equals(&fld, string(name)) {
-							keep_cols[ci] = true
-						}
-					}
-				} else {
-					plan.all_cols = true
-				}
+	plan = ops_build.analyze_columnar_demand(demand, total_rows, keep_cols, schema.fields, match)
+	if !plan.all_cols {
+		for &fld, ci in schema.fields {
+			if fld.name_invalid_utf8 {
+				keep_cols[ci] = true
 			}
 		}
-	}
-
-	if plan.all_cols {
-		for i in 0 ..< len(keep_cols) { keep_cols[i] = true }
-	}
-	if plan.all_rows {
-		plan.row_lo = 0
-		plan.row_hi = total_rows
-	} else if plan.row_lo > plan.row_hi {
-		plan.row_lo = 0
-		plan.row_hi = 0
 	}
 	return plan
 }

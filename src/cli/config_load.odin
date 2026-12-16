@@ -223,30 +223,82 @@ project_config_load_bytes_into :: proc(
 }
 
 @(private = "file", optimization_mode = "favor_size")
+load_compiled_read_opts :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), $T: typeid, src: ^T, base_ptr: string, dst: ^Compiled_Read_Opts) -> bool {
+	if model.was_set(m, T, src.set, "dups") { dst.has_dups, dst.dups = true, tape.Duplicates(src.dups) }
+	if model.was_set(m, T, src.set, "yaml_schema") { dst.has_yaml_schema, dst.yaml_schema = true, tape.Yaml_Dialect(src.yaml_schema) }
+	if model.was_set(m, T, src.set, "xml_arrays") { dst.has_xml_arrays, dst.xml_arrays = true, tape.Xml_Arrays(src.xml_arrays) }
+	if model.was_set(m, T, src.set, "unread_entities") { dst.has_unread_entities, dst.unread_entities = true, src.unread_entities }
+	if model.was_set(m, T, src.set, "non_finite") { dst.has_non_finite, dst.non_finite = true, src.non_finite }
+	if model.was_set(m, T, src.set, "infer") { dst.has_infer, dst.infer = true, src.infer }
+	if model.was_set(m, T, src.set, "delimiter") {
+		b, bok := validate_char_field(lc, base_ptr, "delimiter", src.delimiter)
+		if !bok { return false }
+		dst.has_delimiter, dst.delimiter = true, b
+	}
+	if model.was_set(m, T, src.set, "comment") {
+		b, bok := validate_char_field(lc, base_ptr, "comment", src.comment)
+		if !bok { return false }
+		dst.has_comment, dst.comment = true, b
+	}
+	if model.was_set(m, T, src.set, "no_header") { dst.has_no_header, dst.no_header = true, src.no_header }
+	if model.was_set(m, T, src.set, "ragged") { dst.has_ragged, dst.ragged = true, src.ragged }
+	if model.was_set(m, T, src.set, "lazy_quotes") { dst.has_lazy_quotes, dst.lazy_quotes = true, src.lazy_quotes }
+	if model.was_set(m, T, src.set, "encoding") { dst.has_encoding, dst.encoding = true, engine.Encoding(src.encoding) }
+	if model.was_set(m, T, src.set, "encoding_lossy") { dst.has_encoding_lossy, dst.encoding_lossy = true, src.encoding_lossy }
+	return true
+}
+
+@(private = "file", optimization_mode = "favor_size")
+load_compiled_fmt_opts :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), $T: typeid, src: ^T, base_ptr, layout_ctx: string, dst: ^Compiled_Fmt_Opts) -> bool {
+	if model.was_set(m, T, src.set, "indent") { dst.has_indent, dst.indent = true, src.indent }
+	if model.was_set(m, T, src.set, "tab") { dst.has_tab, dst.tab = true, src.tab }
+	if model.was_set(m, T, src.set, "compact") { dst.has_compact, dst.compact = true, src.compact }
+	if !validate_layout_combo(lc, base_ptr, layout_ctx, dst.has_indent, dst.has_tab, dst.tab, dst.has_compact, dst.compact) { return false }
+	if model.was_set(m, T, src.set, "sort_keys") { dst.has_sort_keys, dst.sort_keys = true, src.sort_keys }
+	if model.was_set(m, T, src.set, "ascii") { dst.has_ascii, dst.ascii = true, src.ascii }
+	if model.was_set(m, T, src.set, "out_delimiter") {
+		b, bok := validate_char_field(lc, base_ptr, "out_delimiter", src.out_delimiter)
+		if !bok { return false }
+		dst.has_out_delimiter, dst.out_delimiter = true, b
+	}
+	if model.was_set(m, T, src.set, "out_comment") {
+		b, bok := validate_char_field(lc, base_ptr, "out_comment", src.out_comment)
+		if !bok { return false }
+		dst.has_out_comment, dst.out_comment = true, b
+	}
+	if model.was_set(m, T, src.set, "out_no_header") { dst.has_out_no_header, dst.out_no_header = true, src.out_no_header }
+	if model.was_set(m, T, src.set, "crlf") { dst.has_crlf, dst.crlf = true, src.crlf }
+	if model.was_set(m, T, src.set, "grow_header") { dst.has_grow_header, dst.grow_header = true, src.grow_header }
+	return true
+}
+
+@(private = "file", optimization_mode = "favor_size")
+load_compiled_schema_opts :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), $T: typeid, src: ^T, base_ptr: string, dst: ^Compiled_Schema_Opts) -> bool {
+	if model.was_set(m, T, src.set, "schema_ref") {
+		res_ref, rok := validate_schema_ref_field(lc, base_ptr, src.schema_ref)
+		if !rok { return false }
+		dst.has_schema_ref, dst.schema_ref = true, res_ref
+	}
+	if model.was_set(m, T, src.set, "schema_draft") { dst.has_schema_draft, dst.schema_draft = true, schema.Draft(src.schema_draft) }
+	if model.was_set(m, T, src.set, "format_assert") { dst.has_format_assert, dst.format_assert = true, src.format_assert }
+	return true
+}
+
+@(private = "file", optimization_mode = "favor_size")
+load_compiled_check_extra :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), $T: typeid, src: ^T, base_ptr: string, dst: ^Compiled_Check_Opts) -> bool {
+	if model.was_set(m, T, src.set, "redact") && len(src.redact) > 0 {
+		if !validate_redact_list(lc, base_ptr, src.redact) { return false }
+		dst.redact = src.redact
+	}
+	if model.was_set(m, T, src.set, "skip_bad") { dst.has_skip_bad, dst.skip_bad = true, src.skip_bad }
+	return true
+}
+
+@(private = "file", optimization_mode = "favor_size")
 load_config_defaults :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), cf: ^Config_File, cd: ^Compiled_Defaults) -> bool {
 	if !model.was_set(m, Config_File, cf.set, "defaults") { return true }
 	d := &cf.defaults
-	if model.was_set(m, Config_Defaults, d.set, "dups") { cd.has_dups, cd.dups = true, tape.Duplicates(d.dups) }
-	if model.was_set(m, Config_Defaults, d.set, "yaml_schema") { cd.has_yaml_schema, cd.yaml_schema = true, tape.Yaml_Dialect(d.yaml_schema) }
-	if model.was_set(m, Config_Defaults, d.set, "xml_arrays") { cd.has_xml_arrays, cd.xml_arrays = true, tape.Xml_Arrays(d.xml_arrays) }
-	if model.was_set(m, Config_Defaults, d.set, "unread_entities") { cd.has_unread_entities, cd.unread_entities = true, d.unread_entities }
-	if model.was_set(m, Config_Defaults, d.set, "non_finite") { cd.has_non_finite, cd.non_finite = true, d.non_finite }
-	if model.was_set(m, Config_Defaults, d.set, "infer") { cd.has_infer, cd.infer = true, d.infer }
-	if model.was_set(m, Config_Defaults, d.set, "delimiter") {
-		b, bok := validate_char_field(lc, "/defaults", "delimiter", d.delimiter)
-		if !bok { return false }
-		cd.has_delimiter, cd.delimiter = true, b
-	}
-	if model.was_set(m, Config_Defaults, d.set, "comment") {
-		b, bok := validate_char_field(lc, "/defaults", "comment", d.comment)
-		if !bok { return false }
-		cd.has_comment, cd.comment = true, b
-	}
-	if model.was_set(m, Config_Defaults, d.set, "no_header") { cd.has_no_header, cd.no_header = true, d.no_header }
-	if model.was_set(m, Config_Defaults, d.set, "ragged") { cd.has_ragged, cd.ragged = true, d.ragged }
-	if model.was_set(m, Config_Defaults, d.set, "lazy_quotes") { cd.has_lazy_quotes, cd.lazy_quotes = true, d.lazy_quotes }
-	if model.was_set(m, Config_Defaults, d.set, "encoding") { cd.has_encoding, cd.encoding = true, engine.Encoding(d.encoding) }
-	if model.was_set(m, Config_Defaults, d.set, "encoding_lossy") { cd.has_encoding_lossy, cd.encoding_lossy = true, d.encoding_lossy }
+	if !load_compiled_read_opts(lc, m, Config_Defaults, d, "/defaults", &cd.read) { return false }
 	if model.was_set(m, Config_Defaults, d.set, "color") { cd.has_color, cd.color = true, Color_Mode(d.color) }
 	if model.was_set(m, Config_Defaults, d.set, "lib_dirs") && len(d.lib_dirs) > 0 {
 		dirs, derr := make([]string, len(d.lib_dirs), lc.aa)
@@ -328,44 +380,15 @@ load_config_check :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), cf
 		cc.has_baseline, cc.baseline, cc.baseline_raw = true, res_bl, ck.baseline
 	}
 	if model.was_set(m, Config_Check, ck.set, "max_errors") { cc.has_max_errors, cc.max_errors = true, int(ck.max_errors) }
-	if model.was_set(m, Config_Check, ck.set, "schema_ref") {
-		res_ref, rok := validate_schema_ref_field(lc, "/check", ck.schema_ref)
-		if !rok { return false }
-		cc.has_schema_ref, cc.schema_ref = true, res_ref
-	}
-	if model.was_set(m, Config_Check, ck.set, "schema_draft") { cc.has_schema_draft, cc.schema_draft = true, schema.Draft(ck.schema_draft) }
-	if model.was_set(m, Config_Check, ck.set, "format_assert") { cc.has_format_assert, cc.format_assert = true, ck.format_assert }
-	if model.was_set(m, Config_Check, ck.set, "redact") && len(ck.redact) > 0 {
-		if !validate_redact_list(lc, "/check", ck.redact) { return false }
-		cc.redact = ck.redact
-	}
-	if model.was_set(m, Config_Check, ck.set, "skip_bad") { cc.has_skip_bad, cc.skip_bad = true, ck.skip_bad }
-	return true
+	if !load_compiled_schema_opts(lc, m, Config_Check, ck, "/check", &cc.schema_opts) { return false }
+	return load_compiled_check_extra(lc, m, Config_Check, ck, "/check", &cc.check_opts)
 }
 
 @(private = "file", optimization_mode = "favor_size")
 load_config_fmt :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), cf: ^Config_File, cfm: ^Compiled_Fmt) -> bool {
 	if !model.was_set(m, Config_File, cf.set, "fmt") { return true }
 	fm := &cf.fmt
-	if model.was_set(m, Config_Fmt, fm.set, "indent") { cfm.has_indent, cfm.indent = true, fm.indent }
-	if model.was_set(m, Config_Fmt, fm.set, "tab") { cfm.has_tab, cfm.tab = true, fm.tab }
-	if model.was_set(m, Config_Fmt, fm.set, "compact") { cfm.has_compact, cfm.compact = true, fm.compact }
-	if !validate_layout_combo(lc, "/fmt", "[fmt]", cfm.has_indent, cfm.has_tab, cfm.tab, cfm.has_compact, cfm.compact) { return false }
-	if model.was_set(m, Config_Fmt, fm.set, "sort_keys") { cfm.has_sort_keys, cfm.sort_keys = true, fm.sort_keys }
-	if model.was_set(m, Config_Fmt, fm.set, "ascii") { cfm.has_ascii, cfm.ascii = true, fm.ascii }
-	if model.was_set(m, Config_Fmt, fm.set, "out_delimiter") {
-		b, bok := validate_char_field(lc, "/fmt", "out_delimiter", fm.out_delimiter)
-		if !bok { return false }
-		cfm.has_out_delimiter, cfm.out_delimiter = true, b
-	}
-	if model.was_set(m, Config_Fmt, fm.set, "out_comment") {
-		b, bok := validate_char_field(lc, "/fmt", "out_comment", fm.out_comment)
-		if !bok { return false }
-		cfm.has_out_comment, cfm.out_comment = true, b
-	}
-	if model.was_set(m, Config_Fmt, fm.set, "out_no_header") { cfm.has_out_no_header, cfm.out_no_header = true, fm.out_no_header }
-	if model.was_set(m, Config_Fmt, fm.set, "crlf") { cfm.has_crlf, cfm.crlf = true, fm.crlf }
-	if model.was_set(m, Config_Fmt, fm.set, "grow_header") { cfm.has_grow_header, cfm.grow_header = true, fm.grow_header }
+	if !load_compiled_fmt_opts(lc, m, Config_Fmt, fm, "/fmt", "[fmt]", &cfm.fmt_opts) { return false }
 	if model.was_set(m, Config_Fmt, fm.set, "report") { cfm.has_report, cfm.report = true, map_fmt_report(fm.report) }
 	return true
 }
@@ -411,58 +434,10 @@ load_config_rules :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), ra
 				any_prior_schema = true
 			}
 		}
-		if model.was_set(m, Config_Rule, r.set, "schema_ref") {
-			res_ref, rok := validate_schema_ref_field(lc, base_ptr, r.schema_ref)
-			if !rok { return false }
-			cr.has_schema_ref, cr.schema_ref = true, res_ref
-		}
-		if model.was_set(m, Config_Rule, r.set, "schema_draft") { cr.has_schema_draft, cr.schema_draft = true, schema.Draft(r.schema_draft) }
-		if model.was_set(m, Config_Rule, r.set, "format_assert") { cr.has_format_assert, cr.format_assert = true, r.format_assert }
-		if model.was_set(m, Config_Rule, r.set, "dups") { cr.has_dups, cr.dups = true, tape.Duplicates(r.dups) }
-		if model.was_set(m, Config_Rule, r.set, "yaml_schema") { cr.has_yaml_schema, cr.yaml_schema = true, tape.Yaml_Dialect(r.yaml_schema) }
-		if model.was_set(m, Config_Rule, r.set, "xml_arrays") { cr.has_xml_arrays, cr.xml_arrays = true, tape.Xml_Arrays(r.xml_arrays) }
-		if model.was_set(m, Config_Rule, r.set, "unread_entities") { cr.has_unread_entities, cr.unread_entities = true, r.unread_entities }
-		if model.was_set(m, Config_Rule, r.set, "non_finite") { cr.has_non_finite, cr.non_finite = true, r.non_finite }
-		if model.was_set(m, Config_Rule, r.set, "infer") { cr.has_infer, cr.infer = true, r.infer }
-		if model.was_set(m, Config_Rule, r.set, "delimiter") {
-			b, bok := validate_char_field(lc, base_ptr, "delimiter", r.delimiter)
-			if !bok { return false }
-			cr.has_delimiter, cr.delimiter = true, b
-		}
-		if model.was_set(m, Config_Rule, r.set, "comment") {
-			b, bok := validate_char_field(lc, base_ptr, "comment", r.comment)
-			if !bok { return false }
-			cr.has_comment, cr.comment = true, b
-		}
-		if model.was_set(m, Config_Rule, r.set, "no_header") { cr.has_no_header, cr.no_header = true, r.no_header }
-		if model.was_set(m, Config_Rule, r.set, "ragged") { cr.has_ragged, cr.ragged = true, r.ragged }
-		if model.was_set(m, Config_Rule, r.set, "lazy_quotes") { cr.has_lazy_quotes, cr.lazy_quotes = true, r.lazy_quotes }
-		if model.was_set(m, Config_Rule, r.set, "encoding") { cr.has_encoding, cr.encoding = true, engine.Encoding(r.encoding) }
-		if model.was_set(m, Config_Rule, r.set, "encoding_lossy") { cr.has_encoding_lossy, cr.encoding_lossy = true, r.encoding_lossy }
-		if model.was_set(m, Config_Rule, r.set, "redact") && len(r.redact) > 0 {
-			if !validate_redact_list(lc, base_ptr, r.redact) { return false }
-			cr.redact = r.redact
-		}
-		if model.was_set(m, Config_Rule, r.set, "skip_bad") { cr.has_skip_bad, cr.skip_bad = true, r.skip_bad }
-		if model.was_set(m, Config_Rule, r.set, "indent") { cr.has_indent, cr.indent = true, r.indent }
-		if model.was_set(m, Config_Rule, r.set, "tab") { cr.has_tab, cr.tab = true, r.tab }
-		if model.was_set(m, Config_Rule, r.set, "compact") { cr.has_compact, cr.compact = true, r.compact }
-		if !validate_layout_combo(lc, base_ptr, "the same rule", cr.has_indent, cr.has_tab, cr.tab, cr.has_compact, cr.compact) { return false }
-		if model.was_set(m, Config_Rule, r.set, "sort_keys") { cr.has_sort_keys, cr.sort_keys = true, r.sort_keys }
-		if model.was_set(m, Config_Rule, r.set, "ascii") { cr.has_ascii, cr.ascii = true, r.ascii }
-		if model.was_set(m, Config_Rule, r.set, "out_delimiter") {
-			b, bok := validate_char_field(lc, base_ptr, "out_delimiter", r.out_delimiter)
-			if !bok { return false }
-			cr.has_out_delimiter, cr.out_delimiter = true, b
-		}
-		if model.was_set(m, Config_Rule, r.set, "out_comment") {
-			b, bok := validate_char_field(lc, base_ptr, "out_comment", r.out_comment)
-			if !bok { return false }
-			cr.has_out_comment, cr.out_comment = true, b
-		}
-		if model.was_set(m, Config_Rule, r.set, "out_no_header") { cr.has_out_no_header, cr.out_no_header = true, r.out_no_header }
-		if model.was_set(m, Config_Rule, r.set, "crlf") { cr.has_crlf, cr.crlf = true, r.crlf }
-		if model.was_set(m, Config_Rule, r.set, "grow_header") { cr.has_grow_header, cr.grow_header = true, r.grow_header }
+		if !load_compiled_schema_opts(lc, m, Config_Rule, &r, base_ptr, &cr.schema_opts) { return false }
+		if !load_compiled_read_opts(lc, m, Config_Rule, &r, base_ptr, &cr.read) { return false }
+		if !load_compiled_check_extra(lc, m, Config_Rule, &r, base_ptr, &cr.check_opts) { return false }
+		if !load_compiled_fmt_opts(lc, m, Config_Rule, &r, base_ptr, "the same rule", &cr.fmt_opts) { return false }
 
 		sel_cnt := 0
 		if model.was_set(m, Config_Rule, r.set, "sheet") {
@@ -587,13 +562,7 @@ load_config_filters :: proc(lc: ^Config_Load_Ctx, m: ^model.Model(Config_File), 
 		if !sok { return false }
 		cfl.schema_path, cfl.schema_raw = res_sc, fl.schema
 
-		if model.was_set(m, Config_Filter, fl.set, "schema_ref") {
-			res_ref, rok := validate_schema_ref_field(lc, base_ptr, fl.schema_ref)
-			if !rok { return false }
-			cfl.has_schema_ref, cfl.schema_ref = true, res_ref
-		}
-		if model.was_set(m, Config_Filter, fl.set, "schema_draft") { cfl.has_schema_draft, cfl.schema_draft = true, schema.Draft(fl.schema_draft) }
-		if model.was_set(m, Config_Filter, fl.set, "format_assert") { cfl.has_format_assert, cfl.format_assert = true, fl.format_assert }
+		if !load_compiled_schema_opts(lc, m, Config_Filter, &fl, base_ptr, &cfl.schema_opts) { return false }
 		if model.was_set(m, Config_Filter, fl.set, "lang") { cfl.lang = fl.lang }
 		if model.was_set(m, Config_Filter, fl.set, "from") {
 			sp, fr, ok_fmt := validate_format_field(lc, base_ptr, "from", fl.from)

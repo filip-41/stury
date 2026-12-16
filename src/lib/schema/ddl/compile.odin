@@ -156,18 +156,13 @@ c_keep :: proc(c: ^Compiler, s: string) -> string {
 }
 
 @(private)
-destroy_node_slices :: proc(n: ^rules.Node, a: runtime.Allocator) {
-	delete(n.any_of, a)
-	delete(n.enum_of, a)
-	delete(n.all_of, a)
-	n.any_of, n.enum_of, n.all_of = nil, nil, nil
-}
+destroy_node_slices :: #force_inline proc(n: ^rules.Node, a: runtime.Allocator) { rules.node_destroy_slices(n, a) }
 
 @(private)
 c_add_node :: proc(c: ^Compiler, n: rules.Node) -> rules.Node_Index {
 	n := n
 	if c.oom || !c_push(c, &c.d.nodes, n) {
-		destroy_node_slices(&n, c.allocator)
+		rules.node_destroy_slices(&n, c.allocator)
 		return rules.NONE
 	}
 	return rules.Node_Index(len(c.d.nodes) - 1)
@@ -267,18 +262,7 @@ compile_table_description :: proc(
 	meta_alloc: runtime.Allocator,
 	allocator: runtime.Allocator,
 ) -> (rules.Description, Error) {
-	d := rules.Description {
-		allocator = allocator,
-		root      = rules.NONE,
-	}
-	d.nodes.allocator = allocator
-	d.arrays.allocator = allocator
-	d.objects.allocator = allocator
-	d.texts.allocator = allocator
-	d.anchors.allocator = allocator
-	d.roots.allocator = allocator
-	d.bases.allocator = allocator
-	d.owned_values.allocator = allocator
+	d := rules.description_init(allocator)
 
 	ok := false
 	members: []rules.Member

@@ -76,18 +76,12 @@ resolve_range_offsets :: proc "contextless" (src: []u8, rng: Range_Spec) -> (sta
 	return start_off, end_off, .None
 }
 
-@(private)
-range_line_indent :: proc "contextless" (src: []u8, pos: u64) -> []u8 {
-	ls := edit.line_start(src, pos); p := ls
-	for p < u64(len(src)) && is_hws(src[p]) { p += 1 }
-	return src[ls:p]
-}
-
 // Re-indents `text` lines while preserving C-style `/* ... */` continuations (JSON/HCL)
 // and verbatim multiline bodies (TOML `"""`/`'''` and HCL `<<EOF`/`<<-EOF` heredocs).
 @(private = "file")
 reindent_lines :: proc(out: ^[dynamic]u8, fam: Family, text, base_indent: []u8, eol: string, indent_first: bool) -> runtime.Allocator_Error {
-	c_comments := fam == .Json || fam == .Hcl
+	syn := RANGE_SYNTAX[fam]
+	c_comments := .C_Comments in syn
 	i := 0
 	line_idx := 0
 	in_blk := false
@@ -114,7 +108,7 @@ reindent_lines :: proc(out: ^[dynamic]u8, fam: Family, text, base_indent: []u8, 
 					j += 1
 					continue
 				}
-				if (fam == .Toml || fam == .Hcl) && b == '#' {
+				if .Hash_Comments in syn && b == '#' {
 					break
 				}
 				if c_comments && b == '/' && j + 1 < len(line) {
@@ -194,13 +188,10 @@ trim_trailing_eols :: proc "contextless" (b: []u8) -> []u8 {
 
 @(private)
 has_comment_bytes :: proc "contextless" (b: []u8, fam: Family) -> bool {
-	#partial switch fam {
-	case .Json: return bytes.index_byte(b, '/') >= 0
-	case .Yaml, .Toml, .Dotenv: return bytes.index_byte(b, '#') >= 0
-	case .Ini:  return bytes.index_byte(b, '#') >= 0 || bytes.index_byte(b, ';') >= 0
-	case .Hcl:  return bytes.index_byte(b, '#') >= 0 || bytes.index_byte(b, '/') >= 0
-	}
-	return false
+	syn := RANGE_SYNTAX[fam]
+	return (.C_Comments in syn && bytes.index_byte(b, '/') >= 0) ||
+		(.Hash_Comments in syn && bytes.index_byte(b, '#') >= 0) ||
+		(.Semi_Comments in syn && bytes.index_byte(b, ';') >= 0)
 }
 
 @(private = "file")
@@ -233,8 +224,9 @@ item_span_for_child :: proc(doc: ^tape.Document, fam: Family, kn, vn: tape.Node_
 			it.k_lo, it.k_hi, it.item_lo, it.item_hi = klo, khi, min(klo, vlo), max(khi, vhi)
 		}
 	}
-	if (fam == .Html || fam == .Xml) && it.item_lo > 0 && doc.src[it.item_lo - 1] == '<' { it.item_lo -= 1 }
-	if (fam == .Toml || fam == .Ini) && doc.nodes[vn].kind == .Object && tape.style(doc, vn) == .Block {
+	syn := RANGE_SYNTAX[fam]
+	if .Markup in syn && it.item_lo > 0 && doc.src[it.item_lo - 1] == '<' { it.item_lo -= 1 }
+	if .Block_Section in syn && doc.nodes[vn].kind == .Object && tape.style(doc, vn) == .Block {
 		p := edit.line_start(doc.src, it.item_lo)
 		for p < u64(len(doc.src)) && is_hws(doc.src[p]) { p += 1 }
 		if p < u64(len(doc.src)) && doc.src[p] == '[' { it.item_lo = p }
@@ -282,10 +274,11 @@ collect_overlapping_children :: proc(doc: ^tape.Document, fam: Family, parent: t
 is_strictly_inside_container :: proc "contextless" (doc: ^tape.Document, fam: Family, it: Range_Item, eff_lo, eff_hi: u64) -> bool {
 	nd := doc.nodes[it.vn]
 	if nd.kind < .Array { return false }
-	if (fam == .Toml || fam == .Ini) && nd.kind == .Object && tape.style(doc, it.vn) == .Block {
+	syn := RANGE_SYNTAX[fam]
+	if .Block_Section in syn && nd.kind == .Object && tape.style(doc, it.vn) == .Block {
 		return eff_lo >= edit.next_line(doc.src, it.item_lo) && eff_hi <= it.item_hi
 	}
-	if fam == .Xml || fam == .Html { return eff_lo > it.v_lo && eff_hi <= it.v_hi }
+	if .Markup in syn { return eff_lo > it.v_lo && eff_hi <= it.v_hi }
 	if fam == .Yaml && tape.style(doc, it.vn) != .Flow {
 		if it.is_member { return eff_lo >= edit.next_line(doc.src, it.k_lo) && eff_hi <= it.v_hi }
 		return eff_lo >= it.v_lo && eff_hi <= it.v_hi
@@ -355,7 +348,7 @@ fact_outside_value_span :: proc "contextless" (bf: tape.Fact, it: Range_Item) ->
 @(private = "file")
 build_value_splice :: proc(doc: ^tape.Document, sp: Spec, id: Format_Id, fam: Family, it: Range_Item, eff_lo: u64, cur_in_flow: bool, wopts: ops_write.Options, style: Range_Style, splices: ^[dynamic]edit.Splice, owned: ^[dynamic][dynamic]u8, dropped: ^tape.Facts, scratch: runtime.Allocator) -> (ok: bool, err: Format_Error) {
 	src := doc.src
-	base_indent := range_line_indent(src, it.k_lo if it.is_member else it.v_lo)
+	base_indent := transmute([]u8)edit.line_indent(src, it.k_lo if it.is_member else it.v_lo)
 	sub_wopts := make_sub_wopts(wopts, it.vn, style)
 
 	// Suppress facts in `[it.vn ..< node_after(it.vn))` that lie outside `[it.v_lo, it.v_hi)` (kept in `src`).
@@ -398,7 +391,7 @@ build_value_splice :: proc(doc: ^tape.Document, sp: Spec, id: Format_Id, fam: Fa
 			return false, ops_write.Error(qerr)
 		}
 	}
-	if style.trailing_comma && spec_allows_trailing_comma(id, fam, doc.nodes[it.vn].kind == .Object, fam == .Json || tape.style(doc, it.vn) == .Flow) {
+	if style.trailing_comma && node_allows_trailing_comma(doc, id, fam, it.vn) {
 		if terr := apply_trailing_commas(&fmt_buf, id, fam, scratch); terr != nil { return false, ops_write.Error(terr) }
 	}
 
@@ -487,7 +480,7 @@ build_value_splice :: proc(doc: ^tape.Document, sp: Spec, id: Format_Id, fam: Fa
 		}
 	}
 
-	val_indent := range_line_indent(src, it.v_lo) if (it.is_member && it.k_hi < it.v_lo && bytes.index_byte(src[it.k_hi:it.v_lo], '\n') >= 0) else base_indent
+	val_indent := transmute([]u8)edit.line_indent(src, it.v_lo) if (it.is_member && it.k_hi < it.v_lo && bytes.index_byte(src[it.k_hi:it.v_lo], '\n') >= 0) else base_indent
 	buf, buf_err := make([dynamic]u8, 0, len(trimmed) + 32, scratch)
 	if buf_err != nil { return false, ops_write.Error(buf_err) }
 	pushed := false
@@ -513,7 +506,7 @@ build_standalone_item_splice :: proc(doc: ^tape.Document, sp: Spec, id: Format_I
 	hi := it.item_hi
 	for hi > lo && (src[hi - 1] == '\n' || src[hi - 1] == '\r') { hi -= 1 }
 	if hi <= lo { return false, nil }
-	base_indent := range_line_indent(src, lo)
+	base_indent := transmute([]u8)edit.line_indent(src, lo)
 
 	// Preserve untouched TOML numeric radix/case/underscores directly when key needs no `ascii` escaping.
 	if fam == .Toml && it.is_member && doc.nodes[it.vn].kind == .Number && (doc.nodes[it.vn].spelling & tape.NUMBER_TEXT) == 0 &&
@@ -597,7 +590,7 @@ build_standalone_item_splice :: proc(doc: ^tape.Document, sp: Spec, id: Format_I
 	if rerr := reindent_lines(&buf, fam, fmt_buf[:], base_indent, style.eol, false); rerr != nil {
 		return false, ops_write.Error(rerr)
 	}
-	if (fam == .Toml || fam == .Hcl || fam == .Ini) && style.align_col > 0 && style.align_is_op {
+	if .Align_Eq in RANGE_SYNTAX[fam] && style.align_col > 0 && style.align_is_op {
 		if aerr := apply_member_alignment(&buf, base_indent, style.align_col, true, scratch); aerr != nil {
 			return false, ops_write.Error(aerr)
 		}
@@ -675,7 +668,7 @@ format_range :: proc(src: []u8, sp: Spec, rng: Range_Spec, ro := tape.Options{},
 	} else {
 		for eff_lo < eff_hi && is_ascii_ws(src[eff_lo]) { eff_lo += 1 }
 		for eff_hi > eff_lo && is_ascii_ws(src[eff_hi - 1]) { eff_hi -= 1 }
-		if eff_hi > eff_lo && src[eff_hi - 1] == ',' && (e.family == .Json || e.family == .Toml || e.family == .Hcl) {
+		if eff_hi > eff_lo && src[eff_hi - 1] == ',' && .Trim_Sel_Comma in RANGE_SYNTAX[e.family] {
 			eff_hi -= 1
 			for eff_hi > eff_lo && is_ascii_ws(src[eff_hi - 1]) { eff_hi -= 1 }
 		}
@@ -814,7 +807,7 @@ format_range :: proc(src: []u8, sp: Spec, rng: Range_Spec, ro := tape.Options{},
 		}
 		sok: bool
 		serr: Format_Error
-		if e.family == .Json || e.family == .Yaml {
+		if .Value_Splice in RANGE_SYNTAX[e.family] {
 			sok, serr = build_value_splice(&doc, sp, e.id, e.family, it, eff_lo, cur_in_flow, wopts, style, &splices, &owned_bufs, &dropped, allocator)
 		} else {
 			sok, serr = build_standalone_item_splice(&doc, sp, e.id, e.family, it, ro, wopts, style, &splices, &owned_bufs, &dropped, allocator)
@@ -826,8 +819,7 @@ format_range :: proc(src: []u8, sp: Spec, rng: Range_Spec, ro := tape.Options{},
 		}
 	}
 	if all_spliced && style.trailing_comma && doc.nodes[cur].kind >= .Array && targets[len(targets) - 1].vn == cur_last_child {
-		cur_st := tape.style(&doc, cur)
-		if spec_allows_trailing_comma(e.id, e.family, doc.nodes[cur].kind == .Object, cur_st == .Flow || e.family == .Json || (e.family == .Toml && (cur_st == .Flow || doc.nodes[cur].kind == .Array))) {
+		if node_allows_trailing_comma(&doc, e.id, e.family, cur) {
 			last_t := targets[len(targets) - 1]
 			is_hcl_heredoc := e.family == .Hcl && last_t.v_lo + 1 < u64(len(src)) && src[last_t.v_lo] == '<' && src[last_t.v_lo + 1] == '<'
 			if !is_hcl_heredoc {

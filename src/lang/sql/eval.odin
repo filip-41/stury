@@ -140,7 +140,7 @@ Run :: struct {
 	main_is_framed:          bool,
 	main_rows:               [dynamic]query.Value,
 	out_rows:                [dynamic]Output_Row,
-	distinct_set:            Value_Set,
+	distinct_set:            query.Value_Set,
 	row_scratch:             []query.Value,
 	select_scratch:          []query.Value,
 	agg_scratch:             []query.Value,
@@ -659,7 +659,7 @@ run_destroy :: proc(run: ^Run) {
 	run.subquery_cache = nil
 	destroy_prepared_joins(h, run.joins)
 	group_table_destroy(&run.groups)
-	value_set_destroy(&run.distinct_set)
+	query.value_set_destroy(&run.distinct_set)
 	for r in run.main_rows {
 		query.release(h, r)
 	}

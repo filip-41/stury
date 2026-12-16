@@ -6,7 +6,7 @@ import "core:strings"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
 
-// Schema inference from a flat `tape.Document` (tabular fast path + general object-row fallback).
+// Schema inference from a flat `tape.Document` (tabular fast path + shared `ops_write.columnar_infer_object_rows`).
 
 @(private)
 Col_Infer :: struct {
@@ -20,44 +20,16 @@ Col_Infer :: struct {
 	time_utc:  bool,
 }
 
-@(private, require_results)
-infer_node_date_kind :: proc(
-	doc: ^tape.Document,
-	val: tape.Node_Index,
-	text_scratch: ^[dynamic]u8,
-) -> (dk: tape.Date_Kind, time_utc: bool, ok: bool) {
-	if .Dates not_in doc.flags {
-		return .None, false, false
-	}
-	dk = tape.date_kind(doc, val)
-	if dk == .None {
-		return .None, false, false
-	}
-	t := doc.nodes[val]
-	s: string
-	if .Held not_in doc.flags && t.spelling & tape.SPELLING_DECODE == 0 {
-		s = string(doc.src[t.lo:][:t.n])
-	} else {
-		decoded, st := tape.decode_text_into(doc, val, text_scratch)
-		if st != .Ok {
-			return .None, false, false
-		}
-		s = decoded
-	}
-	switch dk {
-	case .None:
-		return .None, false, false
-	case .Local_Date:
-		_, dok := parse_parquet_date_str(s)
-		return dk, false, dok
-	case .Local_Time:
-		_, is_utc, tok := parse_parquet_time_str(s, .Micros)
-		return dk, is_utc, tok
-	case .Datetime, .Local_Datetime:
-		_, tsok := parse_parquet_timestamp_str(s, .Micros)
-		return dk, false, tsok
-	}
-	return .None, false, false
+@(private)
+PARQUET_FLAT_INFER_CFG :: ops_write.Columnar_Infer_Config{
+	elem_name       = "element",
+	max_depth       = u64(tape.DEFAULT_DEPTH),
+	list_depth_step = 2,
+	start_depth     = 1,
+	depth_refusal   = .Malformed,
+	check_time_utc  = true,
+	allow_nested    = false,
+	refuse_nested   = false,
 }
 
 @(private)
@@ -108,7 +80,7 @@ infer_merge_number :: #force_inline proc(
 	return nil
 }
 
-@(private, require_results)
+@(private = "file", require_results)
 infer_cell :: #force_inline proc(
 	doc: ^tape.Document,
 	src: []u8,
@@ -134,7 +106,8 @@ infer_cell :: #force_inline proc(
 		if !col.seen {
 			col.phys, col.is_utf8, col.seen = .Byte_Array, true, true
 			if .Dates in doc.flags {
-				if dk, tu, dok := infer_node_date_kind(doc, val, text_scratch); dok {
+				dk, tu := ops_write.columnar_node_date_kind(doc, val, text_scratch)
+				if dk != .None {
 					col.date_kind = dk
 					col.time_utc = tu
 				}
@@ -146,8 +119,8 @@ infer_cell :: #force_inline proc(
 				col.date_kind = .None
 				col.time_utc = false
 			} else {
-				dk, tu, dok := infer_node_date_kind(doc, val, text_scratch)
-				if !dok || dk != col.date_kind || (dk == .Local_Time && tu != col.time_utc) {
+				dk, tu := ops_write.columnar_node_date_kind(doc, val, text_scratch)
+				if dk != col.date_kind || (dk == .Local_Time && tu != col.time_utc) {
 					col.date_kind = .None
 					col.time_utc = false
 				}
@@ -168,122 +141,39 @@ infer_cell :: #force_inline proc(
 	return nil
 }
 
+// Materializes flat `ops_write.Columnar_Node` columns into `[]Col_Infer`, transferring `name` ownership.
+// Columns that saw only nulls default to optional `INT32` (Parquet has no physical null type).
 @(private, require_results)
-read_key_into :: #force_inline proc(
-	doc: ^tape.Document,
-	r: tape.Reader,
-	c: tape.Children,
-	key: tape.Node_Index,
-	scratch: ^[dynamic]u8,
-) -> (s: string, err: Write_Error) {
-	tok := tape.cell_key(r, c) if key == tape.NO_NODE else doc.nodes[key]
-	text, st := tape.decode_text_into(doc, tok, scratch)
-	if st == .Ok {
-		return text, nil
+materialize_flat_cols :: proc(nodes: []^ops_write.Columnar_Node, a: runtime.Allocator) -> (cols: []Col_Infer, err: runtime.Allocator_Error) {
+	if len(nodes) == 0 {
+		return nil, nil
 	}
-	if st == .Out_Of_Memory {
-		return "", runtime.Allocator_Error.Out_Of_Memory
+	cols = make([]Col_Infer, len(nodes), a) or_return
+	for n, i in nodes {
+		col := Col_Infer{
+			name      = n.name,
+			num       = n.num,
+			nullable  = n.nullable,
+			seen      = n.seen,
+			date_kind = n.date_kind,
+			time_utc  = n.time_utc,
+		}
+		n.name = "" // ownership transferred to `cols[i]`
+		if !n.seen || n.kind == .Null {
+			col.phys = .Int32
+			col.nullable = true
+		} else {
+			#partial switch n.kind {
+			case .Boolean: col.phys = .Boolean
+			case .Int64:   col.phys = .Int64
+			case .Double:  col.phys = .Double
+			case .Utf8:    col.phys, col.is_utf8 = .Byte_Array, true
+			case .Binary:  col.phys, col.is_utf8 = .Byte_Array, false
+			}
+		}
+		cols[i] = col
 	}
-	return "", ops_write.Refused{key if key != tape.NO_NODE else 0, .No_Spelling}
-}
-
-// Infers/merges column types across general object rows into `cols` (shared by whole-table and streaming prescan).
-@(private, require_results)
-infer_object_rows :: proc(
-	doc: ^tape.Document,
-	rows: []tape.Node_Index,
-	cols: ^[dynamic]Col_Infer,
-	row_vals: ^[dynamic]tape.Node_Index,
-	rows_seen: ^u64,
-	text_scratch: ^[dynamic]u8,
-	a: runtime.Allocator,
-) -> (has_nested: bool, err: Write_Error) {
-	fast_text_num := tape.has_fast_text_numbers(doc)
-	// Gather the policy-selected value per column first (`.First`/`.Group` keep the first
-	// duplicate, everything else last wins, mirroring `tape.member`) and infer only that
-	// occurrence so a dropped duplicate never widens the written schema.
-	dups_policy := tape.read_dups(doc.format, .Default) if doc.format != nil else .Last
-	keep_first_dup := dups_policy == .First || dups_policy == .Group
-	r := tape.Reader{doc = doc}
-	for row_at in rows {
-		if doc.nodes[row_at].kind != .Object {
-			return false, ops_write.Refused{row_at, .Not_A_Table}
-		}
-		c, p, cerr := tape.children(r, row_at, a)
-		if cerr != nil { return false, cerr }
-		if p != .Found {
-			tape.destroy_children(&c)
-			return false, ops_write.Refused{row_at, .Partial}
-		}
-		if rerr := resize(row_vals, len(cols^)); rerr != nil {
-			tape.destroy_children(&c)
-			return false, rerr
-		}
-		for &v in row_vals^ { v = tape.NO_NODE }
-
-		hint := 0
-		for {
-			key, val, cp := tape.next_child(r, &c)
-			if cp == .Missing { break }
-			if cp != .Found {
-				tape.destroy_children(&c)
-				return false, ops_write.Refused{row_at, .Partial}
-			}
-			kname, kerr := read_key_into(doc, r, c, key, text_scratch)
-			if kerr != nil {
-				tape.destroy_children(&c)
-				return false, kerr
-			}
-
-			ci := -1
-			if hint < len(cols^) && cols[hint].name == kname {
-				ci = hint
-				hint += 1
-			} else {
-				for &existing, j in cols^ {
-					if existing.name == kname {
-						ci = j
-						hint = j + 1
-						break
-					}
-				}
-			}
-			if ci < 0 {
-				name_cp, nerr := strings.clone(kname, a)
-				if nerr != nil {
-					tape.destroy_children(&c)
-					return false, nerr
-				}
-				if _, aerr := append(cols, Col_Infer{name = name_cp, nullable = rows_seen^ > 0}); aerr != nil {
-					delete(name_cp, a)
-					tape.destroy_children(&c)
-					return false, aerr
-				}
-				if _, verr := append(row_vals, tape.NO_NODE); verr != nil {
-					tape.destroy_children(&c)
-					return false, verr
-				}
-				ci = len(cols^) - 1
-				hint = len(cols^)
-			}
-
-			if !keep_first_dup || row_vals[ci] == tape.NO_NODE {
-				row_vals[ci] = val
-			}
-		}
-		tape.destroy_children(&c)
-		for &col, ci in cols^ {
-			val := row_vals[ci]
-			if val == tape.NO_NODE {
-				col.nullable = true
-				continue
-			}
-			infer_cell(doc, doc.src, fast_text_num, val, doc.nodes[val], &col, text_scratch, &has_nested) or_return
-			if has_nested { return true, nil }
-		}
-		rows_seen^ += 1
-	}
-	return false, nil
+	return cols, nil
 }
 
 @(private, require_results)
@@ -295,14 +185,14 @@ infer_parquet_columns :: proc(
 	text_scratch: ^[dynamic]u8,
 	a: runtime.Allocator,
 ) -> (cols: []Col_Infer, has_nested: bool, err: Write_Error) {
-	fast_text_num := tape.has_fast_text_numbers(doc)
-	list := make([dynamic]Col_Infer, 0, len(tab_keys) if tab_tbl != nil else 16, a) or_return
-	defer if err != nil || has_nested {
-		for c in list { delete(c.name, a) }
-		delete(list)
-	}
-
 	if tab_tbl != nil && len(rows) > 0 {
+		fast_text_num := tape.has_fast_text_numbers(doc)
+		list := make([dynamic]Col_Infer, 0, len(tab_keys), a) or_return
+		defer if err != nil || has_nested {
+			for c in list { delete(c.name, a) }
+			delete(list)
+		}
+
 		ncols := len(tab_keys)
 		for htok in tab_keys {
 			hname, st := tape.decode_text_into(doc, htok, text_scratch)
@@ -346,21 +236,30 @@ infer_parquet_columns :: proc(
 			}
 			resize(&list, max_cells)
 		}
-	} else {
-		row_vals := make([dynamic]tape.Node_Index, a)
-		defer delete(row_vals)
-		rows_seen := u64(0)
-		has_nested = infer_object_rows(doc, rows, &list, &row_vals, &rows_seen, text_scratch, a) or_return
-		if has_nested { return nil, true, nil }
+		for &col in list {
+			if !col.seen {
+				col.phys = .Int32
+				col.nullable = true
+			}
+		}
+		shrink(&list)
+		return list[:], false, nil
 	}
 
-	// Columns that saw only nulls default to optional `INT32` (Parquet has no physical null type).
-	for &col in list {
-		if !col.seen {
-			col.phys = .Int32
-			col.nullable = true
-		}
-	}
-	shrink(&list)
-	return list[:], false, nil
+	root := ops_write.Columnar_Node{kind = .Struct, seen = true}
+	root.children.allocator = a
+	root.child_map.allocator = a
+	defer ops_write.columnar_root_destroy(&root, a)
+	row_vals := make([dynamic]tape.Node_Index, a)
+	defer delete(row_vals)
+	stack := make([dynamic]ops_write.Columnar_Infer_Frame, a)
+	defer delete(stack)
+	rows_seen, visit_seq: u64
+	has_nested = ops_write.columnar_infer_object_rows(
+		doc, rows, &root, &row_vals, &rows_seen,
+		PARQUET_FLAT_INFER_CFG, &visit_seq, &stack, text_scratch, a,
+	) or_return
+	if has_nested { return nil, true, nil }
+	cols = materialize_flat_cols(root.children[:], a) or_return
+	return cols, false, nil
 }

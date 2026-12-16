@@ -126,6 +126,25 @@ eval_simple_leaf_val :: #force_inline proc(m: ^Machine, e: ^Expr, cur: query.Val
 }
 
 @(private = "file")
+eval_length_val :: #force_inline proc(m: ^Machine, arg: query.Value) -> (out: query.Value, ok: bool) {
+	out = query.ABSENT
+	#partial switch query.type_of(arg) {
+	case .String:
+		out = query.int_value(i64(query.codepoint_count_of(arg)))
+	case .Bytes:
+		out = query.int_value(i64(len(query.bytes_of(arg))))
+	case .Array, .Object:
+		n := query.length_of(m.h, arg)
+		if m.h.tainted || m.h.err.kind != .None {
+			abort_run(m, status_to_end(m.h))
+			return query.ABSENT, false
+		}
+		out = query.int_value(i64(n))
+	}
+	return out, true
+}
+
+@(private = "file")
 eval_simple_val :: proc(m: ^Machine, e: ^Expr, cur: query.Value) -> (val: query.Value, owned: bool, ok: bool) {
 	if e.kind != .Func {
 		return eval_simple_leaf_val(m, e, cur)
@@ -135,20 +154,7 @@ eval_simple_val :: proc(m: ^Machine, e: ^Expr, cur: query.Value) -> (val: query.
 		defer if arg_owned {
 			query.release(m.h, arg)
 		}
-		out := query.ABSENT
-		#partial switch query.type_of(arg) {
-		case .String:
-			out = query.int_value(i64(query.codepoint_count_of(arg)))
-		case .Bytes:
-			out = query.int_value(i64(len(query.bytes_of(arg))))
-		case .Array, .Object:
-			n := query.length_of(m.h, arg)
-			if m.h.tainted || m.h.err.kind != .None {
-				abort_run(m, status_to_end(m.h))
-				return query.ABSENT, false, false
-			}
-			out = query.int_value(i64(n))
-		}
+		out := eval_length_val(m, arg) or_return
 		return out, false, true
 	}
 	// `.Count` over `prefix[*]`
@@ -343,22 +349,11 @@ step_func_expr :: proc(m: ^Machine, f: ^Eval_Frame, e: ^Expr) {
 		}
 		arg := m.res_val
 		m.res_val = query.ABSENT
-		out := query.ABSENT
-		#partial switch query.type_of(arg) {
-		case .String:
-			out = query.int_value(i64(query.codepoint_count_of(arg)))
-		case .Bytes:
-			out = query.int_value(i64(len(query.bytes_of(arg))))
-		case .Array, .Object:
-			n := query.length_of(m.h, arg)
-			if m.h.tainted || m.h.err.kind != .None {
-				query.release(m.h, arg)
-				abort_run(m, status_to_end(m.h))
-				return
-			}
-			out = query.int_value(i64(n))
-		}
+		out, ok := eval_length_val(m, arg)
 		query.release(m.h, arg)
+		if !ok {
+			return
+		}
 		m.res_val = out
 		pop_eval_frame(m)
 	case .Count, .Value:
@@ -493,25 +488,14 @@ run_regex :: proc(m: ^Machine, re: ^regex.Regex, str_val: query.Value) -> (bool,
 		return false, true
 	}
 	c := &m.run.re_cache
-	bounded := m.has_steps && !m.steps_unlimited
-	steps := u64(0)
-	if bounded {
-		steps = m.steps_left + m.steps_rem
-		if steps == 0 {
-			abort_run(m, .Exceeded)
-			return false, false
-		}
+	steps, bounded := query.step_budget_remaining(&m.steps)
+	if bounded && steps == 0 {
+		abort_run(m, .Exceeded)
+		return false, false
 	}
 	found, st := query.regex_search(m.h, c, re, query.text_of(str_val), 0, nil, steps)
 	if bounded {
-		spent := c.scratch.spent
-		if spent >= m.steps_left {
-			rem_spent := spent - m.steps_left
-			m.steps_left = 0
-			m.steps_rem = 0 if rem_spent >= m.steps_rem else m.steps_rem - rem_spent
-		} else {
-			m.steps_left -= spent
-		}
+		query.step_budget_spend(&m.steps, c.scratch.spent)
 	}
 	if st != .Ok {
 		end: Run_End = .Exceeded if m.h.err.kind == .Budget || m.h.err.kind == .Memory else .Failed

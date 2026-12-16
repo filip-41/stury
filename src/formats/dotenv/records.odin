@@ -60,55 +60,35 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 
 @(private = "file")
 records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $LAX: bool, caller: runtime.Allocator) -> int {
-	frame :: #force_inline proc(r: ^tape.Records, a: runtime.Allocator) -> (u64, u64, bool) {
-		return record_frame(container_of(r, Records, "records"), a)
+	walk :: #force_inline proc(r: ^Records, h: ^hook.No_Hooks, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
+		return record_walk(r, LAX, h, regs, a, ctx, hook.no_hook)
 	}
-	walk :: #force_inline proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^hook.No_Hooks, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
-		return record_walk(container_of(r, Records, "records"), LAX, h, regs, a, ctx, hook.no_hook)
-	}
-	return build.records_validate(r, out, &FORMATS[.Dotenv], &RULES, caller, frame, walk)
+	return build.records_validate_tree(r, out, &FORMATS[.Dotenv], &RULES, caller, record_frame, walk)
 }
 
 @(private = "file")
 records_find_as :: #force_no_inline proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator) -> int {
-	frame :: #force_inline proc(r: ^tape.Records, a: runtime.Allocator) -> (u64, u64, bool) {
-		return record_frame(container_of(r, Records, "records"), a)
+	walk :: #force_inline proc(r: ^Records, h: ^build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
+		return record_walk(r, LAX, h, regs, a, ctx, build.finder_key_skip_hook)
 	}
-	walk :: #force_inline proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
-		return record_walk(container_of(r, Records, "records"), LAX, h, regs, a, ctx, build.finder_key_skip_hook)
-	}
-	return build.records_find(r, path, out, answers, &FORMATS[.Dotenv], &RULES, read, caller, nil, nil, frame, walk)
+	return build.records_find_tree(r, path, out, answers, &FORMATS[.Dotenv], &RULES, read, caller, nil, record_frame, walk)
 }
 
 @(private = "file")
 records_scan_as :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator) -> int {
-	frame :: #force_inline proc(r: ^tape.Records, a: runtime.Allocator) -> (u64, u64, bool) {
-		return record_frame(container_of(r, Records, "records"), a)
+	walk :: #force_inline proc(r: ^Records, h: ^build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
+		return record_walk(r, LAX, h, regs, a, ctx, build.scanner_key_skip_hook)
 	}
-	walk :: #force_inline proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk {
-		return record_walk(container_of(r, Records, "records"), LAX, h, regs, a, ctx, build.scanner_key_skip_hook)
-	}
-	n := build.records_scan(r, demand, out, docs, &FORMATS[.Dotenv], &RULES, read, caller, nil, node_bound, frame, walk)
-	for &doc in docs[:n] {
-		doc, _ = spelled_present(doc, nil)
-	}
-	return n
+	return build.records_scan_tree(r, demand, out, docs, &FORMATS[.Dotenv], &RULES, read, caller, false, node_bound, record_frame, walk, spelled_present)
 }
 
 @(private = "file")
 record_frame :: proc(r: ^Records, allocator: runtime.Allocator) -> (lo, cut: u64, ok: bool) #no_bounds_check {
-	n := u64(len(r.src))
+	if r.framing == .Concatenated {
+		return build.record_frame_concat(&r.records)
+	}
 	if r.at == .Done {
 		return
-	}
-	if r.framing == .Concatenated {
-		if r.pos >= n {
-			r.at = .Done
-			return
-		}
-		bom := u64(spell.bom_length(r.src))
-		start := bom if r.pos == 0 else r.pos
-		return start, n, true
 	}
 
 	// `.Members`: if `path` is non-empty, dotenv has only scalar members so a found path is never an object.
@@ -212,26 +192,13 @@ record_walk :: proc(
 	if r.framing != .Concatenated {
 		return member_walk(r, h, regs, on)
 	}
-	_, err, tol := walk_text(r.src, LAX, r.opts, h, regs, allocator, ctx, on)
-	if err == nil {
-		walked.res = hook.walk_result(u64(len(r.src)), 0)
-	} else if fault, is_fault := err.(tape.Fault); is_fault {
-		r.err, r.at = fault, .Done
-		return
-	} else {
-		none: hook.No_Hooks
-		none_regs: hook.Regs
-		if _, e, _ := walk_text(r.src, LAX, r.opts, &none, &none_regs, allocator, ctx, hook.no_hook); e != nil {
-			r.err, r.at = e, .Done
-			return
-		}
-		walked.res = record_refusal(err)
+	walk_one :: #force_inline proc "contextless" (rec: ^tape.Records, hh: ^H, rg: ^hook.Regs, a: runtime.Allocator, c: ^runtime.Context) -> (u64, tape.Error, bool) {
+		return walk_text(rec.src, LAX, rec.opts, hh, rg, a, c, on)
 	}
-	walked.hi = u64(len(r.src))
-	walked.tolerated = tol
-	walked.ok = true
-	r.pos, r.at = walked.hi, .After
-	return
+	walk_none :: #force_inline proc "contextless" (rec: ^tape.Records, hh: ^hook.No_Hooks, rg: ^hook.Regs, a: runtime.Allocator, c: ^runtime.Context) -> (u64, tape.Error, bool) {
+		return walk_text(rec.src, LAX, rec.opts, hh, rg, a, c, hook.no_hook)
+	}
+	return build.record_walk_concat(&r.records, h, regs, allocator, ctx, walk_one, walk_none)
 }
 
 @(private = "file")
@@ -281,20 +248,4 @@ member_walk :: proc(
 	walked.ok = true
 	r.pos, r.at = walked.hi, .After
 	return
-}
-
-@(private = "file")
-record_refusal :: proc "contextless" (err: tape.Error) -> hook.Walk_Result {
-	#partial switch e in err {
-	case tape.Exceeded:
-		#partial switch e.kind {
-		case .Depth:
-			return hook.walk_result(e.at, hook.WALK_TOO_DEEP)
-		case .Steps:
-			return hook.walk_result(e.at, hook.WALK_STEPS)
-		case .Nodes:
-			return hook.walk_result(e.at, hook.WALK_NODES)
-		}
-	}
-	return hook.walk_result(0, hook.WALK_NO_MEMORY)
 }

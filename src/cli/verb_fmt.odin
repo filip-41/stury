@@ -719,6 +719,67 @@ fmt_emit_record :: proc(
 }
 
 @(private = "file")
+Fmt_Rec_Action :: enum u8 { Emit, Skip, Fail }
+
+@(private = "file", optimization_mode = "favor_size")
+fmt_skip_bad_record :: proc(
+	ci_rep: ^CI_Report, stderr_w: io.Writer, osink: ^Out_Stream, flush_osink: bool,
+	disp: string, err: tape.Error, rec: []u8, sp: engine.Spec,
+	qw: ^Quarantine_Writer, rec_no: i64, bad_cnt: ^int, alloc: runtime.Allocator,
+	place_src: []u8, place_off: u64, no_snip: bool, line_offset: i64 = 0, use_place: bool = true,
+) {
+	if flush_osink { _ = out_stream_flush(osink) }
+	if use_place {
+		_ = report_tape_error(ci_rep, stderr_w, disp, err, rec, sp, ignoring = true, place_src = place_src, place_off = place_off, no_snippet = no_snip, line_offset = line_offset)
+	} else {
+		_ = report_tape_error(ci_rep, stderr_w, disp, err, place_src, sp, ignoring = true, no_snippet = no_snip, line_offset = line_offset)
+	}
+	if qw != nil && qw.active {
+		_ = quarantine_write_bad(qw, rec_no, disp, err, rec, sp, alloc, place_src, place_off if use_place else 0, line_offset = line_offset)
+	}
+	if bad_cnt != nil { bad_cnt^ += 1 }
+}
+
+@(private = "file", optimization_mode = "favor_size")
+fmt_prepare_framed_record :: proc(
+	o: ^Options, sc: ^schema.Compiled, validate_schema: bool,
+	disp: string, rec: []u8, place_off: u64, err: tape.Error,
+	place_src: []u8, sp: engine.Spec, ro: tape.Options,
+	rec_no: i64, qw: ^Quarantine_Writer, bad_cnt: ^int,
+	osink: ^Out_Stream, stderr_w: io.Writer, ci_rep: ^CI_Report,
+	errs_shown: ^int, max_errs_noted: ^bool,
+	flush_osink, schema_always, validate_when_skip_bad, no_snip: bool,
+	alloc: runtime.Allocator, line_offset: i64 = 0,
+) -> (action: Fmt_Rec_Action, exit_code: int) {
+	if err != nil {
+		if o.skip_bad {
+			fmt_skip_bad_record(ci_rep, stderr_w, osink, flush_osink, disp, err, rec, sp, qw, rec_no, bad_cnt, alloc, place_src, 0, no_snip, line_offset = line_offset, use_place = false)
+			return .Skip, EXIT_OK
+		}
+		if flush_osink { _ = out_stream_flush(osink) }
+		_ = report_tape_error(ci_rep, stderr_w, disp, err, place_src, sp, no_snippet = no_snip, line_offset = line_offset)
+		return .Fail, EXIT_RUNTIME
+	}
+	if sc != nil && validate_schema && (o.skip_bad || schema_always) {
+		rc := check_bytes_schema(o, sc, disp, rec, sp, rec_no, qw, osink, stderr_w, alloc, place_src, place_off, errs_shown, max_errs_noted, ci_rep = ci_rep, line_offset = line_offset)
+		if rc != EXIT_OK || (ci_rep != nil && ci_rep.oom) {
+			if o.skip_bad && (rc == EXIT_FALSY || rc == EXIT_RUNTIME) && (ci_rep == nil || !ci_rep.oom) {
+				if bad_cnt != nil { bad_cnt^ += 1 }
+				return .Skip, EXIT_OK
+			}
+			if flush_osink { _ = out_stream_flush(osink) }
+			return .Fail, rc if rc != EXIT_OK else EXIT_RUNTIME
+		}
+	} else if validate_when_skip_bad && o.skip_bad {
+		if verr := engine.validate(rec, sp, ro); verr != nil {
+			fmt_skip_bad_record(ci_rep, stderr_w, osink, flush_osink, disp, verr, rec, sp, qw, rec_no, bad_cnt, alloc, place_src, place_off, no_snip, line_offset = line_offset)
+			return .Skip, EXIT_OK
+		}
+	}
+	return .Emit, EXIT_OK
+}
+
+@(private = "file")
 fmt_stream_stdin :: proc(
 	o: ^Options,
 	sc: ^schema.Compiled,
@@ -817,43 +878,9 @@ fmt_stream_stdin :: proc(
 			}
 			for rec, rinfo, err in rec_loop_next(&it) {
 				rec_no += 1
-				if err != nil {
-					if o.skip_bad {
-						_ = out_stream_flush(osink)
-						_ = report_tape_error(ci_rep, stderr_w, disp, err, batch, sp, ignoring = true, no_snippet = no_snip, line_offset = line_base - 1)
-						if qw != nil && qw.active {
-							_ = quarantine_write_bad(qw, rec_no, disp, err, rec, sp, alloc, batch, 0, line_offset = line_base - 1)
-						}
-						if bad_cnt != nil { bad_cnt^ += 1 }
-						continue
-					}
-					rec_loop_close(&it)
-					_ = out_stream_flush(osink)
-					_ = report_tape_error(ci_rep, stderr_w, disp, err, batch, sp, no_snippet = no_snip, line_offset = line_base - 1)
-					return EXIT_RUNTIME, false, false
-				}
-				if sc != nil && validate_schema {
-					rc := check_bytes_schema(o, sc, disp, rec, sp, rec_no, qw, osink, stderr_w, alloc, batch, rinfo.lo, &errs_shown, &max_errs_noted, ci_rep = ci_rep, line_offset = line_base - 1)
-					if rc != EXIT_OK || (ci_rep != nil && ci_rep.oom) {
-						if o.skip_bad && (rc == EXIT_FALSY || rc == EXIT_RUNTIME) && (ci_rep == nil || !ci_rep.oom) {
-							if bad_cnt != nil { bad_cnt^ += 1 }
-							continue
-						}
-						rec_loop_close(&it)
-						_ = out_stream_flush(osink)
-						return rc if rc != EXIT_OK else EXIT_RUNTIME, false, false
-					}
-				} else if o.skip_bad {
-					if verr := engine.validate(rec, sp, ro); verr != nil {
-						_ = out_stream_flush(osink)
-						_ = report_tape_error(ci_rep, stderr_w, disp, verr, rec, sp, ignoring = true, place_src = batch, place_off = rinfo.lo, no_snippet = no_snip, line_offset = line_base - 1)
-						if qw != nil && qw.active {
-							_ = quarantine_write_bad(qw, rec_no, disp, verr, rec, sp, alloc, batch, rinfo.lo, line_offset = line_base - 1)
-						}
-						if bad_cnt != nil { bad_cnt^ += 1 }
-						continue
-					}
-				}
+				act, arc := fmt_prepare_framed_record(o, sc, validate_schema, disp, rec, rinfo.lo, err, batch, sp, ro, rec_no, qw, bad_cnt, osink, stderr_w, ci_rep, &errs_shown, &max_errs_noted, flush_osink = true, schema_always = true, validate_when_skip_bad = true, no_snip = no_snip, alloc = alloc, line_offset = line_base - 1)
+				if act == .Skip { continue }
+				if act == .Fail { rec_loop_close(&it); return arc, false, false }
 				if cap_from_mem && !to_one_doc { cap_w.written = 0 }
 				ecode, eok, eio := fmt_emit_record(dst_w, &cap_w, true, nil, o, sc, disp, rec, batch, rinfo.lo, sp, to_sp, to_e, eff_fr, ro, wopts, to_one_doc, docs_written, &rec_emitted, &dropped, osink, stderr_w, ci_rep, cap_from_mem, no_snip, alloc, alloc, line_offset = line_base - 1, bguard = bguard)
 				if !eok {
@@ -1458,36 +1485,14 @@ fmt_one_file :: proc(
 			max_errs_noted := false
 			for rec, rinfo, err in rec_loop_next(&it) {
 				rec_no += 1
-				if err != nil {
-					if o.skip_bad {
-						_ = report_tape_error(ci_rep, stderr_w, disp, err, src, sp, ignoring = true, no_snippet = no_snip)
-						if qw != nil && qw.active {
-							_ = quarantine_write_bad(qw, rec_no, disp, err, rec, sp, alloc, src, 0)
-						}
-						if bad_cnt != nil { bad_cnt^ += 1 }
-						continue
-					}
-					_ = report_tape_error(ci_rep, stderr_w, disp, err, src, sp, no_snippet = no_snip)
-					return EXIT_RUNTIME, false, false
-				}
-				if o.skip_bad && sc != nil && validate_schema {
-					rc := check_bytes_schema(o, sc, disp, rec, sp, rec_no, qw, osink, stderr_w, alloc, src, rinfo.lo, &errs_shown, &max_errs_noted, ci_rep = ci_rep)
-					if ci_rep != nil && ci_rep.oom { return EXIT_RUNTIME, false, false }
-					if rc != EXIT_OK {
-						if rc == EXIT_USAGE { return EXIT_USAGE, false, false }
-						if bad_cnt != nil { bad_cnt^ += 1 }
-						continue
-					}
-				}
+				act, arc := fmt_prepare_framed_record(o, sc, validate_schema, disp, rec, rinfo.lo, err, src, sp, ro, rec_no, qw, bad_cnt, osink, stderr_w, ci_rep, &errs_shown, &max_errs_noted, flush_osink = false, schema_always = false, validate_when_skip_bad = false, no_snip = no_snip, alloc = alloc)
+				if act == .Skip { continue }
+				if act == .Fail { return arc, false, false }
 				d, berr := engine.build(rec, sp, ro, dalloc)
 				if berr != nil {
 					eff_berr := fmt_map_tape_budget_err(berr, o, bguard)
 					if o.skip_bad && (bguard == nil || sync.atomic_load(&bguard.exceeded) == 0) {
-						_ = report_tape_error(ci_rep, stderr_w, disp, eff_berr, rec, sp, ignoring = true, place_src = src, place_off = rinfo.lo, no_snippet = no_snip)
-						if qw != nil && qw.active {
-							_ = quarantine_write_bad(qw, rec_no, disp, eff_berr, rec, sp, alloc, src, rinfo.lo)
-						}
-						if bad_cnt != nil { bad_cnt^ += 1 }
+						fmt_skip_bad_record(ci_rep, stderr_w, osink, false, disp, eff_berr, rec, sp, qw, rec_no, bad_cnt, alloc, src, rinfo.lo, no_snip)
 						continue
 					}
 					_ = report_tape_error(ci_rep, stderr_w, disp, eff_berr, rec, sp, false, src, rinfo.lo, no_snippet = no_snip)
@@ -1611,39 +1616,9 @@ fmt_one_file :: proc(
 		max_errs_noted := false
 		for rec, rinfo, err in rec_loop_next(&it) {
 			rec_no += 1
-			if err != nil {
-				if o.skip_bad {
-					if stream_direct { _ = out_stream_flush(osink) }
-					_ = report_tape_error(ci_rep, stderr_w, disp, err, src, sp, ignoring = true, no_snippet = no_snip)
-					if qw != nil && qw.active {
-						_ = quarantine_write_bad(qw, rec_no, disp, err, rec, sp, alloc, src, 0)
-					}
-					if bad_cnt != nil { bad_cnt^ += 1 }
-					continue
-				}
-				if stream_direct { _ = out_stream_flush(osink) }
-				_ = report_tape_error(ci_rep, stderr_w, disp, err, src, sp, no_snippet = no_snip)
-				return EXIT_RUNTIME, false, false
-			}
-			if o.skip_bad && sc != nil && validate_schema {
-				rc := check_bytes_schema(o, sc, disp, rec, sp, rec_no, qw, osink, stderr_w, alloc, src, rinfo.lo, &errs_shown, &max_errs_noted, ci_rep = ci_rep)
-				if ci_rep != nil && ci_rep.oom { return EXIT_RUNTIME, false, false }
-				if rc != EXIT_OK {
-					if rc == EXIT_USAGE { return EXIT_USAGE, false, false }
-					if bad_cnt != nil { bad_cnt^ += 1 }
-					continue
-				}
-			} else if o.skip_bad {
-				if verr := engine.validate(rec, sp, ro); verr != nil {
-					if stream_direct { _ = out_stream_flush(osink) }
-					_ = report_tape_error(ci_rep, stderr_w, disp, verr, rec, sp, ignoring = true, place_src = src, place_off = rinfo.lo, no_snippet = no_snip)
-					if qw != nil && qw.active {
-						_ = quarantine_write_bad(qw, rec_no, disp, verr, rec, sp, alloc, src, rinfo.lo)
-					}
-					if bad_cnt != nil { bad_cnt^ += 1 }
-					continue
-				}
-			}
+			act, arc := fmt_prepare_framed_record(o, sc, validate_schema, disp, rec, rinfo.lo, err, src, sp, ro, rec_no, qw, bad_cnt, osink, stderr_w, ci_rep, &errs_shown, &max_errs_noted, flush_osink = stream_direct, schema_always = false, validate_when_skip_bad = true, no_snip = no_snip, alloc = alloc)
+			if act == .Skip { continue }
+			if act == .Fail { return arc, false, false }
 			ecode, eok, eio := fmt_emit_record(dst_w, &cap_w, stream_direct, &fb_buf, o, sc, disp, rec, src, rinfo.lo, sp, to_sp, to_e, eff_fr, ro, wopts, to_one_doc, docs_written, &rec_emitted, &dropped, osink, stderr_w, ci_rep, cap_from_mem, no_snip, alloc, dalloc, guard_yaml_fmt = guard_yaml_fmt, bguard = bguard)
 			if !eok { return ecode, false, eio }
 		}

@@ -37,16 +37,13 @@ scan_nested :: proc(
 
 	if demand != nil && !demand.deep && !demand.facts && ncols > 0 && ncols < int(tape.MAX_CHILDREN) &&
 		!(opts.dups == .Refuse && tree_has_str_map(tree)) {
-		top_names, tnerr := make([]string, ncols, allocator)
-		if tnerr != nil { return {}, tnerr }
-		defer delete(top_names, allocator)
-		for cidx, ci in root.children {
-			top_names[ci] = tree.nodes[cidx].name
-		}
 		keep_cols, kcerr := make([]bool, ncols, allocator)
 		if kcerr != nil { return {}, kcerr }
 		defer delete(keep_cols, allocator)
-		_ = analyze_demand_names(demand, top_names, meta.num_rows, keep_cols)
+		col_match :: proc "contextless" (t: ^Schema_Tree, ci: int, name: string) -> bool {
+			return t.nodes[t.nodes[t.root].children[ci]].name == name
+		}
+		_ = build.analyze_columnar_demand(demand, meta.num_rows, keep_cols, tree, col_match)
 		for cidx, ci in root.children {
 			if tree.nodes[cidx].name_invalid_utf8 {
 				keep_cols[ci] = true

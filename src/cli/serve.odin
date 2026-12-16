@@ -272,6 +272,84 @@ serve_write_error :: proc(w: ^Serve_Writer, id_raw, code, msg: string, line := u
 	_ = serve_writer_send(w, transmute([]u8)strings.to_string(sb))
 }
 
+@(private, optimization_mode = "favor_size")
+serve_ok_begin :: proc(id_raw: string, cap_hint: int, alloc: runtime.Allocator) -> strings.Builder {
+	sb := strings.builder_make(0, cap_hint + len(id_raw) + 32, alloc)
+	strings.write_byte(&sb, '{')
+	serve_write_id_prefix(&sb, id_raw)
+	strings.write_string(&sb, `"ok":true,`)
+	return sb
+}
+
+@(private, optimization_mode = "favor_size")
+serve_ok_finish :: proc(w: ^Serve_Writer, sb: ^strings.Builder) {
+	strings.write_string(sb, "}\n")
+	_ = serve_writer_send(w, transmute([]u8)strings.to_string(sb^))
+	strings.builder_destroy(sb)
+}
+
+@(private, optimization_mode = "favor_size")
+serve_check_cancel_timeout :: proc(w: ^Serve_Writer, id_raw, op_name: string, alloc: runtime.Allocator, req_cancel, req_timed_out: ^u32) -> bool {
+	if req_timed_out != nil && sync.atomic_load(req_timed_out) != 0 {
+		msg := fmt.aprintf("%s execution deadline exceeded", op_name, allocator = alloc)
+		defer delete(msg, alloc)
+		serve_write_error(w, id_raw, "TIMEOUT", msg, alloc = alloc)
+		return false
+	}
+	if req_cancel != nil && sync.atomic_load(req_cancel) != 0 {
+		serve_write_error(w, id_raw, "RUNTIME_ERROR", "request cancelled", alloc = alloc)
+		return false
+	}
+	return true
+}
+
+@(private)
+Serve_Field_Bit :: struct {
+	name: string,
+	bit:  u32,
+}
+
+@(private, optimization_mode = "favor_size")
+serve_match_field_bit :: proc(table: []Serve_Field_Bit, seen: ^u32, k: string) -> (bit: u32, matched: bool, dup: bool) {
+	for e in table {
+		if e.name == k {
+			if (seen^ & e.bit) != 0 {
+				return e.bit, true, true
+			}
+			seen^ |= e.bit
+			return e.bit, true, false
+		}
+	}
+	return 0, false, false
+}
+
+@(private, optimization_mode = "favor_size")
+serve_claim_field :: proc(
+	table: []Serve_Field_Bit,
+	seen: ^u32,
+	k: string,
+	w: ^Serve_Writer,
+	id_raw: string,
+	alloc: runtime.Allocator,
+	unknown_fmt := "unknown field %q",
+	dup_fmt := "duplicate field %q",
+) -> (bit: u32, ok: bool) {
+	b, matched, dup := serve_match_field_bit(table, seen, k)
+	if !matched {
+		msg := fmt.aprintf(unknown_fmt, k, allocator = alloc)
+		defer delete(msg, alloc)
+		serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
+		return 0, false
+	}
+	if dup {
+		msg := fmt.aprintf(dup_fmt, k, allocator = alloc)
+		defer delete(msg, alloc)
+		serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
+		return 0, false
+	}
+	return b, true
+}
+
 // ---- Request decode and validation
 
 @(private, optimization_mode = "favor_size")
@@ -412,6 +490,15 @@ clamp_u32_cap :: proc "contextless" (server_cap, req_val: u32) -> u32 {
 	return req_val
 }
 
+@(private = "file", rodata)
+SERVE_BUDGET_FIELDS := [?]Serve_Field_Bit{
+	{"max_steps",       1 << 0},
+	{"max_memory",      1 << 1},
+	{"max_depth",       1 << 2},
+	{"max_nodes",       1 << 3},
+	{"expansion_limit", 1 << 4},
+}
+
 @(private, optimization_mode = "favor_size")
 parse_budget_obj :: proc(doc: ^tape.Document, node: tape.Node_Index, server_cap: tape.Budget, alloc: runtime.Allocator) -> (eff: tape.Budget, err_msg: string) {
 	if doc.nodes[node].kind != .Object {
@@ -435,31 +522,24 @@ parse_budget_obj :: proc(doc: ^tape.Document, node: tape.Node_Index, server_cap:
 		}
 		defer delete(kname, alloc)
 
-		bit: u32
-		switch kname {
-		case "max_steps":       bit = 1 << 0
-		case "max_memory":      bit = 1 << 1
-		case "max_depth":       bit = 1 << 2
-		case "max_nodes":       bit = 1 << 3
-		case "expansion_limit": bit = 1 << 4
-		case:
+		bit, matched, dup := serve_match_field_bit(SERVE_BUDGET_FIELDS[:], &seen, kname)
+		if !matched {
 			return {}, fmt.aprintf(`unknown budget field %q`, kname, allocator = alloc)
 		}
-		if (seen & bit) != 0 {
+		if dup {
 			return {}, fmt.aprintf(`duplicate budget field %q`, kname, allocator = alloc)
 		}
-		seen |= bit
 
 		v, vok := decode_node_u64(doc, cv)
-		if !vok || v == 0 || ((kname == "max_depth" || kname == "max_nodes") && v > u64(max(u32))) {
+		if !vok || v == 0 || ((bit == (1 << 2) || bit == (1 << 3)) && v > u64(max(u32))) {
 			return {}, fmt.aprintf(`budget field %q must be a positive integer`, kname, allocator = alloc)
 		}
-		switch kname {
-		case "max_steps":       req.steps = v
-		case "max_memory":      req.memory = v
-		case "max_depth":       req.depth = u32(v)
-		case "max_nodes":       req.nodes = u32(v)
-		case "expansion_limit": req.expansion = v
+		switch bit {
+		case 1 << 0: req.steps = v
+		case 1 << 1: req.memory = v
+		case 1 << 2: req.depth = u32(v)
+		case 1 << 3: req.nodes = u32(v)
+		case 1 << 4: req.expansion = v
 		}
 	}
 	return {
@@ -757,6 +837,13 @@ serve_handle_request :: proc(srv: ^Serve_State, line: []u8, w: ^Serve_Writer, re
 	}
 
 	switch op_str {
+	case "query", "check", "convert", "fmt", "inspect", "diff", "edit":
+		if !serve_check_cancel_timeout(w, id_raw, op_str, alloc, req_cancel, req_timed_out) {
+			return
+		}
+	}
+
+	switch op_str {
 	case "ping":
 		if extra_fields {
 			serve_write_error(w, id_raw, "INVALID_REQUEST", `unknown field for op "ping"`, alloc = alloc)
@@ -774,15 +861,15 @@ serve_handle_request :: proc(srv: ^Serve_State, line: []u8, w: ^Serve_Writer, re
 	case "query":
 		handle_query(srv, &doc, w, id_raw, alloc, req_cancel, req_timed_out)
 	case "check":
-		handle_check(srv, &doc, w, id_raw, alloc, req_cancel, req_timed_out)
+		handle_check(srv, &doc, w, id_raw, alloc)
 	case "convert":
-		handle_convert(srv, &doc, w, id_raw, false, alloc, req_cancel, req_timed_out)
+		handle_convert(srv, &doc, w, id_raw, false, alloc)
 	case "fmt":
-		handle_convert(srv, &doc, w, id_raw, true, alloc, req_cancel, req_timed_out)
+		handle_convert(srv, &doc, w, id_raw, true, alloc)
 	case "inspect":
-		handle_inspect(srv, &doc, w, id_raw, alloc, req_cancel, req_timed_out)
+		handle_inspect(srv, &doc, w, id_raw, alloc)
 	case "diff":
-		handle_diff(srv, &doc, w, id_raw, alloc, req_cancel, req_timed_out)
+		handle_diff(srv, &doc, w, id_raw, alloc)
 	case "edit":
 		handle_edit(srv, &doc, w, id_raw, alloc, req_cancel, req_timed_out)
 	case:

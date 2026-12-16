@@ -311,7 +311,6 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		}
 	}
 	has_cf := o.check_filter != nil
-	has_prov := o.where_mode || o.path_out != .None
 	Rule :: struct { bad: bool, msg: string }
 	xc_bad := o.null_input || o.raw_input || o.slurp || o.seq || o.stream || o.stream_errors || o.follow || o.sample > 0 || o.skip_bad || o.quarantine != "" || len(o.vars) > 0 || len(o.lib_dirs) > 0 || len(o.with_sources) > 0 || o.explain || o.plan_out != "" || o.plan_file != ""
 	rules := [?]Rule{
@@ -435,8 +434,6 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 	is_diff_two_schema := is_diff && ((cmd == .Schema && sv == .Diff && !o.diff_shape && !(len(o.files) == 1 && (o.old_schema != "" || o.new_schema != ""))) || (o.old_schema != "" && o.new_schema != ""))
 	single_schema_drift := is_diff && ((o.old_schema != "") != (o.new_schema != ""))
 	has_layout_opt := o.compact || o.indent_set || o.tab || o.sort_keys || o.ascii
-	has_raw_opt := o.raw || o.join || o.raw0
-	has_dsv_out_opt := o.dsv_out_set || o.grow_header
 	// Per-source sheet fragments (`book.xlsx#Sheet`, `book.xlsx#A1:D10`, `book.xlsx#table:Name`).
 	// Single-file commands normalize into `o.sheet_in`; multi-file commands validate conflicts upfront
 	// and resolve each file's fragment via `resolve_file_sheet_fragment` at open time.
@@ -573,74 +570,71 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.files_from != "" && !can_walk_command(cmd, sv), "--files-from only applies to filter runs, check, fmt, edit, inspect, and schema infer"},
 	}
 	for r in rules2 { if r.bad { return strings.clone(r.msg, a) } }
-	first_bad_opt :: proc(o: ^Options) -> string {
-		if o.raw0 { return "--raw-output0" }
-		if o.join { return "-j/--join-output" }
-		if o.raw { return "-r/--raw-output" }
-		if o.null_input { return "-n/--null-input" }
-		if o.raw_input { return "-R/--raw-input" }
-		if o.slurp { return "-s/--slurp" }
-		if o.from_file { return "-f/--from-file" }
-		if o.exit_status { return "-e/--exit-status" }
-		if o.stream { return "--stream" }
-		if o.stream_errors { return "--stream-errors" }
-		if o.each { return "--each" }
-		if o.where_mode { return "--where" }
-		if o.path_out != .None { return "--path-out" }
-		if o.explain { return "--explain" }
-		if o.skip_bad { return "--skip-bad" }
-		if o.quarantine != "" { return "--quarantine" }
-		if o.budget.steps > 0 { return "--max-steps" }
-		if len(o.vars) > 0 { return "--arg/--argjson/--rawfile/--slurpfile" }
-		if len(o.lib_dirs) > 0 { return "-L/--library-path" }
-		if o.has_to { return "--to" }
-		if o.color_mode != .Auto { return "-C/-M" }
-		if o.schema_file != "" { return "--schema" }
-		if o.schema_table != "" { return "--table" }
-		if o.schema_ref != "" || len(o.schema_ref_maps) > 0 { return "--schema-ref" }
-		if o.schema_draft != nil { return "--schema-draft" }
-		if o.format_assert { return "--format-assert" }
-		if o.no_formats != {} { return "--no-format" }
-		if o.seq { return "--seq" }
-		if o.xml_arrays_set { return "--xml-arrays" }
-		if .Unread_Entities in o.cli_set { return "--unread-entities" }
-		if .Non_Finite in o.cli_set { return "--non-finite" }
-		if o.yaml_schema_set { return "--yaml-schema" }
-		if o.sheet_in.sheet != "" { return "--sheet/--table/--range/--defined-name" }
-		if o.out_sheet != "" { return "--out-sheet" }
-		if o.sheet_out_flags != {} { return "--xlsx-*" }
-		if o.sheet_in.all_sheets { return "--all-sheets" }
-		if o.sheet_in.header_row != 0 { return "--header-row" }
-		if .Fill_Merged in o.sheet_in.flags && (o.sheet_in.flags - {.Fill_Merged}) == {} { return "--fill-merged" }
-		if o.sheet_in.flags != {} { return "--skip-hidden-*" }
-		if o.grow_header { return "--grow-header" }
-		if o.dsv_out_set { return "DSV output options" }
-		if o.compact || o.indent_set || o.tab || o.sort_keys || o.ascii { return "output layout options" }
-		return "option"
-	}
-	if cmd == .Fmt && (has_raw_opt || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || o.each || has_prov || len(o.vars) > 0 || len(o.lib_dirs) > 0 || o.budget.steps > 0) {
-		return fmt.aprintf("%s cannot be combined with fmt", first_bad_opt(o), allocator = a)
-	}
-	if is_check && (o.has_to || has_layout_opt || has_raw_opt || o.color_mode != .Auto || has_dsv_out_opt || o.out_sheet != "" || o.sheet_out_flags != {} || o.exit_status || o.stream || o.stream_errors || has_prov || (o.from_file && !has_cf)) {
-		return fmt.aprintf("%s cannot be combined with check", first_bad_opt(o), allocator = a)
-	}
-	if cmd == .Edit && ((o.color_mode == .Never && !o.diff_preview) || o.explain || o.out_sheet != "" || o.sheet_out_flags != {} || o.schema_file != "" || o.schema_table != "" || o.schema_ref != "" || len(o.schema_ref_maps) > 0 || o.schema_draft != nil || o.format_assert || o.no_formats != {} || o.skip_bad || o.quarantine != "" || o.each || has_prov) {
-		return fmt.aprintf("%s does not apply to edit", first_bad_opt(o), allocator = a)
-	}
-	if is_diff && (o.has_to || has_raw_opt || has_dsv_out_opt || o.out_sheet != "" || o.sheet_out_flags != {} || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || has_prov || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0 || o.skip_bad || o.quarantine != "" || o.budget.steps > 0) {
-		return fmt.aprintf("%s does not apply to diff", first_bad_opt(o), allocator = a)
-	}
-	if is_infer && (o.out_sheet != "" || o.sheet_out_flags != {} || o.schema_file != "" || o.schema_table != "" || o.schema_ref != "" || len(o.schema_ref_maps) > 0 || o.schema_draft != nil || o.format_assert || o.no_formats != {} || o.budget.steps > 0 || has_raw_opt || o.color_mode != .Auto || o.grow_header || o.null_input || o.raw_input || o.from_file || o.exit_status || o.stream || o.stream_errors || has_prov || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0) {
-		return fmt.aprintf("%s does not apply to schema infer", first_bad_opt(o), allocator = a)
-	}
-	if is_sample && (o.out_sheet != "" || o.sheet_out_flags != {} || o.skip_bad || o.quarantine != "" || o.budget.steps > 0 || o.seq || (.Unread_Entities in o.cli_set) || (.Non_Finite in o.cli_set) || o.grow_header || has_raw_opt || o.color_mode != .Auto || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || has_prov || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0) {
-		return fmt.aprintf("%s does not apply to schema sample", first_bad_opt(o), allocator = a)
-	}
-	if is_odin && (o.has_to || has_layout_opt || has_raw_opt || o.color_mode != .Auto || has_dsv_out_opt || o.out_sheet != "" || o.sheet_out_flags != {} || o.skip_bad || o.quarantine != "" || o.budget.steps > 0 || o.seq || (.Unread_Entities in o.cli_set) || (.Non_Finite in o.cli_set) || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || has_prov || o.explain || o.each || len(o.vars) > 0 || len(o.lib_dirs) > 0) {
-		return fmt.aprintf("%s does not apply to schema odin", first_bad_opt(o), allocator = a)
-	}
-	if cmd == .Inspect && (has_raw_opt || (o.color_mode != .Auto && o.to_render != .Table) || o.out_sheet != "" || o.sheet_out_flags != {} || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || has_prov || o.explain || o.each || o.skip_bad || o.quarantine != "" || o.schema_file != "" || o.schema_table != "" || o.schema_ref != "" || len(o.schema_ref_maps) > 0 || o.schema_draft != nil || o.format_assert || o.no_formats != {} || o.budget.steps > 0 || len(o.vars) > 0 || len(o.lib_dirs) > 0 || o.seq || o.xml_arrays_set || (.Unread_Entities in o.cli_set) || (.Non_Finite in o.cli_set) || o.yaml_schema_set || o.sheet_in.all_sheets || o.sheet_in.selector != .Sheet || (.Fill_Merged in o.sheet_in.flags) || o.grow_header) {
-		return fmt.aprintf("%s does not apply to inspect", first_bad_opt(o), allocator = a)
+	if cmd != .Run && cmd != .Config && cmd != .Serve && cmd != .Completions && !(cmd == .Schema && sv == .None) {
+		scope := comp_scope_of(cmd, sv)
+		Scope_Opt :: struct { label: string, set: bool, scopes: Comp_Scopes }
+		// Priority-ordered command-scope flag checks (aligned with COMP_FLAGS scopes; Edit's custom messages stay in tail_rules).
+		scope_opts := [?]Scope_Opt{
+			{"--raw-output0",                         o.raw0,                                                       {.Root, .Edit}},
+			{"-j/--join-output",                      o.join,                                                       {.Root, .Edit}},
+			{"-r/--raw-output",                       o.raw,                                                        {.Root, .Edit}},
+			{"-n/--null-input",                       o.null_input,                                                 {.Root, .Check, .Edit}},
+			{"-R/--raw-input",                        o.raw_input,                                                  {.Root, .Check, .Edit}},
+			{"-s/--slurp",                            o.slurp,                                                      {.Root, .Check, .Edit, .Infer}},
+			{"-f/--from-file",                        o.from_file,                                                  {.Root, .Edit} + (Comp_Scopes{.Check} if has_cf else Comp_Scopes{})},
+			{"-e/--exit-status",                      o.exit_status,                                                {.Root, .Edit}},
+			{"--stream",                              o.stream,                                                     {.Root, .Edit}},
+			{"--stream-errors",                       o.stream_errors,                                              {.Root, .Edit}},
+			{"--each",                                o.each,                                                       {.Root, .Check}},
+			{"--where",                               o.where_mode,                                                 {.Root}},
+			{"--path-out",                            o.path_out != .None,                                          {.Root}},
+			{"--explain",                             o.explain,                                                    {.Root, .Check, .Fmt}},
+			{"--skip-bad",                            o.skip_bad,                                                   {.Root, .Check, .Fmt, .Infer}},
+			{"--quarantine",                          o.quarantine != "",                                           {.Root, .Check, .Fmt, .Infer}},
+			{"--max-steps",                           o.budget.steps > 0,                                           {.Root, .Check, .Edit}},
+			{"--arg/--argjson/--rawfile/--slurpfile", len(o.vars) > 0,                                              {.Root, .Check, .Edit}},
+			{"-L/--library-path",                     len(o.lib_dirs) > 0,                                          {.Root, .Check, .Edit}},
+			{"--to",                                  o.has_to,                                                     {.Root, .Fmt, .Edit, .Inspect, .Infer, .Sample}},
+			{"-C/-M",                                 o.color_mode != .Auto && !(cmd == .Edit && (o.color_mode != .Never || o.diff_preview)) && !(cmd == .Inspect && o.to_render == .Table), {.Root, .Fmt, .Diff, .Schema_Diff}},
+			{"--schema",                              o.schema_file != "",                                          {.Root, .Check, .Fmt, .Diff, .Schema_Diff, .Sample, .Odin}},
+			{"--table",                               o.schema_table != "",                                         {.Root, .Check, .Fmt, .Diff, .Schema_Diff, .Sample, .Odin}},
+			{"--schema-ref",                          o.schema_ref != "" || len(o.schema_ref_maps) > 0,             SC_SCHEMA_OPTS},
+			{"--schema-draft",                        o.schema_draft != nil,                                        SC_SCHEMA_OPTS},
+			{"--format-assert",                       o.format_assert,                                              SC_SCHEMA_OPTS},
+			{"--no-format",                           o.no_formats != {},                                           SC_SCHEMA_OPTS},
+			{"--seq",                                 o.seq,                                                        {.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer}},
+			{"--xml-arrays",                          o.xml_arrays_set,                                             {.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer, .Sample, .Odin}},
+			{"--unread-entities",                     .Unread_Entities in o.cli_set,                                {.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer}},
+			{"--non-finite",                          .Non_Finite in o.cli_set,                                     {.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer}},
+			{"--yaml-schema",                         o.yaml_schema_set,                                            {.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer, .Sample, .Odin}},
+			{"--sheet/--table/--range/--defined-name", o.sheet_in.selector != .Sheet,                               {.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer, .Sample, .Odin}},
+			{"--out-sheet",                           o.out_sheet != "",                                            {.Root, .Fmt}},
+			{"--xlsx-*",                              o.sheet_out_flags != {},                                      {.Root, .Fmt}},
+			{"--all-sheets",                          o.sheet_in.all_sheets,                                        {.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer, .Sample, .Odin}},
+			{"--fill-merged",                         .Fill_Merged in o.sheet_in.flags,                             {.Root, .Check, .Fmt, .Edit, .Diff, .Schema_Diff, .Infer, .Sample, .Odin}},
+			{"--grow-header",                         o.grow_header,                                                {.Root, .Fmt, .Edit}},
+			{"DSV output options",                    o.dsv_out_set,                                                {.Root, .Fmt, .Edit, .Infer, .Sample, .Inspect}},
+			{"output layout options",                 has_layout_opt,                                               {.Root, .Fmt, .Edit, .Diff, .Schema_Diff, .Inspect, .Infer, .Sample}},
+		}
+		verb_msg: string
+		switch scope {
+		case .Fmt:                 verb_msg = "cannot be combined with fmt"
+		case .Check:               verb_msg = "cannot be combined with check"
+		case .Edit:                verb_msg = "does not apply to edit"
+		case .Diff, .Schema_Diff:  verb_msg = "does not apply to diff"
+		case .Infer:               verb_msg = "does not apply to schema infer"
+		case .Sample:              verb_msg = "does not apply to schema sample"
+		case .Odin:                verb_msg = "does not apply to schema odin"
+		case .Inspect:             verb_msg = "does not apply to inspect"
+		case .Root, .Config, .Serve:
+		}
+		if verb_msg != "" {
+			for so in scope_opts {
+				if so.set && scope not_in so.scopes {
+					return fmt.aprintf("%s %s", so.label, verb_msg, allocator = a)
+				}
+			}
+		}
 	}
 	filter_from_stdin := o.from_file && ((is_check && o.check_filter == "-") || (!is_check && o.filter == "-"))
 	if filter_from_stdin {
@@ -702,23 +696,18 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 			}
 		}
 	}
-	if o.sheet_in.all_sheets {
-		if e := validate_input_family(o, "--all-sheets", .Sheet, "XLSX/ODS", "xlsx", allow_null = false); e != "" { return e }
-	}
-	if o.sheet_in.header_row != 0 {
-		if e := validate_input_family(o, "--header-row", .Sheet, "XLSX/ODS", "xlsx", allow_null = false); e != "" { return e }
-	}
-	if .Skip_Hidden_Sheets in o.sheet_in.flags {
-		if e := validate_input_family(o, "--skip-hidden-sheets", .Sheet, "XLSX/ODS", "xlsx", allow_null = false); e != "" { return e }
-	}
-	if .Skip_Hidden_Rows in o.sheet_in.flags {
-		if e := validate_input_family(o, "--skip-hidden-rows", .Sheet, "XLSX/ODS", "xlsx", allow_null = false); e != "" { return e }
-	}
-	if .Skip_Hidden_Cols in o.sheet_in.flags {
-		if e := validate_input_family(o, "--skip-hidden-cols", .Sheet, "XLSX/ODS", "xlsx", allow_null = false); e != "" { return e }
-	}
-	if .Fill_Merged in o.sheet_in.flags {
-		if e := validate_input_family(o, "--fill-merged", .Sheet, "XLSX/ODS", "xlsx", allow_null = false); e != "" { return e }
+	Sheet_Check :: struct { set: bool, flag: string }
+	for sc in ([?]Sheet_Check{
+		{o.sheet_in.all_sheets,                   "--all-sheets"},
+		{o.sheet_in.header_row != 0,              "--header-row"},
+		{.Skip_Hidden_Sheets in o.sheet_in.flags, "--skip-hidden-sheets"},
+		{.Skip_Hidden_Rows in o.sheet_in.flags,   "--skip-hidden-rows"},
+		{.Skip_Hidden_Cols in o.sheet_in.flags,   "--skip-hidden-cols"},
+		{.Fill_Merged in o.sheet_in.flags,        "--fill-merged"},
+	}) {
+		if sc.set {
+			if e := validate_input_family(o, sc.flag, .Sheet, "XLSX/ODS", "xlsx", allow_null = false); e != "" { return e }
+		}
 	}
 	if o.sheet_in.sheet != "" && (!to_is_family(o, .Sheet) || o.sheet_in.selector != .Sheet) {
 		flag_name := "--sheet"

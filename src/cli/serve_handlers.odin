@@ -2,6 +2,7 @@ package cli
 
 import "base:runtime"
 import "core:fmt"
+import "core:io"
 import "core:os"
 import "core:slice"
 import base_sort "stury:lib/base/sort"
@@ -18,14 +19,10 @@ import "stury:stury"
 
 @(private, optimization_mode = "favor_size")
 handle_ping :: proc(w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) {
-	sb := strings.builder_make(0, 96, alloc)
-	defer strings.builder_destroy(&sb)
-	strings.write_byte(&sb, '{')
-	serve_write_id_prefix(&sb, id_raw)
-	strings.write_string(&sb, `"ok":true,"version":`)
+	sb := serve_ok_begin(id_raw, 32, alloc)
+	strings.write_string(&sb, `"version":`)
 	write_json_escaped_string(&sb, VERSION)
-	strings.write_string(&sb, "}\n")
-	_ = serve_writer_send(w, transmute([]u8)strings.to_string(sb))
+	serve_ok_finish(w, &sb)
 }
 
 @(private, optimization_mode = "favor_size")
@@ -55,18 +52,15 @@ handle_stats :: proc(srv: ^Serve_State, w: ^Serve_Writer, id_raw: string, alloc:
 	reqs := sync.atomic_load(&srv.total_requests)
 	conns := sync.atomic_load(&srv.active_conns)
 
-	sb := strings.builder_make(0, 256, alloc)
-	defer strings.builder_destroy(&sb)
-	strings.write_byte(&sb, '{')
-	serve_write_id_prefix(&sb, id_raw)
+	sb := serve_ok_begin(id_raw, 224, alloc)
 	fmt.sbprintf(
 		&sb,
-		`"ok":true,"cache":{{"entries":%d,"max":%d,"hits":%d,"misses":%d,"evictions":%d}},"doc_cache":{{"entries":%d,"max":%d,"bytes":%d,"max_bytes":%d,"hits":%d,"misses":%d,"evictions":%d}},"requests":%d,"active_conns":%d}}` + "\n",
+		`"cache":{{"entries":%d,"max":%d,"hits":%d,"misses":%d,"evictions":%d}},"doc_cache":{{"entries":%d,"max":%d,"bytes":%d,"max_bytes":%d,"hits":%d,"misses":%d,"evictions":%d}},"requests":%d,"active_conns":%d`,
 		entries, max_e, hits, misses, evictions,
 		doc_entries, doc_max_e, doc_bytes, doc_max_b, doc_hits, doc_misses, doc_evictions,
 		reqs, conns,
 	)
-	_ = serve_writer_send(w, transmute([]u8)strings.to_string(sb))
+	serve_ok_finish(w, &sb)
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -117,6 +111,30 @@ serve_parse_compile_vars :: proc(doc: ^tape.Document, arr_node: tape.Node_Index,
 	return true
 }
 
+@(private = "file", rodata)
+SERVE_COMPILE_FIELDS := [?]Serve_Field_Bit{
+	{"id",     1 << 0},
+	{"op",     1 << 1},
+	{"kind",   1 << 2},
+	{"source", 1 << 3},
+	{"opts",   1 << 4},
+}
+
+@(private = "file", rodata)
+SERVE_COMPILE_SQL_OPTS := [?]Serve_Field_Bit{
+	{"vars",                 1 << 0},
+	{"null_missing_columns", 1 << 1},
+}
+
+@(private = "file", rodata)
+SERVE_COMPILE_SCHEMA_OPTS := [?]Serve_Field_Bit{
+	{"schema_format", 1 << 0},
+	{"draft",         1 << 1},
+	{"schema_draft",  1 << 1},
+	{"format_assert", 1 << 2},
+	{"dups",          1 << 3},
+}
+
 @(private, optimization_mode = "favor_size")
 handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) {
 	r := tape.Reader{doc = doc}
@@ -142,30 +160,11 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 			return
 		}
 		defer delete(k, alloc)
-		bit: u32
-		switch k {
-		case "id":     bit = 1 << 0
-		case "op":     bit = 1 << 1
-		case "kind":   bit = 1 << 2
-		case "source": bit = 1 << 3
-		case "opts":   bit = 1 << 4
-		case:
-			msg := fmt.aprintf("unknown field %q", k, allocator = alloc)
-			defer delete(msg, alloc)
-			serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
-			return
-		}
-		if (seen & bit) != 0 {
-			msg := fmt.aprintf("duplicate field %q", k, allocator = alloc)
-			defer delete(msg, alloc)
-			serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
-			return
-		}
-		seen |= bit
+		if _, cok := serve_claim_field(SERVE_COMPILE_FIELDS[:], &seen, k, w, id_raw, alloc); !cok { return }
 		switch k {
 		case "kind":
-			s, sok := decode_node_str(doc, cv, alloc)
-			if !sok { serve_write_error(w, id_raw, "INVALID_REQUEST", `"kind" must be a string`, alloc = alloc); return }
+			s, sok := serve_field_str(doc, cv, "kind", w, id_raw, alloc)
+			if !sok { return }
 			kind_str, has_kind = s, true
 		case "source":
 			has_source, source_node = true, cv
@@ -220,17 +219,7 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 				ok_name, ok_ok := decode_node_str(doc, ock, alloc)
 				if !ok_ok { serve_write_error(w, id_raw, "INVALID_REQUEST", `invalid key in "opts"`, alloc = alloc); return }
 				defer delete(ok_name, alloc)
-				if ok_name != "vars" {
-					msg := fmt.aprintf(`unknown compile option %q for jq`, ok_name, allocator = alloc)
-					defer delete(msg, alloc)
-					serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
-					return
-				}
-				if (oseen & 1) != 0 {
-					serve_write_error(w, id_raw, "INVALID_REQUEST", `duplicate option "vars"`, alloc = alloc)
-					return
-				}
-				oseen |= 1
+				if _, cok := serve_claim_field(SERVE_COMPILE_SQL_OPTS[:1], &oseen, ok_name, w, id_raw, alloc, `unknown compile option %q for jq`, `duplicate option %q`); !cok { return }
 				if !serve_parse_compile_vars(doc, ocv, &vars, w, id_raw, alloc) { return }
 			}
 			base_sort.ordered(vars[:])
@@ -280,23 +269,7 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 				ok_name, ok_ok := decode_node_str(doc, ock, alloc)
 				if !ok_ok { serve_write_error(w, id_raw, "INVALID_REQUEST", `invalid key in "opts"`, alloc = alloc); return }
 				defer delete(ok_name, alloc)
-				obit: u32
-				switch ok_name {
-				case "vars":                 obit = 1 << 0
-				case "null_missing_columns": obit = 1 << 1
-				case:
-					msg := fmt.aprintf(`unknown compile option %q for sql`, ok_name, allocator = alloc)
-					defer delete(msg, alloc)
-					serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
-					return
-				}
-				if (oseen & obit) != 0 {
-					msg := fmt.aprintf(`duplicate compile option %q`, ok_name, allocator = alloc)
-					defer delete(msg, alloc)
-					serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
-					return
-				}
-				oseen |= obit
+				if _, cok := serve_claim_field(SERVE_COMPILE_SQL_OPTS[:], &oseen, ok_name, w, id_raw, alloc, `unknown compile option %q for sql`, `duplicate compile option %q`); !cok { return }
 				if ok_name == "null_missing_columns" {
 					b, bok := serve_field_bool(doc, ocv, "opts.null_missing_columns", w, id_raw, alloc)
 					if !bok { return }
@@ -328,25 +301,7 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 				ok_name, ok_ok := decode_node_str(doc, ock, alloc)
 				if !ok_ok { serve_write_error(w, id_raw, "INVALID_REQUEST", `invalid key in "opts"`, alloc = alloc); return }
 				defer delete(ok_name, alloc)
-				obit: u32
-				switch ok_name {
-				case "schema_format": obit = 1 << 0
-				case "draft", "schema_draft": obit = 1 << 1
-				case "format_assert": obit = 1 << 2
-				case "dups":          obit = 1 << 3
-				case:
-					msg := fmt.aprintf(`unknown compile option %q for schema`, ok_name, allocator = alloc)
-					defer delete(msg, alloc)
-					serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
-					return
-				}
-				if (oseen & obit) != 0 {
-					msg := fmt.aprintf(`duplicate compile option %q`, ok_name, allocator = alloc)
-					defer delete(msg, alloc)
-					serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
-					return
-				}
-				oseen |= obit
+				if _, cok := serve_claim_field(SERVE_COMPILE_SCHEMA_OPTS[:], &oseen, ok_name, w, id_raw, alloc, `unknown compile option %q for schema`, `duplicate compile option %q`); !cok { return }
 				switch ok_name {
 				case "schema_format":
 					s, sok := serve_field_str(doc, ocv, "opts.schema_format", w, id_raw, alloc)
@@ -415,14 +370,9 @@ handle_compile :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 	}
 	defer serve_cache_entry_release(entry)
 
-	sb := strings.builder_make(0, 128, alloc)
-	defer strings.builder_destroy(&sb)
-	strings.write_byte(&sb, '{')
-	serve_write_id_prefix(&sb, id_raw)
-	strings.write_string(&sb, `"ok":true,"key":"`)
-	strings.write_string(&sb, string(entry.key_hex[:]))
-	fmt.sbprintf(&sb, `","cached":%s}}` + "\n", "true" if cached else "false")
-	_ = serve_writer_send(w, transmute([]u8)strings.to_string(sb))
+	sb := serve_ok_begin(id_raw, 64, alloc)
+	fmt.sbprintf(&sb, `"key":"%s","cached":%s`, string(entry.key_hex[:]), "true" if cached else "false")
+	serve_ok_finish(w, &sb)
 }
 
 // ---- Query execution
@@ -615,6 +565,21 @@ serve_sheet_opts_destroy :: proc(ss: ^Serve_Sheet_Opts, alloc: runtime.Allocator
 	ss^ = {}
 }
 
+@(private = "file", rodata)
+SERVE_SHEET_FIELDS := [?]Serve_Field_Bit{
+	{"sheet",              1 << 0},
+	{"all_sheets",         1 << 1},
+	{"header_row",         1 << 2},
+	{"table",              1 << 3},
+	{"range",              1 << 4},
+	{"defined_name",       1 << 5},
+	{"skip_hidden_sheets", 1 << 6},
+	{"skip_hidden_rows",   1 << 7},
+	{"skip_hidden_cols",   1 << 8},
+	{"fill_merged",        1 << 9},
+	{"no_header",          1 << 10},
+}
+
 // Parses optional spreadsheet request fields shared across `query`, `check`, and `convert`.
 // Returns `(matched, ok)`: when `matched && !ok`, an error response was already sent.
 @(private, optimization_mode = "favor_size")
@@ -627,29 +592,14 @@ serve_try_parse_sheet_field :: proc(
 	id_raw: string,
 	alloc: runtime.Allocator,
 ) -> (matched: bool, ok: bool) {
-	bit: u32
-	switch k {
-	case "sheet":              bit = 1 << 0
-	case "all_sheets":         bit = 1 << 1
-	case "header_row":         bit = 1 << 2
-	case "table":              bit = 1 << 3
-	case "range":              bit = 1 << 4
-	case "defined_name":       bit = 1 << 5
-	case "skip_hidden_sheets": bit = 1 << 6
-	case "skip_hidden_rows":   bit = 1 << 7
-	case "skip_hidden_cols":   bit = 1 << 8
-	case "fill_merged":        bit = 1 << 9
-	case "no_header":          bit = 1 << 10
-	case:
-		return false, true
-	}
-	if (ss.seen & bit) != 0 {
+	_, m, dup := serve_match_field_bit(SERVE_SHEET_FIELDS[:], &ss.seen, k)
+	if !m { return false, true }
+	if dup {
 		msg := fmt.aprintf("duplicate field %q", k, allocator = alloc)
 		defer delete(msg, alloc)
 		serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
 		return true, false
 	}
-	ss.seen |= bit
 	ss.any_set = true
 	if k == "no_header" {
 		ss.has_no_header = true
@@ -1025,4 +975,182 @@ serve_acquire_doc :: proc(
 	}
 
 	return {doc = in_doc, raw_data = raw_data}, true
+}
+
+// ---- Shared input field parser across serve request handlers
+
+@(private)
+Serve_Input_Fields :: struct {
+	has_data:    bool,
+	has_file:    bool,
+	has_from:    bool,
+	has_budget:  bool,
+	data_node:   tape.Node_Index,
+	budget_node: tape.Node_Index,
+	file_path:   string,
+	from_str:    string,
+	dups:        tape.Duplicates,
+	sheet_opts:  Serve_Sheet_Opts,
+	seen:        u32,
+}
+
+@(private, optimization_mode = "favor_size")
+serve_input_fields_init :: proc "contextless" (default_dups: tape.Duplicates) -> Serve_Input_Fields {
+	return {
+		data_node   = tape.NO_NODE,
+		budget_node = tape.NO_NODE,
+		dups        = default_dups,
+	}
+}
+
+@(private, optimization_mode = "favor_size")
+serve_input_fields_destroy :: proc(inp: ^Serve_Input_Fields, alloc: runtime.Allocator) {
+	delete(inp.file_path, alloc)
+	delete(inp.from_str, alloc)
+	serve_sheet_opts_destroy(&inp.sheet_opts, alloc)
+}
+
+@(private = "file", rodata)
+SERVE_COMMON_FIELDS := [?]Serve_Field_Bit{
+	{"id",     1 << 0},
+	{"op",     1 << 1},
+	{"from",   1 << 2},
+	{"dups",   1 << 3},
+	{"budget", 1 << 4},
+	{"data",   1 << 5},
+	{"file",   1 << 6},
+}
+
+// Parses common request fields (`id`, `op`, `from`, `dups`, `budget`, plus `data`/`file` when `allow_data_file`,
+// and spreadsheet fields when `allow_sheet`). Returns `(matched, ok)`.
+@(private, optimization_mode = "favor_size")
+serve_try_parse_common_field :: proc(
+	inp: ^Serve_Input_Fields,
+	doc: ^tape.Document,
+	k: string,
+	cv: tape.Node_Index,
+	w: ^Serve_Writer,
+	id_raw: string,
+	alloc: runtime.Allocator,
+	allow_sheet := false,
+	allow_data_file := true,
+	forbid_dups_all := false,
+) -> (matched: bool, ok: bool) {
+	tbl := SERVE_COMMON_FIELDS[:] if allow_data_file else SERVE_COMMON_FIELDS[:5]
+	_, m, dup := serve_match_field_bit(tbl, &inp.seen, k)
+	if !m {
+		if allow_sheet {
+			return serve_try_parse_sheet_field(&inp.sheet_opts, doc, k, cv, w, id_raw, alloc)
+		}
+		return false, true
+	}
+	if dup {
+		msg := fmt.aprintf("duplicate field %q", k, allocator = alloc)
+		defer delete(msg, alloc)
+		serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
+		return true, false
+	}
+	switch k {
+	case "data":
+		inp.has_data, inp.data_node = true, cv
+	case "file":
+		s, sok := serve_field_str(doc, cv, "file", w, id_raw, alloc)
+		if !sok { return true, false }
+		inp.file_path, inp.has_file = s, true
+	case "from":
+		s, sok := serve_field_str(doc, cv, "from", w, id_raw, alloc)
+		if !sok { return true, false }
+		inp.from_str, inp.has_from = s, true
+	case "dups":
+		dv, dok := serve_field_dups(doc, cv, w, id_raw, alloc)
+		if !dok { return true, false }
+		if forbid_dups_all && dv == .All {
+			serve_write_error(w, id_raw, "INVALID_REQUEST", `"dups": "all" is not supported in query mode (duplicates would be lost)`, alloc = alloc)
+			return true, false
+		}
+		inp.dups = dv
+	case "budget":
+		inp.has_budget, inp.budget_node = true, cv
+	}
+	return true, true
+}
+
+// ---- Shared collected-JSON-items parsing and non-JSON rendering (`serve` + `repl`)
+
+// Wraps comma-separated compact JSON items into `[...]` and builds a `tape.Document`.
+@(private, optimization_mode = "favor_size")
+build_collected_json_doc :: proc(
+	items_buf: []u8,
+	budget: tape.Budget,
+	balloc: runtime.Allocator,
+) -> (doc: tape.Document, err: tape.Error) {
+	arr, aerr := make([dynamic]u8, 0, len(items_buf) + 2, balloc)
+	if aerr != nil { return {}, aerr }
+	defer delete(arr)
+	if _, e := append(&arr, '['); e != nil { return {}, e }
+	if _, e := append(&arr, ..items_buf); e != nil { return {}, e }
+	if _, e := append(&arr, ']'); e != nil { return {}, e }
+	return engine.build(arr[:], engine.spec_of_id(.Json), {budget = budget}, balloc)
+}
+
+// Renders a collected-items array document to a non-JSON target (`to_render` or `to_spec`),
+// bounded by `output_limit` via `Cap_Writer`.
+@(private, optimization_mode = "favor_size")
+render_collected_json_items :: proc(
+	out_buf: ^[dynamic]u8,
+	doc: ^tape.Document,
+	count: u64,
+	to_spec: engine.Spec,
+	to_render: Output_Render,
+	render_opts: engine.Render_Options,
+	write_opts: engine.Write_Options,
+	multi_doc_loop: bool,
+	ensure_newline: bool,
+	output_limit: u64,
+	balloc: runtime.Allocator,
+) -> (werr: engine.Write_Error, cap_exceeded: bool, children_oom: bool) {
+	cap_w := Cap_Writer{dst = dyn_bytes_writer(out_buf), limit = output_limit, armed = output_limit > 0}
+	out_w := cap_writer(&cap_w)
+	target_node := tape.Node_Index(1) if count == 1 else tape.ROOT
+	if to_render != .None {
+		ro := render_opts
+		ro.node = target_node
+		werr = write_doc_render_to(out_w, doc, to_render, ro, balloc)
+		return werr, cap_w.exceeded, false
+	}
+	to_e, has_te := engine.entry_of_spec(to_spec)
+	if multi_doc_loop && count > 1 {
+		r := tape.Reader{doc = doc}
+		it, _, cerr := tape.children(r, tape.ROOT, balloc)
+		if cerr != nil {
+			return nil, false, true
+		}
+		defer tape.destroy_children(&it)
+		idx := 0
+		for {
+			_, elem, p := tape.next_child(r, &it, .All)
+			if p != .Found { break }
+			if idx > 0 && has_te && to_e.family == .Yaml {
+				_, _ = io.write_string(out_w, "---\n")
+			}
+			wo := write_opts
+			wo.node = elem
+			before := len(out_buf^)
+			_, werr = engine.write_to(out_w, doc, to_spec, wo, balloc)
+			if werr != nil || cap_w.exceeded { break }
+			if (!has_te || !to_e.binary) && len(out_buf^) > before && out_buf^[len(out_buf^) - 1] != '\n' {
+				_ = io.write_byte(out_w, '\n')
+			}
+			idx += 1
+		}
+		return werr, cap_w.exceeded, false
+	}
+	wo := write_opts
+	wo.node = target_node
+	before := len(out_buf^)
+	_, werr = engine.write_to(out_w, doc, to_spec, wo, balloc)
+	if werr == nil && !cap_w.exceeded && ensure_newline && has_te && !to_e.binary && len(out_buf^) > before && out_buf^[len(out_buf^) - 1] != '\n' {
+		_ = io.write_byte(out_w, '\n')
+	}
+	return werr, cap_w.exceeded, false
 }

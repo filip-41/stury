@@ -2,6 +2,7 @@ package html
 
 import "base:runtime"
 import "core:strings"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/css"
 
@@ -184,9 +185,7 @@ Rewriter :: struct {
 	started:           bool,
 	ended:             bool,
 	carry:             [dynamic]u8,
-	content:           Content,
-	last_raw_tag:      [32]u8,
-	last_raw_tag_n:    u8,
+	stream:            Stream_Pause,
 	stack:             [dynamic]Rw_Frame,
 	root_child_count:  u32,
 	root_type_counts:  map[string]u32,
@@ -464,7 +463,7 @@ element_set_tag_name :: proc(el: ^Rewriter_Element, name: string) -> Rewriter_Er
 element_has_attr :: proc "contextless" (el: ^Rewriter_Element, name: string) -> bool {
 	if el == nil { return false }
 	for a in el.attrs {
-		if rw_ascii_eq_ci(a.name, name) {
+		if spell.ascii_eq_fold(a.name, name) {
 			return true
 		}
 	}
@@ -474,7 +473,7 @@ element_has_attr :: proc "contextless" (el: ^Rewriter_Element, name: string) -> 
 element_get_attr :: proc "contextless" (el: ^Rewriter_Element, name: string) -> (val: string, ok: bool) {
 	if el == nil { return "", false }
 	for a in el.attrs {
-		if rw_ascii_eq_ci(a.name, name) {
+		if spell.ascii_eq_fold(a.name, name) {
 			return a.value, true
 		}
 	}
@@ -487,7 +486,7 @@ element_set_attr :: proc(el: ^Rewriter_Element, name, value: string) -> Rewriter
 		return {kind = .Invalid_Arg, at = tape.NO_BYTE, message = "invalid element or attribute name"}
 	}
 	for &a in el.attrs {
-		if rw_ascii_eq_ci(a.name, name) {
+		if spell.ascii_eq_fold(a.name, name) {
 			vc, verr := strings.clone(value, el.r.alloc)
 			if verr != nil { return rw_oom_err(el.r) }
 			delete(a.value, el.r.alloc)
@@ -518,7 +517,7 @@ element_remove_attr :: proc(el: ^Rewriter_Element, name: string) -> Rewriter_Err
 		return {kind = .Invalid_Arg, at = tape.NO_BYTE, message = "nil element"}
 	}
 	for i := 0; i < len(el.attrs); i += 1 {
-		if rw_ascii_eq_ci(el.attrs[i].name, name) {
+		if spell.ascii_eq_fold(el.attrs[i].name, name) {
 			delete(el.attrs[i].name, el.r.alloc)
 			delete(el.attrs[i].value, el.r.alloc)
 			ordered_remove(&el.attrs, i)

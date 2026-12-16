@@ -272,13 +272,6 @@ void stury_fuzz_capi_hostile(const uint8_t *data, size_t size) {
             }
 
             if (a != NULL) {
-                uint8_t *page = NULL;
-                size_t page_len = 0;
-                uint64_t total_rows = 0;
-                if (stury_doc_page_json(a, doc, 0, 8, STURY_PAGE_INCLUDE_FACTS, &page, &page_len, &total_rows).code == STURY_OK) {
-                    assert_valid_json(a, page, page_len, &budget);
-                }
-
                 uint8_t *insp = NULL;
                 size_t insp_len = 0;
                 if (stury_inspect(a, payload, plen, fmt, &budget, &insp, &insp_len).code == STURY_OK) {

@@ -1,0 +1,124 @@
+package query
+
+import "base:intrinsics"
+
+// Shared step-budget and atomic cancellation counter for query evaluators (`sql`, `jsonpath`, `xpath`).
+
+Step_Status :: enum u8 {
+	Ok,
+	Stopped,
+	Exceeded,
+}
+
+Step_Budget :: struct {
+	used:      u64,
+	left:      u64,  // steps remaining in the current chunk before next cancel check / refill
+	rem:       u64,  // steps remaining beyond `left` (unused when `unlimited`)
+	chunk:     u64,  // refill chunk size when `cancel != nil`
+	cancel:    ^u32,
+	active:    bool, // true when `limit > 0 || cancel != nil`
+	unlimited: bool, // true when `limit == 0 && cancel != nil`
+}
+
+step_budget_init :: #force_inline proc "contextless" (
+	limit: u64,
+	cancel: ^u32,
+	chunk: u64 = 256,
+	check_cancel_immediately := true,
+) -> Step_Budget {
+	active := limit > 0 || cancel != nil
+	unlimited := limit == 0 && cancel != nil
+	left := limit
+	rem := u64(0)
+	if cancel != nil {
+		if check_cancel_immediately {
+			left = 0
+			rem = limit
+		} else if unlimited {
+			left = chunk
+		} else {
+			left = min(limit, chunk)
+			rem = limit - left
+		}
+	}
+	return {
+		left      = left,
+		rem       = rem,
+		chunk     = chunk,
+		cancel    = cancel,
+		active    = active,
+		unlimited = unlimited,
+	}
+}
+
+step_budget_take :: #force_inline proc "contextless" (sb: ^Step_Budget) -> Step_Status {
+	if !sb.active {
+		return .Ok
+	}
+	if intrinsics.expect(sb.left == 0, false) {
+		return step_budget_refill(sb)
+	}
+	sb.left -= 1
+	return .Ok
+}
+
+// Fast variant for callers (such as XPath) whose step budget is always active.
+step_budget_take_active :: #force_inline proc "contextless" (sb: ^Step_Budget) -> Step_Status {
+	sb.used += 1
+	if intrinsics.expect(sb.left == 0, false) {
+		return step_budget_refill(sb)
+	}
+	sb.left -= 1
+	return .Ok
+}
+
+@(private = "file", cold)
+step_budget_refill :: #force_no_inline proc "contextless" (sb: ^Step_Budget) -> Step_Status {
+	if sb.cancel != nil && intrinsics.atomic_load_explicit(sb.cancel, .Relaxed) != 0 {
+		return .Stopped
+	}
+	if sb.unlimited {
+		sb.left = sb.chunk - 1
+		return .Ok
+	}
+	if sb.rem == 0 {
+		return .Exceeded
+	}
+	c := min(sb.rem, sb.chunk) if sb.cancel != nil else sb.rem
+	sb.left = c - 1
+	sb.rem -= c
+	return .Ok
+}
+
+step_budget_remaining :: #force_inline proc "contextless" (sb: ^Step_Budget) -> (rem: u64, limited: bool) {
+	if !sb.active || sb.unlimited {
+		return 0, false
+	}
+	return sb.left + sb.rem, true
+}
+
+step_budget_restore :: #force_inline proc "contextless" (sb: ^Step_Budget, rem: u64) {
+	if !sb.active || sb.unlimited {
+		return
+	}
+	if sb.cancel != nil {
+		sb.left = 0
+		sb.rem = rem
+	} else {
+		sb.left = rem
+		sb.rem = 0
+	}
+}
+
+step_budget_spend :: #force_inline proc "contextless" (sb: ^Step_Budget, spent: u64) {
+	if !sb.active || sb.unlimited {
+		return
+	}
+	if spent >= sb.left {
+		rem_spent := spent - sb.left
+		sb.left = 0
+		sb.rem = 0 if rem_spent >= sb.rem else sb.rem - rem_spent
+	} else {
+		sb.left -= spent
+	}
+}

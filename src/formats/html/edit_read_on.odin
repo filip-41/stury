@@ -364,21 +364,6 @@ apply_read_on_cuts :: proc(res: ^Commit_Result, items: []Read_On_Edit, allocator
 }
 
 @(private)
-collect_children_pairs :: proc(doc: ^tape.Document, c: tape.Node_Index, a: runtime.Allocator) -> (pairs: []Child_Pair, err: runtime.Allocator_Error) {
-	if c == tape.NO_NODE || int(c) >= len(doc.nodes) || doc.nodes[c].kind != .Object { return nil, nil }
-	out := make([dynamic]Child_Pair, 0, 8, a) or_return
-	for k, end := c + 1, tape.node_after(doc, c); k < end; {
-		v := tape.node_after(doc, k)
-		if _, aerr := append(&out, Child_Pair{k, v}); aerr != nil {
-			delete(out)
-			return nil, aerr
-		}
-		k = tape.node_after(doc, v)
-	}
-	return out[:], nil
-}
-
-@(private)
 key_name_temp :: proc(doc: ^tape.Document, k: tape.Node_Index, buf: []u8, a: runtime.Allocator) -> (string, bool) {
 	t := doc.nodes[k]
 	if fx := table_key_text(doc.src, t); len(fx) > 0 { return fx, false }

@@ -141,7 +141,7 @@ run_embed_program :: proc(
 		vars                 = vars,
 		max_outputs          = max_outputs,
 		steps_remaining      = steps_ptr,
-		cancel               = ec.cancel,
+		cancel               = ec.steps.cancel,
 		embed_depth          = ec.embed_depth + 1,
 		max_embed_depth      = cap_d,
 		keep_origins         = ec.keep_origins,
@@ -742,7 +742,7 @@ eval_path :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 // (so `query.release` is a no-op); callers that persist the value MUST use `detach_maybe_borrowed`.
 @(private)
 eval_operand_borrowed :: #force_inline proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
-	if !ec.has_steps && e != nil {
+	if !ec.steps.active && e != nil {
 		if e.kind == .Literal && e.lit_num_raw == "" {
 			return e.literal, true
 		}

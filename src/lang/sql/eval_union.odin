@@ -17,7 +17,7 @@ Union_Ctx :: struct {
 	has_lead_cols:    bool,
 	need_rename:      bool,
 	dedup_active:     bool,
-	seen:             Value_Set,
+	seen:             query.Value_Set,
 	ordered:          bool,
 	order_by:         []Order_Item,
 	out_rows:         [dynamic]Output_Row,
@@ -233,7 +233,7 @@ union_row_emit :: proc(data: rawptr, val: query.Value) -> bool {
 	if uc.dedup_active {
 		// `uc.seen` is destroyed before `exec_union_stmt` returns, and every backing doc in `run.aux` /
 		// detached `run.main_rows` outlives `exec_union_stmt`, so retaining avoids deep-cloning every row.
-		added, st := value_set_insert(&uc.seen, row, detach = false)
+		_, added, st := query.value_set_add(&uc.seen, row)
 		if st != .Ok {
 			query.release(h, row)
 			uc.end_err = map_heap_end(h)
@@ -367,16 +367,16 @@ apply_set_op :: proc(
 		return .Done
 
 	case .Union:
-		seen: Value_Set
-		value_set_init(&seen, h)
-		defer value_set_destroy(&seen)
+		seen: query.Value_Set
+		query.value_set_init(&seen, h)
+		defer query.value_set_destroy(&seen)
 		for i in 0 ..< len(acc^) {
 			if !tick_step(&run.ec) {
 				run.err_msg = run.ec.err_msg
 				return run.ec.end
 			}
 			r := acc[i]
-			added, st := value_set_insert(&seen, r, detach = false)
+			_, added, st := query.value_set_add(&seen, r)
 			if st != .Ok {
 				return map_heap_end(h)
 			}
@@ -394,7 +394,7 @@ apply_set_op :: proc(
 				return run.ec.end
 			}
 			r := rhs[i]
-			added, st := value_set_insert(&seen, r, detach = false)
+			_, added, st := query.value_set_add(&seen, r)
 			if st != .Ok {
 				return map_heap_end(h)
 			}
@@ -408,15 +408,15 @@ apply_set_op :: proc(
 		}
 
 	case .Except:
-		rhs_set: Value_Set
-		value_set_init(&rhs_set, h)
-		defer value_set_destroy(&rhs_set)
+		rhs_set: query.Value_Set
+		query.value_set_init(&rhs_set, h)
+		defer query.value_set_destroy(&rhs_set)
 		for r in rhs^ {
 			if !tick_step(&run.ec) {
 				run.err_msg = run.ec.err_msg
 				return run.ec.end
 			}
-			if _, st := value_set_insert(&rhs_set, r, detach = false); st != .Ok {
+			if _, _, st := query.value_set_add(&rhs_set, r); st != .Ok {
 				return map_heap_end(h)
 			}
 		}
@@ -427,7 +427,7 @@ apply_set_op :: proc(
 			}
 			r := acc[i]
 			// Inserting `r` into `rhs_set` both rejects rows present in `rhs` and deduplicates `acc`.
-			added, st := value_set_insert(&rhs_set, r, detach = false)
+			_, added, st := query.value_set_add(&rhs_set, r)
 			if st != .Ok {
 				return map_heap_end(h)
 			}
@@ -441,29 +441,17 @@ apply_set_op :: proc(
 		}
 
 	case .Intersect, .Intersect_All, .Except_All:
-		rhs_set: Value_Set
-		value_set_init(&rhs_set, h)
-		defer value_set_destroy(&rhs_set)
-		rhs_counts: [dynamic]int
-		rhs_counts.allocator = alloc
-		defer delete(rhs_counts)
+		rhs_set: query.Value_Set
+		query.value_set_init(&rhs_set, h)
+		defer query.value_set_destroy(&rhs_set)
 
 		for r in rhs^ {
 			if !tick_step(&run.ec) {
 				run.err_msg = run.ec.err_msg
 				return run.ec.end
 			}
-			idx, added, st := value_set_insert_idx(&rhs_set, r, detach = false)
-			if st != .Ok {
+			if _, _, st := query.value_set_add(&rhs_set, r); st != .Ok {
 				return map_heap_end(h)
-			}
-			if added {
-				if _, aerr := append(&rhs_counts, 1); aerr != nil {
-					run.err_msg = "memory budget exceeded"
-					return .Exceeded
-				}
-			} else {
-				rhs_counts[idx] += 1
 			}
 		}
 
@@ -473,25 +461,25 @@ apply_set_op :: proc(
 				return run.ec.end
 			}
 			r := acc[i]
-			idx, found, st := value_set_find(&rhs_set, r)
+			idx, found, st := query.value_set_find(&rhs_set, r)
 			if st != .Ok {
 				return map_heap_end(h)
 			}
 			keep := false
 			switch op {
 			case .Intersect:
-				if found && rhs_counts[idx] > 0 {
-					rhs_counts[idx] = 0
+				if found && rhs_set.entries[idx].count > 0 {
+					rhs_set.entries[idx].count = 0
 					keep = true
 				}
 			case .Intersect_All:
-				if found && rhs_counts[idx] > 0 {
-					rhs_counts[idx] -= 1
+				if found && rhs_set.entries[idx].count > 0 {
+					rhs_set.entries[idx].count -= 1
 					keep = true
 				}
 			case .Except_All:
-				if found && rhs_counts[idx] > 0 {
-					rhs_counts[idx] -= 1
+				if found && rhs_set.entries[idx].count > 0 {
+					rhs_set.entries[idx].count -= 1
 				} else {
 					keep = true
 				}
@@ -697,7 +685,7 @@ exec_union_stmt :: proc(
 	uc.lead_key_vals.allocator = alloc
 	uc.out_rows.allocator = alloc
 	if !has_intersect_except && last_union_branch >= 0 {
-		value_set_init(&uc.seen, h)
+		query.value_set_init(&uc.seen, h)
 	}
 	defer {
 		if uc.lead_cols_owned {
@@ -710,7 +698,7 @@ exec_union_stmt :: proc(
 			query.release(h, kv)
 		}
 		delete(uc.lead_key_vals)
-		value_set_destroy(&uc.seen)
+		query.value_set_destroy(&uc.seen)
 		for &orow in uc.out_rows {
 			query.release(h, orow.val)
 			for k in orow.keys { query.release(h, k) }

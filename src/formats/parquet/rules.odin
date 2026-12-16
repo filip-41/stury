@@ -1,7 +1,6 @@
 package parquet
 
 import "base:runtime"
-import "core:strings"
 import "stury:lib/schema/rules"
 
 // Maps Parquet `Schema_Element` trees (flat & nested Struct/List/Map) into stury `rules.Description`.
@@ -18,20 +17,7 @@ to_rules_description :: proc(
 	out: rules.Description,
 	err: runtime.Allocator_Error,
 ) {
-	d := rules.Description{allocator = allocator, root = rules.NONE}
-	d.nodes.allocator = allocator
-	d.arrays.allocator = allocator
-	d.objects.allocator = allocator
-	d.texts.allocator = allocator
-	d.anchors.allocator = allocator
-	d.roots.allocator = allocator
-	d.bases.allocator = allocator
-	d.owned_values.allocator = allocator
-	nm, nm_err := make(map[rules.Node_Index]string, 4, allocator)
-	if nm_err != nil {
-		return {}, nm_err
-	}
-	d.names = nm
+	d := rules.description_init(allocator)
 	defer if err != nil {
 		rules.description_destroy(&d)
 	}
@@ -72,7 +58,7 @@ build_flat_row_rule :: proc(d: ^rules.Description, leaves: []Schema_Element, all
 	defer if !ok { delete(members, allocator) }
 	for &se, i in leaves {
 		cn := build_column_rule(d, &se) or_return
-		name := keep_text(d, se.name, allocator) or_return
+		name := rules.keep_text(d, se.name) or_return
 		members[i] = {name = name, node = cn, required = se.repetition == .Required}
 	}
 	add_idx := rules.Node_Index(len(d.nodes))
@@ -109,7 +95,7 @@ build_schema_node_rule :: proc(
 			cn := &tree.nodes[cidx]
 			cse := &schema[cn.elem_idx]
 			child_rule := build_schema_node_rule(d, schema, tree, cidx, false, allocator) or_return
-			name := keep_text(d, cn.name, allocator) or_return
+			name := rules.keep_text(d, cn.name) or_return
 			members[i] = {name = name, node = child_rule, required = cse.repetition != .Optional}
 		}
 		add_idx := rules.Node_Index(len(d.nodes))
@@ -146,8 +132,8 @@ build_schema_node_rule :: proc(
 		members := make([]rules.Member, 2, allocator) or_return
 		ok := false
 		defer if !ok { delete(members, allocator) }
-		kname := keep_text(d, tree.nodes[sn.children[0]].name, allocator) or_return
-		vname := keep_text(d, tree.nodes[sn.children[1]].name, allocator) or_return
+		kname := rules.keep_text(d, tree.nodes[sn.children[0]].name) or_return
+		vname := rules.keep_text(d, tree.nodes[sn.children[1]].name) or_return
 		members[0] = {name = kname, node = key_rule, required = true}
 		members[1] = {name = vname, node = val_rule, required = schema[tree.nodes[sn.children[1]].elem_idx].repetition != .Optional}
 		add_idx := rules.Node_Index(len(d.nodes))
@@ -166,19 +152,6 @@ build_schema_node_rule :: proc(
 		return idx, nil
 	}
 	return rules.NONE, nil
-}
-
-@(private = "file", require_results)
-keep_text :: proc(d: ^rules.Description, s: string, a: runtime.Allocator) -> (out: string, err: runtime.Allocator_Error) {
-	if len(s) == 0 {
-		return "", nil
-	}
-	cp := strings.clone(s, a) or_return
-	if _, aerr := append(&d.texts, cp); aerr != nil {
-		delete(cp, a)
-		return "", aerr
-	}
-	return cp, nil
 }
 
 @(private = "file", require_results)

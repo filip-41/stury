@@ -105,7 +105,7 @@ split_long_eq :: proc(a: string, cmd := Command.Run, schema_verb := Schema_Verb.
 	return a, "", false
 }
 
-@(private = "file", optimization_mode = "favor_size")
+@(private, optimization_mode = "favor_size")
 comp_scope_of :: proc "contextless" (cmd: Command, sv: Schema_Verb) -> Comp_Scope {
 	switch cmd {
 	case .Run:         return .Root
@@ -520,6 +520,26 @@ invalid_choice_err :: proc(prefix, val, expected: string, choices: []string, a: 
 }
 
 @(private = "file", optimization_mode = "favor_size")
+long_flag_in_scope :: proc "contextless" (name: string, scope: Comp_Scope) -> bool {
+	for f in COMP_FLAGS {
+		if f.long == name && scope in f.scopes {
+			return true
+		}
+	}
+	return false
+}
+
+@(private = "file", optimization_mode = "favor_size")
+validate_rfc6901_flag :: proc(flag, val: string, a: runtime.Allocator) -> string {
+	switch check_rfc6901_ptr(val) {
+	case .Ok:            return ""
+	case .Missing_Slash: return fmt.aprintf("%s takes an RFC 6901 JSON Pointer starting with /", flag, allocator = a)
+	case .Bad_Escape:    return fmt.aprintf("invalid %s pointer %q: malformed RFC 6901 ~ escape", flag, val, allocator = a)
+	}
+	return ""
+}
+
+@(private = "file", optimization_mode = "favor_size")
 apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_Mode) -> string {
 	a := o.allocator
 	if flag == "--help" {
@@ -528,18 +548,8 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 	}
 	o.any_flag_seen = true
 	name := flag[2:]
-	if name != "check" && name != "json" && name != "config" && name != "no-config" && name != "output" {
-		o.non_config_flag_seen = true
-	}
-	if name != "socket" && name != "stdio" && name != "max-cache" && name != "max-request-bytes" &&
-	   name != "idle-timeout" && name != "conn-timeout" && name != "request-timeout" && name != "max-conns" &&
-	   name != "allow-files" && name != "dups" &&
-	   name != "max-steps" && name != "max-memory" && name != "max-depth" &&
-	   name != "max-nodes" && name != "expansion-limit" && name != "config" &&
-	   name != "no-config" && name != "schema-ref" && name != "schema-draft" &&
-	   name != "format-assert" && name != "no-format" && name != "library-path" {
-		o.non_serve_flag_seen = true
-	}
+	if !long_flag_in_scope(name, .Config) { o.non_config_flag_seen = true }
+	if !long_flag_in_scope(name, .Serve) { o.non_serve_flag_seen = true }
 	switch name {
 	case "version":             o.show_version = true
 	case "build-configuration": o.show_build_config = true
@@ -845,22 +855,10 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		o.yaml_schema, o.yaml_schema_set = tape.Yaml_Dialect(idx), true
 		o.cli_set += {.Yaml_Schema}
 	case "redact":
-		switch check_rfc6901_ptr(val) {
-		case .Ok:
-		case .Missing_Slash:
-			return strings.clone("--redact takes an RFC 6901 JSON Pointer starting with /", a)
-		case .Bad_Escape:
-			return fmt.aprintf("invalid --redact pointer %q: malformed RFC 6901 ~ escape", val, allocator = a)
-		}
+		if e := validate_rfc6901_flag("--redact", val, a); e != "" { return e }
 		append(&o.redact_paths, val)
 	case "ignore-path":
-		switch check_rfc6901_ptr(val) {
-		case .Ok:
-		case .Missing_Slash:
-			return strings.clone("--ignore-path takes an RFC 6901 JSON Pointer starting with /", a)
-		case .Bad_Escape:
-			return fmt.aprintf("invalid --ignore-path pointer %q: malformed RFC 6901 ~ escape", val, allocator = a)
-		}
+		if e := validate_rfc6901_flag("--ignore-path", val, a); e != "" { return e }
 		append(&o.diff_ignore_paths, val)
 	case "with":
 		ws, werr := parse_with_spec(val, a, skip_fs = o.skip_fs)
@@ -1062,50 +1060,39 @@ parse_short :: proc(o: ^Options, args: []string, idx: ^int) -> string {
 		case 'y': o.yes = true
 		case 'd': o.diff_preview = true
 		case 'L':
-			if k + 1 < len(a) {
-				append(&o.lib_dirs, a[k + 1:])
-				return ""
-			}
-			if idx^ + 1 >= len(args) {
-				return strings.clone("-L takes a directory", o.allocator)
-			}
-			idx^ += 1
-			if args[idx^] == "" {
-				return strings.clone("-L takes a non-empty directory", o.allocator)
-			}
-			append(&o.lib_dirs, args[idx^])
+			v, verr := take_short_val(args, idx, k, "-L takes a directory", "-L takes a non-empty directory", o.allocator)
+			if verr != "" { return verr }
+			append(&o.lib_dirs, v)
 			return ""
 		case 'g':
-			if k + 1 < len(a) {
-				append(&o.globs, glob_of(a[k + 1:]))
-				return ""
-			}
-			if idx^ + 1 >= len(args) {
-				return strings.clone("-g takes a glob pattern", o.allocator)
-			}
-			idx^ += 1
-			if args[idx^] == "" {
-				return strings.clone("-g takes a non-empty pattern", o.allocator)
-			}
-			append(&o.globs, glob_of(args[idx^]))
+			v, verr := take_short_val(args, idx, k, "-g takes a glob pattern", "-g takes a non-empty pattern", o.allocator)
+			if verr != "" { return verr }
+			append(&o.globs, glob_of(v))
 			return ""
 		case 'o':
-			if k + 1 < len(a) {
-				o.output_file = a[k + 1:]
-				return ""
-			}
-			if idx^ + 1 >= len(args) {
-				return strings.clone("-o takes a file path", o.allocator)
-			}
-			idx^ += 1
-			if args[idx^] == "" {
-				return strings.clone("-o takes a file path", o.allocator)
-			}
-			o.output_file = args[idx^]
+			v, verr := take_short_val(args, idx, k, "-o takes a file path", "-o takes a file path", o.allocator)
+			if verr != "" { return verr }
+			o.output_file = v
 			return ""
 		case:
 			return fmt.aprintf("Unknown option -%c\n%s", a[k], usage_help_hint(o.command, o.schema_verb), allocator = o.allocator)
 		}
 	}
 	return ""
+}
+
+@(private = "file", optimization_mode = "favor_size")
+take_short_val :: proc(args: []string, idx: ^int, k: int, missing_msg, empty_msg: string, alloc: runtime.Allocator) -> (string, string) {
+	a := args[idx^]
+	if k + 1 < len(a) {
+		return a[k + 1:], ""
+	}
+	if idx^ + 1 >= len(args) {
+		return "", strings.clone(missing_msg, alloc)
+	}
+	idx^ += 1
+	if args[idx^] == "" {
+		return "", strings.clone(empty_msg, alloc)
+	}
+	return args[idx^], ""
 }

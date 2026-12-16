@@ -1,6 +1,8 @@
 package query
 
+import "base:runtime"
 import "core:math"
+import "core:strings"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
@@ -445,4 +447,48 @@ overlay_built :: #force_no_inline proc(h: ^Heap, v: Value) -> (res: Value, statu
 		put_key_str(h, &out, m.key, cv) or_return
 	}
 	return out, .Ok
+}
+
+// Decoded UTF-8 text of string value `v`, decoding escaped tape nodes (including `.Overlay` base references)
+// into `alloc` when needed; returns `(s, owned = false, nil)` when `v` needs no decoding.
+@(require_results)
+decoded_text_of :: proc(v: Value, alloc: runtime.Allocator) -> (s: string, owned: bool, err: runtime.Allocator_Error) {
+	doc: ^tape.Document
+	node := tape.NO_NODE
+	if v.kind == .Node && v.p != nil {
+		doc = &((^Doc_Block)(v.p)).doc
+		node = tape.Node_Index(v.n)
+	} else if v.kind == .Overlay && v.p != nil {
+		if ob, _, en, ok := resolve_overlay(v); ok && ob.ov != nil && ob.ov.base != nil {
+			if en.state == .Replaced && en.val.kind == .Base_Ref && en.val.base_ref != tape.NO_NODE {
+				doc, node = ob.ov.base, en.val.base_ref
+			} else if en.state == .Ancestor && en.val.kind != .String {
+				if bn := edit.node_base_container(en); bn != tape.NO_NODE {
+					doc, node = ob.ov.base, bn
+				}
+			}
+		}
+	}
+	if doc != nil && node != tape.NO_NODE && int(node) < len(doc.nodes) {
+		t := doc.nodes[node]
+		if tape.text_decodes(t) {
+			buf: [256]u8
+			dec, dec_owned, st := tape.decode_text(doc, t, buf[:], alloc)
+			if st == .Out_Of_Memory {
+				return "", false, .Out_Of_Memory
+			}
+			if st == .Ok {
+				if dec_owned != nil || tape.aliases_buf(dec, buf[:]) {
+					cl, cerr := strings.clone(dec, alloc)
+					delete(dec_owned, alloc)
+					if cerr != nil {
+						return "", false, cerr
+					}
+					return cl, true, nil
+				}
+				return dec, false, nil
+			}
+		}
+	}
+	return text_of(v), false, nil
 }

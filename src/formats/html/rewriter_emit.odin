@@ -2,6 +2,7 @@ package html
 
 import "base:runtime"
 import "core:strings"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/css"
 
@@ -31,16 +32,10 @@ rw_put :: #force_inline proc(r: ^Rewriter, buf: ^[dynamic]u8, data: []u8) -> boo
 
 @(private = "file")
 rw_put_escaped :: proc(r: ^Rewriter, buf: ^[dynamic]u8, s: string, attr: bool) -> bool {
+	quote := u8('"') if attr else 0
 	run := 0
 	for i := 0; i < len(s); i += 1 {
-		rep := ""
-		switch s[i] {
-		case '&': rep = "&amp;"
-		case '<': if !attr { rep = "&lt;" }
-		case '>': if !attr { rep = "&gt;" }
-		case '"': if attr { rep = "&quot;" }
-		}
-		if len(rep) > 0 {
+		if rep := html_escape_ascii(s[i], quote); len(rep) > 0 {
 			if i > run && !rw_put(r, buf, transmute([]u8)s[run:i]) { return false }
 			if !rw_put(r, buf, transmute([]u8)rep) { return false }
 			run = i + 1
@@ -66,377 +61,6 @@ rw_emit_inserts :: proc(r: ^Rewriter, list: []Rw_Insert) -> bool {
 		if !rw_emit_insert(r, ins) { return false }
 	}
 	return true
-}
-
-@(private = "file")
-Rw_Close_State :: enum u8 {
-	No_Match,
-	Incomplete,
-	Matched,
-}
-
-@(private = "file")
-rw_is_tag_delim :: #force_inline proc "contextless" (c: u8) -> bool {
-	return c == '>' || c == '/' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f'
-}
-
-@(private = "file")
-rw_is_ascii_alpha :: #force_inline proc "contextless" (c: u8) -> bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-}
-
-// Checks whether `buf[lt:]` starts with `</tag` followed by a tag delimiter and closing `>`
-// (honoring HTML5 quoted attribute states via `rw_scan_tag_end`).
-@(private = "file")
-rw_match_close_tag :: proc "contextless" (buf: []u8, lt: int, tag: string) -> (after_gt: int, st: Rw_Close_State) {
-	after_name := lt + 2 + len(tag)
-	if after_name >= len(buf) { return 0, .Incomplete }
-	if !rw_ascii_eq_ci(string(buf[lt + 2 : after_name]), tag) || !rw_is_tag_delim(buf[after_name]) {
-		return 0, .No_Match
-	}
-	_, gt := rw_scan_tag_end(buf, lt + 2)
-	if gt < 0 { return 0, .Incomplete }
-	return gt, .Matched
-}
-
-@(private = "file")
-rw_match_script_tag :: proc "contextless" (buf: []u8, start: int) -> (next: int, matched, incomplete: bool) {
-	j := start
-	for j < len(buf) && rw_is_ascii_alpha(buf[j]) { j += 1 }
-	if j >= len(buf) { return j, false, true }
-	if rw_is_tag_delim(buf[j]) { return j + 1, rw_ascii_eq_ci(string(buf[start:j]), "script"), false }
-	return j, false, false
-}
-
-// Finds the largest byte offset `safe_hi <= len(buf)` that ends cleanly on a complete HTML token boundary
-// (never splitting a tag, quoted attribute, comment, CDATA, DOCTYPE, entity reference, UTF-8 rune, or rawtext/script close tag).
-@(private = "file")
-rw_safe_boundary :: proc "contextless" (buf: []u8, content: Content, raw_tag: string) -> int {
-	n := len(buf)
-	if n == 0 {
-		return 0
-	}
-	if content == .Plaintext {
-		// In plaintext mode everything is text; hold back only a trailing truncated UTF-8 sequence.
-		return rw_trim_tail_utf8(buf, 0, n)
-	}
-
-	// Scan forward from the active tokenizer mode so transitions out of rawtext/RCDATA/script,
-	// comments (`<!-- ... -->`, `<!-->`, `<!--->`, `--!>`), and quoted/unquoted attributes
-	// are never mis-split across chunk boundaries.
-	p := 0
-	safe := 0
-	in_raw := content
-	cur_raw_tag := raw_tag
-	for p < n {
-		if in_raw == .Plaintext {
-			return rw_trim_tail_utf8(buf, p, n)
-		}
-		if in_raw == .Script_Data {
-			lt := -1
-			for i := p; i < n; i += 1 {
-				if buf[i] == '<' { lt = i; break }
-			}
-			if lt < 0 { return rw_trim_tail_utf8(buf, p, n) }
-			if lt + 1 >= n { return lt }
-			if buf[lt + 1] == '/' {
-				after_gt, st := rw_match_close_tag(buf, lt, cur_raw_tag)
-				if st == .Incomplete { return lt }
-				if st == .Matched { p, safe, in_raw, cur_raw_tag = after_gt, after_gt, .Data, ""; continue }
-				p = lt + 2
-				continue
-			}
-			if buf[lt + 1] == '!' {
-				if lt + 4 > n {
-					if lt + 2 == n || (buf[lt + 2] == '-' && (lt + 3 == n || buf[lt + 3] == '-')) { return lt }
-					p = lt + 2
-					continue
-				}
-				if buf[lt + 2] == '-' && buf[lt + 3] == '-' {
-					// WHATWG §13.2.5.17–13.2.5.31 script-data-escaped / double-escaped:
-					// hold from `lt` (`<!--`) until `-->` returns to normal script data or an unescaped `</script>` closes it.
-					q := lt + 4
-					for q < n && buf[q] == '-' { q += 1 }
-					if q >= n { return lt }
-					if buf[q] == '>' { p, safe = q + 1, q + 1; continue }
-					dbl, exited := false, false
-					for j := q; j < n; {
-						if buf[j] == '-' {
-							j += 1
-							if j >= n { return lt }
-							if buf[j] == '-' {
-								for j < n && buf[j] == '-' { j += 1 }
-								if j >= n { return lt }
-								if buf[j] == '>' { p, safe, exited = j + 1, j + 1, true; break }
-							}
-							continue
-						}
-						if buf[j] == '<' {
-							j += 1
-							if j >= n { return lt }
-							if !dbl {
-								if buf[j] == '/' {
-									after_gt, st := rw_match_close_tag(buf, j - 1, cur_raw_tag)
-									if st == .Incomplete { return lt }
-									if st == .Matched { p, safe, in_raw, cur_raw_tag, exited = after_gt, after_gt, .Data, "", true; break }
-									j += 1
-								} else if rw_is_ascii_alpha(buf[j]) {
-									next_j, is_scr, inc := rw_match_script_tag(buf, j)
-									if inc { return lt }
-									if is_scr { dbl = true }
-									j = next_j
-								}
-							} else if buf[j] == '/' {
-								j += 1
-								if j >= n { return lt }
-								next_j, is_scr, inc := rw_match_script_tag(buf, j)
-								if inc { return lt }
-								if is_scr { dbl = false }
-								j = next_j
-							}
-							continue
-						}
-						j += 1
-					}
-					if !exited { return lt }
-					continue
-				}
-			}
-			p = lt + 1
-			continue
-		}
-		if in_raw != .Data {
-			// Scan for matching `</cur_raw_tag...>`
-			lt := -1
-			for i := p; i < n; i += 1 {
-				if buf[i] == '<' && i + 1 < n && buf[i + 1] == '/' { lt = i; break }
-			}
-			if lt < 0 {
-				cut := n
-				if cut > p && buf[cut - 1] == '<' { cut -= 1 }
-				if in_raw == .Rcdata { cut = rw_trim_tail_ref(buf, p, cut) }
-				return rw_trim_tail_utf8(buf, p, cut)
-			}
-			after_gt, st := rw_match_close_tag(buf, lt, cur_raw_tag)
-			if st == .Incomplete { return lt }
-			if st == .Matched { p, safe, in_raw, cur_raw_tag = after_gt, after_gt, .Data, ""; continue }
-			p = lt + 2
-			continue
-		}
-
-		// `.Data` mode text scan until `<`.
-		lt := -1
-		for i := p; i < n; i += 1 {
-			if buf[i] == '<' {
-				lt = i
-				break
-			}
-		}
-		if lt < 0 {
-			cut := rw_trim_tail_ref(buf, p, n)
-			return rw_trim_tail_utf8(buf, p, cut)
-		}
-		if lt > p {
-			safe = lt
-		}
-		if lt + 1 >= n {
-			return safe
-		}
-		next_c := buf[lt + 1]
-		if next_c == '!' {
-			if lt + 4 <= n && string(buf[lt : lt + 4]) == "<!--" {
-				// HTML5 comments: handle abruptly closed `<!-->` / `<!--->` and `--!>` as well as `-->`.
-				end_c := -1
-				if lt + 4 < n && buf[lt + 4] == '>' {
-					end_c = lt + 5
-				} else if lt + 5 < n && buf[lt + 4] == '-' && buf[lt + 5] == '>' {
-					end_c = lt + 6
-				} else if lt + 4 == n || (lt + 5 == n && buf[lt + 4] == '-') {
-					return safe
-				} else {
-					for j := lt + 4; j < n; j += 1 {
-						if buf[j] == '-' && j + 1 < n && buf[j + 1] == '-' {
-							if j + 2 < n && buf[j + 2] == '>' {
-								end_c = j + 3
-								break
-							}
-							if j + 3 < n && buf[j + 2] == '!' && buf[j + 3] == '>' {
-								end_c = j + 4
-								break
-							}
-						}
-					}
-				}
-				if end_c < 0 { return safe }
-				p = end_c
-				safe = p
-				continue
-			}
-			if lt + 4 > n && (lt + 2 == n || buf[lt + 2] == '-') {
-				return safe
-			}
-			// DOCTYPE / bogus comment: scan to `>`.
-			gt := -1
-			for j := lt + 2; j < n; j += 1 {
-				if buf[j] == '>' { gt = j + 1; break }
-			}
-			if gt < 0 { return safe }
-			p = gt
-			safe = p
-			continue
-		}
-		if next_c == '?' {
-			gt := -1
-			for j := lt + 2; j < n; j += 1 {
-				if buf[j] == '>' { gt = j + 1; break }
-			}
-			if gt < 0 { return safe }
-			p = gt
-			safe = p
-			continue
-		}
-		if next_c == '/' {
-			if lt + 2 >= n {
-				return safe
-			}
-			gt := -1
-			if rw_is_ascii_alpha(buf[lt + 2]) {
-				_, gt = rw_scan_tag_end(buf, lt + 2)
-			} else {
-				for j := lt + 2; j < n; j += 1 {
-					if buf[j] == '>' { gt = j + 1; break }
-				}
-			}
-			if gt < 0 { return safe }
-			p = gt
-			safe = p
-			continue
-		}
-		if !rw_is_ascii_alpha(next_c) {
-			// Literal `<` in text (not a tag).
-			p = lt + 1
-			safe = p
-			continue
-		}
-		tname, gt := rw_scan_tag_end(buf, lt + 1)
-		if gt < 0 {
-			return safe
-		}
-		p = gt
-		safe = p
-		mode := rw_content_mode_for_tag(tname)
-		if mode != .Data {
-			in_raw = mode
-			cur_raw_tag = tname
-		}
-	}
-	return safe
-}
-
-// Scans an HTML5 start or end tag from `name_start` through its closing `>`, respecting quoted
-// and unquoted attribute value states so `>` inside a quoted attribute never splits the tag.
-@(private = "file")
-rw_scan_tag_end :: proc "contextless" (buf: []u8, name_start: int) -> (tname: string, gt: int) {
-	n := len(buf)
-	q := name_start
-	for q < n && !rw_is_tag_delim(buf[q]) {
-		q += 1
-	}
-	tname = string(buf[name_start:q])
-	Attr_Scan :: enum u8 { Before_Name, In_Name, After_Name, Before_Val, Unquoted, Quoted }
-	st := Attr_Scan.Before_Name
-	quote := u8(0)
-	gt = -1
-	for j := q; j < n; j += 1 {
-		c := buf[j]
-		ws := c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f'
-		switch st {
-		case .Before_Name:
-			if c == '>' {
-				gt = j + 1
-			} else if !ws && c != '/' {
-				st = .In_Name
-			}
-		case .In_Name:
-			if c == '>' {
-				gt = j + 1
-			} else if c == '=' {
-				st = .Before_Val
-			} else if ws {
-				st = .After_Name
-			} else if c == '/' {
-				st = .Before_Name
-			}
-		case .After_Name:
-			if c == '>' {
-				gt = j + 1
-			} else if c == '=' {
-				st = .Before_Val
-			} else if c == '/' {
-				st = .Before_Name
-			} else if !ws {
-				st = .In_Name
-			}
-		case .Before_Val:
-			if c == '>' {
-				gt = j + 1
-			} else if c == '"' || c == '\'' {
-				quote = c
-				st = .Quoted
-			} else if !ws {
-				st = .Unquoted
-			}
-		case .Unquoted:
-			if c == '>' {
-				gt = j + 1
-			} else if ws {
-				st = .Before_Name
-			}
-		case .Quoted:
-			if c == quote {
-				st = .Before_Name
-			}
-		}
-		if gt >= 0 {
-			break
-		}
-	}
-	return tname, gt
-}
-
-@(private = "file")
-rw_trim_tail_utf8 :: proc "contextless" (buf: []u8, floor, cut: int) -> int {
-	if cut <= floor { return floor }
-	lo := max(floor, cut - 3)
-	for i := cut - 1; i >= lo; i -= 1 {
-		b := buf[i]
-		if b < 0x80 { return cut }
-		if b >= 0xC0 {
-			avail := cut - i
-			need := 2
-			if b >= 0xF0 { need = 4 } else if b >= 0xE0 { need = 3 }
-			if avail < need {
-				return i
-			}
-			return cut
-		}
-	}
-	return cut
-}
-
-@(private = "file")
-rw_trim_tail_ref :: proc "contextless" (buf: []u8, floor, cut: int) -> int {
-	if cut <= floor { return floor }
-	lo := max(floor, cut - 36)
-	for i := cut - 1; i >= lo; i -= 1 {
-		if buf[i] == ';' || buf[i] == '<' || buf[i] == '>' || buf[i] == ' ' || buf[i] == '\n' || buf[i] == '\t' {
-			return cut
-		}
-		if buf[i] == '&' {
-			return i
-		}
-	}
-	return cut
 }
 
 @(private = "file")
@@ -570,12 +194,6 @@ rw_handle_start_tag :: proc(r: ^Rewriter, tok: ^Html_Token) -> Token_Action {
 	case .Rawtext:     action = .Rawtext
 	case .Script_Data: action = .Script_Data
 	case .Plaintext:   action = .Plaintext
-	}
-	if next_mode != .Data {
-		r.content = next_mode
-		rn := min(len(lower_tag), len(r.last_raw_tag))
-		copy(r.last_raw_tag[:rn], lower_tag[:rn])
-		r.last_raw_tag_n = u8(rn)
 	}
 
 	// Fast path when suppressed inside `set_inner`/`replace`/`remove`, or when no handlers are registered.
@@ -920,17 +538,10 @@ rw_handle_end_tag :: proc(r: ^Rewriter, tok: ^Html_Token) -> Token_Action {
 	}
 	defer delete(ename, r.alloc)
 
-	if r.content != .Data && r.content != .Plaintext {
-		if rw_ascii_eq_ci(ename, string(r.last_raw_tag[:r.last_raw_tag_n])) {
-			r.content = .Data
-			r.last_raw_tag_n = 0
-		}
-	}
-
 	// Find matching open element on `r.stack`.
 	match_idx := -1
 	for i := len(r.stack) - 1; i >= 0; i -= 1 {
-		if rw_ascii_eq_ci(r.stack[i].tag, ename) {
+		if spell.ascii_eq_fold(r.stack[i].tag, ename) {
 			match_idx = i
 			break
 		}
@@ -966,10 +577,8 @@ rw_handle_text :: proc(r: ^Rewriter, tok: ^Html_Token) -> Token_Action {
 		return .Next
 	}
 	top := &r.stack[len(r.stack) - 1]
-	// If this text token reaches the end of the current chunk buffer and `r.ended` is false,
-	// more text bytes may arrive in the next `write()` call, so `is_last = false` and mark `In_Text_Run`.
-	at_end_of_buf := int(tok.hi) >= len(r.active_src)
-	is_last := !at_end_of_buf || r.ended
+	// Text flushed at a streaming chunk pause (before EOF) may continue in the next `write()` call.
+	is_last := r.ended || !r.stream.paused
 	if is_last {
 		top.flags -= {.In_Text_Run}
 	} else {
@@ -981,7 +590,7 @@ rw_handle_text :: proc(r: ^Rewriter, tok: ^Html_Token) -> Token_Action {
 	return .Next
 }
 
-@(private = "file")
+@(private)
 rw_on_token :: proc "contextless" (r: ^Rewriter, tok: ^Html_Token) -> Token_Action {
 	context = r.ctx_cache
 	if r.err.kind != .None {
@@ -1007,20 +616,14 @@ rw_on_token :: proc "contextless" (r: ^Rewriter, tok: ^Html_Token) -> Token_Acti
 }
 
 @(private = "file")
-rw_tokenize_slice :: proc(r: ^Rewriter, slice: []u8) -> bool {
+rw_tokenize_chunk :: proc(r: ^Rewriter, slice: []u8, eof: bool) -> (consumed: int, ok: bool) {
 	r.active_src = slice
-	_, terr, _ := tokenize(
-		slice,
-		r,
-		rw_on_token,
-		start = r.content,
-		last_start_tag = string(r.last_raw_tag[:r.last_raw_tag_n]),
-		allocator = r.alloc,
-		ctx = &r.ctx_cache,
-	)
+	r.stream.pos = 0
+	r.stream.judged = 0
+	terr := tokenize_chunk_with(slice, r, &r.stream, u64(len(slice)), eof, r.alloc, rw_on_token)
 	r.active_src = nil
 	if r.err.kind != .None {
-		return false
+		return 0, false
 	}
 	if terr != nil {
 		if _, is_oom := terr.(runtime.Allocator_Error); is_oom {
@@ -1030,9 +633,9 @@ rw_tokenize_slice :: proc(r: ^Rewriter, slice: []u8) -> bool {
 		} else {
 			r.err = {kind = .Buffer_Exceeded, at = tape.NO_BYTE, message = "HTML tokenizer limit exceeded"}
 		}
-		return false
+		return 0, false
 	}
-	return true
+	return int(r.stream.pos), true
 }
 
 @(private)
@@ -1052,7 +655,10 @@ rw_process_chunk :: proc(r: ^Rewriter, chunk: []u8, eof: bool) -> Rewriter_Error
 			r.err = rw_oom_err(r)
 			return r.err
 		}
-		safe := rw_safe_boundary(r.carry[:], r.content, string(r.last_raw_tag[:r.last_raw_tag_n]))
+		safe, ok := rw_tokenize_chunk(r, r.carry[:], false)
+		if !ok {
+			return r.err
+		}
 		if safe == 0 {
 			if take < len(rem_chunk) {
 				r.err = {kind = .Buffer_Exceeded, at = tape.NO_BYTE, message = "HTML rewriter max_buffer_bytes exceeded"}
@@ -1060,9 +666,6 @@ rw_process_chunk :: proc(r: ^Rewriter, chunk: []u8, eof: bool) -> Rewriter_Error
 			}
 			rem_chunk = nil
 			break
-		}
-		if !rw_tokenize_slice(r, r.carry[:safe]) {
-			return r.err
 		}
 		if safe >= orig_carry {
 			used := safe - orig_carry
@@ -1076,11 +679,9 @@ rw_process_chunk :: proc(r: ^Rewriter, chunk: []u8, eof: bool) -> Rewriter_Error
 	}
 
 	if len(r.carry) == 0 && len(rem_chunk) > 0 {
-		safe := len(rem_chunk) if eof else rw_safe_boundary(rem_chunk, r.content, string(r.last_raw_tag[:r.last_raw_tag_n]))
-		if safe > 0 {
-			if !rw_tokenize_slice(r, rem_chunk[:safe]) {
-				return r.err
-			}
+		safe, ok := rw_tokenize_chunk(r, rem_chunk, eof)
+		if !ok {
+			return r.err
 		}
 		tail := rem_chunk[safe:]
 		if len(tail) > 0 {
@@ -1097,7 +698,7 @@ rw_process_chunk :: proc(r: ^Rewriter, chunk: []u8, eof: bool) -> Rewriter_Error
 
 	if eof {
 		if len(r.carry) > 0 {
-			if !rw_tokenize_slice(r, r.carry[:]) {
+			if _, ok := rw_tokenize_chunk(r, r.carry[:], true); !ok {
 				return r.err
 			}
 			clear(&r.carry)

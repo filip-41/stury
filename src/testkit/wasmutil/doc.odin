@@ -98,12 +98,6 @@ node_ns_eq :: proc "contextless" (doc: ^tape.Document, node: tape.Node_Index, wa
 	return p == .Found && ns == want
 }
 
-// Reports whether `steps` in `doc` resolves to a node with namespace URI `want`.
-path_ns_eq :: proc(doc: ^tape.Document, want: string, steps: ..tape.Step) -> bool {
-	idx, p := path_node(doc, ..steps)
-	return p == .Found && node_ns_eq(doc, idx, want)
-}
-
 // Reports whether `node` in `doc` carries an `.Attribute` fact `(name, value)`.
 has_attr :: proc "contextless" (doc: ^tape.Document, node: tape.Node_Index, name, value: string) -> bool {
 	kbuf, vbuf: [64]u8

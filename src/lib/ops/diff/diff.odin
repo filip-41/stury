@@ -3,7 +3,7 @@ package ops_diff
 import "base:runtime"
 import "core:mem"
 import "core:slice"
-import "core:strings"
+import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 
 // Structural diff over `tape.Document` values of any format. Objects match by decoded member key, arrays by Myers LCS
@@ -93,39 +93,6 @@ destroy_result :: proc(r: ^Result) {
 	r^ = {}
 }
 
-// Wraps `Differ.scratch_arena` so OOM anywhere inside non-error-returning hot paths (`hash_node`, `vals_equal_exact`,
-// `scalars_equal`, map inserts) latches `failed` without adding error branches to the hot loops.
-@(private = "file")
-Scratch_Gate :: struct {
-	inner:  runtime.Allocator,
-	failed: bool,
-}
-
-@(private = "file")
-scratch_gate_proc :: proc(
-	data: rawptr,
-	mode: runtime.Allocator_Mode,
-	size, alignment: int,
-	old_ptr: rawptr,
-	old_size: int,
-	loc := #caller_location,
-) -> ([]byte, runtime.Allocator_Error) {
-	g := (^Scratch_Gate)(data)
-	#partial switch mode {
-	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
-		if g.failed {
-			return nil, .Out_Of_Memory
-		}
-		res, err := g.inner.procedure(g.inner.data, mode, size, alignment, old_ptr, old_size, loc)
-		if err != nil || (size > 0 && len(res) < size) {
-			g.failed = true
-			return nil, err if err != nil else .Out_Of_Memory
-		}
-		return res, nil
-	}
-	return g.inner.procedure(g.inner.data, mode, size, alignment, old_ptr, old_size, loc)
-}
-
 @(private)
 Differ :: struct {
 	opts:          Options,
@@ -134,7 +101,7 @@ Differ :: struct {
 	readers:       [2]tape.Reader,
 	hashes:        [2][]u64,
 	scratch_arena: mem.Dynamic_Arena,
-	scratch_gate:  Scratch_Gate,
+	scratch_gate:  hook.Refused_Gate,
 	allocator:     runtime.Allocator,
 	scratch:       runtime.Allocator,
 	old, new:      [dynamic]tape.Step,
@@ -230,8 +197,8 @@ open_differ :: proc(d: ^Differ, a, b: ^tape.Document, opts: Options, allocator: 
 	defer if err != nil {
 		mem.dynamic_arena_destroy(&d.scratch_arena)
 	}
-	d.scratch_gate = {inner = mem.dynamic_arena_allocator(&d.scratch_arena)}
-	d.scratch = {procedure = scratch_gate_proc, data = &d.scratch_gate}
+	d.scratch_gate = {backing = mem.dynamic_arena_allocator(&d.scratch_arena)}
+	d.scratch = hook.refused_gate(&d.scratch_gate)
 
 	d.explicit_max_edits = opts.max_edits > 0
 	if d.opts.max_edits <= 0 {
@@ -301,7 +268,7 @@ diff_documents :: proc(a, b: ^tape.Document, opts := Options{}, allocator := con
 		emit(&d, {op = .Removed, old_node = ra, new_node = tape.NO_NODE}) or_return
 	case:
 		walk_diff(&d, ra, rb) or_return
-		if !d.too_deep && !d.truncated && !d.scratch_gate.failed {
+		if !d.too_deep && !d.truncated && !d.scratch_gate.refused {
 			for rule, i in d.opts.keys {
 				if d.named[i] {
 					continue
@@ -315,7 +282,7 @@ diff_documents :: proc(a, b: ^tape.Document, opts := Options{}, allocator := con
 		}
 	}
 
-	if d.scratch_gate.failed {
+	if d.scratch_gate.refused {
 		return {}, .Out_Of_Memory
 	}
 
@@ -348,7 +315,7 @@ walk_diff :: proc(d: ^Differ, root_a, root_b: tape.Node_Index) -> Error {
 	append(&stack, Walk_Task{kind = .Compare, a = val_node(root_a), b = val_node(root_b), depth = 0}) or_return
 
 	for len(stack) > 0 {
-		if d.scratch_gate.failed {
+		if d.scratch_gate.refused {
 			return .Out_Of_Memory
 		}
 		task := pop(&stack)
@@ -398,7 +365,7 @@ walk_diff :: proc(d: ^Differ, root_a, root_b: tape.Node_Index) -> Error {
 			if vals_equal(d, a, b, depth) && (d.active_facts == {} || quiet(d, a, b)) {
 				continue
 			}
-			if d.scratch_gate.failed {
+			if d.scratch_gate.refused {
 				return .Out_Of_Memory
 			}
 			if d.too_deep {
@@ -410,7 +377,7 @@ walk_diff :: proc(d: ^Differ, root_a, root_b: tape.Node_Index) -> Error {
 			if vals_equal(d, a, b, depth) && (d.active_facts == {} || quiet(d, a, b)) {
 				continue
 			}
-			if d.scratch_gate.failed {
+			if d.scratch_gate.refused {
 				return .Out_Of_Memory
 			}
 			if d.too_deep {
@@ -418,7 +385,7 @@ walk_diff :: proc(d: ^Differ, root_a, root_b: tape.Node_Index) -> Error {
 			}
 			push_array_tasks(d, &stack, a, b, depth, rule, rule_idx, keyed) or_return
 		case !vals_equal_exact(d, a, b, depth, 0, 1):
-			if d.scratch_gate.failed {
+			if d.scratch_gate.refused {
 				return .Out_Of_Memory
 			}
 			if d.too_deep {
@@ -427,7 +394,7 @@ walk_diff :: proc(d: ^Differ, root_a, root_b: tape.Node_Index) -> Error {
 			emit(d, {op = .Changed, old_node = val_first_node(a), new_node = val_first_node(b)}) or_return
 		}
 	}
-	return .Out_Of_Memory if d.scratch_gate.failed else nil
+	return .Out_Of_Memory if d.scratch_gate.refused else nil
 }
 
 @(private, require_results)
@@ -438,35 +405,18 @@ emit :: proc(d: ^Differ, c: Change) -> Error {
 	}
 	c := c
 	if c.op == .Removed {
-		c.path = clone_steps(d.old[:], d.allocator) or_return
+		c.path = tape.clone_steps(d.old[:], d.allocator) or_return
 		c.old_path = c.path
 	} else {
-		c.path = clone_steps(d.new[:], d.allocator) or_return
+		c.path = tape.clone_steps(d.new[:], d.allocator) or_return
 		if c.op == .Added || tape.steps_equal(d.old[:], d.new[:]) {
 			c.old_path = c.path
 		} else {
-			c.old_path = clone_steps(d.old[:], d.allocator) or_return
+			c.old_path = tape.clone_steps(d.old[:], d.allocator) or_return
 		}
 	}
 	append(&d.changes, c) or_return
 	return nil
-}
-
-@(private = "file", require_results)
-clone_steps :: proc(steps: []tape.Step, alloc: runtime.Allocator) -> (out: []tape.Step, err: Error) {
-	if len(steps) == 0 {
-		return nil, nil
-	}
-	out = make([]tape.Step, len(steps), alloc) or_return
-	for s, i in steps {
-		if name, is_name := s.(tape.Name); is_name {
-			cloned := strings.clone(string(name), alloc) or_return
-			out[i] = tape.Name(cloned)
-		} else {
-			out[i] = s
-		}
-	}
-	return out, nil
 }
 
 @(private = "file", require_results)
@@ -533,7 +483,7 @@ push_array_tasks :: proc(d: ^Differ, stack: ^[dynamic]Walk_Task, a, b: Val, dept
 				if ha := h0[x]; ha != 0 && ha == h1[y] && vals_equal_exact(d, val_node(x), val_node(y), depth + 1, 0, 1) && (d.active_facts == {} || quiet(d, val_node(x), val_node(y))) {
 					continue
 				}
-				if d.scratch_gate.failed {
+				if d.scratch_gate.refused {
 					return .Out_Of_Memory
 				}
 				if d.too_deep {
@@ -568,51 +518,27 @@ push_array_tasks :: proc(d: ^Differ, stack: ^[dynamic]Walk_Task, a, b: Val, dept
 		}
 		base := len(stack)
 		i, j := 0, 0
-		if !has_seq {
-			for i < len(xs) || j < len(ys) {
-				if i < len(xs) && j < len(ys) && !removed[i] && !added[j] {
-					if d.active_facts != {} && !quiet(d, val_node(xs[i]), val_node(ys[j])) {
-						push_elem_pair(stack, xs, ys, i, j, depth) or_return
-					}
-					i, j = i + 1, j + 1
-					continue
+		for i < len(xs) || j < len(ys) {
+			anchored := i < len(xs) && j < len(ys) && (seq.pair_y[i] == j && seq.pair_x[j] == i if has_seq else !removed[i] && !added[j])
+			if anchored {
+				if (has_seq && !seq.exact[j]) || (d.active_facts != {} && !quiet(d, val_node(xs[i]), val_node(ys[j]))) {
+					push_elem_pair(stack, xs, ys, i, j, depth) or_return
 				}
-				lo_i, lo_j := i, j
-				for i < len(xs) && removed[i] {
-					i += 1
-				}
-				for j < len(ys) && added[j] {
-					j += 1
-				}
-				if i == lo_i && j == lo_j {
-					break
-				}
-				for k in 0 ..< max(i - lo_i, j - lo_j) {
-					push_elem_pair(stack, xs, ys, lo_i + k if lo_i + k < i else -1, lo_j + k if lo_j + k < j else -1, depth) or_return
-				}
+				i, j = i + 1, j + 1
+				continue
 			}
-		} else {
-			for i < len(xs) || j < len(ys) {
-				if i < len(xs) && j < len(ys) && seq.pair_y[i] == j && seq.pair_x[j] == i {
-					if !seq.exact[j] || (d.active_facts != {} && !quiet(d, val_node(xs[i]), val_node(ys[j]))) {
-						push_elem_pair(stack, xs, ys, i, j, depth) or_return
-					}
-					i, j = i + 1, j + 1
-					continue
-				}
-				lo_i, lo_j := i, j
-				for i < len(xs) && seq.pair_y[i] < 0 {
-					i += 1
-				}
-				for j < len(ys) && seq.pair_x[j] < 0 {
-					j += 1
-				}
-				if i == lo_i && j == lo_j {
-					break
-				}
-				for k in 0 ..< max(i - lo_i, j - lo_j) {
-					push_elem_pair(stack, xs, ys, lo_i + k if lo_i + k < i else -1, lo_j + k if lo_j + k < j else -1, depth) or_return
-				}
+			lo_i, lo_j := i, j
+			for i < len(xs) && (seq.pair_y[i] < 0 if has_seq else removed[i]) {
+				i += 1
+			}
+			for j < len(ys) && (seq.pair_x[j] < 0 if has_seq else added[j]) {
+				j += 1
+			}
+			if i == lo_i && j == lo_j {
+				break
+			}
+			for k in 0 ..< max(i - lo_i, j - lo_j) {
+				push_elem_pair(stack, xs, ys, lo_i + k if lo_i + k < i else -1, lo_j + k if lo_j + k < j else -1, depth) or_return
 			}
 		}
 		slice.reverse(stack[base:])

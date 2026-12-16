@@ -14,7 +14,9 @@ infer_uniform_tabular_col :: proc(
 	stride: tape.Node_Index,
 	nrows: int,
 	fast_text_num: bool,
-	dst: ^Inferred_Field,
+	dst: ^ops_write.Columnar_Node,
+	visit_seq: ^u64,
+	stack: ^[dynamic]ops_write.Columnar_Infer_Frame,
 	key_scratch: ^[dynamic]u8,
 	a: runtime.Allocator,
 ) -> Write_Error #no_bounds_check {
@@ -43,16 +45,15 @@ infer_uniform_tabular_col :: proc(
 		has_dates := .Dates in doc.flags
 		dst.kind, dst.seen = .Utf8, true
 		if has_dates {
-			dst.date_kind = infer_arrow_node_date_kind(doc, at)
+			dst.date_kind, _ = ops_write.columnar_node_date_kind(doc, at, key_scratch)
 		}
 		for k < nrows {
 			tk := nodes[at].kind
 			if tk == .String || tk == .Plain {
-				if has_dates && !dst.date_mixed {
-					dk := infer_arrow_node_date_kind(doc, at)
+				if has_dates && dst.date_kind != .None {
+					dk, _ := ops_write.columnar_node_date_kind(doc, at, key_scratch)
 					if dk != dst.date_kind {
 						dst.date_kind = .None
-						dst.date_mixed = true
 					}
 				}
 				at += stride
@@ -70,7 +71,7 @@ infer_uniform_tabular_col :: proc(
 		return nil
 
 	case .True, .False:
-		dst.kind, dst.seen = .Bool, true
+		dst.kind, dst.seen = .Boolean, true
 		for k < nrows {
 			tk := nodes[at].kind
 			if tk == .True || tk == .False {
@@ -168,13 +169,14 @@ infer_uniform_tabular_col :: proc(
 		dst.nullable = nullable
 		dst.num = domain
 		dst.seen = domain != .None
-		dst.kind = .Floating_Point if domain == .Float else (.Int if domain != .None else .Null)
+		dst.kind = .Double if domain == .Float else (.Int64 if domain != .None else .Null)
 		return nil
 	}
 
 	// Fallback for nested/exotic cell kinds inside a tabular column.
+	r := tape.Reader{doc = doc}
 	for k < nrows {
-		infer_merge_value(doc, at, dst, fast_text_num, key_scratch, a) or_return
+		ops_write.columnar_merge_value(doc, r, at, dst, fast_text_num, ARROW_INFER_CFG, visit_seq, stack, key_scratch, a) or_return
 		at += stride
 		k += 1
 	}

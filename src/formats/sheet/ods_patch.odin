@@ -430,39 +430,17 @@ ods_format_patched_cell :: proc(
 			}
 			ods_append_p_lines(&body_buf, val.s) or_return
 		case .Date:
-			wrote_typed := false
-			#partial switch val.date_kind {
-			case .Local_Date:
-				if _, _, _, dok := parse_iso_date_parts(val.s); dok && len(val.s) == 10 {
-					append(dst, ..transmute([]u8)string(` office:value-type="date" office:date-value="`)) or_return
-					xml_append_escaped(dst, val.s) or_return
-					append(dst, '"') or_return
-					ods_append_p_lines(&body_buf, val.s) or_return
-					wrote_typed = true
-				}
-			case .Local_Datetime, .Datetime:
-				dbuf: [64]u8
-				if dv, dok := ods_date_value_from_iso(val.s, val.date_kind, &dbuf); dok {
-					append(dst, ..transmute([]u8)string(` office:value-type="date" office:date-value="`)) or_return
-					xml_append_escaped(dst, dv) or_return
-					append(dst, '"') or_return
-					ods_append_p_lines(&body_buf, val.s) or_return
-					wrote_typed = true
-				}
-			case .Local_Time:
-				tbuf: [32]u8
-				if tv, tok := ods_time_value_from_iso(val.s, &tbuf); tok {
-					append(dst, ..transmute([]u8)string(` office:value-type="time" office:time-value="`)) or_return
-					xml_append_escaped(dst, tv) or_return
-					append(dst, '"') or_return
-					ods_append_p_lines(&body_buf, val.s) or_return
-					wrote_typed = true
-				}
-			}
-			if !wrote_typed {
+			dbuf: [64]u8
+			if vtype, attr_val, ok := ods_date_attr_from_iso(val.s, val.date_kind, &dbuf); ok {
+				append(dst, ..transmute([]u8)string(` office:value-type="`)) or_return
+				append(dst, ..transmute([]u8)vtype) or_return
+				append(dst, ..transmute([]u8)(string(`" office:date-value="`) if vtype == "date" else string(`" office:time-value="`))) or_return
+				xml_append_escaped(dst, attr_val) or_return
+				append(dst, '"') or_return
+			} else {
 				append(dst, ..transmute([]u8)string(` office:value-type="string"`)) or_return
-				ods_append_p_lines(&body_buf, val.s) or_return
 			}
+			ods_append_p_lines(&body_buf, val.s) or_return
 		}
 	} else if keep_old_p {
 		for sp in old_p_spans {
@@ -645,13 +623,9 @@ ods_patch_single_row :: proc(
 		}
 	}
 
-	splices := make([dynamic]edit.Splice, allocator)
-	defer delete(splices)
-	bufs := make([dynamic][]u8, allocator)
-	defer {
-		for b in bufs { delete(b, allocator) }
-		delete(bufs)
-	}
+	sl: Xml_Splice_List
+	xml_splice_init(&sl, allocator)
+	defer xml_splice_destroy(&sl)
 	repl := make([dynamic]u8, allocator)
 	defer delete(repl)
 	cell_xml := make([dynamic]u8, allocator)
@@ -688,7 +662,7 @@ ods_patch_single_row :: proc(
 			if cur <= cs.col_end {
 				ods_emit_with_repeat(&repl, elem_bytes, cs.open_lo, cs.open_hi, cs.self_closing, cs.has_rep_attr, cs.rep_attr_lo, cs.rep_attr_hi, cs.rep_attr_nm, cs.col_end - cur + 1) or_return
 			}
-			push_splice_copy(&splices, &bufs, cs.open_lo, cs.close_hi, repl[:], allocator) or_return
+			xml_splice_push_copy(&sl, cs.open_lo, cs.close_hi, repl[:]) or_return
 			ei = ej
 		}
 	}
@@ -701,9 +675,6 @@ ods_patch_single_row :: proc(
 			ce := edits[k]
 			if ce.val.kind == .Clear && ce.formula_kind != .Set && ce.comment_kind != .Set {
 				continue
-			}
-			if !any_trailing && row_self_closing {
-				append(&repl, '>') or_return
 			}
 			any_trailing = true
 			target_col := u64(ce.col)
@@ -724,23 +695,16 @@ ods_patch_single_row :: proc(
 			col_cursor = target_col + 1
 		}
 		if any_trailing {
-			if row_self_closing {
-				append(&repl, ..transmute([]u8)string(`</table:table-row>`)) or_return
-				push_splice_copy(&splices, &bufs, row_open_hi - 2, row_open_hi, repl[:], allocator) or_return
-			} else {
-				push_splice_copy(&splices, &bufs, row_close_lo, row_close_lo, repl[:], allocator) or_return
-			}
+			xml_splice_insert_elem_tail(&sl, row_self_closing, row_open_hi, row_close_lo, `</table:table-row>`, repl[:]) or_return
 		}
 	}
 
-	if len(splices) == 0 {
+	patched, changed := xml_splice_apply(&sl, row_xml) or_return
+	if !changed {
 		append(dst, ..row_xml) or_return
 		return nil
 	}
-	patched, recs, rew := edit.apply_splices(row_xml, splices[:], allocator) or_return
 	defer delete(patched, allocator)
-	delete(recs, allocator)
-	delete(rew, allocator)
 	append(dst, ..patched) or_return
 	return nil
 }
@@ -1062,13 +1026,9 @@ ods_patch_content_xml :: proc(
 		return nil, edit.refuse(.Invalid_Result, "target worksheet missing from ODS content.xml")
 	}
 
-	splices := make([dynamic]edit.Splice, allocator)
-	defer delete(splices)
-	bufs := make([dynamic][]u8, allocator)
-	defer {
-		for b in bufs { delete(b, allocator) }
-		delete(bufs)
-	}
+	sl: Xml_Splice_List
+	xml_splice_init(&sl, allocator)
+	defer xml_splice_destroy(&sl)
 	repl := make([dynamic]u8, allocator)
 	defer delete(repl)
 	single_row := make([dynamic]u8, allocator)
@@ -1077,11 +1037,7 @@ ods_patch_content_xml :: proc(
 	// 1. Splice `xmlns:of` onto `<office:document-content>` if inserting a formula and absent.
 	if need_xmlns_of && has_doc_root && !has_xmlns_of && !doc_self_closing {
 		ins_at := doc_open_hi - 1
-		append(&splices, edit.Splice{
-			lo   = u64(bom + ins_at),
-			hi   = u64(bom + ins_at),
-			text = transmute([]u8)string(ODS_OF_NS_DECL),
-		}) or_return
+		xml_splice_push(&sl, bom + ins_at, bom + ins_at, transmute([]u8)string(ODS_OF_NS_DECL)) or_return
 	}
 
 	// 2. Patch each scanned table.
@@ -1239,7 +1195,7 @@ ods_patch_content_xml :: proc(
 				if cur <= rs.row_end {
 					ods_emit_with_repeat(&repl, elem_bytes, rs.open_lo, rs.open_hi, rs.self_closing, rs.has_rep_attr, rs.rep_attr_lo, rs.rep_attr_hi, rs.rep_attr_nm, rs.row_end - cur + 1) or_return
 				}
-				push_splice_copy(&splices, &bufs, bom + rs.open_lo, bom + rs.close_hi, repl[:], allocator) or_return
+				xml_splice_push_copy(&sl, bom + rs.open_lo, bom + rs.close_hi, repl[:]) or_return
 				oi = oj
 			}
 		}
@@ -1247,9 +1203,6 @@ ods_patch_content_xml :: proc(
 		// Trailing edits / appended rows past `ts.next_row_num`.
 		if oi < len(ops) {
 			clear(&repl)
-			if ts.table_self {
-				append(&repl, '>') or_return
-			}
 			row_cur := ts.next_row_num
 			any_written := false
 			for k in oi ..< len(ops) {
@@ -1275,24 +1228,12 @@ ods_patch_content_xml :: proc(
 				any_written = true
 			}
 			if any_written {
-				if ts.table_self {
-					append(&repl, ..transmute([]u8)string(`</table:table>`)) or_return
-					push_splice_copy(&splices, &bufs, bom + ts.table_open_hi - 2, bom + ts.table_open_hi, repl[:], allocator) or_return
-				} else {
-					push_splice_copy(&splices, &bufs, bom + ts.insert_rows_off, bom + ts.insert_rows_off, repl[:], allocator) or_return
-				}
+				xml_splice_insert_elem_tail(&sl, ts.table_self, bom + ts.table_open_hi, bom + ts.insert_rows_off, `</table:table>`, repl[:]) or_return
 			}
 		}
 	}
 
-	if len(splices) == 0 {
-		cp := slice.clone(xml_bytes, allocator) or_return
-		return cp, nil
-	}
-	patched, recs, rew := edit.apply_splices(xml_bytes, splices[:], allocator) or_return
-	delete(recs, allocator)
-	delete(rew, allocator)
-	return patched, nil
+	return xml_splice_apply_or_clone(&sl, xml_bytes)
 }
 
 when ODIN_TEST {

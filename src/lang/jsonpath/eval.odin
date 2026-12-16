@@ -73,9 +73,6 @@ eval :: proc(prog: ^Program, h: ^query.Heap, root: query.Value, emit: Emit_Proc,
 	return run_value(&run, root, emit, data)
 }
 
-@(private = "file")
-CANCEL_CHECK_CHUNK :: u64(256)
-
 run_value :: proc(run: ^Run, root: query.Value, emit: Emit_Proc, data: rawptr) -> Run_End {
 	h := run.h
 	if h.tainted {
@@ -84,8 +81,8 @@ run_value :: proc(run: ^Run, root: query.Value, emit: Emit_Proc, data: rawptr) -
 	if run.opts.cancel != nil && intrinsics.atomic_load_explicit(run.opts.cancel, .Relaxed) != 0 {
 		return .Exceeded
 	}
-	has_steps := run.opts.budget.steps > 0 || run.opts.cancel != nil
-	if !has_steps && run.fast_shape != .General {
+	steps := query.step_budget_init(run.opts.budget.steps, run.opts.cancel, check_cancel_immediately = false)
+	if !steps.active && run.fast_shape != .General {
 		if end, handled := run_fast_path(run, root, emit, data); handled {
 			return end
 		}
@@ -93,31 +90,15 @@ run_value :: proc(run: ^Run, root: query.Value, emit: Emit_Proc, data: rawptr) -
 	defer cleanup_eval_state(run)
 
 	raw_depth := u64(run.opts.budget.depth) if run.opts.budget.depth > 0 else u64(query.depth_limit(h))
-	steps_left := run.opts.budget.steps
-	steps_rem := u64(0)
-	steps_unlimited := false
-	if run.opts.cancel != nil {
-		if run.opts.budget.steps > 0 {
-			steps_left = min(run.opts.budget.steps, CANCEL_CHECK_CHUNK)
-			steps_rem = run.opts.budget.steps - steps_left
-		} else {
-			steps_left = CANCEL_CHECK_CHUNK
-			steps_unlimited = true
-		}
-	}
 	m := Machine {
-		run             = run,
-		h               = h,
-		root            = root,
-		emit            = emit,
-		emit_data       = data,
-		want_paths      = run.opts.want_paths,
-		max_frames      = max(int(min(raw_depth, u64(1_000_000))) * 4, 4),
-		has_steps       = has_steps,
-		steps_left      = steps_left,
-		steps_rem       = steps_rem,
-		steps_unlimited = steps_unlimited,
-		cancel          = run.opts.cancel,
+		run        = run,
+		h          = h,
+		root       = root,
+		emit       = emit,
+		emit_data  = data,
+		want_paths = run.opts.want_paths,
+		max_frames = max(int(min(raw_depth, u64(1_000_000))) * 4, 4),
+		steps      = steps,
 	}
 	defer query.release(h, m.res_val)
 
@@ -128,11 +109,8 @@ run_value :: proc(run: ^Run, root: query.Value, emit: Emit_Proc, data: rawptr) -
 		if h.tainted {
 			return .Tainted
 		}
-		if m.has_steps {
-			if m.steps_left == 0 && !refill_steps(&m) {
-				return .Exceeded
-			}
-			m.steps_left -= 1
+		if query.step_budget_take(&m.steps) != .Ok {
+			return .Exceeded
 		}
 		f := &run.frames[len(run.frames) - 1]
 		switch f.kind {
@@ -196,42 +174,18 @@ Eval_Frame :: struct {
 
 @(private)
 Machine :: struct {
-	run:             ^Run,
-	h:               ^query.Heap,
-	root:            query.Value,
-	emit:            Emit_Proc,
-	emit_data:       rawptr,
-	max_frames:      int,
-	steps_left:      u64,
-	steps_rem:       u64,
-	cancel:          ^u32,
-	res_val:         query.Value,
-	want_paths:      bool,
-	has_steps:       bool,
-	steps_unlimited: bool,
-	res_bool:        bool,
-	abort:           bool,
-	end:             Run_End,
-}
-
-@(private, cold)
-refill_steps :: proc(m: ^Machine) -> bool {
-	if m.cancel != nil {
-		if intrinsics.atomic_load_explicit(m.cancel, .Relaxed) != 0 {
-			return false
-		}
-		if m.steps_unlimited {
-			m.steps_left = CANCEL_CHECK_CHUNK
-			return true
-		}
-		if m.steps_rem > 0 {
-			chunk := min(m.steps_rem, CANCEL_CHECK_CHUNK)
-			m.steps_rem -= chunk
-			m.steps_left = chunk
-			return true
-		}
-	}
-	return false
+	run:        ^Run,
+	h:          ^query.Heap,
+	root:       query.Value,
+	emit:       Emit_Proc,
+	emit_data:  rawptr,
+	max_frames: int,
+	steps:      query.Step_Budget,
+	res_val:    query.Value,
+	want_paths: bool,
+	res_bool:   bool,
+	abort:      bool,
+	end:        Run_End,
 }
 
 @(private)

@@ -1,7 +1,7 @@
 package query
 
-import "core:slice"
 import "core:strings"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/core/tape"
 
 // Whole-collection queries: keys, containment, flattening, and set operations.
@@ -126,7 +126,7 @@ sort_keys_cached :: proc(h: ^Heap, keys: []Value) {
 	for k, i in keys {
 		spans[i] = {text_of(k), k}
 	}
-	slice.sort_by(spans, proc(a, b: Key_Span) -> bool {
+	base_sort.by(spans, proc(a, b: Key_Span) -> bool {
 		return a.s < b.s
 	})
 	for sp, i in spans {

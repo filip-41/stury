@@ -42,7 +42,7 @@ probe_key_side :: proc(d: ^Differ, side: int, root: tape.Node_Index, at: []tape.
 	stack := make([dynamic]Frame, 0, len(at) + 1, d.scratch) or_return
 	append(&stack, Frame{val = val_node(root)}) or_return
 	for len(stack) > 0 {
-		if d.scratch_gate.failed {
+		if d.scratch_gate.refused {
 			return false, false, .Out_Of_Memory
 		}
 		if d.work <= 0 {
@@ -58,7 +58,7 @@ probe_key_side :: proc(d: ^Differ, side: int, root: tape.Node_Index, at: []tape.
 				}
 				elems := val_elements(d, side, f.val) or_return
 				for elem in elems {
-					if d.scratch_gate.failed {
+					if d.scratch_gate.refused {
 						return false, false, .Out_Of_Memory
 					}
 					if d.work <= 0 {
@@ -110,7 +110,7 @@ probe_key_side :: proc(d: ^Differ, side: int, root: tape.Node_Index, at: []tape.
 			}
 		}
 	}
-	return found_array, found_member, .Out_Of_Memory if d.scratch_gate.failed else nil
+	return found_array, found_member, .Out_Of_Memory if d.scratch_gate.refused else nil
 }
 
 // Matches `xs` against `ys` by decoded `member` value (or whole element when `member == ""`).
@@ -174,7 +174,7 @@ collect_matched :: #force_no_inline proc(d: ^Differ, xs, ys: []tape.Node_Index, 
 		}
 		chain := &first[int(hx[i])]
 		h := hash_val(d, 0, kx[i], depth + (2 if hx[i] else 1))
-		if d.scratch_gate.failed {
+		if d.scratch_gate.refused {
 			return false, .Out_Of_Memory
 		}
 		if d.too_deep {
@@ -182,7 +182,7 @@ collect_matched :: #force_no_inline proc(d: ^Differ, xs, ys: []tape.Node_Index, 
 		}
 		next[i] = chain[h] if h in chain else -1
 		chain[h] = i
-		if d.scratch_gate.failed {
+		if d.scratch_gate.refused {
 			return false, .Out_Of_Memory
 		}
 	}
@@ -197,7 +197,7 @@ collect_matched :: #force_no_inline proc(d: ^Differ, xs, ys: []tape.Node_Index, 
 		}
 		kdepth := depth + (2 if hy[j] else 1)
 		h := hash_val(d, 1, ky, kdepth)
-		if d.scratch_gate.failed {
+		if d.scratch_gate.refused {
 			return false, .Out_Of_Memory
 		}
 		if d.too_deep {
@@ -223,7 +223,7 @@ collect_matched :: #force_no_inline proc(d: ^Differ, xs, ys: []tape.Node_Index, 
 				}
 				break
 			}
-			if d.scratch_gate.failed {
+			if d.scratch_gate.refused {
 				return false, .Out_Of_Memory
 			}
 			if d.too_deep {

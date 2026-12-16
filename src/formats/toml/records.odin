@@ -93,51 +93,33 @@ records_scan :: proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs
 
 @(private = "file")
 records_validate_as :: #force_no_inline proc(r: ^Records, out: []tape.Record, $S: Spec, $LAX: bool, caller: runtime.Allocator) -> int {
-	frame :: #force_inline proc(r: ^tape.Records, _: runtime.Allocator) -> (u64, u64, bool) { return record_frame(container_of(r, Records, "records"), S) }
-	walk :: #force_inline proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^hook.No_Hooks, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk { return record_walk(container_of(r, Records, "records"), S, LAX, h, regs, a, ctx, hook.no_hook) }
-	return build.records_validate(r, out, &FORMATS[S], &RULES, caller, frame, walk)
+	frame :: #force_inline proc(r: ^Records, _: runtime.Allocator) -> (u64, u64, bool) { return record_frame(r, S) }
+	walk :: #force_inline proc(r: ^Records, h: ^hook.No_Hooks, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk { return record_walk(r, S, LAX, h, regs, a, ctx, hook.no_hook) }
+	return build.records_validate_tree(r, out, &FORMATS[S], &RULES, caller, frame, walk)
 }
 
 @(private = "file")
 records_find_as :: #force_no_inline proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator) -> int {
-	frame :: #force_inline proc(r: ^tape.Records, _: runtime.Allocator) -> (u64, u64, bool) { return record_frame(container_of(r, Records, "records"), S) }
-	walk :: #force_inline proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk { return record_walk(container_of(r, Records, "records"), S, LAX, h, regs, a, ctx, build.finder_key_skip_hook) }
-	return build.records_find(r, path, out, answers, &FORMATS[S], &RULES, read, caller, respell, nil, frame, walk)
+	frame :: #force_inline proc(r: ^Records, _: runtime.Allocator) -> (u64, u64, bool) { return record_frame(r, S) }
+	walk :: #force_inline proc(r: ^Records, h: ^build.Finder, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk { return record_walk(r, S, LAX, h, regs, a, ctx, build.finder_key_skip_hook) }
+	return build.records_find_tree(r, path, out, answers, &FORMATS[S], &RULES, read, caller, respell, frame, walk)
 }
 
 @(private = "file")
 records_scan_as :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator) -> int {
-	frame :: #force_inline proc(r: ^tape.Records, _: runtime.Allocator) -> (u64, u64, bool) { return record_frame(container_of(r, Records, "records"), S) }
-	walk :: #force_inline proc(r: ^tape.Records, lo, cut: u64, alone: bool, h: ^build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk { h.scattered = true; return record_walk(container_of(r, Records, "records"), S, LAX, h, regs, a, ctx, build.scanner_key_skip_hook) }
-	n := build.records_scan(r, demand, out, docs, &FORMATS[S], &RULES, read, caller, nil, node_bound, frame, walk)
-	for &doc in docs[:n] {
-		doc, _ = spelled_present(doc, nil)
-	}
-	return n
+	frame :: #force_inline proc(r: ^Records, _: runtime.Allocator) -> (u64, u64, bool) { return record_frame(r, S) }
+	walk :: #force_inline proc(r: ^Records, h: ^build.Scanner, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> build.Record_Walk { return record_walk(r, S, LAX, h, regs, a, ctx, build.scanner_key_skip_hook) }
+	return build.records_scan_tree(r, demand, out, docs, &FORMATS[S], &RULES, read, caller, true, node_bound, frame, walk, spelled_present)
 }
 
 // The next record's first byte and the text's end, or false once the records have ended. Otherwise the first
 // record reads the text whole, and a fault in it ends the records with the fault `validate` gives for the text.
 @(private = "file")
 record_frame :: proc(r: ^Records, $S: Spec) -> (lo, cut: u64, ok: bool) {
-	n := u64(len(r.src))
-	if r.at == .Done {
-		return
-	}
 	if r.framing == .Concatenated {
-		if p := r.opts.pieces; p != nil && !p.last {
-			// The record is the whole text, which the last window ends.
-			r.at, r.pos = .Open, 0
-			return
-		}
-		if r.pos >= n {
-			r.at = .Done
-			return
-		}
-		// The record starts past a byte order mark, which is the text's and not its value's.
-		return u64(text_start(r.src, int(r.pos))), n, true
+		return build.record_frame_concat(&r.records)
 	}
-	if r.at == .Start && !members_open(r, S) {
+	if r.at == .Done || (r.at == .Start && !members_open(r, S)) {
 		return
 	}
 	if r.member == NIL {
@@ -151,7 +133,7 @@ record_frame :: proc(r: ^Records, $S: Spec) -> (lo, cut: u64, ok: bool) {
 		head, _ := bounds(r.src, m.value)
 		lo -= u64(head)
 	}
-	return lo, n, true
+	return lo, u64(len(r.src)), true
 }
 
 // Reads the text whole into the tree `r.held` and finds the container `r.path` reaches, false with the records ended
@@ -181,84 +163,9 @@ members_open :: proc(r: ^Records, $S: Spec) -> bool {
 		r.err, r.at = hook.memory_budget_error(&r.tree_budget, walk_err), .Done
 		return false
 	}
-	r.steps -= 1
-	if r.steps == 0 {
-		r.err, r.at = tape.Exceeded{kind = .Steps}, .Done
-		return false
-	}
-	if len(r.path) > 0 && r.opts.budget.steps != 0 {
-		if at, past := steps_past(&p.tree, r.steps); past {
-			r.err, r.at = tape.Exceeded{at = at, kind = .Steps}, .Done
-			return false
-		}
-	}
-	at := path_node(&p.tree, r.path)
-	if at == NIL || p.tree.nodes[at].meta.kind != (.Table if r.framing == .Members else .Array) {
-		if at != NIL {
-			r.err = tape.Bad_Option{"framing"}
-		}
-		r.at = .Done
-		return false
-	}
-	r.member = p.tree.nodes[at].first
-	return true
-}
-
-// Where the walk of the whole tree `t` stops with `left` steps of `Budget.steps` left past the root: at the first
-// container in the walk's order past them. False when every container is within them.
-@(private = "file")
-steps_past :: proc "contextless" (t: ^Table_Tree, left: u64) -> (at: u64, past: bool) {
-	left := left
-	id := t.nodes[0].first
-	for id != NIL {
-		n := &t.nodes[id]
-		if n.meta.kind != .Scalar {
-			left -= 1
-			if left == 0 {
-				return n.value.lo, true
-			}
-			if n.first != NIL {
-				id = n.first
-				continue
-			}
-		}
-		for id != 0 && t.nodes[id].next == NIL {
-			id = t.nodes[id].parent
-		}
-		if id == 0 {
-			break
-		}
-		id = t.nodes[id].next
-	}
-	return
-}
-
-// The node `path` reaches from the root of `t`, each `Name` a table's member and each `Index` an array's element, or
-// NIL.
-@(private = "file")
-path_node :: proc(t: ^Table_Tree, path: []tape.Step) -> u32 {
-	at := u32(0)
-	for step in path {
-		#partial switch s in step {
-		case tape.Name:
-			if t.nodes[at].meta.kind != .Table {
-				return NIL
-			}
-			at = find_child(t, at, string(s))
-		case tape.Index:
-			if t.nodes[at].meta.kind != .Array {
-				return NIL
-			}
-			at = t.nodes[at].first
-			for i := 0; i < int(s) && at != NIL; i += 1 {
-				at = t.nodes[at].next
-			}
-		}
-		if at == NIL {
-			return NIL
-		}
-	}
-	return at
+	is_tbl :: #force_inline proc "contextless" (t: ^Table_Tree, id: u32) -> bool { return t.nodes[id].meta.kind == .Table }
+	is_arr :: #force_inline proc "contextless" (t: ^Table_Tree, id: u32) -> bool { return t.nodes[id].meta.kind == .Array }
+	return build.tree_members_select(&r.records, &p.tree, &r.steps, &r.member, NIL, is_tbl, is_arr, find_child)
 }
 
 // Walks the next record for hook `h` from registers `regs`, and returns the walk's result and the record's end. False
@@ -268,40 +175,13 @@ record_walk :: proc(r: ^Records, $S: Spec, $LAX: bool, h: ^$H, regs: ^hook.Regs,
 	if r.framing != .Concatenated {
 		return member_walk(r, LAX, h, regs, allocator, on)
 	}
-	_, err, _ := walk_text(r.src, S, LAX, r.opts, h, regs, allocator, ctx, on)
-	if err == nil {
-		walked.res = hook.walk_result(u64(len(r.src)), 0)
-	} else if fault, is_fault := err.(tape.Fault); is_fault {
-		r.err, r.at = fault, .Done
-		return
-	} else {
-		// The hook refused the text, so a walk with no hook judges it, and the refusal is the record's error.
-		none: hook.No_Hooks
-		none_regs: hook.Regs
-		if _, e, _ := walk_text(r.src, S, LAX, r.opts, &none, &none_regs, allocator, ctx, hook.no_hook); e != nil {
-			r.err, r.at = e, .Done
-			return
-		}
-		walked.res = record_refusal(err)
+	walk_one :: #force_inline proc "contextless" (rec: ^tape.Records, hh: ^H, rg: ^hook.Regs, a: runtime.Allocator, c: ^runtime.Context) -> (u64, tape.Error, bool) {
+		return walk_text(rec.src, S, LAX, rec.opts, hh, rg, a, c, on)
 	}
-	walked.hi, walked.ok = u64(len(r.src)), true
-	r.pos, r.at = walked.hi, .After
-	return
-}
-
-// The walk result of a read's error other than a fault, for `hook.walk_error` to give back.
-@(private = "file")
-record_refusal :: proc "contextless" (err: tape.Error) -> hook.Walk_Result {
-	#partial switch e in err {
-	case tape.Exceeded:
-		#partial switch e.kind {
-		case .Depth:
-			return hook.walk_result(e.at, hook.WALK_TOO_DEEP)
-		case .Steps:
-			return hook.walk_result(e.at, hook.WALK_STEPS)
-		}
+	walk_none :: #force_inline proc "contextless" (rec: ^tape.Records, hh: ^hook.No_Hooks, rg: ^hook.Regs, a: runtime.Allocator, c: ^runtime.Context) -> (u64, tape.Error, bool) {
+		return walk_text(rec.src, S, LAX, rec.opts, hh, rg, a, c, hook.no_hook)
 	}
-	return hook.walk_result(0, hook.WALK_NO_MEMORY)
+	return build.record_walk_concat(&r.records, h, regs, allocator, ctx, walk_one, walk_none)
 }
 
 // Gives the hook the value of the root's member `r.member`, read from the tree, and moves to the next member.
@@ -354,23 +234,6 @@ member_walk :: proc(r: ^Records, $LAX: bool, h: ^$H, regs: ^hook.Regs, allocator
 	}
 	regs^ = hs
 	spelled_into(&w)
-	if u8(res) == hook.WALK_STOPPED {
-		when LAX {
-			if w.steps[0] == 0 {
-				r.err, r.at = tape.Exceeded{at = u64(res) >> 16, kind = .Steps}, .Done
-				return
-			}
-		}
-		res = hook.walk_result(u64(res) >> 16, hook.WALK_NO_MEMORY)
-	}
-	when LAX {
-		r.steps = w.steps[0]
-	}
-	walked.res, walked.hi, walked.ok = res, u64(res) >> 16, true
-	if u8(res) != 0 {
-		walked.hi = u64(len(r.src))
-	}
-	r.member = p.tree.nodes[id].next
-	r.pos, r.at = walked.hi, .After
-	return
+	walk_steps := w.steps[0] when LAX else u64(0)
+	return build.member_walk_finish(&r.records, res, LAX, walk_steps, &r.steps, nil, &r.member, p.tree.nodes[id].next)
 }

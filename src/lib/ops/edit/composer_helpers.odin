@@ -112,6 +112,49 @@ line_indent :: proc "contextless" (src: []u8, pos: u64) -> string {
 	return string(src[ls:skip_hws(src, ls, u64(len(src)))])
 }
 
+// Reports whether `src[pos:]` contains non-whitespace bytes before the next line break or EOF.
+has_same_line_tail :: proc "contextless" (src: []u8, pos: u64) -> bool #no_bounds_check {
+	n := u64(len(src))
+	p := skip_hws(src, pos, n)
+	return p < n && src[p] != '\n' && src[p] != '\r'
+}
+
+// If `src[floor:lo]` ends with a line-terminated blank line, returns its start offset and `true`.
+// When `strict_floor` is true, requires the blank line to begin strictly after `floor`.
+preceded_by_blank_line :: proc "contextless" (src: []u8, lo: u64, floor: u64 = 0, strict_floor := false) -> (line_lo: u64, ok: bool) #no_bounds_check {
+	p := min(lo, u64(len(src)))
+	if p <= floor || (src[p - 1] != '\n' && src[p - 1] != '\r') {
+		return lo, false
+	}
+	ls := line_start(src, p - 1)
+	if (ls <= floor) if strict_floor else (ls < floor) {
+		return lo, false
+	}
+	if !range_only_ws(src, ls, p) {
+		return lo, false
+	}
+	return ls, true
+}
+
+// Reports whether `src[lo:pos]` ends with a line-terminated blank line (only horizontal whitespace before EOL).
+ends_with_blank_line :: proc "contextless" (src: []u8, lo, pos: u64) -> bool #no_bounds_check {
+	_, ok := preceded_by_blank_line(src, pos, lo)
+	return ok
+}
+
+// Trims trailing blank lines inside `[lo, hi)`.
+trim_trailing_blank_lines :: proc "contextless" (src: []u8, lo, hi: u64) -> u64 #no_bounds_check {
+	p := min(hi, u64(len(src)))
+	for p > lo {
+		ls := line_start(src, p - 1)
+		if ls < lo || !range_only_ws(src, ls, p) {
+			break
+		}
+		p = ls
+	}
+	return p
+}
+
 detect_eol :: proc "contextless" (src: []u8) -> string {
 	if i := kernel.index_byte(src[:min(len(src), 65536)], '\n'); i > 0 && src[i - 1] == '\r' {
 		return "\r\n"
@@ -547,22 +590,44 @@ leading_comment_line_lo :: proc "contextless" (
 	return del_lo
 }
 
-// Validates comment text lines for inserted nodes (rejecting disallowed control bytes, multi-line inline
-// comments, and invalid UTF-8).
+// Validates comment text lines (rejecting disallowed control bytes, multi-line inline comments, and invalid UTF-8).
 @(require_results)
-validate_comment_lines :: proc "contextless" (lines: []string, inline: bool) -> Error {
+validate_comment_lines :: proc "contextless" (lines: []string, inline: bool, node := tape.NO_NODE, at := tape.NO_BYTE) -> Error {
 	if inline && len(lines) > 1 {
-		return refuse(.Fact_No_Place, "inline comment cannot span multiple lines")
+		return refuse(.Fact_No_Place, "inline comment cannot span multiple lines", node, at)
 	}
 	for fl in lines {
 		for c in transmute([]u8)fl {
 			if (c < 0x20 && c != '\t') || c == 0x7f {
-				return refuse(.Fact_No_Place, "comment contains disallowed control byte")
+				return refuse(.Fact_No_Place, "comment contains disallowed control byte", node, at)
 			}
 		}
 		if valid, _ := kernel.utf8_valid(transmute([]u8)fl); !valid {
-			return refuse(.Fact_No_Place, "comment must be valid UTF-8")
+			return refuse(.Fact_No_Place, "comment must be valid UTF-8", node, at)
 		}
+	}
+	return nil
+}
+
+// Appends `lines` as prefixed comment lines using `indent`, `prefix`, optional `padded` space, and `eol`.
+append_comment_lines :: proc(
+	out: ^[dynamic]u8,
+	lines: []string,
+	padded: bool,
+	prefix: string,
+	indent: []u8,
+	eol: string,
+) -> runtime.Allocator_Error {
+	for fl in lines {
+		if len(indent) > 0 {
+			append(out, ..indent) or_return
+		}
+		append(out, prefix) or_return
+		if padded && len(fl) > 0 {
+			append(out, ' ') or_return
+		}
+		append(out, fl) or_return
+		append(out, eol) or_return
 	}
 	return nil
 }
@@ -579,17 +644,7 @@ append_line_comments :: proc(
 		if f.deleted || f.kind != .Comment {
 			continue
 		}
-		for fl in f.values {
-			if len(indent) > 0 {
-				append(out, ..indent) or_return
-			}
-			append(out, prefix) or_return
-			if f.padded && len(fl) > 0 {
-				append(out, ' ') or_return
-			}
-			append(out, fl) or_return
-			append(out, eol) or_return
-		}
+		append_comment_lines(out, f.values, f.padded, prefix, indent, eol) or_return
 	}
 	return nil
 }
@@ -629,4 +684,56 @@ extract_point_splices_suffix :: proc(
 	}
 	resize(splices, dst)
 	return has_suffix, nil
+}
+
+// Emits one `edit.Move` splice reordering line-owned `items` and inserted `ins_texts` according to `slots`.
+// When `last_survived` is true, any point splices at the end of the last item (e.g. EOF inline edits)
+// are extracted and carried alongside the last item in its new position. Buffers live in `scratch`.
+@(require_results)
+emit_line_reorder_moves :: proc(
+	src: []u8,
+	items: []Byte_Range,
+	slots: []Move_Slot,
+	ins_texts: [][]u8,
+	eol: string,
+	base_node: tape.Node_Index,
+	last_survived: bool,
+	splices: ^[dynamic]Splice,
+	scratch: runtime.Allocator,
+	base_to_item: []int = nil,
+) -> Error {
+	if len(items) == 0 {
+		return nil
+	}
+	move_hi := items[len(items) - 1].hi
+	eof_buf := make([dynamic]u8, scratch)
+	has_eof := false
+	if last_survived {
+		has_eof = extract_point_splices_suffix(splices, move_hi, &eof_buf) or_return
+	}
+
+	moves := make([dynamic]Move, 0, len(slots) * 2 + 2, scratch) or_return
+	prev_no_nl := false
+	for sr in slots {
+		if prev_no_nl {
+			append(&moves, Move{text = transmute([]u8)eol, written = true}) or_return
+			prev_no_nl = false
+		}
+		if sr.is_ins {
+			append(&moves, Move{text = ins_texts[sr.ins_idx], written = true}) or_return
+		} else {
+			idx := base_to_item[sr.base_idx] if base_to_item != nil else sr.base_idx
+			it := items[idx]
+			append(&moves, Move{lo = it.lo, hi = it.hi}) or_return
+			if idx == len(items) - 1 && has_eof {
+				append(&moves, Move{text = eof_buf[:], written = true}) or_return
+				last_b := eof_buf[len(eof_buf) - 1]
+				prev_no_nl = last_b != '\n' && last_b != '\r'
+			} else {
+				prev_no_nl = it.hi > it.lo && src[it.hi - 1] != '\n' && src[it.hi - 1] != '\r'
+			}
+		}
+	}
+	push_splice(splices, items[0].lo, move_hi, base_node = base_node, full_rewalk = true, moves = moves[:]) or_return
+	return nil
 }

@@ -23,88 +23,72 @@ Inspect_Error :: union {
 	Inspect_Unsupported,
 }
 
-@(private = "file", optimization_mode = "favor_size")
+// Compact JSON serialization helpers (zero `context.temp_allocator`), shared with `capi`.
+@(optimization_mode = "favor_size")
 jb_str :: proc(b: ^[dynamic]u8, s: string) -> runtime.Allocator_Error {
 	if len(s) == 0 { return nil }
 	_, err := append(b, ..transmute([]u8)s)
 	return err
 }
 
-@(private = "file", optimization_mode = "favor_size")
+@(optimization_mode = "favor_size")
 jb_byte :: proc(b: ^[dynamic]u8, c: u8) -> runtime.Allocator_Error {
 	_, err := append(b, c)
 	return err
 }
 
-@(private = "file", optimization_mode = "favor_size")
+@(optimization_mode = "favor_size")
 jb_i64 :: proc(b: ^[dynamic]u8, v: i64) -> runtime.Allocator_Error {
 	tmp: [24]u8
 	k := spell.put_i64(raw_data(tmp[:]), v)
 	return jb_str(b, string(tmp[:k]))
 }
 
-@(private = "file", optimization_mode = "favor_size")
+@(optimization_mode = "favor_size")
 jb_u64 :: proc(b: ^[dynamic]u8, v: u64) -> runtime.Allocator_Error {
 	tmp: [24]u8
 	k := spell.put_u64(raw_data(tmp[:]), v)
 	return jb_str(b, string(tmp[:k]))
 }
 
-@(private = "file", optimization_mode = "favor_size")
+@(optimization_mode = "favor_size")
 jb_bool :: proc(b: ^[dynamic]u8, v: bool) -> runtime.Allocator_Error {
 	return jb_str(b, "true" if v else "false")
 }
 
 @(private = "file", optimization_mode = "favor_size")
+jb_json_string_inner :: proc(b: ^[dynamic]u8, seg: string) -> runtime.Allocator_Error {
+	if len(seg) == 0 { return nil }
+	base := len(b^)
+	append_json_string(b, seg) or_return
+	copy(b[base:], b[base + 1 : len(b^) - 1])
+	resize(b, len(b^) - 2)
+	return nil
+}
+
+@(optimization_mode = "favor_size")
 jb_json_string :: proc(b: ^[dynamic]u8, s: string) -> runtime.Allocator_Error {
-	hex := "0123456789abcdef"
+	if utf8.valid_string(s) {
+		return append_json_string(b, s)
+	}
 	jb_byte(b, '"') or_return
 	start := 0
 	for i := 0; i < len(s); {
-		c := s[i]
-		if c < 0x80 {
-			if c >= 0x20 && c != '"' && c != '\\' {
-				i += 1
-				continue
-			}
-			if i > start {
-				jb_str(b, s[start:i]) or_return
-			}
-			switch c {
-			case '"':  jb_str(b, `\"`) or_return
-			case '\\': jb_str(b, `\\`) or_return
-			case '\b': jb_str(b, `\b`) or_return
-			case '\f': jb_str(b, `\f`) or_return
-			case '\n': jb_str(b, `\n`) or_return
-			case '\r': jb_str(b, `\r`) or_return
-			case '\t': jb_str(b, `\t`) or_return
-			case:
-				esc := [6]u8{'\\', 'u', '0', '0', hex[c >> 4], hex[c & 0x0F]}
-				jb_str(b, string(esc[:])) or_return
-			}
+		r, w := utf8.decode_rune_in_string(s[i:])
+		if r == utf8.RUNE_ERROR && w == 1 {
+			jb_json_string_inner(b, s[start:i]) or_return
+			jb_str(b, `\uFFFD`) or_return
 			i += 1
 			start = i
 		} else {
-			r, w := utf8.decode_rune_in_string(s[i:])
-			if r == utf8.RUNE_ERROR && w == 1 {
-				if i > start {
-					jb_str(b, s[start:i]) or_return
-				}
-				jb_str(b, `\uFFFD`) or_return
-				i += 1
-				start = i
-			} else {
-				i += w
-			}
+			i += w
 		}
 	}
-	if start < len(s) {
-		jb_str(b, s[start:]) or_return
-	}
+	jb_json_string_inner(b, s[start:]) or_return
 	return jb_byte(b, '"')
 }
 
-@(private = "file", optimization_mode = "favor_size")
+@(optimization_mode = "favor_size")
 jb_key :: proc(b: ^[dynamic]u8, first: ^bool, key: string) -> runtime.Allocator_Error {
 	if !first^ {
 		jb_byte(b, ',') or_return

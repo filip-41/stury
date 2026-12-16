@@ -10,6 +10,7 @@ import "core:strconv"
 import "core:strings"
 import "core:unicode/utf8"
 import "stury:lib/base/regex"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
@@ -174,7 +175,7 @@ conjunction_key :: proc(d: ^rules.Description, ids: []rules.Node_Index, scratch:
 		}
 		append(&reached, at)
 	}
-	slice.sort(reached[:])
+	base_sort.ordered(reached[:])
 	kept := 0
 	for id, i in reached {
 		if i == 0 || id != reached[i - 1] {

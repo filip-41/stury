@@ -66,6 +66,75 @@ extract_utc_sec :: proc(h: ^Heap, v: Value, op_name: string) -> (sec: i64, ok: b
 	return 0, false, raise_text(h, op_name, ": expected ISO-8601 string or numeric Unix epoch")
 }
 
+// Truncates UTC epoch seconds `sec` to `unit` (`year`, `month`, `week`, `day`, `hour`, `minute`, `second`).
+// Returns `ok = false` for an unsupported unit.
+date_trunc_sec :: proc "contextless" (sec: i64, unit: string) -> (trunc_sec: i64, ok: bool) {
+	days := sec / 86400
+	sod := sec % 86400
+	if sod < 0 {
+		sod += 86400
+		days -= 1
+	}
+	year, month, _ := spell.civil_from_days_i64(days)
+	second := sod % 60
+	switch {
+	case spell.ascii_eq_fold(unit, "year"):
+		return spell.days_from_civil_i64(year, 1, 1) * 86400, true
+	case spell.ascii_eq_fold(unit, "month"):
+		return spell.days_from_civil_i64(year, month, 1) * 86400, true
+	case spell.ascii_eq_fold(unit, "week"):
+		// 1970-01-01 was Thursday (ISO weekday index 3 where Mon=0..Sun=6).
+		wday := (days + 3) % 7
+		if wday < 0 {
+			wday += 7
+		}
+		return (days - wday) * 86400, true
+	case spell.ascii_eq_fold(unit, "day"):
+		return days * 86400, true
+	case spell.ascii_eq_fold(unit, "hour"):
+		return sec - sod % 3600, true
+	case spell.ascii_eq_fold(unit, "minute"):
+		return sec - second, true
+	case spell.ascii_eq_fold(unit, "second"):
+		return sec, true
+	}
+	return 0, false
+}
+
+// Extracts an integer calendar part from UTC epoch seconds `sec` (`year`, `month`, `day`, `dow`, `doy`,
+// `hour`, `minute`, `second`, `epoch`). Returns `ok = false` for an unsupported unit.
+date_part_sec :: proc "contextless" (sec: i64, unit: string) -> (val: i64, ok: bool) {
+	days := sec / 86400
+	sod := sec % 86400
+	if sod < 0 {
+		sod += 86400
+		days -= 1
+	}
+	year, month, day := spell.civil_from_days_i64(days)
+	hour := sod / 3600
+	rem := sod % 3600
+	minute := rem / 60
+	second := rem % 60
+	switch {
+	case spell.ascii_eq_fold(unit, "year"):   return year, true
+	case spell.ascii_eq_fold(unit, "month"):  return month, true
+	case spell.ascii_eq_fold(unit, "day"):    return day, true
+	case spell.ascii_eq_fold(unit, "dow"):
+		// 1970-01-01 was Thursday (4 where Sun=0..Sat=6).
+		dow := (days + 4) % 7
+		if dow < 0 { dow += 7 }
+		return dow, true
+	case spell.ascii_eq_fold(unit, "doy"):
+		jan1 := spell.days_from_civil_i64(year, 1, 1)
+		return days - jan1 + 1, true
+	case spell.ascii_eq_fold(unit, "hour"):   return hour, true
+	case spell.ascii_eq_fold(unit, "minute"): return minute, true
+	case spell.ascii_eq_fold(unit, "second"): return second, true
+	case spell.ascii_eq_fold(unit, "epoch"):  return sec, true
+	}
+	return 0, false
+}
+
 // Truncates a UTC timestamp (RFC 3339/ISO-8601 string or Unix epoch seconds) to `unit`:
 // `"year"`, `"month"`, `"week"` (ISO Monday), `"day"`, `"hour"`, `"minute"`, `"second"`.
 // Returns a UTC RFC 3339 string.
@@ -75,36 +144,8 @@ date_trunc_utc :: proc(h: ^Heap, v: Value, unit: string) -> (res: Value, status:
 	if !ok {
 		return NULL, st
 	}
-	days := sec / 86400
-	sod := sec % 86400
-	if sod < 0 {
-		sod += 86400
-		days -= 1
-	}
-	year, month, _ := spell.civil_from_days_i64(days)
-	second := sod % 60
-	trunc_sec: i64
-	switch {
-	case spell.ascii_eq_fold(unit, "year"):
-		trunc_sec = spell.days_from_civil_i64(year, 1, 1) * 86400
-	case spell.ascii_eq_fold(unit, "month"):
-		trunc_sec = spell.days_from_civil_i64(year, month, 1) * 86400
-	case spell.ascii_eq_fold(unit, "week"):
-		// 1970-01-01 was Thursday (ISO weekday index 3 where Mon=0..Sun=6).
-		wday := (days + 3) % 7
-		if wday < 0 {
-			wday += 7
-		}
-		trunc_sec = (days - wday) * 86400
-	case spell.ascii_eq_fold(unit, "day"):
-		trunc_sec = days * 86400
-	case spell.ascii_eq_fold(unit, "hour"):
-		trunc_sec = sec - sod % 3600
-	case spell.ascii_eq_fold(unit, "minute"):
-		trunc_sec = sec - second
-	case spell.ascii_eq_fold(unit, "second"):
-		trunc_sec = sec
-	case:
+	trunc_sec, tok := date_trunc_sec(sec, unit)
+	if !tok {
 		return NULL, raise_text(h, "date_trunc: unsupported unit '", unit, "' (supported: year, month, week, day, hour, minute, second)")
 	}
 	buf: [32]u8
@@ -124,35 +165,11 @@ date_part_utc :: proc(h: ^Heap, v: Value, unit: string) -> (res: Value, status: 
 	if !ok {
 		return NULL, st
 	}
-	days := sec / 86400
-	sod := sec % 86400
-	if sod < 0 {
-		sod += 86400
-		days -= 1
+	val, pok := date_part_sec(sec, unit)
+	if !pok {
+		return NULL, raise_text(h, "date_part: unsupported unit '", unit, "' (supported: year, month, day, dow, doy, hour, minute, second, epoch)")
 	}
-	year, month, day := spell.civil_from_days_i64(days)
-	hour := sod / 3600
-	rem := sod % 3600
-	minute := rem / 60
-	second := rem % 60
-	switch {
-	case spell.ascii_eq_fold(unit, "year"):   return int_value(year), .Ok
-	case spell.ascii_eq_fold(unit, "month"):  return int_value(month), .Ok
-	case spell.ascii_eq_fold(unit, "day"):    return int_value(day), .Ok
-	case spell.ascii_eq_fold(unit, "dow"):
-		// 1970-01-01 was Thursday (4 where Sun=0..Sat=6).
-		dow := (days + 4) % 7
-		if dow < 0 { dow += 7 }
-		return int_value(dow), .Ok
-	case spell.ascii_eq_fold(unit, "doy"):
-		jan1 := spell.days_from_civil_i64(year, 1, 1)
-		return int_value(days - jan1 + 1), .Ok
-	case spell.ascii_eq_fold(unit, "hour"):   return int_value(hour), .Ok
-	case spell.ascii_eq_fold(unit, "minute"): return int_value(minute), .Ok
-	case spell.ascii_eq_fold(unit, "second"): return int_value(second), .Ok
-	case spell.ascii_eq_fold(unit, "epoch"):  return int_value(sec), .Ok
-	}
-	return NULL, raise_text(h, "date_part: unsupported unit '", unit, "' (supported: year, month, day, dow, doy, hour, minute, second, epoch)")
+	return int_value(val), .Ok
 }
 
 // Parses a compact duration string like `"1h30m"`, `"2d4h15s"`, `"-5m"`, `"500ms"`, `"1.5h"`

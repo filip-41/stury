@@ -1,6 +1,7 @@
 package jq
 
 import "core:math"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/query"
 
 // Statistics over arrays of numbers: the sum, the mean, the population variance and deviation, quantiles, and how often
@@ -137,30 +138,10 @@ quantile :: proc(h: ^query.Heap, v: query.Value, p: query.Value) -> (res: query.
 // one before it, in the order `compare_numbers` has (NaN first).
 @(private = "file")
 select_nth :: proc(h: ^query.Heap, xs: []query.Value, k: int) {
-	lo, hi := 0, len(xs) - 1
-	for lo < hi {
-		mid := lo + (hi - lo) / 2
-		if query.compare_numbers(h, xs[mid], xs[lo]) < 0 { xs[mid], xs[lo] = xs[lo], xs[mid] }
-		if query.compare_numbers(h, xs[hi], xs[lo]) < 0  { xs[hi], xs[lo] = xs[lo], xs[hi] }
-		if query.compare_numbers(h, xs[hi], xs[mid]) < 0 { xs[hi], xs[mid] = xs[mid], xs[hi] }
-		pivot := xs[mid]
-		i, j := lo, hi
-		for i <= j {
-			for query.compare_numbers(h, xs[i], pivot) < 0 { i += 1 }
-			for query.compare_numbers(h, xs[j], pivot) > 0 { j -= 1 }
-			if i <= j {
-				xs[i], xs[j] = xs[j], xs[i]
-				i, j = i + 1, j - 1
-			}
-		}
-		if k <= j {
-			hi = j
-		} else if k >= i {
-			lo = i
-		} else {
-			return
-		}
+	cmp :: #force_inline proc(a, b: query.Value, raw: rawptr) -> int {
+		return query.compare_numbers((^query.Heap)(raw), a, b)
 	}
+	_ = base_sort.introselect_by(xs, k, h, cmp)
 }
 
 // The median of the numbers of array `v`: its quantile at one half.

@@ -5,6 +5,7 @@ import "core:container/handle_map"
 import "core:slice"
 import base_sort "stury:lib/base/sort"
 import "core:strings"
+import "stury:lib/codec/markup"
 import "stury:lib/core/tape"
 import "stury:lib/ops/edit"
 
@@ -252,7 +253,7 @@ verify_subtree_counts :: proc(ov: ^Overlay, built: ^tape.Document, a, b: tape.No
 					}
 				case .Object:
 					if bn.kind != .Object { return false }
-					cb, cerr := collect_children_pairs(built, nb, sc)
+					cb, cerr := markup.collect_children_pairs(built, nb, sc)
 					if cerr != nil { return false }
 					bi := 0
 					for m in n.members {
@@ -333,12 +334,12 @@ expected_html_text_item :: proc(ov: ^Overlay, it: Verify_Item, follow_by_base: b
 
 @(private = "file")
 verify_container_delta :: proc(ov: ^Overlay, built: ^tape.Document, a, b: tape.Node_Index, d: ^edit.Container_Delta, stack: ^[dynamic]Verify_Work, unlinked_dirty: []tape.Node_Index, follow_by_base: bool, sc: runtime.Allocator) -> bool {
-	ca, err_a := collect_children_pairs(ov.base, a, sc)
+	ca, err_a := markup.collect_children_pairs(ov.base, a, sc)
 	if err_a != nil { return false }
-	cb: []Child_Pair
+	cb: []markup.Child_Pair
 	if built.nodes[b].kind == .Object {
 		err_b: runtime.Allocator_Error
-		cb, err_b = collect_children_pairs(built, b, sc)
+		cb, err_b = markup.collect_children_pairs(built, b, sc)
 		if err_b != nil { return false }
 	}
 	items, err_i := make([dynamic]Verify_Item, 0, len(ca) + len(d.inserted_members), sc)
@@ -628,44 +629,13 @@ has_attr_fact :: proc "contextless" (cn: ^edit.Edit_Node) -> bool {
 
 @(private = "file")
 verify_edited_attributes :: proc(orig: ^tape.Document, a: tape.Node_Index, cn: ^edit.Edit_Node, built: ^tape.Document, b: tape.Node_Index, sc: runtime.Allocator) -> bool {
-	Attr :: struct { name, val: string }
-	collect_attrs :: proc(doc: ^tape.Document, v: tape.Node_Index, sc: runtime.Allocator) -> ([dynamic]Attr, bool) {
-		out, merr := make([dynamic]Attr, 0, 4, sc)
-		if merr != nil { return nil, false }
-		for bf in tape.facts_of(doc, v) {
-			if bf.kind != .Attribute { continue }
-			kt, vt := tape.attribute(doc, bf)
-			if _, aerr := append(&out, Attr{scalar_tok_sc(doc, kt, sc), scalar_tok_sc(doc, vt, sc)}); aerr != nil { return nil, false }
-		}
-		return out, true
-	}
-	expected, ok_e := collect_attrs(orig, a, sc)
-	got, ok_g := collect_attrs(built, b, sc)
-	if !ok_e || !ok_g { return false }
+	buf, berr := make([dynamic]u8, 0, 64, sc)
+	if berr != nil { return false }
+	expected, eerr := markup.collect_doc_attrs(orig, a, &buf, sc)
+	got, gerr := markup.collect_doc_attrs(built, b, &buf, sc)
+	if eerr != nil || gerr != nil { return false }
 	html_ns := a > 0 && a != tape.ROOT && orig.nodes[a - 1].role == .Key && key_namespace(orig.nodes[a - 1]) == .Html
-	for f in cn.facts {
-		if f.kind != .Attribute { continue }
-		idx := -1
-		for it, i in expected {
-			if (ascii_fold_equal(it.name, f.attr) if html_ns else it.name == f.attr) { idx = i; break }
-		}
-		if f.deleted || len(f.values) == 0 {
-			if idx >= 0 { ordered_remove(&expected, idx) }
-		} else if idx >= 0 {
-			expected[idx].val = f.values[0]
-		} else {
-			aname := f.attr
-			if html_ns {
-				buf, lerr := make([]u8, len(f.attr), sc)
-				if lerr != nil { return false }
-				for c, ci in transmute([]u8)f.attr {
-					buf[ci] = c | 0x20 if c - 'A' < 26 else c
-				}
-				aname = string(buf)
-			}
-			if _, aerr := append(&expected, Attr{aname, f.values[0]}); aerr != nil { return false }
-		}
-	}
+	if markup.apply_attr_fact_edits(&expected, cn.facts[:], html_ns, sc) != nil { return false }
 	if len(expected) != len(got) { return false }
 	for i in 0 ..< len(expected) { if expected[i] != got[i] { return false } }
 	return true

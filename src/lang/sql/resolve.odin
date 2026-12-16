@@ -199,136 +199,44 @@ record_ref_var :: proc(a: ^Analyzer, name: string) {
 	}
 }
 
-@(private = "file")
-table_ref_uses_cte :: proc(tbl: ^Table_Ref, target_idx: int, depth: int, max_depth: int) -> bool {
-	if tbl == nil || depth > max_depth {
-		return false
-	}
-	switch tbl.source {
-	case .Cte:
-		return tbl.cte_idx == target_idx
-	case .Subquery:
-		return stmt_uses_cte(tbl.subquery, target_idx, include_branches = true, depth = depth + 1, max_depth = max_depth)
-	case .Embed:
-		return table_ref_uses_cte(tbl.embed_src, target_idx, depth + 1, max_depth)
-	case .Pivot:
-		if tbl.pivot == nil { return false }
-		if table_ref_uses_cte(tbl.pivot.input, target_idx, depth + 1, max_depth) { return true }
-		if expr_uses_cte(tbl.pivot.on_expr, target_idx, depth + 1, max_depth) { return true }
-		for ii in tbl.pivot.in_items {
-			if expr_uses_cte(ii.expr, target_idx, depth + 1, max_depth) { return true }
-		}
-		for pa in tbl.pivot.aggs {
-			if expr_uses_cte(pa.expr, target_idx, depth + 1, max_depth) { return true }
-		}
-		for ge in tbl.pivot.group_by {
-			if expr_uses_cte(ge, target_idx, depth + 1, max_depth) { return true }
-		}
-		return false
-	case .Unpivot:
-		return tbl.unpivot != nil && table_ref_uses_cte(tbl.unpivot.input, target_idx, depth + 1, max_depth)
-	case .Describe, .Summarize:
-		return table_ref_uses_cte(tbl.meta_src, target_idx, depth + 1, max_depth)
-	case .Unnest:
-		return expr_uses_cte(tbl.unnest_expr, target_idx, depth + 1, max_depth)
-	case .Main, .Aux:
-		return false
-	}
-	return false
-}
-
-@(private = "file")
-expr_uses_cte :: proc(e: ^Expr, target_idx: int, depth: int, max_depth: int) -> bool {
-	if e == nil || depth > max_depth {
-		return false
-	}
-	switch e.kind {
-	case .Literal, .Param, .Path:
-		return false
-	case .Unary, .Is_Null, .Is_Bool, .Cast, .Embed, .Array_Embed, .Exists_Embed:
-		return expr_uses_cte(e.a, target_idx, depth + 1, max_depth)
-	case .Binary, .Like:
-		return expr_uses_cte(e.a, target_idx, depth + 1, max_depth) || expr_uses_cte(e.b, target_idx, depth + 1, max_depth)
-	case .Between:
-		return expr_uses_cte(e.a, target_idx, depth + 1, max_depth) ||
-			expr_uses_cte(e.b, target_idx, depth + 1, max_depth) ||
-			expr_uses_cte(e.c, target_idx, depth + 1, max_depth)
-	case .In_List:
-		if expr_uses_cte(e.a, target_idx, depth + 1, max_depth) { return true }
-		for item in e.list {
-			if expr_uses_cte(item, target_idx, depth + 1, max_depth) { return true }
-		}
-		return false
-	case .Case:
-		if expr_uses_cte(e.a, target_idx, depth + 1, max_depth) || expr_uses_cte(e.b, target_idx, depth + 1, max_depth) {
-			return true
-		}
-		for w in e.whens {
-			if expr_uses_cte(w.cond, target_idx, depth + 1, max_depth) || expr_uses_cte(w.then, target_idx, depth + 1, max_depth) {
-				return true
-			}
-		}
-		return false
-	case .Call:
-		for arg in e.list {
-			if expr_uses_cte(arg, target_idx, depth + 1, max_depth) { return true }
-		}
-		if e.over != nil {
-			for pe in e.over.partition_by {
-				if expr_uses_cte(pe, target_idx, depth + 1, max_depth) { return true }
-			}
-			for oi in e.over.order_by {
-				if expr_uses_cte(oi.expr, target_idx, depth + 1, max_depth) { return true }
-			}
-			if expr_uses_cte(e.over.frame_start.expr, target_idx, depth + 1, max_depth) { return true }
-			if expr_uses_cte(e.over.frame_end.expr, target_idx, depth + 1, max_depth) { return true }
-		}
-		return false
-	case .Subquery, .Exists_Subquery:
-		return stmt_uses_cte(e.subquery, target_idx, include_branches = true, depth = depth + 1, max_depth = max_depth)
-	case .In_Subquery:
-		return expr_uses_cte(e.a, target_idx, depth + 1, max_depth) ||
-			stmt_uses_cte(e.subquery, target_idx, include_branches = true, depth = depth + 1, max_depth = max_depth)
-	}
-	return false
-}
-
 @(private)
 stmt_uses_cte :: proc(stmt: ^Select_Stmt, target_idx: int, include_branches: bool, depth := 0, max_depth := DEFAULT_MAX_DEPTH) -> bool {
-	if stmt == nil || depth > max_depth {
-		return false
+	Cte_Use_Ctx :: struct {
+		target_idx: int,
+		depth:      int,
+		walker:     ^Stmt_Walker,
 	}
-	for cte in stmt.ctes {
-		if stmt_uses_cte(cte.query, target_idx, include_branches = true, depth = depth + 1, max_depth = max_depth) {
-			return true
+	ctx := Cte_Use_Ctx{target_idx = target_idx}
+	on_table :: proc(tbl: ^Table_Ref, _: ^Select_Stmt, _: bool, _: int, raw: rawptr) -> (hit, stop: bool) {
+		if tbl.source == .Cte {
+			return tbl.cte_idx == (^Cte_Use_Ctx)(raw).target_idx, true
 		}
+		return false, false
 	}
-	if table_ref_uses_cte(&stmt.from, target_idx, depth, max_depth) {
-		return true
-	}
-	for &j in stmt.joins {
-		if table_ref_uses_cte(&j.table, target_idx, depth, max_depth) { return true }
-		if expr_uses_cte(j.on, target_idx, depth + 1, max_depth) { return true }
-	}
-	for item in stmt.items {
-		if item.kind == .Expr && expr_uses_cte(item.expr, target_idx, depth + 1, max_depth) { return true }
-	}
-	if expr_uses_cte(stmt.where_expr, target_idx, depth + 1, max_depth) { return true }
-	for ge in stmt.group_by {
-		if expr_uses_cte(ge, target_idx, depth + 1, max_depth) { return true }
-	}
-	if expr_uses_cte(stmt.having, target_idx, depth + 1, max_depth) { return true }
-	for oi in stmt.order_by {
-		if oi.ordinal == 0 && expr_uses_cte(oi.expr, target_idx, depth + 1, max_depth) { return true }
-	}
-	if include_branches {
-		for br in stmt.set_branches {
-			if stmt_uses_cte(br.stmt, target_idx, include_branches = true, depth = depth + 1, max_depth = max_depth) {
-				return true
+	on_expr :: proc(e: ^Expr, _: ^Select_Stmt, d: int, raw: rawptr) -> bool {
+		c := (^Cte_Use_Ctx)(raw)
+		c.depth = d
+		pred :: proc(node: ^Expr, p: rawptr) -> (hit, stop: bool) {
+			cc := (^Cte_Use_Ctx)(p)
+			#partial switch node.kind {
+			case .Subquery, .Exists_Subquery:
+				return stmt_walk(cc.walker, node.subquery, include_branches = true, depth = cc.depth + 1), true
+			case .In_Subquery:
+				return stmt_walk(cc.walker, node.subquery, include_branches = true, depth = cc.depth + 1), false
 			}
+			return false, false
 		}
+		return expr_any(e, pred, c, c.walker.max_depth, on_depth = false, depth = d)
 	}
-	return false
+	w := Stmt_Walker{
+		ctx       = &ctx,
+		max_depth = max_depth,
+		on_depth  = false,
+		on_table  = on_table,
+		on_expr   = on_expr,
+	}
+	ctx.walker = &w
+	return stmt_walk(&w, stmt, include_branches = include_branches, depth = depth)
 }
 
 @(private = "file")

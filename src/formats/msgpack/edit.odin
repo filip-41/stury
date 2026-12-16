@@ -261,14 +261,14 @@ parse_tag_override :: proc(dropped: ^tape.Facts, n: ^edit.Edit_Node) -> (mode: T
 	has_num, has_tag := false, false
 	num_fo, tag_fo: edit.Fact_Override
 	for f in n.facts {
-		switch f.kind {
+		#partial switch f.kind {
 		case .Tag_Number:
 			has_num = true
 			num_fo = f
 		case .Tag:
 			has_tag = true
 			tag_fo = f
-		case .Comment, .Comment_Inline, .Comment_Foot, .Anchor, .Alias, .Instruction, .Instruction_Foot, .Doctype, .Directive, .Attribute, .Namespace, .Template_Syntax, .Style, .Name, .Content, .Formula, .Merge, .Hidden, .Absent, .Link, .Table, .Defined_Name, .Auto_Filter:
+		case:
 			if !f.deleted {
 				dropped^ += {f.kind}
 			}

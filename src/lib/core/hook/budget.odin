@@ -388,3 +388,40 @@ when !SINGLE_THREADED_WASM {
 		return block, err
 	}
 }
+
+// An allocator over `backing` that latches `refused` on the first failed or short alloc/resize, and fails subsequent
+// alloc/resize requests immediately with `.Out_Of_Memory` while forwarding frees cleanly.
+Refused_Gate :: struct {
+	backing: runtime.Allocator,
+	refused: bool,
+}
+
+@(require_results)
+refused_gate :: #force_inline proc "contextless" (g: ^Refused_Gate) -> runtime.Allocator {
+	return {refused_gate_proc, g}
+}
+
+@(private = "file", optimization_mode = "favor_size")
+refused_gate_proc :: proc(
+	data: rawptr,
+	mode: runtime.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	loc := #caller_location,
+) -> ([]byte, runtime.Allocator_Error) {
+	g := (^Refused_Gate)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if g.refused {
+			return nil, .Out_Of_Memory
+		}
+		res, err := g.backing.procedure(g.backing.data, mode, size, alignment, old_memory, old_size, loc)
+		if err == .Out_Of_Memory || (err == nil && size > 0 && len(res) < size) {
+			g.refused = true
+			return nil, .Out_Of_Memory
+		}
+		return res, err
+	}
+	return g.backing.procedure(g.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}

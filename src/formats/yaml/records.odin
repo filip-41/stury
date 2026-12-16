@@ -174,7 +174,7 @@ yaml_record_walk :: proc(
 					r.err, r.at = verr, .Done
 					return
 				}
-				walked.res = record_refusal(err)
+				walked.res = build.record_refusal(err)
 				walked.hi = plain_end if plain_found && plain_end > lo else u64(len(r.src))
 				walked.ok = true
 				r.pos = walked.hi
@@ -195,19 +195,6 @@ yaml_record_walk :: proc(
 	r.pos = end_pos
 	r.at = .After if r.pos < n || streaming else .Done
 	return
-}
-
-@(private)
-record_refusal :: proc "contextless" (err: tape.Error) -> hook.Walk_Result {
-	if e, ok := err.(tape.Exceeded); ok {
-		#partial switch e.kind {
-		case .Depth:          return hook.walk_result(e.at, hook.WALK_TOO_DEEP)
-		case .Steps:          return hook.walk_result(e.at, hook.WALK_STEPS)
-		case .Expansion:      return hook.walk_result(e.at, hook.WALK_EXPANSION)
-		case .Nodes, .Memory: return hook.walk_result(e.at, hook.WALK_NO_MEMORY)
-		}
-	}
-	return hook.walk_result(0, hook.WALK_NO_MEMORY)
 }
 
 @(private)

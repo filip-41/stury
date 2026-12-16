@@ -8,6 +8,7 @@ import "core:math"
 import "core:os"
 import "core:slice"
 import "stury:engine"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:stury"
@@ -1005,19 +1006,44 @@ build_slot_value :: proc(
 }
 
 @(private = "file")
-sort_reservoir_by_seq :: proc "contextless" (slots: []Sample_Slot) {
-	n := len(slots)
-	for gap := n / 2; gap > 0; gap /= 2 {
-		for i := gap; i < n; i += 1 {
-			tmp := slots[i]
-			j := i
-			for j >= gap && slots[j - gap].seq > tmp.seq {
-				slots[j] = slots[j - gap]
-				j -= gap
+sample_eval_one :: proc(
+	o: ^Options, sh: ^Shared_Query_State, worker: ^Query_Worker,
+	osink: ^Out_Stream, emit: engine.Emitter, v: query.Value,
+	meta: engine.Record_Meta, disp: string, sp: engine.Spec,
+	is_slurp, has_open_err: bool, has_exec_err: ^bool,
+	stderr_w: io.Writer, alloc: runtime.Allocator,
+) -> (done: bool, stopped: bool, exit_code: int) {
+	ee: engine.Exec_Error
+	if !is_slurp && sh.lang == .Jsonpath {
+		ee = stury.session_eval_jp_value(worker, v, meta, emit)
+		query.release(&worker.h, v)
+	} else if sh.lang == .Sql {
+		ee = stury.session_eval_sql_value(worker, v, !is_slurp, meta, emit)
+		query.release(&worker.h, v)
+	} else {
+		ee = stury.session_run_jq_value(worker, &worker.run, v, meta, emit, true)
+		if ee == .Failed {
+			report_jq_record_error(sh, worker, meta, true)
+			if !is_slurp {
+				has_exec_err^ = true
+				ee = .None
 			}
-			slots[j] = tmp
+		} else {
+			stury.session_merge_outcome(&sh.session, worker, stury.order_key_of(meta), ee, true, rec_failed = false)
 		}
 	}
+	if ee == .Halted {
+		code := emit_halt_outcome(sh, worker, osink, stderr_w)
+		return true, false, flush_and_teardown(worker, osink, stderr_w, alloc, code, code == EXIT_OK && !has_open_err)
+	}
+	if osink.failed { return true, false, report_out_stream_error(osink, stderr_w) }
+	if ee == .Stopped { return false, true, EXIT_OK }
+	if ee != .None {
+		_ = out_stream_flush(osink)
+		fcode := handle_shared_result(o, sh, {err = ee}, disp, nil, sp, stderr_w, alloc)
+		return true, false, flush_and_teardown(worker, osink, stderr_w, alloc, fcode, false)
+	}
+	return false, false, EXIT_OK
 }
 
 @(private)
@@ -1216,9 +1242,10 @@ run_sampled_query :: proc(
 	}
 
 	filled := len(resv.slots)
-	sort_reservoir_by_seq(resv.slots[:filled])
+	base_sort.by(resv.slots[:filled], proc(a, b: Sample_Slot) -> bool { return a.seq < b.seq })
 
 	ex := cw_extra(worker)
+	has_exec_err := false
 	if o.slurp {
 		arr, ast := query.make_array(&worker.h, filled)
 		if ast != .Ok {
@@ -1244,103 +1271,41 @@ run_sampled_query :: proc(
 		disp := resv.slots[0].disp if filled > 0 else "<stdin>"
 		ex.file_name, ex.hook_ctx.file_path, ex.hook_ctx.line_number = disp, disp, 1
 		meta := engine.Record_Meta{file_index = 0, file_path = disp, record_index = 0}
-		ee: engine.Exec_Error
-		if sh.lang == .Sql {
-			ee = stury.session_eval_sql_value(worker, arr, false, meta, emit)
-			query.release(&worker.h, arr)
-			if ee == .None && sh.sql_prog != nil && sh.sql_prog.exec_mode == .Pipeline {
-				if cfg.to_tabular && !ensure_tab_writer(o, cfg, worker, osink, alloc) {
-					return flush_and_teardown(worker, osink, stderr_w, alloc, EXIT_RUNTIME, false)
+		if done, _, rc := sample_eval_one(o, sh, worker, osink, emit, arr, meta, disp, engine.spec_of_id(.Json), true, has_open_err, &has_exec_err, stderr_w, alloc); done {
+			return rc
+		}
+	} else {
+		for i in 0 ..< filled {
+			slot := &resv.slots[i]
+			v, vok := build_slot_value(slot, &worker.h, stderr_w, alloc, o.with_attrs)
+			if !vok {
+				if o.skip_bad {
+					skipped_bad += 1
+					continue
 				}
-				_, ee = stury.session_finish_sql_pipeline(worker, emit, disp)
+				return flush_and_teardown(worker, osink, stderr_w, alloc, EXIT_RUNTIME, false)
 			}
-		} else {
-			ee = stury.session_run_jq_value(worker, &worker.run, arr, meta, emit, true)
-			if ee == .Failed {
-				report_jq_record_error(sh, worker, meta, true)
-			} else {
-				stury.session_merge_outcome(&sh.session, worker, stury.order_key_of(meta), ee, true, rec_failed = false)
-			}
-		}
-		if ee == .Halted {
-			code := emit_halt_outcome(sh, worker, osink, stderr_w)
-			return flush_and_teardown(worker, osink, stderr_w, alloc, code, code == EXIT_OK && !has_open_err)
-		}
-		if osink.failed { return report_out_stream_error(osink, stderr_w) }
-		if ee != .None && ee != .Stopped {
-			_ = out_stream_flush(osink)
-			fcode := handle_shared_result(o, sh, {err = ee}, disp, nil, engine.spec_of_id(.Json), stderr_w, alloc)
-			return flush_and_teardown(worker, osink, stderr_w, alloc, fcode, false)
-		}
-		had_bad := skipped_bad > 0
-		if had_bad && stderr_w.procedure != nil {
-			fmt.wprintf(stderr_w, "stury: %d bad record%s skipped\n", skipped_bad, "" if skipped_bad == 1 else "s")
-		}
-		flush_end := !has_open_err && !(qw != nil && qw.write_failed)
-		if tcode := finish_query_writers(worker, osink, stderr_w, alloc, flush_render = flush_end); tcode != EXIT_OK {
-			if osink.failed || !out_stream_flush(osink) { return report_out_stream_error(osink, stderr_w) }
-			return tcode
-		}
-		if !out_stream_flush(osink) { return report_out_stream_error(osink, stderr_w) }
-		if has_open_err || (qw != nil && qw.write_failed) { return EXIT_USAGE }
-		if had_bad {
-			rctx_set_commit_on_skip_bad(rctx)
-			return EXIT_RUNTIME
-		}
-		return finalize_shared_status(o, sh, osink, stderr_w)
-	}
-
-	has_exec_err := false
-	for i in 0 ..< filled {
-		slot := &resv.slots[i]
-		v, vok := build_slot_value(slot, &worker.h, stderr_w, alloc, o.with_attrs)
-		if !vok {
-			if o.skip_bad {
-				skipped_bad += 1
-				continue
-			}
-			return flush_and_teardown(worker, osink, stderr_w, alloc, EXIT_RUNTIME, false)
-		}
-		ex.file_name, ex.hook_ctx.file_path, ex.hook_ctx.line_number = slot.disp, slot.disp, slot.line_no
-		meta := engine.Record_Meta{file_index = slot.file_idx, file_path = slot.disp, record_index = u64(i)}
-		ee: engine.Exec_Error
-		if sh.lang == .Jsonpath {
-			ee = stury.session_eval_jp_value(worker, v, meta, emit)
-			query.release(&worker.h, v)
-		} else if sh.lang == .Sql {
-			ee = stury.session_eval_sql_value(worker, v, true, meta, emit)
-			query.release(&worker.h, v)
-		} else {
-			ee = stury.session_run_jq_value(worker, &worker.run, v, meta, emit, true)
-			if ee == .Failed {
-				report_jq_record_error(sh, worker, meta, true)
-				has_exec_err = true
-				ee = .None
-			} else {
-				stury.session_merge_outcome(&sh.session, worker, stury.order_key_of(meta), ee, true, rec_failed = false)
-			}
-		}
-		if ee == .Halted {
-			code := emit_halt_outcome(sh, worker, osink, stderr_w)
-			return flush_and_teardown(worker, osink, stderr_w, alloc, code, code == EXIT_OK && !has_open_err)
-		}
-		if osink.failed { return report_out_stream_error(osink, stderr_w) }
-		if ee == .Stopped {
-			break
-		}
-		if ee != .None {
-			_ = out_stream_flush(osink)
-			fcode := handle_shared_result(o, sh, {err = ee}, slot.disp, nil, slot.sp, stderr_w, alloc)
-			return flush_and_teardown(worker, osink, stderr_w, alloc, fcode, false)
+			ex.file_name, ex.hook_ctx.file_path, ex.hook_ctx.line_number = slot.disp, slot.disp, slot.line_no
+			meta := engine.Record_Meta{file_index = slot.file_idx, file_path = slot.disp, record_index = u64(i)}
+			done, stopped, rc := sample_eval_one(o, sh, worker, osink, emit, v, meta, slot.disp, slot.sp, false, has_open_err, &has_exec_err, stderr_w, alloc)
+			if done { return rc }
+			if stopped { break }
 		}
 	}
 
-	if o.sql && sh.sql_prog != nil && sh.sql_prog.exec_mode == .Pipeline && !has_open_err && !has_exec_err && !osink.failed {
+	if sh.lang == .Sql && sh.sql_prog != nil && sh.sql_prog.exec_mode == .Pipeline && (o.slurp || (!has_open_err && !has_exec_err)) && !osink.failed {
 		if cfg.to_tabular && !ensure_tab_writer(o, cfg, worker, osink, alloc) {
+			if o.slurp { return flush_and_teardown(worker, osink, stderr_w, alloc, EXIT_RUNTIME, false) }
 			has_exec_err = true
 		} else {
 			wfn := ex.file_name if ex != nil else ""
-			if _, fee := stury.session_finish_sql_pipeline(worker, emit, wfn); fee != .None && fee != .Stopped {
+			_, fee := stury.session_finish_sql_pipeline(worker, emit, wfn)
+			if fee == .Halted {
+				code := emit_halt_outcome(sh, worker, osink, stderr_w)
+				return flush_and_teardown(worker, osink, stderr_w, alloc, code, code == EXIT_OK && !has_open_err)
+			}
+			if osink.failed { return report_out_stream_error(osink, stderr_w) }
+			if fee != .None && fee != .Stopped {
 				_ = out_stream_flush(osink)
 				fcode := handle_shared_result(o, sh, {err = fee}, wfn if wfn != "" else "<sql>", nil, engine.spec_of_id(.Json), stderr_w, alloc)
 				return flush_and_teardown(worker, osink, stderr_w, alloc, fcode, false)

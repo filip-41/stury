@@ -4,6 +4,7 @@ package schema
 
 import "base:runtime"
 import "core:mem"
+import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/schema/check"
 import "stury:lib/schema/rules"
@@ -76,8 +77,8 @@ compare :: proc(old, new: ^rules.Description, opts := Compare_Options{}, allocat
 	}
 	// The proofs read a refused allocation as a smaller list, which can prove an inclusion that does not hold, so any
 	// refusal fails the comparison.
-	noted := Noted{backing = allocator}
-	r, err = compare_noted(old, new, opts, allocator, {noted_proc, &noted})
+	noted := hook.Refused_Gate{backing = allocator}
+	r, err = compare_noted(old, new, opts, allocator, hook.refused_gate(&noted))
 	if err == nil && noted.refused {
 		comparison_destroy(&r)
 		return {}, .Out_Of_Memory

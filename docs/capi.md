@@ -41,7 +41,7 @@ uint32_t    stury_abi_version(void); /* returns STURY_ABI_VERSION (1) */
 `libstury` holds no global mutable state and never panics across FFI boundaries; every entry point checks `NULL` pointers, format IDs, and length overflow.
 
 - **Caller arena (`stury_arena_t`)**: Created with `stury_arena_new()`, reused with `stury_arena_reset(a)`, and destroyed with `stury_arena_free(a)`.
-  - Output byte buffers returned by `stury_write`, `stury_write_ex`, `stury_convert`, `stury_fmt_range`, `stury_overlay_commit`, `stury_overlay_commit_ex`, `stury_inspect`, `stury_doc_page_json`, `stury_schema_check_errors`, `stury_schema_infer`, `stury_schema_diff`, `stury_diff`, `stury_zstd_decompress`, and `stury_zstd_compress` are allocated inside `a` and remain valid until `stury_arena_reset(a)` or `stury_arena_free(a)`. These buffer-producing calls require a non-`NULL` arena.
+  - Output byte buffers returned by `stury_write`, `stury_write_ex`, `stury_convert`, `stury_fmt_range`, `stury_overlay_commit`, `stury_overlay_commit_ex`, `stury_inspect`, `stury_schema_check_errors`, `stury_schema_infer`, `stury_schema_diff`, `stury_diff`, `stury_zstd_decompress`, and `stury_zstd_compress` are allocated inside `a` and remain valid until `stury_arena_reset(a)` or `stury_arena_free(a)`. These buffer-producing calls require a non-`NULL` arena.
   - Formatted error messages (`stury_err_t.message`) are also copied into `a`. On all calls other than the buffer-producing calls above, passing `a == NULL` is allowed and falls back to static NUL-terminated error strings.
 - **Independent handles (`stury_doc_t`, `stury_overlay_t`, `stury_schema_t`, `stury_jq_t`, `stury_jsonpath_t`, `stury_sql_t`, `stury_xpath_t`, `stury_html_rewriter_t`, `stury_zstd_dict_t`)**: Allocated on the library allocator and freed independently with their matching `*_free` function. Calling `stury_arena_reset(a)` or `stury_arena_free(a)` never invalidates these handles.
 - **Borrowing contracts**:
@@ -176,7 +176,7 @@ Returned by `stury_format_facts(fmt)`, `stury_doc_facts(doc)`, and the optional 
 - **Version**: `stury_version`, `stury_abi_version`
 - **Arena**: `stury_arena_new`, `stury_arena_reset`, `stury_arena_free`
 - **Formats**: `stury_format_by_name`, `stury_format_of_path`, `stury_format_detect`, `stury_format_caps`, `stury_format_facts`
-- **Documents, inspection, pagination, & conversion**: `stury_validate`, `stury_build`, `stury_build_ex`, `stury_inspect`, `stury_doc_free`, `stury_doc_facts`, `stury_doc_node_count`, `stury_doc_page_json`, `stury_write`, `stury_write_ex`, `stury_convert`, `stury_fmt_range` (formats only the minimal syntax node(s) covering a 1-based half-open line:col range `[start_line:start_col, end_line:end_col)` and splices the result back into `src`, taking an optional `const stury_fmt_opts_t *opts` with `indent`, `compact`, `tab`, `sort_keys`, `ascii`, and `budget`), `stury_diff`
+- **Documents, inspection, & conversion**: `stury_validate`, `stury_build`, `stury_build_ex`, `stury_inspect`, `stury_doc_free`, `stury_doc_facts`, `stury_doc_node_count`, `stury_write`, `stury_write_ex`, `stury_convert`, `stury_fmt_range` (formats only the minimal syntax node(s) covering a 1-based half-open line:col range `[start_line:start_col, end_line:end_col)` and splices the result back into `src`, taking an optional `const stury_fmt_opts_t *opts` with `indent`, `compact`, `tab`, `sort_keys`, `ascii`, and `budget`), `stury_diff`
 - **Schemas (JSON Schema Drafts 4–2020-12, SQL DDL, XSD, DTD)**: `stury_schema_compile`, `stury_schema_compile_ex`, `stury_schema_free`, `stury_schema_check`, `stury_schema_check_errors`, `stury_schema_infer`, `stury_schema_diff`
 - **Lossless overlay editing (RFC 6901 JSON Pointer paths & jq updates)**: `stury_overlay_new`, `stury_overlay_free`, `stury_overlay_set_raw`, `stury_overlay_set_string`, `stury_overlay_set_int`, `stury_overlay_set_json`, `stury_overlay_del_path` (deleting a missing path is an idempotent no-op and returns `STURY_OK`), `stury_overlay_apply_jq`, `stury_overlay_commit`, `stury_overlay_commit_ex` (pass `STURY_FORMAT_UNKNOWN` as `target` to commit in the base document's own format, or another format ID to convert the edited document)
 - **jq**: `stury_jq_compile`, `stury_jq_free`, `stury_jq_eval`, `stury_jq_eval_ex`
@@ -188,7 +188,7 @@ Returned by `stury_format_facts(fmt)`, `stury_doc_facts(doc)`, and the optional 
 
 ## Extended inspection, schema, query, and editing APIs
 
-### Document inspection, extended build options, and pagination
+### Document inspection and extended build options
 
 - `stury_inspect(a, src, len, fmt, budget, &out_json, &out_json_len)`: inspects `src` and writes a compact UTF-8 JSON metadata summary (format, size, sheets/columns/row counts, facts, etc.) into `a`.
 - `stury_build_ex(a, src, len, fmt, opts, &out_doc)`: builds a `stury_doc_t` using an optional `stury_build_opts_t` (`NULL` or zero-initialized = defaults):
@@ -199,7 +199,6 @@ Returned by `stury_format_facts(fmt)`, `stury_doc_facts(doc)`, and the optional 
   - `header_row`: 1-based worksheet header row (`0` = default/first).
   - `csv_delim`: delimiter byte for CSV/TSV (`0` = format default).
   - `dups_policy`: `STURY_DUPS_DEFAULT` (`0`), `STURY_DUPS_LAST` (`1`), `STURY_DUPS_FIRST` (`2`), `STURY_DUPS_ALL` (`3`), `STURY_DUPS_REFUSE` (`4`), or `STURY_DUPS_GROUP` (`5`).
-- `stury_doc_page_json(a, doc, offset, limit, flags, &out_json, &out_json_len, &out_total_rows)`: serializes a paginated UTF-8 JSON view `{"total_rows":N,"offset":O,"limit":L,"headers":[...],"rows":[...],"cell_facts"?:{...}}` into `a` (`limit == 0` defaults to `100`; non-array roots yield 1 row). Pass `STURY_PAGE_INCLUDE_FACTS` (`1u << 0`) in `flags` to include per-cell formulas, comments, and merges keyed by RFC 6901 JSON Pointer.
 - `stury_write_ex(a, doc, to, opts, &out, &out_len, &dropped)`: serializes `doc` into format `to` using an optional `stury_write_opts_t` (`NULL` or zero-initialized = compact defaults):
   - `struct_size`: `sizeof(stury_write_opts_t)` or `0`.
   - `flags`: bitmask of `STURY_WRITE_TAB` (`1u << 0`), `STURY_WRITE_SORT_KEYS` (`1u << 1`), `STURY_WRITE_ASCII` (`1u << 2`), `STURY_WRITE_NO_HEADER` (`1u << 3`), `STURY_WRITE_CRLF` (`1u << 4`), `STURY_WRITE_GROW_HEADER` (`1u << 5`), and `STURY_WRITE_ALLOW_MIXED` (`1u << 6`).

@@ -162,30 +162,51 @@ format_of_path :: proc "contextless" (path: string) -> (entry: Format_Entry, fra
 	return {}, .Single, false
 }
 
+@(private)
+Binary_Magic :: enum u8 {
+	None,
+	Parquet,
+	Arrow_File,
+	Arrow_Stream,
+	Zip,
+}
+
+@(private)
+detect_binary_magic :: proc "contextless" (src: []u8) -> Binary_Magic {
+	if len(src) >= 4 {
+		if string(src[:4]) == "PAR1" { return .Parquet }
+		if len(src) >= 6 && string(src[:6]) == "ARROW1" { return .Arrow_File }
+		if src[0] == 'P' && src[1] == 'K' && src[2] == 0x03 && src[3] == 0x04 { return .Zip }
+		if src[0] == 0xFF && src[1] == 0xFF && src[2] == 0xFF && src[3] == 0xFF { return .Arrow_Stream }
+	}
+	return .None
+}
+
 // Detects the format and framing of `src` by inspecting magic bytes, UTF-8 validity, and leading structure.
 detect_format :: proc(src: []u8, allocator := context.allocator) -> (entry: Format_Entry, framing: Framing, ok: bool) {
 	if len(src) == 0 {
 		return {}, .Single, false
 	}
-	if len(src) >= 12 && string(src[:4]) == "PAR1" && string(src[len(src) - 4:]) == "PAR1" {
-		if parquet.validate(src, .Parquet, {}, allocator) == nil {
+	switch detect_binary_magic(src) {
+	case .Parquet:
+		if len(src) >= 12 && string(src[len(src) - 4:]) == "PAR1" && parquet.validate(src, .Parquet, {}, allocator) == nil {
 			return entry_of_detect(.Parquet, .Elements)
 		}
-	}
-	if len(src) >= 16 && string(src[:6]) == "ARROW1" && string(src[len(src) - 6:]) == "ARROW1" {
-		if arrow.validate(src, .File, {}, allocator) == nil {
+	case .Arrow_File:
+		if len(src) >= 16 && string(src[len(src) - 6:]) == "ARROW1" && arrow.validate(src, .File, {}, allocator) == nil {
 			return entry_of_detect(.Arrow, .Elements)
 		}
-	}
-	if len(src) >= 12 && src[0] == 0xFF && src[1] == 0xFF && src[2] == 0xFF && src[3] == 0xFF {
-		if arrow.validate(src, .Stream, {}, allocator) == nil {
+	case .Arrow_Stream:
+		if len(src) >= 12 && arrow.validate(src, .Stream, {}, allocator) == nil {
 			return entry_of_detect(.Arrow_Stream, .Elements)
 		}
-	}
-	if len(src) >= 22 && src[0] == 'P' && src[1] == 'K' && src[2] == 0x03 && src[3] == 0x04 {
-		if sp, sok := sheet.detect(src, allocator); sok {
-			return entry_of_detect(.Xlsx if sp == .Xlsx else .Ods, .Elements)
+	case .Zip:
+		if len(src) >= 22 {
+			if sp, sok := sheet.detect(src, allocator); sok {
+				return entry_of_detect(.Xlsx if sp == .Xlsx else .Ods, .Elements)
+			}
 		}
+	case .None:
 	}
 	bom := spell.bom_length(src)
 	if bom == 0 && looks_binary_cbor(src) {
@@ -311,47 +332,62 @@ skip_leading_hash_lines :: proc "contextless" (s: []u8) -> []u8 {
 }
 
 @(private = "file")
-looks_like_hcl :: proc "contextless" (s: []u8) -> bool {
-	n := len(s)
-	p := 0
-	saw_c_comment := false
-	// Skip leading whitespace and `#`, `//`, `/* ... */` comments (even long license headers).
-	for p < n {
-		for p < n && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r') {
-			p += 1
-		}
-		if p >= n {
-			return false
-		}
-		if s[p] == '#' {
-			for p < n && s[p] != '\n' && s[p] != '\r' {
-				p += 1
-			}
+is_hcl_ident_start :: #force_inline proc "contextless" (c: u8) -> bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+@(private = "file")
+is_hcl_ident_char :: #force_inline proc "contextless" (c: u8) -> bool {
+	return is_hcl_ident_start(c) || (c >= '0' && c <= '9') || c == '-'
+}
+
+@(private = "file")
+hcl_skip_ws_comments :: proc "contextless" (s: []u8, p, limit: int, saw_c_comment: ^bool) -> (next: int, closed: bool) {
+	i := p
+	for i < limit {
+		for i < limit && is_ascii_ws(s[i]) { i += 1 }
+		if i >= limit { return i, true }
+		if s[i] == '#' {
+			for i < limit && s[i] != '\n' && s[i] != '\r' { i += 1 }
 			continue
 		}
-		if s[p] == '/' && p + 1 < n && s[p + 1] == '/' {
-			saw_c_comment = true
-			p += 2
-			for p < n && s[p] != '\n' && s[p] != '\r' {
-				p += 1
-			}
+		if s[i] == '/' && i + 1 < limit && s[i + 1] == '/' {
+			saw_c_comment^ = true
+			i += 2
+			for i < limit && s[i] != '\n' && s[i] != '\r' { i += 1 }
 			continue
 		}
-		if s[p] == '/' && p + 1 < n && s[p + 1] == '*' {
-			saw_c_comment = true
-			p += 2
-			for p + 1 < n && !(s[p] == '*' && s[p + 1] == '/') {
-				p += 1
-			}
-			if p + 1 >= n {
-				return false
-			}
-			p += 2
+		if s[i] == '/' && i + 1 < limit && s[i + 1] == '*' {
+			saw_c_comment^ = true
+			i += 2
+			for i + 1 < limit && !(s[i] == '*' && s[i + 1] == '/') { i += 1 }
+			if i + 1 >= limit { return limit, false }
+			i += 2
 			continue
 		}
 		break
 	}
-	if p >= n || s[p] == '{' || s[p] == '[' {
+	return i, true
+}
+
+@(private = "file")
+hcl_skip_line_quote :: proc "contextless" (s: []u8, p, limit: int) -> (next: int, closed: bool) {
+	i := p + 1
+	for i < limit && s[i] != '"' && s[i] != '\n' && s[i] != '\r' {
+		if s[i] == '\\' && i + 1 < limit { i += 2; continue }
+		i += 1
+	}
+	if i < limit && s[i] == '"' { return i + 1, true }
+	return i, false
+}
+
+@(private = "file")
+looks_like_hcl :: proc "contextless" (s: []u8) -> bool {
+	n := len(s)
+	saw_c_comment := false
+	// Skip leading whitespace and `#`, `//`, `/* ... */` comments (even long license headers).
+	p, closed := hcl_skip_ws_comments(s, 0, n, &saw_c_comment)
+	if !closed || p >= n || s[p] == '{' || s[p] == '[' {
 		return false
 	}
 
@@ -359,62 +395,31 @@ looks_like_hcl :: proc "contextless" (s: []u8) -> bool {
 	// dotenv comments/strings/templates never triggers a false positive.
 	limit := min(n, p + 4096)
 	for p < limit {
-		for p < limit && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r') {
-			p += 1
-		}
-		if p >= limit {
-			break
-		}
-		if s[p] == '#' {
+		p, _ = hcl_skip_ws_comments(s, p, limit, &saw_c_comment)
+		if p >= limit { break }
+		if !is_hcl_ident_start(s[p]) {
 			for p < limit && s[p] != '\n' && s[p] != '\r' { p += 1 }
 			continue
 		}
-		if s[p] == '/' && p + 1 < limit && s[p + 1] == '/' {
-			saw_c_comment = true
-			for p < limit && s[p] != '\n' && s[p] != '\r' { p += 1 }
-			continue
-		}
-		if s[p] == '/' && p + 1 < limit && s[p + 1] == '*' {
-			saw_c_comment = true
-			p += 2
-			for p + 1 < limit && !(s[p] == '*' && s[p + 1] == '/') { p += 1 }
-			p = min(p + 2, limit)
-			continue
-		}
-		c := s[p]
-		is_ident_start := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
-		if !is_ident_start {
-			for p < limit && s[p] != '\n' && s[p] != '\r' { p += 1 }
-			continue
-		}
-		for p < limit && ((s[p] >= 'a' && s[p] <= 'z') || (s[p] >= 'A' && s[p] <= 'Z') || (s[p] >= '0' && s[p] <= '9') || s[p] == '_' || s[p] == '-') {
-			p += 1
-		}
-		for p < limit && (s[p] == ' ' || s[p] == '\t') { p += 1 }
-		if p >= limit {
-			break
-		}
+		for p < limit && is_hcl_ident_char(s[p]) { p += 1 }
+		for p < limit && is_hws(s[p]) { p += 1 }
+		if p >= limit { break }
 		if s[p] == '=' {
 			p += 1
-			for p < limit && (s[p] == ' ' || s[p] == '\t') { p += 1 }
+			for p < limit && is_hws(s[p]) { p += 1 }
 			if p < limit {
 				if saw_c_comment || s[p] == '{' || (s[p] == '<' && p + 1 < limit && s[p + 1] == '<') {
 					return true
 				}
 				if p + 4 <= limit && string(s[p : p + 4]) == "null" &&
-					(p + 4 == limit || s[p + 4] == ' ' || s[p + 4] == '\t' || s[p + 4] == '\n' || s[p + 4] == '\r' || s[p + 4] == '#' || s[p + 4] == '/') {
+					(p + 4 == limit || is_ascii_ws(s[p + 4]) || s[p + 4] == '#' || s[p + 4] == '/') {
 					return true
 				}
 			}
 			// Skip remainder of this attribute value line, ignoring string contents.
 			for p < limit && s[p] != '\n' && s[p] != '\r' {
 				if s[p] == '"' {
-					p += 1
-					for p < limit && s[p] != '"' && s[p] != '\n' && s[p] != '\r' {
-						if s[p] == '\\' && p + 1 < limit { p += 2; continue }
-						p += 1
-					}
-					if p < limit && s[p] == '"' { p += 1 }
+					p, _ = hcl_skip_line_quote(s, p, limit)
 					continue
 				}
 				if s[p] == '#' || (s[p] == '/' && p + 1 < limit && s[p + 1] == '/') {
@@ -428,29 +433,16 @@ looks_like_hcl :: proc "contextless" (s: []u8) -> bool {
 		}
 		// Block header candidate: `<ident> ( <ident> | "..." )* {` on one line.
 		for p < limit && s[p] != '\n' && s[p] != '\r' {
-			if s[p] == '{' {
-				return true
-			}
-			if s[p] == ' ' || s[p] == '\t' {
-				p += 1
-				continue
-			}
+			if s[p] == '{' { return true }
+			if is_hws(s[p]) { p += 1; continue }
 			if s[p] == '"' {
-				p += 1
-				for p < limit && s[p] != '"' && s[p] != '\n' && s[p] != '\r' {
-					if s[p] == '\\' && p + 1 < limit { p += 2; continue }
-					p += 1
-				}
-				if p < limit && s[p] == '"' {
-					p += 1
-					continue
-				}
+				q_next, q_ok := hcl_skip_line_quote(s, p, limit)
+				p = q_next
+				if q_ok { continue }
 				break
 			}
-			if (s[p] >= 'a' && s[p] <= 'z') || (s[p] >= 'A' && s[p] <= 'Z') || s[p] == '_' {
-				for p < limit && ((s[p] >= 'a' && s[p] <= 'z') || (s[p] >= 'A' && s[p] <= 'Z') || (s[p] >= '0' && s[p] <= '9') || s[p] == '_' || s[p] == '-') {
-					p += 1
-				}
+			if is_hcl_ident_start(s[p]) {
+				for p < limit && is_hcl_ident_char(s[p]) { p += 1 }
 				continue
 			}
 			break
@@ -521,11 +513,6 @@ detect_toml :: proc(src: []u8, allocator: runtime.Allocator) -> (Format_Entry, F
 }
 
 @(private = "file")
-is_ascii_ws :: proc "contextless" (c: u8) -> bool {
-	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
-}
-
-@(private = "file")
 looks_binary_cbor :: proc "contextless" (src: []u8) -> bool #no_bounds_check {
 	if len(src) == 0 {
 		return false
@@ -555,18 +542,30 @@ looks_binary_cbor :: proc "contextless" (src: []u8) -> bool #no_bounds_check {
 }
 
 @(private = "file")
+valid_records_8 :: proc(
+	src: []u8,
+	framing: tape.Framing,
+	spec: $S,
+	$open_fn: proc(src: []u8, framing: tape.Framing, spec: S, opts: tape.Options, path: []tape.Step) -> $R,
+	$val_fn: proc(r: ^R, out: []tape.Record, allocator: runtime.Allocator) -> int,
+	allocator: runtime.Allocator,
+) -> bool {
+	r := open_fn(src, framing, spec, {}, nil)
+	defer tape.destroy_records(&r)
+	if r.err != nil {
+		return false
+	}
+	rec: [8]tape.Record
+	n := val_fn(&r, rec[:], allocator)
+	return n == 0 && r.err == nil && r.index > 0
+}
+
+@(private = "file")
 detect_cbor :: proc(src: []u8, allocator: runtime.Allocator) -> (Framing, bool) {
 	if cbor.validate(src, .Cbor, {}, allocator) == nil {
 		return .Single, true
 	}
-	r := cbor.records_open(src, .Concatenated, .Cbor)
-	defer tape.destroy_records(&r)
-	if r.err != nil {
-		return .Single, false
-	}
-	rec: [8]tape.Record
-	n := cbor.records_validate(&r, rec[:], allocator)
-	return .Concatenated, n == 0 && r.err == nil && r.index > 0
+	return .Concatenated, valid_records_8(src, .Concatenated, cbor.Spec.Cbor, cbor.records_open, cbor.records_validate, allocator)
 }
 
 @(private = "file")
@@ -584,17 +583,10 @@ detect_msgpack :: proc(src: []u8, allocator: runtime.Allocator) -> (Framing, boo
 	if !has_high {
 		return .Single, false
 	}
-	r := msgpack.records_open(src, .Concatenated, .Msgpack)
-	defer tape.destroy_records(&r)
-	if r.err != nil {
-		return .Single, false
-	}
-	rec: [8]tape.Record
-	n := msgpack.records_validate(&r, rec[:], allocator)
-	return .Concatenated, n == 0 && r.err == nil && r.index > 0
+	return .Concatenated, valid_records_8(src, .Concatenated, msgpack.Spec.Msgpack, msgpack.records_open, msgpack.records_validate, allocator)
 }
 
-@(private = "file")
+@(private)
 looks_like_html :: proc "contextless" (s: []u8) -> bool {
 	if len(s) >= 14 && ascii_eq_fold(string(s[:14]), "<!doctype html") {
 		return len(s) == 14 || is_ascii_ws(s[14]) || s[14] == '>'
@@ -603,6 +595,17 @@ looks_like_html :: proc "contextless" (s: []u8) -> bool {
 		return len(s) == 5 || is_ascii_ws(s[5]) || s[5] == '>' || s[5] == '/'
 	}
 	return false
+}
+
+@(private)
+starts_like_html :: proc "contextless" (s: []u8) -> bool {
+	if len(s) < 4 || s[0] != '<' {
+		return false
+	}
+	t := string(s)
+	return t[:4] == "<!--" ||
+		(len(t) >= 5 && (ascii_eq_fold(t[:5], "<html") || ascii_eq_fold(t[:5], "<head") || ascii_eq_fold(t[:5], "<meta"))) ||
+		(len(t) >= 9 && ascii_eq_fold(t[:9], "<!doctype"))
 }
 
 @(private = "file")
@@ -662,22 +665,19 @@ detect_json_family :: proc(src: []u8, allocator: runtime.Allocator) -> (entry: F
 
 @(private = "file")
 valid_json_records :: proc(src: []u8, framing: tape.Framing, spec: json.Spec, allocator: runtime.Allocator) -> bool {
-	r := json.records_open(src, framing, spec)
-	defer tape.destroy_records(&r)
-	if r.err != nil {
-		return false
-	}
-	rec: [8]tape.Record
-	n := json.records_validate(&r, rec[:], allocator)
-	return n == 0 && r.err == nil && r.index > 0
+	return valid_records_8(src, framing, spec, json.records_open, json.records_validate, allocator)
+}
+
+@(private = "file")
+is_toml_key_char :: #force_inline proc "contextless" (c: u8) -> bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'
 }
 
 @(private = "file")
 looks_like_toml :: proc "contextless" (s: []u8) -> bool {
-	line := string(s[:min(len(s), 1024)])
+	line := s[:min(len(s), 1024)]
 	in_q: u8
-	for idx := 0; idx < len(line); idx += 1 {
-		c := line[idx]
+	for c, idx in line {
 		if in_q == 0 {
 			if c == '"' || c == '\'' {
 				in_q = c
@@ -690,7 +690,7 @@ looks_like_toml :: proc "contextless" (s: []u8) -> bool {
 			in_q = 0
 		}
 	}
-	return strings.index_byte(line, '=') >= 0
+	return strings.index_byte(string(line), '=') >= 0
 }
 
 @(private = "file")
@@ -897,7 +897,7 @@ probe_toml_section_header_end :: proc "contextless" (s: []u8) -> (next_line: int
 			i += 1
 			continue
 		}
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' {
+		if is_toml_key_char(c) {
 			has_key = true
 			i += 1
 			continue
@@ -1187,7 +1187,7 @@ probe_looks_like_toml_kv_line :: proc "contextless" (s: []u8) -> bool {
 			}
 			return true
 		}
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' {
+		if is_toml_key_char(c) {
 			has_key = true
 			continue
 		}
@@ -1217,7 +1217,7 @@ probe_content_format :: proc(src: []u8, allocator := context.allocator) -> (entr
 		return {}, .Single, false
 	}
 	// 0. Binary spreadsheet archives (`PK\x03\x04`): distinguish `.xlsx` vs `.ods` via `sheet.detect`.
-	if len(src) >= 22 && src[0] == 'P' && src[1] == 'K' && src[2] == 0x03 && src[3] == 0x04 {
+	if len(src) >= 22 && detect_binary_magic(src) == .Zip {
 		if sp, ok_s := sheet.detect(src, allocator); ok_s {
 			return entry_of_detect(.Xlsx if sp == .Xlsx else .Ods, .Elements)
 		}

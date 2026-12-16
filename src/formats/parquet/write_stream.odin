@@ -391,7 +391,7 @@ stream_write_object_rows :: proc(
 					tape.destroy_children(&c)
 					return ops_write.Refused{row_at, .Partial}
 				}
-				kname, kerr := read_key_into(doc, r, c, key, &sw.text_scratch)
+				kname, kerr := ops_write.columnar_read_key_into(doc, r, c, key, &sw.text_scratch)
 				if kerr != nil {
 					tape.destroy_children(&c)
 					return kerr
@@ -552,87 +552,34 @@ stream_writer_destroy :: proc(sw: ^Stream_Writer) {
 	sw^ = {}
 }
 
-// Whole-input schema prescan for streaming writes: accumulates the buffered
-// writer's per-cell inference (`infer_object_rows`) directly into the
-// accumulator so the frozen schema matches whole-table inference by
-// construction. Any infer refusal or nested value abandons the prescan.
+// Whole-input schema prescan for streaming writes, backed by `ops_write.Columnar_Accum`.
 Schema_Accum :: struct {
-	cols:         [dynamic]Col_Infer,
-	row_vals:     [dynamic]tape.Node_Index,
-	rows_seen:    u64,
-	text_scratch: [dynamic]u8,
-	allocator:    runtime.Allocator,
+	raw: ops_write.Columnar_Accum,
 }
 
 schema_accum_init :: proc(acc: ^Schema_Accum, allocator: runtime.Allocator) {
-	acc.allocator = allocator
-	acc.cols = make([dynamic]Col_Infer, 0, 16, allocator)
-	acc.row_vals = make([dynamic]tape.Node_Index, 0, 16, allocator)
-	acc.rows_seen = 0
-	acc.text_scratch = make([dynamic]u8, 0, 256, allocator)
+	ops_write.columnar_accum_init(&acc.raw, PARQUET_FLAT_INFER_CFG, true, allocator)
 }
 
 // Accumulates one document's rows into the prescan. Returns `false` on
 // inference refusals or nested values (callers fall back buffered).
 schema_accum_add :: proc(acc: ^Schema_Accum, doc: ^tape.Document, root := tape.ROOT) -> bool {
-	a := acc.allocator
-	if doc == nil || doc.format == nil || len(doc.nodes) == 0 || u64(root) >= u64(len(doc.nodes)) {
-		return false
-	}
-	rn := doc.nodes[root]
-	if rn.role != .Value || (rn.kind >= .Array && rn.spelling & tape.CONTAINER_PARTIAL != 0) {
-		return false
-	}
-	one_row := [1]tape.Node_Index{root}
-	rows_dyn: [dynamic]tape.Node_Index
-	defer delete(rows_dyn)
-	rows: []tape.Node_Index
-	if rn.kind == .Object {
-		rows = one_row[:]
-	} else if rn.kind == .Array {
-		rd, rerr := ops_write.collect_table_rows(doc, root, a)
-		if rerr != nil {
-			return false
-		}
-		rows_dyn = rd
-		rows = rows_dyn[:]
-	} else {
-		return false
-	}
-	has_nested, ierr := infer_object_rows(doc, rows, &acc.cols, &acc.row_vals, &acc.rows_seen, &acc.text_scratch, a)
-	return ierr == nil && !has_nested
+	return ops_write.columnar_accum_add(&acc.raw, doc, root)
 }
 
 // Adds a batch of single-row documents (e.g. one `records_scan` batch) in
 // one call, reusing accumulator scratch across all of them.
 schema_accum_add_docs :: proc(acc: ^Schema_Accum, docs: []tape.Document) -> bool {
-	for &d in docs {
-		if !schema_accum_add(acc, &d) {
-			return false
-		}
-	}
-	return true
+	return ops_write.columnar_accum_add_docs(&acc.raw, docs)
 }
 
 schema_accum_finish :: proc(acc: ^Schema_Accum) -> Stream_Schema {
-	// Columns that saw only nulls default to optional INT32, mirroring infer_parquet_columns.
-	for &col in acc.cols {
-		if !col.seen {
-			col.phys = .Int32
-			col.nullable = true
-		}
+	a := acc.raw.allocator
+	cols, merr := materialize_flat_cols(acc.raw.root.children[:], a)
+	ops_write.columnar_accum_destroy(&acc.raw)
+	if merr != nil {
+		return {allocator = a}
 	}
-	a := acc.allocator
-	cols: []Col_Infer
-	if len(acc.cols) == 0 {
-		delete(acc.cols)
-	} else {
-		shrink(&acc.cols)
-		cols = acc.cols[:]
-	}
-	delete(acc.row_vals)
-	delete(acc.text_scratch)
-	acc^ = {}
 	return {cols = cols, allocator = a}
 }
 
@@ -640,12 +587,5 @@ schema_accum_destroy :: proc(acc: ^Schema_Accum) {
 	if acc == nil {
 		return
 	}
-	a := acc.allocator
-	for c in acc.cols {
-		delete(c.name, a)
-	}
-	delete(acc.cols)
-	delete(acc.row_vals)
-	delete(acc.text_scratch)
-	acc^ = {}
+	ops_write.columnar_accum_destroy(&acc.raw)
 }

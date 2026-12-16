@@ -8,6 +8,7 @@ import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "core:unicode/utf8"
+import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
@@ -42,8 +43,8 @@ error_destroy :: proc(err: Error, allocator := context.allocator) {
 // keyword as `operand` and the place in the schema as `pointer`, freed with `error_destroy(err, allocator)`.
 @(require_results, optimization_mode = "favor_size")
 write_odin :: proc(d: ^rules.Description, package_name: string, format_assert := false, allocator := context.allocator) -> (string, Error) {
-	watch := Refused_Memory{backing = allocator}
-	backing := runtime.Allocator{refused_memory_proc, &watch}
+	watch := hook.Refused_Gate{backing = allocator}
+	backing := hook.refused_gate(&watch)
 	if d == nil || d.root < 0 || int(d.root) >= len(d.nodes) {
 		return "", generated_error(.Bad_Option, "description", "empty description", nil, allocator)
 	}
@@ -96,21 +97,6 @@ write_odin :: proc(d: ^rules.Description, package_name: string, format_assert :=
 	out, cloned := strings.clone(src, allocator)
 	if cloned != nil || len(out) != len(src) { return "", runtime.Allocator_Error.Out_Of_Memory }
 	return out, nil
-}
-
-// An allocator that remembers it refused a request, so a generation that ran out of memory reports that and never a
-// refusal built from the half-made state it left.
-@(private = "file")
-Refused_Memory :: struct { backing: runtime.Allocator, refused: bool }
-
-@(private = "file", optimization_mode = "favor_size")
-refused_memory_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
-	w := (^Refused_Memory)(data)
-	out, err := w.backing.procedure(w.backing.data, mode, size, alignment, old_memory, old_size, loc)
-	if mode == .Alloc || mode == .Alloc_Non_Zeroed || mode == .Resize || mode == .Resize_Non_Zeroed {
-		if err != nil || (size > 0 && len(out) < size) { w.refused = true; return nil, .Out_Of_Memory }
-	}
-	return out, err
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -218,11 +204,11 @@ Source :: struct {
 	judged_bind:   Judged_Bind,
 	a:             runtime.Allocator,
 	backing:       runtime.Allocator,
-	memory:        ^Refused_Memory,
+	memory:        ^hook.Refused_Gate,
 }
 
 @(private = "file", optimization_mode = "favor_size")
-root_spelled :: proc(d: ^rules.Description, format_assert: bool, hint: string, a, backing: runtime.Allocator, memory: ^Refused_Memory) -> (s: Source, root: Spelled) {
+root_spelled :: proc(d: ^rules.Description, format_assert: bool, hint: string, a, backing: runtime.Allocator, memory: ^hook.Refused_Gate) -> (s: Source, root: Spelled) {
 	s = Source {
 		d = d, format_assert = format_assert, has_bytes = rules.description_uses_bytes(d),
 		a = a, backing = backing, memory = memory,

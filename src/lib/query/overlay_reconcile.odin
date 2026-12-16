@@ -427,16 +427,26 @@ reconcile_node :: proc(h: ^Heap, ov: ^edit.Overlay, target: edit.Handle, base_no
 
 // Puts the members of `target` in the order of `keys`, when they hold the same distinct keys.
 @(private = "file")
+base_child_count :: #force_inline proc "contextless" (ov: ^edit.Overlay, n: ^edit.Edit_Node) -> int {
+	if bc := edit.node_base_container(n); bc != tape.NO_NODE && uint(bc) < uint(len(ov.base.nodes)) {
+		return max(0, tape.child_count(ov.base, bc, ov.base.nodes[bc]))
+	}
+	return 0
+}
+
+@(private = "file")
+effective_slot_id :: #force_inline proc "contextless" (n_base: int, is_inserted: bool, insert_idx, base_idx: int) -> u32 {
+	return u32(n_base + insert_idx if is_inserted else base_idx)
+}
+
+@(private = "file")
 reorder_members_to :: proc(ov: ^edit.Overlay, target: edit.Handle, keys: []string, alloc: runtime.Allocator) -> edit.Error {
 	eff, owned_keys, merr := edit.effective_members(ov, target, alloc)
 	if merr != nil { return merr }
 	defer edit.destroy_effective_members(eff, owned_keys, alloc)
 	if len(eff) != len(keys) { return nil }
 	n, _ := edit.get_node(ov, target)
-	n_base := 0
-	if bc := edit.node_base_container(n); bc != tape.NO_NODE && uint(bc) < uint(len(ov.base.nodes)) {
-		n_base = max(0, tape.child_count(ov.base, bc, ov.base.nodes[bc]))
-	}
+	n_base := base_child_count(ov, n)
 	slot_of, so_err := make(map[string]u32, len(eff), alloc)
 	if so_err != nil { return so_err }
 	defer delete(slot_of)
@@ -444,7 +454,7 @@ reorder_members_to :: proc(ov: ^edit.Overlay, target: edit.Handle, keys: []strin
 		if m.key in slot_of { return nil }
 		_, slot_ptr, _, me_err := map_entry(&slot_of, m.key)
 		if me_err != nil { return me_err }
-		slot_ptr^ = u32(n_base + m.insert_idx if m.is_inserted else m.base_idx)
+		slot_ptr^ = effective_slot_id(n_base, m.is_inserted, m.insert_idx, m.base_idx)
 	}
 	order, ord_err := make([]u32, len(keys), alloc)
 	if ord_err != nil { return ord_err }
@@ -619,16 +629,13 @@ reconcile_array :: proc(h: ^Heap, ov: ^edit.Overlay, stack: ^[dynamic]Reconcile_
 				cur_eff = eff_refetched
 			}
 			n, _ := edit.get_node(ov, target)
-			n_base := 0
-			if bc := edit.node_base_container(n); bc != tape.NO_NODE && uint(bc) < uint(len(ov.base.nodes)) {
-				n_base = max(0, tape.child_count(ov.base, bc, ov.base.nodes[bc]))
-			}
+			n_base := base_child_count(ov, n)
 			order, ord_err := make([]u32, new_len, alloc)
 			if ord_err != nil { return ord_err }
 			defer delete(order, alloc)
 			for j in 0 ..< new_len {
 				e := cur_eff[match_old[j]]
-				order[j] = u32(n_base + e.insert_idx if e.is_inserted else e.base_idx)
+				order[j] = effective_slot_id(n_base, e.is_inserted, e.insert_idx, e.base_idx)
 			}
 			edit.reorder(ov, target, order) or_return
 		}
@@ -753,15 +760,12 @@ reconcile_array :: proc(h: ^Heap, ov: ^edit.Overlay, stack: ^[dynamic]Reconcile_
 				// Materialize surviving slot order so subsequent inserts address exact effective indices.
 				surv := edit.effective_elements(ov, target, alloc) or_return
 				defer delete(surv, alloc)
-				n_base := 0
-				if bc := edit.node_base_container(tn); bc != tape.NO_NODE && uint(bc) < uint(len(ov.base.nodes)) {
-					n_base = max(0, tape.child_count(ov.base, bc, ov.base.nodes[bc]))
-				}
+				n_base := base_child_count(ov, tn)
 				cur_order, co_err := make([]u32, len(surv), alloc)
 				if co_err != nil { return co_err }
 				defer delete(cur_order, alloc)
 				for se, si in surv {
-					cur_order[si] = u32(n_base + se.insert_idx if se.is_inserted else se.base_idx)
+					cur_order[si] = effective_slot_id(n_base, se.is_inserted, se.insert_idx, se.base_idx)
 				}
 				edit.reorder(ov, target, cur_order) or_return
 				use_eff_idx = true

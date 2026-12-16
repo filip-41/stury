@@ -231,7 +231,7 @@ scan_toml_sections :: proc(cx: ^Section_Cx) -> edit.Error {
 trim_trailing_fenced_comments :: proc "contextless" (src: []u8, floor_lo, end_hi: u64) -> u64 #no_bounds_check {
 	p := end_hi
 	for p > floor_lo {
-		q := toml_trim_blank_tail(src, floor_lo, p)
+		q := edit.trim_trailing_blank_lines(src, floor_lo, p)
 		c_lo := q
 		for c_lo > floor_lo {
 			ls := edit.line_start(src, c_lo - 1)
@@ -243,7 +243,7 @@ trim_trailing_fenced_comments :: proc "contextless" (src: []u8, floor_lo, end_hi
 				break
 			}
 		}
-		if c_lo == q || c_lo <= floor_lo || !toml_ends_with_blank_line(src, floor_lo, c_lo) {
+		if c_lo == q || c_lo <= floor_lo || !edit.ends_with_blank_line(src, floor_lo, c_lo) {
 			break
 		}
 		p = c_lo
@@ -297,62 +297,6 @@ collect_aot_items :: proc(cx: ^Section_Cx, path_pref: string, span_lo, span_hi: 
 	return items, nil
 }
 
-// Trims trailing blank lines inside `[lo, hi)` so insertions land directly after the last
-// member of a table instead of after the blank-line gap separating the next `[section]`.
-@(private)
-toml_trim_blank_tail :: proc "contextless" (src: []u8, lo, hi: u64) -> u64 #no_bounds_check {
-	p := hi
-	for p > lo {
-		ls := edit.line_start(src, p - 1)
-		if ls < lo {
-			break
-		}
-		q := ls
-		for q < p && (src[q] == ' ' || src[q] == '\t' || src[q] == '\r' || src[q] == '\n') {
-			q += 1
-		}
-		if q < p {
-			break
-		}
-		p = ls
-	}
-	return p
-}
-
-@(private)
-toml_ends_with_blank_line :: proc "contextless" (src: []u8, lo, pos: u64) -> bool #no_bounds_check {
-	if pos <= lo || src[pos - 1] != '\n' {
-		return false
-	}
-	ls := edit.line_start(src, pos - 1)
-	if ls < lo {
-		return false
-	}
-	for q := ls; q < pos; q += 1 {
-		if src[q] != ' ' && src[q] != '\t' && src[q] != '\r' && src[q] != '\n' {
-			return false
-		}
-	}
-	return true
-}
-
-@(private)
-toml_preceding_blank_line :: proc "contextless" (src: []u8, lo, floor: u64) -> (new_lo: u64, ok: bool) #no_bounds_check {
-	if lo <= floor || src[lo - 1] != '\n' {
-		return lo, false
-	}
-	ls := edit.line_start(src, lo - 1)
-	if ls <= floor {
-		return lo, false
-	}
-	for q := ls; q < lo; q += 1 {
-		if src[q] != ' ' && src[q] != '\t' && src[q] != '\r' && src[q] != '\n' {
-			return lo, false
-		}
-	}
-	return ls, true
-}
-
 // Coalesces contiguous deleted section spans and, when the last merged span reaches EOF
 // and `trim_tail_blank` is true, consumes a single preceding blank separator line.
 @(private)
@@ -381,7 +325,7 @@ push_deleted_section_splices :: proc(
 	if trim_tail_blank {
 		last := &merged[len(merged) - 1]
 		if last[1] == u64(len(cx.src)) {
-			if trimmed_lo, ok := toml_preceding_blank_line(cx.src, last[0], floor); ok {
+			if trimmed_lo, ok := edit.preceded_by_blank_line(cx.src, last[0], floor, strict_floor = true); ok {
 				overlaps := false
 				for s in cx.splices^ {
 					if s.lo < last[0] && s.hi > trimmed_lo {
@@ -697,10 +641,10 @@ emit_toml_aot_delta :: proc(cx: ^Section_Cx, n: ^edit.Edit_Node, fr: Section_Fra
 			is_tail = false
 		} else if len(aot_items) > 0 {
 			last := aot_items[len(aot_items) - 1]
-			pos = toml_trim_blank_tail(cx.src, last.lo, last.hi)
+			pos = edit.trim_trailing_blank_lines(cx.src, last.lo, last.hi)
 		}
 		txt := ins_texts[i]
-		if is_tail && pos > fr.span_lo && !toml_ends_with_blank_line(cx.src, fr.span_lo, pos) {
+		if is_tail && pos > fr.span_lo && !edit.ends_with_blank_line(cx.src, fr.span_lo, pos) {
 			pref := make([dynamic]u8, 0, len(cx.eol) + len(txt), cx.allocator) or_return
 			append(&pref, cx.eol) or_return
 			append(&pref, ..txt) or_return

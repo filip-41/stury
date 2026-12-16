@@ -448,8 +448,9 @@ sql_check_doc_row :: proc(h: ^Checker, doc: ^tape.Document, row_node: tape.Node_
 	return sql_eval_row_checks(h, vals, buf[:], doc.nodes[row_node].lo, row_idx)
 }
 
-@(private, cold)
-sql_check_document :: #force_no_inline proc(h: ^Checker, doc: ^tape.Document, root_node: tape.Node_Index) {
+@(private = "file")
+sql_check_rows :: proc(h: ^Checker, src: $T) {
+	IS_DOC :: T == rules.Node_Ref
 	if len(h.plan.sql_checks) == 0 || h.fatal != .None { return }
 	vals, verr := make([]Sql_Val, len(h.plan.sql_cols), h.scratch)
 	if verr != nil {
@@ -461,27 +462,34 @@ sql_check_document :: #force_no_inline proc(h: ^Checker, doc: ^tape.Document, ro
 	defer delete(vals_buf)
 
 	if h.plan.sql_row_depth == 0 {
-		_ = sql_check_doc_row(h, doc, root_node, vals, &vals_buf, -1)
+		when IS_DOC { _ = sql_check_doc_row(h, src.doc, src.node, vals, &vals_buf, -1) }
+		else        { _ = sql_check_val_row(h, src, vals, &vals_buf, -1) }
 		return
 	}
-	if doc.nodes[root_node].kind != .Array { return }
-	r := tape.Reader{doc = doc}
-	it, p, err := tape.children(r, root_node, h.scratch)
-	if err != nil {
-		h.fatal = .No_Memory
-		return
-	}
-	defer tape.destroy_children(&it)
-	if p != .Found { return }
-	idx := 0
-	for {
-		_, ch, cp := tape.next_child(r, &it)
-		if cp != .Found { break }
-		if !sql_check_doc_row(h, doc, ch, vals, &vals_buf, idx) {
-			if h.fatal != .None || h.sink == nil || h.quiet { return }
+	when IS_DOC {
+		if src.doc.nodes[src.node].kind != .Array { return }
+		r := tape.Reader{doc = src.doc}
+		it, p, err := tape.children(r, src.node, h.scratch)
+		if err != nil { h.fatal = .No_Memory; return }
+		defer tape.destroy_children(&it)
+		if p != .Found { return }
+		for idx := 0; ; idx += 1 {
+			_, ch, cp := tape.next_child(r, &it)
+			if cp != .Found { break }
+			if !sql_check_doc_row(h, src.doc, ch, vals, &vals_buf, idx) && (h.fatal != .None || h.sink == nil || h.quiet) { return }
 		}
-		idx += 1
+	} else {
+		arr, is_arr := src.([]rules.Value)
+		if !is_arr { return }
+		for el, i in arr {
+			if !sql_check_val_row(h, el, vals, &vals_buf, i) && (h.fatal != .None || h.sink == nil || h.quiet) { return }
+		}
 	}
+}
+
+@(private, cold)
+sql_check_document :: #force_no_inline proc(h: ^Checker, doc: ^tape.Document, root_node: tape.Node_Index) {
+	sql_check_rows(h, rules.Node_Ref{doc, root_node})
 }
 
 @(private = "file")
@@ -558,29 +566,9 @@ sql_check_val_row :: proc(h: ^Checker, v: rules.Value, vals: []Sql_Val, buf: ^[d
 
 @(private, cold)
 sql_check_value :: #force_no_inline proc(h: ^Checker, v: rules.Value) {
-	if len(h.plan.sql_checks) == 0 || h.fatal != .None { return }
 	if ref, is_ref := v.(rules.Node_Ref); is_ref && ref.doc != nil && uint(ref.node) < uint(len(ref.doc.nodes)) {
 		sql_check_document(h, ref.doc, ref.node)
 		return
 	}
-	vals, verr := make([]Sql_Val, len(h.plan.sql_cols), h.scratch)
-	if verr != nil {
-		h.fatal = .No_Memory
-		return
-	}
-	defer delete(vals, h.scratch)
-	vals_buf := make([dynamic]u8, h.scratch)
-	defer delete(vals_buf)
-
-	if h.plan.sql_row_depth == 0 {
-		_ = sql_check_val_row(h, v, vals, &vals_buf, -1)
-		return
-	}
-	arr, is_arr := v.([]rules.Value)
-	if !is_arr { return }
-	for el, i in arr {
-		if !sql_check_val_row(h, el, vals, &vals_buf, i) {
-			if h.fatal != .None || h.sink == nil || h.quiet { return }
-		}
-	}
+	sql_check_rows(h, v)
 }

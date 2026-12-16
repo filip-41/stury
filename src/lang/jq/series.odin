@@ -15,18 +15,23 @@ Window_Frame :: struct {
 	ring:        [dynamic]query.Value,
 }
 
-@(private)
-Moving_Avg_Frame :: struct {
-	using frame: Frame,
+@(private = "file")
+Moving_Avg_State :: struct {
 	width:       int,
-	head:        int,
 	float_count: int,
 	steps_since: u32,
-	ring:        [dynamic]query.Value,
 	sum_int:     i64,
 	sum_f64:     f64,
 	sum_exact:   query.Value,
 	mode:        Moving_Sum_Mode,
+}
+
+@(private)
+Moving_Avg_Frame :: struct {
+	using frame: Frame,
+	state:       Moving_Avg_State,
+	head:        int,
+	ring:        [dynamic]query.Value,
 }
 
 @(private)
@@ -115,6 +120,142 @@ recompute_exact_sum :: proc(h: ^query.Heap, slice_v: []query.Value) -> (mode: Mo
 		acc = nxt
 	}
 	return .Exact, 0, acc, .Ok
+}
+
+@(private = "file")
+recompute_f64_sum :: proc(slice_v: []query.Value) -> f64 {
+	s := 0.0
+	for it in slice_v {
+		s += query.as_f64(it)
+	}
+	return s
+}
+
+@(private = "file")
+moving_avg_init :: proc "contextless" (st: ^Moving_Avg_State, width: int) {
+	st^ = {width = width, sum_exact = query.int_value(0)}
+}
+
+@(private = "file")
+moving_avg_destroy :: proc(h: ^query.Heap, st: ^Moving_Avg_State) {
+	query.release(h, st.sum_exact)
+	st.sum_exact = query.ABSENT
+}
+
+@(private = "file")
+moving_avg_recompute :: proc(h: ^query.Heap, st: ^Moving_Avg_State, window: []query.Value) -> query.Status {
+	nm, ni, ex, est := recompute_exact_sum(h, window)
+	if est != .Ok {
+		return est
+	}
+	query.release(h, st.sum_exact)
+	st.mode = nm
+	st.sum_int = ni
+	st.sum_exact = ex
+	st.steps_since = 0
+	return .Ok
+}
+
+// Updates running window sum when `entering` joins and (if `has_leaving`) `leaving` leaves.
+// `window` holds the current window elements (including `entering`, excluding `leaving`) for exact recomputation.
+@(private = "file")
+moving_avg_step :: proc(
+	h: ^query.Heap,
+	st: ^Moving_Avg_State,
+	entering: query.Value,
+	has_leaving: bool,
+	leaving: query.Value,
+	window: []query.Value,
+) -> query.Status {
+	if has_leaving && leaving.kind == .Double { st.float_count -= 1 }
+	if entering.kind == .Double { st.float_count += 1 }
+	switch st.mode {
+	case .Int:
+		if entering.kind == .Int {
+			cur_i := st.sum_int
+			ok1 := true
+			if has_leaving {
+				cur_i, ok1 = i64_sub_checked(cur_i, leaving.i)
+			}
+			if ok1 {
+				if nxt, ok2 := i64_add_checked(cur_i, entering.i); ok2 {
+					st.sum_int = nxt
+					return .Ok
+				}
+			}
+			return moving_avg_recompute(h, st, window)
+		}
+		if entering.kind == .Double {
+			if has_leaving {
+				// Subtract `leaving.i` in exact `i64` before casting to `f64` to prevent >2^53 cancellation.
+				if tmp, ok1 := i64_sub_checked(st.sum_int, leaving.i); ok1 {
+					st.sum_f64 = f64(tmp) + entering.f
+				} else {
+					st.sum_f64 = recompute_f64_sum(window)
+				}
+			} else {
+				st.sum_f64 = f64(st.sum_int) + entering.f
+			}
+			st.mode = .Float
+			st.steps_since = 0
+			return .Ok
+		}
+		return moving_avg_recompute(h, st, window)
+	case .Float:
+		if st.float_count == 0 || entering.kind == .Big {
+			// All floats left the window (or a Big entered): revert to exact sum.
+			return moving_avg_recompute(h, st, window)
+		}
+		lv := query.as_f64(leaving) if has_leaving else 0.0
+		ev := query.as_f64(entering)
+		st.steps_since += 1
+		if st.steps_since >= MOVING_AVG_REFRESH_EVERY || (has_leaving && !is_finite_f64(lv)) || !is_finite_f64(st.sum_f64) {
+			st.sum_f64 = recompute_f64_sum(window)
+			st.steps_since = 0
+		} else {
+			st.sum_f64 = st.sum_f64 - lv + ev
+		}
+		return .Ok
+	case .Exact:
+		st.steps_since += 1
+		need_recomp := (has_leaving && st.float_count == 0 && leaving.kind == .Double) ||
+			(has_leaving && leaving.kind == .Double && !is_finite_f64(leaving.f)) ||
+			(st.sum_exact.kind == .Double && (!is_finite_f64(st.sum_exact.f) || st.steps_since >= MOVING_AVG_REFRESH_EVERY))
+		if need_recomp {
+			return moving_avg_recompute(h, st, window)
+		}
+		cur := query.retain(st.sum_exact)
+		if has_leaving {
+			tmp, st1 := query.num_sub(h, cur, leaving)
+			query.release(h, cur)
+			if st1 != .Ok { return st1 }
+			cur = tmp
+		}
+		nxt, st2 := query.num_add(h, cur, entering)
+		query.release(h, cur)
+		if st2 != .Ok { return st2 }
+		query.release(h, st.sum_exact)
+		st.sum_exact = nxt
+		return .Ok
+	}
+	return .Ok
+}
+
+@(private = "file", require_results)
+moving_avg_emit :: proc(h: ^query.Heap, st: ^Moving_Avg_State) -> (query.Value, query.Status) {
+	w := st.width
+	switch st.mode {
+	case .Int:
+		if st.sum_int % i64(w) == 0 {
+			return query.int_value(st.sum_int / i64(w)), .Ok
+		}
+		return query.double_value(f64(st.sum_int) / f64(w)), .Ok
+	case .Float:
+		return query.double_value(st.sum_f64 / f64(w)), .Ok
+	case .Exact:
+		return query.num_div(h, st.sum_exact, query.int_value(i64(w)))
+	}
+	return query.NULL, .Ok
 }
 
 // ---- Array Value_Fn builtins (`windows/1`, `moving_avg/1`, `deltas/0`)
@@ -209,182 +350,26 @@ array_moving_avg :: proc(m: ^Machine, v, width_v: query.Value) -> (res: query.Va
 	}
 	count := n - w + 1
 	out := query.make_array(h, count) or_return
+	defer if status != .Ok { query.release(h, out) }
 
-	mode := Moving_Sum_Mode.Int
-	sum_i := i64(0)
-	sum_f := 0.0
-	sum_ex := query.int_value(0)
-	float_count := 0
-	defer query.release(h, sum_ex)
-
-	recompute_f64 :: proc(slice_v: []query.Value) -> f64 {
-		s := 0.0
-		for it in slice_v {
-			s += query.as_f64(it)
-		}
-		return s
-	}
+	st: Moving_Avg_State
+	moving_avg_init(&st, w)
+	defer moving_avg_destroy(h, &st)
 
 	// Build initial window `[0 ..< w]`.
 	for j in 0 ..< w {
-		it := items[j]
-		if it.kind == .Double {
-			float_count += 1
-		}
-		switch mode {
-		case .Int:
-			if it.kind == .Int {
-				if nxt, ok := i64_add_checked(sum_i, it.i); ok {
-					sum_i = nxt
-					continue
-				}
-				nm, ni, ex, est := recompute_exact_sum(h, items[:j + 1])
-				if est != .Ok { query.release(h, out); return query.NULL, est }
-				query.release(h, sum_ex)
-				mode, sum_i, sum_ex = nm, ni, ex
-			} else if it.kind == .Double {
-				sum_f = f64(sum_i) + it.f
-				mode = .Float
-			} else {
-				nm, ni, ex, est := recompute_exact_sum(h, items[:j + 1])
-				if est != .Ok { query.release(h, out); return query.NULL, est }
-				query.release(h, sum_ex)
-				mode, sum_i, sum_ex = nm, ni, ex
-			}
-		case .Float:
-			if it.kind == .Big {
-				nm, ni, ex, est := recompute_exact_sum(h, items[:j + 1])
-				if est != .Ok { query.release(h, out); return query.NULL, est }
-				query.release(h, sum_ex)
-				mode, sum_i, sum_ex = nm, ni, ex
-			} else {
-				sum_f += query.as_f64(it)
-			}
-		case .Exact:
-			nxt, st := query.num_add(h, sum_ex, it)
-			if st != .Ok { query.release(h, out); return query.NULL, st }
-			query.release(h, sum_ex)
-			sum_ex = nxt
-		}
+		moving_avg_step(h, &st, items[j], false, query.ABSENT, items[:j + 1]) or_return
 	}
-
-	w_i64 := i64(w)
-	w_f64 := f64(w)
-	since_refresh := u32(0)
 
 	for i in 0 ..< count {
 		if !step_tick(m) {
-			query.release(h, out)
 			return query.NULL, .Error
 		}
 		if i > 0 {
-			leaving := items[i - 1]
-			entering := items[i + w - 1]
-			if leaving.kind == .Double { float_count -= 1 }
-			if entering.kind == .Double { float_count += 1 }
-			switch mode {
-			case .Int:
-				if entering.kind == .Int {
-					if tmp, ok1 := i64_sub_checked(sum_i, leaving.i); ok1 {
-						if nxt, ok2 := i64_add_checked(tmp, entering.i); ok2 {
-							sum_i = nxt
-						} else {
-							nm, ni, ex, est := recompute_exact_sum(h, items[i:i + w])
-							if est != .Ok { query.release(h, out); return query.NULL, est }
-							query.release(h, sum_ex)
-							mode, sum_i, sum_ex = nm, ni, ex
-						}
-					} else {
-						nm, ni, ex, est := recompute_exact_sum(h, items[i:i + w])
-						if est != .Ok { query.release(h, out); return query.NULL, est }
-						query.release(h, sum_ex)
-						mode, sum_i, sum_ex = nm, ni, ex
-					}
-				} else if entering.kind == .Double {
-					// Subtract `leaving.i` in exact `i64` before casting to `f64` to prevent >2^53 cancellation.
-					if tmp, ok1 := i64_sub_checked(sum_i, leaving.i); ok1 {
-						sum_f = f64(tmp) + entering.f
-					} else {
-						sum_f = recompute_f64(items[i:i + w])
-					}
-					mode = .Float
-					since_refresh = 0
-				} else {
-					nm, ni, ex, est := recompute_exact_sum(h, items[i:i + w])
-					if est != .Ok { query.release(h, out); return query.NULL, est }
-					query.release(h, sum_ex)
-					mode, sum_i, sum_ex = nm, ni, ex
-				}
-			case .Float:
-				if float_count == 0 {
-					// All floats left the window: revert to exact integer/Big sum to preserve >2^53 precision.
-					nm, ni, ex, est := recompute_exact_sum(h, items[i:i + w])
-					if est != .Ok { query.release(h, out); return query.NULL, est }
-					query.release(h, sum_ex)
-					mode, sum_i, sum_ex = nm, ni, ex
-					since_refresh = 0
-				} else if entering.kind == .Big {
-					nm, ni, ex, est := recompute_exact_sum(h, items[i:i + w])
-					if est != .Ok { query.release(h, out); return query.NULL, est }
-					query.release(h, sum_ex)
-					mode, sum_i, sum_ex = nm, ni, ex
-					since_refresh = 0
-				} else {
-					lv := query.as_f64(leaving)
-					ev := query.as_f64(entering)
-					since_refresh += 1
-					if since_refresh >= MOVING_AVG_REFRESH_EVERY || !is_finite_f64(lv) || !is_finite_f64(sum_f) {
-						sum_f = recompute_f64(items[i:i + w])
-						since_refresh = 0
-					} else {
-						sum_f = sum_f - lv + ev
-					}
-				}
-			case .Exact:
-				since_refresh += 1
-				need_recomp := (float_count == 0 && leaving.kind == .Double) ||
-					(leaving.kind == .Double && !is_finite_f64(leaving.f)) ||
-					(sum_ex.kind == .Double && (!is_finite_f64(sum_ex.f) || since_refresh >= MOVING_AVG_REFRESH_EVERY))
-				if need_recomp {
-					nm, ni, ex, est := recompute_exact_sum(h, items[i:i + w])
-					if est != .Ok { query.release(h, out); return query.NULL, est }
-					query.release(h, sum_ex)
-					mode, sum_i, sum_ex = nm, ni, ex
-					since_refresh = 0
-				} else {
-					tmp, st1 := query.num_sub(h, sum_ex, leaving)
-					if st1 != .Ok { query.release(h, out); return query.NULL, st1 }
-					nxt, st2 := query.num_add(h, tmp, entering)
-					query.release(h, tmp)
-					if st2 != .Ok { query.release(h, out); return query.NULL, st2 }
-					query.release(h, sum_ex)
-					sum_ex = nxt
-				}
-			}
+			moving_avg_step(h, &st, items[i + w - 1], true, items[i - 1], items[i:i + w]) or_return
 		}
-
-		avg_v: query.Value
-		switch mode {
-		case .Int:
-			if sum_i % w_i64 == 0 {
-				avg_v = query.int_value(sum_i / w_i64)
-			} else {
-				avg_v = query.double_value(f64(sum_i) / w_f64)
-			}
-		case .Float:
-			avg_v = query.double_value(sum_f / w_f64)
-		case .Exact:
-			av, dst := query.num_div(h, sum_ex, query.int_value(w_i64))
-			if dst != .Ok {
-				query.release(h, out)
-				return query.NULL, dst
-			}
-			avg_v = av
-		}
-		if ast := query.append_owned(h, &out, avg_v); ast != .Ok {
-			query.release(h, out)
-			return query.NULL, ast
-		}
+		avg_v := moving_avg_emit(h, &st) or_return
+		query.append_owned(h, &out, avg_v) or_return
 	}
 	return out, .Ok
 }
@@ -582,9 +567,8 @@ start_moving_avg_stream :: proc(m: ^Machine, r: ^Regs, n: ^Node, width_v: query.
 		return
 	}
 	if f := push_or_fail(m, r, Moving_Avg_Frame, .Moving_Avg); f != nil {
-		f.width = w
+		moving_avg_init(&f.state, w)
 		f.ring.allocator = query.heap_allocator(m.h)
-		f.sum_exact = query.int_value(0)
 		path_release(m, r.path)
 		r.path, r.track = query.ABSENT, false
 		r.n, r.k = n.args[1], f
@@ -649,20 +633,6 @@ emit_windows_stream :: proc(m: ^Machine, r: ^Regs, f: ^Window_Frame) {
 	r.k = f.k
 }
 
-@(private = "file")
-moving_avg_recompute_ring :: proc(h: ^query.Heap, f: ^Moving_Avg_Frame) -> bool {
-	nm, ni, ex, st := recompute_exact_sum(h, f.ring[:])
-	if st != .Ok {
-		return false
-	}
-	query.release(h, f.sum_exact)
-	f.mode = nm
-	f.sum_int = ni
-	f.sum_exact = ex
-	f.steps_since = 0
-	return true
-}
-
 @(private)
 emit_moving_avg_stream :: proc(m: ^Machine, r: ^Regs, f: ^Moving_Avg_Frame) {
 	h := m.h
@@ -684,7 +654,7 @@ emit_moving_avg_stream :: proc(m: ^Machine, r: ^Regs, f: ^Moving_Avg_Frame) {
 		return
 	}
 
-	w := f.width
+	w := f.state.width
 	if w == 1 {
 		r.v = nv
 		r.vpath = not_path_marker(m, nv) if f.track else query.ABSENT
@@ -712,125 +682,18 @@ emit_moving_avg_stream :: proc(m: ^Machine, r: ^Regs, f: ^Moving_Avg_Frame) {
 	}
 	defer if has_leaving { query.release(h, leaving) }
 
-	if has_leaving && leaving.kind == .Double { f.float_count -= 1 }
-	if nv.kind == .Double { f.float_count += 1 }
-
-	// Update running sum.
-	switch f.mode {
-	case .Int:
-		if nv.kind == .Int {
-			cur_i := f.sum_int
-			ok1 := true
-			if has_leaving {
-				cur_i, ok1 = i64_sub_checked(cur_i, leaving.i)
-			}
-			if ok1 {
-				if nxt, ok2 := i64_add_checked(cur_i, nv.i); ok2 {
-					f.sum_int = nxt
-				} else if !moving_avg_recompute_ring(h, f) {
-					r.sig, r.mode = .Taint if h.tainted else .Fail, .Ret
-					return
-				}
-			} else if !moving_avg_recompute_ring(h, f) {
-				r.sig, r.mode = .Taint if h.tainted else .Fail, .Ret
-				return
-			}
-		} else if nv.kind == .Double {
-			if has_leaving {
-				if tmp, ok1 := i64_sub_checked(f.sum_int, leaving.i); ok1 {
-					f.sum_f64 = f64(tmp) + nv.f
-				} else {
-					s := 0.0
-					for it in f.ring { s += query.as_f64(it) }
-					f.sum_f64 = s
-				}
-			} else {
-				f.sum_f64 = f64(f.sum_int) + nv.f
-			}
-			f.mode = .Float
-			f.steps_since = 0
-		} else if !moving_avg_recompute_ring(h, f) {
-			r.sig, r.mode = .Taint if h.tainted else .Fail, .Ret
-			return
-		}
-	case .Float:
-		if f.float_count == 0 {
-			if !moving_avg_recompute_ring(h, f) {
-				r.sig, r.mode = .Taint if h.tainted else .Fail, .Ret
-				return
-			}
-		} else if nv.kind == .Big {
-			if !moving_avg_recompute_ring(h, f) {
-				r.sig, r.mode = .Taint if h.tainted else .Fail, .Ret
-				return
-			}
-		} else {
-			lv := query.as_f64(leaving) if has_leaving else 0.0
-			ev := query.as_f64(nv)
-			f.steps_since += 1
-			if f.steps_since >= MOVING_AVG_REFRESH_EVERY || (has_leaving && !is_finite_f64(lv)) || !is_finite_f64(f.sum_f64) {
-				s := 0.0
-				for it in f.ring { s += query.as_f64(it) }
-				f.sum_f64 = s
-				f.steps_since = 0
-			} else {
-				f.sum_f64 = f.sum_f64 - lv + ev
-			}
-		}
-	case .Exact:
-		f.steps_since += 1
-		need_recomp := (has_leaving && f.float_count == 0 && leaving.kind == .Double) ||
-			(has_leaving && leaving.kind == .Double && !is_finite_f64(leaving.f)) ||
-			(f.sum_exact.kind == .Double && (!is_finite_f64(f.sum_exact.f) || f.steps_since >= MOVING_AVG_REFRESH_EVERY))
-		if need_recomp {
-			if !moving_avg_recompute_ring(h, f) {
-				r.sig, r.mode = .Taint if h.tainted else .Fail, .Ret
-				return
-			}
-		} else {
-			cur := query.retain(f.sum_exact)
-			if has_leaving {
-				tmp, st1 := query.num_sub(h, cur, leaving)
-				query.release(h, cur)
-				if st1 != .Ok {
-					r.sig, r.mode = .Taint if h.tainted else .Fail, .Ret
-					return
-				}
-				cur = tmp
-			}
-			nxt, st2 := query.num_add(h, cur, nv)
-			query.release(h, cur)
-			if st2 != .Ok {
-				r.sig, r.mode = .Taint if h.tainted else .Fail, .Ret
-				return
-			}
-			query.release(h, f.sum_exact)
-			f.sum_exact = nxt
-		}
+	if moving_avg_step(h, &f.state, nv, has_leaving, leaving, f.ring[:]) != .Ok {
+		r.sig, r.mode = .Taint if h.tainted else .Fail, .Ret
+		return
 	}
-
 	if len(f.ring) < w {
 		r.sig, r.mode = .Go, .Ret
 		return
 	}
-
-	avg_v: query.Value
-	switch f.mode {
-	case .Int:
-		if f.sum_int % i64(w) == 0 {
-			avg_v = query.int_value(f.sum_int / i64(w))
-		} else {
-			avg_v = query.double_value(f64(f.sum_int) / f64(w))
-		}
-	case .Float:
-		avg_v = query.double_value(f.sum_f64 / f64(w))
-	case .Exact:
-		av, dst := query.num_div(h, f.sum_exact, query.int_value(i64(w)))
-		if dst != .Ok {
-			r.sig, r.mode = .Taint if h.tainted else .Fail, .Ret
-			return
-		}
-		avg_v = av
+	avg_v, dst := moving_avg_emit(h, &f.state)
+	if dst != .Ok {
+		r.sig, r.mode = .Taint if h.tainted else .Fail, .Ret
+		return
 	}
 	r.v = avg_v
 	r.vpath = not_path_marker(m, avg_v) if f.track else query.ABSENT
@@ -886,7 +749,7 @@ drop_moving_avg_frame :: proc(m: ^Machine, f: ^Moving_Avg_Frame) {
 		query.release(m.h, it)
 	}
 	delete(f.ring)
-	query.release(m.h, f.sum_exact)
+	moving_avg_destroy(m.h, &f.state)
 }
 
 @(private)

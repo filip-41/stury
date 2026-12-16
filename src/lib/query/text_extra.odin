@@ -28,6 +28,7 @@ replace_literal :: proc(h: ^Heap, v: Value, old, repl: string) -> (res: Value, s
 	out := make([dynamic]u8, 0, len(s), alloc)
 	defer delete(out)
 	if _, err := append(&out, s[:first]); err != nil { return NULL, fail_memory(h) }
+	if len(repl) > max(int) - len(out) { return NULL, fail_memory(h) }
 	if _, err := append(&out, repl); err != nil { return NULL, fail_memory(h) }
 	rest := s[first + len(old):]
 	for {
@@ -37,6 +38,7 @@ replace_literal :: proc(h: ^Heap, v: Value, old, repl: string) -> (res: Value, s
 			break
 		}
 		if _, err := append(&out, rest[:idx]); err != nil { return NULL, fail_memory(h) }
+		if len(repl) > max(int) - len(out) { return NULL, fail_memory(h) }
 		if _, err := append(&out, repl); err != nil { return NULL, fail_memory(h) }
 		rest = rest[idx + len(old):]
 	}

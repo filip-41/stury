@@ -7,6 +7,7 @@ import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "stury:lib/base/regex"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
@@ -89,37 +90,8 @@ changes_of :: proc(old, new: ^Side, allocator, scratch, backing: runtime.Allocat
 			delete_key(&w.visited, [2]rules.Node_Index{op.x, op.y})
 		case .Visit:
 			visit_nodes(&w, op.x, op.y)
-		case .Object_Shared:
-			a, b := object_at(w.old.d, op.x), object_at(w.new.d, op.y)
-			m, n := a.members[op.idx], b.members[op.other]
-			append(&w.path, tape.Name(m.name))
-			if m.required != n.required {
-				emit(&w, "required", "required" if m.required else "optional", "required" if n.required else "optional", .Narrows if n.required else .Widens)
-			}
-			pop(&w.path)
-			append(&w.ops, Walk_Op{kind = .Pop_Step, step = tape.Name(m.name)})
-			append(&w.ops, Walk_Op{kind = .Visit, x = m.node, y = n.node})
-			append(&w.ops, Walk_Op{kind = .Push_Step, step = tape.Name(m.name)})
-		case .Object_Removed:
-			a, b := object_at(w.old.d, op.x), object_at(w.new.d, op.y)
-			m := a.members[op.idx]
-			append(&w.path, tape.Name(m.name))
-			if !m.only_required {
-				effect := relation(&w, nodes_or_none(m.node, w.scratch), nodes_or_none(b.additional, w.scratch)) if len(b.patterns) == 0 else Effect.Unknown
-				emit(&w, "properties", "defined", "", effect)
-			}
-			if m.required { emit(&w, "required", "required", "", .Widens) }
-			pop(&w.path)
-		case .Object_Added:
-			a, b := object_at(w.old.d, op.x), object_at(w.new.d, op.y)
-			n := b.members[op.idx]
-			append(&w.path, tape.Name(n.name))
-			if !n.only_required {
-				effect := relation(&w, nodes_or_none(a.additional, w.scratch), nodes_or_none(n.node, w.scratch)) if len(a.patterns) == 0 else Effect.Unknown
-				emit(&w, "properties", "", "defined", effect)
-			}
-			if n.required { emit(&w, "required", "", "required", .Narrows) }
-			pop(&w.path)
+		case .Object_Shared, .Object_Removed, .Object_Added:
+			walk_member_op(&w, op, false)
 		case .Object_Tail:
 			a, b := object_at(w.old.d, op.x), object_at(w.new.d, op.y)
 			if !same_node(&w.forward, a.keys, b.keys) {
@@ -145,46 +117,45 @@ changes_of :: proc(old, new: ^Side, allocator, scratch, backing: runtime.Allocat
 			}
 			if w.has_xml_order { xml_order_changed(&w, i32(op.x), i32(op.y)) }
 		case .Attr_Shared, .Attr_Removed, .Attr_Added:
-			walk_attr_op(&w, op)
+			walk_member_op(&w, op, true)
 		}
 	}
 	return w.out[:], w.truncated || w.forward.exhausted || w.backward.exhausted
 }
 
-@(private = "file", cold)
-walk_attr_op :: #force_no_inline proc(w: ^Walk, op: Walk_Op) {
+@(private = "file")
+walk_member_op :: proc(w: ^Walk, op: Walk_Op, is_attr: bool) {
+	a, b := object_at(w.old.d, op.x), object_at(w.new.d, op.y)
+	kw := "attributes" if is_attr else "properties"
 	#partial switch op.kind {
-	case .Attr_Shared:
-		a, b := object_at(w.old.d, op.x), object_at(w.new.d, op.y)
+	case .Object_Shared, .Attr_Shared:
 		m, n := a.members[op.idx], b.members[op.other]
-		aname := strings.concatenate({"@", m.name}, w.scratch)
-		append(&w.path, tape.Name(aname))
+		st := tape.Name(strings.concatenate({"@", m.name}, w.scratch) if is_attr else m.name)
+		append(&w.path, st)
 		if m.required != n.required {
 			emit(w, "required", "required" if m.required else "optional", "required" if n.required else "optional", .Narrows if n.required else .Widens)
 		}
 		pop(&w.path)
-		append(&w.ops, Walk_Op{kind = .Pop_Step, step = tape.Name(aname)})
+		append(&w.ops, Walk_Op{kind = .Pop_Step, step = st})
 		append(&w.ops, Walk_Op{kind = .Visit, x = m.node, y = n.node})
-		append(&w.ops, Walk_Op{kind = .Push_Step, step = tape.Name(aname)})
-	case .Attr_Removed:
-		a, b := object_at(w.old.d, op.x), object_at(w.new.d, op.y)
+		append(&w.ops, Walk_Op{kind = .Push_Step, step = st})
+	case .Object_Removed, .Attr_Removed:
 		m := a.members[op.idx]
-		aname := strings.concatenate({"@", m.name}, w.scratch)
-		append(&w.path, tape.Name(aname))
+		st := tape.Name(strings.concatenate({"@", m.name}, w.scratch) if is_attr else m.name)
+		append(&w.path, st)
 		if !m.only_required {
 			effect := relation(w, nodes_or_none(m.node, w.scratch), nodes_or_none(b.additional, w.scratch)) if len(b.patterns) == 0 else Effect.Unknown
-			emit(w, "attributes", "defined", "", effect)
+			emit(w, kw, "defined", "", effect)
 		}
 		if m.required { emit(w, "required", "required", "", .Widens) }
 		pop(&w.path)
-	case .Attr_Added:
-		a, b := object_at(w.old.d, op.x), object_at(w.new.d, op.y)
+	case .Object_Added, .Attr_Added:
 		n := b.members[op.idx]
-		aname := strings.concatenate({"@", n.name}, w.scratch)
-		append(&w.path, tape.Name(aname))
+		st := tape.Name(strings.concatenate({"@", n.name}, w.scratch) if is_attr else n.name)
+		append(&w.path, st)
 		if !n.only_required {
 			effect := relation(w, nodes_or_none(a.additional, w.scratch), nodes_or_none(n.node, w.scratch)) if len(a.patterns) == 0 else Effect.Unknown
-			emit(w, "attributes", "", "defined", effect)
+			emit(w, kw, "", "defined", effect)
 		}
 		if n.required { emit(w, "required", "", "required", .Narrows) }
 		pop(&w.path)
@@ -241,7 +212,7 @@ sql_group_texts :: proc(w: ^Walk, groups: [][]string) -> []string {
 sql_sorted_join :: proc(w: ^Walk, texts: []string) -> string {
 	if len(texts) == 0 { return "" }
 	sorted, _ := slice.clone(texts, w.scratch)
-	slice.sort(sorted)
+	base_sort.ordered(sorted)
 	n := 0
 	for s in sorted {
 		if n == 0 || s != sorted[n - 1] {
@@ -360,7 +331,8 @@ emit_values :: proc(w: ^Walk, keyword: string, old, new: Maybe(rules.Value), eff
 	if len(w.via) > 0 {
 		named = strings.join({strings.join(w.via[:], "/", w.scratch), keyword}, "/", w.scratch)
 	}
-	if _, err := append(&w.out, Change{path = steps_clone(w.path[:], w.allocator), keyword = strings.clone(named, w.allocator), old = old, new = new, effect = told}); err != nil {
+	path_cp, _ := tape.clone_steps(w.path[:], w.allocator)
+	if _, err := append(&w.out, Change{path = path_cp, keyword = strings.clone(named, w.allocator), old = old, new = new, effect = told}); err != nil {
 		w.truncated = true
 	}
 }
@@ -676,50 +648,40 @@ array_changed :: proc(w: ^Walk, x, y: i32) {
 }
 
 @(private = "file")
-object_changed :: proc(w: ^Walk, x, y: i32) {
-	if x < 0 && y < 0 { return }
+queue_object_members :: proc(w: ^Walk, x, y: i32, is_attr: bool) {
 	a := &w.old.d.objects[x] if x >= 0 else &EMPTY_OBJECT
 	b := &w.new.d.objects[y] if y >= 0 else &EMPTY_OBJECT
 	in_a := member_names(a.members, w.scratch)
 	in_b := member_names(b.members, w.scratch)
+	shared_k: Walk_Op_Kind = .Attr_Shared if is_attr else .Object_Shared
+	rem_k: Walk_Op_Kind = .Attr_Removed if is_attr else .Object_Removed
+	add_k: Walk_Op_Kind = .Attr_Added if is_attr else .Object_Added
 	for m, mi in a.members {
 		if k := first_named(&in_b, m.name); k >= 0 {
-			append(&w.ops, Walk_Op{kind = .Object_Shared, x = rules.Node_Index(x), y = rules.Node_Index(y), idx = i32(mi), other = i32(k)})
+			append(&w.ops, Walk_Op{kind = shared_k, x = rules.Node_Index(x), y = rules.Node_Index(y), idx = i32(mi), other = i32(k)})
 		} else {
-			append(&w.ops, Walk_Op{kind = .Object_Removed, x = rules.Node_Index(x), y = rules.Node_Index(y), idx = i32(mi)})
+			append(&w.ops, Walk_Op{kind = rem_k, x = rules.Node_Index(x), y = rules.Node_Index(y), idx = i32(mi)})
 		}
 	}
 	for n, ni in b.members {
 		if first_named(&in_a, n.name) < 0 {
-			append(&w.ops, Walk_Op{kind = .Object_Added, x = rules.Node_Index(x), y = rules.Node_Index(y), idx = i32(ni)})
+			append(&w.ops, Walk_Op{kind = add_k, x = rules.Node_Index(x), y = rules.Node_Index(y), idx = i32(ni)})
 		}
 	}
-	queue_step(w, tape.All{}, a.additional, b.additional, "additionalProperties")
+	queue_step(w, tape.All{}, a.additional, b.additional, "additionalAttributes" if is_attr else "additionalProperties")
+}
+
+@(private = "file")
+object_changed :: proc(w: ^Walk, x, y: i32) {
+	if x < 0 && y < 0 { return }
+	queue_object_members(w, x, y, false)
 	append(&w.ops, Walk_Op{kind = .Object_Tail, x = rules.Node_Index(x), y = rules.Node_Index(y)})
 }
 
 @(private = "file", cold)
 attrs_changed :: #force_no_inline proc(w: ^Walk, x_ref, y_ref: i32) {
 	if x_ref <= 0 && y_ref <= 0 { return }
-	x := x_ref - 1 if x_ref > 0 else i32(-1)
-	y := y_ref - 1 if y_ref > 0 else i32(-1)
-	a := &w.old.d.objects[x] if x >= 0 else &EMPTY_OBJECT
-	b := &w.new.d.objects[y] if y >= 0 else &EMPTY_OBJECT
-	in_a := member_names(a.members, w.scratch)
-	in_b := member_names(b.members, w.scratch)
-	for m, mi in a.members {
-		if k := first_named(&in_b, m.name); k >= 0 {
-			append(&w.ops, Walk_Op{kind = .Attr_Shared, x = rules.Node_Index(x), y = rules.Node_Index(y), idx = i32(mi), other = i32(k)})
-		} else {
-			append(&w.ops, Walk_Op{kind = .Attr_Removed, x = rules.Node_Index(x), y = rules.Node_Index(y), idx = i32(mi)})
-		}
-	}
-	for n, ni in b.members {
-		if first_named(&in_a, n.name) < 0 {
-			append(&w.ops, Walk_Op{kind = .Attr_Added, x = rules.Node_Index(x), y = rules.Node_Index(y), idx = i32(ni)})
-		}
-	}
-	queue_step(w, tape.All{}, a.additional, b.additional, "additionalAttributes")
+	queue_object_members(w, x_ref - 1 if x_ref > 0 else i32(-1), y_ref - 1 if y_ref > 0 else i32(-1), true)
 }
 
 @(private = "file", cold)

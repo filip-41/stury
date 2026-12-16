@@ -913,54 +913,67 @@ exec_columnar_records :: proc(
 			}
 		}
 
+		run_serial_col :: #force_inline proc(
+			lr: ^$R,
+			src_len: int,
+			scan_dem: ^tape.Demand,
+			clear_partial: bool,
+			dec: ^Decision,
+			opts: ^Exec_Options,
+			ce: ^Count_Emit,
+			emit_w: Emitter,
+			out_recs: []tape.Record,
+			docs: []tape.Document,
+			res: ^Exec_Result,
+		) -> (stopped, rerun: bool) {
+			if lr.err != nil {
+				res^ = {err = .No_Memory if is_alloc_err(lr.err) else .Read_Error, read_err = lr.err}
+				return true, false
+			}
+			when R == parquet.Records {
+				scan_fn :: pq_serial_scan
+			} else {
+				scan_fn :: ar_serial_scan
+			}
+			if s_stop, s_rerun := serial_scan_loop(lr, scan_fn, scan_dem, clear_partial, dec, opts, ce, emit_w, out_recs, docs, res); s_stop {
+				if s_rerun {
+					stats_set_fallback(opts.stats, "partial_scan_tainted")
+					return true, true
+				}
+				return true, false
+			}
+			if opts.stats != nil {
+				when R == parquet.Records {
+					total_rows := parquet.records_total_rows(lr)
+					opts.stats.bytes_scanned = u64(src_len) - min(lr.bytes_pruned, u64(src_len))
+				} else {
+					total_rows := arrow.records_total_rows(lr)
+					opts.stats.bytes_scanned = u64(src_len)
+				}
+				pruned := total_rows - res.records if total_rows >= res.records else 0
+				stats_add_records(opts.stats, total_rows if total_rows > 0 else res.records, res.records, pruned)
+			}
+			if lr.records.err != nil {
+				res.err = .No_Memory if is_alloc_err(lr.records.err) else .Read_Error
+				res.read_err = lr.records.err
+			}
+			return false, false
+		}
+
 		#partial switch s in dec.spec {
 		case parquet.Spec:
 			lr := parquet.records_open_range(src, 0, unit_count, col_filter_ptr, .Elements, s, sro)
 			defer tape.destroy_records(&lr)
-			if lr.err != nil {
-				return {err = .No_Memory if is_alloc_err(lr.err) else .Read_Error, read_err = lr.err}, true, false
-			}
-			if stopped, rerun := serial_scan_loop(&lr, pq_serial_scan, scan_dem, clear_partial, dec, opts, &ce, emit_w, out_recs[:], docs[:], &res); stopped {
-				if rerun {
-					stats_set_fallback(opts.stats, "partial_scan_tainted")
-					return {}, false, true
-				}
+			if stopped, rerun := run_serial_col(&lr, len(src), scan_dem, clear_partial, dec, opts, &ce, emit_w, out_recs[:], docs[:], &res); stopped {
+				if rerun { return {}, false, true }
 				return res, true, false
-			}
-			if opts.stats != nil {
-				total_rows := parquet.records_total_rows(&lr)
-				pruned := total_rows - res.records if total_rows >= res.records else 0
-				stats_add_records(opts.stats, total_rows if total_rows > 0 else res.records, res.records, pruned)
-				opts.stats.bytes_scanned = u64(len(src)) - min(lr.bytes_pruned, u64(len(src)))
-			}
-			if lr.records.err != nil {
-				res.err = .No_Memory if is_alloc_err(lr.records.err) else .Read_Error
-				res.read_err = lr.records.err
 			}
 		case arrow.Spec:
 			lr := arrow.records_open_range(src, 0, unit_count, col_filter_ptr, .Elements, s, sro)
 			defer tape.destroy_records(&lr)
-			if lr.err != nil {
-				return {err = .No_Memory if is_alloc_err(lr.err) else .Read_Error, read_err = lr.err}, true, false
-			}
-			if stopped, rerun := serial_scan_loop(&lr, ar_serial_scan, scan_dem, clear_partial, dec, opts, &ce, emit_w, out_recs[:], docs[:], &res); stopped {
-				if rerun {
-					stats_set_fallback(opts.stats, "partial_scan_tainted")
-					return {}, false, true
-				}
+			if stopped, rerun := run_serial_col(&lr, len(src), scan_dem, clear_partial, dec, opts, &ce, emit_w, out_recs[:], docs[:], &res); stopped {
+				if rerun { return {}, false, true }
 				return res, true, false
-			}
-			if opts.stats != nil {
-				total_rows := arrow.records_total_rows(&lr)
-				pruned := total_rows - res.records if total_rows >= res.records else 0
-				stats_add_records(opts.stats, total_rows if total_rows > 0 else res.records, res.records, pruned)
-				// Arrow batches are never zone-map pruned (bytes_pruned stays
-				// 0), but bytes_scanned is still set, matching Parquet.
-				opts.stats.bytes_scanned = u64(len(src))
-			}
-			if lr.records.err != nil {
-				res.err = .No_Memory if is_alloc_err(lr.records.err) else .Read_Error
-				res.read_err = lr.records.err
 			}
 		}
 		return res, true, false
@@ -1162,127 +1175,96 @@ exec_columnar_records :: proc(
 			wctx = j.eval_ctx
 		}
 
+		run_columnar_range :: #force_inline proc(
+			lr: ^$R,
+			j: ^Col_Rec_Job,
+			k: int,
+			slot: ^Coarse_Chunk_Slot,
+			lalloc: runtime.Allocator,
+			wctx: ^rawptr,
+			has_wctx: ^bool,
+			ec: ^Col_Emit_Ctx,
+			out_recs: []tape.Record,
+			docs: []tape.Document,
+			track_stats: bool,
+			local_nodes: ^u64,
+		) {
+			if lr.err != nil {
+				slot.err = .No_Memory if is_alloc_err(lr.err) else .Read_Error
+				slot.read_err = lr.err
+				return
+			}
+			for {
+				when R == parquet.Records {
+					n := parquet.records_scan(lr, j.scan_dem, out_recs, docs, {}, lalloc)
+				} else {
+					n := arrow.records_scan(lr, j.scan_dem, out_recs, docs, {}, lalloc)
+				}
+				if n == 0 { break }
+				for i in 0 ..< n {
+					if !has_wctx^ {
+						if j.workers.init != nil {
+							wctx^ = j.workers.init(j.eval_ctx, k, lalloc)
+						}
+						has_wctx^ = true
+					}
+					doc_val := docs[i]
+					if j.clear_partial && doc_val.partial != nil {
+						doc_val.partial = nil
+					}
+					if track_stats {
+						local_nodes^ += u64(len(doc_val.nodes))
+					}
+					r_info := out_recs[i]
+					rec_idx := slot.records
+					slot.records += 1
+					meta := Record_Meta{
+						file_index   = j.file_index,
+						file_path    = j.file_path,
+						record_index = rec_idx,
+						lo           = r_info.lo,
+						hi           = r_info.hi,
+						key          = r_info.key,
+					}
+					eval_err := j.eval(wctx^, &doc_val, meta, Emitter{fn = col_emit_fn, data = ec})
+					if slot.err == .No_Memory { return }
+					if eval_err == .Tainted {
+						slot.err, slot.tainted = .Tainted, true
+						return
+					}
+					if eval_err != .None {
+						slot.err = eval_err
+						return
+					}
+				}
+			}
+			if track_stats {
+				when R == parquet.Records {
+					total_rows := parquet.records_total_rows(lr)
+					j.task_stats[k].bytes_pruned = lr.bytes_pruned
+				} else {
+					total_rows := arrow.records_total_rows(lr)
+				}
+				pruned := total_rows - slot.records if total_rows >= slot.records else 0
+				j.task_stats[k].scanned = total_rows if total_rows > 0 else slot.records
+				j.task_stats[k].matched = slot.records
+				j.task_stats[k].pruned = pruned
+			}
+			if lr.err != nil {
+				slot.err = .No_Memory if is_alloc_err(lr.err) else .Read_Error
+				slot.read_err = lr.err
+			}
+		}
+
 		#partial switch s in j.spec {
 		case parquet.Spec:
 			lr := parquet.records_open_range(j.src, lo, hi, j.col_filter, .Elements, s, chunk_ro)
 			defer tape.destroy_records(&lr)
-			if lr.err != nil {
-				slot.err = .No_Memory if is_alloc_err(lr.err) else .Read_Error
-				slot.read_err = lr.err
-				return
-			}
-			for {
-				n := parquet.records_scan(&lr, j.scan_dem, out_recs[:], docs[:], {}, lalloc)
-				if n == 0 { break }
-				for i in 0 ..< n {
-					if !has_wctx {
-						if j.workers.init != nil {
-							wctx = j.workers.init(j.eval_ctx, k, lalloc)
-						}
-						has_wctx = true
-					}
-					doc_val := docs[i]
-					if j.clear_partial && doc_val.partial != nil {
-						doc_val.partial = nil
-					}
-					if track_stats {
-						local_nodes += u64(len(doc_val.nodes))
-					}
-					r_info := out_recs[i]
-					rec_idx := slot.records
-					slot.records += 1
-					meta := Record_Meta{
-						file_index   = j.file_index,
-						file_path    = j.file_path,
-						record_index = rec_idx,
-						lo           = r_info.lo,
-						hi           = r_info.hi,
-						key          = r_info.key,
-					}
-					eval_err := j.eval(wctx, &doc_val, meta, Emitter{fn = col_emit_fn, data = &ec})
-					if slot.err == .No_Memory { return }
-					if eval_err == .Tainted {
-						slot.err, slot.tainted = .Tainted, true
-						return
-					}
-					if eval_err != .None {
-						slot.err = eval_err
-						return
-					}
-				}
-			}
-			if track_stats {
-				total_rows := parquet.records_total_rows(&lr)
-				pruned := total_rows - slot.records if total_rows >= slot.records else 0
-				j.task_stats[k].scanned = total_rows if total_rows > 0 else slot.records
-				j.task_stats[k].matched = slot.records
-				j.task_stats[k].pruned = pruned
-				j.task_stats[k].bytes_pruned = lr.bytes_pruned
-			}
-			if lr.err != nil {
-				slot.err = .No_Memory if is_alloc_err(lr.err) else .Read_Error
-				slot.read_err = lr.err
-			}
-
+			run_columnar_range(&lr, j, k, slot, lalloc, &wctx, &has_wctx, &ec, out_recs[:], docs[:], track_stats, &local_nodes)
 		case arrow.Spec:
 			lr := arrow.records_open_range(j.src, lo, hi, j.col_filter, .Elements, s, chunk_ro)
 			defer tape.destroy_records(&lr)
-			if lr.err != nil {
-				slot.err = .No_Memory if is_alloc_err(lr.err) else .Read_Error
-				slot.read_err = lr.err
-				return
-			}
-			for {
-				n := arrow.records_scan(&lr, j.scan_dem, out_recs[:], docs[:], {}, lalloc)
-				if n == 0 { break }
-				for i in 0 ..< n {
-					if !has_wctx {
-						if j.workers.init != nil {
-							wctx = j.workers.init(j.eval_ctx, k, lalloc)
-						}
-						has_wctx = true
-					}
-					doc_val := docs[i]
-					if j.clear_partial && doc_val.partial != nil {
-						doc_val.partial = nil
-					}
-					if track_stats {
-						local_nodes += u64(len(doc_val.nodes))
-					}
-					r_info := out_recs[i]
-					rec_idx := slot.records
-					slot.records += 1
-					meta := Record_Meta{
-						file_index   = j.file_index,
-						file_path    = j.file_path,
-						record_index = rec_idx,
-						lo           = r_info.lo,
-						hi           = r_info.hi,
-						key          = r_info.key,
-					}
-					eval_err := j.eval(wctx, &doc_val, meta, Emitter{fn = col_emit_fn, data = &ec})
-					if slot.err == .No_Memory { return }
-					if eval_err == .Tainted {
-						slot.err, slot.tainted = .Tainted, true
-						return
-					}
-					if eval_err != .None {
-						slot.err = eval_err
-						return
-					}
-				}
-			}
-			if track_stats {
-				total_rows := arrow.records_total_rows(&lr)
-				pruned := total_rows - slot.records if total_rows >= slot.records else 0
-				j.task_stats[k].scanned = total_rows if total_rows > 0 else slot.records
-				j.task_stats[k].matched = slot.records
-				j.task_stats[k].pruned = pruned
-			}
-			if lr.err != nil {
-				slot.err = .No_Memory if is_alloc_err(lr.err) else .Read_Error
-				slot.read_err = lr.err
-			}
+			run_columnar_range(&lr, j, k, slot, lalloc, &wctx, &has_wctx, &ec, out_recs[:], docs[:], track_stats, &local_nodes)
 		}
 	}
 

@@ -465,6 +465,23 @@ eval_func_id :: proc(ev: ^Evaluator, arg: Val) -> (res: Val, ok: bool) {
 	return {kind = .Node_Set, nodes = found, owned = true}, true
 }
 
+@(private = "file")
+eval_two_strings :: proc(ev: ^Evaluator, a, b: Val) -> (s1: string, o1: bool, s2: string, o2: bool, ok: bool) {
+	e1, e2: runtime.Allocator_Error
+	s1, o1, e1 = val_to_string(ev, a)
+	if e1 != nil {
+		ev_oom(ev)
+		return "", false, "", false, false
+	}
+	s2, o2, e2 = val_to_string(ev, b)
+	if e2 != nil {
+		if o1 { delete(s1, ev.alloc) }
+		ev_oom(ev)
+		return "", false, "", false, false
+	}
+	return s1, o1, s2, o2, true
+}
+
 @(private)
 eval_func_call :: proc(ev: ^Evaluator, e: Expr, ctx: Eval_Ctx) -> (res: Val, ok: bool) {
 	arg_ids := ev.prog.args[e.call.arg_lo : e.call.arg_lo + e.call.arg_n]
@@ -568,54 +585,36 @@ eval_func_call :: proc(ev: ^Evaluator, e: Expr, ctx: Eval_Ctx) -> (res: Val, ok:
 			}
 		}
 		return {kind = .String, str_val = strings.to_string(b), owned = true}, true
-	case .Starts_With:
-		s1, o1, e1 := val_to_string(ev, args[0])
-		if e1 != nil { ev_oom(ev); return {}, false }
+	case .Starts_With, .Contains, .Substring_Before, .Substring_After:
+		s1, o1, s2, o2 := eval_two_strings(ev, args[0], args[1]) or_return
 		defer if o1 { delete(s1, ev.alloc) }
-		s2, o2, e2 := val_to_string(ev, args[1])
-		if e2 != nil { ev_oom(ev); return {}, false }
 		defer if o2 { delete(s2, ev.alloc) }
-		return {kind = .Boolean, bool_val = strings.has_prefix(s1, s2)}, true
-	case .Contains:
-		s1, o1, e1 := val_to_string(ev, args[0])
-		if e1 != nil { ev_oom(ev); return {}, false }
-		defer if o1 { delete(s1, ev.alloc) }
-		s2, o2, e2 := val_to_string(ev, args[1])
-		if e2 != nil { ev_oom(ev); return {}, false }
-		defer if o2 { delete(s2, ev.alloc) }
-		return {kind = .Boolean, bool_val = strings.contains(s1, s2)}, true
-	case .Substring_Before:
-		s1, o1, e1 := val_to_string(ev, args[0])
-		if e1 != nil { ev_oom(ev); return {}, false }
-		defer if o1 { delete(s1, ev.alloc) }
-		s2, o2, e2 := val_to_string(ev, args[1])
-		if e2 != nil { ev_oom(ev); return {}, false }
-		defer if o2 { delete(s2, ev.alloc) }
-		idx := strings.index(s1, s2)
-		if idx <= 0 {
-			return {kind = .String, str_val = ""}, true
+		#partial switch e.call.func {
+		case .Starts_With:
+			return {kind = .Boolean, bool_val = strings.has_prefix(s1, s2)}, true
+		case .Contains:
+			return {kind = .Boolean, bool_val = strings.contains(s1, s2)}, true
+		case .Substring_Before:
+			idx := strings.index(s1, s2)
+			if idx <= 0 {
+				return {kind = .String, str_val = ""}, true
+			}
+			cl, cerr := strings.clone(s1[:idx], ev.alloc)
+			if cerr != nil { ev_oom(ev); return {}, false }
+			return {kind = .String, str_val = cl, owned = true}, true
+		case .Substring_After:
+			idx := strings.index(s1, s2)
+			if idx < 0 {
+				return {kind = .String, str_val = ""}, true
+			}
+			tail := s1[idx + len(s2):]
+			if len(tail) == 0 {
+				return {kind = .String, str_val = ""}, true
+			}
+			cl, cerr := strings.clone(tail, ev.alloc)
+			if cerr != nil { ev_oom(ev); return {}, false }
+			return {kind = .String, str_val = cl, owned = true}, true
 		}
-		cl, cerr := strings.clone(s1[:idx], ev.alloc)
-		if cerr != nil { ev_oom(ev); return {}, false }
-		return {kind = .String, str_val = cl, owned = true}, true
-	case .Substring_After:
-		s1, o1, e1 := val_to_string(ev, args[0])
-		if e1 != nil { ev_oom(ev); return {}, false }
-		defer if o1 { delete(s1, ev.alloc) }
-		s2, o2, e2 := val_to_string(ev, args[1])
-		if e2 != nil { ev_oom(ev); return {}, false }
-		defer if o2 { delete(s2, ev.alloc) }
-		idx := strings.index(s1, s2)
-		if idx < 0 {
-			return {kind = .String, str_val = ""}, true
-		}
-		tail := s1[idx + len(s2):]
-		if len(tail) == 0 {
-			return {kind = .String, str_val = ""}, true
-		}
-		cl, cerr := strings.clone(tail, ev.alloc)
-		if cerr != nil { ev_oom(ev); return {}, false }
-		return {kind = .String, str_val = cl, owned = true}, true
 	case .Substring:
 		s1, o1, e1 := val_to_string(ev, args[0])
 		if e1 != nil { ev_oom(ev); return {}, false }

@@ -6,9 +6,9 @@
  *   distinct arenas/overlays.
  * - `stury_arena_t` is caller-owned. Output byte buffers (`stury_write`,
  *   `stury_write_ex`, `stury_convert`, `stury_fmt_range`, `stury_overlay_commit`,
- *   `stury_overlay_commit_ex`, `stury_inspect`, `stury_doc_page_json`,
- *   `stury_schema_check_errors`, `stury_schema_infer`, `stury_schema_diff`,
- *   `stury_diff`, `stury_zstd_decompress`, `stury_zstd_compress`) and formatted
+ *   `stury_overlay_commit_ex`, `stury_inspect`, `stury_schema_check_errors`,
+ *   `stury_schema_infer`, `stury_schema_diff`, `stury_diff`,
+ *   `stury_zstd_decompress`, `stury_zstd_compress`) and formatted
  *   error messages (`stury_err_t.message`) allocated in an arena remain valid
  *   until `stury_arena_reset` or `stury_arena_free`.
  * - Independent handles (`stury_doc_t`, `stury_overlay_t`, `stury_schema_t`,
@@ -26,9 +26,9 @@
  * - Wherever `stury_arena_t *a` is used only for error messages (i.e. all calls
  *   except `stury_write`, `stury_write_ex`, `stury_convert`, `stury_fmt_range`,
  *   `stury_overlay_commit`, `stury_overlay_commit_ex`, `stury_inspect`,
- *   `stury_doc_page_json`, `stury_schema_check_errors`, `stury_schema_infer`,
- *   `stury_schema_diff`, `stury_diff`, `stury_zstd_decompress`, and
- *   `stury_zstd_compress`, which allocate output buffers in `a`), passing
+ *   `stury_schema_check_errors`, `stury_schema_infer`, `stury_schema_diff`,
+ *   `stury_diff`, `stury_zstd_decompress`, and `stury_zstd_compress`, which
+ *   allocate output buffers in `a`), passing
  *   `a == NULL` is allowed and falls back to static NUL-terminated error strings.
  * - Callback slices (`bytes`, `norm_path`) delivered to `stury_emit_fn` and
  *   `stury_jsonpath_emit_fn` are borrowed only for the duration of the callback
@@ -743,11 +743,6 @@ enum {
     STURY_SHEET_SELECTOR_DEFINED_NAME = 3  /* Workbook or sheet defined name */
 };
 
-/* Flags for `stury_doc_page_json`. */
-enum {
-    STURY_PAGE_INCLUDE_FACTS = 1u << 0 /* Include per-cell formulas/comments/merges in `cell_facts` */
-};
-
 /* Extended build/read options (NULL or zero-initialized = defaults). */
 typedef struct stury_build_opts {
     uint32_t       struct_size;    /* sizeof(stury_build_opts_t), or 0 for default */
@@ -788,25 +783,6 @@ STURY_API stury_err_t stury_build_ex(
     stury_format_t            fmt,
     const stury_build_opts_t *opts,
     stury_doc_t             **out_doc
-);
-
-/*
- * Serializes a paginated JSON view of `doc` into `a`:
- * `{ "total_rows": N, "offset": O, "limit": L, "headers": [...], "rows": [...], "cell_facts"?: {...} }`.
- * Passing `limit == 0` defaults to 100 rows.
- * For root arrays, pages array elements; for non-array roots, treats the root as 1 row.
- * Requires non-NULL `a`; `out_total_rows` is optional; pass `STURY_PAGE_INCLUDE_FACTS` in `flags`
- * to include per-cell formulas, comments, and merges keyed by RFC 6901 JSON Pointer.
- */
-STURY_API stury_err_t stury_doc_page_json(
-    stury_arena_t     *a,
-    const stury_doc_t *doc,
-    uint64_t           offset,
-    uint64_t           limit,
-    uint32_t           flags,
-    uint8_t          **out_json,
-    size_t            *out_json_len,
-    uint64_t          *out_total_rows
 );
 
 /* -------------------------------------------------------------------------

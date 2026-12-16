@@ -13,9 +13,9 @@ package model
 import "base:runtime"
 import "core:mem"
 import "core:reflect"
-import "core:sort"
 import "core:strconv"
 import "core:strings"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/ops/typed"
 
 @(private)
@@ -400,7 +400,7 @@ collect_sorted_map_entries :: proc(plan: ^Type_Plan, map_tn: ^Type_Node, map_ptr
 	for k, val in reflect.iterate_map(any{map_ptr, map_tn.ti.id}, &it) {
 		append(&out, Sorted_Map_Entry{format_map_key(k, enum_info, scratch) or_return, val.data}) or_return
 	}
-	sort.quick_sort_proc(out[:], proc(a, b: Sorted_Map_Entry) -> int { return strings.compare(a.key_text, b.key_text) })
+	base_sort.by(out[:], proc(a, b: Sorted_Map_Entry) -> bool { return a.key_text < b.key_text })
 	return out[:], nil
 }
 

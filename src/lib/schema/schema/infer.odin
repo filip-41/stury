@@ -5,6 +5,7 @@ import "base:runtime"
 import "core:mem"
 import "core:strings"
 import "stury:lib/base/kernel"
+import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
@@ -334,8 +335,8 @@ infer_number_slow :: #force_no_inline proc(inf: ^Inferred, a: runtime.Allocator,
 	if ok {
 		whole = rules.integral(rules.decimal_of(txt))
 	} else {
-		noted := Noted{backing = inf.allocator}
-		txt2, owned2, ok2 := rules.value_number_text(v, text_buf, {noted_proc, &noted})
+		noted := hook.Refused_Gate{backing = inf.allocator}
+		txt2, owned2, ok2 := rules.value_number_text(v, text_buf, hook.refused_gate(&noted))
 		if owned2 { delete(txt2, inf.allocator) }
 		if !ok2 && noted.refused { inf.failed = true; return }
 		p.unranged = true

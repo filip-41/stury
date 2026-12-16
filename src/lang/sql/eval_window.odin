@@ -407,7 +407,7 @@ eval_win_agg_partition :: proc(
 	// Fast path 1: full partition (`UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING`).
 	if fstart.kind == .Unbounded_Preceding && fend.kind == .Unbounded_Following {
 		acc := Agg_Acc{spec = aspec}
-		if aspec.is_distinct { value_set_init(&acc.distinct_set, h) }
+		if aspec.is_distinct { query.value_set_init(&acc.distinct_set, h) }
 		defer destroy_agg_acc(h, &acc)
 		for j in 0 ..< P {
 			if !tick_step(&run.ec) { return run.ec.end }
@@ -460,7 +460,7 @@ eval_win_agg_partition :: proc(
 		lo, hi, bend := compute_frame_bounds(run, spec.over, fmode, fstart, fend, part, ord_keys, peer_start, peer_end, i)
 		if bend != .Done { return bend }
 		acc := Agg_Acc{spec = aspec}
-		if aspec.is_distinct { value_set_init(&acc.distinct_set, h) }
+		if aspec.is_distinct { query.value_set_init(&acc.distinct_set, h) }
 		for j := lo; j <= hi; j += 1 {
 			if !tick_step(&run.ec) {
 				destroy_agg_acc(h, &acc)

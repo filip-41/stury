@@ -85,6 +85,20 @@ record_too_long :: #force_inline proc "contextless" (at: u64) -> tape.Fault {
 	return {at = at, rules = &tape.RECORDS_RULES, kind = .Too_Wide, detail = 1}
 }
 
+// Maps a non-fault read refusal into a `hook.Walk_Result` outcome for `hook.walk_error`.
+@(require_results)
+record_refusal :: proc "contextless" (err: tape.Error) -> hook.Walk_Result {
+	if e, ok := err.(tape.Exceeded); ok {
+		#partial switch e.kind {
+		case .Depth:     return hook.walk_result(e.at, hook.WALK_TOO_DEEP)
+		case .Steps:     return hook.walk_result(e.at, hook.WALK_STEPS)
+		case .Nodes:     return hook.walk_result(e.at, hook.WALK_NODES)
+		case .Expansion: return hook.walk_result(e.at, hook.WALK_EXPANSION)
+		}
+	}
+	return hook.walk_result(0, hook.WALK_NO_MEMORY)
+}
+
 // Takes `size` bytes aligned to power-of-two `alignment` from the active chunk of `b`, falling back to `block`
 // (`tape.record_block_batch`) to allocate a larger chunk when full.
 @(private, require_results)

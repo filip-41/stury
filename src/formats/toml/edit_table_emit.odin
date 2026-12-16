@@ -221,7 +221,7 @@ emit_toml_table_inserts :: proc(
 					continue
 				}
 				if len(scalar_batch) == 0 {
-					if impl_pos > fr.span_lo && !toml_ends_with_blank_line(cx.src, fr.span_lo, impl_pos) {
+					if impl_pos > fr.span_lo && !edit.ends_with_blank_line(cx.src, fr.span_lo, impl_pos) {
 						append(&scalar_batch, cx.eol) or_return
 					}
 					append_toml_header(&scalar_batch, fr.out_path_pref, false, cx.eol) or_return
@@ -246,14 +246,14 @@ emit_toml_table_inserts :: proc(
 				if is_obj_val != want_obj {
 					continue
 				}
-				pos := (toml_trim_blank_tail(cx.src, fr.span_lo, fr.span_hi) if fr.span_hi < u64(len(cx.src)) else fr.span_hi) if is_obj_val else ins_pos
+				pos := (edit.trim_trailing_blank_lines(cx.src, fr.span_lo, fr.span_hi) if fr.span_hi < u64(len(cx.src)) else fr.span_hi) if is_obj_val else ins_pos
 				is_tail := true
 				if ins.at >= 0 && ins.at < len(members) && len(members[ins.at].ranges) > 0 && is_obj_val == members[ins.at].is_section {
 					pos = members[ins.at].ranges[0].lo
 					is_tail = false
 				}
 				line := spell_toml_member_line(cx, ins.key, ins.value, fr.out_path_pref, "") or_return
-				if is_obj_val && !emitted_any && ((pos == fr.span_lo && fr.span_lo == fr.span_hi) || toml_ends_with_blank_line(cx.src, fr.span_lo, pos)) && len(line) >= len(cx.eol) && string(line[:len(cx.eol)]) == cx.eol {
+				if is_obj_val && !emitted_any && ((pos == fr.span_lo && fr.span_lo == fr.span_hi) || edit.ends_with_blank_line(cx.src, fr.span_lo, pos)) && len(line) >= len(cx.eol) && string(line[:len(cx.eol)]) == cx.eol {
 					trimmed := slice.clone(line[len(cx.eol):], cx.allocator) or_return
 					delete(line, cx.allocator)
 					line = trimmed

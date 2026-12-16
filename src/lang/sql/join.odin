@@ -175,39 +175,29 @@ prepare_stmt_joins :: proc(
 			continue
 		}
 		right_idx := ji + 1
-		rows := make([dynamic]query.Value, 0, 32, alloc)
-		cend := collect_table_rows(run, j.table, ctes, &rows)
-		if cend != .Done {
-			for r in rows { query.release(h, r) }
-			delete(rows)
+		pj := &pjoins[ji]
+		pj.rows = make([dynamic]query.Value, 0, 32, alloc)
+		if cend := collect_table_rows(run, j.table, ctes, &pj.rows); cend != .Done {
 			return cend
 		}
 		need_matched := j.kind == .Right || j.kind == .Full
-		matched_bits: []bool
-		if need_matched && len(rows) > 0 {
-			mb, merr := make([]bool, len(rows), alloc)
+		if need_matched && len(pj.rows) > 0 {
+			mb, merr := make([]bool, len(pj.rows), alloc)
 			if merr != nil {
-				for r in rows { query.release(h, r) }
-				delete(rows)
 				run.err_msg = "memory budget exceeded"
 				return .Exceeded
 			}
-			matched_bits = mb
+			pj.right_matched = mb
 		}
 
 		// Reuse frozen shared read-only Hash_Index if available for this join slot.
 		if shared != nil && s == run.prog.stmt && ji < len(shared.slots) && shared.slots[ji].ready {
-			pjoins[ji] = {
-				has_index     = true,
-				shared_index  = &shared.slots[ji].index,
-				rows          = rows,
-				right_matched = matched_bits,
-			}
+			pj.has_index = true
+			pj.shared_index = &shared.slots[ji].index
 			continue
 		}
 
 		if len(j.equi_keys) == 0 || j.kind == .Cross {
-			pjoins[ji] = {has_index = false, rows = rows, right_matched = matched_bits}
 			continue
 		}
 
@@ -215,46 +205,33 @@ prepare_stmt_joins :: proc(
 		// Swap build side onto materialized `left_slice` when strictly smaller and profitable.
 		swap_left := ji == 0 && allow_left_swap && shared == nil &&
 			(j.kind == .Inner || j.kind == .Left || j.kind == .Right) &&
-			u64(len(left_slice)) * 2 < u64(len(rows)) && len(rows) > 64 &&
-			u64(len(left_slice)) <= u64(max(u32)) && u64(len(rows)) <= u64(max(u32))
-		left_matched: []bool
-		left_pre_ok: []bool
+			u64(len(left_slice)) * 2 < u64(len(pj.rows)) && len(pj.rows) > 64 &&
+			u64(len(left_slice)) <= u64(max(u32)) && u64(len(pj.rows)) <= u64(max(u32))
 		if swap_left {
 			if j.kind == .Left && len(left_slice) > 0 {
 				lm, lerr := make([]bool, len(left_slice), alloc)
 				if lerr != nil {
-					for r in rows { query.release(h, r) }
-					delete(rows)
-					delete(matched_bits, alloc)
 					run.err_msg = "memory budget exceeded"
 					return .Exceeded
 				}
-				left_matched = lm
+				pj.left_matched = lm
 			}
 			if s.pre_where != nil && len(left_slice) > 0 {
 				lp, lperr := make([]bool, len(left_slice), alloc)
 				if lperr != nil {
-					for r in rows { query.release(h, r) }
-					delete(rows)
-					delete(matched_bits, alloc)
-					delete(left_matched, alloc)
 					run.err_msg = "memory budget exceeded"
 					return .Exceeded
 				}
-				left_pre_ok = lp
+				pj.left_pre_ok = lp
 			}
 		}
 
-		build_rows := left_slice if swap_left else rows[:]
+		build_rows := left_slice if swap_left else pj.rows[:]
 		key_slot := 0 if swap_left else right_idx
 		use_right := !swap_left
-		query.hash_index_init(&pjoins[ji].index, h)
-		pjoins[ji].has_index = true
-		pjoins[ji].swapped_left = swap_left
-		pjoins[ji].rows = rows
-		pjoins[ji].right_matched = matched_bits
-		pjoins[ji].left_matched = left_matched
-		pjoins[ji].left_pre_ok = left_pre_ok
+		query.hash_index_init(&pj.index, h)
+		pj.has_index = true
+		pj.swapped_left = swap_left
 		run.ec.rows = tmp_tuple
 		run.ec.agg_vals = nil
 		run.ec.select_vals = nil
@@ -271,21 +248,21 @@ prepare_stmt_joins :: proc(
 				if tb != .True {
 					continue
 				}
-				left_pre_ok[idx] = true
+				pj.left_pre_ok[idx] = true
 			}
 			k, kvalid, kok := eval_join_key(&run.ec, j.equi_keys, use_right = use_right)
 			if !kok {
 				return run.ec.end
 			}
 			if kvalid {
-				ist := query.hash_index_add_ordinal(&pjoins[ji].index, k, query.ABSENT, u32(idx))
+				ist := query.hash_index_add_ordinal(&pj.index, k, query.ABSENT, u32(idx))
 				query.release(h, k)
 				if ist != .Ok {
 					return map_heap_end(h)
 				}
 			}
 		}
-		if query.hash_index_seal(&pjoins[ji].index) != .Ok {
+		if query.hash_index_seal(&pj.index) != .Ok {
 			return map_heap_end(h)
 		}
 	}

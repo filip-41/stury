@@ -272,7 +272,7 @@ build_select_row :: proc(
 			} else {
 				vok: bool
 				e := item.expr
-				if !run.ec.has_steps && e != nil && e.kind == .Path && e.table_idx >= 0 && !e.is_outer && !e.whole_row && e.alias_ref < 0 && len(e.steps) == 1 && e.table_idx < len(tuple) {
+				if !run.ec.steps.active && e != nil && e.kind == .Path && e.table_idx >= 0 && !e.is_outer && !e.whole_row && e.alias_ref < 0 && len(e.steps) == 1 && e.table_idx < len(tuple) {
 					found_col: bool
 					miss_col: string
 					v, found_col, miss_col, vok = eval_path_on_row(&run.ec, tuple[e.table_idx], e.steps, e.step_ci)

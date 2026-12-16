@@ -143,13 +143,9 @@ xlsx_compact_rows_xml :: proc(
 
 	scratch := make([dynamic]u8, allocator)
 	defer delete(scratch)
-	splices := make([dynamic]edit.Splice, allocator)
-	defer delete(splices)
-	bufs := make([dynamic][]u8, allocator)
-	defer {
-		for b in bufs { delete(b, allocator) }
-		delete(bufs)
-	}
+	sl: Xml_Splice_List
+	xml_splice_init(&sl, allocator)
+	defer xml_splice_destroy(&sl)
 	rbuf := make([dynamic]u8, allocator)
 	defer delete(rbuf)
 
@@ -191,7 +187,7 @@ xlsx_compact_rows_xml :: proc(
 										append(&rbuf, ':') or_return
 										append(&rbuf, ..transmute([]u8)s2) or_return
 									}
-									push_splice_copy(&splices, &bufs, bom + ra.val_lo, bom + ra.val_hi, rbuf[:], allocator) or_return
+									xml_splice_push_copy(&sl, bom + ra.val_lo, bom + ra.val_hi, rbuf[:]) or_return
 								}
 							}
 						}
@@ -213,7 +209,7 @@ xlsx_compact_rows_xml :: proc(
 								if sh > 0 {
 									nbuf: [24]u8
 									nk := spell.put_i64(raw_data(nbuf[:]), i64(u32(rnum) - sh))
-									push_splice_copy(&splices, &bufs, bom + ra.val_lo, bom + ra.val_hi, nbuf[:nk], allocator) or_return
+									xml_splice_push_copy(&sl, bom + ra.val_lo, bom + ra.val_hi, nbuf[:nk]) or_return
 								}
 							}
 						}
@@ -226,7 +222,7 @@ xlsx_compact_rows_xml :: proc(
 								if sh > 0 {
 									cbuf: [32]u8
 									ref := format_a1_ref(u32(c), u32(rnum) - sh, &cbuf)
-									push_splice_copy(&splices, &bufs, bom + ra.val_lo, bom + ra.val_hi, transmute([]u8)ref, allocator) or_return
+									xml_splice_push_copy(&sl, bom + ra.val_lo, bom + ra.val_hi, transmute([]u8)ref) or_return
 								}
 							}
 						}
@@ -240,14 +236,7 @@ xlsx_compact_rows_xml :: proc(
 		}
 	}
 
-	if len(splices) == 0 {
-		cp := slice.clone(ws_bytes, allocator) or_return
-		return cp, nil
-	}
-	patched, recs, rew := edit.apply_splices(ws_bytes, splices[:], allocator) or_return
-	delete(recs, allocator)
-	delete(rew, allocator)
-	return patched, nil
+	return xml_splice_apply_or_clone(&sl, ws_bytes)
 }
 
 // Patches an OOXML `.rels` file: removes `/calcChain` (if `drop_calc_chain`), removes any
@@ -270,13 +259,9 @@ xlsx_patch_rels_multi_xml :: proc(
 
 	scratch := make([dynamic]u8, allocator)
 	defer delete(scratch)
-	splices := make([dynamic]edit.Splice, allocator)
-	defer delete(splices)
-	bufs := make([dynamic][]u8, allocator)
-	defer {
-		for b in bufs { delete(b, allocator) }
-		delete(bufs)
-	}
+	sl: Xml_Splice_List
+	xml_splice_init(&sl, allocator)
+	defer xml_splice_destroy(&sl)
 
 	used_ids := make(map[string]struct{}, 16, allocator)
 	defer {
@@ -341,7 +326,7 @@ xlsx_patch_rels_multi_xml :: proc(
 				}
 				if should_drop {
 					if tok.self_closing {
-						append(&splices, edit.Splice{lo = u64(bom + tok.lo), hi = u64(bom + tok.hi)}) or_return
+						xml_splice_push(&sl, bom + tok.lo, bom + tok.hi) or_return
 					} else {
 						in_drop = true
 						drop_depth = xr.depth
@@ -351,7 +336,7 @@ xlsx_patch_rels_multi_xml :: proc(
 			}
 		case .End_Elem:
 			if in_drop && xr.depth < drop_depth {
-				append(&splices, edit.Splice{lo = u64(bom + drop_lo), hi = u64(bom + tok.hi)}) or_return
+				xml_splice_push(&sl, bom + drop_lo, bom + tok.hi) or_return
 				in_drop = false
 			} else if has_root && !root_self && xr.depth == 0 && xml_tok_local(tok) == "Relationships" {
 				root_close_lo = tok.lo
@@ -365,9 +350,6 @@ xlsx_patch_rels_multi_xml :: proc(
 		}
 		ins := make([dynamic]u8, allocator)
 		defer delete(ins)
-		if root_self {
-			append(&ins, '>') or_return
-		}
 		next_id := 1
 		for &ad in adds {
 			id_buf: [32]u8
@@ -392,21 +374,10 @@ xlsx_patch_rels_multi_xml :: proc(
 			xml_append_attr_escaped(&ins, ad.target) or_return
 			append(&ins, ..transmute([]u8)string(`"/>`)) or_return
 		}
-		if root_self {
-			append(&ins, ..transmute([]u8)string(`</Relationships>`)) or_return
-			push_splice_copy(&splices, &bufs, bom + root_open_hi - 2, bom + root_open_hi, ins[:], allocator) or_return
-		} else {
-			push_splice_copy(&splices, &bufs, bom + root_close_lo, bom + root_close_lo, ins[:], allocator) or_return
-		}
+		xml_splice_insert_elem_tail(&sl, root_self, bom + root_open_hi, bom + root_close_lo, `</Relationships>`, ins[:]) or_return
 	}
 
-	if len(splices) == 0 {
-		return nil, false, nil
-	}
-	patched, recs, rew := edit.apply_splices(rels_bytes, splices[:], allocator) or_return
-	delete(recs, allocator)
-	delete(rew, allocator)
-	return patched, true, nil
+	return xml_splice_apply(&sl, rels_bytes)
 }
 
 // Patches `[Content_Types].xml`: splices out `<Override>` entries matching `drop_parts`
@@ -430,13 +401,9 @@ xlsx_patch_content_types_multi_xml :: proc(
 
 	scratch := make([dynamic]u8, allocator)
 	defer delete(scratch)
-	splices := make([dynamic]edit.Splice, allocator)
-	defer delete(splices)
-	bufs := make([dynamic][]u8, allocator)
-	defer {
-		for b in bufs { delete(b, allocator) }
-		delete(bufs)
-	}
+	sl: Xml_Splice_List
+	xml_splice_init(&sl, allocator)
+	defer xml_splice_destroy(&sl)
 
 	has_types := false
 	types_self := false
@@ -470,7 +437,7 @@ xlsx_patch_content_types_multi_xml :: proc(
 						for dp in drop_parts {
 							if spell.ascii_eq_fold(norm, dp) {
 								if tok.self_closing {
-									append(&splices, edit.Splice{lo = u64(bom + tok.lo), hi = u64(bom + tok.hi)}) or_return
+									xml_splice_push(&sl, bom + tok.lo, bom + tok.hi) or_return
 								} else {
 									in_ov = true
 									ov_depth = xr.depth
@@ -484,7 +451,7 @@ xlsx_patch_content_types_multi_xml :: proc(
 			}
 		case .End_Elem:
 			if in_ov && xr.depth < ov_depth {
-				append(&splices, edit.Splice{lo = u64(bom + ov_lo), hi = u64(bom + tok.hi)}) or_return
+				xml_splice_push(&sl, bom + ov_lo, bom + tok.hi) or_return
 				in_ov = false
 			} else if has_types && !types_self && xr.depth == 0 && xml_tok_local(tok) == "Types" {
 				types_close_lo = tok.lo
@@ -498,9 +465,6 @@ xlsx_patch_content_types_multi_xml :: proc(
 		}
 		ins := make([dynamic]u8, allocator)
 		defer delete(ins)
-		if types_self {
-			append(&ins, '>') or_return
-		}
 		for ao in add_overrides {
 			append(&ins, ..transmute([]u8)string(`<Override PartName="`)) or_return
 			xml_append_attr_escaped(&ins, ao.part_name) or_return
@@ -508,21 +472,10 @@ xlsx_patch_content_types_multi_xml :: proc(
 			xml_append_attr_escaped(&ins, ao.content_type) or_return
 			append(&ins, ..transmute([]u8)string(`"/>`)) or_return
 		}
-		if types_self {
-			append(&ins, ..transmute([]u8)string(`</Types>`)) or_return
-			push_splice_copy(&splices, &bufs, bom + types_open_hi - 2, bom + types_open_hi, ins[:], allocator) or_return
-		} else {
-			push_splice_copy(&splices, &bufs, bom + types_close_lo, bom + types_close_lo, ins[:], allocator) or_return
-		}
+		xml_splice_insert_elem_tail(&sl, types_self, bom + types_open_hi, bom + types_close_lo, `</Types>`, ins[:]) or_return
 	}
 
-	if len(splices) == 0 {
-		return nil, false, nil
-	}
-	patched, recs, rew := edit.apply_splices(ct_bytes, splices[:], allocator) or_return
-	delete(recs, allocator)
-	delete(rew, allocator)
-	return patched, true, nil
+	return xml_splice_apply(&sl, ct_bytes)
 }
 
 @(private)
@@ -555,13 +508,9 @@ xlsx_patch_workbook_sheets_xml :: proc(
 
 	scratch := make([dynamic]u8, allocator)
 	defer delete(scratch)
-	splices := make([dynamic]edit.Splice, allocator)
-	defer delete(splices)
-	bufs := make([dynamic][]u8, allocator)
-	defer {
-		for b in bufs { delete(b, allocator) }
-		delete(bufs)
-	}
+	sl: Xml_Splice_List
+	xml_splice_init(&sl, allocator)
+	defer xml_splice_destroy(&sl)
 	ebuf := make([dynamic]u8, allocator)
 	defer delete(ebuf)
 
@@ -760,7 +709,7 @@ xlsx_patch_workbook_sheets_xml :: proc(
 						}
 					}
 					if tok.self_closing {
-						append(&splices, edit.Splice{lo = u64(bom + tok.lo), hi = u64(bom + tok.hi)}) or_return
+						xml_splice_push(&sl, bom + tok.lo, bom + tok.hi) or_return
 					} else {
 						in_del_sheet = true
 						del_sheet_depth = xr.depth
@@ -782,14 +731,14 @@ xlsx_patch_workbook_sheets_xml :: proc(
 					check_unique_name(&final_names, renamed_to, allocator) or_return
 					clear(&ebuf)
 					xml_append_attr_escaped(&ebuf, renamed_to) or_return
-					push_splice_copy(&splices, &bufs, bom + name_a.val_lo, bom + name_a.val_hi, ebuf[:], allocator) or_return
+					xml_splice_push_copy(&sl, bom + name_a.val_lo, bom + name_a.val_hi, ebuf[:]) or_return
 				} else {
 					check_unique_name(&final_names, sname_copy, allocator) or_return
 				}
 			}
 		case .End_Elem:
 			if in_del_sheet && xr.depth < del_sheet_depth {
-				append(&splices, edit.Splice{lo = u64(bom + del_sheet_lo), hi = u64(bom + tok.hi)}) or_return
+				xml_splice_push(&sl, bom + del_sheet_lo, bom + tok.hi) or_return
 				in_del_sheet = false
 			} else if in_sheets && xr.depth < sheets_depth {
 				in_sheets = false
@@ -830,18 +779,18 @@ xlsx_patch_workbook_sheets_xml :: proc(
 			if needs_update {
 				nbuf: [24]u8
 				nk := spell.put_u64(raw_data(nbuf[:]), target_idx)
-				push_splice_copy(&splices, &bufs, bom + at.val_lo, bom + at.val_hi, nbuf[:nk], allocator) or_return
+				xml_splice_push_copy(&sl, bom + at.val_lo, bom + at.val_hi, nbuf[:nk]) or_return
 			}
 		}
 		for dn in defined_names {
 			if dn.local_sheet_id < u64(len(old_to_new)) {
 				mapped := old_to_new[int(dn.local_sheet_id)]
 				if mapped < 0 {
-					append(&splices, edit.Splice{lo = u64(bom + dn.elem_lo), hi = u64(bom + dn.elem_hi)}) or_return
+					xml_splice_push(&sl, bom + dn.elem_lo, bom + dn.elem_hi) or_return
 				} else if u64(mapped) != dn.local_sheet_id {
 					nbuf: [24]u8
 					nk := spell.put_u64(raw_data(nbuf[:]), u64(mapped))
-					push_splice_copy(&splices, &bufs, bom + dn.attr_val_lo, bom + dn.attr_val_hi, nbuf[:nk], allocator) or_return
+					xml_splice_push_copy(&sl, bom + dn.attr_val_lo, bom + dn.attr_val_hi, nbuf[:nk]) or_return
 				}
 			}
 		}
@@ -852,9 +801,6 @@ xlsx_patch_workbook_sheets_xml :: proc(
 			return nil, false, edit.refuse(.Invalid_Result, "malformed workbook.xml: missing sheets element")
 		}
 		clear(&ebuf)
-		if sheets_self {
-			append(&ebuf, '>') or_return
-		}
 		for ad in adds {
 			max_sheet_id += 1
 			append(&ebuf, ..transmute([]u8)string(`<sheet name="`)) or_return
@@ -869,21 +815,10 @@ xlsx_patch_workbook_sheets_xml :: proc(
 			append(&ebuf, ..transmute([]u8)ad.rid) or_return
 			append(&ebuf, ..transmute([]u8)string(`"/>`)) or_return
 		}
-		if sheets_self {
-			append(&ebuf, ..transmute([]u8)string(`</sheets>`)) or_return
-			push_splice_copy(&splices, &bufs, bom + sheets_open_hi - 2, bom + sheets_open_hi, ebuf[:], allocator) or_return
-		} else {
-			push_splice_copy(&splices, &bufs, bom + sheets_close_lo, bom + sheets_close_lo, ebuf[:], allocator) or_return
-		}
+		xml_splice_insert_elem_tail(&sl, sheets_self, bom + sheets_open_hi, bom + sheets_close_lo, `</sheets>`, ebuf[:]) or_return
 	}
 
-	if len(splices) == 0 {
-		return nil, false, nil
-	}
-	patched, recs, rew := edit.apply_splices(wb_bytes, splices[:], allocator) or_return
-	delete(recs, allocator)
-	delete(rew, allocator)
-	return patched, true, nil
+	return xml_splice_apply(&sl, wb_bytes)
 }
 
 // Collects rows from a newly added worksheet handle in `ov` into `(headers, rows_patches)` ready for
@@ -1170,13 +1105,9 @@ ods_patch_workbook_tables :: proc(
 
 	scratch := make([dynamic]u8, allocator)
 	defer delete(scratch)
-	splices := make([dynamic]edit.Splice, allocator)
-	defer delete(splices)
-	bufs := make([dynamic][]u8, allocator)
-	defer {
-		for b in bufs { delete(b, allocator) }
-		delete(bufs)
-	}
+	sl: Xml_Splice_List
+	xml_splice_init(&sl, allocator)
+	defer xml_splice_destroy(&sl)
 	ebuf := make([dynamic]u8, allocator)
 	defer delete(ebuf)
 
@@ -1282,7 +1213,7 @@ ods_patch_workbook_tables :: proc(
 				}
 				if is_del {
 					if tok.self_closing {
-						append(&splices, edit.Splice{lo = u64(bom + tok.lo), hi = u64(bom + tok.hi)}) or_return
+						xml_splice_push(&sl, bom + tok.lo, bom + tok.hi) or_return
 					} else {
 						in_del_tbl = true
 						del_tbl_depth = xr.depth
@@ -1303,14 +1234,14 @@ ods_patch_workbook_tables :: proc(
 					check_unique(&final_names, renamed_to, allocator) or_return
 					clear(&ebuf)
 					xml_append_attr_escaped(&ebuf, renamed_to) or_return
-					push_splice_copy(&splices, &bufs, bom + name_a.val_lo, bom + name_a.val_hi, ebuf[:], allocator) or_return
+					xml_splice_push_copy(&sl, bom + name_a.val_lo, bom + name_a.val_hi, ebuf[:]) or_return
 				} else {
 					check_unique(&final_names, tname_copy, allocator) or_return
 				}
 			}
 		case .End_Elem:
 			if in_del_tbl && xr.depth < del_tbl_depth {
-				append(&splices, edit.Splice{lo = u64(bom + del_tbl_lo), hi = u64(bom + tok.hi)}) or_return
+				xml_splice_push(&sl, bom + del_tbl_lo, bom + tok.hi) or_return
 				in_del_tbl = false
 			} else if in_ss && xr.depth < ss_depth {
 				in_ss = false
@@ -1332,35 +1263,16 @@ ods_patch_workbook_tables :: proc(
 			return nil, edit.refuse(.Invalid_Result, "malformed ODS content.xml: missing office:spreadsheet")
 		}
 		clear(&ebuf)
-		if ss_self {
-			append(&ebuf, '>') or_return
-		}
 		for ad in wb_edits.adds {
 			encode_overlay_ods_table(&ebuf, ov, ad.name, ad.handle, no_header, header_row, str_pool, &added_has_formula, allocator) or_return
 		}
-		if ss_self {
-			append(&ebuf, ..transmute([]u8)string(`</office:spreadsheet>`)) or_return
-			push_splice_copy(&splices, &bufs, bom + ss_open_hi - 2, bom + ss_open_hi, ebuf[:], allocator) or_return
-		} else {
-			ins_off := insert_before_lo if insert_before_lo >= 0 else ss_close_lo
-			push_splice_copy(&splices, &bufs, bom + ins_off, bom + ins_off, ebuf[:], allocator) or_return
-		}
+		ins_off := insert_before_lo if insert_before_lo >= 0 else ss_close_lo
+		xml_splice_insert_elem_tail(&sl, ss_self, bom + ss_open_hi, bom + ins_off, `</office:spreadsheet>`, ebuf[:]) or_return
 	}
 
 	if added_has_formula && has_doc_root && !has_xmlns_of && !doc_self {
-		append(&splices, edit.Splice{
-			lo   = u64(bom + doc_open_hi - 1),
-			hi   = u64(bom + doc_open_hi - 1),
-			text = transmute([]u8)string(ODS_OF_NS_DECL),
-		}) or_return
+		xml_splice_push(&sl, bom + doc_open_hi - 1, bom + doc_open_hi - 1, transmute([]u8)string(ODS_OF_NS_DECL)) or_return
 	}
 
-	if len(splices) == 0 {
-		cp := slice.clone(xml_bytes, allocator) or_return
-		return cp, nil
-	}
-	patched, recs, rew := edit.apply_splices(xml_bytes, splices[:], allocator) or_return
-	delete(recs, allocator)
-	delete(rew, allocator)
-	return patched, nil
+	return xml_splice_apply_or_clone(&sl, xml_bytes)
 }

@@ -10,6 +10,39 @@ import "stury:lib/core/tape"
 @(private) ODS_MIMETYPE     :: "application/vnd.oasis.opendocument.spreadsheet"
 @(private) MAX_SPACE_REPEAT :: u64(65_536)
 
+// Opens an ODS ZIP archive, validates optional `mimetype`, and extracts optional `styles.xml`
+// and required `content.xml`. Returned slices alias either `styles_buf`/`content_buf` or `src`.
+@(private, require_results)
+ods_extract_archive_xml :: proc(
+	src: []u8,
+	budget: tape.Budget,
+	styles_buf: ^[dynamic]u8,
+	content_buf: ^[dynamic]u8,
+	steps: ^u64,
+	allocator: runtime.Allocator,
+) -> (styles_bytes: []u8, content_bytes: []u8, err: tape.Error) {
+	inflated_total := u64(0)
+	z := zip_open(src, budget, allocator, steps) or_return
+	defer zip_destroy(&z)
+
+	if mt_entry, has_mt := zip_find(&z, "mimetype"); has_mt {
+		mt_bytes := zip_extract(&z, mt_entry, content_buf, budget, &inflated_total, allocator) or_return
+		if string(mt_bytes) != ODS_MIMETYPE {
+			return nil, nil, fault_at(u64(mt_entry.local_offset), .Bad_Mimetype)
+		}
+	}
+
+	if st_entry, has_st := zip_find(&z, "styles.xml"); has_st {
+		styles_bytes = zip_extract(&z, st_entry, styles_buf, budget, &inflated_total, allocator) or_return
+	}
+	content_entry, has_content := zip_find(&z, "content.xml")
+	if !has_content {
+		return nil, nil, fault_at(0, .Bad_Workbook)
+	}
+	content_bytes = zip_extract(&z, content_entry, content_buf, budget, &inflated_total, allocator) or_return
+	return styles_bytes, content_bytes, nil
+}
+
 @(private, require_results)
 ods_parse :: proc(
 	src: []u8,
@@ -22,34 +55,12 @@ ods_parse :: proc(
 	lax_utf8 := .Invalid_Utf8 in opts.tolerate
 	steps := u64(0)
 	step_limit := opts.budget.steps
-	inflated_total := u64(0)
-
-	z := zip_open(src, opts.budget, allocator, &steps) or_return
-	defer zip_destroy(&z)
 
 	entry_buf := make([dynamic]u8, allocator)
 	defer delete(entry_buf)
-
-	// 1. Validate `mimetype` when present.
-	if mt_entry, has_mt := zip_find(&z, "mimetype"); has_mt {
-		mt_bytes := zip_extract(&z, mt_entry, &entry_buf, opts.budget, &inflated_total, allocator) or_return
-		if string(mt_bytes) != ODS_MIMETYPE {
-			return fault_at(u64(mt_entry.local_offset), .Bad_Mimetype)
-		}
-	}
-
-	// 2. Extract optional `styles.xml` and required `content.xml`.
 	styles_buf := make([dynamic]u8, allocator)
 	defer delete(styles_buf)
-	styles_bytes: []u8
-	if st_entry, has_st := zip_find(&z, "styles.xml"); has_st {
-		styles_bytes = zip_extract(&z, st_entry, &styles_buf, opts.budget, &inflated_total, allocator) or_return
-	}
-	content_entry, has_content := zip_find(&z, "content.xml")
-	if !has_content {
-		return fault_at(0, .Bad_Workbook)
-	}
-	content_bytes := zip_extract(&z, content_entry, &entry_buf, opts.budget, &inflated_total, allocator) or_return
+	styles_bytes, content_bytes := ods_extract_archive_xml(src, opts.budget, &styles_buf, &entry_buf, &steps, allocator) or_return
 
 	// 3. Resolve target sheet index and optional range/defined-name bounds.
 	target_idx := -1
@@ -233,18 +244,8 @@ ods_collect_table_names :: proc(
 			} else if loc == "table" {
 				cur_depth := xr.depth + (1 if tok.self_closing else 0)
 				if cur_depth == ss_depth + 1 {
-					attrs := xml_attrs(&xr)
-					nm := ""
-					if a, ok := ods_find_attr(attrs, "table:name", "name"); ok {
-						nm = xml_attr_value(a, &scratch) or_return
-					}
-					stt := Sheet_State.Visible
-					if a, ok := ods_find_attr(attrs, "table:style-name", "style-name"); ok {
-						sn := xml_attr_value(a, &scratch) or_return
-						if sn in styles.hidden_sheets {
-							stt = .Hidden
-						}
-					}
+					nm, is_hidden := ods_parse_table_attrs(xml_attrs(&xr), &styles.hidden_sheets, &scratch) or_return
+					stt := Sheet_State.Hidden if is_hidden else Sheet_State.Visible
 					cloned, cerr := strings.clone(nm, allocator)
 					if cerr != nil { return cerr }
 					if _, aerr := append(names, cloned); aerr != nil {
@@ -720,20 +721,10 @@ ods_parse_content_xml :: proc(
 					table_idx += 1
 					found_tables^ = table_idx
 					if all_sheets || idx == target_idx {
-						attrs := xml_attrs(&xr)
-						sheet_state := Sheet_State.Visible
-						if a, ok := ods_find_attr(attrs, "table:style-name", "style-name"); ok {
-							sn := xml_attr_value(a, &scratch) or_return
-							if sn in styles.hidden_sheets {
-								sheet_state = .Hidden
-							}
-						}
+						nm, is_hidden := ods_parse_table_attrs(xml_attrs(&xr), &styles.hidden_sheets, &scratch) or_return
+						sheet_state := Sheet_State.Hidden if is_hidden else Sheet_State.Visible
 						if skip_hidden_sheets && sheet_state != .Visible {
 							continue
-						}
-						nm := ""
-						if a, ok := ods_find_attr(attrs, "table:name", "name"); ok {
-							nm = xml_attr_value(a, &scratch) or_return
 						}
 						nlo, nn := wb_intern(wb, nm, budget) or_return
 						idx_buf: [24]u8

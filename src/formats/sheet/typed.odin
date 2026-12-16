@@ -2,7 +2,6 @@ package sheet
 
 import "base:runtime"
 import "core:io"
-import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/typed"
 import ops_write "stury:lib/ops/write"
@@ -13,6 +12,11 @@ import schema_check "stury:lib/schema/check"
 
 @(private)
 TAG :: "sheet"
+
+@(private = "file", require_results)
+build_no_map :: proc(src: []u8, spec: Spec, opts: Options, a: runtime.Allocator) -> (tape.Document, tape.Error) {
+	return build_internal(src, spec, opts, a, attach_map = false)
+}
 
 // Schema validation over an XLSX or ODS buffer against a compiled `schema_check.Plan`.
 @(require_results)
@@ -25,22 +29,11 @@ check :: proc(
 	allocator := context.allocator,
 	sheet_opts := Sheet_Options{},
 ) -> schema_check.Result {
-	if spec > max(Spec) {
-		return {valid = false, err = {kind = .Bad_Option, keyword = "spec"}}
-	}
-	read_opts := Options{dups = opts.dups, budget = opts.budget, scratch = opts.scratch}
+	fopts: tape.Format_Options
 	if sheet_opts.sheet != "" || sheet_opts.no_header || sheet_opts.all_sheets || sheet_opts.header_row != 0 || sheet_opts.flags != {} || sheet_opts.selector != .Sheet {
-		read_opts.format = sheet_opts
+		fopts = sheet_opts
 	}
-	doc, berr := build_internal(src, spec, read_opts, allocator, attach_map = false)
-	if berr != nil {
-		_, is_ex := berr.(tape.Exceeded)
-		_, is_oom := berr.(runtime.Allocator_Error)
-		k := schema_check.Error_Kind.Exceeded if is_ex else .No_Memory if is_oom else .Walk
-		return {valid = false, err = {kind = k, walk_err = berr}, allocator = allocator}
-	}
-	defer tape.destroy(&doc)
-	return schema_check.check_document(&doc, plan, opts, sink, allocator)
+	return schema_check.check_via_build(src, plan, spec, opts, sink, allocator, build_no_map, fopts)
 }
 
 // Unmarshals an XLSX or ODS spreadsheet into an Odin target value (typically `[]Row_Struct` or `[dynamic]Row_Struct`).
@@ -53,62 +46,7 @@ unmarshal :: proc(
 	opts := Options{},
 	allocator := context.allocator,
 ) -> tape.Error {
-	eff_read := read
-	eff_read.borrow_strings = false
-	switch spec {
-	case .Xlsx:
-		return unmarshal_spec(src, target, T, .Xlsx, eff_read, opts, allocator)
-	case .Ods:
-		return unmarshal_spec(src, target, T, .Ods, eff_read, opts, allocator)
-	}
-	return tape.Bad_Option{"spec"}
-}
-
-@(private = "file")
-unmarshal_walk_doc :: proc(
-	doc: ^tape.Document,
-	h: ^typed.Text_Reader,
-	regs: ^hook.Regs,
-	a: runtime.Allocator,
-) -> (u64, tape.Error, bool) {
-	h.base = raw_data(doc.src)
-	h.len = u64(len(doc.src))
-	act: hook.Action
-	emit_err: tape.Error
-	typed.emit_doc_subtree(doc, tape.ROOT, h, regs, &act, number_value, a, &emit_err)
-	if emit_err != nil {
-		return 0, emit_err, false
-	}
-	return u64(len(doc.src)), nil, .Tolerated in doc.flags
-}
-
-@(private = "file")
-unmarshal_spec :: proc(
-	src: []u8,
-	target: rawptr,
-	T: typeid,
-	$S: Spec,
-	read: Unmarshal_Options,
-	opts: Options,
-	allocator: runtime.Allocator,
-) -> tape.Error {
-	walk :: proc "contextless" (
-		src: []u8,
-		opts: Options,
-		h: ^typed.Text_Reader,
-		regs: ^hook.Regs,
-		a: runtime.Allocator,
-		ctx: ^runtime.Context,
-	) -> (u64, tape.Error, bool) {
-		context = ctx^
-		doc, berr := build_internal(src, S, opts, a, attach_map = false)
-		if berr != nil {
-			return 0, berr, false
-		}
-		defer tape.destroy(&doc)
-		return unmarshal_walk_doc(&doc, h, regs, a)
-	}
-	return typed.read(src, target, T, &FORMATS[S], TAG, opts, read, allocator, typed.Text_Reader, walk)
+	return typed.read_via_build(src, target, T, spec, &FORMATS, tape.FORMAT_ID_SHEET, TAG, read, opts, allocator, build_no_map, number_value)
 }
 
 // Marshals an Odin slice/array of structs or maps into XLSX or ODS bytes.
@@ -150,32 +88,14 @@ marshal_run :: proc(
 	plan: ^Plan,
 	allocator: runtime.Allocator,
 ) -> (out: []u8, err: Write_Error) {
-	if cerr := ops_write.check_options(u8(spec), u8(max(Spec)), opts, {.Sort_Keys, .Sheet_Format}); cerr != nil {
-		return nil, cerr
+	emit :: proc(w: ^ops_write.Token_Tape, v: rawptr, Ti: typeid, p: ^Plan, a: runtime.Allocator) -> (Write_Error, tape.Error) {
+		return typed.marshal(v, Ti, TAG, p, w, ops_write.token_tape_take, a)
 	}
-	tt: ops_write.Token_Tape
-	if serr := ops_write.token_tape_start(&tt, false, 0, allocator); serr != nil {
-		return nil, serr
+	write_buf :: proc(doc: ^tape.Document, s: Spec, o: Write_Options, _: struct{}, a: runtime.Allocator) -> ([]u8, tape.Facts, Write_Error) {
+		return write(doc, s, o, a)
 	}
-	defer ops_write.token_tape_drop(&tt)
-	werr, merr := typed.marshal(value, T, TAG, plan, &tt, ops_write.token_tape_take, allocator)
-	if werr != nil {
-		return nil, werr
+	write_sink :: proc(sk: io.Writer, doc: ^tape.Document, s: Spec, o: Write_Options, _: struct{}, a: runtime.Allocator) -> (tape.Facts, Write_Error) {
+		return write_to(sk, doc, s, o, a)
 	}
-	if merr != nil {
-		return nil, ops_write.typed_error(merr)
-	}
-	if !ops_write.token_tape_done(&tt) {
-		return nil, ops_write.Refused{0, .Malformed}
-	}
-	doc, derr := ops_write.token_tape_document(&tt)
-	if derr != nil {
-		return nil, derr
-	}
-	if sink.procedure != nil {
-		_, aerr := write_to(sink, &doc, spec, opts, allocator)
-		return nil, aerr
-	}
-	bytes, _, aerr := write(&doc, spec, opts, allocator)
-	return bytes, aerr
+	return ops_write.marshal_via_token_tape(sink, value, T, spec, opts, {.Sort_Keys, .Sheet_Format}, struct{}{}, plan, allocator, emit, write_buf, write_sink)
 }

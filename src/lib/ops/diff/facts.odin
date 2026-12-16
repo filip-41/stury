@@ -146,7 +146,7 @@ diff_facts :: #force_no_inline proc(d: ^Differ, a, b: tape.Node_Index) -> Error 
 		if kind == .Attribute && attrs_equal_ordered(d, da, db, fa, fb) {
 			continue
 		}
-		if d.scratch_gate.failed {
+		if d.scratch_gate.refused {
 			return .Out_Of_Memory
 		}
 		old_texts := fact_texts(d, da, a, fa, kind, old_buf[:]) or_return
@@ -264,7 +264,7 @@ fact_texts :: proc(
 			kt, vt := tape.attribute(doc, f)
 			ks, _, okk := read_token_text(doc, kt, kb[:], d.scratch)
 			vs, _, okv := read_token_text(doc, vt, vb[:], d.scratch)
-			if d.scratch_gate.failed {
+			if d.scratch_gate.refused {
 				return nil, .Out_Of_Memory
 			}
 			if okk && okv {

@@ -84,6 +84,49 @@ pointer_of :: proc(steps: []Step, allocator: runtime.Allocator) -> (ptr: string,
 	return string(buf[:w]), nil
 }
 
+// Deep-copies `steps` (cloning every `Name` string) using `allocator`, rolling back partial allocations on OOM.
+@(require_results)
+clone_steps :: proc(steps: []Step, allocator: runtime.Allocator) -> ([]Step, runtime.Allocator_Error) {
+	if len(steps) == 0 {
+		return nil, nil
+	}
+	out, err := make([]Step, len(steps), allocator)
+	if err != nil || len(out) < len(steps) {
+		return nil, err if err != nil else .Out_Of_Memory
+	}
+	for s, i in steps {
+		if nm, ok := s.(Name); ok {
+			if len(nm) == 0 {
+				out[i] = Name("")
+				continue
+			}
+			buf, cerr := alloc_exact(len(nm), 1, allocator)
+			if cerr != nil {
+				destroy_steps(out[:i], allocator, free_slice = false)
+				delete(out, allocator)
+				return nil, cerr
+			}
+			copy(buf, string(nm))
+			out[i] = Name(string(buf))
+		} else {
+			out[i] = s
+		}
+	}
+	return out, nil
+}
+
+// Frees every `Name` string owned by `steps`, and (when `free_slice` is true) the `steps` slice itself.
+destroy_steps :: proc(steps: []Step, allocator: runtime.Allocator, free_slice := true) {
+	for s in steps {
+		if nm, ok := s.(Name); ok {
+			delete(string(nm), allocator)
+		}
+	}
+	if free_slice {
+		delete(steps, allocator)
+	}
+}
+
 // How much of a matched value a partial read retains. Scalars are always kept whole.
 Grain :: enum u8 {
 	Whole,

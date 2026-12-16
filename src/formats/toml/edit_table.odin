@@ -195,17 +195,17 @@ toml_table_insert_pos_ex :: proc(cx: ^Section_Cx, sec_path: string, span_lo, spa
 				break
 			}
 			if sec.body_hi <= span_hi {
-				return toml_trim_blank_tail(cx.src, span_lo, sec.head_lo), true
+				return edit.trim_trailing_blank_lines(cx.src, span_lo, sec.head_lo), true
 			}
 		}
-		return toml_trim_blank_tail(cx.src, span_lo, span_hi), true
+		return edit.trim_trailing_blank_lines(cx.src, span_lo, span_hi), true
 	}
 	for sec in cx.sections[sections_from_lo(cx, span_lo):] {
 		if sec.head_lo >= span_hi {
 			break
 		}
 		if sec.body_hi <= span_hi && sec.path == sec_path && (!sec.is_array || allow_array) {
-			return toml_trim_blank_tail(cx.src, sec.body_lo, sec.body_hi), true
+			return edit.trim_trailing_blank_lines(cx.src, sec.body_lo, sec.body_hi), true
 		}
 	}
 	return span_hi, false
@@ -222,7 +222,7 @@ toml_implicit_insert_pos :: proc(cx: ^Section_Cx, path_pref: string, span_lo, sp
 			best_lo, best_hi, has_best = sec.body_lo, sec.body_hi, true
 		}
 	}
-	return toml_trim_blank_tail(cx.src, best_lo, best_hi) if has_best else toml_trim_blank_tail(cx.src, span_lo, span_hi)
+	return edit.trim_trailing_blank_lines(cx.src, best_lo, best_hi) if has_best else edit.trim_trailing_blank_lines(cx.src, span_lo, span_hi)
 }
 
 @(private = "file")

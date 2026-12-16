@@ -1,9 +1,7 @@
 package query
 
-import "core:math"
-
 // Compact open-addressed hash set/multiset over `query.Value` (O(distinct) memory).
-// Uses `query.hash` and `value_set_equal` (coalescing `NaN == NaN` and `Absent == Null`).
+// Uses `query.hash` and `equal_group` (coalescing `NaN == NaN` and `Absent == Null`).
 
 Value_Set_Entry :: struct {
 	val:   Value,
@@ -37,25 +35,6 @@ value_set_destroy :: proc(vs: ^Value_Set) {
 }
 
 @(private = "file")
-value_set_equal :: proc(h: ^Heap, a, b: Value) -> (bool, Status) {
-	ta, tb := type_of(a), type_of(b)
-	if ta != tb {
-		return false, .Ok
-	}
-	if ta == .Number {
-		if a.kind == .Double && b.kind == .Double && math.is_nan(a.f) && math.is_nan(b.f) {
-			return true, .Ok
-		}
-		return compare_numbers(h, a, b) == 0, .Error if h.err.kind != .None else .Ok
-	}
-	if ta == .Array || ta == .Object {
-		c, st := compare(h, a, b, JSON_ORDER)
-		return c == 0, st
-	}
-	return equal(h, a, b)
-}
-
-@(private = "file")
 value_set_rehash :: proc(vs: ^Value_Set, new_cap: int) -> Status {
 	alloc := heap_allocator(vs.h)
 	buckets, err := make([]int, new_cap, alloc)
@@ -75,6 +54,36 @@ value_set_rehash :: proc(vs: ^Value_Set, new_cap: int) -> Status {
 	return .Ok
 }
 
+@(private = "file")
+value_set_probe :: proc(vs: ^Value_Set, v: Value, hv: u64) -> (idx: int, found: bool, status: Status) {
+	if len(vs.buckets) == 0 {
+		return -1, false, .Ok
+	}
+	mask := len(vs.buckets) - 1
+	for at := int(hv) & mask; ; at = (at + 1) & mask {
+		slot := vs.buckets[at]
+		if slot == 0 {
+			return -1, false, .Ok
+		}
+		cand := slot - 1
+		if vs.entries[cand].hash == hv {
+			if equal_group(vs.h, vs.entries[cand].val, v) or_return {
+				return cand, true, .Ok
+			}
+		}
+	}
+}
+
+// Looks up `val` (normalizing `.Absent` to `NULL`) in `vs`, returning its entry index if present.
+value_set_find :: proc(vs: ^Value_Set, val: Value) -> (idx: int, found: bool, status: Status) {
+	if len(vs.buckets) == 0 {
+		return -1, false, .Ok
+	}
+	v := NULL if val.kind == .Absent else val
+	hv := hash(vs.h, v) or_return
+	return value_set_probe(vs, v, hv)
+}
+
 // Inserts `val` into `vs` (normalizing `.Absent` to `NULL`), incrementing its `count`.
 // Returns `(entry_idx, added, status)`.
 value_set_add :: proc(vs: ^Value_Set, val: Value, detach := false) -> (idx: int, added: bool, status: Status) {
@@ -82,21 +91,9 @@ value_set_add :: proc(vs: ^Value_Set, val: Value, detach := false) -> (idx: int,
 	v := NULL if val.kind == .Absent else val
 	hv := hash(h, v) or_return
 
-	if len(vs.buckets) > 0 {
-		mask := len(vs.buckets) - 1
-		for at := int(hv) & mask; ; at = (at + 1) & mask {
-			slot := vs.buckets[at]
-			if slot == 0 {
-				break
-			}
-			cand := slot - 1
-			if vs.entries[cand].hash == hv {
-				if value_set_equal(h, vs.entries[cand].val, v) or_return {
-					vs.entries[cand].count += 1
-					return cand, false, .Ok
-				}
-			}
-		}
+	if existing, found := value_set_probe(vs, v, hv) or_return; found {
+		vs.entries[existing].count += 1
+		return existing, false, .Ok
 	}
 
 	if len(vs.entries) >= len(vs.buckets) / 2 {

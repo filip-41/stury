@@ -5,6 +5,7 @@ import "base:runtime"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
+import "stury:lib/ops/typed"
 
 // Parallel chunk planning and multi-threaded validate, build, and unmarshal for binary formats.
 
@@ -312,6 +313,64 @@ validate_single_pass :: #force_no_inline proc(
 		}
 	}
 	return st0.d == 0 && st0.i == n
+}
+
+// Retires `m` completed items into `st` without crossing a guarded container (map/tag) unless closing a child.
+val_complete_safe :: #force_inline proc "contextless" (st: ^$Abs_Pass, m: u64, from_child: bool, $COUNT_MASK, $FLAG_GUARD: u64) -> (ok, closed: bool) #no_bounds_check {
+	rem, child := m, from_child
+	for rem > 0 {
+		if st.d == 0 { return false, true }
+		if rem > u64(child) && st.top & FLAG_GUARD != 0 { return false, false }
+		waits := st.top & COUNT_MASK
+		if rem < waits {
+			st.top -= rem
+			return true, false
+		}
+		rem -= waits
+		st.d -= 1
+		st.top = st.stack[st.d].frame
+		if st.d == 0 { return rem == 0, true }
+		rem += 1
+		child = true
+	}
+	return true, false
+}
+
+// Reconciles `rem_in` definite virtual items from relative chunk `sm` into absolute state `st`,
+// running `run_abs_stop` directly through any straddling guarded container (map/tag) to verify key/tag rules.
+val_carry_definite :: #force_inline proc(
+	src: []u8, st: ^$Abs_Pass, sm: ^$Rel_Pass, rem_in, limit: u64, lax_utf8: bool,
+	$COUNT_MASK, $FLAG_GUARD, $FLAG_INDEF, $FLAG_TAG: u64,
+	$key_is_due: proc "contextless" (top: u64) -> bool,
+	$run_abs_stop: proc(src: []u8, st: ^Abs_Pass, stop: u64, lax_utf8: bool, stop_below_d: u64) -> Pass_End,
+) -> (ok, closed: bool) #no_bounds_check {
+	rem := rem_in
+	for rem > 0 && st.d > 0 && st.top & FLAG_GUARD != 0 {
+		when FLAG_INDEF != 0 {
+			if st.top & FLAG_INDEF != 0 { return false, false }
+		}
+		waits := st.top & COUNT_MASK
+		if waits > rem { return false, false }
+		stop_d := st.d
+		res := run_abs_stop(src, st, sm.i, lax_utf8, stop_d)
+		if u64(st.c) > limit { return false, false }
+		rem -= waits
+		if res == .Ended {
+			if st.d == 0 { return rem == 0 && sm.d == 0 && st.i == sm.i, true }
+			return false, false
+		}
+		if res != .Stopped || st.d >= stop_d { return false, false }
+	}
+	step_ok, step_closed := val_complete_safe(st, rem, false, COUNT_MASK, FLAG_GUARD)
+	if !step_ok { return false, false }
+	if step_closed { return sm.d == 0, true }
+	if sm.d > 0 {
+		if st.d == 0 || key_is_due(st.top) { return false, false }
+		when FLAG_TAG != 0 {
+			if st.top & FLAG_TAG != 0 { return false, false }
+		}
+	}
+	return true, false
 }
 
 // Gives `m` completed items to the innermost level of absolute pass `st`, closing each exhausted frame.
@@ -638,6 +697,30 @@ walk_part_typed :: #force_inline proc "contextless" (
 	w.depth = min(w.limit, u64(WALK_LEVELS))
 	r := run_fn(&w, u64(from), 1, last_top if end else open_top, regs)
 	return typed_part_verdict(r, u64(len(src)), to, end, sp^, rules, codes)
+}
+
+// Plans depth-1 seams and runs `typed.read_parallel_list` for a root binary array (`cbor`, `msgpack`).
+unmarshal_parallel_list :: proc(
+	src: []u8, target: rawptr, T: typeid, f: ^tape.Format, rules: ^tape.Rules, tag: string, head_len: u64,
+	$H, $Level, $Abs_Pass: typeid, $FLAG_SKIP: u64,
+	read: typed.Unmarshal_Options, opts: tape.Options, caller: runtime.Allocator,
+	$plan_parts_fn: proc(src: []u8, want: int, plan: ^Plan, runner: ^tape.Runner) -> bool,
+	$run_abs: proc(src: []u8, st: ^Abs_Pass, stop: u64, plan: ^Plan) -> Pass_End,
+	$walk_fn: proc "contextless" (src: []u8, from, to: int, end: bool, last_top: u64, opts: tape.Options, hk: ^H, regs: ^hook.Regs) -> (tape.Error, bool),
+) -> bool {
+	want := min(tape.chunk_count(opts.runner, len(src)), typed.MAX_PARALLEL_PARTS)
+	scratch := hook.scratch_backing(opts, caller)
+	parts: [typed.MAX_PARALLEL_PARTS]typed.Parallel_Part
+	n_parts, last_top, dok := depth1_parts(src, want, opts, scratch, head_len, parts[:], Level, Abs_Pass, FLAG_SKIP, plan_parts_fn, run_abs)
+	if !dok { return false }
+	Typed_Data :: struct { src: []u8, opts: tape.Options, n_parts: int, last_top: u64 }
+	walk_part_fn :: proc(k: int, p: typed.Parallel_Part, hk: ^H, regs: ^hook.Regs, data: rawptr) -> typed.Part_Result {
+		d := (^Typed_Data)(data)
+		err, astray := walk_fn(d.src, p.from, p.to, k == d.n_parts - 1, d.last_top, d.opts, hk, regs)
+		return {err = err, astray = astray}
+	}
+	td := Typed_Data{src = src, opts = opts, n_parts = n_parts, last_top = last_top}
+	return typed.read_parallel_list(src, target, T, f, rules, tag, opts, read, caller, parts[:n_parts], H, walk_part_fn, &td)
 }
 
 // Converts a parallel typed-part walk result into `(err, astray)` for root-array parallel unmarshal.

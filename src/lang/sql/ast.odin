@@ -690,3 +690,114 @@ expr_any :: proc(
 	}
 	return false
 }
+
+// Generic bounded-depth walker over `Select_Stmt` and `Table_Ref` trees (including CTEs,
+// joins, named windows, PIVOT/UNPIVOT/DESCRIBE/SUMMARIZE, and set branches).
+// Returns `true` on first callback hit (or `on_depth` when `depth > max_depth`).
+@(private)
+Stmt_Walker :: struct {
+	ctx:       rawptr,
+	max_depth: int,
+	on_depth:  bool,
+	on_stmt:   proc(s: ^Select_Stmt, depth: int, ctx: rawptr) -> (hit, stop_children: bool),
+	on_table:  proc(tbl: ^Table_Ref, s: ^Select_Stmt, is_join: bool, depth: int, ctx: rawptr) -> (hit, stop_children: bool),
+	on_expr:   proc(e: ^Expr, s: ^Select_Stmt, depth: int, ctx: rawptr) -> bool,
+}
+
+@(private)
+table_ref_walk :: proc(w: ^Stmt_Walker, tbl: ^Table_Ref, s: ^Select_Stmt, is_join: bool, depth: int) -> bool {
+	if tbl == nil {
+		return false
+	}
+	if depth > w.max_depth {
+		return w.on_depth
+	}
+	if w.on_table != nil {
+		hit, stop := w.on_table(tbl, s, is_join, depth, w.ctx)
+		if hit { return true }
+		if stop { return false }
+	}
+	switch tbl.source {
+	case .Subquery:
+		return stmt_walk(w, tbl.subquery, include_branches = true, depth = depth + 1)
+	case .Unnest:
+		return w.on_expr != nil && w.on_expr(tbl.unnest_expr, s, depth + 1, w.ctx)
+	case .Embed:
+		return table_ref_walk(w, tbl.embed_src, s, false, depth + 1)
+	case .Pivot:
+		if tbl.pivot == nil { return false }
+		if table_ref_walk(w, tbl.pivot.input, s, false, depth + 1) { return true }
+		if w.on_expr != nil {
+			if w.on_expr(tbl.pivot.on_expr, s, depth + 1, w.ctx) { return true }
+			for ii in tbl.pivot.in_items {
+				if w.on_expr(ii.expr, s, depth + 1, w.ctx) { return true }
+			}
+			for pa in tbl.pivot.aggs {
+				if w.on_expr(pa.expr, s, depth + 1, w.ctx) { return true }
+			}
+			for ge in tbl.pivot.group_by {
+				if w.on_expr(ge, s, depth + 1, w.ctx) { return true }
+			}
+		}
+	case .Unpivot:
+		return tbl.unpivot != nil && table_ref_walk(w, tbl.unpivot.input, s, false, depth + 1)
+	case .Describe, .Summarize:
+		return table_ref_walk(w, tbl.meta_src, s, false, depth + 1)
+	case .Main, .Aux, .Cte:
+	}
+	return false
+}
+
+@(private)
+stmt_walk :: proc(w: ^Stmt_Walker, s: ^Select_Stmt, include_branches := true, skip_where := false, depth := 0) -> bool {
+	if s == nil {
+		return false
+	}
+	if depth > w.max_depth {
+		return w.on_depth
+	}
+	if w.on_stmt != nil {
+		hit, stop := w.on_stmt(s, depth, w.ctx)
+		if hit { return true }
+		if stop { return false }
+	}
+	for cte in s.ctes {
+		if stmt_walk(w, cte.query, include_branches = true, depth = depth + 1) { return true }
+	}
+	if s.has_from && table_ref_walk(w, &s.from, s, false, depth) {
+		return true
+	}
+	for &j in s.joins {
+		if table_ref_walk(w, &j.table, s, true, depth) { return true }
+		if w.on_expr != nil && w.on_expr(j.on, s, depth + 1, w.ctx) { return true }
+	}
+	if w.on_expr != nil {
+		for item in s.items {
+			if item.kind == .Expr && w.on_expr(item.expr, s, depth + 1, w.ctx) { return true }
+		}
+		if !skip_where && w.on_expr(s.where_expr, s, depth + 1, w.ctx) { return true }
+		for ge in s.group_by {
+			if w.on_expr(ge, s, depth + 1, w.ctx) { return true }
+		}
+		if w.on_expr(s.having, s, depth + 1, w.ctx) { return true }
+		for oi in s.order_by {
+			if oi.ordinal == 0 && w.on_expr(oi.expr, s, depth + 1, w.ctx) { return true }
+		}
+		for &nw in s.named_windows {
+			for pe in nw.spec.partition_by {
+				if w.on_expr(pe, s, depth + 1, w.ctx) { return true }
+			}
+			for oi in nw.spec.order_by {
+				if w.on_expr(oi.expr, s, depth + 1, w.ctx) { return true }
+			}
+			if w.on_expr(nw.spec.frame_start.expr, s, depth + 1, w.ctx) { return true }
+			if w.on_expr(nw.spec.frame_end.expr, s, depth + 1, w.ctx) { return true }
+		}
+	}
+	if include_branches {
+		for br in s.set_branches {
+			if stmt_walk(w, br.stmt, include_branches = true, depth = depth + 1) { return true }
+		}
+	}
+	return false
+}

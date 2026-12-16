@@ -3,12 +3,13 @@ package config
 import "base:intrinsics"
 import "base:runtime"
 import "core:unicode/utf8"
+import "stury:lib/base/kernel"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
 // Shared writer primitives for line-oriented text configuration formats:
-// `#`/`;` comment fact emission, byte cloning for edits, register-hoisted fast buffer helpers,
-// and SIMD-accelerated double-quoted string spelling.
+// `#`/`;` comment fact emission, register-hoisted fast buffer helpers,
+// and SIMD-accelerated double-quoted string / HCL template spelling.
 
 // Writable bytes guaranteed ahead of `p` on register-hoisted fast writer paths (`dotenv`, `ini`).
 FAST_WRITE_SLOP :: 512
@@ -37,17 +38,6 @@ fast_buf_sync :: #force_inline proc "contextless" (out: ^write.Out, buf, p: [^]u
 	if out.err == nil {
 		out.cursor = int(intrinsics.ptr_sub(p, buf))
 	}
-}
-
-// Allocates an exact-sized copy of `src` in `allocator`.
-@(require_results)
-clone_exact_bytes :: proc(src: []u8, allocator: runtime.Allocator) -> (out: []u8, err: runtime.Allocator_Error) {
-	if len(src) == 0 {
-		return nil, nil
-	}
-	out = make([]u8, len(src), allocator) or_return
-	copy(out, src)
-	return out, nil
 }
 
 @(private = "file")
@@ -143,7 +133,6 @@ write_comment_body :: proc(doc: ^tape.Document, f: tape.Fact, out: ^write.Out, i
 	}
 }
 
-@(private = "file")
 has_line_break :: #force_inline proc "contextless" (s: string) -> bool #no_bounds_check {
 	for i in 0 ..< len(s) {
 		if s[i] == '\n' || s[i] == '\r' {
@@ -297,4 +286,36 @@ unicode_escape_bytes :: proc "contextless" (r: rune, buf: ^[12]u8) -> []u8 #no_b
 	buf[10] = HEX_LOWER[(lo >> 4) & 0xF]
 	buf[11] = HEX_LOWER[lo & 0xF]
 	return buf[:12]
+}
+
+// Writes a balanced `${...}` / `%{...}` live template span, escaping non-ASCII code points inside nested
+// string literals when `ascii` is true while preserving comments and nested heredocs intact.
+write_hcl_template_span :: proc(out: ^write.Out, span: string, ascii: bool) #no_bounds_check {
+	raw := transmute([]u8)span
+	if !ascii || kernel.ascii_prefix(raw) == len(raw) || len(raw) < 2 {
+		put_str(out, span)
+		return
+	}
+	st := Hcl_Template_State{sp = 1, i = 2}
+	seg := 0
+	for {
+		pos, paused, _ := step_hcl_template_span(raw, &st, true)
+		if !paused {
+			break
+		}
+		if pos > seg {
+			put_str(out, span[seg:pos])
+		}
+		r, rlen := utf8.decode_rune_in_string(span[pos:])
+		if rlen <= 0 {
+			rlen = 1
+		}
+		esc_buf: [12]u8 = ---
+		write.put(out, unicode_escape_bytes(r, &esc_buf))
+		st.i = pos + rlen
+		seg = st.i
+	}
+	if seg < len(span) {
+		put_str(out, span[seg:])
+	}
 }

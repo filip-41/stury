@@ -1,7 +1,6 @@
 package html
 
 import "core:strings"
-import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 import "stury:lib/ops/css"
 
@@ -9,45 +8,21 @@ import "stury:lib/ops/css"
 // for `html.Rewriter`.
 
 @(private)
-rw_ascii_eq_ci :: #force_inline proc "contextless" (a, b: string) -> bool {
-	return spell.ascii_eq_fold(a, b)
-}
-
-@(private)
 rw_is_void_tag :: proc "contextless" (tag: string) -> bool {
-	switch len(tag) {
-	case 2:
-		return rw_ascii_eq_ci(tag, "br") || rw_ascii_eq_ci(tag, "hr")
-	case 3:
-		return rw_ascii_eq_ci(tag, "img") || rw_ascii_eq_ci(tag, "col") || rw_ascii_eq_ci(tag, "wbr")
-	case 4:
-		return rw_ascii_eq_ci(tag, "area") || rw_ascii_eq_ci(tag, "base") || rw_ascii_eq_ci(tag, "link") || rw_ascii_eq_ci(tag, "meta")
-	case 5:
-		return rw_ascii_eq_ci(tag, "embed") || rw_ascii_eq_ci(tag, "input") || rw_ascii_eq_ci(tag, "param") || rw_ascii_eq_ci(tag, "track")
-	case 6:
-		return rw_ascii_eq_ci(tag, "source")
+	#partial switch tag_of(transmute([]u8)tag, Span{n = u32(len(tag))}) {
+	case .Area, .Base, .Br, .Col, .Embed, .Hr, .Img, .Input, .Link, .Meta, .Param, .Source, .Track, .Wbr:
+		return true
 	}
 	return false
 }
 
 @(private)
 rw_content_mode_for_tag :: proc "contextless" (tag: string) -> Content {
-	switch len(tag) {
-	case 3:
-		if rw_ascii_eq_ci(tag, "xmp") { return .Rawtext }
-	case 5:
-		if rw_ascii_eq_ci(tag, "style") { return .Rawtext }
-		if rw_ascii_eq_ci(tag, "title") { return .Rcdata }
-	case 6:
-		if rw_ascii_eq_ci(tag, "script") { return .Script_Data }
-		if rw_ascii_eq_ci(tag, "iframe") { return .Rawtext }
-	case 7:
-		if rw_ascii_eq_ci(tag, "noembed") { return .Rawtext }
-	case 8:
-		if rw_ascii_eq_ci(tag, "textarea") { return .Rcdata }
-		if rw_ascii_eq_ci(tag, "noframes") { return .Rawtext }
-	case 9:
-		if rw_ascii_eq_ci(tag, "plaintext") { return .Plaintext }
+	#partial switch tag_of(transmute([]u8)tag, Span{n = u32(len(tag))}) {
+	case .Xmp, .Style, .Iframe, .Noembed, .Noframes: return .Rawtext
+	case .Title, .Textarea:                          return .Rcdata
+	case .Script:                                    return .Script_Data
+	case .Plaintext:                                 return .Plaintext
 	}
 	return .Data
 }

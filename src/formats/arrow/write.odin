@@ -191,7 +191,7 @@ append_object_rows_to_builders :: proc(
 				tape.destroy_children(&c)
 				return ops_write.Refused{row_at, .Partial}
 			}
-			kname, kerr := read_key_into(doc, r, c, key, text_scratch)
+			kname, kerr := ops_write.columnar_read_key_into(doc, r, c, key, text_scratch)
 			if kerr != nil {
 				tape.destroy_children(&c)
 				return kerr

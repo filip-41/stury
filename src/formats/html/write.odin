@@ -6,6 +6,7 @@ import "core:io"
 import "core:strconv"
 import "core:strings"
 import "core:unicode/utf8"
+import "stury:lib/codec/markup"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import ops_write "stury:lib/ops/write"
@@ -77,14 +78,6 @@ frame_name :: #force_inline proc "contextless" (fr: ^Write_Frame) -> string {
 OPEN_INLINE :: 64
 #assert(OPEN_INLINE > 0)
 
-// An `@name` object member dematerialized as an HTML attribute. `name_lo`/`name_n` index `Writing.attr_names`.
-@(private)
-Html_Pair :: struct {
-	name_lo: u32,
-	name_n:  u32,
-	node:    tape.Node_Index,
-}
-
 @(private)
 Writing :: struct {
 	out:        ^ops_write.Out,
@@ -95,7 +88,7 @@ Writing :: struct {
 	stack_held: int,
 	attr_buf:   [dynamic]u8,
 	attr_names: [dynamic]u8,
-	attr_pairs: [dynamic]Html_Pair,
+	attr_pairs: [dynamic]markup.Attr_Pair,
 	width:      int,
 	fill:       u64,
 	html, has_lead_misc, has_foot_misc, has_inline_comment, has_doctype, synth_doctype, may_have_pairs, escape_attrs, is_doc, wrote, pretty, ascii, line_end, glued, foot_line, tail_elem: bool,
@@ -426,7 +419,7 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PAIRS: bool) {
 			pair_name_mark := len(s.attr_names)
 			pair_mark := len(s.attr_pairs)
 			has_non_attr := false
-			if step.kind == .Open && (void || obj_might_have_at_pairs(s, step.node)) {
+			if step.kind == .Open && (void || markup.obj_might_have_at_pairs(s.doc, step.node, false)) {
 				if !collect_pairs(s, step.node, &has_non_attr) {
 					if name_owned { delete(open_name, s.allocator) }
 					return
@@ -640,26 +633,6 @@ put_attributes :: #force_inline proc(s: ^Writing, facts: []tape.Fact, is_foreign
 	return put_attributes_slow(s, facts, is_foreign)
 }
 
-// Whether object `obj` might hold `@name` members, by raw key bytes. Held documents and
-// decode-spelled keys (whose decoded form may differ from the raw span) report true so the
-// caller falls back to the decoded `collect_pairs` scan.
-@(private = "file")
-obj_might_have_at_pairs :: proc(s: ^Writing, obj: tape.Node_Index) -> bool #no_bounds_check {
-	doc := s.doc
-	if .Held in doc.flags { return true }
-	end := tape.node_after(doc, obj)
-	for k := obj + 1; k < end; {
-		kn := doc.nodes[k]
-		val := tape.node_after(doc, k)
-		if kn.n > 0 && !tape.is_text_key(kn) {
-			if kn.spelling & tape.SPELLING_DECODE != 0 { return true }
-			if kn.lo < u64(len(doc.src)) && doc.src[kn.lo] == '@' { return true }
-		}
-		k = tape.node_after(doc, val)
-	}
-	return false
-}
-
 // Collects the `@name` members of object `obj` into the writing pools, preserving source order.
 // Sets `has_non_attr` when any other member is present. The caller truncates both pools after the
 // start tag is written.
@@ -678,20 +651,9 @@ collect_pairs :: proc(s: ^Writing, obj: tape.Node_Index, has_non_attr: ^bool) ->
 		if len(name) == 0 || name[0] != '@' {
 			has_non_attr^ = true
 		} else {
-			aname := name[1:]
-			for prev in s.attr_pairs[start:] {
-				if string(s.attr_names[prev.name_lo:][:prev.name_n]) == aname {
-					fail_node(w, val)
-					return false
-				}
-			}
-			if u64(len(s.attr_names)) > u64(max(u32)) || u64(len(aname)) > u64(max(u32)) {
-				w.err = .Out_Of_Memory
-				return false
-			}
-			lo := len(s.attr_names)
-			if _, aerr := append(&s.attr_names, ..transmute([]u8)aname); aerr != nil { w.err = aerr; return false }
-			if _, aerr := append(&s.attr_pairs, Html_Pair{name_lo = u32(lo), name_n = u32(len(aname)), node = val}); aerr != nil { w.err = aerr; return false }
+			dup, aerr := markup.attr_pair_push(&s.attr_names, &s.attr_pairs, start, name[1:], val)
+			if aerr != nil { w.err = aerr; return false }
+			if dup { fail_node(w, val); return false }
 		}
 		k = tape.node_after(doc, val)
 	}
@@ -701,11 +663,11 @@ collect_pairs :: proc(s: ^Writing, obj: tape.Node_Index, has_non_attr: ^bool) ->
 // Writes collected `@attr` pairs as attributes. A repeat of a fact attribute is refused, as are
 // non-scalar values (`.Null` spells an empty value, mirroring the XML writer).
 @(private = "file", cold)
-put_pairs :: #force_no_inline proc(s: ^Writing, pairs: []Html_Pair, names: []u8, facts: []tape.Fact, is_foreign: bool) -> bool #no_bounds_check {
+put_pairs :: #force_no_inline proc(s: ^Writing, pairs: []markup.Attr_Pair, names: []u8, facts: []tape.Fact, is_foreign: bool) -> bool #no_bounds_check {
 	out, doc, w := s.out, s.doc, s.w
 	buf: [ops_write.NUMBER_ROOM]u8 = ---
 	for p in pairs {
-		aname := string(names[p.name_lo:][:p.name_n])
+		aname := markup.attr_pair_name(names, p)
 		valid_name := (s.html && !s.escape_attrs) || is_attr_name(aname, is_foreign)
 		if !valid_name { return false }
 		for &f in facts {

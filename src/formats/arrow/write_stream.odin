@@ -196,77 +196,37 @@ stream_writer_destroy :: proc(sw: ^Stream_Writer) {
 	sw^ = {}
 }
 
-// Whole-input schema prescan for streaming writes: accumulates the buffered
-// writer's per-cell inference (`infer_object_rows`) directly into inferred
-// fields so the frozen schema matches whole-table inference by construction.
-// Nested values abandon the prescan (the stream writer is flat-only).
+// Whole-input schema prescan for streaming writes, backed by `ops_write.Columnar_Accum`.
 Schema_Accum :: struct {
-	inferred:     [dynamic]^Inferred_Field,
-	row_vals:     [dynamic]tape.Node_Index,
-	rows_seen:    u64,
-	text_scratch: [dynamic]u8,
-	allocator:    runtime.Allocator,
+	raw: ops_write.Columnar_Accum,
 }
 
 schema_accum_init :: proc(acc: ^Schema_Accum, allocator: runtime.Allocator) {
-	acc.allocator = allocator
-	acc.inferred = make([dynamic]^Inferred_Field, 0, 16, allocator)
-	acc.row_vals = make([dynamic]tape.Node_Index, 0, 16, allocator)
-	acc.rows_seen = 0
-	acc.text_scratch = make([dynamic]u8, 0, 256, allocator)
+	ops_write.columnar_accum_init(&acc.raw, ARROW_FLAT_INFER_CFG, false, allocator)
 }
 
 // Accumulates one document's rows into the prescan. Returns `false` on
 // inference refusals or nested values.
 schema_accum_add :: proc(acc: ^Schema_Accum, doc: ^tape.Document, root := tape.ROOT) -> bool {
-	a := acc.allocator
-	if doc == nil || len(doc.nodes) == 0 || u64(root) >= u64(len(doc.nodes)) {
-		return false
-	}
-	rn := doc.nodes[root]
-	if rn.role != .Value || (rn.kind >= .Array && rn.spelling & tape.CONTAINER_PARTIAL != 0) {
-		return false
-	}
-	one_row := [1]tape.Node_Index{root}
-	rows_dyn: [dynamic]tape.Node_Index
-	defer delete(rows_dyn)
-	rows: []tape.Node_Index
-	if rn.kind == .Object {
-		rows = one_row[:]
-	} else if rn.kind == .Array {
-		rd, rerr := ops_write.collect_table_rows(doc, root, a)
-		if rerr != nil {
-			return false
-		}
-		rows_dyn = rd
-		rows = rows_dyn[:]
-	} else {
-		return false
-	}
-	return infer_object_rows(doc, rows, &acc.inferred, &acc.row_vals, &acc.rows_seen, false, &acc.text_scratch, a) == nil
+	return ops_write.columnar_accum_add(&acc.raw, doc, root)
 }
 
 // Adds a batch of single-row documents (e.g. one `records_scan` batch) in
 // one call, reusing accumulator scratch across all of them.
 schema_accum_add_docs :: proc(acc: ^Schema_Accum, docs: []tape.Document) -> bool {
-	for &d in docs {
-		if !schema_accum_add(acc, &d) {
-			return false
-		}
-	}
-	return true
+	return ops_write.columnar_accum_add_docs(&acc.raw, docs)
 }
 
 schema_accum_finish :: proc(acc: ^Schema_Accum) -> Schema {
-	a := acc.allocator
+	a := acc.raw.allocator
 	s := Schema{allocator = a}
-	fields, ferr := alloc_slice(Field, len(acc.inferred), a)
+	fields, ferr := alloc_slice(Field, len(acc.raw.root.children), a)
 	if ferr != nil {
 		schema_accum_destroy(acc)
 		return s
 	}
 	s.fields = fields
-	for f, i in acc.inferred {
+	for f, i in acc.raw.root.children {
 		mf, merr := materialize_inferred_field(f, a)
 		if merr != nil {
 			destroy_schema(&s)
@@ -283,12 +243,5 @@ schema_accum_destroy :: proc(acc: ^Schema_Accum) {
 	if acc == nil {
 		return
 	}
-	a := acc.allocator
-	for f in acc.inferred {
-		destroy_inferred_field(f, a)
-	}
-	delete(acc.inferred)
-	delete(acc.row_vals)
-	delete(acc.text_scratch)
-	acc^ = {}
+	ops_write.columnar_accum_destroy(&acc.raw)
 }

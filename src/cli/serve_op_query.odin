@@ -2,7 +2,6 @@ package cli
 
 import "base:runtime"
 import "core:fmt"
-import "core:io"
 import "core:slice"
 import base_sort "stury:lib/base/sort"
 import "core:strings"
@@ -10,6 +9,17 @@ import "core:sync"
 import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:stury"
+
+@(private = "file", rodata)
+SERVE_QUERY_FIELDS := [?]Serve_Field_Bit{
+	{"lang",                 1 << 0},
+	{"filter",               1 << 1},
+	{"to",                   1 << 2},
+	{"vars",                 1 << 3},
+	{"stream",               1 << 4},
+	{"key",                  1 << 5},
+	{"null_missing_columns", 1 << 6},
+}
 
 @(private, optimization_mode = "favor_size")
 handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator, req_cancel: ^u32 = nil, req_timed_out: ^u32 = nil) {
@@ -21,23 +31,20 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	}
 	defer tape.destroy_children(&ch)
 
-	lang_str, filter_str, key_str, file_path, from_str, to_str := "", "", "", "", "", ""
-	has_lang, has_filter, has_key, has_data, has_file, has_from, has_to, has_vars, has_budget := false, false, false, false, false, false, false, false, false
+	inp := serve_input_fields_init(srv.o.dups)
+	lang_str, filter_str, key_str, to_str := "", "", "", ""
+	has_lang, has_filter, has_key, has_to, has_vars := false, false, false, false, false
 	stream := false
 	null_missing_columns := false
-	dups := srv.o.dups
-	data_node, vars_node, budget_node := tape.NO_NODE, tape.NO_NODE, tape.NO_NODE
+	vars_node := tape.NO_NODE
 	seen: u32
-	sheet_opts: Serve_Sheet_Opts
 
 	defer {
+		serve_input_fields_destroy(&inp, alloc)
 		delete(lang_str, alloc)
 		delete(filter_str, alloc)
 		delete(key_str, alloc)
-		delete(file_path, alloc)
-		delete(from_str, alloc)
 		delete(to_str, alloc)
-		serve_sheet_opts_destroy(&sheet_opts, alloc)
 	}
 
 	for {
@@ -46,39 +53,11 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		k, kok := decode_node_str(doc, ck, alloc)
 		if !kok { serve_write_error(w, id_raw, "INVALID_REQUEST", "invalid request key", alloc = alloc); return }
 		defer delete(k, alloc)
-		bit: u32
-		switch k {
-		case "id":     bit = 1 << 0
-		case "op":     bit = 1 << 1
-		case "lang":   bit = 1 << 2
-		case "filter": bit = 1 << 3
-		case "data":   bit = 1 << 4
-		case "file":   bit = 1 << 5
-		case "from":   bit = 1 << 6
-		case "to":     bit = 1 << 7
-		case "vars":   bit = 1 << 8
-		case "stream": bit = 1 << 9
-		case "budget": bit = 1 << 10
-		case "dups":   bit = 1 << 11
-		case "key":    bit = 1 << 12
-		case "null_missing_columns": bit = 1 << 13
-		case:
-			if sm, sok := serve_try_parse_sheet_field(&sheet_opts, doc, k, cv, w, id_raw, alloc); sm {
-				if !sok { return }
-				continue
-			}
-			msg := fmt.aprintf("unknown field %q", k, allocator = alloc)
-			defer delete(msg, alloc)
-			serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
-			return
+		if cm, cok := serve_try_parse_common_field(&inp, doc, k, cv, w, id_raw, alloc, allow_sheet = true, forbid_dups_all = true); cm {
+			if !cok { return }
+			continue
 		}
-		if (seen & bit) != 0 {
-			msg := fmt.aprintf("duplicate field %q", k, allocator = alloc)
-			defer delete(msg, alloc)
-			serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
-			return
-		}
-		seen |= bit
+		if _, cok := serve_claim_field(SERVE_QUERY_FIELDS[:], &seen, k, w, id_raw, alloc); !cok { return }
 		switch k {
 		case "lang":
 			s, sok := serve_field_str(doc, cv, "lang", w, id_raw, alloc)
@@ -96,16 +75,6 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 			b, bok := serve_field_bool(doc, cv, "null_missing_columns", w, id_raw, alloc)
 			if !bok { return }
 			null_missing_columns = b
-		case "data":
-			has_data, data_node = true, cv
-		case "file":
-			s, sok := serve_field_str(doc, cv, "file", w, id_raw, alloc)
-			if !sok { return }
-			file_path, has_file = s, true
-		case "from":
-			s, sok := serve_field_str(doc, cv, "from", w, id_raw, alloc)
-			if !sok { return }
-			from_str, has_from = s, true
 		case "to":
 			s, sok := serve_field_str(doc, cv, "to", w, id_raw, alloc)
 			if !sok { return }
@@ -120,16 +89,6 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 			b, bok := serve_field_bool(doc, cv, "stream", w, id_raw, alloc)
 			if !bok { return }
 			stream = b
-		case "budget":
-			has_budget, budget_node = true, cv
-		case "dups":
-			dv, dok := serve_field_dups(doc, cv, w, id_raw, alloc)
-			if !dok { return }
-			if dv == .All {
-				serve_write_error(w, id_raw, "INVALID_REQUEST", `"dups": "all" is not supported in query mode (duplicates would be lost)`, alloc = alloc)
-				return
-			}
-			dups = dv
 		}
 	}
 
@@ -155,15 +114,15 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		serve_write_error(w, id_raw, "INVALID_REQUEST", `"null_missing_columns" only applies to lang "sql"`, alloc = alloc)
 		return
 	}
-	if has_key && (seen & (1 << 13)) != 0 {
+	if has_key && (seen & (1 << 6)) != 0 {
 		serve_write_error(w, id_raw, "INVALID_REQUEST", `"null_missing_columns" cannot be combined with "key"`, alloc = alloc)
 		return
 	}
 
-	eff_budget, bok := serve_resolve_budget(srv, doc, has_budget, budget_node, w, id_raw, alloc)
+	eff_budget, bok := serve_resolve_budget(srv, doc, inp.has_budget, inp.budget_node, w, id_raw, alloc)
 	if !bok { return }
 
-	from_spec, from_framing, from_ok := serve_resolve_from_spec(has_from, from_str, has_file, file_path, true, "query", w, id_raw, alloc)
+	from_spec, from_framing, from_ok := serve_resolve_from_spec(inp.has_from, inp.from_str, inp.has_file, inp.file_path, true, "query", w, id_raw, alloc)
 	if !from_ok { return }
 
 	to_spec := engine.spec_of_id(.Json)
@@ -196,7 +155,7 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	balloc := locked_allocator_of(&bguard, alloc, eff_budget.memory)
 	defer locked_allocator_destroy(&bguard)
 
-	raw_data, dec_code, dec_msg := resolve_input_data(srv, doc, has_data, data_node, has_file, file_path, has_from, from_spec, false, eff_budget, balloc, alloc)
+	raw_data, dec_code, dec_msg := resolve_input_data(srv, doc, inp.has_data, inp.data_node, inp.has_file, inp.file_path, inp.has_from, from_spec, false, eff_budget, balloc, alloc)
 	if dec_code != "" {
 		defer delete(dec_msg, alloc)
 		serve_write_error(w, id_raw, dec_code, dec_msg, alloc = alloc)
@@ -350,11 +309,11 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		if em_state.fmt_err_msg != "" { delete(em_state.fmt_err_msg, alloc) }
 	}
 
-	read_opts := tape.Options{budget = eff_budget, dups = dups, seed = tape.random_seed()}
+	read_opts := tape.Options{budget = eff_budget, dups = inp.dups, seed = tape.random_seed()}
 	if eff_budget.memory > 0 {
 		read_opts.scratch = balloc
 	}
-	if !serve_apply_sheet_opts(&sheet_opts, from_spec, &from_framing, &read_opts, w, id_raw, alloc) { return }
+	if !serve_apply_sheet_opts(&inp.sheet_opts, from_spec, &from_framing, &read_opts, w, id_raw, alloc) { return }
 
 	qerr := stury.Query_Error.None
 	halt_code := 0
@@ -482,62 +441,39 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 	}
 
 	if stream {
-		sb := strings.builder_make(0, 128, alloc)
-		defer strings.builder_destroy(&sb)
-		strings.write_byte(&sb, '{')
-		serve_write_id_prefix(&sb, id_raw)
-		fmt.sbprintf(&sb, `"ok":true,"done":true,"count":%d,"cached":%s}}` + "\n", em_state.count, "true" if cached else "false")
-		_ = serve_writer_send(w, transmute([]u8)strings.to_string(sb))
+		sb := serve_ok_begin(id_raw, 64, alloc)
+		fmt.sbprintf(&sb, `"done":true,"count":%d,"cached":%s`, em_state.count, "true" if cached else "false")
+		serve_ok_finish(w, &sb)
 		return
 	}
 
 	if to_is_json {
-		sb := strings.builder_make(0, 128 + len(em_state.items_buf), alloc)
-		defer strings.builder_destroy(&sb)
-		strings.write_byte(&sb, '{')
-		serve_write_id_prefix(&sb, id_raw)
-		strings.write_string(&sb, `"ok":true,"results":[`)
+		sb := serve_ok_begin(id_raw, 64 + len(em_state.items_buf), alloc)
+		strings.write_string(&sb, `"results":[`)
 		strings.write_bytes(&sb, em_state.items_buf[:])
-		fmt.sbprintf(&sb, `],"cached":%s}}` + "\n", "true" if cached else "false")
-		_ = serve_writer_send(w, transmute([]u8)strings.to_string(sb))
+		fmt.sbprintf(&sb, `],"cached":%s`, "true" if cached else "false")
+		serve_ok_finish(w, &sb)
 		return
 	}
 
 	// Non-JSON output format: wrap collected JSON items into a JSON array and transcode.
-	arr_buf := make([dynamic]u8, 0, len(em_state.items_buf) + 2, balloc)
-	defer delete(arr_buf)
-	if _, err := append(&arr_buf, '['); err != nil {
-		serve_write_error(w, id_raw, "BUDGET_EXCEEDED", "memory budget exceeded", alloc = alloc)
-		return
-	}
-	if _, err := append(&arr_buf, ..em_state.items_buf[:]); err != nil {
-		serve_write_error(w, id_raw, "BUDGET_EXCEEDED", "memory budget exceeded", alloc = alloc)
-		return
-	}
-	if _, err := append(&arr_buf, ']'); err != nil {
-		serve_write_error(w, id_raw, "BUDGET_EXCEEDED", "memory budget exceeded", alloc = alloc)
-		return
-	}
-	out_doc, berr := engine.build(arr_buf[:], engine.spec_of_id(.Json), {budget = eff_budget}, balloc)
+	out_doc, berr := build_collected_json_doc(em_state.items_buf[:], eff_budget, balloc)
 	if berr != nil {
-		tc, tm, tl, tcol := format_tape_err_for_serve(arr_buf[:], berr, engine.spec_of_id(.Json), alloc)
-		defer delete(tm, alloc)
-		serve_write_error(w, id_raw, tc, tm, tl, tcol, alloc)
+		if sync.atomic_load(&bguard.exceeded) != 0 || is_tape_exceeded(berr) {
+			serve_write_error(w, id_raw, "BUDGET_EXCEEDED", "memory budget exceeded", alloc = alloc)
+		} else {
+			tc, tm, tl, tcol := format_tape_err_for_serve(nil, berr, engine.spec_of_id(.Json), alloc)
+			defer delete(tm, alloc)
+			serve_write_error(w, id_raw, tc, tm, tl, tcol, alloc)
+		}
 		return
 	}
 	defer tape.destroy_document(&out_doc)
 
-	target_node := tape.Node_Index(1) if em_state.count == 1 else tape.ROOT
-	rendered := make([dynamic]u8, 0, 256 if eff_budget.memory == 0 else 0, balloc)
-	defer delete(rendered)
-	cap_w := Cap_Writer{dst = dyn_bytes_writer(&rendered), limit = em_state.output_limit, armed = em_state.output_limit > 0}
-	out_w := cap_writer(&cap_w)
-	werr: engine.Write_Error
-	if to_render != .None {
-		werr = write_doc_render_to(out_w, &out_doc, to_render, {node = target_node}, balloc)
-	} else {
+	multi_yaml := false
+	wopts := engine.Write_Options{framing = write_framing_of(to_spec, to_framing)}
+	if to_render == .None {
 		te, _ := engine.entry_of_spec(to_spec)
-		no_indent := to_framing == .Lines || te.family == .Toml || te.family == .Dotenv || te.family == .Ini || te.family == .Dsv
 		if em_state.count > 1 && (.Single_Doc_Write in te.caps || to_jcs) {
 			to_disp := "json:jcs" if to_jcs else te.name
 			msg := fmt.aprintf("format %q can only hold one document (query emitted %d results)", to_disp, em_state.count, allocator = alloc)
@@ -545,41 +481,23 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 			serve_write_error(w, id_raw, "RUNTIME_ERROR", msg, alloc = alloc)
 			return
 		}
-		if em_state.count > 1 && te.family == .Yaml {
-			or := tape.Reader{doc = &out_doc}
-			oit, _, ocerr := tape.children(or, tape.ROOT, balloc)
-			if ocerr != nil {
-				serve_write_error(w, id_raw, "BUDGET_EXCEEDED", "memory budget exceeded", alloc = alloc)
-				return
-			}
-			defer tape.destroy_children(&oit)
-			idx := 0
-			for {
-				_, elem, p := tape.next_child(or, &oit, .All)
-				if p != .Found { break }
-				if idx > 0 {
-					_, _ = io.write_string(out_w, "---\n")
-				}
-				wopts := engine.Write_Options{indent = 2, node = elem, framing = write_framing_of(to_spec, to_framing)}
-				_, werr = engine.write_to(out_w, &out_doc, to_spec, wopts, balloc)
-				if werr != nil || cap_w.exceeded { break }
-				if len(rendered) > 0 && rendered[len(rendered) - 1] != '\n' {
-					_ = io.write_byte(out_w, '\n')
-				}
-				idx += 1
-			}
-		} else {
-			wopts := engine.Write_Options{
-				indent    = 0 if (no_indent || to_jcs) else 2,
-				node      = target_node,
-				framing   = write_framing_of(to_spec, to_framing),
-				sort_keys = to_jcs,
-				jcs       = to_jcs,
-			}
-			_, werr = engine.write_to(out_w, &out_doc, to_spec, wopts, balloc)
-		}
+		no_indent := to_framing == .Lines || te.family == .Toml || te.family == .Dotenv || te.family == .Ini || te.family == .Dsv
+		multi_yaml = em_state.count > 1 && te.family == .Yaml
+		wopts.indent = 2 if multi_yaml else (0 if (no_indent || to_jcs) else 2)
+		wopts.sort_keys = to_jcs
+		wopts.jcs = to_jcs
 	}
-	if cap_w.exceeded {
+
+	rendered := make([dynamic]u8, 0, 256 if eff_budget.memory == 0 else 0, balloc)
+	defer delete(rendered)
+	werr, cap_ex, ch_oom := render_collected_json_items(
+		&rendered, &out_doc, em_state.count, to_spec, to_render, {}, wopts, multi_yaml, false, em_state.output_limit, balloc,
+	)
+	if ch_oom {
+		serve_write_error(w, id_raw, "BUDGET_EXCEEDED", "memory budget exceeded", alloc = alloc)
+		return
+	}
+	if cap_ex {
 		serve_write_error(w, id_raw, "BUDGET_EXCEEDED", query_output_cap_msg(em_state.output_from_mem), alloc = alloc)
 		return
 	}
@@ -594,12 +512,9 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 		return
 	}
 
-	sb := strings.builder_make(0, 128 + len(rendered), alloc)
-	defer strings.builder_destroy(&sb)
-	strings.write_byte(&sb, '{')
-	serve_write_id_prefix(&sb, id_raw)
-	strings.write_string(&sb, `"ok":true,"output":`)
+	sb := serve_ok_begin(id_raw, 64 + len(rendered), alloc)
+	strings.write_string(&sb, `"output":`)
 	write_json_escaped_string(&sb, string(rendered[:]))
-	fmt.sbprintf(&sb, `,"cached":%s}}` + "\n", "true" if cached else "false")
-	_ = serve_writer_send(w, transmute([]u8)strings.to_string(sb))
+	fmt.sbprintf(&sb, `,"cached":%s`, "true" if cached else "false")
+	serve_ok_finish(w, &sb)
 }

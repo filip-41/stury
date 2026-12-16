@@ -26,15 +26,20 @@ Stream_Pause :: struct {
 @(private = "file")
 tokenize_run_chunk :: #force_inline proc(
 	src: []u8,
-	tree: ^Html_Tree,
+	h: ^$H,
 	st: ^Stream_Pause,
 	start_at, to: u64,
 	allocator: runtime.Allocator,
+	$on: proc "contextless" (h: ^H, tok: ^Html_Token) -> Token_Action,
 	$STREAM: bool,
 ) -> u64 {
-	t: Tokenizer(Html_Tree, STREAM)
-	t.ctx = tree.ctx
-	t.h = tree
+	t: Tokenizer(H, STREAM)
+	when H == Html_Tree {
+		t.ctx = h.ctx
+	} else {
+		t.ctx = h.ctx_cache
+	}
+	t.h = h
 	t.base = raw_data(src)
 	t.text_lo = start_at
 	t.judged = st.judged
@@ -49,7 +54,7 @@ tokenize_run_chunk :: #force_inline proc(
 	t.tier = kernel.tier()
 	when STREAM {
 		t.stream = st
-		t.save_err_len = len(tree.errors)
+		t.save_err_len = stream_err_len(h)
 		t.save_judged = st.judged
 		t.esc_lo = max(u64)
 	}
@@ -57,12 +62,12 @@ tokenize_run_chunk :: #force_inline proc(
 	end := t.base[to:]
 	r: u64
 	switch st.content {
-	case .Data:          r = st_data(p, end, &t, on_token)
-	case .Rcdata:        r = st_rcdata(p, end, &t, on_token)
-	case .Rawtext:       r = st_rawtext(p, end, &t, on_token)
-	case .Script_Data:   r = st_script(p, end, &t, on_token)
-	case .Plaintext:     r = st_plaintext(p, end, &t, on_token)
-	case .Cdata_Section: r = st_cdata(p, end, &t, on_token)
+	case .Data:          r = st_data(p, end, &t, on)
+	case .Rcdata:        r = st_rcdata(p, end, &t, on)
+	case .Rawtext:       r = st_rawtext(p, end, &t, on)
+	case .Script_Data:   r = st_script(p, end, &t, on)
+	case .Plaintext:     r = st_plaintext(p, end, &t, on)
+	case .Cdata_Section: r = st_cdata(p, end, &t, on)
 	}
 	delete(t.heap, t.allocator)
 	delete(t.hash, t.allocator)
@@ -82,8 +87,23 @@ tokenize_chunk :: proc(
 ) -> (
 	err: tape.Error,
 ) {
+	return tokenize_chunk_with(src, tree, st, to, eof, allocator, on_token)
+}
+
+@(private)
+tokenize_chunk_with :: proc(
+	src: []u8,
+	h: ^$H,
+	st: ^Stream_Pause,
+	to: u64,
+	eof: bool,
+	allocator: runtime.Allocator,
+	$on: proc "contextless" (h: ^H, tok: ^Html_Token) -> Token_Action,
+) -> (
+	err: tape.Error,
+) {
 	if eof {
-		r := tokenize_run_chunk(src, tree, st, min(st.pos, to), to, allocator, false)
+		r := tokenize_run_chunk(src, h, st, min(st.pos, to), to, allocator, on, false)
 		st.pos = to
 		st.paused = false
 		_, err, _ = hook.walk_error(hook.Walk_Result(r), &RULES)
@@ -94,7 +114,7 @@ tokenize_chunk :: proc(
 		st.paused = true
 		return nil
 	}
-	r := tokenize_run_chunk(src, tree, st, st.pos, to, allocator, true)
+	r := tokenize_run_chunk(src, h, st, st.pos, to, allocator, on, true)
 	if u8(r) == hook.WALK_MORE {
 		return nil
 	}
@@ -168,39 +188,55 @@ ref_complete :: proc "contextless" (p, end: [^]u8) -> bool #no_bounds_check {
 	return q < end
 }
 
-@(private = "file")
-stream_rollback_errors :: #force_inline proc "contextless" (tree: ^Html_Tree, err_len: int) {
-	raw := (^runtime.Raw_Dynamic_Array)(&tree.errors)
-	if raw.len > err_len {
-		raw.len = err_len
+@(private)
+stream_err_len :: #force_inline proc "contextless" (h: ^$H) -> int {
+	when H == Html_Tree {
+		return len(h.errors)
+	} else {
+		_ = h
+		return 0
 	}
 }
 
 @(private = "file")
-stream_can_flush :: proc "contextless" (t: ^Tokenizer(Html_Tree, true), hi: u64) -> bool #no_bounds_check {
+stream_rollback_errors :: #force_inline proc "contextless" (h: ^$H, err_len: int) {
+	when H == Html_Tree {
+		raw := (^runtime.Raw_Dynamic_Array)(&h.errors)
+		if raw.len > err_len {
+			raw.len = err_len
+		}
+	} else {
+		_, _ = h, err_len
+	}
+}
+
+@(private = "file")
+stream_can_flush :: proc "contextless" (t: ^Tokenizer($H, true), hi: u64) -> bool #no_bounds_check {
 	if hi <= t.text_lo {
 		return false
 	}
-	if !(t.h.mode == .In_Body || t.h.mode == .Text || len(t.h.errors) > 0) {
-		return false
-	}
-	if .Nul in t.text_flags {
-		all_nul := true
-		for p := t.text_lo; p < hi; p += 1 {
-			if t.base[p] != 0 {
-				all_nul = false
-				break
-			}
-		}
-		if all_nul {
+	when H == Html_Tree {
+		if !(t.h.mode == .In_Body || t.h.mode == .Text || len(t.h.errors) > 0) {
 			return false
+		}
+		if .Nul in t.text_flags {
+			all_nul := true
+			for p := t.text_lo; p < hi; p += 1 {
+				if t.base[p] != 0 {
+					all_nul = false
+					break
+				}
+			}
+			if all_nul {
+				return false
+			}
 		}
 	}
 	return true
 }
 
 @(private = "file")
-stream_commit_pause :: proc "contextless" (t: ^Tokenizer(Html_Tree, true), pos, judged: u64, err_len: int) -> u64 {
+stream_commit_pause :: proc "contextless" (t: ^Tokenizer($H, true), pos, judged: u64, err_len: int) -> u64 {
 	stream_rollback_errors(t.h, err_len)
 	st := t.stream
 	st.pos = pos
@@ -224,19 +260,20 @@ stream_commit_pause :: proc "contextless" (t: ^Tokenizer(Html_Tree, true), pos, 
 }
 
 @(private)
-stream_pause_at_text :: proc "contextless" (t: ^Tokenizer(Html_Tree, true), $on: proc "contextless" (h: ^Html_Tree, tok: ^Html_Token) -> Token_Action, hi: u64) -> u64 {
+stream_pause_at_text :: proc "contextless" (t: ^Tokenizer($H, true), $on: proc "contextless" (h: ^H, tok: ^Html_Token) -> Token_Action, hi: u64) -> u64 {
 	t.need_more = false
 	if stream_can_flush(t, hi) {
+		t.stream.paused = true
 		if flush(t, on, hi, hi) || t.wide {
 			return halt(t, t.base[hi:])
 		}
-		return stream_commit_pause(t, hi, min(t.judged, hi), len(t.h.errors))
+		return stream_commit_pause(t, hi, min(t.judged, hi), stream_err_len(t.h))
 	}
 	return stream_commit_pause(t, t.text_lo, t.save_judged, t.save_err_len)
 }
 
 @(private)
-stream_pause_tag :: proc "contextless" (t: ^Tokenizer(Html_Tree, true)) -> u64 {
+stream_pause_tag :: proc "contextless" (t: ^Tokenizer($H, true)) -> u64 {
 	t.need_more = false
 	cut_lo, cut_err, cut_judged := t.text_hi, t.text_err_len, t.text_judged
 	if t.esc_lo != max(u64) {
@@ -245,10 +282,16 @@ stream_pause_tag :: proc "contextless" (t: ^Tokenizer(Html_Tree, true)) -> u64 {
 	}
 	if stream_can_flush(t, cut_lo) {
 		stream_rollback_errors(t.h, cut_err)
-		if flush(t, on_token, cut_lo, cut_lo) || t.wide {
+		t.stream.paused = true
+		when H == Html_Tree {
+			flushed_stop := flush(t, on_token, cut_lo, cut_lo)
+		} else {
+			flushed_stop := flush(t, rw_on_token, cut_lo, cut_lo)
+		}
+		if flushed_stop || t.wide {
 			return halt(t, t.base[cut_lo:])
 		}
-		return stream_commit_pause(t, cut_lo, min(cut_judged, cut_lo), len(t.h.errors))
+		return stream_commit_pause(t, cut_lo, min(cut_judged, cut_lo), stream_err_len(t.h))
 	}
 	return stream_commit_pause(t, t.text_lo, t.save_judged, t.save_err_len)
 }

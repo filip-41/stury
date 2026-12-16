@@ -304,6 +304,24 @@ ods_parse_repeat_hidden_attrs :: proc(
 }
 
 @(private, require_results)
+ods_parse_table_attrs :: proc(
+	attrs: []Xml_Attr,
+	hidden_sheets: ^map[string]struct{},
+	scratch: ^[dynamic]u8,
+) -> (name: string, hidden: bool, err: tape.Error) {
+	if sa, ok := ods_find_attr(attrs, "table:style-name", "style-name"); ok {
+		sn := xml_attr_value(sa, scratch) or_return
+		if sn in hidden_sheets^ {
+			hidden = true
+		}
+	}
+	if na, ok := ods_find_attr(attrs, "table:name", "name"); ok {
+		name = xml_attr_value(na, scratch) or_return
+	}
+	return name, hidden, nil
+}
+
+@(private, require_results)
 ods_parse_col_attrs :: proc(attrs: []Xml_Attr, hidden_styles: ^map[string]struct{}, scratch: ^[dynamic]u8) -> (rep: u64, hidden: bool, err: tape.Error) {
 	return ods_parse_repeat_hidden_attrs(attrs, "table:number-columns-repeated", "number-columns-repeated", hidden_styles, scratch)
 }

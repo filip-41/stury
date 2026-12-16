@@ -1,6 +1,7 @@
 package rules
 
 import "base:runtime"
+import "core:strings"
 import "stury:lib/core/tape"
 
 Kind :: enum u8 { Null, Bool, Integer, Number, String, Bytes, Array, Object }
@@ -398,6 +399,24 @@ description_init :: proc(allocator := context.allocator) -> (d: Description) {
 	d.root = NONE
 	description_set_allocator(&d, allocator)
 	return d
+}
+
+// Clones `s` using `d.allocator` and appends it to `d.texts` so `description_destroy` frees it.
+@(require_results)
+keep_text :: proc(d: ^Description, s: string) -> (out: string, err: runtime.Allocator_Error) {
+	if len(s) == 0 {
+		return "", nil
+	}
+	cp, cerr := strings.clone(s, d.allocator)
+	if cerr != nil || len(cp) != len(s) || raw_data(cp) == nil {
+		delete(cp, d.allocator)
+		return "", cerr if cerr != nil else .Out_Of_Memory
+	}
+	if _, aerr := append(&d.texts, cp); aerr != nil {
+		delete(cp, d.allocator)
+		return "", aerr
+	}
+	return cp, nil
 }
 
 // Frees owned slice fields on `n` using `allocator` and resets them to `nil`.

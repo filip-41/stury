@@ -1720,7 +1720,6 @@ static void test_extended_api(void) {
         bad_opts.sheet_selector = STURY_SHEET_SELECTOR_TABLE;
         CHECK_EQ_U64(stury_build_ex(a, u8_ptr(csv), strlen(csv), STURY_FORMAT_XLSX, &bad_opts, &bad_doc).code, STURY_ERR_INVALID_ARG);
 
-        CHECK_EQ_U64(stury_doc_page_json(a, NULL, 0, 10, 0, &out, &out_len, NULL).code, STURY_ERR_INVALID_ARG);
         CHECK_EQ_U64(stury_schema_infer(a, NULL, STURY_SCHEMA_JSON, &out, &out_len).code, STURY_ERR_INVALID_ARG);
         CHECK_EQ_U64(stury_schema_diff(a, NULL, NULL, &out, &out_len).code, STURY_ERR_INVALID_ARG);
         CHECK_EQ_U64(stury_diff(a, NULL, NULL, STURY_DIFF_VALUE, &out, &out_len).code, STURY_ERR_INVALID_ARG);
@@ -1728,12 +1727,11 @@ static void test_extended_api(void) {
         CHECK_EQ_U64(stury_overlay_commit_ex(a, NULL, STURY_FORMAT_UNKNOWN, 0, &out, &out_len, NULL).code, STURY_ERR_INVALID_ARG);
     }
 
-    /* 1. stury_inspect + stury_build_ex + stury_doc_page_json */
+    /* 1. stury_inspect + stury_build_ex */
     {
         const char *csv = "id,name\n1,alice\n2,bob\n3,carol\n";
         stury_build_opts_t bopts;
         stury_doc_t *doc = NULL;
-        uint64_t total_rows = 0;
 
         err = stury_inspect(a, u8_ptr(csv), strlen(csv), STURY_FORMAT_CSV, NULL, &out, &out_len);
         CHECK_EQ_U64(err.code, STURY_OK);
@@ -1746,11 +1744,10 @@ static void test_extended_api(void) {
         CHECK_EQ_U64(err.code, STURY_OK);
         CHECK(doc != NULL);
 
-        err = stury_doc_page_json(a, doc, 1, 1, 0, &out, &out_len, &total_rows);
+        err = stury_write(a, doc, STURY_FORMAT_JSON, &out, &out_len, NULL);
         CHECK_EQ_U64(err.code, STURY_OK);
-        CHECK_EQ_U64(total_rows, 3);
+        CHECK(bytes_contains(out, out_len, "\"id\":2"));
         CHECK(bytes_contains(out, out_len, "\"bob\""));
-        CHECK(!bytes_contains(out, out_len, "\"alice\""));
 
         /* 2. stury_schema_infer (JSON Schema & SQL DDL) */
         err = stury_schema_infer(a, doc, STURY_SCHEMA_JSON, &out, &out_len);

@@ -2,6 +2,7 @@ package hcl
 
 import "base:runtime"
 import "core:unicode/utf8"
+import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/codec/config"
 import "stury:lib/core/tape"
@@ -64,91 +65,88 @@ commit_document :: proc(
 }
 
 @(private = "file")
-Validate_Cx :: struct {
-	spec: Spec,
-	opts: Edit_Options,
+Splice_Ctx :: struct {
+	spec:    Spec,
+	opts:    Edit_Options,
+	ov:      ^Overlay,
+	splices: ^[dynamic]edit.Splice,
+	scratch: runtime.Allocator,
 }
 
 @(private = "file")
 hcl_edit_validate :: proc(data: rawptr, src: []u8, allocator: runtime.Allocator) -> tape.Error {
-	cx := (^Validate_Cx)(data)
-	return validate(src, cx.spec, {budget = cx.opts.budget}, allocator)
+	scx := (^Splice_Ctx)(data)
+	return validate(src, scx.spec, {budget = scx.opts.budget}, allocator)
 }
 
 @(private = "file")
-Splice_Ctx :: struct {
-	spec:        Spec,
-	ov:          ^Overlay,
-	splices:     [dynamic]edit.Splice,
-	owned_bufs:  [dynamic][dynamic]u8,
-	owned_moves: [dynamic][]edit.Move,
-	scratch:     runtime.Allocator,
-}
-
-@(private = "file")
-push_owned_splice :: proc(
-	scx: ^Splice_Ctx,
-	lo, hi: u64,
-	buf: ^[dynamic]u8,
-	base_node: tape.Node_Index,
-	subtree_only := false,
-	full_rewalk := false,
-	end_insert := false,
-) -> Edit_Error {
-	text := buf[:]
-	if err := edit.push_splice(&scx.splices, lo, hi, text, base_node, subtree_only = subtree_only, full_rewalk = full_rewalk, end_insert = end_insert); err != nil {
-		delete(buf^)
-		buf^ = {}
-		return err
-	}
-	if _, aerr := append(&scx.owned_bufs, buf^); aerr != nil {
-		// Remove the splice we just appended so we don't hold a dangling slice.
-		pop(&scx.splices)
-		delete(buf^)
-		buf^ = {}
-		return aerr
-	}
-	buf^ = {} // ownership transferred to `scx.owned_bufs`
-	return nil
+hcl_frag_check :: proc(user: rawptr, out: []u8, recs: []edit.Splice_Record, scratch: runtime.Allocator) -> (bool, Edit_Error) {
+	_, _, _ = out, recs, scratch
+	scx := (^Splice_Ctx)(user)
+	return scx.opts.budget != {}, nil
 }
 
 @(private = "file", require_results)
-full_rewrite_result :: proc(spec: Spec, ov: ^Overlay, opts: Edit_Options, scratch, allocator: runtime.Allocator) -> (res: Commit_Result, err: Edit_Error) {
-	buf := make([dynamic]u8, scratch)
-	defer delete(buf)
-	dropped := hcl_spell_document(spec, ov, &buf, opts, scratch) or_return
-	if opts.budget != {} {
-		if verr := validate(buf[:], spec, {budget = opts.budget}, scratch); verr != nil {
-			return {}, edit.convert_tape_error(verr)
-		}
+hcl_reflow_or_refuse :: proc(
+	scx: ^Splice_Ctx,
+	ov: ^Overlay,
+	doc: ^tape.Document,
+	same_format: bool,
+	msg: string,
+	splices: ^[dynamic]edit.Splice,
+	dropped: ^tape.Facts,
+	scratch: runtime.Allocator,
+) -> Edit_Error {
+	if !scx.opts.reflow && same_format {
+		return edit.refuse(.Layout_Reflow_Needed, msg, tape.ROOT)
 	}
-	full_splice := [1]edit.Splice{{
-		lo        = 0,
-		hi        = u64(len(ov.base.src)),
-		text      = buf[:],
-		base_node = tape.ROOT,
-		flags     = {.Full_Rewalk, .Rewritten},
-	}}
-	out, recs, rewr := edit.apply_splices(ov.base.src, full_splice[:], allocator) or_return
-	return Commit_Result{bytes = out, splices = recs, rewritten = rewr, dropped = dropped, allocator = allocator}, nil
+	clear(splices)
+	buf := make([dynamic]u8, scratch)
+	dropped^ = hcl_spell_document(scx.spec, ov, &buf, scx.opts, scratch) or_return
+	edit.push_splice(splices, 0, u64(len(doc.src)), buf[:], tape.ROOT, full_rewalk = true, rewritten = true) or_return
+	return nil
 }
 
-// Reports whether `doc` has non-monotonic byte offsets (e.g. interleaved sibling blocks merged into contiguous
-// tape subtrees), where incremental `.Subtree_Only` splicing would shift the wrong node ranges.
 @(private = "file")
-doc_has_nonmonotonic_lo :: proc(doc: ^tape.Document) -> bool #no_bounds_check {
-	max_lo := u64(0)
-	for i := 1; i < len(doc.nodes); i += 1 {
-		nd := doc.nodes[i]
-		if nd.kind >= .Array && (nd.spelling & tape.CONTAINER_STYLE) == STYLE_IMPLICIT {
-			continue
-		}
-		if nd.lo < max_lo {
-			return true
-		}
-		max_lo = nd.lo
+hcl_struct_emit :: proc(
+	user: rawptr,
+	ov: ^Overlay,
+	doc: ^tape.Document,
+	eol: string,
+	splices: ^[dynamic]edit.Splice,
+	dropped: ^tape.Facts,
+	scratch: runtime.Allocator,
+) -> Edit_Error {
+	_ = eol
+	scx := (^Splice_Ctx)(user)
+	scx.ov, scx.splices, scx.scratch = ov, splices, scratch
+
+	same_format := doc.format == as(scx.spec)
+	root_node, has_root := edit.get_node(ov, ov.root)
+	if scx.opts.reflow || !same_format || !has_root || root_node.state == .Replaced || (len(root_node.facts) > 0 && !edit.facts_only_comments(root_node.facts[:], false)) ||
+		len(doc.nodes) == 0 || doc.nodes[tape.ROOT].kind != .Object || .Held in doc.flags {
+		return hcl_reflow_or_refuse(scx, ov, doc, same_format, "HCL edit requires --reflow", splices, dropped, scratch)
 	}
-	return false
+
+	ok_splice := collect_splices(scx, ov.root, true, tape.ROOT, 0) or_return
+	if !ok_splice {
+		return hcl_reflow_or_refuse(scx, ov, doc, same_format, "HCL structural edit requires --reflow", splices, dropped, scratch)
+	}
+
+	has_subtree_only := false
+	for sp in splices^ {
+		if .Subtree_Only in sp.flags {
+			has_subtree_only = true
+			break
+		}
+	}
+	if has_subtree_only && edit.doc_has_nonmonotonic_lo(doc, skip_container_style = STYLE_IMPLICIT) {
+		for &sp in splices^ {
+			sp.flags -= {.Subtree_Only}
+			sp.flags += {.Full_Rewalk}
+		}
+	}
+	return nil
 }
 
 @(private = "file")
@@ -161,119 +159,18 @@ commit_hcl :: proc(
 	res: Commit_Result,
 	err: Edit_Error,
 ) {
-	vcx := Validate_Cx{spec = spec, opts = opts}
-	done, _, guard_res := edit.commit_guard(ov, as(spec), opts, !opts.reflow, hcl_edit_validate, &vcx, allocator) or_return
-	if done {
-		return guard_res, nil
+	scx := Splice_Ctx{spec = spec, opts = opts}
+	tc := edit.Text_Composer{
+		target        = as(spec),
+		extra_clean   = !opts.reflow,
+		req_root      = .End,
+		validate      = hcl_edit_validate,
+		validate_data = &scx,
+		struct_emit   = hcl_struct_emit,
+		frag_check    = hcl_frag_check,
+		user          = &scx,
 	}
-	doc := ov.base
-	scratch := context.allocator if context.allocator.procedure != nil else allocator
-
-	if ov.unlinked_parents {
-		edit.ensure_linked(ov) or_return
-	}
-
-	same_format := doc.format == as(spec)
-	root_node, has_root := edit.get_node(ov, ov.root)
-	if opts.reflow || !same_format || !has_root || root_node.state == .Replaced || (len(root_node.facts) > 0 && !edit.facts_only_comments(root_node.facts[:], false)) ||
-		len(doc.nodes) == 0 || doc.nodes[tape.ROOT].kind != .Object || .Held in doc.flags {
-		if !opts.reflow && same_format {
-			return {}, edit.refuse(.Layout_Reflow_Needed, "HCL edit requires --reflow", tape.ROOT)
-		}
-		return full_rewrite_result(spec, ov, opts, scratch, allocator)
-	}
-
-	scx := Splice_Ctx{
-		spec        = spec,
-		ov          = ov,
-		splices     = make([dynamic]edit.Splice, scratch),
-		owned_bufs  = make([dynamic][dynamic]u8, scratch),
-		owned_moves = make([dynamic][]edit.Move, scratch),
-		scratch     = scratch,
-	}
-	defer {
-		for b in scx.owned_bufs {
-			delete(b)
-		}
-		for mv in scx.owned_moves {
-			delete(mv, scratch)
-		}
-		delete(scx.owned_moves)
-		delete(scx.owned_bufs)
-		delete(scx.splices)
-	}
-
-	ok_splice, serr := collect_splices(&scx, ov.root, true, tape.ROOT, 0)
-	if serr != nil {
-		return {}, serr
-	}
-	if !ok_splice {
-		if !opts.reflow && same_format {
-			return {}, edit.refuse(.Layout_Reflow_Needed, "HCL structural edit requires --reflow", tape.ROOT)
-		}
-		return full_rewrite_result(spec, ov, opts, scratch, allocator)
-	}
-
-	if len(scx.splices) == 0 {
-		cloned := config.clone_exact_bytes(doc.src, allocator) or_return
-		return Commit_Result{bytes = cloned, allocator = allocator}, nil
-	}
-
-	has_subtree_only := false
-	for sp in scx.splices {
-		if .Subtree_Only in sp.flags {
-			has_subtree_only = true
-			break
-		}
-	}
-	if has_subtree_only && doc_has_nonmonotonic_lo(doc) {
-		for &sp in scx.splices {
-			sp.flags -= {.Subtree_Only}
-			sp.flags += {.Full_Rewalk}
-		}
-	}
-
-	out, recs, rewr := edit.apply_splices(doc.src, scx.splices[:], allocator) or_return
-	has_non_subtree := false
-	for r in recs {
-		if !r.subtree_only {
-			has_non_subtree = true
-			break
-		}
-	}
-	if has_non_subtree || opts.budget != {} {
-		if verr := hcl_edit_validate(&vcx, out, scratch); verr != nil {
-			delete(out, allocator)
-			delete(recs, allocator)
-			delete(rewr, allocator)
-			return {}, edit.convert_tape_error(verr)
-		}
-	}
-	return Commit_Result{bytes = out, splices = recs, rewritten = rewr, allocator = allocator}, nil
-}
-
-// Reports whether `src[lo:hi]` consists solely of horizontal ASCII whitespace (`' '` / `'\t'`).
-@(private = "file")
-only_hws :: proc "contextless" (src: []u8, lo, hi: u64) -> bool #no_bounds_check {
-	a := min(lo, u64(len(src)))
-	b := min(hi, u64(len(src)))
-	for i := a; i < b; i += 1 {
-		if !config.is_hws(src[i]) {
-			return false
-		}
-	}
-	return true
-}
-
-// Reports whether `src[pos:]` contains non-whitespace bytes before the next line break or EOF.
-@(private = "file")
-has_same_line_tail :: proc "contextless" (src: []u8, pos: u64) -> bool #no_bounds_check {
-	n := u64(len(src))
-	p := min(pos, n)
-	for p < n && config.is_hws(src[p]) {
-		p += 1
-	}
-	return p < n && src[p] != '\n' && src[p] != '\r'
+	return edit.run_text_commit(ov, &tc, opts, allocator)
 }
 
 // Reports whether `src[pos:]` up to the next line break or EOF contains only optional horizontal whitespace
@@ -314,18 +211,6 @@ contains_heredoc_opener :: proc "contextless" (b: []u8) -> bool #no_bounds_check
 		}
 	}
 	return false
-}
-
-// Leading horizontal whitespace bytes on the line containing `pos`.
-@(private = "file")
-line_indent_bytes :: proc "contextless" (src: []u8, pos: u64) -> []u8 #no_bounds_check {
-	ls := edit.line_start(src, pos)
-	p := ls
-	n := u64(len(src))
-	for p < n && config.is_hws(src[p]) {
-		p += 1
-	}
-	return src[ls:p]
 }
 
 // Appends `text` to `out`, inserting `indent` immediately after every `\n` so multi-line values align inside blocks.
@@ -478,7 +363,7 @@ detect_block_indents :: proc(
 		if fnp == .Found {
 			ref_lo := doc.nodes[kn].lo if kn != tape.NO_NODE else doc.nodes[vn].lo
 			if edit.line_start(doc.src, ref_lo) > bn.lo {
-				ci := line_indent_bytes(doc.src, ref_lo)
+				ci := transmute([]u8)edit.line_indent(doc.src, ref_lo)
 				if len(ci) > len(block_indent) && string(ci[:len(block_indent)]) == string(block_indent) {
 					step := ci[len(block_indent):]
 					if step[0] == '\t' {
@@ -492,14 +377,12 @@ detect_block_indents :: proc(
 			}
 		}
 	}
-	use_tab := len(block_indent) > 0 && block_indent[0] == '\t'
-	step_s := "\t" if use_tab else "  "
-	if len(block_indent) + len(step_s) > len(synth_buf) {
+	ci, iok := make_child_indent(block_indent, synth_buf)
+	if !iok {
 		return nil, {}, false, nil
 	}
-	copy(synth_buf[:len(block_indent)], block_indent)
-	copy(synth_buf[len(block_indent):], step_s)
-	return synth_buf[:len(block_indent) + len(step_s)], {tab = use_tab, indent = 0 if use_tab else 2}, true, nil
+	use_tab := len(block_indent) > 0 && block_indent[0] == '\t'
+	return ci, {tab = use_tab, indent = 0 if use_tab else 2}, true, nil
 }
 
 // Finds the leaf `STYLE_BLOCK` node with the largest `close_end` inside a `STYLE_BLOCK` or `STYLE_IMPLICIT` subtree.
@@ -544,20 +427,6 @@ find_last_block_in_subtree :: proc(doc: ^tape.Document, node: tape.Node_Index, s
 	return tape.NO_NODE, 0, false, nil
 }
 
-// Reports whether the line immediately preceding `line_lo` is blank (only horizontal whitespace).
-@(private = "file")
-preceded_by_blank_line :: proc "contextless" (src: []u8, line_lo: u64) -> bool #no_bounds_check {
-	if line_lo == 0 || src[line_lo - 1] != '\n' {
-		return false
-	}
-	prev_end := line_lo - 1
-	if prev_end > 0 && src[prev_end - 1] == '\r' {
-		prev_end -= 1
-	}
-	prev_start := edit.line_start(src, prev_end)
-	return only_hws(src, prev_start, prev_end)
-}
-
 // Splices a renamed double-quoted block label at header token index `label_idx` on every leaf `STYLE_BLOCK` under `node`.
 @(private = "file")
 collect_rename_label_splices :: proc(
@@ -571,18 +440,14 @@ collect_rename_label_splices :: proc(
 	st := nd.spelling & tape.CONTAINER_STYLE
 	if nd.kind == .Object && st == STYLE_BLOCK {
 		hdr_spans := make([dynamic]edit.Byte_Range, scx.scratch)
-		defer delete(hdr_spans)
 		_, hok := parse_block_header_spans(doc.src, nd.lo, &hdr_spans) or_return
 		if !hok || label_idx >= len(hdr_spans) {
 			return false, nil
 		}
 		sp := hdr_spans[label_idx]
 		lbuf := make([dynamic]u8, scx.scratch)
-		if _, aerr := append(&lbuf, ..quoted_label); aerr != nil {
-			delete(lbuf)
-			return false, aerr
-		}
-		push_owned_splice(scx, sp.lo, sp.hi, &lbuf, node, full_rewalk = true) or_return
+		append(&lbuf, ..quoted_label) or_return
+		edit.push_splice(scx.splices, sp.lo, sp.hi, lbuf[:], node, full_rewalk = true) or_return
 		return true, nil
 	}
 	if st == STYLE_IMPLICIT && (nd.kind == .Object || nd.kind == .Array) {
@@ -791,7 +656,7 @@ collect_delete_block_tree :: proc(scx: ^Splice_Ctx, node: tape.Node_Index, paren
 		}
 		del_lo := edit.leading_comment_line_lo(doc, node, block_line_lo, body_min_bound(doc, parent_body, bom_len))
 		del_hi := edit.next_line(doc.src, close_hi)
-		edit.push_splice(&scx.splices, del_lo, del_hi, base_node = node, full_rewalk = true) or_return
+		edit.push_splice(scx.splices, del_lo, del_hi, base_node = node, full_rewalk = true) or_return
 		return true, nil
 	}
 	if st == STYLE_IMPLICIT && (nd.kind == .Object || nd.kind == .Array) {
@@ -854,7 +719,7 @@ emit_hcl_comment_splices :: proc(
 			return false, nil
 		}
 	}
-	edit.emit_line_comment_splices(doc, node, facts, head_anchor, inline_anchor, is_root, edit.detect_eol(src), HCL_COMMENT_SPEC, &scx.splices, &scx.owned_bufs, scx.scratch) or_return
+	edit.emit_line_comment_splices(doc, node, facts, head_anchor, inline_anchor, is_root, edit.detect_eol(src), HCL_COMMENT_SPEC, scx.splices, scx.scratch) or_return
 	return true, nil
 }
 
@@ -922,57 +787,26 @@ collect_splices :: proc(
 			return false, nil
 		}
 		vbuf := make([dynamic]u8, scx.scratch)
-		same_line_tail := has_same_line_tail(doc.src, hi)
-		sp_ok, verr := hcl_spell_value(scx.spec, ov, h, &vbuf, scx.scratch, n.base, same_line_tail)
-		if verr != nil {
-			delete(vbuf)
-			return false, verr
-		}
+		same_line_tail := edit.has_same_line_tail(doc.src, hi)
+		sp_ok := hcl_spell_value(scx.spec, ov, h, &vbuf, scx.scratch, n.base, same_line_tail) or_return
 		if !sp_ok {
-			delete(vbuf)
 			return false, nil
 		}
 		// Indent continuation lines of multi-line container replacements inside indented blocks.
 		if n.val.kind != .Raw && edit.node_kind(ov, h) >= .Array {
 			line_lo := max(edit.line_start(doc.src, lo), u64(spell.bom_length(doc.src)))
-			p_ind := line_lo
-			for p_ind < lo && config.is_hws(doc.src[p_ind]) {
-				p_ind += 1
-			}
-			attr_indent := doc.src[line_lo:p_ind]
-			if len(attr_indent) > 0 {
-				has_nl := false
-				for b in vbuf {
-					if b == '\n' {
-						has_nl = true
-						break
-					}
+			attr_indent := doc.src[line_lo:edit.skip_hws(doc.src, line_lo, lo)]
+			if len(attr_indent) > 0 && kernel.index_byte(vbuf[:], '\n') >= 0 {
+				indented := make([dynamic]u8, 0, len(vbuf) + 32, scx.scratch) or_return
+				ind_ok := append_indented_lines(&indented, vbuf[:], attr_indent) or_return
+				if !ind_ok {
+					return false, nil
 				}
-				if has_nl {
-					indented := make([dynamic]u8, scx.scratch)
-					ierr: runtime.Allocator_Error
-					for b in vbuf {
-						if _, ierr = append(&indented, b); ierr != nil {
-							break
-						}
-						if b == '\n' {
-							if _, ierr = append(&indented, ..attr_indent); ierr != nil {
-								break
-							}
-						}
-					}
-					if ierr != nil {
-						delete(indented)
-						delete(vbuf)
-						return false, ierr
-					}
-					delete(vbuf)
-					vbuf = indented
-				}
+				vbuf = indented
 			}
 		}
 		is_raw := n.val.kind == .Raw
-		push_owned_splice(scx, lo, hi, &vbuf, n.base, subtree_only = !is_raw, full_rewalk = is_raw) or_return
+		edit.push_splice(scx.splices, lo, hi, vbuf[:], n.base, subtree_only = !is_raw, full_rewalk = is_raw) or_return
 		return true, nil
 	}
 
@@ -1031,17 +865,11 @@ collect_splices :: proc(
 	if bt.kind == .Object && st == STYLE_BLOCK {
 		return collect_body_delta_splices(scx, h, n.base, false)
 	}
-	if bt.kind == .Object && st == STYLE_LITERAL {
-		return collect_literal_obj_delta_splices(scx, h, n.base, parent_body)
+	if (bt.kind == .Object || bt.kind == .Array) && st == STYLE_LITERAL {
+		return collect_literal_delta_splices(scx, h, n.base, parent_body, bt.kind == .Object)
 	}
-	if bt.kind == .Array && st == STYLE_LITERAL {
-		return collect_literal_arr_delta_splices(scx, h, n.base, parent_body)
-	}
-	if bt.kind == .Object && st == STYLE_IMPLICIT {
-		return collect_implicit_obj_delta_splices(scx, h, n.base, parent_body, label_depth)
-	}
-	if bt.kind == .Array && st == STYLE_IMPLICIT {
-		return collect_implicit_arr_delta_splices(scx, h, n.base, parent_body, label_depth)
+	if (bt.kind == .Object || bt.kind == .Array) && st == STYLE_IMPLICIT {
+		return collect_implicit_delta_splices(scx, h, n.base, parent_body, label_depth, bt.kind == .Object)
 	}
 	return false, nil
 }
@@ -1060,18 +888,6 @@ Hcl_Literal_Item :: struct {
 	renamed:    bool,
 	new_key:    string,
 	handle:     Handle,
-}
-
-@(private = "file")
-range_has_line_break :: proc "contextless" (src: []u8, lo, hi: u64) -> bool #no_bounds_check {
-	a := min(lo, u64(len(src)))
-	b := min(hi, u64(len(src)))
-	for i := a; i < b; i += 1 {
-		if src[i] == '\n' || src[i] == '\r' {
-			return true
-		}
-	}
-	return false
 }
 
 @(private = "file")
@@ -1234,26 +1050,26 @@ collect_literal_items :: proc(
 	}
 
 	if len(items) == 0 {
-		multiline = range_has_line_break(doc.src, open_lo + 1, close_delim)
+		multiline = config.has_line_break(string(doc.src[open_lo + 1 : close_delim]))
 		gap_comments = range_has_comment_token(doc.src, open_lo + 1, close_delim)
 		return items, multiline, gap_comments, true, nil
 	}
 
-	if range_has_line_break(doc.src, open_lo + 1, items[0].lo) {
+	if config.has_line_break(string(doc.src[open_lo + 1 : items[0].lo])) {
 		multiline = true
 	}
 	if range_has_comment_token(doc.src, open_lo + 1, items[0].lo) {
 		gap_comments = true
 	}
 	for i := 1; i < len(items); i += 1 {
-		if range_has_line_break(doc.src, items[i - 1].hi, items[i].lo) {
+		if config.has_line_break(string(doc.src[items[i - 1].hi : items[i].lo])) {
 			multiline = true
 		}
 		if range_has_comment_token(doc.src, items[i - 1].hi, items[i].lo) {
 			gap_comments = true
 		}
 	}
-	if range_has_line_break(doc.src, items[len(items) - 1].hi, close_delim) {
+	if config.has_line_break(string(doc.src[items[len(items) - 1].hi : close_delim])) {
 		multiline = true
 	}
 	if range_has_comment_token(doc.src, items[len(items) - 1].hi, close_delim) {
@@ -1268,7 +1084,7 @@ collect_literal_items :: proc(
 		it.has_comma = has_comma
 		it.comma_pos = comma_pos
 		item_ls := max(edit.line_start(doc.src, it.lo), bom_len)
-		starts_own := item_ls > open_lo && only_hws(doc.src, item_ls, it.lo)
+		starts_own := item_ls > open_lo && edit.skip_hws(doc.src, item_ls, it.lo) == it.lo
 		if multiline && starts_own && tail_clean {
 			it.line_owned = true
 			it.line_hi = tail_hi
@@ -1313,49 +1129,6 @@ spell_literal_inserted_item :: proc(
 		return false, nil
 	}
 	return true, nil
-}
-
-@(private = "file")
-push_owned_moves_splice :: proc(
-	scx: ^Splice_Ctx,
-	lo, hi: u64,
-	moves: ^[dynamic]edit.Move,
-	base_node: tape.Node_Index,
-) -> Edit_Error {
-	mv_slice := moves[:]
-	if err := edit.push_splice(&scx.splices, lo, hi, base_node = base_node, full_rewalk = true, moves = mv_slice); err != nil {
-		delete(moves^)
-		moves^ = {}
-		return err
-	}
-	if _, aerr := append(&scx.owned_moves, mv_slice); aerr != nil {
-		pop(&scx.splices)
-		delete(moves^)
-		moves^ = {}
-		return aerr
-	}
-	moves^ = {}
-	return nil
-}
-
-@(private = "file")
-collect_literal_obj_delta_splices :: proc(
-	scx: ^Splice_Ctx,
-	obj_h: Handle,
-	base_node: tape.Node_Index,
-	parent_body: tape.Node_Index,
-) -> (can_splice: bool, err: Edit_Error) {
-	return collect_literal_delta_splices(scx, obj_h, base_node, parent_body, true)
-}
-
-@(private = "file")
-collect_literal_arr_delta_splices :: proc(
-	scx: ^Splice_Ctx,
-	arr_h: Handle,
-	base_node: tape.Node_Index,
-	parent_body: tape.Node_Index,
-) -> (can_splice: bool, err: Edit_Error) {
-	return collect_literal_delta_splices(scx, arr_h, base_node, parent_body, false)
 }
 
 // Surgical delta splicing for `STYLE_LITERAL` `.Object` (`{ ... }`) and `.Array` (`[ ... ]`) expressions:
@@ -1471,23 +1244,21 @@ collect_literal_delta_splices :: proc(
 
 	// Determine indentation for multiline containers.
 	eol := edit.detect_eol(doc.src)
-	block_indent := line_indent_bytes(doc.src, bt.lo)
+	block_indent := transmute([]u8)edit.line_indent(doc.src, bt.lo)
 	close_ls := edit.line_start(doc.src, close_delim)
-	close_line_clean := multiline && close_ls > bt.lo && only_hws(doc.src, close_ls, close_delim)
+	close_line_clean := multiline && close_ls > bt.lo && edit.skip_hws(doc.src, close_ls, close_delim) == close_delim
 	close_indent := doc.src[close_ls:close_delim] if close_line_clean else block_indent
 	item_indent: []u8
 	synth_indent_buf: [64]u8
 	if multiline {
 		if len(items) > 0 && items[0].line_owned {
-			item_indent = line_indent_bytes(doc.src, items[0].lo)
+			item_indent = transmute([]u8)edit.line_indent(doc.src, items[0].lo)
 		} else {
-			step := "\t" if (len(close_indent) > 0 && close_indent[0] == '\t') else "  "
-			if len(close_indent) + len(step) > len(synth_indent_buf) {
+			var_ind, ind_ok := make_child_indent(close_indent, synth_indent_buf[:])
+			if !ind_ok {
 				return false, nil
 			}
-			copy(synth_indent_buf[:len(close_indent)], close_indent)
-			copy(synth_indent_buf[len(close_indent):], step)
-			item_indent = synth_indent_buf[:len(close_indent) + len(step)]
+			item_indent = var_ind
 		}
 	} else {
 		item_indent = block_indent
@@ -1540,23 +1311,12 @@ collect_literal_delta_splices :: proc(
 
 	// Pre-spell all inserted entries/elements (if any) so unspellable/heredoc checks run before mutating `scx.splices`.
 	ins_texts := make([][]u8, len(ins_handles), scratch)
-	defer {
-		for t in ins_texts {
-			delete(t, scratch)
-		}
-		delete(ins_texts, scratch)
-	}
 	trailing_comma_style := len(items) > 0 && items[len(items) - 1].has_comma
 	for ins_i in 0 ..< len(ins_handles) {
 		ibuf := make([dynamic]u8, scratch)
 		same_tail := !multiline || (!is_obj && (ins_i + 1 < len(ins_handles) || trailing_comma_style)) || (is_obj && trailing_comma_style)
-		sp_ok, serr := spell_literal_inserted_item(scx, is_obj, ins_keys[ins_i], ins_handles[ins_i], item_indent, same_tail, &ibuf)
-		if serr != nil {
-			delete(ibuf)
-			return false, serr
-		}
+		sp_ok := spell_literal_inserted_item(scx, is_obj, ins_keys[ins_i], ins_handles[ins_i], item_indent, same_tail, &ibuf) or_return
 		if !sp_ok {
-			delete(ibuf)
 			return false, nil
 		}
 		ins_texts[ins_i] = ibuf[:]
@@ -1569,11 +1329,8 @@ collect_literal_delta_splices :: proc(
 		}
 		if it.renamed {
 			kbuf := make([dynamic]u8, scratch)
-			if kerr := append_hcl_literal_key(&kbuf, it.new_key, it.kn); kerr != nil {
-				delete(kbuf)
-				return false, kerr
-			}
-			push_owned_splice(scx, it.k_lo, it.k_hi, &kbuf, it.kn, full_rewalk = true) or_return
+			append_hcl_literal_key(&kbuf, it.new_key, it.kn) or_return
+			edit.push_splice(scx.splices, it.k_lo, it.k_hi, kbuf[:], it.kn, full_rewalk = true) or_return
 		}
 		if it.handle != edit.NO_HANDLE {
 			sub_ok := collect_splices(scx, it.handle, false, parent_body, 0) or_return
@@ -1586,7 +1343,6 @@ collect_literal_delta_splices :: proc(
 	// Fast/clean reorder or positional insert path via `edit.Move`.
 	if has_reorder_or_pos_ins {
 		moves := make([dynamic]edit.Move, 0, len(slots) * 3 + 2, scratch)
-		defer delete(moves)
 		if !multiline {
 			span_lo := items[0].lo if len(items) > 0 else bt.lo + 1
 			span_hi := items[len(items) - 1].hi if len(items) > 0 else close_delim
@@ -1606,7 +1362,7 @@ collect_literal_delta_splices :: proc(
 			if len(items) == 0 && is_obj && len(slots) > 0 {
 				append(&moves, edit.Move{text = transmute([]u8)string(" "), written = true}) or_return
 			}
-			push_owned_moves_splice(scx, span_lo, span_hi, &moves, base_node) or_return
+			edit.push_splice(scx.splices, span_lo, span_hi, base_node = base_node, full_rewalk = true, moves = moves[:]) or_return
 			return true, nil
 		}
 
@@ -1627,8 +1383,6 @@ collect_literal_delta_splices :: proc(
 				}
 			} else {
 				lbuf := make([dynamic]u8, scratch)
-				pushed_l := false
-				defer if !pushed_l { delete(lbuf) }
 				append(&lbuf, ..item_indent) or_return
 				append(&lbuf, ..ins_texts[s - len(items)]) or_return
 				if !is_obj && (!is_last_slot || trailing_comma_style) {
@@ -1638,11 +1392,9 @@ collect_literal_delta_splices :: proc(
 				}
 				append(&lbuf, eol) or_return
 				append(&moves, edit.Move{text = lbuf[:], written = true}) or_return
-				append(&scx.owned_bufs, lbuf) or_return
-				pushed_l = true
 			}
 		}
-		push_owned_moves_splice(scx, span_lo, span_hi, &moves, base_node) or_return
+		edit.push_splice(scx.splices, span_lo, span_hi, base_node = base_node, full_rewalk = true, moves = moves[:]) or_return
 		return true, nil
 	}
 
@@ -1663,7 +1415,7 @@ collect_literal_delta_splices :: proc(
 				if is_obj && len(ins_texts) > 0 {
 					append(&rbuf, ' ') or_return
 				}
-				push_owned_splice(scx, bt.lo + 1, close_delim, &rbuf, base_node, full_rewalk = true) or_return
+				edit.push_splice(scx.splices, bt.lo + 1, close_delim, rbuf[:], base_node, full_rewalk = true) or_return
 			}
 			return true, nil
 		}
@@ -1684,14 +1436,14 @@ collect_literal_delta_splices :: proc(
 			if i > last_surv {
 				del_lo := items[last_surv].hi
 				del_hi := items[len(items) - 1].hi
-				edit.push_splice(&scx.splices, del_lo, del_hi, base_node = items[i].vn, full_rewalk = true) or_return
+				edit.push_splice(scx.splices, del_lo, del_hi, base_node = items[i].vn, full_rewalk = true) or_return
 				break
 			}
 			next_surv := i + 1
 			for next_surv < len(items) && items[next_surv].deleted {
 				next_surv += 1
 			}
-			edit.push_splice(&scx.splices, items[i].lo, items[next_surv].lo, base_node = items[i].vn, full_rewalk = true) or_return
+			edit.push_splice(scx.splices, items[i].lo, items[next_surv].lo, base_node = items[i].vn, full_rewalk = true) or_return
 			i = next_surv
 		}
 
@@ -1702,7 +1454,7 @@ collect_literal_delta_splices :: proc(
 				append(&ibuf, ..t) or_return
 			}
 			ins_pos := items[len(items) - 1].hi
-			push_owned_splice(scx, ins_pos, ins_pos, &ibuf, base_node, full_rewalk = true) or_return
+			edit.push_splice(scx.splices, ins_pos, ins_pos, ibuf[:], base_node, full_rewalk = true) or_return
 		}
 		return true, nil
 	}
@@ -1711,16 +1463,14 @@ collect_literal_delta_splices :: proc(
 	last_surv := -1
 	for it, idx in items {
 		if it.deleted {
-			edit.push_splice(&scx.splices, it.head_lo, it.line_hi, base_node = it.vn, full_rewalk = true) or_return
+			edit.push_splice(scx.splices, it.head_lo, it.line_hi, base_node = it.vn, full_rewalk = true) or_return
 		} else {
 			last_surv = idx
 		}
 	}
 	if len(ins_texts) > 0 {
 		if !is_obj && last_surv >= 0 && !items[last_surv].has_comma {
-			cbuf := make([dynamic]u8, scratch)
-			append(&cbuf, ',') or_return
-			push_owned_splice(scx, items[last_surv].hi, items[last_surv].hi, &cbuf, items[last_surv].vn, full_rewalk = true) or_return
+			edit.push_splice(scx.splices, items[last_surv].hi, items[last_surv].hi, transmute([]u8)string(","), items[last_surv].vn, full_rewalk = true) or_return
 		}
 		ibuf := make([dynamic]u8, scratch)
 		for t, ti in ins_texts {
@@ -1734,7 +1484,7 @@ collect_literal_delta_splices :: proc(
 			}
 			append(&ibuf, eol) or_return
 		}
-		push_owned_splice(scx, close_ls, close_ls, &ibuf, base_node, full_rewalk = true) or_return
+		edit.push_splice(scx.splices, close_ls, close_ls, ibuf[:], base_node, full_rewalk = true) or_return
 	}
 	return true, nil
 }
@@ -1792,12 +1542,12 @@ collect_body_delta_splices :: proc(
 			return false, nil
 		}
 		close_ls := edit.line_start(doc.src, close_brace)
-		if only_hws(doc.src, close_ls, close_brace) {
+		if edit.skip_hws(doc.src, close_ls, close_brace) == close_brace {
 			block_indent = doc.src[close_ls:close_brace]
 			ins_at = close_ls
-		} else if only_hws(doc.src, bn.lo + 1, close_brace) {
+		} else if edit.skip_hws(doc.src, bn.lo + 1, close_brace) == close_brace {
 			// Single-line empty block like `locals {}` -> expand cleanly to multi-line.
-			block_indent = line_indent_bytes(doc.src, bn.lo)
+			block_indent = transmute([]u8)edit.line_indent(doc.src, bn.lo)
 			ins_at = close_brace
 			single_line_empty_block = true
 		} else {
@@ -1817,7 +1567,7 @@ collect_body_delta_splices :: proc(
 				if fnp == .Found {
 					ref_lo := doc.nodes[kn].lo if kn != tape.NO_NODE else doc.nodes[vn].lo
 					if edit.line_start(doc.src, ref_lo) > bn.lo {
-						child_indent = line_indent_bytes(doc.src, ref_lo)
+						child_indent = transmute([]u8)edit.line_indent(doc.src, ref_lo)
 						found_child_ind = true
 					}
 				}
@@ -1927,11 +1677,8 @@ collect_body_delta_splices :: proc(
 			kt := doc.nodes[m.base_key]
 			k_lo, k_hi := hcl_value_span(doc.src, kt)
 			kbuf := make([dynamic]u8, scratch)
-			if _, aerr := append(&kbuf, m.key); aerr != nil {
-				delete(kbuf)
-				return false, aerr
-			}
-			push_owned_splice(scx, k_lo, k_hi, &kbuf, m.base_key, full_rewalk = true) or_return
+			append(&kbuf, m.key) or_return
+			edit.push_splice(scx.splices, k_lo, k_hi, kbuf[:], m.base_key, full_rewalk = true) or_return
 		}
 
 		if m.handle != edit.NO_HANDLE {
@@ -1976,7 +1723,7 @@ collect_body_delta_splices :: proc(
 					}
 					bom_len := u64(spell.bom_length(doc.src))
 					line_lo := max(edit.line_start(doc.src, kt.lo), bom_len)
-					if !only_hws(doc.src, line_lo, kt.lo) || !line_tail_clean(doc.src, val_hi) {
+					if edit.skip_hws(doc.src, line_lo, kt.lo) != kt.lo || !line_tail_clean(doc.src, val_hi) {
 						return false, nil
 					}
 					if !is_root && line_lo <= doc.nodes[body_node].lo {
@@ -1984,7 +1731,7 @@ collect_body_delta_splices :: proc(
 					}
 					line_hi := edit.next_line(doc.src, val_hi)
 					del_lo := edit.leading_comment_line_lo(doc, vn, line_lo, body_min_bound(doc, body_node, bom_len))
-					edit.push_splice(&scx.splices, del_lo, line_hi, base_node = vn, full_rewalk = true) or_return
+					edit.push_splice(scx.splices, del_lo, line_hi, base_node = vn, full_rewalk = true) or_return
 				}
 			}
 			idx += 1
@@ -1995,62 +1742,61 @@ collect_body_delta_splices :: proc(
 		full_ins := make([dynamic]u8, scratch)
 		if is_root {
 			bom_len := u64(spell.bom_length(doc.src))
-			if edit.need_leading_eol(doc.src, scx.splices[:], ins_at, bom_len) {
-				if _, aerr := append(&full_ins, eol); aerr != nil {
-					delete(full_ins)
-					return false, aerr
-				}
+			if edit.need_leading_eol(doc.src, scx.splices^[:], ins_at, bom_len) {
+				append(&full_ins, eol) or_return
 			}
-			if _, aerr := append(&full_ins, ..insert_buf[:]); aerr != nil {
-				delete(full_ins)
-				return false, aerr
-			}
-			push_owned_splice(scx, ins_at, ins_at, &full_ins, tape.ROOT, full_rewalk = true, end_insert = true) or_return
+			append(&full_ins, ..insert_buf[:]) or_return
+			edit.push_splice(scx.splices, ins_at, ins_at, full_ins[:], tape.ROOT, full_rewalk = true, end_insert = true) or_return
 		} else {
 			if single_line_empty_block {
-				if _, aerr := append(&full_ins, eol); aerr != nil {
-					delete(full_ins)
-					return false, aerr
-				}
+				append(&full_ins, eol) or_return
 			}
-			if _, aerr := append(&full_ins, ..insert_buf[:]); aerr != nil {
-				delete(full_ins)
-				return false, aerr
-			}
+			append(&full_ins, ..insert_buf[:]) or_return
 			if single_line_empty_block && len(block_indent) > 0 {
-				if _, aerr := append(&full_ins, ..block_indent); aerr != nil {
-					delete(full_ins)
-					return false, aerr
-				}
+				append(&full_ins, ..block_indent) or_return
 			}
-			push_owned_splice(scx, ins_at, ins_at, &full_ins, body_node, full_rewalk = true) or_return
+			edit.push_splice(scx.splices, ins_at, ins_at, full_ins[:], body_node, full_rewalk = true) or_return
 		}
 	}
 
 	return true, nil
 }
 
-// Surgical block deletion, in-place block label rename, and sibling labeled-block insertion on `STYLE_IMPLICIT`
-// label-map objects (e.g. `del(.resource.aws_instance.web)`, renaming `"web"` -> `"api"`, or inserting
-// `.resource.aws_instance.db = {ami: "ami-999"}`).
+// Surgical block deletion, in-place block label rename, and sibling/tail block insertion on `STYLE_IMPLICIT`
+// label-map objects (`is_obj == true`) and promoted repeated-block arrays (`is_obj == false`).
 @(private = "file")
-collect_implicit_obj_delta_splices :: proc(
+collect_implicit_delta_splices :: proc(
 	scx: ^Splice_Ctx,
-	obj_h: Handle,
+	container_h: Handle,
 	base_node: tape.Node_Index,
 	parent_body: tape.Node_Index,
 	label_depth: int,
+	is_obj: bool,
 ) -> (can_splice: bool, err: Edit_Error) {
 	ov := scx.ov
 	doc := ov.base
 	scratch := scx.scratch
 
-	members, owned_keys := edit.effective_members(ov, obj_h, scratch) or_return
-	defer edit.destroy_effective_members(members, owned_keys, scratch)
-	check_duplicate_member_keys(doc, members, scratch) or_return
+	members: []edit.Effective_Member
+	owned_keys: []string
+	elems: []edit.Effective_Element
+	if is_obj {
+		members, owned_keys = edit.effective_members(ov, container_h, scratch) or_return
+		check_duplicate_member_keys(doc, members, scratch) or_return
+	} else {
+		elems = edit.effective_elements(ov, container_h, scratch) or_return
+	}
+	defer {
+		if is_obj {
+			edit.destroy_effective_members(members, owned_keys, scratch)
+		} else {
+			delete(elems, scratch)
+		}
+	}
 
-	// Must have at least one surviving sibling so the implicit label wrapper itself stays alive.
-	if len(members) == 0 {
+	// Label maps need >= 1 surviving sibling; promoted block arrays need >= 2 so HCL re-parsing stays an array.
+	eff_count := len(members) if is_obj else len(elems)
+	if eff_count < (1 if is_obj else 2) {
 		return false, nil
 	}
 
@@ -2060,30 +1806,40 @@ collect_implicit_obj_delta_splices :: proc(
 		return false, lerr
 	}
 	survived := make([]bool, n_base, scratch)
-	defer delete(survived, scratch)
 
 	prev_base_idx := -1
 	saw_insert := false
 	has_inserts := false
 	any_survived := false
-	for m in members {
-		if m.is_inserted {
-			if m.base_idx >= 0 {
+	for i in 0 ..< eff_count {
+		is_ins: bool
+		b_idx: int
+		h: Handle
+		if is_obj {
+			m := members[i]
+			is_ins, b_idx, h = m.is_inserted, m.base_idx, m.handle
+		} else {
+			e := elems[i]
+			is_ins, b_idx, h = e.is_inserted, e.base_idx, e.handle
+		}
+		if is_ins {
+			if is_obj && b_idx >= 0 {
 				return false, nil
 			}
 			saw_insert = true
 			has_inserts = true
 			continue
 		}
-		if saw_insert || m.base_idx < prev_base_idx {
+		if saw_insert || b_idx < prev_base_idx {
 			return false, nil
 		}
-		prev_base_idx = m.base_idx
-		if m.base_idx >= 0 && m.base_idx < len(survived) {
-			survived[m.base_idx] = true
+		prev_base_idx = b_idx
+		if b_idx >= 0 && b_idx < len(survived) {
+			survived[b_idx] = true
 			any_survived = true
 		}
-		if m.renamed {
+		if is_obj && members[i].renamed {
+			m := members[i]
 			if !utf8.valid_string(m.key) {
 				return false, edit.refuse(.Bad_Name, "HCL block label must be valid UTF-8", m.base_key)
 			}
@@ -2092,15 +1848,14 @@ collect_implicit_obj_delta_splices :: proc(
 				return false, nil
 			}
 			lbuf := make([dynamic]u8, scratch)
-			defer delete(lbuf)
 			config.append_double_quoted(&lbuf, m.key, false, escape_hcl_templates = true) or_return
 			rok := collect_rename_label_splices(scx, m.base_val, label_depth + 1, lbuf[:]) or_return
 			if !rok {
 				return false, nil
 			}
 		}
-		if m.handle != edit.NO_HANDLE {
-			sub_ok := collect_splices(scx, m.handle, false, parent_body, label_depth + 1) or_return
+		if h != edit.NO_HANDLE {
+			sub_ok := collect_splices(scx, h, false, parent_body, label_depth + 1 if is_obj else 0) or_return
 			if !sub_ok {
 				return false, nil
 			}
@@ -2143,150 +1898,8 @@ collect_implicit_obj_delta_splices :: proc(
 			return false, nil
 		}
 		hdr_spans := make([dynamic]edit.Byte_Range, scratch)
-		defer delete(hdr_spans)
 		block_indent, hok := parse_block_header_spans(doc.src, doc.nodes[last_blk].lo, &hdr_spans) or_return
-		if !hok || len(hdr_spans) < label_depth + 2 {
-			return false, nil
-		}
-		synth_buf: [64]u8
-		child_indent, wopts, dok := detect_block_indents(doc, last_blk, block_indent, synth_buf[:], scratch) or_return
-		if !dok {
-			return false, nil
-		}
-		prefix_spans := hdr_spans[:label_depth + 1]
-		rem_labels := len(hdr_spans) - 1 - (label_depth + 1)
-		eol := edit.detect_eol(doc.src)
-		ins_at := edit.next_line(doc.src, last_hi)
-		leading_blank := parent_body == tape.ROOT
-
-		ins_buf := make([dynamic]u8, scratch)
-		if ins_at > 0 && doc.src[ins_at - 1] != '\n' {
-			if _, aerr := append(&ins_buf, eol); aerr != nil {
-				delete(ins_buf)
-				return false, aerr
-			}
-		}
-		extra_labels := make([dynamic]string, scratch)
-		defer delete(extra_labels)
-		for m in members {
-			if !m.is_inserted {
-				continue
-			}
-			if _, aerr := append(&extra_labels, m.key); aerr != nil {
-				delete(ins_buf)
-				return false, aerr
-			}
-			fok, ferr := append_inserted_label_tree(&ins_buf, scx, m.handle, rem_labels, doc.src, prefix_spans, &extra_labels, block_indent, child_indent, wopts, eol, leading_blank)
-			pop(&extra_labels)
-			if ferr != nil {
-				delete(ins_buf)
-				return false, ferr
-			}
-			if !fok {
-				delete(ins_buf)
-				return false, nil
-			}
-		}
-		push_owned_splice(scx, ins_at, ins_at, &ins_buf, base_node, full_rewalk = true) or_return
-	}
-	return true, nil
-}
-
-// Surgical block deletion and tail append on `STYLE_IMPLICIT` promoted block arrays
-// (e.g. `del(.ingress[0])` when >= 2 blocks survive, or `.ingress += [{from_port: 443}]`).
-@(private = "file")
-collect_implicit_arr_delta_splices :: proc(
-	scx: ^Splice_Ctx,
-	arr_h: Handle,
-	base_node: tape.Node_Index,
-	parent_body: tape.Node_Index,
-	label_depth: int,
-) -> (can_splice: bool, err: Edit_Error) {
-	ov := scx.ov
-	doc := ov.base
-	scratch := scx.scratch
-
-	elems := edit.effective_elements(ov, arr_h, scratch) or_return
-	defer delete(elems, scratch)
-
-	// Require at least 2 effective blocks so HCL re-parsing keeps the promoted `.Array` shape.
-	if len(elems) < 2 {
-		return false, nil
-	}
-
-	reader := tape.Reader{doc = doc}
-	n_base, _, lerr := tape.length(reader, base_node, scratch)
-	if lerr != nil {
-		return false, lerr
-	}
-	survived := make([]bool, n_base, scratch)
-	defer delete(survived, scratch)
-
-	prev_base_idx := -1
-	saw_insert := false
-	has_inserts := false
-	any_survived := false
-	for e in elems {
-		if e.is_inserted {
-			saw_insert = true
-			has_inserts = true
-			continue
-		}
-		if saw_insert || e.base_idx < prev_base_idx {
-			return false, nil
-		}
-		prev_base_idx = e.base_idx
-		if e.base_idx >= 0 && e.base_idx < len(survived) {
-			survived[e.base_idx] = true
-			any_survived = true
-		}
-		if e.handle != edit.NO_HANDLE {
-			sub_ok := collect_splices(scx, e.handle, false, parent_body, 0) or_return
-			if !sub_ok {
-				return false, nil
-			}
-		}
-	}
-
-	last_blk := tape.NO_NODE
-	last_hi: u64
-	c, _, cerr := tape.children(reader, base_node, scratch, .All)
-	if cerr != nil {
-		return false, cerr
-	}
-	defer tape.destroy_children(&c)
-	idx := 0
-	for {
-		_, vn, np := tape.next_child(reader, &c, .All)
-		if np != .Found {
-			break
-		}
-		if idx < len(survived) && !survived[idx] {
-			bok := collect_delete_block_tree(scx, vn, parent_body) or_return
-			if !bok {
-				return false, nil
-			}
-		} else if has_inserts {
-			sub_blk, sub_hi, sub_ok := find_last_block_in_subtree(doc, vn, scratch) or_return
-			if !sub_ok {
-				return false, nil
-			}
-			if last_blk == tape.NO_NODE || sub_hi > last_hi {
-				last_blk = sub_blk
-				last_hi = sub_hi
-			}
-		}
-		idx += 1
-	}
-
-	if has_inserts {
-		if !any_survived || last_blk == tape.NO_NODE || !line_tail_clean(doc.src, last_hi) {
-			return false, nil
-		}
-		hdr_spans := make([dynamic]edit.Byte_Range, scratch)
-		defer delete(hdr_spans)
-		block_indent, hok := parse_block_header_spans(doc.src, doc.nodes[last_blk].lo, &hdr_spans) or_return
-		if !hok || len(hdr_spans) != label_depth + 1 {
+		if !hok || (len(hdr_spans) < label_depth + 2 if is_obj else len(hdr_spans) != label_depth + 1) {
 			return false, nil
 		}
 		synth_buf: [64]u8
@@ -2296,30 +1909,43 @@ collect_implicit_arr_delta_splices :: proc(
 		}
 		eol := edit.detect_eol(doc.src)
 		ins_at := edit.next_line(doc.src, last_hi)
-		leading_blank := parent_body == tape.ROOT && preceded_by_blank_line(doc.src, edit.line_start(doc.src, doc.nodes[last_blk].lo))
+		_, had_blank := edit.preceded_by_blank_line(doc.src, edit.line_start(doc.src, doc.nodes[last_blk].lo))
+		leading_blank := parent_body == tape.ROOT && (is_obj || had_blank)
 
 		ins_buf := make([dynamic]u8, scratch)
 		if ins_at > 0 && doc.src[ins_at - 1] != '\n' {
-			if _, aerr := append(&ins_buf, eol); aerr != nil {
-				delete(ins_buf)
-				return false, aerr
+			append(&ins_buf, eol) or_return
+		}
+		if is_obj {
+			prefix_spans := hdr_spans[:label_depth + 1]
+			rem_labels := len(hdr_spans) - 1 - (label_depth + 1)
+			extra_labels := make([dynamic]string, scratch)
+			for m in members {
+				if !m.is_inserted {
+					continue
+				}
+				append(&extra_labels, m.key) or_return
+				fok, ferr := append_inserted_label_tree(&ins_buf, scx, m.handle, rem_labels, doc.src, prefix_spans, &extra_labels, block_indent, child_indent, wopts, eol, leading_blank)
+				pop(&extra_labels)
+				if ferr != nil {
+					return false, ferr
+				}
+				if !fok {
+					return false, nil
+				}
+			}
+		} else {
+			for e in elems {
+				if !e.is_inserted {
+					continue
+				}
+				fok := append_formatted_block(&ins_buf, scx, e.handle, doc.src, hdr_spans[:], nil, block_indent, child_indent, wopts, eol, leading_blank) or_return
+				if !fok {
+					return false, nil
+				}
 			}
 		}
-		for e in elems {
-			if !e.is_inserted {
-				continue
-			}
-			fok, ferr := append_formatted_block(&ins_buf, scx, e.handle, doc.src, hdr_spans[:], nil, block_indent, child_indent, wopts, eol, leading_blank)
-			if ferr != nil {
-				delete(ins_buf)
-				return false, ferr
-			}
-			if !fok {
-				delete(ins_buf)
-				return false, nil
-			}
-		}
-		push_owned_splice(scx, ins_at, ins_at, &ins_buf, base_node, full_rewalk = true) or_return
+		edit.push_splice(scx.splices, ins_at, ins_at, ins_buf[:], base_node, full_rewalk = true) or_return
 	}
 	return true, nil
 }
@@ -2347,67 +1973,6 @@ hcl_spell_document :: proc(spec: Spec, ov: ^Overlay, out: ^[dynamic]u8, opts: Ed
 }
 
 @(private = "file")
-validate_hcl_raw_value :: proc(
-	raw: string,
-	spec: Spec,
-	scratch: runtime.Allocator,
-	base_node: tape.Node_Index,
-	same_line_tail: bool,
-) -> (can_splice: bool, err: Edit_Error) {
-	if len(raw) == 0 || raw[0] == '\n' || raw[0] == '\r' || raw[len(raw) - 1] == '\n' || raw[len(raw) - 1] == '\r' {
-		return false, edit.refuse(.Unspellable_Value, "raw HCL fragment must be a single expression", base_node)
-	}
-	wrapped, aerr := make([]u8, 4 + len(raw), scratch)
-	if aerr != nil {
-		return false, aerr
-	}
-	defer delete(wrapped, scratch)
-	wrapped[0], wrapped[1], wrapped[2], wrapped[3] = 'v', ' ', '=', ' '
-	copy(wrapped[4:], raw)
-	doc, berr := build(wrapped, spec, {}, scratch)
-	if berr != nil {
-		return false, edit.convert_tape_error(berr)
-	}
-	defer tape.destroy_document(&doc)
-	if len(doc.nodes) < 3 || doc.nodes[0].kind != .Object || len(doc.facts) > 0 {
-		return false, edit.refuse(.Unspellable_Value, "raw HCL fragment must be a single expression", base_node)
-	}
-	r := tape.Reader{doc = &doc}
-	n, _, lerr := tape.length(r, tape.ROOT, scratch)
-	if lerr != nil {
-		return false, lerr
-	}
-	if n != 1 {
-		return false, edit.refuse(.Unspellable_Value, "raw HCL fragment must be a single expression", base_node)
-	}
-	vtok := doc.nodes[2]
-	vlo, vhi: u64
-	if vtok.kind <= .Plain {
-		vlo, vhi = hcl_value_span(wrapped, vtok)
-	} else {
-		ce, cok := close_end(&doc, 2)
-		if !cok {
-			return false, edit.refuse(.Unspellable_Value, "raw HCL fragment must be a single expression", base_node)
-		}
-		vlo, vhi = vtok.lo, ce
-	}
-	if vlo != 4 || vhi != u64(len(wrapped)) {
-		return false, edit.refuse(.Unspellable_Value, "raw HCL fragment must be a single expression", base_node)
-	}
-	// If splicing before tokens on the same line (`,`, `]`, `}`, or inline comment), fall back to full rewrite
-	// when the raw value is or ends with a heredoc marker.
-	if same_line_tail {
-		if (vtok.spelling & SPELLING_HEREDOC_MASK) != 0 {
-			return false, nil
-		}
-		if vtok.kind == .Plain && plain_ends_with_heredoc(string(doc.src[vtok.lo:][:vtok.n])) {
-			return false, nil
-		}
-	}
-	return true, nil
-}
-
-@(private = "file")
 hcl_spell_value :: proc(
 	spec: Spec,
 	ov: ^Overlay,
@@ -2424,37 +1989,12 @@ hcl_spell_value :: proc(
 	ref_base := n.base if n.base != tape.NO_NODE else base_node
 
 	if n.state == .Replaced {
-		nbuf: [72]u8 = ---
+		if edit.append_replaced_primitive(n.val, out, ref_base, "non-finite number cannot be represented in HCL", allow_number_text = true, bad_num_msg = "invalid number text for HCL") or_return {
+			return true, nil
+		}
 		#partial switch n.val.kind {
 		case .Null:
 			append(out, "null") or_return
-			return true, nil
-		case .False:
-			append(out, "false") or_return
-			return true, nil
-		case .True:
-			append(out, "true") or_return
-			return true, nil
-		case .Int:
-			ln := spell.put_i64(&nbuf[0], n.val.i)
-			append(out, ..nbuf[:ln]) or_return
-			return true, nil
-		case .Uint:
-			ln := spell.put_u64(&nbuf[0], n.val.u)
-			append(out, ..nbuf[:ln]) or_return
-			return true, nil
-		case .Float:
-			ln, fok := spell.put_f64(&nbuf[0], n.val.f)
-			if !fok {
-				return false, edit.refuse(.Unspellable_Value, "non-finite number cannot be represented in HCL", ref_base)
-			}
-			append(out, ..nbuf[:ln]) or_return
-			return true, nil
-		case .Number_Text:
-			if !tape.is_json_number(transmute([]u8)n.val.text) {
-				return false, edit.refuse(.Unspellable_Value, "invalid number text for HCL", ref_base)
-			}
-			append(out, n.val.text) or_return
 			return true, nil
 		case .String:
 			if !utf8.valid_string(n.val.text) {
@@ -2476,8 +2016,14 @@ hcl_spell_value :: proc(
 			append_hcl_quoted(out, n.val.text, false, template) or_return
 			return true, nil
 		case .Raw:
-			raw_ok := validate_hcl_raw_value(n.val.text, spec, scratch, ref_base, same_line_tail) or_return
-			if !raw_ok {
+			valid, ends_hd, perr := validate_hcl_expr(n.val.text, scratch, allow_any_expr = true)
+			if perr != nil {
+				return false, edit.convert_tape_error(perr)
+			}
+			if !valid {
+				return false, edit.refuse(.Unspellable_Value, "raw HCL fragment must be a single expression", ref_base)
+			}
+			if same_line_tail && ends_hd {
 				return false, nil
 			}
 			append(out, n.val.text) or_return

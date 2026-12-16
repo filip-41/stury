@@ -510,7 +510,7 @@ col_append_node :: proc(
 					key, val, cp := tape.next_child(r, &c)
 					if cp == .Missing { break }
 					if cp != .Found { return ops_write.Refused{at, .Partial} }
-					kname := read_key_into(doc, r, c, key, text_scratch) or_return
+					kname := ops_write.columnar_read_key_into(doc, r, c, key, text_scratch) or_return
 					if hint < nch && cb.children[hint].field.name == kname {
 						svals[hint] = val
 						hint += 1

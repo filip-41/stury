@@ -8,6 +8,7 @@ import "core:slice"
 import "core:strconv"
 import "core:strings"
 import "stury:lib/base/regex"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 import "stury:lib/schema/check"
@@ -311,7 +312,7 @@ trim_hints :: proc(h: ^Hints) {
 	once(&h.numbers)
 	once(&h.names)
 	once(&h.strings)
-	slice.sort(h.counts[:])
+	base_sort.ordered(h.counts[:])
 	once(&h.counts)
 }
 

@@ -134,41 +134,41 @@ serialize_schema_errors_json :: proc(
 	lines := tape.Line_Index{allocator = alloc}
 	defer tape.destroy_line_index(&lines)
 
-	jb_byte(buf, '[') or_return
+	engine.jb_byte(buf, '[') or_return
 	for e, idx in entries {
-		if idx > 0 { jb_byte(buf, ',') or_return }
-		jb_byte(buf, '{') or_return
+		if idx > 0 { engine.jb_byte(buf, ',') or_return }
+		engine.jb_byte(buf, '{') or_return
 		first := true
 		loc := e.instance_location if len(e.instance_location) > 0 else "/"
-		jb_key(buf, &first, "path") or_return
-		jb_json_string(buf, loc) or_return
+		engine.jb_key(buf, &first, "path") or_return
+		engine.jb_json_string(buf, loc) or_return
 
 		line, col := u64(0), u64(0)
 		if !is_binary && err_src != nil && e.at != tape.NO_BYTE && e.at <= u64(len(err_src)) {
 			pl := tape.offset_place(err_src, &lines, e.at, allocator = alloc)
 			if pl.ok { line, col = pl.line, pl.col }
 		}
-		jb_key(buf, &first, "line") or_return
-		jb_u64(buf, line) or_return
-		jb_key(buf, &first, "col") or_return
-		jb_u64(buf, col) or_return
-		jb_key(buf, &first, "at") or_return
+		engine.jb_key(buf, &first, "line") or_return
+		engine.jb_u64(buf, line) or_return
+		engine.jb_key(buf, &first, "col") or_return
+		engine.jb_u64(buf, col) or_return
+		engine.jb_key(buf, &first, "at") or_return
 		if e.at == tape.NO_BYTE {
-			jb_str(buf, "null") or_return
+			engine.jb_str(buf, "null") or_return
 		} else {
-			jb_u64(buf, e.at) or_return
+			engine.jb_u64(buf, e.at) or_return
 		}
-		jb_key(buf, &first, "keyword") or_return
-		jb_json_string(buf, e.keyword) or_return
+		engine.jb_key(buf, &first, "keyword") or_return
+		engine.jb_json_string(buf, e.keyword) or_return
 
 		detail, derr := schema_pkg.error_message(e, alloc)
 		defer if derr == nil { delete(detail, alloc) }
 		eff_msg := detail if (derr == nil && len(detail) > 0) else (e.expected if len(e.expected) > 0 else "schema validation failed")
-		jb_key(buf, &first, "message") or_return
-		jb_json_string(buf, eff_msg) or_return
-		jb_byte(buf, '}') or_return
+		engine.jb_key(buf, &first, "message") or_return
+		engine.jb_json_string(buf, eff_msg) or_return
+		engine.jb_byte(buf, '}') or_return
 	}
-	return jb_byte(buf, ']')
+	return engine.jb_byte(buf, ']')
 }
 
 @(export)
@@ -276,16 +276,16 @@ ddl_sql_type :: proc "contextless" (kinds: rules.Kinds) -> string {
 
 @(private = "file")
 jb_ddl_ident :: proc(b: ^[dynamic]u8, name: string) -> runtime.Allocator_Error {
-	jb_byte(b, '"') or_return
+	engine.jb_byte(b, '"') or_return
 	for i in 0 ..< len(name) {
 		ch := name[i]
 		if ch == '"' {
-			jb_str(b, `""`) or_return
+			engine.jb_str(b, `""`) or_return
 		} else {
-			jb_byte(b, ch) or_return
+			engine.jb_byte(b, ch) or_return
 		}
 	}
-	return jb_byte(b, '"')
+	return engine.jb_byte(b, '"')
 }
 
 @(private = "file")
@@ -310,19 +310,19 @@ emit_inferred_ddl :: proc(b: ^[dynamic]u8, desc: ^rules.Description) -> (ok: boo
 		return false, nil
 	}
 
-	jb_str(b, "CREATE TABLE data (\n") or_return
+	engine.jb_str(b, "CREATE TABLE data (\n") or_return
 	for m, i in obj.members {
-		if i > 0 { jb_str(b, ",\n") or_return }
-		jb_str(b, "  ") or_return
+		if i > 0 { engine.jb_str(b, ",\n") or_return }
+		engine.jb_str(b, "  ") or_return
 		jb_ddl_ident(b, m.name) or_return
-		jb_byte(b, ' ') or_return
+		engine.jb_byte(b, ' ') or_return
 		col_kinds := desc.nodes[m.node].kinds if (m.node >= 0 && int(m.node) < len(desc.nodes)) else rules.EVERY_KIND
-		jb_str(b, ddl_sql_type(col_kinds)) or_return
+		engine.jb_str(b, ddl_sql_type(col_kinds)) or_return
 		if m.required && .Null not_in col_kinds {
-			jb_str(b, " NOT NULL") or_return
+			engine.jb_str(b, " NOT NULL") or_return
 		}
 	}
-	jb_str(b, "\n);\n") or_return
+	engine.jb_str(b, "\n);\n") or_return
 	return true, nil
 }
 
@@ -413,28 +413,28 @@ serialize_schema_comparison_json :: proc(
 	cmp: ^schema_pkg.Comparison,
 	alloc: runtime.Allocator,
 ) -> runtime.Allocator_Error {
-	jb_byte(b, '{') or_return
+	engine.jb_byte(b, '{') or_return
 	first := true
-	jb_key(b, &first, "backward") or_return
-	jb_json_string(b, VERDICT_NAMES[cmp.old_in_new.verdict]) or_return
-	jb_key(b, &first, "forward") or_return
-	jb_json_string(b, VERDICT_NAMES[cmp.new_in_old.verdict]) or_return
+	engine.jb_key(b, &first, "backward") or_return
+	engine.jb_json_string(b, VERDICT_NAMES[cmp.old_in_new.verdict]) or_return
+	engine.jb_key(b, &first, "forward") or_return
+	engine.jb_json_string(b, VERDICT_NAMES[cmp.new_in_old.verdict]) or_return
 
-	jb_key(b, &first, "changes") or_return
-	jb_byte(b, '[') or_return
+	engine.jb_key(b, &first, "changes") or_return
+	engine.jb_byte(b, '[') or_return
 	for ch, i in cmp.changes {
-		if i > 0 { jb_byte(b, ',') or_return }
-		jb_byte(b, '{') or_return
+		if i > 0 { engine.jb_byte(b, ',') or_return }
+		engine.jb_byte(b, '{') or_return
 		cf := true
-		jb_key(b, &cf, "path") or_return
+		engine.jb_key(b, &cf, "path") or_return
 		jb_steps(b, ch.path) or_return
-		jb_key(b, &cf, "keyword") or_return
-		jb_json_string(b, ch.keyword) or_return
-		jb_key(b, &cf, "effect") or_return
-		jb_json_string(b, EFFECT_NAMES[ch.effect]) or_return
-		jb_byte(b, '}') or_return
+		engine.jb_key(b, &cf, "keyword") or_return
+		engine.jb_json_string(b, ch.keyword) or_return
+		engine.jb_key(b, &cf, "effect") or_return
+		engine.jb_json_string(b, EFFECT_NAMES[ch.effect]) or_return
+		engine.jb_byte(b, '}') or_return
 	}
-	jb_byte(b, ']') or_return
+	engine.jb_byte(b, ']') or_return
 
 	has_bw := cmp.old_in_new.verdict == .No && len(cmp.old_in_new.witness.nodes) > 0
 	has_fw := cmp.new_in_old.verdict == .No && len(cmp.new_in_old.witness.nodes) > 0
@@ -443,7 +443,7 @@ serialize_schema_comparison_json :: proc(
 		query.heap_init(&h, alloc)
 		defer query.heap_destroy(&h)
 		if has_bw {
-			jb_key(b, &first, "witness_backward") or_return
+			engine.jb_key(b, &first, "witness_backward") or_return
 			wval, wst := query.document_value(&h, cmp.old_in_new.witness, owned = false)
 			if wst != .Ok { return .Out_Of_Memory }
 			defer query.release(&h, wval)
@@ -452,7 +452,7 @@ serialize_schema_comparison_json :: proc(
 			}
 		}
 		if has_fw {
-			jb_key(b, &first, "witness_forward") or_return
+			engine.jb_key(b, &first, "witness_forward") or_return
 			wval, wst := query.document_value(&h, cmp.new_in_old.witness, owned = false)
 			if wst != .Ok { return .Out_Of_Memory }
 			defer query.release(&h, wval)
@@ -461,7 +461,7 @@ serialize_schema_comparison_json :: proc(
 			}
 		}
 	}
-	return jb_byte(b, '}')
+	return engine.jb_byte(b, '}')
 }
 
 @(export)

@@ -305,7 +305,7 @@ buffer_output_row :: proc(
 	alloc := query.heap_allocator(h)
 
 	// Fast key-first pruning when the bounded top-K max-heap is full and `SELECT` projection can be deferred.
-	if run.topk_cap > 0 && len(dst^) == run.topk_cap && run.topk_defer_select && !run.ec.has_steps && (!tuple_has_partial(tuple) || topk_partial_defer_ok(run, s, tuple)) {
+	if run.topk_cap > 0 && len(dst^) == run.topk_cap && run.topk_defer_select && !run.ec.steps.active && (!tuple_has_partial(tuple) || topk_partial_defer_ok(run, s, tuple)) {
 		seq := run.order_seq
 		run.order_seq += 1
 
@@ -451,9 +451,9 @@ buffer_output_row :: proc(
 	out_val = dov
 	if s.is_distinct && len(s.order_by) == 0 {
 		if run.distinct_set.h == nil {
-			value_set_init(&run.distinct_set, h)
+			query.value_set_init(&run.distinct_set, h)
 		}
-		added, st := value_set_insert(&run.distinct_set, out_val)
+		_, added, st := query.value_set_add(&run.distinct_set, out_val, detach = true)
 		if st != .Ok {
 			query.release(h, out_val)
 			return map_heap_end(h)
@@ -602,15 +602,15 @@ finalize_output_rows :: proc(
 	alloc := query.heap_allocator(h)
 
 	if s.is_distinct && (len(s.order_by) > 0 || run.use_groups || run.use_windows || run.deferred_main) {
-		dset: Value_Set
-		value_set_init(&dset, h)
-		defer value_set_destroy(&dset)
+		dset: query.Value_Set
+		query.value_set_init(&dset, h)
+		defer query.value_set_destroy(&dset)
 		write_i := 0
 		for i in 0 ..< len(rows^) {
 			if !tick_step(&run.ec) {
 				return run.ec.end
 			}
-			added, st := value_set_insert(&dset, rows[i].val)
+			_, added, st := query.value_set_add(&dset, rows[i].val, detach = true)
 			if st != .Ok {
 				return map_heap_end(h)
 			}

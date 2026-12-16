@@ -4,10 +4,10 @@ import "base:runtime"
 import "core:io"
 import base_sort "stury:lib/base/sort"
 import "core:strings"
-import "core:unicode/utf8"
 import "stury:lib/base/kernel"
 import "stury:lib/base/spell"
 import "stury:lib/codec/config"
+import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
@@ -368,17 +368,19 @@ is_block_subtree :: proc(t: ^Writing, node: tape.Node_Index) -> bool {
 // Validates that `s` can be emitted verbatim as a single HCL2 expression with no trailing comments or newlines.
 // When `allow_any_expr` is false (`.@style = "plain"` on a `.String`), requires a symbolic `.Plain` expression;
 // when `allow_any_expr` is true (materialized `.Plain` / `.Raw` values), accepts any single valid HCL2 expression.
+// Also reports whether the expression is or ends with a heredoc marker and returns any parse fault.
 @(private)
-is_valid_plain_expr :: proc(s: string, allocator: runtime.Allocator, allow_any_expr := false) -> bool {
-	if len(s) == 0 {
-		return false
-	}
-	if s[0] == '\n' || s[0] == '\r' || s[len(s) - 1] == '\n' || s[len(s) - 1] == '\r' {
-		return false
+validate_hcl_expr :: proc(
+	s: string,
+	allocator: runtime.Allocator,
+	allow_any_expr := false,
+) -> (valid: bool, ends_heredoc: bool, parse_err: tape.Error) {
+	if len(s) == 0 || s[0] == '\n' || s[0] == '\r' || s[len(s) - 1] == '\n' || s[len(s) - 1] == '\r' {
+		return false, false, nil
 	}
 	wrapped, aerr := make([]u8, 4 + len(s), allocator)
 	if aerr != nil {
-		return false
+		return false, false, aerr
 	}
 	defer delete(wrapped, allocator)
 	wrapped[0], wrapped[1], wrapped[2], wrapped[3] = 'v', ' ', '=', ' '
@@ -387,38 +389,49 @@ is_valid_plain_expr :: proc(s: string, allocator: runtime.Allocator, allow_any_e
 	p: Parser
 	defer parser_destroy(&p)
 	if !parser_init(&p, wrapped, tape.read_depth({}), 0, allocator, pre_size = false) {
-		return false
+		return false, false, .Out_Of_Memory
 	}
 	if !parse_all(&p, false) {
-		return false
+		_, err, _ := hook.walk_error(p.fail, &RULES)
+		return false, false, err
 	}
 	if len(p.tree.comments) != 0 {
-		return false
+		return false, false, nil
 	}
 	root := &p.tree.nodes[0]
 	if root.first == NIL || p.tree.nodes[root.first].next != NIL {
-		return false
+		return false, false, nil
 	}
 	child := &p.tree.nodes[root.first]
 	if !allow_any_expr {
 		if child.meta.kind != .Scalar || child.value.kind != .Plain || child.value.lo != 4 || int(child.value.n) != len(s) {
-			return false
+			return false, false, nil
 		}
-		return true
+		return true, plain_ends_with_heredoc(s), nil
 	}
-	lo: u64
-	hi: u64
+	lo, hi: u64
 	if child.meta.kind == .Scalar {
 		lo, hi = hcl_value_span(wrapped, child.value)
 	} else {
-		st := child.value.spelling & tape.CONTAINER_STYLE
-		if st != STYLE_LITERAL {
-			return false
+		if (child.value.spelling & tape.CONTAINER_STYLE) != STYLE_LITERAL {
+			return false, false, nil
 		}
 		lo = child.value.lo
 		hi = child.value.lo + u64(child.value.n) + 1
 	}
-	return lo == 4 && hi == u64(len(wrapped))
+	if lo != 4 || hi != u64(len(wrapped)) {
+		return false, false, nil
+	}
+	hd := child.meta.kind == .Scalar &&
+		((child.value.spelling & SPELLING_HEREDOC_MASK) != 0 ||
+			(child.value.kind == .Plain && plain_ends_with_heredoc(string(wrapped[child.value.lo:][:child.value.n]))))
+	return true, hd, nil
+}
+
+@(private)
+is_valid_plain_expr :: proc(s: string, allocator: runtime.Allocator, allow_any_expr := false) -> bool {
+	valid, _, _ := validate_hcl_expr(s, allocator, allow_any_expr)
+	return valid
 }
 
 // Collects children of container `node` into `t.members[lo:hi]`, enforcing identifier keys in bodies,
@@ -865,129 +878,6 @@ can_copy_raw_hcl_quoted :: proc "contextless" (t: ^Writing, node: tape.Node_Inde
 	return nd.lo <= u64(len(doc.src)) && u64(nd.n) <= u64(len(doc.src)) - nd.lo
 }
 
-// Writes a balanced `${...}` / `%{...}` live template span, escaping non-ASCII code points inside nested
-// string literals when `ascii` is true while preserving comments and nested heredocs intact.
-@(private = "file")
-write_hcl_template_span :: proc(out: ^write.Out, span: string, ascii: bool) #no_bounds_check {
-	if !ascii || is_ascii_str(span) {
-		put_str(out, span)
-		return
-	}
-	raw := transmute([]u8)span
-	n := len(raw)
-	STACK_CAP :: 4096
-	stack: [STACK_CAP / 64]u64
-	sp := 1
-	put_str(out, span[:2])
-	i := 2
-	for i < n && sp > 0 {
-		top := sp - 1
-		in_str := (stack[top >> 6] & (u64(1) << uint(top & 63))) != 0
-		c := raw[i]
-		if in_str {
-			if c >= 0x80 {
-				r, rlen := utf8.decode_rune_in_string(span[i:])
-				if rlen <= 0 {
-					rlen = 1
-				}
-				esc_buf: [12]u8 = ---
-				write.put(out, config.unicode_escape_bytes(r, &esc_buf))
-				i += rlen
-				continue
-			}
-			if c == '\\' {
-				step := 2 if i + 1 < n else 1
-				put_str(out, span[i : i + step])
-				i += step
-				continue
-			}
-			if c == '"' {
-				sp -= 1
-				write.put_byte(out, '"')
-				i += 1
-				continue
-			}
-			if (c == '$' || c == '%') && i + 2 < n && raw[i + 1] == c && raw[i + 2] == '{' {
-				put_str(out, span[i : i + 3])
-				i += 3
-				continue
-			}
-			if (c == '$' || c == '%') && i + 1 < n && raw[i + 1] == '{' && sp < STACK_CAP {
-				stack[sp >> 6] &~= u64(1) << uint(sp & 63)
-				sp += 1
-				put_str(out, span[i : i + 2])
-				i += 2
-				continue
-			}
-			write.put_byte(out, c)
-			i += 1
-			continue
-		}
-		switch c {
-		case '"':
-			if sp < STACK_CAP {
-				stack[sp >> 6] |= u64(1) << uint(sp & 63)
-				sp += 1
-			}
-			write.put_byte(out, '"')
-			i += 1
-		case '{':
-			if sp < STACK_CAP {
-				stack[sp >> 6] &~= u64(1) << uint(sp & 63)
-				sp += 1
-			}
-			write.put_byte(out, '{')
-			i += 1
-		case '}':
-			sp -= 1
-			write.put_byte(out, '}')
-			i += 1
-		case '#':
-			start := i
-			i += 1
-			for i < n && raw[i] != '\n' {
-				i += 1
-			}
-			put_str(out, span[start:i])
-		case '/':
-			if i + 1 < n && raw[i + 1] == '/' {
-				start := i
-				i += 2
-				for i < n && raw[i] != '\n' {
-					i += 1
-				}
-				put_str(out, span[start:i])
-			} else if i + 1 < n && raw[i + 1] == '*' {
-				start := i
-				i += 2
-				for i + 1 < n && !(raw[i] == '*' && raw[i + 1] == '/') {
-					i += 1
-				}
-				i = min(i + 2, n)
-				put_str(out, span[start:i])
-			} else {
-				write.put_byte(out, c)
-				i += 1
-			}
-		case '<':
-			if i + 1 < n && raw[i + 1] == '<' {
-				next_i, _ := config.skip_hcl_heredoc(raw, i, true)
-				put_str(out, span[i:next_i])
-				i = next_i
-			} else {
-				write.put_byte(out, c)
-				i += 1
-			}
-		case:
-			write.put_byte(out, c)
-			i += 1
-		}
-	}
-	if i < n {
-		put_str(out, span[i:])
-	}
-}
-
 // Writes `s` as an HCL double-quoted string; when `template` is true, balanced `${...}` / `%{...}`
 // expressions and `$${` / `%%{` escapes pass through without double-escaping inner quotes or backslashes.
 @(private = "file")
@@ -1012,7 +902,7 @@ write_hcl_quoted :: proc(out: ^write.Out, s: string, ascii: bool, template: bool
 			if i + 1 < n && raw[i + 1] == '{' {
 				if end, ok := config.skip_hcl_template_span(raw, i); ok {
 					config.write_double_quoted_body(out, s[seg:i], ascii, false, true)
-					write_hcl_template_span(out, s[i:end], ascii)
+					config.write_hcl_template_span(out, s[i:end], ascii)
 					i = end
 					seg = i
 					continue

@@ -345,24 +345,10 @@ ods_append_node_cell_plain :: proc(
 	case .String:
 		s := decode_node_text_temp(doc, node, scratch) or_return
 		if dk := tape.date_kind(doc, node); dk != .None {
-			#partial switch dk {
-			case .Local_Date:
-				if _, _, _, dok := parse_iso_date_parts(s); dok && len(s) == 10 {
-					ods_append_typed_date_cell_plain(dst, "date", s, s) or_return
-					return nil
-				}
-			case .Local_Datetime, .Datetime:
-				dbuf: [64]u8
-				if dv, dok := ods_date_value_from_iso(s, dk, &dbuf); dok {
-					ods_append_typed_date_cell_plain(dst, "date", dv, s) or_return
-					return nil
-				}
-			case .Local_Time:
-				tbuf: [32]u8
-				if tv, tok := ods_time_value_from_iso(s, &tbuf); tok {
-					ods_append_typed_date_cell_plain(dst, "time", tv, s) or_return
-					return nil
-				}
+			dbuf: [64]u8
+			if vtype, val_attr, dok := ods_date_attr_from_iso(s, dk, &dbuf); dok {
+				ods_append_typed_date_cell_plain(dst, vtype, val_attr, s) or_return
+				return nil
 			}
 			dropped_date_tag^ = true
 		}
@@ -423,24 +409,10 @@ ods_append_node_cell :: proc(
 		s := decode_node_text_temp(doc, node, scratch) or_return
 		// Native dates spell as typed ODF date/time cells; an invalid tagged text falls back to string.
 		if dk := tape.date_kind(doc, node); dk != .None {
-			#partial switch dk {
-			case .Local_Date:
-				if _, _, _, dok := parse_iso_date_parts(s); dok && len(s) == 10 {
-					ods_append_typed_date_cell(dst, "date", s, s, formula, has_f, comment, has_c, link, has_l) or_return
-					return nil
-				}
-			case .Local_Datetime, .Datetime:
-				dbuf: [64]u8
-				if dv, dok := ods_date_value_from_iso(s, dk, &dbuf); dok {
-					ods_append_typed_date_cell(dst, "date", dv, s, formula, has_f, comment, has_c, link, has_l) or_return
-					return nil
-				}
-			case .Local_Time:
-				tbuf: [32]u8
-				if tv, tok := ods_time_value_from_iso(s, &tbuf); tok {
-					ods_append_typed_date_cell(dst, "time", tv, s, formula, has_f, comment, has_c, link, has_l) or_return
-					return nil
-				}
+			dbuf: [64]u8
+			if vtype, val_attr, dok := ods_date_attr_from_iso(s, dk, &dbuf); dok {
+				ods_append_typed_date_cell(dst, vtype, val_attr, s, formula, has_f, comment, has_c, link, has_l) or_return
+				return nil
 			}
 			dropped_date_tag^ = true
 		}

@@ -6,6 +6,7 @@ import "core:strconv"
 import "core:strings"
 import "stury:lib/base/spell"
 import "stury:lib/core/tape"
+import "stury:lib/query"
 
 // Virtual W3C XDM 1.0 tree projection over `tape.Document` built iteratively in one pass.
 
@@ -115,51 +116,6 @@ Build_Frame :: struct {
 	src_valid:   bool,            // `src_cursor`/`src_end` track inter-element whitespace gaps in `doc.src`
 }
 
-@(private)
-Step_Status :: enum u8 {
-	Ok,
-	Stopped,
-	Exceeded,
-}
-
-@(private)
-Step_Budget :: struct {
-	used:   u64,
-	rem:    u64,
-	left:   u64,
-	cancel: ^u32,
-}
-
-@(private)
-step_budget_init :: proc "contextless" (limit: u64, cancel: ^u32) -> Step_Budget {
-	chunk := min(limit, u64(1024)) if cancel != nil else limit
-	return {rem = chunk, left = limit - chunk, cancel = cancel}
-}
-
-@(private)
-step_budget_take :: #force_inline proc "contextless" (sb: ^Step_Budget) -> Step_Status {
-	sb.used += 1
-	if intrinsics.expect(sb.rem == 0, false) {
-		return step_budget_refill(sb)
-	}
-	sb.rem -= 1
-	return .Ok
-}
-
-@(private = "file", cold)
-step_budget_refill :: #force_no_inline proc "contextless" (sb: ^Step_Budget) -> Step_Status {
-	if sb.cancel != nil && intrinsics.atomic_load_explicit(sb.cancel, .Relaxed) != 0 {
-		return .Stopped
-	}
-	if sb.left == 0 {
-		return .Exceeded
-	}
-	chunk := min(sb.left, u64(1024)) if sb.cancel != nil else sb.left
-	sb.rem = chunk - 1
-	sb.left -= chunk
-	return .Ok
-}
-
 @(private = "file")
 Tree_Builder :: struct {
 	tree:                  ^Xdm_Tree,
@@ -179,13 +135,13 @@ Tree_Builder :: struct {
 	found_start:           bool,
 	max_depth:             int,
 	max_nodes:             u32,
-	steps:                 Step_Budget,
+	steps:                 query.Step_Budget,
 	err:                   Tree_Build_Error,
 }
 
 @(private = "file")
 take_build_step :: #force_inline proc "contextless" (b: ^Tree_Builder) -> bool {
-	st := step_budget_take(&b.steps)
+	st := query.step_budget_take_active(&b.steps)
 	if intrinsics.expect(st == .Ok, true) {
 		return true
 	}
@@ -1172,7 +1128,7 @@ build_tree :: proc(
 		found_start         = start_node == root_src,
 		max_depth           = eff_depth,
 		max_nodes           = budget.nodes,
-		steps               = step_budget_init(max_steps, cancel),
+		steps               = query.step_budget_init(max_steps, cancel, chunk = 1024, check_cancel_immediately = false),
 	}
 	b.ns_stack.allocator = allocator
 	b.attr_scratch.allocator = allocator

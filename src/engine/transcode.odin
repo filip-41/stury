@@ -3,7 +3,6 @@ package engine
 import "stury:formats/html"
 import "stury:formats/xml"
 import "stury:lib/base/encoding"
-import "stury:lib/base/spell"
 
 // Input character encoding detection and UTF-8 transcoding wired into the engine pipeline.
 
@@ -18,34 +17,6 @@ detect_bom          :: encoding.detect_bom
 resolve_bom         :: encoding.resolve_bom
 transcode_to_utf8   :: encoding.transcode_to_utf8
 transcode_from_utf8 :: encoding.transcode_from_utf8
-
-@(private = "file")
-has_binary_magic :: proc "contextless" (src: []u8) -> bool {
-	if len(src) >= 4 && src[0] == 'P' && src[1] == 'A' && src[2] == 'R' && src[3] == '1' {
-		return true
-	}
-	if len(src) >= 6 && src[0] == 'A' && src[1] == 'R' && src[2] == 'R' && src[3] == 'O' && src[4] == 'W' && src[5] == '1' {
-		return true
-	}
-	if len(src) >= 4 && src[0] == 'P' && src[1] == 'K' && src[2] == 0x03 && src[3] == 0x04 {
-		return true
-	}
-	if len(src) >= 4 && src[0] == 0xFF && src[1] == 0xFF && src[2] == 0xFF && src[3] == 0xFF {
-		return true
-	}
-	return false
-}
-
-@(private = "file")
-starts_like_html :: proc "contextless" (s: []u8) -> bool {
-	if len(s) < 4 || s[0] != '<' {
-		return false
-	}
-	t := string(s)
-	return (len(t) >= 4 && t[:4] == "<!--") ||
-		(len(t) >= 5 && (spell.ascii_eq_fold(t[:5], "<html") || spell.ascii_eq_fold(t[:5], "<head") || spell.ascii_eq_fold(t[:5], "<meta"))) ||
-		(len(t) >= 9 && spell.ascii_eq_fold(t[:9], "<!doctype"))
-}
 
 // Detects a single-byte ASCII-superset encoding declared inside an XML declaration or HTML `<meta>` tag.
 // When `spec` is nil, only checks inputs starting with `<?xml` or HTML-like markup (`<!doctype`, `<html`, `<head`,
@@ -71,7 +42,7 @@ detect_declared_encoding :: proc "contextless" (src: []u8, spec: Spec = nil) -> 
 		return xml.declared_encoding(src)
 	}
 	i := 0
-	for i < len(src) && (src[i] == ' ' || src[i] == '\t' || src[i] == '\r' || src[i] == '\n') {
+	for i < len(src) && is_ascii_ws(src[i]) {
 		i += 1
 	}
 	if i < len(src) && starts_like_html(src[i:]) {
@@ -109,7 +80,7 @@ maybe_transcode_to_utf8 :: proc(
 		}
 	}
 	if enc == .Auto {
-		if has_binary_magic(src) {
+		if detect_binary_magic(src) != .None {
 			return src, .Utf_8, false, {}
 		}
 		bom_enc, bom_len := encoding.detect_bom(src)

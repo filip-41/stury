@@ -14,13 +14,13 @@ import "stury:stury"
 import "stury:testkit"
 
 @(test)
-capi_ext_inspect_build_ex_and_page_json :: proc(t: ^testing.T) {
+capi_ext_inspect_and_build_ex :: proc(t: ^testing.T) {
 	testkit.deadline(t)
 	a := capi.stury_arena_new()
 	testing.expect(t, a != nil)
 	defer capi.stury_arena_free(a)
 
-	// 1. stury_inspect on CSV (tabular engine.inspect_to_json) and JSON (generic doc inspect)
+	// 1. stury_inspect on CSV (tabular engine.inspect_to_json) and JSON (generic engine.inspect_to_json)
 	csv_src := "name,age,active\nalice,30,true\nbob,25,false\ncarol,41,true\n"
 	cp, cn := c_slice(csv_src)
 	out_p: [^]u8
@@ -41,7 +41,7 @@ capi_ext_inspect_build_ex_and_page_json :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(insp_json, `"root_kind":"object"`))
 	testing.expect(t, strings.contains(insp_json, `"service"`))
 
-	// 2. stury_build_ex with INFER_TYPES + stury_doc_page_json pagination
+	// 2. stury_build_ex with INFER_TYPES
 	bopts := capi.Build_Opts{
 		struct_size = u32(size_of(capi.Build_Opts)),
 		flags       = capi.STURY_BUILD_INFER_TYPES,
@@ -51,25 +51,18 @@ capi_ext_inspect_build_ex_and_page_json :: proc(t: ^testing.T) {
 	testing.expect_value(t, err.code, capi.Err_Code.Ok)
 	defer capi.stury_doc_free(doc)
 
-	total: u64
-	err = capi.stury_doc_page_json(a, doc, 1, 1, 0, &out_p, &out_n, &total)
+	err = capi.stury_write(a, doc, capi.STURY_FORMAT_JSON, &out_p, &out_n, nil)
 	testing.expect_value(t, err.code, capi.Err_Code.Ok)
-	testing.expect_value(t, total, u64(3))
-	page := string(out_p[:out_n])
-	testing.expect(t, strings.contains(page, `"total_rows":3`))
-	testing.expect(t, strings.contains(page, `"offset":1`))
-	testing.expect(t, strings.contains(page, `"age":25`))
-	testing.expect(t, strings.contains(page, `"active":false`))
-	testing.expect(t, !strings.contains(page, `"alice"`))
+	written := string(out_p[:out_n])
+	testing.expect(t, strings.contains(written, `"age":25`))
+	testing.expect(t, strings.contains(written, `"active":false`))
 
-	// Single-object doc pagination returns total_rows=1
 	jdoc: ^tape.Document
 	err = capi.stury_build_ex(a, jp, jn, capi.STURY_FORMAT_JSON, nil, &jdoc)
 	testing.expect_value(t, err.code, capi.Err_Code.Ok)
 	defer capi.stury_doc_free(jdoc)
-	err = capi.stury_doc_page_json(a, jdoc, 0, 10, 0, &out_p, &out_n, &total)
+	err = capi.stury_write(a, jdoc, capi.STURY_FORMAT_JSON, &out_p, &out_n, nil)
 	testing.expect_value(t, err.code, capi.Err_Code.Ok)
-	testing.expect_value(t, total, u64(1))
 	testing.expect(t, strings.contains(string(out_p[:out_n]), `"service":"app"`))
 }
 
@@ -295,12 +288,12 @@ capi_ext_cross_file_sql_jq_overlay_and_diff :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(string(out_p[:out_n]), `"op":"replace"`))
 	testing.expect(t, strings.contains(string(out_p[:out_n]), `"path":"/b"`))
 
-	// 5. .xlsm path recognition + sheet_selector validation + STURY_PAGE_INCLUDE_FACTS
+	// 5. .xlsm path recognition + sheet_selector validation
 	xlsm_path := "budget.xlsm"
 	xp, xn := c_slice(xlsm_path)
 	testing.expect_value(t, capi.stury_format_of_path(xp, xn), capi.STURY_FORMAT_XLSX)
 
-	// Convert JSON rows -> XLSX, then build with STURY_SHEET_SELECTOR_RANGE and page with STURY_PAGE_INCLUDE_FACTS
+	// Convert JSON rows -> XLSX, then build with STURY_SHEET_SELECTOR_RANGE
 	rows_json := `[{"item":"A","qty":2},{"item":"B","qty":5}]`
 	rp, rn := c_slice(rows_json)
 	xlsx_p: [^]u8
@@ -318,11 +311,9 @@ capi_ext_cross_file_sql_jq_overlay_and_diff :: proc(t: ^testing.T) {
 	testing.expect_value(t, capi.stury_build_ex(a, xlsx_p, xlsx_n, capi.STURY_FORMAT_XLSX, &bopts_rng, &xdoc).code, capi.Err_Code.Ok)
 	defer capi.stury_doc_free(xdoc)
 
-	xtotal: u64
-	testing.expect_value(t, capi.stury_doc_page_json(a, xdoc, 0, 10, capi.STURY_PAGE_INCLUDE_FACTS, &out_p, &out_n, &xtotal).code, capi.Err_Code.Ok)
-	testing.expect_value(t, xtotal, u64(2))
-	testing.expect(t, strings.contains(string(out_p[:out_n]), `"headers":["item","qty"]`))
-	testing.expect(t, strings.contains(string(out_p[:out_n]), `"cell_facts":{`))
+	testing.expect_value(t, capi.stury_write(a, xdoc, capi.STURY_FORMAT_JSON, &out_p, &out_n, nil).code, capi.Err_Code.Ok)
+	testing.expect(t, strings.contains(string(out_p[:out_n]), `"item":"A"`))
+	testing.expect(t, strings.contains(string(out_p[:out_n]), `"qty":5`))
 }
 
 @(private = "file")
@@ -446,12 +437,11 @@ capi_ext_overlay_apply_jq_xlsx_formula_provenance :: proc(t: ^testing.T) {
 	testing.expect_value(t, capi.stury_build_ex(a, out_p, out_n, capi.STURY_FORMAT_XLSX, nil, &doc2).code, capi.Err_Code.Ok)
 	defer capi.stury_doc_free(doc2)
 
-	page_p: [^]u8
-	page_n: c.size_t
-	testing.expect_value(t, capi.stury_doc_page_json(a, doc2, 0, 10, capi.STURY_PAGE_INCLUDE_FACTS, &page_p, &page_n, nil).code, capi.Err_Code.Ok)
-	page := string(page_p[:page_n])
-	testing.expect(t, strings.contains(page, `"qty":9`))
-	testing.expect(t, strings.contains(page, `"formula":"=B2*C2"`))
+	json_p: [^]u8
+	json_n: c.size_t
+	testing.expect_value(t, capi.stury_write(a, doc2, capi.STURY_FORMAT_JSON, &json_p, &json_n, nil).code, capi.Err_Code.Ok)
+	testing.expect(t, strings.contains(string(json_p[:json_n]), `"qty":9`))
+	testing.expect(t, .Formula in doc2.present)
 
 	// 2. Dirty overlay (prior set_string + apply_jq) also preserves formula cell provenance!
 	ov2: ^edit.Overlay
@@ -467,11 +457,11 @@ capi_ext_overlay_apply_jq_xlsx_formula_provenance :: proc(t: ^testing.T) {
 	doc3: ^tape.Document
 	testing.expect_value(t, capi.stury_build_ex(a, out_p, out_n, capi.STURY_FORMAT_XLSX, nil, &doc3).code, capi.Err_Code.Ok)
 	defer capi.stury_doc_free(doc3)
-	testing.expect_value(t, capi.stury_doc_page_json(a, doc3, 0, 10, capi.STURY_PAGE_INCLUDE_FACTS, &page_p, &page_n, nil).code, capi.Err_Code.Ok)
-	page3 := string(page_p[:page_n])
-	testing.expect(t, strings.contains(page3, `"item":"Gadget"`))
-	testing.expect(t, strings.contains(page3, `"qty":9`))
-	testing.expect(t, strings.contains(page3, `"formula":"=B2*C2"`))
+	testing.expect_value(t, capi.stury_write(a, doc3, capi.STURY_FORMAT_JSON, &json_p, &json_n, nil).code, capi.Err_Code.Ok)
+	json3 := string(json_p[:json_n])
+	testing.expect(t, strings.contains(json3, `"item":"Gadget"`))
+	testing.expect(t, strings.contains(json3, `"qty":9`))
+	testing.expect(t, .Formula in doc3.present)
 
 	// 3. Budget propagation to resolved aux sources in stury_sql_eval_ex
 	ws := Ext_Workspace_Mock{
@@ -1167,25 +1157,7 @@ capi_review_regressions :: proc(t: ^testing.T) {
 		testing.expect(t, strings.contains(got, "\x1e{\n  \"a\": 2\n}\n"), got)
 	}
 
-	// 5. Non-array root `stury_doc_page_json` honors STURY_PAGE_INCLUDE_FACTS and handles non-finite floats without turning the object into null.
-	{
-		yaml_src := "host: db # primary\nratio: .nan\n"
-		yp, yn := c_slice(yaml_src)
-		doc: ^tape.Document
-		testing.expect_value(t, capi.stury_build(a, yp, yn, capi.STURY_FORMAT_YAML, nil, &doc).code, capi.Err_Code.Ok)
-		defer capi.stury_doc_free(doc)
-
-		out_p: [^]u8
-		out_n: c.size_t
-		total: u64
-		testing.expect_value(t, capi.stury_doc_page_json(a, doc, 0, 10, capi.STURY_PAGE_INCLUDE_FACTS, &out_p, &out_n, &total).code, capi.Err_Code.Ok)
-		got := string(out_p[:out_n])
-		testing.expect_value(t, total, u64(1))
-		testing.expect(t, strings.contains(got, `"rows":[{"host":"db","ratio":null}]`), got)
-		testing.expect(t, strings.contains(got, `"/0/host":{"comment":" primary"}`), got)
-	}
-
-	// 6. Resolver callback receives pre-populated `out_build_opts->struct_size == sizeof(Build_Opts)`.
+	// 5. Resolver callback receives pre-populated `out_build_opts->struct_size == sizeof(Build_Opts)`.
 	{
 		Check_Size_Ctx :: struct {
 			csv:          string,
@@ -1224,29 +1196,5 @@ capi_review_regressions :: proc(t: ^testing.T) {
 		}
 		testing.expect_value(t, capi.stury_sql_eval_ex(a, prog, nil, 0, capi.FORMAT_UNKNOWN, &eopts, nil, nil).code, capi.Err_Code.Ok)
 		testing.expect_value(t, rctx.saw_size, u32(size_of(capi.Build_Opts)))
-	}
-
-	// 7. `stury_doc_page_json` with `STURY_PAGE_INCLUDE_FACTS` emits `"link"` for cell hyperlinks.
-	{
-		entries := [?]Stored_Zip_Entry{
-			{"[Content_Types].xml", `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>`},
-			{"_rels/.rels", `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`},
-			{"xl/workbook.xml", `<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>`},
-			{"xl/_rels/workbook.xml.rels", `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`},
-			{"xl/worksheets/sheet1.xml", `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>site</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>Home</t></is></c></row></sheetData><hyperlinks><hyperlink ref="A2" r:id="rIdH1"/></hyperlinks></worksheet>`},
-			{"xl/worksheets/_rels/sheet1.xml.rels", `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdH1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com" TargetMode="External"/></Relationships>`},
-		}
-		xlsx_bytes := build_stored_zip_entries(entries[:], context.allocator)
-		defer delete(xlsx_bytes)
-
-		doc: ^tape.Document
-		testing.expect_value(t, capi.stury_build(a, raw_data(xlsx_bytes), c.size_t(len(xlsx_bytes)), capi.STURY_FORMAT_XLSX, nil, &doc).code, capi.Err_Code.Ok)
-		defer capi.stury_doc_free(doc)
-
-		out_p: [^]u8
-		out_n: c.size_t
-		testing.expect_value(t, capi.stury_doc_page_json(a, doc, 0, 10, capi.STURY_PAGE_INCLUDE_FACTS, &out_p, &out_n, nil).code, capi.Err_Code.Ok)
-		got := string(out_p[:out_n])
-		testing.expect(t, strings.contains(got, `"/0/site":{"link":"https://example.com"}`), got)
 	}
 }

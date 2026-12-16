@@ -16,6 +16,36 @@ PROBE_SIBLING_LIMIT :: 16
 ALIGN_WINDOW :: 32
 
 @(private)
+Range_Syntax_Flag :: enum u8 {
+	C_Comments,
+	Hash_Comments,
+	Semi_Comments,
+	Quote_Styles,
+	Align_Eq,
+	Align_Colon,
+	Default_No_Indent,
+	Trim_Sel_Comma,
+	Value_Splice,
+	Markup,
+	Block_Section,
+}
+
+@(private)
+Range_Syntax :: bit_set[Range_Syntax_Flag; u16]
+
+@(private, rodata)
+RANGE_SYNTAX := #partial [Family]Range_Syntax{
+	.Json   = {.C_Comments, .Quote_Styles, .Align_Colon, .Trim_Sel_Comma, .Value_Splice},
+	.Yaml   = {.Hash_Comments, .Quote_Styles, .Align_Colon, .Value_Splice},
+	.Toml   = {.Hash_Comments, .Quote_Styles, .Align_Eq, .Default_No_Indent, .Trim_Sel_Comma, .Block_Section},
+	.Hcl    = {.C_Comments, .Hash_Comments, .Align_Eq, .Trim_Sel_Comma},
+	.Ini    = {.Hash_Comments, .Semi_Comments, .Align_Eq, .Default_No_Indent, .Block_Section},
+	.Dotenv = {.Hash_Comments, .Default_No_Indent},
+	.Xml    = {.Markup},
+	.Html   = {.Markup},
+}
+
+@(private)
 Range_Quote_Style :: enum u8 { Default, Double, Single, Plain }
 
 @(private)
@@ -192,8 +222,9 @@ can_start_quote :: proc "contextless" (src: []u8, pos: int, fam: Family, in_flow
 
 @(private = "file")
 skip_comment_in_buf :: proc "contextless" (src: []u8, i: int, fam: Family) -> (next: int, skipped: bool) {
+	syn := RANGE_SYNTAX[fam]
 	b := src[i]
-	if (fam == .Json || fam == .Hcl) && i + 1 < len(src) && b == '/' {
+	if .C_Comments in syn && i + 1 < len(src) && b == '/' {
 		if src[i + 1] == '/' {
 			nl := bytes.index_byte(src[i:], '\n')
 			return (i + nl) if nl >= 0 else len(src), true
@@ -207,7 +238,7 @@ skip_comment_in_buf :: proc "contextless" (src: []u8, i: int, fam: Family) -> (n
 			return len(src), true
 		}
 	}
-	if (fam == .Yaml || fam == .Toml || fam == .Hcl) && b == '#' {
+	if .Hash_Comments in syn && b == '#' {
 		nl := bytes.index_byte(src[i:], '\n')
 		return (i + nl) if nl >= 0 else len(src), true
 	}
@@ -301,7 +332,7 @@ skip_yaml_block_scalar :: proc "contextless" (src: []u8, i: int) -> (next: int, 
 	if i == 0 {
 		return len(src), true
 	}
-	hdr_ind := len(range_line_indent(src, u64(i)))
+	hdr_ind := len(edit.line_indent(src, u64(i)))
 	last_end := hdr_end + 1
 	pos := hdr_end + 1
 	for pos < len(src) {
@@ -406,14 +437,25 @@ add_indent_sample :: proc(samples: ^[PROBE_SIBLING_LIMIT]Indent_Sample, count: ^
 }
 
 @(private)
-spec_allows_trailing_comma :: proc "contextless" (id: Format_Id, fam: Family, is_obj, is_flow: bool) -> bool {
+node_allows_trailing_comma :: proc "contextless" (doc: ^tape.Document, id: Format_Id, fam: Family, node: tape.Node_Index) -> bool {
+	nd := doc.nodes[node]
+	st := tape.style(doc, node)
 	#partial switch fam {
 	case .Json: return id == .Jsonc || id == .Json5
-	case .Yaml: return is_flow
-	case .Toml: return !is_obj || id == .Toml_1_1
-	case .Hcl:  return is_flow
+	case .Yaml: return st == .Flow
+	case .Toml: return nd.kind == .Array || id == .Toml_1_1
+	case .Hcl:  return st == .Flow
 	}
 	return false
+}
+
+@(private = "file")
+sample_trailing_comma :: proc "contextless" (doc: ^tape.Document, id: Format_Id, fam: Family, vn: tape.Node_Index, trail_yes, trail_no: ^int) {
+	if node_allows_trailing_comma(doc, id, fam, vn) {
+		if hc, vs := container_has_trailing_comma(doc, fam, vn); vs {
+			if hc { trail_yes^ += 1 } else { trail_no^ += 1 }
+		}
+	}
 }
 
 // O(tail_bytes) backwards check from `c_hi - 1` without scanning container children.
@@ -432,6 +474,7 @@ container_has_trailing_comma :: proc "contextless" (doc: ^tape.Document, fam: Fa
 	if !cok || c_hi <= c_lo + 2 || c_hi > u64(len(src)) || (src[c_hi - 1] != ']' && src[c_hi - 1] != '}') {
 		return false, false
 	}
+	syn := RANGE_SYNTAX[fam]
 	p := c_hi - 1
 	limit := c_lo + 1
 	for p > limit {
@@ -443,7 +486,7 @@ container_has_trailing_comma :: proc "contextless" (doc: ^tape.Document, fam: Fa
 		if b == ',' {
 			return true, true
 		}
-		if p >= limit + 2 && b == '/' && src[p - 2] == '*' && (fam == .Json || fam == .Hcl) {
+		if p >= limit + 2 && b == '/' && src[p - 2] == '*' && .C_Comments in syn {
 			found := false
 			for q := p - 2; q > limit; q -= 1 {
 				if src[q - 1] == '/' && src[q] == '*' {
@@ -458,12 +501,10 @@ container_has_trailing_comma :: proc "contextless" (doc: ^tape.Document, fam: Fa
 		if ls >= limit && ls < p {
 			line := src[ls:p]
 			c_at := -1
-			if fam == .Yaml || fam == .Toml || fam == .Hcl {
-				for idx in 0 ..< len(line) {
-					if line[idx] == '#' { c_at = idx; break }
-				}
+			if .Hash_Comments in syn {
+				c_at = bytes.index_byte(line, '#')
 			}
-			if c_at < 0 && (fam == .Json || fam == .Hcl) {
+			if c_at < 0 && .C_Comments in syn {
 				for idx := 0; idx + 1 < len(line); idx += 1 {
 					if line[idx] == '/' && line[idx + 1] == '/' { c_at = idx; break }
 				}
@@ -480,7 +521,7 @@ container_has_trailing_comma :: proc "contextless" (doc: ^tape.Document, fam: Fa
 
 @(private = "file")
 node_quote_style :: proc "contextless" (doc: ^tape.Document, fam: Family, idx: tape.Node_Index) -> Range_Quote_Style {
-	if idx == tape.NO_NODE || uint(idx) >= uint(len(doc.nodes)) {
+	if idx == tape.NO_NODE || uint(idx) >= uint(len(doc.nodes)) || .Quote_Styles not_in RANGE_SYNTAX[fam] {
 		return .Default
 	}
 	nd := doc.nodes[idx]
@@ -492,13 +533,11 @@ node_quote_style :: proc "contextless" (doc: ^tape.Document, fam: Family, idx: t
 		q := doc.src[nd.lo - 1]
 		return .Single if q == '\'' else (.Double if q == '"' else (.Plain if nd.kind == .String else .Default))
 	}
-	if fam == .Json || fam == .Yaml || fam == .Toml {
-		#partial switch st {
-		case .Plain:  return .Plain
-		case .Single: return .Single
-		case .Double: return .Double
-		case .None:   if fam == .Yaml && nd.kind == .Plain { return .Plain }
-		}
+	#partial switch st {
+	case .Plain:  return .Plain
+	case .Single: return .Single
+	case .Double: return .Double
+	case .None:   if fam == .Yaml && nd.kind == .Plain { return .Plain }
 	}
 	return .Default
 }
@@ -553,7 +592,7 @@ probe_container_siblings :: proc(
 	}
 	src := doc.src
 	p_lo, _, has_p := edit.node_byte_span(doc, container)
-	p_ind := range_line_indent(src, p_lo) if has_p else nil
+	p_ind := transmute([]u8)edit.line_indent(src, p_lo) if has_p else nil
 
 	before_ring: [PROBE_SIBLING_LIMIT]Range_Item
 	after_buf: [PROBE_SIBLING_LIMIT]Range_Item
@@ -577,7 +616,7 @@ probe_container_siblings :: proc(
 			if len(eol) == 2 { crlf_cnt^ += 1 } else { lf_cnt^ += 1 }
 		}
 		if has_p && (container != tape.ROOT || fam == .Json) && edit.first_on_line(src, pick.item_lo) && (container == tape.ROOT || edit.line_start(src, pick.item_lo) > edit.line_start(src, p_lo)) {
-			add_indent_sample(ind_samples, ind_cnt, p_ind, range_line_indent(src, pick.item_lo), fam, dist)
+			add_indent_sample(ind_samples, ind_cnt, p_ind, transmute([]u8)edit.line_indent(src, pick.item_lo), fam, dist)
 		}
 		if pick.is_member {
 			record_quote_vote(key_quotes, node_quote_style(doc, fam, pick.kn), dist)
@@ -588,19 +627,14 @@ probe_container_siblings :: proc(
 			record_quote_vote(val_quotes, node_quote_style(doc, fam, pick.vn), dist)
 			continue
 		}
-		vst := tape.style(doc, pick.vn)
-		if spec_allows_trailing_comma(id, fam, vnd.kind == .Object, vst == .Flow || fam == .Json || (fam == .Toml && (vst == .Flow || vnd.kind == .Array))) {
-			if hc, vs := container_has_trailing_comma(doc, fam, pick.vn); vs {
-				if hc { trail_yes^ += 1 } else { trail_no^ += 1 }
-			}
-		}
+		sample_trailing_comma(doc, id, fam, pick.vn, trail_yes, trail_no)
 		crd := tape.Reader{doc = doc}
 		cc, cp, ccerr := tape.children(crd, pick.vn, allocator, .Group)
 		if ccerr != nil {
 			continue
 		}
 		if cp == .Found {
-			s_ind := range_line_indent(src, pick.item_lo)
+			s_ind := transmute([]u8)edit.line_indent(src, pick.item_lo)
 			sampled_ind := false
 			for _ in 0 ..< 4 {
 				ckn, cvn, cnp := tape.next_child(crd, &cc, .Group)
@@ -612,7 +646,7 @@ probe_container_siblings :: proc(
 					continue
 				}
 				if !sampled_ind && edit.first_on_line(src, cit.item_lo) && edit.line_start(src, cit.item_lo) > edit.line_start(src, pick.item_lo) {
-					add_indent_sample(ind_samples, ind_cnt, s_ind, range_line_indent(src, cit.item_lo), fam, dist)
+					add_indent_sample(ind_samples, ind_cnt, s_ind, transmute([]u8)edit.line_indent(src, cit.item_lo), fam, dist)
 					sampled_ind = true
 				}
 				if cit.is_member {
@@ -626,7 +660,7 @@ probe_container_siblings :: proc(
 						if gp == .Found {
 							if gkn, gvn, gnp := tape.next_child(grd, &gc, .Group); gnp == .Found {
 								if git, gok := item_span_for_child(doc, fam, gkn, gvn); gok && edit.first_on_line(src, git.item_lo) && edit.line_start(src, git.item_lo) > edit.line_start(src, cit.item_lo) {
-									add_indent_sample(ind_samples, ind_cnt, range_line_indent(src, cit.item_lo), range_line_indent(src, git.item_lo), fam, dist)
+									add_indent_sample(ind_samples, ind_cnt, transmute([]u8)edit.line_indent(src, cit.item_lo), transmute([]u8)edit.line_indent(src, git.item_lo), fam, dist)
 									sampled_ind = true
 								}
 							}
@@ -643,10 +677,11 @@ probe_container_siblings :: proc(
 // Bounded +/- 32 sibling window alignment detection around `targets` using `dups = .Group`.
 @(private = "file")
 detect_alignment_run :: proc(doc: ^tape.Document, fam: Family, cur: tape.Node_Index, targets: []Range_Item, allocator: runtime.Allocator) -> (int, bool) {
-	if len(targets) == 0 || (fam != .Toml && fam != .Hcl && fam != .Ini && fam != .Yaml && fam != .Json) || uint(cur) >= uint(len(doc.nodes)) || doc.nodes[cur].kind != .Object {
+	syn := RANGE_SYNTAX[fam]
+	if len(targets) == 0 || syn & {.Align_Eq, .Align_Colon} == {} || uint(cur) >= uint(len(doc.nodes)) || doc.nodes[cur].kind != .Object {
 		return 0, false
 	}
-	is_eq_lang := fam == .Toml || fam == .Hcl || fam == .Ini
+	is_eq_lang := .Align_Eq in syn
 	src := doc.src
 	before_ring: [ALIGN_WINDOW]Range_Item
 	after_buf: [ALIGN_WINDOW]Range_Item
@@ -790,7 +825,7 @@ probe_sibling_style :: proc(
 		st.indent_width = wopts.indent
 	} else {
 		st.indent_char = ' '
-		st.indent_width = 0 if (fam == .Toml || fam == .Ini || fam == .Dotenv) else 2
+		st.indent_width = 0 if .Default_No_Indent in RANGE_SYNTAX[fam] else 2
 	}
 
 	if fam == .Json && !st.has_indent && wopts.indent == 0 && !wopts.tab {
@@ -806,13 +841,8 @@ probe_sibling_style :: proc(
 	}
 	if trail_yes == 0 && trail_no == 0 {
 		for it in targets {
-			if nd := doc.nodes[it.vn]; nd.kind >= .Array {
-				vst := tape.style(doc, it.vn)
-				if spec_allows_trailing_comma(id, fam, nd.kind == .Object, vst == .Flow || fam == .Json || (fam == .Toml && (vst == .Flow || nd.kind == .Array))) {
-					if hc, vs := container_has_trailing_comma(doc, fam, it.vn); vs {
-						if hc { trail_yes += 1 } else { trail_no += 1 }
-					}
-				}
+			if doc.nodes[it.vn].kind >= .Array {
+				sample_trailing_comma(doc, id, fam, it.vn, &trail_yes, &trail_no)
 			}
 		}
 	}
@@ -998,7 +1028,7 @@ apply_trailing_commas :: proc(buf: ^[dynamic]u8, id: Format_Id, fam: Family, all
 
 @(private)
 normalize_quotes :: proc(buf: ^[dynamic]u8, id: Format_Id, fam: Family, style: Range_Style, ascii, root_in_flow: bool, allocator: runtime.Allocator) -> runtime.Allocator_Error {
-	if (!style.has_quote && !style.has_key_quote) || (fam == .Json && id != .Json5) || (fam != .Json && fam != .Yaml && fam != .Toml) {
+	if (!style.has_quote && !style.has_key_quote) || (fam == .Json && id != .Json5) || .Quote_Styles not_in RANGE_SYNTAX[fam] {
 		return nil
 	}
 	src := buf^[:]

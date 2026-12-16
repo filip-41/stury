@@ -5,7 +5,6 @@ import "base:runtime"
 import "core:math"
 import "core:strings"
 import "stury:lib/core/tape"
-import "stury:lib/ops/edit"
 import "stury:lib/query"
 
 // W3C XPath 1.0 evaluator: all 13 axes, reverse-axis proximity predicates,
@@ -49,7 +48,7 @@ Evaluator :: struct {
 	tree:      ^Xdm_Tree,
 	opts:      Eval_Options,
 	alloc:     runtime.Allocator,
-	steps:     Step_Budget,
+	steps:     query.Step_Budget,
 	depth:     int,
 	max_depth: int,
 	end:       Eval_End,
@@ -66,7 +65,7 @@ ev_oom :: #force_inline proc "contextless" (ev: ^Evaluator) {
 
 @(private)
 take_step :: #force_inline proc "contextless" (ev: ^Evaluator) -> bool {
-	st := step_budget_take(&ev.steps)
+	st := query.step_budget_take_active(&ev.steps)
 	if intrinsics.expect(st == .Ok, true) {
 		return true
 	}
@@ -762,48 +761,12 @@ eval_var_ref :: proc(ev: ^Evaluator, prefix, name: string) -> (res: Val, ok: boo
 			case .Number:
 				return {kind = .Number, num_val = query.as_f64(vb.value)}, true
 			case .String:
-				var_doc: ^tape.Document
-				var_node := tape.NO_NODE
-				if vb.value.kind == .Node && vb.value.p != nil {
-					var_doc = &((^query.Doc_Block)(vb.value.p)).doc
-					var_node = tape.Node_Index(vb.value.n)
-				} else if vb.value.kind == .Overlay && vb.value.p != nil {
-					if ov, eh, hov := query.overlay_handle(vb.value); hov && ov != nil && ov.base != nil {
-						if en, nok := edit.get_node(ov, eh); nok {
-							if en.state == .Replaced && en.val.kind == .Base_Ref && en.val.base_ref != tape.NO_NODE {
-								var_doc, var_node = ov.base, en.val.base_ref
-							} else if en.state == .Ancestor && en.val.kind != .String {
-								if bn := edit.node_base_container(en); bn != tape.NO_NODE {
-									var_doc, var_node = ov.base, bn
-								}
-							}
-						}
-					}
+				s, owned, derr := query.decoded_text_of(vb.value, ev.alloc)
+				if derr != nil {
+					ev_oom(ev)
+					return {}, false
 				}
-				if var_doc != nil && var_node != tape.NO_NODE && int(var_node) < len(var_doc.nodes) {
-					t := var_doc.nodes[var_node]
-					if tape.text_decodes(t) {
-						buf: [256]u8
-						s, owned, st := tape.decode_text(var_doc, t, buf[:], ev.alloc)
-						if st == .Out_Of_Memory {
-							ev_oom(ev)
-							return {}, false
-						}
-						if st == .Ok {
-							if owned != nil || tape.aliases_buf(s, buf[:]) {
-								cl, cerr := strings.clone(s, ev.alloc)
-								delete(owned, ev.alloc)
-								if cerr != nil {
-									ev_oom(ev)
-									return {}, false
-								}
-								return {kind = .String, str_val = cl, owned = true}, true
-							}
-							return {kind = .String, str_val = s}, true
-						}
-					}
-				}
-				return {kind = .String, str_val = query.text_of(vb.value)}, true
+				return {kind = .String, str_val = s, owned = owned}, true
 			case .Bytes, .Array, .Object:
 				return {kind = .String, str_val = ""}, true
 			}
@@ -1033,7 +996,7 @@ eval_root :: proc(
 		tree      = &built_tree,
 		opts      = eff_opts,
 		alloc     = alloc,
-		steps     = step_budget_init(max_steps - build_steps, eff_opts.cancel),
+		steps     = query.step_budget_init(max_steps - build_steps, eff_opts.cancel, chunk = 1024, check_cancel_immediately = false),
 		max_depth = max(max_depth, 8),
 	}
 

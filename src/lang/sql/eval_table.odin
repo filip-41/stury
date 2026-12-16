@@ -681,7 +681,7 @@ exec_materialized_stmt :: proc(
 		if prev_saw { run.ec.saw_str_num_cmp = true }
 		if sub.err_msg != "" { run.err_msg = sub.err_msg }
 		group_table_destroy(&sub.groups)
-		value_set_destroy(&sub.distinct_set)
+		query.value_set_destroy(&sub.distinct_set)
 		for &orow in sub.out_rows {
 			query.release(h, orow.val)
 			for k in orow.keys { query.release(h, k) }

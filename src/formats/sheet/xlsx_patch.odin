@@ -328,25 +328,104 @@ needs_xml_space_preserve :: #force_inline proc "contextless" (s: string) -> bool
 	return false
 }
 
-// Clones `text` into `bufs` (freeing on error) and appends a splice `[lo, hi) -> copy`.
-@(private, require_results, optimization_mode = "favor_size")
-push_splice_copy :: proc(
-	splices: ^[dynamic]edit.Splice,
-	bufs: ^[dynamic][]u8,
-	lo, hi: int,
-	text: []u8,
+@(private)
+Xml_Splice_List :: struct {
+	splices:   [dynamic]edit.Splice,
+	bufs:      [dynamic][]u8,
 	allocator: runtime.Allocator,
-) -> runtime.Allocator_Error {
+}
+
+@(private, optimization_mode = "favor_size")
+xml_splice_init :: proc(sl: ^Xml_Splice_List, allocator: runtime.Allocator) {
+	sl.splices = make([dynamic]edit.Splice, allocator)
+	sl.bufs = make([dynamic][]u8, allocator)
+	sl.allocator = allocator
+}
+
+@(private, optimization_mode = "favor_size")
+xml_splice_destroy :: proc(sl: ^Xml_Splice_List) {
+	for b in sl.bufs {
+		delete(b, sl.allocator)
+	}
+	delete(sl.bufs)
+	delete(sl.splices)
+}
+
+@(private, require_results, optimization_mode = "favor_size")
+xml_splice_push :: proc(sl: ^Xml_Splice_List, lo, hi: int, text: []u8 = nil) -> runtime.Allocator_Error {
+	append(&sl.splices, edit.Splice{lo = u64(lo), hi = u64(hi), text = text}) or_return
+	return nil
+}
+
+// Clones `text` into `sl.bufs` (freeing on error) and appends a splice `[lo, hi) -> copy`.
+@(private, require_results, optimization_mode = "favor_size")
+xml_splice_push_copy :: proc(sl: ^Xml_Splice_List, lo, hi: int, text: []u8) -> runtime.Allocator_Error {
 	cp: []u8
 	if len(text) > 0 {
-		cp = slice.clone(text, allocator) or_return
-		if _, aerr := append(bufs, cp); aerr != nil {
-			delete(cp, allocator)
+		cp = slice.clone(text, sl.allocator) or_return
+		if _, aerr := append(&sl.bufs, cp); aerr != nil {
+			delete(cp, sl.allocator)
 			return aerr
 		}
 	}
-	append(splices, edit.Splice{lo = u64(lo), hi = u64(hi), text = cp}) or_return
+	append(&sl.splices, edit.Splice{lo = u64(lo), hi = u64(hi), text = cp}) or_return
 	return nil
+}
+
+// Appends `inner` inside an XML element: expands a self-closing `<tag .../>` at `open_hi`
+// into `><inner></tag>` (`close_tag`, e.g. `"</sst>"`), or inserts `inner` at `insert_off`.
+@(private, require_results, optimization_mode = "favor_size")
+xml_splice_insert_elem_tail :: proc(
+	sl: ^Xml_Splice_List,
+	self_closing: bool,
+	open_hi: int,
+	insert_off: int,
+	close_tag: string,
+	inner: []u8,
+) -> runtime.Allocator_Error {
+	if !self_closing {
+		return xml_splice_push_copy(sl, insert_off, insert_off, inner)
+	}
+	buf := make([]u8, 1 + len(inner) + len(close_tag), sl.allocator) or_return
+	buf[0] = '>'
+	copy(buf[1:], inner)
+	copy(buf[1 + len(inner):], close_tag)
+	if _, aerr := append(&sl.bufs, buf); aerr != nil {
+		delete(buf, sl.allocator)
+		return aerr
+	}
+	append(&sl.splices, edit.Splice{lo = u64(open_hi - 2), hi = u64(open_hi), text = buf}) or_return
+	return nil
+}
+
+@(private, require_results, optimization_mode = "favor_size")
+xml_apply_splices_drop_meta :: proc(
+	src: []u8,
+	splices: []edit.Splice,
+	allocator: runtime.Allocator,
+) -> (out: []u8, err: edit.Error) {
+	patched, recs, rew := edit.apply_splices(src, splices, allocator) or_return
+	delete(recs, allocator)
+	delete(rew, allocator)
+	return patched, nil
+}
+
+@(private, require_results, optimization_mode = "favor_size")
+xml_splice_apply :: proc(sl: ^Xml_Splice_List, src: []u8) -> (out: []u8, changed: bool, err: edit.Error) {
+	if len(sl.splices) == 0 {
+		return nil, false, nil
+	}
+	patched := xml_apply_splices_drop_meta(src, sl.splices[:], sl.allocator) or_return
+	return patched, true, nil
+}
+
+@(private, require_results, optimization_mode = "favor_size")
+xml_splice_apply_or_clone :: proc(sl: ^Xml_Splice_List, src: []u8) -> (out: []u8, err: edit.Error) {
+	patched, changed := xml_splice_apply(sl, src) or_return
+	if !changed {
+		return slice.clone(src, sl.allocator)
+	}
+	return patched, nil
 }
 
 @(private, require_results, optimization_mode = "favor_size")
@@ -355,33 +434,26 @@ ss_patcher_apply :: proc(p: ^Ss_Patcher, allocator: runtime.Allocator) -> (out: 
 		return nil, false, nil
 	}
 
-	splices := make([dynamic]edit.Splice, allocator)
-	defer delete(splices)
-	bufs := make([dynamic][]u8, allocator)
-	defer {
-		for b in bufs { delete(b, allocator) }
-		delete(bufs)
-	}
+	sl: Xml_Splice_List
+	xml_splice_init(&sl, allocator)
+	defer xml_splice_destroy(&sl)
 
 	new_unique := p.orig_si_count + len(p.new_strings)
 	if p.has_unique_attr {
 		tmp: [32]u8
 		k := spell.put_i64(raw_data(tmp[:]), i64(new_unique))
-		push_splice_copy(&splices, &bufs, p.bom + p.unique_val_lo, p.bom + p.unique_val_hi, tmp[:k], allocator) or_return
+		xml_splice_push_copy(&sl, p.bom + p.unique_val_lo, p.bom + p.unique_val_hi, tmp[:k]) or_return
 	}
 	if p.has_count_attr {
 		new_count := max(p.orig_count_attr + p.added_refs, new_unique)
 		tmp: [32]u8
 		k := spell.put_i64(raw_data(tmp[:]), i64(new_count))
-		push_splice_copy(&splices, &bufs, p.bom + p.count_val_lo, p.bom + p.count_val_hi, tmp[:k], allocator) or_return
+		xml_splice_push_copy(&sl, p.bom + p.count_val_lo, p.bom + p.count_val_hi, tmp[:k]) or_return
 	}
 
 	if len(p.new_strings) > 0 {
 		ins := make([dynamic]u8, allocator)
 		defer delete(ins)
-		if p.sst_self_closing {
-			append(&ins, '>') or_return
-		}
 		for s in p.new_strings {
 			if needs_xml_space_preserve(s) {
 				append(&ins, ..transmute([]u8)string(`<si><t xml:space="preserve">`)) or_return
@@ -391,21 +463,10 @@ ss_patcher_apply :: proc(p: ^Ss_Patcher, allocator: runtime.Allocator) -> (out: 
 			xml_append_escaped(&ins, s) or_return
 			append(&ins, ..transmute([]u8)string(`</t></si>`)) or_return
 		}
-		if p.sst_self_closing {
-			append(&ins, ..transmute([]u8)string(`</sst>`)) or_return
-			push_splice_copy(&splices, &bufs, p.bom + p.sst_open_hi - 2, p.bom + p.sst_open_hi, ins[:], allocator) or_return
-		} else {
-			push_splice_copy(&splices, &bufs, p.bom + p.sst_close_lo, p.bom + p.sst_close_lo, ins[:], allocator) or_return
-		}
+		xml_splice_insert_elem_tail(&sl, p.sst_self_closing, p.bom + p.sst_open_hi, p.bom + p.sst_close_lo, `</sst>`, ins[:]) or_return
 	}
 
-	if len(splices) == 0 {
-		return nil, false, nil
-	}
-	patched, recs, rew := edit.apply_splices(p.src, splices[:], allocator) or_return
-	delete(recs, allocator)
-	delete(rew, allocator)
-	return patched, true, nil
+	return xml_splice_apply(&sl, p.src)
 }
 
 @(private, optimization_mode = "favor_size")
@@ -527,80 +588,37 @@ format_patched_cell :: proc(
 		append(dst, ..kept_attrs_no_t) or_return
 	}
 
-	if has_formula {
-		if !emit_cached {
-			// Formula-only set: strip stale `t="..."` and `<v>` so Excel recalculates on open.
-			append(dst, ..transmute([]u8)string(`><f>`)) or_return
-			xml_append_escaped(dst, ce.formula_text) or_return
-			append(dst, ..transmute([]u8)string(`</f></c>`)) or_return
-			return -1, nil
+	emit_open_and_formula :: proc(dst: ^[dynamic]u8, t_attr: string, has_formula: bool, formula: string) -> runtime.Allocator_Error {
+		if len(t_attr) > 0 {
+			append(dst, ..transmute([]u8)t_attr) or_return
 		}
-		// Value + formula set together: emit `<f>` + cached `<v>` (using `t="str"` for strings).
-		switch val.kind {
-		case .Clear:
-			append(dst, ..transmute([]u8)string(`><f>`)) or_return
-			xml_append_escaped(dst, ce.formula_text) or_return
-			append(dst, ..transmute([]u8)string(`</f></c>`)) or_return
-		case .Int:
-			nbuf: [32]u8
-			nk := spell.put_i64(raw_data(nbuf[:]), val.i)
-			append(dst, ..transmute([]u8)string(`><f>`)) or_return
-			xml_append_escaped(dst, ce.formula_text) or_return
-			append(dst, ..transmute([]u8)string(`</f><v>`)) or_return
-			append(dst, ..nbuf[:nk]) or_return
-			append(dst, ..transmute([]u8)string(`</v></c>`)) or_return
-		case .Float:
-			nbuf: [48]u8
-			ns, nok := format_f64_for_xlsx(val.f, &nbuf)
-			if !nok {
-				return -1, edit.refuse(.Unspellable_Value, "non-finite float cannot be written to Excel")
-			}
-			append(dst, ..transmute([]u8)string(`><f>`)) or_return
-			xml_append_escaped(dst, ce.formula_text) or_return
-			append(dst, ..transmute([]u8)string(`</f><v>`)) or_return
-			append(dst, ..transmute([]u8)ns) or_return
-			append(dst, ..transmute([]u8)string(`</v></c>`)) or_return
-		case .Bool:
-			append(dst, ..transmute([]u8)string(` t="b"><f>`)) or_return
-			xml_append_escaped(dst, ce.formula_text) or_return
-			append(dst, ..transmute([]u8)string(`</f><v>`)) or_return
-			append(dst, '1' if val.b else '0') or_return
-			append(dst, ..transmute([]u8)string(`</v></c>`)) or_return
-		case .String:
-			append(dst, ..transmute([]u8)string(` t="str"><f>`)) or_return
-			xml_append_escaped(dst, ce.formula_text) or_return
-			append(dst, ..transmute([]u8)string(`</f><v>`)) or_return
-			xml_append_escaped(dst, val.s) or_return
-			append(dst, ..transmute([]u8)string(`</v></c>`)) or_return
-		case .Date:
-			if date_as_serial {
-				nbuf: [48]u8
-				ns, nok := format_f64_for_xlsx(date_serial_val, &nbuf)
-				if !nok {
-					return -1, edit.refuse(.Unspellable_Value, "date serial out of range")
-				}
-				append(dst, ..transmute([]u8)string(`><f>`)) or_return
-				xml_append_escaped(dst, ce.formula_text) or_return
-				append(dst, ..transmute([]u8)string(`</f><v>`)) or_return
-				append(dst, ..transmute([]u8)ns) or_return
-				append(dst, ..transmute([]u8)string(`</v></c>`)) or_return
-			} else {
-				append(dst, ..transmute([]u8)string(` t="d"><f>`)) or_return
-				xml_append_escaped(dst, ce.formula_text) or_return
-				append(dst, ..transmute([]u8)string(`</f><v>`)) or_return
-				xml_append_escaped(dst, val.s) or_return
-				append(dst, ..transmute([]u8)string(`</v></c>`)) or_return
-			}
+		append(dst, '>') or_return
+		if has_formula {
+			append(dst, ..transmute([]u8)string(`<f>`)) or_return
+			xml_append_escaped(dst, formula) or_return
+			append(dst, ..transmute([]u8)string(`</f>`)) or_return
 		}
-		return used_date_style, nil
+		return nil
+	}
+
+	if has_formula && !emit_cached {
+		// Formula-only set: strip stale `t="..."` and `<v>` so Excel recalculates on open.
+		emit_open_and_formula(dst, "", true, ce.formula_text) or_return
+		append(dst, ..transmute([]u8)string(`</c>`)) or_return
+		return -1, nil
 	}
 
 	switch val.kind {
 	case .Clear:
+		if has_formula {
+			emit_open_and_formula(dst, "", true, ce.formula_text) or_return
+			append(dst, ..transmute([]u8)string(`</c>`)) or_return
+		}
 	case .Int:
 		nbuf: [32]u8
 		nk := spell.put_i64(raw_data(nbuf[:]), val.i)
-		append(dst, ..transmute([]u8)string(`><v>`)) or_return
+		emit_open_and_formula(dst, "", has_formula, ce.formula_text) or_return
+		append(dst, ..transmute([]u8)string(`<v>`)) or_return
 		append(dst, ..nbuf[:nk]) or_return
 		append(dst, ..transmute([]u8)string(`</v></c>`)) or_return
 	case .Float:
@@ -609,15 +627,20 @@ format_patched_cell :: proc(
 		if !nok {
 			return -1, edit.refuse(.Unspellable_Value, "non-finite float cannot be written to Excel")
 		}
-		append(dst, ..transmute([]u8)string(`><v>`)) or_return
+		emit_open_and_formula(dst, "", has_formula, ce.formula_text) or_return
+		append(dst, ..transmute([]u8)string(`<v>`)) or_return
 		append(dst, ..transmute([]u8)ns) or_return
 		append(dst, ..transmute([]u8)string(`</v></c>`)) or_return
 	case .Bool:
-		append(dst, ..transmute([]u8)string(` t="b"><v>`)) or_return
-		append(dst, '1' if val.b else '0') or_return
-		append(dst, ..transmute([]u8)string(`</v></c>`)) or_return
+		emit_open_and_formula(dst, ` t="b"`, has_formula, ce.formula_text) or_return
+		append(dst, ..transmute([]u8)(string(`<v>1</v></c>`) if val.b else string(`<v>0</v></c>`))) or_return
 	case .String:
-		if ss_patcher != nil && ss_patcher.present {
+		if has_formula {
+			emit_open_and_formula(dst, ` t="str"`, true, ce.formula_text) or_return
+			append(dst, ..transmute([]u8)string(`<v>`)) or_return
+			xml_append_escaped(dst, val.s) or_return
+			append(dst, ..transmute([]u8)string(`</v></c>`)) or_return
+		} else if ss_patcher != nil && ss_patcher.present {
 			idx := ss_patcher_intern(ss_patcher, val.s) or_return
 			ibuf: [24]u8
 			ik := spell.put_i64(raw_data(ibuf[:]), i64(idx))
@@ -640,11 +663,13 @@ format_patched_cell :: proc(
 			if !nok {
 				return -1, edit.refuse(.Unspellable_Value, "date serial out of range")
 			}
-			append(dst, ..transmute([]u8)string(`><v>`)) or_return
+			emit_open_and_formula(dst, "", has_formula, ce.formula_text) or_return
+			append(dst, ..transmute([]u8)string(`<v>`)) or_return
 			append(dst, ..transmute([]u8)ns) or_return
 			append(dst, ..transmute([]u8)string(`</v></c>`)) or_return
 		} else {
-			append(dst, ..transmute([]u8)string(` t="d"><v>`)) or_return
+			emit_open_and_formula(dst, ` t="d"`, has_formula, ce.formula_text) or_return
+			append(dst, ..transmute([]u8)string(`<v>`)) or_return
 			xml_append_escaped(dst, val.s) or_return
 			append(dst, ..transmute([]u8)string(`</v></c>`)) or_return
 		}
@@ -1082,13 +1107,9 @@ xlsx_patch_worksheet_xml :: proc(
 	}
 
 	// Build splices.
-	splices := make([dynamic]edit.Splice, allocator)
-	defer delete(splices)
-	bufs := make([dynamic][]u8, allocator)
-	defer {
-		for b in bufs { delete(b, allocator) }
-		delete(bufs)
-	}
+	sl: Xml_Splice_List
+	xml_splice_init(&sl, allocator)
+	defer xml_splice_destroy(&sl)
 	cell_xml := make([dynamic]u8, allocator)
 	defer delete(cell_xml)
 	group_xml := make([dynamic]u8, allocator)
@@ -1122,10 +1143,7 @@ xlsx_patch_worksheet_xml :: proc(
 			}
 			if !(dr in appended_rows_set) {
 				rs := &rows[ri]
-				append(&splices, edit.Splice{
-					lo = u64(bom + rs.open_lo),
-					hi = u64(bom + rs.close_hi),
-				}) or_return
+				xml_splice_push(&sl, bom + rs.open_lo, bom + rs.close_hi) or_return
 			}
 		}
 	}
@@ -1148,7 +1166,7 @@ xlsx_patch_worksheet_xml :: proc(
 			append(&group_xml, ..transmute([]u8)string(` r="`)) or_return
 			append(&group_xml, ..rbuf[:rk]) or_return
 			append(&group_xml, '"') or_return
-			push_splice_copy(&splices, &bufs, bom + tag_end, bom + tag_end, group_xml[:], allocator) or_return
+			xml_splice_push_copy(&sl, bom + tag_end, bom + tag_end, group_xml[:]) or_return
 		}
 	}
 
@@ -1167,8 +1185,7 @@ xlsx_patch_worksheet_xml :: proc(
 		dim_dirty: ^bool,
 		new_clo, new_chi: ^int,
 		new_rlo, new_rhi: ^u32,
-		splices: ^[dynamic]edit.Splice,
-		bufs: ^[dynamic][]u8,
+		sl: ^Xml_Splice_List,
 		cell_xml: ^[dynamic]u8,
 		group_xml: ^[dynamic]u8,
 		allocator: runtime.Allocator,
@@ -1183,7 +1200,6 @@ xlsx_patch_worksheet_xml :: proc(
 
 		if rs.self_closing {
 			clear(group_xml)
-			append(group_xml, '>') or_return
 			any_written := false
 			for ce in edits_for_row {
 				if !cell_inserts_ws(ce) { continue }
@@ -1203,13 +1219,9 @@ xlsx_patch_worksheet_xml :: proc(
 				any_written = true
 			}
 			if any_written {
-				append(group_xml, ..transmute([]u8)string(`</row>`)) or_return
-				push_splice_copy(splices, bufs, bom + rs.open_hi - 2, bom + rs.open_hi, group_xml[:], allocator) or_return
+				xml_splice_insert_elem_tail(sl, true, bom + rs.open_hi, 0, `</row>`, group_xml[:]) or_return
 				if rs.has_spans {
-					append(splices, edit.Splice{
-						lo = u64(bom + rs.spans_lo),
-						hi = u64(bom + rs.spans_hi),
-					}) or_return
+					xml_splice_push(sl, bom + rs.spans_lo, bom + rs.spans_hi) or_return
 				}
 			}
 			return nil
@@ -1262,7 +1274,7 @@ xlsx_patch_worksheet_xml :: proc(
 					reserve(date_styles_at, len(date_styles_at^) + 1) or_return
 					date_styles_at^[(u64(rnum) << 16) | u64(ce.col)] = used_s
 				}
-				push_splice_copy(splices, bufs, bom + cs.open_lo, bom + cs.close_hi, cell_xml[:], allocator) or_return
+				xml_splice_push_copy(sl, bom + cs.open_lo, bom + cs.close_hi, cell_xml[:]) or_return
 				if ce.formula_kind == .Set || ce.val.kind != .Clear {
 					note_d(has_dim, dim_dirty, new_clo, new_chi, new_rlo, new_rhi, ce.col, rnum)
 				}
@@ -1304,14 +1316,11 @@ xlsx_patch_worksheet_xml :: proc(
 					append(group_xml, ..cell_xml[:]) or_return
 					k += 1
 				}
-				push_splice_copy(splices, bufs, bom + off, bom + off, group_xml[:], allocator) or_return
+				xml_splice_push_copy(sl, bom + off, bom + off, group_xml[:]) or_return
 			}
 		}
 		if inserted_any && rs.has_spans {
-			append(splices, edit.Splice{
-				lo = u64(bom + rs.spans_lo),
-				hi = u64(bom + rs.spans_hi),
-			}) or_return
+			xml_splice_push(sl, bom + rs.spans_lo, bom + rs.spans_hi) or_return
 		}
 		return nil
 	}
@@ -1348,7 +1357,7 @@ xlsx_patch_worksheet_xml :: proc(
 		patch_existing_row(
 			&rows[ri], rnum, edits_for_row, bom, styles, ss_patcher, date_1904, &date_styles_at,
 			has_dim, &dim_dirty, &new_clo, &new_chi, &new_rlo, &new_rhi,
-			&splices, &bufs, &cell_xml, &group_xml, allocator,
+			&sl, &cell_xml, &group_xml, allocator,
 		) or_return
 	}
 
@@ -1438,7 +1447,7 @@ xlsx_patch_worksheet_xml :: proc(
 					note_dim(has_dim, &dim_dirty, &new_clo, &new_chi, &new_rlo, &new_rhi, ac.col, ar.row_num)
 				}
 				append(&group_xml, ..transmute([]u8)string(`</row>`)) or_return
-				push_splice_copy(&splices, &bufs, bom + rs.open_lo, bom + rs.close_hi, group_xml[:], allocator) or_return
+				xml_splice_push_copy(&sl, bom + rs.open_lo, bom + rs.close_hi, group_xml[:]) or_return
 				continue
 			}
 
@@ -1464,7 +1473,7 @@ xlsx_patch_worksheet_xml :: proc(
 			patch_existing_row(
 				rs, ar.row_num, ar.cells, bom, styles, ss_patcher, date_1904, &date_styles_at,
 				has_dim, &dim_dirty, &new_clo, &new_chi, &new_rlo, &new_rhi,
-				&splices, &bufs, &cell_xml, &group_xml, allocator,
+				&sl, &cell_xml, &group_xml, allocator,
 			) or_return
 			continue
 		}
@@ -1503,13 +1512,11 @@ xlsx_patch_worksheet_xml :: proc(
 	if len(row_ins) > 0 {
 		if sd_self_closing {
 			clear(&group_xml)
-			append(&group_xml, '>') or_return
 			base_sort.by(row_ins[:], proc(a, b: Row_Ins) -> bool { return a.row_num < b.row_num })
 			for ri in row_ins {
 				append(&group_xml, ..ri.xml) or_return
 			}
-			append(&group_xml, ..transmute([]u8)string(`</sheetData>`)) or_return
-			push_splice_copy(&splices, &bufs, bom + sd_open_hi - 2, bom + sd_open_hi, group_xml[:], allocator) or_return
+			xml_splice_insert_elem_tail(&sl, true, bom + sd_open_hi, 0, `</sheetData>`, group_xml[:]) or_return
 		} else {
 			base_sort.by(row_ins[:], proc(a, b: Row_Ins) -> bool {
 				return a.off < b.off || (a.off == b.off && a.row_num < b.row_num)
@@ -1522,7 +1529,7 @@ xlsx_patch_worksheet_xml :: proc(
 					append(&group_xml, ..row_ins[k].xml) or_return
 					k += 1
 				}
-				push_splice_copy(&splices, &bufs, bom + off, bom + off, group_xml[:], allocator) or_return
+				xml_splice_push_copy(&sl, bom + off, bom + off, group_xml[:]) or_return
 			}
 		}
 	}
@@ -1556,17 +1563,10 @@ xlsx_patch_worksheet_xml :: proc(
 			append(&group_xml, ':') or_return
 			append(&group_xml, ..transmute([]u8)s2) or_return
 		}
-		push_splice_copy(&splices, &bufs, bom + dim_val_lo, bom + dim_val_hi, group_xml[:], allocator) or_return
+		xml_splice_push_copy(&sl, bom + dim_val_lo, bom + dim_val_hi, group_xml[:]) or_return
 	}
 
-	if len(splices) == 0 {
-		cp := slice.clone(ws_bytes, allocator) or_return
-		return cp, nil
-	}
-	patched, recs, rew := edit.apply_splices(ws_bytes, splices[:], allocator) or_return
-	delete(recs, allocator)
-	delete(rew, allocator)
-	return patched, nil
+	return xml_splice_apply_or_clone(&sl, ws_bytes)
 }
 
 // Splices `fullCalcOnLoad="1"` onto `<calcPr>` in `xl/workbook.xml`, or inserts `<calcPr fullCalcOnLoad="1"/>`
@@ -1667,9 +1667,7 @@ xlsx_patch_workbook_xml :: proc(
 		return nil, false, nil
 	}
 
-	patched, recs, rew := edit.apply_splices(wb_bytes, splices[:], allocator) or_return
-	delete(recs, allocator)
-	delete(rew, allocator)
+	patched := xml_apply_splices_drop_meta(wb_bytes, splices[:], allocator) or_return
 	return patched, true, nil
 }
 
@@ -1716,9 +1714,7 @@ xlsx_patch_pivot_cache_xml :: proc(
 					text = transmute([]u8)string(` refreshOnLoad="1"`),
 				}
 			}
-			patched, recs, rew := edit.apply_splices(pc_bytes, splices[:], allocator) or_return
-			delete(recs, allocator)
-			delete(rew, allocator)
+			patched := xml_apply_splices_drop_meta(pc_bytes, splices[:], allocator) or_return
 			return patched, true, nil
 		}
 	}
@@ -1740,13 +1736,9 @@ xlsx_patch_table_xml :: proc(
 
 	scratch := make([dynamic]u8, allocator)
 	defer delete(scratch)
-	splices := make([dynamic]edit.Splice, allocator)
-	defer delete(splices)
-	bufs := make([dynamic][]u8, allocator)
-	defer {
-		for b in bufs { delete(b, allocator) }
-		delete(bufs)
-	}
+	sl: Xml_Splice_List
+	xml_splice_init(&sl, allocator)
+	defer xml_splice_destroy(&sl)
 	rbuf := make([dynamic]u8, allocator)
 	defer delete(rbuf)
 
@@ -1773,7 +1765,7 @@ xlsx_patch_table_xml :: proc(
 							append(&rbuf, ..transmute([]u8)s1) or_return
 							append(&rbuf, ':') or_return
 							append(&rbuf, ..transmute([]u8)s2) or_return
-							push_splice_copy(&splices, &bufs, bom + ra.val_lo, bom + ra.val_hi, rbuf[:], allocator) or_return
+							xml_splice_push_copy(&sl, bom + ra.val_lo, bom + ra.val_hi, rbuf[:]) or_return
 						}
 					}
 				}
@@ -1781,13 +1773,7 @@ xlsx_patch_table_xml :: proc(
 		}
 	}
 
-	if len(splices) == 0 {
-		return nil, false, nil
-	}
-	patched, recs, rew := edit.apply_splices(tbl_bytes, splices[:], allocator) or_return
-	delete(recs, allocator)
-	delete(rew, allocator)
-	return patched, true, nil
+	return xml_splice_apply(&sl, tbl_bytes)
 }
 
 @(private)
@@ -1831,13 +1817,9 @@ xlsx_patch_comments_xml :: proc(
 
 	scratch := make([dynamic]u8, allocator)
 	defer delete(scratch)
-	splices := make([dynamic]edit.Splice, allocator)
-	defer delete(splices)
-	bufs := make([dynamic][]u8, allocator)
-	defer {
-		for b in bufs { delete(b, allocator) }
-		delete(bufs)
-	}
+	sl: Xml_Splice_List
+	xml_splice_init(&sl, allocator)
+	defer xml_splice_destroy(&sl)
 	repl := make([dynamic]u8, allocator)
 	defer delete(repl)
 
@@ -1925,14 +1907,12 @@ xlsx_patch_comments_xml :: proc(
 								matched[ei] = true
 								ce := edits[ei]
 								if ce.comment_kind == .Delete {
-									append(&splices, edit.Splice{lo = u64(bom + tok.lo), hi = u64(bom + tok.hi)}) or_return
+									xml_splice_push(&sl, bom + tok.lo, bom + tok.hi) or_return
 									append(deleted_out, Comment_Coord{row_num = ce.row_num, col = ce.col}) or_return
 								} else if ce.comment_kind == .Set {
 									clear(&repl)
-									append(&repl, '>') or_return
 									emit_comment_text(&repl, ce.comment_text) or_return
-									append(&repl, ..transmute([]u8)string(`</comment>`)) or_return
-									push_splice_copy(&splices, &bufs, bom + tok.hi - 2, bom + tok.hi, repl[:], allocator) or_return
+									xml_splice_insert_elem_tail(&sl, true, bom + tok.hi, 0, `</comment>`, repl[:]) or_return
 								}
 							}
 						}
@@ -1974,15 +1954,15 @@ xlsx_patch_comments_xml :: proc(
 							matched[ei] = true
 							ce := edits[ei]
 							if ce.comment_kind == .Delete {
-								append(&splices, edit.Splice{lo = u64(bom + comment_lo), hi = u64(bom + tok.hi)}) or_return
+								xml_splice_push(&sl, bom + comment_lo, bom + tok.hi) or_return
 								append(deleted_out, Comment_Coord{row_num = ce.row_num, col = ce.col}) or_return
 							} else if ce.comment_kind == .Set {
 								clear(&repl)
 								emit_comment_text(&repl, ce.comment_text) or_return
 								if has_text {
-									push_splice_copy(&splices, &bufs, bom + text_lo, bom + text_hi, repl[:], allocator) or_return
+									xml_splice_push_copy(&sl, bom + text_lo, bom + text_hi, repl[:]) or_return
 								} else {
-									push_splice_copy(&splices, &bufs, bom + tok.lo, bom + tok.lo, repl[:], allocator) or_return
+									xml_splice_push_copy(&sl, bom + tok.lo, bom + tok.lo, repl[:]) or_return
 								}
 							}
 						}
@@ -2010,17 +1990,10 @@ xlsx_patch_comments_xml :: proc(
 		if !has_clist || (!clist_self && clist_close_lo < 0) {
 			return nil, false, edit.refuse(.Invalid_Result, "malformed comments XML: missing commentList")
 		}
-		if has_authors && author_count == 0 {
-			if authors_self {
-				push_splice_copy(&splices, &bufs, bom + authors_open_hi - 2, bom + authors_open_hi, transmute([]u8)string(`><author/></authors>`), allocator) or_return
-			} else if authors_close_lo >= 0 {
-				push_splice_copy(&splices, &bufs, bom + authors_close_lo, bom + authors_close_lo, transmute([]u8)string(`<author/>`), allocator) or_return
-			}
+		if has_authors && author_count == 0 && (authors_self || authors_close_lo >= 0) {
+			xml_splice_insert_elem_tail(&sl, authors_self, bom + authors_open_hi, bom + authors_close_lo, `</authors>`, transmute([]u8)string(`<author/>`)) or_return
 		}
 		clear(&repl)
-		if clist_self {
-			append(&repl, '>') or_return
-		}
 		for ce, ei in edits {
 			if matched[ei] || ce.comment_kind != .Set {
 				continue
@@ -2034,21 +2007,10 @@ xlsx_patch_comments_xml :: proc(
 			append(&repl, ..transmute([]u8)string(`</comment>`)) or_return
 			append(inserted_out, Comment_Coord{row_num = ce.row_num, col = ce.col}) or_return
 		}
-		if clist_self {
-			append(&repl, ..transmute([]u8)string(`</commentList>`)) or_return
-			push_splice_copy(&splices, &bufs, bom + clist_open_hi - 2, bom + clist_open_hi, repl[:], allocator) or_return
-		} else {
-			push_splice_copy(&splices, &bufs, bom + clist_close_lo, bom + clist_close_lo, repl[:], allocator) or_return
-		}
+		xml_splice_insert_elem_tail(&sl, clist_self, bom + clist_open_hi, bom + clist_close_lo, `</commentList>`, repl[:]) or_return
 	}
 
-	if len(splices) == 0 {
-		return nil, false, nil
-	}
-	patched, recs, rew := edit.apply_splices(xml_bytes, splices[:], allocator) or_return
-	delete(recs, allocator)
-	delete(rew, allocator)
-	return patched, true, nil
+	return xml_splice_apply(&sl, xml_bytes)
 }
 
 // Splices out `<v:shape>` elements in `xl/drawings/vmlDrawingN.vml` whose `<x:ClientData>` carries
@@ -2084,13 +2046,9 @@ xlsx_patch_vml_drawing_xml :: proc(
 	defer xml_reader_destroy(&xr)
 	bom := xr.bom
 
-	splices := make([dynamic]edit.Splice, allocator)
-	defer delete(splices)
-	bufs := make([dynamic][]u8, allocator)
-	defer {
-		for b in bufs { delete(b, allocator) }
-		delete(bufs)
-	}
+	sl: Xml_Splice_List
+	xml_splice_init(&sl, allocator)
+	defer xml_splice_destroy(&sl)
 	row_buf := make([dynamic]u8, allocator)
 	defer delete(row_buf)
 	col_buf := make([dynamic]u8, allocator)
@@ -2221,7 +2179,7 @@ xlsx_patch_vml_drawing_xml :: proc(
 					in_shape = false
 					if has_row && has_col {
 						if ((vml_row << 16) | vml_col) in del_set {
-							append(&splices, edit.Splice{lo = u64(bom + shape_lo), hi = u64(bom + tok.hi)}) or_return
+							xml_splice_push(&sl, bom + shape_lo, bom + tok.hi) or_return
 						}
 					}
 				}
@@ -2261,15 +2219,9 @@ xlsx_patch_vml_drawing_xml :: proc(
 			append(&ins_xml, ..transmute([]u8)string(`</x:Column></x:ClientData></v:shape>`)) or_return
 		}
 		if len(ins_xml) > 0 {
-			push_splice_copy(&splices, &bufs, bom + xml_close_lo, bom + xml_close_lo, ins_xml[:], allocator) or_return
+			xml_splice_push_copy(&sl, bom + xml_close_lo, bom + xml_close_lo, ins_xml[:]) or_return
 		}
 	}
 
-	if len(splices) == 0 {
-		return nil, false, nil
-	}
-	patched, recs, rew := edit.apply_splices(vml_bytes, splices[:], allocator) or_return
-	delete(recs, allocator)
-	delete(rew, allocator)
-	return patched, true, nil
+	return xml_splice_apply(&sl, vml_bytes)
 }

@@ -3,7 +3,7 @@ package xml
 import "base:intrinsics"
 import "base:runtime"
 import "core:io"
-import "core:strings"
+import "stury:lib/codec/markup"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
@@ -120,61 +120,16 @@ when size_of(rawptr) == 8 {
 	#assert(size_of(Open_Frame) == 32)
 }
 
-// An `@name` object member materialized as an XML attribute. `name_lo`/`name_n` index `write_steps`'s name pool.
-@(private)
-Xml_Attr :: struct {
-	name_lo: u32,
-	name_n:  u32,
-	node:    tape.Node_Index,
-}
-
-@(private)
-attr_name :: #force_inline proc "contextless" (names: []u8, a: Xml_Attr) -> string #no_bounds_check {
-	return string(names[a.name_lo:][:a.name_n])
-}
-
-// Fast raw pre-check: whether object `obj` might hold `@attr` members or (when `check_mixed`) a `#text` array
-// that could trigger lossy mixed-content refusal. Held/partial docs and decode-spelled keys return true.
-@(private = "file")
-obj_might_have_at_or_text :: proc(s: ^Writing, obj: tape.Node_Index, check_mixed: bool) -> bool #no_bounds_check {
-	doc := s.doc
-	if .Held in doc.flags || doc.partial != nil {
-		return true
-	}
-	end := tape.node_after(doc, obj)
-	for k := obj + 1; k < end; {
-		kn := doc.nodes[k]
-		val := tape.node_after(doc, k)
-		if tape.is_text_key(kn) {
-			if check_mixed && doc.nodes[val].kind == .Array {
-				return true
-			}
-		} else if kn.n > 0 {
-			if (kn.kind != .String && kn.kind != .Plain) || kn.spelling & tape.SPELLING_DECODE != 0 {
-				return true
-			}
-			if kn.lo < u64(len(doc.src)) {
-				c := doc.src[kn.lo]
-				if c == '@' || (check_mixed && c == '#' && doc.nodes[val].kind == .Array) {
-					return true
-				}
-			}
-		}
-		k = tape.node_after(doc, val)
-	}
-	return false
-}
-
 // Single-pass scan over object `obj`: collects `@name` members into `names`/`attrs` in source order (refusing
 // bare `@` and duplicate `@name`) and, for non-XML without `allow_mixed`, refuses lossy mixed-content projections
 // (two or more `#text` runs alongside child elements). Returns `ran = false` when the raw pre-check skipped decoding.
 @(private = "file")
-scan_elem_object :: proc(s: ^Writing, obj: tape.Node_Index, names: ^[dynamic]u8, attrs: ^[dynamic]Xml_Attr) -> (ran: bool, ok: bool) {
+scan_elem_object :: proc(s: ^Writing, obj: tape.Node_Index, names: ^[dynamic]u8, attrs: ^[dynamic]markup.Attr_Pair) -> (ran: bool, ok: bool) {
 	if obj == tape.NO_NODE || uint(obj) >= uint(len(s.doc.nodes)) || s.doc.nodes[obj].kind != .Object {
 		return false, true
 	}
 	check_mixed := !s.xml && !s.allow_mixed
-	if !obj_might_have_at_or_text(s, obj, check_mixed) {
+	if !(markup.obj_might_have_at_pairs(s.doc, obj, true) if check_mixed else markup.obj_might_have_at_pairs(s.doc, obj, false)) {
 		return false, true
 	}
 	r := tape.Reader{doc = s.doc}
@@ -215,25 +170,13 @@ scan_elem_object :: proc(s: ^Writing, obj: tape.Node_Index, names: ^[dynamic]u8,
 				fail(s.w, k)
 				return true, false
 			}
-			name := text[1:]
-			// Duplicate `@name` members would emit invalid XML (`<a x="1" x="2"/>`); refuse like other bad attributes.
-			for prev in attrs^[pair_start:] {
-				if attr_name(names^[:], prev) == name {
-					fail(s.w, v)
-					return true, false
-				}
-			}
-			if u64(len(names^)) > u64(max(u32)) || u64(len(name)) > u64(max(u32)) {
-				s.w.err = .Out_Of_Memory
-				return true, false
-			}
-			lo := len(names^)
-			if _, aerr := append(names, ..transmute([]u8)name); aerr != nil {
+			dup, aerr := markup.attr_pair_push(names, attrs, pair_start, text[1:], v)
+			if aerr != nil {
 				s.w.err = aerr
 				return true, false
 			}
-			if _, aerr := append(attrs, Xml_Attr{name_lo = u32(lo), name_n = u32(len(name)), node = v}); aerr != nil {
-				s.w.err = aerr
+			if dup {
+				fail(s.w, v)
 				return true, false
 			}
 		} else {
@@ -256,13 +199,6 @@ HELD :: FACTS
 OPEN_INLINE :: 64
 #assert(OPEN_INLINE > 0)
 
-// One `xmlns:<prefix>` binding declared on an open non-XML element being written.
-@(private)
-Write_Ns :: struct {
-	prefix: string,
-	depth:  int,
-}
-
 // The state of a write.
 @(private)
 Writing :: struct {
@@ -272,7 +208,7 @@ Writing :: struct {
 	stack:           [^]Open_Frame,
 	stack_n:         int,
 	stack_held:      int,
-	ns_bindings:     [dynamic]Write_Ns,
+	ns_bindings:     markup.Ns_Stack,
 	emitted_bytes:   [dynamic]u8,
 	emitted_spans:   [dynamic][2]u32,
 	root_name:       string, // non-empty when `Xml_Options.root` synthesizes a `<root_name>...</root_name>` wrapper
@@ -294,21 +230,14 @@ Writing :: struct {
 
 @(private)
 write_ns_bound :: proc "contextless" (s: ^Writing, prefix: string) -> bool {
-	for b in s.ns_bindings {
-		if b.prefix == prefix {
-			return true
-		}
-	}
-	return false
+	_, found := markup.ns_stack_resolve(s.ns_bindings.entries[:], prefix)
+	return found
 }
 
 @(private = "file")
 xmlns_prefix :: proc "contextless" (aname: string) -> (prefix: string, ok: bool) {
-	if len(aname) <= 6 || aname[:6] != "xmlns:" {
-		return "", false
-	}
-	prefix = aname[6:]
-	if !is_name(prefix) || prefix == "xml" || prefix == "xmlns" {
+	prefix, ok = markup.xmlns_prefix(aname)
+	if !ok || len(prefix) == 0 || !is_name(prefix) || prefix == "xml" || prefix == "xmlns" {
 		return "", false
 	}
 	return prefix, true
@@ -316,14 +245,8 @@ xmlns_prefix :: proc "contextless" (aname: string) -> (prefix: string, ok: bool)
 
 @(private = "file")
 push_ns_binding :: proc(s: ^Writing, prefix: string, depth: int) -> bool {
-	cloned, cerr := strings.clone(prefix, s.w.allocator)
-	if cerr != nil {
-		s.w.err = cerr
-		return false
-	}
-	if _, aerr := append(&s.ns_bindings, Write_Ns{prefix = cloned, depth = depth}); aerr != nil {
-		delete(cloned, s.w.allocator)
-		s.w.err = aerr
+	if err := markup.ns_stack_push(&s.ns_bindings, prefix, "", depth); err != nil {
+		s.w.err = err
 		return false
 	}
 	return true
@@ -374,9 +297,9 @@ write_ns_push_facts :: proc(s: ^Writing, facts: []tape.Fact, depth: int, val_buf
 // `write_ns_push_facts` for fact attributes. Plain-JSON round trips carry declarations as `@xmlns:p` members, so
 // without this a prefixed element/attribute on the same (or a child) element sees no binding and is refused.
 @(private = "file")
-write_ns_push_pairs :: proc(s: ^Writing, pairs: []Xml_Attr, names: []u8, depth: int) -> bool {
+write_ns_push_pairs :: proc(s: ^Writing, pairs: []markup.Attr_Pair, names: []u8, depth: int) -> bool {
 	for a in pairs {
-		prefix, pok := xmlns_prefix(attr_name(names, a))
+		prefix, pok := xmlns_prefix(markup.attr_pair_name(names, a))
 		if !pok || a.node == tape.NO_NODE || uint(a.node) >= uint(len(s.doc.nodes)) {
 			continue
 		}
@@ -409,22 +332,6 @@ write_ns_push_pairs :: proc(s: ^Writing, pairs: []Xml_Attr, names: []u8, depth: 
 		}
 	}
 	return true
-}
-
-@(private = "file")
-write_ns_pop :: proc(s: ^Writing, depth: int) {
-	for len(s.ns_bindings) > 0 && s.ns_bindings[len(s.ns_bindings) - 1].depth >= depth {
-		top := pop(&s.ns_bindings)
-		delete(top.prefix, s.w.allocator)
-	}
-}
-
-@(private = "file")
-write_ns_destroy :: proc(s: ^Writing) {
-	for b in s.ns_bindings {
-		delete(b.prefix, s.w.allocator)
-	}
-	delete(s.ns_bindings)
 }
 
 @(private = "file")
@@ -506,11 +413,11 @@ write_out_mode :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Wri
 			skip_outer_misc = xpointer_elem,
 			allow_mixed = allow_mixed,
 		}
-		s.ns_bindings.allocator = allocator
+		markup.ns_stack_init(&s.ns_bindings, allocator)
 		s.emitted_bytes.allocator = allocator
 		s.emitted_spans.allocator = allocator
 		defer {
-			write_ns_destroy(&s)
+			markup.ns_stack_destroy(&s.ns_bindings)
 			delete(s.emitted_bytes)
 			delete(s.emitted_spans)
 			hook.free_stack(s.stack, s.stack_held, OPEN_INLINE, allocator)
@@ -673,7 +580,7 @@ emit_open_tag :: #force_inline proc(
 	attr_buf: ^[dynamic]u8,
 	name: string,
 	facts: []tape.Fact,
-	pairs: []Xml_Attr,
+	pairs: []markup.Attr_Pair,
 	attr_names: []u8,
 	$SELF_CLOSE, $FACTS, $ESCAPED: bool,
 	allow_prolog := false,
@@ -726,7 +633,7 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PRETTY, $ESCAPED: bool) {
 		attr_buf_ptr = &attr_buf
 	}
 	attr_names: [dynamic]u8
-	attr_pairs: [dynamic]Xml_Attr
+	attr_pairs: [dynamic]markup.Attr_Pair
 	when ESCAPED {
 		attr_names.allocator = w.allocator
 		attr_pairs.allocator = w.allocator
@@ -749,8 +656,8 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PRETTY, $ESCAPED: bool) {
 			s.stack_n -= 1
 			top := s.stack[s.stack_n]
 			when ESCAPED {
-				if intrinsics.expect(len(s.ns_bindings) > 0, false) {
-					write_ns_pop(s, s.stack_n + 1)
+				if intrinsics.expect(len(s.ns_bindings.entries) > 0, false) {
+					markup.ns_stack_pop_depth(&s.ns_bindings, s.stack_n + 1)
 				}
 			}
 			is_synth := .Synthetic_Root in top.flags
@@ -849,8 +756,8 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PRETTY, $ESCAPED: bool) {
 					put_close_name(out, w, s.root_name)
 				}
 				when FACTS && ESCAPED {
-					if len(s.ns_bindings) > 0 {
-						write_ns_pop(s, s.stack_n + 1)
+					if len(s.ns_bindings.entries) > 0 {
+						markup.ns_stack_pop_depth(&s.ns_bindings, s.stack_n + 1)
 					}
 				}
 				if s.has_misc {
@@ -1015,8 +922,8 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PRETTY, $ESCAPED: bool) {
 			}
 			if !write_elem_name_ok(s, name) {
 				when ESCAPED {
-					if len(s.ns_bindings) > 0 {
-						write_ns_pop(s, s.stack_n + 1)
+					if len(s.ns_bindings.entries) > 0 {
+						markup.ns_stack_pop_depth(&s.ns_bindings, s.stack_n + 1)
 					}
 				}
 				fail(w, fail_node)
@@ -1042,8 +949,8 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PRETTY, $ESCAPED: bool) {
 					emit_misc(s, step.facts, {.Comment_Inline}, 0, false, false, FACTS)
 				}
 				when FACTS && ESCAPED {
-					if len(s.ns_bindings) > 0 {
-						write_ns_pop(s, s.stack_n + 1)
+					if len(s.ns_bindings.entries) > 0 {
+						markup.ns_stack_pop_depth(&s.ns_bindings, s.stack_n + 1)
 					}
 				}
 				continue
@@ -1072,8 +979,8 @@ write_steps :: proc(s: ^Writing, $FACTS, $TABLES, $PRETTY, $ESCAPED: bool) {
 				emit_misc(s, step.facts, {.Comment_Inline}, 0, false, false, FACTS)
 			}
 			when FACTS && ESCAPED {
-				if len(s.ns_bindings) > 0 {
-					write_ns_pop(s, s.stack_n + 1)
+				if len(s.ns_bindings.entries) > 0 {
+					markup.ns_stack_pop_depth(&s.ns_bindings, s.stack_n + 1)
 				}
 			}
 			continue

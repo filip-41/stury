@@ -30,7 +30,7 @@ Agg_Acc :: struct {
 	str_buf:      strings.Builder,
 	str_init:     bool,
 	med:          ^Median_State, // lazily allocated only for MEDIAN aggregates
-	distinct_set: Value_Set,
+	distinct_set: query.Value_Set,
 }
 
 @(private)
@@ -477,7 +477,7 @@ make_group_entry :: proc(
 		for spec, i in s.aggregates {
 			entry.aggs[i] = {spec = spec}
 			if spec.is_distinct {
-				value_set_init(&entry.aggs[i].distinct_set, h)
+				query.value_set_init(&entry.aggs[i].distinct_set, h)
 			}
 		}
 	}
@@ -503,7 +503,7 @@ destroy_agg_acc :: proc(h: ^query.Heap, acc: ^Agg_Acc) {
 		delete(acc.med.exact)
 		free(acc.med, alloc)
 	}
-	value_set_destroy(&acc.distinct_set)
+	query.value_set_destroy(&acc.distinct_set)
 	acc^ = {}
 }
 

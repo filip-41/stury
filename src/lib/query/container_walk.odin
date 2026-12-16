@@ -368,45 +368,81 @@ built :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
 
 // A copy of `v` that reads no document: every container built, every number and string a value of its own. No recursion.
 @(require_results)
-built_deep :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) #no_bounds_check {
+built_deep :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) {
+	return built_deep_into(h, h, v, true)
+}
+
+// Deep-copies `v` from `src_h` onto `dst_h` without recursion; returns `retain(v)` when `dst_h == src_h`.
+// Propagates `src_h` taint and error state onto `dst_h`.
+@(require_results)
+copy_to_heap :: proc(dst_h, src_h: ^Heap, v: Value) -> (res: Value, status: Status) {
+	if dst_h == src_h {
+		return retain(v), .Ok
+	}
+	return built_deep_into(dst_h, src_h, v, false)
+}
+
+@(private = "file", require_results)
+built_deep_into :: proc(dst_h, src_h: ^Heap, v: Value, $same_heap: bool) -> (res: Value, status: Status) #no_bounds_check {
 	Frame :: struct {
-		from, out, key: Value,
+		from, out, key: Value, // `from` owned by `src_h`, `out`/`key` owned by `dst_h`
 		c:              Cursor,
 	}
-	drop_f :: proc(h: ^Heap, f: ^Frame) {
-		cursor_close(&f.c)
-		release(h, f.out)
-		release(h, f.key)
-		release(h, f.from)
+	propagate_err :: #force_inline proc(dst_h, src_h: ^Heap) {
+		if src_h.tainted {
+			dst_h.tainted = true
+		} else if dst_h.err.kind == .None && src_h.err.kind != .None {
+			_ = fail(dst_h, src_h.err.kind, src_h.err.op)
+		}
 	}
-	push_f :: proc(h: ^Heap, st: ^Small_Stack(Frame, 8), from, key: Value) -> Status {
-		n := length_of(h, from)
+	drop_f :: proc(dst_h, src_h: ^Heap, f: ^Frame) {
+		cursor_close(&f.c)
+		release(dst_h, f.out)
+		release(dst_h, f.key)
+		release(src_h, f.from)
+	}
+	push_f :: proc(dst_h, src_h: ^Heap, st: ^Small_Stack(Frame, 8), from, key: Value) -> Status {
+		n := length_of(src_h, from)
+		when !same_heap {
+			if src_h.tainted {
+				release(src_h, from)
+				release(dst_h, key)
+				dst_h.tainted = true
+				return .Error
+			}
+		}
 		out: Value
 		s: Status
 		if type_of(from) == .Array {
-			out, s = make_array(h, n)
+			out, s = make_array(dst_h, n)
 		} else {
-			out, s = make_object(h, n)
+			out, s = make_object(dst_h, n)
 		}
 		c: Cursor
 		if s == .Ok {
-			c, s = cursor_open(h, from)
+			c, s = cursor_open(src_h, from)
+			when !same_heap {
+				if src_h.tainted || s != .Ok {
+					propagate_err(dst_h, src_h)
+					s = .Error
+				}
+			}
 		}
 		f := Frame{from = from, out = out, key = key, c = c}
 		if s != .Ok {
-			drop_f(h, &f)
+			drop_f(dst_h, src_h, &f)
 			return s
 		}
-		if ps := small_stack_push(h, st, f); ps != .Ok {
-			drop_f(h, &f)
+		if ps := small_stack_push(dst_h, st, f); ps != .Ok {
+			drop_f(dst_h, src_h, &f)
 			return ps
 		}
 		return .Ok
 	}
-	put_into :: proc(h: ^Heap, f: ^Frame, k, val: Value) -> Status {
-		return append_owned(h, &f.out, val) if f.out.kind == .Array else object_put_fresh(h, &f.out, k, val)
+	put_into :: proc(dst_h: ^Heap, f: ^Frame, k, val: Value) -> Status {
+		return append_owned(dst_h, &f.out, val) if f.out.kind == .Array else object_put_fresh(dst_h, &f.out, k, val)
 	}
-	scalar :: proc(h: ^Heap, x: Value) -> (Value, Status) {
+	scalar :: proc(dst_h: ^Heap, x: Value) -> (Value, Status) {
 		if x.kind == .Node || x.kind == .Overlay {
 			#partial switch type_of(x) {
 			case .Null:
@@ -418,34 +454,40 @@ built_deep :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) #no_bound
 			}
 		}
 		if is_text(x) {
-			return text_value(h, text_of(x))
+			return text_value(dst_h, text_of(x))
 		}
 		if is_bytes(x) {
-			return bytes_value(h, bytes_of(x))
+			return bytes_value(dst_h, bytes_of(x))
 		}
 		if x.kind == .Big {
-			return big_clone(h, x)
+			return big_clone(dst_h, x)
 		}
 		if is_number(x) {
-			return number_of(h, x)
+			return number_of(dst_h, x)
 		}
 		return retain(x), .Ok
 	}
+	when !same_heap {
+		if src_h.tainted {
+			dst_h.tainted = true
+			return ABSENT, .Error
+		}
+	}
 	if t := type_of(v); t != .Array && t != .Object {
-		return scalar(h, v)
+		return scalar(dst_h, v)
 	}
 	st: Small_Stack(Frame, 8)
 	defer {
 		for k in 0 ..< st.sp {
-			drop_f(h, &st.buf[k])
+			drop_f(dst_h, src_h, &st.buf[k])
 		}
 		for &f in st.dyn {
-			drop_f(h, &f)
+			drop_f(dst_h, src_h, &f)
 		}
 		delete(st.dyn)
 	}
-	push_f(h, &st, retain(v), ABSENT) or_return
-	limit := depth_limit(h)
+	push_f(dst_h, src_h, &st, retain(v), ABSENT) or_return
+	limit := depth_limit(dst_h)
 	for {
 		f := small_stack_top(&st)
 		if f.out.kind == .Object && f.c.of.kind == .Node && f.c.children.once && f.c.children.keys_n == 0 {
@@ -465,23 +507,27 @@ built_deep :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) #no_bound
 					f.c.children.place += 1
 					ck: Value
 					if kt.role == .Key && u8(kt.kind) - u8(tape.Kind.String) <= 1 && kt.n > 0 && kt.spelling & tape.SPELLING_DECODE == 0 {
-						ck = text_value(h, string(d.doc.src[kt.lo:][:kt.n])) or_return
+						ck = text_value(dst_h, string(d.doc.src[kt.lo:][:kt.n])) or_return
 					} else {
-						raw_k := key_value(h, d, at) or_return
+						raw_k, rks := key_value(src_h, d, at)
+						if rks != .Ok {
+							when !same_heap { propagate_err(dst_h, src_h) }
+							return NULL, rks
+						}
 						ks: Status
-						ck, ks = text_value(h, text_of(raw_k))
-						release(h, raw_k)
+						ck, ks = text_value(dst_h, text_of(raw_k))
+						release(src_h, raw_k)
 						if ks != .Ok {
 							return NULL, ks
 						}
 					}
 					if vt.kind == .Array || vt.kind == .Object {
 						if small_stack_len(&st) > limit {
-							release(h, ck)
-							return NULL, fail(h, .Depth, .None)
+							release(dst_h, ck)
+							return NULL, fail(dst_h, .Depth, .None)
 						}
 						d.rc += 1
-						push_f(h, &st, {p = d, n = u32(val_at), kind = .Node, held = true}, ck) or_return
+						push_f(dst_h, src_h, &st, {p = d, n = u32(val_at), kind = .Node, held = true}, ck) or_return
 						pushed = true
 						break
 					}
@@ -495,26 +541,36 @@ built_deep :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) #no_bound
 					case .True:
 						y, ys = TRUE, .Ok
 					case .Number:
-						if sv, ok := detach_scalar_node(h, d, val_at); ok {
+						if sv, ok := detach_scalar_node(dst_h, d, val_at); ok {
 							y, ys = sv, .Ok
 						} else {
-							y, ys = number_of(h, {p = d, n = u32(val_at), kind = .Node})
+							y, ys = number_of(dst_h, {p = d, n = u32(val_at), kind = .Node})
 						}
 					case .String, .Plain:
 						if vt.spelling & tape.SPELLING_DECODE == 0 {
-							y, ys = text_value(h, string(d.doc.src[vt.lo:][:vt.n]))
+							y, ys = text_value(dst_h, string(d.doc.src[vt.lo:][:vt.n]))
 						} else {
-							xv := node_value(h, d, val_at) or_return
-							y, ys = text_value(h, text_of(xv))
-							release(h, xv)
+							xv, xs := node_value(src_h, d, val_at)
+							if xs != .Ok {
+								when !same_heap { propagate_err(dst_h, src_h) }
+								release(dst_h, ck)
+								return NULL, xs
+							}
+							y, ys = text_value(dst_h, text_of(xv))
+							release(src_h, xv)
 						}
 					case:
-						xv := node_value(h, d, val_at) or_return
-						y, ys = scalar(h, xv)
-						release(h, xv)
+						xv, xs := node_value(src_h, d, val_at)
+						if xs != .Ok {
+							when !same_heap { propagate_err(dst_h, src_h) }
+							release(dst_h, ck)
+							return NULL, xs
+						}
+						y, ys = scalar(dst_h, xv)
+						release(src_h, xv)
 					}
 					if ys != .Ok {
-						release(h, ck)
+						release(dst_h, ck)
 						return NULL, ys
 					}
 					raw_dst[ob.len] = {ck, y}
@@ -527,63 +583,75 @@ built_deep :: proc(h: ^Heap, v: Value) -> (res: Value, status: Status) #no_bound
 					continue
 				}
 				if ob.len > SMALL_ENTRIES && ob.slot_log2 == 0 {
-					index_keys(h, ob) or_return
+					index_keys(dst_h, ob) or_return
 				}
 				done := f^
 				small_stack_pop(&st)
 				cursor_close(&done.c)
-				release(h, done.from)
+				release(src_h, done.from)
 				if small_stack_len(&st) == 0 {
 					return done.out, .Ok
 				}
-				if ps := put_into(h, small_stack_top(&st), done.key, done.out); ps != .Ok {
-					release(h, done.key)
-					release(h, done.out)
+				if ps := put_into(dst_h, small_stack_top(&st), done.key, done.out); ps != .Ok {
+					release(dst_h, done.key)
+					release(dst_h, done.out)
 					return NULL, ps
 				}
 				continue
 			}
 		}
-		k, x, more := cursor_next(h, &f.c) or_return
+		k, x, more, nst := cursor_next(src_h, &f.c)
+		when !same_heap {
+			if src_h.tainted || nst != .Ok {
+				release(src_h, k)
+				release(src_h, x)
+				propagate_err(dst_h, src_h)
+				return ABSENT, .Error
+			}
+		} else {
+			if nst != .Ok {
+				return NULL, nst
+			}
+		}
 		if !more {
 			done := f^
 			small_stack_pop(&st)
 			cursor_close(&done.c)
-			release(h, done.from)
+			release(src_h, done.from)
 			if small_stack_len(&st) == 0 {
 				return done.out, .Ok
 			}
-			if ps := put_into(h, small_stack_top(&st), done.key, done.out); ps != .Ok {
-				release(h, done.key)
-				release(h, done.out)
+			if ps := put_into(dst_h, small_stack_top(&st), done.key, done.out); ps != .Ok {
+				release(dst_h, done.key)
+				release(dst_h, done.out)
 				return NULL, ps
 			}
 			continue
 		}
 		if f.out.kind == .Object {
-			ck, ks := text_value(h, text_of(k))
-			release(h, k)
+			ck, ks := text_value(dst_h, text_of(k))
+			release(src_h, k)
 			if ks != .Ok {
-				release(h, x)
+				release(src_h, x)
 				return NULL, ks
 			}
 			k = ck
 		}
 		if t := type_of(x); t == .Array || t == .Object {
 			if small_stack_len(&st) > limit {
-				release(h, k)
-				release(h, x)
-				return NULL, fail(h, .Depth, .None)
+				release(dst_h, k)
+				release(src_h, x)
+				return NULL, fail(dst_h, .Depth, .None)
 			}
-			push_f(h, &st, x, k) or_return
+			push_f(dst_h, src_h, &st, x, k) or_return
 			continue
 		}
-		y, copied := scalar(h, x)
-		release(h, x)
+		y, copied := scalar(dst_h, x)
+		release(src_h, x)
 		if copied != .Ok {
-			release(h, k)
+			release(dst_h, k)
 			return NULL, copied
 		}
-		put_into(h, f, k, y) or_return
+		put_into(dst_h, f, k, y) or_return
 	}
 }

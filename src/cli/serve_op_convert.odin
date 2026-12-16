@@ -9,16 +9,18 @@ import "stury:lib/core/tape"
 
 // Convert and format (`convert` | `fmt`) for `stury serve`.
 
+@(private = "file", rodata)
+SERVE_CONVERT_FIELDS := [?]Serve_Field_Bit{
+	{"to",        1 << 0},
+	{"indent",    1 << 1},
+	{"compact",   1 << 2},
+	{"sort_keys", 1 << 3},
+	{"ascii",     1 << 4},
+	{"tab",       1 << 5},
+}
+
 @(private, optimization_mode = "favor_size")
-handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, is_fmt: bool, alloc: runtime.Allocator, req_cancel: ^u32 = nil, req_timed_out: ^u32 = nil) {
-	if req_timed_out != nil && sync.atomic_load(req_timed_out) != 0 {
-		serve_write_error(w, id_raw, "TIMEOUT", "convert execution deadline exceeded", alloc = alloc)
-		return
-	}
-	if req_cancel != nil && sync.atomic_load(req_cancel) != 0 {
-		serve_write_error(w, id_raw, "RUNTIME_ERROR", "request cancelled", alloc = alloc)
-		return
-	}
+handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, is_fmt: bool, alloc: runtime.Allocator) {
 	r := tape.Reader{doc = doc}
 	ch, _, cerr := tape.children(r, tape.ROOT, alloc, .Group)
 	if cerr != nil {
@@ -27,20 +29,16 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 	}
 	defer tape.destroy_children(&ch)
 
-	has_data, has_file, has_from, has_to, has_indent, has_budget := false, false, false, false, false, false
-	data_node, budget_node := tape.NO_NODE, tape.NO_NODE
-	file_path, from_str, to_str := "", "", ""
+	inp := serve_input_fields_init(srv.o.dups)
+	has_to, has_indent := false, false
+	to_str := ""
 	indent := i8(2)
 	compact, sort_keys, ascii, tab := false, false, false, false
-	dups := srv.o.dups
 	seen: u32
-	sheet_opts: Serve_Sheet_Opts
 
 	defer {
-		delete(file_path, alloc)
-		delete(from_str, alloc)
+		serve_input_fields_destroy(&inp, alloc)
 		delete(to_str, alloc)
-		serve_sheet_opts_destroy(&sheet_opts, alloc)
 	}
 
 	for {
@@ -49,49 +47,12 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 		k, kok := decode_node_str(doc, ck, alloc)
 		if !kok { serve_write_error(w, id_raw, "INVALID_REQUEST", "invalid request key", alloc = alloc); return }
 		defer delete(k, alloc)
-		bit: u32
-		switch k {
-		case "id":        bit = 1 << 0
-		case "op":        bit = 1 << 1
-		case "data":      bit = 1 << 2
-		case "file":      bit = 1 << 3
-		case "from":      bit = 1 << 4
-		case "to":        bit = 1 << 5
-		case "indent":    bit = 1 << 6
-		case "compact":   bit = 1 << 7
-		case "sort_keys": bit = 1 << 8
-		case "ascii":     bit = 1 << 9
-		case "tab":       bit = 1 << 10
-		case "dups":      bit = 1 << 11
-		case "budget":    bit = 1 << 12
-		case:
-			if sm, sok := serve_try_parse_sheet_field(&sheet_opts, doc, k, cv, w, id_raw, alloc); sm {
-				if !sok { return }
-				continue
-			}
-			msg := fmt.aprintf("unknown field %q", k, allocator = alloc)
-			defer delete(msg, alloc)
-			serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
-			return
+		if cm, cok := serve_try_parse_common_field(&inp, doc, k, cv, w, id_raw, alloc, allow_sheet = true); cm {
+			if !cok { return }
+			continue
 		}
-		if (seen & bit) != 0 {
-			msg := fmt.aprintf("duplicate field %q", k, allocator = alloc)
-			defer delete(msg, alloc)
-			serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
-			return
-		}
-		seen |= bit
+		if _, cok := serve_claim_field(SERVE_CONVERT_FIELDS[:], &seen, k, w, id_raw, alloc); !cok { return }
 		switch k {
-		case "data":
-			has_data, data_node = true, cv
-		case "file":
-			s, sok := serve_field_str(doc, cv, "file", w, id_raw, alloc)
-			if !sok { return }
-			file_path, has_file = s, true
-		case "from":
-			s, sok := serve_field_str(doc, cv, "from", w, id_raw, alloc)
-			if !sok { return }
-			from_str, has_from = s, true
 		case "to":
 			s, sok := serve_field_str(doc, cv, "to", w, id_raw, alloc)
 			if !sok { return }
@@ -119,19 +80,13 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 			b, bok := serve_field_bool(doc, cv, "tab", w, id_raw, alloc)
 			if !bok { return }
 			tab = b
-		case "dups":
-			dv, dok := serve_field_dups(doc, cv, w, id_raw, alloc)
-			if !dok { return }
-			dups = dv
-		case "budget":
-			has_budget, budget_node = true, cv
 		}
 	}
 
-	eff_budget, bok := serve_resolve_budget(srv, doc, has_budget, budget_node, w, id_raw, alloc)
+	eff_budget, bok := serve_resolve_budget(srv, doc, inp.has_budget, inp.budget_node, w, id_raw, alloc)
 	if !bok { return }
 
-	from_spec, _, from_ok := serve_resolve_from_spec(has_from, from_str, has_file, file_path, false, "fmt" if is_fmt else "convert", w, id_raw, alloc)
+	from_spec, _, from_ok := serve_resolve_from_spec(inp.has_from, inp.from_str, inp.has_file, inp.file_path, false, "fmt" if is_fmt else "convert", w, id_raw, alloc)
 	if !from_ok { return }
 
 	to_spec := from_spec if is_fmt else engine.spec_of_id(.Json)
@@ -155,7 +110,7 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 		}
 	}
 
-	has_tab := (seen & (1 << 10)) != 0
+	has_tab := (seen & (1 << 5)) != 0
 	if compact && (has_indent || tab) {
 		serve_write_error(w, id_raw, "INVALID_REQUEST", `"compact" cannot be combined with "indent" or "tab"`, alloc = alloc)
 		return
@@ -198,11 +153,11 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 	balloc := locked_allocator_of(&bguard, alloc, eff_budget.memory)
 	defer locked_allocator_destroy(&bguard)
 
-	ro := tape.Options{budget = eff_budget, dups = dups, seed = tape.random_seed()}
+	ro := tape.Options{budget = eff_budget, dups = inp.dups, seed = tape.random_seed()}
 	if eff_budget.memory > 0 { ro.scratch = balloc }
-	if !serve_apply_sheet_opts(&sheet_opts, from_spec, nil, &ro, w, id_raw, alloc) { return }
+	if !serve_apply_sheet_opts(&inp.sheet_opts, from_spec, nil, &ro, w, id_raw, alloc) { return }
 
-	doc_h, dok := serve_acquire_doc(srv, doc, has_data, data_node, has_file, file_path, has_from, from_spec, true, ro, eff_budget, &bguard, w, id_raw, balloc, alloc)
+	doc_h, dok := serve_acquire_doc(srv, doc, inp.has_data, inp.data_node, inp.has_file, inp.file_path, inp.has_from, from_spec, true, ro, eff_budget, &bguard, w, id_raw, balloc, alloc)
 	if !dok { return }
 	defer serve_doc_handle_release(&doc_h, balloc)
 
@@ -250,12 +205,8 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 		return
 	}
 
-	sb := strings.builder_make(0, 96 + len(rendered), alloc)
-	defer strings.builder_destroy(&sb)
-	strings.write_byte(&sb, '{')
-	serve_write_id_prefix(&sb, id_raw)
-	strings.write_string(&sb, `"ok":true,"output":`)
+	sb := serve_ok_begin(id_raw, 32 + len(rendered), alloc)
+	strings.write_string(&sb, `"output":`)
 	write_json_escaped_string(&sb, string(rendered[:]))
-	strings.write_string(&sb, "}\n")
-	_ = serve_writer_send(w, transmute([]u8)strings.to_string(sb))
+	serve_ok_finish(w, &sb)
 }

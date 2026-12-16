@@ -2,6 +2,7 @@ package xml
 
 import "base:intrinsics"
 import "core:unicode/utf8"
+import "stury:lib/codec/markup"
 import "stury:lib/core/tape"
 import "stury:lib/ops/write"
 
@@ -201,7 +202,7 @@ put_open_and_attrs_escaped :: #force_no_inline proc(
 	attr_buf: ^[dynamic]u8,
 	name: string,
 	facts: []tape.Fact,
-	pairs: []Xml_Attr,
+	pairs: []markup.Attr_Pair,
 	attr_names: []u8,
 	self_close, ascii: bool,
 	allow_prolog := false,
@@ -304,7 +305,7 @@ put_open_and_attrs_escaped :: #force_no_inline proc(
 		}
 	}
 	for a in pairs {
-		aname := attr_name(attr_names, a)
+		aname := markup.attr_pair_name(attr_names, a)
 		if !is_attr_name(s, aname) || (track_dups && attr_already_emitted(s, aname)) {
 			return false
 		}

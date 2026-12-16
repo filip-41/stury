@@ -418,3 +418,87 @@ verbatim_root :: #force_inline proc "contextless" (
 	}
 	return doc.src[start:doc.root_close], true
 }
+
+// Estimates a bounded window end offset `win_end` (`pos < win_end <= n`) for `cap` records of average byte size `avg`,
+// returning `ok = false` only when `min_window > 0` and the estimated span is below `min_window`.
+concat_window_end :: #force_inline proc "contextless" (pos, n, index, avg: u64, cap: int, min_window: u64 = 0) -> (win_end: u64, ok: bool) {
+	rem := n - pos
+	if avg == 0 || u64(cap) > rem / avg { return n, min_window == 0 || rem >= min_window }
+	est := u64(cap) * avg
+	if min_window > 0 && est < min_window { return 0, false }
+	pad := est / 8 if index >= 64 else est / 3
+	target := rem if est >= rem - pad else est + pad
+	return n if target >= rem - rem / 4 else pos + target, true
+}
+
+@(private = "file")
+concat_prepare_local :: #force_inline proc "contextless" (lr: ^$R, src: []u8, opts: tape.Options, max_bytes: u64, chunk: ^tape.Record_Chunk, spec: $Spec, scratch: runtime.Allocator) {
+	lr^ = {}
+	lr.records = {src = src[:chunk.hi], opts = opts, framing = .Concatenated, pos = chunk.lo, at = .Open, max_bytes = max_bytes}
+	lr.opts.runner, lr.opts.scratch = nil, scratch
+	lr.spec, lr.steps = spec, tape.read_steps(lr.opts)
+}
+
+// Shared parallel `.Concatenated` record find driver for binary formats (`cbor`, `msgpack`).
+records_find_concat_parallel :: proc(
+	r: ^$R, format: ^tape.Format, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, cap: int,
+	$S: $Spec, read: tape.Read_Options, caller: runtime.Allocator, plan_window: build.Plan_Window,
+	$find_one: proc(lr: ^R, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, read: tape.Read_Options, alloc: runtime.Allocator) -> int,
+) -> (int, bool) {
+	Find_Data :: struct { src: []u8, opts: tape.Options, max_bytes: u64, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, read: tape.Read_Options }
+	run_worker :: proc(data: rawptr, fw: ^build.Find_Worker) {
+		d := (^Find_Data)(data)
+		lr: R = ---
+		for {
+			k, ok := build.find_worker_next(fw)
+			if !ok { return }
+			chunk := &fw.chunks[k]
+			if chunk.astray || chunk.limit == 0 { chunk.end_pos = chunk.lo; continue }
+			concat_prepare_local(&lr, d.src, d.opts, d.max_bytes, chunk, S, fw.scratch)
+			chunk.done = find_one(&lr, d.path, d.out[chunk.offset:][:chunk.limit], d.answers[chunk.offset:][:chunk.limit], d.read, fw.alloc)
+			chunk.end_pos, chunk.fatal = lr.pos, lr.err
+		}
+	}
+	fd := Find_Data{r.src, r.opts, r.max_bytes, path, out, answers, read}
+	return build.records_find_chunks(r, format, path, 0, cap, caller, &fd, nil, nil, run_worker, plan_window)
+}
+
+// Shared parallel `.Concatenated` record scan driver for binary formats (`cbor`, `msgpack`).
+records_scan_concat_parallel :: proc(
+	r: ^$R, format: ^tape.Format, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, cap: int,
+	$S: $Spec, read: tape.Read_Options, caller: runtime.Allocator, plan_window: build.Plan_Window, whole_fast: bool,
+	$scan_one: proc(lr: ^R, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, read: tape.Read_Options, backing, batch_alloc: runtime.Allocator, lent: ^[]tape.Node) -> int,
+	whole_fn: proc(src: []u8, opts: tape.Options, max_bytes: u64, block: ^tape.Record_Block, blk_alloc, batch_alloc, scratch: runtime.Allocator, chunks: []tape.Record_Chunk, cursor: ^uint, out: []tape.Record, docs: []tape.Document) = nil,
+) -> (int, bool) {
+	Whole_Fn :: proc(src: []u8, opts: tape.Options, max_bytes: u64, block: ^tape.Record_Block, blk_alloc, batch_alloc, scratch: runtime.Allocator, chunks: []tape.Record_Chunk, cursor: ^uint, out: []tape.Record, docs: []tape.Document)
+	Scan_Data :: struct { src: []u8, opts: tape.Options, max_bytes: u64, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, read: tape.Read_Options, whole_fast: bool, whole_fn: Whole_Fn }
+	run_worker :: proc(data: rawptr, sw: ^build.Scan_Worker, wid: int) {
+		d := (^Scan_Data)(data)
+		block := &sw.blocks[wid].block
+		if d.whole_fast && d.whole_fn != nil {
+			opts := d.opts
+			opts.runner, opts.scratch = nil, sw.scratch
+			scratch := sw.scratch if sw.scratch.procedure != nil else block.backing
+			d.whole_fn(d.src, opts, d.max_bytes, block, tape.record_block_allocator(block), sw.batch_alloc, scratch, sw.chunks, &sw.claim.cursor, d.out, d.docs)
+			return
+		}
+		lr: R = ---
+		inited := false
+		lent: []tape.Node
+		for {
+			k, ok := build.scan_worker_next(sw)
+			if !ok { break }
+			chunk := &sw.chunks[k]
+			if chunk.astray || chunk.limit == 0 { chunk.end_pos = chunk.lo; continue }
+			saved_block := lr.block if inited else block^
+			concat_prepare_local(&lr, d.src, d.opts, d.max_bytes, chunk, S, sw.scratch)
+			lr.block = saved_block
+			inited = true
+			chunk.done = scan_one(&lr, d.demand, d.out[chunk.offset:][:chunk.limit], d.docs[chunk.offset:][:chunk.limit], d.read, block.backing, sw.batch_alloc, &lent)
+			chunk.end_pos, chunk.fatal = lr.pos, lr.err
+		}
+		if inited { block^ = lr.block }
+	}
+	sd := Scan_Data{r.src, r.opts, r.max_bytes, demand, out, docs, read, whole_fast, whole_fn}
+	return build.records_scan_chunks(r, format, demand, docs, 0, cap, caller, &sd, nil, nil, run_worker, plan_window, whole_fast)
+}

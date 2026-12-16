@@ -301,6 +301,24 @@ text_slice :: proc(h: ^Heap, v: Value, from, to: int) -> (res: Value, status: St
 	return text_value(h, s[lo:hi])
 }
 
+// Byte range `[lo_b, hi_b)` covering runes `[lo_r, hi_r)` of UTF-8 string `s`, clamped to `len(s)`.
+rune_byte_range :: proc "contextless" (s: string, lo_r, hi_r: int) -> (lo_b, hi_b: int) {
+	idx := 0
+	lo_b = len(s)
+	hi_b = len(s)
+	for _, off in s {
+		if idx == lo_r {
+			lo_b = off
+		}
+		if idx == hi_r {
+			hi_b = off
+			return lo_b, hi_b
+		}
+		idx += 1
+	}
+	return lo_b, hi_b
+}
+
 // `s` repeated `n` times, `n` at least 1.
 @(require_results)
 text_repeat :: proc(h: ^Heap, v: Value, n: int) -> (res: Value, status: Status) {

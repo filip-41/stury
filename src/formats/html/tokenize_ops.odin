@@ -49,7 +49,7 @@ flush :: proc "contextless" (t: ^Tokenizer($H, $STREAM), $on: proc "contextless"
 	case .Html:    t.in_foreign = false
 	}
 	when STREAM {
-		t.save_err_len = len(t.h.errors)
+		t.save_err_len = stream_err_len(t.h)
 		t.save_judged = t.judged
 	}
 	return false
@@ -75,7 +75,7 @@ emit :: proc "contextless" (t: ^Tokenizer($H, $STREAM), $on: proc "contextless" 
 	}
 	when STREAM {
 		t.esc_lo = max(u64)
-		t.save_err_len = len(t.h.errors)
+		t.save_err_len = stream_err_len(t.h)
 		t.save_judged = t.judged
 	}
 	return false

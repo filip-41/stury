@@ -77,7 +77,7 @@ dump :: #force_inline proc(
 	if m == nil || v == nil { return nil, model.Model_Error{kind = .Bad_Option, want = {text = "value"}} }
 	if werr := check_cbor_write_opts(u8(spec), wopts); werr != nil { return nil, werr }
 	if (spec != .Cbor && spec != .Preferred) || wopts.sort_keys || wopts.node != tape.ROOT {
-		return model.dump(m, v, DUMP_WRITERS[spec], opts, wopts, sink, allocator)
+		return model.dump_out(m, v, u8(spec), write_out, opts, wopts, sink, allocator)
 	}
 	return dump_raw(model.model_view(m), rawptr(v), {}, spec, opts, sink, allocator)
 }
@@ -93,26 +93,10 @@ dump_to :: #force_inline proc(
 	if m == nil || v == nil { return model.Model_Error{kind = .Bad_Option, want = {text = "value"}} }
 	if werr := check_cbor_write_opts(u8(spec), wopts); werr != nil { return werr }
 	if (spec != .Cbor && spec != .Preferred) || wopts.sort_keys || wopts.node != tape.ROOT {
-		return model.dump_stream(w, m, v, DUMP_SINK_WRITERS[spec], opts, wopts, sink, allocator)
+		return model.dump_to_out(w, m, v, u8(spec), write_out, opts, wopts, sink, allocator)
 	}
 	_, err := dump_raw(model.model_view(m), rawptr(v), w, spec, opts, sink, allocator)
 	return err
-}
-
-@(private = "file", rodata)
-DUMP_WRITERS := [Spec]model.Format_Write_Proc{
-	.Cbor          = proc(doc: ^tape.Document, opts: Write_Options, a: runtime.Allocator) -> ([]u8, tape.Facts, Write_Error) { return write.to_buffer(doc, u8(Spec.Cbor), opts, a, write_out) },
-	.Preferred     = proc(doc: ^tape.Document, opts: Write_Options, a: runtime.Allocator) -> ([]u8, tape.Facts, Write_Error) { return write.to_buffer(doc, u8(Spec.Preferred), opts, a, write_out) },
-	.Deterministic = proc(doc: ^tape.Document, opts: Write_Options, a: runtime.Allocator) -> ([]u8, tape.Facts, Write_Error) { return write.to_buffer(doc, u8(Spec.Deterministic), opts, a, write_out) },
-	.Length_First  = proc(doc: ^tape.Document, opts: Write_Options, a: runtime.Allocator) -> ([]u8, tape.Facts, Write_Error) { return write.to_buffer(doc, u8(Spec.Length_First), opts, a, write_out) },
-}
-
-@(private = "file", rodata)
-DUMP_SINK_WRITERS := [Spec]model.Format_Write_To_Proc{
-	.Cbor          = proc(w: io.Writer, doc: ^tape.Document, opts: Write_Options, a: runtime.Allocator) -> (tape.Facts, Write_Error) { return write.to_sink(w, doc, u8(Spec.Cbor), opts, a, write_out) },
-	.Preferred     = proc(w: io.Writer, doc: ^tape.Document, opts: Write_Options, a: runtime.Allocator) -> (tape.Facts, Write_Error) { return write.to_sink(w, doc, u8(Spec.Preferred), opts, a, write_out) },
-	.Deterministic = proc(w: io.Writer, doc: ^tape.Document, opts: Write_Options, a: runtime.Allocator) -> (tape.Facts, Write_Error) { return write.to_sink(w, doc, u8(Spec.Deterministic), opts, a, write_out) },
-	.Length_First  = proc(w: io.Writer, doc: ^tape.Document, opts: Write_Options, a: runtime.Allocator) -> (tape.Facts, Write_Error) { return write.to_sink(w, doc, u8(Spec.Length_First), opts, a, write_out) },
 }
 
 @(private = "file")

@@ -74,67 +74,6 @@ classify_unspelled_text_number :: #force_no_inline proc "contextless" (src: []u8
 	return .Int, neg, true
 }
 
-// Fast classification of short unheld RFC 8259 ASCII decimal numbers during schema inference, avoiding
-// full float/int parsing when only `.Int`/`.Float` and negative-integer sign matter.
-// - On spelled tokens (`t.spelling != 0`), uses pre-scanned `number_digits(t.spelling)` with zero
-//   reads from `src` for non-negative integers (`1..=18` digits) and non-saturated fractions
-//   (`1..=30` integer digits, `1..=30` fraction digits, guaranteed `< 10^30` and `<= 60 <= MAX_NUMBER_DIGITS`).
-// - On unspelled tokens (`t.spelling == 0`), scans `1..=18`-byte ASCII decimals directly.
-// - Returns `is_neg = true` iff `kind == .Int` and the integer value is strictly negative (`< 0`;
-//   `"-0"` parses as `i64(0)`, so `is_neg == false`).
-// - Returns `ok = false` for exponents, 19+ digit integers, saturated digit counts, non-decimal kinds,
-//   or invalid/out-of-range spans; callers fall back to `node_number`.
-@(require_results)
-classify_short_text_number :: #force_inline proc "contextless" (src: []u8, t: Node) -> (kind: spell.Number_Kind, is_neg: bool, ok: bool) #no_bounds_check {
-	if t.kind != .Number {
-		return {}, false, false
-	}
-	sp := t.spelling
-	if intrinsics.expect(sp != 0, true) {
-		if intrinsics.expect(sp & (NUMBER_KIND | NUMBER_EXP | NUMBER_POINT) == 0, true) {
-			idig, fdig := number_digits(sp)
-			if fdig == 0 {
-				if intrinsics.expect(uint(idig - 1) < 18, true) {
-					if intrinsics.expect(int(t.n) == idig, true) {
-						return .Int, false, true
-					}
-					if int(t.n) == idig + 1 && t.lo + u64(t.n) <= u64(len(src)) && src[t.lo] == '-' {
-						// `"-0"` parses as `i64(0)`, which is non-negative (`i64(0) < 0` is false).
-						return .Int, t.n != 2 || src[t.lo + 1] != '0', true
-					}
-				}
-			} else if intrinsics.expect(uint(idig - 1) < 30 && fdig < 31, true) {
-				return .Float, false, true
-			}
-		}
-		return {}, false, false
-	}
-	return classify_unspelled_text_number(src, t)
-}
-
-// Classifies number node `at` of `doc` into its `spell.Number_Kind` and strictly-negative-int flag,
-// using `classify_short_text_number` when `fast_text_num` is true and falling back to `node_number`.
-@(require_results)
-classify_number :: #force_inline proc "contextless" (
-	doc: ^Document,
-	at: Node_Index,
-	fast_text_num: bool,
-) -> (kind: spell.Number_Kind, is_neg: bool, ok: bool) #no_bounds_check {
-	if at == NO_NODE || uint(at) >= uint(len(doc.nodes)) {
-		return {}, false, false
-	}
-	if fast_text_num {
-		if nk, neg, fast_ok := classify_short_text_number(doc.src, doc.nodes[at]); fast_ok {
-			return nk, neg, true
-		}
-	}
-	num, nok := node_number(doc, at)
-	if !nok {
-		return {}, false, false
-	}
-	return num.kind, num.kind == .Int && i64(num.bits) < 0, true
-}
-
 // Widens `cur` with a classified number (`kind`, `is_neg`). Returns `ok = false` for `.Wide`.
 @(require_results)
 widen_number_domain :: #force_inline proc "contextless" (
@@ -213,23 +152,4 @@ widen_number_node :: #force_inline proc "contextless" (
 		}
 	}
 	return widen_number_slow(cur, doc, at)
-}
-
-// Classifies number node `at` of `doc` and widens `cur`. Returns `ok = false` on invalid index,
-// non-number node, decode failure, or `.Wide`.
-@(require_results)
-widen_number :: #force_inline proc "contextless" (
-	cur: Number_Domain,
-	doc: ^Document,
-	at: Node_Index,
-	fast_text_num: bool,
-) -> (next: Number_Domain, ok: bool) #no_bounds_check {
-	if at == NO_NODE || uint(at) >= uint(len(doc.nodes)) {
-		return cur, false
-	}
-	t := doc.nodes[at]
-	if t.kind != .Number {
-		return cur, false
-	}
-	return widen_number_node(cur, doc, doc.src, at, t, fast_text_num)
 }

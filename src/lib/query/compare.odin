@@ -228,27 +228,57 @@ compare_keys :: proc(h: ^Heap, f: ^Compare_Frame) -> (res: int, status: Status) 
 
 @(require_results)
 equal :: #force_inline proc(h: ^Heap, a, b: Value) -> (res: bool, status: Status) {
+	return equal_impl(h, a, b, false)
+}
+
+// Structural equality with grouping semantics: `NaN == NaN` and `Absent == Null` at every nesting level.
+@(require_results)
+equal_group :: #force_inline proc(h: ^Heap, a, b: Value) -> (res: bool, status: Status) {
+	return equal_impl(h, a, b, true)
+}
+
+@(private = "file")
+equal_impl :: #force_inline proc(h: ^Heap, a, b: Value, $group_eq: bool) -> (res: bool, status: Status) {
 	if h.err.kind != .None {
-		return equal_after_error(h, a, b)
+		return equal_after_error(h, a, b, group_eq)
 	}
-	res, status = equal_walk(h, a, b)
+	res, status = equal_walk(h, a, b, group_eq)
+	when group_eq {
+		if h.tainted {
+			return false, .Error
+		}
+	}
 	if status == .Ok && h.err.kind == .Memory {
 		return false, .Error
 	}
 	return
 }
 
-// `equal` while `h` holds an earlier call's error, which a memory failure of this call replaces.
+// `equal` / `equal_group` while `h` holds an earlier call's error, which a memory failure of this call replaces.
 @(private = "file", cold)
-equal_after_error :: proc(h: ^Heap, a, b: Value) -> (res: bool, status: Status) {
+equal_after_error :: proc(h: ^Heap, a, b: Value, $group_eq: bool) -> (res: bool, status: Status) {
 	earlier := take_error(h)
 	defer keep_earlier_error(h, &earlier)
-	return equal(h, a, b)
+	res, status = equal_walk(h, a, b, group_eq)
+	when group_eq {
+		if h.tainted {
+			return false, .Error
+		}
+	}
+	if status == .Ok && h.err.kind == .Memory {
+		return false, .Error
+	}
+	return
 }
 
 @(private = "file")
-equal_walk :: proc(h: ^Heap, a, b: Value) -> (res: bool, status: Status) #no_bounds_check {
-	same, open := equal_head(h, a, b)
+equal_walk :: proc(h: ^Heap, a, b: Value, $group_eq: bool) -> (res: bool, status: Status) #no_bounds_check {
+	same, open := equal_head(h, a, b, group_eq)
+	when group_eq {
+		if h.tainted {
+			return false, .Error
+		}
+	}
 	if !open {
 		return same, .Ok
 	}
@@ -257,7 +287,7 @@ equal_walk :: proc(h: ^Heap, a, b: Value) -> (res: bool, status: Status) #no_bou
 		if (ba.flags | bb.flags) & BLOCK_HAS_CONTAINER == 0 {
 			xs, ys := array_items(ba), array_items(bb)
 			for i in 0 ..< len(xs) {
-				if eq, _ := equal_head(h, xs[i], ys[i]); !eq {
+				if eq, _ := equal_head(h, xs[i], ys[i], group_eq); !eq {
 					return false, .Ok
 				}
 			}
@@ -267,12 +297,13 @@ equal_walk :: proc(h: ^Heap, a, b: Value) -> (res: bool, status: Status) #no_bou
 		ba, bb := (^Object_Block)(a.p), (^Object_Block)(b.p)
 		if (ba.flags | bb.flags) & BLOCK_HAS_CONTAINER == 0 {
 			entries_b := object_entries(bb)
-			for e in object_entries(ba) {
-				j := find_key(bb, text_of(e.key))
+			for e, i in object_entries(ba) {
+				ks := text_of(e.key)
+				j := i if text_of(entries_b[i].key) == ks else find_key(bb, ks)
 				if j < 0 {
 					return false, .Ok
 				}
-				if eq, _ := equal_head(h, e.value, entries_b[j].value); !eq {
+				if eq, _ := equal_head(h, e.value, entries_b[j].value, group_eq); !eq {
 					return false, .Ok
 				}
 			}
@@ -366,7 +397,12 @@ equal_walk :: proc(h: ^Heap, a, b: Value) -> (res: bool, status: Status) #no_bou
 					if small_stack_len(&st) > limit {
 						return false, fail(h, .Depth, .Equal)
 					}
-					same, open = equal_head(h, e.value, eb[idx].value)
+					same, open = equal_head(h, e.value, eb[idx].value, group_eq)
+					when group_eq {
+						if h.tainted {
+							return false, .Error
+						}
+					}
 					if open {
 						push_eq(h, &st, retain(e.value), retain(eb[idx].value)) or_return
 						continue
@@ -418,14 +454,14 @@ equal_walk :: proc(h: ^Heap, a, b: Value) -> (res: bool, status: Status) #no_bou
 					}
 					yv := eb[idx].value
 					if vt.kind <= .Plain && vt.spelling & tape.SPELLING_DECODE == 0 {
-						same, _ = equal_head(h, Value{p = d, n = u32(val_at), kind = .Node}, yv)
+						same, _ = equal_head(h, Value{p = d, n = u32(val_at), kind = .Node}, yv, group_eq)
 						if !same {
 							return false, .Ok
 						}
 						continue
 					}
 					xv := node_value(h, d, val_at) or_return
-					same, open = equal_head(h, xv, yv)
+					same, open = equal_head(h, xv, yv, group_eq)
 					if open {
 						push_eq(h, &st, xv, retain(yv)) or_return
 						pushed = true
@@ -485,7 +521,14 @@ equal_walk :: proc(h: ^Heap, a, b: Value) -> (res: bool, status: Status) #no_bou
 			release(h, y)
 			return false, fail(h, .Depth, .Equal)
 		}
-		same, open = equal_head(h, x, y)
+		same, open = equal_head(h, x, y, group_eq)
+		when group_eq {
+			if h.tainted {
+				release(h, x)
+				release(h, y)
+				return false, .Error
+			}
+		}
 		if open {
 			push_eq(h, &st, x, y) or_return
 			continue
@@ -500,41 +543,58 @@ equal_walk :: proc(h: ^Heap, a, b: Value) -> (res: bool, status: Status) #no_bou
 }
 
 @(private = "file")
-equal_head :: proc(h: ^Heap, a, b: Value) -> (same, open: bool) {
+equal_head :: proc(h: ^Heap, a, b: Value, $group_eq: bool) -> (same, open: bool) {
+	when group_eq {
+		an, bn := is_null_or_absent(a), is_null_or_absent(b)
+		if an || bn {
+			return an && bn, false
+		}
+	}
 	ta, tb := type_of(a), type_of(b)
 	if ta != tb {
 		return false, false
 	}
 	#partial switch ta {
-	case .Number: return numbers_equal(h, a, b), false
+	case .Number:
+		when group_eq {
+			na, nb := is_nan_value(a), is_nan_value(b)
+			if na || nb {
+				return na && nb, false
+			}
+		}
+		return numbers_equal(h, a, b), false
 	case .String: return text_of(a) == text_of(b), false
 	case .Bytes:
 		x, y := bytes_of(a), bytes_of(b)
 		return len(x) == len(y) && (len(x) == 0 || runtime.memory_compare(raw_data(x), raw_data(y), len(x)) == 0), false
 	case .Array, .Object:
 		if a.kind == b.kind && a.p == b.p {
-			if a.kind == .Array {
-				ba := (^Array_Block)(a.p)
-				if ba.flags & BLOCK_HAS_CONTAINER == 0 {
-					for x in array_items(ba) {
-						if x.kind == .Double && x.f != x.f {
-							return false, false
+			when group_eq {
+				return true, false
+			} else {
+				if a.kind == .Array {
+					ba := (^Array_Block)(a.p)
+					if ba.flags & BLOCK_HAS_CONTAINER == 0 {
+						for x in array_items(ba) {
+							if x.kind == .Double && x.f != x.f {
+								return false, false
+							}
 						}
+						return true, false
 					}
-					return true, false
-				}
-				return true, ba.len > 0
-			} else if a.kind == .Object {
-				ba := (^Object_Block)(a.p)
-				if ba.flags & BLOCK_HAS_CONTAINER == 0 {
-					for e in object_entries(ba) {
-						if e.value.kind == .Double && e.value.f != e.value.f {
-							return false, false
+					return true, ba.len > 0
+				} else if a.kind == .Object {
+					ba := (^Object_Block)(a.p)
+					if ba.flags & BLOCK_HAS_CONTAINER == 0 {
+						for e in object_entries(ba) {
+							if e.value.kind == .Double && e.value.f != e.value.f {
+								return false, false
+							}
 						}
+						return true, false
 					}
-					return true, false
+					return true, ba.len > 0
 				}
-				return true, ba.len > 0
 			}
 		}
 		na := length_of(h, a)

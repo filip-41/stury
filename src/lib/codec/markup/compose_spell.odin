@@ -52,7 +52,8 @@ Spell_Frame :: struct {
 
 // True for `xmlns` and `xmlns:*` namespace binding attribute names.
 is_xmlns_attr :: proc "contextless" (name: string) -> bool {
-	return name == "xmlns" || (len(name) > 6 && name[:6] == "xmlns:")
+	_, ok := xmlns_prefix(name)
+	return ok
 }
 
 @(private = "file")

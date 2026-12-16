@@ -29,12 +29,13 @@ explain_print_file_policy :: proc(stderr_w: io.Writer, path: string, fp: ^File_P
 		fmt_name = e.name
 	}
 	fmt.wprintf(stderr_w, "%s: format=%s", disp, fmt_name)
-	if fp.yaml_set {
-		ys := YAML_SCHEMA_CHOICES[int(fp.yaml_schema)] if int(fp.yaml_schema) < len(YAML_SCHEMA_CHOICES) else "core"
+	fo := &fp.opts
+	if fo.yaml_schema_set {
+		ys := YAML_SCHEMA_CHOICES[int(fo.yaml_schema)] if int(fo.yaml_schema) < len(YAML_SCHEMA_CHOICES) else "core"
 		fmt.wprintf(stderr_w, ", yaml_schema=%s", ys)
 	}
-	if fp.xml_arrays != .Auto {
-		xa := XML_ARRAYS_CHOICES[int(fp.xml_arrays)] if int(fp.xml_arrays) < len(XML_ARRAYS_CHOICES) else "auto"
+	if fo.xml_arrays != .Auto {
+		xa := XML_ARRAYS_CHOICES[int(fo.xml_arrays)] if int(fo.xml_arrays) < len(XML_ARRAYS_CHOICES) else "auto"
 		fmt.wprintf(stderr_w, ", xml_arrays=%s", xa)
 	}
 	if fp.schema_display != "" {
@@ -42,22 +43,22 @@ explain_print_file_policy :: proc(stderr_w: io.Writer, path: string, fp: ^File_P
 	} else if !for_fmt {
 		fmt.wprint(stderr_w, ", schema=none")
 	}
-	if fp.dups != .Default {
-		ds := DUPS_CHOICES[int(fp.dups)] if int(fp.dups) < len(DUPS_CHOICES) else "default"
+	if fo.dups != .Default {
+		ds := DUPS_CHOICES[int(fo.dups)] if int(fo.dups) < len(DUPS_CHOICES) else "default"
 		fmt.wprintf(stderr_w, ", dups=%s", ds)
 	}
-	if fp.encoding != .Auto {
-		fmt.wprintf(stderr_w, ", encoding=%s", engine.encoding_name(fp.encoding))
+	if fo.encoding != .Auto {
+		fmt.wprintf(stderr_w, ", encoding=%s", engine.encoding_name(fo.encoding))
 	}
 	if for_fmt {
-		if fp.compact {
+		if fo.compact {
 			fmt.wprint(stderr_w, ", compact=true")
-		} else if fp.tab {
+		} else if fo.tab {
 			fmt.wprint(stderr_w, ", tab=true")
 		} else {
-			fmt.wprintf(stderr_w, ", indent=%d", fp.indent)
+			fmt.wprintf(stderr_w, ", indent=%d", fo.indent)
 		}
-		if fp.sort_keys {
+		if fo.sort_keys {
 			fmt.wprint(stderr_w, ", sort_keys=true")
 		}
 	}
@@ -352,21 +353,48 @@ cfg_write_json_str_array :: proc(sb: ^strings.Builder, items: []string) {
 }
 
 @(private = "file", optimization_mode = "favor_size")
-emit_cfg_defaults :: proc(em: ^Cfg_Emitter, d: ^Compiled_Defaults) {
+emit_cfg_read_opts :: proc(em: ^Cfg_Emitter, ro: ^Compiled_Read_Opts) {
 	ch_buf: [2]u8
-	if d.has_dups { cfg_emit_str(em, "dups", DUPS_CHOICES[int(d.dups)]) }
-	if d.has_yaml_schema { cfg_emit_str(em, "yaml_schema", YAML_SCHEMA_CHOICES[int(d.yaml_schema)]) }
-	if d.has_xml_arrays { cfg_emit_str(em, "xml_arrays", XML_ARRAYS_CHOICES[int(d.xml_arrays)]) }
-	if d.has_unread_entities { cfg_emit_bool(em, "unread_entities", d.unread_entities) }
-	if d.has_non_finite { cfg_emit_bool(em, "non_finite", d.non_finite) }
-	if d.has_infer { cfg_emit_bool(em, "infer", d.infer) }
-	if d.has_delimiter { cfg_emit_str(em, "delimiter", format_cfg_byte(d.delimiter, &ch_buf)) }
-	if d.has_comment { cfg_emit_str(em, "comment", format_cfg_byte(d.comment, &ch_buf)) }
-	if d.has_no_header { cfg_emit_bool(em, "no_header", d.no_header) }
-	if d.has_ragged { cfg_emit_bool(em, "ragged", d.ragged) }
-	if d.has_lazy_quotes { cfg_emit_bool(em, "lazy_quotes", d.lazy_quotes) }
-	if d.has_encoding { cfg_emit_str(em, "encoding", engine.encoding_name(d.encoding)) }
-	if d.has_encoding_lossy { cfg_emit_bool(em, "encoding_lossy", d.encoding_lossy) }
+	if ro.has_dups { cfg_emit_str(em, "dups", DUPS_CHOICES[int(ro.dups)]) }
+	if ro.has_yaml_schema { cfg_emit_str(em, "yaml_schema", YAML_SCHEMA_CHOICES[int(ro.yaml_schema)]) }
+	if ro.has_xml_arrays { cfg_emit_str(em, "xml_arrays", XML_ARRAYS_CHOICES[int(ro.xml_arrays)]) }
+	if ro.has_unread_entities { cfg_emit_bool(em, "unread_entities", ro.unread_entities) }
+	if ro.has_non_finite { cfg_emit_bool(em, "non_finite", ro.non_finite) }
+	if ro.has_infer { cfg_emit_bool(em, "infer", ro.infer) }
+	if ro.has_delimiter { cfg_emit_str(em, "delimiter", format_cfg_byte(ro.delimiter, &ch_buf)) }
+	if ro.has_comment { cfg_emit_str(em, "comment", format_cfg_byte(ro.comment, &ch_buf)) }
+	if ro.has_no_header { cfg_emit_bool(em, "no_header", ro.no_header) }
+	if ro.has_ragged { cfg_emit_bool(em, "ragged", ro.ragged) }
+	if ro.has_lazy_quotes { cfg_emit_bool(em, "lazy_quotes", ro.lazy_quotes) }
+	if ro.has_encoding { cfg_emit_str(em, "encoding", engine.encoding_name(ro.encoding)) }
+	if ro.has_encoding_lossy { cfg_emit_bool(em, "encoding_lossy", ro.encoding_lossy) }
+}
+
+@(private = "file", optimization_mode = "favor_size")
+emit_cfg_schema_opts :: proc(em: ^Cfg_Emitter, so: ^Compiled_Schema_Opts) {
+	if so.has_schema_ref { cfg_emit_str(em, "schema_ref", so.schema_ref) }
+	if so.has_schema_draft { cfg_emit_str(em, "schema_draft", SCHEMA_DRAFT_CHOICES[int(so.schema_draft)]) }
+	if so.has_format_assert { cfg_emit_bool(em, "format_assert", so.format_assert) }
+}
+
+@(private = "file", optimization_mode = "favor_size")
+emit_cfg_fmt_opts :: proc(em: ^Cfg_Emitter, fo: ^Compiled_Fmt_Opts) {
+	ch_buf: [2]u8
+	if fo.has_indent { cfg_emit_u64(em, "indent", u64(fo.indent)) }
+	if fo.has_tab { cfg_emit_bool(em, "tab", fo.tab) }
+	if fo.has_compact { cfg_emit_bool(em, "compact", fo.compact) }
+	if fo.has_sort_keys { cfg_emit_bool(em, "sort_keys", fo.sort_keys) }
+	if fo.has_ascii { cfg_emit_bool(em, "ascii", fo.ascii) }
+	if fo.has_out_delimiter { cfg_emit_str(em, "out_delimiter", format_cfg_byte(fo.out_delimiter, &ch_buf)) }
+	if fo.has_out_comment { cfg_emit_str(em, "out_comment", format_cfg_byte(fo.out_comment, &ch_buf)) }
+	if fo.has_out_no_header { cfg_emit_bool(em, "out_no_header", fo.out_no_header) }
+	if fo.has_crlf { cfg_emit_bool(em, "crlf", fo.crlf) }
+	if fo.has_grow_header { cfg_emit_bool(em, "grow_header", fo.grow_header) }
+}
+
+@(private = "file", optimization_mode = "favor_size")
+emit_cfg_defaults :: proc(em: ^Cfg_Emitter, d: ^Compiled_Defaults) {
+	emit_cfg_read_opts(em, &d.read)
 	if d.has_color { cfg_emit_str(em, "color", COLOR_CHOICES[int(d.color)]) }
 	if em.mode == .Json && len(d.lib_dirs) > 0 { cfg_emit_str_list(em, "lib_dirs", d.lib_dirs) }
 	if d.has_threads { cfg_emit_u64(em, "threads", u64(d.threads)) }
@@ -383,9 +411,7 @@ emit_cfg_check :: proc(em: ^Cfg_Emitter, ck: ^Compiled_Check) {
 	if ck.has_report { cfg_emit_str(em, "report", REPORT_CHOICES[int(ck.report)]) }
 	if ck.has_baseline { cfg_emit_str(em, "baseline", ck.baseline) }
 	if ck.has_max_errors { cfg_emit_u64(em, "max_errors", u64(ck.max_errors)) }
-	if ck.has_schema_ref { cfg_emit_str(em, "schema_ref", ck.schema_ref) }
-	if ck.has_schema_draft { cfg_emit_str(em, "schema_draft", SCHEMA_DRAFT_CHOICES[int(ck.schema_draft)]) }
-	if ck.has_format_assert { cfg_emit_bool(em, "format_assert", ck.format_assert) }
+	emit_cfg_schema_opts(em, &ck.schema_opts)
 	if em.mode == .Json && len(ck.redact) > 0 { cfg_emit_str_list(em, "redact", ck.redact) }
 	if ck.has_skip_bad { cfg_emit_bool(em, "skip_bad", ck.skip_bad) }
 	if em.mode != .Json && len(ck.redact) > 0 { cfg_emit_str_list(em, "redact", ck.redact) }
@@ -393,23 +419,12 @@ emit_cfg_check :: proc(em: ^Cfg_Emitter, ck: ^Compiled_Check) {
 
 @(private = "file", optimization_mode = "favor_size")
 emit_cfg_fmt :: proc(em: ^Cfg_Emitter, fm: ^Compiled_Fmt) {
-	ch_buf: [2]u8
-	if fm.has_indent { cfg_emit_u64(em, "indent", u64(fm.indent)) }
-	if fm.has_tab { cfg_emit_bool(em, "tab", fm.tab) }
-	if fm.has_compact { cfg_emit_bool(em, "compact", fm.compact) }
-	if fm.has_sort_keys { cfg_emit_bool(em, "sort_keys", fm.sort_keys) }
-	if fm.has_ascii { cfg_emit_bool(em, "ascii", fm.ascii) }
-	if fm.has_out_delimiter { cfg_emit_str(em, "out_delimiter", format_cfg_byte(fm.out_delimiter, &ch_buf)) }
-	if fm.has_out_comment { cfg_emit_str(em, "out_comment", format_cfg_byte(fm.out_comment, &ch_buf)) }
-	if fm.has_out_no_header { cfg_emit_bool(em, "out_no_header", fm.out_no_header) }
-	if fm.has_crlf { cfg_emit_bool(em, "crlf", fm.crlf) }
-	if fm.has_grow_header { cfg_emit_bool(em, "grow_header", fm.grow_header) }
+	emit_cfg_fmt_opts(em, &fm.fmt_opts)
 	if fm.has_report { cfg_emit_str(em, "report", REPORT_CHOICES[int(fm.report)]) }
 }
 
 @(private = "file", optimization_mode = "favor_size")
 emit_cfg_rule :: proc(em: ^Cfg_Emitter, r: ^Compiled_Rule) {
-	ch_buf: [2]u8
 	cfg_emit_str_list(em, "files", r.files_raw)
 	if len(r.exclude_raw) > 0 { cfg_emit_str_list(em, "exclude", r.exclude_raw) }
 	if r.has_format { cfg_emit_str(em, "format", r.format_name) }
@@ -420,34 +435,11 @@ emit_cfg_rule :: proc(em: ^Cfg_Emitter, r: ^Compiled_Rule) {
 			cfg_emit_str(em, "schema", r.schema_raw if r.schema_path != "" else "<cleared>")
 		}
 	}
-	if r.has_schema_ref { cfg_emit_str(em, "schema_ref", r.schema_ref) }
-	if r.has_schema_draft { cfg_emit_str(em, "schema_draft", SCHEMA_DRAFT_CHOICES[int(r.schema_draft)]) }
-	if r.has_format_assert { cfg_emit_bool(em, "format_assert", r.format_assert) }
-	if r.has_dups { cfg_emit_str(em, "dups", DUPS_CHOICES[int(r.dups)]) }
-	if r.has_yaml_schema { cfg_emit_str(em, "yaml_schema", YAML_SCHEMA_CHOICES[int(r.yaml_schema)]) }
-	if r.has_xml_arrays { cfg_emit_str(em, "xml_arrays", XML_ARRAYS_CHOICES[int(r.xml_arrays)]) }
-	if r.has_unread_entities { cfg_emit_bool(em, "unread_entities", r.unread_entities) }
-	if r.has_non_finite { cfg_emit_bool(em, "non_finite", r.non_finite) }
-	if r.has_infer { cfg_emit_bool(em, "infer", r.infer) }
-	if r.has_delimiter { cfg_emit_str(em, "delimiter", format_cfg_byte(r.delimiter, &ch_buf)) }
-	if r.has_comment { cfg_emit_str(em, "comment", format_cfg_byte(r.comment, &ch_buf)) }
-	if r.has_no_header { cfg_emit_bool(em, "no_header", r.no_header) }
-	if r.has_ragged { cfg_emit_bool(em, "ragged", r.ragged) }
-	if r.has_lazy_quotes { cfg_emit_bool(em, "lazy_quotes", r.lazy_quotes) }
-	if r.has_encoding { cfg_emit_str(em, "encoding", engine.encoding_name(r.encoding)) }
-	if r.has_encoding_lossy { cfg_emit_bool(em, "encoding_lossy", r.encoding_lossy) }
+	emit_cfg_schema_opts(em, &r.schema_opts)
+	emit_cfg_read_opts(em, &r.read)
 	if len(r.redact) > 0 { cfg_emit_str_list(em, "redact", r.redact) }
 	if r.has_skip_bad { cfg_emit_bool(em, "skip_bad", r.skip_bad) }
-	if r.has_indent { cfg_emit_u64(em, "indent", u64(r.indent)) }
-	if r.has_tab { cfg_emit_bool(em, "tab", r.tab) }
-	if r.has_compact { cfg_emit_bool(em, "compact", r.compact) }
-	if r.has_sort_keys { cfg_emit_bool(em, "sort_keys", r.sort_keys) }
-	if r.has_ascii { cfg_emit_bool(em, "ascii", r.ascii) }
-	if r.has_out_delimiter { cfg_emit_str(em, "out_delimiter", format_cfg_byte(r.out_delimiter, &ch_buf)) }
-	if r.has_out_comment { cfg_emit_str(em, "out_comment", format_cfg_byte(r.out_comment, &ch_buf)) }
-	if r.has_out_no_header { cfg_emit_bool(em, "out_no_header", r.out_no_header) }
-	if r.has_crlf { cfg_emit_bool(em, "crlf", r.crlf) }
-	if r.has_grow_header { cfg_emit_bool(em, "grow_header", r.grow_header) }
+	emit_cfg_fmt_opts(em, &r.fmt_opts)
 	if r.has_sheet { cfg_emit_str(em, sheet_selector_key(r.sheet_selector), r.sheet, quote_inline = true) }
 	if r.has_all_sheets { cfg_emit_bool(em, "all_sheets", r.all_sheets) }
 	if r.has_header_row { cfg_emit_u64(em, "header_row", u64(r.header_row)) }
@@ -474,9 +466,7 @@ emit_cfg_filter :: proc(em: ^Cfg_Emitter, fl: ^Compiled_Filter) {
 			cfg_emit_str(em, "from", fe.name)
 		}
 	}
-	if fl.has_schema_ref { cfg_emit_str(em, "schema_ref", fl.schema_ref) }
-	if fl.has_schema_draft { cfg_emit_str(em, "schema_draft", SCHEMA_DRAFT_CHOICES[int(fl.schema_draft)]) }
-	if fl.has_format_assert { cfg_emit_bool(em, "format_assert", fl.format_assert) }
+	emit_cfg_schema_opts(em, &fl.schema_opts)
 	if fl.has_infer { cfg_emit_bool(em, "infer", fl.infer) }
 	if fl.has_no_header { cfg_emit_bool(em, "no_header", fl.no_header) }
 	if fl.has_slurp { cfg_emit_bool(em, "slurp", fl.slurp) }

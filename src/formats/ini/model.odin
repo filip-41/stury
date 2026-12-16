@@ -4,7 +4,6 @@ import "base:runtime"
 import "core:io"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
-import ops_write "stury:lib/ops/write"
 import schema_check "stury:lib/schema/check"
 import "stury:lib/schema/model"
 
@@ -96,7 +95,7 @@ dump :: #force_inline proc(
 	if werr := write_check(u8(spec), wopts); werr != nil {
 		return nil, werr
 	}
-	return model.dump(m, v, DUMP_WRITERS[spec], opts, wopts, sink, allocator)
+	return model.dump_out(m, v, u8(spec), write_out, opts, wopts, sink, allocator)
 }
 
 // Dumps `v` according to compiled model `m` as INI into `w`.
@@ -114,19 +113,5 @@ dump_to :: #force_inline proc(
 	if werr := write_check(u8(spec), wopts); werr != nil {
 		return werr
 	}
-	return model.dump_stream(w, m, v, DUMP_SINK_WRITERS[spec], opts, wopts, sink, allocator)
-}
-
-@(private = "file", rodata)
-DUMP_WRITERS := [Spec]model.Format_Write_Proc{
-	.Ini = proc(doc: ^tape.Document, opts: Write_Options, a: runtime.Allocator) -> ([]u8, tape.Facts, Write_Error) {
-		return ops_write.to_buffer(doc, u8(Spec.Ini), opts, a, write_out)
-	},
-}
-
-@(private = "file", rodata)
-DUMP_SINK_WRITERS := [Spec]model.Format_Write_To_Proc{
-	.Ini = proc(w: io.Writer, doc: ^tape.Document, opts: Write_Options, a: runtime.Allocator) -> (tape.Facts, Write_Error) {
-		return ops_write.to_sink(w, doc, u8(Spec.Ini), opts, a, write_out)
-	},
+	return model.dump_to_out(w, m, v, u8(spec), write_out, opts, wopts, sink, allocator)
 }

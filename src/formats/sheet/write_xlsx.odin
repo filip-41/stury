@@ -777,6 +777,38 @@ xlsx_append_str_cell :: proc(dst: ^[dynamic]u8, col, row: int, text: string, sw:
 }
 
 // Fast plain-cell emitter used when the document carries no facts and neither shared strings nor auto-width is active.
+// Formats an ISO-8601 date/time string into an XLSX serial number and built-in style index
+// (`1` date, `2` time, `3` datetime). Returns `ok = false` when out of Excel's valid range.
+@(private = "file")
+xlsx_format_write_date_serial :: #force_inline proc "contextless" (
+	s: string,
+	dk: tape.Date_Kind,
+	nbuf: ^[48]u8,
+) -> (style_idx: int, ntext: string, ok: bool) {
+	serial, sok := excel_serial_from_iso(s, dk)
+	if !sok {
+		return 0, "", false
+	}
+	in_range := (serial >= 0 && serial < 1.0) if dk == .Local_Time else (serial >= 1.0 && serial < 2958466.0)
+	if !in_range {
+		return 0, "", false
+	}
+	style_idx = 3
+	if dk == .Local_Date {
+		style_idx = 1
+	} else if dk == .Local_Time {
+		style_idx = 2
+	}
+	if serial == f64(i64(serial)) {
+		k := spell.put_i64(raw_data(nbuf[:]), i64(serial))
+		return style_idx, string(nbuf[:k]), k > 0
+	}
+	if fs, fok := spell.float64_text(serial, nbuf[:]); fok && len(fs) > 0 {
+		return style_idx, fs, true
+	}
+	return 0, "", false
+}
+
 @(private = "file", require_results)
 xlsx_append_node_cell_plain :: proc(
 	dst: ^[dynamic]u8,
@@ -791,35 +823,17 @@ xlsx_append_node_cell_plain :: proc(
 	case .String:
 		s := decode_node_text_temp(doc, node, scratch) or_return
 		if dk := tape.date_kind(doc, node); dk != .None {
-			if serial, ok := excel_serial_from_iso(s, dk); ok {
-				in_range := (serial >= 0 && serial < 1.0) if dk == .Local_Time else (serial >= 1.0 && serial < 2958466.0)
-				if in_range {
-					style_idx := 3
-					if dk == .Local_Date {
-						style_idx = 1
-					} else if dk == .Local_Time {
-						style_idx = 2
-					}
-					nbuf: [48]u8
-					ntext := ""
-					if serial == f64(i64(serial)) {
-						k := spell.put_i64(raw_data(nbuf[:]), i64(serial))
-						ntext = string(nbuf[:k])
-					} else if fs, fok := spell.float64_text(serial, nbuf[:]); fok {
-						ntext = fs
-					}
-					if len(ntext) > 0 {
-						hdr: [32]u8
-						hk := xlsx_fmt_cell_prefix(&hdr, col, row)
-						append(dst, ..hdr[:hk]) or_return
-						append_str(dst, `" s="`) or_return
-						append_int(dst, style_idx) or_return
-						append_str(dst, `"><v>`) or_return
-						append_str(dst, ntext) or_return
-						append_str(dst, `</v></c>`) or_return
-						return nil
-					}
-				}
+			nbuf: [48]u8
+			if style_idx, ntext, ok := xlsx_format_write_date_serial(s, dk, &nbuf); ok {
+				hdr: [32]u8
+				hk := xlsx_fmt_cell_prefix(&hdr, col, row)
+				append(dst, ..hdr[:hk]) or_return
+				append_str(dst, `" s="`) or_return
+				append_int(dst, style_idx) or_return
+				append_str(dst, `"><v>`) or_return
+				append_str(dst, ntext) or_return
+				append_str(dst, `</v></c>`) or_return
+				return nil
 			}
 			dropped_date_tag^ = true
 		}
@@ -912,37 +926,19 @@ xlsx_append_node_cell :: proc(
 		// Native dates spell as styled serials (styles `s=1` date, `s=2` time, `s=3` datetime);
 		// a tagged text that is not a valid in-range ISO date/time falls back to a plain string cell.
 		if dk := tape.date_kind(doc, node); dk != .None {
-			if serial, ok := excel_serial_from_iso(s, dk); ok {
-				in_range := (serial >= 0 && serial < 1.0) if dk == .Local_Time else (serial >= 1.0 && serial < 2958466.0)
-				if in_range {
-					style_idx := 3
-					if dk == .Local_Date {
-						style_idx = 1
-					} else if dk == .Local_Time {
-						style_idx = 2
-					}
-					nbuf: [48]u8
-					ntext := ""
-					if serial == f64(i64(serial)) {
-						k := spell.put_i64(raw_data(nbuf[:]), i64(serial))
-						ntext = string(nbuf[:k])
-					} else if fs, fok := spell.float64_text(serial, nbuf[:]); fok {
-						ntext = fs
-					}
-					if len(ntext) > 0 {
-						hdr: [32]u8
-						hk := xlsx_fmt_cell_prefix(&hdr, col, row)
-						append(dst, ..hdr[:hk]) or_return
-						append_str(dst, `" s="`) or_return
-						append_int(dst, style_idx) or_return
-						append_str(dst, `">`) or_return
-						if has_f { xlsx_append_formula_elem(dst, formula) or_return }
-						append_str(dst, `<v>`) or_return
-						append_str(dst, ntext) or_return
-						append_str(dst, `</v></c>`) or_return
-						return nil
-					}
-				}
+			nbuf: [48]u8
+			if style_idx, ntext, ok := xlsx_format_write_date_serial(s, dk, &nbuf); ok {
+				hdr: [32]u8
+				hk := xlsx_fmt_cell_prefix(&hdr, col, row)
+				append(dst, ..hdr[:hk]) or_return
+				append_str(dst, `" s="`) or_return
+				append_int(dst, style_idx) or_return
+				append_str(dst, `">`) or_return
+				if has_f { xlsx_append_formula_elem(dst, formula) or_return }
+				append_str(dst, `<v>`) or_return
+				append_str(dst, ntext) or_return
+				append_str(dst, `</v></c>`) or_return
+				return nil
 			}
 			dropped_date_tag^ = true
 		}

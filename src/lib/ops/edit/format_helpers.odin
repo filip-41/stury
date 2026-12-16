@@ -3,7 +3,7 @@ package edit
 import "base:runtime"
 import "core:container/handle_map"
 import "core:strings"
-import "core:unicode/utf8"
+import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
 // Shared format-edit helpers deduplicating spec resolution, write-error mapping,
@@ -330,43 +330,9 @@ facts_only_comments :: proc "contextless" (facts: []Fact_Override, allow_inline:
 	return true
 }
 
-@(private = "file")
-comment_line_start :: proc "contextless" (src: []u8, p, min_lo: u64) -> u64 #no_bounds_check {
-	i := min(p, u64(len(src)))
-	for i > min_lo && src[i - 1] != '\n' && src[i - 1] != '\r' {
-		i -= 1
-	}
-	return max(i, min_lo)
-}
-
-@(private = "file")
-comment_next_line :: proc "contextless" (src: []u8, p: u64) -> u64 #no_bounds_check {
-	i := min(p, u64(len(src)))
-	n := u64(len(src))
-	for i < n && src[i] != '\n' && src[i] != '\r' {
-		i += 1
-	}
-	if i < n {
-		if src[i] == '\r' && i + 1 < n && src[i + 1] == '\n' {
-			return i + 2
-		}
-		return i + 1
-	}
-	return n
-}
-
-@(private = "file")
-comment_has_same_line_tail :: proc "contextless" (src: []u8, pos: u64) -> bool #no_bounds_check {
-	n := u64(len(src))
-	p := min(pos, n)
-	for p < n && (src[p] == ' ' || src[p] == '\t') {
-		p += 1
-	}
-	return p < n && src[p] != '\n' && src[p] != '\r'
-}
-
 // Emits minimal byte splices for `.Comment`, `.Comment_Inline`, and `.Comment_Foot` fact overrides
 // on line-comment formats (dotenv, INI, HCL), preserving any leading UTF-8 BOM.
+// Splice text buffers are allocated in `scratch` (expected to be `run_text_commit`'s scratch arena).
 @(require_results)
 emit_line_comment_splices :: proc(
 	doc: ^tape.Document,
@@ -378,11 +344,10 @@ emit_line_comment_splices :: proc(
 	eol: string,
 	spec: Line_Comment_Spec,
 	splices: ^[dynamic]Splice,
-	owned_bufs: ^[dynamic][dynamic]u8,
 	scratch: runtime.Allocator,
 ) -> Error {
 	src := doc.src
-	root_start := u64(3) if (len(src) >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF) else 0
+	root_start := u64(spell.bom_length(src))
 	default_prefix := spec.prefix if len(spec.prefix) > 0 else "#"
 
 	for f in facts {
@@ -411,19 +376,7 @@ emit_line_comment_splices :: proc(
 			}
 			continue
 		}
-		if is_inline && len(f.values) > 1 {
-			return refuse(.Fact_No_Place, "inline comment cannot span multiple lines", node, inline_anchor)
-		}
-		for line in f.values {
-			for c in transmute([]u8)line {
-				if (c < 0x20 && c != '\t') || c == 0x7f {
-					return refuse(.Fact_No_Place, "comment contains disallowed control byte", node, head_anchor)
-				}
-			}
-			if !utf8.valid_string(line) {
-				return refuse(.Fact_No_Place, "comment must be valid UTF-8", node, head_anchor)
-			}
-		}
+		validate_comment_lines(f.values, is_inline, node, inline_anchor if is_inline else head_anchor) or_return
 
 		prefix := default_prefix
 		alt_buf: [1]u8
@@ -436,30 +389,22 @@ emit_line_comment_splices :: proc(
 		}
 
 		buf := make([dynamic]u8, 0, 64, scratch) or_return
-		pushed := false
-		defer if !pushed { delete(buf) }
 		lo, hi: u64
 		flags := Splice_Flags{.Full_Rewalk}
 		#partial switch f.kind {
 		case .Comment:
-			indent := ""
+			indent: []u8
 			if !is_root && spec.indent_head {
-				ls := comment_line_start(src, head_anchor, root_start)
-				indent = string(src[ls:skip_hws(src, ls, u64(len(src)))])
+				ls := max(line_start(src, head_anchor), root_start)
+				indent = src[ls:skip_hws(src, ls, u64(len(src)))]
 			}
-			for line in f.values {
-				if len(indent) > 0 { append(&buf, indent) or_return }
-				append(&buf, prefix) or_return
-				if f.padded && len(line) > 0 { append(&buf, ' ') or_return }
-				append(&buf, line) or_return
-				append(&buf, eol) or_return
-			}
+			append_comment_lines(&buf, f.values, f.padded, prefix, indent, eol) or_return
 			if len(existing) > 0 {
 				last := existing[len(existing) - 1]
-				lo = comment_line_start(src, existing[0].lo, root_start)
-				hi = comment_next_line(src, last.lo + u64(last.n))
+				lo = max(line_start(src, existing[0].lo), root_start)
+				hi = next_line(src, last.lo + u64(last.n))
 			} else {
-				lo = root_start if is_root else comment_line_start(src, head_anchor, root_start)
+				lo = root_start if is_root else max(line_start(src, head_anchor), root_start)
 				hi = lo
 			}
 		case .Comment_Inline:
@@ -473,7 +418,7 @@ emit_line_comment_splices :: proc(
 				hi = inline_anchor
 			}
 			use_block := false
-			if spec.check_inline_tail && comment_has_same_line_tail(src, hi) {
+			if spec.check_inline_tail && has_same_line_tail(src, hi) {
 				if !spec.allow_block_inline {
 					return refuse(.Fact_No_Place, "cannot place line comment before trailing same-line tokens", node, hi)
 				}
@@ -497,35 +442,135 @@ emit_line_comment_splices :: proc(
 		case .Comment_Foot:
 			if len(existing) > 0 {
 				last := existing[len(existing) - 1]
-				lo = comment_line_start(src, existing[0].lo, root_start)
-				hi = comment_next_line(src, last.lo + u64(last.n))
-				for line in f.values {
-					append(&buf, prefix) or_return
-					if f.padded && len(line) > 0 { append(&buf, ' ') or_return }
-					append(&buf, line) or_return
-					append(&buf, eol) or_return
-				}
+				lo = max(line_start(src, existing[0].lo), root_start)
+				hi = next_line(src, last.lo + u64(last.n))
 			} else {
 				eof := u64(len(src))
 				if eof > root_start && src[eof - 1] != '\n' && src[eof - 1] != '\r' {
 					append(&buf, eol) or_return
 				}
-				for line in f.values {
-					append(&buf, prefix) or_return
-					if f.padded && len(line) > 0 { append(&buf, ' ') or_return }
-					append(&buf, line) or_return
-					append(&buf, eol) or_return
-				}
 				lo, hi = eof, eof
 				flags += {.End_Insert}
 			}
+			append_comment_lines(&buf, f.values, f.padded, prefix, nil, eol) or_return
 		}
 		append(splices, Splice{lo = lo, hi = hi, text = buf[:], seq = len(splices), base_node = node, flags = flags}) or_return
-		if _, aerr := append(owned_bufs, buf); aerr != nil {
-			pop(splices)
-			return aerr
-		}
-		pushed = true
 	}
 	return nil
+}
+
+// Validates that `raw` parses as a single scalar value under `build_fn` when prefixed with `wrap_prefix`
+// (e.g. `"K="` for dotenv, `"v = "` for INI), with no trailing bytes or comment facts.
+@(require_results)
+validate_wrapped_raw_scalar :: proc(
+	raw: string,
+	wrap_prefix: string,
+	spec: $S,
+	budget: tape.Budget,
+	build_fn: proc(src: []u8, spec: S, opts: tape.Options, allocator: runtime.Allocator) -> (tape.Document, tape.Error),
+	refuse_msg: string,
+	base_node: tape.Node_Index,
+	scratch: runtime.Allocator,
+) -> Error {
+	wrapped, aerr := make([]u8, len(wrap_prefix) + len(raw), scratch)
+	if aerr != nil {
+		return aerr
+	}
+	defer delete(wrapped, scratch)
+	copy(wrapped[:len(wrap_prefix)], wrap_prefix)
+	copy(wrapped[len(wrap_prefix):], raw)
+	doc, berr := build_fn(wrapped, spec, {budget = budget}, scratch)
+	if berr != nil {
+		return convert_tape_error(berr)
+	}
+	defer tape.destroy_document(&doc)
+	if len(doc.nodes) != 3 || doc.nodes[0].kind != .Object || len(doc.facts) > 0 {
+		return refuse(.Unspellable_Value, refuse_msg, base_node)
+	}
+	_, hi, ok := node_byte_span(&doc, 2)
+	if !ok || hi != u64(len(wrapped)) {
+		return refuse(.Unspellable_Value, refuse_msg, base_node)
+	}
+	return nil
+}
+
+// Spells a replaced boolean or numeric `Edit_Value` (`.True`, `.False`, `.Int`, `.Uint`, `.Float`, and optionally
+// `.Number_Text`) into `out`. Returns `spelled = false` for other value kinds so the caller spells them.
+@(require_results)
+append_replaced_primitive :: proc(
+	v: Edit_Value,
+	out: ^[dynamic]u8,
+	ref_base: tape.Node_Index,
+	nonfinite_msg: string,
+	normalize_neg_zero := false,
+	allow_number_text := false,
+	bad_num_msg := "",
+) -> (spelled: bool, err: Error) {
+	nbuf: [72]u8 = ---
+	#partial switch v.kind {
+	case .True:
+		append(out, "true") or_return
+		return true, nil
+	case .False:
+		append(out, "false") or_return
+		return true, nil
+	case .Int:
+		ln := spell.put_i64(&nbuf[0], v.i)
+		append(out, ..nbuf[:ln]) or_return
+		return true, nil
+	case .Uint:
+		ln := spell.put_u64(&nbuf[0], v.u)
+		append(out, ..nbuf[:ln]) or_return
+		return true, nil
+	case .Float:
+		fn, fok := spell.put_f64(&nbuf[0], v.f)
+		if !fok {
+			return false, refuse(.Unspellable_Value, nonfinite_msg, ref_base)
+		}
+		ftxt := string(nbuf[:fn])
+		append(out, "0" if (normalize_neg_zero && ftxt == "-0") else ftxt) or_return
+		return true, nil
+	case .Number_Text:
+		if allow_number_text {
+			if !tape.is_json_number(transmute([]u8)v.text) {
+				return false, refuse(.Unspellable_Value, bad_num_msg, ref_base)
+			}
+			append(out, "0" if (normalize_neg_zero && v.text == "-0") else v.text) or_return
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// Reports whether `doc` has non-monotonic node byte offsets (e.g. merged reopened sections or interleaved blocks),
+// where incremental `.Subtree_Only` splicing would shift the wrong node ranges.
+@(require_results)
+doc_has_nonmonotonic_lo :: proc "contextless" (
+	doc: ^tape.Document,
+	skip_container_style: u16 = 0,
+	skip_obj_keys := false,
+	check_obj_facts := false,
+) -> bool #no_bounds_check {
+	max_lo := u64(0)
+	for i := 1; i < len(doc.nodes); i += 1 {
+		nd := doc.nodes[i]
+		if skip_container_style != 0 && nd.kind >= .Array && (nd.spelling & tape.CONTAINER_STYLE) == skip_container_style {
+			continue
+		}
+		if skip_obj_keys && nd.role == .Key && i + 1 < len(doc.nodes) && doc.nodes[i + 1].kind == .Object {
+			continue
+		}
+		if nd.lo < max_lo {
+			return true
+		}
+		max_lo = nd.lo
+		if check_obj_facts && nd.kind == .Object && len(doc.facts) > 0 {
+			for f in tape.facts_of(doc, tape.Node_Index(i)) {
+				if f.lo > max_lo {
+					max_lo = f.lo
+				}
+			}
+		}
+	}
+	return false
 }

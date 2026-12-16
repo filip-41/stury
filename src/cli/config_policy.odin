@@ -91,6 +91,108 @@ config_rule_format_for_rel :: proc(cfg: ^Project_Config, rel_from_root: string) 
 	return sp, fr, ok
 }
 
+// ---- Shared option-group application (defaults + per-file rules)
+
+@(private = "file", optimization_mode = "favor_size")
+apply_compiled_read_opts :: proc(o: ^Options, ro: ^Compiled_Read_Opts, cli_set: bit_set[Cli_Flag; u128], is_rule: bool) -> (enc_set: bool) {
+	mark :: proc "contextless" (o: ^Options, is_rule: bool) {
+		if !is_rule { o.config_affected = true }
+	}
+	if ro.has_dups && .Dups not_in cli_set && (is_rule || !(o.command == .Run && ro.dups == .All)) {
+		o.dups = ro.dups
+		mark(o, is_rule)
+	}
+	if ro.has_yaml_schema && .Yaml_Schema not_in cli_set { o.yaml_schema, o.yaml_schema_set = ro.yaml_schema, true; mark(o, is_rule) }
+	if ro.has_xml_arrays && .Xml_Arrays not_in cli_set { o.xml_arrays = ro.xml_arrays; if !is_rule { o.xml_arrays_set = true }; mark(o, is_rule) }
+	if ro.has_unread_entities && .Unread_Entities not_in cli_set {
+		if ro.unread_entities { o.xml_tolerate += {.Unread_Entity} } else { o.xml_tolerate -= {.Unread_Entity} }
+		mark(o, is_rule)
+	}
+	if ro.has_non_finite && .Non_Finite not_in cli_set {
+		if ro.non_finite { o.json_tolerate += {.Non_Finite} } else { o.json_tolerate -= {.Non_Finite} }
+		mark(o, is_rule)
+	}
+	if ro.has_infer && .Infer not_in cli_set { o.infer, o.dsv_in.infer = ro.infer, ro.infer; mark(o, is_rule) }
+	if ro.has_delimiter && .Delimiter not_in cli_set { o.dsv_in.delimiter, o.dsv_in_set = ro.delimiter, true; mark(o, is_rule) }
+	if ro.has_comment && .Comment not_in cli_set { o.dsv_in.comment, o.dsv_in_set = ro.comment, true; mark(o, is_rule) }
+	if ro.has_no_header && .No_Header not_in cli_set {
+		o.dsv_in.no_header = ro.no_header
+		if ro.no_header { o.dsv_in_set = true }
+		mark(o, is_rule)
+	}
+	if ro.has_ragged && .Ragged not_in cli_set {
+		if ro.ragged { o.dsv_tolerate += {.Ragged}; o.dsv_in_set = true } else { o.dsv_tolerate -= {.Ragged} }
+		mark(o, is_rule)
+	}
+	if ro.has_lazy_quotes && .Lazy_Quotes not_in cli_set {
+		if ro.lazy_quotes { o.dsv_tolerate += {.Bare_Quote}; o.dsv_in_set = true } else { o.dsv_tolerate -= {.Bare_Quote} }
+		mark(o, is_rule)
+	}
+	if ro.has_encoding && .Encoding not_in cli_set {
+		o.encoding, o.encoding_set = ro.encoding, ro.encoding != .Auto
+		enc_set = true
+		mark(o, is_rule)
+	}
+	if ro.has_encoding_lossy && .Encoding_Lossy not_in cli_set {
+		o.encoding_lossy = ro.encoding_lossy
+		mark(o, is_rule)
+	}
+	return enc_set
+}
+
+@(private = "file", optimization_mode = "favor_size")
+apply_compiled_schema_opts :: proc(o: ^Options, so: ^Compiled_Schema_Opts, cli_set: bit_set[Cli_Flag; u128], is_rule: bool) {
+	if so.has_schema_ref && .Schema_Ref not_in cli_set { o.schema_ref = so.schema_ref; if !is_rule { o.config_affected = true } }
+	if so.has_schema_draft && .Schema_Draft not_in cli_set { o.schema_draft = so.schema_draft; if !is_rule { o.config_affected = true } }
+	if so.has_format_assert && .Format_Assert not_in cli_set { o.format_assert = so.format_assert; if !is_rule { o.config_affected = true } }
+}
+
+@(private = "file", optimization_mode = "favor_size")
+apply_compiled_fmt_opts :: proc(o: ^Options, fo: ^Compiled_Fmt_Opts, cli_set: bit_set[Cli_Flag; u128], is_fmt, is_rule: bool) {
+	mark :: proc "contextless" (o: ^Options, is_rule: bool) {
+		if !is_rule { o.config_affected = true }
+	}
+	if (cli_set & bit_set[Cli_Flag; u128]{.Indent, .Tab, .Compact}) == {} {
+		if is_rule {
+			if fo.has_compact {
+				o.compact = fo.compact
+				if fo.compact { o.tab, o.indent_set = false, false }
+			}
+			if fo.has_tab {
+				o.tab = fo.tab
+				if fo.tab {
+					o.compact, o.indent, o.indent_set = false, -1, true
+				} else if o.indent < 0 {
+					o.indent, o.indent_set = 2, false
+				}
+			}
+			if fo.has_indent {
+				o.compact, o.tab, o.indent, o.indent_set = false, false, fo.indent, true
+			}
+		} else {
+			if fo.has_compact && fo.compact {
+				o.compact, o.tab, o.indent_set = true, false, false
+				o.config_affected = true
+			} else if fo.has_tab && fo.tab {
+				o.compact, o.tab, o.indent, o.indent_set = false, true, -1, true
+				o.config_affected = true
+			} else if fo.has_indent {
+				o.compact, o.tab, o.indent, o.indent_set = false, false, fo.indent, true
+				o.config_affected = true
+			}
+		}
+	}
+	if fo.has_sort_keys && .Sort_Keys not_in cli_set { o.sort_keys = fo.sort_keys; mark(o, is_rule) }
+	if fo.has_ascii && .Ascii not_in cli_set { o.ascii = fo.ascii; mark(o, is_rule) }
+	if is_fmt {
+		if fo.has_out_delimiter && .Out_Delimiter not_in cli_set { o.dsv_out.delimiter, o.dsv_out_set = fo.out_delimiter, true; mark(o, is_rule) }
+		if fo.has_out_comment && .Out_Comment not_in cli_set { o.dsv_out.comment, o.dsv_out_set = fo.out_comment, true; mark(o, is_rule) }
+		if fo.has_out_no_header && .Out_No_Header not_in cli_set { o.dsv_out.no_header, o.dsv_out_set = fo.out_no_header, true; mark(o, is_rule) }
+		if fo.has_crlf && .Crlf not_in cli_set { o.dsv_out.crlf, o.dsv_out_set = fo.crlf, true; mark(o, is_rule) }
+		if fo.has_grow_header && .Grow_Header not_in cli_set { o.grow_header = fo.grow_header; mark(o, is_rule) }
+	}
+}
+
 // ---- Invocation-level config application
 
 // Applies invocation-wide `[defaults]`, `[files]`, `[check]`, `[fmt]` settings onto `o`
@@ -104,47 +206,7 @@ apply_config_to_options :: proc(o: ^Options, cfg: ^Project_Config) {
 
 	// [defaults]
 	d := &cfg.defaults
-	if d.has_dups && .Dups not_in o.cli_set {
-		// `--dups all` is not allowed in query mode (jq/SQL/JSONPath/XPath/CSS have unique-key last-wins semantics).
-		if !(o.command == .Run && d.dups == .All) {
-			o.dups = d.dups
-			o.config_affected = true
-		}
-	}
-	if d.has_yaml_schema && .Yaml_Schema not_in o.cli_set { o.yaml_schema, o.yaml_schema_set = d.yaml_schema, true; o.config_affected = true }
-	if d.has_xml_arrays && .Xml_Arrays not_in o.cli_set { o.xml_arrays, o.xml_arrays_set = d.xml_arrays, true; o.config_affected = true }
-	if d.has_unread_entities && .Unread_Entities not_in o.cli_set {
-		if d.unread_entities { o.xml_tolerate += {.Unread_Entity} }
-		o.config_affected = true
-	}
-	if d.has_non_finite && .Non_Finite not_in o.cli_set {
-		if d.non_finite { o.json_tolerate += {.Non_Finite} }
-		o.config_affected = true
-	}
-	if d.has_infer && .Infer not_in o.cli_set { o.infer, o.dsv_in.infer = d.infer, d.infer; o.config_affected = true }
-	if d.has_delimiter && .Delimiter not_in o.cli_set { o.dsv_in.delimiter, o.dsv_in_set = d.delimiter, true; o.config_affected = true }
-	if d.has_comment && .Comment not_in o.cli_set { o.dsv_in.comment, o.dsv_in_set = d.comment, true; o.config_affected = true }
-	if d.has_no_header && .No_Header not_in o.cli_set {
-		o.dsv_in.no_header = d.no_header
-		if d.no_header { o.dsv_in_set = true }
-		o.config_affected = true
-	}
-	if d.has_ragged && .Ragged not_in o.cli_set {
-		if d.ragged { o.dsv_tolerate += {.Ragged}; o.dsv_in_set = true }
-		o.config_affected = true
-	}
-	if d.has_lazy_quotes && .Lazy_Quotes not_in o.cli_set {
-		if d.lazy_quotes { o.dsv_tolerate += {.Bare_Quote}; o.dsv_in_set = true }
-		o.config_affected = true
-	}
-	if d.has_encoding && .Encoding not_in o.cli_set {
-		o.encoding, o.encoding_set = d.encoding, d.encoding != .Auto
-		o.config_affected = true
-	}
-	if d.has_encoding_lossy && .Encoding_Lossy not_in o.cli_set {
-		o.encoding_lossy = d.encoding_lossy
-		o.config_affected = true
-	}
+	_ = apply_compiled_read_opts(o, &d.read, o.cli_set, is_rule = false)
 	if d.has_color && .Color not_in o.cli_set { o.color_mode = d.color; o.config_affected = true }
 	if len(d.lib_dirs) > 0 {
 		for ld in d.lib_dirs { append(&o.lib_dirs, ld) }
@@ -170,9 +232,7 @@ apply_config_to_options :: proc(o: ^Options, cfg: ^Project_Config) {
 	// when compiling schemas for `fmt`, `run` (`xml_arrays = "schema"`), `diff`, `schema`, or `serve`.
 	ck := &cfg.check
 	if is_check || is_fmt || o.command == .Run || o.command == .Diff || o.command == .Schema || o.command == .Serve {
-		if ck.has_schema_ref && .Schema_Ref not_in o.cli_set { o.schema_ref = ck.schema_ref; o.config_affected = true }
-		if ck.has_schema_draft && .Schema_Draft not_in o.cli_set { o.schema_draft = ck.schema_draft; o.config_affected = true }
-		if ck.has_format_assert && .Format_Assert not_in o.cli_set { o.format_assert = ck.format_assert; o.config_affected = true }
+		apply_compiled_schema_opts(o, &ck.schema_opts, o.cli_set, is_rule = false)
 	}
 	if is_check {
 		if ck.has_report && .Report not_in o.cli_set && o.update_baseline_file == "" {
@@ -199,31 +259,10 @@ apply_config_to_options :: proc(o: ^Options, cfg: ^Project_Config) {
 	// [fmt]: applies to `fmt` and newly inserted values in `edit`, never plain `run` queries.
 	if is_fmt || is_edit {
 		fm := &cfg.fmt
-		cli_layout := (o.cli_set & {.Indent, .Tab, .Compact}) != {}
-		if !cli_layout {
-			if fm.has_compact && fm.compact {
-				o.compact, o.tab, o.indent_set = true, false, false
-				o.config_affected = true
-			} else if fm.has_tab && fm.tab {
-				o.compact, o.tab, o.indent, o.indent_set = false, true, -1, true
-				o.config_affected = true
-			} else if fm.has_indent {
-				o.compact, o.tab, o.indent, o.indent_set = false, false, fm.indent, true
-				o.config_affected = true
-			}
-		}
-		if fm.has_sort_keys && .Sort_Keys not_in o.cli_set { o.sort_keys = fm.sort_keys; o.config_affected = true }
-		if fm.has_ascii && .Ascii not_in o.cli_set { o.ascii = fm.ascii; o.config_affected = true }
+		apply_compiled_fmt_opts(o, &fm.fmt_opts, o.cli_set, is_fmt, is_rule = false)
 		if o.check && fm.has_report && .Report not_in o.cli_set && !(o.diff_preview && is_ci_report(fm.report)) {
 			o.report, o.report_set = fm.report, true
 			o.config_affected = true
-		}
-		if is_fmt {
-			if fm.has_out_delimiter && .Out_Delimiter not_in o.cli_set { o.dsv_out.delimiter, o.dsv_out_set = fm.out_delimiter, true; o.config_affected = true }
-			if fm.has_out_comment && .Out_Comment not_in o.cli_set { o.dsv_out.comment, o.dsv_out_set = fm.out_comment, true; o.config_affected = true }
-			if fm.has_out_no_header && .Out_No_Header not_in o.cli_set { o.dsv_out.no_header, o.dsv_out_set = fm.out_no_header, true; o.config_affected = true }
-			if fm.has_crlf && .Crlf not_in o.cli_set { o.dsv_out.crlf, o.dsv_out_set = fm.crlf, true; o.config_affected = true }
-			if fm.has_grow_header && .Grow_Header not_in o.cli_set { o.grow_header = fm.grow_header; o.config_affected = true }
 		}
 	}
 }
@@ -258,36 +297,9 @@ resolve_file_policy :: proc(
 	track_rules := false,
 ) -> (fp: File_Policy) {
 	fp = {
-		schema_path    = o.schema_file,
 		schema_display = o.schema_file,
-		schema_ref     = o.schema_ref,
-		schema_draft   = o.schema_draft,
-		format_assert  = o.format_assert,
-		dups           = o.dups,
-		yaml_schema    = o.yaml_schema,
-		yaml_set       = o.yaml_schema_set,
-		xml_arrays     = o.xml_arrays,
-		xml_tolerate   = o.xml_tolerate,
-		json_tolerate  = o.json_tolerate,
-		dsv_in         = o.dsv_in,
-		dsv_in_set     = o.dsv_in_set,
-		dsv_tolerate   = o.dsv_tolerate,
-		infer          = o.infer,
-		skip_bad       = o.skip_bad,
-		encoding       = o.encoding,
-		encoding_set   = o.encoding_set,
-		encoding_lossy = o.encoding_lossy,
+		opts           = o^,
 		redact_paths   = make([dynamic]string, 0, len(o.redact_paths), alloc),
-		indent         = o.indent,
-		indent_set     = o.indent_set,
-		tab            = o.tab,
-		compact        = o.compact,
-		sort_keys      = o.sort_keys,
-		ascii          = o.ascii,
-		dsv_out        = o.dsv_out,
-		dsv_out_set    = o.dsv_out_set,
-		grow_header    = o.grow_header,
-		sheet_in       = o.sheet_in,
 		matched_rules  = make([dynamic]int, 0, 4 if track_rules else 0, alloc),
 		alloc          = alloc,
 	}
@@ -297,7 +309,6 @@ resolve_file_policy :: proc(
 
 	cfg := o.project_config
 	is_fmt_or_edit := o.command == .Fmt || o.command == .Edit
-	cli_layout := (o.cli_set & {.Indent, .Tab, .Compact}) != {}
 
 	if cfg != nil && cfg.loaded && len(cfg.rules) > 0 {
 		if rel, outside, rok := config_path_rel(cfg, path, alloc); rok {
@@ -311,94 +322,42 @@ resolve_file_policy :: proc(
 						fp.has_format, fp.spec, fp.framing = true, r.spec, r.framing
 					}
 					if r.has_schema && .Schema not_in o.cli_set {
-						fp.schema_path = r.schema_path
+						fp.opts.schema_file = r.schema_path
 						fp.schema_display = r.schema_raw
 					}
-					if r.has_schema_ref && .Schema_Ref not_in o.cli_set { fp.schema_ref = r.schema_ref }
-					if r.has_schema_draft && .Schema_Draft not_in o.cli_set { fp.schema_draft = r.schema_draft }
-					if r.has_format_assert && .Format_Assert not_in o.cli_set { fp.format_assert = r.format_assert }
-					if r.has_dups && .Dups not_in o.cli_set { fp.dups = r.dups }
-					if r.has_yaml_schema && .Yaml_Schema not_in o.cli_set { fp.yaml_schema, fp.yaml_set = r.yaml_schema, true }
-					if r.has_xml_arrays && .Xml_Arrays not_in o.cli_set { fp.xml_arrays = r.xml_arrays }
-					if r.has_unread_entities && .Unread_Entities not_in o.cli_set {
-						if r.unread_entities { fp.xml_tolerate += {.Unread_Entity} } else { fp.xml_tolerate -= {.Unread_Entity} }
-					}
-					if r.has_non_finite && .Non_Finite not_in o.cli_set {
-						if r.non_finite { fp.json_tolerate += {.Non_Finite} } else { fp.json_tolerate -= {.Non_Finite} }
-					}
-					if r.has_infer && .Infer not_in o.cli_set { fp.infer, fp.dsv_in.infer = r.infer, r.infer }
-					if r.has_delimiter && .Delimiter not_in o.cli_set { fp.dsv_in.delimiter, fp.dsv_in_set = r.delimiter, true }
-					if r.has_comment && .Comment not_in o.cli_set { fp.dsv_in.comment, fp.dsv_in_set = r.comment, true }
-					if r.has_no_header && .No_Header not_in o.cli_set {
-						fp.dsv_in.no_header = r.no_header
-						if r.no_header { fp.dsv_in_set = true }
-					}
-					if r.has_ragged && .Ragged not_in o.cli_set {
-						if r.ragged { fp.dsv_tolerate += {.Ragged}; fp.dsv_in_set = true } else { fp.dsv_tolerate -= {.Ragged} }
-					}
-					if r.has_lazy_quotes && .Lazy_Quotes not_in o.cli_set {
-						if r.lazy_quotes { fp.dsv_tolerate += {.Bare_Quote}; fp.dsv_in_set = true } else { fp.dsv_tolerate -= {.Bare_Quote} }
-					}
-					if r.has_encoding && .Encoding not_in o.cli_set {
-						fp.encoding, fp.encoding_set, fp.encoding_from_rule = r.encoding, r.encoding != .Auto, true
-					}
-					if r.has_encoding_lossy && .Encoding_Lossy not_in o.cli_set {
-						fp.encoding_lossy = r.encoding_lossy
+					apply_compiled_schema_opts(&fp.opts, &r.schema_opts, o.cli_set, is_rule = true)
+					if apply_compiled_read_opts(&fp.opts, &r.read, o.cli_set, is_rule = true) {
+						fp.encoding_from_rule = true
 					}
 					for rp in r.redact { append_unique_str(&fp.redact_paths, rp) }
-					if r.has_skip_bad && .Skip_Bad not_in o.cli_set { fp.skip_bad = r.skip_bad }
+					if r.has_skip_bad && .Skip_Bad not_in o.cli_set { fp.opts.skip_bad = r.skip_bad }
 					cli_sheet_sel := (o.cli_set & {.Sheet, .Table, .Sheet_Range, .Defined_Name, .All_Sheets}) != {}
 					if !cli_sheet_sel {
 						if r.has_sheet {
-							fp.sheet_in.sheet = r.sheet
-							fp.sheet_in.selector = r.sheet_selector
-							fp.sheet_in.all_sheets = false
+							fp.opts.sheet_in.sheet = r.sheet
+							fp.opts.sheet_in.selector = r.sheet_selector
+							fp.opts.sheet_in.all_sheets = false
 						}
 						if r.has_all_sheets {
-							fp.sheet_in.all_sheets = r.all_sheets
-							if r.all_sheets { fp.sheet_in.sheet, fp.sheet_in.selector = "", .Sheet }
+							fp.opts.sheet_in.all_sheets = r.all_sheets
+							if r.all_sheets { fp.opts.sheet_in.sheet, fp.opts.sheet_in.selector = "", .Sheet }
 						}
 					}
-					if r.has_header_row && .Header_Row not_in o.cli_set { fp.sheet_in.header_row = r.header_row }
+					if r.has_header_row && .Header_Row not_in o.cli_set { fp.opts.sheet_in.header_row = r.header_row }
 					if r.has_skip_hidden_sheets && .Skip_Hidden_Sheets not_in o.cli_set {
-						if r.skip_hidden_sheets { fp.sheet_in.flags += {.Skip_Hidden_Sheets} } else { fp.sheet_in.flags -= {.Skip_Hidden_Sheets} }
+						if r.skip_hidden_sheets { fp.opts.sheet_in.flags += {.Skip_Hidden_Sheets} } else { fp.opts.sheet_in.flags -= {.Skip_Hidden_Sheets} }
 					}
 					if r.has_skip_hidden_rows && .Skip_Hidden_Rows not_in o.cli_set {
-						if r.skip_hidden_rows { fp.sheet_in.flags += {.Skip_Hidden_Rows} } else { fp.sheet_in.flags -= {.Skip_Hidden_Rows} }
+						if r.skip_hidden_rows { fp.opts.sheet_in.flags += {.Skip_Hidden_Rows} } else { fp.opts.sheet_in.flags -= {.Skip_Hidden_Rows} }
 					}
 					if r.has_skip_hidden_cols && .Skip_Hidden_Cols not_in o.cli_set {
-						if r.skip_hidden_cols { fp.sheet_in.flags += {.Skip_Hidden_Cols} } else { fp.sheet_in.flags -= {.Skip_Hidden_Cols} }
+						if r.skip_hidden_cols { fp.opts.sheet_in.flags += {.Skip_Hidden_Cols} } else { fp.opts.sheet_in.flags -= {.Skip_Hidden_Cols} }
 					}
 					if r.has_fill_merged && .Fill_Merged not_in o.cli_set {
-						if r.fill_merged { fp.sheet_in.flags += {.Fill_Merged} } else { fp.sheet_in.flags -= {.Fill_Merged} }
+						if r.fill_merged { fp.opts.sheet_in.flags += {.Fill_Merged} } else { fp.opts.sheet_in.flags -= {.Fill_Merged} }
 					}
 					if is_fmt_or_edit {
-						if !cli_layout {
-							if r.has_compact {
-								fp.compact = r.compact
-								if r.compact { fp.tab, fp.indent_set = false, false }
-							}
-							if r.has_tab {
-								fp.tab = r.tab
-								if r.tab {
-									fp.compact, fp.indent, fp.indent_set = false, -1, true
-								} else if fp.indent < 0 {
-									fp.indent, fp.indent_set = 2, false
-								}
-							}
-							if r.has_indent {
-								fp.compact, fp.tab, fp.indent, fp.indent_set = false, false, r.indent, true
-							}
-						}
-						if r.has_sort_keys && .Sort_Keys not_in o.cli_set { fp.sort_keys = r.sort_keys }
-						if r.has_ascii && .Ascii not_in o.cli_set { fp.ascii = r.ascii }
-						if o.command == .Fmt {
-							if r.has_out_delimiter && .Out_Delimiter not_in o.cli_set { fp.dsv_out.delimiter, fp.dsv_out_set = r.out_delimiter, true }
-							if r.has_out_comment && .Out_Comment not_in o.cli_set { fp.dsv_out.comment, fp.dsv_out_set = r.out_comment, true }
-							if r.has_out_no_header && .Out_No_Header not_in o.cli_set { fp.dsv_out.no_header, fp.dsv_out_set = r.out_no_header, true }
-							if r.has_crlf && .Crlf not_in o.cli_set { fp.dsv_out.crlf, fp.dsv_out_set = r.crlf, true }
-							if r.has_grow_header && .Grow_Header not_in o.cli_set { fp.grow_header = r.grow_header }
-						}
+						apply_compiled_fmt_opts(&fp.opts, &r.fmt_opts, o.cli_set, o.command == .Fmt, is_rule = true)
 					}
 				}
 			}
@@ -406,16 +365,12 @@ resolve_file_policy :: proc(
 	}
 
 	if !fp.has_format {
-		tmp := o^
+		tmp := fp.opts
 		tmp.project_config = nil
-		tmp.yaml_schema = fp.yaml_schema
-		tmp.yaml_schema_set = fp.yaml_set
-		tmp.sheet_in = fp.sheet_in
 		fp.spec, fp.framing = detect_file_spec(&tmp, path, alloc)
 	} else {
-		tmp := Options{yaml_schema = fp.yaml_schema, yaml_schema_set = fp.yaml_set}
-		fp.spec = promote_yaml_spec(&tmp, fp.spec)
-		if fp.sheet_in.all_sheets {
+		fp.spec = promote_yaml_spec(&fp.opts, fp.spec)
+		if fp.opts.sheet_in.all_sheets {
 			if se, sok := engine.entry_of_spec(fp.spec); sok && se.family == .Sheet {
 				fp.framing = .Single
 			}
@@ -423,7 +378,7 @@ resolve_file_policy :: proc(
 	}
 	if !fp.encoding_from_rule && .Encoding not_in o.cli_set && .Encoding_Lossy not_in o.cli_set {
 		if fe, fe_ok := engine.entry_of_spec(fp.spec); fe_ok && fe.binary {
-			fp.encoding, fp.encoding_set, fp.encoding_lossy = .Auto, false, false
+			fp.opts.encoding, fp.opts.encoding_set, fp.opts.encoding_lossy = .Auto, false, false
 		}
 	}
 	return fp
@@ -432,41 +387,14 @@ resolve_file_policy :: proc(
 // Creates a shallow per-file `Options` copy with `File_Policy` fields applied (borrowing slices from `fp`).
 @(private, optimization_mode = "favor_size")
 options_with_policy :: proc(o: ^Options, fp: ^File_Policy) -> Options {
-	eff := o^
+	_ = o
+	eff := fp.opts
+	eff.redact_paths = fp.redact_paths
 	if fp.has_format {
 		eff.has_from = true
 		eff.from_spec = fp.spec
 		eff.from_framing = fp.framing
 	}
-	eff.schema_file = fp.schema_path
-	eff.schema_ref = fp.schema_ref
-	eff.schema_draft = fp.schema_draft
-	eff.format_assert = fp.format_assert
-	eff.dups = fp.dups
-	eff.yaml_schema = fp.yaml_schema
-	eff.yaml_schema_set = fp.yaml_set
-	eff.xml_arrays = fp.xml_arrays
-	eff.xml_tolerate = fp.xml_tolerate
-	eff.json_tolerate = fp.json_tolerate
-	eff.dsv_in = fp.dsv_in
-	eff.dsv_in_set = fp.dsv_in_set
-	eff.dsv_tolerate = fp.dsv_tolerate
-	eff.infer = fp.infer
-	eff.skip_bad = fp.skip_bad
-	eff.encoding = fp.encoding
-	eff.encoding_set = fp.encoding_set
-	eff.encoding_lossy = fp.encoding_lossy
-	eff.redact_paths = fp.redact_paths
-	eff.indent = fp.indent
-	eff.indent_set = fp.indent_set
-	eff.tab = fp.tab
-	eff.compact = fp.compact
-	eff.sort_keys = fp.sort_keys
-	eff.ascii = fp.ascii
-	eff.dsv_out = fp.dsv_out
-	eff.dsv_out_set = fp.dsv_out_set
-	eff.grow_header = fp.grow_header
-	eff.sheet_in = fp.sheet_in
 	return eff
 }
 

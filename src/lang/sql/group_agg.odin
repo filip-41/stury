@@ -3,6 +3,7 @@ package sql
 import "core:math"
 import "core:strconv"
 import "core:strings"
+import base_sort "stury:lib/base/sort"
 import "stury:lib/query"
 
 @(private)
@@ -91,154 +92,35 @@ f64_midpoint :: #force_inline proc "contextless" (a, b: f64) -> f64 {
 	return a + (b - a) * 0.5
 }
 
-@(private = "file")
-heapsort_f64_finite :: proc "contextless" (xs: []f64) {
-	n := len(xs)
-	if n <= 1 {
-		return
-	}
-	sift :: proc "contextless" (a: []f64, start, end: int) {
-		root := start
-		for {
-			child := root * 2 + 1
-			if child > end { break }
-			if child + 1 <= end && a[child] < a[child + 1] {
-				child += 1
-			}
-			if a[root] < a[child] {
-				a[root], a[child] = a[child], a[root]
-				root = child
-			} else {
-				break
-			}
-		}
-	}
-	for start := (n - 2) / 2; start >= 0; start -= 1 {
-		sift(xs, start, n - 1)
-	}
-	for end := n - 1; end > 0; end -= 1 {
-		xs[end], xs[0] = xs[0], xs[end]
-		sift(xs, 0, end - 1)
-	}
-}
-
-// 3-way Dutch-flag introselect over finite/Inf (non-NaN) floats: O(n) average and O(n) on
-// duplicates, falling back to O(n log n) heapsort if median-of-3 degrades, while checking step budget.
+// 3-way Dutch-flag introselect over finite/Inf (non-NaN) floats with step-budget checks.
 @(private = "file")
 select_nth_f64_non_nan :: proc(ec: ^Eval_Ctx, xs: []f64, k: int) -> (val: f64, ok: bool) {
-	lo, hi := 0, len(xs) - 1
-	budget := 64
-	for lo < hi {
-		if !tick_step(ec) {
-			return 0, false
-		}
-		if budget == 0 {
-			heapsort_f64_finite(xs[lo:hi + 1])
-			return xs[k], true
-		}
-		budget -= 1
-		mid := lo + (hi - lo) / 2
-		if xs[mid] < xs[lo] { xs[lo], xs[mid] = xs[mid], xs[lo] }
-		if xs[hi] < xs[lo]  { xs[lo], xs[hi] = xs[hi], xs[lo] }
-		if xs[hi] < xs[mid] { xs[mid], xs[hi] = xs[hi], xs[mid] }
-		pivot := xs[mid]
-		lt, i, gt := lo, lo, hi
-		for i <= gt {
-			x := xs[i]
-			if x < pivot {
-				xs[lt], xs[i] = x, xs[lt]
-				lt += 1
-				i += 1
-			} else if x > pivot {
-				xs[i], xs[gt] = xs[gt], x
-				gt -= 1
-			} else {
-				i += 1
-			}
-		}
-		if k < lt {
-			hi = lt - 1
-		} else if k > gt {
-			lo = gt + 1
-		} else {
-			return xs[k], true
-		}
+	cmp :: #force_inline proc(a, b: f64, _: rawptr) -> int {
+		return -1 if a < b else (1 if a > b else 0)
+	}
+	tick :: proc(raw: rawptr) -> bool {
+		return tick_step((^Eval_Ctx)(raw))
+	}
+	if !base_sort.introselect_by(xs, k, ec, cmp, tick) {
+		return 0, false
 	}
 	return xs[k], true
 }
 
 @(private = "file")
-heapsort_val :: proc(h: ^query.Heap, xs: []query.Value) {
-	n := len(xs)
-	if n <= 1 {
-		return
-	}
-	sift :: proc(h: ^query.Heap, a: []query.Value, start, end: int) {
-		root := start
-		for {
-			child := root * 2 + 1
-			if child > end { break }
-			if child + 1 <= end && query.compare_numbers(h, a[child], a[child + 1]) < 0 {
-				child += 1
-			}
-			if query.compare_numbers(h, a[root], a[child]) < 0 {
-				a[root], a[child] = a[child], a[root]
-				root = child
-			} else {
-				break
-			}
-		}
-	}
-	for start := (n - 2) / 2; start >= 0; start -= 1 {
-		sift(h, xs, start, n - 1)
-	}
-	for end := n - 1; end > 0; end -= 1 {
-		xs[end], xs[0] = xs[0], xs[end]
-		sift(h, xs, 0, end - 1)
-	}
-}
-
-@(private = "file")
 select_nth_val :: proc(ec: ^Eval_Ctx, h: ^query.Heap, xs: []query.Value, k: int) -> bool {
-	lo, hi := 0, len(xs) - 1
-	budget := 64
-	for lo < hi {
-		if !tick_step(ec) {
-			return false
-		}
-		if budget == 0 {
-			heapsort_val(h, xs[lo:hi + 1])
-			return true
-		}
-		budget -= 1
-		mid := lo + (hi - lo) / 2
-		if query.compare_numbers(h, xs[mid], xs[lo]) < 0 { xs[lo], xs[mid] = xs[mid], xs[lo] }
-		if query.compare_numbers(h, xs[hi], xs[lo]) < 0  { xs[lo], xs[hi] = xs[hi], xs[lo] }
-		if query.compare_numbers(h, xs[hi], xs[mid]) < 0 { xs[mid], xs[hi] = xs[hi], xs[mid] }
-		pivot := xs[mid]
-		lt, i, gt := lo, lo, hi
-		for i <= gt {
-			c := query.compare_numbers(h, xs[i], pivot)
-			if c < 0 {
-				xs[lt], xs[i] = xs[i], xs[lt]
-				lt += 1
-				i += 1
-			} else if c > 0 {
-				xs[i], xs[gt] = xs[gt], xs[i]
-				gt -= 1
-			} else {
-				i += 1
-			}
-		}
-		if k < lt {
-			hi = lt - 1
-		} else if k > gt {
-			lo = gt + 1
-		} else {
-			return true
-		}
+	Val_Select_Ctx :: struct {
+		ec: ^Eval_Ctx,
+		h:  ^query.Heap,
 	}
-	return true
+	ctx := Val_Select_Ctx{ec = ec, h = h}
+	cmp :: #force_inline proc(a, b: query.Value, raw: rawptr) -> int {
+		return query.compare_numbers((^Val_Select_Ctx)(raw).h, a, b)
+	}
+	tick :: proc(raw: rawptr) -> bool {
+		return tick_step((^Val_Select_Ctx)(raw).ec)
+	}
+	return base_sort.introselect_by(xs, k, &ctx, cmp, tick)
 }
 
 // Per-group aggregate accumulator updates (`update_agg_acc`), finalization
@@ -254,7 +136,7 @@ update_agg_acc :: proc(run: ^Run, acc: ^Agg_Acc, v, delim_val: query.Value) -> R
 	if acc.spec.kind == .Array_Agg {
 		av := query.NULL if v.kind == .Absent else v
 		if acc.spec.is_distinct {
-			added, st := value_set_insert(&acc.distinct_set, av)
+			_, added, st := query.value_set_add(&acc.distinct_set, av, detach = true)
 			if st != .Ok { return map_heap_end(h) }
 			if !added { return .Done }
 		}
@@ -273,7 +155,7 @@ update_agg_acc :: proc(run: ^Run, acc: ^Agg_Acc, v, delim_val: query.Value) -> R
 		return .Done
 	}
 	if acc.spec.is_distinct {
-		added, st := value_set_insert(&acc.distinct_set, v)
+		_, added, st := query.value_set_add(&acc.distinct_set, v, detach = true)
 		if st != .Ok {
 			return map_heap_end(h)
 		}

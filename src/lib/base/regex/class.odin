@@ -7,6 +7,7 @@ package regex
 import "core:slice"
 import "core:strings"
 import "core:unicode/utf8"
+import base_sort "stury:lib/base/sort"
 
 // A bracket class, or one of the escapes \w \d \s \p{...} as a class of one property.
 Class :: struct {
@@ -318,7 +319,7 @@ ascii_only :: proc(cls: ^Class) -> bool {
 	return true
 }
 
-// Sorts `keys` in place without indirect comparator callbacks: insertion sort for short slices, `slice.sort` otherwise.
+// Sorts `keys` in place without indirect comparator callbacks: insertion sort for short slices, `base_sort.ordered` otherwise.
 sort_runs :: proc(keys: []$T) {
 	n := len(keys)
 	if n <= 32 {
@@ -332,7 +333,7 @@ sort_runs :: proc(keys: []$T) {
 		}
 		return
 	}
-	slice.sort(keys)
+	base_sort.ordered(keys)
 }
 
 // Sorts `runs` and joins the runs that overlap or touch, strictly in place. Returns the shortened slice.
@@ -354,7 +355,7 @@ merge_runs :: proc(runs: [][2]rune) -> [][2]rune {
 				runs[j] = x
 			}
 		} else {
-			slice.sort_by(runs, proc(a, b: [2]rune) -> bool { return a[0] < b[0] || a[0] == b[0] && a[1] < b[1] })
+			base_sort.by(runs, proc(a, b: [2]rune) -> bool { return a[0] < b[0] || a[0] == b[0] && a[1] < b[1] })
 		}
 	}
 	n := 0

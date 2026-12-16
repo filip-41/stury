@@ -26,43 +26,16 @@ eval_date_func :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 		if !dok || sec < spell.MIN_YEAR0_SEC || sec > spell.MAX_YEAR9999_SEC {
 			return ec_fail(ec, .Failed, "invalid ISO-8601 date/timestamp string")
 		}
-		days := sec / 86400
-		sod := sec % 86400
-		if sod < 0 {
-			sod += 86400
-			days -= 1
-		}
-		year, month, day := spell.civil_from_days_i64(days)
-		hour := sod / 3600
-		rem := sod % 3600
-		minute := rem / 60
-		second := rem % 60
 		if e.func_kind == .Date_Part {
-			switch {
-			case ascii_eq_fold(part, "year"):   return query.int_value(year), true
-			case ascii_eq_fold(part, "month"):  return query.int_value(month), true
-			case ascii_eq_fold(part, "day"):    return query.int_value(day), true
-			case ascii_eq_fold(part, "hour"):   return query.int_value(hour), true
-			case ascii_eq_fold(part, "minute"): return query.int_value(minute), true
-			case ascii_eq_fold(part, "second"): return query.int_value(second), true
-			case ascii_eq_fold(part, "epoch"):  return query.int_value(sec), true
+			val, pok := query.date_part_sec(sec, part)
+			if !pok {
+				return ec_fail(ec, .Failed, "unsupported DATE_PART unit (supported: year, month, day, dow, doy, hour, minute, second, epoch)")
 			}
-			return ec_fail(ec, .Failed, "unsupported DATE_PART unit (supported: year, month, day, hour, minute, second, epoch)")
+			return query.int_value(val), true
 		}
-		trunc_sec: i64
-		switch {
-		case ascii_eq_fold(part, "year"):
-			trunc_sec = spell.days_from_civil_i64(year, 1, 1) * 86400
-		case ascii_eq_fold(part, "month"):
-			trunc_sec = spell.days_from_civil_i64(year, month, 1) * 86400
-		case ascii_eq_fold(part, "day"):
-			trunc_sec = sec - sod
-		case ascii_eq_fold(part, "hour"):
-			trunc_sec = sec - sod % 3600
-		case ascii_eq_fold(part, "minute"):
-			trunc_sec = sec - second
-		case:
-			return ec_fail(ec, .Failed, "unsupported DATE_TRUNC unit (supported: year, month, day, hour, minute)")
+		trunc_sec, tok := query.date_trunc_sec(sec, part)
+		if !tok {
+			return ec_fail(ec, .Failed, "unsupported DATE_TRUNC unit (supported: year, month, week, day, hour, minute, second)")
 		}
 		buf: [32]u8
 		n, fok := spell.put_rfc3339_utc_sec(buf[:], trunc_sec)

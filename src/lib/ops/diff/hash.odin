@@ -102,7 +102,7 @@ hash_val :: proc(d: ^Differ, side: int, v: Val, base_depth := 0) -> u64 {
 	acc := HASH_SEED_ARR ~ d.opts.seed
 	for elem in v.group {
 		vh := hash_node(d, side, elem, base_depth + 1)
-		if d.too_deep || d.scratch_gate.failed {
+		if d.too_deep || d.scratch_gate.refused {
 			return 1
 		}
 		acc = spell.mix64(acc ~ vh)
@@ -160,7 +160,7 @@ hash_member_slow :: #force_no_inline proc(
 	buf: [256]u8 = ---
 	ks, _, kk, ok := read_member_key(d, side, f.c, k_node, buf[:])
 	if !ok {
-		return 1, false, d.scratch_gate.failed
+		return 1, false, d.scratch_gate.refused
 	}
 	kh = hash_member_key(kk, ks, d.opts.seed)
 	if grouped && !f.c.once {

@@ -44,20 +44,7 @@ to_rules_description :: proc(
 	out: rules.Description,
 	err: runtime.Allocator_Error,
 ) {
-	d := rules.Description{allocator = allocator, root = rules.NONE}
-	d.nodes.allocator = allocator
-	d.arrays.allocator = allocator
-	d.objects.allocator = allocator
-	d.texts.allocator = allocator
-	d.anchors.allocator = allocator
-	d.roots.allocator = allocator
-	d.bases.allocator = allocator
-	d.owned_values.allocator = allocator
-	nm, nm_err := make(map[rules.Node_Index]string, 4, allocator)
-	if nm_err != nil {
-		return {}, nm_err
-	}
-	d.names = nm
+	d := rules.description_init(allocator)
 	defer if err != nil {
 		rules.description_destroy(&d)
 	}
@@ -76,23 +63,6 @@ to_rules_description :: proc(
 }
 
 @(private = "file", require_results)
-keep_text :: proc(d: ^rules.Description, s: string, a: runtime.Allocator) -> (out: string, err: runtime.Allocator_Error) {
-	if len(s) == 0 {
-		return "", nil
-	}
-	cp, cerr := strings.clone(s, a)
-	if cerr != nil || len(cp) != len(s) || raw_data(cp) == nil {
-		delete(cp, a)
-		return "", cerr if cerr != nil else .Out_Of_Memory
-	}
-	if _, aerr := append(&d.texts, cp); aerr != nil {
-		delete(cp, a)
-		return "", aerr
-	}
-	return cp, nil
-}
-
-@(private = "file", require_results)
 build_struct_rules :: proc(d: ^rules.Description, fields: []Field, nullable: bool, depth: int, a: runtime.Allocator) -> (idx: rules.Node_Index, err: runtime.Allocator_Error) {
 	if depth > 64 {
 		idx = rules.Node_Index(len(d.nodes))
@@ -106,7 +76,7 @@ build_struct_rules :: proc(d: ^rules.Description, fields: []Field, nullable: boo
 	}
 	for &f, i in fields {
 		cn := build_field_rules(d, &f, depth + 1, a) or_return
-		name := keep_text(d, f.name, a) or_return
+		name := rules.keep_text(d, f.name) or_return
 		members[i] = {name = name, node = cn, required = !f.nullable}
 	}
 	// Strict columns: disallow unknown members (`additional = Node{kinds = {}}`).

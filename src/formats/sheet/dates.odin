@@ -313,9 +313,9 @@ ods_date_value_from_iso :: proc "contextless" (text: string, dk: tape.Date_Kind,
 }
 
 // Formats an `HH:MM:SS[.frac]` time of day as an ODF duration `PT#H#M#S[.frac]` for
-// `office:time-value` attributes. Requires `len(buf) >= 24`.
-@(private)
-ods_time_value_from_iso :: proc "contextless" (text: string, buf: ^[32]u8) -> (string, bool) #no_bounds_check {
+// `office:time-value` attributes.
+@(private = "file")
+ods_time_value_from_iso :: proc "contextless" (text: string, buf: ^[64]u8) -> (string, bool) #no_bounds_check {
 	hh, mm, ss, flo, fhi, ok := parse_iso_time_parts(text, 0)
 	if !ok || fhi != len(text) {
 		return "", false
@@ -341,6 +341,31 @@ ods_time_value_from_iso :: proc "contextless" (text: string, buf: ^[32]u8) -> (s
 	}
 	buf[k] = 'S'; k += 1
 	return string(buf[:k]), true
+}
+
+// Converts an ISO-8601 string and `Date_Kind` into ODF `office:value-type` ("date" or "time")
+// and its corresponding `office:date-value` / `office:time-value` attribute spelling.
+@(private)
+ods_date_attr_from_iso :: #force_inline proc "contextless" (
+	s: string,
+	dk: tape.Date_Kind,
+	buf: ^[64]u8,
+) -> (vtype: string, val_attr: string, ok: bool) {
+	#partial switch dk {
+	case .Local_Date:
+		if _, _, _, dok := parse_iso_date_parts(s); dok && len(s) == 10 {
+			return "date", s, true
+		}
+	case .Local_Datetime, .Datetime:
+		if dv, dok := ods_date_value_from_iso(s, dk, buf); dok {
+			return "date", dv, true
+		}
+	case .Local_Time:
+		if tv, tok := ods_time_value_from_iso(s, buf); tok {
+			return "time", tv, true
+		}
+	}
+	return "", "", false
 }
 
 // Normalizes an ODF ISO-8601 duration `PT[H]H[M]M[S[.frac]]S` to `HH:MM:SS` (time of day, `tod`)

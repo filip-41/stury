@@ -2,6 +2,7 @@ package msgpack
 
 import "base:intrinsics"
 import "base:runtime"
+import "stury:lib/codec/binary"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
 import "stury:lib/ops/build"
@@ -217,18 +218,7 @@ records_validate_parallel :: #force_no_inline proc(r: ^Records, out: []tape.Reco
 }
 
 @(private = "file")
-Concat_Batch_Head :: struct {
-	ctx:  Concat_Chunk_Context,
-	pos:  u64,
-	out:  []tape.Record,
-	read: tape.Read_Options,
-}
-
-@(private = "file")
-concat_count_chunk :: proc(data: rawptr, chunk: ^tape.Record_Chunk, k: int) #no_bounds_check {
-	_ = k
-	d := (^Concat_Batch_Head)(data)
-	src := d.ctx.src
+concat_count_chunk :: proc(src: []u8, chunk: ^tape.Record_Chunk) #no_bounds_check {
 	src_n := u64(len(src))
 	pos := chunk.lo
 	count := u64(0)
@@ -252,9 +242,8 @@ PARALLEL_MIN_WINDOW :: u64(64 * 1024)
 // Samples average item size to avoid O(N^2) full-tail scans on small `limit` batches; falls back to
 // serial immediately when the batch's estimated byte span is below `PARALLEL_MIN_WINDOW`.
 @(private = "file", require_results)
-concat_plan_window :: proc(r: ^tape.Records, limit: int, chunks: []tape.Record_Chunk, data: rawptr) -> (nc, active, total: int, ok: bool) {
-	d := (^Concat_Batch_Head)(data)
-	src := d.ctx.src
+concat_plan_window :: proc(r: ^tape.Records, limit: int, chunks: []tape.Record_Chunk, _: rawptr) -> (nc, active, total: int, ok: bool) {
+	src := r.src
 	n := u64(len(src))
 	pos := r.pos
 	if pos >= n || limit < build.PARALLEL_MIN_RECORDS || r.opts.runner == nil || r.opts.runner.threads <= 0 {
@@ -279,25 +268,21 @@ concat_plan_window :: proc(r: ^tape.Records, limit: int, chunks: []tape.Record_C
 		}
 		avg = max((p - pos) / samples, 1)
 	}
-	rem := n - pos
-	est := rem if u64(limit) > rem / avg else u64(limit) * avg
-	if est < PARALLEL_MIN_WINDOW {
+	win_end, wok := binary.concat_window_end(pos, n, r.index, avg, limit, PARALLEL_MIN_WINDOW)
+	if !wok {
 		return 0, 0, 0, false
 	}
-	pad := est / 8 if r.index >= 64 else est / 3
-	target := rem if est >= rem - pad else est + pad
-	win_end := n if target >= rem - rem / 4 else pos + target
 
-	nc = cut_concat_chunks(src, pos, win_end, r.opts.runner, d.ctx.opts, chunks)
+	nc = cut_concat_chunks(src, pos, win_end, r.opts.runner, r.opts, chunks)
 	if nc < 2 || nc > tape.MAX_RECORD_CHUNKS {
 		return 0, 0, 0, false
 	}
 	Count_Job :: struct {
-		data:   rawptr,
+		src:    []u8,
 		chunks: []tape.Record_Chunk,
 		claim:  build.Worker_Cursor,
 	}
-	cj := Count_Job{data = data, chunks = chunks[:nc]}
+	cj := Count_Job{src = src, chunks = chunks[:nc]}
 	workers := min(r.opts.runner.threads, nc - 1) + 1
 	build.fan_workers(r.opts.runner, workers, &cj, proc(j: ^Count_Job, _: int) {
 		for {
@@ -305,7 +290,7 @@ concat_plan_window :: proc(r: ^tape.Records, limit: int, chunks: []tape.Record_C
 			if !claimed {
 				return
 			}
-			concat_count_chunk(j.data, &j.chunks[k], k)
+			concat_count_chunk(j.src, &j.chunks[k])
 		}
 	})
 	for c in chunks[:nc] {
@@ -323,65 +308,16 @@ concat_plan_window :: proc(r: ^tape.Records, limit: int, chunks: []tape.Record_C
 
 @(private)
 records_find_parallel :: #force_no_inline proc(r: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, cap: int, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator) -> (int, bool) {
-	Find_Data :: struct {
-		using head: Concat_Batch_Head,
-		path:       []tape.Step,
-		answers:    []tape.Span_Answer,
+	find_one :: #force_inline proc(lr: ^Records, path: []tape.Step, out: []tape.Record, answers: []tape.Span_Answer, read: tape.Read_Options, alloc: runtime.Allocator) -> int {
+		return records_find_one(lr, path, out, answers, S, LAX, read, alloc)
 	}
-	run_worker :: proc(data: rawptr, fw: ^build.Find_Worker) {
-		d := (^Find_Data)(data)
-		for {
-			k, ok := build.find_worker_next(fw)
-			if !ok {
-				break
-			}
-			chunk := &fw.chunks[k]
-			if chunk.astray || chunk.limit == 0 {
-				chunk.end_pos = chunk.lo
-				continue
-			}
-			lr: Records
-			lr.records = {src = d.ctx.src[:chunk.hi], opts = d.ctx.opts, framing = .Concatenated, pos = chunk.lo, at = .Open, max_bytes = d.ctx.max_bytes}
-			lr.opts.runner, lr.opts.scratch = nil, fw.scratch
-			lr.spec, lr.steps = S, tape.read_steps(lr.opts)
-			chunk.done = records_find_one(&lr, d.path, d.out[chunk.offset:][:chunk.limit], d.answers[chunk.offset:][:chunk.limit], S, LAX, d.read, fw.alloc)
-			chunk.end_pos, chunk.fatal = lr.pos, lr.err
-		}
-	}
-	fd := Find_Data{head = {{r.src, r.opts, r.max_bytes}, r.pos, out, read}, path = path, answers = answers}
-	return build.records_find_chunks(r, &FORMATS[S], path, 0, cap, caller, &fd, nil, nil, run_worker, concat_plan_window)
+	return binary.records_find_concat_parallel(r, &FORMATS[S], path, out, answers, cap, S, read, caller, concat_plan_window, find_one)
 }
 
 @(private)
 records_scan_parallel :: #force_no_inline proc(r: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, cap: int, $S: Spec, $LAX: bool, read: tape.Read_Options, caller: runtime.Allocator) -> (int, bool) {
-	Scan_Data :: struct {
-		using head: Concat_Batch_Head,
-		demand:     ^tape.Demand,
-		docs:       []tape.Document,
+	scan_one :: #force_inline proc(lr: ^Records, demand: ^tape.Demand, out: []tape.Record, docs: []tape.Document, read: tape.Read_Options, backing, batch_alloc: runtime.Allocator, lent: ^[]tape.Node) -> int {
+		return records_scan_one(lr, demand, out, docs, S, LAX, read, backing, batch_alloc, true, lent)
 	}
-	run_worker :: proc(data: rawptr, sw: ^build.Scan_Worker, wid: int) {
-		d := (^Scan_Data)(data)
-		block := &sw.blocks[wid].block
-		lent: []tape.Node
-		for {
-			k, ok := build.scan_worker_next(sw)
-			if !ok {
-				break
-			}
-			chunk := &sw.chunks[k]
-			if chunk.astray || chunk.limit == 0 {
-				chunk.end_pos = chunk.lo
-				continue
-			}
-			lr: Records
-			lr.records = {src = d.ctx.src[:chunk.hi], opts = d.ctx.opts, framing = .Concatenated, pos = chunk.lo, at = .Open, max_bytes = d.ctx.max_bytes, block = block^}
-			lr.opts.runner, lr.opts.scratch = nil, sw.scratch
-			lr.spec, lr.steps = S, tape.read_steps(lr.opts)
-			chunk.done = records_scan_one(&lr, d.demand, d.out[chunk.offset:][:chunk.limit], d.docs[chunk.offset:][:chunk.limit], S, LAX, d.read, block.backing, sw.batch_alloc, true, &lent)
-			chunk.end_pos, chunk.fatal = lr.pos, lr.err
-			block^ = lr.block
-		}
-	}
-	sd := Scan_Data{head = {{r.src, r.opts, r.max_bytes}, r.pos, out, read}, demand = demand, docs = docs}
-	return build.records_scan_chunks(r, &FORMATS[S], demand, docs, 0, cap, caller, &sd, nil, nil, run_worker, concat_plan_window)
+	return binary.records_scan_concat_parallel(r, &FORMATS[S], demand, out, docs, cap, S, read, caller, concat_plan_window, false, scan_one)
 }

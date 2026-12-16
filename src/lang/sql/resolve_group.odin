@@ -186,64 +186,48 @@ validate_distinct_order_expr :: proc(a: ^Analyzer, stmt: ^Select_Stmt, e: ^Expr,
 	if e == nil || a.err.kind != .None {
 		return
 	}
-	if depth > a.max_depth {
-		a_fail(a, .Depth, e.offset, "maximum expression depth exceeded")
-		return
+	Ctx :: struct {
+		a:    ^Analyzer,
+		stmt: ^Select_Stmt,
 	}
-	if expr_in_select_items(stmt, e, a.max_depth) {
-		return
-	}
-	switch e.kind {
-	case .Literal, .Param:
-	case .Path:
-		if e.alias_ref >= 0 || e.is_outer {
-			return
+	ctx := Ctx{a = a, stmt = stmt}
+	pred :: proc(node: ^Expr, raw: rawptr) -> (hit, stop: bool) {
+		c := (^Ctx)(raw)
+		if expr_in_select_items(c.stmt, node, c.a.max_depth) {
+			return false, true
 		}
-		if e.table_idx >= 0 {
-			for item in stmt.items {
-				if item.kind == .Table_Star && item.table_idx == e.table_idx {
-					return
+		#partial switch node.kind {
+		case .Path:
+			if node.alias_ref >= 0 || node.is_outer {
+				return false, true
+			}
+			if node.table_idx >= 0 {
+				for item in c.stmt.items {
+					if item.kind == .Table_Star && item.table_idx == node.table_idx {
+						return false, true
+					}
 				}
 			}
+			a_fail(c.a, .Semantic, node.offset, "ORDER BY expressions must appear in SELECT list when using DISTINCT")
+			return true, true
+		case .Call:
+			if node.over != nil || is_agg_func(node.func_kind) {
+				a_fail(c.a, .Semantic, node.offset, "ORDER BY expressions must appear in SELECT list when using DISTINCT")
+				return true, true
+			}
+		case .Embed, .Array_Embed, .Exists_Embed:
+			if node.a == nil {
+				a_fail(c.a, .Semantic, node.offset, "ORDER BY expressions must appear in SELECT list when using DISTINCT")
+				return true, true
+			}
+		case .Subquery, .In_Subquery, .Exists_Subquery:
+			a_fail(c.a, .Semantic, node.offset, "ORDER BY expressions must appear in SELECT list when using DISTINCT")
+			return true, true
 		}
-		a_fail(a, .Semantic, e.offset, "ORDER BY expressions must appear in SELECT list when using DISTINCT")
-	case .Unary, .Is_Null, .Is_Bool, .Cast:
-		validate_distinct_order_expr(a, stmt, e.a, depth + 1)
-	case .Binary, .Like:
-		validate_distinct_order_expr(a, stmt, e.a, depth + 1)
-		validate_distinct_order_expr(a, stmt, e.b, depth + 1)
-	case .Between:
-		validate_distinct_order_expr(a, stmt, e.a, depth + 1)
-		validate_distinct_order_expr(a, stmt, e.b, depth + 1)
-		validate_distinct_order_expr(a, stmt, e.c, depth + 1)
-	case .In_List:
-		validate_distinct_order_expr(a, stmt, e.a, depth + 1)
-		for item in e.list {
-			validate_distinct_order_expr(a, stmt, item, depth + 1)
-		}
-	case .Case:
-		validate_distinct_order_expr(a, stmt, e.a, depth + 1)
-		for w in e.whens {
-			validate_distinct_order_expr(a, stmt, w.cond, depth + 1)
-			validate_distinct_order_expr(a, stmt, w.then, depth + 1)
-		}
-		validate_distinct_order_expr(a, stmt, e.b, depth + 1)
-	case .Call:
-		if e.over != nil || is_agg_func(e.func_kind) {
-			a_fail(a, .Semantic, e.offset, "ORDER BY expressions must appear in SELECT list when using DISTINCT")
-			return
-		}
-		for arg in e.list {
-			validate_distinct_order_expr(a, stmt, arg, depth + 1)
-		}
-	case .Embed, .Array_Embed, .Exists_Embed:
-		if e.a == nil {
-			a_fail(a, .Semantic, e.offset, "ORDER BY expressions must appear in SELECT list when using DISTINCT")
-			return
-		}
-		validate_distinct_order_expr(a, stmt, e.a, depth + 1)
-	case .Subquery, .In_Subquery, .Exists_Subquery:
-		a_fail(a, .Semantic, e.offset, "ORDER BY expressions must appear in SELECT list when using DISTINCT")
+		return false, false
+	}
+	if expr_any(e, pred, &ctx, a.max_depth, on_depth = true, depth = depth) && a.err.kind == .None {
+		a_fail(a, .Depth, e.offset, "maximum expression depth exceeded")
 	}
 }
 
@@ -262,73 +246,44 @@ validate_grouped_expr :: proc(a: ^Analyzer, stmt: ^Select_Stmt, e: ^Expr, depth:
 	if e == nil || a.err.kind != .None {
 		return
 	}
-	if depth > a.max_depth {
+	Ctx :: struct {
+		a:     ^Analyzer,
+		stmt:  ^Select_Stmt,
+		depth: int,
+	}
+	ctx := Ctx{a = a, stmt = stmt, depth = depth}
+	pred :: proc(node: ^Expr, raw: rawptr) -> (hit, stop: bool) {
+		c := (^Ctx)(raw)
+		if expr_in_group_by(c.stmt, node, c.a.max_depth) {
+			return false, true
+		}
+		#partial switch node.kind {
+		case .Path:
+			if node.alias_ref >= 0 || node.is_outer {
+				return false, true
+			}
+			a_fail(c.a, .Semantic, node.offset, "column must appear in GROUP BY or be used in an aggregate function")
+			return true, true
+		case .Call:
+			if node.over == nil && is_agg_func(node.func_kind) {
+				return false, true
+			}
+		case .Embed, .Array_Embed, .Exists_Embed:
+			if node.a == nil {
+				a_fail(c.a, .Semantic, node.offset, "implicit-row embedded query cannot be used with GROUP BY or aggregates; pass a grouped column")
+				return true, true
+			}
+		case .Subquery, .Exists_Subquery:
+			validate_grouped_subquery_stmt(c.a, c.stmt, node.subquery, c.depth + 1)
+			return c.a.err.kind != .None, true
+		case .In_Subquery:
+			validate_grouped_subquery_stmt(c.a, c.stmt, node.subquery, c.depth + 1)
+			return c.a.err.kind != .None, false
+		}
+		return false, false
+	}
+	if expr_any(e, pred, &ctx, a.max_depth, on_depth = true, depth = depth) && a.err.kind == .None {
 		a_fail(a, .Depth, e.offset, "maximum expression depth exceeded")
-		return
-	}
-	if expr_in_group_by(stmt, e, a.max_depth) {
-		return
-	}
-	switch e.kind {
-	case .Literal, .Param:
-	case .Path:
-		if e.alias_ref >= 0 || e.is_outer {
-			return
-		}
-		a_fail(a, .Semantic, e.offset, "column must appear in GROUP BY or be used in an aggregate function")
-	case .Unary, .Is_Null, .Is_Bool, .Cast:
-		validate_grouped_expr(a, stmt, e.a, depth + 1)
-	case .Binary, .Like:
-		validate_grouped_expr(a, stmt, e.a, depth + 1)
-		validate_grouped_expr(a, stmt, e.b, depth + 1)
-	case .Between:
-		validate_grouped_expr(a, stmt, e.a, depth + 1)
-		validate_grouped_expr(a, stmt, e.b, depth + 1)
-		validate_grouped_expr(a, stmt, e.c, depth + 1)
-	case .In_List:
-		validate_grouped_expr(a, stmt, e.a, depth + 1)
-		for item in e.list {
-			validate_grouped_expr(a, stmt, item, depth + 1)
-		}
-	case .Case:
-		validate_grouped_expr(a, stmt, e.a, depth + 1)
-		for w in e.whens {
-			validate_grouped_expr(a, stmt, w.cond, depth + 1)
-			validate_grouped_expr(a, stmt, w.then, depth + 1)
-		}
-		validate_grouped_expr(a, stmt, e.b, depth + 1)
-	case .Call:
-		if e.over != nil {
-			for arg in e.list {
-				validate_grouped_expr(a, stmt, arg, depth + 1)
-			}
-			for pe in e.over.partition_by {
-				validate_grouped_expr(a, stmt, pe, depth + 1)
-			}
-			for oi in e.over.order_by {
-				validate_grouped_expr(a, stmt, oi.expr, depth + 1)
-			}
-			validate_grouped_expr(a, stmt, e.over.frame_start.expr, depth + 1)
-			validate_grouped_expr(a, stmt, e.over.frame_end.expr, depth + 1)
-			return
-		}
-		if is_agg_func(e.func_kind) {
-			return
-		}
-		for arg in e.list {
-			validate_grouped_expr(a, stmt, arg, depth + 1)
-		}
-	case .Embed, .Array_Embed, .Exists_Embed:
-		if e.a == nil {
-			a_fail(a, .Semantic, e.offset, "implicit-row embedded query cannot be used with GROUP BY or aggregates; pass a grouped column")
-			return
-		}
-		validate_grouped_expr(a, stmt, e.a, depth + 1)
-	case .Subquery, .Exists_Subquery:
-		validate_grouped_subquery_stmt(a, stmt, e.subquery, depth + 1)
-	case .In_Subquery:
-		validate_grouped_expr(a, stmt, e.a, depth + 1)
-		validate_grouped_subquery_stmt(a, stmt, e.subquery, depth + 1)
 	}
 }
 
@@ -386,79 +341,35 @@ validate_grouped_subquery_expr :: proc(a: ^Analyzer, grp, sub: ^Select_Stmt, e: 
 }
 
 @(private = "file")
-validate_grouped_subquery_table_ref :: proc(a: ^Analyzer, grp, sub: ^Select_Stmt, tbl: ^Table_Ref, depth: int) {
-	if tbl == nil || a.err.kind != .None {
-		return
-	}
-	if depth > a.max_depth {
-		a_fail(a, .Depth, tbl.offset, "maximum expression depth exceeded")
-		return
-	}
-	switch tbl.source {
-	case .Subquery:
-		validate_grouped_subquery_stmt(a, grp, tbl.subquery, depth + 1)
-	case .Unnest:
-		validate_grouped_subquery_expr(a, grp, sub, tbl.unnest_expr, depth + 1)
-	case .Embed:
-		validate_grouped_subquery_table_ref(a, grp, sub, tbl.embed_src, depth + 1)
-	case .Pivot:
-		if tbl.pivot != nil {
-			validate_grouped_subquery_table_ref(a, grp, sub, tbl.pivot.input, depth + 1)
-			validate_grouped_subquery_expr(a, grp, sub, tbl.pivot.on_expr, depth + 1)
-			for ii in tbl.pivot.in_items {
-				validate_grouped_subquery_expr(a, grp, sub, ii.expr, depth + 1)
-			}
-			for pa in tbl.pivot.aggs {
-				validate_grouped_subquery_expr(a, grp, sub, pa.expr, depth + 1)
-			}
-			for ge in tbl.pivot.group_by {
-				validate_grouped_subquery_expr(a, grp, sub, ge, depth + 1)
-			}
-		}
-	case .Unpivot:
-		if tbl.unpivot != nil {
-			validate_grouped_subquery_table_ref(a, grp, sub, tbl.unpivot.input, depth + 1)
-		}
-	case .Describe, .Summarize:
-		validate_grouped_subquery_table_ref(a, grp, sub, tbl.meta_src, depth + 1)
-	case .Main, .Aux, .Cte:
-	}
-}
-
-@(private = "file")
 validate_grouped_subquery_stmt :: proc(a: ^Analyzer, grp: ^Select_Stmt, sub: ^Select_Stmt, depth: int) {
-	if sub == nil || a.err.kind != .None || sub.outer_table_count == 0 {
+	if sub == nil || a.err.kind != .None {
 		return
 	}
-	if depth > a.max_depth {
+	Sub_Stmt_Ctx :: struct {
+		a:   ^Analyzer,
+		grp: ^Select_Stmt,
+	}
+	ctx := Sub_Stmt_Ctx{a = a, grp = grp}
+	on_stmt :: proc(s: ^Select_Stmt, _: int, raw: rawptr) -> (hit, stop: bool) {
+		c := (^Sub_Stmt_Ctx)(raw)
+		if c.a.err.kind != .None { return true, true }
+		if s.outer_table_count == 0 { return false, true }
+		return false, false
+	}
+	on_expr :: proc(e: ^Expr, s: ^Select_Stmt, d: int, raw: rawptr) -> bool {
+		c := (^Sub_Stmt_Ctx)(raw)
+		validate_grouped_subquery_expr(c.a, c.grp, s, e, d)
+		return c.a.err.kind != .None
+	}
+	w := Stmt_Walker{
+		ctx       = &ctx,
+		max_depth = a.max_depth,
+		on_depth  = true,
+		on_stmt   = on_stmt,
+		on_expr   = on_expr,
+	}
+	if stmt_walk(&w, sub, include_branches = true, depth = depth) && a.err.kind == .None {
 		a_fail(a, .Depth, 0, "maximum expression depth exceeded")
-		return
-	}
-	for cte in sub.ctes {
-		validate_grouped_subquery_stmt(a, grp, cte.query, depth + 1)
-	}
-	validate_grouped_subquery_table_ref(a, grp, sub, &sub.from, depth)
-	for &j in sub.joins {
-		validate_grouped_subquery_table_ref(a, grp, sub, &j.table, depth)
-		validate_grouped_subquery_expr(a, grp, sub, j.on, depth + 1)
-	}
-	for item in sub.items {
-		if item.kind == .Expr {
-			validate_grouped_subquery_expr(a, grp, sub, item.expr, depth + 1)
-		}
-	}
-	validate_grouped_subquery_expr(a, grp, sub, sub.where_expr, depth + 1)
-	for ge in sub.group_by {
-		validate_grouped_subquery_expr(a, grp, sub, ge, depth + 1)
-	}
-	validate_grouped_subquery_expr(a, grp, sub, sub.having, depth + 1)
-	for oi in sub.order_by {
-		if oi.ordinal == 0 {
-			validate_grouped_subquery_expr(a, grp, sub, oi.expr, depth + 1)
-		}
-	}
-	for br in sub.set_branches {
-		validate_grouped_subquery_stmt(a, grp, br.stmt, depth + 1)
 	}
 }
 
@@ -473,69 +384,37 @@ Table_Ref_Info :: struct {
 
 @(private = "file")
 expr_table_refs :: proc(e: ^Expr, right_idx: int, info: ^Table_Ref_Info, depth, max_depth: int) {
-	if e == nil {
-		return
+	Ctx :: struct {
+		right_idx: int,
+		info:      ^Table_Ref_Info,
 	}
-	if depth > max_depth {
-		info.has_unres = true
-		return
+	ctx := Ctx{right_idx = right_idx, info = info}
+	pred :: proc(node: ^Expr, raw: rawptr) -> (hit, stop: bool) {
+		c := (^Ctx)(raw)
+		#partial switch node.kind {
+		case .Path:
+			if node.is_outer {
+				c.info.has_left = true
+			} else if node.table_idx < 0 || node.table_idx > c.right_idx {
+				c.info.has_unres = true
+			} else if node.table_idx == c.right_idx {
+				c.info.has_right = true
+			} else {
+				c.info.has_left = true
+			}
+			return false, true
+		case .Embed, .Array_Embed, .Exists_Embed:
+			if node.a == nil {
+				c.info.has_unres = true
+				return false, true
+			}
+		case .Subquery, .In_Subquery, .Exists_Subquery:
+			c.info.has_unres = true
+			return false, true
+		}
+		return false, false
 	}
-	switch e.kind {
-	case .Literal, .Param:
-	case .Path:
-		if e.is_outer {
-			info.has_left = true
-			return
-		}
-		if e.table_idx < 0 || e.table_idx > right_idx {
-			info.has_unres = true
-		} else if e.table_idx == right_idx {
-			info.has_right = true
-		} else {
-			info.has_left = true
-		}
-	case .Unary, .Is_Null, .Is_Bool, .Cast:
-		expr_table_refs(e.a, right_idx, info, depth + 1, max_depth)
-	case .Embed, .Array_Embed, .Exists_Embed:
-		if e.a == nil {
-			info.has_unres = true
-		} else {
-			expr_table_refs(e.a, right_idx, info, depth + 1, max_depth)
-		}
-	case .Binary, .Like:
-		expr_table_refs(e.a, right_idx, info, depth + 1, max_depth)
-		expr_table_refs(e.b, right_idx, info, depth + 1, max_depth)
-	case .Between:
-		expr_table_refs(e.a, right_idx, info, depth + 1, max_depth)
-		expr_table_refs(e.b, right_idx, info, depth + 1, max_depth)
-		expr_table_refs(e.c, right_idx, info, depth + 1, max_depth)
-	case .In_List:
-		expr_table_refs(e.a, right_idx, info, depth + 1, max_depth)
-		for item in e.list {
-			expr_table_refs(item, right_idx, info, depth + 1, max_depth)
-		}
-	case .Case:
-		expr_table_refs(e.a, right_idx, info, depth + 1, max_depth)
-		for w in e.whens {
-			expr_table_refs(w.cond, right_idx, info, depth + 1, max_depth)
-			expr_table_refs(w.then, right_idx, info, depth + 1, max_depth)
-		}
-		expr_table_refs(e.b, right_idx, info, depth + 1, max_depth)
-	case .Call:
-		for arg in e.list {
-			expr_table_refs(arg, right_idx, info, depth + 1, max_depth)
-		}
-		if e.over != nil {
-			for pe in e.over.partition_by {
-				expr_table_refs(pe, right_idx, info, depth + 1, max_depth)
-			}
-			for oi in e.over.order_by {
-				expr_table_refs(oi.expr, right_idx, info, depth + 1, max_depth)
-			}
-			expr_table_refs(e.over.frame_start.expr, right_idx, info, depth + 1, max_depth)
-			expr_table_refs(e.over.frame_end.expr, right_idx, info, depth + 1, max_depth)
-		}
-	case .Subquery, .In_Subquery, .Exists_Subquery:
+	if expr_any(e, pred, &ctx, max_depth, on_depth = true, depth = depth) {
 		info.has_unres = true
 	}
 }
@@ -604,8 +483,8 @@ extract_equi_keys :: proc(a: ^Analyzer, j: ^Join_Clause, right_idx: int) {
 	}
 }
 
-@(private = "file")
-append_and_term :: proc(cur: ^^Expr, term: ^Expr, alloc: runtime.Allocator) -> bool {
+@(private)
+append_and_term :: proc(cur: ^^Expr, term: ^Expr, alloc: runtime.Allocator, track: ^[dynamic]^Expr = nil) -> bool {
 	if cur^ == nil {
 		cur^ = term
 		return true
@@ -615,6 +494,12 @@ append_and_term :: proc(cur: ^^Expr, term: ^Expr, alloc: runtime.Allocator) -> b
 		return false
 	}
 	comb^ = {kind = .Binary, offset = term.offset, binary_op = .And, a = cur^, b = term, table_idx = -1, alias_ref = -1, agg_idx = -1, win_idx = -1, embed_idx = -1}
+	if track != nil {
+		if _, aerr := append(track, comb); aerr != nil {
+			free(comb, alloc)
+			return false
+		}
+	}
 	cur^ = comb
 	return true
 }
@@ -771,141 +656,54 @@ table_embed_uses_main :: proc "contextless" (tbl: Table_Ref) -> bool {
 	return tbl.embed_src == nil || tbl.embed_src.source == .Main
 }
 
-@(private = "file")
-table_ref_reads_main :: proc(tbl: ^Table_Ref, prog: ^Program, outer_table_count: int, depth := 0) -> bool {
-	if tbl == nil || depth > DEFAULT_MAX_DEPTH {
-		return false
-	}
-	switch tbl.source {
-	case .Main:
-		return true
-	case .Unnest:
-		return outer_table_count == 0 || expr_reads_main(tbl.unnest_expr, prog, depth + 1)
-	case .Embed:
-		return tbl.embed_src_table < 0 && table_embed_uses_main(tbl^)
-	case .Subquery:
-		return stmt_reads_main(tbl.subquery, prog)
-	case .Pivot:
-		if tbl.pivot == nil { return false }
-		if table_ref_reads_main(tbl.pivot.input, prog, outer_table_count, depth + 1) { return true }
-		if expr_reads_main(tbl.pivot.on_expr, prog, depth + 1) { return true }
-		for ii in tbl.pivot.in_items {
-			if expr_reads_main(ii.expr, prog, depth + 1) { return true }
-		}
-		for pa in tbl.pivot.aggs {
-			if expr_reads_main(pa.expr, prog, depth + 1) { return true }
-		}
-		for ge in tbl.pivot.group_by {
-			if expr_reads_main(ge, prog, depth + 1) { return true }
-		}
-		return false
-	case .Unpivot:
-		return tbl.unpivot != nil && table_ref_reads_main(tbl.unpivot.input, prog, outer_table_count, depth + 1)
-	case .Describe, .Summarize:
-		return table_ref_reads_main(tbl.meta_src, prog, outer_table_count, depth + 1)
-	case .Aux, .Cte:
-		return false
-	}
-	return false
-}
-
-@(private = "file")
-expr_reads_main :: proc(e: ^Expr, prog: ^Program, depth := 0) -> bool {
-	if e == nil || depth > DEFAULT_MAX_DEPTH {
-		return false
-	}
-	switch e.kind {
-	case .Literal, .Param, .Path:
-		return false
-	case .Unary, .Is_Null, .Is_Bool, .Cast, .Embed, .Array_Embed, .Exists_Embed:
-		return expr_reads_main(e.a, prog, depth + 1)
-	case .Binary, .Like:
-		return expr_reads_main(e.a, prog, depth + 1) || expr_reads_main(e.b, prog, depth + 1)
-	case .Between:
-		return expr_reads_main(e.a, prog, depth + 1) || expr_reads_main(e.b, prog, depth + 1) || expr_reads_main(e.c, prog, depth + 1)
-	case .In_List:
-		if expr_reads_main(e.a, prog, depth + 1) { return true }
-		for item in e.list {
-			if expr_reads_main(item, prog, depth + 1) { return true }
-		}
-		return false
-	case .Case:
-		if expr_reads_main(e.a, prog, depth + 1) || expr_reads_main(e.b, prog, depth + 1) { return true }
-		for w in e.whens {
-			if expr_reads_main(w.cond, prog, depth + 1) || expr_reads_main(w.then, prog, depth + 1) { return true }
-		}
-		return false
-	case .Call:
-		for arg in e.list {
-			if expr_reads_main(arg, prog, depth + 1) { return true }
-		}
-		if e.over != nil {
-			for pe in e.over.partition_by {
-				if expr_reads_main(pe, prog, depth + 1) { return true }
-			}
-			for oi in e.over.order_by {
-				if expr_reads_main(oi.expr, prog, depth + 1) { return true }
-			}
-			if expr_reads_main(e.over.frame_start.expr, prog, depth + 1) { return true }
-			if expr_reads_main(e.over.frame_end.expr, prog, depth + 1) { return true }
-		}
-		return false
-	case .Subquery, .Exists_Subquery:
-		return stmt_reads_main(e.subquery, prog)
-	case .In_Subquery:
-		return expr_reads_main(e.a, prog, depth + 1) || stmt_reads_main(e.subquery, prog)
-	}
-	return false
-}
-
 @(private)
 stmt_reads_main :: proc(stmt: ^Select_Stmt, prog: ^Program) -> bool {
-	if stmt == nil {
-		return false
+	Reads_Main_Ctx :: struct {
+		prog:   ^Program,
+		walker: ^Stmt_Walker,
 	}
-	for cte in stmt.ctes {
-		if stmt_reads_main(cte.query, prog) {
-			return true
+	ctx := Reads_Main_Ctx{prog = prog}
+	on_stmt :: proc(s: ^Select_Stmt, _: int, raw: rawptr) -> (hit, stop: bool) {
+		p := (^Reads_Main_Ctx)(raw).prog
+		if !s.has_from && p != nil && s == p.stmt && (p.plan.main.mode != .None || p.doc_plan.main.mode != .None) {
+			return true, true
 		}
+		return false, false
 	}
-	for br in stmt.set_branches {
-		if stmt_reads_main(br.stmt, prog) {
-			return true
+	on_table :: proc(tbl: ^Table_Ref, s: ^Select_Stmt, is_join: bool, _: int, _: rawptr) -> (hit, stop: bool) {
+		#partial switch tbl.source {
+		case .Main:
+			return true, true
+		case .Unnest:
+			return (!is_join && s.outer_table_count == 0), false
+		case .Embed:
+			return tbl.embed_src_table < 0 && table_embed_uses_main(tbl^), true
 		}
+		return false, false
 	}
-	if stmt.has_expr_subquery {
-		for item in stmt.items {
-			if item.kind == .Expr && expr_reads_main(item.expr, prog) { return true }
-		}
-		if expr_reads_main(stmt.where_expr, prog) { return true }
-		for j in stmt.joins {
-			if expr_reads_main(j.on, prog) { return true }
-		}
-		for ge in stmt.group_by {
-			if expr_reads_main(ge, prog) { return true }
-		}
-		if expr_reads_main(stmt.having, prog) { return true }
-		for oi in stmt.order_by {
-			if oi.ordinal == 0 && expr_reads_main(oi.expr, prog) { return true }
-		}
-	}
-	if !stmt.has_from {
-		// Omitted FROM reads main only if a column/embed inside SELECT/WHERE demands main input.
-		return prog != nil && stmt == prog.stmt && (prog.plan.main.mode != .None || prog.doc_plan.main.mode != .None)
-	}
-	if table_ref_reads_main(&stmt.from, prog, stmt.outer_table_count) {
-		return true
-	}
-	for &j in stmt.joins {
-		if j.table.source == .Unnest {
-			if expr_reads_main(j.table.unnest_expr, prog) {
-				return true
+	on_expr :: proc(e: ^Expr, _: ^Select_Stmt, d: int, raw: rawptr) -> bool {
+		pred :: proc(node: ^Expr, p: rawptr) -> (hit, stop: bool) {
+			c := (^Reads_Main_Ctx)(p)
+			#partial switch node.kind {
+			case .Subquery, .Exists_Subquery:
+				return stmt_walk(c.walker, node.subquery, include_branches = true), true
+			case .In_Subquery:
+				return stmt_walk(c.walker, node.subquery, include_branches = true), false
 			}
-		} else if table_ref_reads_main(&j.table, prog, stmt.outer_table_count) {
-			return true
+			return false, false
 		}
+		return expr_any(e, pred, raw, DEFAULT_MAX_DEPTH, on_depth = false, depth = d)
 	}
-	return false
+	w := Stmt_Walker{
+		ctx       = &ctx,
+		max_depth = DEFAULT_MAX_DEPTH,
+		on_depth  = false,
+		on_stmt   = on_stmt,
+		on_table  = on_table,
+		on_expr   = on_expr,
+	}
+	ctx.walker = &w
+	return stmt_walk(&w, stmt, include_branches = true)
 }
 
 @(private)

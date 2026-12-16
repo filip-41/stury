@@ -30,8 +30,7 @@ error_destroy :: proc(e: ^Error) {
 		delete(e.keyword, a)
 		delete(e.message, a)
 		delete(e.file, a)
-		for s in e.path { if nm, ok := s.(tape.Name); ok { delete(string(nm), a) } }
-		delete(e.path, a)
+		tape.destroy_steps(e.path, a)
 	}
 	e^ = {}
 }
@@ -56,7 +55,8 @@ make_error :: proc(kind: Error_Kind, keyword, message: string, at: u64 = 0, path
 		delete(fl, allocator)
 		return {kind = .No_Memory, at = at, message = "out of memory"}
 	}
-	return {kind = kind, at = at, keyword = kw, message = msg, file = fl, path = steps_clone(path, allocator), owned = true, allocator = allocator}
+	path_cp, _ := tape.clone_steps(path, allocator)
+	return {kind = kind, at = at, keyword = kw, message = msg, file = fl, path = path_cp, owned = true, allocator = allocator}
 }
 
 // The error of a failed read of schema text, keeping the reader's own error and its place.
@@ -76,44 +76,8 @@ read_error :: proc(keyword, message: string, terr: tape.Error, allocator: runtim
 	return err
 }
 
-@(private, optimization_mode = "favor_size")
-steps_clone :: proc(steps: []tape.Step, allocator: runtime.Allocator) -> []tape.Step {
-	if len(steps) == 0 { return nil }
-	out, err := make([]tape.Step, len(steps), allocator)
-	if err != nil || len(out) < len(steps) { return nil }
-	for s, i in steps {
-		if nm, ok := s.(tape.Name); ok {
-			cp, cerr := strings.clone(string(nm), allocator)
-			if cerr != nil || (len(nm) > 0 && len(cp) < len(nm)) {
-				for prev in out[:i] {
-					if pnm, pok := prev.(tape.Name); pok { delete(string(pnm), allocator) }
-				}
-				delete(out, allocator)
-				return nil
-			}
-			out[i] = tape.Name(cp)
-		} else { out[i] = s }
-	}
-	return out
-}
-
 // The error of a description the plan refuses.
 @(private, optimization_mode = "favor_size")
 compile_failure :: proc(cerr: check.Compile_Error) -> Error {
 	return {kind = .Compile, keyword = cerr.keyword, message = reflect.enum_string(cerr.kind), compile_err = cerr}
-}
-
-// An allocator over `backing` that notes whether it refused an allocation.
-@(private)
-Noted :: struct {
-	backing: runtime.Allocator,
-	refused: bool,
-}
-
-@(private)
-noted_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
-	n := (^Noted)(data)
-	out, err := n.backing.procedure(n.backing.data, mode, size, alignment, old_memory, old_size, loc)
-	n.refused ||= err == .Out_Of_Memory
-	return out, err
 }

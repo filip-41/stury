@@ -1,6 +1,5 @@
 package sql
 
-import "base:intrinsics"
 import "core:math"
 import "stury:lib/core/tape"
 import "stury:lib/query"
@@ -22,9 +21,6 @@ Tri_Bool :: enum u8 {
 	True,
 	Unknown,
 }
-
-@(private = "file")
-CANCEL_CHECK_CHUNK :: u64(256)
 
 @(private)
 Tab_Col_Cache :: struct {
@@ -53,12 +49,8 @@ Eval_Ctx :: struct {
 	tab_end:         tape.Node_Index,
 	tab_cache:       [16]Tab_Col_Cache,
 	tab_cache_n:     int,
-	has_steps:       bool,
-	steps_left:      u64,
-	steps_rem:       u64,
-	steps_unlimited: bool,
+	steps:           query.Step_Budget,
 	join_expanded:   u64,
-	cancel:          ^u32,
 	depth:           int,
 	max_depth:       int,
 	embed_depth:     u8,
@@ -74,30 +66,13 @@ Eval_Ctx :: struct {
 
 @(private)
 eval_ctx_init :: proc(ec: ^Eval_Ctx, prog: ^Program, h: ^query.Heap, opts: Eval_Options, aux: []Aux_Table = nil) {
-	has_steps := opts.budget.steps > 0 || opts.cancel != nil
-	steps_left := opts.budget.steps
-	steps_rem := u64(0)
-	steps_unlimited := false
-	if opts.cancel != nil {
-		// Start with `steps_left = 0` so the very first `tick_step` observes an already-set `cancel` flag.
-		steps_left = 0
-		if opts.budget.steps > 0 {
-			steps_rem = opts.budget.steps
-		} else {
-			steps_unlimited = true
-		}
-	}
 	raw_depth := int(opts.budget.depth) if opts.budget.depth > 0 else query.depth_limit(h)
 	ec^ = {
 		prog            = prog,
 		h               = h,
 		params          = opts.params,
 		aux             = aux,
-		has_steps       = has_steps,
-		steps_left      = steps_left,
-		steps_rem       = steps_rem,
-		steps_unlimited = steps_unlimited,
-		cancel          = opts.cancel,
+		steps           = query.step_budget_init(opts.budget.steps, opts.cancel),
 		max_depth       = max(raw_depth, 8),
 		embed_depth     = opts.embed_depth,
 		max_embed_depth = opts.max_embed_depth,
@@ -118,45 +93,13 @@ eval_ctx_destroy_err :: proc(ec: ^Eval_Ctx) {
 }
 
 @(private)
-ec_total_steps_left :: proc "contextless" (ec: ^Eval_Ctx) -> (rem: u64, limited: bool) {
-	if !ec.has_steps || ec.steps_unlimited {
-		return 0, false
-	}
-	return ec.steps_left + ec.steps_rem, true
+ec_total_steps_left :: #force_inline proc "contextless" (ec: ^Eval_Ctx) -> (rem: u64, limited: bool) {
+	return query.step_budget_remaining(&ec.steps)
 }
 
 @(private)
-ec_restore_steps_left :: proc "contextless" (ec: ^Eval_Ctx, rem: u64) {
-	if !ec.has_steps || ec.steps_unlimited {
-		return
-	}
-	if ec.cancel != nil {
-		ec.steps_left = 0
-		ec.steps_rem = rem
-	} else {
-		ec.steps_left = rem
-		ec.steps_rem = 0
-	}
-}
-
-@(private = "file", cold)
-refill_steps :: proc(ec: ^Eval_Ctx) -> bool {
-	if ec.cancel != nil {
-		if intrinsics.atomic_load_explicit(ec.cancel, .Relaxed) != 0 {
-			return false
-		}
-		if ec.steps_unlimited {
-			ec.steps_left = CANCEL_CHECK_CHUNK
-			return true
-		}
-		if ec.steps_rem > 0 {
-			chunk := min(ec.steps_rem, CANCEL_CHECK_CHUNK)
-			ec.steps_rem -= chunk
-			ec.steps_left = chunk
-			return true
-		}
-	}
-	return false
+ec_restore_steps_left :: #force_inline proc "contextless" (ec: ^Eval_Ctx, rem: u64) {
+	query.step_budget_restore(&ec.steps, rem)
 }
 
 @(private)
@@ -165,16 +108,12 @@ tick_step :: #force_inline proc(ec: ^Eval_Ctx) -> bool {
 		ec.end = .Tainted
 		return false
 	}
-	if !ec.has_steps {
-		return true
-	}
-	if ec.steps_left == 0 && !refill_steps(ec) {
+	if query.step_budget_take(&ec.steps) != .Ok {
 		eval_ctx_destroy_err(ec)
 		ec.end = .Exceeded
 		ec.err_msg = "step budget or cancellation limit exceeded"
 		return false
 	}
-	ec.steps_left -= 1
 	return true
 }
 

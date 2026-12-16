@@ -2,6 +2,7 @@ package ddl
 
 import "base:runtime"
 import "core:strings"
+import "stury:lib/core/tape"
 
 Error_Kind :: enum u8 {
 	None,
@@ -47,14 +48,8 @@ make_error :: proc(kind: Error_Kind, message: string, allocator: runtime.Allocat
 	out := Error{kind = kind, message = message}
 	if src != nil {
 		out.offset = offset
-		out.line, out.col = 1, 1
-		for b in src[:min(offset, u64(len(src)))] {
-			if b == '\n' {
-				out.line += 1
-				out.col = 1
-			} else {
-				out.col += 1
-			}
+		if place := tape.offset_place(src, nil, min(offset, u64(len(src)))); place.ok {
+			out.line, out.col = u32(place.line), u32(place.col)
 		}
 	}
 	if table == "" && column == "" {

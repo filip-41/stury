@@ -257,61 +257,34 @@ inspect_expr_scope :: proc(c: ^Scope_Ctx, e: ^Expr, depth: int) -> bool {
 }
 
 @(private = "file")
-inspect_table_scope :: proc(c: ^Scope_Ctx, tbl: ^Table_Ref, depth: int) -> bool {
-	if tbl == nil { return true }
-	if depth > c.max_depth { return false }
-	if tbl.is_lateral { c.info.has_lateral = true }
-	switch tbl.source {
-	case .Main, .Aux:
-		return true
-	case .Cte:
-		if tbl.cte_idx < c.outer_cte_limit &&
-		   (c.rec_depth > 0 || tbl.cte_idx < 0 || tbl.cte_idx >= c.top_cte_n || c.top_ctes[tbl.cte_idx].is_recursive) {
-			c.info.has_bad_cte = true
-		}
-		return true
-	case .Subquery:
-		return inspect_stmt_scope(c, tbl.subquery, depth + 1)
-	case .Unnest:
-		c.info.has_unnest = true
-		return inspect_expr_scope(c, tbl.unnest_expr, depth + 1)
-	case .Embed:
-		c.info.has_embed = true
-		return inspect_table_scope(c, tbl.embed_src, depth + 1)
-	case .Pivot:
-		if tbl.pivot == nil { return true }
-		if !inspect_table_scope(c, tbl.pivot.input, depth + 1) || !inspect_expr_scope(c, tbl.pivot.on_expr, depth + 1) { return false }
-		for ii in tbl.pivot.in_items { if !inspect_expr_scope(c, ii.expr, depth + 1) { return false } }
-		for pa in tbl.pivot.aggs { if !inspect_expr_scope(c, pa.expr, depth + 1) { return false } }
-		for ge in tbl.pivot.group_by { if !inspect_expr_scope(c, ge, depth + 1) { return false } }
-		return true
-	case .Unpivot:
-		return tbl.unpivot == nil || inspect_table_scope(c, tbl.unpivot.input, depth + 1)
-	case .Describe, .Summarize:
-		return inspect_table_scope(c, tbl.meta_src, depth + 1)
-	}
-	return false
-}
-
-@(private = "file")
 inspect_stmt_scope :: proc(c: ^Scope_Ctx, s: ^Select_Stmt, depth: int, skip_where := false) -> bool {
-	if s == nil { return true }
-	if depth > c.max_depth { return false }
-	for cte in s.ctes { if !inspect_stmt_scope(c, cte.query, depth + 1) { return false } }
-	if !inspect_table_scope(c, &s.from, depth) { return false }
-	for &j in s.joins { if !inspect_table_scope(c, &j.table, depth) || !inspect_expr_scope(c, j.on, depth + 1) { return false } }
-	for item in s.items { if item.kind == .Expr && !inspect_expr_scope(c, item.expr, depth + 1) { return false } }
-	if !skip_where && !inspect_expr_scope(c, s.where_expr, depth + 1) { return false }
-	for ge in s.group_by { if !inspect_expr_scope(c, ge, depth + 1) { return false } }
-	if !inspect_expr_scope(c, s.having, depth + 1) { return false }
-	for oi in s.order_by { if oi.ordinal == 0 && !inspect_expr_scope(c, oi.expr, depth + 1) { return false } }
-	for &nw in s.named_windows {
-		for pe in nw.spec.partition_by { if !inspect_expr_scope(c, pe, depth + 1) { return false } }
-		for oi in nw.spec.order_by { if !inspect_expr_scope(c, oi.expr, depth + 1) { return false } }
-		if !inspect_expr_scope(c, nw.spec.frame_start.expr, depth + 1) || !inspect_expr_scope(c, nw.spec.frame_end.expr, depth + 1) { return false }
+	on_table :: proc(tbl: ^Table_Ref, _: ^Select_Stmt, _: bool, _: int, raw: rawptr) -> (hit, stop: bool) {
+		c := (^Scope_Ctx)(raw)
+		if tbl.is_lateral { c.info.has_lateral = true }
+		#partial switch tbl.source {
+		case .Cte:
+			if tbl.cte_idx < c.outer_cte_limit &&
+			   (c.rec_depth > 0 || tbl.cte_idx < 0 || tbl.cte_idx >= c.top_cte_n || c.top_ctes[tbl.cte_idx].is_recursive) {
+				c.info.has_bad_cte = true
+			}
+		case .Unnest:
+			c.info.has_unnest = true
+		case .Embed:
+			c.info.has_embed = true
+		}
+		return false, false
 	}
-	for br in s.set_branches { if !inspect_stmt_scope(c, br.stmt, depth + 1) { return false } }
-	return true
+	on_expr :: proc(e: ^Expr, _: ^Select_Stmt, d: int, raw: rawptr) -> bool {
+		return !inspect_expr_scope((^Scope_Ctx)(raw), e, d)
+	}
+	w := Stmt_Walker{
+		ctx       = c,
+		max_depth = c.max_depth,
+		on_depth  = true,
+		on_table  = on_table,
+		on_expr   = on_expr,
+	}
+	return !stmt_walk(&w, s, include_branches = true, skip_where = skip_where, depth = depth)
 }
 
 @(private = "file")
@@ -496,11 +469,7 @@ extract_decorr_plan :: proc(s: ^Select_Stmt, ekind: Expr_Kind, run: ^Run, outer_
 
 	res_expr := residual[0]
 	for ex in residual[1:] {
-		node, nerr := new(Expr, alloc)
-		if nerr != nil { return false }
-		node^ = {kind = .Binary, offset = ex.offset, binary_op = .And, a = res_expr, b = ex, table_idx = -1, alias_ref = -1, agg_idx = -1, win_idx = -1, embed_idx = -1}
-		if _, aerr := append(&tmp_exprs, node); aerr != nil { free(node, alloc); return false }
-		res_expr = node
+		if !append_and_term(&res_expr, ex, alloc, &tmp_exprs) { return false }
 	}
 
 	plan^ = {corr_keys = corr_keys[:], residual_where = res_expr, tmp_exprs = tmp_exprs, is_agg = is_agg}

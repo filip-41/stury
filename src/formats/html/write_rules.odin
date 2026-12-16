@@ -432,3 +432,15 @@ is_raw_name :: #force_inline proc "contextless" (name: string) -> bool {
 keeps_space_name :: #force_inline proc "contextless" (name: string) -> bool {
 	return name == "pre" || name == "listing" || name == "textarea"
 }
+
+@(private)
+html_escape_ascii :: #force_inline proc "contextless" (c, quote: u8) -> string {
+	switch c {
+	case '&':  return "&amp;"
+	case '<':  return "&lt;" if quote == 0 else ""
+	case '>':  return "&gt;" if quote == 0 else ""
+	case '"':  return "&quot;" if quote == '"' else ""
+	case '\'': return "&#39;" if quote == '\'' else ""
+	}
+	return ""
+}

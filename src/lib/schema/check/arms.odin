@@ -1,4 +1,4 @@
-// Document-mode held-value applicator runtime (`eval_held_node`, `eval_apply`, `uniqueItems`, and `Key_Constraint`).
+// Held-value applicator runtime (`eval_held_node`, `eval_apply`, `uniqueItems`, and `Key_Constraint`).
 package check
 
 import "core:mem"
@@ -19,7 +19,7 @@ eval_held_node :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, 
 
 	for &ap in u.applies {
 		if h.fatal != .None { return false }
-		if !eval_apply(h, doc, node, owner, &ap, at, emit) {
+		if !eval_apply(h, rules.Node_Ref{doc, node}, owner, &ap, at, emit) {
 			all_ok = false
 			if !emit { return false }
 		}
@@ -60,17 +60,75 @@ for_object_members :: #force_inline proc(
 }
 
 @(private = "file")
-eval_apply :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, owner: ^Record, ap: ^Apply, at: u64, emit: bool) -> bool {
-	k := doc.nodes[node].kind
-	r := tape.Reader{doc = doc}
+subcheck_apply_target :: #force_inline proc(h: ^Checker, src: $T, rec: i32, owner: ^Record, quiet: bool) -> bool {
+	when T == rules.Node_Ref {
+		return subcheck_node(h, src.doc, src.node, rec, nil, owner, quiet = quiet)
+	} else {
+		return subcheck_value(h, src.v, rec, nil, owner, quiet = quiet, depth = src.depth + 1)
+	}
+}
+
+@(private = "file")
+eval_pattern_member :: #force_inline proc(h: ^Checker, src: $T, owner: ^Record, ap: ^Apply, emit: bool, key_str: string, child: $V) -> (bool, bool) {
+	ok, matched := true, key_str in ap.named
+	step := [1]tape.Step{tape.Name(key_str)}
+	for pat in ap.patterns {
+		found, rok := run_regex_search(h, pat.regex, key_str)
+		if !rok { return false, true }
+		if found {
+			matched = true
+			when T == rules.Node_Ref {
+				res := subcheck_node(h, src.doc, child, pat.record, step[:], owner, quiet = h.quiet)
+			} else {
+				res := subcheck_value(h, child, pat.record, step[:], owner, quiet = h.quiet, depth = src.depth + 1)
+			}
+			if !res {
+				ok = false
+				if !emit || h.fatal != .None { return false, true }
+			}
+		}
+	}
+	if !matched && ap.additional >= 0 {
+		when T == rules.Node_Ref {
+			res := subcheck_node(h, src.doc, child, ap.additional, step[:], owner, quiet = h.quiet)
+		} else {
+			res := subcheck_value(h, child, ap.additional, step[:], owner, quiet = h.quiet, depth = src.depth + 1)
+		}
+		if !res {
+			return false, !emit || h.fatal != .None
+		}
+	}
+	return ok, false
+}
+
+@(private)
+eval_apply :: proc(h: ^Checker, src: $T, owner: ^Record, ap: ^Apply, at: u64, emit: bool, dups_reported: ^bool = nil) -> bool {
+	IS_DOC :: T == rules.Node_Ref
+	when IS_DOC {
+		k := src.doc.nodes[src.node].kind
+		is_obj, is_arr := k == .Object, k == .Array
+	} else {
+		vk := rules.value_kind(src.v)
+		is_obj, is_arr := vk == .Object, vk == .Array
+	}
 	switch ap.kind {
-	case .Own, .Ref:
-		return subcheck_node(h, doc, node, ap.record, nil, owner, quiet = h.quiet)
+	case .Own:
+		when !IS_DOC {
+			if is_obj {
+				own_rec := &h.plan.records[ap.record]
+				if own_rec.rule_set == 0 || .Object in h.plan.leaves[own_rec.rule_set - 1].kinds {
+					dups_reported^ = true
+				}
+			}
+		}
+		return subcheck_apply_target(h, src, ap.record, owner, h.quiet)
+	case .Ref:
+		return subcheck_apply_target(h, src, ap.record, owner, h.quiet)
 	case .All:
 		ok := true
 		for rec in ap.arms {
 			if !charge_step_one(h) { return false }
-			if !subcheck_node(h, doc, node, rec, nil, owner, quiet = h.quiet) {
+			if !subcheck_apply_target(h, src, rec, owner, h.quiet) {
 				ok = false
 				if !emit || h.fatal != .None { return false }
 			}
@@ -81,7 +139,7 @@ eval_apply :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, owne
 		hits := 0
 		for rec in ap.arms {
 			if !charge_step_one(h) { return false }
-			if subcheck_node(h, doc, node, rec, nil, owner, quiet = true) {
+			if subcheck_apply_target(h, src, rec, owner, true) {
 				hits += 1
 				if !is_one { return true }
 				if hits > 1 && !emit {
@@ -99,16 +157,15 @@ eval_apply :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, owne
 			case .Default:
 			case .All_Arms:
 				for rec in ap.arms {
-					subcheck_node(h, doc, node, rec, nil, owner, quiet = false)
+					subcheck_apply_target(h, src, rec, owner, false)
 					if h.fatal != .None { return false }
 				}
 				emit_or_first(h, kind, at, kw, "", owner)
 				return false
 			case .Best_Match:
 				if h.sink != nil && len(ap.arms) > 0 && len(ap.arms) <= BEST_MATCH_MAX_ARMS {
-					Node_Arm_Ctx :: struct { doc: ^tape.Document, node: tape.Node_Index }
-					emit_best_match(h, ap.arms, at, kw, owner, Node_Arm_Ctx{doc, node}, proc(ch: ^Checker, c: Node_Arm_Ctx, rec: i32, ow: ^Record) {
-						_ = subcheck_node(ch, c.doc, c.node, rec, nil, ow, quiet = false)
+					emit_best_match(h, ap.arms, at, kw, owner, src, proc(ch: ^Checker, c: T, rec: i32, ow: ^Record) {
+						_ = subcheck_apply_target(ch, c, rec, ow, false)
 					})
 					return false
 				}
@@ -117,7 +174,7 @@ eval_apply :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, owne
 		emit_or_first(h, kind, at, kw, "", owner)
 		return false
 	case .Not:
-		passed := subcheck_node(h, doc, node, ap.record, nil, owner, quiet = true)
+		passed := subcheck_apply_target(h, src, ap.record, owner, true)
 		if h.fatal != .None { return false }
 		if passed {
 			emit_or_first(h, .Not_Allowed, at, "not", "", owner)
@@ -125,66 +182,77 @@ eval_apply :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, owne
 		}
 		return true
 	case .If:
-		cond_ok := subcheck_node(h, doc, node, ap.test, nil, owner, quiet = true)
+		cond_ok := subcheck_apply_target(h, src, ap.test, owner, true)
 		if h.fatal != .None { return false }
 		branch := ap.then_rec if cond_ok else ap.else_rec
-		return true if branch < 0 else subcheck_node(h, doc, node, branch, nil, owner, quiet = h.quiet)
+		return true if branch < 0 else subcheck_apply_target(h, src, branch, owner, h.quiet)
 	case .Dependent:
-		if k != .Object { return true }
+		if !is_obj { return true }
+		when !IS_DOC { members := src.v.([]rules.Member_Value) }
 		ok := true
 		for dep in ap.dependents {
-			if object_has_key(h, doc, node, dep.name) && !subcheck_node(h, doc, node, dep.record, nil, owner, quiet = h.quiet) {
+			when IS_DOC {
+				has_key := object_has_key(h, src.doc, src.node, dep.name)
+			} else {
+				has_key := val_object_has_key(members, dep.name)
+			}
+			if has_key && !subcheck_apply_target(h, src, dep.record, owner, h.quiet) {
 				ok = false
-				if !emit { return false }
+				if !emit || h.fatal != .None { return false }
 			}
 		}
 		return ok
 	case .Patterns:
-		if k != .Object { return true }
-		return for_object_members(h, doc, node, owner, ap, emit, rawptr(nil), proc(ch: ^Checker, d: ^tape.Document, ow: ^Record, a: ^Apply, em: bool, _: rawptr, key_str: string, vn: tape.Node_Index) -> (bool, bool) {
-			ok, matched := true, key_str in a.named
-			step := [1]tape.Step{tape.Name(key_str)}
-			for pat in a.patterns {
-				found, rok := run_regex_search(ch, pat.regex, key_str)
-				if !rok { return false, true }
-				if found {
-					matched = true
-					if !subcheck_node(ch, d, vn, pat.record, step[:], ow, quiet = ch.quiet) {
-						ok = false
-						if !em { return false, true }
-					}
-				}
-			}
-			if !matched && a.additional >= 0 {
-				if !subcheck_node(ch, d, vn, a.additional, step[:], ow, quiet = ch.quiet) {
-					return false, !em
-				}
-			}
-			return ok, false
-		})
-	case .Names:
-		if k != .Object { return true }
-		return for_object_members(h, doc, node, owner, ap, emit, rawptr(nil), proc(ch: ^Checker, d: ^tape.Document, ow: ^Record, a: ^Apply, em: bool, _: rawptr, key_str: string, _: tape.Node_Index) -> (bool, bool) {
-			res := subcheck_key_string(ch, key_str, d.format, a.record, ow, quiet = ch.quiet)
-			return res, !res && !em
-		})
-	case .Contains:
-		if k != .Array { return true }
-		hits := u64(0)
-		it, p, cerr := tape.children(r, node, h.scratch)
-		if cerr != nil {
-			h.fatal = .No_Memory
-			return false
+		if !is_obj { return true }
+		when IS_DOC {
+			return for_object_members(h, src.doc, src.node, owner, ap, emit, rawptr(nil), proc(ch: ^Checker, d: ^tape.Document, ow: ^Record, a: ^Apply, em: bool, _: rawptr, key_str: string, vn: tape.Node_Index) -> (bool, bool) {
+				return eval_pattern_member(ch, rules.Node_Ref{doc = d}, ow, a, em, key_str, vn)
+			})
+		} else {
+			return for_val_members(h, src, owner, ap, emit, dups_reported, rawptr(nil), proc(ch: ^Checker, st: Value_Target, ow: ^Record, a: ^Apply, em: bool, _: rawptr, key_str: string, val: rules.Value) -> (bool, bool) {
+				return eval_pattern_member(ch, st, ow, a, em, key_str, val)
+			})
 		}
-		defer tape.destroy_children(&it)
-		if p == .Found {
-			for {
-				_, ch, cp := tape.next_child(r, &it)
-				if cp != .Found { break }
+	case .Names:
+		if !is_obj { return true }
+		when IS_DOC {
+			return for_object_members(h, src.doc, src.node, owner, ap, emit, rawptr(nil), proc(ch: ^Checker, d: ^tape.Document, ow: ^Record, a: ^Apply, em: bool, _: rawptr, key_str: string, _: tape.Node_Index) -> (bool, bool) {
+				res := subcheck_key_string(ch, key_str, d.format, a.record, ow, quiet = ch.quiet)
+				return res, !res && (!em || ch.fatal != .None)
+			})
+		} else {
+			return for_val_members(h, src, owner, ap, emit, dups_reported, rawptr(nil), proc(ch: ^Checker, st: Value_Target, ow: ^Record, a: ^Apply, em: bool, _: rawptr, key_str: string, _: rules.Value) -> (bool, bool) {
+				res := subcheck_value(ch, rules.Value(key_str), a.record, nil, ow, quiet = ch.quiet, depth = st.depth + 1)
+				return res, !res && (!em || ch.fatal != .None)
+			})
+		}
+	case .Contains:
+		if !is_arr { return true }
+		hits := u64(0)
+		when IS_DOC {
+			r := tape.Reader{doc = src.doc}
+			it, p, cerr := tape.children(r, src.node, h.scratch)
+			if cerr != nil {
+				h.fatal = .No_Memory
+				return false
+			}
+			defer tape.destroy_children(&it)
+			if p == .Found {
+				for {
+					_, ch, cp := tape.next_child(r, &it)
+					if cp != .Found { break }
+					if !charge_step_one(h) { return false }
+					if subcheck_node(h, src.doc, ch, ap.record, nil, owner, quiet = true) { hits += 1 }
+					if h.fatal != .None { return false }
+					// No further element changes which of the errors below are emitted.
+					if hits >= ap.min_contains && (ap.max_contains == max(u64) || hits > ap.max_contains) { break }
+				}
+			}
+		} else {
+			for elem in src.v.([]rules.Value) {
 				if !charge_step_one(h) { return false }
-				if subcheck_node(h, doc, ch, ap.record, nil, owner, quiet = true) { hits += 1 }
+				if subcheck_value(h, elem, ap.record, nil, owner, quiet = true, depth = src.depth + 1) { hits += 1 }
 				if h.fatal != .None { return false }
-				// No further element changes which of the errors below are emitted.
 				if hits >= ap.min_contains && (ap.max_contains == max(u64) || hits > ap.max_contains) { break }
 			}
 		}
@@ -200,11 +268,21 @@ eval_apply :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, owne
 		}
 		return ok
 	case .Unique:
-		return true if k != .Array else check_unique_items(h, rules.Node_Ref{doc, node}, owner, at)
+		if !is_arr { return true }
+		when IS_DOC {
+			return check_unique_items(h, src, owner, at)
+		} else {
+			return check_unique_items(h, src.v.([]rules.Value), owner, at)
+		}
 	case .Keys:
-		return true if k != .Array else check_key_constraints(h, rules.Node_Ref{doc, node}, ap.extra.keys, owner, at, emit)
+		if !is_arr { return true }
+		when IS_DOC {
+			return check_key_constraints(h, src, ap.extra.keys, owner, at, emit)
+		} else {
+			return check_key_constraints(h, src.v.([]rules.Value), ap.extra.keys, owner, at, emit)
+		}
 	case .Const, .Enum:
-		val := rules.Value(rules.Node_Ref{doc = doc, node = node})
+		when IS_DOC { val := rules.Value(src) } else { val := src.v }
 		for op_v in ap.extra.operands {
 			if !charge_step_one(h) { return false }
 			eq, eerr := rules.value_equal(val, op_v, h.dups, h.scratch)
@@ -217,9 +295,14 @@ eval_apply :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, owne
 		emit_or_first(h, .Not_A_Member, at, "const" if ap.kind == .Const else "enum", "", owner)
 		return false
 	case .Unevaluated_Properties:
-		return true if k != .Object else eval_unevaluated_properties(h, doc, node, owner, ap, emit)
+		if !is_obj { return true }
+		when IS_DOC {
+			return eval_unevaluated_properties(h, src.doc, src.node, owner, ap, emit)
+		} else {
+			return eval_value_unevaluated_properties(h, src, owner, ap, emit, dups_reported)
+		}
 	case .Unevaluated_Items:
-		return true if k != .Array else eval_unevaluated_items(h, rules.Node_Ref{doc, node}, owner, ap, emit)
+		return true if !is_arr else eval_unevaluated_items(h, src, owner, ap, emit)
 	}
 	return true
 }

@@ -34,76 +34,17 @@ validate_parallel :: proc(src: []u8, $S: Spec, opts: Options, caller: runtime.Al
 // exactly, then retires the remaining virtual items in O(1).
 @(private = "file")
 val_carry_safe :: proc(src: []u8, st: ^Pass($S, false, true), sm: ^Pass(S, true, true), limit: u64, lax_utf8: bool) -> (ok, closed: bool) #no_bounds_check {
-	complete_safe :: #force_inline proc "contextless" (st: ^Pass(S, false, true), m: u64, from_child: bool) -> (ok, closed: bool) #no_bounds_check {
-		rem := m
-		child := from_child
-		for rem > 0 {
-			if st.d == 0 {
-				return false, true
-			}
-			if rem > u64(child) && st.top & (FLAG_OBJECT | FLAG_TAG) != 0 {
-				return false, false
-			}
-			waits := st.top & COUNT_MASK
-			if rem < waits {
-				st.top -= rem
-				return true, false
-			}
-			rem -= waits
-			st.d -= 1
-			st.top = st.stack[st.d].frame
-			if st.d == 0 {
-				return rem == 0, true
-			}
-			rem += 1
-			child = true
-		}
-		return true, false
-	}
-
 	virtual := sm.top if sm.d == 0 else sm.stack[0].frame
 	breaks := sm.breaks[0]
 	if breaks == 0 {
-		rem := INDEF_COUNT - (virtual & COUNT_MASK)
-		for rem > 0 && st.d > 0 && st.top & (FLAG_OBJECT | FLAG_TAG) != 0 {
-			if st.top & FLAG_INDEF != 0 {
-				return false, false
-			}
-			waits := st.top & COUNT_MASK
-			if waits > rem {
-				return false, false
-			}
-			stop_d := st.d
-			res := pass_run(src, S, false, true, st, sm.i, lax_utf8 = lax_utf8, stop_below_d = stop_d)
-			if u64(st.c) > limit {
-				return false, false
-			}
-			rem -= waits
-			if res == .Ended {
-				if st.d == 0 {
-					return rem == 0 && sm.d == 0 && st.i == sm.i, true
-				}
-				return false, false
-			}
-			if res != .Stopped || st.d >= stop_d {
-				return false, false
-			}
+		run_stop :: proc(src: []u8, st: ^Pass(S, false, true), stop: u64, lax_utf8: bool, stop_below_d: u64) -> Pass_End {
+			return pass_run(src, S, false, true, st, stop, lax_utf8 = lax_utf8, stop_below_d = stop_below_d)
 		}
-		step_ok, step_closed := complete_safe(st, rem, false)
-		if !step_ok {
-			return false, false
-		}
-		if step_closed {
-			return sm.d == 0, true
-		}
-		if sm.d > 0 && (st.d == 0 || st.top & FLAG_TAG != 0 || key_is_due(st.top)) {
-			return false, false
-		}
-		return true, false
+		return binary.val_carry_definite(src, st, sm, INDEF_COUNT - (virtual & COUNT_MASK), limit, lax_utf8, COUNT_MASK, FLAG_OBJECT | FLAG_TAG, FLAG_INDEF, FLAG_TAG, key_is_due, run_stop)
 	}
 	for k in 0 ..= breaks {
 		m := sm.runs[k] if k < breaks else INDEF_COUNT - (virtual & COUNT_MASK)
-		step_ok, step_closed := complete_safe(st, m, false)
+		step_ok, step_closed := binary.val_complete_safe(st, m, false, COUNT_MASK, FLAG_OBJECT | FLAG_TAG)
 		if !step_ok {
 			return false, false
 		}
@@ -115,7 +56,7 @@ val_carry_safe :: proc(src: []u8, st: ^Pass($S, false, true), sm: ^Pass(S, true,
 				return false, false
 			}
 			st.top = st.top & ~COUNT_MASK | 1
-			brk_ok, brk_closed := complete_safe(st, 1, true)
+			brk_ok, brk_closed := binary.val_complete_safe(st, 1, true, COUNT_MASK, FLAG_OBJECT | FLAG_TAG)
 			if !brk_ok {
 				return false, false
 			}
@@ -190,41 +131,22 @@ unmarshal_parallel :: #force_no_inline proc(src: []u8, target: rawptr, T: typeid
 		}
 		head_len = hl
 	}
-	want := min(tape.chunk_count(opts.runner, len(src)), typed.MAX_PARALLEL_PARTS)
-	scratch := hook.scratch_backing(opts, caller)
+	H :: typed.Refusing_Reader when REFUSE else typed.Text_Reader
 	plan_fn :: proc(src: []u8, want: int, plan: ^Part_Plan, runner: ^tape.Runner) -> bool {
 		return plan_parts(src, S, want, plan, runner)
 	}
 	run_abs :: proc(src: []u8, st: ^Pass(S, false), stop: u64, plan: ^Part_Plan) -> Pass_End {
 		return pass_run(src, S, false, false, st, stop, plan)
 	}
-	parts: [typed.MAX_PARALLEL_PARTS]typed.Parallel_Part
-	n_parts, last_top, dok := binary.depth1_parts(src, want, opts, scratch, head_len, parts[:], Level(S), Pass(S, false), FLAG_OBJECT | FLAG_TAG, plan_fn, run_abs)
-	if !dok {
-		return false
-	}
-	H :: typed.Refusing_Reader when REFUSE else typed.Text_Reader
-	Typed_Data :: struct {
-		src:      []u8,
-		opts:     Options,
-		n_parts:  int,
-		last_top: u64,
-	}
-	walk_part_typed :: proc(k: int, p: typed.Parallel_Part, hk: ^H, regs: ^hook.Regs, data: rawptr) -> typed.Part_Result {
-		d := (^Typed_Data)(data)
+	walk_fn :: #force_inline proc "contextless" (src: []u8, from, to: int, end: bool, last_top: u64, opts: Options, hk: ^H, regs: ^hook.Regs) -> (tape.Error, bool) {
 		C :: intrinsics.type_polymorphic_record_parameter_value(intrinsics.type_field_type(H, hook.PROTOCOL_FIELD), 0)
 		on :: #force_inline proc "contextless" (h: ^H, s: hook.Regs, t: tape.Token) -> (hook.Regs, hook.Action) {
-			when REFUSE {
-				return typed.refusing_hook(h, s, t, number_in_place)
-			} else {
-				return typed.text_hook(h, s, t, number_in_place)
-			}
+			when REFUSE { return typed.refusing_hook(h, s, t, number_in_place) }
+			else        { return typed.text_hook(h, s, t, number_in_place) }
 		}
 		W :: Walk(S, H, false, C)
 		run_fn :: #force_inline proc "contextless" (w: ^W, i, d, top: u64, hs: ^hook.Regs) -> hook.Walk_Result { return run(w, i, d, top, hs, on) }
-		err, astray := binary.walk_part_typed(W, Level(S), WALK_LEVELS, MAX_LEVELS, d.src, p.from, p.to, k == d.n_parts - 1, d.last_top, indefinite_frame(0), d.opts, hk, regs, &hk.sp, &RULES, DETAILS, walk_init, run_fn)
-		return {err = err, astray = astray}
+		return binary.walk_part_typed(W, Level(S), WALK_LEVELS, MAX_LEVELS, src, from, to, end, last_top, indefinite_frame(0), opts, hk, regs, &hk.sp, &RULES, DETAILS, walk_init, run_fn)
 	}
-	td := Typed_Data{src = src, opts = opts, n_parts = n_parts, last_top = last_top}
-	return typed.read_parallel_list(src, target, T, &FORMATS[S], &RULES, TAG, opts, read, caller, parts[:n_parts], H, walk_part_typed, &td)
+	return binary.unmarshal_parallel_list(src, target, T, &FORMATS[S], &RULES, TAG, head_len, H, Level(S), Pass(S, false), FLAG_OBJECT | FLAG_TAG, read, opts, caller, plan_fn, run_abs, walk_fn)
 }

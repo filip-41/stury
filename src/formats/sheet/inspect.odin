@@ -3,7 +3,6 @@ package sheet
 import "base:runtime"
 import base_sort "stury:lib/base/sort"
 import "core:strings"
-import "stury:lib/base/spell"
 import "stury:lib/core/tape"
 
 // Lightweight streaming workbook inspection API (`inspect` / `workbook_info_destroy`)
@@ -68,6 +67,26 @@ Workbook_Info :: struct {
 @(private = "file")
 MAX_HEADER_PREVIEW :: 128
 
+@(private = "file", optimization_mode = "favor_size")
+sheet_info_destroy :: proc(s: Sheet_Info, a: runtime.Allocator) {
+	delete(s.name, a)
+	for h in s.headers {
+		delete(h, a)
+	}
+	delete(s.headers, a)
+	delete(s.auto_filter_ref, a)
+	for tbl in s.tables {
+		delete(tbl.name, a)
+		delete(tbl.display_name, a)
+		delete(tbl.ref, a)
+		for c in tbl.columns {
+			delete(c, a)
+		}
+		delete(tbl.columns, a)
+	}
+	delete(s.tables, a)
+}
+
 // Frees all allocations owned by `info` and zeroes the struct.
 @(optimization_mode = "favor_size")
 workbook_info_destroy :: proc(info: ^Workbook_Info) {
@@ -76,22 +95,7 @@ workbook_info_destroy :: proc(info: ^Workbook_Info) {
 	}
 	a := info.allocator
 	for s in info.sheets {
-		delete(s.name, a)
-		for h in s.headers {
-			delete(h, a)
-		}
-		delete(s.headers, a)
-		delete(s.auto_filter_ref, a)
-		for tbl in s.tables {
-			delete(tbl.name, a)
-			delete(tbl.display_name, a)
-			delete(tbl.ref, a)
-			for c in tbl.columns {
-				delete(c, a)
-			}
-			delete(tbl.columns, a)
-		}
-		delete(s.tables, a)
+		sheet_info_destroy(s, a)
 	}
 	delete(info.sheets, a)
 	for dn in info.defined_names {
@@ -225,155 +229,12 @@ xlsx_inspect :: proc(
 	info: ^Workbook_Info,
 	allocator: runtime.Allocator,
 ) -> tape.Error {
-	max_depth := tape.read_depth(opts)
-	lax_utf8 := .Invalid_Utf8 in opts.tolerate
-	steps := u64(0)
-	step_limit := opts.budget.steps
-	inflated_total := u64(0)
-
-	z := zip_open(src, opts.budget, allocator, &steps) or_return
-	defer zip_destroy(&z)
-
-	ct_entry, has_ct := zip_find(&z, "[Content_Types].xml")
-	if !has_ct {
-		return fault_at(0, .Bad_Workbook)
-	}
-	wb_entry, has_wb := zip_find(&z, "xl/workbook.xml")
-	if !has_wb {
-		return fault_at(0, .Bad_Workbook)
-	}
-	rels_entry, has_rels := zip_find(&z, "xl/_rels/workbook.xml.rels")
-	if !has_rels {
-		return fault_at(0, .Bad_Workbook)
-	}
-
-	entry_buf := make([dynamic]u8, allocator)
-	defer delete(entry_buf)
-
-	ct_bytes := zip_extract(&z, ct_entry, &entry_buf, opts.budget, &inflated_total, allocator) or_return
-	_ = xml_validate_well_formed(ct_bytes, max_depth, lax_utf8, &steps, step_limit, allocator) or_return
-
-	wb_bytes := zip_extract(&z, wb_entry, &entry_buf, opts.budget, &inflated_total, allocator) or_return
-	refs := make([dynamic]Xlsx_Sheet_Ref, allocator)
-	defer {
-		for r in refs {
-			delete(r.name, allocator)
-			delete(r.rel_id, allocator)
-			delete(r.target, allocator)
-		}
-		delete(refs)
-	}
 	wb_meta: Xlsx_Workbook_Meta
 	xlsx_workbook_meta_init(&wb_meta, allocator)
 	defer xlsx_workbook_meta_destroy(&wb_meta)
-	date_1904 := false
-	_ = xlsx_parse_workbook_xml(wb_bytes, &refs, &date_1904, max_depth, lax_utf8, &steps, step_limit, allocator, &wb_meta) or_return
-	info.date_1904 = date_1904
-	info.full_calc_on_load = wb_meta.full_calc_on_load
 
-	rels_bytes := zip_extract(&z, rels_entry, &entry_buf, opts.budget, &inflated_total, allocator) or_return
-	rels := make([dynamic]Xlsx_Rel, allocator)
-	defer {
-		for r in rels {
-			delete(r.id, allocator)
-			delete(r.target, allocator)
-		}
-		delete(rels)
-	}
-	_ = xlsx_parse_rels_xml(rels_bytes, &rels, max_depth, lax_utf8, &steps, step_limit, allocator) or_return
-
-	ss_target := ""
-	defer delete(ss_target, allocator)
-	styles_target := ""
-	defer delete(styles_target, allocator)
-	for rel in rels {
-		if rel.is_shared_strings && len(ss_target) == 0 {
-			if resolved, rerr := xlsx_resolve_target(rel.target, allocator); rerr == nil {
-				ss_target = resolved
-			} else if ae, is_ae := rerr.(runtime.Allocator_Error); is_ae {
-				return ae
-			}
-		}
-		if rel.is_styles && len(styles_target) == 0 {
-			if resolved, rerr := xlsx_resolve_target(rel.target, allocator); rerr == nil {
-				styles_target = resolved
-			} else if ae, is_ae := rerr.(runtime.Allocator_Error); is_ae {
-				return ae
-			}
-		}
-		if rel.is_vba_project {
-			info.has_macros = true
-		}
-		if rel.is_calc_chain {
-			info.has_calc_chain = true
-		}
-		if rel.is_pivot_cache_def {
-			info.pivot_cache_count += 1
-		}
-	}
-	if !info.has_macros {
-		if _, has_vba := zip_find(&z, "xl/vbaProject.bin"); has_vba {
-			info.has_macros = true
-		}
-	}
-	if !info.has_calc_chain {
-		if _, has_cc := zip_find(&z, "xl/calcChain.xml"); has_cc {
-			info.has_calc_chain = true
-		}
-	}
-
-	for &ref in refs {
-		found := false
-		for rel in rels {
-			if rel.id == ref.rel_id {
-				ref.target = xlsx_resolve_target(rel.target, allocator) or_return
-				found = true
-				break
-			}
-		}
-		if !found {
-			return fault_at(0, .Bad_Workbook)
-		}
-	}
-
-	ss := Shared_Strings{
-		bytes     = make([dynamic]u8, allocator),
-		spans     = make([dynamic]Str_Span, allocator),
-		allocator = allocator,
-	}
-	defer shared_strings_destroy(&ss)
-	ss_entry: ^Zip_Entry
-	has_ss: bool
-	if len(ss_target) > 0 {
-		ss_entry, has_ss = zip_find(&z, ss_target)
-	}
-	if !has_ss {
-		ss_entry, has_ss = zip_find(&z, "xl/sharedStrings.xml")
-	}
-	if has_ss {
-		ss_bytes := zip_extract(&z, ss_entry, &entry_buf, opts.budget, &inflated_total, allocator) or_return
-		_ = xlsx_parse_shared_strings(ss_bytes, &ss, opts.budget, max_depth, lax_utf8, &steps, step_limit, allocator) or_return
-		ss.present = true
-	}
-
-	styles := Xlsx_Styles{
-		xf_kinds  = make([dynamic]Xlsx_Date_Kind, allocator),
-		xf_styled = make([dynamic]bool, allocator),
-		date_1904 = date_1904,
-	}
-	defer xlsx_styles_destroy(&styles)
-	st_entry: ^Zip_Entry
-	has_st: bool
-	if len(styles_target) > 0 {
-		st_entry, has_st = zip_find(&z, styles_target)
-	}
-	if !has_st {
-		st_entry, has_st = zip_find(&z, "xl/styles.xml")
-	}
-	if has_st {
-		st_bytes := zip_extract(&z, st_entry, &entry_buf, opts.budget, &inflated_total, allocator) or_return
-		_ = xlsx_parse_styles_xml(st_bytes, &styles, max_depth, lax_utf8, &steps, step_limit, allocator) or_return
-	}
+	ctx := xlsx_open_ctx(src, opts, allocator, &wb_meta, info) or_return
+	defer xlsx_open_ctx_destroy(&ctx)
 
 	mem_limit := opts.budget.memory if opts.budget.memory > 0 else DEFAULT_MAX_INFLATE
 	meta_mem := u64(0)
@@ -389,6 +250,7 @@ xlsx_inspect :: proc(
 			}
 		}
 	}
+	refs := ctx.refs[:]
 	if len(refs) == 0 {
 		return nil
 	}
@@ -424,11 +286,11 @@ xlsx_inspect :: proc(
 
 	for orig_i, out_i in sel_indices {
 		ref := refs[orig_i]
-		ws_entry, has_ws := zip_find(&z, ref.target)
+		ws_entry, has_ws := zip_find(&ctx.z, ref.target)
 		if !has_ws {
 			return fault_at(0, .Bad_Workbook)
 		}
-		ws_bytes := zip_extract(&z, ws_entry, &entry_buf, opts.budget, &inflated_total, allocator) or_return
+		ws_bytes := zip_extract(&ctx.z, ws_entry, &ctx.entry_buf, opts.budget, &ctx.inflated_total, allocator) or_return
 
 		si := &sheets[out_i]
 		si.name = sheet_clone_budgeted(ref.name, &meta_mem, mem_limit, allocator) or_return
@@ -436,23 +298,12 @@ xlsx_inspect :: proc(
 		si.state = ref.state
 		si.hidden = ref.state != .Visible
 
-		xlsx_inspect_worksheet(ws_bytes, &ss, &styles, si, sopts, &meta_mem, mem_limit, max_depth, lax_utf8, &steps, step_limit, allocator) or_return
+		xlsx_inspect_worksheet(ws_bytes, &ctx.ss, &ctx.styles, si, sopts, opts.budget, &meta_mem, mem_limit, ctx.max_depth, ctx.lax_utf8, &ctx.steps, ctx.step_limit, allocator) or_return
 
 		// Inspect per-sheet linked parts (Excel Tables + legacy/threaded comments).
-		srels_path := xlsx_rels_path_for(ref.target, allocator) or_return
-		defer delete(srels_path, allocator)
-		if srels_entry, has_srels := zip_find(&z, srels_path); has_srels {
-			srels_bytes := zip_extract(&z, srels_entry, &entry_buf, opts.budget, &inflated_total, allocator) or_return
-			srels := make([dynamic]Xlsx_Sheet_Rel, allocator)
-			defer {
-				for sr in srels {
-					delete(sr.id, allocator)
-					delete(sr.target, allocator)
-				}
-				delete(srels)
-			}
-			_ = xlsx_parse_sheet_rels_xml(srels_bytes, xlsx_dir_of(ref.target), &srels, max_depth, lax_utf8, &steps, step_limit, allocator) or_return
-
+		srels := make([dynamic]Xlsx_Sheet_Rel, allocator)
+		defer xlsx_destroy_sheet_rels(&srels, allocator)
+		if has_srels, _ := xlsx_load_sheet_rels(&ctx.z, ref.target, &ctx.entry_buf, &srels, opts.budget, &ctx.inflated_total, ctx.max_depth, ctx.lax_utf8, &ctx.steps, ctx.step_limit, allocator) or_return; has_srels {
 			tbl_list := make([dynamic]Table_Info, allocator)
 			defer {
 				for tb in tbl_list {
@@ -467,17 +318,13 @@ xlsx_inspect :: proc(
 			for sr in srels {
 				#partial switch sr.kind {
 				case .Table:
-					te, has_te := zip_find(&z, sr.target)
+					te, has_te := zip_find(&ctx.z, sr.target)
 					if !has_te { continue }
-					tbytes := zip_extract(&z, te, &entry_buf, opts.budget, &inflated_total, allocator) or_return
-					td, tok := xlsx_parse_table_xml(tbytes, sr.target, max_depth, lax_utf8, &steps, step_limit, allocator) or_return
+					tbytes := zip_extract(&ctx.z, te, &ctx.entry_buf, opts.budget, &ctx.inflated_total, allocator) or_return
+					td, tok := xlsx_parse_table_xml(tbytes, sr.target, ctx.max_depth, ctx.lax_utf8, &ctx.steps, ctx.step_limit, allocator) or_return
 					if !tok { continue }
 					defer xlsx_table_def_destroy(&td)
-					cols_bytes := u64(len(td.columns)) * size_of(string)
-					if mem_limit > 0 && (cols_bytes > mem_limit || meta_mem > mem_limit - cols_bytes) {
-						return tape.Exceeded{at = 0, kind = .Memory}
-					}
-					meta_mem += cols_bytes
+					sheet_charge_mem(&meta_mem, u64(len(td.columns)) * size_of(string), mem_limit) or_return
 					cols := make([]string, len(td.columns), allocator) or_return
 					ti := Table_Info{
 						header_row_count = td.header_row_count,
@@ -501,20 +348,14 @@ xlsx_inspect :: proc(
 					append(&tbl_list, ti) or_return
 					ti_kept = true
 				case .Comments, .Threaded_Comments:
-					ce, has_ce := zip_find(&z, sr.target)
-					if !has_ce { continue }
-					cbytes := zip_extract(&z, ce, &entry_buf, opts.budget, &inflated_total, allocator) or_return
 					items := make([dynamic]Xlsx_Comment_Item, allocator)
 					defer {
 						for it in items { delete(it.text, allocator) }
 						delete(items)
 					}
-					if sr.kind == .Comments {
-						_ = xlsx_parse_comments_xml(cbytes, &items, opts.budget, max_depth, lax_utf8, &steps, step_limit, allocator) or_return
-					} else {
-						_ = xlsx_parse_threaded_comments_xml(cbytes, &items, opts.budget, max_depth, lax_utf8, &steps, step_limit, allocator) or_return
+					if found_c, _ := xlsx_load_comments_part(&ctx.z, sr, &ctx.entry_buf, &items, opts.budget, &ctx.inflated_total, ctx.max_depth, ctx.lax_utf8, &ctx.steps, ctx.step_limit, allocator) or_return; found_c {
+						si.comment_count += len(items)
 					}
-					si.comment_count += len(items)
 				}
 			}
 			if len(tbl_list) > 0 {
@@ -529,105 +370,13 @@ xlsx_inspect :: proc(
 }
 
 @(private = "file", require_results, optimization_mode = "favor_size")
-xlsx_format_header_cell :: proc(
-	ss: ^Shared_Strings,
-	styles: ^Xlsx_Styles,
-	cell_type: Xlsx_Cell_Type,
-	cell_style: int,
-	v_text: string,
-	is_text: string,
-	saw_v: bool,
-	saw_is: bool,
-	meta_mem: ^u64,
-	mem_limit: u64,
-	a: runtime.Allocator,
-) -> (text: string, non_empty: bool, err: tape.Error) {
-	switch cell_type {
-	case .Number:
-		if !saw_v || len(v_text) == 0 {
-			return "", false, nil
-		}
-		c, ok := parse_sheet_number(v_text)
-		if !ok {
-			return "", false, fault_at(0, .Bad_Cell)
-		}
-		if styles != nil && cell_style >= 0 && cell_style < len(styles.xf_kinds) {
-			dk := styles.xf_kinds[cell_style]
-			if dk != .None {
-				serial := f64(c.val.i) if c.kind == .Int else c.val.f
-				dbuf: [64]u8
-				if iso, _, dok := xlsx_format_serial_date(serial, dk, styles.date_1904, &dbuf); dok {
-					cl := sheet_clone_budgeted(iso, meta_mem, mem_limit, a) or_return
-					return cl, true, nil
-				}
-			}
-		}
-		tmp: [48]u8
-		if c.kind == .Int {
-			k := spell.put_i64(raw_data(tmp[:]), c.val.i)
-			cl := sheet_clone_budgeted(string(tmp[:k]), meta_mem, mem_limit, a) or_return
-			return cl, true, nil
-		}
-		if fs, fok := spell.float64_text(c.val.f, tmp[:]); fok {
-			cl := sheet_clone_budgeted(fs, meta_mem, mem_limit, a) or_return
-			return cl, true, nil
-		}
-		cl := sheet_clone_budgeted(v_text, meta_mem, mem_limit, a) or_return
-		return cl, true, nil
-
-	case .Shared:
-		if !saw_v || len(v_text) == 0 {
-			return "", false, nil
-		}
-		if !ss.present {
-			return "", false, fault_at(0, .Bad_Shared_String)
-		}
-		idx_u64, ok := parse_uint_range(v_text, 0, u64(max(int)))
-		if !ok || int(idx_u64) >= len(ss.spans) {
-			return "", false, fault_at(0, .Bad_Shared_String)
-		}
-		sp := ss.spans[int(idx_u64)]
-		cl := sheet_clone_budgeted(string(ss.bytes[sp.lo:][:sp.n]), meta_mem, mem_limit, a) or_return
-		return cl, true, nil
-
-	case .Inline_Str:
-		if !saw_is {
-			return "", false, nil
-		}
-		cl := sheet_clone_budgeted(is_text, meta_mem, mem_limit, a) or_return
-		return cl, true, nil
-
-	case .Str, .Err, .Date:
-		if !saw_v {
-			return "", false, nil
-		}
-		cl := sheet_clone_budgeted(v_text, meta_mem, mem_limit, a) or_return
-		return cl, true, nil
-
-	case .Bool:
-		if !saw_v || len(v_text) == 0 {
-			return "", false, nil
-		}
-		if v_text == "1" || v_text == "true" || v_text == "TRUE" {
-			cl := sheet_clone_budgeted("true", meta_mem, mem_limit, a) or_return
-			return cl, true, nil
-		}
-		if v_text == "0" || v_text == "false" || v_text == "FALSE" {
-			cl := sheet_clone_budgeted("false", meta_mem, mem_limit, a) or_return
-			return cl, true, nil
-		}
-		return "", false, fault_at(0, .Bad_Cell)
-	}
-	return "", false, fault_at(0, .Bad_Cell)
-}
-
-@(private = "file", require_results, optimization_mode = "favor_size")
 xlsx_inspect_worksheet :: proc(
 	xml_bytes: []u8,
 	ss: ^Shared_Strings,
 	styles: ^Xlsx_Styles,
 	si: ^Sheet_Info,
 	sopts: Sheet_Options,
+	budget: tape.Budget,
 	meta_mem: ^u64,
 	mem_limit: u64,
 	max_depth: u64,
@@ -646,6 +395,8 @@ xlsx_inspect_worksheet :: proc(
 	defer delete(v_buf)
 	is_buf := make([dynamic]u8, allocator)
 	defer delete(is_buf)
+	cell_wb := Parsed_Workbook{strings = make([dynamic]u8, allocator)}
+	defer delete(cell_wb.strings)
 
 	hdr_vals := make([dynamic]string, allocator)
 	hdr_set := make([dynamic]bool, allocator)
@@ -664,13 +415,7 @@ xlsx_inspect_worksheet :: proc(
 	cell_depth := 0
 	in_v := false
 	v_depth := 0
-	in_is := false
-	is_depth := 0
-	in_is_r := false
-	is_r_depth := 0
-	in_is_t := false
-	is_t_depth := 0
-	is_phonetic := 0
+	is_st: Xlsx_Inline_Str
 
 	saw_v := false
 	saw_is := false
@@ -734,24 +479,8 @@ xlsx_inspect_worksheet :: proc(
 						next_row_num = 1
 					}
 				} else if loc == "col" && xr.depth <= 3 {
-					cmin, cmax := u64(0), u64(0)
-					chidden := false
-					for a in xml_attrs(&xr) {
-						if a.name == "min" || a.name == "max" {
-							av := xml_attr_value(a, &scratch) or_return
-							if parsed, pok := parse_uint_range(av, 1, u64(MAX_SHEET_COLS)); pok {
-								if a.name == "min" {
-									cmin = parsed
-								} else {
-									cmax = parsed
-								}
-							}
-						} else if a.name == "hidden" {
-							hv := xml_attr_value(a, &scratch) or_return
-							chidden = xml_bool_true(hv)
-						}
-					}
-					if chidden && cmin >= 1 && cmax >= cmin {
+					cmin, cmax, chidden, col_ok := xlsx_parse_col_range_attrs(xml_attrs(&xr), &scratch) or_return
+					if col_ok && chidden {
 						for cidx in (cmin - 1) ..< cmax {
 							if len(hidden_cols_seen) >= MAX_SHEET_COLS {
 								break
@@ -781,34 +510,7 @@ xlsx_inspect_worksheet :: proc(
 			if !in_row {
 				cur_depth := xr.depth + (1 if tok.self_closing else 0)
 				if loc == "row" && cur_depth == sheet_data_depth + 1 {
-					row_num := next_row_num
-					row_has_r := false
-					row_hidden := false
-					for a in xml_attrs(&xr) {
-						if a.name == "hidden" {
-							hv := xml_attr_value(a, &scratch) or_return
-							row_hidden = xml_bool_true(hv)
-						} else if a.name == "r" {
-							rs := xml_attr_value(a, &scratch) or_return
-							if rv, rok := parse_uint_range(rs, 1, max(u64)); rok {
-								row_num = rv
-								row_has_r = true
-							} else if len(rs) > 0 {
-								all_digits, any_nz := true, false
-								for ch in rs {
-									if ch < '0' || ch > '9' {
-										all_digits = false
-										break
-									}
-									if ch != '0' { any_nz = true }
-								}
-								if all_digits && any_nz {
-									row_num = max(u64)
-									row_has_r = true
-								}
-							}
-						}
-					}
+					row_num, row_has_r, row_hidden := xlsx_parse_row_attrs(xml_attrs(&xr), next_row_num, &scratch, saturate_overflow = true) or_return
 					next_row_num = row_num + 1 if row_num < max(u64) else max(u64)
 					if tok.self_closing {
 						// A hidden blank row counts as hidden even though it extends no used row.
@@ -835,44 +537,15 @@ xlsx_inspect_worksheet :: proc(
 			if !in_cell {
 				cur_depth := xr.depth + (1 if tok.self_closing else 0)
 				if loc == "c" && cur_depth == row_depth + 1 {
-					col := next_col
-					ctype := Xlsx_Cell_Type.Number
-					cstyle := -1
-					has_r := false
-					for a in xml_attrs(&xr) {
-						if a.name == "r" {
-							rs := xml_attr_value(a, &scratch) or_return
-							parsed_col, parsed_row, rok := parse_cell_ref(rs)
-							if !rok {
-								return fault_at(0, .Bad_Cell)
-							}
-							col = parsed_col
-							if !cur_row_has_r && parsed_row > cur_row_num {
-								cur_row_num = parsed_row
-								next_row_num = parsed_row + 1 if parsed_row < max(u64) else max(u64)
-							}
-							has_r = true
-						} else if a.name == "t" {
-							ts := xml_attr_value(a, &scratch) or_return
-							parsed_t, tok_ok := xlsx_parse_cell_type(ts)
-							if !tok_ok {
-								return fault_at(0, .Bad_Cell)
-							}
-							ctype = parsed_t
-						} else if a.name == "s" {
-							ss_val := xml_attr_value(a, &scratch) or_return
-							if sv, sok := parse_uint_range(ss_val, 0, u64(max(int))); sok {
-								cstyle = int(sv)
-							}
-						}
+					ca := xlsx_parse_cell_attrs(xml_attrs(&xr), next_col, &scratch) or_return
+					if ca.has_r && !cur_row_has_r && ca.row > cur_row_num {
+						cur_row_num = ca.row
+						next_row_num = ca.row + 1 if ca.row < max(u64) else max(u64)
 					}
-					if !has_r && col >= MAX_SHEET_COLS {
-						return tape.Exceeded{at = 0, kind = .Memory}
-					}
-					next_col = col + 1
-					cell_col = col
-					cell_type = ctype
-					cell_style = cstyle
+					next_col = ca.col + 1
+					cell_col = ca.col
+					cell_type = ca.cell_type
+					cell_style = ca.cell_style
 					clear(&v_buf)
 					clear(&is_buf)
 					v_raw, v_has_raw = "", false
@@ -881,10 +554,7 @@ xlsx_inspect_worksheet :: proc(
 					saw_is = false
 					saw_f = false
 					in_v = false
-					in_is = false
-					in_is_r = false
-					in_is_t = false
-					is_phonetic = 0
+					is_st = {}
 					if !tok.self_closing {
 						in_cell = true
 						cell_depth = xr.depth
@@ -904,27 +574,14 @@ xlsx_inspect_worksheet :: proc(
 				} else if loc == "is" {
 					saw_is = true
 					if !tok.self_closing {
-						in_is = true
-						is_depth = xr.depth
+						is_st.in_is = true
+						is_st.is_depth = xr.depth
 					}
 				} else if loc == "f" {
 					saw_f = true
 				}
-			} else if in_is {
-				if loc == "rPh" && !tok.self_closing {
-					is_phonetic += 1
-				} else if is_phonetic == 0 {
-					if !in_is_r && loc == "r" && !tok.self_closing && xr.depth == is_depth + 1 {
-						in_is_r = true
-						is_r_depth = xr.depth
-					} else if !in_is_t && loc == "t" && !tok.self_closing {
-						valid_parent := (in_is_r && xr.depth == is_r_depth + 1) || (!in_is_r && xr.depth == is_depth + 1)
-						if valid_parent {
-							in_is_t = true
-							is_t_depth = xr.depth
-						}
-					}
-				}
+			} else if is_st.in_is {
+				xlsx_inline_str_start(&is_st, loc, tok.self_closing, xr.depth)
 			}
 
 		case .End_Elem:
@@ -932,26 +589,15 @@ xlsx_inspect_worksheet :: proc(
 				if in_v && xr.depth < v_depth {
 					in_v = false
 				}
-				if in_is {
-					if in_is_t && xr.depth < is_t_depth { in_is_t = false }
-					if in_is_r && xr.depth < is_r_depth { in_is_r = false }
-					if is_phonetic > 0 && xml_tok_local(tok) == "rPh" { is_phonetic -= 1 }
-					if xr.depth < is_depth {
-						in_is = false
-						in_is_r = false
-						in_is_t = false
-						is_phonetic = 0
-					}
+				if is_st.in_is {
+					xlsx_inline_str_end(&is_st, tok, xr.depth)
 				}
 				if xr.depth < cell_depth {
 					in_cell = false
 					in_v = false
-					in_is = false
-					in_is_r = false
-					in_is_t = false
-					is_phonetic = 0
-					v_text := v_raw if v_has_raw else string(v_buf[:])
-					is_text := is_raw if is_has_raw else string(is_buf[:])
+					is_st = {}
+					v_text := text_accum_str(v_raw, v_has_raw, v_buf[:])
+					is_text := text_accum_str(is_raw, is_has_raw, is_buf[:])
 
 					has_val := false
 					switch cell_type {
@@ -980,8 +626,11 @@ xlsx_inspect_worksheet :: proc(
 						}
 						want_this_row := !captured_headers && ((want_hdr_row == 0 && (!cur_hidden || !skip_hidden_rows)) || (want_hdr_row > 0 && cur_row_num == want_hdr_row))
 						if want_this_row && has_val && cell_col < MAX_HEADER_PREVIEW {
-							htext, non_empty := xlsx_format_header_cell(ss, styles, cell_type, cell_style, v_text, is_text, saw_v, saw_is, meta_mem, mem_limit, allocator) or_return
-							if non_empty {
+							clear(&cell_wb.strings)
+							cell := xlsx_finish_cell(&cell_wb, ss, styles, cell_type, cell_style, v_text, is_text, saw_v, saw_is, budget) or_return
+							if cell.kind != .Empty {
+								hdr_buf: [64]u8
+								htext := sheet_clone_budgeted(cell_header_text(&cell_wb, cell, cell_col, hdr_buf[:]), meta_mem, mem_limit, allocator) or_return
 								if cell_col >= len(hdr_vals) {
 									if rerr := resize(&hdr_vals, cell_col + 1); rerr != nil {
 										delete(htext, allocator)
@@ -1033,7 +682,7 @@ xlsx_inspect_worksheet :: proc(
 			if in_cell {
 				if in_v {
 					text_accum_push(&v_raw, &v_has_raw, &v_buf, tok, mem_limit) or_return
-				} else if in_is && in_is_t && is_phonetic == 0 {
+				} else if is_st.in_is && is_st.in_t && is_st.is_phonetic == 0 {
 					text_accum_push(&is_raw, &is_has_raw, &is_buf, tok, mem_limit) or_return
 				}
 			}
@@ -1052,33 +701,12 @@ ods_inspect :: proc(
 	lax_utf8 := .Invalid_Utf8 in opts.tolerate
 	steps := u64(0)
 	step_limit := opts.budget.steps
-	inflated_total := u64(0)
-
-	z := zip_open(src, opts.budget, allocator, &steps) or_return
-	defer zip_destroy(&z)
 
 	entry_buf := make([dynamic]u8, allocator)
 	defer delete(entry_buf)
-
-	if mt_entry, has_mt := zip_find(&z, "mimetype"); has_mt {
-		mt_bytes := zip_extract(&z, mt_entry, &entry_buf, opts.budget, &inflated_total, allocator) or_return
-		if string(mt_bytes) != ODS_MIMETYPE {
-			return fault_at(u64(mt_entry.local_offset), .Bad_Mimetype)
-		}
-	}
-
 	styles_buf := make([dynamic]u8, allocator)
 	defer delete(styles_buf)
-	styles_bytes: []u8
-	if st_entry, has_st := zip_find(&z, "styles.xml"); has_st {
-		styles_bytes = zip_extract(&z, st_entry, &styles_buf, opts.budget, &inflated_total, allocator) or_return
-	}
-
-	content_entry, has_content := zip_find(&z, "content.xml")
-	if !has_content {
-		return fault_at(0, .Bad_Workbook)
-	}
-	content_bytes := zip_extract(&z, content_entry, &entry_buf, opts.budget, &inflated_total, allocator) or_return
+	styles_bytes, content_bytes := ods_extract_archive_xml(src, opts.budget, &styles_buf, &entry_buf, &steps, allocator) or_return
 
 	return ods_inspect_content_xml(content_bytes, styles_bytes, info, sheet_opts_of(opts), opts.budget, max_depth, lax_utf8, &steps, step_limit, allocator)
 }
@@ -1096,6 +724,8 @@ Ods_Inspect_Row :: struct {
 	captured_headers: bool,
 	hdr_vals:         ^[dynamic]string,
 	hdr_set:          ^[dynamic]bool,
+	cell_wb:          ^Parsed_Workbook,
+	budget:           tape.Budget,
 	meta_mem:         ^u64,
 	mem_limit:        u64,
 }
@@ -1136,33 +766,9 @@ finish_ods_inspect_cell :: proc(
 	if is_cov {
 		return nil
 	}
-	has_val := false
-	cell_text := ""
-	switch vtype {
-	case .None, .Void:
-		if has_p && len(text_val) > 0 {
-			has_val = true
-			cell_text = text_val
-		}
-	case .Float, .Currency, .Percentage, .Boolean:
-		raw := val_attr if has_val_attr else text_val
-		if len(raw) > 0 {
-			has_val = true
-			cell_text = raw
-		}
-	case .Date, .Time:
-		raw := val_attr if has_val_attr else text_val
-		if len(raw) > 0 || has_val_attr || has_p {
-			has_val = true
-			cell_text = raw
-		}
-	case .String:
-		raw := val_attr if has_val_attr else text_val
-		if has_val_attr || has_p {
-			has_val = true
-			cell_text = raw
-		}
-	}
+	clear(&row.cell_wb.strings)
+	cell := ods_finish_cell(row.cell_wb, vtype, val_attr, has_val_attr, text_val, has_p, row.budget) or_return
+	has_val := cell.kind != .Empty
 	if !has_val && !has_formula {
 		return nil
 	}
@@ -1174,7 +780,7 @@ finish_ods_inspect_cell :: proc(
 		row.has_formula = true
 		if !has_val && u64(end_col) > start_col {
 			row.missing_formulas += u64(end_col) - start_col
-		} else if has_val && ods_is_error_text(cell_text) && u64(end_col) > start_col {
+		} else if cell.kind == .String && ods_is_error_text(wb_str(row.cell_wb, cell.val.str.lo, cell.val.str.n)) && u64(end_col) > start_col {
 			row.errors += u64(end_col) - start_col
 		}
 	}
@@ -1187,6 +793,8 @@ finish_ods_inspect_cell :: proc(
 			resize(row.hdr_vals, fill_end) or_return
 			resize(row.hdr_set, fill_end) or_return
 		}
+		hdr_buf: [64]u8
+		cell_text := cell_header_text(row.cell_wb, cell, int(start_col), hdr_buf[:])
 		for ci in int(start_col) ..< fill_end {
 			cl := sheet_clone_budgeted(cell_text, row.meta_mem, row.mem_limit, allocator) or_return
 			delete(row.hdr_vals[ci], allocator)
@@ -1244,12 +852,7 @@ ods_inspect_content_xml :: proc(
 
 	sheets_dyn := make([dynamic]Sheet_Info, allocator)
 	defer if len(sheets_dyn) > 0 {
-		for s in sheets_dyn {
-			delete(s.name, allocator)
-			delete(s.auto_filter_ref, allocator)
-			for h in s.headers { delete(h, allocator) }
-			delete(s.headers, allocator)
-		}
+		for s in sheets_dyn { sheet_info_destroy(s, allocator) }
 		delete(sheets_dyn)
 	}
 	dnames_dyn := make([dynamic]Defined_Name_Info, allocator)
@@ -1268,6 +871,8 @@ ods_inspect_content_xml :: proc(
 		delete(hdr_vals)
 		delete(hdr_set)
 	}
+	cell_wb := Parsed_Workbook{strings = make([dynamic]u8, allocator)}
+	defer delete(cell_wb.strings)
 
 	saw_spreadsheet := false
 	in_spreadsheet := false
@@ -1289,6 +894,8 @@ ods_inspect_content_xml :: proc(
 	row_st := Ods_Inspect_Row{
 		hdr_vals  = &hdr_vals,
 		hdr_set   = &hdr_set,
+		cell_wb   = &cell_wb,
+		budget    = budget,
 		meta_mem  = &meta_mem,
 		mem_limit = mem_limit,
 	}
@@ -1327,10 +934,7 @@ ods_inspect_content_xml :: proc(
 					keep := sheets_dyn[idx]
 					for sh, i in sheets_dyn {
 						if i == idx { continue }
-						delete(sh.name, allocator)
-						delete(sh.auto_filter_ref, allocator)
-						for h in sh.headers { delete(h, allocator) }
-						delete(sh.headers, allocator)
+						sheet_info_destroy(sh, allocator)
 					}
 					clear(&sheets_dyn)
 					append(&sheets_dyn, keep) or_return
@@ -1338,11 +942,7 @@ ods_inspect_content_xml :: proc(
 					w := 0
 					for i in 0 ..< len(sheets_dyn) {
 						if sheets_dyn[i].hidden {
-							sh := sheets_dyn[i]
-							delete(sh.name, allocator)
-							delete(sh.auto_filter_ref, allocator)
-							for h in sh.headers { delete(h, allocator) }
-							delete(sh.headers, allocator)
+							sheet_info_destroy(sheets_dyn[i], allocator)
 							continue
 						}
 						if w != i { sheets_dyn[w] = sheets_dyn[i] }
@@ -1437,18 +1037,7 @@ ods_inspect_content_xml :: proc(
 						}
 					}
 				} else if loc == "table" && cur_depth == ss_depth + 1 {
-					attrs := xml_attrs(&xr)
-					nm := ""
-					if a, ok := ods_find_attr(attrs, "table:name", "name"); ok {
-						nm = xml_attr_value(a, &scratch) or_return
-					}
-					is_hidden := false
-					if sa, ok := ods_find_attr(attrs, "table:style-name", "style-name"); ok {
-						sn := xml_attr_value(sa, &scratch) or_return
-						if sn in styles.hidden_sheets {
-							is_hidden = true
-						}
-					}
+					nm, is_hidden := ods_parse_table_attrs(xml_attrs(&xr), &styles.hidden_sheets, &scratch) or_return
 					sheet_charge_mem(&meta_mem, size_of(Sheet_Info), mem_limit) or_return
 					nm_cp := sheet_clone_budgeted(nm, &meta_mem, mem_limit, allocator) or_return
 					sh := Sheet_Info{

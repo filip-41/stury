@@ -83,22 +83,7 @@ xml_commit_reflow :: proc(ov: ^Overlay, spec: Spec, opts: Edit_Options, allocato
 	}, allocator) or_return
 	defer tape.destroy_document(&tmp_doc)
 
-	for nd in tmp_doc.nodes {
-		if nd.role == .Key {
-			kname := tape.span_bytes(&tmp_doc, nd.lo, nd.n)
-			if string(kname) != tape.TEXT_KEY && !xml_is_name_bytes(kname) {
-				return {}, edit.refuse(.Bad_Name, "invalid XML element name")
-			}
-		}
-	}
-	for f in tmp_doc.facts {
-		if f.kind == .Attribute {
-			kt, _ := tape.attribute(&tmp_doc, f)
-			if !xml_is_name_bytes(tape.span_bytes(&tmp_doc, kt.lo, kt.n)) {
-				return {}, edit.refuse(.Bad_Name, "invalid XML attribute name")
-			}
-		}
-	}
+	validate_materialized_names(&tmp_doc) or_return
 	encoded, dropped, werr := write_materialized(&tmp_doc, allocator)
 	if werr != nil {
 		return {}, edit.convert_write_error(werr, ops_write.Refused, "value cannot be spelled in XML", "XML write failed")
@@ -296,6 +281,27 @@ xml_comment_valid_cb :: proc(body: string, _: bool) -> bool {
 	return comment_holds(transmute([]u8)body)
 }
 
+@(private = "file")
+validate_materialized_names :: proc(doc: ^tape.Document) -> Edit_Error {
+	for nd in doc.nodes {
+		if nd.role == .Key {
+			kname := tape.span_bytes(doc, nd.lo, nd.n)
+			if string(kname) != tape.TEXT_KEY && !xml_is_name_bytes(kname) {
+				return edit.refuse(.Bad_Name, "invalid XML element name")
+			}
+		}
+	}
+	for f in doc.facts {
+		if f.kind == .Attribute {
+			kt, _ := tape.attribute(doc, f)
+			if !xml_is_name_bytes(tape.span_bytes(doc, kt.lo, kt.n)) {
+				return edit.refuse(.Bad_Name, "invalid XML attribute name")
+			}
+		}
+	}
+	return nil
+}
+
 // Reuses `xml.write` via `edit.materialize_subtree` wrapped in `<_>...</_>` (stripping outer wrapper tags),
 // handling `\r -> &#13;`, nonchar validation, child elements, attributes, `#text`, and arrays.
 @(private = "file")
@@ -323,23 +329,7 @@ xml_spell_content :: proc(data: rawptr, ov: ^Overlay, h: edit.Handle, base_node:
 	}, alloc) or_return
 	defer tape.destroy_document(&tmp_doc)
 
-	// Validate element and attribute names inside `tmp_doc` (allows full XML 1.0 Names including QNames with `:`).
-	for nd in tmp_doc.nodes {
-		if nd.role == .Key {
-			kname := tape.span_bytes(&tmp_doc, nd.lo, nd.n)
-			if string(kname) != tape.TEXT_KEY && !xml_is_name_bytes(kname) {
-				return edit.refuse(.Bad_Name, "invalid XML element name")
-			}
-		}
-	}
-	for f in tmp_doc.facts {
-		if f.kind == .Attribute {
-			kt, _ := tape.attribute(&tmp_doc, f)
-			if !xml_is_name_bytes(tape.span_bytes(&tmp_doc, kt.lo, kt.n)) {
-				return edit.refuse(.Bad_Name, "invalid XML attribute name")
-			}
-		}
-	}
+	validate_materialized_names(&tmp_doc) or_return
 
 	encoded, _, werr := write_materialized(&tmp_doc, alloc)
 	if werr != nil {

@@ -267,17 +267,17 @@ format_node_path_pointer :: proc(dst: ^[dynamic]u8, p: ^tape.Node_Path) -> runti
 	for seg in p.segs {
 		switch seg.kind {
 		case .Index:
-			jb_byte(dst, '/') or_return
-			jb_i64(dst, i64(seg.index)) or_return
+			engine.jb_byte(dst, '/') or_return
+			engine.jb_i64(dst, i64(seg.index)) or_return
 		case .Key, .Text:
-			jb_byte(dst, '/') or_return
+			engine.jb_byte(dst, '/') or_return
 			jb_rfc6901_segment(dst, tape.node_path_seg_key(p, seg)) or_return
 			if p.same_keys_grouped && seg.same_key_total > 1 && seg.same_key_index > 0 {
-				jb_byte(dst, '/') or_return
-				jb_i64(dst, i64(seg.same_key_index - 1)) or_return
+				engine.jb_byte(dst, '/') or_return
+				engine.jb_i64(dst, i64(seg.same_key_index - 1)) or_return
 			}
 		case .Attribute:
-			jb_str(dst, "/@") or_return
+			engine.jb_str(dst, "/@") or_return
 			jb_rfc6901_segment(dst, tape.node_path_seg_key(p, seg)) or_return
 		}
 	}
@@ -380,31 +380,31 @@ where_value_emit :: proc(
 	}
 
 	clear(&wc.env_buf)
-	if jb_str(&wc.env_buf, `{"value":`) != nil ||
-	   jb_str(&wc.env_buf, string(w.buf[:])) != nil {
+	if engine.jb_str(&wc.env_buf, `{"value":`) != nil ||
+	   engine.jb_str(&wc.env_buf, string(w.buf[:])) != nil {
 		w.err_query_kind = .No_Memory
 		return .No_Memory
 	}
 	if has_origin && path_ok {
-		if jb_str(&wc.env_buf, `,"path":`) != nil ||
-		   jb_json_string(&wc.env_buf, string(wc.ptr_buf[:])) != nil {
+		if engine.jb_str(&wc.env_buf, `,"path":`) != nil ||
+		   engine.jb_json_string(&wc.env_buf, string(wc.ptr_buf[:])) != nil {
 			w.err_query_kind = .No_Memory
 			return .No_Memory
 		}
 	}
 	// Binary formats (e.g. XLSX, ODS, CBOR, Arrow, Parquet) set `line = 0, col = 0`; emit text coords only when placed in text.
 	if has_origin && pl_ok && pl.line > 0 {
-		if jb_str(&wc.env_buf, `,"line":`) != nil ||
-		   jb_u64(&wc.env_buf, pl.line) != nil ||
-		   jb_str(&wc.env_buf, `,"col":`) != nil ||
-		   jb_u64(&wc.env_buf, pl.col) != nil ||
-		   jb_str(&wc.env_buf, `,"at":`) != nil ||
-		   jb_u64(&wc.env_buf, pl.byte) != nil {
+		if engine.jb_str(&wc.env_buf, `,"line":`) != nil ||
+		   engine.jb_u64(&wc.env_buf, pl.line) != nil ||
+		   engine.jb_str(&wc.env_buf, `,"col":`) != nil ||
+		   engine.jb_u64(&wc.env_buf, pl.col) != nil ||
+		   engine.jb_str(&wc.env_buf, `,"at":`) != nil ||
+		   engine.jb_u64(&wc.env_buf, pl.byte) != nil {
 			w.err_query_kind = .No_Memory
 			return .No_Memory
 		}
 	}
-	if jb_byte(&wc.env_buf, '}') != nil {
+	if engine.jb_byte(&wc.env_buf, '}') != nil {
 		w.err_query_kind = .No_Memory
 		return .No_Memory
 	}
@@ -642,34 +642,34 @@ serialize_diff_changes_json :: proc(
 	if nst != .Ok { return .Out_Of_Memory }
 	defer query.release(&h, new_val)
 
-	jb_byte(buf, '[') or_return
+	engine.jb_byte(buf, '[') or_return
 	for ch, i in changes {
-		if i > 0 { jb_byte(buf, ',') or_return }
-		jb_byte(buf, '{') or_return
+		if i > 0 { engine.jb_byte(buf, ',') or_return }
+		engine.jb_byte(buf, '{') or_return
 		first := true
-		jb_key(buf, &first, "path") or_return
+		engine.jb_key(buf, &first, "path") or_return
 		jb_steps(buf, ch.path) or_return
-		jb_key(buf, &first, "op") or_return
-		jb_json_string(buf, DIFF_OP_NAMES[ch.op]) or_return
+		engine.jb_key(buf, &first, "op") or_return
+		engine.jb_json_string(buf, DIFF_OP_NAMES[ch.op]) or_return
 		if ch.op != .Added {
-			jb_key(buf, &first, "old") or_return
+			engine.jb_key(buf, &first, "old") or_return
 			if ch.op == .Fact {
-				jb_json_string(buf, ch.old_text) or_return
+				engine.jb_json_string(buf, ch.old_text) or_return
 			} else if query.write_document_node_json(&h, buf, old_val, ch.old_node) != .Ok {
 				return .Out_Of_Memory
 			}
 		}
 		if ch.op != .Removed {
-			jb_key(buf, &first, "new") or_return
+			engine.jb_key(buf, &first, "new") or_return
 			if ch.op == .Fact {
-				jb_json_string(buf, ch.new_text) or_return
+				engine.jb_json_string(buf, ch.new_text) or_return
 			} else if query.write_document_node_json(&h, buf, new_val, ch.new_node) != .Ok {
 				return .Out_Of_Memory
 			}
 		}
-		jb_byte(buf, '}') or_return
+		engine.jb_byte(buf, '}') or_return
 	}
-	return jb_byte(buf, ']')
+	return engine.jb_byte(buf, ']')
 }
 
 @(private = "file")
@@ -697,7 +697,7 @@ serialize_json_patch :: proc(
 		node: tape.Node_Index,
 	) -> runtime.Allocator_Error {
 		if op_doc == nil {
-			return jb_str(buf, "null")
+			return engine.jb_str(buf, "null")
 		}
 		if op_doc == new_doc {
 			if query.write_document_node_json(h, buf, new_val, node) != .Ok {
@@ -720,35 +720,35 @@ serialize_json_patch :: proc(
 		return nil
 	}
 
-	jb_byte(buf, '[') or_return
+	engine.jb_byte(buf, '[') or_return
 	for op, i in ops {
-		if i > 0 { jb_byte(buf, ',') or_return }
-		jb_byte(buf, '{') or_return
+		if i > 0 { engine.jb_byte(buf, ',') or_return }
+		engine.jb_byte(buf, '{') or_return
 		first := true
-		jb_key(buf, &first, "op") or_return
-		jb_json_string(buf, PATCH_OP_NAMES[op.op]) or_return
-		jb_key(buf, &first, "path") or_return
-		jb_json_string(buf, op.path) or_return
+		engine.jb_key(buf, &first, "op") or_return
+		engine.jb_json_string(buf, PATCH_OP_NAMES[op.op]) or_return
+		engine.jb_key(buf, &first, "path") or_return
+		engine.jb_json_string(buf, op.path) or_return
 		if len(op.from) > 0 {
-			jb_key(buf, &first, "from") or_return
-			jb_json_string(buf, op.from) or_return
+			engine.jb_key(buf, &first, "from") or_return
+			engine.jb_json_string(buf, op.from) or_return
 		}
 		if op.op == .Add || op.op == .Replace || op.op == .Test {
-			jb_key(buf, &first, "value") or_return
+			engine.jb_key(buf, &first, "value") or_return
 			if len(op.nodes) > 0 {
-				jb_byte(buf, '[') or_return
+				engine.jb_byte(buf, '[') or_return
 				for gn, gi in op.nodes {
-					if gi > 0 { jb_byte(buf, ',') or_return }
+					if gi > 0 { engine.jb_byte(buf, ',') or_return }
 					write_patch_node(&h, buf, op.doc, old_doc, new_doc, old_val, new_val, gn) or_return
 				}
-				jb_byte(buf, ']') or_return
+				engine.jb_byte(buf, ']') or_return
 			} else {
 				write_patch_node(&h, buf, op.doc, old_doc, new_doc, old_val, new_val, op.node) or_return
 			}
 		}
-		jb_byte(buf, '}') or_return
+		engine.jb_byte(buf, '}') or_return
 	}
-	return jb_byte(buf, ']')
+	return engine.jb_byte(buf, ']')
 }
 
 @(export)

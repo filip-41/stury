@@ -74,7 +74,7 @@ Reader :: struct {
 	declared_schema: bool,
 	schema_uri:      string,
 	// The read's own allocations: one it refused may have left a list short, so the read fails then.
-	noted:     ^Noted,
+	noted:     ^hook.Refused_Gate,
 	budget:    ^hook.Memory_Budget,
 }
 
@@ -103,11 +103,11 @@ read :: proc(doc: ^tape.Document, node: tape.Node_Index, res: ^Resolver, allocat
 	}
 	defer if budget_at != nil { free(budget_at, allocator) }
 
-	noted_at, nerr := new(Noted, allocator)
+	noted_at, nerr := new(hook.Refused_Gate, allocator)
 	if nerr != nil || noted_at == nil { return {}, {}, false, {kind = .No_Memory} }
 	defer free(noted_at, allocator)
 	noted_at.backing = backing
-	noted := runtime.Allocator{noted_proc, noted_at}
+	noted := hook.refused_gate(noted_at)
 	d := rules.Description {
 		nodes     = make([dynamic]rules.Node, noted),
 		arrays    = make([dynamic]rules.Array, noted),

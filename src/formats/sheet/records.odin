@@ -316,23 +316,155 @@ make_single_row_sheet_ext_raw :: proc(
 	return tape.ext_make(tape.Doc_Ext{sheet = tape.Sheet_Map{meta = meta}}, balloc)
 }
 
-@(private = "file", require_results)
-make_single_row_sheet_ext :: proc(
-	wb: ^Parsed_Workbook,
-	ps: ^Parsed_Sheet,
-	row_num: u32,
-	no_header: bool,
+@(private)
+Single_Row_Spec :: struct {
+	wb:                ^Parsed_Workbook,
+	ps:                ^Parsed_Sheet,          // non-nil for parsed-workbook records
+	stream:            ^Xlsx_Stream,           // non-nil for streaming XLSX records
+	override_formulas: []Stream_Owned_Formula, // non-nil for streaming blank-row override formulas
+	rcells:            []Cell,
+	hdr_cells:         []Cell,
+	sheet_name:        string,
+	col_map:           []u32,
+	col_offset:        u32,
+	col_limit:         u32,
+	row_num:           u32,
+	ncols:             int,
+	cached_hdr_width:  int,
+	cached_hdr_bytes:  u64,
+	no_header:         bool,
+	virtual_headers:   bool,
+	has_facts:         bool,
+	keep_origins:      bool,
+	flags:             tape.Doc_Flags,
+	present:           tape.Facts,
+}
+
+@(private = "file")
+row_spec_header_name :: #force_inline proc "contextless" (spec: ^Single_Row_Spec, ci: int, scratch: []u8) -> string {
+	if spec.virtual_headers {
+		if spec.ps != nil {
+			return sheet_virtual_header_text(spec.wb, spec.ps, ci, scratch)
+		}
+		return col_index_to_letters(ci, scratch)
+	}
+	if ci < len(spec.hdr_cells) {
+		return cell_header_text(spec.wb, spec.hdr_cells[ci], ci, scratch)
+	}
+	return col_index_to_letters(ci, scratch)
+}
+
+// Unified single-row `tape.Document` builder shared by `records.odin` and `xlsx_stream.odin`.
+@(private, require_results)
+build_row_document :: proc(
+	spec: ^Single_Row_Spec,
+	f: ^tape.Format,
 	balloc: runtime.Allocator,
-) -> (ext: ^tape.Doc_Ext, err: runtime.Allocator_Error) {
-	return make_single_row_sheet_ext_raw(
-		wb_str(wb, ps.name_lo, ps.name_n),
-		row_num,
-		ps.col_map[:],
-		ps.col_offset,
-		ps.col_limit,
-		no_header,
-		balloc,
-	)
+) -> (doc: tape.Document, err: tape.Error) {
+	ncols := len(spec.rcells) if spec.no_header else spec.ncols
+	slab_bytes := u64(0)
+	hdr_scratch: [64]u8
+	if !spec.no_header {
+		slab_bytes = spec.cached_hdr_bytes
+		if ncols > spec.cached_hdr_width {
+			for ci in spec.cached_hdr_width ..< ncols {
+				slab_bytes += u64(len(row_spec_header_name(spec, ci, hdr_scratch[:])))
+			}
+		}
+	}
+	limit := min(len(spec.rcells), ncols)
+	for ci in 0 ..< limit {
+		slab_bytes += cell_slab_bytes(spec.rcells[ci])
+	}
+	if spec.has_facts {
+		if spec.ps != nil {
+			for ci in 0 ..< ncols {
+				slab_bytes += cell_facts_slab_bytes(spec.ps, spec.row_num, sheet_phys_col(spec.ps, ci))
+			}
+		} else if spec.stream != nil {
+			for ci in 0 ..< ncols {
+				if ft, ok := stream_formula_at(spec.stream, spec.row_num, spec.col_offset + u32(ci), spec.override_formulas); ok {
+					slab_bytes += u64(len(ft))
+				}
+			}
+		}
+	}
+
+	total := (1 + ncols) if spec.no_header else (1 + 2 * ncols)
+	nodes_raw, nerr := tape.alloc_exact(total * size_of(tape.Node), align_of(tape.Node), balloc)
+	if nerr != nil { return {}, nerr }
+	nodes := ([^]tape.Node)(raw_data(nodes_raw))[:total]
+	nodes[0] = {
+		n        = u32(total),
+		kind     = .Array if spec.no_header else .Object,
+		role     = .Value,
+		spelling = u16(min(ncols, int(tape.MAX_CHILDREN))),
+	}
+	counts: []tape.Child_Count
+	if ncols >= int(tape.MAX_CHILDREN) {
+		craw, cerr := tape.alloc_exact(size_of(tape.Child_Count), align_of(tape.Child_Count), balloc)
+		if cerr != nil { return {}, cerr }
+		counts = ([^]tape.Child_Count)(raw_data(craw))[:1]
+		counts[0] = {node = tape.ROOT, count = u32(ncols)}
+	}
+	slab_raw, serr := tape.alloc_exact(max(int(slab_bytes), 1), 8, balloc)
+	if serr != nil { return {}, serr }
+	slab := slab_raw[:int(slab_bytes)]
+	slab_pos := u64(0)
+	facts_dyn := make([dynamic]tape.Fact, balloc)
+	row_flags := spec.flags
+	row_present := spec.present
+
+	for ci in 0 ..< ncols {
+		vnode: tape.Node_Index
+		if spec.no_header {
+			vnode = tape.Node_Index(1 + ci)
+		} else {
+			hname := row_spec_header_name(spec, ci, hdr_scratch[:])
+			klo := slab_write_bytes(slab, &slab_pos, transmute([]u8)hname)
+			nodes[1 + 2 * ci] = {lo = klo, n = u32(len(hname)), kind = .String, role = .Key, spelling = string_spelling(spec.wb, hname)}
+			vnode = tape.Node_Index(1 + 2 * ci + 1)
+		}
+		vc := spec.rcells[ci] if ci < len(spec.rcells) else Cell{kind = .Empty}
+		nodes[vnode] = cell_to_node_slab(spec.wb, vc, slab, &slab_pos)
+		if spec.has_facts {
+			if spec.ps != nil {
+				append_cell_facts(spec.wb, spec.ps, spec.row_num, sheet_phys_col(spec.ps, ci), vnode, slab, &slab_pos, &facts_dyn, &row_present) or_return
+			} else if spec.stream != nil {
+				if ft, ok := stream_formula_at(spec.stream, spec.row_num, spec.col_offset + u32(ci), spec.override_formulas); ok {
+					flo := slab_write_bytes(slab, &slab_pos, transmute([]u8)ft)
+					append(&facts_dyn, tape.Fact{node = vnode, kind = .Formula, lo = flo, n = u32(len(ft))}) or_return
+					row_present += {.Formula}
+					row_flags += {.Formulas}
+				}
+			}
+		}
+	}
+
+	row_ext: ^tape.Doc_Ext
+	if spec.keep_origins {
+		row_ext = make_single_row_sheet_ext_raw(
+			spec.sheet_name,
+			spec.row_num,
+			spec.col_map,
+			spec.col_offset,
+			spec.col_limit,
+			spec.no_header,
+			balloc,
+		) or_return
+	}
+	return {
+		src        = slab[:int(slab_pos)],
+		nodes      = nodes,
+		facts      = facts_dyn[:],
+		counts     = counts,
+		format     = f,
+		flags      = row_flags,
+		present    = row_present,
+		root_close = slab_pos,
+		ext        = row_ext,
+		allocator  = balloc,
+	}, nil
 }
 
 // Builds one streamed row document from the geometry cached on `r` by `records_ensure_init`:
@@ -346,138 +478,32 @@ build_single_row_doc :: proc(
 	keep_origins: bool,
 	balloc: runtime.Allocator,
 ) -> (doc: tape.Document, err: tape.Error) {
-	row_idx := r.row_idx
-	has_facts := len(ps.formulas) > 0 || len(ps.comments) > 0 || len(ps.merges) > 0 || len(ps.links) > 0
-	row_present := r.wb_present
-	if sheet_opts_of(r.opts).no_header {
-		prow := ps.rows[r.no_header_start + row_idx]
-		cn := int(prow.cell_n)
-		rcells := ps.cells[prow.cell_lo:][:prow.cell_n]
-		slab_bytes := u64(0)
-		for cell, ci in rcells {
-			slab_bytes += cell_slab_bytes(cell)
-			if has_facts {
-				slab_bytes += cell_facts_slab_bytes(ps, prow.row_num, sheet_phys_col(ps, ci))
-			}
-		}
-		total := 1 + cn
-		nodes_raw, nerr := tape.alloc_exact(total * size_of(tape.Node), align_of(tape.Node), balloc)
-		if nerr != nil { return {}, nerr }
-		nodes := ([^]tape.Node)(raw_data(nodes_raw))[:total]
-		nodes[0] = {n = u32(total), kind = .Array, role = .Value, spelling = u16(min(cn, int(tape.MAX_CHILDREN)))}
-		counts: []tape.Child_Count
-		if cn >= int(tape.MAX_CHILDREN) {
-			craw, cerr := tape.alloc_exact(size_of(tape.Child_Count), align_of(tape.Child_Count), balloc)
-			if cerr != nil { return {}, cerr }
-			counts = ([^]tape.Child_Count)(raw_data(craw))[:1]
-			counts[0] = {node = tape.ROOT, count = u32(cn)}
-		}
-		slab_raw, serr := tape.alloc_exact(max(int(slab_bytes), 1), 8, balloc)
-		if serr != nil { return {}, serr }
-		slab := slab_raw[:int(slab_bytes)]
-		slab_pos := u64(0)
-		facts_dyn := make([dynamic]tape.Fact, balloc)
-		for ci in 0 ..< cn {
-			nodes[1 + ci] = cell_to_node_slab(wb, rcells[ci], slab, &slab_pos)
-			if has_facts {
-				append_cell_facts(wb, ps, prow.row_num, sheet_phys_col(ps, ci), tape.Node_Index(1 + ci), slab, &slab_pos, &facts_dyn, &row_present) or_return
-			}
-		}
-		row_ext: ^tape.Doc_Ext
-		if keep_origins {
-			row_ext = make_single_row_sheet_ext(wb, ps, prow.row_num, true, balloc) or_return
-		}
-		return {
-			src        = slab[:int(slab_pos)],
-			nodes      = nodes,
-			facts      = facts_dyn[:],
-			counts     = counts,
-			format     = f,
-			flags      = r.wb_flags,
-			present    = row_present,
-			root_close = slab_pos,
-			ext        = row_ext,
-			allocator  = balloc,
-		}, nil
+	no_header := sheet_opts_of(r.opts).no_header
+	prow := ps.rows[(r.no_header_start if no_header else r.data_start) + r.row_idx]
+	hdr_cells: []Cell
+	if !no_header && !r.virtual {
+		row0 := ps.rows[r.hdr_idx]
+		hdr_cells = ps.cells[row0.cell_lo:][:row0.cell_n]
 	}
-
-	// Headered row -> `.Object` with `ncols` key-value pairs (geometry cached on `r`).
-	hdr_idx, data_start, virtual := r.hdr_idx, r.data_start, r.virtual
-	ncols := r.width
-	prow := ps.rows[data_start + row_idx]
-	rcells := ps.cells[prow.cell_lo:][:prow.cell_n]
-	slab_bytes := r.header_slab_bytes
-	limit := min(len(rcells), ncols)
-	for ci in 0 ..< limit {
-		slab_bytes += cell_slab_bytes(rcells[ci])
+	spec := Single_Row_Spec{
+		wb               = wb,
+		ps               = ps,
+		rcells           = ps.cells[prow.cell_lo:][:prow.cell_n],
+		hdr_cells        = hdr_cells,
+		sheet_name       = wb_str(wb, ps.name_lo, ps.name_n),
+		col_map          = ps.col_map[:],
+		col_offset       = ps.col_offset,
+		col_limit        = ps.col_limit,
+		row_num          = prow.row_num,
+		ncols            = r.width,
+		cached_hdr_width = r.width,
+		cached_hdr_bytes = r.header_slab_bytes,
+		no_header        = no_header,
+		virtual_headers  = r.virtual,
+		has_facts        = len(ps.formulas) > 0 || len(ps.comments) > 0 || len(ps.merges) > 0 || len(ps.links) > 0,
+		keep_origins     = keep_origins,
+		flags            = r.wb_flags,
+		present          = r.wb_present,
 	}
-	if has_facts {
-		for ci in 0 ..< ncols {
-			slab_bytes += cell_facts_slab_bytes(ps, prow.row_num, sheet_phys_col(ps, ci))
-		}
-	}
-
-	total := 1 + 2 * ncols
-	nodes_raw, nerr := tape.alloc_exact(total * size_of(tape.Node), align_of(tape.Node), balloc)
-	if nerr != nil { return {}, nerr }
-	nodes := ([^]tape.Node)(raw_data(nodes_raw))[:total]
-	nodes[0] = {n = u32(total), kind = .Object, role = .Value, spelling = u16(min(ncols, int(tape.MAX_CHILDREN)))}
-	counts: []tape.Child_Count
-	if ncols >= int(tape.MAX_CHILDREN) {
-		craw, cerr := tape.alloc_exact(size_of(tape.Child_Count), align_of(tape.Child_Count), balloc)
-		if cerr != nil { return {}, cerr }
-		counts = ([^]tape.Child_Count)(raw_data(craw))[:1]
-		counts[0] = {node = tape.ROOT, count = u32(ncols)}
-	}
-	slab_raw, serr := tape.alloc_exact(max(int(slab_bytes), 1), 8, balloc)
-	if serr != nil { return {}, serr }
-	slab := slab_raw[:int(slab_bytes)]
-	slab_pos := u64(0)
-	facts_dyn := make([dynamic]tape.Fact, balloc)
-
-	hdr_scratch: [64]u8
-	if virtual {
-		for ci in 0 ..< ncols {
-			hname := sheet_virtual_header_text(wb, ps, ci, hdr_scratch[:])
-			klo := slab_write_bytes(slab, &slab_pos, transmute([]u8)hname)
-			nodes[1 + 2 * ci] = {lo = klo, n = u32(len(hname)), kind = .String, role = .Key, spelling = string_spelling(wb, hname)}
-			vc := rcells[ci] if ci < len(rcells) else Cell{kind = .Empty}
-			vnode := tape.Node_Index(1 + 2 * ci + 1)
-			nodes[vnode] = cell_to_node_slab(wb, vc, slab, &slab_pos)
-			if has_facts {
-				append_cell_facts(wb, ps, prow.row_num, sheet_phys_col(ps, ci), vnode, slab, &slab_pos, &facts_dyn, &row_present) or_return
-			}
-		}
-	} else {
-		row0 := ps.rows[hdr_idx]
-		r0_cells := ps.cells[row0.cell_lo:][:row0.cell_n]
-		for ci in 0 ..< ncols {
-			hc := r0_cells[ci] if ci < len(r0_cells) else Cell{kind = .Empty}
-			hname := cell_header_text(wb, hc, ci, hdr_scratch[:])
-			klo := slab_write_bytes(slab, &slab_pos, transmute([]u8)hname)
-			nodes[1 + 2 * ci] = {lo = klo, n = u32(len(hname)), kind = .String, role = .Key, spelling = string_spelling(wb, hname)}
-			vc := rcells[ci] if ci < len(rcells) else Cell{kind = .Empty}
-			vnode := tape.Node_Index(1 + 2 * ci + 1)
-			nodes[vnode] = cell_to_node_slab(wb, vc, slab, &slab_pos)
-			if has_facts {
-				append_cell_facts(wb, ps, prow.row_num, sheet_phys_col(ps, ci), vnode, slab, &slab_pos, &facts_dyn, &row_present) or_return
-			}
-		}
-	}
-	row_ext: ^tape.Doc_Ext
-	if keep_origins {
-		row_ext = make_single_row_sheet_ext(wb, ps, prow.row_num, false, balloc) or_return
-	}
-	return {
-		src        = slab[:int(slab_pos)],
-		nodes      = nodes,
-		facts      = facts_dyn[:],
-		counts     = counts,
-		format     = f,
-		flags      = r.wb_flags,
-		present    = row_present,
-		root_close = slab_pos,
-		ext        = row_ext,
-		allocator  = balloc,
-	}, nil
+	return build_row_document(&spec, f, balloc)
 }

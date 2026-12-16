@@ -18,19 +18,6 @@ Rule_Field :: struct {
 	unique:     bool,
 }
 
-rules_add_node :: proc(d: ^srules.Description, node: srules.Node) -> srules.Node_Index {
-	n := node
-	if n.array == 0 && .Array not_in n.kinds {
-		n.array = -1
-	}
-	if n.object == 0 && .Object not_in n.kinds {
-		n.object = -1
-	}
-	idx := srules.Node_Index(len(d.nodes))
-	append(&d.nodes, n)
-	return idx
-}
-
 rules_add_scalar :: proc(d: ^srules.Description, kinds: srules.Kinds, r := srules.Rules{}) -> srules.Node_Index {
 	idx := srules.Node_Index(len(d.nodes))
 	append(&d.nodes, srules.Node{kinds = kinds, rules = r, array = -1, object = -1})

@@ -9,7 +9,7 @@ import "stury:lib/core/tape"
 // Keeps O(1) rows in memory instead of materializing an entire `Parsed_Workbook`, and stops
 // parsing worksheet XML as soon as the caller stops pulling rows (e.g. `limit(10; .)` or SQL `LIMIT`).
 
-@(private = "file")
+@(private)
 Stream_Owned_Formula :: struct {
 	col:  u32,
 	text: string,
@@ -142,6 +142,147 @@ xlsx_stream_destroy :: proc(s: ^Xlsx_Stream) {
 	free(s, a)
 }
 
+@(private)
+Xlsx_Cell_Attrs :: struct {
+	col:        int,
+	row:        u64,
+	has_r:      bool,
+	cell_type:  Xlsx_Cell_Type,
+	cell_style: int,
+}
+
+@(private)
+Xlsx_Inline_Str :: struct {
+	in_is:       bool,
+	is_depth:    int,
+	in_r:        bool,
+	r_depth:     int,
+	in_t:        bool,
+	t_depth:     int,
+	is_phonetic: int,
+}
+
+@(private, require_results)
+xlsx_parse_col_range_attrs :: proc(
+	attrs: []Xml_Attr,
+	scratch: ^[dynamic]u8,
+) -> (cmin, cmax: u64, hidden: bool, ok: bool, err: tape.Error) {
+	col_ok := true
+	for a in attrs {
+		if a.name == "min" || a.name == "max" {
+			av := xml_attr_value(a, scratch) or_return
+			parsed, pok := parse_uint_range(av, 1, u64(MAX_SHEET_COLS))
+			if !pok {
+				col_ok = false
+				continue
+			}
+			if a.name == "min" { cmin = parsed } else { cmax = parsed }
+		} else if a.name == "hidden" {
+			hv := xml_attr_value(a, scratch) or_return
+			hidden = xml_bool_true(hv)
+		}
+	}
+	return cmin, cmax, hidden, col_ok && cmin >= 1 && cmax >= cmin, nil
+}
+
+@(private, require_results)
+xlsx_parse_row_attrs :: proc(
+	attrs: []Xml_Attr,
+	default_row: u64,
+	scratch: ^[dynamic]u8,
+	saturate_overflow := false,
+) -> (row_num: u64, has_r: bool, hidden: bool, err: tape.Error) {
+	row_num = default_row
+	for a in attrs {
+		if a.name == "hidden" {
+			hv := xml_attr_value(a, scratch) or_return
+			hidden = xml_bool_true(hv)
+		} else if a.name == "r" {
+			rs := xml_attr_value(a, scratch) or_return
+			if rv, rok := parse_uint_range(rs, 1, max(u64)); rok {
+				row_num = rv
+				has_r = true
+			} else if saturate_overflow && len(rs) > 0 {
+				all_digits, any_nz := true, false
+				for ch in rs {
+					if ch < '0' || ch > '9' {
+						all_digits = false
+						break
+					}
+					if ch != '0' { any_nz = true }
+				}
+				if all_digits && any_nz {
+					row_num = max(u64)
+					has_r = true
+				}
+			}
+		}
+	}
+	return row_num, has_r, hidden, nil
+}
+
+@(private, require_results)
+xlsx_parse_cell_attrs :: #force_inline proc(
+	attrs: []Xml_Attr,
+	next_col: int,
+	scratch: ^[dynamic]u8,
+) -> (ca: Xlsx_Cell_Attrs, err: tape.Error) {
+	ca = {col = next_col, cell_type = .Number, cell_style = -1}
+	for a in attrs {
+		if a.name == "r" {
+			rs := xml_attr_value(a, scratch) or_return
+			pcol, prow, rok := parse_cell_ref(rs)
+			if !rok {
+				return {}, fault_at(0, .Bad_Cell)
+			}
+			ca.col = pcol
+			ca.row = prow
+			ca.has_r = true
+		} else if a.name == "t" {
+			ts := xml_attr_value(a, scratch) or_return
+			pt, tok_ok := xlsx_parse_cell_type(ts)
+			if !tok_ok {
+				return {}, fault_at(0, .Bad_Cell)
+			}
+			ca.cell_type = pt
+		} else if a.name == "s" {
+			sv_s := xml_attr_value(a, scratch) or_return
+			if sv, sok := parse_uint_range(sv_s, 0, u64(max(int))); sok {
+				ca.cell_style = int(sv)
+			}
+		}
+	}
+	if !ca.has_r && ca.col >= MAX_SHEET_COLS {
+		return {}, tape.Exceeded{at = 0, kind = .Memory}
+	}
+	return ca, nil
+}
+
+@(private)
+xlsx_inline_str_start :: #force_inline proc "contextless" (st: ^Xlsx_Inline_Str, loc: string, self_closing: bool, depth: int) {
+	if loc == "rPh" && !self_closing {
+		st.is_phonetic += 1
+	} else if st.is_phonetic == 0 {
+		if !st.in_r && loc == "r" && !self_closing && depth == st.is_depth + 1 {
+			st.in_r = true
+			st.r_depth = depth
+		} else if !st.in_t && loc == "t" && !self_closing {
+			if (st.in_r && depth == st.r_depth + 1) || (!st.in_r && depth == st.is_depth + 1) {
+				st.in_t = true
+				st.t_depth = depth
+			}
+		}
+	}
+}
+
+@(private)
+xlsx_inline_str_end :: #force_inline proc "contextless" (st: ^Xlsx_Inline_Str, tok: Xml_Token, depth: int) {
+	if st.in_t && depth < st.t_depth { st.in_t = false }
+	if st.in_r && depth < st.r_depth { st.in_r = false }
+	if st.is_phonetic > 0 && xml_tok_local(tok) == "rPh" { st.is_phonetic -= 1 }
+	if depth < st.is_depth { st^ = {} }
+}
+
 // Attempts to open a streaming single-sheet `.xlsx` reader. Returns `opened = false, err = nil`
 // when the input or options require the full `parse_workbook` path (e.g. comments, merges,
 // hyperlinks, `--all-sheets`, `--fill-merged`, `--skip-hidden-cols`, or explicit budgets).
@@ -173,19 +314,9 @@ xlsx_stream_try_open :: proc(
 	ref := ctx.refs[sel.sheet_idx]
 
 	// Fall back to full parse when the worksheet has comments or external hyperlink rels.
-	srels_path := xlsx_rels_path_for(ref.target, allocator) or_return
-	defer delete(srels_path, allocator)
-	if srels_entry, has_srels := zip_find(&ctx.z, srels_path); has_srels {
-		srels_bytes := zip_extract(&ctx.z, srels_entry, &ctx.entry_buf, opts.budget, &ctx.inflated_total, allocator) or_return
-		srels := make([dynamic]Xlsx_Sheet_Rel, allocator)
-		defer {
-			for sr in srels {
-				delete(sr.id, allocator)
-				delete(sr.target, allocator)
-			}
-			delete(srels)
-		}
-		sr_tol := xlsx_parse_sheet_rels_xml(srels_bytes, xlsx_dir_of(ref.target), &srels, ctx.max_depth, ctx.lax_utf8, &ctx.steps, ctx.step_limit, allocator) or_return
+	srels := make([dynamic]Xlsx_Sheet_Rel, allocator)
+	defer xlsx_destroy_sheet_rels(&srels, allocator)
+	if has_srels, sr_tol := xlsx_load_sheet_rels(&ctx.z, ref.target, &ctx.entry_buf, &srels, opts.budget, &ctx.inflated_total, ctx.max_depth, ctx.lax_utf8, &ctx.steps, ctx.step_limit, allocator) or_return; has_srels {
 		if sr_tol { ctx.tolerated = true }
 		for sr in srels {
 			#partial switch sr.kind {
@@ -334,24 +465,8 @@ xlsx_stream_try_open :: proc(
 				}
 			}
 		} else if loc == "col" && st.xr.depth <= 3 {
-			cmin, cmax := u64(0), u64(0)
-			chidden := false
-			col_ok := true
-			for a in xml_attrs(&st.xr) {
-				if a.name == "min" || a.name == "max" {
-					av := xml_attr_value(a, &st.scratch) or_return
-					parsed, pok := parse_uint_range(av, 1, u64(MAX_SHEET_COLS))
-					if !pok {
-						col_ok = false
-						continue
-					}
-					if a.name == "min" { cmin = parsed } else { cmax = parsed }
-				} else if a.name == "hidden" {
-					hv := xml_attr_value(a, &st.scratch) or_return
-					chidden = xml_bool_true(hv)
-				}
-			}
-			if col_ok && chidden && cmin >= 1 && cmax >= cmin {
+			cmin, cmax, chidden, col_ok := xlsx_parse_col_range_attrs(xml_attrs(&st.xr), &st.scratch) or_return
+			if col_ok && chidden {
 				lo_c := cmin - 1
 				hi_c := cmax - 1
 				if !has_col_bounds || (hi_c >= u64(col_lo_i) && lo_c <= u64(col_hi_i)) {
@@ -506,21 +621,7 @@ xlsx_stream_pull_raw_row :: proc(s: ^Xlsx_Stream) -> (row_num: u64, hidden: bool
 			continue
 		}
 
-		rnum := s.next_row_num
-		r_has_r := false
-		r_hidden := false
-		for a in xml_attrs(&s.xr) {
-			if a.name == "r" {
-				rs := xml_attr_value(a, &s.scratch) or_return
-				if rv, rok := parse_uint_range(rs, 1, max(u64)); rok {
-					rnum = rv
-					r_has_r = true
-				}
-			} else if a.name == "hidden" {
-				hv := xml_attr_value(a, &s.scratch) or_return
-				r_hidden = xml_bool_true(hv)
-			}
-		}
+		rnum, r_has_r, r_hidden := xlsx_parse_row_attrs(xml_attrs(&s.xr), s.next_row_num, &s.scratch) or_return
 		if s.have_last_row && rnum <= s.last_row_num {
 			return 0, false, false, false, fault_at(0, .Bad_Workbook)
 		}
@@ -546,9 +647,9 @@ xlsx_stream_pull_raw_row :: proc(s: ^Xlsx_Stream) -> (row_num: u64, hidden: bool
 
 		in_cell := false
 		cell_depth := 0
-		in_v, in_f, in_is, in_is_r, in_is_t := false, false, false, false, false
-		v_depth, f_depth, is_depth, is_r_depth, is_t_depth := 0, 0, 0, 0, 0
-		is_phonetic := 0
+		in_v, in_f := false, false
+		v_depth, f_depth := 0, 0
+		is_st: Xlsx_Inline_Str
 		saw_v, saw_is, saw_f := false, false, false
 		f_is_shared, f_is_array, f_has_ref, f_has_si := false, false, false, false
 		f_si := u32(0)
@@ -569,50 +670,21 @@ xlsx_stream_pull_raw_row :: proc(s: ^Xlsx_Stream) -> (row_num: u64, hidden: bool
 				rd := s.xr.depth + (1 if rtok.self_closing else 0)
 				if !in_cell {
 					if rloc == "c" && rd == row_depth + 1 {
-						col := next_col
-						ctype := Xlsx_Cell_Type.Number
-						cstyle := -1
-						has_r := false
-						for a in xml_attrs(&s.xr) {
-							if a.name == "r" {
-								rs := xml_attr_value(a, &s.scratch) or_return
-								pcol, prow, rok := parse_cell_ref(rs)
-								if !rok {
-									return 0, false, false, false, fault_at(0, .Bad_Cell)
-								}
-								col = pcol
-								if !r_has_r {
-									if s.have_last_row && prow <= s.last_row_num {
-										return 0, false, false, false, fault_at(0, .Bad_Workbook)
-									}
-									if prow > rnum {
-										rnum = prow
-										s.next_row_num = prow + 1 if prow < max(u64) else max(u64)
-									}
-									r_has_r = true
-								}
-								has_r = true
-							} else if a.name == "t" {
-								ts := xml_attr_value(a, &s.scratch) or_return
-								pt, tok_ok := xlsx_parse_cell_type(ts)
-								if !tok_ok {
-									return 0, false, false, false, fault_at(0, .Bad_Cell)
-								}
-								ctype = pt
-							} else if a.name == "s" {
-								sv_s := xml_attr_value(a, &s.scratch) or_return
-								if sv, sok := parse_uint_range(sv_s, 0, u64(max(int))); sok {
-									cstyle = int(sv)
-								}
+						ca := xlsx_parse_cell_attrs(xml_attrs(&s.xr), next_col, &s.scratch) or_return
+						if ca.has_r && !r_has_r {
+							if s.have_last_row && ca.row <= s.last_row_num {
+								return 0, false, false, false, fault_at(0, .Bad_Workbook)
 							}
+							if ca.row > rnum {
+								rnum = ca.row
+								s.next_row_num = ca.row + 1 if ca.row < max(u64) else max(u64)
+							}
+							r_has_r = true
 						}
-						if !has_r && col >= MAX_SHEET_COLS {
-							return 0, false, false, false, tape.Exceeded{at = 0, kind = .Memory}
-						}
-						next_col = col + 1
-						cell_col = col
-						cell_type = ctype
-						cell_style = cstyle
+						next_col = ca.col + 1
+						cell_col = ca.col
+						cell_type = ca.cell_type
+						cell_style = ca.cell_style
 						clear(&s.v_buf)
 						clear(&s.is_buf)
 						clear(&s.f_buf)
@@ -623,8 +695,8 @@ xlsx_stream_pull_raw_row :: proc(s: ^Xlsx_Stream) -> (row_num: u64, hidden: bool
 						saw_v, saw_is, saw_f = false, false, false
 						f_is_shared, f_is_array, f_has_ref, f_has_si = false, false, false, false
 						f_si = 0
-						in_v, in_f, in_is, in_is_r, in_is_t = false, false, false, false, false
-						is_phonetic = 0
+						in_v, in_f = false, false
+						is_st = {}
 						if !rtok.self_closing {
 							in_cell = true
 							cell_depth = s.xr.depth
@@ -668,39 +740,25 @@ xlsx_stream_pull_raw_row :: proc(s: ^Xlsx_Stream) -> (row_num: u64, hidden: bool
 					} else if rloc == "is" {
 						saw_is = true
 						if !rtok.self_closing {
-							in_is = true
-							is_depth = s.xr.depth
+							is_st.in_is = true
+							is_st.is_depth = s.xr.depth
 						}
 					}
-				} else if in_is {
-					if rloc == "rPh" && !rtok.self_closing {
-						is_phonetic += 1
-					} else if is_phonetic == 0 {
-						if !in_is_r && rloc == "r" && !rtok.self_closing && s.xr.depth == is_depth + 1 {
-							in_is_r = true
-							is_r_depth = s.xr.depth
-						} else if !in_is_t && rloc == "t" && !rtok.self_closing {
-							if (in_is_r && s.xr.depth == is_r_depth + 1) || (!in_is_r && s.xr.depth == is_depth + 1) {
-								in_is_t = true
-								is_t_depth = s.xr.depth
-							}
-						}
-					}
+				} else if is_st.in_is {
+					xlsx_inline_str_start(&is_st, rloc, rtok.self_closing, s.xr.depth)
 				}
 
 			case .End_Elem:
 				if in_cell {
 					if in_v && s.xr.depth < v_depth { in_v = false }
 					if in_f && s.xr.depth < f_depth { in_f = false }
-					if in_is {
-						if in_is_t && s.xr.depth < is_t_depth { in_is_t = false }
-						if in_is_r && s.xr.depth < is_r_depth { in_is_r = false }
-						if is_phonetic > 0 && xml_tok_local(rtok) == "rPh" { is_phonetic -= 1 }
-						if s.xr.depth < is_depth { in_is, in_is_r, in_is_t, is_phonetic = false, false, false, 0 }
+					if is_st.in_is {
+						xlsx_inline_str_end(&is_st, rtok, s.xr.depth)
 					}
 					if s.xr.depth < cell_depth {
 						in_cell = false
-						in_v, in_f, in_is, in_is_r, in_is_t, is_phonetic = false, false, false, false, false, 0
+						in_v, in_f = false, false
+						is_st = {}
 
 						row_in_range := !has_row_bounds || (rnum >= u64(s.row_lo_bound) && (s.row_hi_bound == 0 || rnum <= u64(s.row_hi_bound)))
 						col_in_range := !has_col_bounds || (cell_col >= col_lo_i && cell_col <= col_hi_i)
@@ -818,7 +876,7 @@ xlsx_stream_pull_raw_row :: proc(s: ^Xlsx_Stream) -> (row_num: u64, hidden: bool
 						text_accum_push(&v_raw, &v_has_raw, &s.v_buf, rtok, s.mem_limit) or_return
 					} else if in_f {
 						text_accum_push(&f_raw, &f_has_raw, &s.f_buf, rtok, s.mem_limit) or_return
-					} else if in_is && in_is_t && is_phonetic == 0 {
+					} else if is_st.in_is && is_st.in_t && is_st.is_phonetic == 0 {
 						text_accum_push(&is_raw, &is_has_raw, &s.is_buf, rtok, s.mem_limit) or_return
 					}
 				}
@@ -827,7 +885,7 @@ xlsx_stream_pull_raw_row :: proc(s: ^Xlsx_Stream) -> (row_num: u64, hidden: bool
 	}
 }
 
-@(private = "file")
+@(private)
 stream_formula_at :: proc "contextless" (
 	s: ^Xlsx_Stream,
 	row_num: u32,
@@ -867,26 +925,13 @@ xlsx_stream_build_row_doc :: proc(
 	balloc: runtime.Allocator,
 ) -> (doc: tape.Document, err: tape.Error) {
 	row_flags := s.wb_flags
-	if rhidden {
-		row_flags += {.Hidden_Content}
-	}
-	if s.wb.tolerated {
-		row_flags += {.Tolerated}
-	}
-	if s.wb.has_styles {
-		row_flags += {.Styled_Cells}
-	}
-	if s.wb.has_formulas {
-		row_flags += {.Formulas}
-	}
-	if s.wb.has_missing_cached_formulas {
-		row_flags += {.Missing_Cached_Formulas}
-	}
-	if s.wb.has_defined_names {
-		row_flags += {.Defined_Names}
-	}
+	if rhidden { row_flags += {.Hidden_Content} }
+	if s.wb.tolerated { row_flags += {.Tolerated} }
+	if s.wb.has_styles { row_flags += {.Styled_Cells} }
+	if s.wb.has_formulas { row_flags += {.Formulas} }
+	if s.wb.has_missing_cached_formulas { row_flags += {.Missing_Cached_Formulas} }
+	if s.wb.has_defined_names { row_flags += {.Defined_Names} }
 	row_present: tape.Facts
-	has_row_f := len(override_formulas) > 0 || (override_formulas == nil && len(s.row_formulas) > 0) || len(s.active_arrays) > 0
 	for c in rcells {
 		if c.kind == .String && c.date_kind != .None {
 			row_flags += {.Dates}
@@ -894,141 +939,31 @@ xlsx_stream_build_row_doc :: proc(
 			break
 		}
 	}
-
-	if s.no_header {
-		cn := len(rcells)
-		slab_bytes := u64(0)
-		for cell, ci in rcells {
-			slab_bytes += cell_slab_bytes(cell)
-			if has_row_f {
-				if ft, ok := stream_formula_at(s, row_num, s.col_offset + u32(ci), override_formulas); ok {
-					slab_bytes += u64(len(ft))
-				}
-			}
-		}
-		total := 1 + cn
-		nodes_raw, nerr := tape.alloc_exact(total * size_of(tape.Node), align_of(tape.Node), balloc)
-		if nerr != nil { return {}, nerr }
-		nodes := ([^]tape.Node)(raw_data(nodes_raw))[:total]
-		nodes[0] = {n = u32(total), kind = .Array, role = .Value, spelling = u16(min(cn, int(tape.MAX_CHILDREN)))}
-		counts: []tape.Child_Count
-		if cn >= int(tape.MAX_CHILDREN) {
-			craw, cerr := tape.alloc_exact(size_of(tape.Child_Count), align_of(tape.Child_Count), balloc)
-			if cerr != nil { return {}, cerr }
-			counts = ([^]tape.Child_Count)(raw_data(craw))[:1]
-			counts[0] = {node = tape.ROOT, count = u32(cn)}
-		}
-		slab_raw, serr := tape.alloc_exact(max(int(slab_bytes), 1), 8, balloc)
-		if serr != nil { return {}, serr }
-		slab := slab_raw[:int(slab_bytes)]
-		slab_pos := u64(0)
-		facts_dyn := make([dynamic]tape.Fact, balloc)
-		for ci in 0 ..< cn {
-			vnode := tape.Node_Index(1 + ci)
-			nodes[vnode] = cell_to_node_slab(&s.wb, rcells[ci], slab, &slab_pos)
-			if has_row_f {
-				if ft, ok := stream_formula_at(s, row_num, s.col_offset + u32(ci), override_formulas); ok {
-					flo := slab_write_bytes(slab, &slab_pos, transmute([]u8)ft)
-					append(&facts_dyn, tape.Fact{node = vnode, kind = .Formula, lo = flo, n = u32(len(ft))}) or_return
-					row_present += {.Formula}
-					row_flags += {.Formulas}
-				}
-			}
-		}
-		row_ext: ^tape.Doc_Ext
-		if keep_origins {
-			row_ext = make_single_row_sheet_ext_raw(s.sheet_name, row_num, nil, s.col_offset, s.col_limit, true, balloc) or_return
-		}
-		return {
-			src        = slab[:int(slab_pos)],
-			nodes      = nodes,
-			facts      = facts_dyn[:],
-			counts     = counts,
-			format     = f,
-			flags      = row_flags,
-			present    = row_present,
-			root_close = slab_pos,
-			ext        = row_ext,
-			allocator  = balloc,
-		}, nil
-	}
-
-	// Headed row -> `.Object` with `ncols` key-value pairs.
 	ncols := max(s.width, len(rcells))
 	if s.col_limit > 0 {
 		ncols = min(ncols, int(s.col_limit))
 	}
-	slab_bytes := s.hdr_slab_bytes
-	hdr_scratch: [64]u8
-	if ncols > s.width {
-		for ci in s.width ..< ncols {
-			hname := stream_header_name(s, ci, hdr_scratch[:])
-			slab_bytes += u64(len(hname))
-		}
+	spec := Single_Row_Spec{
+		wb                = &s.wb,
+		stream            = s,
+		override_formulas = override_formulas,
+		rcells            = rcells,
+		hdr_cells         = s.hdr_cells[:],
+		sheet_name        = s.sheet_name,
+		col_offset        = s.col_offset,
+		col_limit         = s.col_limit,
+		row_num           = row_num,
+		ncols             = ncols,
+		cached_hdr_width  = s.width,
+		cached_hdr_bytes  = s.hdr_slab_bytes,
+		no_header         = s.no_header,
+		virtual_headers   = s.virtual_headers,
+		has_facts         = len(override_formulas) > 0 || (override_formulas == nil && len(s.row_formulas) > 0) || len(s.active_arrays) > 0,
+		keep_origins      = keep_origins,
+		flags             = row_flags,
+		present           = row_present,
 	}
-	limit := min(len(rcells), ncols)
-	for ci in 0 ..< limit {
-		slab_bytes += cell_slab_bytes(rcells[ci])
-	}
-	if has_row_f {
-		for ci in 0 ..< ncols {
-			if ft, ok := stream_formula_at(s, row_num, s.col_offset + u32(ci), override_formulas); ok {
-				slab_bytes += u64(len(ft))
-			}
-		}
-	}
-
-	total := 1 + 2 * ncols
-	nodes_raw, nerr := tape.alloc_exact(total * size_of(tape.Node), align_of(tape.Node), balloc)
-	if nerr != nil { return {}, nerr }
-	nodes := ([^]tape.Node)(raw_data(nodes_raw))[:total]
-	nodes[0] = {n = u32(total), kind = .Object, role = .Value, spelling = u16(min(ncols, int(tape.MAX_CHILDREN)))}
-	counts: []tape.Child_Count
-	if ncols >= int(tape.MAX_CHILDREN) {
-		craw, cerr := tape.alloc_exact(size_of(tape.Child_Count), align_of(tape.Child_Count), balloc)
-		if cerr != nil { return {}, cerr }
-		counts = ([^]tape.Child_Count)(raw_data(craw))[:1]
-		counts[0] = {node = tape.ROOT, count = u32(ncols)}
-	}
-	slab_raw, serr := tape.alloc_exact(max(int(slab_bytes), 1), 8, balloc)
-	if serr != nil { return {}, serr }
-	slab := slab_raw[:int(slab_bytes)]
-	slab_pos := u64(0)
-	facts_dyn := make([dynamic]tape.Fact, balloc)
-
-	for ci in 0 ..< ncols {
-		hname := stream_header_name(s, ci, hdr_scratch[:])
-		klo := slab_write_bytes(slab, &slab_pos, transmute([]u8)hname)
-		nodes[1 + 2 * ci] = {lo = klo, n = u32(len(hname)), kind = .String, role = .Key, spelling = string_spelling(&s.wb, hname)}
-		vc := rcells[ci] if ci < len(rcells) else Cell{kind = .Empty}
-		vnode := tape.Node_Index(1 + 2 * ci + 1)
-		nodes[vnode] = cell_to_node_slab(&s.wb, vc, slab, &slab_pos)
-		if has_row_f {
-			if ft, ok := stream_formula_at(s, row_num, s.col_offset + u32(ci), override_formulas); ok {
-				flo := slab_write_bytes(slab, &slab_pos, transmute([]u8)ft)
-				append(&facts_dyn, tape.Fact{node = vnode, kind = .Formula, lo = flo, n = u32(len(ft))}) or_return
-				row_present += {.Formula}
-				row_flags += {.Formulas}
-			}
-		}
-	}
-
-	row_ext: ^tape.Doc_Ext
-	if keep_origins {
-		row_ext = make_single_row_sheet_ext_raw(s.sheet_name, row_num, nil, s.col_offset, s.col_limit, false, balloc) or_return
-	}
-	return {
-		src        = slab[:int(slab_pos)],
-		nodes      = nodes,
-		facts      = facts_dyn[:],
-		counts     = counts,
-		format     = f,
-		flags      = row_flags,
-		present    = row_present,
-		root_close = slab_pos,
-		ext        = row_ext,
-		allocator  = balloc,
-	}, nil
+	return build_row_document(&spec, f, balloc)
 }
 
 // Pulls the next streamed row document from `s`, handling pending interior blank rows and deferred rows.

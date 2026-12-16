@@ -306,10 +306,18 @@ dfa_first_scan :: #force_no_inline proc(d: ^Dfa, s: string, start: int, $TEDDY, 
 	return end, i, first, true
 }
 
-// Returns where the match of `d`'s program that ends at byte `end` of `s` starts: the earliest such place from byte
-// `from` on, -1 for none. Caller proves `0 <= from <= end <= len(s)`. `judged` is false as in `dfa_search`.
-@(require_results)
-dfa_start :: proc "contextless" (d: ^Dfa, s: string, from, end: int) -> (start: int, judged: bool) {
+@(private = "file", require_results)
+rev_scan_impl :: #force_inline proc "contextless" (
+	rev_table: [^]uintptr,
+	rev_starts: [CLASSES]uintptr,
+	d: ^Dfa,
+	s: string,
+	from, end: int,
+	$COUNT: bool,
+) -> (
+	begin, steps: int,
+	valid: bool,
+) {
 	after := EDGE
 	if end < len(s) {
 		#no_bounds_check b := s[end] // 0 <= end < len(s)
@@ -321,18 +329,18 @@ dfa_start :: proc "contextless" (d: ^Dfa, s: string, from, end: int) -> (start: 
 		} else {
 			r, w := utf8.decode_rune_in_string(s[end:])
 			if w == 1 {
-				return -1, false
+				return -1, steps, false
 			}
 			after = int(d.classes[rune_symbol(d, r)])
 		}
 	}
-	st := d.last_starts[after]
-	dead := dead_row(d.last)
-	start = -1
+	st := rev_starts[after]
+	dead := dead_row(rev_table)
+	begin = -1
 	for p := end; st != dead; {
 		if p == 0 {
 			if step(st, d.stride - 1) & FIRST_ENDS != 0 {
-				start = 0
+				begin = 0
 			}
 			break
 		}
@@ -347,13 +355,16 @@ dfa_start :: proc "contextless" (d: ^Dfa, s: string, from, end: int) -> (start: 
 		} else {
 			r: rune
 			if r, w = utf8.decode_last_rune_in_string(s[:p]); w == 1 {
-				return -1, false
+				return -1, steps, false
 			}
 			col = u32(rune_symbol(d, r))
 		}
 		t := step(st, col)
+		when COUNT {
+			steps += w
+		}
 		if t & FIRST_ENDS != 0 {
-			start = p
+			begin = p
 		}
 		if p <= from {
 			break
@@ -361,7 +372,16 @@ dfa_start :: proc "contextless" (d: ^Dfa, s: string, from, end: int) -> (start: 
 		st = t &~ FIRST_ENDS
 		p -= w
 	}
-	return start, start >= 0
+	return begin, steps, true
+}
+
+// Returns where the match of `d`'s program that ends at byte `end` of `s` starts: the earliest such place from byte
+// `from` on, -1 for none. Caller proves `0 <= from <= end <= len(s)`. `judged` is false as in `dfa_search`.
+@(require_results)
+dfa_start :: proc "contextless" (d: ^Dfa, s: string, from, end: int) -> (start: int, judged: bool) {
+	valid: bool
+	start, _, valid = rev_scan_impl(d.last, d.last_starts, d, s, from, end, false)
+	return start, valid && start >= 0
 }
 
 // Returns the next place from `i` where a match can start, or -1 for none (or budget exhaustion). Only a program with a
@@ -649,59 +669,7 @@ rev_scan_start :: proc "contextless" (
 	begin, steps: int,
 	judged: bool,
 ) {
-	after := EDGE
-	if end < len(s) {
-		#no_bounds_check b := s[end]
-		if b < 0x80 {
-			#no_bounds_check after = int(d.classes[d.ascii[b]])
-			if end == len(s) - 1 && b == '\n' {
-				after = int(d.final)
-			}
-		} else {
-			r, w := utf8.decode_rune_in_string(s[end:])
-			if w == 1 {
-				return -1, steps, false
-			}
-			after = int(d.classes[rune_symbol(d, r)])
-		}
-	}
-	st := rev_starts[after]
-	dead := dead_row(rev_table)
-	begin = -1
-	for p := end; st != dead; {
-		if p == 0 {
-			if step(st, d.stride - 1) & FIRST_ENDS != 0 {
-				begin = 0
-			}
-			break
-		}
-		#no_bounds_check b := s[p - 1]
-		col: u32
-		w := 1
-		if b < 0x80 {
-			#no_bounds_check col = u32(d.ascii[b])
-			if p == len(s) && b == '\n' {
-				col = d.stride - 2
-			}
-		} else {
-			r: rune
-			if r, w = utf8.decode_last_rune_in_string(s[:p]); w == 1 {
-				return -1, steps, false
-			}
-			col = u32(rune_symbol(d, r))
-		}
-		t := step(st, col)
-		steps += w
-		if t & FIRST_ENDS != 0 {
-			begin = p
-		}
-		if p <= from {
-			break
-		}
-		st = t &~ FIRST_ENDS
-		p -= w
-	}
-	return begin, steps, true
+	return rev_scan_impl(rev_table, rev_starts, d, s, from, end, true)
 }
 
 @(private = "file", require_results)

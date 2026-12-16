@@ -13,6 +13,12 @@ write_version :: proc(w: io.Writer) -> bool {
 
 @(private = "file", optimization_mode = "favor_size")
 flag_value_hint :: proc "contextless" (f: Comp_Flag, scope := Comp_Scope.Root) -> string {
+	if f.long == "range" && scope == .Fmt {
+		return "<L:C-L:C>"
+	}
+	if f.hint != "" {
+		return f.hint
+	}
 	switch f.val {
 	case .None:         return ""
 	case .File:         return "<file>"
@@ -31,31 +37,7 @@ flag_value_hint :: proc "contextless" (f: Comp_Flag, scope := Comp_Scope.Root) -
 	case .Path_Out:     return "<dialect>"
 	case .Pair_Any:     return "<k> <v>"
 	case .Pair_File:    return "<k> <file>"
-	case .Any:
-		switch f.long {
-		case "indent", "threads", "max-errors", "count", "seed", "sample", "header-row",
-		     "max-depth", "max-memory", "max-steps", "max-nodes", "expansion-limit",
-		     "max-cache", "max-request-bytes", "max-conns", "compress-level":
-			return "<N>"
-		case "idle-timeout", "conn-timeout", "request-timeout":
-			return "<ms>"
-		case "delimiter", "comment", "out-delimiter", "out-comment":
-			return "<c>"
-		case "glob":       return "<pat>"
-		case "with":       return "<k=[fmt:]f>"
-		case "sheet":      return "<name|idx>"
-		case "table":      return "<name>"
-		case "filter":     return "<expr>"
-		case "redact":     return "</ptr>"
-		case "key":        return "<[path=]k>"
-		case "package":    return "<name>"
-		case "root":       return "<name>"
-		case "xpath-ns":   return "<p=uri>"
-		case "edit-docs":  return "<spec>"
-		case "no-format":  return "<fmt,...>"
-		case "range":      return "<L:C-L:C>" if scope == .Fmt else "<A1:Z9>"
-		}
-		return "<val>"
+	case .Any:          return "<val>"
 	}
 	return ""
 }
@@ -157,19 +139,6 @@ write_wrapped_lines :: proc(w: io.Writer, text: string, width: int) -> bool {
 	return true
 }
 
-@(private = "file")
-Root_Help_Group :: enum u8 {
-	Input,
-	Tolerances,
-	Output,
-	Query,
-	Budgets,
-	Checks_CI,
-	Modes,
-	Serve,
-	General,
-}
-
 @(private = "file", rodata)
 ROOT_GROUP_TITLES := [Root_Help_Group]string{
 	.Input      = "Input:\n",
@@ -181,49 +150,6 @@ ROOT_GROUP_TITLES := [Root_Help_Group]string{
 	.Modes      = "Modes:\n",
 	.Serve      = "Serve:\n",
 	.General    = "General:\n",
-}
-
-@(private = "file", optimization_mode = "favor_size")
-root_flag_group :: proc "contextless" (f: Comp_Flag) -> Root_Help_Group {
-	switch f.long {
-	case "from", "seq", "dups", "null-input", "raw-input", "slurp",
-	     "decompress", "zstd-dict", "encoding",
-	     "glob", "files-from", "no-ignore",
-	     "xml-arrays", "with-attrs", "xinclude", "xinclude-base",
-	     "yaml-schema", "delimiter", "comment", "no-header",
-	     "sheet", "defined-name", "all-sheets", "header-row", "skip-hidden-sheets", "skip-hidden-rows", "skip-hidden-cols", "fill-merged", "infer":
-		return .Input
-	case "encoding-lossy", "non-finite", "unread-entities", "ragged", "lazy-quotes":
-		return .Tolerances
-	case "to", "output", "compact-output", "indent", "tab", "sort-keys", "ascii-output",
-	     "color-output", "monochrome-output", "max-width", "raw-output", "join-output",
-	     "raw-output0", "unbuffered",
-	     "compress", "compress-level", "root", "xml-mixed", "facts",
-	     "out-delimiter", "out-comment", "out-no-header", "out-sheet", "xlsx-freeze-header", "xlsx-autofilter", "xlsx-auto-width", "xlsx-shared-strings", "crlf", "grow-header":
-		return .Output
-	case "from-file", "library-path", "arg", "argjson", "rawfile", "slurpfile",
-	     "with", "args", "jsonargs", "jsonpath", "sql", "null-missing-columns",
-	     "xpath", "xpath-ns", "css", "exit-status", "stream", "stream-errors",
-	     "follow", "repl", "sample", "each", "no-filename", "where", "path-out",
-	     "explain", "explain-analyze", "no-file-refs", "seed":
-		return .Query
-	case "skip-bad", "quarantine", "threads",
-	     "max-depth", "max-memory", "max-steps", "max-nodes", "expansion-limit":
-		return .Budgets
-	case "schema", "schema-ref", "schema-draft", "format-assert", "no-format", "config", "no-config",
-	     "report", "redact", "baseline", "update-baseline", "no-baseline", "baseline-root",
-	     "max-errors", "old-schema", "new-schema", "table", "explain-config", "canonical-jcs":
-		return .Checks_CI
-	case "in-place", "recursive", "yes", "check", "diff", "range", "reflow", "edit-anchors", "overwrite-formulas", "edit-docs",
-	     "patch", "merge-patch", "emit-patch", "emit-merge-patch", "json",
-	     "set", "position", "key", "ignore-path", "shape", "compat", "allow-unknown", "ranges", "filter",
-	     "count", "invalid", "comments", "package":
-		return .Modes
-	case "socket", "stdio", "max-cache", "max-request-bytes", "idle-timeout",
-	     "conn-timeout", "request-timeout", "max-conns", "allow-files":
-		return .Serve
-	}
-	return .General
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -265,7 +191,7 @@ write_scope_flags :: proc(w: io.Writer, scope: Comp_Scope, width: int) -> bool {
 	for g in Root_Help_Group {
 		any_in_group := false
 		for f in COMP_FLAGS {
-			if scope in f.scopes && !f.hidden && root_flag_group(f) == g {
+			if scope in f.scopes && !f.hidden && f.group == g {
 				any_in_group = true
 				break
 			}
@@ -275,7 +201,7 @@ write_scope_flags :: proc(w: io.Writer, scope: Comp_Scope, width: int) -> bool {
 			return false
 		}
 		for f in COMP_FLAGS {
-			if scope not_in f.scopes || f.hidden || root_flag_group(f) != g {
+			if scope not_in f.scopes || f.hidden || f.group != g {
 				continue
 			}
 			if !write_flag_row(w, f, col, width, scope) { return false }
@@ -375,7 +301,7 @@ write_format_topic :: proc(w: io.Writer, topic: Help_Topic, width: int) -> bool 
 	for g in Root_Help_Group {
 		any_in_group := false
 		for f in COMP_FLAGS {
-			if (.Root in f.scopes || .Edit in f.scopes) && !f.hidden && topic_flag_relevant(topic, f.long) && root_flag_group(f) == g {
+			if (.Root in f.scopes || .Edit in f.scopes) && !f.hidden && topic_flag_relevant(topic, f.long) && f.group == g {
 				any_in_group = true
 				break
 			}
@@ -383,7 +309,7 @@ write_format_topic :: proc(w: io.Writer, topic: Help_Topic, width: int) -> bool 
 		if !any_in_group { continue }
 		if _, err := io.write_string(w, ROOT_GROUP_TITLES[g]); err != .None { return false }
 		for f in COMP_FLAGS {
-			if (.Root not_in f.scopes && .Edit not_in f.scopes) || f.hidden || !topic_flag_relevant(topic, f.long) || root_flag_group(f) != g { continue }
+			if (.Root not_in f.scopes && .Edit not_in f.scopes) || f.hidden || !topic_flag_relevant(topic, f.long) || f.group != g { continue }
 			if !write_flag_row(w, f, col, width, .Root) { return false }
 		}
 	}

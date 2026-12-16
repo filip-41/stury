@@ -227,100 +227,80 @@ normalize_json_write_opts :: #force_inline proc "contextless" (opts: ops_write.O
 	return eff
 }
 
-@(require_results)
-write :: proc(doc: ^tape.Document, to: Spec, opts := ops_write.Options{}, allocator := context.allocator, runner: ^tape.Runner = nil, schema_desc: ^Schema_Description = nil) -> (text: []u8, dropped: tape.Facts, err: ops_write.Error) {
+@(private = "file")
+write_std :: #force_inline proc(
+	to_sink: bool, sink: io.Writer, doc: ^tape.Document, spec: $S, opts: ops_write.Options, allocator: runtime.Allocator,
+	$w_fn: proc(^tape.Document, S, ops_write.Options, runtime.Allocator) -> ([]u8, tape.Facts, ops_write.Error),
+	$wt_fn: proc(io.Writer, ^tape.Document, S, ops_write.Options, runtime.Allocator) -> (tape.Facts, ops_write.Error),
+) -> ([]u8, tape.Facts, ops_write.Error) {
+	if to_sink {
+		d, e := wt_fn(sink, doc, spec, opts, allocator)
+		return nil, d, e
+	}
+	return w_fn(doc, spec, opts, allocator)
+}
+
+@(private = "file")
+write_arrow_any :: proc(to_sink: bool, sink: io.Writer, doc: ^tape.Document, target: arrow.Spec, opts: ops_write.Options, allocator: runtime.Allocator, schema_desc: ^Schema_Description) -> ([]u8, tape.Facts, ops_write.Error) {
+	enc := arrow.DEFAULT_ENCODE_OPTIONS
+	asc: arrow.Schema
+	has_asc := false
+	if schema_desc != nil {
+		s, smerr := arrow.from_rules_description(schema_desc, allocator)
+		if smerr == .Out_Of_Memory { return nil, {}, runtime.Allocator_Error.Out_Of_Memory }
+		if smerr == .None { asc, has_asc = s, true; enc.schema = &asc }
+	}
+	defer if has_asc { arrow.destroy_schema(&asc) }
+	if to_sink { d, e := arrow.write_to(sink, doc, target, opts, enc, allocator); return nil, d, e }
+	return arrow.write(doc, target, opts, enc, allocator)
+}
+
+@(private = "file")
+write_parquet_any :: proc(to_sink: bool, sink: io.Writer, doc: ^tape.Document, target: parquet.Spec, opts: ops_write.Options, allocator: runtime.Allocator, runner: ^tape.Runner, schema_desc: ^Schema_Description) -> ([]u8, tape.Facts, ops_write.Error) {
+	enc := parquet.DEFAULT_ENCODE_OPTIONS
+	enc.runner = runner
+	elems: []parquet.Schema_Element
+	if schema_desc != nil {
+		pe, smerr := parquet.from_rules_description(schema_desc, allocator)
+		if smerr == .Out_Of_Memory { return nil, {}, runtime.Allocator_Error.Out_Of_Memory }
+		if smerr == .None { elems = pe; enc.schema = pe }
+	}
+	defer if len(elems) > 0 { parquet.destroy_schema_elements(elems, allocator) }
+	if to_sink { d, e := parquet.write_to(sink, doc, target, opts, enc, allocator); return nil, d, e }
+	return parquet.write(doc, target, opts, enc, allocator)
+}
+
+@(private = "file")
+write_any :: proc(to_sink: bool, sink: io.Writer, doc: ^tape.Document, to: Spec, opts: ops_write.Options, allocator: runtime.Allocator, runner: ^tape.Runner, schema_desc: ^Schema_Description) -> ([]u8, tape.Facts, ops_write.Error) {
 	switch target in to {
-	case json.Spec:    return json.write(doc, target, normalize_json_write_opts(opts), allocator)
-	case toml.Spec:    return toml.write(doc, target, opts, allocator)
-	case xml.Spec:     return xml.write(doc, target, opts, allocator)
-	case dsv.Spec:     return dsv.write(doc, target, opts, allocator)
-	case cbor.Spec:    return cbor.write(doc, target, opts, allocator)
-	case yaml.Spec:    return yaml.write(doc, target, opts, allocator)
-	case html.Spec:    return html.write(doc, target, opts, allocator)
-	case msgpack.Spec: return msgpack.write(doc, target, opts, allocator)
-	case arrow.Spec:
-		enc := arrow.DEFAULT_ENCODE_OPTIONS
-		asc: arrow.Schema
-		has_asc := false
-		if schema_desc != nil {
-			s, smerr := arrow.from_rules_description(schema_desc, allocator)
-			if smerr == .Out_Of_Memory { return nil, {}, runtime.Allocator_Error.Out_Of_Memory }
-			if smerr == .None {
-				asc, has_asc = s, true
-				enc.schema = &asc
-			}
-		}
-		defer if has_asc { arrow.destroy_schema(&asc) }
-		return arrow.write(doc, target, opts, enc, allocator)
-	case parquet.Spec:
-		enc := parquet.DEFAULT_ENCODE_OPTIONS
-		enc.runner = runner
-		elems: []parquet.Schema_Element
-		if schema_desc != nil {
-			pe, smerr := parquet.from_rules_description(schema_desc, allocator)
-			if smerr == .Out_Of_Memory { return nil, {}, runtime.Allocator_Error.Out_Of_Memory }
-			if smerr == .None {
-				elems = pe
-				enc.schema = pe
-			}
-		}
-		defer if len(elems) > 0 { parquet.destroy_schema_elements(elems, allocator) }
-		return parquet.write(doc, target, opts, enc, allocator)
-	case sheet.Spec:   return sheet.write(doc, target, opts, allocator)
-	case dotenv.Spec:  return dotenv.write(doc, target, opts, allocator)
-	case ini.Spec:     return ini.write(doc, target, opts, allocator)
-	case hcl.Spec:     return hcl.write(doc, target, opts, allocator)
+	case json.Spec:    return write_std(to_sink, sink, doc, target, normalize_json_write_opts(opts), allocator, json.write, json.write_to)
+	case toml.Spec:    return write_std(to_sink, sink, doc, target, opts, allocator, toml.write, toml.write_to)
+	case xml.Spec:     return write_std(to_sink, sink, doc, target, opts, allocator, xml.write, xml.write_to)
+	case dsv.Spec:     return write_std(to_sink, sink, doc, target, opts, allocator, dsv.write, dsv.write_to)
+	case cbor.Spec:    return write_std(to_sink, sink, doc, target, opts, allocator, cbor.write, cbor.write_to)
+	case yaml.Spec:    return write_std(to_sink, sink, doc, target, opts, allocator, yaml.write, yaml.write_to)
+	case html.Spec:    return write_std(to_sink, sink, doc, target, opts, allocator, html.write, html.write_to)
+	case msgpack.Spec: return write_std(to_sink, sink, doc, target, opts, allocator, msgpack.write, msgpack.write_to)
+	case arrow.Spec:   return write_arrow_any(to_sink, sink, doc, target, opts, allocator, schema_desc)
+	case parquet.Spec: return write_parquet_any(to_sink, sink, doc, target, opts, allocator, runner, schema_desc)
+	case sheet.Spec:   return write_std(to_sink, sink, doc, target, opts, allocator, sheet.write, sheet.write_to)
+	case dotenv.Spec:  return write_std(to_sink, sink, doc, target, opts, allocator, dotenv.write, dotenv.write_to)
+	case ini.Spec:     return write_std(to_sink, sink, doc, target, opts, allocator, ini.write, ini.write_to)
+	case hcl.Spec:     return write_std(to_sink, sink, doc, target, opts, allocator, hcl.write, hcl.write_to)
 	case nil:
 	}
 	return nil, {}, tape.Bad_Option{"to"}
 }
 
 @(require_results)
+write :: proc(doc: ^tape.Document, to: Spec, opts := ops_write.Options{}, allocator := context.allocator, runner: ^tape.Runner = nil, schema_desc: ^Schema_Description = nil) -> (text: []u8, dropped: tape.Facts, err: ops_write.Error) {
+	return write_any(false, {}, doc, to, opts, allocator, runner, schema_desc)
+}
+
+@(require_results)
 write_to :: proc(sink: io.Writer, doc: ^tape.Document, to: Spec, opts := ops_write.Options{}, allocator := context.allocator, runner: ^tape.Runner = nil, schema_desc: ^Schema_Description = nil) -> (dropped: tape.Facts, err: ops_write.Error) {
-	switch target in to {
-	case json.Spec:    return json.write_to(sink, doc, target, normalize_json_write_opts(opts), allocator)
-	case toml.Spec:    return toml.write_to(sink, doc, target, opts, allocator)
-	case xml.Spec:     return xml.write_to(sink, doc, target, opts, allocator)
-	case dsv.Spec:     return dsv.write_to(sink, doc, target, opts, allocator)
-	case cbor.Spec:    return cbor.write_to(sink, doc, target, opts, allocator)
-	case yaml.Spec:    return yaml.write_to(sink, doc, target, opts, allocator)
-	case html.Spec:    return html.write_to(sink, doc, target, opts, allocator)
-	case msgpack.Spec: return msgpack.write_to(sink, doc, target, opts, allocator)
-	case arrow.Spec:
-		enc := arrow.DEFAULT_ENCODE_OPTIONS
-		asc: arrow.Schema
-		has_asc := false
-		if schema_desc != nil {
-			s, smerr := arrow.from_rules_description(schema_desc, allocator)
-			if smerr == .Out_Of_Memory { return {}, runtime.Allocator_Error.Out_Of_Memory }
-			if smerr == .None {
-				asc, has_asc = s, true
-				enc.schema = &asc
-			}
-		}
-		defer if has_asc { arrow.destroy_schema(&asc) }
-		return arrow.write_to(sink, doc, target, opts, enc, allocator)
-	case parquet.Spec:
-		enc := parquet.DEFAULT_ENCODE_OPTIONS
-		enc.runner = runner
-		elems: []parquet.Schema_Element
-		if schema_desc != nil {
-			pe, smerr := parquet.from_rules_description(schema_desc, allocator)
-			if smerr == .Out_Of_Memory { return {}, runtime.Allocator_Error.Out_Of_Memory }
-			if smerr == .None {
-				elems = pe
-				enc.schema = pe
-			}
-		}
-		defer if len(elems) > 0 { parquet.destroy_schema_elements(elems, allocator) }
-		return parquet.write_to(sink, doc, target, opts, enc, allocator)
-	case sheet.Spec:   return sheet.write_to(sink, doc, target, opts, allocator)
-	case dotenv.Spec:  return dotenv.write_to(sink, doc, target, opts, allocator)
-	case ini.Spec:     return ini.write_to(sink, doc, target, opts, allocator)
-	case hcl.Spec:     return hcl.write_to(sink, doc, target, opts, allocator)
-	case nil:
-	}
-	return {}, tape.Bad_Option{"to"}
+	_, dropped, err = write_any(true, sink, doc, to, opts, allocator, runner, schema_desc)
+	return
 }
 
 // Streaming columnar writer (Parquet/Arrow): the schema is frozen before
@@ -633,8 +613,8 @@ parquet_preserved_encode :: proc(
 	return pq_to, enc, true
 }
 
-@(require_results)
-format :: proc(src: []u8, from, to: Spec, read := tape.Options{}, opts := ops_write.Options{}, allocator := context.allocator) -> (text: []u8, dropped: tape.Facts, err: Format_Error) {
+@(private = "file")
+format_any :: proc(to_sink: bool, sink: io.Writer, src: []u8, from, to: Spec, read: tape.Options, opts: ops_write.Options, allocator: runtime.Allocator) -> (text: []u8, dropped: tape.Facts, err: Format_Error) {
 	if from == nil { return nil, {}, tape.Error(tape.Bad_Option{"from"}) }
 	if to == nil { return nil, {}, ops_write.Error(tape.Bad_Option{"to"}) }
 	doc, rerr := build(src, from, read, allocator)
@@ -645,41 +625,33 @@ format :: proc(src: []u8, from, to: Spec, read := tape.Options{}, opts := ops_wr
 			parquet.destroy_schema_elements(enc.schema, allocator)
 			parquet.destroy_key_value_metadata(enc.key_value_metadata, allocator)
 		}
+		if to_sink {
+			wdropped, werr := parquet.write_to(sink, &doc, pq_to, opts, enc, allocator)
+			if werr != nil { return nil, {}, werr }
+			return nil, wdropped, nil
+		}
 		wtext, wdropped, werr := parquet.write(&doc, pq_to, opts, enc, allocator)
 		if werr != nil { return nil, {}, werr }
 		return wtext, wdropped, nil
 	}
-	wtext, wdropped, werr := write(&doc, to, opts, allocator, read.runner)
+	wtext, wdropped, werr := write_any(to_sink, sink, &doc, to, opts, allocator, read.runner, nil)
 	if werr != nil { return nil, {}, werr }
 	return wtext, wdropped, nil
 }
 
 @(require_results)
+format :: proc(src: []u8, from, to: Spec, read := tape.Options{}, opts := ops_write.Options{}, allocator := context.allocator) -> (text: []u8, dropped: tape.Facts, err: Format_Error) {
+	return format_any(false, {}, src, from, to, read, opts, allocator)
+}
+
+@(require_results)
 format_to :: proc(sink: io.Writer, src: []u8, from, to: Spec, read := tape.Options{}, opts := ops_write.Options{}, allocator := context.allocator) -> (dropped: tape.Facts, err: Format_Error) {
-	if from == nil { return {}, tape.Error(tape.Bad_Option{"from"}) }
-	if to == nil { return {}, ops_write.Error(tape.Bad_Option{"to"}) }
-	doc, rerr := build(src, from, read, allocator)
-	if rerr != nil { return {}, rerr }
-	defer tape.destroy(&doc)
-	if pq_to, enc, ok := parquet_preserved_encode(src, from, to, read, opts, allocator); ok {
-		defer {
-			parquet.destroy_schema_elements(enc.schema, allocator)
-			parquet.destroy_key_value_metadata(enc.key_value_metadata, allocator)
-		}
-		wdropped, werr := parquet.write_to(sink, &doc, pq_to, opts, enc, allocator)
-		if werr != nil { return {}, werr }
-		return wdropped, nil
-	}
-	wdropped, werr := write_to(sink, &doc, to, opts, allocator, read.runner)
-	if werr != nil { return {}, werr }
-	return wdropped, nil
+	_, dropped, err = format_any(true, sink, src, from, to, read, opts, allocator)
+	return
 }
 
 @(require_results)
 check_schema :: proc(src: []u8, spec: Spec, plan: ^schema_check.Plan, opts := schema_check.Options{}, sink: ^schema_check.Sink = nil, allocator := context.allocator, dsv_opts := tape.Dsv_Options{}, yaml_opts := tape.Yaml_Options{}, xml_opts := tape.Xml_Options{}, sheet_opts := tape.Sheet_Options{}) -> schema_check.Result {
-	if spec == nil {
-		return {valid = false, err = {kind = .Bad_Option, keyword = "spec"}}
-	}
 	_, is_dsv := spec.(dsv.Spec)
 	_, is_yaml := spec.(yaml.Spec)
 	_, is_xml := spec.(xml.Spec)
@@ -819,53 +791,55 @@ overlay_has_formula_override :: proc "contextless" (ov: ^edit.Overlay) -> bool {
 }
 
 @(private = "file")
-commit_same_family :: proc(ov: ^edit.Overlay, resolved: Spec, eff_opts: edit.Options, allocator: runtime.Allocator, yaml_opts: tape.Yaml_Options) -> (res: edit.Commit_Result, err: edit.Error) {
-	if _, is_sheet := resolved.(sheet.Spec); !is_sheet && overlay_has_formula_override(ov) {
-		return {}, edit.refuse(.Fact_No_Place, "target format does not support formula facts")
+commit_std :: #force_inline proc(
+	want_doc: bool, ov: ^edit.Overlay, spec: $S, opts: edit.Options, allocator: runtime.Allocator,
+	$c_fn: proc(^edit.Overlay, $P, edit.Options, runtime.Allocator) -> (edit.Commit_Result, edit.Error),
+	$cd_fn: proc(^edit.Overlay, P, edit.Options, runtime.Allocator) -> (tape.Document, edit.Commit_Result, edit.Error),
+) -> (tape.Document, edit.Commit_Result, edit.Error) {
+	if want_doc {
+		return cd_fn(ov, spec, opts, allocator)
 	}
-	switch s in resolved {
-	case json.Spec:    return json.commit(ov, s, eff_opts, allocator)
-	case toml.Spec:    return toml.commit(ov, s, eff_opts, allocator)
-	case xml.Spec:     return xml.commit(ov, s, eff_opts, allocator)
-	case dsv.Spec:     return dsv.commit(ov, s, eff_opts, allocator)
-	case cbor.Spec:    return cbor.commit(ov, s, eff_opts, allocator)
-	case yaml.Spec:    return yaml.commit(ov, s, eff_opts, allocator, yaml_opts)
-	case html.Spec:    return html.commit(ov, s, eff_opts, allocator)
-	case msgpack.Spec: return msgpack.commit(ov, s, eff_opts, allocator)
-	case arrow.Spec:   return arrow.commit(ov, s, eff_opts, allocator)
-	case parquet.Spec: return parquet.commit(ov, s, eff_opts, allocator)
-	case sheet.Spec:   return sheet.commit(ov, s, eff_opts, allocator)
-	case dotenv.Spec:  return dotenv.commit(ov, s, eff_opts, allocator)
-	case ini.Spec:     return ini.commit(ov, s, eff_opts, allocator)
-	case hcl.Spec:     return hcl.commit(ov, s, eff_opts, allocator)
-	case nil:
-	}
-	return {}, tape.Bad_Option{"target"}
+	r, e := c_fn(ov, spec, opts, allocator)
+	return {}, r, e
 }
 
 @(private = "file")
-commit_same_family_document :: proc(ov: ^edit.Overlay, resolved: Spec, eff_opts: edit.Options, allocator: runtime.Allocator, yaml_opts: tape.Yaml_Options) -> (doc: tape.Document, res: edit.Commit_Result, err: edit.Error) {
+commit_same_family_any :: proc(want_doc: bool, ov: ^edit.Overlay, resolved: Spec, eff_opts: edit.Options, allocator: runtime.Allocator, yaml_opts: tape.Yaml_Options) -> (doc: tape.Document, res: edit.Commit_Result, err: edit.Error) {
 	if _, is_sheet := resolved.(sheet.Spec); !is_sheet && overlay_has_formula_override(ov) {
 		return {}, {}, edit.refuse(.Fact_No_Place, "target format does not support formula facts")
 	}
 	switch s in resolved {
-	case json.Spec:    return json.commit_document(ov, s, eff_opts, allocator)
-	case toml.Spec:    return toml.commit_document(ov, s, eff_opts, allocator)
-	case xml.Spec:     return xml.commit_document(ov, s, eff_opts, allocator)
-	case dsv.Spec:     return dsv.commit_document(ov, s, eff_opts, allocator)
-	case cbor.Spec:    return cbor.commit_document(ov, s, eff_opts, allocator)
-	case yaml.Spec:    return yaml.commit_document(ov, s, eff_opts, allocator, yaml_opts)
-	case html.Spec:    return html.commit_document(ov, s, eff_opts, allocator)
-	case msgpack.Spec: return msgpack.commit_document(ov, s, eff_opts, allocator)
-	case arrow.Spec:   return arrow.commit_document(ov, s, eff_opts, allocator)
-	case parquet.Spec: return parquet.commit_document(ov, s, eff_opts, allocator)
-	case sheet.Spec:   return sheet.commit_document(ov, s, eff_opts, allocator)
-	case dotenv.Spec:  return dotenv.commit_document(ov, s, eff_opts, allocator)
-	case ini.Spec:     return ini.commit_document(ov, s, eff_opts, allocator)
-	case hcl.Spec:     return hcl.commit_document(ov, s, eff_opts, allocator)
+	case json.Spec:    return commit_std(want_doc, ov, s, eff_opts, allocator, json.commit, json.commit_document)
+	case toml.Spec:    return commit_std(want_doc, ov, s, eff_opts, allocator, toml.commit, toml.commit_document)
+	case xml.Spec:     return commit_std(want_doc, ov, s, eff_opts, allocator, xml.commit, xml.commit_document)
+	case dsv.Spec:     return commit_std(want_doc, ov, s, eff_opts, allocator, dsv.commit, dsv.commit_document)
+	case cbor.Spec:    return commit_std(want_doc, ov, s, eff_opts, allocator, cbor.commit, cbor.commit_document)
+	case yaml.Spec:
+		if want_doc { return yaml.commit_document(ov, s, eff_opts, allocator, yaml_opts) }
+		r, e := yaml.commit(ov, s, eff_opts, allocator, yaml_opts)
+		return {}, r, e
+	case html.Spec:    return commit_std(want_doc, ov, s, eff_opts, allocator, html.commit, html.commit_document)
+	case msgpack.Spec: return commit_std(want_doc, ov, s, eff_opts, allocator, msgpack.commit, msgpack.commit_document)
+	case arrow.Spec:   return commit_std(want_doc, ov, s, eff_opts, allocator, arrow.commit, arrow.commit_document)
+	case parquet.Spec: return commit_std(want_doc, ov, s, eff_opts, allocator, parquet.commit, parquet.commit_document)
+	case sheet.Spec:   return commit_std(want_doc, ov, s, eff_opts, allocator, sheet.commit, sheet.commit_document)
+	case dotenv.Spec:  return commit_std(want_doc, ov, s, eff_opts, allocator, dotenv.commit, dotenv.commit_document)
+	case ini.Spec:     return commit_std(want_doc, ov, s, eff_opts, allocator, ini.commit, ini.commit_document)
+	case hcl.Spec:     return commit_std(want_doc, ov, s, eff_opts, allocator, hcl.commit, hcl.commit_document)
 	case nil:
 	}
 	return {}, {}, tape.Bad_Option{"target"}
+}
+
+@(private = "file")
+commit_same_family :: #force_inline proc(ov: ^edit.Overlay, resolved: Spec, eff_opts: edit.Options, allocator: runtime.Allocator, yaml_opts: tape.Yaml_Options) -> (res: edit.Commit_Result, err: edit.Error) {
+	_, res, err = commit_same_family_any(false, ov, resolved, eff_opts, allocator, yaml_opts)
+	return
+}
+
+@(private = "file")
+commit_same_family_document :: #force_inline proc(ov: ^edit.Overlay, resolved: Spec, eff_opts: edit.Options, allocator: runtime.Allocator, yaml_opts: tape.Yaml_Options) -> (doc: tape.Document, res: edit.Commit_Result, err: edit.Error) {
+	return commit_same_family_any(true, ov, resolved, eff_opts, allocator, yaml_opts)
 }
 
 @(private = "file")

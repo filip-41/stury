@@ -232,7 +232,7 @@ scan_comment_line :: #force_inline proc "contextless" (src: []u8, pos: int, allo
 }
 
 // Parses 8 hex digits at `h` (caller ensures 8 readable bytes) into a valid Unicode scalar.
-@(require_results)
+@(private = "file", require_results)
 hex8_scalar :: #force_inline proc "contextless" (h: [^]u8) -> (r: rune, ok: bool) #no_bounds_check {
 	hi, ok1 := spell.hex4(h)
 	lo, ok2 := spell.hex4(h[4:])
@@ -247,7 +247,7 @@ hex8_scalar :: #force_inline proc "contextless" (h: [^]u8) -> (r: rune, ok: bool
 }
 
 // Parses 2 hex digits at `h` (caller ensures 2 readable bytes).
-@(require_results)
+@(private = "file", require_results)
 hex2 :: #force_inline proc "contextless" (h: [^]u8) -> (v: u8, ok: bool) #no_bounds_check {
 	a := spell.HEX_NIBBLE[h[0]]
 	b := spell.HEX_NIBBLE[h[1]]
@@ -312,6 +312,118 @@ decode_escape :: #force_inline proc "contextless" (e: [^]u8, room: int, mode: Es
 	return 0, 0
 }
 
+// Packed bitset state for iterative HCL `${...}` / `%{...}` template scanning (4,096 nesting levels):
+// bit = 0 inside `${...}`/`%{...}`/`{...}` braces, 1 inside `"..."` string.
+@(private)
+Hcl_Template_State :: struct {
+	stack: [4096 / 64]u64,
+	sp:    int,
+	i:     int,
+}
+
+// Advances `st` across `raw` starting at `st.i`. When `$STOP_STR_NON_ASCII` is true, pauses and returns
+// `(pos, true, true)` at any non-ASCII byte inside a nested `"..."` string literal so the caller can escape
+// it and resume; otherwise runs to the matching `}` and returns `(end, false, st.sp == 0)`.
+@(private, require_results)
+step_hcl_template_span :: #force_inline proc "contextless" (
+	raw: []u8,
+	st: ^Hcl_Template_State,
+	$STOP_STR_NON_ASCII: bool,
+) -> (pos: int, paused: bool, ok: bool) #no_bounds_check {
+	n := len(raw)
+	STACK_CAP :: 4096
+	for st.i < n && st.sp > 0 {
+		top := st.sp - 1
+		in_str := (st.stack[top >> 6] & (u64(1) << uint(top & 63))) != 0
+		if in_str {
+			c := raw[st.i]
+			when STOP_STR_NON_ASCII {
+				if c >= 0x80 {
+					return st.i, true, true
+				}
+			}
+			if c == '\\' {
+				st.i += 2 if st.i + 1 < n else 1
+				continue
+			}
+			if c == '"' {
+				st.sp -= 1
+				st.i += 1
+				continue
+			}
+			if (c == '$' || c == '%') && st.i + 2 < n && raw[st.i + 1] == c && raw[st.i + 2] == '{' {
+				st.i += 3
+				continue
+			}
+			if (c == '$' || c == '%') && st.i + 1 < n && raw[st.i + 1] == '{' {
+				if st.sp >= STACK_CAP {
+					return n, false, false
+				}
+				st.stack[st.sp >> 6] &~= u64(1) << uint(st.sp & 63)
+				st.sp += 1
+				st.i += 2
+				continue
+			}
+			st.i += 1
+			continue
+		}
+		// Inside template expression braces.
+		c := raw[st.i]
+		switch c {
+		case '"':
+			if st.sp >= STACK_CAP {
+				return n, false, false
+			}
+			st.stack[st.sp >> 6] |= u64(1) << uint(st.sp & 63)
+			st.sp += 1
+			st.i += 1
+		case '{':
+			if st.sp >= STACK_CAP {
+				return n, false, false
+			}
+			st.stack[st.sp >> 6] &~= u64(1) << uint(st.sp & 63)
+			st.sp += 1
+			st.i += 1
+		case '}':
+			st.sp -= 1
+			st.i += 1
+		case '#':
+			st.i += 1
+			for st.i < n && raw[st.i] != '\n' {
+				st.i += 1
+			}
+		case '/':
+			if st.i + 1 < n && raw[st.i + 1] == '/' {
+				st.i += 2
+				for st.i < n && raw[st.i] != '\n' {
+					st.i += 1
+				}
+			} else if st.i + 1 < n && raw[st.i + 1] == '*' {
+				st.i += 2
+				for st.i + 1 < n && !(raw[st.i] == '*' && raw[st.i + 1] == '/') {
+					st.i += 1
+				}
+				if st.i + 1 >= n {
+					return n, false, false
+				}
+				st.i += 2
+			} else {
+				st.i += 1
+			}
+		case '<':
+			if st.i + 1 < n && raw[st.i + 1] == '<' {
+				next_i, _ := skip_hcl_heredoc(raw, st.i, true)
+				st.i = next_i
+			} else {
+				st.i += 1
+			}
+		case:
+			st.i += 1
+		}
+	}
+	return st.i, false, st.sp == 0
+}
+
 // Iteratively skips a balanced HCL `${...}` or `%{...}` template starting at `start` (pointing at `$` or `%`).
 // Handles nested double-quoted strings containing nested `${...}`/`%{...}`, `$${`/`%%{` escapes,
 // `#`/`//`/`/* */` comments, and nested heredocs `<<EOF` / `<<-EOF` without recursion or allocation.
@@ -322,96 +434,9 @@ skip_hcl_template_span :: proc "contextless" (raw: []u8, start: int) -> (end: in
 	if start + 1 >= n || (raw[start] != '$' && raw[start] != '%') || raw[start + 1] != '{' {
 		return start, false
 	}
-	// Packed bitset: bit = 0 inside `${...}`/`%{...}`/`{...}` braces, 1 inside `"..."` string (4,096 levels).
-	STACK_CAP :: 4096
-	stack: [STACK_CAP / 64]u64
-	sp := 1
-	i := start + 2
-	for i < n && sp > 0 {
-		top := sp - 1
-		in_str := (stack[top >> 6] & (u64(1) << uint(top & 63))) != 0
-		if in_str {
-			c := raw[i]
-			if c == '\\' {
-				i += 2 if i + 1 < n else 1
-				continue
-			}
-			if c == '"' {
-				sp -= 1
-				i += 1
-				continue
-			}
-			if (c == '$' || c == '%') && i + 2 < n && raw[i + 1] == c && raw[i + 2] == '{' {
-				i += 3
-				continue
-			}
-			if (c == '$' || c == '%') && i + 1 < n && raw[i + 1] == '{' {
-				if sp >= STACK_CAP {
-					return n, false
-				}
-				stack[sp >> 6] &~= u64(1) << uint(sp & 63)
-				sp += 1
-				i += 2
-				continue
-			}
-			i += 1
-			continue
-		}
-		// Inside template expression braces.
-		c := raw[i]
-		switch c {
-		case '"':
-			if sp >= STACK_CAP {
-				return n, false
-			}
-			stack[sp >> 6] |= u64(1) << uint(sp & 63)
-			sp += 1
-			i += 1
-		case '{':
-			if sp >= STACK_CAP {
-				return n, false
-			}
-			stack[sp >> 6] &~= u64(1) << uint(sp & 63)
-			sp += 1
-			i += 1
-		case '}':
-			sp -= 1
-			i += 1
-		case '#':
-			i += 1
-			for i < n && raw[i] != '\n' {
-				i += 1
-			}
-		case '/':
-			if i + 1 < n && raw[i + 1] == '/' {
-				i += 2
-				for i < n && raw[i] != '\n' {
-					i += 1
-				}
-			} else if i + 1 < n && raw[i + 1] == '*' {
-				i += 2
-				for i + 1 < n && !(raw[i] == '*' && raw[i + 1] == '/') {
-					i += 1
-				}
-				if i + 1 >= n {
-					return n, false
-				}
-				i += 2
-			} else {
-				i += 1
-			}
-		case '<':
-			if i + 1 < n && raw[i + 1] == '<' {
-				next_i, _ := skip_hcl_heredoc(raw, i, true)
-				i = next_i
-			} else {
-				i += 1
-			}
-		case:
-			i += 1
-		}
-	}
-	return i, sp == 0
+	st := Hcl_Template_State{sp = 1, i = start + 2}
+	end, _, ok = step_hcl_template_span(raw, &st, false)
+	return end, ok
 }
 
 // Skips an HCL `<<EOF` / `<<-EOF` heredoc starting at `start` (pointing at `<<`).

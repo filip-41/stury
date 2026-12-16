@@ -1,7 +1,6 @@
 package jq
 
 import "base:intrinsics"
-import "core:math"
 import "stury:lib/query"
 
 // Relational join helpers: native `query.Hash_Index` builders (pure-jq helpers live in `PRELUDE_DEFS`).
@@ -100,19 +99,6 @@ join_index_build :: proc(h: ^query.Heap, right_collection: query.Value, key_prog
 	return query.hash_index_build(h, right_collection, extract, &fr)
 }
 
-@(private = "file")
-is_nan_value :: proc(h: ^query.Heap, v: query.Value) -> (nan: bool, status: query.Status) {
-	if query.type_of(v) != .Number || v.kind == .Int || v.kind == .Big {
-		return false, .Ok
-	}
-	if v.kind == .Double {
-		return math.is_nan(v.f), .Ok
-	}
-	num := query.number_of(h, v) or_return
-	defer query.release(h, num)
-	return num.kind == .Double && math.is_nan(num.f), .Ok
-}
-
 // Builds a key-indexed `query.Value` lookup object `{key_text: row}` (or `{key_text: [rows]}` under `.Group`).
 @(require_results)
 join_lookup_object :: proc(h: ^query.Heap, right_collection: query.Value, key_prog: ^Program, mode := Join_Index_Mode.Last, hooks: ^Hooks = nil, globals: []query.Value = nil, steps := 0) -> (res: query.Value, status: query.Status) {
@@ -130,10 +116,9 @@ join_lookup_object :: proc(h: ^query.Heap, right_collection: query.Value, key_pr
 				query.release(hp, v)
 				return query.ABSENT, false, ks
 			}
-			nan, ns := is_nan_value(hp, v)
-			if ns != .Ok || nan {
+			if query.is_nan_value(v) {
 				query.release(hp, v)
-				return query.ABSENT, false, ns
+				return query.ABSENT, false, .Ok
 			}
 			return v, true, .Ok
 		}
@@ -308,12 +293,7 @@ eval_jq_join_key :: proc(m: ^Machine, key_node: ^Node, key_env: ^Env, row: query
 		if !found {
 			return query.ABSENT, false, .Go
 		}
-		nan, ns := is_nan_value(h, v)
-		if ns != .Ok {
-			query.release(h, v)
-			return query.ABSENT, false, .Taint if h.tainted else .Fail
-		}
-		if nan {
+		if query.is_nan_value(v) {
 			query.release(h, v)
 			return query.ABSENT, false, .Go
 		}
@@ -329,13 +309,7 @@ eval_jq_join_key :: proc(m: ^Machine, key_node: ^Node, key_env: ^Env, row: query
 	ctx := Key_Ctx{h = h, key = query.ABSENT}
 	on_key_cb :: proc(data: rawptr, v: query.Value, hp: ^query.Heap) -> bool {
 		c := (^Key_Ctx)(data)
-		nan, ns := is_nan_value(hp, v)
-		if ns != .Ok {
-			query.release(hp, v)
-			c.err = true
-			return false
-		}
-		if nan {
+		if query.is_nan_value(v) {
 			query.release(hp, v)
 			return true
 		}

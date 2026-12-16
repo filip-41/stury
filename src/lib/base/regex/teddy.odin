@@ -14,6 +14,7 @@ import "core:simd/x86"
 import "core:strings"
 import "core:unicode/utf8"
 import "stury:lib/base/kernel"
+import base_sort "stury:lib/base/sort"
 
 TEDDY_MIN_LEN :: 3
 MAX_TEDDY_LITERALS :: 64
@@ -89,14 +90,7 @@ build_teddy :: proc(root: ^Node, out_alloc, tmp_alloc: mem.Allocator) -> ^Teddy 
 		return nil
 	}
 	// Sort, deduplicate, and prune strict prefixes so `"ERR"` subsumes `"ERROR"` and shrinks bucket load.
-	for i in 1 ..< len(lits) {
-		key := lits[i]
-		j := i - 1
-		for ; j >= 0 && lits[j] > key; j -= 1 {
-			lits[j + 1] = lits[j]
-		}
-		lits[j + 1] = key
-	}
+	base_sort.ordered(lits[:])
 	kept := make([dynamic]string, 0, len(lits), scratch_arena_allocator(&arena))
 	for s in lits {
 		if len(s) < TEDDY_MIN_LEN {

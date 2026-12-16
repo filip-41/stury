@@ -12,24 +12,8 @@ import "stury:lib/query"
 
 // Additional `stury serve` operations: `inspect`, `diff`, and `edit`.
 
-@(private = "file", optimization_mode = "favor_size")
-serve_check_cancel_timeout :: proc(w: ^Serve_Writer, id_raw, op_name: string, alloc: runtime.Allocator, req_cancel, req_timed_out: ^u32) -> bool {
-	if req_timed_out != nil && sync.atomic_load(req_timed_out) != 0 {
-		msg := fmt.aprintf("%s execution deadline exceeded", op_name, allocator = alloc)
-		defer delete(msg, alloc)
-		serve_write_error(w, id_raw, "TIMEOUT", msg, alloc = alloc)
-		return false
-	}
-	if req_cancel != nil && sync.atomic_load(req_cancel) != 0 {
-		serve_write_error(w, id_raw, "RUNTIME_ERROR", "request cancelled", alloc = alloc)
-		return false
-	}
-	return true
-}
-
 @(private, optimization_mode = "favor_size")
-handle_inspect :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator, req_cancel: ^u32 = nil, req_timed_out: ^u32 = nil) {
-	if !serve_check_cancel_timeout(w, id_raw, "inspect", alloc, req_cancel, req_timed_out) { return }
+handle_inspect :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) {
 	r := tape.Reader{doc = doc}
 	ch, _, cerr := tape.children(r, tape.ROOT, alloc, .Group)
 	if cerr != nil {
@@ -38,15 +22,8 @@ handle_inspect :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 	}
 	defer tape.destroy_children(&ch)
 
-	has_data, has_file, has_from, has_budget := false, false, false, false
-	data_node, budget_node := tape.NO_NODE, tape.NO_NODE
-	file_path, from_str := "", ""
-	dups := srv.o.dups
-	seen: u32
-	defer {
-		delete(file_path, alloc)
-		delete(from_str, alloc)
-	}
+	inp := serve_input_fields_init(srv.o.dups)
+	defer serve_input_fields_destroy(&inp, alloc)
 
 	for {
 		ck, cv, p := tape.next_child(r, &ch, .Group)
@@ -54,59 +31,27 @@ handle_inspect :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 		k, kok := decode_node_str(doc, ck, alloc)
 		if !kok { serve_write_error(w, id_raw, "INVALID_REQUEST", "invalid request key", alloc = alloc); return }
 		defer delete(k, alloc)
-		bit: u32
-		switch k {
-		case "id":     bit = 1 << 0
-		case "op":     bit = 1 << 1
-		case "data":   bit = 1 << 2
-		case "file":   bit = 1 << 3
-		case "from":   bit = 1 << 4
-		case "dups":   bit = 1 << 5
-		case "budget": bit = 1 << 6
-		case:
-			msg := fmt.aprintf("unknown field %q", k, allocator = alloc)
-			defer delete(msg, alloc)
-			serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
-			return
+		if cm, cok := serve_try_parse_common_field(&inp, doc, k, cv, w, id_raw, alloc); cm {
+			if !cok { return }
+			continue
 		}
-		if (seen & bit) != 0 {
-			msg := fmt.aprintf("duplicate field %q", k, allocator = alloc)
-			defer delete(msg, alloc)
-			serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
-			return
-		}
-		seen |= bit
-		switch k {
-		case "data":
-			has_data, data_node = true, cv
-		case "file":
-			s, sok := serve_field_str(doc, cv, "file", w, id_raw, alloc)
-			if !sok { return }
-			file_path, has_file = s, true
-		case "from":
-			s, sok := serve_field_str(doc, cv, "from", w, id_raw, alloc)
-			if !sok { return }
-			from_str, has_from = s, true
-		case "dups":
-			dv, dok := serve_field_dups(doc, cv, w, id_raw, alloc)
-			if !dok { return }
-			dups = dv
-		case "budget":
-			has_budget, budget_node = true, cv
-		}
+		msg := fmt.aprintf("unknown field %q", k, allocator = alloc)
+		defer delete(msg, alloc)
+		serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
+		return
 	}
 
-	eff_budget, bok := serve_resolve_budget(srv, doc, has_budget, budget_node, w, id_raw, alloc)
+	eff_budget, bok := serve_resolve_budget(srv, doc, inp.has_budget, inp.budget_node, w, id_raw, alloc)
 	if !bok { return }
 
-	from_spec, from_framing, from_ok := serve_resolve_from_spec(has_from, from_str, has_file, file_path, true, "inspect", w, id_raw, alloc)
+	from_spec, from_framing, from_ok := serve_resolve_from_spec(inp.has_from, inp.from_str, inp.has_file, inp.file_path, true, "inspect", w, id_raw, alloc)
 	if !from_ok { return }
 
 	bguard: Locked_Allocator
 	balloc := locked_allocator_of(&bguard, alloc, eff_budget.memory)
 	defer locked_allocator_destroy(&bguard)
 
-	raw_data, dec_code, dec_msg := resolve_input_data(srv, doc, has_data, data_node, has_file, file_path, has_from, from_spec, false, eff_budget, balloc, alloc)
+	raw_data, dec_code, dec_msg := resolve_input_data(srv, doc, inp.has_data, inp.data_node, inp.has_file, inp.file_path, inp.has_from, from_spec, false, eff_budget, balloc, alloc)
 	if dec_code != "" {
 		defer delete(dec_msg, alloc)
 		serve_write_error(w, id_raw, dec_code, dec_msg, alloc = alloc)
@@ -114,9 +59,9 @@ handle_inspect :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 	}
 	defer delete(raw_data, balloc)
 
-	ro := tape.Options{budget = eff_budget, dups = dups, seed = tape.random_seed()}
+	ro := tape.Options{budget = eff_budget, dups = inp.dups, seed = tape.random_seed()}
 	if eff_budget.memory > 0 { ro.scratch = balloc }
-	info_json, ierr := engine.inspect_to_json(raw_data, from_spec, ro, file_path if has_file else "", balloc, allow_generic = true, framing = from_framing)
+	info_json, ierr := engine.inspect_to_json(raw_data, from_spec, ro, inp.file_path if inp.has_file else "", balloc, allow_generic = true, framing = from_framing)
 	if ierr != nil {
 		if sync.atomic_load(&bguard.exceeded) != 0 {
 			serve_write_error(w, id_raw, "BUDGET_EXCEEDED", "memory budget exceeded", alloc = alloc)
@@ -137,19 +82,29 @@ handle_inspect :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 	}
 	defer delete(info_json, balloc)
 
-	sb := strings.builder_make(0, 96 + len(info_json), alloc)
-	defer strings.builder_destroy(&sb)
-	strings.write_byte(&sb, '{')
-	serve_write_id_prefix(&sb, id_raw)
-	strings.write_string(&sb, `"ok":true,"info":`)
+	sb := serve_ok_begin(id_raw, 32 + len(info_json), alloc)
+	strings.write_string(&sb, `"info":`)
 	strings.write_bytes(&sb, info_json)
-	strings.write_string(&sb, "}\n")
-	_ = serve_writer_send(w, transmute([]u8)strings.to_string(sb))
+	serve_ok_finish(w, &sb)
+}
+
+@(private = "file", rodata)
+SERVE_DIFF_FIELDS := [?]Serve_Field_Bit{
+	{"old",              1 << 0},
+	{"old_file",         1 << 1},
+	{"new",              1 << 2},
+	{"new_file",         1 << 3},
+	{"old_from",         1 << 4},
+	{"new_from",         1 << 5},
+	{"emit_patch",       1 << 6},
+	{"emit_merge_patch", 1 << 7},
+	{"facts",            1 << 8},
+	{"arrays",           1 << 9},
+	{"ignore_paths",     1 << 10},
 }
 
 @(private, optimization_mode = "favor_size")
-handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator, req_cancel: ^u32 = nil, req_timed_out: ^u32 = nil) {
-	if !serve_check_cancel_timeout(w, id_raw, "diff", alloc, req_cancel, req_timed_out) { return }
+handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator) {
 	r := tape.Reader{doc = doc}
 	ch, _, cerr := tape.children(r, tape.ROOT, alloc, .Group)
 	if cerr != nil {
@@ -158,25 +113,23 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 	}
 	defer tape.destroy_children(&ch)
 
+	inp := serve_input_fields_init(srv.o.dups)
 	has_old, has_old_file, has_new, has_new_file := false, false, false, false
-	has_from, has_old_from, has_new_from, has_budget := false, false, false, false
-	old_node, new_node, budget_node := tape.NO_NODE, tape.NO_NODE, tape.NO_NODE
-	old_file, new_file, from_str, old_from_str, new_from_str := "", "", "", "", ""
+	has_old_from, has_new_from := false, false
+	old_node, new_node := tape.NO_NODE, tape.NO_NODE
+	old_file, new_file, old_from_str, new_from_str := "", "", "", ""
 	emit_patch, emit_merge_patch, diff_facts := false, false, false
 	arrays_mode := engine.Diff_Arrays.Sequence
-	dups := srv.o.dups
 	ignore_paths := make([dynamic]string, alloc)
-	sheet_opts: Serve_Sheet_Opts
 	seen: u32
 	defer {
+		serve_input_fields_destroy(&inp, alloc)
 		delete(old_file, alloc)
 		delete(new_file, alloc)
-		delete(from_str, alloc)
 		delete(old_from_str, alloc)
 		delete(new_from_str, alloc)
 		for p in ignore_paths { delete(p, alloc) }
 		delete(ignore_paths)
-		serve_sheet_opts_destroy(&sheet_opts, alloc)
 	}
 
 	for {
@@ -185,41 +138,11 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 		k, kok := decode_node_str(doc, ck, alloc)
 		if !kok { serve_write_error(w, id_raw, "INVALID_REQUEST", "invalid request key", alloc = alloc); return }
 		defer delete(k, alloc)
-		bit: u32
-		switch k {
-		case "id":               bit = 1 << 0
-		case "op":               bit = 1 << 1
-		case "old":              bit = 1 << 2
-		case "old_file":         bit = 1 << 3
-		case "new":              bit = 1 << 4
-		case "new_file":         bit = 1 << 5
-		case "from":             bit = 1 << 6
-		case "old_from":         bit = 1 << 7
-		case "new_from":         bit = 1 << 8
-		case "emit_patch":       bit = 1 << 9
-		case "emit_merge_patch": bit = 1 << 10
-		case "facts":            bit = 1 << 11
-		case "arrays":           bit = 1 << 12
-		case "ignore_paths":     bit = 1 << 13
-		case "dups":             bit = 1 << 14
-		case "budget":           bit = 1 << 15
-		case:
-			if sm, sok := serve_try_parse_sheet_field(&sheet_opts, doc, k, cv, w, id_raw, alloc); sm {
-				if !sok { return }
-				continue
-			}
-			msg := fmt.aprintf("unknown field %q", k, allocator = alloc)
-			defer delete(msg, alloc)
-			serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
-			return
+		if cm, cok := serve_try_parse_common_field(&inp, doc, k, cv, w, id_raw, alloc, allow_sheet = true, allow_data_file = false); cm {
+			if !cok { return }
+			continue
 		}
-		if (seen & bit) != 0 {
-			msg := fmt.aprintf("duplicate field %q", k, allocator = alloc)
-			defer delete(msg, alloc)
-			serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
-			return
-		}
-		seen |= bit
+		if _, cok := serve_claim_field(SERVE_DIFF_FIELDS[:], &seen, k, w, id_raw, alloc); !cok { return }
 		switch k {
 		case "old":
 			has_old, old_node = true, cv
@@ -233,10 +156,6 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 			s, sok := serve_field_str(doc, cv, "new_file", w, id_raw, alloc)
 			if !sok { return }
 			new_file, has_new_file = s, true
-		case "from":
-			s, sok := serve_field_str(doc, cv, "from", w, id_raw, alloc)
-			if !sok { return }
-			from_str, has_from = s, true
 		case "old_from":
 			s, sok := serve_field_str(doc, cv, "old_from", w, id_raw, alloc)
 			if !sok { return }
@@ -296,12 +215,6 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 				}
 				append(&ignore_paths, ps)
 			}
-		case "dups":
-			dv, dok := serve_field_dups(doc, cv, w, id_raw, alloc)
-			if !dok { return }
-			dups = dv
-		case "budget":
-			has_budget, budget_node = true, cv
 		}
 	}
 
@@ -322,58 +235,58 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 		return
 	}
 
-	eff_budget, bok := serve_resolve_budget(srv, doc, has_budget, budget_node, w, id_raw, alloc)
+	eff_budget, bok := serve_resolve_budget(srv, doc, inp.has_budget, inp.budget_node, w, id_raw, alloc)
 	if !bok { return }
 
-	def_spec, _, def_ok := serve_resolve_from_spec(has_from, from_str, false, "", true, "diff", w, id_raw, alloc)
+	def_spec, _, def_ok := serve_resolve_from_spec(inp.has_from, inp.from_str, false, "", true, "diff", w, id_raw, alloc)
 	if !def_ok { return }
-	old_spec, _, old_ok := serve_resolve_from_spec(has_old_from, old_from_str, has_old_file && !has_from, old_file, true, "diff", w, id_raw, alloc, def_spec, "old_from")
+	old_spec, _, old_ok := serve_resolve_from_spec(has_old_from, old_from_str, has_old_file && !inp.has_from, old_file, true, "diff", w, id_raw, alloc, def_spec, "old_from")
 	if !old_ok { return }
-	new_spec, _, new_ok := serve_resolve_from_spec(has_new_from, new_from_str, has_new_file && !has_from, new_file, true, "diff", w, id_raw, alloc, def_spec, "new_from")
+	new_spec, _, new_ok := serve_resolve_from_spec(has_new_from, new_from_str, has_new_file && !inp.has_from, new_file, true, "diff", w, id_raw, alloc, def_spec, "new_from")
 	if !new_ok { return }
 
 	bguard: Locked_Allocator
 	balloc := locked_allocator_of(&bguard, alloc, eff_budget.memory)
 	defer locked_allocator_destroy(&bguard)
 
-	ro_a := tape.Options{budget = eff_budget, dups = dups, seed = tape.random_seed()}
+	ro_a := tape.Options{budget = eff_budget, dups = inp.dups, seed = tape.random_seed()}
 	if eff_budget.memory > 0 { ro_a.scratch = balloc }
 	ro_b := ro_a
 	ea, has_ea := engine.entry_of_spec(old_spec)
 	eb, has_eb := engine.entry_of_spec(new_spec)
 	a_sheet := has_ea && ea.family == .Sheet
 	b_sheet := has_eb && eb.family == .Sheet
-	if sheet_opts.any_set {
-		if sheet_opts.sel_cnt > 1 {
+	if inp.sheet_opts.any_set {
+		if inp.sheet_opts.sel_cnt > 1 {
 			serve_write_error(w, id_raw, "INVALID_REQUEST", `"sheet", "table", "range", "defined_name", and "all_sheets" are mutually exclusive`, alloc = alloc)
 			return
 		}
-		if a_sheet { ro_a.format = sheet_opts.so }
-		if b_sheet { ro_b.format = sheet_opts.so }
+		if a_sheet { ro_a.format = inp.sheet_opts.so }
+		if b_sheet { ro_b.format = inp.sheet_opts.so }
 		if !a_sheet && !b_sheet {
 			a_tab := has_ea && ea.tabular
 			b_tab := has_eb && eb.tabular
-			if sheet_opts.has_no_header && !sheet_opts.has_sheet_only && (a_tab || b_tab) {
-				if a_tab { ro_a.format = tape.Dsv_Options{no_header = sheet_opts.so.no_header} }
-				if b_tab { ro_b.format = tape.Dsv_Options{no_header = sheet_opts.so.no_header} }
+			if inp.sheet_opts.has_no_header && !inp.sheet_opts.has_sheet_only && (a_tab || b_tab) {
+				if a_tab { ro_a.format = tape.Dsv_Options{no_header = inp.sheet_opts.so.no_header} }
+				if b_tab { ro_b.format = tape.Dsv_Options{no_header = inp.sheet_opts.so.no_header} }
 			} else {
 				serve_write_error(w, id_raw, "INVALID_REQUEST", "spreadsheet options apply only to XLSX/ODS input", alloc = alloc)
 				return
 			}
 		}
 	}
-	if a_sheet && b_sheet && sheet_opts.so.sheet == "" && !sheet_opts.so.all_sheets {
-		so := sheet_opts.so
+	if a_sheet && b_sheet && inp.sheet_opts.so.sheet == "" && !inp.sheet_opts.so.all_sheets {
+		so := inp.sheet_opts.so
 		so.all_sheets = true
 		ro_a.format = so
 		ro_b.format = so
 	}
 
-	da_h, dok_a := serve_acquire_doc(srv, doc, has_old, old_node, has_old_file, old_file, has_from || has_old_from, old_spec, false, ro_a, eff_budget, &bguard, w, id_raw, balloc, alloc, "old", "old_file")
+	da_h, dok_a := serve_acquire_doc(srv, doc, has_old, old_node, has_old_file, old_file, inp.has_from || has_old_from, old_spec, false, ro_a, eff_budget, &bguard, w, id_raw, balloc, alloc, "old", "old_file")
 	if !dok_a { return }
 	defer serve_doc_handle_release(&da_h, balloc)
 
-	db_h, dok_b := serve_acquire_doc(srv, doc, has_new, new_node, has_new_file, new_file, has_from || has_new_from, new_spec, false, ro_b, eff_budget, &bguard, w, id_raw, balloc, alloc, "new", "new_file")
+	db_h, dok_b := serve_acquire_doc(srv, doc, has_new, new_node, has_new_file, new_file, inp.has_from || has_new_from, new_spec, false, ro_b, eff_budget, &bguard, w, id_raw, balloc, alloc, "new", "new_file")
 	if !dok_b { return }
 	defer serve_doc_handle_release(&db_h, balloc)
 
@@ -404,14 +317,10 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 			return
 		}
 		defer delete(pjson, balloc)
-		sb := strings.builder_make(0, 96 + len(pjson), alloc)
-		defer strings.builder_destroy(&sb)
-		strings.write_byte(&sb, '{')
-		serve_write_id_prefix(&sb, id_raw)
-		fmt.sbprintf(&sb, `"ok":true,"equal":%s,"patch":`, "true" if op_count == 0 else "false")
+		sb := serve_ok_begin(id_raw, 48 + len(pjson), alloc)
+		fmt.sbprintf(&sb, `"equal":%s,"patch":`, "true" if op_count == 0 else "false")
 		strings.write_bytes(&sb, pjson)
-		strings.write_string(&sb, "}\n")
-		_ = serve_writer_send(w, transmute([]u8)strings.to_string(sb))
+		serve_ok_finish(w, &sb)
 		return
 	}
 
@@ -429,14 +338,10 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 			return
 		}
 		defer delete(mp_bytes, balloc)
-		sb := strings.builder_make(0, 96 + len(mp_bytes), alloc)
-		defer strings.builder_destroy(&sb)
-		strings.write_byte(&sb, '{')
-		serve_write_id_prefix(&sb, id_raw)
-		fmt.sbprintf(&sb, `"ok":true,"equal":%s,"merge_patch":`, "true" if eq else "false")
+		sb := serve_ok_begin(id_raw, 48 + len(mp_bytes), alloc)
+		fmt.sbprintf(&sb, `"equal":%s,"merge_patch":`, "true" if eq else "false")
 		strings.write_bytes(&sb, mp_bytes)
-		strings.write_string(&sb, "}\n")
-		_ = serve_writer_send(w, transmute([]u8)strings.to_string(sb))
+		serve_ok_finish(w, &sb)
 		return
 	}
 
@@ -477,19 +382,25 @@ handle_diff :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 		write_diff_change_json(&items_sb, da, db, c, ot, nt)
 	}
 
-	sb := strings.builder_make(0, 96 + strings.builder_len(items_sb), alloc)
-	defer strings.builder_destroy(&sb)
-	strings.write_byte(&sb, '{')
-	serve_write_id_prefix(&sb, id_raw)
-	fmt.sbprintf(&sb, `"ok":true,"equal":%s,"changes":[`, "true" if count == 0 else "false")
+	sb := serve_ok_begin(id_raw, 48 + strings.builder_len(items_sb), alloc)
+	fmt.sbprintf(&sb, `"equal":%s,"changes":[`, "true" if count == 0 else "false")
 	strings.write_string(&sb, strings.to_string(items_sb))
-	strings.write_string(&sb, "]}\n")
-	_ = serve_writer_send(w, transmute([]u8)strings.to_string(sb))
+	strings.write_byte(&sb, ']')
+	serve_ok_finish(w, &sb)
+}
+
+@(private = "file", rodata)
+SERVE_EDIT_FIELDS := [?]Serve_Field_Bit{
+	{"filter",       1 << 0},
+	{"key",          1 << 1},
+	{"patch",        1 << 2},
+	{"merge_patch",  1 << 3},
+	{"reflow",       1 << 4},
+	{"edit_anchors", 1 << 5},
 }
 
 @(private, optimization_mode = "favor_size")
 handle_edit :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id_raw: string, alloc: runtime.Allocator, req_cancel: ^u32 = nil, req_timed_out: ^u32 = nil) {
-	if !serve_check_cancel_timeout(w, id_raw, "edit", alloc, req_cancel, req_timed_out) { return }
 	r := tape.Reader{doc = doc}
 	ch, _, cerr := tape.children(r, tape.ROOT, alloc, .Group)
 	if cerr != nil {
@@ -498,18 +409,16 @@ handle_edit :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 	}
 	defer tape.destroy_children(&ch)
 
+	inp := serve_input_fields_init(srv.o.dups)
 	has_filter, has_key, has_patch, has_merge_patch := false, false, false, false
-	has_data, has_file, has_from, has_budget := false, false, false, false
-	patch_node, data_node, budget_node := tape.NO_NODE, tape.NO_NODE, tape.NO_NODE
-	filter_str, key_str, file_path, from_str := "", "", "", ""
+	patch_node := tape.NO_NODE
+	filter_str, key_str := "", ""
 	reflow, edit_anchors := false, false
-	dups := srv.o.dups
 	seen: u32
 	defer {
+		serve_input_fields_destroy(&inp, alloc)
 		delete(filter_str, alloc)
 		delete(key_str, alloc)
-		delete(file_path, alloc)
-		delete(from_str, alloc)
 	}
 
 	for {
@@ -518,34 +427,11 @@ handle_edit :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 		k, kok := decode_node_str(doc, ck, alloc)
 		if !kok { serve_write_error(w, id_raw, "INVALID_REQUEST", "invalid request key", alloc = alloc); return }
 		defer delete(k, alloc)
-		bit: u32
-		switch k {
-		case "id":           bit = 1 << 0
-		case "op":           bit = 1 << 1
-		case "filter":       bit = 1 << 2
-		case "key":          bit = 1 << 3
-		case "patch":        bit = 1 << 4
-		case "merge_patch":  bit = 1 << 5
-		case "data":         bit = 1 << 6
-		case "file":         bit = 1 << 7
-		case "from":         bit = 1 << 8
-		case "reflow":       bit = 1 << 9
-		case "edit_anchors": bit = 1 << 10
-		case "dups":         bit = 1 << 11
-		case "budget":       bit = 1 << 12
-		case:
-			msg := fmt.aprintf("unknown field %q", k, allocator = alloc)
-			defer delete(msg, alloc)
-			serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
-			return
+		if cm, cok := serve_try_parse_common_field(&inp, doc, k, cv, w, id_raw, alloc); cm {
+			if !cok { return }
+			continue
 		}
-		if (seen & bit) != 0 {
-			msg := fmt.aprintf("duplicate field %q", k, allocator = alloc)
-			defer delete(msg, alloc)
-			serve_write_error(w, id_raw, "INVALID_REQUEST", msg, alloc = alloc)
-			return
-		}
-		seen |= bit
+		if _, cok := serve_claim_field(SERVE_EDIT_FIELDS[:], &seen, k, w, id_raw, alloc); !cok { return }
 		switch k {
 		case "filter":
 			s, sok := serve_field_str(doc, cv, "filter", w, id_raw, alloc)
@@ -564,16 +450,6 @@ handle_edit :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 			has_patch, patch_node = true, cv
 		case "merge_patch":
 			has_merge_patch, patch_node = true, cv
-		case "data":
-			has_data, data_node = true, cv
-		case "file":
-			s, sok := serve_field_str(doc, cv, "file", w, id_raw, alloc)
-			if !sok { return }
-			file_path, has_file = s, true
-		case "from":
-			s, sok := serve_field_str(doc, cv, "from", w, id_raw, alloc)
-			if !sok { return }
-			from_str, has_from = s, true
 		case "reflow":
 			b, bok := serve_field_bool(doc, cv, "reflow", w, id_raw, alloc)
 			if !bok { return }
@@ -582,12 +458,6 @@ handle_edit :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 			b, bok := serve_field_bool(doc, cv, "edit_anchors", w, id_raw, alloc)
 			if !bok { return }
 			edit_anchors = b
-		case "dups":
-			dv, dok := serve_field_dups(doc, cv, w, id_raw, alloc)
-			if !dok { return }
-			dups = dv
-		case "budget":
-			has_budget, budget_node = true, cv
 		}
 	}
 
@@ -597,13 +467,13 @@ handle_edit :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 		return
 	}
 
-	eff_budget, bok := serve_resolve_budget(srv, doc, has_budget, budget_node, w, id_raw, alloc)
+	eff_budget, bok := serve_resolve_budget(srv, doc, inp.has_budget, inp.budget_node, w, id_raw, alloc)
 	if !bok { return }
 
-	from_spec, from_fr, from_ok := serve_resolve_from_spec(has_from, from_str, has_file, file_path, true, "edit", w, id_raw, alloc)
+	from_spec, from_fr, from_ok := serve_resolve_from_spec(inp.has_from, inp.from_str, inp.has_file, inp.file_path, true, "edit", w, id_raw, alloc)
 	if !from_ok { return }
-	if has_from && from_fr != .Single {
-		msg := fmt.aprintf("framed input format %q is not supported for edit", from_str, allocator = alloc)
+	if inp.has_from && from_fr != .Single {
+		msg := fmt.aprintf("framed input format %q is not supported for edit", inp.from_str, allocator = alloc)
 		defer delete(msg, alloc)
 		serve_write_error(w, id_raw, "UNSUPPORTED_FORMAT", msg, alloc = alloc)
 		return
@@ -620,9 +490,9 @@ handle_edit :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 
 	// Treat string "data" as raw formatted source text even when "from" is omitted so
 	// callers can send formatted JSON/JSONC directly and preserve comments/whitespace.
-	ro := tape.Options{budget = eff_budget, dups = dups, seed = tape.random_seed()}
+	ro := tape.Options{budget = eff_budget, dups = inp.dups, seed = tape.random_seed()}
 	if eff_budget.memory > 0 { ro.scratch = balloc }
-	doc_h, dok := serve_acquire_doc(srv, doc, has_data, data_node, has_file, file_path, has_from, from_spec, true, ro, eff_budget, &bguard, w, id_raw, balloc, alloc)
+	doc_h, dok := serve_acquire_doc(srv, doc, inp.has_data, inp.data_node, inp.has_file, inp.file_path, inp.has_from, from_spec, true, ro, eff_budget, &bguard, w, id_raw, balloc, alloc)
 	if !dok { return }
 	defer serve_doc_handle_release(&doc_h, balloc)
 
@@ -639,13 +509,13 @@ handle_edit :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 	query.heap_init(&h, balloc, memory_limit = eff_budget.memory, depth = int(eff_budget.depth), seed = tape.random_seed())
 	defer query.heap_destroy(&h)
 
-	inp, ov, ost := query.overlay_from_doc(&h, in_doc^, doc_owned = false)
+	ov_inp, ov, ost := query.overlay_from_doc(&h, in_doc^, doc_owned = false)
 	if ost != .Ok {
 		serve_write_error(w, id_raw, "BUDGET_EXCEEDED" if sync.atomic_load(&bguard.exceeded) != 0 else "INTERNAL_ERROR", "out of memory", alloc = alloc)
 		return
 	}
-	defer query.release(&h, inp)
-	doc_inp, _ := query.overlay_base_root(inp)
+	defer query.release(&h, ov_inp)
+	doc_inp, _ := query.overlay_base_root(ov_inp)
 	defer query.release(&h, doc_inp)
 
 	pval := query.ABSENT
@@ -814,12 +684,9 @@ handle_edit :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, id
 	}
 	changed := !bytes.equal(raw_data, cres.bytes)
 
-	sb := strings.builder_make(0, 128 + len(cres.bytes), alloc)
-	defer strings.builder_destroy(&sb)
-	strings.write_byte(&sb, '{')
-	serve_write_id_prefix(&sb, id_raw)
-	strings.write_string(&sb, `"ok":true,"output":`)
+	sb := serve_ok_begin(id_raw, 64 + len(cres.bytes), alloc)
+	strings.write_string(&sb, `"output":`)
 	write_json_escaped_string(&sb, string(cres.bytes))
-	fmt.sbprintf(&sb, `,"changed":%s,"cached":%s}}` + "\n", "true" if changed else "false", "true" if cached else "false")
-	_ = serve_writer_send(w, transmute([]u8)strings.to_string(sb))
+	fmt.sbprintf(&sb, `,"changed":%s,"cached":%s`, "true" if changed else "false", "true" if cached else "false")
+	serve_ok_finish(w, &sb)
 }

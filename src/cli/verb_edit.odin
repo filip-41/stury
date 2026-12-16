@@ -18,7 +18,44 @@ import "stury:stury"
 @(private)
 Edit_Span :: struct { lo, end: u64 }
 @(private)
-Edit_Part :: struct { span_idx: int, bytes: []u8 }
+Edit_Part :: struct { span_idx: int, bytes: []u8, passthrough: bool }
+
+@(private = "file", optimization_mode = "favor_size")
+edit_record_slice :: proc(
+	o: ^Options, sh: ^Shared_Query_State, worker: ^Query_Worker,
+	rec: []u8, span_idx: int, rlo: u64, strict_one: bool,
+	sp: engine.Spec, ro: tape.Options, disp: string, stderr_w: io.Writer,
+	alloc: runtime.Allocator, src: []u8, ci_rep: ^CI_Report, file_idx: int,
+	outs: ^[dynamic]Edit_Part, any_out, last_falsy: ^bool, unshared: ^[dynamic]engine.Edit_Unshare_Event,
+) -> (exit_code: int, halted: bool) {
+	if !edit_docs_includes(o, span_idx) {
+		cloned, cl_err := slice.clone(rec, alloc)
+		if cl_err != nil {
+			fmt.wprintln(stderr_w, "stury: error: out of memory")
+			return EXIT_RUNTIME, false
+		}
+		any_out^ = true
+		if _, aerr := append(outs, Edit_Part{span_idx = span_idx, bytes = cloned, passthrough = true}); aerr != nil {
+			delete(cloned, alloc)
+			fmt.wprintln(stderr_w, "stury: error: out of memory")
+			return EXIT_RUNTIME, false
+		}
+		return EXIT_OK, false
+	}
+	parts, lf, hlt, ec := edit_run_doc(o, sh, worker, rec, sp, ro, strict_one, disp, stderr_w, alloc, src, rlo, ci_rep, doc_index = span_idx, unshared_out = unshared, file_idx = file_idx)
+	defer delete(parts)
+	if hlt { return ec, true }
+	if ec != EXIT_OK { return EXIT_RUNTIME, false }
+	for pb, pbi in parts {
+		any_out^, last_falsy^ = true, lf
+		if _, aerr := append(outs, Edit_Part{span_idx = span_idx, bytes = pb}); aerr != nil {
+			for rem_pb in parts[pbi:] { delete(rem_pb, alloc) }
+			fmt.wprintln(stderr_w, "stury: error: out of memory")
+			return EXIT_RUNTIME, false
+		}
+	}
+	return EXIT_OK, false
+}
 
 @(private)
 edit_can_multi_doc :: proc "contextless" (e: engine.Format_Entry, fr: engine.Framing) -> bool {
@@ -942,33 +979,9 @@ edit_one_file :: proc(
 			rec := rec_slices[span_idx]
 			rlo := spans[span_idx].lo
 			rc.idx += 1
-			if !edit_docs_includes(o, span_idx) {
-				cloned, cl_err := slice.clone(rec, alloc)
-				if cl_err != nil {
-					fmt.wprintln(stderr_w, "stury: error: out of memory")
-					return EXIT_RUNTIME, false, false, false
-				}
-				any_out^ = true
-				if _, aerr := append(&outs, Edit_Part{span_idx = span_idx, bytes = cloned}); aerr != nil {
-					delete(cloned, alloc)
-					fmt.wprintln(stderr_w, "stury: error: out of memory")
-					return EXIT_RUNTIME, false, false, false
-				}
-				continue
-			}
-			strict_one := o.edit_docs_mode == .Selected
-			parts, lf, hlt, ec := edit_run_doc(o, sh, worker, rec, sp, ro, strict_one, disp, stderr_w, alloc, src, rlo, ci_rep, doc_index = span_idx, unshared_out = &unshared, file_idx = file_idx)
-			defer delete(parts)
+			ec, hlt := edit_record_slice(o, sh, worker, rec, span_idx, rlo, o.edit_docs_mode == .Selected, sp, ro, disp, stderr_w, alloc, src, ci_rep, file_idx, &outs, any_out, last_falsy, &unshared)
 			if hlt { return ec, false, true, false }
-			if ec != EXIT_OK { return EXIT_RUNTIME, false, false, false }
-			for pb, pbi in parts {
-				any_out^, last_falsy^ = true, lf
-				if _, aerr := append(&outs, Edit_Part{span_idx = span_idx, bytes = pb}); aerr != nil {
-					for rem_pb in parts[pbi:] { delete(rem_pb, alloc) }
-					fmt.wprintln(stderr_w, "stury: error: out of memory")
-					return EXIT_RUNTIME, false, false, false
-				}
-			}
+			if ec != EXIT_OK { return ec, false, false, false }
 		}
 		out_doc_count = len(outs)
 		joined, jok := edit_join_records(src, spans[:], outs[:], fr, balloc)
@@ -990,7 +1003,7 @@ edit_one_file :: proc(
 		}
 		if len(recs) <= 1 && o.edit_docs_mode != .All {
 			need_single_doc = true
-		} else if e.family == .Json {
+		} else {
 			in_doc_count = len(recs)
 			strict_one := o.edit_docs_mode != .All
 			outs := make([dynamic]Edit_Part, 0, len(recs), alloc)
@@ -999,100 +1012,45 @@ edit_one_file :: proc(
 				delete(outs)
 			}
 			for spn, sp_idx in recs {
-				rec := src[spn.lo:spn.end]
-				if !edit_docs_includes(o, sp_idx) {
-					cloned, cl_err := slice.clone(rec, alloc)
-					if cl_err != nil {
-						fmt.wprintln(stderr_w, "stury: error: out of memory")
-						return EXIT_RUNTIME, false, false, false
-					}
-					any_out^ = true
-					if _, aerr := append(&outs, Edit_Part{span_idx = sp_idx, bytes = cloned}); aerr != nil {
-						delete(cloned, alloc)
-						fmt.wprintln(stderr_w, "stury: error: out of memory")
-						return EXIT_RUNTIME, false, false, false
-					}
-					continue
-				}
-				parts, lf, hlt, ec := edit_run_doc(o, sh, worker, rec, sp, ro, strict_one, disp, stderr_w, alloc, src, spn.lo, ci_rep, doc_index = sp_idx, unshared_out = &unshared, file_idx = file_idx)
-				defer delete(parts)
+				ec, hlt := edit_record_slice(o, sh, worker, src[spn.lo:spn.end], sp_idx, spn.lo, strict_one, sp, ro, disp, stderr_w, alloc, src, ci_rep, file_idx, &outs, any_out, last_falsy, &unshared)
 				if hlt { return ec, false, true, false }
-				if ec != EXIT_OK { return EXIT_RUNTIME, false, false, false }
-				for pb, pbi in parts {
-					any_out^, last_falsy^ = true, lf
-					if _, aerr := append(&outs, Edit_Part{span_idx = sp_idx, bytes = pb}); aerr != nil {
-						for rem_pb in parts[pbi:] { delete(rem_pb, alloc) }
-						fmt.wprintln(stderr_w, "stury: error: out of memory")
-						return EXIT_RUNTIME, false, false, false
-					}
-				}
+				if ec != EXIT_OK { return ec, false, false, false }
 			}
 			out_doc_count = len(outs)
-			joined, jok := edit_join_records(src, recs[:], outs[:], .Concatenated, balloc)
-			if !jok {
-				edit_report_oom(ci_rep, stderr_w, disp, o, bguard, true)
-				return EXIT_RUNTIME, false, false, false
-			}
-			edited, edited_alloc = joined, balloc
-		} else {
-			in_doc_count = len(recs)
-			strict_one := o.edit_docs_mode != .All
-			out, oerr := make([dynamic]u8, 0, 0 if o.budget.memory > 0 else len(src), balloc)
-			if oerr != nil {
-				edit_report_oom(ci_rep, stderr_w, disp, o, bguard, oerr != .None)
-				return EXIT_RUNTIME, false, false, false
-			}
-			keep := false
-			defer if !keep { delete(out) }
-			emitted_docs := 0
-			for spn, sp_idx in recs {
-				rec := src[spn.lo:spn.end]
-				if !edit_docs_includes(o, sp_idx) {
-					any_out^ = true
-					if emitted_docs == 0 && recs[0].lo > 0 {
-						append(&out, ..src[:recs[0].lo])
-					}
-					if e.family == .Yaml && emitted_docs > 0 {
+			if e.family == .Json {
+				joined, jok := edit_join_records(src, recs[:], outs[:], .Concatenated, balloc)
+				if !jok {
+					edit_report_oom(ci_rep, stderr_w, disp, o, bguard, true)
+					return EXIT_RUNTIME, false, false, false
+				}
+				edited, edited_alloc = joined, balloc
+			} else {
+				out, oerr := make([dynamic]u8, 0, 0 if o.budget.memory > 0 else len(src), balloc)
+				if oerr != nil {
+					edit_report_oom(ci_rep, stderr_w, disp, o, bguard, oerr != .None)
+					return EXIT_RUNTIME, false, false, false
+				}
+				keep := false
+				defer if !keep { delete(out) }
+				for pt, idx in outs {
+					if idx == 0 && recs[0].lo > 0 { append(&out, ..src[:recs[0].lo]) }
+					if e.family == .Yaml && idx > 0 {
 						if len(out) > 0 && out[len(out) - 1] != '\n' { append(&out, '\n') }
-						if !yaml_has_doc_start(rec) && !yaml_ends_with_doc_end(out[:]) {
-							append(&out, "---\n")
-						}
+						if !yaml_has_doc_start(pt.bytes) && !yaml_ends_with_doc_end(out[:]) { append(&out, "---\n") }
 					}
-					append(&out, ..rec)
-					if !e.binary && sp_idx + 1 < len(recs) && len(rec) > 0 && rec[len(rec) - 1] != '\n' {
+					append(&out, ..pt.bytes)
+					if pt.passthrough {
+						if !e.binary && pt.span_idx + 1 < len(recs) && len(pt.bytes) > 0 && pt.bytes[len(pt.bytes) - 1] != '\n' { append(&out, '\n') }
+					} else if !e.binary && (len(pt.bytes) == 0 || pt.bytes[len(pt.bytes) - 1] != '\n') {
 						append(&out, '\n')
 					}
-					emitted_docs += 1
-					continue
 				}
-				parts, lf, hlt, ec := edit_run_doc(o, sh, worker, rec, sp, ro, strict_one, disp, stderr_w, alloc, src, spn.lo, ci_rep, doc_index = sp_idx, unshared_out = &unshared, file_idx = file_idx)
-				defer delete(parts)
-				if hlt { return ec, false, true, false }
-				if ec != EXIT_OK { return EXIT_RUNTIME, false, false, false }
-				for pb in parts {
-					any_out^, last_falsy^ = true, lf
-					if emitted_docs == 0 && recs[0].lo > 0 {
-						append(&out, ..src[:recs[0].lo])
-					}
-					if e.family == .Yaml && emitted_docs > 0 {
-						if len(out) > 0 && out[len(out) - 1] != '\n' { append(&out, '\n') }
-						if !yaml_has_doc_start(pb) && !yaml_ends_with_doc_end(out[:]) {
-							append(&out, "---\n")
-						}
-					}
-					append(&out, ..pb)
-					need_nl := !e.binary && (len(pb) == 0 || pb[len(pb) - 1] != '\n')
-					delete(pb, alloc)
-					if need_nl { append(&out, '\n') }
-					emitted_docs += 1
+				if len(outs) > 0 && len(recs) > 0 && recs[len(recs) - 1].end < u64(len(src)) {
+					append(&out, ..src[recs[len(recs) - 1].end:])
 				}
+				keep = true
+				edited, edited_alloc = out[:], balloc
 			}
-			if emitted_docs > 0 && len(recs) > 0 && recs[len(recs) - 1].end < u64(len(src)) {
-				append(&out, ..src[recs[len(recs) - 1].end:])
-			}
-			out_doc_count = emitted_docs
-			keep = true
-			edited, edited_alloc = out[:], balloc
 		}
 	} else {
 		need_single_doc = true

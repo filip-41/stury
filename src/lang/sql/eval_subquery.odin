@@ -496,7 +496,7 @@ append_rec_rows :: proc(
 	run: ^Run,
 	src: []query.Value,
 	use_dedup: bool,
-	seen: ^Value_Set,
+	seen: ^query.Value_Set,
 	result_rows: ^[dynamic]query.Value,
 	delta_rows: ^[dynamic]query.Value,
 ) -> Run_End {
@@ -506,7 +506,7 @@ append_rec_rows :: proc(
 			return run.ec.end
 		}
 		if use_dedup {
-			added, st := value_set_insert(seen, r, detach = false)
+			_, added, st := query.value_set_add(seen, r)
 			if st != .Ok { return map_heap_end(h) }
 			if !added { continue }
 		}
@@ -579,11 +579,11 @@ exec_recursive_cte :: proc(run: ^Run, cte: Cte, ctes: []Cte_Table, self_idx: int
 		}
 	}
 
-	seen: Value_Set
+	seen: query.Value_Set
 	if last_union >= 0 {
-		value_set_init(&seen, h)
+		query.value_set_init(&seen, h)
 	}
-	defer value_set_destroy(&seen)
+	defer query.value_set_destroy(&seen)
 
 	result_rows, rr_err := make([dynamic]query.Value, 0, 16, alloc)
 	working_rows, wr_err := make([dynamic]query.Value, 0, 16, alloc)

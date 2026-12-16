@@ -168,8 +168,8 @@ emit_check_error_steps :: proc(
 	}
 	inst_ptr, ierr := tape.pointer_of(inst_steps, arena)
 	kw_ptr, kerr := tape.pointer_of(kw_steps, arena)
-	path_cp, perr := clone_steps(inst_steps, arena)
-	kw_cp, kperr := clone_steps(kw_steps, arena)
+	path_cp, perr := tape.clone_steps(inst_steps, arena)
+	kw_cp, kperr := tape.clone_steps(kw_steps, arena)
 	exp_cp, kw_str: string
 	eerr, kserr: runtime.Allocator_Error
 	if len(expected) > 0 { exp_cp, eerr = strings.clone(expected, arena) }

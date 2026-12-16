@@ -2,7 +2,6 @@ package xml
 
 import "base:runtime"
 import "core:container/handle_map"
-import base_sort "stury:lib/base/sort"
 import "core:strings"
 import "stury:lib/codec/markup"
 import "stury:lib/core/tape"
@@ -99,64 +98,11 @@ xml_node_scalar_text :: proc(doc: ^tape.Document, idx: tape.Node_Index, buf: ^[d
 
 @(private = "file")
 xml_same_attrs :: proc(exp: ^tape.Document, ea: tape.Node_Index, built: ^tape.Document, ba: tape.Node_Index, sc: ^Xml_Verify_Scratch, allow_hoisted_xmlns: bool, alloc: runtime.Allocator) -> (same: bool, err: runtime.Allocator_Error) {
-	Attr_KV :: struct { k, v: string }
-	collect :: proc(doc: ^tape.Document, idx: tape.Node_Index, buf: ^[dynamic]u8, alloc: runtime.Allocator) -> (out: [dynamic]Attr_KV, err: runtime.Allocator_Error) {
-		out = make([dynamic]Attr_KV, 0, 4, alloc) or_return
-		for f in tape.facts_of(doc, idx) {
-			if f.kind != .Attribute { continue }
-			nk, nv := tape.attribute(doc, f)
-			k, kst := tape.decode_text_into(doc, nk, buf)
-			if kst == .Out_Of_Memory { return out, .Out_Of_Memory }
-			if kst != .Ok { continue }
-			ks, kaerr := runtime.mem_alloc_bytes(len(k), 1, alloc)
-			if kaerr != nil { return out, kaerr }
-			copy(ks, k)
-			v, vst := tape.decode_text_into(doc, nv, buf)
-			if vst == .Out_Of_Memory { delete(ks, alloc); return out, .Out_Of_Memory }
-			if vst != .Ok { delete(ks, alloc); continue }
-			vs, vaerr := runtime.mem_alloc_bytes(len(v), 1, alloc)
-			if vaerr != nil { delete(ks, alloc); return out, vaerr }
-			copy(vs, v)
-			if _, aerr := append(&out, Attr_KV{string(ks), string(vs)}); aerr != nil {
-				delete(ks, alloc); delete(vs, alloc)
-				return out, aerr
-			}
-		}
-		return out, nil
-	}
-	destroy_attrs :: proc(list: ^[dynamic]Attr_KV, alloc: runtime.Allocator) {
-		for kv in list^ { delete(kv.k, alloc); delete(kv.v, alloc) }
-		delete(list^)
-	}
-	ea_list := collect(exp, ea, &sc.buf_a, alloc) or_return
-	defer destroy_attrs(&ea_list, alloc)
-	ba_list := collect(built, ba, &sc.buf_b, alloc) or_return
-	defer destroy_attrs(&ba_list, alloc)
-	less_attr :: proc(a, b: Attr_KV) -> bool {
-		return a.k < b.k || (a.k == b.k && a.v < b.v)
-	}
-	base_sort.by(ea_list[:], less_attr)
-	base_sort.by(ba_list[:], less_attr)
-	if !allow_hoisted_xmlns {
-		if len(ea_list) != len(ba_list) { return false, nil }
-		for a, i in ea_list {
-			if a.k != ba_list[i].k || a.v != ba_list[i].v { return false, nil }
-		}
-		return true, nil
-	}
-	// When `Base_Ref` moves hoist inherited `xmlns` bindings onto `ba`, `ba_list` may carry
-	// extra `xmlns` / `xmlns:*` attrs not materialized on `ea` (checked by `xml_verify_namespaces`).
-	ei := 0
-	for b in ba_list {
-		if ei < len(ea_list) && ea_list[ei].k == b.k && ea_list[ei].v == b.v {
-			ei += 1
-		} else if markup.is_xmlns_attr(b.k) {
-			continue
-		} else {
-			return false, nil
-		}
-	}
-	return ei == len(ea_list), nil
+	ea_list := markup.collect_doc_attrs(exp, ea, &sc.buf_a, alloc) or_return
+	defer markup.destroy_attr_kvs(&ea_list, alloc)
+	ba_list := markup.collect_doc_attrs(built, ba, &sc.buf_b, alloc) or_return
+	defer markup.destroy_attr_kvs(&ba_list, alloc)
+	return markup.same_sorted_attrs(ea_list[:], ba_list[:], allow_hoisted_xmlns), nil
 }
 
 @(private = "file")
@@ -374,11 +320,6 @@ xml_edit_ns_flags :: proc(ov: ^Overlay) -> (has_base_ref, has_xmlns: bool) {
 }
 
 @(private = "file")
-Ns_Binding :: struct {
-	prefix, uri: string,
-}
-
-@(private = "file")
 Ns_Frame :: struct {
 	bn, ba:        tape.Node_Index,
 	h:             edit.Handle,
@@ -390,54 +331,16 @@ Ns_Frame :: struct {
 }
 
 @(private = "file")
-push_xmlns_bindings :: proc(doc: ^tape.Document, node: tape.Node_Index, buf: ^[dynamic]u8, stack: ^[dynamic]Ns_Binding, alloc: runtime.Allocator) -> runtime.Allocator_Error {
-	for f in tape.facts_of(doc, node) {
-		if f.kind != .Attribute { continue }
-		nk, nv := tape.attribute(doc, f)
-		k, kst := tape.decode_text_into(doc, nk, buf)
-		if kst == .Out_Of_Memory { return .Out_Of_Memory }
-		if kst != .Ok || len(k) <= 6 || k[:6] != "xmlns:" { continue }
-		pfx_raw := k[6:]
-		pfx, perr := strings.clone(pfx_raw, alloc)
-		if perr != nil { return perr }
-		v, vst := tape.decode_text_into(doc, nv, buf)
-		if vst == .Out_Of_Memory { delete(pfx, alloc); return .Out_Of_Memory }
-		if vst != .Ok { delete(pfx, alloc); continue }
-		uri, uerr := strings.clone(v, alloc)
-		if uerr != nil { delete(pfx, alloc); return uerr }
-		if _, aerr := append(stack, Ns_Binding{prefix = pfx, uri = uri}); aerr != nil {
-			delete(pfx, alloc)
-			delete(uri, alloc)
-			return aerr
-		}
-	}
-	return nil
-}
-
-@(private = "file")
-pop_xmlns_bindings :: proc(stack: ^[dynamic]Ns_Binding, mark: int, alloc: runtime.Allocator) {
-	for len(stack) > mark {
-		top := pop(stack)
-		delete(top.prefix, alloc)
-		delete(top.uri, alloc)
-	}
-}
-
-@(private = "file")
-resolve_xmlns_prefix :: proc "contextless" (stack: []Ns_Binding, prefix: string) -> (uri: string, ok: bool) {
-	for i := len(stack) - 1; i >= 0; i -= 1 {
-		if stack[i].prefix == prefix {
-			return stack[i].uri, len(stack[i].uri) > 0
-		}
-	}
-	return "", false
+resolve_xmlns_prefix :: proc "contextless" (entries: []markup.Ns_Entry, prefix: string) -> (uri: string, ok: bool) {
+	u, found := markup.ns_stack_resolve(entries, prefix)
+	return u, found && len(u) > 0
 }
 
 @(private = "file")
 xml_same_attr_namespaces :: proc(
 	base, built: ^tape.Document,
 	bn, ba: tape.Node_Index,
-	base_ns, built_ns: []Ns_Binding,
+	base_ns, built_ns: []markup.Ns_Entry,
 	sc: ^Xml_Verify_Scratch,
 ) -> (ok: bool, err: runtime.Allocator_Error) {
 	for f in tape.facts_of(base, bn) {
@@ -475,7 +378,7 @@ xml_same_attr_namespaces :: proc(
 
 // Pushes ancestor `xmlns:*` bindings of `node` onto `stack` from outermost to nearest.
 @(private = "file")
-push_ancestor_xmlns_bindings :: proc(doc: ^tape.Document, node: tape.Node_Index, buf: ^[dynamic]u8, stack: ^[dynamic]Ns_Binding, alloc: runtime.Allocator) -> runtime.Allocator_Error {
+push_ancestor_xmlns_bindings :: proc(doc: ^tape.Document, node: tape.Node_Index, buf: ^[dynamic]u8, stack: ^markup.Ns_Stack, alloc: runtime.Allocator) -> runtime.Allocator_Error {
 	ancs := make([dynamic]tape.Node_Index, 0, 8, alloc) or_return
 	defer delete(ancs)
 	if doc.ext != nil {
@@ -492,7 +395,7 @@ push_ancestor_xmlns_bindings :: proc(doc: ^tape.Document, node: tape.Node_Index,
 				}
 			}
 			#reverse for anc in ancs {
-				push_xmlns_bindings(doc, anc, buf, stack, alloc) or_return
+				markup.ns_stack_push_doc_attrs(stack, doc, anc, buf) or_return
 			}
 			return nil
 		}
@@ -506,7 +409,7 @@ push_ancestor_xmlns_bindings :: proc(doc: ^tape.Document, node: tape.Node_Index,
 		}
 	}
 	#reverse for anc in ancs {
-		push_xmlns_bindings(doc, anc, buf, stack, alloc) or_return
+		markup.ns_stack_push_doc_attrs(stack, doc, anc, buf) or_return
 	}
 	return nil
 }
@@ -649,16 +552,11 @@ xml_verify_namespaces :: proc(ov: ^Overlay, built: ^tape.Document, sc: ^Xml_Veri
 	if len(base.nodes) == 0 || len(built.nodes) == 0 {
 		return true, nil
 	}
-	base_ns := make([dynamic]Ns_Binding, 0, 8, alloc) or_return
-	defer {
-		pop_xmlns_bindings(&base_ns, 0, alloc)
-		delete(base_ns)
-	}
-	built_ns := make([dynamic]Ns_Binding, 0, 8, alloc) or_return
-	defer {
-		pop_xmlns_bindings(&built_ns, 0, alloc)
-		delete(built_ns)
-	}
+	base_ns, built_ns: markup.Ns_Stack
+	markup.ns_stack_init(&base_ns, alloc)
+	defer markup.ns_stack_destroy(&base_ns)
+	markup.ns_stack_init(&built_ns, alloc)
+	defer markup.ns_stack_destroy(&built_ns)
 
 	work := make([dynamic]Ns_Frame, 0, 16, alloc) or_return
 	defer delete(work)
@@ -667,14 +565,14 @@ xml_verify_namespaces :: proc(ov: ^Overlay, built: ^tape.Document, sc: ^Xml_Veri
 	for len(work) > 0 {
 		top := &work[len(work) - 1]
 		if top.entered {
-			pop_xmlns_bindings(&base_ns, top.base_ns_mark, alloc)
-			pop_xmlns_bindings(&built_ns, top.built_ns_mark, alloc)
+			markup.ns_stack_pop_to(&base_ns, top.base_ns_mark)
+			markup.ns_stack_pop_to(&built_ns, top.built_ns_mark)
 			pop(&work)
 			continue
 		}
 		top.entered = true
-		top.base_ns_mark = len(base_ns)
-		top.built_ns_mark = len(built_ns)
+		top.base_ns_mark = markup.ns_stack_mark(&base_ns)
+		top.built_ns_mark = markup.ns_stack_mark(&built_ns)
 
 		bn, ba, h, skip_self := top.bn, top.ba, top.h, top.skip_self_ns
 		if bn != tape.ROOT {
@@ -682,9 +580,9 @@ xml_verify_namespaces :: proc(ov: ^Overlay, built: ^tape.Document, sc: ^Xml_Veri
 				push_ancestor_xmlns_bindings(base, bn, &sc.buf_a, &base_ns, alloc) or_return
 			}
 			if bn != tape.NO_NODE {
-				push_xmlns_bindings(base, bn, &sc.buf_a, &base_ns, alloc) or_return
+				markup.ns_stack_push_doc_attrs(&base_ns, base, bn, &sc.buf_a) or_return
 			}
-			push_xmlns_bindings(built, ba, &sc.buf_b, &built_ns, alloc) or_return
+			markup.ns_stack_push_doc_attrs(&built_ns, built, ba, &sc.buf_b) or_return
 			if bn != tape.NO_NODE {
 				if !skip_self {
 					bu, bp := tape.namespace(base, bn)
@@ -693,7 +591,7 @@ xml_verify_namespaces :: proc(ov: ^Overlay, built: ^tape.Document, sc: ^Xml_Veri
 						return false, nil
 					}
 				}
-				attrs_ok := xml_same_attr_namespaces(base, built, bn, ba, base_ns[:], built_ns[:], sc) or_return
+				attrs_ok := xml_same_attr_namespaces(base, built, bn, ba, base_ns.entries[:], built_ns.entries[:], sc) or_return
 				if !attrs_ok {
 					return false, nil
 				}

@@ -109,11 +109,74 @@ xlsx_open_ctx_destroy :: proc(ctx: ^Xlsx_Open_Ctx) {
 	ctx^ = {}
 }
 
+@(private)
+xlsx_destroy_sheet_rels :: proc(srels: ^[dynamic]Xlsx_Sheet_Rel, allocator: runtime.Allocator) {
+	for sr in srels^ {
+		delete(sr.id, allocator)
+		delete(sr.target, allocator)
+	}
+	delete(srels^)
+}
+
+@(private, require_results)
+xlsx_load_sheet_rels :: proc(
+	z: ^Zip_Archive,
+	sheet_target: string,
+	entry_buf: ^[dynamic]u8,
+	srels: ^[dynamic]Xlsx_Sheet_Rel,
+	budget: tape.Budget,
+	inflated_total: ^u64,
+	max_depth: u64,
+	lax_utf8: bool,
+	steps: ^u64,
+	step_limit: u64,
+	allocator: runtime.Allocator,
+) -> (found: bool, tolerated: bool, err: tape.Error) {
+	srels_path := xlsx_rels_path_for(sheet_target, allocator) or_return
+	defer delete(srels_path, allocator)
+	srels_entry, has_srels := zip_find(z, srels_path)
+	if !has_srels {
+		return false, false, nil
+	}
+	srels_bytes := zip_extract(z, srels_entry, entry_buf, budget, inflated_total, allocator) or_return
+	tol := xlsx_parse_sheet_rels_xml(srels_bytes, xlsx_dir_of(sheet_target), srels, max_depth, lax_utf8, steps, step_limit, allocator) or_return
+	return true, tol, nil
+}
+
+@(private, require_results)
+xlsx_load_comments_part :: proc(
+	z: ^Zip_Archive,
+	sr: Xlsx_Sheet_Rel,
+	entry_buf: ^[dynamic]u8,
+	items: ^[dynamic]Xlsx_Comment_Item,
+	budget: tape.Budget,
+	inflated_total: ^u64,
+	max_depth: u64,
+	lax_utf8: bool,
+	steps: ^u64,
+	step_limit: u64,
+	allocator: runtime.Allocator,
+) -> (found: bool, tolerated: bool, err: tape.Error) {
+	ce, has_ce := zip_find(z, sr.target)
+	if !has_ce {
+		return false, false, nil
+	}
+	cbytes := zip_extract(z, ce, entry_buf, budget, inflated_total, allocator) or_return
+	if sr.kind == .Comments {
+		tol := xlsx_parse_comments_xml(cbytes, items, budget, max_depth, lax_utf8, steps, step_limit, allocator) or_return
+		return true, tol, nil
+	}
+	tol := xlsx_parse_threaded_comments_xml(cbytes, items, budget, max_depth, lax_utf8, steps, step_limit, allocator) or_return
+	return true, tol, nil
+}
+
 @(private, require_results)
 xlsx_open_ctx :: proc(
 	src: []u8,
 	opts: Options,
 	allocator: runtime.Allocator,
+	wb_meta_out: ^Xlsx_Workbook_Meta = nil,
+	inspect_info: ^Workbook_Info = nil,
 ) -> (res: Xlsx_Open_Ctx, err: tape.Error) {
 	sopts := sheet_opts_of(opts)
 	ctx := Xlsx_Open_Ctx{
@@ -153,11 +216,20 @@ xlsx_open_ctx :: proc(
 
 	// 2. Parse `xl/workbook.xml` for sheet list in document order.
 	wb_bytes := zip_extract(&ctx.z, wb_entry, &ctx.entry_buf, opts.budget, &ctx.inflated_total, allocator) or_return
-	wb_meta: Xlsx_Workbook_Meta
-	xlsx_workbook_meta_init(&wb_meta, allocator)
-	defer xlsx_workbook_meta_destroy(&wb_meta)
-	wb_tol := xlsx_parse_workbook_xml(wb_bytes, &ctx.refs, &ctx.date_1904, ctx.max_depth, ctx.lax_utf8, &ctx.steps, ctx.step_limit, allocator, &wb_meta if sopts.selector == .Defined_Name else nil, &ctx.has_defined_names) or_return
+	local_wb_meta: Xlsx_Workbook_Meta
+	if wb_meta_out == nil && sopts.selector == .Defined_Name && inspect_info == nil {
+		xlsx_workbook_meta_init(&local_wb_meta, allocator)
+	}
+	defer xlsx_workbook_meta_destroy(&local_wb_meta)
+	meta_ptr := wb_meta_out if wb_meta_out != nil else (&local_wb_meta if (sopts.selector == .Defined_Name && inspect_info == nil) else nil)
+	wb_tol := xlsx_parse_workbook_xml(wb_bytes, &ctx.refs, &ctx.date_1904, ctx.max_depth, ctx.lax_utf8, &ctx.steps, ctx.step_limit, allocator, meta_ptr, &ctx.has_defined_names) or_return
 	if wb_tol { ctx.tolerated = true }
+	if inspect_info != nil {
+		inspect_info.date_1904 = ctx.date_1904
+		if meta_ptr != nil {
+			inspect_info.full_calc_on_load = meta_ptr.full_calc_on_load
+		}
+	}
 
 	// 3. Parse `xl/_rels/workbook.xml.rels` and resolve sheet + sharedStrings + styles target paths.
 	rels_bytes := zip_extract(&ctx.z, rels_entry, &ctx.entry_buf, opts.budget, &ctx.inflated_total, allocator) or_return
@@ -191,6 +263,23 @@ xlsx_open_ctx :: proc(
 				return {}, ae
 			}
 		}
+		if inspect_info != nil {
+			if rel.is_vba_project { inspect_info.has_macros = true }
+			if rel.is_calc_chain { inspect_info.has_calc_chain = true }
+			if rel.is_pivot_cache_def { inspect_info.pivot_cache_count += 1 }
+		}
+	}
+	if inspect_info != nil {
+		if !inspect_info.has_macros {
+			if _, has_vba := zip_find(&ctx.z, "xl/vbaProject.bin"); has_vba {
+				inspect_info.has_macros = true
+			}
+		}
+		if !inspect_info.has_calc_chain {
+			if _, has_cc := zip_find(&ctx.z, "xl/calcChain.xml"); has_cc {
+				inspect_info.has_calc_chain = true
+			}
+		}
 	}
 
 	for &ref in ctx.refs {
@@ -209,7 +298,9 @@ xlsx_open_ctx :: proc(
 
 	// 4. Determine which sheets (and optional Table/Range/Defined_Name bounds) to read.
 	skip_hidden_sheets := .Skip_Hidden_Sheets in sopts.flags
-	if sopts.all_sheets {
+	if inspect_info != nil {
+		// Inspect selects sheets directly after loading sharedStrings and styles.
+	} else if sopts.all_sheets {
 		for i in 0 ..< len(ctx.refs) {
 			if skip_hidden_sheets && ctx.refs[i].state != .Visible {
 				continue
@@ -253,22 +344,12 @@ xlsx_open_ctx :: proc(
 				if skip_hidden_sheets && ref.state != .Visible {
 					continue
 				}
-				rels_path := xlsx_rels_path_for(ref.target, allocator) or_return
-				defer delete(rels_path, allocator)
-				srels_entry, has_srels := zip_find(&ctx.z, rels_path)
+				srels := make([dynamic]Xlsx_Sheet_Rel, allocator)
+				defer xlsx_destroy_sheet_rels(&srels, allocator)
+				has_srels, sr_tol := xlsx_load_sheet_rels(&ctx.z, ref.target, &ctx.entry_buf, &srels, opts.budget, &ctx.inflated_total, ctx.max_depth, ctx.lax_utf8, &ctx.steps, ctx.step_limit, allocator) or_return
 				if !has_srels {
 					continue
 				}
-				srels_bytes := zip_extract(&ctx.z, srels_entry, &ctx.entry_buf, opts.budget, &ctx.inflated_total, allocator) or_return
-				srels := make([dynamic]Xlsx_Sheet_Rel, allocator)
-				defer {
-					for sr in srels {
-						delete(sr.id, allocator)
-						delete(sr.target, allocator)
-					}
-					delete(srels)
-				}
-				sr_tol := xlsx_parse_sheet_rels_xml(srels_bytes, xlsx_dir_of(ref.target), &srels, ctx.max_depth, ctx.lax_utf8, &ctx.steps, ctx.step_limit, allocator) or_return
 				if sr_tol { ctx.tolerated = true }
 				for sr in srels {
 					if sr.kind != .Table {
@@ -379,7 +460,7 @@ xlsx_open_ctx :: proc(
 			found_dn := false
 			sh_buf := make([dynamic]u8, allocator)
 			defer delete(sh_buf)
-			for dn in wb_meta.defined_names {
+			for dn in local_wb_meta.defined_names {
 				if !spell.ascii_eq_fold(dn.name, sopts.sheet) {
 					continue
 				}
@@ -565,45 +646,28 @@ xlsx_parse :: proc(
 		if ws_tol { wb.tolerated = true }
 
 		// Load optional legacy/threaded comments and hyperlink targets linked from this worksheet's `_rels`.
-		srels_path := xlsx_rels_path_for(ref.target, allocator) or_return
-		defer delete(srels_path, allocator)
 		srels := make([dynamic]Xlsx_Sheet_Rel, allocator)
-		defer {
-			for sr in srels {
-				delete(sr.id, allocator)
-				delete(sr.target, allocator)
-			}
-			delete(srels)
-		}
+		defer xlsx_destroy_sheet_rels(&srels, allocator)
 		has_row_bounds := sheet_ptr.row_lo_bound > 0 || sheet_ptr.row_hi_bound > 0
 		has_col_bounds := sheet_ptr.col_offset > 0 || sheet_ptr.col_limit > 0
 		col_lo_i := int(sheet_ptr.col_offset)
 		col_hi_i := col_lo_i + int(sheet_ptr.col_limit) - 1 if sheet_ptr.col_limit > 0 else MAX_SHEET_COLS - 1
-		if srels_entry, has_srels := zip_find(z, srels_path); has_srels {
-			srels_bytes := zip_extract(z, srels_entry, entry_buf, opts.budget, inflated_total, allocator) or_return
-			sr_tol := xlsx_parse_sheet_rels_xml(srels_bytes, xlsx_dir_of(ref.target), &srels, max_depth, lax_utf8, steps, step_limit, allocator) or_return
+		if has_srels, sr_tol := xlsx_load_sheet_rels(z, ref.target, entry_buf, &srels, opts.budget, inflated_total, max_depth, lax_utf8, steps, step_limit, allocator) or_return; has_srels {
 			if sr_tol { wb.tolerated = true }
 			for sr in srels {
 				if sr.kind != .Comments && sr.kind != .Threaded_Comments {
 					continue
 				}
-				ce, has_ce := zip_find(z, sr.target)
-				if !has_ce {
-					continue
-				}
-				cbytes := zip_extract(z, ce, entry_buf, opts.budget, inflated_total, allocator) or_return
 				items := make([dynamic]Xlsx_Comment_Item, allocator)
 				defer {
 					for it in items { delete(it.text, allocator) }
 					delete(items)
 				}
-				if sr.kind == .Comments {
-					ct_ok := xlsx_parse_comments_xml(cbytes, &items, opts.budget, max_depth, lax_utf8, steps, step_limit, allocator) or_return
-					if ct_ok { wb.tolerated = true }
-				} else {
-					ct_ok := xlsx_parse_threaded_comments_xml(cbytes, &items, opts.budget, max_depth, lax_utf8, steps, step_limit, allocator) or_return
-					if ct_ok { wb.tolerated = true }
+				found_c, ct_ok := xlsx_load_comments_part(z, sr, entry_buf, &items, opts.budget, inflated_total, max_depth, lax_utf8, steps, step_limit, allocator) or_return
+				if !found_c {
+					continue
 				}
+				if ct_ok { wb.tolerated = true }
 				for it in items {
 					if has_row_bounds && (it.row < sheet_ptr.row_lo_bound || (sheet_ptr.row_hi_bound > 0 && it.row > sheet_ptr.row_hi_bound)) {
 						continue

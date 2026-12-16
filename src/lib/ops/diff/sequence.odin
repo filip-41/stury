@@ -126,11 +126,6 @@ Gumtree_Scratch :: struct {
 	stamp:       [dynamic]int,
 	counts:      [dynamic]int,
 	touched:     [dynamic]int,
-	cand_p:      [dynamic]int,
-	cand_q:      [dynamic]int,
-	tails:       [dynamic]int,
-	prev_k:      [dynamic]int,
-	out_k:       [dynamic]int,
 	hist:        Hist_Scratch,
 }
 
@@ -161,7 +156,7 @@ sequence_edits :: proc(
 		if myers_edits(d, xs, ys, nil, nil, rem, add, d.opts.max_edits, depth + 1) {
 			return rem, add, {}, false, true, nil
 		}
-		if d.scratch_gate.failed {
+		if d.scratch_gate.refused {
 			return nil, nil, {}, false, false, .Out_Of_Memory
 		}
 		return nil, nil, {}, false, false, nil
@@ -174,7 +169,7 @@ sequence_edits :: proc(
 		if myers_edits(d, xs, ys, nil, nil, rem, add, sparse_cap, depth + 1) {
 			return rem, add, {}, false, true, nil
 		}
-		if d.scratch_gate.failed {
+		if d.scratch_gate.refused {
 			return nil, nil, {}, false, false, .Out_Of_Memory
 		}
 		if d.too_deep || d.work <= 0 || (d.explicit_max_edits && d.opts.max_edits <= SPARSE_MYERS_CAP) {
@@ -230,7 +225,7 @@ sequence_align :: proc(
 			hy[j] = h if h != 0 else hash_node(d, 1, y, depth + 1)
 		}
 	}
-	if d.scratch_gate.failed {
+	if d.scratch_gate.refused {
 		return {}, false, .Out_Of_Memory
 	}
 	if d.too_deep {
@@ -239,7 +234,7 @@ sequence_align :: proc(
 
 	if !is_large {
 		if !myers_subspan(d, xs, ys, hx, hy, &res, 0, len(xs), 0, len(ys), d.opts.max_edits, depth + 1) {
-			if d.scratch_gate.failed {
+			if d.scratch_gate.refused {
 				return {}, false, .Out_Of_Memory
 			}
 			return {}, false, nil
@@ -267,7 +262,7 @@ sequence_align :: proc(
 		res.pair_x[y1] = x1
 		res.exact[y1] = true
 	}
-	if d.scratch_gate.failed {
+	if d.scratch_gate.refused {
 		return {}, false, .Out_Of_Memory
 	}
 	if d.work <= 0 || d.too_deep {
@@ -282,7 +277,7 @@ sequence_align :: proc(
 			if myers_subspan(d, xs, ys, hx, hy, &res, x0, x1, y0, y1, sparse_cap, depth + 1) {
 				ran_sparse = true
 			} else {
-				if d.scratch_gate.failed {
+				if d.scratch_gate.refused {
 					return {}, false, .Out_Of_Memory
 				}
 				if d.too_deep || d.work <= 0 || (d.explicit_max_edits && d.opts.max_edits <= SPARSE_MYERS_CAP) {
@@ -299,7 +294,7 @@ sequence_align :: proc(
 
 	if !ran_sparse {
 		anc_ok := histogram_align(d, xs, ys, hx, hy, nil, nil, x0, x1, y0, y1, depth + 1, true, &res, &gt.hist) or_return
-		if d.scratch_gate.failed {
+		if d.scratch_gate.refused {
 			return {}, false, .Out_Of_Memory
 		}
 		if !anc_ok || d.too_deep {
@@ -327,7 +322,7 @@ sequence_align :: proc(
 	}
 
 	gumtree_recover(d, xs, ys, depth + 1, for_patch, &res, &gt) or_return
-	if d.scratch_gate.failed {
+	if d.scratch_gate.refused {
 		return {}, false, .Out_Of_Memory
 	}
 	if d.too_deep || d.work <= 0 {
@@ -439,7 +434,7 @@ myers_edits :: proc(
 		for x0 < x1 && y0 < y1 && seq_same(&s, x1 - 1, y1 - 1) {
 			x1, y1 = x1 - 1, y1 - 1
 		}
-		if d.scratch_gate.failed || d.work <= 0 || d.too_deep {
+		if d.scratch_gate.refused || d.work <= 0 || d.too_deep {
 			return false
 		}
 		switch {
@@ -464,7 +459,7 @@ myers_edits :: proc(
 				return false
 			}
 			mx, my, mid_ok := seq_middle(&s, x0, x1, y0, y1)
-			if d.scratch_gate.failed || d.too_deep || !mid_ok {
+			if d.scratch_gate.refused || d.too_deep || !mid_ok {
 				return false
 			}
 			stack[sp] = {x0 = mx, x1 = x1, y0 = my, y1 = y1}
@@ -536,7 +531,7 @@ seq_middle :: proc(s: ^Sequence, x0, x1, y0, y1: int) -> (x, y: int, ok: bool) #
 	f, b, at := s.forward, s.backward, s.from
 	f[at + 1], b[at + 1] = 0, 0
 	for d in 0 ..= most {
-		if s.d.work <= 0 || s.d.scratch_gate.failed || s.d.too_deep {
+		if s.d.work <= 0 || s.d.scratch_gate.refused || s.d.too_deep {
 			return 0, 0, false
 		}
 		for k := -d; k <= d; k += 2 {
@@ -681,7 +676,7 @@ histogram_align :: proc(
 	}
 
 	for len(hs.spans) > 0 {
-		if d.scratch_gate.failed {
+		if d.scratch_gate.refused {
 			return false, .Out_Of_Memory
 		}
 		if d.work <= 0 || d.too_deep {
@@ -697,7 +692,7 @@ histogram_align :: proc(
 			sx1, sy1 = sx1 - 1, sy1 - 1
 			mark_anchor(res, ix, iy, sx1, sy1, exact_eq)
 		}
-		if d.scratch_gate.failed {
+		if d.scratch_gate.refused {
 			return false, .Out_Of_Memory
 		}
 		if d.work <= 0 || d.too_deep {
@@ -709,7 +704,7 @@ histogram_align :: proc(
 		}
 		if exact_eq && nx <= HIGH_FANOUT_CUTOFF && ny <= HIGH_FANOUT_CUTOFF {
 			if !myers_subspan(d, xs, ys, hx, hy, res, sx0, sx1, sy0, sy1, nx + ny, depth) {
-				if d.scratch_gate.failed {
+				if d.scratch_gate.refused {
 					return false, .Out_Of_Memory
 				}
 				return false, nil
@@ -743,15 +738,9 @@ histogram_align :: proc(
 				}
 				continue
 			}
-			b := &hs.buckets[slot]
+			hash_bucket_insert(hs.buckets[:cap_b], hs.next_x[:], slot, found, h, p)
 			if !found {
-				b^ = {hash = h, first_x = p, first_y = -1, count_x = 1}
-				hs.next_x[p] = -1
 				append(&hs.used_slots, slot) or_return
-			} else {
-				hs.next_x[p] = b.first_x
-				b.first_x = p
-				b.count_x += 1
 			}
 		}
 
@@ -866,7 +855,7 @@ histogram_align :: proc(
 				}
 			}
 		}
-		if d.scratch_gate.failed {
+		if d.scratch_gate.refused {
 			return false, .Out_Of_Memory
 		}
 		if d.work <= 0 || d.too_deep {
@@ -946,7 +935,7 @@ hash_bucket_probe :: proc(
 			if !exact_eq || vals_equal_exact(d, get_a(ctx, b.first_x), node_b, depth, SA, SB) {
 				return slot, true, nil
 			}
-			if d.scratch_gate.failed {
+			if d.scratch_gate.refused {
 				return -1, false, .Out_Of_Memory
 			}
 			if d.too_deep {
@@ -958,6 +947,26 @@ hash_bucket_probe :: proc(
 			}
 		}
 		slot = (slot + 1) & int(mask)
+	}
+}
+
+@(private)
+hash_bucket_insert :: #force_inline proc "contextless" (
+	buckets: []Hash_Bucket,
+	next_x: []int,
+	slot: int,
+	found: bool,
+	h: u64,
+	idx: int,
+) #no_bounds_check {
+	b := &buckets[slot]
+	if !found {
+		b^ = {hash = h, first_x = idx, first_y = -1, count_x = 1}
+		next_x[idx] = -1
+	} else {
+		next_x[idx] = b.first_x
+		b.first_x = idx
+		b.count_x += 1
 	}
 }
 
@@ -1002,15 +1011,7 @@ match_exact_moves :: proc(
 		if slot < 0 || d.too_deep || d.work <= 0 {
 			continue
 		}
-		b := &buckets[slot]
-		if !found {
-			b^ = {hash = hx[i], first_x = i, count_x = 1}
-			next_x[i] = -1
-		} else {
-			next_x[i] = b.first_x
-			b.first_x = i
-			b.count_x += 1
-		}
+		hash_bucket_insert(buckets, next_x, slot, found, hx[i], i)
 	}
 
 	for j in 0 ..< len(ys) {
@@ -1059,11 +1060,6 @@ gumtree_recover :: proc(
 	gt.stamp.allocator = d.scratch
 	gt.counts.allocator = d.scratch
 	gt.touched.allocator = d.scratch
-	gt.cand_p.allocator = d.scratch
-	gt.cand_q.allocator = d.scratch
-	gt.tails.allocator = d.scratch
-	gt.prev_k.allocator = d.scratch
-	gt.out_k.allocator = d.scratch
 
 	i, j := 0, 0
 	for i < len(xs) || j < len(ys) {
@@ -1092,7 +1088,7 @@ gumtree_recover :: proc(
 		}
 		if len(gt.rem_x) > 0 && len(gt.rem_y) > 0 {
 			recover_gap(d, xs, ys, gt.rem_x[:], gt.rem_y[:], depth, res, gt) or_return
-			if d.scratch_gate.failed || d.too_deep || d.work <= 0 {
+			if d.scratch_gate.refused || d.too_deep || d.work <= 0 {
 				return nil
 			}
 		}
@@ -1125,7 +1121,7 @@ recover_gap :: proc(
 
 	if nx_c >= 1 && ny_c >= 1 && (nx_c >= 2 || ny_c >= 2) && depth + 1 < d.opts.max_depth {
 		recover_lcse(d, xs, ys, rem_x, rem_y, depth, res, gt) or_return
-		if d.scratch_gate.failed || d.too_deep || d.work <= 0 {
+		if d.scratch_gate.refused || d.too_deep || d.work <= 0 {
 			return nil
 		}
 	}
@@ -1154,7 +1150,7 @@ recover_gap :: proc(
 				} else {
 					recover_unique_type(d, xs, ys, rem_x[lo_p:p], rem_y[lo_q:q], res)
 				}
-				if d.scratch_gate.failed || d.too_deep || d.work <= 0 {
+				if d.scratch_gate.refused || d.too_deep || d.work <= 0 {
 					return nil
 				}
 			}
@@ -1205,7 +1201,7 @@ collect_child_sigs :: proc(
 		kh := u64(0x517CC1B727220A95) ~ d.opts.seed
 		if is_obj {
 			mk, mok := member_key_hash(d, side, c, kn, grouped, plain_doc)
-			if d.scratch_gate.failed {
+			if d.scratch_gate.refused {
 				return .Out_Of_Memory
 			}
 			if mok {
@@ -1216,7 +1212,7 @@ collect_child_sigs :: proc(
 		vh := d.hashes[side][vn]
 		if vh == 0 {
 			vh = hash_node(d, side, vn, depth + 1)
-			if d.scratch_gate.failed {
+			if d.scratch_gate.refused {
 				return .Out_Of_Memory
 			}
 			if d.too_deep {
@@ -1405,22 +1401,23 @@ recover_lcse :: proc(
 		}
 	}
 
-	clear(&gt.cand_p)
-	clear(&gt.cand_q)
+	hs := &gt.hist
+	clear(&hs.cand_p)
+	clear(&hs.cand_q)
 	for q in 0 ..< ny {
 		p := gt.best_x[q].partner
 		if p >= 0 && gt.best_y[p].partner == q {
-			append(&gt.cand_p, p) or_return
-			append(&gt.cand_q, q) or_return
+			append(&hs.cand_p, p) or_return
+			append(&hs.cand_q, q) or_return
 		}
 	}
-	if len(gt.cand_p) == 0 {
+	if len(hs.cand_p) == 0 {
 		return nil
 	}
 
-	lis_indices(gt.cand_p[:], &gt.tails, &gt.prev_k, &gt.out_k) or_return
-	for k in gt.out_k {
-		xi, yj := rem_x[gt.cand_p[k]], rem_y[gt.cand_q[k]]
+	lis_indices(hs.cand_p[:], &hs.tails, &hs.prev_k, &hs.out_k) or_return
+	for k in hs.out_k {
+		xi, yj := rem_x[hs.cand_p[k]], rem_y[hs.cand_q[k]]
 		res.pair_y[xi] = yj
 		res.pair_x[yj] = xi
 		res.exact[yj] = false
@@ -1457,7 +1454,7 @@ struct_hash :: proc(d: ^Differ, side: int, node: tape.Node_Index) -> u64 #no_bou
 		}
 		if is_obj {
 			kh, mok := member_key_hash(d, side, c, kn, grouped, plain_doc)
-			if d.scratch_gate.failed {
+			if d.scratch_gate.refused {
 				return 1
 			}
 			if !mok {
@@ -1491,13 +1488,13 @@ recover_lcss :: proc(
 	}
 	for xi, p in rem_x {
 		gt.sh_x[p] = struct_hash(d, 0, xs[xi])
-		if d.scratch_gate.failed {
+		if d.scratch_gate.refused {
 			return .Out_Of_Memory
 		}
 	}
 	for yj, q in rem_y {
 		gt.sh_y[q] = struct_hash(d, 1, ys[yj])
-		if d.scratch_gate.failed {
+		if d.scratch_gate.refused {
 			return .Out_Of_Memory
 		}
 	}

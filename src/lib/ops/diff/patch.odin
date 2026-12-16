@@ -205,7 +205,7 @@ diff_to_patch :: proc(a, b: ^tape.Document, opts := Options{}, allocator := cont
 		append(&stack, Patch_Task{kind = .Diff, a = val_node(ra), b = val_node(rb), depth = 0}) or_return
 
 		patch_loop: for len(stack) > 0 {
-			if d.scratch_gate.failed {
+			if d.scratch_gate.refused {
 				return {}, .Out_Of_Memory
 			}
 			if d.too_deep || d.truncated {
@@ -230,7 +230,7 @@ diff_to_patch :: proc(a, b: ^tape.Document, opts := Options{}, allocator := cont
 				}
 				if ca != .Array && ca != .Object {
 					if !scalars_equal(&d, na.node, nb.node, ca, 0, 1) {
-						if d.scratch_gate.failed {
+						if d.scratch_gate.refused {
 							return {}, .Out_Of_Memory
 						}
 						emit_raw_op(&d, &sink, .Replace, {}, nb, u32(depth)) or_return
@@ -239,7 +239,7 @@ diff_to_patch :: proc(a, b: ^tape.Document, opts := Options{}, allocator := cont
 				}
 				if depth >= d.opts.max_depth {
 					if !vals_equal_exact(&d, na, nb, depth, 0, 1) {
-						if d.scratch_gate.failed {
+						if d.scratch_gate.refused {
 							return {}, .Out_Of_Memory
 						}
 						if d.too_deep {
@@ -252,7 +252,7 @@ diff_to_patch :: proc(a, b: ^tape.Document, opts := Options{}, allocator := cont
 				if vals_equal(&d, na, nb, depth) {
 					continue
 				}
-				if d.scratch_gate.failed {
+				if d.scratch_gate.refused {
 					return {}, .Out_Of_Memory
 				}
 				if d.too_deep {
@@ -267,12 +267,12 @@ diff_to_patch :: proc(a, b: ^tape.Document, opts := Options{}, allocator := cont
 		}
 	}
 
-	if d.scratch_gate.failed {
+	if d.scratch_gate.refused {
 		return {}, .Out_Of_Memory
 	}
 	if !d.too_deep && !d.truncated && sink.has_rem && sink.has_add {
 		collapse_cross_moves(&d, &sink) or_return
-		if d.scratch_gate.failed {
+		if d.scratch_gate.refused {
 			return {}, .Out_Of_Memory
 		}
 	}
@@ -767,7 +767,6 @@ can_defer_arr_remove :: proc "contextless" (
 	if path_has_index(r_parent) || steps_has_prefix(a_path, r_parent) {
 		return false
 	}
-	plen := len(r_parent)
 	for k in lo ..< hi {
 		if budget^ <= 0 {
 			return false
@@ -777,53 +776,47 @@ can_defer_arr_remove :: proc "contextless" (
 		if op.dead {
 			continue
 		}
-		op_path := op_steps(pool, op.path_off, op.path_len)
-		if steps_has_prefix(op_path, r_parent) {
-			if len(op_path) == plen {
-				return false
-			}
-			iv, is_idx := op_path[plen].(tape.Index)
-			if !is_idx || int(iv) < idx_r || op.op == .Add || op.op == .Move {
-				return false
-			}
+		if path_blocks_remove(op_steps(pool, op.path_off, op.path_len), r_parent, idx_r, op.op == .Add || op.op == .Move) {
+			return false
 		}
-		if op.op == .Move {
-			op_from := op_steps(pool, op.from_off, op.from_len)
-			if steps_has_prefix(op_from, r_parent) {
-				if len(op_from) == plen {
-					return false
-				}
-				iv, is_idx := op_from[plen].(tape.Index)
-				if !is_idx || int(iv) < idx_r {
-					return false
-				}
-			}
+		if op.op == .Move && path_blocks_remove(op_steps(pool, op.from_off, op.from_len), r_parent, idx_r, false) {
+			return false
 		}
 	}
 	return true
 }
 
 @(private = "file")
+path_blocks_remove :: #force_inline proc "contextless" (path, parent: []tape.Step, idx_r: int, block_add_move: bool) -> bool #no_bounds_check {
+	if !steps_has_prefix(path, parent) {
+		return false
+	}
+	if len(path) == len(parent) {
+		return true
+	}
+	iv, is_idx := path[len(parent)].(tape.Index)
+	return !is_idx || int(iv) < idx_r || block_add_move
+}
+
+@(private = "file")
+shift_step_at :: #force_inline proc "contextless" (path, prefix: []tape.Step, min_idx, delta: int) #no_bounds_check {
+	if steps_has_prefix(path, prefix) && len(path) > len(prefix) {
+		if iv, is_idx := path[len(prefix)].(tape.Index); is_idx && int(iv) >= min_idx {
+			path[len(prefix)] = tape.Index(int(iv) + delta)
+		}
+	}
+}
+
+@(private = "file")
 shift_arr_indices :: proc "contextless" (raw_ops: []Raw_Op, pool: []tape.Step, lo, hi: int, prefix: []tape.Step, min_idx, delta: int) #no_bounds_check {
-	plen := len(prefix)
 	for k in lo ..< hi {
 		op := raw_ops[k]
 		if op.dead {
 			continue
 		}
-		op_path := op_steps(pool, op.path_off, op.path_len)
-		if steps_has_prefix(op_path, prefix) && len(op_path) > plen {
-			if iv, is_idx := op_path[plen].(tape.Index); is_idx && int(iv) >= min_idx {
-				op_path[plen] = tape.Index(int(iv) + delta)
-			}
-		}
+		shift_step_at(op_steps(pool, op.path_off, op.path_len), prefix, min_idx, delta)
 		if op.op == .Move {
-			op_from := op_steps(pool, op.from_off, op.from_len)
-			if steps_has_prefix(op_from, prefix) && len(op_from) > plen {
-				if iv, is_idx := op_from[plen].(tape.Index); is_idx && int(iv) >= min_idx {
-					op_from[plen] = tape.Index(int(iv) + delta)
-				}
-			}
+			shift_step_at(op_steps(pool, op.from_off, op.from_len), prefix, min_idx, delta)
 		}
 	}
 }
@@ -870,7 +863,7 @@ collapse_cross_moves :: proc(d: ^Differ, sink: ^Patch_Sink) -> Error #no_bounds_
 
 	for r in rem_idxs {
 		raw_ops[r].hash = hash_val(d, 0, raw_ops[r].a_val, int(raw_ops[r].depth))
-		if d.scratch_gate.failed {
+		if d.scratch_gate.refused {
 			return .Out_Of_Memory
 		}
 		if d.too_deep {
@@ -880,7 +873,7 @@ collapse_cross_moves :: proc(d: ^Differ, sink: ^Patch_Sink) -> Error #no_bounds_
 	}
 	for a in add_idxs {
 		raw_ops[a].hash = hash_val(d, 1, raw_ops[a].b_val, int(raw_ops[a].depth))
-		if d.scratch_gate.failed {
+		if d.scratch_gate.refused {
 			return .Out_Of_Memory
 		}
 		if d.too_deep {
@@ -911,15 +904,7 @@ collapse_cross_moves :: proc(d: ^Differ, sink: ^Patch_Sink) -> Error #no_bounds_
 		if slot < 0 || d.too_deep || d.work <= 0 {
 			continue
 		}
-		b := &buckets[slot]
-		if !found {
-			b^ = {hash = ro.hash, first_x = ri, count_x = 1}
-			next_r[ri] = -1
-		} else {
-			next_r[ri] = b.first_x
-			b.first_x = ri
-			b.count_x += 1
-		}
+		hash_bucket_insert(buckets, next_r, slot, found, ro.hash, ri)
 	}
 
 	Move_Pair :: struct {

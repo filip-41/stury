@@ -104,65 +104,9 @@ lazy_closure_of :: proc(c: ^Lazy_Cache, w: ^Lazy_Work, l: ^Lazy_Dfa, pc, before,
 	if span, seen := c.closures[key]; seen {
 		return c.closure_buf[span[0]:span[0] + span[1]], true
 	}
-	insts := l.insts
 	c.walk += 1
-	walk := c.walk
 	off := u32(len(c.closure_buf))
-	take :: #force_inline proc(c: ^Lazy_Cache, w: ^Lazy_Work, walk: u32, it: i32) -> bool {
-		if w.item_seen[it] != walk {
-			w.item_seen[it] = walk
-			return gate_append(&c.closure_buf, u32(it))
-		}
-		return true
-	}
-	clear(&w.todo)
-	append(&w.todo, pc)
-	if w.gate.failed {
-		return nil, false
-	}
-	for len(w.todo) > 0 {
-		at := pop(&w.todo)
-		if at >= len(insts) {
-			take(c, w, walk, l.base[at - len(insts)]) or_return
-			continue
-		}
-		if w.pc_seen[at] == walk {
-			continue
-		}
-		w.pc_seen[at] = walk
-		ins := insts[at]
-		#partial switch ins.op {
-		case .Match, .Str, .Class, .Any, .Any_All, .Char_Fold, .Look_End:
-			take(c, w, walk, l.base[at]) or_return
-		case .Assert:
-			if holds(Assert_Kind(ins.a), before, after) {
-				append(&w.todo, at + 1)
-			}
-		case .Split:
-			append(&w.todo, int(ins.b), int(ins.a))
-		case .Split_Head:
-			append(&w.todo, int(ins.b), at + 1)
-		case .Jmp:
-			append(&w.todo, int(ins.a))
-		case .Look:
-			append(&w.todo, int(ins.b) + 1)
-		case .Save, .Set, .Unset, .Check:
-			append(&w.todo, at + 1)
-		case .Rep:
-			take(c, w, walk, l.base[at]) or_return
-			if ins.a == 0 {
-				append(&w.todo, at + 2)
-			}
-		case .Rep_Lazy:
-			append(&w.todo, len(insts) + at)
-			if ins.a == 0 {
-				append(&w.todo, at + 2)
-			}
-		}
-		if w.gate.failed {
-			return nil, false
-		}
-	}
+	closure_walk(l.insts, l.base, pc, before, after, c.walk, w.pc_seen, w.item_seen, &w.todo, &c.closure_buf, true, gate = w.gate) or_return
 	n := u32(len(c.closure_buf)) - off
 	c.closures[key] = {off, n}
 	if w.gate.failed || gate_failed(context.allocator) {
@@ -173,28 +117,15 @@ lazy_closure_of :: proc(c: ^Lazy_Cache, w: ^Lazy_Work, l: ^Lazy_Dfa, pc, before,
 
 @(private = "file", require_results)
 lazy_expand :: proc(c: ^Lazy_Cache, w: ^Lazy_Work, l: ^Lazy_Dfa, threads: []u32, before, after: int) -> (matched, ok: bool) {
-	n := len(l.items)
-	c.stamp += 1
-	stamp := c.stamp
-	clear(&w.reached)
-	for x in threads {
-		if int(x) < n {
-			if w.in_set[x] != stamp {
-				w.in_set[x] = stamp
-				append(&w.reached, x)
-			}
-			continue
-		}
-		reach := lazy_closure_of(c, w, l, int(x) - n, before, after) or_return
-		for it in reach {
-			if l.items[it].atom == MATCH_ITEM {
-				matched = true
-			} else if w.in_set[it] != stamp {
-				w.in_set[it] = stamp
-				append(&w.reached, it)
-			}
-		}
+	Lazy_Expand_Ctx :: struct {
+		c: ^Lazy_Cache,
+		w: ^Lazy_Work,
+		l: ^Lazy_Dfa,
 	}
+	c.stamp += 1
+	matched = expand_threads(l.items, w.in_set, c.stamp, &w.reached, threads, before, after, false, Lazy_Expand_Ctx{c, w, l}, proc(ctx: Lazy_Expand_Ctx, pc, before, after: int) -> ([]u32, bool) {
+		return lazy_closure_of(ctx.c, ctx.w, ctx.l, pc, before, after)
+	}) or_return
 	return matched, !w.gate.failed
 }
 

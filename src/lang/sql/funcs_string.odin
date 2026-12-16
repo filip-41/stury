@@ -109,7 +109,7 @@ eval_string_func :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 			if start_0 >= total {
 				return query.text_borrowed(""), true
 			}
-			lo_b, hi_b := rune_byte_range(txt, int(start_0), int(total))
+			lo_b, hi_b := query.rune_byte_range(txt, int(start_0), int(total))
 			out, st := query.text_value(h, txt[lo_b:hi_b])
 			if st != .Ok { return ec_fail_heap(ec) }
 			return out, true
@@ -131,7 +131,7 @@ eval_string_func :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 		}
 		avail := total - start_0
 		end_0 := start_0 + min(take, avail)
-		lo_b, hi_b := rune_byte_range(txt, int(start_0), int(end_0))
+		lo_b, hi_b := query.rune_byte_range(txt, int(start_0), int(end_0))
 		out, st := query.text_value(h, txt[lo_b:hi_b])
 		if st != .Ok { return ec_fail_heap(ec) }
 		return out, true
@@ -256,11 +256,9 @@ eval_string_func :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 		if query.type_of(sv) != .String || query.type_of(ov) != .String || query.type_of(nv) != .String {
 			return ec_fail(ec, .Failed, "REPLACE requires string operands")
 		}
-		src_s, old_s, new_s := query.text_of(sv), query.text_of(ov), query.text_of(nv)
-		if old_s == "" {
-			return query.retain(sv), true
-		}
-		return eval_replace_checked(ec, sv, src_s, old_s, new_s)
+		out, st := query.replace_literal(h, sv, query.text_of(ov), query.text_of(nv))
+		if st != .Ok { return ec_fail_heap(ec) }
+		return out, true
 
 	case .Split_Part:
 		sv, ok1 := eval_expr(ec, e.list[0])
@@ -360,7 +358,7 @@ eval_string_func :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 				hi_r = int(total)
 			}
 		}
-		lo_b, hi_b := rune_byte_range(txt, lo_r, hi_r)
+		lo_b, hi_b := query.rune_byte_range(txt, lo_r, hi_r)
 		out, st := query.text_value(h, txt[lo_b:hi_b])
 		if st != .Ok { return ec_fail_heap(ec) }
 		return out, true
@@ -384,74 +382,4 @@ eval_string_func :: proc(ec: ^Eval_Ctx, e: ^Expr) -> (query.Value, bool) {
 		return query.int_value(i64(utf8.rune_count_in_string(hay[:pos])) + 1), true
 	}
 	return ec_fail(ec, .Failed, "unexpected function call")
-}
-
-// Memory-budget-checked, overflow-safe `REPLACE(src, old, new)` using `strings.Builder`.
-@(private = "file")
-eval_replace_checked :: proc(ec: ^Eval_Ctx, orig_val: query.Value, src_s, old_s, new_s: string) -> (query.Value, bool) {
-	first := strings.index(src_s, old_s)
-	if first < 0 {
-		return query.retain(orig_val), true
-	}
-	h := ec.h
-	sb, berr := strings.builder_make(0, len(src_s), query.heap_allocator(h))
-	if berr != nil {
-		return ec_fail(ec, .Exceeded, "memory budget exceeded")
-	}
-	defer strings.builder_destroy(&sb)
-
-	rem := src_s
-	pos := first
-	for pos >= 0 {
-		if !tick_step(ec) {
-			return query.ABSENT, false
-		}
-		if pos > 0 {
-			if _, werr := strings.write_string(&sb, rem[:pos]); werr != .None {
-				return ec_fail(ec, .Exceeded, "memory budget exceeded")
-			}
-		}
-		if len(new_s) > 0 {
-			// Guard against integer overflow in builder length on 32-bit/Wasm targets.
-			if len(new_s) > max(int) - strings.builder_len(sb) {
-				return ec_fail(ec, .Exceeded, "memory budget exceeded")
-			}
-			if _, werr := strings.write_string(&sb, new_s); werr != .None {
-				return ec_fail(ec, .Exceeded, "memory budget exceeded")
-			}
-		}
-		rem = rem[pos + len(old_s):]
-		pos = strings.index(rem, old_s)
-	}
-	if len(rem) > 0 {
-		if _, werr := strings.write_string(&sb, rem); werr != .None {
-			return ec_fail(ec, .Exceeded, "memory budget exceeded")
-		}
-	}
-	out, st := query.text_value(h, strings.to_string(sb))
-	if st != .Ok {
-		return ec_fail_heap(ec)
-	}
-	return out, true
-}
-
-@(private = "file")
-rune_byte_range :: proc(s: string, lo_r, hi_r: int) -> (lo_b, hi_b: int) {
-	idx := 0
-	lo_b = len(s)
-	hi_b = len(s)
-	for _, off in s {
-		if idx == lo_r {
-			lo_b = off
-		}
-		if idx == hi_r {
-			hi_b = off
-			return lo_b, hi_b
-		}
-		idx += 1
-	}
-	if idx == lo_r {
-		lo_b = len(s)
-	}
-	return lo_b, len(s)
 }

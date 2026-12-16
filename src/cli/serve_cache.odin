@@ -616,6 +616,36 @@ s3_insert :: proc(s: ^S3_State, n: ^S3_Link, seeded_hash: u64) {
 }
 
 @(private = "file", optimization_mode = "favor_size")
+s3_release_list :: proc(head: ^S3_Link, release_fn: proc(^S3_Link)) {
+	for cur := head; cur != nil; {
+		nxt := cur.next
+		cur.prev, cur.next, cur.queue = nil, nil, .None
+		release_fn(cur)
+		cur = nxt
+	}
+}
+
+@(private = "file", optimization_mode = "favor_size")
+s3_locked_get :: proc(
+	lock: ^sync.Mutex,
+	table: ^S3_Hash_Table,
+	hits, misses: ^u64,
+	enabled: bool,
+	hash: u64,
+	match: S3_Match_Proc,
+	ctx: rawptr,
+) -> rawptr {
+	sync.mutex_guard(lock)
+	if enabled {
+		if ptr := s3_table_find(table, hash, match, ctx); ptr != nil {
+			return s3_cache_hit((^S3_Link)(ptr), hits)
+		}
+	}
+	misses^ += 1
+	return nil
+}
+
+@(private = "file", optimization_mode = "favor_size")
 s3_cache_drain :: proc(s: ^S3_State, lock: ^sync.Mutex, release_fn: proc(^S3_Link), extra_table: ^S3_Hash_Table = nil) {
 	sync.mutex_lock(lock)
 	small_cur := s.small.head
@@ -629,14 +659,8 @@ s3_cache_drain :: proc(s: ^S3_State, lock: ^sync.Mutex, release_fn: proc(^S3_Lin
 	s3_state_destroy(s)
 	sync.mutex_unlock(lock)
 
-	for head in ([2]^S3_Link{small_cur, main_cur}) {
-		for cur := head; cur != nil; {
-			nxt := cur.next
-			cur.prev, cur.next, cur.queue = nil, nil, .None
-			release_fn(cur)
-			cur = nxt
-		}
-	}
+	s3_release_list(small_cur, release_fn)
+	s3_release_list(main_cur, release_fn)
 }
 
 // ---- Compiled program cache (`Serve_Cache`)
@@ -708,38 +732,22 @@ key_match_proc :: proc(ptr: rawptr, ctx: rawptr) -> bool {
 
 @(private, optimization_mode = "favor_size")
 serve_cache_get :: proc(c: ^Serve_Cache, kind: Serve_Cache_Kind, opts_key, source: string) -> (^Serve_Cache_Entry, bool) {
-	if c.s3.max_entries <= 0 {
-		sync.mutex_guard(&c.lock)
-		c.misses += 1
-		return nil, false
-	}
-	sh := serve_prog_seeded_hash(c.s3.seed, kind, opts_key, source)
+	enabled := c.s3.max_entries > 0
+	sh := serve_prog_seeded_hash(c.s3.seed, kind, opts_key, source) if enabled else 0
 	fctx := Prog_Find_Ctx{kind = kind, opts_key = opts_key, source = source}
-	sync.mutex_guard(&c.lock)
-	if ptr := s3_table_find(&c.s3.by_entry, sh, prog_match_proc, &fctx); ptr != nil {
-		return (^Serve_Cache_Entry)(s3_cache_hit((^S3_Link)(ptr), &c.hits)), true
-	}
-	c.misses += 1
-	return nil, false
+	ptr := s3_locked_get(&c.lock, &c.s3.by_entry, &c.hits, &c.misses, enabled, sh, prog_match_proc, &fctx)
+	return (^Serve_Cache_Entry)(ptr), ptr != nil
 }
 
 // Looks up a live cached entry by its 16-hex-char handle returned by `op: "compile"`.
 @(private, optimization_mode = "favor_size")
 serve_cache_get_by_key :: proc(c: ^Serve_Cache, key_hex: string) -> (^Serve_Cache_Entry, bool) {
 	key_id, valid_hex := parse_hex_u64(key_hex)
-	if c.s3.max_entries <= 0 || !valid_hex {
-		sync.mutex_guard(&c.lock)
-		c.misses += 1
-		return nil, false
-	}
-	kh := serve_u64_seeded_hash(c.s3.seed, key_id)
+	enabled := c.s3.max_entries > 0 && valid_hex
+	kh := serve_u64_seeded_hash(c.s3.seed, key_id) if enabled else 0
 	fctx := Key_Find_Ctx{key_id = key_id, key_hex = key_hex}
-	sync.mutex_guard(&c.lock)
-	if ptr := s3_table_find(&c.by_key, kh, key_match_proc, &fctx); ptr != nil {
-		return (^Serve_Cache_Entry)(s3_cache_hit((^S3_Link)(ptr), &c.hits)), true
-	}
-	c.misses += 1
-	return nil, false
+	ptr := s3_locked_get(&c.lock, &c.by_key, &c.hits, &c.misses, enabled, kh, key_match_proc, &fctx)
+	return (^Serve_Cache_Entry)(ptr), ptr != nil
 }
 
 // Inserts `e` (caller holds refcount=1) into `c` when `max_entries > 0`.
@@ -902,19 +910,11 @@ serve_doc_cache_get_file :: proc(
 	dups: tape.Duplicates,
 	fmt_opts_key: string,
 ) -> (^Serve_Doc_Entry, bool) {
-	if dc.s3.max_entries <= 0 || dc.max_bytes == 0 {
-		sync.mutex_guard(&dc.lock)
-		dc.misses += 1
-		return nil, false
-	}
-	sh := serve_doc_file_seeded_hash(dc.s3.seed, canon_path, mtime_ns, file_size, dev, ino, format_id, dups, fmt_opts_key)
+	enabled := dc.s3.max_entries > 0 && dc.max_bytes > 0
+	sh := serve_doc_file_seeded_hash(dc.s3.seed, canon_path, mtime_ns, file_size, dev, ino, format_id, dups, fmt_opts_key) if enabled else 0
 	fctx := Doc_File_Find_Ctx{canon_path, mtime_ns, file_size, dev, ino, format_id, dups, fmt_opts_key}
-	sync.mutex_guard(&dc.lock)
-	if ptr := s3_table_find(&dc.s3.by_entry, sh, doc_file_match_proc, &fctx); ptr != nil {
-		return (^Serve_Doc_Entry)(s3_cache_hit((^S3_Link)(ptr), &dc.hits)), true
-	}
-	dc.misses += 1
-	return nil, false
+	ptr := s3_locked_get(&dc.lock, &dc.s3.by_entry, &dc.hits, &dc.misses, enabled, sh, doc_file_match_proc, &fctx)
+	return (^Serve_Doc_Entry)(ptr), ptr != nil
 }
 
 @(private, optimization_mode = "favor_size")
@@ -925,19 +925,11 @@ serve_doc_cache_get_content :: proc(
 	dups: tape.Duplicates,
 	fmt_opts_key: string,
 ) -> (^Serve_Doc_Entry, bool) {
-	if dc.s3.max_entries <= 0 || dc.max_bytes == 0 {
-		sync.mutex_guard(&dc.lock)
-		dc.misses += 1
-		return nil, false
-	}
-	sh := serve_doc_content_seeded_hash(dc.s3.seed, raw_bytes, format_id, dups, fmt_opts_key)
+	enabled := dc.s3.max_entries > 0 && dc.max_bytes > 0
+	sh := serve_doc_content_seeded_hash(dc.s3.seed, raw_bytes, format_id, dups, fmt_opts_key) if enabled else 0
 	fctx := Doc_Content_Find_Ctx{raw_bytes, format_id, dups, fmt_opts_key}
-	sync.mutex_guard(&dc.lock)
-	if ptr := s3_table_find(&dc.s3.by_entry, sh, doc_content_match_proc, &fctx); ptr != nil {
-		return (^Serve_Doc_Entry)(s3_cache_hit((^S3_Link)(ptr), &dc.hits)), true
-	}
-	dc.misses += 1
-	return nil, false
+	ptr := s3_locked_get(&dc.lock, &dc.s3.by_entry, &dc.hits, &dc.misses, enabled, sh, doc_content_match_proc, &fctx)
+	return (^Serve_Doc_Entry)(ptr), ptr != nil
 }
 
 // Clones `doc` and `raw_in` onto `ca` into an immutable `Serve_Doc_Entry` with refcount=1.
@@ -1071,12 +1063,7 @@ serve_doc_cache_put :: proc(dc: ^Serve_Doc_Cache, e: ^Serve_Doc_Entry) -> (entry
 		serve_doc_entry_release(e)
 		return duplicate, true
 	}
-	for cur := ev_head; cur != nil; {
-		nxt := cur.next
-		cur.next = nil
-		serve_doc_entry_release((^Serve_Doc_Entry)(cur))
-		cur = nxt
-	}
+	s3_release_list(ev_head, serve_doc_release_link)
 	return e, true
 }
 

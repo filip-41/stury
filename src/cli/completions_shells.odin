@@ -103,23 +103,30 @@ write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 	fmt.sbprintf(&sb, "    %s) COMPREPLY=( $(compgen -f -- \"$cur\") ); return 0 ;;\n", pair_file_pat)
 	strings.write_string(&sb, "  esac\n\n")
 
+	Bash_Val_Case :: struct { flag, var_name: string, ltrim_colon: bool }
+	BASH_VAL_CASES := [?]Bash_Val_Case{
+		{"--from",         "from_formats",     true},
+		{"--to",           "to_formats",       true},
+		{"--compat",       "compats",          false},
+		{"--xml-arrays",   "xml_arrays",       false},
+		{"--xml-mixed",    "xml_mixed",        false},
+		{"--yaml-schema",  "yaml_schemas",     false},
+		{"--dups",         "dups",             false},
+		{"--schema-draft", "drafts",           false},
+		{"--compress",     "compress_modes",   false},
+		{"--decompress",   "decompress_modes", false},
+		{"--encoding",     "encodings",        false},
+		{"--path-out",     "path_outs",        false},
+	}
+
 	// Handle `--flag=value`.
 	strings.write_string(&sb, "  if [[ \"$cur\" == --*=* ]]; then\n")
 	strings.write_string(&sb, "    opt=\"${cur%%=*}\"\n    val=\"${cur#*=}\"\n    local choices=\"\"\n")
 	strings.write_string(&sb, "    case \"$opt\" in\n")
-	strings.write_string(&sb, "      --from) choices=\"$from_formats\" ;;\n")
-	strings.write_string(&sb, "      --to) choices=\"$to_formats\" ;;\n")
+	for vc in BASH_VAL_CASES {
+		fmt.sbprintf(&sb, "      %s) choices=\"$%s\" ;;\n", vc.flag, vc.var_name)
+	}
 	strings.write_string(&sb, "      --report) if [ \"$subcmd\" = \"diff\" ] || { [ \"$subcmd\" = \"schema\" ] && [ \"$schema_verb\" = \"diff\" ]; }; then choices=\"$reports\"; elif [ \"$subcmd\" = \"fmt\" ] || [ \"$subcmd\" = \"edit\" ]; then choices=\"$reports_ci\"; else choices=\"$reports_check\"; fi ;;\n")
-	strings.write_string(&sb, "      --compat) choices=\"$compats\" ;;\n")
-	strings.write_string(&sb, "      --xml-arrays) choices=\"$xml_arrays\" ;;\n")
-	strings.write_string(&sb, "      --xml-mixed) choices=\"$xml_mixed\" ;;\n")
-	strings.write_string(&sb, "      --yaml-schema) choices=\"$yaml_schemas\" ;;\n")
-	strings.write_string(&sb, "      --dups) choices=\"$dups\" ;;\n")
-	strings.write_string(&sb, "      --schema-draft) choices=\"$drafts\" ;;\n")
-	strings.write_string(&sb, "      --compress) choices=\"$compress_modes\" ;;\n")
-	strings.write_string(&sb, "      --decompress) choices=\"$decompress_modes\" ;;\n")
-	strings.write_string(&sb, "      --encoding) choices=\"$encodings\" ;;\n")
-	strings.write_string(&sb, "      --path-out) choices=\"$path_outs\" ;;\n")
 	fmt.sbprintf(&sb, "      %s) COMPREPLY=( $(compgen -d -P \"${{opt}}=\" -- \"$val\") ); return 0 ;;\n", dir_eq_pat)
 	fmt.sbprintf(&sb, "      %s) COMPREPLY=( $(compgen -f -P \"${{opt}}=\" -- \"$val\") ); return 0 ;;\n", file_pat)
 	strings.write_string(&sb, "    esac\n")
@@ -130,19 +137,14 @@ write_completions_bash :: proc(osink: ^Out_Stream, dom: Comp_Domains, alloc: run
 
 	// Handle `--flag value`.
 	strings.write_string(&sb, "  case \"$prev\" in\n")
-	strings.write_string(&sb, "    --from) COMPREPLY=( $(compgen -W \"$from_formats\" -- \"$cur\") ); declare -F __ltrim_colon_completions >/dev/null && __ltrim_colon_completions \"$cur\"; return 0 ;;\n")
-	strings.write_string(&sb, "    --to) COMPREPLY=( $(compgen -W \"$to_formats\" -- \"$cur\") ); declare -F __ltrim_colon_completions >/dev/null && __ltrim_colon_completions \"$cur\"; return 0 ;;\n")
+	for vc in BASH_VAL_CASES {
+		if vc.ltrim_colon {
+			fmt.sbprintf(&sb, "    %s) COMPREPLY=( $(compgen -W \"$%s\" -- \"$cur\") ); declare -F __ltrim_colon_completions >/dev/null && __ltrim_colon_completions \"$cur\"; return 0 ;;\n", vc.flag, vc.var_name)
+		} else {
+			fmt.sbprintf(&sb, "    %s) COMPREPLY=( $(compgen -W \"$%s\" -- \"$cur\") ); return 0 ;;\n", vc.flag, vc.var_name)
+		}
+	}
 	strings.write_string(&sb, "    --report) if [ \"$subcmd\" = \"diff\" ] || { [ \"$subcmd\" = \"schema\" ] && [ \"$schema_verb\" = \"diff\" ]; }; then COMPREPLY=( $(compgen -W \"$reports\" -- \"$cur\") ); elif [ \"$subcmd\" = \"fmt\" ] || [ \"$subcmd\" = \"edit\" ]; then COMPREPLY=( $(compgen -W \"$reports_ci\" -- \"$cur\") ); else COMPREPLY=( $(compgen -W \"$reports_check\" -- \"$cur\") ); fi; return 0 ;;\n")
-	strings.write_string(&sb, "    --compat) COMPREPLY=( $(compgen -W \"$compats\" -- \"$cur\") ); return 0 ;;\n")
-	strings.write_string(&sb, "    --xml-arrays) COMPREPLY=( $(compgen -W \"$xml_arrays\" -- \"$cur\") ); return 0 ;;\n")
-	strings.write_string(&sb, "    --xml-mixed) COMPREPLY=( $(compgen -W \"$xml_mixed\" -- \"$cur\") ); return 0 ;;\n")
-	strings.write_string(&sb, "    --yaml-schema) COMPREPLY=( $(compgen -W \"$yaml_schemas\" -- \"$cur\") ); return 0 ;;\n")
-	strings.write_string(&sb, "    --dups) COMPREPLY=( $(compgen -W \"$dups\" -- \"$cur\") ); return 0 ;;\n")
-	strings.write_string(&sb, "    --schema-draft) COMPREPLY=( $(compgen -W \"$drafts\" -- \"$cur\") ); return 0 ;;\n")
-	strings.write_string(&sb, "    --compress) COMPREPLY=( $(compgen -W \"$compress_modes\" -- \"$cur\") ); return 0 ;;\n")
-	strings.write_string(&sb, "    --decompress) COMPREPLY=( $(compgen -W \"$decompress_modes\" -- \"$cur\") ); return 0 ;;\n")
-	strings.write_string(&sb, "    --encoding) COMPREPLY=( $(compgen -W \"$encodings\" -- \"$cur\") ); return 0 ;;\n")
-	strings.write_string(&sb, "    --path-out) COMPREPLY=( $(compgen -W \"$path_outs\" -- \"$cur\") ); return 0 ;;\n")
 	fmt.sbprintf(&sb, "    %s|%s) return 0 ;;\n", pair_any_pat, pair_file_pat)
 	fmt.sbprintf(&sb, "    %s) COMPREPLY=( $(compgen -d -- \"$cur\") ); return 0 ;;\n", dir_pat)
 	fmt.sbprintf(&sb, "    %s) COMPREPLY=( $(compgen -f -- \"$cur\") ); return 0 ;;\n", file_pat)

@@ -91,8 +91,8 @@ sink_push_error :: proc(s: ^Sink, e: Check_Error) -> bool {
 	arena := sink_ensure(s, context.allocator)
 	entry := e
 	p_err, kp_err, il_err, kl_err, kw_err, ex_err: runtime.Allocator_Error
-	entry.path, p_err = clone_steps(e.path, arena)
-	entry.keyword_path, kp_err = clone_steps(e.keyword_path, arena)
+	entry.path, p_err = tape.clone_steps(e.path, arena)
+	entry.keyword_path, kp_err = tape.clone_steps(e.keyword_path, arena)
 	entry.instance_location, il_err = strings.clone(e.instance_location, arena)
 	entry.keyword_location, kl_err = strings.clone(e.keyword_location, arena)
 	entry.keyword, kw_err = strings.clone(e.keyword, arena)
@@ -134,24 +134,6 @@ result_destroy :: proc(r: ^Result) {
 		free(r.arena, r.allocator)
 	}
 	r^ = {}
-}
-
-@(private)
-clone_steps :: proc(steps: []tape.Step, allocator: runtime.Allocator) -> ([]tape.Step, runtime.Allocator_Error) {
-	if len(steps) == 0 { return nil, nil }
-	out, err := make([]tape.Step, len(steps), allocator)
-	if err != nil { return nil, err }
-	for s, i in steps {
-		#partial switch v in s {
-		case tape.Name:
-			cloned, cerr := strings.clone(string(v), allocator)
-			if cerr != nil { return nil, cerr }
-			out[i] = tape.Name(cloned)
-		case tape.Index:
-			out[i] = v
-		}
-	}
-	return out, nil
 }
 
 @(private)

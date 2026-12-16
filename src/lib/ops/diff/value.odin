@@ -272,7 +272,7 @@ collect_object_members :: proc(d: ^Differ, a, b: tape.Node_Index) -> (res: []Obj
 				break
 			}
 			ks, owned, kk, ok := read_member_key(d, side, c, kn, buf[:])
-			if d.scratch_gate.failed {
+			if d.scratch_gate.refused {
 				return nil, .Out_Of_Memory
 			}
 			if !ok {
@@ -309,7 +309,7 @@ collect_object_members :: proc(d: ^Differ, a, b: tape.Node_Index) -> (res: []Obj
 				m.has[side] = true
 				append(&members, m) or_return
 				tbl^[kept] = idx
-				if d.scratch_gate.failed {
+				if d.scratch_gate.refused {
 					return nil, .Out_Of_Memory
 				}
 			}
@@ -379,7 +379,7 @@ val_len :: proc(d: ^Differ, side: int, v: Val) -> (int, bool) {
 	return n, err == nil && p == .Found
 }
 
-// Invariant: `x` and `y` hold valid container nodes in `d.docs[sa]` and `d.docs[sb]`.
+// Invariant: `x` and `y` hold valid container nodes in `d.docs[SA]` and `d.docs[SB]`.
 @(private = "file")
 open_eq :: proc(d: ^Differ, stack: ^[dynamic]Eq_Frame, x, y: Val, depth: int, $SA, $SB: int) -> (equal_so_far, opened: bool) #no_bounds_check {
 	na, oka := val_len(d, SA, x)

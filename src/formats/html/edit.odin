@@ -189,12 +189,9 @@ pre_check_overlay :: proc(ov: ^Overlay) -> Edit_Error {
 	return nil
 }
 
-@(private)
-Child_Pair :: struct { k, v: tape.Node_Index }
-
 @(private = "file")
 check_delta_edits :: proc(doc: ^tape.Document, container: tape.Node_Index, d: ^edit.Container_Delta, allocator: runtime.Allocator) -> Edit_Error {
-	children := collect_children_pairs(doc, container, allocator) or_return
+	children := markup.collect_children_pairs(doc, container, allocator) or_return
 	defer delete(children, allocator)
 	if len(d.order) > 0 {
 		for ch in children {
@@ -231,7 +228,7 @@ check_delta_edits :: proc(doc: ^tape.Document, container: tape.Node_Index, d: ^e
 		}
 	}
 	buf: [256]u8 = ---
-	check_match :: proc(doc: ^tape.Document, children: []Child_Pair, want: string, buf: []u8, msg: string, allocator: runtime.Allocator) -> Edit_Error {
+	check_match :: proc(doc: ^tape.Document, children: []markup.Child_Pair, want: string, buf: []u8, msg: string, allocator: runtime.Allocator) -> Edit_Error {
 		for ch in children {
 			ck, owned := key_name_temp(doc, ch.k, buf, allocator)
 			matched := ck == want
@@ -345,14 +342,13 @@ spell_html_escaped :: proc(s: string, quote: u8, out: ^[dynamic]u8) -> edit.Erro
 	}
 	for i := 0; i < len(s); i += 1 {
 		c := s[i]
-		switch {
-		case c == '&':                                          append(out, "&amp;") or_return
-		case c == 0xC2 && i + 1 < len(s) && s[i + 1] == 0xA0:  append(out, "&nbsp;") or_return; i += 1
-		case quote == 0 && c == '<':                            append(out, "&lt;") or_return
-		case quote == 0 && c == '>':                            append(out, "&gt;") or_return
-		case quote == '"' && c == '"':                          append(out, "&quot;") or_return
-		case quote == '\'' && c == '\'':                        append(out, "&#39;") or_return
-		case:                                                   append(out, c) or_return
+		if c == 0xC2 && i + 1 < len(s) && s[i + 1] == 0xA0 {
+			append(out, "&nbsp;") or_return
+			i += 1
+		} else if rep := html_escape_ascii(c, quote); len(rep) > 0 {
+			append(out, rep) or_return
+		} else {
+			append(out, c) or_return
 		}
 	}
 	return nil
