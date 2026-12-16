@@ -19,6 +19,18 @@ Flattened_Complex :: struct {
 }
 
 @(private)
+eff_complex_block :: proc "contextless" (c: ^Xsd_Compiler, ct: ^Xsd_Complex_Type) -> Xsd_Deriv_Flags {
+	if ct.has_block { return ct.block }
+	return c.schema.block_default & {.Extension, .Restriction}
+}
+
+@(private)
+eff_complex_final :: proc "contextless" (c: ^Xsd_Compiler, ct: ^Xsd_Complex_Type) -> Xsd_Deriv_Flags {
+	if ct.has_final { return ct.final }
+	return c.schema.final_default & {.Extension, .Restriction}
+}
+
+@(private)
 xc_compile_global_complex :: proc(c: ^Xsd_Compiler, idx, depth: int) -> rules.Node_Index {
 	if !db_check_depth(&c.b, depth) || !db_charge_step(&c.b) { return rules.NONE }
 	if existing := c.ct_nodes[idx]; existing != rules.NONE { return existing }
@@ -28,6 +40,12 @@ xc_compile_global_complex :: proc(c: ^Xsd_Compiler, idx, depth: int) -> rules.No
 	c.ct_nodes[idx] = slot
 	db_name_node(&c.b, slot, ct.name)
 	xc_compile_complex_body(c, ct, ct.name, false, ct.doc_text, slot, depth + 1)
+	if !db_failed(&c.b) {
+		tflags := to_rules_block_flags(eff_complex_block(c, ct))
+		if ct.is_abstract { tflags += {.Abstract} }
+		c.b.d.nodes[slot].xsd_type_flags += tflags
+		c.b.d.nodes[slot].xsd_builtin = 0
+	}
 	c.ct_done[idx] = true
 	return slot
 }
@@ -78,9 +96,18 @@ xc_flatten_complex :: proc(c: ^Xsd_Compiler, ct: ^Xsd_Complex_Type, out: ^Flatte
 			c.active_extend[base_idx] = true
 			defer c.active_extend[base_idx] = false
 			base_ct := c.schema.complex_types[base_idx]
+			base_final := eff_complex_final(c, base_ct)
 			if ct.derivation == .Complex_Extension {
+				if .Extension in base_final {
+					xc_fail(c, .Syntax, "cannot extend complexType with final=\"extension\"", ct.node, ct.base.local)
+					return
+				}
 				xc_flatten_complex(c, base_ct, out, depth + 1)
 			} else {
+				if .Restriction in base_final {
+					xc_fail(c, .Syntax, "cannot restrict complexType with final=\"restriction\"", ct.node, ct.base.local)
+					return
+				}
 				base_flat := Flattened_Complex{
 					particles = make([dynamic]^Xsd_Particle, c.b.scratch),
 					attrs     = {list = make([dynamic]Xsd_Attr, c.b.scratch)},
@@ -189,8 +216,11 @@ xc_compile_complex_body :: proc(
 	has_wc := flat.any_attr && c.attr_mode != .Xml_Facts
 	obj_attrs := extra_members if c.attr_mode != .Xml_Facts else nil
 	_ = build_content_object(&c.b, &root_cp if has_root_cp else nil, flat.mixed, nillable, obj_attrs, has_wc, title, desc_txt, target_slot, c.attr_mode)
-	if c.attr_mode == .Xml_Facts && !db_failed(&c.b) {
-		c.b.d.nodes[target_slot].attributes = db_attr_object_ref(&c.b, extra_members, flat.any_attr, flat.any_attr_wc)
+	if !db_failed(&c.b) {
+		if c.attr_mode == .Xml_Facts {
+			c.b.d.nodes[target_slot].attributes = db_attr_object_ref(&c.b, extra_members, flat.any_attr, flat.any_attr_wc)
+		}
+		c.b.d.nodes[target_slot].xsd_nillable = nillable
 	}
 }
 
@@ -236,7 +266,7 @@ xc_compile_simple_content :: proc(
 	target_slot: rules.Node_Index,
 	depth: int,
 ) {
-	sr, base_attrs, base_any_attr, base_any_wc, ok := xc_resolve_simple_content_base(c, ct.base, ct.node, depth + 1)
+	sr, base_attrs, base_any_attr, base_any_wc, ok := xc_resolve_simple_content_base(c, ct.base, ct.derivation, ct.node, depth + 1)
 	if !ok || db_failed(&c.b) { rules.node_destroy_slices(&sr.node, c.b.allocator); return }
 	stored_base := false
 	defer if !stored_base { rules.node_destroy_slices(&sr.node, c.b.allocator) }
@@ -256,10 +286,11 @@ xc_compile_simple_content :: proc(
 		if db_failed(&c.b) { return }
 		if nillable && node_needs_nullable_wrapper(&sr.node) {
 			wrap_nullable_arm(c, target_slot, sr.node)
+			c.b.d.nodes[target_slot].xsd_nillable = true
 			stored_base = true
 			return
 		}
-		if nillable { sr.node.kinds += {.Null} }
+		if nillable { sr.node.kinds += {.Null}; sr.node.xsd_nillable = true }
 		c.b.d.nodes[target_slot] = sr.node
 		stored_base = true
 		return
@@ -270,12 +301,14 @@ xc_compile_simple_content :: proc(
 	title := ct.name if ct.name != "" else owner_name
 	desc_txt := doc_text if doc_text != "" else ct.doc_text
 	db_wrap_text_with_attrs(&c.b, text_idx, !sr.empty_capable, extra_members, any_attr, nillable, title, desc_txt, target_slot)
+	if !db_failed(&c.b) { c.b.d.nodes[target_slot].xsd_nillable = nillable }
 }
 
 @(private = "file")
 xc_resolve_simple_content_base :: proc(
 	c: ^Xsd_Compiler,
 	base: Xsd_QName,
+	deriv: Xsd_Derivation,
 	node: tape.Node_Index,
 	depth: int,
 ) -> (
@@ -288,17 +321,33 @@ xc_resolve_simple_content_base :: proc(
 	if !db_check_depth(&c.b, depth) || !db_charge_step(&c.b) { return {}, nil, false, {}, false }
 	if qname_is_xsd(base) { sr, ok = xc_resolve_simple_qname(c, base, node, depth); return sr, nil, false, {}, ok }
 	if !qname_is_local(c, base) { xc_fail(c, .Unresolved_Ref, "simpleContent base uses an external namespace", node, base.local); return {}, nil, false, {}, false }
-	if _, found := c.schema.simple_map[base.local]; found { sr, ok = xc_resolve_simple_qname(c, base, node, depth); return sr, nil, false, {}, ok }
+	if st_idx, found := c.schema.simple_map[base.local]; found {
+		if deriv == .Simple_Restriction && .Restriction in eff_simple_final(c, c.schema.simple_types[st_idx]) {
+			xc_fail(c, .Syntax, "cannot restrict simpleType with final=\"restriction\"", node, base.local)
+			return {}, nil, false, {}, false
+		}
+		sr, ok = xc_resolve_simple_qname(c, base, node, depth)
+		return sr, nil, false, {}, ok
+	}
 	if ct_idx, found := c.schema.complex_map[base.local]; found {
 		if c.active_extend[ct_idx] { xc_fail(c, .Cycle, "circular xs:simpleContent inheritance", node, base.local); return {}, nil, false, {}, false }
 		c.active_extend[ct_idx] = true
 		defer c.active_extend[ct_idx] = false
 		bct := c.schema.complex_types[ct_idx]
+		base_final := eff_complex_final(c, bct)
+		if deriv == .Simple_Extension && .Extension in base_final {
+			xc_fail(c, .Syntax, "cannot extend complexType with final=\"extension\"", node, base.local)
+			return {}, nil, false, {}, false
+		}
+		if deriv == .Simple_Restriction && .Restriction in base_final {
+			xc_fail(c, .Syntax, "cannot restrict complexType with final=\"restriction\"", node, base.local)
+			return {}, nil, false, {}, false
+		}
 		if bct.derivation != .Simple_Extension && bct.derivation != .Simple_Restriction {
 			xc_fail(c, .Syntax, "xs:simpleContent base must be a simpleType or simpleContent complexType", node, base.local)
 			return {}, nil, false, {}, false
 		}
-		bsr, battrs, bany, bwc, bok := xc_resolve_simple_content_base(c, bct.base, bct.node, depth + 1)
+		bsr, battrs, bany, bwc, bok := xc_resolve_simple_content_base(c, bct.base, bct.derivation, bct.node, depth + 1)
 		if !bok { rules.node_destroy_slices(&bsr.node, c.b.allocator); return {}, nil, false, {}, false }
 		success := false
 		defer if !success { rules.node_destroy_slices(&bsr.node, c.b.allocator) }

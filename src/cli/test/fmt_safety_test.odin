@@ -3,6 +3,7 @@ package cli_tests
 import "core:fmt"
 import "core:strings"
 import "core:testing"
+import "stury:engine"
 import "stury:testkit"
 
 @(test)
@@ -141,4 +142,95 @@ cli_fmt_safety_refusals_record_ci_and_xml_mixed_reject :: proc(t: ^testing.T) {
 	rx := invoke_str({"check", "--xml-mixed", "reject"}, `<r/>`); defer run_out_destroy(&rx)
 	testing.expect_value(t, rx.code, 2)
 	testing.expect(t, strings.contains(rx.stderr, "--xml-mixed"), rx.stderr)
+}
+
+@(test)
+cli_max_memory_grow_header_render_fmt_and_ratio_cap :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// `--grow-header` CSV/TSV, `--to table`, and `--to markdown` honor `--max-memory`.
+	for to_args in ([?][]string{
+		{"--max-memory", "262144", "--to", "csv", "--grow-header", `range(2500) | {a: ., s: "0123456789abcdef0123456789abcdef0123456789abcdef"}`},
+		{"--max-memory", "262144", "--to", "tsv", "--grow-header", `range(2500) | {a: ., s: "0123456789abcdef0123456789abcdef0123456789abcdef"}`},
+		{"--max-memory", "262144", "--to", "table", `range(2500) | {a: ., s: "0123456789abcdef0123456789abcdef0123456789abcdef"}`},
+		{"--max-memory", "262144", "--to", "markdown", `range(2500) | {a: ., s: "0123456789abcdef0123456789abcdef0123456789abcdef"}`},
+	}) {
+		r := invoke_str(to_args, "null"); defer run_out_destroy(&r)
+		testing.expectf(t, r.code == 5, "args=%v code=%d stderr=%s", to_args, r.code, r.stderr)
+		testing.expectf(t, strings.contains(r.stderr, "memory") || strings.contains(r.stderr, "budget"), "args=%v stderr=%s", to_args, r.stderr)
+	}
+
+	// `xpath --to csv --grow-header` honors `--max-memory`.
+	xsb := strings.builder_make(); defer strings.builder_destroy(&xsb)
+	strings.write_string(&xsb, "<root>")
+	for i in 0 ..< 1200 {
+		fmt.sbprintf(&xsb, `<row a="%d" s="0123456789abcdef0123456789abcdef0123456789abcdef"/>`, i)
+	}
+	strings.write_string(&xsb, "</root>")
+	xp := write_tmp_str(t, dir, "rows.xml", strings.to_string(xsb)); defer delete(xp)
+	rxp := invoke({"--max-memory", "262144", "--xpath", "//row", "--to", "csv", "--grow-header", xp}); defer run_out_destroy(&rxp)
+	testing.expect_value(t, rxp.code, 5)
+	testing.expect(t, strings.contains(rxp.stderr, "memory") || strings.contains(rxp.stderr, "budget"), rxp.stderr)
+
+	// `fmt` honoring `--max-memory` on JSON array formatting and `--to table`.
+	jsb := strings.builder_make(); defer strings.builder_destroy(&jsb)
+	strings.write_byte(&jsb, '[')
+	for i in 0 ..< 2500 {
+		if i > 0 { strings.write_byte(&jsb, ',') }
+		strings.write_string(&jsb, `{"a":`)
+		fmt.sbprint(&jsb, i)
+		strings.write_string(&jsb, `,"s":"0123456789abcdef0123456789abcdef"}`)
+	}
+	strings.write_byte(&jsb, ']')
+	jp := write_tmp_str(t, dir, "big.json", strings.to_string(jsb)); defer delete(jp)
+	rf := invoke({"fmt", "--max-memory", "131072", jp}); defer run_out_destroy(&rf)
+	testing.expect_value(t, rf.code, 5)
+	testing.expect(t, strings.contains(rf.stderr, "memory") || strings.contains(rf.stderr, "budget"), rf.stderr)
+
+	rft := invoke({"fmt", "--max-memory", "262144", "--to", "table", jp}); defer run_out_destroy(&rft)
+	testing.expect_value(t, rft.code, 5)
+	testing.expect(t, strings.contains(rft.stderr, "memory") || strings.contains(rft.stderr, "budget"), rft.stderr)
+
+	// `fmt --to json:jcs` (single-doc buffered `one_doc_osink`) reports budget exceeded (exit 5), not `EXIT_USAGE` (2).
+	rfj := invoke({"fmt", "--max-memory", "262144", "--to", "json:jcs", jp}); defer run_out_destroy(&rfj)
+	testing.expect_value(t, rfj.code, 5)
+	testing.expect(t, strings.contains(rfj.stderr, "memory") || strings.contains(rfj.stderr, "budget"), rfj.stderr)
+
+	// CLI refuses high-ratio gzip/zstd bomb by default (even with high `--max-memory`, and on piped stdin),
+	// and allows it when `--expansion-limit` explicitly overrides decompression bounds.
+	spaces := make([]u8, 256 * 1024); defer delete(spaces)
+	for i in 0 ..< len(spaces) { spaces[i] = ' ' }
+	for tc in ([2]struct {
+		ext:  string,
+		kind: engine.Compression_Kind,
+	}{
+		{"bomb.json.gz", .Gzip},
+		{"bomb.json.zst", .Zstd},
+	}) {
+		comp, cerr := engine.compress_bytes(tc.kind, spaces)
+		testing.expect_value(t, cerr, engine.Compress_Error.None)
+		defer delete(comp)
+		bp := write_tmp_file(t, dir, tc.ext, comp); defer delete(bp)
+
+		rb_def := invoke({".", bp}); defer run_out_destroy(&rb_def)
+		testing.expect_value(t, rb_def.code, 5)
+		testing.expect(t, strings.contains(rb_def.stderr, "ratio"), rb_def.stderr)
+
+		rb_mem := invoke({"--max-memory", "10485760", ".", bp}); defer run_out_destroy(&rb_mem)
+		testing.expect_value(t, rb_mem.code, 5)
+		testing.expect(t, strings.contains(rb_mem.stderr, "ratio"), rb_mem.stderr)
+
+		// Empty payload triggers empty/unexpected EOF after successful decompression under `--expansion-limit 1048576` (exit 5 syntax error, not ratio error).
+		rb_exp := invoke({"--expansion-limit", "1048576", "check", bp}); defer run_out_destroy(&rb_exp)
+		testing.expect(t, !strings.contains(rb_exp.stderr, "ratio"), rb_exp.stderr)
+
+		// Piped compressed stdin also enforces default ratio cap and honors explicit `--expansion-limit`.
+		rp_def := invoke_pipe_stdin(t, {"."}, comp); defer run_out_destroy(&rp_def)
+		testing.expect_value(t, rp_def.code, 5)
+		testing.expect(t, strings.contains(rp_def.stderr, "ratio"), rp_def.stderr)
+
+		rp_exp := invoke_pipe_stdin(t, {"--expansion-limit", "1048576", "."}, comp); defer run_out_destroy(&rp_exp)
+		testing.expect(t, !strings.contains(rp_exp.stderr, "ratio"), rp_exp.stderr)
+	}
 }

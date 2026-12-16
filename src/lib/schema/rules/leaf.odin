@@ -39,9 +39,22 @@ Leaf_Flag :: enum u8 {
 	Constant,
 	Fast,
 	Xsd_Calendar,
+	Xsd_Decimal,
+	Xml_Id,
+	Xml_Idref,
 }
 
 Leaf_Flags :: bit_set[Leaf_Flag; u8]
+
+@(require_results)
+leaf_id_role :: #force_inline proc "contextless" (l: ^Leaf) -> Xml_Id_Role {
+	has_id := .Xml_Id in l.flags
+	has_ref := .Xml_Idref in l.flags
+	if has_id && has_ref { return .Idrefs }
+	if has_id { return .Id }
+	if has_ref { return .Idref }
+	return .None
+}
 
 Leaf :: struct {
 	kinds, plain:             Kinds,
@@ -162,9 +175,16 @@ leaf_of :: proc(n: ^Node, edge := Rules{}, allocator := context.allocator, progr
 	l, refused, err = kept_leaf(r, n.kinds, allocator, programs, scratch, automaton)
 	if n.integer_spelled { l.flags += {.Integer_Spelled} }
 	if n.xsd_calendar { l.flags += {.Xsd_Calendar} }
+	if n.xsd_decimal { l.flags += {.Xsd_Decimal} }
+	switch n.xml_id_role {
+	case .None:
+	case .Id:     l.flags += {.Xml_Id}
+	case .Idref:  l.flags += {.Xml_Idref}
+	case .Idrefs: l.flags += {.Xml_Id, .Xml_Idref}
+	}
 	if n.const_of != nil || n.has_enum { l.flags += {.Has_Enum} }
 	if n.const_of != nil { l.flags += {.Constant} }
-	if l.flags & {.Has_Enum, .Xsd_Calendar} != {} { l.flags -= {.Fast} }
+	if l.flags & {.Has_Enum, .Xsd_Calendar, .Xsd_Decimal, .Xml_Id, .Xml_Idref} != {} { l.flags -= {.Fast} }
 	if .Has_Enum not_in l.flags || refused != "" || err != nil { return }
 	if c, has := n.const_of.?; has {
 		if ck := value_kind(c); ck == .Object || ck == .Array { return l, "const", nil }
@@ -255,7 +275,7 @@ kept_leaf :: proc(r: Rules, kinds: Kinds, allocator: runtime.Allocator, programs
 @(require_results)
 trivial :: proc "contextless" (l: ^Leaf) -> bool {
 	return l.kinds == EVERY_KIND &&
-		l.flags & {.Has_Enum, .Xsd_Calendar} == {} &&
+		l.flags & {.Has_Enum, .Xsd_Calendar, .Xsd_Decimal, .Xml_Id, .Xml_Idref} == {} &&
 		!l.minimum.set &&
 		!l.maximum.set &&
 		!l.multiple_of.set &&

@@ -178,7 +178,7 @@ drive :: proc(m: ^Machine, root: ^Node, input: query.Value, env: ^Env) -> Signal
 				continue
 			}
 			if r.k == nil {
-				query.release(m.h, r.vpath)
+				path_release(m, r.vpath)
 				r.vpath = query.ABSENT
 				if m.count_mode {
 					query.release(m.h, r.v)
@@ -226,7 +226,7 @@ taint_abort :: proc(m: ^Machine, r: ^Regs) {
 	query.release(m.h, m.halt.value)
 	m.halt = {}
 	query.release(m.h, r.v)
-	query.release(m.h, r.vpath)
+	path_release(m, r.vpath)
 	r.v, r.vpath = query.ABSENT, query.ABSENT
 	finish(m, r, .Taint)
 }
@@ -264,7 +264,7 @@ over_budget :: proc(m: ^Machine, r: ^Regs) {
 	m.halt = {}
 	m.over = true
 	query.release(m.h, r.v)
-	query.release(m.h, r.vpath)
+	path_release(m, r.vpath)
 	r.v, r.vpath = query.ABSENT, query.ABSENT
 	finish(m, r, .Halt)
 }
@@ -296,7 +296,7 @@ give :: #force_inline proc(m: ^Machine, r: ^Regs, v: query.Value) {
 @(private)
 finish :: #force_inline proc(m: ^Machine, r: ^Regs, sig: Signal) {
 	query.release(m.h, r.input)
-	query.release(m.h, r.path)
+	path_release(m, r.path)
 	env_release(m, r.env)
 	r.input, r.path, r.env = query.ABSENT, query.ABSENT, nil
 	r.sig, r.mode = sig, .Ret
@@ -326,7 +326,7 @@ value_out :: #force_inline proc(m: ^Machine, r: ^Regs, v: query.Value) {
 	if r.track {
 		if !is_path(r.path) || !identical(v, r.input) {
 			np := not_path_marker(m, v, r.path)
-			query.release(m.h, r.path)
+			path_release(m, r.path)
 			r.path = np
 		}
 	}

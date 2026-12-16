@@ -5,6 +5,7 @@ import "core:bytes"
 import "core:fmt"
 import "core:io"
 import "core:strings"
+import "core:sync"
 import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:lib/schema/schema"
@@ -67,8 +68,10 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 		}
 	}
 	if to_one_doc && !stream_to_file {
-		bytes.buffer_init_allocator(&one_doc_buf, 0, 256, alloc)
+		init_cap := int(min(u64(256), o.budget.memory)) if o.budget.memory > 0 else 256
+		bytes.buffer_init_allocator(&one_doc_buf, 0, init_cap, vci.budget.alloc)
 		out_stream_init(&one_doc_osink, bytes.buffer_to_stream(&one_doc_buf), false, false)
+		one_doc_osink.budget_exceeded = &vci.budget.guard.exceeded if vci.budget.active else nil
 		target_osink = &one_doc_osink
 	}
 	defer if to_one_doc && !stream_to_file && !fast_exit { bytes.buffer_destroy(&one_doc_buf) }
@@ -115,8 +118,8 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 		sc, sc_ok := fmt_resolve_file_schema(file_o, &sc_cache, p, cli_schema, nil, stdin_override, stderr_w, alloc)
 		if !sc_ok { return EXIT_USAGE }
 		file_changed := false
-		code, oerr, io_fatal := fmt_one_file(file_o, sc, p, stdin_override, target_osink, stderr_w, runner, to_one_doc, &docs_written, alloc, fast_exit && pidx == len(paths) - 1, &file_changed, ci_ptr, vci.budget.alloc, validate_schema = cli_schema, qw = &qw, bad_cnt = &total_bad, ip_batch = ip_ptr)
-		if io_fatal { return report_stdout_error(stderr_w, target_osink.io_err) }
+		code, oerr, io_fatal := fmt_one_file(file_o, sc, p, stdin_override, target_osink, stderr_w, runner, to_one_doc, &docs_written, alloc, fast_exit && pidx == len(paths) - 1, &file_changed, ci_ptr, vci.budget.alloc, validate_schema = cli_schema, qw = &qw, bad_cnt = &total_bad, ip_batch = ip_ptr, bguard = &vci.budget.guard if vci.budget.active else nil)
+		if io_fatal { return report_out_stream_error(target_osink, stderr_w) }
 		if file_changed { changed_count += 1 }
 		if oerr { has_open_err = true; continue }
 		if ci_ptr != nil {
@@ -136,10 +139,12 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 	}
 	if to_one_doc && !stream_to_file {
 		if worst == EXIT_OK && !has_open_err && !qw.write_failed {
-			if !out_stream_flush(&one_doc_osink) { return report_stdout_error(stderr_w, one_doc_osink.io_err) }
+			if !out_stream_flush(&one_doc_osink) { return report_out_stream_error(&one_doc_osink, stderr_w) }
 			if bytes.buffer_length(&one_doc_buf) > 0 && !out_stream_bytes(&osink, bytes.buffer_to_bytes(&one_doc_buf)) {
 				return report_stdout_error(stderr_w, osink.io_err)
 			}
+		} else if one_doc_osink.budget_exceeded != nil && sync.atomic_load(one_doc_osink.budget_exceeded) != 0 && worst == EXIT_OK {
+			return report_out_stream_error(&one_doc_osink, stderr_w)
 		}
 	}
 	if vci.use_ci && !has_open_err {

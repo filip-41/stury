@@ -188,6 +188,7 @@ Frame_Kind :: enum u8 {
 	Moving_Avg,
 	Deltas,
 	Join_Emit,
+	Tostream,
 }
 
 // The header of every frame: what kind it is, where its outputs go and the frame below it.

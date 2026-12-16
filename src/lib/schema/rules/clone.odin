@@ -364,6 +364,28 @@ clone_xml_decls :: proc(into: ^Description, src_decls, existing: []Xml_Global_De
 }
 
 @(private = "file", require_results)
+clone_xml_types :: proc(into: ^Description, src_types, existing: []Xml_Type_Decl, nb: Node_Index, own: bool, a: runtime.Allocator) -> (out: []Xml_Type_Decl, err: runtime.Allocator_Error) {
+	if len(src_types) == 0 { return existing, nil }
+	base := i32(len(existing))
+	res := desc_make(Xml_Type_Decl, len(existing) + len(src_types), a) or_return
+	defer if err != nil { delete(res, a) }
+	if len(existing) > 0 { copy(res, existing) }
+	for td, i in src_types {
+		res[len(existing) + i] = {
+			name         = keep_text(into, td.name, own) or_return,
+			node         = at_index(td.node, nb),
+			base_idx     = td.base_idx + base if td.base_idx >= 0 else td.base_idx,
+			base_builtin = td.base_builtin,
+			bt_id        = td.bt_id,
+			deriv        = td.deriv,
+			flags        = td.flags,
+		}
+	}
+	if len(existing) > 0 { delete(existing, a) }
+	return res, nil
+}
+
+@(private = "file", require_results)
 graft_meta :: proc(into, from: ^Description, nb: Node_Index, ob: i32, own: bool) -> runtime.Allocator_Error {
 	a := into.allocator
 	for anc in from.anchors {
@@ -510,6 +532,8 @@ graft_meta :: proc(into, from: ^Description, nb: Node_Index, ob: i32, own: bool)
 			into.ext = Xml_Schema_Ext{target_namespace = tns, content_models = cms, attr_wildcards = awcs, global_elements = gels}
 			gats := clone_xml_decls(into, e.global_attrs, nil, nb, own, a) or_return
 			into.ext = Xml_Schema_Ext{target_namespace = tns, content_models = cms, attr_wildcards = awcs, global_elements = gels, global_attrs = gats}
+			types := clone_xml_types(into, e.types, nil, nb, own, a) or_return
+			into.ext = Xml_Schema_Ext{target_namespace = tns, content_models = cms, attr_wildcards = awcs, global_elements = gels, global_attrs = gats, types = types}
 		}
 	} else if fe, ok_f := from.ext.(Xml_Schema_Ext); ok_f {
 		if ie, ok_i := into.ext.(Xml_Schema_Ext); ok_i {
@@ -524,6 +548,9 @@ graft_meta :: proc(into, from: ^Description, nb: Node_Index, ob: i32, own: bool)
 			into.ext = ie
 			gats := clone_xml_decls(into, fe.global_attrs, ie.global_attrs, nb, own, a) or_return
 			ie.global_attrs = gats
+			into.ext = ie
+			types := clone_xml_types(into, fe.types, ie.types, nb, own, a) or_return
+			ie.types = types
 			into.ext = ie
 		}
 	}

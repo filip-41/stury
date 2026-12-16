@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:fmt"
 import "core:io"
 import "core:strings"
+import "core:sync"
 import "stury:engine"
 import "stury:lib/core/tape"
 import "stury:lib/query"
@@ -38,32 +39,54 @@ Xc_Emit_Ctx :: struct {
 	failed:         bool,
 	stopped:        bool,
 	err_msg:        string,
-	target_facts:   tape.Facts,
-	watch_facts:    tape.Facts,
-	dropped:        tape.Facts,
-	alloc:          runtime.Allocator,
+	target_facts:    tape.Facts,
+	watch_facts:     tape.Facts,
+	dropped:         tape.Facts,
+	alloc:           runtime.Allocator,
+	balloc:          runtime.Allocator,
+	bguard:          ^Locked_Allocator,
+	budget_exceeded: bool,
+}
+
+@(private = "file")
+xc_budget_hit :: proc(c: ^Xc_Emit_Ctx, err: engine.Write_Error = nil) -> bool {
+	if c.bguard != nil && sync.atomic_load(&c.bguard.exceeded) != 0 {
+		c.budget_exceeded = true
+		return true
+	}
+	if _, is_a := err.(runtime.Allocator_Error); is_a && c.o != nil && c.o.budget.memory > 0 {
+		c.budget_exceeded = true
+		return true
+	}
+	return false
+}
+
+@(private = "file")
+xc_writer_alloc :: proc "contextless" (c: ^Xc_Emit_Ctx) -> runtime.Allocator {
+	return c.balloc if c.balloc.procedure != nil else c.alloc
 }
 
 @(private = "file")
 xc_drop_writers :: proc(c: ^Xc_Emit_Ctx) {
+	wa := xc_writer_alloc(c)
 	if c.tw != nil {
 		engine.dsv_writer_drop(c.tw)
-		free(c.tw, c.alloc)
+		free(c.tw, wa)
 		c.tw = nil
 	}
 	if c.tw_stage != nil {
 		delete(c.tw_stage^)
-		free(c.tw_stage, c.alloc)
+		free(c.tw_stage, wa)
 		c.tw_stage = nil
 	}
 	if c.rtw != nil {
 		render_table_writer_drop(c.rtw)
-		free(c.rtw, c.alloc)
+		free(c.rtw, wa)
 		c.rtw = nil
 	}
 	if c.cw != nil {
 		columnar_writer_drop(c.cw)
-		free(c.cw, c.alloc)
+		free(c.cw, wa)
 		c.cw = nil
 	}
 }
@@ -71,15 +94,19 @@ xc_drop_writers :: proc(c: ^Xc_Emit_Ctx) {
 @(private = "file")
 xc_finish_writers :: proc(c: ^Xc_Emit_Ctx, stderr_w: io.Writer, flush_render: bool, flush_columnar := true) -> int {
 	code := EXIT_OK
+	wa := xc_writer_alloc(c)
 	if c.tw != nil {
 		tw := c.tw
 		stage := c.tw_stage
 		c.tw, c.tw_stage = nil, nil
 		_, err := engine.dsv_writer_end(tw)
-		free(tw, c.alloc)
+		free(tw, wa)
 		defer if stage != nil {
 			delete(stage^)
-			free(stage, c.alloc)
+			free(stage, wa)
+		}
+		if xc_budget_hit(c, err) {
+			return print_tape_error(stderr_w, c.file_name, tape.Exceeded{at = tape.NO_BYTE, kind = .Memory}, nil, nil)
 		}
 		if err != nil {
 			if ioe, is_io := err.(io.Error); is_io {
@@ -101,30 +128,38 @@ xc_finish_writers :: proc(c: ^Xc_Emit_Ctx, stderr_w: io.Writer, flush_render: bo
 		c.rtw = nil
 		if flush_render {
 			rerr, rmsg := render_table_writer_end(rtw)
+			if xc_budget_hit(c, rerr) {
+				if rmsg != "" { delete(rmsg, wa) }
+				free(rtw, wa)
+				return print_tape_error(stderr_w, c.file_name, tape.Exceeded{at = tape.NO_BYTE, kind = .Memory}, nil, nil)
+			}
 			if rerr != nil {
 				if ioe, is_io := rerr.(io.Error); is_io {
-					if rmsg != "" { delete(rmsg, c.alloc) }
+					if rmsg != "" { delete(rmsg, wa) }
 					c.osink.failed, c.osink.io_err = true, ioe
-					free(rtw, c.alloc)
+					free(rtw, wa)
 					return report_stdout_error(stderr_w, ioe)
 				}
 				msg := rmsg if rmsg != "" else write_error_string(rerr, c.alloc)
 				fmt.wprintf(stderr_w, "stury: error: %s\n", msg)
-				delete(msg, c.alloc)
+				delete(msg, wa if rmsg != "" else c.alloc)
 				if code == EXIT_OK { code = EXIT_RUNTIME }
 			}
 		} else {
 			render_table_writer_drop(rtw)
 		}
-		free(rtw, c.alloc)
+		free(rtw, wa)
 	}
 	if flush_columnar {
 		if c.cw == nil && flush_render && c.cfg.to_columnar {
-			cw, aerr := new(Columnar_Writer, c.alloc)
-			if aerr == nil && cw != nil && columnar_writer_start(cw, c.cfg.to_spec, c.cfg.write_opts, int(c.o.budget.depth), out_stream_writer(c.osink), c.alloc) {
+			cw, aerr := new(Columnar_Writer, wa)
+			if aerr == nil && cw != nil && columnar_writer_start(cw, c.cfg.to_spec, c.cfg.write_opts, int(c.o.budget.depth), out_stream_writer(c.osink), wa) {
 				c.cw = cw
 			} else {
-				if cw != nil { free(cw, c.alloc) }
+				if cw != nil { free(cw, wa) }
+				if xc_budget_hit(c, aerr) {
+					return print_tape_error(stderr_w, c.file_name, tape.Exceeded{at = tape.NO_BYTE, kind = .Memory}, nil, nil)
+				}
 				if code == EXIT_OK { code = EXIT_RUNTIME }
 			}
 		}
@@ -133,22 +168,27 @@ xc_finish_writers :: proc(c: ^Xc_Emit_Ctx, stderr_w: io.Writer, flush_render: bo
 			c.cw = nil
 			if flush_render {
 				cerr, cmsg, _ := columnar_writer_end(cw, stderr_w)
+				if xc_budget_hit(c, cerr) {
+					if cmsg != "" { delete(cmsg, wa) }
+					free(cw, wa)
+					return print_tape_error(stderr_w, c.file_name, tape.Exceeded{at = tape.NO_BYTE, kind = .Memory}, nil, nil)
+				}
 				if cerr != nil {
 					if ioe, is_io := cerr.(io.Error); is_io {
-						if cmsg != "" { delete(cmsg, c.alloc) }
+						if cmsg != "" { delete(cmsg, wa) }
 						c.osink.failed, c.osink.io_err = true, ioe
-						free(cw, c.alloc)
+						free(cw, wa)
 						return report_stdout_error(stderr_w, ioe)
 					}
 					msg := cmsg if cmsg != "" else write_error_string(cerr, c.alloc)
 					fmt.wprintf(stderr_w, "stury: error: %s\n", msg)
-					delete(msg, c.alloc)
+					delete(msg, wa if cmsg != "" else c.alloc)
 					if code == EXIT_OK { code = EXIT_RUNTIME }
 				}
 			} else {
 				columnar_writer_drop(cw)
 			}
-			free(cw, c.alloc)
+			free(cw, wa)
 		}
 	}
 	return code
@@ -156,29 +196,37 @@ xc_finish_writers :: proc(c: ^Xc_Emit_Ctx, stderr_w: io.Writer, flush_render: bo
 
 @(private = "file")
 xc_emit_tabular_row :: proc(c: ^Xc_Emit_Ctx, row: query.Value) -> bool {
+	wa := xc_writer_alloc(c)
 	if c.tw == nil {
-		stage, serr := new([dynamic]u8, c.alloc)
+		stage, serr := new([dynamic]u8, wa)
 		if serr != nil || stage == nil {
-			c.failed, c.err_msg = true, strings.clone("out of memory", c.alloc)
+			c.failed = true
+			if !xc_budget_hit(c, serr) { c.err_msg = strings.clone("out of memory", c.alloc) }
 			return false
 		}
-		stage.allocator = c.alloc
-		tw, terr := new(engine.Dsv_Writer, c.alloc)
+		stage.allocator = wa
+		tw, terr := new(engine.Dsv_Writer, wa)
 		if terr != nil || tw == nil {
-			delete(stage^); free(stage, c.alloc)
-			c.failed, c.err_msg = true, strings.clone("out of memory", c.alloc)
+			delete(stage^); free(stage, wa)
+			c.failed = true
+			if !xc_budget_hit(c, terr) { c.err_msg = strings.clone("out of memory", c.alloc) }
 			return false
 		}
-		if engine.dsv_writer_start(tw, c.o.to_spec, {framing = .Lines, sort_keys = c.o.sort_keys, grow_header = c.o.grow_header, format = c.o.dsv_out}, dyn_bytes_writer(stage), c.alloc) != nil {
-			free(tw, c.alloc)
-			delete(stage^); free(stage, c.alloc)
-			c.failed, c.err_msg = true, strings.clone("cannot start tabular writer", c.alloc)
+		if engine.dsv_writer_start(tw, c.o.to_spec, {framing = .Lines, sort_keys = c.o.sort_keys, grow_header = c.o.grow_header, format = c.o.dsv_out}, dyn_bytes_writer(stage), wa) != nil {
+			free(tw, wa)
+			delete(stage^); free(stage, wa)
+			c.failed = true
+			if !xc_budget_hit(c) { c.err_msg = strings.clone("cannot start tabular writer", c.alloc) }
 			return false
 		}
 		c.tw, c.tw_stage = tw, stage
 	}
 	ok, werr := write_table_row(c.h, row, c.tw, &c.render_scratch)
 	if !ok {
+		if xc_budget_hit(c, werr) {
+			c.failed = true
+			return false
+		}
 		err := werr if werr != nil else engine.Write_Error(engine.Write_Refused{why = .Not_A_Table})
 		if ioe, is_io := err.(io.Error); is_io {
 			c.osink.failed, c.osink.io_err, c.stopped = true, ioe, true
@@ -243,16 +291,22 @@ xc_emit_value :: proc(raw: rawptr, v: query.Value) -> bool {
 	}
 	if cfg.to_render != .None {
 		if c.watch_facts != {} { c.dropped += value_dropped_facts(c.h, v, c.target_facts, c.o.facts) }
+		wa := xc_writer_alloc(c)
 		if c.rtw == nil {
-			rtw, aerr := new(Render_Table_Writer, c.alloc)
-			if aerr != nil || rtw == nil || !render_table_writer_start(rtw, cfg.to_render, c.o, out_stream_writer(c.osink), c.alloc) {
-				if rtw != nil { free(rtw, c.alloc) }
-				c.failed, c.err_msg = true, strings.clone("cannot start table renderer", c.alloc)
+			rtw, aerr := new(Render_Table_Writer, wa)
+			if aerr != nil || rtw == nil || !render_table_writer_start(rtw, cfg.to_render, c.o, out_stream_writer(c.osink), wa) {
+				if rtw != nil { free(rtw, wa) }
+				c.failed = true
+				if !xc_budget_hit(c, aerr) { c.err_msg = strings.clone("cannot start table renderer", c.alloc) }
 				return false
 			}
 			c.rtw = rtw
 		}
 		if !render_table_writer_value(c.rtw, c.h, v, &c.render_scratch) {
+			if xc_budget_hit(c, c.rtw.err) {
+				c.failed = true
+				return false
+			}
 			err := c.rtw.err if c.rtw.err != nil else engine.Write_Error(engine.Write_Refused{why = .No_Spelling})
 			if ioe, is_io := err.(io.Error); is_io {
 				c.osink.failed, c.osink.io_err, c.stopped = true, ioe, true
@@ -265,16 +319,22 @@ xc_emit_value :: proc(raw: rawptr, v: query.Value) -> bool {
 	}
 	if cfg.to_columnar {
 		if c.watch_facts != {} { c.dropped += value_dropped_facts(c.h, v, c.target_facts, c.o.facts) }
+		wa := xc_writer_alloc(c)
 		if c.cw == nil {
-			cw, aerr := new(Columnar_Writer, c.alloc)
-			if aerr != nil || cw == nil || !columnar_writer_start(cw, cfg.to_spec, cfg.write_opts, int(c.o.budget.depth), out_stream_writer(c.osink), c.alloc) {
-				if cw != nil { free(cw, c.alloc) }
-				c.failed, c.err_msg = true, strings.clone("cannot start buffered writer", c.alloc)
+			cw, aerr := new(Columnar_Writer, wa)
+			if aerr != nil || cw == nil || !columnar_writer_start(cw, cfg.to_spec, cfg.write_opts, int(c.o.budget.depth), out_stream_writer(c.osink), wa) {
+				if cw != nil { free(cw, wa) }
+				c.failed = true
+				if !xc_budget_hit(c, aerr) { c.err_msg = strings.clone("cannot start buffered writer", c.alloc) }
 				return false
 			}
 			c.cw = cw
 		}
 		if !columnar_writer_value(c.cw, c.h, v, &c.render_scratch) {
+			if xc_budget_hit(c, c.cw.err) {
+				c.failed = true
+				return false
+			}
 			err := c.cw.err if c.cw.err != nil else engine.Write_Error(engine.Write_Refused{why = .No_Spelling})
 			if ioe, is_io := err.(io.Error); is_io {
 				c.osink.failed, c.osink.io_err, c.stopped = true, ioe, true
@@ -294,9 +354,16 @@ xc_emit_value :: proc(raw: rawptr, v: query.Value) -> bool {
 		e, _ := engine.entry_of_spec(cfg.to_spec)
 		clear(&c.buf)
 		val_dropped: tape.Facts
-		ok, emsg := write_value_as_format(c.h, v, cfg.to_spec, cfg.write_opts, &c.buf, {}, int(c.o.budget.depth), c.alloc, no_doc_bypass = cfg.dedup_all, dropped_out = &val_dropped, to_render = cfg.to_render, render_opts = cfg.render_opts)
+		wa := xc_writer_alloc(c)
+		ok, emsg := write_value_as_format(c.h, v, cfg.to_spec, cfg.write_opts, &c.buf, {}, int(c.o.budget.depth), wa, no_doc_bypass = cfg.dedup_all, dropped_out = &val_dropped, to_render = cfg.to_render, render_opts = cfg.render_opts)
 		if !ok {
-			c.failed, c.err_msg = true, emsg
+			if xc_budget_hit(c) {
+				delete(emsg, wa)
+				c.failed = true
+				return false
+			}
+			c.failed, c.err_msg = true, strings.clone(emsg, c.alloc)
+			delete(emsg, wa)
 			return false
 		}
 		if val_dropped != {} && (c.o.facts || vt == .Object || vt == .Array) { c.dropped += val_dropped }
@@ -422,15 +489,21 @@ run_xpath_css_query :: proc(
 	paths := input_paths_or_stdin(o)
 	show_labels := o.each && !o.no_filename && !o.where_mode
 
+	vb: Verb_Budget
+	balloc := verb_budget_init(&vb, alloc, o.budget.memory)
+	defer verb_budget_destroy(&vb, fast_exit)
+
 	emit := engine.Emitter{fn = out_sink_emit, data = osink}
 	ectx := Xc_Emit_Ctx{
 		o        = o,
 		cfg      = cfg,
 		osink    = osink,
 		emit     = emit,
-		buf      = make([dynamic]u8, 0, 256, alloc),
+		buf      = make([dynamic]u8, 0, 256 if o.budget.memory == 0 else 0, balloc),
 		label_sb = strings.builder_make(alloc),
 		alloc    = alloc,
+		balloc   = balloc,
+		bguard   = &vb.guard if vb.active else nil,
 	}
 	if o.path_out != .None {
 		ectx.path_sb = strings.builder_make(alloc)
@@ -487,7 +560,8 @@ run_xpath_css_query :: proc(
 
 		sp := detect_markup_query_spec(&file_o, p, v.data, alloc)
 		ro := read_opts_of(&file_o, sp, runner, xml_transcoded = v.transcoded)
-		doc, berr := engine.build(v.data, sp, ro, alloc)
+		if o.budget.memory > 0 { ro.scratch = balloc }
+		doc, berr := engine.build(v.data, sp, ro, balloc if o.budget.memory > 0 else alloc)
 		if berr != nil {
 			_ = print_tape_error(stderr_w, disp, berr, v.data, sp)
 			has_exec_err = true
@@ -532,6 +606,7 @@ run_xpath_css_query :: proc(
 		ectx.rec_place = tape.node_place(&d_block.doc, &d_block.index, tape.ROOT) if needs_provenance(&file_o) else {}
 		ectx.emitted = 0
 		ectx.failed = false
+		ectx.budget_exceeded = false
 		ectx.stopped = false
 		ectx.nul_err = false
 		ectx.dropped = {}
@@ -548,7 +623,11 @@ run_xpath_css_query :: proc(
 				namespaces = file_o.xpath_ns[:],
 				budget     = file_o.budget,
 			})
-			if ectx.failed {
+			if ectx.budget_exceeded {
+				_ = print_tape_error(stderr_w, disp, tape.Exceeded{at = tape.NO_BYTE, kind = .Memory}, nil, nil)
+				file_failed = true
+				has_exec_err = true
+			} else if ectx.failed {
 				fmt.wprintf(stderr_w, "stury: error (%s): %s\n", disp, ectx.err_msg)
 				file_failed = true
 				has_exec_err = true
@@ -577,7 +656,11 @@ run_xpath_css_query :: proc(
 				err_msg_owned   = &css_err_owned,
 			}, xc_emit_value, &ectx)
 			defer if css_err_owned && css_err != "" { delete(css_err, alloc) }
-			if ectx.failed {
+			if ectx.budget_exceeded {
+				_ = print_tape_error(stderr_w, disp, tape.Exceeded{at = tape.NO_BYTE, kind = .Memory}, nil, nil)
+				file_failed = true
+				has_exec_err = true
+			} else if ectx.failed {
 				fmt.wprintf(stderr_w, "stury: error (%s): %s\n", disp, ectx.err_msg)
 				file_failed = true
 				has_exec_err = true

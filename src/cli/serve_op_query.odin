@@ -560,7 +560,7 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 				if idx > 0 {
 					_, _ = io.write_string(out_w, "---\n")
 				}
-				wopts := engine.Write_Options{indent = 2, node = elem, framing = write_framing_of(to_framing)}
+				wopts := engine.Write_Options{indent = 2, node = elem, framing = write_framing_of(to_spec, to_framing)}
 				_, werr = engine.write_to(out_w, &out_doc, to_spec, wopts, balloc)
 				if werr != nil || cap_w.exceeded { break }
 				if len(rendered) > 0 && rendered[len(rendered) - 1] != '\n' {
@@ -572,7 +572,7 @@ handle_query :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer, i
 			wopts := engine.Write_Options{
 				indent    = 0 if (no_indent || to_jcs) else 2,
 				node      = target_node,
-				framing   = write_framing_of(to_framing),
+				framing   = write_framing_of(to_spec, to_framing),
 				sort_keys = to_jcs,
 				jcs       = to_jcs,
 			}

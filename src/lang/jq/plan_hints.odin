@@ -525,7 +525,7 @@ extract_cond_op :: proc(n: ^Node, ops: ^[dynamic]query.Cond_Op, scratch: runtime
 		if is_builtin_fn(n.b, v_contains, 1) && n.b.args[0] != nil && n.b.args[0].kind == .Literal && query.type_of(n.b.args[0].value) == .String {
 			steps := make([dynamic]tape.Step, 0, 4, scratch)
 			if collect_static_steps(n.a, &steps, .Any_Idx) {
-				append(ops, query.Cond_Op{kind = .Contains, cmp = {path = steps[:], literal = n.b.args[0].value}})
+				append(ops, query.Cond_Op{kind = .Contains, cmp = {path = steps[:] if len(steps) > 0 else nil, literal = n.b.args[0].value}})
 				return u16(len(ops) - 1), true
 			}
 		}
@@ -549,12 +549,12 @@ extract_cond_op :: proc(n: ^Node, ops: ^[dynamic]query.Cond_Op, scratch: runtime
 		cmp_op := query.Compare_Op(int(n.op) - int(Op.Eq) + int(query.Compare_Op.Eq))
 		steps := make([dynamic]tape.Step, 0, 4, scratch)
 		if lit, lok := extract_scalar_literal(n.b); lok && collect_static_steps(n.a, &steps, .Any_Idx) {
-			append(ops, query.Cond_Op{kind = .Compare, cmp = {path = steps[:], op = cmp_op, literal = lit}})
+			append(ops, query.Cond_Op{kind = .Compare, cmp = {path = steps[:] if len(steps) > 0 else nil, op = cmp_op, literal = lit}})
 			return u16(len(ops) - 1), true
 		}
 		clear(&steps)
 		if lit, lok := extract_scalar_literal(n.a); lok && collect_static_steps(n.b, &steps, .Any_Idx) {
-			append(ops, query.Cond_Op{kind = .Compare, cmp = {path = steps[:], op = flip_compare_op(cmp_op), literal = lit}})
+			append(ops, query.Cond_Op{kind = .Compare, cmp = {path = steps[:] if len(steps) > 0 else nil, op = flip_compare_op(cmp_op), literal = lit}})
 			return u16(len(ops) - 1), true
 		}
 		return 0, false
@@ -600,6 +600,8 @@ extract_conditional :: proc(a: ^Analyzer, body: ^Node, plan: ^Plan, allocator: r
 						break
 					}
 					out[i].cmp.path = cloned
+				} else {
+					out[i].cmp.path = nil
 				}
 			}
 			if cloned_ok {

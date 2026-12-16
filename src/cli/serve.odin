@@ -549,7 +549,8 @@ serve_prepare_file_bytes :: proc(
 	err_code, err_msg: string,
 ) {
 	fbytes := fbytes_in
-	eff, _, owned_eff, derr := engine.maybe_decompress(fbytes, from_spec, {max_output = engine.decompress_limit(budget)}, read_alloc)
+	no_ratio := budget.expansion > SERVE_DEFAULT_EXPANSION
+	eff, _, owned_eff, derr := engine.maybe_decompress(fbytes, from_spec, {max_output = engine.decompress_limit(budget), no_ratio_cap = no_ratio}, read_alloc)
 	if derr != .None {
 		delete(fbytes, read_alloc)
 		switch derr {

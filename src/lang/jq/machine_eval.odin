@@ -187,7 +187,7 @@ eval_once :: #force_inline proc(m: ^Machine, r: ^Regs) {
 			return
 		}
 		f.arr = arr
-		query.release(h, r.path)
+		path_release(m, r.path)
 		r.path = query.ABSENT
 		r.n, r.k, r.track = n.a, f, false
 	case .Neg:
@@ -284,7 +284,7 @@ eval_once :: #force_inline proc(m: ^Machine, r: ^Regs) {
 			return
 		}
 		f.n, f.env, f.input, f.path = n, env_retain(r.env), query.retain(r.input), query.retain(r.path)
-		query.release(h, r.path)
+		path_release(m, r.path)
 		r.path = query.ABSENT
 		r.n, r.k, r.track = n.a, f, false
 	case .Reduce, .Foreach:

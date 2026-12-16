@@ -14,6 +14,7 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 import "stury:cli"
+import "stury:engine"
 import "stury:testkit"
 
 @(private = "file")
@@ -1244,5 +1245,27 @@ serve_doc_cache_rpc_file_mtime_size_inode_and_content :: proc(t: ^testing.T) {
 		if !check_rpc(sc, `{"id":19,"op":"convert","from":"json","to":"json:jcs","data":"{\"b\":1.0,\"a\":-0}"}`, {`"output":"{\"a\":0,\"b\":1}"`}) { return }
 		if !check_rpc(sc, `{"id":20,"op":"query","lang":"jq","filter":"{b:1.0,a:-0}","to":"json:jcs","data":"null"}`, {`"output":"{\"a\":0,\"b\":1}"`}) { return }
 		_ = expect_rpc_err(sc, `{"id":21,"op":"query","lang":"jq","filter":".[]","to":"json:jcs","data":"[1,2]"}`, "RUNTIME_ERROR")
+	})
+}
+
+@(test)
+serve_csv_tsv_output_and_ratio_cap :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// 256 KiB of spaces compressed as gzip (>100x ratio above 64 KiB floor).
+	spaces := make([]u8, 256 * 1024); defer delete(spaces)
+	for i in 0 ..< len(spaces) { spaces[i] = ' ' }
+	gz, cerr := engine.compress_bytes(.Gzip, spaces)
+	testing.expect_value(t, cerr, engine.Compress_Error.None)
+	defer delete(gz)
+	p_bomb := write_tmp_file(t, dir, "bomb.json.gz", gz); defer delete(p_bomb)
+
+	with_serve_client(t, dir, {"--allow-files", "--schema-ref", dir}, proc(sc: ^Serve_Client) {
+		if !check_rpc(sc, `{"id":1,"op":"convert","from":"json","to":"csv","data":"[{\"a\":1,\"b\":\"x\"},{\"a\":2,\"b\":\"y\"}]"}`, {`"ok":true`, `"output":"a,b\n1,x\n2,y\n"`}) { return }
+		if !check_rpc(sc, `{"id":2,"op":"convert","from":"json","to":"tsv","data":"[{\"a\":1,\"b\":\"x\"},{\"a\":2,\"b\":\"y\"}]"}`, {`"ok":true`, `"output":"a\tb\n1\tx\n2\ty\n"`}) { return }
+		if !check_rpc(sc, `{"id":3,"op":"query","lang":"jq","filter":".[]","from":"json","to":"csv","data":"[{\"a\":1,\"b\":\"x\"},{\"a\":2,\"b\":\"y\"}]"}`, {`"ok":true`, `"output":"a,b\n1,x\n2,y\n"`}) { return }
+		if !check_rpc(sc, `{"id":4,"op":"query","lang":"jq","filter":".[]","from":"json","to":"tsv","data":"[{\"a\":1,\"b\":\"x\"},{\"a\":2,\"b\":\"y\"}]"}`, {`"ok":true`, `"output":"a\tb\n1\tx\n2\ty\n"`}) { return }
+		_ = expect_rpc_err(sc, `{"id":5,"op":"fmt","from":"json","file":"bomb.json.gz"}`, "BUDGET_EXCEEDED")
 	})
 }

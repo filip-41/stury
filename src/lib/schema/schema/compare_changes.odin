@@ -6,6 +6,7 @@ import "base:runtime"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
+import "stury:lib/base/regex"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
@@ -493,6 +494,16 @@ limit_changed :: proc(w: ^Walk, keyword: string, x, y: Maybe(u64)) {
 text_changed :: proc(w: ^Walk, keyword, x, y: string, asserts := true) {
 	if x == y { return }
 	effect: Effect = .Narrows if x == "" else (.Widens if y == "" else .Unknown)
+	if asserts && keyword == "pattern" && x != "" && y != "" {
+		x_in_y, _, _ := regex.conjunction_included({x}, y, {}, w.scratch)
+		y_in_x, _, _ := regex.conjunction_included({y}, x, {}, w.scratch)
+		switch {
+		case x_in_y == .Included && y_in_x == .Included:         effect = .None
+		case x_in_y == .Included && y_in_x == .Not_Included:     effect = .Widens
+		case y_in_x == .Included && x_in_y == .Not_Included:     effect = .Narrows
+		case x_in_y == .Not_Included && y_in_x == .Not_Included: effect = .Both
+		}
+	}
 	emit(w, keyword, x, y, effect if asserts else .None)
 }
 

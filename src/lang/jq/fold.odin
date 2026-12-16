@@ -14,7 +14,7 @@ emit_fold_start :: proc(m: ^Machine, r: ^Regs, f: ^Input_Frame) {
 	run, s := push(m, Input_Frame, .Foreach, f.k)
 	if s != .Ok {
 		query.release(h, r.v)
-		query.release(h, init_path)
+		path_release(m, init_path)
 		r.v = query.ABSENT
 		r.sig, r.mode = .Fail, .Ret
 		return
@@ -30,7 +30,7 @@ emit_fold_start :: proc(m: ^Machine, r: ^Regs, f: ^Input_Frame) {
 	}
 	run.n, run.v, run.path, run.input, run.track = n, r.v, init_path if f.track else query.ABSENT, fold_input, f.track
 	if !f.track {
-		query.release(h, init_path)
+		path_release(m, init_path)
 	}
 	r.v = query.ABSENT
 	e, es := new_env(m, f.env, int(n.slots), false)
@@ -82,7 +82,7 @@ run_fold_update :: proc(m: ^Machine, r: ^Regs, run: ^Input_Frame, e: ^Env) {
 		if push_origin(m, state, u) != .Ok {
 			env_release(m, e)
 			query.release(h, state)
-			query.release(h, state_path)
+			path_release(m, state_path)
 			r.sig, r.mode = .Fail, .Ret
 			return
 		}
@@ -105,7 +105,7 @@ ensure_unique_fold_env :: proc(m: ^Machine, run: ^Input_Frame) -> query.Status {
 @(private)
 emit_foreach_item :: proc(m: ^Machine, r: ^Regs, run: ^Input_Frame) {
 	h := m.h
-	query.release(h, r.vpath)
+	path_release(m, r.vpath)
 	n := run.n
 	x := r.v
 	r.v, r.vpath = query.ABSENT, query.ABSENT

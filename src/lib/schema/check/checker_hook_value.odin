@@ -218,6 +218,13 @@ xml_take_has_ns_ctx :: #force_no_inline proc "contextless" (h: ^Checker) -> bool
 @(private, cold)
 open_container_xml_choice_attrs :: #force_no_inline proc "contextless" (h: ^Checker, r: ^Record, t: tape.Token, parent_b: u64) -> (failed: bool) #no_bounds_check {
 	context = h.ctx^
+	if h.plan.has_xml_ids {
+		xml_staged_push_sp(h, h.sp)
+		if h.fatal != .None {
+			xml_clear_pending_attrs(h)
+			return true
+		}
+	}
 	if .Has_Attrs in r.fast_flags {
 		if !xml_validate_pending_attrs(h, r, h.plan.attr_blocks[r.meta] - 1, t.lo, parent_b, is_choice = true) {
 			failed = true
@@ -366,6 +373,15 @@ try_open_factored :: proc($XML: bool, h: ^Checker, s: hook.Regs, t: tape.Token, 
 	if .Factored in r.flags && !h.no_factor && !h.judge_dups {
 		if fac := factor_for_token(u, t.kind); fac != nil {
 			when XML {
+				speculative_xml := h.plan.has_xml_ids && (is_choice || !fac.direct_errors || xml_in_speculative_scope(h))
+				if speculative_xml {
+					xml_staged_push_sp(h, h.sp)
+					if h.fatal != .None {
+						xml_clear_pending_attrs(h)
+						xml_pop_ns(h)
+						return s, .Stop, true
+					}
+				}
 				attr_failed := false
 				if fac.attrs > 0 {
 					if !xml_validate_pending_attrs(h, r, fac.attrs - 1, t.lo, s.b, is_choice = is_choice) {
@@ -373,7 +389,11 @@ try_open_factored :: proc($XML: bool, h: ^Checker, s: hook.Regs, t: tape.Token, 
 					}
 				}
 				xml_clear_pending_attrs(h)
-				if h.fatal != .None { xml_pop_ns(h); return s, .Stop, true }
+				if h.fatal != .None {
+					if speculative_xml { xml_staged_rollback_to_sp(h, h.sp) }
+					xml_pop_ns(h)
+					return s, .Stop, true
+				}
 			}
 			if factored_open(h, r, fac, t.lo) {
 				when XML {
@@ -385,7 +405,10 @@ try_open_factored :: proc($XML: bool, h: ^Checker, s: hook.Regs, t: tape.Token, 
 				if f == nil {
 					h.nf -= 1
 					factored_cleanup(h, factored_at(h, h.nf))
-					when XML { xml_pop_ns(h) }
+					when XML {
+						if speculative_xml { xml_staged_rollback_to_sp(h, h.sp) }
+						xml_pop_ns(h)
+					}
 					return s, .Stop, true
 				}
 				when XML {
@@ -396,6 +419,7 @@ try_open_factored :: proc($XML: bool, h: ^Checker, s: hook.Regs, t: tape.Token, 
 							h.sp -= 1
 							h.nf -= 1
 							factored_cleanup(h, factored_at(h, h.nf))
+							if speculative_xml { xml_staged_rollback_to_sp(h, h.sp) }
 							if has_ns { xml_pop_ns(h) }
 							return s, .Stop, true
 						}
@@ -405,6 +429,9 @@ try_open_factored :: proc($XML: bool, h: ^Checker, s: hook.Regs, t: tape.Token, 
 				}
 				if is_choice { h.choice_depth += 1 }
 				return {s.a, u64(uintptr(&DEAD_RECORD)), s.c}, .Next, true
+			}
+			when XML {
+				if speculative_xml { xml_staged_rollback_to_sp(h, h.sp) }
 			}
 			if h.fatal != .None {
 				when XML { xml_pop_ns(h) }
@@ -489,6 +516,9 @@ open_container_type_err :: #force_no_inline proc "contextless" (h: ^Checker, s: 
 		if !is_choice { h.failed = true }
 	}
 	if is_choice {
+		if h.xml_active && h.plan.has_xml_ids {
+			xml_staged_rollback_to_sp(h, h.sp)
+		}
 		fo := factored_at(h, h.nf - 1)
 		saved_fm := fo.active_member if count_keys else nil
 		if settle_choice(h, fo, true) { return s, .Stop, true }

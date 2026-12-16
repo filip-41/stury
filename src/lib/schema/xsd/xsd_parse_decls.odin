@@ -31,6 +31,9 @@ xp_parse_element :: proc(p: ^Xsd_Parser, val_node: tape.Node_Index, is_global: b
 		case "type":     el.type_ref, _ = xp_resolve_qname(p, xp_token_text(p, vt), val_node)
 		case "nillable": el.nillable, _ = xp_parse_bool(p, xp_token_text(p, vt), val_node)
 		case "abstract": el.is_abstract, _ = xp_parse_bool(p, xp_token_text(p, vt), val_node)
+		case "block":
+			el.block, _ = xp_parse_deriv_set(p, xp_token_text(p, vt), {.Extension, .Restriction, .Substitution}, val_node)
+			el.has_block = true
 		case "substitutionGroup":
 			xp_fail(p, .Unsupported, "xs:element substitutionGroup is not supported", val_node, xp_token_text(p, vt))
 			return nil
@@ -171,7 +174,13 @@ xp_parse_complex_type :: proc(p: ^Xsd_Parser, val_node: tape.Node_Index, is_glob
 		switch aname {
 		case "name":     ct.name = strings.trim_space(xp_token_text(p, vt))
 		case "mixed":    ct.mixed, _ = xp_parse_bool(p, xp_token_text(p, vt), val_node)
-		case "abstract": _, _ = xp_parse_bool(p, xp_token_text(p, vt), val_node)
+		case "abstract": ct.is_abstract, _ = xp_parse_bool(p, xp_token_text(p, vt), val_node)
+		case "block":
+			ct.block, _ = xp_parse_deriv_set(p, xp_token_text(p, vt), {.Extension, .Restriction}, val_node)
+			ct.has_block = true
+		case "final":
+			ct.final, _ = xp_parse_deriv_set(p, xp_token_text(p, vt), {.Extension, .Restriction}, val_node)
+			ct.has_final = true
 		}
 		if xp_failed(p) { return nil }
 	}
@@ -271,6 +280,11 @@ xp_parse_simple_type :: proc(p: ^Xsd_Parser, val_node: tape.Node_Index, is_globa
 	if st == nil { return nil }
 	st.node = val_node
 	if nm, has_nm := xp_attr_in(p, facts, "name"); has_nm { st.name = strings.trim_space(nm) }
+	if fin, has_fin := xp_attr_in(p, facts, "final"); has_fin {
+		st.final, _ = xp_parse_deriv_set(p, fin, {.Restriction, .List, .Union}, val_node)
+		st.has_final = true
+		if xp_failed(p) { return nil }
+	}
 	if is_global && st.name == "" { xp_fail(p, .Syntax, "global xs:simpleType must have a name attribute", val_node); return nil }
 
 	got_body := false

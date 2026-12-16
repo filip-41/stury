@@ -536,6 +536,8 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 		{o.diff_shape && !is_diff, "--shape only applies to diff"},
 		{o.diff_shape && o.facts, "--facts cannot be combined with diff --shape"},
 		{o.compat != .None && !is_diff, "--compat only applies to diff and schema diff"},
+		{o.allow_unknown && !is_diff, "--allow-unknown only applies to diff and schema diff"},
+		{o.allow_unknown && is_diff && o.compat == .None, "--allow-unknown requires --compat"},
 		{o.ranges && !(is_diff || is_infer), "--ranges only applies to schema infer and diff"},
 		{o.count > 0 && !is_sample, "--count only applies to schema sample"},
 		{o.sample > 0 && cmd != .Run, "--sample only applies to query execution"},
@@ -619,7 +621,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 	if cmd == .Fmt && (has_raw_opt || o.null_input || o.raw_input || o.slurp || o.from_file || o.exit_status || o.stream || o.stream_errors || o.each || has_prov || len(o.vars) > 0 || len(o.lib_dirs) > 0 || o.budget.steps > 0) {
 		return fmt.aprintf("%s cannot be combined with fmt", first_bad_opt(o), allocator = a)
 	}
-	if is_check && (o.has_to || has_layout_opt || has_raw_opt || o.color_mode != .Auto || has_dsv_out_opt || o.out_sheet != "" || o.sheet_out_flags != {} || o.exit_status || o.stream || o.stream_errors || has_prov) {
+	if is_check && (o.has_to || has_layout_opt || has_raw_opt || o.color_mode != .Auto || has_dsv_out_opt || o.out_sheet != "" || o.sheet_out_flags != {} || o.exit_status || o.stream || o.stream_errors || has_prov || (o.from_file && !has_cf)) {
 		return fmt.aprintf("%s cannot be combined with check", first_bad_opt(o), allocator = a)
 	}
 	if cmd == .Edit && ((o.color_mode == .Never && !o.diff_preview) || o.explain || o.out_sheet != "" || o.sheet_out_flags != {} || o.schema_file != "" || o.schema_table != "" || o.schema_ref != "" || len(o.schema_ref_maps) > 0 || o.schema_draft != nil || o.format_assert || o.no_formats != {} || o.skip_bad || o.quarantine != "" || o.each || has_prov) {
@@ -648,7 +650,7 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 			return strings.clone("-f - reads the filter from standard input; pass input files or -n/--null-input", a)
 		}
 	}
-	if cmd == .Run && o.from_file && o.filter == nil {
+	if (cmd == .Run || (cmd == .Edit && !has_edit_patch)) && o.from_file && o.filter == nil {
 		return strings.clone("-f/--from-file requires a filter file path", a)
 	}
 	for p in o.files {

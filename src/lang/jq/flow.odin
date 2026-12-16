@@ -70,14 +70,14 @@ key_frame :: proc(m: ^Machine, r: ^Regs, n, b: ^Node, stage: int, before: query.
 		return
 	}
 	f.n, f.env, f.input, f.path, f.i, f.v = n, env_retain(r.env), query.retain(r.input), query.retain(r.path), stage, before
-	query.release(m.h, r.path)
+	path_release(m, r.path)
 	r.n, r.k, r.track, r.path = b, f, false, query.ABSENT
 }
 
 @(private)
 emit_key :: proc(m: ^Machine, r: ^Regs, f: ^Input_Frame) {
 	h := m.h
-	query.release(h, r.vpath)
+	path_release(m, r.vpath)
 	x := r.v
 	r.v, r.vpath = query.ABSENT, query.ABSENT
 	n := f.n
@@ -136,7 +136,7 @@ step_apply :: proc(m: ^Machine, r: ^Regs, n: ^Node, t, tpath: query.Value, key, 
 		if !is_path(tpath) || path_ends_in_fact(h, tpath) {
 			s := invalid_step(m, n, t, tpath, key) if !is_path(tpath) else query.fail_fact_msg(h, "A comment step must be the last step of a path")
 			query.release(h, t)
-			query.release(h, tpath)
+			path_release(m, tpath)
 			r.sig, r.mode = fail_status(s), .Ret
 			return
 		}
@@ -147,7 +147,7 @@ step_apply :: proc(m: ^Machine, r: ^Regs, n: ^Node, t, tpath: query.Value, key, 
 	}
 	defer {
 		query.release(h, t)
-		query.release(h, tpath)
+		path_release(m, tpath)
 	}
 	v, found, s := apply_step(m, n, t, key, from, to)
 	if s != .Ok || !found {
@@ -210,7 +210,7 @@ iterate :: proc(m: ^Machine, r: ^Regs, n: ^Node, t, tpath: query.Value) {
 	if tt != .Array && tt != .Object {
 		s := query.Status.Ok if .Opt in n.flags else query.fail(h, .Types, .Iterate, t)
 		query.release(h, t)
-		query.release(h, tpath)
+		path_release(m, tpath)
 		r.sig, r.mode = fail_status(s), .Ret
 		return
 	}
@@ -219,7 +219,7 @@ iterate :: proc(m: ^Machine, r: ^Regs, n: ^Node, t, tpath: query.Value) {
 		count = query.length_of(h, t)
 		if count == 0 {
 			query.release(h, t)
-			query.release(h, tpath)
+			path_release(m, tpath)
 			r.sig, r.mode = .Go, .Ret
 			return
 		}
@@ -227,7 +227,7 @@ iterate :: proc(m: ^Machine, r: ^Regs, n: ^Node, t, tpath: query.Value) {
 	f, s := push(m, Iter_Frame, .Iter, r.k)
 	if s != .Ok {
 		query.release(h, t)
-		query.release(h, tpath)
+		path_release(m, tpath)
 		r.sig, r.mode = .Fail, .Ret
 		return
 	}
@@ -284,7 +284,7 @@ next_child :: proc(m: ^Machine, r: ^Regs, f: ^Iter_Frame) {
 drop_iter :: proc(m: ^Machine, f: ^Iter_Frame) {
 	query.cursor_close(&f.c)
 	query.release(m.h, f.of)
-	query.release(m.h, f.path)
+	path_release(m, f.path)
 	f.of, f.path = query.ABSENT, query.ABSENT
 }
 
@@ -432,7 +432,7 @@ emit_binary :: proc(m: ^Machine, r: ^Regs, f: ^Input_Frame) {
 	tail := (^Frame)(f) == m.stack.top
 	l := r.v
 	r.v = query.ABSENT
-	query.release(h, r.vpath)
+	path_release(m, r.vpath)
 	r.vpath = query.ABSENT
 	if n.kind == .And || n.kind == .Or {
 		t := truthy(l)
@@ -504,7 +504,7 @@ emit_limit :: proc(m: ^Machine, r: ^Regs, f: ^Count_Frame) {
 	c, s := push(m, Input_Frame, .Cut, nil)
 	if s != .Ok {
 		query.release(m.h, r.v)
-		query.release(m.h, r.vpath)
+		path_release(m, r.vpath)
 		r.v, r.vpath = query.ABSENT, query.ABSENT
 		r.sig, r.mode = .Fail, .Ret
 		return

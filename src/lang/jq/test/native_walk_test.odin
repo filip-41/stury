@@ -1,6 +1,8 @@
 package jq_tests
 
+import "base:runtime"
 import "core:mem"
+import "core:strings"
 import "core:testing"
 import "stury:formats/json"
 import "stury:lang/jq"
@@ -320,5 +322,236 @@ native_paths_semantics_and_edge_cases :: proc(t: ^testing.T) {
 		})
 		testing.expect_value(t, res.end, jq.Run_End.Failed)
 		testing.expect_value(t, res.err_kind, query.Error_Kind.Budget)
+	}
+}
+
+@(test)
+plan_identity_conditional_and_destroy_asan :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	arena: mem.Dynamic_Arena
+	testing.expect(t, suite_arena(&arena) == nil)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
+
+	Identity_Case :: struct {
+		src:       string,
+		input:     string,
+		want:      string,
+		root_kind: query.Cond_Op_Kind,
+	}
+	for c in ([?]Identity_Case{
+		{`select(. == 3)`, `3`, `3`, .Compare},
+		{`select(. == 3)`, `4`, ``, .Compare},
+		{`select(3 == .)`, `3`, `3`, .Compare},
+		{`select(. | contains("ok"))`, `"ok!"`, `"ok!"`, .Contains},
+		{`select(. == 3 and . != 4)`, `3`, `3`, .And},
+	}) {
+		prog, plan := analyze_walk_src(t, c.src)
+		cw := &plan.hints.conditional
+		testing.expectf(t, cw.active, "%s: expected conditional active", c.src)
+		testing.expectf(t, query.conditional_has_fast_pred(cw), "%s: expected fast pred", c.src)
+		testing.expect_value(t, cw.cmp.op, query.Compare_Op.None)
+		testing.expect(t, len(cw.pred_ops) > 0)
+		if len(cw.pred_ops) > 0 {
+			testing.expect_value(t, cw.pred_ops[len(cw.pred_ops) - 1].kind, c.root_kind)
+		}
+		res := eval_jq(t, c.src, {input_json = c.input})
+		testing.expectf(t, res.end == .Done, "%s: end=%v err=%q", c.src, res.end, res.err_msg)
+		testing.expect_value(t, res.out, c.want)
+		jq.destroy_plan(&plan)
+		jq.destroy_program(prog)
+	}
+}
+
+@(test)
+native_tostream_semantics_and_edge_cases :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	arena: mem.Dynamic_Arena
+	testing.expect(t, suite_arena(&arena) == nil)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
+
+	Case_Pair :: struct {
+		prog:  string,
+		input: string,
+		want:  string,
+	}
+	cases := [?]Case_Pair{
+		// Scalars & empty containers.
+		{`tostream`, `null`, `[[],null]`},
+		{`tostream`, `true`, `[[],true]`},
+		{`tostream`, `false`, `[[],false]`},
+		{`tostream`, `42`, `[[],42]`},
+		{`tostream`, `"hi"`, `[[],"hi"]`},
+		{`tostream`, `[]`, `[[],[]]`},
+		{`tostream`, `{}`, `[[],{}]`},
+		{`tostream | length`, `1`, `2`},
+		// Top-level empty stream & multiple inputs.
+		{`empty | tostream`, `null`, ``},
+		{`(1, [2, 3], {}) | tostream`, `null`, "[[],1]\n[[0],2]\n[[1],3]\n[[1]]\n[[],{}]"},
+		// Nested objects, arrays, empty containers, and mixed leaves (matching jq 1.8.2 verbatim).
+		{
+			`[tostream]`,
+			`[1,[],{},{"a":2,"b":[]},[3,4]]`,
+			`[[[0],1],[[1],[]],[[2],{}],[[3,"a"],2],[[3,"b"],[]],[[3,"b"]],[[4,0],3],[[4,1],4],[[4,1]],[[4]]]`,
+		},
+		{
+			`[tostream]`,
+			`{"a":1,"b":{"c":[]},"d":{}}`,
+			`[[["a"],1],[["b","c"],[]],[["b","c"]],[["d"],{}],[["d"]]]`,
+		},
+		{`[tostream]`, `[[[]]]`, `[[[0,0],[]],[[0,0]],[[0]]]`},
+		{`[tostream]`, `[[],[1]]`, `[[[0],[]],[[1,0],1],[[1,0]],[[1]]]`},
+		{`[tostream]`, `[[1],[]]`, `[[[0,0],1],[[0,0]],[[1],[]],[[1]]]`},
+		{
+			`[tostream]`,
+			`[[1],[2,3],[[4]]]`,
+			`[[[0,0],1],[[0,0]],[[1,0],2],[[1,1],3],[[1,1]],[[2,0,0],4],[[2,0,0]],[[2,0]],[[2]]]`,
+		},
+		// Built container input + roundtrip.
+		{`{a:[1,{b:2}],c:[]} | [tostream]`, `null`, `[[["a",0],1],[["a",1,"b"],2],[["a",1,"b"]],[["a",1]],[["c"],[]],[["c"]]]`},
+		{`fromstream(tostream)`, `[1,[],{},{"a":2,"b":[]},[3,4]]`, `[1,[],{},{"a":2,"b":[]},[3,4]]`},
+		// Duplicate object keys respect `.Last`.
+		{`[tostream]`, `{"a":1,"a":2}`, `[[["a"],2],[["a"]]]`},
+		// Early stop & combinators.
+		{`[limit(2; tostream)]`, `{"a":1,"b":[2,3]}`, `[[["a"],1],[["b",0],2]]`},
+		{`first({"a":1,"b":2} | tostream)`, `null`, `[["a"],1]`},
+		{`last({"a":1,"b":2} | tostream)`, `null`, `[["b"]]`},
+		{`isempty(empty | tostream), isempty(null | tostream)`, `null`, "true\nfalse"},
+		// Path tracking & user shadowing.
+		{`try path(tostream) catch .`, `1`, `"Invalid path expression with result [[],1]"`},
+		{`def tostream: "shadowed"; tostream`, `{"a":1}`, `"shadowed"`},
+	}
+	for c in cases {
+		res := eval_jq(t, c.prog, {input_json = c.input})
+		testing.expectf(t, res.end == .Done, "%s on %s: end=%v err=%q", c.prog, c.input, res.end, res.err_msg)
+		testing.expectf(t, res.out == c.want, "%s on %s:\n  got:  %s\n  want: %s", c.prog, c.input, res.out, c.want)
+	}
+
+	// Step budget exhaustion inside `tostream` stops cleanly with `.Budget`.
+	{
+		res := eval_jq(t, `tostream | length`, {
+			input_json = `[1,2,3,4,5,6,7,8,9,10]`,
+			steps      = 4,
+		})
+		testing.expect_value(t, res.end, jq.Run_End.Failed)
+		testing.expect_value(t, res.err_kind, query.Error_Kind.Budget)
+	}
+
+	// Partial document taint inside `tostream` triggers `.Tainted`.
+	{
+		src := transmute([]u8)string(`{"a":1,"b":{"c":2}}`)
+		d, derr := tape.demand_of({{tape.Name("a")}}, {.Whole}, {0}, false, context.allocator)
+		testing.expect(t, derr == nil)
+		defer tape.destroy_demand(&d)
+		doc, serr := json.scan(src, &d, .Json, {}, {}, context.allocator)
+		testing.expect(t, serr == nil)
+		defer tape.destroy(&doc)
+		res := eval_jq(t, `tostream`, {doc = &doc})
+		testing.expect_value(t, res.end, jq.Run_End.Tainted)
+	}
+}
+
+@(test)
+tostream_depth_9900_bounded_allocations :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	arena: mem.Dynamic_Arena
+	testing.expect(t, suite_arena(&arena) == nil)
+	defer mem.dynamic_arena_destroy(&arena)
+	context.allocator = mem.dynamic_arena_allocator(&arena)
+
+	DEPTH :: 9900
+	deep_json := strings.concatenate({strings.repeat("[", DEPTH), "1", strings.repeat("]", DEPTH)})
+	doc, jerr := json.build(transmute([]u8)deep_json, .Json)
+	testing.expect(t, jerr == nil)
+	defer tape.destroy(&doc)
+
+	// 1. `tostream | length` on depth-9,900 JSON stays under 20 MB cumulative allocations in `Counting_Arena`.
+	{
+		prog, errs := jq.compile(`tostream | length`)
+		testing.expect_value(t, len(errs), 0)
+		defer jq.destroy_program(prog)
+
+		ca: testkit.Counting_Arena
+		testkit.counting_arena_init(&ca, runtime.heap_allocator())
+		defer testkit.counting_arena_destroy(&ca)
+
+		h: query.Heap
+		query.heap_init(&h, testkit.counting_arena_allocator(&ca), 20 << 20)
+		defer query.heap_destroy(&h)
+
+		dv, ds := query.document_value(&h, doc, false)
+		testing.expect_value(t, ds, query.Status.Ok)
+
+		State :: struct {
+			count: int,
+			first: i64,
+			rest:  int,
+		}
+		st: State
+		run: jq.Run
+		jq.run_init(&run, prog, &h, nil)
+		end := jq.run_value(&run, dv, proc(data: rawptr, v: query.Value, hh: ^query.Heap) -> bool {
+			s := (^State)(data)
+			if s.count == 0 {
+				s.first = v.i
+			} else if v.i == 1 {
+				s.rest += 1
+			}
+			s.count += 1
+			query.release(hh, v)
+			return true
+		}, &st)
+		jq.run_destroy(&run)
+		testing.expect_value(t, end, jq.Run_End.Done)
+		testing.expect_value(t, st.count, DEPTH + 1)
+		testing.expect_value(t, st.first, i64(2))
+		testing.expect_value(t, st.rest, DEPTH)
+		testing.expect_value(t, query.heap_live(&h), u64(0))
+		testing.expectf(t, ca.used < 20 << 20, "depth-%d tostream|length allocated %d bytes (limit 20 MB)", DEPTH, ca.used)
+	}
+
+	// 2. Full `tostream` stream + `[tostream] | length` + `path(def r: (.[]?|r), .; r) | length` at depth 9,900 stay under 20 MB live heap.
+	for expr in ([?]string{
+		`tostream`,
+		`[tostream] | length`,
+		`path(def r: (.[]?|r), .; r) | length`,
+	}) {
+		prog, errs := jq.compile(expr)
+		testing.expectf(t, len(errs) == 0, "%s: %v", expr, errs)
+		defer jq.destroy_program(prog)
+
+		h: query.Heap
+		query.heap_init(&h, runtime.heap_allocator(), 20 << 20)
+		defer query.heap_destroy(&h)
+
+		dv, ds := query.document_value(&h, doc, false)
+		testing.expect_value(t, ds, query.Status.Ok)
+
+		Count_State :: struct {
+			count: int,
+			val:   i64,
+		}
+		cs: Count_State
+		run: jq.Run
+		jq.run_init(&run, prog, &h, nil)
+		end := jq.run_value(&run, dv, proc(data: rawptr, v: query.Value, hh: ^query.Heap) -> bool {
+			s := (^Count_State)(data)
+			s.count += 1
+			if v.kind == .Int {
+				s.val = v.i
+			}
+			query.release(hh, v)
+			return true
+		}, &cs)
+		jq.run_destroy(&run)
+		testing.expectf(t, end == .Done, "%s: end=%v", expr, end)
+		if expr == `[tostream] | length` {
+			testing.expect_value(t, cs.count, 1)
+			testing.expect_value(t, cs.val, i64(DEPTH + 1))
+		} else {
+			testing.expect_value(t, cs.count, DEPTH + 1)
+		}
+		testing.expect_value(t, query.heap_live(&h), u64(0))
 	}
 }

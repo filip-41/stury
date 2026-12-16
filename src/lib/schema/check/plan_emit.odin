@@ -272,6 +272,13 @@ fill_one :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, x
 		if u.factor != nil || u.arr_factor != nil {
 			f.flags += {.Factored}
 		}
+		if u.factor == nil || u.factor.attrs == 0 {
+			if ao, has_attrs := rules.node_attributes(&d.nodes[node]); has_attrs {
+				if ablk := compile_attr_block(b, d, arena, ao); ablk > 0 {
+					_ = put_checked(b, &b.attr_blocks, i32(at), ablk)
+				}
+			}
+		}
 	} else if node != rules.NONE {
 		n := &d.nodes[node]
 		f.rule_set = node_leaf(b, d, node, arena, strip = true)
@@ -279,6 +286,12 @@ fill_one :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, x
 			l := &b.leaves[f.rule_set - 1]
 			if l.min_members > 0 || l.max_members < max(u64) {
 				f.flags += {.Counted}
+			}
+			if rules.leaf_id_role(l) != .None {
+				b.p.has_xml_ids = true
+				if !(len(u.site) >= 2 && u.site[0] == tape.Name("attributes")) {
+					b.p.has_xml_elem_ids = true
+				}
 			}
 		}
 		if .Object in n.kinds || n.object >= 0 {
@@ -336,6 +349,77 @@ fill_one :: proc(b: ^Builder, d: ^rules.Description, arena: runtime.Allocator, x
 	if m.block < 0 { m.block = b.p.nothing }
 	if u.items == 0 { u.items = b.p.nothing }
 	b.records[at], b.meta[at], b.uses[at] = f, m, u
+	note_xml_rec_info(b, d, i32(at), use, node)
+}
+
+@(private = "file")
+find_xml_type_for_node :: proc(b: ^Builder, d: ^rules.Description, idx: rules.Node_Index, depth := 0) -> (decl_type: i32, decl_bt: u8, flags: rules.Xsd_Type_Flags) {
+	if idx == rules.NONE || int(idx) >= len(d.nodes) || depth > 8 { return 0, 0, {} }
+	dn := &d.nodes[idx]
+	flags = dn.xsd_type_flags
+	if len(b.node_xml_type) > 0 {
+		if ti, ok := b.node_xml_type[idx]; ok {
+			return ti, dn.xsd_builtin, flags
+		}
+	}
+	if dn.xsd_builtin > 0 {
+		return 0, dn.xsd_builtin, flags
+	}
+	if ref, has_ref := dn.ref.?; has_ref {
+		rt, rbt, rflags := find_xml_type_for_node(b, d, ref, depth + 1)
+		return rt, rbt, flags + rflags
+	}
+	if len(dn.any_of) == 2 && dn.xsd_nillable {
+		rt, rbt, rflags := find_xml_type_for_node(b, d, dn.any_of[0], depth + 1)
+		return rt, rbt, flags + rflags
+	}
+	return 0, 0, flags
+}
+
+@(private)
+extract_xml_info :: proc(b: ^Builder, d: ^rules.Description, use, node: rules.Node_Index) -> (info: Xml_Rec_Info, has_info: bool) {
+	nillable := false
+	flags: rules.Xsd_Type_Flags
+	decl_type := i32(0)
+	decl_bt := u8(0)
+	if use != rules.NONE && int(use) < len(d.nodes) {
+		un := &d.nodes[use]
+		nillable ||= un.xsd_nillable
+		dt, dbt, df := find_xml_type_for_node(b, d, use)
+		decl_type, decl_bt = dt, dbt
+		flags += df
+	}
+	if node != rules.NONE && int(node) < len(d.nodes) {
+		en := &d.nodes[node]
+		nillable ||= en.xsd_nillable
+		flags += en.xsd_type_flags
+		if decl_type == 0 {
+			dt, dbt, df := find_xml_type_for_node(b, d, node)
+			decl_type = dt
+			if decl_bt == 0 { decl_bt = dbt }
+			flags += df
+		} else if decl_bt == 0 {
+			decl_bt = en.xsd_builtin
+		}
+	}
+	if nillable { b.p.has_nillable = true }
+	if .Abstract in flags { b.p.has_xml_abstract = true }
+	if nillable || flags != {} || decl_type != 0 || decl_bt != 0 {
+		return {
+			nillable      = nillable,
+			flags         = flags,
+			declared_type = decl_type,
+			declared_bt   = decl_bt,
+		}, true
+	}
+	return {}, false
+}
+
+@(private = "file")
+note_xml_rec_info :: proc(b: ^Builder, d: ^rules.Description, rec_at: i32, use, node: rules.Node_Index) {
+	if info, has_info := extract_xml_info(b, d, use, node); has_info {
+		_ = put_checked(b, &b.xml_rec_info, rec_at, info)
+	}
 }
 
 @(private = "file", cold)
@@ -442,6 +526,50 @@ compile_xml_global_decls :: #force_no_inline proc(
 		recs[i] = {name = nm, rec_idx = at}
 	}
 	out^ = recs
+}
+
+@(private, cold)
+compile_xml_type_registry :: #force_no_inline proc(
+	b: ^Builder,
+	d: ^rules.Description,
+	arena: runtime.Allocator,
+	src: []rules.Xml_Type_Decl,
+) {
+	if len(src) == 0 { return }
+	b.node_xml_type = make(map[rules.Node_Index]i32, len(src) * 2, b.tables)
+	node_rec := make(map[rules.Node_Index]i32, len(src), b.tables)
+	out, oerr := make([]Xml_Type_Info, len(src), arena)
+	if oerr != nil {
+		refuse_plan(b, .No_Memory)
+		return
+	}
+
+	for td, i in src {
+		rec_idx := i32(-1)
+		if existing, has_ex := node_rec[td.node]; has_ex {
+			rec_idx = existing
+		} else {
+			at, _ := block_of(b, 2, {})
+			if at < 0 { return }
+			never(b, int(at) + 1)
+			fill_checked(b, d, arena, int(at), td.node, "", nil)
+			if b.err.kind != .None { return }
+			rec_idx = at
+			if !put_checked(b, &node_rec, td.node, at) { return }
+		}
+		out[i] = {
+			name         = clone_str(b, arena, td.name),
+			rec_idx      = rec_idx,
+			base_idx     = td.base_idx,
+			base_builtin = td.base_builtin,
+			bt_id        = td.bt_id,
+			deriv        = td.deriv,
+			flags        = td.flags,
+		}
+		if b.err.kind != .None { return }
+		if td.node not_in b.node_xml_type && !put_checked(b, &b.node_xml_type, td.node, i32(i) + 1) { return }
+	}
+	b.p.xml_types = out
 }
 
 @(private = "file")

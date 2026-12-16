@@ -3,6 +3,7 @@ package check
 
 import "core:mem"
 import "core:strconv"
+import "core:strings"
 import "stury:lib/core/tape"
 import "stury:lib/schema/rules"
 
@@ -608,7 +609,17 @@ check_key_constraints :: #force_no_inline proc(h: ^Checker, src: $S, keys: []rul
 			if h.fatal != .None { break }
 			if kc_dup {
 				kw := "primaryKey" if kc.primary else "uniqueKeys"
-				emit_or_first(h, .Not_Unique, at, kw, "", owner)
+				dup_at := at
+				when IS_DOC {
+					if klen == 1 && doc.nodes[row_vals[base]].lo > 0 {
+						dup_at = doc.nodes[row_vals[base]].lo
+					} else if doc.nodes[row].lo > 0 {
+						dup_at = doc.nodes[row].lo
+					}
+				}
+				detail, detail_owned := format_dup_key_detail(h, src, kc, row_vals[base:base + klen])
+				emit_dup_key_error(h, dup_at, kw, detail, owner, row_idx, kc.members[0] if klen == 1 else "")
+				if detail_owned { delete(detail, h.scratch) }
 				all_ok = false
 				break
 			}
@@ -626,4 +637,88 @@ check_key_constraints :: #force_no_inline proc(h: ^Checker, src: $S, keys: []rul
 		if h.fatal != .None || (!all_ok && !emit) { return false }
 	}
 	return all_ok
+}
+
+@(private = "file", cold)
+format_dup_key_detail :: #force_no_inline proc(h: ^Checker, src: $S, kc: rules.Key_Constraint, vals: $V) -> (string, bool) {
+	sb := strings.builder_make(h.scratch)
+	for mname, j in kc.members {
+		if j > 0 {
+			if _, err := strings.write_string(&sb, ", "); err != nil {
+				strings.builder_destroy(&sb)
+				return "", false
+			}
+		}
+		if _, err := strings.write_string(&sb, mname); err != nil {
+			strings.builder_destroy(&sb)
+			return "", false
+		}
+		if _, err := strings.write_byte(&sb, '='); err != nil {
+			strings.builder_destroy(&sb)
+			return "", false
+		}
+		val_text := ""
+		val_owned := false
+		nbuf: [64]u8 = ---
+		val := rules.Value(rules.Node_Ref{doc = src.doc, node = vals[j]}) when S == rules.Node_Ref else vals[j]
+		switch x in val {
+		case rules.Null:           val_text = "null"
+		case bool:                 val_text = "true" if x else "false"
+		case i64:                  val_text = strconv.write_int(nbuf[:], x, 10)
+		case u64:                  val_text = strconv.write_uint(nbuf[:], x, 10)
+		case f64:                  val_text = strconv.write_float(nbuf[:], x, 'g', -1, 64)
+		case rules.Number_Text:    val_text = x.text
+		case string:               val_text = x
+		case rules.Bytes:          val_text = "<bytes>"
+		case []rules.Value:        val_text = "[...]"
+		case []rules.Member_Value: val_text = "{...}"
+		case rules.Node_Ref:
+			tok := x.doc.nodes[x.node]
+			#partial switch tok.kind {
+			case .True:   val_text = "true"
+			case .False:  val_text = "false"
+			case .Null:   val_text = "null"
+			case .Object: val_text = "{...}"
+			case .Array:  val_text = "[...]"
+			case:
+				t, owned, ok := doc_token_text(x.doc, tok, h.scratch)
+				if !ok {
+					strings.builder_destroy(&sb)
+					return "", false
+				}
+				val_text, val_owned = t, owned
+			}
+		}
+		_, werr := strings.write_string(&sb, val_text)
+		if val_owned { delete(val_text, h.scratch) }
+		if werr != nil {
+			strings.builder_destroy(&sb)
+			return "", false
+		}
+	}
+	return strings.to_string(sb), true
+}
+
+@(private = "file", cold)
+emit_dup_key_error :: #force_no_inline proc(h: ^Checker, at: u64, kw, expected: string, owner: ^Record, row_idx: int, col_name: string) {
+	if h.quiet { return }
+	target: ^Sink = h.sink if h.sink != nil else nil
+	if target == nil && h.first_recorded { return }
+	inst_steps := make([dynamic]tape.Step, h.scratch)
+	kw_steps := make([dynamic]tape.Step, h.scratch)
+	defer {
+		delete(inst_steps)
+		delete(kw_steps)
+	}
+	ok := append_current_instance_path(h, &inst_steps, owner) &&
+		append_steps(h, &inst_steps, tape.Index(row_idx)) &&
+		(col_name == "" || append_steps(h, &inst_steps, tape.Name(col_name))) &&
+		append_current_keyword_path(h, &kw_steps, owner) &&
+		append_steps(h, &kw_steps, tape.Name(kw))
+	if !ok {
+		h.fatal = .No_Memory
+		if target != nil { target.oom = true }
+		return
+	}
+	emit_check_error_steps(h, target, .Not_Unique, at, kw, expected, inst_steps[:], kw_steps[:], h.buffering_choice)
 }

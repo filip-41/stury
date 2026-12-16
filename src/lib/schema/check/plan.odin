@@ -122,6 +122,25 @@ Xml_Global_Rec :: struct {
 	rec_idx: i32,
 }
 
+@(private)
+Xml_Type_Info :: struct {
+	name:         string,
+	rec_idx:      i32,
+	base_idx:     i32,
+	base_builtin: u8,
+	bt_id:        u8,
+	deriv:        rules.Xml_Deriv_Kind,
+	flags:        rules.Xsd_Type_Flags,
+}
+
+@(private)
+Xml_Rec_Info :: struct {
+	nillable:      bool,
+	flags:         rules.Xsd_Type_Flags,
+	declared_type: i32, // 1 + index in `Plan.xml_types`, 0 for none
+	declared_bt:   u8,
+}
+
 // A self-contained, thread-safe compiled schema check plan. Read-only after `compile` except for the mutex-guarded
 // lazy regex automaton cache in `arena`.
 Plan :: struct {
@@ -141,12 +160,19 @@ Plan :: struct {
 	attr_wc_blocks:   []i32,                     // per-attr-record `1 + wc_idx` into `attr_wildcards` (`nil` when absent)
 	xml_global_elems: []Xml_Global_Rec,          // arena-owned global XML element declarations for strict/lax wildcards
 	xml_global_attrs: []Xml_Global_Rec,          // arena-owned global XML attribute declarations for strict/lax wildcards
+	xml_types:        []Xml_Type_Info,           // arena-owned XSD named types & reachable built-ins for `xsi:type`
+	xml_rec_info:     []Xml_Rec_Info,            // per-record XSD metadata (`nil` when no XSD type/nillable info present)
+	xml_leaf_info:    []Xml_Rec_Info,            // per-leaf XSD metadata (`nil` when no XSD factored-leaf metadata present)
 	sql_checks:       []Sql_Check_Plan,          // arena-owned cross-column DDL CHECK rules (`nil` when absent)
 	sql_cols:         []string,                  // deduplicated top-level column names referenced by `sql_checks`
 	sql_row_depth:    u8,                        // 0 for single-row object, 1 for `as_array` of rows
 	has_attrs:        bool,                      // true when any record in this plan carries compiled XML `attributes`
 	has_cms:          bool,                      // true when any record or factor in this plan carries an XML content model
-	has_xml_rules:    bool,                      // true when `len(target_ns) > 0 || has_cms || len(attr_wildcards) > 0`
+	has_nillable:     bool,                      // true when any record in this plan permits `xsi:nil="true"`
+	has_xml_ids:      bool,                      // true when any attribute or element record uses XML ID/IDREF/IDREFS
+	has_xml_elem_ids: bool,                      // true when any element/content record (not just attrs) uses ID/IDREF/IDREFS
+	has_xml_abstract: bool,                      // true when any element or named type in this plan is `abstract="true"`
+	has_xml_rules:    bool,                      // true when XML-specific post-parse validation rules apply
 	arena:       mem.Dynamic_Arena,
 	arena_ready: bool,
 	allocator:   runtime.Allocator,
@@ -181,6 +207,8 @@ plan_destroy :: proc(p: ^Plan) {
 		delete(p.attr_blocks, p.allocator)
 		delete(p.cm_blocks, p.allocator)
 		delete(p.attr_wc_blocks, p.allocator)
+		delete(p.xml_rec_info, p.allocator)
+		delete(p.xml_leaf_info, p.allocator)
 	}
 	if p.arena_ready { mem.dynamic_arena_destroy(&p.arena) }
 	p^ = {}
@@ -246,6 +274,8 @@ compile :: proc(d: ^rules.Description, allocator := context.allocator) -> (p: Pl
 		nothing_stack = make([dynamic]Nothing_Frame, tables),
 		eval_queue = make([dynamic]Eval_Work, tables),
 		attr_blocks = make(map[i32]i32, 0, tables),
+		xml_rec_info = make(map[i32]Xml_Rec_Info, 0, tables),
+		xml_leaf_info = make(map[i32]Xml_Rec_Info, 0, tables),
 	}
 
 	member_arena: mem.Dynamic_Arena
@@ -260,6 +290,7 @@ compile :: proc(d: ^rules.Description, allocator := context.allocator) -> (p: Pl
 	if at, _ := block_of(&b, 2, {}); at >= 0 {
 		never(&b, 1)
 		if xext, is_xml_ext := d.ext.(rules.Xml_Schema_Ext); is_xml_ext {
+			b.is_xml_ext = true
 			if len(xext.target_namespace) > 0 {
 				p.target_ns = clone_str(&b, arena, xext.target_namespace)
 			}
@@ -276,8 +307,13 @@ compile :: proc(d: ^rules.Description, allocator := context.allocator) -> (p: Pl
 			work := conjoin_description(&b, d, arena, tables, allocator)
 			if b.err.kind == .None {
 				p.nothing = checked_block(&b, &work, arena, block_key(typeid_of(rules.Array), -1, 0), nil, rules.NONE, ITEMS[:])
-				fill_checked(&b, &work, arena, 0, work.root, "", nil)
-				fill_pending(&b, &work, arena)
+				if xext, is_xml_ext := d.ext.(rules.Xml_Schema_Ext); is_xml_ext && len(xext.types) > 0 && b.err.kind == .None {
+					compile_xml_type_registry(&b, &work, arena, xext.types)
+				}
+				if b.err.kind == .None {
+					fill_checked(&b, &work, arena, 0, work.root, "", nil)
+					fill_pending(&b, &work, arena)
+				}
 				if xext, is_xml_ext := d.ext.(rules.Xml_Schema_Ext); is_xml_ext && b.err.kind == .None {
 					if len(xext.global_elements) > 0 {
 						compile_xml_global_decls(&b, &work, arena, xext.global_elements, &p.xml_global_elems)
@@ -419,7 +455,11 @@ Builder :: struct {
 	cm_blocks:      map[i32]i32, // record index -> 1 + content model index (empty on JSON/DDL)
 	obj_attr_wcs:   map[i32]i32, // `Description.objects` index -> 1 + attr wildcard index (empty on JSON/DDL)
 	attr_wc_blocks: map[i32]i32, // attr-block record index -> 1 + attr wildcard index (empty on JSON/DDL)
-	nest:          int,
+	node_xml_type:  map[rules.Node_Index]i32, // XSD named type/built-in `Node_Index` -> 1 + index in `Plan.xml_types`
+	xml_rec_info:   map[i32]Xml_Rec_Info,     // record index -> XSD metadata (`nillable`, `block`, `abstract`, declared type)
+	xml_leaf_info:  map[i32]Xml_Rec_Info,     // leaf index -> XSD metadata (`nillable`, `block`, `abstract`, declared type)
+	is_xml_ext:     bool,
+	nest:           int,
 	merged:       int, // members held by the objects `conjoin_objects` made
 	err:          Compile_Error,
 }
@@ -512,6 +552,34 @@ plan_finish :: proc(b: ^Builder, tables_arena: ^mem.Dynamic_Arena, tables_alive:
 		}
 		p.attr_wc_blocks = wb
 	}
+	if len(b.xml_rec_info) > 0 {
+		xi, xerr := make([]Xml_Rec_Info, len(b.records), p.allocator)
+		if xerr != nil {
+			delete(slots, p.allocator)
+			refuse_plan(b, .No_Memory)
+			return
+		}
+		for rec_idx, info in b.xml_rec_info {
+			xi[rec_idx] = info
+		}
+		p.xml_rec_info = xi
+	}
+	if len(b.xml_leaf_info) > 0 && len(b.leaves) > 0 {
+		xl, xerr := make([]Xml_Rec_Info, len(b.leaves), p.allocator)
+		if xerr != nil {
+			delete(slots, p.allocator)
+			delete(p.xml_rec_info, p.allocator)
+			p.xml_rec_info = nil
+			refuse_plan(b, .No_Memory)
+			return
+		}
+		for leaf_idx, info in b.xml_leaf_info {
+			if leaf_idx >= 0 && int(leaf_idx) < len(xl) {
+				xl[leaf_idx] = info
+			}
+		}
+		p.xml_leaf_info = xl
+	}
 	// Release all compile-only tables before shrinking plan slices and allocating `solo`, keeping peak memory low.
 	mem.dynamic_arena_destroy(tables_arena)
 	tables_alive^ = false
@@ -549,12 +617,15 @@ plan_finish :: proc(b: ^Builder, tables_arena: ^mem.Dynamic_Arena, tables_alive:
 					if l.min_length == 0 && l.max_length == max(u64) && l.pattern == nil && l.formats == {} && .Xsd_Calendar not_in l.flags {
 						ff += {.Pure_String}
 					}
-					if !l.minimum.set && !l.maximum.set && !l.multiple_of.set && .Integer_Spelled not_in l.flags {
+					if !l.minimum.set && !l.maximum.set && !l.multiple_of.set && .Integer_Spelled not_in l.flags && .Xsd_Decimal not_in l.flags {
 						ff += {.Pure_Number}
 					}
 					if l.min_items == 0 && l.max_items == max(u64) {
 						ff += {.Pure_Array}
 					}
+				}
+				if rules.leaf_id_role(l) != .None {
+					ff -= {.Pure_String, .Pure_Number, .Pure_Scalar, .Trivial_Object, .Trivial_Array}
 				}
 			}
 			if len(u.requires) > 0 {
@@ -576,13 +647,26 @@ plan_finish :: proc(b: ^Builder, tables_arena: ^mem.Dynamic_Arena, tables_alive:
 			if has_xml_cms && u.factor != nil && u.factor.cm > 0 {
 				p.has_cms = true
 			}
+			if len(p.xml_rec_info) > 0 {
+				xri := p.xml_rec_info[i]
+				if .Abstract in xri.flags { p.has_xml_abstract = true }
+				if xri.nillable || .Abstract in xri.flags || .Any_Type in xri.flags {
+					ff -= {.Pure_String, .Pure_Number, .Pure_Scalar, .Trivial_Object, .Trivial_Array}
+				}
+			}
 			r.fast_flags = ff
 		}
 		solo[2 * i] = r
 		solo[2 * i].word = NO_KEY
 		solo[2 * i + 1] = Record{word = NO_KEY, meta = u32(i), kind = .End}
 	}
-	p.has_xml_rules = len(p.target_ns) > 0 || p.has_cms || len(p.attr_wildcards) > 0
+	for &xt in p.xml_types {
+		if .Abstract in xt.flags {
+			p.has_xml_abstract = true
+			break
+		}
+	}
+	p.has_xml_rules = len(p.target_ns) > 0 || p.has_cms || len(p.attr_wildcards) > 0 || p.has_nillable || p.has_xml_ids || p.has_xml_abstract || len(p.xml_types) > 0 || len(p.xml_leaf_info) > 0
 	memo, merr := make([]u8, 2 * len(p.records), p.allocator)
 	if merr != nil {
 		refuse_plan(b, .No_Memory)

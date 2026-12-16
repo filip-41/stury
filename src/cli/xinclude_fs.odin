@@ -102,6 +102,46 @@ xi_ancestors_within :: proc(canon_root, cand: string, alloc: runtime.Allocator) 
 }
 
 @(private = "file", optimization_mode = "favor_size")
+xi_hex_val :: proc "contextless" (c: u8) -> (u8, bool) {
+	switch c {
+	case '0' ..= '9': return c - '0', true
+	case 'a' ..= 'f': return c - 'a' + 10, true
+	case 'A' ..= 'F': return c - 'A' + 10, true
+	}
+	return 0, false
+}
+
+@(private = "file", optimization_mode = "favor_size")
+xi_percent_decode :: proc(href: string, buf: ^[dynamic]u8) -> (string, runtime.Allocator_Error) {
+	if strings.index_byte(href, '%') < 0 {
+		return href, nil
+	}
+	clear(buf)
+	if rerr := reserve(buf, len(href)); rerr != nil {
+		return "", rerr
+	}
+	raw := transmute([]u8)href
+	for i := 0; i < len(raw); {
+		if raw[i] == '%' && i + 2 < len(raw) {
+			if hi, hok := xi_hex_val(raw[i + 1]); hok {
+				if lo, lok := xi_hex_val(raw[i + 2]); lok {
+					if _, aerr := append(buf, (hi << 4) | lo); aerr != nil {
+						return "", aerr
+					}
+					i += 3
+					continue
+				}
+			}
+		}
+		if _, aerr := append(buf, raw[i]); aerr != nil {
+			return "", aerr
+		}
+		i += 1
+	}
+	return string(buf[:]), nil
+}
+
+@(private = "file", optimization_mode = "favor_size")
 xinclude_fs_load :: proc(
 	raw_ctx: rawptr,
 	base_uri: string,
@@ -120,19 +160,30 @@ xinclude_fs_load :: proc(
 		return nil, "", .Forbidden
 	}
 
+	decoded_buf: [dynamic]u8
+	decoded_buf.allocator = allocator
+	defer delete(decoded_buf)
+	path_href, derr := xi_percent_decode(href, &decoded_buf)
+	if derr != nil {
+		return nil, "", .Out_Of_Memory
+	}
+	if path_href != href && xi_has_forbidden_scheme_or_nul(path_href) {
+		return nil, "", .Forbidden
+	}
+
 	// Reject absolute paths outright unless they resolve lexically inside `canon_root` (still blocked for safety if outside).
-	is_abs_href := filepath.is_abs(href) || href[0] == '/'
+	is_abs_href := filepath.is_abs(path_href) || path_href[0] == '/'
 	when ODIN_OS == .Windows {
-		is_abs_href = is_abs_href || href[0] == '\\'
+		is_abs_href = is_abs_href || path_href[0] == '\\'
 	}
 	cand: string
 	if is_abs_href {
-		cl, cerr := filepath.clean(href, allocator)
+		cl, cerr := filepath.clean(path_href, allocator)
 		if cerr != nil { return nil, "", .Out_Of_Memory }
 		cand = cl
 	} else {
 		bdir := xi_resolve_base_dir(ctx, base_uri, allocator)
-		joined, jerr := filepath.join({bdir, href}, allocator)
+		joined, jerr := filepath.join({bdir, path_href}, allocator)
 		if jerr != nil { return nil, "", .Out_Of_Memory }
 		defer delete(joined, allocator)
 		cl, cerr := filepath.clean(joined, allocator)

@@ -77,3 +77,20 @@ engine_inspect_formats :: proc(t: ^testing.T) {
 		tape.destroy_document(&jdoc)
 	}
 }
+
+@(test)
+engine_inspect_malformed_ndjson_returns_error :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	for tc in ([?]struct {
+		fr:  engine.Framing,
+		src: string,
+	}{
+		{.Lines, "{\"a\":1}\n{bad}\n"},
+		{.Seq, "\x1e{\"a\":1}\n\x1e{bad}\n"},
+	}) {
+		jb, ierr := engine.inspect_to_json(transmute([]u8)tc.src, engine.spec_of_id(.Json), allow_generic = true, framing = tc.fr)
+		testing.expect(t, ierr != nil, "expected error on malformed stream")
+		delete(jb)
+	}
+}

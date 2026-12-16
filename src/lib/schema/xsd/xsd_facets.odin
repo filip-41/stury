@@ -54,11 +54,18 @@ xc_compile_global_simple :: proc(c: ^Xsd_Compiler, idx, depth: int, slot: Simple
 	case .Attr:
 		sr.node.kinds -= {.Null}
 	}
+	sr.node.xsd_builtin = 0
 	nid := db_add_node(&c.b, sr.node)
 	if db_failed(&c.b) { return rules.NONE }
 	cache[idx] = nid
 	if eff != .Attr { db_name_node(&c.b, nid, st.name) }
 	return nid
+}
+
+@(private)
+eff_simple_final :: proc "contextless" (c: ^Xsd_Compiler, st: ^Xsd_Simple_Type) -> Xsd_Deriv_Flags {
+	if st.has_final { return st.final }
+	return c.schema.final_default & {.Restriction, .List, .Union}
 }
 
 @(private)
@@ -70,6 +77,14 @@ xc_build_simple_type :: proc(c: ^Xsd_Compiler, st: ^Xsd_Simple_Type, depth: int)
 		if st.inline_base != nil {
 			sr = xc_build_simple_type(c, st.inline_base, depth + 1)
 		} else {
+			if !qname_is_xsd(st.base) && qname_is_local(c, st.base) {
+				if bidx, found := c.schema.simple_map[st.base.local]; found {
+					if .Restriction in eff_simple_final(c, c.schema.simple_types[bidx]) {
+						xc_fail(c, .Syntax, "cannot restrict simpleType with final=\"restriction\"", st.node, st.base.local)
+						return {}
+					}
+				}
+			}
 			ok: bool
 			sr, ok = xc_resolve_simple_qname(c, st.base, st.node, depth)
 			if !ok { rules.node_destroy_slices(&sr.node, c.b.allocator); return {} }
@@ -108,6 +123,10 @@ xc_build_simple_type :: proc(c: ^Xsd_Compiler, st: ^Xsd_Simple_Type, depth: int)
 			} else {
 				bidx, ok := xc_resolve_local(c, mt, &c.schema.simple_map, st.node, "xs:union memberType uses an external namespace", "unresolved memberType in xs:union")
 				if !ok { return {} }
+				if .Union in eff_simple_final(c, c.schema.simple_types[bidx]) {
+					xc_fail(c, .Syntax, "cannot use simpleType with final=\"union\" as xs:union memberType", st.node, mt.local)
+					return {}
+				}
 				nid = xc_compile_global_simple(c, bidx, depth + 1)
 			}
 			if db_failed(&c.b) || !db_push(&c.b, &arms, nid) { return {} }
@@ -141,6 +160,10 @@ xc_list_item_pattern_qname :: proc(c: ^Xsd_Compiler, qn: Xsd_QName, node: tape.N
 	}
 	bidx, ok := xc_resolve_local(c, qn, &c.schema.simple_map, node, "xs:list itemType uses an external namespace", "unresolved xs:list itemType")
 	if !ok { return "" }
+	if .List in eff_simple_final(c, c.schema.simple_types[bidx]) {
+		xc_fail(c, .Syntax, "cannot use simpleType with final=\"list\" as xs:list itemType", node, qn.local)
+		return ""
+	}
 	if c.active_simple[bidx] { xc_fail(c, .Cycle, "circular xs:list itemType", node, qn.local); return "" }
 	c.active_simple[bidx] = true
 	res := simple_type_list_item_pattern(c, c.schema.simple_types[bidx], depth + 1)
@@ -235,9 +258,10 @@ simple_type_list_item_pattern :: proc(c: ^Xsd_Compiler, st: ^Xsd_Simple_Type, de
 
 // Normalizes an XSD decimal literal into `c.b.scratch`, distinguishing OOM from invalid syntax.
 @(private = "file")
-normalize_xsd_decimal :: proc(c: ^Xsd_Compiler, raw: string) -> (norm: string, ok: bool) {
+normalize_xsd_decimal :: proc(c: ^Xsd_Compiler, raw: string, reject_exp := false) -> (norm: string, ok: bool) {
 	t := strings.trim_space(raw)
 	if len(t) == 0 { return "", false }
+	if reject_exp && strings.contains_any(t, "eE") { return "", false }
 	if rules.valid_decimal_text(t) { return t[1:] if t[0] == '+' else t, true }
 	dst, aerr := make([]u8, len(t) + 2, c.b.scratch)
 	if aerr != nil { db_note_alloc_fail(&c.b); return "", false }
@@ -260,18 +284,18 @@ parse_literal_for_node :: proc(c: ^Xsd_Compiler, raw: string, n: ^rules.Node, de
 		}
 		return nil, false
 	}
-	return parse_typed_literal(c, raw, n.kinds)
+	return parse_typed_literal(c, raw, n.kinds, n.xsd_decimal)
 }
 
 @(private = "file")
-parse_typed_literal :: proc(c: ^Xsd_Compiler, raw: string, kinds: rules.Kinds) -> (rules.Value, bool) {
+parse_typed_literal :: proc(c: ^Xsd_Compiler, raw: string, kinds: rules.Kinds, xsd_decimal := false) -> (rules.Value, bool) {
 	t := strings.trim_space(raw)
 	if .Bool in kinds && .String not_in kinds {
 		if t == "true" || t == "1" { return true, true }
 		if t == "false" || t == "0" { return false, true }
 	}
 	if (.Integer in kinds || .Number in kinds) && .String not_in kinds {
-		if norm, ok := normalize_xsd_decimal(c, t); ok {
+		if norm, ok := normalize_xsd_decimal(c, t, xsd_decimal); ok {
 			is_frac := strings.contains_any(norm, ".eE")
 			if .Number not_in kinds && is_frac { return nil, false }
 			if .Integer in kinds && !is_frac {
@@ -347,7 +371,7 @@ apply_facets :: proc(c: ^Xsd_Compiler, sr: ^Simple_Result, facets: []Xsd_Facet, 
 				xc_fail(c, .Unsupported, "range facets on date/time/duration XSD datatypes are not supported", f.node, f.value)
 				return
 			}
-			norm, nok := normalize_xsd_decimal(c, f.value)
+			norm, nok := normalize_xsd_decimal(c, f.value, n.xsd_decimal)
 			if !nok {
 				if !db_failed(&c.b) { xc_fail(c, .Bad_Facet, "invalid numeric bound facet value", f.node, f.value) }
 				return
@@ -532,6 +556,7 @@ apply_digit_facets :: proc(
 	}
 	if n.scalar.kind == .Decimal || .Number in n.kinds {
 		n.scalar.kind = .Decimal
+		n.xsd_decimal = true
 		if has_total && total_d <= 255 { n.scalar.precision = u8(total_d) }
 		if has_frac && frac_d <= 255 { n.scalar.scale = u8(frac_d) }
 	}

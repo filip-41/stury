@@ -6,6 +6,7 @@ import "core:fmt"
 import "core:io"
 import "core:slice"
 import "core:strings"
+import "core:sync"
 import "stury:engine"
 import "stury:lang/jq"
 import "stury:lib/core/tape"
@@ -21,7 +22,45 @@ Edit_Part :: struct { span_idx: int, bytes: []u8 }
 
 @(private)
 edit_can_multi_doc :: proc "contextless" (e: engine.Format_Entry, fr: engine.Framing) -> bool {
-	return !e.tabular && ((fr == .Single && (.Multi_Doc_Edit in e.caps || .Concat_Promote in e.caps || e.id == .Jsonc || e.id == .Json5)) || fr == .Concatenated)
+	return !e.tabular && ((fr == .Single && (.Multi_Doc_Edit in e.caps || .Concat_Promote in e.caps)) || fr == .Concatenated)
+}
+
+@(private)
+edit_budget_alloc :: proc "contextless" (sh: ^Shared_Query_State, fallback: runtime.Allocator) -> runtime.Allocator {
+	return sh.budget_alloc if (sh != nil && sh.budget_alloc.procedure != nil) else fallback
+}
+
+@(private)
+edit_budget_exceeded :: proc(bguard: ^Locked_Allocator, o: ^Options, is_alloc := false) -> bool {
+	if bguard != nil && sync.atomic_load(&bguard.exceeded) != 0 {
+		return true
+	}
+	return is_alloc && o != nil && o.budget.memory > 0
+}
+
+@(private)
+edit_err_is_alloc :: proc "contextless" (err: engine.Edit_Error) -> bool {
+	_, ok := err.(runtime.Allocator_Error)
+	return ok
+}
+
+@(private)
+tape_err_is_alloc :: proc "contextless" (err: tape.Error) -> bool {
+	_, ok := err.(runtime.Allocator_Error)
+	return ok
+}
+
+@(private)
+edit_report_oom :: proc(ci_rep: ^CI_Report, stderr_w: io.Writer, disp: string, o: ^Options, bguard: ^Locked_Allocator, is_alloc := true) {
+	if edit_budget_exceeded(bguard, o, is_alloc) {
+		if ci_rep != nil {
+			_ = ci_record_tape_error(ci_rep, disp, tape.Exceeded{at = tape.NO_BYTE, kind = .Memory}, nil, nil)
+		} else {
+			_ = print_tape_error(stderr_w, disp, tape.Exceeded{at = tape.NO_BYTE, kind = .Memory}, nil, nil)
+		}
+		return
+	}
+	fmt.wprintln(stderr_w, "stury: error: out of memory")
 }
 
 @(private)
@@ -211,9 +250,15 @@ edit_run_doc :: proc(
 	}
 
 	no_snip := len(o.redact_paths) > 0
-	doc, berr := engine.build(src, sp, ro, alloc)
+	balloc := edit_budget_alloc(sh, alloc)
+	bguard := &sh.budget_guard if (sh != nil && o.budget.memory > 0) else nil
+	doc, berr := engine.build(src, sp, ro, balloc)
 	if berr != nil {
-		_ = report_tape_error(ci_rep, stderr_w, display, berr, src, sp, false, place_src, place_off, no_snippet = no_snip)
+		if edit_budget_exceeded(bguard, o, tape_err_is_alloc(berr)) {
+			edit_report_oom(ci_rep, stderr_w, display, o, bguard, tape_err_is_alloc(berr))
+		} else {
+			_ = report_tape_error(ci_rep, stderr_w, display, berr, src, sp, false, place_src, place_off, no_snippet = no_snip)
+		}
 		return parts, false, false, EXIT_RUNTIME
 	}
 	root_is_flow := tape.style(&doc, tape.ROOT) == .Flow
@@ -272,30 +317,34 @@ edit_run_doc :: proc(
 		last_falsy = (vt == .Null || vt == .False)
 		if i == 0 {
 			yopts := tape.Yaml_Options{dialect = o.yaml_schema} if o.yaml_schema_set else {}
-			cres, cerr := engine.reconcile_edit(&ev.h, ov, v, sp, eopts, alloc, yopts)
+			cres, cerr := engine.reconcile_edit(&ev.h, ov, v, sp, eopts, balloc, yopts)
 			if cerr != nil {
 				engine.destroy_commit_result(&cres)
-				msg := edit_error_text(cerr, alloc)
-				edit_fail_msg(ci_rep, stderr_w, display, "stury: edit refused", msg)
-				delete(msg, alloc)
+				if edit_budget_exceeded(bguard, o, edit_err_is_alloc(cerr)) {
+					edit_report_oom(ci_rep, stderr_w, display, o, bguard, edit_err_is_alloc(cerr))
+				} else {
+					msg := edit_error_text(cerr, alloc)
+					edit_fail_msg(ci_rep, stderr_w, display, "stury: edit refused", msg)
+					delete(msg, alloc)
+				}
 				return parts, false, false, EXIT_RUNTIME
 			}
 			edit_append_unshared(unshared_out, cres.unshared, alloc)
 			cloned, cl_err := slice.clone(cres.bytes, alloc)
 			engine.destroy_commit_result(&cres)
 			if cl_err != nil {
-				fmt.wprintln(stderr_w, "stury: error: out of memory")
+				edit_report_oom(ci_rep, stderr_w, display, o, bguard, cl_err != .None)
 				return parts, false, false, EXIT_RUNTIME
 			}
 			if _, aerr := append(&parts, cloned); aerr != nil {
 				delete(cloned, alloc)
-				fmt.wprintln(stderr_w, "stury: error: out of memory")
+				edit_report_oom(ci_rep, stderr_w, display, o, bguard, aerr != .None)
 				return parts, false, false, EXIT_RUNTIME
 			}
 		} else {
-			buf, berr2 := make([dynamic]u8, 0, 128, alloc)
+			buf, berr2 := make([dynamic]u8, 0, 0 if o.budget.memory > 0 else 128, balloc)
 			if berr2 != nil {
-				fmt.wprintln(stderr_w, "stury: error: out of memory")
+				edit_report_oom(ci_rep, stderr_w, display, o, bguard, berr2 != .None)
 				return parts, false, false, EXIT_RUNTIME
 			}
 			e_sp, ok_e := engine.entry_of_spec(sp)
@@ -311,11 +360,16 @@ edit_run_doc :: proc(
 			}
 			wopts := make_write_opts(o, sp, indent_val)
 			if !single_doc { wopts.framing = .None }
-			ok, emsg := write_value_as_format(&ev.h, v, sp, wopts, &buf, {}, int(o.budget.depth), alloc)
+			ok, emsg := write_value_as_format(&ev.h, v, sp, wopts, &buf, {}, int(o.budget.depth), balloc)
 			if !ok {
 				delete(buf)
-				edit_fail_msg(ci_rep, stderr_w, display, "stury: edit", emsg)
-				delete(emsg, alloc)
+				if edit_budget_exceeded(bguard, o, false) {
+					delete(emsg, balloc)
+					edit_report_oom(ci_rep, stderr_w, display, o, bguard, true)
+				} else {
+					edit_fail_msg(ci_rep, stderr_w, display, "stury: edit", emsg)
+					delete(emsg, balloc)
+				}
 				return parts, false, false, EXIT_RUNTIME
 			}
 			if !single_doc {
@@ -325,9 +379,15 @@ edit_run_doc :: proc(
 					}
 				}
 			}
-			if _, aerr := append(&parts, buf[:]); aerr != nil {
-				delete(buf)
-				fmt.wprintln(stderr_w, "stury: error: out of memory")
+			cloned_part, cl2_err := slice.clone(buf[:], alloc)
+			delete(buf)
+			if cl2_err != nil {
+				edit_report_oom(ci_rep, stderr_w, display, o, bguard, cl2_err != .None)
+				return parts, false, false, EXIT_RUNTIME
+			}
+			if _, aerr := append(&parts, cloned_part); aerr != nil {
+				delete(cloned_part, alloc)
+				edit_report_oom(ci_rep, stderr_w, display, o, bguard, aerr != .None)
 				return parts, false, false, EXIT_RUNTIME
 			}
 		}
@@ -341,7 +401,10 @@ json_needs_sep :: #force_inline proc "contextless" (prev, next: []u8) -> bool {
 	if len(prev) == 0 || len(next) == 0 { return false }
 	a := prev[len(prev) - 1]
 	b := next[0]
-	if a == '}' || a == ']' || a == '"' || b == '{' || b == '[' || b == '"' { return false }
+	if a == '}' || a == ']' || a == '"' || a == '\'' || a == ' ' || a == '\t' || a == '\n' || a == '\r' ||
+	   b == '{' || b == '[' || b == '"' || b == '\'' || b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+		return false
+	}
 	return true
 }
 
@@ -580,6 +643,68 @@ markdown_frontmatter_prepare :: proc(
 }
 
 @(private)
+yaml_is_empty_or_comments :: proc "contextless" (src: []u8) -> bool {
+	i := 0
+	if len(src) >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF {
+		i = 3
+	}
+	for i < len(src) {
+		switch src[i] {
+		case ' ', '\t', '\n', '\r':
+			i += 1
+		case '#':
+			for i < len(src) && src[i] != '\n' && src[i] != '\r' {
+				i += 1
+			}
+		case:
+			return false
+		}
+	}
+	return true
+}
+
+@(private)
+markdown_fm_build_bytes :: proc(
+	fm_kind: Frontmatter_Kind,
+	eol: string,
+	fm_src: []u8,
+	alloc: runtime.Allocator,
+) -> (eff_src: []u8, synth_prefix: string, owned: bool, err: runtime.Allocator_Error) {
+	if fm_kind != .Yaml || !yaml_is_empty_or_comments(fm_src) {
+		return fm_src, "", false, nil
+	}
+	prefix := "---\r\n" if eol == "\r\n" else "---\n"
+	buf := make([]u8, len(prefix) + len(fm_src), alloc) or_return
+	copy(buf[:len(prefix)], prefix)
+	if len(fm_src) > 0 {
+		copy(buf[len(prefix):], fm_src)
+	}
+	return buf, prefix, true, nil
+}
+
+@(private)
+markdown_fm_strip_synth :: proc(
+	edited: []u8,
+	synth_prefix: string,
+	alloc: runtime.Allocator,
+) -> (out: []u8, err: runtime.Allocator_Error) {
+	if synth_prefix == "" {
+		return edited, nil
+	}
+	start := 0
+	if len(edited) >= len(synth_prefix) && string(edited[:len(synth_prefix)]) == synth_prefix {
+		start = len(synth_prefix)
+	} else if len(edited) >= 4 && string(edited[:4]) == "--- " {
+		start = 4
+	} else if len(edited) >= 5 && string(edited[:5]) == "---\r\n" {
+		start = 5
+	} else if len(edited) >= 4 && string(edited[:4]) == "---\n" {
+		start = 4
+	}
+	return slice.clone(edited[start:], alloc)
+}
+
+@(private)
 markdown_frontmatter_rejoin :: proc(
 	src: []u8,
 	fm: Frontmatter_Split,
@@ -630,6 +755,8 @@ edit_one_file :: proc(
 		e, _ = engine.entry_of_spec(sp)
 	}
 	no_snip := len(o.redact_paths) > 0
+	balloc := edit_budget_alloc(sh, alloc)
+	bguard := &sh.budget_guard if (sh != nil && o.budget.memory > 0) else nil
 	unshared := make([dynamic]engine.Edit_Unshare_Event, alloc)
 	defer if !skip_release { edit_destroy_unshared(&unshared, alloc) }
 
@@ -646,8 +773,15 @@ edit_one_file :: proc(
 			return EXIT_RUNTIME, false, false, false
 		}
 		fm_ro := read_opts_of(o, fm_sp, runner, xml_transcoded = v.transcoded)
+		if o.budget.memory > 0 { fm_ro.scratch = balloc }
 		fm_src := src[fm.fm_lo:fm.fm_hi]
-		parts, lf, hlt, ec := edit_run_doc(o, sh, worker, fm_src, fm_sp, fm_ro, true, disp, stderr_w, alloc, src, u64(fm.fm_lo), ci_rep, doc_index = 0, unshared_out = &unshared, file_idx = file_idx)
+		fm_eff, fm_synth_prefix, fm_eff_owned, fm_serr := markdown_fm_build_bytes(fm.kind, fm.eol, fm_src, balloc)
+		if fm_serr != nil {
+			edit_report_oom(ci_rep, stderr_w, disp, o, bguard, fm_serr != .None)
+			return EXIT_RUNTIME, false, false, false
+		}
+		defer if fm_eff_owned { delete(fm_eff, balloc) }
+		parts, lf, hlt, ec := edit_run_doc(o, sh, worker, fm_eff, fm_sp, fm_ro, true, disp, stderr_w, alloc, nil if fm_eff_owned else src, 0 if fm_eff_owned else u64(fm.fm_lo), ci_rep, doc_index = 0, unshared_out = &unshared, file_idx = file_idx)
 		defer {
 			for pt in parts { delete(pt, alloc) }
 			delete(parts)
@@ -658,20 +792,29 @@ edit_one_file :: proc(
 		}
 		any_out^, last_falsy^ = true, lf
 		edited_fm := parts[0]
-		out_bytes, berr := markdown_frontmatter_rejoin(src, fm, edited_fm, alloc)
-		if berr != nil {
-			fmt.wprintln(stderr_w, "stury: error: out of memory")
+		stripped_fm, st_err := markdown_fm_strip_synth(edited_fm, fm_synth_prefix, balloc)
+		if st_err != nil {
+			edit_report_oom(ci_rep, stderr_w, disp, o, bguard, st_err != .None)
 			return EXIT_RUNTIME, false, false, false
 		}
-		defer if !skip_release { delete(out_bytes, alloc) }
+		defer if fm_synth_prefix != "" { delete(stripped_fm, balloc) }
+		out_bytes, berr := markdown_frontmatter_rejoin(src, fm, stripped_fm, balloc)
+		if berr != nil {
+			edit_report_oom(ci_rep, stderr_w, disp, o, bguard, berr != .None)
+			return EXIT_RUNTIME, false, false, false
+		}
+		defer if !skip_release { delete(out_bytes, balloc) }
 		edit_emit_unshare_notes(unshared[:], disp, stderr_w, ci_rep, alloc)
 		if o.diff_preview {
 			if !edit_emit_unshare_diff(unshared[:], osink, alloc) {
 				return EXIT_USAGE, false, false, true
 			}
-			da, ok_da := build_diff_document(o, fm_src, disp, fm_sp, .Single, fm_ro, stderr_w, alloc)
+			db_eff, db_prefix, db_owned, _ := markdown_fm_build_bytes(fm.kind, fm.eol, stripped_fm, alloc)
+			defer if db_owned { delete(db_eff, alloc) }
+			_ = db_prefix
+			da, ok_da := build_diff_document(o, fm_eff, disp, fm_sp, .Single, fm_ro, stderr_w, alloc)
 			defer if ok_da { diff_doc_destroy(&da) }
-			db, ok_db := build_diff_document(o, edited_fm, disp, fm_sp, .Single, fm_ro, stderr_w, alloc)
+			db, ok_db := build_diff_document(o, db_eff, disp, fm_sp, .Single, fm_ro, stderr_w, alloc)
 			defer if ok_db { diff_doc_destroy(&db) }
 			if ok_da && ok_db {
 				if dr, derr := engine.diff_documents(&da.doc, &db.doc, {facts = true, max_depth = int(o.budget.depth), seed = tape.random_seed()}, alloc); derr == nil {
@@ -699,8 +842,10 @@ edit_one_file :: proc(
 		return EXIT_RUNTIME, false, false, false
 	}
 	ro := read_opts_of(o, sp, runner, xml_transcoded = v.transcoded)
+	if o.budget.memory > 0 { ro.scratch = balloc }
 	edited: []u8
-	defer if !skip_release { delete(edited, alloc) }
+	edited_alloc := alloc
+	defer if !skip_release { delete(edited, edited_alloc) }
 	in_doc_count := 1
 	out_doc_count := 1
 
@@ -826,12 +971,12 @@ edit_one_file :: proc(
 			}
 		}
 		out_doc_count = len(outs)
-		joined, jok := edit_join_records(src, spans[:], outs[:], fr, alloc)
+		joined, jok := edit_join_records(src, spans[:], outs[:], fr, balloc)
 		if !jok {
-			fmt.wprintln(stderr_w, "stury: error: out of memory")
+			edit_report_oom(ci_rep, stderr_w, disp, o, bguard, true)
 			return EXIT_RUNTIME, false, false, false
 		}
-		edited = joined
+		edited, edited_alloc = joined, balloc
 	} else if edit_can_multi_doc(e, fr) {
 		// Support multi-doc YAML (`---`), concatenated JSON/JSONC/JSON5, and multi-item CBOR/Msgpack in `edit`.
 		recs, recs_ok := edit_collect_record_spans(src, sp, .Concatenated, ro, disp, stderr_w, ci_rep, alloc, no_snippet = no_snip)
@@ -883,16 +1028,20 @@ edit_one_file :: proc(
 				}
 			}
 			out_doc_count = len(outs)
-			joined, jok := edit_join_records(src, recs[:], outs[:], .Concatenated, alloc)
+			joined, jok := edit_join_records(src, recs[:], outs[:], .Concatenated, balloc)
 			if !jok {
-				fmt.wprintln(stderr_w, "stury: error: out of memory")
+				edit_report_oom(ci_rep, stderr_w, disp, o, bguard, true)
 				return EXIT_RUNTIME, false, false, false
 			}
-			edited = joined
+			edited, edited_alloc = joined, balloc
 		} else {
 			in_doc_count = len(recs)
 			strict_one := o.edit_docs_mode != .All
-			out := make([dynamic]u8, 0, len(src), alloc)
+			out, oerr := make([dynamic]u8, 0, 0 if o.budget.memory > 0 else len(src), balloc)
+			if oerr != nil {
+				edit_report_oom(ci_rep, stderr_w, disp, o, bguard, oerr != .None)
+				return EXIT_RUNTIME, false, false, false
+			}
 			keep := false
 			defer if !keep { delete(out) }
 			emitted_docs := 0
@@ -943,7 +1092,7 @@ edit_one_file :: proc(
 			}
 			out_doc_count = emitted_docs
 			keep = true
-			edited = out[:]
+			edited, edited_alloc = out[:], balloc
 		}
 	} else {
 		need_single_doc = true

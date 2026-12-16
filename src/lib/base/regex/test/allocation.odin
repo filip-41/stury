@@ -420,3 +420,59 @@ test_zero_allocator_returns_oom_without_crashing :: proc(t: ^testing.T) {
 		testing.expectf(t, lerr.kind == .None || lerr.kind == .Memory, "nested_look OOM at=%d: %v", at, lerr)
 	}
 }
+
+@(test)
+test_inclusion_survives_a_failing_allocator :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// Measure baseline allocations on a non-inclusion witness pair (`^a` vs `^ab`) and an inclusion pair (`^ab` vs `^a`).
+	for tc in ([?]struct {
+		a, b:      string,
+		want_res:  regex.Inclusion,
+		want_wit:  string,
+		want_hasw: bool,
+	}{
+		{"^a", "^ab", .Not_Included, "a", true},
+		{"^ab", "^a", .Included, "", false},
+	}) {
+		counted := [2]testkit.Failing{{fail_at = -1}, {fail_at = -1}}
+		wa, sa: mem.Dynamic_Arena
+		res0, wit0, has0 := regex.conjunction_included(
+			{tc.a}, tc.b,
+			failing_over(&counted[0], &wa),
+			failing_over(&counted[1], &sa),
+		)
+		testing.expect_value(t, res0, tc.want_res)
+		testing.expect_value(t, has0, tc.want_hasw)
+		if tc.want_hasw {
+			testing.expect_value(t, wit0, tc.want_wit)
+		}
+		mem.dynamic_arena_destroy(&wa)
+		mem.dynamic_arena_destroy(&sa)
+
+		for side in 0 ..< 2 {
+			for sticky in ([?]bool{false, true}) {
+				for at in 0 ..< counted[side].count {
+					fails := [2]testkit.Failing{{fail_at = -1}, {fail_at = -1}}
+					fails[side].fail_at, fails[side].sticky = at, sticky
+					a, b: mem.Dynamic_Arena
+					res, wit, has_w := regex.conjunction_included(
+						{tc.a}, tc.b,
+						failing_over(&fails[0], &a),
+						failing_over(&fails[1], &b),
+					)
+					if res == .Included {
+						testing.expect_value(t, res, tc.want_res)
+					} else if res == .Not_Included {
+						testing.expect_value(t, res, tc.want_res)
+						if has_w {
+							testing.expect_value(t, wit, tc.want_wit)
+						}
+					}
+					mem.dynamic_arena_destroy(&a)
+					mem.dynamic_arena_destroy(&b)
+				}
+			}
+		}
+	}
+}

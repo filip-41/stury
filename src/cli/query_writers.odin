@@ -26,24 +26,26 @@ direct_tab_nl_emit :: proc(d: rawptr, b: []u8) -> bool {
 ensure_tab_writer :: proc(o: ^Options, cfg: ^Render_Config, w: ^Query_Worker, osink: ^Out_Stream, alloc: runtime.Allocator, force_no_header := false) -> bool {
 	ex := cw_extra(w)
 	if !cfg.to_tabular || ex.tw != nil { return true }
+	sh := sh_of(w)
+	balloc := sh.budget_alloc if (sh != nil && sh.budget_alloc.procedure != nil) else alloc
 	dopts := o.dsv_out
 	if force_no_header || ex.pipe_tab_headed { dopts.no_header = true }
 	hdr: []string = ex.pipe_tab_header[:] if (ex.pipe_tab_headed && len(ex.pipe_tab_header) > 0) else nil
-	stage, serr := new([dynamic]u8, alloc)
+	stage, serr := new([dynamic]u8, balloc)
 	if serr != nil || stage == nil { return false }
-	stage.allocator = alloc
-	tw, terr := new(engine.Dsv_Writer, alloc)
+	stage.allocator = balloc
+	tw, terr := new(engine.Dsv_Writer, balloc)
 	if terr != nil || tw == nil {
-		free(stage, alloc)
+		free(stage, balloc)
 		return false
 	}
-	if engine.dsv_writer_start(tw, o.to_spec, {framing = .Lines, sort_keys = o.sort_keys, grow_header = o.grow_header || (.Ragged in o.dsv_tolerate), header = hdr, format = dopts}, dyn_bytes_writer(stage), alloc) != nil {
-		free(tw, alloc)
+	if engine.dsv_writer_start(tw, o.to_spec, {framing = .Lines, sort_keys = o.sort_keys, grow_header = o.grow_header || (.Ragged in o.dsv_tolerate), header = hdr, format = dopts}, dyn_bytes_writer(stage), balloc) != nil {
+		free(tw, balloc)
 		delete(stage^)
-		free(stage, alloc)
+		free(stage, balloc)
 		return false
 	}
-	ex.tw, ex.tw_alloc, ex.tw_stage = tw, alloc, stage
+	ex.tw, ex.tw_alloc, ex.tw_stage = tw, balloc, stage
 	return true
 }
 
@@ -70,10 +72,12 @@ drop_tab_writer :: proc(w: ^Query_Worker, fallback_alloc: runtime.Allocator) {
 ensure_render_writer :: proc(o: ^Options, cfg: ^Render_Config, w: ^Query_Worker, osink: ^Out_Stream, alloc: runtime.Allocator) -> bool {
 	ex := cw_extra(w)
 	if cfg.to_render == .None || ex.rtw != nil { return true }
-	rtw, aerr := new(Render_Table_Writer, alloc)
+	sh := sh_of(w)
+	balloc := sh.budget_alloc if (sh != nil && sh.budget_alloc.procedure != nil) else alloc
+	rtw, aerr := new(Render_Table_Writer, balloc)
 	if aerr != nil || rtw == nil { return false }
-	if !render_table_writer_start(rtw, cfg.to_render, o, out_stream_writer(osink), alloc) {
-		free(rtw, alloc)
+	if !render_table_writer_start(rtw, cfg.to_render, o, out_stream_writer(osink), balloc) {
+		free(rtw, balloc)
 		return false
 	}
 	ex.rtw = rtw
@@ -84,13 +88,15 @@ ensure_render_writer :: proc(o: ^Options, cfg: ^Render_Config, w: ^Query_Worker,
 ensure_columnar_writer :: proc(o: ^Options, cfg: ^Render_Config, w: ^Query_Worker, osink: ^Out_Stream, alloc: runtime.Allocator) -> bool {
 	ex := cw_extra(w)
 	if !cfg.to_columnar || ex.cw != nil { return true }
-	cw, aerr := new(Columnar_Writer, alloc)
+	sh := sh_of(w)
+	balloc := sh.budget_alloc if (sh != nil && sh.budget_alloc.procedure != nil) else alloc
+	cw, aerr := new(Columnar_Writer, balloc)
 	if aerr != nil || cw == nil { return false }
-	if !columnar_writer_start(cw, cfg.to_spec, cfg.write_opts, int(o.budget.depth), out_stream_writer(osink), alloc) {
-		free(cw, alloc)
+	if !columnar_writer_start(cw, cfg.to_spec, cfg.write_opts, int(o.budget.depth), out_stream_writer(osink), balloc) {
+		free(cw, balloc)
 		return false
 	}
-	if sh := sh_of(w); sh != nil && sh.out_schema != nil {
+	if sh != nil && sh.out_schema != nil {
 		cw.out_schema = sh.out_schema
 		cw.out_opts = o
 	}
@@ -99,7 +105,11 @@ ensure_columnar_writer :: proc(o: ^Options, cfg: ^Render_Config, w: ^Query_Worke
 }
 
 @(private = "file")
-report_writer_end_err :: proc(err: engine.Write_Error, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator, preformatted := "", msg_alloc := runtime.Allocator{}) -> int {
+report_writer_end_err :: proc(err: engine.Write_Error, osink: ^Out_Stream, stderr_w: io.Writer, alloc: runtime.Allocator, preformatted := "", msg_alloc := runtime.Allocator{}, sh: ^Shared_Query_State = nil) -> int {
+	if sh != nil && sync.atomic_load(&sh.budget_guard.exceeded) != 0 {
+		if preformatted != "" { delete(preformatted, msg_alloc if msg_alloc.procedure != nil else alloc) }
+		return print_tape_error(stderr_w, "", tape.Exceeded{at = tape.NO_BYTE, kind = .Memory}, nil, nil)
+	}
 	if err == nil {
 		if preformatted != "" { delete(preformatted, msg_alloc if msg_alloc.procedure != nil else alloc) }
 		return EXIT_OK
@@ -109,6 +119,10 @@ report_writer_end_err :: proc(err: engine.Write_Error, osink: ^Out_Stream, stder
 		osink.failed, osink.io_err = true, ioe
 		if osink.output_exceeded { return report_out_stream_error(osink, stderr_w) }
 		return report_stdout_error(stderr_w, ioe)
+	}
+	if _, is_a := err.(runtime.Allocator_Error); is_a && sh != nil && sh.o != nil && sh.o.budget.memory > 0 {
+		if preformatted != "" { delete(preformatted, msg_alloc if msg_alloc.procedure != nil else alloc) }
+		return print_tape_error(stderr_w, "", tape.Exceeded{at = tape.NO_BYTE, kind = .Memory}, nil, nil)
 	}
 	if preformatted != "" {
 		fmt.wprintf(stderr_w, "stury: error: %s\n", preformatted)
@@ -126,6 +140,7 @@ finish_tab_writer :: proc(w: ^Query_Worker, osink: ^Out_Stream, stderr_w: io.Wri
 	if w == nil { return EXIT_OK }
 	ex := cw_extra(w)
 	if ex == nil || ex.tw == nil { return EXIT_OK }
+	sh := sh_of(w)
 	ta := ex.tw_alloc if ex.tw_alloc.procedure != nil else alloc
 	tw := ex.tw
 	stage := ex.tw_stage
@@ -136,8 +151,8 @@ finish_tab_writer :: proc(w: ^Query_Worker, osink: ^Out_Stream, stderr_w: io.Wri
 		delete(stage^)
 		free(stage, ta)
 	}
-	if err != nil {
-		return report_writer_end_err(err, osink, stderr_w, alloc)
+	if err != nil || (sh != nil && sync.atomic_load(&sh.budget_guard.exceeded) != 0) {
+		return report_writer_end_err(err, osink, stderr_w, alloc, sh = sh)
 	}
 	if stage != nil && len(stage^) > 0 {
 		if !out_stream_bytes(osink, stage[:]) {
@@ -159,7 +174,7 @@ finish_query_writers :: proc(w: ^Query_Worker, osink: ^Out_Stream, stderr_w: io.
 		ra := ex.rtw.allocator if ex.rtw.allocator.procedure != nil else alloc
 		if flush_render {
 			rerr, rmsg := render_table_writer_end(ex.rtw)
-			rcode := report_writer_end_err(rerr, osink, stderr_w, alloc, rmsg, ra)
+			rcode := report_writer_end_err(rerr, osink, stderr_w, alloc, rmsg, ra, sh = sh)
 			if rcode != EXIT_OK && code == EXIT_OK { code = rcode }
 		} else {
 			render_table_writer_drop(ex.rtw)
@@ -171,7 +186,11 @@ finish_query_writers :: proc(w: ^Query_Worker, osink: ^Out_Stream, stderr_w: io.
 		flush_col := flush_render && (sh == nil || sync.atomic_load(&sh.had_any_err) == 0)
 		if ex.cw == nil && flush_col && sh != nil && sh.cfg != nil && sh.cfg.to_columnar {
 			if !ensure_columnar_writer(sh.o, sh.cfg, w, osink, alloc) {
-				if code == EXIT_OK { code = EXIT_RUNTIME }
+				if sh != nil && sync.atomic_load(&sh.budget_guard.exceeded) != 0 {
+					code = print_tape_error(stderr_w, "", tape.Exceeded{at = tape.NO_BYTE, kind = .Memory}, nil, nil)
+				} else if code == EXIT_OK {
+					code = EXIT_RUNTIME
+				}
 			}
 		}
 		if ex.cw != nil {
@@ -182,7 +201,7 @@ finish_query_writers :: proc(w: ^Query_Worker, osink: ^Out_Stream, stderr_w: io.
 					if sh != nil { rctx_set_abort_output(sh.rctx) }
 					if code == EXIT_OK { code = EXIT_FALSY }
 				} else {
-					ccode := report_writer_end_err(cerr, osink, stderr_w, alloc, cmsg, ca)
+					ccode := report_writer_end_err(cerr, osink, stderr_w, alloc, cmsg, ca, sh = sh)
 					if ccode != EXIT_OK && code == EXIT_OK { code = ccode }
 				}
 			} else {

@@ -1,5 +1,6 @@
 package cli_tests
 
+import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:testing"
@@ -1895,4 +1896,82 @@ edit_markup_cdata_preserved_on_attr_edit :: proc(t: ^testing.T) {
 	defer run_out_destroy(&rq)
 	testing.expect_value(t, rq.code, 0)
 	testing.expect_value(t, strings.trim_space(rq.stdout), `"<x>&y"`)
+}
+
+@(test)
+edit_markdown_empty_comment_frontmatter_multidoc_json5_and_budget :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	// 1. Empty YAML frontmatter (`---\n---\nbody\n` and CRLF).
+	empty_lf := "---\n---\nbody\n"
+	p_elf := write_tmp_str(t, dir, "empty_lf.md", empty_lf); defer delete(p_elf)
+	r1 := invoke({"edit", ".", p_elf}); defer run_out_destroy(&r1)
+	testing.expect_value(t, r1.code, 0)
+	testing.expect_value(t, r1.stdout, empty_lf)
+
+	empty_crlf := "---\r\n---\r\nbody\r\n"
+	p_ecrlf := write_tmp_str(t, dir, "empty_crlf.md", empty_crlf); defer delete(p_ecrlf)
+	r2 := invoke({"edit", ".", p_ecrlf}); defer run_out_destroy(&r2)
+	testing.expect_value(t, r2.code, 0)
+	testing.expect_value(t, r2.stdout, empty_crlf)
+
+	r3 := invoke({"edit", `.title = "Hi"`, p_elf}); defer run_out_destroy(&r3)
+	testing.expect_value(t, r3.code, 0)
+	testing.expect(t, strings.contains(r3.stdout, "title: Hi") && strings.has_suffix(r3.stdout, "---\nbody\n"), r3.stdout)
+
+	// 2. Comment-only YAML frontmatter (`---\n# comment\n---\nbody\n`).
+	cmt_md := "---\n# comment\n---\nbody\n"
+	p_cmt := write_tmp_str(t, dir, "comment.md", cmt_md); defer delete(p_cmt)
+	rc1 := invoke({"edit", ".", p_cmt}); defer run_out_destroy(&rc1)
+	testing.expect_value(t, rc1.code, 0)
+	testing.expect_value(t, rc1.stdout, cmt_md)
+
+	rc2 := invoke({"edit", `.title = "Hi"`, p_cmt}); defer run_out_destroy(&rc2)
+	testing.expect_value(t, rc2.code, 0)
+	testing.expect(t, strings.contains(rc2.stdout, "# comment") && strings.contains(rc2.stdout, "title: Hi") && strings.has_suffix(rc2.stdout, "---\nbody\n"), rc2.stdout)
+
+	// `--check` and `--diff` and `--merge-patch` on comment-only / empty frontmatter.
+	rchk_same := invoke({"edit", "--check", ".", p_cmt}); defer run_out_destroy(&rchk_same)
+	testing.expect_value(t, rchk_same.code, 0)
+	rchk_chg := invoke({"edit", "--check", `.title = "Hi"`, p_cmt}); defer run_out_destroy(&rchk_chg)
+	testing.expect_value(t, rchk_chg.code, 1)
+
+	rdiff := invoke({"edit", "--diff", `.title = "Hi"`, p_cmt}); defer run_out_destroy(&rdiff)
+	testing.expect_value(t, rdiff.code, 0)
+	testing.expect(t, strings.contains(rdiff.stdout, `"title":"Hi"`), rdiff.stdout)
+
+	p7396 := write_tmp_str(t, dir, "merge.json", `{"title":"Hi"}`); defer delete(p7396)
+	rmp := invoke({"edit", "--merge-patch", p7396, p_elf}); defer run_out_destroy(&rmp)
+	testing.expect_value(t, rmp.code, 0)
+	testing.expect(t, strings.contains(rmp.stdout, "title: Hi") && strings.has_suffix(rmp.stdout, "---\nbody\n"), rmp.stdout)
+
+	// `-i` in-place edit on empty YAML frontmatter.
+	r_in := invoke({"edit", "-i", `.title = "InPlace"`, p_elf}); defer run_out_destroy(&r_in)
+	testing.expect_value(t, r_in.code, 0)
+	after, rerr := os.read_entire_file(p_elf, context.allocator)
+	testing.expect_value(t, rerr, nil)
+	defer delete(after)
+	testing.expect(t, strings.contains(string(after), "title: InPlace") && strings.has_suffix(string(after), "---\nbody\n"), string(after))
+
+	// 3. Multi-document JSON5 `edit`.
+	p_j5 := write_tmp_str(t, dir, "multi.json5", "{a:1}\n{a:2}\n"); defer delete(p_j5)
+	rj5 := invoke({"edit", `.a |= . + 10`, p_j5}); defer run_out_destroy(&rj5)
+	testing.expect_value(t, rj5.code, 0)
+	testing.expect(t, strings.contains(rj5.stdout, "11") && strings.contains(rj5.stdout, "12"), rj5.stdout)
+
+	// 4. `edit` honors `--max-memory`.
+	jsb := strings.builder_make(); defer strings.builder_destroy(&jsb)
+	strings.write_byte(&jsb, '[')
+	for i in 0 ..< 1500 {
+		if i > 0 { strings.write_byte(&jsb, ',') }
+		strings.write_string(&jsb, `{"a":`)
+		fmt.sbprint(&jsb, i)
+		strings.write_string(&jsb, `,"s":"0123456789abcdef0123456789abcdef"}`)
+	}
+	strings.write_byte(&jsb, ']')
+	p_big := write_tmp_str(t, dir, "big_edit.json", strings.to_string(jsb)); defer delete(p_big)
+	re_mem := invoke({"edit", "--max-memory", "262144", `.[].a += 1`, p_big}); defer run_out_destroy(&re_mem)
+	testing.expect_value(t, re_mem.code, 5)
+	testing.expect(t, strings.contains(re_mem.stderr, "memory") || strings.contains(re_mem.stderr, "budget"), re_mem.stderr)
 }

@@ -568,7 +568,7 @@ start_windows_stream :: proc(m: ^Machine, r: ^Regs, n: ^Node, width_v: query.Val
 	if f := push_or_fail(m, r, Window_Frame, .Windows); f != nil {
 		f.width = w
 		f.ring.allocator = query.heap_allocator(m.h)
-		query.release(m.h, r.path)
+		path_release(m, r.path)
 		r.path, r.track = query.ABSENT, false
 		r.n, r.k = n.args[1], f
 	}
@@ -585,7 +585,7 @@ start_moving_avg_stream :: proc(m: ^Machine, r: ^Regs, n: ^Node, width_v: query.
 		f.width = w
 		f.ring.allocator = query.heap_allocator(m.h)
 		f.sum_exact = query.int_value(0)
-		query.release(m.h, r.path)
+		path_release(m, r.path)
 		r.path, r.track = query.ABSENT, false
 		r.n, r.k = n.args[1], f
 	}
@@ -595,7 +595,7 @@ start_moving_avg_stream :: proc(m: ^Machine, r: ^Regs, n: ^Node, width_v: query.
 start_series_scan_stream :: proc(m: ^Machine, r: ^Regs, n: ^Node, op: Series_Scan_Op) {
 	if f := push_or_fail(m, r, Delta_Frame, .Deltas); f != nil {
 		f.op = op
-		query.release(m.h, r.path)
+		path_release(m, r.path)
 		r.path, r.track = query.ABSENT, false
 		r.n, r.k = n.args[0], f
 	}
@@ -604,7 +604,7 @@ start_series_scan_stream :: proc(m: ^Machine, r: ^Regs, n: ^Node, op: Series_Sca
 @(private)
 emit_windows_stream :: proc(m: ^Machine, r: ^Regs, f: ^Window_Frame) {
 	h := m.h
-	query.release(h, r.vpath)
+	path_release(m, r.vpath)
 	r.vpath = query.ABSENT
 	item := r.v
 	r.v = query.ABSENT
@@ -666,7 +666,7 @@ moving_avg_recompute_ring :: proc(h: ^query.Heap, f: ^Moving_Avg_Frame) -> bool 
 @(private)
 emit_moving_avg_stream :: proc(m: ^Machine, r: ^Regs, f: ^Moving_Avg_Frame) {
 	h := m.h
-	query.release(h, r.vpath)
+	path_release(m, r.vpath)
 	r.vpath = query.ABSENT
 	raw := r.v
 	r.v = query.ABSENT
@@ -840,7 +840,7 @@ emit_moving_avg_stream :: proc(m: ^Machine, r: ^Regs, f: ^Moving_Avg_Frame) {
 @(private)
 emit_deltas_stream :: proc(m: ^Machine, r: ^Regs, f: ^Delta_Frame) {
 	h := m.h
-	query.release(h, r.vpath)
+	path_release(m, r.vpath)
 	r.vpath = query.ABSENT
 	raw := r.v
 	r.v = query.ABSENT

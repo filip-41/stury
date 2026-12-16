@@ -17,6 +17,10 @@ import "stury:lib/core/tape"
 // Default decompressed output ceiling when callers do not set `Budget.memory` or `Budget.expansion` (256 MiB).
 DEFAULT_MAX_DECOMPRESS_BYTES :: u64(256 * 1024 * 1024)
 
+// Default expansion ratio ceiling above a 64 KiB floor when `Decompress_Options.max_ratio` is 0
+// and `no_ratio_cap` is false. Stops decompression bombs early before hitting `DEFAULT_MAX_DECOMPRESS_BYTES`.
+DEFAULT_MAX_DECOMPRESS_RATIO :: u64(100)
+
 // Re-exported immutable Zstandard dictionary handle and lifecycle procs.
 Zstd_Dict         :: zstd.Dictionary
 zstd_dict_parse   :: zstd.dict_parse
@@ -31,11 +35,12 @@ Decompress_Error :: enum u8 {
 }
 
 Decompress_Options :: struct {
-	max_output: u64,        // maximum decompressed bytes allowed (0 = `DEFAULT_MAX_DECOMPRESS_BYTES`)
-	max_window: u64,        // maximum codec history window size (0 = codec default, 128 MiB)
-	max_ratio:  u64,        // optional expansion ratio ceiling above a 64 KiB floor (0 = disabled)
-	force:      bool,       // bypass `.Magic_Decomp_Collide` check (e.g. explicit filename suffix)
-	zstd_dict:  ^Zstd_Dict, // optional Zstandard dictionary for `.Zstd` frames
+	max_output:   u64,        // maximum decompressed bytes allowed (0 = `DEFAULT_MAX_DECOMPRESS_BYTES`)
+	max_window:   u64,        // maximum codec history window size (0 = codec default, 128 MiB)
+	max_ratio:    u64,        // expansion ratio ceiling above a 64 KiB floor (0 = `DEFAULT_MAX_DECOMPRESS_RATIO` unless `no_ratio_cap`)
+	no_ratio_cap: bool,       // disable default expansion ratio ceiling when `max_ratio == 0`
+	force:        bool,       // bypass `.Magic_Decomp_Collide` check (e.g. explicit filename suffix)
+	zstd_dict:    ^Zstd_Dict, // optional Zstandard dictionary for `.Zstd` frames
 }
 
 // Effective transparent decompression cap from `budget`: the smallest positive limit among
@@ -65,21 +70,34 @@ compression_name :: proc "contextless" (k: Compression_Kind) -> string {
 }
 
 @(private = "file")
-effective_output_cap :: proc "contextless" (src_len: int, opts: Decompress_Options) -> u64 {
-	eff := opts.max_output if opts.max_output > 0 else DEFAULT_MAX_DECOMPRESS_BYTES
+effective_ratio_cap :: proc "contextless" (opts: Decompress_Options) -> u64 {
 	if opts.max_ratio > 0 {
+		return opts.max_ratio
+	}
+	if opts.no_ratio_cap {
+		return 0
+	}
+	return DEFAULT_MAX_DECOMPRESS_RATIO
+}
+
+@(private = "file")
+effective_output_cap :: proc "contextless" (src_len: int, opts: Decompress_Options) -> (eff: u64, ratio_limited: bool) {
+	eff = opts.max_output if opts.max_output > 0 else DEFAULT_MAX_DECOMPRESS_BYTES
+	ratio := effective_ratio_cap(opts)
+	if ratio > 0 {
 		RATIO_FLOOR :: u64(64 * 1024)
 		ratio_cap: u64
-		if u64(src_len) > max(u64) / opts.max_ratio {
+		if u64(src_len) > max(u64) / ratio {
 			ratio_cap = max(u64)
 		} else {
-			ratio_cap = max(u64(src_len) * opts.max_ratio, RATIO_FLOOR)
+			ratio_cap = max(u64(src_len) * ratio, RATIO_FLOOR)
 		}
 		if ratio_cap < eff {
 			eff = ratio_cap
+			ratio_limited = true
 		}
 	}
-	return eff
+	return eff, ratio_limited
 }
 
 @(private = "file")
@@ -177,7 +195,8 @@ decompress_into :: proc(
 	defer if err != .None {
 		resize(dst, init_len)
 	}
-	eff_max := effective_output_cap(len(src), opts)
+	eff_max, ratio_limited := effective_output_cap(len(src), opts)
+	eff_ratio := effective_ratio_cap(opts)
 	#partial switch comp {
 	case .None:
 		return .None
@@ -220,6 +239,9 @@ decompress_into :: proc(
 		}
 		if derr != nil {
 			mapped, msg := map_stdlib_compress_error(derr, comp)
+			if mapped == .Limit_Exceeded && msg == "" && ratio_limited {
+				msg = "compressed input exceeds default expansion ratio limit"
+			}
 			set_detail(detail, msg)
 			return mapped
 		}
@@ -235,7 +257,7 @@ decompress_into :: proc(
 		zopts := zstd.Options {
 			max_output_size = eff_max,
 			max_window_size = opts.max_window if opts.max_window > 0 else zstd.DEFAULT_MAX_WINDOW_SIZE,
-			max_ratio       = opts.max_ratio,
+			max_ratio       = eff_ratio,
 			dict            = opts.zstd_dict,
 		}
 		zerr := zstd.decompress_into(dst, src, zopts, allocator)
@@ -243,6 +265,9 @@ decompress_into :: proc(
 		case .None:
 			return .None
 		case .Output_Limit_Exceeded:
+			if ratio_limited {
+				set_detail(detail, "compressed input exceeds default expansion ratio limit")
+			}
 			return .Limit_Exceeded
 		case .Window_Too_Large:
 			set_detail(detail, "zstd frame window exceeds limit")
@@ -275,13 +300,16 @@ decompress_into :: proc(
 	case .Bzip2:
 		bopts := bzip2.Options {
 			max_output_size = eff_max,
-			max_ratio       = opts.max_ratio,
+			max_ratio       = eff_ratio,
 		}
 		berr := bzip2.decompress_into(dst, src, bopts, allocator)
 		#partial switch berr {
 		case .None:
 			return .None
 		case .Output_Limit_Exceeded:
+			if ratio_limited {
+				set_detail(detail, "compressed input exceeds default expansion ratio limit")
+			}
 			return .Limit_Exceeded
 		case .Out_Of_Memory:
 			set_detail(detail, "out of memory")

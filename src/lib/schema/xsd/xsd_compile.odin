@@ -81,6 +81,7 @@ compile_xsd :: proc(
 	for &v in c.elem_st_nodes { v = rules.NONE }
 	for &v in c.attr_builtin_nodes { v = rules.NONE }
 	for &v in c.elem_builtin_nodes { v = rules.NONE }
+	c.any_type_elem_node = rules.NONE
 
 	if schema.target_namespace != "" {
 		d.uri = db_keep(&c.b, schema.target_namespace)
@@ -89,6 +90,8 @@ compile_xsd :: proc(
 	if db_failed(&c.b) { return {}, db_final_error(&c.b) }
 	d.root = root_idx
 	compile_wildcard_globals(&c)
+	if db_failed(&c.b) { return {}, db_final_error(&c.b) }
+	compile_xsd_type_registry(&c)
 	if db_failed(&c.b) { return {}, db_final_error(&c.b) }
 	db_finish_xml_ext(&c.b, d.uri)
 	if db_failed(&c.b) { return {}, db_final_error(&c.b) }
@@ -125,9 +128,25 @@ Xsd_Compiler :: struct {
 	meta_attrs:         [dynamic]Attr_Meta,
 	attr_builtin_nodes: [Builtin_Type]rules.Node_Index,
 	elem_builtin_nodes: [Builtin_Type]rules.Node_Index,
+	used_elem_bt:       [Builtin_Type]bool,
+	any_type_elem_node: rules.Node_Index,
 	attr_mode:          Attribute_Mode,
 	assert_format:      bool,
 	collect_meta:       bool,
+}
+
+@(private)
+to_rules_block_flags :: proc "contextless" (f: Xsd_Deriv_Flags) -> rules.Xsd_Type_Flags {
+	out: rules.Xsd_Type_Flags
+	if .Extension in f { out += {.Block_Extension} }
+	if .Restriction in f { out += {.Block_Restriction} }
+	return out
+}
+
+@(private = "file")
+eff_elem_block :: proc "contextless" (c: ^Xsd_Compiler, el: ^Xsd_Element) -> rules.Xsd_Type_Flags {
+	blk := el.block if el.has_block else (c.schema.block_default & {.Extension, .Restriction, .Substitution})
+	return to_rules_block_flags(blk)
 }
 
 @(private)
@@ -344,7 +363,20 @@ mark_referenced_in_particle :: proc(c: ^Xsd_Compiler, p: ^Xsd_Particle, referenc
 }
 
 @(private = "file")
+xc_any_type_elem_node :: proc(c: ^Xsd_Compiler) -> rules.Node_Index {
+	if c.any_type_elem_node != rules.NONE { return c.any_type_elem_node }
+	nid := db_add_node(&c.b, rules.Node{
+		kinds = rules.EVERY_KIND, array = -1, object = -1,
+		xsd_type_flags = {.Any_Type}, xsd_builtin = u8(Builtin_Type.Any_Type),
+	})
+	c.any_type_elem_node = nid
+	return nid
+}
+
+@(private = "file")
 xc_elem_builtin :: proc(c: ^Xsd_Compiler, bt: Builtin_Type) -> rules.Node_Index {
+	c.used_elem_bt[bt] = true
+	if bt == .Any_Type { return xc_any_type_elem_node(c) }
 	if c.attr_mode != .Xml_Facts { return db_builtin_node(&c.b, bt, c.assert_format) }
 	if cached := c.elem_builtin_nodes[bt]; cached != rules.NONE { return cached }
 	n := build_builtin_node(bt, c.assert_format)
@@ -366,6 +398,10 @@ xc_compile_global_element :: proc(c: ^Xsd_Compiler, idx, depth: int) -> rules.No
 	c.el_nodes[idx] = slot
 	db_name_node(&c.b, slot, el.name)
 	xc_compile_element_into(c, el, slot, depth + 1)
+	if !db_failed(&c.b) {
+		c.b.d.nodes[slot].xsd_nillable = el.nillable
+		c.b.d.nodes[slot].xsd_type_flags += eff_elem_block(c, el)
+	}
 	c.el_done[idx] = true
 	return slot
 }
@@ -379,8 +415,12 @@ xc_compile_local_element :: proc(c: ^Xsd_Compiler, el: ^Xsd_Element, depth: int)
 		return c.schema.elements[idx].name, xc_compile_global_element(c, idx, depth + 1)
 	}
 
-	if !el.nillable && !el.has_fixed && !el.has_default && el.doc_text == "" && el.inline_complex == nil && el.inline_simple == nil {
-		if el.type_ref.local == "" { return el.name, db_singleton(&c.b, .Any) }
+	eff_blk := eff_elem_block(c, el)
+	if !el.nillable && !el.has_fixed && !el.has_default && eff_blk == {} && el.doc_text == "" && el.inline_complex == nil && el.inline_simple == nil {
+		if el.type_ref.local == "" {
+			c.used_elem_bt[.Any_Type] = true
+			return el.name, xc_any_type_elem_node(c)
+		}
 		kind, bt, idx := xc_resolve_type_qname(c, el.type_ref, el.node)
 		switch kind {
 		case .None:    return "", rules.NONE
@@ -406,24 +446,32 @@ xc_compile_element_into :: proc(c: ^Xsd_Compiler, el: ^Xsd_Element, target_slot:
 	switch {
 	case el.inline_complex != nil:
 		xc_compile_complex_body(c, el.inline_complex, el.name, el.nillable, el.doc_text, target_slot, depth + 1)
+		if !db_failed(&c.b) { c.b.d.nodes[target_slot].xsd_builtin = 0 }
 	case el.inline_simple != nil:
 		sr := xc_build_simple_type(c, el.inline_simple, depth + 1)
+		sr.node.xsd_builtin = 0
 		if !db_failed(&c.b) { finalize_scalar_element(c, &sr, el, target_slot, false) }
 	case el.type_ref.local != "":
 		kind, bt, idx := xc_resolve_type_qname(c, el.type_ref, el.node)
 		switch kind {
 		case .None:
 		case .Builtin:
+			c.used_elem_bt[bt] = true
 			sr := make_builtin_simple_result(bt, c.assert_format)
-			finalize_scalar_element(c, &sr, el, target_slot, false)
+			finalize_scalar_element(c, &sr, el, target_slot, bt == .Any_Type)
 		case .Complex:
 			if target := xc_compile_global_complex(c, idx, depth + 1); !db_failed(&c.b) { fill_ref_element_slot(c, target_slot, target, el) }
 		case .Simple:
 			if target := xc_compile_global_simple(c, idx, depth + 1, .Elem); !db_failed(&c.b) { fill_ref_element_slot(c, target_slot, target, el) }
 		}
 	case:
-		sr := Simple_Result{node = {kinds = rules.EVERY_KIND, array = -1, object = -1}}
+		c.used_elem_bt[.Any_Type] = true
+		sr := Simple_Result{node = {kinds = rules.EVERY_KIND, xsd_type_flags = {.Any_Type}, xsd_builtin = u8(Builtin_Type.Any_Type), array = -1, object = -1}}
 		finalize_scalar_element(c, &sr, el, target_slot, true)
+	}
+	if !db_failed(&c.b) {
+		c.b.d.nodes[target_slot].xsd_nillable = el.nillable
+		c.b.d.nodes[target_slot].xsd_type_flags += eff_elem_block(c, el)
 	}
 }
 
@@ -439,14 +487,21 @@ wrap_nullable_arm :: proc(c: ^Xsd_Compiler, target_slot: rules.Node_Index, arm0_
 	arm0_n.attributes = 0
 	arm0 := db_add_node(&c.b, arm0_n)
 	arm1 := db_singleton(&c.b, .Null)
-	if lifted_attrs == 0 && null_attrs > 0 {
-		arm1 = db_scalar(&c.b, rules.Node{kinds = {.Null}, attributes = null_attrs})
+	eff_null_attrs := null_attrs if (lifted_attrs == 0 && null_attrs > 0) else i32(0)
+	if eff_null_attrs > 0 || arm0_node.xsd_nillable {
+		arm1 = db_scalar(&c.b, rules.Node{kinds = {.Null}, attributes = eff_null_attrs, xsd_nillable = arm0_node.xsd_nillable})
 	}
 	if db_failed(&c.b) { return }
 	arms, aerr := make([]rules.Node_Index, 2, c.b.allocator)
 	if aerr != nil { db_note_alloc_fail(&c.b); return }
 	arms[0], arms[1] = arm0, arm1
-	c.b.d.nodes[target_slot] = {kinds = rules.EVERY_KIND, array = -1, object = -1, attributes = lifted_attrs, any_of = arms}
+	c.b.d.nodes[target_slot] = {
+		kinds = rules.EVERY_KIND, array = -1, object = -1,
+		attributes = lifted_attrs, any_of = arms,
+		xsd_nillable = arm0_node.xsd_nillable,
+		xsd_type_flags = arm0_node.xsd_type_flags,
+		xsd_builtin = arm0_node.xsd_builtin,
+	}
 }
 
 @(private)
@@ -480,6 +535,7 @@ xc_apply_default_fixed :: proc(
 @(private = "file")
 finalize_scalar_element :: proc(c: ^Xsd_Compiler, sr: ^Simple_Result, el: ^Xsd_Element, target_slot: rules.Node_Index, is_any_type: bool) {
 	n := &sr.node
+	n.xsd_nillable = el.nillable
 	if c.attr_mode == .Xml_Facts && !is_any_type && n.attributes == 0 {
 		if oidx := db_closed_empty_attrs(&c.b); oidx >= 0 { n.attributes = oidx + 1 }
 	}
@@ -511,7 +567,7 @@ fill_ref_element_slot :: proc(c: ^Xsd_Compiler, target_slot, ref_target: rules.N
 	if db_failed(&c.b) { return }
 	end_idx := ref_target
 	if resolved, _ := rules.ref_end(c.b.d, ref_target); resolved != rules.NONE { end_idx = resolved }
-	inner := rules.Node{kinds = rules.EVERY_KIND, array = -1, object = -1, ref = ref_target, description = db_keep(&c.b, el.doc_text)}
+	inner := rules.Node{kinds = rules.EVERY_KIND, array = -1, object = -1, ref = ref_target, xsd_nillable = el.nillable, description = db_keep(&c.b, el.doc_text)}
 	if !xc_apply_default_fixed(c, el.has_default, el.default_val, el.has_fixed, el.fixed_val, &c.b.d.nodes[end_idx], &inner, el.node, "default value does not match element type", "fixed value does not match element type") {
 		return
 	}
@@ -557,4 +613,134 @@ xc_lower_particle :: proc(c: ^Xsd_Compiler, p: ^Xsd_Particle, depth: int) -> (ou
 		return {kind = pk, min_occ = p.min_occ, max_occ = p.max_occ, children = kids}, true
 	}
 	return {}, false
+}
+
+@(private = "file")
+compile_xsd_type_registry :: proc(c: ^Xsd_Compiler) {
+	if db_failed(&c.b) { return }
+	total_user := len(c.schema.complex_types) + len(c.schema.simple_types)
+	name_to_idx := make(map[string]i32, max(8, total_user), c.b.scratch)
+	bt_to_idx := make(map[u8]i32, 32, c.b.scratch)
+	user_base_names := make([dynamic]string, 0, total_user, c.b.scratch)
+
+	for ct, idx in c.schema.complex_types {
+		nid := xc_compile_global_complex(c, idx, 0)
+		if db_failed(&c.b) { return }
+		deriv := rules.Xml_Deriv_Kind.Restriction
+		base_bt := u8(0)
+		base_name := ""
+		if ct.derivation == .None {
+			base_bt = u8(Builtin_Type.Any_Type)
+		} else {
+			if ct.derivation == .Complex_Extension || ct.derivation == .Simple_Extension {
+				deriv = .Extension
+			}
+			if qname_is_xsd(ct.base) {
+				base_bt = u8(lookup_builtin_type(ct.base.local))
+			} else if ct.base.local != "" {
+				base_name = ct.base.local
+			}
+		}
+		ti := i32(c.b.type_len)
+		nm := db_keep(&c.b, ct.name)
+		if !db_push_slice(&c.b, &c.b.type_buf, &c.b.type_len, rules.Xml_Type_Decl{
+			name         = nm,
+			node         = nid,
+			base_idx     = -1,
+			base_builtin = base_bt,
+			deriv        = deriv,
+			flags        = c.b.d.nodes[nid].xsd_type_flags,
+		}) { return }
+		if !db_push(&c.b, &user_base_names, base_name) { return }
+		if _, merr := map_insert(&name_to_idx, ct.name, ti); merr != nil { db_note_alloc_fail(&c.b); return }
+	}
+
+	for st, idx in c.schema.simple_types {
+		nid := xc_compile_global_simple(c, idx, 0, .Elem)
+		if db_failed(&c.b) { return }
+		deriv := rules.Xml_Deriv_Kind.Restriction
+		base_bt := u8(0)
+		base_name := ""
+		switch st.kind {
+		case .Restriction:
+			if st.base.local != "" {
+				if qname_is_xsd(st.base) {
+					base_bt = u8(lookup_builtin_type(st.base.local))
+				} else {
+					base_name = st.base.local
+				}
+			} else {
+				base_bt = u8(Builtin_Type.Any_Simple_Type)
+			}
+		case .List, .Union:
+			base_bt = u8(Builtin_Type.Any_Simple_Type)
+			deriv = .None
+		}
+		ti := i32(c.b.type_len)
+		nm := db_keep(&c.b, st.name)
+		if !db_push_slice(&c.b, &c.b.type_buf, &c.b.type_len, rules.Xml_Type_Decl{
+			name         = nm,
+			node         = nid,
+			base_idx     = -1,
+			base_builtin = base_bt,
+			deriv        = deriv,
+			flags        = c.b.d.nodes[nid].xsd_type_flags,
+		}) { return }
+		if !db_push(&c.b, &user_base_names, base_name) { return }
+		if _, merr := map_insert(&name_to_idx, st.name, ti); merr != nil { db_note_alloc_fail(&c.b); return }
+	}
+
+	// Mark every built-in subtype reachable via `xsi:type` from built-in element types used in this schema.
+	changed := true
+	for changed {
+		changed = false
+		for bt in Builtin_Type {
+			if bt == .None || c.used_elem_bt[bt] { continue }
+			if par, has_par := builtin_parent(bt); has_par && c.used_elem_bt[par] {
+				c.used_elem_bt[bt] = true
+				changed = true
+			}
+		}
+	}
+	for bt in Builtin_Type {
+		if bt == .None || !c.used_elem_bt[bt] { continue }
+		nid := xc_elem_builtin(c, bt)
+		if db_failed(&c.b) { return }
+		par, _ := builtin_parent(bt)
+		flags := c.b.d.nodes[nid].xsd_type_flags
+		deriv := rules.Xml_Deriv_Kind.Restriction if par != .None else .None
+		if bname := builtin_xsd_name(bt); bname != "" {
+			ti := i32(c.b.type_len)
+			if !db_push_slice(&c.b, &c.b.type_buf, &c.b.type_len, rules.Xml_Type_Decl{
+				name         = db_keep(&c.b, bname),
+				node         = nid,
+				base_idx     = -1,
+				bt_id        = u8(bt),
+				base_builtin = u8(par),
+				deriv        = deriv,
+				flags        = flags,
+			}) { return }
+			if _, merr := map_insert(&bt_to_idx, u8(bt), ti); merr != nil { db_note_alloc_fail(&c.b); return }
+		}
+		if bt == .Any_Simple_Type {
+			if !db_push_slice(&c.b, &c.b.type_buf, &c.b.type_len, rules.Xml_Type_Decl{
+				name         = db_keep(&c.b, "anyAtomicType"),
+				node         = nid,
+				base_idx     = -1,
+				bt_id        = u8(bt),
+				base_builtin = u8(par),
+				deriv        = deriv,
+				flags        = flags,
+			}) { return }
+		}
+	}
+
+	for i in 0 ..< c.b.type_len {
+		td := &c.b.type_buf[i]
+		if i < len(user_base_names) && user_base_names[i] != "" {
+			if bi, found := name_to_idx[user_base_names[i]]; found { td.base_idx = bi }
+		} else if td.base_builtin > 0 {
+			if bi, found := bt_to_idx[td.base_builtin]; found { td.base_idx = bi }
+		}
+	}
 }

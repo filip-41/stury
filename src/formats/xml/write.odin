@@ -450,7 +450,7 @@ write_out_materialized :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, o
 
 @(private = "file")
 write_out_xpointer :: proc(out: ^write.Out, doc: ^tape.Document, spec: u8, opts: Write_Options, allocator: runtime.Allocator) -> (tape.Facts, write.Error) {
-	return write_out_mode(out, doc, spec, opts, allocator, false, true)
+	return write_out_mode(out, doc, spec, opts, allocator, true, true)
 }
 
 @(private = "file")

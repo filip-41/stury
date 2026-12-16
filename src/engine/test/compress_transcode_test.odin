@@ -276,7 +276,7 @@ engine_compress_writer_streaming_and_zstd_dict :: proc(t: ^testing.T) {
 			testing.expect(t, bytes.equal(compressed, big[:]))
 		} else {
 			testing.expectf(t, len(compressed) < len(big) / 10, "codec %v ratio weak: %d -> %d", comp, len(big), len(compressed))
-			dec, det, owned, derr := engine.maybe_decompress(compressed)
+			dec, det, owned, derr := engine.maybe_decompress(compressed, opts = {no_ratio_cap = true})
 			testing.expect_value(t, derr, engine.Decompress_Error.None)
 			testing.expect_value(t, det, comp)
 			testing.expect(t, owned)
@@ -547,5 +547,44 @@ engine_compress_decompress_edge_cases :: proc(t: ^testing.T) {
 		lzip := [?]u8{'L', 'Z', 'I', 'P', 0x01, 0x0c}
 		_, _, owned_u, derr_u := engine.maybe_decompress(lzip[:], json.Spec.Json)
 		testing.expect(t, derr_u == .Unsupported && !owned_u)
+	}
+}
+
+@(test)
+engine_decompress_default_ratio_cap :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	// 256 KiB of spaces exceeds the 64 KiB floor and expands far beyond `DEFAULT_MAX_DECOMPRESS_RATIO` (100x).
+	plain := make([]u8, 256 * 1024)
+	defer delete(plain)
+	for i in 0 ..< len(plain) {
+		plain[i] = ' '
+	}
+
+	for kind in ([2]engine.Compression_Kind{.Gzip, .Zstd}) {
+		comp, cerr := engine.compress_bytes(kind, plain)
+		testing.expect_value(t, cerr, engine.Compress_Error.None)
+		defer delete(comp)
+
+		out, _, owned, derr := engine.maybe_decompress(comp, json.Spec.Json)
+		testing.expect_value(t, derr, engine.Decompress_Error.Limit_Exceeded)
+		testing.expect(t, !owned && out == nil)
+
+		// Detail reports the default ratio limit.
+		dst := make([dynamic]u8)
+		defer delete(dst)
+		detail := ""
+		derr2 := engine.decompress_into(&dst, kind, comp, {}, context.allocator, &detail)
+		testing.expect_value(t, derr2, engine.Decompress_Error.Limit_Exceeded)
+		testing.expect(t, len(detail) > 0, "expected default ratio cap detail")
+
+		// Explicit `no_ratio_cap` or a higher `max_ratio` permits expansion.
+		ok_out, _, ok_owned, ok_err := engine.maybe_decompress(comp, json.Spec.Json, {no_ratio_cap = true})
+		testing.expect(t, ok_err == .None && ok_owned && len(ok_out) == len(plain))
+		if ok_owned { delete(ok_out) }
+
+		hi_out, _, hi_owned, hi_err := engine.maybe_decompress(comp, json.Spec.Json, {max_ratio = 20000})
+		testing.expect(t, hi_err == .None && hi_owned && len(hi_out) == len(plain))
+		if hi_owned { delete(hi_out) }
 	}
 }

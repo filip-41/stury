@@ -744,7 +744,7 @@ css_embed_run :: proc(_: rawptr, req: query.Embed_Run_Request, emit: query.Embed
 		case .Text:
 			txt, ok := tape.markup_content(&d.doc, match.value, alloc)
 			if !ok { return fail_mem(h) }
-			v, st = query.text_value(h, txt)
+			v, st = query.copy_text_origin(h, d, match.value, txt)
 			delete(txt, alloc)
 		case .Attr:
 			emit_this = false
@@ -782,7 +782,7 @@ css_embed_run :: proc(_: rawptr, req: query.Embed_Run_Request, emit: query.Embed
 			if hend := serialize_elem_markup(&html_buf, h, &d.doc, match.value - 1, match.value, opts.fold, &scratch_k, &scratch_v, req); hend != .Done {
 				return hend
 			}
-			v, st = query.text_value(h, strings.to_string(html_buf))
+			v, st = query.copy_text_origin(h, d, match.value, strings.to_string(html_buf))
 		}
 
 		if !emit_this {

@@ -594,7 +594,7 @@ eval_join_fast :: #force_no_inline proc(m: ^Machine, r: ^Regs, fn: ^Func, n: ^No
 	f.matches = marr
 	f.idx = 0
 	r.input = query.ABSENT
-	query.release(h, r.path)
+	path_release(m, r.path)
 	r.path = query.ABSENT
 	env_release(m, r.env)
 	r.env = nil

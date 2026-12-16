@@ -111,7 +111,7 @@ resolve_xml_scalar :: #force_no_inline proc(
 	}
 	if int_digits == 0 && frac_end == frac_start { return .String, raw, false }
 	exp_start := j
-	if j < len(s) && (s[j] == 'e' || s[j] == 'E') {
+	if .Xsd_Decimal not_in l.flags && j < len(s) && (s[j] == 'e' || s[j] == 'E') {
 		j += 1
 		if j < len(s) && (s[j] == '+' || s[j] == '-') { j += 1 }
 		ed := j
@@ -456,7 +456,7 @@ xml_check_doc_wc_node :: #force_no_inline proc(
 		h.failed = true
 		return h.fatal != .None || (.Is_Choice not_in f.flags && can_stop_early(h))
 	}
-	if grec >= 0 && !subcheck_node(h, doc, node, grec, nil, err_owner, h.quiet) {
+	if grec >= 0 && !subcheck_node(h, doc, node, grec, nil, err_owner, h.quiet, merge_ids = !xml_in_speculative_scope(h)) {
 		h.failed = true
 		return h.fatal != .None || (.Is_Choice not_in f.flags && can_stop_early(h))
 	}
@@ -561,6 +561,7 @@ on_end_xml_cold :: #force_no_inline proc(h: ^Checker, f: ^Frame, s: hook.Regs) -
 	is_factored := .Is_Factored in f.flags
 	cm_ok, cm_emitted, cm_err_kind, cm_err_at, cm_err_exp := xml_cm_close(h, h.sp + 1, f, !is_factored)
 	if h.fatal != .None {
+		if h.plan.has_xml_ids { xml_staged_rollback_to_sp(h, h.sp) }
 		cleanup_frame(h, f)
 		return s, .Stop, true
 	}
@@ -568,11 +569,13 @@ on_end_xml_cold :: #force_no_inline proc(h: ^Checker, f: ^Frame, s: hook.Regs) -
 	if !is_factored {
 		h.failed = true
 		if .Is_Choice not_in f.flags && can_stop_early(h) {
+			if h.plan.has_xml_ids { xml_staged_rollback_to_sp(h, h.sp) }
 			cleanup_frame(h, f)
 			return s, .Stop, true
 		}
 		return s, .Next, false
 	}
+	if h.plan.has_xml_ids { xml_staged_rollback_to_sp(h, h.sp) }
 	cleanup_frame(h, f)
 	if .Is_Choice in f.flags { h.choice_depth -= 1 }
 	h.nf -= 1

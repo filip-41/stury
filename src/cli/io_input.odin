@@ -371,10 +371,11 @@ decompress_input_dyn :: proc(
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
 	zstd_dict: ^engine.Zstd_Dict = nil,
+	no_ratio_cap := false,
 ) -> (buf: [dynamic]u8, ok: bool) {
 	buf = make([dynamic]u8, alloc)
 	detail := ""
-	derr := engine.decompress_into(&buf, comp, src, {max_output = max_memory, zstd_dict = zstd_dict}, alloc, &detail)
+	derr := engine.decompress_into(&buf, comp, src, {max_output = max_memory, no_ratio_cap = no_ratio_cap, zstd_dict = zstd_dict}, alloc, &detail)
 	if derr == .None {
 		return buf, true
 	}
@@ -417,8 +418,9 @@ decompress_input_slice :: proc(
 	stderr_w: io.Writer,
 	alloc: runtime.Allocator,
 	zstd_dict: ^engine.Zstd_Dict = nil,
+	no_ratio_cap := false,
 ) -> (out: []u8, ok: bool) {
-	buf, dok := decompress_input_dyn(comp, src, disp, max_memory, stderr_w, alloc, zstd_dict)
+	buf, dok := decompress_input_dyn(comp, src, disp, max_memory, stderr_w, alloc, zstd_dict, no_ratio_cap)
 	if !dok {
 		return nil, false
 	}
@@ -619,7 +621,8 @@ finish_input_view :: proc(
 		if comp != .None {
 			pre_d := v.pre_digest
 			has_pd := v.has_pre_digest
-			decomp, dok := decompress_input_slice(comp, v.data, disp, effective_decompress_limit(max_memory, opts), stderr_w, alloc, zdict)
+			no_ratio := opts != nil && opts.budget.expansion > 0
+			decomp, dok := decompress_input_slice(comp, v.data, disp, effective_decompress_limit(max_memory, opts), stderr_w, alloc, zdict, no_ratio_cap = no_ratio)
 			input_view_release(v)
 			if !dok {
 				v.data_err = true

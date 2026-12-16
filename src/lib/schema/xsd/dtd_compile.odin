@@ -247,6 +247,16 @@ dc_resolve_particle :: proc(c: ^Dtd_Compiler, p: ^Compiled_Particle, depth: int)
 }
 
 @(private = "file")
+dtd_id_role :: proc "contextless" (kind: Dtd_Attr_Kind) -> rules.Xml_Id_Role {
+	#partial switch kind {
+	case .Id:     return .Id
+	case .Idref:  return .Idref
+	case .Idrefs: return .Idrefs
+	}
+	return .None
+}
+
+@(private = "file")
 dc_compile_attrs :: proc(c: ^Dtd_Compiler, elem_name: string) -> []rules.Member {
 	span, has := c.schema.attlist_span[elem_name]
 	if !has { return nil }
@@ -263,15 +273,16 @@ dc_compile_attrs :: proc(c: ^Dtd_Compiler, elem_name: string) -> []rules.Member 
 		}
 
 		nid: rules.Node_Index
+		id_role := dtd_id_role(a.kind)
 		if !a.has_fixed && !a.has_default && a.kind != .Notation && a.kind != .Enumeration {
 			nid = c.attr_kind_nodes[a.kind]
 			if nid == rules.NONE {
-				nid = db_scalar(&c.b, rules.Node{kinds = {.String}, rules = {pattern = info.pattern}})
+				nid = db_scalar(&c.b, rules.Node{kinds = {.String}, xml_id_role = id_role, rules = {pattern = info.pattern}})
 				if db_failed(&c.b) { return nil }
 				c.attr_kind_nodes[a.kind] = nid
 			}
 		} else {
-			n := rules.Node{kinds = {.String}, array = -1, object = -1, rules = {pattern = info.pattern}}
+			n := rules.Node{kinds = {.String}, xml_id_role = id_role, array = -1, object = -1, rules = {pattern = info.pattern}}
 			if (a.kind == .Notation || a.kind == .Enumeration) && len(a.enum_values) > 0 {
 				vals, verr := make([]rules.Value, len(a.enum_values), c.b.allocator)
 				if verr != nil { db_note_alloc_fail(&c.b); return nil }

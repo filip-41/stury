@@ -718,7 +718,8 @@ byte_stream_decompress_if_needed :: proc(
 				return false, derr
 			}
 			raw := byte_stream_unread(bs)
-			decomp_buf, ok_dec := decompress_input_dyn(comp, raw, disp, effective_decompress_limit(max_memory, opts), stderr_w, bs.alloc, zstd_dict)
+			no_ratio := opts != nil && opts.budget.expansion > 0
+			decomp_buf, ok_dec := decompress_input_dyn(comp, raw, disp, effective_decompress_limit(max_memory, opts), stderr_w, bs.alloc, zstd_dict, no_ratio_cap = no_ratio)
 			if !ok_dec {
 				return false, true
 			}

@@ -6,6 +6,7 @@ package schema
 import "base:runtime"
 import "core:mem"
 import "core:slice"
+import "core:strconv"
 import "core:strings"
 import "core:unicode/utf8"
 import "stury:lib/base/regex"
@@ -408,6 +409,71 @@ as_tight :: proc "contextless" (x, y: string, strict_x, strict_y, lower: bool) -
 }
 
 @(private = "file")
+canonical_int_bound_buf :: proc(text: string, strict, lower: bool, buf: []u8) -> (string, bool) {
+	if text == "" { return "", false }
+	d, ok := rules.decimal_of(text)
+	if !ok || d.wide != "" { return text, strict }
+	if d.head == "" {
+		if !strict {
+			n := copy(buf, "0")
+			return string(buf[:n]), false
+		}
+		n := copy(buf, "1" if lower else "-1")
+		return string(buf[:n]), false
+	}
+	if d.point <= 0 {
+		if d.neg {
+			n := copy(buf, "0" if lower else "-1")
+			return string(buf[:n]), false
+		}
+		n := copy(buf, "1" if lower else "0")
+		return string(buf[:n]), false
+	}
+	if d.point > 37 {
+		return text, strict
+	}
+	is_int := rules.integral(d)
+	if is_int && !strict {
+		return text, false
+	}
+	n := int(d.point)
+	mag := u128(0)
+	idx := 0
+	for s in ([2]string{d.head, d.tail}) {
+		for c in transmute([]u8)s {
+			if idx >= n { break }
+			mag = mag * 10 + u128(c - '0')
+			idx += 1
+		}
+	}
+	for idx < n {
+		mag *= 10
+		idx += 1
+	}
+	v := -i128(mag) if d.neg else i128(mag)
+	if is_int {
+		v += 1 if lower else -1
+	} else if lower {
+		if !d.neg { v += 1 }
+	} else {
+		if d.neg { v -= 1 }
+	}
+	return strconv.write_bits_128(buf[:], u128(v), 10, true, 128, strconv.digits, {}), false
+}
+
+@(private = "file")
+canonical_int_bound :: proc(text: string, strict, lower: bool, scratch: runtime.Allocator) -> (string, bool) {
+	if text == "" { return "", false }
+	buf: [48]u8 = ---
+	s, out_strict := canonical_int_bound_buf(text, strict, lower, buf[:])
+	if s == text && out_strict == strict { return text, strict }
+	if cloned, cerr := strings.clone(s, scratch); cerr == nil {
+		return cloned, out_strict
+	}
+	return text, strict
+}
+
+@(private = "file")
 at_most :: proc "contextless" (have, want: Maybe(u64)) -> bool {
 	limit, bounded := want.?
 	if !bounded {
@@ -429,6 +495,13 @@ facets_included :: proc(p: ^Prover, ab: []rules.Node_Index, an, bn: []^rules.Nod
 			return prover_refuse(p, refused)
 		}
 	}
+	int_only := .Integer in ka && .Number not_in ka
+	have_min, have_ex_min := have.minimum, have.exclusive_minimum
+	have_max, have_ex_max := have.maximum, have.exclusive_maximum
+	if int_only {
+		have_min, have_ex_min = canonical_int_bound(have_min, have_ex_min, true, p.scratch)
+		have_max, have_ex_max = canonical_int_bound(have_max, have_ex_max, false, p.scratch)
+	}
 	need_attrs := false
 	for b in bn {
 		if b.attributes > 0 { need_attrs = true }
@@ -439,10 +512,16 @@ facets_included :: proc(p: ^Prover, ab: []rules.Node_Index, an, bn: []^rules.Nod
 				for a in an { if a.integer_spelled { spelled = true; break } }
 				if !spelled { return prover_refuse(p, "type") }
 			}
-			if !as_tight(have.minimum, r.minimum, have.exclusive_minimum, r.exclusive_minimum, true) {
+			want_min, want_ex_min := r.minimum, r.exclusive_minimum
+			want_max, want_ex_max := r.maximum, r.exclusive_maximum
+			if int_only {
+				want_min, want_ex_min = canonical_int_bound(want_min, want_ex_min, true, p.scratch)
+				want_max, want_ex_max = canonical_int_bound(want_max, want_ex_max, false, p.scratch)
+			}
+			if !as_tight(have_min, want_min, have_ex_min, want_ex_min, true) {
 				return prover_refuse(p, "minimum")
 			}
-			if !as_tight(have.maximum, r.maximum, have.exclusive_maximum, r.exclusive_maximum, false) {
+			if !as_tight(have_max, want_max, have_ex_max, want_ex_max, false) {
 				return prover_refuse(p, "maximum")
 			}
 			if r.multiple_of != "" {
@@ -465,7 +544,32 @@ facets_included :: proc(p: ^Prover, ab: []rules.Node_Index, an, bn: []^rules.Nod
 			if !at_most(have.max_length, r.max_length) { return prover_refuse(p, "maxLength") }
 			if r.pattern != "" {
 				pat_ok := false
-				for a in an { if a.rules.pattern == r.pattern { pat_ok = true; break } }
+				a_pats := make([dynamic]string, 0, len(an), p.scratch)
+				for a in an {
+					if a.rules.pattern == r.pattern {
+						pat_ok = true
+						break
+					}
+					if a.rules.pattern != "" {
+						append(&a_pats, a.rules.pattern)
+					}
+				}
+				if !pat_ok && len(a_pats) > 0 {
+					inc, witness, has_w := regex.conjunction_included(a_pats[:], r.pattern, p.scratch, p.scratch)
+					if inc == .Included {
+						pat_ok = true
+					} else if inc == .Not_Included && has_w {
+						prover_refuse(p, "pattern")
+						if len(p.frames) > 0 && len(p.foci) > 0 {
+							top := p.frames[len(p.frames) - 1]
+							last := &p.foci[len(p.foci) - 1]
+							if last.taken == nil && slice.equal(last.a, top[0]) && slice.equal(last.b, top[1]) {
+								last.taken = rules.Value(witness)
+							}
+						}
+						return false
+					}
+				}
 				if !pat_ok { return prover_refuse(p, "pattern") }
 			}
 			if r.format != "" && r.assert_format {
@@ -645,15 +749,26 @@ facets_disjoint :: proc(d_have: ^rules.Description, ab: []rules.Node_Index, d_ne
 				}
 			}
 			if num_ok {
-				if have.minimum != "" && nr.maximum != "" && rules.valid_decimal_text(have.minimum) && rules.valid_decimal_text(nr.maximum) {
-					c := rules.decimal_compare(rules.decimal_of(have.minimum), rules.decimal_of(nr.maximum))
-					if c > 0 || (c == 0 && (have.exclusive_minimum || nr.exclusive_maximum)) {
+				h_min, h_ex_min := have.minimum, have.exclusive_minimum
+				h_max, h_ex_max := have.maximum, have.exclusive_maximum
+				n_min, n_ex_min := nr.minimum, nr.exclusive_minimum
+				n_max, n_ex_max := nr.maximum, nr.exclusive_maximum
+				b1, b2, b3, b4: [48]u8 = ---, ---, ---, ---
+				if overlap == {.Integer} {
+					h_min, h_ex_min = canonical_int_bound_buf(h_min, h_ex_min, true, b1[:])
+					h_max, h_ex_max = canonical_int_bound_buf(h_max, h_ex_max, false, b2[:])
+					n_min, n_ex_min = canonical_int_bound_buf(n_min, n_ex_min, true, b3[:])
+					n_max, n_ex_max = canonical_int_bound_buf(n_max, n_ex_max, false, b4[:])
+				}
+				if h_min != "" && n_max != "" && rules.valid_decimal_text(h_min) && rules.valid_decimal_text(n_max) {
+					c := rules.decimal_compare(rules.decimal_of(h_min), rules.decimal_of(n_max))
+					if c > 0 || (c == 0 && (h_ex_min || n_ex_max)) {
 						return true
 					}
 				}
-				if have.maximum != "" && nr.minimum != "" && rules.valid_decimal_text(have.maximum) && rules.valid_decimal_text(nr.minimum) {
-					c := rules.decimal_compare(rules.decimal_of(have.maximum), rules.decimal_of(nr.minimum))
-					if c < 0 || (c == 0 && (have.exclusive_maximum || nr.exclusive_minimum)) {
+				if h_max != "" && n_min != "" && rules.valid_decimal_text(h_max) && rules.valid_decimal_text(n_min) {
+					c := rules.decimal_compare(rules.decimal_of(h_max), rules.decimal_of(n_min))
+					if c < 0 || (c == 0 && (h_ex_max || n_ex_min)) {
 						return true
 					}
 				}

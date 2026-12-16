@@ -537,7 +537,7 @@ drain_same_work :: proc(p: ^Prover, work: ^[dynamic][2]rules.Node_Index, seen: ^
 		if (x.dynamic_ref != nil || y.dynamic_ref != nil) && (len(p.from.d.anchors) > 0 || len(p.to.d.anchors) > 0) {
 			return false
 		}
-		if x.kinds != y.kinds || x.integer_spelled != y.integer_spelled || x.xsd_calendar != y.xsd_calendar || x.rules != y.rules || x.has_enum != y.has_enum || len(x.enum_of) != len(y.enum_of) {
+		if x.kinds != y.kinds || x.integer_spelled != y.integer_spelled || x.xsd_calendar != y.xsd_calendar || x.xsd_decimal != y.xsd_decimal || x.xsd_nillable != y.xsd_nillable || x.xml_id_role != y.xml_id_role || x.rules != y.rules || x.has_enum != y.has_enum || len(x.enum_of) != len(y.enum_of) {
 			return false
 		}
 		for v, i in x.enum_of {

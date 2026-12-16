@@ -618,3 +618,69 @@ cli_binary_stream_queries_emit_exact_records :: proc(t: ^testing.T) {
 		testing.expectf(t, r.code == 0 && r.stdout == string(tc.want), "%v: code=%d got=% x want=% x stderr=%s", tc.args, r.code, transmute([]u8)r.stdout, tc.want, r.stderr)
 	}
 }
+
+@(test)
+cli_each_default_compact_json_and_jsonc_json5_streams :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	dir := make_tmp_dir(t); defer drop_tmp_dir(dir)
+
+	f1 := write_tmp_str(t, dir, "a.json", `{"a": 1, "b": [2, 3]}`); defer delete(f1)
+	f2 := write_tmp_str(t, dir, "b.json", `{"x": "hi"}`); defer delete(f2)
+
+	// `--each` with default JSON forces compact single-line JSON so each `FILE:<json>` line is valid.
+	re := invoke({"--each", ".", f1, f2}); defer run_out_destroy(&re)
+	testing.expect_value(t, re.code, 0)
+	want_each := fmt.tprintf("%s:{{\"a\":1,\"b\":[2,3]}}\n%s:{{\"x\":\"hi\"}}\n", f1, f2)
+	testing.expect_value(t, re.stdout, want_each)
+
+	// `--each --no-filename` keeps pretty multi-line JSON.
+	rnf := invoke({"--each", "--no-filename", ".", f1, f2}); defer run_out_destroy(&rnf)
+	testing.expect_value(t, rnf.code, 0)
+	testing.expect(t, strings.contains(rnf.stdout, "{\n  \"a\": 1"), rnf.stdout)
+
+	// `--each` with `--xpath` on XML files also produces single-line `FILE:<json>`.
+	x1 := write_tmp_str(t, dir, "x1.xml", `<r><item a="1">one</item></r>`); defer delete(x1)
+	x2 := write_tmp_str(t, dir, "x2.xml", `<r><item a="2">two</item></r>`); defer delete(x2)
+	rx := invoke({"--each", "--xpath", "//item", x1, x2}); defer run_out_destroy(&rx)
+	testing.expect_value(t, rx.code, 0)
+	lines := strings.split_lines(strings.trim_suffix(rx.stdout, "\n")); defer delete(lines)
+	testing.expect_value(t, len(lines), 2)
+	testing.expect(t, strings.has_prefix(lines[0], fmt.tprintf("%s:", x1)), rx.stdout)
+	testing.expect(t, strings.has_prefix(lines[1], fmt.tprintf("%s:", x2)), rx.stdout)
+
+	// Multi-document JSONC and JSON5 streams work coherently across check, fmt, query, and diff.
+	jc := write_tmp_str(t, dir, "stream.jsonc", "/* c1 */\n{\"a\":1}\n{\"a\":2}\n"); defer delete(jc)
+	jc2 := write_tmp_str(t, dir, "stream2.jsonc", "/* c1 */\n{\"a\":1}\n{\"a\":9}\n"); defer delete(jc2)
+	j5 := write_tmp_str(t, dir, "stream.json5", "{a:1,}\n{a:2,}\n"); defer delete(j5)
+
+	for p in ([2]string{jc, j5}) {
+		rchk := invoke({"check", p}); defer run_out_destroy(&rchk)
+		testing.expectf(t, rchk.code == 0, "check %s failed: %s", p, rchk.stderr)
+
+		rfmt := invoke({"fmt", p}); defer run_out_destroy(&rfmt)
+		testing.expectf(t, rfmt.code == 0, "fmt %s failed: %s", p, rfmt.stderr)
+		testing.expect(t, strings.contains(rfmt.stdout, "1") && strings.contains(rfmt.stdout, "2"), rfmt.stdout)
+
+		rq := invoke({".a", p}); defer run_out_destroy(&rq)
+		testing.expectf(t, rq.code == 0 && rq.stdout == "1\n2\n", "query %s: code=%d out=%q err=%s", p, rq.code, rq.stdout, rq.stderr)
+	}
+
+	rd_eq := invoke({"diff", jc, jc}); defer run_out_destroy(&rd_eq)
+	testing.expect_value(t, rd_eq.code, 0)
+	rd_ne := invoke({"diff", jc, jc2}); defer run_out_destroy(&rd_ne)
+	testing.expect_value(t, rd_ne.code, 1)
+
+	// Comment-only JSONC/JSON5 fails non-zero across `fmt`, `check`, and `query` rather than silently succeeding with 0 records.
+	for tc in ([?][]string{
+		{"fmt", "--from", "jsonc"},
+		{"check", "--from", "jsonc"},
+		{"check", "--from", "jsonc", "--skip-bad"},
+		{"check", "--from", "json5"},
+		{"--from", "jsonc", "."},
+		{"--from", "json5", "."},
+	}) {
+		rc := invoke_str(tc, "/* only a comment */\n"); defer run_out_destroy(&rc)
+		testing.expectf(t, rc.code == 5, "args=%v code=%d stdout=%q stderr=%q", tc, rc.code, rc.stdout, rc.stderr)
+		testing.expectf(t, strings.contains(rc.stderr, "Unfinished input"), "args=%v stderr=%q", tc, rc.stderr)
+	}
+}

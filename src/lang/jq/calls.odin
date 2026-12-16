@@ -40,22 +40,28 @@ eval_call :: proc(m: ^Machine, r: ^Regs) {
 		return
 	case .Def:
 		fn := n.callee
-		if fn.prelude && !r.track {
-			if (len(n.args) == 2 || len(n.args) == 3) && (fn.name == "gsub" || fn.name == "sub") {
-				if eval_sub_fast(m, r, fn, n) {
-					return
-				}
-			} else if len(n.args) == 1 && fn.name == "walk" {
-				if eval_walk_fast(m, r, n) {
-					return
-				}
-			} else if len(n.args) <= 1 && fn.name == "paths" {
-				if eval_paths_fast(m, r, n) {
-					return
-				}
-			} else if len(n.args) == 3 && (fn.name == "hash_join" || fn.name == "left_join" || fn.name == "semi_join" || fn.name == "anti_join") {
-				if eval_join_fast(m, r, fn, n) {
-					return
+		if fn.prelude {
+			if len(n.args) == 0 && fn.name == "tostream" {
+				start_tostream(m, r)
+				return
+			}
+			if !r.track {
+				if (len(n.args) == 2 || len(n.args) == 3) && (fn.name == "gsub" || fn.name == "sub") {
+					if eval_sub_fast(m, r, fn, n) {
+						return
+					}
+				} else if len(n.args) == 1 && fn.name == "walk" {
+					if eval_walk_fast(m, r, n) {
+						return
+					}
+				} else if len(n.args) <= 1 && fn.name == "paths" {
+					if eval_paths_fast(m, r, n) {
+						return
+					}
+				} else if len(n.args) == 3 && (fn.name == "hash_join" || fn.name == "left_join" || fn.name == "semi_join" || fn.name == "anti_join") {
+					if eval_join_fast(m, r, fn, n) {
+						return
+					}
 				}
 			}
 		}
@@ -226,7 +232,7 @@ advance_parts :: proc(m: ^Machine, r: ^Regs, f: ^Args_Frame, from: int) {
 emit_arg :: proc(m: ^Machine, r: ^Regs, g: ^Input_Frame) {
 	h := m.h
 	f := (^Args_Frame)(g.owner)
-	query.release(h, r.vpath)
+	path_release(m, r.vpath)
 	v := r.v
 	r.v, r.vpath = query.ABSENT, query.ABSENT
 	i := part_at(f, g.i)
@@ -290,7 +296,7 @@ parts_done :: proc(m: ^Machine, r: ^Regs, f: ^Args_Frame) {
 drop_args :: proc(m: ^Machine, f: ^Args_Frame) {
 	env_release(m, f.env)
 	query.release(m.h, f.input)
-	query.release(m.h, f.path)
+	path_release(m, f.path)
 	query.release(m.h, f.vals)
 }
 
@@ -336,7 +342,7 @@ start_builtin :: proc(m: ^Machine, r: ^Regs, n: ^Node, vals: []query.Value) {
 			if b.op == .Path {
 				f.input = query.retain(r.input)
 			}
-			query.release(h, r.path)
+			path_release(m, r.path)
 			r.path, r.n, r.k, r.track = query.ABSENT, n.args[0], f, b.op == .Path
 		}
 	case .Getpath:
@@ -346,12 +352,22 @@ start_builtin :: proc(m: ^Machine, r: ^Regs, n: ^Node, vals: []query.Value) {
 				s = raise_taken(h, path_error(m, "Invalid path expression with result ", r.path))
 			} else {
 				p: query.Value
-				if r.path.kind == .Array {
+				if r.path.mark == PATH_LINK_MARK {
+					mat, ms := materialize_path(m, r.path)
+					r.path = query.ABSENT
+					if ms != .Ok {
+						query.release(h, v)
+						finish(m, r, .Fail)
+						return
+					}
+					p, s = query.array_concat(h, mat, vals[0])
+					query.release(h, mat)
+				} else if r.path.kind == .Array {
 					p, s = query.array_concat(h, r.path, vals[0])
 				} else {
 					p, s = query.built(h, vals[0])
 				}
-				query.release(h, r.path)
+				path_release(m, r.path)
 				r.path = p
 			}
 		}

@@ -72,6 +72,30 @@ emit_writer_io :: proc(ew: ^Emit_Writer) -> io.Writer {
 }
 
 @(private)
+eval_budget_exceeded :: proc(sh: ^Shared_Query_State) -> bool {
+	return sh != nil && sync.atomic_load(&sh.budget_guard.exceeded) != 0
+}
+
+@(private)
+tab_writer_start_err :: proc(sh: ^Shared_Query_State) -> engine.Exec_Error {
+	return .No_Memory if eval_budget_exceeded(sh) else .Write_Error
+}
+
+@(private = "file")
+eval_write_fail :: proc(w: ^Query_Worker, sh: ^Shared_Query_State, raw_err: engine.Write_Error, fallback: engine.Write_Error) -> engine.Exec_Error {
+	if w.h.tainted { return .Tainted }
+	if eval_budget_exceeded(sh) { return .No_Memory }
+	if _, is_a := raw_err.(runtime.Allocator_Error); is_a { return .No_Memory }
+	err := raw_err if raw_err != nil else fallback
+	if ioe, is_io := err.(io.Error); is_io {
+		sh.osink.failed, sh.osink.io_err = true, ioe
+		return .Stopped
+	}
+	w.err_msg = write_error_string(err, w.alloc)
+	return .Write_Error
+}
+
+@(private)
 build_doc_val :: proc(
 	h: ^query.Heap,
 	bytes: []u8,
@@ -218,14 +242,7 @@ emit_tabular_row :: proc(w: ^Query_Worker, sh: ^Shared_Query_State, row: query.V
 	}
 	if ok, werr := write_table_row(&w.h, row, ex.tw, &ex.render_scratch); !ok {
 		drop_tab_writer(w, w.alloc)
-		if w.h.tainted { return .Tainted }
-		err := werr if werr != nil else engine.Write_Error(engine.Write_Refused{why = .Not_A_Table})
-		if ioe, is_io := err.(io.Error); is_io {
-			sh.osink.failed, sh.osink.io_err = true, ioe
-			return .Stopped
-		}
-		w.err_msg = write_error_string(err, w.alloc)
-		return .Write_Error
+		return eval_write_fail(w, sh, werr, engine.Write_Refused{why = .Not_A_Table})
 	}
 	if ex.tw_stage != nil && len(ex.tw_stage^) > 0 {
 		if !out_stream_bytes(sh.osink, ex.tw_stage[:]) {
@@ -323,6 +340,9 @@ cli_value_emit :: proc(
 			}
 			no_hdr := sh.direct_tab_active && sh.osink.total_written > sh.direct_tab_bytes
 			if !ensure_tab_writer(sh.o, cfg, w, sh.osink, w.alloc, force_no_header = no_hdr) {
+				if eval_budget_exceeded(sh) {
+					return .No_Memory
+				}
 				w.err_msg = strings.clone("cannot start tabular writer", w.alloc)
 				return .Write_Error
 			}
@@ -370,19 +390,15 @@ cli_value_emit :: proc(
 				return .Write_Error
 			}
 			if !ensure_render_writer(sh.o, cfg, w, sh.osink, w.alloc) {
+				if eval_budget_exceeded(sh) {
+					return .No_Memory
+				}
 				w.err_msg = strings.clone("cannot start table renderer", w.alloc)
 				return .Write_Error
 			}
 		}
 		if !render_table_writer_value(ex.rtw, &w.h, v, &ex.render_scratch) {
-			if w.h.tainted { return .Tainted }
-			err := ex.rtw.err if ex.rtw.err != nil else engine.Write_Error(engine.Write_Refused{why = .No_Spelling})
-			if ioe, is_io := err.(io.Error); is_io {
-				sh.osink.failed, sh.osink.io_err = true, ioe
-				return .Stopped
-			}
-			w.err_msg = write_error_string(err, w.alloc)
-			return .Write_Error
+			return eval_write_fail(w, sh, ex.rtw.err, engine.Write_Refused{why = .No_Spelling})
 		}
 		return .None
 	}
@@ -396,19 +412,15 @@ cli_value_emit :: proc(
 				return .Write_Error
 			}
 			if !ensure_columnar_writer(sh.o, cfg, w, sh.osink, w.alloc) {
+				if eval_budget_exceeded(sh) {
+					return .No_Memory
+				}
 				w.err_msg = strings.clone("cannot start columnar writer", w.alloc)
 				return .Write_Error
 			}
 		}
 		if !columnar_writer_value(ex.cw, &w.h, v, &ex.render_scratch) {
-			if w.h.tainted { return .Tainted }
-			err := ex.cw.err if ex.cw.err != nil else engine.Write_Error(engine.Write_Refused{why = .No_Spelling})
-			if ioe, is_io := err.(io.Error); is_io {
-				sh.osink.failed, sh.osink.io_err = true, ioe
-				return .Stopped
-			}
-			w.err_msg = write_error_string(err, w.alloc)
-			return .Write_Error
+			return eval_write_fail(w, sh, ex.cw.err, engine.Write_Refused{why = .No_Spelling})
 		}
 		return .None
 	}
@@ -421,11 +433,14 @@ cli_value_emit :: proc(
 		clear(&w.buf)
 		ew := Emit_Writer{emit = emit}
 		val_dropped: tape.Facts
+		balloc := sh.budget_alloc if sh.budget_alloc.procedure != nil else w.alloc
 		if e.family == .Yaml && sync.atomic_load(&cfg.docs_emitted) >= 1 {
-			ok, emsg := write_value_as_format(&w.h, v, cfg.to_spec, cfg.write_opts, &w.buf, {}, int(sh.budget.depth), w.alloc, no_doc_bypass = cfg.dedup_all, dropped_out = &val_dropped, to_render = cfg.to_render, render_opts = cfg.render_opts)
+			ok, emsg := write_value_as_format(&w.h, v, cfg.to_spec, cfg.write_opts, &w.buf, {}, int(sh.budget.depth), balloc, no_doc_bypass = cfg.dedup_all, dropped_out = &val_dropped, to_render = cfg.to_render, render_opts = cfg.render_opts)
 			if !ok {
-				if w.h.tainted { delete(emsg, w.alloc); return .Tainted }
-				w.err_msg = emsg
+				if w.h.tainted { delete(emsg, balloc); return .Tainted }
+				if eval_budget_exceeded(sh) { delete(emsg, balloc); return .No_Memory }
+				w.err_msg = strings.clone(emsg, w.alloc)
+				delete(emsg, balloc)
 				return .Write_Error
 			}
 			if !yaml_has_doc_start(w.buf[:]) {
@@ -436,11 +451,13 @@ cli_value_emit :: proc(
 				if _, werr := io.write(emit_writer_io(&ew), w.buf[:]); werr != .None { return .Stopped }
 			}
 		} else {
-			ok, emsg := write_value_as_format(&w.h, v, cfg.to_spec, cfg.write_opts, &w.buf, emit_writer_io(&ew), int(sh.budget.depth), w.alloc, no_doc_bypass = cfg.dedup_all, dropped_out = &val_dropped, to_render = cfg.to_render, render_opts = cfg.render_opts)
+			ok, emsg := write_value_as_format(&w.h, v, cfg.to_spec, cfg.write_opts, &w.buf, emit_writer_io(&ew), int(sh.budget.depth), balloc, no_doc_bypass = cfg.dedup_all, dropped_out = &val_dropped, to_render = cfg.to_render, render_opts = cfg.render_opts)
 			if !ok {
-				if w.h.tainted { delete(emsg, w.alloc); return .Tainted }
-				if ew.stopped { delete(emsg, w.alloc); return .Stopped }
-				w.err_msg = emsg
+				if w.h.tainted { delete(emsg, balloc); return .Tainted }
+				if ew.stopped { delete(emsg, balloc); return .Stopped }
+				if eval_budget_exceeded(sh) { delete(emsg, balloc); return .No_Memory }
+				w.err_msg = strings.clone(emsg, w.alloc)
+				delete(emsg, balloc)
 				return .Write_Error
 			}
 		}

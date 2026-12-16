@@ -340,76 +340,14 @@ factored_scalar :: proc(h: ^Checker, fo: ^Factored_Open, t: tape.Token) -> (doom
 		rec_first = !h.first_recorded
 	}
 
+	fo_idx := h.nf - 1
+	if h.xml_active {
+		return factored_scalar_xml(h, fo, fm, f, fo_idx, t, cur_key, cur_owned, elem_idx, collect, failed_before, rec_first, probed)
+	}
+
 	if tbl := fm.table; tbl != nil {
-		if !charge_step_one(h) { return true }
-		matched_parts := u64(0)
-		buf: [128]u8 = ---
-		text, owned, text_ok := token_decoded_scalar(h, t, buf[:])
-		if !text_ok {
-			if t.kind != .Number {
-				h.fatal = .No_Memory
-				return true
-			}
-			fo.failed |= tbl.all
-		} else {
-			defer if owned {
-				delete(text, h.scratch)
-			}
-			tk := tape.Kind.String if t.kind == .Plain else t.kind
-			num_buf: [64]u8 = ---
-			lookup_text, lookup_owned, valid_scalar := text, false, true
-			if tk == .Number {
-				nt, nown, nok := normalize_token_number(h, t, text, num_buf[:])
-				if !nok {
-					valid_scalar = false
-				} else {
-					lookup_text, lookup_owned = nt, nown
-				}
-			} else if t.kind == .Plain {
-				str_parts := u64(0)
-				if idx, found := rules.enum_find(tbl.keys, .String, text, h.scratch); found {
-					str_parts = tbl.parts[idx]
-				}
-				tk, lookup_text = infer_plain_scalar_kind(text)
-				if tk == .String {
-					matched_parts = str_parts
-					valid_scalar = false
-				} else if str_parts != 0 {
-					// A leaf that accepts the inferred plain kind resolves `text` as `tk`, not `.String`,
-					// matching `resolve_plain_token`.
-					for tfl in fm.table_leaves {
-						if (tfl.parts & str_parts) == 0 { continue }
-						pl := h.plan.leaves[tfl.leaf - 1].plain
-						prefers_inferred :=
-							(tk == .Null && .Null in pl) ||
-							((tk == .True || tk == .False) && .Bool in pl) ||
-							(tk == .Number && (.Number in pl || .Integer in pl))
-						if prefers_inferred { str_parts &~= tfl.parts }
-					}
-					matched_parts = str_parts
-				}
-			}
-			if valid_scalar {
-				if idx, found := rules.enum_find(tbl.keys, tk, lookup_text, h.scratch); found {
-					matched_parts |= tbl.parts[idx]
-				}
-			}
-			fo.failed |= tbl.all & ~matched_parts
-			if lookup_owned { delete(lookup_text, h.scratch) }
-		}
-		bad_tbl := tbl.all & ~matched_parts
-		if bad_tbl != 0 && (bad_tbl & ~f.no_emit_mask) != 0 && probe_record_first(h, fo, &rec_first, &probed) {
-			for tfl in fm.table_leaves {
-				if (tfl.parts & bad_tbl & ~f.no_emit_mask) == 0 { continue }
-				l := &h.plan.leaves[tfl.leaf - 1]
-				fails := eval_scalar_leaf(h, l, t)
-				if h.fatal != .None { return true }
-				if fails != {} {
-					factored_note_leaf_fails(h, fo, l, fails, t.lo, false, tfl.sites, 0, cur_key, cur_owned, elem_idx, true, &rec_first)
-					if h.fatal != .None { return true }
-					if !collect { break }
-				}
-			}
+		if !factored_eval_table(h, fo, fm, f, tbl, t, cur_key, cur_owned, elem_idx, collect, &rec_first, &probed) {
+			return true
 		}
 	}
 
@@ -429,7 +367,6 @@ factored_scalar :: proc(h: ^Checker, fo: ^Factored_Open, t: tape.Token) -> (doom
 	}
 
 	if len(fm.choices) > 0 {
-		fo_idx := h.nf - 1
 		for ch in fm.choices {
 			if !charge_step_one(h) { return true }
 			if judged(fo, ch.parts) { continue }
@@ -451,10 +388,255 @@ factored_scalar :: proc(h: ^Checker, fo: ^Factored_Open, t: tape.Token) -> (doom
 						}
 					}
 				}
-			} else if !scalar_passes_record(h, ch.record, t) {
-				fo.failed |= ch.parts
+			} else {
+				if !scalar_passes_record(h, ch.record, t) {
+					fo.failed |= ch.parts
+				}
 			}
 			if h.fatal != .None { return true }
+		}
+	}
+	if f.has_schema_closings {
+		eval_scalar_closings(h, fo, fm, t, cur_key, cur_owned, elem_idx)
+		if h.fatal != .None { return true }
+	}
+	return fo.failed != failed_before && can_doom_factored(h, f, fo.failed)
+}
+
+@(private = "file")
+factored_eval_table :: #force_inline proc(
+	h: ^Checker,
+	fo: ^Factored_Open,
+	fm: ^Factor_Member,
+	f: ^Factor,
+	tbl: ^Factor_Table,
+	t: tape.Token,
+	cur_key: string,
+	cur_owned: bool,
+	elem_idx: u64,
+	collect: bool,
+	rec_first, probed: ^bool,
+) -> bool #no_bounds_check {
+	if !charge_step_one(h) { return false }
+	matched_parts := u64(0)
+	buf: [128]u8 = ---
+	text, owned, text_ok := token_decoded_scalar(h, t, buf[:])
+	if !text_ok {
+		if t.kind != .Number {
+			h.fatal = .No_Memory
+			return false
+		}
+		fo.failed |= tbl.all
+	} else {
+		defer if owned {
+			delete(text, h.scratch)
+		}
+		tk := tape.Kind.String if t.kind == .Plain else t.kind
+		num_buf: [64]u8 = ---
+		lookup_text, lookup_owned, valid_scalar := text, false, true
+		if tk == .Number {
+			nt, nown, nok := normalize_token_number(h, t, text, num_buf[:])
+			if !nok {
+				valid_scalar = false
+			} else {
+				lookup_text, lookup_owned = nt, nown
+			}
+		} else if t.kind == .Plain {
+			str_parts := u64(0)
+			if idx, found := rules.enum_find(tbl.keys, .String, text, h.scratch); found {
+				str_parts = tbl.parts[idx]
+			}
+			tk, lookup_text = infer_plain_scalar_kind(text)
+			if tk == .String {
+				matched_parts = str_parts
+				valid_scalar = false
+			} else if str_parts != 0 {
+				// A leaf that accepts the inferred plain kind resolves `text` as `tk`, not `.String`,
+				// matching `resolve_plain_token`.
+				for tfl in fm.table_leaves {
+					if (tfl.parts & str_parts) == 0 { continue }
+					pl := h.plan.leaves[tfl.leaf - 1].plain
+					prefers_inferred :=
+						(tk == .Null && .Null in pl) ||
+						((tk == .True || tk == .False) && .Bool in pl) ||
+						(tk == .Number && (.Number in pl || .Integer in pl))
+					if prefers_inferred { str_parts &~= tfl.parts }
+				}
+				matched_parts = str_parts
+			}
+		}
+		if valid_scalar {
+			if idx, found := rules.enum_find(tbl.keys, tk, lookup_text, h.scratch); found {
+				matched_parts |= tbl.parts[idx]
+			}
+		}
+		fo.failed |= tbl.all & ~matched_parts
+		if lookup_owned { delete(lookup_text, h.scratch) }
+	}
+	bad_tbl := tbl.all & ~matched_parts
+	if bad_tbl != 0 && (bad_tbl & ~f.no_emit_mask) != 0 && probe_record_first(h, fo, rec_first, probed) {
+		for tfl in fm.table_leaves {
+			if (tfl.parts & bad_tbl & ~f.no_emit_mask) == 0 { continue }
+			l := &h.plan.leaves[tfl.leaf - 1]
+			fails := eval_scalar_leaf(h, l, t)
+			if h.fatal != .None { return false }
+			if fails != {} {
+				factored_note_leaf_fails(h, fo, l, fails, t.lo, false, tfl.sites, 0, cur_key, cur_owned, elem_idx, true, rec_first)
+				if h.fatal != .None { return false }
+				if !collect { break }
+			}
+		}
+	}
+	return true
+}
+
+@(private = "file", cold)
+factored_scalar_xml :: #force_no_inline proc(
+	h: ^Checker,
+	fo: ^Factored_Open,
+	fm: ^Factor_Member,
+	f: ^Factor,
+	fo_idx: int,
+	t: tape.Token,
+	cur_key: string,
+	cur_owned: bool,
+	elem_idx: u64,
+	collect: bool,
+	failed_before: u64,
+	rec_first_in, probed_in: bool,
+) -> (doomed: bool) #no_bounds_check {
+	rec_first, probed := rec_first_in, probed_in
+	eval_xml_resolved :: proc(
+		h: ^Checker,
+		fo: ^Factored_Open,
+		fo_idx: int,
+		rec_idx: i32,
+		parts: u64,
+		sites: []Member_Site,
+		t: tape.Token,
+		skip_root_xsi, collect: bool,
+		rec_first, probed: ^bool,
+	) -> bool {
+		f := fo.factor
+		commit_ids := (parts & ~f.no_emit_mask) != 0 && f.direct_errors && !xml_in_speculative_scope(h)
+		if (parts & ~f.no_emit_mask) != 0 && probe_record_first(h, fo, rec_first, probed) {
+			guard, mark, outer_kw := choice_sink_enter(h, fo, fo_idx)
+			passed := xml_factored_resolved_passes(h, rec_idx, fo.owner, t, emit = true, skip_root_xsi = skip_root_xsi, commit_ids = commit_ids)
+			choice_sink_leave(h, guard)
+			if !passed {
+				fo.failed |= parts
+				if end := len(fo.choice_sink.entries); end > mark {
+					if collect {
+						factored_buf_err(h, fo, Factored_Err{
+							kind = .Choice_Span, no_emit_mask = f.no_emit_mask,
+							choice_from = mark, choice_to = end, base_kw_len = outer_kw, sites = sites,
+						})
+					} else {
+						emit_first_choice_span_entry(h, fo, mark, outer_kw, sites)
+						rec_first^ = false
+					}
+				}
+			}
+		} else {
+			if !xml_factored_resolved_passes(h, rec_idx, fo.owner, t, emit = false, skip_root_xsi = skip_root_xsi, commit_ids = commit_ids) {
+				fo.failed |= parts
+			}
+		}
+		return h.fatal == .None
+	}
+
+	eval_leaf_list :: proc(
+		h: ^Checker,
+		fo: ^Factored_Open,
+		fo_idx: int,
+		leaves: []Factor_Leaf,
+		t: tape.Token,
+		cur_key: string,
+		cur_owned: bool,
+		elem_idx: u64,
+		collect: bool,
+		rec_first, probed: ^bool,
+	) -> bool {
+		f := fo.factor
+		for fl in leaves {
+			if !charge_step_one(h) { return false }
+			if judged(fo, fl.parts) { continue }
+			l := &h.plan.leaves[fl.leaf - 1]
+			fails: rules.Failures
+			resolved_rec_idx := i32(-1)
+			xml_handled := false
+			xml_handled, resolved_rec_idx, fails = xml_preflight_factored_leaf(h, fl.leaf, fo.owner, t)
+			if h.fatal != .None { return false }
+			if xml_handled {
+				if resolved_rec_idx >= 0 {
+					if !eval_xml_resolved(h, fo, fo_idx, resolved_rec_idx, fl.parts, fl.sites, t, true, collect, rec_first, probed) {
+						return false
+					}
+					continue
+				}
+			} else {
+				fails = eval_scalar_leaf(h, l, t)
+				if h.fatal != .None { return false }
+				if .Wrong_Kind in fails && h.is_xml && t.kind == .String {
+					fails = eval_xml_scalar_leaf(h, l, t, fails)
+					if h.fatal != .None { return false }
+				}
+				if fails == {} && h.plan.has_xml_ids && t.kind != .Null {
+					if role := rules.leaf_id_role(l); role != .None {
+						commit := (fl.parts & ~f.no_emit_mask) != 0 && f.direct_errors && !xml_in_speculative_scope(h)
+						if !xml_record_factored_leaf_id(h, role, t, fl.leaf, commit) {
+							if h.fatal != .None { return false }
+							fails += {.Not_Unique}
+						}
+					}
+				}
+			}
+			if fails != {} {
+				fo.failed |= fl.parts
+				if (fl.parts & ~f.no_emit_mask) != 0 && probe_record_first(h, fo, rec_first, probed) {
+					factored_note_leaf_fails(h, fo, l, fails, t.lo, false, fl.sites, 0, cur_key, cur_owned, elem_idx, true, rec_first)
+					if h.fatal != .None { return false }
+				}
+			}
+		}
+		return true
+	}
+
+	bypass_tbl := false
+	if fm.table != nil {
+		if h.xml_state != nil && len(h.xml_state.pending_attrs) > 0 {
+			bypass_tbl = true
+		} else if len(h.plan.xml_leaf_info) > 0 {
+			for tfl in fm.table_leaves {
+				if .Abstract in h.plan.xml_leaf_info[tfl.leaf - 1].flags {
+					bypass_tbl = true
+					break
+				}
+			}
+		}
+	}
+
+	if tbl := fm.table; tbl != nil && !bypass_tbl {
+		if !factored_eval_table(h, fo, fm, f, tbl, t, cur_key, cur_owned, elem_idx, collect, &rec_first, &probed) {
+			return true
+		}
+	} else if bypass_tbl {
+		if !eval_leaf_list(h, fo, fo_idx, fm.table_leaves, t, cur_key, cur_owned, elem_idx, collect, &rec_first, &probed) {
+			return true
+		}
+	}
+
+	if !eval_leaf_list(h, fo, fo_idx, fm.leaves, t, cur_key, cur_owned, elem_idx, collect, &rec_first, &probed) {
+		return true
+	}
+
+	if len(fm.choices) > 0 {
+		for ch in fm.choices {
+			if !charge_step_one(h) { return true }
+			if judged(fo, ch.parts) { continue }
+			if !eval_xml_resolved(h, fo, fo_idx, ch.record, ch.parts, ch.sites, t, false, collect, &rec_first, &probed) {
+				return true
+			}
 		}
 	}
 	if f.has_schema_closings {

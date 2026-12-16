@@ -1026,6 +1026,37 @@ unescape_xpointer_arg :: proc(raw: string, alloc: runtime.Allocator) -> (s: stri
 	return strings.to_string(b), true, {}
 }
 
+@(private = "file")
+xinclude_build_opts :: proc "contextless" (st: ^Xi_State) -> tape.Options {
+	rem_bytes := st.max_bytes - st.live_bytes if st.max_bytes > st.live_bytes else 1
+	return {
+		budget = {
+			memory    = rem_bytes,
+			expansion = rem_bytes,
+			depth     = u32(min(st.max_depth * 64, int(tape.DEFAULT_DEPTH))),
+		},
+	}
+}
+
+@(private = "file")
+xinclude_build_error :: proc "contextless" (berr: Error, limit_msg, syntax_msg: string) -> Xinclude_Error {
+	#partial switch _ in berr {
+	case tape.Exceeded:
+		return {kind = .Limit_Exceeded, message = limit_msg}
+	case runtime.Allocator_Error:
+		return {kind = .Out_Of_Memory, message = "out of memory"}
+	}
+	return {kind = .Invalid_Syntax, message = syntax_msg}
+}
+
+@(private = "file")
+xinclude_write_error :: proc "contextless" (werr: Write_Error, syntax_msg: string) -> Xinclude_Error {
+	if _, is_oom := werr.(runtime.Allocator_Error); is_oom {
+		return {kind = .Out_Of_Memory, message = "out of memory"}
+	}
+	return {kind = .Invalid_Syntax, message = syntax_msg}
+}
+
 // Evaluates an XPointer expression (`element(...)`, `xpointer(...)`, or shorthand NCName) over `xml_bytes`,
 // writing the serialized matched element(s) into `out`.
 @(private = "file")
@@ -1037,23 +1068,9 @@ extract_xpointer :: proc(
 	parent_uri: string,
 	out: ^[dynamic]u8,
 ) -> Xinclude_Error {
-	rem_bytes := st.max_bytes - st.live_bytes if st.max_bytes > st.live_bytes else 1
-	build_opts := tape.Options {
-		budget = {
-			memory    = rem_bytes,
-			expansion = rem_bytes,
-			depth     = u32(min(st.max_depth * 64, int(tape.DEFAULT_DEPTH))),
-		},
-	}
-	doc, berr := build(xml_bytes, .Xml, build_opts, st.alloc)
+	doc, berr := build(xml_bytes, .Xml, xinclude_build_opts(st), st.alloc)
 	if berr != nil {
-		#partial switch _ in berr {
-		case tape.Exceeded:
-			return {kind = .Limit_Exceeded, message = "included XML for xpointer exceeded budget limit"}
-		case runtime.Allocator_Error:
-			return {kind = .Out_Of_Memory, message = "out of memory"}
-		}
-		return {kind = .Invalid_Syntax, message = "failed to parse included XML for xpointer"}
+		return xinclude_build_error(berr, "included XML for xpointer exceeded budget limit", "failed to parse included XML for xpointer")
 	}
 	defer destroy(&doc)
 
@@ -1160,12 +1177,9 @@ extract_xpointer :: proc(
 
 	for node in selected {
 		if node == tape.ROOT {
-			frag, _, werr := write(&doc, .Xml, {}, st.alloc)
+			frag, _, werr := write_materialized(&doc, st.alloc)
 			if werr != nil {
-				if _, is_oom := werr.(runtime.Allocator_Error); is_oom {
-					return {kind = .Out_Of_Memory, message = "out of memory"}
-				}
-				return {kind = .Invalid_Syntax, message = "failed to serialize xpointer root"}
+				return xinclude_write_error(werr, "failed to serialize xpointer root")
 			}
 			ferr := prepare_xml_fragment(st, frag, resolved_uri, parent_uri, out)
 			delete(frag, st.alloc)
@@ -1179,10 +1193,7 @@ extract_xpointer :: proc(
 
 		frag, werr := write_xpointer_element(&doc, node, tag_name, st.alloc)
 		if werr != nil {
-			if _, is_oom := werr.(runtime.Allocator_Error); is_oom {
-				return {kind = .Out_Of_Memory, message = "out of memory"}
-			}
-			return {kind = .Invalid_Syntax, message = "failed to serialize xpointer element"}
+			return xinclude_write_error(werr, "failed to serialize xpointer element")
 		}
 		perr := prepare_xml_fragment(st, frag, resolved_uri, parent_uri, out, inh_ns[:])
 		delete(frag, st.alloc)
@@ -1254,6 +1265,9 @@ handle_xi_include :: proc(
 	}
 	if parse_mode != "xml" && parse_mode != "text" {
 		return {kind = .Invalid_Syntax, at = u64(tag_start), message = "invalid xi:include parse attribute (must be 'xml' or 'text')"}
+	}
+	if strings.index_byte(href, '#') >= 0 {
+		return {kind = .Invalid_Syntax, at = u64(tag_start), message = "XInclude href must not contain a fragment identifier (#); use xpointer instead"}
 	}
 
 	// Enforce include count and nesting depth caps (NEVER fall back on limit/depth errors!).
@@ -1390,6 +1404,19 @@ handle_xi_include :: proc(
 		if ferr.kind == .Missing_Resource && has_fallback {
 			return expand_fallback(st, fallback_inner, doc_src, base_uri, depth, ns_stack, fb_ns, out_buf)
 		}
+	} else if prolog_doctype(sub_bytes) {
+		// Materialize internal-subset DTD entity expansions and default attributes before DOCTYPE is stripped.
+		doc, berr := build(sub_bytes, .Xml, xinclude_build_opts(st), st.alloc)
+		if berr != nil {
+			return xinclude_build_error(berr, "included XML exceeded budget limit", "failed to parse included XML")
+		}
+		defer destroy(&doc)
+		frag, _, werr := write_materialized(&doc, st.alloc)
+		if werr != nil {
+			return xinclude_write_error(werr, "failed to serialize included XML")
+		}
+		ferr = prepare_xml_fragment(st, frag, resolved_uri, base_uri, out_buf)
+		delete(frag, st.alloc)
 	} else {
 		ferr = prepare_xml_fragment(st, sub_bytes, resolved_uri, base_uri, out_buf)
 	}

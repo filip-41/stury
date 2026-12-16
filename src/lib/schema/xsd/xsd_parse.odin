@@ -313,6 +313,38 @@ facet_kind_of :: proc "contextless" (local: string) -> (Xsd_Facet_Kind, bool) {
 }
 
 @(private)
+xp_parse_deriv_set :: proc(p: ^Xsd_Parser, raw: string, allowed: Xsd_Deriv_Flags, node: tape.Node_Index) -> (Xsd_Deriv_Flags, bool) {
+	s := strings.trim_space(raw)
+	if s == "" { return {}, true }
+	if s == "#all" { return allowed, true }
+	out: Xsd_Deriv_Flags
+	for rest := s; rest != ""; {
+		rest = strings.trim_left_space(rest)
+		if rest == "" { break }
+		sp := strings.index_any(rest, " \t\r\n")
+		tok := rest[:sp] if sp >= 0 else rest
+		rest = rest[sp + 1:] if sp >= 0 else ""
+		flag: Xsd_Deriv_Flag
+		switch tok {
+		case "extension":    flag = .Extension
+		case "restriction":  flag = .Restriction
+		case "list":         flag = .List
+		case "union":        flag = .Union
+		case "substitution": flag = .Substitution
+		case:
+			xp_fail(p, .Syntax, "invalid block/final attribute token", node, raw)
+			return {}, false
+		}
+		if flag not_in allowed {
+			xp_fail(p, .Syntax, "disallowed token in block/final attribute", node, tok)
+			return {}, false
+		}
+		out += {flag}
+	}
+	return out, true
+}
+
+@(private)
 xp_parse_facet_child :: proc(p: ^Xsd_Parser, ch: Xsd_Child, facets: ^[dynamic]Xsd_Facet) -> bool {
 	fk, is_f := facet_kind_of(ch.local)
 	if !is_f { return false }
@@ -394,6 +426,12 @@ parse_xsd_document :: proc(
 	}
 
 	if tns, has_tns := xp_attr_in(&p, root_facts, "targetNamespace"); has_tns { p.schema.target_namespace = tns }
+	if bd, has_bd := xp_attr_in(&p, root_facts, "blockDefault"); has_bd {
+		p.schema.block_default, _ = xp_parse_deriv_set(&p, bd, {.Extension, .Restriction, .Substitution}, root_val)
+	}
+	if fd, has_fd := xp_attr_in(&p, root_facts, "finalDefault"); has_fd {
+		p.schema.final_default, _ = xp_parse_deriv_set(&p, fd, {.Extension, .Restriction, .List, .Union}, root_val)
+	}
 	if xp_failed(&p) { return {}, xp_final_error(&p) }
 
 	for ch in xp_children(&p, root_val) {

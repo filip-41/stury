@@ -481,11 +481,20 @@ parse_args :: proc(args: []string, allocator := context.allocator, skip_fs := fa
 		flag, val, has_eq := split_long_eq(a, o.command, o.schema_verb)
 		arity := opt_arity(flag, o.command, o.schema_verb)
 		if !has_eq && arity >= 1 {
-			if i + arity >= len(args) {
-				return o, fmt.aprintf("%s takes %d parameter%s", flag, arity, "" if arity == 1 else "s", allocator = allocator)
+			if flag == "--filter" && i + 1 < len(args) && (args[i + 1] == "-f" || args[i + 1] == "--from-file") {
+				if i + 2 >= len(args) || is_option(args[i + 2]) {
+					return o, fmt.aprintf("%s %s takes a filter file path", flag, args[i + 1], allocator = allocator)
+				}
+				o.from_file = true
+				val = args[i + 2]
+				i += 2
+			} else {
+				if i + arity >= len(args) {
+					return o, fmt.aprintf("%s takes %d parameter%s", flag, arity, "" if arity == 1 else "s", allocator = allocator)
+				}
+				val = args[i + 1]
+				i += arity
 			}
-			val = args[i + 1]
-			i += arity
 		}
 		if e := apply_long_flag(&o, flag, val, args[i], &rest_mode); e != "" {
 			return o, e
@@ -1004,6 +1013,8 @@ apply_long_flag :: proc(o: ^Options, flag, val, val2: string, rest_mode: ^Rest_M
 		idx, ok := choice_idx(val, COMPAT_CHOICES[:])
 		if !ok { return invalid_choice_err("invalid --compat", val, "backward, forward, full", COMPAT_CHOICES[:], a) }
 		o.compat = Compat(idx + 1)
+	case "allow-unknown":
+		o.allow_unknown = true
 	case:
 		hint := usage_help_hint(o.command, o.schema_verb)
 		base_name := name

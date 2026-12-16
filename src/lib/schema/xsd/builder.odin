@@ -110,6 +110,8 @@ Desc_Builder :: struct {
 	global_elem_len:    int,
 	global_attr_buf:    []rules.Xml_Global_Decl,
 	global_attr_len:    int,
+	type_buf:           []rules.Xml_Type_Decl,
+	type_len:           int,
 	oom:                bool,
 }
 
@@ -176,7 +178,7 @@ db_clone_wildcard :: proc(b: ^Desc_Builder, wc: rules.Xml_Wildcard) -> (out: rul
 @(private)
 db_finish_xml_ext :: proc(b: ^Desc_Builder, target_ns: string) {
 	if db_failed(b) { return }
-	if b.cm_len == 0 && b.attr_wc_len == 0 && b.global_elem_len == 0 && b.global_attr_len == 0 {
+	if b.cm_len == 0 && b.attr_wc_len == 0 && b.global_elem_len == 0 && b.global_attr_len == 0 && b.type_len == 0 {
 		if target_ns != "" {
 			b.d.ext = rules.Xml_Schema_Ext{target_namespace = target_ns}
 		}
@@ -233,6 +235,13 @@ db_finish_xml_ext :: proc(b: ^Desc_Builder, target_ns: string) {
 		if gaerr != nil { db_note_alloc_fail(b); return }
 		copy(gats, b.global_attr_buf[:b.global_attr_len])
 		ext.global_attrs = gats
+		b.d.ext = ext
+	}
+	if b.type_len > 0 {
+		tds, terr := make([]rules.Xml_Type_Decl, b.type_len, b.allocator)
+		if terr != nil { db_note_alloc_fail(b); return }
+		copy(tds, b.type_buf[:b.type_len])
+		ext.types = tds
 		b.d.ext = ext
 	}
 	b.d.ext = ext

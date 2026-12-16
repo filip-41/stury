@@ -50,6 +50,23 @@ Rules :: struct {
 	markup:                               Markup_Node,
 }
 
+// XML ID/IDREF/IDREFS identity constraint role on a DTD attribute or XSD simple type/element/attribute.
+Xml_Id_Role :: enum u8 {
+	None,
+	Id,
+	Idref,
+	Idrefs,
+}
+
+// XSD element/type flags needed at runtime for `xsi:type` derivation checks (`abstract`, `block`, `anyType`).
+Xsd_Type_Flag :: enum u8 {
+	Abstract,
+	Block_Extension,
+	Block_Restriction,
+	Any_Type,
+}
+Xsd_Type_Flags :: bit_set[Xsd_Type_Flag; u8]
+
 // `array` and `object` are raw indices into `Description.arrays` / `Description.objects`; `-1` means absent.
 // `attributes` is a 1-based index (`1 + obj_idx`) into `Description.objects`; `0` means absent (zero-init safe).
 Node :: struct {
@@ -72,8 +89,13 @@ Node :: struct {
 	integer_spelled:        bool,
 	has_enum:               bool,
 	deprecated:             bool,
+	xsd_decimal:            bool,           // XSD decimal: reject scientific notation (`1e3`, `NaN`, `INF`)
+	xsd_nillable:           bool,           // XSD element declaration permits `xsi:nil="true"`
+	xml_id_role:            Xml_Id_Role,
 	scalar:                 Scalar_Type,
-	xsd_calendar:           bool, // XSD date/dateTime/dateTimeStamp: check the calendar day beyond the lexical pattern
+	xsd_calendar:           bool,           // XSD date/dateTime/dateTimeStamp: check the calendar day beyond the lexical pattern
+	xsd_type_flags:         Xsd_Type_Flags,
+	xsd_builtin:            u8,             // `xsd.Builtin_Type` ID (`> 0` when node is an XSD built-in type; `0` otherwise)
 }
 
 // Returns the raw index into `Description.objects` for `n`'s XML attribute object block, if present.
@@ -230,12 +252,29 @@ Xml_Content_Model :: struct {
 	linear:      bool,           // true for O(N) flat distinct-element sequence mode
 }
 
+Xml_Deriv_Kind :: enum u8 {
+	None,
+	Extension,
+	Restriction,
+}
+
+Xml_Type_Decl :: struct {
+	name:         string,
+	node:         Node_Index,
+	base_idx:     i32,            // index into `Xml_Schema_Ext.types`, or `-1`
+	bt_id:        u8,             // XSD built-in ID (`> 0`) for built-in entries, else 0
+	base_builtin: u8,             // XSD built-in base ID (`> 0`) when base is built-in, else 0
+	deriv:        Xml_Deriv_Kind,
+	flags:        Xsd_Type_Flags,
+}
+
 Xml_Schema_Ext :: struct {
 	target_namespace: string,
 	content_models:   []Xml_Content_Model,
 	attr_wildcards:   []Xml_Attr_Wildcard,
 	global_elements:  []Xml_Global_Decl,
 	global_attrs:     []Xml_Global_Decl,
+	types:            []Xml_Type_Decl,
 }
 
 @(require_results)
@@ -427,6 +466,7 @@ description_destroy :: proc(d: ^Description) {
 		if raw_data(ext.attr_wildcards) != nil { delete(ext.attr_wildcards, a) }
 		if raw_data(ext.global_elements) != nil { delete(ext.global_elements, a) }
 		if raw_data(ext.global_attrs) != nil { delete(ext.global_attrs, a) }
+		if raw_data(ext.types) != nil { delete(ext.types, a) }
 	}
 	if cap(d.owned_values) > 0 { delete(d.owned_values) }
 	if cap(d.bases) > 0 { delete(d.bases) }

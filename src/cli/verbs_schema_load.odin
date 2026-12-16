@@ -18,16 +18,17 @@ import "stury:lib/schema/xsd"
 
 @(private)
 Ref_Ctx :: struct {
-	dir:             string,
-	mounts:          []Schema_Ref_Map,
-	index:           ^Schema_Ref_Index,
-	index_lock:      ^sync.Mutex,
-	default_id:      engine.Format_Id,
-	dups:            tape.Duplicates,
-	budget:          tape.Budget,
-	yaml_schema:     tape.Yaml_Dialect,
-	yaml_schema_set: bool,
-	alloc:           runtime.Allocator,
+	dir:                  string,
+	mounts:               []Schema_Ref_Map,
+	index:                ^Schema_Ref_Index,
+	index_lock:           ^sync.Mutex,
+	default_id:           engine.Format_Id,
+	dups:                 tape.Duplicates,
+	budget:               tape.Budget,
+	yaml_schema:          tape.Yaml_Dialect,
+	yaml_schema_set:      bool,
+	containment_rejected: bool,
+	alloc:                runtime.Allocator,
 }
 
 @(private = "file", optimization_mode = "favor_size")
@@ -232,9 +233,15 @@ schema_vfs_resolve_uri :: proc(rc: ^Ref_Ctx, uri: string, alloc: runtime.Allocat
 			}
 		}
 		if best_idx >= 0 {
-			if best_rel == "" || best_rel[0] == '/' || best_rel[0] == '\\' { return "", "", false, false }
+			if best_rel == "" || best_rel[0] == '/' || best_rel[0] == '\\' {
+				rc.containment_rejected = true
+				return "", "", false, false
+			}
 			for seg in strings.split_iterator(&best_rel, "/") {
-				if seg == ".." || strings.contains_rune(seg, '\\') { return "", "", false, false }
+				if seg == ".." || strings.contains_rune(seg, '\\') {
+					rc.containment_rejected = true
+					return "", "", false, false
+				}
 			}
 			// Recompute `rel` since `split_iterator` advanced `best_rel`.
 			m := rc.mounts[best_idx]
@@ -273,6 +280,7 @@ schema_vfs_resolve_uri :: proc(rc: ^Ref_Ctx, uri: string, alloc: runtime.Allocat
 	}
 	path, is_file_uri, pok := parse_local_file_uri(clean_uri)
 	if !pok || (is_file_scheme && !is_file_uri) {
+		rc.containment_rejected = true
 		return "", "", false, false
 	}
 
@@ -295,6 +303,7 @@ schema_vfs_resolve_uri :: proc(rc: ^Ref_Ctx, uri: string, alloc: runtime.Allocat
 				return hit, rc.dir, true, true
 			}
 		}
+		rc.containment_rejected = true
 		return "", "", false, false
 	}
 	if rc.index != nil && !os.exists(lex_cand) {
@@ -347,7 +356,10 @@ schema_vfs_open_contained :: proc(
 
 	// Pre-open lexical containment check on ALL platforms (rejects UNC/device paths and `..` escapes before any syscall).
 	lex_cand, lex_ok := lexical_contain_path(base, contain_dir, cand, meta_alloc)
-	if !lex_ok { return nil, "", {}, false, false }
+	if !lex_ok {
+		rc.containment_rejected = true
+		return nil, "", {}, false, false
+	}
 
 	// Pre-open symlink-resolved canonical containment on ALL platforms before opening for reading.
 	open_path := lex_cand
@@ -355,6 +367,9 @@ schema_vfs_open_contained :: proc(
 		rc_path, rc_ok := canonical_path_of(lex_cand, meta_alloc)
 		delete(lex_cand, meta_alloc)
 		if !rc_ok || rc_path == "" || (is_unc_or_device_path(rc_path) && ODIN_OS != .Windows) || !path_is_within(base, rc_path) {
+			if rc_ok && rc_path != "" && ((is_unc_or_device_path(rc_path) && ODIN_OS != .Windows) || !path_is_within(base, rc_path)) {
+				rc.containment_rejected = true
+			}
 			if rc_path != "" { delete(rc_path, meta_alloc) }
 			return nil, "", {}, false, false
 		}
@@ -371,6 +386,9 @@ schema_vfs_open_contained :: proc(
 	}
 	fi, fi_err := os.fstat(f, meta_alloc)
 	if fi_err != nil || fi.type != .Regular || (base != "" && (fi.fullpath == "" || !path_is_within(base, fi.fullpath))) {
+		if fi_err == nil && (base != "" && (fi.fullpath == "" || !path_is_within(base, fi.fullpath))) {
+			rc.containment_rejected = true
+		}
 		if fi_err == nil { os.file_info_delete(fi, meta_alloc) }
 		_ = os.close(f)
 		delete(open_path, meta_alloc)
@@ -829,6 +847,7 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 		}
 	}
 	if cerr.kind != .None {
+		containment_rejected := rc.containment_rejected
 		err_path := path
 		err_data := data
 		err_sp := sp
@@ -856,12 +875,27 @@ compile_schema_file :: proc(o: ^Options, path: string, stderr_w: io.Writer, allo
 				}
 			}
 		}
+		err_msg := cerr.message
+		err_msg_owned := false
+		if containment_rejected && cerr.kind != .Parse {
+			hint := ""
+			if o.schema_ref == "" {
+				hint = fmt.aprintf("%s (hint: external $ref is outside the schema directory %q; pass --schema-ref <dir> to allow references within <dir>)", cerr.message, dir, allocator = alloc)
+			} else {
+				hint = fmt.aprintf("%s (hint: external $ref is outside --schema-ref %q; pass a broader --schema-ref <dir> or --schema-ref URL=DIR)", cerr.message, o.schema_ref, allocator = alloc)
+			}
+			if hint != "" {
+				err_msg = hint
+				err_msg_owned = true
+			}
+		}
+		defer if err_msg_owned { delete(err_msg, alloc) }
 		if cerr.kind == .Parse && cerr.tape_err != nil {
 			_ = print_tape_error(stderr_w, err_path, cerr.tape_err, err_data, err_sp)
 		} else if cerr.at != tape.NO_BYTE && !err_binary && len(err_data) > 0 {
-			print_located_error(stderr_w, "stury: error: schema", err_path, err_data, cerr.at, cerr.message)
+			print_located_error(stderr_w, "stury: error: schema", err_path, err_data, cerr.at, err_msg)
 		} else {
-			fmt.wprintf(stderr_w, "stury: error: schema %s: %s\n", err_path, cerr.message)
+			fmt.wprintf(stderr_w, "stury: error: schema %s: %s\n", err_path, err_msg)
 		}
 		schema.error_destroy(&cerr)
 		return nil, {}, false

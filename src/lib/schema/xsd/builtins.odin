@@ -71,7 +71,8 @@ Builtin_Type :: enum u8 {
 @(private = "file") PAT_NAME               :: `^[A-Za-z_:][A-Za-z0-9._:-]*$`
 @(private = "file") PAT_QNAME              :: `^(?:[A-Za-z_][A-Za-z0-9._-]*:)?[A-Za-z_][A-Za-z0-9._-]*$`
 
-@(private = "file") XSD_DATE_BODY :: `-?(?:[1-9][0-9]{3,}|0[0-9]{3})-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12][0-9]|3[01])|(?:0[469]|11)-(?:0[1-9]|[12][0-9]|30)|02-(?:0[1-9]|[12][0-9]))`
+@(private = "file") XSD_MONTH_DAY_BODY :: `(?:(?:0[13578]|1[02])-(?:0[1-9]|[12][0-9]|3[01])|(?:0[469]|11)-(?:0[1-9]|[12][0-9]|30)|02-(?:0[1-9]|[12][0-9]))`
+@(private = "file") XSD_DATE_BODY :: `-?(?:[1-9][0-9]{3,}|0[0-9]{3})-` + XSD_MONTH_DAY_BODY
 @(private = "file") XSD_TIME_BODY :: `(?:(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]+)?|24:00:00(?:\.0+)?)`
 @(private = "file") XSD_TZ_BODY   :: `(?:Z|[+-](?:(?:0[0-9]|1[0-3]):[0-5][0-9]|14:00))`
 @(private = "file") XSD_DUR_TIME  :: `T(?:[0-9]+H(?:[0-9]+M)?(?:[0-9]+(?:\.[0-9]+)?S)?|[0-9]+M(?:[0-9]+(?:\.[0-9]+)?S)?|[0-9]+(?:\.[0-9]+)?S)`
@@ -86,7 +87,7 @@ Builtin_Type :: enum u8 {
 @(private = "file") PAT_GYEAR               :: `^-?[0-9]{4,}` + XSD_TZ_BODY + `?$`
 @(private = "file") PAT_GYEAR_MONTH         :: `^-?[0-9]{4,}-(?:0[1-9]|1[0-2])` + XSD_TZ_BODY + `?$`
 @(private = "file") PAT_GMONTH              :: `^--(?:0[1-9]|1[0-2])` + XSD_TZ_BODY + `?$`
-@(private = "file") PAT_GMONTH_DAY          :: `^--(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])` + XSD_TZ_BODY + `?$`
+@(private = "file") PAT_GMONTH_DAY          :: `^--` + XSD_MONTH_DAY_BODY + XSD_TZ_BODY + `?$`
 @(private = "file") PAT_GDAY                :: `^---(?:0[1-9]|[12][0-9]|3[01])` + XSD_TZ_BODY + `?$`
 
 @(private = "file")
@@ -255,12 +256,65 @@ builtin_list_item_pattern :: proc "contextless" (bt: Builtin_Type) -> string {
 }
 
 @(private)
+builtin_parent :: proc "contextless" (bt: Builtin_Type) -> (Builtin_Type, bool) {
+	switch bt {
+	case .None, .Any_Type:
+		return .None, false
+	case .Any_Simple_Type:
+		return .Any_Type, true
+	case .String, .Boolean, .Decimal, .Float, .Double, .Date, .Date_Time, .Time,
+	     .Duration, .G_Year, .G_Year_Month, .G_Month, .G_Month_Day, .G_Day,
+	     .Any_Uri, .Base64_Binary, .Hex_Binary, .Qname, .Notation,
+	     .Idrefs, .Nmtokens, .Entities:
+		return .Any_Simple_Type, true
+	case .Normalized_String:   return .String, true
+	case .Token:               return .Normalized_String, true
+	case .Language, .Nmtoken, .Name: return .Token, true
+	case .Ncname:              return .Name, true
+	case .Id, .Idref, .Entity: return .Ncname, true
+	case .Date_Time_Stamp:     return .Date_Time, true
+	case .Year_Month_Duration, .Day_Time_Duration: return .Duration, true
+	case .Integer:             return .Decimal, true
+	case .Long, .Non_Positive_Integer, .Non_Negative_Integer: return .Integer, true
+	case .Int:                 return .Long, true
+	case .Short:               return .Int, true
+	case .Byte:                return .Short, true
+	case .Negative_Integer:    return .Non_Positive_Integer, true
+	case .Positive_Integer, .Unsigned_Long: return .Non_Negative_Integer, true
+	case .Unsigned_Int:        return .Unsigned_Long, true
+	case .Unsigned_Short:      return .Unsigned_Int, true
+	case .Unsigned_Byte:       return .Unsigned_Short, true
+	}
+	return .None, false
+}
+
+@(private)
+builtin_xsd_name :: proc "contextless" (bt: Builtin_Type) -> string {
+	for entry in BUILTIN_NAMES {
+		if entry.bt == bt && entry.name != "anyAtomicType" {
+			return entry.name
+		}
+	}
+	return ""
+}
+
+@(private)
 build_builtin_node :: proc "contextless" (bt: Builtin_Type, assert_format: bool) -> (n: rules.Node) {
 	sp := BUILTIN_SPECS[bt]
+	id_role := rules.Xml_Id_Role.None
+	#partial switch bt {
+	case .Id:     id_role = .Id
+	case .Idref:  id_role = .Idref
+	case .Idrefs: id_role = .Idrefs
+	}
 	n = {
 		kinds            = sp.kinds,
 		scalar           = sp.scalar,
 		xsd_calendar     = sp.scalar.kind == .Date || sp.scalar.kind == .Timestamp,
+		xsd_decimal      = bt == .Decimal,
+		xml_id_role      = id_role,
+		xsd_type_flags   = {.Any_Type} if bt == .Any_Type else {},
+		xsd_builtin      = u8(bt),
 		content_encoding = sp.content_encoding,
 		array            = -1,
 		object           = -1,

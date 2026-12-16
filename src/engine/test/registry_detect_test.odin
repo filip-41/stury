@@ -603,3 +603,14 @@ probe_content_bounded_and_broken_json_safety :: proc(t: ^testing.T) {
 		testing.expectf(t, ok && e.id == .Html, "expected multibyte >8 KiB HTML to probe as .Html, got ok=%v id=%v", ok, e.id)
 	}
 }
+
+@(test)
+engine_jsonc_json5_concat_promote_capability :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	for fid in ([2]engine.Format_Id{.Jsonc, .Json5}) {
+		e, ok := engine.entry_of(fid)
+		testing.expect(t, ok)
+		testing.expect(t, .Concat_Promote in e.caps)
+		testing.expect(t, .Concat_Try_Single in e.caps)
+	}
+}

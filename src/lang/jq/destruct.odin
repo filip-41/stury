@@ -49,7 +49,7 @@ emit_bind :: proc(m: ^Machine, r: ^Regs, f: ^Input_Frame) {
 	h := m.h
 	tail := (^Frame)(f) == m.stack.top
 	n, fenv, finp, fpath, fk, ftrack := f.n, f.env, f.input, f.path, f.k, f.track
-	query.release(h, r.vpath)
+	path_release(m, r.vpath)
 	x := r.v
 	r.v, r.vpath = query.ABSENT, query.ABSENT
 	if len(n.patterns) > 1 {
@@ -71,7 +71,7 @@ emit_bind :: proc(m: ^Machine, r: ^Regs, f: ^Input_Frame) {
 	if s != .Ok {
 		query.release(h, x)
 		query.release(h, finp)
-		query.release(h, fpath)
+		path_release(m, fpath)
 		r.sig, r.mode = .Fail, .Ret
 		return
 	}
@@ -83,7 +83,7 @@ emit_bind :: proc(m: ^Machine, r: ^Regs, f: ^Input_Frame) {
 	init := [1]Destruct_Work{{p = n.patterns[0], v = x}}
 	destructure_run(m, r, n, e, finp, fpath, fk, ftrack, nil, .Bind, init[:])
 	query.release(h, finp)
-	query.release(h, fpath)
+	path_release(m, fpath)
 }
 
 @(private)
@@ -98,7 +98,7 @@ alternatives :: proc(m: ^Machine, r: ^Regs, n: ^Node, env: ^Env, input, path: qu
 	if s != .Ok {
 		env_release(m, env)
 		query.release(m.h, input)
-		query.release(m.h, path)
+		path_release(m, path)
 		query.release(m.h, x)
 		r.sig, r.mode = .Fail, .Ret
 		return
@@ -386,7 +386,7 @@ destructure_run :: proc(m: ^Machine, r: ^Regs, n: ^Node, e: ^Env, input, path: q
 @(private)
 emit_destruct :: proc(m: ^Machine, r: ^Regs, df: ^Destruct_Frame) {
 	h := m.h
-	query.release(h, r.vpath)
+	path_release(m, r.vpath)
 	key := r.v
 	r.v, r.vpath = query.ABSENT, query.ABSENT
 	defer query.release(h, key)
@@ -438,7 +438,7 @@ drop_destruct :: proc(m: ^Machine, df: ^Destruct_Frame) {
 	h := m.h
 	env_release(m, df.env)
 	query.release(h, df.input)
-	query.release(h, df.path)
+	path_release(m, df.path)
 	query.release(h, df.cur_v)
 	for w in df.rest {
 		query.release(h, w.v)

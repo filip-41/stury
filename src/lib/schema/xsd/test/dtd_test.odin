@@ -3,6 +3,8 @@ package xsd_test
 import "core:fmt"
 import "core:strings"
 import "core:testing"
+import "stury:formats/xml"
+import "stury:lib/schema/check"
 import "stury:testkit/util"
 
 @(test)
@@ -188,4 +190,47 @@ dtd_empty_any_choices_and_syntax_edges :: proc(t: ^testing.T) {
 		{src = `<!ELEMENT r EMPTY><!ATTLIST r a1 CDATA #IMPLIED a2 CDATA #IMPLIED a3 CDATA #IMPLIED a4 CDATA #IMPLIED a5 CDATA #IMPLIED>`, opts = {budget = {steps = 3}}, want = .Budget_Exceeded},
 		{src = `<!ELEMENT r EMPTY><!ATTLIST r k (a|b|c|d|e|f) #IMPLIED>`, opts = {budget = {steps = 4}}, want = .Budget_Exceeded},
 	})
+}
+
+@(test)
+dtd_id_idref_idrefs_uniqueness_and_resolution :: proc(t: ^testing.T) {
+	util.deadline(t)
+
+	dtd := `
+		<!ELEMENT doc (node+)>
+		<!ELEMENT node EMPTY>
+		<!ATTLIST node
+			id ID #REQUIRED
+			ref IDREF #IMPLIED
+			refs IDREFS #IMPLIED>
+	`
+	expect_dtd_cases(t, []Dtd_Case{{
+		dtd = dtd,
+		ok_xml = {
+			`<doc><node id="a" ref="b" refs="a b"/><node id="b" ref="a"/></doc>`,
+			`<doc><node id="x1"/><node id="x2" refs="x1 x2"/></doc>`,
+		},
+		bad_xml = {
+			// Duplicate IDs.
+			`<doc><node id="a"/><node id="a"/></doc>`,
+			// Unresolved IDREF (backward / forward) and partial dangling IDREFS.
+			`<doc><node id="a" ref="missing"/></doc>`,
+			`<doc><node id="a" refs="a missing"/></doc>`,
+		},
+	}})
+
+	// Verify Sink error reporting on streaming DTD check.
+	c := must_compile_dtd(t, dtd, {attributes = .Xml_Facts})
+	defer destroy(c)
+	sink: check.Sink
+	defer check.sink_destroy(&sink)
+	r := xml.check(transmute([]u8)string(`<doc><node id="a"/><node id="a" ref="ghost"/></doc>`), &c.plan, sink = &sink)
+	defer check.result_destroy(&r)
+	testing.expect(t, !r.valid)
+	saw_dup, saw_fk := false, false
+	for e in sink.entries {
+		if e.kind == .Not_Unique { saw_dup = true }
+		if e.kind == .Foreign_Key { saw_fk = true }
+	}
+	testing.expectf(t, saw_dup && saw_fk, "expected .Not_Unique and .Foreign_Key in DTD sink, got %v", sink.entries)
 }

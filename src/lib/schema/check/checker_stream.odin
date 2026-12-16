@@ -75,16 +75,24 @@ check_stream :: proc(
 			h.spent, h.held, h.nest, h.nest_open = false, {}, .None, 0
 			hook.open_keys_init(&h.open_keys, open_buf[:], src, format, scratch, &ctx, t_opts.seed)
 		}
-		_, werr, _ := walk(src, t_opts, &h, &regs, scratch, &ctx)
-		when H == Refusing_Checker {
-			settle_refusing_keys(&h, chk)
-		}
-		if werr == nil && chk.failed && chk.fatal == .None && !chk.need_reread && chk.dups == .Last && stops_under_last(chk) && chk.capture_depth == 0 && object_open(chk) {
-			werr = probe_repeats(&h, src, t_opts, start_regs, scratch, &ctx, walk)
-			if chk.need_reread && werr == nil && build_last == nil {
-				mode = .Runs
-				continue
+		werr: tape.Error
+		if chk.is_xml && (plan.has_xml_elem_ids || plan.has_xml_abstract) {
+			chk.need_reread = true
+		} else {
+			_, werr, _ = walk(src, t_opts, &h, &regs, scratch, &ctx)
+			when H == Refusing_Checker {
+				settle_refusing_keys(&h, chk)
 			}
+			if werr == nil && chk.failed && chk.fatal == .None && !chk.need_reread && chk.dups == .Last && stops_under_last(chk) && chk.capture_depth == 0 && object_open(chk) {
+				werr = probe_repeats(&h, src, t_opts, start_regs, scratch, &ctx, walk)
+				if chk.need_reread && werr == nil && build_last == nil {
+					mode = .Runs
+					continue
+				}
+			}
+		}
+		if chk.xml_active && plan.has_xml_ids && werr == nil && chk.fatal == .None && !chk.need_reread && (sink != nil || !chk.failed) {
+			xml_check_id_refs(chk)
 		}
 		if mode == .Factored && werr == nil && chk.fatal == .None && !chk.need_reread && !chk.dup_hit && !chk.failed && (sink == nil || len(sink.entries) == from) {
 			return {valid = true, allocator = allocator}
@@ -104,11 +112,12 @@ check_stream :: proc(
 			continue
 		}
 		if !chk.reread_runs {
-			if chk.dups == .First && mode != .First_Dups {
+			is_xml_reread := chk.is_xml && (plan.has_xml_elem_ids || plan.has_xml_abstract || (chk.xml_state != nil && chk.xml_state.saw_xsi))
+			if chk.dups == .First && !is_xml_reread && mode != .First_Dups {
 				mode = .First_Dups
 				continue
 			}
-			if chk.dups != .First && build_last != nil {
+			if (chk.dups != .First || is_xml_reread) && build_last != nil {
 				sink_restore(sink, from)
 				b_opts := t_opts
 				b_opts.dups = chk.dups
@@ -144,8 +153,8 @@ check_stream :: proc(
 				}
 				return check_document(&doc, plan, rem_opts, sink, allocator)
 			}
-			if chk.dups != .First {
-				// Only a built document answers a later repeat of a key under `.Last` or `.Group`.
+			if chk.dups != .First || is_xml_reread {
+				// Only a built document answers a later repeat of a key under `.Last`/`.Group` or XML abstract/`xsi:*`/element-ID rules.
 				chk.fatal = .Unsupported
 				return finish_result(chk, nil, false, allocator)
 			}

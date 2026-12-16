@@ -1,6 +1,8 @@
 package jq
 
+import "base:intrinsics"
 import "core:math"
+import "core:slice"
 import "stury:lib/query"
 
 // jq's path steps over the engine's containers: `.name`, `.[k]`, `.[a:b]` and `.[]`, and the paths a path expression
@@ -11,28 +13,98 @@ import "stury:lib/query"
 NOT_PATH :: u16(1)
 @(private)
 NOT_PATH_STEPPED :: u16(2)
+@(private)
+PATH_LINK_MARK :: u16(3)
+@(private = "file")
+BLOCK_PATH_HAS_FACT :: u8(1)
+
+// O(1) persistent path step node so recursive path tracking (`path(recurse)`, `path(..)`) uses O(D) memory.
+@(private)
+Path_Link :: struct {
+	using block: query.Block,
+	parent:      ^Path_Link,
+	key:         query.Value,
+}
+#assert(size_of(Path_Link) <= 32)
+
+@(private)
+path_release :: #force_inline proc(m: ^Machine, p: query.Value) {
+	if !p.held {
+		return
+	}
+	if intrinsics.expect(p.mark == PATH_LINK_MARK, false) {
+		path_link_release(m, (^Path_Link)(p.p))
+		return
+	}
+	query.release(m.h, p)
+}
+
+@(private = "file")
+path_link_release :: #force_no_inline proc(m: ^Machine, first: ^Path_Link) {
+	cur := first
+	for cur != nil {
+		cur.rc -= 1
+		if cur.rc != 0 {
+			return
+		}
+		next := cur.parent
+		query.release(m.h, cur.key)
+		query.give_back(m.h, cur, size_of(Path_Link))
+		cur = next
+	}
+}
+
+@(private)
+append_path_link :: proc(h: ^query.Heap, dst: ^query.Value, p: query.Value) -> query.Status {
+	start := len(query.items_of(dst^))
+	for cur := (^Path_Link)(p.p); cur != nil; cur = cur.parent {
+		query.append_owned(h, dst, query.retain(cur.key)) or_return
+	}
+	slice.reverse(query.items_of(dst^)[start:])
+	return .Ok
+}
+
+@(private)
+path_len :: #force_inline proc "contextless" (p: query.Value) -> int {
+	if p.mark == PATH_LINK_MARK {
+		return int(p.n)
+	}
+	if p.kind == .Array {
+		return len(query.items_of(p))
+	}
+	return 0
+}
 
 @(private)
 not_path_marker :: proc(m: ^Machine, v: query.Value, prev_path := query.ABSENT) -> query.Value {
 	x := query.retain(v)
-	stepped := prev_path.mark == NOT_PATH_STEPPED || (prev_path.kind == .Array && len(query.items_of(prev_path)) > 0)
+	stepped := prev_path.mark == NOT_PATH_STEPPED || path_len(prev_path) > 0
 	x.mark = NOT_PATH_STEPPED if stepped else NOT_PATH
 	return x
 }
 
 @(private)
 is_path :: #force_inline proc "contextless" (p: query.Value) -> bool {
-	return p.mark == 0
+	return p.mark == 0 || p.mark == PATH_LINK_MARK
 }
 
 // Path `p` with `key` after it.
 @(private)
 path_append :: proc(m: ^Machine, p: query.Value, key: query.Value) -> (res: query.Value, status: query.Status) {
-	out := query.retain(p)
-	if out.kind != .Array {
-		query.release(m.h, out)
-		out = query.make_array(m.h, 4) or_return
+	if p.mark == PATH_LINK_MARK || p.kind != .Array || len(query.items_of(p)) == 0 {
+		b := query.alloc_block(m.h, size_of(Path_Link)) or_return
+		link := (^Path_Link)(b)
+		parent := (^Path_Link)(p.p) if p.mark == PATH_LINK_MARK else nil
+		if parent != nil {
+			parent.rc += 1
+		}
+		link.parent = parent
+		link.key = query.retain(key)
+		link.flags = BLOCK_PATH_HAS_FACT if is_fact_step_key(m.h, key) else 0
+		plen := p.n + 1 if p.mark == PATH_LINK_MARK else u32(1)
+		return query.Value{p = link, n = plen, kind = .Absent, held = true, mark = PATH_LINK_MARK}, .Ok
 	}
+	out := query.retain(p)
 	if s := query.append_owned(m.h, &out, query.retain(key)); s != .Ok {
 		query.release(m.h, out)
 		return query.NULL, s
@@ -95,6 +167,10 @@ apply_step :: proc(m: ^Machine, n: ^Node, t, key, from, to: query.Value) -> (res
 // Whether tracked path `p` ends in a fact step (which must be the last step of any path).
 @(private)
 path_ends_in_fact :: proc(h: ^query.Heap, p: query.Value) -> bool {
+	if p.mark == PATH_LINK_MARK {
+		link := (^Path_Link)(p.p)
+		return link != nil && (link.flags & BLOCK_PATH_HAS_FACT) != 0
+	}
 	if p.kind == .Array {
 		items := query.items_of(p)
 		if len(items) == 0 {

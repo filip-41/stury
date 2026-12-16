@@ -213,17 +213,19 @@ drop_css :: proc(m: ^Machine, f: ^Css_Frame) {
 	css.destroy_found(&f.found)
 	query.release(m.h, f.mat)
 	query.release(m.h, f.doc)
-	query.release(m.h, f.path)
+	path_release(m, f.path)
 }
 
 @(private = "file")
 path_value :: proc(h: ^query.Heap, d: ^query.Doc_Block, prefix: query.Value, steps: []css.Step) -> (res: query.Value, status: query.Status) {
-	base_n := len(query.items_of(prefix)) if prefix.kind == .Array else 0
+	base_n := path_len(prefix)
 	path := query.make_array(h, base_n + len(steps)) or_return
 	defer if status != .Ok {
 		query.release(h, path)
 	}
-	if prefix.kind == .Array {
+	if prefix.mark == PATH_LINK_MARK {
+		append_path_link(h, &path, prefix) or_return
+	} else if prefix.kind == .Array {
 		for item in query.items_of(prefix) {
 			query.append_owned(h, &path, query.retain(item)) or_return
 		}

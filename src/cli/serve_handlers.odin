@@ -471,7 +471,10 @@ serve_output_note :: proc(em: ^Serve_Query_Emit, n: u64) -> bool {
 }
 
 @(private, optimization_mode = "favor_size")
-write_framing_of :: proc "contextless" (fr: engine.Framing) -> engine.Write_Record_Framing {
+write_framing_of :: proc "contextless" (sp: engine.Spec, fr: engine.Framing) -> engine.Write_Record_Framing {
+	if te, ok := engine.entry_of_spec(sp); !ok || te.family != .Json {
+		return .None
+	}
 	if fr == .Seq { return .Seq }
 	if fr == .Lines { return .Lines }
 	return .None
@@ -509,7 +512,7 @@ serve_query_emit_cb :: proc(ctx: rawptr, json_bytes: []u8) -> bool {
 			te, _ := engine.entry_of_spec(em.to_spec)
 			no_indent := em.to_framing == .Lines || te.family == .Toml || te.family == .Dotenv || te.family == .Ini || te.family == .Dsv
 			eff_indent := u8(0) if no_indent else u8(2)
-			wopts := engine.Write_Options{indent = eff_indent, framing = write_framing_of(em.to_framing)}
+			wopts := engine.Write_Options{indent = eff_indent, framing = write_framing_of(em.to_spec, em.to_framing)}
 			rem_limit := em.output_limit - min(em.output_bytes, em.output_limit) if em.output_limit > 0 else u64(0)
 			out_buf := make([dynamic]u8, 0, 256 if em.budget.memory == 0 else 0, em.balloc)
 			defer delete(out_buf)

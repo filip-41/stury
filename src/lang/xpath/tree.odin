@@ -172,6 +172,7 @@ Tree_Builder :: struct {
 	frames:                [dynamic]Build_Frame,
 	pending_text_parent:   i32,
 	pending_text_first:    string,
+	pending_text_node:     tape.Node_Index,
 	pending_text_is_start: bool,
 	need_ns:               bool,
 	is_markup:             bool,
@@ -347,7 +348,9 @@ flush_pending_text :: proc(b: ^Tree_Builder) -> bool {
 	}
 	parent_id := b.pending_text_parent
 	is_start := b.pending_text_is_start
+	tnode := b.pending_text_node
 	b.pending_text_parent = -1
+	b.pending_text_node = tape.NO_NODE
 	b.pending_text_is_start = false
 
 	val := b.pending_text_first
@@ -369,7 +372,7 @@ flush_pending_text :: proc(b: ^Tree_Builder) -> bool {
 		next_sibling = -1,
 		prev_sibling = -1,
 		value        = val,
-		tape_node    = tape.NO_NODE,
+		tape_node    = tnode,
 	})
 	if !ok { return false }
 	link_child(b.tree, parent_id, tid)
@@ -381,7 +384,7 @@ flush_pending_text :: proc(b: ^Tree_Builder) -> bool {
 }
 
 @(private = "file")
-append_pending_text :: proc(b: ^Tree_Builder, parent_id: i32, txt: string, is_start: bool) -> bool {
+append_pending_text :: proc(b: ^Tree_Builder, parent_id: i32, txt: string, is_start: bool, node := tape.NO_NODE) -> bool {
 	if len(txt) == 0 {
 		return true
 	}
@@ -389,8 +392,12 @@ append_pending_text :: proc(b: ^Tree_Builder, parent_id: i32, txt: string, is_st
 		flush_pending_text(b) or_return
 		b.pending_text_parent = parent_id
 		b.pending_text_first = txt
+		b.pending_text_node = node
 		b.pending_text_is_start = is_start
 		return true
+	}
+	if b.pending_text_node == tape.NO_NODE && node != tape.NO_NODE {
+		b.pending_text_node = node
 	}
 	if len(b.text_buf) == 0 {
 		if _, err := append(&b.text_buf, ..transmute([]u8)b.pending_text_first); err != nil {
@@ -986,7 +993,7 @@ open_element :: proc(
 				next_sibling = -1,
 				prev_sibling = -1,
 				value        = txt,
-				tape_node    = tape.NO_NODE,
+				tape_node    = val_idx,
 			}) or_return
 			link_child(b.tree, elem_id, tid)
 		}
@@ -1056,7 +1063,7 @@ run_build_frames :: proc(b: ^Tree_Builder) -> bool {
 				}
 				if vn.kind != .Null && vn.kind < .Array {
 					txt := decode_node_str(b, val_idx) or_return
-					append_pending_text(b, f.parent_id, txt, val_idx == b.start_at) or_return
+					append_pending_text(b, f.parent_id, txt, val_idx == b.start_at, val_idx) or_return
 				}
 				if len(tfacts) > 0 {
 					emit_misc_children(b, f.parent_id, tfacts, {.Comment_Foot, .Instruction_Foot, .Comment_Inline}) or_return
@@ -1159,6 +1166,7 @@ build_tree :: proc(
 		doc                 = doc,
 		start_at            = start_node,
 		pending_text_parent = -1,
+		pending_text_node   = tape.NO_NODE,
 		need_ns             = need_ns,
 		is_markup           = doc.format != nil && .Attribute in doc.format.facts,
 		found_start         = start_node == root_src,

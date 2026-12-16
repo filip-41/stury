@@ -260,6 +260,7 @@ COMP_FLAGS := [?]Comp_Flag{
 	{"ignore-path",     "",  "Ignore differences at RFC 6901 JSON Pointer (supports * wildcard)", .Any, {.Diff}, true, false},
 	{"shape",           "",  "Compare inferred schemas of two documents", .None, {.Diff, .Schema_Diff}, false, false},
 	{"compat",          "",  "Schema compatibility check mode (backward, forward, full)", .Compat, {.Diff, .Schema_Diff}, false, false},
+	{"allow-unknown",   "",  "Exit 0 when --compat verdict is Unknown (fail only on Incompatible)", .None, {.Diff, .Schema_Diff}, false, false},
 	{"ranges",          "",  "Record observed numeric and string bounds", .None, {.Diff, .Schema_Diff, .Infer}, false, false},
 	{"seed",            "",  "Deterministic RNG seed", .Any, {.Root, .Sample}, false, false},
 	{"count",           "",  "Number of samples to generate", .Any, {.Sample}, false, false},

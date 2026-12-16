@@ -216,7 +216,7 @@ root_flag_group :: proc "contextless" (f: Comp_Flag) -> Root_Help_Group {
 		return .Checks_CI
 	case "in-place", "recursive", "yes", "check", "diff", "range", "reflow", "edit-anchors", "overwrite-formulas", "edit-docs",
 	     "patch", "merge-patch", "emit-patch", "emit-merge-patch", "json",
-	     "set", "position", "key", "ignore-path", "shape", "compat", "ranges", "filter",
+	     "set", "position", "key", "ignore-path", "shape", "compat", "allow-unknown", "ranges", "filter",
 	     "count", "invalid", "comments", "package":
 		return .Modes
 	case "socket", "stdio", "max-cache", "max-request-bytes", "idle-timeout",
@@ -559,14 +559,15 @@ HELP_MAIN_FOOT :: `Notes:
 @(private = "file")
 HELP_CHECK_HEAD :: `Usage: stury check [options] [file...]
        stury check --filter <expr> [--jsonpath|--sql] --schema <file>
-       stury check -f --filter FILTER_FILE --schema FILE
+       stury check --filter -f FILTER_FILE [--jsonpath|--sql] --schema FILE
+       stury check -f --filter FILTER_FILE [--jsonpath|--sql] --schema FILE
 `
 
 @(private = "file")
 HELP_CHECK_FOOT :: `Notes:
   --schema accepts JSON Schema, SQL DDL (.sql/.ddl), XML Schema (.xsd), and DTD (.dtd or .xml with internal DOCTYPE).
   CSV/TSV cells are strings by default; pass --infer for numeric/boolean/null typing.
-  With -f, --filter's argument is a file name (or - for stdin).
+  With -f / --from-file (--filter -f FILE or -f --filter FILE), --filter reads the filter from a file (or - for stdin).
 `
 
 @(private = "file")
@@ -586,7 +587,7 @@ HELP_EDIT_FOOT :: `Notes:
 
 @(private = "file")
 HELP_DIFF_HEAD :: `Usage: stury diff [options] <old> <new>
-       stury schema diff [--compat backward|forward|full] <old> <new>   (schema compatibility)
+       stury schema diff [--compat backward|forward|full] [--allow-unknown] <old> <new>   (schema compatibility)
        stury diff --old-schema <file> --new-schema <file> [options]
 `
 

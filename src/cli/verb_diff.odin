@@ -78,7 +78,7 @@ build_diff_document :: proc(o: ^Options, src: []u8, display: string, sp: engine.
 		return {doc = bdoc}, true
 	}
 	// Multi-doc YAML, multi-item CBOR, or concatenated JSON fallback for diff.
-	if promote_single_framing(e, fr) == .Concatenated || (fr == .Single && e.family == .Json) {
+	if promote_single_framing(e, fr) == .Concatenated {
 		if arr, aok := build_diff_array_doc(src, display, sp, .Concatenated, ro, int(o.budget.depth), io.Writer{}, alloc, no_snip, min_docs = 2); aok {
 			return arr, true
 		}
@@ -155,7 +155,7 @@ collect_diff_patch_docs :: proc(
 		}
 		return docs, true
 	}
-	if promote_single_framing(e, fr) == .Concatenated || (fr == .Single && e.family == .Json) {
+	if promote_single_framing(e, fr) == .Concatenated {
 		if cdocs, cok := collect_record_docs(src, sp, .Concatenated, ro, alloc, no_snippet = no_snip); cok {
 			if len(cdocs) > 1 { return cdocs, true }
 			for &d in cdocs { tape.destroy_document(&d) }

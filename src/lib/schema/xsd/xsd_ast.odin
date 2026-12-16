@@ -47,6 +47,18 @@ Xsd_Simple_Kind :: enum u8 {
 }
 
 @(private)
+Xsd_Deriv_Flag :: enum u8 {
+	Extension,
+	Restriction,
+	List,
+	Union,
+	Substitution,
+}
+
+@(private)
+Xsd_Deriv_Flags :: bit_set[Xsd_Deriv_Flag; u8]
+
+@(private)
 Xsd_Simple_Type :: struct {
 	name:         string,
 	doc_text:     string,
@@ -57,6 +69,8 @@ Xsd_Simple_Type :: struct {
 	inline_union: []^Xsd_Simple_Type,
 	node:         tape.Node_Index,
 	kind:         Xsd_Simple_Kind,
+	final:        Xsd_Deriv_Flags,
+	has_final:    bool,
 }
 
 @(private)
@@ -128,6 +142,11 @@ Xsd_Complex_Type :: struct {
 	inline_simple_base: ^Xsd_Simple_Type,
 	node:               tape.Node_Index,
 	derivation:         Xsd_Derivation,
+	block:              Xsd_Deriv_Flags,
+	final:              Xsd_Deriv_Flags,
+	has_block:          bool,
+	has_final:          bool,
+	is_abstract:        bool,
 	mixed:              bool,
 	any_attr:           bool,
 }
@@ -145,6 +164,8 @@ Xsd_Element :: struct {
 	min_occ:        u64,
 	max_occ:        u64,
 	node:           tape.Node_Index,
+	block:          Xsd_Deriv_Flags,
+	has_block:      bool,
 	nillable:       bool,
 	is_abstract:    bool,
 	has_default:    bool,
@@ -161,6 +182,8 @@ Xsd_Group :: struct {
 @(private)
 Xsd_Schema :: struct {
 	target_namespace: string,
+	block_default:    Xsd_Deriv_Flags,
+	final_default:    Xsd_Deriv_Flags,
 	elements:         [dynamic]^Xsd_Element,
 	complex_types:    [dynamic]^Xsd_Complex_Type,
 	simple_types:     [dynamic]^Xsd_Simple_Type,

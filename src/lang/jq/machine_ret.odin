@@ -18,7 +18,7 @@ step_ret :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 		if sig != .Go {
 			env_release(m, p.env)
 			query.release(h, p.input)
-			query.release(h, p.path)
+			path_release(m, p.path)
 			pop_frame(m)
 			return
 		}
@@ -173,7 +173,7 @@ step_ret :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 			r.v, r.vpath, r.k, r.mode = v, vp, k, .Emit
 		} else {
 			query.release(h, v)
-			query.release(h, vp)
+			path_release(m, vp)
 		}
 	case .Windows:
 		drop_windows_frame(m, (^Window_Frame)(f))
@@ -186,6 +186,15 @@ step_ret :: #force_inline proc(m: ^Machine, r: ^Regs, steps: ^int) {
 		pop_frame(m)
 	case .Join_Emit:
 		resume_join_emit(m, r, (^Join_Emit_Frame)(f), steps)
+	case .Tostream:
+		if sig == .Go && intrinsics.expect(steps^ >= 0, false) {
+			if steps^ == 0 && !step_refill(m, steps) {
+				over_budget(m, r)
+				return
+			}
+			steps^ -= 1
+		}
+		resume_tostream(m, r, (^Tostream_Frame)(f), steps)
 	}
 }
 
@@ -198,15 +207,15 @@ drop_frame :: proc(m: ^Machine, f: ^Frame) {
 		p := (^Comma_Frame)(f)
 		env_release(m, p.env)
 		query.release(h, p.input)
-		query.release(h, p.path)
+		path_release(m, p.path)
 	case .Pipe, .If, .Bin_R, .Bin_L, .Truth, .Neg, .Format, .Key, .Alt, .Try, .Bind, .Alternative, .Reduce, .Foreach,
 	     .Foreach_Update, .Reduce_Update, .Path, .Last, .Select, .Update:
 		p := (^Input_Frame)(f)
 		env_release(m, p.env)
 		query.release(h, p.input)
-		query.release(h, p.path)
+		path_release(m, p.path)
 		query.release(h, p.v)
-		query.release(h, p.vpath)
+		path_release(m, p.vpath)
 	case .Collect:
 		query.release(h, (^Collect_Frame)(f).arr)
 	case .Destruct:
@@ -226,6 +235,8 @@ drop_frame :: proc(m: ^Machine, f: ^Frame) {
 		drop_deltas_frame(m, (^Delta_Frame)(f))
 	case .Join_Emit:
 		drop_join_emit(m, (^Join_Emit_Frame)(f))
+	case .Tostream:
+		drop_tostream(m, (^Tostream_Frame)(f))
 	}
 }
 

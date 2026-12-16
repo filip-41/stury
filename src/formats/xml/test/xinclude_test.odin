@@ -368,3 +368,68 @@ xinclude_intradoc_ns_isolation_and_stray_close_tag :: proc(t: ^testing.T) {
 	testing.expect_value(t, st_err.kind, xml.Xinclude_Error_Kind.None)
 	testing.expect_value(t, string(st_out), `</stray><r xmlns:xi="http://www.w3.org/2001/XInclude"><ok/></r>`)
 }
+
+@(test)
+xinclude_internal_dtd_entities_and_fragment_rejection :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	fs := Mock_Fs{files = make(map[string]string)}
+	defer delete(fs.files)
+
+	// 1. Included XML with internal-subset DTD entities & default ATTLIST expands cleanly (plain + xpointer).
+	fs.files["ent.xml"] = `<?xml version="1.0"?>` +
+		`<!DOCTYPE part [` +
+		`<!ENTITY greet "Hello &amp; Welcome">` +
+		`<!ENTITY tag "<b>bold</b>">` +
+		`<!ATTLIST sub role CDATA "def">` +
+		`]>` +
+		`<part id="root" msg="&greet;"><sub id="s1" a="&greet;">&greet; &tag;</sub></part>`
+
+	src_plain := `<r xmlns:xi="http://www.w3.org/2001/XInclude"><xi:include href="ent.xml"/></r>`
+	p_out, p_ch, p_err := xml.expand_xinclude(transmute([]u8)src_plain, {
+		base_uri    = "r.xml",
+		load        = mock_load,
+		load_ctx    = &fs,
+		no_xml_base = true,
+	})
+	defer if p_ch { delete(p_out) }
+	testing.expect_value(t, p_err.kind, xml.Xinclude_Error_Kind.None)
+	testing.expect_value(t, string(p_out), `<r xmlns:xi="http://www.w3.org/2001/XInclude"><part id="root" msg="Hello &amp; Welcome"><sub id="s1" a="Hello &amp; Welcome" role="def">Hello &amp; Welcome <b>bold</b></sub></part></r>`)
+	testing.expect(t, xml.validate(p_out) == nil)
+
+	src_xp := `<r xmlns:xi="http://www.w3.org/2001/XInclude"><xi:include href="ent.xml" xpointer="element(s1)"/></r>`
+	xp_out, xp_ch, xp_err := xml.expand_xinclude(transmute([]u8)src_xp, {
+		base_uri    = "r.xml",
+		load        = mock_load,
+		load_ctx    = &fs,
+		no_xml_base = true,
+	})
+	defer if xp_ch { delete(xp_out) }
+	testing.expect_value(t, xp_err.kind, xml.Xinclude_Error_Kind.None)
+	testing.expect_value(t, string(xp_out), `<r xmlns:xi="http://www.w3.org/2001/XInclude"><sub id="s1" a="Hello &amp; Welcome" role="def">Hello &amp; Welcome <b>bold</b></sub></r>`)
+	testing.expect(t, xml.validate(xp_out) == nil)
+
+	// 2. Billion Laughs in non-xpointer included XML still hits `.Limit_Exceeded` and does NOT fall back.
+	fs.files["laughs.xml"] = `<!DOCTYPE a [` +
+		`<!ENTITY a "0123456789">` +
+		`<!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;">` +
+		`<!ENTITY c "&b;&b;&b;&b;&b;&b;&b;&b;&b;&b;">` +
+		`<!ENTITY d "&c;&c;&c;&c;&c;&c;&c;&c;&c;&c;">` +
+		`]><a>&d;</a>`
+	src_laughs := `<r xmlns:xi="http://www.w3.org/2001/XInclude"><xi:include href="laughs.xml"><xi:fallback><fb/></xi:fallback></xi:include></r>`
+	_, _, l_err := xml.expand_xinclude(transmute([]u8)src_laughs, {base_uri = "r.xml", load = mock_load, load_ctx = &fs, max_bytes = 512})
+	testing.expect_value(t, l_err.kind, xml.Xinclude_Error_Kind.Limit_Exceeded)
+
+	// 3. `#fragment` in `href` is fatal `.Invalid_Syntax` per W3C XInclude §3.1 and never falls back.
+	for bad_href in ([2]string{"ent.xml#s1", "#s1"}) {
+		src_frag := strings.concatenate({
+			`<r xmlns:xi="http://www.w3.org/2001/XInclude"><xi:include href="`,
+			bad_href,
+			`"><xi:fallback><fb/></xi:fallback></xi:include></r>`,
+		})
+		defer delete(src_frag)
+		_, f_ch, f_err := xml.expand_xinclude(transmute([]u8)src_frag, {base_uri = "r.xml", load = mock_load, load_ctx = &fs})
+		testing.expect(t, !f_ch)
+		testing.expect_value(t, f_err.kind, xml.Xinclude_Error_Kind.Invalid_Syntax)
+	}
+}

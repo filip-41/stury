@@ -165,13 +165,14 @@ build_render_config :: proc(o: ^Options, allow_color: bool, stderr_w: io.Writer,
 	is_json_lines := o.has_to && o.to_render == .None && to_ok && to_e.id == .Json && o.to_framing == .Lines
 	is_json_seq := o.has_to && o.to_render == .None && to_ok && to_e.id == .Json && o.to_framing == .Seq
 	is_xml_root := o.has_to && o.to_render == .None && to_ok && to_e.family == .Xml && o.xml_root != ""
+	each_compact := o.each && !o.no_filename && !o.indent_set && !o.tab
 	cfg := Render_Config{
 		raw              = o.raw,
 		join             = o.join,
 		raw0             = o.raw0,
-		compact          = o.compact || is_json_lines,
+		compact          = o.compact || is_json_lines || each_compact,
 		tab              = o.tab && !is_json_lines,
-		indent           = 0 if is_json_lines else o.indent,
+		indent           = 0 if (is_json_lines || each_compact) else o.indent,
 		sort_keys        = o.sort_keys,
 		ascii            = o.ascii,
 		seq              = o.seq || is_json_seq,
@@ -479,6 +480,9 @@ run_query_into :: proc(
 		cw_extra(worker).file_name = disp
 		meta := engine.Record_Meta{file_path = "<null>" if o.null_input else disp}
 		if cfg.to_tabular && !ensure_tab_writer(o, cfg, worker, osink, alloc) {
+			if eval_budget_exceeded(sh) {
+				_ = handle_shared_result(o, sh, {err = .No_Memory}, disp, nil, engine.spec_of_id(.Json), stderr_w, alloc)
+			}
 			return flush_and_teardown(worker, osink, stderr_w, alloc, EXIT_RUNTIME, false)
 		}
 		ee := stury.session_eval_sql_value(worker, query.NULL, false, meta, emit)
@@ -847,6 +851,10 @@ run_query_into :: proc(
 
 	if o.sql && sql_prog.exec_mode == .Pipeline && !has_open_err && !has_exec_err && !osink.failed {
 		if cfg.to_tabular && !ensure_tab_writer(o, cfg, worker, osink, alloc) {
+			if eval_budget_exceeded(sh) {
+				fcode := handle_shared_result(o, sh, {err = .No_Memory}, "<sql>", nil, engine.spec_of_id(.Json), stderr_w, alloc)
+				return flush_and_teardown(worker, osink, stderr_w, alloc, fcode, false)
+			}
 			has_exec_err = true
 		} else {
 			ex := cw_extra(worker)

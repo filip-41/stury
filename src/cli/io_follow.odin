@@ -78,7 +78,7 @@ Follow_Source :: struct {
 
 @(private, optimization_mode = "favor_size")
 follow_format_supported :: proc "contextless" (fe: engine.Format_Entry) -> bool {
-	return .Concat_Promote in fe.caps || .Tabular_Header in fe.caps
+	return (.Concat_Promote in fe.caps && .Concat_Try_Single not_in fe.caps) || .Tabular_Header in fe.caps
 }
 
 // Returns true when `path` contains glob metacharacters (`*`, `?`, or `[`).

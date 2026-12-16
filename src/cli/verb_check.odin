@@ -452,6 +452,11 @@ check_one_file :: proc(
 		return report_empty_json_check(o, ci_rep, bl_filter, disp, stderr_w, alloc), false
 	}
 	eff_fr := promote_single_framing(e, fr)
+	if !o.canonical_jcs && fr == .Single && eff_fr == .Concatenated && .Concat_Try_Single in e.caps && !o.slurp && !o.skip_bad {
+		if verr := engine.validate(src, sp, ro, alloc); verr == nil || !is_bad_char_fault(verr) {
+			eff_fr = .Single
+		}
+	}
 	if !o.canonical_jcs && e.tabular && !(o.skip_bad && sc == nil) {
 		eff_fr = .Single
 	}
@@ -483,6 +488,7 @@ check_one_file :: proc(
 			defer engine.token_tape_drop(&tt)
 			st: Check_Rec_State
 			for rec, rinfo, err in rec_loop_next(&it) {
+				st.had_records = true
 				st.rec_no += 1
 				if err != nil {
 					if check_record_err(&st, o, disp, err, src, sp, qw, osink, stderr_w, bad_cnt, alloc, cap_errs, cap_ci_errs, ci_rep, bl_filter, unrecorded_worst, &file_lidx, place_src = src, quar_text = rec) {
@@ -508,6 +514,14 @@ check_one_file :: proc(
 				_ = report_tape_error(ci_rep, stderr_w if (ci_rep == nil && no_snip) else io.Writer{}, disp, it.tail_err, src, sp, false, nil, 0, &file_lidx, no_snippet = no_snip)
 				return EXIT_RUNTIME, false
 			}
+			if !st.had_records && eff_fr == .Concatenated && fr == .Single && .Concat_Try_Single in e.caps {
+				eof_err := tape.Fault{at = u64(len(src)), kind = .Truncated}
+				if bl_filter != nil {
+					return bl_filter_tape_error(bl_filter, stderr_w, disp, eof_err, src, sp, alloc = alloc, no_snippet = no_snip), false
+				}
+				_ = report_tape_error(ci_rep, stderr_w, disp, eof_err, src, sp, false, nil, 0, &file_lidx, no_snippet = no_snip)
+				return EXIT_RUNTIME, false
+			}
 			if !engine.token_tape_done(&tt) { return EXIT_RUNTIME, false }
 			tdoc, tderr := engine.token_tape_document(&tt)
 			if tderr != nil { return EXIT_RUNTIME, false }
@@ -526,6 +540,15 @@ check_one_file :: proc(
 		st: Check_Rec_State
 		rc, stop := check_rec_batch(&st, o, sc, disp, src, sp, e, eff_fr, ro, qw, osink, stderr_w, bad_cnt, alloc, include_file, cap_errs, cap_ci_errs, ci_rep, bl_filter, unrecorded_worst, &file_lidx)
 		if stop { return rc, false }
+		if !st.had_records && eff_fr == .Concatenated && fr == .Single && .Concat_Try_Single in e.caps {
+			no_snip := len(o.redact_paths) > 0
+			eof_err := tape.Fault{at = u64(len(src)), kind = .Truncated}
+			if bl_filter != nil {
+				return bl_filter_tape_error(bl_filter, stderr_w, disp, eof_err, src, sp, alloc = alloc, no_snippet = no_snip), false
+			}
+			_ = report_tape_error(ci_rep, stderr_w, disp, eof_err, src, sp, false, nil, 0, &file_lidx, no_snippet = no_snip)
+			return EXIT_RUNTIME, false
+		}
 		if st.rec_no == 0 && sc != nil && o.report == .Basic && ci_rep == nil && st.worst == EXIT_OK {
 			if !write_basic_report_line(osink, sc, nil, {file = disp if include_file else ""}, alloc) { return EXIT_USAGE, false }
 		}

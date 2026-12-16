@@ -1,12 +1,17 @@
 package xsd_test
 
+import "base:runtime"
 import "core:fmt"
+import "core:mem"
 import "core:strings"
 import "core:testing"
 import "stury:formats/xml"
+import "stury:lib/core/hook"
+import "stury:lib/core/tape"
 import "stury:lib/schema/check"
 import "stury:lib/schema/rules"
 import "stury:lib/schema/schema"
+import "stury:lib/schema/xsd"
 import "stury:testkit/util"
 
 @(test)
@@ -418,4 +423,1028 @@ dtd_ordered_content_models_and_mixed_unordered :: proc(t: ^testing.T) {
 			ok_xml = {`<para>hi<em>a</em><strong>b</strong><em>c</em></para>`, `<para><strong>b</strong><em>a</em></para>`},
 		},
 	})
+}
+
+@(test)
+xsd_xsi_type_polymorphism :: proc(t: ^testing.T) {
+	util.deadline(t)
+
+	// 1. Complex/simple polymorphic substitution, multi-level inheritance, arrays, namespaces, attribute order, and clone_description.
+	{
+		src := wrap_xsd(`
+			<xs:complexType name="Shape" abstract="true">
+				<xs:attribute name="color" type="xs:string" use="required"/>
+			</xs:complexType>
+			<xs:complexType name="Circle">
+				<xs:complexContent>
+					<xs:extension base="tns:Shape">
+						<xs:sequence><xs:element name="radius" type="xs:positiveInteger"/></xs:sequence>
+					</xs:extension>
+				</xs:complexContent>
+			</xs:complexType>
+			<xs:complexType name="Square">
+				<xs:complexContent>
+					<xs:extension base="tns:Shape">
+						<xs:sequence><xs:element name="side" type="xs:positiveInteger"/></xs:sequence>
+					</xs:extension>
+				</xs:complexContent>
+			</xs:complexType>
+			<xs:complexType name="LabeledCircle">
+				<xs:complexContent>
+					<xs:extension base="tns:Circle">
+						<xs:attribute name="label" type="xs:string"/>
+					</xs:extension>
+				</xs:complexContent>
+			</xs:complexType>
+			<xs:complexType name="Unrelated">
+				<xs:sequence><xs:element name="other" type="xs:string"/></xs:sequence>
+			</xs:complexType>
+			<xs:simpleType name="SmallEven">
+				<xs:restriction base="xs:int">
+					<xs:minInclusive value="2"/>
+					<xs:maxInclusive value="10"/>
+				</xs:restriction>
+			</xs:simpleType>
+			<xs:complexType name="BaseNote">
+				<xs:simpleContent>
+					<xs:extension base="xs:string">
+						<xs:attribute name="lang" type="xs:string"/>
+					</xs:extension>
+				</xs:simpleContent>
+			</xs:complexType>
+			<xs:complexType name="TaggedNote">
+				<xs:simpleContent>
+					<xs:extension base="tns:BaseNote">
+						<xs:attribute name="tag" type="xs:token" use="required"/>
+					</xs:extension>
+				</xs:simpleContent>
+			</xs:complexType>
+			<xs:element name="canvas">
+				<xs:complexType>
+					<xs:sequence>
+						<xs:element name="hero" type="tns:Shape"/>
+						<xs:element name="shape" type="tns:Shape" minOccurs="0" maxOccurs="unbounded"/>
+						<xs:element name="note" type="tns:BaseNote" minOccurs="0"/>
+						<xs:element name="val" type="xs:decimal" minOccurs="0"/>
+						<xs:element name="anyBox" minOccurs="0"/>
+					</xs:sequence>
+				</xs:complexType>
+			</xs:element>
+		`, `targetNamespace="urn:shapes" xmlns:tns="urn:shapes" elementFormDefault="qualified"`)
+		defer delete(src)
+		c := must_compile_xsd(t, src)
+		defer destroy(c)
+
+		ok_cases := []string{
+			`<canvas xmlns="urn:shapes" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+				<hero xsi:type="Circle" color="red"><radius>5</radius></hero>
+			</canvas>`,
+			// Attribute order independent (xsi:type before xmlns:xsi / xmlns:s), array of heterogeneous subtypes, multi-level extension, built-in subtype, anyType.
+			`<s:canvas xmlns:s="urn:shapes">
+				<s:hero xsi:type="s:LabeledCircle" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" color="blue" label="top"><s:radius>3</s:radius></s:hero>
+				<s:shape xsi:type="s:Circle" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" color="green"><s:radius>2</s:radius></s:shape>
+				<s:shape xsi:type="s:Square" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" color="yellow"><s:side>4</s:side></s:shape>
+				<s:note xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="s:TaggedNote" lang="en" tag="v1">hello</s:note>
+				<s:val xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="s:SmallEven">6</s:val>
+				<s:anyBox xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xs="http://www.w3.org/2001/XMLSchema" xsi:type="xs:integer">99</s:anyBox>
+			</s:canvas>`,
+			`<canvas xmlns="urn:shapes" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+				<hero xsi:type="Circle" color="red"><radius>1</radius></hero>
+				<val xsi:type="xs:int">42</val>
+			</canvas>`,
+		}
+		bad_cases := []string{
+			// Abstract base type without xsi:type, or explicitly naming abstract type.
+			`<canvas xmlns="urn:shapes"><hero color="red"/></canvas>`,
+			`<canvas xmlns="urn:shapes" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><hero xsi:type="Shape" color="red"/></canvas>`,
+			// Unknown type / wrong namespace / unbound prefix.
+			`<canvas xmlns="urn:shapes" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><hero xsi:type="Missing" color="red"/></canvas>`,
+			`<canvas xmlns="urn:shapes" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:o="urn:other"><hero xsi:type="o:Circle" color="red"><radius>1</radius></hero></canvas>`,
+			`<canvas xmlns="urn:shapes" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><hero xsi:type="nope:Circle" color="red"/></canvas>`,
+			// Unrelated type (does not derive from Shape).
+			`<canvas xmlns="urn:shapes" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><hero xsi:type="Unrelated"><other>x</other></hero></canvas>`,
+			// Invalid content or missing attribute under derived type.
+			`<canvas xmlns="urn:shapes" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><hero xsi:type="Circle" color="red"><radius>0</radius></hero></canvas>`,
+			`<canvas xmlns="urn:shapes" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><hero xsi:type="Circle"><radius>5</radius></hero></canvas>`,
+			`<canvas xmlns="urn:shapes" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><hero xsi:type="Circle" color="red" bad="1"><radius>5</radius></hero></canvas>`,
+			`<canvas xmlns="urn:shapes" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><hero xsi:type="Circle" color="red"><radius>1</radius></hero><note xsi:type="TaggedNote">missing-tag</note></canvas>`,
+			`<canvas xmlns="urn:shapes" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><hero xsi:type="Circle" color="red"><radius>1</radius></hero><val xsi:type="SmallEven">12</val></canvas>`,
+		}
+		expect_xml_batch(t, c, ok_cases, bad_cases)
+
+		// `rules.clone_description` and `rules.graft` preserve & rebase `Xml_Schema_Ext.types` cleanly.
+		cloned, cerr := rules.clone_description(&c.description)
+		testing.expect_value(t, cerr, nil)
+		defer rules.description_destroy(&cloned)
+		cplan, perr := check.compile(&cloned)
+		testing.expect_value(t, perr.kind, check.Error_Kind.None)
+		defer check.plan_destroy(&cplan)
+		for ok_x in ok_cases {
+			ro := xml.check(transmute([]u8)ok_x, &cplan)
+			testing.expectf(t, ro.valid, "cloned expected valid: %s (err=%v exp=%q)", ok_x, ro.err.kind, ro.err.expected)
+			check.result_destroy(&ro)
+		}
+		for bad_idx in 0 ..< 2 {
+			rb := xml.check(transmute([]u8)bad_cases[bad_idx], &cplan)
+			testing.expectf(t, !rb.valid, "cloned expected invalid: %s", bad_cases[bad_idx])
+			check.result_destroy(&rb)
+		}
+
+		// Graft a second copy into `cloned` (covering the `into.ext != nil` branch of `graft_meta`).
+		cloned2, cerr2 := rules.clone_description(&c.description)
+		testing.expect_value(t, cerr2, nil)
+		defer rules.description_destroy(&cloned2)
+		n_before := len(cloned.ext.(rules.Xml_Schema_Ext).types)
+		_, gerr := rules.graft(&cloned2, &cloned)
+		testing.expect_value(t, gerr, nil)
+		testing.expect_value(t, len(cloned2.ext.(rules.Xml_Schema_Ext).types), 2 * n_before)
+		gplan, gperr := check.compile(&cloned2)
+		testing.expect_value(t, gperr.kind, check.Error_Kind.None)
+		defer check.plan_destroy(&gplan)
+		gro := xml.check(transmute([]u8)ok_cases[0], &gplan); testing.expect(t, gro.valid); check.result_destroy(&gro)
+	}
+
+	// 2. `block` / `blockDefault` runtime rejection on `xsi:type`.
+	{
+		src := wrap_xsd(`
+			<xs:complexType name="Base" block="extension">
+				<xs:sequence><xs:element name="a" type="xs:string"/></xs:sequence>
+			</xs:complexType>
+			<xs:complexType name="Ext">
+				<xs:complexContent><xs:extension base="Base"><xs:sequence><xs:element name="b" type="xs:string"/></xs:sequence></xs:extension></xs:complexContent>
+			</xs:complexType>
+			<xs:complexType name="Res">
+				<xs:complexContent><xs:restriction base="Base"><xs:sequence><xs:element name="a" type="xs:token"/></xs:sequence></xs:restriction></xs:complexContent>
+			</xs:complexType>
+			<xs:element name="root">
+				<xs:complexType>
+					<xs:sequence>
+						<xs:element name="item" type="Base"/>
+						<xs:element name="closed" type="Base" block="#all" minOccurs="0"/>
+					</xs:sequence>
+				</xs:complexType>
+			</xs:element>
+		`)
+		defer delete(src)
+		c := must_compile_xsd(t, src)
+		defer destroy(c)
+		expect_xml_batch(t, c,
+			{
+				`<root xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><item><a>hi</a></item></root>`,
+				`<root xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><item xsi:type="Res"><a>hi</a></item></root>`,
+			},
+			{
+				`<root xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><item xsi:type="Ext"><a>hi</a><b>there</b></item></root>`,
+				`<root xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><item><a>hi</a></item><closed xsi:type="Res"><a>hi</a></closed></root>`,
+			},
+		)
+
+		// Cloned plan preserves `Xml_Type_Decl.flags` (including `block="extension"`).
+		cloned_b, cerr_b := rules.clone_description(&c.description)
+		testing.expect_value(t, cerr_b, nil)
+		defer rules.description_destroy(&cloned_b)
+		bplan, bperr := check.compile(&cloned_b)
+		testing.expect_value(t, bperr.kind, check.Error_Kind.None)
+		defer check.plan_destroy(&bplan)
+		ok_r := xml.check(transmute([]u8)string(`<root xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><item xsi:type="Res"><a>hi</a></item></root>`), &bplan)
+		testing.expect(t, ok_r.valid); check.result_destroy(&ok_r)
+		bad_r := xml.check(transmute([]u8)string(`<root xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><item xsi:type="Ext"><a>hi</a><b>there</b></item></root>`), &bplan)
+		testing.expect(t, !bad_r.valid); check.result_destroy(&bad_r)
+	}
+
+	// 3. `final` / `finalDefault` compile-time rejection.
+	expect_xsd_errors(t, []Compile_Err_Case{
+		{body = `<xs:complexType name="B" final="extension"><xs:sequence><xs:element name="a" type="xs:string"/></xs:sequence></xs:complexType><xs:complexType name="D"><xs:complexContent><xs:extension base="B"/></xs:complexContent></xs:complexType><xs:element name="r" type="B"/>`, want = .Syntax},
+		{body = `<xs:complexType name="B" final="#all"><xs:sequence><xs:element name="a" type="xs:string"/></xs:sequence></xs:complexType><xs:complexType name="D"><xs:complexContent><xs:restriction base="B"/></xs:complexContent></xs:complexType><xs:element name="r" type="B"/>`, want = .Syntax},
+		{body = `<xs:simpleType name="S" final="restriction"><xs:restriction base="xs:string"/></xs:simpleType><xs:simpleType name="D"><xs:restriction base="S"/></xs:simpleType><xs:element name="r" type="S"/>`, want = .Syntax},
+		{body = `<xs:simpleType name="S" final="list"><xs:restriction base="xs:string"/></xs:simpleType><xs:simpleType name="L"><xs:list itemType="S"/></xs:simpleType><xs:element name="r" type="S"/>`, want = .Syntax},
+		{body = `<xs:simpleType name="S" final="union"><xs:restriction base="xs:string"/></xs:simpleType><xs:simpleType name="U"><xs:union memberTypes="S"/></xs:simpleType><xs:element name="r" type="S"/>`, want = .Syntax},
+	})
+}
+
+@(test)
+xsd_xsi_nil_enforcement :: proc(t: ^testing.T) {
+	util.deadline(t)
+
+	src := wrap_xsd(`
+		<xs:complexType name="Box">
+			<xs:sequence><xs:element name="x" type="xs:int"/></xs:sequence>
+			<xs:attribute name="unit" type="xs:string" use="required"/>
+		</xs:complexType>
+		<xs:complexType name="ColoredBox">
+			<xs:complexContent>
+				<xs:extension base="Box">
+					<xs:attribute name="color" type="xs:string" use="required"/>
+				</xs:extension>
+			</xs:complexContent>
+		</xs:complexType>
+		<xs:complexType name="AbsBase" abstract="true"/>
+		<xs:element name="root">
+			<xs:complexType>
+				<xs:sequence>
+					<xs:element name="strNil" type="xs:string" nillable="true" minOccurs="0"/>
+					<xs:element name="intNil" type="xs:int" nillable="true" minOccurs="0" maxOccurs="unbounded"/>
+					<xs:element name="fixedNil" type="xs:string" fixed="CONST" nillable="true" minOccurs="0" maxOccurs="unbounded"/>
+					<xs:element name="boxNil" type="Box" nillable="true" minOccurs="0"/>
+					<xs:element name="strictEl" type="xs:string" minOccurs="0"/>
+					<xs:element name="absNil" type="AbsBase" nillable="true" minOccurs="0"/>
+				</xs:sequence>
+			</xs:complexType>
+		</xs:element>
+	`)
+	defer delete(src)
+	c := must_compile_xsd(t, src)
+	defer destroy(c)
+
+	expect_xml_batch(t, c,
+		{
+			`<root xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><strNil xsi:nil="true"/></root>`,
+			`<root xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><strNil xsi:nil="1"><!-- comment allowed --></strNil></root>`,
+			`<root xmlns:i="http://www.w3.org/2001/XMLSchema-instance"><intNil i:nil="true"/><intNil i:nil="false">7</intNil><intNil i:nil="0">-3</intNil></root>`,
+			`<root xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><fixedNil xsi:nil="true"/><fixedNil xsi:nil="false">CONST</fixedNil></root>`,
+			`<root xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><boxNil xsi:nil="true" unit="cm"/></root>`,
+			// Polymorphic xsi:type combined with xsi:nil="true": skips child element `<x>` but STILL validates required attribute `color`!
+			`<root xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><boxNil xsi:type="ColoredBox" xsi:nil="true" unit="cm" color="red"/></root>`,
+			// Attribute order: xsi:nil before xmlns:xsi.
+			`<root><strNil xsi:nil="true" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"/></root>`,
+		},
+		{
+			// Non-nillable element rejects xsi:nil (both "true" and "false").
+			`<root xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><strictEl xsi:nil="true"/></root>`,
+			`<root xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><strictEl xsi:nil="false">ok</strictEl></root>`,
+			// Invalid xsi:nil boolean value.
+			`<root xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><strNil xsi:nil="yes"/></root>`,
+			`<root xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><strNil xsi:nil=""/></root>`,
+			// Non-empty content under xsi:nil="true" (element children, text, AND whitespace-only text!).
+			`<root xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><strNil xsi:nil="true">abc</strNil></root>`,
+			`<root xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><strNil xsi:nil="true">   </strNil></root>`,
+			`<root xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><intNil xsi:nil="true"> </intNil></root>`,
+			`<root xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><boxNil xsi:nil="true" unit="cm"><x>1</x></boxNil></root>`,
+			`<root xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><boxNil xsi:nil="true" unit="cm"> </boxNil></root>`,
+			// Attributes still required on nilled complex / polymorphic nilled elements.
+			`<root xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><boxNil xsi:nil="true"/></root>`,
+			`<root xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><boxNil xsi:type="ColoredBox" xsi:nil="true" unit="cm"/></root>`,
+			// Abstract base type with xsi:nil="true" still disallowed without concrete xsi:type.
+			`<root xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><absNil xsi:nil="true"/></root>`,
+		},
+	)
+}
+
+@(test)
+xsd_decimal_and_gmonthday_validation :: proc(t: ^testing.T) {
+	util.deadline(t)
+
+	src := wrap_xsd_root(`
+		<xs:sequence>
+			<xs:element name="dec" type="xs:decimal" minOccurs="0"/>
+			<xs:element name="dbl" type="xs:double" minOccurs="0"/>
+			<xs:element name="gmd" type="xs:gMonthDay" minOccurs="0"/>
+		</xs:sequence>
+		<xs:attribute name="decAttr" type="xs:decimal"/>
+		<xs:attribute name="gmdAttr" type="xs:gMonthDay"/>
+	`, root = "r")
+	defer delete(src)
+	c := must_compile_xsd(t, src)
+	defer destroy(c)
+
+	expect_xml_batch(t, c,
+		{
+			`<r decAttr="-0.5" gmdAttr="--02-29"><dec>123.45</dec><dbl>1e3</dbl><gmd>--02-29</gmd></r>`,
+			`<r decAttr="+10." gmdAttr="--04-30Z"><dec>.25</dec><dbl>-1.5e-3</dbl><gmd>--12-31+02:00</gmd></r>`,
+			`<r><dec>0</dec><dbl>42.5</dbl><gmd>--01-31</gmd></r>`,
+		},
+		{
+			// xs:decimal MUST reject scientific notation, NaN, INF (both element & attribute).
+			`<r><dec>1e3</dec></r>`,
+			`<r><dec>1E-2</dec></r>`,
+			`<r><dec>NaN</dec></r>`,
+			`<r><dec>INF</dec></r>`,
+			`<r decAttr="1e3"/>`,
+			`<r decAttr="1.5E+2"/>`,
+			// xs:gMonthDay MUST reject out-of-range days per month (allow --02-29, reject --02-30, --04-31, --06-31, --09-31, --11-31).
+			`<r><gmd>--02-30</gmd></r>`,
+			`<r><gmd>--02-31</gmd></r>`,
+			`<r><gmd>--04-31</gmd></r>`,
+			`<r><gmd>--06-31</gmd></r>`,
+			`<r><gmd>--09-31</gmd></r>`,
+			`<r><gmd>--11-31</gmd></r>`,
+			`<r gmdAttr="--02-30"/>`,
+			`<r gmdAttr="--04-31"/>`,
+		},
+	)
+
+	// Compile-time decimal bound facet MUST also reject scientific notation.
+	bad_dec_src := wrap_xsd(`<xs:element name="d"><xs:simpleType><xs:restriction base="xs:decimal"><xs:minInclusive value="1e2"/></xs:restriction></xs:simpleType></xs:element>`)
+	defer delete(bad_dec_src)
+	err := xsd_compile_error(t, bad_dec_src)
+	testing.expect_value(t, err.kind, xsd.Error_Kind.Bad_Facet)
+	xsd.error_destroy(&err)
+}
+
+@(test)
+xsd_id_idref_idrefs_and_leak_checks :: proc(t: ^testing.T) {
+	util.deadline(t)
+
+	// 1. XSD attribute & element ID / IDREF / IDREFS (backward, forward, union, nillable, xsi:type) + leak sweep.
+	src := wrap_xsd(`
+		<xs:simpleType name="IdOrInt">
+			<xs:union memberTypes="xs:int xs:ID"/>
+		</xs:simpleType>
+		<xs:complexType name="Item">
+			<xs:sequence>
+				<xs:element name="selfId" type="xs:ID" nillable="true" minOccurs="0"/>
+				<xs:element name="refEl" type="xs:IDREF" minOccurs="0"/>
+				<xs:element name="refsEl" type="xs:IDREFS" minOccurs="0"/>
+				<xs:element name="choiceId" type="IdOrInt" minOccurs="0"/>
+			</xs:sequence>
+			<xs:attribute name="id" type="xs:ID"/>
+			<xs:attribute name="ref" type="xs:IDREF"/>
+			<xs:attribute name="refs" type="xs:IDREFS"/>
+		</xs:complexType>
+		<xs:element name="graph">
+			<xs:complexType>
+				<xs:sequence>
+					<xs:element name="node" type="Item" minOccurs="0" maxOccurs="unbounded"/>
+				</xs:sequence>
+			</xs:complexType>
+		</xs:element>
+	`)
+	defer delete(src)
+
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		testing.expect_value(t, len(track.allocation_map), 0)
+		mem.tracking_allocator_destroy(&track)
+	}
+	ta := mem.tracking_allocator(&track)
+
+	c, cerr := compile_xsd(transmute([]u8)src, {attributes = .Xml_Facts}, ta)
+	testing.expect_value(t, cerr.kind, xsd.Error_Kind.None)
+	defer destroy(c)
+
+	ok_cases := []string{
+		// Backward & forward IDREF/IDREFS across attributes & elements, plus nilled xs:ID, plus union.
+		`<graph xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+			<node ref="n2" refs="n2 n3"><selfId xsi:nil="true"/><refEl>n3</refEl><refsEl>n1	n2
+				n3</refsEl></node>
+			<node id="n1"><selfId>n2</selfId></node>
+			<node><choiceId>n3</choiceId></node>
+		</graph>`,
+		`<graph><node id="a"/><node ref="a"/></graph>`,
+	}
+	bad_cases := []string{
+		// Duplicate IDs (attr+attr, attr+elem, elem+elem, union).
+		`<graph><node id="dup"/><node id="dup"/></graph>`,
+		`<graph><node id="dup"/><node><selfId>dup</selfId></node></graph>`,
+		`<graph><node><selfId>dup</selfId></node><node><choiceId>dup</choiceId></node></graph>`,
+		// Unresolved forward/backward IDREF & IDREFS (attribute & element).
+		`<graph><node id="a" ref="missing"/></graph>`,
+		`<graph><node id="a" refs="a missing"/></graph>`,
+		`<graph><node id="a"><refEl>missing</refEl></node></graph>`,
+		`<graph><node id="a"><refsEl>a nope</refsEl></node></graph>`,
+	}
+
+	for x in ok_cases {
+		rs := xml.check(transmute([]u8)x, &c.plan, allocator = ta)
+		testing.expectf(t, rs.valid, "expected valid: %s (err=%v exp=%q)", x, rs.err.kind, rs.err.expected)
+		check.result_destroy(&rs)
+
+		doc, berr := xml.build(transmute([]u8)x, .Xml, {}, ta)
+		testing.expect_value(t, berr, nil)
+		rd := check.check_document(&doc, &c.plan, {}, nil, ta)
+		testing.expectf(t, rd.valid, "expected valid doc: %s (err=%v exp=%q)", x, rd.err.kind, rd.err.expected)
+		check.result_destroy(&rd)
+		tape.destroy_document(&doc)
+	}
+	for x in bad_cases {
+		rs := xml.check(transmute([]u8)x, &c.plan, allocator = ta)
+		testing.expectf(t, !rs.valid, "expected invalid: %s", x)
+		check.result_destroy(&rs)
+
+		doc, berr := xml.build(transmute([]u8)x, .Xml, {}, ta)
+		testing.expect_value(t, berr, nil)
+		rd := check.check_document(&doc, &c.plan, {}, nil, ta)
+		testing.expectf(t, !rd.valid, "expected invalid doc: %s", x)
+		check.result_destroy(&rd)
+		tape.destroy_document(&doc)
+	}
+
+	// Verify Sink error kinds for duplicate ID vs dangling IDREF.
+	{
+		sink: check.Sink
+		defer check.sink_destroy(&sink)
+		r1 := xml.check(transmute([]u8)string(`<graph><node id="dup"/><node id="dup" ref="ghost"/></graph>`), &c.plan, sink = &sink)
+		defer check.result_destroy(&r1)
+		testing.expect(t, !r1.valid)
+		saw_dup, saw_fk := false, false
+		for e in sink.entries {
+			if e.kind == .Not_Unique { saw_dup = true }
+			if e.kind == .Foreign_Key { saw_fk = true }
+		}
+		testing.expectf(t, saw_dup && saw_fk, "expected .Not_Unique and .Foreign_Key in sink, got %v", sink.entries)
+	}
+}
+
+@(test)
+test_xsd_streaming_nillable_factored_and_choice_regressions :: proc(t: ^testing.T) {
+	util.deadline(t)
+
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer {
+		for _, leak in track.allocation_map {
+			testing.expectf(t, false, "memory leak at %v (%v bytes)", leak.location, leak.size)
+		}
+		mem.tracking_allocator_destroy(&track)
+	}
+	ta := mem.tracking_allocator(&track)
+
+	// 1. Streaming `xml.check` with `dups = .First` and `dups = .Refuse`, plus `xsi:type` + `xsi:nil="false"` / `"0"`.
+	{
+		src := wrap_xsd(`
+			<xs:complexType name="BaseBox" abstract="true">
+				<xs:sequence>
+					<xs:element name="v" type="xs:integer"/>
+				</xs:sequence>
+			</xs:complexType>
+			<xs:complexType name="ColoredBox">
+				<xs:complexContent>
+					<xs:extension base="BaseBox">
+						<xs:attribute name="color" type="xs:string" use="required"/>
+					</xs:extension>
+				</xs:complexContent>
+			</xs:complexType>
+			<xs:complexType name="NoteBase">
+				<xs:simpleContent>
+					<xs:extension base="xs:string"/>
+				</xs:simpleContent>
+			</xs:complexType>
+			<xs:complexType name="TaggedNote">
+				<xs:simpleContent>
+					<xs:extension base="NoteBase">
+						<xs:attribute name="tag" type="xs:string" use="required"/>
+					</xs:extension>
+				</xs:simpleContent>
+			</xs:complexType>
+			<xs:element name="root">
+				<xs:complexType>
+					<xs:sequence>
+						<xs:element name="box" type="BaseBox" nillable="true"/>
+						<xs:element name="plain" type="BaseBox" minOccurs="0"/>
+						<xs:element name="note" type="NoteBase" nillable="true" minOccurs="0"/>
+						<xs:element name="id_a" type="xs:ID" minOccurs="0"/>
+						<xs:element name="id_b" type="xs:ID" minOccurs="0"/>
+						<xs:element name="ref_el" type="xs:IDREF" minOccurs="0"/>
+					</xs:sequence>
+				</xs:complexType>
+			</xs:element>
+		`, `xmlns:tns="urn:test" targetNamespace="urn:test" elementFormDefault="qualified"`)
+		defer delete(src)
+		c, cerr := compile_xsd(transmute([]u8)src, {attributes = .Xml_Facts}, ta)
+		testing.expect_value(t, cerr.kind, xsd.Error_Kind.None)
+		defer destroy(c)
+
+		ok_cases := []string{
+			// `xsi:type` combined with `xsi:nil="false"` and `"0"` on `nillable="true"` elements.
+			`<root xmlns="urn:test" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+				<box xsi:type="ColoredBox" xsi:nil="false" color="red"><v>1</v></box>
+				<note xsi:type="TaggedNote" xsi:nil="0" tag="ok">hello</note>
+				<id_a>n1</id_a>
+				<ref_el>n1</ref_el>
+			</root>`,
+			// Concrete `xsi:type` combined with `xsi:nil="true"` on abstract nillable element.
+			`<root xmlns="urn:test" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+				<box xsi:type="ColoredBox" xsi:nil="true" color="red"/>
+			</root>`,
+		}
+		bad_cases := []string{
+			// Abstract element omitted `xsi:type` (streaming fallback must catch, even with `xsi:nil="true"`).
+			`<root xmlns="urn:test"><box><v>1</v></box></root>`,
+			`<root xmlns="urn:test" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><box xsi:nil="true"/></root>`,
+			`<root xmlns="urn:test" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><box xsi:type="ColoredBox" xsi:nil="true" color="red"/><plain><v>2</v></plain></root>`,
+			// Non-nillable element with `xsi:nil="false"`.
+			`<root xmlns="urn:test" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><box xsi:type="ColoredBox" xsi:nil="true" color="red"/><plain xsi:type="ColoredBox" xsi:nil="false" color="blue"><v>2</v></plain></root>`,
+			// Element-level duplicate `xs:ID` and dangling `xs:IDREF`.
+			`<root xmlns="urn:test" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><box xsi:type="ColoredBox" xsi:nil="true" color="red"/><id_a>a</id_a><id_b>a</id_b></root>`,
+			`<root xmlns="urn:test" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><box xsi:type="ColoredBox" xsi:nil="true" color="red"/><ref_el>ghost</ref_el></root>`,
+		}
+		expect_xml_batch(t, c, ok_cases, bad_cases)
+
+		// `dups = .First` falls back cleanly to document mode and matches `dups = .Group`.
+		for x in ok_cases {
+			r := xml.check(transmute([]u8)x, &c.plan, opts = {dups = .First}, allocator = ta)
+			testing.expectf(t, r.valid, "dups=.First expected valid: %s (err=%v exp=%q)", x, r.err.kind, r.err.expected)
+			check.result_destroy(&r)
+		}
+		for x in bad_cases {
+			r := xml.check(transmute([]u8)x, &c.plan, opts = {dups = .First}, allocator = ta)
+			testing.expectf(t, !r.valid, "dups=.First expected invalid: %s", x)
+			check.result_destroy(&r)
+		}
+
+		// `dups = .Refuse` has no `build_last`; must fail closed (`.Unsupported`), never silently accept invalid XML.
+		for x in bad_cases {
+			r := xml.check(transmute([]u8)x, &c.plan, opts = {dups = .Refuse}, allocator = ta)
+			testing.expectf(t, !r.valid, "dups=.Refuse expected fail-closed: %s", x)
+			testing.expect_value(t, r.err.kind, check.Error_Kind.Unsupported)
+			check.result_destroy(&r)
+		}
+		{
+			r := xml.check(transmute([]u8)ok_cases[0], &c.plan, opts = {dups = .Refuse}, allocator = ta)
+			testing.expect(t, !r.valid)
+			testing.expect_value(t, r.err.kind, check.Error_Kind.Unsupported)
+			check.result_destroy(&r)
+		}
+	}
+
+	// 2. Factored containers (`<xs:choice>` and repeated scalar/empty elements) with `xsi:nil`, `xsi:type`, `abstract`, and element `xs:ID`/`xs:IDREF`.
+	{
+		src := wrap_xsd(`
+			<xs:complexType name="AbsItem" abstract="true">
+				<xs:simpleContent><xs:extension base="xs:string"/></xs:simpleContent>
+			</xs:complexType>
+			<xs:complexType name="RealItem">
+				<xs:simpleContent>
+					<xs:extension base="AbsItem">
+						<xs:attribute name="k" type="xs:string" use="required"/>
+					</xs:extension>
+				</xs:simpleContent>
+			</xs:complexType>
+			<xs:element name="doc">
+				<xs:complexType>
+					<xs:choice maxOccurs="unbounded">
+						<xs:element name="nilval" type="xs:string" nillable="true"/>
+						<xs:element name="abs" type="AbsItem"/>
+						<xs:element name="idnode" type="xs:ID"/>
+						<xs:element name="refnode" type="xs:IDREF"/>
+						<xs:element name="box">
+							<xs:complexType>
+								<xs:choice>
+									<xs:element name="flag" type="xs:integer" nillable="true"/>
+									<xs:element name="code" type="xs:string"/>
+								</xs:choice>
+							</xs:complexType>
+						</xs:element>
+					</xs:choice>
+				</xs:complexType>
+			</xs:element>
+		`, `xmlns:tns="urn:fac" targetNamespace="urn:fac" elementFormDefault="qualified"`)
+		defer delete(src)
+		c, cerr := compile_xsd(transmute([]u8)src, {attributes = .Xml_Facts}, ta)
+		testing.expect_value(t, cerr.kind, xsd.Error_Kind.None)
+		defer destroy(c)
+
+		ok_cases := []string{
+			`<doc xmlns="urn:fac" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+				<nilval xsi:nil="true"/>
+				<nilval>ok</nilval>
+				<abs xsi:type="RealItem" k="v">hi</abs>
+				<idnode>i1</idnode>
+				<refnode>i1</refnode>
+				<box><flag xsi:nil="true"/></box>
+				<box><code>abc</code></box>
+			</doc>`,
+		}
+		bad_cases := []string{
+			// Whitespace or text inside `xsi:nil="true"` scalar element inside factored choice.
+			`<doc xmlns="urn:fac" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><nilval xsi:nil="true"> </nilval></doc>`,
+			`<doc xmlns="urn:fac" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><box><flag xsi:nil="true">42</flag></box></doc>`,
+			// Abstract element without `xsi:type` inside factored choice.
+			`<doc xmlns="urn:fac"><abs>nope</abs></doc>`,
+			// Duplicate element `xs:ID` and dangling `xs:IDREF` inside factored choice.
+			`<doc xmlns="urn:fac"><idnode>d1</idnode><idnode>d1</idnode></doc>`,
+			`<doc xmlns="urn:fac"><idnode>d1</idnode><refnode>d2</refnode></doc>`,
+		}
+		expect_xml_batch(t, c, ok_cases, bad_cases)
+
+		// Quiet choice probing on valid `<doc>` must leave sink empty.
+		sink: check.Sink
+		defer check.sink_destroy(&sink)
+		rs := xml.check(transmute([]u8)ok_cases[0], &c.plan, sink = &sink, allocator = ta)
+		testing.expect(t, rs.valid)
+		testing.expect_value(t, len(sink.entries), 0)
+		check.result_destroy(&rs)
+	}
+
+	// 3. Speculative combinator (`oneOf`, `allOf`, `not`) ID isolation in XML validation.
+	mk_node :: proc(d: ^rules.Description, n: rules.Node) -> rules.Node_Index {
+		idx := rules.Node_Index(len(d.nodes))
+		v := n
+		append(&d.nodes, v)
+		return idx
+	}
+	mk_obj :: proc(d: ^rules.Description, mems: []rules.Member, a: mem.Allocator, extra_attrs: i32 = 0) -> rules.Node_Index {
+		obj_idx := i32(len(d.objects))
+		mcopy := make([]rules.Member, len(mems), a)
+		copy(mcopy, mems)
+		append(&d.objects, rules.Object{members = mcopy, additional = rules.NONE, keys = rules.NONE})
+		return mk_node(d, {kinds = {.Object}, array = -1, object = obj_idx, attributes = extra_attrs})
+	}
+	{
+		// 3a. `oneOf` with overlapping `xs:ID` arms + `xs:IDREF`:
+		// - Matching 1 arm commits ID once (`ok`)
+		// - Matching 2 arms fails `.Many_Arms` (NOT false duplicate ID!)
+		// - Two items with same ID fail
+		// - Dangling `xs:IDREF` fails `.Foreign_Key`
+		d: rules.Description
+		rules.description_set_allocator(&d, ta)
+		defer rules.description_destroy(&d)
+
+		str_n := mk_node(&d, {kinds = {.String}, array = -1, object = -1})
+		id_n := mk_node(&d, {kinds = {.String}, array = -1, object = -1, xml_id_role = .Id})
+		ref_n := mk_node(&d, {kinds = {.String}, array = -1, object = -1, xml_id_role = .Idref})
+		attr_obj_idx := i32(len(d.objects))
+		attr_mems := make([]rules.Member, 1, ta)
+		attr_mems[0] = {name = "id", node = id_n, required = true}
+		append(&d.objects, rules.Object{members = attr_mems, additional = rules.NONE, keys = rules.NONE})
+		attr_blk := 1 + attr_obj_idx
+
+		arm_a := mk_obj(&d, {{name = "a", node = str_n, required = true}}, ta, attr_blk)
+		arm_b := mk_obj(&d, {{name = "b", node = str_n, required = true}}, ta, attr_blk)
+		one_ids := make([]rules.Node_Index, 2, ta)
+		one_ids[0], one_ids[1] = arm_a, arm_b
+		item_n := mk_node(&d, {kinds = {.Object}, one_of = one_ids, array = -1, object = -1})
+
+		arr_idx := i32(len(d.arrays))
+		append(&d.arrays, rules.Array{items = item_n})
+		items_arr := mk_node(&d, {kinds = {.Array}, array = arr_idx, object = -1})
+
+		doc_inner := mk_obj(&d, {
+			{name = "item", node = items_arr, required = true},
+			{name = "ref", node = ref_n},
+		}, ta)
+		d.root = mk_obj(&d, {{name = "doc", node = doc_inner, required = true}}, ta)
+
+		plan, perr := check.compile(&d, allocator = ta)
+		testing.expect_value(t, perr.kind, check.Error_Kind.None)
+		defer check.plan_destroy(&plan)
+
+		check_both :: proc(t: ^testing.T, xml_src: string, plan: ^check.Plan, ta: mem.Allocator, want_valid: bool, loc := #caller_location) {
+			rs := xml.check(transmute([]u8)xml_src, plan, allocator = ta)
+			testing.expectf(t, rs.valid == want_valid, "stream %s: valid=%v (%v), want %v", xml_src, rs.valid, rs.err.kind, want_valid, loc = loc)
+			check.result_destroy(&rs)
+
+			doc, berr := xml.build(transmute([]u8)xml_src, .Xml, {}, ta)
+			testing.expect_value(t, berr, nil, loc = loc)
+			rd := check.check_document(&doc, plan, {}, nil, ta)
+			testing.expectf(t, rd.valid == want_valid, "doc %s: valid=%v (%v), want %v", xml_src, rd.valid, rd.err.kind, want_valid, loc = loc)
+			check.result_destroy(&rd)
+			tape.destroy_document(&doc)
+		}
+
+		check_both(t, `<doc><item id="x1"><a>1</a></item><item id="x2"><b>2</b></item><ref>x1</ref></doc>`, &plan, ta, true)
+		check_both(t, `<doc><item id="x1"><a>1</a><b>2</b></item><item id="x2"><a>3</a></item></doc>`, &plan, ta, false)
+		check_both(t, `<doc><item id="x1"><a>1</a></item><item id="x1"><b>2</b></item></doc>`, &plan, ta, false)
+		check_both(t, `<doc><item id="x1"><a>1</a></item><item id="x2"><b>2</b></item><ref>missing</ref></doc>`, &plan, ta, false)
+
+		// Verify `oneOf` matching both arms reports `.Many_Arms` (never false `.Not_Unique`).
+		{
+			rs := xml.check(transmute([]u8)string(`<doc><item id="x1"><a>1</a><b>2</b></item><item id="x2"><a>3</a></item></doc>`), &plan, allocator = ta)
+			testing.expect(t, !rs.valid)
+			testing.expect_value(t, rs.err.kind, check.Error_Kind.Many_Arms)
+			check.result_destroy(&rs)
+		}
+	}
+
+	// 3b. Failing `oneOf` arm with `xs:ID` must NOT leak its ID when another `oneOf` arm (`xs:string`) wins.
+	{
+		d: rules.Description
+		rules.description_set_allocator(&d, ta)
+		defer rules.description_destroy(&d)
+
+		str_n := mk_node(&d, {kinds = {.String}, array = -1, object = -1})
+		id_n := mk_node(&d, {kinds = {.String}, array = -1, object = -1, xml_id_role = .Id})
+		ref_n := mk_node(&d, {kinds = {.String}, array = -1, object = -1, xml_id_role = .Idref})
+
+		id_attr_idx := i32(len(d.objects))
+		id_attr_mems := make([]rules.Member, 1, ta)
+		id_attr_mems[0] = {name = "id", node = id_n, required = true}
+		append(&d.objects, rules.Object{members = id_attr_mems, additional = rules.NONE, keys = rules.NONE})
+
+		str_attr_idx := i32(len(d.objects))
+		str_attr_mems := make([]rules.Member, 1, ta)
+		str_attr_mems[0] = {name = "id", node = str_n, required = true}
+		append(&d.objects, rules.Object{members = str_attr_mems, additional = rules.NONE, keys = rules.NONE})
+
+		arm_id := mk_obj(&d, {{name = "a", node = str_n, required = true}}, ta, 1 + id_attr_idx)
+		arm_str := mk_obj(&d, {{name = "b", node = str_n, required = true}}, ta, 1 + str_attr_idx)
+		one_ids := make([]rules.Node_Index, 2, ta)
+		one_ids[0], one_ids[1] = arm_id, arm_str
+		item_n := mk_node(&d, {kinds = {.Object}, one_of = one_ids, array = -1, object = -1})
+
+		doc_inner := mk_obj(&d, {
+			{name = "item", node = item_n, required = true},
+			{name = "ref", node = ref_n, required = true},
+		}, ta)
+		d.root = mk_obj(&d, {{name = "doc", node = doc_inner, required = true}}, ta)
+
+		plan, perr := check.compile(&d, allocator = ta)
+		testing.expect_value(t, perr.kind, check.Error_Kind.None)
+		defer check.plan_destroy(&plan)
+
+		// `arm_id` fails (missing `<a>`), `arm_str` succeeds (id as plain xs:string): `"ghost"` must NOT be committed -> `.Foreign_Key`.
+		sink: check.Sink
+		defer check.sink_destroy(&sink)
+		rs := xml.check(transmute([]u8)string(`<doc><item id="ghost"><b>1</b></item><ref>ghost</ref></doc>`), &plan, sink = &sink, allocator = ta)
+		testing.expect(t, !rs.valid)
+		check.result_destroy(&rs)
+		saw_fk := false
+		for e in sink.entries {
+			if e.kind == .Foreign_Key { saw_fk = true }
+		}
+		testing.expect(t, saw_fk)
+	}
+
+	// 3c. `allOf` overlapping `xs:ID` arms on same element + `not` failing must not leak IDs.
+	{
+		d: rules.Description
+		rules.description_set_allocator(&d, ta)
+		defer rules.description_destroy(&d)
+
+		str_n := mk_node(&d, {kinds = {.String}, array = -1, object = -1})
+		id_n := mk_node(&d, {kinds = {.String}, array = -1, object = -1, xml_id_role = .Id})
+		attr_obj_idx := i32(len(d.objects))
+		attr_mems := make([]rules.Member, 1, ta)
+		attr_mems[0] = {name = "id", node = id_n, required = true}
+		append(&d.objects, rules.Object{members = attr_mems, additional = rules.NONE, keys = rules.NONE})
+		attr_blk := 1 + attr_obj_idx
+
+		arm1 := mk_obj(&d, nil, ta, attr_blk)
+		arm2 := mk_obj(&d, {{name = "v", node = str_n, required = true}}, ta, attr_blk)
+		all_ids := make([]rules.Node_Index, 2, ta)
+		all_ids[0], all_ids[1] = arm1, arm2
+		item_n := mk_node(&d, {kinds = {.Object}, all_of = all_ids, array = -1, object = -1})
+
+		arr_idx := i32(len(d.arrays))
+		append(&d.arrays, rules.Array{items = item_n})
+		items_arr := mk_node(&d, {kinds = {.Array}, array = arr_idx, object = -1})
+
+		not_bad := mk_node(&d, {kinds = {.Object}, not = arm1, array = -1, object = -1})
+		doc_inner := mk_obj(&d, {
+			{name = "bad", node = not_bad},
+			{name = "item", node = items_arr, required = true},
+		}, ta)
+		d.root = mk_obj(&d, {{name = "doc", node = doc_inner, required = true}}, ta)
+
+		plan, perr := check.compile(&d, allocator = ta)
+		testing.expect_value(t, perr.kind, check.Error_Kind.None)
+		defer check.plan_destroy(&plan)
+
+		// Overlapping `allOf` arms on same `<item id="k1">` must pass; `<bad><x>1</x></bad>` avoids `arm1` (no `id` attr).
+		ok_xml := `<doc><bad><x>1</x></bad><item id="k1"><v>10</v></item><item id="k2"><v>20</v></item></doc>`
+		rs := xml.check(transmute([]u8)ok_xml, &plan, allocator = ta)
+		testing.expectf(t, rs.valid, "allOf ok expected valid (err=%v exp=%q)", rs.err.kind, rs.err.expected)
+		check.result_destroy(&rs)
+
+		// Duplicate across distinct `<item>` elements still fails.
+		dup_xml := `<doc><item id="k1"><v>10</v></item><item id="k1"><v>20</v></item></doc>`
+		r_dup := xml.check(transmute([]u8)dup_xml, &plan, allocator = ta)
+		testing.expect(t, !r_dup.valid)
+		check.result_destroy(&r_dup)
+
+		// `<bad id="k1"/>` matches `arm1` (`not` fails), must NOT leak `"k1"` into `ids` and cause a false `.Not_Unique` on `<item id="k1">`.
+		not_xml := `<doc><bad id="k1"/><item id="k1"><v>10</v></item><item id="k2"><v>20</v></item></doc>`
+		sink: check.Sink
+		defer check.sink_destroy(&sink)
+		r_not := xml.check(transmute([]u8)not_xml, &plan, sink = &sink, allocator = ta)
+		testing.expect(t, !r_not.valid)
+		check.result_destroy(&r_not)
+		for e in sink.entries {
+			testing.expect(t, e.kind != .Not_Unique)
+		}
+	}
+
+	// 4. Bug #2: `check.check_stream` with `build_last == nil` and `dups == .First` on `is_xml_reread` fails closed (`.Unsupported`).
+	{
+		src := wrap_xsd(`
+			<xs:complexType name="AbsBase" abstract="true">
+				<xs:sequence><xs:element name="v" type="xs:string"/></xs:sequence>
+			</xs:complexType>
+			<xs:element name="root">
+				<xs:complexType>
+					<xs:sequence>
+						<xs:element name="a" type="AbsBase" minOccurs="0"/>
+						<xs:element name="n" type="xs:string" nillable="true" minOccurs="0"/>
+					</xs:sequence>
+				</xs:complexType>
+			</xs:element>
+		`)
+		defer delete(src)
+		c, cerr := compile_xsd(transmute([]u8)src, {attributes = .Xml_Facts}, ta)
+		testing.expect_value(t, cerr.kind, xsd.Error_Kind.None)
+		defer destroy(c)
+
+		walk_xml :: proc "contextless" (s: []u8, opts: tape.Options, h: ^check.Checker, regs: ^hook.Regs, a: runtime.Allocator, ctx: ^runtime.Context) -> (u64, tape.Error, bool) {
+			context = ctx^
+			return xml.walk(s, .Xml, opts, h, regs, check.checker_hook, a)
+		}
+		bad_xml := `<root><a/></root>`
+		tmp_doc, tmp_err := xml.build(transmute([]u8)bad_xml, .Xml, {}, ta)
+		testing.expect_value(t, tmp_err, nil)
+		xml_fmt := tmp_doc.format
+		tape.destroy_document(&tmp_doc)
+		r := check.check_stream(transmute([]u8)bad_xml, &c.plan, xml_fmt, {dups = .First}, {dups = .First}, nil, ta, check.Checker, walk_xml, nil)
+		testing.expect(t, !r.valid)
+		testing.expect_value(t, r.err.kind, check.Error_Kind.Unsupported)
+		check.result_destroy(&r)
+
+		// Also test non-abstract schema where `saw_xsi` triggers `is_xml_reread`.
+		src2 := wrap_xsd(`
+			<xs:element name="root">
+				<xs:complexType>
+					<xs:sequence><xs:element name="n" type="xs:string" nillable="true"/></xs:sequence>
+				</xs:complexType>
+			</xs:element>
+		`)
+		defer delete(src2)
+		c2, cerr2 := compile_xsd(transmute([]u8)src2, {attributes = .Xml_Facts}, ta)
+		testing.expect_value(t, cerr2.kind, xsd.Error_Kind.None)
+		defer destroy(c2)
+
+		xsi_xml := `<root xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><n xsi:nil="true"/></root>`
+		r2 := check.check_stream(transmute([]u8)xsi_xml, &c2.plan, xml_fmt, {dups = .First}, {dups = .First}, nil, ta, check.Checker, walk_xml, nil)
+		testing.expect(t, !r2.valid)
+		testing.expect_value(t, r2.err.kind, check.Error_Kind.Unsupported)
+		check.result_destroy(&r2)
+	}
+
+	// 5. Bug #3: Factored `xs:anyType` and plain-leaf scalar `xsi:type`/`xsi:nil`/`.Abstract`/ID checks inside factored containers.
+	{
+		src := wrap_xsd(`
+			<xs:simpleType name="AbsBaseSimple" abstract="true">
+				<xs:restriction base="xs:string"/>
+			</xs:simpleType>
+			<xs:complexType name="AbsPlainBase" abstract="true">
+				<xs:simpleContent><xs:extension base="xs:string"/></xs:simpleContent>
+			</xs:complexType>
+			<xs:complexType name="RealPlain">
+				<xs:simpleContent><xs:extension base="AbsPlainBase"/></xs:simpleContent>
+			</xs:complexType>
+			<xs:simpleType name="ColorEnum">
+				<xs:restriction base="xs:string">
+					<xs:enumeration value="red"/>
+					<xs:enumeration value="blue"/>
+				</xs:restriction>
+			</xs:simpleType>
+			<xs:element name="doc">
+				<xs:complexType>
+					<xs:choice maxOccurs="unbounded">
+						<xs:element name="anyEl"/>
+						<xs:element name="plainNil" type="xs:string" nillable="true"/>
+						<xs:element name="strictStr" type="xs:string"/>
+						<xs:element name="absPlain" type="AbsPlainBase"/>
+						<xs:element name="colorNil" type="ColorEnum" nillable="true"/>
+						<xs:element name="idEl" type="xs:ID"/>
+						<xs:element name="refEl" type="xs:IDREF"/>
+					</xs:choice>
+				</xs:complexType>
+			</xs:element>
+		`, `xmlns:tns="urn:f3" targetNamespace="urn:f3" elementFormDefault="qualified"`)
+		defer delete(src)
+		c, cerr := compile_xsd(transmute([]u8)src, {}, ta) // Note: `{attributes = .Ignore}` puts `plainNil`/`anyEl`/`absPlain`/`strictStr` into `fm.leaves`!
+		testing.expect_value(t, cerr.kind, xsd.Error_Kind.None)
+		defer destroy(c)
+
+		ok_cases := []string{
+			`<doc xmlns="urn:f3" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+				<anyEl>anything</anyEl>
+				<anyEl xsi:type="xs:int">42</anyEl>
+				<plainNil xsi:nil="true"/>
+				<plainNil xsi:nil="false">ok</plainNil>
+				<absPlain xsi:type="RealPlain">hello</absPlain>
+				<colorNil xsi:nil="true"/>
+				<colorNil>red</colorNil>
+				<idEl>id1</idEl>
+				<refEl>id1</refEl>
+			</doc>`,
+		}
+		bad_cases := []string{
+			// `xs:anyType` inside factored parent must still enforce `xsi:nil="true"` (non-nillable) and `xsi:type`!
+			`<doc xmlns="urn:f3" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><anyEl xsi:nil="true"/></doc>`,
+			`<doc xmlns="urn:f3" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><anyEl xsi:type="xs:int">notint</anyEl></doc>`,
+			`<doc xmlns="urn:f3" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><anyEl xsi:type="Missing">42</anyEl></doc>`,
+			// Plain-leaf scalars inside factored parent enforce `nillable`, `xsi:nil` whitespace, `.Abstract`, and enum+nillable!
+			`<doc xmlns="urn:f3" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><strictStr xsi:nil="true"/></doc>`,
+			`<doc xmlns="urn:f3" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><strictStr xsi:nil="false">x</strictStr></doc>`,
+			`<doc xmlns="urn:f3" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><plainNil xsi:nil="true"> </plainNil></doc>`,
+			`<doc xmlns="urn:f3"><absPlain>nope</absPlain></doc>`,
+			`<doc xmlns="urn:f3" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><colorNil xsi:nil="true">red</colorNil></doc>`,
+		}
+		expect_xml_batch(t, c, ok_cases, bad_cases)
+	}
+
+	// 6. Bug #4: Nested choice failing arm + `.Held` child ID isolation + attribute `xs:ID` inside failing choice arm.
+	{
+		d: rules.Description
+		rules.description_set_allocator(&d, ta)
+		defer rules.description_destroy(&d)
+
+		str_n := mk_node(&d, {kinds = {.String}, array = -1, object = -1})
+		int_n := mk_node(&d, {kinds = {.String}, rules = {pattern = "^[0-9]+$"}, array = -1, object = -1})
+		id_n := mk_node(&d, {kinds = {.String}, array = -1, object = -1, xml_id_role = .Id})
+		ref_n := mk_node(&d, {kinds = {.String}, array = -1, object = -1, xml_id_role = .Idref})
+
+		id_attr_idx := i32(len(d.objects))
+		id_attr_mems := make([]rules.Member, 1, ta)
+		id_attr_mems[0] = {name = "id", node = id_n, required = true}
+		append(&d.objects, rules.Object{members = id_attr_mems, additional = rules.NONE, keys = rules.NONE})
+		id_attr_blk := 1 + id_attr_idx
+
+		// Held inner choice inside arm1: `sub` is `oneOf` [{@id: ID, n: int}, {@id: ID, w: str}].
+		held_a := mk_obj(&d, {{name = "n", node = int_n, required = true}}, ta, id_attr_blk)
+		held_b := mk_obj(&d, {{name = "w", node = str_n, required = true}}, ta, id_attr_blk)
+		held_ids := make([]rules.Node_Index, 2, ta)
+		held_ids[0], held_ids[1] = held_a, held_b
+		held_sub := mk_node(&d, {kinds = {.Object}, one_of = held_ids, array = -1, object = -1})
+
+		// Outer factored choice (`anyOf` -> `!direct_errors`) on `<outer>`:
+		// - Arm 1: attribute `@id` (`xs:ID`), held `sub`, PLUS required `req` (failing when `<req>` missing -> rolls back BOTH `@id` and `sub`'s `@id`!).
+		//   Also tests when `sub` passes Arm 1 (`w`) and fails its inner alternative (`n`) without clobbering `outer`'s own `@id`.
+		// - Arm 2: `<fallback>` (`xs:string`) with NO `@id`.
+		outer_arm1 := mk_obj(&d, {
+			{name = "sub", node = held_sub, required = true},
+			{name = "req", node = str_n, required = true},
+		}, ta, id_attr_blk)
+		outer_arm2 := mk_obj(&d, {
+			{name = "fallback", node = id_n, required = true},
+		}, ta)
+		any_ids := make([]rules.Node_Index, 2, ta)
+		any_ids[0], any_ids[1] = outer_arm1, outer_arm2
+		outer_n := mk_node(&d, {kinds = {.Object}, any_of = any_ids, array = -1, object = -1})
+
+		doc_inner := mk_obj(&d, {
+			{name = "outer", node = outer_n, required = true},
+			{name = "other_id", node = id_n},
+			{name = "ref", node = ref_n},
+		}, ta)
+		d.root = mk_obj(&d, {{name = "doc", node = doc_inner, required = true}}, ta)
+
+		plan, perr := check.compile(&d, allocator = ta)
+		testing.expect_value(t, perr.kind, check.Error_Kind.None)
+		defer check.plan_destroy(&plan)
+
+		check_both_doc :: proc(t: ^testing.T, xml_src: string, plan: ^check.Plan, ta: mem.Allocator, want_valid: bool, loc := #caller_location) {
+			rs := xml.check(transmute([]u8)xml_src, plan, allocator = ta)
+			testing.expectf(t, rs.valid == want_valid, "stream %s: valid=%v (%v), want %v", xml_src, rs.valid, rs.err.kind, want_valid, loc = loc)
+			check.result_destroy(&rs)
+
+			doc, berr := xml.build(transmute([]u8)xml_src, .Xml, {}, ta)
+			testing.expect_value(t, berr, nil, loc = loc)
+			rd := check.check_document(&doc, plan, {}, nil, ta)
+			testing.expectf(t, rd.valid == want_valid, "doc %s: valid=%v (%v), want %v", xml_src, rd.valid, rd.err.kind, want_valid, loc = loc)
+			check.result_destroy(&rd)
+			tape.destroy_document(&doc)
+		}
+
+		// Case A: Outer arm1 passes (`id="o1"` attr + `sub` `@id="s1"` via `held_b`, after `held_a` tried & rolled back!), plus `fallback` absent; `<ref>o1</ref>` & `other_id="ok"`.
+		check_both_doc(t, `<doc><outer id="o1"><sub id="s1"><w>hi</w></sub><req>1</req></outer><ref>o1</ref></doc>`, &plan, ta, true)
+		// Case B: Outer arm1's `@id="o1"` MUST NOT be clobbered when `sub` settles `held_a` failing before `held_b`, so `<other_id>o1</other_id>` detects duplicate `"o1"`!
+		check_both_doc(t, `<doc><outer id="o1"><sub id="s1"><w>hi</w></sub><req>1</req></outer><other_id>o1</other_id></doc>`, &plan, ta, false)
+		// Case C: Outer arm1's `id="fail1"` + `sub` `id="sub1"` FAIL because `<req/>` is missing; outer arm2 (`<fallback>fail1</fallback>`) WINS cleanly because `fail1` from failing arm1 was rolled back!
+		check_both_doc(t, `<doc><outer id="fail1"><sub id="sub1"><w>hi</w></sub><fallback>fail1</fallback></outer><ref>fail1</ref></doc>`, &plan, ta, true)
+		// Case D: From Case C, `sub1` from failing arm1 MUST NOT be committed, so `<ref>sub1</ref>` fails!
+		check_both_doc(t, `<doc><outer id="fail1"><sub id="sub1"><w>hi</w></sub><fallback>f2</fallback></outer><ref>sub1</ref></doc>`, &plan, ta, false)
+	}
+
+	// 7. Element-first `xs:ID` inside `.Held` `allOf` with zero prior attributes (`xml_state == nil` at floor enter).
+	{
+		d: rules.Description
+		rules.description_set_allocator(&d, ta)
+		defer rules.description_destroy(&d)
+
+		str_n := mk_node(&d, {kinds = {.String}, array = -1, object = -1})
+		id_n := mk_node(&d, {kinds = {.String}, array = -1, object = -1, xml_id_role = .Id})
+		ref_n := mk_node(&d, {kinds = {.String}, array = -1, object = -1, xml_id_role = .Idref})
+
+		arm1 := mk_obj(&d, {{name = "eid", node = id_n, required = true}}, ta)
+		arm2 := mk_obj(&d, {{name = "eid", node = id_n, required = true}, {name = "v", node = str_n, required = true}}, ta)
+		all_ids := make([]rules.Node_Index, 2, ta)
+		all_ids[0], all_ids[1] = arm1, arm2
+		item_n := mk_node(&d, {kinds = {.Object}, all_of = all_ids, array = -1, object = -1})
+
+		arr_idx := i32(len(d.arrays))
+		append(&d.arrays, rules.Array{items = item_n})
+		items_arr := mk_node(&d, {kinds = {.Array}, array = arr_idx, object = -1})
+
+		doc_inner := mk_obj(&d, {
+			{name = "item", node = items_arr, required = true},
+			{name = "ref", node = ref_n},
+		}, ta)
+		d.root = mk_obj(&d, {{name = "doc", node = doc_inner, required = true}}, ta)
+
+		plan, perr := check.compile(&d, allocator = ta)
+		testing.expect_value(t, perr.kind, check.Error_Kind.None)
+		defer check.plan_destroy(&plan)
+
+		ok_xml := `<doc><item><eid>e1</eid><v>10</v></item><item><eid>e2</eid><v>20</v></item><ref>e1</ref></doc>`
+		ro := xml.check(transmute([]u8)ok_xml, &plan, allocator = ta)
+		testing.expectf(t, ro.valid, "element-first allOf expected valid (err=%v exp=%q)", ro.err.kind, ro.err.expected)
+		check.result_destroy(&ro)
+
+		dup_xml := `<doc><item><eid>e1</eid><v>10</v></item><item><eid>e1</eid><v>20</v></item></doc>`
+		rd := xml.check(transmute([]u8)dup_xml, &plan, allocator = ta)
+		testing.expect(t, !rd.valid)
+		check.result_destroy(&rd)
+	}
 }

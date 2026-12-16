@@ -489,7 +489,7 @@ start_embed :: proc(m: ^Machine, r: ^Regs, n: ^Node, bindings_val: query.Value) 
 	f.alloc = alloc
 	moved = true
 	query.release(h, r.input)
-	query.release(h, r.path)
+	path_release(m, r.path)
 	r.input, r.path = query.ABSENT, query.ABSENT
 	env_release(m, r.env)
 	r.env = nil

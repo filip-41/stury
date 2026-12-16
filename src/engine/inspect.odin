@@ -536,8 +536,10 @@ inspect_dsv_json :: proc(
 
 	buf: [64]tape.Record
 	n := dsv.records_validate(&rec, buf[:], allocator)
-	if n > 0 && buf[0].err != nil {
-		return buf[0].err
+	for i in 0 ..< n {
+		if buf[i].err != nil {
+			return buf[i].err
+		}
 	}
 	if rec.err != nil {
 		return rec.err
@@ -753,6 +755,11 @@ inspect_generic_json :: proc(
 		for {
 			n := tape.records_scan(recs, &dem, batch_r[:], batch_d[:], allocator = allocator)
 			for i in 0 ..< n {
+				if batch_r[i].err != nil {
+					rerr := batch_r[i].err
+					for j in i ..< n { tape.destroy_document(&batch_d[j]) }
+					return rerr
+				}
 				d := &batch_d[i]
 				if num_docs == 0 {
 					if merr := inspect_collect_root_meta(&meta, d, allocator); merr != nil {

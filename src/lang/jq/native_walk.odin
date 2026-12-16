@@ -936,3 +936,476 @@ eval_paths_fast :: proc(m: ^Machine, r: ^Regs, n: ^Node) -> bool #no_bounds_chec
 	}
 	return ret_sig(r, .Go)
 }
+
+// ---- Native streaming VM frame for `tostream` (O(D) memory)
+
+@(private = "file")
+Tostream_Level_Kind :: enum u8 { Node_Arr, Node_Obj, Cur_Arr, Cur_Obj }
+
+@(private = "file")
+Tostream_Level :: struct {
+	kind:    Tostream_Level_Kind,
+	started: bool,
+	src:     query.Value,
+	idx:     int,
+	d:       ^query.Doc_Block,
+	next_at: tape.Node_Index,
+	end:     tape.Node_Index,
+	cur:     query.Cursor,
+}
+
+@(private)
+Tostream_Frame :: struct {
+	using frame: Frame,
+	stepped:     bool,
+	tally_only:  bool,
+	length_only: bool,
+	levels:      [dynamic]Tostream_Level,
+	path_keys:   [dynamic]query.Value,
+}
+
+@(private = "file")
+drop_tostream_level :: proc(h: ^query.Heap, lvl: ^Tostream_Level) {
+	if lvl.kind == .Cur_Arr || lvl.kind == .Cur_Obj {
+		query.cursor_close(&lvl.cur)
+	}
+	query.release(h, lvl.src)
+	lvl.src = query.ABSENT
+}
+
+@(private)
+drop_tostream :: proc(m: ^Machine, f: ^Tostream_Frame) {
+	h := m.h
+	for &lvl in f.levels {
+		drop_tostream_level(h, &lvl)
+	}
+	delete(f.levels)
+	f.levels = nil
+	for pk in f.path_keys {
+		query.release(h, pk)
+	}
+	delete(f.path_keys)
+	f.path_keys = nil
+}
+
+@(private = "file")
+tostream_keys_set_len :: proc(h: ^query.Heap, path_keys: ^[dynamic]query.Value, target_len: int) #no_bounds_check {
+	for len(path_keys^) > target_len {
+		query.release(h, pop(path_keys))
+	}
+}
+
+@(private = "file")
+make_tostream_event_from_keys :: proc(m: ^Machine, path_keys: []query.Value, has_val: bool, val: query.Value) -> (ev: query.Value, status: query.Status) {
+	h := m.h
+	path_arr: query.Value
+	if len(path_keys) == 0 {
+		path_arr = m.empty
+	} else {
+		path_arr, status = query.make_array(h, len(path_keys))
+		if status != .Ok {
+			if has_val { query.release(h, val) }
+			return query.NULL, status
+		}
+		for pk in path_keys {
+			if s := query.append_owned(h, &path_arr, query.retain(pk)); s != .Ok {
+				query.release(h, path_arr)
+				if has_val { query.release(h, val) }
+				return query.NULL, s
+			}
+		}
+	}
+	defer if len(path_keys) > 0 { query.release(h, path_arr) }
+
+	ev, status = query.make_array(h, 2 if has_val else 1)
+	if status != .Ok {
+		if has_val { query.release(h, val) }
+		return query.NULL, status
+	}
+	if s := query.append_owned(h, &ev, query.retain(path_arr)); s != .Ok {
+		if has_val { query.release(h, val) }
+		query.release(h, ev)
+		return query.NULL, s
+	}
+	if has_val {
+		if s := query.append_owned(h, &ev, val); s != .Ok {
+			query.release(h, ev)
+			return query.NULL, s
+		}
+	}
+	return ev, .Ok
+}
+
+@(private = "file")
+make_tostream_length_stub :: proc(m: ^Machine, has_val: bool, val: query.Value) -> (ev: query.Value, status: query.Status) {
+	h := m.h
+	if has_val {
+		query.release(h, val)
+	}
+	ev, status = query.make_array(h, 2 if has_val else 1)
+	if status != .Ok {
+		return query.NULL, status
+	}
+	if s := query.append_owned(h, &ev, m.empty); s != .Ok {
+		query.release(h, ev)
+		return query.NULL, s
+	}
+	if has_val {
+		if s := query.append_owned(h, &ev, query.NULL); s != .Ok {
+			query.release(h, ev)
+			return query.NULL, s
+		}
+	}
+	return ev, .Ok
+}
+
+@(private = "file")
+tostream_push_cursor :: proc(h: ^query.Heap, levels: ^[dynamic]Tostream_Level, v: query.Value, ct: query.Type) -> (pushed: bool, sig: Signal) {
+	c, cs := query.cursor_open(h, v)
+	if cs != .Ok {
+		query.release(h, v)
+		return false, .Fail
+	}
+	if h.tainted {
+		query.cursor_close(&c)
+		query.release(h, v)
+		return false, .Taint
+	}
+	if _, aerr := append(levels, Tostream_Level{
+		kind = .Cur_Arr if ct == .Array else .Cur_Obj,
+		src = v, cur = c,
+	}); aerr != nil {
+		query.cursor_close(&c)
+		query.release(h, v)
+		_ = query.fail_memory(h)
+		return false, .Fail
+	}
+	return true, .Go
+}
+
+@(private = "file")
+tostream_is_leaf_or_empty :: #force_inline proc(h: ^query.Heap, v: query.Value) -> bool #no_bounds_check {
+	ct := query.type_of(v)
+	if ct != .Array && ct != .Object {
+		return true
+	}
+	if v.kind == .Node {
+		d := (^query.Doc_Block)(v.p)
+		if can_walk_doc_fast(d) {
+			return d.doc.nodes[tape.Node_Index(v.n)].n <= 1
+		}
+		return d.doc.partial == nil && query.length_of(h, v) == 0
+	}
+	return (v.kind == .Array && len(query.items_of(v)) == 0) || (v.kind == .Object && len(query.entries_of(v)) == 0)
+}
+
+// Pushes `v` onto `levels` if it is a container to descend into (taking ownership of `v` iff `pushed || sig != .Go`).
+@(private = "file")
+tostream_push_container :: proc(h: ^query.Heap, levels: ^[dynamic]Tostream_Level, v: query.Value) -> (pushed: bool, sig: Signal) #no_bounds_check {
+	if tostream_is_leaf_or_empty(h, v) {
+		return false, .Go
+	}
+	ct := query.type_of(v)
+	if v.kind == .Node {
+		d := (^query.Doc_Block)(v.p)
+		at := tape.Node_Index(v.n)
+		if can_walk_doc_fast(d) {
+			node := d.doc.nodes[at]
+			end := at + tape.Node_Index(node.n)
+			once := node.kind == .Array
+			if !once {
+				os: query.Status
+				once, os = node_object_is_once(h, d, at)
+				if os != .Ok {
+					query.release(h, v)
+					return false, .Fail
+				}
+			}
+			if once {
+				if _, aerr := append(levels, Tostream_Level{
+					kind = .Node_Arr if node.kind == .Array else .Node_Obj,
+					src = v, d = d, next_at = at + 1, end = end,
+				}); aerr != nil {
+					query.release(h, v)
+					_ = query.fail_memory(h)
+					return false, .Fail
+				}
+				return true, .Go
+			}
+			return tostream_push_cursor(h, levels, v, .Object)
+		}
+	}
+	return tostream_push_cursor(h, levels, v, ct)
+}
+
+@(private = "file")
+tostream_vpath :: #force_inline proc(m: ^Machine, ev: query.Value, track, stepped: bool) -> query.Value {
+	if !track {
+		return query.ABSENT
+	}
+	xm := query.retain(ev)
+	xm.mark = NOT_PATH_STEPPED if stepped else NOT_PATH
+	return xm
+}
+
+@(private)
+start_tostream :: proc(m: ^Machine, r: ^Regs) #no_bounds_check {
+	h := m.h
+	root := r.input
+	track := r.track
+	prev_stepped := track && (r.path.mark == NOT_PATH_STEPPED || path_len(r.path) > 0)
+	r.input = query.ABSENT
+	path_release(m, r.path)
+	r.path = query.ABSENT
+	env_release(m, r.env)
+	r.env = nil
+
+	if h.tainted {
+		query.release(h, root)
+		r.sig, r.mode = .Taint, .Ret
+		return
+	}
+
+	if tostream_is_leaf_or_empty(h, root) {
+		ev, es := make_tostream_event_from_keys(m, nil, true, root)
+		if es != .Ok {
+			r.sig, r.mode = .Taint if h.tainted else .Fail, .Ret
+			return
+		}
+		r.v, r.vpath, r.mode = ev, tostream_vpath(m, ev, track, prev_stepped), .Emit
+		return
+	}
+
+	sink := r.k
+	tally_only := !track && ((sink != nil && sink.kind == .Tally) || (sink == nil && m.count_mode))
+	length_only := !track && !tally_only && sink != nil && sink.kind == .Pipe && !sink.track && counts_outputs((^Input_Frame)(sink).n)
+
+	f := push_or_fail(m, r, Tostream_Frame, .Tostream)
+	if f == nil {
+		query.release(h, root)
+		return
+	}
+	f.stepped = prev_stepped
+	f.tally_only = tally_only
+	f.length_only = length_only
+	alloc := query.heap_allocator(h)
+	levels, lerr := make([dynamic]Tostream_Level, 0, 16, alloc)
+	if lerr != nil {
+		query.release(h, root)
+		pop_frame(m)
+		_ = query.fail_memory(h)
+		r.sig, r.mode = .Fail, .Ret
+		return
+	}
+	f.levels = levels
+	if !tally_only && !length_only {
+		keys, kerr := make([dynamic]query.Value, 0, 16, alloc)
+		if kerr != nil {
+			query.release(h, root)
+			drop_tostream(m, f)
+			pop_frame(m)
+			_ = query.fail_memory(h)
+			r.sig, r.mode = .Fail, .Ret
+			return
+		}
+		f.path_keys = keys
+	}
+
+	pushed, psig := tostream_push_container(h, &f.levels, root)
+	if psig != .Go || !pushed {
+		if !pushed && psig == .Go {
+			query.release(h, root)
+		}
+		drop_tostream(m, f)
+		pop_frame(m)
+		r.sig, r.mode = psig, .Ret
+		return
+	}
+
+	r.sig = .Go
+	steps := m.steps
+	resume_tostream(m, r, f, &steps)
+	m.steps = steps
+}
+
+@(private)
+resume_tostream :: proc(m: ^Machine, r: ^Regs, f: ^Tostream_Frame, steps: ^int) #no_bounds_check {
+	h := m.h
+	if r.sig != .Go || len(f.levels) == 0 {
+		drop_tostream(m, f)
+		pop_frame(m)
+		return
+	}
+	m.steps = steps^
+	defer if steps^ >= 0 { steps^ = m.steps }
+
+	need_keys := !f.tally_only && !f.length_only
+
+	for len(f.levels) > 0 {
+		depth := len(f.levels) - 1
+		lvl := &f.levels[depth]
+
+		child_key := query.ABSENT
+		child_val := query.ABSENT
+		has_child := false
+
+		if lvl.kind == .Node_Arr || lvl.kind == .Node_Obj {
+			if lvl.next_at < lvl.end {
+				if intrinsics.expect(m.steps >= 0, false) && !step_tick(m) {
+					drop_tostream(m, f)
+					pop_frame(m)
+					r.sig, r.mode = .Halt, .Ret
+					return
+				}
+				is_obj := lvl.kind == .Node_Obj
+				key_at := lvl.next_at
+				val_at := key_at + 1 if is_obj else key_at
+				idx := lvl.idx
+				d := lvl.d
+				vt := d.doc.nodes[val_at]
+				lvl.next_at = val_at + (tape.Node_Index(vt.n) if vt.kind > .Plain else 1)
+				lvl.idx = idx + 1
+
+				if need_keys {
+					if is_obj {
+						ks: query.Status
+						child_key, ks = fast_node_key(h, d, key_at)
+						if ks != .Ok {
+							drop_tostream(m, f)
+							pop_frame(m)
+							r.sig, r.mode = .Fail, .Ret
+							return
+						}
+					} else {
+						child_key = query.int_value(i64(idx))
+					}
+				}
+
+				if vt.kind >= .Array {
+					d.rc += 1
+					child_val = {p = d, n = u32(val_at), kind = .Node, held = true}
+				} else if need_keys {
+					vs: query.Status
+					child_val, vs = fast_node_at(h, d, val_at)
+					if vs != .Ok {
+						query.release(h, child_key)
+						drop_tostream(m, f)
+						pop_frame(m)
+						r.sig, r.mode = .Fail, .Ret
+						return
+					}
+				}
+				has_child = true
+			}
+		} else {
+			if intrinsics.expect(m.steps >= 0, false) && !step_tick(m) {
+				drop_tostream(m, f)
+				pop_frame(m)
+				r.sig, r.mode = .Halt, .Ret
+				return
+			}
+			k, v, more, ns := query.cursor_next(h, &lvl.cur)
+			if ns != .Ok || h.tainted {
+				query.release(h, k)
+				query.release(h, v)
+				drop_tostream(m, f)
+				pop_frame(m)
+				r.sig, r.mode = .Taint if h.tainted else .Fail, .Ret
+				return
+			}
+			if more {
+				idx := lvl.idx
+				lvl.idx = idx + 1
+				if need_keys && lvl.kind == .Cur_Obj {
+					child_key = k
+				} else {
+					query.release(h, k)
+					if need_keys {
+						child_key = query.int_value(i64(idx))
+					}
+				}
+				child_val = v
+				has_child = true
+			}
+		}
+
+		if !has_child {
+			was_started := lvl.started
+			empty_src := query.ABSENT
+			if !was_started {
+				empty_src = lvl.src
+				lvl.src = query.ABSENT
+			}
+			drop_tostream_level(h, lvl)
+			pop(&f.levels)
+
+			ev := query.NULL
+			es := query.Status.Ok
+			if f.tally_only {
+				query.release(h, empty_src)
+			} else if f.length_only {
+				ev, es = make_tostream_length_stub(m, !was_started, empty_src)
+			} else {
+				target_len := depth + 1 if was_started else depth
+				tostream_keys_set_len(h, &f.path_keys, target_len)
+				ev, es = make_tostream_event_from_keys(m, f.path_keys[:], !was_started, empty_src)
+			}
+			if es != .Ok {
+				drop_tostream(m, f)
+				pop_frame(m)
+				r.sig, r.mode = .Taint if h.tainted else .Fail, .Ret
+				return
+			}
+			fk, ftrack, fstep := f.k, f.track, f.stepped
+			if len(f.levels) == 0 {
+				drop_tostream(m, f)
+				pop_frame(m)
+			}
+			r.v, r.vpath, r.k, r.mode = ev, tostream_vpath(m, ev, ftrack, fstep), fk, .Emit
+			return
+		}
+
+		lvl.started = true
+		if need_keys {
+			tostream_keys_set_len(h, &f.path_keys, depth)
+			if _, aerr := append(&f.path_keys, child_key); aerr != nil {
+				query.release(h, child_key)
+				query.release(h, child_val)
+				drop_tostream(m, f)
+				pop_frame(m)
+				_ = query.fail_memory(h)
+				r.sig, r.mode = .Fail, .Ret
+				return
+			}
+		}
+
+		pushed, psig := tostream_push_container(h, &f.levels, child_val)
+		if psig != .Go {
+			drop_tostream(m, f)
+			pop_frame(m)
+			r.sig, r.mode = psig, .Ret
+			return
+		}
+		if pushed {
+			continue
+		}
+
+		ev := query.NULL
+		es := query.Status.Ok
+		if f.tally_only {
+			query.release(h, child_val)
+		} else if f.length_only {
+			ev, es = make_tostream_length_stub(m, true, child_val)
+		} else {
+			ev, es = make_tostream_event_from_keys(m, f.path_keys[:], true, child_val)
+		}
+		if es != .Ok {
+			drop_tostream(m, f)
+			pop_frame(m)
+			r.sig, r.mode = .Taint if h.tainted else .Fail, .Ret
+			return
+		}
+		r.v, r.vpath, r.k, r.mode = ev, tostream_vpath(m, ev, f.track, f.stepped), f.k, .Emit
+		return
+	}
+}

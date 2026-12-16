@@ -232,7 +232,7 @@ handle_convert :: proc(srv: ^Serve_State, doc: ^tape.Document, w: ^Serve_Writer,
 			tab       = false if to_jcs else eff_tab,
 			sort_keys = sort_keys || to_jcs,
 			ascii     = false if to_jcs else ascii,
-			framing   = write_framing_of(to_framing),
+			framing   = write_framing_of(to_spec, to_framing),
 			jcs       = to_jcs,
 		}
 		_, werr = engine.write_to(dst_w, in_doc, to_spec, wopts, balloc)

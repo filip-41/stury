@@ -8,6 +8,7 @@ import "stury:lib/core/tape"
 import "stury:lib/schema/ddl"
 import "stury:lib/schema/rules"
 import "stury:lib/schema/schema"
+import "stury:testkit"
 import "stury:testkit/mock"
 import "stury:testkit/util"
 
@@ -484,4 +485,150 @@ compare_deduplicates_identical_unique_constraints :: proc(t: ^testing.T) {
 		d_ext.ext = ext1
 	}
 	expect_eq(t, &d_ext, &d_one)
+}
+
+@(test)
+test_compare_integer_exclusive_canonical_bounds :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	cases := [?]Compare_Case{
+		// exclusiveMaximum: 5 == maximum: 4 on integer
+		{
+			old        = `{"type":"integer","exclusiveMaximum":5}`,
+			new        = `{"type":"integer","maximum":4}`,
+			old_in_new = schema.Verdict.Yes,
+			new_in_old = schema.Verdict.Yes,
+		},
+		// exclusiveMinimum: 0 == minimum: 1 on integer
+		{
+			old        = `{"type":"integer","exclusiveMinimum":0}`,
+			new        = `{"type":"integer","minimum":1}`,
+			old_in_new = schema.Verdict.Yes,
+			new_in_old = schema.Verdict.Yes,
+		},
+		// Tightened upper bound: exclusiveMaximum: 5 -> maximum: 3
+		{
+			old        = `{"type":"integer","exclusiveMaximum":5}`,
+			new        = `{"type":"integer","maximum":3}`,
+			old_in_new = schema.Verdict.No,
+			new_in_old = schema.Verdict.Yes,
+		},
+		// Non-integer exclusiveMaximum: 5.5 == maximum: 5 on integer
+		{
+			old        = `{"type":"integer","exclusiveMaximum":5.5}`,
+			new        = `{"type":"integer","maximum":5}`,
+			old_in_new = schema.Verdict.Yes,
+			new_in_old = schema.Verdict.Yes,
+		},
+		// Non-integer exclusiveMinimum: 0.5 == minimum: 1 on integer
+		{
+			old        = `{"type":"integer","exclusiveMinimum":0.5}`,
+			new        = `{"type":"integer","minimum":1}`,
+			old_in_new = schema.Verdict.Yes,
+			new_in_old = schema.Verdict.Yes,
+		},
+		// Integer subset of wider number exclusive bound: integer <= 4 ⊆ number < 5
+		{
+			old        = `{"type":"integer","maximum":4}`,
+			new        = `{"type":"number","exclusiveMaximum":5}`,
+			old_in_new = schema.Verdict.Yes,
+			new_in_old = schema.Verdict.No,
+		},
+		// Number < 5 is NOT <= 4 for non-integers (e.g. 4.5)
+		{
+			old        = `{"type":"number","exclusiveMaximum":5}`,
+			new        = `{"type":"integer","maximum":4}`,
+			old_in_new = schema.Verdict.No,
+			new_in_old = schema.Verdict.Yes,
+		},
+		// Disjoint integer canonical bounds via not: integer < 5 vs not (integer >= 5)
+		{
+			old        = `{"type":"integer","exclusiveMaximum":5}`,
+			new        = `{"type":"integer","not":{"type":"integer","minimum":5}}`,
+			old_in_new = schema.Verdict.Yes,
+		},
+		// Disjoint integer canonical bounds via not: integer <= 4 vs not (integer > 4)
+		{
+			old        = `{"type":"integer","maximum":4}`,
+			new        = `{"type":"integer","not":{"type":"integer","exclusiveMinimum":4}}`,
+			old_in_new = schema.Verdict.Yes,
+		},
+	}
+	expect_compare_cases(t, cases[:])
+}
+
+@(test)
+test_compare_regex_dfa_inclusion :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+	cases := [?]Compare_Case{
+		// Narrowing pattern: ^a -> ^ab (^ab ⊆ ^a, ^a ⊈ ^ab with witness checked by verify_compare)
+		{
+			old        = `{"type":"string","pattern":"^a"}`,
+			new        = `{"type":"string","pattern":"^ab"}`,
+			old_in_new = schema.Verdict.No,
+			new_in_old = schema.Verdict.Yes,
+			min_len    = 1,
+			has_effect = schema.Effect.Narrows,
+		},
+		// Widening pattern: ^ab -> ^a
+		{
+			old        = `{"type":"string","pattern":"^ab"}`,
+			new        = `{"type":"string","pattern":"^a"}`,
+			old_in_new = schema.Verdict.Yes,
+			new_in_old = schema.Verdict.No,
+			min_len    = 1,
+			has_effect = schema.Effect.Widens,
+		},
+		// Disjoint patterns: ^a -> ^b
+		{
+			old        = `{"type":"string","pattern":"^a"}`,
+			new        = `{"type":"string","pattern":"^b"}`,
+			old_in_new = schema.Verdict.No,
+			new_in_old = schema.Verdict.No,
+		},
+		// Equivalent regexes: ^(ab|ac)$ <-> ^a[bc]$
+		{
+			old        = `{"type":"string","pattern":"^(ab|ac)$"}`,
+			new        = `{"type":"string","pattern":"^a[bc]$"}`,
+			old_in_new = schema.Verdict.Yes,
+			new_in_old = schema.Verdict.Yes,
+			want_len   = 1,
+			has_effect = schema.Effect.None,
+		},
+		// Multi-pattern allOf conjunction: (^a && b$) ⊆ ^a[\s\S]*b$
+		{
+			old        = `{"allOf":[{"type":"string","pattern":"^a"},{"type":"string","pattern":"b$"}]}`,
+			new        = `{"type":"string","pattern":"^a[\\s\\S]*b$"}`,
+			old_in_new = schema.Verdict.Yes,
+			new_in_old = schema.Verdict.Yes,
+		},
+		// Dot excludes newlines in ECMA-262: (^a && b$) matches "a\nb", ^a.*b$ rejects it.
+		{
+			old        = `{"allOf":[{"type":"string","pattern":"^a"},{"type":"string","pattern":"b$"}]}`,
+			new        = `{"type":"string","pattern":"^a.*b$"}`,
+			old_in_new = schema.Verdict.No,
+			new_in_old = schema.Verdict.Yes,
+		},
+		// Lookaround falls back cleanly to Unknown on unknown direction.
+		{
+			old        = `{"type":"string","pattern":"^(?=a)a$"}`,
+			new        = `{"type":"string","pattern":"^a"}`,
+			old_in_new = schema.Verdict.Unknown,
+			new_in_old = schema.Verdict.No,
+		},
+		// Backreference falls back cleanly to Unknown on both directions (L(^(a)\1$) == {"aa"}).
+		{
+			old        = `{"type":"string","pattern":"^(a)\\1$"}`,
+			new        = `{"type":"string","pattern":"^aa$"}`,
+			old_in_new = schema.Verdict.Unknown,
+			new_in_old = schema.Verdict.Unknown,
+		},
+		// Large repetition caps cleanly to Unknown without blowing up.
+		{
+			old        = `{"type":"string","pattern":"^a{600}b$"}`,
+			new        = `{"type":"string","pattern":"^a{600,}b$"}`,
+			old_in_new = schema.Verdict.Unknown,
+			new_in_old = schema.Verdict.No,
+		},
+	}
+	expect_compare_cases(t, cases[:])
 }

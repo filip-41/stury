@@ -339,6 +339,7 @@ Options :: struct {
 	baseline_file:        string,
 	update_baseline_file: string,
 	compat:               Compat,
+	allow_unknown:        bool,
 	dsv_in:            tape.Dsv_Options,
 	dsv_out:           tape.Dsv_Options,
 	sheet_in:          tape.Sheet_Options,

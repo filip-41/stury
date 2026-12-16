@@ -6,13 +6,26 @@ import "stury:lib/query"
 // Path expressions and the assignments over them: `path(f)`, and `a = b`, `a |= f`, `a op= b`, `a //= b`.
 
 // Materializes a tracked path register `p` (taken) into a built array, or raises an invalid-path error.
-@(private = "file")
+@(private)
 materialize_path :: proc(m: ^Machine, p: query.Value) -> (res: query.Value, status: query.Status) {
 	h := m.h
 	if !is_path(p) {
 		s := raise_taken(h, path_error(m, "Invalid path expression with result ", p))
 		query.release(h, p)
 		return query.NULL, s
+	}
+	if p.mark == PATH_LINK_MARK {
+		defer path_release(m, p)
+		n := int(p.n)
+		if n == 0 || p.p == nil {
+			return m.empty, .Ok
+		}
+		arr := query.make_array(h, n) or_return
+		if s := append_path_link(h, &arr, p); s != .Ok {
+			query.release(h, arr)
+			return query.NULL, s
+		}
+		return arr, .Ok
 	}
 	if (p.kind == .Node || p.kind == .Overlay) && query.type_of(p) == .Array {
 		defer query.release(h, p)
@@ -43,6 +56,20 @@ emit_path :: proc(m: ^Machine, r: ^Regs, f: ^Frame) {
 @(private)
 path_error :: proc(m: ^Machine, prefix: string, p: query.Value, size := 30, suffix := "") -> query.Value {
 	v := p
+	if v.mark == PATH_LINK_MARK {
+		mat, ms := materialize_path(m, query.retain(v))
+		if ms == .Ok {
+			defer query.release(m.h, mat)
+			out := make([dynamic]u8, m.h.allocator)
+			defer delete(out)
+			append(&out, prefix)
+			write_brief(m.h, &out, mat, size)
+			append(&out, suffix)
+			t, _ := query.text_value(m.h, string(out[:]))
+			return t
+		}
+		v = m.empty
+	}
 	v.mark = 0
 	out := make([dynamic]u8, m.h.allocator)
 	defer delete(out)
@@ -88,7 +115,7 @@ eval_format :: proc(m: ^Machine, r: ^Regs) {
 
 @(private)
 emit_format :: proc(m: ^Machine, r: ^Regs, f: ^Input_Frame) {
-	query.release(m.h, r.vpath)
+	path_release(m, r.vpath)
 	r.vpath = query.ABSENT
 	v, s := format_value(m, f.n.name, r.v)
 	query.release(m.h, r.v)
@@ -156,13 +183,13 @@ start_update :: proc(m: ^Machine, r: ^Regs, x: query.Value) {
 		return
 	}
 	f.track, f.n, f.env, f.x, f.state, f.paths, f.dels = r.track, n, env_retain(r.env), x, query.retain(r.input), paths, m.empty
-	query.release(h, r.path)
+	path_release(m, r.path)
 	r.path, r.n, r.k, r.track = query.ABSENT, n.a, f, true
 }
 
 @(private)
 emit_update :: proc(m: ^Machine, r: ^Regs, f: ^Input_Frame) {
-	query.release(m.h, r.vpath)
+	path_release(m, r.vpath)
 	x := r.v
 	r.v, r.vpath = query.ABSENT, query.ABSENT
 	r.n, r.input, r.path, r.env, r.k, r.track, r.mode = f.n, query.retain(f.input), query.retain(f.path), env_retain(f.env), f.k, f.track, .Eval
@@ -173,7 +200,7 @@ emit_update :: proc(m: ^Machine, r: ^Regs, f: ^Input_Frame) {
 emit_update_each :: proc(m: ^Machine, r: ^Regs, f: ^Update_Frame) {
 	h := m.h
 	if f.applying {
-		query.release(h, r.vpath)
+		path_release(m, r.vpath)
 		f.out, f.got = r.v, true
 		r.v, r.vpath = query.ABSENT, query.ABSENT
 		m.brk = f

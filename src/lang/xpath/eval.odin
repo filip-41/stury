@@ -1133,7 +1133,7 @@ eval_with_steps :: proc(
 						_ = query.fail(h, .Memory, .None)
 						return .Exceeded, "out of memory", used
 					}
-					qv, st = query.text_value(h, sv)
+					qv, st = query.copy_text_origin(h, d, pnode, sv)
 					if owned { delete(sv, alloc) }
 				}
 			} else {
@@ -1142,7 +1142,11 @@ eval_with_steps :: proc(
 					_ = query.fail(h, .Memory, .None)
 					return .Exceeded, "out of memory", used
 				}
-				qv, st = query.text_value(h, sv)
+				origin := n.tape_node
+				if origin == tape.NO_NODE && n.parent >= 0 {
+					origin = tree.nodes[n.parent].tape_node
+				}
+				qv, st = query.copy_text_origin(h, d, origin, sv)
 				if owned { delete(sv, alloc) }
 			}
 			if st != .Ok {

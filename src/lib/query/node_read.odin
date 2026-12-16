@@ -267,8 +267,18 @@ node_at :: proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index) -> (Value, Status)
 	return node_value(h, d, at)
 }
 
+// A copy of `s` owned by `h`, retaining document-node origin `(d, at)` for `--where` and `--path-out`
+// provenance when `d != nil` and `at` is a valid node index (unless `h.detach_scalars && doc_can_detach(d)`).
+@(require_results)
+copy_text_origin :: proc(h: ^Heap, d: ^Doc_Block, at: tape.Node_Index, s: string) -> (res: Value, status: Status) {
+	if d == nil || at == tape.NO_NODE || uint(at) >= uint(len(d.doc.nodes)) || (h.detach_scalars && doc_can_detach(d)) {
+		return text_value(h, s)
+	}
+	return copy_text_with_origin(h, d, u32(at), s, BLOCK_HAS_DOC)
+}
+
 @(private = "file", require_results)
-copy_text_origin :: proc(h: ^Heap, d: ^Doc_Block, idx: u32, s: string, origin_flag: u8) -> (res: Value, status: Status) {
+copy_text_with_origin :: proc(h: ^Heap, d: ^Doc_Block, idx: u32, s: string, origin_flag: u8) -> (res: Value, status: Status) {
 	if origin_flag == 0 {
 		return text_value(h, s)
 	}
@@ -283,7 +293,7 @@ copy_text_origin :: proc(h: ^Heap, d: ^Doc_Block, idx: u32, s: string, origin_fl
 token_text_origin :: proc(h: ^Heap, d: ^Doc_Block, t: tape.Token, origin_flag: u8, origin_idx: u32) -> (res: Value, status: Status) {
 	room := tape.text_room(&d.doc, t)
 	if room == 0 {
-		return copy_text_origin(h, d, origin_idx, string(tape.span_bytes(&d.doc, t.lo, t.n)), origin_flag)
+		return copy_text_with_origin(h, d, origin_idx, string(tape.span_bytes(&d.doc, t.lo, t.n)), origin_flag)
 	}
 	v: Value
 	p: [^]u8
@@ -304,7 +314,7 @@ token_text_origin :: proc(h: ^Heap, d: ^Doc_Block, t: tape.Token, origin_flag: u
 			return v, .Ok
 		}
 		release(h, v)
-		return copy_text_origin(h, d, origin_idx, s if len(s) > 0 else "", origin_flag)
+		return copy_text_with_origin(h, d, origin_idx, s if len(s) > 0 else "", origin_flag)
 	}
 	v.n = u32(len(s))
 	return v, .Ok

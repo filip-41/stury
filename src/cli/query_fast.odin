@@ -129,6 +129,12 @@ route_opts_for :: proc "contextless" (
 }
 
 @(private)
+is_bad_char_fault :: proc "contextless" (err: tape.Error) -> bool {
+	f, ok := err.(tape.Fault)
+	return ok && f.kind == .Bad_Char
+}
+
+@(private)
 decide_file_route :: proc(
 	o: ^Options,
 	cfg: ^Render_Config,
@@ -150,7 +156,8 @@ decide_file_route :: proc(
 	ropts := route_opts_for(o, cfg, plan, sp, runner, file_count, input_bytes, total_files, has_each_cb, has_pred_cb, disable_direct_extra, par_tabular_ok)
 	dec = engine.decide(plan, sp, eff_fr, ropts)
 	if e, ok := engine.entry_of_spec(sp); ok && eff_fr == .Single && !o.seq {
-		keep_single := dec.kind == .Spine_Parallel ||
+		keep_single := (.Concat_Try_Single in e.caps && !o.skip_bad) ||
+			dec.kind == .Spine_Parallel ||
 			dec.kind == .Conditional_Whole ||
 			dec.kind == .Projection_Direct ||
 			(dec.kind == .Whole && runner != nil && runner.threads > 0 && input_bytes >= max(engine.RECORDS_PARALLEL_FROM, 4096) && !o.skip_bad)
@@ -246,7 +253,7 @@ exec_query_dups_first :: proc(
 	stats: ^engine.Exec_Stats = nil,
 ) -> engine.Exec_Result {
 	if cfg.to_tabular && !ensure_tab_writer(o, cfg, worker, osink, alloc) {
-		return {err = .Write_Error}
+		return {err = tab_writer_start_err(sh)}
 	}
 	e, _ := engine.entry_of_spec(sp)
 	skip_active := sh.lang != .Jsonpath && (o.skip_bad || eff_fr == .Seq)
@@ -568,7 +575,7 @@ exec_query_on_bytes :: proc(
 		_ = finish_tab_writer(worker, osink, stderr_w, alloc)
 	}
 	if !use_direct && !use_static_tab && !is_par_sql_merge && cfg.to_tabular && !ensure_tab_writer(o, cfg, worker, osink, alloc) {
-		return {err = .Write_Error}, EXIT_OK
+		return {err = tab_writer_start_err(sh)}, EXIT_OK
 	}
 
 	skip_active := sh.lang != .Jsonpath && (o.skip_bad || eff_fr == .Seq)
@@ -627,7 +634,7 @@ exec_query_on_bytes :: proc(
 	}
 
 	if res.err == .Read_Error && res.emitted == 0 && can_fallback_concat {
-		if f, is_f := res.read_err.(tape.Fault); is_f && f.kind == .Bad_Char {
+		if is_bad_char_fault(res.read_err) {
 			if stats_ptr != nil && stats_ptr.fallback_reason == "" {
 				stats_ptr.fallback_reason = "concatenated_framing_fallback"
 			}
@@ -639,22 +646,27 @@ exec_query_on_bytes :: proc(
 				if pcode := plan_pin_apply(pin, &dec2, stderr_w, alloc, defer_write = defer_pin_write); pcode != EXIT_OK { return {}, pcode }
 				pin_applied = true
 			}
-			use_direct2 := dec2.kind == .Projection_Direct
-			use_static_tab2 := !use_direct2 && !is_par_sql_merge && !tab_headed && can_parallel_static_tab(o, cfg, sh, total_files)
-			if !use_direct2 && !use_static_tab2 && !is_par_sql_merge && cfg.to_tabular && !ensure_tab_writer(o, cfg, worker, osink, alloc) {
-				return {err = .Write_Error}, EXIT_OK
+			if o.dups == .First || (o.dups == .All && dec2.entry.tabular) || (inband_stream_errors(o) && has_rec_budget) {
+				res = exec_query_dups_first(o, cfg, sh, worker, osink, emit, qw, b, disp, sp, .Concatenated, ro, fidx, stderr_w, alloc, stats = stats_ptr)
+				final_dec = dec2
+			} else {
+				use_direct2 := dec2.kind == .Projection_Direct
+				use_static_tab2 := !use_direct2 && !is_par_sql_merge && !tab_headed && can_parallel_static_tab(o, cfg, sh, total_files)
+				if !use_direct2 && !use_static_tab2 && !is_par_sql_merge && cfg.to_tabular && !ensure_tab_writer(o, cfg, worker, osink, alloc) {
+					return {err = tab_writer_start_err(sh)}, EXIT_OK
+				}
+				sopts2 := sopts
+				sopts2.emit = select_direct_emit(sh, cfg, osink, emit, use_direct2)
+				if use_static_tab2 {
+					sh.static_tab_sink = {osink = osink, header = sh.static_tab_header}
+					sh.static_tab_active = true
+					sopts2.emit = {fn = static_tab_emit, data = &sh.static_tab_sink}
+				}
+				res = stury.session_execute_bytes(&sh.session, worker, eff_plan, &dec2, b, sopts2)
+				sh.direct_tab_active, sh.direct_tab.suppress_next_hdr = false, false
+				sh.static_tab_active = false
+				final_dec = dec2
 			}
-			sopts2 := sopts
-			sopts2.emit = select_direct_emit(sh, cfg, osink, emit, use_direct2)
-			if use_static_tab2 {
-				sh.static_tab_sink = {osink = osink, header = sh.static_tab_header}
-				sh.static_tab_active = true
-				sopts2.emit = {fn = static_tab_emit, data = &sh.static_tab_sink}
-			}
-			res = stury.session_execute_bytes(&sh.session, worker, eff_plan, &dec2, b, sopts2)
-			sh.direct_tab_active, sh.direct_tab.suppress_next_hdr = false, false
-			sh.static_tab_active = false
-			final_dec = dec2
 		}
 	}
 	if stats_ptr != nil {

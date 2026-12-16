@@ -170,6 +170,7 @@ on_end_cold :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t
 			}
 			if h.fatal != .None { return s, .Stop }
 			if h.need_reread {
+				if h.xml_active && h.plan.has_xml_ids { xml_staged_rollback_to_sp(h, h.sp) }
 				if .Is_Choice in f.flags && h.nf > 0 {
 					outer_fo := factored_at(h, h.nf - 1)
 					choice_sink_restore_fo(h, outer_fo, outer_fo.saved_quiet)
@@ -177,6 +178,7 @@ on_end_cold :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t
 				return s, .Stop
 			}
 			if !emitted && (h.sink != nil || h.parent == nil) {
+				if h.xml_active && h.plan.has_xml_ids { xml_staged_rollback_to_sp(h, h.sp) }
 				if .Is_Choice in f.flags && h.nf > 0 {
 					outer_fo := factored_at(h, h.nf - 1)
 					choice_sink_restore_fo(h, outer_fo, outer_fo.saved_quiet)
@@ -188,8 +190,14 @@ on_end_cold :: #force_no_inline proc "contextless" (h: ^Checker, s: hook.Regs, t
 		if .Is_Choice in f.flags && h.nf > 0 {
 			outer_fo := factored_at(h, h.nf - 1)
 			finish_choice_leaf_counts(h, outer_fo, .Is_Object in f.flags, inner_cnt, open_at)
+			if h.xml_active && h.plan.has_xml_ids {
+				xml_staged_settle_sp(h, h.sp, passed && h.fatal == .None && !h.need_reread)
+			}
 			if settle_choice(h, outer_fo, !passed) { return s, .Stop }
 			return {s.a, f.parent_b, s.c}, .Next
+		}
+		if h.xml_active && h.plan.has_xml_ids {
+			xml_staged_settle_sp(h, h.sp, passed && h.fatal == .None && !h.need_reread)
 		}
 		if !passed {
 			h.failed = true
@@ -307,6 +315,9 @@ finish_choice_close :: proc(h: ^Checker, f: ^Frame, s: hook.Regs, choice_failed:
 	h.choice_depth -= 1
 	failed_here := choice_failed || h.failed
 	h.failed = .Saved_Failed in f.flags
+	if h.xml_active && h.plan.has_xml_ids {
+		xml_staged_settle_sp(h, h.sp, !failed_here && h.fatal == .None)
+	}
 	outer_fo := factored_at(h, h.nf - 1)
 	finish_choice_leaf_counts(h, outer_fo, .Is_Object in f.flags, f.count, f.open_at)
 	if h.fatal != .None { return s, .Stop }

@@ -4,6 +4,7 @@ package check
 import "base:runtime"
 import "stury:lib/core/hook"
 import "stury:lib/core/tape"
+import "stury:lib/schema/rules"
 
 // Subcheck helpers and explicit-stack `walk_document_node`.
 
@@ -45,14 +46,25 @@ sub_checker_end :: proc(h, sub: ^Checker, copy_first: bool, propagate_reread: bo
 }
 
 @(private)
-subcheck_node :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, rec_idx: i32, extra_path: []tape.Step, owner: ^Record, quiet: bool) -> bool #no_bounds_check {
+subcheck_node :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, rec_idx: i32, extra_path: []tape.Step, owner: ^Record, quiet: bool, skip_root_xsi := false, merge_ids := false) -> bool #no_bounds_check {
 	tok := doc.nodes[node]
 	if tok.kind <= .Plain && h.budget.nodes == 0 && doc.format == h.format {
 		rec := &h.plan.records[rec_idx]
-		if .Held in rec.flags && (quiet || h.quiet || h.sink == nil) {
-			rec, _ = redirect_held(h.plan, rec, tok.kind, false)
+		skip_fast := skip_root_xsi
+		if !skip_fast && h.xml_active {
+			if (len(doc.facts) > 0 && len(tape.facts_of(doc, node)) > 0) ||
+			   (rec.rule_set > 0 && rules.leaf_id_role(&h.plan.leaves[rec.rule_set - 1]) != .None) ||
+			   (len(h.plan.xml_rec_info) > 0 && (h.plan.xml_rec_info[rec.meta].nillable || .Abstract in h.plan.xml_rec_info[rec.meta].flags)) {
+				skip_fast = true
+			}
 		}
-		if .Held not_in rec.flags && (.Has_Attrs not_in rec.fast_flags || !h.xml_active) {
+		if !skip_fast && .Held in rec.flags && (quiet || h.quiet || h.sink == nil) {
+			rec, _ = redirect_held(h.plan, rec, tok.kind, false)
+			if h.xml_active && rec.rule_set > 0 && rules.leaf_id_role(&h.plan.leaves[rec.rule_set - 1]) != .None {
+				skip_fast = true
+			}
+		}
+		if !skip_fast && .Held not_in rec.flags && (.Has_Attrs not_in rec.fast_flags || !h.xml_active) {
 			if rec.rule_set == 0 { return true }
 			is_bin := doc.format != nil && .Binary in doc.format.caps
 			if fast_scalar_ok(rec, tok, is_bin) { return true }
@@ -74,11 +86,11 @@ subcheck_node :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, r
 			}
 		}
 	}
-	return subcheck_node_slow(h, doc, node, rec_idx, extra_path, owner, quiet)
+	return subcheck_node_slow(h, doc, node, rec_idx, extra_path, owner, quiet, skip_root_xsi, merge_ids)
 }
 
 @(private = "file")
-subcheck_node_slow :: #force_no_inline proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, rec_idx: i32, extra_path: []tape.Step, owner: ^Record, quiet: bool) -> bool #no_bounds_check {
+subcheck_node_slow :: #force_no_inline proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, rec_idx: i32, extra_path: []tape.Step, owner: ^Record, quiet: bool, skip_root_xsi := false, merge_ids := false) -> bool #no_bounds_check {
 	if depth_exceeded(h, h.sub_level >= MAX_SUB_LEVEL) { return false }
 
 	sub_quiet := quiet || h.quiet
@@ -92,7 +104,14 @@ subcheck_node_slow :: #force_no_inline proc(h: ^Checker, doc: ^tape.Document, no
 	ctx := context
 	sub_checker_begin(h, &sub, doc.src, doc.format, doc.ext, h.sink if (h.sink != nil && !sub_quiet) else nil, h.expected, &ctx, sub_quiet, h.no_factor, owner, nil, extra_path, h.sp + h.nest_depth + 1, h.at_bias)
 	defer sub_checker_end(h, &sub, !sub_quiet, true)
-	ok := walk_document_node(&sub, doc, node, &h.plan.records[rec_idx])
+	ok := walk_document_node(&sub, doc, node, &h.plan.records[rec_idx], skip_root_xsi)
+	if h.xml_active && h.plan.has_xml_ids && h.fatal == .None && ok && !h.buffering_choice {
+		if merge_ids {
+			xml_merge_sub_ids(h, &sub)
+		} else {
+			xml_stage_sub_ids(h, &sub)
+		}
+	}
 	if slot != nil && sub.fatal == .None && !sub.need_reread && !sub.reread_runs {
 		slot^ = {key[0], key[1] | (VERDICT_PASSED if ok else 0)}
 		table.held[idx >> 6] |= 1 << (idx & 63)
@@ -164,20 +183,35 @@ subcheck_key_string :: proc(h: ^Checker, key_str: string, format: ^tape.Format, 
 }
 
 @(private)
-walk_document_node :: proc(h: ^Checker, doc: ^tape.Document, root_node: tape.Node_Index, root_rec: ^Record) -> bool {
+walk_document_node :: proc(h: ^Checker, doc: ^tape.Document, root_node: tape.Node_Index, root_rec: ^Record, skip_root_xsi := false) -> bool {
 	if h.xml_active {
-		return walk_document_node_xml(h, doc, root_node, root_rec)
+		return walk_document_node_xml(h, doc, root_node, root_rec, skip_root_xsi)
 	}
-	return walk_document_node_impl(false, h, doc, root_node, root_rec)
+	return walk_document_node_impl(false, h, doc, root_node, root_rec, false)
 }
 
 @(private = "file", cold)
-walk_document_node_xml :: #force_no_inline proc(h: ^Checker, doc: ^tape.Document, root_node: tape.Node_Index, root_rec: ^Record) -> bool {
-	return walk_document_node_impl(true, h, doc, root_node, root_rec)
+walk_document_node_xml :: #force_no_inline proc(h: ^Checker, doc: ^tape.Document, root_node: tape.Node_Index, root_rec: ^Record, skip_root_xsi := false) -> bool {
+	return walk_document_node_impl(true, h, doc, root_node, root_rec, skip_root_xsi)
 }
 
 @(private = "file")
-walk_document_node_impl :: #force_inline proc($XML: bool, h: ^Checker, doc: ^tape.Document, root_node: tape.Node_Index, root_rec: ^Record) -> bool #no_bounds_check {
+eval_held_node_xml_scoped :: proc(h: ^Checker, doc: ^tape.Document, node: tape.Node_Index, rec: ^Record, at: u64) -> bool {
+	mark := xml_staged_mark(h)
+	prev_fa, prev_f := xml_held_floor_enter(h, mark)
+	if h.fatal != .None { return false }
+	passed := eval_held_node(h, doc, node, rec, at)
+	xml_held_floor_leave(h, prev_fa, prev_f)
+	if passed && h.fatal == .None {
+		xml_staged_commit(h, mark, !xml_in_speculative_scope(h))
+	} else {
+		xml_staged_rollback(h, mark)
+	}
+	return passed
+}
+
+@(private = "file")
+walk_document_node_impl :: #force_inline proc($XML: bool, h: ^Checker, doc: ^tape.Document, root_node: tape.Node_Index, root_rec: ^Record, skip_root_xsi := false) -> bool #no_bounds_check {
 	Doc_Frame :: struct {
 		doc:                ^tape.Document,
 		owns_doc:           bool,
@@ -257,10 +291,16 @@ walk_document_node_impl :: #force_inline proc($XML: bool, h: ^Checker, doc: ^tap
 
 	r := tape.Reader{doc = doc}
 	regs := hook.Regs{b = u64(uintptr(&h.plan.solo[2 * int(root_rec.meta) + 1]))}
+	pending_skip_xsi := skip_root_xsi
 
-	start_node :: proc(h: ^Checker, r: tape.Reader, cur_doc: ^tape.Document, node: tape.Node_Index, regs: ^hook.Regs, sl: ^[]Doc_Frame, is_heap: ^bool, sn: ^int, owns_doc := false) -> (stopped: bool, adopted: bool) #no_bounds_check {
+	start_node :: proc(h: ^Checker, r: tape.Reader, cur_doc: ^tape.Document, node: tape.Node_Index, regs: ^hook.Regs, sl: ^[]Doc_Frame, is_heap: ^bool, sn: ^int, pending_skip_xsi: ^bool, owns_doc := false) -> (stopped: bool, adopted: bool) #no_bounds_check {
 		n := cur_doc.nodes[node]
 		tok := tape.Token{lo = n.lo, n = n.n, kind = n.kind, role = .Value, spelling = n.spelling}
+		skip_xsi := false
+		if pending_skip_xsi^ {
+			skip_xsi = true
+			pending_skip_xsi^ = false
+		}
 		when XML {
 			if !xml_load_doc_node_facts(h, cur_doc, node) { return true, false }
 			if xml_has_pending_wc(h) {
@@ -277,7 +317,7 @@ walk_document_node_impl :: #force_inline proc($XML: bool, h: ^Checker, doc: ^tap
 						xml_clear_pending_attrs(h)
 						xml_pop_ns(h)
 						fo := factored_at(h, h.nf - 1)
-						if !subcheck_node(h, cur_doc, node, i32(wc_rec.meta), nil, fo.owner, h.quiet) {
+						if !subcheck_node(h, cur_doc, node, i32(wc_rec.meta), nil, fo.owner, h.quiet, merge_ids = !xml_in_speculative_scope(h)) {
 							fo.failed = fo.factor.all_parts
 							fail_doomed_factored(h, fo)
 							return true, false
@@ -285,6 +325,14 @@ walk_document_node_impl :: #force_inline proc($XML: bool, h: ^Checker, doc: ^tap
 						return false, false
 					}
 					regs.b = u64(uintptr(&h.plan.solo[2 * int(wc_rec.meta) + 1]))
+				}
+			}
+			if !skip_xsi && !(h.sp > 0 && .Is_Factored in h.frames[h.sp - 1].flags) {
+				target_rec := (^Record)(uintptr(regs.b) - size_of(Record))
+				if handled, stop_now := xml_check_node_xsi(h, cur_doc, node, n, target_rec, regs); stop_now {
+					return true, false
+				} else if handled {
+					return false, false
 				}
 			}
 		}
@@ -349,6 +397,38 @@ walk_document_node_impl :: #force_inline proc($XML: bool, h: ^Checker, doc: ^tap
 					if .Held in cr.flags && !fo.collect_errors {
 						cr, _ = redirect_held(h.plan, cr, n.kind, false)
 					}
+					when XML {
+						is_abs := len(h.plan.xml_rec_info) > 0 && .Abstract in h.plan.xml_rec_info[cr.meta].flags
+						if is_abs || xml_has_pending_xsi(h, cur_doc) {
+							guard := Choice_Sink_Guard{h.sink, h.quiet, h.buffering_choice, h.choice_sink_fo}
+							if fo.collect_errors || need_closing_choice_sink(h, fo) {
+								choice_sink_enter_open(h, fo, fo_idx)
+							} else {
+								h.quiet = true
+							}
+							mark := xml_staged_mark(h)
+							merge_ids := !xml_in_speculative_scope(h)
+							passed := subcheck_node(h, cur_doc, node, i32(cr.meta), nil, cr, h.quiet, skip_root_xsi = false, merge_ids = merge_ids)
+							if !passed || h.fatal != .None {
+								xml_staged_rollback(h, mark)
+							}
+							choice_sink_leave(h, guard)
+							xml_clear_pending_attrs(h)
+							xml_pop_ns(h)
+							if h.fatal != .None { return true, false }
+							fo = factored_at(h, fo_idx)
+							if fo.active_member != nil && len(fo.active_member.leaves) > 0 {
+								cnt_i, _, lerr := tape.length(r, node, h.scratch)
+								if lerr != nil {
+									h.fatal = .No_Memory
+									return true, false
+								}
+								finish_choice_leaf_counts(h, fo, n.kind == .Object, u64(max(cnt_i, 0)), n.lo)
+								if h.fatal != .None { return true, false }
+							}
+							return settle_choice(h, fo, !passed), false
+						}
+					}
 					if .Held in cr.flags && !(factor_for_token(&h.plan.uses[cr.meta], n.kind) != nil && !h.no_factor && !h.judge_dups) {
 						when XML { xml_clear_pending_attrs(h) }
 						guard := Choice_Sink_Guard{h.sink, h.quiet, h.buffering_choice, h.choice_sink_fo}
@@ -357,7 +437,12 @@ walk_document_node_impl :: #force_inline proc($XML: bool, h: ^Checker, doc: ^tap
 						} else {
 							h.quiet = true
 						}
-						passed := eval_held_node(h, cur_doc, node, cr, n.lo)
+						passed: bool
+						when XML {
+							passed = eval_held_node_xml_scoped(h, cur_doc, node, cr, n.lo)
+						} else {
+							passed = eval_held_node(h, cur_doc, node, cr, n.lo)
+						}
 						choice_sink_leave(h, guard)
 						when XML { xml_pop_ns(h) }
 						if h.fatal != .None { return true, false }
@@ -415,7 +500,7 @@ walk_document_node_impl :: #force_inline proc($XML: bool, h: ^Checker, doc: ^tap
 					}
 					if h.sp > 0 && .Is_Object not_in h.frames[h.sp - 1].flags { h.frames[h.sp - 1].count += 1 }
 					when XML {
-						held_ok := eval_held_node(h, cur_doc, node, rec, n.lo)
+						held_ok := eval_held_node_xml_scoped(h, cur_doc, node, rec, n.lo)
 						xml_pop_ns(h)
 						if !held_ok {
 							h.failed = true
@@ -432,7 +517,7 @@ walk_document_node_impl :: #force_inline proc($XML: bool, h: ^Checker, doc: ^tap
 					return false, false
 				}
 			}
-		} else if h.direct && h.nf == 0 {
+		} else if !XML && h.direct && h.nf == 0 {
 			rec := (^Record)(uintptr(regs.b) - size_of(Record))
 			if .Held not_in rec.flags && fast_scalar_ok(rec, tok, h.is_binary) {
 				if h.sp > 0 && .Is_Object not_in h.frames[h.sp - 1].flags { h.frames[h.sp - 1].count += 1 }
@@ -443,11 +528,42 @@ walk_document_node_impl :: #force_inline proc($XML: bool, h: ^Checker, doc: ^tap
 		pre_nf, pre_sp := h.nf, h.sp
 		act: hook.Action
 		when XML {
+			id_role := rules.Xml_Id_Role.None
+			cur_rec := (^Record)(uintptr(regs.b) - size_of(Record))
+			if h.plan.has_xml_ids && n.kind != .Null {
+				eval_rec := cur_rec
+				if .Held in eval_rec.flags && (h.sink == nil || h.quiet) {
+					redir, dmiss := redirect_held(h.plan, eval_rec, tok.kind, true)
+					if !dmiss { eval_rec = redir }
+				}
+				if .Held not_in eval_rec.flags && eval_rec.rule_set > 0 {
+					id_role = rules.leaf_id_role(&h.plan.leaves[eval_rec.rule_set - 1])
+				}
+			}
+			prev_sink := len(h.sink.entries) if (id_role != .None && h.sink != nil) else 0
 			regs^, act = checker_step_xml(h, regs^, tok)
+			if act == .Stop || h.fatal != .None { return true, false }
+			if id_role != .None {
+				step_ok := (len(h.sink.entries) == prev_sink) if h.sink != nil else !h.failed
+				if step_ok {
+					id_buf: [128]u8 = ---
+					raw_text, owned, dok := token_decoded_scalar(h, tok, id_buf[:])
+					if !dok {
+						h.fatal = .No_Memory
+						return true, false
+					}
+					id_ok := xml_record_id_token(h, id_role, raw_text, n.lo, i32(cur_rec.meta), false, "", "", cur_rec, nil, false, xml_in_speculative_scope(h))
+					if owned { delete(raw_text, h.scratch) }
+					if !id_ok {
+						h.failed = true
+						if h.fatal != .None || can_stop_early(h) { return true, false }
+					}
+				}
+			}
 		} else {
 			regs^, act = checker_step_plain(h, regs^, tok)
+			if act == .Stop || h.fatal != .None { return true, false }
 		}
-		if act == .Stop || h.fatal != .None { return true, false }
 		if act == .Skip || act == .Rest {
 			if act == .Skip && (n.kind == .Object || n.kind == .Array) {
 				when XML {
@@ -464,7 +580,7 @@ walk_document_node_impl :: #force_inline proc($XML: bool, h: ^Checker, doc: ^tap
 		return false, false
 	}
 
-	if stopped, _ := start_node(h, r, doc, root_node, &regs, &stack_slice, &stack_heap, &stack_n); stopped {
+	if stopped, _ := start_node(h, r, doc, root_node, &regs, &stack_slice, &stack_heap, &stack_n, &pending_skip_xsi); stopped {
 		return !h.failed && h.fatal == .None && !h.need_reread
 	}
 
@@ -509,11 +625,11 @@ walk_document_node_impl :: #force_inline proc($XML: bool, h: ^Checker, doc: ^tap
 						}
 						synth, sok := build_synthetic_array_doc(h, cur_doc, gb.vals)
 						if !sok { return false }
-						stopped, adopted := start_node(h, tape.Reader{doc = synth}, synth, 0, &regs, &stack_slice, &stack_heap, &stack_n, owns_doc = true)
+						stopped, adopted := start_node(h, tape.Reader{doc = synth}, synth, 0, &regs, &stack_slice, &stack_heap, &stack_n, &pending_skip_xsi, owns_doc = true)
 						if !adopted { free_synthetic_doc(h, synth) }
 						if stopped { return false }
 					} else if len(gb.vals) == 1 {
-						if stopped, _ := start_node(h, cur_r, cur_doc, gb.vals[0], &regs, &stack_slice, &stack_heap, &stack_n); stopped {
+						if stopped, _ := start_node(h, cur_r, cur_doc, gb.vals[0], &regs, &stack_slice, &stack_heap, &stack_n, &pending_skip_xsi); stopped {
 							return false
 						}
 					}
@@ -534,13 +650,13 @@ walk_document_node_impl :: #force_inline proc($XML: bool, h: ^Checker, doc: ^tap
 					}
 				}
 				if act == .Skip { continue }
-				if stopped, _ := start_node(h, cur_r, cur_doc, vn, &regs, &stack_slice, &stack_heap, &stack_n); stopped {
+				if stopped, _ := start_node(h, cur_r, cur_doc, vn, &regs, &stack_slice, &stack_heap, &stack_n, &pending_skip_xsi); stopped {
 					return false
 				}
 				continue
 			}
 		} else if _, ch, cp := tape.next_child(cur_r, &top.iter); cp == .Found {
-			if stopped, _ := start_node(h, cur_r, cur_doc, ch, &regs, &stack_slice, &stack_heap, &stack_n); stopped {
+			if stopped, _ := start_node(h, cur_r, cur_doc, ch, &regs, &stack_slice, &stack_heap, &stack_n, &pending_skip_xsi); stopped {
 				return false
 			}
 			continue
@@ -561,7 +677,12 @@ walk_document_node_impl :: #force_inline proc($XML: bool, h: ^Checker, doc: ^tap
 			saved_nf := h.no_factor
 			h.no_factor = true
 			err_rec, _ := resolve_err_owner(h, closed.factored_rec, saved_parent_b, closed.factored_is_choice)
-			ok := eval_held_node(h, closed.doc, closed.node, err_rec, closed.doc.nodes[closed.node].lo)
+			ok: bool
+			when XML {
+				ok = eval_held_node_xml_scoped(h, closed.doc, closed.node, err_rec, closed.doc.nodes[closed.node].lo)
+			} else {
+				ok = eval_held_node(h, closed.doc, closed.node, err_rec, closed.doc.nodes[closed.node].lo)
+			}
 			h.no_factor = saved_nf
 			if closed.owns_doc { free_synthetic_doc(h, closed.doc) }
 			if h.fatal != .None { return false }
@@ -621,6 +742,9 @@ check_document_node :: proc(doc: ^tape.Document, node: tape.Node_Index, plan: ^P
 	}
 	if len(plan.sql_checks) > 0 && h.fatal == .None && (sink != nil || !h.failed) {
 		sql_check_document(&h, doc, node)
+	}
+	if h.xml_active && plan.has_xml_ids && h.fatal == .None && (sink != nil || !h.failed) {
+		xml_check_id_refs(&h)
 	}
 	if sink != nil { order_entries(sink, from) }
 	return finish_result(&h, nil, is_mem_refused(opts.budget.memory, &rb), allocator)

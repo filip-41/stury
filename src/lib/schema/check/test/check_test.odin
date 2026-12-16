@@ -1665,3 +1665,63 @@ test_pattern_properties_with_required_and_dependent_required :: proc(t: ^testing
 		testing.expect(t, !bad.valid, "patternProperties must still apply to dependentRequired member")
 	}
 }
+
+@(test)
+test_xsd_ir_flags_and_type_registry_compile :: proc(t: ^testing.T) {
+	util.deadline(t)
+
+	// 1. Verify `rules.leaf_of` & `check.compile` preserve `xsd_decimal`, `xml_id_role`, `xsd_nillable`, and `Xml_Schema_Ext.types`.
+	b := mock.db_init()
+	dec_n := mock.make_node({.Number})
+	dec_n.xsd_decimal = true
+	dec_idx := mock.db_node(&b, dec_n)
+
+	id_n := mock.make_node({.String})
+	id_n.xml_id_role = .Id
+	id_idx := mock.db_node(&b, id_n)
+
+	nil_n := mock.make_node({.String, .Null})
+	nil_n.xsd_nillable = true
+	nil_idx := mock.db_node(&b, nil_n)
+
+	mems := [?]rules.Member{
+		{name = "dec", node = dec_idx},
+		{name = "id", node = id_idx},
+		{name = "nil", node = nil_idx},
+	}
+	b.d.root = mock.db_node(&b, mock.db_object(&b, {members = mems[:], additional = rules.NONE, keys = rules.NONE}, kinds = {.Object}))
+	type_alloc := b.d.allocator if b.d.allocator.procedure != nil else context.allocator
+	type_decls := make([]rules.Xml_Type_Decl, 1, type_alloc)
+	type_decls[0] = rules.Xml_Type_Decl{
+		name         = "MyId",
+		node         = id_idx,
+		base_idx     = -1,
+		base_builtin = 1,
+		deriv        = .Restriction,
+	}
+	b.d.ext = rules.Xml_Schema_Ext{types = type_decls}
+
+	plan := mock.db_compile(t, &b)
+	defer check.plan_destroy(&plan)
+
+	testing.expect(t, plan.has_nillable)
+	testing.expect(t, plan.has_xml_ids)
+	testing.expect(t, plan.has_xml_elem_ids)
+	testing.expect(t, plan.has_xml_rules)
+	testing.expect_value(t, len(plan.xml_types), 1)
+	testing.expect_value(t, plan.xml_types[0].name, "MyId")
+	testing.expect_value(t, plan.xml_types[0].base_builtin, 1)
+	testing.expect_value(t, plan.xml_types[0].deriv, rules.Xml_Deriv_Kind.Restriction)
+	for &l in plan.leaves {
+		if .Xml_Id in l.flags {
+			testing.expect_value(t, rules.leaf_id_role(&l), rules.Xml_Id_Role.Id)
+		}
+	}
+	// XSD decimal node keeps `.Fast` cleared and `trivial` false even without bounds.
+	leaf, refused, lerr := rules.leaf_of(&dec_n)
+	testing.expect_value(t, refused, "")
+	testing.expect_value(t, lerr, nil)
+	testing.expect(t, .Xsd_Decimal in leaf.flags)
+	testing.expect(t, .Fast not_in leaf.flags)
+	testing.expect(t, !rules.trivial(&leaf))
+}

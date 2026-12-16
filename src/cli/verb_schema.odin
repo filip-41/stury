@@ -16,13 +16,15 @@ report_schema_compare :: proc(o: ^Options, old, new: ^engine.Schema_Description,
 	if err != nil { fmt.wprintln(stderr_w, "stury: error: out of memory"); return EXIT_RUNTIME }
 	defer schema.comparison_destroy(&c)
 
+	back_ok := c.old_in_new.verdict == .Yes || (o.allow_unknown && c.old_in_new.verdict == .Unknown)
+	fwd_ok := c.new_in_old.verdict == .Yes || (o.allow_unknown && c.new_in_old.verdict == .Unknown)
 	proven := c.old_in_new.verdict == .Yes && c.new_in_old.verdict == .Yes
 	exit_code := EXIT_FALSY
 	switch o.compat {
 	case .None:     exit_code = EXIT_OK if (proven && len(c.changes) == 0) else EXIT_FALSY
-	case .Backward: exit_code = EXIT_OK if c.old_in_new.verdict == .Yes else EXIT_FALSY
-	case .Forward:  exit_code = EXIT_OK if c.new_in_old.verdict == .Yes else EXIT_FALSY
-	case .Full:     exit_code = EXIT_OK if proven else EXIT_FALSY
+	case .Backward: exit_code = EXIT_OK if back_ok else EXIT_FALSY
+	case .Forward:  exit_code = EXIT_OK if fwd_ok else EXIT_FALSY
+	case .Full:     exit_code = EXIT_OK if (back_ok && fwd_ok) else EXIT_FALSY
 	}
 
 	as_json := o.report == .Ndjson

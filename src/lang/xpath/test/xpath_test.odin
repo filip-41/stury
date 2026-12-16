@@ -561,3 +561,59 @@ xpath_number_string_whitespace_and_dtd_id :: proc(t: ^testing.T) {
 	expect_single(t, `<!DOCTYPE r [<!ATTLIST a custom ID #IMPLIED>]><r><a custom="x"/></r>`, `count(id('x'))`, `1`)
 	expect_single(t, `<r><a xml:id="x"/></r>`, `count(id('x'))`, `1`)
 }
+
+@(test)
+xpath_text_origin_provenance :: proc(t: ^testing.T) {
+	testkit.deadline(t)
+
+	xml_src := "<root>\n  <item>bolt</item>\n  <mix>hello <b>world</b></mix>\n</root>"
+	doc, derr := xml.build(transmute([]u8)xml_src)
+	testing.expect_value(t, derr, nil)
+	defer xml.destroy(&doc)
+
+	h: query.Heap
+	query.heap_init(&h, context.allocator)
+	defer query.heap_destroy(&h)
+
+	dv, dst := query.document_value(&h, doc, owned = false)
+	testing.expect_value(t, dst, query.Status.Ok)
+	defer query.release(&h, dv)
+	d_block := (^query.Doc_Block)(dv.p)
+
+	check_origin :: proc(t: ^testing.T, h: ^query.Heap, doc: ^tape.Document, d_block: ^query.Doc_Block, expr: string, want_segs: int, want_line: u64) {
+		prog, cerr := xpath.compile(expr)
+		testing.expectf(t, cerr.kind == .None && prog != nil, "compile %q: %v", expr, cerr)
+		defer xpath.destroy_program(prog)
+
+		Probe :: struct {
+			h:     ^query.Heap,
+			count: int,
+			segs:  int,
+			line:  u64,
+		}
+		probe := Probe{h = h}
+		cb :: proc(data: rawptr, v: query.Value) -> bool {
+			p := (^Probe)(data)
+			defer query.release(p.h, v)
+			np: tape.Node_Path
+			defer tape.destroy_node_path(&np)
+			ok, perr := query.value_origin_path(p.h, v, &np, count_siblings = true)
+			if ok && perr == nil {
+				p.segs = len(np.segs)
+			}
+			if pl, pok := query.value_place(p.h, v); pok {
+				p.line = pl.line
+			}
+			p.count += 1
+			return true
+		}
+		end, msg := xpath.eval(prog, h, doc, d_block, tape.ROOT, cb, &probe)
+		testing.expectf(t, end == .Done, "%q: end=%v msg=%q", expr, end, msg)
+		testing.expect_value(t, probe.count, 1)
+		testing.expectf(t, probe.segs == want_segs, "%q: segs=%d want %d", expr, probe.segs, want_segs)
+		testing.expectf(t, probe.line == want_line, "%q: line=%d want %d", expr, probe.line, want_line)
+	}
+
+	check_origin(t, &h, &doc, d_block, `//item/text()`, 2, 2)
+	check_origin(t, &h, &doc, d_block, `//mix/text()`, 3, 3)
+}

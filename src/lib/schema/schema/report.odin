@@ -135,9 +135,15 @@ error_message_parts :: proc "contextless" (e: check.Check_Error) -> (prefix, det
 		return "foreign key constraint failed: ", e.expected, false
 	}
 	if e.kind == .Not_Unique && e.keyword == "primaryKey" {
+		if e.expected != "" {
+			return "duplicate primary key value: ", e.expected, false
+		}
 		return "duplicate primary key value", "", false
 	}
 	if e.kind == .Not_Unique && e.keyword == "uniqueKeys" {
+		if e.expected != "" {
+			return "duplicate unique key value: ", e.expected, false
+		}
 		return "duplicate unique key value", "", false
 	}
 	if e.kind == .Not_Allowed && e.keyword == "false" {

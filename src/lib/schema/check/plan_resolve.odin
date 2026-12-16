@@ -147,7 +147,8 @@ node_leaf :: proc(b: ^Builder, d: ^rules.Description, node: rules.Node_Index, ar
 	if leaf, seen := b.node_leaves[at]; seen { return leaf }
 	judged := n^
 	if at.strip { judged.has_enum, judged.enum_of, judged.const_of = false, nil, nil }
-	leaf := checked_leaf(b, &judged, arena)
+	xinfo, has_xinfo := extract_xml_info(b, d, rules.NONE, node)
+	leaf := checked_leaf_with_xml(b, &judged, arena, xinfo, has_xinfo)
 	if b.err.kind != .None { return 0 }
 	put_checked(b, &b.node_leaves, at, leaf)
 	return leaf
@@ -155,13 +156,19 @@ node_leaf :: proc(b: ^Builder, d: ^rules.Description, node: rules.Node_Index, ar
 
 @(private)
 checked_leaf :: proc(b: ^Builder, n: ^rules.Node, arena: runtime.Allocator) -> i32 {
+	return checked_leaf_with_xml(b, n, arena, {}, false)
+}
+
+@(private = "file")
+checked_leaf_with_xml :: proc(b: ^Builder, n: ^rules.Node, arena: runtime.Allocator, xinfo: Xml_Rec_Info, has_xinfo: bool) -> i32 {
 	l, refused, oom := rules.leaf_of(n, allocator = arena, programs = &b.programs, scratch = b.tables, automaton = false)
 	if refused != "" || oom != nil {
 		refuse_plan(b, .No_Memory if oom != nil else .Unsupported, refused)
 		return 0
 	}
-	if rules.trivial(&l) { return 0 }
-	if !leaf_bytes(&b.leaf_key, l) {
+	has_xml_key := has_xinfo || b.is_xml_ext
+	if rules.trivial(&l) && !has_xml_key { return 0 }
+	if !leaf_bytes(&b.leaf_key, l, xinfo, has_xml_key) {
 		refuse_plan(b, .No_Memory)
 		return 0
 	}
@@ -172,15 +179,19 @@ checked_leaf :: proc(b: ^Builder, n: ^rules.Node, arena: runtime.Allocator) -> i
 		return 0
 	}
 	if !push_checked(b, &b.leaves, l) { return 0 }
-	if !put_checked(b, &b.leaf_index, key, i32(len(b.leaves))) { return 0 }
-	return i32(len(b.leaves))
+	leaf_id := i32(len(b.leaves))
+	if has_xinfo {
+		if !put_checked(b, &b.xml_leaf_info, leaf_id - 1, xinfo) { return 0 }
+	}
+	if !put_checked(b, &b.leaf_index, key, leaf_id) { return 0 }
+	return leaf_id
 }
 
 // Writes into `out` the bytes that tell leaves apart: each field judging reads, a bound or divisor only when set, and
 // each text after its length. Equal bytes are equal leaves. A leaf's pattern is the program `Builder.programs` keeps
 // for its expression, so equal patterns are one pointer.
 @(private = "file")
-leaf_bytes :: proc(out: ^[dynamic]u8, l: rules.Leaf) -> bool {
+leaf_bytes :: proc(out: ^[dynamic]u8, l: rules.Leaf, xinfo: Xml_Rec_Info, has_xml_key: bool) -> bool {
 	put :: proc(out: ^[dynamic]u8, v: $T) -> bool {
 		v := v
 		_, err := append(out, ..mem.ptr_to_bytes(&v))
@@ -205,6 +216,9 @@ leaf_bytes :: proc(out: ^[dynamic]u8, l: rules.Leaf) -> bool {
 	if ok && l.multiple_of.set { ok = put(out, l.multiple_of.whole) && decimal(out, l.multiple_of.exact) }
 	for k in l.enum_keys {
 		ok = ok && text(out, k)
+	}
+	if has_xml_key {
+		ok = ok && put(out, xinfo)
 	}
 	return ok
 }
@@ -306,7 +320,8 @@ Nothing_Frame :: struct {
 @(private = "file")
 local_judges_nothing :: proc "contextless" (d: ^rules.Description, node: rules.Node_Index) -> (ok: bool, has_children: bool) {
 	n := &d.nodes[node]
-	if n.kinds != rules.EVERY_KIND || n.xsd_calendar || n.has_enum || n.const_of != nil || n.not != nil || len(n.one_of) > 0 || n.attributes > 0 {
+	_, is_xml := d.ext.(rules.Xml_Schema_Ext)
+	if is_xml || n.kinds != rules.EVERY_KIND || n.xsd_calendar || n.xsd_decimal || n.xsd_nillable || n.xml_id_role != .None || n.xsd_type_flags != {} || n.xsd_builtin != 0 || n.has_enum || n.const_of != nil || n.not != nil || len(n.one_of) > 0 || n.attributes > 0 {
 		return false, false
 	}
 	r := n.rules

@@ -192,6 +192,11 @@ conjoin_node :: proc(b: ^Builder, d: ^rules.Description, arena, tables: runtime.
 		pn := &d.nodes[pid]
 		merged.integer_spelled ||= pn.integer_spelled
 		merged.xsd_calendar ||= pn.xsd_calendar
+		merged.xsd_decimal ||= pn.xsd_decimal
+		merged.xsd_nillable ||= pn.xsd_nillable
+		if pn.xml_id_role != .None && merged.xml_id_role == .None {
+			merged.xml_id_role = pn.xml_id_role
+		}
 		r, clash := rules.merged(&merged, pn.rules)
 		if clash != "" { return refuse_conjoin(b, ck) }
 		merged.rules = r
