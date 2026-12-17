@@ -9,6 +9,7 @@ import "stury:formats/html"
 import "stury:formats/ini"
 import "stury:formats/json"
 import "stury:lib/base/spell"
+import "stury:lib/core/bstury"
 import "stury:lib/core/tape"
 import "stury:formats/msgpack"
 import "stury:formats/parquet"
@@ -35,6 +36,7 @@ Family :: enum u8 {
 	Dotenv,
 	Ini,
 	Hcl,
+	Bstury,
 }
 
 Format_Id :: enum u8 {
@@ -65,6 +67,7 @@ Format_Id :: enum u8 {
 	Dotenv,
 	Ini,
 	Hcl,
+	Bstury,
 }
 
 Spec :: union {
@@ -82,6 +85,7 @@ Spec :: union {
 	dotenv.Spec,
 	ini.Spec,
 	hcl.Spec,
+	bstury.Spec,
 }
 
 Framing :: enum u8 {
@@ -113,6 +117,7 @@ Format_Cap :: enum u8 {
 	Multi_Doc_Edit,          // supports multi-document `edit` over `.Concatenated` spans (YAML, CBOR, MessagePack)
 	Cross_Record_Refs,       // records can reference anchors/definitions outside their own byte span, so a record cannot be rebuilt from an isolated slice (YAML)
 	Stream_Json_Values,      // supports incremental whitespace-delimited top-level JSON value framing on pipes (strict JSON)
+	Container_Records,       // records live inside a binary container with header/directory and cannot be re-parsed by slicing `src[lo:hi]`
 }
 
 Format_Caps :: bit_set[Format_Cap; u32]
@@ -157,14 +162,15 @@ FORMATS := [Format_Id]Format_Entry {
 	.Html_Fragment      = {.Html_Fragment, .Html, html.Spec.Fragment, tape.FORMAT_ID_HTML + 1, "html:fragment", "HTML5 (fragment)", {"html-fragment", "html_fragment"}, nil, .Single, false, false, false, true, {.Single_Doc_Write}, nil, nil},
 	.Msgpack            = {.Msgpack, .Msgpack, msgpack.Spec.Msgpack, tape.FORMAT_ID_MSGPACK + 0, "msgpack", "MessagePack", {"mpk", "msgpk"}, {"msgpack", "mpk"}, .Concatenated, true, true, false, false, {.Concat_Promote, .Magic_Decomp_Collide, .Multi_Doc_Edit}, nil, nil},
 	.Msgpack_Compact    = {.Msgpack_Compact, .Msgpack, msgpack.Spec.Compact, tape.FORMAT_ID_MSGPACK + 1, "msgpack:compact", "MessagePack (compact)", {"msgpack-compact", "msgpack_compact", "mpk:compact"}, nil, .Concatenated, true, true, false, false, {.Concat_Promote, .Magic_Decomp_Collide, .Multi_Doc_Edit}, nil, nil},
-	.Arrow              = {.Arrow, .Arrow, arrow.Spec.File, tape.FORMAT_ID_ARROW + 0, "arrow", "Apache Arrow IPC", {"feather", "ipc", "arrow:file", "arrow-file", "arrow_file"}, {"arrow", "feather", "ipc"}, .Elements, true, true, false, false, {.Columnar_Buffered_Write, .Parallel_Elements}, nil, nil},
-	.Arrow_Stream       = {.Arrow_Stream, .Arrow, arrow.Spec.Stream, tape.FORMAT_ID_ARROW + 1, "arrow:stream", "Apache Arrow IPC Stream", {"arrow-stream", "arrow_stream", "arrows"}, {"arrows"}, .Elements, true, true, false, false, {.Columnar_Buffered_Write, .Parallel_Elements}, nil, nil},
-	.Parquet            = {.Parquet, .Parquet, parquet.Spec.Parquet, tape.FORMAT_ID_PARQUET + 0, "parquet", "Apache Parquet", {"pq", "parq"}, {"parquet", "pq", "parq"}, .Elements, true, true, false, false, {.Columnar_Buffered_Write, .Parallel_Elements}, nil, nil},
-	.Xlsx               = {.Xlsx, .Sheet, sheet.Spec.Xlsx, tape.FORMAT_ID_SHEET + 0, "xlsx", "Excel (XLSX)", {"excel", "xlsm"}, {"xlsx", "xlsm"}, .Elements, true, true, false, false, {.Columnar_Buffered_Write}, nil, nil},
-	.Ods                = {.Ods, .Sheet, sheet.Spec.Ods, tape.FORMAT_ID_SHEET + 1, "ods", "OpenDocument Spreadsheet (ODS)", {"opendocument", "odf"}, {"ods"}, .Elements, true, true, false, false, {.Columnar_Buffered_Write}, nil, nil},
+	.Arrow              = {.Arrow, .Arrow, arrow.Spec.File, tape.FORMAT_ID_ARROW + 0, "arrow", "Apache Arrow IPC", {"feather", "ipc", "arrow:file", "arrow-file", "arrow_file"}, {"arrow", "feather", "ipc"}, .Elements, true, true, false, false, {.Columnar_Buffered_Write, .Parallel_Elements, .Container_Records}, nil, nil},
+	.Arrow_Stream       = {.Arrow_Stream, .Arrow, arrow.Spec.Stream, tape.FORMAT_ID_ARROW + 1, "arrow:stream", "Apache Arrow IPC Stream", {"arrow-stream", "arrow_stream", "arrows"}, {"arrows"}, .Elements, true, true, false, false, {.Columnar_Buffered_Write, .Parallel_Elements, .Container_Records}, nil, nil},
+	.Parquet            = {.Parquet, .Parquet, parquet.Spec.Parquet, tape.FORMAT_ID_PARQUET + 0, "parquet", "Apache Parquet", {"pq", "parq"}, {"parquet", "pq", "parq"}, .Elements, true, true, false, false, {.Columnar_Buffered_Write, .Parallel_Elements, .Container_Records}, nil, nil},
+	.Xlsx               = {.Xlsx, .Sheet, sheet.Spec.Xlsx, tape.FORMAT_ID_SHEET + 0, "xlsx", "Excel (XLSX)", {"excel", "xlsm"}, {"xlsx", "xlsm"}, .Elements, true, true, false, false, {.Columnar_Buffered_Write, .Container_Records}, nil, nil},
+	.Ods                = {.Ods, .Sheet, sheet.Spec.Ods, tape.FORMAT_ID_SHEET + 1, "ods", "OpenDocument Spreadsheet (ODS)", {"opendocument", "odf"}, {"ods"}, .Elements, true, true, false, false, {.Columnar_Buffered_Write, .Container_Records}, nil, nil},
 	.Dotenv             = {.Dotenv, .Dotenv, dotenv.Spec.Dotenv, tape.FORMAT_ID_DOTENV, "dotenv", "dotenv", {"env"}, {"env"}, .Single, true, false, false, false, {.Single_Doc_Write}, nil, nil},
 	.Ini                = {.Ini, .Ini, ini.Spec.Ini, tape.FORMAT_ID_INI, "ini", "INI", {"cfg"}, {"ini", "cfg"}, .Single, true, false, false, false, {.Single_Doc_Write}, nil, nil},
 	.Hcl                = {.Hcl, .Hcl, hcl.Spec.Hcl, tape.FORMAT_ID_HCL, "hcl", "HCL", {"tf", "tfvars", "hcl2"}, {"hcl", "tf", "tfvars"}, .Single, true, false, false, false, {.Single_Doc_Write}, nil, nil},
+	.Bstury             = {.Bstury, .Bstury, bstury.Spec.Bstury, tape.FORMAT_ID_BSTURY, "bstury", "stury binary (bstury)", nil, {"bstury"}, .Concatenated, false, true, false, false, {.Container_Records}, nil, nil},
 }
 
 to_tape_framing :: proc "contextless" (f: Framing) -> (tf: tape.Framing, framed: bool) {
@@ -198,6 +204,7 @@ handles_of_spec :: proc "contextless" (spec: Spec) -> (fmt_handle: ^tape.Format,
 	case dotenv.Spec:  return dotenv.as(s), dotenv.reads(s)
 	case ini.Spec:     return ini.as(s), ini.reads(s)
 	case hcl.Spec:     return hcl.as(s), hcl.reads(s)
+	case bstury.Spec:  return bstury.as(s), bstury.reads(s)
 	case nil:
 	}
 	return nil, nil

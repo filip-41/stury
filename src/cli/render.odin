@@ -135,7 +135,7 @@ make_write_opts :: proc(o: ^Options, sp: engine.Spec, indent_val: i8) -> engine.
 			return {sort_keys = o.sort_keys, grow_header = o.grow_header, format = dout}
 		}
 		return {sort_keys = o.sort_keys, grow_header = o.grow_header}
-	case .Cbor, .Msgpack, .Arrow, .Parquet: return {sort_keys = o.sort_keys}
+	case .Cbor, .Msgpack, .Arrow, .Parquet, .Bstury: return {sort_keys = o.sort_keys}
 	case .Sheet:
 		sh_name := o.out_sheet
 		if sh_name == "" && o.sheet_in.selector == .Sheet && o.sheet_in.sheet != "" && !is_pure_ascii_digits(o.sheet_in.sheet) {

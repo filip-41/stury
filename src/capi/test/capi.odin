@@ -237,6 +237,34 @@ capi_arena_format_lookup_detect_and_caps :: proc(t: ^testing.T) {
 		capi.stury_doc_free(doc)
 	}
 
+	// Bstury: ABI constant parity + name/path lookup + write + detect + validate + build + round-trip.
+	{
+		testing.expect_value(t, capi.STURY_FORMAT_BSTURY, u32(engine.Format_Id.Bstury))
+		bn, bl := c_slice("bstury")
+		testing.expect_value(t, capi.stury_format_by_name(bn, bl), capi.STURY_FORMAT_BSTURY)
+		bp, bpl := c_slice("data.bstury")
+		testing.expect_value(t, capi.stury_format_of_path(bp, bpl), capi.STURY_FORMAT_BSTURY)
+		testing.expect_value(t, capi.stury_format_caps(capi.STURY_FORMAT_BSTURY) & capi.STURY_CAP_BINARY, capi.STURY_CAP_BINARY)
+
+		js_p, js_n := c_slice(`{"k":"v","n":42}`)
+		bst_p: [^]u8
+		bst_n: c.size_t
+		testing.expect_value(t, test_convert(a, js_p, js_n, capi.STURY_FORMAT_JSON, capi.STURY_FORMAT_BSTURY, nil, nil, &bst_p, &bst_n, nil).code, capi.Err_Code.Ok)
+		testing.expect(t, bst_p != nil && bst_n > 8)
+		testing.expect_value(t, capi.stury_format_detect(bst_p, bst_n), capi.STURY_FORMAT_BSTURY)
+		testing.expect_value(t, capi.stury_validate(a, bst_p, bst_n, capi.STURY_FORMAT_BSTURY, nil).code, capi.Err_Code.Ok)
+
+		bdoc: ^tape.Document
+		testing.expect_value(t, capi.stury_build(a, bst_p, bst_n, capi.STURY_FORMAT_BSTURY, nil, &bdoc).code, capi.Err_Code.Ok)
+		testing.expect(t, bdoc != nil && capi.stury_doc_node_count(bdoc) >= 3)
+		capi.stury_doc_free(bdoc)
+
+		back_p: [^]u8
+		back_n: c.size_t
+		testing.expect_value(t, test_convert(a, bst_p, bst_n, capi.STURY_FORMAT_BSTURY, capi.STURY_FORMAT_JSON, nil, nil, &back_p, &back_n, nil).code, capi.Err_Code.Ok)
+		testing.expect_value(t, string(back_p[:back_n]), `{"k":"v","n":42}`)
+	}
+
 	// Capabilities & 32-bit facts bitmasks.
 	Mask_Case :: struct { id: u32, caps_req: u32, facts_req: u32 }
 	for tc in ([?]Mask_Case{

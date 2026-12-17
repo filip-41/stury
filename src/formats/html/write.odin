@@ -683,8 +683,12 @@ put_attributes_slow :: #force_no_inline proc(s: ^Writing, facts: []tape.Fact, is
 		if vst == .Out_Of_Memory { delete(aname_own, s.w.allocator); s.w.err = .Out_Of_Memory; return false }
 		valid_name := (s.html && !s.escape_attrs) || is_attr_name(aname, is_foreign)
 		if !valid_name { delete(aname_own, s.w.allocator); return false }
-		ops_write.put_byte(out, ' '); ops_write.put(out, transmute([]u8)aname); ops_write.put(out, transmute([]u8)string(`="`))
+		ops_write.put_byte(out, ' '); ops_write.put(out, transmute([]u8)aname)
 		delete(aname_own, s.w.allocator)
+		if f.n == u32(f.spelling) && len(aval) == 0 {
+			continue
+		}
+		ops_write.put(out, transmute([]u8)string(`="`))
 		if !put_escaped_slow(out, aval, 0, true, s.ascii) { return false }
 		ops_write.put_byte(out, '"')
 	}

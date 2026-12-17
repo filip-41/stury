@@ -18,7 +18,7 @@ Options :: tape.Options
 
 ID :: tape.FORMAT_ID_HCL
 @(private)
-CAPS :: tape.Caps{.Names_Ahead, .Json_Numbers}
+CAPS :: tape.Caps{.Names_Ahead, .Json_Numbers, .Plain_Exprs}
 @(private)
 FACTS :: tape.COMMENTS + {.Style}
 

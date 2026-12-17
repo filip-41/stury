@@ -505,24 +505,50 @@ run_jq_special :: proc(
 				input_view_release(&v)
 				return code
 			}
-			rec_copy, cerr := slice.clone(rec, alloc)
-			if cerr != nil {
-				rec_loop_close(&it)
-				input_view_release(&v)
-				return EXIT_RUNTIME
-			}
-			dv, berr, bok := build_doc_val(&w.h, rec_copy, sp, ro, alloc, owns_src = true, xml_arrays = file_o.xml_arrays, xml_desc = file_xml_desc, with_attrs = file_o.with_attrs)
-			if berr != nil || !bok {
-				delete(rec_copy, alloc)
-				if serr_mode && berr != nil {
-					had_bad = true; serr_had_err = true
-					emit_stream_err(w, berr, disp, rec, e.format, emit, &arr if collect_slurp else nil)
-					continue
+			dv: query.Value
+			if it.is_bstury {
+				bdoc, berr := rec_loop_build_doc(&it, rec, ro, alloc)
+				if berr != nil {
+					if serr_mode {
+						had_bad = true; serr_had_err = true
+						emit_stream_err(w, berr, disp, b, e.format, emit, &arr if collect_slurp else nil)
+						continue
+					}
+					rec_loop_close(&it)
+					code := print_tape_error(stderr_w, disp, berr, b, sp)
+					input_view_release(&v)
+					return code
 				}
-				rec_loop_close(&it)
-				code := print_tape_error(stderr_w, disp, berr, rec, sp, false, b, rinfo.lo) if berr != nil else EXIT_RUNTIME
-				input_view_release(&v)
-				return code
+				vst: query.Status
+				dv, vst = query.document_value(&w.h, bdoc, owned = true)
+				if vst != .Ok {
+					tape.destroy_document(&bdoc)
+					rec_loop_close(&it)
+					input_view_release(&v)
+					return EXIT_RUNTIME
+				}
+			} else {
+				rec_copy, cerr := slice.clone(rec, alloc)
+				if cerr != nil {
+					rec_loop_close(&it)
+					input_view_release(&v)
+					return EXIT_RUNTIME
+				}
+				berr: tape.Error
+				bok: bool
+				dv, berr, bok = build_doc_val(&w.h, rec_copy, sp, ro, alloc, owns_src = true, xml_arrays = file_o.xml_arrays, xml_desc = file_xml_desc, with_attrs = file_o.with_attrs)
+				if berr != nil || !bok {
+					delete(rec_copy, alloc)
+					if serr_mode && berr != nil {
+						had_bad = true; serr_had_err = true
+						emit_stream_err(w, berr, disp, rec, e.format, emit, &arr if collect_slurp else nil)
+						continue
+					}
+					rec_loop_close(&it)
+					code := print_tape_error(stderr_w, disp, berr, rec, sp, false, b, rinfo.lo) if berr != nil else EXIT_RUNTIME
+					input_view_release(&v)
+					return code
+				}
 			}
 			rec_line := compute_input_line_number(b, rinfo.hi, file_last_nl, &scan_pos, &scan_nl)
 			if !o.stream {

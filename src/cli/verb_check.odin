@@ -201,6 +201,26 @@ check_rec_batch :: proc(
 			}
 			continue
 		}
+		if it.is_bstury {
+			doc, berr := rec_loop_build_doc(&it, rec, ro, alloc)
+			if berr != nil {
+				if check_record_err(st, o, disp, berr, src, sp, qw, osink, stderr_w, bad_cnt, alloc, cap_errs, cap_ci_errs, ci_rep, unrecorded_worst, file_lidx, src, rinfo.lo, line_offset = line_offset) {
+					return EXIT_RUNTIME, true
+				}
+				continue
+			}
+			defer tape.destroy_document(&doc)
+			if sc != nil {
+				prev_f := len(ci_rep.findings) if ci_rep != nil else 0
+				rc := check_bytes_schema(o, sc, disp, src, sp, st.rec_no, qw, osink, stderr_w, alloc, src, rinfo.lo, &st.errs_shown, &st.max_errs_noted, ci_rep, file_lidx, line_offset = line_offset, pre_doc = &doc)
+				if rc == EXIT_USAGE { return EXIT_USAGE, true }
+				if ci_rep != nil && ci_rep.oom { return EXIT_RUNTIME, true }
+				note_check_unrecorded(ci_rep, cap_ci_errs, prev_f, rc, unrecorded_worst)
+				if rc == EXIT_RUNTIME && o.skip_bad && bad_cnt != nil { bad_cnt^ += 1 }
+				st.worst = max(st.worst, rc)
+			}
+			continue
+		}
 		if sc != nil {
 			if rc, sstop := check_schema_record(st, o, sc, disp, rec, sp, e, eff_fr, qw, osink, stderr_w, bad_cnt, alloc, cap_ci_errs, ci_rep, unrecorded_worst, file_lidx, src, rinfo.lo, line_offset = line_offset); sstop {
 				return rc, true
@@ -447,7 +467,7 @@ check_one_file :: proc(
 		eff_fr = .Single
 	}
 	// Plain single-stream validate when no schema, skip-bad, quarantine, or dups-refuse needs per-record framing. Trade-off: multi-doc YAML is validated whole-stream (first fault only, no per-record continuation).
-	if e.family == .Yaml && fr == .Single && sc == nil && !o.skip_bad && !qw.active && o.dups != .Refuse {
+	if (e.family == .Yaml && fr == .Single || e.family == .Bstury) && sc == nil && !o.skip_bad && !qw.active && o.dups != .Refuse {
 		eff_fr = .Single
 	}
 	if !o.canonical_jcs && (eff_fr == .Lines || eff_fr == .Seq || eff_fr == .Concatenated) {
@@ -478,7 +498,7 @@ check_one_file :: proc(
 					}
 					continue
 				}
-				d, berr := engine.build(rec, sp, ro, alloc)
+				d, berr := rec_loop_build_doc(&it, rec, ro, alloc)
 				if berr != nil {
 					if check_record_err(&st, o, disp, berr, rec, sp, qw, osink, stderr_w, bad_cnt, alloc, caps.cap_errs, caps.cap_ci_errs, ci_rep, unrecorded_worst, &file_lidx, src, rinfo.lo) {
 						return EXIT_RUNTIME, false

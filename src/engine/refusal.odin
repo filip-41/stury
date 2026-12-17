@@ -193,6 +193,7 @@ write_refusal_message :: proc(
 		if nk == .String || nk == .Plain { return "invalid INI key, section name, or UTF-8 string" }
 		if nk == .Number { return "non-finite number cannot be represented in INI" }
 	case .Hcl:
+	case .Bstury:
 		if e.node == root && nk != .Object { return "HCL root must be an object" }
 		if nk == .Bytes { return "binary byte string cannot be represented in HCL" }
 		if (nk == .String || nk == .Plain) && doc.nodes[e.node].role == .Key { return "invalid or duplicate HCL key" }

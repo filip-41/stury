@@ -295,6 +295,17 @@ put_node_tags :: proc(out: ^write.Out, w: ^write.Tree, s: write.Step, strict, is
 							}
 						}
 						if !foreign_tag_fits(w, s.node, num.bits, innermost, &text, &have_text) {
+							if innermost && (num.bits == 2 || num.bits == 3) && w.nodes[s.node].kind == .Number {
+								t_num := node_text_lazy(w, s.node, &text, &have_text)
+								if n_val, nok := tape.node_number(doc, s.node); nok {
+									if is_bn, bok := classify_bignum(n_val, t_num); bok && is_bn {
+										neg := len(t_num) > 0 && t_num[0] == '-'
+										if (num.bits == 3) == neg {
+											continue
+										}
+									}
+								}
+							}
 							lost^ += {.Tag_Number}
 							continue
 						}

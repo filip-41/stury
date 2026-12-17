@@ -507,6 +507,34 @@ hook_next_input :: proc(hc: ^Hook_Ctx, h: ^query.Heap) -> (query.Value, bool, qu
 			}
 			co := &hc.cur_policy.opts
 			ro := read_opts_of(co, hc.cur_spec, nil, xml_transcoded = hc.file_view.transcoded)
+			if hc.rec_loop.is_bstury {
+				bdoc, berr := rec_loop_build_doc(&hc.rec_loop, rec, ro, hc.alloc)
+				if berr != nil {
+					if serr_mode {
+						re, _ := engine.entry_of_spec(hc.cur_spec)
+						hook_enqueue_stream_err(hc, h, berr, hc.file_buf, re.format)
+						continue
+					}
+					if !hc.quiet_parse_err {
+						_ = print_tape_error(err_w, hc.file_path, berr, hc.file_buf, hc.cur_spec)
+					}
+					hook_raise_tape_err(h, berr, hc.file_buf, hc.cur_spec)
+					hook_ctx_close_file(hc)
+					return query.NULL, true, .Error
+				}
+				v, vst := query.document_value(h, bdoc, owned = true)
+				if vst != .Ok {
+					tape.destroy_document(&bdoc)
+					_ = query.fail(h, .Memory, .None)
+					hook_ctx_close_file(hc)
+					return query.NULL, true, .Error
+				}
+				dv = v
+				hc.line_number = i64(hc.rec_loop.last_doc_idx) + 1
+				hc.doc_index = hc.next_doc_index
+				hc.next_doc_index += 1
+				return dv, true, .Ok
+			}
 			buf_copy: []u8
 			alloc_ok := false
 			if hc.cur_tabular {

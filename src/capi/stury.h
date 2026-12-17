@@ -112,6 +112,7 @@ enum {
     STURY_FORMAT_DOTENV             = 24,
     STURY_FORMAT_INI                = 25,
     STURY_FORMAT_HCL                = 26,
+    STURY_FORMAT_BSTURY             = 27,
     STURY_FORMAT_UNKNOWN            = 255
 };
 
@@ -123,7 +124,9 @@ enum {
     STURY_CAP_BINARY       = 1u << 2,
     STURY_CAP_JSON_NUMBERS = 1u << 3,
     STURY_CAP_WALKS_ALONE  = 1u << 4,
-    STURY_CAP_FOLD_CSS     = 1u << 5
+    STURY_CAP_FOLD_CSS     = 1u << 5,
+    STURY_CAP_EXT_TAGS     = 1u << 6,
+    STURY_CAP_PLAIN_EXPRS  = 1u << 7
 };
 
 /* Document/format fact bitmask. */

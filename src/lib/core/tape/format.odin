@@ -29,6 +29,10 @@ Cap :: enum u8 {
 	Walks_Alone,
 	// ASCII element and attribute names fold case in CSS selector matching (HTML5).
 	Fold_Css,
+	// `.Tag_Number` facts on `.Bytes` nodes carry MessagePack `ext` type codes (-128..127).
+	Ext_Tags,
+	// `.Plain` scalar tokens carry raw HCL symbolic expressions rather than unquoted plain strings.
+	Plain_Exprs,
 }
 
 Caps :: bit_set[Cap; u32]
@@ -53,6 +57,7 @@ FORMAT_ID_SHEET   :: Format_Id(23) // 23..24: Xlsx, Ods
 FORMAT_ID_DOTENV  :: Format_Id(25) // 25: Dotenv
 FORMAT_ID_INI     :: Format_Id(26) // 26: Ini
 FORMAT_ID_HCL     :: Format_Id(27) // 27: Hcl
+FORMAT_ID_BSTURY  :: Format_Id(28) // 28: Bstury canonical binary container
 
 // Common options accepted by every format's read entry points (`validate`, `build`, `find`, `scan`, `records`).
 Options :: struct {

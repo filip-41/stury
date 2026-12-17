@@ -163,23 +163,29 @@ find_missing_field_suggestion :: proc(
 	local_ro.runner = nil
 	eff_fr := promote_single_framing(e, fr)
 	rec_bytes := src
-	if !e.tabular && (eff_fr == .Lines || eff_fr == .Seq || eff_fr == .Concatenated) {
-		it, iok := rec_loop_open(src, sp, eff_fr, local_ro, true, "", io.Writer{}, alloc)
-		if !iok { return "", "", false }
-		defer rec_loop_close(&it)
-		got_rec := false
-		for rec, _, err in rec_loop_next(&it) {
-			if err != nil { continue }
-			rec_bytes = rec
-			got_rec = true
-			break
+	doc: tape.Document
+	berr: tape.Error
+	if e.family == .Bstury {
+		doc, berr = engine.bstury_build_at(src, 0, local_ro, alloc)
+	} else {
+		if !e.tabular && (eff_fr == .Lines || eff_fr == .Seq || eff_fr == .Concatenated) {
+			it, iok := rec_loop_open(src, sp, eff_fr, local_ro, true, "", io.Writer{}, alloc)
+			if !iok { return "", "", false }
+			defer rec_loop_close(&it)
+			got_rec := false
+			for rec, _, err in rec_loop_next(&it) {
+				if err != nil { continue }
+				rec_bytes = rec
+				got_rec = true
+				break
+			}
+			if !got_rec { return "", "", false }
 		}
-		if !got_rec { return "", "", false }
+		if len(rec_bytes) == 0 || len(rec_bytes) > TTY_HINT_MAX_BYTES {
+			return "", "", false
+		}
+		doc, berr = engine.build(rec_bytes, sp, local_ro, alloc)
 	}
-	if len(rec_bytes) == 0 || len(rec_bytes) > TTY_HINT_MAX_BYTES {
-		return "", "", false
-	}
-	doc, berr := engine.build(rec_bytes, sp, local_ro, alloc)
 	if berr != nil { return "", "", false }
 	defer tape.destroy_document(&doc)
 

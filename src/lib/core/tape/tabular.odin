@@ -429,12 +429,9 @@ make_tabular_ext :: proc(
 	if u64(ncols) > u64(max(u32)) {
 		return nil, .Out_Of_Memory
 	}
-	slots_len := 0
-	if ncols >= SMALL_OBJECT {
-		slots_len = table_size(ncols)
-		if slots_len == 0 || u64(slots_len) > u64(max(u32)) {
-			return nil, .Out_Of_Memory
-		}
+	slots_len, sok := tabular_slots_len(ncols)
+	if !sok {
+		return nil, .Out_Of_Memory
 	}
 	#assert(align_of(Node) >= align_of(Table) && align_of(Table) >= align_of(u32))
 	#assert(size_of(Node) % align_of(Table) == 0 && size_of(Table) % align_of(u32) == 0)
@@ -520,4 +517,48 @@ make_tabular_ext :: proc(
 		seed   = seed,
 	}
 	return ext, nil
+}
+
+// Slot count for a table of `keys_n` header keys: 0 below `SMALL_OBJECT`, else the power-of-two size from `table_size`.
+@(require_results)
+tabular_slots_len :: proc "contextless" (keys_n: int) -> (n: int, ok: bool) {
+	if keys_n < 0 {
+		return 0, false
+	}
+	if keys_n < SMALL_OBJECT {
+		return 0, true
+	}
+	n = table_size(keys_n)
+	return n, n != 0 && u64(n) <= u64(max(u32))
+}
+
+// Fills `slots` for one table's header `keys` using `token_key_hash` and `same_keys`.
+// Returns the first repeated column index, or -1 when all keys are distinct.
+@(require_results)
+fill_tabular_slots :: proc "contextless" (src: []u8, format: ^Format, keys: []Token, slots: []u32, seed: u64 = 0) -> (repeat: int) {
+	if len(slots) == 0 {
+		for k, i in keys {
+			for o in keys[:i] {
+				if same_keys(format, src, k, src, o) {
+					return i
+				}
+			}
+		}
+		return -1
+	}
+	repeat = -1
+	mask := u32(len(slots) - 1)
+	next_key: for k, col in keys {
+		h := token_key_hash(src, format, k, seed) & mask
+		for ; slots[h] != 0; h = (h + 1) & mask {
+			if same_keys(format, src, k, src, keys[int(slots[h]) - 1]) {
+				if repeat < 0 {
+					repeat = col
+				}
+				continue next_key
+			}
+		}
+		slots[h] = u32(col + 1)
+	}
+	return repeat
 }

@@ -59,7 +59,7 @@ collect_record_stream :: proc(
 			if err_src_out != nil { err_src_out^ = src }
 			return 0, false
 		}
-		rdoc, berr := engine.build(rec, sp, ro, alloc)
+		rdoc, berr := rec_loop_build_doc(&it, rec, ro, alloc)
 		if berr != nil {
 			if stderr_w.procedure != nil { _ = print_tape_error(stderr_w, display, berr, rec, sp, false, src, rinfo.lo, no_snippet = no_snippet) }
 			if err_out != nil { err_out^ = berr }

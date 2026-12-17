@@ -171,9 +171,14 @@ edit_build_doc :: proc(
 	alloc: runtime.Allocator,
 	place_src: []u8 = nil,
 	place_off: u64 = 0,
+	bstury_doc_idx := -1,
 ) -> (doc: tape.Document, ok: bool) {
 	berr: tape.Error
-	doc, berr = engine.build(src, sp, ro, alloc)
+	if bstury_doc_idx >= 0 {
+		doc, berr = engine.bstury_build_at(src, u32(bstury_doc_idx), ro, alloc)
+	} else {
+		doc, berr = engine.build(src, sp, ro, alloc)
+	}
 	if berr != nil {
 		is_a := tape_err_is_alloc(berr)
 		if edit_budget_exceeded(bguard, o, is_a) {
@@ -365,11 +370,12 @@ edit_eval_doc_where :: proc(
 	doc_index := 0,
 	file_idx := 0,
 	bguard: ^Locked_Allocator = nil,
+	bstury_doc_idx := -1,
 ) -> (matched, halted: bool, code: int) {
 	if dw == nil || !dw.active { return true, false, EXIT_OK }
 	balloc := edit_budget_alloc(dw.sh, alloc)
 	dw_bguard := &dw.sh.budget_guard if (dw.sh != nil && o.budget.memory > 0) else bguard
-	doc, dok := edit_build_doc(o, src, sp, ro, display, stderr_w, ci_rep, dw_bguard, balloc, place_src, place_off)
+	doc, dok := edit_build_doc(o, src, sp, ro, display, stderr_w, ci_rep, dw_bguard, balloc, place_src, place_off, bstury_doc_idx = bstury_doc_idx)
 	if !dok { return false, false, EXIT_RUNTIME }
 	ev: Edit_Eval_Ctx
 	if !edit_eval_ctx_init(&ev, o, dw.sh, dw.worker, display, alloc, doc_idx = max(doc_index, 0), file_idx = file_idx) {
@@ -432,11 +438,12 @@ edit_should_skip_doc :: proc(
 	ci_rep: ^CI_Report = nil,
 	file_idx := 0,
 	bguard: ^Locked_Allocator = nil,
+	bstury_doc_idx := -1,
 ) -> (skip, halted: bool, code: int) {
 	if dw == nil || !dw.active {
 		return false, false, EXIT_OK
 	}
-	matched, hlt, ec := edit_eval_doc_where(dw, o, rec, sp, ro, disp, stderr_w, alloc, place_src, place_off, ci_rep, doc_index = doc_idx, file_idx = file_idx, bguard = bguard)
+	matched, hlt, ec := edit_eval_doc_where(dw, o, rec, sp, ro, disp, stderr_w, alloc, place_src, place_off, ci_rep, doc_index = doc_idx, file_idx = file_idx, bguard = bguard, bstury_doc_idx = bstury_doc_idx)
 	if hlt || ec != EXIT_OK {
 		return false, hlt, ec
 	}
@@ -583,6 +590,7 @@ edit_run_doc :: proc(
 	file_idx := 0,
 	same_fmt := true,
 	dropped_out: ^tape.Facts = nil,
+	bstury_doc_idx := -1,
 ) -> (parts: [dynamic][]u8, last_falsy, halted: bool, code: int) {
 	parts_err: runtime.Allocator_Error
 	parts, parts_err = make([dynamic][]u8, alloc)
@@ -598,7 +606,7 @@ edit_run_doc :: proc(
 
 	balloc := edit_budget_alloc(sh, alloc)
 	bguard := edit_bguard(sh, o)
-	doc, dok := edit_build_doc(o, src, sp, ro, display, stderr_w, ci_rep, bguard, balloc, place_src, place_off)
+	doc, dok := edit_build_doc(o, src, sp, ro, display, stderr_w, ci_rep, bguard, balloc, place_src, place_off, bstury_doc_idx = bstury_doc_idx)
 	if !dok { return parts, false, false, EXIT_RUNTIME }
 	root_is_flow := tape.style(&doc, tape.ROOT) == .Flow
 	has_alias := .Alias in doc.present
@@ -1660,13 +1668,91 @@ edit_one_file :: proc(
 		if same_fmt {
 			joined, jok = edit_join_records(src, spans[:], outs[:], fr, e, balloc)
 		} else {
-			joined, jok = edit_join_multidoc_non_json(src, spans[:], outs[:], out_e, o.budget.memory > 0, balloc, same_fmt = false)
+			joined, jok = edit_join_multidoc_non_json(src, spans[:], outs[:], out_e, o.budget.memory > 0, balloc, same_fmt = false, compress_zstd = o.compress == .Zstd, bstury_framing = engine.bstury_framing_of(fr))
 		}
 		if !jok {
 			edit_report_oom(ci_rep, stderr_w, disp, o, bguard, true)
 			return EXIT_RUNTIME, false, false, false
 		}
 		edited, edited_alloc = joined, balloc
+	} else if e.family == .Bstury {
+		info, perr := stury.peek_bstury(src)
+		if perr.kind != .None || info.doc_count <= 1 {
+			need_single_doc = true
+		} else {
+			if !check_patch_doc_bounds(patch_doc_count, int(info.doc_count), ci_rep, stderr_w, disp, alloc) {
+				return EXIT_RUNTIME, false, false, false
+			}
+			in_doc_count = int(info.doc_count)
+			outs := make([dynamic]Edit_Part, 0, int(info.doc_count), alloc)
+			defer {
+				for pt in outs { delete(pt.bytes, alloc) }
+				delete(outs)
+			}
+			for doc_i in 0 ..< int(info.doc_count) {
+				skip_doc, dw_hlt, dw_ec := edit_should_skip_doc(dw, o, doc_i, src, sp, ro, disp, stderr_w, alloc, ci_rep = ci_rep, file_idx = file_idx, bguard = bguard, bstury_doc_idx = doc_i)
+				if dw_hlt { return dw_ec, false, true, false }
+				if dw_ec != EXIT_OK { return dw_ec, false, false, false }
+				if skip_doc {
+					bdoc, bok := edit_build_doc(o, src, sp, ro, disp, stderr_w, ci_rep, bguard, balloc, bstury_doc_idx = doc_i)
+					if !bok { return EXIT_RUNTIME, false, false, false }
+					if same_fmt {
+						blob, _, werr := engine.bstury_write(&bdoc, allocator = alloc)
+						tape.destroy_document(&bdoc)
+						if werr != nil {
+							edit_report_oom(ci_rep, stderr_w, disp, o, bguard, true)
+							return EXIT_RUNTIME, false, false, false
+						}
+						any_out^ = true
+						if _, aerr := append(&outs, Edit_Part{span_idx = doc_i, bytes = blob, passthrough = true}); aerr != nil {
+							delete(blob, alloc)
+							edit_report_oom(ci_rep, stderr_w, disp, o, bguard, true)
+							return EXIT_RUNTIME, false, false, false
+						}
+					} else {
+						uh: query.Heap
+						query.heap_init(&uh, balloc, memory_limit = o.budget.memory, depth = int(o.budget.depth))
+						uval, ust := query.document_value(&uh, bdoc, owned = true)
+						if ust != .Ok {
+							tape.destroy_document(&bdoc)
+							query.heap_destroy(&uh)
+							edit_report_oom(ci_rep, stderr_w, disp, o, bguard, true)
+							return EXIT_RUNTIME, false, false, false
+						}
+						ser, sok := edit_serialize_to_format(o, &uh, uval, o.to_spec, disp, stderr_w, balloc, alloc, alloc, ci_rep, bguard)
+						query.release(&uh, uval)
+						query.heap_destroy(&uh)
+						if !sok { return EXIT_RUNTIME, false, false, false }
+						any_out^ = true
+						if _, aerr := append(&outs, Edit_Part{span_idx = doc_i, bytes = ser, passthrough = true}); aerr != nil {
+							delete(ser, alloc)
+							edit_report_oom(ci_rep, stderr_w, disp, o, bguard, true)
+							return EXIT_RUNTIME, false, false, false
+						}
+					}
+					continue
+				}
+				parts, lf, hlt, ec := edit_run_doc(o, sh, worker, src, sp, ro, true, disp, stderr_w, alloc, ci_rep = ci_rep, doc_index = doc_i, unshared_out = &unshared, file_idx = file_idx, same_fmt = same_fmt, dropped_out = &file_dropped, bstury_doc_idx = doc_i)
+				defer delete(parts)
+				if hlt { return ec, false, true, false }
+				if ec != EXIT_OK { return EXIT_RUNTIME, false, false, false }
+				for pb, pbi in parts {
+					any_out^, last_falsy^ = true, lf
+					if _, aerr := append(&outs, Edit_Part{span_idx = doc_i, bytes = pb}); aerr != nil {
+						for rem_pb in parts[pbi:] { delete(rem_pb, alloc) }
+						edit_report_oom(ci_rep, stderr_w, disp, o, bguard, true)
+						return EXIT_RUNTIME, false, false, false
+					}
+				}
+			}
+			out_doc_count = len(outs)
+			joined, jok := edit_join_multidoc_non_json(src, nil, outs[:], out_e, o.budget.memory > 0, balloc, same_fmt = same_fmt, compress_zstd = o.compress == .Zstd, bstury_framing = info.origin_framing, bstury_origin_fmt_id = info.origin_format_id)
+			if !jok {
+				edit_report_oom(ci_rep, stderr_w, disp, o, bguard, true)
+				return EXIT_RUNTIME, false, false, false
+			}
+			edited, edited_alloc = joined, balloc
+		}
 	} else if edit_can_multi_doc(e, fr) {
 		// Support multi-doc YAML (`---`), concatenated JSON/JSONC/JSON5, and multi-item CBOR/Msgpack in `edit`.
 		recs, recs_ok := edit_collect_record_spans(src, sp, .Concatenated, ro, disp, stderr_w, ci_rep, alloc, no_snippet = no_snip)
@@ -1695,7 +1781,7 @@ edit_one_file :: proc(
 			if same_fmt && e.family == .Json {
 				joined, jok = edit_join_records(src, recs[:], outs[:], .Concatenated, e, balloc)
 			} else {
-				joined, jok = edit_join_multidoc_non_json(src, recs[:], outs[:], out_e, o.budget.memory > 0, balloc, same_fmt = same_fmt)
+				joined, jok = edit_join_multidoc_non_json(src, recs[:], outs[:], out_e, o.budget.memory > 0, balloc, same_fmt = same_fmt, compress_zstd = o.compress == .Zstd, bstury_framing = engine.bstury_framing_of(fr))
 			}
 			if !jok {
 				edit_report_oom(ci_rep, stderr_w, disp, o, bguard, true)
@@ -1759,7 +1845,44 @@ edit_one_file :: proc(
 }
 
 @(private)
-edit_join_multidoc_non_json :: proc(src: []u8, recs: []Edit_Span, outs: []Edit_Part, e: engine.Format_Entry, budgeted: bool, alloc: runtime.Allocator, same_fmt := true) -> ([]u8, bool) {
+edit_join_multidoc_non_json :: proc(
+	src: []u8,
+	recs: []Edit_Span,
+	outs: []Edit_Part,
+	e: engine.Format_Entry,
+	budgeted: bool,
+	alloc: runtime.Allocator,
+	same_fmt := true,
+	compress_zstd := false,
+	bstury_framing: stury.Bstury_Framing = .Lines,
+	bstury_origin_fmt_id: tape.Format_Id = 0,
+) -> ([]u8, bool) {
+	if e.family == .Bstury {
+		docs, derr := make([dynamic]tape.Document, 0, len(outs), alloc)
+		if derr != nil { return nil, false }
+		defer {
+			for &d in docs { tape.destroy_document(&d) }
+			delete(docs)
+		}
+		for pt in outs {
+			d, berr := engine.bstury_build_at(pt.bytes, 0, {}, alloc)
+			if berr != nil { return nil, false }
+			if _, aerr := append(&docs, d); aerr != nil {
+				tape.destroy_document(&d)
+				return nil, false
+			}
+		}
+		sopts := stury.Bstury_Save_Opts {
+			compression      = .Zstd if compress_zstd else .None,
+			origin_framing   = bstury_framing,
+			origin_format_id = bstury_origin_fmt_id,
+			preserve_styles  = true,
+			preserve_archive = true,
+		}
+		blob, werr := engine.bstury_write_documents(docs[:], sopts, alloc)
+		if werr != nil { return nil, false }
+		return blob, true
+	}
 	out, oerr := make([dynamic]u8, 0, 0 if budgeted else len(src), alloc)
 	if oerr != nil { return nil, false }
 	keep := false

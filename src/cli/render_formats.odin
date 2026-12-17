@@ -12,6 +12,7 @@ import "stury:lang/jq"
 import "stury:lib/core/tape"
 import "stury:lib/query"
 import "stury:lib/schema/schema"
+import "stury:stury"
 
 // Unified iterative walker emitting tokens from `root` to `sink`.
 @(private)
@@ -290,6 +291,9 @@ Columnar_Writer :: struct {
 	to_spec:         engine.Spec,
 	write_opts:      engine.Write_Options,
 	tokens:          engine.Write_Token_Tape,
+	bstury_docs:     [dynamic]tape.Document,
+	is_bstury:       bool,
+	max_depth:       int,
 	count:           u64,
 	allow_raw_bytes: bool,
 	allow_dates:     bool,
@@ -305,9 +309,14 @@ Columnar_Writer :: struct {
 
 @(private)
 columnar_writer_start :: proc(cw: ^Columnar_Writer, to_spec: engine.Spec, wopts: engine.Write_Options, max_depth: int, sink_w: io.Writer, alloc: runtime.Allocator) -> bool {
-	cw^ = {to_spec = to_spec, write_opts = wopts, sink = sink_w, allocator = alloc}
+	cw^ = {to_spec = to_spec, write_opts = wopts, max_depth = max_depth, sink = sink_w, allocator = alloc}
 	if te, tok := engine.entry_of_spec(to_spec); tok {
 		cw.is_binary = te.binary
+		if te.family == .Bstury {
+			cw.is_bstury = true
+			cw.bstury_docs.allocator = alloc
+			return true
+		}
 		if te.family == .Parquet || te.family == .Arrow {
 			cw.allow_raw_bytes = true
 			cw.allow_dates = true
@@ -329,6 +338,23 @@ columnar_writer_start :: proc(cw: ^Columnar_Writer, to_spec: engine.Spec, wopts:
 
 @(private)
 columnar_writer_value :: proc(cw: ^Columnar_Writer, h: ^query.Heap, v: query.Value, rs: ^Render_Scratch = nil) -> bool {
+	if cw.is_bstury {
+		if cw.failed { return false }
+		doc, derr := engine.value_to_document(h, v, preserve_bytes = true, max_depth = cw.max_depth, double_fmt = jq.jq_double, allocator = cw.allocator)
+		if derr != nil {
+			cw.err = derr
+			cw.failed = true
+			return false
+		}
+		if _, aerr := append(&cw.bstury_docs, doc); aerr != nil {
+			tape.destroy_document(&doc)
+			cw.err = aerr
+			cw.failed = true
+			return false
+		}
+		cw.count += 1
+		return true
+	}
 	return token_tape_emit_value(
 		&cw.tokens,
 		&cw.err,
@@ -346,6 +372,10 @@ columnar_writer_value :: proc(cw: ^Columnar_Writer, h: ^query.Heap, v: query.Val
 @(private)
 columnar_writer_drop :: proc(cw: ^Columnar_Writer) {
 	if cw == nil { return }
+	for &d in cw.bstury_docs {
+		tape.destroy_document(&d)
+	}
+	delete(cw.bstury_docs)
 	engine.token_tape_drop(&cw.tokens)
 	cw^ = {}
 }
@@ -355,6 +385,50 @@ columnar_writer_end :: proc(cw: ^Columnar_Writer, stderr_w: io.Writer = {}) -> (
 	if cw == nil { return nil, "", false }
 	defer columnar_writer_drop(cw)
 	if cw.failed { return nil, "", false }
+	if cw.is_bstury {
+		if len(cw.bstury_docs) == 0 {
+			return nil, "", false
+		}
+		if cw.out_schema != nil && cw.out_schema.description != nil {
+			check_sink: engine.Check_Sink
+			engine.check_sink_init(&check_sink, cw.allocator)
+			defer engine.check_sink_destroy(&check_sink)
+			chk_seed := tape.random_seed()
+			skip_fmts := cw.out_opts.no_formats if cw.out_opts != nil else {}
+			chk_budget := cw.out_opts.budget if cw.out_opts != nil else {}
+			valid_all := true
+			for &d in cw.bstury_docs {
+				res := engine.check_document_node(&d, tape.ROOT, &cw.out_schema.plan, {best_match = true, skip_formats = skip_fmts, budget = chk_budget, seed = chk_seed}, &check_sink, cw.allocator)
+				if !res.valid { valid_all = false }
+				engine.check_result_destroy(&res)
+			}
+			if !valid_all {
+				if stderr_w.procedure != nil {
+					for ce in check_sink.entries {
+						loc := ce.instance_location if ce.instance_location != "" else "/"
+						emsg, _ := schema.error_message(ce, cw.allocator)
+						fmt.wprintf(stderr_w, "stury: schema error: %s at %s\n", emsg, loc)
+						delete(emsg, cw.allocator)
+					}
+				}
+				return nil, "", true
+			}
+		}
+		sopts := stury.Bstury_Save_Opts {
+			compression      = .Zstd if (cw.out_opts != nil && cw.out_opts.compress == .Zstd) else .None,
+			origin_framing   = .Single if len(cw.bstury_docs) == 1 else .Lines,
+			preserve_styles  = true,
+			preserve_archive = true,
+		}
+		werr := engine.bstury_write_documents_to(cw.sink, cw.bstury_docs[:], sopts, cw.allocator)
+		if werr != nil {
+			if _, is_io := werr.(io.Error); !is_io {
+				return werr, write_error_string_ctx(werr, &cw.bstury_docs[0], cw.to_spec, cw.allocator, tape.ROOT), false
+			}
+			return werr, "", false
+		}
+		return nil, "", false
+	}
 	if !engine.token_tape_done(&cw.tokens) {
 		return engine.Write_Refused{tape.Node_Index(cw.tokens.seq.taken), .Malformed}, "", false
 	}

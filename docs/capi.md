@@ -125,6 +125,7 @@ Sentinel: `STURY_NO_BYTE` (`UINT64_MAX`).
 | `STURY_FORMAT_DOTENV` | `24` | dotenv (`.env`, `.env.*`) |
 | `STURY_FORMAT_INI` | `25` | INI (`.ini`, `.cfg`) |
 | `STURY_FORMAT_HCL` | `26` | HCL2 / Terraform (`.hcl`, `.tf`, `.tfvars`) |
+| `STURY_FORMAT_BSTURY` | `27` | Native `.bstury` canonical binary container (see [docs/native.md](native.md)) |
 | `STURY_FORMAT_UNKNOWN` | `255` | Sentinel returned on failed lookup/detection |
 
 ### Capabilities (`stury_caps_t`)
@@ -135,10 +136,12 @@ Returned by `stury_format_caps(fmt)`:
 | --- | --- | --- |
 | `STURY_CAP_REWALK` | `1u << 0` | Format supports re-walking sub-spans from their start offset |
 | `STURY_CAP_NAMES_AHEAD` | `1u << 1` | Keys precede values (e.g. DSV header / inline keys) |
-| `STURY_CAP_BINARY` | `1u << 2` | Binary wire format (CBOR, MessagePack, Arrow, Parquet, XLSX, ODS) |
+| `STURY_CAP_BINARY` | `1u << 2` | Binary wire format (CBOR, MessagePack, Arrow, Parquet, XLSX, ODS, `.bstury`) |
 | `STURY_CAP_JSON_NUMBERS` | `1u << 3` | Numbers match RFC 8259 JSON grammar |
 | `STURY_CAP_WALKS_ALONE` | `1u << 4` | Independent walk with no document-wide table state |
 | `STURY_CAP_FOLD_CSS` | `1u << 5` | ASCII element and attribute names fold case in CSS selector matching (HTML5) |
+| `STURY_CAP_EXT_TAGS` | `1u << 6` | Numeric tags map to MessagePack `ext` types rather than CBOR tags |
+| `STURY_CAP_PLAIN_EXPRS` | `1u << 7` | Unquoted HCL expression / template tokens |
 
 ### Fact bitmasks (`stury_facts_t`)
 

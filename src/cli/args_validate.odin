@@ -788,6 +788,13 @@ validate_options :: proc(o: ^Options, used_pos_args := false) -> string {
 			return strings.clone("--out-no-header applies to CSV/TSV/DSV/XLSX/ODS/table output (pass --to csv/tsv/dsv/xlsx/ods/table)", a)
 		}
 	}
+	if o.has_to && o.to_render == .None {
+		if te, tok := engine.entry_of_spec(o.to_spec); tok && te.family == .Bstury {
+			if o.compress != .None && o.compress != .Zstd {
+				return strings.clone("--to bstury supports only --compress zstd (internal per-stream zstd)", a)
+			}
+		}
+	}
 	return ""
 }
 

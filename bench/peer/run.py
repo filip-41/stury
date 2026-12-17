@@ -43,7 +43,8 @@ PATH_FIELDS = frozenset({
     "S", "strip", "ndjson", "json", "jsonc", "json5", "wide", "csv", "csv20k", "csv_dim", "tsv",
     "yaml", "toml", "xml", "xsd", "html", "schema", "ndjson33", "parquet", "arrow", "cbor",
     "msgpack", "xlsx", "ods", "hcl", "ini", "dotenv", "ndjson_zst", "ndjson_gz",
-    "diff_a", "diff_b", "pq_out", "ar_out", "xlsx_out", "ods_out",
+    "bstury_json", "bstury_json_zst", "bstury_csv", "bstury_csv_zst", "bstury_yaml",
+    "diff_a", "diff_b", "pq_out", "ar_out", "xlsx_out", "ods_out", "bstury_out",
 })
 
 
@@ -346,6 +347,31 @@ def ensure_synthetic_fixtures(gen_dir: Path, scale: float, stury_bin: Path) -> d
         tag,
         [str(stury_bin), "fmt", "--from", "json", "--to", "msgpack", str(json_path)],
     )
+    fx_out["bstury_json"] = _write_cached_bin(
+        gen_dir / "logs.bstury",
+        tag,
+        [str(stury_bin), "fmt", "--from", "json", "--to", "bstury", str(json_path)],
+    )
+    fx_out["bstury_json_zst"] = _write_cached_bin(
+        gen_dir / "logs.zst.bstury",
+        tag,
+        [str(stury_bin), "fmt", "--from", "json", "--to", "bstury", "--compress", "zstd", str(json_path)],
+    )
+    fx_out["bstury_csv"] = _write_cached_bin(
+        gen_dir / "table.bstury",
+        tag,
+        [str(stury_bin), "fmt", "--from", "csv", "--infer", "--to", "bstury", str(csv_path)],
+    )
+    fx_out["bstury_csv_zst"] = _write_cached_bin(
+        gen_dir / "table.zst.bstury",
+        tag,
+        [str(stury_bin), "fmt", "--from", "csv", "--infer", "--to", "bstury", "--compress", "zstd", str(csv_path)],
+    )
+    fx_out["bstury_yaml"] = _write_cached_bin(
+        gen_dir / "services.bstury",
+        tag,
+        [str(stury_bin), "fmt", "--from", "yaml", "--to", "bstury", str(fx_out["yaml"])],
+    )
     sheet_n = max(500, min(csv_n, int(15_000 * scale)))
     fx_out["csv20k"] = _write_cached(
         gen_dir / "table_sheet.csv",
@@ -415,6 +441,7 @@ def ensure_synthetic_fixtures(gen_dir: Path, scale: float, stury_bin: Path) -> d
     fx_out["ar_out"] = gen_dir / "bench_out.arrow"
     fx_out["xlsx_out"] = gen_dir / "bench_out.xlsx"
     fx_out["ods_out"] = gen_dir / "bench_out.ods"
+    fx_out["bstury_out"] = gen_dir / "bench_out.bstury"
     return fx_out
 
 
@@ -898,6 +925,52 @@ SYNTHETIC_CASES: list[dict[str, Any]] = [
         "tools": ["stury", "stury_1t"],
         "cmd": {"stury": "{S} inspect -c {parquet}"},
     },
+    {
+        "name": "bstury_logs_filter_id",
+        "suite": "bstury",
+        "tools": ["stury", "stury_1t", "jq", "jaq"],
+        "cmd": {
+            "stury": "{S} -c '.logs[] | select(.status >= 500) | .id' {bstury_json}",
+            "jq": "jq -c '.logs[] | select(.status >= 500) | .id' {json}",
+            "jaq": "jaq -c '.logs[] | select(.status >= 500) | .id' {json}",
+        },
+    },
+    {
+        "name": "bstury_logs_zst_filter_id",
+        "suite": "bstury",
+        "tools": ["stury", "stury_1t", "jq", "jaq"],
+        "cmd": {
+            "stury": "{S} -c '.logs[] | select(.status >= 500) | .id' {bstury_json_zst}",
+            "jq": "jq -c '.logs[] | select(.status >= 500) | .id' {json}",
+            "jaq": "jaq -c '.logs[] | select(.status >= 500) | .id' {json}",
+        },
+    },
+    {
+        "name": "bstury_table_sql_agg",
+        "suite": "bstury",
+        "tools": ["stury", "stury_1t", "duckdb"],
+        "cmd": {
+            "stury": "{S} --sql 'SELECT service, COUNT(*) AS n, SUM(latency_ms) AS t FROM _ GROUP BY service ORDER BY service' -c {bstury_csv}",
+            "duckdb": "duckdb -jsonlines -c \"SELECT service, COUNT(*) AS n, CAST(SUM(latency_ms) AS BIGINT) AS t FROM read_csv('{csv}', header=true, auto_detect=true) GROUP BY service ORDER BY service\"",
+        },
+    },
+    {
+        "name": "bstury_yaml_lossless_filter",
+        "suite": "bstury",
+        "raw": True,
+        "tools": ["stury", "stury_1t", "yq"],
+        "cmd": {
+            "stury": "{S} -r '.services[] | select(.status >= 500) | .name' {bstury_yaml}",
+            "yq": "yq -r '.services[] | select(.status >= 500) | .name' {yaml}",
+        },
+    },
+    {
+        "name": "fmt_json_to_bstury_zst",
+        "suite": "bstury",
+        "silent": True,
+        "tools": ["stury", "stury_1t"],
+        "cmd": {"stury": "{S} fmt --from json --to bstury --compress zstd {json} > {bstury_out}"},
+    },
 ]
 
 
@@ -931,7 +1004,20 @@ def load_full_cases(fixtures_dir: Path, gen_dir: Path, stury_bin: Path) -> tuple
             mp_tag,
             [str(stury_bin), "fmt", "--from", "json", "--to", "msgpack", str(logs_json)],
         )
+        bst_json = _write_cached_bin(
+            full_gen / "logs.bstury",
+            mp_tag,
+            [str(stury_bin), "fmt", "--from", "json", "--to", "bstury", str(logs_json)],
+        )
+        bst_json_zst = _write_cached_bin(
+            full_gen / "logs.zst.bstury",
+            mp_tag,
+            [str(stury_bin), "fmt", "--from", "json", "--to", "bstury", "--compress", "zstd", str(logs_json)],
+        )
         fields["msgpack"] = str(mp_path)
+        fields["bstury_json"] = str(bst_json)
+        fields["bstury_json_zst"] = str(bst_json_zst)
+        fields["bstury_out"] = str(full_gen / "bench_out.bstury")
         cases.extend(
             [
                 {
@@ -939,6 +1025,33 @@ def load_full_cases(fixtures_dir: Path, gen_dir: Path, stury_bin: Path) -> tuple
                     "suite": "msgpack",
                     "tools": ["stury", "stury_1t"],
                     "cmd": {"stury": "{S} --from msgpack -c '.logs[].id' {msgpack}"},
+                },
+                {
+                    "name": "bstury_logs_filter_id",
+                    "suite": "bstury",
+                    "tools": ["stury", "stury_1t", "jq", "jaq"],
+                    "cmd": {
+                        "stury": "{S} -c '.logs[] | select(.status >= 450) | .id' {bstury_json}",
+                        "jq": "jq -c '.logs[] | select(.status >= 450) | .id' logs.json",
+                        "jaq": "jaq -c '.logs[] | select(.status >= 450) | .id' logs.json",
+                    },
+                },
+                {
+                    "name": "bstury_logs_zst_filter_id",
+                    "suite": "bstury",
+                    "tools": ["stury", "stury_1t", "jq", "jaq"],
+                    "cmd": {
+                        "stury": "{S} -c '.logs[] | select(.status >= 450) | .id' {bstury_json_zst}",
+                        "jq": "jq -c '.logs[] | select(.status >= 450) | .id' logs.json",
+                        "jaq": "jaq -c '.logs[] | select(.status >= 450) | .id' logs.json",
+                    },
+                },
+                {
+                    "name": "fmt_json_to_bstury_zst",
+                    "suite": "bstury",
+                    "silent": True,
+                    "tools": ["stury", "stury_1t"],
+                    "cmd": {"stury": "{S} fmt --from json --to bstury --compress zstd logs.json > {bstury_out}"},
                 },
                 {
                     "name": "jsonpath_logs_id",
@@ -1151,6 +1264,16 @@ def load_full_cases(fixtures_dir: Path, gen_dir: Path, stury_bin: Path) -> tuple
             csv_tag,
             [str(stury_bin), "fmt", "--from", "csv", "--infer", "--to", "arrow", str(table_csv)],
         )
+        bst_csv = _write_cached_bin(
+            full_gen / "table.bstury",
+            csv_tag,
+            [str(stury_bin), "fmt", "--from", "csv", "--infer", "--to", "bstury", str(table_csv)],
+        )
+        bst_csv_zst = _write_cached_bin(
+            full_gen / "table.zst.bstury",
+            csv_tag,
+            [str(stury_bin), "fmt", "--from", "csv", "--infer", "--to", "bstury", "--compress", "zstd", str(table_csv)],
+        )
         csv20k = _write_cached(
             full_gen / "table20k.csv",
             csv_tag,
@@ -1168,6 +1291,8 @@ def load_full_cases(fixtures_dir: Path, gen_dir: Path, stury_bin: Path) -> tuple
         )
         fields["parquet"] = str(pq_path)
         fields["arrow"] = str(ar_path)
+        fields["bstury_csv"] = str(bst_csv)
+        fields["bstury_csv_zst"] = str(bst_csv_zst)
         fields["csv20k"] = str(csv20k)
         fields["xlsx"] = str(xlsx_path)
         fields["ods"] = str(ods_path)
@@ -1177,6 +1302,24 @@ def load_full_cases(fixtures_dir: Path, gen_dir: Path, stury_bin: Path) -> tuple
         fields["ods_out"] = str(full_gen / "bench_out.ods")
         cases.extend(
             [
+                {
+                    "name": "bstury_table_sql_agg",
+                    "suite": "bstury",
+                    "tools": ["stury", "stury_1t", "duckdb"],
+                    "cmd": {
+                        "stury": "{S} --sql 'SELECT ok, COUNT(*) AS n FROM _ GROUP BY ok ORDER BY ok' -c {bstury_csv}",
+                        "duckdb": "duckdb -jsonlines -c \"SELECT ok, COUNT(*) AS n FROM read_csv('table.csv', header=true, auto_detect=true) GROUP BY ok ORDER BY ok\"",
+                    },
+                },
+                {
+                    "name": "bstury_table_zst_sql_agg",
+                    "suite": "bstury",
+                    "tools": ["stury", "stury_1t", "duckdb"],
+                    "cmd": {
+                        "stury": "{S} --sql 'SELECT ok, COUNT(*) AS n FROM _ GROUP BY ok ORDER BY ok' -c {bstury_csv_zst}",
+                        "duckdb": "duckdb -jsonlines -c \"SELECT ok, COUNT(*) AS n FROM read_csv('table.csv', header=true, auto_detect=true) GROUP BY ok ORDER BY ok\"",
+                    },
+                },
                 {
                     "name": "sql_csv_agg",
                     "suite": "sql",

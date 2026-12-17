@@ -500,7 +500,7 @@ serve_resolve_from_spec :: proc(
 	}
 	if !allow_framed && fr != .Single {
 		fe, _ := engine.entry_of_spec(sp)
-		if !fe.tabular && .Columnar_Buffered_Write not_in fe.caps {
+		if !fe.tabular && .Columnar_Buffered_Write not_in fe.caps && .Container_Records not_in fe.caps {
 			serve_write_errorf(w, id_raw, "UNSUPPORTED_FORMAT", alloc, "framed input format %q is not supported for %s", disp, op_name)
 			return nil, .Single, false
 		}

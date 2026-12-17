@@ -11,6 +11,7 @@ import "stury:formats/hcl"
 import "stury:formats/html"
 import "stury:formats/ini"
 import "stury:formats/json"
+import "stury:lib/core/bstury"
 import "stury:lib/core/tape"
 import "stury:lib/ops/css"
 import diff "stury:lib/ops/diff"
@@ -434,6 +435,10 @@ write_any :: proc(to_sink: bool, sink: io.Writer, doc: ^tape.Document, to: Spec,
 	case dotenv.Spec:  return write_std(to_sink, sink, doc, target, opts, allocator, dotenv.write, dotenv.write_to)
 	case ini.Spec:     return write_std(to_sink, sink, doc, target, opts, allocator, ini.write, ini.write_to)
 	case hcl.Spec:     return write_std(to_sink, sink, doc, target, opts, allocator, hcl.write, hcl.write_to)
+	case bstury.Spec:
+		sopts := bstury.Save_Options{preserve_styles = true, preserve_archive = true}
+		if to_sink { d, e := bstury_write_to(sink, doc, target, opts, sopts, allocator); return nil, d, e }
+		return bstury_write(doc, target, opts, sopts, allocator)
 	case nil:
 	}
 	return nil, {}, tape.Bad_Option{"to"}
@@ -618,6 +623,7 @@ unmarshal :: proc(
 	case dotenv.Spec:  err = dotenv.unmarshal(eff, target, s, read, opts, allocator)
 	case ini.Spec:     err = ini.unmarshal(eff, target, s, read, opts, allocator)
 	case hcl.Spec:     err = hcl.unmarshal(eff, target, s, read, opts, allocator)
+	case bstury.Spec:  err = bstury_unmarshal(eff, target, s, read, opts, allocator)
 	case nil:          err = tape.Bad_Option{"spec"}
 	}
 	if err != nil && owned && read.path != nil && len(eff) > 0 {
@@ -661,6 +667,7 @@ marshal :: proc(
 	case dotenv.Spec:  return dotenv.marshal(value, s, opts, plan, allocator)
 	case ini.Spec:     return ini.marshal(value, s, opts, plan, allocator)
 	case hcl.Spec:     return hcl.marshal(value, s, opts, plan, allocator)
+	case bstury.Spec:  return bstury_marshal(value, s, opts, plan, allocator)
 	case nil:
 	}
 	return nil, tape.Bad_Option{"to"}
@@ -690,6 +697,7 @@ marshal_to :: proc(
 	case dotenv.Spec:  return dotenv.marshal_to(sink, value, s, opts, plan, allocator)
 	case ini.Spec:     return ini.marshal_to(sink, value, s, opts, plan, allocator)
 	case hcl.Spec:     return hcl.marshal_to(sink, value, s, opts, plan, allocator)
+	case bstury.Spec:  return bstury_marshal_to(sink, value, s, opts, plan, allocator)
 	case nil:
 	}
 	return tape.Bad_Option{"to"}
@@ -825,6 +833,7 @@ check_schema :: proc(src: []u8, spec: Spec, plan: ^schema_check.Plan, opts := sc
 	case dotenv.Spec:  return dotenv.check(eff, plan, s, opts, sink, allocator)
 	case ini.Spec:     return ini.check(eff, plan, s, opts, sink, allocator)
 	case hcl.Spec:     return hcl.check(eff, plan, s, opts, sink, allocator)
+	case bstury.Spec:  return bstury_check(eff, plan, s, opts, sink, allocator)
 	case nil:
 	}
 	return {valid = false, err = {kind = .Bad_Option, keyword = "spec"}}
@@ -904,7 +913,7 @@ same_edit_family :: proc "contextless" (base, target: Spec) -> bool {
 	return true
 }
 
-@(private = "file")
+@(private)
 overlay_has_raw :: proc "contextless" (ov: ^edit.Overlay) -> bool {
 	it := handle_map.dynamic_iterator_make(&ov.nodes)
 	for n in edit.dynamic_iter_next(&it) {
@@ -975,6 +984,7 @@ commit_same_family_any :: proc(want_doc: bool, ov: ^edit.Overlay, resolved: Spec
 	case dotenv.Spec:  return commit_std(want_doc, ov, s, eff_opts, allocator, dotenv.commit, dotenv.commit_document)
 	case ini.Spec:     return commit_std(want_doc, ov, s, eff_opts, allocator, ini.commit, ini.commit_document)
 	case hcl.Spec:     return commit_std(want_doc, ov, s, eff_opts, allocator, hcl.commit, hcl.commit_document)
+	case bstury.Spec:  return bstury_commit_any(want_doc, ov, s, eff_opts, allocator)
 	case nil:
 	}
 	return {}, {}, tape.Bad_Option{"target"}

@@ -229,7 +229,7 @@ infer_file_into :: proc(inf: ^schema.Inferred, o: ^Options, raw_path: string, st
 				_ = print_tape_error(stderr_w, display, err, src, sp, no_snippet = no_snip)
 				return EXIT_RUNTIME
 			}
-			doc, berr := engine.build(rec, sp, ro, alloc)
+			doc, berr := rec_loop_build_doc(&it, rec, ro, alloc)
 			if berr != nil {
 				if file_o.skip_bad {
 					_ = print_tape_error(stderr_w, display, berr, rec, sp, ignoring = true, place_src = src, place_off = rinfo.lo, no_snippet = no_snip)

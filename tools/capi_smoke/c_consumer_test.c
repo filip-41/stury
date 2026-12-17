@@ -209,6 +209,7 @@ static void test_arena_and_formats(void) {
     CHECK_EQ_U64(stury_format_by_name("cbor", 4), STURY_FORMAT_CBOR);
     CHECK_EQ_U64(stury_format_by_name("xlsx", 4), STURY_FORMAT_XLSX);
     CHECK_EQ_U64(stury_format_by_name("ods", 3), STURY_FORMAT_ODS);
+    CHECK_EQ_U64(stury_format_by_name("bstury", 6), STURY_FORMAT_BSTURY);
     CHECK_EQ_U64(stury_format_by_name("unknown_fmt", 11), STURY_FORMAT_UNKNOWN);
     CHECK_EQ_U64(stury_format_by_name("", 0), STURY_FORMAT_UNKNOWN);
     CHECK_EQ_U64(stury_format_by_name(NULL, 4), STURY_FORMAT_UNKNOWN);
@@ -222,6 +223,7 @@ static void test_arena_and_formats(void) {
     CHECK_EQ_U64(stury_format_of_path("blob.cbor", 9), STURY_FORMAT_CBOR);
     CHECK_EQ_U64(stury_format_of_path("book.xlsx", 9), STURY_FORMAT_XLSX);
     CHECK_EQ_U64(stury_format_of_path("calc.ods", 8), STURY_FORMAT_ODS);
+    CHECK_EQ_U64(stury_format_of_path("snap.bstury", 11), STURY_FORMAT_BSTURY);
     CHECK_EQ_U64(stury_format_of_path("noext", 5), STURY_FORMAT_UNKNOWN);
     CHECK_EQ_U64(stury_format_of_path(NULL, 5), STURY_FORMAT_UNKNOWN);
 
@@ -248,6 +250,7 @@ static void test_arena_and_formats(void) {
         CHECK((cbor_caps & STURY_CAP_BINARY) != 0);
         CHECK((stury_format_caps(STURY_FORMAT_XLSX) & STURY_CAP_BINARY) != 0);
         CHECK((stury_format_caps(STURY_FORMAT_ODS) & STURY_CAP_BINARY) != 0);
+        CHECK((stury_format_caps(STURY_FORMAT_BSTURY) & STURY_CAP_BINARY) != 0);
         CHECK((cbor_facts & STURY_FACT_TAG_NUMBER) != 0);
         CHECK((xml_facts & STURY_FACT_ATTRIBUTE) != 0);
         CHECK((xml_facts & STURY_FACT_NAMESPACE) != 0);

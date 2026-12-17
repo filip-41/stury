@@ -683,7 +683,7 @@ put_number_jcs :: #force_no_inline proc(out: ^write.Out, w: ^write.Tree, at: tap
 		case .Float:
 			f = transmute(f64)num.bits
 		case .Wide:
-			if doc.format != nil && .Binary in doc.format.caps {
+			if doc.format != nil && .Binary in doc.format.caps && t.spelling & tape.BINARY_NUM_TEXT == 0 {
 				w.err = write.Refused{at, .No_Spelling}
 				return false
 			}

@@ -322,15 +322,19 @@ run_with_options :: proc(
 		_ = write_help(stderr_w, .Schema, true, .Infer)
 		return EXIT_USAGE
 	}
-	if opts.has_to {
-		if te, ok := engine.entry_of_spec(opts.to_spec); ok && te.binary && eff_stdout_is_tty && !opts.in_place && !opts.check && !opts.diff_preview && opts.command != .Check {
-			label := "CBOR" if te.family == .Cbor else "MessagePack" if te.family == .Msgpack else "Arrow" if te.family == .Arrow else "Parquet" if te.family == .Parquet else "XLSX" if te.id == .Xlsx else "ODS" if te.id == .Ods else te.name
-			fmt.wprintf(stderr_w, "stury: refusing to write binary %s output to a terminal; redirect stdout or pipe to a file/command\n", label)
-			return EXIT_USAGE
+	is_bstury_to := false
+	if opts.has_to && opts.to_render == .None {
+		if te, ok := engine.entry_of_spec(opts.to_spec); ok {
+			is_bstury_to = te.family == .Bstury
+			if te.binary && eff_stdout_is_tty && !opts.in_place && !opts.check && !opts.diff_preview && opts.command != .Check {
+				label := "CBOR" if te.family == .Cbor else "MessagePack" if te.family == .Msgpack else "Arrow" if te.family == .Arrow else "Parquet" if te.family == .Parquet else "XLSX" if te.id == .Xlsx else "ODS" if te.id == .Ods else te.name
+				fmt.wprintf(stderr_w, "stury: refusing to write binary %s output to a terminal; redirect stdout or pipe to a file/command\n", label)
+				return EXIT_USAGE
+			}
 		}
 	}
 	out_comp := compress_mode_to_kind(opts.compress)
-	compress_stdout := out_comp != .None && !opts.in_place && !opts.check && !opts.diff_preview && opts.command != .Check && opts.command != .Serve
+	compress_stdout := out_comp != .None && !is_bstury_to && !opts.in_place && !opts.check && !opts.diff_preview && opts.command != .Check && opts.command != .Serve
 	if compress_stdout && eff_stdout_is_tty {
 		fmt.wprintf(stderr_w, "stury: refusing to write compressed %s output to a terminal; redirect stdout or pipe to a file/command\n", engine.compression_name(out_comp))
 		return EXIT_USAGE

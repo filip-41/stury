@@ -256,20 +256,20 @@ exec_records :: proc(
 		return exec_scan(plan, dec, src, opts) if dec.demand_mode == .Partial else exec_whole(dec, src, opts)
 	}
 	ro := build_tape_opts(opts, allow_parallel = parallel && opts.runner != nil && opts.runner.threads > 0)
-	is_columnar := .Columnar_Buffered_Write in dec.entry.caps
+	is_container := .Container_Records in dec.entry.caps
 	force_whole_recs := force_whole
 	has_rec_budget := ro.budget.depth > 0 || ro.budget.nodes > 0 || ro.budget.steps > 0 || ro.budget.expansion > 0
 	if dups_needs_build(dec.entry, ro.dups) || ro.dups == .First {
 		if .Tabular_Header in dec.entry.caps {
 			return exec_whole(dec, src, opts)
 		}
-		if is_columnar {
-			// Columnar rows cannot be sliced into standalone buffers; stream whole rows via `records_scan(..., nil)`.
+		if is_container {
+			// Container rows/docs cannot be sliced into standalone buffers; stream whole records via `records_scan(..., nil)`.
 			force_whole_recs = true
 		} else {
 			return exec_records_next_whole(plan, dec, src, tf, ro, opts, parallel)
 		}
-	} else if opts.skip_budget_errors && has_rec_budget && !is_columnar && .Tabular_Header not_in dec.entry.caps {
+	} else if opts.skip_budget_errors && has_rec_budget && !is_container && .Tabular_Header not_in dec.entry.caps {
 		return exec_records_next_whole(plan, dec, src, tf, ro, opts, parallel)
 	}
 
@@ -282,7 +282,7 @@ exec_records :: proc(
 	defer if dem_owned {
 		tape.destroy_demand(&dem)
 	}
-	scan_dem := &dem if (!is_columnar || use_partial) else nil
+	scan_dem := &dem if (!is_container || use_partial) else nil
 
 	can_eval_par := can_eval_records_parallel(parallel, ro, plan, opts)
 

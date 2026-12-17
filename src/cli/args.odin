@@ -51,7 +51,7 @@ Schema_Verb :: enum u8 { None, Infer, Sample, Odin, Diff }
 @(private)
 Config_Action :: enum u8 { Show, Schema }
 @(private)
-Help_Topic :: enum u8 { None, Sql, Jsonpath, Xpath, Css, Json, Csv, Yaml, Xml, Html, Toml, Dotenv, Ini, Hcl, Cbor, Msgpack, Columnar, Sheet }
+Help_Topic :: enum u8 { None, Sql, Jsonpath, Xpath, Css, Json, Csv, Yaml, Xml, Html, Toml, Dotenv, Ini, Hcl, Cbor, Msgpack, Columnar, Sheet, Bstury }
 @(private)
 Compat :: enum u8 { None, Backward, Forward, Full }
 @(private)

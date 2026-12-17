@@ -117,7 +117,7 @@ def _allowed(src: str, dst: str) -> bool:
         # Keep Layer 1 (`lib/core/*`) acyclic: `tape` depends only on `lib/base/*`; `hook` and `docbuf` may add `tape`.
         if src == "lib/core/tape":
             return d == 0
-        if src in ("lib/core/hook", "lib/core/docbuf"):
+        if src in ("lib/core/hook", "lib/core/docbuf", "lib/core/bstury"):
             return d == 0 or dst == "lib/core/tape"
         # `lib/ops/*` packages are independent consumers of core; never depend on sibling ops.
         return d < s or (d == s and LAYERS[s] != "lib/ops")

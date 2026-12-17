@@ -19,7 +19,7 @@ Spec :: enum u8 {
 Options :: tape.Options
 
 @(private)
-CAPS :: tape.Caps{.Rewalk, .Walks_Alone, .Binary}
+CAPS :: tape.Caps{.Rewalk, .Walks_Alone, .Binary, .Ext_Tags}
 
 // MessagePack's detail of a fault's kind, in `tape.Fault.detail`.
 @(private)

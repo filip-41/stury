@@ -13,6 +13,7 @@ import "stury:formats/html"
 import "stury:formats/ini"
 import "stury:formats/json"
 import "stury:lib/base/spell"
+import "stury:lib/core/bstury"
 import "stury:lib/core/tape"
 import "stury:formats/msgpack"
 import "stury:formats/parquet"
@@ -169,11 +170,13 @@ Binary_Magic :: enum u8 {
 	Arrow_File,
 	Arrow_Stream,
 	Zip,
+	Bstury,
 }
 
 @(private)
 detect_binary_magic :: proc "contextless" (src: []u8) -> Binary_Magic {
 	if len(src) >= 4 {
+		if len(src) >= 8 && string(src[:8]) == "BSTURY\r\n" { return .Bstury }
 		if string(src[:4]) == "PAR1" { return .Parquet }
 		if len(src) >= 6 && string(src[:6]) == "ARROW1" { return .Arrow_File }
 		if src[0] == 'P' && src[1] == 'K' && src[2] == 0x03 && src[3] == 0x04 { return .Zip }
@@ -213,6 +216,10 @@ detect_format :: proc(src: []u8, allocator := context.allocator) -> (entry: Form
 	case .Zip:
 		if e, fr, sok := detect_sheet_zip(src, allocator); sok {
 			return e, fr, true
+		}
+	case .Bstury:
+		if _, perr := bstury.peek(src); perr.kind == .None {
+			return entry_of_detect(.Bstury, .Concatenated)
 		}
 	case .None:
 	}
@@ -1161,9 +1168,15 @@ probe_content_format :: proc(src: []u8, allocator := context.allocator) -> (entr
 	if len(src) == 0 {
 		return {}, .Single, false
 	}
-	// 0. Binary spreadsheet archives (`PK\x03\x04`): distinguish `.xlsx` vs `.ods` via `sheet.detect`.
-	if detect_binary_magic(src) == .Zip {
+	// 0. Binary containers (`BSTURY\r\n` and spreadsheet ZIP `PK\x03\x04`).
+	switch detect_binary_magic(src) {
+	case .Bstury:
+		if _, perr := bstury.peek(src); perr.kind == .None {
+			return entry_of_detect(.Bstury, .Concatenated)
+		}
+	case .Zip:
 		return detect_sheet_zip(src, allocator)
+	case .Parquet, .Arrow_File, .Arrow_Stream, .None:
 	}
 	win, rest, p, truncated, win_ok := probe_window(src, utf8_align = true)
 	if !win_ok {

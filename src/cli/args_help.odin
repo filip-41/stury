@@ -194,9 +194,9 @@ topic_flag_relevant :: proc "contextless" (topic: Help_Topic, long: string) -> b
 	case "compact-output", "indent", "tab", "sort-keys", "ascii-output":
 		return topic in (bit_set[Help_Topic]{.Json, .Yaml, .Xml, .Html, .Toml, .Dotenv, .Ini, .Hcl})
 	case "facts":
-		return topic in (bit_set[Help_Topic]{.Csv, .Yaml, .Xml, .Html, .Toml, .Dotenv, .Ini, .Hcl, .Cbor, .Msgpack, .Columnar})
+		return topic in (bit_set[Help_Topic]{.Csv, .Yaml, .Xml, .Html, .Toml, .Dotenv, .Ini, .Hcl, .Cbor, .Msgpack, .Columnar, .Bstury})
 	case "where", "path-out":
-		return topic in (bit_set[Help_Topic]{.Json, .Xml, .Html, .Cbor, .Msgpack})
+		return topic in (bit_set[Help_Topic]{.Json, .Xml, .Html, .Cbor, .Msgpack, .Bstury})
 	}
 	#partial switch topic {
 	case .Json:
@@ -246,6 +246,7 @@ write_format_topic :: proc(w: io.Writer, topic: Help_Topic, width: int) -> bool 
 	case .Msgpack:  head = "MessagePack (msgpack, msgpack:compact) binary input and output\n"
 	case .Columnar: head = "Parquet / Arrow IPC input and output\n"
 	case .Sheet:    head = "XLSX / ODS (and XLSM) spreadsheet input and output\nSelect a sheet, table, range, or defined name per source via path#Sheet, path#table:Name, path#A1:D10, or path#name:Name.\n"
+	case .Bstury:   head = "Native .bstury canonical binary container input and output (lossless across all formats; supports internal --compress zstd)\n"
 	}
 	if head == "" { return true }
 	if !write_wrapped_lines(w, head, width) { return false }
@@ -333,7 +334,7 @@ write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Sc
 		case .Jsonpath: return write_wrapped_lines(w, HELP_JSONPATH, eff_w)
 		case .Xpath:    return write_wrapped_lines(w, HELP_XPATH, eff_w)
 		case .Css:      return write_wrapped_lines(w, HELP_CSS, eff_w)
-		case .Json, .Csv, .Yaml, .Xml, .Html, .Toml, .Dotenv, .Ini, .Hcl, .Cbor, .Msgpack, .Columnar, .Sheet:
+		case .Json, .Csv, .Yaml, .Xml, .Html, .Toml, .Dotenv, .Ini, .Hcl, .Cbor, .Msgpack, .Columnar, .Sheet, .Bstury:
 			return write_format_topic(w, topic, eff_w)
 		}
 		if !write_wrapped_lines(w, HELP_MAIN_HEAD, eff_w) { return false }
@@ -349,7 +350,7 @@ write_help :: proc(w: io.Writer, cmd: Command, short := false, schema_verb := Sc
 }
 
 @(private = "file")
-HELP_MAIN_HEAD :: "stury - JSON, JSONC, JSON5, TOML, dotenv, INI, HCL, XML, CSV/TSV, CBOR, YAML, HTML, MessagePack, Arrow, Parquet, XLSX, and ODS processor [version " + VERSION + "]\n" +
+HELP_MAIN_HEAD :: "stury - JSON, JSONC, JSON5, TOML, dotenv, INI, HCL, XML, CSV/TSV, CBOR, YAML, HTML, MessagePack, Arrow, Parquet, XLSX, ODS, and .bstury processor [version " + VERSION + "]\n" +
 `Usage:  stury [options] <jq filter> [file...]
         stury --repl [options] [file...]
         stury --sql [options] <sql> [file...]
@@ -360,7 +361,7 @@ HELP_MAIN_HEAD :: "stury - JSON, JSONC, JSON5, TOML, dotenv, INI, HCL, XML, CSV/
         stury help [subcommand]
         stury help <sql|jsonpath|xpath|css>
         stury help <json|csv|yaml|xml|html|toml|columnar|sheet>
-        stury help <dotenv|ini|hcl|cbor|msgpack>
+        stury help <dotenv|ini|hcl|cbor|msgpack|bstury>
         stury help schema <infer|sample|odin|diff>
 `
 
@@ -404,7 +405,7 @@ HELP_DIFF_FOOT :: "Note: 'stury schema diff' accepts JSON Schema, SQL DDL (.sql/
 
 @(private = "file")
 HELP_INSPECT_HEAD :: `Usage: stury inspect [options] [file...]
-Inspect schema and metadata of any supported format (Parquet, Arrow, XLSX, ODS, CSV/TSV without full decode; JSON, YAML, TOML, XML, HTML, CBOR, MessagePack, dotenv, INI, HCL structural summary).
+Inspect schema and metadata of any supported format (Parquet, Arrow, XLSX, ODS, .bstury, CSV/TSV without full decode; JSON, YAML, TOML, XML, HTML, CBOR, MessagePack, dotenv, INI, HCL structural summary).
 `
 
 @(private = "file")

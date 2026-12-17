@@ -911,7 +911,7 @@ append_hcl_quoted :: proc(out: ^[dynamic]u8, s: string, ascii: bool, template: b
 @(private = "file")
 write_quoted_node :: proc(t: ^Writing, node: tape.Node_Index, s: string) #no_bounds_check {
 	doc := t.w.doc
-	template := t.is_hcl && tape.template_syntax(doc, node)
+	template := tape.template_syntax(doc, node)
 	if template && can_copy_raw_hcl_quoted(t, node) {
 		nd := doc.nodes[node]
 		write.put_byte(t.out, '"')
@@ -976,7 +976,7 @@ write_scalar :: proc(t: ^Writing, node: tape.Node_Index, depth: int) -> (ends_he
 			}
 			return false, false
 		}
-		if t.is_hcl && node_style(t, node) != .Double && (!t.opts.ascii || is_ascii_str(s)) {
+		if (t.is_hcl || (doc.format != nil && .Plain_Exprs in doc.format.caps)) && node_style(t, node) != .Double && (!t.opts.ascii || is_ascii_str(s)) {
 			if !t.native_clean && !is_valid_plain_expr(s, t.w.allocator, allow_any_expr = true) {
 				t.w.err = write.Refused{node, .No_Spelling}
 				return false, false

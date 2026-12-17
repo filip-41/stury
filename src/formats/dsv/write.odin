@@ -107,7 +107,8 @@ resolve_options :: proc(spec: Spec, opts: Write_Options, doc: ^tape.Document) ->
 			}
 			if !given {
 				d = ext.options
-				if doc.format.options == .Dsv && doc.format != &FORMATS[spec] {
+				if doc.format != &FORMATS[spec] &&
+				   (doc.format.options == .Dsv || (spec == .Csv && d.delimiter == '\t') || (spec == .Tsv && d.delimiter != '\t')) {
 					d.delimiter = 0
 				}
 			}

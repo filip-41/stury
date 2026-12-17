@@ -162,7 +162,7 @@ write_steps :: proc(out: ^write.Out, w: ^write.Tree, strict, is_msgpack: bool, l
 try_put_tagged_scalar :: proc(out: ^write.Out, w: ^write.Tree, s: write.Step, strict, is_msgpack: bool, lost: ^tape.Facts) -> (handled, ok: bool) {
 	doc := w.doc
 	t := w.nodes[s.node]
-	if is_msgpack {
+	if is_msgpack || (doc.format != nil && .Ext_Tags in doc.format.caps && t.kind == .Bytes) {
 		tag_fact, ext_type, found, err := mp_ext_fact(doc, s.node, s.facts, lost)
 		if !found {
 			return false, true
@@ -171,7 +171,7 @@ try_put_tagged_scalar :: proc(out: ^write.Out, w: ^write.Tree, s: write.Step, st
 			w.err = err
 			return true, false
 		}
-		if perr := put_mp_ext_out(out, doc, s.node, t, tag_fact, ext_type, !strict); perr != nil {
+		if perr := put_mp_ext_out(out, doc, s.node, t, tag_fact, ext_type, is_msgpack && !strict); perr != nil {
 			w.err = perr
 			return true, false
 		}
@@ -194,6 +194,9 @@ try_put_tagged_scalar :: proc(out: ^write.Out, w: ^write.Tree, s: write.Step, st
 		#partial switch f.kind {
 		case .Tag_Number:
 			if num, fok := tape.fact_number(doc, f); fok && (num.kind == .Uint || num.kind == .Int) {
+				if is_dt_tag && num.kind == .Int && i64(num.bits) == -1 {
+					continue
+				}
 				if num.bits == 0 {
 					is_dt_num = true
 					continue

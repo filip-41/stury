@@ -6,6 +6,7 @@ import "core:unicode/utf8"
 import "stury:formats/arrow"
 import "stury:formats/dsv"
 import "stury:lib/base/spell"
+import "stury:lib/core/bstury"
 import "stury:lib/core/tape"
 import "stury:formats/parquet"
 import "stury:formats/sheet"
@@ -779,6 +780,90 @@ inspect_generic_json :: proc(
 	return nil
 }
 
+@(private = "file", optimization_mode = "favor_size")
+inspect_bstury_json :: proc(b: ^[dynamic]u8, src: []u8, opts: tape.Options, file_label: string, allocator: runtime.Allocator) -> tape.Error {
+	lim := bstury.limits_from_budget(opts.budget)
+	info, perr := bstury.peek(src, lim)
+	if perr.kind != .None {
+		return bstury.tape_error_of(perr)
+	}
+	stream, lerr := bstury.load_documents(src, {limits = lim, borrow = true, hash_seed = opts.seed}, allocator)
+	if lerr.kind != .None {
+		return bstury.tape_error_of(lerr)
+	}
+	defer bstury.destroy(&stream)
+
+	meta: Inspect_Root_Meta
+	defer inspect_root_meta_destroy(&meta, allocator)
+	total_nodes := u64(0)
+	max_depth := 0
+	present: tape.Facts
+	is_tabular := false
+	has_archive := false
+	has_raw_source := false
+	for &ld, di in stream.docs {
+		if di == 0 {
+			inspect_collect_root_meta(&meta, &ld.document, allocator) or_return
+			is_tabular = ld.meta.is_tabular
+		}
+		if ld.meta.has_archive    { has_archive = true }
+		if ld.meta.has_raw_source { has_raw_source = true }
+		total_nodes += u64(len(ld.document.nodes))
+		present += ld.document.present
+		dd, derr := inspect_doc_max_depth(&ld.document, allocator)
+		if derr != nil { return derr }
+		if dd > max_depth { max_depth = dd }
+	}
+
+	first: bool
+	jb_open_inspect(b, &first, file_label, "bstury", len(src)) or_return
+	jb_field_u64(b, &first, "version", u64(info.version)) or_return
+	jb_field_u64(b, &first, "num_documents", u64(info.doc_count)) or_return
+	jb_field_str(b, &first, "codec", "zstd" if info.codec == .Zstd else "none") or_return
+	if orig, found := entry_of_tape_id(info.origin_format_id); found {
+		jb_field_str(b, &first, "origin_format", orig.name) or_return
+	} else {
+		jb_key(b, &first, "origin_format") or_return
+		jb_str(b, "null") or_return
+	}
+	framing_names := [bstury.Framing]string {
+		.Single       = "single",
+		.Lines        = "lines",
+		.Seq          = "seq",
+		.Elements     = "elements",
+		.Members      = "members",
+		.Concatenated = "concatenated",
+	}
+	jb_field_str(b, &first, "origin_framing", framing_names[info.origin_framing]) or_return
+	jb_field_bool(b, &first, "is_tabular", is_tabular) or_return
+	jb_field_bool(b, &first, "has_archive", has_archive) or_return
+	jb_field_bool(b, &first, "has_raw_source", has_raw_source) or_return
+	jb_field_str(b, &first, "root_kind", enum_name(&INSPECT_KIND_NAMES, meta.root_kind, "unknown") if info.doc_count > 0 else "empty") or_return
+	jb_field_u64(b, &first, "node_count", total_nodes) or_return
+	jb_field_u64(b, &first, "max_depth", u64(max_depth)) or_return
+	if info.doc_count > 0 && meta.root_kind == .Array {
+		jb_field_u64(b, &first, "num_rows", meta.num_rows) or_return
+		if len(meta.columns) > 0 {
+			jb_field_str_array(b, &first, "columns", meta.columns[:]) or_return
+		}
+	} else if info.doc_count > 0 && meta.root_kind == .Object {
+		jb_field_str_array(b, &first, "keys", meta.keys[:]) or_return
+	}
+	jb_key(b, &first, "facts") or_return
+	jb_byte(b, '[') or_return
+	fi := 0
+	for fk in tape.Fact_Kind {
+		if fk in present {
+			if fi > 0 { jb_byte(b, ',') or_return }
+			jb_json_string(b, FACT_NAMES[fk]) or_return
+			fi += 1
+		}
+	}
+	jb_byte(b, ']') or_return
+	jb_byte(b, '}') or_return
+	return nil
+}
+
 // Inspects `src` (in format `spec`) and emits a compact JSON metadata summary owned by `allocator`.
 // Supports Apache Parquet, Apache Arrow IPC File/Stream, Excel (XLSX), OpenDocument (ODS), CSV/TSV/DSV natively,
 // and all other supported formats (JSON, YAML, TOML, XML, HTML, CBOR, MessagePack, dotenv, INI, HCL, etc.) generically.
@@ -810,6 +895,8 @@ inspect_to_json :: proc(
 		terr = inspect_sheet_json(&buf, src, s, opts, file_label, allocator)
 	case dsv.Spec:
 		terr = inspect_dsv_json(&buf, src, s, opts, file_label, allocator)
+	case bstury.Spec:
+		terr = inspect_bstury_json(&buf, src, opts, file_label, allocator)
 	case:
 		terr = inspect_generic_json(&buf, src, entry, spec, framing, opts, file_label, allocator)
 	}

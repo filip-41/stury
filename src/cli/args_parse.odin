@@ -263,6 +263,7 @@ HELP_TOPICS := [?]Help_Topic_Entry{
 	{"msgpack", .Msgpack, true}, {"mpk", .Msgpack, false},
 	{"columnar", .Columnar, true}, {"parquet", .Columnar, false}, {"arrow", .Columnar, false},
 	{"sheet", .Sheet, true}, {"xlsx", .Sheet, false}, {"xlsm", .Sheet, false}, {"ods", .Sheet, false},
+	{"bstury", .Bstury, true},
 }
 
 @(private = "file", rodata)
@@ -283,7 +284,7 @@ parse_schema_verb :: proc(val: string, a: runtime.Allocator) -> (Schema_Verb, st
 
 @(private = "file", optimization_mode = "favor_size")
 parse_help_args :: proc(o: ^Options, args: []string, help_idx: int) -> string {
-	TOPICS_HINT :: "(topics: sql, jsonpath, xpath, css, json, csv, yaml, xml, html, toml, dotenv, ini, hcl, cbor, msgpack, columnar, sheet, plus subcommands)"
+	TOPICS_HINT :: "(topics: sql, jsonpath, xpath, css, json, csv, yaml, xml, html, toml, dotenv, ini, hcl, cbor, msgpack, columnar, sheet, bstury, plus subcommands)"
 	a := o.allocator
 	topics: [2]string
 	n_topics := 0

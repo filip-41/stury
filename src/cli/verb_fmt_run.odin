@@ -37,7 +37,7 @@ run_fmt :: proc(o: ^Options, stdin_override: Maybe([]u8), stdout_w, stderr_w: io
 	to_one_doc := false
 	if o.has_to && !o.in_place && !o.check && !o.diff_preview && o.to_render == .None {
 		to_e, has_to_e = engine.entry_of_spec(o.to_spec)
-		if has_to_e && (o.to_jcs || .Single_Doc_Write in to_e.caps || .Columnar_Buffered_Write in to_e.caps) {
+		if has_to_e && (o.to_jcs || .Single_Doc_Write in to_e.caps || .Columnar_Buffered_Write in to_e.caps || to_e.family == .Bstury) {
 			to_one_doc = true
 		}
 	}

@@ -90,17 +90,24 @@ Rec_Loop :: struct {
 	n, i:       int,
 	open_err:    tape.Error,
 	tail_err:    tape.Error,
-	no_snippet:  bool,
-	line_offset: i64,
-	alloc:       runtime.Allocator,
+	no_snippet:   bool,
+	line_offset:  i64,
+	is_bstury:    bool,
+	next_doc_idx: u32,
+	last_doc_idx: u32,
+	alloc:        runtime.Allocator,
 }
 
 @(private)
 rec_loop_open :: proc(src: []u8, sp: engine.Spec, fr: engine.Framing, ro: tape.Options, skip_bad: bool, display: string, stderr_w: io.Writer, alloc: runtime.Allocator, no_snippet := false, line_offset: i64 = 0, allow_bom := true) -> (Rec_Loop, bool) {
 	tf, _ := engine.to_tape_framing(fr)
 	open_ro := ro
-	if e, ok := engine.entry_of_spec(sp); ok && e.format != nil && !tape.validate_dups(e.format, open_ro) {
-		open_ro.dups = .Last
+	is_bstury := false
+	if e, ok := engine.entry_of_spec(sp); ok {
+		is_bstury = e.family == .Bstury
+		if e.format != nil && !tape.validate_dups(e.format, open_ro) {
+			open_ro.dups = .Last
+		}
 	}
 	recs, rerr := engine.records_open(src, sp, tf, open_ro, nil, alloc)
 	if rerr != nil {
@@ -113,7 +120,7 @@ rec_loop_open :: proc(src: []u8, sp: engine.Spec, fr: engine.Framing, ro: tape.O
 		recs.pos = 0
 	}
 	recs.skip_bad = skip_bad
-	return {recs = recs, src = src, sp = sp, display = display, stderr_w = stderr_w, no_snippet = no_snippet, line_offset = line_offset, alloc = alloc}, true
+	return {recs = recs, src = src, sp = sp, display = display, stderr_w = stderr_w, no_snippet = no_snippet, line_offset = line_offset, is_bstury = is_bstury, alloc = alloc}, true
 }
 
 @(private)
@@ -132,7 +139,17 @@ rec_loop_next :: proc(it: ^Rec_Loop) -> (rec: []u8, rinfo: tape.Record, err: tap
 	}
 	r := it.buf[it.i]
 	it.i += 1
+	it.last_doc_idx = it.next_doc_idx
+	it.next_doc_idx += 1
 	return it.src[r.lo:r.hi], r, r.err, true
+}
+
+@(private)
+rec_loop_build_doc :: proc(it: ^Rec_Loop, rec: []u8, ro: tape.Options, alloc: runtime.Allocator) -> (tape.Document, tape.Error) {
+	if it.is_bstury {
+		return engine.bstury_build_at(it.src, it.last_doc_idx, ro, alloc)
+	}
+	return engine.build(rec, it.sp, ro, alloc)
 }
 
 @(private)
